@@ -85,7 +85,7 @@ func (m Model) View() string {
 			config.FormatRate(s.UpBytesPerSec))
 	}
 
-	b.WriteString("\npress q to quit; direct-tcpip (ssh -D) keeps working\n")
+	b.WriteString("\nq quits (this closes the session and the tunnel)  ·  ssh -N -D runs proxy-only\n")
 	return b.String()
 }
 
