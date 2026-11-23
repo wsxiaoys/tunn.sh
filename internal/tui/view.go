@@ -3,6 +3,7 @@ package tui
 import (
 	"fmt"
 	"image/color"
+	"sort"
 	"strings"
 
 	"charm.land/bubbles/v2/key"
@@ -54,9 +55,14 @@ func (m Model) mainView() string {
 
 	me, _ := m.reg.StatsFor(m.fp)
 
-	body := m.dashboardView(me, W)
-	if m.showHelp {
+	var body string
+	switch {
+	case m.showHelp:
 		body = m.helpView(W)
+	case m.tab == tabConnections:
+		body = m.connectionsView(W)
+	default:
+		body = m.dashboardView(me, W)
 	}
 
 	// Fixed-height, vertically centered body when the terminal is tall
@@ -66,11 +72,11 @@ func (m Model) mainView() string {
 	}
 
 	frame := lipgloss.JoinVertical(lipgloss.Center,
-		m.header(me, W),
+		m.navbar(W),
 		"",
 		body,
 		"",
-		m.footer(W),
+		m.footer(me, W),
 	)
 	if m.w <= 0 || m.h <= 0 {
 		return frame
@@ -78,43 +84,64 @@ func (m Model) mainView() string {
 	return lipgloss.Place(m.w, m.h, lipgloss.Center, lipgloss.Center, frame)
 }
 
-// ── header ──────────────────────────────────────────────────────────────────
+// ── navbar ──────────────────────────────────────────────────────────────────
 
-// header is a terminal.shop-style boxed bar: the brand, then your connection
-// status. This is the only place connection info appears.
-func (m Model) header(me registry.Stats, W int) string {
+// navbar is a terminal.shop-style boxed bar: the brand, then the views. The
+// active view is highlighted. Labels shorten on narrow terminals.
+func (m Model) navbar(W int) string {
 	t := m.theme
-
-	state := t.Muted.Render("○ idle")
-	if me.Forwards > 0 {
-		state = t.Good.Render("● tunneling")
+	label := func(i int, active bool, marker bool) string {
+		if active {
+			if marker {
+				return t.Accent.Render("▸ " + tabNames[i])
+			}
+			return t.Accent.Render(tabNames[i])
+		}
+		if marker {
+			return t.Muted.Render("  " + tabNames[i])
+		}
+		return t.Muted.Render(tabNames[i])
 	}
-	connStyle := t.Text
-	if me.Conns >= m.reg.MaxConns() {
-		connStyle = t.Warn
-	}
-	cells := []string{
-		t.Brand.Render("tunn.sh"),
-		state,
-		t.Text.Render(fmt.Sprint(me.Forwards)) + t.Muted.Render(plural(me.Forwards, " stream", " streams")),
-		connStyle.Render(fmt.Sprintf("%d/%d", me.Conns, m.reg.MaxConns())) + t.Muted.Render(" ssh"),
-		t.Muted.Render("up ") + t.Text.Render(formatDuration(m.now.Sub(m.start).Seconds())),
-	}
-	// Drop trailing cells until everything fits (brand + state always stay).
-	for len(cells) > 2 && !cellsFit(cells, W) {
-		cells = cells[:len(cells)-1]
-	}
-	return m.boxRow(cells, W)
-}
-
-func cellsFit(cells []string, W int) bool {
-	widths := splitWidth(W, len(cells))
-	for i, c := range cells {
-		if lipgloss.Width(c) > widths[i]-2 {
-			return false
+	var cells []string
+	for _, marker := range []bool{true, false} {
+		cells = []string{t.Brand.Render("tunn.sh")}
+		for i := range tabNames {
+			cells = append(cells, label(i, !m.showHelp && tab(i) == m.tab, marker))
+		}
+		if fitWidths(cells, W) != nil {
+			break
 		}
 	}
-	return true
+	widths := fitWidths(cells, W)
+	if widths == nil { // hopelessly narrow: drop the brand
+		cells = cells[1:]
+		widths = splitWidth(W, len(cells))
+	}
+	return m.boxRowWidths(cells, widths)
+}
+
+// fitWidths sizes cells to their content (plus 1 padding each side) and
+// shares any leftover space evenly. It returns nil if they don't fit in W.
+func fitWidths(cells []string, W int) []int {
+	n := len(cells)
+	avail := W - (n + 1)
+	widths := make([]int, n)
+	used := 0
+	for i, c := range cells {
+		widths[i] = lipgloss.Width(c) + 2
+		used += widths[i]
+	}
+	if used > avail {
+		return nil
+	}
+	extra := avail - used
+	for i := range widths {
+		widths[i] += extra / n
+		if i < extra%n {
+			widths[i]++
+		}
+	}
+	return widths
 }
 
 // splitWidth divides W columns (minus n+1 separators) into n near-equal cells.
@@ -130,10 +157,9 @@ func splitWidth(W, n int) []int {
 	return widths
 }
 
-// boxRow draws cells side by side in a single-line box with separators.
-func (m Model) boxRow(cells []string, W int) string {
+// boxRowWidths draws cells side by side in a single-line box with separators.
+func (m Model) boxRowWidths(cells []string, widths []int) string {
 	b := m.theme.Border
-	widths := splitWidth(W, len(cells))
 	var top, mid, bot strings.Builder
 	top.WriteString(b.Render("┌"))
 	mid.WriteString(b.Render("│"))
@@ -204,6 +230,131 @@ func (m Model) meter(label string, accent lipgloss.Style, rate, capBps float64,
 	return strings.Join([]string{head, bar, spark, foot}, "\n")
 }
 
+// ── connections ─────────────────────────────────────────────────────────────
+
+const destRows = bodyH - 2 // body minus the table header and summary line
+
+// connectionsView is a per-host breakdown of everything you've tunneled.
+func (m Model) connectionsView(W int) string {
+	t := m.theme
+	if len(m.dests) == 0 {
+		return padRight(t.Muted.Render("No connections yet. Open something through the proxy."), W)
+	}
+
+	rows := make([]registry.DestStats, len(m.dests))
+	copy(rows, m.dests)
+	rate := func(d registry.DestStats) float64 {
+		r := m.destRates[d.Host]
+		return r.down + r.up
+	}
+	sort.SliceStable(rows, func(i, j int) bool {
+		a, b := rows[i], rows[j]
+		if ra, rb := rate(a), rate(b); ra != rb {
+			return ra > rb
+		}
+		if a.Active != b.Active {
+			return a.Active > b.Active
+		}
+		if ta, tb := a.DownBytes+a.UpBytes, b.DownBytes+b.UpBytes; ta != tb {
+			return ta > tb
+		}
+		return a.Host < b.Host
+	})
+
+	// Columns, right to left; drop the least important ones when narrow.
+	type col struct {
+		title string
+		w     int
+		cell  func(d registry.DestStats) string
+	}
+	cols := []col{
+		{"LIVE", 5, func(d registry.DestStats) string { return fmt.Sprint(d.Active) }},
+		{"OPENED", 7, func(d registry.DestStats) string { return fmt.Sprint(d.Opened) }},
+		{"↓ NOW", 10, func(d registry.DestStats) string { return speed(m.destRates[d.Host].down) }},
+		{"↓ TOTAL", 10, func(d registry.DestStats) string { return formatBytes(d.DownBytes) }},
+		{"↑ TOTAL", 10, func(d registry.DestStats) string { return formatBytes(d.UpBytes) }},
+	}
+	const minHost = 12
+	fixed := func() int {
+		n := 0
+		for _, c := range cols {
+			n += c.w
+		}
+		return n
+	}
+	for _, drop := range []int{1, 3, 1} { // OPENED, ↑ TOTAL, ↓ NOW
+		if W-2-fixed() >= minHost+2 { // 2 = live marker
+			break
+		}
+		cols = append(cols[:drop], cols[drop+1:]...)
+	}
+	hostW := max(W-2-fixed(), 4)
+
+	line := func(host string, hostStyle lipgloss.Style, cells []string, cellStyle lipgloss.Style) string {
+		var sb strings.Builder
+		sb.WriteString(hostStyle.Render(padRight(truncate(host, hostW-2), hostW)))
+		for i, c := range cells {
+			sb.WriteString(cellStyle.Render(padLeft(c, cols[i].w)))
+		}
+		return sb.String()
+	}
+
+	titles := make([]string, len(cols))
+	for i, c := range cols {
+		titles[i] = c.title
+	}
+	out := []string{line("HOST", t.TableHd, titles, t.TableHd)}
+
+	shown := rows
+	if len(shown) > destRows {
+		shown = shown[:destRows]
+	}
+	for _, d := range shown {
+		hostStyle, cellStyle, mark := t.Muted, t.Muted, "  "
+		if d.Active > 0 {
+			hostStyle, cellStyle, mark = t.Text, t.Text, t.Good.Render("●")+" "
+		}
+		cells := make([]string, len(cols))
+		for i, c := range cols {
+			cells[i] = c.cell(d)
+		}
+		out = append(out, mark+line(d.Host, hostStyle, cells, cellStyle))
+	}
+	// Account for the 2-column live marker in the header row too.
+	out[0] = "  " + out[0]
+
+	summary := fmt.Sprintf("%d %s", len(rows), pluralInt(len(rows), "host", "hosts"))
+	if extra := len(rows) - len(shown); extra > 0 {
+		summary += fmt.Sprintf(" · %d more not shown", extra)
+	}
+	out = append(out, t.Muted.Render(summary))
+
+	block := lipgloss.NewStyle().MaxWidth(W).Render(strings.Join(out, "\n"))
+	return lipgloss.PlaceHorizontal(W, lipgloss.Left, block)
+}
+
+// truncate shortens s to at most w display columns, ending in "…".
+func truncate(s string, w int) string {
+	if w <= 0 {
+		return ""
+	}
+	if lipgloss.Width(s) <= w {
+		return s
+	}
+	r := []rune(s)
+	for len(r) > 0 && lipgloss.Width(string(r))+1 > w {
+		r = r[:len(r)-1]
+	}
+	return string(r) + "…"
+}
+
+func pluralInt(n int, one, many string) string {
+	if n == 1 {
+		return one
+	}
+	return many
+}
+
 // ── help ────────────────────────────────────────────────────────────────────
 
 func (m Model) helpView(W int) string {
@@ -231,16 +382,43 @@ func (m Model) helpView(W int) string {
 
 // ── footer ──────────────────────────────────────────────────────────────────
 
-func (m Model) footer(W int) string {
+func (m Model) footer(me registry.Stats, W int) string {
 	t := m.theme
 	hints := m.keys.ShortHelp()
 	if m.showHelp {
 		hints = []key.Binding{m.keys.Back, m.keys.Quit}
 	}
-	return strings.Join([]string{
-		t.Border.Render(strings.Repeat("─", W)),
-		lipgloss.PlaceHorizontal(W, lipgloss.Center, m.help.ShortHelpView(hints)),
-	}, "\n")
+	h := m.help
+	h.SetWidth(W) // drop trailing hints rather than overflow on narrow terminals
+	right := h.ShortHelpView(hints)
+
+	// Your connection status, left; trailing cells drop until it fits.
+	state := t.Muted.Render("○ idle")
+	if me.Forwards > 0 {
+		state = t.Good.Render("● tunneling")
+	}
+	connStyle := t.Text
+	if me.Conns >= m.reg.MaxConns() {
+		connStyle = t.Warn
+	}
+	cells := []string{
+		state,
+		t.Text.Render(fmt.Sprint(me.Forwards)) + t.Muted.Render(plural(me.Forwards, " stream", " streams")),
+		connStyle.Render(fmt.Sprintf("%d/%d", me.Conns, m.reg.MaxConns())) + t.Muted.Render(" ssh"),
+		t.Muted.Render("up ") + t.Text.Render(formatDuration(m.now.Sub(m.start).Seconds())),
+	}
+	sep := t.Subtle.Render(" · ")
+	left := strings.Join(cells, sep)
+	for len(cells) > 1 && lipgloss.Width(left)+2+lipgloss.Width(right) > W {
+		cells = cells[:len(cells)-1]
+		left = strings.Join(cells, sep)
+	}
+
+	line := justify(left, right, W)
+	if lipgloss.Width(line) > W { // too narrow for both: keys win
+		line = lipgloss.PlaceHorizontal(W, lipgloss.Center, right)
+	}
+	return strings.Join([]string{t.Border.Render(strings.Repeat("─", W)), line}, "\n")
 }
 
 // ── helpers ─────────────────────────────────────────────────────────────────

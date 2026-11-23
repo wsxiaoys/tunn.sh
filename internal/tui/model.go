@@ -5,9 +5,9 @@
 //
 // Layout (see view.go) is a centered, fixed-width frame in the alt screen:
 //
-//   - header: brand + your connection status (state, streams, ssh conns, uptime)
-//   - body:   your download/upload meters, or help (toggled with ?)
-//   - footer: key hints
+//   - navbar: brand + views (overview, connections)
+//   - body:   the active view, or help (toggled with ?)
+//   - footer: your status (state, streams, ssh conns, uptime) + key hints
 package tui
 
 import (
@@ -28,21 +28,34 @@ const historyLen = 240 // seconds of throughput kept for sparklines
 
 type tickMsg time.Time
 
+// tab is the body view selected in the main screen.
+type tab int
+
+const (
+	tabOverview tab = iota
+	tabConnections
+	numTabs
+)
+
+var tabNames = [numTabs]string{"overview", "connections"}
+
 type keyMap struct {
+	Tab  key.Binding
 	Help key.Binding
 	Back key.Binding
 	Quit key.Binding
 }
 
-func (k keyMap) ShortHelp() []key.Binding  { return []key.Binding{k.Help, k.Quit} }
+func (k keyMap) ShortHelp() []key.Binding  { return []key.Binding{k.Tab, k.Help, k.Quit} }
 func (k keyMap) FullHelp() [][]key.Binding { return [][]key.Binding{k.ShortHelp()} }
 
 func defaultKeys() keyMap {
 	return keyMap{
+		Tab:  key.NewBinding(key.WithKeys("tab", "shift+tab"), key.WithHelp("tab", "views")),
 		Help: key.NewBinding(key.WithKeys("?", "h"), key.WithHelp("?", "help")),
 		Back: key.NewBinding(key.WithKeys("esc"), key.WithHelp("esc", "back")),
 		Quit: key.NewBinding(key.WithKeys("q", "ctrl+c"),
-			key.WithHelp("q", "quit (closes tunnel)")),
+			key.WithHelp("q", "quit")),
 	}
 }
 
@@ -57,6 +70,7 @@ type Model struct {
 	help  help.Model
 
 	showHelp bool
+	tab      tab
 	phase    phase
 	frame    int // animation frame within the current phase
 	w, h     int
@@ -68,7 +82,14 @@ type Model struct {
 	lastAt           time.Time
 	downRate, upRate float64
 	downHist, upHist []float64
+
+	// Per-destination-host breakdown, refreshed every tick.
+	dests     []registry.DestStats
+	destRates map[string]destRate
 }
+
+// destRate is the measured throughput to one destination host.
+type destRate struct{ down, up float64 }
 
 // New builds a Model for an SSH session.
 func New(sess ssh.Session, reg *registry.Registry) Model {
@@ -148,6 +169,12 @@ func (m Model) Update(msg tea.Msg) (tea.Model, tea.Cmd) {
 			return m, tea.Quit
 		case m.phase != phaseMain:
 			return m.skip(), nil // the running animTick carries on
+		case key.Matches(msg, m.keys.Tab):
+			step := tab(1)
+			if msg.String() == "shift+tab" {
+				step = numTabs - 1
+			}
+			m.tab, m.showHelp = (m.tab+step)%numTabs, false
 		case key.Matches(msg, m.keys.Help):
 			m.showHelp = !m.showHelp
 		case key.Matches(msg, m.keys.Back):
@@ -191,6 +218,28 @@ func (m *Model) sample(now time.Time) {
 			m.upRate = nonNegative(float64(cur.UpBytes-m.last.UpBytes) / dt)
 		}
 	}
+	dests := m.reg.DestsFor(m.fp)
+	rates := make(map[string]destRate, len(dests))
+	if !m.lastAt.IsZero() {
+		if dt := now.Sub(m.lastAt).Seconds(); dt > 0 {
+			prev := make(map[string]registry.DestStats, len(m.dests))
+			for _, d := range m.dests {
+				prev[d.Host] = d
+			}
+			for _, d := range dests {
+				p, ok := prev[d.Host]
+				if !ok {
+					// New host since the last tick: count everything so far.
+					p = registry.DestStats{}
+				}
+				rates[d.Host] = destRate{
+					down: nonNegative(float64(d.DownBytes-p.DownBytes) / dt),
+					up:   nonNegative(float64(d.UpBytes-p.UpBytes) / dt),
+				}
+			}
+		}
+	}
+	m.dests, m.destRates = dests, rates
 	m.last, m.lastAt = cur, now
 	m.downHist = pushHist(m.downHist, m.downRate)
 	m.upHist = pushHist(m.upHist, m.upRate)

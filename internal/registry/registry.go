@@ -44,6 +44,103 @@ type Key struct {
 	forwards  atomic.Int64
 	downBytes atomic.Int64
 	upBytes   atomic.Int64
+
+	// dests breaks traffic down by destination host, guarded by destMu.
+	destMu sync.Mutex
+	dests  map[string]*Dest
+}
+
+// MaxDests bounds the per-key destination table. When full, the least
+// recently used idle host is evicted.
+const MaxDests = 256
+
+// Dest is the per-destination-host traffic counter for one key.
+type Dest struct {
+	Host string
+
+	active   atomic.Int64 // live channels to this host
+	opened   atomic.Int64 // channels ever opened to this host
+	down, up atomic.Int64 // cumulative bytes
+	lastSeen atomic.Int64 // unix nanos of the last open/close/traffic
+}
+
+// AddDown records bytes received from the destination.
+func (d *Dest) AddDown(n int64) { d.down.Add(n); d.touch() }
+
+// AddUp records bytes sent to the destination.
+func (d *Dest) AddUp(n int64) { d.up.Add(n); d.touch() }
+
+// Close marks one channel to the destination as finished.
+func (d *Dest) Close() { d.active.Add(-1); d.touch() }
+
+func (d *Dest) touch() { d.lastSeen.Store(time.Now().UnixNano()) }
+
+// OpenDest registers a new channel to host and returns its counter. The
+// caller must call Close on the returned Dest when the channel ends.
+func (k *Key) OpenDest(host string) *Dest {
+	k.destMu.Lock()
+	defer k.destMu.Unlock()
+	if k.dests == nil {
+		k.dests = make(map[string]*Dest)
+	}
+	d := k.dests[host]
+	if d == nil {
+		if len(k.dests) >= MaxDests {
+			k.evictLocked()
+		}
+		d = &Dest{Host: host}
+		k.dests[host] = d
+	}
+	d.active.Add(1)
+	d.opened.Add(1)
+	d.touch()
+	return d
+}
+
+// evictLocked drops the least recently seen idle destination.
+func (k *Key) evictLocked() {
+	var victim string
+	var oldest int64
+	for h, d := range k.dests {
+		if d.active.Load() > 0 {
+			continue
+		}
+		if ls := d.lastSeen.Load(); victim == "" || ls < oldest {
+			victim, oldest = h, ls
+		}
+	}
+	if victim != "" {
+		delete(k.dests, victim)
+	}
+}
+
+// DestStats is a read-only snapshot of one destination host.
+type DestStats struct {
+	Host      string
+	Active    int64
+	Opened    int64
+	DownBytes int64
+	UpBytes   int64
+	LastSeen  time.Time
+}
+
+// Dests returns a snapshot of the key's destinations, sorted by host.
+func (k *Key) Dests() []DestStats {
+	k.destMu.Lock()
+	defer k.destMu.Unlock()
+	out := make([]DestStats, 0, len(k.dests))
+	for _, d := range k.dests {
+		out = append(out, DestStats{
+			Host:      d.Host,
+			Active:    d.active.Load(),
+			Opened:    d.opened.Load(),
+			DownBytes: d.down.Load(),
+			UpBytes:   d.up.Load(),
+			LastSeen:  time.Unix(0, d.lastSeen.Load()),
+		})
+	}
+	sort.Slice(out, func(i, j int) bool { return out[i].Host < out[j].Host })
+	return out
 }
 
 // AddForward adjusts the count of live direct-tcpip channels for the key.
@@ -133,6 +230,15 @@ func (r *Registry) Get(fingerprint string) (*Key, bool) {
 	defer r.mu.Unlock()
 	k, ok := r.keys[fingerprint]
 	return k, ok
+}
+
+// DestsFor returns the destination breakdown for one fingerprint.
+func (r *Registry) DestsFor(fingerprint string) []DestStats {
+	k, ok := r.Get(fingerprint)
+	if !ok {
+		return nil
+	}
+	return k.Dests()
 }
 
 // Stats is a read-only snapshot of one key's live state.

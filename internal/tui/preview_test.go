@@ -4,6 +4,9 @@ import (
 	"fmt"
 	"os"
 	"testing"
+	"time"
+
+	tea "charm.land/bubbletea/v2"
 )
 
 // TestPreview prints each tab to stdout (run via `make preview`).
@@ -27,6 +30,22 @@ func TestPreview(t *testing.T) {
 		s.frame = f
 		fmt.Println(s.render())
 	}
+	k, _ := m.reg.Get(m.fp)
+	for i, h := range []string{"github.com", "api.openai.com", "objects.githubusercontent.com", "example.com"} {
+		d := k.OpenDest(h)
+		d.AddDown(int64(40_000 >> i))
+		d.AddUp(int64(4_000 >> i))
+		if i == 3 {
+			d.Close()
+		}
+	}
+	m.sample(m.lastAt.Add(time.Second))
 	fmt.Println(m.render())
+	mm, _ := m.Update(tea.KeyPressMsg{Code: tea.KeyTab})
+	c := mm.(Model)
+	fmt.Println(c.render())
+	n := c
+	n.w = 44
+	fmt.Println(n.render())
 	fmt.Println(press(m, "?").render())
 }

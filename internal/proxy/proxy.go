@@ -81,9 +81,11 @@ func (h *Handler) Handle(_ *ssh.Server, _ *gossh.ServerConn, newChan gossh.NewCh
 		remote:  ctx.RemoteAddr(),
 	}
 
+	dest := key.OpenDest(d.DestAddr)
+	defer dest.Close()
 	key.AddForward(1)
 	defer key.AddForward(-1)
-	h.proxy(ctx, key, client, dconn)
+	h.proxy(ctx, key, dest, client, dconn)
 }
 
 // proxy pumps bytes in both directions with half-close awareness.
@@ -91,9 +93,9 @@ func (h *Handler) Handle(_ *ssh.Server, _ *gossh.ServerConn, newChan gossh.NewCh
 // Upload (client -> dest) is throttled by key.Up, download (dest -> client) by
 // key.Down. Each direction reads through its limiter exactly once, so the two
 // directions never double-count.
-func (h *Handler) proxy(ctx context.Context, key *registry.Key, client, dest net.Conn) {
-	up := &throttleConn{Conn: client, ctx: ctx, read: key.Up, onBytes: func(n int) { key.AddUp(int64(n)) }}
-	down := &throttleConn{Conn: dest, ctx: ctx, read: key.Down, onBytes: func(n int) { key.AddDown(int64(n)) }}
+func (h *Handler) proxy(ctx context.Context, key *registry.Key, d *registry.Dest, client, dest net.Conn) {
+	up := &throttleConn{Conn: client, ctx: ctx, read: key.Up, onBytes: func(n int) { key.AddUp(int64(n)); d.AddUp(int64(n)) }}
+	down := &throttleConn{Conn: dest, ctx: ctx, read: key.Down, onBytes: func(n int) { key.AddDown(int64(n)); d.AddDown(int64(n)) }}
 
 	done := make(chan struct{})
 	go func() {

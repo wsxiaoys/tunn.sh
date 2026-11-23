@@ -116,11 +116,12 @@ func TestFrameCentered(t *testing.T) {
 func TestDashboard(t *testing.T) {
 	v := plain(newTestModel(t, 100, 40))
 	for _, want := range [][]string{
-		{"tunn.sh", "● tunneling", "2 streams", "1/3 ssh", "up "},
+		{"tunn.sh", "▸ overview", "connections"},
+		{"● tunneling", "2 streams", "1/3 ssh", "up ", "? help", "q quit"},
 		{"↓ download", "48 KB/s / 64 KB/s"},
 		{"↑ upload", "4 KB/s / 16 KB/s"},
 		{"█", "75%"},
-		{"? help", "q quit"},
+		{"? help", "tab views", "q quit"},
 	} {
 		if !lineWith(v, want...) {
 			t.Errorf("dashboard: %q not on one line:\n%s", want, v)
@@ -129,7 +130,7 @@ func TestDashboard(t *testing.T) {
 }
 
 // One key is one user: the screen is only about you. Connection info appears
-// exactly once (the header), and nothing refers to keys or other users.
+// exactly once (the footer), and nothing refers to keys or other users.
 func TestNoDuplicationOrKeyConcept(t *testing.T) {
 	m := newTestModel(t, 100, 40)
 	for name, v := range map[string]string{"dashboard": plain(m), "help": plain(press(m, "?"))} {
@@ -301,5 +302,63 @@ func TestKeySkipsIntro(t *testing.T) {
 	// q still quits from the splash.
 	if _, cmd := NewModel(reg, testKey).Update(tea.KeyPressMsg{Code: 'q', Text: "q"}); cmd == nil {
 		t.Fatal("q on splash should quit")
+	}
+}
+
+func TestConnectionsTab(t *testing.T) {
+	m := newTestModel(t, 100, 40)
+	k, _ := m.reg.Get(testKey)
+	gh := k.OpenDest("github.com")
+	gh.AddDown(30_000)
+	gh.AddUp(1_000)
+	ex := k.OpenDest("example.com")
+	ex.AddDown(500)
+	ex.Close()
+	m.sample(m.lastAt.Add(time.Second))
+
+	if v := plain(m); !lineWith(v, "tunn.sh", "▸ overview", "connections") || strings.Contains(v, "github.com") {
+		t.Errorf("overview should show tabs but no hosts:\n%s", v)
+	}
+	pressTab := func(m Model, mod tea.KeyMod) Model {
+		mm, _ := m.Update(tea.KeyPressMsg{Code: tea.KeyTab, Mod: mod})
+		return mm.(Model)
+	}
+	d := pressTab(m, 0)
+	if d.tab != tabConnections || pressTab(d, 0).tab != tabOverview || pressTab(m, tea.ModShift).tab != tabConnections {
+		t.Fatal("tab / shift+tab should cycle views")
+	}
+	if h := pressTab(press(m, "?"), 0); h.showHelp || h.tab != tabConnections {
+		t.Fatal("tab should leave help")
+	}
+	if press(m, "c").tab != tabOverview {
+		t.Fatal("letter keys should not switch views")
+	}
+	v := plain(d)
+	for _, want := range [][]string{
+		{"overview", "▸ connections"},
+		{"HOST", "LIVE", "↓ NOW", "↓ TOTAL", "↑ TOTAL"},
+		{"● github.com", "1", "30 KB/s", "30.0 KB", "1.0 KB"},
+		{"example.com", "0", "500 B"},
+		{"2 hosts"},
+	} {
+		if !lineWith(v, want...) {
+			t.Errorf("connections: %q not on one line:\n%s", want, v)
+		}
+	}
+	if strings.Index(v, "github.com") > strings.Index(v, "example.com") {
+		t.Error("busiest host should be listed first")
+	}
+	for _, sz := range [][2]int{{40, 30}, {60, 30}, {80, 24}} {
+		dm := d
+		dm.w, dm.h = sz[0], sz[1]
+		lines := strings.Split(dm.render(), "\n")
+		if len(lines) != sz[1] {
+			t.Errorf("%v: %d lines", sz, len(lines))
+		}
+		for i, l := range lines {
+			if lipgloss.Width(l) > sz[0] {
+				t.Errorf("%v: line %d is %d cols", sz, i, lipgloss.Width(l))
+			}
+		}
 	}
 }
