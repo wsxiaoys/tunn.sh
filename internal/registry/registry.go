@@ -5,6 +5,7 @@ package registry
 import (
 	"sort"
 	"sync"
+	"sync/atomic"
 	"time"
 
 	"golang.org/x/time/rate"
@@ -36,8 +37,26 @@ type Key struct {
 	Down *rate.Limiter
 	Up   *rate.Limiter
 
-	conns int
+	// conns is the number of authenticated SSH transports, guarded by
+	// Registry.mu. forwards and the byte counters are touched on the data path
+	// and are therefore atomic.
+	conns     int
+	forwards  atomic.Int64
+	downBytes atomic.Int64
+	upBytes   atomic.Int64
 }
+
+// AddForward adjusts the count of live direct-tcpip channels for the key.
+func (k *Key) AddForward(delta int64) { k.forwards.Add(delta) }
+
+// Forwards returns the number of live direct-tcpip channels for the key.
+func (k *Key) Forwards() int64 { return k.forwards.Load() }
+
+// AddDown records bytes copied server -> client through this key.
+func (k *Key) AddDown(n int64) { k.downBytes.Add(n) }
+
+// AddUp records bytes copied client -> server through this key.
+func (k *Key) AddUp(n int64) { k.upBytes.Add(n) }
 
 // Registry is a concurrency-safe map of fingerprint -> *Key.
 type Registry struct {
@@ -120,8 +139,14 @@ func (r *Registry) Get(fingerprint string) (*Key, bool) {
 type Stats struct {
 	Fingerprint     string
 	Conns           int
+	Forwards        int64
 	DownBytesPerSec float64
 	UpBytesPerSec   float64
+
+	// DownBytes / UpBytes are cumulative counters, used by the UI to derive
+	// live throughput by sampling over time.
+	DownBytes int64
+	UpBytes   int64
 }
 
 // Snapshot returns a sorted snapshot of all known keys.
@@ -134,8 +159,11 @@ func (r *Registry) Snapshot() []Stats {
 		out = append(out, Stats{
 			Fingerprint:     k.Fingerprint,
 			Conns:           k.conns,
+			Forwards:        k.forwards.Load(),
 			DownBytesPerSec: limiterRate(k.Down),
 			UpBytesPerSec:   limiterRate(k.Up),
+			DownBytes:       k.downBytes.Load(),
+			UpBytes:         k.upBytes.Load(),
 		})
 	}
 	sort.Slice(out, func(i, j int) bool {

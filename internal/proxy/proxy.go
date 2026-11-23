@@ -80,6 +80,9 @@ func (h *Handler) Handle(_ *ssh.Server, _ *gossh.ServerConn, newChan gossh.NewCh
 		local:   ctx.LocalAddr(),
 		remote:  ctx.RemoteAddr(),
 	}
+
+	key.AddForward(1)
+	defer key.AddForward(-1)
 	h.proxy(ctx, key, client, dconn)
 }
 
@@ -89,8 +92,8 @@ func (h *Handler) Handle(_ *ssh.Server, _ *gossh.ServerConn, newChan gossh.NewCh
 // key.Down. Each direction reads through its limiter exactly once, so the two
 // directions never double-count.
 func (h *Handler) proxy(ctx context.Context, key *registry.Key, client, dest net.Conn) {
-	up := &throttleConn{Conn: client, ctx: ctx, read: key.Up}
-	down := &throttleConn{Conn: dest, ctx: ctx, read: key.Down}
+	up := &throttleConn{Conn: client, ctx: ctx, read: key.Up, onBytes: func(n int) { key.AddUp(int64(n)) }}
+	down := &throttleConn{Conn: dest, ctx: ctx, read: key.Down, onBytes: func(n int) { key.AddDown(int64(n)) }}
 
 	done := make(chan struct{})
 	go func() {
@@ -135,15 +138,21 @@ func closeWrite(c net.Conn) {
 // preserves CloseWrite so half-close survives the wrapper.
 type throttleConn struct {
 	net.Conn
-	ctx  context.Context
-	read *rate.Limiter
+	ctx     context.Context
+	read    *rate.Limiter
+	onBytes func(int)
 }
 
 func (c *throttleConn) Read(p []byte) (int, error) {
 	n, err := c.Conn.Read(p)
-	if n > 0 && c.read != nil {
-		if werr := waitN(c.ctx, c.read, n); werr != nil {
-			return n, werr
+	if n > 0 {
+		if c.onBytes != nil {
+			c.onBytes(n)
+		}
+		if c.read != nil {
+			if werr := waitN(c.ctx, c.read, n); werr != nil {
+				return n, werr
+			}
 		}
 	}
 	return n, err

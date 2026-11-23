@@ -28,7 +28,7 @@ func TestViewUsesLFOnly(t *testing.T) {
 	if strings.ContainsRune(v, '\r') {
 		t.Fatalf("View() contains a carriage return; Bubble Tea will erase each line.\nView:\n%q", v)
 	}
-	for _, want := range []string{"tunn.sh", "download cap", "upload cap", "max conns", "active keys"} {
+	for _, want := range []string{"tunn.sh", "download cap", "upload cap", "max conns", "forwarding", "keys:"} {
 		if !strings.Contains(v, want) {
 			t.Errorf("View() missing %q:\n%s", want, v)
 		}

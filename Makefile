@@ -10,7 +10,7 @@ HOST_KEY    ?= .dev/host_ed25519
 ALLOWED_KEYS?=
 DOWN        ?= 10kbps
 UP          ?= 10kbps
-MAX_CONNS   ?= 1
+MAX_CONNS   ?= 3
 TUI         ?= true
 
 FLAGS = -addr=$(ADDR) -host-key=$(HOST_KEY) -allowed-keys=$(ALLOWED_KEYS) \
