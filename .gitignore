@@ -1,0 +1,12 @@
+# build artifacts
+/bin/
+/bin
+
+# local dev state (host key, client keys)
+/.dev/
+
+# go test binaries
+*.test
+
+# macOS
+.DS_Store
