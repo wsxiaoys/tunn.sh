@@ -70,9 +70,10 @@ func lineWith(v string, parts ...string) bool {
 // Bubble Tea renders View itself; a "\r" would make its erase-to-EOL wipe the
 // line just drawn (a blank screen in the MVP).
 func TestViewUsesLFOnly(t *testing.T) {
-	for _, tb := range []string{"d", "k", "?"} {
-		if v := press(newTestModel(t, 120, 40), tb).render(); strings.ContainsRune(v, '\r') {
-			t.Fatalf("tab %s: view contains a carriage return", tb)
+	m := newTestModel(t, 120, 40)
+	for _, v := range []string{m.render(), press(m, "?").render()} {
+		if strings.ContainsRune(v, '\r') {
+			t.Fatal("view contains a carriage return")
 		}
 	}
 }
@@ -81,15 +82,15 @@ func TestViewUsesLFOnly(t *testing.T) {
 func TestViewFitsTerminal(t *testing.T) {
 	for _, sz := range [][2]int{{40, 30}, {60, 30}, {80, 24}, {100, 40}, {200, 60}} {
 		w, h := sz[0], sz[1]
-		for _, tb := range []string{"d", "k", "?"} {
-			v := press(newTestModel(t, w, h), tb).render()
+		m := newTestModel(t, w, h)
+		for name, v := range map[string]string{"dashboard": m.render(), "help": press(m, "?").render()} {
 			lines := strings.Split(v, "\n")
 			if len(lines) != h {
-				t.Errorf("%dx%d tab %s: %d lines, want %d", w, h, tb, len(lines), h)
+				t.Errorf("%dx%d %s: %d lines, want %d", w, h, name, len(lines), h)
 			}
 			for i, line := range lines {
 				if got := lipgloss.Width(line); got > w {
-					t.Errorf("%dx%d tab %s: line %d is %d cols", w, h, tb, i, got)
+					t.Errorf("%dx%d %s: line %d is %d cols", w, h, name, i, got)
 				}
 			}
 		}
@@ -104,49 +105,76 @@ func TestFrameCentered(t *testing.T) {
 			l := len(line) - len(strings.TrimLeft(line, " "))
 			r := len(line) - len(strings.TrimRight(line, " "))
 			if d := l - r; d < -1 || d > 1 {
-				t.Fatalf("tab bar not centered: left %d right %d", l, r)
+				t.Fatalf("header not centered: left %d right %d", l, r)
 			}
 			return
 		}
 	}
-	t.Fatal("no tab bar found")
+	t.Fatal("no header found")
 }
 
 func TestDashboard(t *testing.T) {
 	v := plain(newTestModel(t, 100, 40))
 	for _, want := range [][]string{
-		{"tunn.sh", "d dashboard", "k keys", "? help"},
+		{"tunn.sh", "● tunneling", "2 streams", "1/3 ssh", "up "},
 		{"↓ download", "48 KB/s / 64 KB/s"},
 		{"↑ upload", "4 KB/s / 16 KB/s"},
 		{"█", "75%"},
-		{"● tunneling"},
-		{"GswFiMWpA17l", "1/3 ssh", "2 streams"},
+		{"? help", "q quit"},
 	} {
 		if !lineWith(v, want...) {
 			t.Errorf("dashboard: %q not on one line:\n%s", want, v)
 		}
 	}
-	// No duplicated per-key table on the dashboard.
-	if strings.Contains(v, "CONNS") {
-		t.Error("dashboard should not include the keys table")
+}
+
+// One key is one user: the screen is only about you. Connection info appears
+// exactly once (the header), and nothing refers to keys or other users.
+func TestNoDuplicationOrKeyConcept(t *testing.T) {
+	m := newTestModel(t, 100, 40)
+	for name, v := range map[string]string{"dashboard": plain(m), "help": plain(press(m, "?"))} {
+		for _, word := range []string{"streams", "/3 ssh"} {
+			if c := strings.Count(v, word); c != 1 {
+				t.Errorf("%s: %q appears %d times, want once", name, word, c)
+			}
+		}
+		for _, banned := range []string{"KEY", "keys", "per key", "(you)", "CONNS"} {
+			if strings.Contains(v, banned) {
+				t.Errorf("%s: mentions %q", name, banned)
+			}
+		}
 	}
 }
 
-func TestTabs(t *testing.T) {
+// Other users' traffic never shows up on your screen.
+func TestOnlyYourTraffic(t *testing.T) {
 	m := newTestModel(t, 100, 40)
-	if v := plain(press(m, "k")); !lineWith(v, "KEY", "CONNS", "STREAMS") || !lineWith(v, "GswFiMWpA17l", "(you)", "48 KB/s") {
-		t.Errorf("keys tab:\n%s", v)
+	other, _ := m.reg.Acquire("SHA256:someone-else")
+	other.AddForward(5)
+	other.AddDown(1_000_000)
+	m.sample(m.lastAt.Add(time.Second))
+	v := plain(m)
+	if !lineWith(v, "2 streams") || strings.Contains(v, "someone") || strings.Contains(v, "7 streams") {
+		t.Errorf("view leaked another user's state:\n%s", v)
 	}
-	if v := plain(press(m, "?")); !lineWith(v, "proxy only", "ssh -N -D") || !lineWith(v, "download cap", "64 KB/s") {
-		t.Errorf("help tab:\n%s", v)
+	if m.downRate != 0 {
+		t.Errorf("downRate = %v, want 0 (only the other user downloaded)", m.downRate)
 	}
-	// tab cycles dashboard → keys → help → dashboard.
-	mm, _ := m.Update(tea.KeyPressMsg{Code: tea.KeyTab})
-	if mm.(Model).tab != tabKeys {
-		t.Error("tab did not advance")
+}
+
+func TestHelpToggle(t *testing.T) {
+	m := newTestModel(t, 100, 40)
+	h := press(m, "?")
+	v := plain(h)
+	if !lineWith(v, "proxy only", "ssh -N -D") || !lineWith(v, "download", "64 KB/s") || !lineWith(v, "esc back") {
+		t.Errorf("help:\n%s", v)
 	}
-	if press(press(m, "?"), "d").tab != tabDashboard {
-		t.Error("d did not return to dashboard")
+	if lineWith(v, "↓ download") {
+		t.Error("help should replace the meters")
+	}
+	mm, _ := h.Update(tea.KeyPressMsg{Code: tea.KeyEscape})
+	if mm.(Model).showHelp || press(h, "?").showHelp {
+		t.Error("esc / ? should close help")
 	}
 }
 
@@ -182,24 +210,39 @@ func TestLightBackgroundSwitchesTheme(t *testing.T) {
 	}
 }
 
-// The tunnel stays within the centered tunnelScale portion of the screen.
-func TestTunnelIsInset(t *testing.T) {
+// The transition is calm: the logo fades in place (no extra shapes), then the
+// dashboard opens from the middle; it never draws anything the final
+// dashboard doesn't have.
+func TestTransition(t *testing.T) {
 	reg := registry.New(registry.Config{MaxConns: 1})
 	m := NewModel(reg, testKey)
-	m.w, m.h, m.phase = 100, 30, phaseTunnel
-	for f := 0; f < tunnelFrames; f++ {
+	m.w, m.h, m.phase = 100, 30, phaseTransition
+	final := plain(func() Model { f := m; f.phase = phaseMain; return f }())
+	finalLines := strings.Split(final, "\n")
+	for f := 0; f < transitionFrames; f++ {
 		m.frame = f
-		lines := strings.Split(plain(m), "\n")
-		for y, l := range lines {
-			if y < 4 || y >= len(lines)-4 {
-				if strings.TrimSpace(l) != "" {
-					t.Fatalf("frame %d: tunnel drawn on edge row %d: %q", f, y, l)
-				}
-			}
-			if strings.TrimSpace(l[:min(len(l), 10)]) != "" {
-				t.Fatalf("frame %d: tunnel drawn in left margin on row %d", f, y)
+		v := plain(m)
+		for _, box := range []string{"┏", "╭", "┃"} {
+			if strings.Contains(v, box) {
+				t.Fatalf("frame %d draws %q", f, box)
 			}
 		}
+		if f < fadeFrames {
+			if !strings.Contains(v, "████████╗") {
+				t.Fatalf("frame %d: logo missing during fade", f)
+			}
+			continue
+		}
+		for y, l := range strings.Split(v, "\n") {
+			if strings.TrimSpace(l) != "" && l != finalLines[y] {
+				t.Fatalf("frame %d row %d differs from the dashboard:\n%q\n%q", f, y, l, finalLines[y])
+			}
+		}
+	}
+	// Last frame is the full dashboard.
+	m.frame = transitionFrames - 1
+	if plain(m) != final {
+		t.Error("transition does not end on the dashboard")
 	}
 }
 
@@ -212,7 +255,7 @@ func TestSplashStartsAndAutoAdvances(t *testing.T) {
 		t.Fatal("should start on the splash")
 	}
 	seen := map[phase]bool{}
-	for i := 0; i < holdEnd+tunnelFrames+5 && m.phase != phaseMain; i++ {
+	for i := 0; i < holdEnd+transitionFrames+5 && m.phase != phaseMain; i++ {
 		seen[m.phase] = true
 		v := m.render()
 		lines := strings.Split(v, "\n")
@@ -227,7 +270,7 @@ func TestSplashStartsAndAutoAdvances(t *testing.T) {
 		mm, _ = m.Update(animMsg{})
 		m = mm.(Model)
 	}
-	if m.phase != phaseMain || !seen[phaseSplash] || !seen[phaseTunnel] {
+	if m.phase != phaseMain || !seen[phaseSplash] || !seen[phaseTransition] {
 		t.Fatalf("timeline did not run splash → tunnel → main (ended in %d)", m.phase)
 	}
 }
@@ -249,11 +292,11 @@ func TestSplashShowsLogo(t *testing.T) {
 func TestKeySkipsIntro(t *testing.T) {
 	reg := registry.New(registry.Config{MaxConns: 1})
 	m := press(NewModel(reg, testKey), "x")
-	if m.phase != phaseTunnel {
-		t.Fatal("key on splash should start the tunnel")
+	if m.phase != phaseTransition {
+		t.Fatal("key on splash should start the transition")
 	}
 	if m = press(m, "x"); m.phase != phaseMain {
-		t.Fatal("key in tunnel should land on the dashboard")
+		t.Fatal("key in transition should land on the dashboard")
 	}
 	// q still quits from the splash.
 	if _, cmd := NewModel(reg, testKey).Update(tea.KeyPressMsg{Code: 'q', Text: "q"}); cmd == nil {

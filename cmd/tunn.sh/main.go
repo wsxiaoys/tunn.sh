@@ -3,11 +3,14 @@
 package main
 
 import (
+	"context"
 	"flag"
 	"fmt"
 	"log"
 	"os"
+	"os/signal"
 	"path/filepath"
+	"syscall"
 
 	"charm.land/ssh"
 
@@ -75,6 +78,15 @@ func main() {
 	log.Printf("tunn.sh listening on %s", *addr)
 	log.Printf("  down=%s up=%s max-conns=%d", config.FormatRate(downBps), config.FormatRate(upBps), *maxConns)
 	log.Printf("  auth: %s", authMode)
+
+	// Stop on SIGINT/SIGTERM: close the listener and all live sessions.
+	ctx, stop := signal.NotifyContext(context.Background(), os.Interrupt, syscall.SIGTERM)
+	defer stop()
+	go func() {
+		<-ctx.Done()
+		log.Printf("shutting down")
+		_ = srv.SSH.Close()
+	}()
 
 	if err := srv.SSH.ListenAndServe(); err != nil && err != ssh.ErrServerClosed {
 		log.Fatalf("serve: %v", err)

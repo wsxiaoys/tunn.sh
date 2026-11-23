@@ -50,22 +50,21 @@ func newPalette(isDark bool) Palette {
 type Theme struct {
 	P Palette
 
-	Brand     lipgloss.Style
-	TabActive lipgloss.Style
-	Key       lipgloss.Style
-	Border    lipgloss.Style
-	Text      lipgloss.Style
-	Bold      lipgloss.Style
-	Big       lipgloss.Style
-	Muted     lipgloss.Style
-	Subtle    lipgloss.Style
-	Good      lipgloss.Style
-	Warn      lipgloss.Style
-	Bad       lipgloss.Style
-	Down      lipgloss.Style
-	Up        lipgloss.Style
-	Accent    lipgloss.Style
-	TableHd   lipgloss.Style
+	Brand   lipgloss.Style
+	Key     lipgloss.Style
+	Border  lipgloss.Style
+	Text    lipgloss.Style
+	Bold    lipgloss.Style
+	Big     lipgloss.Style
+	Muted   lipgloss.Style
+	Subtle  lipgloss.Style
+	Good    lipgloss.Style
+	Warn    lipgloss.Style
+	Bad     lipgloss.Style
+	Down    lipgloss.Style
+	Up      lipgloss.Style
+	Accent  lipgloss.Style
+	TableHd lipgloss.Style
 }
 
 // NewTheme builds the styles for a dark or light terminal background.
@@ -73,23 +72,22 @@ func NewTheme(isDark bool) Theme {
 	p := newPalette(isDark)
 	s := lipgloss.NewStyle
 	return Theme{
-		P:         p,
-		Brand:     s().Foreground(p.BrandHi).Bold(true),
-		TabActive: s().Foreground(p.BrandHi).Bold(true).Underline(true),
-		Key:       s().Foreground(p.BrandHi).Bold(true),
-		Border:    s().Foreground(p.Subtle),
-		Text:      s().Foreground(p.Text),
-		Bold:      s().Foreground(p.Text).Bold(true),
-		Big:       s().Foreground(p.Text).Bold(true),
-		Muted:     s().Foreground(p.Muted),
-		Subtle:    s().Foreground(p.Subtle),
-		Good:      s().Foreground(p.Good),
-		Warn:      s().Foreground(p.Warn),
-		Bad:       s().Foreground(p.Bad),
-		Down:      s().Foreground(p.Down).Bold(true),
-		Up:        s().Foreground(p.Up).Bold(true),
-		Accent:    s().Foreground(p.BrandHi).Bold(true),
-		TableHd:   s().Foreground(p.Muted).Bold(true),
+		P:       p,
+		Brand:   s().Foreground(p.BrandHi).Bold(true),
+		Key:     s().Foreground(p.BrandHi).Bold(true),
+		Border:  s().Foreground(p.Subtle),
+		Text:    s().Foreground(p.Text),
+		Bold:    s().Foreground(p.Text).Bold(true),
+		Big:     s().Foreground(p.Text).Bold(true),
+		Muted:   s().Foreground(p.Muted),
+		Subtle:  s().Foreground(p.Subtle),
+		Good:    s().Foreground(p.Good),
+		Warn:    s().Foreground(p.Warn),
+		Bad:     s().Foreground(p.Bad),
+		Down:    s().Foreground(p.Down).Bold(true),
+		Up:      s().Foreground(p.Up).Bold(true),
+		Accent:  s().Foreground(p.BrandHi).Bold(true),
+		TableHd: s().Foreground(p.Muted).Bold(true),
 	}
 }
 

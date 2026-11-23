@@ -98,7 +98,10 @@ func sessionMiddleware(reg *registry.Registry, enableTUI bool) wish.Middleware {
 		// environment/TERM and downsamples styles automatically; alt screen is
 		// requested declaratively by the view.
 		bt = wishtea.Middleware(func(sess ssh.Session) (tea.Model, []tea.ProgramOption) {
-			return tui.New(sess, reg), nil
+			// Bubble Tea installs SIGINT/SIGTERM handlers by default. Over
+			// SSH those would trap the *server's* signals while anyone is
+			// connected, making the process unkillable without SIGKILL.
+			return tui.New(sess, reg), []tea.ProgramOption{tea.WithoutSignalHandler()}
 		})
 	}
 	return func(next ssh.Handler) ssh.Handler {
@@ -123,10 +126,10 @@ func sessionMiddleware(reg *registry.Registry, enableTUI bool) wish.Middleware {
 func writeStatus(sess ssh.Session, reg *registry.Registry) {
 	down, up := reg.Limits()
 	fmt.Fprintf(sess, "tunn.sh\r\n")
-	fmt.Fprintf(sess, "download cap: %s\r\n", config.FormatRate(down))
-	fmt.Fprintf(sess, "upload cap:   %s\r\n", config.FormatRate(up))
-	fmt.Fprintf(sess, "max conns:    %d per key\r\n", reg.MaxConns())
+	fmt.Fprintf(sess, "download:     %s\r\n", config.FormatRate(down))
+	fmt.Fprintf(sess, "upload:       %s\r\n", config.FormatRate(up))
+	fmt.Fprintf(sess, "ssh sessions: up to %d at once\r\n", reg.MaxConns())
 	if pk, ok := sess.Context().Value(ssh.ContextKeyPublicKey).(ssh.PublicKey); ok {
-		fmt.Fprintf(sess, "key:          %s\r\n", gossh.FingerprintSHA256(pk))
+		fmt.Fprintf(sess, "you are:      %s\r\n", gossh.FingerprintSHA256(pk))
 	}
 }

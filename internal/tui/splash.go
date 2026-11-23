@@ -14,26 +14,26 @@ import (
 //
 //	[0, revealEnd)        logo sweeps in left→right with a light shimmer
 //	[revealEnd, holdEnd)  hold; "press any key" blinks; then auto-continue
-//	tunnel: tunnelFrames  rings fly outward ("through the tunnel") → dashboard
+//	transition:           logo fades into the background (fadeFrames), then
+//	                      the dashboard opens from the middle row outward
+//	                      (openFrames)
 //
-// Any key during the splash jumps straight to the tunnel; any key during the
-// tunnel jumps to the dashboard.
+// Any key during the splash starts the transition; any key during the
+// transition jumps to the dashboard.
 const (
-	animInterval = 40 * time.Millisecond // 25 fps
-	revealEnd    = 25
-	holdEnd      = 65
-	tunnelFrames = 18
-
-	// tunnelScale bounds the transition to a centered portion of the screen
-	// rather than running edge to edge.
-	tunnelScale = 0.7
+	animInterval     = 40 * time.Millisecond // 25 fps
+	revealEnd        = 25
+	holdEnd          = 65
+	fadeFrames       = 10 // 0.4 s
+	openFrames       = 12 // 0.5 s
+	transitionFrames = fadeFrames + openFrames
 )
 
 type phase int
 
 const (
 	phaseSplash phase = iota
-	phaseTunnel
+	phaseTransition
 	phaseMain
 )
 
@@ -116,20 +116,20 @@ var logoRows = func() [][]rune {
 
 var logoW = len(logoRows[0])
 
-// splashView renders the centered logo and hint for the current frame.
-func (m Model) splashView() string {
+// splashView renders the centered logo and hint for animation frame f, with
+// the logo blended toward the terminal background by fade ∈ [0,1].
+func (m Model) splashView(f int, fade float64) string {
 	t := m.theme
-	f := m.frame
 
 	var logo string
 	if m.w > 0 && m.w < logoW+4 {
-		logo = m.smallLogo(f) // narrow terminal: plain-text wordmark
+		logo = m.smallLogo(f, fade) // narrow terminal: plain-text wordmark
 	} else {
-		logo = m.bigLogo(f)
+		logo = m.bigLogo(f, fade)
 	}
 
 	hint := " "
-	if f >= revealEnd && (f/12)%2 == 0 {
+	if fade == 0 && f >= revealEnd && (f/12)%2 == 0 {
 		hint = t.Subtle.Render("press any key")
 	}
 
@@ -139,7 +139,7 @@ func (m Model) splashView() string {
 // bigLogo draws the figlet logo revealed up to column (f/revealEnd)·width,
 // colored with a purple gradient and a bright shimmer band that sweeps across
 // during the reveal and periodically afterwards.
-func (m Model) bigLogo(f int) string {
+func (m Model) bigLogo(f int, fade float64) string {
 	t := m.theme
 	face := lipgloss.Blend1D(logoW, t.P.Brand, t.P.BrandHi, t.P.BrandGlow)
 	shade := lipgloss.Blend1D(logoW, t.P.BrandDeep, t.P.Brand)
@@ -174,6 +174,9 @@ func (m Model) bigLogo(f int) string {
 			if d := math.Abs(float64(c+r) - shimmer); d < 3 {
 				col = blend(col, t.P.Shine, 1-d/3)
 			}
+			if fade > 0 {
+				col = blend(col, m.bg, fade)
+			}
 			sb.WriteString(t.fg(col).Render(string(ch)))
 		}
 		if r < len(logoRows)-1 {
@@ -183,107 +186,40 @@ func (m Model) bigLogo(f int) string {
 	return sb.String()
 }
 
-func (m Model) smallLogo(f int) string {
+func (m Model) smallLogo(f int, fade float64) string {
 	word := "tunn.sh"
 	n := len(word)
 	if f < revealEnd {
 		n = min(len(word), f*len(word)/revealEnd+1)
 	}
-	return m.theme.Brand.Render(word[:n])
+	return m.theme.fg(blend(m.theme.P.BrandHi, m.bg, fade)).Bold(true).Render(word[:n])
 }
 
-// tunnelView renders the transition: concentric rings flying outward from the
-// center, near rings bright purple and heavy, far rings dim and thin.
-func (m Model) tunnelView() string {
-	W, H := m.w, m.h
-	if W <= 0 || H <= 0 {
-		W, H = 80, 24
-	}
-	t := m.theme
-	const rings = 7
-	const shades = 12
-	palette := lipgloss.Blend1D(shades, t.P.Subtle, t.P.BrandDeep, t.P.Brand, t.P.BrandHi, t.P.BrandGlow)
-
-	grid := make([][]rune, H)
-	shadeAt := make([][]int, H)
-	for y := range grid {
-		grid[y] = []rune(strings.Repeat(" ", W))
-		shadeAt[y] = make([]int, W)
-	}
-	set := func(x, y int, ch rune, s int) {
-		if x >= 0 && x < W && y >= 0 && y < H {
-			grid[y][x] = ch
-			shadeAt[y][x] = s
+// transitionView fades the logo out, then reveals the dashboard from the
+// middle row outward.
+func (m Model) transitionView() string {
+	if m.frame < fadeFrames {
+		fade := float64(m.frame+1) / fadeFrames
+		// Freeze the logo fully revealed with the shimmer parked off-screen.
+		v := m.splashView(revealEnd+45, fade)
+		if m.w <= 0 || m.h <= 0 {
+			return v
 		}
+		return lipgloss.Place(m.w, m.h, lipgloss.Center, lipgloss.Center, v)
 	}
 
-	p := float64(m.frame) / tunnelFrames // 0 → 1
-	cx, cy := (W-1)/2, (H-1)/2
-	rx, ry := float64(cx)*tunnelScale, float64(cy)*tunnelScale
-	word := []rune("tunn.sh")
-	showWord := p < 0.6
-	for k := 0; k < rings; k++ {
-		// Rings move outward with p; perspective makes them accelerate.
-		s := math.Mod(float64(k)/rings+p, 1.0+1.0/rings)
-		s = s * s * 1.6
-		if s <= 0.02 || s > 1 {
-			continue
-		}
-		hw := int(s * rx)
-		hh := int(s * ry)
-		if hw < 2 || hh < 1 || (showWord && (hw < len(word)/2+3 || hh < 2)) {
-			continue // too small, or would collide with the wordmark
-		}
-		shade := min(shades-1, int(s*float64(shades)))
-		h, v, tl, tr, bl, br := '─', '│', '╭', '╮', '╰', '╯'
-		if s > 0.55 {
-			h, v, tl, tr, bl, br = '━', '┃', '┏', '┓', '┗', '┛'
-		}
-		x0, x1, y0, y1 := cx-hw, cx+hw, cy-hh, cy+hh
-		for x := x0 + 1; x < x1; x++ {
-			set(x, y0, h, shade)
-			set(x, y1, h, shade)
-		}
-		for y := y0 + 1; y < y1; y++ {
-			set(x0, y, v, shade)
-			set(x1, y, v, shade)
-		}
-		set(x0, y0, tl, shade)
-		set(x1, y0, tr, shade)
-		set(x0, y1, bl, shade)
-		set(x1, y1, br, shade)
-	}
-
-	// Wordmark in the middle of the tunnel, fading out as we fly in.
-	if showWord {
-		x := cx - len(word)/2
-		for i, ch := range word {
-			set(x+i, cy, ch, shades-1)
+	lines := strings.Split(m.mainView(), "\n")
+	p := float64(m.frame-fadeFrames+1) / openFrames // (0, 1]
+	p = 1 - (1-p)*(1-p)                             // ease-out
+	mid := float64(len(lines)-1) / 2
+	reach := p * (mid + 1)
+	blank := strings.Repeat(" ", max(m.w, 0))
+	for y := range lines {
+		if math.Abs(float64(y)-mid) > reach {
+			lines[y] = blank
 		}
 	}
-
-	// Emit rows, grouping runs of the same shade into one styled span.
-	var sb strings.Builder
-	for y := 0; y < H; y++ {
-		x := 0
-		for x < W {
-			j := x
-			for j < W && shadeAt[y][j] == shadeAt[y][x] && (grid[y][j] == ' ') == (grid[y][x] == ' ') {
-				j++
-			}
-			run := string(grid[y][x:j])
-			if strings.TrimSpace(run) == "" {
-				sb.WriteString(run)
-			} else {
-				sb.WriteString(t.fg(palette[shadeAt[y][x]]).Render(run))
-			}
-			x = j
-		}
-		if y < H-1 {
-			sb.WriteByte('\n')
-		}
-	}
-	return sb.String()
+	return strings.Join(lines, "\n")
 }
 
 // blend mixes a toward b by w ∈ [0,1].

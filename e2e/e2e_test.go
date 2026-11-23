@@ -574,7 +574,7 @@ func TestSessionStatus(t *testing.T) {
 	if err != nil {
 		t.Fatalf("session failed: %v\n%s", err, out)
 	}
-	if !strings.Contains(string(out), "download cap") {
+	if !strings.Contains(string(out), "download:") {
 		t.Fatalf("session output missing status, got:\n%s", out)
 	}
 	t.Logf("session status:\n%s", out)

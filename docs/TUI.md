@@ -37,45 +37,43 @@ runtime Crush uses. What Crush has and we didn't:
   to publish events to the registry.
 - Admin view (all keys) vs. user view (own key only) for privacy.
 
-## v3 layout (terminal.shop-style)
+## Layout: one user, one screen
 
-Full-screen alt screen, a fixed-width frame (≤ 76 cols) centered both ways:
+One SSH key is one user, and the session screen is only ever about *you*.
+There is no keys/users view (also avoids leaking other users' fingerprints
+and traffic). The TUI reads only `registry.StatsFor(yourFingerprint)`.
 
 ```
-┌──────────┬─────────────┬────────┬────────┐
-│ tunn.sh  │ d dashboard │ k keys │ ? help │   tab bar
-└──────────┴─────────────┴────────┴────────┘
-            (fixed-height body, centered)
-   key · conns/max ssh · streams · uptime        status (once)
-──────────────────────────────────────────────
-            tab switch   q quit                  hints
+┌──────────┬─────────────┬───────────┬─────────┬──────────┐
+│ tunn.sh  │ ● tunneling │ 2 streams │ 1/3 ssh │ up 3m12s │   header (status, once)
+└──────────┴─────────────┴───────────┴─────────┴──────────┘
+↓ download                                  48 KB/s / 64 KB/s
+███████████████████████████████████████░░░░░░░░░░░░░░  75%
+▁▂▃▄▅▆▇█▁▂▃▄▅▆▇█▁▂▃▄▅▆▇█▁▂▃▄▅▆▇█▁▂▃▄▅▆▇█▁▂▃▄▅▆▇█▁▂▃
+total 48 KB                          peak 63 KB/s · last 4m
+↑ upload …
+──────────────────────────────────────────────────────────
+                 ? help   q quit (closes tunnel)              footer (hints only)
 ```
-
-Each fact appears in exactly one place (the old "Session" card duplicated
-the keys table and the throughput cards):
 
 | Info | Where |
 | --- | --- |
-| your ↓/↑ rate, cap, utilization, history, totals | dashboard |
-| all active keys (conns, streams, rates), aggregate rate | keys tab |
-| usage commands, cap/limit explanation | help tab |
-| your key, ssh conns, live streams, uptime | footer status line |
+| state, live streams, ssh sessions, uptime | header (cells drop from the right on narrow terminals) |
+| your ↓/↑ rate, limit, utilization, history, totals | body |
+| usage commands, limits, your fingerprint | help (`?` toggles, `esc` back) |
 
-Keys: `d`/`k`/`?` (or `1`/`2`/`3`) jump to a tab, `tab`/`shift+tab` cycle, `q` quits.
-Defaults changed to `-down 64KB/s -up 16KB/s`.
-
-## Splash + tunnel transition
+## Splash + transition
 
 On connect (`internal/tui/splash.go`, 25 fps animation tick separate from the
 1 s sampler):
 
 1. **Reveal** (0–1 s): ANSI-Shadow `tunn.sh` logo sweeps in left→right in a
-   purple gradient (`Brand → BrandHi → BrandGlow`, shadow strokes in
-   `BrandDeep`) with a diagonal white shimmer riding the reveal edge.
+   purple gradient with a diagonal white shimmer riding the reveal edge.
 2. **Hold** (to ~2.6 s): "press any key" blinks; shimmer re-sweeps.
-3. **Tunnel** (~0.7 s): concentric rings fly outward within the centered 70%
-   of the screen — far rings thin and dim, near rings heavy and bright
-   purple — then the dashboard appears.
+3. **Fade** (0.4 s): the logo blends into the terminal background (the real
+   color, via `tea.BackgroundColorMsg`).
+4. **Open** (0.5 s, ease-out): the dashboard is revealed from the middle row
+   outward. No extra shapes — only the dashboard's own content is drawn.
 
-Any key skips ahead (splash → tunnel → dashboard); `q` quits at any point.
+Any key skips ahead (splash → transition → dashboard); `q` quits at any point.
 Terminals narrower than the logo get a plain-text wordmark.

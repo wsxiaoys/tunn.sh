@@ -149,6 +149,29 @@ type Stats struct {
 	UpBytes   int64
 }
 
+// StatsFor returns a snapshot of one key's live state.
+func (r *Registry) StatsFor(fingerprint string) (Stats, bool) {
+	r.mu.Lock()
+	defer r.mu.Unlock()
+	k, ok := r.keys[fingerprint]
+	if !ok {
+		return Stats{Fingerprint: fingerprint}, false
+	}
+	return r.statsLocked(k), true
+}
+
+func (r *Registry) statsLocked(k *Key) Stats {
+	return Stats{
+		Fingerprint:     k.Fingerprint,
+		Conns:           k.conns,
+		Forwards:        k.forwards.Load(),
+		DownBytesPerSec: limiterRate(k.Down),
+		UpBytesPerSec:   limiterRate(k.Up),
+		DownBytes:       k.downBytes.Load(),
+		UpBytes:         k.upBytes.Load(),
+	}
+}
+
 // Snapshot returns a sorted snapshot of all known keys.
 func (r *Registry) Snapshot() []Stats {
 	r.mu.Lock()
@@ -156,15 +179,7 @@ func (r *Registry) Snapshot() []Stats {
 
 	out := make([]Stats, 0, len(r.keys))
 	for _, k := range r.keys {
-		out = append(out, Stats{
-			Fingerprint:     k.Fingerprint,
-			Conns:           k.conns,
-			Forwards:        k.forwards.Load(),
-			DownBytesPerSec: limiterRate(k.Down),
-			UpBytesPerSec:   limiterRate(k.Up),
-			DownBytes:       k.downBytes.Load(),
-			UpBytes:         k.upBytes.Load(),
-		})
+		out = append(out, r.statsLocked(k))
 	}
 	sort.Slice(out, func(i, j int) bool {
 		return out[i].Fingerprint < out[j].Fingerprint
