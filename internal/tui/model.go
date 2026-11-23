@@ -58,31 +58,34 @@ func (m Model) View() string {
 	down, up := m.reg.Limits()
 
 	var b strings.Builder
-	b.WriteString("tunn.sh\r\n")
-	b.WriteString("────────\r\n")
-	fmt.Fprintf(&b, "you          %s\r\n", m.key)
-	fmt.Fprintf(&b, "download cap %s\r\n", config.FormatRate(down))
-	fmt.Fprintf(&b, "upload cap   %s\r\n", config.FormatRate(up))
-	fmt.Fprintf(&b, "max conns    %d per key\r\n", m.reg.MaxConns())
-	b.WriteString("\r\n")
+	// Bubble Tea renders this itself; use bare "\n" (not "\r\n"). Emitting
+	// "\r\n" makes the renderer's erase-to-EOL land at column 0 and wipe each
+	// line it just wrote.
+	b.WriteString("tunn.sh\n")
+	b.WriteString("────────\n")
+	fmt.Fprintf(&b, "you          %s\n", m.key)
+	fmt.Fprintf(&b, "download cap %s\n", config.FormatRate(down))
+	fmt.Fprintf(&b, "upload cap   %s\n", config.FormatRate(up))
+	fmt.Fprintf(&b, "max conns    %d per key\n", m.reg.MaxConns())
+	b.WriteString("\n")
 
-	b.WriteString("active keys:\r\n")
+	b.WriteString("active keys:\n")
 	stats := m.reg.Snapshot()
 	if len(stats) == 0 {
-		b.WriteString("  (none)\r\n")
+		b.WriteString("  (none)\n")
 	}
 	for _, s := range stats {
 		marker := " "
 		if s.Fingerprint == m.key {
 			marker = "*"
 		}
-		fmt.Fprintf(&b, " %s %s  conns=%d  down=%s  up=%s\r\n",
+		fmt.Fprintf(&b, " %s %s  conns=%d  down=%s  up=%s\n",
 			marker, short(s.Fingerprint), s.Conns,
 			config.FormatRate(s.DownBytesPerSec),
 			config.FormatRate(s.UpBytesPerSec))
 	}
 
-	b.WriteString("\r\npress q to quit; direct-tcpip (ssh -D) keeps working\r\n")
+	b.WriteString("\npress q to quit; direct-tcpip (ssh -D) keeps working\n")
 	return b.String()
 }
 
