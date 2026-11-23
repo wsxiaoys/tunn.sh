@@ -60,7 +60,7 @@ Acceptance (see `e2e/e2e_test.go`):
 ### P2 — Per-direction caps
 - [x] Replace the single bucket with `{down, up}`.
 - [x] `io.Copy(chan, dest)` throttled by `down`; `io.Copy(dest, chan)` by `up`.
-- [x] Flags: `-down`, `-up` (defaults `10kbps` each).
+- [x] Flags: `-down`, `-up` (defaults `64KB/s` down, `16KB/s` up).
 
 Acceptance:
 - Download saturates while upload remains at its own rate.

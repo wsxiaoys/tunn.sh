@@ -5,10 +5,10 @@ import (
 	"fmt"
 	"log"
 
-	tea "github.com/charmbracelet/bubbletea"
-	"github.com/charmbracelet/ssh"
-	"github.com/charmbracelet/wish"
-	wishtea "github.com/charmbracelet/wish/bubbletea"
+	tea "charm.land/bubbletea/v2"
+	"charm.land/ssh"
+	"charm.land/wish/v2"
+	wishtea "charm.land/wish/v2/bubbletea"
 	gossh "golang.org/x/crypto/ssh"
 
 	"tunn.sh/internal/auth"
@@ -94,6 +94,9 @@ func publicKeyHandler(allow *auth.Allowlist, reg *registry.Registry) ssh.PublicK
 func sessionMiddleware(reg *registry.Registry, enableTUI bool) wish.Middleware {
 	var bt wish.Middleware
 	if enableTUI {
+		// Bubble Tea v2 detects the client's color profile from the session
+		// environment/TERM and downsamples styles automatically; alt screen is
+		// requested declaratively by the view.
 		bt = wishtea.Middleware(func(sess ssh.Session) (tea.Model, []tea.ProgramOption) {
 			return tui.New(sess, reg), nil
 		})

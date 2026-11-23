@@ -9,7 +9,7 @@ import (
 	"os"
 	"path/filepath"
 
-	"github.com/charmbracelet/ssh"
+	"charm.land/ssh"
 
 	"tunn.sh/internal/config"
 	"tunn.sh/internal/registry"
@@ -22,8 +22,8 @@ func main() {
 		hostKey  = flag.String("host-key", defaultHostKeyPath(), "private host key path (generated if absent)")
 		allowed  = flag.String("allowed-keys", "", "authorized_keys allowlist file (empty = accept any key, dev only)")
 		speed    = flag.String("speed", "", "set both -down and -up, e.g. 100Mbps")
-		down     = flag.String("down", "10kbps", "per-key download cap (server -> client)")
-		up       = flag.String("up", "10kbps", "per-key upload cap (client -> server)")
+		down     = flag.String("down", "64KB/s", "per-key download cap (server -> client)")
+		up       = flag.String("up", "16KB/s", "per-key upload cap (client -> server)")
 		maxConns = flag.Int("max-conns", 1, "max concurrent authenticated connections per key")
 		burst    = flag.Int("burst", registry.DefaultBurst, "token bucket burst size in bytes")
 		tui      = flag.Bool("tui", true, "serve the Bubble Tea session view")

@@ -78,14 +78,22 @@ func FormatRate(bps float64) string {
 	}
 	switch {
 	case bps >= 1e9:
-		return fmt.Sprintf("%.2f GB/s", bps/1e9)
+		return trimFloat(bps/1e9) + " GB/s"
 	case bps >= 1e6:
-		return fmt.Sprintf("%.2f MB/s", bps/1e6)
+		return trimFloat(bps/1e6) + " MB/s"
 	case bps >= 1e3:
-		return fmt.Sprintf("%.2f KB/s", bps/1e3)
+		return trimFloat(bps/1e3) + " KB/s"
 	default:
 		return fmt.Sprintf("%.0f B/s", bps)
 	}
+}
+
+// trimFloat renders v with up to two decimals, dropping trailing zeros
+// ("64", "1.5", "2.05").
+func trimFloat(v float64) string {
+	s := strconv.FormatFloat(v, 'f', 2, 64)
+	s = strings.TrimRight(s, "0")
+	return strings.TrimSuffix(s, ".")
 }
 
 func unitMultiplier(unit string) (float64, error) {

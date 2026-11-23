@@ -8,8 +8,8 @@ PKG         ?= ./cmd/tunn.sh
 ADDR        ?= :2222
 HOST_KEY    ?= .dev/host_ed25519
 ALLOWED_KEYS?=
-DOWN        ?= 10kbps
-UP          ?= 10kbps
+DOWN        ?= 64KB/s
+UP          ?= 16KB/s
 MAX_CONNS   ?= 3
 TUI         ?= true
 
@@ -51,6 +51,11 @@ test:
 .PHONY: e2e
 e2e:
 	$(GO) test ./e2e/ -count=1 -v
+
+## preview: render the TUI (wide + narrow) to stdout without SSH
+.PHONY: preview
+preview:
+	@PREVIEW=1 $(GO) test ./internal/tui/ -run TestPreview -count=1 -v
 
 ## fmt: gofmt all Go files
 .PHONY: fmt
