@@ -217,3 +217,30 @@ func TestRelayCountsBytes(t *testing.T) {
 		t.Fatalf("bytes in/out = %d/%d", info.BytesIn, info.BytesOut)
 	}
 }
+
+// Granting a node key admin keeps its tunnel; changing the role it serves
+// asks it to reconnect.
+func TestUpdateMemberRoles(t *testing.T) {
+	f := newFixture(t)
+	n := connectNode(t, f.m, f.box)
+	waitOnline(t, f.m, f.room, 1)
+	if _, err := f.m.UpdateMember(f.room, "gpu", "gpu", []string{"admin", "box"}); err != nil {
+		t.Fatal(err)
+	}
+	msg, err := n.ctrl.Recv()
+	if err != nil || msg.Type != proto.TypeKeys || len(msg.AuthorizedKeys) != 3 {
+		t.Fatalf("expected a keys push, got %+v %v", msg, err)
+	}
+	if _, err := f.m.UpdateMember(f.room, "gpu", "gpu", []string{"agent"}); err != nil {
+		t.Fatal(err)
+	}
+	for {
+		msg, err := n.ctrl.Recv()
+		if err != nil {
+			t.Fatalf("no kick: %v", err)
+		}
+		if msg.Type == proto.TypeError {
+			break
+		}
+	}
+}

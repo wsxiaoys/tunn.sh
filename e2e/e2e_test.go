@@ -91,7 +91,10 @@ func freePort(t *testing.T) int {
 }
 
 // newMesh starts a server with one room: admin, agent "mac", box "gpu".
-func newMesh(t *testing.T) *mesh {
+func newMesh(t *testing.T) *mesh { return newMeshWith(t, []string{"admin"}) }
+
+// newMeshWith is newMesh with custom roles for the admin key.
+func newMeshWith(t *testing.T, adminRoles []string) *mesh {
 	t.Helper()
 	m := &mesh{t: t, dir: t.TempDir(), port: freePort(t),
 		cfg: map[string]string{}, pub: map[string]string{}, logs: map[string]*syncBuf{}}
@@ -126,7 +129,7 @@ Host *
 	room := map[string]any{
 		"id": "test-room-01",
 		"members": []member{
-			{"admin", strip(m.pub["admin"]), []string{"admin"}},
+			{"admin", strip(m.pub["admin"]), adminRoles},
 			{"mac", strip(m.pub["agent"]), []string{"agent"}},
 			{"gpu", strip(m.pub["box"]), []string{"box"}},
 		},
@@ -445,5 +448,19 @@ func TestAgentTmux(t *testing.T) {
 	r = m.run("admin", "ssh", "tmux display -p 'sessions=#{server_sessions}' ; tmux detach\n", "-tt", "-J", host, "agent")
 	if !strings.Contains(r.stdout, "sessions=1") {
 		t.Fatalf("second attach should resume the same session: %+v", r)
+	}
+}
+
+// One key, two roles: the admin's own laptop is also the agent. It connects
+// as the agent and the same key then attaches to it.
+func TestAdminKeyIsAgent(t *testing.T) {
+	m := newMeshWith(t, []string{"admin", "agent"})
+	m.connect("admin", "TUNN_MUX=shell")
+	if !strings.Contains(m.logs["admin"].String(), "as agent  admin") {
+		t.Fatalf("connect log:\n%s", m.logs["admin"])
+	}
+	r := m.run("admin", "ssh", "echo SELF$((20+1))\nexit\n", "-tt", "-J", host, "agent")
+	if !strings.Contains(r.stdout, "SELF21") {
+		t.Fatalf("self attach: %+v", r)
 	}
 }

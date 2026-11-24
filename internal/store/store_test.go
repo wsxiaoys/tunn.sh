@@ -112,3 +112,27 @@ func TestKeysWith(t *testing.T) {
 		t.Fatalf("KeysWith admin = %v", got)
 	}
 }
+
+func TestUpdateMember(t *testing.T) {
+	s, _ := Open("")
+	admin, box := newKey(t), newKey(t)
+	room, _ := s.CreateRoom(admin)
+	s.AddMember(room.ID, box, "gpu", []string{"box"})
+
+	m, err := s.UpdateMember(room.ID, "admin", "laptop", []string{"agent", "admin"})
+	if err != nil || m.Name != "laptop" || !m.Has("agent") || !m.Has("admin") || m.Key != admin {
+		t.Fatalf("update: %+v %v", m, err)
+	}
+	if _, err := s.UpdateMember(room.ID, "laptop", "laptop", []string{"agent"}); !errors.Is(err, ErrLastAdmin) {
+		t.Fatalf("dropping last admin role: %v", err)
+	}
+	if _, err := s.UpdateMember(room.ID, "laptop", "gpu", []string{"admin"}); !errors.Is(err, ErrNameTaken) {
+		t.Fatalf("rename onto taken name: %v", err)
+	}
+	if _, err := s.UpdateMember(room.ID, "nope", "x", []string{"box"}); !errors.Is(err, ErrNoMember) {
+		t.Fatalf("missing member: %v", err)
+	}
+	if _, _, ok := s.Lookup(admin); !ok {
+		t.Fatal("key index lost after update")
+	}
+}

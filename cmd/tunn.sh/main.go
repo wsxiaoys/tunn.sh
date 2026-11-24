@@ -26,7 +26,7 @@ func main() {
 		rooms   = flag.String("rooms", "", "directory of room-<id>.json files (required)")
 		hostKey = flag.String("key", "", "SSH host private key file (required; generated if absent)")
 		client  = flag.String("client", defaultClient(), "the `tunn` client binary handed to nodes by `connect`")
-		public  = flag.String("public", "", `how clients reach this server: "tunn.sh" or "host:port" (default: localhost:<addr port>)`)
+		public  = flag.String("public", "", `how clients reach this server: "tunn.sh" or "host:port" (default: 127.0.0.1:<addr port>)`)
 	)
 	flag.Usage = func() {
 		fmt.Fprintln(os.Stderr, "usage: tunn.sh --rooms DIR --key FILE [--addr :2222] [--public HOST[:PORT]] [--client PATH]")
@@ -55,7 +55,7 @@ func main() {
 		if err != nil {
 			log.Fatalf("--addr: %v", err)
 		}
-		*public = net.JoinHostPort("localhost", port)
+		*public = net.JoinHostPort("127.0.0.1", port)
 	}
 	for _, d := range []string{*rooms, filepath.Dir(*hostKey)} {
 		if err := os.MkdirAll(d, 0o700); err != nil {

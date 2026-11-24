@@ -328,6 +328,27 @@ func (m *Mesh) AddMember(roomID, key, name string, roles []string) (store.Member
 	return mem, nil
 }
 
+// UpdateMember renames a key and/or replaces its roles, then pushes the new
+// caller-key set. If the key's online tunnel no longer matches (renamed, or
+// it now serves a different role), the node is asked to reconnect.
+func (m *Mesh) UpdateMember(roomID, name, newName string, roles []string) (store.Member, error) {
+	mem, err := m.Store.UpdateMember(roomID, name, newName, roles)
+	if err != nil {
+		return mem, err
+	}
+	m.mu.Lock()
+	n := m.nodes[roomID][name]
+	m.mu.Unlock()
+	if n != nil && n.Key == mem.Key {
+		if role, ok := NodeRole(mem); !ok || role != n.Role || mem.Name != n.Name {
+			n.kick("membership changed: run connect again")
+		}
+	}
+	m.syncKeys(roomID)
+	m.gen.Add(1)
+	return mem, nil
+}
+
 // RemoveMember revokes a key, disconnects its node, and pushes the new
 // caller-key set to the room's nodes.
 func (m *Mesh) RemoveMember(roomID, name string) error {

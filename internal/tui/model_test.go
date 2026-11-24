@@ -7,6 +7,7 @@ import (
 	"os"
 	"strings"
 	"testing"
+	"time"
 
 	tea "charm.land/bubbletea/v2"
 	"charm.land/lipgloss/v2"
@@ -108,9 +109,9 @@ func TestAuthorizeKeyFlow(t *testing.T) {
 	for _, r := range "mac" {
 		m = send(m, keyPress(string(r)))
 	}
-	m = send(m, keyPress("tab"), keyPress("right"), keyPress("enter"))
+	m = send(m, keyPress("tab"), keyPress("g"), keyPress("b"), keyPress("enter")) // ☑ agent ☐ box
 	room, _ = ms.Store.Room(m.roomID)
-	if mem, ok := room.Member("mac"); !ok || !mem.Has("agent") {
+	if mem, ok := room.Member("mac"); !ok || !mem.Has("agent") || mem.Has("box") {
 		t.Fatalf("agent not added: %+v", room.Members)
 	}
 	v = plain(send(m, keyPress("1")))
@@ -234,5 +235,100 @@ func TestPreview(t *testing.T) {
 	m.refresh()
 	for _, v := range []Model{m, send(m, keyPress("2")), send(m, keyPress("2"), keyPress("a")), send(m, keyPress("?"))} {
 		fmt.Println(v.render())
+	}
+}
+
+// Adding your own (admin) key as an agent grants the extra role instead of
+// failing: one key, several roles.
+func TestAddExistingKeyMergesRoles(t *testing.T) {
+	m, ms := newTestModel(t, 100, 30)
+	room, _ := ms.Store.Room(m.roomID)
+	self, _ := room.Member("admin")
+	m = send(m, keyPress("a"), tea.PasteMsg{Content: self.Key + " me@laptop"},
+		keyPress("tab"), keyPress("tab"), keyPress("g"), keyPress("b"), keyPress("enter")) // ☑ agent
+	if m.mode != modeNormal {
+		t.Fatalf("form error: %q", m.formErr)
+	}
+	room, _ = ms.Store.Room(m.roomID)
+	if len(room.Members) != 1 {
+		t.Fatalf("members = %+v", room.Members)
+	}
+	if mem := room.Members[0]; mem.Name != "admin" || !mem.Has("admin") || !mem.Has("agent") {
+		t.Fatalf("merged member = %+v", mem)
+	}
+	if !strings.Contains(m.flash, "updated admin (admin+agent)") {
+		t.Errorf("flash = %q", m.flash)
+	}
+	if v := plain(send(m, keyPress("1"))); !strings.Contains(v, "admin") || strings.Contains(v, "No agent yet") {
+		t.Errorf("agent tab:\n%s", v)
+	}
+}
+
+func TestAddKeyFromAnotherRoom(t *testing.T) {
+	m, ms := newTestModel(t, 100, 30)
+	other := newKey(t, "")
+	if _, err := ms.Store.CreateRoom(store.KeyString(mustParse(t, other))); err != nil {
+		t.Fatal(err)
+	}
+	m = send(m, keyPress("a"), tea.PasteMsg{Content: other}, keyPress("tab"), keyPress("tab"), keyPress("enter"))
+	if m.mode != modeAdd || !strings.Contains(m.formErr, "another room") {
+		t.Fatalf("formErr = %q", m.formErr)
+	}
+}
+
+func TestEditMember(t *testing.T) {
+	m, ms := newTestModel(t, 100, 30)
+	ms.AddMember(m.roomID, newKey(t, ""), "gpu", []string{"box"})
+	m.refresh()
+	m = send(m, keyPress("2"), keyPress("e")) // gpu is the first row
+	if m.mode != modeAdd || m.editing != "gpu" || m.focus != fieldRole {
+		t.Fatalf("edit form: mode=%v editing=%q focus=%d", m.mode, m.editing, m.focus)
+	}
+	if v := plain(m); !strings.Contains(v, "Edit gpu") || !strings.Contains(v, "SHA256:") ||
+		!strings.Contains(v, "[ ] admin") || !strings.Contains(v, "[x] box") {
+		t.Errorf("edit view:\n%s", v)
+	}
+	// Toggle with ←/→ + space: cursor starts on admin; → agent, space; → box, space.
+	m = send(m, keyPress("right"), keyPress(" "), keyPress("right"), keyPress(" "))
+	if got := m.roleSet.roles(); len(got) != 1 || got[0] != "agent" {
+		t.Fatalf("roles = %v", got)
+	}
+	m = send(m, keyPress("tab")) // → name
+	if m.focus != fieldName {
+		t.Fatalf("focus = %d", m.focus)
+	}
+	for _, r := range "-1" {
+		m = send(m, keyPress(string(r)))
+	}
+	m = send(m, keyPress("enter"), keyPress("enter")) // name → roles → save
+	room, _ := ms.Store.Room(m.roomID)
+	mem, ok := room.Member("gpu-1")
+	if !ok || !mem.Has("agent") || mem.Has("box") {
+		t.Fatalf("edited member: %+v", room.Members)
+	}
+
+	// Renaming yourself keeps the TUI open.
+	m = send(m, keyPress("j"), keyPress("e"))
+	if m.editing != "admin" {
+		t.Fatalf("editing %q", m.editing)
+	}
+	m = send(m, keyPress("tab")) // roles → name
+	for _, r := range "-laptop" {
+		m = send(m, keyPress(string(r)))
+	}
+	m = send(m, keyPress("tab"), keyPress("enter"))
+	m = send(m, tickMsg(time.Now()))
+	if m.mode == modeClosed || m.self != "admin-laptop" {
+		t.Fatalf("after self rename: mode=%v self=%q", m.mode, m.self)
+	}
+}
+
+func TestNoRolesIsAnError(t *testing.T) {
+	m, ms := newTestModel(t, 100, 30)
+	ms.AddMember(m.roomID, newKey(t, ""), "gpu", []string{"box"})
+	m.refresh()
+	m = send(m, keyPress("2"), keyPress("e"), keyPress("b"), keyPress("enter")) // uncheck box
+	if m.mode != modeAdd || !strings.Contains(m.formErr, "at least one role") {
+		t.Fatalf("mode=%v formErr=%q", m.mode, m.formErr)
 	}
 }

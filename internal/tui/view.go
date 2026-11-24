@@ -313,27 +313,47 @@ func (m Model) formView(W int) string {
 	for i := range m.inputs {
 		m.inputs[i].SetWidth(inW)
 	}
-	var roles []string
-	for i, rc := range roleChoices {
-		s := strings.Join(rc, "+")
-		if i == m.roleIdx {
-			roles = append(roles, t.Accent.Render("‹ "+s+" ›"))
-		} else {
-			roles = append(roles, t.Muted.Render("  "+s+"  "))
+	var boxes []string
+	for i, r := range roleOrder {
+		mark := "[ ]"
+		if m.roleSet[i] {
+			mark = "[x]"
 		}
+		st := t.Muted
+		if m.roleSet[i] {
+			st = t.Text
+		}
+		if m.focus == fieldRole && i == m.roleCur {
+			st = t.Accent
+		}
+		boxes = append(boxes, st.Render(mark+" "+r))
+	}
+	role := strings.Join(boxes, "   ")
+
+	title, keyRow := "Authorize a public key", label(fieldKey, "Public key")+m.inputs[fieldKey].View()
+	if m.editing != "" {
+		title = "Edit " + m.editing
+		fp := ""
+		if mem, ok := m.room.Member(m.editing); ok {
+			fp = mem.Fingerprint()
+		}
+		keyRow = label(fieldKey, "Key") + t.Muted.Render(truncate(fp, inW))
 	}
 	lines := []string{
-		t.Bold.Render("Authorize a public key"),
+		t.Bold.Render(title),
 		"",
-		label(fieldKey, "Public key") + m.inputs[fieldKey].View(),
+		keyRow,
 		label(fieldName, "Name") + m.inputs[fieldName].View(),
-		label(fieldRole, "Role") + strings.Join(roles, ""),
+		label(fieldRole, "Roles") + role,
 		"",
 	}
 	if m.formErr != "" {
 		lines = append(lines, t.Bad.Render("✗ "+m.formErr))
 	} else {
-		lines = append(lines, t.Muted.Render("agent: muxed terminal, reaches boxes · box: exec/sftp · admin: this TUI"))
+		lines = append(lines, t.Muted.Render("admin: this TUI · agent: muxed terminal, reaches boxes · box: exec/sftp"))
+		if m.editing == "" {
+			lines = append(lines, t.Muted.Render("A key already in this room gets the extra role (e.g. admin+agent)."))
+		}
 	}
 	lines = append(lines, "",
 		t.Muted.Render("Then on that machine: ")+t.Accent.UnsetBold().Render(m.connectCmd()))
@@ -410,7 +430,7 @@ func (m Model) footer(W int) string {
 	case modeAdd:
 		hints = []key.Binding{
 			key.NewBinding(key.WithKeys("tab"), key.WithHelp("tab", "next")),
-			key.NewBinding(key.WithKeys("←→"), key.WithHelp("←/→", "role")),
+			key.NewBinding(key.WithKeys("space"), key.WithHelp("space", "toggle role")),
 			key.NewBinding(key.WithKeys("enter"), key.WithHelp("enter", "save")),
 			k.Back,
 		}
@@ -418,7 +438,7 @@ func (m Model) footer(W int) string {
 		hints = nil
 	default:
 		if m.tab == tabBoxes {
-			hints = []key.Binding{k.Copy, k.Add, k.Revoke, k.Tab, k.Help, k.Quit}
+			hints = []key.Binding{k.Copy, k.Add, k.Edit, k.Revoke, k.Tab, k.Help, k.Quit}
 		} else {
 			hints = []key.Binding{k.Copy, k.Tab, k.Close, k.Help, k.Quit}
 		}

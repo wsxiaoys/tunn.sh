@@ -2,7 +2,7 @@
 
 GO      ?= go
 ADDR    ?= :2222
-PUBLIC  ?= localhost:2222
+PUBLIC  ?= 127.0.0.1:2222
 STATE   ?= .dev
 LDFLAGS ?= -s -w
 
@@ -16,8 +16,8 @@ help:
 ## dev: build and run the server locally (state in .dev/)
 .PHONY: dev
 dev: build
-	@echo "admin TUI:    ssh -p 2222 localhost"
-	@echo "connect node: ssh -p 2222 localhost connect | sh"
+	@echo "admin TUI:    ssh -p 2222 127.0.0.1"
+	@echo "connect node: ssh -p 2222 127.0.0.1 connect | sh"
 	./bin/tunn.sh --rooms $(STATE)/rooms --key $(STATE)/host_ed25519 --addr $(ADDR) --public $(PUBLIC)
 
 ## build: compile the server (bin/tunn.sh) and the static client it hands out (bin/tunn)

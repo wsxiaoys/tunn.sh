@@ -267,6 +267,51 @@ func (s *Store) AddMember(roomID, keyLine, name string, roles []string) (Member,
 	return m, nil
 }
 
+// UpdateMember renames a member and/or replaces its roles. The room must
+// keep at least one admin.
+func (s *Store) UpdateMember(roomID, name, newName string, roles []string) (Member, error) {
+	if !ValidName(newName) {
+		return Member{}, ErrBadName
+	}
+	roles, err := normalizeRoles(roles)
+	if err != nil {
+		return Member{}, err
+	}
+
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	r, ok := s.rooms[roomID]
+	if !ok {
+		return Member{}, ErrNoRoom
+	}
+	idx, admins := -1, 0
+	for i, m := range r.Members {
+		if m.Name == name {
+			idx = i
+		} else if m.Name == newName {
+			return Member{}, ErrNameTaken
+		}
+		if m.Has(proto.RoleAdmin) {
+			admins++
+		}
+	}
+	if idx < 0 {
+		return Member{}, ErrNoMember
+	}
+	old := r.Members[idx]
+	if old.Has(proto.RoleAdmin) && !slices.Contains(roles, proto.RoleAdmin) && admins == 1 {
+		return Member{}, ErrLastAdmin
+	}
+	m := old
+	m.Name, m.Roles = newName, roles
+	r.Members[idx] = m
+	if err := s.saveLocked(r); err != nil {
+		r.Members[idx] = old
+		return Member{}, err
+	}
+	return m, nil
+}
+
 // RemoveMember revokes the member called name. The last admin cannot be
 // removed (close the room instead).
 func (s *Store) RemoveMember(roomID, name string) (Member, error) {

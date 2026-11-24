@@ -403,6 +403,11 @@ them.
 - **Inner auth:** tunn.sh pushes caller keys per node role (box ← admin +
   agent keys; agent ← admin keys) on `welcome` and on every membership
   change; the node's embedded SSH server enforces them itself.
+- **Multi-role keys in the TUI:** authorizing a key that is already in the
+  room merges the new role into it (e.g. your admin key + `agent` →
+  `admin+agent`, so your laptop can be the agent); roles are checkboxes
+  (`[x] admin [ ] agent [x] box`: ←/→ + space, or `a`/`g`/`b`), and `e`
+  edits a key's name and roles. Changing the role a connected node serves asks it to reconnect.
 - **Revocation / replacement:** revoking a key or closing the room sends the
   node a control `error` and drops its tunnel; a second tunnel with the same
   key replaces the first. These refusals are fatal for the node (exit code
