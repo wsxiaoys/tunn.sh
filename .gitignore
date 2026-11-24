@@ -4,6 +4,9 @@
 # local dev state (host key, rooms)
 /.dev/
 
+# release artifacts
+/dist/
+
 # go test binaries
 *.test
 
