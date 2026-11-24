@@ -27,17 +27,24 @@ build:
 	CGO_ENABLED=0 $(GO) build -trimpath -ldflags '$(LDFLAGS)' -o bin/tunn.sh ./cmd/tunn.sh
 	CGO_ENABLED=0 $(GO) build -trimpath -ldflags '$(LDFLAGS)' -o bin/tunn ./cmd/tunn
 
-## dist: build release binaries into dist/ (linux/amd64 + darwin/arm64, static)
+## dist: build release binaries into dist/ (linux/amd64 + linux/arm64 + darwin/arm64, static)
 .PHONY: dist
 dist:
 	rm -rf $(DIST)
 	mkdir -p $(DIST)
 	CGO_ENABLED=0 GOOS=linux GOARCH=amd64 $(GO) build -trimpath -ldflags '$(LDFLAGS)' -o $(DIST)/tunn.sh-linux-amd64 ./cmd/tunn.sh
+	CGO_ENABLED=0 GOOS=linux GOARCH=arm64 $(GO) build -trimpath -ldflags '$(LDFLAGS)' -o $(DIST)/tunn.sh-linux-arm64 ./cmd/tunn.sh
 	CGO_ENABLED=0 GOOS=darwin GOARCH=arm64 $(GO) build -trimpath -ldflags '$(LDFLAGS)' -o $(DIST)/tunn.sh-darwin-arm64 ./cmd/tunn.sh
 	CGO_ENABLED=0 GOOS=linux GOARCH=amd64 $(GO) build -trimpath -ldflags '$(LDFLAGS)' -o $(DIST)/tunn-linux-amd64 ./cmd/tunn
+	CGO_ENABLED=0 GOOS=linux GOARCH=arm64 $(GO) build -trimpath -ldflags '$(LDFLAGS)' -o $(DIST)/tunn-linux-arm64 ./cmd/tunn
 	CGO_ENABLED=0 GOOS=darwin GOARCH=arm64 $(GO) build -trimpath -ldflags '$(LDFLAGS)' -o $(DIST)/tunn-darwin-arm64 ./cmd/tunn
-	@cd $(DIST) && { if command -v sha256sum >/dev/null 2>&1; then sha256sum tunn.sh-linux-amd64 tunn.sh-darwin-arm64 tunn-linux-amd64 tunn-darwin-arm64 > SHA256SUMS; else shasum -a 256 tunn.sh-linux-amd64 tunn.sh-darwin-arm64 tunn-linux-amd64 tunn-darwin-arm64 > SHA256SUMS; fi; }
+	@cd $(DIST) && { if command -v sha256sum >/dev/null 2>&1; then sha256sum tunn.sh-linux-amd64 tunn.sh-linux-arm64 tunn.sh-darwin-arm64 tunn-linux-amd64 tunn-linux-arm64 tunn-darwin-arm64 > SHA256SUMS; else shasum -a 256 tunn.sh-linux-amd64 tunn.sh-linux-arm64 tunn.sh-darwin-arm64 tunn-linux-amd64 tunn-linux-arm64 tunn-darwin-arm64 > SHA256SUMS; fi; }
 	@ls -lh $(DIST)
+
+## docker: build the server image from dist/ (runs make dist first)
+.PHONY: docker
+docker: dist
+	docker build -t tunn.sh:latest .
 
 ## test: run the full test suite (unit + e2e), uncached
 .PHONY: test

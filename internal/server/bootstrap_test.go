@@ -22,22 +22,57 @@ func TestPublic(t *testing.T) {
 }
 
 func TestBootstrapScript(t *testing.T) {
-	bin := filepath.Join(t.TempDir(), "tunn")
+	dir := t.TempDir()
+	bin := filepath.Join(dir, "tunn-linux-amd64")
 	os.WriteFile(bin, []byte("bin"), 0o755)
-	c := &client{path: bin, platform: "linux/amd64"}
-	s := bootstrapScript(ParsePublic("example.com:2222"), c, true)
+	cs := newClientSet()
+	cs.add("linux/amd64", bin)
+	s := bootstrapScript(ParsePublic("example.com:2222"), cs, true)
 	for _, want := range []string{
-		`!= 'linux/amd64'`, "sum=" + c.sum(), "-p 2222 example.com download </dev/null",
+		`'linux/amd64') sum=` + cs.byPlatform["linux/amd64"].sum(),
+		`download "$platform" </dev/null`,
 		"--server 'example.com:2222' --daemon", `"$cache/tunn"`,
 	} {
 		if !strings.Contains(s, want) {
 			t.Errorf("script missing %q:\n%s", want, s)
 		}
 	}
-	missing := bootstrapScript(ParsePublic("tunn.sh"), &client{path: "/nonexistent"}, false)
-	for _, script := range []string{s, missing, deniedScript(ParsePublic("tunn.sh"), "ssh-ed25519 AAAA")} {
+	cs.add("darwin/arm64", bin)
+	multi := bootstrapScript(ParsePublic("example.com:2222"), cs, false)
+	for _, want := range []string{
+		`'darwin/arm64') sum=`, `'linux/amd64') sum=`,
+		`available: darwin/arm64, linux/amd64`, `download "$platform" </dev/null`,
+	} {
+		if !strings.Contains(multi, want) {
+			t.Errorf("multi-platform script missing %q:\n%s", want, multi)
+		}
+	}
+	missing := bootstrapScript(ParsePublic("tunn.sh"), newClientSet(), false)
+	for _, script := range []string{s, multi, missing, deniedScript(ParsePublic("tunn.sh"), "ssh-ed25519 AAAA")} {
 		if out, err := exec.Command("sh", "-n", "-c", script).CombinedOutput(); err != nil {
 			t.Fatalf("sh -n: %v\n%s\n%s", err, out, script)
 		}
+	}
+}
+
+func TestLoadClientSet(t *testing.T) {
+	dir := t.TempDir()
+	for _, name := range []string{
+		"tunn-linux-amd64", "tunn-linux-arm64", "tunn-darwin-arm64",
+		"SHA256SUMS", "tunn.sh-linux-amd64", "tunn-linux-amd64.sha256",
+	} {
+		if err := os.WriteFile(filepath.Join(dir, name), []byte("x"), 0o755); err != nil {
+			t.Fatal(err)
+		}
+	}
+	cs, err := loadClientSet("", dir)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if got, want := cs.list(), "darwin/arm64, linux/amd64, linux/arm64"; got != want {
+		t.Fatalf("platforms = %q, want %q", got, want)
+	}
+	if _, err := loadClientSet("", filepath.Join(dir, "missing")); err == nil {
+		t.Fatal("missing clients dir should fail")
 	}
 }

@@ -9,7 +9,6 @@ import (
 	"io"
 	"log"
 	"os"
-	"runtime"
 	"text/tabwriter"
 
 	tea "charm.land/bubbletea/v2"
@@ -29,7 +28,8 @@ type Config struct {
 	Addr        string // listen address
 	HostKeyPath string // generated on first run if absent
 	RoomsDir    string // room-<id>.json files ("" = in memory)
-	ClientPath  string // the `tunn` client binary handed to nodes (server OS/arch)
+	ClientPath  string // single `tunn` client binary (server OS/arch)
+	ClientsDir  string // directory of tunn-<os>-<arch> binaries (overrides ClientPath)
 	Public      string // how clients reach us: "tunn.sh" or "host:port"
 }
 
@@ -39,8 +39,8 @@ type Server struct {
 	Mesh   *mesh.Mesh
 	Public Public
 
-	client *client
-	tea    ssh.Handler
+	clients *clientSet
+	tea     ssh.Handler
 }
 
 // New builds a tunn.sh server. Call SSH.ListenAndServe or SSH.Serve.
@@ -49,10 +49,14 @@ func New(cfg Config) (*Server, error) {
 	if err != nil {
 		return nil, err
 	}
+	clients, err := loadClientSet(cfg.ClientPath, cfg.ClientsDir)
+	if err != nil {
+		return nil, err
+	}
 	s := &Server{
-		Mesh:   mesh.New(st),
-		Public: ParsePublic(cfg.Public),
-		client: &client{path: cfg.ClientPath, platform: runtime.GOOS + "/" + runtime.GOARCH},
+		Mesh:    mesh.New(st),
+		Public:  ParsePublic(cfg.Public),
+		clients: clients,
 	}
 	s.tea = wishtea.Middleware(func(sess ssh.Session) (tea.Model, []tea.ProgramOption) {
 		room, mem, _ := s.Mesh.Store.Lookup(sessionKey(sess))
@@ -201,7 +205,7 @@ func (s *Server) cmdConnect(sess ssh.Session, args []string) int {
 		fmt.Fprint(sess, deniedScript(s.Public, key))
 		return 0
 	}
-	fmt.Fprint(sess, bootstrapScript(s.Public, s.client, daemon))
+	fmt.Fprint(sess, bootstrapScript(s.Public, s.clients, daemon))
 	return 0
 }
 
@@ -210,13 +214,18 @@ func (s *Server) cmdDownload(sess ssh.Session, args []string) int {
 		fmt.Fprintln(sess.Stderr(), "tunn.sh: permission denied")
 		return 1
 	}
-	if len(args) != 0 {
-		fmt.Fprintln(sess.Stderr(), "tunn.sh: usage: download")
+	if len(args) != 1 {
+		fmt.Fprintln(sess.Stderr(), "tunn.sh: usage: download <os>/<arch>")
 		return 2
 	}
-	f, err := os.Open(s.client.path)
+	c, ok := s.clients.get(args[0])
+	if !ok {
+		fmt.Fprintf(sess.Stderr(), "tunn.sh: no tunn client for %s (available: %s)\n", args[0], s.clients.list())
+		return 1
+	}
+	f, err := os.Open(c.path)
 	if err != nil {
-		fmt.Fprintln(sess.Stderr(), "tunn.sh: no tunn client binary on this server")
+		fmt.Fprintf(sess.Stderr(), "tunn.sh: no tunn client for %s on this server\n", args[0])
 		return 1
 	}
 	defer f.Close()

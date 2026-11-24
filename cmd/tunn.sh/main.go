@@ -26,10 +26,11 @@ func main() {
 		rooms   = flag.String("rooms", "", "directory of room-<id>.json files (required)")
 		hostKey = flag.String("key", "", "SSH host private key file (required; generated if absent)")
 		client  = flag.String("client", defaultClient(), "the `tunn` client binary handed to nodes by `connect`")
+		clients = flag.String("clients", "", "directory of tunn client binaries named tunn-<os>-<arch> (overrides --client)")
 		public  = flag.String("public", "", `how clients reach this server: "tunn.sh" or "host:port" (default: 127.0.0.1:<addr port>)`)
 	)
 	flag.Usage = func() {
-		fmt.Fprintln(os.Stderr, "usage: tunn.sh --rooms DIR --key FILE [--addr :2222] [--public HOST[:PORT]] [--client PATH]")
+		fmt.Fprintln(os.Stderr, "usage: tunn.sh --rooms DIR --key FILE [--addr :2222] [--public HOST[:PORT]] [--client PATH] [--clients DIR]")
 		fmt.Fprintln(os.Stderr)
 		flag.VisitAll(func(f *flag.Flag) {
 			name, usage := flag.UnquoteUsage(f)
@@ -68,6 +69,7 @@ func main() {
 		HostKeyPath: *hostKey,
 		RoomsDir:    *rooms,
 		ClientPath:  *client,
+		ClientsDir:  *clients,
 		Public:      *public,
 	})
 	if err != nil {
@@ -77,7 +79,11 @@ func main() {
 		log.Printf("warning: %s", w)
 	}
 	log.Printf("tunn.sh listening on %s (public %s)", *addr, *public)
-	log.Printf("  rooms: %s   key: %s   client: %s", *rooms, *hostKey, *client)
+	if *clients != "" {
+		log.Printf("  rooms: %s   key: %s   clients: %s", *rooms, *hostKey, *clients)
+	} else {
+		log.Printf("  rooms: %s   key: %s   client: %s", *rooms, *hostKey, *client)
+	}
 	log.Printf("  admin: %s", srv.Public.SSH())
 
 	ctx, stop := signal.NotifyContext(context.Background(), os.Interrupt, syscall.SIGTERM)

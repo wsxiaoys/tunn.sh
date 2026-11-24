@@ -3,9 +3,13 @@ package server
 import (
 	"crypto/sha256"
 	"encoding/hex"
+	"fmt"
 	"io"
 	"net"
 	"os"
+	"path/filepath"
+	"runtime"
+	"sort"
 	"strings"
 	"sync"
 	"time"
@@ -42,11 +46,9 @@ func (p Public) SSH() string {
 	return "ssh -p " + p.Port + " " + p.Host
 }
 
-// ── client binary ──────────────────────────────────────────────────────────
+// ── client binaries ────────────────────────────────────────────────────────
 
-// client serves the `tunn` binary to nodes. For now it is a single binary
-// built alongside the server, so only nodes with the server's OS/arch can
-// connect; multi-platform builds will come from CI.
+// client is one `tunn` binary served to nodes.
 type client struct {
 	path     string
 	platform string // "darwin/arm64"
@@ -55,6 +57,89 @@ type client struct {
 	size int64
 	mod  time.Time
 	hash string
+}
+
+// clientSet is the set of `tunn` binaries this server can hand out, keyed by
+// "<os>/<arch>" ("linux/amd64", "linux/arm64", "darwin/arm64").
+type clientSet struct {
+	byPlatform map[string]*client
+	platforms  []string // sorted
+}
+
+func newClientSet() *clientSet {
+	return &clientSet{byPlatform: map[string]*client{}}
+}
+
+func (cs *clientSet) add(platform, path string) {
+	if cs.byPlatform == nil {
+		cs.byPlatform = map[string]*client{}
+	}
+	if _, ok := cs.byPlatform[platform]; !ok {
+		cs.platforms = append(cs.platforms, platform)
+		sort.Strings(cs.platforms)
+	}
+	cs.byPlatform[platform] = &client{path: path, platform: platform}
+}
+
+func (cs *clientSet) get(platform string) (*client, bool) {
+	c, ok := cs.byPlatform[platform]
+	return c, ok
+}
+
+func (cs *clientSet) empty() bool { return len(cs.byPlatform) == 0 }
+
+func (cs *clientSet) list() string { return strings.Join(cs.platforms, ", ") }
+
+// parseClientName recognizes the release artifact names tunn-<os>-<arch>.
+func parseClientName(name string) (platform string, ok bool) {
+	if !strings.HasPrefix(name, "tunn-") {
+		return "", false
+	}
+	parts := strings.Split(strings.TrimPrefix(name, "tunn-"), "-")
+	if len(parts) != 2 {
+		return "", false
+	}
+	switch parts[0] {
+	case "linux", "darwin":
+	default:
+		return "", false
+	}
+	switch parts[1] {
+	case "amd64", "arm64":
+	default:
+		return "", false
+	}
+	return parts[0] + "/" + parts[1], true
+}
+
+// loadClientSet builds the set from a directory of tunn-<os>-<arch> files,
+// or from a single client binary for the server's own platform.
+func loadClientSet(clientPath, clientsDir string) (*clientSet, error) {
+	cs := newClientSet()
+	if clientsDir != "" {
+		entries, err := os.ReadDir(clientsDir)
+		if err != nil {
+			return nil, fmt.Errorf("clients: %w", err)
+		}
+		for _, e := range entries {
+			if e.IsDir() {
+				continue
+			}
+			platform, ok := parseClientName(e.Name())
+			if !ok {
+				continue
+			}
+			cs.add(platform, filepath.Join(clientsDir, e.Name()))
+		}
+		if cs.empty() {
+			return nil, fmt.Errorf("clients: no tunn-<os>-<arch> binaries in %s", clientsDir)
+		}
+		return cs, nil
+	}
+	if clientPath != "" {
+		cs.add(runtime.GOOS+"/"+runtime.GOARCH, clientPath)
+	}
+	return cs, nil
 }
 
 // sum returns the sha256 of the client binary, or "" if unavailable.
@@ -86,16 +171,30 @@ func (c *client) sum() string {
 // shq single-quotes s for POSIX sh.
 func shq(s string) string { return "'" + strings.ReplaceAll(s, "'", `'\''`) + "'" }
 
+const noClientScript = "#!/bin/sh\necho 'tunn.sh: this server has no tunn client binary to hand out' >&2\nexit 1\n"
+
 // bootstrapScript is the POSIX sh printed by `ssh tunn.sh connect`. It
-// caches the `tunn` client binary (fetched over ssh itself: no curl needed)
-// under ~/.cache/tunn.sh/ and execs `tunn connect`.
+// detects the node's OS/arch, fetches the matching `tunn` client over ssh
+// itself (no curl needed), verifies its checksum, and execs `tunn connect`.
 //
 // TUNN_SSH overrides the ssh command (default "ssh"), e.g.
 // `ssh tunn.sh connect | TUNN_SSH='ssh -i ~/.ssh/node' sh`.
-func bootstrapScript(pub Public, c *client, daemon bool) string {
-	sum := c.sum()
-	if sum == "" {
-		return "#!/bin/sh\necho 'tunn.sh: this server has no tunn client binary to hand out' >&2\nexit 1\n"
+func bootstrapScript(pub Public, clients *clientSet, daemon bool) string {
+	if clients == nil || clients.empty() {
+		return noClientScript
+	}
+	var cases strings.Builder
+	var available []string
+	for _, platform := range clients.platforms {
+		sum := clients.byPlatform[platform].sum()
+		if sum == "" {
+			continue
+		}
+		available = append(available, platform)
+		fmt.Fprintf(&cases, "  %s) sum=%s ;;\n", shq(platform), sum)
+	}
+	if cases.Len() == 0 {
+		return noClientScript
 	}
 	server := pub.Host
 	if pub.Port != "22" && pub.Port != "" {
@@ -121,17 +220,17 @@ case $(uname -m) in
   aarch64|arm64) arch=arm64 ;;
   *) echo "tunn.sh: unsupported architecture $(uname -m)" >&2; exit 1 ;;
 esac
-if [ "$os/$arch" != ` + shq(c.platform) + ` ]; then
-  echo "tunn.sh: no tunn client for $os/$arch yet (this server has ` + c.platform + ` only)" >&2; exit 1
-fi
-sum=` + sum + `
+platform="$os/$arch"
+case "$platform" in
+` + cases.String() + `  *) echo "tunn.sh: no tunn client for $platform (available: ` + strings.Join(available, ", ") + `)" >&2; exit 1 ;;
+esac
 bin="$cache/tunn-$sum"
 if [ ! -x "$bin" ]; then
   mkdir -p "$cache"
   tmp="$bin.tmp.$$"
   trap 'rm -f "$tmp"' EXIT
-  echo "tunn.sh: fetching tunn client ($os/$arch)" >&2
-  $ssh_cmd ` + sshArgs + ` download </dev/null > "$tmp"
+  echo "tunn.sh: fetching tunn client ($platform)" >&2
+  $ssh_cmd ` + sshArgs + ` download "$platform" </dev/null > "$tmp"
   got=
   if command -v sha256sum >/dev/null 2>&1; then got=$(sha256sum "$tmp" | cut -d' ' -f1)
   elif command -v shasum >/dev/null 2>&1; then got=$(shasum -a 256 "$tmp" | cut -d' ' -f1); fi

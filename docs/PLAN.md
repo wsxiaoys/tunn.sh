@@ -391,18 +391,20 @@ them.
   agents/boxes, ~5 MB, no charm deps), `internal/{proto,store,mesh,server,tui,node}`,
   `e2e/` (drives everything with stock `ssh`/`scp`/`sftp`/`rsync`).
 - **Client binary:** `make build` puts `bin/tunn.sh` and `bin/tunn` side by
-  side; the server hands out that one `tunn` (`--client`, default: next to the
-  server executable) over SSH itself (`ssh tunn.sh download`), so the
-  bootstrapper needs no `curl`. The script pins its sha256 (verified when
-  `sha256sum`/`shasum` exist). For now only nodes with the server's OS/arch
-  can connect; multi-platform builds are a future CI job.
+  side for local development. `make dist` builds `tunn` and `tunn.sh` for
+  linux/amd64, linux/arm64 and darwin/arm64. The server hands out the clients
+  from a `--clients DIR` of `tunn-<os>-<arch>` files (or a single `--client`
+  for local dev) over SSH itself (`ssh tunn.sh download <os>/<arch>`), so the
+  bootstrapper needs no `curl`. It detects the node's `uname -s`/`uname -m`,
+  pins the matching sha256, and verifies it when `sha256sum`/`shasum` exist.
 - **Storage:** see "Storage" below.
 - **Bootstrapper env:** `TUNN_SSH` (ssh command, e.g. `ssh -i ~/.ssh/node`),
   `TUNN_CACHE` (cache dir), `TUNN_MUX` (`herdr|tmux|shell`). Pass them to the
   `sh` side: `ssh tunn.sh connect | TUNN_SSH='ssh -i k' sh`.
 - **Server flags:** `--rooms DIR` and `--key FILE` (**required**), `--addr`, `--public`
   (what users type: `tunn.sh` or `host:port`; used in every printed command),
-  `--client`.
+  `--client`, and `--clients DIR` (directory of per-platform clients; overrides
+  `--client`).
 - **Inner auth:** tunn.sh pushes caller keys per node role (box ← admin +
   agent keys; agent ← admin keys) on `welcome` and on every membership
   change; the node's embedded SSH server enforces them itself.
@@ -449,8 +451,9 @@ them.
   use `IdentitiesOnly`/`-i` if that's not the intended one.
 - `--daemon` (systemd `--user` / launchd) and the `herdr` attach path are not
   covered by automated tests yet; tmux create-or-attach is.
-- Multi-platform `tunn` builds (linux/darwin × amd64/arm64) via a GitHub
-  Actions pipeline, plus a container-based Linux e2e.
+- A container-based Linux e2e (the Dockerfile and GHCR image are built by CI,
+  but the e2e suite still runs on the host).
+- Windows node support (the node still uses Unix process groups/signals).
 - `ssh tunn.sh info` doesn't yet print node host keys for `known_hosts`
   pinning (they're already sent in `hello`).
 

@@ -15,6 +15,7 @@ import (
 	"os"
 	"os/exec"
 	"path/filepath"
+	"runtime"
 	"strings"
 	"sync"
 	"syscall"
@@ -140,13 +141,30 @@ Host *
 	os.MkdirAll(data, 0o700)
 	os.WriteFile(filepath.Join(data, "room-test-room-01.json"), b, 0o600)
 
+	// Serve the client from a --clients directory, like the container does.
+	// All three names carry the same host-built binary: the test only needs
+	// the host platform to connect, and the download command can serve any
+	// of them.
+	clients := filepath.Join(m.dir, "clients")
+	os.MkdirAll(clients, 0o700)
+	clientData, err := os.ReadFile(clientBin)
+	if err != nil {
+		t.Fatal(err)
+	}
+	for _, platform := range []string{"linux/amd64", "linux/arm64", "darwin/arm64"} {
+		name := "tunn-" + strings.ReplaceAll(platform, "/", "-")
+		if err := os.WriteFile(filepath.Join(clients, name), clientData, 0o755); err != nil {
+			t.Fatal(err)
+		}
+	}
+
 	srvLog := &syncBuf{}
 	m.logs["server"] = srvLog
 	srv := exec.Command(serverBin,
 		"--addr", fmt.Sprintf("127.0.0.1:%d", m.port),
 		"--rooms", data,
 		"--key", filepath.Join(m.dir, "host_ed25519"),
-		"--client", clientBin,
+		"--clients", clients,
 		"--public", host)
 	srv.Stdout, srv.Stderr = srvLog, srvLog
 	if err := srv.Start(); err != nil {
@@ -260,6 +278,23 @@ func TestMesh(t *testing.T) {
 			if r := m.run(id, "ssh", "", host, "info"); r.code == 0 {
 				t.Fatalf("%s info should be denied: %+v", id, r)
 			}
+		}
+	})
+
+	t.Run("download clients", func(t *testing.T) {
+		want, err := os.ReadFile(filepath.Join(m.dir, "clients", fmt.Sprintf("tunn-%s-%s", runtime.GOOS, runtime.GOARCH)))
+		if err != nil {
+			t.Fatal(err)
+		}
+		for _, platform := range []string{"linux/amd64", "linux/arm64", "darwin/arm64"} {
+			r := m.run("agent", "ssh", "", host, "download", platform)
+			if r.code != 0 || !bytes.Equal([]byte(r.stdout), want) {
+				t.Fatalf("download %s: code=%d bytes=%d", platform, r.code, len(r.stdout))
+			}
+		}
+		r := m.run("agent", "ssh", "", host, "download", "windows/amd64")
+		if r.code == 0 || !strings.Contains(r.stderr, "no tunn client for windows/amd64") {
+			t.Fatalf("download windows/amd64 should fail: %+v", r)
 		}
 	})
 
