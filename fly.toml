@@ -1,0 +1,61 @@
+# tunn.sh on Fly.io — one machine, one volume, global anycast on port 22.
+#
+#   fly apps create tunn-sh
+#   fly volumes create tunn_data --region hkg --size 1
+#   fly deploy
+#   fly ips list            # free anycast IPv6 serves port 22 as-is
+#   fly ips allocate-v4     # optional: only for IPv4-only clients (~$2/mo)
+#
+# Full runbook (DNS, verification, backups): docs/DEPLOY.md
+
+app = "tunn-sh"
+primary_region = "hkg"
+
+kill_signal = "SIGTERM"
+kill_timeout = "10s"
+
+# The image is built by .github/workflows/build.yml and pushed to GHCR, so
+# `fly deploy` pulls it instead of building locally. The package must be public
+# (GitHub → Packages → tunn.sh → Package settings → Change visibility).
+[build]
+  image = "ghcr.io/wsxiaoys/tunn.sh:latest"
+
+[env]
+  # What clients type: `ssh tunn.sh`, `ssh -J tunn.sh agent`. 22 is the Fly edge
+  # port; the container itself listens on 2222.
+  TUNN_PUBLIC = "tunn.sh:22"
+
+[deploy]
+  # "rolling" is the volume-aware default (canary and bluegreen are rejected for
+  # apps with volumes). With a single machine it is stop → start, so expect a
+  # few seconds of downtime and a health check before the deploy reports success.
+  strategy = "rolling"
+
+[mounts]
+  # Holds host_ed25519 and rooms/. This volume must exist before the first
+  # boot: a regenerated host key breaks every node's known_hosts entry, and an
+  # empty rooms/ makes the next `ssh tunn.sh` silently create a new room.
+  source = "tunn_data"
+  destination = "/data"
+
+[[vm]]
+  size = "shared-cpu-1x"
+  memory = "512mb"
+
+[[services]]
+  internal_port = 2222
+  protocol = "tcp"
+
+  # Never scale to zero: a stopped machine drops every node tunnel with it.
+  auto_stop_machines = "off"
+  auto_start_machines = false
+  min_machines_running = 1
+
+  [[services.ports]]
+    port = 22
+
+  # A plain TCP connect is the only health signal an SSH server gives.
+  [[services.tcp_checks]]
+    interval = "15s"
+    timeout = "2s"
+    grace_period = "10s"

@@ -16,15 +16,16 @@ RUN apk add --no-cache ca-certificates && \
 COPY dist/tunn.sh-linux-amd64 /usr/local/bin/tunn.sh
 COPY dist/tunn-linux-amd64 dist/tunn-linux-arm64 dist/tunn-darwin-arm64 /usr/local/share/tunn/clients/
 COPY dist/SHA256SUMS /usr/local/share/tunn/clients/SHA256SUMS
+COPY docker-entrypoint.sh /usr/local/bin/docker-entrypoint.sh
 
-RUN chmod 0755 /usr/local/bin/tunn.sh && \
+RUN chmod 0755 /usr/local/bin/tunn.sh /usr/local/bin/docker-entrypoint.sh && \
     chmod 0644 /usr/local/share/tunn/clients/*
 
 VOLUME ["/data"]
 EXPOSE 2222
 
-ENTRYPOINT ["/usr/local/bin/tunn.sh"]
-# --public is the host[:port] clients use to reach this server. Override the
-# whole CMD (Docker replaces it, not appends) for Railway/Fly/VPS, keeping the
-# other flags and changing --public to the public host and port.
-CMD ["--addr", ":2222", "--rooms", "/data/rooms", "--key", "/data/host_ed25519", "--clients", "/usr/local/share/tunn/clients", "--public", "tunn.sh"]
+# --public is the host[:port] clients use to reach this server, so it cannot be
+# baked into the image: the entrypoint reads TUNN_PUBLIC (plus TUNN_ADDR,
+# TUNN_ROOMS, TUNN_KEY, TUNN_CLIENTS) and execs the server, keeping PID 1 and
+# therefore SIGTERM handling intact.
+ENTRYPOINT ["/usr/local/bin/docker-entrypoint.sh"]
