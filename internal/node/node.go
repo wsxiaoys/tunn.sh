@@ -1,0 +1,247 @@
+// Package node is the `tunn` client (the agent / box side of tunn.sh): it dials out to tunn.sh
+// with stock `ssh` (subsystem `tunn.sh`), runs a yamux stream mux on that
+// channel, and serves each relayed stream with an embedded SSH server, so
+// callers' `ssh -J tunn.sh agent|box+<name>` sessions are end-to-end
+// encrypted.
+package node
+
+import (
+	"context"
+	"errors"
+	"fmt"
+	"io"
+	"os"
+	"os/exec"
+	"strings"
+	"time"
+
+	"github.com/hashicorp/yamux"
+
+	"tunn.sh/internal/proto"
+)
+
+// Config configures a node.
+type Config struct {
+	Server   string   // tunn.sh address: "host" or "host:port"
+	SSH      []string // ssh command prefix, e.g. ["ssh", "-i", "key"]
+	CacheDir string   // ~/.cache/tunn.sh
+	Mux      string   // agent terminal mux override: herdr | tmux | shell ("" = detect)
+	Log      io.Writer
+}
+
+// FatalError is a server-side refusal; retrying will not help.
+type FatalError struct{ Msg string }
+
+func (e *FatalError) Error() string { return "tunn.sh: " + e.Msg }
+
+// Run connects to tunn.sh and serves until ctx is cancelled or the server
+// refuses the node. Disconnects are retried with backoff once the node has
+// connected successfully at least once.
+func Run(ctx context.Context, cfg Config) error {
+	if cfg.Log == nil {
+		cfg.Log = os.Stderr
+	}
+	hostKey, err := loadOrCreateHostKey(cfg.CacheDir)
+	if err != nil {
+		return fmt.Errorf("host key: %w", err)
+	}
+	mux := detectMux(cfg.Mux)
+	srv := newInnerServer(hostKey, mux)
+
+	connected := false
+	backoff := time.Second
+	for {
+		start := time.Now()
+		err := runOnce(ctx, cfg, srv, &connected)
+		if ctx.Err() != nil {
+			return nil
+		}
+		var fatal *FatalError
+		if errors.As(err, &fatal) {
+			return err
+		}
+		if !connected {
+			if err == nil {
+				err = errors.New("connection closed")
+			}
+			return fmt.Errorf("could not connect to %s: %w", cfg.Server, err)
+		}
+		if time.Since(start) > time.Minute {
+			backoff = time.Second
+		}
+		fmt.Fprintf(cfg.Log, "tunn.sh: disconnected (%v); reconnecting in %s\n", errOr(err, "closed"), backoff)
+		select {
+		case <-ctx.Done():
+			return nil
+		case <-time.After(backoff):
+		}
+		backoff = min(backoff*2, 30*time.Second)
+	}
+}
+
+func errOr(err error, s string) string {
+	if err == nil {
+		return s
+	}
+	return err.Error()
+}
+
+// sshArgs builds the stock ssh invocation opening the node subsystem.
+func sshArgs(cfg Config) []string {
+	host, port := cfg.Server, ""
+	if i := strings.LastIndex(host, ":"); i > 0 && !strings.HasSuffix(host, "]") {
+		host, port = host[:i], host[i+1:]
+	}
+	host = strings.TrimSuffix(strings.TrimPrefix(host, "["), "]")
+	args := append([]string(nil), cfg.SSH[1:]...)
+	args = append(args, "-T", "-s",
+		"-o", "ServerAliveInterval=15", "-o", "ServerAliveCountMax=3")
+	if port != "" {
+		args = append(args, "-p", port)
+	}
+	return append(args, host, proto.Subsystem)
+}
+
+// pipeConn joins an ssh subprocess's stdout/stdin into one stream.
+type pipeConn struct {
+	io.Reader
+	io.WriteCloser
+	cmd *exec.Cmd
+}
+
+func (p *pipeConn) Close() error {
+	_ = p.WriteCloser.Close()
+	if p.cmd.Process != nil {
+		_ = p.cmd.Process.Kill()
+	}
+	return nil
+}
+
+func runOnce(ctx context.Context, cfg Config, srv *innerServer, connected *bool) error {
+	cmd := exec.CommandContext(ctx, cfg.SSH[0], sshArgs(cfg)...)
+	cmd.Stderr = cfg.Log
+	stdin, err := cmd.StdinPipe()
+	if err != nil {
+		return err
+	}
+	stdout, err := cmd.StdoutPipe()
+	if err != nil {
+		return err
+	}
+	if err := cmd.Start(); err != nil {
+		return fmt.Errorf("start ssh: %w", err)
+	}
+	waitErr := make(chan error, 1)
+	go func() { waitErr <- cmd.Wait() }()
+	conn := &pipeConn{Reader: stdout, WriteCloser: stdin, cmd: cmd}
+
+	ycfg := yamux.DefaultConfig()
+	ycfg.LogOutput = io.Discard
+	ycfg.KeepAliveInterval = 20 * time.Second
+	sess, err := yamux.Client(conn, ycfg)
+	if err != nil {
+		conn.Close()
+		return err
+	}
+	defer sess.Close()
+
+	result := make(chan error, 1)
+	go func() {
+		result <- handshake(sess, cfg, srv, connected)
+	}()
+
+	select {
+	case err := <-result:
+		return err
+	case err := <-waitErr:
+		// ssh exited (network / auth failure, or the server hung up).
+		sess.Close()
+		select {
+		case herr := <-result:
+			if herr != nil {
+				var fatal *FatalError
+				if errors.As(herr, &fatal) {
+					return herr
+				}
+			}
+		case <-time.After(100 * time.Millisecond):
+		}
+		if err == nil {
+			return errors.New("ssh exited")
+		}
+		return fmt.Errorf("ssh: %w", err)
+	}
+}
+
+// handshake runs the control stream and the accept loop.
+func handshake(sess *yamux.Session, cfg Config, srv *innerServer, connected *bool) error {
+	st, err := sess.OpenStream()
+	if err != nil {
+		return err
+	}
+	ctrl := proto.NewConn(st)
+	if err := ctrl.Send(proto.Msg{
+		Type:    proto.TypeHello,
+		Version: proto.Version,
+		HostKey: srv.hostKeyString(),
+		Labels:  labels(),
+		Mux:     srv.mux.Name,
+	}); err != nil {
+		return err
+	}
+	w, err := ctrl.Recv()
+	if err != nil {
+		return fmt.Errorf("handshake: %w", err)
+	}
+	switch w.Type {
+	case proto.TypeError:
+		return &FatalError{w.Error}
+	case proto.TypeWelcome:
+	default:
+		return fmt.Errorf("handshake: unexpected %q", w.Type)
+	}
+	srv.setRole(w.Role)
+	srv.setKeys(w.AuthorizedKeys)
+
+	verb := "connected to"
+	if *connected {
+		verb = "reconnected to"
+	}
+	*connected = true
+	detail := strings.Join(labels(), ", ")
+	if w.Role == proto.RoleAgent {
+		detail = "mux: " + srv.mux.Name
+	}
+	fmt.Fprintf(cfg.Log, "✔ %s %s as %s  %s  (%s)\n", verb, w.Room, w.Role, w.Name, detail)
+
+	fatal := make(chan error, 1)
+	go func() {
+		for {
+			m, err := ctrl.Recv()
+			if err != nil {
+				return
+			}
+			switch m.Type {
+			case proto.TypeKeys:
+				srv.setKeys(m.AuthorizedKeys)
+			case proto.TypeError:
+				fatal <- &FatalError{m.Error}
+				sess.Close()
+				return
+			}
+		}
+	}()
+
+	for {
+		st, err := sess.AcceptStream()
+		if err != nil {
+			select {
+			case f := <-fatal:
+				return f
+			case <-time.After(50 * time.Millisecond):
+			}
+			return err
+		}
+		go srv.serveConn(st)
+	}
+}

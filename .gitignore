@@ -1,8 +1,7 @@
-# build artifacts
 /bin/
 /bin
 
-# local dev state (host key, client keys)
+# local dev state (host key, rooms)
 /.dev/
 
 # go test binaries

@@ -1,0 +1,120 @@
+package node
+
+import (
+	"fmt"
+	"html"
+	"os"
+	"os/exec"
+	"path/filepath"
+	"runtime"
+	"strings"
+)
+
+const (
+	unitName    = "tunn"
+	launchLabel = "sh.tunn.client"
+)
+
+// InstallDaemon installs and starts a user-level autostart unit (systemd
+// --user on Linux, launchd on macOS) running `<bin> connect --server …` with
+// the current TUNN_SSH / TUNN_CACHE / PATH.
+func InstallDaemon(cfg Config, bin string) (string, error) {
+	env := map[string]string{
+		"TUNN_SSH":   strings.Join(cfg.SSH, " "),
+		"TUNN_CACHE": cfg.CacheDir,
+		"PATH":       os.Getenv("PATH"),
+	}
+	if cfg.Mux != "" {
+		env["TUNN_MUX"] = cfg.Mux
+	}
+	args := []string{bin, "connect", "--server", cfg.Server}
+	switch runtime.GOOS {
+	case "linux":
+		return installSystemd(args, env)
+	case "darwin":
+		return installLaunchd(args, env, cfg.CacheDir)
+	}
+	return "", fmt.Errorf("--daemon is not supported on %s", runtime.GOOS)
+}
+
+func installSystemd(args []string, env map[string]string) (string, error) {
+	home, err := os.UserHomeDir()
+	if err != nil {
+		return "", err
+	}
+	dir := filepath.Join(home, ".config", "systemd", "user")
+	if err := os.MkdirAll(dir, 0o755); err != nil {
+		return "", err
+	}
+	var b strings.Builder
+	b.WriteString("[Unit]\nDescription=tunn (tunn.sh agent/box)\nAfter=network-online.target\n\n[Service]\n")
+	for k, v := range env {
+		fmt.Fprintf(&b, "Environment=%q\n", k+"="+v)
+	}
+	q := make([]string, len(args))
+	for i, a := range args {
+		q[i] = fmt.Sprintf("%q", a)
+	}
+	fmt.Fprintf(&b, "ExecStart=%s\nRestart=on-failure\nRestartSec=5\n", strings.Join(q, " "))
+	// Exit 3 = refused by tunn.sh (revoked, replaced, room closed): stay down.
+	b.WriteString("RestartPreventExitStatus=3\n\n[Install]\nWantedBy=default.target\n")
+	path := filepath.Join(dir, unitName+".service")
+	if err := os.WriteFile(path, []byte(b.String()), 0o644); err != nil {
+		return "", err
+	}
+	for _, c := range [][]string{
+		{"systemctl", "--user", "daemon-reload"},
+		{"systemctl", "--user", "enable", "--now", unitName},
+		{"systemctl", "--user", "restart", unitName},
+	} {
+		if out, err := exec.Command(c[0], c[1:]...).CombinedOutput(); err != nil {
+			return path, fmt.Errorf("%s: %v: %s", strings.Join(c, " "), err, out)
+		}
+	}
+	return path, nil
+}
+
+func installLaunchd(args []string, env map[string]string, cache string) (string, error) {
+	home, err := os.UserHomeDir()
+	if err != nil {
+		return "", err
+	}
+	dir := filepath.Join(home, "Library", "LaunchAgents")
+	if err := os.MkdirAll(dir, 0o755); err != nil {
+		return "", err
+	}
+	x := html.EscapeString
+	var b strings.Builder
+	b.WriteString(`<?xml version="1.0" encoding="UTF-8"?>
+<!DOCTYPE plist PUBLIC "-//Apple//DTD PLIST 1.0//EN" "http://www.apple.com/DTDs/PropertyList-1.0.dtd">
+<plist version="1.0"><dict>
+  <key>Label</key><string>` + launchLabel + `</string>
+  <key>ProgramArguments</key><array>
+`)
+	for _, a := range args {
+		b.WriteString("    <string>" + x(a) + "</string>\n")
+	}
+	b.WriteString("  </array>\n  <key>EnvironmentVariables</key><dict>\n")
+	for k, v := range env {
+		b.WriteString("    <key>" + x(k) + "</key><string>" + x(v) + "</string>\n")
+	}
+	logPath := filepath.Join(cache, "tunn.log")
+	b.WriteString(`  </dict>
+  <key>RunAtLoad</key><true/>
+  <key>KeepAlive</key><dict><key>SuccessfulExit</key><false/></dict>
+  <key>ThrottleInterval</key><integer>10</integer>
+  <key>StandardOutPath</key><string>` + x(logPath) + `</string>
+  <key>StandardErrorPath</key><string>` + x(logPath) + `</string>
+</dict></plist>
+`)
+	path := filepath.Join(dir, launchLabel+".plist")
+	if err := os.WriteFile(path, []byte(b.String()), 0o644); err != nil {
+		return "", err
+	}
+	domain := fmt.Sprintf("gui/%d", os.Getuid())
+	_ = exec.Command("launchctl", "bootout", domain+"/"+launchLabel).Run()
+	if out, err := exec.Command("launchctl", "bootstrap", domain, path).CombinedOutput(); err != nil {
+		return path, fmt.Errorf("launchctl bootstrap: %v: %s", err, out)
+	}
+	return path, nil
+}

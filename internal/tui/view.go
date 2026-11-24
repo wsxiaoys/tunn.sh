@@ -2,22 +2,21 @@ package tui
 
 import (
 	"fmt"
-	"image/color"
-	"sort"
 	"strings"
 
 	"charm.land/bubbles/v2/key"
 	tea "charm.land/bubbletea/v2"
 	"charm.land/lipgloss/v2"
 
-	"tunn.sh/internal/config"
-	"tunn.sh/internal/registry"
+	"tunn.sh/internal/mesh"
+	"tunn.sh/internal/proto"
+	"tunn.sh/internal/store"
 )
 
 const (
-	frameMaxW = 76 // frame width on roomy terminals
+	frameMaxW = 76
 	frameMinW = 30
-	bodyH     = 12 // fixed so header/footer don't jump when toggling help
+	bodyH     = 14 // fixed so header/footer don't jump between views
 	headerH   = 3
 	footerH   = 2
 )
@@ -26,12 +25,11 @@ const (
 func (m Model) View() tea.View {
 	v := tea.NewView(m.render())
 	v.AltScreen = true
-	v.WindowTitle = "tunn.sh"
+	v.WindowTitle = "tunn.sh · " + m.roomID
 	return v
 }
 
-// render draws the full screen. Bubble Tea renders this itself; it must use
-// bare "\n" line breaks (never "\r\n").
+// render draws the full screen with bare "\n" line breaks.
 func (m Model) render() string {
 	switch m.phase {
 	case phaseSplash:
@@ -45,38 +43,43 @@ func (m Model) render() string {
 	return m.mainView()
 }
 
-// mainView draws the dashboard (or help) screen.
-func (m Model) mainView() string {
+func (m Model) frameW() int {
 	W := frameMaxW
 	if m.w > 0 {
 		W = min(frameMaxW, m.w-4)
 	}
-	W = max(W, frameMinW)
+	return max(W, frameMinW)
+}
 
-	me, _ := m.reg.StatsFor(m.fp)
+func (m Model) mainView() string {
+	W := m.frameW()
 
 	var body string
 	switch {
-	case m.showHelp:
+	case m.mode == modeClosed:
+		body = m.closedView(W)
+	case m.mode == modeHelp:
 		body = m.helpView(W)
-	case m.tab == tabConnections:
-		body = m.connectionsView(W)
+	case m.mode == modeAdd:
+		body = m.formView(W)
+	case m.mode == modeConfirmRevoke || m.mode == modeConfirmClose:
+		body = m.confirmView(W)
+	case m.tab == tabBoxes:
+		body = m.boxesView(W)
 	default:
-		body = m.dashboardView(me, W)
+		body = m.agentView(W)
 	}
-
-	// Fixed-height, vertically centered body when the terminal is tall
-	// enough; otherwise let it take its natural height.
 	if m.h == 0 || m.h >= headerH+bodyH+footerH+2 {
-		body = lipgloss.Place(W, bodyH, lipgloss.Center, lipgloss.Center, body)
+		body = lipgloss.Place(W, bodyH, lipgloss.Left, lipgloss.Center, body)
 	}
+	body = lipgloss.NewStyle().MaxWidth(W).Render(body)
 
-	frame := lipgloss.JoinVertical(lipgloss.Center,
+	frame := lipgloss.JoinVertical(lipgloss.Left,
 		m.navbar(W),
 		"",
 		body,
 		"",
-		m.footer(me, W),
+		m.footer(W),
 	)
 	if m.w <= 0 || m.h <= 0 {
 		return frame
@@ -86,42 +89,31 @@ func (m Model) mainView() string {
 
 // ── navbar ──────────────────────────────────────────────────────────────────
 
-// navbar is a terminal.shop-style boxed bar: the brand, then the views. The
-// active view is highlighted. Labels shorten on narrow terminals.
 func (m Model) navbar(W int) string {
 	t := m.theme
-	label := func(i int, active bool, marker bool) string {
-		if active {
-			if marker {
-				return t.Accent.Render("▸ " + tabNames[i])
-			}
-			return t.Accent.Render(tabNames[i])
-		}
-		if marker {
-			return t.Muted.Render("  " + tabNames[i])
-		}
-		return t.Muted.Render(tabNames[i])
-	}
-	var cells []string
-	for _, marker := range []bool{true, false} {
-		cells = []string{t.Brand.Render("tunn.sh")}
-		for i := range tabNames {
-			cells = append(cells, label(i, !m.showHelp && tab(i) == m.tab, marker))
-		}
-		if fitWidths(cells, W) != nil {
-			break
+	brand := t.Brand.Render("tunn.sh") + t.Muted.Render(" · "+m.roomID)
+	cells := []string{brand}
+	for i, name := range tabNames {
+		if m.mode != modeHelp && tab(i) == m.tab {
+			cells = append(cells, t.Accent.Render(name))
+		} else {
+			cells = append(cells, t.Muted.Render(name))
 		}
 	}
 	widths := fitWidths(cells, W)
-	if widths == nil { // hopelessly narrow: drop the brand
+	if widths == nil {
+		cells[0] = t.Brand.Render("tunn.sh")
+		widths = fitWidths(cells, W)
+	}
+	if widths == nil {
 		cells = cells[1:]
 		widths = splitWidth(W, len(cells))
 	}
-	return m.boxRowWidths(cells, widths)
+	return m.boxRow(cells, widths)
 }
 
-// fitWidths sizes cells to their content (plus 1 padding each side) and
-// shares any leftover space evenly. It returns nil if they don't fit in W.
+// fitWidths sizes cells to content (+1 padding each side) and shares the
+// leftover space evenly; nil if they don't fit in W.
 func fitWidths(cells []string, W int) []int {
 	n := len(cells)
 	avail := W - (n + 1)
@@ -144,7 +136,6 @@ func fitWidths(cells []string, W int) []int {
 	return widths
 }
 
-// splitWidth divides W columns (minus n+1 separators) into n near-equal cells.
 func splitWidth(W, n int) []int {
 	avail := W - (n + 1)
 	widths := make([]int, n)
@@ -157,8 +148,7 @@ func splitWidth(W, n int) []int {
 	return widths
 }
 
-// boxRowWidths draws cells side by side in a single-line box with separators.
-func (m Model) boxRowWidths(cells []string, widths []int) string {
+func (m Model) boxRow(cells []string, widths []int) string {
 	b := m.theme.Border
 	var top, mid, bot strings.Builder
 	top.WriteString(b.Render("┌"))
@@ -167,7 +157,7 @@ func (m Model) boxRowWidths(cells []string, widths []int) string {
 	for i, c := range cells {
 		w := widths[i]
 		top.WriteString(b.Render(strings.Repeat("─", w)))
-		mid.WriteString(lipgloss.PlaceHorizontal(w, lipgloss.Center, c))
+		mid.WriteString(lipgloss.PlaceHorizontal(w, lipgloss.Center, truncate(c, w)))
 		bot.WriteString(b.Render(strings.Repeat("─", w)))
 		sepT, sepB := "┬", "┴"
 		if i == len(cells)-1 {
@@ -180,270 +170,294 @@ func (m Model) boxRowWidths(cells []string, widths []int) string {
 	return top.String() + "\n" + mid.String() + "\n" + bot.String()
 }
 
-// ── dashboard ───────────────────────────────────────────────────────────────
+// ── agent tab ──────────────────────────────────────────────────────────────
 
-func (m Model) dashboardView(me registry.Stats, W int) string {
+func (m Model) agentView(W int) string {
 	t := m.theme
-	capDown, capUp := m.reg.Limits()
+	cmd := func(s string) string { return t.Accent.UnsetBold().Render(s) }
+	agents := m.agents()
+	if len(agents) == 0 {
+		return strings.Join([]string{
+			t.Bold.Render("No agent yet."),
+			"",
+			t.Muted.Render("1. Authorize your agent machine's public key:"),
+			"   " + t.Key.Render("[2] Boxes") + t.Muted.Render(" → ") + t.Key.Render("a") + t.Muted.Render(" (role: agent)"),
+			t.Muted.Render("2. On that machine run:"),
+			"   " + cmd(m.connectCmd()),
+		}, "\n")
+	}
+
+	var lines []string
+	for i, a := range agents {
+		if i > 0 {
+			lines = append(lines, "")
+		}
+		n, on := m.online[a.Name]
+		if !on {
+			lines = append(lines,
+				t.Muted.Render("○ ")+t.Bold.Render(a.Name)+t.Muted.Render("   offline"),
+				"",
+				t.Muted.Render(padRight("Start it:", 18))+cmd(m.connectCmd()),
+				t.Muted.Render(padRight("", 18)+"(on the agent machine)"),
+			)
+			continue
+		}
+		status := []string{"online"}
+		if n.Mux != "" {
+			status = append(status, n.Mux)
+		}
+		status = append(status, "up "+formatDuration(m.now.Sub(n.Since)))
+		if n.Streams > 0 {
+			status = append(status, fmt.Sprintf("%d attached", n.Streams))
+		}
+		lines = append(lines,
+			t.Good.Render("● ")+t.Bold.Render(a.Name)+t.Muted.Render("   "+strings.Join(status, " · ")),
+			"",
+			t.Muted.Render(padRight("Connect (E2EE):", 18))+cmd(m.jumpCmd(a)),
+		)
+	}
+	return strings.Join(lines, "\n")
+}
+
+// ── boxes tab ──────────────────────────────────────────────────────────────
+
+func (m Model) boxesView(W int) string {
+	t := m.theme
+	rows := m.rows()
+	if len(rows) == 0 {
+		return t.Muted.Render("No keys yet. Press ") + t.Key.Render("a") + t.Muted.Render(" to authorize a machine's public key.")
+	}
+
+	const nameW, roleW, statW = 14, 12, 14
+	labW := max(W-2-nameW-roleW-statW, 4)
+	line := func(mark, name, role, stat, labels string, st lipgloss.Style) string {
+		return mark + st.Render(padRight(truncate(name, nameW-1), nameW)) +
+			st.Render(padRight(role, roleW)) +
+			padRight(stat, statW) +
+			st.Render(truncate(labels, labW))
+	}
+	out := []string{line("  ", "NAME", "ROLE", t.TableHd.Render("STATUS"), "LABELS", t.TableHd)}
+
+	listH := bodyH - 5 // header + detail block
+	start := 0
+	if m.cursor >= listH {
+		start = m.cursor - listH + 1
+	}
+	for i := start; i < len(rows) && i < start+listH; i++ {
+		mem := rows[i]
+		n, on := m.online[mem.Name]
+		_, isNode := mesh.NodeRole(mem)
+		stat, labels := t.Muted.Render("offline"), ""
+		switch {
+		case on:
+			stat = t.Good.Render("● ") + t.Text.Render("up "+formatDuration(m.now.Sub(n.Since)))
+			labels = strings.Join(n.Labels, ", ")
+		case !isNode:
+			stat = t.Subtle.Render("—")
+		}
+		name := mem.Name
+		if mem.Name == m.self {
+			name += " (you)"
+		}
+		mark, st := "  ", t.Text
+		if !on {
+			st = t.Muted
+		}
+		if i == m.cursor {
+			mark, st = t.Accent.Render("▸ "), st.Bold(true)
+		}
+		out = append(out, line(mark, name, strings.Join(mem.Roles, "+"), stat, labels, st))
+	}
+	if more := len(rows) - (start + listH); more > 0 {
+		out = append(out, t.Muted.Render(fmt.Sprintf("  … %d more", more)))
+	}
+
+	// Detail of the selected key.
+	sel := rows[min(m.cursor, len(rows)-1)]
+	out = append(out, "", m.detail(sel, W))
+	return strings.Join(out, "\n")
+}
+
+func (m Model) detail(mem store.Member, W int) string {
+	t := m.theme
+	cmd := t.Accent.UnsetBold()
+	row := func(label, val string) string { return t.Muted.Render(padRight(label, 10)) + val }
+	n, on := m.online[mem.Name]
+	var lines []string
+	if jc := m.jumpCmd(mem); jc != "" {
+		if on {
+			lines = append(lines, row("connect", cmd.Render(jc)))
+		} else {
+			lines = append(lines, row("start", cmd.Render(m.connectCmd())+t.Muted.Render("  (on "+mem.Name+")")))
+		}
+	}
+	lines = append(lines, row("key", t.Text.Render(truncate(mem.Fingerprint(), W-10))))
+	if on && (n.BytesIn+n.BytesOut) > 0 {
+		lines = append(lines, row("relayed", t.Text.Render(fmt.Sprintf("↑%s ↓%s", formatBytes(n.BytesIn), formatBytes(n.BytesOut)))+
+			t.Muted.Render(" ciphertext")))
+	}
+	return strings.Join(lines, "\n")
+}
+
+// ── add form ───────────────────────────────────────────────────────────────
+
+func (m Model) formView(W int) string {
+	t := m.theme
+	label := func(f int, s string) string {
+		if m.focus == f {
+			return t.Accent.Render(padRight("▸ "+s, 14))
+		}
+		return t.Muted.Render(padRight("  "+s, 14))
+	}
+	inW := max(W-14-1, 10)
+	for i := range m.inputs {
+		m.inputs[i].SetWidth(inW)
+	}
+	var roles []string
+	for i, rc := range roleChoices {
+		s := strings.Join(rc, "+")
+		if i == m.roleIdx {
+			roles = append(roles, t.Accent.Render("‹ "+s+" ›"))
+		} else {
+			roles = append(roles, t.Muted.Render("  "+s+"  "))
+		}
+	}
+	lines := []string{
+		t.Bold.Render("Authorize a public key"),
+		"",
+		label(fieldKey, "Public key") + m.inputs[fieldKey].View(),
+		label(fieldName, "Name") + m.inputs[fieldName].View(),
+		label(fieldRole, "Role") + strings.Join(roles, ""),
+		"",
+	}
+	if m.formErr != "" {
+		lines = append(lines, t.Bad.Render("✗ "+m.formErr))
+	} else {
+		lines = append(lines, t.Muted.Render("agent: muxed terminal, reaches boxes · box: exec/sftp · admin: this TUI"))
+	}
+	lines = append(lines, "",
+		t.Muted.Render("Then on that machine: ")+t.Accent.UnsetBold().Render(m.connectCmd()))
+	return strings.Join(lines, "\n")
+}
+
+// ── confirm / closed / help ────────────────────────────────────────────────
+
+func (m Model) confirmView(W int) string {
+	t := m.theme
+	yn := t.Key.Render("y") + t.Muted.Render(" confirm   ") + t.Key.Render("any key") + t.Muted.Render(" cancel")
+	if m.mode == modeConfirmClose {
+		return strings.Join([]string{
+			t.Bad.Render("Close room " + m.roomID + "?"),
+			"",
+			t.Muted.Render("Every key is revoked and every node disconnected."),
+			t.Muted.Render("Your key will get a fresh room next time."),
+			"",
+			yn,
+		}, "\n")
+	}
+	rows := m.rows()
+	if len(rows) == 0 {
+		return ""
+	}
+	mem := rows[min(m.cursor, len(rows)-1)]
+	what := "Its tunnel and access close immediately."
+	if mem.Name == m.self {
+		what = "This is your own key: you will lose access to this room."
+	}
 	return strings.Join([]string{
-		m.meter("↓ download", t.Down, m.downRate, capDown, me.DownBytes, m.downHist, t.P.DownFrom, t.P.DownTo, W),
+		t.Bad.Render("Revoke " + mem.Name + " (" + strings.Join(mem.Roles, "+") + ")?"),
 		"",
+		t.Muted.Render(what),
 		"",
-		m.meter("↑ upload", t.Up, m.upRate, capUp, me.UpBytes, m.upHist, t.P.UpFrom, t.P.UpTo, W),
+		yn,
 	}, "\n")
 }
 
-// meter is one direction: label + rate/cap, utilization bar, history
-// sparkline, and totals.
-func (m Model) meter(label string, accent lipgloss.Style, rate, capBps float64,
-	total int64, hist []float64, from, to color.Color, W int) string {
+func (m Model) closedView(W int) string {
 	t := m.theme
-
-	peak := 0.0
-	for _, v := range hist {
-		peak = max(peak, v)
-	}
-
-	var head, bar string
-	if capBps > 0 {
-		pct := rate / capBps
-		head = justify(accent.Render(label),
-			t.Big.Render(speed(rate))+t.Muted.Render(" / "+config.FormatRate(capBps)), W)
-		pctStyle := t.Muted
-		switch {
-		case pct >= 0.95:
-			pctStyle = t.Bad
-		case pct >= 0.75:
-			pctStyle = t.Warn
-		}
-		bar = t.bar(W-5, pct, from, to) + " " + pctStyle.Render(fmt.Sprintf("%3.0f%%", clamp01(pct)*100))
-	} else {
-		head = justify(accent.Render(label), t.Big.Render(speed(rate))+t.Muted.Render(" · uncapped"), W)
-		bar = t.Subtle.Render(strings.Repeat("─", W))
-	}
-	spark := t.sparkline(hist, W, max(capBps, peak), accent.UnsetBold())
-	foot := justify(
-		t.Muted.Render("total ")+t.Text.Render(formatBytes(total)),
-		t.Muted.Render("peak ")+t.Text.Render(speed(peak))+
-			t.Muted.Render(" · last "+formatDuration(float64(len(hist)))),
-		W)
-	return strings.Join([]string{head, bar, spark, foot}, "\n")
+	return t.Bold.Render(m.closed) + "\n\n" + t.Muted.Render("Press any key to exit.")
 }
-
-// ── connections ─────────────────────────────────────────────────────────────
-
-const destRows = bodyH - 2 // body minus the table header and summary line
-
-// connectionsView is a per-host breakdown of everything you've tunneled.
-func (m Model) connectionsView(W int) string {
-	t := m.theme
-	if len(m.dests) == 0 {
-		return padRight(t.Muted.Render("No connections yet. Open something through the proxy."), W)
-	}
-
-	rows := make([]registry.DestStats, len(m.dests))
-	copy(rows, m.dests)
-	rate := func(d registry.DestStats) float64 {
-		r := m.destRates[d.Host]
-		return r.down + r.up
-	}
-	sort.SliceStable(rows, func(i, j int) bool {
-		a, b := rows[i], rows[j]
-		if ra, rb := rate(a), rate(b); ra != rb {
-			return ra > rb
-		}
-		if a.Active != b.Active {
-			return a.Active > b.Active
-		}
-		if ta, tb := a.DownBytes+a.UpBytes, b.DownBytes+b.UpBytes; ta != tb {
-			return ta > tb
-		}
-		return a.Host < b.Host
-	})
-
-	// Columns, right to left; drop the least important ones when narrow.
-	type col struct {
-		title string
-		w     int
-		cell  func(d registry.DestStats) string
-	}
-	cols := []col{
-		{"LIVE", 5, func(d registry.DestStats) string { return fmt.Sprint(d.Active) }},
-		{"OPENED", 7, func(d registry.DestStats) string { return fmt.Sprint(d.Opened) }},
-		{"↓ NOW", 10, func(d registry.DestStats) string { return speed(m.destRates[d.Host].down) }},
-		{"↓ TOTAL", 10, func(d registry.DestStats) string { return formatBytes(d.DownBytes) }},
-		{"↑ TOTAL", 10, func(d registry.DestStats) string { return formatBytes(d.UpBytes) }},
-	}
-	const minHost = 12
-	fixed := func() int {
-		n := 0
-		for _, c := range cols {
-			n += c.w
-		}
-		return n
-	}
-	for _, drop := range []int{1, 3, 1} { // OPENED, ↑ TOTAL, ↓ NOW
-		if W-2-fixed() >= minHost+2 { // 2 = live marker
-			break
-		}
-		cols = append(cols[:drop], cols[drop+1:]...)
-	}
-	hostW := max(W-2-fixed(), 4)
-
-	line := func(host string, hostStyle lipgloss.Style, cells []string, cellStyle lipgloss.Style) string {
-		var sb strings.Builder
-		sb.WriteString(hostStyle.Render(padRight(truncate(host, hostW-2), hostW)))
-		for i, c := range cells {
-			sb.WriteString(cellStyle.Render(padLeft(c, cols[i].w)))
-		}
-		return sb.String()
-	}
-
-	titles := make([]string, len(cols))
-	for i, c := range cols {
-		titles[i] = c.title
-	}
-	out := []string{line("HOST", t.TableHd, titles, t.TableHd)}
-
-	shown := rows
-	if len(shown) > destRows {
-		shown = shown[:destRows]
-	}
-	for _, d := range shown {
-		hostStyle, cellStyle, mark := t.Muted, t.Muted, "  "
-		if d.Active > 0 {
-			hostStyle, cellStyle, mark = t.Text, t.Text, t.Good.Render("●")+" "
-		}
-		cells := make([]string, len(cols))
-		for i, c := range cols {
-			cells[i] = c.cell(d)
-		}
-		out = append(out, mark+line(d.Host, hostStyle, cells, cellStyle))
-	}
-	// Account for the 2-column live marker in the header row too.
-	out[0] = "  " + out[0]
-
-	summary := fmt.Sprintf("%d %s", len(rows), pluralInt(len(rows), "host", "hosts"))
-	if extra := len(rows) - len(shown); extra > 0 {
-		summary += fmt.Sprintf(" · %d more not shown", extra)
-	}
-	out = append(out, t.Muted.Render(summary))
-
-	block := lipgloss.NewStyle().MaxWidth(W).Render(strings.Join(out, "\n"))
-	return lipgloss.PlaceHorizontal(W, lipgloss.Left, block)
-}
-
-// truncate shortens s to at most w display columns, ending in "…".
-func truncate(s string, w int) string {
-	if w <= 0 {
-		return ""
-	}
-	if lipgloss.Width(s) <= w {
-		return s
-	}
-	r := []rune(s)
-	for len(r) > 0 && lipgloss.Width(string(r))+1 > w {
-		r = r[:len(r)-1]
-	}
-	return string(r) + "…"
-}
-
-func pluralInt(n int, one, many string) string {
-	if n == 1 {
-		return one
-	}
-	return many
-}
-
-// ── help ────────────────────────────────────────────────────────────────────
 
 func (m Model) helpView(W int) string {
 	t := m.theme
-	down, up := m.reg.Limits()
 	cmd := func(s string) string { return t.Accent.UnsetBold().Render(s) }
-	row := func(label, val string) string { return t.Muted.Render(padRight(label, 22)) + val }
-	lines := []string{
-		row("proxy + this screen", cmd("ssh -D 1080 <host>")),
-		row("proxy only", cmd("ssh -N -D 1080 <host>")),
-		row("use it", cmd("curl --socks5-hostname 127.0.0.1:1080 …")),
+	row := func(label, val string) string { return t.Muted.Render(padRight(label, 18)) + val }
+	j := m.jump
+	return strings.Join([]string{
+		row("attach to agent", cmd("ssh -J "+j+" agent")),
+		row("run on a box", cmd("ssh -J "+j+" box+<name> '<cmd>'")),
+		row("copy files", cmd("scp -J "+j+" file box+<name>:~/")),
+		row("connect a machine", cmd(m.connectCmd())),
+		row("room info", cmd(m.sshCmd+" info")),
 		"",
-		row("download", t.Text.Render(config.FormatRate(down))),
-		row("upload", t.Text.Render(config.FormatRate(up))),
-		row("ssh sessions", t.Text.Render(fmt.Sprintf("up to %d at once", m.reg.MaxConns()))),
-		row("you are", t.Text.Render(m.fp)),
+		t.Muted.Render("Node traffic is end-to-end encrypted: tunn.sh relays"),
+		t.Muted.Render("ciphertext and never sees your terminal or files."),
 		"",
-		t.Muted.Render("Limits cover everything you send through tunn.sh."),
-		t.Muted.Render("Quitting this screen closes the session and its tunnel."),
-	}
-	// Left-aligned block, centered as a whole; truncate rather than wrap.
-	block := lipgloss.NewStyle().MaxWidth(W).Render(strings.Join(lines, "\n"))
-	return lipgloss.PlaceHorizontal(W, lipgloss.Center, block)
+		row("room", t.Text.Render(m.roomID)),
+		row("you", t.Text.Render(m.self)),
+	}, "\n")
 }
 
-// ── footer ──────────────────────────────────────────────────────────────────
+// ── footer ─────────────────────────────────────────────────────────────────
 
-func (m Model) footer(me registry.Stats, W int) string {
+func (m Model) footer(W int) string {
 	t := m.theme
-	hints := m.keys.ShortHelp()
-	if m.showHelp {
-		hints = []key.Binding{m.keys.Back, m.keys.Quit}
+	k := m.keys
+	var hints []key.Binding
+	switch m.mode {
+	case modeHelp:
+		hints = []key.Binding{key.NewBinding(key.WithKeys("esc"), key.WithHelp("any key", "back")), k.Quit}
+	case modeAdd:
+		hints = []key.Binding{
+			key.NewBinding(key.WithKeys("tab"), key.WithHelp("tab", "next")),
+			key.NewBinding(key.WithKeys("←→"), key.WithHelp("←/→", "role")),
+			key.NewBinding(key.WithKeys("enter"), key.WithHelp("enter", "save")),
+			k.Back,
+		}
+	case modeClosed, modeConfirmClose, modeConfirmRevoke:
+		hints = nil
+	default:
+		if m.tab == tabBoxes {
+			hints = []key.Binding{k.Copy, k.Add, k.Revoke, k.Tab, k.Help, k.Quit}
+		} else {
+			hints = []key.Binding{k.Copy, k.Tab, k.Close, k.Help, k.Quit}
+		}
 	}
 	h := m.help
-	h.SetWidth(W) // drop trailing hints rather than overflow on narrow terminals
+	h.SetWidth(W)
 	right := h.ShortHelpView(hints)
 
-	// Your connection status, left; trailing cells drop until it fits.
-	state := t.Muted.Render("○ idle")
-	if me.Forwards > 0 {
-		state = t.Good.Render("● tunneling")
+	rule := t.Border.Render(strings.Repeat("─", W))
+	if m.flash != "" && m.mode == modeNormal {
+		st := t.Good
+		if strings.HasPrefix(m.flash, "error") {
+			st = t.Bad
+		}
+		return rule + "\n" + st.Render(truncate(m.flash, W))
 	}
-	connStyle := t.Text
-	if me.Conns >= m.reg.MaxConns() {
-		connStyle = t.Warn
+	left := ""
+	if m.mode == modeNormal {
+		on := 0
+		for _, n := range m.online {
+			if n.Role == proto.RoleBox {
+				on++
+			}
+		}
+		left = t.Muted.Render(fmt.Sprintf("%d/%d boxes online", on, m.countRole(proto.RoleBox)))
 	}
-	cells := []string{
-		state,
-		t.Text.Render(fmt.Sprint(me.Forwards)) + t.Muted.Render(plural(me.Forwards, " stream", " streams")),
-		connStyle.Render(fmt.Sprintf("%d/%d", me.Conns, m.reg.MaxConns())) + t.Muted.Render(" ssh"),
-		t.Muted.Render("up ") + t.Text.Render(formatDuration(m.now.Sub(m.start).Seconds())),
-	}
-	sep := t.Subtle.Render(" · ")
-	left := strings.Join(cells, sep)
-	for len(cells) > 1 && lipgloss.Width(left)+2+lipgloss.Width(right) > W {
-		cells = cells[:len(cells)-1]
-		left = strings.Join(cells, sep)
-	}
-
 	line := justify(left, right, W)
-	if lipgloss.Width(line) > W { // too narrow for both: keys win
-		line = lipgloss.PlaceHorizontal(W, lipgloss.Center, right)
+	if lipgloss.Width(line) > W {
+		line = right
 	}
-	return strings.Join([]string{t.Border.Render(strings.Repeat("─", W)), line}, "\n")
+	return rule + "\n" + line
 }
 
-// ── helpers ─────────────────────────────────────────────────────────────────
-
-// justify places left and right at the edges of a W-wide line.
-func justify(left, right string, W int) string {
-	gap := W - lipgloss.Width(left) - lipgloss.Width(right)
-	if gap < 1 {
-		gap = 1
+func (m Model) countRole(role string) int {
+	n := 0
+	for _, mem := range m.room.Members {
+		if r, ok := mesh.NodeRole(mem); ok && r == role {
+			n++
+		}
 	}
-	return left + strings.Repeat(" ", gap) + right
-}
-
-// speed renders a measured throughput. Unlike configured caps, 0 here means
-// "no traffic", not "unlimited".
-func speed(bps float64) string {
-	if bps < 1 {
-		return "0 B/s"
-	}
-	return config.FormatRate(bps)
-}
-
-func plural(n int64, one, many string) string {
-	if n == 1 {
-		return one
-	}
-	return many
+	return n
 }

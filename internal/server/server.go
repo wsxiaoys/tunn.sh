@@ -1,9 +1,17 @@
-// Package server wires the SSH server: auth, channel handlers, session UI.
+// Package server is the tunn.sh SSH service: the Wish admin TUI, the
+// `connect` / `info` / `download` commands, the node subsystem, and the
+// `ssh -J` (direct-tcpip) blind relay.
 package server
 
 import (
+	"errors"
 	"fmt"
+	"io"
 	"log"
+	"os"
+	"runtime"
+	"strings"
+	"text/tabwriter"
 
 	tea "charm.land/bubbletea/v2"
 	"charm.land/ssh"
@@ -11,125 +19,261 @@ import (
 	wishtea "charm.land/wish/v2/bubbletea"
 	gossh "golang.org/x/crypto/ssh"
 
-	"tunn.sh/internal/auth"
-	"tunn.sh/internal/config"
-	"tunn.sh/internal/proxy"
-	"tunn.sh/internal/registry"
+	"tunn.sh/internal/mesh"
+	"tunn.sh/internal/proto"
+	"tunn.sh/internal/store"
 	"tunn.sh/internal/tui"
 )
 
-// Server bundles the SSH server with its shared state.
-type Server struct {
-	SSH       *ssh.Server
-	Registry  *registry.Registry
-	Allowlist *auth.Allowlist
+// Config configures the server.
+type Config struct {
+	Addr        string // listen address
+	HostKeyPath string // generated on first run if absent
+	RoomsDir    string // room-<id>.json files ("" = in memory)
+	ClientPath  string // the `tunn` client binary handed to nodes (server OS/arch)
+	Public      string // how clients reach us: "tunn.sh" or "host:port"
 }
 
-// New builds a tunn.sh server from cfg. The returned Server is not yet
-// serving; call SSH.ListenAndServe or SSH.Serve.
-func New(cfg config.Config) (*Server, error) {
-	reg := registry.New(registry.Config{
-		DownBytesPerSec: cfg.DownBytesPerSec,
-		UpBytesPerSec:   cfg.UpBytesPerSec,
-		Burst:           cfg.Burst,
-		MaxConns:        cfg.MaxConns,
-	})
-	allow := auth.New(cfg.AllowedKeys)
+// Server bundles the SSH server with its shared state.
+type Server struct {
+	SSH    *ssh.Server
+	Mesh   *mesh.Mesh
+	Public Public
+
+	client *client
+	tea    ssh.Handler
+}
+
+// New builds a tunn.sh server. Call SSH.ListenAndServe or SSH.Serve.
+func New(cfg Config) (*Server, error) {
+	st, err := store.Open(cfg.RoomsDir)
+	if err != nil {
+		return nil, err
+	}
+	s := &Server{
+		Mesh:   mesh.New(st),
+		Public: ParsePublic(cfg.Public),
+		client: &client{path: cfg.ClientPath, platform: runtime.GOOS + "/" + runtime.GOARCH},
+	}
+	s.tea = wishtea.Middleware(func(sess ssh.Session) (tea.Model, []tea.ProgramOption) {
+		room, mem, _ := s.Mesh.Store.Lookup(sessionKey(sess))
+		m := tui.New(s.Mesh, room.ID, mem.Name, s.Public.Jump(), s.Public.SSH())
+		// Bubble Tea's default SIGINT/SIGTERM handlers would trap the
+		// *server's* signals while anyone is connected.
+		return m, []tea.ProgramOption{tea.WithoutSignalHandler()}
+	})(func(ssh.Session) {})
 
 	opts := []ssh.Option{
 		wish.WithAddress(cfg.Addr),
 		wish.WithVersion("tunn.sh"),
-		wish.WithPublicKeyAuth(publicKeyHandler(allow, reg)),
-		wish.WithMiddleware(sessionMiddleware(reg, cfg.TUI)),
+		// Any key may authenticate: unknown keys get a fresh room on
+		// `ssh tunn.sh`; every action below checks the key's roles.
+		wish.WithPublicKeyAuth(func(ssh.Context, ssh.PublicKey) bool { return true }),
+		wish.WithMiddleware(func(ssh.Handler) ssh.Handler { return s.handleSession }),
+		wish.WithSubsystem(proto.Subsystem, s.handleNode),
 	}
 	if cfg.HostKeyPath != "" {
 		opts = append(opts, wish.WithHostKeyPath(cfg.HostKeyPath))
 	}
-
-	s, err := wish.NewServer(opts...)
+	srv, err := wish.NewServer(opts...)
 	if err != nil {
 		return nil, fmt.Errorf("build ssh server: %w", err)
 	}
-
-	// Start from the defaults (notably "session") so the session/TUI and the
-	// proxy coexist, then register the proxy channel handler.
-	if s.ChannelHandlers == nil {
-		s.ChannelHandlers = map[string]ssh.ChannelHandler{}
+	// Only sessions (TUI, commands, node subsystem) and ProxyJump forwards.
+	srv.ChannelHandlers = map[string]ssh.ChannelHandler{
+		"session":      ssh.DefaultSessionHandler,
+		"direct-tcpip": s.handleDirectTCPIP,
 	}
-	for name, h := range ssh.DefaultChannelHandlers {
-		s.ChannelHandlers[name] = h
-	}
-	s.ChannelHandlers["direct-tcpip"] = proxy.NewHandler(reg).Handle
-
-	return &Server{SSH: s, Registry: reg, Allowlist: allow}, nil
+	srv.LocalPortForwardingCallback = nil
+	srv.ReversePortForwardingCallback = nil
+	s.SSH = srv
+	return s, nil
 }
 
-// publicKeyHandler authorizes keys against the allowlist and enforces the
-// per-key concurrency cap. The key state is stored on the connection context
-// and released when the connection ends.
-func publicKeyHandler(allow *auth.Allowlist, reg *registry.Registry) ssh.PublicKeyHandler {
-	return func(ctx ssh.Context, key ssh.PublicKey) bool {
-		fp := gossh.FingerprintSHA256(key)
-		if !allow.Contains(key) {
-			log.Printf("auth: rejected key %s (not allowlisted)", fp)
-			return false
-		}
-		st, ok := reg.Acquire(fp)
-		if !ok {
-			log.Printf("auth: rejected key %s (max conns %d reached)", fp, reg.MaxConns())
-			return false
-		}
-		ctx.SetValue(proxy.KeyStateKey, st)
-		go func() {
-			<-ctx.Done()
-			reg.Release(fp)
-		}()
-		log.Printf("auth: accepted key %s", fp)
-		return true
+func sessionKey(sess ssh.Session) string {
+	if pk := sess.PublicKey(); pk != nil {
+		return store.KeyString(pk)
 	}
+	return ""
 }
 
-// sessionMiddleware serves the Bubble Tea TUI on PTY sessions and a short
-// status line otherwise. Non-session channels are unaffected.
-func sessionMiddleware(reg *registry.Registry, enableTUI bool) wish.Middleware {
-	var bt wish.Middleware
-	if enableTUI {
-		// Bubble Tea v2 detects the client's color profile from the session
-		// environment/TERM and downsamples styles automatically; alt screen is
-		// requested declaratively by the view.
-		bt = wishtea.Middleware(func(sess ssh.Session) (tea.Model, []tea.ProgramOption) {
-			// Bubble Tea installs SIGINT/SIGTERM handlers by default. Over
-			// SSH those would trap the *server's* signals while anyone is
-			// connected, making the process unkillable without SIGKILL.
-			return tui.New(sess, reg), []tea.ProgramOption{tea.WithoutSignalHandler()}
-		})
+func contextKey(ctx ssh.Context) string {
+	if pk, ok := ctx.Value(ssh.ContextKeyPublicKey).(ssh.PublicKey); ok && pk != nil {
+		return store.KeyString(pk)
 	}
-	return func(next ssh.Handler) ssh.Handler {
-		if bt == nil {
-			return func(sess ssh.Session) {
-				writeStatus(sess, reg)
-				_ = sess.Exit(0)
-			}
-		}
-		handler := bt(next)
-		return func(sess ssh.Session) {
-			if _, _, ok := sess.Pty(); !ok {
-				writeStatus(sess, reg)
-				_ = sess.Exit(0)
-				return
-			}
-			handler(sess)
-		}
-	}
+	return ""
 }
 
-func writeStatus(sess ssh.Session, reg *registry.Registry) {
-	down, up := reg.Limits()
-	fmt.Fprintf(sess, "tunn.sh\r\n")
-	fmt.Fprintf(sess, "download:     %s\r\n", config.FormatRate(down))
-	fmt.Fprintf(sess, "upload:       %s\r\n", config.FormatRate(up))
-	fmt.Fprintf(sess, "ssh sessions: up to %d at once\r\n", reg.MaxConns())
-	if pk, ok := sess.Context().Value(ssh.ContextKeyPublicKey).(ssh.PublicKey); ok {
-		fmt.Fprintf(sess, "you are:      %s\r\n", gossh.FingerprintSHA256(pk))
+// ── sessions ───────────────────────────────────────────────────────────────
+
+func (s *Server) handleSession(sess ssh.Session) {
+	args := sess.Command()
+	if len(args) == 0 {
+		s.shell(sess)
+		return
 	}
+	var code int
+	switch args[0] {
+	case "connect":
+		code = s.cmdConnect(sess, args[1:])
+	case "info":
+		code = s.cmdInfo(sess)
+	case "download":
+		code = s.cmdDownload(sess, args[1:])
+	case "help", "--help", "-h":
+		s.writeHelp(sess)
+	default:
+		fmt.Fprintf(sess.Stderr(), "tunn.sh: unknown command %q\n\n", args[0])
+		s.writeHelp(sess.Stderr())
+		code = 2
+	}
+	_ = sess.Exit(code)
+}
+
+// shell opens the admin TUI, creating a room for a new key.
+func (s *Server) shell(sess ssh.Session) {
+	key := sessionKey(sess)
+	_, _, isPty := sess.Pty()
+	_, mem, ok := s.Mesh.Store.Lookup(key)
+	if !ok {
+		if !isPty {
+			s.writeHelp(sess)
+			_ = sess.Exit(0)
+			return
+		}
+		room, err := s.Mesh.Store.CreateRoom(key)
+		if err != nil {
+			fmt.Fprintf(sess.Stderr(), "tunn.sh: %v\r\n", err)
+			_ = sess.Exit(1)
+			return
+		}
+		log.Printf("room %s created by %s", room.ID, fingerprint(sess.PublicKey()))
+		mem, _ = room.Member("admin")
+	}
+	if !mem.Has(proto.RoleAdmin) {
+		nl := "\n"
+		if isPty {
+			nl = "\r\n"
+		}
+		fmt.Fprintf(sess.Stderr(), "tunn.sh: this key is a node (%s), not an admin. Try: %s connect | sh%s",
+			strings.Join(mem.Roles, ", "), s.Public.SSH(), nl)
+		_ = sess.Exit(1)
+		return
+	}
+	if !isPty {
+		s.writeHelp(sess)
+		_ = sess.Exit(0)
+		return
+	}
+	s.tea(sess)
+}
+
+func (s *Server) writeHelp(w io.Writer) {
+	c, j := s.Public.SSH(), s.Public.Jump()
+	fmt.Fprintln(w, "tunn.sh — one agent that thinks, many boxes that execute.")
+	fmt.Fprintln(w)
+	tw := tabwriter.NewWriter(w, 0, 0, 3, ' ', 0)
+	for _, l := range [][2]string{
+		{c, "admin TUI (creates a room for a new key)"},
+		{c + " connect [--daemon] | sh", "connect this machine as its authorized agent/box"},
+		{c + " info", "online boxes and their labels"},
+		{"ssh -J " + j + " agent", "attach to the agent's terminal (E2EE)"},
+		{"ssh -J " + j + " box+<name> '<cmd>'", "run on a box (E2EE); scp/sftp/rsync work too"},
+	} {
+		fmt.Fprintf(tw, "  %s\t%s\n", l[0], l[1])
+	}
+	tw.Flush()
+}
+
+func (s *Server) cmdConnect(sess ssh.Session, args []string) int {
+	daemon := false
+	for _, a := range args {
+		switch a {
+		case "--daemon", "-daemon":
+			daemon = true
+		default:
+			fmt.Fprintf(sess, "echo 'tunn.sh: unknown connect flag %s' >&2; exit 2\n", a)
+			return 2
+		}
+	}
+	key := sessionKey(sess)
+	_, mem, ok := s.Mesh.Store.Lookup(key)
+	if _, isNode := mesh.NodeRole(mem); !ok || !isNode {
+		fmt.Fprint(sess, deniedScript(s.Public, key))
+		return 0
+	}
+	fmt.Fprint(sess, bootstrapScript(s.Public, s.client, daemon))
+	return 0
+}
+
+func (s *Server) cmdDownload(sess ssh.Session, args []string) int {
+	if _, _, ok := s.Mesh.Store.Lookup(sessionKey(sess)); !ok {
+		fmt.Fprintln(sess.Stderr(), "tunn.sh: permission denied")
+		return 1
+	}
+	if len(args) != 0 {
+		fmt.Fprintln(sess.Stderr(), "tunn.sh: usage: download")
+		return 2
+	}
+	f, err := os.Open(s.client.path)
+	if err != nil {
+		fmt.Fprintln(sess.Stderr(), "tunn.sh: no tunn client binary on this server")
+		return 1
+	}
+	defer f.Close()
+	if _, err := io.Copy(sess, f); err != nil {
+		return 1
+	}
+	return 0
+}
+
+// handleNode serves the outbound tunnel of an agent or box.
+func (s *Server) handleNode(sess ssh.Session) {
+	key := sessionKey(sess)
+	fp := fingerprint(sess.PublicKey())
+	log.Printf("node %s: tunnel up", fp)
+	err := s.Mesh.Serve(sess, key)
+	if err != nil {
+		log.Printf("node %s: %v", fp, err)
+	}
+	log.Printf("node %s: tunnel down", fp)
+}
+
+// ── ProxyJump (direct-tcpip) ───────────────────────────────────────────────
+
+type forwardData struct {
+	DestAddr   string
+	DestPort   uint32
+	OriginAddr string
+	OriginPort uint32
+}
+
+func (s *Server) handleDirectTCPIP(_ *ssh.Server, _ *gossh.ServerConn, nc gossh.NewChannel, ctx ssh.Context) {
+	var d forwardData
+	if err := gossh.Unmarshal(nc.ExtraData(), &d); err != nil {
+		_ = nc.Reject(gossh.ConnectionFailed, "bad forward request")
+		return
+	}
+	node, err := s.Mesh.Resolve(contextKey(ctx), d.DestAddr)
+	if err != nil {
+		reason := gossh.ConnectionFailed
+		if errors.Is(err, mesh.ErrDenied) {
+			reason = gossh.Prohibited
+		}
+		_ = nc.Reject(reason, err.Error())
+		return
+	}
+	ch, reqs, err := nc.Accept()
+	if err != nil {
+		return
+	}
+	go gossh.DiscardRequests(reqs)
+	_ = s.Mesh.Relay(node, ch, ch.CloseWrite)
+}
+
+func fingerprint(pk ssh.PublicKey) string {
+	if pk == nil {
+		return "?"
+	}
+	return gossh.FingerprintSHA256(pk)
 }

@@ -1,10 +1,10 @@
 # PLAN — tunn.sh
 
-Status: draft · Last updated: 2026-11-24
+Status: P0–P4 implemented · Last updated: 2026-11-24
 
-This is the plan for the **mesh** design. It supersedes the earlier egress-proxy
-docs, which are archived under [`docs/legacy/`](./legacy/README.md) (and pinned
-to commit `c46c6177cb303bd79f1d04542cb0964009a05874` in git history).
+This is the plan for the **mesh** design. It replaces an earlier, unrelated
+egress-proxy (`ssh -D`) product; that code and its docs were removed and live
+only in git history (last commit: `c46c6177cb303bd79f1d04542cb0964009a05874`).
 
 `tunn.sh` is a single central SSH service that assembles scattered machines into
 one ad-hoc cluster. Every machine dials **out** to `tunn.sh`; none of them needs
@@ -292,8 +292,8 @@ unit for the same loop.
 | `direct-tcpip` to `agent` / `box+<name>` (`ssh -J`) | long-lived | blind byte relay to node's stream mux (E2EE) | no (transparent) |
 | `subsystem tunn.sh` (opened by node binary) | long-lived | stream mux (role verified against key) | no (headless) |
 
-The legacy egress-proxy screens in [`legacy/TUI.md`](./legacy/TUI.md) (splash,
-live bars, cards) are a visual reference for this Wish TUI.
+The Wish TUI keeps the splash / theme from the earlier product
+(`internal/tui/splash.go`, `theme.go`).
 
 ---
 
@@ -359,28 +359,88 @@ them.
 ## 8. Phases
 
 ### P0 — Docs
-- [x] Archive the legacy egress-proxy docs (`docs/legacy/`).
 - [x] Write this plan.
+- [x] Remove the legacy egress-proxy code (`internal/proxy`, `registry`, `config`, `auth`) and docs.
 
 ### P1 — Server core + rooms + Wish TUI
-- [ ] `cmd/tunn.sh`: a Wish/gliderlabs SSH server (reuse `internal/`).
-- [ ] Public-key auth → `{room, roles}` resolver; unknown key auto-creates a room on `ssh tunn.sh`.
-- [ ] Room registry and public-key allowlist (`key → {room, roles}`).
-- [ ] Wish TUI for admins: `[1] Agent` (show/copy `ssh -J tunn.sh agent`) and `[2] Boxes` (status, authorize/revoke keys).
+- [x] `cmd/tunn.sh`: a Wish/charm SSH server (`internal/server`).
+- [x] Public-key auth → `{room, roles}` resolver; unknown key auto-creates a room on `ssh tunn.sh` (with a PTY).
+- [x] Room registry and public-key allowlist (`key → {room, roles}`), persisted as JSON (`internal/store`).
+- [x] Wish TUI for admins: `[1] Agent` (show/copy `ssh -J tunn.sh agent`) and `[2] Boxes` (status, authorize/revoke keys, close room) (`internal/tui`).
 
 ### P2 — Outbound stream mux + `ProxyJump` blind relay
-- [ ] Register `SubsystemHandlers["tunn.sh"]` (`yamux` stream mux + control stream for `hello` / pubkey sync).
-- [ ] Handle `direct-tcpip` for `agent` (`agent+<name>`) and `box+<name>`: authorize caller, blindly relay bytes to node's stream mux.
-- [ ] `connect` command emitting the `sh` bootstrapper (caches static Go binary in `~/.cache/tunn.sh/`); reconnect loop, `--daemon`.
+- [x] `SubsystemHandlers["tunn.sh"]`: `yamux` stream mux + JSON control stream for `hello` / `welcome` / `keys` / `error` (`internal/proto`, `internal/mesh`).
+- [x] `direct-tcpip` for `agent` (`agent+<name>`) and `box+<name>`: authorize caller, blindly relay bytes (counted per node) to the node's stream mux.
+- [x] `connect` emitting the `sh` bootstrapper (caches the static `tunn` client in `~/.cache/tunn.sh/`); reconnect loop, `--daemon`.
 
 ### P3 — Embedded Go SSH server on boxes + `info`
-- [ ] Box node binary: `golang.org/x/crypto/ssh` server handling `exec`, `shell`+`pty-req` (`creack/pty`), and `subsystem sftp` (`pkg/sftp`).
-- [ ] Persistent node host key in `~/.cache/tunn.sh/` so `known_hosts` stays stable across reconnects.
-- [ ] Plain-text `ssh tunn.sh info` (online boxes & labels).
+- [x] `tunn` client on boxes (`cmd/tunn`, `internal/node`): `golang.org/x/crypto/ssh` server handling `exec`, `shell`+`pty-req` (`creack/pty`), `subsystem sftp` (`pkg/sftp`), signals, exit status.
+- [x] Persistent node host key in `~/.cache/tunn.sh/host_ed25519`.
+- [x] Plain-text `ssh tunn.sh info` (online boxes & labels; agent + boxes for admins).
 
 ### P4 — Agent TTY attach
-- [ ] Agent node binary: embedded SSH server restricted to the default terminal mux (`herdr` → `tmux` → login shell, create-or-attach).
-- [ ] Multiple simultaneous terminals via the mux, E2EE via `ssh -J tunn.sh agent`.
+- [x] `tunn` client on the agent: embedded SSH server restricted to the default terminal mux (`herdr --session main` → `tmux -L tunn new-session -A -s main` → login shell); `exec`/`sftp` refused.
+- [x] Multiple simultaneous terminals via the mux, E2EE via `ssh -J tunn.sh agent`.
+
+### Implementation notes (v1)
+
+- **Layout:** `cmd/tunn.sh` (server), `cmd/tunn` (the static client run on
+  agents/boxes, ~5 MB, no charm deps), `internal/{proto,store,mesh,server,tui,node}`,
+  `e2e/` (drives everything with stock `ssh`/`scp`/`sftp`/`rsync`).
+- **Client binary:** `make build` puts `bin/tunn.sh` and `bin/tunn` side by
+  side; the server hands out that one `tunn` (`--client`, default: next to the
+  server executable) over SSH itself (`ssh tunn.sh download`), so the
+  bootstrapper needs no `curl`. The script pins its sha256 (verified when
+  `sha256sum`/`shasum` exist). For now only nodes with the server's OS/arch
+  can connect; multi-platform builds are a future CI job.
+- **Storage:** see "Storage" below.
+- **Bootstrapper env:** `TUNN_SSH` (ssh command, e.g. `ssh -i ~/.ssh/node`),
+  `TUNN_CACHE` (cache dir), `TUNN_MUX` (`herdr|tmux|shell`). Pass them to the
+  `sh` side: `ssh tunn.sh connect | TUNN_SSH='ssh -i k' sh`.
+- **Server flags:** `--rooms DIR` and `--key FILE` (**required**), `--addr`, `--public`
+  (what users type: `tunn.sh` or `host:port`; used in every printed command),
+  `--client`.
+- **Inner auth:** tunn.sh pushes caller keys per node role (box ← admin +
+  agent keys; agent ← admin keys) on `welcome` and on every membership
+  change; the node's embedded SSH server enforces them itself.
+- **Revocation / replacement:** revoking a key or closing the room sends the
+  node a control `error` and drops its tunnel; a second tunnel with the same
+  key replaces the first. These refusals are fatal for the node (exit code
+  3, which the systemd unit does not restart).
+- **Sessions:** caller env is limited to `LANG`, `LC_*`, `COLORTERM`,
+  `TERM_PROGRAM*`; when the caller disconnects, the process group gets
+  `SIGHUP`.
+
+### Storage
+
+- **Durable state = one JSON file per room** in the data dir passed with the
+  required `--rooms` flag (no default): `<rooms>/room-<id>.json` holds the
+  room id, created time and members (`name`, normalized public key, roles,
+  added time). The server's SSH host key is a separate required flag
+  (`--key`); tunn.sh reads no implicit paths (nothing under `~`).
+- All rooms are loaded into memory at startup (with an index `key → room`;
+  a key found in two room files is a startup error). Each mutation rewrites
+  only the affected room's file atomically (temp file + `rename`, mode 0600)
+  under a mutex, rolling back the in-memory change if the write fails;
+  closing a room deletes its file.
+- **Ephemeral state is memory only:** online nodes, their labels/host keys,
+  live streams and relayed byte counts — rebuilt as nodes reconnect after a
+  restart.
+- Fine for a single server process and thousands of keys. Move to SQLite (or
+  similar) when we need multiple server instances, audit history, or
+  incremental writes.
+
+### Known gaps / next
+
+- Any key may authenticate to `tunn.sh` (needed for room auto-creation), so
+  with several keys in `ssh-agent` the *first offered* key is your identity;
+  use `IdentitiesOnly`/`-i` if that's not the intended one.
+- `--daemon` (systemd `--user` / launchd) and the `herdr` attach path are not
+  covered by automated tests yet; tmux create-or-attach is.
+- Multi-platform `tunn` builds (linux/darwin × amd64/arm64) via a GitHub
+  Actions pipeline, plus a container-based Linux e2e.
+- `ssh tunn.sh info` doesn't yet print node host keys for `known_hosts`
+  pinning (they're already sent in `hello`).
 
 ---
 

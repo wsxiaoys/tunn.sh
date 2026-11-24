@@ -1,12 +1,15 @@
-// Command tunn.sh is an SSH endpoint that provides capped network egress via
-// native `ssh -D` dynamic forwarding.
+// Command tunn.sh is the central SSH service of the tunn.sh mesh: machines
+// dial out to it, admins manage rooms in its Wish TUI, and `ssh -J` traffic
+// to agents and boxes is relayed end-to-end encrypted.
 package main
 
 import (
 	"context"
+	"errors"
 	"flag"
 	"fmt"
 	"log"
+	"net"
 	"os"
 	"os/signal"
 	"path/filepath"
@@ -14,72 +17,66 @@ import (
 
 	"charm.land/ssh"
 
-	"tunn.sh/internal/config"
-	"tunn.sh/internal/registry"
 	"tunn.sh/internal/server"
 )
 
 func main() {
 	var (
-		addr     = flag.String("addr", ":2222", "TCP address to listen on")
-		hostKey  = flag.String("host-key", defaultHostKeyPath(), "private host key path (generated if absent)")
-		allowed  = flag.String("allowed-keys", "", "authorized_keys allowlist file (empty = accept any key, dev only)")
-		speed    = flag.String("speed", "", "set both -down and -up, e.g. 100Mbps")
-		down     = flag.String("down", "64KB/s", "per-key download cap (server -> client)")
-		up       = flag.String("up", "16KB/s", "per-key upload cap (client -> server)")
-		maxConns = flag.Int("max-conns", 1, "max concurrent authenticated connections per key")
-		burst    = flag.Int("burst", registry.DefaultBurst, "token bucket burst size in bytes")
-		tui      = flag.Bool("tui", true, "serve the Bubble Tea session view")
+		addr    = flag.String("addr", ":2222", "TCP address to listen on")
+		rooms   = flag.String("rooms", "", "directory of room-<id>.json files (required)")
+		hostKey = flag.String("key", "", "SSH host private key file (required; generated if absent)")
+		client  = flag.String("client", defaultClient(), "the `tunn` client binary handed to nodes by `connect`")
+		public  = flag.String("public", "", `how clients reach this server: "tunn.sh" or "host:port" (default: localhost:<addr port>)`)
 	)
+	flag.Usage = func() {
+		fmt.Fprintln(os.Stderr, "usage: tunn.sh --rooms DIR --key FILE [--addr :2222] [--public HOST[:PORT]] [--client PATH]")
+		fmt.Fprintln(os.Stderr)
+		flag.VisitAll(func(f *flag.Flag) {
+			name, usage := flag.UnquoteUsage(f)
+			fmt.Fprintf(os.Stderr, "  --%s %s\n    \t%s", f.Name, name, usage)
+			if f.DefValue != "" {
+				fmt.Fprintf(os.Stderr, " (default %q)", f.DefValue)
+			}
+			fmt.Fprintln(os.Stderr)
+		})
+	}
 	flag.Parse()
 
-	downBps, err := config.ParseRate(*down)
-	if err != nil {
-		log.Fatalf("-down: %v", err)
+	if *rooms == "" || *hostKey == "" {
+		fmt.Fprintln(os.Stderr, "tunn.sh: --rooms and --key are required, e.g.")
+		fmt.Fprintln(os.Stderr, "  tunn.sh --rooms /var/lib/tunn.sh/rooms --key /etc/tunn.sh/host_ed25519")
+		fmt.Fprintln(os.Stderr)
+		flag.Usage()
+		os.Exit(2)
 	}
-	upBps, err := config.ParseRate(*up)
-	if err != nil {
-		log.Fatalf("-up: %v", err)
-	}
-	if *speed != "" {
-		both, err := config.ParseRate(*speed)
+
+	if *public == "" {
+		_, port, err := net.SplitHostPort(*addr)
 		if err != nil {
-			log.Fatalf("-speed: %v", err)
+			log.Fatalf("--addr: %v", err)
 		}
-		downBps, upBps = both, both
+		*public = net.JoinHostPort("localhost", port)
 	}
-
-	if dir := filepath.Dir(*hostKey); dir != "" && dir != "." {
-		if err := os.MkdirAll(dir, 0o700); err != nil {
-			log.Fatalf("host key dir: %v", err)
+	for _, d := range []string{*rooms, filepath.Dir(*hostKey)} {
+		if err := os.MkdirAll(d, 0o700); err != nil {
+			log.Fatalf("mkdir: %v", err)
 		}
 	}
 
-	cfg := config.Config{
-		Addr:            *addr,
-		HostKeyPath:     *hostKey,
-		AllowedKeys:     *allowed,
-		DownBytesPerSec: downBps,
-		UpBytesPerSec:   upBps,
-		Burst:           *burst,
-		MaxConns:        *maxConns,
-		TUI:             *tui,
-	}
-
-	srv, err := server.New(cfg)
+	srv, err := server.New(server.Config{
+		Addr:        *addr,
+		HostKeyPath: *hostKey,
+		RoomsDir:    *rooms,
+		ClientPath:  *client,
+		Public:      *public,
+	})
 	if err != nil {
 		log.Fatalf("startup: %v", err)
 	}
+	log.Printf("tunn.sh listening on %s (public %s)", *addr, *public)
+	log.Printf("  rooms: %s   key: %s   client: %s", *rooms, *hostKey, *client)
+	log.Printf("  admin: %s", srv.Public.SSH())
 
-	authMode := "OPEN (accept any key)"
-	if !srv.Allowlist.Open() {
-		authMode = fmt.Sprintf("allowlist %s (%d keys)", *allowed, srv.Allowlist.Count())
-	}
-	log.Printf("tunn.sh listening on %s", *addr)
-	log.Printf("  down=%s up=%s max-conns=%d", config.FormatRate(downBps), config.FormatRate(upBps), *maxConns)
-	log.Printf("  auth: %s", authMode)
-
-	// Stop on SIGINT/SIGTERM: close the listener and all live sessions.
 	ctx, stop := signal.NotifyContext(context.Background(), os.Interrupt, syscall.SIGTERM)
 	defer stop()
 	go func() {
@@ -87,16 +84,16 @@ func main() {
 		log.Printf("shutting down")
 		_ = srv.SSH.Close()
 	}()
-
-	if err := srv.SSH.ListenAndServe(); err != nil && err != ssh.ErrServerClosed {
+	if err := srv.SSH.ListenAndServe(); err != nil && !errors.Is(err, ssh.ErrServerClosed) {
 		log.Fatalf("serve: %v", err)
 	}
 }
 
-func defaultHostKeyPath() string {
-	home, err := os.UserHomeDir()
+// defaultClient is `tunn` next to this executable (make build puts both in bin/).
+func defaultClient() string {
+	exe, err := os.Executable()
 	if err != nil {
-		return "tunn.sh_host_ed25519"
+		return "tunn"
 	}
-	return filepath.Join(home, ".tunn.sh", "host_ed25519")
+	return filepath.Join(filepath.Dir(exe), "tunn")
 }

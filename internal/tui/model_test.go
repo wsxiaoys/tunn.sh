@@ -1,364 +1,238 @@
 package tui
 
 import (
-	"bytes"
-	"image/color"
-	"io"
+	"crypto/ed25519"
+	"crypto/rand"
+	"fmt"
+	"os"
 	"strings"
 	"testing"
-	"time"
 
 	tea "charm.land/bubbletea/v2"
 	"charm.land/lipgloss/v2"
-	"github.com/charmbracelet/colorprofile"
 	"github.com/charmbracelet/x/ansi"
+	gossh "golang.org/x/crypto/ssh"
 
-	"tunn.sh/internal/registry"
+	"tunn.sh/internal/mesh"
+	"tunn.sh/internal/store"
 )
 
-const testKey = "SHA256:GswFiMWpA17lek5jNcqTaK3tPN1F0kHDbd6LI6t+POE"
-
-func newTestModel(t *testing.T, width, height int) Model {
+func newKey(t *testing.T, comment string) string {
 	t.Helper()
-	reg := registry.New(registry.Config{
-		DownBytesPerSec: 64_000,
-		UpBytesPerSec:   16_000,
-		MaxConns:        3,
-	})
-	k, ok := reg.Acquire(testKey)
-	if !ok {
-		t.Fatal("Acquire failed")
+	pub, _, _ := ed25519.GenerateKey(rand.Reader)
+	pk, _ := gossh.NewPublicKey(pub)
+	return store.KeyString(pk) + " " + comment
+}
+
+func newTestModel(t *testing.T, w, h int) (Model, *mesh.Mesh) {
+	t.Helper()
+	st, _ := store.Open("")
+	m := mesh.New(st)
+	room, err := st.CreateRoom(store.KeyString(mustParse(t, newKey(t, ""))))
+	if err != nil {
+		t.Fatal(err)
 	}
-	k.AddForward(2)
+	md := New(m, room.ID, "admin", "tunn.sh", "ssh tunn.sh")
+	md.phase = phaseMain
+	mm, _ := md.Update(tea.WindowSizeMsg{Width: w, Height: h})
+	return mm.(Model), m
+}
 
-	m := NewModel(reg, k.Fingerprint)
-	m.phase = phaseMain // splash has its own tests
-	mm, _ := m.Update(tea.WindowSizeMsg{Width: width, Height: height})
-	m = mm.(Model)
+func mustParse(t *testing.T, line string) gossh.PublicKey {
+	pk, _, _, _, err := gossh.ParseAuthorizedKey([]byte(line))
+	if err != nil {
+		t.Fatal(err)
+	}
+	return pk
+}
 
-	// Two ticks with traffic in between so rates and history are populated.
-	now := time.Now()
-	m.sample(now)
-	k.AddDown(48_000)
-	k.AddUp(4_000)
-	m.sample(now.Add(time.Second))
+func send(m Model, msgs ...tea.Msg) Model {
+	for _, msg := range msgs {
+		mm, _ := m.Update(msg)
+		m = mm.(Model)
+	}
 	return m
 }
 
-func press(m Model, s string) Model {
+func keyPress(s string) tea.KeyPressMsg {
+	switch s {
+	case "enter":
+		return tea.KeyPressMsg{Code: tea.KeyEnter}
+	case "tab":
+		return tea.KeyPressMsg{Code: tea.KeyTab}
+	case "esc":
+		return tea.KeyPressMsg{Code: tea.KeyEscape}
+	case "right":
+		return tea.KeyPressMsg{Code: tea.KeyRight}
+	}
 	r := []rune(s)[0]
-	mm, _ := m.Update(tea.KeyPressMsg{Code: r, Text: s})
-	return mm.(Model)
+	return tea.KeyPressMsg{Code: r, Text: s}
 }
 
 func plain(m Model) string { return ansi.Strip(m.render()) }
 
-// lineWith reports whether some line contains all parts.
-func lineWith(v string, parts ...string) bool {
-	for _, line := range strings.Split(v, "\n") {
-		ok := true
-		for _, p := range parts {
-			ok = ok && strings.Contains(line, p)
-		}
-		if ok {
-			return true
-		}
-	}
-	return false
-}
-
-// Bubble Tea renders View itself; a "\r" would make its erase-to-EOL wipe the
-// line just drawn (a blank screen in the MVP).
-func TestViewUsesLFOnly(t *testing.T) {
-	m := newTestModel(t, 120, 40)
-	for _, v := range []string{m.render(), press(m, "?").render()} {
-		if strings.ContainsRune(v, '\r') {
-			t.Fatal("view contains a carriage return")
+func TestEmptyRoomShowsOnboarding(t *testing.T) {
+	m, _ := newTestModel(t, 100, 30)
+	v := plain(m)
+	for _, want := range []string{"tunn.sh", "[1] Agent", "[2] Boxes", "No agent yet", "ssh tunn.sh connect | sh"} {
+		if !strings.Contains(v, want) {
+			t.Errorf("missing %q:\n%s", want, v)
 		}
 	}
 }
 
-// The frame fills the alt screen exactly and never exceeds the terminal.
+func TestAuthorizeKeyFlow(t *testing.T) {
+	m, ms := newTestModel(t, 100, 30)
+	key := newKey(t, "meng@gpu-1.local")
+	m = send(m, keyPress("2"), keyPress("a"))
+	if m.mode != modeAdd {
+		t.Fatal("a should open the form")
+	}
+	// Paste the key, skip the name (derived from comment), keep role box.
+	m = send(m, tea.PasteMsg{Content: key}, keyPress("tab"), keyPress("tab"), keyPress("enter"))
+	if m.mode != modeNormal {
+		t.Fatalf("form still open: %q", m.formErr)
+	}
+	room, _ := ms.Store.Room(m.roomID)
+	mem, ok := room.Member("gpu-1")
+	if !ok || !mem.Has("box") {
+		t.Fatalf("member not added: %+v", room.Members)
+	}
+	v := plain(m)
+	if !strings.Contains(v, "gpu-1") || !strings.Contains(v, "authorized gpu-1") {
+		t.Errorf("boxes view:\n%s", v)
+	}
+
+	// Agent role via → on the role field.
+	m = send(m, keyPress("a"), tea.PasteMsg{Content: newKey(t, "x")}, keyPress("tab"))
+	for _, r := range "mac" {
+		m = send(m, keyPress(string(r)))
+	}
+	m = send(m, keyPress("tab"), keyPress("right"), keyPress("enter"))
+	room, _ = ms.Store.Room(m.roomID)
+	if mem, ok := room.Member("mac"); !ok || !mem.Has("agent") {
+		t.Fatalf("agent not added: %+v", room.Members)
+	}
+	v = plain(send(m, keyPress("1")))
+	if !strings.Contains(v, "mac") || !strings.Contains(v, "offline") {
+		t.Errorf("agent tab:\n%s", v)
+	}
+}
+
+func TestFormErrors(t *testing.T) {
+	m, _ := newTestModel(t, 100, 30)
+	m = send(m, keyPress("a"), tea.PasteMsg{Content: "garbage"}, keyPress("tab"), keyPress("tab"), keyPress("enter"))
+	if m.mode != modeAdd || m.formErr == "" {
+		t.Fatal("invalid key should keep the form open with an error")
+	}
+	if !strings.Contains(plain(m), "✗") {
+		t.Error("error not rendered")
+	}
+	m = send(m, keyPress("esc"))
+	if m.mode != modeNormal {
+		t.Error("esc should cancel")
+	}
+}
+
+func TestRevokeAndClose(t *testing.T) {
+	m, ms := newTestModel(t, 100, 30)
+	ms.AddMember(m.roomID, newKey(t, ""), "gpu", []string{"box"})
+	m.refresh()
+	m = send(m, keyPress("2"))
+	// rows: gpu (box) then admin.
+	m = send(m, keyPress("d"))
+	if m.mode != modeConfirmRevoke || !strings.Contains(plain(m), "Revoke gpu") {
+		t.Fatalf("confirm:\n%s", plain(m))
+	}
+	m = send(m, keyPress("n"))
+	if room, _ := ms.Store.Room(m.roomID); len(room.Members) != 2 {
+		t.Fatal("n should cancel")
+	}
+	m = send(m, keyPress("d"), keyPress("y"))
+	if room, _ := ms.Store.Room(m.roomID); len(room.Members) != 1 {
+		t.Fatal("y should revoke")
+	}
+	// The last admin can't be revoked.
+	m = send(m, keyPress("d"), keyPress("y"))
+	if !strings.Contains(m.flash, "last admin") {
+		t.Errorf("flash = %q", m.flash)
+	}
+
+	m = send(m, keyPress("x"), keyPress("y"))
+	if m.mode != modeClosed {
+		t.Fatal("room not closed")
+	}
+	if _, ok := ms.Store.Room(m.roomID); ok {
+		t.Fatal("room still in store")
+	}
+	mm, cmd := m.Update(keyPress("z"))
+	_ = mm
+	if cmd == nil {
+		t.Error("any key should quit after close")
+	}
+}
+
+func TestCopyCommand(t *testing.T) {
+	m, _ := newTestModel(t, 100, 30)
+	_, cmd := m.Update(keyPress("enter"))
+	if cmd == nil {
+		t.Fatal("enter should copy")
+	}
+	if got := fmt.Sprint(cmd()); !strings.Contains(got, "ssh tunn.sh connect | sh") {
+		t.Errorf("clipboard = %q", got)
+	}
+}
+
+func TestNameFromKey(t *testing.T) {
+	for in, want := range map[string]string{
+		"ssh-ed25519 AAAA meng@GPU-1.local": "gpu-1",
+		"ssh-ed25519 AAAA laptop":           "laptop",
+		"ssh-ed25519 AAAA":                  "",
+		"ssh-ed25519 AAAA me@my host":       "my-host",
+	} {
+		if got := nameFromKey(in); got != want {
+			t.Errorf("nameFromKey(%q) = %q, want %q", in, got, want)
+		}
+	}
+}
+
 func TestViewFitsTerminal(t *testing.T) {
-	for _, sz := range [][2]int{{40, 30}, {60, 30}, {80, 24}, {100, 40}, {200, 60}} {
-		w, h := sz[0], sz[1]
-		m := newTestModel(t, w, h)
-		for name, v := range map[string]string{"dashboard": m.render(), "help": press(m, "?").render()} {
-			lines := strings.Split(v, "\n")
-			if len(lines) != h {
-				t.Errorf("%dx%d %s: %d lines, want %d", w, h, name, len(lines), h)
+	for _, sz := range [][2]int{{40, 30}, {60, 24}, {80, 24}, {120, 40}} {
+		m, ms := newTestModel(t, sz[0], sz[1])
+		ms.AddMember(m.roomID, newKey(t, ""), "a-very-long-box-name-indeed", []string{"box"})
+		m.refresh()
+		for name, v := range map[string]string{
+			"agent": m.render(),
+			"boxes": send(m, keyPress("2")).render(),
+			"form":  send(m, keyPress("a")).render(),
+			"help":  send(m, keyPress("?")).render(),
+		} {
+			if strings.ContainsRune(v, '\r') {
+				t.Errorf("%v %s: contains CR", sz, name)
 			}
-			for i, line := range lines {
-				if got := lipgloss.Width(line); got > w {
-					t.Errorf("%dx%d %s: line %d is %d cols", w, h, name, i, got)
+			lines := strings.Split(v, "\n")
+			if len(lines) != sz[1] {
+				t.Errorf("%v %s: %d lines", sz, name, len(lines))
+			}
+			for i, l := range lines {
+				if w := lipgloss.Width(l); w > sz[0] {
+					t.Errorf("%v %s: line %d is %d cols", sz, name, i, w)
 				}
 			}
 		}
 	}
 }
 
-// The frame is horizontally centered: equal left/right margins (±1).
-func TestFrameCentered(t *testing.T) {
-	v := plain(newTestModel(t, 120, 40))
-	for _, line := range strings.Split(v, "\n") {
-		if strings.Contains(line, "┌") {
-			l := len(line) - len(strings.TrimLeft(line, " "))
-			r := len(line) - len(strings.TrimRight(line, " "))
-			if d := l - r; d < -1 || d > 1 {
-				t.Fatalf("header not centered: left %d right %d", l, r)
-			}
-			return
-		}
+// TestPreview prints the screens (make preview).
+func TestPreview(t *testing.T) {
+	if os.Getenv("PREVIEW") == "" {
+		t.Skip("set PREVIEW=1")
 	}
-	t.Fatal("no header found")
-}
-
-func TestDashboard(t *testing.T) {
-	v := plain(newTestModel(t, 100, 40))
-	for _, want := range [][]string{
-		{"tunn.sh", "▸ overview", "connections"},
-		{"● tunneling", "2 streams", "1/3 ssh", "up ", "? help", "q quit"},
-		{"↓ download", "48 KB/s / 64 KB/s"},
-		{"↑ upload", "4 KB/s / 16 KB/s"},
-		{"█", "75%"},
-		{"? help", "tab views", "q quit"},
-	} {
-		if !lineWith(v, want...) {
-			t.Errorf("dashboard: %q not on one line:\n%s", want, v)
-		}
-	}
-}
-
-// One key is one user: the screen is only about you. Connection info appears
-// exactly once (the footer), and nothing refers to keys or other users.
-func TestNoDuplicationOrKeyConcept(t *testing.T) {
-	m := newTestModel(t, 100, 40)
-	for name, v := range map[string]string{"dashboard": plain(m), "help": plain(press(m, "?"))} {
-		for _, word := range []string{"streams", "/3 ssh"} {
-			if c := strings.Count(v, word); c != 1 {
-				t.Errorf("%s: %q appears %d times, want once", name, word, c)
-			}
-		}
-		for _, banned := range []string{"KEY", "keys", "per key", "(you)", "CONNS"} {
-			if strings.Contains(v, banned) {
-				t.Errorf("%s: mentions %q", name, banned)
-			}
-		}
-	}
-}
-
-// Other users' traffic never shows up on your screen.
-func TestOnlyYourTraffic(t *testing.T) {
-	m := newTestModel(t, 100, 40)
-	other, _ := m.reg.Acquire("SHA256:someone-else")
-	other.AddForward(5)
-	other.AddDown(1_000_000)
-	m.sample(m.lastAt.Add(time.Second))
-	v := plain(m)
-	if !lineWith(v, "2 streams") || strings.Contains(v, "someone") || strings.Contains(v, "7 streams") {
-		t.Errorf("view leaked another user's state:\n%s", v)
-	}
-	if m.downRate != 0 {
-		t.Errorf("downRate = %v, want 0 (only the other user downloaded)", m.downRate)
-	}
-}
-
-func TestHelpToggle(t *testing.T) {
-	m := newTestModel(t, 100, 40)
-	h := press(m, "?")
-	v := plain(h)
-	if !lineWith(v, "proxy only", "ssh -N -D") || !lineWith(v, "download", "64 KB/s") || !lineWith(v, "esc back") {
-		t.Errorf("help:\n%s", v)
-	}
-	if lineWith(v, "↓ download") {
-		t.Error("help should replace the meters")
-	}
-	mm, _ := h.Update(tea.KeyPressMsg{Code: tea.KeyEscape})
-	if mm.(Model).showHelp || press(h, "?").showHelp {
-		t.Error("esc / ? should close help")
-	}
-}
-
-// Styling is present and degrades cleanly when Bubble Tea downsamples for a
-// colorless client.
-func TestViewEmitsColor(t *testing.T) {
-	v := newTestModel(t, 100, 40).render()
-	if !strings.Contains(v, "\x1b[") {
-		t.Fatal("view has no ANSI styling")
-	}
-	var buf bytes.Buffer
-	w := &colorprofile.Writer{Forward: &buf, Profile: colorprofile.NoTTY}
-	if _, err := io.WriteString(w, v); err != nil {
-		t.Fatal(err)
-	}
-	if strings.Contains(buf.String(), "\x1b[") {
-		t.Error("NoTTY output still contains ANSI escapes")
-	}
-}
-
-func TestViewIsAltScreen(t *testing.T) {
-	if v := newTestModel(t, 100, 40).View(); !v.AltScreen {
-		t.Error("view should request the alt screen")
-	}
-}
-
-func TestLightBackgroundSwitchesTheme(t *testing.T) {
-	m := newTestModel(t, 100, 40)
-	dark := m.render()
-	mm, _ := m.Update(tea.BackgroundColorMsg{Color: color.White})
-	if mm.(Model).dark || mm.(Model).render() == dark {
-		t.Error("light background did not switch the theme")
-	}
-}
-
-// The transition is calm: the logo fades in place (no extra shapes), then the
-// dashboard opens from the middle; it never draws anything the final
-// dashboard doesn't have.
-func TestTransition(t *testing.T) {
-	reg := registry.New(registry.Config{MaxConns: 1})
-	m := NewModel(reg, testKey)
-	m.w, m.h, m.phase = 100, 30, phaseTransition
-	final := plain(func() Model { f := m; f.phase = phaseMain; return f }())
-	finalLines := strings.Split(final, "\n")
-	for f := 0; f < transitionFrames; f++ {
-		m.frame = f
-		v := plain(m)
-		for _, box := range []string{"┏", "╭", "┃"} {
-			if strings.Contains(v, box) {
-				t.Fatalf("frame %d draws %q", f, box)
-			}
-		}
-		if f < fadeFrames {
-			if !strings.Contains(v, "████████╗") {
-				t.Fatalf("frame %d: logo missing during fade", f)
-			}
-			continue
-		}
-		for y, l := range strings.Split(v, "\n") {
-			if strings.TrimSpace(l) != "" && l != finalLines[y] {
-				t.Fatalf("frame %d row %d differs from the dashboard:\n%q\n%q", f, y, l, finalLines[y])
-			}
-		}
-	}
-	// Last frame is the full dashboard.
-	m.frame = transitionFrames - 1
-	if plain(m) != final {
-		t.Error("transition does not end on the dashboard")
-	}
-}
-
-func TestSplashStartsAndAutoAdvances(t *testing.T) {
-	reg := registry.New(registry.Config{MaxConns: 1})
-	m := NewModel(reg, testKey)
-	mm, _ := m.Update(tea.WindowSizeMsg{Width: 100, Height: 30})
-	m = mm.(Model)
-	if m.phase != phaseSplash {
-		t.Fatal("should start on the splash")
-	}
-	seen := map[phase]bool{}
-	for i := 0; i < holdEnd+transitionFrames+5 && m.phase != phaseMain; i++ {
-		seen[m.phase] = true
-		v := m.render()
-		lines := strings.Split(v, "\n")
-		if len(lines) != 30 {
-			t.Fatalf("phase %d frame %d: %d lines, want 30", m.phase, m.frame, len(lines))
-		}
-		for _, l := range lines {
-			if w := lipgloss.Width(l); w > 100 {
-				t.Fatalf("phase %d frame %d: line %d cols wide", m.phase, m.frame, w)
-			}
-		}
-		mm, _ = m.Update(animMsg{})
-		m = mm.(Model)
-	}
-	if m.phase != phaseMain || !seen[phaseSplash] || !seen[phaseTransition] {
-		t.Fatalf("timeline did not run splash → tunnel → main (ended in %d)", m.phase)
-	}
-}
-
-func TestSplashShowsLogo(t *testing.T) {
-	reg := registry.New(registry.Config{MaxConns: 1})
-	m := NewModel(reg, testKey)
-	m.w, m.h, m.frame = 100, 30, revealEnd
-	v := plain(m)
-	if !strings.Contains(v, "████████╗██╗   ██╗███╗   ██╗") || strings.Contains(v, "egress") {
-		t.Errorf("splash should show only the logo:\n%s", v)
-	}
-	m.w = 40 // narrow: plain wordmark instead of the big logo
-	if v := plain(m); !strings.Contains(v, "tunn.sh") || strings.Contains(v, "███") {
-		t.Errorf("narrow splash:\n%s", v)
-	}
-}
-
-func TestKeySkipsIntro(t *testing.T) {
-	reg := registry.New(registry.Config{MaxConns: 1})
-	m := press(NewModel(reg, testKey), "x")
-	if m.phase != phaseTransition {
-		t.Fatal("key on splash should start the transition")
-	}
-	if m = press(m, "x"); m.phase != phaseMain {
-		t.Fatal("key in transition should land on the dashboard")
-	}
-	// q still quits from the splash.
-	if _, cmd := NewModel(reg, testKey).Update(tea.KeyPressMsg{Code: 'q', Text: "q"}); cmd == nil {
-		t.Fatal("q on splash should quit")
-	}
-}
-
-func TestConnectionsTab(t *testing.T) {
-	m := newTestModel(t, 100, 40)
-	k, _ := m.reg.Get(testKey)
-	gh := k.OpenDest("github.com")
-	gh.AddDown(30_000)
-	gh.AddUp(1_000)
-	ex := k.OpenDest("example.com")
-	ex.AddDown(500)
-	ex.Close()
-	m.sample(m.lastAt.Add(time.Second))
-
-	if v := plain(m); !lineWith(v, "tunn.sh", "▸ overview", "connections") || strings.Contains(v, "github.com") {
-		t.Errorf("overview should show tabs but no hosts:\n%s", v)
-	}
-	pressTab := func(m Model, mod tea.KeyMod) Model {
-		mm, _ := m.Update(tea.KeyPressMsg{Code: tea.KeyTab, Mod: mod})
-		return mm.(Model)
-	}
-	d := pressTab(m, 0)
-	if d.tab != tabConnections || pressTab(d, 0).tab != tabOverview || pressTab(m, tea.ModShift).tab != tabConnections {
-		t.Fatal("tab / shift+tab should cycle views")
-	}
-	if h := pressTab(press(m, "?"), 0); h.showHelp || h.tab != tabConnections {
-		t.Fatal("tab should leave help")
-	}
-	if press(m, "c").tab != tabOverview {
-		t.Fatal("letter keys should not switch views")
-	}
-	v := plain(d)
-	for _, want := range [][]string{
-		{"overview", "▸ connections"},
-		{"HOST", "LIVE", "↓ NOW", "↓ TOTAL", "↑ TOTAL"},
-		{"● github.com", "1", "30 KB/s", "30.0 KB", "1.0 KB"},
-		{"example.com", "0", "500 B"},
-		{"2 hosts"},
-	} {
-		if !lineWith(v, want...) {
-			t.Errorf("connections: %q not on one line:\n%s", want, v)
-		}
-	}
-	if strings.Index(v, "github.com") > strings.Index(v, "example.com") {
-		t.Error("busiest host should be listed first")
-	}
-	for _, sz := range [][2]int{{40, 30}, {60, 30}, {80, 24}} {
-		dm := d
-		dm.w, dm.h = sz[0], sz[1]
-		lines := strings.Split(dm.render(), "\n")
-		if len(lines) != sz[1] {
-			t.Errorf("%v: %d lines", sz, len(lines))
-		}
-		for i, l := range lines {
-			if lipgloss.Width(l) > sz[0] {
-				t.Errorf("%v: line %d is %d cols", sz, i, lipgloss.Width(l))
-			}
-		}
+	m, ms := newTestModel(t, 100, 28)
+	ms.AddMember(m.roomID, newKey(t, ""), "macbook", []string{"agent"})
+	ms.AddMember(m.roomID, newKey(t, ""), "gpu-1", []string{"box"})
+	m.refresh()
+	for _, v := range []Model{m, send(m, keyPress("2")), send(m, keyPress("2"), keyPress("a")), send(m, keyPress("?"))} {
+		fmt.Println(v.render())
 	}
 }

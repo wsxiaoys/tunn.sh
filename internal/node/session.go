@@ -1,0 +1,375 @@
+package node
+
+import (
+	"errors"
+	"fmt"
+	"io"
+	"os"
+	"os/exec"
+	"path/filepath"
+	"strings"
+	"sync"
+	"syscall"
+	"time"
+
+	"github.com/creack/pty"
+	"github.com/pkg/sftp"
+	"golang.org/x/crypto/ssh"
+)
+
+type ptyRequest struct {
+	Term       string
+	Cols, Rows uint32
+	Width, H   uint32
+	Modes      string
+}
+
+// session is one inner SSH "session" channel.
+type session struct {
+	srv *innerServer
+	ch  ssh.Channel
+
+	mu      sync.Mutex
+	env     []string
+	pty     *ptyRequest
+	started bool
+	cmd     *exec.Cmd
+	ptmx    *os.File
+	done    chan struct{}
+}
+
+func newSession(s *innerServer, ch ssh.Channel) *session {
+	return &session{srv: s, ch: ch, done: make(chan struct{})}
+}
+
+func (s *session) serve(reqs <-chan *ssh.Request) {
+	for req := range reqs {
+		switch req.Type {
+		case "pty-req":
+			var p ptyRequest
+			if s.isStarted() || ssh.Unmarshal(req.Payload, &p) != nil {
+				_ = req.Reply(false, nil)
+				continue
+			}
+			if p.Cols == 0 || p.Rows == 0 { // e.g. ssh -tt without a local tty
+				p.Cols, p.Rows = 80, 24
+			}
+			s.mu.Lock()
+			s.pty = &p
+			s.mu.Unlock()
+			_ = req.Reply(true, nil)
+		case "env":
+			var kv struct{ Name, Value string }
+			if ssh.Unmarshal(req.Payload, &kv) != nil || !allowedEnv(kv.Name) {
+				_ = req.Reply(false, nil)
+				continue
+			}
+			s.mu.Lock()
+			s.env = append(s.env, kv.Name+"="+kv.Value)
+			s.mu.Unlock()
+			_ = req.Reply(true, nil)
+		case "window-change":
+			var w struct{ Cols, Rows, Width, Height uint32 }
+			if ssh.Unmarshal(req.Payload, &w) == nil {
+				s.resize(w.Cols, w.Rows)
+			}
+			_ = req.Reply(true, nil)
+		case "signal":
+			var sig struct{ Name string }
+			if ssh.Unmarshal(req.Payload, &sig) == nil {
+				s.signal(sig.Name)
+			}
+			_ = req.Reply(true, nil)
+		case "shell", "exec", "subsystem":
+			var arg struct{ Value string }
+			if req.Type != "shell" {
+				_ = ssh.Unmarshal(req.Payload, &arg)
+			}
+			if !s.start(req.Type, arg.Value) {
+				_ = req.Reply(false, nil)
+				continue
+			}
+			_ = req.Reply(true, nil)
+		default:
+			_ = req.Reply(false, nil)
+		}
+	}
+	// The caller closed the channel: hang up whatever is still running.
+	s.hangup()
+}
+
+func (s *session) isStarted() bool {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	return s.started
+}
+
+// start launches the requested action; false rejects the request.
+func (s *session) start(kind, arg string) bool {
+	s.mu.Lock()
+	if s.started {
+		s.mu.Unlock()
+		return false
+	}
+	s.started = true
+	hasPty := s.pty != nil
+	s.mu.Unlock()
+
+	if s.srv.isAgent() {
+		switch {
+		case kind == "subsystem":
+			return false
+		case kind == "exec":
+			go s.fail("tunn.sh agent: only the terminal attach is allowed (ssh -t -J … agent)\n", 1)
+			return true
+		case !hasPty:
+			go s.fail("tunn.sh agent: a terminal is required (ssh -t -J … agent)\n", 1)
+			return true
+		}
+		go s.run(s.srv.mux.command())
+		return true
+	}
+
+	// box
+	switch kind {
+	case "subsystem":
+		if arg != "sftp" {
+			return false
+		}
+		go s.sftp()
+	case "exec":
+		go s.run(shellCommand(arg))
+	default:
+		go s.run(loginShell())
+	}
+	return true
+}
+
+func (s *session) fail(msg string, code int) {
+	_, _ = io.WriteString(s.ch.Stderr(), msg)
+	s.exit(code)
+}
+
+func (s *session) exit(code int) {
+	_, _ = s.ch.SendRequest("exit-status", false, ssh.Marshal(struct{ Status uint32 }{uint32(code)}))
+	_ = s.ch.Close()
+}
+
+func (s *session) sftp() {
+	defer close(s.done)
+	opts := []sftp.ServerOption{}
+	if home, err := os.UserHomeDir(); err == nil {
+		opts = append(opts, sftp.WithServerWorkingDirectory(home))
+	}
+	// sftp closes its conn when done; keep the channel open until we've
+	// sent the exit status.
+	srv, err := sftp.NewServer(noClose{s.ch}, opts...)
+	if err != nil {
+		s.fail("sftp: "+err.Error()+"\n", 1)
+		return
+	}
+	err = srv.Serve()
+	if err != nil && !errors.Is(err, io.EOF) {
+		s.exit(1)
+		return
+	}
+	s.exit(0)
+}
+
+type noClose struct{ io.ReadWriter }
+
+func (noClose) Close() error { return nil }
+
+// run executes cmd attached to the channel (through a PTY if requested) and
+// reports its exit status.
+func (s *session) run(cmd *exec.Cmd) {
+	defer close(s.done)
+	s.mu.Lock()
+	p := s.pty
+	cmd.Env = buildEnv(s.env, p)
+	s.mu.Unlock()
+	if home, err := os.UserHomeDir(); err == nil {
+		cmd.Dir = home
+	}
+
+	var err error
+	if p != nil {
+		err = s.runPty(cmd, p)
+	} else {
+		err = s.runPipes(cmd)
+	}
+	if err != nil {
+		var ee *exec.ExitError
+		if !errors.As(err, &ee) {
+			s.fail(fmt.Sprintf("tunn.sh: %v\n", err), 127)
+			return
+		}
+		if ws, ok := ee.Sys().(syscall.WaitStatus); ok && ws.Signaled() {
+			sig := strings.TrimPrefix(signalName(ws.Signal()), "SIG")
+			_, _ = s.ch.SendRequest("exit-signal", false, ssh.Marshal(struct {
+				Signal     string
+				CoreDumped bool
+				Error      string
+				Lang       string
+			}{sig, ws.CoreDump(), "", ""}))
+			_ = s.ch.Close()
+			return
+		}
+		s.exit(ee.ExitCode())
+		return
+	}
+	s.exit(0)
+}
+
+func (s *session) runPipes(cmd *exec.Cmd) error {
+	cmd.SysProcAttr = &syscall.SysProcAttr{Setpgid: true}
+	cmd.Stdout = s.ch
+	cmd.Stderr = s.ch.Stderr()
+	stdin, err := cmd.StdinPipe()
+	if err != nil {
+		return err
+	}
+	if err := cmd.Start(); err != nil {
+		return err
+	}
+	s.mu.Lock()
+	s.cmd = cmd
+	s.mu.Unlock()
+	go func() {
+		_, _ = io.Copy(stdin, s.ch)
+		_ = stdin.Close()
+	}()
+	return cmd.Wait()
+}
+
+func (s *session) runPty(cmd *exec.Cmd, p *ptyRequest) error {
+	ptmx, err := pty.StartWithSize(cmd, &pty.Winsize{Cols: uint16(p.Cols), Rows: uint16(p.Rows)})
+	if err != nil {
+		return err
+	}
+	s.mu.Lock()
+	s.cmd, s.ptmx = cmd, ptmx
+	s.mu.Unlock()
+	go func() { _, _ = io.Copy(ptmx, s.ch) }()
+	out := make(chan struct{})
+	go func() {
+		_, _ = io.Copy(s.ch, ptmx)
+		close(out)
+	}()
+	err = cmd.Wait()
+	// Drain what the process wrote before exiting, then hang up the PTY.
+	select {
+	case <-out:
+	case <-time.After(300 * time.Millisecond):
+	}
+	_ = ptmx.Close()
+	return err
+}
+
+func (s *session) resize(cols, rows uint32) {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	if cols == 0 || rows == 0 {
+		return
+	}
+	if s.ptmx != nil {
+		_ = pty.Setsize(s.ptmx, &pty.Winsize{Cols: uint16(cols), Rows: uint16(rows)})
+	} else if s.pty != nil {
+		s.pty.Cols, s.pty.Rows = cols, rows
+	}
+}
+
+var signals = map[string]syscall.Signal{
+	"ABRT": syscall.SIGABRT, "ALRM": syscall.SIGALRM, "FPE": syscall.SIGFPE,
+	"HUP": syscall.SIGHUP, "ILL": syscall.SIGILL, "INT": syscall.SIGINT,
+	"KILL": syscall.SIGKILL, "PIPE": syscall.SIGPIPE, "QUIT": syscall.SIGQUIT,
+	"SEGV": syscall.SIGSEGV, "TERM": syscall.SIGTERM, "USR1": syscall.SIGUSR1,
+	"USR2": syscall.SIGUSR2,
+}
+
+func signalName(sig syscall.Signal) string {
+	for n, s := range signals {
+		if s == sig {
+			return n
+		}
+	}
+	return "KILL"
+}
+
+// signal delivers a caller's signal to the process group.
+func (s *session) signal(name string) {
+	sig, ok := signals[name]
+	if !ok {
+		return
+	}
+	s.mu.Lock()
+	cmd := s.cmd
+	s.mu.Unlock()
+	if cmd != nil && cmd.Process != nil {
+		_ = syscall.Kill(-cmd.Process.Pid, sig)
+	}
+}
+
+// hangup sends SIGHUP to a still-running process group after the caller
+// went away (like a closing terminal would).
+func (s *session) hangup() {
+	select {
+	case <-s.done:
+		return
+	default:
+	}
+	s.mu.Lock()
+	cmd := s.cmd
+	s.mu.Unlock()
+	if cmd != nil && cmd.Process != nil {
+		_ = syscall.Kill(-cmd.Process.Pid, syscall.SIGHUP)
+	}
+}
+
+// allowedEnv mirrors sshd's usual AcceptEnv: locale and terminal hints only.
+func allowedEnv(name string) bool {
+	return name == "LANG" || strings.HasPrefix(name, "LC_") ||
+		name == "COLORTERM" || strings.HasPrefix(name, "TERM_PROGRAM")
+}
+
+// buildEnv starts from the node's environment (minus our own and nesting
+// markers) and applies the caller's accepted variables and terminal type.
+func buildEnv(extra []string, p *ptyRequest) []string {
+	var env []string
+	for _, kv := range os.Environ() {
+		k, _, _ := strings.Cut(kv, "=")
+		switch {
+		case strings.HasPrefix(k, "TUNN_"), k == "TMUX", k == "TMUX_PANE", k == "TERM",
+			strings.HasPrefix(k, "HERDR_"):
+			continue
+		}
+		env = append(env, kv)
+	}
+	env = append(env, extra...)
+	if p != nil && p.Term != "" {
+		env = append(env, "TERM="+p.Term)
+	}
+	return env
+}
+
+func userShell() string {
+	if sh := os.Getenv("SHELL"); sh != "" {
+		if _, err := os.Stat(sh); err == nil {
+			return sh
+		}
+	}
+	return "/bin/sh"
+}
+
+// loginShell is the box user's shell as a login shell ("-bash").
+func loginShell() *exec.Cmd {
+	sh := userShell()
+	cmd := exec.Command(sh)
+	cmd.Args = []string{"-" + filepath.Base(sh)}
+	return cmd
+}
+
+// shellCommand runs a caller's command through the user's shell, like sshd.
+func shellCommand(c string) *exec.Cmd {
+	return exec.Command(userShell(), "-c", c)
+}

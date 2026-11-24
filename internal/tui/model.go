@@ -1,124 +1,144 @@
-// Package tui renders the live session view with Bubble Tea v2 + lipgloss v2.
+// Package tui is the Wish admin TUI: the room control plane.
 //
-// One SSH key is one user, and this screen is only ever about *you*: your
-// tunnel's connections, streams and throughput. There is no multi-user view.
-//
-// Layout (see view.go) is a centered, fixed-width frame in the alt screen:
-//
-//   - navbar: brand + views (overview, connections)
-//   - body:   the active view, or help (toggled with ?)
-//   - footer: your status (state, streams, ssh conns, uptime) + key hints
+// It never carries node traffic. The Agent tab shows the online agent and
+// copies its end-to-end encrypted `ssh -J` command (OSC 52); the Boxes tab
+// lists the room's keys and authorizes / revokes them.
 package tui
 
 import (
 	"image/color"
+	"slices"
+	"sort"
+	"strings"
 	"time"
 
 	"charm.land/bubbles/v2/help"
 	"charm.land/bubbles/v2/key"
+	"charm.land/bubbles/v2/textinput"
 	tea "charm.land/bubbletea/v2"
 	"charm.land/lipgloss/v2"
-	"charm.land/ssh"
-	gossh "golang.org/x/crypto/ssh"
 
-	"tunn.sh/internal/registry"
+	"tunn.sh/internal/mesh"
+	"tunn.sh/internal/proto"
+	"tunn.sh/internal/store"
 )
-
-const historyLen = 240 // seconds of throughput kept for sparklines
 
 type tickMsg time.Time
 
-// tab is the body view selected in the main screen.
 type tab int
 
 const (
-	tabOverview tab = iota
-	tabConnections
+	tabAgent tab = iota
+	tabBoxes
 	numTabs
 )
 
-var tabNames = [numTabs]string{"overview", "connections"}
+var tabNames = [numTabs]string{"[1] Agent", "[2] Boxes"}
 
-type keyMap struct {
-	Tab  key.Binding
-	Help key.Binding
-	Back key.Binding
-	Quit key.Binding
+type mode int
+
+const (
+	modeNormal mode = iota
+	modeHelp
+	modeAdd
+	modeConfirmRevoke
+	modeConfirmClose
+	modeClosed
+)
+
+// roleChoices are the role sets offered when authorizing a key.
+var roleChoices = [][]string{
+	{proto.RoleBox},
+	{proto.RoleAgent},
+	{proto.RoleAdmin},
+	{proto.RoleAdmin, proto.RoleAgent},
 }
 
-func (k keyMap) ShortHelp() []key.Binding  { return []key.Binding{k.Tab, k.Help, k.Quit} }
-func (k keyMap) FullHelp() [][]key.Binding { return [][]key.Binding{k.ShortHelp()} }
+const (
+	fieldKey = iota
+	fieldName
+	fieldRole
+	numFields
+)
+
+type keyMap struct {
+	Tab, One, Two, Up, Down, Copy, Add, Revoke, Close, Help, Back, Quit key.Binding
+}
 
 func defaultKeys() keyMap {
 	return keyMap{
-		Tab:  key.NewBinding(key.WithKeys("tab", "shift+tab"), key.WithHelp("tab", "views")),
-		Help: key.NewBinding(key.WithKeys("?", "h"), key.WithHelp("?", "help")),
-		Back: key.NewBinding(key.WithKeys("esc"), key.WithHelp("esc", "back")),
-		Quit: key.NewBinding(key.WithKeys("q", "ctrl+c"),
-			key.WithHelp("q", "quit")),
+		Tab:    key.NewBinding(key.WithKeys("tab", "shift+tab"), key.WithHelp("tab", "switch")),
+		One:    key.NewBinding(key.WithKeys("1"), key.WithHelp("1", "agent")),
+		Two:    key.NewBinding(key.WithKeys("2"), key.WithHelp("2", "boxes")),
+		Up:     key.NewBinding(key.WithKeys("up", "k"), key.WithHelp("↑/k", "up")),
+		Down:   key.NewBinding(key.WithKeys("down", "j"), key.WithHelp("↓/j", "down")),
+		Copy:   key.NewBinding(key.WithKeys("enter", "c"), key.WithHelp("enter", "copy cmd")),
+		Add:    key.NewBinding(key.WithKeys("a", "+"), key.WithHelp("a", "authorize key")),
+		Revoke: key.NewBinding(key.WithKeys("d", "delete", "backspace"), key.WithHelp("d", "revoke")),
+		Close:  key.NewBinding(key.WithKeys("x"), key.WithHelp("x", "close room")),
+		Help:   key.NewBinding(key.WithKeys("?"), key.WithHelp("?", "help")),
+		Back:   key.NewBinding(key.WithKeys("esc"), key.WithHelp("esc", "back")),
+		Quit:   key.NewBinding(key.WithKeys("q", "ctrl+c"), key.WithHelp("q", "quit")),
 	}
 }
 
-// Model is the tunn.sh session view for one user.
+// Model is the admin TUI for one room.
 type Model struct {
-	reg   *registry.Registry
-	fp    string // the user's key fingerprint (identity, not displayed as such)
+	mesh   *mesh.Mesh
+	roomID string
+	self   string // the admin's member name
+	jump   string // `ssh -J` host, e.g. "tunn.sh" or "host:2222"
+	sshCmd string // e.g. "ssh tunn.sh"
+
 	theme Theme
 	dark  bool
-	bg    color.Color // terminal background, for fades
+	bg    color.Color
 	keys  keyMap
 	help  help.Model
 
-	showHelp bool
-	tab      tab
-	phase    phase
-	frame    int // animation frame within the current phase
-	w, h     int
-	start    time.Time
-	now      time.Time
+	phase phase
+	frame int
+	w, h  int
+	now   time.Time
 
-	// Throughput, derived from cumulative byte counters between ticks.
-	last             registry.Stats
-	lastAt           time.Time
-	downRate, upRate float64
-	downHist, upHist []float64
+	tab    tab
+	cursor int // selected row in the Boxes tab
+	mode   mode
+	closed string // reason shown in modeClosed
 
-	// Per-destination-host breakdown, refreshed every tick.
-	dests     []registry.DestStats
-	destRates map[string]destRate
+	inputs  [2]textinput.Model // public key, name
+	focus   int
+	roleIdx int
+	formErr string
+
+	flash   string
+	flashAt time.Time
+
+	room   store.Room
+	online map[string]mesh.NodeInfo
+	gen    uint64
 }
 
-// destRate is the measured throughput to one destination host.
-type destRate struct{ down, up float64 }
-
-// New builds a Model for an SSH session.
-func New(sess ssh.Session, reg *registry.Registry) Model {
-	fp := "unknown"
-	if pk, ok := sess.Context().Value(ssh.ContextKeyPublicKey).(ssh.PublicKey); ok {
-		fp = gossh.FingerprintSHA256(pk)
+// New builds a Model for the admin `self` of room roomID.
+func New(m *mesh.Mesh, roomID, self, jump, sshCmd string) Model {
+	md := Model{
+		mesh: m, roomID: roomID, self: self, jump: jump, sshCmd: sshCmd,
+		keys: defaultKeys(), help: help.New(), now: time.Now(),
 	}
-	return NewModel(reg, fp)
-}
-
-// NewModel builds a Model for fingerprint fp, starting on the splash screen.
-// It assumes a dark background until the terminal reports otherwise.
-func NewModel(reg *registry.Registry, fp string) Model {
-	now := time.Now()
-	m := Model{
-		reg:   reg,
-		fp:    fp,
-		keys:  defaultKeys(),
-		help:  help.New(),
-		start: now,
-		now:   now,
+	for i := range md.inputs {
+		md.inputs[i] = textinput.New()
+		md.inputs[i].Prompt = ""
 	}
-	m.setTheme(true)
-	return m
+	md.inputs[fieldKey].Placeholder = "ssh-ed25519 AAAA… user@host"
+	md.inputs[fieldName].Placeholder = "from key comment, e.g. gpu-1"
+	md.inputs[fieldName].CharLimit = 32
+	md.setTheme(true)
+	md.refresh()
+	return md
 }
 
 func (m *Model) setTheme(isDark bool) {
 	m.dark = isDark
-	// Best guess at the background until the terminal reports its color.
 	m.bg = lipgloss.Color("#1C1C1C")
 	if !isDark {
 		m.bg = lipgloss.Color("#FFFFFF")
@@ -128,15 +148,89 @@ func (m *Model) setTheme(isDark bool) {
 	m.help.Styles.ShortKey = th.Key
 	m.help.Styles.ShortDesc = th.Muted
 	m.help.Styles.ShortSeparator = th.Subtle
-	m.help.Styles.FullKey = th.Key
-	m.help.Styles.FullDesc = th.Muted
-	m.help.Styles.FullSeparator = th.Subtle
 	m.help.Styles.Ellipsis = th.Subtle
 	m.help.ShortSeparator = "   "
+	for i := range m.inputs {
+		s := m.inputs[i].Styles()
+		s.Focused.Text = th.Text
+		s.Blurred.Text = th.Muted
+		s.Focused.Placeholder = th.Subtle
+		s.Blurred.Placeholder = th.Subtle
+		m.inputs[i].SetStyles(s)
+	}
 }
 
-// Init implements tea.Model. It starts the sampler and the intro animation,
-// and asks the client terminal for its background color.
+// refresh re-reads the room and online nodes.
+func (m *Model) refresh() {
+	m.gen = m.mesh.Generation()
+	room, ok := m.mesh.Store.Room(m.roomID)
+	if !ok {
+		m.mode, m.closed = modeClosed, "This room was closed."
+		return
+	}
+	if _, ok := room.Member(m.self); !ok {
+		m.mode, m.closed = modeClosed, "Your key was revoked from this room."
+		return
+	}
+	m.room = room
+	m.online = map[string]mesh.NodeInfo{}
+	for _, n := range m.mesh.Online(m.roomID) {
+		m.online[n.Name] = n
+	}
+	if rows := m.rows(); m.cursor >= len(rows) {
+		m.cursor = max(len(rows)-1, 0)
+	}
+}
+
+// rows is the Boxes-tab list: agents, boxes, then admin-only keys.
+func (m Model) rows() []store.Member {
+	rows := slices.Clone(m.room.Members)
+	rank := func(mem store.Member) int {
+		switch {
+		case mem.Has(proto.RoleAgent):
+			return 0
+		case mem.Has(proto.RoleBox):
+			return 1
+		}
+		return 2
+	}
+	sort.SliceStable(rows, func(i, j int) bool {
+		if a, b := rank(rows[i]), rank(rows[j]); a != b {
+			return a < b
+		}
+		return rows[i].Name < rows[j].Name
+	})
+	return rows
+}
+
+func (m Model) agents() []store.Member {
+	var out []store.Member
+	for _, mem := range m.rows() {
+		if mem.Has(proto.RoleAgent) {
+			out = append(out, mem)
+		}
+	}
+	return out
+}
+
+// jumpCmd is the E2EE command reaching mem, or "" for admin-only keys.
+func (m Model) jumpCmd(mem store.Member) string {
+	role, ok := mesh.NodeRole(mem)
+	if !ok {
+		return ""
+	}
+	if role == proto.RoleAgent {
+		if len(m.agents()) > 1 {
+			return "ssh -J " + m.jump + " agent+" + mem.Name
+		}
+		return "ssh -J " + m.jump + " agent"
+	}
+	return "ssh -J " + m.jump + " box+" + mem.Name
+}
+
+func (m Model) connectCmd() string { return m.sshCmd + " connect | sh" }
+
+// Init implements tea.Model.
 func (m Model) Init() tea.Cmd {
 	cmds := []tea.Cmd{tick(), tea.RequestBackgroundColor}
 	if m.phase != phaseMain {
@@ -150,41 +244,290 @@ func (m Model) Update(msg tea.Msg) (tea.Model, tea.Cmd) {
 	switch msg := msg.(type) {
 	case tea.WindowSizeMsg:
 		m.w, m.h = msg.Width, msg.Height
+		return m, nil
 	case tea.BackgroundColorMsg:
 		m.setTheme(msg.IsDark())
 		if msg.Color != nil {
 			m.bg = msg.Color
 		}
+		return m, nil
 	case tickMsg:
-		m.sample(time.Time(msg))
+		m.now = time.Time(msg)
+		if m.mode != modeClosed {
+			m.refresh()
+		}
+		if m.flash != "" && m.now.Sub(m.flashAt) > 4*time.Second {
+			m.flash = ""
+		}
 		return m, tick()
 	case animMsg:
 		if m.phase == phaseMain {
 			return m, nil
 		}
 		return m.advance()
-	case tea.KeyPressMsg:
-		switch {
-		case key.Matches(msg, m.keys.Quit):
-			return m, tea.Quit
-		case m.phase != phaseMain:
-			return m.skip(), nil // the running animTick carries on
-		case key.Matches(msg, m.keys.Tab):
-			step := tab(1)
-			if msg.String() == "shift+tab" {
-				step = numTabs - 1
-			}
-			m.tab, m.showHelp = (m.tab+step)%numTabs, false
-		case key.Matches(msg, m.keys.Help):
-			m.showHelp = !m.showHelp
-		case key.Matches(msg, m.keys.Back):
-			m.showHelp = false
+	case tea.PasteMsg:
+		if m.mode == modeAdd {
+			return m.updateForm(msg)
 		}
+		return m, nil
+	case tea.KeyPressMsg:
+		if msg.String() == "ctrl+c" {
+			return m, tea.Quit
+		}
+		if m.phase != phaseMain {
+			if key.Matches(msg, m.keys.Quit) {
+				return m, tea.Quit
+			}
+			return m.skip(), nil
+		}
+		return m.handleKey(msg)
+	}
+	if m.mode == modeAdd {
+		return m.updateForm(msg)
 	}
 	return m, nil
 }
 
-// advance moves the splash/tunnel timeline forward one frame.
+func (m Model) handleKey(msg tea.KeyPressMsg) (tea.Model, tea.Cmd) {
+	switch m.mode {
+	case modeClosed:
+		return m, tea.Quit
+	case modeAdd:
+		return m.formKey(msg)
+	case modeConfirmRevoke, modeConfirmClose:
+		return m.confirmKey(msg)
+	case modeHelp:
+		if key.Matches(msg, m.keys.Quit) {
+			return m, tea.Quit
+		}
+		m.mode = modeNormal
+		return m, nil
+	}
+
+	k := m.keys
+	switch {
+	case key.Matches(msg, k.Quit):
+		return m, tea.Quit
+	case key.Matches(msg, k.Help):
+		m.mode = modeHelp
+	case key.Matches(msg, k.Tab):
+		m.tab = (m.tab + 1) % numTabs
+	case key.Matches(msg, k.One):
+		m.tab = tabAgent
+	case key.Matches(msg, k.Two):
+		m.tab = tabBoxes
+	case key.Matches(msg, k.Up):
+		if m.tab == tabBoxes && m.cursor > 0 {
+			m.cursor--
+		}
+	case key.Matches(msg, k.Down):
+		if m.tab == tabBoxes && m.cursor < len(m.rows())-1 {
+			m.cursor++
+		}
+	case key.Matches(msg, k.Copy):
+		return m.copyCmd()
+	case key.Matches(msg, k.Add):
+		return m.openForm()
+	case key.Matches(msg, k.Revoke):
+		if m.tab == tabBoxes && len(m.rows()) > 0 {
+			m.mode = modeConfirmRevoke
+		}
+	case key.Matches(msg, k.Close):
+		m.mode = modeConfirmClose
+	}
+	return m, nil
+}
+
+// copyCmd copies the most useful command for the current view via OSC 52.
+func (m Model) copyCmd() (tea.Model, tea.Cmd) {
+	var cmd string
+	switch m.tab {
+	case tabAgent:
+		cmd = m.connectCmd()
+		for _, a := range m.agents() {
+			if _, on := m.online[a.Name]; on {
+				cmd = m.jumpCmd(a)
+				break
+			}
+		}
+	case tabBoxes:
+		rows := m.rows()
+		if len(rows) == 0 {
+			return m, nil
+		}
+		mem := rows[m.cursor]
+		cmd = m.jumpCmd(mem)
+		if _, on := m.online[mem.Name]; !on || cmd == "" {
+			cmd = m.connectCmd()
+		}
+		if cmd == "" {
+			return m, nil
+		}
+	}
+	m.setFlash("copied: " + cmd)
+	return m, tea.SetClipboard(cmd)
+}
+
+func (m *Model) setFlash(s string) {
+	m.flash, m.flashAt = s, m.now
+	if m.flashAt.IsZero() {
+		m.flashAt = time.Now()
+	}
+}
+
+// ── add-key form ────────────────────────────────────────────────────────────
+
+func (m Model) openForm() (tea.Model, tea.Cmd) {
+	m.mode, m.focus, m.roleIdx, m.formErr = modeAdd, fieldKey, 0, ""
+	for i := range m.inputs {
+		m.inputs[i].Reset()
+		m.inputs[i].Blur()
+	}
+	return m, m.inputs[fieldKey].Focus()
+}
+
+func (m Model) setFocus(f int) (Model, tea.Cmd) {
+	m.focus = (f + numFields) % numFields
+	var cmd tea.Cmd
+	for i := range m.inputs {
+		if i == m.focus {
+			cmd = m.inputs[i].Focus()
+		} else {
+			m.inputs[i].Blur()
+		}
+	}
+	return m, cmd
+}
+
+func (m Model) formKey(msg tea.KeyPressMsg) (tea.Model, tea.Cmd) {
+	switch msg.String() {
+	case "esc":
+		m.mode = modeNormal
+		return m, nil
+	case "tab", "down":
+		return m.setFocus(m.focus + 1)
+	case "shift+tab", "up":
+		return m.setFocus(m.focus - 1)
+	case "ctrl+s":
+		return m.submit()
+	case "enter":
+		if m.focus == fieldRole {
+			return m.submit()
+		}
+		return m.setFocus(m.focus + 1)
+	}
+	if m.focus == fieldRole {
+		switch msg.String() {
+		case "left", "h":
+			m.roleIdx = (m.roleIdx + len(roleChoices) - 1) % len(roleChoices)
+		case "right", "l", "space", " ":
+			m.roleIdx = (m.roleIdx + 1) % len(roleChoices)
+		}
+		return m, nil
+	}
+	return m.updateForm(msg)
+}
+
+func (m Model) updateForm(msg tea.Msg) (tea.Model, tea.Cmd) {
+	if m.focus >= len(m.inputs) {
+		return m, nil
+	}
+	var cmd tea.Cmd
+	m.inputs[m.focus], cmd = m.inputs[m.focus].Update(msg)
+	m.formErr = ""
+	return m, cmd
+}
+
+func (m Model) submit() (tea.Model, tea.Cmd) {
+	keyLine := strings.TrimSpace(m.inputs[fieldKey].Value())
+	name := strings.TrimSpace(m.inputs[fieldName].Value())
+	if keyLine == "" {
+		m.formErr = "paste the machine's public key (e.g. ~/.ssh/id_ed25519.pub)"
+		return m.setFocus(fieldKey)
+	}
+	if name == "" {
+		name = nameFromKey(keyLine)
+	}
+	roles := roleChoices[m.roleIdx]
+	mem, err := m.mesh.AddMember(m.roomID, keyLine, name, roles)
+	if err != nil {
+		m.formErr = err.Error()
+		return m, nil
+	}
+	m.mode = modeNormal
+	m.tab = tabBoxes
+	m.refresh()
+	for i, r := range m.rows() {
+		if r.Name == mem.Name {
+			m.cursor = i
+		}
+	}
+	m.setFlash("authorized " + mem.Name + " (" + strings.Join(mem.Roles, "+") + ")")
+	return m, nil
+}
+
+// nameFromKey derives a member name from a key comment ("me@gpu-1" → "gpu-1").
+func nameFromKey(line string) string {
+	f := strings.Fields(line)
+	if len(f) < 3 {
+		return ""
+	}
+	c := strings.ToLower(strings.Join(f[2:], "-"))
+	if _, host, ok := strings.Cut(c, "@"); ok && host != "" {
+		c = host
+	}
+	c, _, _ = strings.Cut(c, ".local")
+	var b strings.Builder
+	for _, r := range c {
+		switch {
+		case r >= 'a' && r <= 'z', r >= '0' && r <= '9', r == '-', r == '_', r == '.':
+			b.WriteRune(r)
+		default:
+			b.WriteRune('-')
+		}
+	}
+	s := strings.Trim(b.String(), "-._")
+	if len(s) > 32 {
+		s = s[:32]
+	}
+	return s
+}
+
+// ── confirmations ──────────────────────────────────────────────────────────
+
+func (m Model) confirmKey(msg tea.KeyPressMsg) (tea.Model, tea.Cmd) {
+	if msg.String() != "y" && msg.String() != "Y" {
+		m.mode = modeNormal
+		return m, nil
+	}
+	if m.mode == modeConfirmClose {
+		if err := m.mesh.CloseRoom(m.roomID); err != nil {
+			m.mode = modeNormal
+			m.setFlash("error: " + err.Error())
+			return m, nil
+		}
+		m.mode, m.closed = modeClosed, "Room "+m.roomID+" closed. All keys were revoked."
+		return m, nil
+	}
+	rows := m.rows()
+	m.mode = modeNormal
+	if m.cursor >= len(rows) {
+		return m, nil
+	}
+	name := rows[m.cursor].Name
+	if err := m.mesh.RemoveMember(m.roomID, name); err != nil {
+		m.setFlash("error: " + err.Error())
+		return m, nil
+	}
+	m.refresh()
+	if m.mode != modeClosed {
+		m.setFlash("revoked " + name)
+	}
+	return m, nil
+}
+
+// ── intro animation ────────────────────────────────────────────────────────
+
 func (m Model) advance() (Model, tea.Cmd) {
 	m.frame++
 	switch {
@@ -192,12 +535,11 @@ func (m Model) advance() (Model, tea.Cmd) {
 		m.phase, m.frame = phaseTransition, 0
 	case m.phase == phaseTransition && m.frame >= transitionFrames:
 		m.phase, m.frame = phaseMain, 0
-		return m, nil // stop animating
+		return m, nil
 	}
 	return m, animTick()
 }
 
-// skip handles a key press during the intro.
 func (m Model) skip() Model {
 	if m.phase == phaseSplash {
 		m.phase, m.frame = phaseTransition, 0
@@ -207,59 +549,6 @@ func (m Model) skip() Model {
 	return m
 }
 
-// sample derives the user's throughput from the registry's cumulative byte
-// counters and appends it to the sparkline history.
-func (m *Model) sample(now time.Time) {
-	m.now = now
-	cur, _ := m.reg.StatsFor(m.fp)
-	if !m.lastAt.IsZero() {
-		if dt := now.Sub(m.lastAt).Seconds(); dt > 0 {
-			m.downRate = nonNegative(float64(cur.DownBytes-m.last.DownBytes) / dt)
-			m.upRate = nonNegative(float64(cur.UpBytes-m.last.UpBytes) / dt)
-		}
-	}
-	dests := m.reg.DestsFor(m.fp)
-	rates := make(map[string]destRate, len(dests))
-	if !m.lastAt.IsZero() {
-		if dt := now.Sub(m.lastAt).Seconds(); dt > 0 {
-			prev := make(map[string]registry.DestStats, len(m.dests))
-			for _, d := range m.dests {
-				prev[d.Host] = d
-			}
-			for _, d := range dests {
-				p, ok := prev[d.Host]
-				if !ok {
-					// New host since the last tick: count everything so far.
-					p = registry.DestStats{}
-				}
-				rates[d.Host] = destRate{
-					down: nonNegative(float64(d.DownBytes-p.DownBytes) / dt),
-					up:   nonNegative(float64(d.UpBytes-p.UpBytes) / dt),
-				}
-			}
-		}
-	}
-	m.dests, m.destRates = dests, rates
-	m.last, m.lastAt = cur, now
-	m.downHist = pushHist(m.downHist, m.downRate)
-	m.upHist = pushHist(m.upHist, m.upRate)
-}
-
-func pushHist(h []float64, v float64) []float64 {
-	h = append(h, v)
-	if len(h) > historyLen {
-		h = h[len(h)-historyLen:]
-	}
-	return h
-}
-
 func tick() tea.Cmd {
 	return tea.Tick(time.Second, func(t time.Time) tea.Msg { return tickMsg(t) })
-}
-
-func nonNegative(v float64) float64 {
-	if v < 0 {
-		return 0
-	}
-	return v
 }

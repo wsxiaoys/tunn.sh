@@ -1,0 +1,94 @@
+// Command tunn is the tiny static client run on agents and boxes. It is
+// fetched and started by the bootstrapper printed by `ssh tunn.sh connect`:
+//
+//	ssh tunn.sh connect [--daemon] | sh
+//
+// Environment: TUNN_SSH (ssh command, default "ssh"), TUNN_CACHE (cache dir,
+// default ~/.cache/tunn.sh), TUNN_MUX (agent mux: herdr | tmux | shell).
+package main
+
+import (
+	"context"
+	"errors"
+	"flag"
+	"fmt"
+	"os"
+	"os/signal"
+	"path/filepath"
+	"strings"
+	"syscall"
+
+	"tunn.sh/internal/node"
+)
+
+// Exit codes.
+const (
+	exitErr     = 1
+	exitUsage   = 2
+	exitRefused = 3 // tunn.sh refused this node; do not restart
+)
+
+func main() {
+	if len(os.Args) < 2 || os.Args[1] != "connect" {
+		fmt.Fprintln(os.Stderr, "usage: tunn connect --server <host[:port]> [--daemon]")
+		fmt.Fprintln(os.Stderr, "normally started via: ssh tunn.sh connect | sh")
+		os.Exit(exitUsage)
+	}
+	fs := flag.NewFlagSet("connect", flag.ExitOnError)
+	server := fs.String("server", "tunn.sh", "tunn.sh address (host or host:port)")
+	daemon := fs.Bool("daemon", false, "install a user-level autostart unit and exit")
+	_ = fs.Parse(os.Args[2:])
+
+	sshCmd := strings.Fields(os.Getenv("TUNN_SSH"))
+	if len(sshCmd) == 0 {
+		sshCmd = []string{"ssh"}
+	}
+	cfg := node.Config{
+		Server:   *server,
+		SSH:      sshCmd,
+		CacheDir: cacheDir(),
+		Mux:      os.Getenv("TUNN_MUX"),
+		Log:      os.Stderr,
+	}
+
+	if *daemon {
+		bin := filepath.Join(cfg.CacheDir, "tunn")
+		if _, err := os.Stat(bin); err != nil {
+			if exe, err := os.Executable(); err == nil {
+				bin = exe
+			}
+		}
+		path, err := node.InstallDaemon(cfg, bin)
+		if err != nil {
+			fmt.Fprintln(os.Stderr, "tunn.sh: --daemon:", err)
+			os.Exit(exitErr)
+		}
+		fmt.Fprintf(os.Stderr, "✔ installed %s (starts at login, reconnects automatically)\n", path)
+		return
+	}
+
+	ctx, stop := signal.NotifyContext(context.Background(), os.Interrupt, syscall.SIGTERM)
+	defer stop()
+	if err := node.Run(ctx, cfg); err != nil {
+		fmt.Fprintln(os.Stderr, err)
+		var fatal *node.FatalError
+		if errors.As(err, &fatal) {
+			os.Exit(exitRefused)
+		}
+		os.Exit(exitErr)
+	}
+}
+
+func cacheDir() string {
+	if d := os.Getenv("TUNN_CACHE"); d != "" {
+		return d
+	}
+	if d := os.Getenv("XDG_CACHE_HOME"); d != "" {
+		return filepath.Join(d, "tunn.sh")
+	}
+	home, err := os.UserHomeDir()
+	if err != nil {
+		return ".tunn.sh-cache"
+	}
+	return filepath.Join(home, ".cache", "tunn.sh")
+}
