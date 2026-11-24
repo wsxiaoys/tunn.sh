@@ -165,14 +165,24 @@ fly volumes snapshots list <volume-id> --app tunn-sh
 
 ## 8. Cost
 
+Fly's list prices (October 2026). Machine prices are the Ashburn (`iad`) price
+times the region multiplier — Tokyo (`nrt`) is **1.308**. Volumes, snapshots
+and egress do not take that markup.
+
 | Item | ~Monthly |
 | --- | --- |
-| `shared-cpu-1x`, 512 MB | $3.19 |
+| `shared-cpu-1x`, 512 MB in `nrt` ($3.69 × 1.308) | $4.83 |
 | Volume, 1 GB | $0.15 |
+| Volume snapshots (1 GB stored; first 10 GB free) | $0.00 |
 | Anycast IPv6 | free |
 | Dedicated IPv4 | $2.00 (optional, IPv4 clients only) |
 | Egress (APAC, $0.04/GB) | negligible for SSH |
-| **Total** | **~$3.35**, or **~$5.35** with IPv4 |
+| **Total** | **~$7.00**, or **~$5.00** without the IPv4 |
+
+These are 30-day figures; a 31-day month costs slightly more. Check the org's
+plan: the Free plan includes $5 of usage a month, Pay As You Go has no
+allowance. A regional reservation block cuts compute by 30% if you commit for a
+year, which is not worth it at this size.
 
 ## 9. Troubleshooting
 
