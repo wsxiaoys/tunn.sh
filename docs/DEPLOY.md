@@ -37,7 +37,7 @@ Set `app` and `primary_region` in `fly.toml` to match.
 ## 2. Create the volume — before the first boot
 
 ```sh
-fly volumes create tunn_data --region hkg --size 1 --app tunn-sh
+fly volumes create tunn_data --region nrt --size 1 --app tunn-sh
 ```
 
 Do this explicitly instead of letting the first deploy do it, so the region and

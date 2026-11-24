@@ -1,7 +1,7 @@
 # tunn.sh on Fly.io — one machine, one volume, global anycast on port 22.
 #
 #   fly apps create tunn-sh
-#   fly volumes create tunn_data --region hkg --size 1
+#   fly volumes create tunn_data --region nrt --size 1
 #   fly deploy
 #   fly ips list            # free anycast IPv6 serves port 22 as-is
 #   fly ips allocate-v4     # optional: only for IPv4-only clients (~$2/mo)
@@ -9,7 +9,7 @@
 # Full runbook (DNS, verification, backups): docs/DEPLOY.md
 
 app = "tunn-sh"
-primary_region = "hkg"
+primary_region = "nrt"
 
 kill_signal = "SIGTERM"
 kill_timeout = "10s"
