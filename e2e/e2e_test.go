@@ -419,6 +419,8 @@ func TestReplaceAndReconnect(t *testing.T) {
 // The agent attach is create-or-attach on a dedicated tmux socket: the
 // session outlives the SSH connection and the next attach resumes it.
 func TestAgentTmux(t *testing.T) {
+	// tmux refuses to start when TERM is "dumb" (as on some CI runners).
+	t.Setenv("TERM", "xterm-256color")
 	tmux, err := exec.LookPath("tmux")
 	if err != nil {
 		t.Skip("tmux not installed")
