@@ -152,7 +152,7 @@ func deniedScript(pub Public, key string) string {
 	return `#!/bin/sh
 cat >&2 <<'EOF'
 tunn.sh: this machine's SSH key is not authorized as an agent or box.
-Ask a room admin to authorize it in "` + pub.SSH() + `" ([2] Boxes → a):
+Ask a room admin to authorize it in "` + pub.SSH() + `" ([1] machines → a):
 
   ` + key + `
 

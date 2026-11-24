@@ -37,9 +37,9 @@ func newFixture(t *testing.T) fixture {
 		t.Fatal(err)
 	}
 	f.room = r.ID
-	f.m.AddMember(f.room, f.agent, "mac", []string{"agent"})
-	f.m.AddMember(f.room, f.box, "gpu", []string{"box"})
-	f.m.AddMember(f.room, f.box2, "cpu", []string{"box"})
+	f.m.AddMember(f.room, f.agent, "mac", "agent", false)
+	f.m.AddMember(f.room, f.box, "gpu", "box", false)
+	f.m.AddMember(f.room, f.box2, "cpu", "box", false)
 	return f
 }
 
@@ -106,7 +106,7 @@ func TestWelcomeAndCallerKeys(t *testing.T) {
 	waitOnline(t, f.m, f.room, 2)
 
 	// A new admin key is pushed to online nodes.
-	f.m.AddMember(f.room, newKey(t), "phone", []string{"admin"})
+	f.m.AddMember(f.room, newKey(t), "phone", "", true)
 	msg, err := agent.ctrl.Recv()
 	if err != nil || msg.Type != proto.TypeKeys || len(msg.AuthorizedKeys) != 2 {
 		t.Fatalf("keys push: %+v %v", msg, err)
@@ -224,14 +224,14 @@ func TestUpdateMemberRoles(t *testing.T) {
 	f := newFixture(t)
 	n := connectNode(t, f.m, f.box)
 	waitOnline(t, f.m, f.room, 1)
-	if _, err := f.m.UpdateMember(f.room, "gpu", "gpu", []string{"admin", "box"}); err != nil {
+	if _, err := f.m.UpdateMember(f.room, "gpu", "gpu", "box", true); err != nil {
 		t.Fatal(err)
 	}
 	msg, err := n.ctrl.Recv()
 	if err != nil || msg.Type != proto.TypeKeys || len(msg.AuthorizedKeys) != 3 {
 		t.Fatalf("expected a keys push, got %+v %v", msg, err)
 	}
-	if _, err := f.m.UpdateMember(f.room, "gpu", "gpu", []string{"agent"}); err != nil {
+	if _, err := f.m.UpdateMember(f.room, "gpu", "gpu", "agent", false); err != nil {
 		t.Fatal(err)
 	}
 	for {

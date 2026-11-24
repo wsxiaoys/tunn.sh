@@ -23,7 +23,7 @@ your SSH keys (`admin`).**
   `ssh -J tunn.sh box+<name>` tunnel an inner SSH session straight into the
   node binary's embedded Go SSH server; `tunn.sh` only sees connection metadata
   and byte counts.
-- Identity is an SSH public key. Roles are assigned in the Wish TUI.
+- Identity is an SSH public key. Node roles and admin rights are assigned in the Wish TUI.
 - Everything is scoped to a **room**; a key belongs to at most one room.
 
 ---
@@ -56,22 +56,24 @@ selecting the agent shows (and copies via OSC 52) its `ssh -J` command:
 
 ```console
 $ ssh tunn.sh
-┌─ tunn.sh · otter-42 ──── [1] Agent  [2] Boxes ───────────────┐
+┌─ tunn.sh · otter-42 ──────── [1] machines  [2] access ───────┐
+│    NAME        ROLE    STATUS      INFO                      │
+│  ▸ macbook     agent   ● up 2h     herdr, darwin/arm64       │
+│    gpu-1       box     ● up 5d     linux/amd64, gpu          │
 │                                                              │
-│  ● macbook   online  (herdr · main)                          │
+│  connect  ssh -J tunn.sh agent  (E2EE)                       │
 │                                                              │
-│  Connect (E2EE):  ssh -J tunn.sh agent                       │
-│                                                              │
-│  [enter] Copy cmd   [tab] Boxes   [x] Close room             │
+│  [enter] Copy cmd   [a] Add   [e] Edit   [d] Revoke          │
 └──────────────────────────────────────────────────────────────┘
 ```
 
-- **Agent tab** (front page): shows the online agent(s) and copies
-  `ssh -J tunn.sh agent` to your clipboard (or shows `ssh tunn.sh connect | sh`
-  if no agent is online yet).
-- **Boxes tab**: inspect connected boxes (status, labels) and authorize or
-  revoke SSH public keys (with a name and role). Admin keys / logged-in devices
-  stay out of the main UI for now.
+- **Machines tab** (front page): the agent (pinned on top) and boxes, with
+  status/labels; enter copies the selected machine's `ssh -J` command (or
+  `ssh tunn.sh connect | sh` while it's offline). `a` authorizes a machine
+  key (name + role: agent *or* box), `e` edits, `d` revokes.
+- **Access tab**: admin keys — who may open this TUI and `ssh -J` into every
+  machine. A key can be both a machine and an admin (your laptop as the
+  agent); each tab only adds or removes its own side.
 
 No separate `new`, `join`, `invite`, `allow`, `kick`, or `close` CLI commands
 are needed — everything a human manages lives inside the Wish TUI.
@@ -82,7 +84,7 @@ From the machine's side, `agent` and `box` run the **exact same command**:
 
 ```console
 $ ssh tunn.sh connect | sh
-✔ connected to otter-42 as agent   macbook  (mux: herdr, session: main)
+✔ connected to otter-42 as agent   macbook  (mux: herdr, session: default)
 ```
 
 ```console
@@ -152,9 +154,9 @@ room via `ssh tunn.sh` and attach to nodes with plain `ssh -J`.
 - **Exactly one `agent` per room (v1).** The agent machine muxes its own
   terminals; `tunn.sh` does not try to. (See §9 for multi-agent — addressed as
   `ssh -J tunn.sh agent+<name>`.)
-- **Identity and roles are decoupled.** One SSH key belongs to at most one room,
-  but can hold **multiple roles** (e.g. authorizing an `agent` or `box`'s
-  public key as an `admin` works naturally, with no need for a second key).
+- **Node role and admin are independent.** One SSH key belongs to at most one
+  room, has at most one node role (`agent` or `box`) and, separately, may be an
+  `admin` (e.g. your laptop's key is the agent and an admin, no second key).
   Both `agent` and `box` connect the exact same way (`connect`); the server
   and node binary enforce what each role exposes.
 
@@ -173,16 +175,16 @@ room via `ssh tunn.sh` and attach to nodes with plain `ssh -J`.
 
 ## 3. Identity, rooms, roles
 
-- **One public key → at most one room, with a *set* of roles** (`{admin, agent,
-  box}`). Identity and roles are decoupled: the SSH request (`shell`,
+- **One public key → at most one room, with a node role (`agent` | `box` |
+  none) and an independent `admin` flag.** The SSH request (`shell`,
   `subsystem tunn.sh`, `direct-tcpip`, `exec`) selects the action, and
-  `tunn.sh` checks whether the key holds the required role.
+  `tunn.sh` checks whether the key holds the required role / admin right.
 - **First SSH creates a room automatically.** When an unknown key runs
   `ssh tunn.sh`, `tunn.sh` creates a room (e.g. `otter-42`), adds that key as
   an `admin`, and opens the Wish TUI immediately — no separate `new` command.
 - **Adding members:** an `admin` authorizes a machine's SSH public key inside
-  the Wish TUI, giving it a **name** (e.g. `macbook`, `gpu-1`) and one or more
-  roles (`agent`, `box`, `admin`). No invite codes or join tokens in v1.
+  the Wish TUI, giving it a **name** (e.g. `macbook`, `gpu-1`) and either a
+  machine role (`agent` / `box`, Machines tab) and/or admin access (Access tab). No invite codes or join tokens in v1.
 - **End-to-end authentication:** `tunn.sh` gates the outer `ProxyJump`
   (`direct-tcpip`) by room membership and role, and syncs the room's authorized
   caller public keys to each node so the node's embedded SSH server verifies
@@ -321,8 +323,8 @@ connects with `ssh -J tunn.sh agent`, the agent's embedded SSH server runs a
 *create-or-attach* command in a PTY (`creack/pty`):
 
 ```sh
-herdr --session main                 # starts if absent, attaches if present
-tmux -L tunn new-session -A -s main  # -A = attach if the session exists
+herdr --session default                 # starts if absent, attaches if present
+tmux -L tunn new-session -A -s default  # -A = attach if the session exists
 ```
 
 - The **first SSH attach** (`ssh -J tunn.sh agent`) creates the mux session.
@@ -330,11 +332,12 @@ tmux -L tunn new-session -A -s main  # -A = attach if the session exists
 - Reconnect / multiple terminals → attach to the **same** session. herdr/tmux
   handle multiple attached terminals and window resize natively.
 
-Details: use a **dedicated mux socket/session** (`-L tunn`, `--session main`) so
-we never attach into a user's own tmux; the `agent` node binary **only permits
-the one default attach command** on its embedded SSH server (enforced on the
-agent machine itself, so even a compromised `tunn.sh` cannot run arbitrary code
-on it).
+Details: the session is named `default` for both muxes, so the agent lands in
+the mux's default session rather than a `main` one. tmux additionally uses a
+**dedicated socket** (`-L tunn`) so we never attach into a user's own tmux
+server. The `agent` node binary **only permits the one default attach command**
+on its embedded SSH server (enforced on the agent machine itself, so even a
+compromised `tunn.sh` cannot run arbitrary code on it).
 
 ---
 
@@ -364,9 +367,9 @@ them.
 
 ### P1 — Server core + rooms + Wish TUI
 - [x] `cmd/tunn.sh`: a Wish/charm SSH server (`internal/server`).
-- [x] Public-key auth → `{room, roles}` resolver; unknown key auto-creates a room on `ssh tunn.sh` (with a PTY).
-- [x] Room registry and public-key allowlist (`key → {room, roles}`), persisted as JSON (`internal/store`).
-- [x] Wish TUI for admins: `[1] Agent` (show/copy `ssh -J tunn.sh agent`) and `[2] Boxes` (status, authorize/revoke keys, close room) (`internal/tui`).
+- [x] Public-key auth → `{room, role, admin}` resolver; unknown key auto-creates a room on `ssh tunn.sh` (with a PTY).
+- [x] Room registry and public-key allowlist (`key → {room, role, admin}`), persisted as JSON (`internal/store`).
+- [x] Wish TUI for admins: `[1] machines` (agent + boxes: status, copy `ssh -J` command, authorize/edit/revoke) and `[2] access` (admin keys), plus close room (`internal/tui`).
 
 ### P2 — Outbound stream mux + `ProxyJump` blind relay
 - [x] `SubsystemHandlers["tunn.sh"]`: `yamux` stream mux + JSON control stream for `hello` / `welcome` / `keys` / `error` (`internal/proto`, `internal/mesh`).
@@ -379,7 +382,7 @@ them.
 - [x] Plain-text `ssh tunn.sh info` (online boxes & labels; agent + boxes for admins).
 
 ### P4 — Agent TTY attach
-- [x] `tunn` client on the agent: embedded SSH server restricted to the default terminal mux (`herdr --session main` → `tmux -L tunn new-session -A -s main` → login shell); `exec`/`sftp` refused.
+- [x] `tunn` client on the agent: embedded SSH server restricted to the default terminal mux (`herdr --session default` → `tmux -L tunn new-session -A -s default` → login shell); `exec`/`sftp` refused.
 - [x] Multiple simultaneous terminals via the mux, E2EE via `ssh -J tunn.sh agent`.
 
 ### Implementation notes (v1)
@@ -403,11 +406,13 @@ them.
 - **Inner auth:** tunn.sh pushes caller keys per node role (box ← admin +
   agent keys; agent ← admin keys) on `welcome` and on every membership
   change; the node's embedded SSH server enforces them itself.
-- **Multi-role keys in the TUI:** authorizing a key that is already in the
-  room merges the new role into it (e.g. your admin key + `agent` →
-  `admin+agent`, so your laptop can be the agent); roles are checkboxes
-  (`[x] admin [ ] agent [x] box`: ←/→ + space, or `a`/`g`/`b`), and `e`
-  edits a key's name and roles. Changing the role a connected node serves asks it to reconnect.
+- **Machine role vs admin in the TUI:** `[1] machines` edits only a key's
+  role (radio `( ) agent (•) box`: ←/→ / space, or `g`/`b`), `[2] access`
+  only its admin flag. Authorizing a key that is already in the room grants
+  that tab's side to it (your admin key added in Machines as `agent` → your
+  laptop is the agent); revoking in one tab keeps the other side, and the key
+  is deleted only when neither is left. Changing the role or name of a
+  connected node asks it to reconnect.
 - **Revocation / replacement:** revoking a key or closing the room sends the
   node a control `error` and drops its tunnel; a second tunnel with the same
   key replaces the first. These refusals are fatal for the node (exit code
@@ -420,11 +425,13 @@ them.
 
 - **Durable state = one JSON file per room** in the data dir passed with the
   required `--rooms` flag (no default): `<rooms>/room-<id>.json` holds the
-  room id, created time and members (`name`, normalized public key, roles,
+  room id, created time and members (`name`, normalized public key, role, admin,
   added time). The server's SSH host key is a separate required flag
   (`--key`); tunn.sh reads no implicit paths (nothing under `~`).
 - All rooms are loaded into memory at startup (with an index `key → room`;
-  a key found in two room files is a startup error). Each mutation rewrites
+  a key found in two room files is a startup error; a member with no valid
+  role/admin, e.g. the old `"roles": [...]` format, is skipped with a logged
+  warning, as is noted for a room left without an admin). Each mutation rewrites
   only the affected room's file atomically (temp file + `rename`, mode 0600)
   under a mutex, rolling back the in-memory change if the write fails;
   closing a room deletes its file.
@@ -495,7 +502,7 @@ readers know they were considered and how the design accommodates them:
 | D2 | **Stock `ssh` + POSIX `sh`** only (static Go node binary) | Zero language runtime dependency; works in minimal containers; single Go codebase for server and node. |
 | D3 | No `ssh -R` ports; use a **subsystem stream mux + `ProxyJump`** | No port collisions; real per-connection isolation; zero custom `spawn`/`fs` RPC protocol. |
 | D4 | **E2EE by default in v1** (`ssh -J tunn.sh agent` / `box+<name>`) | `tunn.sh` is a blind byte relay; inner SSH terminates inside the node binary's embedded Go SSH server. |
-| D5 | One key → at most one room, **set of roles** | Identity is decoupled from roles (e.g. a node's public key can also be authorized as `admin`); the SSH request disambiguates the action. |
+| D5 | One key → at most one room, **one node role + independent admin flag** | Node role (agent/box) and admin rights are unrelated; a node's key can also be an `admin`. The SSH request disambiguates the action. |
 | D6 | **Two mesh node roles (`agent` / `box`) + room `admin` keys** | Management power lives with people (`admin` keys), not with the agent machine. Humans aren't a mesh node — attaching to the agent is just `ssh -J tunn.sh agent`. |
 | D7 | Boxes are **invisible to each other**; `agent` sees boxes | Limits blast radius of a compromised box. |
 | D8 | Box tooling is **plain `ssh`/`scp`/`rsync`/`sftp` with `-J`** | Works for humans and any coding agent (pi / Claude Code / Codex / opencode) with no bespoke CLI or per-agent code. |

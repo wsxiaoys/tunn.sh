@@ -18,7 +18,7 @@ import (
 // their labels. Box-only keys are denied (a box can't see the room).
 func (s *Server) cmdInfo(sess ssh.Session) int {
 	room, mem, ok := s.Mesh.Store.Lookup(sessionKey(sess))
-	if !ok || (!mem.Has(proto.RoleAdmin) && !mem.Has(proto.RoleAgent)) {
+	if !ok || (!mem.Admin && mem.Role != proto.RoleAgent) {
 		fmt.Fprintln(sess.Stderr(), "tunn.sh: permission denied (info needs an agent or admin key)")
 		return 1
 	}
@@ -32,9 +32,9 @@ func (s *Server) writeInfo(w io.Writer, room store.Room, me store.Member, online
 		on[n.Name] = n
 	}
 	jump := s.Public.Jump()
-	fmt.Fprintf(w, "room %s · you are %s [%s]\n", room.ID, me.Name, strings.Join(me.Roles, "+"))
+	fmt.Fprintf(w, "room %s · you are %s (%s)\n", room.ID, me.Name, me.Label())
 
-	if me.Has(proto.RoleAdmin) {
+	if me.Admin {
 		fmt.Fprintln(w, "\nagent:")
 		tw := tabwriter.NewWriter(w, 0, 0, 2, ' ', 0)
 		n := 0

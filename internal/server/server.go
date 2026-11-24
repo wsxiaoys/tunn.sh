@@ -10,7 +10,6 @@ import (
 	"log"
 	"os"
 	"runtime"
-	"strings"
 	"text/tabwriter"
 
 	tea "charm.land/bubbletea/v2"
@@ -150,13 +149,13 @@ func (s *Server) shell(sess ssh.Session) {
 		log.Printf("room %s created by %s", room.ID, fingerprint(sess.PublicKey()))
 		mem, _ = room.Member("admin")
 	}
-	if !mem.Has(proto.RoleAdmin) {
+	if !mem.Admin {
 		nl := "\n"
 		if isPty {
 			nl = "\r\n"
 		}
 		fmt.Fprintf(sess.Stderr(), "tunn.sh: this key is a node (%s), not an admin. Try: %s connect | sh%s",
-			strings.Join(mem.Roles, ", "), s.Public.SSH(), nl)
+			mem.Role, s.Public.SSH(), nl)
 		_ = sess.Exit(1)
 		return
 	}

@@ -91,10 +91,10 @@ func freePort(t *testing.T) int {
 }
 
 // newMesh starts a server with one room: admin, agent "mac", box "gpu".
-func newMesh(t *testing.T) *mesh { return newMeshWith(t, []string{"admin"}) }
+func newMesh(t *testing.T) *mesh { return newMeshWith(t, "") }
 
-// newMeshWith is newMesh with custom roles for the admin key.
-func newMeshWith(t *testing.T, adminRoles []string) *mesh {
+// newMeshWith is newMesh where the admin key also has a node role.
+func newMeshWith(t *testing.T, adminNodeRole string) *mesh {
 	t.Helper()
 	m := &mesh{t: t, dir: t.TempDir(), port: freePort(t),
 		cfg: map[string]string{}, pub: map[string]string{}, logs: map[string]*syncBuf{}}
@@ -121,17 +121,18 @@ Host *
 	}
 
 	type member struct {
-		Name  string   `json:"name"`
-		Key   string   `json:"key"`
-		Roles []string `json:"roles"`
+		Name  string `json:"name"`
+		Key   string `json:"key"`
+		Role  string `json:"role,omitempty"`
+		Admin bool   `json:"admin,omitempty"`
 	}
 	strip := func(k string) string { f := strings.Fields(k); return f[0] + " " + f[1] }
 	room := map[string]any{
 		"id": "test-room-01",
 		"members": []member{
-			{"admin", strip(m.pub["admin"]), adminRoles},
-			{"mac", strip(m.pub["agent"]), []string{"agent"}},
-			{"gpu", strip(m.pub["box"]), []string{"box"}},
+			{"admin", strip(m.pub["admin"]), adminNodeRole, true},
+			{"mac", strip(m.pub["agent"]), "agent", false},
+			{"gpu", strip(m.pub["box"]), "box", false},
 		},
 	}
 	b, _ := json.Marshal(room)
@@ -440,7 +441,7 @@ func TestAgentTmux(t *testing.T) {
 	if _, err := os.Stat(marker); err != nil {
 		t.Fatalf("first attach did not run in the session: %+v", r)
 	}
-	has := exec.Command(tmux, "-L", "tunn", "has-session", "-t", "main")
+	has := exec.Command(tmux, "-L", "tunn", "has-session", "-t", "default")
 	has.Env = append(os.Environ(), "TMUX_TMPDIR="+tmpdir)
 	if err := has.Run(); err != nil {
 		t.Fatalf("tmux session did not survive the disconnect: %v", err)
@@ -451,10 +452,10 @@ func TestAgentTmux(t *testing.T) {
 	}
 }
 
-// One key, two roles: the admin's own laptop is also the agent. It connects
+// One key, node role + admin: the admin's own laptop is also the agent. It connects
 // as the agent and the same key then attaches to it.
 func TestAdminKeyIsAgent(t *testing.T) {
-	m := newMeshWith(t, []string{"admin", "agent"})
+	m := newMeshWith(t, "agent")
 	m.connect("admin", "TUNN_MUX=shell")
 	if !strings.Contains(m.logs["admin"].String(), "as agent  admin") {
 		t.Fatalf("connect log:\n%s", m.logs["admin"])

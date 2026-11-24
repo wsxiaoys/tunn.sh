@@ -7,6 +7,7 @@ import (
 	"errors"
 	"fmt"
 	"io"
+	"slices"
 	"sort"
 	"strings"
 	"sync"
@@ -89,24 +90,21 @@ func New(st *store.Store) *Mesh {
 // Generation is incremented on every membership or presence change.
 func (m *Mesh) Generation() uint64 { return m.gen.Load() }
 
-// NodeRole returns the role a member's tunnel serves: agent wins over box.
-func NodeRole(mem store.Member) (string, bool) {
-	switch {
-	case mem.Has(proto.RoleAgent):
-		return proto.RoleAgent, true
-	case mem.Has(proto.RoleBox):
-		return proto.RoleBox, true
-	}
-	return "", false
-}
+// NodeRole returns the role a member's tunnel serves, if any.
+func NodeRole(mem store.Member) (string, bool) { return mem.Role, mem.Role != "" }
 
 // CallerKeys returns the keys allowed to open an inner SSH session on a node
 // serving role: admins reach everything, agents reach boxes.
 func CallerKeys(r store.Room, role string) []string {
+	keys := r.AdminKeys()
 	if role == proto.RoleBox {
-		return r.KeysWith(proto.RoleAdmin, proto.RoleAgent)
+		for _, k := range r.RoleKeys(proto.RoleAgent) {
+			if !slices.Contains(keys, k) {
+				keys = append(keys, k)
+			}
+		}
 	}
-	return r.KeysWith(proto.RoleAdmin)
+	return keys
 }
 
 // Serve runs a node tunnel on conn (the node's `tunn.sh` subsystem channel)
@@ -248,11 +246,11 @@ func (m *Mesh) Resolve(callerKey, host string) (*Node, error) {
 	}
 	switch role {
 	case proto.RoleAgent:
-		if !mem.Has(proto.RoleAdmin) {
+		if !mem.Admin {
 			return nil, ErrDenied
 		}
 	case proto.RoleBox:
-		if !mem.Has(proto.RoleAdmin) && !mem.Has(proto.RoleAgent) {
+		if !mem.Admin && mem.Role != proto.RoleAgent {
 			return nil, ErrDenied
 		}
 	}
@@ -318,8 +316,8 @@ func (m *Mesh) Relay(n *Node, caller io.ReadWriteCloser, closeWrite func() error
 
 // AddMember authorizes a key and pushes the new caller-key set to the room's
 // nodes.
-func (m *Mesh) AddMember(roomID, key, name string, roles []string) (store.Member, error) {
-	mem, err := m.Store.AddMember(roomID, key, name, roles)
+func (m *Mesh) AddMember(roomID, key, name, role string, admin bool) (store.Member, error) {
+	mem, err := m.Store.AddMember(roomID, key, name, role, admin)
 	if err != nil {
 		return mem, err
 	}
@@ -328,11 +326,11 @@ func (m *Mesh) AddMember(roomID, key, name string, roles []string) (store.Member
 	return mem, nil
 }
 
-// UpdateMember renames a key and/or replaces its roles, then pushes the new
+// UpdateMember renames a key and sets its node role / admin flag, then pushes the new
 // caller-key set. If the key's online tunnel no longer matches (renamed, or
 // it now serves a different role), the node is asked to reconnect.
-func (m *Mesh) UpdateMember(roomID, name, newName string, roles []string) (store.Member, error) {
-	mem, err := m.Store.UpdateMember(roomID, name, newName, roles)
+func (m *Mesh) UpdateMember(roomID, name, newName, role string, admin bool) (store.Member, error) {
+	mem, err := m.Store.UpdateMember(roomID, name, newName, role, admin)
 	if err != nil {
 		return mem, err
 	}

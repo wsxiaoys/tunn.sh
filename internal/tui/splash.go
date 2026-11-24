@@ -13,19 +13,18 @@ import (
 // Splash timeline, in animation frames (animInterval each):
 //
 //	[0, revealEnd)        logo sweeps in left→right with a light shimmer
-//	[revealEnd, holdEnd)  hold; "press any key" blinks; then auto-continue
+//	[revealEnd, holdEnd)  short hold, then auto-continue
 //	transition:           logo fades into the background (fadeFrames), then
 //	                      the dashboard opens from the middle row outward
 //	                      (openFrames)
 //
-// Any key during the splash starts the transition; any key during the
-// transition jumps to the dashboard.
+// No input is needed; a key press just skips ahead.
 const (
 	animInterval     = 40 * time.Millisecond // 25 fps
-	revealEnd        = 25
-	holdEnd          = 65
-	fadeFrames       = 10 // 0.4 s
-	openFrames       = 12 // 0.5 s
+	revealEnd        = 20                    // 0.8 s
+	holdEnd          = 35                    // +0.6 s hold
+	fadeFrames       = 10                    // 0.4 s
+	openFrames       = 12                    // 0.5 s
 	transitionFrames = fadeFrames + openFrames
 )
 
@@ -116,24 +115,13 @@ var logoRows = func() [][]rune {
 
 var logoW = len(logoRows[0])
 
-// splashView renders the centered logo and hint for animation frame f, with
+// splashView renders the centered logo for animation frame f, with
 // the logo blended toward the terminal background by fade ∈ [0,1].
 func (m Model) splashView(f int, fade float64) string {
-	t := m.theme
-
-	var logo string
 	if m.w > 0 && m.w < logoW+4 {
-		logo = m.smallLogo(f, fade) // narrow terminal: plain-text wordmark
-	} else {
-		logo = m.bigLogo(f, fade)
+		return m.smallLogo(f, fade) // narrow terminal: plain-text wordmark
 	}
-
-	hint := " "
-	if fade == 0 && f >= revealEnd && (f/12)%2 == 0 {
-		hint = t.Subtle.Render("press any key")
-	}
-
-	return lipgloss.JoinVertical(lipgloss.Center, logo, "", "", hint)
+	return m.bigLogo(f, fade)
 }
 
 // bigLogo draws the figlet logo revealed up to column (f/revealEnd)·width,

@@ -73,6 +73,9 @@ func main() {
 	if err != nil {
 		log.Fatalf("startup: %v", err)
 	}
+	for _, w := range srv.Mesh.Store.Warnings {
+		log.Printf("warning: %s", w)
+	}
 	log.Printf("tunn.sh listening on %s (public %s)", *addr, *public)
 	log.Printf("  rooms: %s   key: %s   client: %s", *rooms, *hostKey, *client)
 	log.Printf("  admin: %s", srv.Public.SSH())

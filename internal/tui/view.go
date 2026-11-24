@@ -60,17 +60,17 @@ func (m Model) mainView() string {
 		body = m.closedView(W)
 	case m.mode == modeHelp:
 		body = m.helpView(W)
-	case m.mode == modeAdd:
+	case m.mode == modeForm:
 		body = m.formView(W)
 	case m.mode == modeConfirmRevoke || m.mode == modeConfirmClose:
 		body = m.confirmView(W)
-	case m.tab == tabBoxes:
-		body = m.boxesView(W)
+	case m.tab == tabAccess:
+		body = m.accessView(W)
 	default:
-		body = m.agentView(W)
+		body = m.machinesView(W)
 	}
 	if m.h == 0 || m.h >= headerH+bodyH+footerH+2 {
-		body = lipgloss.Place(W, bodyH, lipgloss.Left, lipgloss.Center, body)
+		body = lipgloss.Place(W, bodyH, lipgloss.Left, lipgloss.Top, body)
 	}
 	body = lipgloss.NewStyle().MaxWidth(W).Render(body)
 
@@ -170,73 +170,27 @@ func (m Model) boxRow(cells []string, widths []int) string {
 	return top.String() + "\n" + mid.String() + "\n" + bot.String()
 }
 
-// ── agent tab ──────────────────────────────────────────────────────────────
+// ── machines / access tabs ───────────────────────────────────────────────────
 
-func (m Model) agentView(W int) string {
+// table renders a selectable list with fixed-width columns (the last one
+// takes the remaining width) and the selected row's detail below it.
+func (m Model) table(W int, heads []string, widths []int, cells func(store.Member) ([]string, bool),
+	rows []store.Member, detail func(store.Member) string) string {
 	t := m.theme
-	cmd := func(s string) string { return t.Accent.UnsetBold().Render(s) }
-	agents := m.agents()
-	if len(agents) == 0 {
-		return strings.Join([]string{
-			t.Bold.Render("No agent yet."),
-			"",
-			t.Muted.Render("1. Authorize your agent machine's public key:"),
-			"   " + t.Key.Render("[2] Boxes") + t.Muted.Render(" → ") + t.Key.Render("a") + t.Muted.Render(" (role: agent)"),
-			t.Muted.Render("2. On that machine run:"),
-			"   " + cmd(m.connectCmd()),
-		}, "\n")
-	}
-
-	var lines []string
-	for i, a := range agents {
-		if i > 0 {
-			lines = append(lines, "")
+	last := max(W-2-sum(widths), 4)
+	line := func(mark string, cols []string, st lipgloss.Style) string {
+		var b strings.Builder
+		b.WriteString(mark)
+		for i, c := range cols {
+			if i < len(widths) {
+				b.WriteString(padRight(st.Render(truncate(c, widths[i]-1)), widths[i]))
+			} else {
+				b.WriteString(st.Render(truncate(c, last)))
+			}
 		}
-		n, on := m.online[a.Name]
-		if !on {
-			lines = append(lines,
-				t.Muted.Render("○ ")+t.Bold.Render(a.Name)+t.Muted.Render("   offline"),
-				"",
-				t.Muted.Render(padRight("Start it:", 18))+cmd(m.connectCmd()),
-				t.Muted.Render(padRight("", 18)+"(on the agent machine)"),
-			)
-			continue
-		}
-		status := []string{"online"}
-		if n.Mux != "" {
-			status = append(status, n.Mux)
-		}
-		status = append(status, "up "+formatDuration(m.now.Sub(n.Since)))
-		if n.Streams > 0 {
-			status = append(status, fmt.Sprintf("%d attached", n.Streams))
-		}
-		lines = append(lines,
-			t.Good.Render("● ")+t.Bold.Render(a.Name)+t.Muted.Render("   "+strings.Join(status, " · ")),
-			"",
-			t.Muted.Render(padRight("Connect (E2EE):", 18))+cmd(m.jumpCmd(a)),
-		)
+		return b.String()
 	}
-	return strings.Join(lines, "\n")
-}
-
-// ── boxes tab ──────────────────────────────────────────────────────────────
-
-func (m Model) boxesView(W int) string {
-	t := m.theme
-	rows := m.rows()
-	if len(rows) == 0 {
-		return t.Muted.Render("No keys yet. Press ") + t.Key.Render("a") + t.Muted.Render(" to authorize a machine's public key.")
-	}
-
-	const nameW, roleW, statW = 14, 12, 14
-	labW := max(W-2-nameW-roleW-statW, 4)
-	line := func(mark, name, role, stat, labels string, st lipgloss.Style) string {
-		return mark + st.Render(padRight(truncate(name, nameW-1), nameW)) +
-			st.Render(padRight(role, roleW)) +
-			padRight(stat, statW) +
-			st.Render(truncate(labels, labW))
-	}
-	out := []string{line("  ", "NAME", "ROLE", t.TableHd.Render("STATUS"), "LABELS", t.TableHd)}
+	out := []string{line("  ", heads, t.TableHd)}
 
 	listH := bodyH - 5 // header + detail block
 	start := 0
@@ -244,52 +198,81 @@ func (m Model) boxesView(W int) string {
 		start = m.cursor - listH + 1
 	}
 	for i := start; i < len(rows) && i < start+listH; i++ {
-		mem := rows[i]
-		n, on := m.online[mem.Name]
-		_, isNode := mesh.NodeRole(mem)
-		stat, labels := t.Muted.Render("offline"), ""
-		switch {
-		case on:
-			stat = t.Good.Render("● ") + t.Text.Render("up "+formatDuration(m.now.Sub(n.Since)))
-			labels = strings.Join(n.Labels, ", ")
-		case !isNode:
-			stat = t.Subtle.Render("—")
-		}
-		name := mem.Name
-		if mem.Name == m.self {
-			name += " (you)"
-		}
-		mark, st := "  ", t.Text
-		if !on {
-			st = t.Muted
+		cols, live := cells(rows[i])
+		mark, st := "  ", t.Muted
+		if live {
+			st = t.Text
 		}
 		if i == m.cursor {
 			mark, st = t.Accent.Render("▸ "), st.Bold(true)
 		}
-		out = append(out, line(mark, name, strings.Join(mem.Roles, "+"), stat, labels, st))
+		out = append(out, line(mark, cols, st))
 	}
 	if more := len(rows) - (start + listH); more > 0 {
 		out = append(out, t.Muted.Render(fmt.Sprintf("  … %d more", more)))
 	}
-
-	// Detail of the selected key.
-	sel := rows[min(m.cursor, len(rows)-1)]
-	out = append(out, "", m.detail(sel, W))
+	out = append(out, "", detail(rows[min(m.cursor, len(rows)-1)]))
 	return strings.Join(out, "\n")
 }
 
-func (m Model) detail(mem store.Member, W int) string {
+func sum(xs []int) int {
+	n := 0
+	for _, x := range xs {
+		n += x
+	}
+	return n
+}
+
+func (m Model) you(mem store.Member) string {
+	if mem.Key == m.selfKey {
+		return mem.Name + " (you)"
+	}
+	return mem.Name
+}
+
+func (m Model) machinesView(W int) string {
+	t := m.theme
+	cmd := func(s string) string { return t.Accent.UnsetBold().Render(s) }
+	rows := m.nodes()
+	if len(rows) == 0 {
+		return strings.Join([]string{
+			t.Bold.Render("No machines yet."),
+			"",
+			t.Muted.Render("1. Press ") + t.Key.Render("a") + t.Muted.Render(" and paste the machine's public key"),
+			t.Muted.Render("   (agent: the machine you work from — your own key works too; box: compute)"),
+			t.Muted.Render("2. On that machine run:"),
+			"   " + cmd(m.connectCmd()),
+		}, "\n")
+	}
+	cells := func(mem store.Member) ([]string, bool) {
+		n, on := m.online[mem.Name]
+		if !on {
+			return []string{m.you(mem), mem.Role, "○ offline", ""}, false
+		}
+		info := n.Labels
+		if n.Mux != "" {
+			info = append([]string{n.Mux}, info...)
+		}
+		if n.Streams > 0 {
+			info = append(info, fmt.Sprintf("%d attached", n.Streams))
+		}
+		return []string{m.you(mem), mem.Role, "● up " + formatDuration(m.now.Sub(n.Since)),
+			strings.Join(info, ", ")}, true
+	}
+	return m.table(W, []string{"NAME", "ROLE", "STATUS", "INFO"}, []int{18, 8, 14},
+		cells, rows, func(mem store.Member) string { return m.machineDetail(mem, W) })
+}
+
+func (m Model) machineDetail(mem store.Member, W int) string {
 	t := m.theme
 	cmd := t.Accent.UnsetBold()
 	row := func(label, val string) string { return t.Muted.Render(padRight(label, 10)) + val }
 	n, on := m.online[mem.Name]
 	var lines []string
-	if jc := m.jumpCmd(mem); jc != "" {
-		if on {
-			lines = append(lines, row("connect", cmd.Render(jc)))
-		} else {
-			lines = append(lines, row("start", cmd.Render(m.connectCmd())+t.Muted.Render("  (on "+mem.Name+")")))
-		}
+	if on {
+		lines = append(lines, row("connect", cmd.Render(m.jumpCmd(mem))+t.Muted.Render("  (E2EE)")))
+	} else {
+		lines = append(lines, row("start", cmd.Render(m.connectCmd())+t.Muted.Render("  (on "+mem.Name+")")))
 	}
 	lines = append(lines, row("key", t.Text.Render(truncate(mem.Fingerprint(), W-10))))
 	if on && (n.BytesIn+n.BytesOut) > 0 {
@@ -299,7 +282,18 @@ func (m Model) detail(mem store.Member, W int) string {
 	return strings.Join(lines, "\n")
 }
 
-// ── add form ───────────────────────────────────────────────────────────────
+func (m Model) accessView(W int) string {
+	t := m.theme
+	cells := func(mem store.Member) ([]string, bool) {
+		return []string{m.you(mem), mem.Added.Local().Format("2006-01-02"), mem.Fingerprint()}, true
+	}
+	return m.table(W, []string{"NAME", "ADDED", "KEY"}, []int{18, 12},
+		cells, m.admins(), func(store.Member) string {
+			return t.Muted.Render("These keys open this TUI and can ssh -J into every machine.")
+		})
+}
+
+// ── add / edit form ────────────────────────────────────────────────────────
 
 func (m Model) formView(W int) string {
 	t := m.theme
@@ -313,24 +307,13 @@ func (m Model) formView(W int) string {
 	for i := range m.inputs {
 		m.inputs[i].SetWidth(inW)
 	}
-	var boxes []string
-	for i, r := range roleOrder {
-		mark := "[ ]"
-		if m.roleSet[i] {
-			mark = "[x]"
-		}
-		st := t.Muted
-		if m.roleSet[i] {
-			st = t.Text
-		}
-		if m.focus == fieldRole && i == m.roleCur {
-			st = t.Accent
-		}
-		boxes = append(boxes, st.Render(mark+" "+r))
-	}
-	role := strings.Join(boxes, "   ")
+	nodeTab := m.formTab == tabMachines
 
-	title, keyRow := "Authorize a public key", label(fieldKey, "Public key")+m.inputs[fieldKey].View()
+	title := "Grant admin access to a key"
+	if nodeTab {
+		title = "Authorize a machine (agent / box)"
+	}
+	keyRow := label(fieldKey, "Public key") + m.inputs[fieldKey].View()
 	if m.editing != "" {
 		title = "Edit " + m.editing
 		fp := ""
@@ -339,24 +322,33 @@ func (m Model) formView(W int) string {
 		}
 		keyRow = label(fieldKey, "Key") + t.Muted.Render(truncate(fp, inW))
 	}
-	lines := []string{
-		t.Bold.Render(title),
-		"",
-		keyRow,
-		label(fieldName, "Name") + m.inputs[fieldName].View(),
-		label(fieldRole, "Roles") + role,
-		"",
-	}
-	if m.formErr != "" {
-		lines = append(lines, t.Bad.Render("✗ "+m.formErr))
-	} else {
-		lines = append(lines, t.Muted.Render("admin: this TUI · agent: muxed terminal, reaches boxes · box: exec/sftp"))
-		if m.editing == "" {
-			lines = append(lines, t.Muted.Render("A key already in this room gets the extra role (e.g. admin+agent)."))
+	lines := []string{t.Bold.Render(title), "", keyRow, label(fieldName, "Name") + m.inputs[fieldName].View()}
+	if nodeTab {
+		var opts []string
+		for i, r := range nodeRoles {
+			dot, st := "( )", t.Muted
+			if i == m.role {
+				dot, st = "(•)", t.Text
+				if m.focus == fieldRole {
+					st = t.Accent
+				}
+			}
+			opts = append(opts, st.Render(dot+" "+r))
 		}
+		lines = append(lines, label(fieldRole, "Role")+strings.Join(opts, "   "))
 	}
-	lines = append(lines, "",
-		t.Muted.Render("Then on that machine: ")+t.Accent.UnsetBold().Render(m.connectCmd()))
+	lines = append(lines, "")
+	switch {
+	case m.formErr != "":
+		lines = append(lines, t.Bad.Render("✗ "+m.formErr))
+	case nodeTab:
+		lines = append(lines,
+			t.Muted.Render("agent: muxed terminal, reaches boxes · box: exec / scp / sftp"),
+			"",
+			t.Muted.Render("Then on that machine: ")+t.Accent.UnsetBold().Render(m.connectCmd()))
+	default:
+		lines = append(lines, t.Muted.Render("These keys open this TUI and can ssh -J into every machine."))
+	}
 	return strings.Join(lines, "\n")
 }
 
@@ -375,17 +367,22 @@ func (m Model) confirmView(W int) string {
 			yn,
 		}, "\n")
 	}
-	rows := m.rows()
-	if len(rows) == 0 {
+	mem, ok := m.selected()
+	if !ok {
 		return ""
 	}
-	mem := rows[min(m.cursor, len(rows)-1)]
-	what := "Its tunnel and access close immediately."
-	if mem.Name == m.self {
-		what = "This is your own key: you will lose access to this room."
+	title, what := "Revoke "+mem.Name+"?", "Its tunnel and access close immediately."
+	switch {
+	case m.tab == tabMachines && mem.Admin:
+		title, what = "Remove machine "+mem.Name+"?", "The key keeps admin access; only its tunnel closes."
+	case m.tab == tabAccess && mem.IsNode():
+		title, what = "Remove admin access from "+mem.Name+"?", "The key stays "+mem.Role+" "+mem.Name+"."
+	}
+	if mem.Key == m.selfKey && m.tab == tabAccess {
+		what = "This is your own key: you will lose access to this TUI."
 	}
 	return strings.Join([]string{
-		t.Bad.Render("Revoke " + mem.Name + " (" + strings.Join(mem.Roles, "+") + ")?"),
+		t.Bad.Render(title),
 		"",
 		t.Muted.Render(what),
 		"",
@@ -409,6 +406,7 @@ func (m Model) helpView(W int) string {
 		row("copy files", cmd("scp -J "+j+" file box+<name>:~/")),
 		row("connect a machine", cmd(m.connectCmd())),
 		row("room info", cmd(m.sshCmd+" info")),
+		row("close room", t.Key.Render("x")+t.Muted.Render("  revokes every key")),
 		"",
 		t.Muted.Render("Node traffic is end-to-end encrypted: tunn.sh relays"),
 		t.Muted.Render("ciphertext and never sees your terminal or files."),
@@ -427,20 +425,21 @@ func (m Model) footer(W int) string {
 	switch m.mode {
 	case modeHelp:
 		hints = []key.Binding{key.NewBinding(key.WithKeys("esc"), key.WithHelp("any key", "back")), k.Quit}
-	case modeAdd:
-		hints = []key.Binding{
-			key.NewBinding(key.WithKeys("tab"), key.WithHelp("tab", "next")),
-			key.NewBinding(key.WithKeys("space"), key.WithHelp("space", "toggle role")),
-			key.NewBinding(key.WithKeys("enter"), key.WithHelp("enter", "save")),
-			k.Back,
+	case modeForm:
+		hints = []key.Binding{key.NewBinding(key.WithKeys("tab"), key.WithHelp("tab", "next"))}
+		if m.focus == fieldRole {
+			hints = append(hints, key.NewBinding(key.WithKeys("space"), key.WithHelp("←/→", "agent/box")))
 		}
+		hints = append(hints, key.NewBinding(key.WithKeys("enter"), key.WithHelp("enter", "save")), k.Back)
 	case modeClosed, modeConfirmClose, modeConfirmRevoke:
 		hints = nil
 	default:
-		if m.tab == tabBoxes {
-			hints = []key.Binding{k.Copy, k.Add, k.Edit, k.Revoke, k.Tab, k.Help, k.Quit}
-		} else {
-			hints = []key.Binding{k.Copy, k.Tab, k.Close, k.Help, k.Quit}
+		hints = []key.Binding{k.Add, k.Edit, k.Revoke, k.Help, k.Quit}
+		if m.tab == tabMachines {
+			hints = append([]key.Binding{k.Copy}, hints...)
+		}
+		if len(m.rows()) == 0 {
+			hints = []key.Binding{k.Copy, k.Add, k.Tab, k.Help, k.Quit}
 		}
 	}
 	h := m.help

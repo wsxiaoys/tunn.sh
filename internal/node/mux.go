@@ -28,14 +28,19 @@ func detectMux(override string) muxSpec {
 	return muxSpec{Name: "shell"}
 }
 
-// command is the only thing the agent's embedded SSH server will run. It
-// uses a dedicated session/socket so we never attach to the user's own mux.
+// sessionName is the create-or-attach session the agent uses. herdr's default
+// session is literally named "default"; tmux has no default session name
+// (an unnamed session becomes "0"), so we name ours "default" for parity on a
+// dedicated socket, never touching the user's own tmux server.
+const sessionName = "default"
+
+// command is the only thing the agent's embedded SSH server will run.
 func (m muxSpec) command() *exec.Cmd {
 	switch m.Name {
 	case "herdr":
-		return exec.Command(m.Path, "--session", "main")
+		return exec.Command(m.Path, "--session", sessionName)
 	case "tmux":
-		return exec.Command(m.Path, "-L", "tunn", "new-session", "-A", "-s", "main")
+		return exec.Command(m.Path, "-L", "tunn", "new-session", "-A", "-s", sessionName)
 	}
 	return loginShell()
 }

@@ -1,7 +1,10 @@
 // Package store persists rooms and their authorized public keys.
 //
-// Invariant: one public key belongs to at most one room, holding a set of
-// roles ({admin, agent, box}). Member names are unique within a room.
+// Invariants: one public key belongs to at most one room. Within a room a key
+// has a node role (agent, box, or none) and, independently, may be an admin.
+// Node roles and admin rights are unrelated concepts that happen to share a
+// key (e.g. your laptop is both the agent and an admin). Member names are
+// unique within a room.
 package store
 
 import (
@@ -31,7 +34,8 @@ var (
 	ErrKeyTaken    = errors.New("key already belongs to a room")
 	ErrNameTaken   = errors.New("name already used in this room")
 	ErrBadName     = errors.New("name must be 1-32 chars of a-z 0-9 . _ -")
-	ErrBadRoles    = errors.New("roles must be a non-empty subset of admin, agent, box")
+	ErrBadRole     = errors.New("role must be agent, box or empty")
+	ErrNoAccess    = errors.New("a key must be an admin, a node (agent/box), or both")
 	ErrLastAdmin   = errors.New("cannot remove the room's last admin key")
 	ErrRoomCreated = errors.New("key already has a room")
 )
@@ -39,13 +43,26 @@ var (
 // Member is one authorized public key in a room.
 type Member struct {
 	Name  string    `json:"name"`
-	Key   string    `json:"key"` // authorized_keys format, no comment
-	Roles []string  `json:"roles"`
+	Key   string    `json:"key"`            // authorized_keys format, no comment
+	Role  string    `json:"role,omitempty"` // node role: agent | box | "" (not a node)
+	Admin bool      `json:"admin,omitempty"`
 	Added time.Time `json:"added"`
 }
 
-// Has reports whether m holds role.
-func (m Member) Has(role string) bool { return slices.Contains(m.Roles, role) }
+// IsNode reports whether the key connects as an agent or box.
+func (m Member) IsNode() bool { return m.Role != "" }
+
+// Label describes the member's access, e.g. "box", "admin", "agent, admin".
+func (m Member) Label() string {
+	var parts []string
+	if m.Role != "" {
+		parts = append(parts, m.Role)
+	}
+	if m.Admin {
+		parts = append(parts, proto.RoleAdmin)
+	}
+	return strings.Join(parts, ", ")
+}
 
 // Fingerprint returns the SHA256 fingerprint of the member's key.
 func (m Member) Fingerprint() string {
@@ -73,15 +90,23 @@ func (r Room) Member(name string) (Member, bool) {
 	return Member{}, false
 }
 
-// KeysWith returns the keys of members holding any of roles.
-func (r Room) KeysWith(roles ...string) []string {
+// AdminKeys returns the keys of the room's admins.
+func (r Room) AdminKeys() []string {
 	var out []string
 	for _, m := range r.Members {
-		for _, role := range roles {
-			if m.Has(role) {
-				out = append(out, m.Key)
-				break
-			}
+		if m.Admin {
+			out = append(out, m.Key)
+		}
+	}
+	return out
+}
+
+// RoleKeys returns the keys of members with node role.
+func (r Room) RoleKeys(role string) []string {
+	var out []string
+	for _, m := range r.Members {
+		if m.Role == role {
+			out = append(out, m.Key)
 		}
 	}
 	return out
@@ -89,11 +114,7 @@ func (r Room) KeysWith(roles ...string) []string {
 
 func (r Room) clone() Room {
 	c := r
-	c.Members = make([]Member, len(r.Members))
-	for i, m := range r.Members {
-		m.Roles = slices.Clone(m.Roles)
-		c.Members[i] = m
-	}
+	c.Members = slices.Clone(r.Members)
 	return c
 }
 
@@ -105,6 +126,9 @@ type Store struct {
 	mu    sync.Mutex
 	rooms map[string]*Room
 	byKey map[string]string // normalized key → room id
+
+	// Warnings found while loading (skipped members, admin-less rooms).
+	Warnings []string
 }
 
 var roomIDRE = regexp.MustCompile(`^[a-z0-9][a-z0-9-]{0,63}$`)
@@ -138,7 +162,14 @@ func Open(dir string) (*Store, error) {
 		if !roomIDRE.MatchString(r.ID) || filepath.Base(path) != RoomFile(r.ID) {
 			return nil, fmt.Errorf("%s: room id %q does not match the file name", path, r.ID)
 		}
-		for j, m := range r.Members {
+		members := r.Members[:0]
+		for _, m := range r.Members {
+			if !validRole(m.Role) || (m.Role == "" && !m.Admin) {
+				s.Warnings = append(s.Warnings, fmt.Sprintf(
+					"%s: skipping member %q: no valid role/admin (old \"roles\" format?); re-authorize its key in the TUI",
+					filepath.Base(path), m.Name))
+				continue
+			}
 			k, err := NormalizeKey(m.Key)
 			if err != nil {
 				return nil, fmt.Errorf("room %s member %s: %w", r.ID, m.Name, err)
@@ -146,8 +177,14 @@ func Open(dir string) (*Store, error) {
 			if other, dup := s.byKey[k]; dup {
 				return nil, fmt.Errorf("room %s member %s: key also in room %s", r.ID, m.Name, other)
 			}
-			r.Members[j].Key = k
+			m.Key = k
 			s.byKey[k] = r.ID
+			members = append(members, m)
+		}
+		r.Members = members
+		if len(r.AdminKeys()) == 0 {
+			s.Warnings = append(s.Warnings, fmt.Sprintf(
+				"%s: room has no admin; nobody can manage it (delete the file to free its keys)", filepath.Base(path)))
 		}
 		s.rooms[r.ID] = &r
 	}
@@ -213,7 +250,7 @@ func (s *Store) CreateRoom(key string) (Room, error) {
 	}
 	now := time.Now().UTC()
 	r := &Room{ID: id, Created: now, Members: []Member{{
-		Name: "admin", Key: key, Roles: []string{proto.RoleAdmin}, Added: now,
+		Name: "admin", Key: key, Admin: true, Added: now,
 	}}}
 	s.rooms[id] = r
 	s.byKey[key] = id
@@ -230,8 +267,12 @@ var nameRE = regexp.MustCompile(`^[a-z0-9][a-z0-9._-]{0,31}$`)
 // ValidName reports whether name is a valid member name.
 func ValidName(name string) bool { return nameRE.MatchString(name) }
 
-// AddMember authorizes key in room with name and roles.
-func (s *Store) AddMember(roomID, keyLine, name string, roles []string) (Member, error) {
+func validRole(role string) bool {
+	return role == "" || role == proto.RoleAgent || role == proto.RoleBox
+}
+
+// AddMember authorizes a new key in room with a node role and/or admin.
+func (s *Store) AddMember(roomID, keyLine, name, role string, admin bool) (Member, error) {
 	key, err := NormalizeKey(keyLine)
 	if err != nil {
 		return Member{}, err
@@ -239,9 +280,11 @@ func (s *Store) AddMember(roomID, keyLine, name string, roles []string) (Member,
 	if !ValidName(name) {
 		return Member{}, ErrBadName
 	}
-	roles, err = normalizeRoles(roles)
-	if err != nil {
-		return Member{}, err
+	if !validRole(role) {
+		return Member{}, ErrBadRole
+	}
+	if role == "" && !admin {
+		return Member{}, ErrNoAccess
 	}
 
 	s.mu.Lock()
@@ -256,7 +299,7 @@ func (s *Store) AddMember(roomID, keyLine, name string, roles []string) (Member,
 	if _, taken := r.Member(name); taken {
 		return Member{}, ErrNameTaken
 	}
-	m := Member{Name: name, Key: key, Roles: roles, Added: time.Now().UTC()}
+	m := Member{Name: name, Key: key, Role: role, Admin: admin, Added: time.Now().UTC()}
 	r.Members = append(r.Members, m)
 	s.byKey[key] = roomID
 	if err := s.saveLocked(r); err != nil {
@@ -267,15 +310,18 @@ func (s *Store) AddMember(roomID, keyLine, name string, roles []string) (Member,
 	return m, nil
 }
 
-// UpdateMember renames a member and/or replaces its roles. The room must
-// keep at least one admin.
-func (s *Store) UpdateMember(roomID, name, newName string, roles []string) (Member, error) {
+// UpdateMember renames a member and sets its node role and admin flag. A
+// member with neither is removed (use RemoveMember for that explicitly);
+// the room must keep at least one admin.
+func (s *Store) UpdateMember(roomID, name, newName, role string, admin bool) (Member, error) {
 	if !ValidName(newName) {
 		return Member{}, ErrBadName
 	}
-	roles, err := normalizeRoles(roles)
-	if err != nil {
-		return Member{}, err
+	if !validRole(role) {
+		return Member{}, ErrBadRole
+	}
+	if role == "" && !admin {
+		return Member{}, ErrNoAccess
 	}
 
 	s.mu.Lock()
@@ -291,7 +337,7 @@ func (s *Store) UpdateMember(roomID, name, newName string, roles []string) (Memb
 		} else if m.Name == newName {
 			return Member{}, ErrNameTaken
 		}
-		if m.Has(proto.RoleAdmin) {
+		if m.Admin {
 			admins++
 		}
 	}
@@ -299,11 +345,11 @@ func (s *Store) UpdateMember(roomID, name, newName string, roles []string) (Memb
 		return Member{}, ErrNoMember
 	}
 	old := r.Members[idx]
-	if old.Has(proto.RoleAdmin) && !slices.Contains(roles, proto.RoleAdmin) && admins == 1 {
+	if old.Admin && !admin && admins == 1 {
 		return Member{}, ErrLastAdmin
 	}
 	m := old
-	m.Name, m.Roles = newName, roles
+	m.Name, m.Role, m.Admin = newName, role, admin
 	r.Members[idx] = m
 	if err := s.saveLocked(r); err != nil {
 		r.Members[idx] = old
@@ -326,7 +372,7 @@ func (s *Store) RemoveMember(roomID, name string) (Member, error) {
 		if m.Name == name {
 			idx = i
 		}
-		if m.Has(proto.RoleAdmin) {
+		if m.Admin {
 			admins++
 		}
 	}
@@ -334,7 +380,7 @@ func (s *Store) RemoveMember(roomID, name string) (Member, error) {
 		return Member{}, ErrNoMember
 	}
 	m := r.Members[idx]
-	if m.Has(proto.RoleAdmin) && admins == 1 {
+	if m.Admin && admins == 1 {
 		return Member{}, ErrLastAdmin
 	}
 	old := r.Members
@@ -368,25 +414,6 @@ func (s *Store) CloseRoom(roomID string) (Room, error) {
 		return Room{}, err
 	}
 	return r.clone(), nil
-}
-
-func normalizeRoles(roles []string) ([]string, error) {
-	var out []string
-	for _, r := range roles {
-		switch r {
-		case proto.RoleAdmin, proto.RoleAgent, proto.RoleBox:
-			if !slices.Contains(out, r) {
-				out = append(out, r)
-			}
-		default:
-			return nil, ErrBadRoles
-		}
-	}
-	if len(out) == 0 {
-		return nil, ErrBadRoles
-	}
-	sort.Strings(out)
-	return out, nil
 }
 
 // saveLocked atomically writes one room's file. Caller holds s.mu.
