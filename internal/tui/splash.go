@@ -21,10 +21,10 @@ import (
 // No input is needed; a key press just skips ahead.
 const (
 	animInterval     = 40 * time.Millisecond // 25 fps
-	revealEnd        = 20                    // 0.8 s
-	holdEnd          = 35                    // +0.6 s hold
-	fadeFrames       = 10                    // 0.4 s
-	openFrames       = 12                    // 0.5 s
+	revealEnd        = 12                    // 0.48 s
+	holdEnd          = 18                    // +0.24 s hold
+	fadeFrames       = 6                     // 0.24 s
+	openFrames       = 8                     // 0.32 s
 	transitionFrames = fadeFrames + openFrames
 )
 
