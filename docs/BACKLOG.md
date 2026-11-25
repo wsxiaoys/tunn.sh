@@ -5,7 +5,7 @@ Last updated: 2026-11-25
 
 This is a scratchpad for directions worth exploring. Nothing here is a
 milestone; when an idea becomes work it moves to a `PLAN-M*.md` with a real
-scope and phases. Current plan: [`PLAN-M4.md`](PLAN-M4.md) (browser access via
+scope and phases. Current plan: [`PLAN-M4.md`](PLAN-M4.md) (browser terminals via
 `app.tunn.sh` / `relay.tunn.sh`); earlier plans are in [`archive/`](archive/).
 
 ---
@@ -172,7 +172,95 @@ screen is the room's apps.
   pinning, terminal).
 - Open: first platform (iOS / Android), same repo or separate.
 
-### Relay gateway
+### Apps in the browser (moved out of M4)
 
-Moved into [`PLAN-M4.md`](PLAN-M4.md) (§7, M4.3): `*.relay.tunn.sh` with host
-routing; TLS terminates at the gateway (no app-layer E2EE, M4-D9).
+M4 shipped browser **terminals** (end-to-end, Noise) but not browser access
+to a node's **web apps** (Ovis, dev servers). Apps stay on `ssh -L` (the TUI
+copies the command). This section records the options explored in M4 so they
+don't have to be re-derived.
+
+**The core problem.** A browser can only reach a node's app end to end
+through a client we control (SOCKS / forward). Anything that works in a plain
+browser puts an HTTP gateway in front of apps that trust loopback (Ovis: "can
+reach 127.0.0.1 = me"), i.e. moves their security model from the network
+layer to cookies and origins.
+
+| Option | Best at | Worst at |
+| --- | --- | --- |
+| A. Relay gateway `*.relay.tunn.sh` | zero install, any browser | tunn.sh sees app plaintext; a full web-security surface (below) |
+| B. `tunn open <node> <port>` (wrapped `ssh -L`) | trivial, end to end, secure context (`localhost`) | ports not names; all apps share the `localhost` cookie jar |
+| C. `tunn://<node>/<port>` URL handler + agent | one click from app.tunn.sh / TUI | OS registration (macOS needs an AppleScript `.app` + `lsregister`), a resident agent, sticky local ports; **any website can trigger a forward**, exposing loopback-trusting apps on the laptop's `localhost` |
+| D. `tunn browser` (dedicated Chrome profile + local SOCKS) | names (`cpu01.tunn:7317`), per-node site isolation, nothing on `localhost`, end to end | needs Chromium; separate window; insecure-origin flag shows a warning bar |
+| E. Native app (`.tunn` + SOCKS in a WebView) | best UX, same scheme on phone and desktop | build + store cost |
+
+Leaning: **E** when mobile matters, with **B** as the cheap desktop helper
+meanwhile. A and C are recorded below for completeness.
+
+#### A. Relay gateway — design if ever built
+
+- **Addressing:** `room-<room>-<node>-<port>.relay.tunn.sh`, one label, one
+  wildcard cert, 443 (room ids are `<adj>-<animal>-<NN>`, words ≤ 6 letters,
+  longest label 60 chars). TLS terminates at Fly's edge: no app-layer E2EE.
+  Node-terminated TLS (per-app certs, CT-log leakage) and a service-worker
+  Noise tunnel (can't carry the app's own WebSockets, drops `Set-Cookie`)
+  were rejected.
+- **Login:** app.tunn.sh asks the relay for a one-time ticket over the
+  already-authenticated control WebSocket (relay checks device ∈ room, node
+  online, port allowed; no client signing, no clock skew), then
+  **form-POSTs** it to `https://<host>/.tunn/login`; the gate requires
+  `Origin: https://app.tunn.sh`. (A ticket in a plain link allows *login
+  CSRF*: anyone could plant their own room's app in your browser.)
+- **Cookie:** `__Host-tunn`, HttpOnly, SameSite=Lax; stateless value
+  `{device fp, host, node key fp, issued}` HMAC'd with a key derived (HKDF)
+  from the server host key, so it survives redeploys. Sliding: re-issued on
+  responses (including the WebSocket 101) once a day old, 30-day idle
+  expiry — long-running tabs (Ovis for weeks) never expire mid-use.
+- **Every request:** valid MAC; host matches; node key unchanged (a new node
+  under an old name doesn't inherit cookies); device still a member **and**
+  `issued ≥ member.Added` (revoke + re-add doesn't revive old cookies); port
+  still allowed. Revoke → 401 at once and open proxied connections closed.
+- **No cookie** (bookmark, typed URL) → 401 page bouncing to
+  `app.tunn.sh/open#host=…` (only own-room `*.relay.tunn.sh` hosts), which
+  runs the login above.
+- **Proxy:** `/.tunn/*` never proxied; strip `__Host-tunn` from requests and
+  from upstream `Set-Cookie`; strip `Forwarded` / `X-Forwarded-*` /
+  `X-Real-IP` / `Fly-*`; `Host` / `Origin` pass through for Ovis (generic dev
+  servers like Vite need `Host` rewritten to `localhost:<port>` plus
+  `Location` rewriting). Node stream kind `tcp` dials `127.0.0.1:<port>`
+  only for allowed ports.
+- **Risk model.** All app hosts are subdomains of `tunn.sh`, so they are
+  *same-site* to each other (PSL); `SameSite` stops other websites but not a
+  sibling app. Cross-room: not possible (one browser = one device key = one
+  room; nothing on the domain is served without the gate). Same room: a
+  malicious or XSS'd app on node A could use your cookie for node B (Ovis has
+  a terminal → lateral movement). Fix without the PSL: a Fetch-Metadata /
+  Origin check in the gate — allow same-origin, `none`, plain top-level GET
+  navigations, and requests from **the same node's** other ports (front end
+  on :5173 calling an API on :8000); reject other nodes. Responses get
+  `Cross-Origin-Opener-Policy: same-origin` and
+  `Content-Security-Policy: frame-ancestors 'self'`. Left open: GET side
+  effects via top-level navigation, cookie tossing of the app's own cookies.
+- **Move apps to a separate registrable domain + PSL entry when:** tunn.sh
+  serves cookie-based pages (accounts), one browser can join several rooms
+  or unauthenticated share links appear, or ports on one node must be
+  isolated from each other.
+
+#### D / E. `.tunn` + SOCKS
+
+The client (Chrome profile via `--proxy-pac-url`, or a WebView: iOS
+`matchDomains=["*.tunn"]`, Android reverse bypass) sends only `*.tunn` to a
+local SOCKS5 listener; `cpu01.tunn:3000` → `ssh -J tunn.sh cpu01 -W
+127.0.0.1:3000` (one multiplexed SSH connection per node). Properties:
+
+- end to end (SSH), auth by the SSH / device key, no cookies, no relay
+  plaintext;
+- `.tunn` is an unknown TLD, so each `<node>.tunn` is its own site: per-node
+  cookie / storage isolation for free;
+- not a secure context (`http://`); Chrome can mark known origins secure with
+  `--unsafely-treat-insecure-origin-as-secure`; a WebView shell can replace
+  push / clipboard natively;
+- network-level auth: whatever can use the proxy reaches every node, so
+  scope it (iOS: per-WebView `matchDomains`; Android: process-wide override
+  set only while the node's WebView is attached, listener allows only the
+  active node) and keep the listener on 127.0.0.1 with a random port (SOCKS
+  credentials where supported).
