@@ -1,4 +1,4 @@
-import { useEffect, useRef, useState } from "preact/hooks";
+import { useEffect, useLayoutEffect, useRef, useState } from "preact/hooks";
 import { checkPin, type Device, repin } from "../crypto/device";
 import { TOUCH, useMedia, useVisualViewport } from "../media";
 import { TermSession } from "../net/relay";
@@ -356,7 +356,9 @@ export function Terminal(p: { name: string; room: Msg; device: Device; relay: st
       : "";
   // Overlay keys: Enter retries, Esc goes back. Captured before the terminal.
   const overlay = overlayFor(status, p.name, msg, hint);
-  useEffect(() => {
+  // A layout effect: listening from the moment the overlay is painted (a
+  // passive effect runs later, and a quick Esc would be lost).
+  useLayoutEffect(() => {
     if (!overlay) return;
     const onKey = (e: KeyboardEvent) => {
       if (e.key === "Escape") navigate("/");

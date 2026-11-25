@@ -1,4 +1,4 @@
-import { useEffect, useRef, useState } from "preact/hooks";
+import { useEffect, useLayoutEffect, useRef, useState } from "preact/hooks";
 import type { Msg } from "../proto/webproto";
 import { navigate, nodePath, onLinkClick } from "../router";
 import { isSafari, standalone } from "../platform";
@@ -15,7 +15,8 @@ export function Home({ room, live }: { room: Msg; live: boolean }) {
     document.title = `tunn.sh · ${room.room}`;
   }, [room.room]);
 
-  useEffect(() => {
+  // A layout effect: keys work from the first paint (a passive effect runs later).
+  useLayoutEffect(() => {
     const onKey = (e: KeyboardEvent) => {
       if (e.metaKey || e.ctrlKey || e.altKey) return;
       if (nodes.length === 0) return;
