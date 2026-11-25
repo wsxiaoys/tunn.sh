@@ -1,11 +1,9 @@
 import { useEffect, useRef, useState } from "preact/hooks";
 import type { Msg } from "../proto/webproto";
 import { navigate, nodePath, onLinkClick } from "../router";
+import { isSafari, standalone } from "../platform";
 import { muxer, shellLabel } from "../shell";
 
-const isSafari = /Safari\//.test(navigator.userAgent) && !/Chrome\/|Chromium\/|Edg\//.test(navigator.userAgent);
-const standalone =
-  window.matchMedia?.("(display-mode: standalone)").matches || (navigator as { standalone?: boolean }).standalone;
 
 /** The home page: the room's nodes, one click (or enter) to a shell. */
 export function Home({ room, live }: { room: Msg; live: boolean }) {
