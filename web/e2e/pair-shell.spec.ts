@@ -21,30 +21,55 @@ test.afterAll(() => {
   harness?.kill("SIGTERM");
 });
 
-test("pair, see the room, run a command in a web terminal", async ({ page }) => {
+async function prompt(page: import("@playwright/test").Page) {
+  await expect(page.locator(".badge")).toHaveText(/end-to-end/, { timeout: 20_000 });
+  await page.waitForTimeout(1500); // let the login shell print its prompt (input before it is eaten)
+}
+
+test("pair, pick a node, use its shell", async ({ page }) => {
   // The pairing link: the harness approves the claim like an admin pressing y.
   await page.goto(info.link);
-  await expect(page.getByText("this browser:")).toBeVisible({ timeout: 20_000 });
+  const node = page.getByRole("link", { name: new RegExp(info.node) });
+  await expect(node).toBeVisible({ timeout: 20_000 });
   expect(new URL(page.url()).hash).toBe(""); // the secret is wiped from the URL
-  await expect(page.getByRole("button", { name: info.node })).toBeVisible();
+  expect(new URL(page.url()).pathname).toBe("/");
 
-  await page.getByRole("button", { name: "Open shell" }).click();
-  await expect(page.locator(".termbar .status")).toHaveText(/end-to-end/, { timeout: 20_000 });
+  // Enter on the selected (first online) node opens its terminal page.
+  await page.keyboard.press("Enter");
+  await expect(page).toHaveURL(new RegExp(`/n/${info.node}$`));
+  await prompt(page);
   const term = page.locator(".term");
-  await page.waitForTimeout(1500); // let the login shell print its prompt
   await term.click();
   await page.keyboard.type("echo tu''nn-$((40+2))\n");
   await expect(term).toContainText("tunn-42", { timeout: 15_000 });
-  if (process.env.SHOTS) {
-    await page.keyboard.type("ls -la --color=always / | head -20; printf '\\e[1;32mgreen\\e[0m 漢字 🙂\\n'\n");
-    await page.waitForTimeout(800);
-    await page.screenshot({ path: `${process.env.SHOTS}/terminal.png` });
-    await page.getByRole("button", { name: "Overview" }).click();
-    await page.screenshot({ path: `${process.env.SHOTS}/room.png` });
-    await page.getByRole("button", { name: /devbox/ }).first().click();
-  }
+  await expect(page.locator(".hint")).toContainText("connect --shell tmux"); // plain shell: nudge to a muxer
+  if (process.env.SHOTS) await page.screenshot({ path: `${process.env.SHOTS}/terminal.png` });
 
-  // The key persists: a reload signs in without a link.
+  // Exit → overlay → Enter starts a new session.
+  await page.keyboard.type("exit 3\n");
+  await expect(page.locator(".overlay")).toContainText("Session ended");
+  await expect(page.locator(".overlay")).toContainText("exit code 3");
+  if (process.env.SHOTS) await page.screenshot({ path: `${process.env.SHOTS}/exited.png` });
+  await page.keyboard.press("Enter");
+  await prompt(page);
+  await term.click();
+  await page.keyboard.type("echo second-$((6*7))\n");
+  await expect(term).toContainText("second-42", { timeout: 15_000 });
+
+  // A reload keeps the node (the URL is the bookmark) and signs in without a link.
   await page.reload();
-  await expect(page.getByText("this browser:")).toBeVisible({ timeout: 20_000 });
+  await expect(page).toHaveURL(new RegExp(`/n/${info.node}$`));
+  await prompt(page);
+
+  // Esc is for the overlay only; ← goes home.
+  await page.locator(".back").click();
+  await expect(page).toHaveURL(/\/$/);
+  await expect(node).toBeVisible();
+  if (process.env.SHOTS) await page.screenshot({ path: `${process.env.SHOTS}/home.png` });
+
+  // Unknown node: an overlay, Esc goes home.
+  await page.goto("/n/nope");
+  await expect(page.locator(".overlay")).toContainText("No node named nope");
+  await page.keyboard.press("Escape");
+  await expect(page).toHaveURL(/\/$/);
 });
