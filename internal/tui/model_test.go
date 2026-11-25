@@ -473,6 +473,9 @@ func TestPairBrowser(t *testing.T) {
 	m, ms := newTestModel(t, 100, 40)
 	reg := pair.New()
 	m = m.WithPairing(reg, func(s string) string { return "https://app.example/pair#t=" + s })
+	if m = send(m, keyPress("p")); m.mode != modeNormal || m.link != nil {
+		t.Fatal("p opened the pair dialog on the nodes tab")
+	}
 	m = send(m, keyPress("2"), keyPress("p"))
 	if m.mode != modePair || m.link == nil {
 		t.Fatal("pair dialog not open")

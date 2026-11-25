@@ -522,7 +522,7 @@ func (m Model) helpView(W int) string {
 		row("connect a node", cmd(m.connectCmd())),
 		row("toggle reachable", t.Key.Render("r")+t.Muted.Render("  let other nodes in (admins always)")),
 		row("room info", cmd(m.sshCmd+" info")),
-		row("pair a browser", t.Key.Render("p")+t.Muted.Render("  link + QR; approve it here")),
+		row("pair a browser", t.Key.Render("p")+t.Muted.Render("  on the access tab: link + QR; approve it here")),
 		row("close room", t.Key.Render("x")+t.Muted.Render("  revokes every key")),
 		"",
 		t.Muted.Render("Node traffic is end-to-end encrypted: tunn.sh relays"),
