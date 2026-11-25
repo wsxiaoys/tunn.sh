@@ -16,14 +16,8 @@ matters: the node's OS/arch and the command to reach it.
 $ ssh tunn.sh info
 room hazy-gecko-59 · you are admin
 
-NODES
-  mac       offline
-  tinybox   linux/amd64   ssh -J tunn.sh tinybox
-
-APPS
-  ovis 0.5.4 on tinybox
-    ssh -N -L 7317:127.0.0.1:7317 -J tunn.sh tinybox
-    open http://localhost:7317
+mac                    offline
+tinybox (ovis/0.5.4)   linux/amd64   ssh -J tunn.sh tinybox
 
 $ ssh -N -L 7317:127.0.0.1:7317 -J tunn.sh tinybox   # then open http://localhost:7317
 ```
@@ -170,48 +164,52 @@ ssh -N -L 7317:127.0.0.1:7317 -J tunn.sh tinybox    # then open http://localhost
 
 ## 6. `info` and TUI
 
-Two separate lists: **nodes** (which machine, its OS/arch, how to log in)
-and **apps** (what was found, where it runs, how to open it). Mixing them in
-one table put a version under "OS" and a forward command under "CONNECT".
-Uptime, reach, CPU / memory / GPU, relayed bytes and the "(E2EE)" tag are gone
-from both; the end-to-end note stays in the TUI help.
+Apps belong to a node, so they are shown *through* their node rather than as
+a list of their own. Uptime, reach, CPU / memory / GPU, relayed bytes and the
+"(E2EE)" tag are gone from both views; the end-to-end note stays in the TUI
+help.
 
-**`ssh tunn.sh info`** (any member, filtered by `Allowed` as in M2): example
-at the top.
+**`ssh tunn.sh info`** (any member, filtered by `Allowed` as in M2): one
+line per node — `name (app/version, …)`, OS/arch, login command; offline
+nodes say `offline`. No forward commands: those are in the TUI and in
+`ssh tunn.sh help` (`ssh -N -L <port>:127.0.0.1:<port> -J … <name>`).
+Example at the top.
 
-- `NODES`: one aligned row per node — name, OS/arch, login command; offline
-  nodes say `offline` (the last OS/arch is not kept).
-- `APPS`: one block per app — `<id> <version> on <node>`, the `ssh -L`
-  command, and `open <url>` — so the long command never widens the node
-  table. Empty: `(none found; nodes detect Ovis automatically)`.
-- Header: `you are <name>`; non-admins get `· nodes you can reach`.
-
-**TUI** — three tabs: `[1] nodes  [2] apps  [3] access`.
+**TUI** — two tabs, `[1] nodes  [2] access`. The node table is
+`NAME  STATUS  OS`; apps are not in the table, only in the detail pane:
 
 ```
-  NAME          STATUS     OS            APPS
-▸ tinybox       ● online   linux/amd64   ovis
+  NAME          STATUS     OS
+▸ tinybox       ● online   linux/amd64
   mac           ○ offline
 
 ssh       ssh -J tunn.sh tinybox
-apps      ovis 0.5.4  → [2] apps
+apps      ovis 0.5.4  enter to open
 reach     admins only  r toggles
 shell     herdr
 key       SHA256:…
 ```
 
+**`enter`** on a node with apps opens the apps dialog: a scrollable list on
+top, the selected app's details below.
+
 ```
-  APP       NODE        VERSION   OPEN
-▸ ovis      tinybox     0.5.4     http://localhost:7317
+Apps on tinybox · linux/amd64
+
+▸ ovis        0.5.4       :7317
+────────────────────────────────────────────────
+ovis 0.5.4 on tinybox
 
 forward   ssh -N -L 7317:127.0.0.1:7317 -J tunn.sh tinybox
 open      http://localhost:7317
-runs on   tinybox · linux/amd64 · port 7317
+note      if 7317 is taken locally, use -L 17317:127.0.0.1:7317
 ```
 
-- `enter` copies the current tab's command: login on Nodes, `ssh -L` on
-  Apps. Member actions (`a` / `e` / `d` / `r` / `x`) do nothing on Apps.
-- Empty Apps tab explains that nodes report the local web apps they detect.
+- In the dialog: `↑/↓` select, `enter` (or `c`) copies the forward command,
+  `esc` closes. It follows the node live; if the node goes offline it says
+  "No apps on tinybox right now." instead of closing.
+- `c` copies the login (`enter` is now "open"); `enter` does nothing on a
+  node without apps, and the footer only offers it when there are apps.
 
 ---
 
@@ -239,8 +237,8 @@ runs on   tinybox · linux/amd64 · port 7317
 - [x] Unit test: descriptor `token` is never decoded or sent; symlinks / oversize / dead pids skipped.
 - [x] `proto.App`, `hello.apps`, `TypeCaps`; server validates, stores in `mesh.Node`, bumps generation.
 - [x] `hello.platform` replaces `hello.labels`.
-- [x] `info`: `NODES` and `APPS` sections; an `ssh -L` block per app.
-- [x] TUI: `[2] apps` tab (enter copies `ssh -L`); Nodes tab NAME / STATUS / OS / APPS.
+- [x] `info`: one line per node, `name (app/version)`, OS, login command.
+- [x] TUI: NAME / STATUS / OS; `enter` opens the node's apps dialog (list + forward command).
 
 ### M3.2 — Forwarding
 - [x] `direct-tcpip` in the node SSH server: loopback + probed ports only; re-probe on miss.
@@ -250,7 +248,7 @@ runs on   tinybox · linux/amd64 · port 7317
       discarded.)
 - [x] Manual check against a real Ovis on `tinybox`: `ssh -N -L 17317:127.0.0.1:7317 -J tunn.sh node+tinybox` → `/api/health` ok (0.5.4, `via: local`), `GET /` 200.
 - [x] Resolve open question 1: keep 7317.
-- [x] Reorganize `info` / TUI into separate node and app lists (`[2] apps` tab).
+- [x] Reorganize: apps shown through their node (`info` suffix, TUI dialog); no apps tab.
 - [x] Docs: `ssh tunn.sh help` row, plan status.
 
 ---
@@ -265,4 +263,4 @@ runs on   tinybox · linux/amd64 · port 7317
 | M3-D4 | The node dials the app's loopback port itself; tunn.sh never reaches app ports. | Preserves E2EE blind relay and the app's "loopback = this PC" model. |
 | M3-D5 | Forward allowlist = probed app ports on loopback; permission = M2 `Allowed`. | Smallest surface that makes `ssh -L` to Ovis work; no new policy. |
 | M3-D6 | Desktop only (`ssh -L` shown in `info` / TUI); mobile and the relay gateway moved to the backlog. | Covers the actual need now; the mobile path likely belongs inside Ovis's own app (ProxyJump). |
-| M3-D7 | `info` / TUI show OS/arch and commands only, as separate node and app lists (TUI `[2] apps` tab); `hello.platform` replaces `labels`. | What you need to act; mixing nodes and apps in one table was confusing. |
+| M3-D7 | `info` / TUI show OS/arch and the login command per node; apps appear through their node (`info` suffix, TUI `enter` dialog), never as their own column or tab; `hello.platform` replaces `labels`. | What you need to act; apps belong to a node, and mixing them into the node table was confusing. |
