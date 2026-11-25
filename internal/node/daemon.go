@@ -8,6 +8,7 @@ import (
 	"path/filepath"
 	"runtime"
 	"strings"
+	"time"
 )
 
 const (
@@ -122,8 +123,16 @@ func installLaunchd(args []string, env map[string]string, cache string) (string,
 	}
 	domain := fmt.Sprintf("gui/%d", os.Getuid())
 	_ = exec.Command("launchctl", "bootout", domain+"/"+launchLabel).Run()
-	if out, err := exec.Command("launchctl", "bootstrap", domain, path).CombinedOutput(); err != nil {
-		return path, fmt.Errorf("launchctl bootstrap: %v: %s", err, out)
+	// bootout returns before the old agent is gone; bootstrapping meanwhile
+	// fails with error 5 (and leaves no agent at all). Retry for a while.
+	var out []byte
+	for try := 0; ; try++ {
+		if out, err = exec.Command("launchctl", "bootstrap", domain, path).CombinedOutput(); err == nil {
+			return path, nil
+		}
+		if try == 20 {
+			return path, fmt.Errorf("launchctl bootstrap: %v: %s", err, out)
+		}
+		time.Sleep(250 * time.Millisecond)
 	}
-	return path, nil
 }
