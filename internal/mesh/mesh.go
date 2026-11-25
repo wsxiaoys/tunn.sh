@@ -69,12 +69,14 @@ func Reachable(r store.Room, caller store.Member) []store.Member {
 
 // Node is one online node.
 type Node struct {
-	Room    string
-	Key     string // member key the tunnel authenticated with
-	HostKey string
-	Labels  []string
-	Shell   string
-	Since   time.Time
+	Room     string
+	Key      string // member key the tunnel authenticated with
+	HostKey  string
+	Platform string // "linux/amd64"
+	Shell    string
+	Since    time.Time
+
+	apps []proto.App // guarded by Mesh.mu (replaced on caps)
 
 	sess *yamux.Session
 	ctrl *proto.Conn
@@ -86,17 +88,18 @@ type Node struct {
 
 // NodeInfo is a read-only snapshot of a Node.
 type NodeInfo struct {
-	Name, Key, HostKey, Shell string
-	Labels                    []string
-	Since                     time.Time
-	BytesIn, BytesOut         int64
-	Streams                   int64
+	Name, Key, HostKey, Platform, Shell string
+	Apps                                []proto.App
+	Since                               time.Time
+	BytesIn, BytesOut                   int64
+	Streams                             int64
 }
 
+// info snapshots n; the caller holds Mesh.mu.
 func (n *Node) info(name string) NodeInfo {
 	return NodeInfo{
-		Name: name, Key: n.Key, HostKey: n.HostKey, Shell: n.Shell,
-		Labels: append([]string(nil), n.Labels...), Since: n.Since,
+		Name: name, Key: n.Key, HostKey: n.HostKey, Platform: n.Platform, Shell: n.Shell,
+		Apps: append([]proto.App(nil), n.apps...), Since: n.Since,
 		BytesIn: n.bytesIn.Load(), BytesOut: n.bytesOut.Load(), Streams: n.streams.Load(),
 	}
 }
@@ -169,7 +172,8 @@ func (m *Mesh) Serve(conn io.ReadWriteCloser, key string) error {
 
 	n := &Node{
 		Room: room.ID, Key: key,
-		HostKey: hello.HostKey, Labels: hello.Labels, Shell: hello.Shell,
+		HostKey: hello.HostKey, Platform: cleanPlatform(hello.Platform), Shell: hello.Shell,
+		apps:  cleanApps(hello.Apps),
 		Since: time.Now(), sess: sess, ctrl: ctrl,
 	}
 	if err := ctrl.Send(proto.Msg{
@@ -182,18 +186,58 @@ func (m *Mesh) Serve(conn io.ReadWriteCloser, key string) error {
 	m.register(n)
 	defer m.unregister(n)
 
-	// The control stream stays open; we never expect more from the node, so
-	// just wait for the session to end.
+	// The control stream stays open: the node reports app changes on it.
 	go func() {
 		for {
-			if _, err := ctrl.Recv(); err != nil {
+			msg, err := ctrl.Recv()
+			if err != nil {
 				_ = sess.Close()
 				return
+			}
+			if msg.Type == proto.TypeCaps {
+				m.mu.Lock()
+				n.apps = cleanApps(msg.Apps)
+				m.mu.Unlock()
+				m.gen.Add(1)
 			}
 		}
 	}()
 	<-sess.CloseChan()
 	return nil
+}
+
+// AppIDs are the local apps nodes may report (first-party detectors only).
+var AppIDs = map[string]bool{"ovis": true}
+
+// cleanApps keeps well-formed, known apps; the node is not trusted to send
+// anything displayable beyond that.
+func cleanApps(in []proto.App) []proto.App {
+	var out []proto.App
+	for _, a := range in {
+		if !AppIDs[a.ID] || a.Port < 1 || a.Port > 65535 || len(out) >= 8 {
+			continue
+		}
+		a.Version = printable(a.Version, 32)
+		out = append(out, a)
+	}
+	return out
+}
+
+func cleanPlatform(p string) string { return printable(p, 32) }
+
+// printable keeps ASCII letters, digits and . - + _ / (no control chars or
+// terminal escapes reach the TUI), at most n bytes.
+func printable(s string, n int) string {
+	s = strings.Map(func(r rune) rune {
+		if r < 0x80 && (r >= 'a' && r <= 'z' || r >= 'A' && r <= 'Z' || r >= '0' && r <= '9' || strings.ContainsRune(".-+_/", r)) {
+			return r
+		}
+		return -1
+	}, s)
+	if len(s) > n {
+		s = s[:n]
+	}
+	return s
 }
 
 func (m *Mesh) register(n *Node) {
@@ -418,3 +462,15 @@ func (m *Mesh) syncKeys(roomID string) {
 		_ = n.ctrl.Send(proto.Msg{Type: proto.TypeKeys, AuthorizedKeys: CallerKeys(room, mem)})
 	}
 }
+
+// JumpCmd is the command logging into node name through jump.
+func JumpCmd(jump, name string) string { return "ssh -J " + jump + " " + name }
+
+// ForwardCmd is the `ssh -L` command opening app a on node name locally, on
+// the same port so origin-sensitive apps keep working.
+func ForwardCmd(jump, name string, a proto.App) string {
+	return fmt.Sprintf("ssh -N -L %d:127.0.0.1:%d -J %s %s", a.Port, a.Port, jump, name)
+}
+
+// AppURL is where a forwarded app opens locally.
+func AppURL(a proto.App) string { return fmt.Sprintf("http://localhost:%d", a.Port) }

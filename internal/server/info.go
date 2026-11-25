@@ -1,11 +1,11 @@
 package server
 
 import (
+	"bytes"
 	"fmt"
 	"io"
 	"strings"
 	"text/tabwriter"
-	"time"
 
 	"charm.land/ssh"
 
@@ -21,56 +21,59 @@ func (s *Server) cmdInfo(sess ssh.Session) int {
 		fmt.Fprintln(sess.Stderr(), "tunn.sh: permission denied (this key is not in a room)")
 		return 1
 	}
-	s.writeInfo(sess, room, mem, s.Mesh.Online(room.ID), time.Now())
+	s.writeInfo(sess, room, mem, s.Mesh.Online(room.ID))
 	return 0
 }
 
-func (s *Server) writeInfo(w io.Writer, room store.Room, me store.Member, online []mesh.NodeInfo, now time.Time) {
+// writeInfo prints what you need to act (PLAN-M3 §6): the nodes you can
+// reach, their OS/arch and the command to reach them, plus an `ssh -L`
+// command per local app. One aligned table, readable by people and agents.
+func (s *Server) writeInfo(w io.Writer, room store.Room, me store.Member, online []mesh.NodeInfo) {
 	on := map[string]mesh.NodeInfo{}
 	for _, n := range online {
 		on[n.Key] = n
 	}
 	jump := s.Public.Jump()
-	fmt.Fprintf(w, "room %s · you are %s (%s)\n", room.ID, me.Name, me.Label())
-
 	nodes := mesh.Reachable(room, me)
 	if me.Admin {
-		fmt.Fprintln(w, "\nnodes:")
+		fmt.Fprintf(w, "room %s · you are %s\n\n", room.ID, me.Name)
 	} else {
-		fmt.Fprintln(w, "\nnodes you can reach:")
+		fmt.Fprintf(w, "room %s · you are %s · nodes you can reach\n\n", room.ID, me.Name)
 	}
-	tw := tabwriter.NewWriter(w, 0, 0, 2, ' ', 0)
-	for _, m := range nodes {
-		reach := "admins only"
-		if m.Reachable {
-			reach = "reachable"
-		}
-		node, ok := on[m.Key]
-		if !ok {
-			fmt.Fprintf(tw, "  %s\toffline\t\t%s\t\t\n", m.Name, reach)
-			continue
-		}
-		info := node.Labels
-		if node.Shell != "" {
-			info = append([]string{"shell=" + node.Shell}, info...)
-		}
-		fmt.Fprintf(tw, "  %s\tonline\tup %s\t%s\t%s\tssh -J %s %s\n",
-			m.Name, since(now, node.Since), reach, strings.Join(info, ", "), jump, m.Name)
-	}
-	tw.Flush()
 	if len(nodes) == 0 {
 		if me.Admin {
-			fmt.Fprintln(w, "  (none authorized)")
+			fmt.Fprintln(w, "no nodes yet: add a key in `ssh "+jump+"`, then run `ssh "+jump+" connect | sh` on it")
 		} else {
-			fmt.Fprintln(w, "  (none: an admin can make nodes reachable by other nodes)")
+			fmt.Fprintln(w, "none: an admin can make nodes reachable by other nodes")
+		}
+		return
+	}
+	var buf bytes.Buffer
+	tw := tabwriter.NewWriter(&buf, 0, 0, 2, ' ', 0)
+	fmt.Fprintln(tw, "NAME\tOS\tCONNECT")
+	for _, m := range nodes {
+		node, ok := on[m.Key]
+		if !ok {
+			fmt.Fprintf(tw, "%s\toffline\t\n", m.Name)
+			continue
+		}
+		fmt.Fprintf(tw, "%s\t%s\t%s\n", m.Name, orDash(node.Platform), mesh.JumpCmd(jump, m.Name))
+		for _, a := range node.Apps {
+			fmt.Fprintf(tw, "  %s\t%s\t%s  # %s\n", a.ID, orDash(a.Version),
+				mesh.ForwardCmd(jump, m.Name, a), mesh.AppURL(a))
+		}
+	}
+	tw.Flush()
+	for _, line := range strings.SplitAfter(buf.String(), "\n") {
+		if line != "" {
+			fmt.Fprintln(w, strings.TrimRight(line, " \n"))
 		}
 	}
 }
 
-func since(now, t time.Time) string {
-	d := now.Sub(t).Round(time.Second)
-	if d >= time.Hour {
-		d = d.Round(time.Minute)
+func orDash(s string) string {
+	if s == "" {
+		return "-"
 	}
-	return d.String()
+	return s
 }

@@ -180,9 +180,10 @@ func (s *Server) writeHelp(w io.Writer) {
 	for _, l := range [][2]string{
 		{c, "admin TUI (creates a room for a new key)"},
 		{c + " connect [--daemon] [--shell '<cmd>'] | sh", "connect this machine as its authorized node"},
-		{c + " info", "the nodes you can reach, status and labels"},
+		{c + " info", "the nodes you can reach: OS and commands to use"},
 		{"ssh -J " + j + " <name>", "login shell on a node (or its --shell command) (E2EE)"},
 		{"ssh -J " + j + " <name> '<cmd>'", "run a command; scp/sftp/rsync work too"},
+		{"ssh -N -L <port>:127.0.0.1:<port> -J " + j + " <name>", "open a node's Ovis locally (info shows the port)"},
 	} {
 		fmt.Fprintf(tw, "  %s\t%s\n", l[0], l[1])
 	}

@@ -28,6 +28,7 @@ const (
 	TypeHello   = "hello"   // node → server, first message
 	TypeWelcome = "welcome" // server → node, reply to hello
 	TypeKeys    = "keys"    // server → node, authorized caller keys changed
+	TypeCaps    = "caps"    // node → server, local apps changed (full replacement)
 	TypeError   = "error"   // server → node, fatal; the server hangs up
 )
 
@@ -36,11 +37,14 @@ type Msg struct {
 	Type string `json:"type"`
 
 	// hello
-	Version  int      `json:"version,omitempty"`
-	HostKey  string   `json:"host_key,omitempty"` // node's inner SSH host key (authorized_keys format)
-	Labels   []string `json:"labels,omitempty"`
-	Shell    string   `json:"shell,omitempty"`    // --shell command, "" = login shell (display only)
-	Hostname string   `json:"hostname,omitempty"` // os.Hostname(), for automatic naming
+	Version  int    `json:"version,omitempty"`
+	HostKey  string `json:"host_key,omitempty"` // node's inner SSH host key (authorized_keys format)
+	Platform string `json:"platform,omitempty"` // GOOS/GOARCH, e.g. "linux/amd64"
+	Shell    string `json:"shell,omitempty"`    // --shell command, "" = login shell (display only)
+	Hostname string `json:"hostname,omitempty"` // os.Hostname(), for automatic naming
+
+	// hello, caps: local apps the node found (full list).
+	Apps []App `json:"apps,omitempty"`
 
 	// welcome
 	Room      string `json:"room,omitempty"`
@@ -53,6 +57,14 @@ type Msg struct {
 
 	// error
 	Error string `json:"error,omitempty"`
+}
+
+// App is a local web app found on a node, reachable with `ssh -L` to
+// 127.0.0.1:Port on that node.
+type App struct {
+	ID      string `json:"id"`                // "ovis"
+	Port    int    `json:"port"`              // 7317
+	Version string `json:"version,omitempty"` // "0.5.4"
 }
 
 // Conn reads and writes control messages. Send is safe for concurrent use.
