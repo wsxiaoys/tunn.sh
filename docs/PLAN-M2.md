@@ -8,8 +8,8 @@ developing interface: M2 replaces M1 outright. No migrations, no aliases, no
 compat fields; existing rooms are recreated and nodes re-run `connect`.
 
 M1 (agent / box roles, P0–P4) is archived in
-[`archive/PLAN-M1.md`](archive/PLAN-M1.md); the next milestone (local apps /
-mobile) is drafted in [`PLAN-M3.md`](PLAN-M3.md). Everything M1 says about the
+[`archive/PLAN-M1.md`](archive/PLAN-M1.md); the next milestone (Ovis discovery +
+`ssh -L`) is planned in [`PLAN-M3.md`](PLAN-M3.md). Everything M1 says about the
 transport (outbound subsystem, yamux, blind relay, embedded node SSH,
 bootstrapper, storage) still holds unless this document says otherwise.
 
@@ -363,8 +363,9 @@ line.
 
 ## 8. Future (post-M2)
 
-- **M3 — local apps & mobile** (draft: [`PLAN-M3.md`](PLAN-M3.md)): Ovis
-  probe, node `direct-tcpip`, mobile app shell, relay gateway.
+- **M3 — Ovis discovery + `ssh -L`** ([`PLAN-M3.md`](PLAN-M3.md)): Ovis
+  probe, apps in `info` / TUI, node `direct-tcpip`. Mobile and the relay
+  gateway are in [`BACKLOG.md`](BACKLOG.md#local-apps-beyond-m3).
 - **Groups / rules** replacing `Allowed` (§3).
 - **Multi-instance / room-aware router** before scaling past one server
   machine (see DEPLOY.md).
