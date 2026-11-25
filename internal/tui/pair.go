@@ -164,20 +164,26 @@ func (m Model) pairView(W int) string {
 		}
 	}
 
-	out := []string{title, "", t.Accent.UnsetBold().Render(url), ""}
+	link := t.Accent.UnsetBold().Render(url)
 	code := ""
-	if !pending && !l.Done() && (m.h == 0 || m.h >= 32) {
+	if !pending && !l.Done() {
 		code = qrBlock(url)
+		// The link, a blank line, then the code: the dialog grows to fit it
+		// (mainView), but only as far as the terminal allows.
+		if m.h > 0 && m.h < headerH+footerH+2+2+lipgloss.Height(code) {
+			code = ""
+		}
 	}
 	if code == "" {
 		if !pending && !l.Done() {
 			status = append(status, "", t.Subtle.Render("(enlarge the terminal for a QR code)"))
 		}
-		return strings.Join(append(out, status...), "\n")
+		return strings.Join(append([]string{title, "", link, ""}, status...), "\n")
 	}
+	// The title goes beside the code, not above it: a code is tall.
 	side := lipgloss.NewStyle().PaddingLeft(2).Width(max(W-lipgloss.Width(code)-1, 10)).
-		Render(strings.Join(status, "\n"))
-	return strings.Join(out, "\n") + "\n" + lipgloss.JoinHorizontal(lipgloss.Top, code, side)
+		Render(strings.Join(append([]string{title, ""}, status...), "\n"))
+	return link + "\n\n" + lipgloss.JoinHorizontal(lipgloss.Top, code, side)
 }
 
 // qrBlock renders text as a QR code with half blocks, black on white

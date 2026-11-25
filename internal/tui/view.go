@@ -79,9 +79,15 @@ func (m Model) mainView() string {
 	// The body always occupies exactly bodyH lines so the frame keeps a
 	// constant height. Otherwise long content (e.g. a wrapped ssh key) grows
 	// the frame and re-centers the whole screen as the selection moves.
-	body = clipHeight(body, bodyH)
-	if m.h == 0 || m.h >= headerH+bodyH+footerH+2 {
-		body = lipgloss.Place(W, bodyH, lipgloss.Left, lipgloss.Top, body)
+	// The pairing dialog is the exception: its QR code needs more room than
+	// bodyH, and pairView only shows the code when the terminal has it.
+	h := bodyH
+	if m.mode == modePair {
+		h = max(bodyH, lipgloss.Height(body))
+	}
+	body = clipHeight(body, h)
+	if m.h == 0 || m.h >= headerH+h+footerH+2 {
+		body = lipgloss.Place(W, h, lipgloss.Left, lipgloss.Top, body)
 	}
 	body = lipgloss.NewStyle().MaxWidth(W).Render(body)
 
