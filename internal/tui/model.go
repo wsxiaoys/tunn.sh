@@ -78,7 +78,7 @@ func defaultKeys() keyMap {
 		Add:    key.NewBinding(key.WithKeys("a", "+"), key.WithHelp("a", "add")),
 		Pair:   key.NewBinding(key.WithKeys("p"), key.WithHelp("p", "pair browser")),
 		Edit:   key.NewBinding(key.WithKeys("e"), key.WithHelp("e", "edit")),
-		Reach:  key.NewBinding(key.WithKeys("r"), key.WithHelp("r", "reach")),
+		Reach:  key.NewBinding(key.WithKeys("r"), key.WithHelp("r", "share")),
 		Revoke: key.NewBinding(key.WithKeys("d", "delete", "backspace"), key.WithHelp("d", "revoke")),
 		Close:  key.NewBinding(key.WithKeys("x"), key.WithHelp("x", "close room")),
 		Help:   key.NewBinding(key.WithKeys("?"), key.WithHelp("?", "help")),
@@ -439,9 +439,9 @@ func (m Model) toggleReach(mem store.Member) (tea.Model, tea.Cmd) {
 	}
 	m.refresh()
 	if upd.Reachable {
-		m.setFlash(upd.Name + " is now reachable by other nodes")
+		m.setFlash(upd.Name + " is now shared with peer nodes")
 	} else {
-		m.setFlash(upd.Name + " is now reachable by your keys only")
+		m.setFlash(upd.Name + " is now isolated")
 	}
 	return m, nil
 }

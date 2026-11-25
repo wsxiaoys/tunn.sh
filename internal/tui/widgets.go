@@ -84,6 +84,26 @@ func wrapText(s string, w int) []string {
 	return lines
 }
 
+// height is the number of display lines in s.
+func height(s string) int {
+	if s == "" {
+		return 0
+	}
+	return strings.Count(s, "\n") + 1
+}
+
+// clipHeight keeps at most h lines of s.
+func clipHeight(s string, h int) string {
+	if h <= 0 {
+		return ""
+	}
+	lines := strings.Split(s, "\n")
+	if len(lines) <= h {
+		return s
+	}
+	return strings.Join(lines[:h], "\n")
+}
+
 // justify places left and right at the edges of a W-wide line.
 func justify(left, right string, W int) string {
 	gap := W - lipgloss.Width(left) - lipgloss.Width(right)

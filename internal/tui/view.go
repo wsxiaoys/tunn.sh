@@ -18,6 +18,10 @@ const (
 	bodyH     = 14 // fixed so header/footer don't jump between views
 	headerH   = 3
 	footerH   = 2
+
+	// detailLabelW is the label column in a detail block; "visibility" is the
+	// longest label, so leave a space after it.
+	detailLabelW = 11
 )
 
 // View implements tea.Model.
@@ -70,6 +74,10 @@ func (m Model) mainView() string {
 	default:
 		body = m.nodesView(W)
 	}
+	// The body always occupies exactly bodyH lines so the frame keeps a
+	// constant height. Otherwise long content (e.g. a wrapped ssh key) grows
+	// the frame and re-centers the whole screen as the selection moves.
+	body = clipHeight(body, bodyH)
 	if m.h == 0 || m.h >= headerH+bodyH+footerH+2 {
 		body = lipgloss.Place(W, bodyH, lipgloss.Left, lipgloss.Top, body)
 	}
@@ -191,14 +199,38 @@ func (m Model) table(W int, heads []string, widths []int, n int,
 		}
 		return b.String()
 	}
+	// Size the detail block first, then give the list whatever is left, so
+	// the body always occupies exactly bodyH lines. A long ssh key would
+	// otherwise grow the frame and shove the header, list and footer around
+	// whenever the selection changes.
+	det := ""
+	if n > 0 {
+		det = detail(min(m.cursor, n-1))
+	}
+	budget := bodyH - 2 - height(det) // table header + blank separator
+	if budget < 1 {
+		budget = 1
+		det = clipHeight(det, bodyH-3)
+	}
 	out := []string{line("  ", heads, t.TableHd)}
 
-	listH := bodyH - 5 // header + detail block
 	start := 0
-	if m.cursor >= listH {
-		start = m.cursor - listH + 1
+	if m.cursor >= budget {
+		start = m.cursor - budget + 1
 	}
-	for i := start; i < n && i < start+listH; i++ {
+	more := n - (start + budget)
+	if more > 0 && budget > 1 {
+		// The "… N more" hint takes one of the list's lines so the body
+		// height stays exact.
+		budget--
+		if m.cursor >= start+budget {
+			start = m.cursor - budget + 1
+		}
+		more = n - (start + budget)
+	} else if more > 0 {
+		more = 0 // a single visible row is worth more than the hint
+	}
+	for i := start; i < n && i < start+budget; i++ {
 		cols, live := cells(i)
 		mark, st := "  ", t.Muted
 		if live {
@@ -209,10 +241,10 @@ func (m Model) table(W int, heads []string, widths []int, n int,
 		}
 		out = append(out, line(mark, cols, st))
 	}
-	if more := n - (start + listH); more > 0 {
+	if more > 0 {
 		out = append(out, t.Muted.Render(fmt.Sprintf("  … %d more", more)))
 	}
-	out = append(out, "", detail(min(m.cursor, n-1)))
+	out = append(out, "", det)
 	return strings.Join(out, "\n")
 }
 
@@ -232,7 +264,7 @@ func (m Model) you(mem store.Member) string {
 }
 
 // emptyHint explains the access model in one line.
-const emptyHint = "Your keys reach every node; nodes reach each other only when the target is reachable by other nodes."
+const emptyHint = "Your keys reach every node; peer nodes reach each other only when the target is shared."
 
 func (m Model) nodesView(W int) string {
 	t := m.theme
@@ -251,24 +283,24 @@ func (m Model) nodesView(W int) string {
 				t.Muted.Render(". "+emptyHint)),
 		}, "\n")
 	}
-	// Which node, whether it is up and its OS/arch; apps are in the detail
-	// pane and the enter dialog (M3 §6).
+	// Which node, whether it is up and its OS/arch; the public key is in the
+	// detail block below.
 	cells := func(i int) ([]string, bool) {
 		mem := rows[i]
 		n, on := m.onlineNode(mem)
 		if !on {
-			return []string{m.you(mem), "○ offline", ""}, false
+			return []string{m.you(mem), "", "○ offline"}, false
 		}
-		return []string{m.you(mem), "● online", n.Platform}, true
+		return []string{m.you(mem), n.Platform, "● online"}, true
 	}
-	return m.table(W, []string{"NAME", "STATUS", "OS"}, []int{18, 11},
+	return m.table(W, []string{"NAME", "OS", "STATUS"}, []int{18, 12},
 		len(rows), cells, func(i int) string { return m.nodeDetail(rows[i], W) })
 }
 
 func (m Model) nodeDetail(mem store.Member, W int) string {
 	t := m.theme
 	cmd := t.Accent.UnsetBold()
-	row := func(label, val string) string { return t.Muted.Render(padRight(label, 10)) + val }
+	row := func(label, val string) string { return t.Muted.Render(padRight(label, detailLabelW)) + val }
 	n, on := m.onlineNode(mem)
 	var lines []string
 	if on {
@@ -276,16 +308,40 @@ func (m Model) nodeDetail(mem store.Member, W int) string {
 	} else {
 		lines = append(lines, row("start", cmd.Render(m.connectCmd())+t.Muted.Render("  (on "+mem.Name+")")))
 	}
-	reach := "your keys only"
+	// visibility is the terse state: isolated (your keys only) or shared
+	// (peer nodes may reach it too). The add/edit form explains it.
+	vis := "isolated"
 	if mem.Reachable {
-		reach = "your keys and other nodes"
+		vis = "shared"
 	}
-	lines = append(lines, row("reach", t.Text.Render(reach)+t.Muted.Render("  r toggles")))
+	lines = append(lines, row("visibility", t.Text.Render(vis)+t.Muted.Render("  r toggles")))
 	if on && n.Shell != "" {
 		lines = append(lines, row("shell", t.Text.Render(truncate(n.Shell, W-10))))
 	}
-	lines = append(lines, row("key", t.Text.Render(truncate(mem.Fingerprint(), W-10))))
+	lines = append(lines, m.keyBlock("key", mem.Key, max(W-detailLabelW, 10), max(bodyH-8, 1)))
 	return strings.Join(lines, "\n")
+}
+
+// keyBlock wraps a public key under a muted label, aligning continuation
+// lines with the label column. The key is capped at maxKey lines (ending in
+// an ellipsis when truncated) so a long key cannot grow the detail block and
+// move the rest of the layout.
+func (m Model) keyBlock(label, key string, kw, maxKey int) string {
+	t := m.theme
+	lines := wrapText(key, kw)
+	if maxKey >= 1 && len(lines) > maxKey {
+		lines = lines[:maxKey]
+		lines[maxKey-1] = truncate(lines[maxKey-1], kw-1)
+	}
+	var b strings.Builder
+	b.WriteString(t.Muted.Render(padRight(label, detailLabelW)))
+	b.WriteString(t.Text.Render(lines[0]))
+	for _, cont := range lines[1:] {
+		b.WriteString("\n")
+		b.WriteString(strings.Repeat(" ", detailLabelW))
+		b.WriteString(t.Text.Render(cont))
+	}
+	return b.String()
 }
 
 // devicesView lists what may use the room — ssh keys and paired browsers —
@@ -303,40 +359,47 @@ func (m Model) devicesView(W int) string {
 	return m.table(W, []string{"NAME", "TYPE", "STATUS"}, []int{18, 10},
 		len(rows), cells, func(i int) string {
 			mem := rows[i]
-			label := func(s string) string { return t.Muted.Render(padRight(s, 10)) }
-			kw := max(W-10, 10)
-			key := wrapText(mem.Key, kw)
-			lines := []string{label("key") + t.Text.Render(key[0])}
-			for _, cont := range key[1:] {
-				lines = append(lines, strings.Repeat(" ", 10)+t.Text.Render(cont))
-			}
-			lines = append(lines, label("added")+t.Text.Render(mem.Added.Local().Format("2006-01-02")))
+			// Cap the key so the metadata rows and a few list rows stay visible.
+			lines := []string{m.keyBlock("key", mem.Key, max(W-detailLabelW, 10), max(bodyH-7, 1))}
+			lines = append(lines,
+				t.Muted.Render(padRight("added", detailLabelW))+t.Text.Render(mem.Added.Local().Format("2006-01-02")),
+				t.Muted.Render(padRight("last seen", detailLabelW))+t.Text.Render(m.lastSeen(mem)),
+			)
 			return strings.Join(lines, "\n")
 		})
 }
 
-// deviceStatus is a paired browser's presence: it is "connected" while its
-// relay socket is open, and remembered after it closes.
+// deviceStatus is a paired browser's presence: it is online while its relay
+// socket is open, and offline after it closes.
 func (m Model) deviceStatus(mem store.Member) string {
-	on, last := m.mesh.DeviceSeen(mem.Key)
-	return m.presence(on, last)
+	on, _ := m.mesh.DeviceSeen(mem.Key)
+	return m.presence(on)
 }
 
-// sshStatus is an ssh key's presence: it is "connected" while it has an open
-// SSH connection (the TUI, a command, `ssh -J`, or a node's tunnel).
+// sshStatus is an ssh key's presence: it is online while it has an open SSH
+// connection (the TUI, a command, `ssh -J`, or a node's tunnel).
 func (m Model) sshStatus(mem store.Member) string {
-	on, last := m.mesh.SSHSeen(mem.Key)
-	return m.presence(on, last)
+	on, _ := m.mesh.SSHSeen(mem.Key)
+	return m.presence(on)
 }
 
-func (m Model) presence(connected bool, last time.Time) string {
-	switch {
-	case connected:
-		return "● connected"
-	case last.IsZero():
-		return "○ not seen yet"
+func (m Model) presence(connected bool) string {
+	if connected {
+		return "● online"
 	}
-	return "○ seen " + ago(m.now.Sub(last))
+	return "○ offline"
+}
+
+// lastSeen describes when a paired browser was last online.
+func (m Model) lastSeen(mem store.Member) string {
+	on, last := m.mesh.DeviceSeen(mem.Key)
+	switch {
+	case on:
+		return "now"
+	case last.IsZero():
+		return "never"
+	}
+	return ago(m.now.Sub(last))
 }
 
 func ago(d time.Duration) string {
@@ -389,7 +452,7 @@ func (m Model) formView(W int) string {
 		if m.focus == fieldReach {
 			st = t.Accent
 		}
-		lines = append(lines, label(fieldReach, "Access")+st.Render(box+" reachable by other nodes"))
+		lines = append(lines, label(fieldReach, "Access")+st.Render(box+" shared with peer nodes"))
 	}
 	lines = append(lines, "")
 	switch {
@@ -397,7 +460,7 @@ func (m Model) formView(W int) string {
 		lines = append(lines, t.Bad.Render("✗ "+m.formErr))
 	case nodeTab:
 		lines = append(lines,
-			t.Muted.Render("Your keys always reach it; check to let other nodes in too."),
+			t.Muted.Render("Your keys always reach it. Sharing also lets peer nodes reach it."),
 			"",
 			t.Muted.Render("Then on that node: ")+t.Accent.UnsetBold().Render(m.connectCmd()))
 	default:
@@ -460,7 +523,7 @@ func (m Model) helpView(W int) string {
 		row("copy files", cmd("scp -J "+j+" file <name>:~/")),
 		row("ssh_config clash", cmd("ssh -J "+j+" node+<name>")),
 		row("connect a node", cmd(m.connectCmd())),
-		row("toggle reachable", t.Key.Render("r")+t.Muted.Render("  let other nodes in (your keys always)")),
+		row("visibility", t.Key.Render("r")+t.Muted.Render("  share with peer nodes")),
 		row("room info", cmd(m.sshCmd+" info")),
 		row("pair a browser", t.Key.Render("p")+t.Muted.Render("  on the devices tab: link + QR; approve it here")),
 		row("close room", t.Key.Render("x")+t.Muted.Render("  revokes every key")),
