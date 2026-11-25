@@ -26,6 +26,8 @@ type Status =
 const enc = new TextEncoder();
 const FONT_KEY = "tunn.font";
 const LINE_KEY = "tunn.line";
+/** A path as one shell word: as is when safe, else single-quoted. */
+const shellWord = (p: string) => (/^[\w@%+=:,./-]+$/.test(p) ? p : `'${p.replace(/'/g, `'\\''`)}'`);
 const storedFont = () => Number(localStorage.getItem(FONT_KEY)) || 0;
 const dim = (s: string) => enc.encode(`\r\n\x1b[2m${s}\x1b[0m\r\n`);
 
@@ -60,6 +62,9 @@ export function Terminal(p: { name: string; room: Msg; device: Device; relay: st
   const lineEl = useRef<HTMLTextAreaElement>(null);
   const [keyboard, setKeyboard] = useState(false); // a text field on this page has the focus
   const [note, setNote] = useState("");
+  const [uploading, setUploading] = useState(false);
+  const [dropping, setDropping] = useState(false);
+  const picker = useRef<HTMLInputElement>(null);
 
   const node = (): Node | undefined => roomRef.current.nodes?.find((n) => n.name === p.name);
   const n = node();
@@ -141,6 +146,9 @@ export function Terminal(p: { name: string; room: Msg; device: Device; relay: st
     }).then((t) => {
       if (!alive) return t.dispose();
       widget.current = t;
+      // wterm focuses itself on init. A phone raises no keyboard for that, so
+      // the focus would only mislead: the page would think the keyboard is up.
+      if (touchRef.current) t.blur();
       void start();
     });
     document.title = p.name;
@@ -161,23 +169,34 @@ export function Terminal(p: { name: string; room: Msg; device: Device; relay: st
     }
   }, [status, n?.online]);
 
-  // Which field holds the focus decides whether the soft keyboard is up.
+  // The soft keyboard is up when a field here has the focus and the visible
+  // area shrank for it (a focus without a tap raises no keyboard on iOS, and
+  // neither does one with a hardware keyboard attached).
   useEffect(() => {
-    const check = () =>
-      window.setTimeout(() => {
+    const vv = window.visualViewport;
+    let t = 0;
+    const check = () => {
+      window.clearTimeout(t);
+      t = window.setTimeout(() => {
         const a = document.activeElement;
-        setKeyboard(!!a && !!page.current?.contains(a) && (a.tagName === "TEXTAREA" || a.tagName === "INPUT"));
-      });
+        const field = !!a && !!page.current?.contains(a) && (a.tagName === "TEXTAREA" || a.tagName === "INPUT");
+        const shrunk = !vv || window.innerHeight - vv.height > 120;
+        setKeyboard(field && shrunk);
+      }, 50);
+    };
     document.addEventListener("focusin", check);
     document.addEventListener("focusout", check);
+    vv?.addEventListener("resize", check);
     return () => {
+      window.clearTimeout(t);
       document.removeEventListener("focusin", check);
       document.removeEventListener("focusout", check);
+      vv?.removeEventListener("resize", check);
     };
   }, []);
 
   useEffect(() => {
-    if (!note) return;
+    if (!note || uploading) return;
     const id = window.setTimeout(() => setNote(""), 2500);
     return () => window.clearTimeout(id);
   }, [note]);
@@ -194,8 +213,11 @@ export function Terminal(p: { name: string; room: Msg; device: Device; relay: st
   }
 
   function toggleKeyboard() {
-    if (keyboard) (document.activeElement as HTMLElement | null)?.blur();
-    else if (line) lineEl.current?.focus();
+    const a = document.activeElement as HTMLElement | null;
+    if (keyboard) return a?.blur();
+    // Focused without a keyboard (dismissed by the system): focus again, from this tap, to raise it.
+    a?.blur();
+    if (line) lineEl.current?.focus();
     else widget.current?.focus();
   }
 
@@ -241,6 +263,75 @@ export function Terminal(p: { name: string; room: Msg; device: Device; relay: st
       f.setSelectionRange(f.value.length, f.value.length);
     });
   }
+
+  // Files (a screenshot for an agent, say) go to the node end-to-end; its
+  // path then goes where the typing goes: the input line, else the terminal.
+  async function attach(files: File[]) {
+    const s = sess.current;
+    if (!files.length) return;
+    if (!s || statusRef.current !== "open") return setNote("Not connected");
+    setUploading(true);
+    try {
+      for (const f of files) {
+        const name = f.name || "pasted.png";
+        setNote(`Sending ${name}…`);
+        const data = new Uint8Array(await f.arrayBuffer());
+        const path = shellWord(
+          await s.upload(name, data, (sent) => setNote(`Sending ${name}… ${Math.round((100 * sent) / (data.length || 1))}%`)),
+        );
+        if (line && touchRef.current) {
+          setDraft((d) => d + (d && !d.endsWith(" ") ? " " : "") + path + " ");
+        } else {
+          widget.current?.paste(path + " ");
+        }
+        setNote(`Attached ${name}`);
+      }
+    } catch (e) {
+      setNote(`Couldn't send: ${(e as Error).message}`);
+    } finally {
+      setUploading(false);
+    }
+  }
+
+  // Desktop: paste an image, or drop files, onto the terminal.
+  useEffect(() => {
+    const box = page.current;
+    if (!box) return;
+    const filesOf = (dt: DataTransfer | null) => Array.from(dt?.files ?? []);
+    const onPaste = (e: ClipboardEvent) => {
+      const files = filesOf(e.clipboardData);
+      // Text wins: a copied file in some apps carries its name as text too.
+      if (!files.length || e.clipboardData?.getData("text/plain")) return;
+      e.preventDefault();
+      e.stopImmediatePropagation();
+      void attach(files);
+    };
+    const hasFiles = (e: DragEvent) => !!e.dataTransfer?.types.includes("Files");
+    const onDragOver = (e: DragEvent) => {
+      if (!hasFiles(e)) return;
+      e.preventDefault();
+      setDropping(true);
+    };
+    const onDragLeave = (e: DragEvent) => {
+      if (!box.contains(e.relatedTarget as globalThis.Node | null)) setDropping(false);
+    };
+    const onDrop = (e: DragEvent) => {
+      setDropping(false);
+      if (!hasFiles(e)) return;
+      e.preventDefault();
+      void attach(filesOf(e.dataTransfer));
+    };
+    box.addEventListener("paste", onPaste, true);
+    box.addEventListener("dragover", onDragOver);
+    box.addEventListener("dragleave", onDragLeave);
+    box.addEventListener("drop", onDrop);
+    return () => {
+      box.removeEventListener("paste", onPaste, true);
+      box.removeEventListener("dragover", onDragOver);
+      box.removeEventListener("dragleave", onDragLeave);
+      box.removeEventListener("drop", onDrop);
+    };
+  });
 
   function zoom(step: number) {
     const cur = Number(getComputedStyle(el.current!).getPropertyValue("--term-font-size").replace("px", "")) || 14;
@@ -308,6 +399,16 @@ export function Terminal(p: { name: string; room: Msg; device: Device; relay: st
           <button type="button" class="tb" aria-label="Larger text" onClick={() => zoom(1)}>
             <span class="aa">A</span>
           </button>
+          <button
+            type="button"
+            class="tb"
+            aria-label="Attach image"
+            disabled={uploading}
+            onPointerDown={(e) => e.preventDefault()}
+            onClick={() => picker.current?.click()}
+          >
+            <Icon name="image" />
+          </button>
           <button type="button" class="tb" aria-label="Paste" onPointerDown={(e) => e.preventDefault()} onClick={() => void paste()}>
             <Icon name="paste" />
           </button>
@@ -327,6 +428,23 @@ export function Terminal(p: { name: string; room: Msg; device: Device; relay: st
         <div class="term" ref={el} />
         {!touch && <span class={"termstatus badge " + badge.cls + (idle ? " idle" : "")}>{badge.text}</span>}
         {note && <div class="toast" role="status">{note}</div>}
+        {dropping && (
+          <div class="dropzone">
+            <span>Drop to send to {p.name}</span>
+          </div>
+        )}
+        <input
+          ref={picker}
+          type="file"
+          accept="image/*"
+          multiple
+          hidden
+          onChange={(e) => {
+            const files = Array.from(e.currentTarget.files ?? []);
+            e.currentTarget.value = "";
+            void attach(files);
+          }}
+        />
         {overlay && (
           <div class="overlay">
             <div class="box">
