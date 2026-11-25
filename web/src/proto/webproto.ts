@@ -81,15 +81,8 @@ export const FrameExit = 4;
 export const FramePing = 5;
 export const FramePong = 6;
 export const FrameError = 7;
-// File uploads: the node saves the file and answers with its path.
-export const FrameFileStart = 8; // id u32, size u64, name
-export const FrameFileData = 9; // id u32, bytes
-export const FrameFileEnd = 10; // id u32
-export const FrameFileDone = 11; // id u32, saved path
-export const FrameFileFail = 12; // id u32, message
-
-/** The largest file a node accepts. */
-export const MAX_FILE = 64 << 20;
+/** Sent first instead of FrameOpen: the stream carries SFTP (v3) in FrameData both ways. */
+export const FrameSFTP = 8;
 
 export interface Size {
   cols: number;
@@ -113,27 +106,4 @@ export function encodeExit(code: number): Uint8Array {
   const b = new Uint8Array(4);
   new DataView(b.buffer).setInt32(0, code);
   return b;
-}
-
-export function encodeFileStart(id: number, size: number, name: string): Uint8Array {
-  const n = new TextEncoder().encode(name);
-  const b = new Uint8Array(12 + n.length);
-  const v = new DataView(b.buffer);
-  v.setUint32(0, id);
-  v.setBigUint64(4, BigInt(size));
-  b.set(n, 12);
-  return b;
-}
-
-/** The payload of FrameFileData / End / Done / Fail: an upload id, then bytes. */
-export function encodeFileMsg(id: number, p: Uint8Array = new Uint8Array(0)): Uint8Array {
-  const b = new Uint8Array(4 + p.length);
-  new DataView(b.buffer).setUint32(0, id);
-  b.set(p, 4);
-  return b;
-}
-
-export function decodeFileMsg(b: Uint8Array): { id: number; payload: Uint8Array } {
-  if (b.length < 4) throw new Error("bad file frame");
-  return { id: new DataView(b.buffer, b.byteOffset, 4).getUint32(0), payload: b.subarray(4) };
 }
