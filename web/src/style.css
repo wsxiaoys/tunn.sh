@@ -12,7 +12,6 @@
   --notice-bg: #2a2410;
   --notice-fg: #e8d48a;
   --scrim: rgba(10, 10, 10, 0.72);
-  --backdrop: rgba(22, 22, 22, 0.6);
   --mono: "SF Mono", Menlo, Consolas, "DejaVu Sans Mono", monospace;
   color-scheme: dark;
 
@@ -51,7 +50,6 @@
   --notice-bg: #fbf3d6;
   --notice-fg: #6b5410;
   --scrim: rgba(246, 246, 244, 0.8);
-  --backdrop: rgba(255, 255, 255, 0.65);
   color-scheme: light;
 
   --term-color-0: #383a42;
@@ -258,26 +256,6 @@ button.primary {
   display: flex;
   flex-direction: column;
   height: 100%;
-}
-.termback {
-  position: absolute;
-  top: 8px;
-  left: 8px;
-  z-index: 2;
-  display: grid;
-  place-items: center;
-  width: 28px;
-  height: 28px;
-  border-radius: 6px;
-  color: var(--muted);
-  background: var(--backdrop);
-  text-decoration: none;
-  font-size: 16px;
-  opacity: 0.45;
-}
-.termback:hover {
-  color: var(--text);
-  opacity: 1;
 }
 .termstatus {
   position: absolute;
