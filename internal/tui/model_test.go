@@ -517,3 +517,26 @@ func TestPairBrowser(t *testing.T) {
 		t.Fatal("esc should cancel the link")
 	}
 }
+
+// The pairing QR code is shown whole or not at all: a clipped code doesn't scan.
+func TestPairQRWhole(t *testing.T) {
+	link := func(s string) string { return "https://app.tunn.sh/pair#t=" + s }
+	rows := lipgloss.Height(qrBlock(link("L5UHzfIr7sIRU3CcG7dkYQ")))
+	for _, h := range []int{26, 40} {
+		m, _ := newTestModel(t, 100, h)
+		m = m.WithPairing(pair.New(), link)
+		out := send(m, keyPress("2"), keyPress("a"), keyPress("down"), keyPress("enter")).render()
+		if got := strings.Count(out, "▀"+"\x1b[0m"); got != rows {
+			t.Fatalf("height %d: %d of %d QR rows shown\n%s", h, got, rows, out)
+		}
+		if lipgloss.Height(out) > h {
+			t.Fatalf("height %d: frame is %d lines", h, lipgloss.Height(out))
+		}
+	}
+	m, _ := newTestModel(t, 100, 24)
+	m = m.WithPairing(pair.New(), link)
+	out := send(m, keyPress("2"), keyPress("a"), keyPress("down"), keyPress("enter")).render()
+	if strings.Contains(out, "▀") || !strings.Contains(out, "enlarge the terminal") {
+		t.Fatalf("a short terminal should get the link without a code\n%s", out)
+	}
+}
