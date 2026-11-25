@@ -350,9 +350,9 @@ func TestCloseRoom(t *testing.T) {
 
 func TestCopyCommand(t *testing.T) {
 	m, _ := newTestModel(t, 100, 30)
-	_, cmd := m.Update(keyPress("c"))
+	_, cmd := m.Update(keyPress(" "))
 	if cmd == nil {
-		t.Fatal("c should copy")
+		t.Fatal("space should copy")
 	}
 	if got := fmt.Sprint(cmd()); !strings.Contains(got, "ssh tunn.sh connect | sh") {
 		t.Errorf("clipboard = %q", got)

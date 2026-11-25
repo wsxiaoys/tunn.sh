@@ -74,7 +74,7 @@ func defaultKeys() keyMap {
 		Two:    key.NewBinding(key.WithKeys("2"), key.WithHelp("2", "devices")),
 		Up:     key.NewBinding(key.WithKeys("up", "k"), key.WithHelp("↑/k", "up")),
 		Down:   key.NewBinding(key.WithKeys("down", "j"), key.WithHelp("↓/j", "down")),
-		Copy:   key.NewBinding(key.WithKeys("c"), key.WithHelp("c", "copy")),
+		Copy:   key.NewBinding(key.WithKeys("space", " "), key.WithHelp("space", "copy")),
 		Add:    key.NewBinding(key.WithKeys("a", "+"), key.WithHelp("a", "add")),
 		Pair:   key.NewBinding(key.WithKeys("p"), key.WithHelp("p", "pair browser")),
 		Edit:   key.NewBinding(key.WithKeys("e"), key.WithHelp("e", "edit")),
