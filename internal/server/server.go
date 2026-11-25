@@ -190,6 +190,7 @@ func (s *Server) writeHelp(w io.Writer) {
 	fmt.Fprintln(w)
 	fmt.Fprintln(w, "Note: ssh -J forwards to the *resolved* HostName, so a matching Host entry")
 	fmt.Fprintln(w, "in your ~/.ssh/config (e.g. \"Host gpu-1\") changes the target node.")
+	fmt.Fprintln(w, "Use node+<name> (ssh -J "+j+" node+gpu-1) to bypass it.")
 }
 
 // connectOpts are the flags of `ssh tunn.sh connect …`.

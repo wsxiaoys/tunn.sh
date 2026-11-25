@@ -332,6 +332,34 @@ func TestMesh(t *testing.T) {
 		}
 	})
 
+	// A `Host gpu` block in ssh_config rewrites the forward target; the
+	// node+<name> form is immune.
+	t.Run("ssh_config clash", func(t *testing.T) {
+		base, _ := os.ReadFile(m.cfg["mac"])
+		cfg := filepath.Join(m.dir, "clash.ssh_config")
+		os.WriteFile(cfg, append([]byte("LogLevel INFO\nHost gpu\n  HostName 4.tcp.example.invalid\n  Port 12795\n"), base...), 0o600)
+		run := func(target string) result {
+			ctx, cancel := context.WithTimeout(context.Background(), 30*time.Second)
+			defer cancel()
+			var out, errb bytes.Buffer
+			cmd := exec.CommandContext(ctx, "ssh", "-F", cfg, "-J", host, target, "echo via-prefix")
+			cmd.Stdout, cmd.Stderr = &out, &errb
+			err := cmd.Run()
+			code := 0
+			if ee, ok := err.(*exec.ExitError); ok {
+				code = ee.ExitCode()
+			}
+			return result{out.String(), errb.String(), code}
+		}
+		if r := run("gpu"); r.code == 0 || !strings.Contains(r.stderr, "4.tcp.example.invalid") ||
+			!strings.Contains(r.stderr, "node+<name>") {
+			t.Fatalf("bare name with a clash should explain itself: %+v", r)
+		}
+		if r := run("node+gpu"); r.code != 0 || r.stdout != "via-prefix\n" {
+			t.Fatalf("node+gpu: %+v", r)
+		}
+	})
+
 	t.Run("stdin script", func(t *testing.T) {
 		r := m.run("mac", "ssh", "echo $((6*7))\nexit 0\n", "-J", host, "gpu", "sh -s")
 		if r.code != 0 || strings.TrimSpace(r.stdout) != "42" {

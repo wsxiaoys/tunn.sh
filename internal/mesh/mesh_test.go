@@ -217,6 +217,9 @@ func TestResolvePermissions(t *testing.T) {
 	}{
 		{f.admin, "mac", nil},
 		{f.admin, "GPU", nil},
+		{f.admin, "node+mac", nil},
+		{f.mac, "node+gpu", nil},
+		{f.gpu, "node+mac", ErrDenied},
 		{f.mac, "gpu", nil}, // reachable
 		{f.cpu, "gpu", nil}, // offline caller doesn't matter
 		{f.gpu, "mac", ErrDenied},

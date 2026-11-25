@@ -315,10 +315,11 @@ line.
   `agent`, `agent+<name>`, `box+<name>` are gone. `ErrAmbiguous` goes away.
 - **Caveat — bare names and ssh_config.** `ssh -J` sends the *resolved*
   `HostName`. If the user's `~/.ssh/config` has a `Host gpu-1` entry (or a
-  `Host *` rewriting `HostName`), the forward target changes. Documented in
-  `ssh tunn.sh help`;
-  the `box+` prefix was immune to this. Consider keeping an explicit
-  `node+<name>` form if it bites.
+  `Host *` rewriting `HostName`), the forward target changes. It bit in
+  practice (a `Host tinybox` → ngrok entry), so the explicit **`node+<name>`**
+  form is accepted too and is immune; the "unknown target" error quotes the
+  target tunn.sh actually received and points at `node+<name>`. Also in
+  `ssh tunn.sh help` and the TUI help.
 - **`--shell` plumbing.** `connect`'s argument string arrives as one SSH exec
   string, so the server needs a small shell-word parser for `--shell '<cmd>'`
   (today it only matches `--daemon`) and must re-quote the value with `shq`
@@ -383,7 +384,7 @@ M1 decisions D1–D4, D8, D10–D13 stand (see archive). M2 changes:
 | D15 | **Per-node `reachable` switch, default off; admins reach all.** Supersedes D7. | Keeps the one property that mattered (a compromised compute node can't reach your laptop) with one boolean. |
 | D16 | **All policy in one `Allowed()`**, feeding both `Resolve` and `CallerKeys`. | Outer and inner enforcement can't drift; groups / rules later replace one function. |
 | D17 | **Plain login = login shell; `connect --shell` sets a per-node default.** | tunn.sh stops knowing about terminal muxes; users pick herdr / zellij / tmux themselves. |
-| D18 | **Addressing by bare node name**; `agent` / `box+` forms removed, no aliases. | No roles left to encode; shortest command. Watch ssh_config `HostName` collisions. |
+| D18 | **Addressing by bare node name**, with `node+<name>` as the explicit form; `agent` / `box+` forms removed. | No roles left to encode; shortest command. `node+` bypasses ssh_config `HostName` collisions. |
 | D19 | **Local app probe, port forwarding, app shell and relay gateway move to M3.** | A probe with nothing to consume it is premature; M2 stays node unification + `--shell`. |
 | D20 | **No backward compatibility** (protocol, room files, CLI). | Developing interface; migrations and aliases cost more than recreating a room. |
 | D21 | **Trust the server; self-hosting is the answer** — no node allowlists, no tailnet-lock-style signing, no host-key printing. | Removing the server from the trust base needs a user-held signing step per change, which conflicts with zero-install admins; the cheap alternatives add little. |
