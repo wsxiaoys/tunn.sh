@@ -63,6 +63,7 @@ type mesh struct {
 	t    *testing.T
 	dir  string
 	port int
+	web  int               // relay.tunn.sh (HTTP/WebSocket) port
 	cfg  map[string]string // identity → ssh config file
 	pub  map[string]string // identity → public key line
 	logs map[string]*syncBuf
@@ -104,6 +105,7 @@ type member struct {
 	Node      bool   `json:"node,omitempty"`
 	Reachable bool   `json:"reachable,omitempty"`
 	Admin     bool   `json:"admin,omitempty"`
+	Device    bool   `json:"device,omitempty"`
 }
 
 // newMesh starts a server with one room: admin "admin", node "mac"
@@ -115,10 +117,10 @@ func newMesh(t *testing.T) *mesh {
 // newMeshWith is newMesh with the room's members adjusted by edit.
 func newMeshWith(t *testing.T, edit func([]member) []member) *mesh {
 	t.Helper()
-	m := &mesh{t: t, dir: t.TempDir(), port: freePort(t),
+	m := &mesh{t: t, dir: t.TempDir(), port: freePort(t), web: freePort(t),
 		cfg: map[string]string{}, pub: map[string]string{}, logs: map[string]*syncBuf{}}
 
-	for _, id := range []string{"admin", "mac", "gpu", "auto", "stranger"} {
+	for _, id := range []string{"admin", "mac", "gpu", "auto", "stranger", "browser"} {
 		key := filepath.Join(m.dir, id)
 		run(t, "ssh-keygen", "-t", "ed25519", "-N", "", "-q", "-C", id+"@e2e", "-f", key)
 		b, _ := os.ReadFile(key + ".pub")
@@ -147,6 +149,7 @@ Host *
 			{Name: "mac", Key: strip(m.pub["mac"]), Node: true},
 			{Name: "gpu", Key: strip(m.pub["gpu"]), Node: true, Reachable: true},
 			{Name: "node-auto", NameAuto: true, Key: strip(m.pub["auto"]), Node: true},
+			{Name: "chrome-e2e", Key: strip(m.pub["browser"]), Device: true},
 		}),
 	}
 	b, _ := json.Marshal(room)
@@ -178,7 +181,9 @@ Host *
 		"--rooms", data,
 		"--key", filepath.Join(m.dir, "host_ed25519"),
 		"--clients", clients,
-		"--public", host)
+		"--public", host,
+		"--web-addr", fmt.Sprintf("127.0.0.1:%d", m.web),
+		"--web-origin", webOrigin)
 	srv.Stdout, srv.Stderr = srvLog, srvLog
 	if err := srv.Start(); err != nil {
 		t.Fatal(err)

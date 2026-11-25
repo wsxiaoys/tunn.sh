@@ -1,0 +1,190 @@
+package tui
+
+import (
+	"fmt"
+	"strings"
+	"time"
+
+	tea "charm.land/bubbletea/v2"
+	"charm.land/lipgloss/v2"
+	"rsc.io/qr"
+
+	"tunn.sh/internal/pair"
+)
+
+// WithPairing enables `p` (pair a browser, PLAN-M4 §4): links come from reg
+// and are formatted by link (the page URL with the secret in its #fragment).
+func (m Model) WithPairing(reg *pair.Registry, link func(secret string) string) Model {
+	m.pairReg, m.pairLink = reg, link
+	return m
+}
+
+// openPair creates a fresh pairing link and shows the dialog.
+func (m Model) openPair() (tea.Model, tea.Cmd) {
+	if m.pairReg == nil {
+		m.setFlash("error: browser pairing is off on this server (no --web-addr)")
+		return m, nil
+	}
+	if m.link != nil {
+		m.link.Cancel()
+	}
+	m.link = m.pairReg.Create(m.roomID)
+	m.mode = modePair
+	return m, nil
+}
+
+// closePair cancels the link; a waiting browser is told.
+func (m Model) closePair() Model {
+	if m.link != nil {
+		m.link.Cancel()
+		m.link = nil
+	}
+	m.mode = modeNormal
+	return m
+}
+
+func (m Model) pairKey(msg tea.KeyPressMsg) (tea.Model, tea.Cmd) {
+	l := m.link
+	if l == nil {
+		m.mode = modeNormal
+		return m, nil
+	}
+	claim, pending := l.Pending()
+	switch msg.String() {
+	case "esc", "q":
+		return m.closePair(), nil
+	case "c":
+		url := m.pairLink(l.Secret)
+		m.setFlash("copied the pairing link")
+		return m, tea.SetClipboard(url)
+	case "r":
+		if l.Done() {
+			return m.openPair()
+		}
+	case "y", "Y":
+		if !pending {
+			return m, nil
+		}
+		var name string
+		err := l.Approve(func(c pair.Claim) (string, error) {
+			mem, err := m.mesh.AddDevice(m.roomID, c.Key, c.Label)
+			name = mem.Name
+			return mem.Name, err
+		})
+		m.link, m.mode = nil, modeNormal
+		if err != nil {
+			m.setFlash("error: " + err.Error())
+			return m, nil
+		}
+		m.refresh()
+		m.setTab(tabAccess)
+		for i, r := range m.rows() {
+			if r.Name == name {
+				m.cursor = i
+			}
+		}
+		m.setFlash("paired browser " + name + " (" + claim.Fingerprint + ")")
+	case "n", "N":
+		if pending {
+			l.Deny()
+			m.link, m.mode = nil, modeNormal
+			m.setFlash("denied the browser " + claim.Label)
+		}
+	}
+	return m, nil
+}
+
+// pairView: the link (copy / QR) and, once a browser claims it, its
+// fingerprint and the y/N decision.
+func (m Model) pairView(W int) string {
+	t := m.theme
+	l := m.link
+	if l == nil {
+		return ""
+	}
+	url := m.pairLink(l.Secret)
+	left := time.Until(l.Expires).Round(time.Second)
+	claim, pending := l.Pending()
+
+	title := t.Bold.Render("Pair a browser") + t.Muted.Render(" · room "+m.roomID)
+	var status []string
+	switch {
+	case pending:
+		status = []string{
+			t.Accent.Render("A browser wants to join:"),
+			"",
+			t.Muted.Render(padRight("name", 8)) + t.Text.Render(claim.Label),
+			t.Muted.Render(padRight("key", 8)) + t.Text.Render(claim.Fingerprint),
+			"",
+			t.Muted.Render("Check the page shows the same key."),
+			t.Key.Render("y") + t.Muted.Render(" approve   ") + t.Key.Render("n") + t.Muted.Render(" deny"),
+		}
+	case l.Done():
+		status = []string{t.Bad.Render("This link expired."), "", t.Key.Render("r") + t.Muted.Render(" new link   ") + t.Key.Render("esc") + t.Muted.Render(" close")}
+	default:
+		status = []string{
+			t.Muted.Render("Open this link in the browser,"),
+			t.Muted.Render("or scan the code with a phone."),
+			"",
+			t.Muted.Render(fmt.Sprintf("Single use · expires in %d:%02d", int(left.Minutes()), int(left.Seconds())%60)),
+			"",
+			t.Muted.Render("Waiting for a browser…"),
+		}
+	}
+
+	out := []string{title, "", t.Accent.UnsetBold().Render(url), ""}
+	code := ""
+	if !pending && !l.Done() && (m.h == 0 || m.h >= 32) {
+		code = qrBlock(url)
+	}
+	if code == "" {
+		if !pending && !l.Done() {
+			status = append(status, "", t.Subtle.Render("(enlarge the terminal for a QR code)"))
+		}
+		return strings.Join(append(out, status...), "\n")
+	}
+	side := lipgloss.NewStyle().PaddingLeft(2).Width(max(W-lipgloss.Width(code)-1, 10)).
+		Render(strings.Join(status, "\n"))
+	return strings.Join(out, "\n") + "\n" + lipgloss.JoinHorizontal(lipgloss.Top, code, side)
+}
+
+// qrBlock renders text as a QR code with half blocks, black on white
+// regardless of the terminal theme (scanners need dark-on-light).
+func qrBlock(text string) string {
+	c, err := qr.Encode(text, qr.L)
+	if err != nil {
+		return ""
+	}
+	const quiet = 2
+	n := c.Size + 2*quiet
+	black := func(x, y int) bool {
+		x, y = x-quiet, y-quiet
+		return x >= 0 && y >= 0 && x < c.Size && y < c.Size && c.Black(x, y)
+	}
+	const (
+		fgBlack = "\x1b[30m"
+		fgWhite = "\x1b[97m"
+		bgBlack = "\x1b[40m"
+		bgWhite = "\x1b[107m"
+		reset   = "\x1b[0m"
+	)
+	var b strings.Builder
+	for y := 0; y < n; y += 2 {
+		for x := 0; x < n; x++ {
+			top, bot := black(x, y), y+1 < n && black(x, y+1)
+			fg, bg := fgWhite, bgWhite
+			if top {
+				fg = fgBlack
+			}
+			if bot {
+				bg = bgBlack
+			}
+			b.WriteString(fg + bg + "▀")
+		}
+		b.WriteString(reset)
+		if y+2 < n {
+			b.WriteByte('\n')
+		}
+	}
+	return b.String()
+}

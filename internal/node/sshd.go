@@ -15,7 +15,11 @@ import (
 	"sync"
 	"time"
 
+	"github.com/flynn/noise"
 	"golang.org/x/crypto/ssh"
+
+	"tunn.sh/internal/proto"
+	"tunn.sh/internal/webnoise"
 )
 
 // innerServer is the embedded SSH server terminating callers' end-to-end
@@ -26,14 +30,27 @@ type innerServer struct {
 	shell   string  // --shell: command for plain interactive logins
 	apps    *prober // local apps; their loopback ports may be forwarded
 
-	mu   sync.RWMutex
-	keys map[string]bool // ssh wire-format public keys
+	noise noise.DHKey // host key in X25519 form: Noise responder static (web terminals)
+
+	mu    sync.RWMutex
+	keys  map[string]bool   // ssh wire-format public keys
+	xkeys map[[32]byte]bool // the ed25519 ones in X25519 form (web terminals)
+	webs  map[*webSession]bool
 
 	cfg *ssh.ServerConfig
 }
 
-func newInnerServer(hostKey ssh.Signer, shell string) *innerServer {
-	s := &innerServer{hostKey: hostKey, shell: shell, keys: map[string]bool{}}
+func newInnerServer(hostKey ed25519.PrivateKey, shell string) *innerServer {
+	signer, err := ssh.NewSignerFromKey(hostKey)
+	if err != nil {
+		panic(err) // a valid ed25519 key always makes a signer
+	}
+	nk, err := webnoise.Keypair(hostKey)
+	if err != nil {
+		panic(err)
+	}
+	s := &innerServer{hostKey: signer, noise: nk, shell: shell,
+		keys: map[string]bool{}, xkeys: map[[32]byte]bool{}, webs: map[*webSession]bool{}}
 	s.cfg = &ssh.ServerConfig{
 		ServerVersion: "SSH-2.0-tunn.sh-node",
 		PublicKeyCallback: func(_ ssh.ConnMetadata, key ssh.PublicKey) (*ssh.Permissions, error) {
@@ -48,21 +65,56 @@ func newInnerServer(hostKey ssh.Signer, shell string) *innerServer {
 			}}, nil
 		},
 	}
-	s.cfg.AddHostKey(hostKey)
+	s.cfg.AddHostKey(signer)
 	return s
 }
 
+// setKeys replaces the authorized caller keys. Web terminals of keys no
+// longer authorized are closed at once (a revoked browser loses its shells).
 func (s *innerServer) setKeys(lines []string) {
 	keys := map[string]bool{}
+	xkeys := map[[32]byte]bool{}
 	for _, l := range lines {
 		pk, _, _, _, err := ssh.ParseAuthorizedKey([]byte(l))
-		if err == nil {
-			keys[string(pk.Marshal())] = true
+		if err != nil {
+			continue
+		}
+		keys[string(pk.Marshal())] = true
+		if x, err := webnoise.X25519FromSSH(pk); err == nil {
+			xkeys[[32]byte(x)] = true
 		}
 	}
 	s.mu.Lock()
-	s.keys = keys
+	s.keys, s.xkeys = keys, xkeys
+	var gone []*webSession
+	for w := range s.webs {
+		if !xkeys[w.peer] {
+			gone = append(gone, w)
+		}
+	}
 	s.mu.Unlock()
+	for _, w := range gone {
+		w.close()
+	}
+}
+
+// serveStream dispatches a server-opened stream on its header (PLAN-M4 §6).
+func (s *innerServer) serveStream(c net.Conn) {
+	_ = c.SetReadDeadline(time.Now().Add(30 * time.Second))
+	h, err := proto.ReadStreamHeader(c)
+	_ = c.SetReadDeadline(time.Time{})
+	if err != nil {
+		c.Close()
+		return
+	}
+	switch h.Kind {
+	case proto.StreamSSH:
+		s.serveConn(c)
+	case proto.StreamWeb:
+		s.serveWeb(c)
+	default:
+		c.Close()
+	}
 }
 
 func (s *innerServer) hostKeyString() string {
@@ -175,11 +227,22 @@ func isLoopback(host string) bool {
 }
 
 // loadOrCreateHostKey keeps a persistent ed25519 host key in the cache dir so
-// callers' known_hosts stay valid across reconnects.
-func loadOrCreateHostKey(dir string) (ssh.Signer, error) {
+// callers' known_hosts (and browsers' pinned keys) stay valid across
+// reconnects.
+func loadOrCreateHostKey(dir string) (ed25519.PrivateKey, error) {
 	path := filepath.Join(dir, "host_ed25519")
 	if b, err := os.ReadFile(path); err == nil {
-		return ssh.ParsePrivateKey(b)
+		k, err := ssh.ParseRawPrivateKey(b)
+		if err != nil {
+			return nil, err
+		}
+		switch k := k.(type) {
+		case *ed25519.PrivateKey:
+			return *k, nil
+		case ed25519.PrivateKey:
+			return k, nil
+		}
+		return nil, fmt.Errorf("%s: not an ed25519 key", path)
 	} else if !errors.Is(err, os.ErrNotExist) {
 		return nil, err
 	}
@@ -201,5 +264,5 @@ func loadOrCreateHostKey(dir string) (ssh.Signer, error) {
 	if err := os.Rename(tmp, path); err != nil {
 		return nil, err
 	}
-	return ssh.NewSignerFromKey(priv)
+	return priv, nil
 }

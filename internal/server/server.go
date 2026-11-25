@@ -1,6 +1,10 @@
 // Package server is the tunn.sh SSH service: the Wish admin TUI, the
 // `connect` / `info` / `download` commands, the node subsystem, and the
-// `ssh -J` (direct-tcpip) blind relay.
+// `ssh -J` (direct-tcpip) blind relay. It also builds the relay.tunn.sh HTTP
+// server (internal/web) sharing the same mesh.
+//
+// Device keys (paired browsers) are refused at this SSH front door
+// (PLAN-M4 §3): they only work through the relay.
 package server
 
 import (
@@ -8,9 +12,12 @@ import (
 	"fmt"
 	"io"
 	"log"
+	"net/http"
+	"net/url"
 	"os"
 	"strings"
 	"text/tabwriter"
+	"time"
 
 	tea "charm.land/bubbletea/v2"
 	"charm.land/ssh"
@@ -19,9 +26,11 @@ import (
 	gossh "golang.org/x/crypto/ssh"
 
 	"tunn.sh/internal/mesh"
+	"tunn.sh/internal/pair"
 	"tunn.sh/internal/proto"
 	"tunn.sh/internal/store"
 	"tunn.sh/internal/tui"
+	"tunn.sh/internal/web"
 )
 
 // Config configures the server.
@@ -32,13 +41,31 @@ type Config struct {
 	ClientPath  string // single `tunn` client binary (server OS/arch)
 	ClientsDir  string // directory of tunn-<os>-<arch> binaries (overrides ClientPath)
 	Public      string // how clients reach us: "tunn.sh" or "host:port"
+
+	WebAddr     string   // relay.tunn.sh HTTP listen address ("" = off)
+	WebOrigins  []string // allowed page origins (default: AppURL's origin)
+	AppURL      string   // the page, e.g. "https://app.tunn.sh" (pairing links)
+	RelayURL    string   // how the page reaches the relay, e.g. "wss://relay.tunn.sh"
+	WebIPHeader string   // client IP header from a trusted proxy, e.g. "Fly-Client-IP"
 }
+
+// The hosted page and relay. A pairing link names the relay only when it
+// differs from DefaultRelayURL (the page's default).
+const (
+	DefaultAppURL   = "https://app.tunn.sh"
+	DefaultRelayURL = "wss://relay.tunn.sh"
+)
 
 // Server bundles the SSH server with its shared state.
 type Server struct {
 	SSH    *ssh.Server
+	Web    *http.Server // relay.tunn.sh; nil when Config.WebAddr is ""
 	Mesh   *mesh.Mesh
+	Pair   *pair.Registry
 	Public Public
+	AppURL string
+
+	relayURL string
 
 	clients *clientSet
 	tea     ssh.Handler
@@ -54,14 +81,37 @@ func New(cfg Config) (*Server, error) {
 	if err != nil {
 		return nil, err
 	}
+	if cfg.AppURL == "" {
+		cfg.AppURL = DefaultAppURL
+	}
+	cfg.AppURL = strings.TrimRight(cfg.AppURL, "/")
 	s := &Server{
-		Mesh:    mesh.New(st),
-		Public:  ParsePublic(cfg.Public),
-		clients: clients,
+		Mesh:     mesh.New(st),
+		Pair:     pair.New(),
+		Public:   ParsePublic(cfg.Public),
+		AppURL:   cfg.AppURL,
+		relayURL: cfg.RelayURL,
+		clients:  clients,
+	}
+	if cfg.WebAddr != "" {
+		origins := cfg.WebOrigins
+		if len(origins) == 0 {
+			u, err := url.Parse(cfg.AppURL)
+			if err != nil || u.Scheme == "" || u.Host == "" {
+				return nil, fmt.Errorf("bad app URL %q", cfg.AppURL)
+			}
+			origins = []string{u.Scheme + "://" + u.Host}
+		}
+		rel := web.New(web.Config{Mesh: s.Mesh, Pair: s.Pair, Origins: origins,
+			Jump: s.Public.Jump(), IPHeader: cfg.WebIPHeader})
+		s.Web = &http.Server{Addr: cfg.WebAddr, Handler: rel.Handler(), ReadHeaderTimeout: 10 * time.Second}
 	}
 	s.tea = wishtea.Middleware(func(sess ssh.Session) (tea.Model, []tea.ProgramOption) {
 		room, mem, _ := s.Mesh.Store.Lookup(sessionKey(sess))
 		m := tui.New(s.Mesh, room.ID, mem.Name, s.Public.Jump(), s.Public.SSH())
+		if s.Web != nil {
+			m = m.WithPairing(s.Pair, s.PairLink)
+		}
 		// Bubble Tea's default SIGINT/SIGTERM handlers would trap the
 		// *server's* signals while anyone is connected.
 		return m, []tea.ProgramOption{tea.WithoutSignalHandler()}
@@ -110,7 +160,30 @@ func contextKey(ctx ssh.Context) string {
 
 // ── sessions ───────────────────────────────────────────────────────────────
 
+// PairLink is the pairing URL for secret: the page's /pair with the secret
+// (and a non-default relay) in the #fragment, so neither reaches a server log.
+func (s *Server) PairLink(secret string) string {
+	frag := url.Values{"t": {secret}}
+	if s.relayURL != "" && s.relayURL != DefaultRelayURL {
+		frag.Set("relay", s.relayURL)
+	}
+	return s.AppURL + "/pair#" + frag.Encode()
+}
+
+// deviceDenied refuses a paired browser's key at the SSH front door.
+func (s *Server) deviceDenied(sess ssh.Session) bool {
+	if _, mem, ok := s.Mesh.Store.Lookup(sessionKey(sess)); ok && mem.Device {
+		fmt.Fprintf(sess.Stderr(), "tunn.sh: this key is browser device %s; it only works in %s\n", mem.Name, s.AppURL)
+		_ = sess.Exit(1)
+		return true
+	}
+	return false
+}
+
 func (s *Server) handleSession(sess ssh.Session) {
+	if s.deviceDenied(sess) {
+		return
+	}
 	args := sess.Command()
 	if len(args) == 0 {
 		s.shell(sess)
@@ -298,6 +371,9 @@ func (s *Server) cmdDownload(sess ssh.Session, args []string) int {
 
 // handleNode serves the outbound tunnel of a node.
 func (s *Server) handleNode(sess ssh.Session) {
+	if s.deviceDenied(sess) {
+		return
+	}
 	key := sessionKey(sess)
 	fp := fingerprint(sess.PublicKey())
 	log.Printf("node %s: tunnel up", fp)
@@ -323,7 +399,12 @@ func (s *Server) handleDirectTCPIP(_ *ssh.Server, _ *gossh.ServerConn, nc gossh.
 		_ = nc.Reject(gossh.ConnectionFailed, "bad forward request")
 		return
 	}
-	node, err := s.Mesh.Resolve(contextKey(ctx), d.DestAddr)
+	key := contextKey(ctx)
+	if _, mem, ok := s.Mesh.Store.Lookup(key); ok && mem.Device {
+		_ = nc.Reject(gossh.Prohibited, "browser device keys only work through "+s.AppURL)
+		return
+	}
+	node, err := s.Mesh.Resolve(key, d.DestAddr)
 	if err != nil {
 		reason := gossh.ConnectionFailed
 		if errors.Is(err, mesh.ErrDenied) {
@@ -337,7 +418,7 @@ func (s *Server) handleDirectTCPIP(_ *ssh.Server, _ *gossh.ServerConn, nc gossh.
 		return
 	}
 	go gossh.DiscardRequests(reqs)
-	_ = s.Mesh.Relay(node, ch, ch.CloseWrite)
+	_ = s.Mesh.Relay(node, proto.StreamSSH, ch, ch.CloseWrite)
 }
 
 func fingerprint(pk ssh.PublicKey) string {

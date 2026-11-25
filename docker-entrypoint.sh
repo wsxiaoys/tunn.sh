@@ -11,6 +11,13 @@
 #   TUNN_KEY      SSH host private key (default /data/host_ed25519)
 #   TUNN_CLIENTS  directory of tunn-<os>-<arch> clients (default: image path)
 #
+# relay.tunn.sh (browsers, PLAN-M4):
+#   TUNN_WEB_ADDR       relay HTTP listen address (default :8080; empty = off)
+#   TUNN_APP_URL        the web app pairing links point to (default https://app.tunn.sh)
+#   TUNN_RELAY_URL      how the web app reaches the relay (default wss://relay.tunn.sh)
+#   TUNN_WEB_ORIGIN     comma-separated allowed page origins (default: TUNN_APP_URL's)
+#   TUNN_WEB_IP_HEADER  client IP header set by the proxy (Fly: Fly-Client-IP)
+#
 # `--public` is the one flag that cannot be guessed: it is printed in every
 # `ssh -J` command and baked into the bootstrapper that nodes pipe to `sh`.
 set -eu
@@ -25,6 +32,12 @@ fi
 if command -v mountpoint >/dev/null 2>&1 && ! mountpoint -q /data; then
 	echo "tunn.sh: WARNING: /data is not a mount point; the host key and rooms will not survive a redeploy" >&2
 fi
+
+set -- --web-addr "${TUNN_WEB_ADDR-:8080}" "$@"
+[ -n "${TUNN_APP_URL:-}" ] && set -- --app-url "$TUNN_APP_URL" "$@"
+[ -n "${TUNN_RELAY_URL:-}" ] && set -- --relay-url "$TUNN_RELAY_URL" "$@"
+[ -n "${TUNN_WEB_ORIGIN:-}" ] && set -- --web-origin "$TUNN_WEB_ORIGIN" "$@"
+[ -n "${TUNN_WEB_IP_HEADER:-}" ] && set -- --web-ip-header "$TUNN_WEB_IP_HEADER" "$@"
 
 exec /usr/local/bin/tunn.sh \
 	--addr "${TUNN_ADDR:-:2222}" \

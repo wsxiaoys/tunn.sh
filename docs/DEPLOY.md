@@ -140,7 +140,37 @@ fly proxy 2222:22 --app tunn-sh
 ssh -p 2222 127.0.0.1
 ```
 
-## 7. Operating it
+## 7. Browsers: `relay.tunn.sh` and `app.tunn.sh` (M4)
+
+The relay is the same process on a second Fly service (`fly.toml`: 443 with
+the `tls` + `http` handlers → `:8080`, health check `GET /healthz`). Fly
+terminates TLS at its edge, which works on the free shared IPv4.
+
+```sh
+fly certs add relay.tunn.sh
+# DNS: relay.tunn.sh  CNAME  tunn-sh.fly.dev   (or A/AAAA to the app's IPs)
+fly certs show relay.tunn.sh        # wait for "Issued"
+curl -fsS https://relay.tunn.sh/healthz
+```
+
+The page is static (`make web-build` → `web/dist`, CI uploads it as the
+`web-dist` artifact). Host it on Cloudflare Pages:
+
+```sh
+cd web && npm ci && npm run build
+npx wrangler pages deploy dist --project-name tunn-app
+# Pages → Custom domains → app.tunn.sh   (CNAME app.tunn.sh → tunn-app.pages.dev)
+```
+
+`web/public/_headers` sets the CSP (`connect-src wss://relay.tunn.sh`) and
+`_redirects` serves `/pair`. The relay only accepts WebSockets whose `Origin`
+is `https://app.tunn.sh` (override with `TUNN_WEB_ORIGIN`; the server's
+`--app-url` / `--relay-url` defaults already match production).
+
+Verify: `ssh tunn.sh` → `2` → `p`, open the link, approve with `y`, open a
+shell from the page.
+
+## 8. Operating it
 
 ```sh
 fly deploy --app tunn-sh                    # stop → start, same volume
@@ -163,7 +193,7 @@ fly volumes snapshots list <volume-id> --app tunn-sh
   For the TUI, add `ServerAliveInterval 30` to `~/.ssh/config` if a long-idle
   session ever drops.
 
-## 8. Cost
+## 9. Cost
 
 Fly's list prices (October 2026). Machine prices are the Ashburn (`iad`) price
 times the region multiplier — Tokyo (`nrt`) is **1.308**. Volumes, snapshots
@@ -184,7 +214,7 @@ plan: the Free plan includes $5 of usage a month, Pay As You Go has no
 allowance. A regional reservation block cuts compute by 30% if you commit for a
 year, which is not worth it at this size.
 
-## 9. Troubleshooting
+## 10. Troubleshooting
 
 | Symptom | Cause |
 | --- | --- |

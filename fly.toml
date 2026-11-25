@@ -1,10 +1,12 @@
-# tunn.sh on Fly.io — one machine, one volume, global anycast on port 22.
+# tunn.sh on Fly.io — one machine, one volume, global anycast on port 22,
+# plus relay.tunn.sh (browsers, PLAN-M4) on 443.
 #
 #   fly apps create tunn-sh
 #   fly volumes create tunn_data --region nrt --size 1
 #   fly deploy
 #   fly ips list            # free anycast IPv6 serves port 22 as-is
 #   fly ips allocate-v4     # optional: only for IPv4-only clients (~$2/mo)
+#   fly certs add relay.tunn.sh   # relay: TLS at Fly's edge (works on the shared IPv4)
 #
 # Full runbook (DNS, verification, backups): docs/DEPLOY.md
 
@@ -24,6 +26,9 @@ kill_timeout = "10s"
   # What clients type: `ssh tunn.sh`, `ssh -J tunn.sh <name>`. 22 is the Fly edge
   # port; the container itself listens on 2222.
   TUNN_PUBLIC = "tunn.sh:22"
+  # relay.tunn.sh: Fly terminates TLS and passes HTTP/WebSocket to :8080.
+  TUNN_WEB_ADDR = ":8080"
+  TUNN_WEB_IP_HEADER = "Fly-Client-IP"
 
 [deploy]
   # "rolling" is the volume-aware default (canary and bluegreen are rejected for
@@ -59,3 +64,28 @@ kill_timeout = "10s"
     interval = "15s"
     timeout = "2s"
     grace_period = "10s"
+
+# relay.tunn.sh: pairing, live room state and web terminals (WebSocket).
+# Terminal bytes stay Noise-encrypted end to end inside it.
+[[services]]
+  internal_port = 8080
+  protocol = "tcp"
+  auto_stop_machines = "off"
+  auto_start_machines = false
+  min_machines_running = 1
+
+  [[services.ports]]
+    port = 443
+    handlers = ["tls", "http"]
+
+  [[services.ports]]
+    port = 80
+    handlers = ["http"]
+    force_https = true
+
+  [[services.http_checks]]
+    interval = "15s"
+    timeout = "2s"
+    grace_period = "10s"
+    method = "get"
+    path = "/healthz"

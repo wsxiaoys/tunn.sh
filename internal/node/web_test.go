@@ -1,0 +1,123 @@
+package node
+
+import (
+	"crypto/ed25519"
+	"crypto/rand"
+	"net"
+	"strings"
+	"testing"
+	"time"
+
+	"tunn.sh/internal/proto"
+	"tunn.sh/internal/webnoise"
+	"tunn.sh/internal/webproto"
+)
+
+// dialWeb opens a web stream (header + Noise IK) to srv as device key dev.
+func dialWeb(t *testing.T, srv *innerServer, dev ed25519.PrivateKey) (*webnoise.Conn, net.Conn, error) {
+	t.Helper()
+	a, b := net.Pipe()
+	go srv.serveStream(b)
+	if err := proto.WriteStreamHeader(a, proto.StreamWeb); err != nil {
+		t.Fatal(err)
+	}
+	kp, _ := webnoise.Keypair(dev)
+	_ = a.SetDeadline(time.Now().Add(5 * time.Second))
+	c, err := webnoise.Dial(a, kp, srv.noise.Public)
+	_ = a.SetDeadline(time.Time{})
+	if err != nil {
+		a.Close()
+		return nil, nil, err
+	}
+	t.Cleanup(func() { a.Close() })
+	return c, a, nil
+}
+
+// readUntil collects data frames until want appears (or exit / timeout).
+func readUntil(t *testing.T, c *webnoise.Conn, conn net.Conn, want string) (string, int, bool) {
+	t.Helper()
+	var out strings.Builder
+	_ = conn.SetReadDeadline(time.Now().Add(10 * time.Second))
+	defer conn.SetReadDeadline(time.Time{})
+	for {
+		typ, p, err := c.ReadFrame()
+		if err != nil {
+			t.Fatalf("read: %v (so far %q)", err, out.String())
+		}
+		switch typ {
+		case webproto.FrameData:
+			out.Write(p)
+			if want != "" && strings.Contains(out.String(), want) {
+				return out.String(), 0, false
+			}
+		case webproto.FrameExit:
+			code, _ := webproto.DecodeExit(p)
+			return out.String(), code, true
+		}
+	}
+}
+
+// waitPrompt waits for the shell's first output and a quiet moment: input
+// typed before an interactive shell is ready may be discarded by it.
+func waitPrompt(t *testing.T, c *webnoise.Conn, conn net.Conn) {
+	t.Helper()
+	_ = conn.SetReadDeadline(time.Now().Add(10 * time.Second))
+	if _, _, err := c.ReadFrame(); err != nil {
+		t.Fatal(err)
+	}
+	for {
+		_ = conn.SetReadDeadline(time.Now().Add(300 * time.Millisecond))
+		if _, _, err := c.ReadFrame(); err != nil {
+			break
+		}
+	}
+	_ = conn.SetReadDeadline(time.Time{})
+}
+
+func TestWebTerminal(t *testing.T) {
+	t.Setenv("SHELL", "/bin/sh")
+	srv := newInnerServer(hostKey(t), "")
+	_, dev, _ := ed25519.GenerateKey(rand.Reader)
+	_, stranger, _ := ed25519.GenerateKey(rand.Reader)
+	srv.setKeys([]string{webnoise.AuthorizedKey(dev.Public().(ed25519.PublicKey))})
+
+	if _, _, err := dialWeb(t, srv, stranger); err == nil {
+		t.Fatal("unauthorized device key completed the handshake")
+	}
+
+	c, conn, err := dialWeb(t, srv, dev)
+	if err != nil {
+		t.Fatal(err)
+	}
+	c.WriteFrame(webproto.FrameOpen, webproto.EncodeSize(webproto.Size{Cols: 100, Rows: 30}))
+	waitPrompt(t, c, conn)
+	c.WriteFrame(webproto.FrameData, []byte("stty size; echo tu''nn-$((40+2))\n"))
+	out, _, _ := readUntil(t, c, conn, "tunn-42")
+	if !strings.Contains(out, "30 100") {
+		t.Fatalf("size not applied: %q", out)
+	}
+	c.WriteFrame(webproto.FrameResize, webproto.EncodeSize(webproto.Size{Cols: 120, Rows: 40}))
+	c.WriteFrame(webproto.FrameData, []byte("stty size\n"))
+	readUntil(t, c, conn, "40 120")
+	c.WriteFrame(webproto.FrameData, []byte("exit 3\n"))
+	if _, code, exited := readUntil(t, c, conn, ""); !exited || code != 3 {
+		t.Fatalf("exit = %d %v", code, exited)
+	}
+
+	// Revoking the key closes a live terminal.
+	c, conn, err = dialWeb(t, srv, dev)
+	if err != nil {
+		t.Fatal(err)
+	}
+	c.WriteFrame(webproto.FrameOpen, webproto.EncodeSize(webproto.Size{Cols: 80, Rows: 24}))
+	waitPrompt(t, c, conn)
+	c.WriteFrame(webproto.FrameData, []byte("echo up\n"))
+	readUntil(t, c, conn, "up")
+	srv.setKeys(nil)
+	_ = conn.SetReadDeadline(time.Now().Add(5 * time.Second))
+	for {
+		if _, _, err := c.ReadFrame(); err != nil {
+			break
+		}
+	}
+}

@@ -5,7 +5,8 @@
 //   - [1] nodes:  the machines that connect with `connect | sh` — with each
 //     one's reachable switch and end-to-end encrypted `ssh -J` command
 //     (copied via OSC 52).
-//   - [2] access:   admin keys, which may open this TUI and reach every node.
+//   - [2] access:   admin keys, which may open this TUI and reach every node,
+//     and paired browsers ("devices", PLAN-M4), added with `p`.
 //
 // Being a node and being an admin are independent; one key may appear in
 // both tabs (your laptop as a node and as an admin). Each tab only changes
@@ -26,6 +27,7 @@ import (
 	"charm.land/lipgloss/v2"
 
 	"tunn.sh/internal/mesh"
+	"tunn.sh/internal/pair"
 	"tunn.sh/internal/proto"
 	"tunn.sh/internal/store"
 )
@@ -52,6 +54,7 @@ const (
 	modeConfirmClose
 	modeClosed
 	modeApps // dialog: the selected node's local apps
+	modePair // dialog: pair a browser (link, QR, approve)
 )
 
 // Form fields.
@@ -62,7 +65,7 @@ const (
 )
 
 type keyMap struct {
-	Tab, One, Two, Up, Down, Copy, Open, Add, Edit, Reach, Revoke, Close, Help, Back, Quit key.Binding
+	Tab, One, Two, Up, Down, Copy, Open, Add, Pair, Edit, Reach, Revoke, Close, Help, Back, Quit key.Binding
 }
 
 func defaultKeys() keyMap {
@@ -75,6 +78,7 @@ func defaultKeys() keyMap {
 		Copy:   key.NewBinding(key.WithKeys("c"), key.WithHelp("c", "copy")),
 		Open:   key.NewBinding(key.WithKeys("enter"), key.WithHelp("enter", "apps")),
 		Add:    key.NewBinding(key.WithKeys("a", "+"), key.WithHelp("a", "add")),
+		Pair:   key.NewBinding(key.WithKeys("p"), key.WithHelp("p", "pair browser")),
 		Edit:   key.NewBinding(key.WithKeys("e"), key.WithHelp("e", "edit")),
 		Reach:  key.NewBinding(key.WithKeys("r"), key.WithHelp("r", "reach")),
 		Revoke: key.NewBinding(key.WithKeys("d", "delete", "backspace"), key.WithHelp("d", "revoke")),
@@ -125,6 +129,11 @@ type Model struct {
 
 	flash   string
 	flashAt time.Time
+
+	// Browser pairing (nil registry = off).
+	pairReg  *pair.Registry
+	pairLink func(secret string) string
+	link     *pair.Link // the open dialog's link
 
 	room   store.Room
 	online map[string]mesh.NodeInfo
@@ -217,7 +226,7 @@ func memberByKey(r store.Room, key string) (store.Member, bool) {
 // nodes lists the room's nodes by name.
 func (m Model) nodes() []store.Member { return m.room.Nodes() }
 
-// admins lists admin keys, yours first.
+// admins lists admin keys (yours first), then paired browsers.
 func (m Model) admins() []store.Member {
 	var out []store.Member
 	for _, mem := range m.room.Members {
@@ -231,7 +240,7 @@ func (m Model) admins() []store.Member {
 		}
 		return out[i].Name < out[j].Name
 	})
-	return out
+	return append(out, m.room.Devices()...)
 }
 
 // appRow is one local app on an online node (the Apps tab).
@@ -357,6 +366,9 @@ func (m Model) Update(msg tea.Msg) (tea.Model, tea.Cmd) {
 		return m, nil
 	case tea.KeyPressMsg:
 		if msg.String() == "ctrl+c" {
+			if m.link != nil {
+				m.link.Cancel()
+			}
 			return m, tea.Quit
 		}
 		if m.phase != phaseMain {
@@ -383,6 +395,8 @@ func (m Model) handleKey(msg tea.KeyPressMsg) (tea.Model, tea.Cmd) {
 		return m.confirmKey(msg)
 	case modeApps:
 		return m.appsDialogKey(msg)
+	case modePair:
+		return m.pairKey(msg)
 	case modeHelp:
 		if key.Matches(msg, m.keys.Quit) {
 			return m, tea.Quit
@@ -424,6 +438,8 @@ func (m Model) handleKey(msg tea.KeyPressMsg) (tea.Model, tea.Cmd) {
 		}
 	case key.Matches(msg, k.Add):
 		return m.openAdd()
+	case key.Matches(msg, k.Pair):
+		return m.openPair()
 	case key.Matches(msg, k.Edit):
 		if mem, ok := m.selected(); ok {
 			return m.openEdit(mem)

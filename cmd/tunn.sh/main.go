@@ -10,9 +10,11 @@ import (
 	"fmt"
 	"log"
 	"net"
+	"net/http"
 	"os"
 	"os/signal"
 	"path/filepath"
+	"strings"
 	"syscall"
 
 	"charm.land/ssh"
@@ -28,9 +30,15 @@ func main() {
 		client  = flag.String("client", defaultClient(), "the `tunn` client binary handed to nodes by `connect`")
 		clients = flag.String("clients", "", "directory of tunn client binaries named tunn-<os>-<arch> (overrides --client)")
 		public  = flag.String("public", "", `how clients reach this server: "tunn.sh" or "host:port" (default: 127.0.0.1:<addr port>)`)
+
+		webAddr    = flag.String("web-addr", "", `relay.tunn.sh HTTP/WebSocket listen address, e.g. ":8080" ("" = no browser support)`)
+		appURL     = flag.String("app-url", server.DefaultAppURL, "the web app pairing links point to")
+		relayURL   = flag.String("relay-url", server.DefaultRelayURL, "how the web app reaches --web-addr (put in pairing links when not the default)")
+		webOrigins = flag.String("web-origin", "", "comma-separated page origins allowed on the relay (default: --app-url's origin)")
+		webIP      = flag.String("web-ip-header", "", `trusted proxy header with the client IP, e.g. "Fly-Client-IP"`)
 	)
 	flag.Usage = func() {
-		fmt.Fprintln(os.Stderr, "usage: tunn.sh --rooms DIR --key FILE [--addr :2222] [--public HOST[:PORT]] [--client PATH] [--clients DIR]")
+		fmt.Fprintln(os.Stderr, "usage: tunn.sh --rooms DIR --key FILE [--addr :2222] [--public HOST[:PORT]] [--client PATH] [--clients DIR] [--web-addr :8080 …]")
 		fmt.Fprintln(os.Stderr)
 		flag.VisitAll(func(f *flag.Flag) {
 			name, usage := flag.UnquoteUsage(f)
@@ -71,6 +79,11 @@ func main() {
 		ClientPath:  *client,
 		ClientsDir:  *clients,
 		Public:      *public,
+		WebAddr:     *webAddr,
+		AppURL:      *appURL,
+		RelayURL:    *relayURL,
+		WebOrigins:  splitList(*webOrigins),
+		WebIPHeader: *webIP,
 	})
 	if err != nil {
 		log.Fatalf("startup: %v", err)
@@ -85,17 +98,38 @@ func main() {
 		log.Printf("  rooms: %s   key: %s   client: %s", *rooms, *hostKey, *client)
 	}
 	log.Printf("  admin: %s", srv.Public.SSH())
+	if srv.Web != nil {
+		log.Printf("  relay: %s (page %s, relay %s)", *webAddr, *appURL, *relayURL)
+		go func() {
+			if err := srv.Web.ListenAndServe(); err != nil && !errors.Is(err, http.ErrServerClosed) {
+				log.Fatalf("relay: %v", err)
+			}
+		}()
+	}
 
 	ctx, stop := signal.NotifyContext(context.Background(), os.Interrupt, syscall.SIGTERM)
 	defer stop()
 	go func() {
 		<-ctx.Done()
 		log.Printf("shutting down")
+		if srv.Web != nil {
+			_ = srv.Web.Close()
+		}
 		_ = srv.SSH.Close()
 	}()
 	if err := srv.SSH.ListenAndServe(); err != nil && !errors.Is(err, ssh.ErrServerClosed) {
 		log.Fatalf("serve: %v", err)
 	}
+}
+
+func splitList(s string) []string {
+	var out []string
+	for _, p := range strings.Split(s, ",") {
+		if p = strings.TrimSpace(p); p != "" {
+			out = append(out, p)
+		}
+	}
+	return out
 }
 
 // defaultClient is `tunn` next to this executable (make build puts both in bin/).
