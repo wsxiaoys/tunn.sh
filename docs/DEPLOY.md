@@ -9,7 +9,7 @@ That is also the ceiling: `ssh -J` opens a *second* TCP connection, and Fly's
 edge load-balances each connection independently. One machine means every
 connection lands in the same place, which is exactly what the in-memory mesh
 needs. **Do not scale past one machine** until there is a room-aware router
-(see [`PLAN-M2.md`](PLAN-M2.md) §8, *Future*).
+(see [`archive/PLAN-M2.md`](archive/PLAN-M2.md) §8, *Future*).
 
 ## 0. Prerequisites
 

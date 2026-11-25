@@ -5,8 +5,8 @@ Last updated: 2026-11-25
 
 This is a scratchpad for directions worth exploring. Nothing here is a
 milestone; when an idea becomes work it moves to a `PLAN-M*.md` with a real
-scope and phases. Current plans: [`PLAN-M3.md`](PLAN-M3.md) (Ovis discovery +
-`ssh -L`), [`PLAN-M2.md`](PLAN-M2.md) (node model).
+scope and phases. Current plan: [`PLAN-M4.md`](PLAN-M4.md) (browser access via
+`app.tunn.sh` / `relay.tunn.sh`); earlier plans are in [`archive/`](archive/).
 
 ---
 
@@ -174,13 +174,5 @@ screen is the room's apps.
 
 ### Relay gateway
 
-Browser access without any app: `https://<node>.relay.tunn.sh:<port>` routed
-by SNI + destination port to the node's loopback port through node
-`direct-tcpip`. One wildcard certificate (per hostname, never per port).
-
-- **Unsettled: where TLS terminates.** Gateway (simple, but tunn.sh sees
-  plaintext — breaks the blind-relay promise) vs node (keeps E2EE; per-node
-  certificates via DNS-01). Keep routing independent of termination.
-- The gateway must authenticate requests itself (Ovis trusts loopback).
-- Cookies are not port-isolated across one node's ports.
-- SSH has no SNI, so `ssh <node>.tunn.sh` is not a goal; `ssh -J` stays.
+Moved into [`PLAN-M4.md`](PLAN-M4.md) (§7, M4.3): `*.relay.tunn.sh` with host
+routing; TLS terminates at the gateway (no app-layer E2EE, M4-D9).
