@@ -4,6 +4,7 @@ import (
 	"context"
 	"crypto/ed25519"
 	"crypto/rand"
+	"crypto/rsa"
 	"fmt"
 	"os"
 	"strings"
@@ -127,7 +128,7 @@ func TestTabsSeparateNodesAndDevices(t *testing.T) {
 	if !strings.Contains(devices, "admin (you)") || !strings.Contains(devices, "phone") || strings.Contains(devices, "gpu") {
 		t.Errorf("devices tab:\n%s", devices)
 	}
-	if !strings.Contains(devices, "ssh") || !strings.Contains(devices, "● connected") {
+	if !strings.Contains(devices, "ssh") || !strings.Contains(devices, "● online") {
 		t.Errorf("devices tab should show the ssh type and status:\n%s", devices)
 	}
 	detach()
@@ -172,7 +173,7 @@ func TestAuthorizeNodeKey(t *testing.T) {
 	if mem := member(t, ms, m.roomID, "mac"); !mem.Reachable || mem.NameAuto {
 		t.Fatalf("mac = %+v", mem)
 	}
-	if v := plain(m); !strings.Contains(v, "▸ mac") || !strings.Contains(v, "offline") || !strings.Contains(v, "your keys and other nodes") {
+	if v := plain(m); !strings.Contains(v, "▸ mac") || !strings.Contains(v, "offline") || !strings.Contains(v, "visibility shared") {
 		t.Errorf("nodes:\n%s", v)
 	}
 }
@@ -185,7 +186,7 @@ func TestToggleReachable(t *testing.T) {
 	if mem := member(t, ms, m.roomID, "gpu"); !mem.Reachable {
 		t.Fatalf("after r: %+v", mem)
 	}
-	if !strings.Contains(m.flash, "reachable by other nodes") {
+	if !strings.Contains(m.flash, "is now shared with peer nodes") {
 		t.Errorf("flash = %q", m.flash)
 	}
 	m = send(m, keyPress("r"))
@@ -268,7 +269,7 @@ func TestEditNode(t *testing.T) {
 	if m.mode != modeForm || m.editing != "gpu" || m.focus != fieldName {
 		t.Fatalf("edit form: mode=%v editing=%q focus=%d", m.mode, m.editing, m.focus)
 	}
-	if v := plain(m); !strings.Contains(v, "Edit gpu") || !strings.Contains(v, "SHA256:") || !strings.Contains(v, "[ ] reachable") {
+	if v := plain(m); !strings.Contains(v, "Edit gpu") || !strings.Contains(v, "SHA256:") || !strings.Contains(v, "[ ] shared with peer nodes") {
 		t.Errorf("edit view:\n%s", v)
 	}
 	m = typeText(m, "-1")
@@ -382,6 +383,50 @@ func TestViewFitsTerminal(t *testing.T) {
 				}
 			}
 		}
+	}
+}
+
+// TestLongKeyKeepsLayoutStable guards against a long ssh key growing the
+// body and re-centering the whole frame when it is selected.
+func TestLongKeyKeepsLayoutStable(t *testing.T) {
+	m, ms := newTestModel(t, 100, 30)
+	ms.AddMember(m.roomID, newKey(t, ""), "short", adminOnly)
+	rsaKey, err := rsa.GenerateKey(rand.Reader, 4096)
+	if err != nil {
+		t.Fatal(err)
+	}
+	pk, _ := gossh.NewPublicKey(&rsaKey.PublicKey)
+	ms.AddMember(m.roomID, store.KeyString(pk)+" me@rsa", "long-key", adminOnly)
+	m.refresh()
+	m = send(m, keyPress("2"))
+
+	navTop := func(m Model) int {
+		for i, l := range strings.Split(ansi.Strip(m.render()), "\n") {
+			if strings.Contains(l, "┌") {
+				return i
+			}
+		}
+		return -1
+	}
+
+	want := navTop(m)
+	sawKey := false
+	for i, mem := range m.devices() {
+		if i > 0 {
+			m = send(m, keyPress("j"))
+		}
+		if got := navTop(m); got != want {
+			t.Fatalf("navbar moved to line %d (want %d) on %q", got, want, mem.Name)
+		}
+		if mem.Name == "long-key" {
+			sawKey = true
+			if v := plain(m); !strings.Contains(v, "…") {
+				t.Errorf("long key should be truncated with an ellipsis:\n%s", v)
+			}
+		}
+	}
+	if !sawKey {
+		t.Fatal("long-key row was never selected")
 	}
 }
 
