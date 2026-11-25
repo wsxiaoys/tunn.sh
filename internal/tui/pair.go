@@ -77,7 +77,7 @@ func (m Model) pairKey(msg tea.KeyPressMsg) (tea.Model, tea.Cmd) {
 			return m, nil
 		}
 		m.refresh()
-		m.setTab(tabAccess)
+		m.setTab(tabDevices)
 		for i, r := range m.rows() {
 			if r.Name == name {
 				m.cursor = i

@@ -1,15 +1,16 @@
-// Package tui is the Wish admin TUI: the room control plane.
+// Package tui is the Wish TUI: the room control plane.
 //
 // It never carries node traffic. Tabs:
 //
 //   - [1] nodes:  the machines that connect with `connect | sh` — with each
 //     one's reachable switch and end-to-end encrypted `ssh -J` command
 //     (copied via OSC 52).
-//   - [2] access:   admin keys, which may open this TUI and reach every node,
-//     and paired browsers ("devices", PLAN-M4), added with `p`.
+//   - [2] devices:  what may use this room — ssh keys (which open this TUI
+//     and reach every node) and paired browsers (PLAN-M4), added with `p`.
+//     A device's type is `ssh` or `browser`.
 //
-// Being a node and being an admin are independent; one key may appear in
-// both tabs (your laptop as a node and as an admin). Each tab only changes
+// Being a node and having ssh access are independent; one key may appear in
+// both tabs (your laptop as a node and as an ssh key). Each tab only changes
 // its own side.
 package tui
 
@@ -38,11 +39,11 @@ type tab int
 
 const (
 	tabNodes tab = iota
-	tabAccess
+	tabDevices
 	numTabs
 )
 
-var tabNames = [numTabs]string{"[1] nodes", "[2] access"}
+var tabNames = [numTabs]string{"[1] nodes", "[2] devices"}
 
 type mode int
 
@@ -72,7 +73,7 @@ func defaultKeys() keyMap {
 	return keyMap{
 		Tab:    key.NewBinding(key.WithKeys("tab", "shift+tab"), key.WithHelp("tab", "switch")),
 		One:    key.NewBinding(key.WithKeys("1"), key.WithHelp("1", "nodes")),
-		Two:    key.NewBinding(key.WithKeys("2"), key.WithHelp("2", "access")),
+		Two:    key.NewBinding(key.WithKeys("2"), key.WithHelp("2", "devices")),
 		Up:     key.NewBinding(key.WithKeys("up", "k"), key.WithHelp("↑/k", "up")),
 		Down:   key.NewBinding(key.WithKeys("down", "j"), key.WithHelp("↓/j", "down")),
 		Copy:   key.NewBinding(key.WithKeys("c"), key.WithHelp("c", "copy")),
@@ -89,12 +90,12 @@ func defaultKeys() keyMap {
 	}
 }
 
-// Model is the admin TUI for one room.
+// Model is the TUI for one room.
 type Model struct {
 	mesh    *mesh.Mesh
 	roomID  string
-	self    string // the admin's member name (follows renames)
-	selfKey string // the admin's key: identity in this TUI
+	self    string // the user's member name (follows renames)
+	selfKey string // the user's key: identity in this TUI
 	jump    string // `ssh -J` host, e.g. "tunn.sh" or "host:2222"
 	sshCmd  string // e.g. "ssh tunn.sh"
 
@@ -140,7 +141,7 @@ type Model struct {
 	gen    uint64
 }
 
-// New builds a Model for the admin `self` of room roomID.
+// New builds a Model for `self` (the ssh key running the TUI) in room roomID.
 func New(m *mesh.Mesh, roomID, self, jump, sshCmd string) Model {
 	md := Model{
 		mesh: m, roomID: roomID, self: self, jump: jump, sshCmd: sshCmd,
@@ -200,7 +201,7 @@ func (m *Model) refresh() {
 		return
 	}
 	if !me.Admin {
-		m.mode, m.closed = modeClosed, "Your key is no longer an admin of this room."
+		m.mode, m.closed = modeClosed, "Your key no longer has access to this room."
 		return
 	}
 	m.self = me.Name
@@ -226,8 +227,9 @@ func memberByKey(r store.Room, key string) (store.Member, bool) {
 // nodes lists the room's nodes by name.
 func (m Model) nodes() []store.Member { return m.room.Nodes() }
 
-// admins lists admin keys (yours first), then paired browsers.
-func (m Model) admins() []store.Member {
+// devices lists what may use this room: ssh keys (yours first), then paired
+// browsers.
+func (m Model) devices() []store.Member {
 	var out []store.Member
 	for _, mem := range m.room.Members {
 		if mem.Admin {
@@ -294,8 +296,8 @@ func (m Model) rows() []store.Member {
 	switch m.tab {
 	case tabNodes:
 		return m.nodes()
-	case tabAccess:
-		return m.admins()
+	case tabDevices:
+		return m.devices()
 	}
 	return nil
 }
@@ -420,7 +422,7 @@ func (m Model) handleKey(msg tea.KeyPressMsg) (tea.Model, tea.Cmd) {
 	case key.Matches(msg, k.One):
 		m.setTab(tabNodes)
 	case key.Matches(msg, k.Two):
-		m.setTab(tabAccess)
+		m.setTab(tabDevices)
 	case key.Matches(msg, k.Up):
 		if m.cursor > 0 {
 			m.cursor--
@@ -439,7 +441,7 @@ func (m Model) handleKey(msg tea.KeyPressMsg) (tea.Model, tea.Cmd) {
 	case key.Matches(msg, k.Add):
 		return m.openAdd()
 	case key.Matches(msg, k.Pair):
-		if m.tab == tabAccess { // browsers are access members, listed there
+		if m.tab == tabDevices { // browsers are devices, listed there
 			return m.openPair()
 		}
 	case key.Matches(msg, k.Edit):
@@ -477,7 +479,7 @@ func (m Model) copyCmd() (tea.Model, tea.Cmd) {
 				cmd = m.jumpCmd(mem)
 			}
 		}
-	case tabAccess:
+	case tabDevices:
 		cmd = m.sshCmd
 	}
 	m.setFlash("copied: " + cmd)
@@ -523,7 +525,7 @@ func (m Model) toggleReach(mem store.Member) (tea.Model, tea.Cmd) {
 	if upd.Reachable {
 		m.setFlash(upd.Name + " is now reachable by other nodes")
 	} else {
-		m.setFlash(upd.Name + " is now reachable by admins only")
+		m.setFlash(upd.Name + " is now reachable by your keys only")
 	}
 	return m, nil
 }
@@ -637,7 +639,7 @@ func (m Model) updateInput(msg tea.Msg) (tea.Model, tea.Cmd) {
 }
 
 // suggestName pre-fills the name from the pasted key (§1.4) unless the
-// admin has typed one.
+// user has typed one.
 func (m *Model) suggestName() {
 	cur := m.inputs[fieldName].Value()
 	if cur != "" && cur != m.suggested {
@@ -693,8 +695,8 @@ func (m Model) submit() (tea.Model, tea.Cmd) {
 			return m, nil
 		}
 		if room, existing, ok := m.mesh.Store.Lookup(norm); ok {
-			// The same key may be both a node and an admin: grant this
-			// tab's side to the existing key.
+			// The same key may be both a node and an ssh device: grant
+			// this tab's side to the existing key.
 			switch {
 			case room.ID != m.roomID:
 				m.formErr = "this key already belongs to another room"
@@ -703,7 +705,7 @@ func (m Model) submit() (tea.Model, tea.Cmd) {
 				m.formErr = "this key is already node " + existing.Name + " (e to edit)"
 				return m, nil
 			case !nodeTab && existing.Admin:
-				m.formErr = "this key is already admin " + existing.Name
+				m.formErr = "this key already has ssh access: " + existing.Name
 				return m, nil
 			}
 			if name == "" {
@@ -743,7 +745,7 @@ func (m Model) submit() (tea.Model, tea.Cmd) {
 	what := "node"
 	switch {
 	case !nodeTab:
-		what = "admin"
+		what = "ssh key"
 	case mem.Reachable:
 		what = "node, reachable"
 	}
@@ -759,10 +761,10 @@ func (m Model) revoke(mem store.Member) (string, error) {
 	switch {
 	case m.tab == tabNodes && mem.Admin:
 		_, err := m.mesh.UpdateMember(m.roomID, mem.Name, mem.Name, store.Access{Admin: true})
-		return "removed node " + mem.Name + " (keeps admin access)", err
-	case m.tab == tabAccess && mem.Node:
+		return "removed node " + mem.Name + " (keeps ssh access)", err
+	case m.tab == tabDevices && mem.Node:
 		_, err := m.mesh.UpdateMember(m.roomID, mem.Name, mem.Name, store.Access{Node: true, Reachable: mem.Reachable})
-		return "removed admin access from " + mem.Name + " (still a node)", err
+		return "removed ssh access from " + mem.Name + " (still a node)", err
 	}
 	return "revoked " + mem.Name, m.mesh.RemoveMember(m.roomID, mem.Name)
 }
