@@ -1,10 +1,9 @@
 // Package store persists rooms and their authorized public keys.
 //
 // Invariants: one public key belongs to at most one room. Within a room a key
-// has a node role (agent, box, or none) and, independently, may be an admin.
-// Node roles and admin rights are unrelated concepts that happen to share a
-// key (e.g. your laptop is both the agent and an admin). Member names are
-// unique within a room.
+// may be a node (a machine running `connect`, optionally reachable by other
+// nodes) and, independently, an admin. Member names are unique within a room
+// and are the nodes' addresses (`ssh -J tunn.sh <name>`).
 package store
 
 import (
@@ -23,8 +22,6 @@ import (
 	"time"
 
 	gossh "golang.org/x/crypto/ssh"
-
-	"tunn.sh/internal/proto"
 )
 
 // Errors returned by Store.
@@ -33,33 +30,40 @@ var (
 	ErrNoMember    = errors.New("member not found")
 	ErrKeyTaken    = errors.New("key already belongs to a room")
 	ErrNameTaken   = errors.New("name already used in this room")
-	ErrBadName     = errors.New("name must be 1-32 chars of a-z 0-9 . _ -")
-	ErrBadRole     = errors.New("role must be agent, box or empty")
-	ErrNoAccess    = errors.New("a key must be an admin, a node (agent/box), or both")
+	ErrBadName     = errors.New("name must be 1-32 chars of a-z 0-9 -, not starting or ending with -")
+	ErrNoAccess    = errors.New("a key must be a node, an admin, or both")
 	ErrLastAdmin   = errors.New("cannot remove the room's last admin key")
 	ErrRoomCreated = errors.New("key already has a room")
 )
 
+// Access is what a key may do in its room. Node and Admin are independent;
+// Reachable only means something for nodes.
+type Access struct {
+	Node      bool `json:"node,omitempty"`      // runs `connect`
+	Reachable bool `json:"reachable,omitempty"` // other nodes may ssh -J into it
+	Admin     bool `json:"admin,omitempty"`     // manages the room, reaches every node
+}
+
 // Member is one authorized public key in a room.
 type Member struct {
-	Name  string    `json:"name"`
-	Key   string    `json:"key"`            // authorized_keys format, no comment
-	Role  string    `json:"role,omitempty"` // node role: agent | box | "" (not a node)
-	Admin bool      `json:"admin,omitempty"`
+	Name     string `json:"name"`
+	NameAuto bool   `json:"name_auto,omitempty"` // derived; may still change on first connect
+	Key      string `json:"key"`                 // authorized_keys format, no comment
+	Access
 	Added time.Time `json:"added"`
 }
 
-// IsNode reports whether the key connects as an agent or box.
-func (m Member) IsNode() bool { return m.Role != "" }
-
-// Label describes the member's access, e.g. "box", "admin", "agent, admin".
+// Label describes the member's access, e.g. "node", "node, reachable, admin".
 func (m Member) Label() string {
 	var parts []string
-	if m.Role != "" {
-		parts = append(parts, m.Role)
+	if m.Node {
+		parts = append(parts, "node")
+		if m.Reachable {
+			parts = append(parts, "reachable")
+		}
 	}
 	if m.Admin {
-		parts = append(parts, proto.RoleAdmin)
+		parts = append(parts, "admin")
 	}
 	return strings.Join(parts, ", ")
 }
@@ -90,6 +94,16 @@ func (r Room) Member(name string) (Member, bool) {
 	return Member{}, false
 }
 
+// MemberByKey returns the member with key.
+func (r Room) MemberByKey(key string) (Member, bool) {
+	for _, m := range r.Members {
+		if m.Key == key {
+			return m, true
+		}
+	}
+	return Member{}, false
+}
+
 // AdminKeys returns the keys of the room's admins.
 func (r Room) AdminKeys() []string {
 	var out []string
@@ -101,14 +115,15 @@ func (r Room) AdminKeys() []string {
 	return out
 }
 
-// RoleKeys returns the keys of members with node role.
-func (r Room) RoleKeys(role string) []string {
-	var out []string
+// Nodes returns the room's nodes, sorted by name.
+func (r Room) Nodes() []Member {
+	var out []Member
 	for _, m := range r.Members {
-		if m.Role == role {
-			out = append(out, m.Key)
+		if m.Node {
+			out = append(out, m)
 		}
 	}
+	sort.Slice(out, func(i, j int) bool { return out[i].Name < out[j].Name })
 	return out
 }
 
@@ -164,9 +179,9 @@ func Open(dir string) (*Store, error) {
 		}
 		members := r.Members[:0]
 		for _, m := range r.Members {
-			if !validRole(m.Role) || (m.Role == "" && !m.Admin) {
+			if !m.Node && !m.Admin {
 				s.Warnings = append(s.Warnings, fmt.Sprintf(
-					"%s: skipping member %q: no valid role/admin (old \"roles\" format?); re-authorize its key in the TUI",
+					"%s: skipping member %q: neither node nor admin (old format?); re-authorize its key in the TUI",
 					filepath.Base(path), m.Name))
 				continue
 			}
@@ -178,6 +193,9 @@ func Open(dir string) (*Store, error) {
 				return nil, fmt.Errorf("room %s member %s: key also in room %s", r.ID, m.Name, other)
 			}
 			m.Key = k
+			if !m.Node {
+				m.Reachable = false
+			}
 			s.byKey[k] = r.ID
 			members = append(members, m)
 		}
@@ -234,8 +252,13 @@ func (s *Store) Room(id string) (Room, bool) {
 	return r.clone(), true
 }
 
-// CreateRoom creates a new room with key as its first admin.
-func (s *Store) CreateRoom(key string) (Room, error) {
+// CreateRoom creates a new room with keyLine as its first admin, named
+// after the key comment if there is one.
+func (s *Store) CreateRoom(keyLine string) (Room, error) {
+	key, err := NormalizeKey(keyLine)
+	if err != nil {
+		return Room{}, err
+	}
 	s.mu.Lock()
 	defer s.mu.Unlock()
 	if _, ok := s.byKey[key]; ok {
@@ -249,8 +272,9 @@ func (s *Store) CreateRoom(key string) (Room, error) {
 		}
 	}
 	now := time.Now().UTC()
+	name := DeriveName(KeyComment(keyLine), "", key, false)
 	r := &Room{ID: id, Created: now, Members: []Member{{
-		Name: "admin", Key: key, Admin: true, Added: now,
+		Name: name, NameAuto: true, Key: key, Access: Access{Admin: true}, Added: now,
 	}}}
 	s.rooms[id] = r
 	s.byKey[key] = id
@@ -262,29 +286,22 @@ func (s *Store) CreateRoom(key string) (Room, error) {
 	return r.clone(), nil
 }
 
-var nameRE = regexp.MustCompile(`^[a-z0-9][a-z0-9._-]{0,31}$`)
-
-// ValidName reports whether name is a valid member name.
-func ValidName(name string) bool { return nameRE.MatchString(name) }
-
-func validRole(role string) bool {
-	return role == "" || role == proto.RoleAgent || role == proto.RoleBox
-}
-
-// AddMember authorizes a new key in room with a node role and/or admin.
-func (s *Store) AddMember(roomID, keyLine, name, role string, admin bool) (Member, error) {
+// AddMember authorizes a new key in room. An empty name is derived from the
+// key comment (§1.4) and stays automatic until the node's first connect.
+func (s *Store) AddMember(roomID, keyLine, name string, a Access) (Member, error) {
 	key, err := NormalizeKey(keyLine)
 	if err != nil {
 		return Member{}, err
 	}
-	if !ValidName(name) {
+	auto := name == ""
+	if !auto && !ValidName(name) {
 		return Member{}, ErrBadName
 	}
-	if !validRole(role) {
-		return Member{}, ErrBadRole
-	}
-	if role == "" && !admin {
+	if !a.Node && !a.Admin {
 		return Member{}, ErrNoAccess
+	}
+	if !a.Node {
+		a.Reachable = false
 	}
 
 	s.mu.Lock()
@@ -296,10 +313,12 @@ func (s *Store) AddMember(roomID, keyLine, name, role string, admin bool) (Membe
 	if _, taken := s.byKey[key]; taken {
 		return Member{}, ErrKeyTaken
 	}
-	if _, taken := r.Member(name); taken {
+	if auto {
+		name = uniqueName(*r, DeriveName(KeyComment(keyLine), "", key, a.Node), "")
+	} else if _, taken := r.Member(name); taken {
 		return Member{}, ErrNameTaken
 	}
-	m := Member{Name: name, Key: key, Role: role, Admin: admin, Added: time.Now().UTC()}
+	m := Member{Name: name, NameAuto: auto, Key: key, Access: a, Added: time.Now().UTC()}
 	r.Members = append(r.Members, m)
 	s.byKey[key] = roomID
 	if err := s.saveLocked(r); err != nil {
@@ -310,18 +329,18 @@ func (s *Store) AddMember(roomID, keyLine, name, role string, admin bool) (Membe
 	return m, nil
 }
 
-// UpdateMember renames a member and sets its node role and admin flag. A
-// member with neither is removed (use RemoveMember for that explicitly);
-// the room must keep at least one admin.
-func (s *Store) UpdateMember(roomID, name, newName, role string, admin bool) (Member, error) {
+// UpdateMember renames a member and sets its access. A member with neither
+// node nor admin is refused (use RemoveMember); the room must keep at least
+// one admin. A changed name is no longer automatic.
+func (s *Store) UpdateMember(roomID, name, newName string, a Access) (Member, error) {
 	if !ValidName(newName) {
 		return Member{}, ErrBadName
 	}
-	if !validRole(role) {
-		return Member{}, ErrBadRole
-	}
-	if role == "" && !admin {
+	if !a.Node && !a.Admin {
 		return Member{}, ErrNoAccess
+	}
+	if !a.Node {
+		a.Reachable = false
 	}
 
 	s.mu.Lock()
@@ -345,17 +364,51 @@ func (s *Store) UpdateMember(roomID, name, newName, role string, admin bool) (Me
 		return Member{}, ErrNoMember
 	}
 	old := r.Members[idx]
-	if old.Admin && !admin && admins == 1 {
+	if old.Admin && !a.Admin && admins == 1 {
 		return Member{}, ErrLastAdmin
 	}
 	m := old
-	m.Name, m.Role, m.Admin = newName, role, admin
+	if newName != old.Name {
+		m.Name, m.NameAuto = newName, false
+	}
+	m.Access = a
 	r.Members[idx] = m
 	if err := s.saveLocked(r); err != nil {
 		r.Members[idx] = old
 		return Member{}, err
 	}
 	return m, nil
+}
+
+// NameFromHost is the first-connect rename (§1.4): a node whose name is
+// still automatic is renamed after its hostname (made unique), and its name
+// is frozen from then on. changed reports whether the name changed.
+func (s *Store) NameFromHost(roomID, key, hostname string) (m Member, changed bool, err error) {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	r, ok := s.rooms[roomID]
+	if !ok {
+		return Member{}, false, ErrNoRoom
+	}
+	idx := slices.IndexFunc(r.Members, func(m Member) bool { return m.Key == key })
+	if idx < 0 {
+		return Member{}, false, ErrNoMember
+	}
+	old := r.Members[idx]
+	if !old.NameAuto || !old.Node {
+		return old, false, nil
+	}
+	m = old
+	m.NameAuto = false
+	if base := NormalizeName(hostname); base != "" {
+		m.Name = uniqueName(*r, base, key)
+	}
+	r.Members[idx] = m
+	if err := s.saveLocked(r); err != nil {
+		r.Members[idx] = old
+		return old, false, err
+	}
+	return m, m.Name != old.Name, nil
 }
 
 // RemoveMember revokes the member called name. The last admin cannot be

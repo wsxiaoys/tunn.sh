@@ -2,12 +2,13 @@
 //
 // It never carries node traffic. Tabs:
 //
-//   - [1] machines: the agent and boxes — what connects with `connect | sh` —
-//     with each one's end-to-end encrypted `ssh -J` command (copied via OSC 52).
-//   - [2] access:   admin keys, which may open this TUI and reach every machine.
+//   - [1] machines: the nodes — what connects with `connect | sh` — with each
+//     one's reachable switch and end-to-end encrypted `ssh -J` command
+//     (copied via OSC 52).
+//   - [2] access:   admin keys, which may open this TUI and reach every node.
 //
-// A machine role and admin access are independent; one key may appear in
-// both tabs (your laptop as the agent and as an admin). Each tab only changes
+// Being a node and being an admin are independent; one key may appear in
+// both tabs (your laptop as a node and as an admin). Each tab only changes
 // its own side.
 package tui
 
@@ -25,7 +26,6 @@ import (
 	"charm.land/lipgloss/v2"
 
 	"tunn.sh/internal/mesh"
-	"tunn.sh/internal/proto"
 	"tunn.sh/internal/store"
 )
 
@@ -52,18 +52,15 @@ const (
 	modeClosed
 )
 
-// nodeRoles are the choices of the Role field (a radio, not a set).
-var nodeRoles = []string{proto.RoleAgent, proto.RoleBox}
-
 // Form fields.
 const (
 	fieldKey = iota
 	fieldName
-	fieldRole
+	fieldReach
 )
 
 type keyMap struct {
-	Tab, One, Two, Up, Down, Copy, Add, Edit, Revoke, Close, Help, Back, Quit key.Binding
+	Tab, One, Two, Up, Down, Copy, Add, Edit, Reach, Revoke, Close, Help, Back, Quit key.Binding
 }
 
 func defaultKeys() keyMap {
@@ -76,6 +73,7 @@ func defaultKeys() keyMap {
 		Copy:   key.NewBinding(key.WithKeys("enter", "c"), key.WithHelp("enter", "copy cmd")),
 		Add:    key.NewBinding(key.WithKeys("a", "+"), key.WithHelp("a", "add key")),
 		Edit:   key.NewBinding(key.WithKeys("e"), key.WithHelp("e", "edit")),
+		Reach:  key.NewBinding(key.WithKeys("r"), key.WithHelp("r", "reachable")),
 		Revoke: key.NewBinding(key.WithKeys("d", "delete", "backspace"), key.WithHelp("d", "revoke")),
 		Close:  key.NewBinding(key.WithKeys("x"), key.WithHelp("x", "close room")),
 		Help:   key.NewBinding(key.WithKeys("?"), key.WithHelp("?", "help")),
@@ -110,12 +108,13 @@ type Model struct {
 	closed string // reason shown in modeClosed
 
 	// Form (add or edit a key) for the tab it was opened in.
-	formTab tab
-	editing string             // member being edited ("" = adding a key)
-	inputs  [2]textinput.Model // public key, name
-	focus   int                // fieldKey / fieldName / fieldRole
-	role    int                // index into nodeRoles
-	formErr string
+	formTab   tab
+	editing   string             // member being edited ("" = adding a key)
+	inputs    [2]textinput.Model // public key, name
+	focus     int                // fieldKey / fieldName / fieldReach
+	reach     bool               // reachable checkbox
+	suggested string             // derived name pre-filled from the key comment
+	formErr   string
 
 	flash   string
 	flashAt time.Time
@@ -136,8 +135,8 @@ func New(m *mesh.Mesh, roomID, self, jump, sshCmd string) Model {
 		md.inputs[i].Prompt = ""
 	}
 	md.inputs[fieldKey].Placeholder = "ssh-ed25519 AAAA… user@host"
-	md.inputs[fieldName].Placeholder = "from key comment, e.g. gpu-1"
-	md.inputs[fieldName].CharLimit = 32
+	md.inputs[fieldName].Placeholder = "derived from the key comment or hostname"
+	md.inputs[fieldName].CharLimit = store.MaxName
 	md.setTheme(true)
 	if room, ok := m.Store.Room(roomID); ok {
 		if mem, ok := room.Member(self); ok {
@@ -192,7 +191,7 @@ func (m *Model) refresh() {
 	m.room = room
 	m.online = map[string]mesh.NodeInfo{}
 	for _, n := range m.mesh.Online(m.roomID) {
-		m.online[n.Name] = n
+		m.online[n.Key] = n
 	}
 	if rows := m.rows(); m.cursor >= len(rows) {
 		m.cursor = max(len(rows)-1, 0)
@@ -208,22 +207,8 @@ func memberByKey(r store.Room, key string) (store.Member, bool) {
 	return store.Member{}, false
 }
 
-// nodes lists agent then box keys, by name.
-func (m Model) nodes() []store.Member {
-	var out []store.Member
-	for _, mem := range m.room.Members {
-		if mem.IsNode() {
-			out = append(out, mem)
-		}
-	}
-	sort.SliceStable(out, func(i, j int) bool {
-		if out[i].Role != out[j].Role {
-			return out[i].Role == proto.RoleAgent
-		}
-		return out[i].Name < out[j].Name
-	})
-	return out
-}
+// nodes lists the room's nodes by name.
+func (m Model) nodes() []store.Member { return m.room.Nodes() }
 
 // admins lists admin keys, yours first.
 func (m Model) admins() []store.Member {
@@ -261,28 +246,18 @@ func (m Model) selected() (store.Member, bool) {
 	return rows[min(m.cursor, len(rows)-1)], true
 }
 
-func (m Model) agents() []store.Member {
-	var out []store.Member
-	for _, mem := range m.nodes() {
-		if mem.Role == proto.RoleAgent {
-			out = append(out, mem)
-		}
-	}
-	return out
-}
-
 // jumpCmd is the E2EE command reaching a node, or "" for non-nodes.
 func (m Model) jumpCmd(mem store.Member) string {
-	switch mem.Role {
-	case proto.RoleAgent:
-		if len(m.agents()) > 1 {
-			return "ssh -J " + m.jump + " agent+" + mem.Name
-		}
-		return "ssh -J " + m.jump + " agent"
-	case proto.RoleBox:
-		return "ssh -J " + m.jump + " box+" + mem.Name
+	if !mem.Node {
+		return ""
 	}
-	return ""
+	return "ssh -J " + m.jump + " " + mem.Name
+}
+
+// online reports a node's live tunnel, if any.
+func (m Model) onlineNode(mem store.Member) (mesh.NodeInfo, bool) {
+	n, ok := m.online[mem.Key]
+	return n, ok
 }
 
 func (m Model) connectCmd() string { return m.sshCmd + " connect | sh" }
@@ -393,6 +368,10 @@ func (m Model) handleKey(msg tea.KeyPressMsg) (tea.Model, tea.Cmd) {
 		if mem, ok := m.selected(); ok {
 			return m.openEdit(mem)
 		}
+	case key.Matches(msg, k.Reach):
+		if mem, ok := m.selected(); ok && m.tab == tabMachines {
+			return m.toggleReach(mem)
+		}
 	case key.Matches(msg, k.Revoke):
 		if _, ok := m.selected(); ok {
 			m.mode = modeConfirmRevoke
@@ -416,7 +395,7 @@ func (m Model) copyCmd() (tea.Model, tea.Cmd) {
 	case tabMachines:
 		cmd = m.connectCmd()
 		if mem, ok := m.selected(); ok {
-			if _, on := m.online[mem.Name]; on {
+			if _, on := m.onlineNode(mem); on {
 				cmd = m.jumpCmd(mem)
 			}
 		}
@@ -425,6 +404,23 @@ func (m Model) copyCmd() (tea.Model, tea.Cmd) {
 	}
 	m.setFlash("copied: " + cmd)
 	return m, tea.SetClipboard(cmd)
+}
+
+// toggleReach flips whether other nodes may reach mem; the new keys are
+// pushed to the nodes at once.
+func (m Model) toggleReach(mem store.Member) (tea.Model, tea.Cmd) {
+	upd, err := m.mesh.SetReachable(m.roomID, mem.Name, !mem.Reachable)
+	if err != nil {
+		m.setFlash("error: " + err.Error())
+		return m, nil
+	}
+	m.refresh()
+	if upd.Reachable {
+		m.setFlash(upd.Name + " is now reachable by other nodes")
+	} else {
+		m.setFlash(upd.Name + " is now reachable by admins only")
+	}
+	return m, nil
 }
 
 func (m *Model) setFlash(s string) {
@@ -444,24 +440,24 @@ func (m Model) fields() []int {
 	}
 	f = append(f, fieldName)
 	if m.formTab == tabMachines {
-		f = append(f, fieldRole)
+		f = append(f, fieldReach)
 	}
 	return f
 }
 
 func (m Model) openAdd() (tea.Model, tea.Cmd) {
 	m.mode, m.formTab, m.editing, m.formErr = modeForm, m.tab, "", ""
-	m.role = slices.Index(nodeRoles, proto.RoleBox)
+	m.reach, m.suggested = false, ""
 	for i := range m.inputs {
 		m.inputs[i].Reset()
 	}
 	return m.setFocus(fieldKey)
 }
 
-// openEdit renames a key; in the Machines tab it also switches agent ↔ box.
+// openEdit renames a key; in the Machines tab it also toggles reachable.
 func (m Model) openEdit(mem store.Member) (tea.Model, tea.Cmd) {
 	m.mode, m.formTab, m.editing, m.formErr = modeForm, m.tab, mem.Name, ""
-	m.role = max(slices.Index(nodeRoles, mem.Role), 0)
+	m.reach, m.suggested = mem.Reachable, ""
 	for i := range m.inputs {
 		m.inputs[i].Reset()
 	}
@@ -508,14 +504,14 @@ func (m Model) formKey(msg tea.KeyPressMsg) (tea.Model, tea.Cmd) {
 		}
 		return m.moveFocus(1)
 	}
-	if m.focus == fieldRole {
+	if m.focus == fieldReach {
 		switch msg.String() {
-		case "left", "right", "h", "l", "space", " ":
-			m.role = (m.role + 1) % len(nodeRoles)
-		case "g":
-			m.role = slices.Index(nodeRoles, proto.RoleAgent)
-		case "b":
-			m.role = slices.Index(nodeRoles, proto.RoleBox)
+		case "left", "right", "h", "l", "space", " ", "x", "r":
+			m.reach = !m.reach
+		case "y":
+			m.reach = true
+		case "n":
+			m.reach = false
 		}
 		return m, nil
 	}
@@ -529,12 +525,36 @@ func (m Model) updateInput(msg tea.Msg) (tea.Model, tea.Cmd) {
 	var cmd tea.Cmd
 	m.inputs[m.focus], cmd = m.inputs[m.focus].Update(msg)
 	m.formErr = ""
+	if m.focus == fieldKey && m.editing == "" {
+		m.suggestName()
+	}
 	return m, cmd
+}
+
+// suggestName pre-fills the name from the pasted key (§1.4) unless the
+// admin has typed one.
+func (m *Model) suggestName() {
+	cur := m.inputs[fieldName].Value()
+	if cur != "" && cur != m.suggested {
+		return
+	}
+	line := strings.TrimSpace(m.inputs[fieldKey].Value())
+	sug := ""
+	if key, err := store.NormalizeKey(line); err == nil {
+		if _, existing, ok := m.mesh.Store.Lookup(key); ok {
+			sug = existing.Name
+		} else {
+			base := store.DeriveName(store.KeyComment(line), "", key, m.formTab == tabMachines)
+			sug = store.UniqueName(m.room, base, "")
+		}
+	}
+	m.suggested = sug
+	m.inputs[fieldName].SetValue(sug)
+	m.inputs[fieldName].CursorEnd()
 }
 
 func (m Model) submit() (tea.Model, tea.Cmd) {
 	name := strings.TrimSpace(m.inputs[fieldName].Value())
-	role := nodeRoles[m.role]
 	nodeTab := m.formTab == tabMachines
 
 	var (
@@ -551,11 +571,11 @@ func (m Model) submit() (tea.Model, tea.Cmd) {
 		if name == "" {
 			name = cur.Name
 		}
+		a := cur.Access
 		if nodeTab {
-			mem, err = m.mesh.UpdateMember(m.roomID, cur.Name, name, role, cur.Admin)
-		} else {
-			mem, err = m.mesh.UpdateMember(m.roomID, cur.Name, name, cur.Role, cur.Admin)
+			a.Reachable = m.reach
 		}
+		mem, err = m.mesh.UpdateMember(m.roomID, cur.Name, name, a)
 	} else {
 		keyLine := strings.TrimSpace(m.inputs[fieldKey].Value())
 		if keyLine == "" {
@@ -574,8 +594,8 @@ func (m Model) submit() (tea.Model, tea.Cmd) {
 			case room.ID != m.roomID:
 				m.formErr = "this key already belongs to another room"
 				return m, nil
-			case nodeTab && existing.IsNode():
-				m.formErr = "this key is already " + existing.Role + " " + existing.Name + " (e to edit)"
+			case nodeTab && existing.Node:
+				m.formErr = "this key is already node " + existing.Name + " (e to edit)"
 				return m, nil
 			case !nodeTab && existing.Admin:
 				m.formErr = "this key is already admin " + existing.Name
@@ -584,20 +604,22 @@ func (m Model) submit() (tea.Model, tea.Cmd) {
 			if name == "" {
 				name = existing.Name
 			}
+			a := existing.Access
 			if nodeTab {
-				mem, err = m.mesh.UpdateMember(m.roomID, existing.Name, name, role, existing.Admin)
+				a.Node, a.Reachable = true, m.reach
 			} else {
-				mem, err = m.mesh.UpdateMember(m.roomID, existing.Name, name, existing.Role, true)
+				a.Admin = true
 			}
+			mem, err = m.mesh.UpdateMember(m.roomID, existing.Name, name, a)
 		} else {
-			if name == "" {
-				name = nameFromKey(keyLine)
+			if name == m.suggested {
+				name = "" // keep it automatic: the first connect may refine it
 			}
+			a := store.Access{Admin: true}
 			if nodeTab {
-				mem, err = m.mesh.AddMember(m.roomID, keyLine, name, role, false)
-			} else {
-				mem, err = m.mesh.AddMember(m.roomID, keyLine, name, "", true)
+				a = store.Access{Node: true, Reachable: m.reach}
 			}
+			mem, err = m.mesh.AddMember(m.roomID, keyLine, name, a)
 			verb = "authorized"
 		}
 	}
@@ -613,39 +635,15 @@ func (m Model) submit() (tea.Model, tea.Cmd) {
 			m.cursor = i
 		}
 	}
-	what := mem.Role
-	if !nodeTab {
+	what := "node"
+	switch {
+	case !nodeTab:
 		what = "admin"
+	case mem.Reachable:
+		what = "node, reachable"
 	}
 	m.setFlash(verb + " " + mem.Name + " (" + what + ")")
 	return m, nil
-}
-
-// nameFromKey derives a member name from a key comment ("me@gpu-1" → "gpu-1").
-func nameFromKey(line string) string {
-	f := strings.Fields(line)
-	if len(f) < 3 {
-		return ""
-	}
-	c := strings.ToLower(strings.Join(f[2:], "-"))
-	if _, host, ok := strings.Cut(c, "@"); ok && host != "" {
-		c = host
-	}
-	c, _, _ = strings.Cut(c, ".local")
-	var b strings.Builder
-	for _, r := range c {
-		switch {
-		case r >= 'a' && r <= 'z', r >= '0' && r <= '9', r == '-', r == '_', r == '.':
-			b.WriteRune(r)
-		default:
-			b.WriteRune('-')
-		}
-	}
-	s := strings.Trim(b.String(), "-._")
-	if len(s) > 32 {
-		s = s[:32]
-	}
-	return s
 }
 
 // ── confirmations ──────────────────────────────────────────────────────────
@@ -655,11 +653,11 @@ func nameFromKey(line string) string {
 func (m Model) revoke(mem store.Member) (string, error) {
 	switch {
 	case m.tab == tabMachines && mem.Admin:
-		_, err := m.mesh.UpdateMember(m.roomID, mem.Name, mem.Name, "", true)
+		_, err := m.mesh.UpdateMember(m.roomID, mem.Name, mem.Name, store.Access{Admin: true})
 		return "removed machine " + mem.Name + " (keeps admin access)", err
-	case m.tab == tabAccess && mem.IsNode():
-		_, err := m.mesh.UpdateMember(m.roomID, mem.Name, mem.Name, mem.Role, false)
-		return "removed admin access from " + mem.Name + " (still " + mem.Role + ")", err
+	case m.tab == tabAccess && mem.Node:
+		_, err := m.mesh.UpdateMember(m.roomID, mem.Name, mem.Name, store.Access{Node: true, Reachable: mem.Reachable})
+		return "removed admin access from " + mem.Name + " (still a node)", err
 	}
 	return "revoked " + mem.Name, m.mesh.RemoveMember(m.roomID, mem.Name)
 }

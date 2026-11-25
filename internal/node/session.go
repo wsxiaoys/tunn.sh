@@ -115,22 +115,6 @@ func (s *session) start(kind, arg string) bool {
 	hasPty := s.pty != nil
 	s.mu.Unlock()
 
-	if s.srv.isAgent() {
-		switch {
-		case kind == "subsystem":
-			return false
-		case kind == "exec":
-			go s.fail("tunn.sh agent: only the terminal attach is allowed (ssh -t -J … agent)\n", 1)
-			return true
-		case !hasPty:
-			go s.fail("tunn.sh agent: a terminal is required (ssh -t -J … agent)\n", 1)
-			return true
-		}
-		go s.run(s.srv.mux.command())
-		return true
-	}
-
-	// box
 	switch kind {
 	case "subsystem":
 		if arg != "sftp" {
@@ -138,9 +122,13 @@ func (s *session) start(kind, arg string) bool {
 		}
 		go s.sftp()
 	case "exec":
-		go s.run(shellCommand(arg))
+		go s.run(shellCommand(arg)) // --shell is ignored
 	default:
-		go s.run(loginShell())
+		if hasPty && s.srv.shell != "" {
+			go s.run(customShell(s.srv.shell))
+		} else {
+			go s.run(loginShell()) // a mux needs a terminal
+		}
 	}
 	return true
 }
@@ -361,12 +349,18 @@ func userShell() string {
 	return "/bin/sh"
 }
 
-// loginShell is the box user's shell as a login shell ("-bash").
+// loginShell is the user's shell as a login shell ("-bash").
 func loginShell() *exec.Cmd {
 	sh := userShell()
 	cmd := exec.Command(sh)
 	cmd.Args = []string{"-" + filepath.Base(sh)}
 	return cmd
+}
+
+// customShell runs the node's --shell command through a login shell, so the
+// login PATH applies (~/.local/bin/herdr resolves): $SHELL -l -c 'exec <cmd>'.
+func customShell(c string) *exec.Cmd {
+	return exec.Command(userShell(), "-l", "-c", "exec "+c)
 }
 
 // shellCommand runs a caller's command through the user's shell, like sshd.

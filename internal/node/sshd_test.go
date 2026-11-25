@@ -9,8 +9,6 @@ import (
 	"testing"
 
 	"golang.org/x/crypto/ssh"
-
-	"tunn.sh/internal/proto"
 )
 
 func signer(t *testing.T) ssh.Signer {
@@ -37,7 +35,7 @@ func dial(t *testing.T, srv *innerServer, key ssh.Signer) (*ssh.Client, error) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	c, chans, reqs, err := ssh.NewClientConn(b, "box+test", &ssh.ClientConfig{
+	c, chans, reqs, err := ssh.NewClientConn(b, "test", &ssh.ClientConfig{
 		User:            "x",
 		Auth:            []ssh.AuthMethod{ssh.PublicKeys(key)},
 		HostKeyCallback: ssh.FixedHostKey(srv.hostKey.PublicKey()),
@@ -54,8 +52,7 @@ func dial(t *testing.T, srv *innerServer, key ssh.Signer) (*ssh.Client, error) {
 // The node itself verifies callers' keys: a compromised tunn.sh relaying a
 // stranger still can't get a session.
 func TestInnerAuth(t *testing.T) {
-	srv := newInnerServer(signer(t), muxSpec{Name: "shell"})
-	srv.setRole(proto.RoleBox)
+	srv := newInnerServer(signer(t), "")
 	good, bad := signer(t), signer(t)
 	srv.setKeys([]string{string(ssh.MarshalAuthorizedKey(good.PublicKey()))})
 
@@ -79,9 +76,11 @@ func TestInnerAuth(t *testing.T) {
 	}
 }
 
-func TestAgentOnlyAttaches(t *testing.T) {
-	srv := newInnerServer(signer(t), muxSpec{Name: "shell"})
-	srv.setRole(proto.RoleAgent)
+// --shell replaces only plain interactive logins: exec, sftp and logins
+// without a terminal are unaffected.
+func TestCustomShell(t *testing.T) {
+	t.Setenv("SHELL", "/bin/sh")
+	srv := newInnerServer(signer(t), `echo "CUSTOM $0 $TERM"`)
 	k := signer(t)
 	srv.setKeys([]string{string(ssh.MarshalAuthorizedKey(k.PublicKey()))})
 	cl, err := dial(t, srv, k)
@@ -89,23 +88,62 @@ func TestAgentOnlyAttaches(t *testing.T) {
 		t.Fatal(err)
 	}
 
+	// Interactive login with a pty: the --shell command.
 	s, _ := cl.NewSession()
-	var stderr bytes.Buffer
-	s.Stderr = &stderr
-	if err := s.Run("id"); err == nil || !strings.Contains(stderr.String(), "only the terminal attach") {
-		t.Fatalf("agent exec: %v %q", err, stderr.String())
+	var out bytes.Buffer
+	s.Stdout = &out
+	if err := s.RequestPty("xterm-test", 24, 80, ssh.TerminalModes{}); err != nil {
+		t.Fatal(err)
 	}
-	s, _ = cl.NewSession()
-	if err := s.RequestSubsystem("sftp"); err == nil {
-		t.Fatal("agent sftp should be refused")
-	}
-	s, _ = cl.NewSession()
-	stderr.Reset()
-	s.Stderr = &stderr
 	if err := s.Shell(); err != nil {
 		t.Fatal(err)
 	}
-	if err := s.Wait(); err == nil || !strings.Contains(stderr.String(), "terminal is required") {
-		t.Fatalf("agent shell without pty: %v %q", err, stderr.String())
+	if err := s.Wait(); err != nil || !strings.Contains(out.String(), "CUSTOM") || !strings.Contains(out.String(), "xterm-test") {
+		t.Fatalf("pty login: %v %q", err, out.String())
+	}
+
+	// exec ignores --shell.
+	s, _ = cl.NewSession()
+	if o, err := s.Output("echo plain"); err != nil || string(o) != "plain\n" {
+		t.Fatalf("exec: %q %v", o, err)
+	}
+
+	// A login without a pty gets the plain login shell.
+	s, _ = cl.NewSession()
+	s.Stdin = strings.NewReader("echo nopty; exit 3\n")
+	out.Reset()
+	s.Stdout = &out
+	if err := s.Shell(); err != nil {
+		t.Fatal(err)
+	}
+	if err := s.Wait(); !strings.Contains(out.String(), "nopty") || strings.Contains(out.String(), "CUSTOM") {
+		t.Fatalf("no-pty login: %v %q", err, out.String())
+	} else if ee, ok := err.(*ssh.ExitError); !ok || ee.ExitStatus() != 3 {
+		t.Fatalf("no-pty exit status: %v", err)
+	}
+
+	// sftp works on every node.
+	s, _ = cl.NewSession()
+	if err := s.RequestSubsystem("sftp"); err != nil {
+		t.Fatalf("sftp: %v", err)
+	}
+	s.Close()
+
+	// A failing --shell command ends that session only.
+	bad := newInnerServer(srv.hostKey, "/nonexistent/mux")
+	bad.setKeys([]string{string(ssh.MarshalAuthorizedKey(k.PublicKey()))})
+	cl2, err := dial(t, bad, k)
+	if err != nil {
+		t.Fatal(err)
+	}
+	s, _ = cl2.NewSession()
+	s.RequestPty("xterm", 24, 80, ssh.TerminalModes{})
+	s.Shell()
+	if err := s.Wait(); err == nil {
+		t.Fatal("broken --shell should exit non-zero")
+	}
+	s, _ = cl2.NewSession()
+	if o, err := s.Output("echo rescue"); err != nil || string(o) != "rescue\n" {
+		t.Fatalf("exec on broken --shell node: %q %v", o, err)
 	}
 }

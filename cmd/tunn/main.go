@@ -1,10 +1,10 @@
-// Command tunn is the tiny static client run on agents and boxes. It is
-// fetched and started by the bootstrapper printed by `ssh tunn.sh connect`:
+// Command tunn is the tiny static client run on nodes. It is fetched and
+// started by the bootstrapper printed by `ssh tunn.sh connect`:
 //
-//	ssh tunn.sh connect [--daemon] | sh
+//	ssh tunn.sh connect [--daemon] [--shell '<cmd>'] | sh
 //
 // Environment: TUNN_SSH (ssh command, default "ssh"), TUNN_CACHE (cache dir,
-// default ~/.cache/tunn.sh), TUNN_MUX (agent mux: herdr | tmux | shell).
+// default ~/.cache/tunn.sh), TUNN_SHELL (default for --shell).
 package main
 
 import (
@@ -30,13 +30,14 @@ const (
 
 func main() {
 	if len(os.Args) < 2 || os.Args[1] != "connect" {
-		fmt.Fprintln(os.Stderr, "usage: tunn connect --server <host[:port]> [--daemon]")
+		fmt.Fprintln(os.Stderr, "usage: tunn connect --server <host[:port]> [--daemon] [--shell '<cmd>']")
 		fmt.Fprintln(os.Stderr, "normally started via: ssh tunn.sh connect | sh")
 		os.Exit(exitUsage)
 	}
 	fs := flag.NewFlagSet("connect", flag.ExitOnError)
 	server := fs.String("server", "tunn.sh", "tunn.sh address (host or host:port)")
 	daemon := fs.Bool("daemon", false, "install a user-level autostart unit and exit")
+	shell := fs.String("shell", os.Getenv("TUNN_SHELL"), "command for plain interactive logins (default: login shell)")
 	_ = fs.Parse(os.Args[2:])
 
 	sshCmd := strings.Fields(os.Getenv("TUNN_SSH"))
@@ -47,7 +48,7 @@ func main() {
 		Server:   *server,
 		SSH:      sshCmd,
 		CacheDir: cacheDir(),
-		Mux:      os.Getenv("TUNN_MUX"),
+		Shell:    strings.TrimSpace(*shell),
 		Log:      os.Stderr,
 	}
 

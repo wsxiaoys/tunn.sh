@@ -27,7 +27,7 @@ func TestBootstrapScript(t *testing.T) {
 	os.WriteFile(bin, []byte("bin"), 0o755)
 	cs := newClientSet()
 	cs.add("linux/amd64", bin)
-	s := bootstrapScript(ParsePublic("example.com:2222"), cs, true)
+	s := bootstrapScript(ParsePublic("example.com:2222"), cs, connectOpts{daemon: true})
 	for _, want := range []string{
 		`'linux/amd64') sum=` + cs.byPlatform["linux/amd64"].sum(),
 		`download "$platform" </dev/null`,
@@ -38,7 +38,7 @@ func TestBootstrapScript(t *testing.T) {
 		}
 	}
 	cs.add("darwin/arm64", bin)
-	multi := bootstrapScript(ParsePublic("example.com:2222"), cs, false)
+	multi := bootstrapScript(ParsePublic("example.com:2222"), cs, connectOpts{})
 	for _, want := range []string{
 		`'darwin/arm64') sum=`, `'linux/amd64') sum=`,
 		`available: darwin/arm64, linux/amd64`, `download "$platform" </dev/null`,
@@ -47,7 +47,7 @@ func TestBootstrapScript(t *testing.T) {
 			t.Errorf("multi-platform script missing %q:\n%s", want, multi)
 		}
 	}
-	missing := bootstrapScript(ParsePublic("tunn.sh"), newClientSet(), false)
+	missing := bootstrapScript(ParsePublic("tunn.sh"), newClientSet(), connectOpts{})
 	for _, script := range []string{s, multi, missing, deniedScript(ParsePublic("tunn.sh"), "ssh-ed25519 AAAA")} {
 		if out, err := exec.Command("sh", "-n", "-c", script).CombinedOutput(); err != nil {
 			t.Fatalf("sh -n: %v\n%s\n%s", err, out, script)
@@ -74,5 +74,84 @@ func TestLoadClientSet(t *testing.T) {
 	}
 	if _, err := loadClientSet("", filepath.Join(dir, "missing")); err == nil {
 		t.Fatal("missing clients dir should fail")
+	}
+}
+
+func TestSplitWords(t *testing.T) {
+	for in, want := range map[string][]string{
+		`connect --daemon`:                     {"connect", "--daemon"},
+		`connect  --shell 'herdr --session x'`: {"connect", "--shell", "herdr --session x"},
+		`a "b \"c\" $d" e\ f`:                  {"a", `b "c" $d`, "e f"},
+		`'it'\''s'`:                            {"it's"},
+		``:                                     nil,
+	} {
+		got, err := splitWords(in)
+		if err != nil || strings.Join(got, "|") != strings.Join(want, "|") {
+			t.Errorf("splitWords(%q) = %q %v, want %q", in, got, err, want)
+		}
+	}
+	if _, err := splitWords(`a 'b`); err == nil {
+		t.Error("unterminated quote accepted")
+	}
+}
+
+func TestParseConnectArgs(t *testing.T) {
+	for _, c := range []struct {
+		raw    string
+		daemon bool
+		shell  string
+	}{
+		{`connect`, false, ""},
+		{`connect --daemon`, true, ""},
+		// ssh joins argv with spaces: the quotes are gone remotely.
+		{`connect --shell herdr --session default`, false, "herdr --session default"},
+		{`connect --daemon --shell herdr`, true, "herdr"},
+		{`connect --shell herdr --daemon`, true, "herdr"},
+		// Quoted for the remote side: used verbatim.
+		{`connect --shell 'herdr --session "a b" $X'`, false, `herdr --session "a b" $X`},
+		{`connect --shell=zellij`, false, "zellij"},
+		// Several words: the raw text, quotes and $ intact.
+		{`connect --shell echo 'a b' "it's" $((1+1)) --daemon`, true, `echo 'a b' "it's" $((1+1))`},
+		{`connect --shell echo CUSTOM $((20+1))`, false, `echo CUSTOM $((20+1))`},
+	} {
+		o, err := parseConnectArgs(c.raw)
+		if err != nil || o.daemon != c.daemon || o.shell != c.shell {
+			t.Errorf("%s: %+v %v, want daemon=%v shell=%q", c.raw, o, err, c.daemon, c.shell)
+		}
+	}
+	for _, bad := range []string{`connect --shell`, `connect --nope`, `connect --shell --daemon`, `connect --shell 'x`} {
+		if _, err := parseConnectArgs(bad); err == nil {
+			t.Errorf("%s: accepted", bad)
+		}
+	}
+}
+
+// The --shell value survives the bootstrapper's quoting: run the script's
+// final exec line through sh with a fake tunn that prints its argv.
+func TestBootstrapShellQuoting(t *testing.T) {
+	dir := t.TempDir()
+	bin := filepath.Join(dir, "tunn-x")
+	os.WriteFile(bin, []byte("bin"), 0o755)
+	cs := newClientSet()
+	cs.add("linux/amd64", bin)
+	for _, shell := range []string{"herdr", `herdr --session "a b"`, `it's $HOME; echo pwned`, "`id`"} {
+		script := bootstrapScript(ParsePublic("tunn.sh"), cs, connectOpts{shell: shell})
+		var last string
+		for _, l := range strings.Split(strings.TrimSpace(script), "\n") {
+			last = l
+		}
+		if !strings.Contains(last, "exec \"$bin\" connect") {
+			t.Fatalf("last line: %q", last)
+		}
+		cmd := exec.Command("sh", "-c", `bin=./printargs; ssh_cmd=ssh; cache=/c; printargs() { :; }; `+
+			strings.Replace(last, `exec "$bin"`, `printf '[%s]\n'`, 1))
+		out, err := cmd.CombinedOutput()
+		if err != nil {
+			t.Fatalf("%v: %s", err, out)
+		}
+		want := "[connect]\n[--server]\n[tunn.sh]\n[--shell]\n[" + shell + "]\n"
+		if string(out) != want {
+			t.Errorf("shell %q: argv\n%s\nwant\n%s", shell, out, want)
+		}
 	}
 }

@@ -1,13 +1,15 @@
 // Package mesh tracks online nodes and keeps them consistent with the room
 // store: it registers node tunnels, resolves `ssh -J` targets, blindly relays
 // inner SSH connections, and pushes authorized-key changes to nodes.
+//
+// All access policy lives in Allowed; both enforcement points (Resolve on
+// the outer hop, CallerKeys on the node's inner SSH server) derive from it.
 package mesh
 
 import (
 	"errors"
 	"fmt"
 	"io"
-	"slices"
 	"sort"
 	"strings"
 	"sync"
@@ -23,23 +25,55 @@ import (
 // Errors returned when resolving targets.
 var (
 	ErrDenied       = errors.New("permission denied")
-	ErrBadTarget    = errors.New("unknown target: use agent, agent+<name> or box+<name>")
+	ErrBadTarget    = errors.New("unknown target: use ssh -J tunn.sh <name>")
 	ErrOffline      = errors.New("node is offline")
-	ErrAmbiguous    = errors.New("several agents online: use agent+<name>")
-	ErrNotNodeKey   = errors.New("this key is not authorized as an agent or box")
+	ErrNotNodeKey   = errors.New("this key is not authorized as a node")
+	ErrNoLongerNode = errors.New("this key is no longer a node")
 	ErrRoomClosed   = errors.New("room closed")
 	ErrMemberRevoke = errors.New("key revoked")
 )
 
-// Node is one online agent or box.
+// Allowed reports whether caller may open an inner SSH session on target.
+func Allowed(caller, target store.Member) bool {
+	switch {
+	case caller.Admin:
+		return true // admins reach every node
+	case caller.Node && target.Reachable && caller.Key != target.Key:
+		return true // nodes reach reachable nodes
+	}
+	return false
+}
+
+// CallerKeys returns the keys allowed to open an inner SSH session on
+// target: every member m with Allowed(m, target).
+func CallerKeys(r store.Room, target store.Member) []string {
+	var keys []string
+	for _, m := range r.Members {
+		if Allowed(m, target) {
+			keys = append(keys, m.Key)
+		}
+	}
+	return keys
+}
+
+// Reachable lists the room's nodes caller may reach, by name.
+func Reachable(r store.Room, caller store.Member) []store.Member {
+	var out []store.Member
+	for _, n := range r.Nodes() {
+		if Allowed(caller, n) {
+			out = append(out, n)
+		}
+	}
+	return out
+}
+
+// Node is one online node.
 type Node struct {
 	Room    string
-	Name    string
-	Role    string // proto.RoleAgent or proto.RoleBox
 	Key     string // member key the tunnel authenticated with
 	HostKey string
 	Labels  []string
-	Mux     string
+	Shell   string
 	Since   time.Time
 
 	sess *yamux.Session
@@ -52,16 +86,16 @@ type Node struct {
 
 // NodeInfo is a read-only snapshot of a Node.
 type NodeInfo struct {
-	Name, Role, HostKey, Mux string
-	Labels                   []string
-	Since                    time.Time
-	BytesIn, BytesOut        int64
-	Streams                  int64
+	Name, Key, HostKey, Shell string
+	Labels                    []string
+	Since                     time.Time
+	BytesIn, BytesOut         int64
+	Streams                   int64
 }
 
-func (n *Node) info() NodeInfo {
+func (n *Node) info(name string) NodeInfo {
 	return NodeInfo{
-		Name: n.Name, Role: n.Role, HostKey: n.HostKey, Mux: n.Mux,
+		Name: name, Key: n.Key, HostKey: n.HostKey, Shell: n.Shell,
 		Labels: append([]string(nil), n.Labels...), Since: n.Since,
 		BytesIn: n.bytesIn.Load(), BytesOut: n.bytesOut.Load(), Streams: n.streams.Load(),
 	}
@@ -78,7 +112,7 @@ type Mesh struct {
 	Store *store.Store
 
 	mu    sync.Mutex
-	nodes map[string]map[string]*Node // room → name → node
+	nodes map[string]map[string]*Node // room → member key → node
 	gen   atomic.Uint64               // bumped on every change (for UIs)
 }
 
@@ -89,23 +123,6 @@ func New(st *store.Store) *Mesh {
 
 // Generation is incremented on every membership or presence change.
 func (m *Mesh) Generation() uint64 { return m.gen.Load() }
-
-// NodeRole returns the role a member's tunnel serves, if any.
-func NodeRole(mem store.Member) (string, bool) { return mem.Role, mem.Role != "" }
-
-// CallerKeys returns the keys allowed to open an inner SSH session on a node
-// serving role: admins reach everything, agents reach boxes.
-func CallerKeys(r store.Room, role string) []string {
-	keys := r.AdminKeys()
-	if role == proto.RoleBox {
-		for _, k := range r.RoleKeys(proto.RoleAgent) {
-			if !slices.Contains(keys, k) {
-				keys = append(keys, k)
-			}
-		}
-	}
-	return keys
-}
 
 // Serve runs a node tunnel on conn (the node's `tunn.sh` subsystem channel)
 // for the caller's key. It returns when the tunnel ends.
@@ -136,23 +153,29 @@ func (m *Mesh) Serve(conn io.ReadWriteCloser, key string) error {
 	}
 
 	room, mem, ok := m.Store.Lookup(key)
-	if !ok {
+	if !ok || !mem.Node {
 		return fail(ErrNotNodeKey)
 	}
-	role, ok := NodeRole(mem)
-	if !ok {
-		return fail(ErrNotNodeKey)
+	if mem.NameAuto {
+		// First connect: name the node after its host (§1.4).
+		if renamed, changed, err := m.Store.NameFromHost(room.ID, key, hello.Hostname); err == nil {
+			mem = renamed
+			if changed {
+				room, _ = m.Store.Room(room.ID)
+				m.gen.Add(1)
+			}
+		}
 	}
 
 	n := &Node{
-		Room: room.ID, Name: mem.Name, Role: role, Key: key,
-		HostKey: hello.HostKey, Labels: hello.Labels, Mux: hello.Mux,
+		Room: room.ID, Key: key,
+		HostKey: hello.HostKey, Labels: hello.Labels, Shell: hello.Shell,
 		Since: time.Now(), sess: sess, ctrl: ctrl,
 	}
 	if err := ctrl.Send(proto.Msg{
 		Type: proto.TypeWelcome, Version: proto.Version,
-		Room: room.ID, Name: mem.Name, Role: role,
-		AuthorizedKeys: CallerKeys(room, role),
+		Room: room.ID, Name: mem.Name, Reachable: mem.Reachable,
+		AuthorizedKeys: CallerKeys(room, mem),
 	}); err != nil {
 		return err
 	}
@@ -180,8 +203,8 @@ func (m *Mesh) register(n *Node) {
 		room = map[string]*Node{}
 		m.nodes[n.Room] = room
 	}
-	old := room[n.Name]
-	room[n.Name] = n
+	old := room[n.Key]
+	room[n.Key] = n
 	m.mu.Unlock()
 	if old != nil {
 		old.kick("replaced by a newer connection with the same key")
@@ -191,8 +214,8 @@ func (m *Mesh) register(n *Node) {
 
 func (m *Mesh) unregister(n *Node) {
 	m.mu.Lock()
-	if room := m.nodes[n.Room]; room != nil && room[n.Name] == n {
-		delete(room, n.Name)
+	if room := m.nodes[n.Room]; room != nil && room[n.Key] == n {
+		delete(room, n.Key)
 		if len(room) == 0 {
 			delete(m.nodes, n.Room)
 		}
@@ -201,83 +224,64 @@ func (m *Mesh) unregister(n *Node) {
 	m.gen.Add(1)
 }
 
-// Online lists the online nodes of a room, sorted by role then name.
+func (m *Mesh) node(roomID, key string) *Node {
+	m.mu.Lock()
+	defer m.mu.Unlock()
+	return m.nodes[roomID][key]
+}
+
+// Online lists the online nodes of a room under their current names, sorted
+// by name.
 func (m *Mesh) Online(roomID string) []NodeInfo {
+	room, _ := m.Store.Room(roomID)
 	m.mu.Lock()
 	var out []NodeInfo
-	for _, n := range m.nodes[roomID] {
-		out = append(out, n.info())
+	for key, n := range m.nodes[roomID] {
+		mem, ok := room.MemberByKey(key)
+		if !ok {
+			continue // revoked; being kicked
+		}
+		out = append(out, n.info(mem.Name))
 	}
 	m.mu.Unlock()
-	sort.Slice(out, func(i, j int) bool {
-		if out[i].Role != out[j].Role {
-			return out[i].Role < out[j].Role // agent < box
-		}
-		return out[i].Name < out[j].Name
-	})
+	sort.Slice(out, func(i, j int) bool { return out[i].Name < out[j].Name })
 	return out
 }
 
-// ParseTarget splits a ProxyJump host into a role and optional name:
-// "agent", "agent+<name>", "box+<name>".
-func ParseTarget(host string) (role, name string, err error) {
-	role, name, _ = strings.Cut(strings.ToLower(host), "+")
-	switch {
-	case role == proto.RoleAgent:
-	case role == proto.RoleBox && name != "":
-	default:
-		return "", "", ErrBadTarget
+// ParseTarget validates a ProxyJump host: a bare node name.
+func ParseTarget(host string) (name string, err error) {
+	name = strings.ToLower(host)
+	if !store.ValidName(name) {
+		return "", ErrBadTarget
 	}
-	if name != "" && !store.ValidName(name) {
-		return "", "", ErrBadTarget
-	}
-	return role, name, nil
+	return name, nil
 }
 
 // Resolve authorizes callerKey to reach host and returns the target node.
 func (m *Mesh) Resolve(callerKey, host string) (*Node, error) {
-	role, name, err := ParseTarget(host)
+	name, err := ParseTarget(host)
 	if err != nil {
 		return nil, err
 	}
-	room, mem, ok := m.Store.Lookup(callerKey)
+	room, caller, ok := m.Store.Lookup(callerKey)
 	if !ok {
 		return nil, ErrDenied
 	}
-	switch role {
-	case proto.RoleAgent:
-		if !mem.Admin {
-			return nil, ErrDenied
+	target, ok := room.Member(name)
+	if !ok || !target.Node {
+		if caller.Admin {
+			return nil, fmt.Errorf("%s: %w", host, ErrBadTarget)
 		}
-	case proto.RoleBox:
-		if !mem.Admin && mem.Role != proto.RoleAgent {
-			return nil, ErrDenied
-		}
+		return nil, ErrDenied // don't reveal names a node can't reach
 	}
-
-	m.mu.Lock()
-	defer m.mu.Unlock()
-	nodes := m.nodes[room.ID]
-	if name != "" {
-		n := nodes[name]
-		if n == nil || n.Role != role {
-			return nil, fmt.Errorf("%s: %w", host, ErrOffline)
-		}
-		return n, nil
+	if !Allowed(caller, target) {
+		return nil, ErrDenied
 	}
-	var found *Node
-	for _, n := range nodes {
-		if n.Role == role {
-			if found != nil {
-				return nil, ErrAmbiguous
-			}
-			found = n
-		}
-	}
-	if found == nil {
+	n := m.node(room.ID, target.Key)
+	if n == nil {
 		return nil, fmt.Errorf("%s: %w", host, ErrOffline)
 	}
-	return found, nil
+	return n, nil
 }
 
 // Relay opens a stream to n and copies bytes between it and caller until both
@@ -314,10 +318,10 @@ func (m *Mesh) Relay(n *Node, caller io.ReadWriteCloser, closeWrite func() error
 
 // ── room operations (used by the admin TUI) ────────────────────────────────
 
-// AddMember authorizes a key and pushes the new caller-key set to the room's
-// nodes.
-func (m *Mesh) AddMember(roomID, key, name, role string, admin bool) (store.Member, error) {
-	mem, err := m.Store.AddMember(roomID, key, name, role, admin)
+// AddMember authorizes a key and pushes the new caller-key sets to the
+// room's nodes. An empty name is derived (§1.4).
+func (m *Mesh) AddMember(roomID, key, name string, a store.Access) (store.Member, error) {
+	mem, err := m.Store.AddMember(roomID, key, name, a)
 	if err != nil {
 		return mem, err
 	}
@@ -326,38 +330,45 @@ func (m *Mesh) AddMember(roomID, key, name, role string, admin bool) (store.Memb
 	return mem, nil
 }
 
-// UpdateMember renames a key and sets its node role / admin flag, then pushes the new
-// caller-key set. If the key's online tunnel no longer matches (renamed, or
-// it now serves a different role), the node is asked to reconnect.
-func (m *Mesh) UpdateMember(roomID, name, newName, role string, admin bool) (store.Member, error) {
-	mem, err := m.Store.UpdateMember(roomID, name, newName, role, admin)
+// UpdateMember renames a key and sets its access, then pushes the new
+// caller-key sets (a reachable change takes effect immediately). A key that
+// is no longer a node has its tunnel closed.
+func (m *Mesh) UpdateMember(roomID, name, newName string, a store.Access) (store.Member, error) {
+	mem, err := m.Store.UpdateMember(roomID, name, newName, a)
 	if err != nil {
 		return mem, err
 	}
-	m.mu.Lock()
-	n := m.nodes[roomID][name]
-	m.mu.Unlock()
-	if n != nil && n.Key == mem.Key {
-		if role, ok := NodeRole(mem); !ok || role != n.Role || mem.Name != n.Name {
-			n.kick("membership changed: run connect again")
-		}
+	if n := m.node(roomID, mem.Key); n != nil && !mem.Node {
+		n.kick(ErrNoLongerNode.Error())
 	}
 	m.syncKeys(roomID)
 	m.gen.Add(1)
 	return mem, nil
+}
+
+// SetReachable toggles whether other nodes may reach the node called name.
+func (m *Mesh) SetReachable(roomID, name string, reachable bool) (store.Member, error) {
+	room, ok := m.Store.Room(roomID)
+	if !ok {
+		return store.Member{}, store.ErrNoRoom
+	}
+	mem, ok := room.Member(name)
+	if !ok {
+		return store.Member{}, store.ErrNoMember
+	}
+	a := mem.Access
+	a.Reachable = reachable
+	return m.UpdateMember(roomID, name, name, a)
 }
 
 // RemoveMember revokes a key, disconnects its node, and pushes the new
-// caller-key set to the room's nodes.
+// caller-key sets to the room's nodes.
 func (m *Mesh) RemoveMember(roomID, name string) error {
 	mem, err := m.Store.RemoveMember(roomID, name)
 	if err != nil {
 		return err
 	}
-	m.mu.Lock()
-	n := m.nodes[roomID][mem.Name]
-	m.mu.Unlock()
-	if n != nil && n.Key == mem.Key {
+	if n := m.node(roomID, mem.Key); n != nil {
 		n.kick(ErrMemberRevoke.Error())
 	}
 	m.syncKeys(roomID)
@@ -371,7 +382,10 @@ func (m *Mesh) CloseRoom(roomID string) error {
 		return err
 	}
 	m.mu.Lock()
-	nodes := m.nodes[roomID]
+	var nodes []*Node
+	for _, n := range m.nodes[roomID] {
+		nodes = append(nodes, n)
+	}
 	m.mu.Unlock()
 	for _, n := range nodes {
 		n.kick(ErrRoomClosed.Error())
@@ -392,6 +406,10 @@ func (m *Mesh) syncKeys(roomID string) {
 	}
 	m.mu.Unlock()
 	for _, n := range nodes {
-		_ = n.ctrl.Send(proto.Msg{Type: proto.TypeKeys, AuthorizedKeys: CallerKeys(room, n.Role)})
+		mem, ok := room.MemberByKey(n.Key)
+		if !ok || !mem.Node {
+			continue // being kicked
+		}
+		_ = n.ctrl.Send(proto.Msg{Type: proto.TypeKeys, AuthorizedKeys: CallerKeys(room, mem)})
 	}
 }
