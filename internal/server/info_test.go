@@ -22,10 +22,14 @@ func TestWriteInfo(t *testing.T) {
 	s.writeInfo(&b, room, admin, online)
 	want := `room hazy-gecko-59 · you are admin
 
-NAME     OS           CONNECT
-mac      offline
-tinybox  linux/amd64  ssh -J tunn.sh tinybox
-  ovis   0.5.4        ssh -N -L 7317:127.0.0.1:7317 -J tunn.sh tinybox  # http://localhost:7317
+NODES
+  mac       offline
+  tinybox   linux/amd64   ssh -J tunn.sh tinybox
+
+APPS
+  ovis 0.5.4 on tinybox
+    ssh -N -L 7317:127.0.0.1:7317 -J tunn.sh tinybox
+    open http://localhost:7317
 `
 	if b.String() != want {
 		t.Errorf("admin info:\n%s\nwant:\n%s", b.String(), want)
@@ -36,8 +40,11 @@ tinybox  linux/amd64  ssh -J tunn.sh tinybox
 	s.writeInfo(&b, room, tinybox, online)
 	want = `room hazy-gecko-59 · you are tinybox · nodes you can reach
 
-NAME  OS       CONNECT
-mac   offline
+NODES
+  mac   offline
+
+APPS
+  (none found; nodes detect Ovis automatically)
 `
 	if b.String() != want {
 		t.Errorf("node info:\n%q\nwant:\n%q", b.String(), want)

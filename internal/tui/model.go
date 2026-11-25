@@ -36,11 +36,12 @@ type tab int
 
 const (
 	tabNodes tab = iota
+	tabApps
 	tabAccess
 	numTabs
 )
 
-var tabNames = [numTabs]string{"[1] nodes", "[2] access"}
+var tabNames = [numTabs]string{"[1] nodes", "[2] apps", "[3] access"}
 
 type mode int
 
@@ -61,18 +62,18 @@ const (
 )
 
 type keyMap struct {
-	Tab, One, Two, Up, Down, Copy, App, Add, Edit, Reach, Revoke, Close, Help, Back, Quit key.Binding
+	Tab, One, Two, Three, Up, Down, Copy, Add, Edit, Reach, Revoke, Close, Help, Back, Quit key.Binding
 }
 
 func defaultKeys() keyMap {
 	return keyMap{
 		Tab:    key.NewBinding(key.WithKeys("tab", "shift+tab"), key.WithHelp("tab", "switch")),
 		One:    key.NewBinding(key.WithKeys("1"), key.WithHelp("1", "nodes")),
-		Two:    key.NewBinding(key.WithKeys("2"), key.WithHelp("2", "access")),
+		Two:    key.NewBinding(key.WithKeys("2"), key.WithHelp("2", "apps")),
+		Three:  key.NewBinding(key.WithKeys("3"), key.WithHelp("3", "access")),
 		Up:     key.NewBinding(key.WithKeys("up", "k"), key.WithHelp("↑/k", "up")),
 		Down:   key.NewBinding(key.WithKeys("down", "j"), key.WithHelp("↓/j", "down")),
 		Copy:   key.NewBinding(key.WithKeys("enter", "c"), key.WithHelp("enter", "copy")),
-		App:    key.NewBinding(key.WithKeys("o"), key.WithHelp("o", "ovis")),
 		Add:    key.NewBinding(key.WithKeys("a", "+"), key.WithHelp("a", "add")),
 		Edit:   key.NewBinding(key.WithKeys("e"), key.WithHelp("e", "edit")),
 		Reach:  key.NewBinding(key.WithKeys("r"), key.WithHelp("r", "reach")),
@@ -195,8 +196,8 @@ func (m *Model) refresh() {
 	for _, n := range m.mesh.Online(m.roomID) {
 		m.online[n.Key] = n
 	}
-	if rows := m.rows(); m.cursor >= len(rows) {
-		m.cursor = max(len(rows)-1, 0)
+	if n := m.rowCount(); m.cursor >= n {
+		m.cursor = max(n-1, 0)
 	}
 }
 
@@ -229,7 +230,43 @@ func (m Model) admins() []store.Member {
 	return out
 }
 
-// rows is the list of the current tab.
+// appRow is one local app on an online node (the Apps tab).
+type appRow struct {
+	node store.Member
+	info mesh.NodeInfo
+	app  proto.App
+}
+
+// apps lists the apps of the online nodes, by node name.
+func (m Model) apps() []appRow {
+	var out []appRow
+	for _, mem := range m.nodes() {
+		if n, on := m.onlineNode(mem); on {
+			for _, a := range n.Apps {
+				out = append(out, appRow{mem, n, a})
+			}
+		}
+	}
+	return out
+}
+
+func (m Model) selectedAppRow() (appRow, bool) {
+	rows := m.apps()
+	if m.tab != tabApps || len(rows) == 0 {
+		return appRow{}, false
+	}
+	return rows[min(m.cursor, len(rows)-1)], true
+}
+
+// rowCount is the length of the current tab's list.
+func (m Model) rowCount() int {
+	if m.tab == tabApps {
+		return len(m.apps())
+	}
+	return len(m.rows())
+}
+
+// rows is the member list of the current tab (none for Apps).
 func (m Model) rows() []store.Member {
 	switch m.tab {
 	case tabNodes:
@@ -254,19 +291,6 @@ func (m Model) jumpCmd(mem store.Member) string {
 		return ""
 	}
 	return mesh.JumpCmd(m.jump, mem.Name)
-}
-
-// selectedApp is the first local app of the selected online node.
-func (m Model) selectedApp() (store.Member, proto.App, bool) {
-	mem, ok := m.selected()
-	if !ok || m.tab != tabNodes {
-		return mem, proto.App{}, false
-	}
-	n, on := m.onlineNode(mem)
-	if !on || len(n.Apps) == 0 {
-		return mem, proto.App{}, false
-	}
-	return mem, n.Apps[0], true
 }
 
 // online reports a node's live tunnel, if any.
@@ -366,25 +390,23 @@ func (m Model) handleKey(msg tea.KeyPressMsg) (tea.Model, tea.Cmd) {
 	case key.Matches(msg, k.One):
 		m.setTab(tabNodes)
 	case key.Matches(msg, k.Two):
+		m.setTab(tabApps)
+	case key.Matches(msg, k.Three):
 		m.setTab(tabAccess)
 	case key.Matches(msg, k.Up):
 		if m.cursor > 0 {
 			m.cursor--
 		}
 	case key.Matches(msg, k.Down):
-		if m.cursor < len(m.rows())-1 {
+		if m.cursor < m.rowCount()-1 {
 			m.cursor++
 		}
 	case key.Matches(msg, k.Copy):
 		return m.copyCmd()
-	case key.Matches(msg, k.App):
-		if mem, app, ok := m.selectedApp(); ok {
-			cmd := mesh.ForwardCmd(m.jump, mem.Name, app)
-			m.setFlash("copied: " + cmd + "  → " + mesh.AppURL(app))
-			return m, tea.SetClipboard(cmd)
-		}
 	case key.Matches(msg, k.Add):
-		return m.openAdd()
+		if m.tab != tabApps {
+			return m.openAdd()
+		}
 	case key.Matches(msg, k.Edit):
 		if mem, ok := m.selected(); ok {
 			return m.openEdit(mem)
@@ -398,7 +420,9 @@ func (m Model) handleKey(msg tea.KeyPressMsg) (tea.Model, tea.Cmd) {
 			m.mode = modeConfirmRevoke
 		}
 	case key.Matches(msg, k.Close):
-		m.mode = modeConfirmClose
+		if m.tab != tabApps {
+			m.mode = modeConfirmClose
+		}
 	}
 	return m, nil
 }
@@ -420,6 +444,14 @@ func (m Model) copyCmd() (tea.Model, tea.Cmd) {
 				cmd = m.jumpCmd(mem)
 			}
 		}
+	case tabApps:
+		r, ok := m.selectedAppRow()
+		if !ok {
+			return m, nil
+		}
+		cmd = mesh.ForwardCmd(m.jump, r.node.Name, r.app)
+		m.setFlash("copied: " + cmd + "  → open " + mesh.AppURL(r.app))
+		return m, tea.SetClipboard(cmd)
 	case tabAccess:
 		cmd = m.sshCmd
 	}
