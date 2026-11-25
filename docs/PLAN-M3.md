@@ -1,6 +1,6 @@
 # PLAN — tunn.sh (M3)
 
-Status: **implemented** (pending deploy) · builds on
+Status: **implemented, deployed** · builds on
 [`PLAN-M2.md`](PLAN-M2.md) · Last updated: 2026-11-25
 
 No backward compatibility (as in M2): protocol, room files and CLI are a
@@ -213,7 +213,8 @@ mac      offline
 
 ## 7. Open questions
 
-1. **Local port collisions.** Keep "local = remote" and document the
+1. **Local port collisions** — *confirmed in practice*: the admin's Mac runs
+   its own Ovis on 7317, so the printed `-L 7317:…` fails there. Keep "local = remote" and document the
    workaround (proposed), or print a different default local port when the
    remote port is Ovis's default? Ovis's cookies are not port-isolated, so a
    local and a forwarded Ovis on the same `localhost` may interfere; needs a
@@ -242,7 +243,8 @@ mac      offline
       in `info`; `ssh -W` / `ssh -N -L` reach it through `-J`; rejected for other ports,
       non-loopback hosts, and callers not `Allowed`. (`-R` unchanged: global requests are
       discarded.)
-- [ ] Manual check against a real Ovis on `tinybox` after deploy; resolve open question 1.
+- [x] Manual check against a real Ovis on `tinybox`: `ssh -N -L 17317:127.0.0.1:7317 -J tunn.sh node+tinybox` → `/api/health` ok (0.5.4, `via: local`), `GET /` 200.
+- [ ] Resolve open question 1 (confirmed in practice: the admin Mac runs its own Ovis on 7317).
 - [x] Docs: `ssh tunn.sh help` row, plan status.
 
 ---
