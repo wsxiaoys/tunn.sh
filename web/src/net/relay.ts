@@ -15,24 +15,16 @@ import {
 import { parseAuthorizedKey } from "../crypto/ssh";
 import {
   decodeExit,
-  decodeFileMsg,
-  encodeFileMsg,
-  encodeFileStart,
   encodeSize,
   type ErrorCode,
   FrameData,
   FrameError,
   FrameExit,
-  FrameFileData,
-  FrameFileDone,
-  FrameFileEnd,
-  FrameFileFail,
-  FrameFileStart,
   FrameOpen,
   FramePing,
   FrameResize,
+  FrameSFTP,
   MAX_DATA,
-  MAX_FILE,
   type Msg,
   PATH_CONTROL,
   PATH_STREAM,
@@ -121,7 +113,13 @@ export interface TermHandlers {
   onClose?: () => void;
 }
 
-/** One web terminal: WebSocket → relay → node, end-to-end Noise inside. */
+/** What a stream to a node opens: a terminal of this size, or SFTP. */
+export type Open = Size | "sftp";
+
+/**
+ * One stream to a node (WebSocket → relay → node, end-to-end Noise inside):
+ * a web terminal, or with "sftp" a file session whose data is SFTP.
+ */
 export class TermSession {
   private ws: WebSocket;
   private send?: CipherState;
@@ -129,15 +127,13 @@ export class TermSession {
   private rx = new Reassembler();
   private ping?: number;
   private closed = false;
-  private uploads = new Map<number, { resolve: (path: string) => void; reject: (e: Error) => void; timer: number }>();
-  private nextUpload = 1;
 
   constructor(
     relay: string,
     d: Device,
     node: string,
     hostKeyLine: string,
-    size: Size,
+    open: Open,
     private h: TermHandlers,
   ) {
     const rs = x25519FromEd25519(parseAuthorizedKey(hostKeyLine));
@@ -156,7 +152,8 @@ export class TermSession {
               const sess = hs!.finish(msg);
               this.send = sess.send;
               this.recv = sess.recv;
-              this.frame(FrameOpen, encodeSize(size));
+              if (open === "sftp") this.frame(FrameSFTP, new Uint8Array(0));
+              else this.frame(FrameOpen, encodeSize(open));
               this.ping = window.setInterval(() => this.frame(FramePing, new Uint8Array(0)), 25_000);
               h.onReady?.();
               continue;
@@ -208,54 +205,7 @@ export class TermSession {
       case FrameError:
         this.fail(new RelayError(new TextDecoder().decode(p)));
         break;
-      case FrameFileDone:
-      case FrameFileFail: {
-        const { id, payload } = decodeFileMsg(p);
-        const u = this.uploads.get(id);
-        if (!u) break;
-        this.uploads.delete(id);
-        window.clearTimeout(u.timer);
-        const text = new TextDecoder().decode(payload);
-        if (type === FrameFileDone) u.resolve(text);
-        else u.reject(new Error(text));
-        break;
-      }
     }
-  }
-
-  /**
-   * Sends a file to the node, end-to-end like the terminal's input; resolves
-   * with the path the node saved it at. A node that never answers runs a tunn
-   * from before uploads (it ignores the frames).
-   */
-  async upload(name: string, data: Uint8Array, onProgress?: (sent: number) => void): Promise<string> {
-    if (!this.send) throw new Error("not connected");
-    if (data.length > MAX_FILE) throw new Error(`too large (max ${MAX_FILE >> 20} MB)`);
-    const id = this.nextUpload++;
-    const done = new Promise<string>((resolve, reject) => {
-      this.uploads.set(id, { resolve, reject, timer: 0 });
-    });
-    this.frame(FrameFileStart, encodeFileStart(id, data.length, name));
-    const chunk = MAX_DATA - 4;
-    for (let i = 0; i < data.length; i += chunk) {
-      // Keep the socket's buffer small: terminal keys stay snappy, progress is real.
-      while (this.ws.bufferedAmount > 256 * 1024) {
-        if (this.closed) throw new Error("connection closed");
-        await new Promise((r) => setTimeout(r, 30));
-      }
-      if (!this.uploads.has(id)) break; // the node refused it already
-      this.frame(FrameFileData, encodeFileMsg(id, data.subarray(i, i + chunk)));
-      onProgress?.(Math.min(i + chunk, data.length));
-    }
-    this.frame(FrameFileEnd, encodeFileMsg(id));
-    const u = this.uploads.get(id);
-    if (u) {
-      u.timer = window.setTimeout(() => {
-        this.uploads.delete(id);
-        u.reject(new Error("the node didn't answer: update tunn there to attach files"));
-      }, 20_000);
-    }
-    return done;
   }
 
   private frame(type: number, payload: Uint8Array) {
@@ -272,15 +222,15 @@ export class TermSession {
   private cleanup() {
     if (this.ping) window.clearInterval(this.ping);
     this.ping = undefined;
-    for (const u of this.uploads.values()) {
-      window.clearTimeout(u.timer);
-      u.reject(new Error("connection closed"));
-    }
-    this.uploads.clear();
   }
 
   get ready(): boolean {
     return !!this.send;
+  }
+
+  /** Bytes queued on the socket, not yet sent (for backpressure). */
+  get buffered(): number {
+    return this.ws.readyState === WebSocket.OPEN ? this.ws.bufferedAmount : 0;
   }
 
   write(b: Uint8Array) {

@@ -2,6 +2,8 @@ import { useEffect, useLayoutEffect, useRef, useState } from "preact/hooks";
 import { checkPin, type Device, repin } from "../crypto/device";
 import { TOUCH, useMedia, useVisualViewport } from "../media";
 import { TermSession } from "../net/relay";
+import { Sftp } from "../net/sftp";
+import { saveUpload, sweepUploads } from "../net/uploads";
 import type { Msg, Node } from "../proto/webproto";
 import { navigate, onLinkClick } from "../router";
 import { muxer } from "../shell";
@@ -65,6 +67,22 @@ export function Terminal(p: { name: string; room: Msg; device: Device; relay: st
   const [uploading, setUploading] = useState(false);
   const [dropping, setDropping] = useState(false);
   const picker = useRef<HTMLInputElement>(null);
+
+  // One file session per page, opened on first use (attach, the files panel).
+  const files = useRef<Promise<Sftp> | null>(null);
+  function sftp(): Promise<Sftp> {
+    const cur = node();
+    if (!cur?.host_key || statusRef.current !== "open") return Promise.reject(new Error("not connected"));
+    if (!files.current) {
+      const f = Sftp.connect(p.relay, p.device, cur.name, cur.host_key);
+      const forget = () => {
+        if (files.current === f) files.current = null;
+      };
+      files.current = f;
+      f.then((s) => (s.onClose = forget), forget);
+    }
+    return files.current;
+  }
 
   const node = (): Node | undefined => roomRef.current.nodes?.find((n) => n.name === p.name);
   const n = node();
@@ -157,6 +175,7 @@ export function Terminal(p: { name: string; room: Msg; device: Device; relay: st
       disposed.current = true;
       window.clearTimeout(timer.current);
       sess.current?.close();
+      void files.current?.then((s) => s.close(), () => {});
       widget.current?.dispose();
     };
   }, []);
@@ -266,18 +285,17 @@ export function Terminal(p: { name: string; room: Msg; device: Device; relay: st
 
   // Files (a screenshot for an agent, say) go to the node end-to-end; its
   // path then goes where the typing goes: the input line, else the terminal.
-  async function attach(files: File[]) {
-    const s = sess.current;
-    if (!files.length) return;
-    if (!s || statusRef.current !== "open") return setNote("Not connected");
+  async function attach(list: File[]) {
+    if (!list.length) return;
+    if (statusRef.current !== "open") return setNote("Not connected");
     setUploading(true);
     try {
-      for (const f of files) {
+      const s = await sftp();
+      for (const f of list) {
         const name = f.name || "pasted.png";
         setNote(`Sending ${name}…`);
-        const data = new Uint8Array(await f.arrayBuffer());
         const path = shellWord(
-          await s.upload(name, data, (sent) => setNote(`Sending ${name}… ${Math.round((100 * sent) / (data.length || 1))}%`)),
+          await saveUpload(s, f, (sent) => setNote(`Sending ${name}… ${Math.round((100 * sent) / (f.size || 1))}%`)),
         );
         if (line && touchRef.current) {
           setDraft((d) => d + (d && !d.endsWith(" ") ? " " : "") + path + " ");
@@ -286,6 +304,7 @@ export function Terminal(p: { name: string; room: Msg; device: Device; relay: st
         }
         setNote(`Attached ${name}`);
       }
+      void sweepUploads(s);
     } catch (e) {
       setNote(`Couldn't send: ${(e as Error).message}`);
     } finally {

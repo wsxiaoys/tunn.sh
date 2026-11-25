@@ -134,49 +134,13 @@ const (
 	FramePong   = 6 // both: empty
 	FrameError  = 7 // node → browser: UTF-8 message; then the node closes
 
-	// File uploads (an image for an agent, say): the node saves the file and
-	// answers with its path, which the page then pastes into the terminal.
-	FrameFileStart = 8  // browser → node: id u32, size u64, name (UTF-8)
-	FrameFileData  = 9  // browser → node: id u32, bytes
-	FrameFileEnd   = 10 // browser → node: id u32
-	FrameFileDone  = 11 // node → browser: id u32, saved path (UTF-8)
-	FrameFileFail  = 12 // node → browser: id u32, message (UTF-8)
+	// FrameSFTP, sent first instead of FrameOpen, makes the stream a file
+	// session: FrameData then carries SFTP (v3) both ways, served like
+	// `sftp -J tunn.sh <node>` (home directory, the node user's rights). A
+	// node from before it closes the stream. (9–12 were an upload protocol
+	// for a day; don't reuse them.)
+	FrameSFTP = 8 // browser → node: empty
 )
-
-// MaxFile is the largest file a browser may upload.
-const MaxFile = 64 << 20
-
-// EncodeFileStart is the payload of FrameFileStart.
-func EncodeFileStart(id uint32, size uint64, name string) []byte {
-	b := make([]byte, 12, 12+len(name))
-	binary.BigEndian.PutUint32(b, id)
-	binary.BigEndian.PutUint64(b[4:], size)
-	return append(b, name...)
-}
-
-// DecodeFileStart parses a FrameFileStart payload.
-func DecodeFileStart(b []byte) (id uint32, size uint64, name string, err error) {
-	if len(b) < 12 {
-		return 0, 0, "", errors.New("bad file start frame")
-	}
-	return binary.BigEndian.Uint32(b), binary.BigEndian.Uint64(b[4:]), string(b[12:]), nil
-}
-
-// EncodeFileMsg is the payload of FrameFileData, FrameFileEnd, FrameFileDone
-// and FrameFileFail: an upload id, then bytes.
-func EncodeFileMsg(id uint32, p []byte) []byte {
-	b := make([]byte, 4, 4+len(p))
-	binary.BigEndian.PutUint32(b, id)
-	return append(b, p...)
-}
-
-// DecodeFileMsg splits a FrameFileData / End / Done / Fail payload.
-func DecodeFileMsg(b []byte) (uint32, []byte, error) {
-	if len(b) < 4 {
-		return 0, nil, errors.New("bad file frame")
-	}
-	return binary.BigEndian.Uint32(b), b[4:], nil
-}
 
 // Size is a terminal size.
 type Size struct{ Cols, Rows uint16 }

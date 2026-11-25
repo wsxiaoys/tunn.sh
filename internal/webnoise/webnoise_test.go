@@ -59,9 +59,6 @@ type Vectors struct {
 		Size     string `json:"size_80x24"`
 		ExitZero string `json:"exit_0"`
 		ExitNeg  string `json:"exit_-1"`
-		// file_start: id 7, 1234 bytes, "a.png"; file_msg: id 7, "hi"
-		FileStart string `json:"file_start"`
-		FileMsg   string `json:"file_msg"`
 	} `json:"frames"`
 }
 
@@ -189,8 +186,6 @@ func run(t *testing.T) Vectors {
 	v.Frames.Size = hex.EncodeToString(webproto.EncodeSize(webproto.Size{Cols: 80, Rows: 24}))
 	v.Frames.ExitZero = hex.EncodeToString(webproto.EncodeExit(0))
 	v.Frames.ExitNeg = hex.EncodeToString(webproto.EncodeExit(-1))
-	v.Frames.FileStart = hex.EncodeToString(webproto.EncodeFileStart(7, 1234, "a.png"))
-	v.Frames.FileMsg = hex.EncodeToString(webproto.EncodeFileMsg(7, []byte("hi")))
 	return v
 }
 

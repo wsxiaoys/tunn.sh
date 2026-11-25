@@ -9,7 +9,7 @@ import { devices, expect, type Page, test } from "@playwright/test";
 // swipe-to-wheel, on an emulated phone against a real relay and node.
 let harness: ChildProcess;
 let info: { link: string; node: string };
-const home = mkdtempSync(join(tmpdir(), "tunn-e2e-home-")); // the node's uploads land in its cache dir
+const home = mkdtempSync(join(tmpdir(), "tunn-e2e-home-")); // the node's home: uploads land in it
 writeFileSync(join(home, ".zshrc"), "bindkey -e\n"); // emacs keys (^A) even when $EDITOR says vi
 test.use({ ...devices["iPhone 13"], browserName: "chromium" });
 
@@ -138,6 +138,7 @@ test("phone: install, key bar, input line, swipe", async ({ page }) => {
     timeout: 10_000,
   });
   const saved = (await page.locator(".lineinput textarea").inputValue()).trim();
+  expect(saved.endsWith(".cache/tunn.sh/uploads/" + saved.split("/").pop())).toBe(true);
   expect(readFileSync(saved).equals(png)).toBe(true);
   await shot("phone-attached");
 
