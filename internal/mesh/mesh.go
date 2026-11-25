@@ -123,7 +123,8 @@ type Mesh struct {
 	mu      sync.Mutex
 	nodes   map[string]map[string]*Node     // room → member key → node
 	devices map[string]map[*deviceConn]bool // device key → open relay sockets
-	seen    map[string]time.Time            // device key → last relay activity
+	ssh     map[string]int                  // member key → open SSH connections
+	seen    map[string]time.Time            // member key → last activity (relay or ssh)
 	gen     atomic.Uint64                   // bumped on every change (for UIs)
 	watch   chan struct{}                   // closed and replaced on every bump
 }
@@ -133,7 +134,37 @@ type deviceConn struct{ close func() }
 // New returns a Mesh backed by st.
 func New(st *store.Store) *Mesh {
 	return &Mesh{Store: st, nodes: map[string]map[string]*Node{},
-		devices: map[string]map[*deviceConn]bool{}, seen: map[string]time.Time{}}
+		devices: map[string]map[*deviceConn]bool{}, ssh: map[string]int{},
+		seen: map[string]time.Time{}}
+}
+
+// AttachSSH registers an open SSH connection of key; call the returned func
+// when the connection ends. Presence only: revoking a key does not drop its
+// live connections (their commands re-check access as they run).
+func (m *Mesh) AttachSSH(key string) (detach func()) {
+	m.mu.Lock()
+	m.ssh[key]++
+	m.seen[key] = time.Now()
+	m.mu.Unlock()
+	var once sync.Once
+	return func() {
+		once.Do(func() {
+			m.mu.Lock()
+			if m.ssh[key]--; m.ssh[key] <= 0 {
+				delete(m.ssh, key)
+			}
+			m.seen[key] = time.Now()
+			m.mu.Unlock()
+		})
+	}
+}
+
+// SSHSeen reports whether key has open SSH connections, and when it was last
+// active (zero if never since the server started).
+func (m *Mesh) SSHSeen(key string) (connected bool, last time.Time) {
+	m.mu.Lock()
+	defer m.mu.Unlock()
+	return m.ssh[key] > 0, m.seen[key]
 }
 
 // Generation is incremented on every membership or presence change.

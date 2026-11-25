@@ -118,9 +118,22 @@ func TestTabsSeparateNodesAndDevices(t *testing.T) {
 	if !strings.Contains(nodes, "gpu") || strings.Contains(nodes, "phone") || strings.Contains(nodes, "admin (you)") {
 		t.Errorf("nodes tab:\n%s", nodes)
 	}
+	// SSH presence: a key with an open SSH connection shows as connected.
+	phone := member(t, ms, m.roomID, "phone")
+	if on, _ := m.mesh.SSHSeen(phone.Key); on {
+		t.Fatal("phone should not be connected yet")
+	}
+	detach := m.mesh.AttachSSH(phone.Key)
 	devices := plain(send(m, keyPress("2")))
 	if !strings.Contains(devices, "admin (you)") || !strings.Contains(devices, "phone") || strings.Contains(devices, "gpu") {
 		t.Errorf("devices tab:\n%s", devices)
+	}
+	if !strings.Contains(devices, "ssh") || !strings.Contains(devices, "● connected") {
+		t.Errorf("devices tab should show the ssh type and status:\n%s", devices)
+	}
+	detach()
+	if on, _ := m.mesh.SSHSeen(phone.Key); on {
+		t.Fatal("phone should be disconnected after detach")
 	}
 }
 

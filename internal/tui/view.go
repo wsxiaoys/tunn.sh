@@ -357,7 +357,8 @@ func orDash(s string) string {
 	return s
 }
 
-// devicesView lists what may use the room: ssh keys and paired browsers.
+// devicesView lists what may use the room — ssh keys and paired browsers —
+// with a uniform presence status. The key is in the detail block below.
 func (m Model) devicesView(W int) string {
 	t := m.theme
 	rows := m.devices()
@@ -366,32 +367,45 @@ func (m Model) devicesView(W int) string {
 		if mem.Device {
 			return []string{mem.Name, "browser", m.deviceStatus(mem)}, true
 		}
-		return []string{m.you(mem), "ssh", mem.Fingerprint()}, true
+		return []string{m.you(mem), "ssh", m.sshStatus(mem)}, true
 	}
-	return m.table(W, []string{"NAME", "TYPE", "KEY / STATUS"}, []int{18, 10},
+	return m.table(W, []string{"NAME", "TYPE", "STATUS"}, []int{18, 10},
 		len(rows), cells, func(i int) string {
 			mem := rows[i]
-			if !mem.Device {
-				hint := "Keys of type ssh open this TUI and can ssh -J into every node."
-				if m.pairReg != nil {
-					hint += " p pairs a browser."
-				}
-				return lipgloss.NewStyle().Width(W).Render(t.Muted.Render(hint))
-			}
 			row := func(label, val string) string { return t.Muted.Render(padRight(label, 10)) + val }
+			key := row("key", t.Text.Render(truncate(mem.Fingerprint(), W-10)))
+			if !mem.Device {
+				hint := "opens this TUI and can ssh -J into every node"
+				if m.pairReg != nil {
+					hint += " · p pairs a browser"
+				}
+				return strings.Join([]string{key, row("access", t.Muted.Render(hint))}, "\n")
+			}
 			return strings.Join([]string{
-				row("browser", t.Text.Render(m.deviceStatus(mem))+t.Muted.Render("  added "+mem.Added.Local().Format("2006-01-02"))),
-				row("key", t.Text.Render(truncate(mem.Fingerprint(), W-10))),
+				key,
+				row("added", t.Text.Render(mem.Added.Local().Format("2006-01-02"))),
 				row("access", t.Muted.Render("terminals on every node via the web app; no ssh, no TUI")),
 			}, "\n")
 		})
 }
 
-// deviceStatus is "connected" or when a paired browser was last seen.
+// deviceStatus is a paired browser's presence: it is "connected" while its
+// relay socket is open, and remembered after it closes.
 func (m Model) deviceStatus(mem store.Member) string {
 	on, last := m.mesh.DeviceSeen(mem.Key)
+	return m.presence(on, last)
+}
+
+// sshStatus is an ssh key's presence: it is "connected" while it has an open
+// SSH connection (the TUI, a command, `ssh -J`, or a node's tunnel).
+func (m Model) sshStatus(mem store.Member) string {
+	on, last := m.mesh.SSHSeen(mem.Key)
+	return m.presence(on, last)
+}
+
+func (m Model) presence(connected bool, last time.Time) string {
 	switch {
-	case on:
+	case connected:
 		return "● connected"
 	case last.IsZero():
 		return "○ not seen yet"
