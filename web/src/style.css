@@ -404,6 +404,10 @@ body::before {
 }
 
 /* ── touch screens: header, input line, key bar ─────────────────────────── */
+html:has(.termpage.touch),
+html:has(.termpage.touch) body {
+  overscroll-behavior: none; /* no rubber-band around a full-screen terminal */
+}
 .termpage.touch {
   position: fixed;
   inset: 0 0 auto 0;
@@ -590,6 +594,8 @@ body::before {
   user-select: none;
   -webkit-user-select: none;
   -webkit-touch-callout: none;
+  touch-action: pan-x; /* a vertical drag here neither scrolls nor bounces the page */
+  overscroll-behavior: none;
 }
 .termpage.kb .keybar {
   padding-bottom: 8px; /* the keyboard covers the home indicator */
@@ -610,8 +616,12 @@ body::before {
   gap: 6px;
   flex: 1;
   min-width: 0;
+  height: 46px; /* the keys, plus room for their pressed nudge */
+  /* sideways only: overflow-x: auto alone lets iOS drag the row up and down too */
   overflow-x: auto;
-  overscroll-behavior-x: contain;
+  overflow-y: hidden;
+  overscroll-behavior: contain;
+  touch-action: pan-x;
   scrollbar-width: none;
   /* fade the edges: there is more to swipe to */
   mask-image: linear-gradient(to right, transparent, #000 6px, #000 calc(100% - 14px), transparent);
