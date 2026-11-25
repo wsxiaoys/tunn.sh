@@ -303,20 +303,15 @@ func (m Model) devicesView(W int) string {
 	return m.table(W, []string{"NAME", "TYPE", "STATUS"}, []int{18, 10},
 		len(rows), cells, func(i int) string {
 			mem := rows[i]
-			row := func(label, val string) string { return t.Muted.Render(padRight(label, 10)) + val }
-			key := row("key", t.Text.Render(truncate(mem.Fingerprint(), W-10)))
-			if !mem.Device {
-				hint := "opens this TUI and can ssh -J into every node"
-				if m.pairReg != nil {
-					hint += " · p pairs a browser"
-				}
-				return strings.Join([]string{key, row("access", t.Muted.Render(hint))}, "\n")
+			label := func(s string) string { return t.Muted.Render(padRight(s, 10)) }
+			kw := max(W-10, 10)
+			key := wrapText(mem.Key, kw)
+			lines := []string{label("key") + t.Text.Render(key[0])}
+			for _, cont := range key[1:] {
+				lines = append(lines, strings.Repeat(" ", 10)+t.Text.Render(cont))
 			}
-			return strings.Join([]string{
-				key,
-				row("added", t.Text.Render(mem.Added.Local().Format("2006-01-02"))),
-				row("access", t.Muted.Render("terminals on every node via the web app; no ssh, no TUI")),
-			}, "\n")
+			lines = append(lines, label("added")+t.Text.Render(mem.Added.Local().Format("2006-01-02")))
+			return strings.Join(lines, "\n")
 		})
 }
 
