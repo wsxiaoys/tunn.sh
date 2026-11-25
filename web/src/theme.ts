@@ -16,7 +16,7 @@ export const THEME_LABEL: Record<Theme, string> = {
   dark: "☾ dark",
 };
 
-const META: Record<Resolved, string> = { light: "#f6f6f4", dark: "#161616" };
+const META: Record<Resolved, string> = { light: "#ffffff", dark: "#282c34" };
 
 function stored(): Theme {
   try {
