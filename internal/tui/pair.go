@@ -12,11 +12,43 @@ import (
 	"tunn.sh/internal/pair"
 )
 
-// WithPairing enables `p` (pair a browser, PLAN-M4 §4): links come from reg
-// and are formatted by link (the page URL with the secret in its #fragment).
+// WithPairing enables browser pairing (PLAN-M4 §4): links come from reg and
+// are formatted by link (the page URL with the secret in its #fragment). It
+// also adds the browser choice to the `a` dialog on the devices tab.
 func (m Model) WithPairing(reg *pair.Registry, link func(secret string) string) Model {
 	m.pairReg, m.pairLink = reg, link
 	return m
+}
+
+// openAddDevice asks which kind of device to add: an ssh key or a browser.
+func (m Model) openAddDevice() (tea.Model, tea.Cmd) {
+	m.mode, m.addChoice = modeAddDevice, 0
+	return m, nil
+}
+
+func (m Model) addDeviceKey(msg tea.KeyPressMsg) (tea.Model, tea.Cmd) {
+	switch msg.String() {
+	case "esc", "q":
+		m.mode = modeNormal
+	case "up", "k":
+		if m.addChoice > 0 {
+			m.addChoice--
+		}
+	case "down", "j":
+		if m.addChoice < 1 {
+			m.addChoice++
+		}
+	case "1":
+		return m.openAdd()
+	case "2":
+		return m.openPair()
+	case "enter":
+		if m.addChoice == 0 {
+			return m.openAdd()
+		}
+		return m.openPair()
+	}
+	return m, nil
 }
 
 // openPair creates a fresh pairing link and shows the dialog.
