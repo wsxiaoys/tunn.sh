@@ -42,13 +42,13 @@ test("pair, pick a node, use its shell", async ({ page }) => {
   await term.click();
   await page.keyboard.type("echo tu''nn-$((40+2))\n");
   await expect(term).toContainText("tunn-42", { timeout: 15_000 });
-  await expect(page.locator(".hint")).toContainText("connect --shell tmux"); // plain shell: nudge to a muxer
   if (process.env.SHOTS) await page.screenshot({ path: `${process.env.SHOTS}/terminal.png` });
 
   // Exit → overlay → Enter starts a new session.
   await page.keyboard.type("exit 3\n");
   await expect(page.locator(".overlay")).toContainText("Session ended");
   await expect(page.locator(".overlay")).toContainText("exit code 3");
+  await expect(page.locator(".overlay")).toContainText("connect --shell tmux"); // plain shell: nudge to a muxer
   if (process.env.SHOTS) await page.screenshot({ path: `${process.env.SHOTS}/exited.png` });
   await page.keyboard.press("Enter");
   await prompt(page);
@@ -62,7 +62,7 @@ test("pair, pick a node, use its shell", async ({ page }) => {
   await prompt(page);
 
   // Esc is for the overlay only; ← goes home.
-  await page.locator(".back").click();
+  await page.locator(".termback").click();
   await expect(page).toHaveURL(/\/$/);
   await expect(node).toBeVisible();
   if (process.env.SHOTS) await page.screenshot({ path: `${process.env.SHOTS}/home.png` });

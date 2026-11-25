@@ -178,7 +178,7 @@ workspace. Two pages:
   **tunn.sh keeps no terminal state** (M3-D1): a node whose `--shell` is a
   session manager (herdr, tmux, zellij, …) is reattached automatically with
   backoff; a plain login shell is gone, so it waits for `enter` instead of
-  silently starting a new one, and the header says
+  silently starting a new one, and the disconnect overlay says
   "`connect --shell tmux` (or herdr) keeps it".
 
 ---
