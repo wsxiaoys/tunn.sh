@@ -1,6 +1,7 @@
 package tui
 
 import (
+	"context"
 	"crypto/ed25519"
 	"crypto/rand"
 	"fmt"
@@ -15,6 +16,7 @@ import (
 	gossh "golang.org/x/crypto/ssh"
 
 	"tunn.sh/internal/mesh"
+	"tunn.sh/internal/pair"
 	"tunn.sh/internal/proto"
 	"tunn.sh/internal/store"
 )
@@ -381,10 +383,15 @@ func TestPreview(t *testing.T) {
 	ms.AddMember(m.roomID, newKey(t, ""), "gpu-1", reachable)
 	ms.AddMember(m.roomID, newKey(t, ""), "phone", adminOnly)
 	m.refresh()
+	ms.AddDevice(m.roomID, newKey(t, ""), "chrome-macos")
+	m.refresh()
 	for _, v := range []Model{m, send(m, keyPress("2")), send(m, keyPress("a")),
 		send(m, keyPress("2"), keyPress("a")), send(m, keyPress("?"))} {
 		fmt.Println(v.render())
 	}
+	big := send(m, tea.WindowSizeMsg{Width: 100, Height: 40})
+	big = big.WithPairing(pair.New(), func(s string) string { return "https://app.tunn.sh/pair#t=" + s })
+	fmt.Println(send(big, keyPress("2"), keyPress("p")).render())
 }
 
 // The Nodes tab shows OS only; enter opens a dialog listing the node's apps
@@ -457,5 +464,59 @@ func TestAppsDialog(t *testing.T) {
 	}
 	if m = send(m, keyPress("c")); !strings.Contains(m.flash, "copied: ssh -J tunn.sh tinybox") {
 		t.Errorf("c: %q", m.flash)
+	}
+}
+
+// p shows a pairing link; a browser claiming it is approved with y and
+// listed in the access tab as a device.
+func TestPairBrowser(t *testing.T) {
+	m, ms := newTestModel(t, 100, 40)
+	reg := pair.New()
+	m = m.WithPairing(reg, func(s string) string { return "https://app.example/pair#t=" + s })
+	m = send(m, keyPress("2"), keyPress("p"))
+	if m.mode != modePair || m.link == nil {
+		t.Fatal("pair dialog not open")
+	}
+	v := plain(m)
+	if !strings.Contains(v, "https://app.example/pair#t="+m.link.Secret) || !strings.Contains(v, "Waiting for a browser") {
+		t.Fatalf("pair view:\n%s", v)
+	}
+
+	devKey := newKey(t, "")
+	result := make(chan string, 1)
+	go func() {
+		_, name, err := reg.Claim(context.Background(), m.link.Secret,
+			pair.Claim{Key: devKey, Fingerprint: "SHA256:abc", Label: "chrome-macos"}, nil)
+		if err != nil {
+			name = err.Error()
+		}
+		result <- name
+	}()
+	for {
+		if _, ok := m.link.Pending(); ok {
+			break
+		}
+		time.Sleep(time.Millisecond)
+	}
+	if v := plain(m); !strings.Contains(v, "SHA256:abc") || !strings.Contains(v, "chrome-macos") {
+		t.Fatalf("claim view:\n%s", v)
+	}
+	m = send(m, keyPress("y"))
+	if got := <-result; got != "chrome-macos" {
+		t.Fatalf("browser got %q", got)
+	}
+	if mem := member(t, ms, m.roomID, "chrome-macos"); !mem.Device {
+		t.Fatalf("device = %+v", mem)
+	}
+	if v := plain(m); m.mode != modeNormal || !strings.Contains(v, "chrome-macos") || !strings.Contains(v, "browser") {
+		t.Fatalf("access tab:\n%s", v)
+	}
+
+	// esc cancels a link; a waiting browser is told.
+	m = send(m, keyPress("p"))
+	l := m.link
+	m = send(m, keyPress("esc"))
+	if !l.Done() || m.mode != modeNormal {
+		t.Fatal("esc should cancel the link")
 	}
 }

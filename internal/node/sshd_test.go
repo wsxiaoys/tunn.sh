@@ -11,6 +11,11 @@ import (
 	"golang.org/x/crypto/ssh"
 )
 
+func hostKey(t *testing.T) ed25519.PrivateKey {
+	_, priv, _ := ed25519.GenerateKey(rand.Reader)
+	return priv
+}
+
 func signer(t *testing.T) ssh.Signer {
 	_, priv, _ := ed25519.GenerateKey(rand.Reader)
 	s, err := ssh.NewSignerFromKey(priv)
@@ -52,7 +57,7 @@ func dial(t *testing.T, srv *innerServer, key ssh.Signer) (*ssh.Client, error) {
 // The node itself verifies callers' keys: a compromised tunn.sh relaying a
 // stranger still can't get a session.
 func TestInnerAuth(t *testing.T) {
-	srv := newInnerServer(signer(t), "")
+	srv := newInnerServer(hostKey(t), "")
 	good, bad := signer(t), signer(t)
 	srv.setKeys([]string{string(ssh.MarshalAuthorizedKey(good.PublicKey()))})
 
@@ -80,7 +85,7 @@ func TestInnerAuth(t *testing.T) {
 // without a terminal are unaffected.
 func TestCustomShell(t *testing.T) {
 	t.Setenv("SHELL", "/bin/sh")
-	srv := newInnerServer(signer(t), `echo "CUSTOM $0 $TERM"`)
+	srv := newInnerServer(hostKey(t), `echo "CUSTOM $0 $TERM"`)
 	k := signer(t)
 	srv.setKeys([]string{string(ssh.MarshalAuthorizedKey(k.PublicKey()))})
 	cl, err := dial(t, srv, k)
@@ -130,7 +135,7 @@ func TestCustomShell(t *testing.T) {
 	s.Close()
 
 	// A failing --shell command ends that session only.
-	bad := newInnerServer(srv.hostKey, "/nonexistent/mux")
+	bad := newInnerServer(hostKey(t), "/nonexistent/mux")
 	bad.setKeys([]string{string(ssh.MarshalAuthorizedKey(k.PublicKey()))})
 	cl2, err := dial(t, bad, k)
 	if err != nil {

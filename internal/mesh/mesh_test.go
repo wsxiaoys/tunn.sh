@@ -74,7 +74,8 @@ func connectHost(t *testing.T, m *Mesh, key, hostname string) *fakeNode {
 		t.Fatal(err)
 	}
 	n.sess, n.ctrl = sess, proto.NewConn(st)
-	if err := n.ctrl.Send(proto.Msg{Type: proto.TypeHello, Platform: "linux/amd64", Hostname: hostname, Shell: "herdr"}); err != nil {
+	if err := n.ctrl.Send(proto.Msg{Type: proto.TypeHello, Platform: "linux/amd64", Hostname: hostname, Shell: "herdr",
+		Streams: []string{proto.StreamSSH, proto.StreamWeb}}); err != nil {
 		t.Fatal(err)
 	}
 	n.w, err = n.ctrl.Recv()
@@ -254,11 +255,15 @@ func TestRelayCountsBytes(t *testing.T) {
 		if err != nil {
 			return
 		}
+		if h, err := proto.ReadStreamHeader(st); err != nil || h.Kind != proto.StreamSSH {
+			st.Close()
+			return
+		}
 		io.Copy(st, st)
 		st.Close()
 	}()
 	a, b := net.Pipe()
-	go f.m.Relay(node, a, nil)
+	go f.m.Relay(node, proto.StreamSSH, a, nil)
 	b.Write([]byte("hello"))
 	buf := make([]byte, 5)
 	if _, err := io.ReadFull(b, buf); err != nil || string(buf) != "hello" {
@@ -358,5 +363,53 @@ func TestAppsAndCaps(t *testing.T) {
 			t.Fatal("caps did not clear apps")
 		}
 		time.Sleep(5 * time.Millisecond)
+	}
+}
+
+// Paired browsers reach every node (their keys are pushed to nodes), and
+// revoking one closes its relay sockets.
+func TestDevices(t *testing.T) {
+	f := newFixture(t)
+	n := connectNode(t, f.m, f.mac)
+	waitOnline(t, f.m, f.room, 1)
+	dev := newKey(t)
+	w := f.m.Watch()
+	if _, err := f.m.AddDevice(f.room, dev, "chrome"); err != nil {
+		t.Fatal(err)
+	}
+	select {
+	case <-w:
+	case <-time.After(time.Second):
+		t.Fatal("Watch not woken")
+	}
+	msg, err := n.ctrl.Recv()
+	if err != nil || msg.Type != proto.TypeKeys || !sameKeys(msg.AuthorizedKeys, f.admin, dev) {
+		t.Fatalf("keys push: %+v %v", msg, err)
+	}
+	if _, err := f.m.Resolve(dev, "mac"); err != nil {
+		t.Fatalf("device resolve: %v", err)
+	}
+	room, _ := f.m.Store.Room(f.room)
+	d, _ := room.MemberByKey(dev)
+	if got := Reachable(room, d); len(got) != 3 {
+		t.Fatalf("device reaches %d nodes", len(got))
+	}
+
+	closed := make(chan struct{})
+	detach := f.m.AttachDevice(dev, func() { close(closed) })
+	if on, _ := f.m.DeviceSeen(dev); !on {
+		t.Fatal("not connected")
+	}
+	if err := f.m.RemoveMember(f.room, "chrome"); err != nil {
+		t.Fatal(err)
+	}
+	select {
+	case <-closed:
+	case <-time.After(time.Second):
+		t.Fatal("revoked device socket not closed")
+	}
+	detach()
+	if on, _ := f.m.DeviceSeen(dev); on {
+		t.Fatal("still connected after detach")
 	}
 }

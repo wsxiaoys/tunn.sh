@@ -1,0 +1,114 @@
+// Mirrors internal/webproto (the Go package is the source of truth).
+
+export const VERSION = 1;
+
+export const PATH_CONTROL = "/v1/control";
+export const PATH_STREAM = "/v1/stream";
+
+export const SIGN_IN_CONTEXT = "tunn-relay-v1\0";
+export const NOISE_PROLOGUE = "tunn-web-v1";
+export const MAX_NOISE_MSG = 65535;
+export const MAX_DATA = 16 * 1024;
+
+const enc = new TextEncoder();
+
+/** What a device signs on each WebSocket: context ‖ nonce ‖ origin ‖ 0 ‖ relay host. */
+export function signInMessage(nonce: Uint8Array, origin: string, host: string): Uint8Array {
+  const c = enc.encode(SIGN_IN_CONTEXT);
+  const o = enc.encode(origin);
+  const h = enc.encode(host);
+  const out = new Uint8Array(c.length + nonce.length + o.length + 1 + h.length);
+  out.set(c, 0);
+  out.set(nonce, c.length);
+  out.set(o, c.length + nonce.length);
+  out.set(h, c.length + nonce.length + o.length + 1);
+  return out;
+}
+
+export type MsgType =
+  | "challenge"
+  | "hello"
+  | "pending"
+  | "welcome"
+  | "room"
+  | "open"
+  | "ready"
+  | "error";
+
+export type ErrorCode =
+  | "denied"
+  | "revoked"
+  | "pairing"
+  | "offline"
+  | "outdated"
+  | "bad"
+  | "limited";
+
+export interface App {
+  id: string;
+  port: number;
+  version?: string;
+}
+
+export interface Node {
+  name: string;
+  online: boolean;
+  platform?: string;
+  shell?: string;
+  host_key?: string;
+  streams?: string[];
+  apps?: App[];
+}
+
+/** One relay message; []byte fields are base64 strings in JSON. */
+export interface Msg {
+  type: MsgType;
+  nonce?: string;
+  key?: string;
+  sig?: string;
+  token?: string;
+  label?: string;
+  fingerprint?: string;
+  room?: string;
+  name?: string;
+  gen?: number;
+  me?: { name: string };
+  jump?: string;
+  nodes?: Node[];
+  node?: string;
+  error?: string;
+  code?: ErrorCode;
+}
+
+// Frames inside Noise: first plaintext byte.
+export const FrameOpen = 1;
+export const FrameData = 2;
+export const FrameResize = 3;
+export const FrameExit = 4;
+export const FramePing = 5;
+export const FramePong = 6;
+export const FrameError = 7;
+
+export interface Size {
+  cols: number;
+  rows: number;
+}
+
+export function encodeSize(s: Size): Uint8Array {
+  const b = new Uint8Array(4);
+  const v = new DataView(b.buffer);
+  v.setUint16(0, s.cols);
+  v.setUint16(2, s.rows);
+  return b;
+}
+
+export function decodeExit(b: Uint8Array): number {
+  if (b.length !== 4) throw new Error("bad exit frame");
+  return new DataView(b.buffer, b.byteOffset, 4).getInt32(0);
+}
+
+export function encodeExit(code: number): Uint8Array {
+  const b = new Uint8Array(4);
+  new DataView(b.buffer).setInt32(0, code);
+  return b;
+}

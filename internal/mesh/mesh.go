@@ -10,6 +10,7 @@ import (
 	"errors"
 	"fmt"
 	"io"
+	"slices"
 	"sort"
 	"strings"
 	"sync"
@@ -31,13 +32,15 @@ var (
 	ErrNoLongerNode = errors.New("this key is no longer a node")
 	ErrRoomClosed   = errors.New("room closed")
 	ErrMemberRevoke = errors.New("key revoked")
+	ErrUnsupported  = errors.New("unsupported")
 )
 
-// Allowed reports whether caller may open an inner SSH session on target.
+// Allowed reports whether caller may open an inner session (SSH, or a web
+// terminal for devices) on target.
 func Allowed(caller, target store.Member) bool {
 	switch {
-	case caller.Admin:
-		return true // admins reach every node
+	case caller.Admin, caller.Device:
+		return true // admins and paired browsers reach every node
 	case caller.Node && target.Reachable && caller.Key != target.Key:
 		return true // nodes reach reachable nodes
 	}
@@ -74,6 +77,7 @@ type Node struct {
 	HostKey  string
 	Platform string // "linux/amd64"
 	Shell    string
+	Kinds    []string // stream kinds the node serves ("ssh", "web")
 	Since    time.Time
 
 	apps []proto.App // guarded by Mesh.mu (replaced on caps)
@@ -89,6 +93,7 @@ type Node struct {
 // NodeInfo is a read-only snapshot of a Node.
 type NodeInfo struct {
 	Name, Key, HostKey, Platform, Shell string
+	Kinds                               []string // stream kinds served
 	Apps                                []proto.App
 	Since                               time.Time
 	BytesIn, BytesOut                   int64
@@ -99,7 +104,8 @@ type NodeInfo struct {
 func (n *Node) info(name string) NodeInfo {
 	return NodeInfo{
 		Name: name, Key: n.Key, HostKey: n.HostKey, Platform: n.Platform, Shell: n.Shell,
-		Apps: append([]proto.App(nil), n.apps...), Since: n.Since,
+		Kinds: n.Kinds,
+		Apps:  append([]proto.App(nil), n.apps...), Since: n.Since,
 		BytesIn: n.bytesIn.Load(), BytesOut: n.bytesOut.Load(), Streams: n.streams.Load(),
 	}
 }
@@ -114,18 +120,91 @@ func (n *Node) kick(reason string) {
 type Mesh struct {
 	Store *store.Store
 
-	mu    sync.Mutex
-	nodes map[string]map[string]*Node // room → member key → node
-	gen   atomic.Uint64               // bumped on every change (for UIs)
+	mu      sync.Mutex
+	nodes   map[string]map[string]*Node     // room → member key → node
+	devices map[string]map[*deviceConn]bool // device key → open relay sockets
+	seen    map[string]time.Time            // device key → last relay activity
+	gen     atomic.Uint64                   // bumped on every change (for UIs)
+	watch   chan struct{}                   // closed and replaced on every bump
 }
+
+type deviceConn struct{ close func() }
 
 // New returns a Mesh backed by st.
 func New(st *store.Store) *Mesh {
-	return &Mesh{Store: st, nodes: map[string]map[string]*Node{}}
+	return &Mesh{Store: st, nodes: map[string]map[string]*Node{},
+		devices: map[string]map[*deviceConn]bool{}, seen: map[string]time.Time{}}
 }
 
 // Generation is incremented on every membership or presence change.
 func (m *Mesh) Generation() uint64 { return m.gen.Load() }
+
+// Watch returns a channel closed at the next change. Take it before reading
+// state, then wait on it: no change is missed.
+func (m *Mesh) Watch() <-chan struct{} {
+	m.mu.Lock()
+	defer m.mu.Unlock()
+	if m.watch == nil {
+		m.watch = make(chan struct{})
+	}
+	return m.watch
+}
+
+// bump records a membership or presence change and wakes watchers.
+func (m *Mesh) bump() {
+	m.gen.Add(1)
+	m.mu.Lock()
+	if m.watch != nil {
+		close(m.watch)
+		m.watch = nil
+	}
+	m.mu.Unlock()
+}
+
+// AttachDevice registers an open relay socket of a device key; closeFn is
+// called when the device is revoked. Call the returned func when the socket
+// ends.
+func (m *Mesh) AttachDevice(key string, closeFn func()) (detach func()) {
+	dc := &deviceConn{close: closeFn}
+	m.mu.Lock()
+	if m.devices[key] == nil {
+		m.devices[key] = map[*deviceConn]bool{}
+	}
+	m.devices[key][dc] = true
+	m.seen[key] = time.Now()
+	m.mu.Unlock()
+	return func() {
+		m.mu.Lock()
+		delete(m.devices[key], dc)
+		if len(m.devices[key]) == 0 {
+			delete(m.devices, key)
+		}
+		m.seen[key] = time.Now()
+		m.mu.Unlock()
+	}
+}
+
+// DeviceSeen reports whether a device has open relay sockets, and when it
+// was last active (zero if never since the server started).
+func (m *Mesh) DeviceSeen(key string) (connected bool, last time.Time) {
+	m.mu.Lock()
+	defer m.mu.Unlock()
+	return len(m.devices[key]) > 0, m.seen[key]
+}
+
+// kickDevice closes every relay socket of key.
+func (m *Mesh) kickDevice(key string) {
+	m.mu.Lock()
+	var conns []*deviceConn
+	for dc := range m.devices[key] {
+		conns = append(conns, dc)
+	}
+	delete(m.seen, key)
+	m.mu.Unlock()
+	for _, dc := range conns {
+		dc.close()
+	}
+}
 
 // Serve runs a node tunnel on conn (the node's `tunn.sh` subsystem channel)
 // for the caller's key. It returns when the tunnel ends.
@@ -165,7 +244,7 @@ func (m *Mesh) Serve(conn io.ReadWriteCloser, key string) error {
 			mem = renamed
 			if changed {
 				room, _ = m.Store.Room(room.ID)
-				m.gen.Add(1)
+				m.bump()
 			}
 		}
 	}
@@ -173,6 +252,7 @@ func (m *Mesh) Serve(conn io.ReadWriteCloser, key string) error {
 	n := &Node{
 		Room: room.ID, Key: key,
 		HostKey: hello.HostKey, Platform: cleanPlatform(hello.Platform), Shell: hello.Shell,
+		Kinds: cleanStreams(hello.Streams),
 		apps:  cleanApps(hello.Apps),
 		Since: time.Now(), sess: sess, ctrl: ctrl,
 	}
@@ -198,7 +278,7 @@ func (m *Mesh) Serve(conn io.ReadWriteCloser, key string) error {
 				m.mu.Lock()
 				n.apps = cleanApps(msg.Apps)
 				m.mu.Unlock()
-				m.gen.Add(1)
+				m.bump()
 			}
 		}
 	}()
@@ -224,6 +304,23 @@ func cleanApps(in []proto.App) []proto.App {
 }
 
 func cleanPlatform(p string) string { return printable(p, 32) }
+
+// cleanStreams keeps the stream kinds this server knows.
+func cleanStreams(in []string) []string {
+	var out []string
+	for _, k := range in {
+		if (k == proto.StreamSSH || k == proto.StreamWeb) && !slices.Contains(out, k) {
+			out = append(out, k)
+		}
+	}
+	return out
+}
+
+// Serves reports whether the node accepts streams of kind.
+func (n NodeInfo) Serves(kind string) bool { return slices.Contains(n.Kinds, kind) }
+
+// Serves reports whether the node accepts streams of kind.
+func (n *Node) Serves(kind string) bool { return slices.Contains(n.Kinds, kind) }
 
 // printable keeps ASCII letters, digits and . - + _ / (no control chars or
 // terminal escapes reach the TUI), at most n bytes.
@@ -253,7 +350,7 @@ func (m *Mesh) register(n *Node) {
 	if old != nil {
 		old.kick("replaced by a newer connection with the same key")
 	}
-	m.gen.Add(1)
+	m.bump()
 }
 
 func (m *Mesh) unregister(n *Node) {
@@ -265,7 +362,7 @@ func (m *Mesh) unregister(n *Node) {
 		}
 	}
 	m.mu.Unlock()
-	m.gen.Add(1)
+	m.bump()
 }
 
 func (m *Mesh) node(roomID, key string) *Node {
@@ -333,12 +430,21 @@ func (m *Mesh) Resolve(callerKey, host string) (*Node, error) {
 	return n, nil
 }
 
-// Relay opens a stream to n and copies bytes between it and caller until both
-// directions finish. tunn.sh never looks inside: the bytes are an inner,
-// end-to-end encrypted SSH connection. closeWrite half-closes the caller.
-func (m *Mesh) Relay(n *Node, caller io.ReadWriteCloser, closeWrite func() error) error {
+// Relay opens a stream of kind (proto.StreamSSH / StreamWeb) to n and copies
+// bytes between it and caller until both directions finish. tunn.sh never
+// looks inside: the bytes are an inner SSH connection or a Noise session,
+// end-to-end encrypted either way. closeWrite half-closes the caller; without
+// it the caller is closed as soon as the node's side ends.
+func (m *Mesh) Relay(n *Node, kind string, caller io.ReadWriteCloser, closeWrite func() error) error {
+	if !n.Serves(kind) {
+		return fmt.Errorf("%w: the node's tunn client is too old for %s streams; update it", ErrUnsupported, kind)
+	}
 	st, err := n.sess.OpenStream()
 	if err != nil {
+		return err
+	}
+	if err := proto.WriteStreamHeader(st, kind); err != nil {
+		_ = st.Close()
 		return err
 	}
 	n.streams.Add(1)
@@ -354,11 +460,12 @@ func (m *Mesh) Relay(n *Node, caller io.ReadWriteCloser, closeWrite func() error
 	c, _ := io.Copy(caller, st)
 	n.bytesOut.Add(c)
 	if closeWrite != nil {
+		// Half-close and let the caller finish its side (SSH).
 		_ = closeWrite()
-	}
-	select {
-	case <-done:
-	case <-time.After(5 * time.Second):
+		select {
+		case <-done:
+		case <-time.After(5 * time.Second):
+		}
 	}
 	_ = caller.Close()
 	_ = st.Close()
@@ -375,7 +482,7 @@ func (m *Mesh) AddMember(roomID, key, name string, a store.Access) (store.Member
 		return mem, err
 	}
 	m.syncKeys(roomID)
-	m.gen.Add(1)
+	m.bump()
 	return mem, nil
 }
 
@@ -390,8 +497,23 @@ func (m *Mesh) UpdateMember(roomID, name, newName string, a store.Access) (store
 	if n := m.node(roomID, mem.Key); n != nil && !mem.Node {
 		n.kick(ErrNoLongerNode.Error())
 	}
+	if !mem.Device {
+		m.kickDevice(mem.Key)
+	}
 	m.syncKeys(roomID)
-	m.gen.Add(1)
+	m.bump()
+	return mem, nil
+}
+
+// AddDevice authorizes a paired browser (PLAN-M4 §4) and pushes its key to
+// the room's nodes so they accept its web terminals.
+func (m *Mesh) AddDevice(roomID, key, label string) (store.Member, error) {
+	mem, err := m.Store.AddDevice(roomID, key, label)
+	if err != nil {
+		return mem, err
+	}
+	m.syncKeys(roomID)
+	m.bump()
 	return mem, nil
 }
 
@@ -420,15 +542,20 @@ func (m *Mesh) RemoveMember(roomID, name string) error {
 	if n := m.node(roomID, mem.Key); n != nil {
 		n.kick(ErrMemberRevoke.Error())
 	}
+	m.kickDevice(mem.Key)
 	m.syncKeys(roomID)
-	m.gen.Add(1)
+	m.bump()
 	return nil
 }
 
 // CloseRoom deletes the room and disconnects all of its nodes.
 func (m *Mesh) CloseRoom(roomID string) error {
-	if _, err := m.Store.CloseRoom(roomID); err != nil {
+	room, err := m.Store.CloseRoom(roomID)
+	if err != nil {
 		return err
+	}
+	for _, d := range room.Devices() {
+		m.kickDevice(d.Key)
 	}
 	m.mu.Lock()
 	var nodes []*Node
@@ -439,7 +566,7 @@ func (m *Mesh) CloseRoom(roomID string) error {
 	for _, n := range nodes {
 		n.kick(ErrRoomClosed.Error())
 	}
-	m.gen.Add(1)
+	m.bump()
 	return nil
 }
 

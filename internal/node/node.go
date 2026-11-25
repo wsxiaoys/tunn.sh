@@ -197,6 +197,7 @@ func handshake(sess *yamux.Session, cfg Config, srv *innerServer, connected *boo
 		Platform: runtime.GOOS + "/" + runtime.GOARCH,
 		Shell:    cfg.Shell,
 		Hostname: hostname,
+		Streams:  []string{proto.StreamSSH, proto.StreamWeb},
 		Apps:     srv.apps.Apps(),
 	}); err != nil {
 		return err
@@ -260,6 +261,6 @@ func handshake(sess *yamux.Session, cfg Config, srv *innerServer, connected *boo
 			}
 			return err
 		}
-		go srv.serveConn(st)
+		go srv.serveStream(st)
 	}
 }

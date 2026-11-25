@@ -3,6 +3,7 @@ package tui
 import (
 	"fmt"
 	"strings"
+	"time"
 
 	"charm.land/bubbles/v2/key"
 	tea "charm.land/bubbletea/v2"
@@ -63,6 +64,8 @@ func (m Model) mainView() string {
 		body = m.formView(W)
 	case m.mode == modeApps:
 		body = m.appsDialogView(W)
+	case m.mode == modePair:
+		body = m.pairView(W)
 	case m.mode == modeConfirmRevoke || m.mode == modeConfirmClose:
 		body = m.confirmView(W)
 	case m.tab == tabAccess:
@@ -359,12 +362,52 @@ func (m Model) accessView(W int) string {
 	rows := m.admins()
 	cells := func(i int) ([]string, bool) {
 		mem := rows[i]
-		return []string{m.you(mem), mem.Added.Local().Format("2006-01-02"), mem.Fingerprint()}, true
+		if mem.Device {
+			return []string{mem.Name, "browser", m.deviceStatus(mem)}, true
+		}
+		return []string{m.you(mem), "admin", mem.Fingerprint()}, true
 	}
-	return m.table(W, []string{"NAME", "ADDED", "KEY"}, []int{18, 12},
-		len(rows), cells, func(int) string {
-			return t.Muted.Render("These keys open this TUI and can ssh -J into every node.")
+	return m.table(W, []string{"NAME", "ROLE", "KEY / STATUS"}, []int{18, 10},
+		len(rows), cells, func(i int) string {
+			mem := rows[i]
+			if !mem.Device {
+				hint := "These keys open this TUI and can ssh -J into every node."
+				if m.pairReg != nil {
+					hint += " p pairs a browser."
+				}
+				return lipgloss.NewStyle().Width(W).Render(t.Muted.Render(hint))
+			}
+			row := func(label, val string) string { return t.Muted.Render(padRight(label, 10)) + val }
+			return strings.Join([]string{
+				row("browser", t.Text.Render(m.deviceStatus(mem))+t.Muted.Render("  added "+mem.Added.Local().Format("2006-01-02"))),
+				row("key", t.Text.Render(truncate(mem.Fingerprint(), W-10))),
+				row("access", t.Muted.Render("terminals on every node via the web app; no ssh, no TUI")),
+			}, "\n")
 		})
+}
+
+// deviceStatus is "connected" or when a paired browser was last seen.
+func (m Model) deviceStatus(mem store.Member) string {
+	on, last := m.mesh.DeviceSeen(mem.Key)
+	switch {
+	case on:
+		return "● connected"
+	case last.IsZero():
+		return "○ not seen yet"
+	}
+	return "○ seen " + ago(m.now.Sub(last))
+}
+
+func ago(d time.Duration) string {
+	switch {
+	case d < time.Minute:
+		return "just now"
+	case d < time.Hour:
+		return fmt.Sprintf("%dm ago", int(d.Minutes()))
+	case d < 48*time.Hour:
+		return fmt.Sprintf("%dh ago", int(d.Hours()))
+	}
+	return fmt.Sprintf("%dd ago", int(d.Hours()/24))
 }
 
 // ── add / edit form ────────────────────────────────────────────────────────
@@ -479,6 +522,7 @@ func (m Model) helpView(W int) string {
 		row("connect a node", cmd(m.connectCmd())),
 		row("toggle reachable", t.Key.Render("r")+t.Muted.Render("  let other nodes in (admins always)")),
 		row("room info", cmd(m.sshCmd+" info")),
+		row("pair a browser", t.Key.Render("p")+t.Muted.Render("  link + QR; approve it here")),
 		row("close room", t.Key.Render("x")+t.Muted.Render("  revokes every key")),
 		"",
 		t.Muted.Render("Node traffic is end-to-end encrypted: tunn.sh relays"),
@@ -509,8 +553,20 @@ func (m Model) footer(W int) string {
 	case modeApps:
 		copyFwd := key.NewBinding(key.WithKeys("enter"), key.WithHelp("enter", "copy ssh -L"))
 		hints = []key.Binding{k.Up, k.Down, copyFwd, k.Back}
+	case modePair:
+		hints = []key.Binding{key.NewBinding(key.WithKeys("c"), key.WithHelp("c", "copy link")), k.Back}
+		if m.link != nil {
+			if _, pending := m.link.Pending(); pending {
+				hints = []key.Binding{
+					key.NewBinding(key.WithKeys("y"), key.WithHelp("y", "approve")),
+					key.NewBinding(key.WithKeys("n"), key.WithHelp("n", "deny")), k.Back}
+			}
+		}
 	default:
 		hints = []key.Binding{k.Add, k.Edit, k.Revoke, k.Help, k.Quit}
+		if m.pairReg != nil {
+			hints = []key.Binding{k.Pair, k.Add, k.Edit, k.Revoke, k.Help, k.Quit}
+		}
 		if m.tab == tabNodes {
 			hints = []key.Binding{k.Copy, k.Add, k.Edit, k.Reach, k.Revoke, k.Help, k.Quit}
 			if m.selectedHasApps() {
@@ -527,7 +583,7 @@ func (m Model) footer(W int) string {
 	right := h.ShortHelpView(hints)
 
 	rule := t.Border.Render(strings.Repeat("─", W))
-	if m.flash != "" && (m.mode == modeNormal || m.mode == modeApps) {
+	if m.flash != "" && (m.mode == modeNormal || m.mode == modeApps || m.mode == modePair) {
 		st := t.Good
 		if strings.HasPrefix(m.flash, "error") {
 			st = t.Bad

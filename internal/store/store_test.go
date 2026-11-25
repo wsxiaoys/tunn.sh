@@ -256,3 +256,38 @@ func TestInvalidMembersWarn(t *testing.T) {
 		t.Errorf("warnings = %q", s.Warnings)
 	}
 }
+
+// A device (paired browser) is neither node nor admin, persists, and is
+// named after its label.
+func TestDevices(t *testing.T) {
+	dir := t.TempDir()
+	s, _ := Open(dir)
+	room, _ := s.CreateRoom(newKey(t))
+	dk := newKey(t)
+	m, err := s.AddDevice(room.ID, dk, "Chrome macOS")
+	if err != nil || m.Name != "chrome-macos" || !m.Device || m.Node || m.Admin || m.Label() != "device" {
+		t.Fatalf("add device: %+v %v", m, err)
+	}
+	// Same key again is a no-op; another browser with the same label is renamed.
+	if again, err := s.AddDevice(room.ID, dk, "x"); err != nil || again.Name != "chrome-macos" {
+		t.Fatalf("re-add: %+v %v", again, err)
+	}
+	if m2, _ := s.AddDevice(room.ID, newKey(t), "chrome-macos"); m2.Name != "chrome-macos-1" {
+		t.Fatalf("second device: %+v", m2)
+	}
+	// Device access excludes the other flags.
+	if m, _ := s.UpdateMember(room.ID, "chrome-macos", "laptop-chrome", Access{Device: true, Admin: true, Node: true}); m.Admin || m.Node || !m.Device {
+		t.Fatalf("update: %+v", m)
+	}
+	r, _ := s.Room(room.ID)
+	if len(r.Devices()) != 2 || len(r.Nodes()) != 0 || len(r.AdminKeys()) != 1 {
+		t.Fatalf("room: %+v", r)
+	}
+	s2, err := Open(dir)
+	if err != nil || len(s2.Warnings) != 0 {
+		t.Fatalf("reopen: %v %v", err, s2.Warnings)
+	}
+	if _, m, ok := s2.Lookup(dk); !ok || !m.Device || m.Name != "laptop-chrome" {
+		t.Fatalf("reloaded: %+v", m)
+	}
+}
