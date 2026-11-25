@@ -484,3 +484,13 @@ export function dirname(p: string): string {
 export function basename(p: string): string {
   return p.replace(/\/+$/, "").split("/").pop() || "/";
 }
+/** Resolves . and .. in an absolute path. */
+export function normalize(p: string): string {
+  const out: string[] = [];
+  for (const part of p.split("/")) {
+    if (!part || part === ".") continue;
+    if (part === "..") out.pop();
+    else out.push(part);
+  }
+  return "/" + out.join("/");
+}

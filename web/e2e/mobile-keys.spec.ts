@@ -1,5 +1,5 @@
 import { type ChildProcess, spawn } from "node:child_process";
-import { mkdtempSync, readFileSync, writeFileSync } from "node:fs";
+import { mkdirSync, mkdtempSync, readFileSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { createInterface } from "node:readline";
@@ -11,6 +11,23 @@ let harness: ChildProcess;
 let info: { link: string; node: string };
 const home = mkdtempSync(join(tmpdir(), "tunn-e2e-home-")); // the node's home: uploads land in it
 writeFileSync(join(home, ".zshrc"), "bindkey -e\n"); // emacs keys (^A) even when $EDITOR says vi
+const PNG = Buffer.from(
+  "89504e470d0a1a0a0000000d4948445200000001000000010806000000" +
+    "1f15c4890000000d49444154789c6360000002000105fe02fea70000000049454e44ae426082",
+  "hex",
+);
+// Something to browse: a project with documents, an image and code.
+mkdirSync(join(home, "proj/docs"), { recursive: true });
+mkdirSync(join(home, "proj/node_modules/dep"), { recursive: true });
+writeFileSync(
+  join(home, "proj/README.md"),
+  "# Hello tunn\n\nSee [the guide](docs/guide.md).\n\n![a pixel](pic.png)\n\n" +
+    "<script>window.pwned = 1</script>\n\n```go\nfmt.Println(42)\n```\n",
+);
+writeFileSync(join(home, "proj/docs/guide.md"), "# The guide\n\nStep one.\n");
+writeFileSync(join(home, "proj/node_modules/dep/README.md"), "# a dependency\n");
+writeFileSync(join(home, "proj/main.go"), "package main\n\nfunc main() {}\n");
+writeFileSync(join(home, "proj/pic.png"), PNG);
 test.use({ ...devices["iPhone 13"], browserName: "chromium" });
 
 test.beforeAll(async () => {
@@ -33,7 +50,11 @@ test.afterAll(() => {
 const key = (page: Page, name: string) => page.getByRole("button", { name, exact: true });
 
 test("phone: install, key bar, input line, swipe", async ({ page }) => {
-  const shot = (n: string) => process.env.SHOTS && page.screenshot({ path: `${process.env.SHOTS}/${n}.png` });
+  const shot = async (n: string) => {
+    if (!process.env.SHOTS) return;
+    await page.waitForTimeout(350); // animations settle
+    await page.screenshot({ path: `${process.env.SHOTS}/${n}.png` });
+  };
   // An iOS tab with a pairing link asks for the Home Screen first and keeps
   // the link in the URL (and drops the manifest) so the icon carries it.
   await page.goto(info.link);
@@ -126,11 +147,7 @@ test("phone: install, key bar, input line, swipe", async ({ page }) => {
   await key(page, "Ctrl+C").tap();
 
   // An image goes to the node; its path lands in the input line.
-  const png = Buffer.from(
-    "89504e470d0a1a0a0000000d4948445200000001000000010806000000" +
-      "1f15c4890000000d49444154789c6360000002000105fe02fea70000000049454e44ae426082",
-    "hex",
-  );
+  const png = PNG;
   const chooser = page.waitForEvent("filechooser");
   await key(page, "Attach image").tap();
   await (await chooser).setFiles({ name: "shot 1.png", mimeType: "image/png", buffer: png });
@@ -141,6 +158,46 @@ test("phone: install, key bar, input line, swipe", async ({ page }) => {
   expect(saved.endsWith(".cache/tunn.sh/uploads/" + saved.split("/").pop())).toBe(true);
   expect(readFileSync(saved).equals(png)).toBe(true);
   await shot("phone-attached");
+
+  // Files: browse the node, read a document, follow its link, find documents.
+  await page.locator(".lineinput textarea").fill("");
+  await key(page, "Files").tap();
+  const files = page.getByRole("dialog", { name: /Files on/ });
+  await expect(files.getByRole("button", { name: /^proj/ })).toBeVisible();
+  await expect(files.getByRole("button", { name: /^\.zshrc/ })).toHaveCount(0); // hidden files stay hidden
+  await shot("files-home");
+  await files.getByRole("button", { name: /^proj/ }).tap();
+  await expect(files.getByRole("button", { name: /^README\.md/ })).toBeVisible();
+  await files.getByRole("button", { name: /^README\.md/ }).tap();
+  const viewer = page.getByRole("dialog", { name: "README.md" });
+  await expect(viewer.locator(".prose h1")).toHaveText("Hello tunn");
+  await expect(viewer.locator(".prose img")).toHaveAttribute("src", /^blob:/); // read from the node
+  await expect(viewer.locator(".prose")).toContainText("<script>"); // raw HTML is text
+  expect(await page.evaluate(() => (window as { pwned?: number }).pwned)).toBeUndefined();
+  await expect(viewer.locator(".md-code-bar")).toContainText("go");
+  await shot("files-readme");
+  if (process.env.SHOTS) {
+    await page.emulateMedia({ colorScheme: "dark" });
+    await shot("files-readme-dark");
+    await page.emulateMedia({ colorScheme: "light" });
+  }
+  await viewer.getByRole("link", { name: "the guide" }).tap();
+  await expect(page.getByRole("dialog", { name: "guide.md" }).locator(".prose h1")).toHaveText("The guide");
+  await page.getByRole("button", { name: "Back to files" }).tap();
+  await files.getByRole("button", { name: /^main\.go/ }).tap();
+  await expect(page.locator(".code .src")).toContainText("func main() {}");
+  await expect(page.locator(".code .gutter")).toHaveText("1\n2\n3");
+  await shot("files-code");
+  await page.getByRole("button", { name: "Back to files" }).tap();
+  await files.getByRole("tab", { name: "Documents" }).tap();
+  await expect(files.locator(".row.doc")).toHaveCount(2); // not node_modules
+  await expect(files.locator(".row.doc").first()).toContainText(/README\.md|guide\.md/);
+  await shot("files-docs");
+  await files.getByRole("tab", { name: "Browse" }).tap();
+  // A folder's path goes to the input line, and the panel closes.
+  await files.getByRole("button", { name: "Insert folder path in terminal" }).tap();
+  await expect(page.locator(".lineinput textarea")).toHaveValue(/\/proj $/);
+  await expect(files).toHaveCount(0);
 
   // The header leads back to the node list.
   await page.getByRole("link", { name: "All nodes" }).tap();
