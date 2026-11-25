@@ -2,7 +2,7 @@ import { useEffect, useRef, useState } from "preact/hooks";
 import { checkPin, type Device, repin } from "../crypto/device";
 import { TermSession } from "../net/relay";
 import type { Msg, Node } from "../proto/webproto";
-import { navigate, onLinkClick } from "../router";
+import { navigate } from "../router";
 import { muxer } from "../shell";
 import { createTerminal, type Terminal as Widget } from "../term/terminal";
 
@@ -168,9 +168,6 @@ export function Terminal(p: { name: string; room: Msg; device: Device; relay: st
     <div class="termpage">
       <div class="termbox">
         <div class="term" ref={el} />
-        <a href="/" class="termback" onClick={(e) => onLinkClick(e, "/")} title="all nodes (esc when disconnected)">
-          ←
-        </a>
         <span class={"termstatus badge " + badge.cls + (idle ? " idle" : "")}>{badge.text}</span>
         {overlay && (
           <div class="overlay">
