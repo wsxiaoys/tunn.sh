@@ -413,3 +413,27 @@ func TestDevices(t *testing.T) {
 		t.Fatal("still connected after detach")
 	}
 }
+
+// SSH presence: a member is "connected" while it has any open SSH
+// connection (the TUI's devices tab), and remembered after the last one
+// closes.
+func TestSSHPresence(t *testing.T) {
+	f := newFixture(t)
+	a := f.m.AttachSSH(f.admin)
+	b := f.m.AttachSSH(f.admin)
+	if on, _ := f.m.SSHSeen(f.admin); !on {
+		t.Fatal("not connected with an open connection")
+	}
+	a()
+	if on, _ := f.m.SSHSeen(f.admin); !on {
+		t.Fatal("not connected with one connection still open")
+	}
+	b()
+	on, last := f.m.SSHSeen(f.admin)
+	if on {
+		t.Fatal("still connected after the last detach")
+	}
+	if last.IsZero() {
+		t.Fatal("last-seen not recorded on detach")
+	}
+}

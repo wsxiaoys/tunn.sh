@@ -122,7 +122,16 @@ func New(cfg Config) (*Server, error) {
 		wish.WithVersion("tunn.sh"),
 		// Any key may authenticate: unknown keys get a fresh room on
 		// `ssh tunn.sh`; every action below checks the key's access.
-		wish.WithPublicKeyAuth(func(ssh.Context, ssh.PublicKey) bool { return true }),
+		// Presence for the TUI's devices tab: the connection's context is
+		// canceled when it closes, so this covers TUI sessions, `ssh -J`
+		// forwards and one-shot commands alike.
+		wish.WithPublicKeyAuth(func(ctx ssh.Context, pk ssh.PublicKey) bool {
+			if pk != nil {
+				detach := s.Mesh.AttachSSH(store.KeyString(pk))
+				go func() { <-ctx.Done(); detach() }()
+			}
+			return true
+		}),
 		wish.WithMiddleware(func(ssh.Handler) ssh.Handler { return s.handleSession }),
 		wish.WithSubsystem(proto.Subsystem, s.handleNode),
 	}
