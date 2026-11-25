@@ -359,12 +359,13 @@ func (m Model) devicesView(W int) string {
 	return m.table(W, []string{"NAME", "TYPE", "STATUS"}, []int{18, 10},
 		len(rows), cells, func(i int) string {
 			mem := rows[i]
-			// Cap the key so the metadata rows and a few list rows stay visible.
-			lines := []string{m.keyBlock("key", mem.Key, max(W-detailLabelW, 10), max(bodyH-7, 1))}
-			lines = append(lines,
-				t.Muted.Render(padRight("added", detailLabelW))+t.Text.Render(mem.Added.Local().Format("2006-01-02")),
-				t.Muted.Render(padRight("last seen", detailLabelW))+t.Text.Render(m.lastSeen(mem)),
-			)
+			// Metadata first, then the key (matching the nodes tab). The key is
+			// capped so it and a few list rows stay visible.
+			lines := []string{
+				t.Muted.Render(padRight("added", detailLabelW)) + t.Text.Render(mem.Added.Local().Format("2006-01-02")),
+				t.Muted.Render(padRight("last seen", detailLabelW)) + t.Text.Render(m.lastSeen(mem)),
+				m.keyBlock("key", mem.Key, max(W-detailLabelW, 10), max(bodyH-7, 1)),
+			}
 			return strings.Join(lines, "\n")
 		})
 }
