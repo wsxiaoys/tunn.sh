@@ -170,7 +170,14 @@ terminate the relay's TLS itself):
 | name | type | value |
 |---|---|---|
 | `relay` | A / AAAA | the app's IPs (`fly ips list`) |
-| `app` | CNAME | `tunn-app.pages.dev` |
+| `app` | CNAME | `tunn-app.pages.dev` (proxied is fine) |
+
+```sh
+cf dns records create -z tunn.sh --body '{"type":"A","name":"relay.tunn.sh","content":"<v4>","proxied":false}'
+cf dns records create -z tunn.sh --body '{"type":"AAAA","name":"relay.tunn.sh","content":"<v6>","proxied":false}'
+cf dns records create -z tunn.sh --body '{"type":"CNAME","name":"app.tunn.sh","content":"tunn-app.pages.dev","proxied":true}'
+fly certs check relay.tunn.sh       # → Issued
+```
 
 `web/public/_headers` sets the CSP (`connect-src wss://relay.tunn.sh`) and
 `_redirects` serves `/pair`. The relay only accepts WebSockets whose `Origin`
