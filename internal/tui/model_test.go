@@ -15,6 +15,7 @@ import (
 	gossh "golang.org/x/crypto/ssh"
 
 	"tunn.sh/internal/mesh"
+	"tunn.sh/internal/proto"
 	"tunn.sh/internal/store"
 )
 
@@ -157,7 +158,7 @@ func TestAuthorizeNodeKey(t *testing.T) {
 	if mem := member(t, ms, m.roomID, "mac"); !mem.Reachable || mem.NameAuto {
 		t.Fatalf("mac = %+v", mem)
 	}
-	if v := plain(m); !strings.Contains(v, "▸ mac") || !strings.Contains(v, "offline") || !strings.Contains(v, "✓") {
+	if v := plain(m); !strings.Contains(v, "▸ mac") || !strings.Contains(v, "offline") || !strings.Contains(v, "admins and other nodes") {
 		t.Errorf("nodes:\n%s", v)
 	}
 }
@@ -383,5 +384,47 @@ func TestPreview(t *testing.T) {
 	for _, v := range []Model{m, send(m, keyPress("2")), send(m, keyPress("a")),
 		send(m, keyPress("2"), keyPress("a")), send(m, keyPress("?"))} {
 		fmt.Println(v.render())
+	}
+}
+
+// The Nodes tab shows OS and the connect command; a node's Ovis gets an
+// `ssh -L` row in the detail pane and `o` copies it.
+func TestNodeColumnsAndOvis(t *testing.T) {
+	m, ms := newTestModel(t, 100, 30)
+	key := newKey(t, "meng@tinybox")
+	mem, err := ms.AddMember(m.roomID, key, "tinybox", nodeOnly)
+	if err != nil {
+		t.Fatal(err)
+	}
+	m.refresh()
+	m.online = map[string]mesh.NodeInfo{mem.Key: {Name: "tinybox", Key: mem.Key, Platform: "linux/amd64",
+		Shell: "herdr", Apps: []proto.App{{ID: "ovis", Port: 7317, Version: "0.5.4"}}}}
+	v := plain(m)
+	for _, want := range []string{"NAME", "STATUS", "OS", "CONNECT", "● online", "linux/amd64",
+		"ssh -J tunn.sh tinybox", "ssh -N -L 7317:127.0.0.1:7317 -J tunn.sh tinybox",
+		"then open http://localhost:7317", "o ovis"} {
+		if !strings.Contains(v, want) {
+			t.Errorf("missing %q:\n%s", want, v)
+		}
+	}
+	for _, gone := range []string{"REACH", "INFO", "up "} {
+		if strings.Contains(v, gone) {
+			t.Errorf("%q should be gone:\n%s", gone, v)
+		}
+	}
+	mm, cmd := m.Update(keyPress("o"))
+	m = mm.(Model)
+	if cmd == nil || !strings.Contains(m.flash, "copied: ssh -N -L 7317:127.0.0.1:7317 -J tunn.sh tinybox") {
+		t.Errorf("o: flash = %q", m.flash)
+	}
+
+	// Without an app, `o` does nothing and is not advertised.
+	m.online = map[string]mesh.NodeInfo{mem.Key: {Name: "tinybox", Key: mem.Key, Platform: "linux/amd64"}}
+	m.flash = ""
+	if v := plain(m); strings.Contains(v, "o ovis") {
+		t.Errorf("o hint without app:\n%s", v)
+	}
+	if m = send(m, keyPress("o")); m.flash != "" {
+		t.Errorf("o without app: %q", m.flash)
 	}
 }

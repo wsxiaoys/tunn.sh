@@ -26,6 +26,7 @@ import (
 	"charm.land/lipgloss/v2"
 
 	"tunn.sh/internal/mesh"
+	"tunn.sh/internal/proto"
 	"tunn.sh/internal/store"
 )
 
@@ -60,7 +61,7 @@ const (
 )
 
 type keyMap struct {
-	Tab, One, Two, Up, Down, Copy, Add, Edit, Reach, Revoke, Close, Help, Back, Quit key.Binding
+	Tab, One, Two, Up, Down, Copy, App, Add, Edit, Reach, Revoke, Close, Help, Back, Quit key.Binding
 }
 
 func defaultKeys() keyMap {
@@ -70,10 +71,11 @@ func defaultKeys() keyMap {
 		Two:    key.NewBinding(key.WithKeys("2"), key.WithHelp("2", "access")),
 		Up:     key.NewBinding(key.WithKeys("up", "k"), key.WithHelp("↑/k", "up")),
 		Down:   key.NewBinding(key.WithKeys("down", "j"), key.WithHelp("↓/j", "down")),
-		Copy:   key.NewBinding(key.WithKeys("enter", "c"), key.WithHelp("enter", "copy cmd")),
-		Add:    key.NewBinding(key.WithKeys("a", "+"), key.WithHelp("a", "add key")),
+		Copy:   key.NewBinding(key.WithKeys("enter", "c"), key.WithHelp("enter", "copy")),
+		App:    key.NewBinding(key.WithKeys("o"), key.WithHelp("o", "ovis")),
+		Add:    key.NewBinding(key.WithKeys("a", "+"), key.WithHelp("a", "add")),
 		Edit:   key.NewBinding(key.WithKeys("e"), key.WithHelp("e", "edit")),
-		Reach:  key.NewBinding(key.WithKeys("r"), key.WithHelp("r", "reachable")),
+		Reach:  key.NewBinding(key.WithKeys("r"), key.WithHelp("r", "reach")),
 		Revoke: key.NewBinding(key.WithKeys("d", "delete", "backspace"), key.WithHelp("d", "revoke")),
 		Close:  key.NewBinding(key.WithKeys("x"), key.WithHelp("x", "close room")),
 		Help:   key.NewBinding(key.WithKeys("?"), key.WithHelp("?", "help")),
@@ -251,7 +253,20 @@ func (m Model) jumpCmd(mem store.Member) string {
 	if !mem.Node {
 		return ""
 	}
-	return "ssh -J " + m.jump + " " + mem.Name
+	return mesh.JumpCmd(m.jump, mem.Name)
+}
+
+// selectedApp is the first local app of the selected online node.
+func (m Model) selectedApp() (store.Member, proto.App, bool) {
+	mem, ok := m.selected()
+	if !ok || m.tab != tabNodes {
+		return mem, proto.App{}, false
+	}
+	n, on := m.onlineNode(mem)
+	if !on || len(n.Apps) == 0 {
+		return mem, proto.App{}, false
+	}
+	return mem, n.Apps[0], true
 }
 
 // online reports a node's live tunnel, if any.
@@ -362,6 +377,12 @@ func (m Model) handleKey(msg tea.KeyPressMsg) (tea.Model, tea.Cmd) {
 		}
 	case key.Matches(msg, k.Copy):
 		return m.copyCmd()
+	case key.Matches(msg, k.App):
+		if mem, app, ok := m.selectedApp(); ok {
+			cmd := mesh.ForwardCmd(m.jump, mem.Name, app)
+			m.setFlash("copied: " + cmd + "  → " + mesh.AppURL(app))
+			return m, tea.SetClipboard(cmd)
+		}
 	case key.Matches(msg, k.Add):
 		return m.openAdd()
 	case key.Matches(msg, k.Edit):

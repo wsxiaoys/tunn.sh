@@ -8,6 +8,7 @@ import (
 	tea "charm.land/bubbletea/v2"
 	"charm.land/lipgloss/v2"
 
+	"tunn.sh/internal/mesh"
 	"tunn.sh/internal/store"
 )
 
@@ -248,26 +249,15 @@ func (m Model) nodesView(W int) string {
 				t.Muted.Render(". "+emptyHint)),
 		}, "\n")
 	}
+	// What you need to act: which node, its OS/arch, the command (M3 §6).
 	cells := func(mem store.Member) ([]string, bool) {
-		reach := "—"
-		if mem.Reachable {
-			reach = "✓"
-		}
 		n, on := m.onlineNode(mem)
 		if !on {
-			return []string{m.you(mem), "○ offline", reach, ""}, false
+			return []string{m.you(mem), "○ offline", "", ""}, false
 		}
-		info := n.Labels
-		if f := strings.Fields(n.Shell); len(f) > 0 {
-			info = append([]string{f[0]}, info...)
-		}
-		if n.Streams > 0 {
-			info = append(info, fmt.Sprintf("%d attached", n.Streams))
-		}
-		return []string{m.you(mem), "● up " + formatDuration(m.now.Sub(n.Since)), reach,
-			strings.Join(info, ", ")}, true
+		return []string{m.you(mem), "● online", n.Platform, m.jumpCmd(mem)}, true
 	}
-	return m.table(W, []string{"NAME", "STATUS", "REACH", "INFO"}, []int{18, 14, 7},
+	return m.table(W, []string{"NAME", "STATUS", "OS", "CONNECT"}, []int{18, 11, 15},
 		cells, rows, func(mem store.Member) string { return m.nodeDetail(mem, W) })
 }
 
@@ -281,6 +271,16 @@ func (m Model) nodeDetail(mem store.Member, W int) string {
 		lines = append(lines, row("connect", cmd.Render(m.jumpCmd(mem))+t.Muted.Render("  (E2EE)")))
 	} else {
 		lines = append(lines, row("start", cmd.Render(m.connectCmd())+t.Muted.Render("  (on "+mem.Name+")")))
+	}
+	if on {
+		for _, a := range n.Apps {
+			v := ""
+			if a.Version != "" {
+				v = "  (" + a.Version + ")"
+			}
+			lines = append(lines, row(a.ID, cmd.Render(mesh.ForwardCmd(m.jump, mem.Name, a))+t.Muted.Render(v)),
+				row("", t.Muted.Render("then open "+mesh.AppURL(a)+"  (o copies)")))
+		}
 	}
 	reach := "admins only"
 	if mem.Reachable {
@@ -417,6 +417,7 @@ func (m Model) helpView(W int) string {
 		row("run a command", cmd("ssh -J "+j+" <name> '<cmd>'")),
 		row("copy files", cmd("scp -J "+j+" file <name>:~/")),
 		row("ssh_config clash", cmd("ssh -J "+j+" node+<name>")),
+		row("open ovis", cmd("ssh -N -L <port>:127.0.0.1:<port> -J "+j+" <name>")+t.Muted.Render("  (o copies)")),
 		row("connect a node", cmd(m.connectCmd())),
 		row("toggle reachable", t.Key.Render("r")+t.Muted.Render("  let other nodes in (admins always)")),
 		row("room info", cmd(m.sshCmd+" info")),
@@ -451,6 +452,9 @@ func (m Model) footer(W int) string {
 		hints = []key.Binding{k.Add, k.Edit, k.Revoke, k.Help, k.Quit}
 		if m.tab == tabNodes {
 			hints = []key.Binding{k.Copy, k.Add, k.Edit, k.Reach, k.Revoke, k.Help, k.Quit}
+			if _, _, ok := m.selectedApp(); ok {
+				hints = append([]key.Binding{k.Copy, k.App}, hints[1:]...)
+			}
 		}
 		if len(m.rows()) == 0 {
 			hints = []key.Binding{k.Copy, k.Add, k.Tab, k.Help, k.Quit}

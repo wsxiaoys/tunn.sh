@@ -1,6 +1,6 @@
 # PLAN — tunn.sh (M3)
 
-Status: **planned** (docs only; no code yet) · builds on
+Status: **implemented** (pending deploy) · builds on
 [`PLAN-M2.md`](PLAN-M2.md) · Last updated: 2026-11-25
 
 No backward compatibility (as in M2): protocol, room files and CLI are a
@@ -9,15 +9,17 @@ developing interface.
 **M3 in one line:** nodes detect a running Ovis, tunn.sh shows it in `info`
 and the TUI together with a ready-to-paste `ssh -L` command, and the node
 accepts that forward, so a remote Ovis opens in a local browser over the same
-end-to-end encrypted `ssh -J` path.
+end-to-end encrypted `ssh -J` path. `info` and the TUI are cut down to what
+matters: the node's OS/arch and the command to reach it.
 
 ```sh
 $ ssh tunn.sh info
-room hazy-gecko-59 · you are admin (admin)
+room hazy-gecko-59 · you are admin
 
-nodes:
-  tinybox  online  up 2h  admins only  linux/amd64, 64 cpu, 126G, gpu=6xRTX, ovis  ssh -J tunn.sh tinybox
-           ovis 0.5.4 on :7317  ssh -N -L 7317:127.0.0.1:7317 -J tunn.sh tinybox
+NAME     OS            CONNECT
+tinybox  linux/amd64   ssh -J tunn.sh tinybox
+  ovis   0.5.4         ssh -N -L 7317:127.0.0.1:7317 -J tunn.sh tinybox  # http://localhost:7317
+mac      offline
 
 $ ssh -N -L 7317:127.0.0.1:7317 -J tunn.sh tinybox   # then open http://localhost:7317
 ```
@@ -45,6 +47,7 @@ to tell you that Ovis is there and how to reach it.
 | --- | --- |
 | Ovis probe on every node (`hello.apps`, `caps`) | T3 Code and other app detectors |
 | Apps in `ssh tunn.sh info` and the TUI, with the `ssh -L` command | `info --json` / listing API |
+| Leaner `info` / TUI: OS/arch + connect command only | CPU / memory / GPU labels in `info` / TUI |
 | Node accepts `direct-tcpip` to probed Ovis ports on loopback | arbitrary ports (dev servers), LAN / SOCKS egress |
 | e2e with a fake Ovis | mobile access (app shell, Ovis "SSH PC" + ProxyJump) |
 | | relay gateway (`<node>.relay.tunn.sh`) |
@@ -79,8 +82,10 @@ The probe is a list of detectors with one entry (Ovis) so another app is one
 more entry later. Only first-party detectors exist: no generic service
 registry and no service-name discovery; addressing stays `(node, port)`.
 
-Lives in `internal/node/probe.go`. The descriptor dir and default port are
-parameters so tests can point them at a temp dir and a fake server.
+Lives in `internal/node/probe.go`. The registry is looked up under
+`$XDG_CONFIG_HOME` (default `~/.config`); the hidden `TUNN_OVIS_PORT`
+overrides the default port (`0` disables it), so e2e tests on a machine with
+a real Ovis stay deterministic.
 
 ---
 
@@ -89,10 +94,13 @@ parameters so tests can point them at a temp dir and a fake server.
 `hello` gains `apps`; a new node → server `caps` message replaces the list.
 Both stay in the dependency-free `internal/proto`.
 
+`hello.labels` is replaced by `hello.platform` (`GOOS/GOARCH`): the server
+only displays OS/arch now. CPU / memory / GPU stay on the node's own connect
+line and are no longer sent.
+
 ```json
 {"type":"hello","version":1,"host_key":"ssh-ed25519 AAAA…",
- "labels":["linux/amd64","64 cpu","126G","gpu=6xRTX"],
- "shell":"herdr","hostname":"tinybox",
+ "platform":"linux/amd64","shell":"herdr","hostname":"tinybox",
  "apps":[{"id":"ovis","port":7317,"version":"0.5.4"}]}
 ```
 
@@ -158,19 +166,47 @@ ssh -N -L 7317:127.0.0.1:7317 -J tunn.sh tinybox    # then open http://localhost
 
 ## 6. `info` and TUI
 
-**`ssh tunn.sh info`** (any member, filtered by `Allowed` as in M2): `ovis`
-is appended to the node's labels, and each app gets an indented line under
-its node with version, port and the `ssh -L` command (example at the top).
+Show what you need to act, nothing else: which nodes, their **OS/arch**, and
+the **command** to reach them (plus the `-L` command for each app). Uptime,
+reach, CPU / memory / GPU and the shell move out of `info` and out of the TUI
+table.
 
-**TUI, Nodes tab:**
+**`ssh tunn.sh info`** (any member, filtered by `Allowed` as in M2):
 
-- INFO column: `ovis` joins shell and labels (`herdr, ovis, linux/amd64, …`).
-- Detail pane: one row per app:
-  `ovis      ssh -N -L 7317:127.0.0.1:7317 -J tunn.sh tinybox  (0.5.4)`
-  followed by a muted `then open http://localhost:7317`.
-- Copy: `enter` / `c` keeps copying the `ssh -J` login; **`o`** copies the
-  forward command of the selected node's Ovis (hidden from the footer and
-  help when the node has no app).
+```
+room hazy-gecko-59 · you are admin
+
+NAME     OS            CONNECT
+tinybox  linux/amd64   ssh -J tunn.sh tinybox
+  ovis   0.5.4         ssh -N -L 7317:127.0.0.1:7317 -J tunn.sh tinybox  # http://localhost:7317
+mac      offline
+```
+
+- One aligned table; the header line makes it scannable for people and
+  parseable for agents.
+- Apps are indented rows under their node: app id in NAME, version in OS,
+  the forward command in CONNECT, the URL as a shell comment so the line
+  stays pasteable.
+- Offline nodes: `offline` in OS, no command (the last OS/arch is not kept).
+- Header: `you are <name>`; non-admins get `· nodes you can reach` instead of
+  the role in parentheses. Empty lists keep the M2 hints.
+
+**TUI, Nodes tab** — columns `NAME  STATUS  OS  CONNECT`:
+
+```
+    NAME          STATUS     OS            CONNECT
+  ▸ tinybox       ● online   linux/amd64   ssh -J tunn.sh tinybox
+    mac (you)     ○ offline
+```
+
+- STATUS is `● online` / `○ offline` (no uptime).
+- CONNECT is the login command (what `enter` / `c` copies).
+- Reach, shell, key and relayed bytes stay in the **detail pane** under the
+  table (reach is still toggled with `r`). The detail pane gets one row per
+  app: `ovis  ssh -N -L 7317:127.0.0.1:7317 -J tunn.sh tinybox  (0.5.4)` and
+  a muted `then open http://localhost:7317`.
+- **`o`** copies the forward command of the selected node's Ovis (only shown
+  in the footer / help when the node has one).
 - `?` help gains a row `open ovis  ssh -N -L <port>:127.0.0.1:<port> -J …`.
 
 ---
@@ -182,8 +218,9 @@ its node with version, port and the `ssh -L` command (example at the top).
    remote port is Ovis's default? Ovis's cookies are not port-isolated, so a
    local and a forwarded Ovis on the same `localhost` may interfere; needs a
    quick check against a real Ovis.
-2. **Health shape.** Confirm `/api/health` → `{ok: true, auth: {…},
-   version}` against the current Ovis release before freezing the detector.
+2. ~~Health shape~~ — confirmed on tinybox (Ovis 0.5.4): `/api/health`
+   returns `{"ok":true,"auth":{…},"version":"0.5.4",…}`; the bridge
+   descriptor has `port` 7317 and `pid` (plus `token`, never read).
 3. **Ovis on a non-loopback bind** (e.g. `0.0.0.0`): still forward to
    `127.0.0.1` (proposed), never to the LAN address.
 
@@ -192,19 +229,21 @@ its node with version, port and the `ssh -L` command (example at the top).
 ## 8. Phases
 
 ### M3.1 — Probe & report
-- [ ] `probe.go`: Ovis detector (descriptors → health), periodic re-probe, `caps` on change.
-- [ ] Unit test: descriptor `token` is never decoded or sent; symlinks / oversize / dead pids skipped.
-- [ ] `proto.App`, `hello.apps`, `TypeCaps`; server validates, stores in `mesh.Node`, bumps generation.
-- [ ] `info`: `ovis` label + per-app line with the `ssh -L` command.
-- [ ] TUI: INFO column, detail rows, `o` copy, help row.
+- [x] `probe.go`: Ovis detector (descriptors → health), periodic re-probe, `caps` on change.
+- [x] Unit test: descriptor `token` is never decoded or sent; symlinks / oversize / dead pids skipped.
+- [x] `proto.App`, `hello.apps`, `TypeCaps`; server validates, stores in `mesh.Node`, bumps generation.
+- [x] `hello.platform` replaces `hello.labels`.
+- [x] `info`: NAME / OS / CONNECT table, app rows with the `ssh -L` command.
+- [x] TUI: NAME / STATUS / OS / CONNECT columns; detail rows for apps, `o` copy, help row.
 
 ### M3.2 — Forwarding
-- [ ] `direct-tcpip` in the node SSH server: loopback + probed ports only; re-probe on miss.
-- [ ] e2e: fake Ovis (health endpoint + descriptor in a temp `HOME`) shows up in `info`;
-      `ssh -N -L` reaches it through `-J`; rejected for other ports, non-loopback hosts, and
-      callers not `Allowed`; `-R` still rejected.
-- [ ] Manual check against a real Ovis on `tinybox`; resolve open questions 1–2.
-- [ ] Docs: `ssh tunn.sh help` row, plan status.
+- [x] `direct-tcpip` in the node SSH server: loopback + probed ports only; re-probe on miss.
+- [x] e2e: fake Ovis (health endpoint + descriptor under a temp `XDG_CONFIG_HOME`) shows up
+      in `info`; `ssh -W` / `ssh -N -L` reach it through `-J`; rejected for other ports,
+      non-loopback hosts, and callers not `Allowed`. (`-R` unchanged: global requests are
+      discarded.)
+- [ ] Manual check against a real Ovis on `tinybox` after deploy; resolve open question 1.
+- [x] Docs: `ssh tunn.sh help` row, plan status.
 
 ---
 
@@ -218,3 +257,4 @@ its node with version, port and the `ssh -L` command (example at the top).
 | M3-D4 | The node dials the app's loopback port itself; tunn.sh never reaches app ports. | Preserves E2EE blind relay and the app's "loopback = this PC" model. |
 | M3-D5 | Forward allowlist = probed app ports on loopback; permission = M2 `Allowed`. | Smallest surface that makes `ssh -L` to Ovis work; no new policy. |
 | M3-D6 | Desktop only (`ssh -L` shown in `info` / TUI); mobile and the relay gateway moved to the backlog. | Covers the actual need now; the mobile path likely belongs inside Ovis's own app (ProxyJump). |
+| M3-D7 | `info` / TUI show OS/arch and connect commands only; `hello.platform` replaces `labels`. | What you need to act; the rest was noise. Details stay in the TUI detail pane. |
