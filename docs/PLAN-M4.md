@@ -163,12 +163,22 @@ After sign-in the control WebSocket carries room state, filtered exactly like
 - Never includes app content, keys of other members, or anything the TUI
   wouldn't show the caller.
 
-UI (desktop): node list on the left, detail pane on the right (OS, shell,
-apps, the `ssh -J` command with copy), terminals as tabs in the main area.
-Keyboard: `↑/↓` select node, `enter` open shell, `o` open first app,
-`⌘/ctrl+1..9` switch terminal tabs. Offline nodes stay listed, greyed.
+UI (M4.3): **a plain machine entry point**, a browser SSH connector, not a
+workspace. Two pages:
 
-Apps are listed with the M3 `ssh -L` command and a copy button (§7).
+- `/` lists the nodes (online, platform, shell; offline greyed). `↑/↓` +
+  `enter` or a click opens one; nodes are real links, so ⌘-click opens a
+  browser tab. No in-app tabs, no detail pane, no apps or `ssh` commands
+  (the TUI and `info` have those).
+- `/n/<node>` is that node's terminal, full screen: a bookmark, and a reload
+  reconnects. Multiple machines = multiple browser tabs. The page defines no
+  shortcuts of its own (the terminal gets every key).
+- Disconnect / exit shows an overlay: `enter` reconnects, `esc` goes home.
+  **tunn.sh keeps no terminal state** (M3-D1): a node whose `--shell` is a
+  session manager (herdr, tmux, zellij, …) is reattached automatically with
+  backoff; a plain login shell is gone, so it waits for `enter` instead of
+  silently starting a new one, and the header says
+  "`connect --shell tmux` (or herdr) keeps it".
 
 ---
 
@@ -391,9 +401,12 @@ today (`make dist`, GHCR image) and deploys `web/` to Pages separately.
 - [x] `web/`: terminal tabs on wterm + `@wterm/ghostty` behind `term/terminal.ts`, host-key pinning, reconnect.
 - [x] e2e: Go Noise client runs `echo hi`, resizes; non-member and revoked keys rejected. Playwright: pair → open shell → `echo hi`.
 
-### M4.3 — Web UI polish
-To be scoped (see the conversation following this plan): terminal tabs that
-survive reloads, session reattach, layout and keyboard polish.
+### M4.3 — Web UI: a plain machine entry point
+- [x] `/` node list, `/n/<node>` full-screen terminal (bookmarkable, reload reconnects); in-app tabs, detail pane, apps and copy commands removed.
+- [x] Overlay on disconnect / exit / offline / unknown node / changed host key (`enter` / `esc`); offline nodes connect when they come back.
+- [x] Muxer `--shell` → automatic reattach; plain shell → no silent new shell, hint to use a muxer.
+- [x] The page stays mounted while the control socket reconnects.
+- [x] Playwright: pair → enter → shell → exit overlay → new session → reload → back → unknown node.
 
 ---
 
@@ -422,4 +435,5 @@ survive reloads, session reattach, layout and keyboard polish.
 | M4-D5 | Terminals use Noise IK over WebSocket, node host key pinned in the browser; rendered with wterm + libghostty. | Keeps the blind relay without an SSH stack in the browser (M1 web-terminal note); Ghostty's VT core beats a JS reimplementation. |
 | M4-D6 | Room state is pushed as full snapshots filtered like `info`, driven by `Mesh.Watch()`. | Same view as the TUI; metadata only. |
 | M4-D7 | Desktop-first, not desktop-only: phone browsers work best effort; mobile layout / key bar, herdr API channel and native apps stay in the backlog. | Nothing can (or should) stop a phone browser; dedicated mobile work comes after the desktop path works end to end. |
+| M4-D9 | The web UI is a machine entry point: one node per page (`/n/<node>`), browser tabs for several; no in-app tabs, no session persistence in tunn.sh; session managers (herdr / tmux) provide persistence. | Keeps tunn.sh out of terminal semantics (M3-D1); the browser already is a tab manager. |
 | M4-D8 | No browser access to node web apps in M4 (the `*.relay.tunn.sh` gateway, former M4.3, is in the backlog); apps stay on `ssh -L`. | A gateway makes tunn.sh see app plaintext and own a web-security surface (tickets, cookies, same-site CSRF between apps); end-to-end options need a client we control. |
