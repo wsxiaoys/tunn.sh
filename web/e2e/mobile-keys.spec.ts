@@ -1,4 +1,7 @@
 import { type ChildProcess, spawn } from "node:child_process";
+import { mkdtempSync, readFileSync, writeFileSync } from "node:fs";
+import { tmpdir } from "node:os";
+import { join } from "node:path";
 import { createInterface } from "node:readline";
 import { devices, expect, type Page, test } from "@playwright/test";
 
@@ -6,12 +9,15 @@ import { devices, expect, type Page, test } from "@playwright/test";
 // swipe-to-wheel, on an emulated phone against a real relay and node.
 let harness: ChildProcess;
 let info: { link: string; node: string };
+const home = mkdtempSync(join(tmpdir(), "tunn-e2e-home-")); // the node's uploads land in its cache dir
+writeFileSync(join(home, ".zshrc"), "bindkey -e\n"); // emacs keys (^A) even when $EDITOR says vi
 test.use({ ...devices["iPhone 13"], browserName: "chromium" });
 
 test.beforeAll(async () => {
   harness = spawn("go", ["run", "./e2e/webharness", "--app-url", "http://localhost:5173"], {
     cwd: new URL("../..", import.meta.url).pathname,
     stdio: ["ignore", "pipe", "inherit"],
+    env: { ...process.env, HOME: home, XDG_CACHE_HOME: join(home, ".cache") },
   });
   const lines = createInterface({ input: harness.stdout! });
   info = await new Promise((resolve, reject) => {
@@ -54,6 +60,15 @@ test("phone: install, key bar, input line, swipe", async ({ page }) => {
   await expect(page.locator(".termbar .sub")).toHaveText(/end-to-end/, { timeout: 20_000 });
   await page.waitForTimeout(1500); // let the login shell print its prompt
   const term = page.locator(".term");
+  if (process.env.SHOTS) {
+    // An iPhone's notch and home indicator: the key bar must clear the latter.
+    const cdp = await page.context().newCDPSession(page);
+    await cdp.send("Emulation.setSafeAreaInsetsOverride" as never, { insets: { top: 47, bottom: 34 } } as never);
+    await page.waitForTimeout(200);
+    await shot("phone-insets");
+    expect(await page.locator(".keybar").evaluate((e) => getComputedStyle(e).paddingBottom)).toBe("34px");
+    await cdp.send("Emulation.setSafeAreaInsetsOverride" as never, { insets: {} } as never);
+  }
 
   // A one-shot Ctrl from the bar meets the next typed key: ^A goes to line start.
   await term.tap();
@@ -97,6 +112,22 @@ test("phone: install, key bar, input line, swipe", async ({ page }) => {
   await key(page, "Enter").tap();
   await expect(term).toContainText("[<65;", { timeout: 5000 }); // wheel down
   await key(page, "Ctrl+C").tap();
+
+  // An image goes to the node; its path lands in the input line.
+  const png = Buffer.from(
+    "89504e470d0a1a0a0000000d4948445200000001000000010806000000" +
+      "1f15c4890000000d49444154789c6360000002000105fe02fea70000000049454e44ae426082",
+    "hex",
+  );
+  const chooser = page.waitForEvent("filechooser");
+  await key(page, "Attach image").tap();
+  await (await chooser).setFiles({ name: "shot 1.png", mimeType: "image/png", buffer: png });
+  await expect(page.locator(".lineinput textarea")).toHaveValue(/uploads\/\d{8}-\d{6}-[0-9a-f]{6}-shot_1\.png $/, {
+    timeout: 10_000,
+  });
+  const saved = (await page.locator(".lineinput textarea").inputValue()).trim();
+  expect(readFileSync(saved).equals(png)).toBe(true);
+  await shot("phone-attached");
 
   // The header leads back to the node list.
   await page.getByRole("link", { name: "All nodes" }).tap();
