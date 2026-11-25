@@ -2,6 +2,7 @@ import { useEffect, useRef, useState } from "preact/hooks";
 import type { Msg } from "../proto/webproto";
 import { navigate, nodePath, onLinkClick } from "../router";
 import { muxer, shellLabel } from "../shell";
+import { cycleTheme, getTheme, THEME_LABEL } from "../theme";
 
 const isSafari = /Safari\//.test(navigator.userAgent) && !/Chrome\/|Chromium\/|Edg\//.test(navigator.userAgent);
 const standalone =
@@ -11,6 +12,7 @@ const standalone =
 export function Home({ room, live }: { room: Msg; live: boolean }) {
   const nodes = room.nodes ?? [];
   const [sel, setSel] = useState(() => Math.max(0, nodes.findIndex((n) => n.online)));
+  const [theme, setTheme] = useState(getTheme);
   const list = useRef<HTMLUListElement>(null);
 
   useEffect(() => {
@@ -19,7 +21,13 @@ export function Home({ room, live }: { room: Msg; live: boolean }) {
 
   useEffect(() => {
     const onKey = (e: KeyboardEvent) => {
-      if (e.metaKey || e.ctrlKey || e.altKey || nodes.length === 0) return;
+      if (e.metaKey || e.ctrlKey || e.altKey) return;
+      if (e.key === "t") {
+        setTheme(cycleTheme());
+        e.preventDefault();
+        return;
+      }
+      if (nodes.length === 0) return;
       let i = sel;
       if (e.key === "ArrowDown" || e.key === "j") i = Math.min(sel + 1, nodes.length - 1);
       else if (e.key === "ArrowUp" || e.key === "k") i = Math.max(sel - 1, 0);
@@ -43,6 +51,15 @@ export function Home({ room, live }: { room: Msg; live: boolean }) {
         <span class="muted">{` · ${room.room}`}</span>
         <span class="spacer" />
         {!live && <span class="warn small">reconnecting…</span>}
+        <button
+          type="button"
+          class="themebtn"
+          title={`theme: ${theme} · press t`}
+          aria-label={`Theme: ${theme}`}
+          onClick={() => setTheme(cycleTheme())}
+        >
+          {THEME_LABEL[theme]}
+        </button>
       </header>
       {isSafari && !standalone && (
         <div class="notice">
