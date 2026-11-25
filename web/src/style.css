@@ -657,3 +657,93 @@ button.primary {
   background: var(--accent);
   color: var(--accent-contrast);
 }
+
+/* iOS: add to the Home Screen before pairing */
+.card.install {
+  text-align: left;
+}
+.install .appicon {
+  display: block;
+  width: 64px;
+  height: 64px;
+  border-radius: 15px;
+  margin: 4px 0 14px;
+  box-shadow: 0 2px 10px rgba(0, 0, 0, 0.18);
+}
+.install h1 {
+  font-size: 20px;
+  line-height: 1.25;
+}
+.install .steps {
+  list-style: none;
+  margin: 18px 0;
+  padding: 0;
+  display: grid;
+  gap: 14px;
+}
+.install .steps li {
+  display: grid;
+  grid-template-columns: 28px 1fr;
+  gap: 12px;
+  align-items: start;
+}
+.install .num {
+  display: grid;
+  place-items: center;
+  width: 28px;
+  height: 28px;
+  border-radius: 50%;
+  background: color-mix(in srgb, var(--accent) 16%, transparent);
+  color: var(--accent);
+  font-weight: 700;
+  font-size: 14px;
+}
+.install .steps li > span:last-child {
+  padding-top: 3px;
+}
+.install .glyph {
+  display: inline-block;
+  vertical-align: -4px;
+  color: #0a84ff;
+}
+.install .glyph .icon-svg {
+  width: 18px;
+  height: 18px;
+}
+button.link {
+  border: 0;
+  background: none;
+  padding: 8px 0;
+  color: var(--muted);
+  text-decoration: underline;
+  text-underline-offset: 3px;
+}
+
+/* a pairing link pasted by hand */
+.pastelink {
+  margin-top: 18px;
+  padding-top: 14px;
+  border-top: 1px solid var(--line);
+}
+.pastelink .row {
+  display: flex;
+  gap: 8px;
+  margin-top: 6px;
+}
+.pastelink input {
+  flex: 1;
+  min-width: 0;
+  padding: 7px 10px;
+  border: 1px solid var(--line);
+  border-radius: 8px;
+  background: var(--bg);
+  color: var(--text);
+  font: 16px var(--mono); /* 16px: no iOS zoom on focus */
+}
+.pastelink input:focus {
+  outline: none;
+  border-color: var(--accent);
+}
+.pastelink .bad {
+  margin: 6px 0 0;
+}
