@@ -277,7 +277,7 @@ func (m Model) nodesView(W int) string {
 			t.Muted.Render("1. Press ") + t.Key.Render("a") + t.Muted.Render(" and paste the node's public key"),
 			t.Muted.Render("   (your own key works too)"),
 			t.Muted.Render("2. On that node run:"),
-			"   " + cmd(m.connectCmd()),
+			"   " + cmd(m.connectCmd()) + t.Muted.Render("  space copy"),
 			"",
 			lipgloss.NewStyle().Width(W).Render(t.Muted.Render("Nodes run ") + cmd(m.connectCmd()) +
 				t.Muted.Render(". "+emptyHint)),
@@ -299,14 +299,15 @@ func (m Model) nodesView(W int) string {
 
 func (m Model) nodeDetail(mem store.Member, W int) string {
 	t := m.theme
-	cmd := t.Accent.UnsetBold()
+	cmd := t.Text
+	copyHint := t.Muted.Render("  space copy")
 	row := func(label, val string) string { return t.Muted.Render(padRight(label, detailLabelW)) + val }
 	n, on := m.onlineNode(mem)
 	var lines []string
 	if on {
-		lines = append(lines, row("ssh", cmd.Render(m.jumpCmd(mem))))
+		lines = append(lines, row("ssh", cmd.Render(m.jumpCmd(mem))+copyHint))
 	} else {
-		lines = append(lines, row("start", cmd.Render(m.connectCmd())+t.Muted.Render("  (on "+mem.Name+")")))
+		lines = append(lines, row("start", cmd.Render(m.connectCmd())+copyHint+t.Muted.Render("  (on "+mem.Name+")")))
 	}
 	// visibility is the terse state: isolated (your keys only) or shared
 	// (peer nodes may reach it too). The add/edit form explains it.
@@ -314,7 +315,7 @@ func (m Model) nodeDetail(mem store.Member, W int) string {
 	if mem.Reachable {
 		vis = "shared"
 	}
-	lines = append(lines, row("visibility", t.Text.Render(vis)+t.Muted.Render("  r toggles")))
+	lines = append(lines, row("visibility", t.Text.Render(vis)+t.Muted.Render("  r toggle")))
 	if on && n.Shell != "" {
 		lines = append(lines, row("shell", t.Text.Render(truncate(n.Shell, W-10))))
 	}
@@ -568,12 +569,9 @@ func (m Model) footer(W int) string {
 		if m.pairReg != nil {
 			hints = []key.Binding{k.Pair, k.Add, k.Edit, k.Revoke, k.Help, k.Quit}
 		}
-		if m.tab == tabNodes {
-			hints = []key.Binding{k.Copy, k.Add, k.Edit, k.Reach, k.Revoke, k.Help, k.Quit}
-		}
 		switch {
 		case len(m.rows()) == 0:
-			hints = []key.Binding{k.Copy, k.Add, k.Tab, k.Help, k.Quit}
+			hints = []key.Binding{k.Add, k.Tab, k.Help, k.Quit}
 		}
 	}
 	h := m.help
