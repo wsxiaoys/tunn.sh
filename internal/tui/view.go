@@ -68,8 +68,8 @@ func (m Model) mainView() string {
 		body = m.pairView(W)
 	case m.mode == modeConfirmRevoke || m.mode == modeConfirmClose:
 		body = m.confirmView(W)
-	case m.tab == tabAccess:
-		body = m.accessView(W)
+	case m.tab == tabDevices:
+		body = m.devicesView(W)
 	default:
 		body = m.nodesView(W)
 	}
@@ -174,7 +174,7 @@ func (m Model) boxRow(cells []string, widths []int) string {
 	return top.String() + "\n" + mid.String() + "\n" + bot.String()
 }
 
-// ── nodes / access tabs ─ ───────────────────────────────────────────────────
+// ── nodes / devices tabs ─ ──────────────────────────────────────────────────
 
 // table renders a selectable list with fixed-width columns (the last one
 // takes the remaining width) and the selected row's detail below it.
@@ -235,7 +235,7 @@ func (m Model) you(mem store.Member) string {
 }
 
 // emptyHint explains the access model in one line.
-const emptyHint = "Admins reach every node; nodes reach each other only when the target is reachable by other nodes."
+const emptyHint = "Your keys reach every node; nodes reach each other only when the target is reachable by other nodes."
 
 func (m Model) nodesView(W int) string {
 	t := m.theme
@@ -286,9 +286,9 @@ func (m Model) nodeDetail(mem store.Member, W int) string {
 		}
 		lines = append(lines, row("apps", t.Text.Render(strings.Join(apps, ", "))+t.Muted.Render("  enter to open")))
 	}
-	reach := "admins only"
+	reach := "your keys only"
 	if mem.Reachable {
-		reach = "admins and other nodes"
+		reach = "your keys and other nodes"
 	}
 	lines = append(lines, row("reach", t.Text.Render(reach)+t.Muted.Render("  r toggles")))
 	if on && n.Shell != "" {
@@ -357,21 +357,22 @@ func orDash(s string) string {
 	return s
 }
 
-func (m Model) accessView(W int) string {
+// devicesView lists what may use the room: ssh keys and paired browsers.
+func (m Model) devicesView(W int) string {
 	t := m.theme
-	rows := m.admins()
+	rows := m.devices()
 	cells := func(i int) ([]string, bool) {
 		mem := rows[i]
 		if mem.Device {
 			return []string{mem.Name, "browser", m.deviceStatus(mem)}, true
 		}
-		return []string{m.you(mem), "admin", mem.Fingerprint()}, true
+		return []string{m.you(mem), "ssh", mem.Fingerprint()}, true
 	}
-	return m.table(W, []string{"NAME", "ROLE", "KEY / STATUS"}, []int{18, 10},
+	return m.table(W, []string{"NAME", "TYPE", "KEY / STATUS"}, []int{18, 10},
 		len(rows), cells, func(i int) string {
 			mem := rows[i]
 			if !mem.Device {
-				hint := "These keys open this TUI and can ssh -J into every node."
+				hint := "Keys of type ssh open this TUI and can ssh -J into every node."
 				if m.pairReg != nil {
 					hint += " p pairs a browser."
 				}
@@ -426,7 +427,7 @@ func (m Model) formView(W int) string {
 	}
 	nodeTab := m.formTab == tabNodes
 
-	title := "Grant admin access to a key"
+	title := "Authorize a key"
 	if nodeTab {
 		title = "Authorize a node"
 	}
@@ -456,11 +457,11 @@ func (m Model) formView(W int) string {
 		lines = append(lines, t.Bad.Render("✗ "+m.formErr))
 	case nodeTab:
 		lines = append(lines,
-			t.Muted.Render("Admins always reach it; check to let other nodes in too."),
+			t.Muted.Render("Your keys always reach it; check to let other nodes in too."),
 			"",
 			t.Muted.Render("Then on that node: ")+t.Accent.UnsetBold().Render(m.connectCmd()))
 	default:
-		lines = append(lines, t.Muted.Render("These keys open this TUI and can ssh -J into every node."))
+		lines = append(lines, t.Muted.Render("Authorizes an ssh device: it opens this TUI and can ssh -J into every node."))
 	}
 	return strings.Join(lines, "\n")
 }
@@ -487,11 +488,11 @@ func (m Model) confirmView(W int) string {
 	title, what := "Revoke "+mem.Name+"?", "Its tunnel and access close immediately."
 	switch {
 	case m.tab == tabNodes && mem.Admin:
-		title, what = "Remove node "+mem.Name+"?", "The key keeps admin access; only its tunnel closes."
-	case m.tab == tabAccess && mem.Node:
-		title, what = "Remove admin access from "+mem.Name+"?", "The key stays node "+mem.Name+"."
+		title, what = "Remove node "+mem.Name+"?", "The key keeps ssh access; only its tunnel closes."
+	case m.tab == tabDevices && mem.Node:
+		title, what = "Remove ssh access from "+mem.Name+"?", "The key stays node "+mem.Name+"."
 	}
-	if mem.Key == m.selfKey && m.tab == tabAccess {
+	if mem.Key == m.selfKey && m.tab == tabDevices {
 		what = "This is your own key: you will lose access to this TUI."
 	}
 	return strings.Join([]string{
@@ -520,9 +521,9 @@ func (m Model) helpView(W int) string {
 		row("ssh_config clash", cmd("ssh -J "+j+" node+<name>")),
 		row("open an app", t.Key.Render("enter")+t.Muted.Render("  a node's apps and their ssh -L command")),
 		row("connect a node", cmd(m.connectCmd())),
-		row("toggle reachable", t.Key.Render("r")+t.Muted.Render("  let other nodes in (admins always)")),
+		row("toggle reachable", t.Key.Render("r")+t.Muted.Render("  let other nodes in (your keys always)")),
 		row("room info", cmd(m.sshCmd+" info")),
-		row("pair a browser", t.Key.Render("p")+t.Muted.Render("  on the access tab: link + QR; approve it here")),
+		row("pair a browser", t.Key.Render("p")+t.Muted.Render("  on the devices tab: link + QR; approve it here")),
 		row("close room", t.Key.Render("x")+t.Muted.Render("  revokes every key")),
 		"",
 		t.Muted.Render("Node traffic is end-to-end encrypted: tunn.sh relays"),

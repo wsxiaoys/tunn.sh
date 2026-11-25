@@ -102,14 +102,14 @@ func member(t *testing.T, ms *mesh.Mesh, room, name string) store.Member {
 func TestEmptyRoomShowsOnboarding(t *testing.T) {
 	m, _ := newTestModel(t, 100, 30)
 	v := plain(m)
-	for _, want := range []string{"tunn.sh", "[1] nodes", "[2] access", "No nodes yet", "ssh tunn.sh connect | sh"} {
+	for _, want := range []string{"tunn.sh", "[1] nodes", "[2] devices", "No nodes yet", "ssh tunn.sh connect | sh"} {
 		if !strings.Contains(v, want) {
 			t.Errorf("missing %q:\n%s", want, v)
 		}
 	}
 }
 
-func TestTabsSeparateNodesAndAccess(t *testing.T) {
+func TestTabsSeparateNodesAndDevices(t *testing.T) {
 	m, ms := newTestModel(t, 100, 30)
 	ms.AddMember(m.roomID, newKey(t, ""), "gpu", nodeOnly)
 	ms.AddMember(m.roomID, newKey(t, ""), "phone", adminOnly)
@@ -118,9 +118,9 @@ func TestTabsSeparateNodesAndAccess(t *testing.T) {
 	if !strings.Contains(nodes, "gpu") || strings.Contains(nodes, "phone") || strings.Contains(nodes, "admin (you)") {
 		t.Errorf("nodes tab:\n%s", nodes)
 	}
-	admins := plain(send(m, keyPress("2")))
-	if !strings.Contains(admins, "admin (you)") || !strings.Contains(admins, "phone") || strings.Contains(admins, "gpu") {
-		t.Errorf("admins tab:\n%s", admins)
+	devices := plain(send(m, keyPress("2")))
+	if !strings.Contains(devices, "admin (you)") || !strings.Contains(devices, "phone") || strings.Contains(devices, "gpu") {
+		t.Errorf("devices tab:\n%s", devices)
 	}
 }
 
@@ -160,7 +160,7 @@ func TestAuthorizeNodeKey(t *testing.T) {
 	if mem := member(t, ms, m.roomID, "mac"); !mem.Reachable || mem.NameAuto {
 		t.Fatalf("mac = %+v", mem)
 	}
-	if v := plain(m); !strings.Contains(v, "▸ mac") || !strings.Contains(v, "offline") || !strings.Contains(v, "admins and other nodes") {
+	if v := plain(m); !strings.Contains(v, "▸ mac") || !strings.Contains(v, "offline") || !strings.Contains(v, "your keys and other nodes") {
 		t.Errorf("nodes:\n%s", v)
 	}
 }
@@ -180,18 +180,18 @@ func TestToggleReachable(t *testing.T) {
 	if mem := member(t, ms, m.roomID, "gpu"); mem.Reachable {
 		t.Fatalf("after second r: %+v", mem)
 	}
-	// r does nothing on the access tab.
+	// r does nothing on the devices tab.
 	m = send(m, keyPress("2"), keyPress("r"))
 	if mem := member(t, ms, m.roomID, "admin"); mem.Node || mem.Reachable {
 		t.Fatalf("admin after r: %+v", mem)
 	}
 }
 
-func TestAuthorizeAdminKey(t *testing.T) {
+func TestAuthorizeSSHKey(t *testing.T) {
 	m, ms := newTestModel(t, 100, 30)
 	m = send(m, keyPress("2"), keyPress("a"))
-	if v := plain(m); !strings.Contains(v, "Grant admin access") || strings.Contains(v, "reachable") {
-		t.Fatalf("admin form:\n%s", v)
+	if v := plain(m); !strings.Contains(v, "Authorize a key") || strings.Contains(v, "reachable") {
+		t.Fatalf("ssh-key form:\n%s", v)
 	}
 	m = send(m, tea.PasteMsg{Content: newKey(t, "me@phone")}, keyPress("tab"), keyPress("enter"))
 	if mem := member(t, ms, m.roomID, "phone"); !mem.Admin || mem.Node {
@@ -199,8 +199,8 @@ func TestAuthorizeAdminKey(t *testing.T) {
 	}
 }
 
-// Your admin key can also be a node: the Nodes tab grants the node side
-// to the existing key, the Access tab is unchanged.
+// Your ssh key can also be a node: the Nodes tab grants the node side to
+// the existing key, the devices tab is unchanged.
 func TestOwnKeyAsNode(t *testing.T) {
 	m, ms := newTestModel(t, 100, 30)
 	self := member(t, ms, m.roomID, "admin")
@@ -352,10 +352,10 @@ func TestViewFitsTerminal(t *testing.T) {
 		ms.AddMember(m.roomID, newKey(t, ""), "a-very-long-box-name-indeed", reachable)
 		m.refresh()
 		for name, v := range map[string]string{
-			"nodes":  m.render(),
-			"access": send(m, keyPress("2")).render(),
-			"form":   send(m, keyPress("a")).render(),
-			"help":   send(m, keyPress("?")).render(),
+			"nodes":   m.render(),
+			"devices": send(m, keyPress("2")).render(),
+			"form":    send(m, keyPress("a")).render(),
+			"help":    send(m, keyPress("?")).render(),
 		} {
 			if strings.ContainsRune(v, '\r') {
 				t.Errorf("%v %s: contains CR", sz, name)
@@ -407,7 +407,7 @@ func TestAppsDialog(t *testing.T) {
 	m.online = map[string]mesh.NodeInfo{mem.Key: {Name: "tinybox", Key: mem.Key, Platform: "linux/amd64",
 		Shell: "herdr", BytesIn: 5000, Apps: two}}
 	v := plain(m)
-	for _, want := range []string{"[1] nodes", "[2] access", "NAME", "STATUS", "OS", "● online", "linux/amd64",
+	for _, want := range []string{"[1] nodes", "[2] devices", "NAME", "STATUS", "OS", "● online", "linux/amd64",
 		"ssh -J tunn.sh tinybox", "ovis 0.5.4, ovis", "enter to open", "r toggles", "enter apps"} {
 		if !strings.Contains(v, want) {
 			t.Errorf("nodes: missing %q:\n%s", want, v)
@@ -468,7 +468,7 @@ func TestAppsDialog(t *testing.T) {
 }
 
 // p shows a pairing link; a browser claiming it is approved with y and
-// listed in the access tab as a device.
+// listed in the devices tab as a browser.
 func TestPairBrowser(t *testing.T) {
 	m, ms := newTestModel(t, 100, 40)
 	reg := pair.New()
@@ -512,7 +512,7 @@ func TestPairBrowser(t *testing.T) {
 		t.Fatalf("device = %+v", mem)
 	}
 	if v := plain(m); m.mode != modeNormal || !strings.Contains(v, "chrome-macos") || !strings.Contains(v, "browser") {
-		t.Fatalf("access tab:\n%s", v)
+		t.Fatalf("devices tab:\n%s", v)
 	}
 
 	// esc cancels a link; a waiting browser is told.
