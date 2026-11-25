@@ -7,6 +7,18 @@
     <meta name="theme-color" content="#161616" />
     <link rel="manifest" href="/manifest.webmanifest" />
     <link rel="icon" href="/icon.svg" type="image/svg+xml" />
+    <script>
+      // Apply the saved light/dark choice before first paint (see src/theme.ts).
+      (function () {
+        var t;
+        try {
+          t = localStorage.getItem("tunn.theme");
+        } catch (e) {}
+        if (t !== "light" && t !== "dark")
+          t = matchMedia("(prefers-color-scheme: light)").matches ? "light" : "dark";
+        document.documentElement.dataset.theme = t;
+      })();
+    </script>
     <title>tunn.sh</title>
   </head>
   <body>

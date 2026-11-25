@@ -5,9 +5,71 @@
   --text: #e4e4e4;
   --muted: #8a8a8a;
   --accent: #7dd3a8;
+  --accent-contrast: #0b0b0b;
   --bad: #f07178;
+  --warn: #e8d48a;
+  --sel: #232323;
+  --notice-bg: #2a2410;
+  --notice-fg: #e8d48a;
+  --scrim: rgba(10, 10, 10, 0.72);
+  --backdrop: rgba(22, 22, 22, 0.6);
   --mono: "SF Mono", Menlo, Consolas, "DejaVu Sans Mono", monospace;
   color-scheme: dark;
+
+  /* the terminal (wterm) reads its theme from these on the terminal element */
+  --term-fg: var(--text);
+  --term-bg: var(--bg);
+  --term-cursor: var(--accent);
+  --term-color-0: #2e2e2e;
+  --term-color-1: #f07178;
+  --term-color-2: #7dd3a8;
+  --term-color-3: #e8d48a;
+  --term-color-4: #82aaff;
+  --term-color-5: #c792ea;
+  --term-color-6: #7fdbca;
+  --term-color-7: #d0d0d0;
+  --term-color-8: #6a6a6a;
+  --term-color-9: #ff8b92;
+  --term-color-10: #9ee7c2;
+  --term-color-11: #f2e2a0;
+  --term-color-12: #a3c0ff;
+  --term-color-13: #d9b0f0;
+  --term-color-14: #a0e8db;
+  --term-color-15: #f5f5f5;
+}
+:root[data-theme="light"] {
+  --bg: #f6f6f4;
+  --panel: #ffffff;
+  --line: #dadad6;
+  --text: #1f1f1f;
+  --muted: #6b6b6b;
+  --accent: #177a52;
+  --accent-contrast: #ffffff;
+  --bad: #c0392b;
+  --warn: #8a6d1a;
+  --sel: #e7e7e3;
+  --notice-bg: #fbf3d6;
+  --notice-fg: #6b5410;
+  --scrim: rgba(246, 246, 244, 0.8);
+  --backdrop: rgba(255, 255, 255, 0.65);
+  color-scheme: light;
+
+  --term-color-0: #383a42;
+  --term-color-1: #e45649;
+  --term-color-2: #50a14f;
+  --term-color-3: #c18401;
+  --term-color-4: #4078f2;
+  --term-color-5: #a626a4;
+  --term-color-6: #0184bc;
+  --term-color-7: #a0a1a7;
+  --term-color-8: #696c77;
+  --term-color-9: #e45649;
+  --term-color-10: #50a14f;
+  --term-color-11: #c18401;
+  --term-color-12: #4078f2;
+  --term-color-13: #a626a4;
+  --term-color-14: #0184bc;
+  --term-color-15: #1f1f1f;
 }
 * {
   box-sizing: border-box;
@@ -67,7 +129,7 @@ button:hover {
 }
 button.primary {
   background: var(--accent);
-  color: #0b0b0b;
+  color: var(--accent-contrast);
   border-color: var(--accent);
   font-weight: 600;
 }
@@ -93,7 +155,7 @@ button.primary {
 }
 
 .warn {
-  color: #e8d48a;
+  color: var(--warn);
 }
 .bad {
   color: var(--bad);
@@ -103,8 +165,8 @@ button.primary {
 }
 .notice {
   padding: 8px 16px;
-  background: #2a2410;
-  color: #e8d48a;
+  background: var(--notice-bg);
+  color: var(--notice-fg);
   font-size: 13px;
 }
 
@@ -122,6 +184,14 @@ button.primary {
   gap: 10px;
   padding: 10px 16px;
   white-space: nowrap;
+}
+.themebtn {
+  font-size: 12px;
+  color: var(--muted);
+  padding: 2px 8px;
+}
+.themebtn:hover {
+  color: var(--text);
 }
 .home .nodes {
   list-style: none;
@@ -141,7 +211,7 @@ button.primary {
   outline: none;
 }
 .home .nodes a.sel {
-  background: #232323;
+  background: var(--sel);
 }
 .home .nodes a .dot {
   color: var(--accent);
@@ -200,7 +270,7 @@ button.primary {
   height: 28px;
   border-radius: 6px;
   color: var(--muted);
-  background: rgba(22, 22, 22, 0.6);
+  background: var(--backdrop);
   text-decoration: none;
   font-size: 16px;
   opacity: 0.45;
@@ -235,14 +305,13 @@ button.primary {
 .term.wterm {
   border-radius: 0;
   box-shadow: none;
-  --term-bg: var(--bg);
 }
 .overlay {
   position: absolute;
   inset: 0;
   display: grid;
   place-items: center;
-  background: rgba(10, 10, 10, 0.72);
+  background: var(--scrim);
   padding: 16px;
 }
 .overlay .box {
