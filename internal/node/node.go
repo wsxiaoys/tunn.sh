@@ -47,11 +47,6 @@ func Run(ctx context.Context, cfg Config) error {
 		return fmt.Errorf("host key: %w", err)
 	}
 	srv := newInnerServer(hostKey, cfg.Shell)
-	srv.apps = newProber()
-	pctx, cancel := context.WithTimeout(ctx, 2*time.Second)
-	srv.apps.Probe(pctx) // first result goes into hello
-	cancel()
-	go srv.apps.loop(ctx)
 
 	connected := false
 	backoff := time.Second
@@ -186,10 +181,6 @@ func handshake(sess *yamux.Session, cfg Config, srv *innerServer, connected *boo
 	}
 	ctrl := proto.NewConn(st)
 	hostname, _ := os.Hostname()
-	// App changes from now on go to this connection as `caps`.
-	srv.apps.notify(func(apps []proto.App) {
-		_ = ctrl.Send(proto.Msg{Type: proto.TypeCaps, Apps: apps})
-	})
 	if err := ctrl.Send(proto.Msg{
 		Type:     proto.TypeHello,
 		Version:  proto.Version,
@@ -198,7 +189,6 @@ func handshake(sess *yamux.Session, cfg Config, srv *innerServer, connected *boo
 		Shell:    cfg.Shell,
 		Hostname: hostname,
 		Streams:  []string{proto.StreamSSH, proto.StreamWeb},
-		Apps:     srv.apps.Apps(),
 	}); err != nil {
 		return err
 	}
@@ -227,9 +217,6 @@ func handshake(sess *yamux.Session, cfg Config, srv *innerServer, connected *boo
 	detail := strings.Join(labels(), ", ")
 	if cfg.Shell != "" {
 		detail += "  shell: " + cfg.Shell
-	}
-	for _, a := range srv.apps.Apps() {
-		detail += fmt.Sprintf("  %s on :%d", a.ID, a.Port)
 	}
 	fmt.Fprintf(cfg.Log, "✔ %s %s as %s  %s  %s\n", verb, w.Room, w.Name, reach, detail)
 

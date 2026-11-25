@@ -1,6 +1,6 @@
 # PLAN — tunn.sh (M4)
 
-Status: **M4.1 + M4.2 shipped** (app access moved to the backlog) · builds on [`archive/PLAN-M3.md`](archive/PLAN-M3.md) ·
+Status: **M4.1 + M4.2 shipped** (local app detection removed) · builds on [`archive/PLAN-M3.md`](archive/PLAN-M3.md) ·
 Last updated: 2026-11-25
 
 No backward compatibility (as in M2 / M3): protocol, room files and CLI are a
@@ -8,8 +8,8 @@ developing interface.
 
 **M4 in one line:** a browser joins the room once (link from the TUI,
 approved in the TUI), then `https://app.tunn.sh` shows the room live, like the
-TUI, and opens an end-to-end encrypted shell on any node in one click. A
-node's web apps (Ovis) stay on `ssh -L` (§7).
+TUI, and opens an end-to-end encrypted shell on any node in one click. Local
+app detection was removed; a node forwards `ssh -L` to any loopback port (§7).
 
 ```
 ┌ app.tunn.sh ───────────────────────────────────────────────────────────┐
@@ -18,7 +18,6 @@ node's web apps (Ovis) stay on `ssh -L` (§7).
 │ NODES             │ tinybox  ● online  linux/amd64                     │
 │ ▸ tinybox   ●     │                                                    │
 │   mac       ○     │ [ Open shell ]                                     │
-│                   │ ovis 0.5.4  ssh -N -L 7317:… -J tunn.sh tinybox [copy]│
 │                   │ ssh    ssh -J tunn.sh tinybox            [copy]    │
 └────────────────────────────────────────────────────────────────────────┘
 ```
@@ -33,21 +32,21 @@ native apps and P2P stay out of scope ([`BACKLOG.md`](BACKLOG.md)).
 
 ## 1. Why
 
-M3 made a remote Ovis usable from a desktop browser, but only after running
-`ssh -N -L …` by hand per app, with the local-port clash, an unauthenticated
-loopback listener on the laptop (any local process or web page can hit the
-forwarded Ovis), and a shared `localhost` cookie jar. The browser is where the
-apps live; it should be a first-class member of the room instead of a client
-of a hand-made forward.
+M3 exposed a node's local services over `ssh -N -L …`, but only by hand,
+with the local-port clash, an unauthenticated loopback listener on the laptop
+(any local process or web page can hit the forwarded service), and a shared
+`localhost` cookie jar. The browser is where the useful surfaces live; it
+should be a first-class member of the room instead of a client of a hand-made
+forward.
 
 What M4 keeps:
 
 - **tunn.sh is transport + identity** (M3-D1). It does not implement terminal
   or agent semantics.
 - **Blind relay for terminals.** tunn.sh sees room metadata (names,
-  presence, apps), never terminal bytes.
-- **tunn.sh never sees app traffic.** Browser access to a node's web apps
-  was explored and moved to the backlog (§7, M4-D8); apps stay on `ssh -L`.
+  presence), never terminal bytes.
+- **tunn.sh never sees forwarded traffic.** Any service reached with `ssh -L`
+  stays end-to-end encrypted; tunn.sh relays ciphertext.
 - **The TUI is the control plane.** Pairing and revocation happen there.
 
 ---
@@ -68,7 +67,7 @@ browser ──wss──> relay.tunn.sh ──yamux stream──> node
        data:    Noise IK ciphertext  ─────────────> Noise responder → PTY
 ```
 
-Why the relay lives in the server binary: room state (presence, apps,
+Why the relay lives in the server binary: room state (presence,
 reachability) only exists in `mesh.Mesh` memory, and the relay must open yamux
 streams to nodes. A separate process would need a new internal feed for both.
 The HTTP code still goes in its own package (`internal/web`) that depends only
@@ -152,8 +151,7 @@ After sign-in the control WebSocket carries room state, filtered exactly like
 
 ```json
 {"type":"room","gen":42,"room":"hazy-gecko-59","me":{"name":"chrome-macos"},
- "nodes":[{"name":"tinybox","online":true,"platform":"linux/amd64",
-           "apps":[{"id":"ovis","port":7317,"version":"0.5.4"}]},
+ "nodes":[{"name":"tinybox","online":true,"platform":"linux/amd64"},
           {"name":"mac","online":false}]}
 ```
 
@@ -161,8 +159,8 @@ After sign-in the control WebSocket carries room state, filtered exactly like
   `Mesh.Watch() <-chan struct{}` (closed-and-replaced on each bump) instead of
   polling, and use it from the TUI too.
 - Full snapshots, no diffs: a room is small.
-- Never includes app content, keys of other members, or anything the TUI
-  wouldn't show the caller.
+- Never includes keys of other members, or anything the TUI wouldn't show the
+  caller.
 
 UI (M4.3): **a plain machine entry point**, a browser SSH connector, not a
 workspace. Two pages:
@@ -241,19 +239,18 @@ the UI can say "update tunn on this node" instead of failing silently.
 
 ---
 
-## 7. Apps: not in M4
+## 7. Local apps: removed
 
-Opening a node's web app (Ovis, dev servers) from the browser was designed
-here as M4.3 (a `*.relay.tunn.sh` gateway) and then **moved to the backlog**
-(M4-D8). Every browser-only design puts an HTTP gateway in front of apps that
-trust loopback: tunn.sh would see app plaintext and carry a whole web-security
-surface (tickets, cookies, same-site CSRF between apps, revocation). The
-clean, end-to-end alternatives need a client we control (`tunn open`, a
-`.tunn` SOCKS profile, a native app). All options, the gateway's full design
-and its risk model are in [`BACKLOG.md`](BACKLOG.md) ("Apps in the browser").
+M3's local app discovery (an Ovis probe on the node, advertised over the
+control protocol and listed in `info` and the TUI) has been removed: the
+concept wasn't pulling its weight. What remains is plain `ssh -L`/`-W`: a node
+forwards to any loopback port (never off-loopback), so a dev server or a
+database on a node is reachable the same way. tunn.sh still never sees that
+traffic.
 
-In M4 the room view lists each node's apps with the `ssh -N -L … -J tunn.sh
-<node>` command and a copy button, as the TUI does.
+Opening a node's web UI from the browser itself (a `*.relay.tunn.sh` gateway)
+was designed as M4.3 and moved to the backlog (M4-D8); options and the
+gateway's risk model are in [`BACKLOG.md`](BACKLOG.md) ("Apps in the browser").
 
 ---
 
@@ -436,5 +433,5 @@ today (`make dist`, GHCR image) and deploys `web/` to Pages separately.
 | M4-D5 | Terminals use Noise IK over WebSocket, node host key pinned in the browser; rendered with wterm + libghostty. | Keeps the blind relay without an SSH stack in the browser (M1 web-terminal note); Ghostty's VT core beats a JS reimplementation. |
 | M4-D6 | Room state is pushed as full snapshots filtered like `info`, driven by `Mesh.Watch()`. | Same view as the TUI; metadata only. |
 | M4-D7 | Desktop-first, not desktop-only: phone browsers work best effort; mobile layout / key bar, herdr API channel and native apps stay in the backlog. | Nothing can (or should) stop a phone browser; dedicated mobile work comes after the desktop path works end to end. |
-| M4-D8 | No browser access to node web apps in M4 (the `*.relay.tunn.sh` gateway, former M4.3, is in the backlog); apps stay on `ssh -L`. | A gateway makes tunn.sh see app plaintext and own a web-security surface (tickets, cookies, same-site CSRF between apps); end-to-end options need a client we control. |
+| M4-D8 | No browser access to node web apps in M4 (the `*.relay.tunn.sh` gateway, former M4.3, is in the backlog). Nodes no longer detect apps; `ssh -L` forwards to any loopback port. | A gateway makes tunn.sh see app plaintext and own a web-security surface (tickets, cookies, same-site CSRF between apps); end-to-end options need a client we control. |
 | M4-D9 | The web UI is a machine entry point: one node per page (`/n/<node>`), browser tabs for several; no in-app tabs, no session persistence in tunn.sh; session managers (herdr / tmux) provide persistence. | Keeps tunn.sh out of terminal semantics (M3-D1); the browser already is a tab manager. |

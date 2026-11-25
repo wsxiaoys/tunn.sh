@@ -27,8 +27,7 @@ import (
 // authenticate (admins, plus the other nodes if this one is reachable).
 type innerServer struct {
 	hostKey ssh.Signer
-	shell   string  // --shell: command for plain interactive logins
-	apps    *prober // local apps; their loopback ports may be forwarded
+	shell   string // --shell: command for plain interactive logins
 
 	noise noise.DHKey // host key in X25519 form: Noise responder static (web terminals)
 
@@ -154,9 +153,8 @@ type directTCPIP struct {
 	OrigPort uint32
 }
 
-// forward serves `ssh -L`: only to loopback, and only to the port of a local
-// app the probe found (PLAN-M3 §5). The node dials the port itself, so the
-// app sees a local connection.
+// forward serves `ssh -L`: only to loopback on the node. The node dials the
+// port itself, so the target sees a local connection.
 func (s *innerServer) forward(nc ssh.NewChannel) {
 	var d directTCPIP
 	if err := ssh.Unmarshal(nc.ExtraData(), &d); err != nil {
@@ -168,16 +166,6 @@ func (s *innerServer) forward(nc ssh.NewChannel) {
 		return
 	}
 	port := int(d.Port)
-	if s.apps == nil || !s.apps.allows(port) {
-		if s.apps != nil {
-			s.apps.reprobe() // Ovis may have moved
-		}
-		if s.apps == nil || !s.apps.allows(port) {
-			_ = nc.Reject(ssh.Prohibited, "tunn: port "+strconv.Itoa(port)+
-				" is not a local app on this node"+s.allowedHint())
-			return
-		}
-	}
 	c, err := net.DialTimeout("tcp", net.JoinHostPort("127.0.0.1", strconv.Itoa(port)), 5*time.Second)
 	if err != nil {
 		_ = nc.Reject(ssh.ConnectionFailed, "tunn: "+err.Error())
@@ -202,20 +190,6 @@ func (s *innerServer) forward(nc ssh.NewChannel) {
 	<-done
 	_ = ch.Close()
 	_ = c.Close()
-}
-
-func (s *innerServer) allowedHint() string {
-	if s.apps == nil {
-		return ""
-	}
-	var ports []string
-	for _, a := range s.apps.Apps() {
-		ports = append(ports, fmt.Sprintf("%s:%d", a.ID, a.Port))
-	}
-	if len(ports) == 0 {
-		return " (none found)"
-	}
-	return " (allowed: " + strings.Join(ports, ", ") + ")"
 }
 
 func isLoopback(host string) bool {

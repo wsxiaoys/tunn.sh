@@ -111,14 +111,6 @@ type Node struct {
 	Shell    string   `json:"shell,omitempty"`    // --shell command ("" = login shell)
 	HostKey  string   `json:"host_key,omitempty"` // Noise responder static (ssh-ed25519), pinned by the page
 	Streams  []string `json:"streams,omitempty"`  // "web" = web terminals supported
-	Apps     []App    `json:"apps,omitempty"`
-}
-
-// App is a local web app on a node.
-type App struct {
-	ID      string `json:"id"`
-	Port    int    `json:"port"`
-	Version string `json:"version,omitempty"`
 }
 
 // ── web terminal frames (inside Noise) ──────────────────────────────────────
