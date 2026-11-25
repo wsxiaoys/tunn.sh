@@ -107,8 +107,7 @@ func connectNode(t *testing.T, m *mesh.Mesh, key string, streams []string) *node
 	st, _ := sess.OpenStream()
 	ctrl := proto.NewConn(st)
 	hkPub, _ := gossh.NewPublicKey(hk.Public())
-	ctrl.Send(proto.Msg{Type: proto.TypeHello, Platform: "linux/amd64", HostKey: store.KeyString(hkPub), Streams: streams,
-		Apps: []proto.App{{ID: "ovis", Port: 7317, Version: "0.5.4"}}})
+	ctrl.Send(proto.Msg{Type: proto.TypeHello, Platform: "linux/amd64", HostKey: store.KeyString(hkPub), Streams: streams})
 	w, err := ctrl.Recv()
 	if err != nil || w.Type != proto.TypeWelcome {
 		t.Fatalf("welcome: %+v %v", w, err)
@@ -209,7 +208,7 @@ func TestPairRoomRevoke(t *testing.T) {
 		t.Fatalf("first snapshot: %+v %v", snap, err)
 	}
 
-	// A node comes online: pushed with its apps.
+	// A node comes online: pushed with its metadata.
 	nk := sshKey(t)
 	f.m.AddMember(f.room, nk, "tinybox", store.Access{Node: true})
 	for {
@@ -228,7 +227,7 @@ func TestPairRoomRevoke(t *testing.T) {
 			t.Fatal(err)
 		}
 		if n := snap.Nodes[0]; n.Online {
-			if n.Name != "tinybox" || n.HostKey == "" || len(n.Apps) != 1 || n.Apps[0].Port != 7317 {
+			if n.Name != "tinybox" || n.HostKey == "" {
 				t.Fatalf("node: %+v", n)
 			}
 			break

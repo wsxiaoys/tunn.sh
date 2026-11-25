@@ -29,7 +29,6 @@ import (
 
 	"tunn.sh/internal/mesh"
 	"tunn.sh/internal/pair"
-	"tunn.sh/internal/proto"
 	"tunn.sh/internal/store"
 )
 
@@ -54,7 +53,6 @@ const (
 	modeConfirmRevoke
 	modeConfirmClose
 	modeClosed
-	modeApps // dialog: the selected node's local apps
 	modePair // dialog: pair a browser (link, QR, approve)
 )
 
@@ -66,7 +64,7 @@ const (
 )
 
 type keyMap struct {
-	Tab, One, Two, Up, Down, Copy, Open, Add, Pair, Edit, Reach, Revoke, Close, Help, Back, Quit key.Binding
+	Tab, One, Two, Up, Down, Copy, Add, Pair, Edit, Reach, Revoke, Close, Help, Back, Quit key.Binding
 }
 
 func defaultKeys() keyMap {
@@ -77,7 +75,6 @@ func defaultKeys() keyMap {
 		Up:     key.NewBinding(key.WithKeys("up", "k"), key.WithHelp("↑/k", "up")),
 		Down:   key.NewBinding(key.WithKeys("down", "j"), key.WithHelp("↓/j", "down")),
 		Copy:   key.NewBinding(key.WithKeys("c"), key.WithHelp("c", "copy")),
-		Open:   key.NewBinding(key.WithKeys("enter"), key.WithHelp("enter", "apps")),
 		Add:    key.NewBinding(key.WithKeys("a", "+"), key.WithHelp("a", "add")),
 		Pair:   key.NewBinding(key.WithKeys("p"), key.WithHelp("p", "pair browser")),
 		Edit:   key.NewBinding(key.WithKeys("e"), key.WithHelp("e", "edit")),
@@ -123,10 +120,6 @@ type Model struct {
 	reach     bool               // reachable checkbox
 	suggested string             // derived name pre-filled from the key comment
 	formErr   string
-
-	// Apps dialog: the node (by key, so renames don't matter) and the cursor.
-	appsKey    string
-	appsCursor int
 
 	flash   string
 	flashAt time.Time
@@ -245,49 +238,6 @@ func (m Model) devices() []store.Member {
 	return append(out, m.room.Devices()...)
 }
 
-// appRow is one local app on an online node (the Apps tab).
-type appRow struct {
-	node store.Member
-	info mesh.NodeInfo
-	app  proto.App
-}
-
-// dialogApps is the apps of the node the dialog was opened on (live: the
-// list follows caps; empty when the node went offline).
-func (m Model) dialogApps() (store.Member, []appRow) {
-	mem, ok := m.room.MemberByKey(m.appsKey)
-	if !ok {
-		return mem, nil
-	}
-	n, on := m.onlineNode(mem)
-	if !on {
-		return mem, nil
-	}
-	var out []appRow
-	for _, a := range n.Apps {
-		out = append(out, appRow{mem, n, a})
-	}
-	return mem, out
-}
-
-func (m Model) selectedDialogApp() (appRow, bool) {
-	_, rows := m.dialogApps()
-	if len(rows) == 0 {
-		return appRow{}, false
-	}
-	return rows[min(m.appsCursor, len(rows)-1)], true
-}
-
-// selectedHasApps reports whether the selected node has local apps.
-func (m Model) selectedHasApps() bool {
-	mem, ok := m.selected()
-	if !ok || m.tab != tabNodes {
-		return false
-	}
-	n, on := m.onlineNode(mem)
-	return on && len(n.Apps) > 0
-}
-
 // rowCount is the length of the current tab's list.
 func (m Model) rowCount() int { return len(m.rows()) }
 
@@ -395,8 +345,6 @@ func (m Model) handleKey(msg tea.KeyPressMsg) (tea.Model, tea.Cmd) {
 		return m.formKey(msg)
 	case modeConfirmRevoke, modeConfirmClose:
 		return m.confirmKey(msg)
-	case modeApps:
-		return m.appsDialogKey(msg)
 	case modePair:
 		return m.pairKey(msg)
 	case modeHelp:
@@ -433,11 +381,6 @@ func (m Model) handleKey(msg tea.KeyPressMsg) (tea.Model, tea.Cmd) {
 		}
 	case key.Matches(msg, k.Copy):
 		return m.copyCmd()
-	case key.Matches(msg, k.Open):
-		if m.selectedHasApps() {
-			mem, _ := m.selected()
-			m.mode, m.appsKey, m.appsCursor = modeApps, mem.Key, 0
-		}
 	case key.Matches(msg, k.Add):
 		return m.openAdd()
 	case key.Matches(msg, k.Pair):
@@ -484,33 +427,6 @@ func (m Model) copyCmd() (tea.Model, tea.Cmd) {
 	}
 	m.setFlash("copied: " + cmd)
 	return m, tea.SetClipboard(cmd)
-}
-
-// appsDialogKey handles the apps dialog: move, copy the forward, close.
-func (m Model) appsDialogKey(msg tea.KeyPressMsg) (tea.Model, tea.Cmd) {
-	k := m.keys
-	_, rows := m.dialogApps()
-	switch {
-	case key.Matches(msg, k.Quit) && msg.String() == "ctrl+c":
-		return m, tea.Quit
-	case key.Matches(msg, k.Back), key.Matches(msg, k.Quit):
-		m.mode = modeNormal
-	case key.Matches(msg, k.Up):
-		if m.appsCursor > 0 {
-			m.appsCursor--
-		}
-	case key.Matches(msg, k.Down):
-		if m.appsCursor < len(rows)-1 {
-			m.appsCursor++
-		}
-	case key.Matches(msg, k.Open), key.Matches(msg, k.Copy):
-		if r, ok := m.selectedDialogApp(); ok {
-			cmd := mesh.ForwardCmd(m.jump, r.node.Name, r.app)
-			m.setFlash("copied: " + cmd + "  → open " + mesh.AppURL(r.app))
-			return m, tea.SetClipboard(cmd)
-		}
-	}
-	return m, nil
 }
 
 // toggleReach flips whether other nodes may reach mem; the new keys are

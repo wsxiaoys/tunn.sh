@@ -265,7 +265,7 @@ func (s *Server) writeHelp(w io.Writer) {
 		{c + " info", "the nodes you can reach: OS and commands to use"},
 		{"ssh -J " + j + " <name>", "login shell on a node (or its --shell command) (E2EE)"},
 		{"ssh -J " + j + " <name> '<cmd>'", "run a command; scp/sftp/rsync work too"},
-		{"ssh -N -L <port>:127.0.0.1:<port> -J " + j + " <name>", "open a node's Ovis locally (TUI: enter on the node)"},
+		{"ssh -N -L <port>:127.0.0.1:<port> -J " + j + " <name>", "forward a node's loopback port to your machine"},
 	} {
 		fmt.Fprintf(tw, "  %s\t%s\n", l[0], l[1])
 	}

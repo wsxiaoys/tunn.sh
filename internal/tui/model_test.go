@@ -17,7 +17,6 @@ import (
 
 	"tunn.sh/internal/mesh"
 	"tunn.sh/internal/pair"
-	"tunn.sh/internal/proto"
 	"tunn.sh/internal/store"
 )
 
@@ -405,79 +404,6 @@ func TestPreview(t *testing.T) {
 	big := send(m, tea.WindowSizeMsg{Width: 100, Height: 40})
 	big = big.WithPairing(pair.New(), func(s string) string { return "https://app.tunn.sh/pair#t=" + s })
 	fmt.Println(send(big, keyPress("2"), keyPress("p")).render())
-}
-
-// The Nodes tab shows OS only; enter opens a dialog listing the node's apps
-// with the `ssh -L` command for the selected one, which enter copies.
-func TestAppsDialog(t *testing.T) {
-	m, ms := newTestModel(t, 100, 30)
-	mem, err := ms.AddMember(m.roomID, newKey(t, "meng@tinybox"), "tinybox", nodeOnly)
-	if err != nil {
-		t.Fatal(err)
-	}
-	m.refresh()
-	two := []proto.App{{ID: "ovis", Port: 7317, Version: "0.5.4"}, {ID: "ovis", Port: 7400}}
-	m.online = map[string]mesh.NodeInfo{mem.Key: {Name: "tinybox", Key: mem.Key, Platform: "linux/amd64",
-		Shell: "herdr", BytesIn: 5000, Apps: two}}
-	v := plain(m)
-	for _, want := range []string{"[1] nodes", "[2] devices", "NAME", "STATUS", "OS", "● online", "linux/amd64",
-		"ssh -J tunn.sh tinybox", "ovis 0.5.4, ovis", "enter to open", "r toggles", "enter apps"} {
-		if !strings.Contains(v, want) {
-			t.Errorf("nodes: missing %q:\n%s", want, v)
-		}
-	}
-	for _, gone := range []string{"APPS", "CONNECT", "E2EE", "relayed", "ciphertext", "ssh -N -L", "[3]"} {
-		if strings.Contains(v, gone) {
-			t.Errorf("nodes: %q should be gone:\n%s", gone, v)
-		}
-	}
-
-	m = send(m, keyPress("enter"))
-	if m.mode != modeApps {
-		t.Fatalf("enter: mode %d", m.mode)
-	}
-	v = plain(m)
-	for _, want := range []string{"Apps on tinybox · linux/amd64", "▸ ovis", "0.5.4", ":7317", ":7400",
-		"ovis 0.5.4 on tinybox", "ssh -N -L 7317:127.0.0.1:7317 -J tunn.sh tinybox",
-		"http://localhost:7317", "-L 17317:127.0.0.1:7317", "copy ssh -L", "esc back"} {
-		if !strings.Contains(v, want) {
-			t.Errorf("dialog: missing %q:\n%s", want, v)
-		}
-	}
-	m = send(m, keyPress("j"))
-	if v := plain(m); !strings.Contains(v, "ssh -N -L 7400:127.0.0.1:7400 -J tunn.sh tinybox") {
-		t.Errorf("dialog after j:\n%s", v)
-	}
-	mm, cmd := m.Update(keyPress("enter"))
-	m = mm.(Model)
-	if cmd == nil || m.mode != modeApps || !strings.Contains(m.flash, "copied: ssh -N -L 7400:127.0.0.1:7400") {
-		t.Errorf("enter in dialog: mode %d flash %q", m.mode, m.flash)
-	}
-	if v := plain(m); !strings.Contains(v, "copied: ssh -N -L 7400") {
-		t.Errorf("flash not shown in dialog:\n%s", v)
-	}
-
-	// The node goes offline while the dialog is open.
-	m.online = map[string]mesh.NodeInfo{}
-	if v := plain(m); !strings.Contains(v, "No apps on tinybox right now.") {
-		t.Errorf("offline dialog:\n%s", v)
-	}
-	if m = send(m, keyPress("esc")); m.mode != modeNormal {
-		t.Fatalf("esc: mode %d", m.mode)
-	}
-
-	// No apps: enter does nothing, c copies the login.
-	m.online = map[string]mesh.NodeInfo{mem.Key: {Name: "tinybox", Key: mem.Key, Platform: "linux/amd64"}}
-	m.flash = ""
-	if v := plain(m); strings.Contains(v, "enter apps") || strings.Contains(v, "enter to open") {
-		t.Errorf("no apps:\n%s", v)
-	}
-	if m = send(m, keyPress("enter")); m.mode != modeNormal {
-		t.Errorf("enter without apps opened mode %d", m.mode)
-	}
-	if m = send(m, keyPress("c")); !strings.Contains(m.flash, "copied: ssh -J tunn.sh tinybox") {
-		t.Errorf("c: %q", m.flash)
-	}
 }
 
 // p shows a pairing link; a browser claiming it is approved with y and

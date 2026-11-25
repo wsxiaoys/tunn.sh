@@ -26,8 +26,7 @@ func (s *Server) cmdInfo(sess ssh.Session) int {
 }
 
 // writeInfo prints what you need to act (PLAN-M3 §6): one line per node
-// you can reach — its name with the apps found on it, OS/arch, and the login
-// command. Forward commands live in the TUI (enter on a node) and `help`.
+// you can reach — its name, OS/arch, and the login command.
 func (s *Server) writeInfo(w io.Writer, room store.Room, me store.Member, online []mesh.NodeInfo) {
 	on := map[string]mesh.NodeInfo{}
 	for _, n := range online {
@@ -57,17 +56,6 @@ func (s *Server) writeInfo(w io.Writer, room store.Room, me store.Member, online
 			continue
 		}
 		name := m.Name
-		if len(node.Apps) > 0 {
-			var apps []string
-			for _, a := range node.Apps {
-				if a.Version != "" {
-					apps = append(apps, a.ID+"/"+a.Version)
-				} else {
-					apps = append(apps, a.ID)
-				}
-			}
-			name += " (" + strings.Join(apps, ", ") + ")"
-		}
 		fmt.Fprintf(tw, "%s\t%s\t%s\n", name, orDash(node.Platform), mesh.JumpCmd(jump, m.Name))
 	}
 	tw.Flush()

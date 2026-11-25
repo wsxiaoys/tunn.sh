@@ -9,7 +9,6 @@ import (
 	tea "charm.land/bubbletea/v2"
 	"charm.land/lipgloss/v2"
 
-	"tunn.sh/internal/mesh"
 	"tunn.sh/internal/store"
 )
 
@@ -62,8 +61,6 @@ func (m Model) mainView() string {
 		body = m.helpView(W)
 	case m.mode == modeForm:
 		body = m.formView(W)
-	case m.mode == modeApps:
-		body = m.appsDialogView(W)
 	case m.mode == modePair:
 		body = m.pairView(W)
 	case m.mode == modeConfirmRevoke || m.mode == modeConfirmClose:
@@ -279,13 +276,6 @@ func (m Model) nodeDetail(mem store.Member, W int) string {
 	} else {
 		lines = append(lines, row("start", cmd.Render(m.connectCmd())+t.Muted.Render("  (on "+mem.Name+")")))
 	}
-	if on && len(n.Apps) > 0 {
-		var apps []string
-		for _, a := range n.Apps {
-			apps = append(apps, strings.TrimSpace(a.ID+" "+a.Version))
-		}
-		lines = append(lines, row("apps", t.Text.Render(strings.Join(apps, ", "))+t.Muted.Render("  enter to open")))
-	}
 	reach := "your keys only"
 	if mem.Reachable {
 		reach = "your keys and other nodes"
@@ -296,65 +286,6 @@ func (m Model) nodeDetail(mem store.Member, W int) string {
 	}
 	lines = append(lines, row("key", t.Text.Render(truncate(mem.Fingerprint(), W-10))))
 	return strings.Join(lines, "\n")
-}
-
-// appsDialogView lists the selected node's local apps (top, scrollable)
-// and how to open the selected one (bottom).
-func (m Model) appsDialogView(W int) string {
-	t := m.theme
-	mem, rows := m.dialogApps()
-	title := "Apps on " + mem.Name
-	if n, on := m.onlineNode(mem); on && n.Platform != "" {
-		title += t.Muted.Render(" · " + n.Platform)
-	}
-	out := []string{t.Bold.Render(title), ""}
-	if len(rows) == 0 {
-		return strings.Join(append(out, t.Muted.Render("No apps on "+mem.Name+" right now.")), "\n")
-	}
-	listH := max(bodyH-10, 2)
-	cur := min(m.appsCursor, len(rows)-1)
-	start := 0
-	if cur >= listH {
-		start = cur - listH + 1
-	}
-	for i := start; i < len(rows) && i < start+listH; i++ {
-		a := rows[i].app
-		line := padRight(a.ID, 12) + padRight(orDash(a.Version), 12) + fmt.Sprintf(":%d", a.Port)
-		if i == cur {
-			out = append(out, t.Accent.Render("▸ ")+t.Text.Bold(true).Render(line))
-		} else {
-			out = append(out, "  "+t.Text.Render(line))
-		}
-	}
-	if more := len(rows) - (start + listH); more > 0 {
-		out = append(out, t.Muted.Render(fmt.Sprintf("  … %d more", more)))
-	}
-	out = append(out, t.Border.Render(strings.Repeat("─", W)), m.appDetail(rows[cur]))
-	return strings.Join(out, "\n")
-}
-
-func (m Model) appDetail(r appRow) string {
-	t := m.theme
-	cmd := t.Accent.UnsetBold()
-	row := func(label, val string) string { return t.Muted.Render(padRight(label, 10)) + val }
-	alt := r.app.Port + 10000
-	if alt > 65535 {
-		alt = r.app.Port - 1
-	}
-	return strings.Join([]string{
-		t.Bold.Render(strings.TrimSpace(r.app.ID+" "+r.app.Version)) + t.Muted.Render(" on "+r.node.Name),
-		"",
-		row("forward", cmd.Render(mesh.ForwardCmd(m.jump, r.node.Name, r.app))),
-		row("open", t.Text.Render(mesh.AppURL(r.app))),
-		row("note", t.Muted.Render(fmt.Sprintf("if %d is taken locally, use -L %d:127.0.0.1:%d", r.app.Port, alt, r.app.Port))),
-	}, "\n")
-}
-
-func orDash(s string) string {
-	if s == "" {
-		return "-"
-	}
-	return s
 }
 
 // devicesView lists what may use the room — ssh keys and paired browsers —
@@ -533,7 +464,6 @@ func (m Model) helpView(W int) string {
 		row("run a command", cmd("ssh -J "+j+" <name> '<cmd>'")),
 		row("copy files", cmd("scp -J "+j+" file <name>:~/")),
 		row("ssh_config clash", cmd("ssh -J "+j+" node+<name>")),
-		row("open an app", t.Key.Render("enter")+t.Muted.Render("  a node's apps and their ssh -L command")),
 		row("connect a node", cmd(m.connectCmd())),
 		row("toggle reachable", t.Key.Render("r")+t.Muted.Render("  let other nodes in (your keys always)")),
 		row("room info", cmd(m.sshCmd+" info")),
@@ -565,9 +495,6 @@ func (m Model) footer(W int) string {
 		hints = append(hints, key.NewBinding(key.WithKeys("enter"), key.WithHelp("enter", "save")), k.Back)
 	case modeClosed, modeConfirmClose, modeConfirmRevoke:
 		hints = nil
-	case modeApps:
-		copyFwd := key.NewBinding(key.WithKeys("enter"), key.WithHelp("enter", "copy ssh -L"))
-		hints = []key.Binding{k.Up, k.Down, copyFwd, k.Back}
 	case modePair:
 		hints = []key.Binding{key.NewBinding(key.WithKeys("c"), key.WithHelp("c", "copy link")), k.Back}
 		if m.link != nil {
@@ -584,9 +511,6 @@ func (m Model) footer(W int) string {
 		}
 		if m.tab == tabNodes {
 			hints = []key.Binding{k.Copy, k.Add, k.Edit, k.Reach, k.Revoke, k.Help, k.Quit}
-			if m.selectedHasApps() {
-				hints = append([]key.Binding{k.Open}, hints...)
-			}
 		}
 		switch {
 		case len(m.rows()) == 0:
@@ -598,7 +522,7 @@ func (m Model) footer(W int) string {
 	right := h.ShortHelpView(hints)
 
 	rule := t.Border.Render(strings.Repeat("─", W))
-	if m.flash != "" && (m.mode == modeNormal || m.mode == modeApps || m.mode == modePair) {
+	if m.flash != "" && (m.mode == modeNormal || m.mode == modePair) {
 		st := t.Good
 		if strings.HasPrefix(m.flash, "error") {
 			st = t.Bad

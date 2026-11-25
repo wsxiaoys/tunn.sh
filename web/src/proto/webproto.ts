@@ -44,12 +44,6 @@ export type ErrorCode =
   | "bad"
   | "limited";
 
-export interface App {
-  id: string;
-  port: number;
-  version?: string;
-}
-
 export interface Node {
   name: string;
   online: boolean;
@@ -57,7 +51,6 @@ export interface Node {
   shell?: string;
   host_key?: string;
   streams?: string[];
-  apps?: App[];
 }
 
 /** One relay message; []byte fields are base64 strings in JSON. */
