@@ -1,107 +1,98 @@
-# PLAN — tunn.sh (M3, draft)
+# PLAN — tunn.sh (M3)
 
-Status: **draft** — direction agreed, details open · builds on
+Status: **planned** (docs only; no code yet) · builds on
 [`PLAN-M2.md`](PLAN-M2.md) · Last updated: 2026-11-25
 
 No backward compatibility (as in M2): protocol, room files and CLI are a
 developing interface.
 
-**M3 in one line:** nodes find local web apps (Ovis first) and let authorized
-callers reach them over the same end-to-end encrypted `ssh -J` path — from a
-desktop with `ssh -L`, and from a phone through a mobile app shell.
+**M3 in one line:** nodes detect a running Ovis, tunn.sh shows it in `info`
+and the TUI together with a ready-to-paste `ssh -L` command, and the node
+accepts that forward, so a remote Ovis opens in a local browser over the same
+end-to-end encrypted `ssh -J` path.
+
+```sh
+$ ssh tunn.sh info
+room hazy-gecko-59 · you are admin (admin)
+
+nodes:
+  tinybox  online  up 2h  admins only  linux/amd64, 64 cpu, 126G, gpu=6xRTX, ovis  ssh -J tunn.sh tinybox
+           ovis 0.5.4 on :7317  ssh -N -L 7317:127.0.0.1:7317 -J tunn.sh tinybox
+
+$ ssh -N -L 7317:127.0.0.1:7317 -J tunn.sh tinybox   # then open http://localhost:7317
+```
+
+Mobile access, the relay gateway and other apps are out of scope; they are in
+[`BACKLOG.md`](BACKLOG.md#local-apps-beyond-m3).
 
 ---
 
 ## 1. Why
 
-tunn.sh only provides **reachability and identity** (transport). It does not
-own terminals (herdr / tmux / zellij) or agent semantics (Ovis / T3 Code's
-per-agent adapters). Apps like Ovis are already a server + thin web client
-behind a loopback port; the missing piece for using them from anywhere — with
-no inbound port, no VPN, no account — is a forward to that loopback port.
-tunn.sh's dial-out mesh already has every part except the node accepting
-`direct-tcpip`.
-
-Compared with Tailscale / VPN: they give network-level reachability (every
-native app works, the OS keeps it alive in the background); tunn.sh gives
-per-service reachability with stock `ssh` and E2EE blind relay, but needs a
-client that speaks SSH (desktop `ssh`, or our app shell on mobile).
-
-### Positioning: a shared layer, not a competing relay
-
-We do not compete with Tailscale. In practice we compete with the apps' own
-relays (Ovis relay, T3 Connect). Those exist because a tailnet is too much
-setup for most users (VPN app + third-party account on the phone; iOS allows
-one VPN at a time; WireGuard / UDP is blocked on some networks), and they
-also carry product features: accounts, pairing, push, billing.
-
-For "use *one* app from my phone", the app's own relay wins: it owns the
-client, pairing and push. We should not fight that. Where we win is being
-**one layer for everything on your machines**: shell / exec / sftp, coding
-agents using `ssh -J` to reach compute, *and* every local web app, with no
-account and self-hostable. Per-app relays are silos and cover only their own
-UI.
-
-So the goal is to become **a connection option inside those apps**, not a
-replacement:
-
-- Ovis's mobile app already has an "SSH PC" mode (phone-side SSH client +
-  `direct-tcpip` + WebView). If it supports a jump host (ProxyJump), tunn.sh
-  is simply "one way to reach your PC over SSH" and we need no mobile app of
-  our own. Ask / contribute this before building M3.3.
-- T3 Code's desktop app already connects over SSH; same idea.
-- For Ovis / T3 this is additive: a relay-free, account-free path for users
-  who want to self-host.
+tunn.sh provides **reachability and identity** (transport). It does not own
+terminals (herdr / tmux / zellij) or agent semantics (Ovis). Ovis is already a
+server plus a thin web client behind a loopback port. To use it from another
+machine with no inbound port, no VPN and no account, the only missing piece is
+a forward to that loopback port. The dial-out mesh already has every other
+part; the node just has to accept `direct-tcpip` (`ssh -L`), and tunn.sh has
+to tell you that Ovis is there and how to reach it.
 
 ---
 
 ## 2. Scope
 
-| In M3 | Later / open |
+| In M3 | Not in M3 (→ [`BACKLOG.md`](BACKLOG.md#local-apps-beyond-m3)) |
 | --- | --- |
-| Ovis probe on nodes (`apps`, `caps`) | T3 Code probe (no test environment yet) |
-| Node accepts `direct-tcpip` to probed app ports on loopback | arbitrary ports (dev servers), LAN / SOCKS egress |
-| Desktop: `ssh -J … -L` shown in TUI / `info` | relay gateway (`<node>.relay.tunn.sh`) |
-| Mobile app shell (first platform TBD) | second platform |
+| Ovis probe on every node (`hello.apps`, `caps`) | T3 Code and other app detectors |
+| Apps in `ssh tunn.sh info` and the TUI, with the `ssh -L` command | `info --json` / listing API |
+| Node accepts `direct-tcpip` to probed Ovis ports on loopback | arbitrary ports (dev servers), LAN / SOCKS egress |
+| e2e with a fake Ovis | mobile access (app shell, Ovis "SSH PC" + ProxyJump) |
+| | relay gateway (`<node>.relay.tunn.sh`) |
 
 ---
 
-## 3. Local app probe
+## 3. Ovis probe (node)
 
 Read-only, best-effort, never blocks startup, loopback only, runs on every
-node.
-
-### Ovis
+node (no flag; a node without Ovis simply reports no apps).
 
 1. **Descriptors first.** Read `~/.config/herdr-web-ui/bridges/*.json`
-   (Ovis's bridge registry). Skip symlinks, `*.guard`, `*.tmp`, files over a
-   small size cap. Decode **only** `port` and `pid`; skip entries whose pid is
-   dead. ⚠ These files also hold Ovis's bridge `token`: it must never be
-   decoded, logged or sent.
+   (Ovis's bridge registry). Skip symlinks, `*.guard`, `*.tmp`, and files over
+   a small size cap (64 KiB). Decode **only** `port` and `pid` (a struct with
+   just those two fields); skip entries whose pid is dead (`kill(pid, 0)`).
+   ⚠ These files also hold Ovis's bridge `token`: it must never be decoded,
+   logged or sent.
 2. **Confirm over HTTP.** For each candidate port (descriptor ports, then the
-   default `7317`): `GET http://127.0.0.1:<port>/api/health`, 1 s timeout, no
-   redirects, capped body, no credentials. It is Ovis if the JSON has
-   `ok: true` and an `auth` object (the shape Ovis's own probes rely on);
-   take `version` if present.
-3. **When.** At startup (in `hello`) and every 30 s; send `caps` only on
-   change.
+   default `7317`, deduplicated): `GET http://127.0.0.1:<port>/api/health`,
+   1 s timeout, no redirects, body capped (64 KiB), no credentials, no
+   proxy from the environment. It is Ovis if the JSON has `ok: true` and an
+   `auth` object (the shape Ovis's own probes rely on); take `version` if
+   present (truncated, printable only).
+3. **When.** At startup (result goes in `hello`; the probe runs with a short
+   overall deadline so `connect` is not delayed) and every 30 s after; send
+   `caps` only when the list changed.
+4. **On a forward miss** (§5), re-probe once before rejecting, rate-limited
+   (at most once per 5 s), so a restarted Ovis on a new port works without
+   waiting for the next tick.
 
-The probe is a list of app detectors, so T3 Code (`~/.t3/runtime`,
-`t3 status --json`, default port `3773`) is one more entry later.
+The probe is a list of detectors with one entry (Ovis) so another app is one
+more entry later. Only first-party detectors exist: no generic service
+registry and no service-name discovery; addressing stays `(node, port)`.
 
-Only these first-party detectors exist. No generic service registry and no
-service-name discovery: addressing stays `(node, port)`.
+Lives in `internal/node/probe.go`. The descriptor dir and default port are
+parameters so tests can point them at a temp dir and a fake server.
 
 ---
 
-## 4. Protocol additions
+## 4. Protocol
 
-`hello` gains `apps`; a new `caps` message carries changes.
+`hello` gains `apps`; a new node → server `caps` message replaces the list.
+Both stay in the dependency-free `internal/proto`.
 
 ```json
 {"type":"hello","version":1,"host_key":"ssh-ed25519 AAAA…",
- "labels":["darwin/arm64","10 cpu","32G"],
- "shell":"herdr --session default",
+ "labels":["linux/amd64","64 cpu","126G","gpu=6xRTX"],
+ "shell":"herdr","hostname":"tinybox",
  "apps":[{"id":"ovis","port":7317,"version":"0.5.4"}]}
 ```
 
@@ -110,9 +101,9 @@ service-name discovery: addressing stays `(node, port)`.
 ```
 
 ```go
-TypeCaps = "caps" // node → server, local apps changed (full replacement)
+TypeCaps = "caps" // node → server: local apps changed (full replacement)
 
-Apps []App `json:"apps,omitempty"`
+Apps []App `json:"apps,omitempty"` // on Message (hello, caps)
 
 type App struct {
 	ID      string `json:"id"`                // "ovis"
@@ -121,133 +112,109 @@ type App struct {
 }
 ```
 
-Server: `mesh.Node.Apps`, updated under `m.mu` on `caps`, bumping the
-generation for the TUI. Shown in TUI INFO (`ovis:7317`) and `info`.
+Server: `mesh.Node.Apps` / `NodeInfo.Apps`, replaced under `m.mu` on `caps`
+(validated: known `id`, port 1–65535, at most a handful of entries, short
+version), bumping the generation so the TUI redraws. Unknown message types
+stay ignored, so the server needs no version bump.
 
 ---
 
 ## 5. Node `direct-tcpip`
 
-The embedded SSH server accepts `direct-tcpip` channels:
+The node's embedded SSH server accepts `direct-tcpip` channels (it currently
+accepts session channels only):
 
-- **Destination:** `127.0.0.1` / `::1` / `localhost` only, and only a port
-  currently reported in `apps`. Everything else is rejected
-  (`administratively prohibited`). `tcpip-forward` (`-R`) stays rejected.
-- **Who:** callers whose key the node accepts, i.e. `Allowed(caller, target)`
-  from M2. Later, per-capability rules (`forward:7317`) can narrow it.
-- **How:** the node dials the loopback port itself, so the app sees a genuine
-  local connection. tunn.sh never touches the app port; it still only relays
-  the inner SSH ciphertext (its outer `direct-tcpip` relay already exists).
+- **Destination:** host `127.0.0.1`, `::1` or `localhost`, and a port
+  currently reported in `apps`. Everything else is rejected with
+  `administratively prohibited` and a message naming the allowed ports.
+  `tcpip-forward` (`-R`) stays rejected.
+- **Who:** anyone whose key the node's inner server already accepts, i.e.
+  `Allowed(caller, target)` from M2. No separate forward permission in M3.
+- **How:** the node dials `127.0.0.1:<port>` itself and copies both ways, so
+  Ovis sees a genuine local connection. tunn.sh never touches the app port;
+  it still relays only inner SSH ciphertext (the outer `direct-tcpip` relay
+  already exists).
 - ⚠ Ovis treats loopback callers as "this PC" with no token. The forward
-  therefore grants full Ovis access to anyone `Allowed` on that node; this is
-  intended, and is why the allowlist is probed ports only.
+  therefore grants full Ovis access to anyone `Allowed` on that node, which is
+  no more than the shell they already have. It is also why the allowlist is
+  probed ports only.
 
-### Desktop usage
+### The command shown
 
 ```sh
-ssh -J tunn.sh macbook -N -L 7317:127.0.0.1:7317   # then open http://localhost:7317
+ssh -N -L 7317:127.0.0.1:7317 -J tunn.sh tinybox    # then open http://localhost:7317
 ```
 
-Keep the local port equal to the remote port so origin-sensitive apps
-(redirects, absolute URLs, websockets) work unchanged. The TUI / `info` print
-this command next to each app.
+- Local port = remote port, so origin-sensitive behaviour (redirects,
+  absolute URLs, websockets) works unchanged.
+- If the target name needs the ssh_config escape from M2, the command uses
+  `node+<name>` like every other printed command.
+- **Collision:** if the caller runs its own Ovis on 7317, `ssh -L` fails with
+  "Address already in use". Documented next to the command: pick another
+  local port (`-L 17317:127.0.0.1:7317`, open `http://localhost:17317`).
+  See open question 1.
 
 ---
 
-## 6. Mobile app shell
+## 6. `info` and TUI
 
-A generic mobile SSH client whose home screen is the room's apps, not an Ovis
-client.
+**`ssh tunn.sh info`** (any member, filtered by `Allowed` as in M2): `ovis`
+is appended to the node's labels, and each app gets an indented line under
+its node with version, port and the `ssh -L` command (example at the top).
 
-- **Transport:** embedded SSH *client* (SwiftNIO SSH on iOS, ConnectBot
-  `sshlib` on Android — what Ovis's own apps use). Two hops: SSH to
-  `tunn.sh` → `direct-tcpip` to the node (ProxyJump) → inner SSH to the node
-  → `direct-tcpip` to `127.0.0.1:<app port>`.
-- **Presentation:** one phone-local loopback listener per app, WebView loads
-  `http://127.0.0.1:<port>`. Loopback is a secure context for free; one origin
-  per app keeps cookies / storage separate. A random `HttpOnly` gate cookie on
-  each listener keeps other phone apps out.
-- **Discovery:** the node list and `apps` from tunn.sh (needs a small
-  read-only listing for the app, e.g. a JSON `info`).
-- **Lifecycle:** iOS suspends sockets in the background → reconnect on
-  foreground, never resend a draft (Ovis's `SshTunnel.wake` behaviour).
-- **Identity:** a device key in Keychain / Secure Enclave (iOS) or Android
-  Keystore, authorized in the TUI as an admin key (or a future narrower
-  role). Host keys of tunn.sh and nodes are pinned.
-- Both Ovis and T3 Code work on plain HTTP; secure-context-only features
-  (web push, PWA, mic, clipboard) are replaceable natively in the shell.
-- **SOCKS** inside the shell (iOS `ProxyConfiguration.matchDomains`, Android
-  `ProxyController` + `setReverseBypassEnabled`) is possible but not needed
-  while per-app loopback origins suffice.
-- App Store guideline 4.2: the shell must carry real native value (key
-  management, host pinning, terminal) beyond loading web pages.
+**TUI, Nodes tab:**
+
+- INFO column: `ovis` joins shell and labels (`herdr, ovis, linux/amd64, …`).
+- Detail pane: one row per app:
+  `ovis      ssh -N -L 7317:127.0.0.1:7317 -J tunn.sh tinybox  (0.5.4)`
+  followed by a muted `then open http://localhost:7317`.
+- Copy: `enter` / `c` keeps copying the `ssh -J` login; **`o`** copies the
+  forward command of the selected node's Ovis (hidden from the footer and
+  help when the node has no app).
+- `?` help gains a row `open ovis  ssh -N -L <port>:127.0.0.1:<port> -J …`.
 
 ---
 
-## 7. Relay gateway (later)
+## 7. Open questions
 
-Browser access without an app:
-
-- `https://<node>.relay.tunn.sh:<port>` → the gateway routes by SNI +
-  destination port to the node's loopback `<port>` (through the same node
-  `direct-tcpip`). One wildcard `*.relay.tunn.sh` certificate; certificates
-  are per hostname, never per port.
-- **Unsettled: where TLS terminates.** Gateway (simple, but tunn.sh sees
-  plaintext — breaks the blind-relay promise) vs node (keeps E2EE; per-node
-  certificates via DNS-01). Keep routing independent of termination so the
-  choice is a configuration switch, not a rewrite.
-- The gateway must authenticate requests itself (Ovis trusts loopback).
-- Cookies are not port-isolated across one node's ports.
-- SSH has no SNI, so `ssh <node>.tunn.sh` is not a goal; `ssh -J` stays.
+1. **Local port collisions.** Keep "local = remote" and document the
+   workaround (proposed), or print a different default local port when the
+   remote port is Ovis's default? Ovis's cookies are not port-isolated, so a
+   local and a forwarded Ovis on the same `localhost` may interfere; needs a
+   quick check against a real Ovis.
+2. **Health shape.** Confirm `/api/health` → `{ok: true, auth: {…},
+   version}` against the current Ovis release before freezing the detector.
+3. **Ovis on a non-loopback bind** (e.g. `0.0.0.0`): still forward to
+   `127.0.0.1` (proposed), never to the LAN address.
 
 ---
 
-## 8. Open questions
-
-0. Will Ovis's "SSH PC" mode (and later T3's mobile app) support a jump host?
-   If yes, M3.3 (our own app shell) may not be needed at all.
-
-1. Forward allowlist: probed app ports only (proposed), or any loopback port
-   with an explicit per-node opt-in (needed for dev servers)?
-2. Should forwarding have its own permission, separate from shell access, or
-   stay identical to `Allowed` in M3?
-3. First mobile platform: iOS or Android? Same repo or separate?
-4. Device identity for the phone: admin key, or a new narrower "viewer"
-   member kind?
-5. Listing API for the app shell: extend `ssh tunn.sh info` with `--json`,
-   or a separate exec command?
-6. Relay gateway: in M3 at all, and TLS termination point.
-
----
-
-## 9. Phases (tentative)
+## 8. Phases
 
 ### M3.1 — Probe & report
-- [ ] `probe.go` with the Ovis detector; test that the descriptor `token` is never read.
-- [ ] `hello.apps`, `caps`; server stores and displays apps (TUI, `info`).
+- [ ] `probe.go`: Ovis detector (descriptors → health), periodic re-probe, `caps` on change.
+- [ ] Unit test: descriptor `token` is never decoded or sent; symlinks / oversize / dead pids skipped.
+- [ ] `proto.App`, `hello.apps`, `TypeCaps`; server validates, stores in `mesh.Node`, bumps generation.
+- [ ] `info`: `ovis` label + per-app line with the `ssh -L` command.
+- [ ] TUI: INFO column, detail rows, `o` copy, help row.
 
-### M3.2 — Node forwarding
-- [ ] `direct-tcpip` in the node SSH server: loopback + probed ports + `Allowed`.
-- [ ] TUI / `info` print the `ssh -J … -L` command per app.
-- [ ] e2e: forward to a fake Ovis health server; rejected for other ports / non-loopback.
-
-### M3.3 — Mobile access
-- [ ] First: ProxyJump support in Ovis's "SSH PC" mode (ask / contribute).
-- [ ] Only if that fails: our own app shell spike (two-hop SSH, per-app loopback listener, WebView, reconnect).
-
-### M3.4 — Relay gateway (optional)
-- [ ] Decide TLS termination; SNI + port routing.
+### M3.2 — Forwarding
+- [ ] `direct-tcpip` in the node SSH server: loopback + probed ports only; re-probe on miss.
+- [ ] e2e: fake Ovis (health endpoint + descriptor in a temp `HOME`) shows up in `info`;
+      `ssh -N -L` reaches it through `-J`; rejected for other ports, non-loopback hosts, and
+      callers not `Allowed`; `-R` still rejected.
+- [ ] Manual check against a real Ovis on `tinybox`; resolve open questions 1–2.
+- [ ] Docs: `ssh tunn.sh help` row, plan status.
 
 ---
 
-## 10. Decisions so far
+## 9. Decisions
 
 | # | Decision | Rationale |
 | --- | --- | --- |
-| M3-D1 | tunn.sh stays transport + identity; it never implements terminal or agent semantics. | Per-agent integration cost belongs to apps like Ovis / T3 Code. |
-| M3-D2 | First-party app detectors only (Ovis first); no generic service registry or name discovery. | Addressing is `(node, port)`; keeps the node a passive reporter. |
-| M3-D3 | Probe never reads Ovis's bridge token. | The descriptor holds a credential. |
+| M3-D1 | tunn.sh stays transport + identity; it never implements terminal or agent semantics. | Per-agent integration cost belongs to apps like Ovis. |
+| M3-D2 | First-party app detectors only (Ovis only in M3); no generic service registry or name discovery. | Addressing is `(node, port)`; keeps the node a passive reporter. |
+| M3-D3 | The probe never reads Ovis's bridge token. | The descriptor holds a credential. |
 | M3-D4 | The node dials the app's loopback port itself; tunn.sh never reaches app ports. | Preserves E2EE blind relay and the app's "loopback = this PC" model. |
-| M3-D5 | Mobile shell uses per-app loopback origins on the phone. | Secure context for free, origin isolation, no DNS / certificates. |
-| M3-D6 | Relay gateway TLS termination is unsettled; routing must not depend on it. | Lets us choose later without a rewrite. |
-| M3-D7 | Be a connection option inside Ovis / T3, not a competitor to their relays; prefer their mobile apps (ProxyJump) over building our own. | App relays win single-app mobile access; our edge is one account-free, self-hostable layer for all machines and apps. |
+| M3-D5 | Forward allowlist = probed app ports on loopback; permission = M2 `Allowed`. | Smallest surface that makes `ssh -L` to Ovis work; no new policy. |
+| M3-D6 | Desktop only (`ssh -L` shown in `info` / TUI); mobile and the relay gateway moved to the backlog. | Covers the actual need now; the mobile path likely belongs inside Ovis's own app (ProxyJump). |
