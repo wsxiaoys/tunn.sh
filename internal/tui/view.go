@@ -65,7 +65,7 @@ func (m Model) mainView() string {
 	case m.tab == tabAccess:
 		body = m.accessView(W)
 	default:
-		body = m.machinesView(W)
+		body = m.nodesView(W)
 	}
 	if m.h == 0 || m.h >= headerH+bodyH+footerH+2 {
 		body = lipgloss.Place(W, bodyH, lipgloss.Left, lipgloss.Top, body)
@@ -168,7 +168,7 @@ func (m Model) boxRow(cells []string, widths []int) string {
 	return top.String() + "\n" + mid.String() + "\n" + bot.String()
 }
 
-// ── machines / access tabs ───────────────────────────────────────────────────
+// ── nodes / access tabs ─ ───────────────────────────────────────────────────
 
 // table renders a selectable list with fixed-width columns (the last one
 // takes the remaining width) and the selected row's detail below it.
@@ -231,20 +231,20 @@ func (m Model) you(mem store.Member) string {
 // emptyHint explains the access model in one line.
 const emptyHint = "Admins reach every node; nodes reach each other only when the target is reachable by other nodes."
 
-func (m Model) machinesView(W int) string {
+func (m Model) nodesView(W int) string {
 	t := m.theme
 	cmd := func(s string) string { return t.Accent.UnsetBold().Render(s) }
 	rows := m.nodes()
 	if len(rows) == 0 {
 		return strings.Join([]string{
-			t.Bold.Render("No machines yet."),
+			t.Bold.Render("No nodes yet."),
 			"",
-			t.Muted.Render("1. Press ") + t.Key.Render("a") + t.Muted.Render(" and paste the machine's public key"),
+			t.Muted.Render("1. Press ") + t.Key.Render("a") + t.Muted.Render(" and paste the node's public key"),
 			t.Muted.Render("   (your own key works too)"),
-			t.Muted.Render("2. On that machine run:"),
+			t.Muted.Render("2. On that node run:"),
 			"   " + cmd(m.connectCmd()),
 			"",
-			lipgloss.NewStyle().Width(W).Render(t.Muted.Render("Machines run ") + cmd(m.connectCmd()) +
+			lipgloss.NewStyle().Width(W).Render(t.Muted.Render("Nodes run ") + cmd(m.connectCmd()) +
 				t.Muted.Render(". "+emptyHint)),
 		}, "\n")
 	}
@@ -268,10 +268,10 @@ func (m Model) machinesView(W int) string {
 			strings.Join(info, ", ")}, true
 	}
 	return m.table(W, []string{"NAME", "STATUS", "REACH", "INFO"}, []int{18, 14, 7},
-		cells, rows, func(mem store.Member) string { return m.machineDetail(mem, W) })
+		cells, rows, func(mem store.Member) string { return m.nodeDetail(mem, W) })
 }
 
-func (m Model) machineDetail(mem store.Member, W int) string {
+func (m Model) nodeDetail(mem store.Member, W int) string {
 	t := m.theme
 	cmd := t.Accent.UnsetBold()
 	row := func(label, val string) string { return t.Muted.Render(padRight(label, 10)) + val }
@@ -323,11 +323,11 @@ func (m Model) formView(W int) string {
 	for i := range m.inputs {
 		m.inputs[i].SetWidth(inW)
 	}
-	nodeTab := m.formTab == tabMachines
+	nodeTab := m.formTab == tabNodes
 
 	title := "Grant admin access to a key"
 	if nodeTab {
-		title = "Authorize a machine"
+		title = "Authorize a node"
 	}
 	keyRow := label(fieldKey, "Public key") + m.inputs[fieldKey].View()
 	if m.editing != "" {
@@ -357,7 +357,7 @@ func (m Model) formView(W int) string {
 		lines = append(lines,
 			t.Muted.Render("Admins always reach it; check to let other nodes in too."),
 			"",
-			t.Muted.Render("Then on that machine: ")+t.Accent.UnsetBold().Render(m.connectCmd()))
+			t.Muted.Render("Then on that node: ")+t.Accent.UnsetBold().Render(m.connectCmd()))
 	default:
 		lines = append(lines, t.Muted.Render("These keys open this TUI and can ssh -J into every node."))
 	}
@@ -385,8 +385,8 @@ func (m Model) confirmView(W int) string {
 	}
 	title, what := "Revoke "+mem.Name+"?", "Its tunnel and access close immediately."
 	switch {
-	case m.tab == tabMachines && mem.Admin:
-		title, what = "Remove machine "+mem.Name+"?", "The key keeps admin access; only its tunnel closes."
+	case m.tab == tabNodes && mem.Admin:
+		title, what = "Remove node "+mem.Name+"?", "The key keeps admin access; only its tunnel closes."
 	case m.tab == tabAccess && mem.Node:
 		title, what = "Remove admin access from "+mem.Name+"?", "The key stays node "+mem.Name+"."
 	}
@@ -416,7 +416,7 @@ func (m Model) helpView(W int) string {
 		row("log in", cmd("ssh -J "+j+" <name>")),
 		row("run a command", cmd("ssh -J "+j+" <name> '<cmd>'")),
 		row("copy files", cmd("scp -J "+j+" file <name>:~/")),
-		row("connect a machine", cmd(m.connectCmd())),
+		row("connect a node", cmd(m.connectCmd())),
 		row("toggle reachable", t.Key.Render("r")+t.Muted.Render("  let other nodes in (admins always)")),
 		row("room info", cmd(m.sshCmd+" info")),
 		row("close room", t.Key.Render("x")+t.Muted.Render("  revokes every key")),
@@ -448,7 +448,7 @@ func (m Model) footer(W int) string {
 		hints = nil
 	default:
 		hints = []key.Binding{k.Add, k.Edit, k.Revoke, k.Help, k.Quit}
-		if m.tab == tabMachines {
+		if m.tab == tabNodes {
 			hints = []key.Binding{k.Copy, k.Add, k.Edit, k.Reach, k.Revoke, k.Help, k.Quit}
 		}
 		if len(m.rows()) == 0 {

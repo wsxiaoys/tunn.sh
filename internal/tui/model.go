@@ -2,7 +2,7 @@
 //
 // It never carries node traffic. Tabs:
 //
-//   - [1] machines: the nodes — what connects with `connect | sh` — with each
+//   - [1] nodes:  the machines that connect with `connect | sh` — with each
 //     one's reachable switch and end-to-end encrypted `ssh -J` command
 //     (copied via OSC 52).
 //   - [2] access:   admin keys, which may open this TUI and reach every node.
@@ -34,12 +34,12 @@ type tickMsg time.Time
 type tab int
 
 const (
-	tabMachines tab = iota
+	tabNodes tab = iota
 	tabAccess
 	numTabs
 )
 
-var tabNames = [numTabs]string{"[1] machines", "[2] access"}
+var tabNames = [numTabs]string{"[1] nodes", "[2] access"}
 
 type mode int
 
@@ -66,7 +66,7 @@ type keyMap struct {
 func defaultKeys() keyMap {
 	return keyMap{
 		Tab:    key.NewBinding(key.WithKeys("tab", "shift+tab"), key.WithHelp("tab", "switch")),
-		One:    key.NewBinding(key.WithKeys("1"), key.WithHelp("1", "machines")),
+		One:    key.NewBinding(key.WithKeys("1"), key.WithHelp("1", "nodes")),
 		Two:    key.NewBinding(key.WithKeys("2"), key.WithHelp("2", "access")),
 		Up:     key.NewBinding(key.WithKeys("up", "k"), key.WithHelp("↑/k", "up")),
 		Down:   key.NewBinding(key.WithKeys("down", "j"), key.WithHelp("↓/j", "down")),
@@ -230,7 +230,7 @@ func (m Model) admins() []store.Member {
 // rows is the list of the current tab.
 func (m Model) rows() []store.Member {
 	switch m.tab {
-	case tabMachines:
+	case tabNodes:
 		return m.nodes()
 	case tabAccess:
 		return m.admins()
@@ -349,7 +349,7 @@ func (m Model) handleKey(msg tea.KeyPressMsg) (tea.Model, tea.Cmd) {
 		}
 		m.setTab((m.tab + step) % numTabs)
 	case key.Matches(msg, k.One):
-		m.setTab(tabMachines)
+		m.setTab(tabNodes)
 	case key.Matches(msg, k.Two):
 		m.setTab(tabAccess)
 	case key.Matches(msg, k.Up):
@@ -369,7 +369,7 @@ func (m Model) handleKey(msg tea.KeyPressMsg) (tea.Model, tea.Cmd) {
 			return m.openEdit(mem)
 		}
 	case key.Matches(msg, k.Reach):
-		if mem, ok := m.selected(); ok && m.tab == tabMachines {
+		if mem, ok := m.selected(); ok && m.tab == tabNodes {
 			return m.toggleReach(mem)
 		}
 	case key.Matches(msg, k.Revoke):
@@ -392,7 +392,7 @@ func (m *Model) setTab(t tab) {
 func (m Model) copyCmd() (tea.Model, tea.Cmd) {
 	var cmd string
 	switch m.tab {
-	case tabMachines:
+	case tabNodes:
 		cmd = m.connectCmd()
 		if mem, ok := m.selected(); ok {
 			if _, on := m.onlineNode(mem); on {
@@ -439,7 +439,7 @@ func (m Model) fields() []int {
 		f = append(f, fieldKey)
 	}
 	f = append(f, fieldName)
-	if m.formTab == tabMachines {
+	if m.formTab == tabNodes {
 		f = append(f, fieldReach)
 	}
 	return f
@@ -454,7 +454,7 @@ func (m Model) openAdd() (tea.Model, tea.Cmd) {
 	return m.setFocus(fieldKey)
 }
 
-// openEdit renames a key; in the Machines tab it also toggles reachable.
+// openEdit renames a key; in the Nodes tab it also toggles reachable.
 func (m Model) openEdit(mem store.Member) (tea.Model, tea.Cmd) {
 	m.mode, m.formTab, m.editing, m.formErr = modeForm, m.tab, mem.Name, ""
 	m.reach, m.suggested = mem.Reachable, ""
@@ -544,7 +544,7 @@ func (m *Model) suggestName() {
 		if _, existing, ok := m.mesh.Store.Lookup(key); ok {
 			sug = existing.Name
 		} else {
-			base := store.DeriveName(store.KeyComment(line), "", key, m.formTab == tabMachines)
+			base := store.DeriveName(store.KeyComment(line), "", key, m.formTab == tabNodes)
 			sug = store.UniqueName(m.room, base, "")
 		}
 	}
@@ -555,7 +555,7 @@ func (m *Model) suggestName() {
 
 func (m Model) submit() (tea.Model, tea.Cmd) {
 	name := strings.TrimSpace(m.inputs[fieldName].Value())
-	nodeTab := m.formTab == tabMachines
+	nodeTab := m.formTab == tabNodes
 
 	var (
 		mem  store.Member
@@ -579,7 +579,7 @@ func (m Model) submit() (tea.Model, tea.Cmd) {
 	} else {
 		keyLine := strings.TrimSpace(m.inputs[fieldKey].Value())
 		if keyLine == "" {
-			m.formErr = "paste the machine's public key (e.g. ~/.ssh/id_ed25519.pub)"
+			m.formErr = "paste the node's public key (e.g. ~/.ssh/id_ed25519.pub)"
 			return m.setFocus(fieldKey)
 		}
 		norm, kerr := store.NormalizeKey(keyLine)
@@ -652,9 +652,9 @@ func (m Model) submit() (tea.Model, tea.Cmd) {
 // the other side keeps that access.
 func (m Model) revoke(mem store.Member) (string, error) {
 	switch {
-	case m.tab == tabMachines && mem.Admin:
+	case m.tab == tabNodes && mem.Admin:
 		_, err := m.mesh.UpdateMember(m.roomID, mem.Name, mem.Name, store.Access{Admin: true})
-		return "removed machine " + mem.Name + " (keeps admin access)", err
+		return "removed node " + mem.Name + " (keeps admin access)", err
 	case m.tab == tabAccess && mem.Node:
 		_, err := m.mesh.UpdateMember(m.roomID, mem.Name, mem.Name, store.Access{Node: true, Reachable: mem.Reachable})
 		return "removed admin access from " + mem.Name + " (still a node)", err

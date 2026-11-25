@@ -26,7 +26,7 @@ switched **reachable**.
 | --- | --- | --- |
 | Concepts | `agent` / `box` node roles + `admin` flag | **node** + **admin** (independent), in a **room** |
 | Member record | `role: agent \| box \| ""`, `admin` | `node: bool`, `reachable: bool`, `admin: bool` |
-| TUI "add machine" | name + role radio (agent / box) | name + `[ ] reachable by other nodes` |
+| TUI "add node" | name + role radio (agent / box) | name + `[ ] reachable by other nodes` |
 | Addressing | `agent`, `agent+<name>`, `box+<name>` | **`<name>`** |
 | Nodes per room | exactly one agent, any number of boxes | any number of nodes |
 | Plain login (`ssh -J tunn.sh <name>`) | agent: mux attach (herdr → tmux → shell); box: login shell | login shell, or the node's `--shell` command if set |
@@ -68,7 +68,7 @@ per-node **reachable** switch, default off.
 
 ```console
 $ ssh tunn.sh
-┌─ tunn.sh · otter-42 ──────────── [1] machines  [2] access ──────┐
+┌─ tunn.sh · otter-42 ─────────────── [1] nodes  [2] access ──────┐
 │    NAME        STATUS      REACH   INFO                          │
 │  ▸ macbook     ● up 2h     —       herdr, darwin/arm64           │
 │    gpu-1       ● up 5d     ✓       linux/amd64, gpu              │
@@ -79,14 +79,14 @@ $ ssh tunn.sh
 └──────────────────────────────────────────────────────────────────┘
 ```
 
-- **Machines tab**: every node, sorted by name. `a` authorizes a machine key
+- **Nodes tab**: every node, sorted by name. `a` authorizes a node key
   (reachable checkbox, default off; the name is optional and derived, §1.4),
   `e` edits, `r` toggles
   *reachable*, `d` revokes. Toggling *reachable* takes effect immediately (new
   `keys` push); no reconnect.
 - **Access tab**: admin keys. A key can be a node and an admin at once (your
   laptop); each tab adds / removes only its own side (unchanged from M1).
-- Empty state explains the model in one line: *"Machines run `ssh tunn.sh
+- Empty state explains the model in one line: *"Nodes run `ssh tunn.sh
   connect | sh`. Admins reach every node; nodes reach each other only when
   the target is reachable by other nodes."*
 
@@ -170,7 +170,7 @@ Rules:
 | Term | Meaning |
 | --- | --- |
 | **room** | Membership and trust boundary. A key belongs to at most one room. |
-| **node** | A machine authorized in the Machines tab that runs `connect`. Has a unique **name** and a **reachable** switch. |
+| **node** | A machine authorized in the Nodes tab that runs `connect`. Has a unique **name** and a **reachable** switch. |
 | **reachable** | Per-node switch, **default off**. On: other nodes in the room may `ssh -J` into it. Off: only admins may. |
 | **admin** | A key that opens the Wish TUI and may `ssh -J` into every node. Independent of being a node. |
 | **`--shell`** | Per-node command for plain interactive logins (e.g. `herdr`). Chosen by whoever runs `connect`; tunn.sh does not interpret it. |
