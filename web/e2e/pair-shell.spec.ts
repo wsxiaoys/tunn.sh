@@ -61,8 +61,8 @@ test("pair, pick a node, use its shell", async ({ page }) => {
   await expect(page).toHaveURL(new RegExp(`/n/${info.node}$`));
   await prompt(page);
 
-  // Esc is for the overlay only; ← goes home.
-  await page.locator(".termback").click();
+  // No page chrome to go back: the browser's back button returns to the list.
+  await page.goBack();
   await expect(page).toHaveURL(/\/$/);
   await expect(node).toBeVisible();
   if (process.env.SHOTS) await page.screenshot({ path: `${process.env.SHOTS}/home.png` });
