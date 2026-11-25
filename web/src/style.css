@@ -116,8 +116,7 @@ button.primary {
   max-width: 760px;
   margin: 0 auto;
 }
-.home header,
-.termpage header {
+.home header {
   display: flex;
   align-items: center;
   gap: 10px;
@@ -184,40 +183,42 @@ button.primary {
   padding: 12px 16px;
 }
 
-/* terminal page: one node, full screen */
+/* terminal page: one node, no chrome — the terminal is the page */
 .termpage {
   display: flex;
   flex-direction: column;
   height: 100%;
 }
-.termpage header {
-  padding: 6px 12px;
-  border-bottom: 1px solid var(--line);
-  font-size: 13px;
-}
-.termpage .back {
+.termback {
+  position: absolute;
+  top: 8px;
+  left: 8px;
+  z-index: 2;
+  display: grid;
+  place-items: center;
+  width: 28px;
+  height: 28px;
+  border-radius: 6px;
   color: var(--muted);
+  background: rgba(22, 22, 22, 0.6);
   text-decoration: none;
   font-size: 16px;
-  padding: 0 4px;
+  opacity: 0.45;
 }
-.termpage .back:hover {
+.termback:hover {
   color: var(--text);
+  opacity: 1;
 }
-.termpage .name {
-  font-family: var(--mono);
-  font-weight: 600;
+.termstatus {
+  position: absolute;
+  top: 10px;
+  right: 12px;
+  z-index: 2;
+  transition: opacity 0.3s;
 }
-.termpage .shell {
-  font-family: var(--mono);
-  font-size: 12px;
-  color: var(--muted);
-  text-align: left;
-}
-.termpage .hint {
-  overflow: hidden;
-  text-overflow: ellipsis;
-  min-width: 0;
+.termstatus.idle {
+  opacity: 0;
+  pointer-events: none;
 }
 .badge {
   font-size: 12px;
@@ -265,7 +266,6 @@ button.primary {
 }
 
 @media (max-width: 700px) {
-  .termpage .hint,
   .home footer span:last-child {
     display: none;
   }

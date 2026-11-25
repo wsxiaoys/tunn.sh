@@ -3,7 +3,7 @@ import { checkPin, type Device, repin } from "../crypto/device";
 import { TermSession } from "../net/relay";
 import type { Msg, Node } from "../proto/webproto";
 import { navigate, onLinkClick } from "../router";
-import { muxer, shellLabel } from "../shell";
+import { muxer } from "../shell";
 import { createTerminal, type Terminal as Widget } from "../term/terminal";
 
 type Status =
@@ -133,8 +133,13 @@ export function Terminal(p: { name: string; room: Msg; device: Device; relay: st
     }
   }, [status, n?.online]);
 
+  // Shown in the disconnect/exit overlay: tunn.sh keeps no terminal state.
+  const hint =
+    n && !mux && n.online
+      ? "tunn.sh keeps no terminal state; the session ends when this page closes · connect --shell tmux (or herdr) keeps it"
+      : "";
   // Overlay keys: Enter retries, Esc goes back. Captured before the terminal.
-  const overlay = overlayFor(status, p.name, msg);
+  const overlay = overlayFor(status, p.name, msg, hint);
   useEffect(() => {
     if (!overlay) return;
     const onKey = (e: KeyboardEvent) => {
@@ -156,31 +161,23 @@ export function Terminal(p: { name: string; room: Msg; device: Device; relay: st
         : status === "reconnecting"
           ? { cls: "warn", text: "reattaching…" }
           : { cls: "bad", text: status };
+  // A clean full screen when everything is fine: the badge fades out.
+  const idle = status === "open" && p.live;
 
   return (
     <div class="termpage">
-      <header>
-        <a href="/" class="back" onClick={(e) => onLinkClick(e, "/")} title="all nodes (esc when disconnected)">
-          ←
-        </a>
-        <span class="name">{p.name}</span>
-        <span class={mux ? "shell mux" : "shell"}>{n ? shellLabel(n) : ""}</span>
-        <span class="spacer" />
-        {n && !mux && n.online && (
-          <span class="muted small hint" title="tunn.sh keeps no terminal state; a session manager does">
-            the session ends when this page closes · <code>connect --shell tmux</code> (or herdr) keeps it
-          </span>
-        )}
-        {!p.live && <span class="warn small">relay reconnecting…</span>}
-        <span class={"badge " + badge.cls}>{badge.text}</span>
-      </header>
       <div class="termbox">
         <div class="term" ref={el} />
+        <a href="/" class="termback" onClick={(e) => onLinkClick(e, "/")} title="all nodes (esc when disconnected)">
+          ←
+        </a>
+        <span class={"termstatus badge " + badge.cls + (idle ? " idle" : "")}>{badge.text}</span>
         {overlay && (
           <div class="overlay">
             <div class="box">
               <h2>{overlay.title}</h2>
               {overlay.body && <p>{overlay.body}</p>}
+              {overlay.hint && <p class="muted small">{overlay.hint}</p>}
               <p class="keys">
                 {overlay.retry && (
                   <button type="button" class="primary" onClick={() => void start(status === "pin")}>
@@ -199,14 +196,19 @@ export function Terminal(p: { name: string; room: Msg; device: Device; relay: st
   );
 }
 
-function overlayFor(s: Status, name: string, msg: string): { title: string; body?: string; retry?: string } | null {
+function overlayFor(
+  s: Status,
+  name: string,
+  msg: string,
+  hint = "",
+): { title: string; body?: string; retry?: string; hint?: string } | null {
   switch (s) {
     case "waiting":
       return { title: `${name} is offline`, body: "This page connects as soon as it comes back." };
     case "dropped":
-      return { title: "Connection lost", body: "The shell ended with the connection.", retry: "New session" };
+      return { title: "Connection lost", body: "The shell ended with the connection.", retry: "New session", hint };
     case "exited":
-      return { title: "Session ended", body: msg || undefined, retry: "New session" };
+      return { title: "Session ended", body: msg || undefined, retry: "New session", hint };
     case "failed":
       return { title: "Couldn't connect", body: msg || undefined, retry: "Retry" };
     case "missing":
