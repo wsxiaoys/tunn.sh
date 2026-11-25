@@ -76,7 +76,6 @@ func main() {
 
 	ctx, stop := signal.NotifyContext(context.Background(), os.Interrupt, syscall.SIGTERM)
 	defer stop()
-	os.Setenv("TUNN_OVIS_PORT", "0")
 	go func() {
 		err := node.Run(ctx, node.Config{
 			Server: fmt.Sprintf("127.0.0.1:%d", sshPort),

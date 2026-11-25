@@ -121,7 +121,11 @@ ssh -o ProxyCommand='tunn dial macbook' macbook
 ## Local apps beyond M3
 
 Moved out of the M3 draft when M3 was narrowed to Ovis discovery + desktop
-`ssh -L`. Builds on M3's probe, `apps` / `caps` and node `direct-tcpip`.
+`ssh -L`. Built on M3's probe, `apps` / `caps` and node `direct-tcpip`.
+
+**Status:** the probe, `apps` and `caps` were later removed; `direct-tcpip`
+remains and now reaches any loopback port. The detector ideas below would need
+a new way to advertise apps first.
 
 ### Positioning: a shared layer, not a competing relay
 
@@ -175,9 +179,9 @@ screen is the room's apps.
 ### Apps in the browser (moved out of M4)
 
 M4 shipped browser **terminals** (end-to-end, Noise) but not browser access
-to a node's **web apps** (Ovis, dev servers). Apps stay on `ssh -L` (the TUI
-copies the command). This section records the options explored in M4 so they
-don't have to be re-derived.
+to a node's **web apps** (Ovis, dev servers). Apps stay on `ssh -L`. This
+section records the options explored in M4 so they don't have to be
+re-derived.
 
 **The core problem.** A browser can only reach a node's app end to end
 through a client we control (SOCKS / forward). Anything that works in a plain

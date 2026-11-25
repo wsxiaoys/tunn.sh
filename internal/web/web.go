@@ -319,9 +319,6 @@ func RoomView(room store.Room, me store.Member, online []mesh.NodeInfo, jump str
 			n.Online = true
 			n.Platform, n.Shell, n.HostKey = info.Platform, info.Shell, info.HostKey
 			n.Streams = append([]string(nil), info.Kinds...)
-			for _, a := range info.Apps {
-				n.Apps = append(n.Apps, webproto.App{ID: a.ID, Port: a.Port, Version: a.Version})
-			}
 		}
 		msg.Nodes = append(msg.Nodes, n)
 	}

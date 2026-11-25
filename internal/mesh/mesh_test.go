@@ -331,41 +331,6 @@ func TestFirstConnectNamesNode(t *testing.T) {
 	}
 }
 
-// Apps arrive in hello and are replaced by caps; junk is dropped.
-func TestAppsAndCaps(t *testing.T) {
-	f := newFixture(t)
-	n := connectNode(t, f.m, f.gpu)
-	waitOnline(t, f.m, f.room, 1)
-	if on := f.m.Online(f.room)[0]; on.Platform != "linux/amd64" || len(on.Apps) != 0 {
-		t.Fatalf("online = %+v", on)
-	}
-	gen := f.m.Generation()
-	n.ctrl.Send(proto.Msg{Type: proto.TypeCaps, Apps: []proto.App{
-		{ID: "ovis", Port: 7317, Version: "0.5.4\x1b]52;c;evil\x07"},
-		{ID: "unknown", Port: 80},
-		{ID: "ovis", Port: 70000},
-	}})
-	deadline := time.Now().Add(2 * time.Second)
-	for f.m.Generation() == gen && time.Now().Before(deadline) {
-		time.Sleep(5 * time.Millisecond)
-	}
-	apps := f.m.Online(f.room)[0].Apps
-	if len(apps) != 1 || apps[0].Port != 7317 || apps[0].Version != "0.5.452cevil" {
-		t.Fatalf("apps = %+v", apps)
-	}
-	if got := ForwardCmd("tunn.sh", "gpu", apps[0]); got != "ssh -N -L 7317:127.0.0.1:7317 -J tunn.sh gpu" {
-		t.Fatal(got)
-	}
-	n.ctrl.Send(proto.Msg{Type: proto.TypeCaps})
-	deadline = time.Now().Add(2 * time.Second)
-	for len(f.m.Online(f.room)[0].Apps) != 0 {
-		if time.Now().After(deadline) {
-			t.Fatal("caps did not clear apps")
-		}
-		time.Sleep(5 * time.Millisecond)
-	}
-}
-
 // Paired browsers reach every node (their keys are pushed to nodes), and
 // revoking one closes its relay sockets.
 func TestDevices(t *testing.T) {

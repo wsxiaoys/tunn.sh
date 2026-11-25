@@ -31,7 +31,6 @@ const (
 	TypeHello   = "hello"   // node → server, first message
 	TypeWelcome = "welcome" // server → node, reply to hello
 	TypeKeys    = "keys"    // server → node, authorized caller keys changed
-	TypeCaps    = "caps"    // node → server, local apps changed (full replacement)
 	TypeError   = "error"   // server → node, fatal; the server hangs up
 )
 
@@ -47,9 +46,6 @@ type Msg struct {
 	Hostname string   `json:"hostname,omitempty"` // os.Hostname(), for automatic naming
 	Streams  []string `json:"streams,omitempty"`  // stream kinds the node serves
 
-	// hello, caps: local apps the node found (full list).
-	Apps []App `json:"apps,omitempty"`
-
 	// welcome
 	Room      string `json:"room,omitempty"`
 	Name      string `json:"name,omitempty"`
@@ -61,14 +57,6 @@ type Msg struct {
 
 	// error
 	Error string `json:"error,omitempty"`
-}
-
-// App is a local web app found on a node, reachable with `ssh -L` to
-// 127.0.0.1:Port on that node.
-type App struct {
-	ID      string `json:"id"`                // "ovis"
-	Port    int    `json:"port"`              // 7317
-	Version string `json:"version,omitempty"` // "0.5.4"
 }
 
 // Stream kinds (the header of every server-opened stream).

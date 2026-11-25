@@ -13,8 +13,6 @@ import (
 	"fmt"
 	"io"
 	"net"
-	"net/http"
-	"net/http/httptest"
 	"os"
 	"os/exec"
 	"path/filepath"
@@ -210,9 +208,6 @@ Host *
 	return m
 }
 
-// configDir is the node's $XDG_CONFIG_HOME (where it looks for Ovis).
-func (m *mesh) configDir(id string) string { return filepath.Join(m.dir, "config-"+id) }
-
 // connect runs `ssh tunnsrv connect | sh` as identity and waits for it.
 func (m *mesh) connect(id string, extraEnv ...string) *exec.Cmd {
 	m.t.Helper()
@@ -228,10 +223,7 @@ func (m *mesh) connectArgs(id, flags string, extraEnv ...string) *exec.Cmd {
 	cmd := exec.Command("sh", "-c", fmt.Sprintf("ssh -F %s %s connect %s | sh", m.cfg[id], host, flags))
 	cmd.Env = append(os.Environ(),
 		"TUNN_SSH=ssh -F "+m.cfg[id],
-		"TUNN_CACHE="+filepath.Join(m.dir, "cache-"+id),
-		// Local app probe: a per-node config dir, and no default-port probe
-		// (this machine may run a real Ovis on 7317).
-		"XDG_CONFIG_HOME="+m.configDir(id), "TUNN_OVIS_PORT=0")
+		"TUNN_CACHE="+filepath.Join(m.dir, "cache-"+id))
 	cmd.Env = append(cmd.Env, extraEnv...)
 	cmd.Stdout, cmd.Stderr = log, log
 	cmd.SysProcAttr = &syscall.SysProcAttr{Setpgid: true}
@@ -597,43 +589,31 @@ func TestAdminKeyIsNode(t *testing.T) {
 // normalizeHost mirrors store.NormalizeName for the hostname.
 func normalizeHost(h string) string { return store.NormalizeName(h) }
 
-// fakeOvis serves Ovis's /api/health on a loopback port and registers it in
-// the node's Ovis bridge registry, token included (which must never leave
-// the node).
-func (m *mesh) fakeOvis(id string) int {
-	m.t.Helper()
-	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
-		fmt.Fprint(w, `{"ok":true,"auth":{"required":false},"version":"9.9.9-test"}`)
-	}))
-	m.t.Cleanup(srv.Close)
-	port := srv.Listener.Addr().(*net.TCPAddr).Port
-	dir := filepath.Join(m.configDir(id), "herdr-web-ui", "bridges")
-	os.MkdirAll(dir, 0o700)
-	desc := fmt.Sprintf(`{"port":%d,"pid":%d,"token":"OVIS-SECRET-TOKEN"}`, port, os.Getpid())
-	if err := os.WriteFile(filepath.Join(dir, "x.json"), []byte(desc), 0o600); err != nil {
-		m.t.Fatal(err)
-	}
-	return port
-}
-
-// A node's Ovis shows up in info with its `ssh -L` command, and the node
-// forwards to it, and only to it (PLAN-M3 §5).
-func TestOvisForward(t *testing.T) {
+// `ssh -L`/`-W` reach any loopback port on a node, and only loopback
+// (PLAN-M3 §5).
+func TestLoopbackForward(t *testing.T) {
 	m := newMesh(t)
-	port := m.fakeOvis("gpu")
+	ln, err := net.Listen("tcp", "127.0.0.1:0")
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer ln.Close()
+	go func() {
+		for {
+			c, err := ln.Accept()
+			if err != nil {
+				return
+			}
+			io.WriteString(c, "hello-loopback")
+			c.Close()
+		}
+	}()
+	port := ln.Addr().(*net.TCPAddr).Port
+
 	m.connect("gpu")
 	m.connect("mac")
-	if !strings.Contains(m.logs["gpu"].String(), fmt.Sprintf("ovis on :%d", port)) {
-		t.Fatalf("connect line:\n%s", m.logs["gpu"])
-	}
 
-	r := m.run("admin", "ssh", "", host, "info")
-	if r.code != 0 || !strings.Contains(r.stdout, "gpu (ovis/9.9.9-test)") ||
-		strings.Contains(r.stdout, "OVIS-SECRET") {
-		t.Fatalf("info: %+v", r)
-	}
-
-	health := "GET /api/health HTTP/1.0\r\n\r\n"
+	probe := "GET / HTTP/1.0\r\n\r\n"
 	for _, c := range []struct {
 		id, dest string
 		ok       bool
@@ -641,22 +621,20 @@ func TestOvisForward(t *testing.T) {
 		{"admin", fmt.Sprintf("127.0.0.1:%d", port), true},
 		{"admin", fmt.Sprintf("localhost:%d", port), true},
 		{"mac", fmt.Sprintf("127.0.0.1:%d", port), true}, // gpu is reachable by nodes
-		{"admin", fmt.Sprintf("127.0.0.1:%d", freePort(t)), false},
-		{"admin", "127.0.0.1:22", false},
 		{"admin", fmt.Sprintf("10.255.255.1:%d", port), false},
 		{"admin", fmt.Sprintf("example.com:%d", port), false},
 	} {
-		r := m.run(c.id, "ssh", health, "-J", host, "-W", c.dest, "gpu")
-		if got := r.code == 0 && strings.Contains(r.stdout, "9.9.9-test"); got != c.ok {
+		r := m.run(c.id, "ssh", probe, "-J", host, "-W", c.dest, "gpu")
+		if got := r.code == 0 && strings.Contains(r.stdout, "hello-loopback"); got != c.ok {
 			t.Errorf("%s -W %s: ok=%v want %v: %+v", c.id, c.dest, got, c.ok, r)
 		}
 	}
 	// gpu → mac is denied at the outer hop already.
-	if r := m.run("gpu", "ssh", health, "-J", host, "-W", fmt.Sprintf("127.0.0.1:%d", port), "mac"); r.code == 0 {
+	if r := m.run("gpu", "ssh", probe, "-J", host, "-W", fmt.Sprintf("127.0.0.1:%d", port), "mac"); r.code == 0 {
 		t.Errorf("gpu → mac forward should fail: %+v", r)
 	}
 
-	// The real thing: ssh -N -L, then plain HTTP to the local port.
+	// The real thing: ssh -N -L, then a plain connection to the local port.
 	local := freePort(t)
 	ctx, cancel := context.WithCancel(context.Background())
 	defer cancel()
@@ -670,11 +648,11 @@ func TestOvisForward(t *testing.T) {
 	defer func() { cancel(); cmd.Wait() }()
 	deadline := time.Now().Add(15 * time.Second)
 	for {
-		resp, err := http.Get(fmt.Sprintf("http://127.0.0.1:%d/api/health", local))
+		c, err := net.Dial("tcp", fmt.Sprintf("127.0.0.1:%d", local))
 		if err == nil {
-			b, _ := io.ReadAll(resp.Body)
-			resp.Body.Close()
-			if strings.Contains(string(b), "9.9.9-test") {
+			b, _ := io.ReadAll(c)
+			c.Close()
+			if strings.Contains(string(b), "hello-loopback") {
 				break
 			}
 		}
@@ -682,8 +660,5 @@ func TestOvisForward(t *testing.T) {
 			t.Fatalf("ssh -L never worked: %v\n%s", err, errb.String())
 		}
 		time.Sleep(100 * time.Millisecond)
-	}
-	if strings.Contains(m.logs["server"].String(), "OVIS-SECRET") {
-		t.Fatal("token leaked into server log")
 	}
 }

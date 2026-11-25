@@ -80,8 +80,6 @@ type Node struct {
 	Kinds    []string // stream kinds the node serves ("ssh", "web")
 	Since    time.Time
 
-	apps []proto.App // guarded by Mesh.mu (replaced on caps)
-
 	sess *yamux.Session
 	ctrl *proto.Conn
 
@@ -94,7 +92,6 @@ type Node struct {
 type NodeInfo struct {
 	Name, Key, HostKey, Platform, Shell string
 	Kinds                               []string // stream kinds served
-	Apps                                []proto.App
 	Since                               time.Time
 	BytesIn, BytesOut                   int64
 	Streams                             int64
@@ -104,8 +101,7 @@ type NodeInfo struct {
 func (n *Node) info(name string) NodeInfo {
 	return NodeInfo{
 		Name: name, Key: n.Key, HostKey: n.HostKey, Platform: n.Platform, Shell: n.Shell,
-		Kinds: n.Kinds,
-		Apps:  append([]proto.App(nil), n.apps...), Since: n.Since,
+		Kinds: n.Kinds, Since: n.Since,
 		BytesIn: n.bytesIn.Load(), BytesOut: n.bytesOut.Load(), Streams: n.streams.Load(),
 	}
 }
@@ -284,7 +280,6 @@ func (m *Mesh) Serve(conn io.ReadWriteCloser, key string) error {
 		Room: room.ID, Key: key,
 		HostKey: hello.HostKey, Platform: cleanPlatform(hello.Platform), Shell: hello.Shell,
 		Kinds: cleanStreams(hello.Streams),
-		apps:  cleanApps(hello.Apps),
 		Since: time.Now(), sess: sess, ctrl: ctrl,
 	}
 	if err := ctrl.Send(proto.Msg{
@@ -297,41 +292,17 @@ func (m *Mesh) Serve(conn io.ReadWriteCloser, key string) error {
 	m.register(n)
 	defer m.unregister(n)
 
-	// The control stream stays open: the node reports app changes on it.
+	// The control stream stays open: a node that goes away closes it.
 	go func() {
 		for {
-			msg, err := ctrl.Recv()
-			if err != nil {
+			if _, err := ctrl.Recv(); err != nil {
 				_ = sess.Close()
 				return
-			}
-			if msg.Type == proto.TypeCaps {
-				m.mu.Lock()
-				n.apps = cleanApps(msg.Apps)
-				m.mu.Unlock()
-				m.bump()
 			}
 		}
 	}()
 	<-sess.CloseChan()
 	return nil
-}
-
-// AppIDs are the local apps nodes may report (first-party detectors only).
-var AppIDs = map[string]bool{"ovis": true}
-
-// cleanApps keeps well-formed, known apps; the node is not trusted to send
-// anything displayable beyond that.
-func cleanApps(in []proto.App) []proto.App {
-	var out []proto.App
-	for _, a := range in {
-		if !AppIDs[a.ID] || a.Port < 1 || a.Port > 65535 || len(out) >= 8 {
-			continue
-		}
-		a.Version = printable(a.Version, 32)
-		out = append(out, a)
-	}
-	return out
 }
 
 func cleanPlatform(p string) string { return printable(p, 32) }
@@ -623,12 +594,3 @@ func (m *Mesh) syncKeys(roomID string) {
 
 // JumpCmd is the command logging into node name through jump.
 func JumpCmd(jump, name string) string { return "ssh -J " + jump + " " + name }
-
-// ForwardCmd is the `ssh -L` command opening app a on node name locally, on
-// the same port so origin-sensitive apps keep working.
-func ForwardCmd(jump, name string, a proto.App) string {
-	return fmt.Sprintf("ssh -N -L %d:127.0.0.1:%d -J %s %s", a.Port, a.Port, jump, name)
-}
-
-// AppURL is where a forwarded app opens locally.
-func AppURL(a proto.App) string { return fmt.Sprintf("http://localhost:%d", a.Port) }
