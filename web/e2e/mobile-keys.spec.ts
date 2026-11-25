@@ -1,0 +1,86 @@
+import { type ChildProcess, spawn } from "node:child_process";
+import { createInterface } from "node:readline";
+import { devices, expect, type Page, test } from "@playwright/test";
+
+// Touch screens: the header, key bar, sticky modifiers, input line and
+// swipe-to-wheel, on an emulated phone against a real relay and node.
+let harness: ChildProcess;
+let info: { link: string; node: string };
+test.use({ ...devices["iPhone 13"], browserName: "chromium" });
+
+test.beforeAll(async () => {
+  harness = spawn("go", ["run", "./e2e/webharness", "--app-url", "http://localhost:5173"], {
+    cwd: new URL("../..", import.meta.url).pathname,
+    stdio: ["ignore", "pipe", "inherit"],
+  });
+  const lines = createInterface({ input: harness.stdout! });
+  info = await new Promise((resolve, reject) => {
+    lines.once("line", (l) => resolve(JSON.parse(l)));
+    harness.once("exit", (c) => reject(new Error(`webharness exited ${c}`)));
+  });
+});
+
+test.afterAll(() => {
+  harness?.kill("SIGTERM");
+});
+
+const key = (page: Page, name: string) => page.getByRole("button", { name, exact: true });
+
+test("phone: key bar, input line, swipe", async ({ page }) => {
+  const shot = (n: string) => process.env.SHOTS && page.screenshot({ path: `${process.env.SHOTS}/${n}.png` });
+  await page.goto(info.link);
+  const node = page.getByRole("link", { name: new RegExp(info.node) });
+  await expect(node).toBeVisible({ timeout: 20_000 });
+  await shot("phone-home");
+  await node.tap();
+  await expect(page.locator(".termbar .sub")).toHaveText(/end-to-end/, { timeout: 20_000 });
+  await page.waitForTimeout(1500); // let the login shell print its prompt
+  const term = page.locator(".term");
+
+  // A one-shot Ctrl from the bar meets the next typed key: ^A goes to line start.
+  await term.tap();
+  await page.keyboard.type("echo hi-$((40+2))");
+  await key(page, "Ctrl").tap();
+  await expect(key(page, "Ctrl (next key)")).toBeVisible();
+  await page.keyboard.type("a# ");
+  await expect(key(page, "Ctrl")).toBeVisible(); // released after one key
+  await key(page, "Enter").tap();
+  await expect(term).toContainText("# echo hi-$((40+2))");
+  await expect(term).not.toContainText("hi-42");
+
+  // The input line sends its text and Enter; the arrows reach the shell's history.
+  await key(page, "Input line").tap();
+  await page.locator(".lineinput textarea").fill("echo from-$((6*7))");
+  await key(page, "Send").tap();
+  await expect(term).toContainText("from-42", { timeout: 10_000 });
+  await key(page, "Up").tap();
+  await key(page, "Ctrl").tap();
+  await key(page, "Ctrl (next key)").tap();
+  await expect(key(page, "Ctrl (locked)")).toBeVisible();
+  await key(page, "More keys").tap();
+  await shot("phone-term");
+  await key(page, "Ctrl (locked)").tap();
+  await key(page, "Ctrl+C").tap();
+
+  // A swipe becomes wheel reports while the program tracks the mouse.
+  await page.locator(".lineinput textarea").fill("printf '\\e[?1000h\\e[?1006h'; cat -v");
+  await key(page, "Send").tap();
+  await page.waitForTimeout(800);
+  const cdp = await page.context().newCDPSession(page);
+  const box = (await term.boundingBox())!;
+  const x = box.x + 100;
+  let y = box.y + 400;
+  await cdp.send("Input.dispatchTouchEvent", { type: "touchStart", touchPoints: [{ x, y }] });
+  for (let i = 0; i < 6; i++) {
+    y -= 12;
+    await cdp.send("Input.dispatchTouchEvent", { type: "touchMove", touchPoints: [{ x, y }] });
+  }
+  await cdp.send("Input.dispatchTouchEvent", { type: "touchEnd", touchPoints: [] });
+  await key(page, "Enter").tap();
+  await expect(term).toContainText("[<65;", { timeout: 5000 }); // wheel down
+  await key(page, "Ctrl+C").tap();
+
+  // The header leads back to the node list.
+  await page.getByRole("link", { name: "All nodes" }).tap();
+  await expect(page).toHaveURL(/\/$/);
+});

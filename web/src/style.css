@@ -1,4 +1,5 @@
-:root {
+:root,
+.term.wterm {
   --bg: #161616;
   --panel: #1c1c1c;
   --line: #2c2c2c;
@@ -12,10 +13,14 @@
   --notice-bg: #2a2410;
   --notice-fg: #e8d48a;
   --scrim: rgba(10, 10, 10, 0.72);
-  --mono: "SF Mono", Menlo, Consolas, "DejaVu Sans Mono", monospace;
+  --key-bg: #262626;
+  --key-edge: #0c0c0c;
+  --key-active: #333333;
+  --mono: ui-monospace, "SF Mono", Menlo, Consolas, "DejaVu Sans Mono", monospace;
   color-scheme: dark;
 
-  /* the terminal (wterm) reads its theme from these on the terminal element */
+  /* the terminal (wterm) reads its theme from these on the terminal element,
+     where its own stylesheet sets defaults: hence .term.wterm above */
   --term-fg: var(--text);
   --term-bg: var(--bg);
   --term-cursor: var(--accent);
@@ -37,7 +42,8 @@
   --term-color-15: #f5f5f5;
 }
 @media (prefers-color-scheme: light) {
-  :root {
+  :root,
+  .term.wterm {
   --bg: #f6f6f4;
   --panel: #ffffff;
   --line: #dadad6;
@@ -51,6 +57,9 @@
   --notice-bg: #fbf3d6;
   --notice-fg: #6b5410;
   --scrim: rgba(246, 246, 244, 0.8);
+  --key-bg: #ffffff;
+  --key-edge: #c9c9c4;
+  --key-active: #e7e7e3;
   color-scheme: light;
 
   --term-color-0: #383a42;
@@ -310,10 +319,341 @@ button.primary {
   .home footer span:last-child {
     display: none;
   }
+  /* two lines a row: the name, then where it runs; the shell on the right */
+  .home .nodes {
+    margin: 4px 12px;
+  }
   .home .nodes a {
-    grid-template-columns: 1.2em 1fr auto;
+    grid-template-columns: 10px 1fr auto;
+    grid-template-areas: "dot name shell" "dot platform shell";
+    column-gap: 14px;
+    row-gap: 2px;
+    align-items: center;
+    padding: 12px 14px;
+    border-radius: 12px;
+  }
+  .home .nodes .dot {
+    grid-area: dot;
+    font-size: 10px;
+  }
+  .home .nodes .name {
+    grid-area: name;
+    font-size: 15px;
   }
   .home .nodes .platform {
-    display: none;
+    grid-area: platform;
   }
+  .home .nodes .shell {
+    grid-area: shell;
+    max-width: 9em;
+  }
+  .home .nodes li + li {
+    margin-top: 2px;
+  }
+}
+@media (pointer: coarse) {
+  .home header {
+    padding-top: max(10px, env(safe-area-inset-top));
+    min-height: 52px;
+    font-size: 16px;
+  }
+  .home footer {
+    padding-bottom: max(12px, env(safe-area-inset-bottom));
+  }
+  .home .nodes a,
+  .home .nodes a.sel {
+    background: var(--panel); /* no hover on touch: no stuck highlight */
+    border: 1px solid var(--line);
+  }
+  .home .nodes li + li {
+    margin-top: 8px;
+  }
+  .home .nodes a:active {
+    background: var(--sel);
+  }
+  .notice {
+    margin: 4px 12px 8px;
+    border-radius: 12px;
+    padding: 10px 14px;
+  }
+  .overlay .keys kbd {
+    display: none; /* no keyboard to press them on */
+  }
+  .overlay .keys button {
+    padding: 9px 16px;
+    border-radius: 10px;
+  }
+  .overlay .keys {
+    display: flex;
+    flex-wrap: wrap;
+    gap: 8px;
+  }
+}
+
+/* ── touch screens: header, input line, key bar ─────────────────────────── */
+.termpage.touch {
+  position: fixed;
+  inset: 0 0 auto 0;
+  height: 100%;
+  overflow: hidden;
+  background: var(--bg);
+  -webkit-tap-highlight-color: transparent;
+}
+.termpage.touch .term {
+  touch-action: pan-y; /* pinch is ours: it sizes the text, not the page */
+}
+.termpage.touch .term.wterm {
+  padding: 8px 6px;
+}
+.icon-svg {
+  width: 20px;
+  height: 20px;
+  display: block;
+}
+
+.termbar {
+  display: flex;
+  align-items: center;
+  gap: 4px;
+  flex: none;
+  height: calc(48px + env(safe-area-inset-top));
+  padding: env(safe-area-inset-top) max(6px, env(safe-area-inset-right)) 0 max(4px, env(safe-area-inset-left));
+  background: var(--panel);
+  border-bottom: 1px solid var(--line);
+  user-select: none;
+  -webkit-user-select: none;
+}
+.termbar .back,
+.termbar .tb {
+  display: grid;
+  place-items: center;
+  width: 40px;
+  height: 40px;
+  padding: 0;
+  border: 0;
+  border-radius: 10px;
+  background: transparent;
+  color: var(--text);
+  touch-action: manipulation;
+}
+.termbar .back:active,
+.termbar .tb:active {
+  background: var(--sel);
+}
+.termbar .tb[aria-pressed="true"] {
+  color: var(--accent);
+  background: var(--sel);
+}
+.termbar .aa {
+  font-weight: 600;
+  font-size: 17px;
+  line-height: 1;
+}
+.termbar .aa.small {
+  font-size: 12px;
+}
+.termbar .dot {
+  flex: none;
+  width: 8px;
+  height: 8px;
+  margin: 0 4px 0 0;
+  border-radius: 50%;
+  background: var(--muted);
+}
+.termbar .dot.ok {
+  background: var(--accent);
+  box-shadow: 0 0 0 3px color-mix(in srgb, var(--accent) 22%, transparent);
+}
+.termbar .dot.warn {
+  background: var(--warn);
+}
+.termbar .dot.bad {
+  background: var(--bad);
+}
+.termbar .title {
+  display: flex;
+  flex-direction: column;
+  min-width: 0;
+  line-height: 1.2;
+}
+.termbar .name {
+  font-family: var(--mono);
+  font-weight: 600;
+  font-size: 15px;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+.termbar .sub {
+  font-size: 11px;
+  color: var(--muted);
+  white-space: nowrap;
+}
+.termbar .sub.warn {
+  color: var(--warn);
+}
+.termbar .sub.bad {
+  color: var(--bad);
+}
+
+.toast {
+  position: absolute;
+  top: 10px;
+  left: 50%;
+  transform: translateX(-50%);
+  z-index: 3;
+  max-width: calc(100% - 24px);
+  padding: 6px 14px;
+  border: 1px solid var(--line);
+  border-radius: 999px;
+  background: var(--panel);
+  box-shadow: 0 4px 16px rgba(0, 0, 0, 0.25);
+  font-size: 12px;
+  text-align: center;
+  animation: toast-in 0.15s ease-out;
+}
+@keyframes toast-in {
+  from {
+    opacity: 0;
+    transform: translate(-50%, -4px);
+  }
+}
+
+/* the input line: type with the phone's own editing, dictation and IME, then send */
+.lineinput {
+  display: flex;
+  align-items: flex-end;
+  gap: 6px;
+  flex: none;
+  padding: 6px max(8px, env(safe-area-inset-right)) 0 max(8px, env(safe-area-inset-left));
+  background: var(--panel);
+  border-top: 1px solid var(--line);
+}
+.lineinput textarea {
+  flex: 1;
+  min-width: 0;
+  height: 40px;
+  min-height: 40px;
+  padding: 9px 12px;
+  border: 1px solid var(--line);
+  border-radius: 12px;
+  background: var(--bg);
+  color: var(--text);
+  font: 16px/20px var(--mono); /* 16px: iOS zooms the page into anything smaller */
+  resize: none;
+  outline: none;
+}
+.lineinput textarea:focus {
+  border-color: var(--accent);
+}
+.lineinput .lb {
+  display: grid;
+  place-items: center;
+  flex: none;
+  width: 40px;
+  height: 40px;
+  padding: 0;
+  border-radius: 50%;
+  touch-action: manipulation;
+}
+.lineinput .lb:disabled {
+  opacity: 0.4;
+}
+.lineinput .lb.send {
+  background: var(--accent);
+  border-color: var(--accent);
+  color: var(--accent-contrast);
+}
+
+/* the key bar: keys a phone keyboard lacks */
+.keybar {
+  flex: none;
+  display: flex;
+  flex-direction: column;
+  gap: 6px;
+  padding: 6px max(6px, env(safe-area-inset-right)) calc(6px + env(safe-area-inset-bottom))
+    max(6px, env(safe-area-inset-left));
+  background: var(--panel);
+  user-select: none;
+  -webkit-user-select: none;
+  -webkit-touch-callout: none;
+}
+.termpage.kb .keybar {
+  padding-bottom: 6px; /* the keyboard covers the home indicator */
+}
+.termbox + .keybar {
+  border-top: 1px solid var(--line);
+}
+.keyrow {
+  display: flex;
+  align-items: center;
+  gap: 6px;
+  min-width: 0;
+}
+.keyrow .scroll,
+.keyrow.scroll {
+  display: flex;
+  align-items: center;
+  gap: 6px;
+  flex: 1;
+  min-width: 0;
+  overflow-x: auto;
+  overscroll-behavior-x: contain;
+  scrollbar-width: none;
+  /* fade the edges: there is more to swipe to */
+  mask-image: linear-gradient(to right, transparent, #000 6px, #000 calc(100% - 14px), transparent);
+}
+.keyrow .scroll::-webkit-scrollbar,
+.keyrow.scroll::-webkit-scrollbar {
+  display: none;
+}
+.keyrow .gap {
+  flex: none;
+  width: 2px;
+}
+.key {
+  flex: none;
+  display: inline-grid;
+  place-items: center;
+  min-width: 40px;
+  height: 40px;
+  padding: 0 9px;
+  border: 1px solid var(--line);
+  border-bottom-color: var(--key-edge);
+  border-radius: 9px;
+  background: var(--key-bg);
+  color: var(--text);
+  font: 500 14px/1 var(--mono);
+  white-space: nowrap;
+  touch-action: manipulation;
+  transition: background-color 0.08s, transform 0.08s;
+}
+.key:hover {
+  border-color: var(--line);
+  border-bottom-color: var(--key-edge);
+}
+.key:active {
+  background: var(--key-active);
+  transform: translateY(1px);
+}
+.key.sym {
+  font-size: 18px;
+  font-weight: 400;
+}
+.key.icon {
+  width: 44px;
+  padding: 0;
+}
+.key.icon[aria-pressed="true"] {
+  color: var(--accent);
+}
+.key.mod.armed {
+  border-color: var(--accent);
+  color: var(--accent);
+  background: color-mix(in srgb, var(--accent) 12%, var(--key-bg));
+}
+.key.mod.locked {
+  border-color: var(--accent);
+  background: var(--accent);
+  color: var(--accent-contrast);
 }

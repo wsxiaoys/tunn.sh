@@ -6,11 +6,22 @@ import { WTerm } from "@wterm/dom";
 import { GhosttyCore } from "@wterm/ghostty";
 import "@wterm/dom/css";
 import type { Size } from "../proto/webproto";
+import { anyMod, type Mods } from "./keys";
 
 export interface Terminal {
   write(b: Uint8Array): void;
   focus(): void;
+  blur(): void;
+  /** Whether the terminal holds the keyboard focus (on a phone: the soft keyboard is up for it). */
+  focused(): boolean;
   size(): Size;
+  /** A key as if pressed on a physical keyboard, with modifiers. */
+  key(key: string, mods: Mods): void;
+  /** Text as typed (an input line): newlines become Enter; multi-line text goes as one paste. */
+  type(text: string): void;
+  /** Text as a clipboard paste (bracketed when the program asked for it). */
+  paste(text: string): void;
+  setFontSize(px: number): void;
   dispose(): void;
 }
 
@@ -18,6 +29,25 @@ export interface TerminalOptions {
   onData: (b: Uint8Array) => void;
   onResize: (s: Size) => void;
   onTitle?: (t: string) => void;
+  /** Sticky modifiers from the key bar, applied to the next key typed on any keyboard. */
+  mods?: () => Mods;
+  /** A typed key consumed the sticky modifiers. */
+  onModsUsed?: () => void;
+  /** Two-finger pinch on the terminal: the new font size. */
+  onPinch?: (px: number) => void;
+  fontSize?: number;
+}
+
+// wterm's input handler isn't public API, but it is what a physical keydown
+// goes through; using it keeps cursor-key mode, kitty and modifyOtherKeys right.
+interface WTermInput {
+  encodeKey(k: { key: string; ctrlKey: boolean; altKey: boolean; shiftKey: boolean; metaKey: boolean }): string | null;
+  sendPaste(text: string): void;
+}
+interface WTermPrivate {
+  input: WTermInput | null;
+  _deliverInput?: (data: string) => void;
+  _rowHeight?: number;
 }
 
 const enc = new TextEncoder();
@@ -31,8 +61,13 @@ function ghostty(): Promise<GhosttyCore | null> {
   return corePromise;
 }
 
+export const FONT_MIN = 9;
+export const FONT_MAX = 24;
+export const clampFont = (px: number) => Math.round(Math.min(FONT_MAX, Math.max(FONT_MIN, px)));
+
 export async function createTerminal(el: HTMLElement, o: TerminalOptions): Promise<Terminal> {
   const core = await ghostty();
+  if (o.fontSize) el.style.setProperty("--term-font-size", `${clampFont(o.fontSize)}px`);
   const term = new WTerm(el, {
     ...(core ? { core } : {}),
     autoResize: true,
@@ -47,10 +82,133 @@ export async function createTerminal(el: HTMLElement, o: TerminalOptions): Promi
     },
   });
   await term.init();
+  const priv = term as unknown as WTermPrivate;
+  const deliver = (s: string) => (priv._deliverInput ? priv._deliverInput.call(term, s) : o.onData(enc.encode(s)));
+  const textarea = () => el.querySelector("textarea");
+
+  function encode(key: string, m: Mods): string | null {
+    // Shift on a letter is its capital; the encoder only shifts named keys.
+    if (m.shift && !m.ctrl && [...key].length === 1) key = key.toUpperCase();
+    return (
+      priv.input?.encodeKey({ key, ctrlKey: m.ctrl, altKey: m.alt, shiftKey: m.shift, metaKey: false }) ?? null
+    );
+  }
+
+  // Sticky modifiers meet the next typed key. Capture phase, before wterm's
+  // own textarea handlers. Soft keyboards often send keydown 229 with no key
+  // and the character only in beforeinput, so both are covered.
+  const sticky = () => {
+    const m = o.mods?.();
+    return m && anyMod(m) ? m : null;
+  };
+  const consume = (e: Event, key: string, m: Mods) => {
+    const seq = encode(key, m);
+    e.preventDefault();
+    e.stopImmediatePropagation();
+    if (seq) deliver(seq);
+    o.onModsUsed?.();
+  };
+  const onKeyDown = (e: KeyboardEvent) => {
+    const m = sticky();
+    if (!m || e.isComposing || e.keyCode === 229 || e.metaKey) return;
+    if (["Unidentified", "Process", "Dead", "Shift", "Control", "Alt", "Meta", "CapsLock"].includes(e.key)) return;
+    consume(e, e.key, { ctrl: m.ctrl || e.ctrlKey, alt: m.alt || e.altKey, shift: m.shift || e.shiftKey });
+  };
+  const onBeforeInput = (e: InputEvent) => {
+    const m = sticky();
+    if (!m || e.isComposing || e.inputType !== "insertText" || !e.data || [...e.data].length !== 1) return;
+    consume(e, e.data, m);
+  };
+  el.addEventListener("keydown", onKeyDown, true);
+  el.addEventListener("beforeinput", onBeforeInput, true);
+
+  // Touch: one finger scrolls. When the program tracks the mouse (tmux, herdr,
+  // vim…) the swipe becomes wheel reports, like a trackpad would send. Two
+  // fingers pinch the font size.
+  let lastY = 0;
+  let acc = 0;
+  let pinch: { d: number; px: number } | null = null;
+  const dist = (t: TouchList) => Math.hypot(t[0].clientX - t[1].clientX, t[0].clientY - t[1].clientY);
+  const fontPx = () => parseFloat(getComputedStyle(el).getPropertyValue("--term-font-size")) || 14;
+  const onTouchStart = (e: TouchEvent) => {
+    if (e.touches.length === 2) {
+      pinch = { d: dist(e.touches), px: fontPx() };
+    } else if (e.touches.length === 1) {
+      lastY = e.touches[0].clientY;
+      acc = 0;
+    }
+  };
+  const onTouchMove = (e: TouchEvent) => {
+    if (e.touches.length === 2 && pinch) {
+      e.preventDefault();
+      const px = clampFont(pinch.px * (dist(e.touches) / pinch.d));
+      if (px !== fontPx()) {
+        setFont(px);
+        o.onPinch?.(px);
+      }
+      return;
+    }
+    if (e.touches.length !== 1 || pinch) return;
+    const tracking = term.bridge?.mouseTracking?.() ?? 0;
+    const atBottom = el.scrollHeight - el.clientHeight - el.scrollTop < 4;
+    const t = e.touches[0];
+    const dy = t.clientY - lastY;
+    lastY = t.clientY;
+    if (!tracking || !atBottom) return;
+    e.preventDefault();
+    acc += dy;
+    const step = priv._rowHeight || 17;
+    while (Math.abs(acc) >= step) {
+      const up = acc > 0; // finger down: content scrolls up, like a wheel turned up
+      acc += up ? -step : step;
+      el.dispatchEvent(
+        new WheelEvent("wheel", { deltaY: up ? -step : step, clientX: t.clientX, clientY: t.clientY, bubbles: true, cancelable: true }),
+      );
+    }
+  };
+  const onTouchEnd = (e: TouchEvent) => {
+    if (e.touches.length === 0) pinch = null;
+  };
+  // iOS Safari zooms the page on pinch regardless of touchmove: stop its gesture events too.
+  const noGesture = (e: Event) => e.preventDefault();
+  el.addEventListener("touchstart", onTouchStart, { passive: true });
+  el.addEventListener("touchmove", onTouchMove, { passive: false });
+  el.addEventListener("touchend", onTouchEnd, { passive: true });
+  el.addEventListener("touchcancel", onTouchEnd, { passive: true });
+  el.addEventListener("gesturestart", noGesture);
+
+  function setFont(px: number) {
+    el.style.setProperty("--term-font-size", `${clampFont(px)}px`);
+    term.fit();
+  }
+
   return {
     write: (b) => term.write(b),
     focus: () => term.focus(),
+    blur: () => textarea()?.blur(),
+    focused: () => !!textarea() && document.activeElement === textarea(),
     size: () => ({ cols: term.cols, rows: term.rows }),
-    dispose: () => term.destroy(),
+    key: (key, m) => {
+      const seq = encode(key, m);
+      if (seq) deliver(seq);
+    },
+    type: (text) => {
+      if (/[\r\n]/.test(text)) priv.input?.sendPaste(text);
+      else if (text) deliver(text);
+    },
+    paste: (text) => {
+      if (text) priv.input?.sendPaste(text);
+    },
+    setFontSize: setFont,
+    dispose: () => {
+      el.removeEventListener("keydown", onKeyDown, true);
+      el.removeEventListener("beforeinput", onBeforeInput, true);
+      el.removeEventListener("touchstart", onTouchStart);
+      el.removeEventListener("touchmove", onTouchMove);
+      el.removeEventListener("touchend", onTouchEnd);
+      el.removeEventListener("touchcancel", onTouchEnd);
+      el.removeEventListener("gesturestart", noGesture);
+      term.destroy();
+    },
   };
 }
