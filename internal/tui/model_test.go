@@ -448,19 +448,29 @@ func TestPreview(t *testing.T) {
 	}
 	big := send(m, tea.WindowSizeMsg{Width: 100, Height: 40})
 	big = big.WithPairing(pair.New(), func(s string) string { return "https://app.tunn.sh/pair#t=" + s })
-	fmt.Println(send(big, keyPress("2"), keyPress("p")).render())
+	fmt.Println(send(big, keyPress("2"), keyPress("a")).render())
+	fmt.Println(send(big, keyPress("2"), keyPress("a"), keyPress("down"), keyPress("enter")).render())
 }
 
-// p shows a pairing link; a browser claiming it is approved with y and
-// listed in the devices tab as a browser.
+// a on the devices tab chooses between an ssh key and a browser; the browser
+// choice shows a pairing link, and a claimed browser is approved with y and
+// listed in the devices tab.
 func TestPairBrowser(t *testing.T) {
 	m, ms := newTestModel(t, 100, 40)
 	reg := pair.New()
 	m = m.WithPairing(reg, func(s string) string { return "https://app.example/pair#t=" + s })
-	if m = send(m, keyPress("p")); m.mode != modeNormal || m.link != nil {
-		t.Fatal("p opened the pair dialog on the nodes tab")
+	if m = send(m, keyPress("a")); m.mode != modeForm || m.link != nil {
+		t.Fatal("a on the nodes tab should open the node form, not pairing")
 	}
-	m = send(m, keyPress("2"), keyPress("p"))
+	m = send(m, keyPress("esc"))
+	m = send(m, keyPress("2"), keyPress("a"))
+	if m.mode != modeAddDevice {
+		t.Fatal("a on the devices tab should ask ssh key or browser")
+	}
+	if v := plain(m); !strings.Contains(v, "Add a device") || !strings.Contains(v, "ssh key") || !strings.Contains(v, "browser") {
+		t.Fatalf("add dialog:\n%s", v)
+	}
+	m = send(m, keyPress("2"))
 	if m.mode != modePair || m.link == nil {
 		t.Fatal("pair dialog not open")
 	}
@@ -500,7 +510,7 @@ func TestPairBrowser(t *testing.T) {
 	}
 
 	// esc cancels a link; a waiting browser is told.
-	m = send(m, keyPress("p"))
+	m = send(m, keyPress("a"), keyPress("2"))
 	l := m.link
 	m = send(m, keyPress("esc"))
 	if !l.Done() || m.mode != modeNormal {

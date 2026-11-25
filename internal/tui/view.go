@@ -67,6 +67,8 @@ func (m Model) mainView() string {
 		body = m.formView(W)
 	case m.mode == modePair:
 		body = m.pairView(W)
+	case m.mode == modeAddDevice:
+		body = m.addDeviceView(W)
 	case m.mode == modeConfirmRevoke || m.mode == modeConfirmClose:
 		body = m.confirmView(W)
 	case m.tab == tabDevices:
@@ -471,6 +473,27 @@ func (m Model) formView(W int) string {
 	return strings.Join(lines, "\n")
 }
 
+// addDeviceView asks which kind of device to authorize. Reaching browser
+// pairing through `a` keeps the devices footer the same as the nodes footer.
+func (m Model) addDeviceView(W int) string {
+	t := m.theme
+	option := func(i int, key, name, desc string) string {
+		mark, st := "  ", t.Text
+		if i == m.addChoice {
+			mark, st = t.Accent.Render("▸ "), t.Bold
+		}
+		return mark + st.Render(key+" "+padRight(name, 9)) + t.Muted.Render(desc)
+	}
+	return strings.Join([]string{
+		t.Bold.Render("Add a device"),
+		"",
+		option(0, "[1]", "ssh key", "opens this TUI and can ssh -J into every node"),
+		option(1, "[2]", "browser", "pairs the web app, no ssh"),
+		"",
+		t.Muted.Render("Enter selects, esc cancels."),
+	}, "\n")
+}
+
 // ── confirm / closed / help ────────────────────────────────────────────────
 
 func (m Model) confirmView(W int) string {
@@ -527,7 +550,7 @@ func (m Model) helpView(W int) string {
 		row("connect a node", cmd(m.connectCmd())),
 		row("visibility", t.Key.Render("r")+t.Muted.Render("  share with peer nodes")),
 		row("room info", cmd(m.sshCmd+" info")),
-		row("pair a browser", t.Key.Render("p")+t.Muted.Render("  on the devices tab: link + QR; approve it here")),
+		row("pair a browser", t.Key.Render("a")+t.Muted.Render("  on the devices tab, choose browser")),
 		row("close room", t.Key.Render("x")+t.Muted.Render("  revokes every key")),
 		"",
 		t.Muted.Render("Node traffic is end-to-end encrypted: tunn.sh relays"),
@@ -564,11 +587,10 @@ func (m Model) footer(W int) string {
 					key.NewBinding(key.WithKeys("n"), key.WithHelp("n", "deny")), k.Back}
 			}
 		}
+	case modeAddDevice:
+		hints = []key.Binding{key.NewBinding(key.WithKeys("enter"), key.WithHelp("enter", "select")), k.Back}
 	default:
 		hints = []key.Binding{k.Add, k.Edit, k.Revoke, k.Help, k.Quit}
-		if m.pairReg != nil {
-			hints = []key.Binding{k.Pair, k.Add, k.Edit, k.Revoke, k.Help, k.Quit}
-		}
 		switch {
 		case len(m.rows()) == 0:
 			hints = []key.Binding{k.Add, k.Tab, k.Help, k.Quit}
