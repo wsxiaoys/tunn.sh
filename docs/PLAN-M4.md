@@ -101,8 +101,9 @@ The browser holds its own key; there is no session cookie at tunn.sh.
     reject device keys, so a stolen device seed is only good through the
     relay, where it can be revoked like any member.
 - **Naming.** Auto name from the user agent (`chrome-macos`, `firefox-linux`),
-  editable in the TUI's access tab, which lists devices with a `device` label
-  and last-seen time. Removing a device closes its open relay sockets and, via
+  editable in the TUI's **devices** tab, which lists every room member that
+  can use the room with a `TYPE` of `ssh` or `browser` (and last-seen time for
+  browsers). Removing a device closes its open relay sockets and, via
   `keys`, its Noise sessions on nodes.
 
 Device sign-in on every WebSocket: the server sends a random nonce; the
@@ -116,7 +117,7 @@ configured extras) to stop cross-site WebSocket hijacking.
 ## 4. Pairing (TUI link → browser → approve)
 
 ```
-TUI (access tab, p)                       browser
+TUI (devices tab, p)                       browser
 ───────────────────                       ───────
 Pair a browser       expires in 4:59
 https://app.tunn.sh/pair#q7Kd…Xz          open link
@@ -330,7 +331,7 @@ cmd/tunn.sh/  ──> internal/server   SSH front door, commands, Wish TUI wirin
 internal/pair/       NEW: pairing tokens + pending claims (TTL, single use, approve/deny);
                      shared by internal/tui (creates, approves) and internal/web (claims)
                      so neither imports the other
-internal/tui/        + pairing dialog, devices in the access tab
+internal/tui/        + pairing dialog, devices tab (ssh keys + browsers)
 
 cmd/tunn/     ──> internal/node     + web.go (Noise responder → PTY), stream kinds
                      ──> internal/proto      control messages (dependency-free, exists)
@@ -386,7 +387,7 @@ today (`make dist`, GHCR image) and deploys `web/` to Pages separately.
 - [x] `store.Access.Device`; `Allowed` for devices; device keys rejected by the SSH front door.
 - [x] `internal/web`: HTTPS listener for `relay.tunn.sh`, Origin allowlist, sign-in challenge.
 - [x] Pairing tokens: create (TUI), claim (WS), approve / deny (TUI), TTL, single use, rate limit.
-- [x] TUI: `p` in access tab → link + QR + live claim + `y/N`; devices listed with last seen; remove closes sockets.
+- [x] TUI: `p` in the devices tab → link + QR + live claim + `y/N`; devices listed with last seen; remove closes sockets.
 - [x] `Mesh.Watch()`; room snapshot feed filtered like `info`.
 - [x] `web/`: device key, `/pair`, room view with `ssh -J` / `ssh -L` copy buttons.
 - [x] e2e: Go client pairs, signs in, sees the room, sees presence change; revoked device is cut off.
