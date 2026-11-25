@@ -2,7 +2,7 @@ import { type ChildProcess, spawn } from "node:child_process";
 import { createInterface } from "node:readline";
 import { devices, expect, type Page, test } from "@playwright/test";
 
-// Touch screens: the header, key bar, sticky modifiers, input line and
+// iOS: install before pairing. Touch screens: the header, key bar, sticky modifiers, input line and
 // swipe-to-wheel, on an emulated phone against a real relay and node.
 let harness: ChildProcess;
 let info: { link: string; node: string };
@@ -26,11 +26,29 @@ test.afterAll(() => {
 
 const key = (page: Page, name: string) => page.getByRole("button", { name, exact: true });
 
-test("phone: key bar, input line, swipe", async ({ page }) => {
+test("phone: install, key bar, input line, swipe", async ({ page }) => {
   const shot = (n: string) => process.env.SHOTS && page.screenshot({ path: `${process.env.SHOTS}/${n}.png` });
+  // An iOS tab with a pairing link asks for the Home Screen first and keeps
+  // the link in the URL (and drops the manifest) so the icon carries it.
   await page.goto(info.link);
+  await expect(page.getByRole("heading", { name: "Add tunn.sh to your Home Screen" })).toBeVisible();
+  await shot("phone-install");
+  expect(new URL(page.url()).hash).toContain("t=");
+  await expect(page.locator('link[rel="manifest"]')).toHaveCount(0);
+  const added = page.url();
+
+  // Launched from the Home Screen: pairs there.
+  await page.addInitScript(() => Object.defineProperty(navigator, "standalone", { get: () => true }));
+  await page.goto("about:blank");
+  await page.goto(added);
   const node = page.getByRole("link", { name: new RegExp(info.node) });
   await expect(node).toBeVisible({ timeout: 20_000 });
+  expect(new URL(page.url()).hash).toBe("");
+  // Later launches carry the used link: ignored, straight to the nodes.
+  await page.goto("about:blank");
+  await page.goto(added);
+  await expect(node).toBeVisible({ timeout: 20_000 });
+  await expect(page).toHaveURL(/\/$/);
   await shot("phone-home");
   await node.tap();
   await expect(page.locator(".termbar .sub")).toHaveText(/end-to-end/, { timeout: 20_000 });

@@ -12,6 +12,8 @@ const PATHS: Record<string, string> = {
   send: "M9 10l-5 5 5 5 M4 15h11a5 5 0 0 0 5-5V4",
   insert: "M5 12h11 M12 8l4 4-4 4 M20 6v12",
   close: "M6 6l12 12 M18 6L6 18",
+  share: "M12 3v12 M8 7l4-4 4 4 M7 10H6a2 2 0 0 0-2 2v7a2 2 0 0 0 2 2h12a2 2 0 0 0 2-2v-7a2 2 0 0 0-2-2h-1",
+  "add-square": "M5 3h14a2 2 0 0 1 2 2v14a2 2 0 0 1-2 2H5a2 2 0 0 1-2-2V5a2 2 0 0 1 2-2z M12 8v8 M8 12h8",
 };
 
 export function Icon({ name }: { name: keyof typeof PATHS | string }) {
