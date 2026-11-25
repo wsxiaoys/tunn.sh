@@ -1,4 +1,7 @@
-# PLAN — tunn.sh (M3)
+# PLAN — tunn.sh (M3, archived)
+
+> **Archived.** Implemented, deployed and kept for history. Current plan:
+> [`../PLAN-M4.md`](../PLAN-M4.md).
 
 Status: **implemented, deployed** · builds on
 [`PLAN-M2.md`](PLAN-M2.md) · Last updated: 2026-11-25
@@ -23,7 +26,7 @@ $ ssh -N -L 7317:127.0.0.1:7317 -J tunn.sh tinybox   # then open http://localhos
 ```
 
 Mobile access, the relay gateway and other apps are out of scope; they are in
-[`BACKLOG.md`](BACKLOG.md#local-apps-beyond-m3).
+[`BACKLOG.md`](../BACKLOG.md#local-apps-beyond-m3).
 
 ---
 
@@ -41,7 +44,7 @@ to tell you that Ovis is there and how to reach it.
 
 ## 2. Scope
 
-| In M3 | Not in M3 (→ [`BACKLOG.md`](BACKLOG.md#local-apps-beyond-m3)) |
+| In M3 | Not in M3 (→ [`BACKLOG.md`](../BACKLOG.md#local-apps-beyond-m3)) |
 | --- | --- |
 | Ovis probe on every node (`hello.apps`, `caps`) | T3 Code and other app detectors |
 | Apps in `ssh tunn.sh info` and the TUI, with the `ssh -L` command | `info --json` / listing API |

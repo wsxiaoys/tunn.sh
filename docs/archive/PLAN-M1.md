@@ -1,7 +1,7 @@
 # PLAN — tunn.sh (M1, archived)
 
 > **Archived.** This is the milestone-1 plan (agent / box roles), kept for
-> history. It is superseded by the M2 plan in [`../PLAN-M2.md`](../PLAN-M2.md),
+> history. It is superseded by the M2 plan in [`PLAN-M2.md`](PLAN-M2.md),
 > which merges agent and box into a single kind of node.
 
 Status: P0–P4 implemented · Last updated: 2026-11-24

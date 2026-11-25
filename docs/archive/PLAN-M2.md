@@ -1,4 +1,7 @@
-# PLAN — tunn.sh (M2)
+# PLAN — tunn.sh (M2, archived)
+
+> **Archived.** Implemented and kept for history. Current plan:
+> [`../PLAN-M4.md`](../PLAN-M4.md).
 
 Status: **M2 implemented** · M1 implemented ·
 Last updated: 2026-11-25
@@ -8,7 +11,7 @@ developing interface: M2 replaces M1 outright. No migrations, no aliases, no
 compat fields; existing rooms are recreated and nodes re-run `connect`.
 
 M1 (agent / box roles, P0–P4) is archived in
-[`archive/PLAN-M1.md`](archive/PLAN-M1.md); the next milestone (Ovis discovery +
+[`PLAN-M1.md`](PLAN-M1.md); the next milestone (Ovis discovery +
 `ssh -L`) is planned in [`PLAN-M3.md`](PLAN-M3.md). Everything M1 says about the
 transport (outbound subsystem, yamux, blind relay, embedded node SSH,
 bootstrapper, storage) still holds unless this document says otherwise.
@@ -365,7 +368,7 @@ line.
 
 - **M3 — Ovis discovery + `ssh -L`** ([`PLAN-M3.md`](PLAN-M3.md)): Ovis
   probe, apps in `info` / TUI, node `direct-tcpip`. Mobile and the relay
-  gateway are in [`BACKLOG.md`](BACKLOG.md#local-apps-beyond-m3).
+  gateway are in [`BACKLOG.md`](../BACKLOG.md#local-apps-beyond-m3).
 - **Groups / rules** replacing `Allowed` (§3).
 - **Multi-instance / room-aware router** before scaling past one server
   machine (see DEPLOY.md).
