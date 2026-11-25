@@ -439,7 +439,9 @@ func (m Model) handleKey(msg tea.KeyPressMsg) (tea.Model, tea.Cmd) {
 	case key.Matches(msg, k.Add):
 		return m.openAdd()
 	case key.Matches(msg, k.Pair):
-		return m.openPair()
+		if m.tab == tabAccess { // browsers are access members, listed there
+			return m.openPair()
+		}
 	case key.Matches(msg, k.Edit):
 		if mem, ok := m.selected(); ok {
 			return m.openEdit(mem)
