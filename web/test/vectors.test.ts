@@ -14,7 +14,7 @@ import {
   x25519FromEd25519,
 } from "../src/crypto/noise";
 import { authorizedKey, fingerprint, parseAuthorizedKey } from "../src/crypto/ssh";
-import { encodeExit, encodeSize, signInMessage } from "../src/proto/webproto";
+import { decodeFileMsg, encodeExit, encodeFileMsg, encodeFileStart, encodeSize, signInMessage } from "../src/proto/webproto";
 
 const v = JSON.parse(readFileSync(new URL("../../testdata/webproto/vectors.json", import.meta.url), "utf8"));
 
@@ -82,5 +82,10 @@ describe("frames", () => {
     expect(hex(encodeSize({ cols: 80, rows: 24 }))).toBe(v.frames.size_80x24);
     expect(hex(encodeExit(0))).toBe(v.frames.exit_0);
     expect(hex(encodeExit(-1))).toBe(v.frames["exit_-1"]);
+    expect(hex(encodeFileStart(7, 1234, "a.png"))).toBe(v.frames.file_start);
+    const msg = encodeFileMsg(7, new TextEncoder().encode("hi"));
+    expect(hex(msg)).toBe(v.frames.file_msg);
+    const d = decodeFileMsg(msg);
+    expect([d.id, new TextDecoder().decode(d.payload)]).toEqual([7, "hi"]);
   });
 });

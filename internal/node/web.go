@@ -122,8 +122,10 @@ func (w *webSession) run(size webproto.Size) {
 		}
 	}()
 
-	// Browser → PTY.
+	// Browser → PTY (and files to save).
+	files := newUploads()
 	go func() {
+		defer files.close()
 		for {
 			typ, p, err := w.nc.ReadFrame()
 			if err != nil {
@@ -141,6 +143,10 @@ func (w *webSession) run(size webproto.Size) {
 				}
 			case webproto.FramePing:
 				_ = w.nc.WriteFrame(webproto.FramePong, nil)
+			case webproto.FrameFileStart, webproto.FrameFileData, webproto.FrameFileEnd:
+				if rt, rp := files.handle(typ, p); rt != 0 {
+					_ = w.nc.WriteFrame(rt, rp)
+				}
 			}
 		}
 	}()
