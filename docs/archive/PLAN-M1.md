@@ -1,4 +1,8 @@
-# PLAN — tunn.sh
+# PLAN — tunn.sh (M1, archived)
+
+> **Archived.** This is the milestone-1 plan (agent / box roles), kept for
+> history. It is superseded by the M2 plan in [`../PLAN-M2.md`](../PLAN-M2.md),
+> which merges agent and box into a single kind of node.
 
 Status: P0–P4 implemented · Last updated: 2026-11-24
 
@@ -513,4 +517,4 @@ readers know they were considered and how the design accommodates them:
 | D10 | `connect` emits a tiny **`sh` bootstrapper**, run via `\| sh` | Caches the static Go binary under `~/.cache/tunn.sh/`; no package manager or manual install. |
 | D11 | "Big data never crosses tunn.sh" is policy, not transport | Keeps the central VM small and cheap. |
 | D12 | **Wish TUI is control plane only** (shows/copies `ssh -J` cmd) | Keeps all agent TTY traffic E2EE without breaking zero-install `ssh`. |
-| D13 | Reference deployment is **Fly.io: one machine + one volume, anycast on port 22** (free IPv6; dedicated IPv4 optional) | Port 22 is what makes `ssh tunn.sh` / `ssh -J tunn.sh` verbatim; a single machine keeps the in-memory mesh correct. See [DEPLOY.md](DEPLOY.md). |
+| D13 | Reference deployment is **Fly.io: one machine + one volume, anycast on port 22** (free IPv6; dedicated IPv4 optional) | Port 22 is what makes `ssh tunn.sh` / `ssh -J tunn.sh` verbatim; a single machine keeps the in-memory mesh correct. See [DEPLOY.md](../DEPLOY.md). |
