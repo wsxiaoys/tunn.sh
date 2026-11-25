@@ -2,7 +2,7 @@ package node
 
 import (
 	"errors"
-
+	"io"
 	"net"
 	"os"
 	"os/exec"
@@ -72,18 +72,60 @@ func (s *innerServer) serveWeb(c net.Conn) {
 		w.close()
 	}()
 
-	// The first frame opens the terminal.
+	// The first frame opens a terminal or a file session.
 	typ, p, err := nc.ReadFrame()
-	if err != nil || typ != webproto.FrameOpen {
-		return
-	}
-	size, err := webproto.DecodeSize(p)
 	if err != nil {
 		return
 	}
-	_ = c.SetDeadline(time.Time{})
-	w.run(size)
+	switch typ {
+	case webproto.FrameOpen:
+		size, err := webproto.DecodeSize(p)
+		if err != nil {
+			return
+		}
+		_ = c.SetDeadline(time.Time{})
+		w.run(size)
+	case webproto.FrameSFTP:
+		_ = c.SetDeadline(time.Time{})
+		_ = serveSFTP(&frameStream{nc: nc})
+	}
 }
+
+// frameStream is the byte stream of a web file session: FrameData both
+// ways (pings answered on the way). serveWeb closes the connection itself.
+type frameStream struct {
+	nc  *webnoise.Conn
+	buf []byte
+}
+
+func (f *frameStream) Read(p []byte) (int, error) {
+	for len(f.buf) == 0 {
+		typ, b, err := f.nc.ReadFrame()
+		if err != nil {
+			return 0, io.EOF // the browser went away
+		}
+		switch typ {
+		case webproto.FrameData:
+			f.buf = b
+		case webproto.FramePing:
+			_ = f.nc.WriteFrame(webproto.FramePong, nil)
+		}
+	}
+	n := copy(p, f.buf)
+	f.buf = f.buf[n:]
+	return n, nil
+}
+
+func (f *frameStream) Write(p []byte) (int, error) {
+	for i := 0; i < len(p); i += webproto.MaxData {
+		if err := f.nc.WriteFrame(webproto.FrameData, p[i:min(i+webproto.MaxData, len(p))]); err != nil {
+			return i, err
+		}
+	}
+	return len(p), nil
+}
+
+func (f *frameStream) Close() error { return nil }
 
 func (w *webSession) run(size webproto.Size) {
 	cmd := loginShell()
@@ -122,10 +164,8 @@ func (w *webSession) run(size webproto.Size) {
 		}
 	}()
 
-	// Browser → PTY (and files to save).
-	files := newUploads()
+	// Browser → PTY.
 	go func() {
-		defer files.close()
 		for {
 			typ, p, err := w.nc.ReadFrame()
 			if err != nil {
@@ -143,10 +183,6 @@ func (w *webSession) run(size webproto.Size) {
 				}
 			case webproto.FramePing:
 				_ = w.nc.WriteFrame(webproto.FramePong, nil)
-			case webproto.FrameFileStart, webproto.FrameFileData, webproto.FrameFileEnd:
-				if rt, rp := files.handle(typ, p); rt != 0 {
-					_ = w.nc.WriteFrame(rt, rp)
-				}
 			}
 		}
 	}()

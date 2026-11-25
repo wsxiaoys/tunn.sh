@@ -8,6 +8,10 @@ import (
 	"testing"
 	"time"
 
+	"bytes"
+	"github.com/pkg/sftp"
+	"os"
+	"path/filepath"
 	"tunn.sh/internal/proto"
 	"tunn.sh/internal/webnoise"
 	"tunn.sh/internal/webproto"
@@ -119,5 +123,56 @@ func TestWebTerminal(t *testing.T) {
 		if _, _, err := c.ReadFrame(); err != nil {
 			break
 		}
+	}
+}
+
+func TestWebSFTP(t *testing.T) {
+	home := t.TempDir()
+	t.Setenv("HOME", home)
+	srv := newInnerServer(hostKey(t), "")
+	_, dev, _ := ed25519.GenerateKey(rand.Reader)
+	srv.setKeys([]string{webnoise.AuthorizedKey(dev.Public().(ed25519.PublicKey))})
+
+	c, conn, err := dialWeb(t, srv, dev)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer conn.Close()
+	c.WriteFrame(webproto.FrameSFTP, nil)
+	fs := &frameStream{nc: c}
+	cl, err := sftp.NewClientPipe(fs, fs)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer cl.Close()
+
+	// Relative paths start at home; a big file crosses many frames.
+	data := bytes.Repeat([]byte("tunn"), 50_000)
+	if err := cl.MkdirAll(".cache/tunn.sh/uploads"); err != nil {
+		t.Fatal(err)
+	}
+	f, err := cl.OpenFile(".cache/tunn.sh/uploads/a.png", os.O_WRONLY|os.O_CREATE|os.O_EXCL)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if _, err := f.Write(data); err != nil {
+		t.Fatal(err)
+	}
+	f.Close()
+	got, err := os.ReadFile(filepath.Join(home, ".cache/tunn.sh/uploads/a.png"))
+	if err != nil || !bytes.Equal(got, data) {
+		t.Fatalf("saved %d bytes, %v", len(got), err)
+	}
+	if _, err := cl.OpenFile(".cache/tunn.sh/uploads/a.png", os.O_WRONLY|os.O_CREATE|os.O_EXCL); err == nil {
+		t.Fatal("O_EXCL overwrote an existing file")
+	}
+	if p, err := cl.RealPath(".cache"); err != nil || p != filepath.Join(home, ".cache") {
+		t.Fatalf("realpath = %q, %v", p, err)
+	}
+
+	// Revoking the key ends the session.
+	srv.setKeys(nil)
+	if _, err := cl.Stat("."); err == nil {
+		t.Fatal("session outlived its key")
 	}
 }

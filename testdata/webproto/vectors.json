@@ -57,8 +57,6 @@
   "frames": {
     "size_80x24": "00500018",
     "exit_0": "00000000",
-    "exit_-1": "ffffffff",
-    "file_start": "0000000700000000000004d2612e706e67",
-    "file_msg": "000000076869"
+    "exit_-1": "ffffffff"
   }
 }
