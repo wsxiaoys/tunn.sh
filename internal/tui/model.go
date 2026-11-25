@@ -53,7 +53,8 @@ const (
 	modeConfirmRevoke
 	modeConfirmClose
 	modeClosed
-	modePair // dialog: pair a browser (link, QR, approve)
+	modePair      // dialog: pair a browser (link, QR, approve)
+	modeAddDevice // dialog: choose ssh key or browser to add
 )
 
 // Form fields.
@@ -64,7 +65,7 @@ const (
 )
 
 type keyMap struct {
-	Tab, One, Two, Up, Down, Copy, Add, Pair, Edit, Reach, Revoke, Close, Help, Back, Quit key.Binding
+	Tab, One, Two, Up, Down, Copy, Add, Edit, Reach, Revoke, Close, Help, Back, Quit key.Binding
 }
 
 func defaultKeys() keyMap {
@@ -76,7 +77,6 @@ func defaultKeys() keyMap {
 		Down:   key.NewBinding(key.WithKeys("down", "j"), key.WithHelp("↓/j", "down")),
 		Copy:   key.NewBinding(key.WithKeys("space", " "), key.WithHelp("space", "copy")),
 		Add:    key.NewBinding(key.WithKeys("a", "+"), key.WithHelp("a", "add")),
-		Pair:   key.NewBinding(key.WithKeys("p"), key.WithHelp("p", "pair browser")),
 		Edit:   key.NewBinding(key.WithKeys("e"), key.WithHelp("e", "edit")),
 		Reach:  key.NewBinding(key.WithKeys("r"), key.WithHelp("r", "share")),
 		Revoke: key.NewBinding(key.WithKeys("d", "delete", "backspace"), key.WithHelp("d", "revoke")),
@@ -107,10 +107,11 @@ type Model struct {
 	w, h  int
 	now   time.Time
 
-	tab    tab
-	cursor int // selected row of the current tab
-	mode   mode
-	closed string // reason shown in modeClosed
+	tab       tab
+	cursor    int // selected row of the current tab
+	mode      mode
+	addChoice int    // devices add dialog: 0 ssh key, 1 browser
+	closed    string // reason shown in modeClosed
 
 	// Form (add or edit a key) for the tab it was opened in.
 	formTab   tab
@@ -347,6 +348,8 @@ func (m Model) handleKey(msg tea.KeyPressMsg) (tea.Model, tea.Cmd) {
 		return m.confirmKey(msg)
 	case modePair:
 		return m.pairKey(msg)
+	case modeAddDevice:
+		return m.addDeviceKey(msg)
 	case modeHelp:
 		if key.Matches(msg, m.keys.Quit) {
 			return m, tea.Quit
@@ -382,11 +385,10 @@ func (m Model) handleKey(msg tea.KeyPressMsg) (tea.Model, tea.Cmd) {
 	case key.Matches(msg, k.Copy):
 		return m.copyCmd()
 	case key.Matches(msg, k.Add):
-		return m.openAdd()
-	case key.Matches(msg, k.Pair):
-		if m.tab == tabDevices { // browsers are devices, listed there
-			return m.openPair()
+		if m.tab == tabDevices && m.pairReg != nil {
+			return m.openAddDevice()
 		}
+		return m.openAdd()
 	case key.Matches(msg, k.Edit):
 		if mem, ok := m.selected(); ok {
 			return m.openEdit(mem)
