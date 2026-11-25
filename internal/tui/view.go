@@ -8,8 +8,6 @@ import (
 	tea "charm.land/bubbletea/v2"
 	"charm.land/lipgloss/v2"
 
-	"tunn.sh/internal/mesh"
-	"tunn.sh/internal/proto"
 	"tunn.sh/internal/store"
 )
 
@@ -230,6 +228,9 @@ func (m Model) you(mem store.Member) string {
 	return mem.Name
 }
 
+// emptyHint explains the access model in one line.
+const emptyHint = "Admins reach every node; nodes reach each other only when the target is reachable by other nodes."
+
 func (m Model) machinesView(W int) string {
 	t := m.theme
 	cmd := func(s string) string { return t.Accent.UnsetBold().Render(s) }
@@ -239,27 +240,34 @@ func (m Model) machinesView(W int) string {
 			t.Bold.Render("No machines yet."),
 			"",
 			t.Muted.Render("1. Press ") + t.Key.Render("a") + t.Muted.Render(" and paste the machine's public key"),
-			t.Muted.Render("   (agent: the machine you work from — your own key works too; box: compute)"),
+			t.Muted.Render("   (your own key works too)"),
 			t.Muted.Render("2. On that machine run:"),
 			"   " + cmd(m.connectCmd()),
+			"",
+			lipgloss.NewStyle().Width(W).Render(t.Muted.Render("Machines run ") + cmd(m.connectCmd()) +
+				t.Muted.Render(". "+emptyHint)),
 		}, "\n")
 	}
 	cells := func(mem store.Member) ([]string, bool) {
-		n, on := m.online[mem.Name]
+		reach := "—"
+		if mem.Reachable {
+			reach = "✓"
+		}
+		n, on := m.onlineNode(mem)
 		if !on {
-			return []string{m.you(mem), mem.Role, "○ offline", ""}, false
+			return []string{m.you(mem), "○ offline", reach, ""}, false
 		}
 		info := n.Labels
-		if n.Mux != "" {
-			info = append([]string{n.Mux}, info...)
+		if f := strings.Fields(n.Shell); len(f) > 0 {
+			info = append([]string{f[0]}, info...)
 		}
 		if n.Streams > 0 {
 			info = append(info, fmt.Sprintf("%d attached", n.Streams))
 		}
-		return []string{m.you(mem), mem.Role, "● up " + formatDuration(m.now.Sub(n.Since)),
+		return []string{m.you(mem), "● up " + formatDuration(m.now.Sub(n.Since)), reach,
 			strings.Join(info, ", ")}, true
 	}
-	return m.table(W, []string{"NAME", "ROLE", "STATUS", "INFO"}, []int{18, 8, 14},
+	return m.table(W, []string{"NAME", "STATUS", "REACH", "INFO"}, []int{18, 14, 7},
 		cells, rows, func(mem store.Member) string { return m.machineDetail(mem, W) })
 }
 
@@ -267,12 +275,20 @@ func (m Model) machineDetail(mem store.Member, W int) string {
 	t := m.theme
 	cmd := t.Accent.UnsetBold()
 	row := func(label, val string) string { return t.Muted.Render(padRight(label, 10)) + val }
-	n, on := m.online[mem.Name]
+	n, on := m.onlineNode(mem)
 	var lines []string
 	if on {
 		lines = append(lines, row("connect", cmd.Render(m.jumpCmd(mem))+t.Muted.Render("  (E2EE)")))
 	} else {
 		lines = append(lines, row("start", cmd.Render(m.connectCmd())+t.Muted.Render("  (on "+mem.Name+")")))
+	}
+	reach := "admins only"
+	if mem.Reachable {
+		reach = "admins and other nodes"
+	}
+	lines = append(lines, row("reach", t.Text.Render(reach)+t.Muted.Render("  (r to toggle)")))
+	if on && n.Shell != "" {
+		lines = append(lines, row("shell", t.Text.Render(truncate(n.Shell, W-10))))
 	}
 	lines = append(lines, row("key", t.Text.Render(truncate(mem.Fingerprint(), W-10))))
 	if on && (n.BytesIn+n.BytesOut) > 0 {
@@ -289,7 +305,7 @@ func (m Model) accessView(W int) string {
 	}
 	return m.table(W, []string{"NAME", "ADDED", "KEY"}, []int{18, 12},
 		cells, m.admins(), func(store.Member) string {
-			return t.Muted.Render("These keys open this TUI and can ssh -J into every machine.")
+			return t.Muted.Render("These keys open this TUI and can ssh -J into every node.")
 		})
 }
 
@@ -311,7 +327,7 @@ func (m Model) formView(W int) string {
 
 	title := "Grant admin access to a key"
 	if nodeTab {
-		title = "Authorize a machine (agent / box)"
+		title = "Authorize a machine"
 	}
 	keyRow := label(fieldKey, "Public key") + m.inputs[fieldKey].View()
 	if m.editing != "" {
@@ -324,18 +340,14 @@ func (m Model) formView(W int) string {
 	}
 	lines := []string{t.Bold.Render(title), "", keyRow, label(fieldName, "Name") + m.inputs[fieldName].View()}
 	if nodeTab {
-		var opts []string
-		for i, r := range nodeRoles {
-			dot, st := "( )", t.Muted
-			if i == m.role {
-				dot, st = "(•)", t.Text
-				if m.focus == fieldRole {
-					st = t.Accent
-				}
-			}
-			opts = append(opts, st.Render(dot+" "+r))
+		box, st := "[ ]", t.Muted
+		if m.reach {
+			box, st = "[x]", t.Text
 		}
-		lines = append(lines, label(fieldRole, "Role")+strings.Join(opts, "   "))
+		if m.focus == fieldReach {
+			st = t.Accent
+		}
+		lines = append(lines, label(fieldReach, "Access")+st.Render(box+" reachable by other nodes"))
 	}
 	lines = append(lines, "")
 	switch {
@@ -343,11 +355,11 @@ func (m Model) formView(W int) string {
 		lines = append(lines, t.Bad.Render("✗ "+m.formErr))
 	case nodeTab:
 		lines = append(lines,
-			t.Muted.Render("agent: muxed terminal, reaches boxes · box: exec / scp / sftp"),
+			t.Muted.Render("Admins always reach it; check to let other nodes in too."),
 			"",
 			t.Muted.Render("Then on that machine: ")+t.Accent.UnsetBold().Render(m.connectCmd()))
 	default:
-		lines = append(lines, t.Muted.Render("These keys open this TUI and can ssh -J into every machine."))
+		lines = append(lines, t.Muted.Render("These keys open this TUI and can ssh -J into every node."))
 	}
 	return strings.Join(lines, "\n")
 }
@@ -375,8 +387,8 @@ func (m Model) confirmView(W int) string {
 	switch {
 	case m.tab == tabMachines && mem.Admin:
 		title, what = "Remove machine "+mem.Name+"?", "The key keeps admin access; only its tunnel closes."
-	case m.tab == tabAccess && mem.IsNode():
-		title, what = "Remove admin access from "+mem.Name+"?", "The key stays "+mem.Role+" "+mem.Name+"."
+	case m.tab == tabAccess && mem.Node:
+		title, what = "Remove admin access from "+mem.Name+"?", "The key stays node "+mem.Name+"."
 	}
 	if mem.Key == m.selfKey && m.tab == tabAccess {
 		what = "This is your own key: you will lose access to this TUI."
@@ -401,10 +413,11 @@ func (m Model) helpView(W int) string {
 	row := func(label, val string) string { return t.Muted.Render(padRight(label, 18)) + val }
 	j := m.jump
 	return strings.Join([]string{
-		row("attach to agent", cmd("ssh -J "+j+" agent")),
-		row("run on a box", cmd("ssh -J "+j+" box+<name> '<cmd>'")),
-		row("copy files", cmd("scp -J "+j+" file box+<name>:~/")),
+		row("log in", cmd("ssh -J "+j+" <name>")),
+		row("run a command", cmd("ssh -J "+j+" <name> '<cmd>'")),
+		row("copy files", cmd("scp -J "+j+" file <name>:~/")),
 		row("connect a machine", cmd(m.connectCmd())),
+		row("toggle reachable", t.Key.Render("r")+t.Muted.Render("  let other nodes in (admins always)")),
 		row("room info", cmd(m.sshCmd+" info")),
 		row("close room", t.Key.Render("x")+t.Muted.Render("  revokes every key")),
 		"",
@@ -427,8 +440,8 @@ func (m Model) footer(W int) string {
 		hints = []key.Binding{key.NewBinding(key.WithKeys("esc"), key.WithHelp("any key", "back")), k.Quit}
 	case modeForm:
 		hints = []key.Binding{key.NewBinding(key.WithKeys("tab"), key.WithHelp("tab", "next"))}
-		if m.focus == fieldRole {
-			hints = append(hints, key.NewBinding(key.WithKeys("space"), key.WithHelp("←/→", "agent/box")))
+		if m.focus == fieldReach {
+			hints = append(hints, key.NewBinding(key.WithKeys("space"), key.WithHelp("space", "toggle")))
 		}
 		hints = append(hints, key.NewBinding(key.WithKeys("enter"), key.WithHelp("enter", "save")), k.Back)
 	case modeClosed, modeConfirmClose, modeConfirmRevoke:
@@ -436,7 +449,7 @@ func (m Model) footer(W int) string {
 	default:
 		hints = []key.Binding{k.Add, k.Edit, k.Revoke, k.Help, k.Quit}
 		if m.tab == tabMachines {
-			hints = append([]key.Binding{k.Copy}, hints...)
+			hints = []key.Binding{k.Copy, k.Add, k.Edit, k.Reach, k.Revoke, k.Help, k.Quit}
 		}
 		if len(m.rows()) == 0 {
 			hints = []key.Binding{k.Copy, k.Add, k.Tab, k.Help, k.Quit}
@@ -456,27 +469,11 @@ func (m Model) footer(W int) string {
 	}
 	left := ""
 	if m.mode == modeNormal {
-		on := 0
-		for _, n := range m.online {
-			if n.Role == proto.RoleBox {
-				on++
-			}
-		}
-		left = t.Muted.Render(fmt.Sprintf("%d/%d boxes online", on, m.countRole(proto.RoleBox)))
+		left = t.Muted.Render(fmt.Sprintf("%d/%d nodes online", len(m.online), len(m.nodes())))
 	}
 	line := justify(left, right, W)
 	if lipgloss.Width(line) > W {
 		line = right
 	}
 	return rule + "\n" + line
-}
-
-func (m Model) countRole(role string) int {
-	n := 0
-	for _, mem := range m.room.Members {
-		if r, ok := mesh.NodeRole(mem); ok && r == role {
-			n++
-		}
-	}
-	return n
 }

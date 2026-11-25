@@ -1,6 +1,6 @@
 # PLAN — tunn.sh (M2)
 
-Status: **M2 planned** (docs only; no code yet) · M1 implemented ·
+Status: **M2 implemented** · M1 implemented ·
 Last updated: 2026-11-25
 
 **No backward compatibility.** The control protocol, room files and CLI are a
@@ -315,7 +315,8 @@ line.
   `agent`, `agent+<name>`, `box+<name>` are gone. `ErrAmbiguous` goes away.
 - **Caveat — bare names and ssh_config.** `ssh -J` sends the *resolved*
   `HostName`. If the user's `~/.ssh/config` has a `Host gpu-1` entry (or a
-  `Host *` rewriting `HostName`), the forward target changes. Document it;
+  `Host *` rewriting `HostName`), the forward target changes. Documented in
+  `ssh tunn.sh help`;
   the `box+` prefix was immune to this. Consider keeping an explicit
   `node+<name>` form if it bites.
 - **`--shell` plumbing.** `connect`'s argument string arrives as one SSH exec
@@ -337,23 +338,23 @@ line.
 - [x] Archive the M1 plan (`docs/archive/PLAN-M1.md`) and write this plan.
 
 ### M2.1 — Unified node model (server)
-- [ ] Store: `node` / `reachable`, tests.
-- [ ] Derived names (§1.4): key comment, first-connect hostname, fallback, `-N` suffixes, `name_auto`, single-DNS-label name rule.
-- [ ] `Allowed()`; `Resolve` and `CallerKeys` built on it; `keys` push on reachable change.
-- [ ] Bare-name addressing (`agent` / `box+` forms removed).
-- [ ] `info`: one list, filtered by `Allowed`.
+- [x] Store: `node` / `reachable`, tests.
+- [x] Derived names (§1.4): key comment, first-connect hostname, fallback, `-N` suffixes, `name_auto`, single-DNS-label name rule.
+- [x] `Allowed()`; `Resolve` and `CallerKeys` built on it; `keys` push on reachable change.
+- [x] Bare-name addressing (`agent` / `box+` forms removed).
+- [x] `info`: one list, filtered by `Allowed`.
 
 ### M2.2 — Node binary
-- [ ] Single session handler (shell / exec / sftp everywhere); remove mux detection and `TUNN_MUX`.
-- [ ] `--shell` / `TUNN_SHELL`: bootstrapper forwarding, quoting, daemon persistence.
-- [ ] Connect line: `as <name> (reachable)`.
-- [ ] `hello.shell` replaces `hello.mux`; server stores and displays it.
+- [x] Single session handler (shell / exec / sftp everywhere); remove mux detection and `TUNN_MUX`.
+- [x] `--shell` / `TUNN_SHELL`: bootstrapper forwarding, quoting, daemon persistence.
+- [x] Connect line: `as <name> (reachable)`.
+- [x] `hello.shell` replaces `hello.mux`; server stores and displays it.
 
 ### M2.3 — TUI
-- [ ] Reachable checkbox + `r` toggle, REACH column, INFO with shell, copy.
+- [x] Reachable checkbox + `r` toggle, REACH column, INFO with shell, copy.
 
 ### M2.4 — Tests & docs
-- [ ] e2e: drop `TestAgentTmux` and `TUNN_MUX=shell`; add reachable on/off
+- [x] e2e: drop `TestAgentTmux` and `TUNN_MUX=shell`; add reachable on/off
       matrix, `--shell` login vs exec, bare-name targets.
 - [x] Update `DEPLOY.md` cross-references.
 

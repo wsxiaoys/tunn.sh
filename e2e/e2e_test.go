@@ -1,6 +1,6 @@
 // Package e2e drives the whole mesh with stock OpenSSH: it builds the tunn.sh
-// server and node binaries, starts the server, connects a box and an agent
-// with `ssh … connect | sh`, and then uses `ssh -J`, `scp -J` and `sftp -J`
+// server and node binaries, starts the server, connects nodes with
+// `ssh … connect | sh`, and then uses `ssh -J`, `scp -J` and `sftp -J`
 // exactly as a user or coding agent would.
 //
 // Requires ssh, ssh-keygen, scp and sftp on PATH.
@@ -21,6 +21,8 @@ import (
 	"syscall"
 	"testing"
 	"time"
+
+	"tunn.sh/internal/store"
 )
 
 var serverBin, clientBin string
@@ -91,16 +93,29 @@ func freePort(t *testing.T) int {
 	return l.Addr().(*net.TCPAddr).Port
 }
 
-// newMesh starts a server with one room: admin, agent "mac", box "gpu".
-func newMesh(t *testing.T) *mesh { return newMeshWith(t, "") }
+// member is a room-file member (M2 format).
+type member struct {
+	Name      string `json:"name"`
+	NameAuto  bool   `json:"name_auto,omitempty"`
+	Key       string `json:"key"`
+	Node      bool   `json:"node,omitempty"`
+	Reachable bool   `json:"reachable,omitempty"`
+	Admin     bool   `json:"admin,omitempty"`
+}
 
-// newMeshWith is newMesh where the admin key also has a node role.
-func newMeshWith(t *testing.T, adminNodeRole string) *mesh {
+// newMesh starts a server with one room: admin "admin", node "mac"
+// (reachable by admins only), node "gpu" (reachable by other nodes).
+func newMesh(t *testing.T) *mesh {
+	return newMeshWith(t, func(ms []member) []member { return ms })
+}
+
+// newMeshWith is newMesh with the room's members adjusted by edit.
+func newMeshWith(t *testing.T, edit func([]member) []member) *mesh {
 	t.Helper()
 	m := &mesh{t: t, dir: t.TempDir(), port: freePort(t),
 		cfg: map[string]string{}, pub: map[string]string{}, logs: map[string]*syncBuf{}}
 
-	for _, id := range []string{"admin", "agent", "box", "stranger"} {
+	for _, id := range []string{"admin", "mac", "gpu", "auto", "stranger"} {
 		key := filepath.Join(m.dir, id)
 		run(t, "ssh-keygen", "-t", "ed25519", "-N", "", "-q", "-C", id+"@e2e", "-f", key)
 		b, _ := os.ReadFile(key + ".pub")
@@ -121,20 +136,15 @@ Host *
 		m.cfg[id] = cfg
 	}
 
-	type member struct {
-		Name  string `json:"name"`
-		Key   string `json:"key"`
-		Role  string `json:"role,omitempty"`
-		Admin bool   `json:"admin,omitempty"`
-	}
 	strip := func(k string) string { f := strings.Fields(k); return f[0] + " " + f[1] }
 	room := map[string]any{
 		"id": "test-room-01",
-		"members": []member{
-			{"admin", strip(m.pub["admin"]), adminNodeRole, true},
-			{"mac", strip(m.pub["agent"]), "agent", false},
-			{"gpu", strip(m.pub["box"]), "box", false},
-		},
+		"members": edit([]member{
+			{Name: "admin", Key: strip(m.pub["admin"]), Admin: true},
+			{Name: "mac", Key: strip(m.pub["mac"]), Node: true},
+			{Name: "gpu", Key: strip(m.pub["gpu"]), Node: true, Reachable: true},
+			{Name: "node-auto", NameAuto: true, Key: strip(m.pub["auto"]), Node: true},
+		}),
 	}
 	b, _ := json.Marshal(room)
 	data := filepath.Join(m.dir, "data")
@@ -195,9 +205,16 @@ Host *
 // connect runs `ssh tunnsrv connect | sh` as identity and waits for it.
 func (m *mesh) connect(id string, extraEnv ...string) *exec.Cmd {
 	m.t.Helper()
+	return m.connectArgs(id, "", extraEnv...)
+}
+
+// connectArgs is connect with flags, as typed in a local shell after
+// `ssh tunnsrv connect`.
+func (m *mesh) connectArgs(id, flags string, extraEnv ...string) *exec.Cmd {
+	m.t.Helper()
 	log := &syncBuf{}
 	m.logs[id] = log
-	cmd := exec.Command("sh", "-c", fmt.Sprintf("ssh -F %s %s connect | sh", m.cfg[id], host))
+	cmd := exec.Command("sh", "-c", fmt.Sprintf("ssh -F %s %s connect %s | sh", m.cfg[id], host, flags))
 	cmd.Env = append(os.Environ(),
 		"TUNN_SSH=ssh -F "+m.cfg[id],
 		"TUNN_CACHE="+filepath.Join(m.dir, "cache-"+id))
@@ -261,23 +278,31 @@ func run(t *testing.T, name string, args ...string) {
 
 func TestMesh(t *testing.T) {
 	m := newMesh(t)
-	m.connect("box")
-	m.connect("agent", "TUNN_MUX=shell")
+	m.connect("gpu")
+	m.connect("mac")
+	if !strings.Contains(m.logs["gpu"].String(), "as gpu  (reachable)") ||
+		!strings.Contains(m.logs["mac"].String(), "as mac  (admins only)") {
+		t.Fatalf("connect lines:\n%s\n%s", m.logs["gpu"], m.logs["mac"])
+	}
 
 	t.Run("info", func(t *testing.T) {
 		r := m.run("admin", "ssh", "", host, "info")
-		if r.code != 0 || !strings.Contains(r.stdout, "gpu") || !strings.Contains(r.stdout, "online") ||
-			!strings.Contains(r.stdout, "mac") || !strings.Contains(r.stdout, "ssh -J tunnsrv box+gpu") {
+		if r.code != 0 || !strings.Contains(r.stdout, "ssh -J tunnsrv gpu") ||
+			!strings.Contains(r.stdout, "ssh -J tunnsrv mac") || !strings.Contains(r.stdout, "node-auto") {
 			t.Fatalf("admin info: %+v", r)
 		}
-		r = m.run("agent", "ssh", "", host, "info")
-		if r.code != 0 || !strings.Contains(r.stdout, "gpu") || strings.Contains(r.stdout, "agent:") {
-			t.Fatalf("agent info should list boxes only: %+v", r)
+		// A node sees only the nodes it can reach.
+		r = m.run("mac", "ssh", "", host, "info")
+		if r.code != 0 || !strings.Contains(r.stdout, "ssh -J tunnsrv gpu") ||
+			strings.Contains(r.stdout, "ssh -J tunnsrv mac") || strings.Contains(r.stdout, "node-auto") {
+			t.Fatalf("mac info: %+v", r)
 		}
-		for _, id := range []string{"box", "stranger"} {
-			if r := m.run(id, "ssh", "", host, "info"); r.code == 0 {
-				t.Fatalf("%s info should be denied: %+v", id, r)
-			}
+		r = m.run("gpu", "ssh", "", host, "info")
+		if r.code != 0 || strings.Contains(r.stdout, "ssh -J") || !strings.Contains(r.stdout, "(none") {
+			t.Fatalf("gpu info: %+v", r)
+		}
+		if r := m.run("stranger", "ssh", "", host, "info"); r.code == 0 {
+			t.Fatalf("stranger info should be denied: %+v", r)
 		}
 	})
 
@@ -287,37 +312,44 @@ func TestMesh(t *testing.T) {
 			t.Fatal(err)
 		}
 		for _, platform := range []string{"linux/amd64", "linux/arm64", "darwin/arm64"} {
-			r := m.run("agent", "ssh", "", host, "download", platform)
+			r := m.run("mac", "ssh", "", host, "download", platform)
 			if r.code != 0 || !bytes.Equal([]byte(r.stdout), want) {
 				t.Fatalf("download %s: code=%d bytes=%d", platform, r.code, len(r.stdout))
 			}
 		}
-		r := m.run("agent", "ssh", "", host, "download", "windows/amd64")
+		r := m.run("mac", "ssh", "", host, "download", "windows/amd64")
 		if r.code == 0 || !strings.Contains(r.stderr, "no tunn client for windows/amd64") {
 			t.Fatalf("download windows/amd64 should fail: %+v", r)
 		}
 	})
 
 	t.Run("exec", func(t *testing.T) {
-		for _, id := range []string{"agent", "admin"} {
-			r := m.run(id, "ssh", "", "-J", host, "box+gpu", "echo out; echo err >&2; exit 7")
+		for _, c := range []struct{ id, target string }{{"mac", "gpu"}, {"admin", "gpu"}, {"admin", "mac"}} {
+			r := m.run(c.id, "ssh", "", "-J", host, c.target, "echo out; echo err >&2; exit 7")
 			if r.stdout != "out\n" || r.stderr != "err\n" || r.code != 7 {
-				t.Fatalf("%s exec: %+v", id, r)
+				t.Fatalf("%s → %s exec: %+v", c.id, c.target, r)
 			}
 		}
 	})
 
 	t.Run("stdin script", func(t *testing.T) {
-		r := m.run("agent", "ssh", "echo $((6*7))\nexit 0\n", "-J", host, "box+gpu", "sh -s")
+		r := m.run("mac", "ssh", "echo $((6*7))\nexit 0\n", "-J", host, "gpu", "sh -s")
 		if r.code != 0 || strings.TrimSpace(r.stdout) != "42" {
 			t.Fatalf("sh -s: %+v", r)
 		}
 	})
 
 	t.Run("pty", func(t *testing.T) {
-		r := m.run("agent", "ssh", "", "-tt", "-J", host, "box+gpu", "test -t 0 && echo tty-$TERM")
+		r := m.run("mac", "ssh", "", "-tt", "-J", host, "gpu", "test -t 0 && echo tty-$TERM")
 		if r.code != 0 || !strings.Contains(r.stdout, "tty-") {
 			t.Fatalf("pty exec: %+v", r)
+		}
+	})
+
+	t.Run("login shell", func(t *testing.T) {
+		r := m.run("admin", "ssh", "echo AG$((40+2))\nexit\n", "-tt", "-J", host, "mac")
+		if !strings.Contains(r.stdout, "AG42") {
+			t.Fatalf("login: %+v", r)
 		}
 	})
 
@@ -327,10 +359,10 @@ func TestMesh(t *testing.T) {
 		os.WriteFile(src, payload, 0o600)
 		remote := filepath.Join(m.dir, "remote.bin")
 		back := filepath.Join(m.dir, "back.bin")
-		if r := m.run("agent", "scp", "", "-J", host, src, "box+gpu:"+remote); r.code != 0 {
+		if r := m.run("mac", "scp", "", "-J", host, src, "gpu:"+remote); r.code != 0 {
 			t.Fatalf("scp in: %+v", r)
 		}
-		if r := m.run("agent", "scp", "", "-J", host, "box+gpu:"+remote, back); r.code != 0 {
+		if r := m.run("mac", "scp", "", "-J", host, "gpu:"+remote, back); r.code != 0 {
 			t.Fatalf("scp out: %+v", r)
 		}
 		if got, _ := os.ReadFile(back); !bytes.Equal(got, payload) {
@@ -340,11 +372,11 @@ func TestMesh(t *testing.T) {
 
 	t.Run("scp home and rsync", func(t *testing.T) {
 		name := fmt.Sprintf(".tunn-e2e-%d", time.Now().UnixNano())
-		defer m.run("agent", "ssh", "", "-J", host, "box+gpu", "rm -rf ~/"+name+" ~/"+name+".d")
-		if r := m.run("agent", "scp", "", "-J", host, m.cfg["agent"], "box+gpu:~/"+name); r.code != 0 {
+		defer m.run("mac", "ssh", "", "-J", host, "gpu", "rm -rf ~/"+name+" ~/"+name+".d")
+		if r := m.run("mac", "scp", "", "-J", host, m.cfg["mac"], "gpu:~/"+name); r.code != 0 {
 			t.Fatalf("scp ~/: %+v", r)
 		}
-		if r := m.run("agent", "ssh", "", "-J", host, "box+gpu", "test -f ~/"+name); r.code != 0 {
+		if r := m.run("mac", "ssh", "", "-J", host, "gpu", "test -f ~/"+name); r.code != 0 {
 			t.Fatalf("file not in home: %+v", r)
 		}
 		if _, err := exec.LookPath("rsync"); err != nil {
@@ -353,45 +385,38 @@ func TestMesh(t *testing.T) {
 		src := filepath.Join(m.dir, "tree")
 		os.MkdirAll(filepath.Join(src, "sub"), 0o700)
 		os.WriteFile(filepath.Join(src, "sub", "f"), []byte("rsync"), 0o600)
-		cmd := exec.Command("rsync", "-az", "-e", "ssh -F "+m.cfg["agent"]+" -J "+host, src+"/", "box+gpu:"+name+".d/")
+		cmd := exec.Command("rsync", "-az", "-e", "ssh -F "+m.cfg["mac"]+" -J "+host, src+"/", "gpu:"+name+".d/")
 		if out, err := cmd.CombinedOutput(); err != nil {
 			t.Fatalf("rsync: %v\n%s", err, out)
 		}
-		if r := m.run("agent", "ssh", "", "-J", host, "box+gpu", "cat ~/"+name+".d/sub/f"); r.stdout != "rsync" {
+		if r := m.run("mac", "ssh", "", "-J", host, "gpu", "cat ~/"+name+".d/sub/f"); r.stdout != "rsync" {
 			t.Fatalf("rsync result: %+v", r)
 		}
 	})
 
 	t.Run("sftp", func(t *testing.T) {
 		dir := filepath.Join(m.dir, "sftpdir")
-		batch := fmt.Sprintf("mkdir %s\nput %s %s/x\nls %s\n", dir, m.cfg["agent"], dir, dir)
+		batch := fmt.Sprintf("mkdir %s\nput %s %s/x\nls %s\n", dir, m.cfg["mac"], dir, dir)
 		bf := filepath.Join(m.dir, "batch")
 		os.WriteFile(bf, []byte(batch), 0o600)
-		r := m.run("agent", "sftp", "", "-J", host, "-b", bf, "box+gpu")
+		r := m.run("admin", "sftp", "", "-J", host, "-b", bf, "mac")
 		if r.code != 0 || !strings.Contains(r.stdout, "/x") {
 			t.Fatalf("sftp: %+v", r)
 		}
 	})
 
-	t.Run("agent attach", func(t *testing.T) {
-		r := m.run("admin", "ssh", "echo AG$((40+2))\nexit\n", "-tt", "-J", host, "agent")
-		if !strings.Contains(r.stdout, "AG42") {
-			t.Fatalf("agent attach: %+v", r)
-		}
-		r = m.run("admin", "ssh", "", "-J", host, "agent", "echo hi")
-		if r.code == 0 || strings.Contains(r.stdout, "hi") || !strings.Contains(r.stderr, "only the terminal attach") {
-			t.Fatalf("agent exec must be refused: %+v", r)
-		}
-	})
-
 	t.Run("permissions", func(t *testing.T) {
 		for _, c := range []struct{ id, target string }{
-			{"box", "box+gpu"}, // boxes can't see each other
-			{"box", "agent"},   // nor the agent
-			{"agent", "agent"}, // agents can't attach to agents
-			{"stranger", "box+gpu"},
-			{"admin", "box+nope"},
+			{"gpu", "mac"},  // mac is admins-only
+			{"gpu", "gpu"},  // not even itself
+			{"mac", "mac"},  // ditto
+			{"gpu", "nope"}, // unknown names look the same as denied ones
+			{"stranger", "gpu"},
+			{"admin", "node-auto"}, // offline
+			{"admin", "nope"},
 			{"admin", "example.com"},
+			{"admin", "agent"}, // M1 forms are gone
+			{"admin", "box+gpu"},
 		} {
 			r := m.run(c.id, "ssh", "", "-J", host, c.target, "echo pwned")
 			if r.code == 0 || strings.Contains(r.stdout, "pwned") {
@@ -412,7 +437,7 @@ func TestMesh(t *testing.T) {
 	t.Run("relay is blind", func(t *testing.T) {
 		// The server must never see inner plaintext; its log must not
 		// contain anything we sent through the tunnel.
-		m.run("agent", "ssh", "", "-J", host, "box+gpu", "echo SECRET-PLAINTEXT-123")
+		m.run("mac", "ssh", "", "-J", host, "gpu", "echo SECRET-PLAINTEXT-123")
 		if strings.Contains(m.logs["server"].String(), "SECRET-PLAINTEXT") {
 			t.Fatal("plaintext leaked into server log")
 		}
@@ -423,9 +448,9 @@ func TestMesh(t *testing.T) {
 // exits instead of fighting for the slot.
 func TestReplaceAndReconnect(t *testing.T) {
 	m := newMesh(t)
-	first := m.connect("box")
-	firstLog := m.logs["box"]
-	m.connect("box")
+	first := m.connect("gpu")
+	firstLog := m.logs["gpu"]
+	m.connect("gpu")
 	done := make(chan error, 1)
 	go func() { done <- first.Wait() }()
 	select {
@@ -436,12 +461,12 @@ func TestReplaceAndReconnect(t *testing.T) {
 	if !strings.Contains(firstLog.String(), "replaced") {
 		t.Fatalf("replaced node log:\n%s", firstLog)
 	}
-	r := m.run("agent", "ssh", "", "-J", host, "box+gpu", "echo still-here")
+	r := m.run("mac", "ssh", "", "-J", host, "gpu", "echo still-here")
 	if strings.TrimSpace(r.stdout) != "still-here" {
 		t.Fatalf("exec after replace: %+v", r)
 	}
 	// The cached binary and host key are reused.
-	entries, _ := os.ReadDir(filepath.Join(m.dir, "cache-box"))
+	entries, _ := os.ReadDir(filepath.Join(m.dir, "cache-gpu"))
 	var names []string
 	for _, e := range entries {
 		names = append(names, e.Name())
@@ -451,54 +476,81 @@ func TestReplaceAndReconnect(t *testing.T) {
 	}
 }
 
-// The agent attach is create-or-attach on a dedicated tmux socket: the
-// session outlives the SSH connection and the next attach resumes it.
-func TestAgentTmux(t *testing.T) {
-	// tmux refuses to start when TERM is "dumb" (as on some CI runners).
-	t.Setenv("TERM", "xterm-256color")
-	tmux, err := exec.LookPath("tmux")
-	if err != nil {
-		t.Skip("tmux not installed")
+// `connect --shell` replaces plain interactive logins only; exec is
+// untouched. TUNN_SHELL on the sh side does the same; the flag wins.
+func TestConnectShell(t *testing.T) {
+	m := newMesh(t)
+	// As typed by a user: ssh joins the words, the server re-assembles them.
+	m.connectArgs("gpu", `--shell 'echo CUSTOM-LOGIN $((20+1))'`)
+	m.connectArgs("mac", `--shell 'echo FLAG-WINS'`, "TUNN_SHELL=echo ENV-SHELL")
+	if !strings.Contains(m.logs["gpu"].String(), "shell: echo CUSTOM-LOGIN $((20+1))") {
+		t.Fatalf("connect line:\n%s", m.logs["gpu"])
+	}
+
+	r := m.run("admin", "ssh", "", "-tt", "-J", host, "gpu")
+	if !strings.Contains(r.stdout, "CUSTOM-LOGIN 21") {
+		t.Fatalf("--shell login: %+v", r)
+	}
+	r = m.run("admin", "ssh", "", "-J", host, "gpu", "echo plain")
+	if r.code != 0 || r.stdout != "plain\n" {
+		t.Fatalf("exec must ignore --shell: %+v", r)
+	}
+	// An explicit command with a pty still gets a plain shell.
+	r = m.run("admin", "ssh", "", "-tt", "-J", host, "gpu", "echo explicit")
+	if !strings.Contains(r.stdout, "explicit") || strings.Contains(r.stdout, "CUSTOM") {
+		t.Fatalf("explicit command: %+v", r)
+	}
+	r = m.run("admin", "ssh", "", "-tt", "-J", host, "mac")
+	if !strings.Contains(r.stdout, "FLAG-WINS") {
+		t.Fatalf("flag vs TUNN_SHELL: %+v", r)
+	}
+
+	// TUNN_SHELL alone.
+	m2 := newMesh(t)
+	m2.connect("gpu", "TUNN_SHELL=echo ENV-SHELL")
+	r = m2.run("admin", "ssh", "", "-tt", "-J", host, "gpu")
+	if !strings.Contains(r.stdout, "ENV-SHELL") {
+		t.Fatalf("TUNN_SHELL login: %+v", r)
+	}
+}
+
+// An automatically named node takes its hostname on first connect.
+func TestFirstConnectNaming(t *testing.T) {
+	hn, _ := os.Hostname()
+	want := normalizeHost(hn)
+	if want == "" || want == "admin" || want == "mac" || want == "gpu" {
+		t.Skipf("hostname %q not usable for this test", hn)
 	}
 	m := newMesh(t)
-	tmpdir, err := os.MkdirTemp("", "tunn-tmux") // short path: unix socket limit
-	if err != nil {
-		t.Fatal(err)
+	m.connect("auto")
+	if !strings.Contains(m.logs["auto"].String(), "as "+want+" ") {
+		t.Fatalf("connect line (want %q):\n%s", want, m.logs["auto"])
 	}
-	t.Cleanup(func() {
-		c := exec.Command(tmux, "-L", "tunn", "kill-server")
-		c.Env = append(os.Environ(), "TMUX_TMPDIR="+tmpdir)
-		c.Run()
-		os.RemoveAll(tmpdir)
-	})
-	m.connect("agent", "TUNN_MUX=tmux", "TMUX_TMPDIR="+tmpdir)
-
-	marker := filepath.Join(m.dir, "first-attach")
-	r := m.run("admin", "ssh", "touch "+marker+"; tmux detach\n", "-tt", "-J", host, "agent")
-	if _, err := os.Stat(marker); err != nil {
-		t.Fatalf("first attach did not run in the session: %+v", r)
+	if r := m.run("admin", "ssh", "", "-J", host, want, "echo named"); r.stdout != "named\n" {
+		t.Fatalf("exec by hostname name: %+v", r)
 	}
-	has := exec.Command(tmux, "-L", "tunn", "has-session", "-t", "default")
-	has.Env = append(os.Environ(), "TMUX_TMPDIR="+tmpdir)
-	if err := has.Run(); err != nil {
-		t.Fatalf("tmux session did not survive the disconnect: %v", err)
-	}
-	r = m.run("admin", "ssh", "tmux display -p 'sessions=#{server_sessions}' ; tmux detach\n", "-tt", "-J", host, "agent")
-	if !strings.Contains(r.stdout, "sessions=1") {
-		t.Fatalf("second attach should resume the same session: %+v", r)
+	b, _ := os.ReadFile(filepath.Join(m.dir, "data", "room-test-room-01.json"))
+	if strings.Contains(string(b), "name_auto") {
+		t.Fatalf("name should be frozen:\n%s", b)
 	}
 }
 
-// One key, node role + admin: the admin's own laptop is also the agent. It connects
-// as the agent and the same key then attaches to it.
-func TestAdminKeyIsAgent(t *testing.T) {
-	m := newMeshWith(t, "agent")
-	m.connect("admin", "TUNN_MUX=shell")
-	if !strings.Contains(m.logs["admin"].String(), "as agent  admin") {
+// One key, node + admin: the admin's own laptop is also a node. It connects
+// and the same key then logs into it.
+func TestAdminKeyIsNode(t *testing.T) {
+	m := newMeshWith(t, func(ms []member) []member {
+		ms[0].Node = true
+		return ms
+	})
+	m.connect("admin")
+	if !strings.Contains(m.logs["admin"].String(), "as admin  (admins only)") {
 		t.Fatalf("connect log:\n%s", m.logs["admin"])
 	}
-	r := m.run("admin", "ssh", "echo SELF$((20+1))\nexit\n", "-tt", "-J", host, "agent")
+	r := m.run("admin", "ssh", "echo SELF$((20+1))\nexit\n", "-tt", "-J", host, "admin")
 	if !strings.Contains(r.stdout, "SELF21") {
-		t.Fatalf("self attach: %+v", r)
+		t.Fatalf("self login: %+v", r)
 	}
 }
+
+// normalizeHost mirrors store.NormalizeName for the hostname.
+func normalizeHost(h string) string { return store.NormalizeName(h) }

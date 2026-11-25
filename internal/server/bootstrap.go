@@ -178,8 +178,9 @@ const noClientScript = "#!/bin/sh\necho 'tunn.sh: this server has no tunn client
 // itself (no curl needed), verifies its checksum, and execs `tunn connect`.
 //
 // TUNN_SSH overrides the ssh command (default "ssh"), e.g.
-// `ssh tunn.sh connect | TUNN_SSH='ssh -i ~/.ssh/node' sh`.
-func bootstrapScript(pub Public, clients *clientSet, daemon bool) string {
+// `ssh tunn.sh connect | TUNN_SSH='ssh -i ~/.ssh/node' sh`; TUNN_SHELL is
+// the --shell default (the connect flag wins).
+func bootstrapScript(pub Public, clients *clientSet, opts connectOpts) string {
 	if clients == nil || clients.empty() {
 		return noClientScript
 	}
@@ -205,8 +206,11 @@ func bootstrapScript(pub Public, clients *clientSet, daemon bool) string {
 		sshArgs = "-p " + pub.Port + " " + pub.Host
 	}
 	extra := ""
-	if daemon {
-		extra = " --daemon"
+	if opts.daemon {
+		extra += " --daemon"
+	}
+	if opts.shell != "" {
+		extra += " --shell " + shq(opts.shell)
 	}
 
 	return `#!/bin/sh
@@ -250,7 +254,7 @@ TUNN_SSH=$ssh_cmd TUNN_CACHE=$cache exec "$bin" connect --server ` + shq(server)
 func deniedScript(pub Public, key string) string {
 	return `#!/bin/sh
 cat >&2 <<'EOF'
-tunn.sh: this machine's SSH key is not authorized as an agent or box.
+tunn.sh: this machine's SSH key is not authorized as a node.
 Ask a room admin to authorize it in "` + pub.SSH() + `" ([1] machines → a):
 
   ` + key + `

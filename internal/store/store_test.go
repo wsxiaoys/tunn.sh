@@ -25,6 +25,12 @@ func newKey(t *testing.T) string {
 	return KeyString(pk)
 }
 
+var (
+	nodeOnly  = Access{Node: true}
+	reachable = Access{Node: true, Reachable: true}
+	adminOnly = Access{Admin: true}
+)
+
 func TestRoomLifecycle(t *testing.T) {
 	dir := filepath.Join(t.TempDir(), "data")
 	s, err := Open(dir)
@@ -33,35 +39,38 @@ func TestRoomLifecycle(t *testing.T) {
 	}
 	admin, box := newKey(t), newKey(t)
 
-	room, err := s.CreateRoom(admin)
+	room, err := s.CreateRoom(admin + " meng@MacBook-Pro.local")
 	if err != nil {
 		t.Fatal(err)
 	}
-	if r, m, _ := s.Lookup(admin); r.ID != room.ID || !m.Admin || m.IsNode() {
+	r, m, _ := s.Lookup(admin)
+	if r.ID != room.ID || !m.Admin || m.Node || m.Name != "macbook-pro" || !m.NameAuto {
 		t.Fatalf("creator: %+v", m)
 	}
 	if _, err := s.CreateRoom(admin); !errors.Is(err, ErrRoomCreated) {
 		t.Fatalf("second CreateRoom: %v", err)
 	}
-	if _, err := s.AddMember(room.ID, box+" me@gpu-1", "gpu-1", "box", false); err != nil {
+	if _, err := s.AddMember(room.ID, box+" me@gpu-1", "gpu-1", reachable); err != nil {
 		t.Fatal(err)
 	}
 	for _, c := range []struct {
-		key, name, role string
-		admin           bool
-		want            error
+		key, name string
+		a         Access
+		want      error
 	}{
-		{box, "other", "box", false, ErrKeyTaken},
-		{newKey(t), "gpu-1", "box", false, ErrNameTaken},
-		{newKey(t), "Bad Name", "box", false, ErrBadName},
-		{newKey(t), "x", "root", false, ErrBadRole},
-		{newKey(t), "x", "", false, ErrNoAccess},
+		{box, "other", nodeOnly, ErrKeyTaken},
+		{newKey(t), "gpu-1", nodeOnly, ErrNameTaken},
+		{newKey(t), "Bad Name", nodeOnly, ErrBadName},
+		{newKey(t), "a.b", nodeOnly, ErrBadName},
+		{newKey(t), "a_b", nodeOnly, ErrBadName},
+		{newKey(t), "trailing-", nodeOnly, ErrBadName},
+		{newKey(t), "x", Access{Reachable: true}, ErrNoAccess},
 	} {
-		if _, err := s.AddMember(room.ID, c.key, c.name, c.role, c.admin); !errors.Is(err, c.want) {
+		if _, err := s.AddMember(room.ID, c.key, c.name, c.a); !errors.Is(err, c.want) {
 			t.Errorf("AddMember(%s): %v, want %v", c.name, err, c.want)
 		}
 	}
-	if _, err := s.AddMember(room.ID, "not a key", "y", "box", false); err == nil {
+	if _, err := s.AddMember(room.ID, "not a key", "y", nodeOnly); err == nil {
 		t.Error("invalid key accepted")
 	}
 
@@ -74,11 +83,11 @@ func TestRoomLifecycle(t *testing.T) {
 		t.Fatal(err)
 	}
 	r, m, ok := s2.Lookup(box)
-	if !ok || r.ID != room.ID || m.Name != "gpu-1" || m.Role != "box" || m.Admin {
+	if !ok || r.ID != room.ID || m.Name != "gpu-1" || !m.Node || !m.Reachable || m.Admin || m.NameAuto {
 		t.Fatalf("reload lookup: %v %+v %+v", ok, r, m)
 	}
 
-	if _, err := s2.RemoveMember(room.ID, "admin"); !errors.Is(err, ErrLastAdmin) {
+	if _, err := s2.RemoveMember(room.ID, "macbook-pro"); !errors.Is(err, ErrLastAdmin) {
 		t.Fatalf("removing last admin: %v", err)
 	}
 	if _, err := s2.RemoveMember(room.ID, "gpu-1"); err != nil {
@@ -101,57 +110,138 @@ func TestRoomLifecycle(t *testing.T) {
 	}
 }
 
-func TestKeys(t *testing.T) {
+func TestNodes(t *testing.T) {
 	s, _ := Open("")
-	admin, agent, box := newKey(t), newKey(t), newKey(t)
+	admin, a, b := newKey(t), newKey(t), newKey(t)
 	room, _ := s.CreateRoom(admin)
-	s.AddMember(room.ID, agent, "mac", "agent", false)
-	s.AddMember(room.ID, box, "gpu", "box", true) // a box that is also an admin
+	s.AddMember(room.ID, b, "zeta", nodeOnly)
+	s.AddMember(room.ID, a, "alpha", Access{Node: true, Admin: true})
 	room, _ = s.Room(room.ID)
 	if got := room.AdminKeys(); len(got) != 2 {
 		t.Fatalf("AdminKeys = %v", got)
 	}
-	if got := room.RoleKeys("agent"); len(got) != 1 || got[0] != agent {
-		t.Fatalf("RoleKeys(agent) = %v", got)
+	if n := room.Nodes(); len(n) != 2 || n[0].Name != "alpha" || n[1].Name != "zeta" {
+		t.Fatalf("Nodes = %+v", n)
 	}
 }
 
-// Node role and admin are independent: either can change without the other.
+// Node and admin are independent: either can change without the other.
 func TestUpdateMember(t *testing.T) {
 	s, _ := Open("")
 	admin, box := newKey(t), newKey(t)
 	room, _ := s.CreateRoom(admin)
-	s.AddMember(room.ID, box, "gpu", "box", false)
+	self := room.Members[0].Name
+	s.AddMember(room.ID, box, "gpu", nodeOnly)
 
-	m, err := s.UpdateMember(room.ID, "admin", "laptop", "agent", true)
-	if err != nil || m.Name != "laptop" || m.Role != "agent" || !m.Admin || m.Key != admin {
+	m, err := s.UpdateMember(room.ID, self, "laptop", Access{Node: true, Admin: true})
+	if err != nil || m.Name != "laptop" || !m.Node || !m.Admin || m.Key != admin || m.NameAuto {
 		t.Fatalf("update: %+v %v", m, err)
 	}
-	if _, err := s.UpdateMember(room.ID, "laptop", "laptop", "agent", false); !errors.Is(err, ErrLastAdmin) {
+	if _, err := s.UpdateMember(room.ID, "laptop", "laptop", nodeOnly); !errors.Is(err, ErrLastAdmin) {
 		t.Fatalf("dropping last admin: %v", err)
 	}
-	if _, err := s.UpdateMember(room.ID, "laptop", "laptop", "", false); !errors.Is(err, ErrNoAccess) {
+	if _, err := s.UpdateMember(room.ID, "laptop", "laptop", Access{}); !errors.Is(err, ErrNoAccess) {
 		t.Fatalf("no access at all: %v", err)
 	}
-	if _, err := s.UpdateMember(room.ID, "laptop", "gpu", "agent", true); !errors.Is(err, ErrNameTaken) {
+	if _, err := s.UpdateMember(room.ID, "laptop", "gpu", Access{Node: true, Admin: true}); !errors.Is(err, ErrNameTaken) {
 		t.Fatalf("rename onto taken name: %v", err)
 	}
-	if _, err := s.UpdateMember(room.ID, "nope", "x", "box", false); !errors.Is(err, ErrNoMember) {
+	if _, err := s.UpdateMember(room.ID, "nope", "x", nodeOnly); !errors.Is(err, ErrNoMember) {
 		t.Fatalf("missing member: %v", err)
+	}
+	// Reachable is meaningless without node.
+	if m, _ := s.UpdateMember(room.ID, "laptop", "laptop", Access{Reachable: true, Admin: true}); m.Reachable {
+		t.Fatalf("reachable non-node: %+v", m)
 	}
 	if _, _, ok := s.Lookup(admin); !ok {
 		t.Fatal("key index lost after update")
 	}
 }
 
-// Members without a valid role/admin (e.g. the old {"roles": [...]} format)
+func TestNormalizeName(t *testing.T) {
+	for in, want := range map[string]string{
+		"meng@MacBook-Pro.local":       "macbook-pro",
+		"GPU-1.example.com":            "gpu-1",
+		"laptop":                       "laptop",
+		"":                             "",
+		"me@my host":                   "my-host",
+		"a__b--c":                      "a-b-c",
+		"--x--":                        "x",
+		"me@":                          "",
+		"user@a@b.c":                   "b",
+		"Ünïcode box":                  "n-code-box",
+		strings.Repeat("ab", 20):       strings.Repeat("ab", 16),
+		strings.Repeat("a", 31) + "-b": strings.Repeat("a", 31),
+	} {
+		if got := NormalizeName(in); got != want {
+			t.Errorf("NormalizeName(%q) = %q, want %q", in, got, want)
+		}
+		if got := NormalizeName(in); got != "" && !ValidName(got) {
+			t.Errorf("NormalizeName(%q) = %q is not a valid name", in, got)
+		}
+	}
+}
+
+func TestDerivedNames(t *testing.T) {
+	s, _ := Open("")
+	admin := newKey(t)
+	room, _ := s.CreateRoom(admin) // no comment: fallback
+	if n := room.Members[0].Name; !strings.HasPrefix(n, "admin-") || len(n) != len("admin-")+4 {
+		t.Fatalf("fallback admin name %q", n)
+	}
+	k1, k2, k3, k4 := newKey(t), newKey(t), newKey(t), newKey(t)
+	for i, c := range []struct{ key, want string }{
+		{k1 + " me@gpu", "gpu"},
+		{k2 + " other@gpu.lan", "gpu-1"},
+		{k3 + " gpu", "gpu-2"},
+	} {
+		m, err := s.AddMember(room.ID, c.key, "", nodeOnly)
+		if err != nil || m.Name != c.want || !m.NameAuto {
+			t.Fatalf("%d: %+v %v, want %q", i, m, err, c.want)
+		}
+	}
+	m, _ := s.AddMember(room.ID, k4, "", nodeOnly)
+	if !strings.HasPrefix(m.Name, "node-") {
+		t.Fatalf("fallback node name %q", m.Name)
+	}
+
+	// First connect renames an automatic node after its hostname, once.
+	m, changed, err := s.NameFromHost(room.ID, k4, "Build-Box.corp.example")
+	if err != nil || !changed || m.Name != "build-box" || m.NameAuto {
+		t.Fatalf("first connect: %+v %v %v", m, changed, err)
+	}
+	if m, changed, _ := s.NameFromHost(room.ID, k4, "other"); changed || m.Name != "build-box" {
+		t.Fatalf("second connect renamed: %+v", m)
+	}
+	// Conflicts get a suffix; the node's own name doesn't conflict.
+	if m, _, _ := s.NameFromHost(room.ID, k3, "gpu"); m.Name != "gpu-2" || m.NameAuto {
+		t.Fatalf("own name: %+v", m)
+	}
+	if m, _, _ := s.NameFromHost(room.ID, k2, "gpu-2"); m.Name != "gpu-2-1" {
+		t.Fatalf("conflict: %+v", m)
+	}
+	// A manual name is never overwritten.
+	s.UpdateMember(room.ID, "gpu", "mine", nodeOnly)
+	if m, changed, _ := s.NameFromHost(room.ID, k1, "host"); changed || m.Name != "mine" {
+		t.Fatalf("manual name changed: %+v", m)
+	}
+
+	// Suffixes trim the base to fit 32.
+	long := strings.Repeat("x", 32)
+	r := Room{Members: []Member{{Name: long, Key: "a"}}}
+	if got := UniqueName(r, long, ""); got != strings.Repeat("x", 30)+"-1" {
+		t.Fatalf("UniqueName long = %q", got)
+	}
+}
+
+// Members with neither node nor admin (e.g. the M1 {"role": "box"} format)
 // are skipped with a warning rather than migrated.
 func TestInvalidMembersWarn(t *testing.T) {
 	dir := t.TempDir()
 	k1, k2 := newKey(t), newKey(t)
 	os.WriteFile(filepath.Join(dir, RoomFile("old-room-01")), []byte(`{"id":"old-room-01","members":[
-		{"name":"admin","key":"`+k1+`","roles":["admin","agent"]},
-		{"name":"gpu","key":"`+k2+`","role":"box"}]}`), 0o600)
+		{"name":"admin","key":"`+k1+`","role":"agent"},
+		{"name":"gpu","key":"`+k2+`","node":true}]}`), 0o600)
 	s, err := Open(dir)
 	if err != nil {
 		t.Fatal(err)
@@ -159,7 +249,7 @@ func TestInvalidMembersWarn(t *testing.T) {
 	if _, _, ok := s.Lookup(k1); ok {
 		t.Error("old-format member loaded")
 	}
-	if _, m, ok := s.Lookup(k2); !ok || m.Role != "box" {
+	if _, m, ok := s.Lookup(k2); !ok || !m.Node {
 		t.Errorf("valid member: %+v", m)
 	}
 	if len(s.Warnings) != 2 || !strings.Contains(s.Warnings[0], `"admin"`) || !strings.Contains(s.Warnings[1], "no admin") {

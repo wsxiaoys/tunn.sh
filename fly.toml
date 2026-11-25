@@ -21,7 +21,7 @@ kill_timeout = "10s"
   image = "ghcr.io/wsxiaoys/tunn.sh:latest"
 
 [env]
-  # What clients type: `ssh tunn.sh`, `ssh -J tunn.sh agent`. 22 is the Fly edge
+  # What clients type: `ssh tunn.sh`, `ssh -J tunn.sh <name>`. 22 is the Fly edge
   # port; the container itself listens on 2222.
   TUNN_PUBLIC = "tunn.sh:22"
 

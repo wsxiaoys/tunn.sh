@@ -1,7 +1,7 @@
-// Package node is the `tunn` client (the agent / box side of tunn.sh): it dials out to tunn.sh
-// with stock `ssh` (subsystem `tunn.sh`), runs a yamux stream mux on that
-// channel, and serves each relayed stream with an embedded SSH server, so
-// callers' `ssh -J tunn.sh agent|box+<name>` sessions are end-to-end
+// Package node is the `tunn` client (the node side of tunn.sh): it dials out
+// to tunn.sh with stock `ssh` (subsystem `tunn.sh`), runs a yamux stream mux
+// on that channel, and serves each relayed stream with an embedded SSH
+// server, so callers' `ssh -J tunn.sh <name>` sessions are end-to-end
 // encrypted.
 package node
 
@@ -25,7 +25,7 @@ type Config struct {
 	Server   string   // tunn.sh address: "host" or "host:port"
 	SSH      []string // ssh command prefix, e.g. ["ssh", "-i", "key"]
 	CacheDir string   // ~/.cache/tunn.sh
-	Mux      string   // agent terminal mux override: herdr | tmux | shell ("" = detect)
+	Shell    string   // command for plain interactive logins ("" = login shell)
 	Log      io.Writer
 }
 
@@ -45,8 +45,7 @@ func Run(ctx context.Context, cfg Config) error {
 	if err != nil {
 		return fmt.Errorf("host key: %w", err)
 	}
-	mux := detectMux(cfg.Mux)
-	srv := newInnerServer(hostKey, mux)
+	srv := newInnerServer(hostKey, cfg.Shell)
 
 	connected := false
 	backoff := time.Second
@@ -180,12 +179,14 @@ func handshake(sess *yamux.Session, cfg Config, srv *innerServer, connected *boo
 		return err
 	}
 	ctrl := proto.NewConn(st)
+	hostname, _ := os.Hostname()
 	if err := ctrl.Send(proto.Msg{
-		Type:    proto.TypeHello,
-		Version: proto.Version,
-		HostKey: srv.hostKeyString(),
-		Labels:  labels(),
-		Mux:     srv.mux.Name,
+		Type:     proto.TypeHello,
+		Version:  proto.Version,
+		HostKey:  srv.hostKeyString(),
+		Labels:   labels(),
+		Shell:    cfg.Shell,
+		Hostname: hostname,
 	}); err != nil {
 		return err
 	}
@@ -200,7 +201,6 @@ func handshake(sess *yamux.Session, cfg Config, srv *innerServer, connected *boo
 	default:
 		return fmt.Errorf("handshake: unexpected %q", w.Type)
 	}
-	srv.setRole(w.Role)
 	srv.setKeys(w.AuthorizedKeys)
 
 	verb := "connected to"
@@ -208,11 +208,15 @@ func handshake(sess *yamux.Session, cfg Config, srv *innerServer, connected *boo
 		verb = "reconnected to"
 	}
 	*connected = true
-	detail := strings.Join(labels(), ", ")
-	if w.Role == proto.RoleAgent {
-		detail = "mux: " + srv.mux.Name
+	reach := "(admins only)"
+	if w.Reachable {
+		reach = "(reachable)"
 	}
-	fmt.Fprintf(cfg.Log, "✔ %s %s as %s  %s  (%s)\n", verb, w.Room, w.Role, w.Name, detail)
+	detail := strings.Join(labels(), ", ")
+	if cfg.Shell != "" {
+		detail += "  shell: " + cfg.Shell
+	}
+	fmt.Fprintf(cfg.Log, "✔ %s %s as %s  %s  %s\n", verb, w.Room, w.Name, reach, detail)
 
 	fatal := make(chan error, 1)
 	go func() {

@@ -16,18 +16,18 @@ const (
 )
 
 // InstallDaemon installs and starts a user-level autostart unit (systemd
-// --user on Linux, launchd on macOS) running `<bin> connect --server …` with
-// the current TUNN_SSH / TUNN_CACHE / PATH.
+// --user on Linux, launchd on macOS) running `<bin> connect --server …
+// [--shell …]` with the current TUNN_SSH / TUNN_CACHE / PATH.
 func InstallDaemon(cfg Config, bin string) (string, error) {
 	env := map[string]string{
 		"TUNN_SSH":   strings.Join(cfg.SSH, " "),
 		"TUNN_CACHE": cfg.CacheDir,
 		"PATH":       os.Getenv("PATH"),
 	}
-	if cfg.Mux != "" {
-		env["TUNN_MUX"] = cfg.Mux
-	}
 	args := []string{bin, "connect", "--server", cfg.Server}
+	if cfg.Shell != "" {
+		args = append(args, "--shell", cfg.Shell)
+	}
 	switch runtime.GOOS {
 	case "linux":
 		return installSystemd(args, env)
@@ -47,13 +47,13 @@ func installSystemd(args []string, env map[string]string) (string, error) {
 		return "", err
 	}
 	var b strings.Builder
-	b.WriteString("[Unit]\nDescription=tunn (tunn.sh agent/box)\nAfter=network-online.target\n\n[Service]\n")
+	b.WriteString("[Unit]\nDescription=tunn (tunn.sh node)\nAfter=network-online.target\n\n[Service]\n")
 	for k, v := range env {
-		fmt.Fprintf(&b, "Environment=%q\n", k+"="+v)
+		fmt.Fprintf(&b, "Environment=%s\n", systemdQuote(k+"="+v))
 	}
 	q := make([]string, len(args))
 	for i, a := range args {
-		q[i] = fmt.Sprintf("%q", a)
+		q[i] = systemdQuote(a)
 	}
 	fmt.Fprintf(&b, "ExecStart=%s\nRestart=on-failure\nRestartSec=5\n", strings.Join(q, " "))
 	// Exit 3 = refused by tunn.sh (revoked, replaced, room closed): stay down.
@@ -72,6 +72,15 @@ func installSystemd(args []string, env map[string]string) (string, error) {
 		}
 	}
 	return path, nil
+}
+
+// systemdQuote double-quotes s for a unit file, escaping systemd's own
+// specifiers ("%") and variable expansion ("$") so values such as a --shell
+// command reach the process verbatim.
+func systemdQuote(s string) string {
+	q := fmt.Sprintf("%q", s)
+	q = strings.ReplaceAll(q, "%", "%%")
+	return strings.ReplaceAll(q, "$", "$$")
 }
 
 func installLaunchd(args []string, env map[string]string, cache string) (string, error) {

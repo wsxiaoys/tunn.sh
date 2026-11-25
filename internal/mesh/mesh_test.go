@@ -6,6 +6,7 @@ import (
 	"errors"
 	"io"
 	"net"
+	"slices"
 	"testing"
 	"time"
 
@@ -24,22 +25,22 @@ func newKey(t *testing.T) string {
 }
 
 type fixture struct {
-	m                       *Mesh
-	room                    string
-	admin, agent, box, box2 string
+	m                    *Mesh
+	room                 string
+	admin, mac, gpu, cpu string // mac: node; gpu: reachable node; cpu: node
 }
 
 func newFixture(t *testing.T) fixture {
 	st, _ := store.Open("")
-	f := fixture{m: New(st), admin: newKey(t), agent: newKey(t), box: newKey(t), box2: newKey(t)}
+	f := fixture{m: New(st), admin: newKey(t), mac: newKey(t), gpu: newKey(t), cpu: newKey(t)}
 	r, err := st.CreateRoom(f.admin)
 	if err != nil {
 		t.Fatal(err)
 	}
 	f.room = r.ID
-	f.m.AddMember(f.room, f.agent, "mac", "agent", false)
-	f.m.AddMember(f.room, f.box, "gpu", "box", false)
-	f.m.AddMember(f.room, f.box2, "cpu", "box", false)
+	f.m.AddMember(f.room, f.mac, "mac", store.Access{Node: true})
+	f.m.AddMember(f.room, f.gpu, "gpu", store.Access{Node: true, Reachable: true})
+	f.m.AddMember(f.room, f.cpu, "cpu", store.Access{Node: true})
 	return f
 }
 
@@ -53,6 +54,11 @@ type fakeNode struct {
 }
 
 func connectNode(t *testing.T, m *Mesh, key string) *fakeNode {
+	t.Helper()
+	return connectHost(t, m, key, "")
+}
+
+func connectHost(t *testing.T, m *Mesh, key, hostname string) *fakeNode {
 	t.Helper()
 	a, b := net.Pipe()
 	n := &fakeNode{done: make(chan error, 1)}
@@ -68,7 +74,7 @@ func connectNode(t *testing.T, m *Mesh, key string) *fakeNode {
 		t.Fatal(err)
 	}
 	n.sess, n.ctrl = sess, proto.NewConn(st)
-	if err := n.ctrl.Send(proto.Msg{Type: proto.TypeHello, Labels: []string{"test"}}); err != nil {
+	if err := n.ctrl.Send(proto.Msg{Type: proto.TypeHello, Labels: []string{"test"}, Hostname: hostname, Shell: "herdr"}); err != nil {
 		t.Fatal(err)
 	}
 	n.w, err = n.ctrl.Recv()
@@ -90,26 +96,70 @@ func waitOnline(t *testing.T, m *Mesh, room string, want int) {
 	}
 }
 
+func sameKeys(got []string, want ...string) bool {
+	if len(got) != len(want) {
+		return false
+	}
+	for _, w := range want {
+		if !slices.Contains(got, w) {
+			return false
+		}
+	}
+	return true
+}
+
+func TestAllowed(t *testing.T) {
+	admin := store.Member{Key: "a", Access: store.Access{Admin: true}}
+	node := store.Member{Key: "n", Access: store.Access{Node: true}}
+	reach := store.Member{Key: "r", Access: store.Access{Node: true, Reachable: true}}
+	both := store.Member{Key: "b", Access: store.Access{Node: true, Admin: true}}
+	for _, c := range []struct {
+		caller, target store.Member
+		want           bool
+	}{
+		{admin, node, true}, {admin, reach, true}, {both, node, true}, {both, both, true},
+		{node, reach, true}, {reach, reach, false}, // not itself
+		{node, node, false}, {reach, node, false}, {node, both, false},
+	} {
+		if got := Allowed(c.caller, c.target); got != c.want {
+			t.Errorf("Allowed(%s → %s) = %v", c.caller.Key, c.target.Key, got)
+		}
+	}
+}
+
 func TestWelcomeAndCallerKeys(t *testing.T) {
 	f := newFixture(t)
-	box := connectNode(t, f.m, f.box)
-	if box.w.Type != proto.TypeWelcome || box.w.Role != proto.RoleBox || box.w.Name != "gpu" {
-		t.Fatalf("welcome: %+v", box.w)
+	gpu := connectNode(t, f.m, f.gpu)
+	if gpu.w.Type != proto.TypeWelcome || gpu.w.Name != "gpu" || !gpu.w.Reachable {
+		t.Fatalf("welcome: %+v", gpu.w)
 	}
-	if len(box.w.AuthorizedKeys) != 2 { // admin + agent
-		t.Fatalf("box caller keys: %v", box.w.AuthorizedKeys)
+	if !sameKeys(gpu.w.AuthorizedKeys, f.admin, f.mac, f.cpu) { // admin + other nodes
+		t.Fatalf("reachable caller keys: %v", gpu.w.AuthorizedKeys)
 	}
-	agent := connectNode(t, f.m, f.agent)
-	if agent.w.Role != proto.RoleAgent || len(agent.w.AuthorizedKeys) != 1 || agent.w.AuthorizedKeys[0] != f.admin {
-		t.Fatalf("agent welcome: %+v", agent.w)
+	mac := connectNode(t, f.m, f.mac)
+	if mac.w.Reachable || !sameKeys(mac.w.AuthorizedKeys, f.admin) {
+		t.Fatalf("mac welcome: %+v", mac.w)
 	}
 	waitOnline(t, f.m, f.room, 2)
+	if on := f.m.Online(f.room); on[0].Name != "gpu" || on[0].Shell != "herdr" || on[1].Name != "mac" {
+		t.Fatalf("online: %+v", on)
+	}
 
 	// A new admin key is pushed to online nodes.
-	f.m.AddMember(f.room, newKey(t), "phone", "", true)
-	msg, err := agent.ctrl.Recv()
+	f.m.AddMember(f.room, newKey(t), "phone", store.Access{Admin: true})
+	msg, err := mac.ctrl.Recv()
 	if err != nil || msg.Type != proto.TypeKeys || len(msg.AuthorizedKeys) != 2 {
 		t.Fatalf("keys push: %+v %v", msg, err)
+	}
+	gpu.ctrl.Recv()
+
+	// Toggling reachable pushes immediately, without a reconnect.
+	if _, err := f.m.SetReachable(f.room, "mac", true); err != nil {
+		t.Fatal(err)
+	}
+	msg, err = mac.ctrl.Recv()
+	if err != nil || msg.Type != proto.TypeKeys || len(msg.AuthorizedKeys) != 4 { // 2 admins + gpu + cpu
+		t.Fatalf("reachable push: %+v %v", msg, err)
 	}
 }
 
@@ -125,7 +175,7 @@ func TestRefusals(t *testing.T) {
 
 func TestRevokeKicksNode(t *testing.T) {
 	f := newFixture(t)
-	n := connectNode(t, f.m, f.box)
+	n := connectNode(t, f.m, f.gpu)
 	waitOnline(t, f.m, f.room, 1)
 	if err := f.m.RemoveMember(f.room, "gpu"); err != nil {
 		t.Fatal(err)
@@ -144,9 +194,9 @@ func TestRevokeKicksNode(t *testing.T) {
 
 func TestReplace(t *testing.T) {
 	f := newFixture(t)
-	old := connectNode(t, f.m, f.box)
+	old := connectNode(t, f.m, f.gpu)
 	waitOnline(t, f.m, f.room, 1)
-	connectNode(t, f.m, f.box)
+	connectNode(t, f.m, f.gpu)
 	msg, _ := old.ctrl.Recv()
 	if msg.Type != proto.TypeError {
 		t.Fatalf("old node: %+v", msg)
@@ -157,26 +207,27 @@ func TestReplace(t *testing.T) {
 
 func TestResolvePermissions(t *testing.T) {
 	f := newFixture(t)
-	connectNode(t, f.m, f.box)
-	connectNode(t, f.m, f.box2)
-	connectNode(t, f.m, f.agent)
-	waitOnline(t, f.m, f.room, 3)
+	connectNode(t, f.m, f.mac)
+	connectNode(t, f.m, f.gpu)
+	waitOnline(t, f.m, f.room, 2)
 	stranger := newKey(t)
 	for _, c := range []struct {
 		caller, target string
 		want           error // nil = allowed
 	}{
-		{f.admin, "agent", nil},
-		{f.admin, "agent+mac", nil},
-		{f.admin, "box+gpu", nil},
-		{f.agent, "box+gpu", nil},
-		{f.agent, "agent", ErrDenied},
-		{f.box, "box+cpu", ErrDenied},
-		{f.box, "agent", ErrDenied},
-		{stranger, "box+gpu", ErrDenied},
-		{f.admin, "box+nope", ErrOffline},
-		{f.admin, "box+mac", ErrOffline}, // mac is an agent, not a box
-		{f.admin, "box", ErrBadTarget},
+		{f.admin, "mac", nil},
+		{f.admin, "GPU", nil},
+		{f.mac, "gpu", nil}, // reachable
+		{f.cpu, "gpu", nil}, // offline caller doesn't matter
+		{f.gpu, "mac", ErrDenied},
+		{f.gpu, "gpu", ErrDenied}, // not itself
+		{f.mac, "cpu", ErrDenied},
+		{f.mac, "nope", ErrDenied}, // nodes can't probe names
+		{stranger, "gpu", ErrDenied},
+		{f.admin, "cpu", ErrOffline},
+		{f.admin, "nope", ErrBadTarget},
+		{f.admin, "agent+mac", ErrBadTarget},
+		{f.admin, "box+gpu", ErrBadTarget},
 		{f.admin, "example.com", ErrBadTarget},
 	} {
 		_, err := f.m.Resolve(c.caller, c.target)
@@ -188,9 +239,9 @@ func TestResolvePermissions(t *testing.T) {
 
 func TestRelayCountsBytes(t *testing.T) {
 	f := newFixture(t)
-	n := connectNode(t, f.m, f.box)
+	n := connectNode(t, f.m, f.gpu)
 	waitOnline(t, f.m, f.room, 1)
-	node, err := f.m.Resolve(f.agent, "box+gpu")
+	node, err := f.m.Resolve(f.mac, "gpu")
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -218,20 +269,26 @@ func TestRelayCountsBytes(t *testing.T) {
 	}
 }
 
-// Granting a node key admin keeps its tunnel; changing the role it serves
-// asks it to reconnect.
-func TestUpdateMemberRoles(t *testing.T) {
+// Granting a node key admin or renaming it keeps its tunnel; dropping the
+// node side asks it to leave.
+func TestUpdateMember(t *testing.T) {
 	f := newFixture(t)
-	n := connectNode(t, f.m, f.box)
+	n := connectNode(t, f.m, f.cpu)
 	waitOnline(t, f.m, f.room, 1)
-	if _, err := f.m.UpdateMember(f.room, "gpu", "gpu", "box", true); err != nil {
+	if _, err := f.m.UpdateMember(f.room, "cpu", "cpu-1", store.Access{Node: true, Admin: true}); err != nil {
 		t.Fatal(err)
 	}
 	msg, err := n.ctrl.Recv()
-	if err != nil || msg.Type != proto.TypeKeys || len(msg.AuthorizedKeys) != 3 {
+	if err != nil || msg.Type != proto.TypeKeys || len(msg.AuthorizedKeys) != 2 { // the two admins (itself included)
 		t.Fatalf("expected a keys push, got %+v %v", msg, err)
 	}
-	if _, err := f.m.UpdateMember(f.room, "gpu", "gpu", "agent", false); err != nil {
+	if on := f.m.Online(f.room); len(on) != 1 || on[0].Name != "cpu-1" {
+		t.Fatalf("renamed node: %+v", on)
+	}
+	if _, err := f.m.Resolve(f.admin, "cpu-1"); err != nil {
+		t.Fatalf("resolve renamed: %v", err)
+	}
+	if _, err := f.m.UpdateMember(f.room, "cpu-1", "cpu-1", store.Access{Admin: true}); err != nil {
 		t.Fatal(err)
 	}
 	for {
@@ -242,5 +299,26 @@ func TestUpdateMemberRoles(t *testing.T) {
 		if msg.Type == proto.TypeError {
 			break
 		}
+	}
+}
+
+// An automatically named node is renamed after its hostname on first connect.
+func TestFirstConnectNamesNode(t *testing.T) {
+	f := newFixture(t)
+	k := newKey(t)
+	if _, err := f.m.AddMember(f.room, k, "", store.Access{Node: true}); err != nil {
+		t.Fatal(err)
+	}
+	gen := f.m.Generation()
+	n := connectHost(t, f.m, k, "GPU.lan")
+	if n.w.Name != "gpu-1" { // "gpu" is taken
+		t.Fatalf("welcome name: %+v", n.w)
+	}
+	if f.m.Generation() == gen {
+		t.Fatal("rename did not bump the generation")
+	}
+	room, _ := f.m.Store.Room(f.room)
+	if m, ok := room.Member("gpu-1"); !ok || m.NameAuto {
+		t.Fatalf("member after first connect: %+v", m)
 	}
 }

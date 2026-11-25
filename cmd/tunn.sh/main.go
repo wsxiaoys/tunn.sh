@@ -1,6 +1,6 @@
 // Command tunn.sh is the central SSH service of the tunn.sh mesh: machines
 // dial out to it, admins manage rooms in its Wish TUI, and `ssh -J` traffic
-// to agents and boxes is relayed end-to-end encrypted.
+// to nodes is relayed end-to-end encrypted.
 package main
 
 import (

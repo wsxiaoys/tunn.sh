@@ -25,15 +25,22 @@ func newKey(t *testing.T, comment string) string {
 	return store.KeyString(pk) + " " + comment
 }
 
+var (
+	nodeOnly  = store.Access{Node: true}
+	reachable = store.Access{Node: true, Reachable: true}
+	adminOnly = store.Access{Admin: true}
+)
+
+// newTestModel starts a room whose admin is called "admin".
 func newTestModel(t *testing.T, w, h int) (Model, *mesh.Mesh) {
 	t.Helper()
 	st, _ := store.Open("")
 	m := mesh.New(st)
-	room, err := st.CreateRoom(store.KeyString(mustParse(t, newKey(t, ""))))
+	room, err := st.CreateRoom(newKey(t, "me@admin"))
 	if err != nil {
 		t.Fatal(err)
 	}
-	md := New(m, room.ID, "admin", "tunn.sh", "ssh tunn.sh")
+	md := New(m, room.ID, room.Members[0].Name, "tunn.sh", "ssh tunn.sh")
 	md.phase = phaseMain
 	mm, _ := md.Update(tea.WindowSizeMsg{Width: w, Height: h})
 	return mm.(Model), m
@@ -101,8 +108,8 @@ func TestEmptyRoomShowsOnboarding(t *testing.T) {
 
 func TestTabsSeparateMachinesAndAccess(t *testing.T) {
 	m, ms := newTestModel(t, 100, 30)
-	ms.AddMember(m.roomID, newKey(t, ""), "gpu", "box", false)
-	ms.AddMember(m.roomID, newKey(t, ""), "phone", "", true)
+	ms.AddMember(m.roomID, newKey(t, ""), "gpu", nodeOnly)
+	ms.AddMember(m.roomID, newKey(t, ""), "phone", adminOnly)
 	m.refresh()
 	nodes := plain(send(m, keyPress("1")))
 	if !strings.Contains(nodes, "gpu") || strings.Contains(nodes, "phone") || strings.Contains(nodes, "admin (you)") {
@@ -120,61 +127,97 @@ func TestAuthorizeMachineKey(t *testing.T) {
 	if m.mode != modeForm || m.formTab != tabMachines {
 		t.Fatal("a should open the node form")
 	}
-	// Paste the key, skip the name (derived from comment), keep role box.
-	m = send(m, tea.PasteMsg{Content: newKey(t, "meng@gpu-1.local")}, keyPress("tab"), keyPress("tab"), keyPress("enter"))
+	// Paste the key: the name is pre-filled from the comment; keep the
+	// default (not reachable).
+	m = send(m, tea.PasteMsg{Content: newKey(t, "meng@GPU-1.local")})
+	if got := m.inputs[fieldName].Value(); got != "gpu-1" {
+		t.Fatalf("pre-filled name = %q", got)
+	}
+	m = send(m, keyPress("tab"), keyPress("tab"), keyPress("enter"))
 	if m.mode != modeNormal {
 		t.Fatalf("form still open: %q", m.formErr)
 	}
-	if mem := member(t, ms, m.roomID, "gpu-1"); mem.Role != "box" || mem.Admin {
+	mem := member(t, ms, m.roomID, "gpu-1")
+	if !mem.Node || mem.Reachable || mem.Admin || !mem.NameAuto {
 		t.Fatalf("gpu-1 = %+v", mem)
 	}
-	if v := plain(m); !strings.Contains(v, "authorized gpu-1 (box)") {
+	if v := plain(m); !strings.Contains(v, "authorized gpu-1 (node)") {
 		t.Errorf("view:\n%s", v)
 	}
 
-	// Role is a radio: ←/→ flips box → agent.
-	m = send(m, keyPress("a"), tea.PasteMsg{Content: newKey(t, "x")}, keyPress("tab"))
+	// Typed name, reachable checkbox on; a conflicting comment gets a suffix.
+	m = send(m, keyPress("a"), tea.PasteMsg{Content: newKey(t, "x@gpu-1")})
+	if got := m.inputs[fieldName].Value(); got != "gpu-1-1" {
+		t.Fatalf("conflict suggestion = %q", got)
+	}
+	m = send(m, keyPress("tab"))
+	m.inputs[fieldName].SetValue("")
 	m = typeText(m, "mac")
-	m = send(m, keyPress("tab"), keyPress("right"), keyPress("enter"))
-	if mem := member(t, ms, m.roomID, "mac"); mem.Role != "agent" {
+	m = send(m, keyPress("tab"), keyPress(" "), keyPress("enter"))
+	if mem := member(t, ms, m.roomID, "mac"); !mem.Reachable || mem.NameAuto {
 		t.Fatalf("mac = %+v", mem)
 	}
-	if v := plain(m); !strings.Contains(v, "▸ mac") || !strings.Contains(v, "offline") {
-		t.Errorf("agent should be pinned on top:\n%s", v)
+	if v := plain(m); !strings.Contains(v, "▸ mac") || !strings.Contains(v, "offline") || !strings.Contains(v, "✓") {
+		t.Errorf("machines:\n%s", v)
+	}
+}
+
+func TestToggleReachable(t *testing.T) {
+	m, ms := newTestModel(t, 100, 30)
+	ms.AddMember(m.roomID, newKey(t, ""), "gpu", nodeOnly)
+	m.refresh()
+	m = send(m, keyPress("r"))
+	if mem := member(t, ms, m.roomID, "gpu"); !mem.Reachable {
+		t.Fatalf("after r: %+v", mem)
+	}
+	if !strings.Contains(m.flash, "reachable by other nodes") {
+		t.Errorf("flash = %q", m.flash)
+	}
+	m = send(m, keyPress("r"))
+	if mem := member(t, ms, m.roomID, "gpu"); mem.Reachable {
+		t.Fatalf("after second r: %+v", mem)
+	}
+	// r does nothing on the access tab.
+	m = send(m, keyPress("2"), keyPress("r"))
+	if mem := member(t, ms, m.roomID, "admin"); mem.Node || mem.Reachable {
+		t.Fatalf("admin after r: %+v", mem)
 	}
 }
 
 func TestAuthorizeAdminKey(t *testing.T) {
 	m, ms := newTestModel(t, 100, 30)
 	m = send(m, keyPress("2"), keyPress("a"))
-	if v := plain(m); !strings.Contains(v, "Grant admin access") || strings.Contains(v, "Role") {
+	if v := plain(m); !strings.Contains(v, "Grant admin access") || strings.Contains(v, "reachable") {
 		t.Fatalf("admin form:\n%s", v)
 	}
 	m = send(m, tea.PasteMsg{Content: newKey(t, "me@phone")}, keyPress("tab"), keyPress("enter"))
-	if mem := member(t, ms, m.roomID, "phone"); !mem.Admin || mem.IsNode() {
+	if mem := member(t, ms, m.roomID, "phone"); !mem.Admin || mem.Node {
 		t.Fatalf("phone = %+v", mem)
 	}
 }
 
-// Your admin key can also be the agent: the Nodes tab grants the node role to
-// the existing key, the Admins tab is unchanged.
-func TestOwnKeyAsAgent(t *testing.T) {
+// Your admin key can also be a node: the Machines tab grants the node side
+// to the existing key, the Access tab is unchanged.
+func TestOwnKeyAsNode(t *testing.T) {
 	m, ms := newTestModel(t, 100, 30)
 	self := member(t, ms, m.roomID, "admin")
-	m = send(m, keyPress("a"), tea.PasteMsg{Content: self.Key + " me@laptop"},
-		keyPress("tab"), keyPress("tab"), keyPress("g"), keyPress("enter"))
+	m = send(m, keyPress("a"), tea.PasteMsg{Content: self.Key + " me@laptop"})
+	if got := m.inputs[fieldName].Value(); got != "admin" {
+		t.Fatalf("existing key should keep its name, got %q", got)
+	}
+	m = send(m, keyPress("tab"), keyPress("tab"), keyPress("enter"))
 	if m.mode != modeNormal {
 		t.Fatalf("form error: %q", m.formErr)
 	}
-	if mem := member(t, ms, m.roomID, "admin"); mem.Role != "agent" || !mem.Admin {
+	if mem := member(t, ms, m.roomID, "admin"); !mem.Node || !mem.Admin {
 		t.Fatalf("merged = %+v", mem)
 	}
-	if v := plain(m); !strings.Contains(v, "admin (you)") || !strings.Contains(v, "agent") {
+	if v := plain(m); !strings.Contains(v, "admin (you)") {
 		t.Errorf("machines tab:\n%s", v)
 	}
 	// Adding it again as a node is refused with a hint.
 	m = send(m, keyPress("a"), tea.PasteMsg{Content: self.Key}, keyPress("tab"), keyPress("tab"), keyPress("enter"))
-	if !strings.Contains(m.formErr, "already agent") {
+	if !strings.Contains(m.formErr, "already node") {
 		t.Fatalf("formErr = %q", m.formErr)
 	}
 }
@@ -182,7 +225,7 @@ func TestOwnKeyAsAgent(t *testing.T) {
 func TestAddKeyFromAnotherRoom(t *testing.T) {
 	m, ms := newTestModel(t, 100, 30)
 	other := newKey(t, "")
-	if _, err := ms.Store.CreateRoom(store.KeyString(mustParse(t, other))); err != nil {
+	if _, err := ms.Store.CreateRoom(other); err != nil {
 		t.Fatal(err)
 	}
 	m = send(m, keyPress("a"), tea.PasteMsg{Content: other}, keyPress("tab"), keyPress("tab"), keyPress("enter"))
@@ -204,19 +247,26 @@ func TestFormErrors(t *testing.T) {
 
 func TestEditNode(t *testing.T) {
 	m, ms := newTestModel(t, 100, 30)
-	ms.AddMember(m.roomID, newKey(t, ""), "gpu", "box", false)
+	ms.AddMember(m.roomID, newKey(t, ""), "gpu", nodeOnly)
 	m.refresh()
 	m = send(m, keyPress("e"))
 	if m.mode != modeForm || m.editing != "gpu" || m.focus != fieldName {
 		t.Fatalf("edit form: mode=%v editing=%q focus=%d", m.mode, m.editing, m.focus)
 	}
-	if v := plain(m); !strings.Contains(v, "Edit gpu") || !strings.Contains(v, "SHA256:") || !strings.Contains(v, "(•) box") {
+	if v := plain(m); !strings.Contains(v, "Edit gpu") || !strings.Contains(v, "SHA256:") || !strings.Contains(v, "[ ] reachable") {
 		t.Errorf("edit view:\n%s", v)
 	}
 	m = typeText(m, "-1")
-	m = send(m, keyPress("tab"), keyPress(" "), keyPress("enter")) // box → agent
-	if mem := member(t, ms, m.roomID, "gpu-1"); mem.Role != "agent" {
+	m = send(m, keyPress("tab"), keyPress(" "), keyPress("enter"))
+	if mem := member(t, ms, m.roomID, "gpu-1"); !mem.Reachable {
 		t.Fatalf("edited = %+v", mem)
+	}
+	// Dots are not allowed in names any more (single DNS label).
+	m = send(m, keyPress("e"))
+	m = typeText(m, ".lan")
+	m = send(m, keyPress("tab"), keyPress("enter"))
+	if m.mode != modeForm || !strings.Contains(m.formErr, "a-z 0-9") {
+		t.Fatalf("formErr = %q", m.formErr)
 	}
 }
 
@@ -233,8 +283,8 @@ func TestRenameSelf(t *testing.T) {
 // Revoking in one tab only removes that side of a key used for both.
 func TestRevokeIsPerTab(t *testing.T) {
 	m, ms := newTestModel(t, 100, 30)
-	ms.AddMember(m.roomID, newKey(t, ""), "both", "box", true)
-	ms.AddMember(m.roomID, newKey(t, ""), "gpu", "box", false)
+	ms.AddMember(m.roomID, newKey(t, ""), "both", store.Access{Node: true, Admin: true})
+	ms.AddMember(m.roomID, newKey(t, ""), "gpu", nodeOnly)
 	m.refresh()
 
 	m = send(m, keyPress("d")) // machines: both, gpu
@@ -242,7 +292,7 @@ func TestRevokeIsPerTab(t *testing.T) {
 		t.Fatalf("confirm:\n%s", v)
 	}
 	m = send(m, keyPress("y"))
-	if mem := member(t, ms, m.roomID, "both"); mem.IsNode() || !mem.Admin {
+	if mem := member(t, ms, m.roomID, "both"); mem.Node || !mem.Admin {
 		t.Fatalf("both after node revoke = %+v", mem)
 	}
 	m = send(m, keyPress("d"), keyPress("n")) // cancel on gpu
@@ -293,23 +343,10 @@ func TestCopyCommand(t *testing.T) {
 	}
 }
 
-func TestNameFromKey(t *testing.T) {
-	for in, want := range map[string]string{
-		"ssh-ed25519 AAAA meng@GPU-1.local": "gpu-1",
-		"ssh-ed25519 AAAA laptop":           "laptop",
-		"ssh-ed25519 AAAA":                  "",
-		"ssh-ed25519 AAAA me@my host":       "my-host",
-	} {
-		if got := nameFromKey(in); got != want {
-			t.Errorf("nameFromKey(%q) = %q, want %q", in, got, want)
-		}
-	}
-}
-
 func TestViewFitsTerminal(t *testing.T) {
 	for _, sz := range [][2]int{{40, 30}, {60, 24}, {80, 24}, {120, 40}} {
 		m, ms := newTestModel(t, sz[0], sz[1])
-		ms.AddMember(m.roomID, newKey(t, ""), "a-very-long-box-name-indeed", "box", false)
+		ms.AddMember(m.roomID, newKey(t, ""), "a-very-long-box-name-indeed", reachable)
 		m.refresh()
 		for name, v := range map[string]string{
 			"machines": m.render(),
@@ -339,9 +376,9 @@ func TestPreview(t *testing.T) {
 		t.Skip("set PREVIEW=1")
 	}
 	m, ms := newTestModel(t, 100, 28)
-	ms.AddMember(m.roomID, newKey(t, ""), "macbook", "agent", false)
-	ms.AddMember(m.roomID, newKey(t, ""), "gpu-1", "box", false)
-	ms.AddMember(m.roomID, newKey(t, ""), "phone", "", true)
+	ms.AddMember(m.roomID, newKey(t, ""), "macbook", nodeOnly)
+	ms.AddMember(m.roomID, newKey(t, ""), "gpu-1", reachable)
+	ms.AddMember(m.roomID, newKey(t, ""), "phone", adminOnly)
 	m.refresh()
 	for _, v := range []Model{m, send(m, keyPress("2")), send(m, keyPress("a")),
 		send(m, keyPress("2"), keyPress("a")), send(m, keyPress("?"))} {

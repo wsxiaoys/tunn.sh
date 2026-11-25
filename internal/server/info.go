@@ -10,16 +10,15 @@ import (
 	"charm.land/ssh"
 
 	"tunn.sh/internal/mesh"
-	"tunn.sh/internal/proto"
 	"tunn.sh/internal/store"
 )
 
-// cmdInfo prints plain-text room info for agents and admins: online boxes and
-// their labels. Box-only keys are denied (a box can't see the room).
+// cmdInfo prints plain-text room info: the nodes the caller can reach
+// (every node for admins), their status and labels.
 func (s *Server) cmdInfo(sess ssh.Session) int {
 	room, mem, ok := s.Mesh.Store.Lookup(sessionKey(sess))
-	if !ok || (!mem.Admin && mem.Role != proto.RoleAgent) {
-		fmt.Fprintln(sess.Stderr(), "tunn.sh: permission denied (info needs an agent or admin key)")
+	if !ok {
+		fmt.Fprintln(sess.Stderr(), "tunn.sh: permission denied (this key is not in a room)")
 		return 1
 	}
 	s.writeInfo(sess, room, mem, s.Mesh.Online(room.ID), time.Now())
@@ -29,51 +28,42 @@ func (s *Server) cmdInfo(sess ssh.Session) int {
 func (s *Server) writeInfo(w io.Writer, room store.Room, me store.Member, online []mesh.NodeInfo, now time.Time) {
 	on := map[string]mesh.NodeInfo{}
 	for _, n := range online {
-		on[n.Name] = n
+		on[n.Key] = n
 	}
 	jump := s.Public.Jump()
 	fmt.Fprintf(w, "room %s · you are %s (%s)\n", room.ID, me.Name, me.Label())
 
+	nodes := mesh.Reachable(room, me)
 	if me.Admin {
-		fmt.Fprintln(w, "\nagent:")
-		tw := tabwriter.NewWriter(w, 0, 0, 2, ' ', 0)
-		n := 0
-		for _, m := range room.Members {
-			if r, _ := mesh.NodeRole(m); r != proto.RoleAgent {
-				continue
-			}
-			n++
-			if node, ok := on[m.Name]; ok {
-				fmt.Fprintf(tw, "  %s\tonline\tup %s\tmux=%s\tssh -J %s agent\n",
-					m.Name, since(now, node.Since), node.Mux, jump)
-			} else {
-				fmt.Fprintf(tw, "  %s\toffline\t\t\t\n", m.Name)
-			}
-		}
-		tw.Flush()
-		if n == 0 {
-			fmt.Fprintln(w, "  (none authorized)")
-		}
+		fmt.Fprintln(w, "\nnodes:")
+	} else {
+		fmt.Fprintln(w, "\nnodes you can reach:")
 	}
-
-	fmt.Fprintln(w, "\nboxes:")
 	tw := tabwriter.NewWriter(w, 0, 0, 2, ' ', 0)
-	n := 0
-	for _, m := range room.Members {
-		if r, _ := mesh.NodeRole(m); r != proto.RoleBox {
+	for _, m := range nodes {
+		reach := "admins only"
+		if m.Reachable {
+			reach = "reachable"
+		}
+		node, ok := on[m.Key]
+		if !ok {
+			fmt.Fprintf(tw, "  %s\toffline\t\t%s\t\t\n", m.Name, reach)
 			continue
 		}
-		n++
-		if node, ok := on[m.Name]; ok {
-			fmt.Fprintf(tw, "  %s\tonline\tup %s\t%s\tssh -J %s box+%s\n",
-				m.Name, since(now, node.Since), strings.Join(node.Labels, ", "), jump, m.Name)
-		} else {
-			fmt.Fprintf(tw, "  %s\toffline\t\t\t\n", m.Name)
+		info := node.Labels
+		if node.Shell != "" {
+			info = append([]string{"shell=" + node.Shell}, info...)
 		}
+		fmt.Fprintf(tw, "  %s\tonline\tup %s\t%s\t%s\tssh -J %s %s\n",
+			m.Name, since(now, node.Since), reach, strings.Join(info, ", "), jump, m.Name)
 	}
 	tw.Flush()
-	if n == 0 {
-		fmt.Fprintln(w, "  (none authorized)")
+	if len(nodes) == 0 {
+		if me.Admin {
+			fmt.Fprintln(w, "  (none authorized)")
+		} else {
+			fmt.Fprintln(w, "  (none: an admin can make nodes reachable by other nodes)")
+		}
 	}
 }
 

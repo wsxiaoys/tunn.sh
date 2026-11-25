@@ -10,30 +10,25 @@ import (
 	"path/filepath"
 	"strings"
 	"sync"
-	"sync/atomic"
 
 	"golang.org/x/crypto/ssh"
-
-	"tunn.sh/internal/proto"
 )
 
 // innerServer is the embedded SSH server terminating callers' end-to-end
-// encrypted sessions. Only keys pushed by tunn.sh for this node's role may
-// authenticate (agents and admins on boxes; admins on the agent).
+// encrypted sessions. Only keys pushed by tunn.sh for this node may
+// authenticate (admins, plus the other nodes if this one is reachable).
 type innerServer struct {
 	hostKey ssh.Signer
-	mux     muxSpec
+	shell   string // --shell: command for plain interactive logins
 
-	role atomic.Value // string
 	mu   sync.RWMutex
 	keys map[string]bool // ssh wire-format public keys
 
 	cfg *ssh.ServerConfig
 }
 
-func newInnerServer(hostKey ssh.Signer, mux muxSpec) *innerServer {
-	s := &innerServer{hostKey: hostKey, mux: mux, keys: map[string]bool{}}
-	s.role.Store("")
+func newInnerServer(hostKey ssh.Signer, shell string) *innerServer {
+	s := &innerServer{hostKey: hostKey, shell: shell, keys: map[string]bool{}}
 	s.cfg = &ssh.ServerConfig{
 		ServerVersion: "SSH-2.0-tunn.sh-node",
 		PublicKeyCallback: func(_ ssh.ConnMetadata, key ssh.PublicKey) (*ssh.Permissions, error) {
@@ -51,10 +46,6 @@ func newInnerServer(hostKey ssh.Signer, mux muxSpec) *innerServer {
 	s.cfg.AddHostKey(hostKey)
 	return s
 }
-
-func (s *innerServer) Role() string     { return s.role.Load().(string) }
-func (s *innerServer) setRole(r string) { s.role.Store(r) }
-func (s *innerServer) isAgent() bool    { return s.Role() == proto.RoleAgent }
 
 func (s *innerServer) setKeys(lines []string) {
 	keys := map[string]bool{}
@@ -82,6 +73,7 @@ func (s *innerServer) serveConn(c net.Conn) {
 	}
 	defer sc.Close()
 	go ssh.DiscardRequests(reqs) // no global requests (no -R forwarding)
+	// Only session channels: direct-tcpip (-L) is M3.
 	for nc := range chans {
 		if nc.ChannelType() != "session" {
 			_ = nc.Reject(ssh.Prohibited, "tunn: only session channels are supported")

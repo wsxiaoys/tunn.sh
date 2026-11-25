@@ -9,6 +9,7 @@ import (
 	"io"
 	"log"
 	"os"
+	"strings"
 	"text/tabwriter"
 
 	tea "charm.land/bubbletea/v2"
@@ -70,7 +71,7 @@ func New(cfg Config) (*Server, error) {
 		wish.WithAddress(cfg.Addr),
 		wish.WithVersion("tunn.sh"),
 		// Any key may authenticate: unknown keys get a fresh room on
-		// `ssh tunn.sh`; every action below checks the key's roles.
+		// `ssh tunn.sh`; every action below checks the key's access.
 		wish.WithPublicKeyAuth(func(ssh.Context, ssh.PublicKey) bool { return true }),
 		wish.WithMiddleware(func(ssh.Handler) ssh.Handler { return s.handleSession }),
 		wish.WithSubsystem(proto.Subsystem, s.handleNode),
@@ -118,7 +119,7 @@ func (s *Server) handleSession(sess ssh.Session) {
 	var code int
 	switch args[0] {
 	case "connect":
-		code = s.cmdConnect(sess, args[1:])
+		code = s.cmdConnect(sess)
 	case "info":
 		code = s.cmdInfo(sess)
 	case "download":
@@ -151,15 +152,15 @@ func (s *Server) shell(sess ssh.Session) {
 			return
 		}
 		log.Printf("room %s created by %s", room.ID, fingerprint(sess.PublicKey()))
-		mem, _ = room.Member("admin")
+		mem = room.Members[0]
 	}
 	if !mem.Admin {
 		nl := "\n"
 		if isPty {
 			nl = "\r\n"
 		}
-		fmt.Fprintf(sess.Stderr(), "tunn.sh: this key is a node (%s), not an admin. Try: %s connect | sh%s",
-			mem.Role, s.Public.SSH(), nl)
+		fmt.Fprintf(sess.Stderr(), "tunn.sh: this key is node %s, not an admin. Try: %s connect | sh  or  %s info%s",
+			mem.Name, s.Public.SSH(), s.Public.SSH(), nl)
 		_ = sess.Exit(1)
 		return
 	}
@@ -173,39 +174,97 @@ func (s *Server) shell(sess ssh.Session) {
 
 func (s *Server) writeHelp(w io.Writer) {
 	c, j := s.Public.SSH(), s.Public.Jump()
-	fmt.Fprintln(w, "tunn.sh — one agent that thinks, many boxes that execute.")
+	fmt.Fprintln(w, "tunn.sh — end-to-end encrypted SSH to your machines, wherever they are.")
 	fmt.Fprintln(w)
 	tw := tabwriter.NewWriter(w, 0, 0, 3, ' ', 0)
 	for _, l := range [][2]string{
 		{c, "admin TUI (creates a room for a new key)"},
-		{c + " connect [--daemon] | sh", "connect this machine as its authorized agent/box"},
-		{c + " info", "online boxes and their labels"},
-		{"ssh -J " + j + " agent", "attach to the agent's terminal (E2EE)"},
-		{"ssh -J " + j + " box+<name> '<cmd>'", "run on a box (E2EE); scp/sftp/rsync work too"},
+		{c + " connect [--daemon] [--shell '<cmd>'] | sh", "connect this machine as its authorized node"},
+		{c + " info", "the nodes you can reach, status and labels"},
+		{"ssh -J " + j + " <name>", "login shell on a node (or its --shell command) (E2EE)"},
+		{"ssh -J " + j + " <name> '<cmd>'", "run a command; scp/sftp/rsync work too"},
 	} {
 		fmt.Fprintf(tw, "  %s\t%s\n", l[0], l[1])
 	}
 	tw.Flush()
+	fmt.Fprintln(w)
+	fmt.Fprintln(w, "Note: ssh -J forwards to the *resolved* HostName, so a matching Host entry")
+	fmt.Fprintln(w, "in your ~/.ssh/config (e.g. \"Host gpu-1\") changes the target node.")
 }
 
-func (s *Server) cmdConnect(sess ssh.Session, args []string) int {
-	daemon := false
-	for _, a := range args {
-		switch a {
-		case "--daemon", "-daemon":
-			daemon = true
-		default:
-			fmt.Fprintf(sess, "echo 'tunn.sh: unknown connect flag %s' >&2; exit 2\n", a)
-			return 2
+// connectOpts are the flags of `ssh tunn.sh connect …`.
+type connectOpts struct {
+	daemon bool
+	shell  string
+}
+
+// parseConnectArgs parses `connect …` from the raw SSH exec string. ssh
+// joins the caller's argv with spaces, so `connect --shell 'herdr --session
+// default'` arrives as `connect --shell herdr --session default`: --shell
+// therefore takes every word up to the next connect flag, as the raw text
+// the caller typed (so `$VAR` and quotes keep their meaning on the node). A
+// single word is unquoted, so a remotely quoted `"'a b'"` also works.
+func parseConnectArgs(raw string) (connectOpts, error) {
+	var o connectOpts
+	words, err := splitWordSpans(raw)
+	if err != nil {
+		return o, err
+	}
+	if len(words) == 0 || words[0].s != "connect" {
+		return o, errors.New("bad command")
+	}
+	isFlag := func(w string) bool {
+		switch w {
+		case "--daemon", "-daemon", "--shell", "-shell":
+			return true
 		}
+		return strings.HasPrefix(w, "--shell=") || strings.HasPrefix(w, "-shell=")
+	}
+	for i := 1; i < len(words); i++ {
+		w := words[i].s
+		switch {
+		case w == "--daemon" || w == "-daemon":
+			o.daemon = true
+		case strings.HasPrefix(w, "--shell=") || strings.HasPrefix(w, "-shell="):
+			_, o.shell, _ = strings.Cut(w, "=")
+		case w == "--shell" || w == "-shell":
+			j := i + 1
+			for j < len(words) && !isFlag(words[j].s) {
+				j++
+			}
+			switch n := j - (i + 1); {
+			case n == 0:
+				return o, errors.New("--shell needs a command")
+			case n == 1:
+				o.shell = words[i+1].s
+			default:
+				o.shell = raw[words[i+1].start:words[j-1].end]
+			}
+			i = j - 1
+		default:
+			return o, fmt.Errorf("unknown connect flag %s", w)
+		}
+	}
+	o.shell = strings.TrimSpace(o.shell)
+	if strings.ContainsAny(o.shell, "\x00\n\r") {
+		return o, errors.New("--shell must be a single line")
+	}
+	return o, nil
+}
+
+func (s *Server) cmdConnect(sess ssh.Session) int {
+	opts, err := parseConnectArgs(sess.RawCommand())
+	if err != nil {
+		fmt.Fprintf(sess, "echo %s >&2; exit 2\n", shq("tunn.sh: "+err.Error()))
+		return 2
 	}
 	key := sessionKey(sess)
 	_, mem, ok := s.Mesh.Store.Lookup(key)
-	if _, isNode := mesh.NodeRole(mem); !ok || !isNode {
+	if !ok || !mem.Node {
 		fmt.Fprint(sess, deniedScript(s.Public, key))
 		return 0
 	}
-	fmt.Fprint(sess, bootstrapScript(s.Public, s.clients, daemon))
+	fmt.Fprint(sess, bootstrapScript(s.Public, s.clients, opts))
 	return 0
 }
 
@@ -235,7 +294,7 @@ func (s *Server) cmdDownload(sess ssh.Session, args []string) int {
 	return 0
 }
 
-// handleNode serves the outbound tunnel of an agent or box.
+// handleNode serves the outbound tunnel of a node.
 func (s *Server) handleNode(sess ssh.Session) {
 	key := sessionKey(sess)
 	fp := fingerprint(sess.PublicKey())

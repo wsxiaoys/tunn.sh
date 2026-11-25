@@ -1,5 +1,5 @@
 // Package proto defines the control messages exchanged between tunn.sh and a
-// node (agent / box) over the node's outbound `tunn.sh` SSH subsystem.
+// node over the node's outbound `tunn.sh` SSH subsystem.
 //
 // The subsystem channel carries a yamux session. The node opens the first
 // stream (the control stream) and exchanges newline-delimited JSON messages on
@@ -23,13 +23,6 @@ const Subsystem = "tunn.sh"
 // Version is the control protocol version.
 const Version = 1
 
-// Node roles.
-const (
-	RoleAgent = "agent"
-	RoleBox   = "box"
-	RoleAdmin = "admin"
-)
-
 // Message types.
 const (
 	TypeHello   = "hello"   // node → server, first message
@@ -43,15 +36,16 @@ type Msg struct {
 	Type string `json:"type"`
 
 	// hello
-	Version int      `json:"version,omitempty"`
-	HostKey string   `json:"host_key,omitempty"` // node's inner SSH host key (authorized_keys format)
-	Labels  []string `json:"labels,omitempty"`
-	Mux     string   `json:"mux,omitempty"` // agent only: herdr / tmux / shell
+	Version  int      `json:"version,omitempty"`
+	HostKey  string   `json:"host_key,omitempty"` // node's inner SSH host key (authorized_keys format)
+	Labels   []string `json:"labels,omitempty"`
+	Shell    string   `json:"shell,omitempty"`    // --shell command, "" = login shell (display only)
+	Hostname string   `json:"hostname,omitempty"` // os.Hostname(), for automatic naming
 
 	// welcome
-	Room string `json:"room,omitempty"`
-	Name string `json:"name,omitempty"`
-	Role string `json:"role,omitempty"` // role the node serves: agent or box
+	Room      string `json:"room,omitempty"`
+	Name      string `json:"name,omitempty"`
+	Reachable bool   `json:"reachable,omitempty"` // other nodes may reach this one
 
 	// welcome, keys: public keys (authorized_keys format) allowed to open an
 	// inner SSH session on this node.
