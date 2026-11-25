@@ -92,6 +92,13 @@ test("phone: install, key bar, input line, swipe", async ({ page }) => {
   await expect(key(page, "Ctrl (locked)")).toBeVisible();
   await key(page, "More keys").tap();
   await shot("phone-term");
+  // Key rows scroll sideways only, never up and down (iOS drags overflow-x rows vertically too).
+  for (const row of await page.locator(".keyrow.scroll, .keyrow .scroll").all()) {
+    expect(await row.evaluate((e) => [getComputedStyle(e).overflowY, e.scrollHeight <= e.clientHeight])).toEqual([
+      "hidden",
+      true,
+    ]);
+  }
   await key(page, "Ctrl (locked)").tap();
   await key(page, "Ctrl+C").tap();
 
