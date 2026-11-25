@@ -177,6 +177,36 @@ export async function createTerminal(el: HTMLElement, o: TerminalOptions): Promi
   el.addEventListener("touchcancel", onTouchEnd, { passive: true });
   el.addEventListener("gesturestart", noGesture);
 
+  // A tap on a program that tracks the mouse (herdr's switch button, tmux,
+  // vim) is a click for it, not a request to type. wterm focuses its input
+  // on every press and click, which on a phone throws the keyboard over the
+  // screen: for such a tap the input asks for no keyboard (inputmode=none)
+  // and gives the focus back once wterm has sent the click. A tap on a plain
+  // shell still raises the keyboard, and one while typing keeps it up.
+  let quietTap = false;
+  const onPointerDown = (e: PointerEvent) => {
+    const ta = textarea();
+    quietTap =
+      e.pointerType === "touch" &&
+      !!ta &&
+      document.activeElement !== ta &&
+      !!(term.bridge?.mouseTracking?.() ?? 0) &&
+      !(e.target as Element | null)?.closest?.(".term-link");
+    if (quietTap) ta!.setAttribute("inputmode", "none");
+  };
+  const onClick = (e: MouseEvent) => {
+    if (!quietTap) return;
+    quietTap = false;
+    e.preventDefault(); // wterm skips its click focus on a handled click
+    const ta = textarea();
+    setTimeout(() => {
+      if (ta && document.activeElement === ta) ta.blur();
+      ta?.removeAttribute("inputmode");
+    });
+  };
+  el.addEventListener("pointerdown", onPointerDown, true);
+  el.addEventListener("click", onClick, true);
+
   function setFont(px: number) {
     el.style.setProperty("--term-font-size", `${clampFont(px)}px`);
     term.fit();
@@ -208,6 +238,8 @@ export async function createTerminal(el: HTMLElement, o: TerminalOptions): Promi
       el.removeEventListener("touchend", onTouchEnd);
       el.removeEventListener("touchcancel", onTouchEnd);
       el.removeEventListener("gesturestart", noGesture);
+      el.removeEventListener("pointerdown", onPointerDown, true);
+      el.removeEventListener("click", onClick, true);
       term.destroy();
     },
   };

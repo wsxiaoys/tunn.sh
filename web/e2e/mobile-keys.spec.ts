@@ -109,6 +109,11 @@ test("phone: install, key bar, input line, swipe", async ({ page }) => {
     await cdp.send("Input.dispatchTouchEvent", { type: "touchMove", touchPoints: [{ x, y }] });
   }
   await cdp.send("Input.dispatchTouchEvent", { type: "touchEnd", touchPoints: [] });
+  // …and a tap is a click for it: it doesn't raise the keyboard.
+  await page.evaluate(() => (document.activeElement as HTMLElement | null)?.blur());
+  await term.tap({ position: { x: 200, y: 80 } });
+  await page.waitForTimeout(200);
+  expect(await page.evaluate(() => document.activeElement?.closest(".term") === null)).toBe(true);
   await key(page, "Enter").tap();
   await expect(term).toContainText("[<65;", { timeout: 5000 }); // wheel down
   await key(page, "Ctrl+C").tap();
