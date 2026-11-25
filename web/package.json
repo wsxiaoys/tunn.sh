@@ -3,7 +3,7 @@
   "private": true,
   "version": "0.0.0",
   "type": "module",
-  "description": "app.tunn.sh \u2014 the browser side of tunn.sh (PLAN-M4)",
+  "description": "app.tunn.sh — the browser side of tunn.sh (PLAN-M4)",
   "scripts": {
     "dev": "vite",
     "build": "tsc --noEmit && vite build",
@@ -18,11 +18,13 @@
     "@noble/hashes": "2.4.0",
     "@wterm/dom": "0.6.0",
     "@wterm/ghostty": "0.6.0",
+    "markdown-it": "14.3.3",
     "preact": "11.2.0"
   },
   "devDependencies": {
     "@playwright/test": "1.65.1",
     "@preact/preset-vite": "2.10.6",
+    "@types/markdown-it": "14.2.0",
     "@types/node": "26.6.10",
     "typescript": "7.0.2",
     "vite": "8.3.8",

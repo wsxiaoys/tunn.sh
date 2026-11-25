@@ -9,6 +9,7 @@ import { navigate, onLinkClick } from "../router";
 import { muxer } from "../shell";
 import { type Key, type Latches, latchedMods, NO_LATCHES, nextLatch, releaseOnce } from "../term/keys";
 import { clampFont, createTerminal, type Terminal as Widget } from "../term/terminal";
+import { Files } from "./Files";
 import { Icon } from "./icons";
 import { KeyBar } from "./KeyBar";
 
@@ -67,6 +68,7 @@ export function Terminal(p: { name: string; room: Msg; device: Device; relay: st
   const [uploading, setUploading] = useState(false);
   const [dropping, setDropping] = useState(false);
   const picker = useRef<HTMLInputElement>(null);
+  const [browsing, setBrowsing] = useState(false);
 
   // One file session per page, opened on first use (attach, the files panel).
   const files = useRef<Promise<Sftp> | null>(null);
@@ -218,7 +220,7 @@ export function Terminal(p: { name: string; room: Msg; device: Device; relay: st
     if (!note || uploading) return;
     const id = window.setTimeout(() => setNote(""), 2500);
     return () => window.clearTimeout(id);
-  }, [note]);
+  }, [note, uploading]);
 
   const live = (): Widget | null => (statusRef.current === "open" ? widget.current : null);
 
@@ -285,6 +287,24 @@ export function Terminal(p: { name: string; room: Msg; device: Device; relay: st
 
   // Files (a screenshot for an agent, say) go to the node end-to-end; its
   // path then goes where the typing goes: the input line, else the terminal.
+  /** A path (shell-quoted) where the typing goes: the input line, else the terminal. */
+  function insertPath(path: string) {
+    const w = shellWord(path) + " ";
+    if (line && touchRef.current) setDraft((d) => d + (d && !d.endsWith(" ") ? " " : "") + w);
+    else widget.current?.paste(w);
+  }
+
+  function openFiles() {
+    if (statusRef.current !== "open") return setNote("Not connected");
+    (document.activeElement as HTMLElement | null)?.blur(); // keys go to the panel, not the shell
+    setBrowsing(true);
+  }
+
+  function closeFiles() {
+    setBrowsing(false);
+    if (!touchRef.current) widget.current?.focus();
+  }
+
   async function attach(list: File[]) {
     if (!list.length) return;
     if (statusRef.current !== "open") return setNote("Not connected");
@@ -294,14 +314,8 @@ export function Terminal(p: { name: string; room: Msg; device: Device; relay: st
       for (const f of list) {
         const name = f.name || "pasted.png";
         setNote(`Sending ${name}…`);
-        const path = shellWord(
-          await saveUpload(s, f, (sent) => setNote(`Sending ${name}… ${Math.round((100 * sent) / (f.size || 1))}%`)),
-        );
-        if (line && touchRef.current) {
-          setDraft((d) => d + (d && !d.endsWith(" ") ? " " : "") + path + " ");
-        } else {
-          widget.current?.paste(path + " ");
-        }
+        const path = await saveUpload(s, f, (sent) => setNote(`Sending ${name}… ${Math.round((100 * sent) / (f.size || 1))}%`));
+        insertPath(path);
         setNote(`Attached ${name}`);
       }
       void sweepUploads(s);
@@ -423,6 +437,15 @@ export function Terminal(p: { name: string; room: Msg; device: Device; relay: st
           <button
             type="button"
             class="tb"
+            aria-label="Files"
+            onPointerDown={(e) => e.preventDefault()}
+            onClick={openFiles}
+          >
+            <Icon name="folder" />
+          </button>
+          <button
+            type="button"
+            class="tb"
             aria-label="Attach image"
             disabled={uploading}
             onPointerDown={(e) => e.preventDefault()}
@@ -448,6 +471,11 @@ export function Terminal(p: { name: string; room: Msg; device: Device; relay: st
       <div class="termbox">
         <div class="term" ref={el} />
         {!touch && <span class={"termstatus badge " + badge.cls + (idle ? " idle" : "")}>{badge.text}</span>}
+        {!touch && status === "open" && (
+          <button type="button" class="termfiles" aria-label="Files" title="Files" onClick={openFiles}>
+            <Icon name="folder" />
+          </button>
+        )}
         {note && <div class="toast" role="status">{note}</div>}
         {dropping && (
           <div class="dropzone">
@@ -486,6 +514,19 @@ export function Terminal(p: { name: string; room: Msg; device: Device; relay: st
           </div>
         )}
       </div>
+      {browsing && (
+        <Files
+          node={p.name}
+          sftp={sftp}
+          touch={touch}
+          onClose={closeFiles}
+          onInsert={(path) => {
+            insertPath(path);
+            setNote("Path inserted");
+          }}
+          onNote={setNote}
+        />
+      )}
       {touch && line && (
         <form
           class="lineinput"
