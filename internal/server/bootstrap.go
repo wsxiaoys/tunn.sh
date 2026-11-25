@@ -255,7 +255,7 @@ func deniedScript(pub Public, key string) string {
 	return `#!/bin/sh
 cat >&2 <<'EOF'
 tunn.sh: this machine's SSH key is not authorized as a node.
-Ask a room admin to authorize it in "` + pub.SSH() + `" ([1] machines → a):
+Ask a room admin to authorize it in "` + pub.SSH() + `" ([1] nodes → a):
 
   ` + key + `
 

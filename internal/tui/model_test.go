@@ -99,14 +99,14 @@ func member(t *testing.T, ms *mesh.Mesh, room, name string) store.Member {
 func TestEmptyRoomShowsOnboarding(t *testing.T) {
 	m, _ := newTestModel(t, 100, 30)
 	v := plain(m)
-	for _, want := range []string{"tunn.sh", "[1] machines", "[2] access", "No machines yet", "ssh tunn.sh connect | sh"} {
+	for _, want := range []string{"tunn.sh", "[1] nodes", "[2] access", "No nodes yet", "ssh tunn.sh connect | sh"} {
 		if !strings.Contains(v, want) {
 			t.Errorf("missing %q:\n%s", want, v)
 		}
 	}
 }
 
-func TestTabsSeparateMachinesAndAccess(t *testing.T) {
+func TestTabsSeparateNodesAndAccess(t *testing.T) {
 	m, ms := newTestModel(t, 100, 30)
 	ms.AddMember(m.roomID, newKey(t, ""), "gpu", nodeOnly)
 	ms.AddMember(m.roomID, newKey(t, ""), "phone", adminOnly)
@@ -121,10 +121,10 @@ func TestTabsSeparateMachinesAndAccess(t *testing.T) {
 	}
 }
 
-func TestAuthorizeMachineKey(t *testing.T) {
+func TestAuthorizeNodeKey(t *testing.T) {
 	m, ms := newTestModel(t, 100, 30)
 	m = send(m, keyPress("a"))
-	if m.mode != modeForm || m.formTab != tabMachines {
+	if m.mode != modeForm || m.formTab != tabNodes {
 		t.Fatal("a should open the node form")
 	}
 	// Paste the key: the name is pre-filled from the comment; keep the
@@ -158,7 +158,7 @@ func TestAuthorizeMachineKey(t *testing.T) {
 		t.Fatalf("mac = %+v", mem)
 	}
 	if v := plain(m); !strings.Contains(v, "▸ mac") || !strings.Contains(v, "offline") || !strings.Contains(v, "✓") {
-		t.Errorf("machines:\n%s", v)
+		t.Errorf("nodes:\n%s", v)
 	}
 }
 
@@ -196,7 +196,7 @@ func TestAuthorizeAdminKey(t *testing.T) {
 	}
 }
 
-// Your admin key can also be a node: the Machines tab grants the node side
+// Your admin key can also be a node: the Nodes tab grants the node side
 // to the existing key, the Access tab is unchanged.
 func TestOwnKeyAsNode(t *testing.T) {
 	m, ms := newTestModel(t, 100, 30)
@@ -213,7 +213,7 @@ func TestOwnKeyAsNode(t *testing.T) {
 		t.Fatalf("merged = %+v", mem)
 	}
 	if v := plain(m); !strings.Contains(v, "admin (you)") {
-		t.Errorf("machines tab:\n%s", v)
+		t.Errorf("nodes tab:\n%s", v)
 	}
 	// Adding it again as a node is refused with a hint.
 	m = send(m, keyPress("a"), tea.PasteMsg{Content: self.Key}, keyPress("tab"), keyPress("tab"), keyPress("enter"))
@@ -287,8 +287,8 @@ func TestRevokeIsPerTab(t *testing.T) {
 	ms.AddMember(m.roomID, newKey(t, ""), "gpu", nodeOnly)
 	m.refresh()
 
-	m = send(m, keyPress("d")) // machines: both, gpu
-	if v := plain(m); !strings.Contains(v, "Remove machine both?") {
+	m = send(m, keyPress("d")) // nodes: both, gpu
+	if v := plain(m); !strings.Contains(v, "Remove node both?") {
 		t.Fatalf("confirm:\n%s", v)
 	}
 	m = send(m, keyPress("y"))
@@ -349,10 +349,10 @@ func TestViewFitsTerminal(t *testing.T) {
 		ms.AddMember(m.roomID, newKey(t, ""), "a-very-long-box-name-indeed", reachable)
 		m.refresh()
 		for name, v := range map[string]string{
-			"machines": m.render(),
-			"access":   send(m, keyPress("2")).render(),
-			"form":     send(m, keyPress("a")).render(),
-			"help":     send(m, keyPress("?")).render(),
+			"nodes":  m.render(),
+			"access": send(m, keyPress("2")).render(),
+			"form":   send(m, keyPress("a")).render(),
+			"help":   send(m, keyPress("?")).render(),
 		} {
 			if strings.ContainsRune(v, '\r') {
 				t.Errorf("%v %s: contains CR", sz, name)
