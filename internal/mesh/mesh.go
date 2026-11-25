@@ -25,7 +25,7 @@ import (
 // Errors returned when resolving targets.
 var (
 	ErrDenied       = errors.New("permission denied")
-	ErrBadTarget    = errors.New("unknown target: use ssh -J tunn.sh <name>")
+	ErrBadTarget    = errors.New("unknown target: use ssh -J tunn.sh <name>, or node+<name> if ~/.ssh/config rewrites <name>")
 	ErrOffline      = errors.New("node is offline")
 	ErrNotNodeKey   = errors.New("this key is not authorized as a node")
 	ErrNoLongerNode = errors.New("this key is no longer a node")
@@ -248,11 +248,16 @@ func (m *Mesh) Online(roomID string) []NodeInfo {
 	return out
 }
 
-// ParseTarget validates a ProxyJump host: a bare node name.
+// TargetPrefix is the explicit form of a target, immune to ssh_config
+// entries for the bare name: `ssh -J` forwards to the *resolved* HostName,
+// so a `Host gpu-1` block would otherwise change the target.
+const TargetPrefix = "node+"
+
+// ParseTarget validates a ProxyJump host: "<name>" or "node+<name>".
 func ParseTarget(host string) (name string, err error) {
-	name = strings.ToLower(host)
+	name = strings.TrimPrefix(strings.ToLower(host), TargetPrefix)
 	if !store.ValidName(name) {
-		return "", ErrBadTarget
+		return "", fmt.Errorf("%q: %w", host, ErrBadTarget)
 	}
 	return name, nil
 }

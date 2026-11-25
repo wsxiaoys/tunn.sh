@@ -416,6 +416,7 @@ func (m Model) helpView(W int) string {
 		row("log in", cmd("ssh -J "+j+" <name>")),
 		row("run a command", cmd("ssh -J "+j+" <name> '<cmd>'")),
 		row("copy files", cmd("scp -J "+j+" file <name>:~/")),
+		row("ssh_config clash", cmd("ssh -J "+j+" node+<name>")),
 		row("connect a node", cmd(m.connectCmd())),
 		row("toggle reachable", t.Key.Render("r")+t.Muted.Render("  let other nodes in (admins always)")),
 		row("room info", cmd(m.sshCmd+" info")),
