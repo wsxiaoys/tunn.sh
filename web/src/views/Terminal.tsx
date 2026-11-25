@@ -69,6 +69,8 @@ export function Terminal(p: { name: string; room: Msg; device: Device; relay: st
   const [dropping, setDropping] = useState(false);
   const picker = useRef<HTMLInputElement>(null);
   const [browsing, setBrowsing] = useState(false);
+  const [menu, setMenu] = useState(false);
+  const [fontPx, setFontPx] = useState(0);
 
   // One file session per page, opened on first use (attach, the files panel).
   const files = useRef<Promise<Sftp> | null>(null);
@@ -366,13 +368,15 @@ export function Terminal(p: { name: string; room: Msg; device: Device; relay: st
     };
   });
 
+  const currentFont = () =>
+    Number(getComputedStyle(el.current!).getPropertyValue("--term-font-size").replace("px", "")) || 14;
   function zoom(step: number) {
-    const cur = Number(getComputedStyle(el.current!).getPropertyValue("--term-font-size").replace("px", "")) || 14;
-    const px = clampFont(cur + step);
+    const px = clampFont(currentFont() + step);
     widget.current?.setFontSize(px);
     localStorage.setItem(FONT_KEY, String(px));
-    setNote(`Font ${px}px`);
+    setFontPx(px);
   }
+
 
   // The input line grows with its text, up to a few lines.
   useEffect(() => {
@@ -428,12 +432,6 @@ export function Terminal(p: { name: string; room: Msg; device: Device; relay: st
             <span class={"sub " + badge.cls}>{status === "open" ? (mux ?? "end-to-end") : badge.text}</span>
           </span>
           <span class="spacer" />
-          <button type="button" class="tb" aria-label="Smaller text" onClick={() => zoom(-1)}>
-            <span class="aa small">A</span>
-          </button>
-          <button type="button" class="tb" aria-label="Larger text" onClick={() => zoom(1)}>
-            <span class="aa">A</span>
-          </button>
           <button
             type="button"
             class="tb"
@@ -446,19 +444,6 @@ export function Terminal(p: { name: string; room: Msg; device: Device; relay: st
           <button
             type="button"
             class="tb"
-            aria-label="Attach image"
-            disabled={uploading}
-            onPointerDown={(e) => e.preventDefault()}
-            onClick={() => picker.current?.click()}
-          >
-            <Icon name="image" />
-          </button>
-          <button type="button" class="tb" aria-label="Paste" onPointerDown={(e) => e.preventDefault()} onClick={() => void paste()}>
-            <Icon name="paste" />
-          </button>
-          <button
-            type="button"
-            class="tb"
             aria-label="Input line"
             aria-pressed={line}
             onPointerDown={(e) => e.preventDefault()}
@@ -466,6 +451,74 @@ export function Terminal(p: { name: string; room: Msg; device: Device; relay: st
           >
             <Icon name="line" />
           </button>
+          <button
+            type="button"
+            class="tb"
+            aria-label="More"
+            aria-expanded={menu}
+            aria-haspopup="menu"
+            onPointerDown={(e) => e.preventDefault()}
+            onClick={() => {
+              setFontPx(currentFont()); // as it is now: a pinch may have changed it
+              setMenu((m) => !m);
+            }}
+          >
+            <Icon name="more" />
+          </button>
+          {menu && (
+            <>
+              <div class="menu-scrim" onPointerDown={() => setMenu(false)} />
+              <div class="menu" role="menu">
+                <button
+                  type="button"
+                  role="menuitem"
+                  disabled={uploading}
+                  onPointerDown={(e) => e.preventDefault()}
+                  onClick={() => {
+                    setMenu(false);
+                    picker.current?.click();
+                  }}
+                >
+                  <Icon name="image" /> Attach image
+                </button>
+                <button
+                  type="button"
+                  role="menuitem"
+                  onPointerDown={(e) => e.preventDefault()}
+                  onClick={() => {
+                    setMenu(false);
+                    void paste();
+                  }}
+                >
+                  <Icon name="paste" /> Paste
+                </button>
+                <div class="menu-row" role="group" aria-label="Text size">
+                  <span class="aa-label">
+                    <span class="aa">A</span> Text size
+                  </span>
+                  <span class="stepper">
+                    <button
+                      type="button"
+                      aria-label="Smaller text"
+                      onPointerDown={(e) => e.preventDefault()}
+                      onClick={() => zoom(-1)}
+                    >
+                      −
+                    </button>
+                    <span class="px">{fontPx}</span>
+                    <button
+                      type="button"
+                      aria-label="Larger text"
+                      onPointerDown={(e) => e.preventDefault()}
+                      onClick={() => zoom(1)}
+                    >
+                      +
+                    </button>
+                  </span>
+                </div>
+              </div>
+            </>
+          )}
         </header>
       )}
       <div class="termbox">

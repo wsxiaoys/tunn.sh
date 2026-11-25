@@ -149,7 +149,14 @@ test("phone: install, key bar, input line, swipe", async ({ page }) => {
   // An image goes to the node; its path lands in the input line.
   const png = PNG;
   const chooser = page.waitForEvent("filechooser");
-  await key(page, "Attach image").tap();
+  await key(page, "More").tap();
+  await shot("phone-menu");
+  const px = Number(await page.locator(".stepper .px").textContent());
+  await key(page, "Larger text").tap();
+  await expect(page.locator(".stepper .px")).toHaveText(String(px + 1));
+  await key(page, "Smaller text").tap();
+  await expect(page.locator(".stepper .px")).toHaveText(String(px));
+  await page.getByRole("menuitem", { name: "Attach image" }).tap();
   await (await chooser).setFiles({ name: "shot 1.png", mimeType: "image/png", buffer: png });
   await expect(page.locator(".lineinput textarea")).toHaveValue(/uploads\/\d{8}-\d{6}-[0-9a-f]{6}-shot_1\.png $/, {
     timeout: 10_000,
