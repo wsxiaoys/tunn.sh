@@ -9,7 +9,9 @@ import {
 } from "../crypto/device";
 import { openControl, type RelayError } from "../net/relay";
 import type { Msg } from "../proto/webproto";
-import { Room } from "./Room";
+import { nodeFromPath, usePath } from "../router";
+import { Home } from "./Home";
+import { Terminal } from "./Terminal";
 
 type Phase =
   | { k: "loading" }
@@ -51,7 +53,7 @@ export function App() {
         onWelcome: () => {
           live.current = true;
           retry.current = 0;
-          if (location.pathname !== "/") history.replaceState(null, "", "/");
+          if (location.pathname === "/pair") history.replaceState(null, "", "/");
           setPhase({ k: "ready" });
         },
         onRoom: (m) => setRoom(m),
@@ -124,8 +126,17 @@ export function App() {
     };
   }, []);
 
-  if (phase.k === "ready" && device && room) {
-    return <Room device={device} relay={relay} room={room} />;
+  const path = usePath();
+  // Once the room is known, keep the page (and an open terminal) mounted
+  // while the control socket reconnects; only show a small indicator.
+  if (device && room && (phase.k === "ready" || phase.k === "connecting")) {
+    const live = phase.k === "ready";
+    const node = nodeFromPath(path);
+    return node !== null ? (
+      <Terminal key={node} name={node} room={room} device={device} relay={relay} live={live} />
+    ) : (
+      <Home room={room} live={live} />
+    );
   }
   return <Gate phase={phase} device={device} relay={relay} />;
 }
