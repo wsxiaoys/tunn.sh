@@ -622,7 +622,7 @@ func TestOvisForward(t *testing.T) {
 		t.Fatalf("connect line:\n%s", m.logs["gpu"])
 	}
 
-	fwd := fmt.Sprintf("ssh -N -L %d:127.0.0.1:%d -J tunnsrv gpu  # http://localhost:%d", port, port, port)
+	fwd := fmt.Sprintf("  ovis 9.9.9-test on gpu\n    ssh -N -L %d:127.0.0.1:%d -J tunnsrv gpu\n    open http://localhost:%d\n", port, port, port)
 	r := m.run("admin", "ssh", "", host, "info")
 	if r.code != 0 || !strings.Contains(r.stdout, fwd) || !strings.Contains(r.stdout, "9.9.9-test") ||
 		strings.Contains(r.stdout, "OVIS-SECRET") {

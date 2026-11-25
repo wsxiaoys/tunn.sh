@@ -65,6 +65,8 @@ func (m Model) mainView() string {
 		body = m.confirmView(W)
 	case m.tab == tabAccess:
 		body = m.accessView(W)
+	case m.tab == tabApps:
+		body = m.appsView(W)
 	default:
 		body = m.nodesView(W)
 	}
@@ -173,8 +175,8 @@ func (m Model) boxRow(cells []string, widths []int) string {
 
 // table renders a selectable list with fixed-width columns (the last one
 // takes the remaining width) and the selected row's detail below it.
-func (m Model) table(W int, heads []string, widths []int, cells func(store.Member) ([]string, bool),
-	rows []store.Member, detail func(store.Member) string) string {
+func (m Model) table(W int, heads []string, widths []int, n int,
+	cells func(i int) ([]string, bool), detail func(i int) string) string {
 	t := m.theme
 	last := max(W-2-sum(widths), 4)
 	line := func(mark string, cols []string, st lipgloss.Style) string {
@@ -196,8 +198,8 @@ func (m Model) table(W int, heads []string, widths []int, cells func(store.Membe
 	if m.cursor >= listH {
 		start = m.cursor - listH + 1
 	}
-	for i := start; i < len(rows) && i < start+listH; i++ {
-		cols, live := cells(rows[i])
+	for i := start; i < n && i < start+listH; i++ {
+		cols, live := cells(i)
 		mark, st := "  ", t.Muted
 		if live {
 			st = t.Text
@@ -207,10 +209,10 @@ func (m Model) table(W int, heads []string, widths []int, cells func(store.Membe
 		}
 		out = append(out, line(mark, cols, st))
 	}
-	if more := len(rows) - (start + listH); more > 0 {
+	if more := n - (start + listH); more > 0 {
 		out = append(out, t.Muted.Render(fmt.Sprintf("  … %d more", more)))
 	}
-	out = append(out, "", detail(rows[min(m.cursor, len(rows)-1)]))
+	out = append(out, "", detail(min(m.cursor, n-1)))
 	return strings.Join(out, "\n")
 }
 
@@ -249,16 +251,21 @@ func (m Model) nodesView(W int) string {
 				t.Muted.Render(". "+emptyHint)),
 		}, "\n")
 	}
-	// What you need to act: which node, its OS/arch, the command (M3 §6).
-	cells := func(mem store.Member) ([]string, bool) {
+	// Which node, whether it is up, its OS/arch and what runs on it (M3 §6).
+	cells := func(i int) ([]string, bool) {
+		mem := rows[i]
 		n, on := m.onlineNode(mem)
 		if !on {
 			return []string{m.you(mem), "○ offline", "", ""}, false
 		}
-		return []string{m.you(mem), "● online", n.Platform, m.jumpCmd(mem)}, true
+		var apps []string
+		for _, a := range n.Apps {
+			apps = append(apps, a.ID)
+		}
+		return []string{m.you(mem), "● online", n.Platform, strings.Join(apps, ", ")}, true
 	}
-	return m.table(W, []string{"NAME", "STATUS", "OS", "CONNECT"}, []int{18, 11, 15},
-		cells, rows, func(mem store.Member) string { return m.nodeDetail(mem, W) })
+	return m.table(W, []string{"NAME", "STATUS", "OS", "APPS"}, []int{18, 11, 15},
+		len(rows), cells, func(i int) string { return m.nodeDetail(rows[i], W) })
 }
 
 func (m Model) nodeDetail(mem store.Member, W int) string {
@@ -268,43 +275,81 @@ func (m Model) nodeDetail(mem store.Member, W int) string {
 	n, on := m.onlineNode(mem)
 	var lines []string
 	if on {
-		lines = append(lines, row("connect", cmd.Render(m.jumpCmd(mem))+t.Muted.Render("  (E2EE)")))
+		lines = append(lines, row("ssh", cmd.Render(m.jumpCmd(mem))))
 	} else {
 		lines = append(lines, row("start", cmd.Render(m.connectCmd())+t.Muted.Render("  (on "+mem.Name+")")))
 	}
-	if on {
+	if on && len(n.Apps) > 0 {
+		var apps []string
 		for _, a := range n.Apps {
-			v := ""
-			if a.Version != "" {
-				v = "  (" + a.Version + ")"
-			}
-			lines = append(lines, row(a.ID, cmd.Render(mesh.ForwardCmd(m.jump, mem.Name, a))+t.Muted.Render(v)),
-				row("", t.Muted.Render("then open "+mesh.AppURL(a)+"  (o copies)")))
+			apps = append(apps, strings.TrimSpace(a.ID+" "+a.Version))
 		}
+		lines = append(lines, row("apps", t.Text.Render(strings.Join(apps, ", "))+t.Muted.Render("  → [2] apps")))
 	}
 	reach := "admins only"
 	if mem.Reachable {
 		reach = "admins and other nodes"
 	}
-	lines = append(lines, row("reach", t.Text.Render(reach)+t.Muted.Render("  (r to toggle)")))
+	lines = append(lines, row("reach", t.Text.Render(reach)+t.Muted.Render("  r toggles")))
 	if on && n.Shell != "" {
 		lines = append(lines, row("shell", t.Text.Render(truncate(n.Shell, W-10))))
 	}
 	lines = append(lines, row("key", t.Text.Render(truncate(mem.Fingerprint(), W-10))))
-	if on && (n.BytesIn+n.BytesOut) > 0 {
-		lines = append(lines, row("relayed", t.Text.Render(fmt.Sprintf("↑%s ↓%s", formatBytes(n.BytesIn), formatBytes(n.BytesOut)))+
-			t.Muted.Render(" ciphertext")))
-	}
 	return strings.Join(lines, "\n")
+}
+
+// appsView lists the local apps found on online nodes, each with the
+// `ssh -L` command that opens it here.
+func (m Model) appsView(W int) string {
+	t := m.theme
+	rows := m.apps()
+	if len(rows) == 0 {
+		return strings.Join([]string{
+			t.Bold.Render("No apps found."),
+			"",
+			lipgloss.NewStyle().Width(W).Render(t.Muted.Render(
+				"Nodes report local web apps they detect (Ovis for now). Each one shows up here with the ssh -L command that opens it in your browser.")),
+		}, "\n")
+	}
+	cells := func(i int) ([]string, bool) {
+		r := rows[i]
+		return []string{r.app.ID, r.node.Name, orDash(r.app.Version), mesh.AppURL(r.app)}, true
+	}
+	return m.table(W, []string{"APP", "NODE", "VERSION", "OPEN"}, []int{10, 18, 10},
+		len(rows), cells, func(i int) string { return m.appDetail(rows[i]) })
+}
+
+func (m Model) appDetail(r appRow) string {
+	t := m.theme
+	cmd := t.Accent.UnsetBold()
+	row := func(label, val string) string { return t.Muted.Render(padRight(label, 10)) + val }
+	where := r.node.Name
+	if r.info.Platform != "" {
+		where += " · " + r.info.Platform
+	}
+	return strings.Join([]string{
+		row("forward", cmd.Render(mesh.ForwardCmd(m.jump, r.node.Name, r.app))),
+		row("open", t.Text.Render(mesh.AppURL(r.app))),
+		row("runs on", t.Text.Render(fmt.Sprintf("%s · port %d", where, r.app.Port))),
+	}, "\n")
+}
+
+func orDash(s string) string {
+	if s == "" {
+		return "-"
+	}
+	return s
 }
 
 func (m Model) accessView(W int) string {
 	t := m.theme
-	cells := func(mem store.Member) ([]string, bool) {
+	rows := m.admins()
+	cells := func(i int) ([]string, bool) {
+		mem := rows[i]
 		return []string{m.you(mem), mem.Added.Local().Format("2006-01-02"), mem.Fingerprint()}, true
 	}
 	return m.table(W, []string{"NAME", "ADDED", "KEY"}, []int{18, 12},
-		cells, m.admins(), func(store.Member) string {
+		len(rows), cells, func(int) string {
 			return t.Muted.Render("These keys open this TUI and can ssh -J into every node.")
 		})
 }
@@ -417,7 +462,7 @@ func (m Model) helpView(W int) string {
 		row("run a command", cmd("ssh -J "+j+" <name> '<cmd>'")),
 		row("copy files", cmd("scp -J "+j+" file <name>:~/")),
 		row("ssh_config clash", cmd("ssh -J "+j+" node+<name>")),
-		row("open ovis", cmd("ssh -N -L <port>:127.0.0.1:<port> -J "+j+" <name>")+t.Muted.Render("  (o copies)")),
+		row("open an app", t.Key.Render("2")+t.Muted.Render("  apps tab; enter copies its ssh -L command")),
 		row("connect a node", cmd(m.connectCmd())),
 		row("toggle reachable", t.Key.Render("r")+t.Muted.Render("  let other nodes in (admins always)")),
 		row("room info", cmd(m.sshCmd+" info")),
@@ -452,11 +497,14 @@ func (m Model) footer(W int) string {
 		hints = []key.Binding{k.Add, k.Edit, k.Revoke, k.Help, k.Quit}
 		if m.tab == tabNodes {
 			hints = []key.Binding{k.Copy, k.Add, k.Edit, k.Reach, k.Revoke, k.Help, k.Quit}
-			if _, _, ok := m.selectedApp(); ok {
-				hints = append([]key.Binding{k.Copy, k.App}, hints[1:]...)
-			}
 		}
-		if len(m.rows()) == 0 {
+		switch {
+		case m.tab == tabApps && m.rowCount() > 0:
+			copyFwd := key.NewBinding(key.WithKeys("enter"), key.WithHelp("enter", "copy ssh -L"))
+			hints = []key.Binding{copyFwd, k.Tab, k.Help, k.Quit}
+		case m.tab == tabApps:
+			hints = []key.Binding{k.Tab, k.Help, k.Quit}
+		case len(m.rows()) == 0:
 			hints = []key.Binding{k.Copy, k.Add, k.Tab, k.Help, k.Quit}
 		}
 	}

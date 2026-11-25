@@ -100,7 +100,7 @@ func member(t *testing.T, ms *mesh.Mesh, room, name string) store.Member {
 func TestEmptyRoomShowsOnboarding(t *testing.T) {
 	m, _ := newTestModel(t, 100, 30)
 	v := plain(m)
-	for _, want := range []string{"tunn.sh", "[1] nodes", "[2] access", "No nodes yet", "ssh tunn.sh connect | sh"} {
+	for _, want := range []string{"tunn.sh", "[1] nodes", "[3] access", "No nodes yet", "ssh tunn.sh connect | sh"} {
 		if !strings.Contains(v, want) {
 			t.Errorf("missing %q:\n%s", want, v)
 		}
@@ -116,7 +116,7 @@ func TestTabsSeparateNodesAndAccess(t *testing.T) {
 	if !strings.Contains(nodes, "gpu") || strings.Contains(nodes, "phone") || strings.Contains(nodes, "admin (you)") {
 		t.Errorf("nodes tab:\n%s", nodes)
 	}
-	admins := plain(send(m, keyPress("2")))
+	admins := plain(send(m, keyPress("3")))
 	if !strings.Contains(admins, "admin (you)") || !strings.Contains(admins, "phone") || strings.Contains(admins, "gpu") {
 		t.Errorf("admins tab:\n%s", admins)
 	}
@@ -179,7 +179,7 @@ func TestToggleReachable(t *testing.T) {
 		t.Fatalf("after second r: %+v", mem)
 	}
 	// r does nothing on the access tab.
-	m = send(m, keyPress("2"), keyPress("r"))
+	m = send(m, keyPress("3"), keyPress("r"))
 	if mem := member(t, ms, m.roomID, "admin"); mem.Node || mem.Reachable {
 		t.Fatalf("admin after r: %+v", mem)
 	}
@@ -187,7 +187,7 @@ func TestToggleReachable(t *testing.T) {
 
 func TestAuthorizeAdminKey(t *testing.T) {
 	m, ms := newTestModel(t, 100, 30)
-	m = send(m, keyPress("2"), keyPress("a"))
+	m = send(m, keyPress("3"), keyPress("a"))
 	if v := plain(m); !strings.Contains(v, "Grant admin access") || strings.Contains(v, "reachable") {
 		t.Fatalf("admin form:\n%s", v)
 	}
@@ -273,7 +273,7 @@ func TestEditNode(t *testing.T) {
 
 func TestRenameSelf(t *testing.T) {
 	m, _ := newTestModel(t, 100, 30)
-	m = send(m, keyPress("2"), keyPress("e"))
+	m = send(m, keyPress("3"), keyPress("e"))
 	m = typeText(m, "-laptop")
 	m = send(m, keyPress("enter"), tickMsg(time.Now()))
 	if m.mode == modeClosed || m.self != "admin-laptop" {
@@ -307,7 +307,7 @@ func TestRevokeIsPerTab(t *testing.T) {
 		t.Fatal("gpu should be gone")
 	}
 
-	m = send(m, keyPress("2"), keyPress("j"), keyPress("d"), keyPress("y")) // access: you, both
+	m = send(m, keyPress("3"), keyPress("j"), keyPress("d"), keyPress("y")) // access: you, both
 	room, _ = ms.Store.Room(m.roomID)
 	if _, ok := room.Member("both"); ok {
 		t.Fatalf("both should be gone: %+v", room.Members)
@@ -351,7 +351,7 @@ func TestViewFitsTerminal(t *testing.T) {
 		m.refresh()
 		for name, v := range map[string]string{
 			"nodes":  m.render(),
-			"access": send(m, keyPress("2")).render(),
+			"access": send(m, keyPress("3")).render(),
 			"form":   send(m, keyPress("a")).render(),
 			"help":   send(m, keyPress("?")).render(),
 		} {
@@ -381,15 +381,15 @@ func TestPreview(t *testing.T) {
 	ms.AddMember(m.roomID, newKey(t, ""), "gpu-1", reachable)
 	ms.AddMember(m.roomID, newKey(t, ""), "phone", adminOnly)
 	m.refresh()
-	for _, v := range []Model{m, send(m, keyPress("2")), send(m, keyPress("a")),
-		send(m, keyPress("2"), keyPress("a")), send(m, keyPress("?"))} {
+	for _, v := range []Model{m, send(m, keyPress("3")), send(m, keyPress("a")),
+		send(m, keyPress("3"), keyPress("a")), send(m, keyPress("?"))} {
 		fmt.Println(v.render())
 	}
 }
 
-// The Nodes tab shows OS and the connect command; a node's Ovis gets an
-// `ssh -L` row in the detail pane and `o` copies it.
-func TestNodeColumnsAndOvis(t *testing.T) {
+// The Nodes tab shows OS and apps; the Apps tab lists each app with its
+// `ssh -L` command, which enter copies.
+func TestNodesAndAppsTabs(t *testing.T) {
 	m, ms := newTestModel(t, 100, 30)
 	key := newKey(t, "meng@tinybox")
 	mem, err := ms.AddMember(m.roomID, key, "tinybox", nodeOnly)
@@ -398,33 +398,46 @@ func TestNodeColumnsAndOvis(t *testing.T) {
 	}
 	m.refresh()
 	m.online = map[string]mesh.NodeInfo{mem.Key: {Name: "tinybox", Key: mem.Key, Platform: "linux/amd64",
-		Shell: "herdr", Apps: []proto.App{{ID: "ovis", Port: 7317, Version: "0.5.4"}}}}
+		Shell: "herdr", BytesIn: 5000, Apps: []proto.App{{ID: "ovis", Port: 7317, Version: "0.5.4"}}}}
 	v := plain(m)
-	for _, want := range []string{"NAME", "STATUS", "OS", "CONNECT", "● online", "linux/amd64",
-		"ssh -J tunn.sh tinybox", "ssh -N -L 7317:127.0.0.1:7317 -J tunn.sh tinybox",
-		"then open http://localhost:7317", "o ovis"} {
+	for _, want := range []string{"[2] apps", "NAME", "STATUS", "OS", "APPS", "● online", "linux/amd64",
+		"ssh -J tunn.sh tinybox", "ovis 0.5.4", "→ [2] apps", "r toggles"} {
 		if !strings.Contains(v, want) {
-			t.Errorf("missing %q:\n%s", want, v)
+			t.Errorf("nodes: missing %q:\n%s", want, v)
 		}
 	}
-	for _, gone := range []string{"REACH", "INFO", "up "} {
+	for _, gone := range []string{"CONNECT", "E2EE", "relayed", "ciphertext", "ssh -N -L", "up "} {
 		if strings.Contains(v, gone) {
-			t.Errorf("%q should be gone:\n%s", gone, v)
+			t.Errorf("nodes: %q should be gone:\n%s", gone, v)
 		}
-	}
-	mm, cmd := m.Update(keyPress("o"))
-	m = mm.(Model)
-	if cmd == nil || !strings.Contains(m.flash, "copied: ssh -N -L 7317:127.0.0.1:7317 -J tunn.sh tinybox") {
-		t.Errorf("o: flash = %q", m.flash)
 	}
 
-	// Without an app, `o` does nothing and is not advertised.
+	m = send(m, keyPress("2"))
+	v = plain(m)
+	for _, want := range []string{"APP", "NODE", "VERSION", "OPEN", "▸ ovis", "tinybox", "0.5.4",
+		"http://localhost:7317", "ssh -N -L 7317:127.0.0.1:7317 -J tunn.sh tinybox",
+		"tinybox · linux/amd64 · port 7317", "copy ssh -L"} {
+		if !strings.Contains(v, want) {
+			t.Errorf("apps: missing %q:\n%s", want, v)
+		}
+	}
+	mm, cmd := m.Update(keyPress("enter"))
+	m = mm.(Model)
+	if cmd == nil || !strings.Contains(m.flash, "copied: ssh -N -L 7317:127.0.0.1:7317 -J tunn.sh tinybox") {
+		t.Errorf("enter: flash = %q", m.flash)
+	}
+	// Member actions do nothing here.
+	if m = send(m, keyPress("a"), keyPress("d"), keyPress("e"), keyPress("x")); m.mode != modeNormal {
+		t.Errorf("apps tab opened mode %d", m.mode)
+	}
+
+	// No apps: an explanation, and nothing to copy.
 	m.online = map[string]mesh.NodeInfo{mem.Key: {Name: "tinybox", Key: mem.Key, Platform: "linux/amd64"}}
 	m.flash = ""
-	if v := plain(m); strings.Contains(v, "o ovis") {
-		t.Errorf("o hint without app:\n%s", v)
+	if v := plain(m); !strings.Contains(v, "No apps found.") || strings.Contains(v, "copy ssh -L") {
+		t.Errorf("empty apps:\n%s", v)
 	}
-	if m = send(m, keyPress("o")); m.flash != "" {
-		t.Errorf("o without app: %q", m.flash)
+	if m = send(m, keyPress("enter")); m.flash != "" {
+		t.Errorf("enter without apps: %q", m.flash)
 	}
 }

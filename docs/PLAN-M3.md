@@ -16,10 +16,14 @@ matters: the node's OS/arch and the command to reach it.
 $ ssh tunn.sh info
 room hazy-gecko-59 · you are admin
 
-NAME     OS            CONNECT
-tinybox  linux/amd64   ssh -J tunn.sh tinybox
-  ovis   0.5.4         ssh -N -L 7317:127.0.0.1:7317 -J tunn.sh tinybox  # http://localhost:7317
-mac      offline
+NODES
+  mac       offline
+  tinybox   linux/amd64   ssh -J tunn.sh tinybox
+
+APPS
+  ovis 0.5.4 on tinybox
+    ssh -N -L 7317:127.0.0.1:7317 -J tunn.sh tinybox
+    open http://localhost:7317
 
 $ ssh -N -L 7317:127.0.0.1:7317 -J tunn.sh tinybox   # then open http://localhost:7317
 ```
@@ -166,55 +170,56 @@ ssh -N -L 7317:127.0.0.1:7317 -J tunn.sh tinybox    # then open http://localhost
 
 ## 6. `info` and TUI
 
-Show what you need to act, nothing else: which nodes, their **OS/arch**, and
-the **command** to reach them (plus the `-L` command for each app). Uptime,
-reach, CPU / memory / GPU and the shell move out of `info` and out of the TUI
-table.
+Two separate lists: **nodes** (which machine, its OS/arch, how to log in)
+and **apps** (what was found, where it runs, how to open it). Mixing them in
+one table put a version under "OS" and a forward command under "CONNECT".
+Uptime, reach, CPU / memory / GPU, relayed bytes and the "(E2EE)" tag are gone
+from both; the end-to-end note stays in the TUI help.
 
-**`ssh tunn.sh info`** (any member, filtered by `Allowed` as in M2):
+**`ssh tunn.sh info`** (any member, filtered by `Allowed` as in M2): example
+at the top.
 
-```
-room hazy-gecko-59 · you are admin
+- `NODES`: one aligned row per node — name, OS/arch, login command; offline
+  nodes say `offline` (the last OS/arch is not kept).
+- `APPS`: one block per app — `<id> <version> on <node>`, the `ssh -L`
+  command, and `open <url>` — so the long command never widens the node
+  table. Empty: `(none found; nodes detect Ovis automatically)`.
+- Header: `you are <name>`; non-admins get `· nodes you can reach`.
 
-NAME     OS            CONNECT
-tinybox  linux/amd64   ssh -J tunn.sh tinybox
-  ovis   0.5.4         ssh -N -L 7317:127.0.0.1:7317 -J tunn.sh tinybox  # http://localhost:7317
-mac      offline
-```
-
-- One aligned table; the header line makes it scannable for people and
-  parseable for agents.
-- Apps are indented rows under their node: app id in NAME, version in OS,
-  the forward command in CONNECT, the URL as a shell comment so the line
-  stays pasteable.
-- Offline nodes: `offline` in OS, no command (the last OS/arch is not kept).
-- Header: `you are <name>`; non-admins get `· nodes you can reach` instead of
-  the role in parentheses. Empty lists keep the M2 hints.
-
-**TUI, Nodes tab** — columns `NAME  STATUS  OS  CONNECT`:
+**TUI** — three tabs: `[1] nodes  [2] apps  [3] access`.
 
 ```
-    NAME          STATUS     OS            CONNECT
-  ▸ tinybox       ● online   linux/amd64   ssh -J tunn.sh tinybox
-    mac (you)     ○ offline
+  NAME          STATUS     OS            APPS
+▸ tinybox       ● online   linux/amd64   ovis
+  mac           ○ offline
+
+ssh       ssh -J tunn.sh tinybox
+apps      ovis 0.5.4  → [2] apps
+reach     admins only  r toggles
+shell     herdr
+key       SHA256:…
 ```
 
-- STATUS is `● online` / `○ offline` (no uptime).
-- CONNECT is the login command (what `enter` / `c` copies).
-- Reach, shell, key and relayed bytes stay in the **detail pane** under the
-  table (reach is still toggled with `r`). The detail pane gets one row per
-  app: `ovis  ssh -N -L 7317:127.0.0.1:7317 -J tunn.sh tinybox  (0.5.4)` and
-  a muted `then open http://localhost:7317`.
-- **`o`** copies the forward command of the selected node's Ovis (only shown
-  in the footer / help when the node has one).
-- `?` help gains a row `open ovis  ssh -N -L <port>:127.0.0.1:<port> -J …`.
+```
+  APP       NODE        VERSION   OPEN
+▸ ovis      tinybox     0.5.4     http://localhost:7317
+
+forward   ssh -N -L 7317:127.0.0.1:7317 -J tunn.sh tinybox
+open      http://localhost:7317
+runs on   tinybox · linux/amd64 · port 7317
+```
+
+- `enter` copies the current tab's command: login on Nodes, `ssh -L` on
+  Apps. Member actions (`a` / `e` / `d` / `r` / `x`) do nothing on Apps.
+- Empty Apps tab explains that nodes report the local web apps they detect.
 
 ---
 
 ## 7. Open questions
 
-1. **Local port collisions** — *confirmed in practice*: the admin's Mac runs
-   its own Ovis on 7317, so the printed `-L 7317:…` fails there. Keep "local = remote" and document the
+1. ~~Local port collisions~~ — decided: keep local = remote (`7317`). It
+   does clash when the caller runs its own Ovis (the admin's Mac does); the
+   workaround is a different local port. Original note: keep "local = remote" and document the
    workaround (proposed), or print a different default local port when the
    remote port is Ovis's default? Ovis's cookies are not port-isolated, so a
    local and a forwarded Ovis on the same `localhost` may interfere; needs a
@@ -234,8 +239,8 @@ mac      offline
 - [x] Unit test: descriptor `token` is never decoded or sent; symlinks / oversize / dead pids skipped.
 - [x] `proto.App`, `hello.apps`, `TypeCaps`; server validates, stores in `mesh.Node`, bumps generation.
 - [x] `hello.platform` replaces `hello.labels`.
-- [x] `info`: NAME / OS / CONNECT table, app rows with the `ssh -L` command.
-- [x] TUI: NAME / STATUS / OS / CONNECT columns; detail rows for apps, `o` copy, help row.
+- [x] `info`: `NODES` and `APPS` sections; an `ssh -L` block per app.
+- [x] TUI: `[2] apps` tab (enter copies `ssh -L`); Nodes tab NAME / STATUS / OS / APPS.
 
 ### M3.2 — Forwarding
 - [x] `direct-tcpip` in the node SSH server: loopback + probed ports only; re-probe on miss.
@@ -244,7 +249,8 @@ mac      offline
       non-loopback hosts, and callers not `Allowed`. (`-R` unchanged: global requests are
       discarded.)
 - [x] Manual check against a real Ovis on `tinybox`: `ssh -N -L 17317:127.0.0.1:7317 -J tunn.sh node+tinybox` → `/api/health` ok (0.5.4, `via: local`), `GET /` 200.
-- [ ] Resolve open question 1 (confirmed in practice: the admin Mac runs its own Ovis on 7317).
+- [x] Resolve open question 1: keep 7317.
+- [x] Reorganize `info` / TUI into separate node and app lists (`[2] apps` tab).
 - [x] Docs: `ssh tunn.sh help` row, plan status.
 
 ---
@@ -259,4 +265,4 @@ mac      offline
 | M3-D4 | The node dials the app's loopback port itself; tunn.sh never reaches app ports. | Preserves E2EE blind relay and the app's "loopback = this PC" model. |
 | M3-D5 | Forward allowlist = probed app ports on loopback; permission = M2 `Allowed`. | Smallest surface that makes `ssh -L` to Ovis work; no new policy. |
 | M3-D6 | Desktop only (`ssh -L` shown in `info` / TUI); mobile and the relay gateway moved to the backlog. | Covers the actual need now; the mobile path likely belongs inside Ovis's own app (ProxyJump). |
-| M3-D7 | `info` / TUI show OS/arch and connect commands only; `hello.platform` replaces `labels`. | What you need to act; the rest was noise. Details stay in the TUI detail pane. |
+| M3-D7 | `info` / TUI show OS/arch and commands only, as separate node and app lists (TUI `[2] apps` tab); `hello.platform` replaces `labels`. | What you need to act; mixing nodes and apps in one table was confusing. |
