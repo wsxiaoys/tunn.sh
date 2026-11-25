@@ -158,9 +158,19 @@ The page is static (`make web-build` → `web/dist`, CI uploads it as the
 
 ```sh
 cd web && npm ci && npm run build
-npx wrangler pages deploy dist --project-name tunn-app
+# once: --force keeps it a classic Pages project (new wranglers delegate to Workers)
+npx wrangler pages project create tunn-app --production-branch master --force
+npx wrangler pages deploy dist --project-name tunn-app --branch master
 # Pages → Custom domains → app.tunn.sh   (CNAME app.tunn.sh → tunn-app.pages.dev)
 ```
+
+DNS (Cloudflare zone `tunn.sh`, both **DNS only**, not proxied — Fly must
+terminate the relay's TLS itself):
+
+| name | type | value |
+|---|---|---|
+| `relay` | A / AAAA | the app's IPs (`fly ips list`) |
+| `app` | CNAME | `tunn-app.pages.dev` |
 
 `web/public/_headers` sets the CSP (`connect-src wss://relay.tunn.sh`) and
 `_redirects` serves `/pair`. The relay only accepts WebSockets whose `Origin`
