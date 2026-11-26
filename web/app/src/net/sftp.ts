@@ -224,7 +224,7 @@ export class Sftp {
           reject(
             new Error(
               s.ready
-                ? `${node} runs an older tunn: restart it with the current client (ssh tunn.sh connect | sh) to use files`
+                ? `${node} runs an older tunn: restart it with the current client (ssh tunn.sh connect --daemon | sh) to use files`
                 : error || "couldn't connect",
             ),
           );

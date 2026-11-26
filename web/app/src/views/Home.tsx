@@ -93,7 +93,7 @@ export function Home({ room, live }: { room: Msg; live: boolean }) {
       )}
       {nodes.length === 0 && (
         <p class="muted empty">
-          No nodes yet. Connect one with <code>ssh {room.jump ?? "tunn.sh"} connect | sh</code>.
+          No nodes yet. Connect one with <code>ssh {room.jump ?? "tunn.sh"} connect --daemon | sh</code>.
         </p>
       )}
       </div>
