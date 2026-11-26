@@ -22,6 +22,10 @@ const (
 	// detailLabelW is the label column in a detail block; "visibility" is the
 	// longest label, so leave a space after it.
 	detailLabelW = 11
+
+	// formLabelW is the label column in the add/edit form. The note wraps
+	// with continuation lines aligned to this column.
+	formLabelW = 14
 )
 
 // View implements tea.Model.
@@ -65,6 +69,8 @@ func (m Model) mainView() string {
 		body = m.helpView(W)
 	case m.mode == modeForm:
 		body = m.formView(W)
+	case m.mode == modeNote:
+		body = m.noteView(W)
 	case m.mode == modePair:
 		body = m.pairView(W)
 	case m.mode == modeAddDevice:
@@ -323,7 +329,7 @@ func (m Model) nodeDetail(mem store.Member, W int) string {
 	if mem.Reachable {
 		vis = "shared"
 	}
-	lines = append(lines, row("visibility", t.Text.Render(vis)+t.Muted.Render("  r toggle")))
+	lines = append(lines, row("visibility", t.Text.Render(vis)))
 	if mem.Note != "" {
 		lines = append(lines, row("note", t.Text.Render(truncate(mem.Note, max(W-detailLabelW, 10)))))
 	}
@@ -427,17 +433,44 @@ func ago(d time.Duration) string {
 	return fmt.Sprintf("%dd ago", int(d.Hours()/24))
 }
 
+// noteDisplay renders the note as a single form row. The value is edited in
+// the full-width note dialog (enter on this field), so the row never wraps and
+// the form layout is fixed.
+func (m Model) noteDisplay(inW int) string {
+	v := m.noteIn.Value()
+	if v == "" {
+		return m.theme.Subtle.Render("what it is for, e.g. gpu: training")
+	}
+	st := m.theme.Muted
+	if m.focus == fieldNote {
+		st = m.theme.Text
+	}
+	return st.Render(truncate(v, inW))
+}
+
 // ── add / edit form ────────────────────────────────────────────────────────
+
+// noteView is the full-width note dialog: a single wrapping editor, so a long
+// note is readable without changing the form's layout.
+func (m Model) noteView(W int) string {
+	t := m.theme
+	m.noteIn.SetWidth(max(W-2, 10))
+	return strings.Join([]string{
+		t.Bold.Render("Edit note"),
+		"",
+		m.noteIn.View(),
+	}, "\n")
+}
 
 func (m Model) formView(W int) string {
 	t := m.theme
 	label := func(f int, s string) string {
 		if m.focus == f {
-			return t.Accent.Render(padRight("▸ "+s, 14))
+			return t.Accent.Render(padRight("▸ "+s, formLabelW))
 		}
-		return t.Muted.Render(padRight("  "+s, 14))
+		return t.Muted.Render(padRight("  "+s, formLabelW))
 	}
-	inW := max(W-14-1, 10)
+	inW := max(W-formLabelW-1, 10)
 	for i := range m.inputs {
 		m.inputs[i].SetWidth(inW)
 	}
@@ -458,7 +491,7 @@ func (m Model) formView(W int) string {
 	}
 	lines := []string{t.Bold.Render(title), "", keyRow, label(fieldName, "Name") + m.inputs[fieldName].View()}
 	if nodeTab {
-		lines = append(lines, label(fieldNote, "Note")+m.inputs[fieldNote].View())
+		lines = append(lines, label(fieldNote, "Note")+m.noteDisplay(inW))
 		box, st := "[ ]", t.Muted
 		if m.reach {
 			box, st = "[x]", t.Text
@@ -558,7 +591,7 @@ func (m Model) helpView(W int) string {
 		row("copy files", cmd("scp -J "+j+" file <name>:~/")),
 		row("ssh_config clash", cmd("ssh -J "+j+" node+<name>")),
 		row("connect a node", cmd(m.connectCmd())),
-		row("visibility", t.Key.Render("r")+t.Muted.Render("  share with peer nodes")),
+		row("visibility", t.Key.Render("e")+t.Muted.Render("  edit a node, then toggle Access")),
 		row("room info", cmd(m.sshCmd+" info")),
 		row("pair a browser", t.Key.Render("a")+t.Muted.Render("  on the devices tab, choose browser")),
 		row("close room", t.Key.Render("x")+t.Muted.Render("  revokes every key")),
@@ -582,10 +615,22 @@ func (m Model) footer(W int) string {
 		hints = []key.Binding{key.NewBinding(key.WithKeys("esc"), key.WithHelp("any key", "back")), k.Quit}
 	case modeForm:
 		hints = []key.Binding{key.NewBinding(key.WithKeys("tab"), key.WithHelp("tab", "next"))}
-		if m.focus == fieldReach {
-			hints = append(hints, key.NewBinding(key.WithKeys("space"), key.WithHelp("space", "toggle")))
+		switch m.focus {
+		case fieldReach:
+			hints = append(hints,
+				key.NewBinding(key.WithKeys("space"), key.WithHelp("space", "toggle")),
+				key.NewBinding(key.WithKeys("enter"), key.WithHelp("enter", "save")))
+		case fieldNote:
+			hints = append(hints, key.NewBinding(key.WithKeys("enter"), key.WithHelp("enter", "edit note")))
+		default:
+			hints = append(hints, key.NewBinding(key.WithKeys("enter"), key.WithHelp("enter", "save")))
 		}
-		hints = append(hints, key.NewBinding(key.WithKeys("enter"), key.WithHelp("enter", "save")), k.Back)
+		hints = append(hints, k.Back)
+	case modeNote:
+		hints = []key.Binding{
+			key.NewBinding(key.WithKeys("enter"), key.WithHelp("enter", "save")),
+			key.NewBinding(key.WithKeys("esc"), key.WithHelp("esc", "cancel")),
+		}
 	case modeClosed, modeConfirmClose, modeConfirmRevoke:
 		hints = nil
 	case modePair:

@@ -23,6 +23,7 @@ import (
 
 	"charm.land/bubbles/v2/help"
 	"charm.land/bubbles/v2/key"
+	"charm.land/bubbles/v2/textarea"
 	"charm.land/bubbles/v2/textinput"
 	tea "charm.land/bubbletea/v2"
 	"charm.land/lipgloss/v2"
@@ -50,6 +51,7 @@ const (
 	modeNormal mode = iota
 	modeHelp
 	modeForm
+	modeNote // dialog: edit a node's note in a full-width wrapping editor
 	modeConfirmRevoke
 	modeConfirmClose
 	modeClosed
@@ -66,7 +68,7 @@ const (
 )
 
 type keyMap struct {
-	Tab, One, Two, Up, Down, Copy, Add, Edit, Reach, Revoke, Close, Help, Back, Quit key.Binding
+	Tab, One, Two, Up, Down, Copy, Add, Edit, Revoke, Close, Help, Back, Quit key.Binding
 }
 
 func defaultKeys() keyMap {
@@ -79,7 +81,6 @@ func defaultKeys() keyMap {
 		Copy:   key.NewBinding(key.WithKeys("space", " "), key.WithHelp("space", "copy")),
 		Add:    key.NewBinding(key.WithKeys("a", "+"), key.WithHelp("a", "add")),
 		Edit:   key.NewBinding(key.WithKeys("e"), key.WithHelp("e", "edit")),
-		Reach:  key.NewBinding(key.WithKeys("r"), key.WithHelp("r", "share")),
 		Revoke: key.NewBinding(key.WithKeys("d", "delete", "backspace"), key.WithHelp("d", "revoke")),
 		Close:  key.NewBinding(key.WithKeys("x"), key.WithHelp("x", "close room")),
 		Help:   key.NewBinding(key.WithKeys("?"), key.WithHelp("?", "help")),
@@ -117,7 +118,9 @@ type Model struct {
 	// Form (add or edit a key) for the tab it was opened in.
 	formTab   tab
 	editing   string             // member being edited ("" = adding a key)
-	inputs    [3]textinput.Model // public key, name, note
+	inputs    [2]textinput.Model // public key, name
+	noteIn    textarea.Model     // note: wraps so a long note stays readable
+	noteBack  string             // note value held while the note dialog is open
 	focus     int                // fieldKey / fieldName / fieldNote / fieldReach
 	reach     bool               // reachable checkbox
 	suggested string             // derived name pre-filled from the key comment
@@ -149,8 +152,14 @@ func New(m *mesh.Mesh, roomID, self, jump, sshCmd string) Model {
 	md.inputs[fieldKey].Placeholder = "ssh-ed25519 AAAA… user@host"
 	md.inputs[fieldName].Placeholder = "derived from the key comment or hostname"
 	md.inputs[fieldName].CharLimit = store.MaxName
-	md.inputs[fieldNote].Placeholder = "what it is for, e.g. gpu: training"
-	md.inputs[fieldNote].CharLimit = store.MaxNote
+	md.noteIn = textarea.New()
+	md.noteIn.Prompt = ""
+	md.noteIn.ShowLineNumbers = false
+	md.noteIn.Placeholder = "what it is for, e.g. gpu: training"
+	md.noteIn.CharLimit = store.MaxNote
+	md.noteIn.DynamicHeight = true
+	md.noteIn.MinHeight = 1
+	md.noteIn.MaxHeight = 3
 	md.setTheme(true)
 	if room, ok := m.Store.Room(roomID); ok {
 		if mem, ok := room.Member(self); ok {
@@ -182,6 +191,20 @@ func (m *Model) setTheme(isDark bool) {
 		s.Blurred.Placeholder = th.Subtle
 		m.inputs[i].SetStyles(s)
 	}
+	// The note is a wrapping textarea; strip the default cursor-line
+	// background so it reads as the rest of the form (plain text, with a
+	// blinking block cursor) and stays calm on light and dark terminals.
+	note := func(fg lipgloss.Style) textarea.StyleState {
+		return textarea.StyleState{
+			Base:        lipgloss.NewStyle(),
+			Text:        fg,
+			CursorLine:  lipgloss.NewStyle(),
+			EndOfBuffer: lipgloss.NewStyle(),
+			Placeholder: th.Subtle,
+			Selection:   lipgloss.NewStyle().Reverse(true),
+		}
+	}
+	m.noteIn.SetStyles(textarea.Styles{Focused: note(th.Text), Blurred: note(th.Muted)})
 }
 
 // refresh re-reads the room and online nodes.
@@ -316,7 +339,7 @@ func (m Model) Update(msg tea.Msg) (tea.Model, tea.Cmd) {
 		}
 		return m.advance()
 	case tea.PasteMsg:
-		if m.mode == modeForm {
+		if m.mode == modeForm || m.mode == modeNote {
 			return m.updateInput(msg)
 		}
 		return m, nil
@@ -347,6 +370,8 @@ func (m Model) handleKey(msg tea.KeyPressMsg) (tea.Model, tea.Cmd) {
 		return m, tea.Quit
 	case modeForm:
 		return m.formKey(msg)
+	case modeNote:
+		return m.noteKey(msg)
 	case modeConfirmRevoke, modeConfirmClose:
 		return m.confirmKey(msg)
 	case modePair:
@@ -396,10 +421,6 @@ func (m Model) handleKey(msg tea.KeyPressMsg) (tea.Model, tea.Cmd) {
 		if mem, ok := m.selected(); ok {
 			return m.openEdit(mem)
 		}
-	case key.Matches(msg, k.Reach):
-		if mem, ok := m.selected(); ok && m.tab == tabNodes {
-			return m.toggleReach(mem)
-		}
 	case key.Matches(msg, k.Revoke):
 		if _, ok := m.selected(); ok {
 			m.mode = modeConfirmRevoke
@@ -434,23 +455,6 @@ func (m Model) copyCmd() (tea.Model, tea.Cmd) {
 	return m, tea.SetClipboard(cmd)
 }
 
-// toggleReach flips whether other nodes may reach mem; the new keys are
-// pushed to the nodes at once.
-func (m Model) toggleReach(mem store.Member) (tea.Model, tea.Cmd) {
-	upd, err := m.mesh.SetReachable(m.roomID, mem.Name, !mem.Reachable)
-	if err != nil {
-		m.setFlash("error: " + err.Error())
-		return m, nil
-	}
-	m.refresh()
-	if upd.Reachable {
-		m.setFlash(upd.Name + " is now shared with peer nodes")
-	} else {
-		m.setFlash(upd.Name + " is now isolated")
-	}
-	return m, nil
-}
-
 func (m *Model) setFlash(s string) {
 	m.flash, m.flashAt = s, m.now
 	if m.flashAt.IsZero() {
@@ -479,6 +483,7 @@ func (m Model) openAdd() (tea.Model, tea.Cmd) {
 	for i := range m.inputs {
 		m.inputs[i].Reset()
 	}
+	m.noteIn.Reset()
 	return m.setFocus(fieldKey)
 }
 
@@ -492,8 +497,8 @@ func (m Model) openEdit(mem store.Member) (tea.Model, tea.Cmd) {
 	}
 	m.inputs[fieldName].SetValue(mem.Name)
 	m.inputs[fieldName].CursorEnd()
-	m.inputs[fieldNote].SetValue(mem.Note)
-	m.inputs[fieldNote].CursorEnd()
+	m.noteIn.SetValue(mem.Note)
+	m.noteIn.CursorEnd()
 	return m.setFocus(fieldName)
 }
 
@@ -507,6 +512,8 @@ func (m Model) setFocus(f int) (Model, tea.Cmd) {
 			m.inputs[i].Blur()
 		}
 	}
+	// The note textarea is only focused inside the note dialog.
+	m.noteIn.Blur()
 	return m, cmd
 }
 
@@ -530,6 +537,9 @@ func (m Model) formKey(msg tea.KeyPressMsg) (tea.Model, tea.Cmd) {
 	case "ctrl+s":
 		return m.submit()
 	case "enter":
+		if m.focus == fieldNote {
+			return m.openNoteDialog()
+		}
 		if m.focus == fs[len(fs)-1] {
 			return m.submit()
 		}
@@ -549,8 +559,47 @@ func (m Model) formKey(msg tea.KeyPressMsg) (tea.Model, tea.Cmd) {
 	return m.updateInput(msg)
 }
 
+// openNoteDialog opens the full-width note editor over the form. The note
+// value is kept so esc can discard it and the field keeps its place in the
+// form.
+func (m Model) openNoteDialog() (tea.Model, tea.Cmd) {
+	m.mode = modeNote
+	m.noteBack = m.noteIn.Value()
+	return m, m.noteIn.Focus()
+}
+
+// noteKey handles the note dialog: enter keeps the edit, esc discards it, and
+// every other key goes to the textarea.
+func (m Model) noteKey(msg tea.KeyPressMsg) (tea.Model, tea.Cmd) {
+	switch msg.String() {
+	case "esc":
+		m.noteIn.SetValue(m.noteBack)
+		m.noteIn.CursorEnd()
+		m.mode = modeForm
+		m.noteIn.Blur()
+		return m, nil
+	case "enter":
+		m.mode = modeForm
+		m.noteIn.Blur()
+		return m, nil
+	}
+	m.noteIn.SetWidth(m.noteWidth())
+	var cmd tea.Cmd
+	m.noteIn, cmd = m.noteIn.Update(msg)
+	return m, cmd
+}
+
+// noteWidth is the wrapping width of the note dialog editor.
+func (m Model) noteWidth() int { return max(m.frameW()-2, 10) }
+
 func (m Model) updateInput(msg tea.Msg) (tea.Model, tea.Cmd) {
-	if m.focus != fieldKey && m.focus != fieldName && m.focus != fieldNote {
+	if m.mode == modeNote {
+		m.noteIn.SetWidth(m.noteWidth())
+		var cmd tea.Cmd
+		m.noteIn, cmd = m.noteIn.Update(msg)
+		return m, cmd
+	}
+	if m.focus != fieldKey && m.focus != fieldName {
 		return m, nil
 	}
 	var cmd tea.Cmd
@@ -657,7 +706,7 @@ func (m Model) submit() (tea.Model, tea.Cmd) {
 	if err == nil && nodeTab {
 		// The note is room metadata (M5-D7); set it on the member that
 		// this tab just authorized or edited.
-		if upd, nerr := m.mesh.SetNote(m.roomID, mem.Name, m.inputs[fieldNote].Value()); nerr == nil {
+		if upd, nerr := m.mesh.SetNote(m.roomID, mem.Name, m.noteIn.Value()); nerr == nil {
 			mem = upd
 		} else {
 			err = nerr
