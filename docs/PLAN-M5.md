@@ -151,7 +151,7 @@ something the skill teaches.)
 **House rules** (the part that makes an autonomous agent usable here, not
 just possible):
 
-- work under `~/work` on the node — the agreed directory — not the node's
+- work under an agreed directory on the node (e.g. `~/work`), not the node's
   `$HOME` root;
 - the node is **another environment**: use its shell, `PATH` and toolchain as
   they are;
