@@ -1,11 +1,12 @@
 import { useEffect, useLayoutEffect, useMemo, useRef, useState } from "preact/hooks";
 import { basename, dirname, type Entry, join, NO_SUCH_FILE, type Sftp, SftpError } from "../net/sftp";
 import type { ExecResult } from "../net/exec";
+import { type Change, gitCmd, MARK_WORD, mark, parseChanges, shellWord } from "./changes";
 import { ago, kindOf, size, tilde } from "./fmt";
 import { Icon } from "./icons";
 import { Viewer } from "./Viewer";
 
-type Tab = "browse" | "docs";
+type Tab = "browse" | "changes" | "docs";
 
 export interface FilesProps {
   node: string;
@@ -30,7 +31,10 @@ const errText = (e: unknown) =>
 
 /** The node's files: browse folders, find documents, view any file. A sheet on phones, a drawer on desktops. */
 export function Files(p: FilesProps) {
-  const [tab, setTab] = useState<Tab>(() => (localStorage.getItem(TAB_KEY) === "docs" ? "docs" : "browse"));
+  const [tab, setTab] = useState<Tab>(() => {
+    const t = localStorage.getItem(TAB_KEY);
+    return t === "docs" || t === "changes" ? t : "browse";
+  });
   const [home, setHome] = useState("");
   const [cwd, setCwd] = useState("");
   const [viewing, setViewing] = useState<string | null>(null);
@@ -138,6 +142,9 @@ export function Files(p: FilesProps) {
           <button type="button" role="tab" aria-selected={tab === "browse"} onClick={() => pick("browse")}>
             Browse
           </button>
+          <button type="button" role="tab" aria-selected={tab === "changes"} onClick={() => pick("changes")}>
+            Changes
+          </button>
           <button type="button" role="tab" aria-selected={tab === "docs"} onClick={() => pick("docs")}>
             Documents
           </button>
@@ -157,6 +164,8 @@ export function Files(p: FilesProps) {
           </div>
         ) : tab === "browse" ? (
           <Browse {...p} home={home} cwd={cwd} setCwd={setCwd} open={setViewing} insert={insert} />
+        ) : tab === "changes" ? (
+          <Changes {...p} home={home} root={cwd} open={setViewing} />
         ) : (
           <Docs {...p} home={home} root={cwd} open={setViewing} />
         )}
@@ -423,9 +432,6 @@ const MAX_MS = 8000; // wall clock, so a slow mount cannot hold the panel
 const MD = /\.(?:md|markdown)$/i;
 const scans = new Map<string, { docs: Doc[]; at: number; partial: boolean }>();
 
-/** A path as one shell word, for a git invocation. */
-const shellWord = (p: string) => (/^[\w@%+=:,./-]+$/.test(p) ? p : `'${p.replace(/'/g, `'\\''`)}'`);
-
 /** One Markdown file under root, from its path relative to root. */
 function doc(root: string, rel: string, mtime: number): Doc {
   const cut = rel.lastIndexOf("/");
@@ -446,7 +452,7 @@ async function gitDocs(
 ): Promise<{ docs: Doc[]; partial: boolean } | null> {
   let r: ExecResult;
   try {
-    r = await exec(`git -C ${shellWord(root)} ls-files -z -co --exclude-standard`);
+    r = await exec(gitCmd(root, "ls-files -z -co --exclude-standard"));
   } catch {
     return null;
   }
@@ -532,6 +538,153 @@ async function scan(
     if (git) return git;
   }
   return walkDocs(s, root, onProgress, alive);
+}
+
+// ── Changes: git status under the current folder ───────────────────────────
+
+function Changes(p: FilesProps & { home: string; root: string; open: (path: string) => void }) {
+  const [list, setList] = useState<Change[] | null>(null);
+  const [error, setError] = useState("");
+  const [busy, setBusy] = useState(false);
+  const [gen, setGen] = useState(0);
+  const [diff, setDiff] = useState<{ path: string; text: string } | null>(null);
+  const [opening, setOpening] = useState("");
+
+  useEffect(() => {
+    if (!p.exec) {
+      setList(null);
+      setError("");
+      return;
+    }
+    let alive = true;
+    setBusy(true);
+    setError("");
+    p.exec(gitCmd(p.root, "status --porcelain=v1 -z -- .")).then(
+      (r) => {
+        if (!alive) return;
+        setBusy(false);
+        if (r.code !== 0) {
+          setList(null);
+          setError(r.out.trim() || "Not a git repository here.");
+          return;
+        }
+        setList(parseChanges(r.out));
+      },
+      (e) => {
+        if (!alive) return;
+        setBusy(false);
+        setError((e as Error).message);
+      },
+    );
+    return () => {
+      alive = false;
+    };
+  }, [p.root, p.exec, gen]);
+
+  async function open(c: Change) {
+    if (!p.exec) return;
+    if (c.x === "?" && c.y === "?") return p.open(join(p.root, c.path)); // an untracked file is not in a diff
+    setOpening(c.path);
+    try {
+      const r = await p.exec(gitCmd(p.root, "diff HEAD --no-color -U3 -- " + shellWord(c.path)));
+      setDiff({ path: c.path, text: r.out || "(no changes)" });
+    } catch (e) {
+      setDiff({ path: c.path, text: (e as Error).message });
+    } finally {
+      setOpening("");
+    }
+  }
+
+  return (
+    <>
+      <div class="files-bar">
+        <span class="files-root" title={p.root}>
+          <Icon name="folder" />
+          <span>{tilde(p.root, p.home)}</span>
+        </span>
+        <button type="button" class="ib" aria-label="Look again" title="Look again" onClick={() => setGen((g) => g + 1)}>
+          <Icon name="refresh" />
+        </button>
+      </div>
+      <div class={"progress thin" + (busy ? "" : " idle")}>
+        <span class="indef" />
+      </div>
+      <div class="files-list">
+        {!p.exec && (
+          <div class="files-empty">
+            <span class="big-icon">
+              <Icon name="code" />
+            </span>
+            <p>Changes need a newer node</p>
+            <p class="muted small">Restart the node with the current client to see git status.</p>
+          </div>
+        )}
+        {p.exec && error && (
+          <div class="files-empty">
+            <span class="big-icon">
+              <Icon name="code" />
+            </span>
+            <p class="bad">{error}</p>
+            <p class="muted small">Changes lists git status in the folder you're browsing.</p>
+          </div>
+        )}
+        {p.exec && list && !list.length && (
+          <div class="files-empty">
+            <span class="big-icon">
+              <Icon name="check" />
+            </span>
+            <p>Nothing changed</p>
+            <p class="muted small">The working tree at {basename(p.root) || "/"} is clean.</p>
+          </div>
+        )}
+        {(list ?? []).map((c) => {
+          const m = mark(c);
+          const dir = dirname(c.path);
+          return (
+            <button type="button" key={c.path} class="row change" onClick={() => open(c)}>
+              <span class={"chg " + m}>{m}</span>
+              <span class="row-name">
+                {basename(c.path)}
+                <span class="row-dir">
+                  {dir !== "." ? dir : ""}
+                  {c.from ? `${dir !== "." ? " · " : ""}← ${c.from}` : ""}
+                </span>
+              </span>
+              <span class="row-meta">
+                <span class="when">{opening === c.path ? "…" : MARK_WORD[m]}</span>
+              </span>
+            </button>
+          );
+        })}
+      </div>
+      {diff && (
+        <div class="diff-layer">
+          <div class="files-bar">
+            <span class="files-root" title={diff.path}>
+              <Icon name="file" />
+              <span>{diff.path}</span>
+            </span>
+            <button type="button" class="ib" aria-label="Close diff" onClick={() => setDiff(null)}>
+              <Icon name="close" />
+            </button>
+          </div>
+          <pre class="diff-body">
+            {diff.text.split("\n").map((l, i) => (
+              <div
+                key={i}
+                class={
+                  "dline" +
+                  (l.startsWith("+") && !l.startsWith("+++") ? " add" : l.startsWith("-") && !l.startsWith("---") ? " del" : l.startsWith("@@") ? " hunk" : "")
+                }
+              >
+                {l === "" ? " " : l}
+              </div>
+            ))}
+          </pre>
+        </div>
+      )}
+    </>
+  );
 }
 
 function Docs(p: FilesProps & { home: string; root: string; open: (path: string) => void }) {
