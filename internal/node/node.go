@@ -92,11 +92,7 @@ func errOr(err error, s string) string {
 
 // sshArgs builds the stock ssh invocation opening the node subsystem.
 func sshArgs(cfg Config) []string {
-	host, port := cfg.Server, ""
-	if i := strings.LastIndex(host, ":"); i > 0 && !strings.HasSuffix(host, "]") {
-		host, port = host[:i], host[i+1:]
-	}
-	host = strings.TrimSuffix(strings.TrimPrefix(host, "["), "]")
+	host, port := splitServer(cfg.Server)
 	args := append([]string(nil), cfg.SSH[1:]...)
 	args = append(args, "-T", "-s",
 		"-o", "ServerAliveInterval=15", "-o", "ServerAliveCountMax=3")
@@ -104,6 +100,15 @@ func sshArgs(cfg Config) []string {
 		args = append(args, "-p", port)
 	}
 	return append(args, host, proto.Subsystem)
+}
+
+// splitServer splits a "host[:port]" server address into its host and port.
+func splitServer(server string) (host, port string) {
+	host = server
+	if i := strings.LastIndex(server, ":"); i > 0 && !strings.HasSuffix(server, "]") {
+		host, port = server[:i], server[i+1:]
+	}
+	return strings.TrimSuffix(strings.TrimPrefix(host, "["), "]"), port
 }
 
 // pipeConn joins an ssh subprocess's stdout/stdin into one stream.
@@ -208,6 +213,11 @@ func handshake(sess *yamux.Session, cfg Config, srv *innerServer, connected *boo
 		return fmt.Errorf("handshake: unexpected %q", w.Type)
 	}
 	srv.setKeys(w.AuthorizedKeys)
+	// The agent skill is installed on the node and refreshed on every
+	// connect, so it always matches the running client (M5-D4).
+	if err := installSkill(w.Room); err != nil {
+		fmt.Fprintf(cfg.Log, "tunn.sh: skill: %v\n", err)
+	}
 
 	verb := "connected to"
 	if *connected {

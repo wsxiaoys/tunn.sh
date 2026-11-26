@@ -1,0 +1,233 @@
+// The agent skill (M5) is embedded in the tunn binary and installed by
+// `tunn connect`; these tests prove the installed skill still describes the
+// real CLI, and that the managed ssh-config block makes the short form work.
+package e2e
+
+import (
+	"context"
+	"fmt"
+	"io"
+	"net"
+	"os"
+	"os/exec"
+	"path/filepath"
+	"strconv"
+	"strings"
+	"testing"
+	"time"
+)
+
+// TestAgentSkill parses the shell commands out of the embedded skill and runs
+// them against the throwaway room: a renamed or removed command fails CI
+// instead of leaving the skill wrong (M5-D4).
+func TestAgentSkill(t *testing.T) {
+	m := newMesh(t)
+	m.connect("gpu")
+	m.connect("mac")
+
+	home := filepath.Join(m.dir, "home-mac")
+	skillPath := filepath.Join(home, ".agents", "skills", "tunn", "SKILL.md")
+	b, err := os.ReadFile(skillPath)
+	if err != nil {
+		t.Fatalf("skill not installed at %s: %v", skillPath, err)
+	}
+	skill := string(b)
+	if !strings.Contains(skill, "test-room-01") {
+		t.Errorf("skill does not name the room:\n%s", skill)
+	}
+	if !strings.Contains(skill, "metadata:\n  managed-by: tunn connect") {
+		t.Errorf("skill has no managed-by marker:\n%s", skill)
+	}
+	// A fresh HOME has no ~/.claude, so connect must not create one.
+	if _, err := os.Stat(filepath.Join(home, ".claude")); err == nil {
+		t.Error("connect created ~/.claude in a fresh home")
+	}
+
+	cmds := skillCommands(skill)
+	if len(cmds) < 6 {
+		t.Fatalf("parsed %d skill commands: %v", len(cmds), cmds)
+	}
+	for _, c := range cmds {
+		m.runSkillCommand(t, "mac", home, c)
+	}
+}
+
+// skillCommands extracts the commands from the ```sh blocks of the skill.
+func skillCommands(md string) []string {
+	var cmds []string
+	inFence := false
+	for _, line := range strings.Split(md, "\n") {
+		t := strings.TrimSpace(line)
+		if strings.HasPrefix(t, "```") {
+			if inFence {
+				inFence = false
+			} else if strings.TrimSpace(t[3:]) == "sh" {
+				inFence = true
+			}
+			continue
+		}
+		if inFence && t != "" && !strings.HasPrefix(t, "#") {
+			cmds = append(cmds, t)
+		}
+	}
+	return cmds
+}
+
+// runSkillCommand substitutes the skill's placeholders with this room's and
+// runs the command exactly as written.
+func (m *mesh) runSkillCommand(t *testing.T, id, home, line string) {
+	t.Helper()
+	switch {
+	case strings.HasPrefix(line, "ssh tunn.sh info"):
+		r := m.runHome(id, "sh", "", "-c", line)
+		if r.code != 0 || !strings.Contains(r.stdout, "test-room-01") || !strings.Contains(r.stdout, "gpu: training") {
+			t.Errorf("skill %q: %+v", line, r)
+		}
+	case strings.HasPrefix(line, "ssh -J") && strings.Contains(line, "<cmd>"):
+		run := strings.ReplaceAll(line, "node+<name>", "node+gpu")
+		run = strings.ReplaceAll(run, "<cmd>", "echo tunn-skill-ok")
+		if r := m.runHome(id, "sh", "", "-c", run); r.code != 0 || !strings.Contains(r.stdout, "tunn-skill-ok") {
+			t.Errorf("skill %q: %+v", line, r)
+		}
+	case strings.HasPrefix(line, "ssh -J") && strings.Contains(line, "node+<name>"):
+		run := strings.ReplaceAll(line, "node+<name>", "node+gpu") + " -tt"
+		if r := m.runHome(id, "sh", "echo tunn-login-ok\nexit\n", "-c", run); r.code != 0 || !strings.Contains(r.stdout, "tunn-login-ok") {
+			t.Errorf("skill %q: %+v", line, r)
+		}
+	case strings.HasPrefix(line, "scp"):
+		src := filepath.Join(m.dir, "skill-src")
+		if err := os.WriteFile(src, []byte("skill"), 0o600); err != nil {
+			t.Fatal(err)
+		}
+		dst := filepath.Join(home, "work")
+		if err := os.MkdirAll(dst, 0o700); err != nil {
+			t.Fatal(err)
+		}
+		run := strings.Replace(line, "./file", src, 1)
+		run = strings.Replace(run, "node+<name>:~/work/", "node+gpu:"+dst+"/", 1)
+		if r := m.runHome(id, "sh", "", "-c", run); r.code != 0 {
+			t.Fatalf("skill %q: %+v", line, r)
+		}
+		if b, _ := os.ReadFile(filepath.Join(dst, "skill-src")); string(b) != "skill" {
+			t.Errorf("skill %q did not copy the file", line)
+		}
+	case strings.HasPrefix(line, "rsync"):
+		if _, err := exec.LookPath("rsync"); err != nil {
+			return
+		}
+		src := filepath.Join(m.dir, "skill-tree")
+		if err := os.MkdirAll(src, 0o700); err != nil {
+			t.Fatal(err)
+		}
+		if err := os.WriteFile(filepath.Join(src, "f"), []byte("r"), 0o600); err != nil {
+			t.Fatal(err)
+		}
+		dst := filepath.Join(home, "tree")
+		run := strings.Replace(line, "./dir/", src+"/", 1)
+		run = strings.Replace(run, "node+<name>:~/work/dir/", "node+gpu:"+dst+"/", 1)
+		if r := m.runHome(id, "sh", "", "-c", run); r.code != 0 {
+			t.Fatalf("skill %q: %+v", line, r)
+		}
+		if b, _ := os.ReadFile(filepath.Join(dst, "f")); string(b) != "r" {
+			t.Errorf("skill %q did not sync the dir", line)
+		}
+	case strings.Contains(line, "-N -L"):
+		m.runSkillForward(t, id, home, line)
+	default:
+		t.Errorf("unhandled skill command %q", line)
+	}
+}
+
+// runSkillForward runs the skill's `-L` command and checks the forward
+// really reaches a loopback service on the node.
+func (m *mesh) runSkillForward(t *testing.T, id, home, line string) {
+	t.Helper()
+	ln, err := net.Listen("tcp", "127.0.0.1:0")
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer ln.Close()
+	go func() {
+		for {
+			c, err := ln.Accept()
+			if err != nil {
+				return
+			}
+			io.WriteString(c, "skill-forward-ok")
+			c.Close()
+		}
+	}()
+	remotePort := ln.Addr().(*net.TCPAddr).Port
+	localPort := freePort(t)
+	run := strings.ReplaceAll(line, "node+<name>", "node+gpu")
+	// The skill uses the same port on both ends; give the local side its own
+	// so it does not clash with the listener standing in for the node.
+	run = strings.Replace(run, "<port>", strconv.Itoa(localPort), 1)
+	run = strings.Replace(run, "<port>", strconv.Itoa(remotePort), 1)
+
+	ctx, cancel := context.WithCancel(context.Background())
+	defer cancel()
+	cmd := exec.CommandContext(ctx, "sh", "-c", run)
+	cmd.Env = append(os.Environ(), "HOME="+home, "PATH="+filepath.Join(home, "bin")+":"+os.Getenv("PATH"))
+	var errb syncBuf
+	cmd.Stderr = &errb
+	if err := cmd.Start(); err != nil {
+		t.Fatal(err)
+	}
+	defer func() { cancel(); cmd.Wait() }()
+
+	deadline := time.Now().Add(15 * time.Second)
+	for {
+		c, err := net.Dial("tcp", fmt.Sprintf("127.0.0.1:%d", localPort))
+		if err == nil {
+			b, _ := io.ReadAll(c)
+			c.Close()
+			if strings.Contains(string(b), "skill-forward-ok") {
+				return
+			}
+		}
+		if time.Now().After(deadline) {
+			t.Fatalf("skill %q: forward never worked: %v\n%s", line, err, errb.String())
+		}
+		time.Sleep(100 * time.Millisecond)
+	}
+}
+
+// TestIdentitySSHConfig checks the managed block `tunn connect` writes: it
+// pins the node's identity, backs the file up, is idempotent, and makes the
+// short `ssh node+<name>` form work from ~/.ssh/config alone (M5.2).
+func TestIdentitySSHConfig(t *testing.T) {
+	m := newMesh(t)
+	m.connect("gpu")
+	m.connect("mac")
+
+	cfgPath := filepath.Join(m.dir, "home-mac", ".ssh", "config")
+	b, err := os.ReadFile(cfgPath)
+	if err != nil {
+		t.Fatal(err)
+	}
+	cfg := string(b)
+	for _, want := range []string{
+		">>> tunn.sh connect (managed) >>>",
+		"Host node+*",
+		"  ProxyJump tunnsrv",
+		"  IdentityFile " + filepath.Join(m.dir, "mac"),
+	} {
+		if !strings.Contains(cfg, want) {
+			t.Errorf("managed block missing %q:\n%s", want, cfg)
+		}
+	}
+	if _, err := os.Stat(cfgPath + ".tunn.bak"); err != nil {
+		t.Errorf("no backup of the original config: %v", err)
+	}
+	// The short form works with only ~/.ssh/config (no -J, no -F).
+	if r := m.runHome("mac", "sh", "", "-c", "ssh node+gpu 'echo alias-ok'"); r.code != 0 || !strings.Contains(r.stdout, "alias-ok") {
+		t.Fatalf("ssh node+gpu: %+v", r)
+	}
+	// Idempotent: a reconnect leaves exactly one managed block.
+	m.connect("mac")
+	b2, _ := os.ReadFile(cfgPath)
+	if n := strings.Count(string(b2), ">>> tunn.sh connect (managed) >>>"); n != 1 {
+		t.Fatalf("%d managed blocks after reconnect:\n%s", n, b2)
+	}
+}

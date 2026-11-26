@@ -284,6 +284,11 @@ func (s *Server) writeHelp(w io.Writer) {
 	fmt.Fprintln(w, "Note: ssh -J forwards to the *resolved* HostName, so a matching Host entry")
 	fmt.Fprintln(w, "in your ~/.ssh/config (e.g. \"Host gpu-1\") changes the target node.")
 	fmt.Fprintln(w, "Use node+<name> (ssh -J "+j+" node+gpu-1) to bypass it.")
+	fmt.Fprintln(w)
+	fmt.Fprintln(w, "Coding agents: `connect` installs a skill at ~/.agents/skills/tunn/SKILL.md")
+	fmt.Fprintln(w, "so an agent on a node can reach the room's other machines over `ssh -J`.")
+	fmt.Fprintln(w, "The agent runs with the key that node enrolled with, so its reach is that")
+	fmt.Fprintln(w, "member's access; enrol a node with a node-only key (not admin) to bound it.")
 }
 
 // connectOpts are the flags of `ssh tunn.sh connect …`.

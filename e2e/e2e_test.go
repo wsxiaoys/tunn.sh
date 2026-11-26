@@ -100,6 +100,7 @@ type member struct {
 	Name      string `json:"name"`
 	NameAuto  bool   `json:"name_auto,omitempty"`
 	Key       string `json:"key"`
+	Note      string `json:"note,omitempty"`
 	Node      bool   `json:"node,omitempty"`
 	Reachable bool   `json:"reachable,omitempty"`
 	Admin     bool   `json:"admin,omitempty"`
@@ -123,8 +124,18 @@ func newMeshWith(t *testing.T, edit func([]member) []member) *mesh {
 		run(t, "ssh-keygen", "-t", "ed25519", "-N", "", "-q", "-C", id+"@e2e", "-f", key)
 		b, _ := os.ReadFile(key + ".pub")
 		m.pub[id] = strings.TrimSpace(string(b))
-		cfg := filepath.Join(m.dir, id+".ssh_config")
-		os.WriteFile(cfg, []byte(fmt.Sprintf(`Host %s
+		// Each identity's config lives in its own HOME so `tunn connect`
+		// (which writes the skill and the managed ssh block) never touches
+		// the developer's real ~/. A `Host tunn.sh` alias lets the skill's
+		// commands run against this server.
+		cfg := filepath.Join(m.dir, "home-"+id, ".ssh", "config")
+		if err := os.MkdirAll(filepath.Dir(cfg), 0o700); err != nil {
+			t.Fatal(err)
+		}
+		os.WriteFile(cfg, []byte(fmt.Sprintf(`Host tunn.sh
+  HostName 127.0.0.1
+  Port %d
+Host %s
   HostName 127.0.0.1
   Port %d
 Host *
@@ -135,8 +146,27 @@ Host *
   LogLevel ERROR
   BatchMode yes
   ConnectTimeout 10
-`, host, m.port, key)), 0o600)
+`, m.port, host, m.port, key)), 0o600)
 		m.cfg[id] = cfg
+
+		// ssh ignores $HOME (it uses the passwd home), and scp/sftp call a
+		// compile-time ssh, so tests that read the config `tunn connect`
+		// writes point the tools at it: PATH wrappers add -F <cfg>, exactly
+		// as a real default config would be found.
+		bindir := filepath.Join(m.dir, "home-"+id, "bin")
+		if err := os.MkdirAll(bindir, 0o700); err != nil {
+			t.Fatal(err)
+		}
+		for _, tool := range []string{"ssh", "scp", "sftp"} {
+			real, err := exec.LookPath(tool)
+			if err != nil {
+				t.Fatal(err)
+			}
+			wrapper := "#!/bin/sh\nexec " + real + " -F '" + cfg + "' \"$@\"\n"
+			if err := os.WriteFile(filepath.Join(bindir, tool), []byte(wrapper), 0o755); err != nil {
+				t.Fatal(err)
+			}
+		}
 	}
 
 	strip := func(k string) string { f := strings.Fields(k); return f[0] + " " + f[1] }
@@ -145,7 +175,7 @@ Host *
 		"members": edit([]member{
 			{Name: "admin", Key: strip(m.pub["admin"]), Admin: true},
 			{Name: "mac", Key: strip(m.pub["mac"]), Node: true},
-			{Name: "gpu", Key: strip(m.pub["gpu"]), Node: true, Reachable: true},
+			{Name: "gpu", Key: strip(m.pub["gpu"]), Node: true, Reachable: true, Note: "gpu: training"},
 			{Name: "node-auto", NameAuto: true, Key: strip(m.pub["auto"]), Node: true},
 			{Name: "chrome-e2e", Key: strip(m.pub["browser"]), Device: true},
 		}),
@@ -223,7 +253,8 @@ func (m *mesh) connectArgs(id, flags string, extraEnv ...string) *exec.Cmd {
 	cmd := exec.Command("sh", "-c", fmt.Sprintf("ssh -F %s %s connect %s | sh", m.cfg[id], host, flags))
 	cmd.Env = append(os.Environ(),
 		"TUNN_SSH=ssh -F "+m.cfg[id],
-		"TUNN_CACHE="+filepath.Join(m.dir, "cache-"+id))
+		"TUNN_CACHE="+filepath.Join(m.dir, "cache-"+id),
+		"HOME="+filepath.Join(m.dir, "home-"+id))
 	cmd.Env = append(cmd.Env, extraEnv...)
 	cmd.Stdout, cmd.Stderr = log, log
 	cmd.SysProcAttr = &syscall.SysProcAttr{Setpgid: true}
@@ -273,6 +304,31 @@ func (m *mesh) run(id, tool string, stdin string, args ...string) result {
 	return result{out.String(), errb.String(), code}
 }
 
+// runHome runs a stock OpenSSH tool as identity with HOME set to the
+// identity's node home and its `ssh` wrapper on PATH, so it reads the
+// ~/.ssh/config `tunn connect` wrote.
+func (m *mesh) runHome(id, tool, stdin string, args ...string) result {
+	m.t.Helper()
+	ctx, cancel := context.WithTimeout(context.Background(), 30*time.Second)
+	defer cancel()
+	home := filepath.Join(m.dir, "home-"+id)
+	cmd := exec.CommandContext(ctx, tool, args...)
+	cmd.Env = append(os.Environ(), "HOME="+home, "PATH="+filepath.Join(home, "bin")+":"+os.Getenv("PATH"))
+	var out, errb bytes.Buffer
+	cmd.Stdout, cmd.Stderr = &out, &errb
+	if stdin != "" {
+		cmd.Stdin = strings.NewReader(stdin)
+	}
+	err := cmd.Run()
+	code := 0
+	if ee, ok := err.(*exec.ExitError); ok {
+		code = ee.ExitCode()
+	} else if err != nil {
+		m.t.Fatalf("%s %v: %v", tool, args, err)
+	}
+	return result{out.String(), errb.String(), code}
+}
+
 func run(t *testing.T, name string, args ...string) {
 	t.Helper()
 	if out, err := exec.Command(name, args...).CombinedOutput(); err != nil {
@@ -294,7 +350,8 @@ func TestMesh(t *testing.T) {
 	t.Run("info", func(t *testing.T) {
 		r := m.run("admin", "ssh", "", host, "info")
 		if r.code != 0 || !strings.Contains(r.stdout, "ssh -J tunnsrv gpu") ||
-			!strings.Contains(r.stdout, "ssh -J tunnsrv mac") || !strings.Contains(r.stdout, "node-auto") {
+			!strings.Contains(r.stdout, "ssh -J tunnsrv mac") || !strings.Contains(r.stdout, "node-auto") ||
+			!strings.Contains(r.stdout, "gpu: training") {
 			t.Fatalf("admin info: %+v", r)
 		}
 		// A node sees only the nodes it can reach.

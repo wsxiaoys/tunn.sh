@@ -110,6 +110,52 @@ func TestRoomLifecycle(t *testing.T) {
 	}
 }
 
+// A node's free-text note round-trips through the room file and is capped.
+func TestSetNote(t *testing.T) {
+	dir := t.TempDir()
+	s, _ := Open(dir)
+	room, _ := s.CreateRoom(newKey(t))
+	box := newKey(t)
+	s.AddMember(room.ID, box, "gpu", nodeOnly)
+
+	m, err := s.SetNote(room.ID, "gpu", "  gpu:   training\n")
+	if err != nil || m.Note != "gpu: training" {
+		t.Fatalf("SetNote: %+v %v", m, err)
+	}
+	if _, m, ok := s.Lookup(box); !ok || m.Note != "gpu: training" {
+		t.Fatalf("lookup note: %+v", m)
+	}
+	if _, err := s.SetNote(room.ID, "nope", "x"); !errors.Is(err, ErrNoMember) {
+		t.Fatalf("missing member: %v", err)
+	}
+	// Persisted and reloaded.
+	s2, err := Open(dir)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if _, m, ok := s2.Lookup(box); !ok || m.Note != "gpu: training" {
+		t.Fatalf("reloaded note: %+v", m)
+	}
+	// Long notes are capped at MaxNote runes, not bytes.
+	m, _ = s.SetNote(room.ID, "gpu", strings.Repeat("é", MaxNote+10))
+	if got := []rune(m.Note); len(got) != MaxNote {
+		t.Fatalf("capped note has %d runes", len(got))
+	}
+}
+
+func TestNormalizeNote(t *testing.T) {
+	for in, want := range map[string]string{
+		"  gpu:  training \n": "gpu: training",
+		"a\tb\rc":             "a b c",
+		"":                    "",
+		"\x1b[31mred":         "[31mred",
+	} {
+		if got := NormalizeNote(in); got != want {
+			t.Errorf("NormalizeNote(%q) = %q, want %q", in, got, want)
+		}
+	}
+}
+
 func TestNodes(t *testing.T) {
 	s, _ := Open("")
 	admin, a, b := newKey(t), newKey(t), newKey(t)

@@ -324,6 +324,9 @@ func (m Model) nodeDetail(mem store.Member, W int) string {
 		vis = "shared"
 	}
 	lines = append(lines, row("visibility", t.Text.Render(vis)+t.Muted.Render("  r toggle")))
+	if mem.Note != "" {
+		lines = append(lines, row("note", t.Text.Render(truncate(mem.Note, max(W-detailLabelW, 10)))))
+	}
 	if on && n.Shell != "" {
 		lines = append(lines, row("shell", t.Text.Render(truncate(n.Shell, W-10))))
 	}
@@ -455,6 +458,7 @@ func (m Model) formView(W int) string {
 	}
 	lines := []string{t.Bold.Render(title), "", keyRow, label(fieldName, "Name") + m.inputs[fieldName].View()}
 	if nodeTab {
+		lines = append(lines, label(fieldNote, "Note")+m.inputs[fieldNote].View())
 		box, st := "[ ]", t.Muted
 		if m.reach {
 			box, st = "[x]", t.Text
