@@ -1303,6 +1303,65 @@ button.link {
   font-size: 12px;
   text-align: center;
 }
+/* ── changes (git status) ────────────────────────────────────────────────── */
+.chg {
+  --c: var(--muted);
+  display: grid;
+  place-items: center;
+  width: 36px;
+  height: 36px;
+  border-radius: 10px;
+  color: var(--c);
+  background: color-mix(in srgb, var(--c) 16%, transparent);
+  font: 700 15px var(--mono);
+}
+.chg.M {
+  --c: #d9a441;
+}
+.chg.A,
+.chg.\? {
+  --c: #57b56a;
+}
+.chg.D,
+.chg.U {
+  --c: #d8695f;
+}
+.chg.R,
+.chg.C {
+  --c: #5aa6d9;
+}
+.chg.T {
+  --c: #b48ad9;
+}
+.diff-layer {
+  position: absolute;
+  inset: 0;
+  z-index: 2;
+  display: flex;
+  flex-direction: column;
+  background: var(--panel);
+}
+.diff-body {
+  flex: 1;
+  min-height: 0;
+  margin: 0;
+  padding: 8px 10px calc(12px + env(safe-area-inset-bottom));
+  overflow: auto;
+  font: 12px/1.5 var(--mono);
+  white-space: pre;
+}
+.dline {
+  min-height: 1.5em;
+}
+.dline.add {
+  color: #6abf7b;
+}
+.dline.del {
+  color: #d8695f;
+}
+.dline.hunk {
+  color: #5aa6d9;
+}
 
 /* ── one file ────────────────────────────────────────────────────────────── */
 .viewer {

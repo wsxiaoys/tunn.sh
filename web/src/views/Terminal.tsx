@@ -1,4 +1,4 @@
-import { useEffect, useLayoutEffect, useRef, useState } from "preact/hooks";
+import { useCallback, useEffect, useLayoutEffect, useRef, useState } from "preact/hooks";
 import { checkPin, type Device, repin } from "../crypto/device";
 import { TOUCH, useMedia, useVisualViewport } from "../media";
 import { TermSession } from "../net/relay";
@@ -90,12 +90,16 @@ export function Terminal(p: { name: string; room: Msg; device: Device; relay: st
     return files.current;
   }
 
-  // One command per stream, what `ssh <node> <command>` runs.
-  function execCmd(command: string): Promise<ExecResult> {
-    const cur = node();
-    if (!cur?.host_key || statusRef.current !== "open") return Promise.reject(new Error("not connected"));
-    return runExec(p.relay, p.device, cur.name, cur.host_key, command);
-  }
+  // One command per stream, what `ssh <node> <command>` runs. Stable: the
+  // files panel reads it in an effect.
+  const execCmd = useCallback(
+    (command: string): Promise<ExecResult> => {
+      const cur = node();
+      if (!cur?.host_key || statusRef.current !== "open") return Promise.reject(new Error("not connected"));
+      return runExec(p.relay, p.device, cur.name, cur.host_key, command);
+    },
+    [p.relay, p.device, p.name],
+  );
 
   const node = (): Node | undefined => roomRef.current.nodes?.find((n) => n.name === p.name);
   const n = node();
