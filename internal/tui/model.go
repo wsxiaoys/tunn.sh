@@ -61,6 +61,7 @@ const (
 const (
 	fieldKey = iota
 	fieldName
+	fieldNote
 	fieldReach
 )
 
@@ -116,8 +117,8 @@ type Model struct {
 	// Form (add or edit a key) for the tab it was opened in.
 	formTab   tab
 	editing   string             // member being edited ("" = adding a key)
-	inputs    [2]textinput.Model // public key, name
-	focus     int                // fieldKey / fieldName / fieldReach
+	inputs    [3]textinput.Model // public key, name, note
+	focus     int                // fieldKey / fieldName / fieldNote / fieldReach
 	reach     bool               // reachable checkbox
 	suggested string             // derived name pre-filled from the key comment
 	formErr   string
@@ -148,6 +149,8 @@ func New(m *mesh.Mesh, roomID, self, jump, sshCmd string) Model {
 	md.inputs[fieldKey].Placeholder = "ssh-ed25519 AAAA… user@host"
 	md.inputs[fieldName].Placeholder = "derived from the key comment or hostname"
 	md.inputs[fieldName].CharLimit = store.MaxName
+	md.inputs[fieldNote].Placeholder = "what it is for, e.g. gpu: training"
+	md.inputs[fieldNote].CharLimit = store.MaxNote
 	md.setTheme(true)
 	if room, ok := m.Store.Room(roomID); ok {
 		if mem, ok := room.Member(self); ok {
@@ -465,7 +468,7 @@ func (m Model) fields() []int {
 	}
 	f = append(f, fieldName)
 	if m.formTab == tabNodes {
-		f = append(f, fieldReach)
+		f = append(f, fieldNote, fieldReach)
 	}
 	return f
 }
@@ -479,7 +482,8 @@ func (m Model) openAdd() (tea.Model, tea.Cmd) {
 	return m.setFocus(fieldKey)
 }
 
-// openEdit renames a key; in the Nodes tab it also toggles reachable.
+// openEdit renames a key; in the Nodes tab it also edits the note and
+// toggles reachable.
 func (m Model) openEdit(mem store.Member) (tea.Model, tea.Cmd) {
 	m.mode, m.formTab, m.editing, m.formErr = modeForm, m.tab, mem.Name, ""
 	m.reach, m.suggested = mem.Reachable, ""
@@ -488,6 +492,8 @@ func (m Model) openEdit(mem store.Member) (tea.Model, tea.Cmd) {
 	}
 	m.inputs[fieldName].SetValue(mem.Name)
 	m.inputs[fieldName].CursorEnd()
+	m.inputs[fieldNote].SetValue(mem.Note)
+	m.inputs[fieldNote].CursorEnd()
 	return m.setFocus(fieldName)
 }
 
@@ -544,7 +550,7 @@ func (m Model) formKey(msg tea.KeyPressMsg) (tea.Model, tea.Cmd) {
 }
 
 func (m Model) updateInput(msg tea.Msg) (tea.Model, tea.Cmd) {
-	if m.focus != fieldKey && m.focus != fieldName {
+	if m.focus != fieldKey && m.focus != fieldName && m.focus != fieldNote {
 		return m, nil
 	}
 	var cmd tea.Cmd
@@ -646,6 +652,15 @@ func (m Model) submit() (tea.Model, tea.Cmd) {
 			}
 			mem, err = m.mesh.AddMember(m.roomID, keyLine, name, a)
 			verb = "authorized"
+		}
+	}
+	if err == nil && nodeTab {
+		// The note is room metadata (M5-D7); set it on the member that
+		// this tab just authorized or edited.
+		if upd, nerr := m.mesh.SetNote(m.roomID, mem.Name, m.inputs[fieldNote].Value()); nerr == nil {
+			mem = upd
+		} else {
+			err = nerr
 		}
 	}
 	if err != nil {

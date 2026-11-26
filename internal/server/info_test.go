@@ -21,7 +21,7 @@ func TestWriteInfo(t *testing.T) {
 	want := `room hazy-gecko-59 · you are admin
 
 mac       offline
-tinybox   linux/amd64   ssh -J tunn.sh tinybox
+tinybox   linux/amd64      ssh -J tunn.sh tinybox
 `
 	if b.String() != want {
 		t.Errorf("admin info:\n%s\nwant:\n%s", b.String(), want)
@@ -40,7 +40,31 @@ mac   offline
 
 	b.Reset()
 	s.writeInfo(&b, room, mac, online)
-	if want := "room hazy-gecko-59 · you are mac · nodes you can reach\n\nnone: an admin can make nodes reachable by other nodes\n"; b.String() != want {
+	want = "room hazy-gecko-59 · you are mac · nodes you can reach\n\n" +
+		"none: an admin can make nodes reachable by other nodes\n"
+	if b.String() != want {
 		t.Errorf("unreachable info:\n%q", b.String())
+	}
+}
+
+// The node note (M5-D7) is an extra column: online rows show platform + note
+// + command, offline rows show offline + note.
+func TestWriteInfoNotes(t *testing.T) {
+	s := &Server{Public: ParsePublic("tunn.sh")}
+	admin := store.Member{Name: "admin", Key: "a", Access: store.Access{Admin: true}}
+	gpu := store.Member{Name: "gpu-1", Key: "g", Access: store.Access{Node: true, Reachable: true}, Note: "gpu: training"}
+	mac := store.Member{Name: "mac", Key: "m", Access: store.Access{Node: true, Reachable: true}, Note: "laptop: light work"}
+	room := store.Room{ID: "hazy-gecko-59", Members: []store.Member{admin, gpu, mac}}
+	online := []mesh.NodeInfo{{Name: "gpu-1", Key: "g", Platform: "linux/amd64"}}
+
+	var b bytes.Buffer
+	s.writeInfo(&b, room, admin, online)
+	want := `room hazy-gecko-59 · you are admin
+
+gpu-1   linux/amd64   gpu: training   ssh -J tunn.sh gpu-1
+mac     offline       laptop: light work
+`
+	if b.String() != want {
+		t.Errorf("notes info:\n%s\nwant:\n%s", b.String(), want)
 	}
 }

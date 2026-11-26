@@ -50,13 +50,13 @@ func (s *Server) writeInfo(w io.Writer, room store.Room, me store.Member, online
 	var buf bytes.Buffer
 	tw := tabwriter.NewWriter(&buf, 0, 0, 3, ' ', 0)
 	for _, m := range nodes {
+		note := store.NormalizeNote(m.Note)
 		node, ok := on[m.Key]
 		if !ok {
-			fmt.Fprintf(tw, "%s\toffline\t\n", m.Name)
+			fmt.Fprintf(tw, "%s\toffline\t%s\n", m.Name, note)
 			continue
 		}
-		name := m.Name
-		fmt.Fprintf(tw, "%s\t%s\t%s\n", name, orDash(node.Platform), mesh.JumpCmd(jump, m.Name))
+		fmt.Fprintf(tw, "%s\t%s\t%s\t%s\n", m.Name, orDash(node.Platform), note, mesh.JumpCmd(jump, m.Name))
 	}
 	tw.Flush()
 	for _, line := range strings.SplitAfter(buf.String(), "\n") {

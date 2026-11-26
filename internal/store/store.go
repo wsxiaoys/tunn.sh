@@ -59,13 +59,34 @@ func (a Access) valid() (Access, bool) {
 	return a, a.Node || a.Admin
 }
 
+// MaxNote is the longest node note, in runes.
+const MaxNote = 64
+
 // Member is one authorized public key in a room.
 type Member struct {
 	Name     string `json:"name"`
 	NameAuto bool   `json:"name_auto,omitempty"` // derived; may still change on first connect
 	Key      string `json:"key"`                 // authorized_keys format, no comment
+	Note     string `json:"note,omitempty"`      // free text: what the node is for (M5-D7)
 	Access
 	Added time.Time `json:"added"`
+}
+
+// NormalizeNote makes a note a single short line: control characters and
+// runs of whitespace collapse to spaces, so it cannot break the `info`
+// table or the TUI, and it is capped at MaxNote runes.
+func NormalizeNote(s string) string {
+	s = strings.Map(func(r rune) rune {
+		if r < 0x20 || r == 0x7f {
+			return ' '
+		}
+		return r
+	}, s)
+	s = strings.Join(strings.Fields(s), " ")
+	if r := []rune(s); len(r) > MaxNote {
+		s = strings.TrimSpace(string(r[:MaxNote]))
+	}
+	return s
 }
 
 // Label describes the member's access, e.g. "node", "node, reachable, admin".
@@ -223,7 +244,7 @@ func Open(dir string) (*Store, error) {
 			if other, dup := s.byKey[k]; dup {
 				return nil, fmt.Errorf("room %s member %s: key also in room %s", r.ID, m.Name, other)
 			}
-			m.Key, m.Access = k, a
+			m.Key, m.Access, m.Note = k, a, NormalizeNote(m.Note)
 			s.byKey[k] = r.ID
 			members = append(members, m)
 		}
@@ -432,6 +453,30 @@ func (s *Store) UpdateMember(roomID, name, newName string, a Access) (Member, er
 		m.Name, m.NameAuto = newName, false
 	}
 	m.Access = a
+	r.Members[idx] = m
+	if err := s.saveLocked(r); err != nil {
+		r.Members[idx] = old
+		return Member{}, err
+	}
+	return m, nil
+}
+
+// SetNote sets the free-text note of the member called name ("" clears it).
+func (s *Store) SetNote(roomID, name, note string) (Member, error) {
+	note = NormalizeNote(note)
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	r, ok := s.rooms[roomID]
+	if !ok {
+		return Member{}, ErrNoRoom
+	}
+	idx := slices.IndexFunc(r.Members, func(m Member) bool { return m.Name == name })
+	if idx < 0 {
+		return Member{}, ErrNoMember
+	}
+	old := r.Members[idx]
+	m := old
+	m.Note = note
 	r.Members[idx] = m
 	if err := s.saveLocked(r); err != nil {
 		r.Members[idx] = old
