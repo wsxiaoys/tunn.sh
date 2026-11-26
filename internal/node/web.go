@@ -1,6 +1,7 @@
 package node
 
 import (
+	"encoding/json"
 	"errors"
 	"io"
 	"net"
@@ -194,6 +195,13 @@ func (w *webSession) run(size webproto.Size) {
 					}
 					t := term{ptmx: ptmx, pid: pid, shell: w.srv.shell}
 					_ = w.nc.WriteFrame(webproto.FrameCwd, []byte(termCwd(t)))
+				}()
+			case webproto.FrameStats:
+				go func() {
+					b, err := json.Marshal(stats())
+					if err == nil {
+						_ = w.nc.WriteFrame(webproto.FrameStats, b)
+					}
 				}()
 			}
 		}

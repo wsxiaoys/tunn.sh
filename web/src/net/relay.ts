@@ -26,6 +26,7 @@ import {
   FramePing,
   FrameResize,
   FrameSFTP,
+  FrameStats,
   MAX_DATA,
   type Msg,
   PATH_CONTROL,
@@ -118,6 +119,13 @@ export interface TermHandlers {
 /** What a stream to a node opens: a terminal of this size, an SFTP session, or one command. */
 export type Open = Size | "sftp" | { exec: string };
 
+/** A status-bar sample from the node (percent 0–100; -1 = unknown). */
+export interface SysStats {
+  cpu: number;
+  mem: number;
+  disk: number;
+}
+
 /**
  * One stream to a node (WebSocket → relay → node, end-to-end Noise inside):
  * a web terminal, or with "sftp" a file session whose data is SFTP.
@@ -129,10 +137,8 @@ export class TermSession {
   private rx = new Reassembler();
   private ping?: number;
   private closed = false;
-  private cwdResolve: ((dir: string) => void) | null = null;
-  private cwdTimer?: number;
-  /** The one in-flight folder request: callers share it, so a poll and the panel cannot race. */
-  private cwdWait: Promise<string> | null = null;
+  /** One in-flight request per frame type: callers share it, so a poll and the panel cannot race. */
+  private req = new Map<number, { p: Promise<Uint8Array | null>; resolve: (v: Uint8Array | null) => void; timer: number }>();
 
   constructor(
     relay: string,
@@ -213,7 +219,8 @@ export class TermSession {
         this.fail(new RelayError(new TextDecoder().decode(p)));
         break;
       case FrameCwd:
-        this.finishCwd(new TextDecoder().decode(p));
+      case FrameStats:
+        this.answer(type, p);
         break;
     }
   }
@@ -232,32 +239,45 @@ export class TermSession {
   private cleanup() {
     if (this.ping) window.clearInterval(this.ping);
     this.ping = undefined;
-    this.finishCwd("");
+    for (const t of [...this.req.keys()]) this.answer(t, null);
+  }
+
+  /** Asks the node for one frame's reply; null on timeout or an old node. */
+  private ask(type: number, ms: number): Promise<Uint8Array | null> {
+    if (!this.send) return Promise.resolve(null);
+    const cur = this.req.get(type);
+    if (cur) return cur.p;
+    let resolve!: (v: Uint8Array | null) => void;
+    const p = new Promise<Uint8Array | null>((r) => (resolve = r));
+    const timer = window.setTimeout(() => this.answer(type, null), ms);
+    this.req.set(type, { p, resolve, timer });
+    this.frame(type, new Uint8Array(0));
+    return p;
+  }
+
+  private answer(type: number, payload: Uint8Array | null) {
+    const cur = this.req.get(type);
+    if (!cur) return;
+    this.req.delete(type);
+    window.clearTimeout(cur.timer);
+    cur.resolve(payload);
   }
 
   /** The folder the node says this terminal is in; "" when it cannot say (an old node stays silent). */
   cwd(): Promise<string> {
-    if (!this.send) return Promise.resolve("");
-    if (!this.cwdWait) {
-      this.cwdWait = new Promise((resolve) => {
-        this.cwdResolve = resolve;
-        this.frame(FrameCwd, new Uint8Array(0));
-        this.cwdTimer = window.setTimeout(() => this.finishCwd(""), 3000);
-      });
-      this.cwdWait.then(
-        () => (this.cwdWait = null),
-        () => (this.cwdWait = null),
-      );
-    }
-    return this.cwdWait;
+    return this.ask(FrameCwd, 3000).then((p) => (p ? new TextDecoder().decode(p) : ""));
   }
 
-  private finishCwd(folder: string) {
-    if (this.cwdTimer) window.clearTimeout(this.cwdTimer);
-    this.cwdTimer = undefined;
-    const resolve = this.cwdResolve;
-    this.cwdResolve = null;
-    resolve?.(folder);
+  /** A CPU/memory/disk sample for the status bar; null when the node is old or busy. */
+  stats(): Promise<SysStats | null> {
+    return this.ask(FrameStats, 8000).then((p) => {
+      if (!p || p.length === 0) return null;
+      try {
+        return JSON.parse(new TextDecoder().decode(p)) as SysStats;
+      } catch {
+        return null;
+      }
+    });
   }
 
   get ready(): boolean {

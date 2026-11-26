@@ -3,6 +3,7 @@ package node
 import (
 	"crypto/ed25519"
 	"crypto/rand"
+	"encoding/json"
 	"net"
 	"strings"
 	"testing"
@@ -203,5 +204,43 @@ func TestWebExec(t *testing.T) {
 	c.WriteFrame(webproto.FrameExec, []byte("exit 7"))
 	if _, code, exited := readUntil(t, c, conn, ""); !exited || code != 7 {
 		t.Fatalf("exit = %d %v", code, exited)
+	}
+}
+
+func TestWebStats(t *testing.T) {
+	t.Setenv("SHELL", "/bin/sh")
+	t.Setenv("HOME", t.TempDir())
+	srv := newInnerServer(hostKey(t), "")
+	_, dev, _ := ed25519.GenerateKey(rand.Reader)
+	srv.setKeys([]string{webnoise.AuthorizedKey(dev.Public().(ed25519.PublicKey))})
+
+	c, conn, err := dialWeb(t, srv, dev)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer conn.Close()
+	c.WriteFrame(webproto.FrameOpen, webproto.EncodeSize(webproto.Size{Cols: 80, Rows: 24}))
+	waitPrompt(t, c, conn)
+
+	_ = conn.SetReadDeadline(time.Now().Add(15 * time.Second))
+	c.WriteFrame(webproto.FrameStats, nil)
+	for {
+		typ, p, err := c.ReadFrame()
+		if err != nil {
+			t.Fatalf("read: %v", err)
+		}
+		if typ != webproto.FrameStats {
+			continue
+		}
+		var s struct{ CPU, Mem, Disk int }
+		if err := json.Unmarshal(p, &s); err != nil {
+			t.Fatalf("stats not JSON: %q (%v)", p, err)
+		}
+		for _, v := range []int{s.CPU, s.Mem, s.Disk} {
+			if v < -1 || v > 100 {
+				t.Errorf("stats out of range: %q", p)
+			}
+		}
+		return
 	}
 }
