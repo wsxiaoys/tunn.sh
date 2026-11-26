@@ -1,6 +1,7 @@
 import { useEffect, useLayoutEffect, useMemo, useRef, useState } from "preact/hooks";
 import { basename, dirname, type Entry, join, NO_SUCH_FILE, type Sftp, SftpError } from "../net/sftp";
 import type { ExecResult } from "../net/exec";
+import { dbg } from "../debug";
 import { type Branch, type Change, gitCmd, groupChanges, MARK_WORD, mark, parseBranch, parseChanges, shellWord } from "./changes";
 import { ago, kindOf, size, tilde } from "./fmt";
 import { Icon } from "./icons";
@@ -583,6 +584,7 @@ function ensureScan(
   onProgress?: (s: string) => void,
 ): Promise<{ docs: Doc[]; partial: boolean }> {
   let job = jobs.get(root);
+  const joining = !!job;
   if (!job) {
     const listeners = new Set<(s: string) => void>();
     const j: ScanJob = { promise: Promise.resolve({ docs: [], partial: false }), listeners, last: "Looking…" };
@@ -594,6 +596,7 @@ function ensureScan(
       .then((r) => {
         r.docs.sort((a, b) => b.mtime - a.mtime);
         scans.set(root, { docs: r.docs, at: Date.now(), partial: r.partial });
+        dbg("scan", "done", root, r.docs.length, r.partial ? "partial" : "");
         return r;
       })
       .finally(() => jobs.delete(root));
@@ -605,33 +608,65 @@ function ensureScan(
     job.listeners.add(onProgress);
     onProgress(job.last);
   }
+  dbg("scan", joining ? "join" : "start", root);
   return job.promise;
 }
 
+/** What the prefetch has warmed, for `window.__tunn.caches()` in the console. */
+export const debugCaches = () => ({
+  status: [...statuses.keys()],
+  docs: [...scans.keys()],
+  scanning: [...jobs.keys()],
+});
+
 /**
  * Warm the caches the files panel reads, before it is opened: the repo status
- * always, and the documents whether or not the folder is a repository. Called
- * as a terminal's folder moves, so opening the panel shows an answer instead
- * of a wait.
+ * and the documents, in parallel, whether or not the folder is a repository.
+ * Called as a terminal's folder moves, so opening the panel shows an answer
+ * instead of a wait.
+ */
+/**
+ * Warm the caches the files panel reads, before it is opened: the repo status
+ * and the documents, in parallel, whether or not the folder is a repository.
+ * Called as a terminal's folder moves, so opening the panel shows an answer
+ * instead of a wait.
  */
 export async function prefetchRepo(
   exec: (cmd: string) => Promise<ExecResult>,
   sftp: () => Promise<Sftp>,
   from: string,
 ): Promise<void> {
+  dbg("prefetch", "from", from);
+  await Promise.all([warmStatus(exec, from), warmDocs(sftp, exec, from)]);
+}
+
+async function warmStatus(exec: (cmd: string) => Promise<ExecResult>, from: string): Promise<void> {
   const seen = statuses.get(from);
-  if (!seen || !fresh(seen.at, STATUS_TTL)) {
-    try {
-      statuses.set(from, { at: Date.now(), data: await readStatus(exec, from) });
-    } catch {
-      // not a repository, or a dead connection: the panel reads its own error
-    }
+  if (seen && fresh(seen.at, STATUS_TTL)) {
+    dbg("prefetch", "status cached", seen.data?.repo ?? "");
+    return;
   }
+  try {
+    const st = await readStatus(exec, from);
+    statuses.set(from, { at: Date.now(), data: st });
+    dbg("prefetch", "status", st.repo, st.branch?.name ?? "", st.changes.length);
+  } catch (e) {
+    dbg("prefetch", "status failed", (e as Error).message);
+  }
+}
+
+async function warmDocs(sftp: () => Promise<Sftp>, exec: (cmd: string) => Promise<ExecResult>, from: string): Promise<void> {
   const docs = scans.get(from);
-  if (docs && fresh(docs.at, DOCS_TTL)) return;
+  if (docs && fresh(docs.at, DOCS_TTL)) {
+    dbg("prefetch", "docs cached", docs.docs.length);
+    return;
+  }
   const s = await sftp().catch(() => null);
-  if (!s) return;
-  await ensureScan(s, from, exec).catch(() => {});
+  if (!s) {
+    dbg("prefetch", "no sftp");
+    return;
+  }
+  await ensureScan(s, from, exec).catch((e) => dbg("prefetch", "docs failed", (e as Error).message));
 }
 
 // ── Changes: git status under the current folder ───────────────────────────
@@ -655,6 +690,7 @@ function Changes(p: FilesProps & { home: string; root: string; open: (path: stri
       setError("");
       return;
     }
+    dbg("changes", "mount", p.root, cached ? "cached" : "miss", "gen", gen);
     if (gen === 0 && cached && fresh(cached.at, STATUS_TTL)) return;
     let alive = true;
     const exec = p.exec;
@@ -819,6 +855,7 @@ function Docs(p: FilesProps & { home: string; root: string; open: (path: string)
   const [gen, setGen] = useState(0);
 
   useEffect(() => {
+    dbg("docs", "mount", p.root, cached ? "cached" : "miss", "gen", gen);
     if (gen === 0 && cached && fresh(cached.at, DOCS_TTL)) return;
     let alive = true;
     setProgress("Looking…");

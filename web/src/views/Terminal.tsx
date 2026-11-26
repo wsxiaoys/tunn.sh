@@ -1,5 +1,6 @@
 import { useCallback, useEffect, useLayoutEffect, useRef, useState } from "preact/hooks";
 import { checkPin, type Device, repin } from "../crypto/device";
+import { dbg } from "../debug";
 import { TOUCH, useMedia, useVisualViewport } from "../media";
 import { TermSession } from "../net/relay";
 import { Sftp } from "../net/sftp";
@@ -10,7 +11,7 @@ import { navigate, onLinkClick } from "../router";
 import { muxer } from "../shell";
 import { type Key, type Latches, latchedMods, NO_LATCHES, nextLatch, releaseOnce } from "../term/keys";
 import { clampFont, createTerminal, type Terminal as Widget } from "../term/terminal";
-import { Files, prefetchRepo } from "./Files";
+import { Files, debugCaches, prefetchRepo } from "./Files";
 import { Icon } from "./icons";
 import { KeyBar } from "./KeyBar";
 
@@ -106,9 +107,11 @@ export function Terminal(p: { name: string; room: Msg; device: Device; relay: st
   const warm = useRef<number | undefined>(undefined);
   const scheduleWarm = useCallback(
     (path: string) => {
+      dbg("warm", "schedule", path);
       window.clearTimeout(warm.current);
       warm.current = window.setTimeout(() => {
         if (statusRef.current !== "open") return;
+        dbg("warm", "fire", path);
         void prefetchRepo(execCmd, sftp, path).catch(() => {});
       }, 1200);
     },
@@ -147,7 +150,13 @@ export function Terminal(p: { name: string; room: Msg; device: Device; relay: st
         // A shell that doesn't report OSC 7 still has a folder to warm.
         const at = liveCwd.current;
         if (at) scheduleWarm(at);
-        else void sess.current?.cwd().then((c) => c && scheduleWarm((liveCwd.current = c)), () => {});
+        else void sess.current?.cwd().then(
+          (c) => {
+            dbg("cwd", "frame13", c);
+            if (c) scheduleWarm((liveCwd.current = c));
+          },
+          () => {},
+        );
       },
       onData: (b) => t.write(b),
       onExit: (code) => {
@@ -193,6 +202,7 @@ export function Terminal(p: { name: string; room: Msg; device: Device; relay: st
         document.title = title ? `${title} · ${p.name}` : p.name;
       },
       onCwd: (path) => {
+        dbg("cwd", "osc7", path);
         liveCwd.current = path;
         scheduleWarm(path);
       },
@@ -235,11 +245,28 @@ export function Terminal(p: { name: string; room: Msg; device: Device; relay: st
     const id = window.setInterval(() => {
       if (document.visibilityState !== "visible") return;
       void sess.current?.cwd().then((c) => {
+        dbg("cwd", "poll", c);
         if (c && c !== liveCwd.current) scheduleWarm((liveCwd.current = c));
       }, () => {});
     }, 20000);
     return () => window.clearInterval(id);
   }, [status, scheduleWarm]);
+
+  // A console handle to check the prefetch: `await __tunn.cwd()`, then
+  // `await __tunn.prefetch()`, then `__tunn.caches()`.
+  useEffect(() => {
+    const g = window as unknown as { __tunn?: unknown };
+    g.__tunn = {
+      live: () => liveCwd.current,
+      cwd: () => sess.current?.cwd() ?? Promise.resolve(""),
+      prefetch: (path?: string) => prefetchRepo(execCmd, sftp, path || liveCwd.current),
+      caches: debugCaches,
+      debug: (on = true) => localStorage.setItem("tunn.debug", on ? "1" : "0"),
+    };
+    return () => {
+      delete g.__tunn;
+    };
+  }, [execCmd]);
 
   // The soft keyboard is up when a field here has the focus and the visible
   // area shrank for it (a focus without a tap raises no keyboard on iOS, and
