@@ -16,6 +16,7 @@
     "@noble/ciphers": "2.4.0",
     "@noble/curves": "2.4.0",
     "@noble/hashes": "2.4.0",
+    "@stateforward/yamux.ts": "0.1.1",
     "@wterm/dom": "0.6.0",
     "@wterm/ghostty": "0.6.0",
     "markdown-it": "14.3.3",

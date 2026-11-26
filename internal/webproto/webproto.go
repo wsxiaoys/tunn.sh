@@ -178,6 +178,14 @@ const (
 
 	// FrameExecCancel stops a command (id u32); its FrameExecExit follows.
 	FrameExecCancel = 20 // browser → node
+
+	// FrameMux, sent first instead of FrameOpen, makes the stream a nested
+	// yamux session: FrameData then carries raw yamux bytes both ways, so many
+	// logical streams share one Noise session. Each yamux stream is an
+	// independent frame stream, opened with FrameOpen / FrameSFTP / FrameExec /
+	// FrameExecMux exactly as the direct Noise session is. A node from before
+	// it closes the stream (and does not advertise the "mux" capability).
+	FrameMux = 21 // browser → node: empty
 )
 
 // Size is a terminal size.

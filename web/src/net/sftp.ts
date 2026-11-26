@@ -2,6 +2,7 @@
 // `sftp -J tunn.sh <node>` reaches, end-to-end inside the Noise session.
 // Only what the page needs: list, stat, read, write, mkdir, remove, realpath.
 import type { Device } from "../crypto/device";
+import { getMux } from "./mux";
 import { TermSession } from "./relay";
 
 const enc = new TextEncoder();
@@ -199,7 +200,7 @@ export class Sftp {
       let sftp: Sftp | null = null;
       let versioned = false;
       let error = "";
-      const s = new TermSession(relay, d, node, hostKey, "sftp", {
+      const s = new TermSession(getMux(relay, d, node, hostKey), "sftp", {
         onReady: () => s.write(new Writer().u32(3).packet(INIT)),
         onData: (b) => {
           if (versioned) return sftp!.receive(b);

@@ -1,6 +1,7 @@
 package node
 
 import (
+	"encoding/binary"
 	"encoding/json"
 	"errors"
 	"io"
@@ -12,36 +13,37 @@ import (
 	"time"
 
 	"github.com/creack/pty"
+	"github.com/hashicorp/yamux"
 
 	"tunn.sh/internal/webnoise"
 	"tunn.sh/internal/webproto"
 )
 
+// frameConn is the frame transport one logical web stream reads and writes:
+// the Noise session directly (a page from before the nested mux), or one
+// yamux stream inside a FrameMux session. The frame protocol is identical
+// either way, so run/exec/execMux/serveSFTP don't know the difference.
+type frameConn interface {
+	ReadFrame() (typ byte, payload []byte, err error)
+	WriteFrame(typ byte, payload []byte) error
+}
+
 // webSession is one web terminal (PLAN-M4 §6): a Noise IK session from a
 // paired browser, ending in a PTY running the same thing a plain
-// `ssh -J tunn.sh <node>` login gets.
+// `ssh -J tunn.sh <node>` login gets. A session carries either one logical
+// stream (the direct protocol) or a nested yamux session of many.
 type webSession struct {
 	srv  *innerServer
 	c    net.Conn
-	nc   *webnoise.Conn
 	peer [32]byte
 
 	once sync.Once
-	mu   sync.Mutex
-	cmd  *exec.Cmd
 }
 
-// close ends the session: hangs up the shell and closes the stream.
+// close ends the session: hangs up whatever it is running and closes the
+// stream. Per-stream processes are ended by their own webStream.close.
 func (w *webSession) close() {
-	w.once.Do(func() {
-		w.mu.Lock()
-		cmd := w.cmd
-		w.mu.Unlock()
-		if cmd != nil && cmd.Process != nil {
-			_ = syscall.Kill(-cmd.Process.Pid, syscall.SIGHUP)
-		}
-		_ = w.c.Close()
-	})
+	w.once.Do(func() { _ = w.c.Close() })
 }
 
 // serveWeb runs one web terminal on a relayed stream. Only keys tunn.sh
@@ -58,7 +60,7 @@ func (s *innerServer) serveWeb(c net.Conn) {
 	if err != nil {
 		return
 	}
-	w := &webSession{srv: s, c: c, nc: nc, peer: [32]byte(nc.Peer())}
+	w := &webSession{srv: s, c: c, peer: [32]byte(nc.Peer())}
 	s.mu.Lock()
 	if !s.xkeys[w.peer] { // revoked during the handshake
 		s.mu.Unlock()
@@ -73,41 +75,113 @@ func (s *innerServer) serveWeb(c net.Conn) {
 		w.close()
 	}()
 
-	// The first frame opens a terminal or a file session.
+	// The first frame opens a terminal, a file session, an exec, or a mux.
 	typ, p, err := nc.ReadFrame()
 	if err != nil {
 		return
 	}
+	_ = c.SetDeadline(time.Time{})
+	if typ == webproto.FrameMux {
+		w.serveMux(nc)
+		return
+	}
+	ws := &webStream{srv: s, fc: nc, end: func() { _ = c.Close() }}
+	ws.serve(typ, p)
+}
+
+// serveMux runs a nested yamux session over the web Noise stream: every
+// accepted yamux stream is one logical web stream, dispatched by its first
+// frame exactly as the direct session is. The relay is untouched: this all
+// rides inside the one Noise substream.
+func (w *webSession) serveMux(nc *webnoise.Conn) {
+	cfg := yamux.DefaultConfig()
+	cfg.LogOutput = io.Discard
+	cfg.EnableKeepAlive = false // the browser drives yamux pings
+	sess, err := yamux.Server(&frameStream{fc: nc}, cfg)
+	if err != nil {
+		return
+	}
+	defer sess.Close()
+	for {
+		st, err := sess.Accept()
+		if err != nil {
+			return
+		}
+		go w.serveMuxStream(st)
+	}
+}
+
+// serveMuxStream runs one logical web stream carried by a yamux stream.
+func (w *webSession) serveMuxStream(st net.Conn) {
+	defer st.Close()
+	fc := &streamFrames{rw: st}
+	typ, p, err := fc.ReadFrame()
+	if err != nil {
+		return
+	}
+	ws := &webStream{srv: w.srv, fc: fc, end: func() { _ = st.Close() }}
+	ws.serve(typ, p)
+}
+
+// webStream is one logical web stream: a terminal, a file session, an exec,
+// or a shared exec mux. It reads and writes frames on fc and owns whatever
+// process it started, so a stream that ends (a reset yamux stream, a closed
+// direct session) takes down only its own process group.
+type webStream struct {
+	srv  *innerServer
+	fc   frameConn
+	end  func() // ends just this stream's transport
+	once sync.Once
+	mu   sync.Mutex
+	cmd  *exec.Cmd
+}
+
+// serve dispatches the first frame: the same first-frame switch as before,
+// now shared by the direct session and each yamux stream.
+func (w *webStream) serve(typ byte, p []byte) {
 	switch typ {
 	case webproto.FrameOpen:
 		size, err := webproto.DecodeSize(p)
 		if err != nil {
 			return
 		}
-		_ = c.SetDeadline(time.Time{})
 		w.run(size)
 	case webproto.FrameSFTP:
-		_ = c.SetDeadline(time.Time{})
-		_ = serveSFTP(&frameStream{nc: nc})
+		_ = serveSFTP(&frameStream{fc: w.fc})
 	case webproto.FrameExec:
-		_ = c.SetDeadline(time.Time{})
 		w.exec(string(p))
 	case webproto.FrameExecMux:
-		_ = c.SetDeadline(time.Time{})
 		w.execMux()
 	}
 }
 
-// frameStream is the byte stream of a web file session: FrameData both
-// ways (pings answered on the way). serveWeb closes the connection itself.
+// close ends this stream: hangs up its shell and closes its transport.
+func (w *webStream) close() {
+	w.once.Do(func() {
+		w.mu.Lock()
+		cmd := w.cmd
+		w.mu.Unlock()
+		if cmd != nil && cmd.Process != nil {
+			_ = syscall.Kill(-cmd.Process.Pid, syscall.SIGHUP)
+		}
+		if w.end != nil {
+			w.end()
+		}
+	})
+}
+
+// frameStream is the byte stream of a web file session: FrameData both ways
+// (pings answered on the way). It also carries a nested yamux session's raw
+// bytes on the way in from the Noise session. serveWeb closes the connection
+// itself.
 type frameStream struct {
-	nc  *webnoise.Conn
+	fc  frameConn
 	buf []byte
 }
 
 func (f *frameStream) Read(p []byte) (int, error) {
 	for len(f.buf) == 0 {
-		typ, b, err := f.nc.ReadFrame()
+		typ, b, err := f.fc.ReadFrame()
 		if err != nil {
 			return 0, io.EOF // the browser went away
 		}
@@ -115,7 +189,7 @@ func (f *frameStream) Read(p []byte) (int, error) {
 		case webproto.FrameData:
 			f.buf = b
 		case webproto.FramePing:
-			_ = f.nc.WriteFrame(webproto.FramePong, nil)
+			_ = f.fc.WriteFrame(webproto.FramePong, nil)
 		}
 	}
 	n := copy(p, f.buf)
@@ -125,7 +199,7 @@ func (f *frameStream) Read(p []byte) (int, error) {
 
 func (f *frameStream) Write(p []byte) (int, error) {
 	for i := 0; i < len(p); i += webproto.MaxData {
-		if err := f.nc.WriteFrame(webproto.FrameData, p[i:min(i+webproto.MaxData, len(p))]); err != nil {
+		if err := f.fc.WriteFrame(webproto.FrameData, p[i:min(i+webproto.MaxData, len(p))]); err != nil {
 			return i, err
 		}
 	}
@@ -134,7 +208,46 @@ func (f *frameStream) Write(p []byte) (int, error) {
 
 func (f *frameStream) Close() error { return nil }
 
-func (w *webSession) run(size webproto.Size) {
+// streamFrames frames webproto frames on a raw byte stream (one yamux stream):
+// a 2-byte big-endian length, the type byte, then the payload — the same
+// shape as the Noise wire, without encryption. Writes are serialized, so many
+// commands on one exec mux can answer at once.
+type streamFrames struct {
+	rw  io.ReadWriter
+	wmu sync.Mutex
+}
+
+func (s *streamFrames) ReadFrame() (byte, []byte, error) {
+	var hdr [2]byte
+	if _, err := io.ReadFull(s.rw, hdr[:]); err != nil {
+		return 0, nil, err
+	}
+	n := int(binary.BigEndian.Uint16(hdr[:]))
+	if n < 1 {
+		return 0, nil, errors.New("webproto: empty frame")
+	}
+	b := make([]byte, n)
+	if _, err := io.ReadFull(s.rw, b); err != nil {
+		return 0, nil, err
+	}
+	return b[0], b[1:], nil
+}
+
+func (s *streamFrames) WriteFrame(typ byte, payload []byte) error {
+	if 1+len(payload) > webproto.MaxNoiseMsg {
+		return errors.New("webproto: frame too large")
+	}
+	buf := make([]byte, 3+len(payload))
+	binary.BigEndian.PutUint16(buf, uint16(1+len(payload)))
+	buf[2] = typ
+	copy(buf[3:], payload)
+	s.wmu.Lock()
+	defer s.wmu.Unlock()
+	_, err := s.rw.Write(buf)
+	return err
+}
+
+func (w *webStream) run(size webproto.Size) {
 	cmd := loginShell()
 	if w.srv.shell != "" {
 		cmd = customShell(w.srv.shell)
@@ -145,7 +258,7 @@ func (w *webSession) run(size webproto.Size) {
 	}
 	ptmx, err := pty.StartWithSize(cmd, &pty.Winsize{Cols: size.Cols, Rows: size.Rows})
 	if err != nil {
-		_ = w.nc.WriteFrame(webproto.FrameError, []byte("tunn: "+err.Error()))
+		_ = w.fc.WriteFrame(webproto.FrameError, []byte("tunn: "+err.Error()))
 		return
 	}
 	defer ptmx.Close()
@@ -161,7 +274,7 @@ func (w *webSession) run(size webproto.Size) {
 		for {
 			n, err := ptmx.Read(buf)
 			if n > 0 {
-				if werr := w.nc.WriteFrame(webproto.FrameData, buf[:n]); werr != nil {
+				if werr := w.fc.WriteFrame(webproto.FrameData, buf[:n]); werr != nil {
 					return
 				}
 			}
@@ -174,7 +287,7 @@ func (w *webSession) run(size webproto.Size) {
 	// Browser → PTY.
 	go func() {
 		for {
-			typ, p, err := w.nc.ReadFrame()
+			typ, p, err := w.fc.ReadFrame()
 			if err != nil {
 				w.close() // browser gone: hang up like a closing terminal
 				return
@@ -189,7 +302,7 @@ func (w *webSession) run(size webproto.Size) {
 					_ = pty.Setsize(ptmx, &pty.Winsize{Cols: sz.Cols, Rows: sz.Rows})
 				}
 			case webproto.FramePing:
-				_ = w.nc.WriteFrame(webproto.FramePong, nil)
+				_ = w.fc.WriteFrame(webproto.FramePong, nil)
 			case webproto.FrameCwd:
 				go func() {
 					pid := 0
@@ -197,13 +310,13 @@ func (w *webSession) run(size webproto.Size) {
 						pid = cmd.Process.Pid
 					}
 					t := term{ptmx: ptmx, pid: pid, shell: w.srv.shell}
-					_ = w.nc.WriteFrame(webproto.FrameCwd, []byte(termCwd(t)))
+					_ = w.fc.WriteFrame(webproto.FrameCwd, []byte(termCwd(t)))
 				}()
 			case webproto.FrameStats:
 				go func() {
 					b, err := json.Marshal(stats())
 					if err == nil {
-						_ = w.nc.WriteFrame(webproto.FrameStats, b)
+						_ = w.fc.WriteFrame(webproto.FrameStats, b)
 					}
 				}()
 			}
@@ -224,16 +337,16 @@ func (w *webSession) run(size webproto.Size) {
 			code = 127
 		}
 	}
-	_ = w.nc.WriteFrame(webproto.FrameExit, webproto.EncodeExit(code))
+	_ = w.fc.WriteFrame(webproto.FrameExit, webproto.EncodeExit(code))
 }
 
 // exec runs one command for the browser, as `ssh -J tunn.sh <node> <command>`
 // would: no PTY, stdout and stderr in FrameData, the exit code in FrameExit. A
 // command that cannot start closes the stream with FrameError.
-func (w *webSession) exec(cmdline string) {
+func (w *webStream) exec(cmdline string) {
 	cmd, pr, pw, err := startExec(cmdline)
 	if err != nil {
-		_ = w.nc.WriteFrame(webproto.FrameError, []byte("tunn: "+err.Error()))
+		_ = w.fc.WriteFrame(webproto.FrameError, []byte("tunn: "+err.Error()))
 		return
 	}
 	defer pr.Close()
@@ -249,7 +362,7 @@ func (w *webSession) exec(cmdline string) {
 	for {
 		n, rerr := pr.Read(buf)
 		if n > 0 {
-			if werr := w.nc.WriteFrame(webproto.FrameData, buf[:n]); werr != nil {
+			if werr := w.fc.WriteFrame(webproto.FrameData, buf[:n]); werr != nil {
 				return
 			}
 		}
@@ -267,14 +380,14 @@ func (w *webSession) exec(cmdline string) {
 			code = 127
 		}
 	}
-	_ = w.nc.WriteFrame(webproto.FrameExit, webproto.EncodeExit(code))
+	_ = w.fc.WriteFrame(webproto.FrameExit, webproto.EncodeExit(code))
 }
 
 // execMux runs many commands over one stream, each named by a u32 id, so the
 // browser reads git (or anything else) without a Noise handshake per command.
 // Commands run concurrently; their FrameExecData interleave and are told apart
 // by id. Closing the stream kills whatever is still running.
-func (w *webSession) execMux() {
+func (w *webStream) execMux() {
 	var mu sync.Mutex
 	jobs := map[uint32]*exec.Cmd{}
 	defer func() {
@@ -286,13 +399,13 @@ func (w *webSession) execMux() {
 	}()
 
 	for {
-		typ, p, err := w.nc.ReadFrame()
+		typ, p, err := w.fc.ReadFrame()
 		if err != nil {
 			return
 		}
 		switch typ {
 		case webproto.FramePing:
-			_ = w.nc.WriteFrame(webproto.FramePong, nil)
+			_ = w.fc.WriteFrame(webproto.FramePong, nil)
 		case webproto.FrameExecCancel:
 			id, err := webproto.DecodeExecID(p)
 			if err != nil {
@@ -309,8 +422,8 @@ func (w *webSession) execMux() {
 			}
 			cmd, pr, pw, err := startExec(cmdline)
 			if err != nil {
-				_ = w.nc.WriteFrame(webproto.FrameExecData, webproto.EncodeExecData(id, []byte("tunn: "+err.Error())))
-				_ = w.nc.WriteFrame(webproto.FrameExecExit, webproto.EncodeExecExit(id, 127))
+				_ = w.fc.WriteFrame(webproto.FrameExecData, webproto.EncodeExecData(id, []byte("tunn: "+err.Error())))
+				_ = w.fc.WriteFrame(webproto.FrameExecExit, webproto.EncodeExecExit(id, 127))
 				continue
 			}
 			mu.Lock()
@@ -327,7 +440,7 @@ func (w *webSession) execMux() {
 				for {
 					n, rerr := pr.Read(buf)
 					if n > 0 {
-						if werr := w.nc.WriteFrame(webproto.FrameExecData, webproto.EncodeExecData(id, buf[:n])); werr != nil {
+						if werr := w.fc.WriteFrame(webproto.FrameExecData, webproto.EncodeExecData(id, buf[:n])); werr != nil {
 							break
 						}
 					}
@@ -345,7 +458,7 @@ func (w *webSession) execMux() {
 						code = 127
 					}
 				}
-				_ = w.nc.WriteFrame(webproto.FrameExecExit, webproto.EncodeExecExit(id, code))
+				_ = w.fc.WriteFrame(webproto.FrameExecExit, webproto.EncodeExecExit(id, code))
 				mu.Lock()
 				delete(jobs, id)
 				mu.Unlock()

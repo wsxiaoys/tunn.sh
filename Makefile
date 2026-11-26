@@ -72,6 +72,11 @@ web-build:
 web-test:
 	cd web && npx vitest run && npx playwright test
 
+## yamux-interop: the browser's yamux lib against the node's (hashicorp/yamux), both ways
+.PHONY: yamux-interop
+yamux-interop:
+	cd e2e/yamuxconformance && npm ci && node run.mjs
+
 ## e2e: run only the end-to-end tests, verbosely
 .PHONY: e2e
 e2e:

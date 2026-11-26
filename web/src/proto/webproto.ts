@@ -99,6 +99,8 @@ export const FrameExecData = 18;
 export const FrameExecExit = 19;
 /** Stop one command: id u32. */
 export const FrameExecCancel = 20;
+/** Sent first instead of FrameOpen: the stream carries a nested yamux session in FrameData both ways. Spike (proto/yamux-js). */
+export const FrameMux = 21;
 
 export interface Size {
   cols: number;

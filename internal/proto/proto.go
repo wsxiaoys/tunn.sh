@@ -67,6 +67,11 @@ type Msg struct {
 const (
 	StreamSSH = "ssh" // inner SSH connection (ssh -J)
 	StreamWeb = "web" // Noise IK session from a paired browser
+	// StreamMux is a web sub-capability, not a relay stream kind: the node
+	// advertises it (alongside StreamWeb) when its web Noise session accepts a
+	// nested yamux session (webproto.FrameMux), so the page can multiplex a
+	// terminal, files and exec over one socket. The relay never opens it.
+	StreamMux = "mux"
 )
 
 // StreamHeader is the first line of a server-opened stream.
