@@ -50,6 +50,10 @@ type Msg struct {
 	Room      string `json:"room,omitempty"`
 	Name      string `json:"name,omitempty"`
 	Reachable bool   `json:"reachable,omitempty"` // other nodes may reach this one
+	// Build is the sha256 of the tunn client the server serves for this
+	// node's platform, so the node can replace itself when the server
+	// publishes a newer build. "" when the server has none for the platform.
+	Build string `json:"build,omitempty"`
 
 	// welcome, keys: public keys (authorized_keys format) allowed to open an
 	// inner SSH session on this node.
