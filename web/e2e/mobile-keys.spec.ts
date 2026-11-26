@@ -231,6 +231,24 @@ test("phone: install, key bar, input line, swipe", async ({ page }) => {
   await expect(page.locator(".lineinput textarea")).toHaveValue(/\/proj $/);
   await expect(files).toHaveCount(0);
 
+  // The shell moves into the repo: the panel opens there when it can say, and
+  // either way the branch is served (prefetched while the panel was shut).
+  await page.locator(".lineinput textarea").fill("cd proj");
+  await key(page, "Send").tap();
+  await page.waitForTimeout(1500);
+  await key(page, "Files").tap();
+  const proj = files.getByRole("button", { name: /^proj/ });
+  const atHome = await proj.waitFor({ state: "visible", timeout: 3000 }).then(
+    () => true,
+    () => false,
+  );
+  if (atHome) await proj.tap();
+  await shot("files-reopen");
+  await files.getByRole("tab", { name: "Changes" }).tap();
+  await expect(files.locator(".repo-branch .branch")).toHaveText("main", { timeout: 10_000 });
+  await files.getByRole("button", { name: "Close files" }).tap();
+  await expect(files).toHaveCount(0);
+
   // The header leads back to the node list.
   await page.getByRole("link", { name: "All nodes" }).tap();
   await expect(page).toHaveURL(/\/$/);
