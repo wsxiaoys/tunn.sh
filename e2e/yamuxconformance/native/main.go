@@ -340,6 +340,12 @@ func yamuxConfig() *yamux.Config {
 }
 
 func payloadFromEnv() ([]byte, error) {
+	// A file keeps large payloads out of argv/env: a window-sized payload
+	// base64'd exceeds Linux's MAX_ARG_STRLEN and makes the parent's spawn
+	// fail with E2BIG (see run.mjs). Small payloads still use the env var.
+	if path := os.Getenv("YAMUX_PAYLOAD_FILE"); path != "" {
+		return os.ReadFile(path)
+	}
 	encoded := os.Getenv("YAMUX_PAYLOAD_BASE64")
 	if encoded == "" {
 		return nil, nil
