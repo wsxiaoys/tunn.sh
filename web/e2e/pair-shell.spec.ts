@@ -61,8 +61,10 @@ test("pair, pick a node, use its shell", async ({ page }) => {
   await expect(page).toHaveURL(new RegExp(`/n/${info.node}$`));
   await prompt(page);
 
-  // Files: a corner button (on hover) opens a drawer; Esc closes it and the keys go back to the shell.
-  await term.hover();
+  // The desktop header carries the node name (folder/branch/stats need a live shell).
+  await expect(page.locator(".termhead")).toContainText(info.node);
+
+  // Files: the header's Files button opens a drawer; Esc closes it and the keys go back to the shell.
   await page.getByRole("button", { name: "Files", exact: true }).click();
   const files = page.getByRole("dialog", { name: /Files on/ });
   await expect(files.locator(".row").first()).toBeVisible();
