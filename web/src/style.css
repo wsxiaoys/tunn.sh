@@ -1136,12 +1136,13 @@ button.link {
   width: auto;
   height: 2px;
   border-radius: 0;
-  background: transparent;
-  border-top: 1px solid var(--line);
-  overflow: visible;
+  /* The idle separator is painted, not a border: the moving bar must clip to
+     the track, so it cannot leak outside the panel. */
+  background: linear-gradient(var(--line), var(--line)) top / 100% 1px no-repeat;
+  overflow: hidden;
 }
 .progress.thin span {
-  top: -1px;
+  top: 0;
   height: 2px;
 }
 .progress.idle span {

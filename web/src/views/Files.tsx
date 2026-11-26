@@ -568,11 +568,51 @@ async function scan(
   return walkDocs(s, root, onProgress, alive);
 }
 
+/** One scan per folder at a time: a prefetch and the panel share it, progress and all. */
+interface ScanJob {
+  promise: Promise<{ docs: Doc[]; partial: boolean }>;
+  listeners: Set<(s: string) => void>;
+  last: string;
+}
+const jobs = new Map<string, ScanJob>();
+
+function ensureScan(
+  s: Sftp,
+  root: string,
+  exec: ((cmd: string) => Promise<ExecResult>) | undefined,
+  onProgress?: (s: string) => void,
+): Promise<{ docs: Doc[]; partial: boolean }> {
+  let job = jobs.get(root);
+  if (!job) {
+    const listeners = new Set<(s: string) => void>();
+    const j: ScanJob = { promise: Promise.resolve({ docs: [], partial: false }), listeners, last: "Looking…" };
+    const emit = (m: string) => {
+      j.last = m;
+      for (const l of listeners) l(m);
+    };
+    j.promise = scan(s, root, exec, (d, n) => emit(`Looked in ${d} folders · ${n} found`), () => true)
+      .then((r) => {
+        r.docs.sort((a, b) => b.mtime - a.mtime);
+        scans.set(root, { docs: r.docs, at: Date.now(), partial: r.partial });
+        return r;
+      })
+      .finally(() => jobs.delete(root));
+    j.promise.catch(() => {}); // a subscriber may attach later
+    job = j;
+    jobs.set(root, job);
+  }
+  if (onProgress) {
+    job.listeners.add(onProgress);
+    onProgress(job.last);
+  }
+  return job.promise;
+}
+
 /**
  * Warm the caches the files panel reads, before it is opened: the repo status
- * always, and the documents when the folder is a repository (git lists those
- * cheaply). Called as a terminal's folder moves, so opening the panel shows an
- * answer instead of a wait.
+ * always, and the documents whether or not the folder is a repository. Called
+ * as a terminal's folder moves, so opening the panel shows an answer instead
+ * of a wait.
  */
 export async function prefetchRepo(
   exec: (cmd: string) => Promise<ExecResult>,
@@ -580,23 +620,18 @@ export async function prefetchRepo(
   from: string,
 ): Promise<void> {
   const seen = statuses.get(from);
-  if (seen && fresh(seen.at, STATUS_TTL)) return;
-  let st: Status;
-  try {
-    st = await readStatus(exec, from);
-  } catch {
-    return; // not a repository, or a dead connection: the panel reads its own error
+  if (!seen || !fresh(seen.at, STATUS_TTL)) {
+    try {
+      statuses.set(from, { at: Date.now(), data: await readStatus(exec, from) });
+    } catch {
+      // not a repository, or a dead connection: the panel reads its own error
+    }
   }
-  statuses.set(from, { at: Date.now(), data: st });
   const docs = scans.get(from);
   if (docs && fresh(docs.at, DOCS_TTL)) return;
   const s = await sftp().catch(() => null);
   if (!s) return;
-  const r = await scan(s, from, exec, () => {}, () => true).catch(() => null);
-  if (r) {
-    r.docs.sort((a, b) => b.mtime - a.mtime);
-    scans.set(from, { docs: r.docs, at: Date.now(), partial: r.partial });
-  }
+  await ensureScan(s, from, exec).catch(() => {});
 }
 
 // ── Changes: git status under the current folder ───────────────────────────
@@ -788,14 +823,10 @@ function Docs(p: FilesProps & { home: string; root: string; open: (path: string)
     let alive = true;
     setProgress("Looking…");
     p.sftp()
-      .then((s) =>
-        scan(s, p.root, p.exec, (d, n) => alive && setProgress(`Looked in ${d} folders · ${n} found`), () => alive),
-      )
+      .then((s) => ensureScan(s, p.root, p.exec, (m) => alive && setProgress(m)))
       .then(
         (r) => {
           if (!alive) return;
-          r.docs.sort((a, b) => b.mtime - a.mtime);
-          scans.set(p.root, { docs: r.docs, at: Date.now(), partial: r.partial });
           setDocs(r.docs);
           setPartial(r.partial);
           setProgress("");
