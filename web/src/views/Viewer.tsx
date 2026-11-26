@@ -5,6 +5,8 @@ import { Icon } from "./icons";
 
 /** Larger files only download. */
 const PREVIEW_MAX = 16 << 20;
+/** Head bytes sniffed to tell text from binary. */
+const SNIFF = 8192;
 /** Text past this is cut (a log, say): the browser would crawl. */
 const TEXT_MAX = 1 << 20;
 
@@ -12,7 +14,7 @@ type Loaded =
   | { kind: "loading"; got: number; total: number }
   | { kind: "error"; msg: string }
   | { kind: "large"; size: number }
-  | { kind: "binary"; data: Uint8Array }
+  | { kind: "binary"; size: number }
   | { kind: "image"; url: string; data: Uint8Array }
   | { kind: "text"; text: string; cut: boolean; data: Uint8Array };
 
@@ -43,6 +45,15 @@ export function Viewer(p: ViewerProps) {
     (async () => {
       try {
         const s = await p.sftp();
+        // Sniff the head first: a binary or oversized file shouldn't be
+        // downloaded in full only to be discarded. Images preview, so they
+        // skip the sniff and read normally.
+        if (kind !== "image") {
+          const head = await s.readPrefix(p.path, SNIFF);
+          if (!alive) return;
+          if (head.size > PREVIEW_MAX) return setSt({ kind: "large", size: head.size });
+          if (looksBinary(head.data)) return setSt({ kind: "binary", size: head.size });
+        }
         const data = await s.read(p.path, {
           max: PREVIEW_MAX,
           onProgress: (got, total) => alive && setSt({ kind: "loading", got, total }),
@@ -52,7 +63,7 @@ export function Viewer(p: ViewerProps) {
           url = URL.createObjectURL(new Blob([data as BlobPart], { type: mimeOf(name) }));
           return setSt({ kind: "image", url, data });
         }
-        if (looksBinary(data)) return setSt({ kind: "binary", data });
+        if (looksBinary(data)) return setSt({ kind: "binary", size: data.length });
         const cut = data.length > TEXT_MAX;
         setSt({ kind: "text", text: new TextDecoder().decode(cut ? data.subarray(0, TEXT_MAX) : data), cut, data });
       } catch (e) {
@@ -84,7 +95,7 @@ export function Viewer(p: ViewerProps) {
   // Phones get the share sheet (Save to Files, AirDrop…); desktops a download.
   async function download() {
     let data: Uint8Array;
-    if (st.kind === "binary" || st.kind === "image" || st.kind === "text") data = st.data;
+    if (st.kind === "image" || st.kind === "text") data = st.data;
     else {
       try {
         const s = await p.sftp();
@@ -174,7 +185,7 @@ export function Viewer(p: ViewerProps) {
               <Icon name="file" />
             </span>
             <p>
-              {st.kind === "large" ? `Too large to preview · ${size(st.size)}` : `Binary file · ${size(st.data.length)}`}
+              {st.kind === "large" ? `Too large to preview · ${size(st.size)}` : `Binary file · ${size(st.size)}`}
             </p>
             <button type="button" class="pill" onClick={() => void download()}>
               <Icon name="download" /> Download
