@@ -89,6 +89,16 @@ export const FrameCwd = 13;
 export const FrameExec = 14;
 /** Ask a terminal for a status sample; the node answers with JSON {cpu, mem, disk} (percent, -1 unknown). Old nodes stay silent. */
 export const FrameStats = 15;
+/** Sent first instead of FrameOpen: many commands share the stream, each named by a u32 id. Old nodes close it. */
+export const FrameExecMux = 16;
+/** Start one command on an exec mux: id u32, then the command line. */
+export const FrameExecRun = 17;
+/** One command's stdout and stderr: id u32, then bytes. */
+export const FrameExecData = 18;
+/** End one command: id u32, then exit code i32. */
+export const FrameExecExit = 19;
+/** Stop one command: id u32. */
+export const FrameExecCancel = 20;
 
 export interface Size {
   cols: number;
@@ -112,4 +122,29 @@ export function encodeExit(code: number): Uint8Array {
   const b = new Uint8Array(4);
   new DataView(b.buffer).setInt32(0, code);
   return b;
+}
+
+export function encodeExecRun(id: number, cmd: string): Uint8Array {
+  const c = enc.encode(cmd);
+  const b = new Uint8Array(4 + c.length);
+  new DataView(b.buffer).setUint32(0, id);
+  b.set(c, 4);
+  return b;
+}
+
+export function encodeExecID(id: number): Uint8Array {
+  const b = new Uint8Array(4);
+  new DataView(b.buffer).setUint32(0, id);
+  return b;
+}
+
+export function decodeExecData(b: Uint8Array): [number, Uint8Array] {
+  if (b.length < 4) throw new Error("bad exec data frame");
+  return [new DataView(b.buffer, b.byteOffset, 4).getUint32(0), b.subarray(4)];
+}
+
+export function decodeExecExit(b: Uint8Array): [number, number] {
+  if (b.length !== 8) throw new Error("bad exec exit frame");
+  const v = new DataView(b.buffer, b.byteOffset, 8);
+  return [v.getUint32(0), v.getInt32(4)];
 }

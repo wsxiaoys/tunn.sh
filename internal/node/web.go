@@ -92,6 +92,9 @@ func (s *innerServer) serveWeb(c net.Conn) {
 	case webproto.FrameExec:
 		_ = c.SetDeadline(time.Time{})
 		w.exec(string(p))
+	case webproto.FrameExecMux:
+		_ = c.SetDeadline(time.Time{})
+		w.execMux()
 	}
 }
 
@@ -228,25 +231,12 @@ func (w *webSession) run(size webproto.Size) {
 // would: no PTY, stdout and stderr in FrameData, the exit code in FrameExit. A
 // command that cannot start closes the stream with FrameError.
 func (w *webSession) exec(cmdline string) {
-	cmd := shellCommand(cmdline)
-	cmd.Env = buildEnv(nil, nil)
-	if home, err := os.UserHomeDir(); err == nil {
-		cmd.Dir = home
-	}
-	pr, pw, err := os.Pipe()
+	cmd, pr, pw, err := startExec(cmdline)
 	if err != nil {
 		_ = w.nc.WriteFrame(webproto.FrameError, []byte("tunn: "+err.Error()))
 		return
 	}
 	defer pr.Close()
-	// One pipe for both: the two readers cannot race the one writer.
-	cmd.Stdout = pw
-	cmd.Stderr = pw
-	if err := cmd.Start(); err != nil {
-		pw.Close()
-		_ = w.nc.WriteFrame(webproto.FrameError, []byte("tunn: "+err.Error()))
-		return
-	}
 	w.mu.Lock()
 	w.cmd = cmd
 	w.mu.Unlock()
@@ -278,4 +268,121 @@ func (w *webSession) exec(cmdline string) {
 		}
 	}
 	_ = w.nc.WriteFrame(webproto.FrameExit, webproto.EncodeExit(code))
+}
+
+// execMux runs many commands over one stream, each named by a u32 id, so the
+// browser reads git (or anything else) without a Noise handshake per command.
+// Commands run concurrently; their FrameExecData interleave and are told apart
+// by id. Closing the stream kills whatever is still running.
+func (w *webSession) execMux() {
+	var mu sync.Mutex
+	jobs := map[uint32]*exec.Cmd{}
+	defer func() {
+		mu.Lock()
+		for _, cmd := range jobs {
+			killProcessGroup(cmd)
+		}
+		mu.Unlock()
+	}()
+
+	for {
+		typ, p, err := w.nc.ReadFrame()
+		if err != nil {
+			return
+		}
+		switch typ {
+		case webproto.FramePing:
+			_ = w.nc.WriteFrame(webproto.FramePong, nil)
+		case webproto.FrameExecCancel:
+			id, err := webproto.DecodeExecID(p)
+			if err != nil {
+				continue
+			}
+			mu.Lock()
+			cmd := jobs[id]
+			mu.Unlock()
+			killProcessGroup(cmd)
+		case webproto.FrameExecRun:
+			id, cmdline, err := webproto.DecodeExecRun(p)
+			if err != nil {
+				continue
+			}
+			cmd, pr, pw, err := startExec(cmdline)
+			if err != nil {
+				_ = w.nc.WriteFrame(webproto.FrameExecData, webproto.EncodeExecData(id, []byte("tunn: "+err.Error())))
+				_ = w.nc.WriteFrame(webproto.FrameExecExit, webproto.EncodeExecExit(id, 127))
+				continue
+			}
+			mu.Lock()
+			jobs[id] = cmd
+			mu.Unlock()
+			go func(id uint32, cmd *exec.Cmd, pr, pw *os.File) {
+				defer pr.Close()
+				waited := make(chan error, 1)
+				go func() {
+					waited <- cmd.Wait()
+					pw.Close()
+				}()
+				buf := make([]byte, webproto.MaxData)
+				for {
+					n, rerr := pr.Read(buf)
+					if n > 0 {
+						if werr := w.nc.WriteFrame(webproto.FrameExecData, webproto.EncodeExecData(id, buf[:n])); werr != nil {
+							break
+						}
+					}
+					if rerr != nil {
+						break
+					}
+				}
+				err := <-waited
+				code := 0
+				if err != nil {
+					var ee *exec.ExitError
+					if errors.As(err, &ee) {
+						code = ee.ExitCode()
+					} else {
+						code = 127
+					}
+				}
+				_ = w.nc.WriteFrame(webproto.FrameExecExit, webproto.EncodeExecExit(id, code))
+				mu.Lock()
+				delete(jobs, id)
+				mu.Unlock()
+			}(id, cmd, pr, pw)
+		}
+	}
+}
+
+// startExec starts one browser command with one pipe for stdout and stderr.
+func startExec(cmdline string) (*exec.Cmd, *os.File, *os.File, error) {
+	cmd := shellCommand(cmdline)
+	cmd.Env = buildEnv(nil, nil)
+	// Its own process group, so a cancel or a dropped stream can take down the
+	// command and anything it spawned (`kill(-pid)`).
+	cmd.SysProcAttr = &syscall.SysProcAttr{Setpgid: true}
+	if home, err := os.UserHomeDir(); err == nil {
+		cmd.Dir = home
+	}
+	pr, pw, err := os.Pipe()
+	if err != nil {
+		return nil, nil, nil, err
+	}
+	// One pipe for both: the two readers cannot race the one writer.
+	cmd.Stdout = pw
+	cmd.Stderr = pw
+	if err := cmd.Start(); err != nil {
+		pw.Close()
+		pr.Close()
+		return nil, nil, nil, err
+	}
+	return cmd, pr, pw, nil
+}
+
+// killProcessGroup takes down a command and anything it spawned.
+func killProcessGroup(cmd *exec.Cmd) {
+	if cmd == nil || cmd.Process == nil {
+		return
+	}
+	_ = syscall.Kill(-cmd.Process.Pid, syscall.SIGKILL)
 }

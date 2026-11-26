@@ -1,6 +1,6 @@
 import { describe, expect, it } from "vitest";
 
-import { gitCmd, groupChanges, groupOf, mark, parseBranch, parseChanges, shellWord } from "../src/views/changes";
+import { gitCmd, groupChanges, groupOf, mark, parseBranch, parseChanges, parseStatus, shellWord, statusCmd } from "../src/views/changes";
 
 describe("parseChanges", () => {
   it("reads porcelain -z records, including rename pairs", () => {
@@ -35,6 +35,26 @@ describe("gitCmd", () => {
     expect(gitCmd("/a b", "status")).toContain("GIT_TERMINAL_PROMPT=0");
     expect(shellWord("plain")).toBe("plain");
     expect(shellWord("a'b")).toBe("'a'\\''b'");
+  });
+});
+
+describe("statusCmd", () => {
+  it("folds rev-parse and status into one exec, NUL-separated", () => {
+    const c = statusCmd("/a b");
+    expect(c).toContain("rev-parse --show-toplevel");
+    expect(c).toContain("status --porcelain=v1 -z -b");
+    expect(c).toContain("printf '%s\\0'");
+    expect(c.match(/ -C /g)).toHaveLength(2); // both reads run from the folder
+  });
+});
+
+describe("parseStatus", () => {
+  it("splits the root from the porcelain status at the first NUL", () => {
+    expect(parseStatus("/repo\0## main\0 M a\0")).toEqual({ repo: "/repo", status: "## main\0 M a\0" });
+  });
+
+  it("is null when rev-parse failed and nothing was NUL-terminated", () => {
+    expect(parseStatus("fatal: not a git repository (or any parent): .git\n")).toBeNull();
   });
 });
 

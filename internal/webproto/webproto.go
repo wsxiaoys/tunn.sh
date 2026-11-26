@@ -158,6 +158,26 @@ const (
 	// {"cpu":3,"mem":41,"disk":72}, each a 0–100 percentage with -1 for
 	// unknown. A node from before it stays silent.
 	FrameStats = 15
+
+	// FrameExecMux, sent first instead of FrameOpen, makes the stream a
+	// multiplexed exec session: many commands share it, each named by a u32
+	// id, so the files panel reads git without a Noise handshake per command.
+	// A node from before it closes the stream.
+	FrameExecMux = 16 // browser → node: empty
+
+	// FrameExecRun starts one command on an exec mux: id u32, then the
+	// command line. Its output comes back as FrameExecData and ends with
+	// FrameExecExit (same id).
+	FrameExecRun = 17 // browser → node: id u32, command line
+
+	// FrameExecData carries a command's stdout and stderr (id u32, bytes).
+	FrameExecData = 18 // node → browser
+
+	// FrameExecExit ends one command (id u32, exit code i32).
+	FrameExecExit = 19 // node → browser
+
+	// FrameExecCancel stops a command (id u32); its FrameExecExit follows.
+	FrameExecCancel = 20 // browser → node
 )
 
 // Size is a terminal size.
@@ -196,4 +216,67 @@ func DecodeExit(b []byte) (int, error) {
 		return 0, errors.New("bad exit frame")
 	}
 	return int(int32(binary.BigEndian.Uint32(b))), nil
+}
+
+// EncodeExecRun is the payload of FrameExecRun: a u32 id, then the command.
+func EncodeExecRun(id uint32, cmd string) []byte {
+	b := make([]byte, 4+len(cmd))
+	binary.BigEndian.PutUint32(b, id)
+	copy(b[4:], cmd)
+	return b
+}
+
+// DecodeExecRun parses a FrameExecRun payload.
+func DecodeExecRun(b []byte) (uint32, string, error) {
+	if len(b) < 4 {
+		return 0, "", errors.New("bad exec run frame")
+	}
+	return binary.BigEndian.Uint32(b), string(b[4:]), nil
+}
+
+// EncodeExecID is the payload of FrameExecCancel.
+func EncodeExecID(id uint32) []byte {
+	b := make([]byte, 4)
+	binary.BigEndian.PutUint32(b, id)
+	return b
+}
+
+// DecodeExecID parses a FrameExecCancel payload.
+func DecodeExecID(b []byte) (uint32, error) {
+	if len(b) != 4 {
+		return 0, errors.New("bad exec id frame")
+	}
+	return binary.BigEndian.Uint32(b), nil
+}
+
+// EncodeExecData is the payload of FrameExecData: a u32 id, then bytes.
+func EncodeExecData(id uint32, p []byte) []byte {
+	b := make([]byte, 4+len(p))
+	binary.BigEndian.PutUint32(b, id)
+	copy(b[4:], p)
+	return b
+}
+
+// DecodeExecData parses a FrameExecData payload.
+func DecodeExecData(b []byte) (uint32, []byte, error) {
+	if len(b) < 4 {
+		return 0, nil, errors.New("bad exec data frame")
+	}
+	return binary.BigEndian.Uint32(b), b[4:], nil
+}
+
+// EncodeExecExit is the payload of FrameExecExit: a u32 id, then the code.
+func EncodeExecExit(id uint32, code int) []byte {
+	b := make([]byte, 8)
+	binary.BigEndian.PutUint32(b, id)
+	binary.BigEndian.PutUint32(b[4:], uint32(int32(code)))
+	return b
+}
+
+// DecodeExecExit parses a FrameExecExit payload.
+func DecodeExecExit(b []byte) (uint32, int, error) {
+	if len(b) != 8 {
+		return 0, 0, errors.New("bad exec exit frame")
+	}
+	return binary.BigEndian.Uint32(b), int(int32(binary.BigEndian.Uint32(b[4:]))), nil
 }
