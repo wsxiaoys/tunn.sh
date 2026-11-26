@@ -34,7 +34,7 @@ const (
 func main() {
 	if len(os.Args) < 2 || os.Args[1] != "connect" {
 		fmt.Fprintln(os.Stderr, "usage: tunn connect --server <host[:port]> [--daemon] [--shell '<cmd>']")
-		fmt.Fprintln(os.Stderr, "normally started via: ssh tunn.sh connect | sh")
+		fmt.Fprintln(os.Stderr, "normally started via: ssh tunn.sh connect [--daemon] | sh")
 		os.Exit(exitUsage)
 	}
 	fs := flag.NewFlagSet("connect", flag.ExitOnError)

@@ -130,7 +130,7 @@ ssh tunn.sh                           # the Wish TUI
 Then, on a machine you want in the mesh:
 
 ```sh
-ssh tunn.sh connect | sh
+ssh tunn.sh connect --daemon | sh
 ```
 
 To test before DNS has propagated:

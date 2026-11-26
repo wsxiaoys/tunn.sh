@@ -102,7 +102,7 @@ func member(t *testing.T, ms *mesh.Mesh, room, name string) store.Member {
 func TestEmptyRoomShowsOnboarding(t *testing.T) {
 	m, _ := newTestModel(t, 100, 30)
 	v := plain(m)
-	for _, want := range []string{"tunn.sh", "[1] nodes", "[2] devices", "No nodes yet", "ssh tunn.sh connect | sh"} {
+	for _, want := range []string{"tunn.sh", "[1] nodes", "[2] devices", "No nodes yet", "ssh tunn.sh connect --daemon | sh"} {
 		if !strings.Contains(v, want) {
 			t.Errorf("missing %q:\n%s", want, v)
 		}
@@ -396,7 +396,7 @@ func TestCopyCommand(t *testing.T) {
 	if cmd == nil {
 		t.Fatal("space should copy")
 	}
-	if got := fmt.Sprint(cmd()); !strings.Contains(got, "ssh tunn.sh connect | sh") {
+	if got := fmt.Sprint(cmd()); !strings.Contains(got, "ssh tunn.sh connect --daemon | sh") {
 		t.Errorf("clipboard = %q", got)
 	}
 }

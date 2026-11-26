@@ -251,7 +251,7 @@ func (s *Server) shell(sess ssh.Session) {
 		if isPty {
 			nl = "\r\n"
 		}
-		fmt.Fprintf(sess.Stderr(), "tunn.sh: this key is node %s, not an admin. Try: %s connect | sh  or  %s info%s",
+		fmt.Fprintf(sess.Stderr(), "tunn.sh: this key is node %s, not an admin. Try: %s connect --daemon | sh  or  %s info%s",
 			mem.Name, s.Public.SSH(), s.Public.SSH(), nl)
 		_ = sess.Exit(1)
 		return

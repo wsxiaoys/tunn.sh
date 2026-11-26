@@ -390,7 +390,7 @@ func (s *Server) stream(w http.ResponseWriter, r *http.Request) {
 		fail(ctx, c, webproto.CodeDenied, err)
 		return
 	case !node.Serves(proto.StreamWeb):
-		fail(ctx, c, webproto.CodeOutdated, errors.New(open.Node+" runs an older tunn client without web terminals; reconnect it with `connect | sh`"))
+		fail(ctx, c, webproto.CodeOutdated, errors.New(open.Node+" runs an older tunn client without web terminals; reconnect it with `connect --daemon | sh`"))
 		return
 	}
 	if err := wsjson.Write(ctx, c, webproto.Msg{Type: webproto.TypeReady, Node: open.Node}); err != nil {

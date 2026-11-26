@@ -49,7 +49,7 @@ func (s *Server) writeInfo(w io.Writer, room store.Room, me store.Member, online
 	}
 	if len(nodes) == 0 {
 		if me.Admin {
-			fmt.Fprintln(w, "no nodes yet: add a key in `ssh "+jump+"`, then run `ssh "+jump+" connect | sh` on it")
+			fmt.Fprintln(w, "no nodes yet: add a key in `ssh "+jump+"`, then run `ssh "+jump+" connect --daemon | sh` on it")
 		} else {
 			fmt.Fprintln(w, "none: an admin can make nodes reachable by other nodes")
 		}
