@@ -187,6 +187,12 @@ export function Files(p: FilesProps) {
 }
 
 const byName = new Intl.Collator(undefined, { numeric: true, sensitivity: "base" });
+/** Directories first, then names naturally. */
+const sortEntries = (es: Entry[]) => es.sort((a, b) => (a.dir !== b.dir ? (a.dir ? -1 : 1) : byName.compare(a.name, b.name)));
+
+/** Folder listings, so the browse tab opens on the folder the shell is in. */
+const BROWSE_TTL = 30_000;
+const listings = new Map<string, { at: number; entries: Entry[] }>();
 
 function Browse(
   p: FilesProps & {
@@ -208,15 +214,23 @@ function Browse(
 
   useEffect(() => {
     let alive = true;
-    setBusy(true);
     setError("");
+    const cached = listings.get(p.cwd);
+    if (gen === 0 && cached && fresh(cached.at, BROWSE_TTL)) {
+      setEntries(cached.entries);
+      setBusy(false);
+      return;
+    }
+    if (cached) setEntries(cached.entries); // show the last listing while it refreshes
+    setBusy(true);
     p.sftp()
       .then((s) => s.list(p.cwd))
       .then(
         (es) => {
           if (!alive) return;
-          es.sort((a, b) => (a.dir !== b.dir ? (a.dir ? -1 : 1) : byName.compare(a.name, b.name)));
-          setEntries(es);
+          const sorted = sortEntries(es);
+          listings.set(p.cwd, { at: Date.now(), entries: sorted });
+          setEntries(sorted);
           setBusy(false);
         },
         (e) => {
@@ -616,6 +630,7 @@ function ensureScan(
 export const debugCaches = () => ({
   status: [...statuses.keys()],
   docs: [...scans.keys()],
+  browse: [...listings.keys()],
   scanning: [...jobs.keys()],
 });
 
@@ -637,7 +652,7 @@ export async function prefetchRepo(
   from: string,
 ): Promise<void> {
   dbg("prefetch", "from", from);
-  await Promise.all([warmStatus(exec, from), warmDocs(sftp, exec, from)]);
+  await Promise.all([warmStatus(exec, from), warmFolder(sftp, exec, from)]);
 }
 
 async function warmStatus(exec: (cmd: string) => Promise<ExecResult>, from: string): Promise<void> {
@@ -662,15 +677,25 @@ async function warmStatus(exec: (cmd: string) => Promise<ExecResult>, from: stri
   }
 }
 
-async function warmDocs(sftp: () => Promise<Sftp>, exec: (cmd: string) => Promise<ExecResult>, from: string): Promise<void> {
-  const docs = scans.get(from);
-  if (docs && fresh(docs.at, DOCS_TTL)) {
-    dbg("prefetch", "docs cached", docs.docs.length);
-    return;
-  }
+async function warmFolder(sftp: () => Promise<Sftp>, exec: (cmd: string) => Promise<ExecResult>, from: string): Promise<void> {
   const s = await sftp().catch(() => null);
   if (!s) {
     dbg("prefetch", "no sftp");
+    return;
+  }
+  const listing = listings.get(from);
+  if (!listing || !fresh(listing.at, BROWSE_TTL)) {
+    await s.list(from).then(
+      (es) => {
+        listings.set(from, { at: Date.now(), entries: sortEntries(es) });
+        dbg("prefetch", "browse", from, es.length);
+      },
+      (e) => dbg("prefetch", "browse failed", (e as Error).message),
+    );
+  }
+  const docs = scans.get(from);
+  if (docs && fresh(docs.at, DOCS_TTL)) {
+    dbg("prefetch", "docs cached", docs.docs.length);
     return;
   }
   await ensureScan(s, from, exec).catch((e) => dbg("prefetch", "docs failed", (e as Error).message));
