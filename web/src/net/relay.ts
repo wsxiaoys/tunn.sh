@@ -18,7 +18,9 @@ import {
   encodeSize,
   type ErrorCode,
   FrameData,
+  FrameCwd,
   FrameError,
+  FrameExec,
   FrameExit,
   FrameOpen,
   FramePing,
@@ -113,8 +115,8 @@ export interface TermHandlers {
   onClose?: () => void;
 }
 
-/** What a stream to a node opens: a terminal of this size, or SFTP. */
-export type Open = Size | "sftp";
+/** What a stream to a node opens: a terminal of this size, an SFTP session, or one command. */
+export type Open = Size | "sftp" | { exec: string };
 
 /**
  * One stream to a node (WebSocket → relay → node, end-to-end Noise inside):
@@ -127,6 +129,8 @@ export class TermSession {
   private rx = new Reassembler();
   private ping?: number;
   private closed = false;
+  private cwdResolve: ((dir: string) => void) | null = null;
+  private cwdTimer?: number;
 
   constructor(
     relay: string,
@@ -153,6 +157,7 @@ export class TermSession {
               this.send = sess.send;
               this.recv = sess.recv;
               if (open === "sftp") this.frame(FrameSFTP, new Uint8Array(0));
+              else if ("exec" in open) this.frame(FrameExec, new TextEncoder().encode(open.exec));
               else this.frame(FrameOpen, encodeSize(open));
               this.ping = window.setInterval(() => this.frame(FramePing, new Uint8Array(0)), 25_000);
               h.onReady?.();
@@ -205,6 +210,9 @@ export class TermSession {
       case FrameError:
         this.fail(new RelayError(new TextDecoder().decode(p)));
         break;
+      case FrameCwd:
+        this.finishCwd(new TextDecoder().decode(p));
+        break;
     }
   }
 
@@ -222,6 +230,25 @@ export class TermSession {
   private cleanup() {
     if (this.ping) window.clearInterval(this.ping);
     this.ping = undefined;
+    this.finishCwd("");
+  }
+
+  /** The folder the node says this terminal is in; "" when it cannot say (an old node stays silent). */
+  cwd(): Promise<string> {
+    if (!this.send) return Promise.resolve("");
+    return new Promise((resolve) => {
+      this.cwdResolve = resolve;
+      this.frame(FrameCwd, new Uint8Array(0));
+      this.cwdTimer = window.setTimeout(() => this.finishCwd(""), 3000);
+    });
+  }
+
+  private finishCwd(folder: string) {
+    if (this.cwdTimer) window.clearTimeout(this.cwdTimer);
+    this.cwdTimer = undefined;
+    const resolve = this.cwdResolve;
+    this.cwdResolve = null;
+    resolve?.(folder);
   }
 
   get ready(): boolean {

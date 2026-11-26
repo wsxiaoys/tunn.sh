@@ -140,6 +140,18 @@ const (
 	// node from before it closes the stream. (9–12 were an upload protocol
 	// for a day; don't reuse them.)
 	FrameSFTP = 8 // browser → node: empty
+
+	// FrameCwd asks a terminal where it is (browser → node, empty); the
+	// answer has the folder (node → browser, UTF-8; empty when unknown): a
+	// muxer's focused pane, else the foreground process's. Nodes from before
+	// it don't answer.
+	FrameCwd = 13
+
+	// FrameExec, sent first instead of FrameOpen, runs one command: the
+	// payload is the command line; FrameData then carries its stdout and
+	// stderr, and FrameExit its exit code. A node from before it closes the
+	// stream. It is what `ssh <node> <command>` runs, without a PTY.
+	FrameExec = 14 // browser → node: command line
 )
 
 // Size is a terminal size.

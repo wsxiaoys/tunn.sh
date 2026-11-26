@@ -176,3 +176,32 @@ func TestWebSFTP(t *testing.T) {
 		t.Fatal("session outlived its key")
 	}
 }
+
+func TestWebExec(t *testing.T) {
+	t.Setenv("SHELL", "/bin/sh")
+	t.Setenv("HOME", t.TempDir())
+	srv := newInnerServer(hostKey(t), "")
+	_, dev, _ := ed25519.GenerateKey(rand.Reader)
+	srv.setKeys([]string{webnoise.AuthorizedKey(dev.Public().(ed25519.PublicKey))})
+
+	c, conn, err := dialWeb(t, srv, dev)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer conn.Close()
+	c.WriteFrame(webproto.FrameExec, []byte("printf 'tunn-%s\\n' exec"))
+	out, code, exited := readUntil(t, c, conn, "")
+	if !strings.Contains(out, "tunn-exec") || !exited || code != 0 {
+		t.Fatalf("out=%q code=%d exited=%v", out, code, exited)
+	}
+
+	// A failing command still answers with its exit code.
+	c, conn, err = dialWeb(t, srv, dev)
+	if err != nil {
+		t.Fatal(err)
+	}
+	c.WriteFrame(webproto.FrameExec, []byte("exit 7"))
+	if _, code, exited := readUntil(t, c, conn, ""); !exited || code != 7 {
+		t.Fatalf("exit = %d %v", code, exited)
+	}
+}
