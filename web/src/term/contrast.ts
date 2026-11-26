@@ -76,6 +76,9 @@ export interface Palette {
 const DEFAULT = 256;
 const REVERSE = 0x20;
 
+/** Box-drawing characters: U+2500–U+257F (│ ─ ┌ ┐ ├ …). */
+const isLine = (c: { char?: number }) => c.char !== undefined && c.char >= 0x2500 && c.char <= 0x257f;
+
 const unpack = (v: number): Rgb => [(v >> 16) & 0xff, (v >> 8) & 0xff, v & 0xff];
 const pack = ([r, g, b]: Rgb) => (r << 16) | (g << 8) | b;
 
@@ -96,6 +99,7 @@ function resolve(index: number, rgb: number | undefined, p: Palette, fallback: R
 }
 
 interface Cell {
+  char?: number;
   fg: number;
   bg: number;
   flags: number;
@@ -121,7 +125,7 @@ export function legibleCells(core: CellSource, palette: () => Palette | null, ra
     if (!p) return c;
     const reverse = !!(c.flags & REVERSE);
     const ownBg = c.bg !== DEFAULT || c.bgRgb !== undefined;
-    if (!ownBg && !reverse) return c;
+    if (!ownBg && !reverse) return isLine(c) ? line(c) : c;
     let fg = resolve(c.fg, c.fgRgb, p, p.fg);
     let bg = resolve(c.bg, c.bgRgb, p, p.bg);
     if (reverse) [fg, bg] = [bg, fg];
@@ -141,6 +145,23 @@ export function legibleCells(core: CellSource, palette: () => Palette | null, ra
     if (reverse) return nfg === null ? c : { ...c, bgRgb: nfg };
     return { ...c, ...(nfg !== null && { fgRgb: nfg }), ...(nbg !== null && { bgRgb: nbg }) };
   };
+  // A box-drawing line on the page's own background, in a program's fixed
+  // gray made for the other theme (herdr's dividers): its lightness flips to
+  // this theme, so it reads as a quiet divider rather than a heavy bar. Lines
+  // in a themed or colored ink stay as they are.
+  const lines = new Map<number, number | null>();
+  const line = <C extends Cell>(c: C): C => {
+    const ink = c.fgRgb !== undefined ? unpack(c.fgRgb) : c.fg >= 16 && c.fg <= 255 ? xterm256(c.fg) : null;
+    if (!ink) return c;
+    const k = pack(ink);
+    let out = lines.get(k);
+    if (out === undefined) {
+      const f = flipPanel(ink, p!.bg);
+      out = f ? pack(f) : null;
+      lines.set(k, out);
+    }
+    return out === null ? c : { ...c, fgRgb: out };
+  };
   const getCell = core.getCell.bind(core);
   core.getCell = (row, col) => fix(getCell(row, col));
   if (core.getScrollbackCell) {
@@ -151,6 +172,7 @@ export function legibleCells(core: CellSource, palette: () => Palette | null, ra
     refresh() {
       p = palette();
       cache = new Map();
+      lines.clear();
     },
   };
 }
