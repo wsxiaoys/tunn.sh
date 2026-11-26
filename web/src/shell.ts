@@ -12,7 +12,7 @@ export function muxer(n: Pick<Node, "shell">): string | null {
   return MUXERS.has(base) ? base : null;
 }
 
-/** Short label for the node's shell: the muxer, the custom command, or "login shell". */
+/** Short label for the node's shell: the muxer, the custom command, or "default". */
 export function shellLabel(n: Pick<Node, "shell">): string {
-  return muxer(n) ?? (n.shell ? n.shell : "login shell");
+  return muxer(n) ?? (n.shell ? n.shell : "default");
 }
