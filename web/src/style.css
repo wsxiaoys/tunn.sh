@@ -539,12 +539,6 @@ html:has(.termpage.touch) body {
   text-align: center;
   animation: toast-in 0.15s ease-out;
 }
-/* A desktop's top-right is the Files button and the status badge, so a wide
-   toast there would run under them: it sits at the bottom instead. */
-.termpage:not(.touch) .toast {
-  top: auto;
-  bottom: 16px;
-}
 @keyframes toast-in {
   from {
     opacity: 0;
@@ -828,9 +822,19 @@ button.link {
   opacity: 0;
   transition: opacity 0.2s;
 }
-.termbox:hover .termfiles,
+/* The button stays out of the way until the pointer comes near it: a muxer
+   like herdr draws its own notices in this corner, and revealing the button on
+   any terminal hover kept the two on top of each other. */
+.termfiles:hover,
 .termfiles:focus-visible {
   opacity: 1;
+}
+/* A generous invisible halo, so it fades in as the pointer approaches rather
+   than only once it is exactly on the 34px button. */
+.termfiles::before {
+  content: "";
+  position: absolute;
+  inset: -16px;
 }
 .termfiles:hover {
   color: var(--text);
