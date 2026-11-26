@@ -3,11 +3,14 @@ import type { Msg } from "../proto/webproto";
 import { navigate, nodePath, onLinkClick } from "../router";
 import { isSafari, standalone } from "../platform";
 import { muxer, shellLabel } from "../shell";
+import { toggleTheme, useTheme } from "../theme";
+import { Icon } from "./icons";
 
 
 /** The home page: the room's nodes, one click (or enter) to a shell. */
 export function Home({ room, live }: { room: Msg; live: boolean }) {
   const nodes = room.nodes ?? [];
+  const { theme } = useTheme();
   const [sel, setSel] = useState(() => Math.max(0, nodes.findIndex((n) => n.online)));
   const list = useRef<HTMLUListElement>(null);
 
@@ -43,6 +46,15 @@ export function Home({ room, live }: { room: Msg; live: boolean }) {
         <span class="muted">{` · ${room.room}`}</span>
         <span class="spacer" />
         {!live && <span class="warn small">reconnecting…</span>}
+        <button
+          type="button"
+          class="theme-toggle"
+          aria-label={theme === "dark" ? "Switch to light theme" : "Switch to dark theme"}
+          title={theme === "dark" ? "Light theme" : "Dark theme"}
+          onClick={() => toggleTheme()}
+        >
+          <Icon name={theme === "dark" ? "sun" : "moon"} />
+        </button>
       </header>
       {isSafari && !standalone && (
         <div class="notice">
