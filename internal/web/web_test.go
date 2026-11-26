@@ -7,6 +7,7 @@ import (
 	"errors"
 	"io"
 	"net"
+	"net/http"
 	"net/http/httptest"
 	"strings"
 	"sync/atomic"
@@ -321,6 +322,35 @@ func TestOriginAllowlist(t *testing.T) {
 	d.Origin = "https://evil.example"
 	if _, err := d.Connect(ctx(t), "", "", nil); err == nil || !strings.Contains(err.Error(), "403") {
 		t.Fatalf("foreign origin: %v", err)
+	}
+}
+
+// TestRootByHost: the apex gets the landing page (PLAN-M6), any other host
+// (relay.tunn.sh) the plain-text pointer to the app.
+func TestRootByHost(t *testing.T) {
+	h := New(Config{}).Handler()
+	get := func(host string) *httptest.ResponseRecorder {
+		r := httptest.NewRequest(http.MethodGet, "/", nil)
+		r.Host = host
+		w := httptest.NewRecorder()
+		h.ServeHTTP(w, r)
+		return w
+	}
+
+	for _, host := range []string{"tunn.sh", "tunn.sh:443", "TUNN.SH."} {
+		w := get(host)
+		if w.Code != http.StatusOK || w.Header().Get("Content-Type") != "text/html; charset=utf-8" ||
+			!strings.Contains(w.Body.String(), "ssh tunn.sh") {
+			t.Fatalf("%s: %d %q %.80q", host, w.Code, w.Header().Get("Content-Type"), w.Body.String())
+		}
+		if csp := w.Header().Get("Content-Security-Policy"); !strings.HasPrefix(csp, "default-src 'none'") {
+			t.Fatalf("%s: csp %q", host, csp)
+		}
+	}
+
+	w := get("relay.tunn.sh")
+	if w.Code != http.StatusOK || w.Body.String() != "relay.tunn.sh — open https://app.tunn.sh\n" || w.Header().Get("Content-Security-Policy") != "" {
+		t.Fatalf("relay: %d %q", w.Code, w.Body.String())
 	}
 }
 

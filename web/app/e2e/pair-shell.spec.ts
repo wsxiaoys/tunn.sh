@@ -7,7 +7,7 @@ let info: { link: string; relay: string; room: string; node: string };
 
 test.beforeAll(async () => {
   harness = spawn("go", ["run", "./e2e/webharness", "--app-url", "http://localhost:5173"], {
-    cwd: new URL("../..", import.meta.url).pathname,
+    cwd: new URL("../../..", import.meta.url).pathname,
     stdio: ["ignore", "pipe", "inherit"],
   });
   const lines = createInterface({ input: harness.stdout! });

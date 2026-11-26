@@ -14,7 +14,7 @@
 .DS_Store
 
 # web app
-/web/node_modules/
-/web/dist/
-/web/test-results/
-/web/playwright-report/
+/web/app/node_modules/
+/web/app/dist/
+/web/app/test-results/
+/web/app/playwright-report/

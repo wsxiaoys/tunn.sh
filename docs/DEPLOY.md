@@ -153,11 +153,11 @@ fly certs show relay.tunn.sh        # wait for "Issued"
 curl -fsS https://relay.tunn.sh/healthz
 ```
 
-The page is static (`make web-build` → `web/dist`, CI uploads it as the
+The page is static (`make web-build` → `web/app/dist`, CI uploads it as the
 `web-dist` artifact). Host it on Cloudflare Pages:
 
 ```sh
-cd web && npm ci && npm run build
+cd web/app && npm ci && npm run build
 # once: --force keeps it a classic Pages project (new wranglers delegate to Workers)
 npx wrangler pages project create tunn-app --production-branch master --force
 npx wrangler pages deploy dist --project-name tunn-app --branch master
@@ -179,7 +179,7 @@ cf dns records create -z tunn.sh --body '{"type":"CNAME","name":"app.tunn.sh","c
 fly certs check relay.tunn.sh       # → Issued
 ```
 
-`web/public/_headers` sets the CSP (`connect-src wss://relay.tunn.sh`) and
+`web/app/public/_headers` sets the CSP (`connect-src wss://relay.tunn.sh`) and
 `_redirects` serves `/pair`. The relay only accepts WebSockets whose `Origin`
 is `https://app.tunn.sh` (override with `TUNN_WEB_ORIGIN`; the server's
 `--app-url` / `--relay-url` defaults already match production).
