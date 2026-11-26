@@ -430,7 +430,35 @@ const MAX_FOLDER = 1000; // Markdown files taken from one folder
 const MAX_DOCS = 500; // documents a scan returns
 const MAX_MS = 8000; // wall clock, so a slow mount cannot hold the panel
 const MD = /\.(?:md|markdown)$/i;
+
+/** How long a prefetched answer stays worth showing without a fresh read. */
+const STATUS_TTL = 10_000;
+const DOCS_TTL = 60_000;
+const fresh = (at: number, ttl: number) => Date.now() - at < ttl;
+
+/** Documents by the folder they were scanned from, so a prefetch serves the panel. */
 const scans = new Map<string, { docs: Doc[]; at: number; partial: boolean }>();
+
+interface Status {
+  repo: string;
+  branch: Branch | null;
+  changes: Change[];
+}
+/** Repo status by the folder it was asked from. */
+const statuses = new Map<string, { at: number; data?: Status }>();
+
+/** Repo-wide git status from a folder: the root, the branch, and the changes. */
+async function readStatus(exec: (cmd: string) => Promise<ExecResult>, from: string): Promise<Status> {
+  // Porcelain paths are relative to the repository root, so every later git
+  // call and every file we open is rooted there, not at the folder.
+  const top = await exec(gitCmd(from, "rev-parse --show-toplevel"));
+  const at = top.out.trim();
+  if (top.code !== 0 || !at) throw new Error(at || "Not a git repository here.");
+  const repo = at.split("\n")[0];
+  const st = await exec(gitCmd(repo, "status --porcelain=v1 -z -b"));
+  if (st.code !== 0) throw new Error(st.out.trim() || "git status failed.");
+  return { repo, branch: parseBranch(st.out), changes: parseChanges(st.out) };
+}
 
 /** One Markdown file under root, from its path relative to root. */
 function doc(root: string, rel: string, mtime: number): Doc {
@@ -540,15 +568,47 @@ async function scan(
   return walkDocs(s, root, onProgress, alive);
 }
 
+/**
+ * Warm the caches the files panel reads, before it is opened: the repo status
+ * always, and the documents when the folder is a repository (git lists those
+ * cheaply). Called as a terminal's folder moves, so opening the panel shows an
+ * answer instead of a wait.
+ */
+export async function prefetchRepo(
+  exec: (cmd: string) => Promise<ExecResult>,
+  sftp: () => Promise<Sftp>,
+  from: string,
+): Promise<void> {
+  const seen = statuses.get(from);
+  if (seen && fresh(seen.at, STATUS_TTL)) return;
+  let st: Status;
+  try {
+    st = await readStatus(exec, from);
+  } catch {
+    return; // not a repository, or a dead connection: the panel reads its own error
+  }
+  statuses.set(from, { at: Date.now(), data: st });
+  const docs = scans.get(from);
+  if (docs && fresh(docs.at, DOCS_TTL)) return;
+  const s = await sftp().catch(() => null);
+  if (!s) return;
+  const r = await scan(s, from, exec, () => {}, () => true).catch(() => null);
+  if (r) {
+    r.docs.sort((a, b) => b.mtime - a.mtime);
+    scans.set(from, { docs: r.docs, at: Date.now(), partial: r.partial });
+  }
+}
+
 // ── Changes: git status under the current folder ───────────────────────────
 
 function Changes(p: FilesProps & { home: string; root: string; open: (path: string) => void }) {
-  const [list, setList] = useState<Change[] | null>(null);
+  const cached = statuses.get(p.root);
+  const [list, setList] = useState<Change[] | null>(cached?.data?.changes ?? null);
   const [error, setError] = useState("");
   const [busy, setBusy] = useState(false);
   const [gen, setGen] = useState(0);
-  const [repo, setRepo] = useState("");
-  const [branch, setBranch] = useState<Branch | null>(null);
+  const [repo, setRepo] = useState(cached?.data?.repo ?? "");
+  const [branch, setBranch] = useState<Branch | null>(cached?.data?.branch ?? null);
   const [diff, setDiff] = useState<{ path: string; text: string } | null>(null);
   const [opening, setOpening] = useState("");
 
@@ -560,40 +620,25 @@ function Changes(p: FilesProps & { home: string; root: string; open: (path: stri
       setError("");
       return;
     }
+    if (gen === 0 && cached && fresh(cached.at, STATUS_TTL)) return;
     let alive = true;
     const exec = p.exec;
     setBusy(true);
     setError("");
     (async () => {
       try {
-        // Porcelain paths are relative to the repository root, so every later
-        // git call and every file we open is rooted there, not at the folder.
-        const top = await exec(gitCmd(p.root, "rev-parse --show-toplevel"));
-        if (!alive) return;
-        const at = top.out.trim();
-        if (top.code !== 0 || !at) {
-          setBusy(false);
-          setList(null);
-          setRepo("");
-          setBranch(null);
-          setError(at || "Not a git repository here.");
-          return;
-        }
-        const root = at.split("\n")[0];
-        const st = await exec(gitCmd(root, "status --porcelain=v1 -z -b"));
+        const st = await readStatus(exec, p.root);
         if (!alive) return;
         setBusy(false);
-        setRepo(root);
-        setBranch(parseBranch(st.out));
-        if (st.code !== 0) {
-          setList(null);
-          setError(st.out.trim() || "git status failed.");
-          return;
-        }
-        setList(parseChanges(st.out));
+        setRepo(st.repo);
+        setBranch(st.branch);
+        setList(st.changes);
+        statuses.set(p.root, { at: Date.now(), data: st });
       } catch (e) {
         if (!alive) return;
         setBusy(false);
+        setList(null);
+        setRepo("");
         setBranch(null);
         setError((e as Error).message);
       }
@@ -739,7 +784,7 @@ function Docs(p: FilesProps & { home: string; root: string; open: (path: string)
   const [gen, setGen] = useState(0);
 
   useEffect(() => {
-    if (gen === 0 && scans.has(p.root)) return;
+    if (gen === 0 && cached && fresh(cached.at, DOCS_TTL)) return;
     let alive = true;
     setProgress("Looking…");
     p.sftp()
