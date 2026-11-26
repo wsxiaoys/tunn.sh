@@ -333,9 +333,7 @@ func buildEnv(extra []string, p *ptyRequest) []string {
 	var env []string
 	for _, kv := range os.Environ() {
 		k, _, _ := strings.Cut(kv, "=")
-		switch {
-		case strings.HasPrefix(k, "TUNN_"), k == "TMUX", k == "TMUX_PANE", k == "TERM",
-			strings.HasPrefix(k, "HERDR_"):
+		if nestingEnv(k) {
 			continue
 		}
 		env = append(env, kv)
