@@ -26,6 +26,12 @@ const (
 	// formLabelW is the label column in the add/edit form. The note wraps
 	// with continuation lines aligned to this column.
 	formLabelW = 14
+
+	// listNameW / listInfoW size the nodes and devices lists. The OS and
+	// TYPE columns share listInfoW so switching tabs does not shift the
+	// STATUS column.
+	listNameW = 18
+	listInfoW = 12
 )
 
 // View implements tea.Model.
@@ -307,7 +313,7 @@ func (m Model) nodesView(W int) string {
 		}
 		return []string{m.you(mem), n.Platform, "● online"}, true
 	}
-	return m.table(W, []string{"NAME", "OS", "STATUS"}, []int{18, 12},
+	return m.table(W, []string{"NAME", "OS", "STATUS"}, []int{listNameW, listInfoW},
 		len(rows), cells, func(i int) string { return m.nodeDetail(rows[i], W) })
 }
 
@@ -374,7 +380,7 @@ func (m Model) devicesView(W int) string {
 		}
 		return []string{m.you(mem), "ssh", m.sshStatus(mem)}, true
 	}
-	return m.table(W, []string{"NAME", "TYPE", "STATUS"}, []int{18, 10},
+	return m.table(W, []string{"NAME", "TYPE", "STATUS"}, []int{listNameW, listInfoW},
 		len(rows), cells, func(i int) string {
 			mem := rows[i]
 			// Metadata first, then the key (matching the nodes tab). The key is
