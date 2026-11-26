@@ -22,8 +22,8 @@ export interface Terminal {
   /** Text as a clipboard paste (bracketed when the program asked for it). */
   paste(text: string): void;
   setFontSize(px: number): void;
-  /** The page's light/dark changed: re-read the colors from CSS and tell the
-   *  program (mode 2031), so a TUI that follows the terminal can switch too. */
+  /** The page's light/dark changed: repaint with the new colors. Programs
+   *  aren't told (no mode 2031 report); ones that ask get the new colors. */
   themeChanged(): void;
   dispose(): void;
 }
@@ -53,6 +53,10 @@ interface WTermPrivate {
   input: WTermInput | null;
   _deliverInput?: (data: string) => void;
   _rowHeight?: number;
+  _cssThemeKey?: string | null;
+  _syncCssThemeColors?: (o: { quiet: boolean }) => void;
+  _scheduleRender?: () => void;
+  renderer?: { invalidateColors?: () => void } | null;
 }
 
 const enc = new TextEncoder();
@@ -82,43 +86,14 @@ function cwdOf(uri: string): string {
   }
 }
 
-/** A CSS color as an X11 rgb: spec, the form OSC 10/11 replies use. */
-function x11(el: HTMLElement, cssVar: string): string | null {
-  const probe = document.createElement("span");
-  probe.style.display = "none";
-  probe.style.color = `var(${cssVar})`;
-  el.appendChild(probe);
-  const m = getComputedStyle(probe).color.match(/rgba?\(\s*([\d.]+)[,\s]+([\d.]+)[,\s]+([\d.]+)/);
-  probe.remove();
-  if (!m) return null;
-  const h = (v: string) => Math.round(Number(v)).toString(16).padStart(2, "0").repeat(2);
-  return `rgb:${h(m[1])}/${h(m[2])}/${h(m[3])}`;
-}
-
 export async function createTerminal(el: HTMLElement, o: TerminalOptions): Promise<Terminal> {
   const core = await ghostty();
   if (o.fontSize) el.style.setProperty("--term-font-size", `${clampFont(o.fontSize)}px`);
-  // A light/dark flip is announced with a mode 2031 report. A multiplexer
-  // (herdr) passes that on to its panes and only then asks us for the new
-  // colors, so a pane that asks at once (pi) is told the old ones and picks
-  // the wrong theme. The new colors go out just ahead of the report instead,
-  // as the replies the multiplexer is about to ask for.
-  let flipping = false;
-  let flipTimer = 0;
-  function withColors(s: string): string {
-    if (!/\x1b\[\?997;[12]n/.test(s)) return s;
-    flipping = false;
-    const fg = x11(el, "--term-fg");
-    const bg = x11(el, "--term-bg");
-    if (!fg || !bg) return s;
-    return `\x1b]10;${fg}\x1b\\\x1b]11;${bg}\x1b\\` + s;
-  }
-
   const term = new WTerm(el, {
     ...(core ? { core } : {}),
     autoResize: true,
     cursorBlink: true,
-    onData: (s) => o.onData(enc.encode(flipping ? withColors(s) : s)),
+    onData: (s) => o.onData(enc.encode(s)),
     onBinary: (b) => o.onData(b),
     onResize: (cols, rows) => o.onResize({ cols, rows }),
     onTitle: o.onTitle,
@@ -279,10 +254,14 @@ export async function createTerminal(el: HTMLElement, o: TerminalOptions): Promi
     },
     setFontSize: setFont,
     themeChanged: () => {
-      flipping = true; // only this flip's report carries the colors, not a reply to a query
-      window.clearTimeout(flipTimer);
-      flipTimer = window.setTimeout(() => (flipping = false), 1000);
-      term.setThemeColors(null);
+      // Quietly: wterm's own path (setThemeColors) also sends programs a
+      // light/dark report, and under a multiplexer shared by several windows
+      // that flips every window's theme. Programs that ask still get the
+      // current colors.
+      priv._cssThemeKey = null;
+      priv._syncCssThemeColors?.call(term, { quiet: true });
+      priv.renderer?.invalidateColors?.();
+      priv._scheduleRender?.call(term);
     },
     dispose: () => {
       el.removeEventListener("keydown", onKeyDown, true);
