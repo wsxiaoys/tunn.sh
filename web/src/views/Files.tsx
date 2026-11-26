@@ -361,7 +361,7 @@ function Browse(
           }}
         />
       </div>
-      <div class={"progress thin" + (busy ? "" : " idle")}>
+      <div class={"progress thin" + (busy && !entries ? "" : " idle")}>
         <span class="indef" />
       </div>
       <div class="files-list" ref={list}>
@@ -788,7 +788,7 @@ function Changes(p: FilesProps & { home: string; root: string; open: (path: stri
           </button>
         </div>
       )}
-      <div class={"progress thin" + (busy ? "" : " idle")}>
+      <div class={"progress thin" + (busy && !list ? "" : " idle")}>
         <span class="indef" />
       </div>
       <div class="files-list">
