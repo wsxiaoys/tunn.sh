@@ -1,5 +1,5 @@
 import { type ChildProcess, execFileSync, spawn } from "node:child_process";
-import { mkdirSync, mkdtempSync, readFileSync, writeFileSync } from "node:fs";
+import { mkdirSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { createInterface } from "node:readline";
@@ -214,6 +214,15 @@ test("phone: install, key bar, input line, swipe", async ({ page }) => {
   await expect(files.locator(".row.doc")).toHaveCount(2); // not node_modules
   await expect(files.locator(".row.doc").first()).toContainText(/README\.md|guide\.md/);
   await shot("files-docs");
+  // Look again rescans: a new .md appears, a deleted one goes.
+  const extra = join(home, "proj/docs/extra.md");
+  writeFileSync(extra, "# extra\n");
+  await files.getByRole("button", { name: "Look again" }).tap();
+  await expect(files.locator(".row.doc").filter({ hasText: "extra.md" })).toBeVisible({ timeout: 20_000 });
+  rmSync(extra);
+  await files.getByRole("button", { name: "Look again" }).tap();
+  await expect(files.locator(".row.doc").filter({ hasText: "extra.md" })).toHaveCount(0, { timeout: 20_000 });
+  await expect(files.locator(".row.doc")).toHaveCount(2);
   // Changes: the branch, sections, and a file's diff, read through the node's exec.
   await files.getByRole("tab", { name: "Changes" }).tap();
   await expect(files.locator(".repo-branch .branch")).toHaveText("main", { timeout: 20_000 });
@@ -226,6 +235,10 @@ test("phone: install, key bar, input line, swipe", async ({ page }) => {
   await shot("files-diff");
   await diff.getByRole("button", { name: "Back to changes" }).tap();
   await expect(diff).toHaveCount(0);
+  // Look again re-reads git: a file made on the node shows up.
+  writeFileSync(join(home, "proj/refresh.txt"), "new\n");
+  await files.getByRole("button", { name: "Look again" }).tap();
+  await expect(files.locator(".row.change").filter({ hasText: "refresh.txt" })).toBeVisible({ timeout: 10_000 });
   await files.getByRole("tab", { name: "Browse" }).tap();
   // A folder's path goes to the input line, and the panel closes.
   await files.getByRole("button", { name: "Insert folder path in terminal" }).tap();
