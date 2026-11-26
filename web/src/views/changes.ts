@@ -17,6 +17,26 @@ export interface Change {
   from?: string;
 }
 
+/** What `git status -b` says about the checked-out branch. */
+export interface Branch {
+  name: string;
+  upstream?: string;
+  ahead: number;
+  behind: number;
+  detached: boolean;
+  /** A repository with no commit yet. */
+  unborn: boolean;
+}
+
+/** Where a change sits: in the index, in the work tree, or not tracked at all. */
+export type Group = "staged" | "changes" | "untracked";
+
+export const GROUPS: { key: Group; label: string }[] = [
+  { key: "staged", label: "Staged" },
+  { key: "changes", label: "Changes" },
+  { key: "untracked", label: "Untracked" },
+];
+
 /** A repository larger than this answers with its first slice. */
 export const MAX_CHANGES = 2000;
 
@@ -50,4 +70,49 @@ export function mark(c: Change): string {
     if (ch === "D" || ch === "R" || ch === "C" || ch === "A" || ch === "T") return ch;
   }
   return "M";
+}
+
+/**
+ * The `##` header `git status -b -z` prints first. `git status` prints paths
+ * relative to the repository root and the header alongside them, so one call
+ * answers both the branch and the list.
+ */
+export function parseBranch(z: string): Branch | null {
+  const rec = z.split("\0").find((r) => r.startsWith("## "));
+  if (!rec) return null;
+  let name = rec.slice(3);
+  let unborn = false;
+  if (name.startsWith("No commits yet on ")) {
+    name = name.slice("No commits yet on ".length);
+    unborn = true;
+  }
+  if (name === "HEAD (no branch)") return { name: "HEAD", ahead: 0, behind: 0, detached: true, unborn };
+  let upstream: string | undefined;
+  let ahead = 0;
+  let behind = 0;
+  const dots = name.indexOf("...");
+  if (dots >= 0) {
+    const rest = name.slice(dots + 3);
+    name = name.slice(0, dots);
+    const bracket = rest.indexOf(" [");
+    upstream = bracket >= 0 ? rest.slice(0, bracket) : rest;
+    const tail = rest.slice(bracket);
+    const a = /ahead (\d+)/.exec(tail);
+    const b = /behind (\d+)/.exec(tail);
+    ahead = a ? Number(a[1]) : 0;
+    behind = b ? Number(b[1]) : 0;
+  }
+  return { name, upstream, ahead, behind, detached: false, unborn };
+}
+
+/** Where a change sits, so the list can read in sections. */
+export function groupOf(c: Change): Group {
+  if (c.x === "?" && c.y === "?") return "untracked";
+  if (c.y !== " " && c.y !== "?") return "changes";
+  return "staged";
+}
+
+/** Changes as the non-empty sections to show, in a fixed order. */
+export function groupChanges(list: Change[]): { label: string; items: Change[] }[] {
+  return GROUPS.map((g) => ({ label: g.label, items: list.filter((c) => groupOf(c) === g.key) })).filter((s) => s.items.length > 0);
 }

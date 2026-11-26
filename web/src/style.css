@@ -1304,6 +1304,70 @@ button.link {
   text-align: center;
 }
 /* ── changes (git status) ────────────────────────────────────────────────── */
+.repo-head {
+  display: grid;
+  grid-template-columns: minmax(0, 1fr) auto;
+  grid-template-areas:
+    "branch go"
+    "path go";
+  align-items: center;
+  column-gap: 8px;
+  padding: 4px 8px 9px 12px;
+  border-bottom: 1px solid var(--line);
+}
+.repo-branch {
+  grid-area: branch;
+  display: flex;
+  align-items: center;
+  gap: 7px;
+  min-width: 0;
+  color: var(--text);
+  font: 600 14px var(--mono);
+}
+.repo-branch .icon-svg {
+  flex: none;
+  width: 17px;
+  height: 17px;
+  color: var(--accent);
+}
+.repo-branch .branch {
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+.repo-branch .track {
+  flex: none;
+  display: flex;
+  gap: 5px;
+  color: var(--warn);
+  font: 500 12px var(--mono);
+}
+.repo-path {
+  grid-area: path;
+  overflow: hidden;
+  color: var(--muted);
+  font: 12px var(--mono);
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+.repo-head .ib {
+  grid-area: go;
+}
+.sect {
+  display: flex;
+  align-items: center;
+  gap: 7px;
+  padding: 14px 12px 4px;
+  color: var(--muted);
+  font: 600 11px var(--mono);
+  letter-spacing: 0.08em;
+  text-transform: uppercase;
+}
+.sect .n {
+  color: var(--muted);
+  font-weight: 400;
+  opacity: 0.7;
+}
 .chg {
   --c: var(--muted);
   display: grid;

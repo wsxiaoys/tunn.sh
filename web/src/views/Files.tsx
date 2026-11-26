@@ -1,7 +1,7 @@
 import { useEffect, useLayoutEffect, useMemo, useRef, useState } from "preact/hooks";
 import { basename, dirname, type Entry, join, NO_SUCH_FILE, type Sftp, SftpError } from "../net/sftp";
 import type { ExecResult } from "../net/exec";
-import { type Change, gitCmd, MARK_WORD, mark, parseChanges, shellWord } from "./changes";
+import { type Branch, type Change, gitCmd, groupChanges, MARK_WORD, mark, parseBranch, parseChanges, shellWord } from "./changes";
 import { ago, kindOf, size, tilde } from "./fmt";
 import { Icon } from "./icons";
 import { Viewer } from "./Viewer";
@@ -548,6 +548,7 @@ function Changes(p: FilesProps & { home: string; root: string; open: (path: stri
   const [busy, setBusy] = useState(false);
   const [gen, setGen] = useState(0);
   const [repo, setRepo] = useState("");
+  const [branch, setBranch] = useState<Branch | null>(null);
   const [diff, setDiff] = useState<{ path: string; text: string } | null>(null);
   const [opening, setOpening] = useState("");
 
@@ -555,6 +556,7 @@ function Changes(p: FilesProps & { home: string; root: string; open: (path: stri
     if (!p.exec) {
       setList(null);
       setRepo("");
+      setBranch(null);
       setError("");
       return;
     }
@@ -573,14 +575,16 @@ function Changes(p: FilesProps & { home: string; root: string; open: (path: stri
           setBusy(false);
           setList(null);
           setRepo("");
+          setBranch(null);
           setError(at || "Not a git repository here.");
           return;
         }
         const root = at.split("\n")[0];
-        const st = await exec(gitCmd(root, "status --porcelain=v1 -z"));
+        const st = await exec(gitCmd(root, "status --porcelain=v1 -z -b"));
         if (!alive) return;
         setBusy(false);
         setRepo(root);
+        setBranch(parseBranch(st.out));
         if (st.code !== 0) {
           setList(null);
           setError(st.out.trim() || "git status failed.");
@@ -590,6 +594,7 @@ function Changes(p: FilesProps & { home: string; root: string; open: (path: stri
       } catch (e) {
         if (!alive) return;
         setBusy(false);
+        setBranch(null);
         setError((e as Error).message);
       }
     })();
@@ -615,15 +620,26 @@ function Changes(p: FilesProps & { home: string; root: string; open: (path: stri
 
   return (
     <>
-      <div class="files-bar">
-        <span class="files-root" title={repo || p.root}>
-          <Icon name="folder" />
-          <span>{tilde(repo || p.root, p.home)}</span>
-        </span>
-        <button type="button" class="ib" aria-label="Look again" title="Look again" onClick={() => setGen((g) => g + 1)}>
-          <Icon name="refresh" />
-        </button>
-      </div>
+      {p.exec && (
+        <div class="repo-head">
+          <span class="repo-branch" title={branch?.upstream ? `${branch.name} → ${branch.upstream}` : branch?.name}>
+            <Icon name="branch" />
+            <span class="branch">{branch ? branch.name : error ? "—" : "…"}</span>
+            {branch && (branch.ahead > 0 || branch.behind > 0) && (
+              <span class="track">
+                {branch.ahead > 0 ? `↑${branch.ahead}` : ""}
+                {branch.behind > 0 ? `↓${branch.behind}` : ""}
+              </span>
+            )}
+          </span>
+          <span class="repo-path" title={repo || p.root}>
+            {tilde(repo || p.root, p.home)}
+          </span>
+          <button type="button" class="ib" aria-label="Look again" title="Look again" onClick={() => setGen((g) => g + 1)}>
+            <Icon name="refresh" />
+          </button>
+        </div>
+      )}
       <div class={"progress thin" + (busy ? "" : " idle")}>
         <span class="indef" />
       </div>
@@ -652,28 +668,37 @@ function Changes(p: FilesProps & { home: string; root: string; open: (path: stri
               <Icon name="check" />
             </span>
             <p>Nothing changed</p>
-            <p class="muted small">The working tree at {basename(repo || p.root) || "/"} is clean.</p>
+            <p class="muted small">The working tree is clean.</p>
           </div>
         )}
-        {(list ?? []).map((c) => {
-          const m = mark(c);
-          const dir = dirname(c.path);
-          return (
-            <button type="button" key={c.path} class="row change" onClick={() => open(c)}>
-              <span class={"chg " + m}>{m}</span>
-              <span class="row-name">
-                {basename(c.path)}
-                <span class="row-dir">
-                  {dir !== "." ? dir : ""}
-                  {c.from ? `${dir !== "." ? " · " : ""}← ${c.from}` : ""}
-                </span>
-              </span>
-              <span class="row-meta">
-                <span class="when">{opening === c.path ? "…" : MARK_WORD[m]}</span>
-              </span>
-            </button>
-          );
-        })}
+        {groupChanges(list ?? []).map((s) => (
+          <section key={s.label}>
+            <div class="sect">
+              <span>{s.label}</span>
+              <span class="n">{s.items.length}</span>
+            </div>
+            {s.items.map((c) => {
+              const m = mark(c);
+              const dir = dirname(c.path);
+              const where = dir === "/" || dir === "." ? "" : dir;
+              return (
+                <button type="button" key={c.path} class="row change" onClick={() => open(c)}>
+                  <span class={"chg " + m}>{m}</span>
+                  <span class="row-name">
+                    {basename(c.path)}
+                    <span class="row-dir">
+                      {where}
+                      {c.from ? `${where ? " · " : ""}← ${c.from}` : ""}
+                    </span>
+                  </span>
+                  <span class="row-meta">
+                    <span class="when">{opening === c.path ? "…" : MARK_WORD[m]}</span>
+                  </span>
+                </button>
+              );
+            })}
+          </section>
+        ))}
       </div>
       {diff && (
         <div class="diff-layer">
