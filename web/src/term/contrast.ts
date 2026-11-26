@@ -2,9 +2,9 @@
 // minimumContrastRatio. A program that picks a fixed background but leaves the
 // text in the terminal's default color (pi's message boxes, say) can end up
 // dark on dark once the page is light, or light on light once it's dark; the
-// text color is moved just far enough to read again. Backgrounds are never
-// touched. wterm has no such option, so this sits between its core and its
-// renderer.
+// text color is moved just far enough to read again. Backgrounds are left
+// alone, except a neutral one made for the other theme (flipPanel). wterm
+// has no such option, so this sits between its core and its renderer.
 
 export type Rgb = [number, number, number];
 
@@ -116,22 +116,30 @@ interface CellSource {
  */
 export function legibleCells(core: CellSource, palette: () => Palette | null, ratio = MIN_CONTRAST): { refresh(): void } {
   let p = palette();
-  let cache = new Map<string, number | null>();
+  let cache = new Map<string, [number | null, number | null]>();
   const fix = <C extends Cell>(c: C): C => {
-    if (!p || (c.bg === DEFAULT && c.bgRgb === undefined && !(c.flags & REVERSE))) return c;
+    if (!p) return c;
+    const reverse = !!(c.flags & REVERSE);
+    const ownBg = c.bg !== DEFAULT || c.bgRgb !== undefined;
+    if (!ownBg && !reverse) return c;
     let fg = resolve(c.fg, c.fgRgb, p, p.fg);
     let bg = resolve(c.bg, c.bgRgb, p, p.bg);
-    if (c.flags & REVERSE) [fg, bg] = [bg, fg];
-    const key = `${pack(fg)},${pack(bg)}`;
+    if (reverse) [fg, bg] = [bg, fg];
+    const key = `${pack(fg)},${pack(bg)},${reverse && !ownBg ? 1 : 0}`;
     let out = cache.get(key);
     if (out === undefined) {
-      const r = readable(fg, bg, ratio);
-      out = r ? pack(r) : null;
+      // A program's own neutral background, picked for the other theme,
+      // flips to this one. Not under reverse video: that's a highlight.
+      const nbg = reverse ? null : flipPanel(bg, p.bg);
+      const nfg = readable(fg, nbg ?? bg, ratio);
+      out = [nfg ? pack(nfg) : null, nbg ? pack(nbg) : null];
       cache.set(key, out);
     }
-    if (out === null) return c;
+    const [nfg, nbg] = out;
+    if (nfg === null && nbg === null) return c;
     // Under reverse video the background slot carries the text color.
-    return c.flags & REVERSE ? { ...c, bgRgb: out } : { ...c, fgRgb: out };
+    if (reverse) return nfg === null ? c : { ...c, bgRgb: nfg };
+    return { ...c, ...(nfg !== null && { fgRgb: nfg }), ...(nbg !== null && { bgRgb: nbg }) };
   };
   const getCell = core.getCell.bind(core);
   core.getCell = (row, col) => fix(getCell(row, col));
@@ -145,6 +153,61 @@ export function legibleCells(core: CellSource, palette: () => Palette | null, ra
       cache = new Map();
     },
   };
+}
+
+// OKLab (Björn Ottosson): lightness on its own axis, so a color's lightness can
+// flip while its hue and chroma stay.
+type Lab = [number, number, number];
+const lin = (c: number) => channel(c);
+const unlin = (v: number) => {
+  const c = v <= 0.0031308 ? 12.92 * v : 1.055 * v ** (1 / 2.4) - 0.055;
+  return Math.max(0, Math.min(255, Math.round(c * 255)));
+};
+export function toLab([r, g, b]: Rgb): Lab {
+  const [R, G, B] = [lin(r), lin(g), lin(b)];
+  const l = Math.cbrt(0.4122214708 * R + 0.5363015887 * G + 0.0514459929 * B);
+  const m = Math.cbrt(0.2119034982 * R + 0.6806995451 * G + 0.1073969566 * B);
+  const s = Math.cbrt(0.0883024619 * R + 0.2817188376 * G + 0.6299787005 * B);
+  return [
+    0.2104542553 * l + 0.793617785 * m - 0.0040720468 * s,
+    1.9779984951 * l - 2.428592205 * m + 0.4505937099 * s,
+    0.0259040371 * l + 0.7827717662 * m - 0.808675766 * s,
+  ];
+}
+export function fromLab([L, a, b]: Lab): Rgb {
+  const l = (L + 0.3963377774 * a + 0.2158037573 * b) ** 3;
+  const m = (L - 0.1055613458 * a - 0.0638541728 * b) ** 3;
+  const s = (L - 0.0894841775 * a - 1.291485548 * b) ** 3;
+  return [
+    unlin(4.0767416621 * l - 3.3077115913 * m + 0.2309699292 * s),
+    unlin(-1.2684380046 * l + 2.6097574011 * m - 0.3413193965 * s),
+    unlin(-0.0041960863 * l - 0.7034186147 * m + 1.707608649 * s),
+  ];
+}
+
+/** Where a dark terminal and a light one sit, in OKLab lightness. */
+const DARK_L = 0.2;
+const LIGHT_L = 0.97;
+/** Below this chroma a color reads as a gray (a panel), not as a color. */
+const NEUTRAL = 0.06;
+
+/**
+ * A program's own background, flipped to this theme when it was clearly made
+ * for the other one: a near-gray (a panel, a message box, a bar) on the far
+ * side of the page's lightness. Its lightness is mirrored, so a box slightly
+ * lighter than a dark terminal becomes one slightly darker than a light
+ * terminal; hue and chroma stay. Colored backgrounds (a selected tab, a diff
+ * line) and ones already on this side are left as they are. Null: unchanged.
+ */
+export function flipPanel(bg: Rgb, page: Rgb): Rgb | null {
+  const [L, a, b] = toLab(bg);
+  if (Math.hypot(a, b) > NEUTRAL) return null;
+  const pageL = toLab(page)[0];
+  const light = pageL > 0.6;
+  if (light ? L >= 0.5 : L <= 0.6) return null;
+  const other = light ? DARK_L : LIGHT_L;
+  const flipped = Math.max(0, Math.min(1, pageL + other - L));
+  return fromLab([flipped, a, b]);
 }
 
 /** The palette a wterm element's CSS resolves to. */
