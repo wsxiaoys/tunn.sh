@@ -547,35 +547,52 @@ function Changes(p: FilesProps & { home: string; root: string; open: (path: stri
   const [error, setError] = useState("");
   const [busy, setBusy] = useState(false);
   const [gen, setGen] = useState(0);
+  const [repo, setRepo] = useState("");
   const [diff, setDiff] = useState<{ path: string; text: string } | null>(null);
   const [opening, setOpening] = useState("");
 
   useEffect(() => {
     if (!p.exec) {
       setList(null);
+      setRepo("");
       setError("");
       return;
     }
     let alive = true;
+    const exec = p.exec;
     setBusy(true);
     setError("");
-    p.exec(gitCmd(p.root, "status --porcelain=v1 -z -- .")).then(
-      (r) => {
+    (async () => {
+      try {
+        // Porcelain paths are relative to the repository root, so every later
+        // git call and every file we open is rooted there, not at the folder.
+        const top = await exec(gitCmd(p.root, "rev-parse --show-toplevel"));
         if (!alive) return;
-        setBusy(false);
-        if (r.code !== 0) {
+        const at = top.out.trim();
+        if (top.code !== 0 || !at) {
+          setBusy(false);
           setList(null);
-          setError(r.out.trim() || "Not a git repository here.");
+          setRepo("");
+          setError(at || "Not a git repository here.");
           return;
         }
-        setList(parseChanges(r.out));
-      },
-      (e) => {
+        const root = at.split("\n")[0];
+        const st = await exec(gitCmd(root, "status --porcelain=v1 -z"));
+        if (!alive) return;
+        setBusy(false);
+        setRepo(root);
+        if (st.code !== 0) {
+          setList(null);
+          setError(st.out.trim() || "git status failed.");
+          return;
+        }
+        setList(parseChanges(st.out));
+      } catch (e) {
         if (!alive) return;
         setBusy(false);
         setError((e as Error).message);
-      },
-    );
+      }
+    })();
     return () => {
       alive = false;
     };
@@ -583,10 +600,11 @@ function Changes(p: FilesProps & { home: string; root: string; open: (path: stri
 
   async function open(c: Change) {
     if (!p.exec) return;
-    if (c.x === "?" && c.y === "?") return p.open(join(p.root, c.path)); // an untracked file is not in a diff
+    const at = repo || p.root;
+    if (c.x === "?" && c.y === "?") return p.open(join(at, c.path)); // an untracked file is not in a diff
     setOpening(c.path);
     try {
-      const r = await p.exec(gitCmd(p.root, "diff HEAD --no-color -U3 -- " + shellWord(c.path)));
+      const r = await p.exec(gitCmd(at, "diff HEAD --no-color -U3 -- " + shellWord(c.path)));
       setDiff({ path: c.path, text: r.out || "(no changes)" });
     } catch (e) {
       setDiff({ path: c.path, text: (e as Error).message });
@@ -598,9 +616,9 @@ function Changes(p: FilesProps & { home: string; root: string; open: (path: stri
   return (
     <>
       <div class="files-bar">
-        <span class="files-root" title={p.root}>
+        <span class="files-root" title={repo || p.root}>
           <Icon name="folder" />
-          <span>{tilde(p.root, p.home)}</span>
+          <span>{tilde(repo || p.root, p.home)}</span>
         </span>
         <button type="button" class="ib" aria-label="Look again" title="Look again" onClick={() => setGen((g) => g + 1)}>
           <Icon name="refresh" />
@@ -625,7 +643,7 @@ function Changes(p: FilesProps & { home: string; root: string; open: (path: stri
               <Icon name="code" />
             </span>
             <p class="bad">{error}</p>
-            <p class="muted small">Changes lists git status in the folder you're browsing.</p>
+            <p class="muted small">Changes lists git status across the repository.</p>
           </div>
         )}
         {p.exec && list && !list.length && (
@@ -634,7 +652,7 @@ function Changes(p: FilesProps & { home: string; root: string; open: (path: stri
               <Icon name="check" />
             </span>
             <p>Nothing changed</p>
-            <p class="muted small">The working tree at {basename(p.root) || "/"} is clean.</p>
+            <p class="muted small">The working tree at {basename(repo || p.root) || "/"} is clean.</p>
           </div>
         )}
         {(list ?? []).map((c) => {
