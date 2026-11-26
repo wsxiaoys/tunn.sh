@@ -11,21 +11,77 @@ import (
 	"strings"
 )
 
-// A muxer answers "which folder is this terminal showing?" for the panes it
-// manages, so the terminal's own process (a muxer client) need not speak for
-// them. Add one by writing its name and cwd, then listing it in muxers.
-type muxer interface {
-	// name is the program as the node runs it: the base of the --shell
-	// command, or the executable the node started ("tmux", "herdr").
-	name() string
-	// cwd is the focused pane's folder, or "" when it cannot be read. The
-	// terminal's own process then answers (termCwd).
-	cwd(ctx context.Context, t term) string
+// A muxer is a terminal multiplexer the node may run. One entry collects
+// everything tunn.sh knows about it:
+//
+//   - name: the program as the node runs it — the base of the --shell
+//     command, or the executable the node started ("tmux", "herdr").
+//   - env: environment variables the muxer sets, which a child terminal must
+//     not inherit. Otherwise a muxer run as the terminal's --shell would
+//     attach to the daemon's own session instead of starting its own. A
+//     trailing "*" matches any variable with that prefix.
+//   - cwd: ask it for the focused pane's folder, or nil when it cannot answer
+//     (the terminal's own process then answers; see termCwd).
+//
+// Add a muxer by adding one entry and, if it can be queried, a cwd function.
+type muxer struct {
+	name string
+	env  []string
+	cwd  func(context.Context, term) string
 }
 
-// muxers is the registry. The first whose name matches the terminal answers;
-// a muxer whose query fails leaves the next, then the process, to try.
-var muxers = []muxer{tmuxMuxer{}, herdrMuxer{}, zellijMuxer{}}
+var muxers = []muxer{
+	{
+		name: "tmux",
+		env:  []string{"TMUX", "TMUX_PANE"},
+		cwd:  tmuxCwd,
+	},
+	{
+		name: "screen",
+		env:  []string{"STY", "WINDOW", "WINDOWNAME"},
+	},
+	{
+		name: "herdr",
+		env:  []string{"HERDR_*"},
+		cwd:  herdrCwd,
+	},
+	{
+		name: "zellij",
+		env:  []string{"ZELLIJ*"},
+		cwd:  zellijCwd,
+	},
+}
+
+// sets reports whether k is one of the muxer's environment markers.
+func (m muxer) sets(k string) bool {
+	for _, v := range m.env {
+		if prefix, ok := strings.CutSuffix(v, "*"); ok {
+			if strings.HasPrefix(k, prefix) {
+				return true
+			}
+		} else if k == v {
+			return true
+		}
+	}
+	return false
+}
+
+// nestingEnv reports whether k belongs to tunn.sh itself or to a terminal
+// multiplexer the daemon may have been started inside. A child must not
+// inherit these, or a muxer run as the terminal's --shell would attach to
+// the daemon's session instead of starting its own. TERM is dropped so the
+// caller's pty-req terminal type wins (buildEnv appends it last).
+func nestingEnv(k string) bool {
+	if strings.HasPrefix(k, "TUNN_") || k == "TERM" {
+		return true
+	}
+	for _, m := range muxers {
+		if m.sets(k) {
+			return true
+		}
+	}
+	return false
+}
 
 // runContext runs a muxer's query; a test replaces it.
 var runContext = func(ctx context.Context, name string, args ...string) ([]byte, error) {
@@ -38,11 +94,14 @@ func muxerCwd(ctx context.Context, t term) string {
 	head := ""
 	haveHead := false
 	for _, m := range muxers {
-		if shell != m.name() {
+		if m.cwd == nil {
+			continue
+		}
+		if shell != m.name {
 			if !haveHead {
 				head, haveHead = headName(ctx, t.pid), true
 			}
-			if head != m.name() {
+			if head != m.name {
 				continue
 			}
 		}
@@ -113,14 +172,10 @@ func dir(path string) string {
 	return ""
 }
 
-// tmuxMuxer asks tmux. Each client has its own active pane, so the query
+// tmuxCwd asks tmux. Each client has its own active pane, so the query
 // names the client on this terminal's tty; without one, tmux's current
 // client answers.
-type tmuxMuxer struct{}
-
-func (tmuxMuxer) name() string { return "tmux" }
-
-func (tmuxMuxer) cwd(ctx context.Context, t term) string {
+func tmuxCwd(ctx context.Context, t term) string {
 	args := []string{"display-message", "-p"}
 	if tty := ttyOf(ctx, t.pid); tty != "" {
 		args = append(args, "-c", tty)
@@ -132,13 +187,9 @@ func (tmuxMuxer) cwd(ctx context.Context, t term) string {
 	return dir(strings.TrimSpace(string(out)))
 }
 
-// herdrMuxer asks herdr, whose `pane current` reports the focused pane's
+// herdrCwd asks herdr, whose `pane current` reports the focused pane's
 // live folder.
-type herdrMuxer struct{}
-
-func (herdrMuxer) name() string { return "herdr" }
-
-func (herdrMuxer) cwd(ctx context.Context, _ term) string {
+func herdrCwd(ctx context.Context, _ term) string {
 	out, err := runContext(ctx, "herdr", "pane", "current")
 	if err != nil {
 		return ""
@@ -166,13 +217,9 @@ func herdrPaneCwd(out []byte) string {
 	return dir(got.Result.Pane.Cwd)
 }
 
-// zellijMuxer asks zellij. The pane fields differ by version, so both
+// zellijCwd asks zellij. The pane fields differ by version, so both
 // spellings are read; anything else leaves the process to answer.
-type zellijMuxer struct{}
-
-func (zellijMuxer) name() string { return "zellij" }
-
-func (zellijMuxer) cwd(ctx context.Context, _ term) string {
+func zellijCwd(ctx context.Context, _ term) string {
 	out, err := runContext(ctx, "zellij", "action", "list-panes", "--json")
 	if err != nil {
 		return ""
