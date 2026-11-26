@@ -8,6 +8,21 @@ export const shellWord = (p: string) => (/^[\w@%+=:,./-]+$/.test(p) ? p : `'${p.
 export const gitCmd = (root: string, args: string) =>
   `GIT_TERMINAL_PROMPT=0 GIT_PAGER=cat git --no-pager --no-optional-locks --literal-pathspecs -c core.fsmonitor= -C ${shellWord(root)} ${args}`;
 
+/**
+ * One exec that reads the repo root and the status together: `rev-parse`
+ * prints the root, a NUL, then `git status`. A NUL cannot appear in a path,
+ * so it is the one safe separator (stderr is not NUL-delimited).
+ */
+export const statusCmd = (from: string) =>
+  `r=$(${gitCmd(from, "rev-parse --show-toplevel")}) && printf '%s\\0' "$r" && ${gitCmd(from, "status --porcelain=v1 -z -b")}`;
+
+/** The combined exec's answer: the repo root, then the porcelain status. */
+export function parseStatus(out: string): { repo: string; status: string } | null {
+  const nul = out.indexOf("\0");
+  if (nul < 0) return null;
+  return { repo: out.slice(0, nul), status: out.slice(nul + 1) };
+}
+
 export interface Change {
   /** git's index (X) and work-tree (Y) status letters. */
   x: string;

@@ -2,7 +2,7 @@ import { useEffect, useLayoutEffect, useMemo, useRef, useState } from "preact/ho
 import { basename, dirname, type Entry, join, NO_SUCH_FILE, type Sftp, SftpError } from "../net/sftp";
 import type { ExecResult } from "../net/exec";
 import { dbg } from "../debug";
-import { type Branch, type Change, gitCmd, groupChanges, MARK_WORD, mark, parseBranch, parseChanges, shellWord } from "./changes";
+import { type Branch, type Change, gitCmd, groupChanges, MARK_WORD, mark, parseBranch, parseChanges, parseStatus, shellWord, statusCmd } from "./changes";
 import { ago, kindOf, size, tilde } from "./fmt";
 import { Icon } from "./icons";
 import { Viewer } from "./Viewer";
@@ -492,15 +492,16 @@ const statuses = new Map<string, { at: number; data?: Status }>();
 
 /** Repo-wide git status from a folder: the root, the branch, and the changes. */
 async function readStatus(exec: (cmd: string) => Promise<ExecResult>, from: string): Promise<Status> {
-  // Porcelain paths are relative to the repository root, so every later git
-  // call and every file we open is rooted there, not at the folder.
-  const top = await exec(gitCmd(from, "rev-parse --show-toplevel"));
-  const at = top.out.trim();
-  if (top.code !== 0 || !at) throw new Error(at || "Not a git repository here.");
-  const repo = at.split("\n")[0];
-  const st = await exec(gitCmd(repo, "status --porcelain=v1 -z -b"));
-  if (st.code !== 0) throw new Error(st.out.trim() || "git status failed.");
-  return { repo, branch: parseBranch(st.out), changes: parseChanges(st.out) };
+  // One exec, not two: `rev-parse` prints the repo root, NUL, then the
+  // porcelain status. Porcelain paths are relative to the repository root,
+  // so every later git call and every file we open is rooted there, not at
+  // the folder.
+  const r = await exec(statusCmd(from));
+  const parsed = parseStatus(r.out);
+  if (!parsed) throw new Error(r.out.trim() || "Not a git repository here.");
+  if (r.code !== 0) throw new Error(parsed.status.trim() || "git status failed.");
+  if (!parsed.repo) throw new Error("Not a git repository here.");
+  return { repo: parsed.repo, branch: parseBranch(parsed.status), changes: parseChanges(parsed.status) };
 }
 
 /** One Markdown file under root, from its path relative to root. */

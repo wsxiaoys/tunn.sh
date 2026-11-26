@@ -207,6 +207,83 @@ func TestWebExec(t *testing.T) {
 	}
 }
 
+func TestWebExecMux(t *testing.T) {
+	t.Setenv("SHELL", "/bin/sh")
+	t.Setenv("HOME", t.TempDir())
+	srv := newInnerServer(hostKey(t), "")
+	_, dev, _ := ed25519.GenerateKey(rand.Reader)
+	srv.setKeys([]string{webnoise.AuthorizedKey(dev.Public().(ed25519.PublicKey))})
+
+	c, conn, err := dialWeb(t, srv, dev)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer conn.Close()
+	c.WriteFrame(webproto.FrameExecMux, nil)
+
+	// Two commands share the one stream, told apart by id.
+	c.WriteFrame(webproto.FrameExecRun, webproto.EncodeExecRun(1, "printf one; sleep 0.1; printf done"))
+	c.WriteFrame(webproto.FrameExecRun, webproto.EncodeExecRun(2, "printf two; exit 3"))
+
+	out := map[uint32]string{}
+	code := map[uint32]int{}
+	exited := map[uint32]bool{}
+	_ = conn.SetReadDeadline(time.Now().Add(15 * time.Second))
+	for len(exited) < 2 {
+		typ, p, err := c.ReadFrame()
+		if err != nil {
+			t.Fatalf("read: %v (out=%v)", err, out)
+		}
+		switch typ {
+		case webproto.FrameExecData:
+			id, b, err := webproto.DecodeExecData(p)
+			if err != nil {
+				t.Fatal(err)
+			}
+			out[id] += string(b)
+		case webproto.FrameExecExit:
+			id, c, err := webproto.DecodeExecExit(p)
+			if err != nil {
+				t.Fatal(err)
+			}
+			code[id], exited[id] = c, true
+		}
+	}
+	if out[1] != "onedone" || code[1] != 0 || !exited[1] {
+		t.Errorf("id 1: out=%q code=%d exited=%v", out[1], code[1], exited[1])
+	}
+	if out[2] != "two" || code[2] != 3 || !exited[2] {
+		t.Errorf("id 2: out=%q code=%d exited=%v", out[2], code[2], exited[2])
+	}
+
+	// Cancel kills a running command's process group, so its exit comes now.
+	c.WriteFrame(webproto.FrameExecRun, webproto.EncodeExecRun(7, "printf started; sleep 30"))
+	_ = conn.SetReadDeadline(time.Now().Add(15 * time.Second))
+	for {
+		typ, p, err := c.ReadFrame()
+		if err != nil {
+			t.Fatalf("start read: %v", err)
+		}
+		if typ == webproto.FrameExecData {
+			if id, _, _ := webproto.DecodeExecData(p); id == 7 {
+				break
+			}
+		}
+	}
+	c.WriteFrame(webproto.FrameExecCancel, webproto.EncodeExecID(7))
+	for {
+		typ, p, err := c.ReadFrame()
+		if err != nil {
+			t.Fatalf("cancel read: %v", err)
+		}
+		if typ == webproto.FrameExecExit {
+			if id, _, _ := webproto.DecodeExecExit(p); id == 7 {
+				break
+			}
+		}
+	}
+}
+
 func TestWebStats(t *testing.T) {
 	t.Setenv("SHELL", "/bin/sh")
 	t.Setenv("HOME", t.TempDir())

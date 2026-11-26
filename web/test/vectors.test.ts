@@ -14,7 +14,7 @@ import {
   x25519FromEd25519,
 } from "../src/crypto/noise";
 import { authorizedKey, fingerprint, parseAuthorizedKey } from "../src/crypto/ssh";
-import { encodeExit, encodeSize, signInMessage } from "../src/proto/webproto";
+import { decodeExecData, decodeExecExit, encodeExit, encodeExecRun, encodeSize, signInMessage } from "../src/proto/webproto";
 
 const v = JSON.parse(readFileSync(new URL("../../testdata/webproto/vectors.json", import.meta.url), "utf8"));
 
@@ -82,5 +82,13 @@ describe("frames", () => {
     expect(hex(encodeSize({ cols: 80, rows: 24 }))).toBe(v.frames.size_80x24);
     expect(hex(encodeExit(0))).toBe(v.frames.exit_0);
     expect(hex(encodeExit(-1))).toBe(v.frames["exit_-1"]);
+    expect(hex(encodeExecRun(7, "git status"))).toBe(v.frames.exec_run);
+  });
+
+  it("decodes the exec frames Go writes", () => {
+    const [id, data] = decodeExecData(fromHex(v.frames.exec_data));
+    expect(id).toBe(7);
+    expect(new TextDecoder().decode(data)).toBe("hi");
+    expect(decodeExecExit(fromHex(v.frames.exec_exit))).toEqual([7, 3]);
   });
 });

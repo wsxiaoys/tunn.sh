@@ -59,6 +59,9 @@ type Vectors struct {
 		Size     string `json:"size_80x24"`
 		ExitZero string `json:"exit_0"`
 		ExitNeg  string `json:"exit_-1"`
+		ExecRun  string `json:"exec_run"`
+		ExecData string `json:"exec_data"`
+		ExecExit string `json:"exec_exit"`
 	} `json:"frames"`
 }
 
@@ -186,6 +189,9 @@ func run(t *testing.T) Vectors {
 	v.Frames.Size = hex.EncodeToString(webproto.EncodeSize(webproto.Size{Cols: 80, Rows: 24}))
 	v.Frames.ExitZero = hex.EncodeToString(webproto.EncodeExit(0))
 	v.Frames.ExitNeg = hex.EncodeToString(webproto.EncodeExit(-1))
+	v.Frames.ExecRun = hex.EncodeToString(webproto.EncodeExecRun(7, "git status"))
+	v.Frames.ExecData = hex.EncodeToString(webproto.EncodeExecData(7, []byte("hi")))
+	v.Frames.ExecExit = hex.EncodeToString(webproto.EncodeExecExit(7, 3))
 	return v
 }
 
