@@ -59,8 +59,8 @@ ssh -N -L <port>:127.0.0.1:<port> -J tunn.sh node+<name>
 
 ## House rules
 
-- Work under `~/work` on the node — the agreed directory — not the node's
-  `$HOME` root.
+- Work under an agreed directory on the node (e.g. `~/work`), not the
+  node's `$HOME` root.
 - The node is **another environment**: use its shell, `PATH` and toolchain as
   they are.
 - **Do not stream large output back.** Redirect to a file on the node and
