@@ -7,6 +7,8 @@ package node
 
 import (
 	"context"
+	"crypto/sha256"
+	"encoding/hex"
 	"errors"
 	"fmt"
 	"io"
@@ -14,6 +16,8 @@ import (
 	"os/exec"
 	"runtime"
 	"strings"
+	"sync"
+	"syscall"
 	"time"
 
 	"github.com/hashicorp/yamux"
@@ -220,6 +224,13 @@ func handshake(sess *yamux.Session, cfg Config, srv *innerServer, connected *boo
 	}
 	fmt.Fprintf(cfg.Log, "✔ %s %s as %s  %s  %s\n", verb, w.Room, w.Name, reach, detail)
 
+	if upgradeAvailable(w.Build) {
+		fmt.Fprintf(cfg.Log, "tunn.sh: the server serves a newer client (%s…); upgrading\n", sumPrefix(w.Build))
+		if err := reinstall(cfg); err != nil {
+			fmt.Fprintf(cfg.Log, "tunn.sh: upgrade: %v\n", err)
+		}
+	}
+
 	fatal := make(chan error, 1)
 	go func() {
 		for {
@@ -251,3 +262,78 @@ func handshake(sess *yamux.Session, cfg Config, srv *innerServer, connected *boo
 		go srv.serveStream(st)
 	}
 }
+
+// daemonEnv is set by the autostart unit (InstallDaemon). Only a process the
+// service manager started replaces itself; a foreground `tunn connect` — a
+// debug or ephemeral run — is left alone.
+const daemonEnv = "TUNN_DAEMON"
+
+// selfBuild is the sha256 of the running tunn binary. The server puts the
+// sha256 of the client it serves in the welcome; when they differ this node
+// re-runs the bootstrapper. A variable so a test can substitute it.
+var selfBuild = sync.OnceValue(func() string {
+	exe, err := os.Executable()
+	if err != nil {
+		return ""
+	}
+	f, err := os.Open(exe)
+	if err != nil {
+		return ""
+	}
+	defer f.Close()
+	h := sha256.New()
+	if _, err := io.Copy(h, f); err != nil {
+		return ""
+	}
+	return hex.EncodeToString(h.Sum(nil))
+})
+
+// upgradeAvailable reports whether this process should replace itself with the
+// client the server serves: only a service-installed daemon, and only when the
+// server names a build that differs from ours.
+func upgradeAvailable(build string) bool {
+	return os.Getenv(daemonEnv) == "1" && build != "" && build != selfBuild()
+}
+
+// reinstall re-runs the server's bootstrapper (`ssh <server> connect --daemon
+// | sh`), which fetches the client the server now serves, repoints the symlink
+// and rewrites the unit. It runs in its own session: the service restart it
+// triggers would otherwise kill the very process running it.
+func reinstall(cfg Config) error {
+	cmd := exec.Command("/bin/sh", "-c", reinstallCommand(cfg))
+	cmd.Env = os.Environ()
+	cmd.Stdout = cfg.Log
+	cmd.Stderr = cfg.Log
+	cmd.SysProcAttr = &syscall.SysProcAttr{Setsid: true}
+	if err := cmd.Start(); err != nil {
+		return err
+	}
+	go func() { _ = cmd.Wait() }()
+	return nil
+}
+
+// reinstallCommand is the bootstrapper re-run: `ssh <server> connect --daemon
+// | sh`, every word shell-quoted so a path with spaces survives.
+func reinstallCommand(cfg Config) string {
+	words := append(append([]string(nil), cfg.SSH...), cfg.Server, "connect", "--daemon")
+	var line strings.Builder
+	for i, w := range words {
+		if i > 0 {
+			line.WriteByte(' ')
+		}
+		line.WriteString(shQuote(w))
+	}
+	line.WriteString(" | sh")
+	return line.String()
+}
+
+// sumPrefix shortens a sha256 for a log line.
+func sumPrefix(sum string) string {
+	if len(sum) > 12 {
+		return sum[:12]
+	}
+	return sum
+}
+
+// shQuote single-quotes s for /bin/sh.
+func shQuote(s string) string { return "'" + strings.ReplaceAll(s, "'", `'\''`) + "'" }

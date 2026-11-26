@@ -128,6 +128,19 @@ func TestAllowed(t *testing.T) {
 	}
 }
 
+func TestWelcomeCarriesClientBuild(t *testing.T) {
+	f := newFixture(t)
+	f.m.ClientSum = func(platform string) (string, bool) {
+		if platform == "linux/amd64" {
+			return "deadbeef", true
+		}
+		return "", false
+	}
+	if got := connectNode(t, f.m, f.mac).w.Build; got != "deadbeef" {
+		t.Fatalf("welcome build = %q, want deadbeef", got)
+	}
+}
+
 func TestWelcomeAndCallerKeys(t *testing.T) {
 	f := newFixture(t)
 	gpu := connectNode(t, f.m, f.gpu)
