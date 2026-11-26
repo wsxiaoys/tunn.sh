@@ -47,7 +47,7 @@ test("pair, pick a node, use its shell", async ({ page }) => {
   // Exit → overlay → Enter starts a new session.
   await page.keyboard.type("exit 3\n");
   await expect(page.locator(".overlay")).toContainText("Session ended");
-  await expect(page.locator(".overlay")).toContainText("exit code 3");
+  await expect(page.locator(".overlay")).toContainText("exited with code 3");
   await expect(page.locator(".overlay")).toContainText("connect --shell tmux"); // plain shell: nudge to a muxer
   if (process.env.SHOTS) await page.screenshot({ path: `${process.env.SHOTS}/exited.png` });
   await page.keyboard.press("Enter");
