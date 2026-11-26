@@ -24,6 +24,10 @@ func InstallDaemon(cfg Config, bin string) (string, error) {
 		"TUNN_SSH":   strings.Join(cfg.SSH, " "),
 		"TUNN_CACHE": cfg.CacheDir,
 		"PATH":       os.Getenv("PATH"),
+		// Marks a service-installed daemon: only it replaces itself when the
+		// server publishes a newer client. A foreground `tunn connect` (debug
+		// or ephemeral) has no marker and is left alone.
+		"TUNN_DAEMON": "1",
 	}
 	args := []string{bin, "connect", "--server", cfg.Server}
 	if cfg.Shell != "" {

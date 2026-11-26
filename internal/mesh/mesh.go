@@ -116,6 +116,12 @@ func (n *Node) kick(reason string) {
 type Mesh struct {
 	Store *store.Store
 
+	// ClientSum, when set, names the sha256 of the tunn client the server
+	// serves for a platform. It is put in a node's welcome so the node can
+	// replace itself when the server publishes a newer build. Nil (e.g. in
+	// tests and non-server uses) simply omits Build from the welcome.
+	ClientSum func(platform string) (string, bool)
+
 	mu      sync.Mutex
 	nodes   map[string]map[string]*Node     // room → member key → node
 	devices map[string]map[*deviceConn]bool // device key → open relay sockets
@@ -282,9 +288,14 @@ func (m *Mesh) Serve(conn io.ReadWriteCloser, key string) error {
 		Kinds: cleanStreams(hello.Streams),
 		Since: time.Now(), sess: sess, ctrl: ctrl,
 	}
+	build := ""
+	if m.ClientSum != nil {
+		build, _ = m.ClientSum(n.Platform)
+	}
 	if err := ctrl.Send(proto.Msg{
 		Type: proto.TypeWelcome, Version: proto.Version,
 		Room: room.ID, Name: mem.Name, Reachable: mem.Reachable,
+		Build:          build,
 		AuthorizedKeys: CallerKeys(room, mem),
 	}); err != nil {
 		return err
