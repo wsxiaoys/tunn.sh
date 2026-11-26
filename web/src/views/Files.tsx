@@ -59,6 +59,7 @@ export function Files(p: FilesProps) {
   const [home, setHome] = useState(() => localStorage.getItem(homeKey(p.node)) || "");
   const [cwd, setCwd] = useState(p.initialCwd || "");
   const [viewing, setViewing] = useState<string | null>(null);
+  const [diff, setDiff] = useState<{ path: string; text: string } | null>(null);
   const [error, setError] = useState("");
   const [closing, setClosing] = useState(false);
 
@@ -95,18 +96,19 @@ export function Files(p: FilesProps) {
     window.setTimeout(p.onClose, matchMedia("(prefers-reduced-motion: reduce)").matches ? 0 : 180);
   };
 
-  // Esc: the viewer first, then the panel.
+  // Esc: the diff, then the viewer, then the panel.
   useLayoutEffect(() => {
     const onKey = (e: KeyboardEvent) => {
       if (e.key !== "Escape") return;
       e.preventDefault();
       e.stopPropagation();
-      if (viewing) setViewing(null);
+      if (diff) setDiff(null);
+      else if (viewing) setViewing(null);
       else close();
     };
     window.addEventListener("keydown", onKey, true);
     return () => window.removeEventListener("keydown", onKey, true);
-  }, [viewing, closing]);
+  }, [diff, viewing, closing]);
 
   // Phones: drag the sheet's header down to dismiss it.
   const sheet = useRef<HTMLElement>(null);
@@ -187,7 +189,7 @@ export function Files(p: FilesProps) {
         ) : tab === "browse" ? (
           <Browse {...p} home={home} cwd={cwd} setCwd={setCwd} open={setViewing} insert={insert} />
         ) : tab === "changes" ? (
-          <Changes {...p} home={home} root={cwd} open={setViewing} />
+          <Changes {...p} home={home} root={cwd} open={setViewing} onDiff={setDiff} />
         ) : (
           <Docs {...p} home={home} root={cwd} open={setViewing} />
         )}
@@ -202,6 +204,9 @@ export function Files(p: FilesProps) {
           onInsert={insert}
           onNote={p.onNote}
         />
+      )}
+      {diff && (
+        <DiffView path={diff.path} text={diff.text} home={home} onClose={() => setDiff(null)} onNote={p.onNote} />
       )}
     </div>
   );
@@ -726,7 +731,9 @@ async function warmFolder(sftp: () => Promise<Sftp>, exec: (cmd: string) => Prom
 
 // ── Changes: git status under the current folder ───────────────────────────
 
-function Changes(p: FilesProps & { home: string; root: string; open: (path: string) => void }) {
+function Changes(
+  p: FilesProps & { home: string; root: string; open: (path: string) => void; onDiff: (d: { path: string; text: string }) => void },
+) {
   const cached = statuses.get(p.root);
   const [list, setList] = useState<Change[] | null>(cached?.data?.changes ?? null);
   const [error, setError] = useState("");
@@ -734,7 +741,6 @@ function Changes(p: FilesProps & { home: string; root: string; open: (path: stri
   const [gen, setGen] = useState(0);
   const [repo, setRepo] = useState(cached?.data?.repo ?? "");
   const [branch, setBranch] = useState<Branch | null>(cached?.data?.branch ?? null);
-  const [diff, setDiff] = useState<{ path: string; text: string } | null>(null);
   const [opening, setOpening] = useState("");
   const loading = useDelayed(busy && !list);
 
@@ -782,9 +788,9 @@ function Changes(p: FilesProps & { home: string; root: string; open: (path: stri
     setOpening(c.path);
     try {
       const r = await p.exec(gitCmd(at, "diff HEAD --no-color -U3 -- " + shellWord(c.path)));
-      setDiff({ path: c.path, text: r.out || "(no changes)" });
+      p.onDiff({ path: c.path, text: r.out || "(no changes)" });
     } catch (e) {
-      setDiff({ path: c.path, text: (e as Error).message });
+      p.onDiff({ path: c.path, text: (e as Error).message });
     } finally {
       setOpening("");
     }
@@ -872,33 +878,59 @@ function Changes(p: FilesProps & { home: string; root: string; open: (path: stri
           </section>
         ))}
       </div>
-      {diff && (
-        <div class="diff-layer">
-          <div class="files-bar">
-            <span class="files-root" title={diff.path}>
-              <Icon name="file" />
-              <span>{diff.path}</span>
-            </span>
-            <button type="button" class="ib" aria-label="Close diff" onClick={() => setDiff(null)}>
-              <Icon name="close" />
-            </button>
-          </div>
-          <pre class="diff-body">
-            {diff.text.split("\n").map((l, i) => (
-              <div
-                key={i}
-                class={
-                  "dline" +
-                  (l.startsWith("+") && !l.startsWith("+++") ? " add" : l.startsWith("-") && !l.startsWith("---") ? " del" : l.startsWith("@@") ? " hunk" : "")
-                }
-              >
-                {l === "" ? " " : l}
-              </div>
-            ))}
-          </pre>
-        </div>
-      )}
     </>
+  );
+}
+
+/** One change's diff, in the same centered dialog the document viewer uses. */
+function DiffView(p: {
+  path: string;
+  text: string;
+  home: string;
+  onClose: () => void;
+  onNote: (s: string) => void;
+}) {
+  const [copied, setCopied] = useState(false);
+  async function copy() {
+    try {
+      await navigator.clipboard.writeText(p.text);
+      setCopied(true);
+      p.onNote("Diff copied");
+      window.setTimeout(() => setCopied(false), 1500);
+    } catch {
+      p.onNote("Could not copy");
+    }
+  }
+  return (
+    <div class="viewer diff-view" role="dialog" aria-label={`${basename(p.path)} diff`}>
+      <header class="viewer-head">
+        <button type="button" class="ib" aria-label="Back to changes" onClick={p.onClose}>
+          <Icon name="chevron-left" />
+        </button>
+        <div class="viewer-title">
+          <span class="name">{basename(p.path)}</span>
+          <span class="sub">{tilde(dirname(p.path), p.home)}</span>
+        </div>
+        <button type="button" class="ib" aria-label="Copy diff" title="Copy diff" onClick={() => void copy()}>
+          <Icon name={copied ? "check" : "copy"} />
+        </button>
+      </header>
+      <div class="viewer-body">
+        <div class="diff-body">
+          {p.text.split("\n").map((l, i) => (
+            <div
+              key={i}
+              class={
+                "dline" +
+                (l.startsWith("+") && !l.startsWith("+++") ? " add" : l.startsWith("-") && !l.startsWith("---") ? " del" : l.startsWith("@@") ? " hunk" : "")
+              }
+            >
+              {l === "" ? " " : l}
+            </div>
+          ))}
+        </div>
+      </div>
+    </div>
   );
 }
 
