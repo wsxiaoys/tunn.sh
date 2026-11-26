@@ -221,10 +221,11 @@ test("phone: install, key bar, input line, swipe", async ({ page }) => {
   await expect(files.locator(".row.change")).toHaveCount(2);
   await shot("files-changes");
   await files.locator(".row.change").filter({ hasText: "todo.txt" }).tap();
-  await expect(files.locator(".diff-layer")).toContainText("+two");
+  const diff = page.locator(".diff-view");
+  await expect(diff).toContainText("+two");
   await shot("files-diff");
-  await files.getByRole("button", { name: "Close diff" }).tap();
-  await expect(files.locator(".diff-layer")).toHaveCount(0);
+  await diff.getByRole("button", { name: "Back to changes" }).tap();
+  await expect(diff).toHaveCount(0);
   await files.getByRole("tab", { name: "Browse" }).tap();
   // A folder's path goes to the input line, and the panel closes.
   await files.getByRole("button", { name: "Insert folder path in terminal" }).tap();
