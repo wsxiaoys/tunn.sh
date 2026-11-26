@@ -2,7 +2,7 @@ import { useCallback, useEffect, useLayoutEffect, useRef, useState } from "preac
 import { checkPin, type Device, repin } from "../crypto/device";
 import { dbg } from "../debug";
 import { TOUCH, useMedia, useVisualViewport } from "../media";
-import { TermSession } from "../net/relay";
+import { TermSession, type SysStats } from "../net/relay";
 import { Sftp } from "../net/sftp";
 import { runExec, type ExecResult } from "../net/exec";
 import { saveUpload, sweepUploads } from "../net/uploads";
@@ -12,6 +12,7 @@ import { muxer } from "../shell";
 import { type Key, type Latches, latchedMods, NO_LATCHES, nextLatch, releaseOnce } from "../term/keys";
 import { clampFont, createTerminal, type Terminal as Widget } from "../term/terminal";
 import { Files, debugCaches, lastCwd, prefetchRepo } from "./Files";
+import { gitCmd } from "./changes";
 import { Icon } from "./icons";
 import { KeyBar } from "./KeyBar";
 
@@ -75,6 +76,10 @@ export function Terminal(p: { name: string; room: Msg; device: Device; relay: st
   const [startCwd, setStartCwd] = useState("");
   const [menu, setMenu] = useState(false);
   const [fontPx, setFontPx] = useState(0);
+  const [dir, setDir] = useState(""); // the shell's folder, for the status bar
+  const [branch, setBranch] = useState(""); // git branch under it
+  const [stats, setStats] = useState<SysStats | null>(null); // cpu/mem/disk sample
+  const branchCache = useRef(new Map<string, string>());
 
   // One file session per page, opened on first use (attach, the files panel).
   const files = useRef<Promise<Sftp> | null>(null);
@@ -122,6 +127,26 @@ export function Terminal(p: { name: string; room: Msg; device: Device; relay: st
     [execCmd],
   );
 
+  // Update the status bar's folder and look up its git branch, once per folder.
+  const setWhere = useCallback(
+    (path: string) => {
+      liveCwd.current = path;
+      setDir(path);
+      if (!path) return setBranch("");
+      const cached = branchCache.current.get(path);
+      if (cached !== undefined) return setBranch(cached);
+      void execCmd(gitCmd(path, "rev-parse --abbrev-ref HEAD")).then(
+        (r) => {
+          const b = r.code === 0 ? (r.out.trim().split("\n")[0] ?? "") : "";
+          branchCache.current.set(path, b);
+          if (liveCwd.current === path) setBranch(b);
+        },
+        () => {},
+      );
+    },
+    [execCmd],
+  );
+
   const node = (): Node | undefined => roomRef.current.nodes?.find((n) => n.name === p.name);
   const n = node();
   const mux = n ? muxer(n) : null;
@@ -158,7 +183,10 @@ export function Terminal(p: { name: string; room: Msg; device: Device; relay: st
         else void sess.current?.cwd().then(
           (c) => {
             dbg("cwd", "frame13", c);
-            if (c) scheduleWarm((liveCwd.current = c));
+            if (c) {
+              setWhere(c);
+              scheduleWarm(c);
+            }
           },
           () => {},
         );
@@ -208,7 +236,7 @@ export function Terminal(p: { name: string; room: Msg; device: Device; relay: st
       },
       onCwd: (path) => {
         dbg("cwd", "osc7", path);
-        liveCwd.current = path;
+        setWhere(path);
         scheduleWarm(path);
       },
       mods: () => latchedMods(latchRef.current),
@@ -251,11 +279,35 @@ export function Terminal(p: { name: string; room: Msg; device: Device; relay: st
       if (document.visibilityState !== "visible") return;
       void sess.current?.cwd().then((c) => {
         dbg("cwd", "poll", c);
-        if (c && c !== liveCwd.current) scheduleWarm((liveCwd.current = c));
+        if (c && c !== liveCwd.current) {
+          setWhere(c);
+          scheduleWarm(c);
+        }
       }, () => {});
     }, 20000);
     return () => window.clearInterval(id);
-  }, [status, scheduleWarm]);
+  }, [status, scheduleWarm, setWhere]);
+
+  // The status bar's CPU/memory/disk sample, while a session is live.
+  useEffect(() => {
+    if (status !== "open") {
+      setStats(null);
+      return;
+    }
+    let alive = true;
+    const tick = () => {
+      if (document.visibilityState !== "visible") return;
+      void sess.current?.stats().then((s) => {
+        if (alive && s) setStats(s);
+      }, () => {});
+    };
+    tick();
+    const id = window.setInterval(tick, 5000);
+    return () => {
+      alive = false;
+      window.clearInterval(id);
+    };
+  }, [status]);
 
   // A console handle to check the prefetch: `await __tunn.cwd()`, then
   // `await __tunn.prefetch()`, then `__tunn.caches()`.
@@ -650,6 +702,27 @@ export function Terminal(p: { name: string; room: Msg; device: Device; relay: st
           </div>
         )}
       </div>
+      {!touch && status === "open" && (
+        <div class="statusbar">
+          <span class="sb-item">
+            <Icon name="monitor" /> {p.name}
+          </span>
+          {dir && (
+            <span class="sb-item sb-dir" title={dir}>
+              <span class="sep">›</span> {baseName(dir)}
+            </span>
+          )}
+          {branch && (
+            <span class="sb-item sb-branch" title={branch}>
+              <Icon name="branch" /> {branch}
+            </span>
+          )}
+          <span class="spacer" />
+          <span class="sb-item sb-stats">
+            CPU {pct(stats?.cpu)} · Memory {pct(stats?.mem)} · Disk {pct(stats?.disk)}
+          </span>
+        </div>
+      )}
       {browsing && (
         <Files
           node={p.name}
@@ -739,6 +812,17 @@ export function Terminal(p: { name: string; room: Msg; device: Device; relay: st
       )}
     </div>
   );
+}
+
+/** The last path segment, for the status bar. */
+function baseName(p: string): string {
+  const parts = p.split("/").filter(Boolean);
+  return parts[parts.length - 1] ?? "/";
+}
+
+/** A percentage for the status bar; -1/undefined is unknown. */
+function pct(n: number | undefined): string {
+  return n === undefined || n < 0 ? "—" : `${n}%`;
 }
 
 function overlayFor(

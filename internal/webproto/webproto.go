@@ -152,6 +152,12 @@ const (
 	// stderr, and FrameExit its exit code. A node from before it closes the
 	// stream. It is what `ssh <node> <command>` runs, without a PTY.
 	FrameExec = 14 // browser → node: command line
+
+	// FrameStats asks for the status bar's sample (browser → node, empty);
+	// the answer is a small JSON object (node → browser, UTF-8) like
+	// {"cpu":3,"mem":41,"disk":72}, each a 0–100 percentage with -1 for
+	// unknown. A node from before it stays silent.
+	FrameStats = 15
 )
 
 // Size is a terminal size.
