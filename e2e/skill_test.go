@@ -123,7 +123,13 @@ func (m *mesh) runSkillCommand(t *testing.T, id, home, line string) {
 			t.Fatal(err)
 		}
 		dst := filepath.Join(home, "tree")
-		run := strings.Replace(line, "./dir/", src+"/", 1)
+		// rsync can stall on a prompt or a half-open connection; bound its I/O
+		// and force the ssh transport non-interactive. The harness PATH wrapper
+		// already supplies -F <cfg>, so the -J path under test is unchanged.
+		run := strings.Replace(line, "-e 'ssh -J tunn.sh'",
+			"-e 'ssh -o BatchMode=yes -o StrictHostKeyChecking=no -o ConnectTimeout=10 -J tunn.sh'", 1)
+		run = strings.Replace(run, "rsync ", "rsync --timeout=30 ", 1)
+		run = strings.Replace(run, "./dir/", src+"/", 1)
 		run = strings.Replace(run, "node+<name>:~/work/dir/", "node+gpu:"+dst+"/", 1)
 		if r := m.runHome(id, "sh", "", "-c", run); r.code != 0 {
 			t.Fatalf("skill %q: %+v", line, r)
@@ -167,7 +173,7 @@ func (m *mesh) runSkillForward(t *testing.T, id, home, line string) {
 
 	ctx, cancel := context.WithCancel(context.Background())
 	defer cancel()
-	cmd := exec.CommandContext(ctx, "sh", "-c", run)
+	cmd := boundedCmd(ctx, "sh", "-c", run)
 	cmd.Env = append(os.Environ(), "HOME="+home, "PATH="+filepath.Join(home, "bin")+":"+os.Getenv("PATH"))
 	var errb syncBuf
 	cmd.Stderr = &errb
