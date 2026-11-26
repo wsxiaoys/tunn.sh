@@ -216,8 +216,8 @@ func (w *webSession) run(size webproto.Size) {
 	_ = w.nc.WriteFrame(webproto.FrameExit, webproto.EncodeExit(code))
 }
 
-// exec runs one command for the browser, as `ssh <node> <command>` would:
-// no PTY, stdout and stderr in FrameData, the exit code in FrameExit. A
+// exec runs one command for the browser, as `ssh -J tunn.sh <node> <command>`
+// would: no PTY, stdout and stderr in FrameData, the exit code in FrameExit. A
 // command that cannot start closes the stream with FrameError.
 func (w *webSession) exec(cmdline string) {
 	cmd := shellCommand(cmdline)
