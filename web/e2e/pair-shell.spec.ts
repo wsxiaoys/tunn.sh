@@ -22,7 +22,7 @@ test.afterAll(() => {
 });
 
 async function prompt(page: import("@playwright/test").Page) {
-  await expect(page.locator(".badge")).toHaveText(/end-to-end/, { timeout: 20_000 });
+  await expect(page.locator(".termpage")).toHaveAttribute("data-status", "open", { timeout: 20_000 });
   await page.waitForTimeout(1500); // let the login shell print its prompt (input before it is eaten)
 }
 
