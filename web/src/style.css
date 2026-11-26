@@ -20,7 +20,6 @@
   --c-folder: #7fb0ff;
   --c-doc: #7dd3a8;
   --c-image: #c99cf0;
-  --c-code: #f0a56b;
   --mono: ui-monospace, "SF Mono", Menlo, Consolas, "DejaVu Sans Mono", monospace;
   color-scheme: dark;
 
@@ -70,7 +69,6 @@
   --c-folder: #2f6fe0;
   --c-doc: #177a52;
   --c-image: #9440b8;
-  --c-code: #c0621b;
   color-scheme: light;
 
   --term-color-0: #383a42;
@@ -1404,15 +1402,6 @@ button.link {
 }
 .fi.folder {
   --c: var(--c-folder);
-}
-.fi.md {
-  --c: var(--c-doc);
-}
-.fi.image {
-  --c: var(--c-image);
-}
-.fi.code {
-  --c: var(--c-code);
 }
 .files-empty {
   display: flex;

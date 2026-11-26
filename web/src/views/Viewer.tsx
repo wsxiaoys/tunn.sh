@@ -171,7 +171,7 @@ export function Viewer(p: ViewerProps) {
         {(st.kind === "large" || st.kind === "binary") && (
           <div class="files-empty">
             <span class="big-icon">
-              <Icon name={kind === "archive" ? "file-zip" : "file"} />
+              <Icon name="file" />
             </span>
             <p>
               {st.kind === "large" ? `Too large to preview · ${size(st.size)}` : `Binary file · ${size(st.data.length)}`}

@@ -3,7 +3,7 @@ import { basename, dirname, type Entry, join, NO_SUCH_FILE, type Sftp, SftpError
 import type { ExecResult } from "../net/exec";
 import { dbg } from "../debug";
 import { type Branch, type Change, gitCmd, groupChanges, MARK_WORD, mark, parseBranch, parseChanges, parseStatus, shellWord, statusCmd } from "./changes";
-import { ago, kindOf, size, tilde } from "./fmt";
+import { ago, size, tilde } from "./fmt";
 import { Icon } from "./icons";
 import { Viewer } from "./Viewer";
 
@@ -435,7 +435,7 @@ function Browse(
   );
 }
 
-function FileIcon({ entry, name }: { entry?: Entry; name?: string }) {
+function FileIcon({ entry }: { entry?: Entry }) {
   if (entry?.dir) {
     return (
       <span class="fi folder">
@@ -443,11 +443,9 @@ function FileIcon({ entry, name }: { entry?: Entry; name?: string }) {
       </span>
     );
   }
-  const k = kindOf(entry?.name ?? name ?? "");
-  const icon = { md: "file-text", image: "image", code: "file-code", text: "file-text", archive: "file-zip", other: "file" }[k];
   return (
-    <span class={"fi " + k}>
-      <Icon name={icon} />
+    <span class="fi">
+      <Icon name="file" />
     </span>
   );
 }
@@ -1028,7 +1026,7 @@ function Docs(p: FilesProps & { home: string; root: string; open: (path: string)
       <div class="files-list">
         {shown.map((d) => (
           <button type="button" key={d.path} class="row doc" onClick={() => p.open(d.path)}>
-            <FileIcon name={d.name} />
+            <FileIcon />
             <span class="row-name">
               {d.name}
               {d.dir && <span class="row-dir">{d.dir}</span>}
@@ -1041,7 +1039,7 @@ function Docs(p: FilesProps & { home: string; root: string; open: (path: string)
         {docs && !shown.length && (
           <div class="files-empty">
             <span class="big-icon">
-              <Icon name="file-text" />
+              <Icon name="file" />
             </span>
             <p>{q ? "No document matches" : `No Markdown under ${basename(p.root) || "/"}`}</p>
             <p class="muted small">Documents lists .md files in the folder you're browsing.</p>
