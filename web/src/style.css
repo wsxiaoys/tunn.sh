@@ -198,23 +198,21 @@ body::before {
   font-size: 13px;
 }
 
-/* home: the node list */
+/* home: the node list. Top-aligned page: bar, nodes, footer; same rows at every width. */
 .home {
   display: flex;
   flex-direction: column;
   min-height: 100%;
-  max-width: 420px;
-  margin: 0 auto;
-  padding: 24px;
-  /* One centered cluster; `safe` keeps the top reachable if it ever overflows. */
-  justify-content: safe center;
 }
 .home header {
   display: flex;
   align-items: center;
-  gap: 10px;
-  padding: 8px 14px;
+  gap: 8px;
+  padding: 14px max(20px, calc((100% - 600px) / 2));
   white-space: nowrap;
+}
+.home .brand {
+  font-size: 16px;
 }
 .home .theme-toggle {
   display: grid;
@@ -238,18 +236,30 @@ body::before {
   width: 17px;
   height: 17px;
 }
+.home .body {
+  flex: 1;
+  width: 100%;
+  max-width: 640px;
+  margin: 0 auto;
+  padding: 28px 20px 24px;
+}
+.home .label {
+  padding: 0 14px 8px;
+}
 .home .nodes {
   list-style: none;
-  margin: 18px 0 8px;
+  margin: 0;
   padding: 0;
 }
 .home .nodes a {
   display: grid;
-  grid-template-columns: 1.2em minmax(6em, 1fr) max-content max-content;
-  gap: 12px;
-  align-items: baseline;
-  padding: 9px 16px;
-  border-radius: 8px;
+  grid-template-columns: 10px 1fr auto;
+  grid-template-areas: "dot name shell" "dot platform shell";
+  column-gap: 14px;
+  row-gap: 2px;
+  align-items: center;
+  padding: 12px 14px;
+  border-radius: 12px;
   color: var(--text);
   text-decoration: none;
   font-family: var(--mono);
@@ -258,16 +268,18 @@ body::before {
 .home .nodes a.sel {
   background: var(--sel);
 }
-.home .nodes a .dot {
+.home .nodes .dot {
+  grid-area: dot;
+  font-size: 10px;
   color: var(--accent);
 }
-.home .nodes a.off {
-  color: var(--muted);
-}
+.home .nodes a.off,
 .home .nodes a.off .dot {
   color: var(--muted);
 }
 .home .nodes .name {
+  grid-area: name;
+  font-size: 15px;
   font-weight: 600;
   overflow: hidden;
   text-overflow: ellipsis;
@@ -277,27 +289,33 @@ body::before {
   color: var(--muted);
   font-size: 12px;
 }
+.home .nodes .platform {
+  grid-area: platform;
+}
+.home .nodes .shell {
+  grid-area: shell;
+  max-width: 12em;
+}
 .shell {
   overflow: hidden;
   text-overflow: ellipsis;
-  max-width: 16em;
   text-align: right;
 }
 .shell.mux {
   color: var(--accent) !important;
 }
+.home .nodes li + li {
+  margin-top: 2px;
+}
 .home .empty {
-  margin: 16px 0;
-  padding: 0;
-  text-align: center;
+  margin: 0;
+  padding: 0 14px;
 }
 .home footer {
   display: flex;
-  flex-direction: column;
-  align-items: center;
-  gap: 4px;
-  padding: 0;
-  text-align: center;
+  justify-content: space-between;
+  gap: 16px;
+  padding: 12px max(20px, calc((100% - 600px) / 2));
 }
 
 /* terminal page: one node, no chrome — the terminal is the page */
@@ -535,39 +553,11 @@ body::before {
 }
 
 @media (max-width: 700px) {
-  .home footer span:last-child {
+  .home footer span:first-child {
     display: none;
   }
-  /* two lines a row: the name, then where it runs; the shell on the right */
-  .home .nodes {
-    margin: 12px 0 4px;
-  }
-  .home .nodes a {
-    grid-template-columns: 10px 1fr auto;
-    grid-template-areas: "dot name shell" "dot platform shell";
-    column-gap: 14px;
-    row-gap: 2px;
-    align-items: center;
-    padding: 12px 14px;
-    border-radius: 12px;
-  }
-  .home .nodes .dot {
-    grid-area: dot;
-    font-size: 10px;
-  }
-  .home .nodes .name {
-    grid-area: name;
-    font-size: 15px;
-  }
-  .home .nodes .platform {
-    grid-area: platform;
-  }
-  .home .nodes .shell {
-    grid-area: shell;
-    max-width: 9em;
-  }
-  .home .nodes li + li {
-    margin-top: 2px;
+  .home footer {
+    justify-content: center;
   }
 }
 @media (pointer: coarse) {
