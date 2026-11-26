@@ -1441,20 +1441,10 @@ button.link {
 .chg.T {
   --c: #b48ad9;
 }
-.diff-layer {
-  position: absolute;
-  inset: 0;
-  z-index: 2;
-  display: flex;
-  flex-direction: column;
-  background: var(--panel);
-}
 .diff-body {
-  flex: 1;
-  min-height: 0;
-  margin: 0;
-  padding: 8px 10px calc(12px + env(safe-area-inset-bottom));
-  overflow: auto;
+  width: max-content;
+  min-width: 100%;
+  padding: 10px 14px calc(12px + env(safe-area-inset-bottom));
   font: 12px/1.5 var(--mono);
   white-space: pre;
 }
