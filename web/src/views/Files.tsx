@@ -30,6 +30,20 @@ const HIDDEN_KEY = "tunn.files.hidden";
 const errText = (e: unknown) =>
   e instanceof SftpError && e.code === NO_SUCH_FILE ? "No such folder" : (e as Error).message || "Failed";
 
+/** True only once `on` has held for `ms`, so a quick load never flashes a spinner. */
+function useDelayed(on: boolean, ms = 250): boolean {
+  const [shown, setShown] = useState(false);
+  useEffect(() => {
+    if (!on) {
+      setShown(false);
+      return;
+    }
+    const id = window.setTimeout(() => setShown(true), ms);
+    return () => window.clearTimeout(id);
+  }, [on, ms]);
+  return on && shown;
+}
+
 /** The node's files: browse folders, find documents, view any file. A sheet on phones, a drawer on desktops. */
 export function Files(p: FilesProps) {
   const [tab, setTab] = useState<Tab>(() => {
@@ -211,11 +225,13 @@ function Browse(
   const picker = useRef<HTMLInputElement>(null);
   const list = useRef<HTMLDivElement>(null);
   const crumbs = useRef<HTMLDivElement>(null);
+  const loading = useDelayed(busy && !entries);
 
   useEffect(() => {
     let alive = true;
     setError("");
     const cached = listings.get(p.cwd);
+    dbg("browse", "mount", p.cwd, cached ? (fresh(cached.at, BROWSE_TTL) ? "fresh" : "stale") : "miss", "gen", gen);
     if (gen === 0 && cached && fresh(cached.at, BROWSE_TTL)) {
       setEntries(cached.entries);
       setBusy(false);
@@ -361,7 +377,7 @@ function Browse(
           }}
         />
       </div>
-      <div class={"progress thin" + (busy && !entries ? "" : " idle")}>
+      <div class={"progress thin" + (loading ? "" : " idle")}>
         <span class="indef" />
       </div>
       <div class="files-list" ref={list}>
@@ -713,6 +729,7 @@ function Changes(p: FilesProps & { home: string; root: string; open: (path: stri
   const [branch, setBranch] = useState<Branch | null>(cached?.data?.branch ?? null);
   const [diff, setDiff] = useState<{ path: string; text: string } | null>(null);
   const [opening, setOpening] = useState("");
+  const loading = useDelayed(busy && !list);
 
   useEffect(() => {
     if (!p.exec) {
@@ -788,7 +805,7 @@ function Changes(p: FilesProps & { home: string; root: string; open: (path: stri
           </button>
         </div>
       )}
-      <div class={"progress thin" + (busy && !list ? "" : " idle")}>
+      <div class={"progress thin" + (loading ? "" : " idle")}>
         <span class="indef" />
       </div>
       <div class="files-list">
@@ -885,6 +902,7 @@ function Docs(p: FilesProps & { home: string; root: string; open: (path: string)
   const [progress, setProgress] = useState("");
   const [filter, setFilter] = useState("");
   const [gen, setGen] = useState(0);
+  const loading = useDelayed(!!progress && !docs);
 
   useEffect(() => {
     dbg("docs", "mount", p.root, cached ? "cached" : "miss", "gen", gen);
@@ -933,7 +951,7 @@ function Docs(p: FilesProps & { home: string; root: string; open: (path: string)
           onInput={(e) => setFilter(e.currentTarget.value)}
         />
       </label>
-      <div class={"progress thin" + (progress && !docs ? "" : " idle")}>
+      <div class={"progress thin" + (loading ? "" : " idle")}>
         <span class="indef" />
       </div>
       <div class="files-list">
