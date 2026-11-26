@@ -2,6 +2,7 @@ import { useCallback, useEffect, useLayoutEffect, useRef, useState } from "preac
 import { checkPin, type Device, repin } from "../crypto/device";
 import { dbg } from "../debug";
 import { TOUCH, useMedia, useVisualViewport } from "../media";
+import { getMux, type Mux, releaseMux } from "../net/mux";
 import { TermSession, type SysStats } from "../net/relay";
 import { Sftp } from "../net/sftp";
 import { runExec, type ExecResult } from "../net/exec";
@@ -28,6 +29,7 @@ type Status =
   | "failed"
   | "missing" // no such node in the room
   | "outdated" // node's tunn has no web terminals
+  | "nomux" // node's tunn has web terminals but no nested mux (out of date)
   | "pin"; // host key changed: ask
 
 const enc = new TextEncoder();
@@ -43,6 +45,7 @@ export function Terminal(p: { name: string; room: Msg; device: Device; relay: st
   const el = useRef<HTMLDivElement>(null);
   const widget = useRef<Widget | null>(null);
   const sess = useRef<TermSession | null>(null);
+  const muxRef = useRef<Mux | null>(null);
   const timer = useRef<number | undefined>(undefined);
   const retry = useRef(0);
   const used = useRef(false); // a session ran in this widget before
@@ -170,6 +173,7 @@ export function Terminal(p: { name: string; room: Msg; device: Device; relay: st
     if (!cur) return setStatus("missing");
     if (!cur.online || !cur.host_key) return setStatus("waiting");
     if (!cur.streams?.includes("web")) return setStatus("outdated");
+    if (!cur.streams?.includes("mux")) return setStatus("nomux");
     const room = roomRef.current.room ?? "";
     if (trustNewKey) await repin(room, cur.name, cur.host_key);
     else if ((await checkPin(room, cur.name, cur.host_key)) === "changed") return setStatus("pin");
@@ -179,7 +183,8 @@ export function Terminal(p: { name: string; room: Msg; device: Device; relay: st
     setStatus(retry.current > 0 ? "reconnecting" : "connecting");
     let exited = false;
     let refused = false;
-    const s = new TermSession(p.relay, p.device, cur.name, cur.host_key, t.size(), {
+    muxRef.current = getMux(p.relay, p.device, cur.name, cur.host_key);
+    const s = new TermSession(muxRef.current, t.size(), {
       onReady: () => {
         retry.current = 0;
         setStatus("open");
@@ -268,6 +273,7 @@ export function Terminal(p: { name: string; room: Msg; device: Device; relay: st
       window.clearTimeout(warm.current);
       sess.current?.close();
       void files.current?.then((s) => s.close(), () => {});
+      if (muxRef.current) releaseMux(muxRef.current);
       widget.current?.dispose();
     };
   }, []);
@@ -328,6 +334,7 @@ export function Terminal(p: { name: string; room: Msg; device: Device; relay: st
       prefetch: (path?: string) => prefetchRepo(execCmd, sftp, path || liveCwd.current),
       caches: debugCaches,
       debug: (on = true) => localStorage.setItem("tunn.debug", on ? "1" : "0"),
+      killMux: () => muxRef.current?.kill(), // e2e: force a session drop
     };
     return () => {
       delete g.__tunn;
@@ -571,7 +578,9 @@ export function Terminal(p: { name: string; room: Msg; device: Device; relay: st
         ? { cls: "muted", text: "connecting…" }
         : status === "reconnecting"
           ? { cls: "warn", text: "reattaching…" }
-          : { cls: "bad", text: status };
+          : status === "nomux"
+            ? { cls: "bad", text: "out of date" }
+            : { cls: "bad", text: status };
   const connTitle = open
     ? `Connected · end-to-end encrypted${mux ? ` · ${mux}` : ""}`
     : conn.text;
@@ -938,6 +947,12 @@ function overlayFor(
       return {
         title: `${name} runs an older tunn`,
         body: "Restart it with the current client (ssh tunn.sh connect | sh) to use web terminals.",
+        retry: "Retry",
+      };
+    case "nomux":
+      return {
+        title: `${name} is out of date`,
+        body: "Its tunn updates itself on the next reconnect; then this page runs the terminal, files and git over one session.",
         retry: "Retry",
       };
     case "pin":

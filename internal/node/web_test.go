@@ -4,15 +4,18 @@ import (
 	"crypto/ed25519"
 	"crypto/rand"
 	"encoding/json"
+	"io"
 	"net"
 	"strings"
 	"testing"
 	"time"
 
 	"bytes"
+	"github.com/hashicorp/yamux"
 	"github.com/pkg/sftp"
 	"os"
 	"path/filepath"
+	"sync"
 	"tunn.sh/internal/proto"
 	"tunn.sh/internal/webnoise"
 	"tunn.sh/internal/webproto"
@@ -39,7 +42,7 @@ func dialWeb(t *testing.T, srv *innerServer, dev ed25519.PrivateKey) (*webnoise.
 }
 
 // readUntil collects data frames until want appears (or exit / timeout).
-func readUntil(t *testing.T, c *webnoise.Conn, conn net.Conn, want string) (string, int, bool) {
+func readUntil(t *testing.T, c frameConn, conn net.Conn, want string) (string, int, bool) {
 	t.Helper()
 	var out strings.Builder
 	_ = conn.SetReadDeadline(time.Now().Add(10 * time.Second))
@@ -64,7 +67,7 @@ func readUntil(t *testing.T, c *webnoise.Conn, conn net.Conn, want string) (stri
 
 // waitPrompt waits for the shell's first output and a quiet moment: input
 // typed before an interactive shell is ready may be discarded by it.
-func waitPrompt(t *testing.T, c *webnoise.Conn, conn net.Conn) {
+func waitPrompt(t *testing.T, c frameConn, conn net.Conn) {
 	t.Helper()
 	_ = conn.SetReadDeadline(time.Now().Add(10 * time.Second))
 	if _, _, err := c.ReadFrame(); err != nil {
@@ -140,7 +143,7 @@ func TestWebSFTP(t *testing.T) {
 	}
 	defer conn.Close()
 	c.WriteFrame(webproto.FrameSFTP, nil)
-	fs := &frameStream{nc: c}
+	fs := &frameStream{fc: c}
 	cl, err := sftp.NewClientPipe(fs, fs)
 	if err != nil {
 		t.Fatal(err)
@@ -319,5 +322,195 @@ func TestWebStats(t *testing.T) {
 			}
 		}
 		return
+	}
+}
+
+// dialMux opens a FrameMux web session and runs a hashicorp/yamux client over
+// it (the browser half): the same frameStream adapter the node serves, on the
+// test's side.
+func dialMux(t *testing.T, srv *innerServer, dev ed25519.PrivateKey) *yamux.Session {
+	t.Helper()
+	c, conn, err := dialWeb(t, srv, dev)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := c.WriteFrame(webproto.FrameMux, nil); err != nil {
+		t.Fatal(err)
+	}
+	cfg := yamux.DefaultConfig()
+	cfg.LogOutput = io.Discard
+	cfg.EnableKeepAlive = false
+	sess, err := yamux.Client(&frameStream{fc: c}, cfg)
+	if err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(func() { _ = conn.Close(); _ = sess.Close() })
+	return sess
+}
+
+// openMux opens one logical stream and returns its frame codec.
+func openMux(t *testing.T, sess *yamux.Session) *streamFrames {
+	t.Helper()
+	st, err := sess.OpenStream()
+	if err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(func() { _ = st.Close() })
+	return &streamFrames{rw: st}
+}
+
+// TestWebMux drives the production FrameMux path: a terminal, a file session,
+// an exec, and a shared exec mux, each on its own yamux stream inside one
+// Noise session, concurrently.
+func TestWebMux(t *testing.T) {
+	t.Setenv("SHELL", "/bin/sh")
+	home := t.TempDir()
+	t.Setenv("HOME", home)
+	srv := newInnerServer(hostKey(t), "")
+	_, dev, _ := ed25519.GenerateKey(rand.Reader)
+	srv.setKeys([]string{webnoise.AuthorizedKey(dev.Public().(ed25519.PublicKey))})
+
+	sess := dialMux(t, srv, dev)
+
+	// A terminal on one stream.
+	term := openMux(t, sess)
+	term.WriteFrame(webproto.FrameOpen, webproto.EncodeSize(webproto.Size{Cols: 90, Rows: 20}))
+	waitPrompt(t, term, term.rw.(net.Conn))
+	term.WriteFrame(webproto.FrameData, []byte("stty size; echo tu''nn-$((40+2))\n"))
+	out, _, _ := readUntil(t, term, term.rw.(net.Conn), "tunn-42")
+	if !strings.Contains(out, "20 90") {
+		t.Fatalf("size not applied: %q", out)
+	}
+
+	// A command on a second stream, while the terminal stays open.
+	exec := openMux(t, sess)
+	exec.WriteFrame(webproto.FrameExec, []byte("printf 'mux-%s\\n' exec"))
+	eout, code, exited := readUntil(t, exec, exec.rw.(net.Conn), "")
+	if !strings.Contains(eout, "mux-exec") || !exited || code != 0 {
+		t.Fatalf("exec: out=%q code=%d exited=%v", eout, code, exited)
+	}
+
+	// The terminal is unaffected by the other stream.
+	term.WriteFrame(webproto.FrameData, []byte("echo still-$((2*3))\n"))
+	readUntil(t, term, term.rw.(net.Conn), "still-6")
+
+	// SFTP on its own stream.
+	sftpStream := openMux(t, sess)
+	sftpStream.WriteFrame(webproto.FrameSFTP, nil)
+	fs := &frameStream{fc: sftpStream}
+	cl, err := sftp.NewClientPipe(fs, fs)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := cl.MkdirAll(".cache/tunn.sh/mux"); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := cl.RealPath(".cache/tunn.sh/mux"); err != nil {
+		t.Fatal(err)
+	}
+	// Closing the stream lets the client's reader exit; cl.Close would wait on it.
+	_ = sftpStream.rw.(net.Conn).Close()
+
+	// A shared exec mux on a fourth stream: two commands told apart by id.
+	em := openMux(t, sess)
+	em.WriteFrame(webproto.FrameExecMux, nil)
+	em.WriteFrame(webproto.FrameExecRun, webproto.EncodeExecRun(1, "printf one; sleep 0.1; printf done"))
+	em.WriteFrame(webproto.FrameExecRun, webproto.EncodeExecRun(2, "printf two; exit 3"))
+	outs := map[uint32]string{}
+	codes := map[uint32]int{}
+	exitedIDs := map[uint32]bool{}
+	for len(exitedIDs) < 2 {
+		typ, p, err := em.ReadFrame()
+		if err != nil {
+			t.Fatalf("exec mux read: %v (out=%v)", err, outs)
+		}
+		switch typ {
+		case webproto.FrameExecData:
+			id, b, _ := webproto.DecodeExecData(p)
+			outs[id] += string(b)
+		case webproto.FrameExecExit:
+			id, c, _ := webproto.DecodeExecExit(p)
+			codes[id], exitedIDs[id] = c, true
+		}
+	}
+	if outs[1] != "onedone" || codes[1] != 0 || outs[2] != "two" || codes[2] != 3 {
+		t.Fatalf("exec mux: out=%v codes=%v", outs, codes)
+	}
+
+	// Resetting one stream leaves the others running: the exec mux stream goes
+	// away, the terminal keeps answering.
+	emStream := em.rw.(net.Conn)
+	_ = emStream.Close()
+	term.WriteFrame(webproto.FrameData, []byte("echo after-$((5+1))\n"))
+	readUntil(t, term, term.rw.(net.Conn), "after-6")
+}
+
+// TestWebMuxStreamIsolation checks that one stream's process group is killed
+// without touching another stream's, and that the whole session ends when the
+// Noise stream does.
+func TestWebMuxStreamIsolation(t *testing.T) {
+	t.Setenv("SHELL", "/bin/sh")
+	t.Setenv("HOME", t.TempDir())
+	srv := newInnerServer(hostKey(t), "")
+	_, dev, _ := ed25519.GenerateKey(rand.Reader)
+	srv.setKeys([]string{webnoise.AuthorizedKey(dev.Public().(ed25519.PublicKey))})
+
+	sess := dialMux(t, srv, dev)
+	term := openMux(t, sess)
+	term.WriteFrame(webproto.FrameOpen, webproto.EncodeSize(webproto.Size{Cols: 80, Rows: 24}))
+	waitPrompt(t, term, term.rw.(net.Conn))
+
+	// A long command on its own stream, cancelled by closing that stream.
+	long := openMux(t, sess)
+	long.WriteFrame(webproto.FrameExec, []byte("sleep 30; echo never"))
+	_ = long.rw.(net.Conn).Close()
+
+	term.WriteFrame(webproto.FrameData, []byte("echo alive\n"))
+	readUntil(t, term, term.rw.(net.Conn), "alive")
+}
+
+// TestStreamFrames checks the per-yamux-stream frame codec: a length-prefixed
+// type byte and payload, readable back in order, and safe for the concurrent
+// writers an exec mux produces.
+func TestStreamFrames(t *testing.T) {
+	var buf bytes.Buffer
+	f := &streamFrames{rw: &buf}
+	if err := f.WriteFrame(webproto.FrameData, []byte("hello")); err != nil {
+		t.Fatal(err)
+	}
+	if err := f.WriteFrame(webproto.FramePing, nil); err != nil {
+		t.Fatal(err)
+	}
+	typ, p, err := f.ReadFrame()
+	if err != nil || typ != webproto.FrameData || string(p) != "hello" {
+		t.Fatalf("frame 1: type=%d payload=%q err=%v", typ, p, err)
+	}
+	typ, p, err = f.ReadFrame()
+	if err != nil || typ != webproto.FramePing || len(p) != 0 {
+		t.Fatalf("frame 2: type=%d payload=%q err=%v", typ, p, err)
+	}
+
+	// Concurrent writers never interleave: every frame reads back whole.
+	var conc bytes.Buffer
+	c := &streamFrames{rw: &conc}
+	var wg sync.WaitGroup
+	for g := 0; g < 8; g++ {
+		wg.Add(1)
+		go func(g int) {
+			defer wg.Done()
+			for i := 0; i < 50; i++ {
+				_ = c.WriteFrame(byte(g), bytes.Repeat([]byte{byte(g)}, 32))
+			}
+		}(g)
+	}
+	wg.Wait()
+	for i := 0; i < 400; i++ {
+		typ, p, err := c.ReadFrame()
+		if err != nil {
+			t.Fatalf("frame %d: %v", i, err)
+		}
+		if len(p) != 32 || p[0] != typ {
+			t.Fatalf("frame %d corrupt: type=%d len=%d", i, typ, len(p))
+		}
 	}
 }

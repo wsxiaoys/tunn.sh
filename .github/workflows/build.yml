@@ -53,6 +53,9 @@ jobs:
       - run: npx vitest run
       - run: npx playwright install --with-deps chromium
       - run: npx playwright test
+      - name: yamux interop (browser lib ↔ hashicorp/yamux)
+        working-directory: e2e/yamuxconformance
+        run: npm ci && node run.mjs
       - uses: actions/upload-artifact@v7
         with:
           name: web-dist
