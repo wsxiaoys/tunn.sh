@@ -88,6 +88,9 @@ func (s *innerServer) serveWeb(c net.Conn) {
 	case webproto.FrameSFTP:
 		_ = c.SetDeadline(time.Time{})
 		_ = serveSFTP(&frameStream{nc: nc})
+	case webproto.FrameExec:
+		_ = c.SetDeadline(time.Time{})
+		w.exec(string(p))
 	}
 }
 
@@ -183,6 +186,15 @@ func (w *webSession) run(size webproto.Size) {
 				}
 			case webproto.FramePing:
 				_ = w.nc.WriteFrame(webproto.FramePong, nil)
+			case webproto.FrameCwd:
+				go func() {
+					pid := 0
+					if cmd.Process != nil {
+						pid = cmd.Process.Pid
+					}
+					t := term{ptmx: ptmx, pid: pid, shell: w.srv.shell}
+					_ = w.nc.WriteFrame(webproto.FrameCwd, []byte(termCwd(t)))
+				}()
 			}
 		}
 	}()
@@ -192,6 +204,62 @@ func (w *webSession) run(size webproto.Size) {
 	case <-out:
 	case <-time.After(300 * time.Millisecond):
 	}
+	code := 0
+	if err != nil {
+		var ee *exec.ExitError
+		if errors.As(err, &ee) {
+			code = ee.ExitCode()
+		} else {
+			code = 127
+		}
+	}
+	_ = w.nc.WriteFrame(webproto.FrameExit, webproto.EncodeExit(code))
+}
+
+// exec runs one command for the browser, as `ssh <node> <command>` would:
+// no PTY, stdout and stderr in FrameData, the exit code in FrameExit. A
+// command that cannot start closes the stream with FrameError.
+func (w *webSession) exec(cmdline string) {
+	cmd := shellCommand(cmdline)
+	cmd.Env = buildEnv(nil, nil)
+	if home, err := os.UserHomeDir(); err == nil {
+		cmd.Dir = home
+	}
+	pr, pw, err := os.Pipe()
+	if err != nil {
+		_ = w.nc.WriteFrame(webproto.FrameError, []byte("tunn: "+err.Error()))
+		return
+	}
+	defer pr.Close()
+	// One pipe for both: the two readers cannot race the one writer.
+	cmd.Stdout = pw
+	cmd.Stderr = pw
+	if err := cmd.Start(); err != nil {
+		pw.Close()
+		_ = w.nc.WriteFrame(webproto.FrameError, []byte("tunn: "+err.Error()))
+		return
+	}
+	w.mu.Lock()
+	w.cmd = cmd
+	w.mu.Unlock()
+	waited := make(chan error, 1)
+	go func() {
+		waited <- cmd.Wait()
+		pw.Close() // the reader reaches EOF when the command's output ends
+	}()
+	buf := make([]byte, webproto.MaxData)
+	for {
+		n, rerr := pr.Read(buf)
+		if n > 0 {
+			if werr := w.nc.WriteFrame(webproto.FrameData, buf[:n]); werr != nil {
+				return
+			}
+		}
+		if rerr != nil {
+			break
+		}
+	}
+	err = <-waited
 	code := 0
 	if err != nil {
 		var ee *exec.ExitError

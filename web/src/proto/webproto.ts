@@ -83,6 +83,10 @@ export const FramePong = 6;
 export const FrameError = 7;
 /** Sent first instead of FrameOpen: the stream carries SFTP (v3) in FrameData both ways. */
 export const FrameSFTP = 8;
+/** Ask a terminal where it is; the node answers with a UTF-8 folder (empty when unknown). Old nodes stay silent. */
+export const FrameCwd = 13;
+/** Sent first instead of FrameOpen: the payload is a command line; FrameData carries its output and FrameExit its code. */
+export const FrameExec = 14;
 
 export interface Size {
   cols: number;
