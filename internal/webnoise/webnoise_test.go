@@ -23,7 +23,7 @@ var update = flag.Bool("update", false, "rewrite testdata/webproto/vectors.json"
 
 const vectorsPath = "../../testdata/webproto/vectors.json"
 
-// Vectors are shared with web/ (vitest): same keys and ephemerals must give
+// Vectors are shared with web/app (vitest): same keys and ephemerals must give
 // byte-identical handshakes and transport messages on both sides.
 type Vectors struct {
 	Noise struct {
@@ -211,7 +211,7 @@ func TestVectors(t *testing.T) {
 		t.Fatalf("%v (run go test ./internal/webnoise -update)", err)
 	}
 	if !bytes.Equal(got, want) {
-		t.Fatalf("vectors changed; if intended, run go test ./internal/webnoise -update and update web/")
+		t.Fatalf("vectors changed; if intended, run go test ./internal/webnoise -update and update web/app")
 	}
 }
 

@@ -46,7 +46,7 @@ test.use({ ...devices["iPhone 13"], browserName: "chromium" });
 
 test.beforeAll(async () => {
   harness = spawn("go", ["run", "./e2e/webharness", "--app-url", "http://localhost:5173"], {
-    cwd: new URL("../..", import.meta.url).pathname,
+    cwd: new URL("../../..", import.meta.url).pathname,
     stdio: ["ignore", "pipe", "inherit"],
     env: { ...process.env, HOME: home, XDG_CACHE_HOME: join(home, ".cache") },
   });

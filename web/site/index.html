@@ -1,0 +1,74 @@
+<!doctype html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<meta name="referrer" content="no-referrer">
+<meta name="color-scheme" content="dark light">
+<meta name="theme-color" content="#161616" media="(prefers-color-scheme: dark)">
+<meta name="theme-color" content="#f6f6f4" media="(prefers-color-scheme: light)">
+<meta name="description" content="End-to-end encrypted SSH to your machines, wherever they are.">
+<title>tunn.sh</title>
+<style>
+:root {
+  --bg: #161616;
+  --text: #e4e4e4;
+  --muted: #8a8a8a;
+  --accent: #7dd3a8;
+  --sel: #2c2c2c;
+  color-scheme: dark;
+}
+@media (prefers-color-scheme: light) {
+  :root {
+    --bg: #f6f6f4;
+    --text: #1f1f1f;
+    --muted: #6b6b6b;
+    --accent: #177a52;
+    --sel: #dadad6;
+    color-scheme: light;
+  }
+}
+* { box-sizing: border-box; }
+html { -webkit-text-size-adjust: 100%; }
+body {
+  margin: 0;
+  background: var(--bg);
+  color: var(--text);
+  font: 14px/1.6 ui-monospace, "SF Mono", Menlo, Consolas, "DejaVu Sans Mono", monospace;
+}
+::selection { background: var(--sel); }
+main { max-width: 52rem; padding: 3rem 1.5rem; }
+h1 { display: inline; font: inherit; font-weight: 700; margin: 0; }
+header { margin: 0 0 2rem; }
+p { margin: 0; }
+code { font: inherit; }
+.note { color: var(--muted); }
+.ps { color: var(--accent); user-select: none; -webkit-user-select: none; }
+/* narrow: each comment sits above its command, long commands wrap under the prompt */
+.row { display: flex; flex-direction: column-reverse; margin: 0 0 0.9rem; }
+.cmd { white-space: pre-wrap; padding-left: 2ch; text-indent: -2ch; }
+.cmd span:last-child { user-select: all; -webkit-user-select: all; }
+footer { margin-top: 1.5rem; }
+/* wide: one aligned column of comments to the right of the commands */
+@media (min-width: 50rem) {
+  main { padding: 4rem 3rem; }
+  footer { margin-top: 2rem; }
+  .session { display: grid; grid-template-columns: max-content auto; column-gap: 3ch; row-gap: 0.25rem; }
+  .row { display: contents; }
+  .cmd { white-space: pre; }
+}
+</style>
+</head>
+<body>
+<main>
+<header><h1>tunn.sh</h1> — end-to-end encrypted SSH to your machines, wherever they are.</header>
+<div class="session">
+<div class="row"><code class="cmd"><span class="ps">$ </span><span>ssh tunn.sh</span></code><span class="note"># the room TUI</span></div>
+<div class="row"><code class="cmd"><span class="ps">$ </span><span>ssh tunn.sh connect | sh</span></code><span class="note"># enroll this machine</span></div>
+<div class="row"><code class="cmd"><span class="ps">$ </span><span>ssh -J tunn.sh &lt;node&gt;</span></code><span class="note"># reach a node from anywhere</span></div>
+<div class="row"><code class="cmd"><span class="ps">$ </span><span>ssh -L 3000:127.0.0.1:3000 -J tunn.sh &lt;node&gt;</span></code><span class="note"># a local app on the node</span></div>
+</div>
+<footer><p class="note"># no account, no signup — your SSH key is the identity</p></footer>
+</main>
+</body>
+</html>
