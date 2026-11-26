@@ -1,5 +1,6 @@
 import { useEffect, useLayoutEffect, useMemo, useRef, useState } from "preact/hooks";
 import { basename, dirname, type Entry, join, NO_SUCH_FILE, type Sftp, SftpError } from "../net/sftp";
+import type { ExecResult } from "../net/exec";
 import { ago, kindOf, size, tilde } from "./fmt";
 import { Icon } from "./icons";
 import { Viewer } from "./Viewer";
@@ -9,6 +10,10 @@ type Tab = "browse" | "docs";
 export interface FilesProps {
   node: string;
   sftp: () => Promise<Sftp>;
+  /** The terminal's folder, when it can say (frame 13); "" for an old node. */
+  terminalCwd?: () => Promise<string>;
+  /** Runs one command on the node (frame 14); absent for an old node. */
+  exec?: (cmd: string) => Promise<ExecResult>;
   touch: boolean;
   onClose: () => void;
   /** Puts a path where the typing goes (the input line or the terminal). */
@@ -40,8 +45,12 @@ export function Files(p: FilesProps) {
         const h = await s.realpath(".");
         if (!alive) return;
         setHome(h);
+        // Where the terminal is, then the last folder here, then home.
+        const isDir = async (d: string | null) => (d && (await s.stat(d).then(() => true, () => false)) ? d : "");
+        const live = p.terminalCwd ? await p.terminalCwd().catch(() => "") : "";
+        if (!alive) return;
         const last = localStorage.getItem(cwdKey(p.node));
-        setCwd(last && (await s.stat(last).then(() => true, () => false)) ? last : h);
+        setCwd((await isDir(live)) || (await isDir(last)) || h);
       },
       (e) => alive && setError((e as Error).message),
     );
@@ -405,44 +414,124 @@ interface Doc {
 const SKIP = new Set(
   "node_modules vendor dist build out target coverage __pycache__ venv Library Applications Pictures Movies Music".split(" "),
 );
-const MAX_DIRS = 3000;
-const MAX_DEPTH = 8;
+/** The limits a walk keeps, as Ovis's does: a big tree answers with its first slice, marked partial. */
+const MAX_ENTRIES = 5000; // folders and Markdown files the walk counts
+const MAX_DEPTH = 6;
+const MAX_FOLDER = 1000; // Markdown files taken from one folder
+const MAX_DOCS = 500; // documents a scan returns
+const MAX_MS = 8000; // wall clock, so a slow mount cannot hold the panel
+const MD = /\.(?:md|markdown)$/i;
 const scans = new Map<string, { docs: Doc[]; at: number; partial: boolean }>();
 
-async function scan(
+/** A path as one shell word, for a git invocation. */
+const shellWord = (p: string) => (/^[\w@%+=:,./-]+$/.test(p) ? p : `'${p.replace(/'/g, `'\\''`)}'`);
+
+/** One Markdown file under root, from its path relative to root. */
+function doc(root: string, rel: string, mtime: number): Doc {
+  const cut = rel.lastIndexOf("/");
+  return { path: join(root, rel), name: cut < 0 ? rel : rel.slice(cut + 1), dir: cut < 0 ? "" : rel.slice(0, cut), mtime };
+}
+
+/**
+ * A repository answers at once: git lists the files it does not ignore, and
+ * only the Markdown are kept and asked their age. Null when the folder is no
+ * repository (or git is absent), so the walk runs.
+ */
+async function gitDocs(
+  s: Sftp,
+  exec: (cmd: string) => Promise<ExecResult>,
+  root: string,
+  onProgress: (docs: number) => void,
+  alive: () => boolean,
+): Promise<{ docs: Doc[]; partial: boolean } | null> {
+  let r: ExecResult;
+  try {
+    r = await exec(`git -C ${shellWord(root)} ls-files -z -co --exclude-standard`);
+  } catch {
+    return null;
+  }
+  if (r.code !== 0) return null;
+  const names = r.out.split("\0").filter((n) => n !== "" && MD.test(n));
+  const docs: Doc[] = [];
+  let i = 0;
+  const worker = async () => {
+    while (i < names.length && docs.length < MAX_DOCS && alive()) {
+      const rel = names[i++];
+      const a = await s.stat(join(root, rel)).catch(() => null);
+      if (!a) continue;
+      docs.push(doc(root, rel, a.mtime ?? 0));
+      onProgress(docs.length);
+    }
+  };
+  await Promise.all(Array.from({ length: 6 }, worker));
+  return { docs, partial: names.length > docs.length };
+}
+
+/**
+ * Breadth first under the limits above: only Markdown counts toward the
+ * budget, so a folder of other files cannot crowd documents out.
+ */
+async function walkDocs(
   s: Sftp,
   root: string,
   onProgress: (dirs: number, docs: number) => void,
   alive: () => boolean,
 ): Promise<{ docs: Doc[]; partial: boolean }> {
   const docs: Doc[] = [];
-  let dirs = 0;
+  const until = Date.now() + MAX_MS;
+  let entries = 0;
+  let cut = false;
   let level = [root];
-  for (let depth = 0; depth <= MAX_DEPTH && level.length && alive(); depth++) {
+  const spent = () => entries >= MAX_ENTRIES || Date.now() >= until || !alive();
+  for (let depth = 0; depth <= MAX_DEPTH && level.length; depth++) {
     const next: string[] = [];
     let i = 0;
     const worker = async () => {
-      while (i < level.length && dirs < MAX_DIRS && alive()) {
+      while (i < level.length && !spent()) {
         const dir = level[i++];
-        dirs++;
+        entries++;
         const es = await s.list(dir).catch(() => [] as Entry[]);
+        let taken = 0;
         for (const e of es) {
+          if (spent()) {
+            cut = true;
+            break;
+          }
           if (e.name.startsWith(".")) continue;
           if (e.dir) {
             if (!e.link && !SKIP.has(e.name)) next.push(join(dir, e.name));
-          } else if (kindOf(e.name) === "md") {
-            const rel = dir === root ? "" : dir.slice(root.length + (root === "/" ? 0 : 1));
-            docs.push({ path: join(dir, e.name), name: e.name, dir: rel, mtime: e.mtime });
+          } else if (MD.test(e.name)) {
+            if (taken >= MAX_FOLDER || docs.length >= MAX_DOCS) {
+              cut = true;
+              continue;
+            }
+            entries++;
+            taken++;
+            const rel = dir === root ? e.name : dir.slice(root.length + (root === "/" ? 0 : 1)) + "/" + e.name;
+            docs.push(doc(root, rel, e.mtime));
           }
         }
-        onProgress(dirs, docs.length);
+        onProgress(entries, docs.length);
       }
     };
     await Promise.all(Array.from({ length: 6 }, worker));
-    if (dirs >= MAX_DIRS) return { docs, partial: true };
     level = next;
   }
-  return { docs, partial: level.length > 0 };
+  return { docs, partial: cut || level.length > 0 || docs.length >= MAX_DOCS };
+}
+
+async function scan(
+  s: Sftp,
+  root: string,
+  exec: ((cmd: string) => Promise<ExecResult>) | undefined,
+  onProgress: (dirs: number, docs: number) => void,
+  alive: () => boolean,
+): Promise<{ docs: Doc[]; partial: boolean }> {
+  if (exec) {
+    const git = await gitDocs(s, exec, root, (n) => onProgress(0, n), alive);
+    if (git) return git;
+  }
+  return walkDocs(s, root, onProgress, alive);
 }
 
 function Docs(p: FilesProps & { home: string; root: string; open: (path: string) => void }) {
@@ -459,7 +548,7 @@ function Docs(p: FilesProps & { home: string; root: string; open: (path: string)
     setProgress("Looking…");
     p.sftp()
       .then((s) =>
-        scan(s, p.root, (d, n) => alive && setProgress(`Looked in ${d} folders · ${n} found`), () => alive),
+        scan(s, p.root, p.exec, (d, n) => alive && setProgress(`Looked in ${d} folders · ${n} found`), () => alive),
       )
       .then(
         (r) => {

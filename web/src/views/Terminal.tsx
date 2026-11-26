@@ -3,6 +3,7 @@ import { checkPin, type Device, repin } from "../crypto/device";
 import { TOUCH, useMedia, useVisualViewport } from "../media";
 import { TermSession } from "../net/relay";
 import { Sftp } from "../net/sftp";
+import { runExec, type ExecResult } from "../net/exec";
 import { saveUpload, sweepUploads } from "../net/uploads";
 import type { Msg, Node } from "../proto/webproto";
 import { navigate, onLinkClick } from "../router";
@@ -42,6 +43,7 @@ export function Terminal(p: { name: string; room: Msg; device: Device; relay: st
   const timer = useRef<number | undefined>(undefined);
   const retry = useRef(0);
   const used = useRef(false); // a session ran in this widget before
+  const liveCwd = useRef(""); // the shell's own report (OSC 7), when it sends one
   const disposed = useRef(false);
   const roomRef = useRef(p.room);
   roomRef.current = p.room;
@@ -86,6 +88,13 @@ export function Terminal(p: { name: string; room: Msg; device: Device; relay: st
       f.then((s) => (s.onClose = forget), forget);
     }
     return files.current;
+  }
+
+  // One command per stream, what `ssh <node> <command>` runs.
+  function execCmd(command: string): Promise<ExecResult> {
+    const cur = node();
+    if (!cur?.host_key || statusRef.current !== "open") return Promise.reject(new Error("not connected"));
+    return runExec(p.relay, p.device, cur.name, cur.host_key, command);
   }
 
   const node = (): Node | undefined => roomRef.current.nodes?.find((n) => n.name === p.name);
@@ -160,6 +169,9 @@ export function Terminal(p: { name: string; room: Msg; device: Device; relay: st
       },
       onTitle: (title) => {
         document.title = title ? `${title} · ${p.name}` : p.name;
+      },
+      onCwd: (path) => {
+        liveCwd.current = path;
       },
       mods: () => latchedMods(latchRef.current),
       onModsUsed: () => setLatches(releaseOnce),
@@ -571,6 +583,11 @@ export function Terminal(p: { name: string; room: Msg; device: Device; relay: st
         <Files
           node={p.name}
           sftp={sftp}
+          exec={execCmd}
+          terminalCwd={() => {
+            const reported = liveCwd.current;
+            return reported ? Promise.resolve(reported) : sess.current?.cwd() ?? Promise.resolve("");
+          }}
           touch={touch}
           onClose={closeFiles}
           onInsert={(path) => {

@@ -29,6 +29,8 @@ export interface TerminalOptions {
   onData: (b: Uint8Array) => void;
   onResize: (s: Size) => void;
   onTitle?: (t: string) => void;
+  /** The folder the shell reported (OSC 7), live; "" when it clears. */
+  onCwd?: (path: string) => void;
   /** Sticky modifiers from the key bar, applied to the next key typed on any keyboard. */
   mods?: () => Mods;
   /** A typed key consumed the sticky modifiers. */
@@ -65,6 +67,18 @@ export const FONT_MIN = 9;
 export const FONT_MAX = 24;
 export const clampFont = (px: number) => Math.round(Math.min(FONT_MAX, Math.max(FONT_MIN, px)));
 
+/** A shell-reported OSC 7 URI as a path; "" when empty or not a file URI. */
+function cwdOf(uri: string): string {
+  if (!uri) return "";
+  try {
+    const u = new URL(uri);
+    if (u.protocol !== "file:") return "";
+    return decodeURIComponent(u.pathname);
+  } catch {
+    return "";
+  }
+}
+
 export async function createTerminal(el: HTMLElement, o: TerminalOptions): Promise<Terminal> {
   const core = await ghostty();
   if (o.fontSize) el.style.setProperty("--term-font-size", `${clampFont(o.fontSize)}px`);
@@ -76,6 +90,7 @@ export async function createTerminal(el: HTMLElement, o: TerminalOptions): Promi
     onBinary: (b) => o.onData(b),
     onResize: (cols, rows) => o.onResize({ cols, rows }),
     onTitle: o.onTitle,
+    onWorkingDirectory: (uri) => o.onCwd?.(cwdOf(uri)),
     // OSC 52 from the remote: copy only while this page is focused.
     onClipboardWrite: (text) => {
       if (document.hasFocus()) void navigator.clipboard?.writeText(text).catch(() => {});
