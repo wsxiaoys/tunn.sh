@@ -69,14 +69,71 @@ data — the blind-relay property holds.
 
 ### Command shape
 
-Unchanged UX: `ssh -J tunn.sh <node>` becomes direct-first with relay
-fallback; the ProxyCommand underneath does the gathering and racing.
+Same UX, different plumbing: `node+<name>` becomes direct-first with relay
+fallback, and the `ProxyCommand` underneath does the gathering and racing.
+
+Today the managed block in `internal/node/sshconfig.go` uses **ProxyJump**:
+ssh opens a real SSH connection to the relay and sends it a `direct-tcpip`
+channel for the node (`server.go`), which relays to the node's sshd. There is
+no client-side decision to make, so there is nowhere to race. Direct-first
+replaces that jump with a ProxyCommand that owns the transport:
+
+```sshconfig
+# >>> tunn.sh connect (managed) >>>
+Host node+*
+  ProxyCommand tunn dial --to %h
+  IdentityFile ~/.ssh/id_ed25519
+# <<< tunn.sh connect (managed) <<<
+```
+
+`%h` is what ssh was asked for, i.e. literally `node+macbook`; the dialer
+strips the prefix. The inner target is always the node's SSH stream (the
+relayed path ignores the dest port), so no `%p` is needed for the happy path.
 
 ```sh
-ssh -J tunn.sh macbook
+ssh node+macbook
 # internally: gather -> signal -> race direct candidates -> else relay
-# prints "direct <addr>" or "relayed via tunn.sh"
+# stderr: "direct 192.168.1.20:51820" or "relayed via tunn.sh"
 ```
+
+The ProxyCommand contract is what constrains the implementation:
+
+- **stdin/stdout** are the byte stream to the target's port 22; they must be
+  byte-transparent. Nothing may be printed to stdout.
+- **stderr** is the diagnostic channel: that is where
+  `direct <addr>` / `relayed via tunn.sh` goes.
+- exit **255** on failure (ssh's "connection failed" convention); do not
+  daemonize, ssh kills the process with the session.
+
+So the dialer is gather -> signal -> race -> bridge. The relay leg is opened
+immediately and kept warm, so fallback costs nothing in the common case; a
+losing direct candidate is simply discarded. Direct legs are QUIC (the
+punching/framing socket), the relay leg is the existing SSH path, and both
+end up as a stream fed to `innerServer.serveConn` on the far side.
+
+```go
+// tunn dial --to node+macbook
+ctrl  := connectControl(server)     // existing authenticated channel
+cands := ctrl.Exchange(target)      // host/srflx/v6 candidates + punch params
+relay := dialRelay(target)          // warm fallback: direct-tcpip to tunn.sh
+direct := raceCandidates(cands)     // QUIC dials, first to complete wins
+conn  := firstOf(direct, relay)     // whichever finishes first
+
+fmt.Fprintf(os.Stderr, "%s\n", conn.Describe())
+go io.Copy(conn, os.Stdin)
+_, err := io.Copy(os.Stdout, conn)
+return err
+```
+
+**Caveat — `ssh -J tunn.sh <node>` cannot stay literal.** A ProxyCommand
+never sees the final destination: under `-J tunn.sh macbook`, ssh spawns the
+jump via `Host tunn.sh` (which only receives `tunn.sh`), and `macbook` only
+appears afterwards as a `direct-tcpip` channel over that connection. So
+"`-J` unchanged" and "the ProxyCommand races" are mutually exclusive unless
+the jump itself is made local (a `tunn jump` mini-SSH server that terminates
+the client and races inside its `direct-tcpip` handler). Prefer the clean
+break: make `node+<name>` the direct-first form and leave `ssh -J tunn.sh
+<node>` as the relay-only path.
 
 `tunn info` / TUI could report per node: `direct (v6)` / `direct (srflx)` /
 `relayed` / `symmetric NAT`.
