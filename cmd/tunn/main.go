@@ -92,7 +92,7 @@ func main() {
 			what = cfg.Shell
 			reinstall = "ssh tunn.sh connect --daemon --shell '" + cfg.Shell + "' | sh"
 		}
-		fmt.Fprintf(os.Stderr, "✔ installed %s\n  starts at login · reconnects automatically\n  `ssh tunn.sh <node>` runs: %s\n  re-install without prompts: %s\n", path, what, reinstall)
+		fmt.Fprintf(os.Stderr, "✔ installed %s\n  starts at login · reconnects automatically\n  `ssh -J tunn.sh <node>` runs: %s\n  re-install without prompts: %s\n", path, what, reinstall)
 		return
 	}
 
