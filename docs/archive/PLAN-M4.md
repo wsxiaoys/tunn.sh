@@ -1,6 +1,10 @@
-# PLAN — tunn.sh (M4)
+# PLAN — tunn.sh (M4, archived)
 
-Status: **M4.1 + M4.2 shipped** (local app detection removed) · builds on [`archive/PLAN-M3.md`](archive/PLAN-M3.md) ·
+> **Archived.** M4.1–M4.3 implemented. Kept for history. There is no active
+> milestone plan right now; [`../M-edge-network.md`](../M-edge-network.md) is a
+> draft, unscheduled roadmap.
+
+Status: **M4.1–M4.3 shipped** (local app detection removed) · builds on [`PLAN-M3.md`](PLAN-M3.md) ·
 Last updated: 2026-11-25
 
 No backward compatibility (as in M2 / M3): protocol, room files and CLI are a
@@ -26,7 +30,7 @@ app detection was removed; a node forwards `ssh -L` to any loopback port (§7).
 desktop browser, but nothing stops a phone browser: pairing by QR, the room
 view and terminals work there too. Mobile gets no dedicated work in M4 (no
 key bar, no touch layout), only "doesn't break" (§8). herdr's rich API,
-native apps and P2P stay out of scope ([`BACKLOG.md`](BACKLOG.md)).
+native apps and P2P stay out of scope ([`../BACKLOG.md`](../BACKLOG.md)).
 
 ---
 
@@ -250,7 +254,7 @@ traffic.
 
 Opening a node's web UI from the browser itself (a `*.relay.tunn.sh` gateway)
 was designed as M4.3 and moved to the backlog (M4-D8); options and the
-gateway's risk model are in [`BACKLOG.md`](BACKLOG.md) ("Apps in the browser").
+gateway's risk model are in [`../BACKLOG.md`](../BACKLOG.md) ("Apps in the browser").
 
 ---
 
@@ -288,7 +292,7 @@ works: scan the TUI's QR code, approve, and use the room view and terminals. M4 
   Fly's free shared IPv4, unlike the raw-TCP SSH port.
 - **DNS** (Cloudflare, `cf dns records create`): `relay` A/AAAA → the Fly
   app (not proxied), `app` CNAME → `tunn-app.pages.dev`. Runbook:
-  [`DEPLOY.md`](DEPLOY.md) §7.
+  [`../DEPLOY.md`](../DEPLOY.md) §7.
 - Health: the existing TCP check on 22, plus an HTTP `/healthz` on the relay.
 
 ---
