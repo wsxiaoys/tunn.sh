@@ -62,28 +62,6 @@ func truncate(s string, w int) string {
 	return string(r) + "…"
 }
 
-// wrapText breaks s into lines of at most w display columns. It never drops
-// content and returns s unchanged when it already fits.
-func wrapText(s string, w int) []string {
-	if w <= 0 || lipgloss.Width(s) <= w {
-		return []string{s}
-	}
-	var lines []string
-	r := []rune(s)
-	for len(r) > 0 {
-		i := 0
-		for i < len(r) && lipgloss.Width(string(r[:i+1])) <= w {
-			i++
-		}
-		if i == 0 {
-			i = 1
-		}
-		lines = append(lines, string(r[:i]))
-		r = r[i:]
-	}
-	return lines
-}
-
 // height is the number of display lines in s.
 func height(s string) int {
 	if s == "" {
