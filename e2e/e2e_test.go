@@ -10,6 +10,7 @@ import (
 	"bytes"
 	"context"
 	"encoding/json"
+	"errors"
 	"fmt"
 	"io"
 	"net"
@@ -93,6 +94,29 @@ func freePort(t *testing.T) int {
 	}
 	defer l.Close()
 	return l.Addr().(*net.TCPAddr).Port
+}
+
+// waitGrace bounds how long a harness command may keep its stdout/stderr pipes
+// open after it exits or its context is done. A grandchild (rsync's ssh, say)
+// that outlives the killed `sh -c` otherwise holds the pipe open and blocks
+// cmd.Wait forever — the CI 10m package timeout (M5).
+const waitGrace = 5 * time.Second
+
+// boundedCmd is exec.CommandContext with the whole process tree taken down on
+// cancel: the child leads its own process group, and a cancel SIGKILLs the
+// group rather than only the direct child. WaitDelay then bounds Wait even if a
+// grandchild survives and keeps the pipes open.
+func boundedCmd(ctx context.Context, name string, args ...string) *exec.Cmd {
+	cmd := exec.CommandContext(ctx, name, args...)
+	cmd.SysProcAttr = &syscall.SysProcAttr{Setpgid: true}
+	cmd.Cancel = func() error {
+		if err := syscall.Kill(-cmd.Process.Pid, syscall.SIGKILL); err != syscall.ESRCH {
+			return err
+		}
+		return os.ErrProcessDone
+	}
+	cmd.WaitDelay = waitGrace
+	return cmd
 }
 
 // member is a room-file member (M2 format).
@@ -258,6 +282,7 @@ func (m *mesh) connectArgs(id, flags string, extraEnv ...string) *exec.Cmd {
 	cmd.Env = append(cmd.Env, extraEnv...)
 	cmd.Stdout, cmd.Stderr = log, log
 	cmd.SysProcAttr = &syscall.SysProcAttr{Setpgid: true}
+	cmd.WaitDelay = waitGrace
 	if err := cmd.Start(); err != nil {
 		m.t.Fatal(err)
 	}
@@ -288,18 +313,30 @@ func (m *mesh) run(id, tool string, stdin string, args ...string) result {
 	m.t.Helper()
 	ctx, cancel := context.WithTimeout(context.Background(), 30*time.Second)
 	defer cancel()
-	cmd := exec.CommandContext(ctx, tool, append([]string{"-F", m.cfg[id]}, args...)...)
+	cmd := boundedCmd(ctx, tool, append([]string{"-F", m.cfg[id]}, args...)...)
 	var out, errb bytes.Buffer
 	cmd.Stdout, cmd.Stderr = &out, &errb
 	if stdin != "" {
 		cmd.Stdin = strings.NewReader(stdin)
 	}
-	err := cmd.Run()
+	return finish(m.t, cmd, tool, args, &out, &errb)
+}
+
+// finish runs cmd and classifies its outcome. ErrWaitDelay after a clean exit
+// means the command itself succeeded but a grandchild held the pipes open, so
+// it is not a failure.
+func finish(t *testing.T, cmd *exec.Cmd, tool string, args []string, out, errb *bytes.Buffer) result {
+	t.Helper()
 	code := 0
-	if ee, ok := err.(*exec.ExitError); ok {
-		code = ee.ExitCode()
-	} else if err != nil {
-		m.t.Fatalf("%s %v: %v", tool, args, err)
+	switch err := cmd.Run(); {
+	case err == nil, errors.Is(err, exec.ErrWaitDelay):
+	default:
+		var ee *exec.ExitError
+		if errors.As(err, &ee) {
+			code = ee.ExitCode()
+		} else {
+			t.Fatalf("%s %v: %v", tool, args, err)
+		}
 	}
 	return result{out.String(), errb.String(), code}
 }
@@ -312,21 +349,14 @@ func (m *mesh) runHome(id, tool, stdin string, args ...string) result {
 	ctx, cancel := context.WithTimeout(context.Background(), 30*time.Second)
 	defer cancel()
 	home := filepath.Join(m.dir, "home-"+id)
-	cmd := exec.CommandContext(ctx, tool, args...)
+	cmd := boundedCmd(ctx, tool, args...)
 	cmd.Env = append(os.Environ(), "HOME="+home, "PATH="+filepath.Join(home, "bin")+":"+os.Getenv("PATH"))
 	var out, errb bytes.Buffer
 	cmd.Stdout, cmd.Stderr = &out, &errb
 	if stdin != "" {
 		cmd.Stdin = strings.NewReader(stdin)
 	}
-	err := cmd.Run()
-	code := 0
-	if ee, ok := err.(*exec.ExitError); ok {
-		code = ee.ExitCode()
-	} else if err != nil {
-		m.t.Fatalf("%s %v: %v", tool, args, err)
-	}
-	return result{out.String(), errb.String(), code}
+	return finish(m.t, cmd, tool, args, &out, &errb)
 }
 
 func run(t *testing.T, name string, args ...string) {
@@ -717,5 +747,33 @@ func TestLoopbackForward(t *testing.T) {
 			t.Fatalf("ssh -L never worked: %v\n%s", err, errb.String())
 		}
 		time.Sleep(100 * time.Millisecond)
+	}
+}
+
+// TestBoundedCommand is the regression guard for the M5 CI hang: a direct
+// child exits but a grandchild keeps the stdout pipe open (rsync's ssh
+// outliving the killed `sh -c`). Wait must return after WaitDelay instead of
+// blocking to the 10m package timeout.
+func TestBoundedCommand(t *testing.T) {
+	ctx, cancel := context.WithTimeout(context.Background(), 30*time.Second)
+	defer cancel()
+	cmd := boundedCmd(ctx, "sh", "-c", "sleep 300 & echo done")
+	t.Cleanup(func() {
+		if cmd.Process != nil {
+			syscall.Kill(-cmd.Process.Pid, syscall.SIGKILL) // reap the orphan
+		}
+	})
+	var out bytes.Buffer
+	cmd.Stdout = &out
+	start := time.Now()
+	err := cmd.Run()
+	if err != nil && !errors.Is(err, exec.ErrWaitDelay) {
+		t.Fatalf("Run: %v", err)
+	}
+	if d := time.Since(start); d > 2*waitGrace {
+		t.Fatalf("Wait blocked %s; WaitDelay (%s) did not bound it", d, waitGrace)
+	}
+	if !strings.Contains(out.String(), "done") {
+		t.Fatalf("stdout: %q", out.String())
 	}
 }
