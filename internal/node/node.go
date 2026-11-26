@@ -226,9 +226,7 @@ func handshake(sess *yamux.Session, cfg Config, srv *innerServer, connected *boo
 
 	if upgradeAvailable(w.Build) {
 		fmt.Fprintf(cfg.Log, "tunn.sh: the server serves a newer client (%s…); upgrading\n", sumPrefix(w.Build))
-		if err := reinstall(cfg); err != nil {
-			fmt.Fprintf(cfg.Log, "tunn.sh: upgrade: %v\n", err)
-		}
+		reinstall(cfg)
 	}
 
 	fatal := make(chan error, 1)
@@ -295,21 +293,42 @@ func upgradeAvailable(build string) bool {
 	return os.Getenv(daemonEnv) == "1" && build != "" && build != selfBuild()
 }
 
+// reinstallOnce runs the upgrade at most once per process: on success the
+// bootstrapper replaces us, so there is no later call.
+var reinstallOnce sync.Once
+
 // reinstall re-runs the server's bootstrapper (`ssh <server> connect --daemon
 // | sh`), which fetches the client the server now serves, repoints the symlink
 // and rewrites the unit. It runs in its own session: the service restart it
 // triggers would otherwise kill the very process running it.
-func reinstall(cfg Config) error {
-	cmd := exec.Command("/bin/sh", "-c", reinstallCommand(cfg))
-	cmd.Env = os.Environ()
-	cmd.Stdout = cfg.Log
-	cmd.Stderr = cfg.Log
-	cmd.SysProcAttr = &syscall.SysProcAttr{Setsid: true}
-	if err := cmd.Start(); err != nil {
-		return err
-	}
-	go func() { _ = cmd.Wait() }()
-	return nil
+//
+// On success the bootstrapper execs the new client, which replaces this
+// process. If it exits first, the fetch failed — a server mid-restart, say —
+// so retry with backoff rather than leave the node on the old build until its
+// next reconnect (the check only runs on connect).
+func reinstall(cfg Config) {
+	reinstallOnce.Do(func() {
+		go func() {
+			backoff := 2 * time.Second
+			for {
+				cmd := exec.Command("/bin/sh", "-c", reinstallCommand(cfg))
+				cmd.Env = os.Environ()
+				cmd.Stdout = cfg.Log
+				cmd.Stderr = cfg.Log
+				cmd.SysProcAttr = &syscall.SysProcAttr{Setsid: true}
+				err := cmd.Start()
+				if err == nil {
+					err = cmd.Wait() // blocks while the fresh client runs
+					if err == nil {
+						return
+					}
+				}
+				fmt.Fprintf(cfg.Log, "tunn.sh: upgrade: %v; retrying in %s\n", err, backoff)
+				time.Sleep(backoff)
+				backoff = min(backoff*2, 30*time.Second)
+			}
+		}()
+	})
 }
 
 // reinstallCommand is the bootstrapper re-run: `ssh <server> connect --daemon
