@@ -1,4 +1,4 @@
-import { type ChildProcess, spawn } from "node:child_process";
+import { type ChildProcess, execFileSync, spawn } from "node:child_process";
 import { mkdirSync, mkdtempSync, readFileSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
@@ -28,6 +28,20 @@ writeFileSync(join(home, "proj/docs/guide.md"), "# The guide\n\nStep one.\n");
 writeFileSync(join(home, "proj/node_modules/dep/README.md"), "# a dependency\n");
 writeFileSync(join(home, "proj/main.go"), "package main\n\nfunc main() {}\n");
 writeFileSync(join(home, "proj/pic.png"), PNG);
+// A git repository, so the Changes tab has a branch and something to show.
+writeFileSync(join(home, "proj/.gitignore"), "node_modules/\n");
+writeFileSync(join(home, "proj/todo.txt"), "one\n");
+const g = (...a: string[]) =>
+  execFileSync(
+    "git",
+    ["-C", join(home, "proj"), "-c", "init.defaultBranch=main", "-c", "user.email=e2e@tunn.sh", "-c", "user.name=e2e", ...a],
+    { stdio: "ignore" },
+  );
+g("init");
+g("add", ".gitignore", "README.md", "docs/guide.md", "main.go", "pic.png", "todo.txt");
+g("commit", "-m", "first");
+writeFileSync(join(home, "proj/todo.txt"), "two\n"); // a work-tree change
+writeFileSync(join(home, "proj/notes.txt"), "scratch\n"); // untracked
 test.use({ ...devices["iPhone 13"], browserName: "chromium" });
 
 test.beforeAll(async () => {
@@ -200,6 +214,17 @@ test("phone: install, key bar, input line, swipe", async ({ page }) => {
   await expect(files.locator(".row.doc")).toHaveCount(2); // not node_modules
   await expect(files.locator(".row.doc").first()).toContainText(/README\.md|guide\.md/);
   await shot("files-docs");
+  // Changes: the branch, sections, and a file's diff, read through the node's exec.
+  await files.getByRole("tab", { name: "Changes" }).tap();
+  await expect(files.locator(".repo-branch .branch")).toHaveText("main", { timeout: 20_000 });
+  await expect(files.locator(".sect span:first-child")).toHaveText(["Changes", "Untracked"]);
+  await expect(files.locator(".row.change")).toHaveCount(2);
+  await shot("files-changes");
+  await files.locator(".row.change").filter({ hasText: "todo.txt" }).tap();
+  await expect(files.locator(".diff-layer")).toContainText("+two");
+  await shot("files-diff");
+  await files.getByRole("button", { name: "Close diff" }).tap();
+  await expect(files.locator(".diff-layer")).toHaveCount(0);
   await files.getByRole("tab", { name: "Browse" }).tap();
   // A folder's path goes to the input line, and the panel closes.
   await files.getByRole("button", { name: "Insert folder path in terminal" }).tap();
