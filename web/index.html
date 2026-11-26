@@ -6,6 +6,25 @@
     <meta name="referrer" content="no-referrer" />
     <meta name="theme-color" content="#161616" media="(prefers-color-scheme: dark)" />
     <meta name="theme-color" content="#f6f6f4" media="(prefers-color-scheme: light)" />
+    <!-- Light/dark before first paint: a stored choice wins, else the system's.
+         The #tc meta is last, so it overrides the two media-query defaults. -->
+    <script>
+      (function () {
+        var theme;
+        try {
+          var p = localStorage.getItem("tunn.theme");
+          theme = p === "light" || p === "dark" ? p : matchMedia("(prefers-color-scheme: light)").matches ? "light" : "dark";
+        } catch (e) {
+          theme = "dark";
+        }
+        document.documentElement.dataset.theme = theme;
+        var m = document.createElement("meta");
+        m.id = "tc";
+        m.name = "theme-color";
+        m.content = theme === "light" ? "#f6f6f4" : "#161616";
+        document.head.appendChild(m);
+      })();
+    </script>
     <link rel="manifest" href="/manifest.webmanifest" />
     <link rel="icon" href="/icon.svg" type="image/svg+xml" />
     <!-- iOS Home Screen: its own icon and title, standalone even without the manifest -->

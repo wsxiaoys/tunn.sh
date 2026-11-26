@@ -11,6 +11,7 @@ import { navigate, onLinkClick } from "../router";
 import { muxer } from "../shell";
 import { type Key, type Latches, latchedMods, NO_LATCHES, nextLatch, releaseOnce } from "../term/keys";
 import { clampFont, createTerminal, type Terminal as Widget } from "../term/terminal";
+import { toggleTheme, useTheme } from "../theme";
 import { Files, debugCaches, lastCwd, prefetchRepo } from "./Files";
 import { gitCmd } from "./changes";
 import { Icon } from "./icons";
@@ -79,6 +80,7 @@ export function Terminal(p: { name: string; room: Msg; device: Device; relay: st
   const [dir, setDir] = useState(""); // the shell's folder, for the status bar
   const [branch, setBranch] = useState(""); // git branch under it
   const [stats, setStats] = useState<SysStats | null>(null); // cpu/mem/disk sample
+  const { theme } = useTheme();
   const branchCache = useRef(new Map<string, string>());
 
   // One file session per page, opened on first use (attach, the files panel).
@@ -429,6 +431,15 @@ export function Terminal(p: { name: string; room: Msg; device: Device; relay: st
     else widget.current?.paste(w);
   }
 
+  async function copyPath(path: string) {
+    try {
+      await navigator.clipboard.writeText(path);
+      setNote("Path copied");
+    } catch {
+      setNote("Couldn't copy the path");
+    }
+  }
+
   function openFiles() {
     if (statusRef.current !== "open") return setNote("Not connected");
     (document.activeElement as HTMLElement | null)?.blur(); // keys go to the panel, not the shell
@@ -556,48 +567,90 @@ export function Terminal(p: { name: string; room: Msg; device: Device; relay: st
     <div class={"termpage" + (touch ? " touch" : "") + (keyboard ? " kb" : "")} ref={page}>
       {touch && (
         <header class="termbar">
-          <a href="/" class="back" aria-label="All nodes" onClick={(e) => onLinkClick(e, "/")}>
-            <Icon name="chevron-left" />
-          </a>
-          <span class={"dot " + badge.cls} aria-hidden="true" />
-          <span class="title">
-            <span class="name">{p.name}</span>
-            <span class={"sub " + badge.cls}>{status === "open" ? (mux ?? "end-to-end") : badge.text}</span>
-          </span>
-          <span class="spacer" />
-          <button
-            type="button"
-            class="tb"
-            aria-label="Files"
-            onPointerDown={(e) => e.preventDefault()}
-            onClick={openFiles}
-          >
-            <Icon name="folder" />
-          </button>
-          <button
-            type="button"
-            class="tb"
-            aria-label="Input line"
-            aria-pressed={line}
-            onPointerDown={(e) => e.preventDefault()}
-            onClick={toggleLine}
-          >
-            <Icon name="line" />
-          </button>
-          <button
-            type="button"
-            class="tb"
-            aria-label="More"
-            aria-expanded={menu}
-            aria-haspopup="menu"
-            onPointerDown={(e) => e.preventDefault()}
-            onClick={() => {
-              setFontPx(currentFont()); // as it is now: a pinch may have changed it
-              setMenu((m) => !m);
-            }}
-          >
-            <Icon name="more" />
-          </button>
+          <div class="tb-main">
+            <a href="/" class="back" aria-label="All nodes" onClick={(e) => onLinkClick(e, "/")}>
+              <Icon name="chevron-left" />
+            </a>
+            <span class={"dot " + badge.cls} aria-hidden="true" />
+            <span class="title">
+              <span class="name">{p.name}</span>
+              <span class={"sub " + badge.cls}>{status === "open" ? (mux ?? "end-to-end") : badge.text}</span>
+            </span>
+            <span class="spacer" />
+            <button
+              type="button"
+              class="tb"
+              aria-label="Files"
+              onPointerDown={(e) => e.preventDefault()}
+              onClick={openFiles}
+            >
+              <Icon name="folder" />
+            </button>
+            <button
+              type="button"
+              class="tb"
+              aria-label="Input line"
+              aria-pressed={line}
+              onPointerDown={(e) => e.preventDefault()}
+              onClick={toggleLine}
+            >
+              <Icon name="line" />
+            </button>
+            <button
+              type="button"
+              class="tb"
+              aria-label={theme === "dark" ? "Light theme" : "Dark theme"}
+              title={theme === "dark" ? "Light theme" : "Dark theme"}
+              onPointerDown={(e) => e.preventDefault()}
+              onClick={() => toggleTheme()}
+            >
+              <Icon name={theme === "dark" ? "sun" : "moon"} />
+            </button>
+            <button
+              type="button"
+              class="tb"
+              aria-label="More"
+              aria-expanded={menu}
+              aria-haspopup="menu"
+              onPointerDown={(e) => e.preventDefault()}
+              onClick={() => {
+                setFontPx(currentFont()); // as it is now: a pinch may have changed it
+                setMenu((m) => !m);
+              }}
+            >
+              <Icon name="more" />
+            </button>
+          </div>
+          {status === "open" && (
+            <div class="termmeta">
+              <span class="meta-where">
+                {dir && (
+                  <button
+                    type="button"
+                    class="meta-path"
+                    title={`${dir} — tap to copy`}
+                    onPointerDown={(e) => e.preventDefault()}
+                    onClick={() => void copyPath(dir)}
+                  >
+                    <span>{baseName(dir)}</span>
+                  </button>
+                )}
+                {dir && branch && <span class="sep">›</span>}
+                {branch && (
+                  <span class="meta-branch" title={branch}>
+                    <Icon name="branch" />
+                    <span>{branch}</span>
+                  </span>
+                )}
+              </span>
+              <span class="spacer" />
+              <span class="stats">
+                <Stat label="CPU" value={stats?.cpu} />
+                <Stat label="Mem" value={stats?.mem} />
+                <Stat label="Disk" value={stats?.disk} />
+              </span>
+            </div>
+          )}
           {menu && (
             <>
               <div class="menu-scrim" onPointerDown={() => setMenu(false)} />
@@ -659,29 +712,53 @@ export function Terminal(p: { name: string; room: Msg; device: Device; relay: st
           <a href="/" class="th-back" aria-label="All nodes" title="All nodes" onClick={(e) => onLinkClick(e, "/")}>
             <Icon name="chevron-left" />
           </a>
-          <span class="th-name" title={p.name}>
-            <Icon name="monitor" />
-            <span>{p.name}</span>
-          </span>
-          {status === "open" && dir && (
-            <span class="th-dir" title={dir}>
-              <span class="sep">›</span>
-              <span>{baseName(dir)}</span>
+          <span class="th-div" />
+          <span class="th-id">
+            <span class={"dot " + badge.cls} aria-hidden="true" />
+            <span class="th-name" title={p.name}>
+              {p.name}
             </span>
-          )}
-          {status === "open" && branch && (
-            <span class="th-branch" title={branch}>
-              <Icon name="branch" />
-              <span>{branch}</span>
+          </span>
+          {status === "open" && (dir || branch) && (
+            <span class="th-where">
+              {dir && (
+                <button type="button" class="th-path" title={`${dir} — click to copy`} onClick={() => void copyPath(dir)}>
+                  <span>{baseName(dir)}</span>
+                </button>
+              )}
+              {dir && branch && <span class="sep">›</span>}
+              {branch && (
+                <span class="th-branch" title={branch}>
+                  <Icon name="branch" />
+                  <span>{branch}</span>
+                </span>
+              )}
             </span>
           )}
           <span class="spacer" />
           {status === "open" && (
-            <span class="th-stats">
-              CPU {pct(stats?.cpu)} · Memory {pct(stats?.mem)} · Disk {pct(stats?.disk)}
+            <span class="stats">
+              <Stat label="CPU" value={stats?.cpu} />
+              <Stat label="Mem" value={stats?.mem} />
+              <Stat label="Disk" value={stats?.disk} />
             </span>
           )}
-          <span class={"th-status badge " + badge.cls}>{badge.text}</span>
+          {status === "open" ? (
+            <span class="th-status badge ok">
+              <Icon name="lock" /> end-to-end
+            </span>
+          ) : (
+            <span class={"th-status badge " + badge.cls}>{badge.text}</span>
+          )}
+          <button
+            type="button"
+            class="th-theme"
+            aria-label={theme === "dark" ? "Switch to light theme" : "Switch to dark theme"}
+            title={theme === "dark" ? "Light theme" : "Dark theme"}
+            onClick={() => toggleTheme()}
+          >
+            <Icon name={theme === "dark" ? "sun" : "moon"} />
+          </button>
           <button
             type="button"
             class="th-files"
@@ -831,9 +908,26 @@ function baseName(p: string): string {
   return parts[parts.length - 1] ?? "/";
 }
 
-/** A percentage for the status bar; -1/undefined is unknown. */
-function pct(n: number | undefined): string {
-  return n === undefined || n < 0 ? "—" : `${n}%`;
+/** One resource as a tiny meter and a number, for the header. */
+function level(v: number | undefined): "ok" | "warn" | "bad" {
+  if (v === undefined || v < 0) return "ok";
+  if (v >= 90) return "bad";
+  if (v >= 70) return "warn";
+  return "ok";
+}
+
+function Stat({ label, value }: { label: string; value: number | undefined }) {
+  const known = value !== undefined && value >= 0;
+  const width = known ? Math.min(100, Math.max(0, value)) : 0;
+  return (
+    <span class={"stat " + level(value)} title={`${label} ${known ? `${value}%` : "unknown"}`}>
+      <span class="stat-label">{label}</span>
+      <span class="stat-meter">
+        <i style={{ width: `${width}%` }} />
+      </span>
+      <span class="stat-val">{known ? `${value}%` : "—"}</span>
+    </span>
+  );
 }
 
 function overlayFor(

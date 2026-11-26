@@ -46,9 +46,10 @@
   --term-color-14: #a0e8db;
   --term-color-15: #f5f5f5;
 }
-@media (prefers-color-scheme: light) {
-  :root,
-  .term.wterm {
+/* Explicit light: the same palette, chosen by the header toggle. System light
+   without a choice is resolved in JS (theme.ts) and also lands here. */
+:root[data-theme="light"],
+:root[data-theme="light"] .term.wterm {
   --bg: #f6f6f4;
   --panel: #ffffff;
   --line: #dadad6;
@@ -88,7 +89,6 @@
   --term-color-13: #a626a4;
   --term-color-14: #0184bc;
   --term-color-15: #1f1f1f;
-  }
 }
 * {
   box-sizing: border-box;
@@ -212,8 +212,30 @@ body::before {
   display: flex;
   align-items: center;
   gap: 10px;
-  padding: 10px 16px;
+  padding: 8px 14px;
   white-space: nowrap;
+}
+.home .theme-toggle {
+  display: grid;
+  place-items: center;
+  width: 32px;
+  height: 32px;
+  flex: none;
+  padding: 0;
+  border: 0;
+  border-radius: 8px;
+  background: transparent;
+  color: var(--muted);
+  cursor: pointer;
+}
+.home .theme-toggle:hover,
+.home .theme-toggle:focus-visible {
+  background: var(--sel);
+  color: var(--text);
+}
+.home .theme-toggle .icon-svg {
+  width: 17px;
+  height: 17px;
 }
 .home .nodes {
   list-style: none;
@@ -284,14 +306,14 @@ body::before {
 .badge {
   font-size: 12px;
 }
-/* desktop header: where the shell is, what the machine is doing, and files */
+/* desktop header: the node, where the shell is, what the machine is doing */
 .termhead {
   display: flex;
   align-items: center;
-  gap: 12px;
+  gap: 10px;
   flex: none;
-  height: 44px;
-  padding: 0 10px 0 6px;
+  height: 38px;
+  padding: 0 8px 0 6px;
   font-size: 12px;
   color: var(--muted);
   background: var(--panel);
@@ -305,20 +327,24 @@ body::before {
   flex: 1;
 }
 .termhead .th-back,
+.termhead .th-theme,
 .termhead .th-files {
   display: grid;
   place-items: center;
-  width: 32px;
-  height: 32px;
+  width: 28px;
+  height: 28px;
   flex: none;
   padding: 0;
   border: 0;
-  border-radius: 8px;
+  border-radius: 7px;
   background: transparent;
   color: var(--muted);
+  cursor: pointer;
 }
 .termhead .th-back:hover,
 .termhead .th-back:focus-visible,
+.termhead .th-theme:hover,
+.termhead .th-theme:focus-visible,
 .termhead .th-files:hover:not(:disabled),
 .termhead .th-files:focus-visible {
   background: var(--sel);
@@ -332,30 +358,192 @@ body::before {
   height: 16px;
   flex: none;
 }
-.termhead .th-name,
-.termhead .th-dir,
-.termhead .th-branch {
+/* a hairline between the back button and the node */
+.termhead .th-div {
+  flex: none;
+  width: 1px;
+  height: 16px;
+  background: var(--line);
+}
+.termhead .th-id {
+  display: inline-flex;
+  align-items: center;
+  gap: 7px;
+  min-width: 0;
+}
+.termhead .th-name {
+  min-width: 0;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  color: var(--text);
+  font-family: var(--mono);
+  font-size: 13px;
+  font-weight: 600;
+}
+/* where the shell is: folder › branch, grouped in one chip */
+.termhead .th-where {
+  display: inline-flex;
+  align-items: center;
+  gap: 7px;
+  min-width: 0;
+  height: 24px;
+  padding: 0 9px;
+  border: 1px solid var(--line);
+  border-radius: 7px;
+  background: var(--bg);
+}
+.termhead .th-path {
   display: inline-flex;
   align-items: center;
   gap: 6px;
   min-width: 0;
+  max-width: 18em;
+  padding: 0;
+  border: 0;
+  background: none;
+  color: var(--text);
+  font: 12px var(--mono);
+  cursor: pointer;
 }
-.termhead .th-name > span,
-.termhead .th-dir > span,
+.termhead .th-path > span {
+  overflow: hidden;
+  text-overflow: ellipsis;
+}
+.termhead .th-path:hover {
+  color: var(--accent);
+}
+.termhead .th-branch {
+  display: inline-flex;
+  align-items: center;
+  gap: 5px;
+  min-width: 0;
+  max-width: 14em;
+  color: var(--muted);
+  font: 12px var(--mono);
+}
 .termhead .th-branch > span {
   overflow: hidden;
   text-overflow: ellipsis;
 }
-.termhead .th-name {
-  color: var(--text);
-  font-family: var(--mono);
-  font-weight: 600;
+.termhead .th-branch .icon-svg {
+  width: 13px;
+  height: 13px;
 }
 .termhead .sep {
-  opacity: 0.55;
+  opacity: 0.5;
 }
-.termhead .th-stats {
+/* CPU/memory/disk as tiny meters, so the numbers read at a glance.
+   Shared by the desktop header and the phone's meta strip. */
+.stats {
+  display: inline-flex;
+  align-items: center;
+  gap: 14px;
+  flex: none;
+}
+.stat {
+  display: inline-flex;
+  align-items: center;
+  gap: 6px;
+}
+.stat-label {
+  color: var(--muted);
+  font-size: 10px;
+  font-weight: 600;
+  letter-spacing: 0.07em;
+  text-transform: uppercase;
+}
+.stat-meter {
+  display: block;
+  width: 30px;
+  height: 4px;
+  border-radius: 2px;
+  background: color-mix(in srgb, var(--muted) 22%, transparent);
+  overflow: hidden;
+}
+.stat-meter i {
+  display: block;
+  height: 100%;
+  border-radius: 2px;
+  background: var(--accent);
+  transition: width 0.4s ease, background-color 0.4s ease;
+}
+.stat.warn .stat-meter i {
+  background: var(--warn);
+}
+.stat.bad .stat-meter i {
+  background: var(--bad);
+}
+.stat-val {
+  min-width: 30px;
+  color: var(--text);
+  font: 11px/1 var(--mono);
   font-variant-numeric: tabular-nums;
+  text-align: right;
+}
+.stat.warn .stat-val {
+  color: var(--warn);
+}
+.stat.bad .stat-val {
+  color: var(--bad);
+}
+/* the connection state, a pill */
+.termhead .th-status.badge {
+  display: inline-flex;
+  align-items: center;
+  gap: 5px;
+  flex: none;
+  height: 22px;
+  padding: 0 9px;
+  border: 1px solid color-mix(in srgb, currentColor 35%, transparent);
+  border-radius: 999px;
+  color: var(--muted);
+  font-size: 11px;
+}
+.termhead .th-status.badge.ok {
+  color: var(--accent);
+}
+.termhead .th-status.badge.warn {
+  color: var(--warn);
+}
+.termhead .th-status.badge.bad {
+  color: var(--bad);
+}
+.termhead .th-status.badge .icon-svg {
+  width: 12px;
+  height: 12px;
+}
+.termhead .dot {
+  flex: none;
+  width: 8px;
+  height: 8px;
+  border-radius: 50%;
+  background: var(--muted);
+}
+.termhead .dot.ok {
+  background: var(--accent);
+  box-shadow: 0 0 0 3px color-mix(in srgb, var(--accent) 22%, transparent);
+}
+.termhead .dot.warn {
+  background: var(--warn);
+}
+.termhead .dot.bad {
+  background: var(--bad);
+}
+/* narrow desktop windows: drop detail before it cramps */
+@media (max-width: 960px) {
+  .termhead .stat-label {
+    display: none;
+  }
+}
+@media (max-width: 780px) {
+  .termhead .stats {
+    display: none;
+  }
+}
+@media (max-width: 560px) {
+  .termhead .th-where {
+    display: none;
+  }
 }
 .termbox {
   position: relative;
@@ -500,17 +688,84 @@ html:has(.termpage.touch) body {
 
 .termbar {
   display: flex;
-  align-items: center;
-  gap: 4px;
+  flex-direction: column;
   flex: none;
-  height: calc(48px + env(safe-area-inset-top));
-  padding: env(safe-area-inset-top) max(6px, env(safe-area-inset-right)) 0 max(4px, env(safe-area-inset-left));
+  padding-top: env(safe-area-inset-top);
   background: var(--panel);
   border-bottom: 1px solid var(--line);
   user-select: none;
   -webkit-user-select: none;
   position: relative;
   z-index: 20; /* its menu opens over the terminal */
+}
+/* the primary row: back, name, the action buttons */
+.termbar .tb-main {
+  display: flex;
+  align-items: center;
+  gap: 4px;
+  height: 48px;
+  padding: 0 max(6px, env(safe-area-inset-right)) 0 max(4px, env(safe-area-inset-left));
+}
+/* a slim second row: where the shell is, and what the machine is doing */
+.termbar .termmeta {
+  display: flex;
+  align-items: center;
+  gap: 8px;
+  min-height: 26px;
+  margin: 0 max(6px, env(safe-area-inset-right)) 0 max(4px, env(safe-area-inset-left));
+  padding: 0 8px 6px;
+  overflow: hidden;
+  color: var(--muted);
+  font-size: 12px;
+}
+.termbar .termmeta .stats {
+  gap: 10px;
+}
+.termbar .termmeta .stat-meter {
+  width: 24px;
+}
+.termbar .meta-where {
+  display: inline-flex;
+  align-items: center;
+  gap: 6px;
+  min-width: 0;
+}
+.termbar .meta-path {
+  min-width: 0;
+  max-width: 40vw;
+  padding: 0;
+  border: 0;
+  background: none;
+  color: var(--text);
+  font: 12px var(--mono);
+  cursor: pointer;
+}
+.termbar .meta-path > span {
+  display: block;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+.termbar .meta-branch {
+  display: inline-flex;
+  align-items: center;
+  gap: 4px;
+  min-width: 0;
+  max-width: 30vw;
+  color: var(--accent);
+  font: 12px var(--mono);
+}
+.termbar .meta-branch > span {
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+.termbar .meta-branch .icon-svg {
+  width: 13px;
+  height: 13px;
+}
+.termbar .termmeta .sep {
+  opacity: 0.5;
 }
 .termbar .back,
 .termbar .tb {
@@ -1411,22 +1666,22 @@ button.link {
   font: 700 15px var(--mono);
 }
 .chg.M {
-  --c: #d9a441;
+  --c: var(--warn);
 }
 .chg.A,
 .chg.\? {
-  --c: #57b56a;
+  --c: var(--c-doc);
 }
 .chg.D,
 .chg.U {
-  --c: #d8695f;
+  --c: var(--bad);
 }
 .chg.R,
 .chg.C {
-  --c: #5aa6d9;
+  --c: var(--c-folder);
 }
 .chg.T {
-  --c: #b48ad9;
+  --c: var(--c-image);
 }
 .diff-body {
   width: max-content;
@@ -1439,13 +1694,13 @@ button.link {
   min-height: 1.5em;
 }
 .dline.add {
-  color: #6abf7b;
+  color: var(--c-doc);
 }
 .dline.del {
-  color: #d8695f;
+  color: var(--bad);
 }
 .dline.hunk {
-  color: #5aa6d9;
+  color: var(--c-folder);
 }
 
 /* ── one file ────────────────────────────────────────────────────────────── */
