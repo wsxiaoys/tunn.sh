@@ -3,8 +3,9 @@
 // every WebSocket, get the room's state live, and open web terminals whose
 // Noise ciphertext is relayed to nodes unread.
 //
-// The page itself (app.tunn.sh) is not served here (M4-D4). There are no
-// cookies; the Origin header is checked against an allowlist.
+// The app (app.tunn.sh) is not served here (M4-D4); only the static landing
+// page for the apex, tunn.sh (PLAN-M6). There are no cookies; the Origin
+// header is checked against an allowlist.
 //
 // This package must not import a Noise implementation: the relay can't
 // decrypt terminals even by mistake (deps_test.go).
@@ -32,6 +33,7 @@ import (
 	"tunn.sh/internal/proto"
 	"tunn.sh/internal/store"
 	"tunn.sh/internal/webproto"
+	"tunn.sh/web/site"
 )
 
 // Config configures the relay.
@@ -60,7 +62,7 @@ func New(cfg Config) *Server {
 	return &Server{cfg: cfg, limiter: newLimiter(10, time.Minute)}
 }
 
-// Handler serves /healthz and the WebSocket endpoints.
+// Handler serves /healthz, the WebSocket endpoints and the root page.
 func (s *Server) Handler() http.Handler {
 	mux := http.NewServeMux()
 	mux.HandleFunc("GET /healthz", func(w http.ResponseWriter, _ *http.Request) {
@@ -68,11 +70,42 @@ func (s *Server) Handler() http.Handler {
 	})
 	mux.HandleFunc("GET "+webproto.PathControl, s.control)
 	mux.HandleFunc("GET "+webproto.PathStream, s.stream)
-	mux.HandleFunc("GET /{$}", func(w http.ResponseWriter, _ *http.Request) {
+	mux.HandleFunc("GET /{$}", func(w http.ResponseWriter, r *http.Request) {
+		if requestHost(r) == siteHost {
+			serveSite(w)
+			return
+		}
 		w.Header().Set("Content-Type", "text/plain; charset=utf-8")
 		_, _ = w.Write([]byte("relay.tunn.sh — open https://app.tunn.sh\n"))
 	})
 	return mux
+}
+
+// siteHost is the apex: its root is the landing page (PLAN-M6), every other
+// host's root is the relay's pointer to the app.
+const siteHost = "tunn.sh"
+
+// siteCSP allows the page's one inline stylesheet and nothing else: no
+// scripts, images, fonts or connections.
+const siteCSP = "default-src 'none'; style-src 'unsafe-inline'; base-uri 'none'; form-action 'none'; frame-ancestors 'none'"
+
+// requestHost is the request's hostname, lowercased, without port or
+// trailing dot.
+func requestHost(r *http.Request) string {
+	host := r.Host
+	if h, _, err := net.SplitHostPort(host); err == nil {
+		host = h
+	}
+	return strings.TrimSuffix(strings.ToLower(host), ".")
+}
+
+func serveSite(w http.ResponseWriter) {
+	h := w.Header()
+	h.Set("Content-Type", "text/html; charset=utf-8")
+	h.Set("Content-Security-Policy", siteCSP)
+	h.Set("Referrer-Policy", "no-referrer")
+	h.Set("X-Content-Type-Options", "nosniff")
+	_, _ = w.Write(site.HTML)
 }
 
 func (s *Server) originAllowed(o string) bool {

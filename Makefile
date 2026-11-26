@@ -51,26 +51,26 @@ docker: dist
 test:
 	$(GO) test ./... -count=1
 
-## web: install the web app's dependencies (web/, app.tunn.sh)
+## web: install the web app's dependencies (web/app, app.tunn.sh)
 .PHONY: web
 web:
-	cd web && npm ci
+	cd web/app && npm ci
 
 ## web-dev: run a throwaway relay + node (auto-approved pairing link) and the page on :5173
 .PHONY: web-dev
 web-dev:
 	@echo "open the printed link in a browser"
-	$(GO) run ./e2e/webharness --app-url http://localhost:5173 & cd web && npx vite --port 5173
+	$(GO) run ./e2e/webharness --app-url http://localhost:5173 & cd web/app && npx vite --port 5173
 
-## web-build: build the static app into web/dist (deploy to Cloudflare Pages)
+## web-build: build the static app into web/app/dist (deploy to Cloudflare Pages)
 .PHONY: web-build
 web-build:
-	cd web && npm run build
+	cd web/app && npm run build
 
 ## web-test: protocol vectors (vitest) + browser e2e (Playwright, Chromium)
 .PHONY: web-test
 web-test:
-	cd web && npx vitest run && npx playwright test
+	cd web/app && npx vitest run && npx playwright test
 
 ## yamux-interop: the browser's yamux lib against the node's (hashicorp/yamux), both ways
 .PHONY: yamux-interop

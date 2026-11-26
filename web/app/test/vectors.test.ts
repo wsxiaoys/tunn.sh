@@ -16,7 +16,7 @@ import {
 import { authorizedKey, fingerprint, parseAuthorizedKey } from "../src/crypto/ssh";
 import { decodeExecData, decodeExecExit, encodeExit, encodeExecRun, encodeSize, signInMessage } from "../src/proto/webproto";
 
-const v = JSON.parse(readFileSync(new URL("../../testdata/webproto/vectors.json", import.meta.url), "utf8"));
+const v = JSON.parse(readFileSync(new URL("../../../testdata/webproto/vectors.json", import.meta.url), "utf8"));
 
 describe("noise IK", () => {
   const n = v.noise;

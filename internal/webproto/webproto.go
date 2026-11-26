@@ -2,7 +2,7 @@
 // the JSON messages on the relay's WebSockets, the device sign-in message,
 // and the frames carried inside a web terminal's Noise session.
 //
-// It is the source of truth for web/src/proto; testdata/webproto holds
+// It is the source of truth for web/app/src/proto; testdata/webproto holds
 // vectors both sides check. It must stay dependency-free (standard library
 // only): it is linked into the server, the tiny `tunn` client and tests.
 package webproto
