@@ -43,7 +43,7 @@ export function Home({ room, live }: { room: Msg; live: boolean }) {
     <main class="home">
       <header>
         <span class="brand">tunn.sh</span>
-        <span class="muted">{` · ${room.room}`}</span>
+        <span class="muted">{`· ${room.room}`}</span>
         <span class="spacer" />
         {!live && <span class="warn small">reconnecting…</span>}
         <button
@@ -56,6 +56,7 @@ export function Home({ room, live }: { room: Msg; live: boolean }) {
           <Icon name={theme === "dark" ? "sun" : "moon"} />
         </button>
       </header>
+      <div class="body">
       {isSafari && !standalone && (
         <div class="notice">
           Safari deletes this browser's key after 7 days without a visit. Add this page to the Dock / Home Screen
@@ -63,6 +64,8 @@ export function Home({ room, live }: { room: Msg; live: boolean }) {
         </div>
       )}
       {nodes.length > 0 && (
+        <>
+        <div class="label muted small">{`Nodes · ${nodes.filter((n) => n.online).length}/${nodes.length} online`}</div>
         <ul class="nodes" ref={list}>
           {nodes.map((n, i) => {
             const mux = muxer(n);
@@ -86,15 +89,17 @@ export function Home({ room, live }: { room: Msg; live: boolean }) {
             );
           })}
         </ul>
+        </>
       )}
       {nodes.length === 0 && (
         <p class="muted empty">
           No nodes yet. Connect one with <code>ssh {room.jump ?? "tunn.sh"} connect | sh</code>.
         </p>
       )}
+      </div>
       <footer class="muted small">
-        <span>this browser: {room.me?.name}</span>
-        <span>🔒 end-to-end encrypted · ↑/↓ enter · ⌘-click opens a new tab</span>
+        <span>↑/↓ enter · ⌘-click opens a new tab</span>
+        <span>{room.me?.name}</span>
       </footer>
     </main>
   );
