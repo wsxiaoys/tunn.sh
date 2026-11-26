@@ -34,10 +34,20 @@ func TestUpgradeAvailable(t *testing.T) {
 }
 
 func TestReinstallCommand(t *testing.T) {
-	got := reinstallCommand(Config{SSH: []string{"ssh", "-i", "/k k"}, Server: "tunn.sh"})
-	want := `'ssh' '-i' '/k k' 'tunn.sh' 'connect' '--daemon' | sh`
-	if got != want {
-		t.Errorf("reinstallCommand = %s, want %s", got, want)
+	for _, c := range []struct {
+		cfg  Config
+		want string
+	}{
+		{Config{SSH: []string{"ssh", "-i", "/k k"}, Server: "tunn.sh"},
+			`'ssh' '-i' '/k k' 'tunn.sh' 'connect' '--daemon' | sh`},
+		{Config{SSH: []string{"ssh"}, Server: "tunn.sh", Shell: "herdr"},
+			`'ssh' 'tunn.sh' 'connect' '--daemon' '--shell' 'herdr' | sh`},
+		{Config{SSH: []string{"ssh"}, Server: "tunn.sh", Shell: "herdr --session work"},
+			`'ssh' 'tunn.sh' 'connect' '--daemon' '--shell' 'herdr --session work' | sh`},
+	} {
+		if got := reinstallCommand(c.cfg); got != c.want {
+			t.Errorf("reinstallCommand = %s, want %s", got, c.want)
+		}
 	}
 }
 

@@ -16,12 +16,12 @@ func deps(t *testing.T, pkg string) []string {
 	return strings.Fields(string(out))
 }
 
-// The node client stays small and static: no server-side state, no Charm
-// stack.
+// The node client stays small and static: no server-side state. It does link
+// the Charm stack for the install picker (`tunn connect --daemon`).
 func TestClientDeps(t *testing.T) {
 	for _, d := range deps(t, "./cmd/tunn") {
 		for _, bad := range []string{"tunn.sh/internal/mesh", "tunn.sh/internal/store", "tunn.sh/internal/server",
-			"tunn.sh/internal/web", "tunn.sh/internal/tui", "tunn.sh/internal/pair", "charm.land/", "github.com/charmbracelet/",
+			"tunn.sh/internal/web", "tunn.sh/internal/tui", "tunn.sh/internal/pair",
 			"github.com/coder/websocket"} {
 			if d == bad || strings.HasPrefix(d, bad+"/") || (strings.HasSuffix(bad, "/") && strings.HasPrefix(d, bad)) {
 				t.Errorf("cmd/tunn links %s", d)
