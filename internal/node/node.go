@@ -316,6 +316,9 @@ func reinstall(cfg Config) error {
 // | sh`, every word shell-quoted so a path with spaces survives.
 func reinstallCommand(cfg Config) string {
 	words := append(append([]string(nil), cfg.SSH...), cfg.Server, "connect", "--daemon")
+	if cfg.Shell != "" {
+		words = append(words, "--shell", cfg.Shell)
+	}
 	var line strings.Builder
 	for i, w := range words {
 		if i > 0 {

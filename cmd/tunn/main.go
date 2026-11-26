@@ -1,7 +1,10 @@
-// Command tunn is the tiny static client run on nodes. It is fetched and
+// Command tunn is the static client run on nodes. It is fetched and
 // started by the bootstrapper printed by `ssh tunn.sh connect`:
 //
 //	ssh tunn.sh connect [--daemon] [--shell '<cmd>'] | sh
+//
+// Installing the daemon without --shell asks, with an arrow picker, what a
+// plain login should run; a non-interactive install keeps the login shell.
 //
 // Environment: TUNN_SSH (ssh command, default "ssh"), TUNN_CACHE (cache dir,
 // default ~/.cache/tunn.sh), TUNN_SHELL (default for --shell).
@@ -37,8 +40,14 @@ func main() {
 	fs := flag.NewFlagSet("connect", flag.ExitOnError)
 	server := fs.String("server", "tunn.sh", "tunn.sh address (host or host:port)")
 	daemon := fs.Bool("daemon", false, "install a user-level autostart unit and exit")
-	shell := fs.String("shell", os.Getenv("TUNN_SHELL"), "command for plain interactive logins (default: login shell)")
+	shell := fs.String("shell", os.Getenv("TUNN_SHELL"), "command for plain interactive logins (asked for when installing)")
 	_ = fs.Parse(os.Args[2:])
+	shellSet := false
+	fs.Visit(func(f *flag.Flag) {
+		if f.Name == "shell" {
+			shellSet = true
+		}
+	})
 
 	sshCmd := strings.Fields(os.Getenv("TUNN_SSH"))
 	if len(sshCmd) == 0 {
@@ -53,6 +62,19 @@ func main() {
 	}
 
 	if *daemon {
+		if !shellSet && cfg.Shell == "" {
+			chosen, interactive, err := node.ChooseShell("")
+			switch {
+			case err != nil:
+				fmt.Fprintln(os.Stderr, "tunn.sh:", err)
+				os.Exit(exitErr)
+			case interactive:
+				cfg.Shell = chosen
+			default:
+				fmt.Fprintf(os.Stderr, "tunn.sh: no terminal to ask which shell; using the login shell (%s).\n", node.LoginShellName())
+				fmt.Fprintln(os.Stderr, "tunn.sh: pass --shell '<cmd>' to choose, e.g. --shell herdr")
+			}
+		}
 		bin := filepath.Join(cfg.CacheDir, "tunn")
 		if _, err := os.Stat(bin); err != nil {
 			if exe, err := os.Executable(); err == nil {
@@ -64,7 +86,13 @@ func main() {
 			fmt.Fprintln(os.Stderr, "tunn.sh: --daemon:", err)
 			os.Exit(exitErr)
 		}
-		fmt.Fprintf(os.Stderr, "✔ installed %s (starts at login, reconnects automatically)\n", path)
+		what := "the login shell (" + node.LoginShellName() + ")"
+		reinstall := "ssh tunn.sh connect --daemon | sh"
+		if cfg.Shell != "" {
+			what = cfg.Shell
+			reinstall = "ssh tunn.sh connect --daemon --shell '" + cfg.Shell + "' | sh"
+		}
+		fmt.Fprintf(os.Stderr, "✔ installed %s\n  starts at login · reconnects automatically\n  `ssh tunn.sh <node>` runs: %s\n  re-install without prompts: %s\n", path, what, reinstall)
 		return
 	}
 
