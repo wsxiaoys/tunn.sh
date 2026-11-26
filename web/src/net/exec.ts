@@ -3,6 +3,7 @@
 // stream per node, so a burst of git reads pays for one handshake, not one each.
 import type { Device } from "../crypto/device";
 import { decodeExecData, decodeExecExit } from "../proto/webproto";
+import { getMux } from "./mux";
 import { TermSession } from "./relay";
 
 export interface ExecResult {
@@ -50,7 +51,7 @@ class ExecMux {
     hostKey: string,
     private onDead: () => void,
   ) {
-    this.s = new TermSession(relay, d, node, hostKey, "execmux", {
+    this.s = new TermSession(getMux(relay, d, node, hostKey), "execmux", {
       onReady: () => {
         this.ready = true;
         for (const q of this.queue.splice(0)) this.s.execRun(q.id, q.command);

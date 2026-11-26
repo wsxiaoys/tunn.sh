@@ -322,7 +322,7 @@ func cleanPlatform(p string) string { return printable(p, 32) }
 func cleanStreams(in []string) []string {
 	var out []string
 	for _, k := range in {
-		if (k == proto.StreamSSH || k == proto.StreamWeb) && !slices.Contains(out, k) {
+		if (k == proto.StreamSSH || k == proto.StreamWeb || k == proto.StreamMux) && !slices.Contains(out, k) {
 			out = append(out, k)
 		}
 	}
