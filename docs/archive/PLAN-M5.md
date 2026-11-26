@@ -1,7 +1,9 @@
-# PLAN — tunn.sh (M5)
+# PLAN — tunn.sh (M5, archived)
 
-Status: **draft** · builds on [`archive/PLAN-M4.md`](archive/PLAN-M4.md) ·
-Last updated: 2026-11-26
+> **Archived.** M5 shipped: the room is exposed to coding agents with the
+> installed skill. Kept for history. There is no active milestone plan right
+> now; [`../M-edge-network.md`](../M-edge-network.md) is a draft, unscheduled
+> roadmap.
 
 No backward compatibility (as in M2–M4): the ssh surface, `info` output and
 the skill text are a developing interface.
@@ -79,7 +81,7 @@ revisits only the documentation and discovery around it, not that decision.
 
 ## 2. Scope
 
-| In M5 | Not in M5 (→ [`BACKLOG.md`](BACKLOG.md)) |
+| In M5 | Not in M5 (→ [`BACKLOG.md`](../BACKLOG.md)) |
 | --- | --- |
 | One static `SKILL.md` teaching the ssh-`-J` surface and house rules | A typed-tool / API front end |
 | The existing `ssh tunn.sh info` as the agent's discovery (no new code) | `info --json` / a public REST API / `api.tunn.sh` |
