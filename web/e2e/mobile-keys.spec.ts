@@ -189,6 +189,10 @@ test("phone: install, key bar, input line, swipe", async ({ page }) => {
   await shot("files-home");
   await files.getByRole("button", { name: /^proj/ }).tap();
   await expect(files.getByRole("button", { name: /^README\.md/ })).toBeVisible();
+  // Icons stay generic: folders keep the folder glyph, every file gets one plain file glyph.
+  await expect(files.locator(".fi.folder")).not.toHaveCount(0);
+  await expect(files.locator(".fi:not(.folder)")).not.toHaveCount(0);
+  await expect(files.locator(".fi.md, .fi.image, .fi.code")).toHaveCount(0);
   await files.getByRole("button", { name: /^README\.md/ }).tap();
   const viewer = page.getByRole("dialog", { name: "README.md" });
   await expect(viewer.locator(".prose h1")).toHaveText("Hello tunn");
