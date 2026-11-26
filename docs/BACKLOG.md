@@ -5,7 +5,8 @@ Last updated: 2026-11-26
 
 This is a scratchpad for directions worth exploring. Nothing here is a
 milestone; when an idea becomes work it moves to a `PLAN-M*.md` with a real
-scope and phases. No milestone is active right now; shipped plans are in
+scope and phases. The active milestone is [`PLAN-M5.md`](PLAN-M5.md)
+(exposing the network to coding agents as a skill); shipped plans are in
 [`archive/`](archive/). [`M-edge-network.md`](M-edge-network.md) is a draft,
 unscheduled roadmap.
 
@@ -267,63 +268,3 @@ local SOCKS5 listener; `cpu01.tunn:3000` → `ssh -J tunn.sh cpu01 -W
   set only while the node's WebView is attached, listener allows only the
   active node) and keep the listener on 127.0.0.1 with a random port (SOCKS
   credentials where supported).
-
----
-
-## Exposing the network to coding agents (a skill)
-
-**The idea:** a machine in a room usually runs a coding agent (pi, Claude
-Code, Codex, opencode). Its context is one machine, but tunn.sh already makes
-the room's other machines reachable — E2EE, no account. Ship a small **skill**
-so the agent knows that reach exists and how to use it: list the room's nodes,
-run a command on one, copy files, forward a loopback port. The agent's
-workspace becomes the whole room, with no MCP server, no CLI, and nothing to
-install on the agent side.
-
-**Shape:** one static `SKILL.md` that teaches only the *how*. Anything live —
-which nodes are online, their labels — the agent fetches itself with
-`ssh tunn.sh info` (see the `info --json` gap above), so the skill rarely
-changes and never carries a stale machine list. The surface is the plain ssh
-one the agent already has:
-
-- `ssh -J tunn.sh node+<name> '<cmd>'` — run a command on a node
-- `ssh -J tunn.sh node+<name>` — a login shell
-- `scp` / `rsync` / `sftp` over the same `-J` — copy files
-- `ssh -N -L <port>:127.0.0.1:<port> -J tunn.sh node+<name>` — reach a node's
-  loopback app (dev server)
-
-Rules go in the skill too: work under an agreed directory on the node;
-redirect large output to a remote file and `tail`/`grep` it instead of
-streaming it back; run long jobs with `nohup` and poll the log; edit a remote
-file by copying it here, editing with the agent's normal tools, and copying it
-back.
-
-**Delivery.** Drop the skill in the shared cross-agent location
-`~/.agents/skills/tunn/` (pi, Claude Code and Codex all scan the Agent Skills
-standard), or inject it at launch — `pi --skill <path>`, `OPENCODE_CONFIG_DIR`
-for opencode, the equivalent for the others — with a symlink into
-`~/.claude/skills/` as fallback. A `tunn skill install` could write the right
-location per agent.
-
-**Why the ssh-native path won.** An earlier design (pre-rename, the "mesh"
-sessions of 2026-11-23) considered a virtual sshd (`node+<name>@tunn.sh` as the
-route, with `exec` / pty / sftp mapped onto the frame protocol) plus an
-optional `ssh -T tunn.sh mcp` front end, and was deliberately dropped from the
-v1 plan. The ssh surface via `-J` gives the same reach with no server-side
-virtual sshd and no MCP dependency, so the skill is the whole integration.
-
-**Open questions:**
-
-- **Identity.** An interactive `ssh -J` from the node machine uses the *user's*
-  default key, which may not be a room member — but node→node policy
-  (`Allowed`) authorizes the *node's* key. Does the agent use the node identity
-  (a `tunn`-supplied ProxyCommand / SSH config), is the local user's key added
-  as a device, or does exec route through the node daemon?
-- **Scope / safety.** A skill that can run commands on every reachable node is
-  a foot-gun for an autonomous agent. Keep node→node `Reachable` as the gate,
-  or add a narrower per-node grant (list / exec / forward) for agent identities?
-- **Structured front end.** Keep plain ssh + markdown, or also expose
-  `ssh -T tunn.sh mcp` for agents that prefer typed tools? (The old design
-  deliberately dropped a bespoke CLI in favour of the ssh one.)
-- How to keep the skill's command list in sync with the actual CLI surface as
-  it changes.
