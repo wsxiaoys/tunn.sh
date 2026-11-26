@@ -10,7 +10,7 @@ import { navigate, onLinkClick } from "../router";
 import { muxer } from "../shell";
 import { type Key, type Latches, latchedMods, NO_LATCHES, nextLatch, releaseOnce } from "../term/keys";
 import { clampFont, createTerminal, type Terminal as Widget } from "../term/terminal";
-import { Files } from "./Files";
+import { Files, prefetchRepo } from "./Files";
 import { Icon } from "./icons";
 import { KeyBar } from "./KeyBar";
 
@@ -101,6 +101,20 @@ export function Terminal(p: { name: string; room: Msg; device: Device; relay: st
     [p.relay, p.device, p.name],
   );
 
+  // Warm the files panel's answers when the shell's folder moves, so opening
+  // the panel later shows a result instead of a wait.
+  const warm = useRef<number | undefined>(undefined);
+  const scheduleWarm = useCallback(
+    (path: string) => {
+      window.clearTimeout(warm.current);
+      warm.current = window.setTimeout(() => {
+        if (statusRef.current !== "open") return;
+        void prefetchRepo(execCmd, sftp, path).catch(() => {});
+      }, 1200);
+    },
+    [execCmd],
+  );
+
   const node = (): Node | undefined => roomRef.current.nodes?.find((n) => n.name === p.name);
   const n = node();
   const mux = n ? muxer(n) : null;
@@ -130,6 +144,10 @@ export function Terminal(p: { name: string; room: Msg; device: Device; relay: st
         setStatus("open");
         // On a phone, focusing would throw the keyboard over the screen unasked.
         if (!touchRef.current) t.focus();
+        // A shell that doesn't report OSC 7 still has a folder to warm.
+        const at = liveCwd.current;
+        if (at) scheduleWarm(at);
+        else void sess.current?.cwd().then((c) => c && scheduleWarm((liveCwd.current = c)), () => {});
       },
       onData: (b) => t.write(b),
       onExit: (code) => {
@@ -176,6 +194,7 @@ export function Terminal(p: { name: string; room: Msg; device: Device; relay: st
       },
       onCwd: (path) => {
         liveCwd.current = path;
+        scheduleWarm(path);
       },
       mods: () => latchedMods(latchRef.current),
       onModsUsed: () => setLatches(releaseOnce),
@@ -194,6 +213,7 @@ export function Terminal(p: { name: string; room: Msg; device: Device; relay: st
       alive = false;
       disposed.current = true;
       window.clearTimeout(timer.current);
+      window.clearTimeout(warm.current);
       sess.current?.close();
       void files.current?.then((s) => s.close(), () => {});
       widget.current?.dispose();
@@ -207,6 +227,19 @@ export function Terminal(p: { name: string; room: Msg; device: Device; relay: st
       void start();
     }
   }, [status, n?.online]);
+
+  // A shell that never reports OSC 7 still moves: ask now and then, and warm
+  // the files panel for wherever it went.
+  useEffect(() => {
+    if (status !== "open") return;
+    const id = window.setInterval(() => {
+      if (document.visibilityState !== "visible") return;
+      void sess.current?.cwd().then((c) => {
+        if (c && c !== liveCwd.current) scheduleWarm((liveCwd.current = c));
+      }, () => {});
+    }, 20000);
+    return () => window.clearInterval(id);
+  }, [status, scheduleWarm]);
 
   // The soft keyboard is up when a field here has the focus and the visible
   // area shrank for it (a focus without a tap raises no keyboard on iOS, and

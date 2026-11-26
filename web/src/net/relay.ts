@@ -131,6 +131,8 @@ export class TermSession {
   private closed = false;
   private cwdResolve: ((dir: string) => void) | null = null;
   private cwdTimer?: number;
+  /** The one in-flight folder request: callers share it, so a poll and the panel cannot race. */
+  private cwdWait: Promise<string> | null = null;
 
   constructor(
     relay: string,
@@ -236,11 +238,18 @@ export class TermSession {
   /** The folder the node says this terminal is in; "" when it cannot say (an old node stays silent). */
   cwd(): Promise<string> {
     if (!this.send) return Promise.resolve("");
-    return new Promise((resolve) => {
-      this.cwdResolve = resolve;
-      this.frame(FrameCwd, new Uint8Array(0));
-      this.cwdTimer = window.setTimeout(() => this.finishCwd(""), 3000);
-    });
+    if (!this.cwdWait) {
+      this.cwdWait = new Promise((resolve) => {
+        this.cwdResolve = resolve;
+        this.frame(FrameCwd, new Uint8Array(0));
+        this.cwdTimer = window.setTimeout(() => this.finishCwd(""), 3000);
+      });
+      this.cwdWait.then(
+        () => (this.cwdWait = null),
+        () => (this.cwdWait = null),
+      );
+    }
+    return this.cwdWait;
   }
 
   private finishCwd(folder: string) {
