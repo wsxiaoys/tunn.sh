@@ -66,8 +66,8 @@ footer { margin-top: 1.5rem; }
 <header><h1>tunn.sh</h1> — end-to-end encrypted SSH to your machines, wherever they are.</header>
 <div class="session">
 <p class="group"># set up:</p>
-<div class="row"><code class="cmd"><span class="ps">$ </span><span>ssh tunn.sh</span></code><span class="note"># on your machine: create the room, authorize keys</span></div>
-<div class="row"><code class="cmd"><span class="ps">$ </span><span>ssh tunn.sh connect | sh</span></code><span class="note"># on each machine: enroll it as a node</span></div>
+<div class="row"><code class="cmd"><span class="ps">$ </span><span>ssh tunn.sh</span></code><span class="note"># on your computer: create the room, authorize node pub keys</span></div>
+<div class="row"><code class="cmd"><span class="ps">$ </span><span>ssh tunn.sh connect | sh</span></code><span class="note"># on a node: connect to the room</span></div>
 <p class="group"># then, from anywhere:</p>
 <div class="row"><code class="cmd"><span class="ps">$ </span><span>ssh -J tunn.sh &lt;node&gt;</span></code><span class="note"># a shell on that node</span></div>
 <div class="row"><code class="cmd"><span class="ps">$ </span><span>ssh -L 3000:127.0.0.1:3000 -J tunn.sh &lt;node&gt;</span></code><span class="note"># a local app on that node</span></div>
