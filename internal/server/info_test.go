@@ -68,3 +68,26 @@ mac     offline       laptop: light work
 		t.Errorf("notes info:\n%s\nwant:\n%s", b.String(), want)
 	}
 }
+
+// A note longer than the column wraps under itself; the ssh command stays on
+// the first line instead of being pushed off by a wide note column.
+func TestWriteInfoLongNoteWraps(t *testing.T) {
+	s := &Server{Public: ParsePublic("tunn.sh")}
+	admin := store.Member{Name: "admin", Key: "a", Access: store.Access{Admin: true}}
+	tiny := store.Member{Name: "tinybox", Key: "t", Access: store.Access{Node: true, Reachable: true},
+		Note: "this is a remote computer california mostly used as a test box"}
+	room := store.Room{ID: "hazy-gecko-59", Members: []store.Member{admin, tiny}}
+	online := []mesh.NodeInfo{{Name: "tinybox", Key: "t", Platform: "linux/amd64"}}
+
+	var b bytes.Buffer
+	s.writeInfo(&b, room, admin, online)
+	want := `room hazy-gecko-59 · you are admin
+
+tinybox   linux/amd64   this is a remote computer        ssh -J tunn.sh tinybox
+                        california mostly used as a
+                        test box
+`
+	if b.String() != want {
+		t.Errorf("long note info:\n%s\nwant:\n%s", b.String(), want)
+	}
+}

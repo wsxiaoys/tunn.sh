@@ -1,17 +1,21 @@
 package server
 
 import (
-	"bytes"
 	"fmt"
 	"io"
 	"strings"
-	"text/tabwriter"
+	"unicode/utf8"
 
 	"charm.land/ssh"
 
 	"tunn.sh/internal/mesh"
 	"tunn.sh/internal/store"
 )
+
+// noteColW caps the note column in `info`. A longer note wraps onto
+// continuation lines under its own column instead of stretching the table
+// and pushing the ssh command off the line.
+const noteColW = 30
 
 // cmdInfo prints plain-text room info: the nodes the caller can reach
 // (every node for admins), their status and labels.
@@ -47,23 +51,88 @@ func (s *Server) writeInfo(w io.Writer, room store.Room, me store.Member, online
 		}
 		return
 	}
-	var buf bytes.Buffer
-	tw := tabwriter.NewWriter(&buf, 0, 0, 3, ' ', 0)
+	nameW, statusW, noteW := 0, 0, 0
+	type row struct{ name, status, note, cmd string }
+	rows := make([]row, 0, len(nodes))
 	for _, m := range nodes {
-		note := store.NormalizeNote(m.Note)
-		node, ok := on[m.Key]
-		if !ok {
-			fmt.Fprintf(tw, "%s\toffline\t%s\n", m.Name, note)
+		r := row{name: m.Name, note: store.NormalizeNote(m.Note)}
+		if node, ok := on[m.Key]; ok {
+			r.status = orDash(node.Platform)
+			r.cmd = mesh.JumpCmd(jump, m.Name)
+		} else {
+			r.status = "offline"
+		}
+		rows = append(rows, r)
+		nameW = max(nameW, utf8.RuneCountInString(r.name))
+		statusW = max(statusW, utf8.RuneCountInString(r.status))
+		// Only a note followed by the command (an online row) sizes the
+		// column; an offline note is the last cell and prints in full,
+		// exactly as tabwriter laid it out before.
+		if r.cmd != "" {
+			noteW = max(noteW, min(utf8.RuneCountInString(r.note), noteColW))
+		}
+	}
+	indent := nameW + 3 + statusW + 3
+	for _, r := range rows {
+		segs := wrapWords(r.note, noteColW)
+		if len(segs) == 0 {
+			segs = []string{""}
+		}
+		line := padRight(r.name, nameW) + "   " + padRight(r.status, statusW) + "   "
+		if r.cmd != "" {
+			line += padRight(segs[0], noteW) + "   " + r.cmd
+		} else {
+			line += segs[0]
+		}
+		fmt.Fprintln(w, strings.TrimRight(line, " "))
+		for _, seg := range segs[1:] {
+			fmt.Fprintln(w, strings.Repeat(" ", indent)+seg)
+		}
+	}
+}
+
+// padRight pads s to w runes with spaces. Info's columns are ASCII (names,
+// platforms, commands); only the note may be non-ASCII, and it is never
+// padded by display width, so rune count matches the old tabwriter behavior.
+func padRight(s string, w int) string {
+	if d := w - utf8.RuneCountInString(s); d > 0 {
+		return s + strings.Repeat(" ", d)
+	}
+	return s
+}
+
+// wrapWords word-wraps s to at most w runes per line, hard-breaking any word
+// longer than w. It returns nil for an empty note.
+func wrapWords(s string, w int) []string {
+	if s == "" {
+		return nil
+	}
+	if w <= 0 {
+		return []string{s}
+	}
+	var lines []string
+	cur := ""
+	for _, word := range strings.Fields(s) {
+		switch {
+		case cur == "":
+			cur = word
+		case utf8.RuneCountInString(cur)+1+utf8.RuneCountInString(word) <= w:
+			cur += " " + word
 			continue
+		default:
+			lines = append(lines, cur)
+			cur = word
 		}
-		fmt.Fprintf(tw, "%s\t%s\t%s\t%s\n", m.Name, orDash(node.Platform), note, mesh.JumpCmd(jump, m.Name))
-	}
-	tw.Flush()
-	for _, line := range strings.SplitAfter(buf.String(), "\n") {
-		if line != "" {
-			fmt.Fprintln(w, strings.TrimRight(line, " \n"))
+		for utf8.RuneCountInString(cur) > w {
+			r := []rune(cur)
+			lines = append(lines, string(r[:w]))
+			cur = string(r[w:])
 		}
 	}
+	if cur != "" {
+		lines = append(lines, cur)
+	}
+	return lines
 }
 
 func orDash(s string) string {
