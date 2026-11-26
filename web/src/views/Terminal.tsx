@@ -551,8 +551,6 @@ export function Terminal(p: { name: string; room: Msg; device: Device; relay: st
         : status === "reconnecting"
           ? { cls: "warn", text: "reattaching…" }
           : { cls: "bad", text: status };
-  // A clean full screen when everything is fine: the badge fades out.
-  const idle = status === "open" && p.live;
 
   return (
     <div class={"termpage" + (touch ? " touch" : "") + (keyboard ? " kb" : "")} ref={page}>
@@ -656,14 +654,48 @@ export function Terminal(p: { name: string; room: Msg; device: Device; relay: st
           )}
         </header>
       )}
-      <div class="termbox">
-        <div class="term" ref={el} />
-        {!touch && <span class={"termstatus badge " + badge.cls + (idle ? " idle" : "")}>{badge.text}</span>}
-        {!touch && status === "open" && (
-          <button type="button" class="termfiles" aria-label="Files" title="Files" onClick={openFiles}>
+      {!touch && (
+        <header class="termhead">
+          <a href="/" class="th-back" aria-label="All nodes" title="All nodes" onClick={(e) => onLinkClick(e, "/")}>
+            <Icon name="chevron-left" />
+          </a>
+          <span class="th-name" title={p.name}>
+            <Icon name="monitor" />
+            <span>{p.name}</span>
+          </span>
+          {status === "open" && dir && (
+            <span class="th-dir" title={dir}>
+              <span class="sep">›</span>
+              <span>{baseName(dir)}</span>
+            </span>
+          )}
+          {status === "open" && branch && (
+            <span class="th-branch" title={branch}>
+              <Icon name="branch" />
+              <span>{branch}</span>
+            </span>
+          )}
+          <span class="spacer" />
+          {status === "open" && (
+            <span class="th-stats">
+              CPU {pct(stats?.cpu)} · Memory {pct(stats?.mem)} · Disk {pct(stats?.disk)}
+            </span>
+          )}
+          <span class={"th-status badge " + badge.cls}>{badge.text}</span>
+          <button
+            type="button"
+            class="th-files"
+            aria-label="Files"
+            title="Files"
+            disabled={status !== "open"}
+            onClick={openFiles}
+          >
             <Icon name="folder" />
           </button>
-        )}
+        </header>
+      )}
+      <div class="termbox">
+        <div class="term" ref={el} />
         {note && <div class="toast" role="status">{note}</div>}
         {dropping && (
           <div class="dropzone">
@@ -702,27 +734,6 @@ export function Terminal(p: { name: string; room: Msg; device: Device; relay: st
           </div>
         )}
       </div>
-      {!touch && status === "open" && (
-        <div class="statusbar">
-          <span class="sb-item">
-            <Icon name="monitor" /> {p.name}
-          </span>
-          {dir && (
-            <span class="sb-item sb-dir" title={dir}>
-              <span class="sep">›</span> {baseName(dir)}
-            </span>
-          )}
-          {branch && (
-            <span class="sb-item sb-branch" title={branch}>
-              <Icon name="branch" /> {branch}
-            </span>
-          )}
-          <span class="spacer" />
-          <span class="sb-item sb-stats">
-            CPU {pct(stats?.cpu)} · Memory {pct(stats?.mem)} · Disk {pct(stats?.disk)}
-          </span>
-        </div>
-      )}
       {browsing && (
         <Files
           node={p.name}
