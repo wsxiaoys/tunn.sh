@@ -87,6 +87,8 @@ export const FrameSFTP = 8;
 export const FrameCwd = 13;
 /** Sent first instead of FrameOpen: the payload is a command line; FrameData carries its output and FrameExit its code. */
 export const FrameExec = 14;
+/** Ask a terminal for a status sample; the node answers with JSON {cpu, mem, disk} (percent, -1 unknown). Old nodes stay silent. */
+export const FrameStats = 15;
 
 export interface Size {
   cols: number;
