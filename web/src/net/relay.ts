@@ -14,13 +14,22 @@ import {
 } from "../crypto/noise";
 import { parseAuthorizedKey } from "../crypto/ssh";
 import {
+  decodeExecData,
+  decodeExecExit,
   decodeExit,
+  encodeExecID,
+  encodeExecRun,
   encodeSize,
   type ErrorCode,
   FrameData,
   FrameCwd,
   FrameError,
   FrameExec,
+  FrameExecCancel,
+  FrameExecData,
+  FrameExecExit,
+  FrameExecMux,
+  FrameExecRun,
   FrameExit,
   FrameOpen,
   FramePing,
@@ -112,12 +121,16 @@ export interface TermHandlers {
   onReady?: () => void;
   onData: (b: Uint8Array) => void;
   onExit?: (code: number) => void;
+  /** A command's bytes on an exec mux (id u32 prefix). */
+  onExecData?: (p: Uint8Array) => void;
+  /** A command's exit code on an exec mux (id u32 then code i32). */
+  onExecExit?: (p: Uint8Array) => void;
   onError?: (e: RelayError) => void;
   onClose?: () => void;
 }
 
-/** What a stream to a node opens: a terminal of this size, an SFTP session, or one command. */
-export type Open = Size | "sftp" | { exec: string };
+/** What a stream to a node opens: a terminal of this size, SFTP, one command, or a shared exec mux. */
+export type Open = Size | "sftp" | "execmux" | { exec: string };
 
 /** A status-bar sample from the node (percent 0–100; -1 = unknown). */
 export interface SysStats {
@@ -164,7 +177,7 @@ export class TermSession {
               const sess = hs!.finish(msg);
               this.send = sess.send;
               this.recv = sess.recv;
-              if (open === "sftp") this.frame(FrameSFTP, new Uint8Array(0));
+              if (typeof open === "string") this.frame(open === "sftp" ? FrameSFTP : FrameExecMux, new Uint8Array(0));
               else if ("exec" in open) this.frame(FrameExec, new TextEncoder().encode(open.exec));
               else this.frame(FrameOpen, encodeSize(open));
               this.ping = window.setInterval(() => this.frame(FramePing, new Uint8Array(0)), 25_000);
@@ -217,6 +230,12 @@ export class TermSession {
         break;
       case FrameError:
         this.fail(new RelayError(new TextDecoder().decode(p)));
+        break;
+      case FrameExecData:
+        this.h.onExecData?.(p);
+        break;
+      case FrameExecExit:
+        this.h.onExecExit?.(p);
         break;
       case FrameCwd:
       case FrameStats:
@@ -295,6 +314,16 @@ export class TermSession {
 
   resize(size: Size) {
     this.frame(FrameResize, encodeSize(size));
+  }
+
+  /** Starts one command on an exec mux (a stream opened with "execmux"). */
+  execRun(id: number, command: string) {
+    this.frame(FrameExecRun, encodeExecRun(id, command));
+  }
+
+  /** Cancels one command on an exec mux; the node kills its process group. */
+  execCancel(id: number) {
+    this.frame(FrameExecCancel, encodeExecID(id));
   }
 
   close() {
