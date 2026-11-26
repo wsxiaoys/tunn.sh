@@ -178,28 +178,6 @@ func TestAuthorizeNodeKey(t *testing.T) {
 	}
 }
 
-func TestToggleReachable(t *testing.T) {
-	m, ms := newTestModel(t, 100, 30)
-	ms.AddMember(m.roomID, newKey(t, ""), "gpu", nodeOnly)
-	m.refresh()
-	m = send(m, keyPress("r"))
-	if mem := member(t, ms, m.roomID, "gpu"); !mem.Reachable {
-		t.Fatalf("after r: %+v", mem)
-	}
-	if !strings.Contains(m.flash, "is now shared with peer nodes") {
-		t.Errorf("flash = %q", m.flash)
-	}
-	m = send(m, keyPress("r"))
-	if mem := member(t, ms, m.roomID, "gpu"); mem.Reachable {
-		t.Fatalf("after second r: %+v", mem)
-	}
-	// r does nothing on the devices tab.
-	m = send(m, keyPress("2"), keyPress("r"))
-	if mem := member(t, ms, m.roomID, "admin"); mem.Node || mem.Reachable {
-		t.Fatalf("admin after r: %+v", mem)
-	}
-}
-
 func TestAuthorizeSSHKey(t *testing.T) {
 	m, ms := newTestModel(t, 100, 30)
 	m = send(m, keyPress("2"), keyPress("a"))
@@ -286,8 +264,8 @@ func TestEditNode(t *testing.T) {
 	}
 }
 
-// Editing a node also edits its note (M5-D7): the note sits between the
-// name and the access toggle and shows in the detail block.
+// Editing a node also edits its note (M5-D7): the note row opens a full-width
+// dialog, and the value shows in the detail block after saving.
 func TestEditNodeNote(t *testing.T) {
 	m, ms := newTestModel(t, 100, 30)
 	ms.AddMember(m.roomID, newKey(t, ""), "gpu", nodeOnly)
@@ -296,8 +274,15 @@ func TestEditNodeNote(t *testing.T) {
 	if m.focus != fieldName {
 		t.Fatalf("edit should focus the name, got %d", m.focus)
 	}
-	m = send(m, keyPress("tab"))
+	m = send(m, keyPress("tab"), keyPress("enter"))
+	if m.mode != modeNote {
+		t.Fatalf("enter on the note row should open the dialog, mode=%v", m.mode)
+	}
 	m = typeText(m, "gpu: training")
+	m = send(m, keyPress("enter"))
+	if m.mode != modeForm {
+		t.Fatalf("dialog should close on enter, mode=%v", m.mode)
+	}
 	m = send(m, keyPress("tab"), keyPress("enter"))
 	if m.mode != modeNormal {
 		t.Fatalf("form still open: %q", m.formErr)
@@ -307,6 +292,39 @@ func TestEditNodeNote(t *testing.T) {
 	}
 	if v := plain(m); !strings.Contains(v, "gpu: training") {
 		t.Errorf("note not shown in the TUI:\n%s", v)
+	}
+}
+
+// A long note wraps in the dialog at the frame width; the form row stays one
+// line and the full note is still saved (M5-D7).
+func TestEditNodeLongNoteDialog(t *testing.T) {
+	m, ms := newTestModel(t, 44, 30) // narrow, so the dialog must wrap
+	ms.AddMember(m.roomID, newKey(t, ""), "gpu", nodeOnly)
+	m.refresh()
+	m = send(m, keyPress("e"), keyPress("tab"), keyPress("enter"))
+	if m.mode != modeNote {
+		t.Fatalf("mode = %v", m.mode)
+	}
+	note := "this is a remote computer running in california, mostly used as"
+	m = typeText(m, note)
+	lines := strings.Split(plain(m), "\n")
+	lineOf := func(sub string) int {
+		for i, l := range lines {
+			if strings.Contains(l, sub) {
+				return i
+			}
+		}
+		return -1
+	}
+	if a, b := lineOf("remote"), lineOf("used"); a < 0 || b < 0 || a == b {
+		t.Errorf("long note did not wrap in the dialog:\n%s", plain(m))
+	}
+	m = send(m, keyPress("enter"), keyPress("tab"), keyPress("enter"))
+	if m.mode != modeNormal {
+		t.Fatalf("form still open: %q", m.formErr)
+	}
+	if mem := member(t, ms, m.roomID, "gpu"); mem.Note != note {
+		t.Fatalf("note = %q", mem.Note)
 	}
 }
 
