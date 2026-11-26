@@ -1,6 +1,9 @@
-# PLAN — tunn.sh (M6)
+# PLAN — tunn.sh (M6, archived)
 
-Status: **draft** · Last updated: 2026-11-26
+> **Archived.** M6 shipped: the static landing page at tunn.sh and the
+> `web/app` + `web/site` split. Kept for history. There is no active milestone
+> plan right now; [`../M-edge-network.md`](../M-edge-network.md) is a draft,
+> unscheduled roadmap.
 
 No backward compatibility (as in M2–M5): this is a new surface plus a clean
 build-layout move, not a migration.
@@ -37,7 +40,7 @@ should read like the thing itself.
 
 ## 2. Scope
 
-| In M6 | Not in M6 (→ [`BACKLOG.md`](BACKLOG.md)) |
+| In M6 | Not in M6 (→ [`BACKLOG.md`](../BACKLOG.md)) |
 | --- | --- |
 | A static page at `https://tunn.sh`, one short shell session | A marketing site, feature tour or pricing page |
 | `web/app/` for the current Vite app, `web/site/` for the page | Any change to the app itself |
