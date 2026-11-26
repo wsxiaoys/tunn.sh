@@ -530,6 +530,17 @@ func (m *Mesh) AddDevice(roomID, key, label string) (store.Member, error) {
 	return mem, nil
 }
 
+// SetNote sets the node's free-text note (M5-D7) and bumps the UI. The note
+// is room metadata; it does not affect access.
+func (m *Mesh) SetNote(roomID, name, note string) (store.Member, error) {
+	mem, err := m.Store.SetNote(roomID, name, note)
+	if err != nil {
+		return mem, err
+	}
+	m.bump()
+	return mem, nil
+}
+
 // SetReachable toggles whether other nodes may reach the node called name.
 func (m *Mesh) SetReachable(roomID, name string, reachable bool) (store.Member, error) {
 	room, ok := m.Store.Room(roomID)

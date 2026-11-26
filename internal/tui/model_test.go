@@ -149,7 +149,7 @@ func TestAuthorizeNodeKey(t *testing.T) {
 	if got := m.inputs[fieldName].Value(); got != "gpu-1" {
 		t.Fatalf("pre-filled name = %q", got)
 	}
-	m = send(m, keyPress("tab"), keyPress("tab"), keyPress("enter"))
+	m = send(m, keyPress("tab"), keyPress("tab"), keyPress("tab"), keyPress("enter"))
 	if m.mode != modeNormal {
 		t.Fatalf("form still open: %q", m.formErr)
 	}
@@ -169,7 +169,7 @@ func TestAuthorizeNodeKey(t *testing.T) {
 	m = send(m, keyPress("tab"))
 	m.inputs[fieldName].SetValue("")
 	m = typeText(m, "mac")
-	m = send(m, keyPress("tab"), keyPress(" "), keyPress("enter"))
+	m = send(m, keyPress("tab"), keyPress("tab"), keyPress(" "), keyPress("enter"))
 	if mem := member(t, ms, m.roomID, "mac"); !mem.Reachable || mem.NameAuto {
 		t.Fatalf("mac = %+v", mem)
 	}
@@ -221,7 +221,7 @@ func TestOwnKeyAsNode(t *testing.T) {
 	if got := m.inputs[fieldName].Value(); got != "admin" {
 		t.Fatalf("existing key should keep its name, got %q", got)
 	}
-	m = send(m, keyPress("tab"), keyPress("tab"), keyPress("enter"))
+	m = send(m, keyPress("tab"), keyPress("tab"), keyPress("tab"), keyPress("enter"))
 	if m.mode != modeNormal {
 		t.Fatalf("form error: %q", m.formErr)
 	}
@@ -232,7 +232,7 @@ func TestOwnKeyAsNode(t *testing.T) {
 		t.Errorf("nodes tab:\n%s", v)
 	}
 	// Adding it again as a node is refused with a hint.
-	m = send(m, keyPress("a"), tea.PasteMsg{Content: self.Key}, keyPress("tab"), keyPress("tab"), keyPress("enter"))
+	m = send(m, keyPress("a"), tea.PasteMsg{Content: self.Key}, keyPress("tab"), keyPress("tab"), keyPress("tab"), keyPress("enter"))
 	if !strings.Contains(m.formErr, "already node") {
 		t.Fatalf("formErr = %q", m.formErr)
 	}
@@ -244,7 +244,7 @@ func TestAddKeyFromAnotherRoom(t *testing.T) {
 	if _, err := ms.Store.CreateRoom(other); err != nil {
 		t.Fatal(err)
 	}
-	m = send(m, keyPress("a"), tea.PasteMsg{Content: other}, keyPress("tab"), keyPress("tab"), keyPress("enter"))
+	m = send(m, keyPress("a"), tea.PasteMsg{Content: other}, keyPress("tab"), keyPress("tab"), keyPress("tab"), keyPress("enter"))
 	if m.mode != modeForm || !strings.Contains(m.formErr, "another room") {
 		t.Fatalf("formErr = %q", m.formErr)
 	}
@@ -252,7 +252,7 @@ func TestAddKeyFromAnotherRoom(t *testing.T) {
 
 func TestFormErrors(t *testing.T) {
 	m, _ := newTestModel(t, 100, 30)
-	m = send(m, keyPress("a"), tea.PasteMsg{Content: "garbage"}, keyPress("tab"), keyPress("tab"), keyPress("enter"))
+	m = send(m, keyPress("a"), tea.PasteMsg{Content: "garbage"}, keyPress("tab"), keyPress("tab"), keyPress("tab"), keyPress("enter"))
 	if m.mode != modeForm || m.formErr == "" || !strings.Contains(plain(m), "✗") {
 		t.Fatal("invalid key should keep the form open with an error")
 	}
@@ -273,16 +273,40 @@ func TestEditNode(t *testing.T) {
 		t.Errorf("edit view:\n%s", v)
 	}
 	m = typeText(m, "-1")
-	m = send(m, keyPress("tab"), keyPress(" "), keyPress("enter"))
+	m = send(m, keyPress("tab"), keyPress("tab"), keyPress(" "), keyPress("enter"))
 	if mem := member(t, ms, m.roomID, "gpu-1"); !mem.Reachable {
 		t.Fatalf("edited = %+v", mem)
 	}
 	// Dots are not allowed in names any more (single DNS label).
 	m = send(m, keyPress("e"))
 	m = typeText(m, ".lan")
-	m = send(m, keyPress("tab"), keyPress("enter"))
+	m = send(m, keyPress("tab"), keyPress("tab"), keyPress("enter"))
 	if m.mode != modeForm || !strings.Contains(m.formErr, "a-z 0-9") {
 		t.Fatalf("formErr = %q", m.formErr)
+	}
+}
+
+// Editing a node also edits its note (M5-D7): the note sits between the
+// name and the access toggle and shows in the detail block.
+func TestEditNodeNote(t *testing.T) {
+	m, ms := newTestModel(t, 100, 30)
+	ms.AddMember(m.roomID, newKey(t, ""), "gpu", nodeOnly)
+	m.refresh()
+	m = send(m, keyPress("e"))
+	if m.focus != fieldName {
+		t.Fatalf("edit should focus the name, got %d", m.focus)
+	}
+	m = send(m, keyPress("tab"))
+	m = typeText(m, "gpu: training")
+	m = send(m, keyPress("tab"), keyPress("enter"))
+	if m.mode != modeNormal {
+		t.Fatalf("form still open: %q", m.formErr)
+	}
+	if mem := member(t, ms, m.roomID, "gpu"); mem.Note != "gpu: training" {
+		t.Fatalf("note = %q", mem.Note)
+	}
+	if v := plain(m); !strings.Contains(v, "gpu: training") {
+		t.Errorf("note not shown in the TUI:\n%s", v)
 	}
 }
 

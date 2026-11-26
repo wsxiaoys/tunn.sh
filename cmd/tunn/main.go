@@ -61,6 +61,12 @@ func main() {
 		Log:      os.Stderr,
 	}
 
+	// Pin the identity and define `node+*` in ~/.ssh/config so the skill's
+	// short `ssh node+<name>` form works for a tool (M5.2).
+	if _, err := node.InstallSSHConfig(cfg); err != nil {
+		fmt.Fprintln(os.Stderr, "tunn.sh: ssh config:", err)
+	}
+
 	if *daemon {
 		if !shellSet && cfg.Shell == "" {
 			chosen, interactive, err := node.ChooseShell("")
