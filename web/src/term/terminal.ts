@@ -6,6 +6,7 @@ import { WTerm } from "@wterm/dom";
 import { GhosttyCore } from "@wterm/ghostty";
 import "@wterm/dom/css";
 import type { Size } from "../proto/webproto";
+import { cssPalette, legibleCells } from "./contrast";
 import { anyMod, type Mods } from "./keys";
 
 export interface Terminal {
@@ -105,6 +106,8 @@ export async function createTerminal(el: HTMLElement, o: TerminalOptions): Promi
   });
   await term.init();
   const priv = term as unknown as WTermPrivate;
+  // Text on a program's own background stays readable whatever the theme.
+  const legible = term.bridge ? legibleCells(term.bridge, () => cssPalette(el)) : null;
   const deliver = (s: string) => (priv._deliverInput ? priv._deliverInput.call(term, s) : o.onData(enc.encode(s)));
   const textarea = () => el.querySelector("textarea");
 
@@ -258,6 +261,7 @@ export async function createTerminal(el: HTMLElement, o: TerminalOptions): Promi
       // light/dark report, and under a multiplexer shared by several windows
       // that flips every window's theme. Programs that ask still get the
       // current colors.
+      legible?.refresh();
       priv._cssThemeKey = null;
       priv._syncCssThemeColors?.call(term, { quiet: true });
       priv.renderer?.invalidateColors?.();
