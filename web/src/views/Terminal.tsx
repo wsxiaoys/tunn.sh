@@ -208,8 +208,8 @@ export function Terminal(p: { name: string; room: Msg; device: Device; relay: st
       onData: (b) => t.write(b),
       onExit: (code) => {
         exited = true;
-        setMsg(`exit code ${code}`);
-        t.write(dim(`[process exited with code ${code}]`));
+        setMsg(code ? `exited with code ${code}` : "");
+        t.write(dim(`[process exited${code ? ` with code ${code}` : ""}]`));
       },
       onError: (e) => {
         refused = e.code !== undefined || !s.ready; // relay refusals and handshake failures don't retry
@@ -804,7 +804,7 @@ export function Terminal(p: { name: string; room: Msg; device: Device; relay: st
                   </button>
                 )}{" "}
                 <button type="button" onClick={() => navigate("/")}>
-                  All nodes <kbd>esc</kbd>
+                  Back <kbd>esc</kbd>
                 </button>
               </p>
             </div>
@@ -936,9 +936,9 @@ function overlayFor(
     case "waiting":
       return { title: `${name} is offline`, body: "This page connects as soon as it comes back." };
     case "dropped":
-      return { title: "Connection lost", body: "The shell ended with the connection.", retry: "New session", hint };
+      return { title: "Connection lost", body: "The shell ended with the connection.", retry: "Reconnect", hint };
     case "exited":
-      return { title: "Session ended", body: msg || undefined, retry: "New session", hint };
+      return { title: "Session ended", body: msg || undefined, retry: "Reconnect", hint };
     case "failed":
       return { title: "Couldn't connect", body: msg || undefined, retry: "Retry" };
     case "missing":
