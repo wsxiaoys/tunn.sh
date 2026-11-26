@@ -5,11 +5,8 @@ Last updated: 2026-11-26
 
 This is a scratchpad for directions worth exploring. Nothing here is a
 milestone; when an idea becomes work it moves to a `PLAN-M*.md` with a real
-scope and phases. The active milestones are [`PLAN-M5.md`](PLAN-M5.md)
-(exposing the network to coding agents as a skill) and [`PLAN-M6.md`](PLAN-M6.md)
-(a static landing page at tunn.sh); shipped plans are in
-[`archive/`](archive/). [`M-edge-network.md`](M-edge-network.md) is a draft,
-unscheduled roadmap.
+scope and phases. Shipped plans are in [`archive/`](archive/); there is no active milestone.
+[`M-edge-network.md`](M-edge-network.md) is a draft, unscheduled roadmap.
 
 ---
 
