@@ -321,7 +321,7 @@ version of the skill to track.
    an agent need its own low-privilege key now? The backlog's "is exec routed
    through the node daemon" is answered **no** — plain `-J` with the node's
    identity — but a dedicated **node key** (distinct from the human's admin
-   key) would make the admin-key caveat disappear. Defer to M6?
+   key) would make the admin-key caveat disappear. Defer to a later milestone?
 2. **Skill placement.** `~/.agents/skills` as the single source with symlinks,
    or per-agent copies? Symlinks break if an agent rewrites the tree; copies
    drift. The `connect` install can re-run on upgrade.
