@@ -5,6 +5,9 @@
 import assert from "node:assert/strict";
 import { spawn } from "node:child_process";
 import { once } from "node:events";
+import { mkdtempSync, rmSync, writeFileSync } from "node:fs";
+import { tmpdir } from "node:os";
+import { join } from "node:path";
 import { fileURLToPath } from "node:url";
 import { Readable, Writable } from "node:stream";
 
@@ -126,9 +129,13 @@ async function runTypeScriptClientEchoCase(expected) {
 }
 
 async function runGoClientEchoCase(expected) {
-  const native = spawnNative("client-roundtrip", {
-    YAMUX_PAYLOAD_BASE64: Buffer.from(expected).toString("base64"),
-  });
+  // Pass the payload by file, not env: a window-sized payload base64'd is
+  // ~427 KB, over Linux's MAX_ARG_STRLEN (128 KB) — spawn E2BIG in CI, even
+  // though macOS's 1 MB limit lets it slip through locally.
+  const dir = mkdtempSync(join(tmpdir(), "yamux-conf-"));
+  const payloadFile = join(dir, "payload.bin");
+  writeFileSync(payloadFile, expected);
+  const native = spawnNative("client-roundtrip", { YAMUX_PAYLOAD_FILE: payloadFile });
   const server = createServer(native.transport);
 
   try {
@@ -148,6 +155,8 @@ async function runGoClientEchoCase(expected) {
   } catch (error) {
     native.kill();
     throw withNativeStderr(error, native);
+  } finally {
+    rmSync(dir, { recursive: true, force: true });
   }
 }
 
