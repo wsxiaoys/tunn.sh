@@ -112,11 +112,10 @@ description: >-
   Reach and operate the other machines in your tunn.sh room from this one.
   When the user asks to run or build something on a remote machine, to read
   or edit files in a directory on another host, or to offload heavy work,
-  start with `ssh tunn.sh info` to list the room's nodes, then work on them
-  over end-to-end-encrypted ssh: commands and shells via
-  `ssh -J tunn.sh node+<name>`, files via scp/rsync over the same `-J`, a
-  node's loopback service via `-L`. Use also when the user names a machine
-  or mentions the room (hazy-gecko-59).
+  start with `ssh tunn.sh info` to list the room's nodes, then work on them:
+  commands and shells via `ssh -J tunn.sh node+<name>`, files via scp/rsync
+  over the same `-J`, a node's loopback service via `-L`. Use also when the
+  user names a machine or mentions the room (hazy-gecko-59).
 metadata:
   managed-by: tunn connect   # regenerated on connect; do not hand-edit
 ---
@@ -152,16 +151,15 @@ something the skill teaches.)
 **House rules** (the part that makes an autonomous agent usable here, not
 just possible):
 
-- work under an agreed directory on the node, not the node's `$HOME` root;
-- the node is **another environment**: its shell, `PATH` and toolchain are its
-  own — use them as they are, don't assume your local ones or reinstall to
-  match;
+- work under `~/work` on the node — the agreed directory — not the node's
+  `$HOME` root;
+- the node is **another environment**: use its shell, `PATH` and toolchain as
+  they are;
 - **do not stream large output back**: redirect to a remote file and
   `tail` / `grep` it over a second `ssh`;
 - run long jobs with `nohup` (or a session manager) and poll the log;
-- edit a remote file by copying it here, using the agent's normal edit tools,
-  and copying it back — no in-place `sed` over `ssh`;
-- every command costs a fresh `ssh -J`; batch related reads into one call;
+- edit a file **in place on the node** — apply a patch or a small script, not
+  a copy here to edit and copy back;
 - **do not wreck the node**: it is a real machine — almost always one of your
   own, not a disposable scratch VM — so leave state you did not create alone.
 
