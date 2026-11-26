@@ -62,29 +62,31 @@ export function Home({ room, live }: { room: Msg; live: boolean }) {
           (Share → Add to Home Screen) to keep it, or you'll need to pair again.
         </div>
       )}
-      <ul class="nodes" ref={list}>
-        {nodes.map((n, i) => {
-          const mux = muxer(n);
-          return (
-            <li key={n.name}>
-              <a
-                href={nodePath(n.name)}
-                class={(i === sel ? "sel" : "") + (n.online ? "" : " off")}
-                onClick={(e) => onLinkClick(e, nodePath(n.name))}
-                onFocus={() => setSel(i)}
-                onMouseEnter={() => setSel(i)}
-              >
-                <span class="dot">{n.online ? "●" : "○"}</span>
-                <span class="name">{n.name}</span>
-                <span class="platform">{n.online ? (n.platform ?? "") : "offline"}</span>
-                <span class={mux ? "shell mux" : "shell"} title={n.shell || "the login shell (default)"}>
-                  {n.online ? shellLabel(n) : ""}
-                </span>
-              </a>
-            </li>
-          );
-        })}
-      </ul>
+      {nodes.length > 0 && (
+        <ul class="nodes" ref={list}>
+          {nodes.map((n, i) => {
+            const mux = muxer(n);
+            return (
+              <li key={n.name}>
+                <a
+                  href={nodePath(n.name)}
+                  class={(i === sel ? "sel" : "") + (n.online ? "" : " off")}
+                  onClick={(e) => onLinkClick(e, nodePath(n.name))}
+                  onFocus={() => setSel(i)}
+                  onMouseEnter={() => setSel(i)}
+                >
+                  <span class="dot">{n.online ? "●" : "○"}</span>
+                  <span class="name">{n.name}</span>
+                  <span class="platform">{n.online ? (n.platform ?? "") : "offline"}</span>
+                  <span class={mux ? "shell mux" : "shell"} title={n.shell || "the login shell (default)"}>
+                    {n.online ? shellLabel(n) : ""}
+                  </span>
+                </a>
+              </li>
+            );
+          })}
+        </ul>
+      )}
       {nodes.length === 0 && (
         <p class="muted empty">
           No nodes yet. Connect one with <code>ssh {room.jump ?? "tunn.sh"} connect | sh</code>.
