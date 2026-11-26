@@ -382,6 +382,27 @@ export class Sftp {
     return out;
   }
 
+  /** The first `n` bytes of a file and its full size — sniff without downloading it all. */
+  async readPrefix(path: string, n: number) {
+    const h = await this.handle(OPEN, (w) => w.str(path).u32(F_READ).attrs());
+    try {
+      const size = Sftp.check(await this.req(FSTAT, (w) => w.str(h)), ATTRS)!.r.attrs().size ?? 0;
+      const want = Math.min(n, size);
+      const parts: Uint8Array[] = [];
+      let off = 0;
+      while (off < want) {
+        const rep = Sftp.check(await this.req(READ, (w) => w.str(h).u64(off).u32(want - off)), DATA);
+        const b = rep ? rep.r.bytes() : null;
+        if (!b || !b.length) break;
+        parts.push(b);
+        off += b.length;
+      }
+      return { data: concat(parts), size };
+    } finally {
+      void this.status(CLOSE, (w) => w.str(h)).catch(() => {});
+    }
+  }
+
   /** A whole file; throws past max bytes. */
   async read(path: string, opts: { max?: number; onProgress?: (got: number, size: number) => void } = {}) {
     const h = await this.handle(OPEN, (w) => w.str(path).u32(F_READ).attrs());
