@@ -82,14 +82,43 @@ function cwdOf(uri: string): string {
   }
 }
 
+/** A CSS color as an X11 rgb: spec, the form OSC 10/11 replies use. */
+function x11(el: HTMLElement, cssVar: string): string | null {
+  const probe = document.createElement("span");
+  probe.style.display = "none";
+  probe.style.color = `var(${cssVar})`;
+  el.appendChild(probe);
+  const m = getComputedStyle(probe).color.match(/rgba?\(\s*([\d.]+)[,\s]+([\d.]+)[,\s]+([\d.]+)/);
+  probe.remove();
+  if (!m) return null;
+  const h = (v: string) => Math.round(Number(v)).toString(16).padStart(2, "0").repeat(2);
+  return `rgb:${h(m[1])}/${h(m[2])}/${h(m[3])}`;
+}
+
 export async function createTerminal(el: HTMLElement, o: TerminalOptions): Promise<Terminal> {
   const core = await ghostty();
   if (o.fontSize) el.style.setProperty("--term-font-size", `${clampFont(o.fontSize)}px`);
+  // A light/dark flip is announced with a mode 2031 report. A multiplexer
+  // (herdr) passes that on to its panes and only then asks us for the new
+  // colors, so a pane that asks at once (pi) is told the old ones and picks
+  // the wrong theme. The new colors go out just ahead of the report instead,
+  // as the replies the multiplexer is about to ask for.
+  let flipping = false;
+  let flipTimer = 0;
+  function withColors(s: string): string {
+    if (!/\x1b\[\?997;[12]n/.test(s)) return s;
+    flipping = false;
+    const fg = x11(el, "--term-fg");
+    const bg = x11(el, "--term-bg");
+    if (!fg || !bg) return s;
+    return `\x1b]10;${fg}\x1b\\\x1b]11;${bg}\x1b\\` + s;
+  }
+
   const term = new WTerm(el, {
     ...(core ? { core } : {}),
     autoResize: true,
     cursorBlink: true,
-    onData: (s) => o.onData(enc.encode(s)),
+    onData: (s) => o.onData(enc.encode(flipping ? withColors(s) : s)),
     onBinary: (b) => o.onData(b),
     onResize: (cols, rows) => o.onResize({ cols, rows }),
     onTitle: o.onTitle,
@@ -103,6 +132,7 @@ export async function createTerminal(el: HTMLElement, o: TerminalOptions): Promi
   const priv = term as unknown as WTermPrivate;
   const deliver = (s: string) => (priv._deliverInput ? priv._deliverInput.call(term, s) : o.onData(enc.encode(s)));
   const textarea = () => el.querySelector("textarea");
+
 
   function encode(key: string, m: Mods): string | null {
     // Shift on a letter is its capital; the encoder only shifts named keys.
@@ -248,7 +278,12 @@ export async function createTerminal(el: HTMLElement, o: TerminalOptions): Promi
       if (text) priv.input?.sendPaste(text);
     },
     setFontSize: setFont,
-    themeChanged: () => term.setThemeColors(null),
+    themeChanged: () => {
+      flipping = true; // only this flip's report carries the colors, not a reply to a query
+      window.clearTimeout(flipTimer);
+      flipTimer = window.setTimeout(() => (flipping = false), 1000);
+      term.setThemeColors(null);
+    },
     dispose: () => {
       el.removeEventListener("keydown", onKeyDown, true);
       el.removeEventListener("beforeinput", onBeforeInput, true);
