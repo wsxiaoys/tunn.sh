@@ -92,7 +92,7 @@ test("phone: install, key bar, input line, swipe", async ({ page }) => {
   await expect(page).toHaveURL(/\/$/);
   await shot("phone-home");
   await node.tap();
-  await expect(page.locator(".termbar .sub")).toHaveText(/end-to-end/, { timeout: 20_000 });
+  await expect(page.locator(".termpage")).toHaveAttribute("data-status", "open", { timeout: 20_000 });
   await page.waitForTimeout(1500); // let the login shell print its prompt
   const term = page.locator(".term");
   if (process.env.SHOTS) {

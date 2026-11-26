@@ -22,6 +22,9 @@ export interface Terminal {
   /** Text as a clipboard paste (bracketed when the program asked for it). */
   paste(text: string): void;
   setFontSize(px: number): void;
+  /** The page's light/dark changed: re-read the colors from CSS and tell the
+   *  program (mode 2031), so a TUI that follows the terminal can switch too. */
+  themeChanged(): void;
   dispose(): void;
 }
 
@@ -245,6 +248,7 @@ export async function createTerminal(el: HTMLElement, o: TerminalOptions): Promi
       if (text) priv.input?.sendPaste(text);
     },
     setFontSize: setFont,
+    themeChanged: () => term.setThemeColors(null),
     dispose: () => {
       el.removeEventListener("keydown", onKeyDown, true);
       el.removeEventListener("beforeinput", onBeforeInput, true);
