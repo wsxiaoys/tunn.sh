@@ -12,6 +12,8 @@ type Tab = "browse" | "changes" | "docs";
 export interface FilesProps {
   node: string;
   sftp: () => Promise<Sftp>;
+  /** A folder to show at once, before the node is asked (the terminal's, or the last one here). */
+  initialCwd?: string;
   /** The terminal's folder, when it can say (frame 13); "" for an old node. */
   terminalCwd?: () => Promise<string>;
   /** Runs one command on the node (frame 14); absent for an old node. */
@@ -24,8 +26,12 @@ export interface FilesProps {
 }
 
 const cwdKey = (node: string) => `tunn.cwd.${node}`;
+const homeKey = (node: string) => `tunn.home.${node}`;
 const TAB_KEY = "tunn.files.tab";
 const HIDDEN_KEY = "tunn.files.hidden";
+
+/** The folder the panel last opened at, for a synchronous first paint. */
+export const lastCwd = (node: string) => localStorage.getItem(cwdKey(node)) || "";
 
 const errText = (e: unknown) =>
   e instanceof SftpError && e.code === NO_SUCH_FILE ? "No such folder" : (e as Error).message || "Failed";
@@ -50,8 +56,8 @@ export function Files(p: FilesProps) {
     const t = localStorage.getItem(TAB_KEY);
     return t === "docs" || t === "changes" ? t : "browse";
   });
-  const [home, setHome] = useState("");
-  const [cwd, setCwd] = useState("");
+  const [home, setHome] = useState(() => localStorage.getItem(homeKey(p.node)) || "");
+  const [cwd, setCwd] = useState(p.initialCwd || "");
   const [viewing, setViewing] = useState<string | null>(null);
   const [error, setError] = useState("");
   const [closing, setClosing] = useState(false);
@@ -64,6 +70,7 @@ export function Files(p: FilesProps) {
         const h = await s.realpath(".");
         if (!alive) return;
         setHome(h);
+        localStorage.setItem(homeKey(p.node), h);
         // Where the terminal is, then the last folder here, then home.
         const isDir = async (d: string | null) => (d && (await s.stat(d).then(() => true, () => false)) ? d : "");
         const live = p.terminalCwd ? await p.terminalCwd().catch(() => "") : "";

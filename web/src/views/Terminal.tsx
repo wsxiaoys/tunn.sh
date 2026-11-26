@@ -11,7 +11,7 @@ import { navigate, onLinkClick } from "../router";
 import { muxer } from "../shell";
 import { type Key, type Latches, latchedMods, NO_LATCHES, nextLatch, releaseOnce } from "../term/keys";
 import { clampFont, createTerminal, type Terminal as Widget } from "../term/terminal";
-import { Files, debugCaches, prefetchRepo } from "./Files";
+import { Files, debugCaches, lastCwd, prefetchRepo } from "./Files";
 import { Icon } from "./icons";
 import { KeyBar } from "./KeyBar";
 
@@ -72,6 +72,7 @@ export function Terminal(p: { name: string; room: Msg; device: Device; relay: st
   const [dropping, setDropping] = useState(false);
   const picker = useRef<HTMLInputElement>(null);
   const [browsing, setBrowsing] = useState(false);
+  const [startCwd, setStartCwd] = useState("");
   const [menu, setMenu] = useState(false);
   const [fontPx, setFontPx] = useState(0);
 
@@ -379,6 +380,8 @@ export function Terminal(p: { name: string; room: Msg; device: Device; relay: st
   function openFiles() {
     if (statusRef.current !== "open") return setNote("Not connected");
     (document.activeElement as HTMLElement | null)?.blur(); // keys go to the panel, not the shell
+    // Show a folder at once: the shell's, else where the panel was last time.
+    setStartCwd(liveCwd.current || lastCwd(p.name));
     setBrowsing(true);
   }
 
@@ -652,6 +655,7 @@ export function Terminal(p: { name: string; room: Msg; device: Device; relay: st
           node={p.name}
           sftp={sftp}
           exec={execCmd}
+          initialCwd={startCwd}
           terminalCwd={() => {
             const reported = liveCwd.current;
             return reported ? Promise.resolve(reported) : sess.current?.cwd() ?? Promise.resolve("");
