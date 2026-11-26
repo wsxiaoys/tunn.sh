@@ -1,10 +1,10 @@
 // A tiny opt-in trail for the files prefetch: open the app with `?debug=1`
 // (remembered in localStorage, so it covers the first line of a cold load),
-// or call `__tunn.debug()` in the console. Silent otherwise. `console.log`,
-// not `debug`: Chrome hides Verbose by default.
+// or call `__tunn.debug()` in the console. Silent otherwise. It uses
+// `console.debug`: enable the Verbose level in DevTools to see it.
 export function dbg(topic: string, ...args: unknown[]): void {
   try {
-    if (localStorage.getItem("tunn.debug") === "1") console.log(`tunn:${topic}`, ...args);
+    if (localStorage.getItem("tunn.debug") === "1") console.debug(`tunn:${topic}`, ...args);
   } catch {
     // private mode, no storage: stay quiet
   }
