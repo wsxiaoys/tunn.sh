@@ -1,7 +1,7 @@
 # BACKLOG — tunn.sh
 
 Status: **unplanned ideas** — no concrete plan, no committed scope.
-Last updated: 2026-11-25
+Last updated: 2026-11-26
 
 This is a scratchpad for directions worth exploring. Nothing here is a
 milestone; when an idea becomes work it moves to a `PLAN-M*.md` with a real
@@ -16,9 +16,9 @@ unscheduled roadmap.
 **The idea:** whenever two ends can reach each other directly, carry the same
 end-to-end encrypted inner SSH over that path instead of through the tunn.sh
 relay. Today tunn.sh is a star: node → server → caller. Node→node reach is
-already authorized in policy (`Allowed(caller.Node, target.Reachable)`), it
-just physically flows through the server. P2P makes the server a control
-plane only.
+already authorized in policy (`Allowed(caller, target)`: a node caller may
+reach a `Reachable` target), it just physically flows through the server. P2P
+makes the server a control plane only.
 
 **Why this is tractable here (unlike generic P2P):** two pieces that generic
 NAT traversal has to invent already exist:
@@ -40,7 +40,7 @@ adds a TUN device / `CAP_NET_ADMIN`, needs UDP (often blocked), and its
 per-service to the whole subnet. tunn.sh already has a better fit in that
 cell: the inner SSH that every caller already speaks. Revisit only if
 tunn.sh ever decides to be an L3 fabric ("every app, transparently"), which
-is explicitly not the M3 positioning.
+is explicitly not tunn.sh's positioning.
 
 ### Sketch
 
@@ -49,15 +49,14 @@ Four problems, and where each lands:
 | Problem | Approach |
 | --- | --- |
 | Discovery (learn public addr) | server doubles as STUN (it already sees every node) |
-| Signaling (swap candidates) | reuse `hello` / control messages; on-demand request for `tunn dial` |
+| Signaling (swap candidates) | reuse `hello` / control messages; on-demand request when a caller dials a node |
 | Punching (open the NAT) | simultaneous UDP sends from the punching socket |
 | Framing (reliable stream) | QUIC, each stream fed to `innerServer.serveConn` |
 | Fallback | existing relay via `ssh -W node+<name>:22 tunn.sh` |
 
 Candidate kinds, gathered on the same UDP socket used to punch:
 
-- **host** — local interface IPs (same enumeration as the proposed
-  `hello.direct`);
+- **host** — local interface IPs;
 - **srflx** — server-reflexive, from a STUN binding request answered by the
   server;
 - **v6** — a public IPv6 address is a direct path with no NAT at all; common
@@ -71,16 +70,16 @@ data — the blind-relay property holds.
 
 ### Command shape
 
-Unchanged UX; `tunn dial` becomes the direct-first, relay-fallback
-ProxyCommand.
+Unchanged UX: `ssh -J tunn.sh <node>` becomes direct-first with relay
+fallback; the ProxyCommand underneath does the gathering and racing.
 
 ```sh
-ssh -o ProxyCommand='tunn dial macbook' macbook
+ssh -J tunn.sh macbook
 # internally: gather -> signal -> race direct candidates -> else relay
 # prints "direct <addr>" or "relayed via tunn.sh"
 ```
 
-`info` / TUI could report per node: `direct (v6)` / `direct (srflx)` /
+`tunn info` / TUI could report per node: `direct (v6)` / `direct (srflx)` /
 `relayed` / `symmetric NAT`.
 
 ### Fallback and lifetime
@@ -103,30 +102,29 @@ ssh -o ProxyCommand='tunn dial macbook' macbook
 
 - **Symmetric NAT / CGNAT** (common on mobile and some ISPs) will not punch;
   a meaningful fraction stays relayed. Accept and rely on fallback.
-- **UDP is sometimes blocked** — the same reason M3 declines to compete with
-  Tailscale. Relay fallback covers it.
-- **Deployment:** the Fly service currently exposes only TCP 22
-  (`fly.toml`); STUN/punch needs a UDP service or a separate public host.
+- **UDP is sometimes blocked** — the same reason tunn.sh declines to compete
+  with Tailscale. Relay fallback covers it.
+- **Deployment:** the Fly service exposes TCP 22 and 443 (`fly.toml`);
+  STUN/punch needs a UDP service or a separate public host.
 - Should there be an explicit `--p2p` opt-in per node, or is it on by default
   with relay always available?
 - Does exposing a direct listener (LAN/UDP) need a lightweight pre-auth gate
   so port scans don't reach the SSH banner, or is key-auth at the inner SSH
   enough?
 - Signaling messages: extend `hello`/`keys`, or a separate on-demand
-  request/response for `tunn dial`?
+  request/response when a caller dials a node?
 - mDNS discovery on a hostile LAN is spoofable; host-key pinning makes a
   spoofed advertiser harmless, but is it worth the surface?
 
 ---
 
-## Local apps beyond M3
+## Local apps
 
-Moved out of the M3 draft when M3 was narrowed to Ovis discovery + desktop
-`ssh -L`. Built on M3's probe, `apps` / `caps` and node `direct-tcpip`.
-
-**Status:** the probe, `apps` and `caps` were later removed; `direct-tcpip`
-remains and now reaches any loopback port. The detector ideas below would need
-a new way to advertise apps first.
+M3 was narrowed to Ovis discovery + desktop `ssh -L`, and the node-side
+probe, `apps` and `caps` commands were later removed. Forwarding is now
+generic: `ssh -L <port>:127.0.0.1:<port> -J tunn.sh <node>` reaches any
+loopback port on the node — no per-app detection, no allow-list. What remains
+here are the ideas beyond that.
 
 ### Positioning: a shared layer, not a competing relay
 
@@ -140,13 +138,13 @@ everything on your machines** — shell / exec / sftp, coding agents using
 `ssh -J`, and every local web app — with no account, self-hostable. So aim to
 be **a connection option inside those apps**, not a replacement.
 
-### More detectors and ports
+### Remaining gaps
 
-- **T3 Code** probe: `~/.t3/runtime`, `t3 status --json`, default port
-  `3773`. Needs a test environment.
-- **Arbitrary loopback ports** (dev servers) with an explicit per-node
-  opt-in; LAN / SOCKS egress.
-- **Separate forward permission** (`forward:7317`) narrower than `Allowed`.
+- **Separate forward permission** (`forward:<port>`) narrower than
+  `Allowed`: today any member who may reach a node may forward to any of its
+  loopback ports.
+- **LAN / SOCKS egress**: forwarding is loopback-only; reaching the node's
+  LAN from a caller, or exposing a SOCKS proxy, is unbuilt.
 - **`ssh tunn.sh info --json`** as a read-only listing for app integrations.
 
 ### Mobile access
@@ -157,7 +155,7 @@ jump host (ProxyJump), tunn.sh is simply one way to reach the PC over SSH.
 Ask / contribute that first; same idea for T3 Code's apps.
 
 **Only if that fails: a mobile app shell** — a generic SSH client whose home
-screen is the room's apps.
+screen is the room's nodes and their loopback ports.
 
 - **Transport:** embedded SSH client (SwiftNIO SSH on iOS, ConnectBot
   `sshlib` on Android). Two hops: SSH to `tunn.sh` → `direct-tcpip` to the
@@ -165,7 +163,7 @@ screen is the room's apps.
 - **Presentation:** one phone-local loopback listener per app; WebView loads
   `http://127.0.0.1:<port>` (secure context for free, one origin per app). A
   random `HttpOnly` gate cookie per listener keeps other phone apps out.
-- **Discovery:** node list + `apps` from `info --json`.
+- **Discovery:** node list from `info --json`.
 - **Lifecycle:** iOS suspends sockets in the background → reconnect on
   foreground, never resend a draft (Ovis's `SshTunnel.wake` behaviour).
 - **Identity:** device key in Keychain / Secure Enclave or Android Keystore,
@@ -269,3 +267,63 @@ local SOCKS5 listener; `cpu01.tunn:3000` → `ssh -J tunn.sh cpu01 -W
   set only while the node's WebView is attached, listener allows only the
   active node) and keep the listener on 127.0.0.1 with a random port (SOCKS
   credentials where supported).
+
+---
+
+## Exposing the network to coding agents (a skill)
+
+**The idea:** a machine in a room usually runs a coding agent (pi, Claude
+Code, Codex, opencode). Its context is one machine, but tunn.sh already makes
+the room's other machines reachable — E2EE, no account. Ship a small **skill**
+so the agent knows that reach exists and how to use it: list the room's nodes,
+run a command on one, copy files, forward a loopback port. The agent's
+workspace becomes the whole room, with no MCP server, no CLI, and nothing to
+install on the agent side.
+
+**Shape:** one static `SKILL.md` that teaches only the *how*. Anything live —
+which nodes are online, their labels — the agent fetches itself with
+`ssh tunn.sh info` (see the `info --json` gap above), so the skill rarely
+changes and never carries a stale machine list. The surface is the plain ssh
+one the agent already has:
+
+- `ssh -J tunn.sh node+<name> '<cmd>'` — run a command on a node
+- `ssh -J tunn.sh node+<name>` — a login shell
+- `scp` / `rsync` / `sftp` over the same `-J` — copy files
+- `ssh -N -L <port>:127.0.0.1:<port> -J tunn.sh node+<name>` — reach a node's
+  loopback app (dev server)
+
+Rules go in the skill too: work under an agreed directory on the node;
+redirect large output to a remote file and `tail`/`grep` it instead of
+streaming it back; run long jobs with `nohup` and poll the log; edit a remote
+file by copying it here, editing with the agent's normal tools, and copying it
+back.
+
+**Delivery.** Drop the skill in the shared cross-agent location
+`~/.agents/skills/tunn/` (pi, Claude Code and Codex all scan the Agent Skills
+standard), or inject it at launch — `pi --skill <path>`, `OPENCODE_CONFIG_DIR`
+for opencode, the equivalent for the others — with a symlink into
+`~/.claude/skills/` as fallback. A `tunn skill install` could write the right
+location per agent.
+
+**Why the ssh-native path won.** An earlier design (pre-rename, the "mesh"
+sessions of 2026-11-23) considered a virtual sshd (`node+<name>@tunn.sh` as the
+route, with `exec` / pty / sftp mapped onto the frame protocol) plus an
+optional `ssh -T tunn.sh mcp` front end, and was deliberately dropped from the
+v1 plan. The ssh surface via `-J` gives the same reach with no server-side
+virtual sshd and no MCP dependency, so the skill is the whole integration.
+
+**Open questions:**
+
+- **Identity.** An interactive `ssh -J` from the node machine uses the *user's*
+  default key, which may not be a room member — but node→node policy
+  (`Allowed`) authorizes the *node's* key. Does the agent use the node identity
+  (a `tunn`-supplied ProxyCommand / SSH config), is the local user's key added
+  as a device, or does exec route through the node daemon?
+- **Scope / safety.** A skill that can run commands on every reachable node is
+  a foot-gun for an autonomous agent. Keep node→node `Reachable` as the gate,
+  or add a narrower per-node grant (list / exec / forward) for agent identities?
+- **Structured front end.** Keep plain ssh + markdown, or also expose
+  `ssh -T tunn.sh mcp` for agents that prefer typed tools? (The old design
+  deliberately dropped a bespoke CLI in favour of the ssh one.)
+- How to keep the skill's command list in sync with the actual CLI surface as
+  it changes.
