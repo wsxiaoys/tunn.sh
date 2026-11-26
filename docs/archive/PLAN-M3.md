@@ -1,7 +1,7 @@
 # PLAN — tunn.sh (M3, archived)
 
-> **Archived.** Implemented, deployed and kept for history. Current plan:
-> [`../PLAN-M4.md`](../PLAN-M4.md).
+> **Archived.** Implemented, deployed and kept for history. Next plan:
+> [`PLAN-M4.md`](PLAN-M4.md).
 
 Status: **implemented, deployed** · builds on
 [`PLAN-M2.md`](PLAN-M2.md) · Last updated: 2026-11-25

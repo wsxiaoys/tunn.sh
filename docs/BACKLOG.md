@@ -5,8 +5,9 @@ Last updated: 2026-11-25
 
 This is a scratchpad for directions worth exploring. Nothing here is a
 milestone; when an idea becomes work it moves to a `PLAN-M*.md` with a real
-scope and phases. Current plan: [`PLAN-M4.md`](PLAN-M4.md) (browser terminals via
-`app.tunn.sh` / `relay.tunn.sh`); earlier plans are in [`archive/`](archive/).
+scope and phases. No milestone is active right now; shipped plans are in
+[`archive/`](archive/). [`M-edge-network.md`](M-edge-network.md) is a draft,
+unscheduled roadmap.
 
 ---
 
