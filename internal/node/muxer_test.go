@@ -7,6 +7,23 @@ import (
 	"testing"
 )
 
+func TestNestingEnv(t *testing.T) {
+	drop := []string{"TUNN_SSH", "TUNN_CACHE", "TERM", "TMUX", "TMUX_PANE",
+		"STY", "WINDOW", "WINDOWNAME", "HERDR_SOCKET_PATH", "HERDR_ANYTHING",
+		"ZELLIJ", "ZELLIJ_SESSION_NAME", "ZELLIJ_PANE_ID"}
+	for _, k := range drop {
+		if !nestingEnv(k) {
+			t.Errorf("nestingEnv(%q) = false, want true", k)
+		}
+	}
+	keep := []string{"PATH", "HOME", "LANG", "TERM_PROGRAM", "STYLE", "WINDOWS"}
+	for _, k := range keep {
+		if nestingEnv(k) {
+			t.Errorf("nestingEnv(%q) = true, want false", k)
+		}
+	}
+}
+
 func TestProgramName(t *testing.T) {
 	cases := map[string]string{
 		"tmux":                 "tmux",
