@@ -12,10 +12,14 @@ import (
 	"tunn.sh/internal/store"
 )
 
-// noteColW caps the note column in `info`. A longer note wraps onto
-// continuation lines under its own column instead of stretching the table
-// and pushing the ssh command off the line.
+// noteColW caps the inline note column in `info`; a note that fits stays on
+// the node's line. Longer notes move onto their own wrapped line(s) (see
+// noteBlockW) so they cannot stretch the table or push the ssh command off
+// the line.
 const noteColW = 30
+
+// noteBlockW is the wrap width for a long note printed under its node.
+const noteBlockW = 74
 
 // cmdInfo prints plain-text room info: the nodes the caller can reach
 // (every node for admins), their status and labels.
@@ -51,7 +55,8 @@ func (s *Server) writeInfo(w io.Writer, room store.Room, me store.Member, online
 		}
 		return
 	}
-	nameW, statusW, noteW := 0, 0, 0
+	nameW, statusW := 0, 0
+	maxNote := 0
 	type row struct{ name, status, note, cmd string }
 	rows := make([]row, 0, len(nodes))
 	for _, m := range nodes {
@@ -65,28 +70,44 @@ func (s *Server) writeInfo(w io.Writer, room store.Room, me store.Member, online
 		rows = append(rows, r)
 		nameW = max(nameW, utf8.RuneCountInString(r.name))
 		statusW = max(statusW, utf8.RuneCountInString(r.status))
-		// Only a note followed by the command (an online row) sizes the
-		// column; an offline note is the last cell and prints in full,
-		// exactly as tabwriter laid it out before.
-		if r.cmd != "" {
-			noteW = max(noteW, min(utf8.RuneCountInString(r.note), noteColW))
-		}
+		maxNote = max(maxNote, utf8.RuneCountInString(r.note))
 	}
-	indent := nameW + 3 + statusW + 3
-	for _, r := range rows {
-		segs := wrapWords(r.note, noteColW)
-		if len(segs) == 0 {
-			segs = []string{""}
+	// Short notes stay as an inline column (dense and scannable); a long note
+	// moves onto its own line so it reads as prose instead of a narrow strip.
+	if maxNote <= noteColW {
+		noteW := 0
+		for _, r := range rows {
+			if r.cmd != "" {
+				noteW = max(noteW, min(utf8.RuneCountInString(r.note), noteColW))
+			}
 		}
-		line := padRight(r.name, nameW) + "   " + padRight(r.status, statusW) + "   "
+		indent := nameW + 3 + statusW + 3
+		for _, r := range rows {
+			segs := wrapWords(r.note, noteColW)
+			if len(segs) == 0 {
+				segs = []string{""}
+			}
+			line := padRight(r.name, nameW) + "   " + padRight(r.status, statusW) + "   "
+			if r.cmd != "" {
+				line += padRight(segs[0], noteW) + "   " + r.cmd
+			} else {
+				line += segs[0]
+			}
+			fmt.Fprintln(w, strings.TrimRight(line, " "))
+			for _, seg := range segs[1:] {
+				fmt.Fprintln(w, strings.Repeat(" ", indent)+seg)
+			}
+		}
+		return
+	}
+	for _, r := range rows {
+		line := padRight(r.name, nameW) + "   " + padRight(r.status, statusW)
 		if r.cmd != "" {
-			line += padRight(segs[0], noteW) + "   " + r.cmd
-		} else {
-			line += segs[0]
+			line += "   " + r.cmd
 		}
 		fmt.Fprintln(w, strings.TrimRight(line, " "))
-		for _, seg := range segs[1:] {
-			fmt.Fprintln(w, strings.Repeat(" ", indent)+seg)
+		for _, seg := range wrapWords(r.note, noteBlockW) {
+			fmt.Fprintln(w, "  "+seg)
 		}
 	}
 }
