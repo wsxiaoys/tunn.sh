@@ -342,30 +342,16 @@ func (m Model) nodeDetail(mem store.Member, W int) string {
 	if on && n.Shell != "" {
 		lines = append(lines, row("shell", t.Text.Render(truncate(n.Shell, W-10))))
 	}
-	lines = append(lines, m.keyBlock("key", mem.Key, max(W-detailLabelW, 10), max(bodyH-8, 1)))
+	lines = append(lines, m.keyLine("key", mem.Key, W))
 	return strings.Join(lines, "\n")
 }
 
-// keyBlock wraps a public key under a muted label, aligning continuation
-// lines with the label column. The key is capped at maxKey lines (ending in
-// an ellipsis when truncated) so a long key cannot grow the detail block and
-// move the rest of the layout.
-func (m Model) keyBlock(label, key string, kw, maxKey int) string {
+// keyLine shows a public key on one line under a muted label, truncated with
+// an ellipsis so it cannot grow the detail block or move the rest of the
+// layout.
+func (m Model) keyLine(label, key string, W int) string {
 	t := m.theme
-	lines := wrapText(key, kw)
-	if maxKey >= 1 && len(lines) > maxKey {
-		lines = lines[:maxKey]
-		lines[maxKey-1] = truncate(lines[maxKey-1], kw-1)
-	}
-	var b strings.Builder
-	b.WriteString(t.Muted.Render(padRight(label, detailLabelW)))
-	b.WriteString(t.Text.Render(lines[0]))
-	for _, cont := range lines[1:] {
-		b.WriteString("\n")
-		b.WriteString(strings.Repeat(" ", detailLabelW))
-		b.WriteString(t.Text.Render(cont))
-	}
-	return b.String()
+	return t.Muted.Render(padRight(label, detailLabelW)) + t.Text.Render(truncate(key, max(W-detailLabelW, 10)))
 }
 
 // devicesView lists what may use the room — ssh keys and paired browsers —
@@ -383,12 +369,12 @@ func (m Model) devicesView(W int) string {
 	return m.table(W, []string{"NAME", "TYPE", "STATUS"}, []int{listNameW, listInfoW},
 		len(rows), cells, func(i int) string {
 			mem := rows[i]
-			// Metadata first, then the key (matching the nodes tab). The key is
-			// capped so it and a few list rows stay visible.
+			// Metadata first, then the key (matching the nodes tab), on one
+			// line so a few list rows stay visible.
 			lines := []string{
 				t.Muted.Render(padRight("added", detailLabelW)) + t.Text.Render(mem.Added.Local().Format("2006-01-02")),
 				t.Muted.Render(padRight("last seen", detailLabelW)) + t.Text.Render(m.lastSeen(mem)),
-				m.keyBlock("key", mem.Key, max(W-detailLabelW, 10), max(bodyH-7, 1)),
+				m.keyLine("key", mem.Key, W),
 			}
 			return strings.Join(lines, "\n")
 		})
