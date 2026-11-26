@@ -159,7 +159,7 @@ func New(m *mesh.Mesh, roomID, self, jump, sshCmd string) Model {
 	md.noteIn.CharLimit = store.MaxNote
 	md.noteIn.DynamicHeight = true
 	md.noteIn.MinHeight = 1
-	md.noteIn.MaxHeight = 3
+	md.noteIn.MaxHeight = 8
 	md.setTheme(true)
 	if room, ok := m.Store.Room(roomID); ok {
 		if mem, ok := room.Member(self); ok {

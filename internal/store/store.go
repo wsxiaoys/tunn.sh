@@ -60,7 +60,7 @@ func (a Access) valid() (Access, bool) {
 }
 
 // MaxNote is the longest node note, in runes.
-const MaxNote = 64
+const MaxNote = 240
 
 // Member is one authorized public key in a room.
 type Member struct {
@@ -72,9 +72,9 @@ type Member struct {
 	Added time.Time `json:"added"`
 }
 
-// NormalizeNote makes a note a single short line: control characters and
-// runs of whitespace collapse to spaces, so it cannot break the `info`
-// table or the TUI, and it is capped at MaxNote runes.
+// NormalizeNote makes a note a single line: control characters and runs of
+// whitespace collapse to spaces, so it cannot break the `info` table or the
+// TUI, and it is capped at MaxNote runes.
 func NormalizeNote(s string) string {
 	s = strings.Map(func(r rune) rune {
 		if r < 0x20 || r == 0x7f {
