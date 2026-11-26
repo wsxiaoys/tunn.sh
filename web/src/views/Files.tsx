@@ -743,6 +743,7 @@ function Changes(
   const [branch, setBranch] = useState<Branch | null>(cached?.data?.branch ?? null);
   const [opening, setOpening] = useState("");
   const loading = useDelayed(busy && !list);
+  const spinning = busy && !!list; // a refresh under content: spin the icon at once
 
   useEffect(() => {
     if (!p.exec) {
@@ -813,7 +814,18 @@ function Changes(
           <span class="repo-path" title={repo || p.root}>
             {tilde(repo || p.root, p.home)}
           </span>
-          <button type="button" class="ib" aria-label="Look again" title="Look again" onClick={() => setGen((g) => g + 1)}>
+          <button
+            type="button"
+            class={"ib" + (spinning ? " busy" : "")}
+            aria-label="Look again"
+            title="Look again"
+            aria-busy={spinning}
+            onClick={() => {
+              if (busy) return;
+              statuses.delete(p.root); // force the next read to ask git, not the cache
+              setGen((g) => g + 1);
+            }}
+          >
             <Icon name="refresh" />
           </button>
         </div>
@@ -939,14 +951,17 @@ function Docs(p: FilesProps & { home: string; root: string; open: (path: string)
   const [docs, setDocs] = useState<Doc[] | null>(cached?.docs ?? null);
   const [partial, setPartial] = useState(cached?.partial ?? false);
   const [progress, setProgress] = useState("");
+  const [busy, setBusy] = useState(false);
   const [filter, setFilter] = useState("");
   const [gen, setGen] = useState(0);
-  const loading = useDelayed(!!progress && !docs);
+  const loading = useDelayed(busy && !docs);
+  const spinning = busy && !!docs; // a rescan under content: spin the icon at once
 
   useEffect(() => {
     dbg("docs", "mount", p.root, cached ? "cached" : "miss", "gen", gen);
     if (gen === 0 && cached && fresh(cached.at, DOCS_TTL)) return;
     let alive = true;
+    setBusy(true);
     setProgress("Looking…");
     p.sftp()
       .then((s) => ensureScan(s, p.root, p.exec, (m) => alive && setProgress(m)))
@@ -956,8 +971,13 @@ function Docs(p: FilesProps & { home: string; root: string; open: (path: string)
           setDocs(r.docs);
           setPartial(r.partial);
           setProgress("");
+          setBusy(false);
         },
-        (e) => alive && setProgress((e as Error).message),
+        (e) => {
+          if (!alive) return;
+          setBusy(false);
+          setProgress((e as Error).message);
+        },
       );
     return () => {
       alive = false;
@@ -974,7 +994,18 @@ function Docs(p: FilesProps & { home: string; root: string; open: (path: string)
           <Icon name="folder" />
           <span>{tilde(p.root, p.home)}</span>
         </span>
-        <button type="button" class="ib" aria-label="Look again" title="Look again" onClick={() => setGen((g) => g + 1)}>
+        <button
+          type="button"
+          class={"ib" + (spinning ? " busy" : "")}
+          aria-label="Look again"
+          title="Look again"
+          aria-busy={spinning}
+          onClick={() => {
+            if (busy) return;
+            scans.delete(p.root); // force a fresh scan, not the cached answer
+            setGen((g) => g + 1);
+          }}
+        >
           <Icon name="refresh" />
         </button>
       </div>

@@ -1515,6 +1515,17 @@ button.link {
 .repo-head .ib {
   grid-area: go;
 }
+/* A refresh in flight spins its own icon, so it is clear even when the list
+   already has content (the thin bar answers only an empty tab). */
+.ib.busy .icon-svg {
+  animation: spin 0.9s linear infinite;
+  transform-origin: center;
+}
+@keyframes spin {
+  to {
+    transform: rotate(360deg);
+  }
+}
 .sect {
   display: flex;
   align-items: center;
