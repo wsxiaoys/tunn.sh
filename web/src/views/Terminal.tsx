@@ -83,6 +83,13 @@ export function Terminal(p: { name: string; room: Msg; device: Device; relay: st
   const { theme } = useTheme();
   const branchCache = useRef(new Map<string, string>());
 
+  // A theme flip repaints the terminal and tells the program (light/dark report).
+  const firstTheme = useRef(true);
+  useEffect(() => {
+    if (firstTheme.current) return void (firstTheme.current = false);
+    widget.current?.themeChanged();
+  }, [theme]);
+
   // One file session per page, opened on first use (attach, the files panel).
   const files = useRef<Promise<Sftp> | null>(null);
   function sftp(): Promise<Sftp> {
@@ -554,27 +561,64 @@ export function Terminal(p: { name: string; room: Msg; device: Device; relay: st
     return () => window.removeEventListener("keydown", onKey, true);
   }, [overlay?.title, overlay?.retry, status]);
 
-  const badge =
-    status === "open"
-      ? { cls: "ok", text: "🔒 end-to-end" }
+  // The connection, as a dot by the name. Connected says nothing more: every
+  // session is end-to-end, so that lives in the dot's tooltip, not on screen.
+  const open = status === "open";
+  const conn =
+    open
+      ? { cls: "ok", text: "" }
       : status === "connecting" || status === "starting"
         ? { cls: "muted", text: "connecting…" }
         : status === "reconnecting"
           ? { cls: "warn", text: "reattaching…" }
           : { cls: "bad", text: status };
+  const connTitle = open
+    ? `Connected · end-to-end encrypted${mux ? ` · ${mux}` : ""}`
+    : conn.text;
+  // Where the shell is (folder, branch) and what the machine is doing: the
+  // same plain text in the desktop header and the phone's second row.
+  const where = open && (dir || branch) && (
+    <span class="where">
+      {dir && (
+        <button
+          type="button"
+          class="where-dir"
+          title={`${dir} — click to copy`}
+          onPointerDown={(e) => touch && e.preventDefault()}
+          onClick={() => void copyPath(dir)}
+        >
+          <Icon name="folder" />
+          <span>{baseName(dir)}</span>
+        </button>
+      )}
+      {branch && (
+        <span class="where-branch" title={branch}>
+          <Icon name="branch" />
+          <span>{branch}</span>
+        </span>
+      )}
+    </span>
+  );
+  const statsRow = open && (
+    <span class="stats">
+      <Stat label="cpu" value={stats?.cpu} />
+      <Stat label="mem" value={stats?.mem} />
+      <Stat label="disk" value={stats?.disk} />
+    </span>
+  );
 
   return (
-    <div class={"termpage" + (touch ? " touch" : "") + (keyboard ? " kb" : "")} ref={page}>
+    <div class={"termpage" + (touch ? " touch" : "") + (keyboard ? " kb" : "")} data-status={status} ref={page}>
       {touch && (
         <header class="termbar">
           <div class="tb-main">
             <a href="/" class="back" aria-label="All nodes" onClick={(e) => onLinkClick(e, "/")}>
               <Icon name="chevron-left" />
             </a>
-            <span class={"dot " + badge.cls} aria-hidden="true" />
-            <span class="title">
+            <span class="title" title={connTitle}>
+              <span class={"dot " + conn.cls} aria-hidden="true" />
               <span class="name">{p.name}</span>
-              <span class={"sub " + badge.cls}>{status === "open" ? (mux ?? "end-to-end") : badge.text}</span>
+              {conn.text && <span class={"conn " + conn.cls}>{conn.text}</span>}
             </span>
             <span class="spacer" />
             <button
@@ -621,34 +665,11 @@ export function Terminal(p: { name: string; room: Msg; device: Device; relay: st
               <Icon name="more" />
             </button>
           </div>
-          {status === "open" && (
+          {open && (
             <div class="termmeta">
-              <span class="meta-where">
-                {dir && (
-                  <button
-                    type="button"
-                    class="meta-path"
-                    title={`${dir} — tap to copy`}
-                    onPointerDown={(e) => e.preventDefault()}
-                    onClick={() => void copyPath(dir)}
-                  >
-                    <span>{baseName(dir)}</span>
-                  </button>
-                )}
-                {dir && branch && <span class="sep">›</span>}
-                {branch && (
-                  <span class="meta-branch" title={branch}>
-                    <Icon name="branch" />
-                    <span>{branch}</span>
-                  </span>
-                )}
-              </span>
+              {where}
               <span class="spacer" />
-              <span class="stats">
-                <Stat label="CPU" value={stats?.cpu} />
-                <Stat label="Mem" value={stats?.mem} />
-                <Stat label="Disk" value={stats?.disk} />
-              </span>
+              {statsRow}
             </div>
           )}
           {menu && (
@@ -712,44 +733,14 @@ export function Terminal(p: { name: string; room: Msg; device: Device; relay: st
           <a href="/" class="th-back" aria-label="All nodes" title="All nodes" onClick={(e) => onLinkClick(e, "/")}>
             <Icon name="chevron-left" />
           </a>
-          <span class="th-div" />
-          <span class="th-id">
-            <span class={"dot " + badge.cls} aria-hidden="true" />
-            <span class="th-name" title={p.name}>
-              {p.name}
-            </span>
+          <span class="th-id" title={connTitle}>
+            <span class={"dot " + conn.cls} aria-hidden="true" />
+            <span class="th-name">{p.name}</span>
           </span>
-          {status === "open" && (dir || branch) && (
-            <span class="th-where">
-              {dir && (
-                <button type="button" class="th-path" title={`${dir} — click to copy`} onClick={() => void copyPath(dir)}>
-                  <span>{baseName(dir)}</span>
-                </button>
-              )}
-              {dir && branch && <span class="sep">›</span>}
-              {branch && (
-                <span class="th-branch" title={branch}>
-                  <Icon name="branch" />
-                  <span>{branch}</span>
-                </span>
-              )}
-            </span>
-          )}
+          {conn.text && <span class={"conn " + conn.cls}>{conn.text}</span>}
+          {where}
           <span class="spacer" />
-          {status === "open" && (
-            <span class="stats">
-              <Stat label="CPU" value={stats?.cpu} />
-              <Stat label="Mem" value={stats?.mem} />
-              <Stat label="Disk" value={stats?.disk} />
-            </span>
-          )}
-          {status === "open" ? (
-            <span class="th-status badge ok">
-              <Icon name="lock" /> end-to-end
-            </span>
-          ) : (
-            <span class={"th-status badge " + badge.cls}>{badge.text}</span>
-          )}
+          {statsRow}
           <button
             type="button"
             class="th-theme"
@@ -908,23 +899,19 @@ function baseName(p: string): string {
   return parts[parts.length - 1] ?? "/";
 }
 
-/** One resource as a tiny meter and a number, for the header. */
-function level(v: number | undefined): "ok" | "warn" | "bad" {
-  if (v === undefined || v < 0) return "ok";
-  if (v >= 90) return "bad";
-  if (v >= 70) return "warn";
-  return "ok";
+/** A resource as a label and a number; colored only once it runs high. */
+function level(v: number | undefined): "" | "warn" | "bad" {
+  if (v === undefined || v < 0) return "";
+  if (v >= 95) return "bad";
+  if (v >= 90) return "warn";
+  return "";
 }
 
 function Stat({ label, value }: { label: string; value: number | undefined }) {
   const known = value !== undefined && value >= 0;
-  const width = known ? Math.min(100, Math.max(0, value)) : 0;
   return (
     <span class={"stat " + level(value)} title={`${label} ${known ? `${value}%` : "unknown"}`}>
       <span class="stat-label">{label}</span>
-      <span class="stat-meter">
-        <i style={{ width: `${width}%` }} />
-      </span>
       <span class="stat-val">{known ? `${value}%` : "—"}</span>
     </span>
   );

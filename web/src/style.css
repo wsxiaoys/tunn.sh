@@ -80,7 +80,7 @@
   --term-color-4: #4078f2;
   --term-color-5: #a626a4;
   --term-color-6: #0184bc;
-  --term-color-7: #a0a1a7;
+  --term-color-7: #80838a;
   --term-color-8: #696c77;
   --term-color-9: #e45649;
   --term-color-10: #50a14f;
@@ -88,7 +88,7 @@
   --term-color-12: #4078f2;
   --term-color-13: #a626a4;
   --term-color-14: #0184bc;
-  --term-color-15: #1f1f1f;
+  --term-color-15: #a6a8ad;
 }
 * {
   box-sizing: border-box;
@@ -303,9 +303,6 @@ body::before {
   flex-direction: column;
   height: 100%;
 }
-.badge {
-  font-size: 12px;
-}
 /* desktop header: the node, where the shell is, what the machine is doing */
 .termhead {
   display: flex;
@@ -358,18 +355,12 @@ body::before {
   height: 16px;
   flex: none;
 }
-/* a hairline between the back button and the node */
-.termhead .th-div {
-  flex: none;
-  width: 1px;
-  height: 16px;
-  background: var(--line);
-}
 .termhead .th-id {
   display: inline-flex;
   align-items: center;
-  gap: 7px;
+  gap: 8px;
   min-width: 0;
+  padding-left: 2px;
 }
 .termhead .th-name {
   min-width: 0;
@@ -380,103 +371,99 @@ body::before {
   font-size: 13px;
   font-weight: 600;
 }
-/* where the shell is: folder › branch, grouped in one chip */
-.termhead .th-where {
-  display: inline-flex;
-  align-items: center;
-  gap: 7px;
-  min-width: 0;
-  height: 24px;
-  padding: 0 9px;
-  border: 1px solid var(--line);
-  border-radius: 7px;
-  background: var(--bg);
+/* Shared by the desktop header and the phone's second row: plain text, no
+   chips or meters. The dot by the name is the connection; words appear only
+   when it isn't simply connected. */
+.termpage .dot {
+  flex: none;
+  width: 7px;
+  height: 7px;
+  border-radius: 50%;
+  background: var(--muted);
 }
-.termhead .th-path {
+.termpage .dot.ok {
+  background: var(--accent);
+}
+.termpage .dot.warn {
+  background: var(--warn);
+}
+.termpage .dot.bad {
+  background: var(--bad);
+}
+.conn {
+  flex: none;
+  color: var(--muted);
+  font-size: 12px;
+}
+.conn.warn {
+  color: var(--warn);
+}
+.conn.bad {
+  color: var(--bad);
+}
+/* where the shell is: the folder, then its branch */
+.where {
   display: inline-flex;
   align-items: center;
-  gap: 6px;
+  gap: 10px;
+  min-width: 0;
+  color: var(--muted);
+  font: 12px var(--mono);
+}
+.where-dir {
+  display: inline-flex;
+  align-items: center;
+  gap: 5px;
   min-width: 0;
   max-width: 18em;
   padding: 0;
   border: 0;
   background: none;
-  color: var(--text);
-  font: 12px var(--mono);
+  color: inherit;
+  font: inherit;
   cursor: pointer;
 }
-.termhead .th-path > span {
-  overflow: hidden;
-  text-overflow: ellipsis;
+.where-dir:hover {
+  color: var(--text);
 }
-.termhead .th-path:hover {
-  color: var(--accent);
-}
-.termhead .th-branch {
+.where-branch {
   display: inline-flex;
   align-items: center;
-  gap: 5px;
+  gap: 4px;
   min-width: 0;
-  max-width: 14em;
-  color: var(--muted);
-  font: 12px var(--mono);
+  max-width: 16em;
 }
-.termhead .th-branch > span {
+.where-dir > span,
+.where-branch > span {
   overflow: hidden;
   text-overflow: ellipsis;
+  white-space: nowrap;
 }
-.termhead .th-branch .icon-svg {
-  width: 13px;
-  height: 13px;
+.where .icon-svg {
+  width: 12px;
+  height: 12px;
+  opacity: 0.8;
 }
-.termhead .sep {
-  opacity: 0.5;
-}
-/* CPU/memory/disk as tiny meters, so the numbers read at a glance.
-   Shared by the desktop header and the phone's meta strip. */
+/* CPU/memory/disk: a quiet label and a number, colored only when high */
 .stats {
   display: inline-flex;
   align-items: center;
   gap: 14px;
   flex: none;
+  font: 12px var(--mono);
 }
 .stat {
   display: inline-flex;
-  align-items: center;
-  gap: 6px;
+  align-items: baseline;
+  gap: 4px;
 }
 .stat-label {
   color: var(--muted);
-  font-size: 10px;
-  font-weight: 600;
-  letter-spacing: 0.07em;
-  text-transform: uppercase;
-}
-.stat-meter {
-  display: block;
-  width: 30px;
-  height: 4px;
-  border-radius: 2px;
-  background: color-mix(in srgb, var(--muted) 22%, transparent);
-  overflow: hidden;
-}
-.stat-meter i {
-  display: block;
-  height: 100%;
-  border-radius: 2px;
-  background: var(--accent);
-  transition: width 0.4s ease, background-color 0.4s ease;
-}
-.stat.warn .stat-meter i {
-  background: var(--warn);
-}
-.stat.bad .stat-meter i {
-  background: var(--bad);
+  opacity: 0.8;
 }
 .stat-val {
-  min-width: 30px;
+  min-width: 3ch;
   color: var(--text);
-  font: 11px/1 var(--mono);
   font-variant-numeric: tabular-nums;
   text-align: right;
 }
@@ -486,62 +473,20 @@ body::before {
 .stat.bad .stat-val {
   color: var(--bad);
 }
-/* the connection state, a pill */
-.termhead .th-status.badge {
-  display: inline-flex;
-  align-items: center;
-  gap: 5px;
-  flex: none;
-  height: 22px;
-  padding: 0 9px;
-  border: 1px solid color-mix(in srgb, currentColor 35%, transparent);
-  border-radius: 999px;
-  color: var(--muted);
-  font-size: 11px;
+.termhead .where {
+  margin-left: 6px;
 }
-.termhead .th-status.badge.ok {
-  color: var(--accent);
-}
-.termhead .th-status.badge.warn {
-  color: var(--warn);
-}
-.termhead .th-status.badge.bad {
-  color: var(--bad);
-}
-.termhead .th-status.badge .icon-svg {
-  width: 12px;
-  height: 12px;
-}
-.termhead .dot {
-  flex: none;
-  width: 8px;
-  height: 8px;
-  border-radius: 50%;
-  background: var(--muted);
-}
-.termhead .dot.ok {
-  background: var(--accent);
-  box-shadow: 0 0 0 3px color-mix(in srgb, var(--accent) 22%, transparent);
-}
-.termhead .dot.warn {
-  background: var(--warn);
-}
-.termhead .dot.bad {
-  background: var(--bad);
+.termhead .stats {
+  margin-right: 6px;
 }
 /* narrow desktop windows: drop detail before it cramps */
-@media (max-width: 960px) {
-  .termhead .stat-label {
-    display: none;
-  }
-}
-@media (max-width: 780px) {
+@media (max-width: 720px) {
   .termhead .stats {
     display: none;
   }
 }
-@media (max-width: 560px) {
-  .termhead .th-where {
+@media (max-width: 480px) {
+  .termhead .where {
     display: none;
   }
 }
@@ -710,62 +655,22 @@ html:has(.termpage.touch) body {
 .termbar .termmeta {
   display: flex;
   align-items: center;
-  gap: 8px;
-  min-height: 26px;
-  margin: 0 max(6px, env(safe-area-inset-right)) 0 max(4px, env(safe-area-inset-left));
-  padding: 0 8px 6px;
+  gap: 12px;
+  height: 24px;
+  padding: 0 max(14px, env(safe-area-inset-right)) 4px max(14px, env(safe-area-inset-left));
   overflow: hidden;
-  color: var(--muted);
-  font-size: 12px;
+}
+.termbar .termmeta .spacer {
+  flex: 1;
 }
 .termbar .termmeta .stats {
   gap: 10px;
 }
-.termbar .termmeta .stat-meter {
-  width: 24px;
-}
-.termbar .meta-where {
-  display: inline-flex;
-  align-items: center;
-  gap: 6px;
-  min-width: 0;
-}
-.termbar .meta-path {
-  min-width: 0;
+.termbar .where-dir {
   max-width: 40vw;
-  padding: 0;
-  border: 0;
-  background: none;
-  color: var(--text);
-  font: 12px var(--mono);
-  cursor: pointer;
 }
-.termbar .meta-path > span {
-  display: block;
-  overflow: hidden;
-  text-overflow: ellipsis;
-  white-space: nowrap;
-}
-.termbar .meta-branch {
-  display: inline-flex;
-  align-items: center;
-  gap: 4px;
-  min-width: 0;
+.termbar .where-branch {
   max-width: 30vw;
-  color: var(--accent);
-  font: 12px var(--mono);
-}
-.termbar .meta-branch > span {
-  overflow: hidden;
-  text-overflow: ellipsis;
-  white-space: nowrap;
-}
-.termbar .meta-branch .icon-svg {
-  width: 13px;
-  height: 13px;
-}
-.termbar .termmeta .sep {
-  opacity: 0.5;
 }
 .termbar .back,
 .termbar .tb {
@@ -796,29 +701,12 @@ html:has(.termpage.touch) body {
 .termbar .aa.small {
   font-size: 12px;
 }
-.termbar .dot {
-  flex: none;
-  width: 8px;
-  height: 8px;
-  margin: 0 4px 0 0;
-  border-radius: 50%;
-  background: var(--muted);
-}
-.termbar .dot.ok {
-  background: var(--accent);
-  box-shadow: 0 0 0 3px color-mix(in srgb, var(--accent) 22%, transparent);
-}
-.termbar .dot.warn {
-  background: var(--warn);
-}
-.termbar .dot.bad {
-  background: var(--bad);
-}
 .termbar .title {
   display: flex;
-  flex-direction: column;
+  align-items: center;
+  gap: 8px;
   min-width: 0;
-  line-height: 1.2;
+  padding-left: 2px;
 }
 .termbar .name {
   font-family: var(--mono);
@@ -828,18 +716,6 @@ html:has(.termpage.touch) body {
   text-overflow: ellipsis;
   white-space: nowrap;
 }
-.termbar .sub {
-  font-size: 11px;
-  color: var(--muted);
-  white-space: nowrap;
-}
-.termbar .sub.warn {
-  color: var(--warn);
-}
-.termbar .sub.bad {
-  color: var(--bad);
-}
-
 .toast {
   position: absolute;
   top: 10px;
