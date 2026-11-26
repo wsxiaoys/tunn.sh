@@ -646,12 +646,19 @@ async function warmStatus(exec: (cmd: string) => Promise<ExecResult>, from: stri
     dbg("prefetch", "status cached", seen.data?.repo ?? "");
     return;
   }
-  try {
-    const st = await readStatus(exec, from);
-    statuses.set(from, { at: Date.now(), data: st });
-    dbg("prefetch", "status", st.repo, st.branch?.name ?? "", st.changes.length);
-  } catch (e) {
-    dbg("prefetch", "status failed", (e as Error).message);
+  for (let attempt = 0; attempt <= 2; attempt++) {
+    try {
+      const st = await readStatus(exec, from);
+      statuses.set(from, { at: Date.now(), data: st });
+      dbg("prefetch", "status", st.repo, st.branch?.name ?? "", st.changes.length);
+      return;
+    } catch (e) {
+      const message = (e as Error).message;
+      dbg("prefetch", "status failed", message);
+      // A terminal that just connected can refuse the first stream: try again.
+      if (message !== "not connected" || attempt === 2) return;
+      await new Promise((r) => setTimeout(r, 2000));
+    }
   }
 }
 
