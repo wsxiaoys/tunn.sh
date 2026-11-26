@@ -55,7 +55,8 @@ Four problems, and where each lands:
 
 Candidate kinds, gathered on the same UDP socket used to punch:
 
-- **host** — local interface IPs;
+- **host** — local interface IPs; in the first increment these are the
+  LAN listener's address and need no UDP at all;
 - **srflx** — server-reflexive, from a STUN binding request answered by the
   server;
 - **v6** — a public IPv6 address is a direct path with no NAT at all; common
@@ -138,21 +139,104 @@ break: make `node+<name>` the direct-first form and leave `ssh -J tunn.sh
 `tunn info` / TUI could report per node: `direct (v6)` / `direct (srflx)` /
 `relayed` / `symmetric NAT`.
 
+### First increment: LAN-direct, no punch socket
+
+The cheapest step is not NAT traversal at all — it is two ends on the same
+L2/L3. **mDNS is not required:** the node already holds an authenticated
+control stream to the server, which is the rendezvous, so the node reports
+its listener addresses there and the dialer asks for them over the existing
+front end. Two new pieces, both small.
+
+**1. Node listener.** `internal/node` opens no ports today — the inner SSH
+server is only ever fed streams (`serveStream` -> `serveConn`). LAN-direct
+needs one listener, and an accepted conn feeds straight to `serveConn`: raw
+SSH, no stream header, no yamux.
+
+```go
+ln, _ := net.Listen("tcp", "0.0.0.0:0")   // ephemeral; advertise ln.Addr()
+for {
+    c, _ := ln.Accept()
+    go srv.serveConn(c)
+}
+```
+
+**2. Candidate report.** The node's inner SSH host key is the same for every
+address, so the report is one key plus a list of addresses:
+
+```json
+{
+  "host_key": "ssh-ed25519 AAAA…",           // node's inner SSH host key
+  "candidates": [
+    {"addr": "192.168.1.20", "port": 51820},
+    {"addr": "10.0.0.7",     "port": 51820},
+    {"addr": "127.0.0.1",    "port": 51820}
+  ]
+}
+```
+
+Report only plausible dial addresses — private IPv4 (`10/8`, `172.16/12`,
+`192.168/16`), IPv6 ULA/global, and `127.0.0.1` (fastest if the caller is on
+the node itself). Skip `169.254.x`, virtual/VPN interfaces (`docker0`,
+`utun*`, `awdl0`), and *public* interface IPs — the reachable public address
+is an `srflx` candidate (step 3), not the raw interface address.
+
+It rides the existing control stream (a new `proto.Msg` type, or piggybacked
+on `hello`). Prefer **pull at dial time** — the server asks the node for a
+fresh report while the relay warms — over push-at-join, which goes stale when
+a laptop roams; push-on-change (netlink/poll + diff) is the fallback.
+
+**The host key is the trust anchor for the direct path.** The dialer pins the
+inner SSH host key to the announced `host_key` (a known-hosts entry, not
+blind TOFU), so an unrelated or rogue SSH server squatting a candidate address
+is rejected before the caller offers auth — the handshake fails and that
+candidate loses the race. Without the pin, a malicious box on the LAN accepts
+the caller's auth and receives its commands.
+
+```sh
+ssh node+macbook
+#   candidates := lookup(node+macbook)  // {host_key, [{addr, port}, ...]}
+#   direct := dial each candidate, host_key pinned, first to complete wins
+#   relay  := ssh -W node+macbook <server>     (today's path, unchanged)
+#   io.Copy(ssh stdio, firstOf(direct, relay))
+```
+
+No UDP, no STUN, no QUIC, no punch, no server-side relay change. The address
+is only meaningful when the two ends share a subnet; an unreachable candidate
+just loses the race, which still needs the relay underneath. An open LAN port
+does not widen trust: the listener is pure transport, the host-key pin
+protects the caller, and the inner SSH still authenticates the caller key
+against the pushed `CallerKeys` (`sshd.go` `PublicKeyCallback`) — identical
+to the relayed path.
+
+mDNS would swap the control-plane lookup for zero-server discovery, but it
+buys little here — the server is already in the loop for auth and signaling —
+and it costs a node-side responder plus a multicast dependency that guest
+wifi and client isolation break. Keep it as an optional later variant, not
+the first step.
+
 ### Fallback and lifetime
 
 - Never all-or-nothing: race direct candidates against a warm relay and use
   whichever connects first.
-- QUIC keepalive + connection migration keeps a punched path alive across NAT
-  rebinds and network changes.
-- On path death, re-punch or drop to relay.
+- QUIC keepalive holds the NAT mapping while a session is live; connection
+  migration is optional and **not a goal**.
+- **Session durability is the muxer's job, not the tunnel's.** State lives in
+  herdr/tmux/screen, so a dropped connection costs a reconnect and reattach,
+  not work. Don't build transport-level session resumption. (Scope: this
+  covers anything run inside the muxer — not `-L` forwards or a non-muxed
+  `ssh host '<cmd>'`, which still die with their session.)
+- On path death, reconnect on the next session (re-punch or relay).
 
 ### Suggested build order (if pursued)
 
-1. **mDNS + host candidates** — same-LAN direct with zero server involvement
-   and no new port. Best payoff per line.
+1. **Host candidates over the control plane** — same-LAN direct with a TCP
+   listener and the existing control stream; no new server, no new LAN
+   protocol. Best payoff per line (see "First increment" above).
 2. **IPv6 direct** — free direct path for a large slice of clients.
 3. **STUN + signaling + punch + QUIC** — real NAT traversal.
 4. **Relay always as fallback**, plus resume/re-punch.
+5. *(optional)* **mDNS** — zero-server LAN discovery, only if a server-less
+   mode is ever wanted.
 
 ### Limits / open questions
 
@@ -169,8 +253,9 @@ break: make `node+<name>` the direct-first form and leave `ssh -J tunn.sh
   enough?
 - Signaling messages: extend `hello`/`keys`, or a separate on-demand
   request/response when a caller dials a node?
-- mDNS discovery on a hostile LAN is spoofable; host-key pinning makes a
-  spoofed advertiser harmless, but is it worth the surface?
+- *(only if the optional mDNS path is pursued)* discovery on a hostile LAN
+  is spoofable; host-key pinning makes a spoofed advertiser harmless, but is
+  it worth the surface?
 
 ---
 
