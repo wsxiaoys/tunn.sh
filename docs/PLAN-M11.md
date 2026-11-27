@@ -129,11 +129,13 @@ Called out here rather than copied forward:
 ### 2.2 What M11 adds
 
 1. **Inter-edge listener** (`:7443`) bound to the edge's private address only,
-   never in the public services. Each accepted TCP connection starts with a
-   one-line hello `{version, edge, secret}`; the secret is compared in
-   constant time (M11-D2); a mismatch or unknown version closes the
-   connection. Then it is a yamux server session: every stream it accepts is
-   one splice.
+   never in the public services. It has no app-layer authentication (M11-D2):
+   each accepted TCP connection starts with a one-line hello
+   `{version, edge}` — the protocol version, so a mixed-version roll fails
+   cleanly, and the sender's edge id for logs; neither authenticates
+   anything. An unknown version closes the connection. Then it is a yamux
+   server session: every stream it accepts is one splice, authorized by B's
+   re-check (M11-D9).
 2. **Pooled dialer.** One yamux client session per peer edge, dialed lazily
    on the first splice to that edge, reused for every later one, redialed on
    failure with a short backoff. No per-stream TCP or handshake.
@@ -204,20 +206,20 @@ in review; `Open` = see §8.
 
 | # | Status | Decision | Rationale |
 | --- | --- | --- | --- |
-| M11-D1 | **Settled** (2026-11-27) | **Inter-edge auth = Fly 6PN network isolation + one shared cluster bearer secret; edges trust each other.** No mTLS, no CA, no per-edge identity. Answers `M-edge-network.md` §7 Q3. | The inter-edge hop is not where user-data confidentiality comes from: the caller ↔ node stream is end-to-end encrypted and the edge is blind. So the plan trusts the platform's private network and uses the secret as the app-layer check that a legitimate edge is on the other end. Residual risk, accepted: 6PN is **org-scoped, not app-scoped**, so any machine in the org can reach `:7443`; the secret is what stops a sibling app from opening splices. |
-| M11-D2 | Recommended | The secret is **`TUNN_EDGE_SECRET`**, an env var like `TUNN_REDIS_URL` — no flag, one way to supply it. Sent once per inter-edge TCP connection in the hello, compared with `crypto/subtle.ConstantTimeCompare`, never logged. Required when the edge has Redis **and** a private address (M11-D5); set without `TUNN_REDIS_URL` it is refused as a partial config. Rotation is a redeploy. | One concept, one option. Per connection, not per stream, because the pooled session is the unit of trust. During a rolling deploy that rotates it, splices between old- and new-secret edges fail (callers see `offline`) until the roll completes. |
-| M11-D3 | Recommended | **No TLS on the inter-edge hop.** Plain TCP over 6PN. | Follows from D1: 6PN is WireGuard-encrypted, and the payload is already end-to-end ciphertext. TLS here would only add a certificate story D1 decided against. |
+| M11-D1 | **Settled** (2026-11-27; revised: secret dropped) | **Inter-edge trust = Fly 6PN network isolation alone; edges trust each other.** No shared secret, no mTLS, no CA, no per-edge identity. Answers `M-edge-network.md` §7 Q3. | The inter-edge hop is not where user-data confidentiality comes from: the caller ↔ node stream is end-to-end encrypted and the edge is blind. Nor is a secret what authorizes a splice — authorization lives in the room, `Allowed(caller, target)`, which B re-checks per splice (M11-D9). Accepted consequence, stated once: 6PN is **org-scoped, not app-scoped**, so any machine in the org can reach `:7443`, open splice requests, probe or DoS it; a splice still fails B's re-check unless it names a room member with a grant to that node, and even then it only reaches the node's inner SSH server / Noise responder, which demands that member's private key. |
+| M11-D2 | Settled (follows D1) | **The inter-edge listener has no app-layer authentication, by design.** B's `Allowed` re-check (M11-D9) is the authorization; end-to-end authentication at the node is the rest. No env var, no flag, nothing to rotate. | Accepts, from any org machine: unauthenticated reachability of `:7443`, probing, and DoS. Does not accept serving a caller without a valid grant — no splice opens unless B finds the target held, in the named room, and `Allowed` for the named caller. |
+| M11-D3 | Recommended | **No TLS and no app-layer auth on the inter-edge hop.** Plain TCP over 6PN. | Follows from D1/D2: 6PN is WireGuard-encrypted, and the payload is already end-to-end ciphertext. TLS here would only add a certificate story D1 decided against. |
 | M11-D4 | Recommended | **yamux**, already in-tree (`Mesh.Serve`, the node client), for the inter-edge session; one pooled session per peer edge. Not HTTP/2. | Same library, same half-close semantics (`Close` = FIN) the relay already relies on, so the splice is two `Relay`-shaped copies. HTTP/2 would add h2c or TLS, a different flow-control/close model, and buys nothing a byte pipe needs. |
 | M11-D5 | Recommended | **Edge address = `[FLY_PRIVATE_IP]:7443`.** The listener binds only that address. Without `FLY_PRIVATE_IP` the edge advertises no address, opens no listener, and a node leased to another edge is `ErrOffline` — exactly M10.4's behavior. The placeholder in `server.edgeIdentity` is replaced. | Multi-edge is Fly/6PN-dependent for now (D1); reading the platform's address needs no new configuration. A single machine on Redis without it keeps working. In-process tests pass the address through `server.Config`, not an env var. |
 | M11-D6 | Recommended | The caller's edge learns the holder by **reading `tunn:node:<key>` per splice**, pipelined with the grant's revision check (§5.3) — one round trip. No directory cache in v1. | Correct by construction (the lease is the truth), cheap (one `GET` in an already-paid round trip). A lease view maintained from `node.online`/`offline` events (M10-D8's "directory view", which the code does not build yet) is O5. |
 | M11-D7 | Recommended | **Stale lease / failed splice:** B answers `offline` → A re-reads the lease once and retries once if it now names a different edge or a newer epoch; otherwise `ErrOffline`. A lease naming A itself but no local node is `ErrOffline`. Dial or hello failure → `ErrOffline`, logged, peer session backed off. **A never deletes a lease it does not hold.** | Covers the common race (node just moved edges) without a loop; leases heal through the holder's epoch-checked delete or the 30 s TTL. Corrects roadmap §4 step 5. |
 | M11-D8 | Recommended | **Confirm before accept.** A opens and gets `ok` from B before accepting the SSH channel or sending the browser `ready`. | Errors keep today's caller-visible codes; a caller never gets an accepted channel that dies a moment later. |
-| M11-D9 | Recommended | **B re-checks** that the node is held locally, in the named room, serves `kind`, and that `Allowed(caller, target)` holds in B's store. | Not a trust boundary (D1) — a consistency check. B is the edge that applies revocations to the node, so a splice A authorized from a not-yet-updated view is still refused. With the cache it costs no round trip. |
+| M11-D9 | Recommended | **B re-checks** that the node is held locally, in the named room, serves `kind`, and that `Allowed(caller, target)` holds in B's store. | This **is** the splice's authorization (D1/D2): the listener authenticates no peer, so B decides from its own store. It also closes the staleness window — B is the edge that applies revocations to the node, so a splice A authorized from a not-yet-updated view is still refused. With the cache it costs no round trip. |
 | M11-D10 | Recommended | **Revision = per-room monotonic counter**: `Rev` on `store.Room` (`"rev"` in the room JSON) and the `tunn:rooms` hash `room → rev`, bumped in the **same** `MULTI/EXEC` as the room write. `Local` bumps it too. A room without `rev` and a missing hash entry both read as 0 — no migration. | Answers PLAN-M9 Q3: per room, not store-wide, so unrelated rooms never invalidate each other. One meaning of `Rev` in both implementations. |
 | M11-D11 | Recommended | **`room.changed{room, rev}` is published inside the store's commit** (`PUBLISH` queued in the same `MULTI/EXEC`), by the Redis store, not afterwards by the mesh. `CloseRoom` publishes `{room, rev, closed: true}` and `HDEL`s the hash entry. | Removes the commit-then-crash window (§1.2): a change is never committed without its event. Costs a store that knows the channel and its edge id (O3). |
 | M11-D12 | Recommended | **Cache contract** (§5): positive entries only; *absence is a miss*; apply events compare-and-apply on `rev`; the cache is authoritative only **while subscribed**; grant decisions revalidate the revision; resync on every (re)subscribe. | Each clause is what makes one of the two named freshness cases (revocation, pairing read-your-writes) safe without a TTL. |
 | M11-D13 | Recommended | **M9.2b lands before the splice** (§6). | The splice's hot path and its far-edge re-check are written against the cached store; the revision is the cache's and the event's shared contract. |
-| M11-D14 | Settled (M10-D5, roadmap §6) | `TUNN_REDIS_URL` unset is unchanged: `local` store, `local` mesh, no cache, no listener, no secret. | The single-host default keeps zero external dependencies. |
+| M11-D14 | Settled (M10-D5, roadmap §6) | `TUNN_REDIS_URL` unset is unchanged: `local` store, `local` mesh, no cache, no listener. | The single-host default keeps zero external dependencies. |
 
 ---
 
@@ -255,16 +257,18 @@ revision and exactly one event.
 passes; with `TUNN_REDIS_URL` unset nothing changes.
 
 ### M11.3 — Inter-edge listener, hello and pooled dialer (inert)
-- [ ] `TUNN_EDGE_SECRET` (M11-D2) and the edge address from `FLY_PRIVATE_IP`
-      (M11-D5); the startup guard refuses a partial config; the log names
-      `inter-edge: [addr]:7443` or `off`, never the secret.
-- [ ] Listener + hello (`version`, `edge`, constant-time `secret`), yamux
-      server; pooled yamux client per peer with keepalive and backoff.
+- [ ] The edge address from `FLY_PRIVATE_IP` (M11-D5); the startup log names
+      `inter-edge: [addr]:7443` or `off`.
+- [ ] Because the listener is unauthenticated by design (M11-D2), it **binds
+      only the private address and never a public one** — no wildcard bind,
+      no entry in the public services.
+- [ ] Listener + hello (`version`, `edge`; informational, not
+      authentication), yamux server; pooled yamux client per peer with
+      keepalive and backoff.
 - [ ] Nothing opens a splice yet: `Resolve` is unchanged.
-- [ ] Tests: wrong secret and wrong version are refused; a dropped peer is
-      redialed; the listener never binds a public address.
-- [ ] Prod: set `TUNN_EDGE_SECRET` before deploying; the one machine
-      listens on 6PN and dials no one.
+- [ ] Tests: the listener binds only the given private address (the tested
+      property); an unknown version is refused; a dropped peer is redialed.
+- [ ] Prod: the one machine listens on 6PN and dials no one.
 
 **Exit:** deployable on one machine with the listener up and unused.
 
@@ -434,10 +438,11 @@ Two Redis stores (A, B) with caches, on one miniredis, wired to their buses:
 | | a portable (non-Fly) inter-edge transport |
 
 **Consequence of M11-D1: multi-edge is a Fly/6PN-dependent feature for now.**
-Its trust model is the platform's private network plus the shared secret,
-and its address comes from `FLY_PRIVATE_IP`. This does not touch the
+Its trust model is the platform's private network alone, with `Allowed`
+re-checked by the holding edge as the authorization, and its address comes
+from `FLY_PRIVATE_IP`. This does not touch the
 single-host story in roadmap §6: with `TUNN_REDIS_URL` unset the relay is the
-`local` store and mesh exactly as today — no listener, no cache, no secret —
+`local` store and mesh exactly as today — no listener, no cache —
 and a single machine on Redis without a private address behaves as M10.4.
 
 ---
