@@ -140,10 +140,16 @@ remains a drop-in swap via `TUNN_REDIS_URL` if ever needed.
 | **E. Pure Postgres** | Postgres tables + edge RAM cache | `UNLOGGED` lease tables + `LISTEN/NOTIFY` | Single boring dependency; fine up to ~10–20 edges | 8KB `NOTIFY` limit; reconnect resync & heartbeat write load |
 
 **Fly Redis design notes:**
+- **Single control-plane Redis (decided).** One primary region serves the whole
+  edge network, and there are **no read replicas**. Read locality comes from
+  each edge's RAM cache (above), so a single primary is sufficient: a replica
+  would only be read on a cache miss — exactly the moment freshness matters
+  most (revocation, pairing read-your-writes) — while costing +$5/mo per
+  region. Revisit only if the room store outgrows a full per-edge cache.
+  This is the one stateful component; edges stay stateless.
 - **Plan & cost control:** start on **Fixed 250MB** ($10/mo, predictable flat
-  billing, no eviction surprises) or **Pay-as-you-go** with a budget cap;
-  single primary region is sufficient since edges cache rooms in RAM (read
-  regions at +$5/mo each are optional later).
+  billing, no eviction surprises) or **Pay-as-you-go** with a budget cap. The
+  tier is the only Redis choice left open.
 - **Batched heartbeats & keepalives:** refresh leases per edge (e.g.
   `edge:<edge_id>:nodes` with `EX 30`) rather than 1 command per node every
   10s, and tune client `PING` keepalive intervals so idle command volume stays
@@ -294,9 +300,9 @@ Benefits of this split:
 
 ## 7. Open Questions (Lock In Before Starting)
 
-1. **Fly Redis tier (§3):** Fixed 250MB ($10/mo flat, single region) vs.
-   Pay-as-you-go with budget cap; add read regions (+$5/mo each) only if cold
-   cache-miss latency matters in practice.
+1. **Fly Redis tier (§3):** Fixed 250MB ($10/mo flat) vs. Pay-as-you-go with a
+   budget cap. *Read regions are decided against* — one primary, no replicas
+   (§3).
 2. **Presence & byte counters:** Do `BytesIn`/`BytesOut`/`Streams` and
    `SSHSeen`/`DeviceSeen` need real-time global accuracy in the TUI, or is
    periodic reporting inside the ~10–15s node heartbeat sufficient?
