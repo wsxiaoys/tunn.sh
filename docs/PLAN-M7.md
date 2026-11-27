@@ -1,7 +1,6 @@
 # PLAN — tunn.sh (M7)
 
-Status: **planned** · no code yet
-Last updated: 2026-11-27
+Status: **M7.1–M7.4 implemented** (PR pending) · Last updated: 2026-11-27
 
 No backward compatibility (as in M2–M6): the ssh surface is a developing
 interface. M7 adds no persisted format — invites are runtime state, like
@@ -184,24 +183,24 @@ code.
 ## 7. Phases
 
 ### M7.1 — Registry
-- [ ] Add the `node` claim kind to `internal/pair` (link, claim, approve/deny
+- [x] Add the `node` claim kind to `internal/pair` (link, claim, approve/deny
       unchanged); tests for a node claim.
 
 ### M7.2 — Server
-- [ ] `parseConnectArgs`: `--code`; keep it out of `bootstrapScript`.
-- [ ] `cmdConnect`: claim + wait, `Mesh.Enroll` on approve, invite-error script
+- [x] `parseConnectArgs`: `--code`; keep it out of `bootstrapScript`.
+- [x] `cmdConnect`: claim + wait, `Mesh.Enroll` on approve, invite-error script
       otherwise; add the invite line to `deniedScript`.
-- [ ] `writeHelp` + the `info` empty-state hint.
+- [x] `writeHelp` + the `info` empty-state hint.
 
 ### M7.3 — TUI
-- [ ] `i` opens the invite dialog: code + join command + countdown, then the
+- [x] `i` opens the invite dialog: code + join command + countdown, then the
       pending key with `y`/`n`; reuse the pairing dialog rendering.
 
 ### M7.4 — e2e + docs
-- [ ] e2e: a fresh key joins with a code and connects; approve/deny; the code
+- [x] e2e: a fresh key joins with a code and connects; approve/deny; the code
       is single-use; an expired/unknown code is refused; a non-admin cannot
       mint.
-- [ ] Docs: `writeHelp`, and point the BACKLOG enrollment-token bullet here.
+- [x] Docs: `writeHelp`, and point the BACKLOG enrollment-token bullet here.
 
 ---
 

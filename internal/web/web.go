@@ -215,7 +215,7 @@ func (s *Server) signIn1(pctx *context.Context, c *websocket.Conn, r *http.Reque
 		return store.Room{}, store.Member{}, &errSignIn{webproto.CodeLimited, errors.New("too many pairing attempts; try again in a minute")}
 	}
 	fp := fingerprint(key)
-	claim := pair.Claim{Key: key, Fingerprint: fp, Label: cleanLabel(hello.Label)}
+	claim := pair.Claim{Kind: pair.KindDevice, Key: key, Fingerprint: fp, Label: cleanLabel(hello.Label)}
 	roomID, _, err := s.cfg.Pair.Claim(ctx, hello.Token, claim, func(string) {
 		_ = wsjson.Write(ctx, c, webproto.Msg{Type: webproto.TypePending, Fingerprint: fp})
 	})
