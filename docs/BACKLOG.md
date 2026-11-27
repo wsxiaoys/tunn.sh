@@ -410,9 +410,86 @@ after its edge exited. Tests: `e2e` `TestDrainIdleEdgeExitsAtOnce`,
 `internal/mesh` `TestLiveStreamsCountsSplicedSessionOnBothEdges`;
 `internal/interedge` `TestListenerCloseKeepsSessions`.
 
+**Verified in prod (v65, two edges in nrt, 2026-11-27).** Three restarts with
+`fly machine restart -s SIGTERM`; the log shows `Sending signal SIGTERM` each
+time. Measured:
+
+- **Idle** (`8d3014aee52448`): `draining: 0 live stream(s) (0 local, 0
+  spliced out), 2 node(s)`, `drain: no live stream after 0s`, `drained in
+  152ms`; `started` with both checks passing about 4 s after SIGTERM. Both
+  nodes were `tunnel up` on `8d96660a327998` 3 s after the stop.
+- **Live, spliced out** (`8d3014aee52448`): `draining: 2 live stream(s) (0
+  local, 2 spliced out), 0 node(s)`, then `drain: 8s bound reached with 2
+  live stream(s): closing them`, `drained in 8.048s`; back about 11 s after
+  SIGTERM. One of the two streams was a live **browser web session**
+  (`web tunn.sh+laptop`), the other an `ssh -J` — so `LiveStreams` counted
+  both kinds on the caller's edge.
+- **Live, local** (`8d96660a327998`, holding both nodes): `draining: 2 live
+  stream(s) (2 local, 0 spliced out), 2 node(s)`, bound reached, `drained in
+  8.101s`; back about 10 s after SIGTERM. tinybox was `tunnel up` on the
+  other machine 2 s after the drain ended, and a new `ssh -J tunn.sh
+  node+tinybox` succeeded in 3.26 s and 3.30 s, the same as an ordinary
+  connect.
+- The caller's session ended with the clean `Connection to node+tinybox
+  closed by remote host.`
+
+A session still live at the bound **is cut at the bound, by design**:
+graceful here means bounded, not seamless. In both live runs that included
+someone else's browser session.
+
+Not verified in prod (unit/e2e only): the up-to-1 s wait for node leases to
+be released, the "second signal exits at once" escape hatch, and the sweep
+while draining (not separately observable in prod). Two findings came out of
+the live runs: *A draining edge refuses new connections instead of rerouting
+them* (below) and a store read timing out mid-drain (*Redis control-plane
+retry policy*, below).
+
+Operational note: `fly machine restart` sends **SIGINT** by default
+(`fly machine restart --help`); the server drains on either signal.
+
 Related: `docs/M-edge-network.md` Phase 4 (graceful drain); `docs/PLAN-M11.md` §8.
 Source: LiveKit self-hosting — <https://docs.livekit.io/transport/self-hosting/>,
 distributed <https://docs.livekit.io/transport/self-hosting/distributed/>.
+
+---
+
+## A draining edge refuses new connections instead of rerouting them (Phase 4 follow-up)
+
+Measured in prod (v65, 2026-11-27): about 5 s into `8d3014aee52448`'s drain,
+two new `ssh -J` connects both failed in about 0.25 s with `Connection closed
+by …`, and Fly's proxy logged `instance refused connection … 0.0.0.0:2222`
+twice for that machine. The load balancer keeps sending new connections to a
+machine that is still `started`, and it did not retry them on the sibling.
+(A connect about 1 s into the same drain succeeded; it logged no splice line,
+so it most likely landed on the other machine — inferred, not shown.)
+
+A fast refusal is the better of the two failure modes: the client retries and
+lands on the healthy machine, instead of being handed a session that dies at
+the bound. The window is only as long as the drain — 152 ms when idle — so the
+common deploy case is invisible; it shows only when live sessions hold the
+drain toward its 8 s bound.
+
+Possible improvement, **to be measured, not assumed**: fail the health check
+at drain start and see whether Fly takes the machine out of routing sooner.
+Today's checks run every 15 s, and we do not know how quickly the proxy acts
+on check state. Trigger: a user-visible complaint about refused connects
+during deploys, or a deploy cadence that makes drains with live sessions
+common.
+
+Related: *Graceful drain on `SIGTERM`* (above); `docs/M-edge-network.md`
+Phase 4.
+
+---
+
+## The browser page dead-ends on `unavailable` (web app)
+
+Since M11-D29 the relay closes the page's socket with `unavailable` when the
+room directory cannot be read, but the page's error switch (`App.tsx`
+`onError`) falls through to its `failed` screen for it, so a transient store
+blip needs a manual reload. Intent: treat `unavailable` like a dropped
+connection and reuse the existing `connecting` retry-with-backoff path.
+
+Related: `docs/PLAN-M11.md` M11-D29; `web/app/src/views/App.tsx`.
 
 ---
 
@@ -460,6 +537,18 @@ cycle — a 30 s TTL tolerates three. **Fixed in M11.5 (M11-D28):** the mesh's
 policy itself: backoff with jitter, a total retry window, and an explicit
 refresh-failure state. (`internal/store` and `internal/pair` keep their own
 10 s `redisTimeout`; neither runs on the lease-refresh cadence.)
+
+Evidence from the prod drain runs (v65, 2026-11-27): about 5 s into a drain
+the draining machine logged `ssh -J: re-check: the room directory is
+unavailable; try again shortly (i/o timeout): keeping 1 session(s)`. The
+behaviour is correct and fail-closed (M11-D29): an outage closes nothing. The
+consequence is that **a revocation cannot be enforced** while the store cannot
+be read — here bounded by the drain. Inferred, not investigated: the read was
+the caller-session sweep (`callerSweepInterval = 5s`), and `i/o timeout` is a
+socket deadline — go-redis's own read timeout (5 s by default in v9.24.0,
+unless the operator's Redis URL sets one), not the store's 10 s
+`redisTimeout`. Why the read timed out while the machine was being stopped is
+unknown; it was not investigated.
 
 Related: `internal/mesh/redis.go`, `internal/pair/redis.go`; `docs/PLAN-M10.md` §5.
 Source: LiveKit self-hosting — <https://docs.livekit.io/transport/self-hosting/>,
