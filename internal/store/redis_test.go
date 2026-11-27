@@ -1,0 +1,212 @@
+package store
+
+import (
+	"bytes"
+	"errors"
+	"strings"
+	"testing"
+
+	"github.com/alicebob/miniredis/v2"
+)
+
+// newRedis returns a fresh in-process Redis and a Store opened on it.
+func newRedis(t *testing.T) (*miniredis.Miniredis, Store) {
+	t.Helper()
+	mr := miniredis.RunT(t)
+	return mr, openRedis(t, mr)
+}
+
+func openRedis(t *testing.T, mr *miniredis.Miniredis) Store {
+	t.Helper()
+	s, err := OpenRedis("redis://" + mr.Addr())
+	if err != nil {
+		t.Fatal(err)
+	}
+	return s
+}
+
+func TestRedisOpenErrors(t *testing.T) {
+	if _, err := OpenRedis("not a url"); err == nil {
+		t.Error("bad url accepted")
+	}
+	mr := miniredis.RunT(t)
+	addr := mr.Addr()
+	mr.Close()
+	if _, err := OpenRedis("redis://" + addr); err == nil {
+		t.Error("unreachable redis accepted")
+	}
+}
+
+// The redis provider keeps the disk provider's rules (store_test.go
+// TestRoomLifecycle); "reload" is a second Store on the same Redis.
+func TestRedisRoomLifecycle(t *testing.T) {
+	mr, s := newRedis(t)
+	admin, box := newKey(t), newKey(t)
+
+	room, err := s.CreateRoom(admin + " meng@MacBook-Pro.local")
+	if err != nil {
+		t.Fatal(err)
+	}
+	r, m, _ := s.Lookup(admin)
+	if r.ID != room.ID || !m.Admin || m.Node || m.Name != "macbook-pro" || !m.NameAuto {
+		t.Fatalf("creator: %+v", m)
+	}
+	if _, err := s.CreateRoom(admin); !errors.Is(err, ErrRoomCreated) {
+		t.Fatalf("second CreateRoom: %v", err)
+	}
+	if _, err := s.AddMember(room.ID, box+" me@gpu-1", "gpu-1", reachable); err != nil {
+		t.Fatal(err)
+	}
+	for _, c := range []struct {
+		room, key, name string
+		a               Access
+		want            error
+	}{
+		{room.ID, box, "other", nodeOnly, ErrKeyTaken},
+		{room.ID, newKey(t), "gpu-1", nodeOnly, ErrNameTaken},
+		{room.ID, newKey(t), "Bad Name", nodeOnly, ErrBadName},
+		{room.ID, newKey(t), "trailing-", nodeOnly, ErrBadName},
+		{room.ID, newKey(t), "x", Access{Reachable: true}, ErrNoAccess},
+		{"no-such-room", newKey(t), "x", nodeOnly, ErrNoRoom},
+	} {
+		if _, err := s.AddMember(c.room, c.key, c.name, c.a); !errors.Is(err, c.want) {
+			t.Errorf("AddMember(%s): %v, want %v", c.name, err, c.want)
+		}
+	}
+	if _, err := s.AddMember(room.ID, "not a key", "y", nodeOnly); err == nil {
+		t.Error("invalid key accepted")
+	}
+
+	// Stored as the room file's bytes, with the key index beside it.
+	got, err := mr.Get("tunn:room:" + room.ID)
+	if err != nil {
+		t.Fatal(err)
+	}
+	snap, _ := s.Room(room.ID)
+	want, _ := encodeRoom(&snap)
+	if !bytes.Equal([]byte(got), want) {
+		t.Fatalf("stored room:\n%s\nwant:\n%s", got, want)
+	}
+	if id, _ := mr.Get("tunn:key:" + box); id != room.ID {
+		t.Fatalf("key index = %q", id)
+	}
+
+	s2 := openRedis(t, mr)
+	r, m, ok := s2.Lookup(box)
+	if !ok || r.ID != room.ID || m.Name != "gpu-1" || !m.Node || !m.Reachable || m.Admin || m.NameAuto {
+		t.Fatalf("reload lookup: %v %+v %+v", ok, r, m)
+	}
+
+	if _, err := s2.RemoveMember(room.ID, "macbook-pro"); !errors.Is(err, ErrLastAdmin) {
+		t.Fatalf("removing last admin: %v", err)
+	}
+	if _, err := s2.RemoveMember(room.ID, "nope"); !errors.Is(err, ErrNoMember) {
+		t.Fatalf("removing missing member: %v", err)
+	}
+	if _, err := s2.RemoveMember(room.ID, "gpu-1"); err != nil {
+		t.Fatal(err)
+	}
+	if _, _, ok := s2.Lookup(box); ok {
+		t.Fatal("revoked key still found")
+	}
+	if mr.Exists("tunn:key:" + box) {
+		t.Fatal("revoked key still indexed")
+	}
+	if _, err := s2.CloseRoom(room.ID); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := s2.CloseRoom(room.ID); !errors.Is(err, ErrNoRoom) {
+		t.Fatalf("closing twice: %v", err)
+	}
+	if keys := mr.Keys(); len(keys) != 0 {
+		t.Fatalf("closed room left keys: %v", keys)
+	}
+	if _, _, ok := s2.Lookup(admin); ok {
+		t.Fatal("closed room's key still found")
+	}
+	if _, err := s2.CreateRoom(admin); err != nil { // a freed key can start over
+		t.Fatal(err)
+	}
+}
+
+func TestRedisSetNote(t *testing.T) {
+	mr, s := newRedis(t)
+	room, _ := s.CreateRoom(newKey(t))
+	box := newKey(t)
+	s.AddMember(room.ID, box, "gpu", nodeOnly)
+
+	m, err := s.SetNote(room.ID, "gpu", "  gpu:   training\n")
+	if err != nil || m.Note != "gpu: training" {
+		t.Fatalf("SetNote: %+v %v", m, err)
+	}
+	if _, err := s.SetNote(room.ID, "nope", "x"); !errors.Is(err, ErrNoMember) {
+		t.Fatalf("missing member: %v", err)
+	}
+	if _, err := s.SetNote("no-such-room", "gpu", "x"); !errors.Is(err, ErrNoRoom) {
+		t.Fatalf("missing room: %v", err)
+	}
+	if _, m, ok := openRedis(t, mr).Lookup(box); !ok || m.Note != "gpu: training" {
+		t.Fatalf("reloaded note: %+v", m)
+	}
+	m, _ = s.SetNote(room.ID, "gpu", strings.Repeat("é", MaxNote+10))
+	if got := []rune(m.Note); len(got) != MaxNote {
+		t.Fatalf("capped note has %d runes", len(got))
+	}
+}
+
+func TestRedisNodes(t *testing.T)        { _, s := newRedis(t); testNodes(t, s) }
+func TestRedisUpdateMember(t *testing.T) { _, s := newRedis(t); testUpdateMember(t, s) }
+func TestRedisDerivedNames(t *testing.T) { _, s := newRedis(t); testDerivedNames(t, s) }
+
+func TestRedisNameFromHostErrors(t *testing.T) {
+	_, s := newRedis(t)
+	room, _ := s.CreateRoom(newKey(t))
+	if _, _, err := s.NameFromHost("no-such-room", newKey(t), "h"); !errors.Is(err, ErrNoRoom) {
+		t.Fatalf("missing room: %v", err)
+	}
+	if _, _, err := s.NameFromHost(room.ID, newKey(t), "h"); !errors.Is(err, ErrNoMember) {
+		t.Fatalf("missing member: %v", err)
+	}
+}
+
+// store_test.go TestDevices on redis.
+func TestRedisDevices(t *testing.T) {
+	mr, s := newRedis(t)
+	room, _ := s.CreateRoom(newKey(t))
+	dk := newKey(t)
+	m, err := s.AddDevice(room.ID, dk, "Chrome macOS")
+	if err != nil || m.Name != "chrome-macos" || !m.Device || m.Node || m.Admin || m.Label() != "device" {
+		t.Fatalf("add device: %+v %v", m, err)
+	}
+	if again, err := s.AddDevice(room.ID, dk, "x"); err != nil || again.Name != "chrome-macos" {
+		t.Fatalf("re-add: %+v %v", again, err)
+	}
+	if m2, _ := s.AddDevice(room.ID, newKey(t), "chrome-macos"); m2.Name != "chrome-macos-1" {
+		t.Fatalf("second device: %+v", m2)
+	}
+	if m, _ := s.AddDevice(room.ID, newKey(t), "!!"); m.Name != "browser" {
+		t.Fatalf("unnamed device: %+v", m)
+	}
+	// A key of another room, or a non-device of this one, is taken.
+	other, _ := s.CreateRoom(newKey(t))
+	if _, err := s.AddDevice(other.ID, dk, "x"); !errors.Is(err, ErrKeyTaken) {
+		t.Fatalf("device of another room: %v", err)
+	}
+	if _, err := s.AddDevice(room.ID, room.Members[0].Key, "x"); !errors.Is(err, ErrKeyTaken) {
+		t.Fatalf("admin as device: %v", err)
+	}
+	if m, _ := s.UpdateMember(room.ID, "chrome-macos", "laptop-chrome", Access{Device: true, Admin: true, Node: true}); m.Admin || m.Node || !m.Device {
+		t.Fatalf("update: %+v", m)
+	}
+	r, _ := s.Room(room.ID)
+	if len(r.Devices()) != 3 || len(r.Nodes()) != 0 || len(r.AdminKeys()) != 1 {
+		t.Fatalf("room: %+v", r)
+	}
+	s2 := openRedis(t, mr)
+	if len(s2.Warnings()) != 0 {
+		t.Fatalf("warnings: %v", s2.Warnings())
+	}
+	if _, m, ok := s2.Lookup(dk); !ok || !m.Device || m.Name != "laptop-chrome" {
+		t.Fatalf("reloaded: %+v", m)
+	}
+}

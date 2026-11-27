@@ -22,7 +22,7 @@ func TestClientDeps(t *testing.T) {
 	for _, d := range deps(t, "./cmd/tunn") {
 		for _, bad := range []string{"tunn.sh/internal/mesh", "tunn.sh/internal/store", "tunn.sh/internal/server",
 			"tunn.sh/internal/web", "tunn.sh/internal/tui", "tunn.sh/internal/pair",
-			"github.com/coder/websocket"} {
+			"github.com/coder/websocket", "github.com/redis/go-redis"} {
 			if d == bad || strings.HasPrefix(d, bad+"/") || (strings.HasSuffix(bad, "/") && strings.HasPrefix(d, bad)) {
 				t.Errorf("cmd/tunn links %s", d)
 			}

@@ -41,6 +41,7 @@ type Config struct {
 	HostKeyPath string // generated on first run if absent
 	HostKeyPEM  []byte // inline private key; alternative to HostKeyPath
 	RoomsDir    string // room-<id>.json files ("" = in memory)
+	RedisURL    string // keep rooms in this Redis instead; alternative to RoomsDir
 	ClientPath  string // single `tunn` client binary (server OS/arch)
 	ClientsDir  string // directory of tunn-<os>-<arch> binaries (overrides ClientPath)
 	Public      string // how clients reach us: "tunn.sh" or "host:port"
@@ -74,9 +75,22 @@ type Server struct {
 	tea     ssh.Handler
 }
 
+// openStore picks the room store: Redis when RedisURL is set, else the disk
+// provider on RoomsDir.
+func openStore(cfg Config) (store.Store, error) {
+	switch {
+	case cfg.RedisURL != "" && cfg.RoomsDir != "":
+		return nil, errors.New("config: RoomsDir and RedisURL are both set; use one")
+	case cfg.RedisURL != "":
+		return store.OpenRedis(cfg.RedisURL)
+	default:
+		return store.Open(cfg.RoomsDir)
+	}
+}
+
 // New builds a tunn.sh server. Call SSH.ListenAndServe or SSH.Serve.
 func New(cfg Config) (*Server, error) {
-	st, err := store.Open(cfg.RoomsDir)
+	st, err := openStore(cfg)
 	if err != nil {
 		return nil, err
 	}

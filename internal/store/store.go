@@ -597,7 +597,7 @@ func (s *Disk) saveLocked(r *Room) error {
 	if s.dir == "" {
 		return nil
 	}
-	b, err := json.MarshalIndent(r, "", "  ")
+	b, err := encodeRoom(r)
 	if err != nil {
 		return err
 	}
@@ -606,7 +606,7 @@ func (s *Disk) saveLocked(r *Room) error {
 		return err
 	}
 	defer os.Remove(tmp.Name())
-	if _, err := tmp.Write(append(b, '\n')); err != nil {
+	if _, err := tmp.Write(b); err != nil {
 		tmp.Close()
 		return err
 	}
@@ -614,6 +614,16 @@ func (s *Disk) saveLocked(r *Room) error {
 		return err
 	}
 	return os.Rename(tmp.Name(), filepath.Join(s.dir, RoomFile(r.ID)))
+}
+
+// encodeRoom is the stored form of a room, shared by every provider: a
+// room-<id>.json file and a redis room value hold the same bytes.
+func encodeRoom(r *Room) ([]byte, error) {
+	b, err := json.MarshalIndent(r, "", "  ")
+	if err != nil {
+		return nil, err
+	}
+	return append(b, '\n'), nil
 }
 
 // removeLocked deletes a room's file. Caller holds s.mu.

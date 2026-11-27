@@ -99,17 +99,22 @@ behavior change.
 > that is cheap in Go and the reason the seam is split from the provider.
 
 ### M9.2 — Redis provider + coherence
-- [ ] `redis` provider behind `TUNN_REDIS_URL`; room JSON + `key:` index; Lua
-      `byKey` CAS.
-- [ ] Per-room revision; read-through edge cache with revision tracking and
-      bypass-on-miss.
-- [ ] Reconnect resync hook.
+- [ ] `redis` provider behind `TUNN_REDIS_URL`, **uncached** (every read goes
+      to Redis); `tunn:room:<id>` JSON + `tunn:key:<pub>` index; atomic `byKey`
+      via `WATCH`/`MULTI` with bounded retry.
 - [ ] **2-instance integration test:** two `server.Server` sharing one Redis —
       a room created on A resolves on B; a revoke on A is visible to B's next
       read; pairing read-your-writes holds.
 
 **Exit:** disk remains the default; redis passes the 2-instance test; no
 regressions.
+
+### M9.2b — Edge read cache (deferred)
+- [ ] Per-room revision; read-through edge cache with revision tracking and
+      bypass-on-miss; reconnect resync hook.
+
+Deferred: the cache only matters across edges; a single edge reads its Redis
+directly.
 
 ### M9.3 — Migrate disk → redis (explicit, reversible)
 - [ ] A deliberate migration path (subcommand/flag — §4 Q2): read `room-*.json`,
