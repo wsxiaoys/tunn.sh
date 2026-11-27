@@ -51,7 +51,9 @@ const (
 	// redisTimeout bounds one directory or bus operation. It is kept well
 	// below leaseRefresh (3 s vs 10 s) so that one slow Redis call costs a
 	// fraction of a refresh cycle; equal to it, a single stall would eat a
-	// whole cycle, a third of what leaseTTL tolerates.
+	// whole cycle, a third of what leaseTTL tolerates. It is the bound
+	// because it is earlier than the client's socket timeout
+	// (store.ConnectRedis), which honours the context.
 	redisTimeout = 3 * time.Second
 	// resubscribeDelay paces resubscribing after the event stream fails.
 	resubscribeDelay = time.Second

@@ -7,6 +7,8 @@ import (
 	"net"
 	"strconv"
 	"strings"
+	"sync"
+	"sync/atomic"
 	"testing"
 	"time"
 
@@ -497,5 +499,117 @@ func TestRedisOutageNeverRefusesANode(t *testing.T) {
 	a.syncKeys(f.room)
 	if m, err := n.ctrl.Recv(); err != nil || m.Type != proto.TypeKeys {
 		t.Fatalf("connected node's next message = %+v, %v; want %s", m, err, proto.TypeKeys)
+	}
+}
+
+// blackHoleProxy forwards TCP to a Redis at target until swallow is set;
+// from then on it drops what clients send, so a command's reply never
+// comes and the client's read blocks until a deadline fires.
+type blackHoleProxy struct {
+	addr    string
+	swallow atomic.Bool
+
+	mu    sync.Mutex
+	conns []io.Closer
+}
+
+// track keeps c to close when the test ends; false if it has ended.
+func (p *blackHoleProxy) track(c io.Closer) bool {
+	p.mu.Lock()
+	defer p.mu.Unlock()
+	if p.conns == nil {
+		c.Close()
+		return false
+	}
+	p.conns = append(p.conns, c)
+	return true
+}
+
+func newBlackHoleProxy(t *testing.T, target string) *blackHoleProxy {
+	t.Helper()
+	ln, err := net.Listen("tcp", "127.0.0.1:0")
+	if err != nil {
+		t.Fatal(err)
+	}
+	p := &blackHoleProxy{addr: ln.Addr().String(), conns: []io.Closer{ln}}
+	t.Cleanup(func() {
+		p.mu.Lock()
+		defer p.mu.Unlock()
+		for _, c := range p.conns {
+			c.Close()
+		}
+		p.conns = nil
+	})
+	go func() {
+		for {
+			c, err := ln.Accept()
+			if err != nil {
+				return
+			}
+			if !p.track(c) {
+				return
+			}
+			up, err := net.Dial("tcp", target)
+			if err != nil {
+				c.Close()
+				continue
+			}
+			if !p.track(up) {
+				return
+			}
+			go io.Copy(c, up)
+			go func() {
+				buf := make([]byte, 4096)
+				for {
+					n, err := c.Read(buf)
+					if err != nil {
+						return
+					}
+					if p.swallow.Load() {
+						continue
+					}
+					if _, err := up.Write(buf[:n]); err != nil {
+						return
+					}
+				}
+			}()
+		}
+	}()
+	return p
+}
+
+// A blocked Redis read in the mesh gives up at the mesh's redisTimeout
+// (3 s), not at the client's longer socket timeout: the client built by
+// store.ConnectRedis honours the context, so the earlier of the two bounds
+// it. Before that, a mesh call against a silent Redis took the 5 s socket
+// timeout.
+func TestRedisBlockedReadBoundedByContext(t *testing.T) {
+	mr := miniredis.RunT(t)
+	p := newBlackHoleProxy(t, mr.Addr())
+	c, err := store.ConnectRedis("redis://" + p.addr)
+	if err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(func() { c.Close() })
+	d := newRedisDirectory(c, "a", "")
+
+	key := newKey(t)
+
+	p.swallow.Store(true)
+	start := time.Now()
+	done := make(chan error, 1)
+	go func() { _, _, err := d.leaseOf(key); done <- err }()
+	select {
+	case err := <-done:
+		took := time.Since(start)
+		t.Logf("blocked leaseOf returned after %v: %v", took.Round(time.Millisecond), err)
+		if err == nil {
+			t.Fatal("leaseOf against a silent Redis succeeded")
+		}
+		if took > redisTimeout+time.Second {
+			t.Fatalf("blocked leaseOf took %v; want about redisTimeout (%v)", took, redisTimeout)
+		}
+	case <-time.After(10 * time.Second):
+		t.Fatal("blocked leaseOf never returned")
 	}
 }
