@@ -47,7 +47,7 @@ func TestRedisRoomLifecycle(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	r, m, _ := s.Lookup(admin)
+	r, m, _, _ := s.Lookup(admin)
 	if r.ID != room.ID || !m.Admin || m.Node || m.Name != "macbook-pro" || !m.NameAuto {
 		t.Fatalf("creator: %+v", m)
 	}
@@ -82,7 +82,7 @@ func TestRedisRoomLifecycle(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	snap, _ := s.Room(room.ID)
+	snap, _, _ := s.Room(room.ID)
 	want, _ := encodeRoom(&snap)
 	if !bytes.Equal([]byte(got), want) {
 		t.Fatalf("stored room:\n%s\nwant:\n%s", got, want)
@@ -92,7 +92,7 @@ func TestRedisRoomLifecycle(t *testing.T) {
 	}
 
 	s2 := openRedis(t, mr)
-	r, m, ok := s2.Lookup(box)
+	r, m, ok, _ := s2.Lookup(box)
 	if !ok || r.ID != room.ID || m.Name != "gpu-1" || !m.Node || !m.Reachable || m.Admin || m.NameAuto {
 		t.Fatalf("reload lookup: %v %+v %+v", ok, r, m)
 	}
@@ -106,7 +106,7 @@ func TestRedisRoomLifecycle(t *testing.T) {
 	if _, err := s2.RemoveMember(room.ID, "gpu-1"); err != nil {
 		t.Fatal(err)
 	}
-	if _, _, ok := s2.Lookup(box); ok {
+	if _, _, ok, _ := s2.Lookup(box); ok {
 		t.Fatal("revoked key still found")
 	}
 	if mr.Exists("tunn:key:" + box) {
@@ -121,7 +121,7 @@ func TestRedisRoomLifecycle(t *testing.T) {
 	if keys := mr.Keys(); len(keys) != 0 {
 		t.Fatalf("closed room left keys: %v", keys)
 	}
-	if _, _, ok := s2.Lookup(admin); ok {
+	if _, _, ok, _ := s2.Lookup(admin); ok {
 		t.Fatal("closed room's key still found")
 	}
 	if _, err := s2.CreateRoom(admin); err != nil { // a freed key can start over
@@ -145,7 +145,7 @@ func TestRedisSetNote(t *testing.T) {
 	if _, err := s.SetNote("no-such-room", "gpu", "x"); !errors.Is(err, ErrNoRoom) {
 		t.Fatalf("missing room: %v", err)
 	}
-	if _, m, ok := openRedis(t, mr).Lookup(box); !ok || m.Note != "gpu: training" {
+	if _, m, ok, _ := openRedis(t, mr).Lookup(box); !ok || m.Note != "gpu: training" {
 		t.Fatalf("reloaded note: %+v", m)
 	}
 	m, _ = s.SetNote(room.ID, "gpu", strings.Repeat("é", MaxNote+10))
@@ -198,7 +198,7 @@ func TestRedisDevices(t *testing.T) {
 	if m, _ := s.UpdateMember(room.ID, "chrome-macos", "laptop-chrome", Access{Device: true, Admin: true, Node: true}); m.Admin || m.Node || !m.Device {
 		t.Fatalf("update: %+v", m)
 	}
-	r, _ := s.Room(room.ID)
+	r, _, _ := s.Room(room.ID)
 	if len(r.Devices()) != 3 || len(r.Nodes()) != 0 || len(r.AdminKeys()) != 1 {
 		t.Fatalf("room: %+v", r)
 	}
@@ -206,7 +206,24 @@ func TestRedisDevices(t *testing.T) {
 	if len(s2.Warnings()) != 0 {
 		t.Fatalf("warnings: %v", s2.Warnings())
 	}
-	if _, m, ok := s2.Lookup(dk); !ok || !m.Device || m.Name != "laptop-chrome" {
+	if _, m, ok, _ := s2.Lookup(dk); !ok || !m.Device || m.Name != "laptop-chrome" {
 		t.Fatalf("reloaded: %+v", m)
+	}
+}
+
+// Redis down: Lookup and Room report ErrUnavailable, never "not found".
+func TestRedisUnavailable(t *testing.T) {
+	mr, s := newRedis(t)
+	admin := newKey(t)
+	room, err := s.CreateRoom(admin)
+	if err != nil {
+		t.Fatal(err)
+	}
+	mr.Close()
+	if _, _, ok, err := s.Lookup(admin); ok || !errors.Is(err, ErrUnavailable) {
+		t.Errorf("Lookup with Redis down: ok %v, %v; want %v", ok, err, ErrUnavailable)
+	}
+	if _, ok, err := s.Room(room.ID); ok || !errors.Is(err, ErrUnavailable) {
+		t.Errorf("Room with Redis down: ok %v, %v; want %v", ok, err, ErrUnavailable)
 	}
 }

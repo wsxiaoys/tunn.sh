@@ -3,6 +3,7 @@ package store
 import (
 	"context"
 	"encoding/json"
+	"errors"
 	"fmt"
 	"net"
 	"slices"
@@ -159,21 +160,21 @@ func TestCacheServesReadsFromRAM(t *testing.T) {
 	// The bytes in Redis are now garbage: only RAM can still answer.
 	mr.Set(redisRoomKey(room.ID), "not json")
 	for range 3 {
-		r, ok := e.Room(room.ID)
+		r, ok, _ := e.Room(room.ID)
 		if !ok || r.ID != room.ID || r.Rev != 1 || len(r.Members) != 1 {
 			t.Fatalf("Room from cache = %+v, %v", r, ok)
 		}
 	}
 	wantCmds(t, "Room", e.rec.take())
 
-	r, m, ok := e.Lookup(admin)
+	r, m, ok, _ := e.Lookup(admin)
 	if !ok || r.ID != room.ID || !m.Admin {
 		t.Fatalf("Lookup from cache = %+v %+v %v", r, m, ok)
 	}
 	wantCmds(t, "Lookup", e.rec.take(), "hget tunn:rooms")
 
 	e.Unsubscribed()
-	if _, ok := e.Room(room.ID); ok {
+	if _, ok, _ := e.Room(room.ID); ok {
 		t.Fatal("unsubscribed Room did not read through to Redis")
 	}
 	wantCmds(t, "unsubscribed Room", e.rec.take(), "get "+redisRoomKey(room.ID))
@@ -188,9 +189,9 @@ func TestCacheReturnsCopies(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	r, _ := e.Room(room.ID)
+	r, _, _ := e.Room(room.ID)
 	r.Members[0].Name = "changed"
-	if r, _ := e.Room(room.ID); r.Members[0].Name == "changed" {
+	if r, _, _ := e.Room(room.ID); r.Members[0].Name == "changed" {
 		t.Fatal("caller's change reached the cache")
 	}
 }
@@ -219,11 +220,11 @@ func TestCacheTwoInstances(t *testing.T) {
 		t.Fatal(err)
 	}
 	b.deliver(t) // B caches nothing of it yet: ignored
-	if r, m, ok := b.Lookup(admin); !ok || r.ID != room.ID || !m.Admin {
+	if r, m, ok, _ := b.Lookup(admin); !ok || r.ID != room.ID || !m.Admin {
 		t.Fatalf("B lookup of A's room: %+v %+v %v", r, m, ok)
 	}
 	wantCmds(t, "B miss", b.rec.take(), "get "+redisKeyKey(admin), "get "+redisRoomKey(room.ID))
-	if _, ok := b.Room(room.ID); !ok || b.cached(room.ID) != 1 {
+	if _, ok, _ := b.Room(room.ID); !ok || b.cached(room.ID) != 1 {
 		t.Fatalf("B did not warm the room: cached rev %d", b.cached(room.ID))
 	}
 	wantCmds(t, "B warm", b.rec.take())
@@ -234,7 +235,7 @@ func TestCacheTwoInstances(t *testing.T) {
 		t.Fatal(err)
 	}
 	b.deliver(t)
-	if _, _, ok := b.Lookup(box); !ok {
+	if _, _, ok, _ := b.Lookup(box); !ok {
 		t.Fatal("B does not find A's new member")
 	}
 	if _, err := a.RemoveMember(room.ID, "gpu"); err != nil {
@@ -244,13 +245,13 @@ func TestCacheTwoInstances(t *testing.T) {
 		t.Fatalf("B's cached rev = %d, want the pre-revocation 2", b.cached(room.ID))
 	}
 	b.rec.take()
-	if _, _, ok := b.Lookup(box); ok {
+	if _, _, ok, _ := b.Lookup(box); ok {
 		t.Fatal("B granted a key revoked on A before the event arrived")
 	}
 	wantCmds(t, "B revalidate", b.rec.take(),
 		"hget tunn:rooms", "get "+redisKeyKey(box))
 	b.deliver(t)
-	if r, _ := b.Room(room.ID); r.Rev != 3 || b.cached(room.ID) != 3 {
+	if r, _, _ := b.Room(room.ID); r.Rev != 3 || b.cached(room.ID) != 3 {
 		t.Fatalf("after the event B holds rev %d (cached %d), want 3", r.Rev, b.cached(room.ID))
 	}
 
@@ -265,7 +266,7 @@ func TestCacheTwoInstances(t *testing.T) {
 		t.Fatalf("events = rev %d, %d", ev4.Rev, ev5.Rev)
 	}
 	b.apply(ev5)
-	if r, _ := b.Room(room.ID); r.Rev != 5 {
+	if r, _, _ := b.Room(room.ID); r.Rev != 5 {
 		t.Fatalf("after rev 5 B reads rev %d", r.Rev)
 	}
 	b.apply(ev4)
@@ -273,7 +274,7 @@ func TestCacheTwoInstances(t *testing.T) {
 		t.Fatalf("a late rev 4 left B at rev %d", b.cached(room.ID))
 	}
 	b.rec.take()
-	if r, _ := b.Room(room.ID); r.Rev != 5 {
+	if r, _, _ := b.Room(room.ID); r.Rev != 5 {
 		t.Fatalf("B reads rev %d after the late event", r.Rev)
 	}
 	wantCmds(t, "B after reorder", b.rec.take())
@@ -287,7 +288,7 @@ func TestCacheTwoInstances(t *testing.T) {
 	if b.cached(room.ID) != 5 {
 		t.Fatalf("B's cached rev = %d, want the pre-approval 5", b.cached(room.ID))
 	}
-	if r, m, ok := b.Lookup(browser); !ok || r.ID != room.ID || !m.Device {
+	if r, m, ok, _ := b.Lookup(browser); !ok || r.ID != room.ID || !m.Device {
 		t.Fatalf("B claim lookup of the approved device: %+v %+v %v", r, m, ok)
 	}
 	b.deliver(t)
@@ -310,7 +311,7 @@ func TestCacheTwoInstances(t *testing.T) {
 	}
 	b.next(t) // the event B misses
 	b.rec.take()
-	if r, _ := b.Room(room.ID); r.Rev != 7 {
+	if r, _, _ := b.Room(room.ID); r.Rev != 7 {
 		t.Fatalf("unsubscribed B reads rev %d, want 7", r.Rev)
 	}
 	wantCmds(t, "B unsubscribed", b.rec.take(), "get "+redisRoomKey(room.ID))
@@ -345,7 +346,7 @@ func TestCacheTwoInstances(t *testing.T) {
 		}
 	}
 	b.mu.Unlock()
-	if _, ok := b.Room(room.ID); ok {
+	if _, ok, _ := b.Room(room.ID); ok {
 		t.Fatal("B reads the closed room")
 	}
 	if _, err := b.CreateRoom(admin); err != nil {
@@ -363,13 +364,13 @@ func TestCacheRevalidationSeesClose(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	if _, _, ok := b.Lookup(admin); !ok {
+	if _, _, ok, _ := b.Lookup(admin); !ok {
 		t.Fatal("B lookup")
 	}
 	if _, err := a.CloseRoom(room.ID); err != nil {
 		t.Fatal(err)
 	}
-	if _, _, ok := b.Lookup(admin); ok {
+	if _, _, ok, _ := b.Lookup(admin); ok {
 		t.Fatal("B granted a key of a room closed on A")
 	}
 }
@@ -383,7 +384,7 @@ func TestCacheReadThroughRacingEventDoesNotWarm(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	stale, _ := e.Room(room.ID)
+	stale, _, _ := e.Room(room.ID)
 	e.ApplyRoomChanged(room.ID, 2, false)
 	e.mu.Lock()
 	seq := e.seq
@@ -431,5 +432,33 @@ func TestCacheBounds(t *testing.T) {
 	c.put(Room{ID: "legacy", Members: []Member{{Key: "legacy-key"}}})
 	if _, ok := c.rooms["legacy"]; ok {
 		t.Fatal("a room at revision 0 was cached")
+	}
+}
+
+// Redis down: a live cache holding the room still reports Lookup as
+// unavailable (it cannot revalidate, M11-D18), never a hit or a miss, and
+// caches nothing of the failure: with Redis back the key is found.
+func TestCacheUnavailable(t *testing.T) {
+	mr := miniredis.RunT(t)
+	e := newCacheEdge(t, mr, "a")
+	admin := newKey(t)
+	if _, err := e.CreateRoom(admin); err != nil {
+		t.Fatal(err)
+	}
+	if _, _, ok, err := e.Lookup(admin); !ok || err != nil {
+		t.Fatalf("Lookup: ok %v, %v", ok, err)
+	}
+	mr.Close()
+	if _, _, ok, err := e.Lookup(admin); ok || !errors.Is(err, ErrUnavailable) {
+		t.Errorf("cached Lookup with Redis down: ok %v, %v; want %v", ok, err, ErrUnavailable)
+	}
+	if _, _, ok, err := e.Lookup(newKey(t)); ok || !errors.Is(err, ErrUnavailable) {
+		t.Errorf("uncached Lookup with Redis down: ok %v, %v; want %v", ok, err, ErrUnavailable)
+	}
+	if err := mr.Restart(); err != nil {
+		t.Fatal(err)
+	}
+	if _, _, ok, err := e.Lookup(admin); !ok || err != nil {
+		t.Errorf("Lookup with Redis back: ok %v, %v", ok, err)
 	}
 }

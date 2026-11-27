@@ -19,7 +19,7 @@ func TestRedisTwoInstances(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	if r, m, ok := b.Lookup(admin); !ok || r.ID != room.ID || !m.Admin {
+	if r, m, ok, _ := b.Lookup(admin); !ok || r.ID != room.ID || !m.Admin {
 		t.Fatalf("B lookup of A's room: %v %+v %+v", ok, r, m)
 	}
 	if _, err := b.CreateRoom(admin); !errors.Is(err, ErrRoomCreated) {
@@ -30,19 +30,19 @@ func TestRedisTwoInstances(t *testing.T) {
 	if _, err := a.AddMember(room.ID, box, "gpu", nodeOnly); err != nil {
 		t.Fatal(err)
 	}
-	if r, m, ok := b.Lookup(box); !ok || r.ID != room.ID || m.Name != "gpu" {
+	if r, m, ok, _ := b.Lookup(box); !ok || r.ID != room.ID || m.Name != "gpu" {
 		t.Fatalf("B lookup of A's member: %v %+v", ok, m)
 	}
 	if _, err := b.UpdateMember(room.ID, "gpu", "gpu-1", reachable); err != nil {
 		t.Fatal(err)
 	}
-	if _, m, _ := a.Lookup(box); m.Name != "gpu-1" || !m.Reachable {
+	if _, m, _, _ := a.Lookup(box); m.Name != "gpu-1" || !m.Reachable {
 		t.Fatalf("A sees B's update: %+v", m)
 	}
 	if _, err := a.RemoveMember(room.ID, "gpu-1"); err != nil {
 		t.Fatal(err)
 	}
-	if _, _, ok := b.Lookup(box); ok {
+	if _, _, ok, _ := b.Lookup(box); ok {
 		t.Fatal("B still finds the key A revoked")
 	}
 }
@@ -82,7 +82,7 @@ func TestRedisConcurrentCreateSameKey(t *testing.T) {
 	if got := len(mr.Keys()); got != 3 { // one room + one key index + tunn:rooms
 		t.Fatalf("redis holds %d keys: %v", got, mr.Keys())
 	}
-	if r, _, ok := b.Lookup(key); !ok || r.ID != won[0].ID {
+	if r, _, ok, _ := b.Lookup(key); !ok || r.ID != won[0].ID {
 		t.Fatalf("lookup: %v %+v", ok, r)
 	}
 }
@@ -110,8 +110,8 @@ func TestRedisConcurrentAddSameKey(t *testing.T) {
 				t.Fatalf("round %d: %v", round, err)
 			}
 		}
-		x, _ := a.Room(r1.ID)
-		y, _ := a.Room(r2.ID)
+		x, _, _ := a.Room(r1.ID)
+		y, _, _ := a.Room(r2.ID)
 		_, in1 := x.MemberByKey(key)
 		_, in2 := y.MemberByKey(key)
 		if in1 == in2 {
@@ -143,7 +143,7 @@ func TestRedisConcurrentAddNoLostUpdate(t *testing.T) {
 			t.Fatalf("AddMember %d: %v", i, err)
 		}
 	}
-	r, _ := b.Room(room.ID)
+	r, _, _ := b.Room(room.ID)
 	if got := len(r.Nodes()); got != n {
 		t.Fatalf("room has %d nodes, want %d", got, n)
 	}

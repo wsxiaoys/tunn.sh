@@ -56,26 +56,26 @@ func NewCache(r *Redis) *Cache {
 
 // Room returns a snapshot of room id: from RAM while live, else read
 // through.
-func (c *Cache) Room(id string) (Room, bool) {
+func (c *Cache) Room(id string) (Room, bool, error) {
 	c.mu.Lock()
 	if c.live {
 		if r, ok := c.get(id); ok {
 			c.mu.Unlock()
-			return r, true
+			return r, true, nil
 		}
 	}
 	seq := c.seq
 	c.mu.Unlock()
-	r, ok := c.Redis.Room(id)
+	r, ok, err := c.Redis.Room(id)
 	if ok {
 		c.warm(r, seq)
 	}
-	return r, ok
+	return r, ok, err
 }
 
 // Lookup finds the room and member for key, revalidating a cached room
 // against tunn:rooms; see Cache.
-func (c *Cache) Lookup(key string) (Room, Member, bool) {
+func (c *Cache) Lookup(key string) (Room, Member, bool, error) {
 	c.mu.Lock()
 	var cached Room
 	hit := false
@@ -87,28 +87,37 @@ func (c *Cache) Lookup(key string) (Room, Member, bool) {
 	seq := c.seq
 	c.mu.Unlock()
 	if hit {
-		if m, ok := cached.MemberByKey(key); ok && c.currentRev(cached.ID) == cached.Rev {
-			return cached, m, true
+		if m, ok := cached.MemberByKey(key); ok {
+			rev, err := c.currentRev(cached.ID)
+			if err != nil {
+				return Room{}, Member{}, false, unavailable(err)
+			}
+			if rev == cached.Rev {
+				return cached, m, true, nil
+			}
 		}
 	}
-	r, m, ok := c.Redis.Lookup(key)
+	r, m, ok, err := c.Redis.Lookup(key)
 	if ok {
 		c.warm(r, seq)
 	}
-	return r, m, ok
+	return r, m, ok, err
 }
 
 // currentRev reads room id's revision from tunn:rooms: 0 when the entry is
-// missing (a closed room), and on error, which no cached room matches.
-func (c *Cache) currentRev(id string) uint64 {
+// missing (a closed room), which no cached room matches.
+func (c *Cache) currentRev(id string) (uint64, error) {
 	ctx, cancel := redisCtx()
 	defer cancel()
 	s, err := c.c.HGet(ctx, redisRoomsKey, id).Result()
+	if errors.Is(err, redis.Nil) {
+		return 0, nil
+	}
 	if err != nil {
-		return 0
+		return 0, err
 	}
 	rev, _ := strconv.ParseUint(s, 10, 64)
-	return rev
+	return rev, nil
 }
 
 // ApplyRoomChanged applies room.changed{id, rev, closed} from another edge:

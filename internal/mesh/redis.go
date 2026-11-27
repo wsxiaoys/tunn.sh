@@ -687,8 +687,15 @@ func (m *Mesh) Peers() *interedge.Pool { return m.peers }
 // reconcileRoom applies a change to roomID made on another edge to the live
 // sessions on this one: it drops the tunnels of nodes no longer allowed, the
 // sockets of revoked devices, and pushes the new caller-key sets.
+//
+// A store it cannot read changes nothing: an outage is no revocation, and
+// the resync after Redis returns reconciles again.
 func (m *Mesh) reconcileRoom(roomID string) {
-	room, ok := m.Store.Room(roomID)
+	room, ok, err := m.Store.Room(roomID)
+	if err != nil {
+		log.Printf("mesh: reconcile room %s: %v", roomID, err)
+		return
+	}
 	for _, n := range m.nodes.inRoom(roomID) {
 		if !ok {
 			n.kick(ErrRoomClosed.Error())
@@ -717,7 +724,7 @@ func (m *Mesh) kickRevokedDevices() {
 	}
 	m.mu.Unlock()
 	for _, key := range keys {
-		if _, mem, ok := m.Store.Lookup(key); !ok || !mem.Device {
+		if _, mem, ok, err := m.Store.Lookup(key); err == nil && (!ok || !mem.Device) {
 			m.kickDevice(key)
 		}
 	}

@@ -280,7 +280,7 @@ func TestSpliceRecheckRevalidatesRevision(t *testing.T) {
 	f.mr.HSet("tunn:rooms", f.room, strconv.FormatUint(room.Rev, 10))
 	f.mr.Del("tunn:key:" + ops)
 
-	if cached, _ := b.m.Store.Room(f.room); !hasMember(cached, ops) {
+	if cached, _, _ := b.m.Store.Room(f.room); !hasMember(cached, ops) {
 		t.Fatal("b's RAM copy already lost ops; the test needs it stale")
 	}
 	if _, err := a.m.Open(tg, proto.StreamSSH); !errors.Is(err, ErrDenied) {

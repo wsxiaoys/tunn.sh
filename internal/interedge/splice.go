@@ -29,6 +29,7 @@ const (
 	ResultOffline     = "offline"     // B does not hold the node (a stale lease)
 	ResultUnsupported = "unsupported" // the node does not serve the kind
 	ResultDenied      = "denied"      // B's store does not allow the caller on the node
+	ResultUnavailable = "unavailable" // B could not read its store: no answer about the caller
 )
 
 // OpenTimeout bounds the open exchange: reading the Open line on B, and
@@ -72,7 +73,7 @@ func ReadResult(r io.Reader) (string, error) {
 		return "", err
 	}
 	switch s := string(line); s {
-	case ResultOK, ResultOffline, ResultUnsupported, ResultDenied:
+	case ResultOK, ResultOffline, ResultUnsupported, ResultDenied, ResultUnavailable:
 		return s, nil
 	default:
 		return "", fmt.Errorf("splice: unknown result %q", s)

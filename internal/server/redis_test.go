@@ -46,14 +46,14 @@ func TestTwoServersShareRedis(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	if r, m, ok := b.Mesh.Store.Lookup(admin); !ok || r.ID != room.ID || !m.Admin {
+	if r, m, ok, _ := b.Mesh.Store.Lookup(admin); !ok || r.ID != room.ID || !m.Admin {
 		t.Fatalf("B lookup: %v %+v %+v", ok, r, m)
 	}
 	box := testKey(t)
 	if _, err := b.Mesh.Store.AddMember(room.ID, box, "gpu", store.Access{Node: true}); err != nil {
 		t.Fatal(err)
 	}
-	if r, m, ok := a.Mesh.Store.Lookup(box); !ok || r.ID != room.ID || m.Name != "gpu" {
+	if r, m, ok, _ := a.Mesh.Store.Lookup(box); !ok || r.ID != room.ID || m.Name != "gpu" {
 		t.Fatalf("A lookup: %v %+v", ok, m)
 	}
 }

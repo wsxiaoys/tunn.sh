@@ -110,7 +110,7 @@ func TestRedisTwoServers(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	_, me, ok := st.Lookup(strings.Join(strings.Fields(string(pub))[:2], " "))
+	_, me, ok, _ := st.Lookup(strings.Join(strings.Fields(string(pub))[:2], " "))
 	if !ok {
 		t.Fatal("admin key not in redis")
 	}

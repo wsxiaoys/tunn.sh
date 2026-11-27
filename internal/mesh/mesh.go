@@ -10,6 +10,7 @@ import (
 	"errors"
 	"fmt"
 	"io"
+	"log"
 	"slices"
 	"sort"
 	"strings"
@@ -35,6 +36,14 @@ var (
 	ErrMemberRevoke = errors.New("key revoked")
 	ErrUnsupported  = errors.New("unsupported")
 )
+
+// unreadable logs a failed store read and returns store.ErrUnavailable, the
+// error a caller is told: the detail (it names the Redis address) stays in
+// the log.
+func unreadable(err error) error {
+	log.Printf("mesh: %v", err)
+	return store.ErrUnavailable
+}
 
 // Allowed reports whether caller may open an inner session (SSH, or a web
 // terminal for devices) on target.
@@ -260,7 +269,12 @@ func (m *Mesh) Serve(conn io.ReadWriteCloser, key string) error {
 		return e
 	}
 
-	room, mem, ok := m.Store.Lookup(key)
+	room, mem, ok, err := m.Store.Lookup(key)
+	if err != nil {
+		// No answer about the key: end the tunnel without an error message,
+		// which the node would take as a refusal and stay down; it retries.
+		return err
+	}
 	if !ok || !mem.Node {
 		return fail(ErrNotNodeKey)
 	}
@@ -269,7 +283,9 @@ func (m *Mesh) Serve(conn io.ReadWriteCloser, key string) error {
 		if renamed, changed, err := m.Store.NameFromHost(room.ID, key, hello.Hostname); err == nil {
 			mem = renamed
 			if changed {
-				room, _ = m.Store.Room(room.ID)
+				if r, ok, err := m.Store.Room(room.ID); err == nil && ok {
+					room = r
+				}
 				m.changed(room.ID)
 			}
 		}
@@ -363,7 +379,7 @@ func (m *Mesh) node(roomID, key string) *Node { return m.nodes.get(roomID, key) 
 // It is the display path (`info`, the browser snapshot, the TUI), so it reads
 // the room with Room, from RAM (M11-D22); a key no longer a member is left out.
 func (m *Mesh) Online(roomID string) []NodeInfo {
-	room, _ := m.Store.Room(roomID)
+	room, _, _ := m.Store.Room(roomID) // unreadable: no member, so no node shows online
 	var out []NodeInfo
 	held := map[string]bool{}
 	for _, n := range m.nodes.inRoom(roomID) {
@@ -426,7 +442,10 @@ func (m *Mesh) Resolve(callerKey, host string) (*Target, error) {
 	if err != nil {
 		return nil, err
 	}
-	room, caller, ok := m.Store.Lookup(callerKey)
+	room, caller, ok, err := m.Store.Lookup(callerKey)
+	if err != nil {
+		return nil, unreadable(err)
+	}
 	if !ok {
 		return nil, ErrDenied
 	}
@@ -506,7 +525,11 @@ func (m *Mesh) AddDevice(roomID, key, label string) (store.Member, error) {
 // the TUI. A key already in the same room — the admin's own key, typically —
 // gains node access and keeps its name and its other access.
 func (m *Mesh) Enroll(roomID, key string) (store.Member, error) {
-	if room, mem, ok := m.Store.Lookup(key); ok {
+	room, mem, ok, err := m.Store.Lookup(key)
+	if err != nil {
+		return store.Member{}, unreadable(err)
+	}
+	if ok {
 		if room.ID != roomID {
 			return store.Member{}, store.ErrKeyTaken
 		}
@@ -535,7 +558,10 @@ func (m *Mesh) SetNote(roomID, name, note string) (store.Member, error) {
 
 // SetReachable toggles whether other nodes may reach the node called name.
 func (m *Mesh) SetReachable(roomID, name string, reachable bool) (store.Member, error) {
-	room, ok := m.Store.Room(roomID)
+	room, ok, err := m.Store.Room(roomID)
+	if err != nil {
+		return store.Member{}, unreadable(err)
+	}
 	if !ok {
 		return store.Member{}, store.ErrNoRoom
 	}
@@ -581,8 +607,8 @@ func (m *Mesh) CloseRoom(roomID string) error {
 }
 
 func (m *Mesh) syncKeys(roomID string) {
-	room, ok := m.Store.Room(roomID)
-	if !ok {
+	room, ok, err := m.Store.Room(roomID)
+	if err != nil || !ok {
 		return
 	}
 	for _, n := range m.nodes.inRoom(roomID) {

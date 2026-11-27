@@ -342,7 +342,7 @@ func TestUpdateMember(t *testing.T) {
 // a node in place: same member, same name, admin kept.
 func TestEnrollExistingAdminBecomesNode(t *testing.T) {
 	f := newFixture(t)
-	room, _ := f.m.Store.Room(f.room)
+	room, _, _ := f.m.Store.Room(f.room)
 	before, ok := room.MemberByKey(f.admin)
 	if !ok {
 		t.Fatal("fixture has no admin member")
@@ -358,11 +358,11 @@ func TestEnrollExistingAdminBecomesNode(t *testing.T) {
 	if mem.Name != before.Name || mem.Key != f.admin {
 		t.Fatalf("enroll must keep the member's identity: %+v", mem)
 	}
-	room, _ = f.m.Store.Room(f.room)
+	room, _, _ = f.m.Store.Room(f.room)
 	if len(room.Members) != 4 {
 		t.Fatalf("enroll must not add a member: %+v", room.Members)
 	}
-	if r, m, ok := f.m.Store.Lookup(f.admin); !ok || r.ID != f.room || !m.Node || !m.Admin {
+	if r, m, ok, _ := f.m.Store.Lookup(f.admin); !ok || r.ID != f.room || !m.Node || !m.Admin {
 		t.Fatalf("stored member: room %s member %+v ok %v", r.ID, m, ok)
 	}
 }
@@ -406,7 +406,7 @@ func TestFirstConnectNamesNode(t *testing.T) {
 	if f.m.Generation() == gen {
 		t.Fatal("rename did not bump the generation")
 	}
-	room, _ := f.m.Store.Room(f.room)
+	room, _, _ := f.m.Store.Room(f.room)
 	if m, ok := room.Member("gpu-1"); !ok || m.NameAuto {
 		t.Fatalf("member after first connect: %+v", m)
 	}
@@ -435,7 +435,7 @@ func TestDevices(t *testing.T) {
 	if _, err := f.m.Resolve(dev, "tunn.sh+mac"); err != nil {
 		t.Fatalf("device resolve: %v", err)
 	}
-	room, _ := f.m.Store.Room(f.room)
+	room, _, _ := f.m.Store.Room(f.room)
 	d, _ := room.MemberByKey(dev)
 	if got := Reachable(room, d); len(got) != 3 {
 		t.Fatalf("device reaches %d nodes", len(got))

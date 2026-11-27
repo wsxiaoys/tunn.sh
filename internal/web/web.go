@@ -215,7 +215,11 @@ func (s *Server) signIn1(pctx *context.Context, c *websocket.Conn, r *http.Reque
 		return store.Room{}, store.Member{}, denied("bad sign-in signature")
 	}
 
-	if room, mem, ok := s.cfg.Mesh.Store.Lookup(key); ok {
+	room, mem, ok, err := s.cfg.Mesh.Store.Lookup(key)
+	if err != nil {
+		return store.Room{}, store.Member{}, s.unavailable(err)
+	}
+	if ok {
 		if !mem.Device {
 			return store.Room{}, store.Member{}, denied("this key is not a paired browser")
 		}
@@ -237,7 +241,10 @@ func (s *Server) signIn1(pctx *context.Context, c *websocket.Conn, r *http.Reque
 	if err != nil {
 		return store.Room{}, store.Member{}, &errSignIn{webproto.CodePairing, err}
 	}
-	room, mem, ok := s.cfg.Mesh.Store.Lookup(key)
+	room, mem, ok, err = s.cfg.Mesh.Store.Lookup(key)
+	if err != nil {
+		return store.Room{}, store.Member{}, s.unavailable(err)
+	}
 	if !ok || room.ID != roomID || !mem.Device {
 		return store.Room{}, store.Member{}, &errSignIn{webproto.CodePairing, errors.New("pairing failed")}
 	}
@@ -279,6 +286,13 @@ func cleanLabel(s string) string {
 	return s
 }
 
+// unavailable logs a store read failure and is the sign-in error the
+// browser is told: retryable, and no answer about its key.
+func (s *Server) unavailable(err error) error {
+	s.cfg.Log.Printf("web: %v", err)
+	return &errSignIn{webproto.CodeUnavailable, store.ErrUnavailable}
+}
+
 func signInFailure(ctx context.Context, c *websocket.Conn, err error) {
 	var e *errSignIn
 	if errors.As(err, &e) {
@@ -314,7 +328,13 @@ func (s *Server) control(w http.ResponseWriter, r *http.Request) {
 	var last []byte
 	for {
 		changed := s.cfg.Mesh.Watch()
-		room, cur, ok := s.cfg.Mesh.Store.Lookup(mem.Key)
+		room, cur, ok, err := s.cfg.Mesh.Store.Lookup(mem.Key)
+		if err != nil {
+			// An outage is not a removal: close without claiming one.
+			s.cfg.Log.Printf("web: %v", err)
+			fail(context.Background(), c, webproto.CodeUnavailable, store.ErrUnavailable)
+			return
+		}
 		if !ok || !cur.Device {
 			fail(context.Background(), c, webproto.CodeRevoked, errors.New("this browser was removed from the room"))
 			return
@@ -339,7 +359,7 @@ func (s *Server) control(w http.ResponseWriter, r *http.Request) {
 			}
 		case <-ctx.Done():
 			if errors.Is(context.Cause(ctx), context.Canceled) {
-				if _, _, still := s.cfg.Mesh.Store.Lookup(mem.Key); !still {
+				if _, _, still, err := s.cfg.Mesh.Store.Lookup(mem.Key); err == nil && !still {
 					fail(context.Background(), c, webproto.CodeRevoked, errors.New("this browser was removed from the room"))
 				}
 			}
@@ -438,8 +458,8 @@ func (s *Server) verifyUpgradeAuth(r *http.Request) bool {
 	if err := pub.Verify([]byte(sshAuthMessage(r, ts)), sig); err != nil {
 		return false
 	}
-	_, mem, ok := s.cfg.Mesh.Store.Lookup(store.KeyString(pub))
-	return ok && !mem.Device
+	_, mem, ok, err := s.cfg.Mesh.Store.Lookup(store.KeyString(pub))
+	return err == nil && ok && !mem.Device
 }
 
 // isWebSocketUpgrade reports whether r is the HTTP/1.1 WebSocket upgrade that
@@ -526,6 +546,9 @@ func (s *Server) stream(w http.ResponseWriter, r *http.Request) {
 	case errors.Is(err, mesh.ErrOffline):
 		fail(ctx, c, webproto.CodeOffline, err)
 		return
+	case errors.Is(err, store.ErrUnavailable):
+		fail(ctx, c, webproto.CodeUnavailable, err)
+		return
 	case err != nil:
 		fail(ctx, c, webproto.CodeDenied, err)
 		return
@@ -543,6 +566,9 @@ func (s *Server) stream(w http.ResponseWriter, r *http.Request) {
 		return
 	case errors.Is(err, mesh.ErrUnsupported):
 		fail(ctx, c, webproto.CodeOutdated, outdated)
+		return
+	case errors.Is(err, store.ErrUnavailable):
+		fail(ctx, c, webproto.CodeUnavailable, err)
 		return
 	case err != nil:
 		fail(ctx, c, webproto.CodeDenied, err)

@@ -43,7 +43,7 @@ func TestRoomLifecycle(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	r, m, _ := s.Lookup(admin)
+	r, m, _, _ := s.Lookup(admin)
 	if r.ID != room.ID || !m.Admin || m.Node || m.Name != "macbook-pro" || !m.NameAuto {
 		t.Fatalf("creator: %+v", m)
 	}
@@ -82,7 +82,7 @@ func TestRoomLifecycle(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	r, m, ok := s2.Lookup(box)
+	r, m, ok, _ := s2.Lookup(box)
 	if !ok || r.ID != room.ID || m.Name != "gpu-1" || !m.Node || !m.Reachable || m.Admin || m.NameAuto {
 		t.Fatalf("reload lookup: %v %+v %+v", ok, r, m)
 	}
@@ -93,7 +93,7 @@ func TestRoomLifecycle(t *testing.T) {
 	if _, err := s2.RemoveMember(room.ID, "gpu-1"); err != nil {
 		t.Fatal(err)
 	}
-	if _, _, ok := s2.Lookup(box); ok {
+	if _, _, ok, _ := s2.Lookup(box); ok {
 		t.Fatal("revoked key still found")
 	}
 	if _, err := s2.CloseRoom(room.ID); err != nil {
@@ -102,7 +102,7 @@ func TestRoomLifecycle(t *testing.T) {
 	if _, err := os.Stat(filepath.Join(dir, RoomFile(room.ID))); !os.IsNotExist(err) {
 		t.Fatalf("closed room's file still exists: %v", err)
 	}
-	if _, _, ok := s2.Lookup(admin); ok {
+	if _, _, ok, _ := s2.Lookup(admin); ok {
 		t.Fatal("closed room's key still found")
 	}
 	if _, err := s2.CreateRoom(admin); err != nil { // a freed key can start over
@@ -122,7 +122,7 @@ func TestSetNote(t *testing.T) {
 	if err != nil || m.Note != "gpu: training" {
 		t.Fatalf("SetNote: %+v %v", m, err)
 	}
-	if _, m, ok := s.Lookup(box); !ok || m.Note != "gpu: training" {
+	if _, m, ok, _ := s.Lookup(box); !ok || m.Note != "gpu: training" {
 		t.Fatalf("lookup note: %+v", m)
 	}
 	if _, err := s.SetNote(room.ID, "nope", "x"); !errors.Is(err, ErrNoMember) {
@@ -133,7 +133,7 @@ func TestSetNote(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	if _, m, ok := s2.Lookup(box); !ok || m.Note != "gpu: training" {
+	if _, m, ok, _ := s2.Lookup(box); !ok || m.Note != "gpu: training" {
 		t.Fatalf("reloaded note: %+v", m)
 	}
 	// Long notes are capped at MaxNote runes, not bytes.
@@ -172,7 +172,7 @@ func testNodes(t *testing.T, s Store) {
 	room, _ := s.CreateRoom(admin)
 	s.AddMember(room.ID, b, "zeta", nodeOnly)
 	s.AddMember(room.ID, a, "alpha", Access{Node: true, Admin: true})
-	room, _ = s.Room(room.ID)
+	room, _, _ = s.Room(room.ID)
 	if got := room.AdminKeys(); len(got) != 2 {
 		t.Fatalf("AdminKeys = %v", got)
 	}
@@ -210,7 +210,7 @@ func testUpdateMember(t *testing.T, s Store) {
 	if m, _ := s.UpdateMember(room.ID, "laptop", "laptop", Access{Reachable: true, Admin: true}); m.Reachable {
 		t.Fatalf("reachable non-node: %+v", m)
 	}
-	if _, _, ok := s.Lookup(admin); !ok {
+	if _, _, ok, _ := s.Lookup(admin); !ok {
 		t.Fatal("key index lost after update")
 	}
 }
@@ -304,10 +304,10 @@ func TestInvalidMembersWarn(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	if _, _, ok := s.Lookup(k1); ok {
+	if _, _, ok, _ := s.Lookup(k1); ok {
 		t.Error("old-format member loaded")
 	}
-	if _, m, ok := s.Lookup(k2); !ok || !m.Node {
+	if _, m, ok, _ := s.Lookup(k2); !ok || !m.Node {
 		t.Errorf("valid member: %+v", m)
 	}
 	if len(s.Warnings()) != 2 || !strings.Contains(s.Warnings()[0], `"admin"`) || !strings.Contains(s.Warnings()[1], "no admin") {
@@ -337,7 +337,7 @@ func TestDevices(t *testing.T) {
 	if m, _ := s.UpdateMember(room.ID, "chrome-macos", "laptop-chrome", Access{Device: true, Admin: true, Node: true}); m.Admin || m.Node || !m.Device {
 		t.Fatalf("update: %+v", m)
 	}
-	r, _ := s.Room(room.ID)
+	r, _, _ := s.Room(room.ID)
 	if len(r.Devices()) != 2 || len(r.Nodes()) != 0 || len(r.AdminKeys()) != 1 {
 		t.Fatalf("room: %+v", r)
 	}
@@ -345,7 +345,7 @@ func TestDevices(t *testing.T) {
 	if err != nil || len(s2.Warnings()) != 0 {
 		t.Fatalf("reopen: %v %v", err, s2.Warnings())
 	}
-	if _, m, ok := s2.Lookup(dk); !ok || !m.Device || m.Name != "laptop-chrome" {
+	if _, m, ok, _ := s2.Lookup(dk); !ok || !m.Device || m.Name != "laptop-chrome" {
 		t.Fatalf("reloaded: %+v", m)
 	}
 }
