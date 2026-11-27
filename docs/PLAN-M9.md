@@ -143,8 +143,10 @@ the `byKey` index.
       (`TUNN_HOST_KEY` unset) still live on it; `TUNN_REDIS_URL` set **and**
       `room-*.json` in the rooms dir → warn of a stale local store (Redis wins;
       migrate or remove it).
-- [ ] Remove `[[mounts]]` + the volume from the operator-local `.prod/fly.toml`;
-      boot with no volume; verify `ssh tunn.sh` and every room survive.
+- [x] `[mounts]` removed from the operator-local `.prod/fly.toml` and deployed
+      with `--yes`, which detached `tunn_data` (**kept, not destroyed** — the
+      rollback path) and replaced the machine; verified `ssh tunn.sh` still
+      reports room `hazy-gecko-59` and a node exec succeeds.
 
 **Exit:** production runs with no volume; the store is the only stateful piece.
 
