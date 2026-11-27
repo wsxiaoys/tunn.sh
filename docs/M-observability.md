@@ -3,8 +3,8 @@
 Status: **draft / unscheduled** (isolated architectural roadmap; no milestone number yet)
 
 **In one line:** split "a global network observability panel" into the two
-products it conflates — fleet health goes to standard OTel metrics (later,
-optional, not built here), and the missing product view, a live global
+products it conflates — fleet health goes to Prometheus/Grafana (managed on
+Fly), later and optional, and the missing product view, a live global
 topology of edges, nodes, streams and splices, is built by extending the
 presence heartbeat each edge already writes to the control-plane Redis.
 
@@ -13,7 +13,7 @@ presence heartbeat each edge already writes to the control-plane Redis.
    Edge sin ─┤  push, every leaseRefresh (10 s)  │
    Edge nrt ─┼──────────> Redis (single primary) ┼─> live topology: web page / tunn top (P1)
    Edge sjc ─┘    tunn:edge:<id>:stats  EX 30    │
-                  tunn:edge:<id>:nodes  EX 30    └─  (separate) OTel → Prometheus/Grafana (P2)
+                  tunn:edge:<id>:nodes  EX 30    └─  (separate) Prometheus/Grafana (P2)
                   tunn:node:<key>       EX 30
 ```
 
@@ -44,8 +44,8 @@ consumers and right answers:
 | Data | time series: error rates, latency histograms, capacity, deploy health, SLOs | a current snapshot: edges, nodes per edge, live streams, same- vs cross-region splices, bytes |
 | History | essential (weeks; rates, percentiles) | none needed — now, plus a few seconds of rate |
 | Consumer | the operator, dashboards, alert rules | the operator (whole fleet), a room admin (own room) |
-| Right tool | OTel metrics → Prometheus/Grafana (or Fly's metrics) | the control plane we already run |
-| Build here? | **no** — wire up standard exporters later (P2), never a hand-built UI or backend | **yes** — P0, P1 |
+| Right tool | Fly's managed Prometheus/Grafana (OTel optional) | the control plane we already run |
+| Build here? | **no** — configure Fly's managed stack later (P2), never a hand-built UI or backend | **yes** — P0, P1 |
 
 The first is a solved problem; hand-building it would mean a metrics backend
 and a charting UI, both worse than off-the-shelf. The second is specific to
@@ -200,7 +200,7 @@ Verified against `livekit/livekit` (`config-sample.yaml`,
 
 | Concern | LiveKit | Maps to |
 | --- | --- | --- |
-| Time series | standard Prometheus scrape on a **dedicated port** (`prometheus.port: 6789`); `room_exclude_regex` keeps loadtest/healthcheck rooms out of `livekit_room_included_total`. No hand-built time-series store. | P2 |
+| Time series | standard Prometheus scrape on a **dedicated port** (`prometheus.port: 6789`); `room_exclude_regex` keeps loadtest/healthcheck rooms out of `livekit_room_included_total`. No hand-built time-series store. | P2 — and on Fly the scrape + store + Grafana are managed for us |
 | Metric naming & cardinality | `livekit_<subsystem>_<name>` — `livekit_room_total`, `livekit_room_duration_seconds`, `livekit_participant_total`, `livekit_track_published_total`, `livekit_track_subscribed_total`, `livekit_session_join_latency_ms`, `livekit_node_packet_total`. Collectors set only `ConstLabels{node_id, node_type}`: per-room state is one aggregate counter, **never** a per-room or per-participant label. Per-entity detail stays out of Prometheus. | P2 naming; no room/stream labels |
 | Cluster state | **pushed**: "each node periodically reports their stats to Redis; this enables them to be aware of the entire cluster and make routing decisions based on availability and load". The stats feed a node selector (`sort_by: sysload\|cpuload\|rooms\|clients\|tracks\|bytespersec`, `algorithm: lowest\|twochoice`, `sysload_limit`). | the same shape as `tunn:edge:<id>:stats` (§2) |
 | Live topology | an **authenticated control API** — `RoomService.ListRooms` / `ListParticipants` — not the data plane, not metrics | P1 reads a snapshot behind SSH-key auth |
@@ -213,10 +213,13 @@ a LiveKit Cloud product feature. So P1 is genuine product work, not a port of
 the OSS prior art; what we take from it is the shape (push stats to Redis,
 read topology through an authenticated API, keep Prometheus aggregate).
 
-One difference: LiveKit's edges are individually addressable, so a scrape
-works. Ours sit behind one anycast IP and are reachable individually only on
-6PN; the topology panel therefore never scrapes, and P2 uses push or a
-6PN-only scrape (§4).
+One difference: LiveKit's edges are individually addressable, so a self-hosted
+scrape works. Ours sit behind one anycast IP and are reachable individually
+only on 6PN — but on Fly that does not matter: Fly's managed Prometheus
+scrapes each Machine's `[metrics]` port from inside, and the built-in
+`fly_edge_*` / `fly_instance_*` series need no endpoint at all. The topology
+panel still never scrapes; only the P2 metrics pipeline does, and only through
+the platform.
 
 ### Best-practice checklist
 
@@ -225,7 +228,8 @@ works. Ours sit behind one anycast IP and are reachable individually only on
   goroutines, inter-edge pool: utilization, saturation, errors).
 - **Separate the metrics pipeline from the live topology.** Prometheus answers
   "is it getting worse"; the snapshot answers "what is happening now".
-- **Bounded cardinality.** Labels are `edge_id`, `region`, reason enums —
+- **Bounded cardinality.** The only custom per-instance label is `edge_id`
+  (Fly adds `region` / `host` / `instance` itself) plus reason enums —
   aggregate everything else; never label by room, node, key or stream.
 - **Observability off the data path.** Metrics/debug on their own port or
   interface (6PN), never the SSH/443 listeners.
@@ -267,22 +271,47 @@ Each phase ships on its own and is useful without the next.
 - No history, no alerting. A short in-memory window for sparklines at most.
 
 ### P2: time series and alerting (separate product)
-- OTel metrics in the server binary: counters/histograms for connects,
-  rejects by reason, splice dial latency, Redis call latency/errors, drain
-  duration, bytes.
-- **No-op by default**: unless an exporter is configured (e.g.
-  `OTEL_EXPORTER_OTLP_ENDPOINT`), the meter provider is the no-op one and the
-  single-binary path runs with no Prometheus, no collector, no Redis.
-- Export by **push** (OTLP to a collector / Grafana Cloud), keeping edges
-  outbound-only; or, LiveKit-style, a `/metrics` scrape on a **dedicated
-  port bound to 6PN only** (with pprof beside it), never on 22/443. Using
-  Fly's own metrics instead is an operator-local choice in `.prod/`, not
-  product code.
-- Names `tunn_<subsystem>_<name>`; the only per-instance labels are
-  `edge_id` / `region` (cf. LiveKit's `ConstLabels{node_id, node_type}`).
-  Per-room and per-stream detail stays in the topology snapshot.
+
+The scope here is deliberately small, because Fly.io already runs most of it
+for us (verified, `fly.io/docs/monitoring/metrics/`):
+
+- **Managed Prometheus + Grafana, free, zero code.** Fly stores a managed
+  VictoriaMetrics-backed Prometheus (`https://api.fly.io/prometheus/<org>/`,
+  ~15 d retention) and ships Grafana with dashboards at `fly-metrics.net`.
+  Every Machine already publishes `fly_edge_*` (`data_in` / `data_out` bytes,
+  `tcp_connects` / `disconnects`, `tls_handshake_*`, `http_response_time`, by
+  `region` / `host`), `fly_app_*`, `fly_instance_*` (CPU / memory / load / disk
+  / net / fd), and `fly_instance_exit_oom`. **The resource/USE half and the
+  per-edge network throughput are already there** — do not re-instrument them.
+- **App-level RED only.** What Fly cannot know: connects by kind, rejects by
+  reason, splice dial latency, Redis call latency/errors, drain duration.
+  Expose a plain Prometheus text endpoint — **no OTel SDK, no collector** — and
+  let Fly scrape it via `[metrics] port = …` in `fly.toml` (15 s interval).
+  `prometheus/client_golang` is the whole dependency.
+- **No-op by default.** The listener starts only when configured, so the
+  single-binary / non-Fly path is unaffected and any Prometheus can scrape it.
+  OTel is an option only if tracing or vendor portability is ever wanted — not
+  needed for a dashboard.
+- **Fly limits to respect:** a 16 MB scrape-response cap, and Fly may drop
+  high-cardinality custom metrics (both reinforce the label discipline below);
+  Fly auto-adds `app` / `region` / `host` / `instance` labels and **overwrites
+  same-named custom labels**, so name ours `edge_id`, never `region`.
+- **Alerting is the one thing Fly does not provide.** There is no built-in
+  alerting; run Grafana alerts against the Fly Prometheus endpoint (or federate
+  into our own Prometheus + Alertmanager). Logs are already handled: stdout →
+  Vector → NATS, `fly logs` / Logs API / 7-day Grafana log search, no shipping
+  to build.
+- Names `tunn_<subsystem>_<name>`; the only per-instance label is `edge_id`
+  (cf. LiveKit's `ConstLabels{node_id, node_type}`). Per-room and per-stream
+  detail stays in the topology snapshot.
 - Dashboards, SLOs and alert rules live in Grafana, not in tunn.sh. The P1
   panel does not grow history or alerts.
+
+**Corollary:** since `fly_edge_data_in` / `fly_edge_data_out` already give each
+edge's byte throughput for free, P0's `stats` record does not need its own byte
+counters — it can focus on what Fly cannot see (live streams, splices, node
+counts). Keep the byte deltas only if the panel must show relay bytes
+distinctly from proxy bytes.
 
 ---
 
@@ -297,20 +326,24 @@ Each phase ships on its own and is useful without the next.
 | Byte counters | per-interval deltas | cumulative counters need per-boot epochs to diff across restarts; the panel only needs rates |
 | Room-scoped counters | in the node lease | room ids in the fleet record would leak cross-room data to anyone reading it |
 | Live updates | existing event bus + WebSocket control channel | SSE or a new endpoint is a second auth surface |
-| Fleet health | OTel, optional, later | a hand-built time-series backend and UI |
+| Fleet health | Fly managed Prometheus + Grafana (free) + a small `tunn_*` endpoint; OTel optional | a hand-built time-series backend and UI, or an OTel SDK with no consumer |
 | Metric labels | `edge_id`, `region`, reason enums only | per-room/stream labels explode cardinality and leak room data into the metrics pipeline |
 
 ---
 
 ## 6. What We Will NOT Do
 
-- **No pull-scraping edges.** No `/metrics` endpoint the panel depends on, no
-  inbound control-plane listener, no fan-out RPC to every edge.
+- **No pull-scraping edges *for the panel*.** The topology panel reads the
+  Redis snapshot and never scrapes a specific edge; no inbound control-plane
+  listener, no fan-out RPC. (P2 is separate: Fly's managed Prometheus scrapes
+  the app's `[metrics]` port on its own, never 22/443.)
 - **No metrics call on the hot path.** The splice path does atomic increments
   only; nothing per byte or per stream touches Redis, the network, or an
   exporter.
 - **No mandatory Prometheus / OTel / Redis for the single-binary path.**
   Metrics are a no-op by default; the topology view degrades to this edge.
+- **No OTel SDK / collector / tracing by default.** Fly scrapes a plain
+  Prometheus endpoint; OTel is a future option, not a dependency.
 - **No payload inspection.** Metadata only; the blind-relay invariant and
   `deps_test.go` stand.
 - **No panel that bypasses key scoping.** Operator access is an SSH key;
