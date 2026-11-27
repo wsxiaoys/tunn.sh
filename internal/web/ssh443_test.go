@@ -1,0 +1,278 @@
+package web
+
+import (
+	"context"
+	"crypto/ed25519"
+	"crypto/rand"
+	"encoding/base64"
+	"io"
+	"net"
+	"net/http"
+	"net/http/httptest"
+	"strconv"
+	"strings"
+	"testing"
+	"time"
+
+	"github.com/coder/websocket"
+	gossh "golang.org/x/crypto/ssh"
+
+	"tunn.sh/internal/mesh"
+	"tunn.sh/internal/store"
+)
+
+// signer returns a fresh ed25519 SSH signer.
+func signer(t *testing.T) gossh.Signer {
+	t.Helper()
+	_, priv, err := ed25519.GenerateKey(rand.Reader)
+	if err != nil {
+		t.Fatal(err)
+	}
+	s, err := gossh.NewSignerFromKey(priv)
+	if err != nil {
+		t.Fatal(err)
+	}
+	return s
+}
+
+// authHeader signs r's upgrade message with s and returns the X-Tunn-Auth value.
+func authHeader(t *testing.T, s gossh.Signer, r *http.Request, ts string) string {
+	t.Helper()
+	sig, err := s.Sign(rand.Reader, []byte(sshAuthMessage(r, ts)))
+	if err != nil {
+		t.Fatal(err)
+	}
+	return base64.RawURLEncoding.EncodeToString(s.PublicKey().Marshal()) + "." + ts + "." +
+		base64.RawURLEncoding.EncodeToString(sig.Blob)
+}
+
+// upgradeRequest is a GET / WebSocket upgrade as the root handler sees it.
+func upgradeRequest() *http.Request {
+	r := httptest.NewRequest(http.MethodGet, "https://tunn.sh/", nil)
+	r.Host = "tunn.sh"
+	r.Header.Set("Connection", "Upgrade")
+	r.Header.Set("Upgrade", "websocket")
+	return r
+}
+
+// TestSSHUpgradeAuth: the root upgrade credential (M-ssh-443) accepts only a
+// fresh signature by a key the room knows and that is not a browser device.
+func TestSSHUpgradeAuth(t *testing.T) {
+	st, _ := store.Open("")
+	m := mesh.New(st)
+	admin := signer(t)
+	room, err := st.CreateRoom(store.KeyString(admin.PublicKey()))
+	if err != nil {
+		t.Fatal(err)
+	}
+	node := signer(t)
+	if _, err := st.AddMember(room.ID, store.KeyString(node.PublicKey()), "tinybox", store.Access{Node: true}); err != nil {
+		t.Fatal(err)
+	}
+	device := signer(t)
+	if _, err := st.AddDevice(room.ID, store.KeyString(device.PublicKey()), "chrome"); err != nil {
+		t.Fatal(err)
+	}
+	stranger := signer(t)
+	s := New(Config{Mesh: m, SSHAddr: "127.0.0.1:1"})
+
+	now := time.Now().Unix()
+	ts := func(d time.Duration) string { return strconv.FormatInt(now+int64(d/time.Second), 10) }
+	signed := func(sg gossh.Signer, when string) *http.Request {
+		r := upgradeRequest()
+		r.Header.Set(sshAuthHeader, authHeader(t, sg, r, when))
+		return r
+	}
+	header := func(pub gossh.PublicKey, when, sigB64 string) *http.Request {
+		r := upgradeRequest()
+		r.Header.Set(sshAuthHeader, base64.RawURLEncoding.EncodeToString(pub.Marshal())+"."+when+"."+sigB64)
+		return r
+	}
+
+	cases := []struct {
+		name string
+		req  *http.Request
+		want bool
+	}{
+		{"admin key", signed(admin, ts(0)), true},
+		{"node key", signed(node, ts(0)), true},
+		{"skew within window", signed(admin, ts(-25*time.Second)), true},
+		{"device key", signed(device, ts(0)), false},
+		{"unknown key", signed(stranger, ts(0)), false},
+		{"stale timestamp", signed(admin, ts(-time.Hour)), false},
+		{"future timestamp", signed(admin, ts(time.Hour)), false},
+		{"tampered signature", header(admin.PublicKey(), ts(0),
+			base64.RawURLEncoding.EncodeToString(make([]byte, ed25519.SignatureSize))), false},
+		{"signature for another host", func() *http.Request {
+			r := signed(admin, ts(0))
+			r.Host = "evil.tunn.sh"
+			return r
+		}(), false},
+		{"missing header", upgradeRequest(), false},
+		{"missing parts", func() *http.Request {
+			r := upgradeRequest()
+			r.Header.Set(sshAuthHeader, "abc.def")
+			return r
+		}(), false},
+		{"bad base64", func() *http.Request {
+			r := upgradeRequest()
+			r.Header.Set(sshAuthHeader, "!!.123.!!")
+			return r
+		}(), false},
+		{"bad timestamp", header(admin.PublicKey(), "later",
+			base64.RawURLEncoding.EncodeToString(make([]byte, ed25519.SignatureSize))), false},
+		{"admin via subprotocol", func() *http.Request {
+			r := upgradeRequest()
+			r.Header.Set("Sec-WebSocket-Protocol", authHeader(t, admin, r, ts(0)))
+			return r
+		}(), true},
+		{"unknown key via subprotocol", func() *http.Request {
+			r := upgradeRequest()
+			r.Header.Set("Sec-WebSocket-Protocol", authHeader(t, stranger, r, ts(0)))
+			return r
+		}(), false},
+	}
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			if got := s.verifyUpgradeAuth(tc.req); got != tc.want {
+				t.Fatalf("verifyUpgradeAuth = %v, want %v", got, tc.want)
+			}
+		})
+	}
+}
+
+// TestSSHUpgradeSplice: a valid upgrade reaches the local SSH service and
+// carries bytes both ways; an invalid one is an ordinary GET / (200), never a
+// 101.
+func TestSSHUpgradeSplice(t *testing.T) {
+	ln, err := net.Listen("tcp", "127.0.0.1:0")
+	if err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(func() { _ = ln.Close() })
+
+	// A fake SSH service: greet, then report the bytes it receives.
+	got := make(chan string, 1)
+	go func() {
+		c, err := ln.Accept()
+		if err != nil {
+			return
+		}
+		defer c.Close()
+		_, _ = c.Write([]byte("SSH-2.0-fake\r\n"))
+		buf := make([]byte, 32)
+		n, err := c.Read(buf)
+		if err != nil {
+			return
+		}
+		got <- string(buf[:n])
+		_, _ = c.Write([]byte("ok"))
+	}()
+
+	st, _ := store.Open("")
+	m := mesh.New(st)
+	admin := signer(t)
+	if _, err := st.CreateRoom(store.KeyString(admin.PublicKey())); err != nil {
+		t.Fatal(err)
+	}
+	srv := httptest.NewServer(New(Config{Mesh: m, SSHAddr: ln.Addr().String()}).Handler())
+	t.Cleanup(srv.Close)
+	wsURL := "ws" + strings.TrimPrefix(srv.URL, "http")
+
+	ctx, cancel := context.WithTimeout(context.Background(), 10*time.Second)
+	defer cancel()
+
+	// Valid: the upgrade is spliced to the SSH service.
+	r := upgradeRequest()
+	c, resp, err := websocket.Dial(ctx, wsURL, &websocket.DialOptions{
+		Host:       "tunn.sh",
+		HTTPHeader: http.Header{sshAuthHeader: {authHeader(t, admin, r, strconv.FormatInt(time.Now().Unix(), 10))}},
+	})
+	if err != nil {
+		t.Fatalf("dial: %v (resp %v)", err, resp)
+	}
+	defer c.CloseNow()
+
+	// Server → client: the service's greeting.
+	_, banner, err := c.Read(ctx)
+	if err != nil || string(banner) != "SSH-2.0-fake\r\n" {
+		t.Fatalf("banner: %q %v", banner, err)
+	}
+	// Client → server: our bytes reach the service.
+	if err := c.Write(ctx, websocket.MessageBinary, []byte("client-hello")); err != nil {
+		t.Fatal(err)
+	}
+	select {
+	case b := <-got:
+		if b != "client-hello" {
+			t.Fatalf("ssh service got %q", b)
+		}
+	case <-time.After(5 * time.Second):
+		t.Fatal("ssh service saw no bytes")
+	}
+	_, ack, err := c.Read(ctx)
+	if err != nil || string(ack) != "ok" {
+		t.Fatalf("ack: %q %v", ack, err)
+	}
+
+	// Invalid: the same upgrade without a credential is the landing page.
+	_, bad, err := websocket.Dial(ctx, wsURL, &websocket.DialOptions{Host: "tunn.sh"})
+	if err == nil {
+		t.Fatal("unauthenticated upgrade accepted")
+	}
+	if bad == nil || bad.StatusCode != http.StatusOK {
+		t.Fatalf("unauthenticated status: %+v", bad)
+	}
+	if ct := bad.Header.Get("Content-Type"); ct != "text/html; charset=utf-8" {
+		t.Fatalf("unauthenticated content-type: %q", ct)
+	}
+	body, _ := io.ReadAll(bad.Body)
+	if !strings.Contains(string(body), "<title>tunn.sh</title>") {
+		t.Fatalf("unauthenticated body: %.80q", body)
+	}
+}
+
+// TestSSHUpgradeSubprotocol: the credential may ride the first
+// Sec-WebSocket-Protocol token (a browser cannot set headers), and the server
+// must echo the selected subprotocol or a browser drops the connection.
+func TestSSHUpgradeSubprotocol(t *testing.T) {
+	ln, err := net.Listen("tcp", "127.0.0.1:0")
+	if err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(func() { _ = ln.Close() })
+	go func() {
+		c, err := ln.Accept()
+		if err != nil {
+			return
+		}
+		defer c.Close()
+		_, _ = c.Write([]byte("SSH-2.0-fake\r\n"))
+	}()
+
+	st, _ := store.Open("")
+	m := mesh.New(st)
+	admin := signer(t)
+	if _, err := st.CreateRoom(store.KeyString(admin.PublicKey())); err != nil {
+		t.Fatal(err)
+	}
+	srv := httptest.NewServer(New(Config{Mesh: m, SSHAddr: ln.Addr().String()}).Handler())
+	t.Cleanup(srv.Close)
+	wsURL := "ws" + strings.TrimPrefix(srv.URL, "http")
+
+	ctx, cancel := context.WithTimeout(context.Background(), 10*time.Second)
+	defer cancel()
+
+	tok := authHeader(t, admin, upgradeRequest(), strconv.FormatInt(time.Now().Unix(), 10))
+	c, resp, err := websocket.Dial(ctx, wsURL, &websocket.DialOptions{Host: "tunn.sh", Subprotocols: []string{tok}})
+	if err != nil {
+		t.Fatalf("dial: %v (resp %v)", err, resp)
+	}
+	defer c.CloseNow()
+	if got := c.Subprotocol(); got != tok {
+		t.Fatalf("negotiated subprotocol %q, want the credential echoed", got)
+	}
+	if _, banner, err := c.Read(ctx); err != nil || string(banner) != "SSH-2.0-fake\r\n" {
+		t.Fatalf("banner: %q %v", banner, err)
+	}
+}
