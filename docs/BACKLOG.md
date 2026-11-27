@@ -387,7 +387,8 @@ after its 1 s backoff. When empty — at once if nothing was live — or at the
 bound, the edge closes everything left (SSH, relay, peer pool), waits up to
 1 s for its node tunnels to unregister (their normal close removes the
 leases, so callers stop being sent to a dead edge), and exits 0: at most 9 s,
-under Fly's `kill_timeout = 10s`. Authorization is unchanged while draining:
+comfortably under the platform's `kill_timeout` (operator config — the grace
+period between SIGTERM and SIGKILL). Authorization is unchanged while draining:
 the `callerSessions` sweep and the revocation re-check keep running. No new
 flag or env var.
 
