@@ -1,0 +1,242 @@
+// Invite-code node joining (PLAN-M7): an admin mints a code in the TUI, a
+// fresh machine joins with `connect --code`, the admin approves it in the
+// dialog, and the machine comes up as an ordinary node.
+package e2e
+
+import (
+	"encoding/json"
+	"fmt"
+	"io"
+	"os"
+	"os/exec"
+	"path/filepath"
+	"regexp"
+	"strings"
+	"syscall"
+	"testing"
+	"time"
+
+	"github.com/charmbracelet/x/ansi"
+	"github.com/creack/pty"
+	gossh "golang.org/x/crypto/ssh"
+)
+
+// inviteCodeRE finds the code the invite dialog shows, e.g. "K7QW2-9XM4T".
+var inviteCodeRE = regexp.MustCompile(`connect --code ([0-9A-Z]{5}-[0-9A-Z]{5})`)
+
+// adminTUI is an interactive `ssh tunnsrv` admin session driven over a pty,
+// so the test can press keys exactly as an admin would. A local pty (not a
+// pipe) gives ssh a terminal size, so the remote TUI renders.
+type adminTUI struct {
+	t   *testing.T
+	pty *os.File
+	out *syncBuf
+}
+
+func (m *mesh) openTUI(id string) *adminTUI {
+	m.t.Helper()
+	out := &syncBuf{}
+	cmd := exec.Command("ssh", "-F", m.cfg[id], "-tt", host)
+	cmd.Env = append(os.Environ(), "TERM=xterm-256color")
+	f, err := pty.StartWithSize(cmd, &pty.Winsize{Cols: 100, Rows: 40})
+	if err != nil {
+		m.t.Fatal(err)
+	}
+	go func() { _, _ = io.Copy(out, f) }()
+	m.t.Cleanup(func() {
+		f.Close()
+		cmd.Process.Kill()
+		cmd.Wait()
+		if m.t.Failed() {
+			m.t.Logf("tui log:\n%s", ansi.Strip(out.String()))
+		}
+	})
+	t := &adminTUI{t: m.t, pty: f, out: out}
+	t.wait("[1] nodes", 20*time.Second) // the splash auto-advances to the dashboard
+	// The dashboard is still fading in; a key press during the transition
+	// only skips ahead, so let it settle before the test presses i.
+	time.Sleep(700 * time.Millisecond)
+	return t
+}
+
+// wait blocks until the TUI's output contains sub (ANSI stripped).
+func (t *adminTUI) wait(sub string, d time.Duration) {
+	t.t.Helper()
+	deadline := time.Now().Add(d)
+	for {
+		if strings.Contains(ansi.Strip(t.out.String()), sub) {
+			return
+		}
+		if time.Now().After(deadline) {
+			t.t.Fatalf("TUI never showed %q:\n%s", sub, ansi.Strip(t.out.String()))
+		}
+		time.Sleep(50 * time.Millisecond)
+	}
+}
+
+func (t *adminTUI) send(keys string) {
+	t.t.Helper()
+	if _, err := t.pty.WriteString(keys); err != nil {
+		t.t.Fatal(err)
+	}
+}
+
+// invite mints a code (i on the nodes tab) and returns it grouped, as shown.
+func (t *adminTUI) invite() string {
+	t.t.Helper()
+	t.send("i")
+	t.wait("connect --code", 5*time.Second)
+	if mm := inviteCodeRE.FindStringSubmatch(ansi.Strip(t.out.String())); mm != nil {
+		return mm[1]
+	}
+	t.t.Fatalf("no invite code in:\n%s", ansi.Strip(t.out.String()))
+	return ""
+}
+
+func keyFingerprint(t *testing.T, pub string) string {
+	t.Helper()
+	pk, _, _, _, err := gossh.ParseAuthorizedKey([]byte(pub))
+	if err != nil {
+		t.Fatal(err)
+	}
+	return gossh.FingerprintSHA256(pk)
+}
+
+// join starts `ssh tunnsrv connect --code <code> | sh` as id and returns its
+// log; it does not wait for the node to come up.
+func (m *mesh) join(id, code string) *syncBuf {
+	m.t.Helper()
+	log := &syncBuf{}
+	m.logs[id] = log
+	cmd := exec.Command("sh", "-c", fmt.Sprintf("ssh -F %s %s connect --code %s | sh", m.cfg[id], host, code))
+	cmd.Env = append(os.Environ(),
+		"TUNN_SSH=ssh -F "+m.cfg[id],
+		"TUNN_CACHE="+filepath.Join(m.dir, "cache-"+id),
+		"HOME="+filepath.Join(m.dir, "home-"+id))
+	cmd.Stdout, cmd.Stderr = log, log
+	cmd.SysProcAttr = &syscall.SysProcAttr{Setpgid: true}
+	cmd.WaitDelay = waitGrace
+	if err := cmd.Start(); err != nil {
+		m.t.Fatal(err)
+	}
+	m.t.Cleanup(func() {
+		syscall.Kill(-cmd.Process.Pid, syscall.SIGTERM)
+		cmd.Wait()
+		if m.t.Failed() {
+			m.t.Logf("%s log:\n%s", id, log)
+		}
+	})
+	return log
+}
+
+// waitLog blocks until log contains sub.
+func waitLog(t *testing.T, log *syncBuf, sub string, d time.Duration) {
+	t.Helper()
+	deadline := time.Now().Add(d)
+	for {
+		if strings.Contains(log.String(), sub) {
+			return
+		}
+		if time.Now().After(deadline) {
+			t.Fatalf("log never showed %q:\n%s", sub, log)
+		}
+		time.Sleep(50 * time.Millisecond)
+	}
+}
+
+// roomNodeName returns the name of the node with pub, read from the room file
+// after the join renamed it from the machine's hostname.
+func (m *mesh) roomNodeName(t *testing.T, pub string) string {
+	t.Helper()
+	f := strings.Fields(pub)
+	key := f[0] + " " + f[1]
+	deadline := time.Now().Add(10 * time.Second)
+	for {
+		b, err := os.ReadFile(filepath.Join(m.dir, "data", "room-test-room-01.json"))
+		if err == nil {
+			var room struct {
+				Members []member `json:"members"`
+			}
+			if json.Unmarshal(b, &room) == nil {
+				for _, mem := range room.Members {
+					if mem.Key == key && mem.Node {
+						return mem.Name
+					}
+				}
+			}
+		}
+		if time.Now().After(deadline) {
+			t.Fatalf("node %s never appeared in the room:\n%s", key, b)
+		}
+		time.Sleep(50 * time.Millisecond)
+	}
+}
+
+// An admin mints a code, a fresh machine joins with it and is approved: the
+// machine connects as an ordinary node, and the code is spent.
+func TestInviteApprove(t *testing.T) {
+	m := newMesh(t)
+	tui := m.openTUI("admin")
+	code := tui.invite()
+
+	joinLog := m.join("stranger", code)
+	tui.wait(keyFingerprint(t, m.pub["stranger"]), 10*time.Second)
+	tui.send("y")
+	waitLog(t, joinLog, "✔", 30*time.Second)
+
+	name := m.roomNodeName(t, m.pub["stranger"])
+	if r := m.run("admin", "ssh", "", "-J", host, name, "echo invited"); strings.TrimSpace(r.stdout) != "invited" {
+		t.Fatalf("invited node exec: %+v", r)
+	}
+
+	// Single use: a second fresh key with the spent code is refused.
+	second := m.join("joiner", code)
+	waitLog(t, second, "invalid, expired or already used", 20*time.Second)
+}
+
+// A denied machine is told so and never joins.
+func TestInviteDeny(t *testing.T) {
+	m := newMesh(t)
+	tui := m.openTUI("admin")
+	code := tui.invite()
+
+	joinLog := m.join("stranger", code)
+	tui.wait(keyFingerprint(t, m.pub["stranger"]), 10*time.Second)
+	tui.send("n")
+	waitLog(t, joinLog, "denied", 20*time.Second)
+
+	if r := m.run("stranger", "ssh", "", host, "info"); r.code == 0 {
+		t.Fatalf("a denied machine must not be in the room: %+v", r)
+	}
+}
+
+// Closing the dialog cancels the invite; a machine still waiting is refused.
+func TestInviteCancel(t *testing.T) {
+	m := newMesh(t)
+	tui := m.openTUI("admin")
+	code := tui.invite()
+	tui.send("\x1b") // esc: the dialog closes and the link is canceled
+	time.Sleep(300 * time.Millisecond)
+
+	joinLog := m.join("stranger", code)
+	waitLog(t, joinLog, "invalid, expired or already used", 20*time.Second)
+}
+
+// An unknown code is refused without touching the room.
+func TestInviteUnknownCode(t *testing.T) {
+	m := newMesh(t)
+	out, err := exec.Command("sh", "-c",
+		fmt.Sprintf("ssh -F %s %s connect --code ZZZZZ-ZZZZZ | sh", m.cfg["stranger"], host)).CombinedOutput()
+	if err == nil || !strings.Contains(string(out), "invalid, expired or already used") {
+		t.Fatalf("unknown code: %v\n%s", err, out)
+	}
+}
+
+// Only an admin reaches the TUI, so only an admin can mint a code.
+func TestInviteNonAdmin(t *testing.T) {
+	m := newMesh(t)
+	r := m.run("gpu", "ssh", "", "-tt", host)
+	if r.code == 0 || !strings.Contains(r.stderr, "not an admin") {
+		t.Fatalf("a node must not reach the invite dialog: %+v", r)
+	}
+}
