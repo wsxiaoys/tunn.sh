@@ -102,4 +102,4 @@ happened: verify with `gh pr view <n> --json state,mergedAt,mergeCommit`, then
 delete the branch, fast-forward the main checkout's `master`, and remove the
 worktree.
 
-Deploy and environment specifics live in `docs/DEPLOY.md`.
+Deploy and environment specifics are operator-local and intentionally not part of the repo: the public tree carries no production config, no app/region, no runbook.
