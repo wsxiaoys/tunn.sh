@@ -29,6 +29,7 @@ import (
 	wishtea "charm.land/wish/v2/bubbletea"
 	gossh "golang.org/x/crypto/ssh"
 
+	"tunn.sh/internal/interedge"
 	"tunn.sh/internal/mesh"
 	"tunn.sh/internal/pair"
 	"tunn.sh/internal/proto"
@@ -47,6 +48,7 @@ type Config struct {
 	ClientPath  string // single `tunn` client binary (server OS/arch)
 	ClientsDir  string // directory of tunn-<os>-<arch> binaries (overrides ClientPath)
 	Public      string // how clients reach us: "tunn.sh" or "host:port"
+	EdgeAddr    string // inter-edge HOST:PORT, bound and advertised verbatim ("" = none); needs RedisURL
 
 	WebAddr     string   // relay.tunn.sh HTTP listen address ("" = off)
 	WebOrigins  []string // allowed page origins (default: AppURL's origin)
@@ -64,13 +66,18 @@ const (
 
 // Server bundles the SSH server with its shared state.
 type Server struct {
-	SSH    *ssh.Server
-	Web    *http.Server // relay.tunn.sh; nil when Config.WebAddr is ""
-	Mesh   *mesh.Mesh
-	Pair   *pair.Registry
-	Live   string // where the store, mesh and pairing live: "local" or "redis (edge <id>)"
-	Public Public
-	AppURL string
+	SSH  *ssh.Server
+	Web  *http.Server // relay.tunn.sh; nil when Config.WebAddr is ""
+	Mesh *mesh.Mesh
+	Pair *pair.Registry
+	// InterEdge listens on Config.EdgeAddr and Peers dials the other edges
+	// (PLAN-M11 M11.3); both nil without an inter-edge address. Nothing
+	// splices yet: Resolve and Relay do not use them.
+	InterEdge *interedge.Listener
+	Peers     *interedge.Pool
+	Live      string // where the store, mesh and pairing live: "local" or "redis (edge <id>)"
+	Public    Public
+	AppURL    string
 
 	relayURL string
 
@@ -82,35 +89,59 @@ type Server struct {
 // the room store, with its node directory and event bus) and the pairing
 // links.
 type live struct {
-	mesh *mesh.Mesh
-	pair *pair.Registry
-	desc string // the choice, for the startup log
+	mesh      *mesh.Mesh
+	pair      *pair.Registry
+	interEdge *interedge.Listener // nil without Config.EdgeAddr
+	peers     *interedge.Pool     // nil without Config.EdgeAddr
+	desc      string              // the choice, for the startup log
 }
 
 // openLive picks the store, mesh and pairing together by the one switch,
 // RedisURL (PLAN-M10 §2): all on the Redis at RedisURL, sharing one client,
 // or all local (rooms on RoomsDir). So a partial config cannot arise; an
 // unreachable Redis fails here.
+//
+// With RedisURL, EdgeAddr also starts the inter-edge listener and the peer
+// pool (PLAN-M11 M11-D5). EdgeAddr without RedisURL is refused: with no
+// shared directory there is no peer, so the address could only fail
+// silently.
 func openLive(cfg Config) (live, error) {
 	switch {
 	case cfg.RedisURL != "" && cfg.RoomsDir != "":
 		return live{}, errors.New("config: RoomsDir and RedisURL are both set; use one")
+	case cfg.RedisURL == "" && cfg.EdgeAddr != "":
+		return live{}, errors.New("config: --edge-addr is set but the store is local (no TUNN_REDIS_URL): with no shared directory there is no peer edge; unset it or set TUNN_REDIS_URL")
 	case cfg.RedisURL != "":
+		if cfg.EdgeAddr != "" {
+			if err := interedge.CheckAddr(cfg.EdgeAddr); err != nil {
+				return live{}, fmt.Errorf("config: --edge-addr: %w", err)
+			}
+		}
 		c, err := store.ConnectRedis(cfg.RedisURL)
 		if err != nil {
 			return live{}, err
 		}
-		// One edge id for the store's room.changed events and the mesh, so
-		// the mesh ignores exactly its own edge's messages.
-		edgeID, edgeAddr := edgeIdentity()
+		// One edge id for the store's room.changed events, the mesh and the
+		// inter-edge hello, so the mesh ignores exactly its own edge's
+		// messages.
+		edgeID := edgeIdentity()
+		var lv live
+		if cfg.EdgeAddr != "" {
+			if lv.interEdge, err = interedge.Listen(cfg.EdgeAddr, edgeID); err != nil {
+				_ = c.Close()
+				return live{}, fmt.Errorf("inter-edge: %w", err)
+			}
+			lv.peers = interedge.NewPool(edgeID)
+		}
 		st := store.NewCache(store.NewRedis(c, edgeID))
 		// The mesh's lease refresh and event subscription live as long as
-		// the process.
-		m := mesh.NewRedis(context.Background(), st, c, edgeID, edgeAddr)
+		// the process. The lease advertises EdgeAddr verbatim.
+		lv.mesh = mesh.NewRedis(context.Background(), st, c, edgeID, cfg.EdgeAddr)
 		// A claimer waits on the mesh's change feed: an approval adds a
 		// member, a room.changed from whichever edge approved (M10-D12).
-		p := pair.NewRedis(c, m.Watch)
-		return live{mesh: m, pair: p, desc: "redis (edge " + edgeID + ")"}, nil
+		lv.pair = pair.NewRedis(c, lv.mesh.Watch)
+		lv.desc = "redis (edge " + edgeID + ")"
+		return lv, nil
 	default:
 		st, err := store.Open(cfg.RoomsDir)
 		if err != nil {
@@ -120,13 +151,12 @@ func openLive(cfg Config) (live, error) {
 	}
 }
 
-// edgeIdentity names this edge in tunn:edge:<id> and gives its inter-edge
-// dial address. The id is the hostname plus a random suffix: unique per
-// process even when two edges share a host, and it need not survive a
-// restart, as an edge's leases are ephemeral. The address is a placeholder,
-// the hostname: nothing dials another edge until Phase 3 (inter-edge
-// splicing), which decides the listener it names.
-func edgeIdentity() (id, addr string) {
+// edgeIdentity names this edge in tunn:edge:<id>. The id is the hostname
+// plus a random suffix: unique per process even when two edges share a
+// host, and it need not survive a restart, as an edge's leases are
+// ephemeral. Its inter-edge address is not derived from the host; it is
+// Config.EdgeAddr (PLAN-M11 M11-D5).
+func edgeIdentity() string {
 	host, err := os.Hostname()
 	if err != nil || host == "" {
 		host = "edge"
@@ -135,7 +165,7 @@ func edgeIdentity() (id, addr string) {
 	if _, err := rand.Read(b); err != nil {
 		panic(err)
 	}
-	return host + "-" + hex.EncodeToString(b), host
+	return host + "-" + hex.EncodeToString(b)
 }
 
 // New builds a tunn.sh server. Call SSH.ListenAndServe or SSH.Serve.
@@ -153,13 +183,15 @@ func New(cfg Config) (*Server, error) {
 	}
 	cfg.AppURL = strings.TrimRight(cfg.AppURL, "/")
 	s := &Server{
-		Mesh:     lv.mesh,
-		Pair:     lv.pair,
-		Live:     lv.desc,
-		Public:   ParsePublic(cfg.Public),
-		AppURL:   cfg.AppURL,
-		relayURL: cfg.RelayURL,
-		clients:  clients,
+		Mesh:      lv.mesh,
+		Pair:      lv.pair,
+		InterEdge: lv.interEdge,
+		Peers:     lv.peers,
+		Live:      lv.desc,
+		Public:    ParsePublic(cfg.Public),
+		AppURL:    cfg.AppURL,
+		relayURL:  cfg.RelayURL,
+		clients:   clients,
 	}
 	// A node is told which client build the server serves for its platform;
 	// the node replaces itself when that differs from the running binary.

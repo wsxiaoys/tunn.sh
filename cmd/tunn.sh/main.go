@@ -36,6 +36,8 @@ func main() {
 		relayURL   = flag.String("relay-url", server.DefaultRelayURL, "how the web app reaches --web-addr (put in pairing links when not the default)")
 		webOrigins = flag.String("web-origin", "", "comma-separated page origins allowed on the relay (default: --app-url's origin)")
 		webIP      = flag.String("web-ip-header", "", `trusted proxy header with the client IP, e.g. "Fly-Client-IP"`)
+
+		edgeAddr = flag.String("edge-addr", "", `this edge's private inter-edge HOST:PORT, bound and advertised verbatim; never a wildcard, needs TUNN_REDIS_URL ("" = no listener)`)
 	)
 	flag.Usage = func() {
 		fmt.Fprintln(os.Stderr, "usage: tunn.sh (--rooms DIR | TUNN_REDIS_URL) (--key FILE | TUNN_HOST_KEY) [--addr :2222] [--public HOST[:PORT]] [--client PATH] [--clients DIR] [--web-addr :8080 …]")
@@ -115,6 +117,7 @@ func main() {
 		RelayURL:    *relayURL,
 		WebOrigins:  splitList(*webOrigins),
 		WebIPHeader: *webIP,
+		EdgeAddr:    *edgeAddr,
 	})
 	if err != nil {
 		log.Fatalf("startup: %v", err)
@@ -140,6 +143,11 @@ func main() {
 	}
 	log.Printf("  store, mesh, pairing: %s", srv.Live)
 	log.Printf("  admin: %s", srv.Public.SSH())
+	if srv.InterEdge != nil {
+		log.Printf("  inter-edge: %s", *edgeAddr)
+	} else {
+		log.Printf("  inter-edge: off")
+	}
 	if srv.Web != nil {
 		log.Printf("  relay: %s (page %s, relay %s)", *webAddr, *appURL, *relayURL)
 		go func() {
@@ -156,6 +164,10 @@ func main() {
 		log.Printf("shutting down")
 		if srv.Web != nil {
 			_ = srv.Web.Close()
+		}
+		if srv.InterEdge != nil {
+			_ = srv.InterEdge.Close()
+			srv.Peers.Close()
 		}
 		_ = srv.SSH.Close()
 	}()

@@ -30,13 +30,23 @@ func TestRedisTwoServers(t *testing.T) {
 
 	ports := []int{freePort(t), freePort(t)}
 	logs := []*syncBuf{{}, {}}
+	// A listens for other edges (--edge-addr); B has no inter-edge address.
+	edgeAddrs := []string{fmt.Sprintf("127.0.0.1:%d", freePort(t)), ""}
 	for i, port := range ports {
-		startServer(t, logs[i], port, []string{"TUNN_REDIS_URL=" + redisURL},
-			"--addr", fmt.Sprintf("127.0.0.1:%d", port),
+		args := []string{"--addr", fmt.Sprintf("127.0.0.1:%d", port),
 			"--key", filepath.Join(dir, fmt.Sprintf("host-%d", i)),
-			"--public", "tunn.sh")
+			"--public", "tunn.sh"}
+		wantEdge := "inter-edge: off"
+		if edgeAddrs[i] != "" {
+			args = append(args, "--edge-addr", edgeAddrs[i])
+			wantEdge = "inter-edge: " + edgeAddrs[i]
+		}
+		startServer(t, logs[i], port, []string{"TUNN_REDIS_URL=" + redisURL}, args...)
 		if !strings.Contains(logs[i].String(), "rooms: redis (TUNN_REDIS_URL)") {
 			t.Fatalf("server %d did not report the redis store:\n%s", i, logs[i])
+		}
+		if !strings.Contains(logs[i].String(), wantEdge+"\n") {
+			t.Fatalf("server %d did not log %q:\n%s", i, wantEdge, logs[i])
 		}
 		if strings.Contains(logs[i].String(), mr.Addr()) {
 			t.Fatalf("server %d logged the redis url:\n%s", i, logs[i])

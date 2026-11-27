@@ -3,6 +3,7 @@ package mesh
 import (
 	"encoding/json"
 	"strconv"
+	"strings"
 	"testing"
 	"time"
 
@@ -46,9 +47,15 @@ func newRedisFleet(t *testing.T) *redisFleet {
 // subscriber, so a test reading Generation must not start before that.
 func (f *redisFleet) edge(t *testing.T, id string) *Mesh {
 	t.Helper()
+	return f.edgeAt(t, id, id+".internal:7443")
+}
+
+// edgeAt is edge with inter-edge address addr ("" = none).
+func (f *redisFleet) edgeAt(t *testing.T, id, addr string) *Mesh {
+	t.Helper()
 	c := redis.NewClient(&redis.Options{Addr: f.mr.Addr()})
 	t.Cleanup(func() { c.Close() })
-	m := NewRedis(t.Context(), store.NewCache(store.NewRedis(c, id)), c, id, id+".internal:7443")
+	m := NewRedis(t.Context(), store.NewCache(store.NewRedis(c, id)), c, id, addr)
 	f.edges++
 	waitFor(t, "subscribed", func() bool {
 		return f.mr.PubSubNumSub(redisEvents)[redisEvents] == f.edges && m.Generation() > 0
@@ -175,6 +182,30 @@ func TestRedisLeaseRefreshAndExpiry(t *testing.T) {
 	f.mr.FastForward(leaseTTL + time.Second)
 	if f.mr.Exists(redisNodeKey(key)) || f.mr.Exists(redisEdgeNodesKey("a")) || f.mr.Exists(redisEdgeKey("a")) {
 		t.Fatal("leases outlived their TTL")
+	}
+}
+
+// An edge without an inter-edge address (no --edge-addr) advertises none:
+// its node's lease names the edge but no address, and tunn:edge:<id> is not
+// written, on registration or on refresh.
+func TestRedisEdgeWithoutAddressAdvertisesNone(t *testing.T) {
+	f := newRedisFleet(t)
+	a := f.edgeAt(t, "a", "")
+	key := newKey(t)
+	if _, err := a.AddMember(f.room, key, "gpu", store.Access{Node: true}); err != nil {
+		t.Fatal(err)
+	}
+	connectLeased(t, a, key)
+	a.nodes.(*redisDirectory).refresh()
+	raw, err := f.mr.Get(redisNodeKey(key))
+	if err != nil {
+		t.Fatal(err)
+	}
+	if strings.Contains(raw, "edge_addr") {
+		t.Fatalf("lease %s advertises an address", raw)
+	}
+	if f.mr.Exists(redisEdgeKey("a")) {
+		t.Fatal("tunn:edge:a written for an edge without an address")
 	}
 }
 
