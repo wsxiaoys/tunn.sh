@@ -125,24 +125,30 @@ Each phase leaves the relay working and deployable, with `local` the default.
 
 ---
 
-## 4. Open questions (lock in before/at each phase)
+## 4. Open questions
 
-1. **One switch or three?** Store (M9), directory/bus, and pairing all keyed on
-   `TUNN_REDIS_URL`, or independent providers? A partial cluster (store on
-   redis, mesh local) is a foot-gun worth guarding.
-2. **Directory granularity.** One `node:<key>` per node, or an
-   `edge:<id>:nodes` hash refreshed as a batch (`M-edge-network.md` §3 — fewer
-   commands)? Affects heartbeat cost.
-3. **Presence / byte counters across edges.** Real-time global accuracy, or
-   heartbeat-advisory (`M-edge-network.md` §7 Q2)? The TUI should not depend on
-   cross-edge counters.
-4. **Epoch format.** Timestamp vs. monotonic per-key; how an edge compares a
-   kick's `older_than`.
-5. **Bus delivery.** The exact event set, and the revision-resync contract on
+**Resolved in review (2026-11-27):**
+
+- **One Redis, one switch.** Store (M9), directory/bus, and pairing all use the
+  **same** Redis via a single `TUNN_REDIS_URL`; a partial config is refused by
+  the startup guard. (→ M10-D7)
+- **Presence is edge-local and pub/sub-driven.** An edge tracks the nodes it
+  holds in RAM, exactly like its room cache; presence is never *queried* across
+  edges — each edge publishes its presence changes and a viewer composes the
+  union from events. Byte counters stay local/advisory. (→ M10-D8)
+- **Directory granularity.** `node:<key>` lease keys give the O(1) lookup; an
+  `edge:<id>:nodes` set mirrors them for batch refresh and crash cleanup.
+  (→ M10-D9)
+- **Epoch.** Registration timestamp (`UnixNano`) with a random tiebreak; a kick
+  only removes a **strictly older** lease. (→ M10-D10)
+
+**Still open:**
+
+1. **Bus delivery.** The exact event set, and the revision-resync contract on
    subscribe/reconnect (fire-and-forget `PUB/SUB` drops on disconnect).
-6. **Pairing wakeup.** How the approving edge reaches the claiming edge
+2. **Pairing wakeup.** How the approving edge reaches the claiming edge
    (per-room channel? a direct key?) without a stale read.
-7. **`local` as a name.** An explicit provider, or simply "no Redis"?
+3. **`local` as a name.** An explicit provider, or simply "no Redis"?
 
 ---
 
@@ -168,3 +174,7 @@ Each phase leaves the relay working and deployable, with `local` the default.
 | M10-D4 | Events are **best-effort with revision resync**, not exactly-once. | `PUB/SUB` is fire-and-forget; correctness comes from re-pulling on reconnect. |
 | M10-D5 | **Single machine / no Redis stays the default** and must remain Redis-free. | Same guarantee M9 gives the store; self-host and dev keep zero deps. |
 | M10-D6 | M10 is the **control plane only**; data-plane splicing is Phase 3. | Keeps each phase deployable and testable; M10 is not HA by itself. |
+| M10-D7 | **One Redis, one `TUNN_REDIS_URL`** governs the store, the directory/bus, and pairing; a partial config is refused. | One operational dependency; a half-clustered relay is a foot-gun. |
+| M10-D8 | Presence is **edge-local RAM, kept via pub/sub** — never queried across edges; the view is composed from events. Counters stay advisory. | Presence is soft state like the room cache; a cross-edge query would be a new consistency problem for no gain. |
+| M10-D9 | `node:<key>` lease keys **+** an `edge:<id>:nodes` set for batch refresh/cleanup. | O(1) lookup on the hot path; bounded heartbeat commands per edge. |
+| M10-D10 | Epoch = registration `UnixNano` + random tiebreak; kick removes only a strictly-older lease. | A reconnect is strictly later in wall-clock; ties are broken without a global counter. |
