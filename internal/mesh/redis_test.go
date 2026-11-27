@@ -12,8 +12,9 @@ import (
 	"tunn.sh/internal/store"
 )
 
-// redisFleet is several edges sharing one Redis: one store (M9's redis
-// store) and one live mesh (the redis directory and bus).
+// redisFleet is several edges sharing one Redis: the rooms (M9's redis
+// store) and one live mesh (the redis directory and bus). Each edge has its
+// own store, publishing room.changed under the edge's id, as in a server.
 type redisFleet struct {
 	mr    *miniredis.Miniredis
 	st    store.Store
@@ -44,7 +45,7 @@ func (f *redisFleet) edge(t *testing.T, id string) *Mesh {
 	t.Helper()
 	c := redis.NewClient(&redis.Options{Addr: f.mr.Addr()})
 	t.Cleanup(func() { c.Close() })
-	m := NewRedis(t.Context(), f.st, c, id, id+".internal:7443")
+	m := NewRedis(t.Context(), store.NewRedis(c, id), c, id, id+".internal:7443")
 	f.edges++
 	waitFor(t, "subscribed", func() bool { return f.mr.PubSubNumSub(redisEvents)[redisEvents] == f.edges })
 	return m
@@ -302,5 +303,58 @@ func TestRedisRefreshDropsOverwrittenLease(t *testing.T) {
 	waitFor(t, "b drops the stale node", func() bool { return b.node(f.room, key) == nil })
 	if l, _ := leaseOf(t, b, key); l.EdgeID != "c" {
 		t.Fatalf("stale disconnect deleted the newer lease: %+v", l)
+	}
+}
+
+// A change made through an edge's mesh is announced once, by the store in
+// its commit (M11-D11): the mesh no longer publishes its own room.changed,
+// and the event carries the room's revision, and closed when it closed it.
+func TestRedisRoomChangedPublishedOnceByStore(t *testing.T) {
+	f := newRedisFleet(t)
+	a := f.edge(t, "a")
+	c := redis.NewClient(&redis.Options{Addr: f.mr.Addr()})
+	t.Cleanup(func() { c.Close() })
+	ps := c.Subscribe(t.Context(), redisEvents)
+	t.Cleanup(func() { ps.Close() })
+	if _, err := ps.Receive(t.Context()); err != nil {
+		t.Fatal(err)
+	}
+	events := ps.Channel()
+	next := func() meshEvent {
+		t.Helper()
+		select {
+		case msg := <-events:
+			var ev meshEvent
+			if err := json.Unmarshal([]byte(msg.Payload), &ev); err != nil {
+				t.Fatal(err)
+			}
+			return ev
+		case <-time.After(2 * time.Second):
+			t.Fatal("no event")
+		}
+		return meshEvent{}
+	}
+	room, _ := f.st.Room(f.room)
+
+	gen := a.Generation()
+	if _, err := a.AddMember(f.room, newKey(t), "gpu", store.Access{Node: true}); err != nil {
+		t.Fatal(err)
+	}
+	if got := a.Generation(); got != gen+1 {
+		t.Fatalf("a's local watchers woken %d times, want 1", got-gen)
+	}
+	if ev := next(); ev != (meshEvent{Type: eventRoomChanged, Edge: "a", Room: f.room, Rev: room.Rev + 1}) {
+		t.Fatalf("event = %+v", ev)
+	}
+	if err := a.CloseRoom(f.room); err != nil {
+		t.Fatal(err)
+	}
+	if ev := next(); ev != (meshEvent{Type: eventRoomChanged, Edge: "a", Room: f.room, Rev: room.Rev + 2, Closed: true}) {
+		t.Fatalf("close event = %+v", ev)
+	}
+	select {
+	case msg := <-events:
+		t.Fatalf("extra event: %s", msg.Payload)
+	case <-time.After(50 * time.Millisecond):
 	}
 }

@@ -237,16 +237,16 @@ Each phase is one PR that leaves prod working and deployable on the single
 machine until M11.5.
 
 ### M11.1 — Room revision + transactional `room.changed` (store)
-- [ ] `Rev uint64` on `store.Room` (`json:"rev"`); every mutation in `Local`
+- [x] `Rev uint64` on `store.Room` (`json:"rev"`); every mutation in `Local`
       and `Redis` increments it.
-- [ ] Redis: each commit also `HSET tunn:rooms <id> <rev>` and
+- [x] Redis: each commit also `HSET tunn:rooms <id> <rev>` and
       `PUBLISH tunn:events {type: room.changed, edge, room, rev}` in the same
       `MULTI/EXEC`; `CloseRoom` `HDEL`s and publishes `closed: true`
       (M11-D10/D11). The mesh's `redisBus.roomChanged` stops publishing
       (local watchers are still woken).
-- [ ] `meshEvent` carries `Rev`/`Closed`; the M10.2 resync now has revisions
+- [x] `meshEvent` carries `Rev`/`Closed`; the M10.2 resync now has revisions
       to compare (still reconciling every held room; the cache arrives next).
-- [ ] Tests: rev increments per mutation in both implementations; a
+- [x] Tests: rev increments per mutation in both implementations; a
       `WATCH`-conflict retry does not double-bump; the event and the write
       are in one `EXEC` (miniredis); a room JSON without `rev` reads as 0.
 
