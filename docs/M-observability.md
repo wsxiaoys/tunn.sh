@@ -134,6 +134,27 @@ tunn:edge:<id>:stats   JSON, EX 30, written in refresh()'s TxPipelined
   discarded; there is no aggregator process.
 - The read is a handful of commands per view refresh, not per stream.
 
+**Redis is the single input for the panel — and this is its boundary.** The
+panel is "now, aggregate, metadata", which is exactly what the control plane
+already holds, so P0/P1 need no second source. Two things it deliberately does
+*not* answer:
+- **History / trends / SLOs** — a snapshot store has no past. That is P2's
+  separate metrics pipeline, not Redis's job.
+- **Per-connection drill-down** — the aggregate and the room-tagged lease name
+  rooms and nodes, not individual streams. "Who is connected to what, right
+  now" would be a *live control query* (LiveKit's `RoomService` shape), not a
+  bigger Redis record; if the operator wants that, it is new scope in P1.
+
+**Blind spot: Redis is a shared failure domain.** The panel reads the same
+store the edges use, so an edge that cannot reach Redis (partition) expires and
+looks exactly like a crashed edge — the panel cannot tell "edge down" from
+"edge can't reach Redis", and it goes dark precisely when the control plane is
+unhealthy. This is accepted for P0/P1 (the panel is soft state), but two cheap
+properties keep it honest: an operator on an edge still sees at least that
+edge's own record from RAM (the `local` provider, no Redis), and P2's per-node
+metrics surface is an independent, non-Redis path to confirm a live-but-
+partitioned edge. The panel must never be the tool you diagnose Redis with.
+
 ### Hot-path discipline
 
 | Path | Allowed | Not allowed |
