@@ -128,6 +128,11 @@ directly.
 - [x] Idempotent and re-runnable (identical rooms are skipped; a room or key
       Redis already holds differently is an error, never overwritten); a
       one-shot command, never run on boot.
+- [x] Run once, deliberately, during the production cutover: 3 rooms written
+      then verified, and a re-run confirmed idempotency (all skipped).
+- [x] **Removed afterwards** (M9.5): the flag, `store.MigrateToRedis` and its
+      tests are deleted. Shipped M9 has only the `local`/`redis` switch
+      (`--rooms DIR` or `TUNN_REDIS_URL`) and no migration command.
 
 **Exit:** a server started with only `TUNN_REDIS_URL` resolves every room and
 the `byKey` index.
