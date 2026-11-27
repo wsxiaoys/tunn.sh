@@ -233,6 +233,9 @@ Each phase leaves `tunn.sh` working and deployable.
 - Verify all existing tests pass against the default local implementations.
 
 ### Phase 1: Externalize Durable State (`internal/store`)
+
+*(planned in [`PLAN-M9.md`](PLAN-M9.md).)*
+
 - Implement the distributed `Store` backend (per chosen option in §3) with
   atomic `byKey` uniqueness, `CreateRoom`, `NameFromHost`, and member
   mutations.
