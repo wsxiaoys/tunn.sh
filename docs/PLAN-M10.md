@@ -1,0 +1,170 @@
+# PLAN — tunn.sh (M10: distribute the mesh)
+
+> **Status: draft / planning.** M10 is **Phase 2** of
+> [`M-edge-network.md`](M-edge-network.md): the live mesh — the node directory,
+> the change/kick event bus, and pairing — becomes a swappable provider the
+> same way M9 made the room store one. It is the **control plane** only: a
+> caller still cannot *reach* a node on another edge until Phase 3 (inter-edge
+> splicing). M10 alone is not HA.
+
+**M10 in one line:** the live mesh gains a **`local`** provider (today's
+in-process behavior — the default, one machine, no Redis) and a **`redis`**
+provider (shared node directory + pub/sub events + distributed pairing), so a
+single machine keeps running unchanged while several edges share one registry.
+
+```
+                M9 (store, durable)            M10 (mesh, live) — this plan
+   store.Store  ── disk │ redis        Mesh   ── local │ redis
+   rooms, keys                            node directory  (node:<key> → edge)
+   revisions, byKey                        event bus       (bump/kick → pub/sub)
+                                           pairing         (pair map → KV+CAS)
+   ─────────────────────────────          ─────────────────────────────────
+   one persistent source of truth          ephemeral, TTL'd, soft state
+```
+
+---
+
+## 1. Why
+
+M9 moved the **durable** state (rooms, keys) behind a provider, but everything
+**live** is still per-process:
+
+- `mesh.nodes` — the registry of online node tunnels — is an in-memory map.
+- `mesh.bump()` / `Watch()` — the fanout that wakes TUIs and pushes
+  `AuthorizedKeys` — is a process-local generation counter, closed and replaced
+  on every change.
+- `internal/pair` — pairing links and invite codes — is an in-process map.
+
+One machine makes all three correct by accident. The moment there is more than
+one edge, an admin on Edge A cannot see a node on Edge B, a revocation on Edge A
+never reaches B's nodes or browsers, and a pairing link minted on A cannot be
+claimed on B. M10 shares **only the routing metadata and the events**; the live
+yamux sessions themselves are inherently per-edge and stay where they are.
+
+The single-machine case must not change: the default provider is **`local`**
+(in-process, no Redis), so a self-hosted or dev relay keeps zero external
+dependencies — the same guarantee M9 gave the store with `disk`.
+
+---
+
+## 2. The seam
+
+Two new provider seams, mirroring `internal/store`:
+
+| Seam | Package | `local` (default) | `redis` (cluster) |
+| --- | --- | --- | --- |
+| **Node directory** | `internal/mesh` | nodes are all local; a miss is `ErrOffline` | `node:<key>` → `{edge_id, edge_addr, epoch}` lease |
+| **Event bus** | `internal/mesh` | in-process `bump()` / `Watch()` | `PUB/SUB` (`room.<id>.changed`, `node.<key>.kick`, `device.<key>.kick`) |
+| **Pairing** | `internal/pair` | in-process map | KV + native TTL + atomic CAS + `PUB/SUB` |
+
+**What is shared vs. per-edge.** Only *routing metadata* and *events* cross
+edges. A node's actual SSH + yamux tunnel, its byte counters, and live device
+sockets stay local to the edge that holds it — nothing to distribute.
+
+**What the store already provides.** Policy is not here: `Allowed` / `CallerKeys`
+read the room store (M9), not the mesh. The directory only answers "which edge
+holds node X", and the bus only says "room X changed" / "kick node Y".
+
+**Less consistency than the store, on purpose.** The store needs atomic `byKey`
+and durable writes; the mesh is **ephemeral, TTL'd soft state** — a lease is a
+hint with an expiry, and a lost event is repaired by a revision resync
+(`M-edge-network.md` §3). This is why the mesh providers are simpler than the
+store's, and why they can lean on a fire-and-forget bus.
+
+---
+
+## 3. Phases
+
+Each phase leaves the relay working and deployable, with `local` the default.
+
+### M10.1 — Mesh seam + `local` provider (refactor, no behavior change)
+- [ ] Extract a **node directory** interface and an **event bus** interface from
+      today's `mesh.nodes` + `bump()`/`Watch()`.
+- [ ] The `local` implementations reproduce the current single-process behavior
+      exactly (a node not in the local map is `ErrOffline`; `bump` wakes local
+      watchers).
+- [ ] No Redis; all existing tests pass.
+
+**Exit:** one process behaves identically; the mesh is behind interfaces.
+
+> Same caveat as M9.1: with one implementation this verifies the refactor, not
+> the shape. M10.2 reshapes it against the real second caller.
+
+### M10.2 — `redis` node directory + lease lifecycle + event bus
+- [ ] Node lease registration: `node:<key>` → `{edge_id, edge_addr, epoch,
+      kinds}` with `EX ~30`, refreshed every ~10s, deleted on clean disconnect.
+- [ ] Overwrite-on-reconnect: a node reconnecting to Edge C overwrites the lease
+      and publishes `node.<key>.kick(older_than=epoch)` so the stale edge drops
+      its half-open tunnel.
+- [ ] Replace process-local fanout with `PUB/SUB` events, with a **revision
+      resync** on subscribe/reconnect (clear local cache, re-push
+      `AuthorizedKeys`).
+- [ ] **2-instance integration test:** two `server.Server` on one Redis — a node
+      registered on A is visible in B's directory; a revoke on A reaches B.
+
+**Exit:** `local` stays the default; `redis` passes the 2-instance test.
+
+### M10.3 — Pairing provider (`local` | `redis`)
+- [ ] Port `internal/pair` to the seam; `local` = the current map.
+- [ ] `redis`: `pair:<secret>` with 5-minute TTL, **atomic CAS** on claim, and a
+      **revision-aware** approval wakeup (admin approves on A → the claiming
+      browser on B is woken and must not read a stale room).
+- [ ] 2-instance test: mint on A, claim on B, approve on A, browser resolves.
+
+**Exit:** pairing works across instances; `local` unchanged.
+
+### M10.4 — Provider wiring + rollout
+- [ ] Select providers from the same switch as the store (`TUNN_REDIS_URL`),
+      and a startup guard when the settings are inconsistent (e.g. store on
+      redis but mesh on `local`).
+- [ ] Deploy the single machine with Redis-backed mesh; verify behavior is
+      identical to `local` (room survives, nodes online, TUI live updates,
+      pairing). Do **not** scale to two machines yet — that needs Phase 3.
+
+**Exit:** production runs the mesh on `redis` with no user-visible change.
+
+---
+
+## 4. Open questions (lock in before/at each phase)
+
+1. **One switch or three?** Store (M9), directory/bus, and pairing all keyed on
+   `TUNN_REDIS_URL`, or independent providers? A partial cluster (store on
+   redis, mesh local) is a foot-gun worth guarding.
+2. **Directory granularity.** One `node:<key>` per node, or an
+   `edge:<id>:nodes` hash refreshed as a batch (`M-edge-network.md` §3 — fewer
+   commands)? Affects heartbeat cost.
+3. **Presence / byte counters across edges.** Real-time global accuracy, or
+   heartbeat-advisory (`M-edge-network.md` §7 Q2)? The TUI should not depend on
+   cross-edge counters.
+4. **Epoch format.** Timestamp vs. monotonic per-key; how an edge compares a
+   kick's `older_than`.
+5. **Bus delivery.** The exact event set, and the revision-resync contract on
+   subscribe/reconnect (fire-and-forget `PUB/SUB` drops on disconnect).
+6. **Pairing wakeup.** How the approving edge reaches the claiming edge
+   (per-room channel? a direct key?) without a stale read.
+7. **`local` as a name.** An explicit provider, or simply "no Redis"?
+
+---
+
+## 5. Scope
+
+| In M10 | Not in M10 (Phase 3/4) |
+| --- | --- |
+| node directory seam + `local` provider | inter-edge stream splicing (`:7443`) |
+| `redis` leases + epoch + kick | cross-edge caller → node data path |
+| pub/sub event bus + revision resync | multi-region rollout |
+| distributed pairing (`local` \| `redis`) | HA / rolling deploys (need splicing) |
+| 2-instance integration tests | per-region presence/byte aggregation |
+
+---
+
+## 6. Decisions (provisional — confirm during M10)
+
+| # | Decision | Rationale |
+| --- | --- | --- |
+| M10-D1 | The live mesh is a **provider seam** (`local` default, `redis` cluster), mirroring M9's store. | One binary, one core; the deployment differs only by provider. |
+| M10-D2 | Only **routing metadata and events** are shared; live tunnels stay per-edge. | A yamux session cannot be migrated; there is nothing to distribute. |
+| M10-D3 | Leases are **soft state** (TTL + epoch overwrite), never durable truth. | Losing an edge loses its leases; the node re-registers on reconnect. |
+| M10-D4 | Events are **best-effort with revision resync**, not exactly-once. | `PUB/SUB` is fire-and-forget; correctness comes from re-pulling on reconnect. |
+| M10-D5 | **Single machine / no Redis stays the default** and must remain Redis-free. | Same guarantee M9 gives the store; self-host and dev keep zero deps. |
+| M10-D6 | M10 is the **control plane only**; data-plane splicing is Phase 3. | Keeps each phase deployable and testable; M10 is not HA by itself. |

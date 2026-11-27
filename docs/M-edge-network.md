@@ -243,6 +243,9 @@ Each phase leaves `tunn.sh` working and deployable.
 - Remove the `/data` volume dependency from the deployment config once migrated.
 
 ### Phase 2: Cluster Directory, Event Bus & Distributed Pairing
+
+*(planned in [`PLAN-M10.md`](PLAN-M10.md).)*
+
 - Implement node lease registration (`edge_id`, `edge_addr`, `epoch`, metadata,
   TTL ~30s refreshed every ~10s, deleted on clean disconnect).
 - Replace process-local `mesh.bump()` / `Sync` fanout with pub/sub events
