@@ -95,20 +95,23 @@ entry; M9's keys are listed so the whole surface lives in one place.
 | `tunn:pair:<secret>` | string (pair JSON) | a pending pairing / invite join, single-use | `EX 300` | M10 |
 | `tunn:events` | pub/sub channel | one fan-out channel for the whole fleet | — | M10 |
 
-All messages go on the single `tunn:events` channel as JSON `{type, ...}`:
+All messages go on the single `tunn:events` channel as JSON `{type, edge, ...}`;
+`edge` is the sender, so an edge ignores its own messages:
 
 | `type` | When | Payload | Reactions (local, per edge) |
 | --- | --- | --- | --- |
-| `room.changed` | any store membership/access/note change | `{room, rev}` | re-push `AuthorizedKeys`; kick a revoked node/device; wake a waiting pairing; refresh the TUI |
-| `node.online` | a node registers or renews on an edge | `{key, edge, epoch}` | update the directory view; TUI presence |
+| `room.changed` | any store membership/access/note change | `{room, rev}` (`rev` from M9.2b) | re-push `AuthorizedKeys`; kick a revoked node/device; wake a waiting pairing; refresh the TUI |
+| `node.online` | a node registers on an edge (not per renew: refresh is batched, M10-D9) | `{key, edge, epoch}` | update the directory view; TUI presence |
 | `node.offline` | a node disconnects or its lease expires | `{key, edge, epoch}` | update the directory view |
+| `node.kick` | a node registers (a reconnect) | `{key, edge, older_than}` | drop this edge's tunnel of `key` if its epoch is strictly older (M10-D10) |
 
 Rules:
 
 - **`room.changed` is the only membership event.** A node add/remove and a
   device pairing are the same shape (M10-D12); nothing is pairing-specific.
-- **Kicks are not events.** An edge derives them from `room.changed` — a removed
-  member's live session is closed locally.
+- **Membership kicks are not events.** An edge derives them from
+  `room.changed` — a removed member's live session is closed locally. Only a
+  reconnect's `node.kick` (a lease takeover, not membership) is sent.
 - **`node.online` / `node.offline` are presence, not membership** — edge-local
   and advisory (M10-D8).
 - **Resync is a query, not replay.** On (re)connect an edge `HGETALL`s
@@ -142,15 +145,17 @@ behind `local` implementations of internal interfaces.
 > the shape. M10.2 reshapes it against the real second caller.
 
 ### M10.2 — `redis` node directory + lease lifecycle + event bus
-- [ ] Node lease registration: `node:<key>` → `{edge_id, edge_addr, epoch,
+- [x] Node lease registration: `node:<key>` → `{edge_id, edge_addr, epoch,
       kinds}` with `EX ~30`, refreshed every ~10s, deleted on clean disconnect.
-- [ ] Overwrite-on-reconnect: a node reconnecting to Edge C overwrites the lease
-      and publishes `node.<key>.kick(older_than=epoch)` so the stale edge drops
+- [x] Overwrite-on-reconnect: a node reconnecting to Edge C overwrites the lease
+      and publishes `node.kick {key, older_than=epoch}` so the stale edge drops
       its half-open tunnel.
-- [ ] Replace process-local fanout with `PUB/SUB` events, with a **revision
+- [x] Replace process-local fanout with `PUB/SUB` events, with a **revision
       resync** on subscribe/reconnect (clear local cache, re-push
-      `AuthorizedKeys`).
-- [ ] **2-instance integration test:** two `server.Server` on one Redis — a node
+      `AuthorizedKeys`). Until M9.2b adds `tunn:rooms` there is no revision
+      to compare: a (re)subscribe re-asserts this edge's leases (dropping any
+      a newer registration took) and re-pushes `AuthorizedKeys` to its nodes.
+- [x] **2-instance integration test:** two meshes on one Redis — a node
       registered on A is visible in B's directory; a revoke on A reaches B.
 
 **Exit:** the in-process path stays the default; the Redis path passes the
