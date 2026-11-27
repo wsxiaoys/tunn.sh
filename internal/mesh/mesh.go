@@ -138,6 +138,13 @@ type Mesh struct {
 	// §2.2); nil without an inter-edge address, and then such a node is
 	// offline here.
 	peers *interedge.Pool
+	// splicedOut counts the live caller streams this edge relays to nodes
+	// other edges hold: Stream.Relay of a spliced Stream. They count on the
+	// holding edge's Node, not on any node here.
+	splicedOut atomic.Int64
+	// held counts the node tunnels registered here and not yet unregistered:
+	// a node leaves it only once its lease is removed.
+	held atomic.Int64
 
 	// roomChanged is the hook OnRoomChanged registers; nil until then.
 	roomChanged atomic.Pointer[func(roomID string)]
@@ -383,6 +390,7 @@ func printable(s string, n int) string {
 }
 
 func (m *Mesh) register(n *Node) {
+	m.held.Add(1)
 	if old := m.nodes.put(n); old != nil {
 		old.kick("replaced by a newer connection with the same key")
 	}
@@ -391,10 +399,37 @@ func (m *Mesh) register(n *Node) {
 
 func (m *Mesh) unregister(n *Node) {
 	m.nodes.remove(n)
+	m.held.Add(-1)
 	m.bump()
 }
 
 func (m *Mesh) node(roomID, key string) *Node { return m.nodes.get(roomID, key) }
+
+// LiveStreams is the live relayed work of this edge, by where the node is.
+type LiveStreams struct {
+	Local      int64 // streams on the nodes this edge holds: callers here, and splices other edges opened here
+	SplicedOut int64 // caller streams this edge relays to nodes other edges hold
+}
+
+// Total is every live stream of the edge.
+func (l LiveStreams) Total() int64 { return l.Local + l.SplicedOut }
+
+// LiveStreams counts this edge's live streams: what a graceful drain waits
+// for. A caller session (SSH or web) is one stream, counted on the edge
+// that holds its node and, when spliced, also as spliced out on the edge
+// the caller reached; so every edge with a live session in it counts it.
+func (m *Mesh) LiveStreams() LiveStreams {
+	var l LiveStreams
+	for _, n := range m.nodes.all() {
+		l.Local += n.streams.Load()
+	}
+	l.SplicedOut = m.splicedOut.Load()
+	return l
+}
+
+// HeldNodes counts the node tunnels this edge holds. A closed tunnel is
+// still counted until its unregistration, lease removal included, is done.
+func (m *Mesh) HeldNodes() int { return int(m.held.Load()) }
 
 // Online lists the online nodes of a room under their current names, sorted
 // by name: the nodes this edge holds and, on Redis, those its presence view

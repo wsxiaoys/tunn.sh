@@ -268,6 +268,10 @@ Each phase leaves `tunn.sh` working and deployable.
 - Deploy to initial hub regions (e.g., `nrt`, `iad`, `fra`) with zero volumes.
 - Graceful drain on `SIGTERM`: stop accepting new connections, close node
   tunnels cleanly so nodes auto-reconnect to a healthy edge within ~1s.
+  **Landed:** listeners close, live streams (on held nodes, and caller streams
+  spliced out to other edges) keep running up to 8 s, exit as soon as none is
+  left (an idle edge in ~55 ms); a node is back through another edge ~1.1 s
+  after. See [`BACKLOG.md`](BACKLOG.md#graceful-drain-on-sigterm-phase-4--landed).
 - Surface `region` / `edge_id` in `NodeInfo` (`info` / TUI / `app.tunn.sh`).
 - Decide whether `internal/web`'s pairing rate limiter stays per-edge or moves
   to shared KV.

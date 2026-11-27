@@ -58,8 +58,9 @@ func errUnsupported(kind string) error {
 // inside: the bytes are an inner SSH connection or a Noise session,
 // end-to-end encrypted either way.
 type Stream struct {
-	st   *yamux.Stream
-	node *Node // held here, and counts the bytes; nil when spliced (the holding edge counts)
+	st         *yamux.Stream
+	node       *Node         // held here, and counts the bytes; nil when spliced (the holding edge counts)
+	splicedOut *atomic.Int64 // the mesh's count of live spliced-out streams, when node is nil
 }
 
 // Open opens a stream of kind (proto.StreamSSH / StreamWeb) to t and
@@ -88,7 +89,7 @@ func (m *Mesh) Open(t *Target, kind string) (*Stream, error) {
 		}
 		switch result {
 		case interedge.ResultOK:
-			return &Stream{st: st}, nil
+			return &Stream{st: st, splicedOut: &m.splicedOut}, nil
 		case interedge.ResultDenied:
 			return nil, ErrDenied
 		case interedge.ResultUnsupported:
@@ -244,6 +245,8 @@ func (m *Mesh) spliceCheck(o interedge.Open) (n *Node, name, result string) {
 // has no half-close (a WebSocket), so either side ending ends both.
 func (s *Stream) Relay(caller io.ReadWriteCloser, closeWrite func() error) {
 	if s.node == nil {
+		s.splicedOut.Add(1)
+		defer s.splicedOut.Add(-1)
 		relay(caller, closeWrite, s.st, nil, nil)
 		return
 	}

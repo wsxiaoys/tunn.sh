@@ -17,8 +17,6 @@ import (
 	"strings"
 	"syscall"
 
-	"charm.land/ssh"
-
 	"tunn.sh/internal/server"
 )
 
@@ -159,21 +157,15 @@ func main() {
 
 	ctx, stop := signal.NotifyContext(context.Background(), os.Interrupt, syscall.SIGTERM)
 	defer stop()
-	go func() {
-		<-ctx.Done()
-		log.Printf("shutting down")
-		if srv.Web != nil {
-			_ = srv.Web.Close()
-		}
-		if srv.InterEdge != nil {
-			_ = srv.InterEdge.Close()
-			srv.Peers.Close()
-		}
-		_ = srv.SSH.Close()
-	}()
-	if err := srv.SSH.ListenAndServe(); err != nil && !errors.Is(err, ssh.ErrServerClosed) {
+	served := make(chan error, 1)
+	go func() { served <- srv.SSH.ListenAndServe() }()
+	select {
+	case err := <-served:
 		log.Fatalf("serve: %v", err)
+	case <-ctx.Done():
 	}
+	stop() // a second signal is not caught: it ends the process at once
+	srv.Drain()
 }
 
 func splitList(s string) []string {

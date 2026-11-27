@@ -361,16 +361,53 @@ distributed <https://docs.livekit.io/transport/self-hosting/distributed/>.
 
 ---
 
-## Graceful drain on `SIGTERM` (Phase 4)
+## Graceful drain on `SIGTERM` (Phase 4) — landed
 
-LiveKit treats draining as required for any rollout, not a nicety, and defines
-it precisely: on `SIGTERM` with sessions connected, enter draining mode — keep
-serving active rooms, **keep accepting new participants into existing rooms**,
-reject new rooms, and exit once empty. Ours is only a Phase 4 line
-(`docs/M-edge-network.md`): "stop accepting new connections, close node tunnels
-cleanly". The missing case is the middle one — a draining edge should keep
-serving its held nodes and keep accepting new callers into rooms it already
-hosts, and refuse only targets it would have to host fresh. Trigger: Phase 4.
+**Landed** as the `docs/M-edge-network.md` Phase 4 drain. On `SIGTERM` (or
+`SIGINT`) the edge logs `draining: N live stream(s) (L local, S spliced out),
+M node(s); up to 8s`, closes its **listeners only** — SSH (`Shutdown` with an
+already-canceled context: the listener closes, connections stay), the relay
+(same, and its WebSockets are hijacked so `http.Server` never touches them),
+and the inter-edge listener (`interedge.Listener.Close` now stops accepting
+and leaves established peer sessions up) — and waits for its live streams to
+end, polling every 50 ms, bounded by `drainTimeout = 8s`. Empty is
+`Mesh.LiveStreams().Total() == 0`, the sum of two counts:
+
+- **held-node streams**: `Node.streams` on every node this edge holds — SSH
+  and web callers here, and splices other edges opened here;
+- **caller streams this edge relays out** to nodes other edges hold
+  (`Stream.Relay` of a spliced stream, counted in `Mesh.splicedOut`,
+  decremented by `defer` on every exit path).
+
+The second count is why the measure is not "held-node streams" alone: a
+caller's `ssh -J` session on A to a node on B counts on B's `Node`, not on
+A, so with held-node streams alone A would exit at once and cut it. Node
+tunnels without streams do not hold the drain: a node reconnects elsewhere
+after its 1 s backoff. When empty — at once if nothing was live — or at the
+bound, the edge closes everything left (SSH, relay, peer pool), waits up to
+1 s for its node tunnels to unregister (their normal close removes the
+leases, so callers stop being sent to a dead edge), and exits 0: at most 9 s,
+under Fly's `kill_timeout = 10s`. Authorization is unchanged while draining:
+the `callerSessions` sweep and the revocation re-check keep running. No new
+flag or env var.
+
+Of LiveKit's definition we adopted: stop growing, finish live work, exit as
+soon as empty, bounded. We deliberately did **not** adopt "keep accepting new
+participants into existing rooms": a draining edge's listener closes, so a
+new caller (to any room) is refused and lands on another edge, which is what
+the Phase 4 bullet always said. A draining edge does still serve new splices
+other edges open over an established peer session to a node it still holds.
+
+Measured (`e2e`, two real edges, real OpenSSH, laptop): an idle edge (one
+node tunnel, no stream) exits **53–56 ms** after `SIGTERM`; with a live local
+session ended 1.5 s in, the edge exits **90–107 ms** after the session ends
+(1.65 s after `SIGTERM`); with a spliced-out session alive past the bound it
+exits at **8.01–8.02 s**; a new `ssh` to the draining edge is refused in
+7–15 ms; the node is reachable again through the other edge **1.06–1.10 s**
+after its edge exited. Tests: `e2e` `TestDrainIdleEdgeExitsAtOnce`,
+`TestDrainWaitsForLocalSession`, `TestDrainHoldsSplicedOutSessionToBound`;
+`internal/mesh` `TestLiveStreamsCountsSplicedSessionOnBothEdges`;
+`internal/interedge` `TestListenerCloseKeepsSessions`.
 
 Related: `docs/M-edge-network.md` Phase 4 (graceful drain); `docs/PLAN-M11.md` §8.
 Source: LiveKit self-hosting — <https://docs.livekit.io/transport/self-hosting/>,

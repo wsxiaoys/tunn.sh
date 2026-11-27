@@ -222,7 +222,7 @@ func TestPoolRedialsDroppedPeer(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	l.Close() // the peer goes away
+	dropPeer(l) // the peer goes away
 	waitFor(t, "pooled session closed", s1.IsClosed)
 
 	l2, err := Listen(addr, "b2", nil) // and comes back
@@ -276,4 +276,39 @@ func TestHelloKeepsFollowingBytes(t *testing.T) {
 	if _, err := io.ReadFull(bufConn{Conn: b, r: r}, buf); err != nil || string(buf) != "yamux" {
 		t.Fatalf("read %q, %v", buf, err)
 	}
+}
+
+// dropPeer stops l as a dying edge does: no listener and no peer session.
+// Close alone leaves the established sessions up (a draining edge).
+func dropPeer(l *Listener) {
+	l.Close()
+	l.mu.Lock()
+	defer l.mu.Unlock()
+	for s := range l.sessions {
+		_ = s.Close()
+	}
+}
+
+// Close stops accepting but keeps the established peer sessions, so a
+// draining edge's splices keep relaying: the pooled session still works, a
+// new dial is refused.
+func TestListenerCloseKeepsSessions(t *testing.T) {
+	l := listen(t, "b")
+	p := NewPool("a")
+	defer p.Close()
+	addr := l.Addr().String()
+	s, err := p.Session(addr)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := l.Close(); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := s.Ping(); err != nil || s.IsClosed() {
+		t.Fatalf("established session after Close: ping %v, closed %v; want it up", err, s.IsClosed())
+	}
+	if _, err := NewPool("c").Session(addr); err == nil {
+		t.Fatal("new peer dial after Close succeeded; want it refused")
+	}
+	dropPeer(l)
 }
