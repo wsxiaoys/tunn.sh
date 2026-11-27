@@ -9,7 +9,8 @@ description: >-
 
 # Developing tunn.sh
 
-The loop: **request → (optional milestone) → worktree → pull request.**
+The loop: **request → (optional milestone) → worktree → implement in a
+subagent → pull request.**
 
 ## 1. Accept the request
 
@@ -41,7 +42,16 @@ git worktree add -b <area>/<name> ../tunn.sh.worktrees/<name> master
 
 Base on the latest **local** `master` (it can be ahead of `origin`).
 
-## 4. Pull request (the default)
+## 4. Implement in a subagent
+
+Run the implementation in a **background subagent**, so the main Pi session
+stays interactive: the parent sets the design, answers questions, and reviews,
+while the child writes the code. Launch the child against the worktree (`cwd` =
+the worktree path) and let it run async; the parent does the review and the PR.
+
+Trivial edits — a doc line, a one-file fix — can be made inline.
+
+## 5. Pull request (the default)
 
 PR-first, unless the user explicitly says "commit and deploy" / "merge":
 
