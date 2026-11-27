@@ -83,6 +83,7 @@ type Server struct {
 	relayURL string
 
 	clients *clientSet
+	callers *callerSessions // the live ssh -J sessions this edge granted
 	tea     ssh.Handler
 }
 
@@ -206,7 +207,9 @@ func New(cfg Config) (*Server, error) {
 		AppURL:    cfg.AppURL,
 		relayURL:  cfg.RelayURL,
 		clients:   clients,
+		callers:   newCallerSessions(lv.mesh.Store),
 	}
+	s.Mesh.OnRoomChanged(s.callers.recheck)
 	// A node is told which client build the server serves for its platform;
 	// the node replaces itself when that differs from the running binary.
 	s.Mesh.ClientSum = func(platform string) (string, bool) {
@@ -650,7 +653,7 @@ func (s *Server) handleDirectTCPIP(_ *ssh.Server, _ *gossh.ServerConn, nc gossh.
 	// channel (PLAN-M11 M11-D8): a node held by another edge is reached
 	// through the splice, and every failure is a reject with the same
 	// codes as on one edge.
-	stream, err := s.openTarget(key, d.DestAddr)
+	t, stream, err := s.openTarget(key, d.DestAddr)
 	if err != nil {
 		reason := gossh.ConnectionFailed
 		if errors.Is(err, mesh.ErrDenied) {
@@ -665,16 +668,27 @@ func (s *Server) handleDirectTCPIP(_ *ssh.Server, _ *gossh.ServerConn, nc gossh.
 		return
 	}
 	go gossh.DiscardRequests(reqs)
+	// This edge granted the session, so it ends it when a room change
+	// revokes the grant (M11-D30).
+	pk, _ := ctx.Value(ssh.ContextKeyPublicKey).(ssh.PublicKey)
+	remove := s.callers.add(t.Room(), &callerSession{
+		caller: key, node: t.NodeKey(), fingerprint: fingerprint(pk),
+		// Off the notifying goroutine: a slow caller connection must not
+		// stall the admin's action or the event subscription.
+		close: func() { go func() { _ = ch.Close(); stream.Close() }() },
+	})
+	defer remove()
 	stream.Relay(ch, ch.CloseWrite)
 }
 
 // openTarget resolves host for key and opens an SSH stream to it.
-func (s *Server) openTarget(key, host string) (*mesh.Stream, error) {
+func (s *Server) openTarget(key, host string) (*mesh.Target, *mesh.Stream, error) {
 	t, err := s.Mesh.Resolve(key, host)
 	if err != nil {
-		return nil, err
+		return nil, nil, err
 	}
-	return s.Mesh.Open(t, proto.StreamSSH)
+	st, err := s.Mesh.Open(t, proto.StreamSSH)
+	return t, st, err
 }
 
 func fingerprint(pk ssh.PublicKey) string {

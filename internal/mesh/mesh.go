@@ -139,6 +139,9 @@ type Mesh struct {
 	// offline here.
 	peers *interedge.Pool
 
+	// roomChanged is the hook OnRoomChanged registers; nil until then.
+	roomChanged atomic.Pointer[func(roomID string)]
+
 	mu      sync.Mutex
 	devices map[string]map[*deviceConn]bool // device key → open relay sockets
 	ssh     map[string]int                  // member key → open SSH connections
@@ -155,8 +158,9 @@ func New(st store.Store) *Mesh {
 }
 
 // AttachSSH registers an open SSH connection of key; call the returned func
-// when the connection ends. Presence only: revoking a key does not drop its
-// live connections (their commands re-check access as they run).
+// when the connection ends. Presence only: the server ends a revoked key's
+// `ssh -J` sessions itself (PLAN-M11 M11-D30), and its commands re-check
+// access as they run.
 func (m *Mesh) AttachSSH(key string) (detach func()) {
 	m.mu.Lock()
 	m.ssh[key]++
@@ -193,8 +197,27 @@ func (m *Mesh) Watch() <-chan struct{} { return m.events.watch() }
 // bump records a presence change and wakes watchers.
 func (m *Mesh) bump() { m.events.publish() }
 
-// changed records a change to roomID in the store and wakes watchers.
-func (m *Mesh) changed(roomID string) { m.events.roomChanged(roomID) }
+// changed records a change to roomID in the store, wakes watchers, and
+// runs the OnRoomChanged hook.
+func (m *Mesh) changed(roomID string) {
+	m.events.roomChanged(roomID)
+	m.notifyRoomChanged(roomID)
+}
+
+// OnRoomChanged registers fn to run after every change to a room this edge
+// learns of: its own, once committed, and on Redis another edge's
+// room.changed, once applied to the store cache. roomID is "" after a
+// resync, when changes may have been missed: any room may have changed. fn
+// runs on the notifying goroutine (the admin's action or the event
+// subscription), so it must not block for long. It is how the server
+// re-checks the caller sessions it granted; the mesh knows nothing of them.
+func (m *Mesh) OnRoomChanged(fn func(roomID string)) { m.roomChanged.Store(&fn) }
+
+func (m *Mesh) notifyRoomChanged(roomID string) {
+	if fn := m.roomChanged.Load(); fn != nil {
+		(*fn)(roomID)
+	}
+}
 
 // AttachDevice registers an open relay socket of a device key; closeFn is
 // called when the device is revoked. Call the returned func when the socket
