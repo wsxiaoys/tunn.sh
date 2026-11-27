@@ -335,11 +335,14 @@ type redisBus struct {
 	edgeID string
 
 	// Reactions to other edges' messages, set before run.
-	onRoomChanged func(roomID string)
+	onRoomChanged func(roomID string, rev uint64, closed bool)
 	onKick        func(key string, olderThan epoch)
 	// onResync runs on every (re)subscribe: messages may have been missed,
 	// so the edge re-reads what it depends on (there is no replay).
 	onResync func()
+	// onUnsubscribed runs when the subscription fails: from then until the
+	// next onResync, messages are being missed.
+	onUnsubscribed func()
 }
 
 func newRedisBus(c *redis.Client, edgeID string) *redisBus {
@@ -359,7 +362,7 @@ func (b *redisBus) handle(payload string) {
 	switch ev.Type {
 	case eventRoomChanged:
 		if b.onRoomChanged != nil {
-			b.onRoomChanged(ev.Room)
+			b.onRoomChanged(ev.Room, ev.Rev, ev.Closed)
 		}
 		b.publish()
 	case eventNodeOnline, eventNodeOffline:
@@ -379,6 +382,9 @@ func (b *redisBus) run(ctx context.Context) {
 		for {
 			msg, err := ps.Receive(ctx)
 			if err != nil {
+				if b.onUnsubscribed != nil {
+					b.onUnsubscribed()
+				}
 				if ctx.Err() == nil {
 					log.Printf("mesh: redis: events: %v", err)
 				}
@@ -411,13 +417,24 @@ func (b *redisBus) run(ctx context.Context) {
 // edge and must be the id st publishes room.changed with (store.NewRedis);
 // edgeAddr is its inter-edge dial address. Lease refresh and the event
 // subscription run until ctx is done.
-func NewRedis(ctx context.Context, st store.Store, c *redis.Client, edgeID, edgeAddr string) *Mesh {
+//
+// The event subscription keeps st's room cache current (PLAN-M11 §5.4):
+// another edge's room.changed is applied to the cache before the live
+// sessions are reconciled, so the reconciliation reads the new room; a
+// failed subscription takes the cache out of service, and every
+// (re)subscribe resyncs it first.
+func NewRedis(ctx context.Context, st *store.Cache, c *redis.Client, edgeID, edgeAddr string) *Mesh {
 	m := New(st)
 	dir := newRedisDirectory(c, edgeID, edgeAddr)
 	bus := newRedisBus(c, edgeID)
-	bus.onRoomChanged = m.reconcileRoom
+	bus.onRoomChanged = func(roomID string, rev uint64, closed bool) {
+		st.ApplyRoomChanged(roomID, rev, closed)
+		m.reconcileRoom(roomID)
+	}
 	bus.onKick = dir.kickOlder
+	bus.onUnsubscribed = st.Unsubscribed
 	bus.onResync = func() {
+		st.Resync()
 		dir.refresh()
 		for _, roomID := range dir.rooms() {
 			m.reconcileRoom(roomID)

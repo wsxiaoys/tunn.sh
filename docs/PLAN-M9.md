@@ -115,8 +115,9 @@ behavior change.
 regressions.
 
 ### M9.2b — Edge read cache (deferred)
-- [ ] Per-room revision; read-through edge cache with revision tracking and
-      bypass-on-miss; reconnect resync hook.
+- [x] Per-room revision; read-through edge cache with revision tracking and
+      bypass-on-miss; reconnect resync hook. Landed as PLAN-M11 M11.1
+      (revision) and M11.2 (cache).
 
 Deferred: the cache only matters across edges; a single edge reads its Redis
 directly.

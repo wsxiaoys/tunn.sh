@@ -228,6 +228,7 @@ by the user (2026-11-27).
 | M11-D19 | Decided | **No lease-view cache in M11**: the lease is read per splice (M11-D6). | It is one `GET` in a round trip already paid for. Revisit in Phase 4 with real measurements. |
 | M11-D20 | Decided | **Inter-edge yamux stream window = 4 MB**, one named constant, set in M11.4. It is a **tunable constant, not a design decision**, like the lease TTL; tuning goes in `BACKLOG.md`. | Comfortably above yamux's 256 KB default over a cross-region RTT (window/RTT ≈ 27 MB/s at 150 ms). The node ↔ edge leg keeps the default window and can still cap a stream. |
 | M11-D21 | Decided | **Initial footprint: two machines in the current region** for M11.5. Multi-region stays Phase 4. This partly answers roadmap §7 Q4: primary-region HA first, region spread deferred. | M11.5 exists to prove the splice and the HA mechanics, not latency. Another region would pull cache and window sizing into M11 and make failures harder to attribute. |
+| M11-D22 | Decided (M11.2) | **The cache seam is the `Store` interface itself: `store.Cache` wraps `*store.Redis`**, and the split between the two reads is by method, not by caller. `Room(id)` is the display/reconciliation read and is served from RAM while live; `Lookup(key)` is the grant read and always revalidates (§5.3). Mutations pass through to the Redis store, which hands the cache each room it commits (its own edge's events are ignored by the mesh). `mesh.NewRedis` takes the `*store.Cache` and drives it from the one event subscription it already has: apply before `reconcileRoom`, `Unsubscribed` on a subscription error, `Resync` first on every (re)subscribe. | Every grant path §5.3 names — `Mesh.Resolve`, `web.signIn`, the SSH front door's device check, the TUI and command checks — already reads `Lookup`, and nothing grants from `Room`; so revalidation lives in one method and no caller changes. **Alternative rejected:** a separate `LookupFresh`/`Revalidate` on the interface, which would touch `Local` and every caller, and let a new grant path forget to call it. `Local` and the `local` path are untouched: no cache is built without `TUNN_REDIS_URL` (M11-D14). |
 
 ---
 
@@ -254,12 +255,18 @@ machine until M11.5.
 revision and exactly one event.
 
 ### M11.2 — Edge RAM cache (M9.2b, specified in §5)
-- [ ] Read-through, revision-tracked cache in front of the Redis store;
+- [x] Read-through, revision-tracked cache in front of the Redis store;
       events applied compare-and-apply; resync on (re)subscribe; read-through
-      while unsubscribed; bounds per §5.5.
-- [ ] Grant paths revalidate (§5.3): `Mesh.Resolve`, `web.signIn`, the SSH
-      front door's device check, and the TUI/command `Lookup`s.
-- [ ] **2-instance test** (§5.6).
+      while unsubscribed; bounds per §5.5. (`store.Cache`, M11-D22.)
+- [x] Grant paths revalidate (§5.3): `Mesh.Resolve`, `web.signIn`, the SSH
+      front door's device check, and the TUI/command `Lookup`s — all of them
+      read `Lookup`, which is the revalidating read.
+- [x] **2-instance test** (§5.6): `store.TestCacheTwoInstances`; the
+      cache's RAM service is pinned by counting the Redis commands each read
+      sends and by corrupting the room in Redis behind a live cache
+      (`TestCacheServesReadsFromRAM`); the mesh wiring by
+      `TestRedisRoomChangedReachesPeerEdge` and
+      `TestRedisResubscribeResyncsRoomCache`.
 
 **Exit:** a single edge serves room reads from RAM; the 2-instance test
 passes; with `TUNN_REDIS_URL` unset nothing changes.
@@ -358,6 +365,17 @@ the rooms it points into. Leases, pairing links and presence are not cached
   and its keys.
 - **The writer's own cache** applies the room it just committed at its new
   revision, so an edge reads its own writes without waiting for its echo.
+- **An event evicts; the next read refetches.** The event handler sends no
+  Redis command, and `reconcileRoom`, which runs right after it, is that
+  next read.
+- **A read through that raced an event does not warm.** The cache counts
+  every change to its contents; a read through warms only if the count did
+  not move while it read, so a room read just before a newer event is
+  applied cannot be cached after it.
+- **A room at revision 0** (stored before M11.1, never changed since) is
+  read through and **not cached**: its missing `tunn:rooms` entry looks the
+  same as a closed room's, so revalidation could not tell the two apart. Its
+  next change gives it a revision and it is cached from then on.
 
 ### 5.3 Freshness-critical paths
 
@@ -396,12 +414,19 @@ more, and they are the two the roadmap names:
   reads `HMGET tunn:rooms <cached ids…>` and refetches or evicts every room
   whose revision moved. Only cached rooms are compared, so resync scales with
   the cache, not the fleet. (M10-D11 says `HGETALL`; with a bounded cache
-  `HMGET` is the same idea, cheaper.)
+  `HMGET` is the same idea, cheaper.) The refetch is one pipeline: two
+  round trips in all, then the cache is live. If either fails, the cache is
+  emptied and made live anyway: an empty cache is trivially current, the
+  events from then on keep it so, and staying out of service until the next
+  resubscribe would make every read a read through for no gain.
+- "Every read goes through" includes `Lookup`: while not live it skips the
+  cache entirely, rather than relying on revalidation alone.
 
 ### 5.5 Bounds
 
-- **Size:** an LRU capped at a constant number of rooms (the whole store is
-  a few rooms today; the cap is a memory guard, not a tuning knob).
+- **Size:** an LRU capped at a constant number of rooms, `cacheMaxRooms` =
+  1024 (the whole store is a few rooms today; the cap is a memory guard, not
+  a tuning knob).
 - **Eviction:** LRU on cap; on `closed`; on a revision that moved.
 - **TTL:** none. Freshness comes from events, resync and grant revalidation;
   a TTL would add a staleness window by another name.
