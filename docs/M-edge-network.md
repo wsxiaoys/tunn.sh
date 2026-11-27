@@ -25,8 +25,8 @@ backbone.
 
 ## 1. Why
 
-Today `tunn.sh` is pinned to **one machine and one single-attach volume**
-([`DEPLOY.md`](DEPLOY.md)). Scaling past one machine breaks `ssh -J` and
+Today `tunn.sh` is pinned to **one machine and one single-attach volume** (the
+reference deployment). Scaling past one machine breaks `ssh -J` and
 `relay.tunn.sh` because Fly's anycast edge routes each TCP connection
 independently, while five pieces of state live locally on that one host:
 
@@ -231,7 +231,7 @@ Each phase leaves `tunn.sh` working and deployable.
   atomic `byKey` uniqueness, `CreateRoom`, `NameFromHost`, and member
   mutations.
 - Add an in-memory read-through cache with revision tracking.
-- Remove the `/data` volume dependency from `fly.toml` once migrated.
+- Remove the `/data` volume dependency from the deployment config once migrated.
 
 ### Phase 2: Cluster Directory, Event Bus & Distributed Pairing
 - Implement node lease registration (`edge_id`, `edge_addr`, `epoch`, metadata,
