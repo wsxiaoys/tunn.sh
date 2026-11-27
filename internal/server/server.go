@@ -210,6 +210,7 @@ func New(cfg Config) (*Server, error) {
 		callers:   newCallerSessions(lv.mesh.Store),
 	}
 	s.Mesh.OnRoomChanged(s.callers.recheck)
+	_ = s.callers.sweep(callerSweepInterval) // runs as long as the process, like the mesh
 	// A node is told which client build the server serves for its platform;
 	// the node replaces itself when that differs from the running binary.
 	s.Mesh.ClientSum = func(platform string) (string, bool) {

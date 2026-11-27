@@ -1,11 +1,16 @@
 package server
 
 import (
+	"bytes"
 	"errors"
 	"fmt"
+	"log"
 	"slices"
+	"strings"
+	"sync"
 	"sync/atomic"
 	"testing"
+	"time"
 
 	"tunn.sh/internal/mesh"
 	"tunn.sh/internal/store"
@@ -121,5 +126,118 @@ func TestCallerSessionsRemove(t *testing.T) {
 	remove()
 	if len(c.rooms) != 0 {
 		t.Fatalf("registry after remove: %v", c.rooms)
+	}
+}
+
+// testSweepInterval is the sweep interval the tests inject.
+const testSweepInterval = 20 * time.Millisecond
+
+// The sweep is the bound behind the event path (M11-D30): a session whose
+// caller is revoked with no notification delivered at all — as when it was
+// registered after a revocation's notification took its snapshot — is
+// closed by the next sweep, and an admitted session is left alone. (This is
+// the bound, not a reproduction of that interleaving.)
+func TestCallerSessionsSweepClosesWithoutNotification(t *testing.T) {
+	st, err := store.Open("")
+	if err != nil {
+		t.Fatal(err)
+	}
+	c := newCallerSessions(st) // no Mesh, so no room-change notification ever runs
+	admin, gpu, peer := testKey(t), testKey(t), testKey(t)
+	room, err := st.CreateRoom(admin)
+	if err != nil {
+		t.Fatal(err)
+	}
+	for name, key := range map[string]string{"gpu": gpu, "peer": peer} {
+		if _, err := st.AddMember(room.ID, key, name, store.Access{Node: true, Reachable: true}); err != nil {
+			t.Fatal(err)
+		}
+	}
+	revoked := testCallerSession(c, room.ID, peer, gpu)
+	kept := testCallerSession(c, room.ID, admin, gpu)
+	if _, err := st.RemoveMember(room.ID, "peer"); err != nil {
+		t.Fatal(err)
+	}
+	if revoked.Load() {
+		t.Fatal("closed with no re-check: the test does not isolate the sweep")
+	}
+
+	stop := c.sweep(testSweepInterval)
+	defer stop()
+	start := time.Now()
+	for !revoked.Load() {
+		if time.Since(start) > 50*testSweepInterval {
+			t.Fatalf("the revoked session outlived %v of sweeps", time.Since(start))
+		}
+		time.Sleep(time.Millisecond)
+	}
+	t.Logf("closed by the sweep %v after it started (interval %v)", time.Since(start).Round(time.Millisecond), testSweepInterval)
+	time.Sleep(5 * testSweepInterval)
+	if kept.Load() {
+		t.Fatal("the sweep closed an admitted session")
+	}
+}
+
+// The event path and the sweep can both reach a session: it is closed, and
+// the close logged, exactly once.
+func TestCallerSessionsEndOnce(t *testing.T) {
+	st, err := store.Open("")
+	if err != nil {
+		t.Fatal(err)
+	}
+	m := mesh.New(st)
+	c := newCallerSessions(st)
+	m.OnRoomChanged(c.recheck)
+	admin, gpu, peer := testKey(t), testKey(t), testKey(t)
+	room, err := st.CreateRoom(admin)
+	if err != nil {
+		t.Fatal(err)
+	}
+	for name, key := range map[string]string{"gpu": gpu, "peer": peer} {
+		if _, err := st.AddMember(room.ID, key, name, store.Access{Node: true, Reachable: true}); err != nil {
+			t.Fatal(err)
+		}
+	}
+	var closes atomic.Int32
+	c.add(room.ID, &callerSession{caller: peer, node: gpu, fingerprint: "SHA256:peer", close: func() { closes.Add(1) }})
+	var buf bytes.Buffer
+	var mu sync.Mutex
+	prev := log.Writer()
+	log.SetOutput(writerFunc(func(p []byte) (int, error) { mu.Lock(); defer mu.Unlock(); return buf.Write(p) }))
+	defer log.SetOutput(prev)
+
+	stop := c.sweep(time.Millisecond)
+	if err := m.RemoveMember(room.ID, "peer"); err != nil {
+		t.Fatal(err)
+	}
+	var wg sync.WaitGroup
+	for range 8 {
+		wg.Add(1)
+		go func() { defer wg.Done(); c.recheck(room.ID) }()
+	}
+	wg.Wait()
+	time.Sleep(20 * time.Millisecond)
+	stop()
+	mu.Lock()
+	logged := strings.Count(buf.String(), "ssh -J: revoked caller SHA256:peer in room "+room.ID)
+	mu.Unlock()
+	if n := closes.Load(); n != 1 || logged != 1 {
+		t.Fatalf("closed %d times, logged %d times; want 1 and 1", n, logged)
+	}
+}
+
+type writerFunc func([]byte) (int, error)
+
+func (f writerFunc) Write(p []byte) (int, error) { return f(p) }
+
+// A sweep that cannot read the store closes nothing.
+func TestCallerSessionsSweepKeepsSessionsOnOutage(t *testing.T) {
+	c := newCallerSessions(unavailableStore{})
+	s := testCallerSession(c, "room", testKey(t), testKey(t))
+	stop := c.sweep(testSweepInterval)
+	time.Sleep(10 * testSweepInterval)
+	stop()
+	if s.Load() {
+		t.Fatal("a sweep during a store outage closed a live session")
 	}
 }
