@@ -99,12 +99,18 @@ type Node struct {
 }
 
 // NodeInfo is a read-only snapshot of a Node.
+//
+// EdgeID and Region identify the edge that holds the node's tunnel — where
+// the node is homed in the edge network, not where the machine is. Both are
+// "" on a local (single-edge) mesh, and Region is "" on an edge that was
+// given none; a display omits an empty one.
 type NodeInfo struct {
 	Name, Key, HostKey, Platform, Shell string
 	Kinds                               []string // stream kinds served
 	Since                               time.Time
 	BytesIn, BytesOut                   int64
 	Streams                             int64
+	EdgeID, Region                      string
 }
 
 // info snapshots n.
@@ -145,6 +151,9 @@ type Mesh struct {
 	// held counts the node tunnels registered here and not yet unregistered:
 	// a node leaves it only once its lease is removed.
 	held atomic.Int64
+	// edgeID and region identify this edge on the nodes it holds (NodeInfo);
+	// "" on a local mesh.
+	edgeID, region string
 
 	// roomChanged is the hook OnRoomChanged registers; nil until then.
 	roomChanged atomic.Pointer[func(roomID string)]
@@ -446,7 +455,9 @@ func (m *Mesh) Online(roomID string) []NodeInfo {
 		if !ok {
 			continue // revoked; being kicked
 		}
-		out = append(out, n.info(mem.Name))
+		info := n.info(mem.Name)
+		info.EdgeID, info.Region = m.edgeID, m.region
+		out = append(out, info)
 	}
 	for _, n := range m.nodes.elsewhere(roomID) {
 		mem, ok := room.MemberByKey(n.Key)

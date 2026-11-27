@@ -52,6 +52,9 @@ export interface Node {
   shell?: string;
   host_key?: string;
   streams?: string[];
+  /** The region and id of the edge holding the node's tunnel; absent = none (or an older relay). */
+  region?: string;
+  edge_id?: string;
 }
 
 /** One relay message; []byte fields are base64 strings in JSON. */

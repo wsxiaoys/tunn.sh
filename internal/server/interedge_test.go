@@ -30,7 +30,13 @@ func freeEdgeAddr(t *testing.T) string {
 // newRedisServer builds a server on mr with inter-edge address edgeAddr.
 func newRedisServer(t *testing.T, mr *miniredis.Miniredis, edgeAddr string) *Server {
 	t.Helper()
-	s, err := New(Config{RedisURL: "redis://" + mr.Addr(), EdgeAddr: edgeAddr,
+	return newRedisServerIn(t, mr, edgeAddr, "")
+}
+
+// newRedisServerIn is newRedisServer for an edge in region ("" = none).
+func newRedisServerIn(t *testing.T, mr *miniredis.Miniredis, edgeAddr, region string) *Server {
+	t.Helper()
+	s, err := New(Config{RedisURL: "redis://" + mr.Addr(), EdgeAddr: edgeAddr, EdgeRegion: region,
 		HostKeyPath: filepath.Join(t.TempDir(), "host_ed25519"), Public: "tunn.sh"})
 	if err != nil {
 		t.Fatal(err)

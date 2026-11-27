@@ -49,6 +49,7 @@ type Config struct {
 	ClientsDir  string // directory of tunn-<os>-<arch> binaries (overrides ClientPath)
 	Public      string // how clients reach us: "tunn.sh" or "host:port"
 	EdgeAddr    string // inter-edge HOST:PORT, bound and advertised verbatim, or "auto" ("" = none); needs RedisURL
+	EdgeRegion  string // this edge's region, shown on the nodes it holds ("" = none); used with RedisURL only
 
 	WebAddr     string   // relay.tunn.sh HTTP listen address ("" = off)
 	WebOrigins  []string // allowed page origins (default: AppURL's origin)
@@ -76,7 +77,7 @@ type Server struct {
 	InterEdge *interedge.Listener
 	Peers     *interedge.Pool
 	EdgeAddr  string // the inter-edge address peers see: Config.EdgeAddr, or what "auto" resolved to ("" = none)
-	Live      string // where the store, mesh and pairing live: "local" or "redis (edge <id>)"
+	Live      string // where the store, mesh and pairing live: "local" or "redis (edge <id>[, region <r>])"
 	Public    Public
 	AppURL    string
 
@@ -138,7 +139,7 @@ func openLive(cfg Config) (live, error) {
 		// The mesh's lease refresh, event subscription and peer pool live as
 		// long as the process. The lease advertises edgeAddr verbatim.
 		ctx, stop := context.WithCancel(context.Background())
-		lv.mesh = mesh.NewRedis(ctx, st, c, edgeID, edgeAddr)
+		lv.mesh = mesh.NewRedis(ctx, st, c, edgeID, edgeAddr, cfg.EdgeRegion)
 		if edgeAddr != "" {
 			// Every stream another edge opens here is a splice to a node
 			// this edge holds (PLAN-M11 §2.2).
@@ -155,6 +156,9 @@ func openLive(cfg Config) (live, error) {
 		// member, a room.changed from whichever edge approved (M10-D12).
 		lv.pair = pair.NewRedis(c, lv.mesh.Watch)
 		lv.desc = "redis (edge " + edgeID + ")"
+		if cfg.EdgeRegion != "" {
+			lv.desc = "redis (edge " + edgeID + ", region " + cfg.EdgeRegion + ")"
+		}
 		return lv, nil
 	default:
 		st, err := store.Open(cfg.RoomsDir)
