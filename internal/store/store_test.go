@@ -298,8 +298,8 @@ func TestInvalidMembersWarn(t *testing.T) {
 	if _, m, ok := s.Lookup(k2); !ok || !m.Node {
 		t.Errorf("valid member: %+v", m)
 	}
-	if len(s.Warnings) != 2 || !strings.Contains(s.Warnings[0], `"admin"`) || !strings.Contains(s.Warnings[1], "no admin") {
-		t.Errorf("warnings = %q", s.Warnings)
+	if len(s.Warnings()) != 2 || !strings.Contains(s.Warnings()[0], `"admin"`) || !strings.Contains(s.Warnings()[1], "no admin") {
+		t.Errorf("warnings = %q", s.Warnings())
 	}
 }
 
@@ -330,8 +330,8 @@ func TestDevices(t *testing.T) {
 		t.Fatalf("room: %+v", r)
 	}
 	s2, err := Open(dir)
-	if err != nil || len(s2.Warnings) != 0 {
-		t.Fatalf("reopen: %v %v", err, s2.Warnings)
+	if err != nil || len(s2.Warnings()) != 0 {
+		t.Fatalf("reopen: %v %v", err, s2.Warnings())
 	}
 	if _, m, ok := s2.Lookup(dk); !ok || !m.Device || m.Name != "laptop-chrome" {
 		t.Fatalf("reloaded: %+v", m)

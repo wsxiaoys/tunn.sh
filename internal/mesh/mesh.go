@@ -114,7 +114,7 @@ func (n *Node) kick(reason string) {
 
 // Mesh is the in-memory registry of online nodes on top of a Store.
 type Mesh struct {
-	Store *store.Store
+	Store store.Store
 
 	// ClientSum, when set, names the sha256 of the tunn client the server
 	// serves for a platform. It is put in a node's welcome so the node can
@@ -134,7 +134,7 @@ type Mesh struct {
 type deviceConn struct{ close func() }
 
 // New returns a Mesh backed by st.
-func New(st *store.Store) *Mesh {
+func New(st store.Store) *Mesh {
 	return &Mesh{Store: st, nodes: map[string]map[string]*Node{},
 		devices: map[string]map[*deviceConn]bool{}, ssh: map[string]int{},
 		seen: map[string]time.Time{}}
