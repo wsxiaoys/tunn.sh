@@ -13,6 +13,7 @@ import (
 	"fmt"
 	"io"
 	"log"
+	"net"
 	"net/http"
 	"net/url"
 	"os"
@@ -113,8 +114,15 @@ func New(cfg Config) (*Server, error) {
 			}
 			origins = []string{u.Scheme + "://" + u.Host}
 		}
+		// The :443 SSH upgrade dials the SSH service on the same machine;
+		// --addr is a bind address, so derive a dialable loopback address.
+		_, port, err := net.SplitHostPort(cfg.Addr)
+		if err != nil {
+			return nil, fmt.Errorf("bad addr %q: %w", cfg.Addr, err)
+		}
 		rel := web.New(web.Config{Mesh: s.Mesh, Pair: s.Pair, Origins: origins,
-			Jump: s.Public.Jump(), IPHeader: cfg.WebIPHeader})
+			Jump: s.Public.Jump(), IPHeader: cfg.WebIPHeader,
+			SSHAddr: net.JoinHostPort("127.0.0.1", port)})
 		s.Web = &http.Server{Addr: cfg.WebAddr, Handler: rel.Handler(), ReadHeaderTimeout: 10 * time.Second}
 	}
 	s.tea = wishtea.Middleware(func(sess ssh.Session) (tea.Model, []tea.ProgramOption) {
