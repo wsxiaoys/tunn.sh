@@ -1,0 +1,435 @@
+package store
+
+import (
+	"context"
+	"encoding/json"
+	"fmt"
+	"net"
+	"slices"
+	"strings"
+	"sync"
+	"testing"
+	"time"
+
+	"github.com/alicebob/miniredis/v2"
+	"github.com/redis/go-redis/v9"
+)
+
+// cmdRecorder is a go-redis hook recording every command a client sends,
+// pipelined or not, as "name key" (e.g. "get tunn:room:x"); the handshake
+// of a new connection is not recorded.
+type cmdRecorder struct {
+	mu   sync.Mutex
+	cmds []string
+}
+
+func (h *cmdRecorder) record(c redis.Cmder) {
+	s := c.Name()
+	if s == "hello" || s == "client" {
+		return
+	}
+	if args := c.Args(); len(args) > 1 {
+		s += fmt.Sprint(" ", args[1])
+	}
+	h.mu.Lock()
+	h.cmds = append(h.cmds, s)
+	h.mu.Unlock()
+}
+
+// take returns the commands recorded since the last take.
+func (h *cmdRecorder) take() []string {
+	h.mu.Lock()
+	defer h.mu.Unlock()
+	out := h.cmds
+	h.cmds = nil
+	return out
+}
+
+func (h *cmdRecorder) DialHook(next redis.DialHook) redis.DialHook {
+	return func(ctx context.Context, network, addr string) (net.Conn, error) { return next(ctx, network, addr) }
+}
+
+func (h *cmdRecorder) ProcessHook(next redis.ProcessHook) redis.ProcessHook {
+	return func(ctx context.Context, c redis.Cmder) error {
+		h.record(c)
+		return next(ctx, c)
+	}
+}
+
+func (h *cmdRecorder) ProcessPipelineHook(next redis.ProcessPipelineHook) redis.ProcessPipelineHook {
+	return func(ctx context.Context, cmds []redis.Cmder) error {
+		for _, c := range cmds {
+			h.record(c)
+		}
+		return next(ctx, cmds)
+	}
+}
+
+// cacheEdge is one edge's cached store on a shared Redis, with the part of
+// the mesh's event bus the cache depends on: a subscription to tunn:events
+// that resyncs the cache on subscribe and hands the test each room.changed
+// from another edge, so the test decides when (and whether) the cache
+// applies it.
+type cacheEdge struct {
+	*Cache
+	rec    *cmdRecorder
+	events <-chan roomChangedEvent
+}
+
+func newCacheEdge(t *testing.T, mr *miniredis.Miniredis, id string) *cacheEdge {
+	t.Helper()
+	rec := &cmdRecorder{}
+	c := redis.NewClient(&redis.Options{Addr: mr.Addr()})
+	t.Cleanup(func() { c.Close() })
+	c.AddHook(rec)
+	e := &cacheEdge{Cache: NewCache(NewRedis(c, id)), rec: rec}
+
+	sub := redis.NewClient(&redis.Options{Addr: mr.Addr()})
+	t.Cleanup(func() { sub.Close() })
+	ps := sub.Subscribe(t.Context(), RedisEvents)
+	t.Cleanup(func() { ps.Close() })
+	if _, err := ps.Receive(t.Context()); err != nil { // the subscribe confirmation
+		t.Fatal(err)
+	}
+	e.Resync()
+	events := make(chan roomChangedEvent, 64)
+	go func() {
+		for msg := range ps.Channel() {
+			var ev roomChangedEvent
+			if json.Unmarshal([]byte(msg.Payload), &ev) == nil && ev.Edge != id {
+				events <- ev
+			}
+		}
+	}()
+	e.events = events
+	rec.take()
+	return e
+}
+
+// next returns the next room.changed from another edge, not yet applied.
+func (e *cacheEdge) next(t *testing.T) roomChangedEvent {
+	t.Helper()
+	select {
+	case ev := <-e.events:
+		return ev
+	case <-time.After(2 * time.Second):
+		t.Fatal("no room.changed received")
+	}
+	return roomChangedEvent{}
+}
+
+func (e *cacheEdge) apply(ev roomChangedEvent) { e.ApplyRoomChanged(ev.Room, ev.Rev, ev.Closed) }
+
+// deliver applies the next room.changed from another edge.
+func (e *cacheEdge) deliver(t *testing.T) roomChangedEvent {
+	t.Helper()
+	ev := e.next(t)
+	e.apply(ev)
+	return ev
+}
+
+// cached reports room id's cached revision (0: not cached).
+func (e *cacheEdge) cached(id string) uint64 {
+	e.mu.Lock()
+	defer e.mu.Unlock()
+	return e.cachedRev(id)
+}
+
+func wantCmds(t *testing.T, step string, got []string, want ...string) {
+	t.Helper()
+	if !slices.Equal(got, want) {
+		t.Fatalf("%s: redis commands = %q, want %q", step, got, want)
+	}
+}
+
+// A live cache serves Room from RAM — no Redis command at all, even with
+// the backing room corrupted behind its back — and a grant's Lookup costs
+// one HGET of the room's revision instead of two GETs. Out of service
+// (unsubscribed), the same reads go to Redis.
+func TestCacheServesReadsFromRAM(t *testing.T) {
+	mr := miniredis.RunT(t)
+	e := newCacheEdge(t, mr, "a")
+	admin := newKey(t)
+	room, err := e.CreateRoom(admin)
+	if err != nil {
+		t.Fatal(err)
+	}
+	e.rec.take()
+
+	// The bytes in Redis are now garbage: only RAM can still answer.
+	mr.Set(redisRoomKey(room.ID), "not json")
+	for range 3 {
+		r, ok := e.Room(room.ID)
+		if !ok || r.ID != room.ID || r.Rev != 1 || len(r.Members) != 1 {
+			t.Fatalf("Room from cache = %+v, %v", r, ok)
+		}
+	}
+	wantCmds(t, "Room", e.rec.take())
+
+	r, m, ok := e.Lookup(admin)
+	if !ok || r.ID != room.ID || !m.Admin {
+		t.Fatalf("Lookup from cache = %+v %+v %v", r, m, ok)
+	}
+	wantCmds(t, "Lookup", e.rec.take(), "hget tunn:rooms")
+
+	e.Unsubscribed()
+	if _, ok := e.Room(room.ID); ok {
+		t.Fatal("unsubscribed Room did not read through to Redis")
+	}
+	wantCmds(t, "unsubscribed Room", e.rec.take(), "get "+redisRoomKey(room.ID))
+}
+
+// A room returned by the cache is a copy: changing it changes nothing
+// cached.
+func TestCacheReturnsCopies(t *testing.T) {
+	mr := miniredis.RunT(t)
+	e := newCacheEdge(t, mr, "a")
+	room, err := e.CreateRoom(newKey(t))
+	if err != nil {
+		t.Fatal(err)
+	}
+	r, _ := e.Room(room.ID)
+	r.Members[0].Name = "changed"
+	if r, _ := e.Room(room.ID); r.Members[0].Name == "changed" {
+		t.Fatal("caller's change reached the cache")
+	}
+}
+
+// The cached store keeps the store's rules (store_test.go).
+func TestCacheNodes(t *testing.T) { testNodes(t, newCacheEdge(t, miniredis.RunT(t), "a")) }
+func TestCacheUpdateMember(t *testing.T) {
+	testUpdateMember(t, newCacheEdge(t, miniredis.RunT(t), "a"))
+}
+func TestCacheDerivedNames(t *testing.T) {
+	testDerivedNames(t, newCacheEdge(t, miniredis.RunT(t), "a"))
+}
+func TestCacheRevIncrements(t *testing.T) {
+	testRevIncrements(t, newCacheEdge(t, miniredis.RunT(t), "a"))
+}
+
+// The 2-instance test (PLAN-M11 §5.6): two edges with caches on one Redis.
+func TestCacheTwoInstances(t *testing.T) {
+	mr := miniredis.RunT(t)
+	a, b := newCacheEdge(t, mr, "a"), newCacheEdge(t, mr, "b")
+	admin, box := newKey(t), newKey(t)
+
+	// Created on A → resolves on B: a miss reads through and warms.
+	room, err := a.CreateRoom(admin)
+	if err != nil {
+		t.Fatal(err)
+	}
+	b.deliver(t) // B caches nothing of it yet: ignored
+	if r, m, ok := b.Lookup(admin); !ok || r.ID != room.ID || !m.Admin {
+		t.Fatalf("B lookup of A's room: %+v %+v %v", r, m, ok)
+	}
+	wantCmds(t, "B miss", b.rec.take(), "get "+redisKeyKey(admin), "get "+redisRoomKey(room.ID))
+	if _, ok := b.Room(room.ID); !ok || b.cached(room.ID) != 1 {
+		t.Fatalf("B did not warm the room: cached rev %d", b.cached(room.ID))
+	}
+	wantCmds(t, "B warm", b.rec.take())
+
+	// Member revoked on A → B denies the next grant with the event not yet
+	// delivered: the grant revalidates the revision.
+	if _, err := a.AddMember(room.ID, box, "gpu", nodeOnly); err != nil {
+		t.Fatal(err)
+	}
+	b.deliver(t)
+	if _, _, ok := b.Lookup(box); !ok {
+		t.Fatal("B does not find A's new member")
+	}
+	if _, err := a.RemoveMember(room.ID, "gpu"); err != nil {
+		t.Fatal(err)
+	}
+	if b.cached(room.ID) != 2 {
+		t.Fatalf("B's cached rev = %d, want the pre-revocation 2", b.cached(room.ID))
+	}
+	b.rec.take()
+	if _, _, ok := b.Lookup(box); ok {
+		t.Fatal("B granted a key revoked on A before the event arrived")
+	}
+	wantCmds(t, "B revalidate", b.rec.take(),
+		"hget tunn:rooms", "get "+redisKeyKey(box))
+	b.deliver(t)
+	if r, _ := b.Room(room.ID); r.Rev != 3 || b.cached(room.ID) != 3 {
+		t.Fatalf("after the event B holds rev %d (cached %d), want 3", r.Rev, b.cached(room.ID))
+	}
+
+	// Events delivered out of order (rev 5, then 4) leave rev 5.
+	for _, n := range []string{"n4", "n5"} {
+		if _, err := a.AddMember(room.ID, newKey(t), n, nodeOnly); err != nil {
+			t.Fatal(err)
+		}
+	}
+	ev4, ev5 := b.next(t), b.next(t)
+	if ev4.Rev != 4 || ev5.Rev != 5 {
+		t.Fatalf("events = rev %d, %d", ev4.Rev, ev5.Rev)
+	}
+	b.apply(ev5)
+	if r, _ := b.Room(room.ID); r.Rev != 5 {
+		t.Fatalf("after rev 5 B reads rev %d", r.Rev)
+	}
+	b.apply(ev4)
+	if b.cached(room.ID) != 5 {
+		t.Fatalf("a late rev 4 left B at rev %d", b.cached(room.ID))
+	}
+	b.rec.take()
+	if r, _ := b.Room(room.ID); r.Rev != 5 {
+		t.Fatalf("B reads rev %d after the late event", r.Rev)
+	}
+	wantCmds(t, "B after reorder", b.rec.take())
+
+	// Pairing read-your-writes: A approves a device while B still holds
+	// the room from before the approval; B's claim finds the device.
+	browser := newKey(t)
+	if _, err := a.AddDevice(room.ID, browser, "chrome-macos"); err != nil {
+		t.Fatal(err)
+	}
+	if b.cached(room.ID) != 5 {
+		t.Fatalf("B's cached rev = %d, want the pre-approval 5", b.cached(room.ID))
+	}
+	if r, m, ok := b.Lookup(browser); !ok || r.ID != room.ID || !m.Device {
+		t.Fatalf("B claim lookup of the approved device: %+v %+v %v", r, m, ok)
+	}
+	b.deliver(t)
+
+	// B's subscription drops while A writes: B reads through meanwhile, and
+	// the resync on resubscribe refetches exactly the changed rooms.
+	other, err := a.CreateRoom(newKey(t))
+	if err != nil {
+		t.Fatal(err)
+	}
+	b.deliver(t)
+	b.Room(other.ID)
+	b.Room(room.ID)
+	if b.cached(other.ID) != 1 || b.cached(room.ID) != 6 {
+		t.Fatalf("B cached revs %d, %d; want 1, 6", b.cached(other.ID), b.cached(room.ID))
+	}
+	b.Unsubscribed()
+	if _, err := a.SetNote(room.ID, "n4", "changed while B was away"); err != nil {
+		t.Fatal(err)
+	}
+	b.next(t) // the event B misses
+	b.rec.take()
+	if r, _ := b.Room(room.ID); r.Rev != 7 {
+		t.Fatalf("unsubscribed B reads rev %d, want 7", r.Rev)
+	}
+	wantCmds(t, "B unsubscribed", b.rec.take(), "get "+redisRoomKey(room.ID))
+	if b.cached(room.ID) != 6 {
+		t.Fatalf("unsubscribed B warmed rev %d", b.cached(room.ID))
+	}
+	b.Resync()
+	cmds := b.rec.take()
+	if len(cmds) != 2 || !strings.HasPrefix(cmds[0], "hmget tunn:rooms") || cmds[1] != "get "+redisRoomKey(room.ID) {
+		t.Fatalf("resync: redis commands = %q, want one hmget and a get of the changed room", cmds)
+	}
+	if b.cached(room.ID) != 7 || b.cached(other.ID) != 1 {
+		t.Fatalf("after resync B cached revs %d, %d; want 7, 1", b.cached(room.ID), b.cached(other.ID))
+	}
+	b.Room(room.ID)
+	wantCmds(t, "B after resync", b.rec.take())
+
+	// CloseRoom on A evicts on B and frees its keys.
+	if _, err := a.CloseRoom(room.ID); err != nil {
+		t.Fatal(err)
+	}
+	if ev := b.deliver(t); !ev.Closed {
+		t.Fatalf("close event = %+v", ev)
+	}
+	if b.cached(room.ID) != 0 {
+		t.Fatal("B still caches the closed room")
+	}
+	b.mu.Lock()
+	for _, k := range []string{admin, browser} {
+		if _, ok := b.keys[k]; ok {
+			t.Errorf("B still indexes a key of the closed room")
+		}
+	}
+	b.mu.Unlock()
+	if _, ok := b.Room(room.ID); ok {
+		t.Fatal("B reads the closed room")
+	}
+	if _, err := b.CreateRoom(admin); err != nil {
+		t.Fatalf("the closed room's key cannot start a room on B: %v", err)
+	}
+}
+
+// A closed room is caught by revalidation too: with its event lost, the
+// next grant on B finds tunn:rooms without the room and reads through.
+func TestCacheRevalidationSeesClose(t *testing.T) {
+	mr := miniredis.RunT(t)
+	a, b := newCacheEdge(t, mr, "a"), newCacheEdge(t, mr, "b")
+	admin := newKey(t)
+	room, err := a.CreateRoom(admin)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if _, _, ok := b.Lookup(admin); !ok {
+		t.Fatal("B lookup")
+	}
+	if _, err := a.CloseRoom(room.ID); err != nil {
+		t.Fatal(err)
+	}
+	if _, _, ok := b.Lookup(admin); ok {
+		t.Fatal("B granted a key of a room closed on A")
+	}
+}
+
+// A read through that began before an event was applied does not warm the
+// cache: it may have read the room from before that event.
+func TestCacheReadThroughRacingEventDoesNotWarm(t *testing.T) {
+	mr := miniredis.RunT(t)
+	e := newCacheEdge(t, mr, "a")
+	room, err := e.CreateRoom(newKey(t))
+	if err != nil {
+		t.Fatal(err)
+	}
+	stale, _ := e.Room(room.ID)
+	e.ApplyRoomChanged(room.ID, 2, false)
+	e.mu.Lock()
+	seq := e.seq
+	e.mu.Unlock()
+	e.ApplyRoomChanged("another-room", 1, false)
+	e.warm(stale, seq)
+	if e.cached(room.ID) != 0 {
+		t.Fatal("a read racing an event warmed the cache")
+	}
+	e.mu.Lock()
+	seq = e.seq
+	e.mu.Unlock()
+	e.warm(stale, seq)
+	if e.cached(room.ID) != 1 {
+		t.Fatal("an unraced read did not warm the cache")
+	}
+}
+
+// The cache holds at most cacheMaxRooms rooms, evicting the least recently
+// used with its keys; a room at revision 0 is never cached.
+func TestCacheBounds(t *testing.T) {
+	c := NewCache(NewRedis(nil, "a"))
+	room := func(i int) Room {
+		return Room{ID: fmt.Sprintf("room-%d", i), Rev: 1, Members: []Member{{Key: fmt.Sprintf("key-%d", i)}}}
+	}
+	c.mu.Lock()
+	defer c.mu.Unlock()
+	for i := range cacheMaxRooms {
+		c.put(room(i))
+	}
+	c.get("room-0") // recently used: room-1 is now the oldest
+	c.put(room(cacheMaxRooms))
+	if c.lru.Len() != cacheMaxRooms || len(c.rooms) != cacheMaxRooms || len(c.keys) != cacheMaxRooms {
+		t.Fatalf("sizes %d %d %d, want %d", c.lru.Len(), len(c.rooms), len(c.keys), cacheMaxRooms)
+	}
+	if _, ok := c.rooms["room-1"]; ok {
+		t.Fatal("least recently used room kept")
+	}
+	if _, ok := c.keys["key-1"]; ok {
+		t.Fatal("evicted room's key kept")
+	}
+	if _, ok := c.rooms["room-0"]; !ok {
+		t.Fatal("recently used room evicted")
+	}
+	c.put(Room{ID: "legacy", Members: []Member{{Key: "legacy-key"}}})
+	if _, ok := c.rooms["legacy"]; ok {
+		t.Fatal("a room at revision 0 was cached")
+	}
+}

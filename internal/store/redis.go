@@ -13,6 +13,7 @@ import (
 
 // Redis is a Store kept in Redis, uncached: every read goes to Redis, so any
 // number of instances sharing one Redis see the same rooms (PLAN-M9 §3, M9.2).
+// An edge reads it through a Cache (PLAN-M11 §5).
 //
 // Keys:
 //
@@ -34,6 +35,10 @@ type Redis struct {
 	// edgeID names the edge in the room.changed events it publishes, so the
 	// edge's mesh can ignore its own.
 	edgeID string
+	// committed, if set, is told of every room this store commits, at its
+	// new revision (closed for CloseRoom): the edge's Cache, which does not
+	// hear its own edge's events.
+	committed func(r Room, closed bool)
 }
 
 const (
@@ -121,6 +126,11 @@ func getRoom(ctx context.Context, c redis.Cmdable, id string) (*Room, error) {
 	if err != nil {
 		return nil, err
 	}
+	return decodeRedisRoom(id, b)
+}
+
+// decodeRedisRoom decodes the tunn:room:<id> value b.
+func decodeRedisRoom(id string, b []byte) (*Room, error) {
 	var r Room
 	if err := json.Unmarshal(b, &r); err != nil {
 		return nil, fmt.Errorf("room %s: %w", id, err)
@@ -179,6 +189,9 @@ func (s *Redis) commitRoom(ctx context.Context, tx *redis.Tx, r *Room, claim, re
 		s.publishRoomChanged(ctx, p, r.ID, r.Rev, false)
 		return nil
 	})
+	if err == nil && s.committed != nil {
+		s.committed(*r, false)
+	}
 	return err
 }
 
@@ -514,6 +527,9 @@ func (s *Redis) CloseRoom(roomID string) (Room, error) {
 			s.publishRoomChanged(ctx, p, roomID, r.Rev, true)
 			return nil
 		})
+		if err == nil && s.committed != nil {
+			s.committed(*r, true)
+		}
 		return err
 	}, redisRoomKey(roomID))
 	if err != nil {

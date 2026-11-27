@@ -103,7 +103,7 @@ func openLive(cfg Config) (live, error) {
 		// One edge id for the store's room.changed events and the mesh, so
 		// the mesh ignores exactly its own edge's messages.
 		edgeID, edgeAddr := edgeIdentity()
-		st := store.NewRedis(c, edgeID)
+		st := store.NewCache(store.NewRedis(c, edgeID))
 		// The mesh's lease refresh and event subscription live as long as
 		// the process.
 		m := mesh.NewRedis(context.Background(), st, c, edgeID, edgeAddr)

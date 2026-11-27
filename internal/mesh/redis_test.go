@@ -2,6 +2,7 @@ package mesh
 
 import (
 	"encoding/json"
+	"strconv"
 	"testing"
 	"time"
 
@@ -47,7 +48,7 @@ func (f *redisFleet) edge(t *testing.T, id string) *Mesh {
 	t.Helper()
 	c := redis.NewClient(&redis.Options{Addr: f.mr.Addr()})
 	t.Cleanup(func() { c.Close() })
-	m := NewRedis(t.Context(), store.NewRedis(c, id), c, id, id+".internal:7443")
+	m := NewRedis(t.Context(), store.NewCache(store.NewRedis(c, id)), c, id, id+".internal:7443")
 	f.edges++
 	waitFor(t, "subscribed", func() bool {
 		return f.mr.PubSubNumSub(redisEvents)[redisEvents] == f.edges && m.Generation() > 0
@@ -360,5 +361,45 @@ func TestRedisRoomChangedPublishedOnceByStore(t *testing.T) {
 	case msg := <-events:
 		t.Fatalf("extra event: %s", msg.Payload)
 	case <-time.After(50 * time.Millisecond):
+	}
+}
+
+// The event subscription keeps the edge's room cache in service: a dropped
+// subscription takes it out, and the resync on resubscribe refetches a room
+// that changed while no event could arrive, after which the edge serves the
+// new room from RAM again.
+func TestRedisResubscribeResyncsRoomCache(t *testing.T) {
+	f := newRedisFleet(t)
+	b := f.edge(t, "b")
+	roomKey := "tunn:room:" + f.room
+	// fromRAM reports whether b serves the room at rev with its bytes in
+	// Redis corrupted, which only its cache can do.
+	fromRAM := func(rev uint64) bool {
+		good, _ := f.mr.Get(roomKey)
+		f.mr.Set(roomKey, "not json")
+		defer f.mr.Set(roomKey, good)
+		r, ok := b.Store.Room(f.room)
+		return ok && r.Rev == rev
+	}
+	room, _ := f.st.Room(f.room)
+	waitFor(t, "b caches the room", func() bool { b.Store.Room(f.room); return fromRAM(room.Rev) })
+
+	// Drop every connection, then change the room with no event published.
+	f.mr.Close()
+	if err := f.mr.Restart(); err != nil {
+		t.Fatal(err)
+	}
+	room.Rev++
+	room.Members[0].Note = "changed while b was not subscribed"
+	raw, _ := json.Marshal(room)
+	f.mr.Set(roomKey, string(raw))
+	f.mr.HSet("tunn:rooms", f.room, strconv.FormatUint(room.Rev, 10))
+
+	deadline := time.Now().Add(5 * time.Second)
+	for !fromRAM(room.Rev) {
+		if time.Now().After(deadline) {
+			t.Fatal("b did not resync its room cache after resubscribing")
+		}
+		time.Sleep(10 * time.Millisecond)
 	}
 }
