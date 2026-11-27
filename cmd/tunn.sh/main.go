@@ -171,7 +171,7 @@ func main() {
 	}
 }
 
-// migrateToRedis is --migrate-to-redis: a one-shot copy of the disk store
+// migrateToRedis is --migrate-to-redis: a one-shot copy of the local store
 // into Redis (PLAN-M9 M9.3). It needs no host key and starts no server.
 func migrateToRedis(rooms, redisURL string) {
 	if rooms == "" || redisURL == "" {

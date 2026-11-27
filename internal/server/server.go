@@ -75,7 +75,7 @@ type Server struct {
 	tea     ssh.Handler
 }
 
-// openStore picks the room store: Redis when RedisURL is set, else the disk
+// openStore picks the room store: Redis when RedisURL is set, else the local
 // provider on RoomsDir.
 func openStore(cfg Config) (store.Store, error) {
 	switch {
