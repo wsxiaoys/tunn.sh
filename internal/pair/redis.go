@@ -53,7 +53,9 @@ const (
 
 	// redisMaxAttempts bounds the optimistic retries of one compare-and-set.
 	redisMaxAttempts = 32
-	// redisTimeout bounds one Redis operation, retries included.
+	// redisTimeout bounds one Redis operation, retries included. A single
+	// blocked read gives up sooner, at the client's socket timeout
+	// (store.ConnectRedis).
 	redisTimeout = 10 * time.Second
 )
 

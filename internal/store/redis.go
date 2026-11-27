@@ -55,7 +55,8 @@ const (
 
 	// redisMaxAttempts bounds the optimistic retries of one mutation.
 	redisMaxAttempts = 32
-	// redisTimeout bounds one store operation, retries included.
+	// redisTimeout bounds one store operation, retries included. A single
+	// blocked read gives up sooner, at redisSocketTimeout (see ConnectRedis).
 	redisTimeout = 10 * time.Second
 )
 
@@ -77,14 +78,40 @@ func OpenRedis(url string) (Store, error) {
 	return NewRedis(c, ""), nil
 }
 
+// The bounds every Redis call runs under, set on the one client the store,
+// the mesh and pair share. go-redis reads a zero in each of these as "use
+// the default", not "none" (MaxRetries 0 means 3 retries; zero backoffs
+// mean 10 ms / 1 s; a zero ReadTimeout means 5 s), so all are set here and
+// nothing is inherited by accident.
+const (
+	// redisSocketTimeout caps one socket read or write. 5 s is go-redis's
+	// own default, kept so the effective read bound does not move.
+	redisSocketTimeout = 5 * time.Second
+	redisMaxRetries    = 3
+	redisMinBackoff    = 10 * time.Millisecond
+	redisMaxBackoff    = time.Second
+)
+
 // ConnectRedis opens a client for the Redis at url (redis:// or rediss://)
 // and checks that it answers, so a server sharing one client between the
 // store and the live mesh fails fast on an unreachable Redis.
+//
+// The client honours the caller's context: a blocked read or write gives
+// up at the earlier of the context's deadline and redisSocketTimeout.
+// Without ContextTimeoutEnabled go-redis hands the socket
+// context.Background(), and only the socket timeout would bound it. These
+// settings override any the URL carries.
 func ConnectRedis(url string) (*redis.Client, error) {
 	opt, err := redis.ParseURL(url)
 	if err != nil {
 		return nil, fmt.Errorf("redis url: %w", err)
 	}
+	opt.ContextTimeoutEnabled = true
+	opt.ReadTimeout = redisSocketTimeout
+	opt.WriteTimeout = redisSocketTimeout
+	opt.MaxRetries = redisMaxRetries
+	opt.MinRetryBackoff = redisMinBackoff
+	opt.MaxRetryBackoff = redisMaxBackoff
 	c := redis.NewClient(opt)
 	ctx, cancel := context.WithTimeout(context.Background(), redisTimeout)
 	defer cancel()

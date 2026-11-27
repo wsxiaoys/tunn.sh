@@ -563,6 +563,18 @@ deadline shortens a blocked socket read, not even the mesh's 3 s. The mid-drain
 not the store's 10 s context. The retry policy should replace this with one
 explicit set of bounds.
 
+**Library-side bounds made explicit.** `store.ConnectRedis` now sets
+`ContextTimeoutEnabled`, `ReadTimeout`/`WriteTimeout` (5 s, today's effective
+read bound) and `MaxRetries`/`MinRetryBackoff`/`MaxRetryBackoff` (3, 10 ms,
+1 s, the values go-redis gave us), overriding the URL — each because go-redis
+reads `0` as "the default", not "none". The context is now authoritative: a
+blocked read gives up at the earlier of the context deadline and the 5 s
+socket timeout. Measured against a black-holed socket
+(`TestRedisBlockedReadBoundedByContext`, `internal/mesh`): a mesh read returns
+at 3.0 s, its `redisTimeout`, where it took 5.0 s before. What remains open
+is only our own call-site retry policy above; it may also retune the 5 s
+socket bound, with evidence.
+
 Related: `internal/mesh/redis.go`, `internal/pair/redis.go`; `docs/PLAN-M10.md` §5.
 Source: LiveKit self-hosting — <https://docs.livekit.io/transport/self-hosting/>,
 distributed <https://docs.livekit.io/transport/self-hosting/distributed/>; server
