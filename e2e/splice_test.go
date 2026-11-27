@@ -77,6 +77,7 @@ type spliceHarness struct {
 	device   ed25519.PrivateKey
 	node     *exec.Cmd
 	nodeLog  *syncBuf
+	nodeEdge int // the edge the node's ssh config points at
 }
 
 // newSpliceHarness starts edges A and B on one miniredis, seeds a room with
@@ -214,6 +215,7 @@ func writeFile(t *testing.T, path, s string) {
 // there.
 func (h *spliceHarness) pointNodeAt(e int, keyFile string) {
 	h.t.Helper()
+	h.nodeEdge = e
 	if keyFile == "" {
 		keyFile = filepath.Join(h.dir, "gpu")
 	}
@@ -256,7 +258,7 @@ func (h *spliceHarness) connectNode() {
 	})
 	h.node, h.nodeLog = cmd, log
 	waitLog(h.t, log, "✔", 20*time.Second)
-	h.waitLease(edgeB)
+	h.waitLease(h.nodeEdge)
 }
 
 // waitLease waits until gpu's lease names edge e.

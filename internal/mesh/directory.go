@@ -15,6 +15,8 @@ type nodeDirectory interface {
 	get(roomID, key string) *Node
 	// inRoom lists the online nodes of roomID, in no particular order.
 	inRoom(roomID string) []*Node
+	// all lists every node this edge holds, in no particular order.
+	all() []*Node
 	// holder returns the lease of node key when another edge, one with an
 	// inter-edge address, holds it; ok is false otherwise.
 	holder(key string) (l nodeLease, ok bool)
@@ -73,6 +75,18 @@ func (d *localDirectory) holder(string) (nodeLease, bool) { return nodeLease{}, 
 func (d *localDirectory) elsewhere(string) []NodeInfo { return nil }
 
 func (d *localDirectory) forget(string, epoch) bool { return false }
+
+func (d *localDirectory) all() []*Node {
+	d.mu.Lock()
+	defer d.mu.Unlock()
+	var out []*Node
+	for _, room := range d.nodes {
+		for _, n := range room {
+			out = append(out, n)
+		}
+	}
+	return out
+}
 
 func (d *localDirectory) inRoom(roomID string) []*Node {
 	d.mu.Lock()

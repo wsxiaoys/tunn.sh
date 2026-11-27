@@ -21,9 +21,9 @@ type Listener struct {
 
 	mu       sync.Mutex
 	closed   bool
-	sessions map[*yamux.Session]bool
-	accepted int // sessions that completed the hello
-	streams  int // streams peers opened
+	sessions map[*yamux.Session]bool // the live peer sessions; Close leaves them up
+	accepted int                     // sessions that completed the hello
+	streams  int                     // streams peers opened
 }
 
 // Handler serves one splice stream opened by the edge called peer. It owns
@@ -64,20 +64,14 @@ func (l *Listener) Streams() int {
 	return l.streams
 }
 
-// Close stops listening and ends every peer session.
+// Close stops accepting peer connections. The peer sessions already
+// established stay up, so the splices on them keep relaying (a draining
+// edge, M-edge-network Phase 4): they end with their node tunnels or the process.
 func (l *Listener) Close() error {
 	l.mu.Lock()
 	l.closed = true
-	sessions := make([]*yamux.Session, 0, len(l.sessions))
-	for s := range l.sessions {
-		sessions = append(sessions, s)
-	}
 	l.mu.Unlock()
-	err := l.ln.Close()
-	for _, s := range sessions {
-		_ = s.Close()
-	}
-	return err
+	return l.ln.Close()
 }
 
 func (l *Listener) acceptLoop() {

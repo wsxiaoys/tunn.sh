@@ -267,6 +267,8 @@ func (d *redisDirectory) get(roomID, key string) *Node { return d.local.get(room
 
 func (d *redisDirectory) inRoom(roomID string) []*Node { return d.local.inRoom(roomID) }
 
+func (d *redisDirectory) all() []*Node { return d.local.all() }
+
 // leaseOf returns the lease of node key: the edge holding it, whichever edge
 // that is. ok is false when no edge holds the node.
 func (d *redisDirectory) leaseOf(key string) (l nodeLease, ok bool, err error) {
