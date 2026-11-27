@@ -50,7 +50,7 @@ Moving to a global edge network unlocks:
   nearest PoP; same-region caller ↔ node traffic never leaves the region.
 - **Zero-downtime deploys & HA:** removing the single-attach volume allows
   rolling deploys and automatic failover when a machine or region degrades.
-- **Zero UX change:** `ssh tunn.sh`, `ssh -J tunn.sh <name>`, and
+- **Zero UX change:** `ssh tunn.sh`, `ssh tunn.sh+<name>`, and
   `https://app.tunn.sh` keep working with a single static Anycast IP and zero
   DNS changes as regions are added or removed.
 
@@ -71,7 +71,7 @@ What stays unchanged:
 Two independent TCP connections cannot be migrated across hosts:
 
 1. **Node → Edge B** (long-lived outbound SSH + yamux tunnel).
-2. **Caller → Edge A** (`ssh -J tunn.sh <name>` or browser WebSocket).
+2. **Caller → Edge A** (`ssh tunn.sh+<name>` or browser WebSocket).
 
 Unlike HTTP (`307 Redirect` / `fly-replay`), **SSH has no redirect mechanism**.
 Once `openssh` completes the outer SSH handshake with Edge A and requests
@@ -186,7 +186,7 @@ private mesh (Fly 6PN WireGuard, or mTLS with a shared cluster CA/secret).
 
 ### Stream flow
 
-1. Caller connects to Edge A (`ssh -J tunn.sh <name>` or `relay.tunn.sh`
+1. Caller connects to Edge A (`ssh tunn.sh+<name>` or `relay.tunn.sh`
    `/stream?node=<name>`).
 2. Edge A runs `mesh.Resolve(callerKey, host)` using its local store/cache to
    authorize `Allowed(caller, target)`.

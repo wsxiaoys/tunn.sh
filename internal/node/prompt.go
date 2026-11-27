@@ -20,7 +20,7 @@ type shellChoice struct {
 	custom bool
 }
 
-// ChooseShell asks, with an arrow picker, what a plain `ssh -J tunn.sh <node>`
+// ChooseShell asks, with an arrow picker, what a plain `ssh tunn.sh+<node>`
 // login should run. It reads the keyboard and draws on /dev/tty, so it works
 // even when the caller is `... | sh` and stdin is the script. ok is false when
 // there is no controlling terminal; the caller then keeps the login shell.
@@ -178,7 +178,7 @@ var (
 
 func (m chooseModel) View() tea.View {
 	var b strings.Builder
-	b.WriteString(pickTitle.Render("What should a plain `ssh -J tunn.sh <node>` login run?") + "\n\n")
+	b.WriteString(pickTitle.Render("What should a plain `ssh tunn.sh+<node>` login run?") + "\n\n")
 
 	if m.other {
 		b.WriteString("  command (run by a login shell): " + m.input + "▏\n\n")

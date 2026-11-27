@@ -5,7 +5,10 @@ import (
 	"strings"
 	"testing"
 
+	"charm.land/ssh"
+
 	"tunn.sh/internal/mesh"
+	"tunn.sh/internal/sshconfig"
 	"tunn.sh/internal/store"
 )
 
@@ -22,7 +25,7 @@ func TestWriteInfo(t *testing.T) {
 	want := `room hazy-gecko-59 · you are admin
 
 mac       offline
-tinybox   linux/amd64      ssh -J tunn.sh tinybox
+tinybox   linux/amd64      ssh tunn.sh+tinybox
 `
 	if b.String() != want {
 		t.Errorf("admin info:\n%s\nwant:\n%s", b.String(), want)
@@ -62,7 +65,7 @@ func TestWriteInfoNotes(t *testing.T) {
 	s.writeInfo(&b, room, admin, online)
 	want := `room hazy-gecko-59 · you are admin
 
-gpu-1   linux/amd64   gpu: training   ssh -J tunn.sh gpu-1
+gpu-1   linux/amd64   gpu: training   ssh tunn.sh+gpu-1
 mac     offline       laptop: light work
 `
 	if b.String() != want {
@@ -84,7 +87,7 @@ func TestWriteInfoLongNoteWraps(t *testing.T) {
 	s.writeInfo(&b, room, admin, online)
 	want := `room hazy-gecko-59 · you are admin
 
-tinybox   linux/amd64   ssh -J tunn.sh tinybox
+tinybox   linux/amd64   ssh tunn.sh+tinybox
   this is a remote computer california mostly used as a test box
 `
 	if b.String() != want {
@@ -111,5 +114,38 @@ func TestWriteInfoMaxLengthNote(t *testing.T) {
 	}
 	if joined := strings.Join(got, ""); joined != note {
 		t.Errorf("full note not shown (%d/%d runes):\n%s", len([]rune(joined)), store.MaxNote, b.String())
+	}
+}
+
+// fakeSession is an ssh.Session that only captures stdout. The remaining
+// methods are promoted from the embedded (nil) interface and never called.
+type fakeSession struct {
+	ssh.Session
+	out bytes.Buffer
+}
+
+func (f *fakeSession) Write(p []byte) (int, error) { return f.out.Write(p) }
+
+// cmdSSHConfig serves the managed ssh config block installer to a caller that
+// is not a node: no IdentityFile, just Host tunn.sh+* -> ProxyJump tunn.sh.
+func TestCmdSSHConfig(t *testing.T) {
+	s := &Server{Public: ParsePublic("tunn.sh")}
+	fake := &fakeSession{}
+	if code := s.cmdSSHConfig(fake); code != 0 {
+		t.Fatalf("cmdSSHConfig = %d, want 0", code)
+	}
+	got := fake.out.String()
+	for _, want := range []string{
+		sshconfig.BlockStart,
+		"Host tunn.sh+*",
+		"  ProxyJump tunn.sh",
+		"ssh-config | sh",
+	} {
+		if !strings.Contains(got, want) {
+			t.Errorf("ssh-config snippet missing %q:\n%s", want, got)
+		}
+	}
+	if strings.Contains(got, "IdentityFile") {
+		t.Errorf("a non-node installer must not pin an identity:\n%s", got)
 	}
 }

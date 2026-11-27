@@ -83,14 +83,14 @@ func (m *mesh) runSkillCommand(t *testing.T, id, home, line string) {
 		if r.code != 0 || !strings.Contains(r.stdout, "test-room-01") || !strings.Contains(r.stdout, "gpu: training") {
 			t.Errorf("skill %q: %+v", line, r)
 		}
-	case strings.HasPrefix(line, "ssh -J") && strings.Contains(line, "<cmd>"):
-		run := strings.ReplaceAll(line, "node+<name>", "node+gpu")
+	case strings.HasPrefix(line, "ssh tunn.sh+") && strings.Contains(line, "<cmd>"):
+		run := strings.ReplaceAll(line, "tunn.sh+<name>", "tunn.sh+gpu")
 		run = strings.ReplaceAll(run, "<cmd>", "echo tunn-skill-ok")
 		if r := m.runHome(id, "sh", "", "-c", run); r.code != 0 || !strings.Contains(r.stdout, "tunn-skill-ok") {
 			t.Errorf("skill %q: %+v", line, r)
 		}
-	case strings.HasPrefix(line, "ssh -J") && strings.Contains(line, "node+<name>"):
-		run := strings.ReplaceAll(line, "node+<name>", "node+gpu") + " -tt"
+	case strings.HasPrefix(line, "ssh tunn.sh+"):
+		run := strings.ReplaceAll(line, "tunn.sh+<name>", "tunn.sh+gpu") + " -tt"
 		if r := m.runHome(id, "sh", "echo tunn-login-ok\nexit\n", "-c", run); r.code != 0 || !strings.Contains(r.stdout, "tunn-login-ok") {
 			t.Errorf("skill %q: %+v", line, r)
 		}
@@ -104,7 +104,7 @@ func (m *mesh) runSkillCommand(t *testing.T, id, home, line string) {
 			t.Fatal(err)
 		}
 		run := strings.Replace(line, "./file", src, 1)
-		run = strings.Replace(run, "node+<name>:~/work/", "node+gpu:"+dst+"/", 1)
+		run = strings.Replace(run, "tunn.sh+<name>:~/work/", "tunn.sh+gpu:"+dst+"/", 1)
 		if r := m.runHome(id, "sh", "", "-c", run); r.code != 0 {
 			t.Fatalf("skill %q: %+v", line, r)
 		}
@@ -125,12 +125,11 @@ func (m *mesh) runSkillCommand(t *testing.T, id, home, line string) {
 		dst := filepath.Join(home, "tree")
 		// rsync can stall on a prompt or a half-open connection; bound its I/O
 		// and force the ssh transport non-interactive. The harness PATH wrapper
-		// already supplies -F <cfg>, so the -J path under test is unchanged.
-		run := strings.Replace(line, "-e 'ssh -J tunn.sh'",
-			"-e 'ssh -o BatchMode=yes -o StrictHostKeyChecking=no -o ConnectTimeout=10 -J tunn.sh'", 1)
-		run = strings.Replace(run, "rsync ", "rsync --timeout=30 ", 1)
+		// supplies -F <cfg>, so the managed block under test is unchanged.
+		run := strings.Replace(line, "rsync ",
+			"rsync --timeout=30 -e 'ssh -o BatchMode=yes -o StrictHostKeyChecking=no -o ConnectTimeout=10' ", 1)
 		run = strings.Replace(run, "./dir/", src+"/", 1)
-		run = strings.Replace(run, "node+<name>:~/work/dir/", "node+gpu:"+dst+"/", 1)
+		run = strings.Replace(run, "tunn.sh+<name>:~/work/dir/", "tunn.sh+gpu:"+dst+"/", 1)
 		if r := m.runHome(id, "sh", "", "-c", run); r.code != 0 {
 			t.Fatalf("skill %q: %+v", line, r)
 		}
@@ -165,7 +164,7 @@ func (m *mesh) runSkillForward(t *testing.T, id, home, line string) {
 	}()
 	remotePort := ln.Addr().(*net.TCPAddr).Port
 	localPort := freePort(t)
-	run := strings.ReplaceAll(line, "node+<name>", "node+gpu")
+	run := strings.ReplaceAll(line, "tunn.sh+<name>", "tunn.sh+gpu")
 	// The skill uses the same port on both ends; give the local side its own
 	// so it does not clash with the listener standing in for the node.
 	run = strings.Replace(run, "<port>", strconv.Itoa(localPort), 1)
@@ -201,7 +200,7 @@ func (m *mesh) runSkillForward(t *testing.T, id, home, line string) {
 
 // TestIdentitySSHConfig checks the managed block `tunn connect` writes: it
 // pins the node's identity, backs the file up, is idempotent, and makes the
-// short `ssh node+<name>` form work from ~/.ssh/config alone (M5.2).
+// short `ssh tunn.sh+<name>` form work from ~/.ssh/config alone (M5.2, M8).
 func TestIdentitySSHConfig(t *testing.T) {
 	m := newMesh(t)
 	m.connect("gpu")
@@ -215,8 +214,8 @@ func TestIdentitySSHConfig(t *testing.T) {
 	cfg := string(b)
 	for _, want := range []string{
 		">>> tunn.sh connect (managed) >>>",
-		"Host node+*",
-		"  ProxyJump tunnsrv",
+		"Host tunn.sh+*",
+		"  ProxyJump tunn.sh",
 		"  IdentityFile " + filepath.Join(m.dir, "mac"),
 	} {
 		if !strings.Contains(cfg, want) {
@@ -227,13 +226,71 @@ func TestIdentitySSHConfig(t *testing.T) {
 		t.Errorf("no backup of the original config: %v", err)
 	}
 	// The short form works with only ~/.ssh/config (no -J, no -F).
-	if r := m.runHome("mac", "sh", "", "-c", "ssh node+gpu 'echo alias-ok'"); r.code != 0 || !strings.Contains(r.stdout, "alias-ok") {
-		t.Fatalf("ssh node+gpu: %+v", r)
+	if r := m.runHome("mac", "sh", "", "-c", "ssh tunn.sh+gpu 'echo alias-ok'"); r.code != 0 || !strings.Contains(r.stdout, "alias-ok") {
+		t.Fatalf("ssh tunn.sh+gpu: %+v", r)
 	}
 	// Idempotent: a reconnect leaves exactly one managed block.
 	m.connect("mac")
 	b2, _ := os.ReadFile(cfgPath)
 	if n := strings.Count(string(b2), ">>> tunn.sh connect (managed) >>>"); n != 1 {
 		t.Fatalf("%d managed blocks after reconnect:\n%s", n, b2)
+	}
+}
+
+// A machine that is not a node (no tunn binary, so `connect` never runs)
+// installs the same block from the server: `ssh tunn.sh ssh-config | sh`,
+// after which the short form works from the block alone.
+func TestSSHConfigInstaller(t *testing.T) {
+	m := newMesh(t)
+	m.connect("gpu")
+
+	// A fresh identity with its own HOME, no managed block, no tunn binary.
+	home := filepath.Join(m.dir, "home-fresh")
+	if err := os.MkdirAll(filepath.Join(home, ".ssh"), 0o700); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.MkdirAll(filepath.Join(home, "bin"), 0o700); err != nil {
+		t.Fatal(err)
+	}
+	cfg := filepath.Join(home, ".ssh", "config")
+	os.WriteFile(cfg, []byte(fmt.Sprintf(`Host tunn.sh
+  HostName 127.0.0.1
+  Port %d
+Host *
+  IdentityFile %s
+  IdentitiesOnly yes
+  StrictHostKeyChecking no
+  UserKnownHostsFile /dev/null
+  LogLevel ERROR
+  BatchMode yes
+`, m.port, filepath.Join(m.dir, "admin"))), 0o600)
+	real, err := exec.LookPath("ssh")
+	if err != nil {
+		t.Fatal(err)
+	}
+	wrapper := "#!/bin/sh\nexec " + real + " -F '" + cfg + "' \"$@\"\n"
+	if err := os.WriteFile(filepath.Join(home, "bin", "ssh"), []byte(wrapper), 0o755); err != nil {
+		t.Fatal(err)
+	}
+
+	// Install the block with the served snippet, run by the caller's shell.
+	r := m.runHome("fresh", "sh", "", "-c", "ssh tunn.sh ssh-config | sh")
+	if r.code != 0 || !strings.Contains(r.stderr, "installed the ssh config block") {
+		t.Fatalf("ssh-config install: %+v", r)
+	}
+	b, _ := os.ReadFile(cfg)
+	got := string(b)
+	for _, want := range []string{"# >>> tunn.sh connect (managed) >>>", "Host tunn.sh+*", "ProxyJump tunn.sh"} {
+		if !strings.Contains(got, want) {
+			t.Fatalf("installer did not write %q:\n%s", want, got)
+		}
+	}
+	// The managed block is last; it must not pin an identity (Host * does).
+	if block := got[strings.Index(got, "# >>> tunn.sh connect (managed) >>>"):]; strings.Contains(block, "IdentityFile") {
+		t.Errorf("installer pinned an identity in the managed block:\n%s", block)
+	}
+	// The short form now works from the block alone, with no tunn binary.
+	if r := m.runHome("fresh", "sh", "", "-c", "ssh tunn.sh+gpu 'echo fresh-ok'"); r.code != 0 || !strings.Contains(r.stdout, "fresh-ok") {
+		t.Fatalf("ssh tunn.sh+gpu after install: %+v", r)
 	}
 }
