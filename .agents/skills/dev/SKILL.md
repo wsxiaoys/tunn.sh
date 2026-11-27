@@ -33,12 +33,13 @@ and go straight to a worktree + PR.
 
 ## 3. Worktree
 
-Develop **outside** the main checkout (never a repo-local `.worktrees/`):
+Develop **outside** the main checkout (never a repo-local `.worktrees/`).
+From the main checkout (`~/Projects/tunn.sh`), the worktree is a sibling at
+`../tunn.sh.worktrees/<name>`:
 
 ```sh
-git -C ~/Projects/tunn.sh fetch
-git -C ~/Projects/tunn.sh worktree add -b <area>/<name> \
-  ~/Projects/tunn.sh.worktrees/<name> master
+cd ~/Projects/tunn.sh && git fetch
+git worktree add -b <area>/<name> ../tunn.sh.worktrees/<name> master
 ```
 
 Base on the latest **local** `master` (it can be ahead of `origin` from another
@@ -50,7 +51,7 @@ lands. In a fresh worktree run `npm ci` in `web/app/` before building the app.
 PR-first, always, unless the user explicitly says "commit and deploy" / "merge":
 
 ```sh
-cd ~/Projects/tunn.sh.worktrees/<name>
+cd ../tunn.sh.worktrees/<name>        # from the main checkout
 git add -A && git commit -m "..."
 git push -u origin <branch>
 gh pr create --repo wsxiaoys/tunn.sh --base master --title "..." --body "..."
@@ -65,7 +66,7 @@ the PR body honest about anything unverified.
 (`'master' is already used by worktree …`) but the remote merge already
 happened: verify with `gh pr view <n> --json state,mergedAt,mergeCommit`, then
 `git push origin --delete <branch>`, fast-forward the main checkout's `master`,
-and `git worktree remove --force <path>` + `git branch -D <branch>`.
+and `git worktree remove --force ../tunn.sh.worktrees/<name>` + `git branch -D <branch>`.
 
 ## Repo facts
 
