@@ -74,7 +74,7 @@ A **mode on an existing room**, not a separate network object:
   unchanged. Mesh adds only **IPAM** (`pubkey → mesh IP`) and **WireGuard config
   distribution**.
 - **The relay keeps its role and gains one.** It is already the coordination
-  point (nodes dial out and hold a session); it becomes the blind fallback for
+  point (nodes dial out and hold a session); it becomes the blind carrier for
   mesh packets too (§8).
 
 ---
@@ -230,7 +230,7 @@ $ curl -s http://gpu-01:8080/health
 $ sudo wg show tunn-mesh
 interface: tunn-mesh
   peer: <gpu-01 key>
-    endpoint: relay (v1)                    # v2: a direct endpoint when reachable
+    endpoint: relay (v1)
     latest handshake: 12 seconds ago
     transfer: 1.2 MiB received, 640 KiB sent
 ```
@@ -250,7 +250,7 @@ $ ssh tunn.sh info
   gpu-01   100.64.0.3   online   gpu: training
 
 # mesh status/toggle live in the room TUI (no sudo; the same `ssh tunn.sh`)
-$ ssh tunn.sh            # [2] mesh → peers, relay/direct; enable/disable the room
+$ ssh tunn.sh            # [2] mesh → peers; enable/disable the room
 ```
 
 ### h. Disconnect / uninstall
@@ -279,12 +279,12 @@ The name is metadata the room already has; the IP is the only new field.
 ## 8. Data plane
 
 **WireGuard, coordinated over the existing control channel.** Nodes already
-dial out and hold a session, so the server can push peer configs and learned
-endpoints **without new signaling** — no separate rendezvous protocol.
+dial out and hold a session, so the server can push peer configs **without new
+signaling** — no separate rendezvous protocol.
 
 ### v1: relay-only
 
-All mesh packets go through the relay; there is **no direct path in v1**.
+All mesh packets go through the relay; there is **no direct peer path**.
 
 - The carrier is a **reliable stream on TCP/443** — the same class as the
   existing SSH channel. WireGuard's encrypted packets are framed onto a stream
@@ -298,8 +298,8 @@ All mesh packets go through the relay; there is **no direct path in v1**.
 
 **Why relay-only is enough:** when there is no direct path (cross-network,
 symmetric NAT/CGNAT), two peers *necessarily* meet at the relay — connectivity
-never depends on a direct path. Direct paths are a pure optimization, so v1
-leaves them out.
+never depends on a direct path. So the mesh is relay-only (edges reach each
+other over 6PN), and no direct or punched peer paths are planned.
 
 Two costs to own:
 
@@ -312,13 +312,6 @@ Two costs to own:
   the cost model. Decide explicitly whether to accept it or give the mesh a
   separate ingress (§13).
 
-### v2 (deferred): direct paths
-
-Host-candidate discovery so peers that *can* reach each other (same LAN, public
-IPs, successful punch) bypass the relay — lower latency, no relay bandwidth,
-native UDP. Deferred; v1 stands on its own. Pairs with the bounded
-LAN-direct `tunn dial` idea in [`BACKLOG.md`](BACKLOG.md).
-
 ### Why no UDP — anywhere
 
 The relay never needs UDP, at any stage:
@@ -328,9 +321,6 @@ The relay never needs UDP, at any stage:
   `conn.Bind` is backed by the relay stream (the DERP-only mode of
   `magicsock`), **not** a UDP socket. The node opens no UDP; the relay touches no
   UDP.
-- **v2 direct paths** use UDP only **between two peers** (their own networks);
-  the relay still only signals, over the existing TCP/SSH control channel. Our
-  infrastructure never handles UDP at any stage.
 - **Fly.io UDP is unnecessary.** It works, but costs: a dedicated public IPv4
   ($2/mo), binding `fly-global-services` with identical internal/external port,
   no public IPv6; and a machine change drops every in-flight flow. Anycast —
@@ -375,7 +365,7 @@ machines are on one network."
 It must be stated plainly: **enabling the mesh widens reach beyond the
 per-target `Allowed`** that governs `ssh -J`. So enabling mesh is a
 **room-level toggle** (in the `ssh tunn.sh` TUI), or the docs must say it means
-"this room is full-mesh". Any ACL beyond that is v2 — the governance slope we
+"this room is full-mesh". Any ACL beyond that is out of scope — the governance slope we
 are deliberately not climbing yet (§1, §11).
 
 ---
@@ -396,7 +386,7 @@ network platform.
 | D1 | Build the client (`wireguard-go`); **do not reuse `tailscaled`** | A deletes the protocol-compatibility tax; the room stays the identity |
 | D2 | Mesh is a **mode on the room**, not a second product | Reuses store, identity, invite, TUI, relay |
 | D3 | **No userspace netstack.** Two modes only: non-root SSH / root kernel TUN | Userspace was neither transparent nor simple; root is the price of a real peer |
-| D4 | **v1 is relay-only** (DERP-style blind forwarding) | Cross-network peers meet at the relay anyway; direct paths are an optimization |
+| D4 | **v1 is relay-only** (DERP-style blind forwarding) | Cross-network peers meet at the relay anyway; no direct peer paths are planned |
 | D5 | **ed25519 required**; X25519 derived from it | Enables derivation; a clean break beats dead key types |
 | D6 | **Default intercommunication**, as a room toggle | Simplest behavior; the toggle makes the widened reach explicit |
 
@@ -412,8 +402,6 @@ network platform.
    resolver or just an `ssh`-config alias.
 4. **Toggle semantics:** "mesh on" per room — what exactly does the toggle
    enable, and how is it surfaced in `info` / the TUI?
-5. **Relationship to `dial`:** the bounded LAN-direct `tunn dial` and this mesh
-   both need peer discovery — share one candidate path, or keep them separate?
 
 ---
 
@@ -437,7 +425,3 @@ confirm peer reach. Gate `connect` on root/TUN availability.
 Blind node ↔ node WireGuard forwarding over the relay (DERP-style). Mesh works
 across symmetric NAT/CGNAT with no direct path. Surface mesh IPs/status in
 `info` and the TUI; expose the room toggle.
-
-### Phase 4 (deferred) — Direct paths & policy
-Host-candidate discovery for direct UDP; then, only with a concrete user, a
-minimal ACL (the governance slope).
