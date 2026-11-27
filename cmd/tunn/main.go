@@ -61,8 +61,8 @@ func main() {
 		Log:      os.Stderr,
 	}
 
-	// Pin the identity and define `node+*` in ~/.ssh/config so the skill's
-	// short `ssh node+<name>` form works for a tool (M5.2).
+	// Pin the identity and define `Host tunn.sh+*` in ~/.ssh/config so the
+	// skill's short `ssh tunn.sh+<name>` form works for a tool (M5.2, M8).
 	if _, err := node.InstallSSHConfig(cfg); err != nil {
 		fmt.Fprintln(os.Stderr, "tunn.sh: ssh config:", err)
 	}
@@ -98,7 +98,7 @@ func main() {
 			what = cfg.Shell
 			reinstall = "ssh tunn.sh connect --daemon --shell '" + cfg.Shell + "' | sh"
 		}
-		fmt.Fprintf(os.Stderr, "✔ installed %s\n  starts at login · reconnects automatically\n  `ssh -J tunn.sh <node>` runs: %s\n  re-install without prompts: %s\n", path, what, reinstall)
+		fmt.Fprintf(os.Stderr, "✔ installed %s\n  starts at login · reconnects automatically\n  `ssh %s+<node>` runs: %s\n  re-install without prompts: %s\n", path, node.RelayHost(cfg.Server), what, reinstall)
 		return
 	}
 

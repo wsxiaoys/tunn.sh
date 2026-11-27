@@ -166,10 +166,10 @@ tunn's own reach is a separate path and can also take the direct route — see
 without peering/VPN, so the guarantee implies one provider + region per group.
 
 **Skill consistency — LAN-direct returns, bounded.** The agent skill must stay
-one interface: `ssh node+<name>` for every node, spawned or not. So the
+one interface: `ssh tunn.sh+<name>` for every node, spawned or not. So the
 same-LAN advantage is not exposed by giving the skill a second mechanism (e.g.
 ssh the spawn group's private IP); it goes into the transport, transparently:
-`Host node+*` → `ProxyCommand tunn dial`, which races the LAN candidate against
+`Host tunn.sh+*` → `ProxyCommand tunn dial`, which races the LAN candidate against
 the warm relay and falls back. That is the dropped LAN-direct increment
 returning — but bounded: **no mDNS, no STUN, no punch, no QUIC**, only the TCP
 listener, the candidate report, and the host-key pin, used where spawn
@@ -180,7 +180,7 @@ agent addresses nodes.
 **Direct is caller-agnostic.** The dialer lives wherever an ssh caller lives,
 and `Allowed(caller, target)` does not care what kind of caller it is — so
 node→node and admin→node use the identical path. A node installs the same
-`node+*` block on `tunn connect` (`sshconfig.go`), so `ssh node+<peer>` from a
+`tunn.sh+*` block on `tunn connect` (`sshconfig.go`), so `ssh tunn.sh+<peer>` from a
 node goes through the same `tunn dial`. The only path that stays relayed is
 the browser/web terminal: it is Noise over the WebSocket, not ssh, so there is
 no ProxyCommand to replace (and device keys are rejected on direct-tcpip by

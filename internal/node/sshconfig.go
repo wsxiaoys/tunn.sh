@@ -2,20 +2,23 @@ package node
 
 import (
 	"errors"
-	"fmt"
 	"os"
 	"os/exec"
 	"path/filepath"
 	"strings"
+
+	"tunn.sh/internal/sshconfig"
 )
 
 // The managed block `tunn connect` writes into the user's ssh config: it
-// pins the identity this node connects with and defines `Host node+*` so
-// `ssh node+<name> '<cmd>'` and `scp` reach the room through tunn.sh (M5.2).
-// The markers let the block be found, refreshed, and removed by hand.
+// pins the identity this node connects with and defines `Host tunn.sh+*` so
+// `ssh tunn.sh+<name> '<cmd>'` and `scp` reach the room through tunn.sh
+// (M5.2, M8). The block format and markers live in internal/sshconfig, shared
+// with the server's `ssh-config` installer. The markers let the block be
+// found, refreshed, and removed by hand.
 const (
-	sshBlockStart = "# >>> tunn.sh connect (managed) >>>"
-	sshBlockEnd   = "# <<< tunn.sh connect (managed) <<<"
+	sshBlockStart = sshconfig.BlockStart
+	sshBlockEnd   = sshconfig.BlockEnd
 )
 
 // InstallSSHConfig writes the managed block into ~/.ssh/config and returns
@@ -104,40 +107,14 @@ func writeManagedBlock(path, jump, port, identity string) (bool, error) {
 	return true, os.WriteFile(path, []byte(next), 0o600)
 }
 
-// managedBlock renders the block: the outer hop pins the identity, the
-// `node+*` host gives the agent the short form.
+// managedBlock renders the node's managed block: the outer hop pins the
+// identity, the `tunn.sh+*` host gives the caller the short form.
 func managedBlock(jump, port, identity string) string {
-	var b strings.Builder
-	b.WriteString(sshBlockStart + "\n")
-	if identity != "" || (port != "" && port != "22") {
-		fmt.Fprintf(&b, "Host %s\n", jump)
-		if port != "" && port != "22" {
-			fmt.Fprintf(&b, "  Port %s\n", port)
-		}
-		if identity != "" {
-			fmt.Fprintf(&b, "  IdentityFile %s\n", identity)
-		}
-	}
-	b.WriteString("Host node+*\n")
-	fmt.Fprintf(&b, "  ProxyJump %s\n", jump)
-	if identity != "" {
-		fmt.Fprintf(&b, "  IdentityFile %s\n", identity)
-	}
-	b.WriteString(sshBlockEnd + "\n")
-	return b.String()
+	return sshconfig.Block(jump, port, identity)
 }
 
 // replaceBlock drops any existing managed block from existing and appends a
 // fresh one, preserving the rest of the file.
 func replaceBlock(existing, block string) string {
-	if i := strings.Index(existing, sshBlockStart); i >= 0 {
-		if j := strings.Index(existing, sshBlockEnd); j >= i {
-			existing = existing[:i] + existing[j+len(sshBlockEnd):]
-		}
-	}
-	existing = strings.TrimRight(existing, "\n")
-	if existing == "" {
-		return block
-	}
-	return existing + "\n\n" + block
+	return sshconfig.Replace(existing, block)
 }

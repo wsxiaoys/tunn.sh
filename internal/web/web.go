@@ -381,7 +381,9 @@ func (s *Server) stream(w http.ResponseWriter, r *http.Request) {
 		fail(ctx, c, webproto.CodeBad, errors.New("expected open"))
 		return
 	}
-	node, err := s.cfg.Mesh.Resolve(mem.Key, open.Node)
+	// The browser names a node; the relay resolves it through the canonical
+	// short target, the same string `ssh tunn.sh+<name>` uses (M8).
+	node, err := s.cfg.Mesh.Resolve(mem.Key, mesh.ShortPrefix+open.Node)
 	switch {
 	case errors.Is(err, mesh.ErrOffline):
 		fail(ctx, c, webproto.CodeOffline, err)
