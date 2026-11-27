@@ -5,7 +5,8 @@
 //
 // It is shared by internal/tui (creates, approves), internal/web (claims
 // device links) and internal/server (claims node links), so none imports the
-// others. State is in memory only.
+// others. Links live in this process (New) or, so that a link minted on one
+// edge can be claimed on another, in a shared Redis (NewRedis).
 package pair
 
 import (
@@ -14,7 +15,6 @@ import (
 	"encoding/base64"
 	"errors"
 	"strings"
-	"sync"
 	"time"
 	"unicode"
 )
@@ -92,22 +92,44 @@ var (
 	ErrCanceled = errors.New("the admin closed the pairing dialog")
 )
 
-// Registry is the set of live pairing links and invite codes.
+// Registry is the set of live pairing links and invite codes. Where they
+// live is its linkStore: in this process (New) or in a Redis shared by every
+// edge (NewRedis), so a link minted on one edge can be claimed on another.
 type Registry struct {
-	mu    sync.Mutex
-	links map[string]*Link // secret → link
+	links linkStore
 	now   func() time.Time
 }
 
-// New returns an empty registry.
-func New() *Registry { return &Registry{links: map[string]*Link{}, now: time.Now} }
+// linkStore is the registry's internal seam for where links live and how a
+// claimer waits for the decision. localLinks keeps them in this process;
+// redisLinks keeps them in Redis (PLAN-M10 §2.1, M10.3).
+type linkStore interface {
+	// add records a new link.
+	add(l *Link)
+	// claim registers c on the link with secret (already normalized) and
+	// waits for the decision, as Registry.Claim.
+	claim(ctx context.Context, secret string, c Claim, onPending func(room string)) (room, name string, err error)
+	// pending returns the claim waiting on l, as Link.Pending.
+	pending(l *Link) (Claim, bool)
+	// done reports whether l can no longer be used, as Link.Done.
+	done(l *Link) bool
+	// finish decides l once; later calls do nothing.
+	finish(l *Link, res Result)
+}
+
+// New returns an empty registry kept in this process.
+func New() *Registry {
+	r := &Registry{now: time.Now}
+	r.links = newLocalLinks(func() time.Time { return r.now() })
+	return r
+}
 
 // Claim is a browser or machine waiting for the admin's decision.
 type Claim struct {
-	Kind        Kind
-	Key         string // public key, authorized_keys form
-	Fingerprint string
-	Label       string // suggested name, e.g. "chrome-macos"
+	Kind        Kind   `json:"kind"`
+	Key         string `json:"key"` // public key, authorized_keys form
+	Fingerprint string `json:"fingerprint"`
+	Label       string `json:"label"` // suggested name, e.g. "chrome-macos"
 }
 
 // Result is the admin's decision for a claim.
@@ -125,7 +147,7 @@ type Link struct {
 	Room    string
 	Expires time.Time
 
-	// guarded by reg.mu
+	// Used by localLinks only, guarded by its mu.
 	claim  *Claim
 	result chan Result // buffered 1; the claimer waits on it
 	done   bool
@@ -145,21 +167,8 @@ func (r *Registry) Create(room string, kind Kind) *Link {
 		}
 		l.Secret = base64.RawURLEncoding.EncodeToString(b)
 	}
-	r.mu.Lock()
-	r.gcLocked()
-	r.links[l.Secret] = l
-	r.mu.Unlock()
+	r.links.add(l)
 	return l
-}
-
-func (r *Registry) gcLocked() {
-	now := r.now()
-	for s, l := range r.links {
-		if now.After(l.Expires) && l.claim == nil {
-			l.done = true
-			delete(r.links, s)
-		}
-	}
 }
 
 // Claim registers a claimer on the link with secret and waits for the admin
@@ -172,51 +181,15 @@ func (r *Registry) Claim(ctx context.Context, secret string, c Claim, onPending 
 	if c.Kind == KindNode {
 		secret = NormalizeCode(secret)
 	}
-	r.mu.Lock()
-	l, ok := r.links[secret]
-	if !ok || l.done || l.claim != nil || l.Kind != c.Kind || r.now().After(l.Expires) {
-		r.mu.Unlock()
-		return "", "", ErrInvalid
-	}
-	l.claim = &c
-	l.result = make(chan Result, 1)
-	ch := l.result
-	r.mu.Unlock()
-	if onPending != nil {
-		onPending(l.Room)
-	}
-
-	expire := time.NewTimer(time.Until(l.Expires))
-	defer expire.Stop()
-	select {
-	case res := <-ch:
-		return l.Room, res.Name, res.Err
-	case <-expire.C:
-		l.finish(Result{Err: ErrInvalid})
-		return "", "", ErrInvalid
-	case <-ctx.Done():
-		l.finish(Result{Err: ctx.Err()})
-		return "", "", ctx.Err()
-	}
+	return r.links.claim(ctx, secret, c, onPending)
 }
 
 // Pending returns the claim waiting for a decision, if any.
-func (l *Link) Pending() (Claim, bool) {
-	l.reg.mu.Lock()
-	defer l.reg.mu.Unlock()
-	if l.claim == nil || l.done {
-		return Claim{}, false
-	}
-	return *l.claim, true
-}
+func (l *Link) Pending() (Claim, bool) { return l.reg.links.pending(l) }
 
 // Done reports whether the link can no longer be used (decided, canceled,
 // claimer gone, or expired without a claim).
-func (l *Link) Done() bool {
-	l.reg.mu.Lock()
-	defer l.reg.mu.Unlock()
-	return l.done || (l.claim == nil && l.reg.now().After(l.Expires))
-}
+func (l *Link) Done() bool { return l.reg.links.done(l) }
 
 // Approve accepts the pending claim: add authorizes the claim's key and
 // returns the member's name. Errors from add are passed to the claimer and
@@ -227,25 +200,12 @@ func (l *Link) Approve(add func(Claim) (string, error)) error {
 		return errors.New("nothing is waiting")
 	}
 	name, err := add(c)
-	l.finish(Result{Name: name, Err: err})
+	l.reg.links.finish(l, Result{Name: name, Err: err})
 	return err
 }
 
 // Deny refuses the pending claim.
-func (l *Link) Deny() { l.finish(Result{Err: ErrDenied}) }
+func (l *Link) Deny() { l.reg.links.finish(l, Result{Err: ErrDenied}) }
 
 // Cancel ends the link (the dialog closed); a waiting claimer is told.
-func (l *Link) Cancel() { l.finish(Result{Err: ErrCanceled}) }
-
-func (l *Link) finish(res Result) {
-	l.reg.mu.Lock()
-	defer l.reg.mu.Unlock()
-	if l.done {
-		return
-	}
-	l.done = true
-	delete(l.reg.links, l.Secret)
-	if l.result != nil {
-		l.result <- res
-	}
-}
+func (l *Link) Cancel() { l.reg.links.finish(l, Result{Err: ErrCanceled}) }
