@@ -42,11 +42,17 @@ const (
 
 	// leaseTTL is how long a lease outlives its edge's last refresh;
 	// leaseRefresh is how often an edge refreshes all of its leases.
+	// Kept at 30 s / 10 s after the M11.5 measurement: a caller's outage on
+	// a machine stop is bounded by the node reconnecting, not by the TTL
+	// (PLAN-M11 M11-D28).
 	leaseTTL     = 30 * time.Second
 	leaseRefresh = 10 * time.Second
 
-	// redisTimeout bounds one directory or bus operation.
-	redisTimeout = 10 * time.Second
+	// redisTimeout bounds one directory or bus operation. It is kept well
+	// below leaseRefresh (3 s vs 10 s) so that one slow Redis call costs a
+	// fraction of a refresh cycle; equal to it, a single stall would eat a
+	// whole cycle, a third of what leaseTTL tolerates.
+	redisTimeout = 3 * time.Second
 	// resubscribeDelay paces resubscribing after the event stream fails.
 	resubscribeDelay = time.Second
 )

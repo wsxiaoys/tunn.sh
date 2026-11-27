@@ -231,12 +231,25 @@ which is why a shorter TTL is affordable. A clean disconnect deletes the lease
 immediately; the TTL only covers a crash or partition, and 30s tolerates three
 missed beats.
 
-The pair is a **constant, not a design decision** (`PLAN-M10` §5): tune it once
-a second edge exists and failover latency is actually observable. `EX 20` /
-10s halves the stale window for roughly no extra cost, at the price of more
-false expiries during a Redis latency blip. `PLAN-M11` M11.5 measures the
-window on a machine stop and sets the constant — this entry is the record of
-why, not a separate task.
+The pair is a **constant, not a design decision** (`PLAN-M10` §5).
+**Measured and settled in `PLAN-M11` M11.5 (2026-11-27, M11-D28): kept at
+`EX 30` / 10s.** Stopping the prod machine that held a node gave a
+caller-visible outage of **≈2 s** (one fast `Connection closed`, then `ok`):
+the node reconnected to the surviving edge, its newer registration replaced
+the dead edge's lease, and the load balancer sent callers to the survivor. The
+window is bounded by the node's reconnect and the load balancer, **not by the
+TTL**. The earlier plan here — "`EX 20` halves the stale window; measure the
+window on a machine stop and set the constant" — was wrong about the lever:
+shortening the TTL adds Redis writes and shortens nothing a caller can observe.
+The TTL only bounds how long a *ghost* lease lingers when a node never comes
+back, and that costs a caller nothing: a dial to the dead edge fails and is
+answered `offline` (M11-D7).
+
+What would change our mind: a measured caller-visible window that tracks the
+TTL, for example a node unable to reconnect while its old lease still routes
+callers to a live but wrong edge; or ghost leases surfacing as user-visible
+phantoms beyond the display-only phantom M11-D27 already accepts. Not a task
+until one of those is observed.
 
 Related: `docs/PLAN-M10.md` §5, `docs/PLAN-M11.md` M11.5.
 
@@ -360,10 +373,13 @@ window; and a refresh failure should be an explicit state, not a silent path to
 lease expiry. Trigger: M11.5, when a second edge shares the Redis and a lockstep
 retry across edges first exists.
 
-From the same reading: `redisTimeout = 10 * time.Second` equals
-`leaseRefresh = 10 * time.Second` (`internal/mesh/redis.go`), so one slow Redis
-interval consumes a whole refresh cycle — a 30 s TTL tolerates three. The
-timeout should be meaningfully below the refresh interval, not equal to it.
+From the same reading: `redisTimeout` equalled `leaseRefresh` (10 s,
+`internal/mesh/redis.go`), so one slow Redis interval consumed a whole refresh
+cycle — a 30 s TTL tolerates three. **Fixed in M11.5 (M11-D28):** the mesh's
+`redisTimeout` is now 3 s against the 10 s refresh. What remains here is the
+policy itself: backoff with jitter, a total retry window, and an explicit
+refresh-failure state. (`internal/store` and `internal/pair` keep their own
+10 s `redisTimeout`; neither runs on the lease-refresh cadence.)
 
 Related: `internal/mesh/redis.go`, `internal/pair/redis.go`; `docs/PLAN-M10.md` §5.
 Source: LiveKit self-hosting — <https://docs.livekit.io/transport/self-hosting/>,
