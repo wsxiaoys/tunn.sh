@@ -238,7 +238,7 @@ func New(cfg Config) (*Server, error) {
 		s.Web = &http.Server{Addr: cfg.WebAddr, Handler: rel.Handler(), ReadHeaderTimeout: 10 * time.Second}
 	}
 	s.tea = wishtea.Middleware(func(sess ssh.Session) (tea.Model, []tea.ProgramOption) {
-		room, mem, _ := s.Mesh.Store.Lookup(sessionKey(sess))
+		room, mem, _, _ := s.Mesh.Store.Lookup(sessionKey(sess)) // shell() read it just now
 		m := tui.New(s.Mesh, room.ID, mem.Name, s.Public.Host, s.Public.SSH())
 		m = m.WithPairing(s.Pair, s.PairLink) // invites and pairing share the registry
 		m = m.WithBrowser(s.Web != nil)       // browser pairing needs the relay
@@ -317,9 +317,18 @@ func (s *Server) PairLink(secret string) string {
 	return s.AppURL + "/pair#" + frag.Encode()
 }
 
-// deviceDenied refuses a paired browser's key at the SSH front door.
-func (s *Server) deviceDenied(sess ssh.Session) bool {
-	if _, mem, ok := s.Mesh.Store.Lookup(sessionKey(sess)); ok && mem.Device {
+// refusedAtDoor refuses a session at the SSH front door: a paired browser's
+// key, or any key while the rooms cannot be read (an outage is no answer
+// about the key, so it is not told it has no room).
+func (s *Server) refusedAtDoor(sess ssh.Session) bool {
+	_, mem, ok, err := s.Mesh.Store.Lookup(sessionKey(sess))
+	if err != nil {
+		log.Printf("ssh %s: %v", fingerprint(sess.PublicKey()), err)
+		fmt.Fprintf(sess.Stderr(), "tunn.sh: %v\n", store.ErrUnavailable)
+		_ = sess.Exit(1)
+		return true
+	}
+	if ok && mem.Device {
 		fmt.Fprintf(sess.Stderr(), "tunn.sh: this key is browser device %s; it only works in %s\n", mem.Name, s.AppURL)
 		_ = sess.Exit(1)
 		return true
@@ -328,7 +337,7 @@ func (s *Server) deviceDenied(sess ssh.Session) bool {
 }
 
 func (s *Server) handleSession(sess ssh.Session) {
-	if s.deviceDenied(sess) {
+	if s.refusedAtDoor(sess) {
 		return
 	}
 	args := sess.Command()
@@ -360,7 +369,12 @@ func (s *Server) handleSession(sess ssh.Session) {
 func (s *Server) shell(sess ssh.Session) {
 	key := sessionKey(sess)
 	_, _, isPty := sess.Pty()
-	_, mem, ok := s.Mesh.Store.Lookup(key)
+	_, mem, ok, err := s.Mesh.Store.Lookup(key)
+	if err != nil {
+		fmt.Fprintf(sess.Stderr(), "tunn.sh: %v\r\n", store.ErrUnavailable)
+		_ = sess.Exit(1)
+		return
+	}
 	if !ok {
 		if !isPty {
 			s.writeHelp(sess)
@@ -500,8 +514,11 @@ func (s *Server) cmdConnect(sess ssh.Session) int {
 		return 2
 	}
 	key := sessionKey(sess)
-	_, mem, ok := s.Mesh.Store.Lookup(key)
+	_, mem, ok, err := s.Mesh.Store.Lookup(key)
 	switch {
+	case err != nil:
+		fmt.Fprintf(sess, "echo %s >&2; exit 1\n", shq("tunn.sh: "+store.ErrUnavailable.Error()))
+		return 1
 	case ok && mem.Node:
 		// Already a node: a retried connect prints the bootstrapper and does
 		// not burn the invite code.
@@ -527,7 +544,9 @@ func (s *Server) cmdInvite(sess ssh.Session, key string, opts connectOpts) int {
 	claim := pair.Claim{Kind: pair.KindNode, Key: key, Fingerprint: fingerprint(sess.PublicKey())}
 	_, _, err := s.Pair.Claim(sess.Context(), opts.code, claim, nil)
 	if err == nil {
-		if _, mem, ok := s.Mesh.Store.Lookup(key); !ok || !mem.Node {
+		if _, mem, ok, lerr := s.Mesh.Store.Lookup(key); lerr != nil {
+			err = store.ErrUnavailable
+		} else if !ok || !mem.Node {
 			err = errors.New("the invite did not authorize this key as a node")
 		}
 	}
@@ -558,7 +577,10 @@ func inviteReason(err error) string {
 }
 
 func (s *Server) cmdDownload(sess ssh.Session, args []string) int {
-	if _, _, ok := s.Mesh.Store.Lookup(sessionKey(sess)); !ok {
+	if _, _, ok, err := s.Mesh.Store.Lookup(sessionKey(sess)); err != nil {
+		fmt.Fprintf(sess.Stderr(), "tunn.sh: %v\n", store.ErrUnavailable)
+		return 1
+	} else if !ok {
 		fmt.Fprintln(sess.Stderr(), "tunn.sh: permission denied")
 		return 1
 	}
@@ -585,7 +607,7 @@ func (s *Server) cmdDownload(sess ssh.Session, args []string) int {
 
 // handleNode serves the outbound tunnel of a node.
 func (s *Server) handleNode(sess ssh.Session) {
-	if s.deviceDenied(sess) {
+	if s.refusedAtDoor(sess) {
 		return
 	}
 	key := sessionKey(sess)
@@ -614,7 +636,13 @@ func (s *Server) handleDirectTCPIP(_ *ssh.Server, _ *gossh.ServerConn, nc gossh.
 		return
 	}
 	key := contextKey(ctx)
-	if _, mem, ok := s.Mesh.Store.Lookup(key); ok && mem.Device {
+	_, mem, ok, err := s.Mesh.Store.Lookup(key)
+	if err != nil {
+		log.Printf("ssh -J: %v", err)
+		_ = nc.Reject(gossh.ConnectionFailed, store.ErrUnavailable.Error())
+		return
+	}
+	if ok && mem.Device {
 		_ = nc.Reject(gossh.Prohibited, "browser device keys only work through "+s.AppURL)
 		return
 	}

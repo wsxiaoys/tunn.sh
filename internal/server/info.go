@@ -24,7 +24,11 @@ const noteBlockW = 74
 // cmdInfo prints plain-text room info: the nodes the caller can reach
 // (every node for admins), their status and labels.
 func (s *Server) cmdInfo(sess ssh.Session) int {
-	room, mem, ok := s.Mesh.Store.Lookup(sessionKey(sess))
+	room, mem, ok, err := s.Mesh.Store.Lookup(sessionKey(sess))
+	if err != nil {
+		fmt.Fprintf(sess.Stderr(), "tunn.sh: %v\n", store.ErrUnavailable)
+		return 1
+	}
 	if !ok {
 		fmt.Fprintln(sess.Stderr(), "tunn.sh: permission denied (this key is not in a room)")
 		return 1

@@ -42,7 +42,8 @@ export type ErrorCode =
   | "offline"
   | "outdated"
   | "bad"
-  | "limited";
+  | "limited"
+  | "unavailable";
 
 export interface Node {
   name: string;

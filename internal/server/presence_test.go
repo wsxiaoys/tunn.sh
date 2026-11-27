@@ -30,7 +30,7 @@ func TestCrossEdgePresenceInInfoAndSnapshot(t *testing.T) {
 	connectFakeNode(t, a, gpu)
 	waitFor(t, "B shows A's node", func() bool { return len(b.Mesh.Online(room.ID)) == 1 })
 
-	room, _ = b.Mesh.Store.Room(room.ID)
+	room, _, _ = b.Mesh.Store.Room(room.ID)
 	me, _ := room.MemberByKey(admin)
 	for name, s := range map[string]*Server{"A": a, "B": b} {
 		var out bytes.Buffer

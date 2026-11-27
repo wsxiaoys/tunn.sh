@@ -54,13 +54,14 @@ const (
 
 // Error codes (Msg.Code) the page acts on.
 const (
-	CodeDenied   = "denied"   // unknown key / not a device / bad signature
-	CodeRevoked  = "revoked"  // device removed while connected
-	CodePairing  = "pairing"  // bad, expired or used pairing link, or the admin said no
-	CodeOffline  = "offline"  // node offline
-	CodeOutdated = "outdated" // node's tunn client can't serve web terminals
-	CodeBad      = "bad"      // malformed request
-	CodeLimited  = "limited"  // rate limited
+	CodeDenied      = "denied"      // unknown key / not a device / bad signature
+	CodeRevoked     = "revoked"     // device removed while connected
+	CodePairing     = "pairing"     // bad, expired or used pairing link, or the admin said no
+	CodeOffline     = "offline"     // node offline
+	CodeOutdated    = "outdated"    // node's tunn client can't serve web terminals
+	CodeBad         = "bad"         // malformed request
+	CodeLimited     = "limited"     // rate limited
+	CodeUnavailable = "unavailable" // the relay could not read its rooms (an outage): no answer about the key; retry
 )
 
 // Msg is one relay message. Fields are used depending on Type.

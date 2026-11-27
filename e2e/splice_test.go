@@ -39,6 +39,7 @@ import (
 	"github.com/creack/pty"
 	gossh "golang.org/x/crypto/ssh"
 
+	"tunn.sh/internal/interedge"
 	"tunn.sh/internal/store"
 	"tunn.sh/internal/webclient"
 	"tunn.sh/internal/webproto"
@@ -491,6 +492,19 @@ func (h *spliceHarness) openTUI(alias string) *edgeTUI {
 func (u *edgeTUI) shows(sub string, d time.Duration) bool {
 	deadline := time.Now().Add(d)
 	for !strings.Contains(ansi.Strip(u.out.String()), sub) {
+		if time.Now().After(deadline) {
+			return false
+		}
+		time.Sleep(20 * time.Millisecond)
+	}
+	return true
+}
+
+// showsSince reports whether the TUI output after offset off shows sub
+// within d.
+func (u *edgeTUI) showsSince(off int, sub string, d time.Duration) bool {
+	deadline := time.Now().Add(d)
+	for !strings.Contains(ansi.Strip(u.out.String()[off:]), sub) {
 		if time.Now().After(deadline) {
 			return false
 		}
@@ -1007,4 +1021,281 @@ func TestSpliceFailure(t *testing.T) {
 	if t2, l2 := h.splices(); t2 != taps || l2 != lines {
 		t.Fatalf("local fast path made an inter-edge hop: tap %d→%d, log lines %d→%d", taps, t2, lines, l2)
 	}
+}
+
+// ── the splice's authorization boundary ────────────────────────────────────
+
+// memberKey is a fresh ed25519 member key, "ssh-ed25519 AAAA…".
+func memberKey(t *testing.T) string {
+	t.Helper()
+	pub, _, err := ed25519.GenerateKey(rand.Reader)
+	if err != nil {
+		t.Fatal(err)
+	}
+	pk, err := gossh.NewPublicKey(pub)
+	if err != nil {
+		t.Fatal(err)
+	}
+	return strings.TrimSpace(string(gossh.MarshalAuthorizedKey(pk)))
+}
+
+// probeSplice opens a splice on the inter-edge listener at addr with the
+// Open line o, as an edge would, and returns the result and what was relayed
+// after it: the caller's bytes, an SSH client's banner, are written once the
+// result is in, and everything that comes back until the stream ends (or,
+// accepted, the node's banner) is what the holding edge relayed.
+func probeSplice(t *testing.T, pool *interedge.Pool, addr string, o interedge.Open) (result string, relayed []byte) {
+	t.Helper()
+	sess, err := pool.Session(addr)
+	if err != nil {
+		t.Fatal(err)
+	}
+	st, err := sess.OpenStream()
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer st.Close()
+	st.SetDeadline(time.Now().Add(10 * time.Second))
+	if err := interedge.WriteOpen(st, o); err != nil {
+		t.Fatal(err)
+	}
+	if result, err = interedge.ReadResult(st); err != nil {
+		t.Fatalf("%+v: %v", o, err)
+	}
+	st.Write([]byte("SSH-2.0-probe\r\n"))
+	buf := make([]byte, 256)
+	for !bytes.Contains(relayed, []byte("SSH-2.0-")) {
+		n, err := st.Read(buf)
+		relayed = append(relayed, buf[:n]...)
+		if err != nil {
+			if !errors.Is(err, io.EOF) {
+				t.Fatalf("%+v: after %q: %v (want the stream ended by the holding edge)", o, result, err)
+			}
+			break
+		}
+	}
+	return result, relayed
+}
+
+// The holding edge's re-check is the splice's authorization (M11-D9): a
+// crafted Open line on edge B's inter-edge listener, as any machine on the
+// private network could send, is answered with the exact result for each
+// case, and on every refusal B never relays a byte (M11-D8): the stream
+// ends right after the result, and the node's inner SSH server, which
+// answers the accepted control with its banner, never sees the stream.
+// B's answer does not tell an unauthorized caller whether a node is
+// connected, and does not tell an authorized one whether it is connected
+// to another edge.
+func TestSpliceAuthorization(t *testing.T) {
+	h := newSpliceHarness(t)
+	adminPub, _ := os.ReadFile(h.admin + ".pub")
+	admin := strings.Join(strings.Fields(string(adminPub))[:2], " ")
+
+	// In gpu's room: node idle (allowed for the admin, never connected) and
+	// node peer (it may reach only reachable nodes; idle is not one).
+	idle, peer := memberKey(t), memberKey(t)
+	for name, k := range map[string]string{"idle": idle, "peer": peer} {
+		if _, err := h.st.AddMember(h.room, k, name, store.Access{Node: true}); err != nil {
+			t.Fatal(err)
+		}
+	}
+	// Another room, whose admin outsider is no member of gpu's.
+	outsider := memberKey(t)
+	other, err := h.st.CreateRoom(outsider)
+	if err != nil {
+		t.Fatal(err)
+	}
+
+	pool := interedge.NewPool("probe-edge")
+	defer pool.Close()
+	splice := func(o interedge.Open) (string, []byte) { t.Helper(); return probeSplice(t, pool, h.edge[edgeB], o) }
+
+	ok, banner := splice(interedge.Open{Room: h.room, Target: h.gpuKey, Kind: "ssh", Caller: admin})
+	if ok != interedge.ResultOK || !bytes.HasPrefix(banner, []byte("SSH-2.0-")) {
+		t.Fatalf("control: the admin's splice to gpu = %q, relayed %q; want ok and the node's banner", ok, banner)
+	}
+
+	for _, c := range []struct {
+		what string
+		open interedge.Open
+		want string
+	}{
+		{"no such room", interedge.Open{Room: "no-such-room-00", Target: h.gpuKey, Kind: "ssh", Caller: admin}, interedge.ResultDenied},
+		{"target not a member", interedge.Open{Room: h.room, Target: memberKey(t), Kind: "ssh", Caller: admin}, interedge.ResultDenied},
+		{"target not a node", interedge.Open{Room: h.room, Target: admin, Kind: "ssh", Caller: admin}, interedge.ResultDenied},
+		{"caller not a member", interedge.Open{Room: h.room, Target: h.gpuKey, Kind: "ssh", Caller: memberKey(t)}, interedge.ResultDenied},
+		{"no caller", interedge.Open{Room: h.room, Target: h.gpuKey, Kind: "ssh"}, interedge.ResultDenied},
+		{"caller in another room", interedge.Open{Room: h.room, Target: h.gpuKey, Kind: "ssh", Caller: outsider}, interedge.ResultDenied},
+		{"caller's room named, target held by B in another", interedge.Open{Room: other.ID, Target: h.gpuKey, Kind: "ssh", Caller: outsider}, interedge.ResultDenied},
+		{"target's room named, caller in another", interedge.Open{Room: other.ID, Target: h.gpuKey, Kind: "ssh", Caller: admin}, interedge.ResultDenied},
+		{"not allowed: a node on itself", interedge.Open{Room: h.room, Target: h.gpuKey, Kind: "ssh", Caller: h.gpuKey}, interedge.ResultDenied},
+		{"not allowed: a node on an unreachable node", interedge.Open{Room: h.room, Target: idle, Kind: "ssh", Caller: peer}, interedge.ResultDenied},
+		{"unauthorized, target not connected", interedge.Open{Room: h.room, Target: idle, Kind: "ssh", Caller: outsider}, interedge.ResultDenied},
+		{"B does not hold the target", interedge.Open{Room: h.room, Target: idle, Kind: "ssh", Caller: admin}, interedge.ResultOffline},
+		{"kind the node does not serve", interedge.Open{Room: h.room, Target: h.gpuKey, Kind: "bogus", Caller: admin}, interedge.ResultUnsupported},
+	} {
+		got, relayed := splice(c.open)
+		if got != c.want || len(relayed) != 0 {
+			t.Errorf("%s: B answered %q and relayed %q; want %q and nothing", c.what, got, relayed, c.want)
+		}
+	}
+
+	// A lease naming edge A for idle changes nothing B tells: offline.
+	lease, _ := json.Marshal(map[string]any{"edge_id": h.edgeID[edgeA], "edge_addr": h.edge[edgeA],
+		"epoch": "0", "kinds": []string{"ssh", "web", "mux"}, "room": h.room})
+	h.mr.Set("tunn:node:"+idle, string(lease))
+	if got, relayed := splice(interedge.Open{Room: h.room, Target: idle, Kind: "ssh", Caller: admin}); got != interedge.ResultOffline || len(relayed) != 0 {
+		t.Errorf("idle leased by A: B answered %q and relayed %q; want offline and nothing", got, relayed)
+	}
+
+	// The node saw one stream: the control.
+	if n := strings.Count(h.logs[edgeB].String(), "inter-edge: splice from edge probe-edge: ssh gpu: ok"); n != 1 {
+		t.Fatalf("B accepted %d splices from the probe; want 1 (the control)", n)
+	}
+}
+
+// ── Redis unavailable ──────────────────────────────────────────────────────
+
+// redisOutageRefusalBound is how long a new grant may take to be refused
+// while Redis is down. Measured: ~1 s against a stopped Redis (go-redis
+// retries the refused dial with backoff before the store gives up); the
+// bound leaves room for a loaded CI. A Redis that blackholes instead of
+// refusing is bounded by the store's own timeout, not by this.
+const redisOutageRefusalBound = 5 * time.Second
+
+// redisRecoveryBound is how long, once Redis is back, a new splice may take
+// to succeed again, with no restart. Measured: well under 100 ms.
+const redisRecoveryBound = 10 * time.Second
+
+// Redis stopped mid-session: the live spliced session keeps flowing (the
+// splice touches no Redis per byte); every new grant is refused within
+// redisOutageRefusalBound and told the room directory is unavailable —
+// never denied, not in a room, removed or closed; B answers a splice
+// unavailable; the admin TUI keeps its view with gpu offline (fail closed);
+// and once Redis is back a new splice succeeds without a restart.
+func TestSpliceRedisOutage(t *testing.T) {
+	h := newSpliceHarness(t)
+	ctx, cancel := context.WithTimeout(context.Background(), 3*time.Minute)
+	defer cancel()
+	adminPub, _ := os.ReadFile(h.admin + ".pub")
+	admin := strings.Join(strings.Fields(string(adminPub))[:2], " ")
+	unavailable := store.ErrUnavailable.Error()
+
+	taps, _ := h.splices()
+	live := h.startLiveSSH()
+	if t2, _ := h.splices(); t2 != taps+1 {
+		t.Fatalf("the live session made %d inter-edge hops; want 1", t2-taps)
+	}
+	ctl, err := h.browser().Connect(ctx, "", "", nil)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer ctl.Close()
+	if m, err := ctl.Next(ctx); err != nil || len(m.Nodes) != 1 || !m.Nodes[0].Online {
+		t.Fatalf("room snapshot before the outage: %+v %v", m, err)
+	}
+	tui := h.openTUI("tunnsrv")
+	tui.wait("● online", 10*time.Second)
+	mark := len(tui.out.String())
+
+	h.mr.Close()
+	down := time.Now()
+
+	// The established session: real output keeps flowing for 5 s.
+	echoed := 0
+	for time.Since(down) < 5*time.Second {
+		line := fmt.Sprintf("%s-%d\n", randomMarker(t), echoed)
+		live.stdin.WriteString(line)
+		pollUntil(t, "the live session to echo "+strings.TrimSpace(line)+" with Redis down", 5*time.Second,
+			func() bool { return strings.Contains(live.out.String(), line) })
+		echoed++
+	}
+	t.Logf("live spliced session: %d lines echoed over %v with Redis down", echoed, time.Since(down).Round(time.Millisecond))
+
+	// The open browser room socket: closed as unavailable, not revoked.
+	for err == nil {
+		_, err = ctl.Next(ctx)
+	}
+	var werr *webclient.Error
+	if !errors.As(err, &werr) || werr.Code != webproto.CodeUnavailable || werr.Msg != unavailable {
+		t.Errorf("room socket with Redis down: %v; want %s: %s", err, webproto.CodeUnavailable, unavailable)
+	}
+
+	// A new ssh -J: refused fast, as a connection failure, not a denial.
+	start := time.Now()
+	r := h.jump(nil, "echo new")
+	took := time.Since(start)
+	if r.code == 0 || !strings.Contains(r.stderr, "open failed: connect failed: "+unavailable) ||
+		strings.Contains(r.stderr, "prohibited") || strings.Contains(r.stderr, "denied") || took > redisOutageRefusalBound {
+		t.Errorf("new ssh -J with Redis down, in %v: %+v; want connect failed: %s within %v", took, r, unavailable, redisOutageRefusalBound)
+	}
+	t.Logf("new ssh -J refused in %v: %q", took.Round(time.Millisecond), strings.TrimSpace(lastLine(r.stderr, "open failed")))
+
+	// A new browser terminal: unavailable, not "not paired".
+	start = time.Now()
+	_, err = h.browser().Open(ctx, "gpu", h.nodeHostKey(), webproto.Size{Cols: 80, Rows: 24})
+	took = time.Since(start)
+	if !errors.As(err, &werr) || werr.Code != webproto.CodeUnavailable || werr.Msg != unavailable || took > redisOutageRefusalBound {
+		t.Errorf("new browser terminal with Redis down, in %v: %v; want %s: %s within %v", took, err, webproto.CodeUnavailable, unavailable, redisOutageRefusalBound)
+	}
+	t.Logf("new browser terminal refused in %v: %v", took.Round(time.Millisecond), err)
+
+	// info: unavailable, not "not in a room".
+	start = time.Now()
+	r = h.run(nil, "tunnsrv", "info")
+	took = time.Since(start)
+	if r.code != 1 || !strings.Contains(r.stderr, "tunn.sh: "+unavailable+"\n") || strings.Contains(r.stderr, "not in a room") {
+		t.Errorf("info with Redis down: %+v; want tunn.sh: %s", r, unavailable)
+	}
+	t.Logf("info refused in %v", took.Round(time.Millisecond))
+
+	// B, asked for a splice it cannot authorize, answers unavailable and
+	// relays nothing.
+	pool := interedge.NewPool("probe-edge")
+	defer pool.Close()
+	if got, relayed := probeSplice(t, pool, h.edge[edgeB], interedge.Open{Room: h.room, Target: h.gpuKey, Kind: "ssh", Caller: admin}); got != interedge.ResultUnavailable || len(relayed) != 0 {
+		t.Errorf("B with Redis down answered %q and relayed %q; want %q and nothing", got, relayed, interedge.ResultUnavailable)
+	}
+
+	// The admin TUI keeps its view, says why, and reads gpu offline.
+	if !tui.showsSince(mark, "error: "+unavailable, 10*time.Second) || !tui.showsSince(mark, "○ offline", 10*time.Second) {
+		t.Errorf("TUI with Redis down:\n%s", ansi.Strip(tui.out.String()[mark:]))
+	}
+	if tui.showsSince(mark, "room was closed", 0) || tui.showsSince(mark, "revoked", 0) {
+		t.Errorf("TUI told an outage as a decision:\n%s", ansi.Strip(tui.out.String()[mark:]))
+	}
+
+	// Redis back: a new splice succeeds, with no restart.
+	if err := h.mr.Restart(); err != nil {
+		t.Fatal(err)
+	}
+	up := time.Now()
+	for {
+		r := h.jump(nil, "echo back")
+		if r.code == 0 && r.stdout == "back\n" {
+			break
+		}
+		if time.Since(up) > redisRecoveryBound {
+			t.Fatalf("no splice %v after Redis returned: %+v", redisRecoveryBound, r)
+		}
+	}
+	t.Logf("first successful splice %v after Redis returned", time.Since(up).Round(time.Millisecond))
+	line := randomMarker(t) + "\n"
+	live.stdin.WriteString(line)
+	pollUntil(t, "the live session to echo after Redis returned", 5*time.Second,
+		func() bool { return strings.Contains(live.out.String(), line) })
+	if strings.Contains(h.nodeLog.String(), "revoked") || strings.Contains(h.nodeLog.String(), "room closed") {
+		t.Fatalf("the outage refused the node:\n%s", h.nodeLog)
+	}
+}
+
+// lastLine is the last line of s containing sub.
+func lastLine(s, sub string) string {
+	out := ""
+	for _, l := range strings.Split(s, "\n") {
+		if strings.Contains(l, sub) {
+			out = l
+		}
+	}
+	return out
 }

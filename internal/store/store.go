@@ -35,6 +35,10 @@ var (
 	ErrNoAccess    = errors.New("a key must be a node, an admin, both, or a device")
 	ErrLastAdmin   = errors.New("cannot remove the room's last admin key")
 	ErrRoomCreated = errors.New("key already has a room")
+	// ErrUnavailable is what Lookup and Room wrap when the store could not
+	// be read (Redis down): not an answer about the key or the room. Its
+	// text is what a caller is told; the wrapped detail is for the log.
+	ErrUnavailable = errors.New("the room directory is unavailable; try again shortly")
 )
 
 // Access is what a key may do in its room. Node and Admin are independent;
@@ -188,9 +192,13 @@ func (r Room) clone() Room {
 }
 
 // Store is the room registry.
+//
+// Lookup and Room tell "not found" (ok false, err nil) from "could not
+// read" (err wrapping ErrUnavailable): an outage is never reported as an
+// answer about a key or a room, and never grants either.
 type Store interface {
-	Lookup(key string) (Room, Member, bool)
-	Room(id string) (Room, bool)
+	Lookup(key string) (Room, Member, bool, error)
+	Room(id string) (Room, bool, error)
 	CreateRoom(keyLine string) (Room, error)
 	AddMember(roomID, keyLine, name string, a Access) (Member, error)
 	AddDevice(roomID, keyLine, label string) (Member, error)
@@ -296,31 +304,31 @@ func KeyString(pk gossh.PublicKey) string {
 }
 
 // Lookup finds the room and member for key.
-func (s *Local) Lookup(key string) (Room, Member, bool) {
+func (s *Local) Lookup(key string) (Room, Member, bool, error) {
 	s.mu.Lock()
 	defer s.mu.Unlock()
 	id, ok := s.byKey[key]
 	if !ok {
-		return Room{}, Member{}, false
+		return Room{}, Member{}, false, nil
 	}
 	r := s.rooms[id]
 	for _, m := range r.Members {
 		if m.Key == key {
-			return r.clone(), m, true
+			return r.clone(), m, true, nil
 		}
 	}
-	return Room{}, Member{}, false
+	return Room{}, Member{}, false, nil
 }
 
 // Room returns a snapshot of room id.
-func (s *Local) Room(id string) (Room, bool) {
+func (s *Local) Room(id string) (Room, bool, error) {
 	s.mu.Lock()
 	defer s.mu.Unlock()
 	r, ok := s.rooms[id]
 	if !ok {
-		return Room{}, false
+		return Room{}, false, nil
 	}
-	return r.clone(), true
+	return r.clone(), true, nil
 }
 
 // CreateRoom creates a new room with keyLine as its first admin, named

@@ -27,7 +27,7 @@ func testRevIncrements(t *testing.T, s Store) {
 	want := uint64(1)
 	check := func(step string) {
 		t.Helper()
-		r, ok := s.Room(room.ID)
+		r, ok, _ := s.Room(room.ID)
 		if !ok || r.Rev != want {
 			t.Fatalf("after %s: rev = %d, want %d", step, r.Rev, want)
 		}
@@ -111,7 +111,7 @@ func TestRevPersistedAndMissingReadsZero(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	if r, _ := s.Room(room.ID); r.Rev != 2 {
+	if r, _, _ := s.Room(room.ID); r.Rev != 2 {
 		t.Fatalf("reloaded rev = %d, want 2", r.Rev)
 	}
 
@@ -122,13 +122,13 @@ func TestRevPersistedAndMissingReadsZero(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	if r, ok := s.Room("old-room-02"); !ok || r.Rev != 0 {
+	if r, ok, _ := s.Room("old-room-02"); !ok || r.Rev != 0 {
 		t.Fatalf("room without rev: %v rev %d", ok, r.Rev)
 	}
 	if _, err := s.SetNote("old-room-02", "admin", "hi"); err != nil {
 		t.Fatal(err)
 	}
-	if r, _ := s.Room("old-room-02"); r.Rev != 1 {
+	if r, _, _ := s.Room("old-room-02"); r.Rev != 1 {
 		t.Fatalf("rev after first change = %d, want 1", r.Rev)
 	}
 }
@@ -139,13 +139,13 @@ func TestRedisRoomWithoutRevReadsZero(t *testing.T) {
 	mr.Set(redisRoomKey("old-room-02"), `{"id":"old-room-02","members":[
 		{"name":"admin","key":"`+admin+`","admin":true}]}`)
 	mr.Set(redisKeyKey(admin), "old-room-02")
-	if r, ok := s.Room("old-room-02"); !ok || r.Rev != 0 {
+	if r, ok, _ := s.Room("old-room-02"); !ok || r.Rev != 0 {
 		t.Fatalf("room without rev: %v rev %d", ok, r.Rev)
 	}
 	if _, err := s.SetNote("old-room-02", "admin", "hi"); err != nil {
 		t.Fatal(err)
 	}
-	if r, _ := s.Room("old-room-02"); r.Rev != 1 {
+	if r, _, _ := s.Room("old-room-02"); r.Rev != 1 {
 		t.Fatalf("rev after first change = %d, want 1", r.Rev)
 	}
 	if rev := mr.HGet(redisRoomsKey, "old-room-02"); rev != "1" {
@@ -314,7 +314,7 @@ func TestRedisWatchConflictDoesNotDoubleBump(t *testing.T) {
 		t.Fatalf("a sent %d MULTI/EXECs, want 2 (a conflict and its retry)", got)
 	}
 
-	r, _ := s.Room(room.ID)
+	r, _, _ := s.Room(room.ID)
 	if r.Rev != room.Rev+2 || r.Members[0].Note != "from a" {
 		t.Fatalf("room after two changes = rev %d note %q, want rev %d note %q",
 			r.Rev, r.Members[0].Note, room.Rev+2, "from a")

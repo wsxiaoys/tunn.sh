@@ -199,34 +199,46 @@ func redisCtx() (context.Context, context.CancelFunc) {
 	return context.WithTimeout(context.Background(), redisTimeout)
 }
 
+// unavailable wraps a failed Redis read as ErrUnavailable.
+func unavailable(err error) error { return fmt.Errorf("%w (%v)", ErrUnavailable, err) }
+
 // Lookup finds the room and member for key.
-func (s *Redis) Lookup(key string) (Room, Member, bool) {
+func (s *Redis) Lookup(key string) (Room, Member, bool, error) {
 	ctx, cancel := redisCtx()
 	defer cancel()
 	id, err := keyRoom(ctx, s.c, key)
-	if err != nil || id == "" {
-		return Room{}, Member{}, false
+	if err != nil {
+		return Room{}, Member{}, false, unavailable(err)
+	}
+	if id == "" {
+		return Room{}, Member{}, false, nil
 	}
 	r, err := getRoom(ctx, s.c, id)
+	if errors.Is(err, ErrNoRoom) {
+		return Room{}, Member{}, false, nil
+	}
 	if err != nil {
-		return Room{}, Member{}, false
+		return Room{}, Member{}, false, unavailable(err)
 	}
 	m, ok := r.MemberByKey(key)
 	if !ok {
-		return Room{}, Member{}, false
+		return Room{}, Member{}, false, nil
 	}
-	return *r, m, true
+	return *r, m, true, nil
 }
 
 // Room returns a snapshot of room id.
-func (s *Redis) Room(id string) (Room, bool) {
+func (s *Redis) Room(id string) (Room, bool, error) {
 	ctx, cancel := redisCtx()
 	defer cancel()
 	r, err := getRoom(ctx, s.c, id)
-	if err != nil {
-		return Room{}, false
+	if errors.Is(err, ErrNoRoom) {
+		return Room{}, false, nil
 	}
-	return *r, true
+	if err != nil {
+		return Room{}, false, unavailable(err)
+	}
+	return *r, true, nil
 }
 
 // errRoomIDTaken asks CreateRoom to pick another random id.

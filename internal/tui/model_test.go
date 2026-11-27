@@ -91,7 +91,7 @@ func typeText(m Model, s string) Model {
 
 func member(t *testing.T, ms *mesh.Mesh, room, name string) store.Member {
 	t.Helper()
-	r, _ := ms.Store.Room(room)
+	r, _, _ := ms.Store.Room(room)
 	mem, ok := r.Member(name)
 	if !ok {
 		t.Fatalf("no member %q in %+v", name, r.Members)
@@ -354,18 +354,18 @@ func TestRevokeIsPerTab(t *testing.T) {
 		t.Fatalf("both after node revoke = %+v", mem)
 	}
 	m = send(m, keyPress("d"), keyPress("n")) // cancel on gpu
-	room, _ := ms.Store.Room(m.roomID)
+	room, _, _ := ms.Store.Room(m.roomID)
 	if len(room.Members) != 3 {
 		t.Fatal("n should cancel")
 	}
 	m = send(m, keyPress("d"), keyPress("y")) // gpu is node-only: fully revoked
-	room, _ = ms.Store.Room(m.roomID)
+	room, _, _ = ms.Store.Room(m.roomID)
 	if _, ok := room.Member("gpu"); ok {
 		t.Fatal("gpu should be gone")
 	}
 
 	m = send(m, keyPress("2"), keyPress("j"), keyPress("d"), keyPress("y")) // access: you, both
-	room, _ = ms.Store.Room(m.roomID)
+	room, _, _ = ms.Store.Room(m.roomID)
 	if _, ok := room.Member("both"); ok {
 		t.Fatalf("both should be gone: %+v", room.Members)
 	}
@@ -382,7 +382,7 @@ func TestCloseRoom(t *testing.T) {
 	if m.mode != modeClosed {
 		t.Fatal("room not closed")
 	}
-	if _, ok := ms.Store.Room(m.roomID); ok {
+	if _, ok, _ := ms.Store.Room(m.roomID); ok {
 		t.Fatal("room still in store")
 	}
 	if _, cmd := m.Update(keyPress("z")); cmd == nil {

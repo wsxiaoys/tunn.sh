@@ -165,11 +165,6 @@ func New(m *mesh.Mesh, roomID, self, jump, sshCmd string) Model {
 	md.noteIn.MinHeight = 1
 	md.noteIn.MaxHeight = 8
 	md.setTheme(true)
-	if room, ok := m.Store.Room(roomID); ok {
-		if mem, ok := room.Member(self); ok {
-			md.selfKey = mem.Key
-		}
-	}
 	md.refresh()
 	return md
 }
@@ -212,9 +207,22 @@ func (m *Model) setTheme(isDark bool) {
 }
 
 // refresh re-reads the room and online nodes.
+//
+// A room it cannot read (the store is down) is no answer: the last view
+// stays, its nodes read offline, and an error says why.
 func (m *Model) refresh() {
 	m.gen = m.mesh.Generation()
-	room, ok := m.mesh.Store.Room(m.roomID)
+	room, ok, err := m.mesh.Store.Room(m.roomID)
+	if err != nil {
+		m.online = map[string]mesh.NodeInfo{}
+		m.setFlash("error: " + store.ErrUnavailable.Error())
+		return
+	}
+	if m.selfKey == "" {
+		if mem, found := room.Member(m.self); found {
+			m.selfKey = mem.Key
+		}
+	}
 	if !ok {
 		m.mode, m.closed = modeClosed, "This room was closed."
 		return
@@ -629,7 +637,7 @@ func (m *Model) suggestName() {
 	line := strings.TrimSpace(m.inputs[fieldKey].Value())
 	sug := ""
 	if key, err := store.NormalizeKey(line); err == nil {
-		if _, existing, ok := m.mesh.Store.Lookup(key); ok {
+		if _, existing, ok, _ := m.mesh.Store.Lookup(key); ok {
 			sug = existing.Name
 		} else {
 			base := store.DeriveName(store.KeyComment(line), "", key, m.formTab == tabNodes)
@@ -675,7 +683,12 @@ func (m Model) submit() (tea.Model, tea.Cmd) {
 			m.formErr = kerr.Error()
 			return m, nil
 		}
-		if room, existing, ok := m.mesh.Store.Lookup(norm); ok {
+		room, existing, ok, lerr := m.mesh.Store.Lookup(norm)
+		if lerr != nil {
+			m.formErr = store.ErrUnavailable.Error()
+			return m, nil
+		}
+		if ok {
 			// The same key may be both a node and an ssh device: grant
 			// this tab's side to the existing key.
 			switch {

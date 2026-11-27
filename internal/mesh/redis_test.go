@@ -3,12 +3,15 @@ package mesh
 import (
 	"encoding/json"
 	"errors"
+	"io"
+	"net"
 	"strconv"
 	"strings"
 	"testing"
 	"time"
 
 	"github.com/alicebob/miniredis/v2"
+	"github.com/hashicorp/yamux"
 	"github.com/redis/go-redis/v9"
 
 	"tunn.sh/internal/proto"
@@ -375,7 +378,7 @@ func TestRedisRoomChangedPublishedOnceByStore(t *testing.T) {
 		}
 		return meshEvent{}
 	}
-	room, _ := f.st.Room(f.room)
+	room, _, _ := f.st.Room(f.room)
 
 	gen := a.Generation()
 	if _, err := a.AddMember(f.room, newKey(t), "gpu", store.Access{Node: true}); err != nil {
@@ -414,10 +417,10 @@ func TestRedisResubscribeResyncsRoomCache(t *testing.T) {
 		good, _ := f.mr.Get(roomKey)
 		f.mr.Set(roomKey, "not json")
 		defer f.mr.Set(roomKey, good)
-		r, ok := b.Store.Room(f.room)
+		r, ok, _ := b.Store.Room(f.room)
 		return ok && r.Rev == rev
 	}
-	room, _ := f.st.Room(f.room)
+	room, _, _ := f.st.Room(f.room)
 	waitFor(t, "b caches the room", func() bool { b.Store.Room(f.room); return fromRAM(room.Rev) })
 
 	// Drop every connection, then change the room with no event published.
@@ -437,5 +440,62 @@ func TestRedisResubscribeResyncsRoomCache(t *testing.T) {
 			t.Fatal("b did not resync its room cache after resubscribing")
 		}
 		time.Sleep(10 * time.Millisecond)
+	}
+}
+
+// Redis unavailable is no answer about a node (it is not a refusal, which
+// would stop the node for good): a reconcile that cannot read the room
+// leaves the tunnel alone, and a node connecting meanwhile gets no error
+// message, only a closed tunnel it retries.
+func TestRedisOutageNeverRefusesANode(t *testing.T) {
+	f := newRedisFleet(t)
+	a := f.edge(t, "a")
+	key := newKey(t)
+	if _, err := a.AddMember(f.room, key, "gpu", store.Access{Node: true}); err != nil {
+		t.Fatal(err)
+	}
+	n := connectLeased(t, a, key)
+
+	f.mr.Close()
+	waitFor(t, "a's room reads unavailable", func() bool {
+		_, _, err := a.Store.Room(f.room)
+		return errors.Is(err, store.ErrUnavailable)
+	})
+	a.reconcileRoom(f.room)
+
+	late := newKey(t)
+	c, s := net.Pipe()
+	done := make(chan error, 1)
+	go func() { done <- a.Serve(c, late) }()
+	cfg := yamux.DefaultConfig()
+	cfg.LogOutput = io.Discard
+	sess, err := yamux.Client(s, cfg)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer sess.Close()
+	st, err := sess.OpenStream()
+	if err != nil {
+		t.Fatal(err)
+	}
+	ctrl := proto.NewConn(st)
+	if err := ctrl.Send(proto.Msg{Type: proto.TypeHello}); err != nil {
+		t.Fatal(err)
+	}
+	if m, err := ctrl.Recv(); err == nil {
+		t.Fatalf("a node connecting with Redis down was sent %+v; want the tunnel closed", m)
+	}
+	if err := <-done; !errors.Is(err, store.ErrUnavailable) {
+		t.Fatalf("Serve with Redis down = %v; want %v", err, store.ErrUnavailable)
+	}
+
+	// Redis back: the next message the connected node gets is its keys,
+	// so the reconcile sent it nothing.
+	if err := f.mr.Restart(); err != nil {
+		t.Fatal(err)
+	}
+	a.syncKeys(f.room)
+	if m, err := n.ctrl.Recv(); err != nil || m.Type != proto.TypeKeys {
+		t.Fatalf("connected node's next message = %+v, %v; want %s", m, err, proto.TypeKeys)
 	}
 }

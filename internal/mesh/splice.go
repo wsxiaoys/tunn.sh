@@ -13,6 +13,7 @@ import (
 
 	"tunn.sh/internal/interedge"
 	"tunn.sh/internal/proto"
+	"tunn.sh/internal/store"
 )
 
 // relayDrain is how long a relay waits, once the node's side has ended, for
@@ -63,8 +64,8 @@ type Stream struct {
 // offline (a stale lease) the lease is read again and the splice retried
 // once if it now names another edge or a newer registration (M11-D7).
 //
-// The errors are those callers already map: ErrOffline, ErrDenied and
-// ErrUnsupported. Close a Stream that is not relayed.
+// The errors are those callers already map: ErrOffline, ErrDenied,
+// ErrUnsupported and store.ErrUnavailable. Close a Stream that is not relayed.
 func (m *Mesh) Open(t *Target, kind string) (*Stream, error) {
 	if t.node != nil {
 		return t.openLocal(t.node, kind)
@@ -86,6 +87,8 @@ func (m *Mesh) Open(t *Target, kind string) (*Stream, error) {
 			return nil, ErrDenied
 		case interedge.ResultUnsupported:
 			return nil, errUnsupported(kind)
+		case interedge.ResultUnavailable:
+			return nil, store.ErrUnavailable
 		}
 		// Offline: the lease was stale. The node may have moved, here or
 		// to another edge; this edge never deletes a lease it does not hold,
@@ -208,7 +211,11 @@ func (m *Mesh) ServeSplice(st *yamux.Stream, peer string) {
 
 // spliceCheck is the holding edge's re-check of a splice (M11-D9).
 func (m *Mesh) spliceCheck(o interedge.Open) (n *Node, name, result string) {
-	room, caller, ok := m.Store.Lookup(o.Caller)
+	room, caller, ok, err := m.Store.Lookup(o.Caller)
+	if err != nil {
+		log.Printf("inter-edge: splice check: %v", err)
+		return nil, "?", interedge.ResultUnavailable
+	}
 	if !ok || room.ID != o.Room {
 		return nil, "?", interedge.ResultDenied
 	}
