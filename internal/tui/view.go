@@ -9,6 +9,7 @@ import (
 	tea "charm.land/bubbletea/v2"
 	"charm.land/lipgloss/v2"
 
+	"tunn.sh/internal/pair"
 	"tunn.sh/internal/store"
 )
 
@@ -291,17 +292,22 @@ func (m Model) nodesView(W int) string {
 	cmd := func(s string) string { return t.Accent.UnsetBold().Render(s) }
 	rows := m.nodes()
 	if len(rows) == 0 {
-		return strings.Join([]string{
+		lines := []string{
 			t.Bold.Render("No nodes yet."),
 			"",
 			t.Muted.Render("1. Press ") + t.Key.Render("a") + t.Muted.Render(" and paste the node's public key"),
 			t.Muted.Render("   (your own key works too)"),
 			t.Muted.Render("2. On that node run:"),
 			"   " + cmd(m.connectCmd()) + t.Muted.Render("  space copy"),
-			"",
-			lipgloss.NewStyle().Width(W).Render(t.Muted.Render("Nodes run ") + cmd(m.connectCmd()) +
-				t.Muted.Render(". "+emptyHint)),
-		}, "\n")
+		}
+		if m.pairReg != nil {
+			lines = append(lines, t.Muted.Render("Or press ")+t.Key.Render("i")+
+				t.Muted.Render(" for an invite code the machine joins with."))
+		}
+		lines = append(lines, "",
+			lipgloss.NewStyle().Width(W).Render(t.Muted.Render("Nodes run ")+cmd(m.connectCmd())+
+				t.Muted.Render(". "+emptyHint)))
+		return strings.Join(lines, "\n")
 	}
 	// Which node, whether it is up and its OS/arch; the public key is in the
 	// detail block below.
@@ -626,7 +632,11 @@ func (m Model) footer(W int) string {
 	case modeClosed, modeConfirmClose, modeConfirmRevoke:
 		hints = nil
 	case modePair:
-		hints = []key.Binding{key.NewBinding(key.WithKeys("c"), key.WithHelp("c", "copy link")), k.Back}
+		copyLabel := "copy link"
+		if m.link != nil && m.link.Kind == pair.KindNode {
+			copyLabel = "copy command"
+		}
+		hints = []key.Binding{key.NewBinding(key.WithKeys("c"), key.WithHelp("c", copyLabel)), k.Back}
 		if m.link != nil {
 			if _, pending := m.link.Pending(); pending {
 				hints = []key.Binding{
@@ -638,9 +648,15 @@ func (m Model) footer(W int) string {
 		hints = []key.Binding{key.NewBinding(key.WithKeys("enter"), key.WithHelp("enter", "select")), k.Back}
 	default:
 		hints = []key.Binding{k.Add, k.Edit, k.Revoke, k.Help, k.Quit}
+		if m.tab == tabNodes && m.pairReg != nil {
+			hints = []key.Binding{k.Add, k.Invite, k.Edit, k.Revoke, k.Help, k.Quit}
+		}
 		switch {
 		case len(m.rows()) == 0:
 			hints = []key.Binding{k.Add, k.Tab, k.Help, k.Quit}
+			if m.tab == tabNodes && m.pairReg != nil {
+				hints = []key.Binding{k.Add, k.Invite, k.Tab, k.Help, k.Quit}
+			}
 		}
 	}
 	h := m.help

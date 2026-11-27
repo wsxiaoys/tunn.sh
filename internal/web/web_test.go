@@ -63,7 +63,7 @@ func (f *fixture) device() webclient.Device {
 // pairDevice pairs d, approving like the TUI does.
 func (f *fixture) pairDevice(t *testing.T, d webclient.Device, label string) *webclient.Control {
 	t.Helper()
-	l := f.reg.Create(f.room)
+	l := f.reg.Create(f.room, pair.KindDevice)
 	go func() {
 		for !l.Done() {
 			if c, ok := l.Pending(); ok {
@@ -186,7 +186,7 @@ func TestPairRoomRevoke(t *testing.T) {
 		t.Fatalf("bad token: %v", err)
 	}
 	// Denied by the admin.
-	l := f.reg.Create(f.room)
+	l := f.reg.Create(f.room, pair.KindDevice)
 	go func() {
 		for {
 			if _, ok := l.Pending(); ok {

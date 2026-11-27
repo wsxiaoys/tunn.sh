@@ -143,7 +143,7 @@ func newMeshWith(t *testing.T, edit func([]member) []member) *mesh {
 	m := &mesh{t: t, dir: t.TempDir(), port: freePort(t), web: freePort(t),
 		cfg: map[string]string{}, pub: map[string]string{}, logs: map[string]*syncBuf{}}
 
-	for _, id := range []string{"admin", "mac", "gpu", "auto", "stranger", "browser"} {
+	for _, id := range []string{"admin", "mac", "gpu", "auto", "stranger", "joiner", "browser"} {
 		key := filepath.Join(m.dir, id)
 		run(t, "ssh-keygen", "-t", "ed25519", "-N", "", "-q", "-C", id+"@e2e", "-f", key)
 		b, _ := os.ReadFile(key + ".pub")

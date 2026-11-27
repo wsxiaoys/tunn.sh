@@ -48,7 +48,11 @@ func TestBootstrapScript(t *testing.T) {
 		}
 	}
 	missing := bootstrapScript(ParsePublic("tunn.sh"), newClientSet(), connectOpts{})
-	for _, script := range []string{s, multi, missing, deniedScript(ParsePublic("tunn.sh"), "ssh-ed25519 AAAA")} {
+	// An invite code is server-only: it never reaches the bootstrapper.
+	if withCode := bootstrapScript(ParsePublic("tunn.sh"), cs, connectOpts{code: "K7QW29XM4T"}); strings.Contains(withCode, "K7QW29XM4T") || strings.Contains(withCode, "--code") {
+		t.Errorf("the bootstrapper leaked the invite code:\n%s", withCode)
+	}
+	for _, script := range []string{s, multi, missing, deniedScript(ParsePublic("tunn.sh"), "ssh-ed25519 AAAA"), inviteErrorScript(ParsePublic("tunn.sh"), "nope")} {
 		if out, err := exec.Command("sh", "-n", "-c", script).CombinedOutput(); err != nil {
 			t.Fatalf("sh -n: %v\n%s\n%s", err, out, script)
 		}
@@ -100,26 +104,32 @@ func TestParseConnectArgs(t *testing.T) {
 		raw    string
 		daemon bool
 		shell  string
+		code   string
 	}{
-		{`connect`, false, ""},
-		{`connect --daemon`, true, ""},
+		{`connect`, false, "", ""},
+		{`connect --daemon`, true, "", ""},
 		// ssh joins argv with spaces: the quotes are gone remotely.
-		{`connect --shell herdr --session default`, false, "herdr --session default"},
-		{`connect --daemon --shell herdr`, true, "herdr"},
-		{`connect --shell herdr --daemon`, true, "herdr"},
+		{`connect --shell herdr --session default`, false, "herdr --session default", ""},
+		{`connect --daemon --shell herdr`, true, "herdr", ""},
+		{`connect --shell herdr --daemon`, true, "herdr", ""},
 		// Quoted for the remote side: used verbatim.
-		{`connect --shell 'herdr --session "a b" $X'`, false, `herdr --session "a b" $X`},
-		{`connect --shell=zellij`, false, "zellij"},
+		{`connect --shell 'herdr --session "a b" $X'`, false, `herdr --session "a b" $X`, ""},
+		{`connect --shell=zellij`, false, "zellij", ""},
 		// Several words: the raw text, quotes and $ intact.
-		{`connect --shell echo 'a b' "it's" $((1+1)) --daemon`, true, `echo 'a b' "it's" $((1+1))`},
-		{`connect --shell echo CUSTOM $((20+1))`, false, `echo CUSTOM $((20+1))`},
+		{`connect --shell echo 'a b' "it's" $((1+1)) --daemon`, true, `echo 'a b' "it's" $((1+1))`, ""},
+		{`connect --shell echo CUSTOM $((20+1))`, false, `echo CUSTOM $((20+1))`, ""},
+		// An invite code is normalized, and --shell stops at it.
+		{`connect --code K7QW2-9XM4T`, false, "", "K7QW29XM4T"},
+		{`connect --code k7qw2-9xm4t --daemon`, true, "", "K7QW29XM4T"},
+		{`connect --code=K7QW2-9XM4T`, false, "", "K7QW29XM4T"},
+		{`connect --shell herdr --code K7QW2-9XM4T`, false, "herdr", "K7QW29XM4T"},
 	} {
 		o, err := parseConnectArgs(c.raw)
-		if err != nil || o.daemon != c.daemon || o.shell != c.shell {
-			t.Errorf("%s: %+v %v, want daemon=%v shell=%q", c.raw, o, err, c.daemon, c.shell)
+		if err != nil || o.daemon != c.daemon || o.shell != c.shell || o.code != c.code {
+			t.Errorf("%s: %+v %v, want daemon=%v shell=%q code=%q", c.raw, o, err, c.daemon, c.shell, c.code)
 		}
 	}
-	for _, bad := range []string{`connect --shell`, `connect --nope`, `connect --shell --daemon`, `connect --shell 'x`} {
+	for _, bad := range []string{`connect --shell`, `connect --nope`, `connect --shell --daemon`, `connect --shell 'x`, `connect --code`} {
 		if _, err := parseConnectArgs(bad); err == nil {
 			t.Errorf("%s: accepted", bad)
 		}
