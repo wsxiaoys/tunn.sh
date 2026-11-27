@@ -135,12 +135,30 @@ Host tunn.sh+*
 writes `Host gpu.example+*`. Rewriting is in place by the markers, so the next
 `connect` replaces any old `node+*` block.
 
+### The block installer, shared — `ssh tunn.sh ssh-config | sh`
+
+A room owner is not a node, so its own `connect` never runs and it would have
+no block. One small server command serves the block as a **local shell
+snippet**, run by the caller's own shell — no `tunn` binary, mirroring the
+`connect | sh` idiom:
+
+```sh
+ssh tunn.sh ssh-config | sh
+```
+
+It is idempotent (creates `~/.ssh`, replaces the managed block by its markers)
+and, for a caller that is not enrolling a node, omits `IdentityFile`:
+`Host <relay>+* → ProxyJump <relay>` is the whole of it.
+
+`connect` **reuses the same generator** for nodes: the identical snippet (with
+the node's `IdentityFile` line) is the node's config step. One block format,
+one installer; `ssh-config` is just its standalone entry point.
+
 ---
 
 ## 4. Surfaces
 
-**Used as a target (examples to document in the skill; `info`/`writeHelp` stay
-on the `-J` form — see the caveat below):**
+**Used as a target (documented in the skill, `info`, and `writeHelp`):**
 
 ```sh
 ssh tunn.sh+<name> '<cmd>'                 # run a command
@@ -168,22 +186,28 @@ in the `-J` form):
 
 | File | Change |
 | --- | --- |
-| `internal/mesh/mesh.go` | `ParseTarget` requires a `+` and strips through the first; `ErrBadTarget` copy. (`JumpCmd` and its callers are unchanged — §4 caveat.) |
+| `internal/mesh/mesh.go` | `ParseTarget` requires a `+` and strips through the first; `ErrBadTarget` copy; `JumpCmd` emits the `<relay>+` form |
 | `internal/node/sshconfig.go` | `Host <relay>+*` (prefix from the configured server) |
-| `internal/node/SKILL.md` | all commands; the "explicit form" paragraph gains the `-J` fallback |
-| `internal/mesh/mesh_test.go`, `internal/node/sshconfig_test.go`, `e2e/e2e_test.go`, `e2e/skill_test.go` | prefix + config-block + `-J`-fallback cases |
+| `internal/server/sshconfig.go` (new) | `ssh tunn.sh ssh-config` serves the idempotent block installer; `connect` reuses the same generator |
+| `internal/server/server.go` | `writeHelp`: the short form, the `-J` fallback, and `ssh-config` |
+| `internal/server/info.go` | `info` prints `ssh <relay>+<name>` (via `JumpCmd`) |
+| `internal/tui/view.go` | the `ssh_config clash` row |
+| `internal/node/SKILL.md` | all commands; the "explicit form" paragraph gains the `-J` fallback; relay as `{{server}}` |
+| `internal/mesh/mesh_test.go`, `internal/node/sshconfig_test.go`, `internal/server/…_test.go`, `e2e/e2e_test.go`, `e2e/skill_test.go` | prefix + config-block + `-J`-fallback + `ssh-config` cases |
 | `docs/BACKLOG.md` | the `Host node+*` → `ProxyCommand tunn dial` bullet targets the new wildcard |
-| `internal/server/server.go`, `internal/server/info.go`, `internal/tui/view.go` | **unchanged in M8** — see the caveat below |
 
-**Caveat — the block exists only where `connect` ran.** `tunn connect` writes
-the managed ssh config block on the machine it enrolls, which is a **node**. An
-admin / room-owner machine that is *not* a node has no block, so
-`ssh <relay>+<name>` does not work there — only the universal
-`ssh -J <relay> node+<name>`. `info` and `writeHelp` are printed for any caller,
-admin or node, so they **stay on the `-J` form** until there is a way to
-install the block on an admin machine (an open question, §8). The skill and the
-node's own ssh config can use the short form, because a node always has the
-block.
+**The block reaches every role.** A node gets it from `connect`; a room owner
+that is not a node gets it from the served installer (§3):
+
+```sh
+ssh tunn.sh ssh-config | sh
+```
+
+So `info`, `writeHelp`, and the TUI can print the short `ssh <relay>+<name>`
+form, and `writeHelp` lists `ssh-config` as the one-time setup that makes it
+work. The `ssh -J <relay> node+<name>` form stays documented as the fallback for
+a caller that has run neither (a fresh shell, or a tool that will not take
+`+`).
 
 ---
 
@@ -194,9 +218,9 @@ block.
 | `<relay>+<node>` as the parsed, printed, documented target | Installing Herdr/Pi on nodes (operator's call — §7) |
 | `ParseTarget` requires a `+`, strips through the first (both `<relay>+` and `node+` resolve) | Any protocol/wire change (the target string is ssh's) |
 | The managed block defines `Host <relay>+*`; `connect` documents its 3 jobs | A `tunn` client flag; the client never sees the prefix |
-| Skill / tests on the new form | Multi-room ssh config (one block, one relay — pre-existing) |
-| `info` / `writeHelp` / TUI output unchanged | An admin-side block installer (needs its own mechanism — §8) |
-| The Herdr / pi-subagents example in docs | LAN-direct `ProxyCommand` (BACKLOG; rides the new wildcard) |
+| `ssh tunn.sh ssh-config | sh` — the shared block installer | Multi-room ssh config (one block, one relay — pre-existing) |
+| `info` / `writeHelp` / TUI / skill / tests on the new form | LAN-direct `ProxyCommand` (BACKLOG; rides the new wildcard) |
+| The Herdr / pi-subagents example in docs | |
 
 ---
 
@@ -209,23 +233,28 @@ block.
 
 ### M8.2 — Client config block
 - [ ] `managedBlock`: `Host <relay>+*` (from the configured server);
-      refresh-in-place replaces the old `node+*`; tests. (`info` / `writeHelp`
-      / `JumpCmd` deliberately unchanged — §4 caveat.)
+      refresh-in-place replaces the old `node+*`; tests.
+- [ ] `ssh tunn.sh ssh-config | sh`: a served, idempotent block installer (no
+      `IdentityFile`); `connect` reuses the same generator for nodes.
+- [ ] `JumpCmd` emits `ssh <relay>+<name>`; `info` and `writeHelp` follow.
 
 ### M8.3 — Skill + docs
 - [ ] `SKILL.md`: `ssh <relay>+<name>` for the short form and `ssh -J <relay>
       node+<name>` for the stock-ssh form; template the relay as `{{server}}`.
+- [ ] `writeHelp` / `info` / TUI: short form + `-J` fallback; `writeHelp` lists
+      `ssh-config` as the one-time setup.
 - [ ] Document `connect`'s three jobs (client, ssh config block, skill) in the
-      repo docs — not in `writeHelp`, which stays as-is.
+      repo docs.
 - [ ] The Herdr / pi-subagents example; update the BACKLOG wildcard bullet.
 
 ### M8.4 — e2e
 - [ ] `ssh -J tunn.sh node+<name>` works with **no** config block; `ssh
       tunn.sh+<name>` works from a config block alone (M5.2 test, renamed).
+- [ ] `ssh tunn.sh ssh-config | sh` on a fresh machine installs the block, and
+      the short form then works — with no `tunn` binary present.
 - [ ] A `Host <name>` clash is bypassed by both `node+<name>` and
       `tunn.sh+<name>`.
-- [ ] The skill's printed commands run on a node; `info` / `writeHelp` are
-      unchanged and still work for a non-node caller.
+- [ ] `info` / `writeHelp` print the short form; the skill's commands run.
 
 ---
 
@@ -292,19 +321,15 @@ choice.
 
 ## 8. Open questions
 
-1. **How does an admin / owner machine get the block?** Today only a node does
-   (`connect`). Until there is a mechanism — re-running `connect` on the admin
-   box, a `tunn ssh-config`-style command, or enrolling the admin as a node —
-   `info`/`writeHelp` cannot advertise the short form. Out of M8, but it is the
-   gate that lets them move.
-2. **Template the relay into the skill.** `SKILL.md` currently hardcodes
+1. **Template the relay into the skill.** `SKILL.md` currently hardcodes
    `tunn.sh`; the short form embeds the relay, so a self-hosted relay needs
    `{{server}}`. Add the placeholder now? (Leaning yes — same reason `{{room}}`
    exists.)
-2. **How prominent is the `-J` form?** It is the only form that works with no
-   config and with tools that reject `+`, and it is the preferred spelling there
-   (`-J tunn.sh node+…`, not `tunn.sh+tunn.sh+…`). (Leaning: its own line in
-   the skill's "Work on a machine" block, not a footnote.)
+2. **How prominent is the `-J` form?** It is the fallback for a caller that has
+   run neither `connect` nor `ssh-config`, and for a tool that rejects `+`. It
+   is the preferred spelling there (`-J tunn.sh node+…`, not
+   `tunn.sh+tunn.sh+…`). (Leaning: its own line in the skill's "Work on a
+   machine" block, not a footnote.)
 3. **Does `<relay>+` appear anywhere a `+` is illegal?** Some ssh wrappers parse
    hostnames strictly. Herdr accepted `node+tinybox`, so `+` is fine there; the
    `-J node+` fallback covers anything that is not.
@@ -321,3 +346,4 @@ choice.
 | M8-D4 | The no-config form is **`ssh -J tunn.sh node+<node>`** (not `tunn.sh+tunn.sh+…`), first-class. | `-J` already names the relay; repeating it in the target reads badly, and the `+` still dodges a bare-name rewrite. |
 | M8-D5 | Herdr / pi-subagents is a **documented consumer, not a dependency**. | Installing an agent runtime on a node is the operator's choice; M8 is the addressing, not the runtime. |
 | M8-D6 | The **short form is `<relay>+<node>`** (the one token a tool consumes); the **`-J` form keeps `node+`**. | Each reads well where used: the relay is in the target only when there is no `-J` to carry it. |
+| M8-D7 | The block installer is **shared**: `ssh tunn.sh ssh-config | sh` serves it to any machine (no `tunn` binary), and `connect` reuses the same generator for nodes. | One block format and one installer; a room owner that is not a node can still get the block, so every role can rely on the short form. |
