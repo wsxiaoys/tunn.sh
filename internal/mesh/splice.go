@@ -1,0 +1,289 @@
+package mesh
+
+import (
+	"errors"
+	"fmt"
+	"io"
+	"log"
+	"slices"
+	"sync/atomic"
+	"time"
+
+	"github.com/hashicorp/yamux"
+
+	"tunn.sh/internal/interedge"
+	"tunn.sh/internal/proto"
+)
+
+// relayDrain is how long a relay waits, once the node's side has ended, for
+// the caller to finish its side before both are closed.
+const relayDrain = 5 * time.Second
+
+// Target is a node Resolve authorized a caller to reach: held by this edge,
+// or by the edge its lease names (PLAN-M11 §2.2).
+type Target struct {
+	host   string // as the caller named it, for errors
+	room   string
+	key    string // the node's member key
+	caller string // the caller's member key, re-checked by a holding edge
+
+	node  *Node      // held here; nil when another edge holds it
+	lease *nodeLease // the holding edge, when node is nil
+}
+
+// Serves reports whether the node accepts streams of kind: as its tunnel
+// said in its hello, or, held elsewhere, as its lease records.
+func (t *Target) Serves(kind string) bool {
+	if t.node != nil {
+		return t.node.Serves(kind)
+	}
+	return slices.Contains(t.lease.Kinds, kind)
+}
+
+func (t *Target) offline() error { return fmt.Errorf("%s: %w", t.host, ErrOffline) }
+
+func errUnsupported(kind string) error {
+	return fmt.Errorf("%w: the node's tunn client is too old for %s streams; update it", ErrUnsupported, kind)
+}
+
+// Stream is a confirmed stream to a node: opened on its tunnel when this
+// edge holds it, else spliced through the holding edge. tunn.sh never looks
+// inside: the bytes are an inner SSH connection or a Noise session,
+// end-to-end encrypted either way.
+type Stream struct {
+	st   *yamux.Stream
+	node *Node // held here, and counts the bytes; nil when spliced (the holding edge counts)
+}
+
+// Open opens a stream of kind (proto.StreamSSH / StreamWeb) to t and
+// confirms it, so a caller's channel is accepted only once the node is
+// reached (M11-D8). A local target is today's path: a stream on the node's
+// tunnel with its header. A remote one is a splice: the holding edge
+// re-checks the grant and opens the node stream, and A gets its answer; on
+// offline (a stale lease) the lease is read again and the splice retried
+// once if it now names another edge or a newer registration (M11-D7).
+//
+// The errors are those callers already map: ErrOffline, ErrDenied and
+// ErrUnsupported. Close a Stream that is not relayed.
+func (m *Mesh) Open(t *Target, kind string) (*Stream, error) {
+	if t.node != nil {
+		return t.openLocal(t.node, kind)
+	}
+	if !t.Serves(kind) {
+		return nil, errUnsupported(kind)
+	}
+	l := *t.lease
+	for retried := false; ; retried = true {
+		st, result, err := m.splice(l, t, kind)
+		if err != nil {
+			log.Printf("inter-edge: splice to edge %s at %s: %v", l.EdgeID, l.EdgeAddr, err)
+			return nil, t.offline()
+		}
+		switch result {
+		case interedge.ResultOK:
+			return &Stream{st: st}, nil
+		case interedge.ResultDenied:
+			return nil, ErrDenied
+		case interedge.ResultUnsupported:
+			return nil, errUnsupported(kind)
+		}
+		if retried {
+			return nil, t.offline()
+		}
+		// Offline: the lease was stale. The node may have moved, here or
+		// to another edge; this edge never deletes a lease it does not hold.
+		if n := m.node(t.room, t.key); n != nil {
+			return t.openLocal(n, kind)
+		}
+		next, ok := m.nodes.holder(t.key)
+		if !ok || (next.EdgeID == l.EdgeID && next.Epoch <= l.Epoch) {
+			return nil, t.offline()
+		}
+		l = next
+	}
+}
+
+// openLocal opens a stream of kind on node n's tunnel.
+func (t *Target) openLocal(n *Node, kind string) (*Stream, error) {
+	st, err := openNode(n, kind)
+	if err != nil {
+		if errors.Is(err, errNodeGone) {
+			return nil, t.offline()
+		}
+		return nil, err
+	}
+	return &Stream{st: st, node: n}, nil
+}
+
+var errNodeGone = errors.New("node tunnel closed")
+
+// openNode opens a stream of kind on n's tunnel and writes its header.
+func openNode(n *Node, kind string) (*yamux.Stream, error) {
+	if !n.Serves(kind) {
+		return nil, errUnsupported(kind)
+	}
+	st, err := n.sess.OpenStream()
+	if err != nil {
+		return nil, errNodeGone
+	}
+	if err := proto.WriteStreamHeader(st, kind); err != nil {
+		abort(st)
+		return nil, errNodeGone
+	}
+	return st, nil
+}
+
+// splice opens a stream to the edge holding l's node and asks it for the
+// node: the result is B's answer, err a failure to reach B at all.
+func (m *Mesh) splice(l nodeLease, t *Target, kind string) (*yamux.Stream, string, error) {
+	sess, err := m.peers.Session(l.EdgeAddr)
+	if err != nil {
+		return nil, "", err
+	}
+	st, err := sess.OpenStream()
+	if err != nil {
+		return nil, "", err
+	}
+	_ = st.SetDeadline(time.Now().Add(interedge.OpenTimeout))
+	open := interedge.Open{Room: t.room, Target: t.key, Kind: kind, Caller: t.caller}
+	if err := interedge.WriteOpen(st, open); err != nil {
+		abort(st)
+		return nil, "", err
+	}
+	result, err := interedge.ReadResult(st)
+	if err != nil {
+		abort(st)
+		return nil, "", err
+	}
+	log.Printf("inter-edge: splice to edge %s: %s %s: %s", sess.Edge, kind, t.host, result)
+	if result != interedge.ResultOK {
+		abort(st)
+		return nil, result, nil
+	}
+	_ = st.SetDeadline(time.Time{})
+	return st, result, nil
+}
+
+// ServeSplice serves one splice stream the edge called peer opened on this
+// edge's inter-edge listener (PLAN-M11 §2.2). This edge re-checks the grant
+// in its own store, which is the splice's authorization (M11-D1/D9): the
+// node is held here, in the named room, serves the kind, and the caller is
+// Allowed on it. Lookup revalidates the room's revision (M11-D18), so a
+// change the events have not delivered yet is still seen. Then it opens the
+// node stream, answers ok and relays; the node's counters accrue here.
+func (m *Mesh) ServeSplice(st *yamux.Stream, peer string) {
+	_ = st.SetDeadline(time.Now().Add(interedge.OpenTimeout))
+	open, err := interedge.ReadOpen(st)
+	if err != nil {
+		log.Printf("inter-edge: splice from edge %s: %v", peer, err)
+		abort(st)
+		return
+	}
+	n, name, result := m.spliceCheck(open)
+	var ns *yamux.Stream
+	if result == interedge.ResultOK {
+		if ns, err = openNode(n, open.Kind); err != nil {
+			result = interedge.ResultOffline
+		}
+	}
+	log.Printf("inter-edge: splice from edge %s: %s %s: %s", peer, open.Kind, name, result)
+	if err := interedge.WriteResult(st, result); err != nil || result != interedge.ResultOK {
+		if ns != nil {
+			abort(ns)
+		}
+		abort(st)
+		return
+	}
+	_ = st.SetDeadline(time.Time{})
+	n.streams.Add(1)
+	defer n.streams.Add(-1)
+	// The inter-edge stream is the caller here; its Close is a FIN, the
+	// half-close an SSH channel's CloseWrite is on the caller's edge.
+	relay(st, st.Close, ns, &n.bytesIn, &n.bytesOut)
+}
+
+// spliceCheck is the holding edge's re-check of a splice (M11-D9).
+func (m *Mesh) spliceCheck(o interedge.Open) (n *Node, name, result string) {
+	room, caller, ok := m.Store.Lookup(o.Caller)
+	if !ok || room.ID != o.Room {
+		return nil, "?", interedge.ResultDenied
+	}
+	target, ok := room.MemberByKey(o.Target)
+	if !ok || !target.Node || !Allowed(caller, target) {
+		return nil, "?", interedge.ResultDenied
+	}
+	if n = m.node(room.ID, target.Key); n == nil {
+		return nil, target.Name, interedge.ResultOffline
+	}
+	if !n.Serves(o.Kind) {
+		return nil, target.Name, interedge.ResultUnsupported
+	}
+	return n, target.Name, interedge.ResultOK
+}
+
+// Relay copies bytes between the stream and caller until both directions
+// finish. closeWrite half-closes the caller (an SSH channel): the node's end
+// then gives the caller relayDrain to finish its side. Without it the caller
+// has no half-close (a WebSocket), so either side ending ends both.
+func (s *Stream) Relay(caller io.ReadWriteCloser, closeWrite func() error) {
+	if s.node == nil {
+		relay(caller, closeWrite, s.st, nil, nil)
+		return
+	}
+	s.node.streams.Add(1)
+	defer s.node.streams.Add(-1)
+	relay(caller, closeWrite, s.st, &s.node.bytesIn, &s.node.bytesOut)
+}
+
+// Close ends a stream that will not be relayed (the caller went away
+// between Open and accepting its channel).
+func (s *Stream) Close() { abort(s.st) }
+
+// relay copies caller ↔ st with the half-close semantics of one edge, on
+// both edges of a splice (PLAN-M11 §2.3). yamux Close is a FIN: a caller's
+// EOF reaches the node as a write-close and the node's output still drains
+// back. in and out, if set, count caller → node and node → caller bytes.
+func relay(caller io.ReadWriteCloser, closeWrite func() error, st *yamux.Stream, in, out *atomic.Int64) {
+	done := make(chan struct{})
+	go func() {
+		c, _ := io.Copy(st, caller)
+		add(in, c)
+		_ = st.Close() // FIN
+		if closeWrite == nil {
+			// A caller without a half-close is gone: stop waiting for the
+			// node's FIN, which the caller could no longer receive.
+			abort(st)
+		}
+		close(done)
+	}()
+	c, _ := io.Copy(caller, st)
+	add(out, c)
+	if closeWrite != nil {
+		_ = closeWrite()
+		select {
+		case <-done:
+		case <-time.After(relayDrain):
+		}
+	}
+	abort(caller)
+	abort(st)
+}
+
+func add(n *atomic.Int64, c int64) {
+	if n != nil {
+		n.Add(c)
+	}
+}
+
+// abort ends c in both directions at once. hashicorp/yamux v0.1.2 has no
+// stream reset: Close only sends a FIN (and wakes a blocked Write), while a
+// Read blocked on the stream keeps waiting for the far side's FIN. A read
+// deadline in the past returns that Read now, so a torn-down splice never
+// waits on the other side; the FIN still tells the far side, which tears
+// its own half down the same way.
+func abort(c io.Closer) {
+	_ = c.Close()
+	if d, ok := c.(interface{ SetReadDeadline(time.Time) error }); ok {
+		_ = d.SetReadDeadline(time.Now())
+	}
+}

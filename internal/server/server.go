@@ -70,9 +70,9 @@ type Server struct {
 	Web  *http.Server // relay.tunn.sh; nil when Config.WebAddr is ""
 	Mesh *mesh.Mesh
 	Pair *pair.Registry
-	// InterEdge listens on Config.EdgeAddr and Peers dials the other edges
-	// (PLAN-M11 M11.3); both nil without an inter-edge address. Nothing
-	// splices yet: Resolve and Relay do not use them.
+	// InterEdge listens on Config.EdgeAddr and serves splices to the nodes
+	// this edge holds; Peers dials the other edges for splices to theirs
+	// (PLAN-M11 §2.2). Both nil without an inter-edge address.
 	InterEdge *interedge.Listener
 	Peers     *interedge.Pool
 	Live      string // where the store, mesh and pairing live: "local" or "redis (edge <id>)"
@@ -126,17 +126,23 @@ func openLive(cfg Config) (live, error) {
 		// messages.
 		edgeID := edgeIdentity()
 		var lv live
-		if cfg.EdgeAddr != "" {
-			if lv.interEdge, err = interedge.Listen(cfg.EdgeAddr, edgeID); err != nil {
-				_ = c.Close()
-				return live{}, fmt.Errorf("inter-edge: %w", err)
-			}
-			lv.peers = interedge.NewPool(edgeID)
-		}
 		st := store.NewCache(store.NewRedis(c, edgeID))
-		// The mesh's lease refresh and event subscription live as long as
-		// the process. The lease advertises EdgeAddr verbatim.
-		lv.mesh = mesh.NewRedis(context.Background(), st, c, edgeID, cfg.EdgeAddr)
+		// The mesh's lease refresh, event subscription and peer pool live as
+		// long as the process. The lease advertises EdgeAddr verbatim.
+		ctx, stop := context.WithCancel(context.Background())
+		lv.mesh = mesh.NewRedis(ctx, st, c, edgeID, cfg.EdgeAddr)
+		if cfg.EdgeAddr != "" {
+			// Every stream another edge opens here is a splice to a node
+			// this edge holds (PLAN-M11 §2.2).
+			lv.interEdge, err = interedge.Listen(cfg.EdgeAddr, edgeID, lv.mesh.ServeSplice)
+			lv.peers = lv.mesh.Peers()
+		}
+		if err != nil {
+			stop()
+			_ = c.Close()
+			return live{}, fmt.Errorf("inter-edge: %w", err)
+		}
+		_ = stop // the mesh runs until the process exits
 		// A claimer waits on the mesh's change feed: an approval adds a
 		// member, a room.changed from whichever edge approved (M10-D12).
 		lv.pair = pair.NewRedis(c, lv.mesh.Watch)
@@ -604,7 +610,11 @@ func (s *Server) handleDirectTCPIP(_ *ssh.Server, _ *gossh.ServerConn, nc gossh.
 		_ = nc.Reject(gossh.Prohibited, "browser device keys only work through "+s.AppURL)
 		return
 	}
-	node, err := s.Mesh.Resolve(key, d.DestAddr)
+	// Resolve, then open and confirm the stream before accepting the
+	// channel (PLAN-M11 M11-D8): a node held by another edge is reached
+	// through the splice, and every failure is a reject with the same
+	// codes as on one edge.
+	stream, err := s.openTarget(key, d.DestAddr)
 	if err != nil {
 		reason := gossh.ConnectionFailed
 		if errors.Is(err, mesh.ErrDenied) {
@@ -615,10 +625,20 @@ func (s *Server) handleDirectTCPIP(_ *ssh.Server, _ *gossh.ServerConn, nc gossh.
 	}
 	ch, reqs, err := nc.Accept()
 	if err != nil {
+		stream.Close()
 		return
 	}
 	go gossh.DiscardRequests(reqs)
-	_ = s.Mesh.Relay(node, proto.StreamSSH, ch, ch.CloseWrite)
+	stream.Relay(ch, ch.CloseWrite)
+}
+
+// openTarget resolves host for key and opens an SSH stream to it.
+func (s *Server) openTarget(key, host string) (*mesh.Stream, error) {
+	t, err := s.Mesh.Resolve(key, host)
+	if err != nil {
+		return nil, err
+	}
+	return s.Mesh.Open(t, proto.StreamSSH)
 }
 
 func fingerprint(pk ssh.PublicKey) string {

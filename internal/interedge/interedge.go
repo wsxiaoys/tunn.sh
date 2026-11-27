@@ -36,6 +36,11 @@ const (
 	// keepAliveInterval detects a dead peer, as Mesh.Serve does on a node
 	// tunnel, so its pooled session is discarded and redialed.
 	keepAliveInterval = 20 * time.Second
+	// streamWindow is the inter-edge yamux stream window (M11-D20): a
+	// tunable constant, not a design decision. A stream's throughput is at
+	// most window/RTT, and yamux's 256 KB default would cap a cross-region
+	// splice at ~1.7 MB/s; 4 MB allows ~27 MB/s at 150 ms.
+	streamWindow = 4 << 20
 )
 
 // hello is the first line each end sends.
@@ -93,6 +98,7 @@ func yamuxConfig() *yamux.Config {
 	cfg.LogOutput = io.Discard
 	cfg.EnableKeepAlive = true
 	cfg.KeepAliveInterval = keepAliveInterval
+	cfg.MaxStreamWindowSize = streamWindow
 	return cfg
 }
 

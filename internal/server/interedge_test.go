@@ -2,7 +2,6 @@ package server
 
 import (
 	"encoding/json"
-	"errors"
 	"io"
 	"net"
 	"path/filepath"
@@ -87,7 +86,7 @@ func leaseIn(t *testing.T, mr *miniredis.Miniredis, key string) map[string]any {
 // M11.3): A listens on its --edge-addr and advertises exactly that address
 // in its node's lease; B dials the advertised address through its pool,
 // completes the hello and learns A's edge id, and a second use reuses the
-// pooled session. Nothing splices yet: B still resolves A's node offline.
+// pooled session, which then carries B's splice to A's node.
 func TestInterEdgeTwoServers(t *testing.T) {
 	mr := miniredis.RunT(t)
 	addrA, addrB := freeEdgeAddr(t), freeEdgeAddr(t)
@@ -130,8 +129,18 @@ func TestInterEdgeTwoServers(t *testing.T) {
 		t.Fatalf("second use: same session %v, A accepted %d; want the pooled session and 1", s2 == s1, a.InterEdge.Accepted())
 	}
 
-	if _, err := b.Mesh.Resolve(admin, mesh.ShortPrefix+"gpu"); !errors.Is(err, mesh.ErrOffline) {
-		t.Fatalf("B resolves A's node: err = %v; want ErrOffline (no splice in M11.3)", err)
+	// B splices to A's node: the stream is A's listener's first (M11.4).
+	tg, err := b.Mesh.Resolve(admin, mesh.ShortPrefix+"gpu")
+	if err != nil {
+		t.Fatalf("B resolves A's node: %v", err)
+	}
+	st, err := b.Mesh.Open(tg, proto.StreamSSH)
+	if err != nil {
+		t.Fatalf("B opens A's node: %v", err)
+	}
+	st.Close()
+	if n := a.InterEdge.Streams(); n != 1 {
+		t.Fatalf("A's listener served %d splices; want 1", n)
 	}
 }
 

@@ -100,7 +100,7 @@ func freePort(t *testing.T) int {
 // startServer runs the server binary with args (and any extra env), capturing
 // its log, and waits until it accepts connections on port. It is stopped with
 // the test.
-func startServer(t *testing.T, log *syncBuf, port int, env []string, args ...string) {
+func startServer(t *testing.T, log *syncBuf, port int, env []string, args ...string) *exec.Cmd {
 	t.Helper()
 	srv := exec.Command(serverBin, args...)
 	if env != nil {
@@ -122,7 +122,7 @@ func startServer(t *testing.T, log *syncBuf, port int, env []string, args ...str
 		c, err := net.Dial("tcp", fmt.Sprintf("127.0.0.1:%d", port))
 		if err == nil {
 			c.Close()
-			return
+			return srv
 		}
 		if time.Now().After(deadline) {
 			t.Fatalf("server did not start:\n%s", log)

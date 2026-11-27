@@ -388,3 +388,39 @@ measured.
 Related: `docs/PLAN-M11.md` M11-D20, §2.3.
 Source: LiveKit self-hosting — <https://docs.livekit.io/transport/self-hosting/>,
 server config sample <https://github.com/livekit/livekit/blob/master/config-sample.yaml>.
+
+---
+
+## One round trip for a remote splice's grant and lease (Phase 4)
+
+A remote splice reads Redis twice on the caller's edge, in sequence: the
+grant's `HGET tunn:rooms <id>` revalidation (M11-D18, inside
+`store.Cache.Lookup`), then `GET tunn:node:<key>` to find the holding edge
+(M11-D6). They cannot share a pipeline today because the lease is keyed by
+the node's key, which is known only once the cached room has named the
+target. With Redis in the edges' region (M11.5, ≈1 ms) this is not
+measurable; it becomes one cross-region RTT per connection once Phase 4 puts
+an edge far from the primary. Collapsing them means the store learns about
+lease keys (or the mesh about the cache's revalidation), which blurs the
+`Room`/`Lookup` split M11-D22 settled — so it belongs with the Phase 4
+cross-region control-plane design, not bolted onto the splice. Trigger: the
+first edge in another region than the Redis primary.
+
+Related: `docs/PLAN-M11.md` §5.3, M11-D6, M11-D18, M11-D22.
+
+---
+
+## Cross-edge presence in `info` and the browser snapshot (M11.5 prerequisite)
+
+`Mesh.Online` lists only the nodes this edge holds, so with two edges `ssh
+tunn.sh info` and the browser's room snapshot on edge A show a node held by
+edge B as offline, with no host key. The splice itself does not depend on it
+(`Resolve` reads the lease), and `ssh -J` callers pin the node's key from
+their own known_hosts — but the page on A would not offer a terminal for B's
+node. M10-D8 says the presence view is composed from `node.online`/`offline`
+events; the code does not build that view yet. Trigger: before M11.5 puts a
+second machine in prod, or the browser path is only reachable when anycast
+lands the page on the node's edge.
+
+Related: `docs/PLAN-M10.md` M10-D8, `docs/PLAN-M11.md` M11.5,
+`internal/mesh/mesh.go` `Online`.

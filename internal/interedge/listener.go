@@ -12,21 +12,28 @@ import (
 )
 
 // Listener accepts other edges' connections on the inter-edge address:
-// hello, then a yamux server session per connection. Nothing opens a splice
-// yet (PLAN-M11 M11.3), so every stream a peer opens is closed at once.
+// hello, then a yamux server session per connection. Every stream a peer
+// opens on it is one splice, handed to the listener's handler.
 type Listener struct {
 	ln     net.Listener
 	edgeID string
+	handle Handler
 
 	mu       sync.Mutex
 	closed   bool
 	sessions map[*yamux.Session]bool
 	accepted int // sessions that completed the hello
+	streams  int // streams peers opened
 }
 
+// Handler serves one splice stream opened by the edge called peer. It owns
+// the stream and closes it.
+type Handler func(st *yamux.Stream, peer string)
+
 // Listen binds addr, which CheckAddr must accept, and serves edge edgeID's
-// inter-edge listener on it until Close.
-func Listen(addr, edgeID string) (*Listener, error) {
+// inter-edge listener on it until Close. Each stream a peer opens is passed
+// to handle; a nil handle closes it at once.
+func Listen(addr, edgeID string, handle Handler) (*Listener, error) {
 	if err := CheckAddr(addr); err != nil {
 		return nil, err
 	}
@@ -34,7 +41,7 @@ func Listen(addr, edgeID string) (*Listener, error) {
 	if err != nil {
 		return nil, err
 	}
-	l := &Listener{ln: ln, edgeID: edgeID, sessions: map[*yamux.Session]bool{}}
+	l := &Listener{ln: ln, edgeID: edgeID, handle: handle, sessions: map[*yamux.Session]bool{}}
 	go l.acceptLoop()
 	return l, nil
 }
@@ -47,6 +54,14 @@ func (l *Listener) Accepted() int {
 	l.mu.Lock()
 	defer l.mu.Unlock()
 	return l.accepted
+}
+
+// Streams counts the streams peers opened on this listener: the splices
+// this edge was asked to serve.
+func (l *Listener) Streams() int {
+	l.mu.Lock()
+	defer l.mu.Unlock()
+	return l.streams
 }
 
 // Close stops listening and ends every peer session.
@@ -123,6 +138,13 @@ func (l *Listener) serveConn(c net.Conn) {
 		if err != nil {
 			return
 		}
-		_ = st.Close() // no splices until M11.4
+		l.mu.Lock()
+		l.streams++
+		l.mu.Unlock()
+		if l.handle == nil {
+			_ = st.Close()
+			continue
+		}
+		go l.handle(st, peer.Edge)
 	}
 }

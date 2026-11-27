@@ -2,6 +2,7 @@ package mesh
 
 import (
 	"encoding/json"
+	"errors"
 	"strconv"
 	"strings"
 	"testing"
@@ -122,8 +123,8 @@ func recvKick(t *testing.T, n *fakeNode) string {
 }
 
 // A node registered on edge A resolves in B's directory to A, with a lease
-// and A's node set and address under the §2.1 keys; it is still offline on B
-// (no splicing), and a clean disconnect deletes the lease at once.
+// and A's node set and address under the §2.1 keys; B resolves it to a
+// remote target naming A, and a clean disconnect deletes the lease at once.
 func TestRedisDirectoryResolvesHoldingEdge(t *testing.T) {
 	f := newRedisFleet(t)
 	a, b := f.edge(t, "a"), f.edge(t, "b")
@@ -147,11 +148,15 @@ func TestRedisDirectoryResolvesHoldingEdge(t *testing.T) {
 	if addr, _ := f.mr.Get(redisEdgeKey("a")); addr != "a.internal:7443" {
 		t.Fatalf("a's address = %q", addr)
 	}
-	if _, err := b.Resolve(f.admin, "tunn.sh+gpu"); err == nil {
-		t.Fatal("b resolved a node held by a")
+	if tg, err := b.Resolve(f.admin, "tunn.sh+gpu"); err != nil || tg.node != nil || tg.lease.EdgeID != "a" {
+		t.Fatalf("b resolves a's node: %+v, %v; want a remote target held by a", tg, err)
 	}
-	if _, err := a.Resolve(f.admin, "tunn.sh+gpu"); err != nil {
-		t.Fatalf("a resolves its own node: %v", err)
+	if tg, err := a.Resolve(f.admin, "tunn.sh+gpu"); err != nil || tg.node == nil {
+		t.Fatalf("a resolves its own node: %+v, %v; want local", tg, err)
+	}
+	// An edge without an inter-edge address cannot splice: offline there.
+	if _, err := f.edgeAt(t, "c", "").Resolve(f.admin, "tunn.sh+gpu"); !errors.Is(err, ErrOffline) {
+		t.Fatalf("edge without an address: err = %v; want ErrOffline", err)
 	}
 
 	n.sess.Close()
