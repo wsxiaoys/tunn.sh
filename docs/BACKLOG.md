@@ -272,3 +272,119 @@ default window, so it can still cap a spliced stream before the inter-edge
 hop does. Raising that one is a node-client change.
 
 Related: `docs/PLAN-M11.md` M11-D20, §2.3 (backpressure).
+
+---
+
+## Edge load test and a published capacity table (PLAN-M11 follow-up)
+
+The repo has functional e2e but no load test, so "is a cheap CPU enough for an
+edge" is answered by argument, not measurement. LiveKit ships `lk load-test` and
+publishes a table — pubs/subs, bytes/s in *and* out, packets/s, CPU% — measured
+on a named reference instance, with the practical notes that the load generator
+must run on a separate machine and needs `ulimit -n 65535`. Absorb the shape: a
+load harness (real node binaries and many callers against one edge, or the
+existing miniredis two-instance harness) plus a measured table of our own —
+tunnels held, concurrent spliced sessions, MB/s, packets/s, CPU%, RSS — on a
+named instance size. Trigger: M11.5, which already stands up the second machine
+and tunes the lease TTL. Packets/s matters to us more than bytes/s: our cost is
+syscalls, not parsing.
+
+Related: `docs/PLAN-M11.md` M11.5.
+Source: LiveKit self-hosting — <https://docs.livekit.io/transport/self-hosting/>,
+benchmarks <https://docs.livekit.io/transport/self-hosting/benchmark/>.
+
+---
+
+## Placement policy: prefer the edge that already holds the target (Phase 4)
+
+LiveKit's nodes report stats to Redis and a node selector picks where a room
+lives: `utilization < sysload_limit`, then the region nearest the signaling
+instance, then random — the region itself chosen by geo/latency-aware DNS. Ours
+is decided by BGP anycast, which knows neither load nor where the target already
+is, so a caller can land on an edge that does not hold their node. Worth a
+placement policy once there is a choice: prefer an edge that already holds the
+target, then the least loaded edge in the caller's region. Trigger: Phase 4,
+when there is more than one edge to choose between.
+
+Related: `docs/M-edge-network.md` §4; `docs/PLAN-M11.md` §1.1.
+Source: LiveKit self-hosting — <https://docs.livekit.io/transport/self-hosting/>,
+distributed <https://docs.livekit.io/transport/self-hosting/distributed/>.
+
+---
+
+## Graceful drain on `SIGTERM` (Phase 4)
+
+LiveKit treats draining as required for any rollout, not a nicety, and defines
+it precisely: on `SIGTERM` with sessions connected, enter draining mode — keep
+serving active rooms, **keep accepting new participants into existing rooms**,
+reject new rooms, and exit once empty. Ours is only a Phase 4 line
+(`docs/M-edge-network.md`): "stop accepting new connections, close node tunnels
+cleanly". The missing case is the middle one — a draining edge should keep
+serving its held nodes and keep accepting new callers into rooms it already
+hosts, and refuse only targets it would have to host fresh. Trigger: Phase 4.
+
+Related: `docs/M-edge-network.md` Phase 4 (graceful drain); `docs/PLAN-M11.md` §8.
+Source: LiveKit self-hosting — <https://docs.livekit.io/transport/self-hosting/>,
+distributed <https://docs.livekit.io/transport/self-hosting/distributed/>.
+
+---
+
+## Ports and firewall reference (PLAN-M11 follow-up)
+
+Our ports are scattered: `:22` (raw SSH) and the relay's `:443`/`:8080` in the
+operator runbook (`.prod/DEPLOY.md`), the SSH-over-443 path in
+`docs/M-ssh-443.md`, and the inter-edge `:7443` only in `docs/PLAN-M11.md`
+(M11-D5) and `docs/M-edge-network.md`. There is no single list, and the runbook
+says nothing about firewall rules. LiveKit keeps a dedicated page of required
+ports and suggested firewall rules. Worth one table once the inter-edge listener
+is real.
+
+Related: `docs/PLAN-M11.md` M11-D5; `.prod/DEPLOY.md`.
+Source: LiveKit self-hosting — <https://docs.livekit.io/transport/self-hosting/>,
+ports and firewall <https://docs.livekit.io/transport/self-hosting/ports-firewall/>.
+
+---
+
+## Redis control-plane retry policy (PLAN-M11 follow-up)
+
+Our reconnect delays are fixed constants with no backoff and no jitter:
+`resubscribeDelay = 1s` (`internal/mesh/redis.go`), the lease-refresh ticker at
+10 s, and `redisPoll = 500ms` (`internal/pair/redis.go`). If Redis (or Upstash's
+proxy) is unhealthy, every edge retries on the same fixed cadence, roughly in
+lockstep — a retry storm. LiveKit's server config names the shape we lack: a
+total retry window (`retry_timeout`), exponentially increasing waits bounded
+between `min_retry_interval` and `max_retry_interval`, and a buffer that drops
+beyond `stream_buffer_size`. Absorb: exponential backoff with jitter for the
+lease refresh, the event resubscribe and the pair poll, capped, with a total
+window; and a refresh failure should be an explicit state, not a silent path to
+lease expiry. Trigger: M11.5, when a second edge shares the Redis and a lockstep
+retry across edges first exists.
+
+From the same reading: `redisTimeout = 10 * time.Second` equals
+`leaseRefresh = 10 * time.Second` (`internal/mesh/redis.go`), so one slow Redis
+interval consumes a whole refresh cycle — a 30 s TTL tolerates three. The
+timeout should be meaningfully below the refresh interval, not equal to it.
+
+Related: `internal/mesh/redis.go`, `internal/pair/redis.go`; `docs/PLAN-M10.md` §5.
+Source: LiveKit self-hosting — <https://docs.livekit.io/transport/self-hosting/>,
+distributed <https://docs.livekit.io/transport/self-hosting/distributed/>; server
+config sample <https://github.com/livekit/livekit/blob/master/config-sample.yaml>.
+
+---
+
+## Splice write path: flush interval and per-kind buffers (PLAN-M11 follow-up)
+
+LiveKit's config names two bounds we leave implicit: a write-coalescing window
+(`batch_io` — flush when the queue reaches `batch_size` or `max_flush_interval`
+elapses) and a per-stream packet buffer (`packet_buffer_size_video` /
+`packet_buffer_size_audio`), i.e. video and audio do not share one number. Our
+equivalents are a single `4 MB` inter-edge window constant (`PLAN-M11` M11-D20)
+and whatever the copy path does per write. Absorb: size the window per stream
+kind — a terminal stream and a bulk stream do not want the same buffer — and
+consider an explicit small flush/coalescing window if the splice turns out to
+trade syscalls for latency. Trigger: M11.4, when the splice exists and can be
+measured.
+
+Related: `docs/PLAN-M11.md` M11-D20, §2.3.
+Source: LiveKit self-hosting — <https://docs.livekit.io/transport/self-hosting/>,
+server config sample <https://github.com/livekit/livekit/blob/master/config-sample.yaml>.
