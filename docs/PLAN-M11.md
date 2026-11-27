@@ -399,14 +399,44 @@ nodes are local).
       hang), then `12:45:59 ok`; the node re-registered on the survivor,
       which served it. The node *not* on the stopped machine stayed reachable
       in 43 of 44 samples. **Unresolved:** the one miss was an 8 s
-      client-side timeout (rc 124) that nothing on our side explains; the
-      likely cause is the Fly proxy still routing that connection to the
-      stopped machine, but this is not verified.
+      client-side timeout (rc 124) that nothing on our side explains. An
+      earlier guess (the Fly proxy still routing it to the stopped machine)
+      is unsupported: a similar client-side break seen later was a
+      concurrent `fly deploy` restarting machines at that moment.
 - [x] **Lease TTL/refresh tuning** (`EX 30` / 10 s, PLAN-M10 §5 follow-up):
       measured and settled — **kept at 30 s / 10 s** (M11-D28). The caller's
       window is not a function of the TTL. `redisTimeout` lowered from 10 s
       to 3 s so a slow Redis call no longer consumes a whole refresh cycle;
       the retry policy stays in `docs/BACKLOG.md`.
+
+**Verified by hand** (prod, 2026-11-27, v62, same two machines):
+
+- **The inter-edge listener is 6PN-only** (M11-D1/D2 premise holds). From
+  an off-platform host (the `tinybox` node, California) `tunn.sh:22`
+  answers `SSH-2.0-tunn.sh`; `tunn.sh:7443` and a control port `7444` give
+  no reply within 4 s. From inside 6PN (edge A's console → edge B's
+  `[fdaa:…]:7443`) the port is reachable. **A bare `connect()` proves
+  nothing:** Fly's edge completes the TCP handshake on any port of the
+  app's IP, so a probe must send data and read a line.
+- **Established sessions tear down cleanly, no hangs** — the first
+  evidence that M11-D7/D8's "answer `offline`, never hang" holds for live
+  streams, not just new connects. On live `ssh tunn.sh+<node>` sessions:
+  the session's own edge stopped → ≈2 s, `client_loop: send disconnect:
+  Broken pipe`, rc 255; the holder edge stopped (4 concurrent, 13:15:24)
+  → all four ended at 13:15:26, `Connection to tunn.sh+laptop closed by
+  remote host.`; the node's tunnel restarted with the holder alive
+  (`systemctl --user restart tunn.service`, 13:18:57) → all four ended at
+  13:19:01 (≈4 s), rc 255, and the node re-registered and took new
+  connects within ≈3 s. None of this covers an edge that hangs rather than
+  stops, or a network partition.
+- **Data path:** 2 MiB → SHA-256 byte-identical; 12 parallel connects →
+  all rc 0; a PTY allocated (24×80) and 20 000 lines passed intact.
+- **The splice adds no measurable overhead.** 3 MiB took 6–8 s
+  (≈0.4–0.5 MB/s) both spliced (runs 1–4) and on the local fast path (runs
+  5–6), classified from the `splice to`/`splice from` log lines; the times
+  are indistinguishable. The figure is RTT × the nested SSH window — the
+  node was the measuring host, so each byte crossed the Pacific twice — so
+  it is not an edge throughput number (see `docs/BACKLOG.md`).
 
 **Exit:** prod runs two edges; HA in the narrow sense — losing one machine
 loses only the sessions it held. Multi-region and drain remain Phase 4.
