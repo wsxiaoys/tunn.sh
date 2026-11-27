@@ -525,7 +525,7 @@ func TestPairBrowser(t *testing.T) {
 	result := make(chan string, 1)
 	go func() {
 		_, name, err := reg.Claim(context.Background(), m.link.Secret,
-			pair.Claim{Key: devKey, Fingerprint: "SHA256:abc", Label: "chrome-macos"}, nil)
+			pair.Claim{Kind: pair.KindDevice, Key: devKey, Fingerprint: "SHA256:abc", Label: "chrome-macos"}, nil)
 		if err != nil {
 			name = err.Error()
 		}
@@ -580,5 +580,72 @@ func TestPairQRWhole(t *testing.T) {
 	out := send(m, keyPress("2"), keyPress("a"), keyPress("down"), keyPress("enter")).render()
 	if strings.Contains(out, "▀") || !strings.Contains(out, "enlarge the terminal") {
 		t.Fatalf("a short terminal should get the link without a code\n%s", out)
+	}
+}
+
+// i on the nodes tab mints an invite code: the dialog shows the code and the
+// join command, and a machine that joins with it is approved with y and
+// enrolled as a node.
+func TestInviteNode(t *testing.T) {
+	m, ms := newTestModel(t, 100, 40)
+	reg := pair.New()
+	m = m.WithPairing(reg, func(s string) string { return "https://app.example/pair#t=" + s })
+	m = send(m, keyPress("i"))
+	if m.mode != modePair || m.link == nil || m.link.Kind != pair.KindNode {
+		t.Fatalf("i should open the invite dialog: mode=%v link=%+v", m.mode, m.link)
+	}
+	code := m.link.Secret
+	cmd := "ssh tunn.sh connect --code " + pair.GroupCode(code) + " --daemon | sh"
+	if v := plain(m); !strings.Contains(v, "Invite a machine") || !strings.Contains(v, cmd) ||
+		!strings.Contains(v, pair.GroupCode(code)) || !strings.Contains(v, "expires in") {
+		t.Fatalf("invite view:\n%s", v)
+	}
+
+	nodeKey := newKey(t, "")
+	result := make(chan string, 1)
+	go func() {
+		_, name, err := reg.Claim(context.Background(), strings.ToLower(pair.GroupCode(code)),
+			pair.Claim{Kind: pair.KindNode, Key: nodeKey, Fingerprint: "SHA256:node"}, nil)
+		if err != nil {
+			name = err.Error()
+		}
+		result <- name
+	}()
+	for {
+		if _, ok := m.link.Pending(); ok {
+			break
+		}
+		time.Sleep(time.Millisecond)
+	}
+	if v := plain(m); !strings.Contains(v, "SHA256:node") || !strings.Contains(v, "wants to join") {
+		t.Fatalf("claim view:\n%s", v)
+	}
+	m = send(m, keyPress("y"))
+	name := <-result
+	if name == "" || strings.HasPrefix(name, "this ") {
+		t.Fatalf("machine got %q", name)
+	}
+	if mem := member(t, ms, m.roomID, name); !mem.Node || mem.Admin || mem.Device {
+		t.Fatalf("enrolled = %+v", mem)
+	}
+	if m.tab != tabNodes || m.mode != modeNormal {
+		t.Fatalf("after approve: tab=%v mode=%v", m.tab, m.mode)
+	}
+
+	// esc cancels a code; a waiting machine is told.
+	m = send(m, keyPress("i"))
+	l := m.link
+	m = send(m, keyPress("esc"))
+	if !l.Done() || m.mode != modeNormal {
+		t.Fatal("esc should cancel the invite")
+	}
+}
+
+// i without a pairing registry (no web) is a no-op.
+func TestInviteOff(t *testing.T) {
+	m, _ := newTestModel(t, 100, 40)
+	m = send(m, keyPress("i"))
+	if m.mode != modeNormal || m.link != nil {
+		t.Fatalf("i without pairing should do nothing: mode=%v", m.mode)
 	}
 }

@@ -55,7 +55,7 @@ const (
 	modeConfirmRevoke
 	modeConfirmClose
 	modeClosed
-	modePair      // dialog: pair a browser (link, QR, approve)
+	modePair      // dialog: pair a browser or invite a machine (approve)
 	modeAddDevice // dialog: choose ssh key or browser to add
 )
 
@@ -68,7 +68,7 @@ const (
 )
 
 type keyMap struct {
-	Tab, One, Two, Up, Down, Copy, Add, Edit, Revoke, Close, Help, Back, Quit key.Binding
+	Tab, One, Two, Up, Down, Copy, Add, Invite, Edit, Revoke, Close, Help, Back, Quit key.Binding
 }
 
 func defaultKeys() keyMap {
@@ -80,6 +80,7 @@ func defaultKeys() keyMap {
 		Down:   key.NewBinding(key.WithKeys("down", "j"), key.WithHelp("↓/j", "down")),
 		Copy:   key.NewBinding(key.WithKeys("space", " "), key.WithHelp("space", "copy")),
 		Add:    key.NewBinding(key.WithKeys("a", "+"), key.WithHelp("a", "add")),
+		Invite: key.NewBinding(key.WithKeys("i"), key.WithHelp("i", "invite")),
 		Edit:   key.NewBinding(key.WithKeys("e"), key.WithHelp("e", "edit")),
 		Revoke: key.NewBinding(key.WithKeys("d", "delete", "backspace"), key.WithHelp("d", "revoke")),
 		Close:  key.NewBinding(key.WithKeys("x"), key.WithHelp("x", "close room")),
@@ -417,6 +418,10 @@ func (m Model) handleKey(msg tea.KeyPressMsg) (tea.Model, tea.Cmd) {
 			return m.openAddDevice()
 		}
 		return m.openAdd()
+	case key.Matches(msg, k.Invite):
+		if m.tab == tabNodes && m.pairReg != nil {
+			return m.openInvite()
+		}
 	case key.Matches(msg, k.Edit):
 		if mem, ok := m.selected(); ok {
 			return m.openEdit(mem)

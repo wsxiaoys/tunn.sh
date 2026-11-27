@@ -259,6 +259,25 @@ Ask a room admin to authorize it in "` + pub.SSH() + `" ([1] nodes → a):
 
   ` + key + `
 
+Or join with an invite code the admin minted there ([1] nodes → i):
+
+  ` + pub.SSH() + ` connect --code <code> | sh
+
+EOF
+exit 1
+`
+}
+
+// inviteErrorScript tells a machine why its invite did not go through, and
+// how to try again.
+func inviteErrorScript(pub Public, reason string) string {
+	return `#!/bin/sh
+cat >&2 <<'EOF'
+tunn.sh: ` + reason + `
+Ask a room admin to mint an invite code in "` + pub.SSH() + `" ([1] nodes → i), then run:
+
+  ` + pub.SSH() + ` connect --code <code> | sh
+
 EOF
 exit 1
 `

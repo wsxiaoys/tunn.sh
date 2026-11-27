@@ -12,9 +12,11 @@ import (
 	"tunn.sh/internal/pair"
 )
 
-// WithPairing enables browser pairing (PLAN-M4 §4): links come from reg and
-// are formatted by link (the page URL with the secret in its #fragment). It
-// also adds the browser choice to the `a` dialog on the devices tab.
+// WithPairing enables browser pairing (PLAN-M4 §4) and node invites (M7):
+// links come from reg, device links are formatted by link (the page URL with
+// the secret in its #fragment), and the invite dialog formats the join
+// command itself. It also adds the browser choice to the `a` dialog on the
+// devices tab.
 func (m Model) WithPairing(reg *pair.Registry, link func(secret string) string) Model {
 	m.pairReg, m.pairLink = reg, link
 	return m
@@ -60,12 +62,31 @@ func (m Model) openPair() (tea.Model, tea.Cmd) {
 	if m.link != nil {
 		m.link.Cancel()
 	}
-	m.link = m.pairReg.Create(m.roomID)
+	m.link = m.pairReg.Create(m.roomID, pair.KindDevice)
 	m.mode = modePair
 	return m, nil
 }
 
-// closePair cancels the link; a waiting browser is told.
+// openInvite creates a fresh invite code and shows the dialog (i, nodes tab).
+func (m Model) openInvite() (tea.Model, tea.Cmd) {
+	if m.pairReg == nil {
+		m.setFlash("error: invites are off on this server (no --web-addr)")
+		return m, nil
+	}
+	if m.link != nil {
+		m.link.Cancel()
+	}
+	m.link = m.pairReg.Create(m.roomID, pair.KindNode)
+	m.mode = modePair
+	return m, nil
+}
+
+// inviteCmd is the exact command a joining machine runs, with this code.
+func (m Model) inviteCmd() string {
+	return m.sshCmd + " connect --code " + pair.GroupCode(m.link.Secret) + " --daemon | sh"
+}
+
+// closePair cancels the link; a waiting browser or machine is told.
 func (m Model) closePair() Model {
 	if m.link != nil {
 		m.link.Cancel()
@@ -81,16 +102,23 @@ func (m Model) pairKey(msg tea.KeyPressMsg) (tea.Model, tea.Cmd) {
 		m.mode = modeNormal
 		return m, nil
 	}
+	node := l.Kind == pair.KindNode
 	claim, pending := l.Pending()
 	switch msg.String() {
 	case "esc", "q":
 		return m.closePair(), nil
 	case "c":
-		url := m.pairLink(l.Secret)
+		if node {
+			m.setFlash("copied the invite command")
+			return m, tea.SetClipboard(m.inviteCmd())
+		}
 		m.setFlash("copied the pairing link")
-		return m, tea.SetClipboard(url)
+		return m, tea.SetClipboard(m.pairLink(l.Secret))
 	case "r":
 		if l.Done() {
+			if node {
+				return m.openInvite()
+			}
 			return m.openPair()
 		}
 	case "y", "Y":
@@ -99,6 +127,11 @@ func (m Model) pairKey(msg tea.KeyPressMsg) (tea.Model, tea.Cmd) {
 		}
 		var name string
 		err := l.Approve(func(c pair.Claim) (string, error) {
+			if node {
+				mem, err := m.mesh.Enroll(m.roomID, c.Key)
+				name = mem.Name
+				return mem.Name, err
+			}
 			mem, err := m.mesh.AddDevice(m.roomID, c.Key, c.Label)
 			name = mem.Name
 			return mem.Name, err
@@ -109,31 +142,47 @@ func (m Model) pairKey(msg tea.KeyPressMsg) (tea.Model, tea.Cmd) {
 			return m, nil
 		}
 		m.refresh()
-		m.setTab(tabDevices)
+		if node {
+			m.setTab(tabNodes)
+		} else {
+			m.setTab(tabDevices)
+		}
 		for i, r := range m.rows() {
 			if r.Name == name {
 				m.cursor = i
 			}
 		}
-		m.setFlash("paired browser " + name + " (" + claim.Fingerprint + ")")
+		what := "paired browser "
+		if node {
+			what = "authorized node "
+		}
+		m.setFlash(what + name + " (" + claim.Fingerprint + ")")
 	case "n", "N":
 		if pending {
 			l.Deny()
 			m.link, m.mode = nil, modeNormal
-			m.setFlash("denied the browser " + claim.Label)
+			if node {
+				m.setFlash("denied the machine " + claim.Fingerprint)
+			} else {
+				m.setFlash("denied the browser " + claim.Label)
+			}
 		}
 	}
 	return m, nil
 }
 
-// pairView: the link (copy / QR) and, once a browser claims it, its
-// fingerprint and the y/N decision.
+// pairView is the dialog for both kinds: the device view shows the link (copy
+// / QR), the invite view shows the code and the join command. Both show the
+// pending claim's fingerprint and the y/N decision.
 func (m Model) pairView(W int) string {
-	t := m.theme
 	l := m.link
 	if l == nil {
 		return ""
 	}
+	if l.Kind == pair.KindNode {
+		return m.inviteView()
+	}
+	t := m.theme
 	url := m.pairLink(l.Secret)
 	left := time.Until(l.Expires).Round(time.Second)
 	claim, pending := l.Pending()
@@ -184,6 +233,44 @@ func (m Model) pairView(W int) string {
 	side := lipgloss.NewStyle().PaddingLeft(2).Width(max(W-lipgloss.Width(code)-1, 10)).
 		Render(strings.Join(append([]string{title, ""}, status...), "\n"))
 	return link + "\n\n" + lipgloss.JoinHorizontal(lipgloss.Top, code, side)
+}
+
+// inviteView: the code, the exact join command and, once a machine claims it,
+// its key fingerprint and the y/N decision. Closing the dialog cancels the
+// invite.
+func (m Model) inviteView() string {
+	t := m.theme
+	l := m.link
+	left := time.Until(l.Expires).Round(time.Second)
+	claim, pending := l.Pending()
+
+	title := t.Bold.Render("Invite a machine") + t.Muted.Render(" · room "+m.roomID)
+	var status []string
+	switch {
+	case pending:
+		status = []string{
+			t.Accent.Render("A machine wants to join:"),
+			"",
+			t.Muted.Render(padRight("key", 8)) + t.Text.Render(claim.Fingerprint),
+			"",
+			t.Muted.Render("Approve only if you started this join."),
+			t.Key.Render("y") + t.Muted.Render(" approve   ") + t.Key.Render("n") + t.Muted.Render(" deny"),
+		}
+	case l.Done():
+		status = []string{t.Bad.Render("This invite expired."), "", t.Key.Render("r") + t.Muted.Render(" new code   ") + t.Key.Render("esc") + t.Muted.Render(" close")}
+	default:
+		status = []string{
+			t.Muted.Render("On the new machine, run:"),
+			"",
+			t.Accent.UnsetBold().Render(m.inviteCmd()),
+			"",
+			t.Muted.Render("code ") + t.Accent.Render(pair.GroupCode(l.Secret)) +
+				t.Muted.Render(fmt.Sprintf(" · single use · expires in %d:%02d", int(left.Minutes()), int(left.Seconds())%60)),
+			"",
+			t.Muted.Render("Waiting for a machine…"),
+		}
+	}
+	return strings.Join(append([]string{title, ""}, status...), "\n")
 }
 
 // qrBlock renders text as a QR code with half blocks, black on white

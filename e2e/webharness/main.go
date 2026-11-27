@@ -95,7 +95,7 @@ func main() {
 		time.Sleep(50 * time.Millisecond)
 	}
 
-	l := srv.Pair.Create(room.ID)
+	l := srv.Pair.Create(room.ID, pair.KindDevice)
 	go autoApprove(srv, l)
 	b, _ := json.Marshal(map[string]string{"link": srv.PairLink(l.Secret), "relay": relay, "room": room.ID, "node": "devbox"})
 	fmt.Println(string(b))

@@ -8,6 +8,7 @@
 package server
 
 import (
+	"context"
 	"errors"
 	"fmt"
 	"io"
@@ -272,6 +273,7 @@ func (s *Server) writeHelp(w io.Writer) {
 	for _, l := range [][2]string{
 		{c, "admin TUI (creates a room for a new key)"},
 		{c + " connect [--daemon] [--shell '<cmd>'] | sh", "connect this machine as its authorized node"},
+		{c + " connect --code <code> | sh", "join with an invite code an admin minted in the TUI ([1] nodes → i)"},
 		{c + " info", "the nodes you can reach: OS and commands to use"},
 		{"ssh -J " + j + " <name>", "login shell on a node (or its --shell command) (E2EE)"},
 		{"ssh -J " + j + " <name> '<cmd>'", "run a command; scp/sftp/rsync work too"},
@@ -295,6 +297,7 @@ func (s *Server) writeHelp(w io.Writer) {
 type connectOpts struct {
 	daemon bool
 	shell  string
+	code   string // invite code (M7); server-only, never forwarded to the node
 }
 
 // parseConnectArgs parses `connect …` from the raw SSH exec string. ssh
@@ -314,10 +317,11 @@ func parseConnectArgs(raw string) (connectOpts, error) {
 	}
 	isFlag := func(w string) bool {
 		switch w {
-		case "--daemon", "-daemon", "--shell", "-shell":
+		case "--daemon", "-daemon", "--shell", "-shell", "--code", "-code":
 			return true
 		}
-		return strings.HasPrefix(w, "--shell=") || strings.HasPrefix(w, "-shell=")
+		return strings.HasPrefix(w, "--shell=") || strings.HasPrefix(w, "-shell=") ||
+			strings.HasPrefix(w, "--code=") || strings.HasPrefix(w, "-code=")
 	}
 	for i := 1; i < len(words); i++ {
 		w := words[i].s
@@ -340,6 +344,14 @@ func parseConnectArgs(raw string) (connectOpts, error) {
 				o.shell = raw[words[i+1].start:words[j-1].end]
 			}
 			i = j - 1
+		case strings.HasPrefix(w, "--code=") || strings.HasPrefix(w, "-code="):
+			_, o.code, _ = strings.Cut(w, "=")
+		case w == "--code" || w == "-code":
+			if i+1 >= len(words) {
+				return o, errors.New("--code needs an invite code")
+			}
+			o.code = words[i+1].s
+			i++
 		default:
 			return o, fmt.Errorf("unknown connect flag %s", w)
 		}
@@ -348,6 +360,7 @@ func parseConnectArgs(raw string) (connectOpts, error) {
 	if strings.ContainsAny(o.shell, "\x00\n\r") {
 		return o, errors.New("--shell must be a single line")
 	}
+	o.code = pair.NormalizeCode(o.code)
 	return o, nil
 }
 
@@ -359,12 +372,57 @@ func (s *Server) cmdConnect(sess ssh.Session) int {
 	}
 	key := sessionKey(sess)
 	_, mem, ok := s.Mesh.Store.Lookup(key)
-	if !ok || !mem.Node {
-		fmt.Fprint(sess, deniedScript(s.Public, key))
+	switch {
+	case ok && mem.Node:
+		// Already a node: a retried connect prints the bootstrapper and does
+		// not burn the invite code.
+		fmt.Fprint(sess, bootstrapScript(s.Public, s.clients, opts))
+		return 0
+	case !ok && opts.code != "":
+		return s.cmdInvite(sess, key, opts)
+	}
+	// An unknown key without a code, or a key that is not a node (an
+	// admin-only key; devices are refused earlier): the plain denial.
+	fmt.Fprint(sess, deniedScript(s.Public, key))
+	return 0
+}
+
+// cmdInvite waits for an admin to approve an invite code, then prints the
+// bootstrapper. The approving dialog enrolls the key (Mesh.Enroll), exactly
+// as the pairing dialog adds a device; here we only confirm it happened. The
+// wait is tied to the SSH session, so hanging up cancels the join.
+func (s *Server) cmdInvite(sess ssh.Session, key string, opts connectOpts) int {
+	claim := pair.Claim{Kind: pair.KindNode, Key: key, Fingerprint: fingerprint(sess.PublicKey())}
+	_, _, err := s.Pair.Claim(sess.Context(), opts.code, claim, nil)
+	if err == nil {
+		if _, mem, ok := s.Mesh.Store.Lookup(key); !ok || !mem.Node {
+			err = errors.New("the invite did not authorize this key as a node")
+		}
+	}
+	if err != nil {
+		fmt.Fprint(sess, inviteErrorScript(s.Public, inviteReason(err)))
 		return 0
 	}
 	fmt.Fprint(sess, bootstrapScript(s.Public, s.clients, opts))
 	return 0
+}
+
+// inviteReason turns a claim error into the line an invite-error script
+// prints.
+func inviteReason(err error) string {
+	switch {
+	case errors.Is(err, pair.ErrInvalid):
+		return "this invite code is invalid, expired or already used"
+	case errors.Is(err, pair.ErrDenied):
+		return "the admin denied this machine"
+	case errors.Is(err, pair.ErrCanceled):
+		return "the admin closed the invite dialog"
+	case errors.Is(err, store.ErrKeyTaken):
+		return "this machine's key already belongs to another room"
+	case errors.Is(err, context.Canceled):
+		return "the connection ended before the admin decided"
+	}
+	return err.Error()
 }
 
 func (s *Server) cmdDownload(sess ssh.Session, args []string) int {
