@@ -312,10 +312,12 @@ Benefits of this split:
 2. **Presence & byte counters:** *Settled* — presence is edge-local and
    event-driven, byte counters stay local and advisory
    ([`PLAN-M10.md`](PLAN-M10.md) M10-D8).
-3. **Inter-edge auth:** *Answered (2026-11-27)* — Fly 6PN network isolation +
-   a shared cluster bearer secret; edges trust each other, no mTLS. 6PN is
-   org-scoped, so the secret is what keeps sibling apps out; multi-edge is
-   Fly-dependent for now. See [`PLAN-M11.md`](PLAN-M11.md) M11-D1.
+3. **Inter-edge auth:** *Answered (2026-11-27)* — Fly 6PN network isolation
+   alone, **without** a shared secret; edges trust the network, no mTLS. A
+   splice is authorized by the room (`Allowed`, re-checked by the holding
+   edge), not by the hop; 6PN is org-scoped, so any org machine can reach the
+   listener. Multi-edge is Fly-dependent for now. See
+   [`PLAN-M11.md`](PLAN-M11.md) M11-D1/D2.
 4. **Initial region footprint:** Start with 2–3 regions (`nrt` + `iad` + `fra`)
    with 1 machine each, or 2 machines in primary + 1 per secondary region for
    in-region zero-downtime deploys?
