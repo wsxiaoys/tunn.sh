@@ -211,7 +211,7 @@ by the user (2026-11-27).
 | M11-D2 | Settled (follows D1) | **The inter-edge listener has no app-layer authentication, by design.** B's `Allowed` re-check (M11-D9) is the authorization; end-to-end authentication at the node is the rest. No env var, no flag, nothing to rotate. | Accepts, from any org machine: unauthenticated reachability of `:7443`, probing, and DoS. Does not accept serving a caller without a valid grant — no splice opens unless B finds the target held, in the named room, and `Allowed` for the named caller. |
 | M11-D3 | Decided | **No TLS and no app-layer auth on the inter-edge hop.** Plain TCP over 6PN. | Follows from D1/D2: 6PN is WireGuard-encrypted, and the payload is already end-to-end ciphertext. TLS here would only add a certificate story D1 decided against. |
 | M11-D4 | Decided | **yamux**, already in-tree (`Mesh.Serve`, the node client), for the inter-edge session; one pooled session per peer edge. Not HTTP/2. | Same library, same half-close semantics (`Close` = FIN) the relay already relies on, so the splice is two `Relay`-shaped copies. HTTP/2 would add h2c or TLS, a different flow-control/close model, and buys nothing a byte pipe needs. |
-| M11-D5 | Decided | **One setting, this edge's inter-edge address, in exactly one of two forms.** Setting both is refused at startup, the same shape as `--key FILE` vs inline `TUNN_HOST_KEY`. **Derived form (the default for a fleet), `--edge-domain SUFFIX`** (`TUNN_EDGE_DOMAIN` in the image, e.g. `.vm.<app>.internal`): at boot the edge builds `<os.Hostname()><SUFFIX>`, resolves it with the standard resolver (bounded retry, e.g. ~30 s with backoff), binds the listener to the resolved address on port 7443 (a constant), and **advertises the resolved `ip:7443`** as `edge_addr`. The name is a boot-time input, not a wire value. Startup stops if the name does not resolve, resolves to several addresses, or resolves to a loopback, unspecified (`0.0.0.0`, `::`) or non-private address. **Direct form, `--edge-addr HOST:PORT`** (`TUNN_EDGE_ADDR`): used verbatim to bind and to advertise. There is no self-resolution, and **loopback is allowed**. **Neither ⇒ no listener, no advertised address, and a node leased to another edge is `ErrOffline`: today's M10.4 behavior.** It replaces the hostname placeholder in `server.edgeIdentity`. **Requirement for the derived form:** the operator's DNS must resolve each edge's `<hostname><SUFFIX>` to its private address (on Fly, `.internal` does). | **No platform value in code:** the only platform-specific value is the suffix or address, and it lives in operator-local config, as `TUNN_WEB_IP_HEADER = "Fly-Client-IP"` does. Flags with entrypoint envs mirror `--web-ip-header`. Verified on the prod machine (2026-11-27): `hostname` is the machine id; the **bare** hostname resolves only to the container's local network address, so it is useless to peers, while `<hostname>.vm.<app>.internal` resolves to the machine's own 6PN address. Hence the suffix: a per-machine address is only known at runtime and has nowhere static to live. **Advertise the IP, not the name:** the lease is refreshed every ~10 s with the holder's current address, and M11-D7 re-reads the lease and retries once on a failed splice, so an address change heals within one refresh. A name would add a DNS lookup to every splice and buys nothing across a machine replacement, because the new machine has a new hostname. **Why two forms:** the derived name is the convenient default. The direct address is the escape hatch for the one fragile point, resolving your own name at boot (DNS not up yet, a resolver returning loopback, a multi-address name), and it is what the e2e harness uses (M11-D16). Loopback is refused for the derived form because a derived loopback address is a *silent* misconfiguration: peers cannot reach it. A direct address is an explicit operator choice, and a wrong one fails loudly because peers cannot connect. |
+| M11-D5 | Decided (revised 2026-11-27: address-only) | **One setting: this edge's inter-edge address, `--edge-addr HOST:PORT`** (`TUNN_EDGE_ADDR` in the image), used verbatim to bind the listener and to advertise it as `edge_addr`; the port is explicit, not implicit. Loopback is allowed; a wildcard address is refused. **Unset ⇒ no listener, no advertised address, and a node leased to another edge is `ErrOffline`: today's M10.4 behavior.** It replaces the hostname placeholder in `server.edgeIdentity`. One platform-neutral string, set once per machine. | **Why not derive the address from the machine's own name.** Measured on the prod machine (2026-11-27), and it is worse than a missing name: `/etc/resolv.conf` holds only `nameserver fdaa::3` with **no `search` line**, so nothing is ever appended; `nslookup <hostname>` is **NXDOMAIN**, while `getent hosts <hostname>` is answered from `/etc/hosts`, which maps the bare hostname to the **container-local `172.19.5.178`** — private-looking, and unreachable by a peer. A silently wrong address is the failure this decision exists to avoid. `<hostname>.vm.<app>.internal` does resolve to the 6PN address, so a suffix-based derivation works, but it trades the suffix, a bounded retry at boot and a validation matrix (refuse multi-address, loopback, unspecified, public) for one fleet-wide value. M11 has two edges: two explicit values are cheaper than that machinery, so the derived form is deferred to Phase 4 (§7). **Also rejected:** `fly-local-6pn` from `/etc/hosts` (a platform name, and NXDOMAIN in DNS), and auto-selecting the host's ULA address (6PN is `fdaa::/16` ⊂ `fc00::/7`) — zero config, but an address chosen by magic fails silently. **Operational cost, stated once:** the value is per machine, so it is injected per machine and re-applied after a machine *replacement*; a routine deploy updates the machine in place and keeps it (observed v52→v53 on machine `8d3014aee52448`). |
 | M11-D6 | Decided | The caller's edge learns the holder by **reading `tunn:node:<key>` per splice**, pipelined with the grant's revision check (§5.3) — one round trip. No directory cache in v1. | Correct by construction (the lease is the truth), cheap (one `GET` in an already-paid round trip). A lease view maintained from `node.online`/`offline` events (M10-D8's "directory view", which the code does not build yet) is not built in M11 (M11-D19). |
 | M11-D7 | Decided | **Stale lease / failed splice:** B answers `offline` → A re-reads the lease once and retries once if it now names a different edge or a newer epoch; otherwise `ErrOffline`. A lease naming A itself but no local node is `ErrOffline`. Dial or hello failure → `ErrOffline`, logged, peer session backed off. **A never deletes a lease it does not hold.** | Covers the common race (node just moved edges) without a loop; leases heal through the holder's epoch-checked delete or the 30 s TTL. Corrects roadmap §4 step 5. |
 | M11-D8 | Decided | **Confirm before accept.** A opens and gets `ok` from B before accepting the SSH channel or sending the browser `ready`. | Errors keep today's caller-visible codes; a caller never gets an accepted channel that dies a moment later. |
@@ -222,7 +222,7 @@ by the user (2026-11-27).
 | M11-D13 | Decided | **M9.2b lands before the splice** (§6). | The splice's hot path and its far-edge re-check are written against the cached store; the revision is the cache's and the event's shared contract. |
 | M11-D14 | Settled (M10-D5, roadmap §6) | `TUNN_REDIS_URL` unset is unchanged: `local` store, `local` mesh, no cache, no listener. | The single-host default keeps zero external dependencies. |
 | M11-D15 | Decided | **`ssh -J` caller revocation: parity with one edge.** A revoked caller's live `ssh -J` session survives, as it does today. Only target revocation and room close end it, and that is what the M11.4 gate tests. Making the node close inner SSH connections of keys dropped by `setKeys` is a separate node-client item (`BACKLOG.md`). | No regression against today, and it keeps the splice work out of the node protocol. |
-| M11-D16 | Decided | **The two-edge e2e gate extends `e2e/redis_test.go`.** `TestRedisTwoServers` already runs two real `cmd/tunn.sh` binaries against one `miniredis.RunT(t)` through `startServer` (`TUNN_REDIS_URL`, `--addr`, `--key`, `--public`), and checks the `rooms: redis` log line, that the URL is never logged, and a revoke visible on both. The gate adds a distinct `--web-addr` and `--edge-addr 127.0.0.1:<port>` per server, and drives the real OpenSSH client, the real `tunn` node binary and `webclient`. No system Redis or container is needed. The derived `--edge-domain` path (resolve, validate, refuse loopback) has its own unit tests in M11.3. | It continues an existing harness rather than adding one, and real binaries also exercise the flags, the startup guard and process boundaries. **Why `--edge-addr` and not `--edge-domain=.localhost`:** `*.localhost` names resolve to loopback without root (verified on macOS), but the derived form refuses loopback by design (M11-D5), so the harness injects the direct form. Distinct loopback IPs (`127.0.0.2`) do not bind on macOS, so different ports on `127.0.0.1` are the portable choice. `*.localhost` stays the root-free way to exercise any path that genuinely has to resolve a name it was given. **Fidelity ceilings:** (1) same IP, different ports exercises dial, hello, yamux and the splice fully, but not "the peer is on another host"; M11.5 is the first to do that. (2) miniredis is an in-process fake. It covers what M11 needs: `WATCH`/`MULTI`, pub/sub, `EXPIRE` and the lease Lua scripts, already exercised by `internal/mesh/redis_test.go` and `internal/server/redis_test.go`. Neither it nor CI can show how Upstash's proxy behaves on a dropped-but-not-disconnected subscription, which is why grants revalidate (M11-D18). |
+| M11-D16 | Decided | **The two-edge e2e gate extends `e2e/redis_test.go`.** `TestRedisTwoServers` already runs two real `cmd/tunn.sh` binaries against one `miniredis.RunT(t)` through `startServer` (`TUNN_REDIS_URL`, `--addr`, `--key`, `--public`), and checks the `rooms: redis` log line, that the URL is never logged, and a revoke visible on both. The gate adds a distinct `--web-addr` and `--edge-addr 127.0.0.1:<port>` per server, and drives the real OpenSSH client, the real `tunn` node binary and `webclient`. No system Redis or container is needed. | It continues an existing harness rather than adding one, and real binaries also exercise the flags, the startup guard and process boundaries. **Why ports and not addresses:** distinct loopback IPs (`127.0.0.2`) do not bind on macOS, so different ports on `127.0.0.1` are the portable choice. **Fidelity ceilings:** (1) same IP, different ports exercises dial, hello, yamux and the splice fully, but not "the peer is on another host"; M11.5 is the first to do that. (2) miniredis is an in-process fake. It covers what M11 needs: `WATCH`/`MULTI`, pub/sub, `EXPIRE` and the lease Lua scripts, already exercised by `internal/mesh/redis_test.go` and `internal/server/redis_test.go`. Neither it nor CI can show how Upstash's proxy behaves on a dropped-but-not-disconnected subscription, which is why grants revalidate (M11-D18). |
 | M11-D17 | Decided | **The Redis store publishes `room.changed`**, the layering change behind M11-D11. `store.Redis` is constructed with the event channel and its edge id, and it queues the `PUBLISH` in the same `MULTI/EXEC` as the write. `Local` has no publisher, so `local` behavior is untouched. The mesh keeps waking local watchers only. | Once there is a cache, a committed change whose event was lost leaves a **stale cache with no repair**. Resync fires only on (re)subscribe, and a crash between commit and publish does not cause one. Putting the event in the write's transaction makes the two inseparable. |
 | M11-D18 | Decided | **Every grant revalidates the room revision** (§5.3): one `HGET tunn:rooms`, pipelined with the lease read on a splice. | Correctness beats a zero-round-trip local path. Event delivery cannot be verified where it matters: miniredis and CI can test pub/sub, but not how Upstash's proxy behaves on a dropped-but-not-disconnected subscription, where an edge would see no error and receive no events (M11-D16). Access is therefore never gated on an event having arrived. |
 | M11-D19 | Decided | **No lease-view cache in M11**: the lease is read per splice (M11-D6). | It is one `GET` in a round trip already paid for. Revisit in Phase 4 with real measurements. |
@@ -265,34 +265,26 @@ revision and exactly one event.
 passes; with `TUNN_REDIS_URL` unset nothing changes.
 
 ### M11.3 — Inter-edge listener, hello and pooled dialer (inert)
-- [ ] The edge address (M11-D5) in exactly one form: `--edge-domain SUFFIX`
-      (resolve `<hostname><SUFFIX>` at boot with a bounded retry, then bind
-      and advertise the resolved `ip:7443`) or `--edge-addr HOST:PORT` (bind
-      and advertise verbatim). Both set ⇒ startup refused. The entrypoint
-      maps `TUNN_EDGE_DOMAIN` / `TUNN_EDGE_ADDR` to the flags, and neither is
-      required. The startup log names `inter-edge: <name> → <ip:7443>`,
-      `inter-edge: <addr>`, or `off`.
+- [ ] The edge address (M11-D5): `--edge-addr HOST:PORT`, bound and
+      advertised verbatim. The entrypoint maps `TUNN_EDGE_ADDR` to the flag;
+      it is not required. The startup log names `inter-edge: <addr>` or
+      `off`.
 - [ ] Because the listener is unauthenticated by design (M11-D2), it **binds
-      only the private address and never a public one** — no wildcard bind,
-      no entry in the public services.
+      only the address it was given and never a wildcard** — a wildcard bind
+      stops startup, and there is no entry in the public services.
 - [ ] Listener + hello (`version`, `edge`; informational, not
       authentication), yamux server; pooled yamux client per peer with
       keepalive and backoff.
 - [ ] Nothing opens a splice yet: `Resolve` is unchanged.
-- [ ] Unit tests (with a stub resolver):
-  - the derived form **never binds a public or wildcard address** (the
-    tested property): a name that is unresolvable after the retry,
-    multi-address, loopback, unspecified or public stops startup; a name
-    that resolves late within the retry succeeds; the lease carries the
-    resolved `ip:7443`;
-  - the direct form binds and advertises exactly the given address,
-    loopback included;
-  - `--edge-domain` and `--edge-addr` together are refused;
+- [ ] Unit tests:
+  - the listener binds and the lease advertises exactly the given address,
+    loopback included; a wildcard address stops startup;
+  - unset means no listener and no advertised address;
   - an unknown hello version is refused; a dropped peer is redialed.
 - [ ] Operator step (operator-local config, not the repo): set
-      `TUNN_EDGE_DOMAIN` to the app's internal DNS suffix
-      (`.vm.<app>.internal` on Fly, verified to resolve to the 6PN
-      address).
+      `TUNN_EDGE_ADDR` per machine to that machine's private
+      `address:7443`. Re-apply it after a **replacement**; a routine deploy
+      updates the machine in place and keeps the value.
 - [ ] Prod: the one machine listens on 6PN and dials no one.
 
 **Exit:** deployable on one machine with the listener up and unused.
@@ -461,18 +453,19 @@ Two Redis stores (A, B) with caches, on one miniredis, wired to their buses:
 | two edges in one region; lease-TTL tuning | a lease/directory cache (M11-D19) |
 | | closing live `ssh -J` sessions on caller revocation (M11-D15; `BACKLOG.md`) |
 | | an inter-edge transport for networks without private isolation (TLS/auth on the hop) |
+| | a derived single-value edge address (`--edge-domain`), deferred until a fleet makes per-machine config a burden (M11-D5) |
 
 **Consequence of M11-D1: multi-edge depends on a private network for now
 (Fly 6PN in the hosted deployment).** This is a **deployment** dependency, not
 a code one. The trust model is the private network alone, with `Allowed`
 re-checked by the holding edge as the authorization. The **code stays
-platform-neutral**: the address is `--edge-domain` or `--edge-addr`
-(M11-D5), and no platform variable is read. Another provider whose private DNS
-resolves machine names needs configuration only, not a fork. This does not
+platform-neutral**: the address is `--edge-addr` (M11-D5), and no platform
+variable is read. Another provider needs that machine's private address and
+nothing else — configuration, not a fork. This does not
 touch the
 single-host story in roadmap §6: with `TUNN_REDIS_URL` unset the relay is the
 `local` store and mesh exactly as today — no listener, no cache —
-and a single machine on Redis without either edge-address form behaves as M10.4.
+and a single machine on Redis without `--edge-addr` behaves as M10.4.
 
 ---
 
