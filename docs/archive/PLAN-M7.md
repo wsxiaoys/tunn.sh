@@ -1,6 +1,10 @@
-# PLAN — tunn.sh (M7)
+# PLAN — tunn.sh (M7, archived)
 
-Status: **M7.1–M7.4 implemented** (PR pending) · Last updated: 2026-11-27
+> **Archived.** M7 shipped: a machine joins a room as a node with a short
+> `connect --code` invite — the browser pairing flow, extended to nodes. Kept
+> for history. There is no active milestone plan right now;
+> [`../M-edge-network.md`](../M-edge-network.md) is a draft, unscheduled
+> roadmap.
 
 No backward compatibility (as in M2–M6): the ssh surface is a developing
 interface. M7 adds no persisted format — invites are runtime state, like
@@ -47,7 +51,7 @@ fine at a desk and wrong everywhere else:
 
 An **invite code** is the missing authorization, carried admin → machine
 instead of key → admin. It is the "enrollment token" already named in
-[`BACKLOG.md`](BACKLOG.md#spawn-a-node-into-a-room), pulled forward as a
+[`BACKLOG.md`](../BACKLOG.md#spawn-a-node-into-a-room), pulled forward as a
 milestone of its own because it is useful without spawning and spawning needs
 it.
 

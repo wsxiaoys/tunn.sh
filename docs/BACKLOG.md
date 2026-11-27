@@ -5,8 +5,7 @@ Last updated: 2026-11-27
 
 This is a scratchpad for directions worth exploring. Nothing here is a
 milestone; when an idea becomes work it moves to a `PLAN-M*.md` with a real
-scope and phases. Shipped plans are in [`archive/`](archive/);
-[`PLAN-M7.md`](PLAN-M7.md) is the active one.
+scope and phases. Shipped plans are in [`archive/`](archive/); there is no active milestone.
 [`M-edge-network.md`](M-edge-network.md) is a draft, unscheduled roadmap.
 
 ---
@@ -194,13 +193,13 @@ member *before* they connect; there is no self-service join. Two shapes:
    adds its public key as a node member via the existing store API, injects
    the private key with cloud-init, and the box runs the normal bootstrapper.
    No new server primitive.
-2. **Enrollment token (→ [`PLAN-M7.md`](PLAN-M7.md), now the active
-   milestone).** This is the browser *pairing* flow, for a node: an admin
-   mints a room-scoped, single-use, short-TTL code; the box runs
-   `connect --code …`, files a pending join and waits; the admin approves
-   the key in the TUI. Node-only, so a leaked code can't take over a room.
-   M7 pulls this forward as a standalone milestone (useful without spawning);
-   this section keeps only the spawn-specific parts.
+2. **Enrollment token (→ [`archive/PLAN-M7.md`](archive/PLAN-M7.md), shipped).**
+   This is the browser *pairing* flow, for a node: an admin mints a
+   room-scoped, single-use, short-TTL code; the box runs `connect --code …`,
+   files a pending join and waits; the admin approves the key in the TUI.
+   Node-only, so a leaked code can't take over a room. M7 shipped this as a
+   standalone milestone (useful without spawning); this section keeps only the
+   spawn-specific parts.
 
 **Where the control lives.** Start client-side: the operator's TUI/web calls
 the provider API with their own credentials (the server holds no cloud
