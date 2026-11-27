@@ -10,6 +10,10 @@ import (
 	"tunn.sh/internal/store"
 )
 
+// callerSweepInterval is the edges' sweep of live caller sessions
+// (internal/server callerSweepInterval).
+const callerSweepInterval = 5 * time.Second
+
 // echoes types a fresh marker line into the live session and waits up to d
 // for it to come back: output still flows.
 func (l *liveSSH) echoes(t *testing.T, what string, d time.Duration) {
@@ -126,8 +130,9 @@ func TestSpliceCallerRevocation(t *testing.T) {
 
 // Redis stopped mid-session must not close a live caller session: the edge
 // cannot read the room, which is no answer about the caller (M11-D29).
-// Callers on both edges keep echoing through the outage and after Redis
-// returns.
+// Callers on both edges keep echoing through an outage longer than two
+// sweep intervals (M11-D30) — each edge logs that a re-check could not read
+// the store and kept its sessions — and after Redis returns.
 func TestSpliceCallerOutageKeepsSessions(t *testing.T) {
 	h := newCallerHarness(t)
 	h.seedPeer()
@@ -139,10 +144,17 @@ func TestSpliceCallerOutageKeepsSessions(t *testing.T) {
 
 	h.mr.Close()
 	down := time.Now()
-	for time.Since(down) < 5*time.Second {
+	for time.Since(down) < 2*callerSweepInterval+time.Second {
 		for what, s := range sessions {
 			s.echoes(t, what+" with Redis down", 5*time.Second)
 		}
+	}
+	for i, l := range h.logs {
+		if !strings.Contains(l.String(), "ssh -J: re-check: ") || !strings.Contains(l.String(), "keeping ") {
+			t.Fatalf("edge %d logged no sweep that kept its sessions over the outage:\n%s", i, l)
+		}
+		t.Logf("edge %d: %d re-check(s) could not read the store and kept the sessions over %v of outage",
+			i, strings.Count(l.String(), "ssh -J: re-check: "), time.Since(down).Round(time.Millisecond))
 	}
 
 	if err := h.mr.Restart(); err != nil {

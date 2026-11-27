@@ -3,10 +3,21 @@ package server
 import (
 	"log"
 	"sync"
+	"sync/atomic"
+	"time"
 
 	"tunn.sh/internal/mesh"
 	"tunn.sh/internal/store"
 )
+
+// callerSweepInterval paces the periodic re-check of every live caller
+// session, the bound behind the immediate event path (M11-D30): a session
+// granted concurrently with a revocation can miss that revocation's
+// notification, and then it is closed by the next sweep. So no session
+// outlives its revocation by more than this. It equals the 5 s revocation
+// bound the e2e gate holds the event path to; its cost is one revision read
+// per distinct live caller per interval, noise next to the grants' own reads.
+const callerSweepInterval = 5 * time.Second
 
 // callerSession is one live `ssh -J` (or -L) channel this edge granted: the
 // caller's member key, the node it reaches, and how to end it.
@@ -14,6 +25,18 @@ type callerSession struct {
 	caller, node string // member keys
 	fingerprint  string // the caller's, for the log
 	close        func() // closes the caller's channel and the node stream
+
+	ended atomic.Bool // set by the first end; the event path and the sweep may both reach it
+}
+
+// end closes the session granted in room, once: a second end (the event path
+// and the sweep racing) neither closes nor logs again.
+func (s *callerSession) end(room string) {
+	if !s.ended.CompareAndSwap(false, true) {
+		return
+	}
+	log.Printf("ssh -J: revoked caller %s in room %s: closing session", s.fingerprint, room)
+	s.close()
 }
 
 // callerSessions is the registry of the live caller sessions this edge
@@ -23,6 +46,12 @@ type callerSession struct {
 // answer changed. The relayed bytes are the end-to-end encrypted inner
 // session, so closing the channel is all it can do: the caller sees its
 // connection closed by the remote host.
+//
+// The re-check runs on every room change this edge learns of, which is
+// immediate, and on a sweep every callerSweepInterval, which is the bound:
+// a session registered just after a revocation's notification took its
+// snapshot, but granted on a read from before that revocation, is closed by
+// the next sweep.
 type callerSessions struct {
 	st store.Store
 
@@ -58,11 +87,29 @@ func (c *callerSessions) add(room string, s *callerSession) (remove func()) {
 	}
 }
 
+// sweep re-checks every session every interval until stop is called.
+func (c *callerSessions) sweep(interval time.Duration) (stop func()) {
+	t := time.NewTicker(interval)
+	done := make(chan struct{})
+	go func() {
+		for {
+			select {
+			case <-done:
+				return
+			case <-t.C:
+				c.recheck("")
+			}
+		}
+	}()
+	var once sync.Once
+	return func() { once.Do(func() { t.Stop(); close(done) }) }
+}
+
 // recheck re-runs the admitting predicate for every session granted in
 // roomID ("" = every room) and closes those it no longer admits: the caller
 // revoked, downgraded or moved, the node revoked or no longer reachable to
 // it, or the room closed. A store it cannot read closes nothing: an outage
-// is no answer about the caller (M11-D29).
+// is no answer about the caller (M11-D29); it is logged once per re-check.
 func (c *callerSessions) recheck(roomID string) {
 	c.mu.Lock()
 	byCaller := map[string][]*callerSession{}
@@ -79,18 +126,23 @@ func (c *callerSessions) recheck(roomID string) {
 		}
 	}
 	c.mu.Unlock()
+	var unread error
+	kept := 0
 	for caller, sessions := range byCaller {
 		r, mem, ok, err := c.st.Lookup(caller)
 		if err != nil {
-			log.Printf("ssh -J: re-check caller %s: %v: keeping its sessions", sessions[0].fingerprint, err)
+			unread = err
+			kept += len(sessions)
 			continue
 		}
 		for _, s := range sessions {
 			if !admits(r, mem, ok, rooms[s], s.node) {
-				log.Printf("ssh -J: revoked caller %s in room %s: closing session", s.fingerprint, rooms[s])
-				s.close()
+				s.end(rooms[s])
 			}
 		}
+	}
+	if unread != nil {
+		log.Printf("ssh -J: re-check: %v: keeping %d session(s)", unread, kept)
 	}
 }
 

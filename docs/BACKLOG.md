@@ -265,8 +265,9 @@ edge that granted the session keeps it in a registry (room → caller key →
 session) and, on every change to the room it learns of — its own, another
 edge's `room.changed`, or a resync — re-runs the predicate that admitted it
 (`Lookup(caller)` in the same room, `Allowed(caller, target)`) and closes the
-channel when the answer changed. A store read that fails closes nothing
-(M11-D29). No node change, no new inter-edge protocol. The browser terminal
+channel when the answer changed. A sweep re-runs the same check every 5 s, so
+a session granted concurrently with a revocation is closed within one
+interval. A store read that fails closes nothing (M11-D29). No node change, no new inter-edge protocol. The browser terminal
 already ended on device revocation (`kickDevice` / `kickRevokedDevices`,
 `e2e` `TestSpliceRevocation`). Tests: `e2e` `TestSpliceCallerRevocation`,
 `TestSpliceCallerOutageKeepsSessions`, `internal/server`
