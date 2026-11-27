@@ -443,6 +443,27 @@ nodes are local).
   node was the measuring host, so each byte crossed the Pacific twice — so
   it is not an edge throughput number (see `docs/BACKLOG.md`).
 
+**M11-D30 verified by hand** (prod, 2026-11-27, v64, same two machines).
+Method, reusable: authorize a temporary caller key as an ssh device from
+the admin TUI, open a live `ssh -J` session with it to a node, then revoke
+the key in the TUI — the revoke is also the cleanup, so no member is left
+behind.
+
+- **The live session ended 0.189 s after the key press.** The granting
+  edge (`8d3014aee52448`) logged `ssh -J: revoked caller … closing
+  session` **exactly once**.
+- **A new connect with the revoked key was refused**
+  (`administratively prohibited`).
+- **An unrelated live session kept running** across the revocation.
+- **The room's member list afterwards equals the list before it.**
+- **Scope: the local-grant path, in the deployed build.** The session was
+  granted locally on that edge (no splice line in the logs). Not verified
+  in prod: the three placements, including the cross-edge cases, are
+  covered by e2e only (`TestSpliceCallerRevocation`); the 5 s sweep bound
+  only by the unit test, as the event path cannot be suppressed in prod;
+  and "a store outage closes nothing" only by
+  `TestSpliceCallerOutageKeepsSessions`, as prod Redis was never stopped.
+
 **Exit:** prod runs two edges; HA in the narrow sense — losing one machine
 loses only the sessions it held. Multi-region and drain remain Phase 4.
 
