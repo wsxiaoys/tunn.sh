@@ -40,14 +40,18 @@ func newRedisFleet(t *testing.T) *redisFleet {
 }
 
 // edge starts an edge called id on the fleet's Redis and waits until it is
-// subscribed to tunn:events.
+// subscribed to tunn:events and has handled the subscription: its bus wakes
+// local watchers once on every (re)subscribe, after Redis already counts the
+// subscriber, so a test reading Generation must not start before that.
 func (f *redisFleet) edge(t *testing.T, id string) *Mesh {
 	t.Helper()
 	c := redis.NewClient(&redis.Options{Addr: f.mr.Addr()})
 	t.Cleanup(func() { c.Close() })
 	m := NewRedis(t.Context(), store.NewRedis(c, id), c, id, id+".internal:7443")
 	f.edges++
-	waitFor(t, "subscribed", func() bool { return f.mr.PubSubNumSub(redisEvents)[redisEvents] == f.edges })
+	waitFor(t, "subscribed", func() bool {
+		return f.mr.PubSubNumSub(redisEvents)[redisEvents] == f.edges && m.Generation() > 0
+	})
 	return m
 }
 
