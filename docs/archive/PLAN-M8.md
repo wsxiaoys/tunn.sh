@@ -1,7 +1,12 @@
-# PLAN — tunn.sh (M8)
+# PLAN — tunn.sh (M8, archived)
 
-Status: **implemented** · in review
-Last updated: 2026-11-27
+> **Archived.** M8 shipped: the canonical way to address a node is
+> **`ssh tunn.sh+<node>`**, a single stock-ssh target backed by the managed ssh
+> config block — installed by `connect` on a node or `ssh tunn.sh ssh-config |
+> sh` on any other machine. Kept for history. There is no active milestone
+> plan right now; [`../M-wireguard.md`](../M-wireguard.md) and
+> [`../M-edge-network.md`](../M-edge-network.md) are draft, unscheduled
+> roadmaps.
 
 No backward compatibility (as in M2–M7): the ssh surface is a developing
 interface. M8 adds no persisted format — the ssh config block already exists
