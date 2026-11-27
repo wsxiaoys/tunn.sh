@@ -26,7 +26,7 @@ func main() {
 	var (
 		addr    = flag.String("addr", ":2222", "TCP address to listen on")
 		rooms   = flag.String("rooms", "", "directory of room-<id>.json files (required)")
-		hostKey = flag.String("key", "", "SSH host private key file (required; generated if absent)")
+		key     = flag.String("key", "", "SSH host private key file (required unless TUNN_HOST_KEY is set; generated if absent)")
 		client  = flag.String("client", defaultClient(), "the `tunn` client binary handed to nodes by `connect`")
 		clients = flag.String("clients", "", "directory of tunn client binaries named tunn-<os>-<arch> (overrides --client)")
 		public  = flag.String("public", "", `how clients reach this server: "tunn.sh" or "host:port" (default: 127.0.0.1:<addr port>)`)
@@ -38,7 +38,7 @@ func main() {
 		webIP      = flag.String("web-ip-header", "", `trusted proxy header with the client IP, e.g. "Fly-Client-IP"`)
 	)
 	flag.Usage = func() {
-		fmt.Fprintln(os.Stderr, "usage: tunn.sh --rooms DIR --key FILE [--addr :2222] [--public HOST[:PORT]] [--client PATH] [--clients DIR] [--web-addr :8080 …]")
+		fmt.Fprintln(os.Stderr, "usage: tunn.sh --rooms DIR (--key FILE | TUNN_HOST_KEY) [--addr :2222] [--public HOST[:PORT]] [--client PATH] [--clients DIR] [--web-addr :8080 …]")
 		fmt.Fprintln(os.Stderr)
 		flag.VisitAll(func(f *flag.Flag) {
 			name, usage := flag.UnquoteUsage(f)
@@ -51,9 +51,20 @@ func main() {
 	}
 	flag.Parse()
 
-	if *rooms == "" || *hostKey == "" {
-		fmt.Fprintln(os.Stderr, "tunn.sh: --rooms and --key are required, e.g.")
+	// The host key is either a file on disk (--key, generated on first run) or
+	// inline text (TUNN_HOST_KEY), so instances can boot with the same identity
+	// and no local volume. Exactly one source, never both.
+	hostKeyPEM := os.Getenv("TUNN_HOST_KEY")
+	if *rooms == "" || (*key == "" && hostKeyPEM == "") {
+		fmt.Fprintln(os.Stderr, "tunn.sh: --rooms and a host key are required: --key FILE, or TUNN_HOST_KEY inline, e.g.")
 		fmt.Fprintln(os.Stderr, "  tunn.sh --rooms /var/lib/tunn.sh/rooms --key /etc/tunn.sh/host_ed25519")
+		fmt.Fprintln(os.Stderr, "  TUNN_HOST_KEY=\"$(cat host_ed25519)\" tunn.sh --rooms /var/lib/tunn.sh/rooms")
+		fmt.Fprintln(os.Stderr)
+		flag.Usage()
+		os.Exit(2)
+	}
+	if *key != "" && hostKeyPEM != "" {
+		fmt.Fprintln(os.Stderr, "tunn.sh: --key and TUNN_HOST_KEY are both set; use one")
 		fmt.Fprintln(os.Stderr)
 		flag.Usage()
 		os.Exit(2)
@@ -66,7 +77,12 @@ func main() {
 		}
 		*public = net.JoinHostPort("127.0.0.1", port)
 	}
-	for _, d := range []string{*rooms, filepath.Dir(*hostKey)} {
+	// filepath.Dir("") is ".", so only make room for a key file we will write.
+	dirs := []string{*rooms}
+	if *key != "" {
+		dirs = append(dirs, filepath.Dir(*key))
+	}
+	for _, d := range dirs {
 		if err := os.MkdirAll(d, 0o700); err != nil {
 			log.Fatalf("mkdir: %v", err)
 		}
@@ -74,7 +90,8 @@ func main() {
 
 	srv, err := server.New(server.Config{
 		Addr:        *addr,
-		HostKeyPath: *hostKey,
+		HostKeyPath: *key,
+		HostKeyPEM:  []byte(hostKeyPEM),
 		RoomsDir:    *rooms,
 		ClientPath:  *client,
 		ClientsDir:  *clients,
@@ -91,11 +108,16 @@ func main() {
 	for _, w := range srv.Mesh.Store.Warnings {
 		log.Printf("warning: %s", w)
 	}
+	// Never log the key itself when it came in inline.
+	hostKeyDesc := *key
+	if hostKeyDesc == "" {
+		hostKeyDesc = "inline (TUNN_HOST_KEY)"
+	}
 	log.Printf("tunn.sh listening on %s (public %s)", *addr, *public)
 	if *clients != "" {
-		log.Printf("  rooms: %s   key: %s   clients: %s", *rooms, *hostKey, *clients)
+		log.Printf("  rooms: %s   key: %s   clients: %s", *rooms, hostKeyDesc, *clients)
 	} else {
-		log.Printf("  rooms: %s   key: %s   client: %s", *rooms, *hostKey, *client)
+		log.Printf("  rooms: %s   key: %s   client: %s", *rooms, hostKeyDesc, *client)
 	}
 	log.Printf("  admin: %s", srv.Public.SSH())
 	if srv.Web != nil {

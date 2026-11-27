@@ -39,6 +39,7 @@ import (
 type Config struct {
 	Addr        string // listen address
 	HostKeyPath string // generated on first run if absent
+	HostKeyPEM  []byte // inline private key; alternative to HostKeyPath
 	RoomsDir    string // room-<id>.json files ("" = in memory)
 	ClientPath  string // single `tunn` client binary (server OS/arch)
 	ClientsDir  string // directory of tunn-<os>-<arch> binaries (overrides ClientPath)
@@ -153,7 +154,15 @@ func New(cfg Config) (*Server, error) {
 		wish.WithMiddleware(func(ssh.Handler) ssh.Handler { return s.handleSession }),
 		wish.WithSubsystem(proto.Subsystem, s.handleNode),
 	}
-	if cfg.HostKeyPath != "" {
+	// One host key source: an inline key lets instances boot with the same
+	// identity and no file on disk. Two sources are ambiguous, not a
+	// precedence rule.
+	switch {
+	case len(cfg.HostKeyPEM) > 0 && cfg.HostKeyPath != "":
+		return nil, errors.New("config: HostKeyPath and HostKeyPEM are both set; use one")
+	case len(cfg.HostKeyPEM) > 0:
+		opts = append(opts, wish.WithHostKeyPEM(cfg.HostKeyPEM))
+	case cfg.HostKeyPath != "":
 		opts = append(opts, wish.WithHostKeyPath(cfg.HostKeyPath))
 	}
 	srv, err := wish.NewServer(opts...)
