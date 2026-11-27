@@ -176,8 +176,11 @@ func (m *Mesh) Generation() uint64 { return m.events.generation() }
 // state, then wait on it: no change is missed.
 func (m *Mesh) Watch() <-chan struct{} { return m.events.watch() }
 
-// bump records a membership or presence change and wakes watchers.
+// bump records a presence change and wakes watchers.
 func (m *Mesh) bump() { m.events.publish() }
+
+// changed records a change to roomID in the store and wakes watchers.
+func (m *Mesh) changed(roomID string) { m.events.roomChanged(roomID) }
 
 // AttachDevice registers an open relay socket of a device key; closeFn is
 // called when the device is revoked. Call the returned func when the socket
@@ -262,7 +265,7 @@ func (m *Mesh) Serve(conn io.ReadWriteCloser, key string) error {
 			mem = renamed
 			if changed {
 				room, _ = m.Store.Room(room.ID)
-				m.bump()
+				m.changed(room.ID)
 			}
 		}
 	}
@@ -475,7 +478,7 @@ func (m *Mesh) AddMember(roomID, key, name string, a store.Access) (store.Member
 		return mem, err
 	}
 	m.syncKeys(roomID)
-	m.bump()
+	m.changed(roomID)
 	return mem, nil
 }
 
@@ -494,7 +497,7 @@ func (m *Mesh) UpdateMember(roomID, name, newName string, a store.Access) (store
 		m.kickDevice(mem.Key)
 	}
 	m.syncKeys(roomID)
-	m.bump()
+	m.changed(roomID)
 	return mem, nil
 }
 
@@ -506,7 +509,7 @@ func (m *Mesh) AddDevice(roomID, key, label string) (store.Member, error) {
 		return mem, err
 	}
 	m.syncKeys(roomID)
-	m.bump()
+	m.changed(roomID)
 	return mem, nil
 }
 
@@ -539,7 +542,7 @@ func (m *Mesh) SetNote(roomID, name, note string) (store.Member, error) {
 	if err != nil {
 		return mem, err
 	}
-	m.bump()
+	m.changed(roomID)
 	return mem, nil
 }
 
@@ -570,7 +573,7 @@ func (m *Mesh) RemoveMember(roomID, name string) error {
 	}
 	m.kickDevice(mem.Key)
 	m.syncKeys(roomID)
-	m.bump()
+	m.changed(roomID)
 	return nil
 }
 
@@ -586,7 +589,7 @@ func (m *Mesh) CloseRoom(roomID string) error {
 	for _, n := range m.nodes.inRoom(roomID) {
 		n.kick(ErrRoomClosed.Error())
 	}
-	m.bump()
+	m.changed(roomID)
 	return nil
 }
 

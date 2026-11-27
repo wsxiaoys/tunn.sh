@@ -1,0 +1,306 @@
+package mesh
+
+import (
+	"encoding/json"
+	"testing"
+	"time"
+
+	"github.com/alicebob/miniredis/v2"
+	"github.com/redis/go-redis/v9"
+
+	"tunn.sh/internal/proto"
+	"tunn.sh/internal/store"
+)
+
+// redisFleet is several edges sharing one Redis: one store (M9's redis
+// store) and one live mesh (the redis directory and bus).
+type redisFleet struct {
+	mr    *miniredis.Miniredis
+	st    store.Store
+	edges int
+	room  string
+	admin string
+}
+
+func newRedisFleet(t *testing.T) *redisFleet {
+	t.Helper()
+	mr := miniredis.RunT(t)
+	st, err := store.OpenRedis("redis://" + mr.Addr())
+	if err != nil {
+		t.Fatal(err)
+	}
+	f := &redisFleet{mr: mr, st: st, admin: newKey(t)}
+	r, err := st.CreateRoom(f.admin)
+	if err != nil {
+		t.Fatal(err)
+	}
+	f.room = r.ID
+	return f
+}
+
+// edge starts an edge called id on the fleet's Redis and waits until it is
+// subscribed to tunn:events.
+func (f *redisFleet) edge(t *testing.T, id string) *Mesh {
+	t.Helper()
+	c := redis.NewClient(&redis.Options{Addr: f.mr.Addr()})
+	t.Cleanup(func() { c.Close() })
+	m := newRedisMesh(t.Context(), f.st, c, id, id+".internal:7443")
+	f.edges++
+	waitFor(t, "subscribed", func() bool { return f.mr.PubSubNumSub(redisEvents)[redisEvents] == f.edges })
+	return m
+}
+
+func waitFor(t *testing.T, what string, cond func() bool) {
+	t.Helper()
+	deadline := time.Now().Add(2 * time.Second)
+	for !cond() {
+		if time.Now().After(deadline) {
+			t.Fatalf("timed out waiting for %s", what)
+		}
+		time.Sleep(5 * time.Millisecond)
+	}
+}
+
+// connectLeased connects a node to edge m and waits until its lease names m.
+func connectLeased(t *testing.T, m *Mesh, key string) *fakeNode {
+	t.Helper()
+	n := connectNode(t, m, key)
+	edgeID := m.nodes.(*redisDirectory).edgeID
+	waitFor(t, "lease registered", func() bool { l, ok := leaseOf(t, m, key); return ok && l.EdgeID == edgeID })
+	return n
+}
+
+func leaseOf(t *testing.T, m *Mesh, key string) (nodeLease, bool) {
+	t.Helper()
+	l, ok, err := m.nodes.(*redisDirectory).lease(key)
+	if err != nil {
+		t.Fatal(err)
+	}
+	return l, ok
+}
+
+// recvKick waits for the error message a kicked node receives.
+func recvKick(t *testing.T, n *fakeNode) string {
+	t.Helper()
+	got := make(chan proto.Msg, 1)
+	go func() {
+		for {
+			msg, err := n.ctrl.Recv()
+			if err != nil {
+				close(got)
+				return
+			}
+			if msg.Type == proto.TypeError {
+				got <- msg
+				return
+			}
+		}
+	}()
+	select {
+	case msg, ok := <-got:
+		if !ok {
+			t.Fatal("tunnel closed without a kick")
+		}
+		return msg.Error
+	case <-time.After(2 * time.Second):
+		t.Fatal("node was not kicked")
+	}
+	return ""
+}
+
+// A node registered on edge A resolves in B's directory to A, with a lease
+// and A's node set and address under the §2.1 keys; it is still offline on B
+// (no splicing), and a clean disconnect deletes the lease at once.
+func TestRedisDirectoryResolvesHoldingEdge(t *testing.T) {
+	f := newRedisFleet(t)
+	a, b := f.edge(t, "a"), f.edge(t, "b")
+	key := newKey(t)
+	if _, err := a.AddMember(f.room, key, "gpu", store.Access{Node: true}); err != nil {
+		t.Fatal(err)
+	}
+	n := connectLeased(t, a, key)
+
+	l, ok := leaseOf(t, b, key)
+	if !ok || l.EdgeID != "a" || l.EdgeAddr != "a.internal:7443" || l.Epoch == "" ||
+		!sameKeys(l.Kinds, proto.StreamSSH, proto.StreamWeb) {
+		t.Fatalf("lease seen from b = %+v, %v", l, ok)
+	}
+	if ttl := f.mr.TTL(redisNodeKey(key)); ttl != leaseTTL {
+		t.Fatalf("lease ttl = %v, want %v", ttl, leaseTTL)
+	}
+	if ok, _ := f.mr.SIsMember(redisEdgeNodesKey("a"), key); !ok {
+		t.Fatal("node missing from a's node set")
+	}
+	if addr, _ := f.mr.Get(redisEdgeKey("a")); addr != "a.internal:7443" {
+		t.Fatalf("a's address = %q", addr)
+	}
+	if _, err := b.Resolve(f.admin, "tunn.sh+gpu"); err == nil {
+		t.Fatal("b resolved a node held by a")
+	}
+	if _, err := a.Resolve(f.admin, "tunn.sh+gpu"); err != nil {
+		t.Fatalf("a resolves its own node: %v", err)
+	}
+
+	n.sess.Close()
+	waitFor(t, "lease deleted", func() bool { _, ok := leaseOf(t, b, key); return !ok })
+	if ok, _ := f.mr.SIsMember(redisEdgeNodesKey("a"), key); ok {
+		t.Fatal("node still in a's node set after disconnect")
+	}
+}
+
+// A lease an edge stops refreshing (a crash) expires after its TTL, and the
+// refresh renews every lease an edge holds.
+func TestRedisLeaseRefreshAndExpiry(t *testing.T) {
+	f := newRedisFleet(t)
+	a := f.edge(t, "a")
+	key := newKey(t)
+	if _, err := a.AddMember(f.room, key, "gpu", store.Access{Node: true}); err != nil {
+		t.Fatal(err)
+	}
+	connectLeased(t, a, key)
+	f.mr.FastForward(leaseTTL - time.Second)
+	a.nodes.(*redisDirectory).refresh()
+	if ttl := f.mr.TTL(redisNodeKey(key)); ttl != leaseTTL {
+		t.Fatalf("lease ttl after refresh = %v, want %v", ttl, leaseTTL)
+	}
+	if ttl := f.mr.TTL(redisEdgeNodesKey("a")); ttl != leaseTTL {
+		t.Fatalf("node set ttl after refresh = %v, want %v", ttl, leaseTTL)
+	}
+	f.mr.FastForward(leaseTTL + time.Second)
+	if f.mr.Exists(redisNodeKey(key)) || f.mr.Exists(redisEdgeNodesKey("a")) || f.mr.Exists(redisEdgeKey("a")) {
+		t.Fatal("leases outlived their TTL")
+	}
+}
+
+// A revoke on edge A reaches edge B: B drops the revoked node's tunnel,
+// pushes the new caller keys to its other nodes, and wakes its watchers.
+func TestRedisRoomChangedReachesPeerEdge(t *testing.T) {
+	f := newRedisFleet(t)
+	a, b := f.edge(t, "a"), f.edge(t, "b")
+	mac, gpu := newKey(t), newKey(t)
+	if _, err := a.AddMember(f.room, mac, "mac", store.Access{Node: true}); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := a.AddMember(f.room, gpu, "gpu", store.Access{Node: true, Reachable: true}); err != nil {
+		t.Fatal(err)
+	}
+	macNode, gpuNode := connectLeased(t, b, mac), connectLeased(t, b, gpu)
+	if !sameKeys(gpuNode.w.AuthorizedKeys, f.admin, mac) {
+		t.Fatalf("gpu welcome keys = %v", gpuNode.w.AuthorizedKeys)
+	}
+
+	watch := b.Watch()
+	if err := a.RemoveMember(f.room, "mac"); err != nil {
+		t.Fatal(err)
+	}
+	if got := recvKick(t, macNode); got != ErrMemberRevoke.Error() {
+		t.Fatalf("mac kicked with %q", got)
+	}
+	// Earlier room changes may still push the old set first.
+	timeout := time.AfterFunc(2*time.Second, func() { gpuNode.sess.Close() })
+	defer timeout.Stop()
+	for {
+		msg, err := gpuNode.ctrl.Recv()
+		if err != nil || msg.Type != proto.TypeKeys {
+			t.Fatalf("gpu keys push = %+v, %v", msg, err)
+		}
+		if sameKeys(msg.AuthorizedKeys, f.admin) {
+			break
+		}
+	}
+	select {
+	case <-watch:
+	case <-time.After(2 * time.Second):
+		t.Fatal("b's watchers were not woken")
+	}
+}
+
+// An edge ignores its own messages: a room change on A advances A's
+// generation once, not again when it comes back over tunn:events.
+func TestRedisBusIgnoresOwnEvents(t *testing.T) {
+	f := newRedisFleet(t)
+	a, b := f.edge(t, "a"), f.edge(t, "b")
+	gen := a.Generation()
+	if _, err := a.AddMember(f.room, newKey(t), "gpu", store.Access{Node: true}); err != nil {
+		t.Fatal(err)
+	}
+	// b's change is published after a's, so a handles it after its own echo.
+	if _, err := b.SetNote(f.room, "gpu", "hi"); err != nil {
+		t.Fatal(err)
+	}
+	waitFor(t, "b's change on a", func() bool { return a.Generation() >= gen+2 })
+	time.Sleep(20 * time.Millisecond)
+	if got := a.Generation(); got != gen+2 {
+		t.Fatalf("a's generation advanced %d times, want 2 (own change + b's)", got-gen)
+	}
+}
+
+// A node reconnecting on edge C takes over its lease with a newer epoch and
+// kicks edge B's stale tunnel; B renewing its own registration (same epoch)
+// never kicks it.
+func TestRedisReconnectKicksOlderLease(t *testing.T) {
+	f := newRedisFleet(t)
+	b, c := f.edge(t, "b"), f.edge(t, "c")
+	key := newKey(t)
+	if _, err := b.AddMember(f.room, key, "gpu", store.Access{Node: true}); err != nil {
+		t.Fatal(err)
+	}
+	stale := connectLeased(t, b, key)
+	before, _ := leaseOf(t, b, key)
+
+	// A renew keeps the epoch and the tunnel; a same-epoch kick is a no-op.
+	bd := b.nodes.(*redisDirectory)
+	bd.refresh()
+	bd.kickOlder(key, before.Epoch)
+	if after, _ := leaseOf(t, b, key); after.EdgeID != before.EdgeID || after.Epoch != before.Epoch {
+		t.Fatalf("renew changed the lease: %+v → %+v", before, after)
+	}
+	if b.node(f.room, key) == nil {
+		t.Fatal("renew dropped b's node")
+	}
+
+	fresh := connectLeased(t, c, key)
+	if got := recvKick(t, stale); got != "replaced by a newer connection with the same key" {
+		t.Fatalf("stale tunnel kicked with %q", got)
+	}
+	waitFor(t, "b drops the stale node", func() bool { return b.node(f.room, key) == nil })
+	l, _ := leaseOf(t, b, key)
+	if l.EdgeID != "c" || !(l.Epoch > before.Epoch) {
+		t.Fatalf("lease after reconnect = %+v, want c's newer epoch", l)
+	}
+	if c.node(f.room, key) == nil {
+		t.Fatal("c lost the reconnected node")
+	}
+	select {
+	case err := <-fresh.done:
+		t.Fatalf("reconnected tunnel ended: %v", err)
+	default:
+	}
+}
+
+// A kick an edge missed (pub/sub is best-effort) is repaired by its next
+// refresh: a strictly newer lease is not overwritten, and the stale tunnel is
+// dropped.
+func TestRedisRefreshDropsOverwrittenLease(t *testing.T) {
+	f := newRedisFleet(t)
+	b := f.edge(t, "b")
+	key := newKey(t)
+	if _, err := b.AddMember(f.room, key, "gpu", store.Access{Node: true}); err != nil {
+		t.Fatal(err)
+	}
+	stale := connectLeased(t, b, key)
+	newer, _ := json.Marshal(nodeLease{EdgeID: "c", EdgeAddr: "c.internal:7443", Epoch: newEpoch()})
+	f.mr.Set(redisNodeKey(key), string(newer))
+
+	b.nodes.(*redisDirectory).refresh()
+	if got := recvKick(t, stale); got != "replaced by a newer connection with the same key" {
+		t.Fatalf("stale tunnel kicked with %q", got)
+	}
+	if l, _ := leaseOf(t, b, key); l.EdgeID != "c" {
+		t.Fatalf("refresh overwrote the newer lease: %+v", l)
+	}
+	waitFor(t, "b drops the stale node", func() bool { return b.node(f.room, key) == nil })
+	if l, _ := leaseOf(t, b, key); l.EdgeID != "c" {
+		t.Fatalf("stale disconnect deleted the newer lease: %+v", l)
+	}
+}

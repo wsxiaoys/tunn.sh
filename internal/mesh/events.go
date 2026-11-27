@@ -15,6 +15,10 @@ type eventBus interface {
 	watch() <-chan struct{}
 	// publish records a change and wakes watchers.
 	publish()
+	// roomChanged records a change to roomID's membership, access or
+	// metadata and wakes watchers; the redis bus also announces it to the
+	// other edges.
+	roomChanged(roomID string)
 }
 
 // localBus is the in-process event bus: a generation counter and a channel
@@ -36,6 +40,8 @@ func (b *localBus) watch() <-chan struct{} {
 	}
 	return b.ch
 }
+
+func (b *localBus) roomChanged(string) { b.publish() }
 
 func (b *localBus) publish() {
 	b.gen.Add(1)
