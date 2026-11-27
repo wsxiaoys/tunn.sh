@@ -30,7 +30,7 @@ type frameConn interface {
 
 // webSession is one web terminal (PLAN-M4 §6): a Noise IK session from a
 // paired browser, ending in a PTY running the same thing a plain
-// `ssh -J tunn.sh <node>` login gets. A session carries either one logical
+// `ssh tunn.sh+<node>` login gets. A session carries either one logical
 // stream (the direct protocol) or a nested yamux session of many.
 type webSession struct {
 	srv  *innerServer
@@ -340,7 +340,7 @@ func (w *webStream) run(size webproto.Size) {
 	_ = w.fc.WriteFrame(webproto.FrameExit, webproto.EncodeExit(code))
 }
 
-// exec runs one command for the browser, as `ssh -J tunn.sh <node> <command>`
+// exec runs one command for the browser, as `ssh tunn.sh+<node> <command>`
 // would: no PTY, stdout and stderr in FrameData, the exit code in FrameExit. A
 // command that cannot start closes the stream with FrameError.
 func (w *webStream) exec(cmdline string) {

@@ -5,9 +5,9 @@ description: >-
   When the user asks to run or build something on a remote machine, to read
   or edit files in a directory on another host, or to offload heavy work,
   start with `ssh tunn.sh info` to list the room's nodes, then work on them:
-  commands and shells via `ssh -J tunn.sh node+<name>`, files via scp/rsync
-  over the same `-J`, a node's loopback service via `-L`. Use also when the
-  user names a machine or mentions the room ({{room}}).
+  commands and shells via `ssh tunn.sh+<name>`, files via scp/rsync to the
+  same target, a node's loopback service via `-L`. Use also when the user
+  names a machine or mentions the room ({{room}}).
 metadata:
   managed-by: tunn connect   # regenerated on connect; do not hand-edit
 ---
@@ -31,22 +31,23 @@ never assume it.
 ## Work on a machine
 
 A node is another shell and another filesystem. Reach it with
-`ssh -J tunn.sh node+<name>` in place of a `cd`:
+`ssh tunn.sh+<name>` in place of a `cd`:
 
 ```sh
 # run a command in the node's own environment
-ssh -J tunn.sh node+<name> '<cmd>'
+ssh tunn.sh+<name> '<cmd>'
 
 # a login shell on the node
-ssh -J tunn.sh node+<name>
+ssh tunn.sh+<name>
 
 # copy files to or from the node
-scp -J tunn.sh ./file node+<name>:~/work/
-rsync -az -e 'ssh -J tunn.sh' ./dir/ node+<name>:~/work/dir/
+scp ./file tunn.sh+<name>:~/work/
+rsync -az ./dir/ tunn.sh+<name>:~/work/dir/
 ```
 
-Use the explicit `node+<name>`: a bare `<name>` can be rewritten by a
-`Host <name>` entry in your `~/.ssh/config`.
+The `tunn.sh+<name>` target resolves through the ssh config block
+(`Host tunn.sh+*` → `ProxyJump tunn.sh`) that `connect` installs on a node;
+on any other machine install it once with `ssh tunn.sh ssh-config | sh`.
 
 ## A node's loopback service
 
@@ -54,7 +55,7 @@ To reach something the node binds on `127.0.0.1`, forward it here and test it
 locally (`curl`):
 
 ```sh
-ssh -N -L <port>:127.0.0.1:<port> -J tunn.sh node+<name>
+ssh -N -L <port>:127.0.0.1:<port> tunn.sh+<name>
 ```
 
 ## House rules

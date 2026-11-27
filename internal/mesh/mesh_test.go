@@ -229,20 +229,25 @@ func TestResolvePermissions(t *testing.T) {
 		caller, target string
 		want           error // nil = allowed
 	}{
-		{f.admin, "mac", nil},
-		{f.admin, "GPU", nil},
-		{f.admin, "node+mac", nil},
+		{f.admin, "tunn.sh+mac", nil},
+		{f.admin, "tunn.sh+GPU", nil}, // case-insensitive
+		{f.admin, "node+mac", nil},    // the silent -J form
 		{f.mac, "node+gpu", nil},
 		{f.gpu, "node+mac", ErrDenied},
-		{f.mac, "gpu", nil}, // reachable
-		{f.cpu, "gpu", nil}, // offline caller doesn't matter
-		{f.gpu, "mac", ErrDenied},
-		{f.gpu, "gpu", ErrDenied}, // not itself
-		{f.mac, "cpu", ErrDenied},
-		{f.mac, "nope", ErrDenied}, // nodes can't probe names
-		{stranger, "gpu", ErrDenied},
-		{f.admin, "cpu", ErrOffline},
+		{f.mac, "tunn.sh+gpu", nil}, // reachable
+		{f.cpu, "tunn.sh+gpu", nil}, // offline caller doesn't matter
+		{f.gpu, "tunn.sh+mac", ErrDenied},
+		{f.gpu, "tunn.sh+gpu", ErrDenied}, // not itself
+		{f.mac, "tunn.sh+cpu", ErrDenied},
+		{f.mac, "tunn.sh+nope", ErrDenied}, // nodes can't probe names
+		{stranger, "tunn.sh+gpu", ErrDenied},
+		{f.admin, "tunn.sh+cpu", ErrOffline},
+		// A bare name is refused (M8): the only way in is a prefix.
+		{f.admin, "mac", ErrBadTarget},
+		{f.admin, "GPU", ErrBadTarget},
 		{f.admin, "nope", ErrBadTarget},
+		{f.admin, "tunn.sh+nope", ErrBadTarget},
+		{f.admin, "node+nope", ErrBadTarget},
 		{f.admin, "agent+mac", ErrBadTarget},
 		{f.admin, "box+gpu", ErrBadTarget},
 		{f.admin, "example.com", ErrBadTarget},
@@ -258,7 +263,7 @@ func TestRelayCountsBytes(t *testing.T) {
 	f := newFixture(t)
 	n := connectNode(t, f.m, f.gpu)
 	waitOnline(t, f.m, f.room, 1)
-	node, err := f.m.Resolve(f.mac, "gpu")
+	node, err := f.m.Resolve(f.mac, "tunn.sh+gpu")
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -306,7 +311,7 @@ func TestUpdateMember(t *testing.T) {
 	if on := f.m.Online(f.room); len(on) != 1 || on[0].Name != "cpu-1" {
 		t.Fatalf("renamed node: %+v", on)
 	}
-	if _, err := f.m.Resolve(f.admin, "cpu-1"); err != nil {
+	if _, err := f.m.Resolve(f.admin, "tunn.sh+cpu-1"); err != nil {
 		t.Fatalf("resolve renamed: %v", err)
 	}
 	if _, err := f.m.UpdateMember(f.room, "cpu-1", "cpu-1", store.Access{Admin: true}); err != nil {
@@ -364,7 +369,7 @@ func TestDevices(t *testing.T) {
 	if err != nil || msg.Type != proto.TypeKeys || !sameKeys(msg.AuthorizedKeys, f.admin, dev) {
 		t.Fatalf("keys push: %+v %v", msg, err)
 	}
-	if _, err := f.m.Resolve(dev, "mac"); err != nil {
+	if _, err := f.m.Resolve(dev, "tunn.sh+mac"); err != nil {
 		t.Fatalf("device resolve: %v", err)
 	}
 	room, _ := f.m.Store.Room(f.room)

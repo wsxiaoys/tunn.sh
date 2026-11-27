@@ -64,7 +64,7 @@ func TestBrowser(t *testing.T) {
 		t.Fatal(err)
 	}
 	gpu := node(snap, "gpu")
-	if !gpu.Online || gpu.HostKey == "" || !strings.Contains(strings.Join(gpu.Streams, ","), "web") || snap.Jump != host {
+	if !gpu.Online || gpu.HostKey == "" || !strings.Contains(strings.Join(gpu.Streams, ","), "web") || snap.Jump != "tunn.sh" {
 		t.Fatalf("gpu: %+v (jump %q)", gpu, snap.Jump)
 	}
 	if mac := node(snap, "mac"); mac.Online {
@@ -144,7 +144,7 @@ func TestBrowser(t *testing.T) {
 	if r := m.run("browser", "ssh", "", host, "info"); r.code == 0 || !strings.Contains(r.stderr, "browser device") {
 		t.Fatalf("device info: %+v", r)
 	}
-	if r := m.run("browser", "ssh", "", "-J", host, "gpu", "true"); r.code == 0 {
+	if r := m.run("browser", "ssh", "", "-J", host, "node+gpu", "true"); r.code == 0 {
 		t.Fatalf("device ssh -J: %+v", r)
 	}
 

@@ -3,8 +3,8 @@
 // It never carries node traffic. Tabs:
 //
 //   - [1] nodes:  the machines that connect with `connect --daemon | sh` — with each
-//     one's reachable switch and end-to-end encrypted `ssh -J` command
-//     (copied via OSC 52).
+//     one's reachable switch and end-to-end encrypted `ssh tunn.sh+<name>`
+//     command (copied via OSC 52).
 //   - [2] devices:  what may use this room — ssh keys (which open this TUI
 //     and reach every node) and paired browsers (PLAN-M4), added with `p`.
 //     A device's type is `ssh` or `browser`.
@@ -96,7 +96,7 @@ type Model struct {
 	roomID  string
 	self    string // the user's member name (follows renames)
 	selfKey string // the user's key: identity in this TUI
-	jump    string // `ssh -J` host, e.g. "tunn.sh" or "host:2222"
+	jump    string // relay host, e.g. "tunn.sh"
 	sshCmd  string // e.g. "ssh tunn.sh"
 
 	theme Theme

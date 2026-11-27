@@ -394,7 +394,7 @@ func (m Model) deviceStatus(mem store.Member) string {
 }
 
 // sshStatus is an ssh key's presence: it is online while it has an open SSH
-// connection (the TUI, a command, `ssh -J`, or a node's tunnel).
+// connection (the TUI, a command, `ssh tunn.sh+<name>`, or a node's tunnel).
 func (m Model) sshStatus(mem store.Member) string {
 	on, _ := m.mesh.SSHSeen(mem.Key)
 	return m.presence(on)
@@ -509,7 +509,7 @@ func (m Model) formView(W int) string {
 			"",
 			t.Muted.Render("Then on that node: ")+t.Accent.UnsetBold().Render(m.connectCmd()))
 	default:
-		lines = append(lines, t.Muted.Render("Authorizes an ssh device: it opens this TUI and can ssh -J into every node."))
+		lines = append(lines, t.Muted.Render("Authorizes an ssh device: it opens this TUI and can reach every node."))
 	}
 	return strings.Join(lines, "\n")
 }
@@ -528,7 +528,7 @@ func (m Model) addDeviceView(W int) string {
 	return strings.Join([]string{
 		t.Bold.Render("Add a device"),
 		"",
-		option(0, "[1]", "ssh key", "opens this TUI and can ssh -J into every node"),
+		option(0, "[1]", "ssh key", "opens this TUI and can reach every node"),
 		option(1, "[2]", "browser", "pairs the web app, no ssh"),
 		"",
 		t.Muted.Render("Enter selects, esc cancels."),
@@ -584,10 +584,10 @@ func (m Model) helpView(W int) string {
 	row := func(label, val string) string { return t.Muted.Render(padRight(label, 18)) + val }
 	j := m.jump
 	return strings.Join([]string{
-		row("log in", cmd("ssh -J "+j+" <name>")),
-		row("run a command", cmd("ssh -J "+j+" <name> '<cmd>'")),
-		row("copy files", cmd("scp -J "+j+" file <name>:~/")),
-		row("ssh_config clash", cmd("ssh -J "+j+" node+<name>")),
+		row("log in", cmd("ssh "+j+"+<name>")),
+		row("run a command", cmd("ssh "+j+"+<name> '<cmd>'")),
+		row("copy files", cmd("scp file "+j+"+<name>:~/")),
+		row("install config", cmd(m.sshCmd+" ssh-config | sh")),
 		row("connect a node", cmd(m.connectCmd())),
 		row("visibility", t.Key.Render("e")+t.Muted.Render("  edit a node, then toggle Access")),
 		row("room info", cmd(m.sshCmd+" info")),

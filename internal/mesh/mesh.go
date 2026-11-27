@@ -26,7 +26,7 @@ import (
 // Errors returned when resolving targets.
 var (
 	ErrDenied       = errors.New("permission denied")
-	ErrBadTarget    = errors.New("unknown target: use ssh -J tunn.sh <name>, or node+<name> if ~/.ssh/config rewrites <name>")
+	ErrBadTarget    = errors.New("unknown target: use ssh tunn.sh+<name>; install the ssh config block once with `ssh tunn.sh ssh-config | sh`")
 	ErrOffline      = errors.New("node is offline")
 	ErrNotNodeKey   = errors.New("this key is not authorized as a node")
 	ErrNoLongerNode = errors.New("this key is no longer a node")
@@ -402,14 +402,31 @@ func (m *Mesh) Online(roomID string) []NodeInfo {
 	return out
 }
 
-// TargetPrefix is the explicit form of a target, immune to ssh_config
-// entries for the bare name: `ssh -J` forwards to the *resolved* HostName,
-// so a `Host gpu-1` block would otherwise change the target.
+// TargetPrefix is the explicit `-J` form of a target, immune to ssh_config
+// entries for the bare name: `ssh -J` forwards to the *resolved* HostName, so
+// a `Host gpu-1` block would otherwise change the target. It is silently
+// accepted for `ssh -J tunn.sh node+<name>` but is not documented anywhere.
 const TargetPrefix = "node+"
 
-// ParseTarget validates a ProxyJump host: "<name>" or "node+<name>".
+// ShortPrefix is the documented, one-token target `ssh tunn.sh+<name>`, which
+// resolves through the managed ssh config block (`Host tunn.sh+*` →
+// `ProxyJump tunn.sh`) that `connect` or `ssh tunn.sh ssh-config | sh`
+// installs.
+const ShortPrefix = "tunn.sh+"
+
+// ParseTarget validates a ProxyJump host: "tunn.sh+<name>" (the documented
+// short form) or "node+<name>" (the silent `-J` form). A bare name or any
+// other prefix is refused.
 func ParseTarget(host string) (name string, err error) {
-	name = strings.TrimPrefix(strings.ToLower(host), TargetPrefix)
+	host = strings.ToLower(host)
+	switch {
+	case strings.HasPrefix(host, ShortPrefix):
+		name = host[len(ShortPrefix):]
+	case strings.HasPrefix(host, TargetPrefix):
+		name = host[len(TargetPrefix):]
+	default:
+		return "", fmt.Errorf("%q: %w", host, ErrBadTarget)
+	}
 	if !store.ValidName(name) {
 		return "", fmt.Errorf("%q: %w", host, ErrBadTarget)
 	}
@@ -622,5 +639,5 @@ func (m *Mesh) syncKeys(roomID string) {
 	}
 }
 
-// JumpCmd is the command logging into node name through jump.
-func JumpCmd(jump, name string) string { return "ssh -J " + jump + " " + name }
+// JumpCmd is the command logging into node name through the relay host.
+func JumpCmd(relay, name string) string { return "ssh " + relay + "+" + name }

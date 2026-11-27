@@ -1,6 +1,6 @@
 # PLAN — tunn.sh (M8)
 
-Status: **planned** · no code yet
+Status: **implemented** · in review
 Last updated: 2026-11-27
 
 No backward compatibility (as in M2–M7): the ssh surface is a developing
@@ -216,33 +216,33 @@ and `writeHelp` lists `ssh-config` as the one-time setup that makes it work.
 ## 6. Phases
 
 ### M8.1 — Relay parsing
-- [ ] `ParseTarget`: accept exactly `tunn.sh+` and `node+`; refuse bare names
+- [x] `ParseTarget`: accept exactly `tunn.sh+` and `node+`; refuse bare names
       and any other prefix; update `ErrBadTarget` and its tests.
 
 ### M8.2 — Client config block
-- [ ] `managedBlock`: `Host tunn.sh+*`; refresh-in-place replaces the old
+- [x] `managedBlock`: `Host tunn.sh+*`; refresh-in-place replaces the old
       `node+*`; tests.
-- [ ] `ssh tunn.sh ssh-config | sh`: a served, idempotent block installer (no
+- [x] `ssh tunn.sh ssh-config | sh`: a served, idempotent block installer (no
       `IdentityFile`); `connect` reuses the same generator for nodes.
-- [ ] `JumpCmd` emits `ssh tunn.sh+<name>`; `info` and `writeHelp` follow.
+- [x] `JumpCmd` emits `ssh tunn.sh+<name>`; `info` and `writeHelp` follow.
 
 ### M8.3 — Skill + docs
-- [ ] `SKILL.md`: `ssh tunn.sh+<name>` everywhere (hardcoded `tunn.sh`); the
+- [x] `SKILL.md`: `ssh tunn.sh+<name>` everywhere (hardcoded `tunn.sh`); the
       `node+` form is not mentioned.
-- [ ] `writeHelp` / `info` / TUI: short form + `-J` fallback; `writeHelp` lists
+- [x] `writeHelp` / `info` / TUI: short form + `-J` fallback; `writeHelp` lists
       `ssh-config` as the one-time setup.
-- [ ] Document `connect`'s three jobs (client, ssh config block, skill) in the
+- [x] Document `connect`'s three jobs (client, ssh config block, skill) in the
       repo docs.
-- [ ] The Herdr / pi-subagents example; update the BACKLOG wildcard bullet.
+- [x] The Herdr / pi-subagents example; update the BACKLOG wildcard bullet.
 
 ### M8.4 — e2e
-- [ ] `ssh tunn.sh+<name>` works from a config block alone (M5.2 test,
+- [x] `ssh tunn.sh+<name>` works from a config block alone (M5.2 test,
       renamed); the parser still silently accepts `node+<name>`.
-- [ ] `ssh tunn.sh ssh-config | sh` on a fresh machine installs the block, and
+- [x] `ssh tunn.sh ssh-config | sh` on a fresh machine installs the block, and
       the short form then works — with no `tunn` binary present.
-- [ ] A `Host <name>` clash is bypassed by both `node+<name>` and
+- [x] A `Host <name>` clash is bypassed by both `node+<name>` and
       `tunn.sh+<name>`.
-- [ ] `info` / `writeHelp` print the short form; the skill's commands run.
+- [x] `info` / `writeHelp` print the short form; the skill's commands run.
 
 ---
 
