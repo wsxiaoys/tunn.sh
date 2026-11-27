@@ -7,8 +7,12 @@ No backward compatibility (as in M2–M7): the ssh surface is a developing
 interface. M8 adds no persisted format — the ssh config block already exists
 (M5.2); M8 changes its shape and promotes what it enables.
 
+The project is OSS but the relay is **not self-hosted**: everyone uses
+`tunn.sh`. So the address is fixed to `tunn.sh` everywhere — no per-server
+parameterization in the parser or the skill.
+
 **M8 in one line:** the canonical way to address a node becomes
-**`<relay>+<node>`** — `ssh tunn.sh+tinybox` — a *single stock-ssh target*
+**`tunn.sh+<node>`** — `ssh tunn.sh+tinybox` — a *single stock-ssh target*
 with no `-J` and no quoting, so any tool that takes an ssh host (a terminal,
 `scp`, an IDE, `herdr machine add`, a coding agent) can reach a node through
 tunn.sh without knowing how tunn.sh works. To make the short form work,
@@ -43,11 +47,11 @@ local block is unlikely to match. It solved that and left the interface
 two-token and opaque.
 
 The interface should carry the address instead: **one target string, no `-J`,
-no quoting.** `<relay>+<node>` is that string — `tunn.sh+tinybox` names the
-relay *and* the node, stays rewrite-immune (no `Host tinybox` block matches
-it), and drops into anything that takes an ssh host. The `-J` hop moves into
-the caller's ssh config, installed by `connect`; where there is no block, the
-explicit `ssh -J tunn.sh node+<name>` still works (§2).
+no quoting.** `tunn.sh+<node>` is that string — it names the relay *and* the
+node, stays rewrite-immune (no `Host tinybox` block matches it), and drops into
+anything that takes an ssh host. The `-J` hop moves into the caller's ssh
+config, installed by `connect`; where there is no block, the explicit
+`ssh -J tunn.sh node+<name>` still works (§2).
 
 That a tool can then be pointed at the node — `herdr machine add <target>`,
 pi-subagents' `machine:` running plain `ssh <target>`, an IDE, `scp`, `rsync`,
@@ -57,22 +61,20 @@ them work.
 
 ---
 
-## 2. The address: `<relay>+<node>` (short) / `node+<node>` (with `-J`)
+## 2. The address: `tunn.sh+<node>` (short) / `node+<node>` (with `-J`)
 
-`<relay>` is the tunn.sh front-end host (`Public.Host`); `<node>` is the node
-name. The separator is the first `+`; node names cannot contain `+`
+The separator is the first `+`; node names cannot contain `+`
 (`store.ValidName`).
 
 ```
-tunn.sh+tinybox        node tinybox on the default relay
-gpu.example+box-7       node box-7 on a self-hosted relay
+tunn.sh+tinybox         node tinybox on the relay
 ```
 
-It resolves two ways, and both send the **same target string** to the relay:
+It resolves two ways:
 
 | Caller has… | Command | How |
 | --- | --- | --- |
-| the ssh config block (any node that ran `connect`) | `ssh tunn.sh+tinybox` | `Host tunn.sh+*` → `ProxyJump tunn.sh` |
+| the ssh config block (ran `connect` or `ssh-config`) | `ssh tunn.sh+tinybox` | `Host tunn.sh+*` → `ProxyJump tunn.sh` |
 | nothing installed, stock ssh | `ssh -J tunn.sh node+tinybox` | explicit `-J`; `node+` is the no-repetition marker |
 
 The second row is what makes "**everywhere**" true: a CI runner, a fresh
@@ -91,23 +93,14 @@ So the server edit is **unavoidable, and it is unavoidable precisely because
 hop; `HostName` cannot interpolate `%h`, so that means a config snippet on every
 caller — not worth it.)
 
-What that literal changes *into* is the real decision. M8 keeps **two** target
-forms, because each reads well where it is used:
+`ParseTarget` accepts **exactly two prefixes** — `tunn.sh+` and `node+`:
 
-- with the config block, the short form is `ssh tunn.sh+tinybox` — the relay is
-  *in* the target, which is what a tool that only sees one token wants;
-- with stock ssh, the form is `ssh -J tunn.sh node+tinybox` — `-J` already names
-  the relay, so repeating it (`tunn.sh+tunn.sh+…`) reads badly; `node+` is the
-  short marker where the relay is already given.
+- `tunn.sh+` — the short form, the relay named in the target;
+- `node+` — the `-J` form, where the relay is already named by `-J` (repeating
+  it as `tunn.sh+tunn.sh+…` reads badly).
 
-So `ParseTarget` accepts **exactly two prefixes** — `<relay>+` and `node+`.
-`<relay>` is the relay's own configured host (`Public.Host`), so the product
-accepts `tunn.sh+` and a self-hosted relay accepts `<its host>+`; `node+` is the
-`-J` form, where the relay is already named. Anything else — a bare name or any
-other prefix — is refused. The prefix is a small, closed set, not free-form
-decoration. Deriving `<relay>` from the config (rather than hardcoding the
-string `tunn.sh`) is the only thing that keeps a self-hosted relay working, at
-no cost.
+Anything else — a bare name or any other prefix — is refused. A small, closed
+set, not free-form decoration.
 
 ---
 
@@ -119,7 +112,7 @@ ssh config part of the documented contract and changes the block it writes.
 | # | Job | Where |
 | --- | --- | --- |
 | 1 | **Start the client** — foreground, or install the autostart daemon | `node.Run` / `node.InstallDaemon` |
-| 2 | **Write the ssh config block** — pin the identity, define `Host <relay>+*` | `node.InstallSSHConfig` (M5.2) |
+| 2 | **Write the ssh config block** — pin the identity, define `Host tunn.sh+*` | `node.InstallSSHConfig` (M5.2) |
 | 3 | **Install the agent skill** — `~/.agents/skills/tunn/SKILL.md` (+ per-agent links) | `node.installSkill` (M5-D4) |
 
 The managed block (`~/.ssh/config`) becomes:
@@ -134,9 +127,8 @@ Host tunn.sh+*
 # <<< tunn.sh connect (managed) <<<
 ```
 
-`<relay>` here is the **configured** `--server` host, so a self-hosted relay
-writes `Host gpu.example+*`. Rewriting is in place by the markers, so the next
-`connect` replaces any old `node+*` block.
+The block is fixed to `tunn.sh` (no self-hosting). Rewriting is in place by the
+markers, so the next `connect` replaces any old `node+*` block.
 
 ### The block installer, shared — `ssh tunn.sh ssh-config | sh`
 
@@ -151,7 +143,7 @@ ssh tunn.sh ssh-config | sh
 
 It is idempotent (creates `~/.ssh`, replaces the managed block by its markers)
 and, for a caller that is not enrolling a node, omits `IdentityFile`:
-`Host <relay>+* → ProxyJump <relay>` is the whole of it.
+`Host tunn.sh+* → ProxyJump tunn.sh` is the whole of it.
 
 `connect` **reuses the same generator** for nodes: the identical snippet (with
 the node's `IdentityFile` line) is the node's config step. One block format,
@@ -184,18 +176,18 @@ then a pi-subagents `machines` entry keyed `tinybox`. *(This needs a Herdr
 server — and for a native Pi child, Pi + pi-subagents — on the node. M8 does
 not install any of that; see §7.)*
 
-**Code / docs sweep** (`node+` → `<relay>+` for the short form; `node+` stays
+**Code / docs sweep** (`node+` → `tunn.sh+` for the short form; `node+` stays
 in the `-J` form):
 
 | File | Change |
 | --- | --- |
-| `internal/mesh/mesh.go` | `ParseTarget` accepts exactly `<relay>+` (`Public.Host`) and `node+` and refuses the rest; `ErrBadTarget` copy; `JumpCmd` emits the `<relay>+` form |
-| `internal/node/sshconfig.go` | `Host <relay>+*` (prefix from the configured server) |
+| `internal/mesh/mesh.go` | `ParseTarget` accepts exactly `tunn.sh+` and `node+` and refuses the rest; `ErrBadTarget` copy; `JumpCmd` emits the `tunn.sh+` form |
+| `internal/node/sshconfig.go` | `Host tunn.sh+*` |
 | `internal/server/sshconfig.go` (new) | `ssh tunn.sh ssh-config` serves the idempotent block installer; `connect` reuses the same generator |
 | `internal/server/server.go` | `writeHelp`: the short form, the `-J` fallback, and `ssh-config` |
-| `internal/server/info.go` | `info` prints `ssh <relay>+<name>` (via `JumpCmd`) |
+| `internal/server/info.go` | `info` prints `ssh tunn.sh+<name>` (via `JumpCmd`) |
 | `internal/tui/view.go` | the `ssh_config clash` row |
-| `internal/node/SKILL.md` | all commands; the "explicit form" paragraph gains the `-J` fallback; relay as `{{server}}` |
+| `internal/node/SKILL.md` | all commands use `tunn.sh`; the "explicit form" paragraph gains the `-J` fallback |
 | `internal/mesh/mesh_test.go`, `internal/node/sshconfig_test.go`, `internal/server/…_test.go`, `e2e/e2e_test.go`, `e2e/skill_test.go` | prefix + config-block + `-J`-fallback + `ssh-config` cases |
 | `docs/BACKLOG.md` | the `Host node+*` → `ProxyCommand tunn dial` bullet targets the new wildcard |
 
@@ -206,11 +198,10 @@ that is not a node gets it from the served installer (§3):
 ssh tunn.sh ssh-config | sh
 ```
 
-So `info`, `writeHelp`, and the TUI can print the short `ssh <relay>+<name>`
+So `info`, `writeHelp`, and the TUI can print the short `ssh tunn.sh+<name>`
 form, and `writeHelp` lists `ssh-config` as the one-time setup that makes it
-work. The `ssh -J <relay> node+<name>` form stays documented as the fallback for
-a caller that has run neither (a fresh shell, or a tool that will not take
-`+`).
+work. `ssh -J tunn.sh node+<name>` stays documented as the fallback for a caller
+that has run neither (a fresh shell, or a tool that will not take `+`).
 
 ---
 
@@ -218,9 +209,9 @@ a caller that has run neither (a fresh shell, or a tool that will not take
 
 | In M8 | Not in M8 |
 | --- | --- |
-| `<relay>+<node>` as the parsed, printed, documented target | Installing Herdr/Pi on nodes (operator's call — §7) |
-| `ParseTarget` accepts exactly `<relay>+` and `node+` | Any protocol/wire change (the target string is ssh's) |
-| The managed block defines `Host <relay>+*`; `connect` documents its 3 jobs | A `tunn` client flag; the client never sees the prefix |
+| `tunn.sh+<node>` as the parsed, printed, documented target | Installing Herdr/Pi on nodes (operator's call — §7) |
+| `ParseTarget` accepts exactly `tunn.sh+` and `node+` | Any protocol/wire change (the target string is ssh's) |
+| The managed block defines `Host tunn.sh+*`; `connect` documents its 3 jobs | A `tunn` client flag; the client never sees the prefix |
 | `ssh tunn.sh ssh-config | sh` — the shared block installer | Multi-room ssh config (one block, one relay — pre-existing) |
 | `info` / `writeHelp` / TUI / skill / tests on the new form | LAN-direct `ProxyCommand` (BACKLOG; rides the new wildcard) |
 | The Herdr / pi-subagents example in docs | |
@@ -230,20 +221,19 @@ a caller that has run neither (a fresh shell, or a tool that will not take
 ## 6. Phases
 
 ### M8.1 — Relay parsing
-- [ ] `ParseTarget`: accept exactly two prefixes — `<relay>+` (from
-      `Public.Host`) and `node+` — and refuse bare names and any other prefix;
-      update `ErrBadTarget` and its tests.
+- [ ] `ParseTarget`: accept exactly `tunn.sh+` and `node+`; refuse bare names
+      and any other prefix; update `ErrBadTarget` and its tests.
 
 ### M8.2 — Client config block
-- [ ] `managedBlock`: `Host <relay>+*` (from the configured server);
-      refresh-in-place replaces the old `node+*`; tests.
+- [ ] `managedBlock`: `Host tunn.sh+*`; refresh-in-place replaces the old
+      `node+*`; tests.
 - [ ] `ssh tunn.sh ssh-config | sh`: a served, idempotent block installer (no
       `IdentityFile`); `connect` reuses the same generator for nodes.
-- [ ] `JumpCmd` emits `ssh <relay>+<name>`; `info` and `writeHelp` follow.
+- [ ] `JumpCmd` emits `ssh tunn.sh+<name>`; `info` and `writeHelp` follow.
 
 ### M8.3 — Skill + docs
-- [ ] `SKILL.md`: `ssh <relay>+<name>` for the short form and `ssh -J <relay>
-      node+<name>` for the stock-ssh form; template the relay as `{{server}}`.
+- [ ] `SKILL.md`: `ssh tunn.sh+<name>` for the short form and `ssh -J tunn.sh
+      node+<name>` for the stock-ssh form (both hardcode `tunn.sh`).
 - [ ] `writeHelp` / `info` / TUI: short form + `-J` fallback; `writeHelp` lists
       `ssh-config` as the one-time setup.
 - [ ] Document `connect`'s three jobs (client, ssh config block, skill) in the
@@ -285,7 +275,7 @@ herdr machine add tunn-tinybox --label tinybox --remote-session subagents
 rex   hosts add tinybox ssh://tunn-tinybox
 ```
 
-**With `<relay>+<node>`**, `connect` wrote the block once and the target itself
+**With `tunn.sh+<node>`**, `connect` wrote the block once and the target itself
 carries the relay, the hop, and the node:
 
 ```sh
@@ -324,18 +314,12 @@ choice.
 
 ## 8. Open questions
 
-1. **Template the relay into the skill.** `SKILL.md` currently hardcodes
-   `tunn.sh`; the short form embeds the relay, so a self-hosted relay needs
-   `{{server}}`. Add the placeholder now? (Leaning yes — same reason `{{room}}`
-   exists.)
-2. **How prominent is the `-J` form?** It is the fallback for a caller that has
-   run neither `connect` nor `ssh-config`, and for a tool that rejects `+`. It
-   is the preferred spelling there (`-J tunn.sh node+…`, not
-   `tunn.sh+tunn.sh+…`). (Leaning: its own line in the skill's "Work on a
-   machine" block, not a footnote.)
-3. **Does `<relay>+` appear anywhere a `+` is illegal?** Some ssh wrappers parse
+1. **Does `tunn.sh+` appear anywhere a `+` is illegal?** Some ssh wrappers parse
    hostnames strictly. Herdr accepted `node+tinybox`, so `+` is fine there; the
    `-J node+` fallback covers anything that is not.
+
+*Not now:* the exact prominence of the `-J` form in the skill (its own line vs
+a footnote) is cosmetic and can be tuned in future.
 
 ---
 
@@ -343,10 +327,11 @@ choice.
 
 | # | Decision | Rationale |
 | --- | --- | --- |
-| M8-D1 | The canonical node address is **`<relay>+<node>`**, one ssh target usable by humans and tools alike. | Tools take one target, not an `ssh -J …` recipe; the prefix names the relay. |
-| M8-D2 | The relay accepts **exactly two prefixes**: `<relay>+` (its configured `Public.Host` — `tunn.sh+` on the product) and `node+`. | A small closed set, not free-form: strict and intentional, while deriving `<relay>` from the config keeps self-hosting free (`node+` serves the `-J` form). |
-| M8-D3 | `connect` **installs the ssh config block** (`Host <relay>+* → ProxyJump`), alongside the skill and the client. | It already does (M5.2); M8 makes it a documented part of `connect` and changes its shape. |
+| M8-D1 | The canonical node address is **`tunn.sh+<node>`**, one ssh target usable by humans and tools alike. | Tools take one target, not an `ssh -J …` recipe; the target names the relay. |
+| M8-D2 | The relay accepts **exactly two prefixes**, both literal: `tunn.sh+` and `node+`. | A small closed set, not free-form. The product is OSS but not self-hosted, so `tunn.sh` is fixed — no per-server parameterization. |
+| M8-D3 | `connect` **installs the ssh config block** (`Host tunn.sh+* → ProxyJump tunn.sh`), alongside the skill and the client. | It already does (M5.2); M8 makes it a documented part of `connect` and changes its shape. |
 | M8-D4 | The no-config form is **`ssh -J tunn.sh node+<node>`** (not `tunn.sh+tunn.sh+…`), first-class. | `-J` already names the relay; repeating it in the target reads badly, and the `+` still dodges a bare-name rewrite. |
 | M8-D5 | Herdr / pi-subagents is a **documented consumer, not a dependency**. | Installing an agent runtime on a node is the operator's choice; M8 is the addressing, not the runtime. |
-| M8-D6 | The **short form is `<relay>+<node>`** (the one token a tool consumes); the **`-J` form keeps `node+`**. | Each reads well where used: the relay is in the target only when there is no `-J` to carry it. |
+| M8-D6 | The **short form is `tunn.sh+<node>`** (the one token a tool consumes); the **`-J` form keeps `node+`**. | Each reads well where used: the relay is in the target only when there is no `-J` to carry it. |
 | M8-D7 | The block installer is **shared**: `ssh tunn.sh ssh-config | sh` serves it to any machine (no `tunn` binary), and `connect` reuses the same generator for nodes. | One block format and one installer; a room owner that is not a node can still get the block, so every role can rely on the short form. |
+| M8-D8 | The skill hardcodes **`tunn.sh`** — no `{{server}}` placeholder. | OSS, not self-hosted: there is one relay, so per-server templating is surface without a user. |
