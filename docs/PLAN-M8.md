@@ -265,6 +265,24 @@ rex   hosts add tinybox ssh://tunn.sh+tinybox
 installs Rex on the node. A caller without the block still needs the alias —
 §4 caveat.)
 
+**Why the config block is the *only* general home for the hop.** Neither tool
+can express a jump in the token it accepts: Herdr's `machine add` takes one
+destination and hands it to system `ssh` (only `--label` / `--remote-session`),
+and Rex's `ssh://` is `[USER@]HOST[:PORT][/SOCKET]` with no jump component —
+while OpenSSH itself has no inline jump in a destination. Rex runs *your* ssh
+and its Remote Hosts → SSH settings cover the agent, not ssh args, so it also
+delegates to ssh config. The lone escape hatch is Rex's `unix://` endpoint on
+the local end of an explicit forward:
+
+```sh
+ssh -N -J tunn.sh node+tinybox -L /tmp/rex-tinybox.sock:<remote rex socket>
+rex hosts add tinybox unix:///tmp/rex-tinybox.sock
+```
+
+That moves `-J` off the command line, but needs a live forward to babysit — not
+a net win — and Herdr has no equivalent. So the block is what makes the hop
+expressible once, for every consumer.
+
 What a node then runs — pi-subagents `machine:` over Herdr/Rex, an IDE server,
 anything else — is out of M8. `herdr machine add` is the illustration, not a
 deliverable, and installing Herdr/Pi on a node stays the operator's per-node
