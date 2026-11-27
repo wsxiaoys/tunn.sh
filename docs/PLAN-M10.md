@@ -47,15 +47,21 @@ dependencies — the same guarantee M9 gave the store with `disk`.
 
 ---
 
-## 2. The seam
+## 2. The switch
 
-Two new provider seams, mirroring `internal/store`:
+**One switch, not a provider per subsystem: `TUNN_REDIS_URL`.** Set, the live
+mesh uses the shared Redis; unset, it stays entirely in-process. Pairing, the
+node directory and the event bus are *consumers* of that one switch — there is
+no separate "pairing provider" or "local provider" to configure.
 
-| Seam | Package | `local` (default) | `redis` (cluster) |
+| Consumer | Package | In-process (no Redis) | On Redis (`TUNN_REDIS_URL` set) |
 | --- | --- | --- | --- |
 | **Node directory** | `internal/mesh` | nodes are all local; a miss is `ErrOffline` | `node:<key>` → `{edge_id, edge_addr, epoch}` lease |
 | **Event bus** | `internal/mesh` | in-process `bump()` / `Watch()` | `PUB/SUB`: `room.<id>.changed` (membership) + presence; kicks/pairing are local reactions |
 | **Pairing** | `internal/pair` | in-process map | KV + native TTL + atomic CAS + `PUB/SUB` |
+
+Interfaces may still exist **internally** for testing, but they are an
+implementation detail, not a configurable provider.
 
 **What is shared vs. per-edge.** Only *routing metadata* and *events* cross
 edges. A node's actual SSH + yamux tunnel, its byte counters, and live device
@@ -68,7 +74,7 @@ holds node X", and the bus only says "room X changed" / "kick node Y".
 **Less consistency than the store, on purpose.** The store needs atomic `byKey`
 and durable writes; the mesh is **ephemeral, TTL'd soft state** — a lease is a
 hint with an expiry, and a lost event is repaired by a revision resync
-(`M-edge-network.md` §3). This is why the mesh providers are simpler than the
+(`M-edge-network.md` §3). This is why these consumers are simpler than the
 store's, and why they can lean on a fire-and-forget bus.
 
 ### 2.1 Redis data model (every key, channel and event)
@@ -114,17 +120,19 @@ Rules:
 
 ## 3. Phases
 
-Each phase leaves the relay working and deployable, with `local` the default.
+Each phase leaves the relay working and deployable, with the in-process path
+the default.
 
-### M10.1 — Mesh seam + `local` provider (refactor, no behavior change)
-- [ ] Extract a **node directory** interface and an **event bus** interface from
-      today's `mesh.nodes` + `bump()`/`Watch()`.
-- [ ] The `local` implementations reproduce the current single-process behavior
-      exactly (a node not in the local map is `ErrOffline`; `bump` wakes local
+### M10.1 — Mesh in-process path (refactor, no behavior change)
+- [ ] Separate today's `mesh.nodes` registry and `bump()`/`Watch()` fanout
+      behind an internal seam, so the Redis path (M10.2) can slot in — an
+      internal seam, not a configurable provider.
+- [ ] The in-process path reproduces the current single-process behavior exactly
+      (a node not in the local map is `ErrOffline`; `bump` wakes local
       watchers).
 - [ ] No Redis; all existing tests pass.
 
-**Exit:** one process behaves identically; the mesh is behind interfaces.
+**Exit:** one process behaves identically; the mesh is behind one internal seam.
 
 > Same caveat as M9.1: with one implementation this verifies the refactor, not
 > the shape. M10.2 reshapes it against the real second caller.
@@ -141,26 +149,28 @@ Each phase leaves the relay working and deployable, with `local` the default.
 - [ ] **2-instance integration test:** two `server.Server` on one Redis — a node
       registered on A is visible in B's directory; a revoke on A reaches B.
 
-**Exit:** `local` stays the default; `redis` passes the 2-instance test.
+**Exit:** the in-process path stays the default; the Redis path passes the
+2-instance test.
 
-### M10.3 — Pairing provider (`local` | `redis`)
-- [ ] Port `internal/pair` to the seam; `local` = the current map.
-- [ ] `redis`: `pair:<secret>` with 5-minute TTL, **atomic CAS** on claim, and a
-      **revision-aware** approval wakeup (admin approves on A → the claiming
-      browser on B is woken and must not read a stale room).
+### M10.3 — Pairing on the shared Redis
+- [ ] Pairing follows the same switch: with `TUNN_REDIS_URL` set it uses
+      `pair:<secret>` in Redis; without it, the existing in-process map
+      (unchanged). No separate provider.
+- [ ] `pair:<secret>`: 5-minute TTL, **atomic CAS** on claim, and an approval
+      that rides the room-change event (M10-D12) — the claiming edge re-checks
+      and reads the revisioned store, never a stale rejection.
 - [ ] 2-instance test: mint on A, claim on B, approve on A, browser resolves.
 
-**Exit:** pairing works across instances; `local` unchanged.
+**Exit:** pairing works across instances; the in-process path is unchanged.
 
-### M10.4 — Provider wiring + rollout
-- [ ] Select providers from the same switch as the store (`TUNN_REDIS_URL`),
-      and a startup guard when the settings are inconsistent (e.g. store on
-      redis but mesh on `local`).
+### M10.4 — Switch wiring + rollout
+- [ ] Everything (store, directory, bus, pairing) follows the one
+      `TUNN_REDIS_URL` switch; a startup guard refuses a partial config.
 - [ ] Deploy the single machine with Redis-backed mesh; verify behavior is
-      identical to `local` (room survives, nodes online, TUI live updates,
+      identical to in-process (room survives, nodes online, TUI live updates,
       pairing). Do **not** scale to two machines yet — that needs Phase 3.
 
-**Exit:** production runs the mesh on `redis` with no user-visible change.
+**Exit:** production runs the mesh on Redis with no user-visible change.
 
 ---
 
@@ -190,8 +200,8 @@ All of §4 was settled in review on 2026-11-27:
   member — the *same* `room.<id>.changed` event as a node add/remove. The
   claiming edge re-checks its pending pairings; there is no pairing-specific
   event. (→ M10-D12)
-- **`local` is the named default provider**, selected when `TUNN_REDIS_URL` is
-  unset. (→ M10-D13)
+- **No `local` provider concept.** `TUNN_REDIS_URL` set/unset is the only
+  switch; in-process is the unset behavior, not a named provider. (→ M10-D13)
 
 ---
 
@@ -211,7 +221,7 @@ All of §4 was settled in review on 2026-11-27:
 
 | # | Decision | Rationale |
 | --- | --- | --- |
-| M10-D1 | The live mesh is a **provider seam** (`local` default, `redis` cluster), mirroring M9's store. | One binary, one core; the deployment differs only by provider. |
+| M10-D1 | **One switch, not a provider per subsystem.** `TUNN_REDIS_URL` set ⇒ the live mesh (directory, bus, pairing) uses the shared Redis; unset ⇒ in-process. | One operational toggle; a per-subsystem provider matrix is surface without a user. |
 | M10-D2 | Only **routing metadata and events** are shared; live tunnels stay per-edge. | A yamux session cannot be migrated; there is nothing to distribute. |
 | M10-D3 | Leases are **soft state** (TTL + epoch overwrite), never durable truth. | Losing an edge loses its leases; the node re-registers on reconnect. |
 | M10-D4 | Events are **best-effort with revision resync**, not exactly-once. | `PUB/SUB` is fire-and-forget; correctness comes from re-pulling on reconnect. |
@@ -223,4 +233,4 @@ All of §4 was settled in review on 2026-11-27:
 | M10-D10 | Epoch = registration `UnixNano` + random tiebreak; kick removes only a strictly-older lease. | A reconnect is strictly later in wall-clock; ties are broken without a global counter. |
 | M10-D11 | One event channel; a `tunn:rooms` (`room → rev`) hash is the snapshot, read with `HGETALL`; `PUB/SUB` is best-effort and reconnect reconciles against the hash. | Gives resync a cheap O(rooms) full-snapshot query without `SCAN`; the hash is the revision source. |
 | M10-D12 | A pairing approval is an **ordinary room change** (member added); there is no pairing-specific event. Kicks and wakeups are reactions to `room.<id>.changed`, computed locally. | One membership event covers node add/remove and device pairing; nothing pairing-specific, matching how `bump()` already works. |
-| M10-D13 | `local` is an **explicit default provider** (in-memory), selected when `TUNN_REDIS_URL` is unset. | Mirrors M9's `disk` default; "no Redis" is a provider, not a special case. |
+| M10-D13 | There is **no `local` provider**; `TUNN_REDIS_URL` set/unset is the only switch, and pairing is a consumer of it like any other. | Removes a provider taxonomy nobody configures; matches M10-D7. |
