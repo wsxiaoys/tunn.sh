@@ -65,6 +65,35 @@ gh pr create --base master --title "..." --body "..."
 Report the PR URL and **stop** — no merge, no deploy. Keep the PR body honest
 about anything unverified.
 
+### Demos (optional)
+
+For a user-visible flow, do an ad-hoc **visual check**: run the real thing by
+hand and record a short **GIF** so reviewers can watch it too. This is the
+implementer's check — not test code. Drive a throwaway local relay with
+throwaway keys — never a real room or key:
+
+```sh
+scripts/rec-tmux.sh <session> /tmp/demo.cast         # record an attached tmux session
+scripts/cast-to-gif.sh /tmp/demo.cast /tmp/demo.gif  # asciicast → GIF
+```
+
+Give each actor (relay, admin TUI, joining node) its own tmux pane, then detach
+the client to finish. Keep it small (≲1–2 MB); `agg` already trims idle time.
+
+**Attach the GIF to the PR — do not commit binaries to the repo.** This repo is
+private, so GitHub's own raw/release/gist URLs won't render in the PR (camo
+fetches them unauthenticated and gets 404). Either drag the GIF into the PR
+body, or upload it to a public image host and embed the URL:
+
+```sh
+curl -sF reqtype=fileupload -F fileToUpload=@/tmp/demo.gif https://catbox.moe/user/api.php   # permanent
+curl -sF 'files[]=@/tmp/demo.gif' 'https://uguu.se/upload?output=text'                        # 48 h
+curl -sF file=@/tmp/demo.gif https://x0.at                                                    # size-based expiry
+```
+
+Each prints a direct `image/gif` URL; embed it as
+`![demo](https://files.catbox.moe/<id>.gif)`.
+
 ### Merging (only when told)
 
 `gh pr merge <n> --rebase`. From a worktree its local step can error because
