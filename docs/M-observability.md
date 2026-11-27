@@ -96,7 +96,7 @@ tunn:edge:<id>:stats   JSON, EX 30, written in refresh()'s TxPipelined
     "spliced_in":  2,                      // callers on another edge, node here
     "spliced_out": {"8e020da7611e38": 4}   // callers here, node on <edge_id>
   },
-  "bytes":   {"in": 18233, "out": 940211}, // relayed since the last tick
+  "bytes":   {"in": 18233, "out": 940211}, // optional; Fly edge metrics cover throughput
   "rejects": {"auth": 1, "offline": 0, "unavailable": 0, "splice": 0}
 }
 ```
@@ -109,9 +109,12 @@ tunn:edge:<id>:stats   JSON, EX 30, written in refresh()'s TxPipelined
   `splicedOut` gains a per-peer breakdown; reject reasons gain counters at the
   points that already return `ErrOffline` / `ErrUnavailable` / auth failures.
   All are `atomic.Int64` alongside the existing ones.
-- **Byte deltas** are swapped out (`Swap(0)`) at the tick. A tick that fails
-  to write loses that interval's bytes — acceptable: the panel shows rates,
-  not billing.
+- **Byte deltas are optional.** Fleet-level throughput already comes free from
+  Fly's `fly_edge_data_in` / `_out` (P2), so the `bytes` field is dropped from
+  the first cut. Keep it only if per-node / per-room relay bytes are wanted —
+  the one thing Fly's aggregate edge metrics cannot attribute. Deltas are
+  swapped out (`Swap(0)`) at the tick; a failed write loses that interval,
+  which is fine for a rate display.
 - **Cost:** one `SET … EX 30` per edge per 10 s, inside an existing
   transaction — no extra round trip; ~8.6k commands/day per edge.
 
@@ -218,8 +221,9 @@ scrape works. Ours sit behind one anycast IP and are reachable individually
 only on 6PN — but on Fly that does not matter: Fly's managed Prometheus
 scrapes each Machine's `[metrics]` port from inside, and the built-in
 `fly_edge_*` / `fly_instance_*` series need no endpoint at all. The topology
-panel still never scrapes; only the P2 metrics pipeline does, and only through
-the platform.
+panel still never scrapes; the P2 metrics pipeline is platform-side only (Fly
+collects the built-ins, and scrapes a Machine's `[metrics]` port if one is ever
+added).
 
 ### Best-practice checklist
 
@@ -249,8 +253,7 @@ Each phase ships on its own and is useful without the next.
   this edge's own record from RAM, so the single-binary path gets a one-edge
   view with no Redis.
 - Operator: a network section in `ssh tunn.sh info` and the admin TUI — edges
-  by region, nodes held, live streams (local / spliced in / out), bytes/s,
-  rejects.
+  by region, nodes held, live streams (local / spliced in / out), rejects.
 - Room admin: per-node edge/region and live counters via the lease (also
   closes M-edge-network Phase 4's "surface `region` / `edge_id` in
   `NodeInfo`").
@@ -259,7 +262,8 @@ Each phase ships on its own and is useful without the next.
 
 ### P1: live global topology view
 - Render the snapshot as a read-only graph: edges (grouped by region), nodes on
-  each, rooms, splice links weighted by stream count and bytes/s.
+  each, rooms, splice links weighted by stream count (bytes come from Fly's
+  edge metrics, not the snapshot).
 - Drive refresh from the existing event bus: `Mesh.Watch()` already wakes UIs
   on `node.online` / `node.offline` / `room.changed`; the stats tick adds a
   periodic wake. Node moves are instant, counters update every 10 s.
@@ -270,48 +274,41 @@ Each phase ships on its own and is useful without the next.
   pool already times dials), per-room stream counts for the operator view.
 - No history, no alerting. A short in-memory window for sparklines at most.
 
-### P2: time series and alerting (separate product)
+### P2: fleet health — use Fly's built-ins first (no code)
 
-The scope here is deliberately small, because Fly.io already runs most of it
-for us (verified, `fly.io/docs/monitoring/metrics/`):
+Fleet health for the first cut is **entirely Fly's managed stack**; we build
+nothing (verified, `fly.io/docs/monitoring/metrics/`):
 
-- **Managed Prometheus + Grafana, free, zero code.** Fly stores a managed
+- **Managed Prometheus + Grafana, free.** Fly stores a managed
   VictoriaMetrics-backed Prometheus (`https://api.fly.io/prometheus/<org>/`,
   ~15 d retention) and ships Grafana with dashboards at `fly-metrics.net`.
   Every Machine already publishes `fly_edge_*` (`data_in` / `data_out` bytes,
   `tcp_connects` / `disconnects`, `tls_handshake_*`, `http_response_time`, by
   `region` / `host`), `fly_app_*`, `fly_instance_*` (CPU / memory / load / disk
-  / net / fd), and `fly_instance_exit_oom`. **The resource/USE half and the
-  per-edge network throughput are already there** — do not re-instrument them.
-- **App-level RED only.** What Fly cannot know: connects by kind, rejects by
-  reason, splice dial latency, Redis call latency/errors, drain duration.
-  Expose a plain Prometheus text endpoint — **no OTel SDK, no collector** — and
-  let Fly scrape it via `[metrics] port = …` in `fly.toml` (15 s interval).
-  `prometheus/client_golang` is the whole dependency.
-- **No-op by default.** The listener starts only when configured, so the
-  single-binary / non-Fly path is unaffected and any Prometheus can scrape it.
-  OTel is an option only if tracing or vendor portability is ever wanted — not
-  needed for a dashboard.
-- **Fly limits to respect:** a 16 MB scrape-response cap, and Fly may drop
-  high-cardinality custom metrics (both reinforce the label discipline below);
-  Fly auto-adds `app` / `region` / `host` / `instance` labels and **overwrites
-  same-named custom labels**, so name ours `edge_id`, never `region`.
-- **Alerting is the one thing Fly does not provide.** There is no built-in
-  alerting; run Grafana alerts against the Fly Prometheus endpoint (or federate
-  into our own Prometheus + Alertmanager). Logs are already handled: stdout →
-  Vector → NATS, `fly logs` / Logs API / 7-day Grafana log search, no shipping
-  to build.
-- Names `tunn_<subsystem>_<name>`; the only per-instance label is `edge_id`
-  (cf. LiveKit's `ConstLabels{node_id, node_type}`). Per-room and per-stream
-  detail stays in the topology snapshot.
-- Dashboards, SLOs and alert rules live in Grafana, not in tunn.sh. The P1
-  panel does not grow history or alerts.
+  / net / fd) and `fly_instance_exit_oom`. Resource/USE and per-edge network
+  throughput are already there — **configure and read them, re-instrument
+  nothing.**
+- **Alerting is the one thing Fly does not provide** — there is no built-in
+  alerting, so run Grafana alerts against the Fly Prometheus endpoint (or
+  federate into our own Prometheus + Alertmanager). Logs are already handled:
+  stdout → Vector → NATS, `fly logs` / Logs API / 7-day Grafana log search.
+- **No custom metrics endpoint in the first cut.** App-level RED (connects by
+  kind, rejects by reason, splice dial latency, Redis latency/errors, drain
+  duration) is deferred: add it only when a question Fly's built-ins cannot
+  answer actually appears. When it does, it is a plain Prometheus text endpoint
+  that Fly scrapes via `[metrics] port = …` — **never an OTel SDK or collector**
+  — no-op by default so the single-binary / non-Fly path is unaffected.
+- When that endpoint arrives, respect Fly's limits: a 16 MB scrape-response
+  cap; high-cardinality custom metrics may be dropped; Fly auto-adds `app` /
+  `region` / `host` / `instance` and **overwrites same-named custom labels**, so
+  name ours `edge_id`, never `region`. Names would be `tunn_<subsystem>_<name>`,
+  the only per-instance label `edge_id` (cf. LiveKit's
+  `ConstLabels{node_id, node_type}`); per-room / per-stream detail stays in the
+  topology snapshot.
 
-**Corollary:** since `fly_edge_data_in` / `fly_edge_data_out` already give each
-edge's byte throughput for free, P0's `stats` record does not need its own byte
-counters — it can focus on what Fly cannot see (live streams, splices, node
-counts). Keep the byte deltas only if the panel must show relay bytes
-distinctly from proxy bytes.
+**Corollary:** `fly_edge_data_in` / `_out` already give each edge's byte
+throughput, so P0's `stats` record drops its own byte counters (kept optional)
+and focuses on what Fly cannot see — live streams, splices, node counts.
 
 ---
 
@@ -326,7 +323,7 @@ distinctly from proxy bytes.
 | Byte counters | per-interval deltas | cumulative counters need per-boot epochs to diff across restarts; the panel only needs rates |
 | Room-scoped counters | in the node lease | room ids in the fleet record would leak cross-room data to anyone reading it |
 | Live updates | existing event bus + WebSocket control channel | SSE or a new endpoint is a second auth surface |
-| Fleet health | Fly managed Prometheus + Grafana (free) + a small `tunn_*` endpoint; OTel optional | a hand-built time-series backend and UI, or an OTel SDK with no consumer |
+| Fleet health | Fly's built-in metrics + managed Grafana, first; custom `tunn_*` endpoint deferred | a hand-built time-series backend and UI, or an OTel SDK with no consumer |
 | Metric labels | `edge_id`, `region`, reason enums only | per-room/stream labels explode cardinality and leak room data into the metrics pipeline |
 
 ---
@@ -342,8 +339,11 @@ distinctly from proxy bytes.
   exporter.
 - **No mandatory Prometheus / OTel / Redis for the single-binary path.**
   Metrics are a no-op by default; the topology view degrades to this edge.
-- **No OTel SDK / collector / tracing by default.** Fly scrapes a plain
-  Prometheus endpoint; OTel is a future option, not a dependency.
+- **No custom metrics endpoint in the first cut.** Fleet health is Fly's
+  built-in metrics read through managed Grafana; a `tunn_*` Prometheus endpoint
+  is added only if a question Fly cannot answer actually appears.
+- **No OTel SDK / collector / tracing.** If a custom endpoint is ever added it
+  is plain Prometheus text; OTel is a future option, not a dependency.
 - **No payload inspection.** Metadata only; the blind-relay invariant and
   `deps_test.go` stand.
 - **No panel that bypasses key scoping.** Operator access is an SSH key;
