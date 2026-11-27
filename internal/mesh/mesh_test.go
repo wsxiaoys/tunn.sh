@@ -323,6 +323,59 @@ func TestUpdateMember(t *testing.T) {
 	}
 }
 
+// A key already in the room — the admin's own key, typically — is upgraded to
+// a node in place: same member, same name, admin kept.
+func TestEnrollExistingAdminBecomesNode(t *testing.T) {
+	f := newFixture(t)
+	room, _ := f.m.Store.Room(f.room)
+	before, ok := room.MemberByKey(f.admin)
+	if !ok {
+		t.Fatal("fixture has no admin member")
+	}
+
+	mem, err := f.m.Enroll(f.room, f.admin)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if !mem.Node || !mem.Admin || !mem.Reachable {
+		t.Fatalf("enrolled admin: %+v", mem)
+	}
+	if mem.Name != before.Name || mem.Key != f.admin {
+		t.Fatalf("enroll must keep the member's identity: %+v", mem)
+	}
+	room, _ = f.m.Store.Room(f.room)
+	if len(room.Members) != 4 {
+		t.Fatalf("enroll must not add a member: %+v", room.Members)
+	}
+	if r, m, ok := f.m.Store.Lookup(f.admin); !ok || r.ID != f.room || !m.Node || !m.Admin {
+		t.Fatalf("stored member: room %s member %+v ok %v", r.ID, m, ok)
+	}
+}
+
+// A key that belongs to another room cannot be enrolled: one key, one room.
+func TestEnrollKeyOfAnotherRoom(t *testing.T) {
+	f := newFixture(t)
+	other := newKey(t)
+	if _, err := f.m.Store.CreateRoom(other); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := f.m.Enroll(f.room, other); !errors.Is(err, store.ErrKeyTaken) {
+		t.Fatalf("cross-room enroll: %v", err)
+	}
+}
+
+// A fresh key still becomes a node-only member.
+func TestEnrollFreshKeyIsNodeOnly(t *testing.T) {
+	f := newFixture(t)
+	mem, err := f.m.Enroll(f.room, newKey(t))
+	if err != nil {
+		t.Fatal(err)
+	}
+	if !mem.Node || !mem.Reachable || mem.Admin || mem.Device {
+		t.Fatalf("fresh enroll: %+v", mem)
+	}
+}
+
 // An automatically named node is renamed after its hostname on first connect.
 func TestFirstConnectNamesNode(t *testing.T) {
 	f := newFixture(t)

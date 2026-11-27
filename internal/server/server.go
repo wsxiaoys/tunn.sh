@@ -377,7 +377,10 @@ func (s *Server) cmdConnect(sess ssh.Session) int {
 		// not burn the invite code.
 		fmt.Fprint(sess, bootstrapScript(s.Public, s.clients, opts))
 		return 0
-	case !ok && opts.code != "":
+	case opts.code != "":
+		// A code may be redeemed by an unknown key, or by a key already in
+		// the room as an admin (this grants it node access too). Enroll
+		// decides.
 		return s.cmdInvite(sess, key, opts)
 	}
 	// An unknown key without a code, or a key that is not a node (an

@@ -530,10 +530,24 @@ func (m *Mesh) AddDevice(roomID, key, label string) (store.Member, error) {
 	return mem, nil
 }
 
-// Enroll authorizes key as a node-only member (M7): the invite flow's approve
-// step. An empty name is derived and refined from the node's hostname on its
-// first tunnel, like any node added in the TUI.
+// Enroll authorizes key as a node (M7): the invite flow's approve step. An
+// unknown key becomes a node-only member whose empty name is derived and
+// refined from the node's hostname on its first tunnel, like any node added in
+// the TUI. A key already in the same room — the admin's own key, typically —
+// gains node access and keeps its name and its other access.
 func (m *Mesh) Enroll(roomID, key string) (store.Member, error) {
+	if room, mem, ok := m.Store.Lookup(key); ok {
+		if room.ID != roomID {
+			return store.Member{}, store.ErrKeyTaken
+		}
+		// An existing same-room member (an admin, typically) gains node
+		// access while keeping its other access. A device key cannot become
+		// a node: Access.valid drops Node when Device is set, so the caller's
+		// post-check in cmdInvite still fails cleanly.
+		a := mem.Access
+		a.Node, a.Reachable = true, true
+		return m.UpdateMember(roomID, mem.Name, mem.Name, a)
+	}
 	// A joined node is shared with peer nodes by default (M7).
 	return m.AddMember(roomID, key, "", store.Access{Node: true, Reachable: true})
 }
