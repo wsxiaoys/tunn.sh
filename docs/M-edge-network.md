@@ -218,9 +218,9 @@ plaintext.
 Each phase leaves `tunn.sh` working and deployable.
 
 ### Phase 0: Stateless Edge Prep (Still 1 Host)
-- Load `host_ed25519` from an env var / secret (e.g. `TUNN_HOST_KEY`) in
-  addition to `--key <file>`, so machines can boot with the same SSH host key
-  without a local volume.
+- ✅ **Landed:** load `host_ed25519` from an env var / secret
+  (`TUNN_HOST_KEY`) in addition to `--key <file>`, so machines can boot with
+  the same SSH host key without a local volume.
 - Define narrow interfaces around `internal/store`, `internal/pair`, and the
   cluster-facing seams of `internal/mesh` (node directory, event bus, remote
   stream opener).

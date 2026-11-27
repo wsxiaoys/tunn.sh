@@ -8,7 +8,9 @@
 #   TUNN_PUBLIC   host[:port] clients use to reach this server (default tunn.sh)
 #   TUNN_ADDR     listen address (default :2222)
 #   TUNN_ROOMS    directory of room-<id>.json files (default /data/rooms)
-#   TUNN_KEY      SSH host private key (default /data/host_ed25519)
+#   TUNN_KEY      SSH host private key file (default /data/host_ed25519)
+#   TUNN_HOST_KEY SSH host private key as inline OpenSSH/PEM text; when set,
+#                 no key file and no volume is needed (TUNN_KEY is ignored)
 #   TUNN_CLIENTS  directory of tunn-<os>-<arch> clients (default: image path)
 #
 # relay.tunn.sh (browsers, PLAN-M4):
@@ -27,10 +29,11 @@ if [ -z "${TUNN_PUBLIC:-}" ]; then
 	TUNN_PUBLIC=tunn.sh
 fi
 
-# The host key and the rooms live on the volume. Booting without it is silent
-# data loss, so say so loudly instead of failing later.
+# The rooms live on the volume, and the host key too unless TUNN_HOST_KEY
+# passes it inline. Booting without the volume is silent data loss, so say so
+# loudly instead of failing later.
 if command -v mountpoint >/dev/null 2>&1 && ! mountpoint -q /data; then
-	echo "tunn.sh: WARNING: /data is not a mount point; the host key and rooms will not survive a redeploy" >&2
+	echo "tunn.sh: WARNING: /data is not a mount point; ${TUNN_ROOMS:-/data/rooms} will not survive a redeploy" >&2
 fi
 
 set -- --web-addr "${TUNN_WEB_ADDR-:8080}" "$@"
@@ -39,10 +42,16 @@ set -- --web-addr "${TUNN_WEB_ADDR-:8080}" "$@"
 [ -n "${TUNN_WEB_ORIGIN:-}" ] && set -- --web-origin "$TUNN_WEB_ORIGIN" "$@"
 [ -n "${TUNN_WEB_IP_HEADER:-}" ] && set -- --web-ip-header "$TUNN_WEB_IP_HEADER" "$@"
 
+# An inline host key needs no file: the server reads TUNN_HOST_KEY itself, so
+# --key (which would be a second, conflicting source) must not be passed.
+if [ -n "${TUNN_HOST_KEY:-}" ]; then
+	set -- --rooms "${TUNN_ROOMS:-/data/rooms}" "$@"
+else
+	set -- --rooms "${TUNN_ROOMS:-/data/rooms}" --key "${TUNN_KEY:-/data/host_ed25519}" "$@"
+fi
+
 exec /usr/local/bin/tunn.sh \
 	--addr "${TUNN_ADDR:-:2222}" \
-	--rooms "${TUNN_ROOMS:-/data/rooms}" \
-	--key "${TUNN_KEY:-/data/host_ed25519}" \
 	--clients "${TUNN_CLIENTS:-/usr/local/share/tunn/clients}" \
 	--public "$TUNN_PUBLIC" \
 	"$@"

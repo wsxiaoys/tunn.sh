@@ -18,6 +18,7 @@ import (
 	"os/exec"
 	"path/filepath"
 	"runtime"
+	"strconv"
 	"strings"
 	"sync"
 	"syscall"
@@ -94,6 +95,40 @@ func freePort(t *testing.T) int {
 	}
 	defer l.Close()
 	return l.Addr().(*net.TCPAddr).Port
+}
+
+// startServer runs the server binary with args (and any extra env), capturing
+// its log, and waits until it accepts connections on port. It is stopped with
+// the test.
+func startServer(t *testing.T, log *syncBuf, port int, env []string, args ...string) {
+	t.Helper()
+	srv := exec.Command(serverBin, args...)
+	if env != nil {
+		srv.Env = append(os.Environ(), env...)
+	}
+	srv.Stdout, srv.Stderr = log, log
+	if err := srv.Start(); err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(func() {
+		srv.Process.Signal(syscall.SIGTERM)
+		srv.Wait()
+		if t.Failed() {
+			t.Logf("server log:\n%s", log)
+		}
+	})
+	deadline := time.Now().Add(10 * time.Second)
+	for {
+		c, err := net.Dial("tcp", fmt.Sprintf("127.0.0.1:%d", port))
+		if err == nil {
+			c.Close()
+			return
+		}
+		if time.Now().After(deadline) {
+			t.Fatalf("server did not start:\n%s", log)
+		}
+		time.Sleep(50 * time.Millisecond)
+	}
 }
 
 // waitGrace bounds how long a harness command may keep its stdout/stderr pipes
@@ -249,30 +284,7 @@ Host *
 	if web {
 		args = append(args, "--web-addr", fmt.Sprintf("127.0.0.1:%d", m.web), "--web-origin", webOrigin)
 	}
-	srv := exec.Command(serverBin, args...)
-	srv.Stdout, srv.Stderr = srvLog, srvLog
-	if err := srv.Start(); err != nil {
-		t.Fatal(err)
-	}
-	t.Cleanup(func() {
-		srv.Process.Signal(syscall.SIGTERM)
-		srv.Wait()
-		if t.Failed() {
-			t.Logf("server log:\n%s", srvLog)
-		}
-	})
-	deadline := time.Now().Add(10 * time.Second)
-	for {
-		c, err := net.Dial("tcp", fmt.Sprintf("127.0.0.1:%d", m.port))
-		if err == nil {
-			c.Close()
-			break
-		}
-		if time.Now().After(deadline) {
-			t.Fatalf("server did not start:\n%s", srvLog)
-		}
-		time.Sleep(50 * time.Millisecond)
-	}
+	startServer(t, srvLog, m.port, nil, args...)
 	return m
 }
 
@@ -779,6 +791,76 @@ func TestLoopbackForward(t *testing.T) {
 		}
 		time.Sleep(100 * time.Millisecond)
 	}
+}
+
+// A node's known_hosts pins the server's host key, so two servers booted from
+// the same TUNN_HOST_KEY (with no key file on disk) must present the identical
+// key — a stateless edge cannot mint its own.
+func TestHostKeyInlineStateless(t *testing.T) {
+	keyscan, err := exec.LookPath("ssh-keyscan")
+	if err != nil {
+		t.Skip("ssh-keyscan not found")
+	}
+	// Generate a key, then keep only its text: the servers get no file.
+	gen := t.TempDir()
+	keyPath := filepath.Join(gen, "host_ed25519")
+	run(t, "ssh-keygen", "-t", "ed25519", "-N", "", "-q", "-C", "", "-f", keyPath)
+	pem, err := os.ReadFile(keyPath)
+	if err != nil {
+		t.Fatal(err)
+	}
+	pub, err := os.ReadFile(keyPath + ".pub")
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := os.RemoveAll(gen); err != nil {
+		t.Fatal(err)
+	}
+
+	ports := []int{freePort(t), freePort(t)}
+	dirs := []string{t.TempDir(), t.TempDir()}
+	for i, port := range ports {
+		log := &syncBuf{}
+		startServer(t, log, port, []string{"TUNN_HOST_KEY=" + string(pem)},
+			"--addr", fmt.Sprintf("127.0.0.1:%d", port),
+			"--rooms", dirs[i],
+			"--public", "tunn.sh")
+	}
+
+	want := strings.Join(strings.Fields(string(pub))[:2], " ")
+	for i, port := range ports {
+		if got := scanHostKey(t, keyscan, port); got != want {
+			t.Fatalf("server %d presents %q; want %q", i, got, want)
+		}
+		// Nothing was written: that is what makes the boot stateless.
+		entries, err := os.ReadDir(dirs[i])
+		if err != nil {
+			t.Fatal(err)
+		}
+		for _, e := range entries {
+			if strings.Contains(e.Name(), "host_ed25519") {
+				t.Fatalf("server %d wrote a host key file: %s", i, e.Name())
+			}
+		}
+	}
+}
+
+// scanHostKey returns "<type> <base64>" for the ed25519 host key on port.
+func scanHostKey(t *testing.T, keyscan string, port int) string {
+	t.Helper()
+	ctx, cancel := context.WithTimeout(context.Background(), 15*time.Second)
+	defer cancel()
+	out, err := boundedCmd(ctx, keyscan, "-T", "5", "-t", "ed25519", "-p", strconv.Itoa(port), "127.0.0.1").Output()
+	if err != nil {
+		t.Fatalf("ssh-keyscan -p %d: %v", port, err)
+	}
+	for _, line := range strings.Split(string(out), "\n") {
+		if f := strings.Fields(line); len(f) == 3 && f[1] == "ssh-ed25519" {
+			return f[1] + " " + f[2]
+		}
+	}
+	t.Fatalf("ssh-keyscan -p %d found no ed25519 host key:\n%s", port, out)
+	return ""
 }
 
 // TestBoundedCommand is the regression guard for the M5 CI hang: a direct
