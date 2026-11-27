@@ -265,7 +265,39 @@ Each phase leaves `tunn.sh` working and deployable.
   revocation mid-session.
 
 ### Phase 4: Multi-Region Rollout & Operations
-- Deploy to initial hub regions (e.g., `nrt`, `iad`, `fra`) with zero volumes.
+
+**Rolled out 2026-11-27: four regions, one machine each — `fra`, `sin`, `nrt`,
+`sjc`** (answering §7-Q4 below). Why these four: `sin` is the operator's own
+**egress PoP** (a mainland-China laptop behind a Singapore VPN), `sjc` sits next
+to the California node `tinybox`, `nrt` is kept so one edge still has the
+control plane (the single Redis primary) locally, and `fra` covers Europe,
+which had nothing.
+
+- **Rollout mechanics:** `fly machine clone <nrt machine id> --region <r>` for
+  the new regions, plus `fly scale count 1 --region nrt` — **no `fly deploy`**.
+  Every machine kept the same image digest, `stop_config {timeout 30s, signal
+  SIGTERM}` and the fleet-wide `TUNN_EDGE_ADDR=auto`, each resolving its **own**
+  6PN: four distinct `inter-edge:` addresses. Room and node leases were
+  untouched throughout.
+- **Zero volumes achieved:** the `tunn_data` volume (1 GB, `nrt`, unattached
+  since the Redis cutover) was destroyed; the app has no volumes.
+- **Measured: Fly routes a connection to the nearest region, not a fixed one.**
+  Driving `ssh tunn.sh+tinybox` from the Singapore-routed laptop, the `sin` edge
+  served **10/10** connects (`fra`/`nrt` logged none) and spliced to `sjc`, which
+  held `tinybox`'s tunnel; the laptop's own node tunnel landed on `sin`. The
+  anycast PoP is BGP-chosen; the *machine* is nearest-region.
+- **Measured failure, and the reason the retry work exists:** 1 connect in ~12
+  failed — the holding edge (`sjc`) ran the splice re-check `Store.Lookup`
+  against the `nrt` Redis, got `(i/o timeout)`, and answered `unavailable`, so
+  the caller saw `channel 0: open failed: connect failed: the room directory is
+  unavailable; try again shortly`. That is fail-closed and honest (M11-D29) but
+  a hard user-visible failure. A **bounded retry of the read** is the chosen
+  direction; it is not fixed.
+- **Multi-region is not a speed-up for the operator's own pair.** Singapore-VPN
+  ↔ California measured **no change** (about 3.2–3.4 s per connect before and
+  after), because `nrt` already sits near the great circle. The honest wins are
+  pairs whose relay is off-path today (Europe↔Europe, US↔US), local handshakes,
+  and region-level resilience.
 - Graceful drain on `SIGTERM`: stop accepting new connections, close node
   tunnels cleanly so nodes auto-reconnect to a healthy edge within ~1s.
   **Landed:** listeners close, live streams (on held nodes, and caller streams
@@ -276,11 +308,11 @@ Each phase leaves `tunn.sh` working and deployable.
 - Decide whether `internal/web`'s pairing rate limiter stays per-edge or moves
   to shared KV.
 
-### Phase 5 (Optional Synergy): P2P / Direct Paths
-- Pairs directly with [`BACKLOG.md`](BACKLOG.md#p2p--nat-traversal): the
-  distributed control plane doubles as the signaling plane, and the regional
-  edges act as low-latency fallback relays whenever symmetric NAT or blocked
-  UDP prevents direct hole punching.
+### Phase 5: none — P2P / direct paths were dropped
+
+There is no Phase 5: P2P / NAT traversal was dropped 2026-11-26, so the
+signaling-plane synergy this phase described does not exist — see
+[`BACKLOG.md`](BACKLOG.md#p2p--nat-traversal--dropped).
 
 ---
 
@@ -323,9 +355,9 @@ Benefits of this split:
    edge), not by the hop; 6PN is org-scoped, so any org machine can reach the
    listener. Multi-edge is Fly-dependent for now. See
    [`PLAN-M11.md`](PLAN-M11.md) M11-D1/D2.
-4. **Initial region footprint:** Start with 2–3 regions (`nrt` + `iad` + `fra`)
-   with 1 machine each, or 2 machines in primary + 1 per secondary region for
-   in-region zero-downtime deploys?
-   *Partly answered (2026-11-27)* — primary-region HA first: two machines in
-   the current region (Phase 3, [`PLAN-M11.md`](PLAN-M11.md) M11-D21); region
-   spread is deferred to Phase 4.
+4. **Initial region footprint:** *Answered (2026-11-27)* — **four regions, one
+   machine each: `fra`, `sin`, `nrt`, `sjc`**, rolled out 2026-11-27. `sin` is
+   the operator's own egress PoP (a mainland-China laptop behind a Singapore
+   VPN), `sjc` sits next to the California node `tinybox`, `nrt` is kept so one
+   edge still has the control plane (the single Redis primary) locally, and
+   `fra` covers Europe, which had nothing. See Phase 4.
