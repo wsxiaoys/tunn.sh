@@ -1,0 +1,219 @@
+package interedge
+
+import (
+	"bufio"
+	"errors"
+	"io"
+	"net"
+	"strings"
+	"testing"
+	"time"
+)
+
+// listen starts edge id's listener on a free loopback port.
+func listen(t *testing.T, id string) *Listener {
+	t.Helper()
+	l, err := Listen(freeAddr(t), id)
+	if err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(func() { l.Close() })
+	return l
+}
+
+// freeAddr is a loopback address with a port nothing listens on.
+func freeAddr(t *testing.T) string {
+	t.Helper()
+	ln, err := net.Listen("tcp", "127.0.0.1:0")
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer ln.Close()
+	return ln.Addr().String()
+}
+
+func waitFor(t *testing.T, what string, cond func() bool) {
+	t.Helper()
+	deadline := time.Now().Add(2 * time.Second)
+	for !cond() {
+		if time.Now().After(deadline) {
+			t.Fatalf("timed out waiting for %s", what)
+		}
+		time.Sleep(5 * time.Millisecond)
+	}
+}
+
+// The listener binds exactly the address it is given; loopback is allowed.
+// A wildcard host or a missing/zero port is refused before binding.
+func TestCheckAddr(t *testing.T) {
+	for _, ok := range []string{"127.0.0.1:7443", "[::1]:7443", "[fdaa:0:1::2]:7443", "edge.internal:7443"} {
+		if err := CheckAddr(ok); err != nil {
+			t.Errorf("CheckAddr(%q) = %v; want ok", ok, err)
+		}
+	}
+	for _, bad := range []string{":7443", "0.0.0.0:7443", "[::]:7443", "[0:0:0:0:0:0:0:0]:7443",
+		"127.0.0.1", "127.0.0.1:0", "127.0.0.1:http", ""} {
+		if err := CheckAddr(bad); err == nil {
+			t.Errorf("CheckAddr(%q) = nil; want an error", bad)
+		}
+	}
+	if _, err := Listen("0.0.0.0:7443", "a"); err == nil || !strings.Contains(err.Error(), "wildcard") {
+		t.Fatalf("Listen on a wildcard: err = %v; want refused", err)
+	}
+}
+
+func TestListenBindsGivenAddress(t *testing.T) {
+	addr := freeAddr(t)
+	l, err := Listen(addr, "a")
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer l.Close()
+	if got := l.Addr().String(); got != addr {
+		t.Fatalf("bound %s; want %s", got, addr)
+	}
+}
+
+// A dialer and a listener complete the hello: each learns the other's edge
+// id, the yamux session works, and later uses reuse the pooled session.
+func TestPoolDialsAndReuses(t *testing.T) {
+	l := listen(t, "b")
+	p := NewPool("a")
+	defer p.Close()
+	addr := l.Addr().String()
+
+	s1, err := p.Session(addr)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if s1.Edge != "b" {
+		t.Fatalf("peer edge = %q; want b", s1.Edge)
+	}
+	if _, err := s1.Ping(); err != nil {
+		t.Fatalf("ping over the inter-edge session: %v", err)
+	}
+	s2, err := p.Session(addr)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if s2 != s1 {
+		t.Fatal("second use dialed a new session; want the pooled one")
+	}
+	if n := l.Accepted(); n != 1 {
+		t.Fatalf("listener accepted %d sessions; want 1", n)
+	}
+}
+
+// An unknown hello version is refused: the listener closes the connection
+// without answering.
+func TestListenerRefusesUnknownVersion(t *testing.T) {
+	l := listen(t, "b")
+	c, err := net.Dial("tcp", l.Addr().String())
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer c.Close()
+	if err := writeHello(c, hello{Version: Version + 1, Edge: "a"}); err != nil {
+		t.Fatal(err)
+	}
+	_ = c.SetReadDeadline(time.Now().Add(2 * time.Second))
+	if b, err := io.ReadAll(c); err != nil || len(b) != 0 {
+		t.Fatalf("listener answered %q (err %v); want the connection closed", b, err)
+	}
+	if n := l.Accepted(); n != 0 {
+		t.Fatalf("listener accepted %d sessions; want 0", n)
+	}
+}
+
+// The dialer refuses a peer answering with an unknown version.
+func TestPoolRefusesUnknownVersion(t *testing.T) {
+	ln, err := net.Listen("tcp", "127.0.0.1:0")
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer ln.Close()
+	go func() {
+		c, err := ln.Accept()
+		if err != nil {
+			return
+		}
+		defer c.Close()
+		_, _ = readHello(bufio.NewReader(c))
+		_ = writeHello(c, hello{Version: Version + 1, Edge: "b"})
+		_, _ = io.Copy(io.Discard, c)
+	}()
+	_, err = NewPool("a").Session(ln.Addr().String())
+	if err == nil || !strings.Contains(err.Error(), "unsupported version") {
+		t.Fatalf("err = %v; want an unsupported version", err)
+	}
+}
+
+// A dropped peer is redialed: once its session ends, the next use dials a
+// new one instead of handing out the dead session.
+func TestPoolRedialsDroppedPeer(t *testing.T) {
+	addr := freeAddr(t)
+	l, err := Listen(addr, "b")
+	if err != nil {
+		t.Fatal(err)
+	}
+	p := NewPool("a")
+	defer p.Close()
+	s1, err := p.Session(addr)
+	if err != nil {
+		t.Fatal(err)
+	}
+	l.Close() // the peer goes away
+	waitFor(t, "pooled session closed", s1.IsClosed)
+
+	l2, err := Listen(addr, "b2") // and comes back
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer l2.Close()
+	s2, err := p.Session(addr)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if s2 == s1 || s2.IsClosed() || s2.Edge != "b2" {
+		t.Fatalf("got session %p (edge %q, closed %v); want a new session to b2", s2, s2.Edge, s2.IsClosed())
+	}
+	if _, err := s2.Ping(); err != nil {
+		t.Fatal(err)
+	}
+}
+
+// A peer that cannot be dialed is backed off: the next use fails at once
+// without dialing, and the pause grows per failure up to a ceiling.
+func TestPoolBacksOffFailedPeer(t *testing.T) {
+	addr := freeAddr(t) // nothing listens
+	p := NewPool("a")
+	if _, err := p.Session(addr); err == nil || errors.Is(err, ErrBackoff) {
+		t.Fatalf("first dial: err = %v; want a dial error", err)
+	}
+	if _, err := p.Session(addr); !errors.Is(err, ErrBackoff) {
+		t.Fatalf("immediate retry: err = %v; want ErrBackoff", err)
+	}
+	if backoff(1) != backoffMin || backoff(2) != 2*backoffMin || backoff(100) != backoffMax {
+		t.Fatalf("backoff = %v, %v, %v", backoff(1), backoff(2), backoff(100))
+	}
+}
+
+// Bytes the dialer sends right after its hello reach the yamux session, not
+// the hello reader's buffer.
+func TestHelloKeepsFollowingBytes(t *testing.T) {
+	a, b := net.Pipe()
+	defer a.Close()
+	defer b.Close()
+	go func() {
+		_ = writeHello(a, hello{Version: Version, Edge: "a"})
+		_, _ = a.Write([]byte("yamux"))
+	}()
+	r := bufio.NewReaderSize(b, maxHello)
+	if h, err := readHello(r); err != nil || h.Edge != "a" {
+		t.Fatalf("hello = %+v, %v", h, err)
+	}
+	buf := make([]byte, 5)
+	if _, err := io.ReadFull(bufConn{Conn: b, r: r}, buf); err != nil || string(buf) != "yamux" {
+		t.Fatalf("read %q, %v", buf, err)
+	}
+}

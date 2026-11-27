@@ -20,7 +20,8 @@ import (
 //
 //	tunn:node:<key>       lease JSON {edge_id, edge_addr, epoch, kinds}, EX 30
 //	tunn:edge:<id>:nodes  set of the node keys edge <id> holds, EX 30
-//	tunn:edge:<id>        edge <id>'s inter-edge dial address, EX 30
+//	tunn:edge:<id>        edge <id>'s inter-edge dial address, EX 30; absent
+//	                      when the edge has none (no --edge-addr)
 //	tunn:events           the one pub/sub channel, JSON {type, ...}; the
 //	                      redis store publishes room.changed on it, in the
 //	                      commit of the change (PLAN-M11 M11-D11)
@@ -64,7 +65,7 @@ func newEpoch() epoch {
 // nodeLease is the value of tunn:node:<key>: which edge holds the node.
 type nodeLease struct {
 	EdgeID   string   `json:"edge_id"`
-	EdgeAddr string   `json:"edge_addr"`
+	EdgeAddr string   `json:"edge_addr,omitempty"` // "" = the holder has no inter-edge listener
 	Epoch    epoch    `json:"epoch"`
 	Kinds    []string `json:"kinds"`
 }
@@ -151,6 +152,14 @@ func (d *redisDirectory) leaseJSON(n *Node, e epoch) []byte {
 	return b
 }
 
+// setEdgeAddr queues the refresh of tunn:edge:<id>, this edge's advertised
+// inter-edge address, in p. An edge without one advertises nothing.
+func (d *redisDirectory) setEdgeAddr(ctx context.Context, p redis.Pipeliner) {
+	if d.edgeAddr != "" {
+		p.Set(ctx, redisEdgeKey(d.edgeID), d.edgeAddr, leaseTTL)
+	}
+}
+
 // put registers n with a new epoch: its lease is overwritten to name this
 // edge, and a kick tells the edge holding an older registration to drop it.
 func (d *redisDirectory) put(n *Node) *Node {
@@ -168,7 +177,7 @@ func (d *redisDirectory) put(n *Node) *Node {
 		p.Set(ctx, redisNodeKey(n.Key), d.leaseJSON(n, e), leaseTTL)
 		p.SAdd(ctx, redisEdgeNodesKey(d.edgeID), n.Key)
 		p.Expire(ctx, redisEdgeNodesKey(d.edgeID), leaseTTL)
-		p.Set(ctx, redisEdgeKey(d.edgeID), d.edgeAddr, leaseTTL)
+		d.setEdgeAddr(ctx, p)
 		publishEvents(ctx, p,
 			meshEvent{Type: eventNodeOnline, Edge: d.edgeID, Key: n.Key, Epoch: e},
 			meshEvent{Type: eventNodeKick, Edge: d.edgeID, Key: n.Key, OlderThan: e})
@@ -289,7 +298,7 @@ func (d *redisDirectory) refresh() {
 			p.SAdd(ctx, redisEdgeNodesKey(d.edgeID), keys...)
 			p.Expire(ctx, redisEdgeNodesKey(d.edgeID), leaseTTL)
 		}
-		p.Set(ctx, redisEdgeKey(d.edgeID), d.edgeAddr, leaseTTL)
+		d.setEdgeAddr(ctx, p)
 		return nil
 	})
 	if err != nil {
@@ -415,8 +424,9 @@ func (b *redisBus) run(ctx context.Context) {
 // NewRedis returns a Mesh on st whose node directory and event bus are
 // shared through c with the other edges on the same Redis. edgeID names this
 // edge and must be the id st publishes room.changed with (store.NewRedis);
-// edgeAddr is its inter-edge dial address. Lease refresh and the event
-// subscription run until ctx is done.
+// edgeAddr is its inter-edge dial address ("" = none: no listener, nothing
+// advertised). Lease refresh and the event subscription run until ctx is
+// done.
 //
 // The event subscription keeps st's room cache current (PLAN-M11 §5.4):
 // another edge's room.changed is applied to the cache before the live

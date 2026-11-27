@@ -229,6 +229,9 @@ by the user (2026-11-27).
 | M11-D20 | Decided | **Inter-edge yamux stream window = 4 MB**, one named constant, set in M11.4. It is a **tunable constant, not a design decision**, like the lease TTL; tuning goes in `BACKLOG.md`. | Comfortably above yamux's 256 KB default over a cross-region RTT (window/RTT ≈ 27 MB/s at 150 ms). The node ↔ edge leg keeps the default window and can still cap a stream. |
 | M11-D21 | Decided | **Initial footprint: two machines in the current region** for M11.5. Multi-region stays Phase 4. This partly answers roadmap §7 Q4: primary-region HA first, region spread deferred. | M11.5 exists to prove the splice and the HA mechanics, not latency. Another region would pull cache and window sizing into M11 and make failures harder to attribute. |
 | M11-D22 | Decided (M11.2) | **The cache seam is the `Store` interface itself: `store.Cache` wraps `*store.Redis`**, and the split between the two reads is by method, not by caller. `Room(id)` is the display/reconciliation read and is served from RAM while live; `Lookup(key)` is the grant read and always revalidates (§5.3). Mutations pass through to the Redis store, which hands the cache each room it commits (its own edge's events are ignored by the mesh). `mesh.NewRedis` takes the `*store.Cache` and drives it from the one event subscription it already has: apply before `reconcileRoom`, `Unsubscribed` on a subscription error, `Resync` first on every (re)subscribe. | Every grant path §5.3 names — `Mesh.Resolve`, `web.signIn`, the SSH front door's device check, the TUI and command checks — already reads `Lookup`, and nothing grants from `Room`; so revalidation lives in one method and no caller changes. **Alternative rejected:** a separate `LookupFresh`/`Revalidate` on the interface, which would touch `Local` and every caller, and let a new grant path forget to call it. `Local` and the `local` path are untouched: no cache is built without `TUNN_REDIS_URL` (M11-D14). |
+| M11-D23 | Decided (M11.3; by the user) | **A wildcard `--edge-addr` stops startup**: an empty host (`:7443`), `0.0.0.0` or `::` is refused. So is a missing, named or zero port, the implementation's corollary of M11-D5's "explicit port, advertised verbatim" (an ephemeral port cannot be advertised). | The listener is unauthenticated by design (M11-D1/D2); binding every interface would expose it far past the private network. Fail loudly, never silently. |
+| M11-D24 | Decided (M11.3; by the user) | **`--edge-addr` with the `local` store (no `TUNN_REDIS_URL`) stops startup** with a message naming both. | With no shared directory there can be no peer, so a configured inter-edge address is a misconfiguration that would otherwise fail silently. Same rule as M11-D23. `TUNN_REDIS_URL` stays the only backend switch (M11-D14). |
+| M11-D25 | Decided (M11.3; by the user) | **The startup log line is `inter-edge: <addr>` when listening and `inter-edge: off` when not**, in the server's indented startup block. | One greppable line that states the setting an operator injects per machine (M11-D5). |
 
 ---
 
@@ -272,18 +275,23 @@ revision and exactly one event.
 passes; with `TUNN_REDIS_URL` unset nothing changes.
 
 ### M11.3 — Inter-edge listener, hello and pooled dialer (inert)
-- [ ] The edge address (M11-D5): `--edge-addr HOST:PORT`, bound and
+- [x] The edge address (M11-D5): `--edge-addr HOST:PORT`, bound and
       advertised verbatim. The entrypoint maps `TUNN_EDGE_ADDR` to the flag;
       it is not required. The startup log names `inter-edge: <addr>` or
-      `off`.
-- [ ] Because the listener is unauthenticated by design (M11-D2), it **binds
+      `off` (M11-D25); with the `local` store it stops startup (M11-D24).
+- [x] Because the listener is unauthenticated by design (M11-D2), it **binds
       only the address it was given and never a wildcard** — a wildcard bind
-      stops startup, and there is no entry in the public services.
-- [ ] Listener + hello (`version`, `edge`; informational, not
+      stops startup (M11-D23), and there is no entry in the public services.
+- [x] Listener + hello (`version`, `edge`; informational, not
       authentication), yamux server; pooled yamux client per peer with
-      keepalive and backoff.
-- [ ] Nothing opens a splice yet: `Resolve` is unchanged.
-- [ ] Unit tests:
+      keepalive and backoff (`internal/interedge`; streams opened on the
+      listener are closed at once until M11.4).
+- [x] Nothing opens a splice yet: `Resolve` is unchanged.
+- [x] Unit tests (`internal/interedge`, `internal/server/interedge_test.go`,
+      `TestRedisEdgeWithoutAddressAdvertisesNone`), plus the real transport
+      between two in-process servers (`TestInterEdgeTwoServers`: hello, the
+      peer's edge id, a reused pooled session) and the flag and log line in
+      `e2e/redis_test.go`:
   - the listener binds and the lease advertises exactly the given address,
     loopback included; a wildcard address stops startup;
   - unset means no listener and no advertised address;

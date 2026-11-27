@@ -14,6 +14,9 @@
 #   TUNN_HOST_KEY SSH host private key as inline OpenSSH/PEM text; when set,
 #                 no key file and no volume is needed (TUNN_KEY is ignored)
 #   TUNN_CLIENTS  directory of tunn-<os>-<arch> clients (default: image path)
+#   TUNN_EDGE_ADDR this machine's private inter-edge HOST:PORT (e.g. its 6PN
+#                 address and :7443), bound and advertised verbatim; never a
+#                 wildcard, needs TUNN_REDIS_URL; unset = no listener
 #
 # relay.tunn.sh (browsers, PLAN-M4):
 #   TUNN_WEB_ADDR       relay HTTP listen address (default :8080; empty = off)
@@ -64,6 +67,7 @@ set -- --web-addr "${TUNN_WEB_ADDR-:8080}" "$@"
 [ -n "${TUNN_RELAY_URL:-}" ] && set -- --relay-url "$TUNN_RELAY_URL" "$@"
 [ -n "${TUNN_WEB_ORIGIN:-}" ] && set -- --web-origin "$TUNN_WEB_ORIGIN" "$@"
 [ -n "${TUNN_WEB_IP_HEADER:-}" ] && set -- --web-ip-header "$TUNN_WEB_IP_HEADER" "$@"
+[ -n "${TUNN_EDGE_ADDR:-}" ] && set -- --edge-addr "$TUNN_EDGE_ADDR" "$@"
 
 # An inline host key needs no file: the server reads TUNN_HOST_KEY itself, so
 # --key (which would be a second, conflicting source) must not be passed.
