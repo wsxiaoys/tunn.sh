@@ -92,7 +92,7 @@ entry; M9's keys are listed so the whole surface lives in one place.
 | `tunn:node:<key>` | string (lease JSON) | node → holding edge `{edge_id, edge_addr, epoch, kinds}` | `EX 30`, refreshed ~10s | M10 |
 | `tunn:edge:<id>:nodes` | set of node keys | batch refresh + crash cleanup (M10-D9) | `EX 30` | M10 |
 | `tunn:edge:<id>` | string (`edge_addr`) | edge → dial address (Phase 3 needs it) | `EX 30` | M10 |
-| `tunn:pair:<secret>` | string (pair JSON) | a pending pairing / invite join, single-use | `EX 300` | M10 |
+| `tunn:pair:<secret>` | string (pair JSON) | a pending pairing / invite join, single-use | `EX 300` (an invite code `EX 600`; decided: `EX 60`) | M10 |
 | `tunn:events` | pub/sub channel | one fan-out channel for the whole fleet | — | M10 |
 
 All messages go on the single `tunn:events` channel as JSON `{type, edge, ...}`;
@@ -162,14 +162,22 @@ behind `local` implementations of internal interfaces.
 2-instance test.
 
 ### M10.3 — Pairing on the shared Redis
-- [ ] Pairing follows the same switch: with `TUNN_REDIS_URL` set it uses
+- [x] Pairing follows the same switch: with `TUNN_REDIS_URL` set it uses
       `pair:<secret>` in Redis; without it, the existing in-process map
       (unchanged). It may be a `local`/`redis` pair in code; no separate
-      configuration.
-- [ ] `pair:<secret>`: 5-minute TTL, **atomic CAS** on claim, and an approval
+      configuration. (`internal/pair` has a `linkStore` seam with
+      `localLinks` and `redisLinks`; `pair.NewRedis` is wired to the switch
+      in M10.4.)
+- [x] `pair:<secret>`: 5-minute TTL, **atomic CAS** on claim, and an approval
       that rides the room-change event (M10-D12) — the claiming edge re-checks
-      and reads the revisioned store, never a stale rejection.
-- [ ] 2-instance test: mint on A, claim on B, approve on A, browser resolves.
+      and reads the revisioned store, never a stale rejection. A link keeps
+      its own TTL (a pairing link `EX 300`, an invite code `EX 600`); claim
+      and decision are WATCH/MULTI compare-and-sets; the decision is written
+      into the link, which stays readable for 1 minute so the claimer can
+      collect it. The claimer re-reads its link whenever the mesh's change
+      feed fires (an approval adds a member: `room.changed`) and every 500ms
+      (a deny/cancel changes no room; pub/sub is best-effort).
+- [x] 2-instance test: mint on A, claim on B, approve on A, browser resolves.
 
 **Exit:** pairing works across instances; the in-process path is unchanged.
 
