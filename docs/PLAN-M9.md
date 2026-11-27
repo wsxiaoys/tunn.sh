@@ -117,9 +117,12 @@ Deferred: the cache only matters across edges; a single edge reads its Redis
 directly.
 
 ### M9.3 — Migrate disk → redis (explicit, reversible)
-- [ ] A deliberate migration path (subcommand/flag — §4 Q2): read `room-*.json`,
-      write redis, verify, leave the files as a fallback until verified.
-- [ ] Idempotent and re-runnable; never auto-runs on boot.
+- [x] A deliberate migration path: `TUNN_REDIS_URL=… tunn.sh --migrate-to-redis
+      --rooms DIR` (`store.MigrateToRedis`) reads `room-*.json`, writes redis,
+      reads back and verifies, and leaves the files untouched as a fallback.
+- [x] Idempotent and re-runnable (identical rooms are skipped; a room or key
+      Redis already holds differently is an error, never overwritten); a
+      one-shot command, never run on boot.
 
 **Exit:** a server started with only `TUNN_REDIS_URL` resolves every room and
 the `byKey` index.
