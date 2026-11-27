@@ -15,6 +15,9 @@ type nodeDirectory interface {
 	get(roomID, key string) *Node
 	// inRoom lists the online nodes of roomID, in no particular order.
 	inRoom(roomID string) []*Node
+	// holder returns the lease of node key when another edge, one with an
+	// inter-edge address, holds it; ok is false otherwise.
+	holder(key string) (l nodeLease, ok bool)
 }
 
 // localDirectory is the in-process node directory: a node not in its map is
@@ -57,6 +60,9 @@ func (d *localDirectory) get(roomID, key string) *Node {
 	defer d.mu.Unlock()
 	return d.nodes[roomID][key]
 }
+
+// holder is always false: in one process no other edge holds a node.
+func (d *localDirectory) holder(string) (nodeLease, bool) { return nodeLease{}, false }
 
 func (d *localDirectory) inRoom(roomID string) []*Node {
 	d.mu.Lock()

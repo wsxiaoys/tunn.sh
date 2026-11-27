@@ -520,7 +520,8 @@ func (s *Server) stream(w http.ResponseWriter, r *http.Request) {
 	}
 	// The browser names a node; the relay resolves it through the canonical
 	// short target, the same string `ssh tunn.sh+<name>` uses (M8).
-	node, err := s.cfg.Mesh.Resolve(mem.Key, mesh.ShortPrefix+open.Node)
+	target, err := s.cfg.Mesh.Resolve(mem.Key, mesh.ShortPrefix+open.Node)
+	outdated := errors.New(open.Node + " runs an older tunn client without web terminals; reconnect it with `connect --daemon | sh`")
 	switch {
 	case errors.Is(err, mesh.ErrOffline):
 		fail(ctx, c, webproto.CodeOffline, err)
@@ -528,11 +529,27 @@ func (s *Server) stream(w http.ResponseWriter, r *http.Request) {
 	case err != nil:
 		fail(ctx, c, webproto.CodeDenied, err)
 		return
-	case !node.Serves(proto.StreamWeb):
-		fail(ctx, c, webproto.CodeOutdated, errors.New(open.Node+" runs an older tunn client without web terminals; reconnect it with `connect --daemon | sh`"))
+	case !target.Serves(proto.StreamWeb):
+		fail(ctx, c, webproto.CodeOutdated, outdated)
+		return
+	}
+	// Open and confirm the node stream before ready (PLAN-M11 M11-D8): a
+	// node held by another edge is reached through the splice, and its
+	// failures map to the same codes.
+	stream, err := s.cfg.Mesh.Open(target, proto.StreamWeb)
+	switch {
+	case errors.Is(err, mesh.ErrOffline):
+		fail(ctx, c, webproto.CodeOffline, err)
+		return
+	case errors.Is(err, mesh.ErrUnsupported):
+		fail(ctx, c, webproto.CodeOutdated, outdated)
+		return
+	case err != nil:
+		fail(ctx, c, webproto.CodeDenied, err)
 		return
 	}
 	if err := wsjson.Write(ctx, c, webproto.Msg{Type: webproto.TypeReady, Node: open.Node}); err != nil {
+		stream.Close()
 		return
 	}
 	c.SetReadLimit(webproto.MaxNoiseMsg + 2)
@@ -544,5 +561,5 @@ func (s *Server) stream(w http.ResponseWriter, r *http.Request) {
 	kill := func() { once.Do(func() { _ = c.CloseNow() }) }
 	detach := s.cfg.Mesh.AttachDevice(mem.Key, kill)
 	defer detach()
-	_ = s.cfg.Mesh.Relay(node, proto.StreamWeb, nc, nil)
+	stream.Relay(nc, nil)
 }

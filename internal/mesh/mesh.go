@@ -19,6 +19,7 @@ import (
 
 	"github.com/hashicorp/yamux"
 
+	"tunn.sh/internal/interedge"
 	"tunn.sh/internal/proto"
 	"tunn.sh/internal/store"
 )
@@ -124,6 +125,10 @@ type Mesh struct {
 
 	nodes  nodeDirectory // online node tunnels
 	events eventBus      // change fanout (for UIs)
+	// peers dials the edges holding the nodes this edge does not (PLAN-M11
+	// §2.2); nil without an inter-edge address, and then such a node is
+	// offline here.
+	peers *interedge.Pool
 
 	mu      sync.Mutex
 	devices map[string]map[*deviceConn]bool // device key → open relay sockets
@@ -399,8 +404,11 @@ func ParseTarget(host string) (name string, err error) {
 	return name, nil
 }
 
-// Resolve authorizes callerKey to reach host and returns the target node.
-func (m *Mesh) Resolve(callerKey, host string) (*Node, error) {
+// Resolve authorizes callerKey to reach host and returns the target: the
+// node held by this edge, or, on Redis with an inter-edge address, the lease
+// of the edge holding it (PLAN-M11 §2.2). Open turns the target into a
+// stream; the errors Resolve returns are the same either way.
+func (m *Mesh) Resolve(callerKey, host string) (*Target, error) {
 	name, err := ParseTarget(host)
 	if err != nil {
 		return nil, err
@@ -419,53 +427,19 @@ func (m *Mesh) Resolve(callerKey, host string) (*Node, error) {
 	if !Allowed(caller, target) {
 		return nil, ErrDenied
 	}
-	n := m.node(room.ID, target.Key)
-	if n == nil {
-		return nil, fmt.Errorf("%s: %w", host, ErrOffline)
+	t := &Target{host: host, room: room.ID, key: target.Key, caller: callerKey}
+	if t.node = m.node(room.ID, target.Key); t.node != nil {
+		return t, nil
 	}
-	return n, nil
-}
-
-// Relay opens a stream of kind (proto.StreamSSH / StreamWeb) to n and copies
-// bytes between it and caller until both directions finish. tunn.sh never
-// looks inside: the bytes are an inner SSH connection or a Noise session,
-// end-to-end encrypted either way. closeWrite half-closes the caller; without
-// it the caller is closed as soon as the node's side ends.
-func (m *Mesh) Relay(n *Node, kind string, caller io.ReadWriteCloser, closeWrite func() error) error {
-	if !n.Serves(kind) {
-		return fmt.Errorf("%w: the node's tunn client is too old for %s streams; update it", ErrUnsupported, kind)
+	if m.peers == nil {
+		return nil, t.offline() // no inter-edge address: a node held elsewhere is offline (M11-D5)
 	}
-	st, err := n.sess.OpenStream()
-	if err != nil {
-		return err
+	l, ok := m.nodes.holder(target.Key)
+	if !ok {
+		return nil, t.offline()
 	}
-	if err := proto.WriteStreamHeader(st, kind); err != nil {
-		_ = st.Close()
-		return err
-	}
-	n.streams.Add(1)
-	defer n.streams.Add(-1)
-
-	done := make(chan struct{})
-	go func() {
-		c, _ := io.Copy(st, caller)
-		n.bytesIn.Add(c)
-		_ = st.Close() // yamux Close is a half-close (FIN)
-		close(done)
-	}()
-	c, _ := io.Copy(caller, st)
-	n.bytesOut.Add(c)
-	if closeWrite != nil {
-		// Half-close and let the caller finish its side (SSH).
-		_ = closeWrite()
-		select {
-		case <-done:
-		case <-time.After(5 * time.Second):
-		}
-	}
-	_ = caller.Close()
-	_ = st.Close()
-	return nil
+	t.lease = &l
+	return t, nil
 }
 
 // ── room operations (used by the admin TUI) ────────────────────────────────

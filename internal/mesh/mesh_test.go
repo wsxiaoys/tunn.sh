@@ -280,8 +280,12 @@ func TestRelayCountsBytes(t *testing.T) {
 		io.Copy(st, st)
 		st.Close()
 	}()
+	st, err := f.m.Open(node, proto.StreamSSH)
+	if err != nil {
+		t.Fatal(err)
+	}
 	a, b := net.Pipe()
-	go f.m.Relay(node, proto.StreamSSH, a, nil)
+	go st.Relay(a, nil)
 	b.Write([]byte("hello"))
 	buf := make([]byte, 5)
 	if _, err := io.ReadFull(b, buf); err != nil || string(buf) != "hello" {

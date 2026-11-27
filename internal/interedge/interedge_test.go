@@ -13,7 +13,7 @@ import (
 // listen starts edge id's listener on a free loopback port.
 func listen(t *testing.T, id string) *Listener {
 	t.Helper()
-	l, err := Listen(freeAddr(t), id)
+	l, err := Listen(freeAddr(t), id, nil)
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -57,14 +57,14 @@ func TestCheckAddr(t *testing.T) {
 			t.Errorf("CheckAddr(%q) = nil; want an error", bad)
 		}
 	}
-	if _, err := Listen("0.0.0.0:7443", "a"); err == nil || !strings.Contains(err.Error(), "wildcard") {
+	if _, err := Listen("0.0.0.0:7443", "a", nil); err == nil || !strings.Contains(err.Error(), "wildcard") {
 		t.Fatalf("Listen on a wildcard: err = %v; want refused", err)
 	}
 }
 
 func TestListenBindsGivenAddress(t *testing.T) {
 	addr := freeAddr(t)
-	l, err := Listen(addr, "a")
+	l, err := Listen(addr, "a", nil)
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -152,7 +152,7 @@ func TestPoolRefusesUnknownVersion(t *testing.T) {
 // new one instead of handing out the dead session.
 func TestPoolRedialsDroppedPeer(t *testing.T) {
 	addr := freeAddr(t)
-	l, err := Listen(addr, "b")
+	l, err := Listen(addr, "b", nil)
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -165,7 +165,7 @@ func TestPoolRedialsDroppedPeer(t *testing.T) {
 	l.Close() // the peer goes away
 	waitFor(t, "pooled session closed", s1.IsClosed)
 
-	l2, err := Listen(addr, "b2") // and comes back
+	l2, err := Listen(addr, "b2", nil) // and comes back
 	if err != nil {
 		t.Fatal(err)
 	}

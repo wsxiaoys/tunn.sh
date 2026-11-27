@@ -12,6 +12,7 @@ import (
 
 	"github.com/redis/go-redis/v9"
 
+	"tunn.sh/internal/interedge"
 	"tunn.sh/internal/store"
 )
 
@@ -27,8 +28,8 @@ import (
 //	                      commit of the change (PLAN-M11 M11-D11)
 //
 // Only routing metadata and events are shared: a node's tunnel stays on the
-// edge that holds it, so a node held by another edge is still offline here
-// (no splicing until Phase 3).
+// edge that holds it, and a caller on another edge reaches it through the
+// inter-edge splice to the edge its lease names (PLAN-M11 §2.2).
 const (
 	redisNodePrefix = "tunn:node:"
 	redisEdgePrefix = "tunn:edge:"
@@ -238,6 +239,22 @@ func (d *redisDirectory) lease(key string) (l nodeLease, ok bool, err error) {
 	return l, true, nil
 }
 
+// holder reads node key's lease and returns it when it names another edge
+// with an inter-edge address: one GET per splice, the lease being the truth
+// (M11-D6). A lease naming this edge, whose node is not here, is offline
+// (M11-D7); a read error is logged and offline too.
+func (d *redisDirectory) holder(key string) (nodeLease, bool) {
+	l, ok, err := d.lease(key)
+	if err != nil {
+		log.Printf("mesh: redis: read node lease: %v", err)
+		return nodeLease{}, false
+	}
+	if !ok || l.EdgeID == d.edgeID || l.EdgeAddr == "" {
+		return nodeLease{}, false
+	}
+	return l, true
+}
+
 // rooms lists the rooms this edge holds nodes of.
 func (d *redisDirectory) rooms() []string {
 	d.mu.Lock()
@@ -425,8 +442,10 @@ func (b *redisBus) run(ctx context.Context) {
 // shared through c with the other edges on the same Redis. edgeID names this
 // edge and must be the id st publishes room.changed with (store.NewRedis);
 // edgeAddr is its inter-edge dial address ("" = none: no listener, nothing
-// advertised). Lease refresh and the event subscription run until ctx is
-// done.
+// advertised, and a node another edge holds is offline here); with one, the
+// mesh dials the edges holding other nodes through a pool (Peers), and the
+// server serves ServeSplice on its listener. Lease refresh and the event
+// subscription run until ctx is done.
 //
 // The event subscription keeps st's room cache current (PLAN-M11 §5.4):
 // another edge's room.changed is applied to the cache before the live
@@ -451,10 +470,18 @@ func NewRedis(ctx context.Context, st *store.Cache, c *redis.Client, edgeID, edg
 		}
 	}
 	m.nodes, m.events = dir, bus
+	if edgeAddr != "" {
+		m.peers = interedge.NewPool(edgeID)
+		context.AfterFunc(ctx, m.peers.Close)
+	}
 	go dir.run(ctx)
 	go bus.run(ctx)
 	return m
 }
+
+// Peers is the pool dialing the other edges' inter-edge listeners, or nil
+// without an inter-edge address.
+func (m *Mesh) Peers() *interedge.Pool { return m.peers }
 
 // reconcileRoom applies a change to roomID made on another edge to the live
 // sessions on this one: it drops the tunnels of nodes no longer allowed, the
