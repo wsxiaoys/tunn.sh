@@ -4,8 +4,9 @@ Status: **draft / unscheduled** (isolated design roadmap; no milestone number
 yet). Sibling to [`M-edge-network.md`](M-edge-network.md).
 
 **In one line:** give a tunn.sh room an optional L3 mode over WireGuard — a
-machine's **SSH ed25519 key is its network identity**, so root machines join
-with `ssh mesh@tunn.sh join | sudo sh` and then reach peers at their mesh IP,
+machine's **SSH ed25519 key is its network identity**, so root machines
+connect with `ssh mesh@tunn.sh connect | sudo sh` and then reach peers at their
+mesh IP,
 with no account, no CA, and no new key.
 
 ```
@@ -141,15 +142,15 @@ ssh tunn.sh
 
 # enroll this machine as a mesh peer — the only root step, and the only
 # command that uses the new `mesh@tunn.sh` entry point
-ssh mesh@tunn.sh join [--daemon] | sudo sh
+ssh mesh@tunn.sh connect [--daemon] | sudo sh
 
 # invite another machine (M7 invite semantics: code, TTL, TUI approval)
 ssh tunn.sh invite                          # prints the code
-ssh mesh@tunn.sh join --code 7QK2- | sudo sh
+ssh mesh@tunn.sh connect --code 7QK2- | sudo sh
 ```
 
 `ssh tunn.sh` (the TUI), `info`, `invite`, `connect` and the non-member session
-path do **not** need root and are unchanged. `join` refuses a non-root / no-TUN
+path do **not** need root and are unchanged. `connect` refuses a non-root / no-TUN
 host with a clear message (§6c).
 
 ---
@@ -170,10 +171,10 @@ mesh — your machines, one private network. No account.
   [1] nodes   [2] mesh   [3] settings
 ```
 
-### b. Join a machine as a mesh peer — root
+### b. Connect a machine as a mesh peer — root
 
 ```sh
-$ ssh mesh@tunn.sh join | sudo sh
+$ ssh mesh@tunn.sh connect | sudo sh
 mesh: identity ssh-ed25519 AAAAC3NzaC1lZDI1NTE5… (~/.ssh/id_ed25519)
 mesh: assigned 100.64.0.2
 mesh: writing /etc/wireguard/tunn-mesh.conf, enabling tunn-mesh.service
@@ -183,13 +184,13 @@ mesh: connected (relay)   peers: 1
 Autostart across reboots:
 
 ```sh
-$ ssh mesh@tunn.sh join --daemon | sudo sh
+$ ssh mesh@tunn.sh connect --daemon | sudo sh
 ```
 
 ### c. A non-root machine — refused, stays on the session path
 
 ```sh
-$ ssh mesh@tunn.sh join | sh
+$ ssh mesh@tunn.sh connect | sh
 mesh: a mesh peer needs root (kernel TUN); not installing.
 mesh: use the session path instead:  ssh -J tunn.sh node+<name>
 ```
@@ -202,7 +203,7 @@ mesh: use the session path instead:  ssh -J tunn.sh node+<name>
 ```sh
 $ ssh tunn.sh invite
   code 7QK2-9F3A   (5 min, single-use)
-  on the box:   ssh mesh@tunn.sh join --code 7QK2-9F3A | sudo sh
+  on the box:   ssh mesh@tunn.sh connect --code 7QK2-9F3A | sudo sh
   press y in the TUI to approve the pending key
 ```
 
@@ -242,12 +243,12 @@ $ ssh tunn.sh info
 $ ssh tunn.sh            # [2] mesh → peers, relay/direct; enable/disable the room
 ```
 
-### h. Leave / uninstall
+### h. Disconnect / uninstall
 
 ```sh
-$ ssh mesh@tunn.sh leave | sudo sh
+$ ssh mesh@tunn.sh disconnect | sudo sh
 # or, locally:
-$ sudo tunn-mesh uninstall
+$ sudo tunn-mesh disconnect
 ```
 
 ---
@@ -387,7 +388,7 @@ existing control channel. Verify `wg` comes up between two known-good hosts.
 
 ### Phase 2 — Root mesh on one host-pair
 Kernel TUN + WireGuard on two machines; bring the interface up, assign mesh IPs,
-confirm peer reach. Gate `join` on root/TUN availability.
+confirm peer reach. Gate `connect` on root/TUN availability.
 
 ### Phase 3 — Relay-only forwarding (the v1 product)
 Blind node ↔ node WireGuard forwarding over the relay (DERP-style). Mesh works
