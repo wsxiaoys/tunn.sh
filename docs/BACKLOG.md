@@ -543,12 +543,25 @@ the draining machine logged `ssh -J: re-check: the room directory is
 unavailable; try again shortly (i/o timeout): keeping 1 session(s)`. The
 behaviour is correct and fail-closed (M11-D29): an outage closes nothing. The
 consequence is that **a revocation cannot be enforced** while the store cannot
-be read — here bounded by the drain. Inferred, not investigated: the read was
-the caller-session sweep (`callerSweepInterval = 5s`), and `i/o timeout` is a
-socket deadline — go-redis's own read timeout (5 s by default in v9.24.0,
-unless the operator's Redis URL sets one), not the store's 10 s
-`redisTimeout`. Why the read timed out while the machine was being stopped is
-unknown; it was not investigated.
+be read — here bounded by the drain. Inferred: the read was the caller-session
+sweep (`callerSweepInterval = 5s`). Why it timed out while the machine was
+being stopped is unknown; it was not investigated.
+
+The timeouts are scattered, and some cannot fire. The hand-written ones are
+contexts: `redisTimeout` is 10 s in `internal/store/redis.go` and
+`internal/pair/redis.go`, and 3 s in `internal/mesh/redis.go`. Underneath
+them, `go.mod` pins `github.com/redis/go-redis/v9 v9.24.0`, whose `Options`
+defaults `ReadTimeout` to 5 s (and `WriteTimeout` follows it). The client
+(`store.ConnectRedis`: `redis.ParseURL` + `redis.NewClient`) sets neither, so
+it inherits that 5 s, unless the operator's Redis URL sets one. Whichever fires
+first is the real bound, so the store's and pair's 10 s contexts are partly
+fictional: a blocked read gives up at 5 s. Also from the v9.24.0 source:
+with `ContextTimeoutEnabled` unset (the default, and ours),
+`baseClient.context` hands the socket `context.Background()`, so no context
+deadline shortens a blocked socket read, not even the mesh's 3 s. The mid-drain
+`i/o timeout`, about 5 s after SIGTERM, matches the inherited 5 s socket read,
+not the store's 10 s context. The retry policy should replace this with one
+explicit set of bounds.
 
 Related: `internal/mesh/redis.go`, `internal/pair/redis.go`; `docs/PLAN-M10.md` §5.
 Source: LiveKit self-hosting — <https://docs.livekit.io/transport/self-hosting/>,
