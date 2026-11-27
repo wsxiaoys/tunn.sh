@@ -87,11 +87,15 @@ func (m *Mesh) Open(t *Target, kind string) (*Stream, error) {
 		case interedge.ResultUnsupported:
 			return nil, errUnsupported(kind)
 		}
+		// Offline: the lease was stale. The node may have moved, here or
+		// to another edge; this edge never deletes a lease it does not hold,
+		// but it drops the registration from its presence view.
+		if m.nodes.forget(t.key, l.Epoch) {
+			m.bump()
+		}
 		if retried {
 			return nil, t.offline()
 		}
-		// Offline: the lease was stale. The node may have moved, here or
-		// to another edge; this edge never deletes a lease it does not hold.
 		if n := m.node(t.room, t.key); n != nil {
 			return t.openLocal(n, kind)
 		}

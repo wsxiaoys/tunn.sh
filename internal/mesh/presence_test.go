@@ -1,0 +1,250 @@
+package mesh
+
+import (
+	"errors"
+	"slices"
+	"testing"
+	"time"
+
+	"tunn.sh/internal/proto"
+	"tunn.sh/internal/store"
+)
+
+const presenceHostKey = "ssh-ed25519 AAAAC3NzaC1lZDI1NTE5AAAAIPresenceHostKeyForTests"
+
+// connectGPU connects key to m as a node with a host key, as `tunn connect`
+// says hello, and waits until its lease names m.
+func connectGPU(t *testing.T, m *Mesh, key string) *fakeNode {
+	t.Helper()
+	n := connectHello(t, m, key, proto.Msg{Type: proto.TypeHello, Platform: "linux/arm64", Shell: "zsh",
+		HostKey: presenceHostKey, Streams: []string{proto.StreamSSH, proto.StreamWeb}})
+	edgeID := m.nodes.(*redisDirectory).edgeID
+	waitFor(t, "lease registered", func() bool { l, ok := leaseOf(t, m, key); return ok && l.EdgeID == edgeID })
+	return n
+}
+
+func onlineNames(m *Mesh, room string) []string {
+	var names []string
+	for _, n := range m.Online(room) {
+		names = append(names, n.Name)
+	}
+	return names
+}
+
+func waitOnlineNames(t *testing.T, m *Mesh, room string, want ...string) {
+	t.Helper()
+	deadline := time.Now().Add(2 * time.Second)
+	for !slices.Equal(onlineNames(m, room), want) {
+		if time.Now().After(deadline) {
+			t.Fatalf("online = %v, want %v", onlineNames(m, room), want)
+		}
+		time.Sleep(5 * time.Millisecond)
+	}
+}
+
+// A node registered on edge B is online on edge A with what its hello said —
+// host key, platform, shell, stream kinds — under its room name, next to A's
+// own nodes; a clean disconnect (node.offline) takes it out of A's view.
+func TestPresenceRemoteNodeOnline(t *testing.T) {
+	f := newRedisFleet(t)
+	a, b := f.edge(t, "a"), f.edge(t, "b")
+	gpu, mac := newKey(t), newKey(t)
+	if _, err := a.AddMember(f.room, gpu, "gpu", store.Access{Node: true}); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := a.AddMember(f.room, mac, "mac", store.Access{Node: true}); err != nil {
+		t.Fatal(err)
+	}
+	connectNode(t, a, mac) // held by a itself
+	gen := a.Generation()
+	n := connectGPU(t, b, gpu)
+
+	waitOnlineNames(t, a, f.room, "gpu", "mac")
+	if a.Generation() == gen {
+		t.Fatal("a's watchers were not woken by b's node.online")
+	}
+	got := a.Online(f.room)[0]
+	if got.Key != gpu || got.HostKey != presenceHostKey || got.Platform != "linux/arm64" || got.Shell != "zsh" ||
+		!sameKeys(got.Kinds, proto.StreamSSH, proto.StreamWeb) || got.Since.IsZero() {
+		t.Fatalf("a's view of b's node = %+v", got)
+	}
+	if on := a.Online(f.room)[1]; on.Name != "mac" || on.Shell != "herdr" {
+		t.Fatalf("a's own node = %+v", on)
+	}
+	// Both directions: b shows its own node from its tunnel, and a's.
+	waitOnlineNames(t, b, f.room, "gpu", "mac")
+	if on := b.Online(f.room); on[0].HostKey != presenceHostKey || on[1].Shell != "herdr" {
+		t.Fatalf("b's view = %+v", on)
+	}
+
+	n.sess.Close()
+	waitOnlineNames(t, a, f.room, "mac")
+}
+
+// A key that is no longer a member of the room is not shown, even while the
+// other edge's node.offline has not arrived: membership gates the view.
+func TestPresenceRevokedMemberDisappears(t *testing.T) {
+	f := newRedisFleet(t)
+	a, b := f.edge(t, "a"), f.edge(t, "b")
+	gpu := newKey(t)
+	if _, err := a.AddMember(f.room, gpu, "gpu", store.Access{Node: true}); err != nil {
+		t.Fatal(err)
+	}
+	connectGPU(t, b, gpu)
+	waitOnlineNames(t, a, f.room, "gpu")
+
+	// Keep the entry in a's view: only the membership check may hide it.
+	ad := a.nodes.(*redisDirectory)
+	l, _ := leaseOf(t, a, gpu)
+	if err := a.RemoveMember(f.room, "gpu"); err != nil {
+		t.Fatal(err)
+	}
+	ad.nodeOnline(gpu, l)
+	if on := a.Online(f.room); len(on) != 0 {
+		t.Fatalf("revoked node still online on a: %+v", on)
+	}
+}
+
+// An edge that subscribes after a node went online elsewhere learns of it by
+// the resync on subscribe (no replay on pub/sub), and a resync drops an
+// entry whose lease is gone: an edge that died without node.offline.
+func TestPresenceResyncFromLeases(t *testing.T) {
+	f := newRedisFleet(t)
+	b := f.edge(t, "b")
+	gpu := newKey(t)
+	if _, err := b.AddMember(f.room, gpu, "gpu", store.Access{Node: true}); err != nil {
+		t.Fatal(err)
+	}
+	connectGPU(t, b, gpu)
+
+	c := f.edge(t, "c") // subscribes after gpu's node.online
+	waitOnlineNames(t, c, f.room, "gpu")
+	if on := c.Online(f.room)[0]; on.HostKey != presenceHostKey {
+		t.Fatalf("c's resynced view = %+v", on)
+	}
+
+	// A phantom: another edge's node.online without a lease behind it.
+	cd := c.nodes.(*redisDirectory)
+	phantom := newKey(t)
+	if _, err := b.AddMember(f.room, phantom, "ghost", store.Access{Node: true}); err != nil {
+		t.Fatal(err)
+	}
+	cd.nodeOnline(phantom, nodeLease{EdgeID: "dead", EdgeAddr: "dead.internal:7443", Epoch: newEpoch(), Room: f.room})
+	waitOnlineNames(t, c, f.room, "ghost", "gpu")
+	cd.resyncPresence()
+	if got := onlineNames(c, f.room); !slices.Equal(got, []string{"gpu"}) {
+		t.Fatalf("after resync online = %v, want [gpu]", got)
+	}
+
+	// A lost subscription fails closed: the view is empty until a resync.
+	cd.clearPresence()
+	if got := onlineNames(c, f.room); len(got) != 0 {
+		t.Fatalf("after clear online = %v, want none", got)
+	}
+}
+
+// Only nodes this edge could splice to are shown: an edge without an
+// inter-edge address keeps no view (such a node is offline there, M11-D5),
+// and a node held by an edge without one is not shown elsewhere.
+func TestPresenceNeedsInterEdgeAddresses(t *testing.T) {
+	f := newRedisFleet(t)
+	a, b, noAddr := f.edge(t, "a"), f.edge(t, "b"), f.edgeAt(t, "n", "")
+	gpu, mac := newKey(t), newKey(t)
+	if _, err := a.AddMember(f.room, gpu, "gpu", store.Access{Node: true}); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := a.AddMember(f.room, mac, "mac", store.Access{Node: true}); err != nil {
+		t.Fatal(err)
+	}
+	connectGPU(t, b, gpu)
+	connectGPU(t, noAddr, mac)
+	waitOnlineNames(t, a, f.room, "gpu")
+	time.Sleep(20 * time.Millisecond)
+	if got := onlineNames(a, f.room); !slices.Equal(got, []string{"gpu"}) {
+		t.Fatalf("a online = %v, want [gpu] (mac's edge has no address)", got)
+	}
+	if got := onlineNames(noAddr, f.room); !slices.Equal(got, []string{"mac"}) {
+		t.Fatalf("edge without an address online = %v, want only its own [mac]", got)
+	}
+}
+
+// A node that moves from edge B to edge A is shown once on A, from its local
+// tunnel, and stays online there when B's late node.offline arrives.
+func TestPresenceNodeMovesHere(t *testing.T) {
+	f := newRedisFleet(t)
+	a, b := f.edge(t, "a"), f.edge(t, "b")
+	gpu := newKey(t)
+	if _, err := a.AddMember(f.room, gpu, "gpu", store.Access{Node: true}); err != nil {
+		t.Fatal(err)
+	}
+	old := connectGPU(t, b, gpu)
+	waitOnlineNames(t, a, f.room, "gpu")
+	connectGPU(t, a, gpu)
+	if got := recvKick(t, old); got != "replaced by a newer connection with the same key" {
+		t.Fatalf("b's tunnel kicked with %q", got)
+	}
+	waitFor(t, "b drops its tunnel", func() bool { return b.node(f.room, gpu) == nil })
+	time.Sleep(20 * time.Millisecond)
+	if got := onlineNames(a, f.room); !slices.Equal(got, []string{"gpu"}) {
+		t.Fatalf("a online = %v, want [gpu] once", got)
+	}
+	if a.node(f.room, gpu) == nil {
+		t.Fatal("a lost the moved node")
+	}
+	waitOnlineNames(t, b, f.room, "gpu") // b now shows a's registration
+}
+
+// The in-process backend has no other edges: Online is the local tunnels.
+func TestPresenceLocalBackend(t *testing.T) {
+	f := newFixture(t)
+	connectNode(t, f.m, f.gpu)
+	waitOnline(t, f.m, f.room, 1)
+	if f.m.nodes.elsewhere(f.room) != nil || f.m.nodes.forget(f.gpu, newEpoch()) {
+		t.Fatal("local directory has a presence view")
+	}
+}
+
+// A splice the holding edge answers offline drops the node from the caller
+// edge's view: the moment this edge learns its entry is a phantom.
+func TestPresenceForgottenOnSpliceOffline(t *testing.T) {
+	f := newRedisFleet(t)
+	a, b := f.spliceEdge(t, "a"), f.spliceEdge(t, "b")
+	gpu := newKey(t)
+	if _, err := a.m.AddMember(f.room, gpu, "gpu", store.Access{Node: true}); err != nil {
+		t.Fatal(err)
+	}
+	connectGPU(t, b.m, gpu)
+	waitOnlineNames(t, a.m, f.room, "gpu")
+
+	// b loses the tunnel without a clean disconnect: lease and a's entry stay.
+	b.m.nodes.(*redisDirectory).local.remove(b.m.node(f.room, gpu))
+	tg, err := a.m.Resolve(f.admin, "tunn.sh+gpu")
+	if err != nil || tg.node != nil {
+		t.Fatalf("resolve on a: %+v, %v; want a remote target", tg, err)
+	}
+	if _, err := a.m.Open(tg, proto.StreamSSH); !errors.Is(err, ErrOffline) {
+		t.Fatalf("open = %v; want ErrOffline", err)
+	}
+	if got := onlineNames(a.m, f.room); len(got) != 0 {
+		t.Fatalf("a online after an offline splice = %v, want none", got)
+	}
+}
+
+// Another edge's node.online older than this edge's own registration of the
+// node (still in flight when the node reconnected here) is not recorded, so
+// it cannot resurface as a phantom once the local tunnel ends.
+func TestPresenceIgnoresOlderRegistrationThanLocal(t *testing.T) {
+	f := newRedisFleet(t)
+	a := f.edge(t, "a")
+	gpu := newKey(t)
+	if _, err := a.AddMember(f.room, gpu, "gpu", store.Access{Node: true}); err != nil {
+		t.Fatal(err)
+	}
+	stale := nodeLease{EdgeID: "b", EdgeAddr: "b.internal:7443", Epoch: newEpoch(), Room: f.room}
+	n := connectGPU(t, a, gpu)
+	if a.nodes.(*redisDirectory).nodeOnline(gpu, stale) {
+		t.Fatal("recorded a registration older than the local one")
+	}
+	n.sess.Close()
+	waitOnlineNames(t, a, f.room)
+}

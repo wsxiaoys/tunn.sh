@@ -86,7 +86,7 @@ func connectLeased(t *testing.T, m *Mesh, key string) *fakeNode {
 
 func leaseOf(t *testing.T, m *Mesh, key string) (nodeLease, bool) {
 	t.Helper()
-	l, ok, err := m.nodes.(*redisDirectory).lease(key)
+	l, ok, err := m.nodes.(*redisDirectory).leaseOf(key)
 	if err != nil {
 		t.Fatal(err)
 	}

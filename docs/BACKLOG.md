@@ -410,20 +410,26 @@ Related: `docs/PLAN-M11.md` §5.3, M11-D6, M11-D18, M11-D22.
 
 ---
 
-## Cross-edge presence in `info` and the browser snapshot (M11.5 prerequisite)
+## Cross-edge presence in `info` and the browser snapshot — landed (PR #34)
 
-`Mesh.Online` lists only the nodes this edge holds, so with two edges `ssh
-tunn.sh info` and the browser's room snapshot on edge A show a node held by
-edge B as offline, with no host key. The splice itself does not depend on it
-(`Resolve` reads the lease), and `ssh -J` callers pin the node's key from
-their own known_hosts — but the page on A would not offer a terminal for B's
-node. M10-D8 says the presence view is composed from `node.online`/`offline`
-events; the code does not build that view yet. Trigger: before M11.5 puts a
-second machine in prod, or the browser path is only reachable when anycast
-lands the page on the node's edge.
+**Landed** before M11.5, as `docs/PLAN-M11.md` M11-D27. `Mesh.Online` used to
+list only the nodes this edge holds, so with two edges `ssh tunn.sh info` and
+the browser's room snapshot on edge A showed a node held by edge B as offline,
+with no host key, and the page on A offered no terminal for it. Now every
+edge keeps a presence view of the nodes the other edges hold: `node.online`
+carries the node's lease (host key, platform, shell, stream kinds, room,
+since), `node.offline` removes it, and every (re)subscribe rebuilds the view
+from the leases (pub/sub has no replay). The display read is unchanged —
+`Room()` from RAM gates it by membership — and no grant path reads the view.
 
-Related: `docs/PLAN-M10.md` M10-D8, `docs/PLAN-M11.md` M11.5,
-`internal/mesh/mesh.go` `Online`.
+What remains is the accepted **phantom**: an edge that dies without
+`node.offline` leaves its nodes "online" elsewhere until they reconnect, the
+next resync, or a splice to them is answered `offline`. A click on one is told
+`offline` (M11-D7). Revisit only if M11.5 shows phantoms lingering in
+practice; the cheap fix then is a resync on a timer, not a heartbeat.
+
+Related: `docs/PLAN-M10.md` M10-D8, `docs/PLAN-M11.md` M11-D27,
+`internal/mesh/redis.go` (presence view), `internal/mesh/mesh.go` `Online`.
 
 ---
 

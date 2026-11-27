@@ -358,16 +358,29 @@ func (m *Mesh) unregister(n *Node) {
 func (m *Mesh) node(roomID, key string) *Node { return m.nodes.get(roomID, key) }
 
 // Online lists the online nodes of a room under their current names, sorted
-// by name.
+// by name: the nodes this edge holds and, on Redis, those its presence view
+// shows held by other edges (M10-D8; counters zero, they count where held).
+// It is the display path (`info`, the browser snapshot, the TUI), so it reads
+// the room with Room, from RAM (M11-D22); a key no longer a member is left out.
 func (m *Mesh) Online(roomID string) []NodeInfo {
 	room, _ := m.Store.Room(roomID)
 	var out []NodeInfo
+	held := map[string]bool{}
 	for _, n := range m.nodes.inRoom(roomID) {
+		held[n.Key] = true
 		mem, ok := room.MemberByKey(n.Key)
 		if !ok {
 			continue // revoked; being kicked
 		}
 		out = append(out, n.info(mem.Name))
+	}
+	for _, n := range m.nodes.elsewhere(roomID) {
+		mem, ok := room.MemberByKey(n.Key)
+		if held[n.Key] || !ok {
+			continue // held here after all, or revoked (its edge kicks it)
+		}
+		n.Name = mem.Name
+		out = append(out, n)
 	}
 	sort.Slice(out, func(i, j int) bool { return out[i].Name < out[j].Name })
 	return out
