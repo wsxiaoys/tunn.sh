@@ -119,7 +119,7 @@ func New(cfg Config) (*Server, error) {
 	}
 	s.tea = wishtea.Middleware(func(sess ssh.Session) (tea.Model, []tea.ProgramOption) {
 		room, mem, _ := s.Mesh.Store.Lookup(sessionKey(sess))
-		m := tui.New(s.Mesh, room.ID, mem.Name, s.Public.Jump(), s.Public.SSH())
+		m := tui.New(s.Mesh, room.ID, mem.Name, s.Public.Host, s.Public.SSH())
 		m = m.WithPairing(s.Pair, s.PairLink) // invites and pairing share the registry
 		m = m.WithBrowser(s.Web != nil)       // browser pairing needs the relay
 		// Bubble Tea's default SIGINT/SIGTERM handlers would trap the
@@ -216,6 +216,8 @@ func (s *Server) handleSession(sess ssh.Session) {
 		code = s.cmdInfo(sess)
 	case "download":
 		code = s.cmdDownload(sess, args[1:])
+	case "ssh-config":
+		code = s.cmdSSHConfig(sess)
 	case "help", "--help", "-h":
 		s.writeHelp(sess)
 	default:
@@ -265,7 +267,7 @@ func (s *Server) shell(sess ssh.Session) {
 }
 
 func (s *Server) writeHelp(w io.Writer) {
-	c, j := s.Public.SSH(), s.Public.Jump()
+	c, h := s.Public.SSH(), s.Public.Host
 	fmt.Fprintln(w, "tunn.sh — end-to-end encrypted SSH to your machines, wherever they are.")
 	fmt.Fprintln(w)
 	tw := tabwriter.NewWriter(w, 0, 0, 3, ' ', 0)
@@ -273,21 +275,21 @@ func (s *Server) writeHelp(w io.Writer) {
 		{c, "admin TUI (creates a room for a new key)"},
 		{c + " connect [--daemon] [--shell '<cmd>'] | sh", "connect this machine as its authorized node"},
 		{c + " connect --code <code> | sh", "join with an invite code an admin minted in the TUI ([1] nodes → i)"},
+		{c + " ssh-config | sh", "install the ssh config block on this machine (once)"},
 		{c + " info", "the nodes you can reach: OS and commands to use"},
-		{"ssh -J " + j + " <name>", "login shell on a node (or its --shell command) (E2EE)"},
-		{"ssh -J " + j + " <name> '<cmd>'", "run a command; scp/sftp/rsync work too"},
-		{"ssh -N -L <port>:127.0.0.1:<port> -J " + j + " <name>", "forward a node's loopback port to your machine"},
+		{"ssh " + h + "+<name>", "login shell on a node (or its --shell command) (E2EE)"},
+		{"ssh " + h + "+<name> '<cmd>'", "run a command; scp/sftp/rsync work too"},
+		{"ssh -N -L <port>:127.0.0.1:<port> " + h + "+<name>", "forward a node's loopback port to your machine"},
 	} {
 		fmt.Fprintf(tw, "  %s\t%s\n", l[0], l[1])
 	}
 	tw.Flush()
 	fmt.Fprintln(w)
-	fmt.Fprintln(w, "Note: ssh -J forwards to the *resolved* HostName, so a matching Host entry")
-	fmt.Fprintln(w, "in your ~/.ssh/config (e.g. \"Host gpu-1\") changes the target node.")
-	fmt.Fprintln(w, "Use node+<name> (ssh -J "+j+" node+gpu-1) to bypass it.")
+	fmt.Fprintln(w, "The "+h+"+<name> target needs the ssh config block once: install it with")
+	fmt.Fprintln(w, "`"+c+" ssh-config | sh` (`connect` installs it on a node).")
 	fmt.Fprintln(w)
 	fmt.Fprintln(w, "Coding agents: `connect` installs a skill at ~/.agents/skills/tunn/SKILL.md")
-	fmt.Fprintln(w, "so an agent on a node can reach the room's other machines over `ssh -J`.")
+	fmt.Fprintln(w, "so an agent on a node can reach the room's other machines with `ssh "+h+"+<name>`.")
 	fmt.Fprintln(w, "The agent runs with the key that node enrolled with, so its reach is that")
 	fmt.Fprintln(w, "member's access; enrol a node with a node-only key (not admin) to bound it.")
 }

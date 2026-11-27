@@ -195,7 +195,7 @@ func TestInviteApprove(t *testing.T) {
 	if !node.Reachable {
 		t.Fatalf("a joined node must be shared with peer nodes by default: %+v", node)
 	}
-	if r := m.run("admin", "ssh", "", "-J", host, name, "echo invited"); strings.TrimSpace(r.stdout) != "invited" {
+	if r := m.run("admin", "ssh", "", "-J", host, "node+"+name, "echo invited"); strings.TrimSpace(r.stdout) != "invited" {
 		t.Fatalf("invited node exec: %+v", r)
 	}
 
@@ -222,7 +222,7 @@ func TestInviteWithoutWeb(t *testing.T) {
 	if !node.Reachable {
 		t.Fatalf("a joined node must be shared with peer nodes by default: %+v", node)
 	}
-	if r := m.run("admin", "ssh", "", "-J", host, name, "echo invited"); strings.TrimSpace(r.stdout) != "invited" {
+	if r := m.run("admin", "ssh", "", "-J", host, "node+"+name, "echo invited"); strings.TrimSpace(r.stdout) != "invited" {
 		t.Fatalf("invited node exec: %+v", r)
 	}
 }

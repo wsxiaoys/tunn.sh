@@ -27,7 +27,7 @@ func TestManagedBlockWrite(t *testing.T) {
 		sshBlockStart,
 		"Host tunn.sh\n",
 		"  IdentityFile ~/.ssh/id_ed25519\n",
-		"Host node+*\n",
+		"Host tunn.sh+*\n",
 		"  ProxyJump tunn.sh\n",
 		sshBlockEnd,
 	} {
@@ -65,16 +65,18 @@ func TestManagedBlockWrite(t *testing.T) {
 	}
 }
 
-// A node with no explicit key still gets the `node+*` jump, but pins no key.
+// A node with no explicit key still gets the `tunn.sh+*` jump, but pins no key.
 func TestManagedBlockNoIdentity(t *testing.T) {
 	block := managedBlock("tunn.sh", "22", "")
 	if strings.Contains(block, "IdentityFile") {
 		t.Errorf("empty identity should not pin a key:\n%s", block)
 	}
 	if !strings.Contains(block, "ProxyJump tunn.sh") {
-		t.Errorf("node+* should still jump:\n%s", block)
+		t.Errorf("tunn.sh+* should still jump:\n%s", block)
 	}
-	if strings.Contains(block, "Host tunn.sh") {
+	// The wildcard `Host tunn.sh+*` matches `Host tunn.sh` as a prefix, so the
+	// outer entry is asserted by its whole line.
+	if strings.Contains(block, "Host tunn.sh\n") {
 		t.Errorf("no outer block when there is nothing to pin:\n%s", block)
 	}
 }
@@ -127,9 +129,9 @@ func TestSkillMarkdown(t *testing.T) {
 		"managed-by: tunn connect",
 		"(hazy-gecko-59)",
 		"ssh tunn.sh info",
-		"ssh -J tunn.sh node+<name>",
-		"scp -J tunn.sh",
-		"ssh -N -L <port>:127.0.0.1:<port> -J tunn.sh node+<name>",
+		"ssh tunn.sh+<name> '<cmd>'",
+		"scp ./file tunn.sh+<name>:~/work/",
+		"ssh -N -L <port>:127.0.0.1:<port> tunn.sh+<name>",
 	} {
 		if !strings.Contains(md, want) {
 			t.Errorf("skill missing %q", want)
@@ -137,5 +139,12 @@ func TestSkillMarkdown(t *testing.T) {
 	}
 	if strings.Contains(md, "{{room}}") {
 		t.Error("room placeholder left in the skill")
+	}
+	// The documented target is the short form only: neither the -J form nor
+	// its node+ prefix appears anywhere in the skill.
+	for _, banned := range []string{"node+", "-J"} {
+		if strings.Contains(md, banned) {
+			t.Errorf("skill must not mention %q", banned)
+		}
 	}
 }

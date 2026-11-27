@@ -41,6 +41,7 @@ func (s *Server) writeInfo(w io.Writer, room store.Room, me store.Member, online
 		on[n.Key] = n
 	}
 	jump := s.Public.Jump()
+	relay := s.Public.Host
 	nodes := mesh.Reachable(room, me)
 	if me.Admin {
 		fmt.Fprintf(w, "room %s · you are %s\n\n", room.ID, me.Name)
@@ -64,7 +65,7 @@ func (s *Server) writeInfo(w io.Writer, room store.Room, me store.Member, online
 		r := row{name: m.Name, note: store.NormalizeNote(m.Note)}
 		if node, ok := on[m.Key]; ok {
 			r.status = orDash(node.Platform)
-			r.cmd = mesh.JumpCmd(jump, m.Name)
+			r.cmd = mesh.JumpCmd(relay, m.Name)
 		} else {
 			r.status = "offline"
 		}
