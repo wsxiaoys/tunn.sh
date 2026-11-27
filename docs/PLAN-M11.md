@@ -307,8 +307,8 @@ nodes are local).
       unaffected.
 - [ ] **Lease TTL/refresh tuning** (`EX 30` / 10 s, PLAN-M10 §5 follow-up): now
       observable — measure the stale-lease window on a machine stop and set the
-      constant. It is folded in here; PLAN-M10 asked for a `BACKLOG.md` entry
-      when M10 landed, and none was filed, so this plan carries it instead.
+      constant. Goes with the `docs/BACKLOG.md` entry "Lease TTL / refresh
+      tuning"; this phase is where it is measured and settled.
 
 **Exit:** prod runs two edges; HA in the narrow sense — losing one machine
 loses only the sessions it held. Multi-region and drain remain Phase 4.

@@ -219,3 +219,23 @@ by an agent is not this idea.
 **Open questions.** Provider abstraction (Fly / Hetzner / AWS / GCP); instance
 types incl. GPUs; ephemeral-only or also persistent; cost visibility; whether
 the room records the spawn as an event.
+
+---
+
+## Lease TTL / refresh tuning (M-edge-network M10 follow-up)
+
+A node's presence in the mesh is a lease, `tunn:node:<key>`, with `EX 30`
+refreshed every ~10s by the edge that holds the node. The refresh is batched
+over `tunn:edge:<id>:nodes`, so it costs O(edges) commands, not O(nodes) —
+which is why a shorter TTL is affordable. A clean disconnect deletes the lease
+immediately; the TTL only covers a crash or partition, and 30s tolerates three
+missed beats.
+
+The pair is a **constant, not a design decision** (`PLAN-M10` §5): tune it once
+a second edge exists and failover latency is actually observable. `EX 20` /
+10s halves the stale window for roughly no extra cost, at the price of more
+false expiries during a Redis latency blip. `PLAN-M11` M11.5 measures the
+window on a machine stop and sets the constant — this entry is the record of
+why, not a separate task.
+
+Related: `docs/PLAN-M10.md` §5, `docs/PLAN-M11.md` M11.5.
