@@ -274,6 +274,19 @@ Related: `docs/PLAN-M11.md` M11-D15, `internal/node/sshd.go` `setKeys`.
 
 ---
 
+## Node sshd does not export `SSH_TTY` (node client)
+
+The node's built-in sshd allocates a PTY when asked (measured 2026-11-27: 24×80,
+20 000 lines intact) but does not set `SSH_TTY` in the session's environment,
+as OpenSSH does. The PTY works; scripts and shell rc files that key on
+`SSH_TTY` to detect an interactive SSH login take the wrong branch. Small fix:
+export it, set to the PTY's terminal device, when a PTY is allocated. Ships
+through the self-upgrade path like any node-client change.
+
+Related: `internal/node/session.go` (`pty.StartWithSize`).
+
+---
+
 ## Inter-edge stream window tuning (PLAN-M11 follow-up)
 
 The inter-edge yamux session uses a 4 MB stream window (`PLAN-M11`
@@ -285,6 +298,21 @@ default window, so it can still cap a spliced stream before the inter-edge
 hop does. Raising that one is a node-client change.
 
 Related: `docs/PLAN-M11.md` M11-D20, §2.3 (backpressure).
+
+---
+
+## Single-session bulk throughput over `ssh -J` (if we ever care)
+
+Measured on prod 2026-11-27 (v62): 3 MiB through `ssh tunn.sh+<node>` took
+6–8 s, about 0.4–0.5 MB/s. The splice is **not** the cause: runs classified
+from the `splice to`/`splice from` log lines took the same time spliced and on
+the local fast path. The figure is RTT × the nested SSH channel window — the
+node was also the measuring host, so each byte crossed the Pacific twice. If
+bulk copies through tunn.sh ever matter, the levers are the node ↔ edge and
+nested-SSH windows, not the inter-edge hop. Trigger: a user complaint about
+`scp`/`rsync` speed through a node.
+
+Related: `docs/PLAN-M11.md` M11.5 (verified by hand), M11-D20.
 
 ---
 
@@ -351,6 +379,12 @@ operator runbook (`.prod/DEPLOY.md`), the SSH-over-443 path in
 says nothing about firewall rules. LiveKit keeps a dedicated page of required
 ports and suggested firewall rules. Worth one table once the inter-edge listener
 is real.
+
+Probing pitfall for that table: on Fly, the edge completes the TCP handshake
+on **any** port of the app's IP, so a bare `connect()` success does not mean a
+port is exposed. Send data and read a line. Measured 2026-11-27: off-platform,
+`:22` answers `SSH-2.0-tunn.sh` while `:7443` gives no reply in 4 s; from 6PN,
+`:7443` is reachable.
 
 Related: `docs/PLAN-M11.md` M11-D5; `.prod/DEPLOY.md`.
 Source: LiveKit self-hosting — <https://docs.livekit.io/transport/self-hosting/>,
