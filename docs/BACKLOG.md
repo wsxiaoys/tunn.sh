@@ -255,22 +255,29 @@ Related: `docs/PLAN-M10.md` §5, `docs/PLAN-M11.md` M11.5.
 
 ---
 
-## Close inner `ssh -J` sessions on caller revocation (node client)
+## Close live `ssh -J` sessions on caller revocation — landed
 
-Revoking a caller's key does not end its live `ssh -J` session, on one edge or
-across edges. The node's `innerServer.setKeys` closes the web terminals of
-keys it no longer authorizes, but not inner SSH connections, and the relay
-cannot close them without breaking blindness (`Mesh.AttachSSH` is presence
-only). Revoking the *target* node or closing the room does end them, because
-the node's tunnel is kicked.
+**Landed** as `docs/PLAN-M11.md` M11-D30, at the edge rather than on the node
+as first proposed here. Revoking a caller's key used to leave its live
+`ssh -J` (and `-L`, `tunn.sh open`) session running, on one edge or across
+edges: only revoking the target node or closing the room ended it. Now the
+edge that granted the session keeps it in a registry (room → caller key →
+session) and, on every change to the room it learns of — its own, another
+edge's `room.changed`, or a resync — re-runs the predicate that admitted it
+(`Lookup(caller)` in the same room, `Allowed(caller, target)`) and closes the
+channel when the answer changed. A store read that fails closes nothing
+(M11-D29). No node change, no new inter-edge protocol. The browser terminal
+already ended on device revocation (`kickDevice` / `kickRevokedDevices`,
+`e2e` `TestSpliceRevocation`). Tests: `e2e` `TestSpliceCallerRevocation`,
+`TestSpliceCallerOutageKeepsSessions`, `internal/server`
+`TestCallerSessions*`.
 
-The fix is node-side. Track each inner SSH connection's authenticated key
-(the `fp` permission already records it), and when `setKeys` drops a key,
-close that key's connections as it closes web terminals. It is a node-client
-change shipped through the self-upgrade path, so it is kept out of the splice
-work: `PLAN-M11` M11-D15 keeps parity with one edge.
-
-Related: `docs/PLAN-M11.md` M11-D15, `internal/node/sshd.go` `setKeys`.
+Follow-up, deferred: the caller sees only `Connection to … closed by remote
+host.`, like a network drop, because the edge carries the encrypted inner
+session and can only close it. A node-side `SSH_MSG_DISCONNECT` with a reason
+("key revoked") would tell the caller why; the node's `innerServer.setKeys`
+would have to track each inner connection's key (the `fp` permission records
+it) and disconnect those whose key it drops. A nicety, not a gap.
 
 ---
 

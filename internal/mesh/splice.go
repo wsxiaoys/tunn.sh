@@ -32,6 +32,12 @@ type Target struct {
 	lease *nodeLease // the holding edge, when node is nil
 }
 
+// Room is the id of the room the grant was read from.
+func (t *Target) Room() string { return t.room }
+
+// NodeKey is the target node's member key.
+func (t *Target) NodeKey() string { return t.key }
+
 // Serves reports whether the node accepts streams of kind: as its tunnel
 // said in its hello, or, held elsewhere, as its lease records.
 func (t *Target) Serves(kind string) bool {

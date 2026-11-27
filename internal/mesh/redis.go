@@ -653,6 +653,7 @@ func NewRedis(ctx context.Context, st *store.Cache, c *redis.Client, edgeID, edg
 	bus.onRoomChanged = func(roomID string, rev uint64, closed bool) {
 		st.ApplyRoomChanged(roomID, rev, closed)
 		m.reconcileRoom(roomID)
+		m.notifyRoomChanged(roomID)
 	}
 	bus.onKick = dir.kickOlder
 	bus.onNodeOnline = func(key string, l nodeLease) { dir.nodeOnline(key, l) }
@@ -669,6 +670,7 @@ func NewRedis(ctx context.Context, st *store.Cache, c *redis.Client, edgeID, edg
 		for _, roomID := range dir.rooms() {
 			m.reconcileRoom(roomID)
 		}
+		m.notifyRoomChanged("")
 	}
 	m.nodes, m.events = dir, bus
 	if edgeAddr != "" {

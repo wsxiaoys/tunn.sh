@@ -95,16 +95,9 @@ func newSpliceHarness(t *testing.T) *spliceHarness {
 	h.tap = newInterTap(t, h.edge[edgeB])
 	aRedis := redisRewriteProxy(t, h.mr.Addr(), h.edge[edgeB], h.tap.addr)
 
-	keyFile := func(id string) (path, member string) {
-		path = filepath.Join(h.dir, id)
-		run(t, "ssh-keygen", "-t", "ed25519", "-N", "", "-q", "-C", id+"@e2e", "-f", path)
-		b, _ := os.ReadFile(path + ".pub")
-		f := strings.Fields(string(b))
-		return path, f[0] + " " + f[1]
-	}
 	var adminMember string
-	h.admin, adminMember = keyFile("admin")
-	gpuFile, gpuMember := keyFile("gpu")
+	h.admin, adminMember = h.keyFile("admin")
+	gpuFile, gpuMember := h.keyFile("gpu")
 	h.gpuKey = gpuMember
 	_, h.device, _ = ed25519.GenerateKey(rand.Reader)
 
@@ -148,8 +141,32 @@ func newSpliceHarness(t *testing.T) *spliceHarness {
 		h.edgeID[i] = m[1]
 	}
 
-	h.adminCfg = filepath.Join(h.dir, "admin.ssh_config")
-	writeFile(t, h.adminCfg, fmt.Sprintf(`Host tunnsrv
+	h.adminCfg = h.callerConfig("admin", h.admin)
+	h.gpuCfg = filepath.Join(h.dir, "gpu.ssh_config")
+	h.pointNodeAt(edgeB, gpuFile)
+	os.MkdirAll(filepath.Join(h.dir, "home-gpu"), 0o700)
+	h.connectNode()
+	return h
+}
+
+// keyFile generates the ed25519 key id in the harness dir and returns its
+// private key file and its member key, "ssh-ed25519 AAAA…".
+func (h *spliceHarness) keyFile(id string) (path, member string) {
+	h.t.Helper()
+	path = filepath.Join(h.dir, id)
+	run(h.t, "ssh-keygen", "-t", "ed25519", "-N", "", "-q", "-C", id+"@e2e", "-f", path)
+	b, _ := os.ReadFile(path + ".pub")
+	f := strings.Fields(string(b))
+	return path, f[0] + " " + f[1]
+}
+
+// callerConfig writes the ssh config of caller name, whose key is keyFile:
+// tunnsrv is edge A, tunnsrv-b is edge B, so the caller pins the edge its
+// session lands on.
+func (h *spliceHarness) callerConfig(name, keyFile string) string {
+	h.t.Helper()
+	cfg := filepath.Join(h.dir, name+".ssh_config")
+	writeFile(h.t, cfg, fmt.Sprintf(`Host tunnsrv
   HostName 127.0.0.1
   Port %d
   LogLevel INFO
@@ -165,12 +182,8 @@ Host *
   LogLevel ERROR
   BatchMode yes
   ConnectTimeout 10
-`, h.ssh[edgeA], h.ssh[edgeB], h.admin))
-	h.gpuCfg = filepath.Join(h.dir, "gpu.ssh_config")
-	h.pointNodeAt(edgeB, gpuFile)
-	os.MkdirAll(filepath.Join(h.dir, "home-gpu"), 0o700)
-	h.connectNode()
-	return h
+`, h.ssh[edgeA], h.ssh[edgeB], keyFile))
+	return cfg
 }
 
 // seedNode (re)adds node gpu, reachable, to the room.
@@ -280,9 +293,15 @@ func pollUntil(t *testing.T, what string, d time.Duration, cond func() bool) {
 // run runs stock ssh as the admin with the given stdin.
 func (h *spliceHarness) run(stdin io.Reader, args ...string) result {
 	h.t.Helper()
+	return h.runAs(h.adminCfg, stdin, args...)
+}
+
+// runAs runs stock ssh with the ssh config cfg and the given stdin.
+func (h *spliceHarness) runAs(cfg string, stdin io.Reader, args ...string) result {
+	h.t.Helper()
 	ctx, cancel := context.WithTimeout(context.Background(), 60*time.Second)
 	defer cancel()
-	cmd := boundedCmd(ctx, "ssh", append([]string{"-F", h.adminCfg}, args...)...)
+	cmd := boundedCmd(ctx, "ssh", append([]string{"-F", cfg}, args...)...)
 	var out, errb bytes.Buffer
 	cmd.Stdout, cmd.Stderr, cmd.Stdin = &out, &errb, stdin
 	return finish(h.t, cmd, "ssh", args, &out, &errb)
@@ -409,9 +428,16 @@ type liveSSH struct {
 	done  chan struct{}
 }
 
-// startLiveSSH runs `ssh -J tunnsrv node+gpu 'echo up; cat'` with its stdin
-// held open, and waits until the session is up.
+// startLiveSSH runs `ssh -J tunnsrv node+gpu 'echo up; cat'` as the admin
+// with its stdin held open, and waits until the session is up.
 func (h *spliceHarness) startLiveSSH() *liveSSH {
+	h.t.Helper()
+	return h.startLiveSSHAs(h.adminCfg, "tunnsrv")
+}
+
+// startLiveSSHAs is startLiveSSH with the ssh config cfg, through the edge
+// called jump.
+func (h *spliceHarness) startLiveSSHAs(cfg, jump string) *liveSSH {
 	h.t.Helper()
 	ctx, cancel := context.WithTimeout(context.Background(), 2*time.Minute)
 	h.t.Cleanup(cancel)
@@ -421,7 +447,7 @@ func (h *spliceHarness) startLiveSSH() *liveSSH {
 	}
 	h.t.Cleanup(func() { w.Close() })
 	l := &liveSSH{out: &syncBuf{}, stdin: w, done: make(chan struct{})}
-	cmd := boundedCmd(ctx, "ssh", "-F", h.adminCfg, "-J", "tunnsrv", "node+gpu", "echo up; cat")
+	cmd := boundedCmd(ctx, "ssh", "-F", cfg, "-J", jump, "node+gpu", "echo up; cat")
 	cmd.Stdin, cmd.Stdout, cmd.Stderr = r, l.out, l.out
 	if err := cmd.Start(); err != nil {
 		h.t.Fatal(err)
