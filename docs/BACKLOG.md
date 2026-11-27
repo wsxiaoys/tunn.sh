@@ -424,3 +424,22 @@ lands the page on the node's edge.
 
 Related: `docs/PLAN-M10.md` M10-D8, `docs/PLAN-M11.md` M11.5,
 `internal/mesh/mesh.go` `Online`.
+
+---
+
+## Per-machine Fly env does not survive a deploy (operational pitfall)
+
+A machine-level env override (`fly machine update --env K=V`) is **wiped by the
+next `fly deploy`**: a deploy re-applies the app config to every machine.
+Measured on prod 2026-11-27: `TUNN_EDGE_ADDR` set that way was gone after the
+deploy, and the v57 process booted with `inter-edge: off`. The earlier
+"deploy keeps it" observation (v52→v53) predated the setting and never tested
+this. Rule: anything machine-specific must be either **derivable at boot**
+from one fleet-wide value, or **re-applied after every deploy** — never set
+once per machine and assumed to stick. Today's resolution for the inter-edge
+address is the former: `TUNN_EDGE_ADDR=auto` resolves the host's single ULA
+(`fc00::/7`) on `:7443` and refuses when ambiguous. Trigger: the next
+per-machine setting anyone proposes.
+
+Related: `docs/PLAN-M11.md` M11-D5 (corrected), M11-D26;
+`internal/interedge` `ResolveAddr`.
