@@ -504,13 +504,30 @@ func TestRedisOutageNeverRefusesANode(t *testing.T) {
 
 // blackHoleProxy forwards TCP to a Redis at target until swallow is set;
 // from then on it drops what clients send, so a command's reply never
-// comes and the client's read blocks until a deadline fires.
+// comes and the client's read blocks until a deadline fires. stallOpen does
+// the same to the connections open at the time only.
 type blackHoleProxy struct {
 	addr    string
 	swallow atomic.Bool
 
-	mu    sync.Mutex
-	conns []io.Closer
+	mu      sync.Mutex
+	conns   []io.Closer
+	stalled []*atomic.Bool // one per client connection, in accept order
+}
+
+// stallOpen black-holes every client connection open now, as a network
+// blip leaves a client's pooled connections dead; connections accepted
+// later pass through. It returns how many it stalled.
+func (p *blackHoleProxy) stallOpen() int {
+	p.mu.Lock()
+	defer p.mu.Unlock()
+	n := 0
+	for _, s := range p.stalled {
+		if !s.Swap(true) {
+			n++
+		}
+	}
+	return n
 }
 
 // track keeps c to close when the test ends; false if it has ended.
@@ -557,6 +574,10 @@ func newBlackHoleProxy(t *testing.T, target string) *blackHoleProxy {
 			if !p.track(up) {
 				return
 			}
+			stalled := new(atomic.Bool)
+			p.mu.Lock()
+			p.stalled = append(p.stalled, stalled)
+			p.mu.Unlock()
 			go io.Copy(c, up)
 			go func() {
 				buf := make([]byte, 4096)
@@ -565,7 +586,7 @@ func newBlackHoleProxy(t *testing.T, target string) *blackHoleProxy {
 					if err != nil {
 						return
 					}
-					if p.swallow.Load() {
+					if p.swallow.Load() || stalled.Load() {
 						continue
 					}
 					if _, err := up.Write(buf[:n]); err != nil {
@@ -611,5 +632,116 @@ func TestRedisBlockedReadBoundedByContext(t *testing.T) {
 		}
 	case <-time.After(10 * time.Second):
 		t.Fatal("blocked leaseOf never returned")
+	}
+}
+
+// storeBehindProxy is a Redis store whose client, built by
+// store.ConnectRedis, reaches miniredis through a blackHoleProxy, with a
+// room whose admin is key; the client's pool holds pooled idle connections.
+func storeBehindProxy(t *testing.T, pooled int) (mr *miniredis.Miniredis, p *blackHoleProxy, st *store.Cache, room, key string) {
+	t.Helper()
+	mr = miniredis.RunT(t)
+	p = newBlackHoleProxy(t, mr.Addr())
+	c, err := store.ConnectRedis("redis://" + p.addr)
+	if err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(func() { c.Close() })
+	st = store.NewCache(store.NewRedis(c, "a"))
+	key = newKey(t)
+	r, err := st.CreateRoom(key)
+	if err != nil {
+		t.Fatal(err)
+	}
+	// Hold pooled connections at once so the pool dials that many, then
+	// give them back idle.
+	conns := make([]*redis.Conn, pooled)
+	for i := range conns {
+		conns[i] = c.Conn()
+		if err := conns[i].Ping(t.Context()).Err(); err != nil {
+			t.Fatal(err)
+		}
+	}
+	for _, cn := range conns {
+		cn.Close()
+	}
+	if idle := c.PoolStats().IdleConns; int(idle) != pooled {
+		t.Fatalf("pool holds %d idle connections; want %d", idle, pooled)
+	}
+	return mr, p, st, r.ID, key
+}
+
+// timedLookup runs st.Lookup(key), the read the holding edge's splice
+// re-check makes, and reports how long it took.
+func timedLookup(t *testing.T, st *store.Cache, key string) (store.Room, bool, error, time.Duration) {
+	t.Helper()
+	start := time.Now()
+	r, _, ok, err := st.Lookup(key)
+	took := time.Since(start)
+	t.Logf("Lookup after %v: ok %v, %v", took.Round(time.Millisecond), ok, err)
+	return r, ok, err, took
+}
+
+// Regression (prod, 2026-11-27): a blip that leaves two of an edge's
+// pooled Redis connections dead must not fail a connect. The splice
+// re-check's Lookup took each dead connection's 5 s socket timeout in turn
+// and answered "unavailable" at its 10 s bound; retried with a growing
+// per-attempt budget, each attempt spends one dead connection in about its
+// budget (1 s, 2 s) and the third reads the room on a fresh one. That the
+// per-attempt context bounds a blocked read at all relies on the client's
+// ContextTimeoutEnabled (store.ConnectRedis).
+func TestRedisStoreReadSurvivesDeadPooledConns(t *testing.T) {
+	_, p, st, room, key := storeBehindProxy(t, 2)
+	if n := p.stallOpen(); n != 2 {
+		t.Fatalf("stalled %d connections; want 2", n)
+	}
+	r, ok, err, took := timedLookup(t, st, key)
+	if err != nil || !ok || r.ID != room {
+		t.Fatalf("Lookup with two dead pooled connections: room %q, ok %v, %v; want room %s", r.ID, ok, err, room)
+	}
+	if took > 4500*time.Millisecond {
+		t.Fatalf("Lookup took %v; want about 3 s (1 s + 2 s attempts)", took)
+	}
+}
+
+// One dead pooled connection costs one short attempt, not the client's 5 s
+// socket timeout before go-redis's own retry on a fresh connection.
+func TestRedisStoreReadDeadConnCostsOneAttempt(t *testing.T) {
+	_, p, st, room, key := storeBehindProxy(t, 1)
+	p.stallOpen()
+	r, ok, err, took := timedLookup(t, st, key)
+	if err != nil || !ok || r.ID != room {
+		t.Fatalf("Lookup with a dead pooled connection: room %q, ok %v, %v; want room %s", r.ID, ok, err, room)
+	}
+	if took > 2*time.Second {
+		t.Fatalf("Lookup took %v; want about 1 s (one attempt)", took)
+	}
+}
+
+// A Redis that stays silent still yields ErrUnavailable (M11-D29: fail
+// closed, never "not found"), once the attempts are spent and well inside
+// the store's 10 s bound.
+func TestRedisStoreReadSilentRedisUnavailable(t *testing.T) {
+	_, p, st, _, key := storeBehindProxy(t, 1)
+	p.swallow.Store(true)
+	_, ok, err, took := timedLookup(t, st, key)
+	if ok || !errors.Is(err, store.ErrUnavailable) {
+		t.Fatalf("Lookup against a silent Redis: ok %v, %v; want %v", ok, err, store.ErrUnavailable)
+	}
+	if took < 6*time.Second || took > 8*time.Second {
+		t.Fatalf("Lookup took %v; want the three attempts, about 6 s", took)
+	}
+}
+
+// A miss is an answer: a key no room lists is read once, not retried.
+func TestRedisStoreReadMissNotRetried(t *testing.T) {
+	mr, _, st, _, _ := storeBehindProxy(t, 1)
+	before := mr.CommandCount()
+	_, ok, err, _ := timedLookup(t, st, newKey(t))
+	if ok || err != nil {
+		t.Fatalf("Lookup of an unknown key: ok %v, %v; want not found", ok, err)
+	}
+	if n := mr.CommandCount() - before; n != 1 {
+		t.Fatalf("Lookup of an unknown key ran %d commands; want 1 (GET tunn:key:…)", n)
 	}
 }
