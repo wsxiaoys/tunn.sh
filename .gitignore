@@ -4,6 +4,9 @@
 # local dev state (host key, rooms)
 /.dev/
 
+# operator-local production config (not part of the public repo)
+/.prod/
+
 # release artifacts
 /dist/
 
