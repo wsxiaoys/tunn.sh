@@ -125,9 +125,9 @@ Each phase leaves the relay working and deployable, with `local` the default.
 
 ---
 
-## 4. Open questions
+## 4. Questions (resolved in review)
 
-**Resolved in review (2026-11-27):**
+All of §4 was settled in review on 2026-11-27:
 
 - **One Redis, one switch.** Store (M9), directory/bus, and pairing all use the
   **same** Redis via a single `TUNN_REDIS_URL`; a partial config is refused by
@@ -142,13 +142,17 @@ Each phase leaves the relay working and deployable, with `local` the default.
 - **Epoch.** Registration timestamp (`UnixNano`) with a random tiebreak; a kick
   only removes a **strictly older** lease. (→ M10-D10)
 
-**Still open:**
-
-1. **Bus delivery.** The exact event set, and the revision-resync contract on
-   subscribe/reconnect (fire-and-forget `PUB/SUB` drops on disconnect).
-2. **Pairing wakeup.** How the approving edge reaches the claiming edge
-   (per-room channel? a direct key?) without a stale read.
-3. **`local` as a name.** An explicit provider, or simply "no Redis"?
+- **Bus delivery & resync.** A single event channel; a `tunn:rooms` hash
+  (`room → rev`) is the **snapshot** — `HGETALL` reads every room's revision in
+  one command, no `SCAN`. Events are best-effort and only *trigger*
+  reconciliation; on (re)connect an edge `HGETALL`s the hash, compares to its
+  local revs, and refetches only what changed. (→ M10-D11)
+- **Pairing wakeup.** No separate channel — an approval **rides the room-change
+  event**. The claiming edge, on a room change, re-checks its pending pairings
+  and reads the revisioned store, so it never serves a stale rejection.
+  (→ M10-D12)
+- **`local` is the named default provider**, selected when `TUNN_REDIS_URL` is
+  unset. (→ M10-D13)
 
 ---
 
@@ -178,3 +182,6 @@ Each phase leaves the relay working and deployable, with `local` the default.
 | M10-D8 | Presence is **edge-local RAM, kept via pub/sub** — never queried across edges; the view is composed from events. Counters stay advisory. | Presence is soft state like the room cache; a cross-edge query would be a new consistency problem for no gain. |
 | M10-D9 | `node:<key>` lease keys **+** an `edge:<id>:nodes` set for batch refresh/cleanup. | O(1) lookup on the hot path; bounded heartbeat commands per edge. |
 | M10-D10 | Epoch = registration `UnixNano` + random tiebreak; kick removes only a strictly-older lease. | A reconnect is strictly later in wall-clock; ties are broken without a global counter. |
+| M10-D11 | One event channel; a `tunn:rooms` (`room → rev`) hash is the snapshot, read with `HGETALL`; `PUB/SUB` is best-effort and reconnect reconciles against the hash. | Gives resync a cheap O(rooms) full-snapshot query without `SCAN`; the hash is the revision source. |
+| M10-D12 | Pairing wakeups **ride the room-change event**; the claiming edge re-checks its pending pairings and reads the revisioned store. | No separate channel; reuses the bus, and the revision prevents a stale rejection. |
+| M10-D13 | `local` is an **explicit default provider** (in-memory), selected when `TUNN_REDIS_URL` is unset. | Mirrors M9's `disk` default; "no Redis" is a provider, not a special case. |
