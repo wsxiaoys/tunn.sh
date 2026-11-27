@@ -71,6 +71,45 @@ hint with an expiry, and a lost event is repaired by a revision resync
 (`M-edge-network.md` §3). This is why the mesh providers are simpler than the
 store's, and why they can lean on a fire-and-forget bus.
 
+### 2.1 Redis data model (every key, channel and event)
+
+Namespace `tunn:`. The "From" column is the milestone that introduces the
+entry; M9's keys are listed so the whole surface lives in one place.
+
+| Key | Type | Purpose | TTL | From |
+| --- | --- | --- | --- | --- |
+| `tunn:room:<id>` | string (Room JSON) | a room's members, roles, names | — | M9 |
+| `tunn:key:<pub>` | string → room id | global `byKey` index (one key → one room) | — | M9 |
+| `tunn:rooms` | hash `room → rev` | revision index; `HGETALL` is the **snapshot** (M10-D11) | — | M9.2b |
+| `tunn:node:<key>` | string (lease JSON) | node → holding edge `{edge_id, edge_addr, epoch, kinds}` | `EX 30`, refreshed ~10s | M10 |
+| `tunn:edge:<id>:nodes` | set of node keys | batch refresh + crash cleanup (M10-D9) | `EX 30` | M10 |
+| `tunn:edge:<id>` | string (`edge_addr`) | edge → dial address (Phase 3 needs it) | `EX 30` | M10 |
+| `tunn:pair:<secret>` | string (pair JSON) | a pending pairing / invite join, single-use | `EX 300` | M10 |
+| `tunn:events` | pub/sub channel | one fan-out channel for the whole fleet | — | M10 |
+
+All messages go on the single `tunn:events` channel as JSON `{type, ...}`:
+
+| `type` | When | Payload | Reactions (local, per edge) |
+| --- | --- | --- | --- |
+| `room.changed` | any store membership/access/note change | `{room, rev}` | re-push `AuthorizedKeys`; kick a revoked node/device; wake a waiting pairing; refresh the TUI |
+| `node.online` | a node registers or renews on an edge | `{key, edge, epoch}` | update the directory view; TUI presence |
+| `node.offline` | a node disconnects or its lease expires | `{key, edge, epoch}` | update the directory view |
+
+Rules:
+
+- **`room.changed` is the only membership event.** A node add/remove and a
+  device pairing are the same shape (M10-D12); nothing is pairing-specific.
+- **Kicks are not events.** An edge derives them from `room.changed` — a removed
+  member's live session is closed locally.
+- **`node.online` / `node.offline` are presence, not membership** — edge-local
+  and advisory (M10-D8).
+- **Resync is a query, not replay.** On (re)connect an edge `HGETALL`s
+  `tunn:rooms` for store revisions and reads the directory snapshot
+  (`tunn:edge:*:nodes`), then refetches only what changed; `PUB/SUB` is
+  best-effort (M10-D11).
+- **One Redis, one channel.** The store, directory and pairing share this Redis
+  and this channel (M10-D7).
+
 ---
 
 ## 3. Phases
