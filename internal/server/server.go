@@ -9,6 +9,8 @@ package server
 
 import (
 	"context"
+	"crypto/rand"
+	"encoding/hex"
 	"errors"
 	"fmt"
 	"io"
@@ -66,6 +68,7 @@ type Server struct {
 	Web    *http.Server // relay.tunn.sh; nil when Config.WebAddr is ""
 	Mesh   *mesh.Mesh
 	Pair   *pair.Registry
+	Live   string // where the store, mesh and pairing live: "local" or "redis (edge <id>)"
 	Public Public
 	AppURL string
 
@@ -75,22 +78,67 @@ type Server struct {
 	tea     ssh.Handler
 }
 
-// openStore picks the room store: Redis when RedisURL is set, else the local
-// provider on RoomsDir.
-func openStore(cfg Config) (store.Store, error) {
+// live is where a server keeps its rooms and its live mesh: the mesh (on
+// the room store, with its node directory and event bus) and the pairing
+// links.
+type live struct {
+	mesh *mesh.Mesh
+	pair *pair.Registry
+	desc string // the choice, for the startup log
+}
+
+// openLive picks the store, mesh and pairing together by the one switch,
+// RedisURL (PLAN-M10 §2): all on the Redis at RedisURL, sharing one client,
+// or all local (rooms on RoomsDir). So a partial config cannot arise; an
+// unreachable Redis fails here.
+func openLive(cfg Config) (live, error) {
 	switch {
 	case cfg.RedisURL != "" && cfg.RoomsDir != "":
-		return nil, errors.New("config: RoomsDir and RedisURL are both set; use one")
+		return live{}, errors.New("config: RoomsDir and RedisURL are both set; use one")
 	case cfg.RedisURL != "":
-		return store.OpenRedis(cfg.RedisURL)
+		c, err := store.ConnectRedis(cfg.RedisURL)
+		if err != nil {
+			return live{}, err
+		}
+		st := store.NewRedis(c)
+		edgeID, edgeAddr := edgeIdentity()
+		// The mesh's lease refresh and event subscription live as long as
+		// the process.
+		m := mesh.NewRedis(context.Background(), st, c, edgeID, edgeAddr)
+		// A claimer waits on the mesh's change feed: an approval adds a
+		// member, a room.changed from whichever edge approved (M10-D12).
+		p := pair.NewRedis(c, m.Watch)
+		return live{mesh: m, pair: p, desc: "redis (edge " + edgeID + ")"}, nil
 	default:
-		return store.Open(cfg.RoomsDir)
+		st, err := store.Open(cfg.RoomsDir)
+		if err != nil {
+			return live{}, err
+		}
+		return live{mesh: mesh.New(st), pair: pair.New(), desc: "local"}, nil
 	}
+}
+
+// edgeIdentity names this edge in tunn:edge:<id> and gives its inter-edge
+// dial address. The id is the hostname plus a random suffix: unique per
+// process even when two edges share a host, and it need not survive a
+// restart, as an edge's leases are ephemeral. The address is a placeholder,
+// the hostname: nothing dials another edge until Phase 3 (inter-edge
+// splicing), which decides the listener it names.
+func edgeIdentity() (id, addr string) {
+	host, err := os.Hostname()
+	if err != nil || host == "" {
+		host = "edge"
+	}
+	b := make([]byte, 4)
+	if _, err := rand.Read(b); err != nil {
+		panic(err)
+	}
+	return host + "-" + hex.EncodeToString(b), host
 }
 
 // New builds a tunn.sh server. Call SSH.ListenAndServe or SSH.Serve.
 func New(cfg Config) (*Server, error) {
-	st, err := openStore(cfg)
+	lv, err := openLive(cfg)
 	if err != nil {
 		return nil, err
 	}
@@ -103,8 +151,9 @@ func New(cfg Config) (*Server, error) {
 	}
 	cfg.AppURL = strings.TrimRight(cfg.AppURL, "/")
 	s := &Server{
-		Mesh:     mesh.New(st),
-		Pair:     pair.New(),
+		Mesh:     lv.mesh,
+		Pair:     lv.pair,
+		Live:     lv.desc,
 		Public:   ParsePublic(cfg.Public),
 		AppURL:   cfg.AppURL,
 		relayURL: cfg.RelayURL,

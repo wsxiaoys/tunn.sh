@@ -47,6 +47,17 @@ func redisKeyKey(key string) string { return redisKeyPrefix + key }
 // OpenRedis connects to the Redis at url (redis:// or rediss://) and checks
 // that it answers.
 func OpenRedis(url string) (Store, error) {
+	c, err := ConnectRedis(url)
+	if err != nil {
+		return nil, err
+	}
+	return NewRedis(c), nil
+}
+
+// ConnectRedis opens a client for the Redis at url (redis:// or rediss://)
+// and checks that it answers, so a server sharing one client between the
+// store and the live mesh fails fast on an unreachable Redis.
+func ConnectRedis(url string) (*redis.Client, error) {
 	opt, err := redis.ParseURL(url)
 	if err != nil {
 		return nil, fmt.Errorf("redis url: %w", err)
@@ -58,8 +69,11 @@ func OpenRedis(url string) (Store, error) {
 		c.Close()
 		return nil, fmt.Errorf("redis: %w", err)
 	}
-	return &Redis{c: c}, nil
+	return c, nil
 }
+
+// NewRedis returns the store kept in the Redis behind c.
+func NewRedis(c *redis.Client) *Redis { return &Redis{c: c} }
 
 // Warnings is always empty: rooms are validated as they are written.
 func (s *Redis) Warnings() []string { return nil }

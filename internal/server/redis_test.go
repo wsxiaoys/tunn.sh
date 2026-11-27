@@ -6,10 +6,12 @@ import (
 	"path/filepath"
 	"strings"
 	"testing"
+	"time"
 
 	"github.com/alicebob/miniredis/v2"
 	gossh "golang.org/x/crypto/ssh"
 
+	"tunn.sh/internal/pair"
 	"tunn.sh/internal/store"
 )
 
@@ -53,6 +55,80 @@ func TestTwoServersShareRedis(t *testing.T) {
 	}
 	if r, m, ok := a.Mesh.Store.Lookup(box); !ok || r.ID != room.ID || m.Name != "gpu" {
 		t.Fatalf("A lookup: %v %+v", ok, m)
+	}
+}
+
+// The one switch wires the live mesh and pairing to Redis too, not just the
+// store (PLAN-M10 M10.4): a browser pairing link minted on A is claimed
+// through B and approved on A, and the approval's room change reaches B's
+// change feed. With either still in-process, B would not know the link and
+// would never see A's change.
+func TestTwoServersShareLiveMesh(t *testing.T) {
+	mr := miniredis.RunT(t)
+	newServer := func() *Server {
+		s, err := New(Config{RedisURL: "redis://" + mr.Addr(), HostKeyPath: filepath.Join(t.TempDir(), "host_ed25519"), Public: "tunn.sh"})
+		if err != nil {
+			t.Fatal(err)
+		}
+		if !strings.HasPrefix(s.Live, "redis (edge ") {
+			t.Fatalf("Live = %q; want redis", s.Live)
+		}
+		return s
+	}
+	a, b := newServer(), newServer()
+	if a.Live == b.Live {
+		t.Fatalf("two edges share an id: %q", a.Live)
+	}
+	waitFor(t, "both edges subscribed", func() bool { return mr.PubSubNumSub("tunn:events")["tunn:events"] == 2 })
+
+	room, err := a.Mesh.Store.CreateRoom(testKey(t))
+	if err != nil {
+		t.Fatal(err)
+	}
+	link := a.Pair.Create(room.ID, pair.KindDevice)
+	defer link.Cancel()
+	browser := testKey(t)
+	type result struct {
+		room, name string
+		err        error
+	}
+	got := make(chan result, 1)
+	go func() {
+		r, n, err := b.Pair.Claim(t.Context(), link.Secret, pair.Claim{Kind: pair.KindDevice, Key: browser, Label: "chrome-macos"}, nil)
+		got <- result{r, n, err}
+	}()
+	waitFor(t, "claim pending on A", func() bool { _, ok := link.Pending(); return ok })
+
+	changed := b.Mesh.Watch()
+	if err := link.Approve(func(c pair.Claim) (string, error) {
+		m, err := a.Mesh.AddDevice(room.ID, c.Key, c.Label)
+		return m.Name, err
+	}); err != nil {
+		t.Fatal(err)
+	}
+	select {
+	case <-changed:
+	case <-time.After(2 * time.Second):
+		t.Fatal("B's change feed did not fire on A's room change")
+	}
+	select {
+	case r := <-got:
+		if r.err != nil || r.room != room.ID || r.name == "" {
+			t.Fatalf("claim on B: %+v", r)
+		}
+	case <-time.After(2 * time.Second):
+		t.Fatal("claim on B did not resolve")
+	}
+}
+
+func waitFor(t *testing.T, what string, cond func() bool) {
+	t.Helper()
+	deadline := time.Now().Add(2 * time.Second)
+	for !cond() {
+		if time.Now().After(deadline) {
+			t.Fatalf("timed out waiting for %s", what)
+		}
+		time.Sleep(5 * time.Millisecond)
 	}
 }
 
