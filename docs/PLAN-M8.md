@@ -229,16 +229,46 @@ block.
 
 ---
 
-## 7. Not in M8 — what the node runs afterwards
+## 7. The thinking, demonstrated — Herdr / Rex by hand
 
-M8 is only the **address and the ssh config that backs it**. Whether a node
-then runs a remote agent runtime — pi-subagents `machine:` over Herdr/Rex, an
-IDE server, anything else — is a separate concern, and not the driver here. The
-point is that one uniform ssh target makes any such consumer a one-liner;
-`herdr machine add tunn.sh+tinybox` is the illustration, not a deliverable, and
-installing Herdr/Pi on a node stays the operator's per-node choice. (If the
-machine running that consumer is not itself a node, it has no block and must
-use the `-J` form — the §4 caveat.)
+M8 is only the **address and the ssh config that backs it**; what a node runs
+afterwards is a separate concern. But the value of a *single token* is easiest
+to see by writing the integration both ways. Neither tool takes `-J` — both
+shell out to `ssh` — so the jump has to live in ssh config either way.
+
+**Without the one-token target** (the `-J` recipe is the only address), every
+caller hand-writes a jump-configured alias *per node* before either tool works:
+
+```
+# ~/.ssh/config — written by hand, once per node
+Host tunn-tinybox
+  HostName node+tinybox        # the old target form
+  ProxyJump tunn.sh
+  User meng
+  IdentityFile ~/.ssh/id_rsa
+```
+
+```sh
+herdr machine add tunn-tinybox --label tinybox --remote-session subagents
+rex   hosts add tinybox ssh://tunn-tinybox
+```
+
+**With `<relay>+<node>`**, `connect` wrote the block once and the target itself
+carries the relay, the hop, and the node:
+
+```sh
+herdr machine add tunn.sh+tinybox --label tinybox --remote-session subagents
+rex   hosts add tinybox ssh://tunn.sh+tinybox
+```
+
+(`rex server install ssh://tunn.sh+tinybox` is the one-step form that also
+installs Rex on the node. A caller without the block still needs the alias —
+§4 caveat.)
+
+What a node then runs — pi-subagents `machine:` over Herdr/Rex, an IDE server,
+anything else — is out of M8. `herdr machine add` is the illustration, not a
+deliverable, and installing Herdr/Pi on a node stays the operator's per-node
+choice.
 
 ---
 
