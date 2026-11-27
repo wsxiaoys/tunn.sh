@@ -160,9 +160,11 @@ func (d *redisDirectory) put(n *Node) *Node {
 	d.held[n.Key] = heldNode{n: n, epoch: e}
 	d.mu.Unlock()
 
+	// One MULTI/EXEC: no other client sees the lease without the node in
+	// this edge's node set, or the reverse.
 	ctx, cancel := redisCtx()
 	defer cancel()
-	_, err := d.c.Pipelined(ctx, func(p redis.Pipeliner) error {
+	_, err := d.c.TxPipelined(ctx, func(p redis.Pipeliner) error {
 		p.Set(ctx, redisNodeKey(n.Key), d.leaseJSON(n, e), leaseTTL)
 		p.SAdd(ctx, redisEdgeNodesKey(d.edgeID), n.Key)
 		p.Expire(ctx, redisEdgeNodesKey(d.edgeID), leaseTTL)
@@ -191,9 +193,10 @@ func (d *redisDirectory) remove(n *Node) {
 	d.local.remove(n)
 	d.mu.Unlock()
 
+	// One MULTI/EXEC, as in put: the lease and the node-set member go together.
 	ctx, cancel := redisCtx()
 	defer cancel()
-	_, err := d.c.Pipelined(ctx, func(p redis.Pipeliner) error {
+	_, err := d.c.TxPipelined(ctx, func(p redis.Pipeliner) error {
 		deleteLeaseScript.Eval(ctx, p, []string{redisNodeKey(n.Key)}, string(h.epoch))
 		p.SRem(ctx, redisEdgeNodesKey(d.edgeID), n.Key)
 		publishEvents(ctx, p, meshEvent{Type: eventNodeOffline, Edge: d.edgeID, Key: n.Key, Epoch: h.epoch})
