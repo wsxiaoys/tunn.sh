@@ -20,7 +20,6 @@ import (
 	"charm.land/ssh"
 
 	"tunn.sh/internal/server"
-	"tunn.sh/internal/store"
 )
 
 func main() {
@@ -37,12 +36,9 @@ func main() {
 		relayURL   = flag.String("relay-url", server.DefaultRelayURL, "how the web app reaches --web-addr (put in pairing links when not the default)")
 		webOrigins = flag.String("web-origin", "", "comma-separated page origins allowed on the relay (default: --app-url's origin)")
 		webIP      = flag.String("web-ip-header", "", `trusted proxy header with the client IP, e.g. "Fly-Client-IP"`)
-
-		migrate = flag.Bool("migrate-to-redis", false, "copy every room in --rooms DIR into TUNN_REDIS_URL, verify, and exit (the files are left as they are)")
 	)
 	flag.Usage = func() {
 		fmt.Fprintln(os.Stderr, "usage: tunn.sh (--rooms DIR | TUNN_REDIS_URL) (--key FILE | TUNN_HOST_KEY) [--addr :2222] [--public HOST[:PORT]] [--client PATH] [--clients DIR] [--web-addr :8080 …]")
-		fmt.Fprintln(os.Stderr, "       TUNN_REDIS_URL=… tunn.sh --migrate-to-redis --rooms DIR")
 		fmt.Fprintln(os.Stderr)
 		flag.VisitAll(func(f *flag.Flag) {
 			name, usage := flag.UnquoteUsage(f)
@@ -62,10 +58,6 @@ func main() {
 	// The rooms are either files on disk (--rooms) or in Redis (TUNN_REDIS_URL,
 	// an env var like TUNN_HOST_KEY so its password stays out of argv).
 	redisURL := os.Getenv("TUNN_REDIS_URL")
-	if *migrate {
-		migrateToRedis(*rooms, redisURL)
-		return
-	}
 	if (*rooms == "" && redisURL == "") || (*key == "" && hostKeyPEM == "") {
 		fmt.Fprintln(os.Stderr, "tunn.sh: a room store and a host key are required: --rooms DIR or TUNN_REDIS_URL, and --key FILE or TUNN_HOST_KEY inline, e.g.")
 		fmt.Fprintln(os.Stderr, "  tunn.sh --rooms /var/lib/tunn.sh/rooms --key /etc/tunn.sh/host_ed25519")
@@ -169,26 +161,6 @@ func main() {
 	if err := srv.SSH.ListenAndServe(); err != nil && !errors.Is(err, ssh.ErrServerClosed) {
 		log.Fatalf("serve: %v", err)
 	}
-}
-
-// migrateToRedis is --migrate-to-redis: a one-shot copy of the local store
-// into Redis (PLAN-M9 M9.3). It needs no host key and starts no server.
-func migrateToRedis(rooms, redisURL string) {
-	if rooms == "" || redisURL == "" {
-		fmt.Fprintln(os.Stderr, "tunn.sh: --migrate-to-redis needs both --rooms DIR and TUNN_REDIS_URL, e.g.")
-		fmt.Fprintln(os.Stderr, "  TUNN_REDIS_URL=redis://localhost:6379/0 tunn.sh --migrate-to-redis --rooms /var/lib/tunn.sh/rooms")
-		os.Exit(2)
-	}
-	rep, err := store.MigrateToRedis(rooms, redisURL)
-	for _, w := range rep.Warnings {
-		log.Printf("warning: %s", w)
-	}
-	if err != nil {
-		log.Fatalf("%v (%d of %d rooms done; %s is unchanged)", err, rep.Written+rep.Skipped, rep.Rooms, rooms)
-	}
-	// Never print the Redis URL, which may carry a password.
-	fmt.Printf("migrated %d rooms from %s to redis (TUNN_REDIS_URL): %d written, %d already present; verified\n",
-		rep.Rooms, rooms, rep.Written, rep.Skipped)
 }
 
 func splitList(s string) []string {
