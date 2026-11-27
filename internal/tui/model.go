@@ -130,9 +130,12 @@ type Model struct {
 	flash   string
 	flashAt time.Time
 
-	// Browser pairing (nil registry = off).
+	// The pairing/invite registry (WithPairing) and whether browser pairing
+	// is available (WithBrowser: the web relay, --web-addr). Node invites
+	// never need the relay.
 	pairReg  *pair.Registry
 	pairLink func(secret string) string
+	browser  bool
 	link     *pair.Link // the open dialog's link
 
 	room   store.Room
@@ -414,7 +417,7 @@ func (m Model) handleKey(msg tea.KeyPressMsg) (tea.Model, tea.Cmd) {
 	case key.Matches(msg, k.Copy):
 		return m.copyCmd()
 	case key.Matches(msg, k.Add):
-		if m.tab == tabDevices && m.pairReg != nil {
+		if m.tab == tabDevices && m.browser {
 			return m.openAddDevice()
 		}
 		return m.openAdd()

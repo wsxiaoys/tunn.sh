@@ -12,13 +12,20 @@ import (
 	"tunn.sh/internal/pair"
 )
 
-// WithPairing enables browser pairing (PLAN-M4 §4) and node invites (M7):
-// links come from reg, device links are formatted by link (the page URL with
-// the secret in its #fragment), and the invite dialog formats the join
-// command itself. It also adds the browser choice to the `a` dialog on the
-// devices tab.
+// WithPairing enables node invites (M7) and browser pairing (PLAN-M4 §4):
+// the registry serves both and does not depend on the relay. Device links
+// are formatted by link (the page URL with the secret in its #fragment);
+// the invite dialog formats the join command itself. Browser pairing is
+// switched on separately with WithBrowser.
 func (m Model) WithPairing(reg *pair.Registry, link func(secret string) string) Model {
 	m.pairReg, m.pairLink = reg, link
+	return m
+}
+
+// WithBrowser marks whether browser pairing is available (the relay is on,
+// i.e. --web-addr). Node invites do not need it.
+func (m Model) WithBrowser(on bool) Model {
+	m.browser = on
 	return m
 }
 
@@ -55,7 +62,7 @@ func (m Model) addDeviceKey(msg tea.KeyPressMsg) (tea.Model, tea.Cmd) {
 
 // openPair creates a fresh pairing link and shows the dialog.
 func (m Model) openPair() (tea.Model, tea.Cmd) {
-	if m.pairReg == nil {
+	if !m.browser || m.pairReg == nil {
 		m.setFlash("error: browser pairing is off on this server (no --web-addr)")
 		return m, nil
 	}
@@ -70,7 +77,7 @@ func (m Model) openPair() (tea.Model, tea.Cmd) {
 // openInvite creates a fresh invite code and shows the dialog (i, nodes tab).
 func (m Model) openInvite() (tea.Model, tea.Cmd) {
 	if m.pairReg == nil {
-		m.setFlash("error: invites are off on this server (no --web-addr)")
+		m.setFlash("error: invites are off on this server")
 		return m, nil
 	}
 	if m.link != nil {
