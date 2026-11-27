@@ -319,6 +319,30 @@ IPs, successful punch) bypass the relay — lower latency, no relay bandwidth,
 native UDP. Deferred; v1 stands on its own. Pairs with the bounded
 LAN-direct `tunn dial` idea in [`BACKLOG.md`](BACKLOG.md).
 
+### Why no UDP — anywhere
+
+The relay never needs UDP, at any stage:
+
+- **v1 relay-only** is WireGuard-over-TCP — the same model as Tailscale's DERP
+  (WireGuard packets inside a TCP/TLS/HTTPS stream). On the node, `wireguard-go`'s
+  `conn.Bind` is backed by the relay stream (the DERP-only mode of
+  `magicsock`), **not** a UDP socket. The node opens no UDP; the relay touches no
+  UDP.
+- **v2 direct paths** use UDP only **between two peers** (their own networks);
+  the relay still only signals, over the existing TCP/SSH control channel. Our
+  infrastructure never handles UDP at any stage.
+- **Fly.io UDP is unnecessary.** It works, but costs: a dedicated public IPv4
+  ($2/mo), binding `fly-global-services` with identical internal/external port,
+  no public IPv6; and a machine change drops every in-flight flow. Anycast —
+  Fly's headline — buys nothing for a relay, which wants a *stable rendezvous
+  point*, not proximity.
+
+This is a statement about **our** transport, not a removal of the TCP-over-TCP
+caveat above: WG-over-TCP is, for inner-TCP flows (ssh/HTTP), genuine
+TCP-over-TCP, and that cost stays. "No UDP" and "TCP-over-TCP applies" are both
+true — the first is why the relay can live on Fly's TCP edge; the second is the
+price of the TCP/443-everywhere property.
+
 ---
 
 ## 9. Reach — peers and non-peers
