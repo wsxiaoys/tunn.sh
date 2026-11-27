@@ -156,8 +156,18 @@ func TestNormalizeNote(t *testing.T) {
 	}
 }
 
-func TestNodes(t *testing.T) {
-	s, _ := Open("")
+func memStore(t *testing.T) Store {
+	t.Helper()
+	s, err := Open("")
+	if err != nil {
+		t.Fatal(err)
+	}
+	return s
+}
+
+func TestNodes(t *testing.T) { testNodes(t, memStore(t)) }
+
+func testNodes(t *testing.T, s Store) {
 	admin, a, b := newKey(t), newKey(t), newKey(t)
 	room, _ := s.CreateRoom(admin)
 	s.AddMember(room.ID, b, "zeta", nodeOnly)
@@ -172,8 +182,9 @@ func TestNodes(t *testing.T) {
 }
 
 // Node and admin are independent: either can change without the other.
-func TestUpdateMember(t *testing.T) {
-	s, _ := Open("")
+func TestUpdateMember(t *testing.T) { testUpdateMember(t, memStore(t)) }
+
+func testUpdateMember(t *testing.T, s Store) {
 	admin, box := newKey(t), newKey(t)
 	room, _ := s.CreateRoom(admin)
 	self := room.Members[0].Name
@@ -228,8 +239,9 @@ func TestNormalizeName(t *testing.T) {
 	}
 }
 
-func TestDerivedNames(t *testing.T) {
-	s, _ := Open("")
+func TestDerivedNames(t *testing.T) { testDerivedNames(t, memStore(t)) }
+
+func testDerivedNames(t *testing.T, s Store) {
 	admin := newKey(t)
 	room, _ := s.CreateRoom(admin) // no comment: fallback
 	if n := room.Members[0].Name; !strings.HasPrefix(n, "admin-") || len(n) != len("admin-")+4 {

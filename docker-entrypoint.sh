@@ -8,6 +8,8 @@
 #   TUNN_PUBLIC   host[:port] clients use to reach this server (default tunn.sh)
 #   TUNN_ADDR     listen address (default :2222)
 #   TUNN_ROOMS    directory of room-<id>.json files (default /data/rooms)
+#   TUNN_REDIS_URL keep the rooms in this Redis instead (redis[s]://…); when
+#                 set, TUNN_ROOMS is ignored
 #   TUNN_KEY      SSH host private key file (default /data/host_ed25519)
 #   TUNN_HOST_KEY SSH host private key as inline OpenSSH/PEM text; when set,
 #                 no key file and no volume is needed (TUNN_KEY is ignored)
@@ -44,11 +46,10 @@ set -- --web-addr "${TUNN_WEB_ADDR-:8080}" "$@"
 
 # An inline host key needs no file: the server reads TUNN_HOST_KEY itself, so
 # --key (which would be a second, conflicting source) must not be passed.
-if [ -n "${TUNN_HOST_KEY:-}" ]; then
-	set -- --rooms "${TUNN_ROOMS:-/data/rooms}" "$@"
-else
-	set -- --rooms "${TUNN_ROOMS:-/data/rooms}" --key "${TUNN_KEY:-/data/host_ed25519}" "$@"
-fi
+# Likewise the server reads TUNN_REDIS_URL itself (its password stays out of
+# argv), and --rooms must not be passed alongside it.
+[ -z "${TUNN_HOST_KEY:-}" ] && set -- --key "${TUNN_KEY:-/data/host_ed25519}" "$@"
+[ -z "${TUNN_REDIS_URL:-}" ] && set -- --rooms "${TUNN_ROOMS:-/data/rooms}" "$@"
 
 exec /usr/local/bin/tunn.sh \
 	--addr "${TUNN_ADDR:-:2222}" \

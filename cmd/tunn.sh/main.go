@@ -25,7 +25,7 @@ import (
 func main() {
 	var (
 		addr    = flag.String("addr", ":2222", "TCP address to listen on")
-		rooms   = flag.String("rooms", "", "directory of room-<id>.json files (required)")
+		rooms   = flag.String("rooms", "", "directory of room-<id>.json files (required unless TUNN_REDIS_URL is set)")
 		key     = flag.String("key", "", "SSH host private key file (required unless TUNN_HOST_KEY is set; generated if absent)")
 		client  = flag.String("client", defaultClient(), "the `tunn` client binary handed to nodes by `connect`")
 		clients = flag.String("clients", "", "directory of tunn client binaries named tunn-<os>-<arch> (overrides --client)")
@@ -38,7 +38,7 @@ func main() {
 		webIP      = flag.String("web-ip-header", "", `trusted proxy header with the client IP, e.g. "Fly-Client-IP"`)
 	)
 	flag.Usage = func() {
-		fmt.Fprintln(os.Stderr, "usage: tunn.sh --rooms DIR (--key FILE | TUNN_HOST_KEY) [--addr :2222] [--public HOST[:PORT]] [--client PATH] [--clients DIR] [--web-addr :8080 …]")
+		fmt.Fprintln(os.Stderr, "usage: tunn.sh (--rooms DIR | TUNN_REDIS_URL) (--key FILE | TUNN_HOST_KEY) [--addr :2222] [--public HOST[:PORT]] [--client PATH] [--clients DIR] [--web-addr :8080 …]")
 		fmt.Fprintln(os.Stderr)
 		flag.VisitAll(func(f *flag.Flag) {
 			name, usage := flag.UnquoteUsage(f)
@@ -55,16 +55,26 @@ func main() {
 	// inline text (TUNN_HOST_KEY), so instances can boot with the same identity
 	// and no local volume. Exactly one source, never both.
 	hostKeyPEM := os.Getenv("TUNN_HOST_KEY")
-	if *rooms == "" || (*key == "" && hostKeyPEM == "") {
-		fmt.Fprintln(os.Stderr, "tunn.sh: --rooms and a host key are required: --key FILE, or TUNN_HOST_KEY inline, e.g.")
+	// The rooms are either files on disk (--rooms) or in Redis (TUNN_REDIS_URL,
+	// an env var like TUNN_HOST_KEY so its password stays out of argv).
+	redisURL := os.Getenv("TUNN_REDIS_URL")
+	if (*rooms == "" && redisURL == "") || (*key == "" && hostKeyPEM == "") {
+		fmt.Fprintln(os.Stderr, "tunn.sh: a room store and a host key are required: --rooms DIR or TUNN_REDIS_URL, and --key FILE or TUNN_HOST_KEY inline, e.g.")
 		fmt.Fprintln(os.Stderr, "  tunn.sh --rooms /var/lib/tunn.sh/rooms --key /etc/tunn.sh/host_ed25519")
 		fmt.Fprintln(os.Stderr, "  TUNN_HOST_KEY=\"$(cat host_ed25519)\" tunn.sh --rooms /var/lib/tunn.sh/rooms")
+		fmt.Fprintln(os.Stderr, "  TUNN_REDIS_URL=redis://localhost:6379/0 tunn.sh --key /etc/tunn.sh/host_ed25519")
 		fmt.Fprintln(os.Stderr)
 		flag.Usage()
 		os.Exit(2)
 	}
 	if *key != "" && hostKeyPEM != "" {
 		fmt.Fprintln(os.Stderr, "tunn.sh: --key and TUNN_HOST_KEY are both set; use one")
+		fmt.Fprintln(os.Stderr)
+		flag.Usage()
+		os.Exit(2)
+	}
+	if *rooms != "" && redisURL != "" {
+		fmt.Fprintln(os.Stderr, "tunn.sh: --rooms and TUNN_REDIS_URL are both set; use one")
 		fmt.Fprintln(os.Stderr)
 		flag.Usage()
 		os.Exit(2)
@@ -78,7 +88,10 @@ func main() {
 		*public = net.JoinHostPort("127.0.0.1", port)
 	}
 	// filepath.Dir("") is ".", so only make room for a key file we will write.
-	dirs := []string{*rooms}
+	var dirs []string
+	if *rooms != "" {
+		dirs = append(dirs, *rooms)
+	}
 	if *key != "" {
 		dirs = append(dirs, filepath.Dir(*key))
 	}
@@ -93,6 +106,7 @@ func main() {
 		HostKeyPath: *key,
 		HostKeyPEM:  []byte(hostKeyPEM),
 		RoomsDir:    *rooms,
+		RedisURL:    redisURL,
 		ClientPath:  *client,
 		ClientsDir:  *clients,
 		Public:      *public,
@@ -113,11 +127,16 @@ func main() {
 	if hostKeyDesc == "" {
 		hostKeyDesc = "inline (TUNN_HOST_KEY)"
 	}
+	// Nor the Redis URL, which may carry a password.
+	roomsDesc := *rooms
+	if redisURL != "" {
+		roomsDesc = "redis (TUNN_REDIS_URL)"
+	}
 	log.Printf("tunn.sh listening on %s (public %s)", *addr, *public)
 	if *clients != "" {
-		log.Printf("  rooms: %s   key: %s   clients: %s", *rooms, hostKeyDesc, *clients)
+		log.Printf("  rooms: %s   key: %s   clients: %s", roomsDesc, hostKeyDesc, *clients)
 	} else {
-		log.Printf("  rooms: %s   key: %s   client: %s", *rooms, hostKeyDesc, *client)
+		log.Printf("  rooms: %s   key: %s   client: %s", roomsDesc, hostKeyDesc, *client)
 	}
 	log.Printf("  admin: %s", srv.Public.SSH())
 	if srv.Web != nil {

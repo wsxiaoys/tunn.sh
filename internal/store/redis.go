@@ -1,0 +1,466 @@
+package store
+
+import (
+	"context"
+	"encoding/json"
+	"errors"
+	"fmt"
+	"slices"
+	"time"
+
+	"github.com/redis/go-redis/v9"
+)
+
+// Redis is a Store kept in Redis, uncached: every read goes to Redis, so any
+// number of instances sharing one Redis see the same rooms (PLAN-M9 §3, M9.2).
+//
+// Keys:
+//
+//	tunn:room:<id>            the room, the same JSON as a room-<id>.json file
+//	tunn:key:<normalized key> the id of the room the key belongs to
+//
+// Every mutation runs under WATCH on the room and key-index keys it reads and
+// commits the room and the index together in MULTI/EXEC, retrying when
+// another instance got there first. So a key belongs to at most one room and
+// no room update is lost.
+type Redis struct {
+	c *redis.Client
+}
+
+const (
+	redisRoomPrefix = "tunn:room:"
+	redisKeyPrefix  = "tunn:key:"
+
+	// redisMaxAttempts bounds the optimistic retries of one mutation.
+	redisMaxAttempts = 32
+	// redisTimeout bounds one store operation, retries included.
+	redisTimeout = 10 * time.Second
+)
+
+// errRedisContention means a mutation lost its optimistic race
+// redisMaxAttempts times in a row.
+var errRedisContention = errors.New("store: redis: too many concurrent updates, try again")
+
+func redisRoomKey(id string) string { return redisRoomPrefix + id }
+func redisKeyKey(key string) string { return redisKeyPrefix + key }
+
+// OpenRedis connects to the Redis at url (redis:// or rediss://) and checks
+// that it answers.
+func OpenRedis(url string) (Store, error) {
+	opt, err := redis.ParseURL(url)
+	if err != nil {
+		return nil, fmt.Errorf("redis url: %w", err)
+	}
+	c := redis.NewClient(opt)
+	ctx, cancel := context.WithTimeout(context.Background(), redisTimeout)
+	defer cancel()
+	if err := c.Ping(ctx).Err(); err != nil {
+		c.Close()
+		return nil, fmt.Errorf("redis: %w", err)
+	}
+	return &Redis{c: c}, nil
+}
+
+// Warnings is always empty: rooms are validated as they are written.
+func (s *Redis) Warnings() []string { return nil }
+
+// getRoom reads room id; ErrNoRoom when it does not exist.
+func getRoom(ctx context.Context, c redis.Cmdable, id string) (*Room, error) {
+	b, err := c.Get(ctx, redisRoomKey(id)).Bytes()
+	if errors.Is(err, redis.Nil) {
+		return nil, ErrNoRoom
+	}
+	if err != nil {
+		return nil, err
+	}
+	var r Room
+	if err := json.Unmarshal(b, &r); err != nil {
+		return nil, fmt.Errorf("room %s: %w", id, err)
+	}
+	return &r, nil
+}
+
+// keyRoom returns the id of the room key belongs to, or "".
+func keyRoom(ctx context.Context, c redis.Cmdable, key string) (string, error) {
+	id, err := c.Get(ctx, redisKeyKey(key)).Result()
+	if errors.Is(err, redis.Nil) {
+		return "", nil
+	}
+	return id, err
+}
+
+// setRoom queues writing r in a transaction.
+func setRoom(ctx context.Context, p redis.Pipeliner, r *Room) error {
+	b, err := encodeRoom(r)
+	if err != nil {
+		return err
+	}
+	p.Set(ctx, redisRoomKey(r.ID), b, 0)
+	return nil
+}
+
+// txn runs fn under WATCH keys until its MULTI/EXEC commits, fn returns an
+// error, or redisMaxAttempts is reached.
+func (s *Redis) txn(ctx context.Context, fn func(*redis.Tx) error, keys ...string) error {
+	for range redisMaxAttempts {
+		err := s.c.Watch(ctx, fn, keys...)
+		if !errors.Is(err, redis.TxFailedErr) {
+			return err
+		}
+	}
+	return errRedisContention
+}
+
+// commitRoom writes r in one MULTI/EXEC; claim/release add and remove keys
+// from the key index.
+func commitRoom(ctx context.Context, tx *redis.Tx, r *Room, claim, release []string) error {
+	_, err := tx.TxPipelined(ctx, func(p redis.Pipeliner) error {
+		if err := setRoom(ctx, p, r); err != nil {
+			return err
+		}
+		for _, k := range claim {
+			p.Set(ctx, redisKeyKey(k), r.ID, 0)
+		}
+		for _, k := range release {
+			p.Del(ctx, redisKeyKey(k))
+		}
+		return nil
+	})
+	return err
+}
+
+func redisCtx() (context.Context, context.CancelFunc) {
+	return context.WithTimeout(context.Background(), redisTimeout)
+}
+
+// Lookup finds the room and member for key.
+func (s *Redis) Lookup(key string) (Room, Member, bool) {
+	ctx, cancel := redisCtx()
+	defer cancel()
+	id, err := keyRoom(ctx, s.c, key)
+	if err != nil || id == "" {
+		return Room{}, Member{}, false
+	}
+	r, err := getRoom(ctx, s.c, id)
+	if err != nil {
+		return Room{}, Member{}, false
+	}
+	m, ok := r.MemberByKey(key)
+	if !ok {
+		return Room{}, Member{}, false
+	}
+	return *r, m, true
+}
+
+// Room returns a snapshot of room id.
+func (s *Redis) Room(id string) (Room, bool) {
+	ctx, cancel := redisCtx()
+	defer cancel()
+	r, err := getRoom(ctx, s.c, id)
+	if err != nil {
+		return Room{}, false
+	}
+	return *r, true
+}
+
+// errRoomIDTaken asks CreateRoom to pick another random id.
+var errRoomIDTaken = errors.New("room id taken")
+
+// CreateRoom creates a new room with keyLine as its first admin, named
+// after the key comment if there is one.
+func (s *Redis) CreateRoom(keyLine string) (Room, error) {
+	key, err := NormalizeKey(keyLine)
+	if err != nil {
+		return Room{}, err
+	}
+	name := DeriveName(KeyComment(keyLine), "", key, false)
+	ctx, cancel := redisCtx()
+	defer cancel()
+	for {
+		id := randomRoomID()
+		var r *Room
+		err := s.txn(ctx, func(tx *redis.Tx) error {
+			if owner, err := keyRoom(ctx, tx, key); err != nil {
+				return err
+			} else if owner != "" {
+				return ErrRoomCreated
+			}
+			if n, err := tx.Exists(ctx, redisRoomKey(id)).Result(); err != nil {
+				return err
+			} else if n > 0 {
+				return errRoomIDTaken
+			}
+			now := time.Now().UTC()
+			r = &Room{ID: id, Created: now, Members: []Member{{
+				Name: name, NameAuto: true, Key: key, Access: Access{Admin: true}, Added: now,
+			}}}
+			return commitRoom(ctx, tx, r, []string{key}, nil)
+		}, redisKeyKey(key), redisRoomKey(id))
+		if errors.Is(err, errRoomIDTaken) {
+			continue
+		}
+		if err != nil {
+			return Room{}, err
+		}
+		return *r, nil
+	}
+}
+
+// AddMember authorizes a new key in room. An empty name is derived from the
+// key comment (§1.4) and stays automatic until the node's first connect.
+func (s *Redis) AddMember(roomID, keyLine, name string, a Access) (Member, error) {
+	key, err := NormalizeKey(keyLine)
+	if err != nil {
+		return Member{}, err
+	}
+	auto := name == ""
+	if !auto && !ValidName(name) {
+		return Member{}, ErrBadName
+	}
+	a, ok := a.valid()
+	if !ok {
+		return Member{}, ErrNoAccess
+	}
+	ctx, cancel := redisCtx()
+	defer cancel()
+	var m Member
+	err = s.txn(ctx, func(tx *redis.Tx) error {
+		r, err := getRoom(ctx, tx, roomID)
+		if err != nil {
+			return err
+		}
+		if owner, err := keyRoom(ctx, tx, key); err != nil {
+			return err
+		} else if owner != "" {
+			return ErrKeyTaken
+		}
+		n := name
+		if auto {
+			n = uniqueName(*r, DeriveName(KeyComment(keyLine), "", key, a.Node), "")
+		} else if _, taken := r.Member(n); taken {
+			return ErrNameTaken
+		}
+		m = Member{Name: n, NameAuto: auto, Key: key, Access: a, Added: time.Now().UTC()}
+		r.Members = append(r.Members, m)
+		return commitRoom(ctx, tx, r, []string{key}, nil)
+	}, redisRoomKey(roomID), redisKeyKey(key))
+	if err != nil {
+		return Member{}, err
+	}
+	return m, nil
+}
+
+// AddDevice authorizes a paired browser's key as a device, named after label
+// (e.g. "chrome-macos"), made unique in the room. A key that is already a
+// device of this room is returned as is.
+func (s *Redis) AddDevice(roomID, keyLine, label string) (Member, error) {
+	key, err := NormalizeKey(keyLine)
+	if err != nil {
+		return Member{}, err
+	}
+	base := NormalizeName(label)
+	if base == "" {
+		base = "browser"
+	}
+	ctx, cancel := redisCtx()
+	defer cancel()
+	var m Member
+	err = s.txn(ctx, func(tx *redis.Tx) error {
+		r, err := getRoom(ctx, tx, roomID)
+		if err != nil {
+			return err
+		}
+		if owner, err := keyRoom(ctx, tx, key); err != nil {
+			return err
+		} else if owner != "" {
+			if old, ok := r.MemberByKey(key); ok && owner == roomID && old.Device {
+				m = old
+				return nil
+			}
+			return ErrKeyTaken
+		}
+		m = Member{Name: uniqueName(*r, base, ""), Key: key, Access: Access{Device: true}, Added: time.Now().UTC()}
+		r.Members = append(r.Members, m)
+		return commitRoom(ctx, tx, r, []string{key}, nil)
+	}, redisRoomKey(roomID), redisKeyKey(key))
+	if err != nil {
+		return Member{}, err
+	}
+	return m, nil
+}
+
+// UpdateMember renames a member and sets its access. A member with neither
+// node nor admin is refused (use RemoveMember); the room must keep at least
+// one admin. A changed name is no longer automatic.
+func (s *Redis) UpdateMember(roomID, name, newName string, a Access) (Member, error) {
+	if !ValidName(newName) {
+		return Member{}, ErrBadName
+	}
+	a, ok := a.valid()
+	if !ok {
+		return Member{}, ErrNoAccess
+	}
+	ctx, cancel := redisCtx()
+	defer cancel()
+	var m Member
+	err := s.txn(ctx, func(tx *redis.Tx) error {
+		r, err := getRoom(ctx, tx, roomID)
+		if err != nil {
+			return err
+		}
+		idx, admins := -1, 0
+		for i, m := range r.Members {
+			if m.Name == name {
+				idx = i
+			} else if m.Name == newName {
+				return ErrNameTaken
+			}
+			if m.Admin {
+				admins++
+			}
+		}
+		if idx < 0 {
+			return ErrNoMember
+		}
+		old := r.Members[idx]
+		if old.Admin && !a.Admin && admins == 1 {
+			return ErrLastAdmin
+		}
+		m = old
+		if newName != old.Name {
+			m.Name, m.NameAuto = newName, false
+		}
+		m.Access = a
+		r.Members[idx] = m
+		return commitRoom(ctx, tx, r, nil, nil)
+	}, redisRoomKey(roomID))
+	if err != nil {
+		return Member{}, err
+	}
+	return m, nil
+}
+
+// SetNote sets the free-text note of the member called name ("" clears it).
+func (s *Redis) SetNote(roomID, name, note string) (Member, error) {
+	note = NormalizeNote(note)
+	ctx, cancel := redisCtx()
+	defer cancel()
+	var m Member
+	err := s.txn(ctx, func(tx *redis.Tx) error {
+		r, err := getRoom(ctx, tx, roomID)
+		if err != nil {
+			return err
+		}
+		idx := slices.IndexFunc(r.Members, func(m Member) bool { return m.Name == name })
+		if idx < 0 {
+			return ErrNoMember
+		}
+		m = r.Members[idx]
+		m.Note = note
+		r.Members[idx] = m
+		return commitRoom(ctx, tx, r, nil, nil)
+	}, redisRoomKey(roomID))
+	if err != nil {
+		return Member{}, err
+	}
+	return m, nil
+}
+
+// NameFromHost is the first-connect rename (§1.4): a node whose name is
+// still automatic is renamed after its hostname (made unique), and its name
+// is frozen from then on. changed reports whether the name changed.
+func (s *Redis) NameFromHost(roomID, key, hostname string) (m Member, changed bool, err error) {
+	ctx, cancel := redisCtx()
+	defer cancel()
+	var old Member
+	err = s.txn(ctx, func(tx *redis.Tx) error {
+		r, err := getRoom(ctx, tx, roomID)
+		if err != nil {
+			return err
+		}
+		idx := slices.IndexFunc(r.Members, func(m Member) bool { return m.Key == key })
+		if idx < 0 {
+			return ErrNoMember
+		}
+		old = r.Members[idx]
+		m = old
+		if !old.NameAuto || !old.Node {
+			return nil
+		}
+		m.NameAuto = false
+		if base := NormalizeName(hostname); base != "" {
+			m.Name = uniqueName(*r, base, key)
+		}
+		r.Members[idx] = m
+		return commitRoom(ctx, tx, r, nil, nil)
+	}, redisRoomKey(roomID))
+	switch {
+	case errors.Is(err, ErrNoRoom), errors.Is(err, ErrNoMember):
+		return Member{}, false, err
+	case err != nil:
+		return old, false, err
+	}
+	return m, m.Name != old.Name, nil
+}
+
+// RemoveMember revokes the member called name. The last admin cannot be
+// removed (close the room instead).
+func (s *Redis) RemoveMember(roomID, name string) (Member, error) {
+	ctx, cancel := redisCtx()
+	defer cancel()
+	var m Member
+	err := s.txn(ctx, func(tx *redis.Tx) error {
+		r, err := getRoom(ctx, tx, roomID)
+		if err != nil {
+			return err
+		}
+		idx, admins := -1, 0
+		for i, m := range r.Members {
+			if m.Name == name {
+				idx = i
+			}
+			if m.Admin {
+				admins++
+			}
+		}
+		if idx < 0 {
+			return ErrNoMember
+		}
+		m = r.Members[idx]
+		if m.Admin && admins == 1 {
+			return ErrLastAdmin
+		}
+		r.Members = slices.Delete(r.Members, idx, idx+1)
+		return commitRoom(ctx, tx, r, nil, []string{m.Key})
+	}, redisRoomKey(roomID))
+	if err != nil {
+		return Member{}, err
+	}
+	return m, nil
+}
+
+// CloseRoom deletes a room and frees all of its keys.
+func (s *Redis) CloseRoom(roomID string) (Room, error) {
+	ctx, cancel := redisCtx()
+	defer cancel()
+	var r *Room
+	err := s.txn(ctx, func(tx *redis.Tx) error {
+		var err error
+		r, err = getRoom(ctx, tx, roomID)
+		if err != nil {
+			return err
+		}
+		_, err = tx.TxPipelined(ctx, func(p redis.Pipeliner) error {
+			p.Del(ctx, redisRoomKey(roomID))
+			for _, m := range r.Members {
+				p.Del(ctx, redisKeyKey(m.Key))
+			}
+			return nil
+		})
+		return err
+	}, redisRoomKey(roomID))
+	if err != nil {
+		return Room{}, err
+	}
+	return *r, nil
+}
