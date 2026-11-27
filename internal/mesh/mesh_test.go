@@ -60,6 +60,13 @@ func connectNode(t *testing.T, m *Mesh, key string) *fakeNode {
 
 func connectHost(t *testing.T, m *Mesh, key, hostname string) *fakeNode {
 	t.Helper()
+	return connectHello(t, m, key, proto.Msg{Type: proto.TypeHello, Platform: "linux/amd64", Hostname: hostname, Shell: "herdr",
+		Streams: []string{proto.StreamSSH, proto.StreamWeb}})
+}
+
+// connectHello is connectNode with the node's hello.
+func connectHello(t *testing.T, m *Mesh, key string, hello proto.Msg) *fakeNode {
+	t.Helper()
 	a, b := net.Pipe()
 	n := &fakeNode{done: make(chan error, 1)}
 	go func() { n.done <- m.Serve(a, key) }()
@@ -74,8 +81,7 @@ func connectHost(t *testing.T, m *Mesh, key, hostname string) *fakeNode {
 		t.Fatal(err)
 	}
 	n.sess, n.ctrl = sess, proto.NewConn(st)
-	if err := n.ctrl.Send(proto.Msg{Type: proto.TypeHello, Platform: "linux/amd64", Hostname: hostname, Shell: "herdr",
-		Streams: []string{proto.StreamSSH, proto.StreamWeb}}); err != nil {
+	if err := n.ctrl.Send(hello); err != nil {
 		t.Fatal(err)
 	}
 	n.w, err = n.ctrl.Recv()

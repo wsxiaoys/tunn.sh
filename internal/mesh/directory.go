@@ -18,6 +18,11 @@ type nodeDirectory interface {
 	// holder returns the lease of node key when another edge, one with an
 	// inter-edge address, holds it; ok is false otherwise.
 	holder(key string) (l nodeLease, ok bool)
+	// elsewhere lists the nodes of roomID other edges hold, unnamed, from
+	// this edge's presence view (M10-D8); forget drops node key from it if
+	// its entry is the registration upTo or older, reporting a change.
+	elsewhere(roomID string) []NodeInfo
+	forget(key string, upTo epoch) bool
 }
 
 // localDirectory is the in-process node directory: a node not in its map is
@@ -63,6 +68,11 @@ func (d *localDirectory) get(roomID, key string) *Node {
 
 // holder is always false: in one process no other edge holds a node.
 func (d *localDirectory) holder(string) (nodeLease, bool) { return nodeLease{}, false }
+
+// elsewhere is always empty: in one process no other edge holds a node.
+func (d *localDirectory) elsewhere(string) []NodeInfo { return nil }
+
+func (d *localDirectory) forget(string, epoch) bool { return false }
 
 func (d *localDirectory) inRoom(roomID string) []*Node {
 	d.mu.Lock()

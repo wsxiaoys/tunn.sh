@@ -310,8 +310,9 @@ Benefits of this split:
    budget cap. *Read regions are decided against* — one primary, no replicas
    (§3).
 2. **Presence & byte counters:** *Settled* — presence is edge-local and
-   event-driven, byte counters stay local and advisory
-   ([`PLAN-M10.md`](PLAN-M10.md) M10-D8).
+   event-driven, rebuilt from the leases on (re)subscribe; byte counters stay
+   local and advisory ([`PLAN-M10.md`](PLAN-M10.md) M10-D8,
+   [`PLAN-M11.md`](PLAN-M11.md) M11-D27).
 3. **Inter-edge auth:** *Answered (2026-11-27)* — Fly 6PN network isolation
    alone, **without** a shared secret; edges trust the network, no mTLS. A
    splice is authorized by the room (`Allowed`, re-checked by the holding

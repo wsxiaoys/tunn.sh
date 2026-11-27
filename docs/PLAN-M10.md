@@ -101,8 +101,8 @@ All messages go on the single `tunn:events` channel as JSON `{type, edge, ...}`;
 | `type` | When | Payload | Reactions (local, per edge) |
 | --- | --- | --- | --- |
 | `room.changed` | any store membership/access/note change | `{room, rev}` (`rev` from M9.2b) | re-push `AuthorizedKeys`; kick a revoked node/device; wake a waiting pairing; refresh the TUI |
-| `node.online` | a node registers on an edge (not per renew: refresh is batched, M10-D9) | `{key, edge, epoch}` | update the directory view; TUI presence |
-| `node.offline` | a node disconnects or its lease expires | `{key, edge, epoch}` | update the directory view |
+| `node.online` | a node registers on an edge (not per renew: refresh is batched, M10-D9) | `{key, edge, epoch, lease}` (`lease` = the lease it wrote, with the node's display metadata; PLAN-M11 M11-D27) | update the presence view; TUI presence |
+| `node.offline` | a node disconnects or its lease expires | `{key, edge, epoch}` | update the presence view |
 | `node.kick` | a node registers (a reconnect) | `{key, edge, older_than}` | drop this edge's tunnel of `key` if its epoch is strictly older (M10-D10) |
 
 Rules:
@@ -260,7 +260,7 @@ entry in `docs/BACKLOG.md` when M10 lands (user, 2026-11-27).
 | M10-D5 | **Single machine / no Redis stays the default** and must remain Redis-free. | Same guarantee M9 gives the store; self-host and dev keep zero deps. |
 | M10-D6 | M10 is the **control plane only**; data-plane splicing is Phase 3. | Keeps each phase deployable and testable; M10 is not HA by itself. |
 | M10-D7 | **One Redis, one `TUNN_REDIS_URL`** governs the store, the directory/bus, and pairing; a partial config is refused. | One operational dependency; a half-clustered relay is a foot-gun. |
-| M10-D8 | Presence is **edge-local RAM, kept via pub/sub** — never queried across edges; the view is composed from events. Counters stay advisory. | Presence is soft state like the room cache; a cross-edge query would be a new consistency problem for no gain. |
+| M10-D8 | Presence is **edge-local RAM, kept via pub/sub** — never queried across edges; the view is composed from events. Counters stay advisory. *Refined by PLAN-M11 M11-D27:* events alone cannot seed the view (no replay), so it is also rebuilt from the leases on every (re)subscribe, as the resync rule below prescribes; the leases carry the display metadata. | Presence is soft state like the room cache; a cross-edge query would be a new consistency problem for no gain. |
 | M10-D9 | `node:<key>` lease keys **+** an `edge:<id>:nodes` set for batch refresh/cleanup. | O(1) lookup on the hot path; bounded heartbeat commands per edge. |
 | M10-D10 | Epoch = registration `UnixNano` + random tiebreak; kick removes only a strictly-older lease. | A reconnect is strictly later in wall-clock; ties are broken without a global counter. |
 | M10-D11 | One event channel; a `tunn:rooms` (`room → rev`) hash is the snapshot, read with `HGETALL`; `PUB/SUB` is best-effort and reconnect reconciles against the hash. | Gives resync a cheap O(rooms) full-snapshot query without `SCAN`; the hash is the revision source. |

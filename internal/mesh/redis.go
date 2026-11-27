@@ -7,6 +7,7 @@ import (
 	"fmt"
 	"log"
 	"math/rand/v2"
+	"strings"
 	"sync"
 	"time"
 
@@ -19,7 +20,8 @@ import (
 // The redis implementations of the node directory and the event bus share
 // the live mesh between edges on one Redis (PLAN-M10 §2.1, M10.2):
 //
-//	tunn:node:<key>       lease JSON {edge_id, edge_addr, epoch, kinds}, EX 30
+//	tunn:node:<key>       lease JSON {edge_id, edge_addr, epoch, kinds, room,
+//	                      host_key, platform, shell, since}, EX 30
 //	tunn:edge:<id>:nodes  set of the node keys edge <id> holds, EX 30
 //	tunn:edge:<id>        edge <id>'s inter-edge dial address, EX 30; absent
 //	                      when the edge has none (no --edge-addr)
@@ -27,9 +29,12 @@ import (
 //	                      redis store publishes room.changed on it, in the
 //	                      commit of the change (PLAN-M11 M11-D11)
 //
-// Only routing metadata and events are shared: a node's tunnel stays on the
-// edge that holds it, and a caller on another edge reaches it through the
-// inter-edge splice to the edge its lease names (PLAN-M11 §2.2).
+// Only routing metadata, the node's display metadata and events are shared:
+// a node's tunnel stays on the edge that holds it, and a caller on another
+// edge reaches it through the inter-edge splice to the edge its lease names
+// (PLAN-M11 §2.2). The other edges' nodes are shown from a presence view
+// (see presence) composed from node.online / node.offline, which carry the
+// lease, and rebuilt from the leases on every (re)subscribe.
 const (
 	redisNodePrefix = "tunn:node:"
 	redisEdgePrefix = "tunn:edge:"
@@ -63,12 +68,30 @@ func newEpoch() epoch {
 	return epoch(fmt.Sprintf("%019d-%016x", time.Now().UnixNano(), rand.Uint64()))
 }
 
-// nodeLease is the value of tunn:node:<key>: which edge holds the node.
+// nodeLease is the value of tunn:node:<key>: which edge holds the node, and
+// what the node said in its hello, so that the other edges can show it
+// (M10-D8, PLAN-M11 M11-D27). It is routing and display metadata, never the
+// room record: a node connecting is not a room change and bumps no revision.
+// The node's name is not in it: names live in the room, which every edge
+// already reads, so a rename never leaves a lease stale.
 type nodeLease struct {
 	EdgeID   string   `json:"edge_id"`
 	EdgeAddr string   `json:"edge_addr,omitempty"` // "" = the holder has no inter-edge listener
 	Epoch    epoch    `json:"epoch"`
 	Kinds    []string `json:"kinds"`
+
+	Room     string    `json:"room"`
+	HostKey  string    `json:"host_key,omitempty"`
+	Platform string    `json:"platform,omitempty"`
+	Shell    string    `json:"shell,omitempty"`
+	Since    time.Time `json:"since"`
+}
+
+// info is the NodeInfo of the node key under name, as its lease shows it.
+// The byte and stream counters stay at the holding edge (advisory, M10-D8).
+func (l nodeLease) info(key, name string) NodeInfo {
+	return NodeInfo{Name: name, Key: key, HostKey: l.HostKey, Platform: l.Platform, Shell: l.Shell,
+		Kinds: l.Kinds, Since: l.Since}
 }
 
 // Event types on tunn:events.
@@ -81,7 +104,8 @@ const (
 
 // meshEvent is one message on tunn:events. Edge is the sending edge, so an
 // edge ignores its own messages. room.changed, published by the redis store,
-// carries the room's revision and whether the change closed it.
+// carries the room's revision and whether the change closed it; node.online
+// carries the lease the edge wrote, for the other edges' presence views.
 type meshEvent struct {
 	Type      string `json:"type"`
 	Edge      string `json:"edge"`
@@ -91,6 +115,8 @@ type meshEvent struct {
 	Key       string `json:"key,omitempty"`
 	Epoch     epoch  `json:"epoch,omitempty"`
 	OlderThan epoch  `json:"older_than,omitempty"`
+
+	Lease *nodeLease `json:"lease,omitempty"`
 }
 
 // publishEvents queues evs on tunn:events in p.
@@ -134,22 +160,34 @@ type heldNode struct {
 // redisDirectory is the node directory shared through Redis. The nodes this
 // edge holds are in local, as in the in-process directory; every one of them
 // also has a lease naming this edge, so other edges can tell where it is.
+//
+// presence is this edge's view of the nodes other edges hold (M10-D8):
+// edge-local RAM, kept by node.online / node.offline and rebuilt from the
+// leases on every (re)subscribe, since pub/sub has no replay (M10-D11,
+// M11-D27). It is a display view only: Resolve still reads the lease per
+// splice (M11-D6), so a stale entry can mislead a page, never a grant.
 type redisDirectory struct {
 	c                *redis.Client
 	edgeID, edgeAddr string
 
-	mu    sync.Mutex
-	local *localDirectory
-	held  map[string]heldNode // node key → the node this edge holds
+	mu       sync.Mutex
+	local    *localDirectory
+	held     map[string]heldNode  // node key → the node this edge holds
+	presence map[string]nodeLease // node key → its lease, held by another edge
 }
 
 func newRedisDirectory(c *redis.Client, edgeID, edgeAddr string) *redisDirectory {
 	return &redisDirectory{c: c, edgeID: edgeID, edgeAddr: edgeAddr,
-		local: newLocalDirectory(), held: map[string]heldNode{}}
+		local: newLocalDirectory(), held: map[string]heldNode{}, presence: map[string]nodeLease{}}
+}
+
+func (d *redisDirectory) lease(n *Node, e epoch) nodeLease {
+	return nodeLease{EdgeID: d.edgeID, EdgeAddr: d.edgeAddr, Epoch: e, Kinds: n.Kinds,
+		Room: n.Room, HostKey: n.HostKey, Platform: n.Platform, Shell: n.Shell, Since: n.Since}
 }
 
 func (d *redisDirectory) leaseJSON(n *Node, e epoch) []byte {
-	b, _ := json.Marshal(nodeLease{EdgeID: d.edgeID, EdgeAddr: d.edgeAddr, Epoch: e, Kinds: n.Kinds})
+	b, _ := json.Marshal(d.lease(n, e))
 	return b
 }
 
@@ -165,9 +203,11 @@ func (d *redisDirectory) setEdgeAddr(ctx context.Context, p redis.Pipeliner) {
 // edge, and a kick tells the edge holding an older registration to drop it.
 func (d *redisDirectory) put(n *Node) *Node {
 	e := newEpoch()
+	l := d.lease(n, e)
 	d.mu.Lock()
 	old := d.local.put(n)
 	d.held[n.Key] = heldNode{n: n, epoch: e}
+	delete(d.presence, n.Key) // this registration is the newest
 	d.mu.Unlock()
 
 	// One MULTI/EXEC: no other client sees the lease without the node in
@@ -180,7 +220,7 @@ func (d *redisDirectory) put(n *Node) *Node {
 		p.Expire(ctx, redisEdgeNodesKey(d.edgeID), leaseTTL)
 		d.setEdgeAddr(ctx, p)
 		publishEvents(ctx, p,
-			meshEvent{Type: eventNodeOnline, Edge: d.edgeID, Key: n.Key, Epoch: e},
+			meshEvent{Type: eventNodeOnline, Edge: d.edgeID, Key: n.Key, Epoch: e, Lease: &l},
 			meshEvent{Type: eventNodeKick, Edge: d.edgeID, Key: n.Key, OlderThan: e})
 		return nil
 	})
@@ -221,9 +261,9 @@ func (d *redisDirectory) get(roomID, key string) *Node { return d.local.get(room
 
 func (d *redisDirectory) inRoom(roomID string) []*Node { return d.local.inRoom(roomID) }
 
-// lease returns the lease of node key: the edge holding it, whichever edge
+// leaseOf returns the lease of node key: the edge holding it, whichever edge
 // that is. ok is false when no edge holds the node.
-func (d *redisDirectory) lease(key string) (l nodeLease, ok bool, err error) {
+func (d *redisDirectory) leaseOf(key string) (l nodeLease, ok bool, err error) {
 	ctx, cancel := redisCtx()
 	defer cancel()
 	b, err := d.c.Get(ctx, redisNodeKey(key)).Bytes()
@@ -244,7 +284,7 @@ func (d *redisDirectory) lease(key string) (l nodeLease, ok bool, err error) {
 // (M11-D6). A lease naming this edge, whose node is not here, is offline
 // (M11-D7); a read error is logged and offline too.
 func (d *redisDirectory) holder(key string) (nodeLease, bool) {
-	l, ok, err := d.lease(key)
+	l, ok, err := d.leaseOf(key)
 	if err != nil {
 		log.Printf("mesh: redis: read node lease: %v", err)
 		return nodeLease{}, false
@@ -280,6 +320,144 @@ func (d *redisDirectory) kickOlder(key string, olderThan epoch) {
 	if ok && h.epoch < olderThan {
 		h.n.kick("replaced by a newer connection with the same key")
 	}
+}
+
+// ── presence view ──────────────────────────────────────────────────────────
+//
+// An edge shows the nodes other edges hold from its presence map (M10-D8,
+// M11-D27). Only nodes this edge could splice to are in it: an edge without
+// an inter-edge address keeps none (such a node is offline here, M11-D5), and
+// a lease without one is skipped. Entries come and go with node.online /
+// node.offline (ordered by epoch) and are rebuilt from the leases on every
+// (re)subscribe; a lost subscription or a failed rebuild clears the map, so
+// the view fails closed to "offline", like the room cache (M11-D12).
+//
+// An edge that dies without publishing node.offline leaves its nodes in the
+// other edges' views until those nodes reconnect (a newer registration
+// replaces the entry), the next resync, or a splice to them is answered
+// offline (forget). That phantom is accepted: presence is soft display state
+// and every grant re-reads the lease (M11-D6/D7), so a click on it is told
+// offline. There is deliberately no heartbeat or TTL on the view.
+
+// elsewhere lists the nodes of roomID that other edges hold, as this edge
+// last heard of them, unnamed (Online names them from the room).
+func (d *redisDirectory) elsewhere(roomID string) []NodeInfo {
+	d.mu.Lock()
+	defer d.mu.Unlock()
+	var out []NodeInfo
+	for key, l := range d.presence {
+		if _, held := d.held[key]; l.Room == roomID && !held {
+			out = append(out, l.info(key, ""))
+		}
+	}
+	return out
+}
+
+// shows reports whether the presence view keeps lease l: another edge's,
+// with an inter-edge address, on an edge that has one too.
+func (d *redisDirectory) shows(l nodeLease) bool {
+	return d.edgeAddr != "" && l.EdgeID != d.edgeID && l.EdgeAddr != "" && l.Room != ""
+}
+
+// nodeOnline records another edge's registration of node key, unless the
+// view or this edge already has a newer one (an event still in flight when
+// the node reconnected here); it reports whether the view changed.
+func (d *redisDirectory) nodeOnline(key string, l nodeLease) bool {
+	if !d.shows(l) {
+		return false
+	}
+	d.mu.Lock()
+	defer d.mu.Unlock()
+	if cur, ok := d.presence[key]; ok && cur.Epoch >= l.Epoch {
+		return false
+	}
+	if h, ok := d.held[key]; ok && h.epoch >= l.Epoch {
+		return false
+	}
+	d.presence[key] = l
+	return true
+}
+
+// forget drops node key from the view if its entry is the registration upTo
+// or an older one: on node.offline, and when the edge a splice reached
+// answered that it does not hold the node. It reports whether the view
+// changed.
+func (d *redisDirectory) forget(key string, upTo epoch) bool {
+	d.mu.Lock()
+	defer d.mu.Unlock()
+	if cur, ok := d.presence[key]; ok && cur.Epoch <= upTo {
+		delete(d.presence, key)
+		return true
+	}
+	return false
+}
+
+// clearPresence empties the view: from a lost subscription until the next
+// resync, the other edges' nodes read offline here.
+func (d *redisDirectory) clearPresence() {
+	d.mu.Lock()
+	d.presence = map[string]nodeLease{}
+	d.mu.Unlock()
+}
+
+// resyncPresence rebuilds the view from the leases: one SCAN of
+// tunn:node:* (a round trip per presenceScanCount keys) and one MGET, once
+// per (re)subscribe, never per view. It is the resync M10-D11 prescribes:
+// pub/sub has no replay, so an edge that just (re)subscribed would otherwise
+// never hear of the nodes already online elsewhere. A failure clears it.
+func (d *redisDirectory) resyncPresence() {
+	if d.edgeAddr == "" {
+		return
+	}
+	view, err := d.readPresence()
+	if err != nil {
+		log.Printf("mesh: redis: presence resync: %v (other edges' nodes read offline until the next resync)", err)
+		d.clearPresence()
+		return
+	}
+	d.mu.Lock()
+	d.presence = view
+	d.mu.Unlock()
+	log.Printf("mesh: presence: %d node(s) held by other edges", len(view))
+}
+
+// presenceScanCount is the SCAN batch hint of resyncPresence.
+const presenceScanCount = 1000
+
+func (d *redisDirectory) readPresence() (map[string]nodeLease, error) {
+	ctx, cancel := redisCtx()
+	defer cancel()
+	var keys []string
+	for cursor := uint64(0); ; {
+		batch, next, err := d.c.Scan(ctx, cursor, redisNodePrefix+"*", presenceScanCount).Result()
+		if err != nil {
+			return nil, err
+		}
+		keys = append(keys, batch...)
+		if cursor = next; cursor == 0 {
+			break
+		}
+	}
+	view := map[string]nodeLease{}
+	if len(keys) == 0 {
+		return view, nil
+	}
+	vals, err := d.c.MGet(ctx, keys...).Result()
+	if err != nil {
+		return nil, err
+	}
+	for i, v := range vals {
+		raw, ok := v.(string)
+		if !ok {
+			continue // expired between SCAN and MGET
+		}
+		var l nodeLease
+		if err := json.Unmarshal([]byte(raw), &l); err != nil || !d.shows(l) {
+			continue
+		}
+		view[strings.TrimPrefix(keys[i], redisNodePrefix)] = l
+	}
+	return view, nil
 }
 
 // refresh renews the leases of every node this edge holds, its node set and
@@ -363,6 +541,8 @@ type redisBus struct {
 	// Reactions to other edges' messages, set before run.
 	onRoomChanged func(roomID string, rev uint64, closed bool)
 	onKick        func(key string, olderThan epoch)
+	onNodeOnline  func(key string, l nodeLease)
+	onNodeOffline func(key string, e epoch)
 	// onResync runs on every (re)subscribe: messages may have been missed,
 	// so the edge re-reads what it depends on (there is no replay).
 	onResync func()
@@ -391,7 +571,15 @@ func (b *redisBus) handle(payload string) {
 			b.onRoomChanged(ev.Room, ev.Rev, ev.Closed)
 		}
 		b.publish()
-	case eventNodeOnline, eventNodeOffline:
+	case eventNodeOnline:
+		if b.onNodeOnline != nil && ev.Lease != nil {
+			b.onNodeOnline(ev.Key, *ev.Lease)
+		}
+		b.publish()
+	case eventNodeOffline:
+		if b.onNodeOffline != nil {
+			b.onNodeOffline(ev.Key, ev.Epoch)
+		}
 		b.publish()
 	case eventNodeKick:
 		if b.onKick != nil {
@@ -461,10 +649,17 @@ func NewRedis(ctx context.Context, st *store.Cache, c *redis.Client, edgeID, edg
 		m.reconcileRoom(roomID)
 	}
 	bus.onKick = dir.kickOlder
-	bus.onUnsubscribed = st.Unsubscribed
+	bus.onNodeOnline = func(key string, l nodeLease) { dir.nodeOnline(key, l) }
+	bus.onNodeOffline = func(key string, e epoch) { dir.forget(key, e) }
+	bus.onUnsubscribed = func() {
+		st.Unsubscribed()
+		dir.clearPresence()
+		bus.publish()
+	}
 	bus.onResync = func() {
 		st.Resync()
 		dir.refresh()
+		dir.resyncPresence()
 		for _, roomID := range dir.rooms() {
 			m.reconcileRoom(roomID)
 		}
