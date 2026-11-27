@@ -1,0 +1,69 @@
+package mesh
+
+import "sync"
+
+// nodeDirectory records which nodes are online, by room and member key. It is
+// the mesh's internal seam for node registration; localDirectory is the
+// in-process implementation.
+type nodeDirectory interface {
+	// put registers n, returning the node it replaced under the same room
+	// and key, if any.
+	put(n *Node) (replaced *Node)
+	// remove unregisters n, unless a newer node has since replaced it.
+	remove(n *Node)
+	// get returns the online node of key in roomID, or nil.
+	get(roomID, key string) *Node
+	// inRoom lists the online nodes of roomID, in no particular order.
+	inRoom(roomID string) []*Node
+}
+
+// localDirectory is the in-process node directory: a node not in its map is
+// offline.
+type localDirectory struct {
+	mu    sync.Mutex
+	nodes map[string]map[string]*Node // room → member key → node
+}
+
+func newLocalDirectory() *localDirectory {
+	return &localDirectory{nodes: map[string]map[string]*Node{}}
+}
+
+func (d *localDirectory) put(n *Node) *Node {
+	d.mu.Lock()
+	defer d.mu.Unlock()
+	room := d.nodes[n.Room]
+	if room == nil {
+		room = map[string]*Node{}
+		d.nodes[n.Room] = room
+	}
+	old := room[n.Key]
+	room[n.Key] = n
+	return old
+}
+
+func (d *localDirectory) remove(n *Node) {
+	d.mu.Lock()
+	defer d.mu.Unlock()
+	if room := d.nodes[n.Room]; room != nil && room[n.Key] == n {
+		delete(room, n.Key)
+		if len(room) == 0 {
+			delete(d.nodes, n.Room)
+		}
+	}
+}
+
+func (d *localDirectory) get(roomID, key string) *Node {
+	d.mu.Lock()
+	defer d.mu.Unlock()
+	return d.nodes[roomID][key]
+}
+
+func (d *localDirectory) inRoom(roomID string) []*Node {
+	d.mu.Lock()
+	defer d.mu.Unlock()
+	var out []*Node
+	for _, n := range d.nodes[roomID] {
+		out = append(out, n)
+	}
+	return out
+}

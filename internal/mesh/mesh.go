@@ -97,7 +97,7 @@ type NodeInfo struct {
 	Streams                             int64
 }
 
-// info snapshots n; the caller holds Mesh.mu.
+// info snapshots n.
 func (n *Node) info(name string) NodeInfo {
 	return NodeInfo{
 		Name: name, Key: n.Key, HostKey: n.HostKey, Platform: n.Platform, Shell: n.Shell,
@@ -122,20 +122,20 @@ type Mesh struct {
 	// tests and non-server uses) simply omits Build from the welcome.
 	ClientSum func(platform string) (string, bool)
 
+	nodes  nodeDirectory // online node tunnels
+	events eventBus      // change fanout (for UIs)
+
 	mu      sync.Mutex
-	nodes   map[string]map[string]*Node     // room → member key → node
 	devices map[string]map[*deviceConn]bool // device key → open relay sockets
 	ssh     map[string]int                  // member key → open SSH connections
 	seen    map[string]time.Time            // member key → last activity (relay or ssh)
-	gen     atomic.Uint64                   // bumped on every change (for UIs)
-	watch   chan struct{}                   // closed and replaced on every bump
 }
 
 type deviceConn struct{ close func() }
 
 // New returns a Mesh backed by st.
 func New(st store.Store) *Mesh {
-	return &Mesh{Store: st, nodes: map[string]map[string]*Node{},
+	return &Mesh{Store: st, nodes: newLocalDirectory(), events: &localBus{},
 		devices: map[string]map[*deviceConn]bool{}, ssh: map[string]int{},
 		seen: map[string]time.Time{}}
 }
@@ -170,29 +170,14 @@ func (m *Mesh) SSHSeen(key string) (connected bool, last time.Time) {
 }
 
 // Generation is incremented on every membership or presence change.
-func (m *Mesh) Generation() uint64 { return m.gen.Load() }
+func (m *Mesh) Generation() uint64 { return m.events.generation() }
 
 // Watch returns a channel closed at the next change. Take it before reading
 // state, then wait on it: no change is missed.
-func (m *Mesh) Watch() <-chan struct{} {
-	m.mu.Lock()
-	defer m.mu.Unlock()
-	if m.watch == nil {
-		m.watch = make(chan struct{})
-	}
-	return m.watch
-}
+func (m *Mesh) Watch() <-chan struct{} { return m.events.watch() }
 
 // bump records a membership or presence change and wakes watchers.
-func (m *Mesh) bump() {
-	m.gen.Add(1)
-	m.mu.Lock()
-	if m.watch != nil {
-		close(m.watch)
-		m.watch = nil
-	}
-	m.mu.Unlock()
-}
+func (m *Mesh) bump() { m.events.publish() }
 
 // AttachDevice registers an open relay socket of a device key; closeFn is
 // called when the device is revoked. Call the returned func when the socket
@@ -351,53 +336,31 @@ func printable(s string, n int) string {
 }
 
 func (m *Mesh) register(n *Node) {
-	m.mu.Lock()
-	room := m.nodes[n.Room]
-	if room == nil {
-		room = map[string]*Node{}
-		m.nodes[n.Room] = room
-	}
-	old := room[n.Key]
-	room[n.Key] = n
-	m.mu.Unlock()
-	if old != nil {
+	if old := m.nodes.put(n); old != nil {
 		old.kick("replaced by a newer connection with the same key")
 	}
 	m.bump()
 }
 
 func (m *Mesh) unregister(n *Node) {
-	m.mu.Lock()
-	if room := m.nodes[n.Room]; room != nil && room[n.Key] == n {
-		delete(room, n.Key)
-		if len(room) == 0 {
-			delete(m.nodes, n.Room)
-		}
-	}
-	m.mu.Unlock()
+	m.nodes.remove(n)
 	m.bump()
 }
 
-func (m *Mesh) node(roomID, key string) *Node {
-	m.mu.Lock()
-	defer m.mu.Unlock()
-	return m.nodes[roomID][key]
-}
+func (m *Mesh) node(roomID, key string) *Node { return m.nodes.get(roomID, key) }
 
 // Online lists the online nodes of a room under their current names, sorted
 // by name.
 func (m *Mesh) Online(roomID string) []NodeInfo {
 	room, _ := m.Store.Room(roomID)
-	m.mu.Lock()
 	var out []NodeInfo
-	for key, n := range m.nodes[roomID] {
-		mem, ok := room.MemberByKey(key)
+	for _, n := range m.nodes.inRoom(roomID) {
+		mem, ok := room.MemberByKey(n.Key)
 		if !ok {
 			continue // revoked; being kicked
 		}
 		out = append(out, n.info(mem.Name))
 	}
-	m.mu.Unlock()
 	sort.Slice(out, func(i, j int) bool { return out[i].Name < out[j].Name })
 	return out
 }
@@ -620,13 +583,7 @@ func (m *Mesh) CloseRoom(roomID string) error {
 	for _, d := range room.Devices() {
 		m.kickDevice(d.Key)
 	}
-	m.mu.Lock()
-	var nodes []*Node
-	for _, n := range m.nodes[roomID] {
-		nodes = append(nodes, n)
-	}
-	m.mu.Unlock()
-	for _, n := range nodes {
+	for _, n := range m.nodes.inRoom(roomID) {
 		n.kick(ErrRoomClosed.Error())
 	}
 	m.bump()
@@ -638,13 +595,7 @@ func (m *Mesh) syncKeys(roomID string) {
 	if !ok {
 		return
 	}
-	m.mu.Lock()
-	var nodes []*Node
-	for _, n := range m.nodes[roomID] {
-		nodes = append(nodes, n)
-	}
-	m.mu.Unlock()
-	for _, n := range nodes {
+	for _, n := range m.nodes.inRoom(roomID) {
 		mem, ok := room.MemberByKey(n.Key)
 		if !ok || !mem.Node {
 			continue // being kicked
