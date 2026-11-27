@@ -194,6 +194,25 @@ func TestInviteApprove(t *testing.T) {
 	waitLog(t, second, "invalid, expired or already used", 20*time.Second)
 }
 
+// Node invites do not need the browser relay: with the server started without
+// --web-addr, an admin still mints a code, a fresh machine joins with it,
+// is approved, and comes up as an ordinary node.
+func TestInviteWithoutWeb(t *testing.T) {
+	m := newMeshNoWeb(t)
+	tui := m.openTUI("admin")
+	code := tui.invite()
+
+	joinLog := m.join("stranger", code)
+	tui.wait(keyFingerprint(t, m.pub["stranger"]), 10*time.Second)
+	tui.send("y")
+	waitLog(t, joinLog, "✔", 30*time.Second)
+
+	name := m.roomNodeName(t, m.pub["stranger"])
+	if r := m.run("admin", "ssh", "", "-J", host, name, "echo invited"); strings.TrimSpace(r.stdout) != "invited" {
+		t.Fatalf("invited node exec: %+v", r)
+	}
+}
+
 // A denied machine is told so and never joins.
 func TestInviteDeny(t *testing.T) {
 	m := newMesh(t)

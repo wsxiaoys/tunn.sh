@@ -489,7 +489,7 @@ func TestPreview(t *testing.T) {
 		fmt.Println(v.render())
 	}
 	big := send(m, tea.WindowSizeMsg{Width: 100, Height: 40})
-	big = big.WithPairing(pair.New(), func(s string) string { return "https://app.tunn.sh/pair#t=" + s })
+	big = big.WithPairing(pair.New(), func(s string) string { return "https://app.tunn.sh/pair#t=" + s }).WithBrowser(true)
 	fmt.Println(send(big, keyPress("2"), keyPress("a")).render())
 	fmt.Println(send(big, keyPress("2"), keyPress("a"), keyPress("down"), keyPress("enter")).render())
 }
@@ -500,7 +500,7 @@ func TestPreview(t *testing.T) {
 func TestPairBrowser(t *testing.T) {
 	m, ms := newTestModel(t, 100, 40)
 	reg := pair.New()
-	m = m.WithPairing(reg, func(s string) string { return "https://app.example/pair#t=" + s })
+	m = m.WithPairing(reg, func(s string) string { return "https://app.example/pair#t=" + s }).WithBrowser(true)
 	if m = send(m, keyPress("a")); m.mode != modeForm || m.link != nil {
 		t.Fatal("a on the nodes tab should open the node form, not pairing")
 	}
@@ -566,7 +566,7 @@ func TestPairQRWhole(t *testing.T) {
 	rows := lipgloss.Height(qrBlock(link("L5UHzfIr7sIRU3CcG7dkYQ")))
 	for _, h := range []int{26, 40} {
 		m, _ := newTestModel(t, 100, h)
-		m = m.WithPairing(pair.New(), link)
+		m = m.WithPairing(pair.New(), link).WithBrowser(true)
 		out := send(m, keyPress("2"), keyPress("a"), keyPress("down"), keyPress("enter")).render()
 		if got := strings.Count(out, "▀"+"\x1b[0m"); got != rows {
 			t.Fatalf("height %d: %d of %d QR rows shown\n%s", h, got, rows, out)
@@ -576,7 +576,7 @@ func TestPairQRWhole(t *testing.T) {
 		}
 	}
 	m, _ := newTestModel(t, 100, 24)
-	m = m.WithPairing(pair.New(), link)
+	m = m.WithPairing(pair.New(), link).WithBrowser(true)
 	out := send(m, keyPress("2"), keyPress("a"), keyPress("down"), keyPress("enter")).render()
 	if strings.Contains(out, "▀") || !strings.Contains(out, "enlarge the terminal") {
 		t.Fatalf("a short terminal should get the link without a code\n%s", out)
@@ -647,5 +647,29 @@ func TestInviteOff(t *testing.T) {
 	m = send(m, keyPress("i"))
 	if m.mode != modeNormal || m.link != nil {
 		t.Fatalf("i without pairing should do nothing: mode=%v", m.mode)
+	}
+}
+
+// Node invites do not depend on the browser relay: with a registry but no
+// WithBrowser, i still mints an invite while a on the devices tab skips the
+// browser choice and opens the ssh-key form directly.
+func TestInviteWithoutWeb(t *testing.T) {
+	m, _ := newTestModel(t, 100, 40)
+	reg := pair.New()
+	m = m.WithPairing(reg, func(s string) string { return "https://app.example/pair#t=" + s })
+
+	if v := plain(m); !strings.Contains(v, "i invite") {
+		t.Fatalf("nodes footer should still offer the invite hint:\n%s", v)
+	}
+
+	m = send(m, keyPress("i"))
+	if m.mode != modePair || m.link == nil || m.link.Kind != pair.KindNode {
+		t.Fatalf("i should open the invite dialog without a browser: mode=%v link=%+v", m.mode, m.link)
+	}
+	m = send(m, keyPress("esc"))
+
+	m = send(m, keyPress("2"), keyPress("a"))
+	if m.mode != modeForm {
+		t.Fatalf("a on the devices tab without a browser should open the ssh-key form: mode=%v", m.mode)
 	}
 }
