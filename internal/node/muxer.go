@@ -4,6 +4,7 @@ import (
 	"context"
 	"encoding/json"
 	"fmt"
+	"net/url"
 	"os"
 	"os/exec"
 	"path/filepath"
@@ -49,6 +50,11 @@ var muxers = []muxer{
 		name: "zellij",
 		env:  []string{"ZELLIJ*"},
 		cwd:  zellijCwd,
+	},
+	{
+		name: "rex",
+		env:  []string{"REX_*"},
+		cwd:  rexCwd,
 	},
 }
 
@@ -248,4 +254,73 @@ func zellijPaneCwd(out []byte) string {
 		return dir(p.Cwd2)
 	}
 	return ""
+}
+
+// rexCwd asks rex, whose `block call process` describes the terminal's child
+// and foreground processes. The foreground process's folder is the live one;
+// `block call pwd` is the folder the terminal last reported, for a shell set
+// up to report it. With no -b, both act on the terminal's own block when
+// REX_BLOCK names a live one, else on the focused block of the default
+// window.
+func rexCwd(ctx context.Context, _ term) string {
+	if out, err := runContext(ctx, "rex", "block", "call", "process"); err == nil {
+		if d := rexPaneCwd(out); d != "" {
+			return d
+		}
+	}
+	out, err := runContext(ctx, "rex", "block", "call", "pwd")
+	if err != nil {
+		return ""
+	}
+	return rexPaneCwd(out)
+}
+
+// rexPaneCwd is a rex reply naming a folder: the terminal's foreground
+// process (foreground.cwd), else the folder the terminal reports for itself
+// (cwd), or the one it last reported (pwd). Rex's documentation does not pin
+// these shapes, so every spelling is read and a reply that is a bare JSON
+// string is accepted too; dir() rejects whatever is not a folder here.
+func rexPaneCwd(out []byte) string {
+	var s string
+	if json.Unmarshal(out, &s) == nil {
+		return rexPath(s)
+	}
+	var got struct {
+		Foreground struct {
+			Cwd string `json:"cwd"`
+		} `json:"foreground"`
+		Cwd    string `json:"cwd"`
+		Pwd    string `json:"pwd"`
+		Result struct {
+			Foreground struct {
+				Cwd string `json:"cwd"`
+			} `json:"foreground"`
+			Cwd string `json:"cwd"`
+			Pwd string `json:"pwd"`
+		} `json:"result"`
+	}
+	if json.Unmarshal(out, &got) != nil {
+		return ""
+	}
+	for _, c := range []string{
+		got.Foreground.Cwd, got.Result.Foreground.Cwd,
+		got.Cwd, got.Result.Cwd, got.Pwd, got.Result.Pwd,
+	} {
+		if d := rexPath(c); d != "" {
+			return d
+		}
+	}
+	return ""
+}
+
+// rexPath is a folder a rex reply names: a plain path, or a file:// URL such
+// as file://hostname/Users/you/src, which is how the events reference
+// reports pwd. The scheme and authority are dropped to leave the path.
+func rexPath(v string) string {
+	if strings.HasPrefix(v, "file://") {
+		if u, err := url.Parse(v); err == nil {
+			v = u.Path
+		}
+	}
+	return dir(v)
 }
