@@ -98,7 +98,9 @@ const (
 
 // ConnectRedis opens a client for the Redis at url (redis:// or rediss://)
 // and checks that it answers, so a server sharing one client between the
-// store and the live mesh fails fast on an unreachable Redis.
+// store and the live mesh fails fast on an unreachable Redis. The check is
+// retried like a store read (readWithRetry), so a connection Redis does not
+// answer at boot costs an attempt, not the boot.
 //
 // The client honours the caller's context: a blocked read or write gives
 // up at the earlier of the context's deadline and redisSocketTimeout.
@@ -119,7 +121,7 @@ func ConnectRedis(url string) (*redis.Client, error) {
 	c := redis.NewClient(opt)
 	ctx, cancel := context.WithTimeout(context.Background(), redisTimeout)
 	defer cancel()
-	if err := c.Ping(ctx).Err(); err != nil {
+	if err := readWithRetry(ctx, func(ctx context.Context) error { return c.Ping(ctx).Err() }); err != nil {
 		c.Close()
 		return nil, fmt.Errorf("redis: %w", err)
 	}
