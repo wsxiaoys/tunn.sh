@@ -17,65 +17,50 @@ Clarify scope with the user when it is ambiguous; otherwise start. Do not
 over-plan a small change.
 
 **No backward compatibility.** Prefer a clean break — rename, remove, replace —
-and warn what to redo. Do not add migration paths, dual readers, or "old format
-still works" shims unless the user asks. Fold design answers into the repo docs
-(plan / BACKLOG), not just chat.
+and warn what to redo, rather than adding migration paths or dual readers. Fold
+design answers into the repo docs (plan / BACKLOG), not just chat.
 
 ## 2. Milestone — only when it is milestone-sized
 
 For a feature or design that needs alignment, write `docs/PLAN-M<n>.md`
 (status · one-liner · why · scope · design · phases · open questions ·
-decisions) — `docs/archive/PLAN-M*.md` shows the shape — and treat it as the
-first PR or part of the work.
+decisions); `docs/archive/PLAN-M*.md` shows the shape.
 
-For a **minor, self-contained change** (a fix, a doc), **skip the milestone**
-and go straight to a worktree + PR.
+For a **minor, self-contained change**, skip the milestone and go straight to a
+worktree + PR.
 
 ## 3. Worktree
 
-Develop **outside** the main checkout (never a repo-local `.worktrees/`).
-From the main checkout (`~/Projects/tunn.sh`), the worktree is a sibling at
-`../tunn.sh.worktrees/<name>`:
+Develop **outside** the main checkout (never a repo-local `.worktrees/`). From
+the main checkout, create a sibling worktree:
 
 ```sh
-cd ~/Projects/tunn.sh && git fetch
+git fetch
 git worktree add -b <area>/<name> ../tunn.sh.worktrees/<name> master
 ```
 
-Base on the latest **local** `master` (it can be ahead of `origin` from another
-session). Keep `make dev` running from the main checkout and refresh it as work
-lands. In a fresh worktree run `npm ci` in `web/app/` before building the app.
+Base on the latest **local** `master` (it can be ahead of `origin`).
 
 ## 4. Pull request (the default)
 
-PR-first, always, unless the user explicitly says "commit and deploy" / "merge":
+PR-first, unless the user explicitly says "commit and deploy" / "merge":
 
 ```sh
-cd ../tunn.sh.worktrees/<name>        # from the main checkout
+cd ../tunn.sh.worktrees/<name>
 git add -A && git commit -m "..."
 git push -u origin <branch>
-gh pr create --repo wsxiaoys/tunn.sh --base master --title "..." --body "..."
+gh pr create --base master --title "..." --body "..."
 ```
 
-Report the PR URL and **stop** — no merge, no push to `master`, no deploy. Keep
-the PR body honest about anything unverified.
+Report the PR URL and **stop** — no merge, no deploy. Keep the PR body honest
+about anything unverified.
 
 ### Merging (only when told)
 
-`gh pr merge <n> --rebase`. From a worktree its local step errors
-(`'master' is already used by worktree …`) but the remote merge already
+`gh pr merge <n> --rebase`. From a worktree its local step can error because
+`master` is checked out in the main checkout, but the remote merge has already
 happened: verify with `gh pr view <n> --json state,mergedAt,mergeCommit`, then
-`git push origin --delete <branch>`, fast-forward the main checkout's `master`,
-and `git worktree remove --force ../tunn.sh.worktrees/<name>` + `git branch -D <branch>`.
+delete the branch, fast-forward the main checkout's `master`, and remove the
+worktree.
 
-## Repo facts
-
-- Remote `wsxiaoys/tunn.sh`; `gh` is authed as `wsxiaoys`; the history is linear.
-- Deploy routing (only when asked): `web/app/` → Cloudflare Pages
-  (`npx wrangler pages deploy dist --project-name tunn-app --branch master`);
-  `web/site/` is `//go:embed`-ed, so landing edits ship with the relay via
-  `fly deploy --app tunn-sh`.
-- Do not spin up Docker/colima/VM to reproduce CI; fix defensively and let CI
-  verify. A node-protocol change needs the laptop node verified after redeploy.
-
-See `docs/DEPLOY.md` and `docs/BACKLOG.md`.
+Deploy and environment specifics live in `docs/DEPLOY.md`.
