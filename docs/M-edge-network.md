@@ -309,12 +309,13 @@ Benefits of this split:
 1. **Fly Redis tier (§3):** Fixed 250MB ($10/mo flat) vs. Pay-as-you-go with a
    budget cap. *Read regions are decided against* — one primary, no replicas
    (§3).
-2. **Presence & byte counters:** Do `BytesIn`/`BytesOut`/`Streams` and
-   `SSHSeen`/`DeviceSeen` need real-time global accuracy in the TUI, or is
-   periodic reporting inside the ~10–15s node heartbeat sufficient?
-3. **Inter-edge auth:** On Fly 6PN, is 6PN network isolation + a shared cluster
-   bearer secret enough, or should inter-edge traffic always use mTLS so the
-   same binary is safe on untrusted networks?
+2. **Presence & byte counters:** *Settled* — presence is edge-local and
+   event-driven, byte counters stay local and advisory
+   ([`PLAN-M10.md`](PLAN-M10.md) M10-D8).
+3. **Inter-edge auth:** *Answered (2026-11-27)* — Fly 6PN network isolation +
+   a shared cluster bearer secret; edges trust each other, no mTLS. 6PN is
+   org-scoped, so the secret is what keeps sibling apps out; multi-edge is
+   Fly-dependent for now. See [`PLAN-M11.md`](PLAN-M11.md) M11-D1.
 4. **Initial region footprint:** Start with 2–3 regions (`nrt` + `iad` + `fra`)
    with 1 machine each, or 2 machines in primary + 1 per secondary region for
    in-region zero-downtime deploys?
