@@ -105,7 +105,7 @@ func main() {
 	if err != nil {
 		log.Fatalf("startup: %v", err)
 	}
-	for _, w := range srv.Mesh.Store.Warnings {
+	for _, w := range srv.Mesh.Store.Warnings() {
 		log.Printf("warning: %s", w)
 	}
 	// Never log the key itself when it came in inline.

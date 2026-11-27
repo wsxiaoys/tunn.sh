@@ -184,17 +184,32 @@ func (r Room) clone() Room {
 	return c
 }
 
-// Store is a room registry persisted as one JSON file per room
+// Store is the room registry.
+type Store interface {
+	Lookup(key string) (Room, Member, bool)
+	Room(id string) (Room, bool)
+	CreateRoom(keyLine string) (Room, error)
+	AddMember(roomID, keyLine, name string, a Access) (Member, error)
+	AddDevice(roomID, keyLine, label string) (Member, error)
+	UpdateMember(roomID, name, newName string, a Access) (Member, error)
+	SetNote(roomID, name, note string) (Member, error)
+	NameFromHost(roomID, key, hostname string) (m Member, changed bool, err error)
+	RemoveMember(roomID, name string) (Member, error)
+	CloseRoom(roomID string) (Room, error)
+	// Warnings found while loading (skipped members, admin-less rooms).
+	Warnings() []string
+}
+
+// Disk is a Store persisted as one JSON file per room
 // (<dir>/room-<id>.json). An empty dir keeps state in memory only.
-type Store struct {
+type Disk struct {
 	dir string
 
 	mu    sync.Mutex
 	rooms map[string]*Room
 	byKey map[string]string // normalized key → room id
 
-	// Warnings found while loading (skipped members, admin-less rooms).
-	Warnings []string
+	warnings []string
 }
 
 var roomIDRE = regexp.MustCompile(`^[a-z0-9][a-z0-9-]{0,63}$`)
@@ -203,8 +218,8 @@ var roomIDRE = regexp.MustCompile(`^[a-z0-9][a-z0-9-]{0,63}$`)
 func RoomFile(id string) string { return "room-" + id + ".json" }
 
 // Open loads every room-<id>.json in dir, creating dir if needed.
-func Open(dir string) (*Store, error) {
-	s := &Store{dir: dir, rooms: map[string]*Room{}, byKey: map[string]string{}}
+func Open(dir string) (Store, error) {
+	s := &Disk{dir: dir, rooms: map[string]*Room{}, byKey: map[string]string{}}
 	if dir == "" {
 		return s, nil
 	}
@@ -232,7 +247,7 @@ func Open(dir string) (*Store, error) {
 		for _, m := range r.Members {
 			a, ok := m.Access.valid()
 			if !ok {
-				s.Warnings = append(s.Warnings, fmt.Sprintf(
+				s.warnings = append(s.warnings, fmt.Sprintf(
 					"%s: skipping member %q: neither node nor admin (old format?); re-authorize its key in the TUI",
 					filepath.Base(path), m.Name))
 				continue
@@ -250,13 +265,16 @@ func Open(dir string) (*Store, error) {
 		}
 		r.Members = members
 		if len(r.AdminKeys()) == 0 {
-			s.Warnings = append(s.Warnings, fmt.Sprintf(
+			s.warnings = append(s.warnings, fmt.Sprintf(
 				"%s: room has no admin; nobody can manage it (delete the file to free its keys)", filepath.Base(path)))
 		}
 		s.rooms[r.ID] = &r
 	}
 	return s, nil
 }
+
+// Warnings returns the problems found while loading.
+func (s *Disk) Warnings() []string { return s.warnings }
 
 // NormalizeKey parses an authorized_keys line (comment optional) and returns
 // "type base64" with no comment.
@@ -274,7 +292,7 @@ func KeyString(pk gossh.PublicKey) string {
 }
 
 // Lookup finds the room and member for key.
-func (s *Store) Lookup(key string) (Room, Member, bool) {
+func (s *Disk) Lookup(key string) (Room, Member, bool) {
 	s.mu.Lock()
 	defer s.mu.Unlock()
 	id, ok := s.byKey[key]
@@ -291,7 +309,7 @@ func (s *Store) Lookup(key string) (Room, Member, bool) {
 }
 
 // Room returns a snapshot of room id.
-func (s *Store) Room(id string) (Room, bool) {
+func (s *Disk) Room(id string) (Room, bool) {
 	s.mu.Lock()
 	defer s.mu.Unlock()
 	r, ok := s.rooms[id]
@@ -303,7 +321,7 @@ func (s *Store) Room(id string) (Room, bool) {
 
 // CreateRoom creates a new room with keyLine as its first admin, named
 // after the key comment if there is one.
-func (s *Store) CreateRoom(keyLine string) (Room, error) {
+func (s *Disk) CreateRoom(keyLine string) (Room, error) {
 	key, err := NormalizeKey(keyLine)
 	if err != nil {
 		return Room{}, err
@@ -337,7 +355,7 @@ func (s *Store) CreateRoom(keyLine string) (Room, error) {
 
 // AddMember authorizes a new key in room. An empty name is derived from the
 // key comment (§1.4) and stays automatic until the node's first connect.
-func (s *Store) AddMember(roomID, keyLine, name string, a Access) (Member, error) {
+func (s *Disk) AddMember(roomID, keyLine, name string, a Access) (Member, error) {
 	key, err := NormalizeKey(keyLine)
 	if err != nil {
 		return Member{}, err
@@ -379,7 +397,7 @@ func (s *Store) AddMember(roomID, keyLine, name string, a Access) (Member, error
 // AddDevice authorizes a paired browser's key as a device, named after label
 // (e.g. "chrome-macos"), made unique in the room. A key that is already a
 // device of this room is returned as is.
-func (s *Store) AddDevice(roomID, keyLine, label string) (Member, error) {
+func (s *Disk) AddDevice(roomID, keyLine, label string) (Member, error) {
 	key, err := NormalizeKey(keyLine)
 	if err != nil {
 		return Member{}, err
@@ -415,7 +433,7 @@ func (s *Store) AddDevice(roomID, keyLine, label string) (Member, error) {
 // UpdateMember renames a member and sets its access. A member with neither
 // node nor admin is refused (use RemoveMember); the room must keep at least
 // one admin. A changed name is no longer automatic.
-func (s *Store) UpdateMember(roomID, name, newName string, a Access) (Member, error) {
+func (s *Disk) UpdateMember(roomID, name, newName string, a Access) (Member, error) {
 	if !ValidName(newName) {
 		return Member{}, ErrBadName
 	}
@@ -462,7 +480,7 @@ func (s *Store) UpdateMember(roomID, name, newName string, a Access) (Member, er
 }
 
 // SetNote sets the free-text note of the member called name ("" clears it).
-func (s *Store) SetNote(roomID, name, note string) (Member, error) {
+func (s *Disk) SetNote(roomID, name, note string) (Member, error) {
 	note = NormalizeNote(note)
 	s.mu.Lock()
 	defer s.mu.Unlock()
@@ -488,7 +506,7 @@ func (s *Store) SetNote(roomID, name, note string) (Member, error) {
 // NameFromHost is the first-connect rename (§1.4): a node whose name is
 // still automatic is renamed after its hostname (made unique), and its name
 // is frozen from then on. changed reports whether the name changed.
-func (s *Store) NameFromHost(roomID, key, hostname string) (m Member, changed bool, err error) {
+func (s *Disk) NameFromHost(roomID, key, hostname string) (m Member, changed bool, err error) {
 	s.mu.Lock()
 	defer s.mu.Unlock()
 	r, ok := s.rooms[roomID]
@@ -518,7 +536,7 @@ func (s *Store) NameFromHost(roomID, key, hostname string) (m Member, changed bo
 
 // RemoveMember revokes the member called name. The last admin cannot be
 // removed (close the room instead).
-func (s *Store) RemoveMember(roomID, name string) (Member, error) {
+func (s *Disk) RemoveMember(roomID, name string) (Member, error) {
 	s.mu.Lock()
 	defer s.mu.Unlock()
 	r, ok := s.rooms[roomID]
@@ -553,7 +571,7 @@ func (s *Store) RemoveMember(roomID, name string) (Member, error) {
 }
 
 // CloseRoom deletes a room and frees all of its keys.
-func (s *Store) CloseRoom(roomID string) (Room, error) {
+func (s *Disk) CloseRoom(roomID string) (Room, error) {
 	s.mu.Lock()
 	defer s.mu.Unlock()
 	r, ok := s.rooms[roomID]
@@ -575,7 +593,7 @@ func (s *Store) CloseRoom(roomID string) (Room, error) {
 }
 
 // saveLocked atomically writes one room's file. Caller holds s.mu.
-func (s *Store) saveLocked(r *Room) error {
+func (s *Disk) saveLocked(r *Room) error {
 	if s.dir == "" {
 		return nil
 	}
@@ -599,7 +617,7 @@ func (s *Store) saveLocked(r *Room) error {
 }
 
 // removeLocked deletes a room's file. Caller holds s.mu.
-func (s *Store) removeLocked(id string) error {
+func (s *Disk) removeLocked(id string) error {
 	if s.dir == "" {
 		return nil
 	}
