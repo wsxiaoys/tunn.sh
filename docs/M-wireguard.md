@@ -153,6 +153,12 @@ ssh mesh@tunn.sh connect --code 7QK2- | sudo sh
 path do **not** need root and are unchanged. `connect` refuses a non-root / no-TUN
 host with a clear message (§6c).
 
+**One invite, both kinds of join.** The `--code` invite is a *room/member*
+primitive — it authorizes a key, not a mechanism — so the same code onboards
+either kind: a plain **session node** (`ssh tunn.sh connect --code 7QK2- | sh`,
+no root) or a **mesh peer** (`ssh mesh@tunn.sh connect --code 7QK2- | sudo sh`).
+The invited side chooses which by which command it runs.
+
 ---
 
 ## 6. Usage (worked examples)
@@ -161,7 +167,11 @@ Only the mesh-host steps use the `mesh@tunn.sh` entry and `sudo`. Every existing
 `ssh tunn.sh` command — TUI, `info`, `invite`, `connect`, `ssh -J` — is
 **unchanged**.
 
-### a. Create the room / enable mesh — normal user
+### a. Create the room — normal user (unchanged from today)
+
+**Room creation is exactly today's behavior; there is nothing mesh-specific and
+no separate "create mesh" step.** A room simply gains an L3 mode once it has mesh
+peers; the toggle in §10 is a room *setting*, not a creation step.
 
 ```sh
 $ ssh tunn.sh
@@ -311,15 +321,24 @@ LAN-direct `tunn dial` idea in [`BACKLOG.md`](BACKLOG.md).
 
 ---
 
-## 9. Reach
+## 9. Reach — peers and non-peers
 
-- **Peers** reach each other over the mesh (WireGuard), by IP or name —
-  `ssh <name>`, `curl http://<name>:8080` — the "real interface, any port" of §3.
-- **Non-members** (a machine with only `ssh`, not joined) reach the mesh exactly
-  as today: `ssh -J tunn.sh node+<name>`, a scoped session through the relay.
+A room has two kinds of member: **peers** (root, on the mesh) and **non-peers**
+(everything else — session nodes, devices, plain callers). Every combination is
+reachable; only peer ↔ peer takes the L3 path.
 
-Both paths use the same key and the same room. Direct L3 for hosts that
-installed the mesh, zero-install session access for those that did not.
+| From ↓ / To → | peer | non-peer |
+| --- | --- | --- |
+| **peer** | direct over the mesh (WireGuard, any port) | **falls back to the session path** — `ssh -J tunn.sh node+<name>` |
+| **non-peer** | the session path — `ssh -J tunn.sh node+<name>` | the session path — `ssh -J tunn.sh node+<name>` |
+
+The rule: **the L3 path exists only between two peers.** The moment either end
+lacks the mesh, the two meet at the relay as an ordinary scoped session — and a
+peer is always *also* a session node, so it can still be reached that way.
+
+Both paths use the same key and the same room: a peer is not a different
+*identity*, just a host that additionally carries a WireGuard interface. Zero-
+install session access stays for everyone.
 
 ---
 
