@@ -97,7 +97,7 @@ Called out here rather than copied forward:
   `Mesh.AttachSSH` says so, and the node's `innerServer.setKeys` closes only
   web terminals of dropped keys, not inner SSH connections. What does end a
   live `ssh -J` session is revoking or closing the *target* (the node's tunnel
-  is kicked). The gate below tests that, and asks in O1 whether to widen it.
+  is kicked). The gate tests that; M11 keeps parity (M11-D15).
 - **"The relay never sees plaintext" is enforced by `deps_test.go`.** True
   for the browser path only: `TestServerHasNoNoise` keeps Noise out of
   `cmd/tunn.sh`. For `ssh -J` the blindness is structural — the inner SSH
@@ -174,7 +174,7 @@ Called out here rather than copied forward:
   stream can delay its siblings — the same tradeoff as all of a node's
   streams sharing its one tunnel today. The yamux stream window bounds
   per-stream throughput at window/RTT (256 KB default ≈ 1.7 MB/s at 150 ms);
-  the inter-edge session sets a larger window as a constant (O6).
+  the inter-edge session sets a 4 MB window as a constant (M11-D20).
 - **Keepalive.** The inter-edge session enables yamux keepalive (as
   `Mesh.Serve` does at 20 s) so a dead peer is detected and its pooled
   session discarded; live splices on it end, the next splice redials.
@@ -188,7 +188,7 @@ Called out here rather than copied forward:
     `kickRevokedDevices`), and B pushes `AuthorizedKeys` so the node closes
     that Noise session too (`setKeys`);
   - *caller `ssh -J` key revoked* → unchanged from one edge: not dropped
-    (§1.2, O1).
+    (§1.2, M11-D15).
   A torn-down splice must close both of its halves rather than wait on the
   other side's FIN; whether hashicorp/yamux v0.1.2 needs anything beyond
   `Close` for that (it exposes no stream reset) is verified in M11.4, and the
@@ -201,25 +201,33 @@ Called out here rather than copied forward:
 
 ## 3. Decisions
 
-`Settled` = decided in review; `Recommended` = this plan's proposal, confirm
-in review; `Open` = see §8.
+Every row is decided; nothing in this plan is pending. `Settled` = decided by
+the user in review; `Decided` = this plan's decision, with the call delegated
+by the user (2026-11-27).
 
 | # | Status | Decision | Rationale |
 | --- | --- | --- | --- |
 | M11-D1 | **Settled** (2026-11-27; revised: secret dropped) | **Inter-edge trust = Fly 6PN network isolation alone; edges trust each other.** No shared secret, no mTLS, no CA, no per-edge identity. Answers `M-edge-network.md` §7 Q3. | The inter-edge hop is not where user-data confidentiality comes from: the caller ↔ node stream is end-to-end encrypted and the edge is blind. Nor is a secret what authorizes a splice — authorization lives in the room, `Allowed(caller, target)`, which B re-checks per splice (M11-D9). Accepted consequence, stated once: 6PN is **org-scoped, not app-scoped**, so any machine in the org can reach `:7443`, open splice requests, probe or DoS it; a splice still fails B's re-check unless it names a room member with a grant to that node, and even then it only reaches the node's inner SSH server / Noise responder, which demands that member's private key. |
 | M11-D2 | Settled (follows D1) | **The inter-edge listener has no app-layer authentication, by design.** B's `Allowed` re-check (M11-D9) is the authorization; end-to-end authentication at the node is the rest. No env var, no flag, nothing to rotate. | Accepts, from any org machine: unauthenticated reachability of `:7443`, probing, and DoS. Does not accept serving a caller without a valid grant — no splice opens unless B finds the target held, in the named room, and `Allowed` for the named caller. |
-| M11-D3 | Recommended | **No TLS and no app-layer auth on the inter-edge hop.** Plain TCP over 6PN. | Follows from D1/D2: 6PN is WireGuard-encrypted, and the payload is already end-to-end ciphertext. TLS here would only add a certificate story D1 decided against. |
-| M11-D4 | Recommended | **yamux**, already in-tree (`Mesh.Serve`, the node client), for the inter-edge session; one pooled session per peer edge. Not HTTP/2. | Same library, same half-close semantics (`Close` = FIN) the relay already relies on, so the splice is two `Relay`-shaped copies. HTTP/2 would add h2c or TLS, a different flow-control/close model, and buys nothing a byte pipe needs. |
-| M11-D5 | Recommended | **The edge finds its address by resolving its own name. Operator config supplies one value, the internal DNS suffix:** `--edge-domain SUFFIX`, set in the image as `TUNN_EDGE_DOMAIN` (e.g. `.vm.<app>.internal`). At boot the edge builds `<os.Hostname()><SUFFIX>`, resolves it with the standard resolver, binds the listener to the resolved address on port 7443 (a constant), and **advertises that resolved `ip:7443`** as `edge_addr` in its leases. The name is a boot-time input, not a wire value. **Validation:** a name that does not resolve, resolves to several addresses, or resolves to a loopback, unspecified (`0.0.0.0`, `::`) or non-private address stops startup rather than exposing the listener. **Unset suffix ⇒ no listener, no advertised address, and a node leased to another edge is `ErrOffline`: today's M10.4 behavior.** It replaces the hostname placeholder in `server.edgeIdentity`. **Requirement:** the operator's DNS must resolve each edge's `<hostname><SUFFIX>` to its private address (on Fly, `.internal` does). | **No platform value in code:** the only platform-specific value is the suffix, and it lives in operator-local config, exactly as `TUNN_WEB_IP_HEADER = "Fly-Client-IP"` does. A flag with an entrypoint env mirrors `--web-ip-header`. Verified on the prod machine (2026-11-27): `hostname` is the machine id; the **bare** hostname resolves only to the container's local network address, so it is useless to peers, while `<hostname>.vm.<app>.internal` resolves to the machine's own 6PN address through Fly's internal resolver. Hence the suffix, and hence no operator-supplied address, which would be per-machine and only known at runtime. **Advertise the IP, not the name:** the lease is refreshed every ~10 s with the holder's current address, and M11-D7 already re-reads the lease and retries once when a splice fails, so an address change heals within one refresh. Advertising the name would add a DNS lookup to every splice for no gain. It also buys nothing across a machine replacement, because the new machine has a new hostname. **The fragile point is resolving your own name at boot:** internal DNS may not be up yet, a resolver may return loopback, or a name may carry several addresses. The fallback is a bounded retry at boot (e.g. ~30 s with backoff). If it still fails, startup fails loudly, and during a rolling deploy the old machine keeps serving. An operator-injected address is not added: it would be a second way to set one concept, and a per-machine value has nowhere static to live. If a platform ever needs it, it replaces the suffix rather than sitting beside it. Tests pass a literal address through `server.Config` (`127.0.0.1:0`), not the flag. |
-| M11-D6 | Recommended | The caller's edge learns the holder by **reading `tunn:node:<key>` per splice**, pipelined with the grant's revision check (§5.3) — one round trip. No directory cache in v1. | Correct by construction (the lease is the truth), cheap (one `GET` in an already-paid round trip). A lease view maintained from `node.online`/`offline` events (M10-D8's "directory view", which the code does not build yet) is O5. |
-| M11-D7 | Recommended | **Stale lease / failed splice:** B answers `offline` → A re-reads the lease once and retries once if it now names a different edge or a newer epoch; otherwise `ErrOffline`. A lease naming A itself but no local node is `ErrOffline`. Dial or hello failure → `ErrOffline`, logged, peer session backed off. **A never deletes a lease it does not hold.** | Covers the common race (node just moved edges) without a loop; leases heal through the holder's epoch-checked delete or the 30 s TTL. Corrects roadmap §4 step 5. |
-| M11-D8 | Recommended | **Confirm before accept.** A opens and gets `ok` from B before accepting the SSH channel or sending the browser `ready`. | Errors keep today's caller-visible codes; a caller never gets an accepted channel that dies a moment later. |
-| M11-D9 | Recommended | **B re-checks** that the node is held locally, in the named room, serves `kind`, and that `Allowed(caller, target)` holds in B's store. | This **is** the splice's authorization (D1/D2): the listener authenticates no peer, so B decides from its own store. It also closes the staleness window — B is the edge that applies revocations to the node, so a splice A authorized from a not-yet-updated view is still refused. With the cache it costs no round trip. |
-| M11-D10 | Recommended | **Revision = per-room monotonic counter**: `Rev` on `store.Room` (`"rev"` in the room JSON) and the `tunn:rooms` hash `room → rev`, bumped in the **same** `MULTI/EXEC` as the room write. `Local` bumps it too. A room without `rev` and a missing hash entry both read as 0 — no migration. | Answers PLAN-M9 Q3: per room, not store-wide, so unrelated rooms never invalidate each other. One meaning of `Rev` in both implementations. |
-| M11-D11 | Recommended | **`room.changed{room, rev}` is published inside the store's commit** (`PUBLISH` queued in the same `MULTI/EXEC`), by the Redis store, not afterwards by the mesh. `CloseRoom` publishes `{room, rev, closed: true}` and `HDEL`s the hash entry. | Removes the commit-then-crash window (§1.2): a change is never committed without its event. Costs a store that knows the channel and its edge id (O3). |
-| M11-D12 | Recommended | **Cache contract** (§5): positive entries only; *absence is a miss*; apply events compare-and-apply on `rev`; the cache is authoritative only **while subscribed**; grant decisions revalidate the revision; resync on every (re)subscribe. | Each clause is what makes one of the two named freshness cases (revocation, pairing read-your-writes) safe without a TTL. |
-| M11-D13 | Recommended | **M9.2b lands before the splice** (§6). | The splice's hot path and its far-edge re-check are written against the cached store; the revision is the cache's and the event's shared contract. |
+| M11-D3 | Decided | **No TLS and no app-layer auth on the inter-edge hop.** Plain TCP over 6PN. | Follows from D1/D2: 6PN is WireGuard-encrypted, and the payload is already end-to-end ciphertext. TLS here would only add a certificate story D1 decided against. |
+| M11-D4 | Decided | **yamux**, already in-tree (`Mesh.Serve`, the node client), for the inter-edge session; one pooled session per peer edge. Not HTTP/2. | Same library, same half-close semantics (`Close` = FIN) the relay already relies on, so the splice is two `Relay`-shaped copies. HTTP/2 would add h2c or TLS, a different flow-control/close model, and buys nothing a byte pipe needs. |
+| M11-D5 | Decided | **The edge finds its address by resolving its own name. Operator config supplies one value, the internal DNS suffix:** `--edge-domain SUFFIX`, set in the image as `TUNN_EDGE_DOMAIN` (e.g. `.vm.<app>.internal`). At boot the edge builds `<os.Hostname()><SUFFIX>`, resolves it with the standard resolver, binds the listener to the resolved address on port 7443 (a constant), and **advertises that resolved `ip:7443`** as `edge_addr` in its leases. The name is a boot-time input, not a wire value. **Validation:** a name that does not resolve, resolves to several addresses, or resolves to a loopback, unspecified (`0.0.0.0`, `::`) or non-private address stops startup rather than exposing the listener. **Unset suffix ⇒ no listener, no advertised address, and a node leased to another edge is `ErrOffline`: today's M10.4 behavior.** It replaces the hostname placeholder in `server.edgeIdentity`. **Requirement:** the operator's DNS must resolve each edge's `<hostname><SUFFIX>` to its private address (on Fly, `.internal` does). | **No platform value in code:** the only platform-specific value is the suffix, and it lives in operator-local config, exactly as `TUNN_WEB_IP_HEADER = "Fly-Client-IP"` does. A flag with an entrypoint env mirrors `--web-ip-header`. Verified on the prod machine (2026-11-27): `hostname` is the machine id; the **bare** hostname resolves only to the container's local network address, so it is useless to peers, while `<hostname>.vm.<app>.internal` resolves to the machine's own 6PN address through Fly's internal resolver. Hence the suffix, and hence no operator-supplied address, which would be per-machine and only known at runtime. **Advertise the IP, not the name:** the lease is refreshed every ~10 s with the holder's current address, and M11-D7 already re-reads the lease and retries once when a splice fails, so an address change heals within one refresh. Advertising the name would add a DNS lookup to every splice for no gain. It also buys nothing across a machine replacement, because the new machine has a new hostname. **The fragile point is resolving your own name at boot:** internal DNS may not be up yet, a resolver may return loopback, or a name may carry several addresses. The fallback is a bounded retry at boot (e.g. ~30 s with backoff). If it still fails, startup fails loudly, and during a rolling deploy the old machine keeps serving. An operator-injected address is not added: it would be a second way to set one concept, and a per-machine value has nowhere static to live. If a platform ever needs it, it replaces the suffix rather than sitting beside it. Tests pass a literal address through `server.Config` (`127.0.0.1:0`), not the flag. |
+| M11-D6 | Decided | The caller's edge learns the holder by **reading `tunn:node:<key>` per splice**, pipelined with the grant's revision check (§5.3) — one round trip. No directory cache in v1. | Correct by construction (the lease is the truth), cheap (one `GET` in an already-paid round trip). A lease view maintained from `node.online`/`offline` events (M10-D8's "directory view", which the code does not build yet) is not built in M11 (M11-D19). |
+| M11-D7 | Decided | **Stale lease / failed splice:** B answers `offline` → A re-reads the lease once and retries once if it now names a different edge or a newer epoch; otherwise `ErrOffline`. A lease naming A itself but no local node is `ErrOffline`. Dial or hello failure → `ErrOffline`, logged, peer session backed off. **A never deletes a lease it does not hold.** | Covers the common race (node just moved edges) without a loop; leases heal through the holder's epoch-checked delete or the 30 s TTL. Corrects roadmap §4 step 5. |
+| M11-D8 | Decided | **Confirm before accept.** A opens and gets `ok` from B before accepting the SSH channel or sending the browser `ready`. | Errors keep today's caller-visible codes; a caller never gets an accepted channel that dies a moment later. |
+| M11-D9 | Decided | **B re-checks** that the node is held locally, in the named room, serves `kind`, and that `Allowed(caller, target)` holds in B's store. | This **is** the splice's authorization (D1/D2): the listener authenticates no peer, so B decides from its own store. It also closes the staleness window — B is the edge that applies revocations to the node, so a splice A authorized from a not-yet-updated view is still refused. With the cache it costs no round trip. |
+| M11-D10 | Decided | **Revision = per-room monotonic counter**: `Rev` on `store.Room` (`"rev"` in the room JSON) and the `tunn:rooms` hash `room → rev`, bumped in the **same** `MULTI/EXEC` as the room write. `Local` bumps it too. A room without `rev` and a missing hash entry both read as 0 — no migration. | Answers PLAN-M9 Q3: per room, not store-wide, so unrelated rooms never invalidate each other. One meaning of `Rev` in both implementations. |
+| M11-D11 | Decided | **`room.changed{room, rev}` is published inside the store's commit** (`PUBLISH` queued in the same `MULTI/EXEC`), by the Redis store, not afterwards by the mesh. `CloseRoom` publishes `{room, rev, closed: true}` and `HDEL`s the hash entry. | Removes the commit-then-crash window (§1.2): a change is never committed without its event. Costs a store that knows the channel and its edge id (M11-D17). |
+| M11-D12 | Decided | **Cache contract** (§5): positive entries only; *absence is a miss*; apply events compare-and-apply on `rev`; the cache is authoritative only **while subscribed**; grant decisions revalidate the revision; resync on every (re)subscribe. | Each clause is what makes one of the two named freshness cases (revocation, pairing read-your-writes) safe without a TTL. |
+| M11-D13 | Decided | **M9.2b lands before the splice** (§6). | The splice's hot path and its far-edge re-check are written against the cached store; the revision is the cache's and the event's shared contract. |
 | M11-D14 | Settled (M10-D5, roadmap §6) | `TUNN_REDIS_URL` unset is unchanged: `local` store, `local` mesh, no cache, no listener. | The single-host default keeps zero external dependencies. |
+| M11-D15 | Decided | **`ssh -J` caller revocation: parity with one edge.** A revoked caller's live `ssh -J` session survives, as it does today. Only target revocation and room close end it, and that is what the M11.4 gate tests. Making the node close inner SSH connections of keys dropped by `setKeys` is a separate node-client item (`BACKLOG.md`). | No regression against today, and it keeps the splice work out of the node protocol. |
+| M11-D16 | Decided | **Two-edge e2e harness = two in-process `server.Server`s** on one miniredis, with ephemeral ports and literal loopback edge addresses through `server.Config`. They drive the real OpenSSH client, the real `tunn` node binary and `webclient`. The `--edge-domain` resolve-and-validate path is unit-tested in M11.3 with a stub resolver. | Two binaries on one host share a hostname and port 7443, and `--edge-domain` refuses loopback. Separate loopback IPs would be Linux-only and add a moving part the test does not need. |
+| M11-D17 | Decided | **The Redis store publishes `room.changed`**, the layering change behind M11-D11. `store.Redis` is constructed with the event channel and its edge id, and it queues the `PUBLISH` in the same `MULTI/EXEC` as the write. `Local` has no publisher, so `local` behavior is untouched. The mesh keeps waking local watchers only. | Once there is a cache, a committed change whose event was lost leaves a **stale cache with no repair**. Resync fires only on (re)subscribe, and a crash between commit and publish does not cause one. Putting the event in the write's transaction makes the two inseparable. |
+| M11-D18 | Decided | **Every grant revalidates the room revision** (§5.3): one `HGET tunn:rooms`, pipelined with the lease read on a splice. | Correctness beats a zero-round-trip local path. The plan cannot verify how Upstash's proxy behaves on a dropped-but-not-disconnected subscription, so events alone are not trusted to gate access. |
+| M11-D19 | Decided | **No lease-view cache in M11**: the lease is read per splice (M11-D6). | It is one `GET` in a round trip already paid for. Revisit in Phase 4 with real measurements. |
+| M11-D20 | Decided | **Inter-edge yamux stream window = 4 MB**, one named constant, set in M11.4. It is a **tunable constant, not a design decision**, like the lease TTL; tuning goes in `BACKLOG.md`. | Comfortably above yamux's 256 KB default over a cross-region RTT (window/RTT ≈ 27 MB/s at 150 ms). The node ↔ edge leg keeps the default window and can still cap a stream. |
+| M11-D21 | Decided | **Initial footprint: two machines in the current region** for M11.5. Multi-region stays Phase 4. This partly answers roadmap §7 Q4: primary-region HA first, region spread deferred. | M11.5 exists to prove the splice and the HA mechanics, not latency. Another region would pull cache and window sizing into M11 and make failures harder to attribute. |
 
 ---
 
@@ -285,11 +293,11 @@ passes; with `TUNN_REDIS_URL` unset nothing changes.
 ### M11.4 — The splice
 - [ ] `Resolve` returns a local-or-remote target; the confirm-before-accept
       open (M11-D8); B's handler with its re-check (M11-D9); retry-once on a
-      stale lease (M11-D7); the larger inter-edge window (O6).
+      stale lease (M11-D7); the 4 MB inter-edge window (M11-D20).
 - [ ] `handleDirectTCPIP` and `web.stream` use the target; error mapping is
       unchanged for callers.
 - [ ] **E2E gate — two real edges on one Redis**, node on B, caller on A
-      (harness: O2), for **both** `ssh -J` (OpenSSH client, the real `tunn`
+      (harness: M11-D16), for **both** `ssh -J` (OpenSSH client, the real `tunn`
       node binary) **and** the browser Noise terminal (`webclient`):
   - [ ] *works:* a command round-trips on each path, and a `-L` forward;
   - [ ] *end-to-end encrypted:* the inner SSH host key the caller pins is the
@@ -374,8 +382,8 @@ more, and they are the two the roadmap names:
    the cached rev; on mismatch, read through. On the splice path this `HGET`
    is pipelined with the lease `GET` (M11-D6), so a remote splice costs one
    round trip on A and none on B (M11-D9 reads B's cache, which applies the
-   event before it reconciles the node). O4 asks whether to drop revalidation
-   and rely on events alone.
+   event before it reconciles the node). Revalidation is kept rather than
+   relying on events alone (M11-D18).
 
 ### 5.4 Invalidation and resync
 
@@ -431,7 +439,7 @@ Two Redis stores (A, B) with caches, on one miniredis, wired to their buses:
    machine nothing splices, so prod cannot validate the splice; with two
    machines and no splice, half the callers could not reach half the nodes.
    M11.4's e2e is the gate that makes M11.5 safe. Same region only;
-   footprint beyond that is Phase 4 (roadmap §7 Q4, O7).
+   footprint beyond that is Phase 4 (M11-D21; roadmap §7 Q4).
 
 ---
 
@@ -443,8 +451,8 @@ Two Redis stores (A, B) with caches, on one miniredis, wired to their buses:
 | per-edge room cache (M9.2b) | graceful drain on `SIGTERM` (Phase 4) |
 | inter-edge listener, hello, pooled yamux | `region`/`edge_id` in `NodeInfo` (Phase 4) |
 | cross-edge splice for `ssh -J` and browser | mTLS / CA / per-edge identity (M11-D1) |
-| two edges in one region; lease-TTL tuning | a lease/directory cache (O5) |
-| | closing live `ssh -J` sessions on caller revocation (O1) |
+| two edges in one region; lease-TTL tuning | a lease/directory cache (M11-D19) |
+| | closing live `ssh -J` sessions on caller revocation (M11-D15; `BACKLOG.md`) |
 | | an inter-edge transport for networks without private isolation (TLS/auth on the hop) |
 
 **Consequence of M11-D1: multi-edge depends on a private network for now
@@ -461,43 +469,10 @@ and a single machine on Redis without `--edge-domain` behaves as M10.4.
 
 ---
 
-## 8. Open questions (settle in review)
+## 8. Open questions — resolved
 
-1. **`ssh -J` caller revocation.** Keep parity with one edge (a revoked
-   caller's live `ssh -J` session survives; only target revocation and room
-   close end it — what the gate tests), or extend the node to close inner
-   SSH connections of keys dropped by `setKeys`, as it already does for web
-   terminals? The latter is a node-client change outside the splice.
-   *Recommendation:* parity in M11; file the node change separately.
-2. **E2E harness for "two real edges".** Two `cmd/tunn.sh` binaries on one
-   host share a hostname and port 7443, and `--edge-domain` refuses loopback
-   (M11-D5), so they cannot be two edges as-is. Either drive two in-process
-   `server.Server`s, each with a literal edge address on loopback via
-   `server.Config`, using the real OpenSSH client, `tunn` node binary and
-   `webclient`; or add a test-only resolver/port hook to the binary.
-   *Recommendation:* in-process servers, real clients; the flag's
-   resolve-and-validate path is unit-tested in M11.3 with a stub resolver.
-3. **Who publishes `room.changed`.** M11-D11 puts the `PUBLISH` in the store's
-   `EXEC` — atomic, but the store then knows the event channel and its edge
-   id. The alternative keeps the mesh publishing (mutations return the new
-   rev) and accepts the commit-then-crash gap, repaired only on the next
-   resync. *Recommendation:* in the `EXEC`.
-4. **Grant revalidation.** M11-D12 revalidates the revision on every grant
-   (one `HGET`, pipelined with the lease read on a splice). Pure event-driven
-   grants would make the local fast path zero round trips, at the cost of a
-   window bounded by event delivery — and by Upstash's proxy behavior on a
-   dropped-but-not-disconnected subscription, which this plan cannot verify.
-   *Recommendation:* revalidate.
-5. **Lease view cache.** Maintain a node → edge view from
-   `node.online`/`node.offline` (what M10-D8 calls the directory view; the
-   code only wakes watchers today) to skip the lease `GET`? *Recommendation:*
-   not in M11; revisit with Phase 4 measurements.
-6. **Inter-edge stream window.** A constant above yamux's 256 KB default for
-   the inter-edge session (e.g. 4–16 MB) so a cross-region hop is not
-   throughput-capped at window/RTT. Note the node ↔ edge leg keeps the
-   default and still caps a stream. *Recommendation:* pick a constant in
-   M11.4; tune in Phase 4.
-7. **Initial footprint** (roadmap §7 Q4, still open). M11.5 assumes two
-   machines in the current region. Is that the right first step, or should
-   the second machine already be in another region — which would make the
-   cache and the window size matter in M11 rather than Phase 4?
+None remain. The questions raised in review were delegated and are decided
+in §3: `ssh -J` caller revocation (M11-D15), the e2e harness (M11-D16), who
+publishes `room.changed` (M11-D17), grant revalidation (M11-D18), the
+lease-view cache (M11-D19), the inter-edge window (M11-D20) and the initial
+footprint (M11-D21).

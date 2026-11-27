@@ -321,3 +321,6 @@ Benefits of this split:
 4. **Initial region footprint:** Start with 2–3 regions (`nrt` + `iad` + `fra`)
    with 1 machine each, or 2 machines in primary + 1 per secondary region for
    in-region zero-downtime deploys?
+   *Partly answered (2026-11-27)* — primary-region HA first: two machines in
+   the current region (Phase 3, [`PLAN-M11.md`](PLAN-M11.md) M11-D21); region
+   spread is deferred to Phase 4.

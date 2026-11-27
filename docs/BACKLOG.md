@@ -239,3 +239,36 @@ window on a machine stop and sets the constant — this entry is the record of
 why, not a separate task.
 
 Related: `docs/PLAN-M10.md` §5, `docs/PLAN-M11.md` M11.5.
+
+---
+
+## Close inner `ssh -J` sessions on caller revocation (node client)
+
+Revoking a caller's key does not end its live `ssh -J` session, on one edge or
+across edges. The node's `innerServer.setKeys` closes the web terminals of
+keys it no longer authorizes, but not inner SSH connections, and the relay
+cannot close them without breaking blindness (`Mesh.AttachSSH` is presence
+only). Revoking the *target* node or closing the room does end them, because
+the node's tunnel is kicked.
+
+The fix is node-side. Track each inner SSH connection's authenticated key
+(the `fp` permission already records it), and when `setKeys` drops a key,
+close that key's connections as it closes web terminals. It is a node-client
+change shipped through the self-upgrade path, so it is kept out of the splice
+work: `PLAN-M11` M11-D15 keeps parity with one edge.
+
+Related: `docs/PLAN-M11.md` M11-D15, `internal/node/sshd.go` `setKeys`.
+
+---
+
+## Inter-edge stream window tuning (PLAN-M11 follow-up)
+
+The inter-edge yamux session uses a 4 MB stream window (`PLAN-M11`
+M11-D20), against yamux's 256 KB default. A stream's throughput is bounded at
+window/RTT, so 4 MB allows about 27 MB/s at 150 ms. This is a **constant,
+not a design decision**: tune it once Phase 4 puts edges in different regions
+and cross-region throughput can be measured. The node ↔ edge leg keeps the
+default window, so it can still cap a spliced stream before the inter-edge
+hop does. Raising that one is a node-client change.
+
+Related: `docs/PLAN-M11.md` M11-D20, §2.3 (backpressure).
