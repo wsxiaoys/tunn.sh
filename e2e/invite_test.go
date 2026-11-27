@@ -204,6 +204,30 @@ func TestInviteApprove(t *testing.T) {
 	waitLog(t, second, "invalid, expired or already used", 20*time.Second)
 }
 
+// Regression test for "admin's own key gets the denial loop on `connect
+// --code`": before the fix cmdConnect sent a known non-node key to the
+// denial script, which told the user to run the very same command again. The
+// room admin's key is already in the room, so an invite code must upgrade it
+// in place: it joins as a node and stays an admin.
+func TestInviteExistingAdminBecomesNode(t *testing.T) {
+	m := newMesh(t)
+	tui := m.openTUI("admin")
+	code := tui.invite()
+
+	joinLog := m.join("admin", code)
+	tui.wait(keyFingerprint(t, m.pub["admin"]), 10*time.Second)
+	tui.send("y")
+	waitLog(t, joinLog, "✔", 30*time.Second)
+
+	node := m.roomNode(t, m.pub["admin"])
+	if !node.Node || !node.Admin {
+		t.Fatalf("the admin key must become a node and stay an admin: %+v", node)
+	}
+	if !node.Reachable {
+		t.Fatalf("a joined node must be shared with peer nodes by default: %+v", node)
+	}
+}
+
 // Node invites do not need the browser relay: with the server started without
 // --web-addr, an admin still mints a code, a fresh machine joins with it,
 // is approved, and comes up as an ordinary node.
