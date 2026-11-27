@@ -67,7 +67,7 @@ tunn.sh is deliberately a scoped-session product. They are ceded (see §11).
 A **mode on an existing room**, not a separate network object:
 
 - **Two access modes, one room.** The same machine is a *session-node*
-  (`ssh -J <relay> node+<name>`) and, if it is a mesh peer, a *mesh-node* (a
+  (`ssh -J tunn.sh node+<name>`) and, if it is a mesh peer, a *mesh-node* (a
   WireGuard peer with an IP), depending on the caller.
 - **One identity.** Membership is still "these SSH pubkeys"; the room store is
   unchanged. Mesh adds only **IPAM** (`pubkey → mesh IP`) and **WireGuard config
@@ -131,35 +131,39 @@ clear message (a clean break, no compatibility shims).
 
 ## 5. Enrollment
 
-Reuses the room primitives. **`join` runs as root** — the mesh needs a kernel
-TUN, so the bootstrapper is piped to `sudo sh`:
+Reuses the room primitives. The room and TUI stay the existing `ssh tunn.sh`;
+**the only new entry point is `mesh@tunn.sh`, for the root mesh-host steps**,
+piped to `sudo sh`:
 
 ```sh
-# first key — creates the room; marking the room mesh-capable enables the mode
-ssh mesh@tunn.sh
+# the room and TUI are unchanged — the same `ssh tunn.sh` as today
+ssh tunn.sh
 
-# enroll this machine as a mesh peer (root/TUN required)
+# enroll this machine as a mesh peer — the only root step, and the only
+# command that uses the new `mesh@tunn.sh` entry point
 ssh mesh@tunn.sh join [--daemon] | sudo sh
 
 # invite another machine (M7 invite semantics: code, TTL, TUI approval)
-ssh mesh@tunn.sh invite                     # prints the code
+ssh tunn.sh invite                          # prints the code
 ssh mesh@tunn.sh join --code 7QK2- | sudo sh
 ```
 
-`ssh mesh@tunn.sh` (the TUI) and the non-member session path do **not** need
-root. `join` refuses a non-root / no-TUN host with a clear message (§6c).
+`ssh tunn.sh` (the TUI), `info`, `invite`, `connect` and the non-member session
+path do **not** need root and are unchanged. `join` refuses a non-root / no-TUN
+host with a clear message (§6c).
 
 ---
 
 ## 6. Usage (worked examples)
 
-Everything that touches the kernel TUN — enroll, inspect, uninstall — is written
-with `sudo`. The owner TUI and the plain session path are not.
+Only the mesh-host steps use the `mesh@tunn.sh` entry and `sudo`. Every existing
+`ssh tunn.sh` command — TUI, `info`, `invite`, `connect`, `ssh -J` — is
+**unchanged**.
 
 ### a. Create the room / enable mesh — normal user
 
 ```sh
-$ ssh mesh@tunn.sh
+$ ssh tunn.sh
 mesh — your machines, one private network. No account.
 
   this is a new key → created room "acme" (you are admin)
@@ -187,16 +191,16 @@ $ ssh mesh@tunn.sh join --daemon | sudo sh
 ```sh
 $ ssh mesh@tunn.sh join | sh
 mesh: a mesh peer needs root (kernel TUN); not installing.
-mesh: use the session path instead:  ssh -J mesh@tunn.sh node+<name>
+mesh: use the session path instead:  ssh -J tunn.sh node+<name>
 ```
 
-(It can still be a plain *session* node without root:
+(It can still be a plain *session* node without root, exactly as today:
 `ssh tunn.sh connect --daemon | sh`.)
 
 ### d. Invite another machine — code from the TUI, approval in the TUI
 
 ```sh
-$ ssh mesh@tunn.sh invite
+$ ssh tunn.sh invite
   code 7QK2-9F3A   (5 min, single-use)
   on the box:   ssh mesh@tunn.sh join --code 7QK2-9F3A | sudo sh
   press y in the TUI to approve the pending key
@@ -223,20 +227,19 @@ interface: tunn-mesh
 ### f. Day to day from a non-peer (only `ssh`, no install)
 
 ```sh
-$ ssh -J mesh@tunn.sh node+gpu-01           # scoped session through the relay
-$ ssh mesh@tunn.sh open gpu-01 8080         # optional local -L forward
+$ ssh -J tunn.sh node+gpu-01               # scoped session through the relay
 ```
 
 ### g. Admin / status
 
 ```sh
-$ ssh mesh@tunn.sh info
+$ ssh tunn.sh info
   NAME     IP           STATUS   NOTE
   laptop   100.64.0.2   online   dev
   gpu-01   100.64.0.3   online   gpu: training
 
-$ ssh mesh@tunn.sh mesh list        # peers, IPs, relay/direct
-$ ssh mesh@tunn.sh mesh disable     # room toggle (§10)
+# mesh status/toggle live in the room TUI (no sudo; the same `ssh tunn.sh`)
+$ ssh tunn.sh            # [2] mesh → peers, relay/direct; enable/disable the room
 ```
 
 ### h. Leave / uninstall
@@ -312,8 +315,7 @@ LAN-direct `tunn dial` idea in [`BACKLOG.md`](BACKLOG.md).
 - **Peers** reach each other over the mesh (WireGuard), by IP or name —
   `ssh <name>`, `curl http://<name>:8080` — the "real interface, any port" of §3.
 - **Non-members** (a machine with only `ssh`, not joined) reach the mesh exactly
-  as today: `ssh -J mesh@tunn.sh node+<name>`, a scoped session through the
-  relay.
+  as today: `ssh -J tunn.sh node+<name>`, a scoped session through the relay.
 
 Both paths use the same key and the same room. Direct L3 for hosts that
 installed the mesh, zero-install session access for those that did not.
@@ -328,9 +330,9 @@ machines are on one network."
 
 It must be stated plainly: **enabling the mesh widens reach beyond the
 per-target `Allowed`** that governs `ssh -J`. So enabling mesh is a
-**room-level toggle** (or the docs must say it means "this room is full-mesh").
-Any ACL beyond that is v2 — the governance slope we are deliberately not
-climbing yet (§1, §11).
+**room-level toggle** (in the `ssh tunn.sh` TUI), or the docs must say it means
+"this room is full-mesh". Any ACL beyond that is v2 — the governance slope we
+are deliberately not climbing yet (§1, §11).
 
 ---
 
