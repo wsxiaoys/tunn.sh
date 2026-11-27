@@ -138,6 +138,7 @@ func main() {
 	} else {
 		log.Printf("  rooms: %s   key: %s   client: %s", roomsDesc, hostKeyDesc, *client)
 	}
+	log.Printf("  store, mesh, pairing: %s", srv.Live)
 	log.Printf("  admin: %s", srv.Public.SSH())
 	if srv.Web != nil {
 		log.Printf("  relay: %s (page %s, relay %s)", *webAddr, *appURL, *relayURL)

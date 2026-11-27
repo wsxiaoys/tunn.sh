@@ -410,11 +410,11 @@ func (b *redisBus) run(ctx context.Context) {
 
 // ── mesh on Redis ──────────────────────────────────────────────────────────
 
-// newRedisMesh returns a Mesh on st whose node directory and event bus are
+// NewRedis returns a Mesh on st whose node directory and event bus are
 // shared through c with the other edges on the same Redis. edgeID names this
 // edge; edgeAddr is its inter-edge dial address. Lease refresh and the event
 // subscription run until ctx is done.
-func newRedisMesh(ctx context.Context, st store.Store, c *redis.Client, edgeID, edgeAddr string) *Mesh {
+func NewRedis(ctx context.Context, st store.Store, c *redis.Client, edgeID, edgeAddr string) *Mesh {
 	m := New(st)
 	dir := newRedisDirectory(c, edgeID, edgeAddr)
 	bus := newRedisBus(c, edgeID)

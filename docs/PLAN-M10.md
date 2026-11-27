@@ -182,8 +182,14 @@ behind `local` implementations of internal interfaces.
 **Exit:** pairing works across instances; the in-process path is unchanged.
 
 ### M10.4 — Switch wiring + rollout
-- [ ] Everything (store, directory, bus, pairing) follows the one
+- [x] Everything (store, directory, bus, pairing) follows the one
       `TUNN_REDIS_URL` switch; a startup guard refuses a partial config.
+      `server.New` builds all three from one place on one shared Redis
+      client, so a partial config cannot arise; an unreachable Redis fails
+      startup (ping), `--rooms` + `TUNN_REDIS_URL` is still refused, and the
+      startup log names the choice (`store, mesh, pairing: redis (edge <id>)`
+      or `local`). The edge id is the hostname plus a random suffix; its
+      dial address is a placeholder (the hostname) until Phase 3.
 - [ ] Deploy the single machine with Redis-backed mesh; verify behavior is
       identical to in-process (room survives, nodes online, TUI live updates,
       pairing). Do **not** scale to two machines yet — that needs Phase 3.

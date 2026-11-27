@@ -44,7 +44,7 @@ func (f *redisFleet) edge(t *testing.T, id string) *Mesh {
 	t.Helper()
 	c := redis.NewClient(&redis.Options{Addr: f.mr.Addr()})
 	t.Cleanup(func() { c.Close() })
-	m := newRedisMesh(t.Context(), f.st, c, id, id+".internal:7443")
+	m := NewRedis(t.Context(), f.st, c, id, id+".internal:7443")
 	f.edges++
 	waitFor(t, "subscribed", func() bool { return f.mr.PubSubNumSub(redisEvents)[redisEvents] == f.edges })
 	return m
