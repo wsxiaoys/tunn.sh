@@ -534,7 +534,8 @@ func (m *Mesh) AddDevice(roomID, key, label string) (store.Member, error) {
 // step. An empty name is derived and refined from the node's hostname on its
 // first tunnel, like any node added in the TUI.
 func (m *Mesh) Enroll(roomID, key string) (store.Member, error) {
-	return m.AddMember(roomID, key, "", store.Access{Node: true})
+	// A joined node is shared with peer nodes by default (M7).
+	return m.AddMember(roomID, key, "", store.Access{Node: true, Reachable: true})
 }
 
 // SetNote sets the node's free-text note (M5-D7) and bumps the UI. The note
