@@ -31,11 +31,32 @@ if [ -z "${TUNN_PUBLIC:-}" ]; then
 	TUNN_PUBLIC=tunn.sh
 fi
 
-# The rooms live on the volume, and the host key too unless TUNN_HOST_KEY
-# passes it inline. Booting without the volume is silent data loss, so say so
-# loudly instead of failing later.
-if command -v mountpoint >/dev/null 2>&1 && ! mountpoint -q /data; then
-	echo "tunn.sh: WARNING: /data is not a mount point; ${TUNN_ROOMS:-/data/rooms} will not survive a redeploy" >&2
+# The local store (rooms) lives on the volume unless TUNN_REDIS_URL moves the
+# rooms to Redis, and the host key too unless TUNN_HOST_KEY passes it inline.
+# Booting without the volume while either is still there is silent data loss,
+# so say so loudly instead of failing later.
+rooms_dir="${TUNN_ROOMS:-/data/rooms}"
+store_local=false
+key_on_disk=false
+[ -z "${TUNN_REDIS_URL:-}" ] && store_local=true
+[ -z "${TUNN_HOST_KEY:-}" ] && key_on_disk=true
+if { $store_local || $key_on_disk; } &&
+	command -v mountpoint >/dev/null 2>&1 && ! mountpoint -q /data; then
+	on_disk=""
+	$store_local && on_disk="$rooms_dir"
+	$key_on_disk && on_disk="${on_disk:+$on_disk and }${TUNN_KEY:-/data/host_ed25519}"
+	echo "tunn.sh: WARNING: /data is not a mount point; $on_disk will not survive a redeploy" >&2
+fi
+
+# A local store left behind next to TUNN_REDIS_URL is an ambiguous source of
+# truth: Redis wins, and the room-*.json files are silently ignored.
+if ! $store_local; then
+	for f in "$rooms_dir"/room-*.json; do
+		if [ -e "$f" ]; then
+			echo "tunn.sh: WARNING: rooms are served from Redis but a local store is still present in $rooms_dir (TUNN_REDIS_URL wins); migrate or remove it" >&2
+		fi
+		break
+	done
 fi
 
 set -- --web-addr "${TUNN_WEB_ADDR-:8080}" "$@"

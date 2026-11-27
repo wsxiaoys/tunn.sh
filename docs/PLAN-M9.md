@@ -6,15 +6,18 @@
 > deliver HA or multi-region by itself — a second machine needs Phase 2
 > (cluster directory / event bus) and Phase 3 (inter-edge splicing). See §1.
 
-**M9 in one line:** the room store becomes an interface with a **`disk`**
+**M9 in one line:** the room store becomes an interface with a **`local`**
 provider (today's behavior, still the default) and a **`redis`** provider, so
 the control plane can live in one global Redis instead of a per-machine
 volume — the precondition for running more than one machine.
 
+The store has one switch — `TUNN_REDIS_URL`: **local** (`--rooms DIR`) is the
+default and **redis** the shared one, mirroring M10.
+
 ```
                        internal/store  (interface)
                              ▲               ▲
-              disk (default) │               │ redis  (TUNN_REDIS_URL)
+             local (default) │               │ redis  (TUNN_REDIS_URL)
            room-*.json + RAM │               │  room:<id> JSON + key:<pub> index
                              │               │  + revision;  edge RAM cache
               single VPS, dev, self-host      the hosted relay, multi-edge later
@@ -39,7 +42,7 @@ the store seam alone.
 
 Two invariants carry over unchanged:
 
-- **`disk` stays the default.** Self-hosters on one VPS keep zero external
+- **`local` stays the default.** Self-hosters on one VPS keep zero external
   dependencies (`M-edge-network.md` §6). Redis is additive, selected by
   `TUNN_REDIS_URL`; unset means today's behavior exactly.
 - **One control-plane Redis, globally, no read replicas** (decided
@@ -51,19 +54,21 @@ Two invariants carry over unchanged:
 ## 2. The seam
 
 `internal/store` today is a concrete `*Store` (one JSON file per room + an
-in-memory `byKey` index). M9 turns it into an interface with two providers.
+in-memory `byKey` index). M9 turns it into an interface behind **one switch**,
+`TUNN_REDIS_URL`: unset, the store is `local`, the default implementation;
+set, it is `redis`, the shared one. It is not a provider matrix.
 
-| Provider | Selected by | Backing | Role |
+| `TUNN_REDIS_URL` | Implementation | Backing | Role |
 | --- | --- | --- | --- |
-| **disk** | default (`--rooms DIR`) | `room-<id>.json`; empty dir = memory only | self-host, dev, tests |
-| **redis** | `TUNN_REDIS_URL` | `room:<id>` JSON + `key:<pub>` index; edge RAM cache | the hosted relay |
+| unset (default) | **local** — default (`--rooms DIR`) | `room-<id>.json`; empty dir = memory only | self-host, dev, tests |
+| set | **redis** — shared | `room:<id>` JSON + `key:<pub>` index; edge RAM cache | the hosted relay |
 
 Everything above the seam — `Mesh`, the TUI, `info`, the SSH front door — keeps
 calling the same methods (`Lookup`, `Room`, `CreateRoom`, `AddMember`,
 `UpdateMember`, `RemoveMember`, `NameFromHost`, `CloseRoom`, …). M9 does not
 touch the wire protocol, the relay path, or the ssh surface.
 
-**What redis adds that disk does not need** (this is the real work of M9.2, not
+**What redis adds that local does not need** (this is the real work of M9.2, not
 the CRUD):
 
 - **atomic `byKey`** — one public key → at most one room, globally, enforced by
@@ -82,16 +87,16 @@ seam those phases will stand on.
 
 ## 3. Phases
 
-Each phase leaves the relay working and deployable, and disk the default.
+Each phase leaves the relay working and deployable, and local the default.
 
-### M9.1 — Interface + disk provider (refactor, no behavior change)
-- [ ] Introduce the `store` interface; move today's code to a **disk** provider
+### M9.1 — Interface + local provider (refactor, no behavior change)
+- [ ] Introduce the `store` interface; move today's code to a **local** provider
       that implements it; `Open` returns the interface.
 - [ ] Update `mesh.Mesh.Store`, `server`, and `tui` to the interface.
 - [ ] Preserve the in-memory mode (empty dir).
 - [ ] All existing tests pass unchanged.
 
-**Exit:** disk is the only provider; no `TUNN_REDIS_URL` exists yet; no
+**Exit:** local is the only provider; no `TUNN_REDIS_URL` exists yet; no
 behavior change.
 
 > Honest caveat: with one implementation this verifies the *refactor*, not the
@@ -106,7 +111,7 @@ behavior change.
       a room created on A resolves on B; a revoke on A is visible to B's next
       read; pairing read-your-writes holds.
 
-**Exit:** disk remains the default; redis passes the 2-instance test; no
+**Exit:** local remains the default; redis passes the 2-instance test; no
 regressions.
 
 ### M9.2b — Edge read cache (deferred)
@@ -116,7 +121,7 @@ regressions.
 Deferred: the cache only matters across edges; a single edge reads its Redis
 directly.
 
-### M9.3 — Migrate disk → redis (explicit, reversible)
+### M9.3 — Migrate local → redis (explicit, reversible)
 - [x] A deliberate migration path: `TUNN_REDIS_URL=… tunn.sh --migrate-to-redis
       --rooms DIR` (`store.MigrateToRedis`) reads `room-*.json`, writes redis,
       reads back and verifies, and leaves the files untouched as a fallback.
@@ -128,9 +133,11 @@ directly.
 the `byKey` index.
 
 ### M9.4 — Source-of-truth guard + detach the volume
-- [ ] Startup validation: `TUNN_REDIS_URL` set **and** a non-empty local
-      `rooms/` → warn/refuse (ambiguous source of truth); redis set and no
-      volume → drop the `/data is not a mount point` warning; neither → fail.
+- [x] Startup guard (`docker-entrypoint.sh`): warn that `/data` is not a mount
+      point only while rooms (`TUNN_REDIS_URL` unset) or the host key
+      (`TUNN_HOST_KEY` unset) still live on it; `TUNN_REDIS_URL` set **and**
+      `room-*.json` in the rooms dir → warn of a stale local store (Redis wins;
+      migrate or remove it).
 - [ ] Remove `[[mounts]]` + the volume from the operator-local `.prod/fly.toml`;
       boot with no volume; verify `ssh tunn.sh` and every room survive.
 
@@ -151,7 +158,7 @@ the `byKey` index.
    M9 to the durable store, or move pairing earlier? (M9 scope)
 5. **Cache bypass mechanics.** What the write path uses to force a fresh read.
    (M9.2)
-6. **In-memory provider.** Is `dir == ""` a third provider, or does the disk
+6. **In-memory provider.** Is `dir == ""` a third provider, or does the local
    provider keep its memory mode? (M9.1)
 
 ---
@@ -160,9 +167,9 @@ the `byKey` index.
 
 | In M9 | Not in M9 (Phase 2/3) |
 | --- | --- |
-| `store` interface + `disk` provider | node leases / cluster directory |
+| `store` interface + `local` provider | node leases / cluster directory |
 | `redis` provider + coherence | `PUB/SUB` event bus / kick fanout |
-| explicit disk → redis migration | `internal/pair` on shared KV |
+| explicit local → redis migration | `internal/pair` on shared KV |
 | source-of-truth guard; volume detached | inter-edge splicing; multi-region rollout |
 | operator-local `.prod` volume removal | HA / rolling deploys (need Phase 2+3) |
 
@@ -172,7 +179,7 @@ the `byKey` index.
 
 | # | Decision | Rationale |
 | --- | --- | --- |
-| M9-D1 | The store is a **provider seam** per `M-edge-network.md` §6; `disk` stays the default and the self-host path. | One binary, one core; the deployment differs only by provider. |
+| M9-D1 | The store is **one switch** (`TUNN_REDIS_URL`) per `M-edge-network.md` §6: `local` is the default implementation and the self-host path, `redis` the shared one. | One binary, one core; the deployment differs only by that switch. |
 | M9-D2 | Redis is **additive** (`TUNN_REDIS_URL`); unset = today's behavior. | Keeps single-host self-hosting intact (edge doc §6). |
 | M9-D3 | Read locality is the **edge RAM cache**, not a read replica. | One primary, no replicas; a replica is only read on a cache miss. |
 | M9-D4 | Migration is **explicit and reversible**, never automatic. | A silent cutover that loses a room is the one unrecoverable failure. |

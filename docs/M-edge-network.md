@@ -288,12 +288,12 @@ The entire difference between single-node and cluster is isolated behind
 
 | Seam | Single-Node Provider (default) | Cluster Provider (`TUNN_REDIS_URL`) |
 | --- | --- | --- |
-| **Room Store** (`internal/store`) | `disk` (`room-*.json`) | `redis` (JSON + `key:` index + Lua + RAM cache) |
+| **Room Store** (`internal/store`) | `local` (`room-*.json`) | `redis` (JSON + `key:` index + Lua + RAM cache) |
 | **Pairing** (`internal/pair`) | `memory` (in-process map) | `redis` (`EX 300` + Lua CAS + `PUB/SUB`) |
 | **Mesh Cluster** (`internal/mesh`) | `local` (no-op directory/bus; if not in local `m.nodes` → `ErrOffline`) | `redis` (node directory + `PUB/SUB` events) + inter-edge `:7443` stream dialer/listener |
 
 Benefits of this split:
-- Self-hosters on one VPS keep zero external dependencies (default `disk` +
+- Self-hosters on one VPS keep zero external dependencies (default `local` +
   `memory` + `local`).
 - Each provider can be implemented, tested, and rolled out independently
   (Phase 1 swaps only `store` to `redis` while `pair` and `mesh` remain local).

@@ -10,9 +10,9 @@ import (
 	"github.com/alicebob/miniredis/v2"
 )
 
-// seedDisk writes two rooms to a disk store in a fresh dir and returns the
+// seedLocal writes two rooms to a local store in a fresh dir and returns the
 // dir and the rooms.
-func seedDisk(t *testing.T) (string, []Room) {
+func seedLocal(t *testing.T) (string, []Room) {
 	t.Helper()
 	dir := t.TempDir()
 	s, err := Open(dir)
@@ -56,7 +56,7 @@ func readFiles(t *testing.T, dir string) map[string][]byte {
 }
 
 func TestMigrateToRedis(t *testing.T) {
-	dir, rooms := seedDisk(t)
+	dir, rooms := seedLocal(t)
 	before := readFiles(t, dir)
 	mr := miniredis.RunT(t)
 	url := "redis://" + mr.Addr()
@@ -114,7 +114,7 @@ func TestMigrateToRedis(t *testing.T) {
 		t.Fatal("index entry not restored")
 	}
 
-	// The disk store is left exactly as it was.
+	// The local store is left exactly as it was.
 	after := readFiles(t, dir)
 	if len(after) != len(before) {
 		t.Fatalf("files: %d before, %d after", len(before), len(after))
@@ -128,7 +128,7 @@ func TestMigrateToRedis(t *testing.T) {
 
 // A key Redis already gives to another room is never reassigned.
 func TestMigrateToRedisKeyConflict(t *testing.T) {
-	dir, rooms := seedDisk(t)
+	dir, rooms := seedLocal(t)
 	mr := miniredis.RunT(t)
 	key := rooms[1].Members[1].Key
 	mr.Set(redisKeyKey(key), "other-room-00")
@@ -147,7 +147,7 @@ func TestMigrateToRedisKeyConflict(t *testing.T) {
 
 // A room Redis already has with other content is never overwritten.
 func TestMigrateToRedisRoomConflict(t *testing.T) {
-	dir, rooms := seedDisk(t)
+	dir, rooms := seedLocal(t)
 	mr := miniredis.RunT(t)
 	url := "redis://" + mr.Addr()
 	if _, err := MigrateToRedis(dir, url); err != nil {
@@ -180,7 +180,7 @@ func TestMigrateToRedisErrors(t *testing.T) {
 	if _, err := os.Stat(missing); !os.IsNotExist(err) {
 		t.Error("missing dir was created")
 	}
-	dir, _ := seedDisk(t)
+	dir, _ := seedLocal(t)
 	if _, err := MigrateToRedis(dir, "not a url"); err == nil {
 		t.Error("bad url accepted")
 	}

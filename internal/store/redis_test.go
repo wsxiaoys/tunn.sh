@@ -37,7 +37,7 @@ func TestRedisOpenErrors(t *testing.T) {
 	}
 }
 
-// The redis provider keeps the disk provider's rules (store_test.go
+// The redis provider keeps the local provider's rules (store_test.go
 // TestRoomLifecycle); "reload" is a second Store on the same Redis.
 func TestRedisRoomLifecycle(t *testing.T) {
 	mr, s := newRedis(t)
