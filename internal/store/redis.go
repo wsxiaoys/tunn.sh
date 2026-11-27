@@ -5,7 +5,11 @@ import (
 	"encoding/json"
 	"errors"
 	"fmt"
+	"io"
+	"math/rand/v2"
+	"net"
 	"slices"
+	"syscall"
 	"time"
 
 	"github.com/redis/go-redis/v9"
@@ -226,6 +230,60 @@ func redisCtx() (context.Context, context.CancelFunc) {
 	return context.WithTimeout(context.Background(), redisTimeout)
 }
 
+// A store read is retried when Redis did not answer, shaped after LiveKit's
+// signal relay (ConnectAttempts 3, a per-attempt budget that grows with the
+// attempt): each attempt gets its own timeout, so a dead pooled connection
+// costs one attempt, not the client's 5 s socket timeout, and the next
+// attempt can take a fresh one. The delay between attempts is fully
+// jittered (LiveKit's has none) so edges do not retry in lockstep. All
+// attempts and delays fit well inside redisTimeout.
+var readAttemptTimeouts = [...]time.Duration{time.Second, 2 * time.Second, 3 * time.Second}
+
+// readRetryDelay caps the jittered delay before the second attempt; it
+// doubles for each later one.
+const readRetryDelay = 250 * time.Millisecond
+
+// readWithRetry runs read, an idempotent read, until it returns an answer,
+// each attempt bounded by both its readAttemptTimeouts entry and ctx. It
+// retries only when Redis did not answer (retryableRead) and returns at once
+// when ctx is done; the last attempt's error is returned.
+func readWithRetry(ctx context.Context, read func(context.Context) error) error {
+	var err error
+	for i, timeout := range readAttemptTimeouts {
+		if i > 0 {
+			t := time.NewTimer(rand.N(readRetryDelay << (i - 1)))
+			select {
+			case <-ctx.Done():
+				t.Stop()
+				return err
+			case <-t.C:
+			}
+		}
+		attempt, cancel := context.WithTimeout(ctx, timeout)
+		err = read(attempt)
+		attemptExpired := attempt.Err() != nil
+		cancel()
+		if err == nil || ctx.Err() != nil {
+			return err
+		}
+		if !attemptExpired && !retryableRead(err) {
+			return err
+		}
+	}
+	return err
+}
+
+// retryableRead reports whether err means Redis did not answer: a network
+// error or timeout, a dropped or refused connection, or ErrUnavailable. A
+// miss, a decode error or an error reply (auth, config) is an answer.
+func retryableRead(err error) bool {
+	var netErr net.Error
+	return errors.As(err, &netErr) ||
+		errors.Is(err, io.EOF) || errors.Is(err, io.ErrUnexpectedEOF) ||
+		errors.Is(err, syscall.ECONNRESET) || errors.Is(err, syscall.ECONNREFUSED) ||
+		errors.Is(err, ErrUnavailable)
+}
+
 // unavailable wraps a failed Redis read as ErrUnavailable.
 func unavailable(err error) error { return fmt.Errorf("%w (%v)", ErrUnavailable, err) }
 
@@ -233,15 +291,17 @@ func unavailable(err error) error { return fmt.Errorf("%w (%v)", ErrUnavailable,
 func (s *Redis) Lookup(key string) (Room, Member, bool, error) {
 	ctx, cancel := redisCtx()
 	defer cancel()
-	id, err := keyRoom(ctx, s.c, key)
-	if err != nil {
-		return Room{}, Member{}, false, unavailable(err)
-	}
-	if id == "" {
-		return Room{}, Member{}, false, nil
-	}
-	r, err := getRoom(ctx, s.c, id)
-	if errors.Is(err, ErrNoRoom) {
+	var r *Room
+	err := readWithRetry(ctx, func(ctx context.Context) error {
+		r = nil
+		id, err := keyRoom(ctx, s.c, key)
+		if err != nil || id == "" {
+			return err
+		}
+		r, err = getRoom(ctx, s.c, id)
+		return err
+	})
+	if errors.Is(err, ErrNoRoom) || (err == nil && r == nil) {
 		return Room{}, Member{}, false, nil
 	}
 	if err != nil {
@@ -258,7 +318,11 @@ func (s *Redis) Lookup(key string) (Room, Member, bool, error) {
 func (s *Redis) Room(id string) (Room, bool, error) {
 	ctx, cancel := redisCtx()
 	defer cancel()
-	r, err := getRoom(ctx, s.c, id)
+	var r *Room
+	err := readWithRetry(ctx, func(ctx context.Context) (err error) {
+		r, err = getRoom(ctx, s.c, id)
+		return err
+	})
 	if errors.Is(err, ErrNoRoom) {
 		return Room{}, false, nil
 	}

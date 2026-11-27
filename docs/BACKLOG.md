@@ -524,9 +524,12 @@ proxy) is unhealthy, every edge retries on the same fixed cadence, roughly in
 lockstep — a retry storm. LiveKit's server config names the shape we lack: a
 total retry window (`retry_timeout`), exponentially increasing waits bounded
 between `min_retry_interval` and `max_retry_interval`, and a buffer that drops
-beyond `stream_buffer_size`. Absorb: exponential backoff with jitter for the
-lease refresh, the event resubscribe and the pair poll, capped, with a total
-window; and a refresh failure should be an explicit state, not a silent path to
+beyond `stream_buffer_size`. Its relay write loop (`pkg/routing/signal.go`)
+doubles the interval up to the cap and has **no jitter** — an earlier version
+of this entry credited LiveKit with "backoff+jitter"; that was wrong, the
+jitter is ours to add, because our edges retry in lockstep. Absorb:
+exponential backoff, plus our own jitter, for the lease refresh, the event
+resubscribe and the pair poll, capped, with a total window; and a refresh failure should be an explicit state, not a silent path to
 lease expiry. Trigger: M11.5, when a second edge shares the Redis and a lockstep
 retry across edges first exists.
 
@@ -575,10 +578,44 @@ at 3.0 s, its `redisTimeout`, where it took 5.0 s before. What remains open
 is only our own call-site retry policy above; it may also retune the 5 s
 socket bound, with evidence.
 
+**Connect-path store reads now retry** (fix/store-read-retry). Measured in
+prod (four edges, 2026-11-27): about 1 connect in 12 failed with `the room
+directory is unavailable`, because the holding edge's splice re-check
+(`Store.Lookup`, `internal/mesh/splice.go` `spliceCheck`) timed out against
+the `nrt` Redis. Reproduced locally (loopback proxy in front of miniredis,
+stalling the client's pooled connections): a dead pooled connection is only
+detected after the 5 s `ReadTimeout`, so one dead connection already cost a
+5 s stall (go-redis's own retry on a fresh connection then saved the read,
+5.03 s), and **two** dead connections ended in `unavailable` at the store's
+10 s bound — the prod error shape. Every store read (`Redis.Lookup`,
+`Redis.Room`, `Cache.currentRev`) now goes through `readWithRetry`
+(`internal/store/redis.go`), modelled on LiveKit: 3 attempts
+(`SignalRelayConfig.ConnectAttempts: 3`, `pkg/config/config.go`, beside
+`RetryTimeout: 7500ms`, `MinRetryInterval: 500ms`, `MaxRetryInterval: 4s`)
+with a per-attempt budget that grows (1 s, 2 s, 3 s; LiveKit's join loop in
+`pkg/service/rtcservice.go` uses `time.Duration(3+attempt) * time.Second`),
+and a fully jittered delay between attempts (≤250 ms, then ≤500 ms; ours,
+not LiveKit's). Each attempt is bounded by its budget and the caller's
+context; only "no answer" is retried (net errors and timeouts,
+EOF/ECONNRESET/ECONNREFUSED, `ErrUnavailable`), never a miss or an error
+reply, and the caller's own cancellation returns at once. Measured
+(`internal/mesh` `TestRedisStoreRead*`): two dead connections → the room at
+3.3 s (was `unavailable` at 10.0 s); one → 1.15 s (was 5.03 s); a silent
+Redis → `unavailable` at 6.5 s (was 10.0 s) — fail-closed (M11-D29), only
+faster. Three or more dead connections still end in `unavailable`: this
+shortens a blip, it does not make an unhealthy Redis succeed. Not done here:
+lowering the *incidence* of dead pooled connections (a `ConnMaxIdleTime` or
+TCP-keepalive reaper), and the background cadence above (`resubscribeDelay`,
+the lease refresh, the `pair` poll), which is what remains open in this
+entry.
+
 Related: `internal/mesh/redis.go`, `internal/pair/redis.go`; `docs/PLAN-M10.md` §5.
 Source: LiveKit self-hosting — <https://docs.livekit.io/transport/self-hosting/>,
 distributed <https://docs.livekit.io/transport/self-hosting/distributed/>; server
-config sample <https://github.com/livekit/livekit/blob/master/config-sample.yaml>.
+config sample <https://github.com/livekit/livekit/blob/master/config-sample.yaml>;
+retry code in `livekit/livekit` `pkg/config/config.go` (defaults),
+`pkg/routing/signal.go` (relay write loop), `pkg/service/rtcservice.go` (join
+attempts).
 
 ---
 

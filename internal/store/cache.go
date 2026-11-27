@@ -2,6 +2,7 @@ package store
 
 import (
 	"container/list"
+	"context"
 	"errors"
 	"strconv"
 	"sync"
@@ -109,7 +110,11 @@ func (c *Cache) Lookup(key string) (Room, Member, bool, error) {
 func (c *Cache) currentRev(id string) (uint64, error) {
 	ctx, cancel := redisCtx()
 	defer cancel()
-	s, err := c.c.HGet(ctx, redisRoomsKey, id).Result()
+	var s string
+	err := readWithRetry(ctx, func(ctx context.Context) (err error) {
+		s, err = c.c.HGet(ctx, redisRoomsKey, id).Result()
+		return err
+	})
 	if errors.Is(err, redis.Nil) {
 		return 0, nil
 	}

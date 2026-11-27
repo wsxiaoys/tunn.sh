@@ -2,11 +2,17 @@ package store
 
 import (
 	"bytes"
+	"context"
 	"errors"
+	"fmt"
+	"io"
 	"strings"
+	"syscall"
 	"testing"
+	"time"
 
 	"github.com/alicebob/miniredis/v2"
+	"github.com/redis/go-redis/v9"
 )
 
 // newRedis returns a fresh in-process Redis and a Store opened on it.
@@ -225,5 +231,62 @@ func TestRedisUnavailable(t *testing.T) {
 	}
 	if _, ok, err := s.Room(room.ID); ok || !errors.Is(err, ErrUnavailable) {
 		t.Errorf("Room with Redis down: ok %v, %v; want %v", ok, err, ErrUnavailable)
+	}
+}
+
+// readWithRetry retries only when Redis did not answer, at most
+// len(readAttemptTimeouts) times; an answer — a value, a miss, an error
+// reply — is returned after one attempt.
+func TestReadWithRetryAttempts(t *testing.T) {
+	for _, tc := range []struct {
+		name string
+		err  error
+		want int
+	}{
+		{"value", nil, 1},
+		{"miss", redis.Nil, 1},
+		{"no room", ErrNoRoom, 1},
+		{"client closed", redis.ErrClosed, 1},
+		{"auth", errors.New("NOAUTH Authentication required."), 1},
+		{"eof", io.EOF, 3},
+		{"reset", fmt.Errorf("read: %w", syscall.ECONNRESET), 3},
+		{"refused", fmt.Errorf("dial: %w", syscall.ECONNREFUSED), 3},
+		{"unavailable", unavailable(io.EOF), 3},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			n := 0
+			err := readWithRetry(t.Context(), func(context.Context) error { n++; return tc.err })
+			if n != tc.want || !errors.Is(err, tc.err) {
+				t.Fatalf("attempts %d, err %v; want %d, %v", n, err, tc.want, tc.err)
+			}
+		})
+	}
+}
+
+// Each attempt is bounded by its own timeout and by the caller's context:
+// a caller with a shorter deadline is never kept past it, and a caller
+// that cancels gets its answer at once, with no further attempts.
+func TestReadWithRetryHonoursCallerContext(t *testing.T) {
+	block := func(ctx context.Context) error { <-ctx.Done(); return ctx.Err() }
+
+	ctx, cancel := context.WithTimeout(t.Context(), 1500*time.Millisecond)
+	defer cancel()
+	start := time.Now()
+	n := 0
+	err := readWithRetry(ctx, func(ctx context.Context) error { n++; return block(ctx) })
+	if took := time.Since(start); err == nil || took > 1700*time.Millisecond {
+		t.Fatalf("blocked read under a 1.5s caller took %v (%d attempts): %v", took, n, err)
+	}
+
+	ctx, cancel = context.WithCancel(t.Context())
+	n = 0
+	start = time.Now()
+	err = readWithRetry(ctx, func(ctx context.Context) error {
+		n++
+		cancel()
+		return block(ctx)
+	})
+	if took := time.Since(start); !errors.Is(err, context.Canceled) || n != 1 || took > 100*time.Millisecond {
+		t.Fatalf("cancelled read: %d attempts in %v: %v; want 1 attempt, at once", n, took, err)
 	}
 }
