@@ -144,9 +144,9 @@ func waitLog(t *testing.T, log *syncBuf, sub string, d time.Duration) {
 	}
 }
 
-// roomNodeName returns the name of the node with pub, read from the room file
-// after the join renamed it from the machine's hostname.
-func (m *mesh) roomNodeName(t *testing.T, pub string) string {
+// roomNode returns the room-file member for pub, read after the join
+// renamed it from the machine's hostname.
+func (m *mesh) roomNode(t *testing.T, pub string) member {
 	t.Helper()
 	f := strings.Fields(pub)
 	key := f[0] + " " + f[1]
@@ -160,7 +160,7 @@ func (m *mesh) roomNodeName(t *testing.T, pub string) string {
 			if json.Unmarshal(b, &room) == nil {
 				for _, mem := range room.Members {
 					if mem.Key == key && mem.Node {
-						return mem.Name
+						return mem
 					}
 				}
 			}
@@ -170,6 +170,12 @@ func (m *mesh) roomNodeName(t *testing.T, pub string) string {
 		}
 		time.Sleep(50 * time.Millisecond)
 	}
+}
+
+// roomNodeName returns the name of the node with pub.
+func (m *mesh) roomNodeName(t *testing.T, pub string) string {
+	t.Helper()
+	return m.roomNode(t, pub).Name
 }
 
 // An admin mints a code, a fresh machine joins with it and is approved: the
@@ -184,7 +190,11 @@ func TestInviteApprove(t *testing.T) {
 	tui.send("y")
 	waitLog(t, joinLog, "✔", 30*time.Second)
 
-	name := m.roomNodeName(t, m.pub["stranger"])
+	node := m.roomNode(t, m.pub["stranger"])
+	name := node.Name
+	if !node.Reachable {
+		t.Fatalf("a joined node must be shared with peer nodes by default: %+v", node)
+	}
 	if r := m.run("admin", "ssh", "", "-J", host, name, "echo invited"); strings.TrimSpace(r.stdout) != "invited" {
 		t.Fatalf("invited node exec: %+v", r)
 	}
@@ -207,7 +217,11 @@ func TestInviteWithoutWeb(t *testing.T) {
 	tui.send("y")
 	waitLog(t, joinLog, "✔", 30*time.Second)
 
-	name := m.roomNodeName(t, m.pub["stranger"])
+	node := m.roomNode(t, m.pub["stranger"])
+	name := node.Name
+	if !node.Reachable {
+		t.Fatalf("a joined node must be shared with peer nodes by default: %+v", node)
+	}
 	if r := m.run("admin", "ssh", "", "-J", host, name, "echo invited"); strings.TrimSpace(r.stdout) != "invited" {
 		t.Fatalf("invited node exec: %+v", r)
 	}
