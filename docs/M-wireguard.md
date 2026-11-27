@@ -5,8 +5,8 @@ yet). Sibling to [`M-edge-network.md`](M-edge-network.md).
 
 **In one line:** give a tunn.sh room an optional L3 mode over WireGuard — a
 machine's **SSH ed25519 key is its network identity**, so root machines join
-with `ssh mesh@tunn.sh join | sh` and then reach peers at their mesh IP, with no
-account, no CA, and no new key.
+with `ssh mesh@tunn.sh join | sudo sh` and then reach peers at their mesh IP,
+with no account, no CA, and no new key.
 
 ```
    room "acme" — one store, one identity model (SSH pubkeys)
@@ -58,7 +58,7 @@ A also keeps the moat: the room stays the identity model.
 
 **Non-goal (for now): governance.** `accept-routes`, subnet routers, exit
 nodes, MagicDNS and a full ACL language are consequences of *being* a network;
-tunn.sh is deliberately a scoped-session product. They are ceded (see §10).
+tunn.sh is deliberately a scoped-session product. They are ceded (see §11).
 
 ---
 
@@ -74,7 +74,7 @@ A **mode on an existing room**, not a separate network object:
   distribution**.
 - **The relay keeps its role and gains one.** It is already the coordination
   point (nodes dial out and hold a session); it becomes the blind fallback for
-  mesh packets too (§7).
+  mesh packets too (§8).
 
 ---
 
@@ -131,28 +131,125 @@ clear message (a clean break, no compatibility shims).
 
 ## 5. Enrollment
 
-Reuses the room primitives:
+Reuses the room primitives. **`join` runs as root** — the mesh needs a kernel
+TUN, so the bootstrapper is piped to `sudo sh`:
 
 ```sh
 # first key — creates the room; marking the room mesh-capable enables the mode
 ssh mesh@tunn.sh
 
-# enroll this (root) machine: node + a WireGuard config
-ssh mesh@tunn.sh join [--daemon] | sh
+# enroll this machine as a mesh peer (root/TUN required)
+ssh mesh@tunn.sh join [--daemon] | sudo sh
 
 # invite another machine (M7 invite semantics: code, TTL, TUI approval)
-ssh mesh@tunn.sh invite            # prints the code
-ssh mesh@tunn.sh join --code 7QK2- | sh
+ssh mesh@tunn.sh invite                     # prints the code
+ssh mesh@tunn.sh join --code 7QK2- | sudo sh
 ```
 
-`join` reuses the existing bootstrapper (`internal/server/bootstrap.go`): fetch
-the client, run `connect`, and additionally install the WireGuard peer config
-the server hands back over the control session. No `curl | sh`, no CA, no
-account. `join` refuses a non-root/non-TUN host with a clear message (§3).
+`ssh mesh@tunn.sh` (the TUI) and the non-member session path do **not** need
+root. `join` refuses a non-root / no-TUN host with a clear message (§6c).
 
 ---
 
-## 6. Addressing
+## 6. Usage (worked examples)
+
+Everything that touches the kernel TUN — enroll, inspect, uninstall — is written
+with `sudo`. The owner TUI and the plain session path are not.
+
+### a. Create the room / enable mesh — normal user
+
+```sh
+$ ssh mesh@tunn.sh
+mesh — your machines, one private network. No account.
+
+  this is a new key → created room "acme" (you are admin)
+  [1] nodes   [2] mesh   [3] settings
+```
+
+### b. Join a machine as a mesh peer — root
+
+```sh
+$ ssh mesh@tunn.sh join | sudo sh
+mesh: identity ssh-ed25519 AAAAC3NzaC1lZDI1NTE5… (~/.ssh/id_ed25519)
+mesh: assigned 100.64.0.2
+mesh: writing /etc/wireguard/tunn-mesh.conf, enabling tunn-mesh.service
+mesh: connected (relay)   peers: 1
+```
+
+Autostart across reboots:
+
+```sh
+$ ssh mesh@tunn.sh join --daemon | sudo sh
+```
+
+### c. A non-root machine — refused, stays on the session path
+
+```sh
+$ ssh mesh@tunn.sh join | sh
+mesh: a mesh peer needs root (kernel TUN); not installing.
+mesh: use the session path instead:  ssh -J mesh@tunn.sh node+<name>
+```
+
+(It can still be a plain *session* node without root:
+`ssh tunn.sh connect --daemon | sh`.)
+
+### d. Invite another machine — code from the TUI, approval in the TUI
+
+```sh
+$ ssh mesh@tunn.sh invite
+  code 7QK2-9F3A   (5 min, single-use)
+  on the box:   ssh mesh@tunn.sh join --code 7QK2-9F3A | sudo sh
+  press y in the TUI to approve the pending key
+```
+
+### e. Day to day on a peer
+
+```sh
+$ ip -brief addr show tunn-mesh
+tunn-mesh   UP   100.64.0.2/10
+
+$ ssh gpu-01                 # peer reach over the mesh
+$ ssh gpu-01.mesh
+$ curl -s http://gpu-01:8080/health
+
+$ sudo wg show tunn-mesh
+interface: tunn-mesh
+  peer: <gpu-01 key>
+    endpoint: relay (v1)                    # v2: a direct endpoint when reachable
+    latest handshake: 12 seconds ago
+    transfer: 1.2 MiB received, 640 KiB sent
+```
+
+### f. Day to day from a non-peer (only `ssh`, no install)
+
+```sh
+$ ssh -J mesh@tunn.sh node+gpu-01           # scoped session through the relay
+$ ssh mesh@tunn.sh open gpu-01 8080         # optional local -L forward
+```
+
+### g. Admin / status
+
+```sh
+$ ssh mesh@tunn.sh info
+  NAME     IP           STATUS   NOTE
+  laptop   100.64.0.2   online   dev
+  gpu-01   100.64.0.3   online   gpu: training
+
+$ ssh mesh@tunn.sh mesh list        # peers, IPs, relay/direct
+$ ssh mesh@tunn.sh mesh disable     # room toggle (§10)
+```
+
+### h. Leave / uninstall
+
+```sh
+$ ssh mesh@tunn.sh leave | sudo sh
+# or, locally:
+$ sudo tunn-mesh uninstall
+```
+
+---
+
+## 7. Addressing
 
 The server assigns each peer a **stable mesh IP** from a per-room prefix
 (stored in the member record, next to the pubkey):
@@ -165,7 +262,7 @@ The name is metadata the room already has; the IP is the only new field.
 
 ---
 
-## 7. Data plane
+## 8. Data plane
 
 **WireGuard, coordinated over the existing control channel.** Nodes already
 dial out and hold a session, so the server can push peer configs and learned
@@ -199,7 +296,7 @@ Two costs to own:
   kilobytes; a mesh moves real data. This **breaks the "big data never crosses
   tunn.sh" policy** ([`archive/PLAN-M1.md`](archive/PLAN-M1.md) D11) and changes
   the cost model. Decide explicitly whether to accept it or give the mesh a
-  separate ingress (§12).
+  separate ingress (§13).
 
 ### v2 (deferred): direct paths
 
@@ -210,7 +307,7 @@ LAN-direct `tunn dial` idea in [`BACKLOG.md`](BACKLOG.md).
 
 ---
 
-## 8. Reach
+## 9. Reach
 
 - **Peers** reach each other over the mesh (WireGuard), by IP or name —
   `ssh <name>`, `curl http://<name>:8080` — the "real interface, any port" of §3.
@@ -223,7 +320,7 @@ installed the mesh, zero-install session access for those that did not.
 
 ---
 
-## 9. Policy
+## 10. Policy
 
 **Default intercommunication.** A mesh is full-reach by default (any peer ↔ any
 peer, any port) — the simplest behavior, and what makes the mode feel like "my
@@ -233,11 +330,11 @@ It must be stated plainly: **enabling the mesh widens reach beyond the
 per-target `Allowed`** that governs `ssh -J`. So enabling mesh is a
 **room-level toggle** (or the docs must say it means "this room is full-mesh").
 Any ACL beyond that is v2 — the governance slope we are deliberately not
-climbing yet (§1, §10).
+climbing yet (§1, §11).
 
 ---
 
-## 10. Non-goals
+## 11. Non-goals
 
 Ceded to Tailscale/Nebula: an ACL language, subnet routers, exit nodes,
 MagicDNS, Taildrop, Funnel, anycast/DERP maturity. tunn.sh stays a
@@ -246,7 +343,7 @@ network platform.
 
 ---
 
-## 11. Decision log
+## 12. Decision log
 
 | # | Decision | Rationale |
 | --- | --- | --- |
@@ -259,7 +356,7 @@ network platform.
 
 ---
 
-## 12. Open questions (lock in before starting)
+## 13. Open questions (lock in before starting)
 
 1. **Relay implementation:** reuse `tailscale.com/derp`, or write a minimal
    stream relay? (Derp is battle-tested but carries its own protocol surface.)
@@ -274,7 +371,7 @@ network platform.
 
 ---
 
-## 13. Phased roadmap
+## 14. Phased roadmap
 
 Each phase leaves today's session product working and deployable.
 
