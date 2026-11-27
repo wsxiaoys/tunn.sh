@@ -649,13 +649,13 @@ func (m Model) footer(W int) string {
 	default:
 		hints = []key.Binding{k.Add, k.Edit, k.Revoke, k.Help, k.Quit}
 		if m.tab == tabNodes && m.pairReg != nil {
-			hints = []key.Binding{k.Add, k.Invite, k.Edit, k.Revoke, k.Help, k.Quit}
+			hints = []key.Binding{k.Invite, k.Add, k.Edit, k.Revoke, k.Help, k.Quit}
 		}
 		switch {
 		case len(m.rows()) == 0:
 			hints = []key.Binding{k.Add, k.Tab, k.Help, k.Quit}
 			if m.tab == tabNodes && m.pairReg != nil {
-				hints = []key.Binding{k.Add, k.Invite, k.Tab, k.Help, k.Quit}
+				hints = []key.Binding{k.Invite, k.Add, k.Tab, k.Help, k.Quit}
 			}
 		}
 	}
