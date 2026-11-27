@@ -6,6 +6,7 @@ import (
 	"errors"
 	"fmt"
 	"io"
+	"net"
 	"strings"
 	"syscall"
 	"testing"
@@ -289,4 +290,56 @@ func TestReadWithRetryHonoursCallerContext(t *testing.T) {
 	if took := time.Since(start); !errors.Is(err, context.Canceled) || n != 1 || took > 100*time.Millisecond {
 		t.Fatalf("cancelled read: %d attempts in %v: %v; want 1 attempt, at once", n, took, err)
 	}
+}
+
+// stallFirstConn listens on loopback in front of the Redis at target. The
+// first connection it accepts is held open and never answered — Redis
+// reachable but silent, as in a burst at boot — and every later connection
+// is passed through to target.
+func stallFirstConn(t *testing.T, target string) string {
+	t.Helper()
+	ln, err := net.Listen("tcp", "127.0.0.1:0")
+	if err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(func() { ln.Close() })
+	go func() {
+		for first := true; ; first = false {
+			c, err := ln.Accept()
+			if err != nil {
+				return
+			}
+			t.Cleanup(func() { c.Close() })
+			if first {
+				go io.Copy(io.Discard, c)
+				continue
+			}
+			go func() {
+				up, err := net.Dial("tcp", target)
+				if err != nil {
+					c.Close()
+					return
+				}
+				t.Cleanup(func() { up.Close() })
+				go io.Copy(up, c)
+				io.Copy(c, up)
+			}()
+		}
+	}()
+	return ln.Addr().String()
+}
+
+// ConnectRedis's boot check is retried like a store read: a first
+// connection Redis never answers costs one attempt, not the boot.
+func TestConnectRedisRetriesSilentFirstConn(t *testing.T) {
+	mr := miniredis.RunT(t)
+	addr := stallFirstConn(t, mr.Addr())
+	start := time.Now()
+	c, err := ConnectRedis("redis://" + addr)
+	took := time.Since(start)
+	if err != nil {
+		t.Fatalf("ConnectRedis with a silent first connection failed after %v: %v", took, err)
+	}
+	defer c.Close()
+	t.Logf("connected after %v", took)
 }
