@@ -97,6 +97,11 @@ node+<name>` still works — not advertised on any surface. Anything else — a
 bare name or any other prefix — is refused. A small, closed set, not free-form
 decoration.
 
+**This drops today's bare form.** `ParseTarget` currently does
+`TrimPrefix(host, "node+")`, so a bare `gpu-1` resolves unchanged — and `info`
+and `writeHelp` print it. M8 rejects it: the only way in is a prefix, so those
+surfaces move to `tunn.sh+`, as do the e2e tests that pass a bare target.
+
 ---
 
 ## 3. `connect` — three jobs, one command
