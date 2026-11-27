@@ -212,8 +212,15 @@ All of §4 was settled in review on 2026-11-27:
 | node directory seam + `local` provider | inter-edge stream splicing (`:7443`) |
 | `redis` leases + epoch + kick | cross-edge caller → node data path |
 | pub/sub event bus + revision resync | multi-region rollout |
-| distributed pairing (`local` \| `redis`) | HA / rolling deploys (need splicing) |
+| distributed pairing (on the shared Redis) | HA / rolling deploys (need splicing) |
 | 2-instance integration tests | per-region presence/byte aggregation |
+
+**Follow-up (backlog, not M10).** The lease TTL/refresh pair (`EX 30`, refresh
+~10s) is a constant, not a design decision — tune it once a second edge exists
+and failover latency is actually observable. Because the refresh is batched per
+edge (M10-D9), `EX 20`/10s halves the stale window for essentially no extra
+cost; the tradeoff is more false expiries during a Redis latency blip. File an
+entry in `docs/BACKLOG.md` when M10 lands (user, 2026-11-27).
 
 ---
 
