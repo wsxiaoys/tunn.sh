@@ -10,46 +10,6 @@ scope and phases. Shipped plans are in [`archive/`](archive/); there is no activ
 
 ---
 
-## P2P / NAT traversal — dropped
-
-Considered at length, dropped 2026-11-26. The design (a `tunn dial`
-ProxyCommand racing LAN/host candidates and punched QUIC paths against the
-relay) held together, but nothing justified shipping it:
-
-- The relay is the product: TCP/443, no UDP dependency, blind to content, and
-  already the fallback for every hard NAT. Direct paths only bought
-  latency/bandwidth for pairs that are not on the same LAN.
-- That price was high — STUN + signaling + hole punching + QUIC (a `quic-go`
-  dependency in the deliberately tiny client) — while symmetric NAT / CGNAT
-  stay relayed anyway.
-- The two things that made Tailscale feel better are out of scope by design:
-  connection durability (the muxer — herdr/tmux — owns session state, so a
-  dropped connection just reattaches) and the L3 fabric (tunn.sh carries
-  authed sessions, not a network).
-- Dropped with it: the LAN-direct increment (a node-side `net.Listen` plus a
-  candidate / host-key report). It only helped co-located machines — not the
-  star-mesh target case, where the agent box and the worker are remote and
-  everything crosses the relay regardless. *Partly revived, scoped, for
-  spawned same-LAN groups — see "Spawn a node into a room" below.*
-
-Net: remote pairs stay relay-latency/bandwidth-bound and the relay is a
-single point of failure — acceptable for the targeted workloads (interactive
-shells, agent exec, port forwards).
-
----
-
-## Local apps — dropped
-
-Dropped 2026-11-26. Forwarding is finished at the generic
-`ssh -L <port>:127.0.0.1:<port> -J tunn.sh <node>` — no per-app detection, no
-allow-list; apps stay on `ssh -L`. The ideas that lived here — positioning vs
-the apps' own relays and the browser app options (relay gateway, `tunn open`,
-`tunn://`, `tunn browser`, native `.tunn` + SOCKS) — were explored and
-dropped. The full text is in git history if ever needed. Mobile survived this
-cull; see below.
-
----
-
 ## Node web apps from the browser
 
 The browser relay carries **terminals only** (`StreamWeb` Noise streams to a
@@ -82,11 +42,12 @@ CLI, already present wherever SSH is:
   `<node>.tunn` is its own site (per-node isolation for free); `.tunn` is not
   a real domain and never touches DNS; costs a little browser proxy setup.
 
-Both avoid server-side plaintext and need no new app. The kept mobile shell is
-this same idea on mobile (`-L` + a WebView local listener).
+Both avoid server-side plaintext and need no new app. The mobile shell (below)
+is this same idea on mobile (`-L` + a WebView local listener).
 
-Zero-install **and** arbitrary apps means a domain gateway is unavoidable —
-which is exactly why the dropped option A used per-app subdomains. The only
+Zero-install **and** arbitrary apps means a domain gateway is unavoidable — a
+per-app subdomain on the relay that terminates the app's HTTP — and that is
+rejected: the relay would hold plaintext and stop being blind. The only
 carve-out is a first-party app (Ovis), which the page could render by speaking
 HTTP/WebSocket over the existing Noise stream itself — a mini-proxy, not a
 generic mechanism.
@@ -110,9 +71,9 @@ no catalog, no naming layer.
 
 ## Mobile access
 
-A native app shell that wraps the existing `-L` forward in a WebView — the
-one app-side idea kept after dropping "Local apps". A generic SSH client whose
-home screen is the room's nodes and their loopback ports.
+A native app shell that wraps the existing `-L` forward in a WebView; apps
+themselves stay on a generic `ssh -L`, with no per-app detection. A generic
+SSH client whose home screen is the room's nodes and their loopback ports.
 
 - **Transport:** embedded SSH client (SwiftNIO SSH on iOS, ConnectBot
   `sshlib` on Android). The same two hops every other caller makes: SSH to
@@ -165,14 +126,14 @@ tunn's own reach is a separate path and can also take the direct route — see
 "Direct is caller-agnostic" below. Cross-provider groups can't share a LAN
 without peering/VPN, so the guarantee implies one provider + region per group.
 
-**Skill consistency — LAN-direct returns, bounded.** The agent skill must stay
+**Skill consistency — bounded LAN-direct.** The agent skill must stay
 one interface: `ssh tunn.sh+<name>` for every node, spawned or not. So the
 same-LAN advantage is not exposed by giving the skill a second mechanism (e.g.
 ssh the spawn group's private IP); it goes into the transport, transparently:
 `Host tunn.sh+*` → `ProxyCommand tunn dial`, which races the LAN candidate against
-the warm relay and falls back. That is the dropped LAN-direct increment
-returning — but bounded: **no mDNS, no STUN, no punch, no QUIC**, only the TCP
-listener, the candidate report, and the host-key pin, used where spawn
+the warm relay and falls back. LAN-direct here means exactly three pieces — a
+node-side TCP listener, the candidate report, and the host-key pin — with **no
+mDNS, no STUN, no punch, no QUIC**, used only where spawn
 *guarantees* the same LAN. The agent's artifact/dataset traffic to a spawned
 group then stays on the LAN instead of the relay, with no change to how the
 agent addresses nodes.

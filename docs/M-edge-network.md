@@ -308,12 +308,6 @@ which had nothing.
 - Decide whether `internal/web`'s pairing rate limiter stays per-edge or moves
   to shared KV.
 
-### Phase 5: none — P2P / direct paths were dropped
-
-There is no Phase 5: P2P / NAT traversal was dropped 2026-11-26, so the
-signaling-plane synergy this phase described does not exist — see
-[`BACKLOG.md`](BACKLOG.md#p2p--nat-traversal--dropped).
-
 ---
 
 ## 6. Keeping Single-Host Self-Hosting Intact (Provider Abstraction)
