@@ -120,9 +120,8 @@ func New(cfg Config) (*Server, error) {
 	s.tea = wishtea.Middleware(func(sess ssh.Session) (tea.Model, []tea.ProgramOption) {
 		room, mem, _ := s.Mesh.Store.Lookup(sessionKey(sess))
 		m := tui.New(s.Mesh, room.ID, mem.Name, s.Public.Jump(), s.Public.SSH())
-		if s.Web != nil {
-			m = m.WithPairing(s.Pair, s.PairLink)
-		}
+		m = m.WithPairing(s.Pair, s.PairLink) // invites and pairing share the registry
+		m = m.WithBrowser(s.Web != nil)       // browser pairing needs the relay
 		// Bubble Tea's default SIGINT/SIGTERM handlers would trap the
 		// *server's* signals while anyone is connected.
 		return m, []tea.ProgramOption{tea.WithoutSignalHandler()}
