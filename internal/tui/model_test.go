@@ -401,6 +401,26 @@ func TestCopyCommand(t *testing.T) {
 	}
 }
 
+// An online node's detail shows the edge holding its tunnel — region, then
+// edge id — and leaves the row out when that edge has no region.
+func TestNodeDetailShowsEdge(t *testing.T) {
+	m, ms := newTestModel(t, 100, 30)
+	ms.AddMember(m.roomID, newKey(t, ""), "gpu", nodeOnly)
+	m.refresh()
+	gpu := member(t, ms, m.roomID, "gpu")
+
+	m.online[gpu.Key] = mesh.NodeInfo{Name: "gpu", Key: gpu.Key, Platform: "linux/amd64", EdgeID: "8d96660a327998-1a2b", Region: "sin"}
+	v := plain(m)
+	if !strings.Contains(v, "edge       sin  8d96660a327998-1a2b") {
+		t.Errorf("node detail should show the holding edge's region and id:\n%s", v)
+	}
+
+	m.online[gpu.Key] = mesh.NodeInfo{Name: "gpu", Key: gpu.Key, Platform: "linux/amd64", EdgeID: "localhost-3c4d"}
+	if v := plain(m); strings.Contains(v, "edge ") || strings.Contains(v, "localhost-3c4d") {
+		t.Errorf("node detail without a region should show no edge row:\n%s", v)
+	}
+}
+
 func TestViewFitsTerminal(t *testing.T) {
 	for _, sz := range [][2]int{{40, 30}, {60, 24}, {80, 24}, {120, 40}} {
 		m, ms := newTestModel(t, sz[0], sz[1])

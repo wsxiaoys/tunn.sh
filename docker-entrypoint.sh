@@ -19,6 +19,9 @@
 #                 address (fc00::/7; on Fly, the 6PN address) on :7443, so
 #                 one fleet-wide value serves every machine; never a
 #                 wildcard, needs TUNN_REDIS_URL; unset = no listener
+#   TUNN_EDGE_REGION this machine's region, shown on the nodes whose tunnel it
+#                 holds (default: FLY_REGION, which Fly sets on every
+#                 machine; unset = none shown); used with TUNN_REDIS_URL only
 #
 # relay.tunn.sh (browsers, PLAN-M4):
 #   TUNN_WEB_ADDR       relay HTTP listen address (default :8080; empty = off)
@@ -70,6 +73,8 @@ set -- --web-addr "${TUNN_WEB_ADDR-:8080}" "$@"
 [ -n "${TUNN_WEB_ORIGIN:-}" ] && set -- --web-origin "$TUNN_WEB_ORIGIN" "$@"
 [ -n "${TUNN_WEB_IP_HEADER:-}" ] && set -- --web-ip-header "$TUNN_WEB_IP_HEADER" "$@"
 [ -n "${TUNN_EDGE_ADDR:-}" ] && set -- --edge-addr "$TUNN_EDGE_ADDR" "$@"
+edge_region="${TUNN_EDGE_REGION:-${FLY_REGION:-}}"
+[ -n "$edge_region" ] && set -- --edge-region "$edge_region" "$@"
 
 # An inline host key needs no file: the server reads TUNN_HOST_KEY itself, so
 # --key (which would be a second, conflicting source) must not be passed.

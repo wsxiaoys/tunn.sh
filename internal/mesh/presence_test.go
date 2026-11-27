@@ -3,6 +3,7 @@ package mesh
 import (
 	"errors"
 	"slices"
+	"strings"
 	"testing"
 	"time"
 
@@ -247,4 +248,38 @@ func TestPresenceIgnoresOlderRegistrationThanLocal(t *testing.T) {
 	}
 	n.sess.Close()
 	waitOnlineNames(t, a, f.room)
+}
+
+// The lease carries the holding edge's region: a node held by edge B shows
+// B's id and region on A (from the lease) and on B (its own identity); a
+// node held by an edge without a region shows none, and its lease has no
+// "region" field at all.
+func TestPresenceLeaseCarriesRegion(t *testing.T) {
+	f := newRedisFleet(t)
+	a := f.edgeIn(t, "a", "a.internal:7443", "")
+	b := f.edgeIn(t, "b", "b.internal:7443", "sin")
+	gpu, mac := newKey(t), newKey(t)
+	if _, err := a.AddMember(f.room, gpu, "gpu", store.Access{Node: true}); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := a.AddMember(f.room, mac, "mac", store.Access{Node: true}); err != nil {
+		t.Fatal(err)
+	}
+	connectGPU(t, b, gpu)
+	connectLeased(t, a, mac)
+
+	if l, ok := leaseOf(t, a, gpu); !ok || l.EdgeID != "b" || l.Region != "sin" {
+		t.Fatalf("gpu's lease = %+v, %v; want held by b in sin", l, ok)
+	}
+	if raw, _ := f.mr.Get(redisNodeKey(mac)); strings.Contains(raw, `"region"`) {
+		t.Fatalf("lease of an edge without a region = %s; want no region field", raw)
+	}
+	for name, m := range map[string]*Mesh{"a": a, "b": b} {
+		waitOnlineNames(t, m, f.room, "gpu", "mac")
+		on := m.Online(f.room)
+		if on[0].EdgeID != "b" || on[0].Region != "sin" || on[1].EdgeID != "a" || on[1].Region != "" {
+			t.Errorf("%s's view = gpu %s/%q, mac %s/%q; want gpu b/sin, mac a/none",
+				name, on[0].EdgeID, on[0].Region, on[1].EdgeID, on[1].Region)
+		}
+	}
 }

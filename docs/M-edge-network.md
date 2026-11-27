@@ -305,6 +305,14 @@ which had nothing.
   left (an idle edge in ~55 ms); a node is back through another edge ~1.1 s
   after. See [`BACKLOG.md`](BACKLOG.md#graceful-drain-on-sigterm-phase-4--landed).
 - Surface `region` / `edge_id` in `NodeInfo` (`info` / TUI / `app.tunn.sh`).
+  **Done:** they name the edge **holding the node's tunnel** (where the node is
+  homed, not where the machine is). The region is derived at boot —
+  `TUNN_EDGE_REGION`, else Fly's own `FLY_REGION`, else none (self-hosted:
+  nothing shown) — so prod needs no config; it rides in the node lease
+  (`"region"`), so every edge shows the holder's. `info` ends the node's line
+  with `· <region>`; the TUI detail shows region and edge id; the web node list
+  shows the region with the edge id as a tooltip. Each is omitted when the
+  region is empty.
 - Decide whether `internal/web`'s pairing rate limiter stays per-edge or moves
   to shared KV.
 

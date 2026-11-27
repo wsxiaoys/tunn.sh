@@ -80,7 +80,12 @@ export function Home({ room, live }: { room: Msg; live: boolean }) {
                 >
                   <span class="dot">{n.online ? "●" : "○"}</span>
                   <span class="name">{n.name}</span>
-                  <span class="platform">{n.online ? (n.platform ?? "") : "offline"}</span>
+                  <span class="platform">
+                    {n.online ? (n.platform ?? "") : "offline"}
+                    {n.online && n.region && (
+                      <span title={n.edge_id ? `tunnel held by edge ${n.edge_id}` : undefined}> · {n.region}</span>
+                    )}
+                  </span>
                   <span class={mux ? "shell mux" : "shell"} title={n.shell || "the login shell (default)"}>
                     {n.online ? shellLabel(n) : ""}
                   </span>

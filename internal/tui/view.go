@@ -348,6 +348,15 @@ func (m Model) nodeDetail(mem store.Member, W int) string {
 	if on && n.Shell != "" {
 		lines = append(lines, row("shell", t.Text.Render(truncate(n.Shell, W-10))))
 	}
+	// The edge holding the node's tunnel: its region, then its id, muted.
+	if on && n.Region != "" {
+		region := truncate(n.Region, max(W-detailLabelW, 10))
+		edge := t.Text.Render(region)
+		if rest := W - detailLabelW - lipgloss.Width(region) - 2; n.EdgeID != "" && rest >= 10 {
+			edge += t.Muted.Render("  " + truncate(n.EdgeID, rest))
+		}
+		lines = append(lines, row("edge", edge))
+	}
 	lines = append(lines, m.keyLine("key", mem.Key, W))
 	return strings.Join(lines, "\n")
 }

@@ -59,9 +59,15 @@ func (f *redisFleet) edge(t *testing.T, id string) *Mesh {
 // edgeAt is edge with inter-edge address addr ("" = none).
 func (f *redisFleet) edgeAt(t *testing.T, id, addr string) *Mesh {
 	t.Helper()
+	return f.edgeIn(t, id, addr, "")
+}
+
+// edgeIn is edgeAt in region ("" = none).
+func (f *redisFleet) edgeIn(t *testing.T, id, addr, region string) *Mesh {
+	t.Helper()
 	c := redis.NewClient(&redis.Options{Addr: f.mr.Addr()})
 	t.Cleanup(func() { c.Close() })
-	m := NewRedis(t.Context(), store.NewCache(store.NewRedis(c, id)), c, id, addr)
+	m := NewRedis(t.Context(), store.NewCache(store.NewRedis(c, id)), c, id, addr, region)
 	f.edges++
 	waitFor(t, "subscribed", func() bool {
 		return f.mr.PubSubNumSub(redisEvents)[redisEvents] == f.edges && m.Generation() > 0
@@ -612,7 +618,7 @@ func TestRedisBlockedReadBoundedByContext(t *testing.T) {
 		t.Fatal(err)
 	}
 	t.Cleanup(func() { c.Close() })
-	d := newRedisDirectory(c, "a", "")
+	d := newRedisDirectory(c, "a", "", "")
 
 	key := newKey(t)
 

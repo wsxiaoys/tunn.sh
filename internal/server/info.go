@@ -38,7 +38,8 @@ func (s *Server) cmdInfo(sess ssh.Session) int {
 }
 
 // writeInfo prints what you need to act (PLAN-M3 §6): one line per node
-// you can reach — its name, OS/arch, and the login command.
+// you can reach — its name, OS/arch, and the login command, followed by the
+// region of the edge holding the node's tunnel when it has one.
 func (s *Server) writeInfo(w io.Writer, room store.Room, me store.Member, online []mesh.NodeInfo) {
 	on := map[string]mesh.NodeInfo{}
 	for _, n := range online {
@@ -70,6 +71,9 @@ func (s *Server) writeInfo(w io.Writer, room store.Room, me store.Member, online
 		if node, ok := on[m.Key]; ok {
 			r.status = orDash(node.Platform)
 			r.cmd = mesh.JumpCmd(relay, m.Name)
+			if node.Region != "" {
+				r.cmd += " · " + node.Region // the region of the edge holding its tunnel
+			}
 		} else {
 			r.status = "offline"
 		}

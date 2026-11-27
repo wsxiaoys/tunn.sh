@@ -85,6 +85,7 @@ func newEpoch() epoch {
 type nodeLease struct {
 	EdgeID   string   `json:"edge_id"`
 	EdgeAddr string   `json:"edge_addr,omitempty"` // "" = the holder has no inter-edge listener
+	Region   string   `json:"region,omitempty"`    // the holder's region ("" = none given)
 	Epoch    epoch    `json:"epoch"`
 	Kinds    []string `json:"kinds"`
 
@@ -99,7 +100,7 @@ type nodeLease struct {
 // The byte and stream counters stay at the holding edge (advisory, M10-D8).
 func (l nodeLease) info(key, name string) NodeInfo {
 	return NodeInfo{Name: name, Key: key, HostKey: l.HostKey, Platform: l.Platform, Shell: l.Shell,
-		Kinds: l.Kinds, Since: l.Since}
+		Kinds: l.Kinds, Since: l.Since, EdgeID: l.EdgeID, Region: l.Region}
 }
 
 // Event types on tunn:events.
@@ -175,8 +176,8 @@ type heldNode struct {
 // M11-D27). It is a display view only: Resolve still reads the lease per
 // splice (M11-D6), so a stale entry can mislead a page, never a grant.
 type redisDirectory struct {
-	c                *redis.Client
-	edgeID, edgeAddr string
+	c                        *redis.Client
+	edgeID, edgeAddr, region string
 
 	mu       sync.Mutex
 	local    *localDirectory
@@ -184,13 +185,13 @@ type redisDirectory struct {
 	presence map[string]nodeLease // node key → its lease, held by another edge
 }
 
-func newRedisDirectory(c *redis.Client, edgeID, edgeAddr string) *redisDirectory {
-	return &redisDirectory{c: c, edgeID: edgeID, edgeAddr: edgeAddr,
+func newRedisDirectory(c *redis.Client, edgeID, edgeAddr, region string) *redisDirectory {
+	return &redisDirectory{c: c, edgeID: edgeID, edgeAddr: edgeAddr, region: region,
 		local: newLocalDirectory(), held: map[string]heldNode{}, presence: map[string]nodeLease{}}
 }
 
 func (d *redisDirectory) lease(n *Node, e epoch) nodeLease {
-	return nodeLease{EdgeID: d.edgeID, EdgeAddr: d.edgeAddr, Epoch: e, Kinds: n.Kinds,
+	return nodeLease{EdgeID: d.edgeID, EdgeAddr: d.edgeAddr, Region: d.region, Epoch: e, Kinds: n.Kinds,
 		Room: n.Room, HostKey: n.HostKey, Platform: n.Platform, Shell: n.Shell, Since: n.Since}
 }
 
@@ -642,17 +643,20 @@ func (b *redisBus) run(ctx context.Context) {
 // edgeAddr is its inter-edge dial address ("" = none: no listener, nothing
 // advertised, and a node another edge holds is offline here); with one, the
 // mesh dials the edges holding other nodes through a pool (Peers), and the
-// server serves ServeSplice on its listener. Lease refresh and the event
-// subscription run until ctx is done.
+// server serves ServeSplice on its listener. region is this edge's region
+// ("" = none), carried with edgeID in its leases and on the nodes it holds
+// (NodeInfo). Lease refresh and the event subscription run until ctx is
+// done.
 //
 // The event subscription keeps st's room cache current (PLAN-M11 §5.4):
 // another edge's room.changed is applied to the cache before the live
 // sessions are reconciled, so the reconciliation reads the new room; a
 // failed subscription takes the cache out of service, and every
 // (re)subscribe resyncs it first.
-func NewRedis(ctx context.Context, st *store.Cache, c *redis.Client, edgeID, edgeAddr string) *Mesh {
+func NewRedis(ctx context.Context, st *store.Cache, c *redis.Client, edgeID, edgeAddr, region string) *Mesh {
 	m := New(st)
-	dir := newRedisDirectory(c, edgeID, edgeAddr)
+	m.edgeID, m.region = edgeID, region
+	dir := newRedisDirectory(c, edgeID, edgeAddr, region)
 	bus := newRedisBus(c, edgeID)
 	bus.onRoomChanged = func(roomID string, rev uint64, closed bool) {
 		st.ApplyRoomChanged(roomID, rev, closed)

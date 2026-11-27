@@ -51,6 +51,32 @@ mac   offline
 	}
 }
 
+// An online node's line ends with the region of the edge holding its
+// tunnel; a node held by an edge without a region shows none, and the edge
+// id is never printed.
+func TestWriteInfoRegion(t *testing.T) {
+	s := &Server{Public: ParsePublic("tunn.sh")}
+	admin := store.Member{Name: "admin", Key: "a", Access: store.Access{Admin: true}}
+	tinybox := store.Member{Name: "tinybox", Key: "t", Access: store.Access{Node: true}}
+	mac := store.Member{Name: "mac", Key: "m", Access: store.Access{Node: true}}
+	room := store.Room{ID: "hazy-gecko-59", Members: []store.Member{admin, tinybox, mac}}
+	online := []mesh.NodeInfo{
+		{Name: "tinybox", Key: "t", Platform: "linux/amd64", EdgeID: "8d96660a327998-1a2b", Region: "sin"},
+		{Name: "mac", Key: "m", Platform: "darwin/arm64", EdgeID: "localhost-3c4d"},
+	}
+
+	var b bytes.Buffer
+	s.writeInfo(&b, room, admin, online)
+	want := `room hazy-gecko-59 · you are admin
+
+mac       darwin/arm64      ssh tunn.sh+mac
+tinybox   linux/amd64       ssh tunn.sh+tinybox · sin
+`
+	if b.String() != want {
+		t.Errorf("region info:\n%s\nwant:\n%s", b.String(), want)
+	}
+}
+
 // The node note (M5-D7) is an extra column: online rows show platform + note
 // + command, offline rows show offline + note.
 func TestWriteInfoNotes(t *testing.T) {
