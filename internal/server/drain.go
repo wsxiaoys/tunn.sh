@@ -8,11 +8,10 @@ import (
 
 const (
 	// drainTimeout bounds how long a draining edge waits for its live
-	// streams to end. It must stay under the platform's kill_timeout
-	// (Fly's default kill_timeout = 10s; operator config in .prod/fly.toml),
-	// which is when SIGKILL follows SIGTERM: drainTimeout plus
-	// leaseReleaseTimeout (9 s vs 10 s) leaves a second for the process to
-	// exit on its own.
+	// streams to end. It must stay comfortably under the platform's
+	// kill_timeout (operator config — .prod/fly.toml), the grace period
+	// between SIGTERM and SIGKILL: drainTimeout plus leaseReleaseTimeout
+	// must leave room for the process to exit on its own.
 	drainTimeout = 8 * time.Second
 	// leaseReleaseTimeout bounds the wait, once the node tunnels are
 	// closed, for their leases to be removed; past it they expire by TTL.
