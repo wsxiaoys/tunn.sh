@@ -114,6 +114,11 @@ func TestSpliceCallerRevocation(t *testing.T) {
 		}
 		t.Logf("%s: session ended %v after the key press; the caller saw %q", what,
 			time.Since(at).Round(time.Millisecond), lastLine(strings.TrimSpace(peer.out.String()), ""))
+		// The edge logs before it closes the session, but the harness copies the
+		// process's output into the buffer from another goroutine, so the line can
+		// land a moment after the caller sees the close: wait for it before
+		// counting, and a missing line still fails.
+		waitLog(t, granting, "ssh -J: revoked caller "+fp, 5*time.Second)
 		if n := strings.Count(granting.String(), "ssh -J: revoked caller "+fp); n != logged+1 {
 			t.Errorf("%s: the granting edge logged the close %d times; want 1", what, n-logged)
 		}
