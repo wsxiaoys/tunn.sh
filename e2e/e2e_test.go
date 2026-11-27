@@ -137,8 +137,19 @@ func newMesh(t *testing.T) *mesh {
 	return newMeshWith(t, func(ms []member) []member { return ms })
 }
 
+// newMeshNoWeb is newMesh with the browser relay off (no --web-addr), so
+// a test can prove node invites work without it.
+func newMeshNoWeb(t *testing.T) *mesh {
+	return newMeshOpts(t, func(ms []member) []member { return ms }, false)
+}
+
 // newMeshWith is newMesh with the room's members adjusted by edit.
 func newMeshWith(t *testing.T, edit func([]member) []member) *mesh {
+	return newMeshOpts(t, edit, true)
+}
+
+// newMeshOpts builds the harness; web controls whether the relay is served.
+func newMeshOpts(t *testing.T, edit func([]member) []member, web bool) *mesh {
 	t.Helper()
 	m := &mesh{t: t, dir: t.TempDir(), port: freePort(t), web: freePort(t),
 		cfg: map[string]string{}, pub: map[string]string{}, logs: map[string]*syncBuf{}}
@@ -228,14 +239,17 @@ Host *
 
 	srvLog := &syncBuf{}
 	m.logs["server"] = srvLog
-	srv := exec.Command(serverBin,
+	args := []string{
 		"--addr", fmt.Sprintf("127.0.0.1:%d", m.port),
 		"--rooms", data,
 		"--key", filepath.Join(m.dir, "host_ed25519"),
 		"--clients", clients,
 		"--public", host,
-		"--web-addr", fmt.Sprintf("127.0.0.1:%d", m.web),
-		"--web-origin", webOrigin)
+	}
+	if web {
+		args = append(args, "--web-addr", fmt.Sprintf("127.0.0.1:%d", m.web), "--web-origin", webOrigin)
+	}
+	srv := exec.Command(serverBin, args...)
 	srv.Stdout, srv.Stderr = srvLog, srvLog
 	if err := srv.Start(); err != nil {
 		t.Fatal(err)
