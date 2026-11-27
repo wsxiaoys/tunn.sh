@@ -19,6 +19,7 @@ import (
 	"io"
 	"net"
 	"strconv"
+	"strings"
 	"time"
 
 	"github.com/hashicorp/yamux"
@@ -119,4 +120,56 @@ func CheckAddr(addr string) error {
 		return fmt.Errorf("inter-edge address %q needs an explicit port", addr)
 	}
 	return nil
+}
+
+// Auto is the inter-edge address setting that means "this machine's own
+// address" (M11-D26): one fleet-wide value, resolved at boot by ResolveAddr.
+const Auto = "auto"
+
+// AutoPort is the port an Auto address binds and advertises.
+const AutoPort = 7443
+
+// ResolveAddr returns the inter-edge address to bind and advertise for the
+// setting addr: addr itself, unless it is Auto (M11-D26). Auto resolves to
+// the host's single unique-local IPv6 address (fc00::/7, an IANA range; on
+// Fly it is the 6PN address) on AutoPort, taken from interfaceAddrs
+// (net.InterfaceAddrs outside tests). Loopback, link-local and IPv4
+// addresses are never candidates. Zero or several candidates is an error
+// naming the explicit form: Auto refuses rather than guesses.
+func ResolveAddr(addr string, interfaceAddrs func() ([]net.Addr, error)) (string, error) {
+	if addr != Auto {
+		return addr, nil
+	}
+	addrs, err := interfaceAddrs()
+	if err != nil {
+		return "", fmt.Errorf("inter-edge address auto: listing interface addresses: %w", err)
+	}
+	var ula []string
+	seen := map[string]bool{}
+	for _, a := range addrs {
+		var ip net.IP
+		switch a := a.(type) {
+		case *net.IPNet:
+			ip = a.IP
+		case *net.IPAddr:
+			ip = a.IP
+		}
+		if ip == nil || ip.To4() != nil || ip.IsLoopback() || ip.IsLinkLocalUnicast() || !ip.IsPrivate() {
+			continue
+		}
+		// For IPv6, IsPrivate is exactly fc00::/7.
+		if s := ip.String(); !seen[s] {
+			seen[s] = true
+			ula = append(ula, s)
+		}
+	}
+	switch len(ula) {
+	case 1:
+		return net.JoinHostPort(ula[0], strconv.Itoa(AutoPort)), nil
+	case 0:
+		return "", errors.New("inter-edge address auto: this host has no unique-local IPv6 address (fc00::/7); give the explicit form, --edge-addr HOST:PORT")
+	default:
+		return "", fmt.Errorf("inter-edge address auto: this host has %d unique-local IPv6 addresses (fc00::/7: %s), so the choice is ambiguous; give the explicit form, --edge-addr HOST:PORT",
+			len(ula), strings.Join(ula, ", "))
+	}
 }

@@ -14,8 +14,10 @@
 #   TUNN_HOST_KEY SSH host private key as inline OpenSSH/PEM text; when set,
 #                 no key file and no volume is needed (TUNN_KEY is ignored)
 #   TUNN_CLIENTS  directory of tunn-<os>-<arch> clients (default: image path)
-#   TUNN_EDGE_ADDR this machine's private inter-edge HOST:PORT (e.g. its 6PN
-#                 address and :7443), bound and advertised verbatim; never a
+#   TUNN_EDGE_ADDR this machine's private inter-edge HOST:PORT, bound and
+#                 advertised verbatim, or "auto": the host's single ULA IPv6
+#                 address (fc00::/7; on Fly, the 6PN address) on :7443, so
+#                 one fleet-wide value serves every machine; never a
 #                 wildcard, needs TUNN_REDIS_URL; unset = no listener
 #
 # relay.tunn.sh (browsers, PLAN-M4):

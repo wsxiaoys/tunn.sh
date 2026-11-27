@@ -193,3 +193,12 @@ func TestEdgeAddrNeedsRedis(t *testing.T) {
 		t.Fatalf("EdgeAddr with the local store: err = %v; want refused", err)
 	}
 }
+
+// auto with the local store stops startup too (M11-D24, M11-D26), before
+// any interface is read.
+func TestEdgeAddrAutoNeedsRedis(t *testing.T) {
+	_, err := New(Config{RoomsDir: t.TempDir(), EdgeAddr: "auto", Public: "tunn.sh"})
+	if err == nil || !strings.Contains(err.Error(), "TUNN_REDIS_URL") {
+		t.Fatalf("EdgeAddr auto with the local store: err = %v; want refused", err)
+	}
+}

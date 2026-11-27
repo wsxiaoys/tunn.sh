@@ -62,6 +62,66 @@ func TestCheckAddr(t *testing.T) {
 	}
 }
 
+// interfaceAddrs fakes net.InterfaceAddrs with the given CIDRs, so the
+// auto rule is tested without the test host's own interfaces.
+func interfaceAddrs(t *testing.T, cidrs ...string) func() ([]net.Addr, error) {
+	t.Helper()
+	var addrs []net.Addr
+	for _, c := range cidrs {
+		ip, n, err := net.ParseCIDR(c)
+		if err != nil {
+			t.Fatal(err)
+		}
+		n.IP = ip
+		addrs = append(addrs, n)
+	}
+	return func() ([]net.Addr, error) { return addrs, nil }
+}
+
+// An explicit address is returned unchanged; auto never enumerates.
+func TestResolveAddrExplicitVerbatim(t *testing.T) {
+	unused := func() ([]net.Addr, error) { t.Fatal("enumerated interfaces"); return nil, nil }
+	for _, addr := range []string{"", "127.0.0.1:7443", "edge.internal:7443", "0.0.0.0:7443"} {
+		if got, err := ResolveAddr(addr, unused); err != nil || got != addr {
+			t.Errorf("ResolveAddr(%q) = %q, %v; want it verbatim", addr, got, err)
+		}
+	}
+}
+
+// auto on the measured prod interface set: two container-local IPv4s, one
+// ULA (the 6PN address), a link-local and loopback. The ULA is used.
+func TestResolveAddrAutoSingleULA(t *testing.T) {
+	got, err := ResolveAddr(Auto, interfaceAddrs(t,
+		"127.0.0.1/8", "::1/128",
+		"172.19.5.178/29", "172.19.5.179/29",
+		"fdaa:1f:24f3:a7b:543:14f3:5d2e:2/112",
+		"fe80::1:2ff:fe03:405/64"))
+	if want := "[fdaa:1f:24f3:a7b:543:14f3:5d2e:2]:7443"; err != nil || got != want {
+		t.Fatalf("ResolveAddr(auto) = %q, %v; want %q", got, err, want)
+	}
+	if err := CheckAddr(got); err != nil {
+		t.Fatalf("CheckAddr(%q) = %v", got, err)
+	}
+}
+
+// auto refuses rather than guesses: no ULA, two ULAs, or an IPv4-only host
+// stop it, and the message names the explicit form.
+func TestResolveAddrAutoRefused(t *testing.T) {
+	for name, cidrs := range map[string][]string{
+		"zero ULA":  {"::1/128", "fe80::1/64", "2001:db8::1/64"},
+		"two ULAs":  {"fdaa:0:1::2/112", "fd00:abcd::5/64"},
+		"IPv4 only": {"127.0.0.1/8", "10.0.0.5/24", "172.19.5.178/29"},
+	} {
+		got, err := ResolveAddr(Auto, interfaceAddrs(t, cidrs...))
+		if err == nil || !strings.Contains(err.Error(), "--edge-addr HOST:PORT") {
+			t.Errorf("%s: ResolveAddr(auto) = %q, %v; want refused naming the explicit form", name, got, err)
+		}
+	}
+	if _, err := ResolveAddr(Auto, func() ([]net.Addr, error) { return nil, errors.New("boom") }); err == nil {
+		t.Error("ResolveAddr(auto) with a failing enumeration: want an error")
+	}
+}
+
 func TestListenBindsGivenAddress(t *testing.T) {
 	addr := freeAddr(t)
 	l, err := Listen(addr, "a", nil)

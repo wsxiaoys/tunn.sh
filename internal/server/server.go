@@ -48,7 +48,7 @@ type Config struct {
 	ClientPath  string // single `tunn` client binary (server OS/arch)
 	ClientsDir  string // directory of tunn-<os>-<arch> binaries (overrides ClientPath)
 	Public      string // how clients reach us: "tunn.sh" or "host:port"
-	EdgeAddr    string // inter-edge HOST:PORT, bound and advertised verbatim ("" = none); needs RedisURL
+	EdgeAddr    string // inter-edge HOST:PORT, bound and advertised verbatim, or "auto" ("" = none); needs RedisURL
 
 	WebAddr     string   // relay.tunn.sh HTTP listen address ("" = off)
 	WebOrigins  []string // allowed page origins (default: AppURL's origin)
@@ -75,6 +75,7 @@ type Server struct {
 	// (PLAN-M11 §2.2). Both nil without an inter-edge address.
 	InterEdge *interedge.Listener
 	Peers     *interedge.Pool
+	EdgeAddr  string // the inter-edge address peers see: Config.EdgeAddr, or what "auto" resolved to ("" = none)
 	Live      string // where the store, mesh and pairing live: "local" or "redis (edge <id>)"
 	Public    Public
 	AppURL    string
@@ -93,6 +94,7 @@ type live struct {
 	pair      *pair.Registry
 	interEdge *interedge.Listener // nil without Config.EdgeAddr
 	peers     *interedge.Pool     // nil without Config.EdgeAddr
+	edgeAddr  string              // Config.EdgeAddr, resolved (M11-D26)
 	desc      string              // the choice, for the startup log
 }
 
@@ -102,9 +104,10 @@ type live struct {
 // unreachable Redis fails here.
 //
 // With RedisURL, EdgeAddr also starts the inter-edge listener and the peer
-// pool (PLAN-M11 M11-D5). EdgeAddr without RedisURL is refused: with no
-// shared directory there is no peer, so the address could only fail
-// silently.
+// pool (PLAN-M11 M11-D5); "auto" resolves to this host's own address
+// first (M11-D26). EdgeAddr without RedisURL is refused, "auto" included:
+// with no shared directory there is no peer, so the address could only
+// fail silently.
 func openLive(cfg Config) (live, error) {
 	switch {
 	case cfg.RedisURL != "" && cfg.RoomsDir != "":
@@ -112,8 +115,12 @@ func openLive(cfg Config) (live, error) {
 	case cfg.RedisURL == "" && cfg.EdgeAddr != "":
 		return live{}, errors.New("config: --edge-addr is set but the store is local (no TUNN_REDIS_URL): with no shared directory there is no peer edge; unset it or set TUNN_REDIS_URL")
 	case cfg.RedisURL != "":
-		if cfg.EdgeAddr != "" {
-			if err := interedge.CheckAddr(cfg.EdgeAddr); err != nil {
+		edgeAddr, err := interedge.ResolveAddr(cfg.EdgeAddr, net.InterfaceAddrs)
+		if err != nil {
+			return live{}, fmt.Errorf("config: --edge-addr: %w", err)
+		}
+		if edgeAddr != "" {
+			if err := interedge.CheckAddr(edgeAddr); err != nil {
 				return live{}, fmt.Errorf("config: --edge-addr: %w", err)
 			}
 		}
@@ -125,16 +132,16 @@ func openLive(cfg Config) (live, error) {
 		// inter-edge hello, so the mesh ignores exactly its own edge's
 		// messages.
 		edgeID := edgeIdentity()
-		var lv live
+		lv := live{edgeAddr: edgeAddr}
 		st := store.NewCache(store.NewRedis(c, edgeID))
 		// The mesh's lease refresh, event subscription and peer pool live as
-		// long as the process. The lease advertises EdgeAddr verbatim.
+		// long as the process. The lease advertises edgeAddr verbatim.
 		ctx, stop := context.WithCancel(context.Background())
-		lv.mesh = mesh.NewRedis(ctx, st, c, edgeID, cfg.EdgeAddr)
-		if cfg.EdgeAddr != "" {
+		lv.mesh = mesh.NewRedis(ctx, st, c, edgeID, edgeAddr)
+		if edgeAddr != "" {
 			// Every stream another edge opens here is a splice to a node
 			// this edge holds (PLAN-M11 §2.2).
-			lv.interEdge, err = interedge.Listen(cfg.EdgeAddr, edgeID, lv.mesh.ServeSplice)
+			lv.interEdge, err = interedge.Listen(edgeAddr, edgeID, lv.mesh.ServeSplice)
 			lv.peers = lv.mesh.Peers()
 		}
 		if err != nil {
@@ -160,8 +167,8 @@ func openLive(cfg Config) (live, error) {
 // edgeIdentity names this edge in tunn:edge:<id>. The id is the hostname
 // plus a random suffix: unique per process even when two edges share a
 // host, and it need not survive a restart, as an edge's leases are
-// ephemeral. Its inter-edge address is not derived from the host; it is
-// Config.EdgeAddr (PLAN-M11 M11-D5).
+// ephemeral. Its inter-edge address is not derived from the hostname; it is
+// Config.EdgeAddr (PLAN-M11 M11-D5, M11-D26).
 func edgeIdentity() string {
 	host, err := os.Hostname()
 	if err != nil || host == "" {
@@ -193,6 +200,7 @@ func New(cfg Config) (*Server, error) {
 		Pair:      lv.pair,
 		InterEdge: lv.interEdge,
 		Peers:     lv.peers,
+		EdgeAddr:  lv.edgeAddr,
 		Live:      lv.desc,
 		Public:    ParsePublic(cfg.Public),
 		AppURL:    cfg.AppURL,
