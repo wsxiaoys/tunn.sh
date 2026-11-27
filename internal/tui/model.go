@@ -487,7 +487,7 @@ func (m Model) fields() []int {
 
 func (m Model) openAdd() (tea.Model, tea.Cmd) {
 	m.mode, m.formTab, m.editing, m.formErr = modeForm, m.tab, "", ""
-	m.reach, m.suggested = false, ""
+	m.reach, m.suggested = true, ""
 	for i := range m.inputs {
 		m.inputs[i].Reset()
 	}

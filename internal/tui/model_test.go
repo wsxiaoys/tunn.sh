@@ -143,8 +143,8 @@ func TestAuthorizeNodeKey(t *testing.T) {
 	if m.mode != modeForm || m.formTab != tabNodes {
 		t.Fatal("a should open the node form")
 	}
-	// Paste the key: the name is pre-filled from the comment; keep the
-	// default (not reachable).
+	// Paste the key: the name is pre-filled from the comment; a new node
+	// is shared with peer nodes by default.
 	m = send(m, tea.PasteMsg{Content: newKey(t, "meng@GPU-1.local")})
 	if got := m.inputs[fieldName].Value(); got != "gpu-1" {
 		t.Fatalf("pre-filled name = %q", got)
@@ -154,14 +154,14 @@ func TestAuthorizeNodeKey(t *testing.T) {
 		t.Fatalf("form still open: %q", m.formErr)
 	}
 	mem := member(t, ms, m.roomID, "gpu-1")
-	if !mem.Node || mem.Reachable || mem.Admin || !mem.NameAuto {
+	if !mem.Node || !mem.Reachable || mem.Admin || !mem.NameAuto {
 		t.Fatalf("gpu-1 = %+v", mem)
 	}
-	if v := plain(m); !strings.Contains(v, "authorized gpu-1 (node)") {
+	if v := plain(m); !strings.Contains(v, "authorized gpu-1 (node, reachable)") {
 		t.Errorf("view:\n%s", v)
 	}
 
-	// Typed name, reachable checkbox on; a conflicting comment gets a suffix.
+	// Typed name; a new node is shared by default; a conflicting comment gets a suffix.
 	m = send(m, keyPress("a"), tea.PasteMsg{Content: newKey(t, "x@gpu-1")})
 	if got := m.inputs[fieldName].Value(); got != "gpu-1-1" {
 		t.Fatalf("conflict suggestion = %q", got)
@@ -169,7 +169,7 @@ func TestAuthorizeNodeKey(t *testing.T) {
 	m = send(m, keyPress("tab"))
 	m.inputs[fieldName].SetValue("")
 	m = typeText(m, "mac")
-	m = send(m, keyPress("tab"), keyPress("tab"), keyPress(" "), keyPress("enter"))
+	m = send(m, keyPress("tab"), keyPress("tab"), keyPress("enter"))
 	if mem := member(t, ms, m.roomID, "mac"); !mem.Reachable || mem.NameAuto {
 		t.Fatalf("mac = %+v", mem)
 	}
@@ -625,7 +625,7 @@ func TestInviteNode(t *testing.T) {
 	if name == "" || strings.HasPrefix(name, "this ") {
 		t.Fatalf("machine got %q", name)
 	}
-	if mem := member(t, ms, m.roomID, name); !mem.Node || mem.Admin || mem.Device {
+	if mem := member(t, ms, m.roomID, name); !mem.Node || !mem.Reachable || mem.Admin || mem.Device {
 		t.Fatalf("enrolled = %+v", mem)
 	}
 	if m.tab != tabNodes || m.mode != modeNormal {
