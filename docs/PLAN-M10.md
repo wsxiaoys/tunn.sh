@@ -54,7 +54,7 @@ Two new provider seams, mirroring `internal/store`:
 | Seam | Package | `local` (default) | `redis` (cluster) |
 | --- | --- | --- | --- |
 | **Node directory** | `internal/mesh` | nodes are all local; a miss is `ErrOffline` | `node:<key>` → `{edge_id, edge_addr, epoch}` lease |
-| **Event bus** | `internal/mesh` | in-process `bump()` / `Watch()` | `PUB/SUB` (`room.<id>.changed`, `node.<key>.kick`, `device.<key>.kick`) |
+| **Event bus** | `internal/mesh` | in-process `bump()` / `Watch()` | `PUB/SUB`: `room.<id>.changed` (membership) + presence; kicks/pairing are local reactions |
 | **Pairing** | `internal/pair` | in-process map | KV + native TTL + atomic CAS + `PUB/SUB` |
 
 **What is shared vs. per-edge.** Only *routing metadata* and *events* cross
@@ -147,10 +147,10 @@ All of §4 was settled in review on 2026-11-27:
   one command, no `SCAN`. Events are best-effort and only *trigger*
   reconciliation; on (re)connect an edge `HGETALL`s the hash, compares to its
   local revs, and refetches only what changed. (→ M10-D11)
-- **Pairing wakeup.** No separate channel — an approval **rides the room-change
-  event**. The claiming edge, on a room change, re-checks its pending pairings
-  and reads the revisioned store, so it never serves a stale rejection.
-  (→ M10-D12)
+- **Pairing wakeup is an ordinary room change.** An approval adds a device
+  member — the *same* `room.<id>.changed` event as a node add/remove. The
+  claiming edge re-checks its pending pairings; there is no pairing-specific
+  event. (→ M10-D12)
 - **`local` is the named default provider**, selected when `TUNN_REDIS_URL` is
   unset. (→ M10-D13)
 
@@ -183,5 +183,5 @@ All of §4 was settled in review on 2026-11-27:
 | M10-D9 | `node:<key>` lease keys **+** an `edge:<id>:nodes` set for batch refresh/cleanup. | O(1) lookup on the hot path; bounded heartbeat commands per edge. |
 | M10-D10 | Epoch = registration `UnixNano` + random tiebreak; kick removes only a strictly-older lease. | A reconnect is strictly later in wall-clock; ties are broken without a global counter. |
 | M10-D11 | One event channel; a `tunn:rooms` (`room → rev`) hash is the snapshot, read with `HGETALL`; `PUB/SUB` is best-effort and reconnect reconciles against the hash. | Gives resync a cheap O(rooms) full-snapshot query without `SCAN`; the hash is the revision source. |
-| M10-D12 | Pairing wakeups **ride the room-change event**; the claiming edge re-checks its pending pairings and reads the revisioned store. | No separate channel; reuses the bus, and the revision prevents a stale rejection. |
+| M10-D12 | A pairing approval is an **ordinary room change** (member added); there is no pairing-specific event. Kicks and wakeups are reactions to `room.<id>.changed`, computed locally. | One membership event covers node add/remove and device pairing; nothing pairing-specific, matching how `bump()` already works. |
 | M10-D13 | `local` is an **explicit default provider** (in-memory), selected when `TUNN_REDIS_URL` is unset. | Mirrors M9's `disk` default; "no Redis" is a provider, not a special case. |
