@@ -16,8 +16,8 @@ type eventBus interface {
 	// publish records a change and wakes watchers.
 	publish()
 	// roomChanged records a change to roomID's membership, access or
-	// metadata and wakes watchers; the redis bus also announces it to the
-	// other edges.
+	// metadata and wakes watchers. The other edges hear of it from the
+	// store: the redis store publishes room.changed in the change's commit.
 	roomChanged(roomID string)
 }
 

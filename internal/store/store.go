@@ -121,6 +121,9 @@ type Room struct {
 	ID      string    `json:"id"`
 	Created time.Time `json:"created"`
 	Members []Member  `json:"members"`
+	// Rev is the room's revision: every committed change advances it by one,
+	// so a new room is at 1. A room stored without one reads as 0.
+	Rev uint64 `json:"rev"`
 }
 
 // Member returns the member called name.
@@ -571,7 +574,8 @@ func (s *Local) RemoveMember(roomID, name string) (Member, error) {
 	return m, nil
 }
 
-// CloseRoom deletes a room and frees all of its keys.
+// CloseRoom deletes a room and frees all of its keys; the closed room is
+// returned at the revision of its close.
 func (s *Local) CloseRoom(roomID string) (Room, error) {
 	s.mu.Lock()
 	defer s.mu.Unlock()
@@ -590,11 +594,24 @@ func (s *Local) CloseRoom(roomID string) (Room, error) {
 		}
 		return Room{}, err
 	}
-	return r.clone(), nil
+	closed := r.clone()
+	closed.Rev++
+	return closed, nil
 }
 
-// saveLocked atomically writes one room's file. Caller holds s.mu.
+// saveLocked commits a change to r: it advances r.Rev and atomically writes
+// the room's file, restoring r.Rev if the write fails. Caller holds s.mu.
 func (s *Local) saveLocked(r *Room) error {
+	r.Rev++
+	if err := s.writeLocked(r); err != nil {
+		r.Rev--
+		return err
+	}
+	return nil
+}
+
+// writeLocked atomically writes one room's file. Caller holds s.mu.
+func (s *Local) writeLocked(r *Room) error {
 	if s.dir == "" {
 		return nil
 	}

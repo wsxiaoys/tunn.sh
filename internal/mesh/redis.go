@@ -21,7 +21,9 @@ import (
 //	tunn:node:<key>       lease JSON {edge_id, edge_addr, epoch, kinds}, EX 30
 //	tunn:edge:<id>:nodes  set of the node keys edge <id> holds, EX 30
 //	tunn:edge:<id>        edge <id>'s inter-edge dial address, EX 30
-//	tunn:events           the one pub/sub channel, JSON {type, ...}
+//	tunn:events           the one pub/sub channel, JSON {type, ...}; the
+//	                      redis store publishes room.changed on it, in the
+//	                      commit of the change (PLAN-M11 M11-D11)
 //
 // Only routing metadata and events are shared: a node's tunnel stays on the
 // edge that holds it, so a node held by another edge is still offline here
@@ -29,7 +31,7 @@ import (
 const (
 	redisNodePrefix = "tunn:node:"
 	redisEdgePrefix = "tunn:edge:"
-	redisEvents     = "tunn:events"
+	redisEvents     = store.RedisEvents
 
 	// leaseTTL is how long a lease outlives its edge's last refresh;
 	// leaseRefresh is how often an edge refreshes all of its leases.
@@ -69,19 +71,21 @@ type nodeLease struct {
 
 // Event types on tunn:events.
 const (
-	eventRoomChanged = "room.changed" // a room's membership, access or metadata changed
-	eventNodeOnline  = "node.online"  // a node registered on an edge
-	eventNodeOffline = "node.offline" // a node disconnected from an edge
-	eventNodeKick    = "node.kick"    // a node reconnected: drop its tunnels older than OlderThan
+	eventRoomChanged = store.EventRoomChanged // a room's membership, access or metadata changed
+	eventNodeOnline  = "node.online"          // a node registered on an edge
+	eventNodeOffline = "node.offline"         // a node disconnected from an edge
+	eventNodeKick    = "node.kick"            // a node reconnected: drop its tunnels older than OlderThan
 )
 
 // meshEvent is one message on tunn:events. Edge is the sending edge, so an
-// edge ignores its own messages. room.changed carries no revision yet: the
-// store has none until M9.2b adds the tunn:rooms revision index.
+// edge ignores its own messages. room.changed, published by the redis store,
+// carries the room's revision and whether the change closed it.
 type meshEvent struct {
 	Type      string `json:"type"`
 	Edge      string `json:"edge"`
 	Room      string `json:"room,omitempty"`
+	Rev       uint64 `json:"rev,omitempty"`
+	Closed    bool   `json:"closed,omitempty"`
 	Key       string `json:"key,omitempty"`
 	Epoch     epoch  `json:"epoch,omitempty"`
 	OlderThan epoch  `json:"older_than,omitempty"`
@@ -318,8 +322,10 @@ func (d *redisDirectory) run(ctx context.Context) {
 // ── event bus ──────────────────────────────────────────────────────────────
 
 // redisBus is the event bus shared through Redis: local watchers are woken
-// as by the in-process bus, room changes are published on tunn:events, and
-// the other edges' messages on tunn:events wake local watchers too.
+// as by the in-process bus, and the other edges' messages on tunn:events
+// wake local watchers too. Room changes are not published here: the redis
+// store publishes room.changed in the commit of the change, so roomChanged
+// (localBus's) only wakes local watchers.
 type redisBus struct {
 	localBus
 	c      *redis.Client
@@ -335,19 +341,6 @@ type redisBus struct {
 
 func newRedisBus(c *redis.Client, edgeID string) *redisBus {
 	return &redisBus{c: c, edgeID: edgeID}
-}
-
-func (b *redisBus) roomChanged(roomID string) {
-	b.publish()
-	ctx, cancel := redisCtx()
-	defer cancel()
-	_, err := b.c.Pipelined(ctx, func(p redis.Pipeliner) error {
-		publishEvents(ctx, p, meshEvent{Type: eventRoomChanged, Edge: b.edgeID, Room: roomID})
-		return nil
-	})
-	if err != nil {
-		log.Printf("mesh: redis: publish room change: %v", err)
-	}
 }
 
 // handle reacts to one message from tunn:events.
@@ -412,7 +405,8 @@ func (b *redisBus) run(ctx context.Context) {
 
 // NewRedis returns a Mesh on st whose node directory and event bus are
 // shared through c with the other edges on the same Redis. edgeID names this
-// edge; edgeAddr is its inter-edge dial address. Lease refresh and the event
+// edge and must be the id st publishes room.changed with (store.NewRedis);
+// edgeAddr is its inter-edge dial address. Lease refresh and the event
 // subscription run until ctx is done.
 func NewRedis(ctx context.Context, st store.Store, c *redis.Client, edgeID, edgeAddr string) *Mesh {
 	m := New(st)

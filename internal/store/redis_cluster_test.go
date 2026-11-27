@@ -79,7 +79,7 @@ func TestRedisConcurrentCreateSameKey(t *testing.T) {
 	if len(won) != 1 {
 		t.Fatalf("%d rooms created for one key", len(won))
 	}
-	if got := len(mr.Keys()); got != 2 { // one room + one key index
+	if got := len(mr.Keys()); got != 3 { // one room + one key index + tunn:rooms
 		t.Fatalf("redis holds %d keys: %v", got, mr.Keys())
 	}
 	if r, _, ok := b.Lookup(key); !ok || r.ID != won[0].ID {
@@ -146,6 +146,10 @@ func TestRedisConcurrentAddNoLostUpdate(t *testing.T) {
 	r, _ := b.Room(room.ID)
 	if got := len(r.Nodes()); got != n {
 		t.Fatalf("room has %d nodes, want %d", got, n)
+	}
+	// One revision per change, however many retries the races cost.
+	if r.Rev != room.Rev+n {
+		t.Fatalf("rev = %d, want %d", r.Rev, room.Rev+n)
 	}
 	for _, m := range r.Nodes() {
 		if id, _ := mr.Get("tunn:key:" + m.Key); id != room.ID {

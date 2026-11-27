@@ -18,18 +18,35 @@ import (
 //
 //	tunn:room:<id>            the room, the same JSON as a room-<id>.json file
 //	tunn:key:<normalized key> the id of the room the key belongs to
+//	tunn:rooms                hash: room id → the room's revision
+//	tunn:events               the pub/sub channel room.changed is published on
 //
 // Every mutation runs under WATCH on the room and key-index keys it reads and
 // commits the room and the index together in MULTI/EXEC, retrying when
 // another instance got there first. So a key belongs to at most one room and
-// no room update is lost.
+// no room update is lost. The same MULTI/EXEC sets the room's revision to
+// the revision it read plus one, mirrors it in tunn:rooms and publishes
+// room.changed with it (PLAN-M11 M11-D10/D11): a change is never committed
+// without its event, and a retry after a lost race re-reads the room, so one
+// change advances the revision once.
 type Redis struct {
 	c *redis.Client
+	// edgeID names the edge in the room.changed events it publishes, so the
+	// edge's mesh can ignore its own.
+	edgeID string
 }
 
 const (
 	redisRoomPrefix = "tunn:room:"
 	redisKeyPrefix  = "tunn:key:"
+	redisRoomsKey   = "tunn:rooms"
+
+	// RedisEvents is the pub/sub channel the edges share; the store publishes
+	// EventRoomChanged on it, the mesh the node events.
+	RedisEvents = "tunn:events"
+	// EventRoomChanged is the type of the event announcing a committed
+	// change to a room's membership, access or metadata.
+	EventRoomChanged = "room.changed"
 
 	// redisMaxAttempts bounds the optimistic retries of one mutation.
 	redisMaxAttempts = 32
@@ -45,13 +62,14 @@ func redisRoomKey(id string) string { return redisRoomPrefix + id }
 func redisKeyKey(key string) string { return redisKeyPrefix + key }
 
 // OpenRedis connects to the Redis at url (redis:// or rediss://) and checks
-// that it answers.
+// that it answers. Its room.changed events name no edge, so every edge
+// applies them.
 func OpenRedis(url string) (Store, error) {
 	c, err := ConnectRedis(url)
 	if err != nil {
 		return nil, err
 	}
-	return NewRedis(c), nil
+	return NewRedis(c, ""), nil
 }
 
 // ConnectRedis opens a client for the Redis at url (redis:// or rediss://)
@@ -72,8 +90,24 @@ func ConnectRedis(url string) (*redis.Client, error) {
 	return c, nil
 }
 
-// NewRedis returns the store kept in the Redis behind c.
-func NewRedis(c *redis.Client) *Redis { return &Redis{c: c} }
+// NewRedis returns the store kept in the Redis behind c; edgeID names this
+// edge in the room.changed events it publishes.
+func NewRedis(c *redis.Client, edgeID string) *Redis { return &Redis{c: c, edgeID: edgeID} }
+
+// roomChangedEvent is the room.changed message on tunn:events.
+type roomChangedEvent struct {
+	Type   string `json:"type"`
+	Edge   string `json:"edge"`
+	Room   string `json:"room"`
+	Rev    uint64 `json:"rev"`
+	Closed bool   `json:"closed,omitempty"`
+}
+
+// publishRoomChanged queues room.changed for room id at rev in p.
+func (s *Redis) publishRoomChanged(ctx context.Context, p redis.Pipeliner, id string, rev uint64, closed bool) {
+	b, _ := json.Marshal(roomChangedEvent{Type: EventRoomChanged, Edge: s.edgeID, Room: id, Rev: rev, Closed: closed})
+	p.Publish(ctx, RedisEvents, b)
+}
 
 // Warnings is always empty: rooms are validated as they are written.
 func (s *Redis) Warnings() []string { return nil }
@@ -125,9 +159,12 @@ func (s *Redis) txn(ctx context.Context, fn func(*redis.Tx) error, keys ...strin
 	return errRedisContention
 }
 
-// commitRoom writes r in one MULTI/EXEC; claim/release add and remove keys
-// from the key index.
-func commitRoom(ctx context.Context, tx *redis.Tx, r *Room, claim, release []string) error {
+// commitRoom commits r, as read under WATCH and changed, in one MULTI/EXEC:
+// r.Rev advances by one from the read revision (a new room's is 0), and the
+// room, its tunn:rooms entry and its room.changed event go together;
+// claim/release add and remove keys from the key index.
+func (s *Redis) commitRoom(ctx context.Context, tx *redis.Tx, r *Room, claim, release []string) error {
+	r.Rev++
 	_, err := tx.TxPipelined(ctx, func(p redis.Pipeliner) error {
 		if err := setRoom(ctx, p, r); err != nil {
 			return err
@@ -138,6 +175,8 @@ func commitRoom(ctx context.Context, tx *redis.Tx, r *Room, claim, release []str
 		for _, k := range release {
 			p.Del(ctx, redisKeyKey(k))
 		}
+		p.HSet(ctx, redisRoomsKey, r.ID, r.Rev)
+		s.publishRoomChanged(ctx, p, r.ID, r.Rev, false)
 		return nil
 	})
 	return err
@@ -208,7 +247,7 @@ func (s *Redis) CreateRoom(keyLine string) (Room, error) {
 			r = &Room{ID: id, Created: now, Members: []Member{{
 				Name: name, NameAuto: true, Key: key, Access: Access{Admin: true}, Added: now,
 			}}}
-			return commitRoom(ctx, tx, r, []string{key}, nil)
+			return s.commitRoom(ctx, tx, r, []string{key}, nil)
 		}, redisKeyKey(key), redisRoomKey(id))
 		if errors.Is(err, errRoomIDTaken) {
 			continue
@@ -256,7 +295,7 @@ func (s *Redis) AddMember(roomID, keyLine, name string, a Access) (Member, error
 		}
 		m = Member{Name: n, NameAuto: auto, Key: key, Access: a, Added: time.Now().UTC()}
 		r.Members = append(r.Members, m)
-		return commitRoom(ctx, tx, r, []string{key}, nil)
+		return s.commitRoom(ctx, tx, r, []string{key}, nil)
 	}, redisRoomKey(roomID), redisKeyKey(key))
 	if err != nil {
 		return Member{}, err
@@ -295,7 +334,7 @@ func (s *Redis) AddDevice(roomID, keyLine, label string) (Member, error) {
 		}
 		m = Member{Name: uniqueName(*r, base, ""), Key: key, Access: Access{Device: true}, Added: time.Now().UTC()}
 		r.Members = append(r.Members, m)
-		return commitRoom(ctx, tx, r, []string{key}, nil)
+		return s.commitRoom(ctx, tx, r, []string{key}, nil)
 	}, redisRoomKey(roomID), redisKeyKey(key))
 	if err != nil {
 		return Member{}, err
@@ -346,7 +385,7 @@ func (s *Redis) UpdateMember(roomID, name, newName string, a Access) (Member, er
 		}
 		m.Access = a
 		r.Members[idx] = m
-		return commitRoom(ctx, tx, r, nil, nil)
+		return s.commitRoom(ctx, tx, r, nil, nil)
 	}, redisRoomKey(roomID))
 	if err != nil {
 		return Member{}, err
@@ -372,7 +411,7 @@ func (s *Redis) SetNote(roomID, name, note string) (Member, error) {
 		m = r.Members[idx]
 		m.Note = note
 		r.Members[idx] = m
-		return commitRoom(ctx, tx, r, nil, nil)
+		return s.commitRoom(ctx, tx, r, nil, nil)
 	}, redisRoomKey(roomID))
 	if err != nil {
 		return Member{}, err
@@ -406,7 +445,7 @@ func (s *Redis) NameFromHost(roomID, key, hostname string) (m Member, changed bo
 			m.Name = uniqueName(*r, base, key)
 		}
 		r.Members[idx] = m
-		return commitRoom(ctx, tx, r, nil, nil)
+		return s.commitRoom(ctx, tx, r, nil, nil)
 	}, redisRoomKey(roomID))
 	switch {
 	case errors.Is(err, ErrNoRoom), errors.Is(err, ErrNoMember):
@@ -445,7 +484,7 @@ func (s *Redis) RemoveMember(roomID, name string) (Member, error) {
 			return ErrLastAdmin
 		}
 		r.Members = slices.Delete(r.Members, idx, idx+1)
-		return commitRoom(ctx, tx, r, nil, []string{m.Key})
+		return s.commitRoom(ctx, tx, r, nil, []string{m.Key})
 	}, redisRoomKey(roomID))
 	if err != nil {
 		return Member{}, err
@@ -453,7 +492,8 @@ func (s *Redis) RemoveMember(roomID, name string) (Member, error) {
 	return m, nil
 }
 
-// CloseRoom deletes a room and frees all of its keys.
+// CloseRoom deletes a room and frees all of its keys; the closed room is
+// returned at the revision of its close.
 func (s *Redis) CloseRoom(roomID string) (Room, error) {
 	ctx, cancel := redisCtx()
 	defer cancel()
@@ -464,11 +504,14 @@ func (s *Redis) CloseRoom(roomID string) (Room, error) {
 		if err != nil {
 			return err
 		}
+		r.Rev++
 		_, err = tx.TxPipelined(ctx, func(p redis.Pipeliner) error {
 			p.Del(ctx, redisRoomKey(roomID))
 			for _, m := range r.Members {
 				p.Del(ctx, redisKeyKey(m.Key))
 			}
+			p.HDel(ctx, redisRoomsKey, roomID)
+			s.publishRoomChanged(ctx, p, roomID, r.Rev, true)
 			return nil
 		})
 		return err
