@@ -100,11 +100,14 @@ forms, because each reads well where it is used:
   the relay, so repeating it (`tunn.sh+tunn.sh+…`) reads badly; `node+` is the
   short marker where the relay is already given.
 
-So `ParseTarget` stops naming a prefix: it requires a `+`, strips **everything
-up through the first `+`**, and validates the remainder as a node name. Bare
-names (`gpu-1`) are refused — the explicit form is the contract. The relay no
-longer has any opinion about *what* the prefix says, only that there is one, so
-it need not know its own name and works unchanged for a self-hosted relay.
+So `ParseTarget` accepts **exactly two prefixes** — `<relay>+` and `node+`.
+`<relay>` is the relay's own configured host (`Public.Host`), so the product
+accepts `tunn.sh+` and a self-hosted relay accepts `<its host>+`; `node+` is the
+`-J` form, where the relay is already named. Anything else — a bare name or any
+other prefix — is refused. The prefix is a small, closed set, not free-form
+decoration. Deriving `<relay>` from the config (rather than hardcoding the
+string `tunn.sh`) is the only thing that keeps a self-hosted relay working, at
+no cost.
 
 ---
 
@@ -186,7 +189,7 @@ in the `-J` form):
 
 | File | Change |
 | --- | --- |
-| `internal/mesh/mesh.go` | `ParseTarget` requires a `+` and strips through the first; `ErrBadTarget` copy; `JumpCmd` emits the `<relay>+` form |
+| `internal/mesh/mesh.go` | `ParseTarget` accepts exactly `<relay>+` (`Public.Host`) and `node+` and refuses the rest; `ErrBadTarget` copy; `JumpCmd` emits the `<relay>+` form |
 | `internal/node/sshconfig.go` | `Host <relay>+*` (prefix from the configured server) |
 | `internal/server/sshconfig.go` (new) | `ssh tunn.sh ssh-config` serves the idempotent block installer; `connect` reuses the same generator |
 | `internal/server/server.go` | `writeHelp`: the short form, the `-J` fallback, and `ssh-config` |
@@ -216,7 +219,7 @@ a caller that has run neither (a fresh shell, or a tool that will not take
 | In M8 | Not in M8 |
 | --- | --- |
 | `<relay>+<node>` as the parsed, printed, documented target | Installing Herdr/Pi on nodes (operator's call — §7) |
-| `ParseTarget` requires a `+`, strips through the first (both `<relay>+` and `node+` resolve) | Any protocol/wire change (the target string is ssh's) |
+| `ParseTarget` accepts exactly `<relay>+` and `node+` | Any protocol/wire change (the target string is ssh's) |
 | The managed block defines `Host <relay>+*`; `connect` documents its 3 jobs | A `tunn` client flag; the client never sees the prefix |
 | `ssh tunn.sh ssh-config | sh` — the shared block installer | Multi-room ssh config (one block, one relay — pre-existing) |
 | `info` / `writeHelp` / TUI / skill / tests on the new form | LAN-direct `ProxyCommand` (BACKLOG; rides the new wildcard) |
@@ -227,8 +230,8 @@ a caller that has run neither (a fresh shell, or a tool that will not take
 ## 6. Phases
 
 ### M8.1 — Relay parsing
-- [ ] `ParseTarget`: require a `+`, strip through the first one (both
-      `<relay>+<name>` and `node+<name>` resolve; bare names are refused);
+- [ ] `ParseTarget`: accept exactly two prefixes — `<relay>+` (from
+      `Public.Host`) and `node+` — and refuse bare names and any other prefix;
       update `ErrBadTarget` and its tests.
 
 ### M8.2 — Client config block
@@ -341,7 +344,7 @@ choice.
 | # | Decision | Rationale |
 | --- | --- | --- |
 | M8-D1 | The canonical node address is **`<relay>+<node>`**, one ssh target usable by humans and tools alike. | Tools take one target, not an `ssh -J …` recipe; the prefix names the relay. |
-| M8-D2 | The relay **requires a `+` and strips through the first**; the prefix is decoration, not a named value. | Two documented forms reach it (`<relay>+` and `node+`), so the relay must not name a prefix — and need not know its own name. |
+| M8-D2 | The relay accepts **exactly two prefixes**: `<relay>+` (its configured `Public.Host` — `tunn.sh+` on the product) and `node+`. | A small closed set, not free-form: strict and intentional, while deriving `<relay>` from the config keeps self-hosting free (`node+` serves the `-J` form). |
 | M8-D3 | `connect` **installs the ssh config block** (`Host <relay>+* → ProxyJump`), alongside the skill and the client. | It already does (M5.2); M8 makes it a documented part of `connect` and changes its shape. |
 | M8-D4 | The no-config form is **`ssh -J tunn.sh node+<node>`** (not `tunn.sh+tunn.sh+…`), first-class. | `-J` already names the relay; repeating it in the target reads badly, and the `+` still dodges a bare-name rewrite. |
 | M8-D5 | Herdr / pi-subagents is a **documented consumer, not a dependency**. | Installing an agent runtime on a node is the operator's choice; M8 is the addressing, not the runtime. |
