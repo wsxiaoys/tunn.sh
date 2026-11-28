@@ -236,6 +236,67 @@ the room records the spawn as an event.
 
 ---
 
+## A room-level first-party app (kanban@tunn.sh first)
+
+The one carve-out in "Node web apps from the browser" is a **first-party app** —
+Ovis, rendered by our own page speaking HTTP/WebSocket over the existing Noise
+stream: a mini-proxy, not a generic mechanism. That carve-out is **node-level**
+today — the app runs on a node and the page renders it. This idea is the same
+carve-out one level up: a first-party app whose scope is the **room**.
+
+The case: a **kanban** that every member of the room works — one board, one
+address, state that belongs to the room. `kanban@tunn.sh` names exactly that.
+
+**Why not lower.** A node app is reached per port and dies with its node; rooms
+spawn and discard nodes (above), so a board cannot be a node app, and it is shared
+by the members rather than owned by a box. A front-door command (`connect` /
+`info` / `download` / `ssh-config`) is the relay talking *about* the room, not the
+room running something.
+
+**Why first-party is what makes it cheap.** The blocker recorded above is origin
+isolation: an arbitrary node app cannot be rendered by `app.tunn.sh`'s page
+(cookies, storage, a terminal — same origin), which is why third-party apps would
+need a domain gateway, and that is rejected because it un-blinds the relay. A
+first-party app is not third-party content: our page rendering our app needs no
+new origin, no per-app subdomain, no gateway, and the same-origin objection does
+not arise. What it does need is **state** somewhere — the carve-out so far covers
+*transport* (the mini-proxy over the Noise stream), and this app is the first to
+need the carve-out to cover storage as well.
+
+**Carrier.** The room page renders it and the room control socket
+(`/v1/control`) pushes it — no new endpoint, no new auth, live for every member.
+Its state must not ride the room record: `Room` is one CAS-rewritten blob behind
+the mesh cache, so a card write that bumped its rev would make every edge refetch
+the whole room — it wants its own key and its own `room.changed`-shaped fan-out.
+
+**The step to take on purpose.** This would be the first **application data** the
+relay owns: today the registry is keys, names, notes and policy, and card *text*
+is content. The blind-relay invariant is about session payload, not the registry,
+so `deps_test.go` would not object — but "the relay holds the room's work items"
+is a new class of thing for it to hold, and that is the real decision here.
+
+**What it is not.** Not service discovery — no node advertises a port to be
+catalogued. And not a member with a key: it should not enter the member list and
+the rev / `UniqueName` machinery as a fake member.
+
+**What would say not yet.** One operator's agent on one box is served by a local
+board; the trigger is a room actually sharing one — a second agent in the room, or
+a room two people work.
+
+**Open questions.** Whether room-level first-party *state* belongs in the relay at
+all, or only the render does (the board living on the room's designated node, with
+the page as a client of it); the card model (id, title, body, status, owner,
+updated); write policy (any member, or admin-only); retention of done cards; and
+notification — poll on the control socket, or a real push to members' agents.
+
+Related: the first-party carve-out and "Local HTTP access to any room node" above;
+`docs/M-observability.md` P1; `internal/store/store.go` (`Room`, `Member`,
+`Access`) and `internal/store/redis.go` (`commitRoom`, `room.changed`);
+`internal/webproto/webproto.go` (`PathControl`); `internal/server/server.go`
+(`handleSession`).
+
+---
+
 ## Lease TTL / refresh tuning (M-edge-network M10 follow-up)
 
 A node's presence in the mesh is a lease, `tunn:node:<key>`, with `EX 30`
