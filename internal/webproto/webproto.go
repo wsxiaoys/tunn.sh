@@ -112,11 +112,6 @@ type Node struct {
 	Shell    string   `json:"shell,omitempty"`    // --shell command ("" = login shell)
 	HostKey  string   `json:"host_key,omitempty"` // Noise responder static (ssh-ed25519), pinned by the page
 	Streams  []string `json:"streams,omitempty"`  // "web" = web terminals supported
-	// Region names the edge holding the node's tunnel ("" = none); the page
-	// shows it only when set. The edge's own id is never sent: it names our
-	// relay machine, and telling edges apart would let a member count how
-	// many relay in a region.
-	Region string `json:"region,omitempty"`
 }
 
 // ── web terminal frames (inside Noise) ──────────────────────────────────────
