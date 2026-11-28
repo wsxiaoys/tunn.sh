@@ -6,7 +6,6 @@ Last updated: 2026-11-28
 This is a scratchpad for directions worth exploring. Nothing here is a
 milestone; when an idea becomes work it moves to a `PLAN-M*.md` with a real
 scope and phases. Shipped plans are in [`archive/`](archive/); there is no active milestone.
-[`M-edge-network.md`](M-edge-network.md) is a draft, unscheduled roadmap.
 
 ---
 
