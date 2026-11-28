@@ -337,6 +337,12 @@ Related: `docs/archive/PLAN-M11.md` M11.5.
 Source: LiveKit self-hosting — <https://docs.livekit.io/transport/self-hosting/>,
 benchmarks <https://docs.livekit.io/transport/self-hosting/benchmark/>.
 
+**Landed locally (2026-11-28):** `cmd/loadtest` + `cmd/loadgen` behind `make
+loadtest` stand up one edge on miniredis, connect real node binaries, and ramp a
+separate generator process; the per-connection cost profile is in
+`docs/loadtest.md`. Open: the table on a named instance (`shared-cpu-1x` /
+256 MB) with the generator on its own machine — the Fly-measured half.
+
 ---
 
 ## Placement policy: prefer the edge that already holds the target (Phase 4)
