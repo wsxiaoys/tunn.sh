@@ -1,7 +1,7 @@
 # M-ssh-443 — SSH Reachable on Port 443
 
-Status: **server implemented** · in review
-Last updated: 2026-11-27
+Status: **shipped** — the authenticated `:443` upgrade is on master (PR #10, 2026-11-27); this document covers the server side only.
+Last updated: 2026-11-28
 
 **In one line:** serve a room's SSH on the same **HTTPS `:443`** endpoint the
 web console already uses — one public endpoint, one certificate — so `ssh
@@ -115,14 +115,10 @@ and node) are accepted.
 2. **Config** — expose the endpoint alongside the existing console routes; no
    `fly.toml`, port, or certificate change.
 3. **Consistency** — a request without a valid header is handled as an ordinary
-   `GET /` (landing page, `200`), never a partial upgrade; optional rate-limit /
-   log of failed upgrades.
+   `GET /` (landing page, `200`), never a partial upgrade. No rate limit and no
+   separate log line on a rejected upgrade (see Decisions).
 
-## 4. Open questions
-
-- Rate-limit / logging on failed upgrades?
-
-## 5. Decisions
+## 4. Decisions
 
 - **One endpoint (`wss://tunn.sh`)** — served on the console's root; the
   upgrade authentication is the boundary.
@@ -137,3 +133,11 @@ and node) are accepted.
   `fly.toml` change.
 - **The check accepts only already-authorized keys** — new-room creation stays
   on raw SSH `:22`.
+- **No rate limit, and no separate log line, on a rejected upgrade.** A request
+  without a valid signature is handled as an ordinary `GET /`: the landing page,
+  `200`. That is indistinguishable from the root traffic this endpoint already
+  serves to the world, so counting or throttling it would throttle the console
+  and the landing page for everyone instead of an attacker, and logging every
+  rejection would let an unauthenticated caller flood our logs. The boundary is
+  the signature check *before* `Accept()` — an unauthenticated request never
+  starts SSH. Revisit only if we see attempted abuse.
