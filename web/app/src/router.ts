@@ -1,16 +1,8 @@
 import { useEffect, useState } from "preact/hooks";
 
-// Three routes: "/" (node list), "/n/<node>" (that node's terminal) and
-// "/mesh" (the room's topology).
+// Two routes: "/" (node list) and "/n/<node>" (that node's terminal).
 // Real paths, so a node is a bookmark and ⌘-click opens it in a new tab;
 // the browser is the tab manager (PLAN-M4 §5).
-
-/** The room's mesh topology. */
-export const MESH_PATH = "/mesh";
-
-export function isMeshPath(path: string): boolean {
-  return /^\/mesh\/?$/.test(path);
-}
 
 export function nodePath(name: string): string {
   return "/n/" + encodeURIComponent(name);

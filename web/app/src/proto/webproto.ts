@@ -52,9 +52,12 @@ export interface Node {
   shell?: string;
   host_key?: string;
   streams?: string[];
-  /** The region and id of the edge holding the node's tunnel; absent = none (or an older relay). */
+  /**
+   * The region of the edge holding the node's tunnel; absent = none (or an
+   * older relay). The edge's own id is never sent: it names our relay
+   * machine, and telling edges apart would let a member count them per region.
+   */
   region?: string;
-  edge_id?: string;
 }
 
 /** One relay message; []byte fields are base64 strings in JSON. */

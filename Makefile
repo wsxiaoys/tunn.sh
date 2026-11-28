@@ -82,10 +82,10 @@ yamux-interop:
 e2e:
 	$(GO) test ./e2e/ -count=1 -v
 
-## preview: render the admin TUI to stdout without SSH (TAB=mesh: only the mesh tab)
+## preview: render the admin TUI to stdout without SSH
 .PHONY: preview
 preview:
-	@PREVIEW=1 PREVIEW_TAB=$(TAB) $(GO) test ./internal/tui/ -run TestPreview -count=1 -v
+	@PREVIEW=1 $(GO) test ./internal/tui/ -run TestPreview -count=1 -v
 
 ## fmt: gofmt all Go files
 .PHONY: fmt

@@ -401,8 +401,9 @@ func TestCopyCommand(t *testing.T) {
 	}
 }
 
-// An online node's detail shows the edge holding its tunnel — region, then
-// edge id — and leaves the row out when that edge has no region.
+// An online node's detail shows the region of the edge holding its tunnel,
+// and leaves the row out when that edge has no region. The edge's own id is
+// never shown: a member must not be able to count our relays per region.
 func TestNodeDetailShowsEdge(t *testing.T) {
 	m, ms := newTestModel(t, 100, 30)
 	ms.AddMember(m.roomID, newKey(t, ""), "gpu", nodeOnly)
@@ -411,8 +412,11 @@ func TestNodeDetailShowsEdge(t *testing.T) {
 
 	m.online[gpu.Key] = mesh.NodeInfo{Name: "gpu", Key: gpu.Key, Platform: "linux/amd64", EdgeID: "8d96660a327998-1a2b", Region: "sin"}
 	v := plain(m)
-	if !strings.Contains(v, "edge       sin  8d96660a327998-1a2b") {
-		t.Errorf("node detail should show the holding edge's region and id:\n%s", v)
+	if !strings.Contains(v, "edge       sin") {
+		t.Errorf("node detail should show the holding edge's region:\n%s", v)
+	}
+	if strings.Contains(v, "8d96660a327998") {
+		t.Errorf("node detail must not show the holding edge's id:\n%s", v)
 	}
 
 	m.online[gpu.Key] = mesh.NodeInfo{Name: "gpu", Key: gpu.Key, Platform: "linux/amd64", EdgeID: "localhost-3c4d"}
@@ -497,13 +501,6 @@ func TestPreview(t *testing.T) {
 	if os.Getenv("PREVIEW") == "" {
 		t.Skip("set PREVIEW=1")
 	}
-	// PREVIEW_TAB=mesh renders only the [3] mesh tab, e.g. for a screenshot.
-	mm, mms := newTestModel(t, 100, 28)
-	meshTab := send(meshRoom(t, mm, mms), keyPress("3"))
-	if os.Getenv("PREVIEW_TAB") == "mesh" {
-		fmt.Println(meshTab.render())
-		return
-	}
 	m, ms := newTestModel(t, 100, 28)
 	ms.AddMember(m.roomID, newKey(t, ""), "macbook", nodeOnly)
 	ms.AddMember(m.roomID, newKey(t, ""), "gpu-1", reachable)
@@ -519,7 +516,6 @@ func TestPreview(t *testing.T) {
 	big = big.WithPairing(pair.New(), func(s string) string { return "https://app.tunn.sh/pair#t=" + s }).WithBrowser(true)
 	fmt.Println(send(big, keyPress("2"), keyPress("a")).render())
 	fmt.Println(send(big, keyPress("2"), keyPress("a"), keyPress("down"), keyPress("enter")).render())
-	fmt.Println(meshTab.render())
 }
 
 // a on the devices tab chooses between an ssh key and a browser; the browser
@@ -699,121 +695,5 @@ func TestInviteWithoutWeb(t *testing.T) {
 	m = send(m, keyPress("2"), keyPress("a"))
 	if m.mode != modeForm {
 		t.Fatalf("a on the devices tab without a browser should open the ssh-key form: mode=%v", m.mode)
-	}
-}
-
-// meshRoom fills m's room with nodes held by three edges in two regions, this
-// TUI's edge (sin) holding two of them, plus an offline node. The remote
-// nodes' NodeInfo is lease-derived, so their Streams are zero.
-func meshRoom(t *testing.T, m Model, ms *mesh.Mesh) Model {
-	t.Helper()
-	add := func(name string) store.Member {
-		mem, err := ms.AddMember(m.roomID, newKey(t, ""), name, reachable)
-		if err != nil {
-			t.Fatal(err)
-		}
-		return mem
-	}
-	gpu, mac, tiny, nas := add("gpu-1"), add("macbook"), add("tinybox"), add("nas")
-	add("laptop")
-	m.refresh()
-	m.edgeID, m.region = "6e82d1a5b0c4e8", "sin"
-	m.online = map[string]mesh.NodeInfo{
-		gpu.Key:  {Name: "gpu-1", Key: gpu.Key, Platform: "linux/amd64", EdgeID: m.edgeID, Region: "sin", Streams: 2},
-		mac.Key:  {Name: "macbook", Key: mac.Key, Platform: "darwin/arm64", EdgeID: m.edgeID, Region: "sin"},
-		tiny.Key: {Name: "tinybox", Key: tiny.Key, Platform: "linux/amd64", EdgeID: "148e2a90f1d3c7", Region: "nrt"},
-		nas.Key:  {Name: "nas", Key: nas.Key, Platform: "linux/arm64", EdgeID: "d891f02e77a1b4", Region: "fra"},
-	}
-	return m
-}
-
-// [3] mesh groups the room's nodes under the edge holding each tunnel, marks
-// this edge, shows live sessions only for the nodes it holds, and lists the
-// offline nodes apart. The tab is read-only.
-func TestMeshTab(t *testing.T) {
-	m, ms := newTestModel(t, 100, 30)
-	m = send(meshRoom(t, m, ms), keyPress("3"))
-	if m.tab != tabMesh {
-		t.Fatalf("3 should open the mesh tab, got %v", m.tab)
-	}
-	v := plain(m)
-	for _, want := range []string{"[3] mesh", "3 edges · 4 nodes online", "sin  6e82d1a5", "you are here",
-		"nrt  148e2a90", "fra  d891f02e", "2 sessions", "idle", "offline  laptop",
-		"counted on the edge holding a node", "tab switch"} {
-		if !strings.Contains(v, want) {
-			t.Errorf("missing %q:\n%s", want, v)
-		}
-	}
-	lines := strings.Split(v, "\n")
-	at := func(s string) int {
-		for i, l := range lines {
-			if strings.Contains(l, s) {
-				return i
-			}
-		}
-		t.Fatalf("no line with %q:\n%s", s, v)
-		return -1
-	}
-	// This edge first, then by region; each node under its own edge.
-	if !(at("sin  6e82") < at("gpu-1") && at("gpu-1") < at("macbook") && at("macbook") < at("fra  d891") &&
-		at("fra  d891") < at("nas ") && at("nas ") < at("nrt  148e") && at("nrt  148e") < at("tinybox")) {
-		t.Errorf("topology order:\n%s", v)
-	}
-	// A remote node's count is not known here: never shown as idle or 0.
-	if l := lines[at("tinybox")]; strings.Contains(l, "idle") || strings.Contains(l, "session") {
-		t.Errorf("remote node shows a session count: %q", l)
-	}
-	if strings.Count(v, "you are here") != 1 {
-		t.Errorf("exactly one edge is this one:\n%s", v)
-	}
-	// Read-only: a and e open nothing; the shared footer hints keep their order.
-	if m = send(m, keyPress("a"), keyPress("e"), keyPress("d")); m.mode != modeNormal {
-		t.Fatalf("mesh tab should be read-only, mode=%v", m.mode)
-	}
-	if v := plain(m); strings.Contains(v, "a add") || !strings.Contains(v, "? help") {
-		t.Errorf("mesh footer:\n%s", v)
-	}
-}
-
-// A local (single-edge) mesh has no edge ids: one "this edge" group.
-func TestMeshTabLocal(t *testing.T) {
-	m, ms := newTestModel(t, 100, 30)
-	mem, _ := ms.AddMember(m.roomID, newKey(t, ""), "gpu", nodeOnly)
-	m.refresh()
-	m.online = map[string]mesh.NodeInfo{mem.Key: {Name: "gpu", Key: mem.Key, Platform: "linux/amd64"}}
-	v := plain(send(m, keyPress("3")))
-	for _, want := range []string{"1 edge · 1 node online", "this edge", "you are here", "gpu", "idle"} {
-		if !strings.Contains(v, want) {
-			t.Errorf("missing %q:\n%s", want, v)
-		}
-	}
-	if strings.Contains(v, "counted on the edge") {
-		t.Errorf("no remote edge, no session note:\n%s", v)
-	}
-}
-
-// A topology longer than the body scrolls with ↑/↓ and keeps the frame's
-// height; the footer offers scrolling only then.
-func TestMeshTabScrolls(t *testing.T) {
-	m, ms := newTestModel(t, 60, 30)
-	m.online = map[string]mesh.NodeInfo{}
-	for i := range 20 {
-		mem, _ := ms.AddMember(m.roomID, newKey(t, ""), fmt.Sprintf("n%02d", i), nodeOnly)
-		m.online[mem.Key] = mesh.NodeInfo{Name: mem.Name, Key: mem.Key, Platform: "linux/amd64",
-			EdgeID: fmt.Sprintf("edge%d", i%3), Region: []string{"sin", "nrt", "fra"}[i%3]}
-	}
-	m.room, _, _ = ms.Store.Room(m.roomID)
-	m = send(m, keyPress("3"))
-	h := lipgloss.Height(m.render())
-	v := plain(m)
-	if !strings.Contains(v, "more") || !strings.Contains(v, "scroll") || strings.Contains(v, "n19") {
-		t.Fatalf("overflowing topology:\n%s", v)
-	}
-	for range 40 {
-		m = send(m, tea.KeyPressMsg{Code: tea.KeyDown})
-	}
-	v = plain(m)
-	if !strings.Contains(v, "n19") || strings.Contains(v, "more") || lipgloss.Height(m.render()) != h {
-		t.Fatalf("scrolled to the end:\n%s", v)
 	}
 }
