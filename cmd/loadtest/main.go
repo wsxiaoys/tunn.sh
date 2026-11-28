@@ -8,12 +8,20 @@
 // The generator is a child process on purpose: locally it shares the machine
 // with the edge, but the shape (a separate process driving one edge over
 // TCP) is exactly what the remote measurement puts on a second Fly machine,
-// so nothing has to be rewritten to take it off this host.
+// so nothing has to be rewritten to take it off this host:
+//
+//	--redis URL   keep the room in a real Redis instead of a miniredis
+//	--server ADDR drive an edge already running at ADDR (no local edge, no pid)
+//
+// That is what the Fly generator runs (.prod/fly.load-gen.toml, image built by
+// scripts/loadtest-fly/Dockerfile): the edge's own machine samples its /proc
+// (scripts/loadtest-fly/sampler.sh) and the two halves are joined afterwards.
 //
 //	go run ./cmd/loadtest            # after `make build` (or: make loadtest)
 package main
 
 import (
+	"context"
 	"crypto/ed25519"
 	"crypto/rand"
 	"encoding/json"
@@ -33,6 +41,7 @@ import (
 	"time"
 
 	"github.com/alicebob/miniredis/v2"
+	"github.com/redis/go-redis/v9"
 	gossh "golang.org/x/crypto/ssh"
 
 	"tunn.sh/internal/store"
@@ -44,27 +53,33 @@ const clockTicks = 100.0
 
 func main() {
 	var (
-		binDir  = flag.String("bin", "bin", "directory holding tunn.sh, tunn and loadgen")
-		loadgen = flag.String("loadgen", "", "loadgen binary (default <bin>/loadgen)")
-		nodes   = flag.Int("nodes", 4, "node binaries to connect to the edge (tunnels held)")
-		steps   = flag.String("steps", "", "explicit comma-separated session counts; default doubles --start up to --max")
-		start   = flag.Int("start", 1, "first session count of the doubling ramp")
-		maxSess = flag.Int("max", 16, "largest session count of the ramp")
-		warmup  = flag.Duration("warmup", 3*time.Second, "settle time per step, excluded from the rates")
-		dur     = flag.Duration("duration", 10*time.Second, "measured window per step")
-		packet  = flag.Int("packet", 4096, "application frame size in bytes (the unit of packets/s)")
-		target  = flag.Float64("cpu-target", 85, "stop ramping once the edge is at this CPU% of one core")
-		dir     = flag.String("dir", "", "keep the harness state here instead of a temporary directory")
-		out     = flag.String("json", "", "write the run's full result JSON here")
-		keep    = flag.Bool("keep", false, "keep the state directory")
-		quiet   = flag.Bool("quiet", false, "suppress the generators' own output")
+		binDir   = flag.String("bin", "bin", "directory holding tunn.sh, tunn and loadgen")
+		loadgen  = flag.String("loadgen", "", "loadgen binary (default <bin>/loadgen)")
+		nodes    = flag.Int("nodes", 4, "node binaries to connect to the edge (tunnels held)")
+		steps    = flag.String("steps", "", "explicit comma-separated session counts; default doubles --start up to --max")
+		start    = flag.Int("start", 1, "first session count of the doubling ramp")
+		maxSess  = flag.Int("max", 16, "largest session count of the ramp")
+		warmup   = flag.Duration("warmup", 3*time.Second, "settle time per step, excluded from the rates")
+		dur      = flag.Duration("duration", 10*time.Second, "measured window per step")
+		packet   = flag.Int("packet", 4096, "application frame size in bytes (the unit of packets/s)")
+		target   = flag.Float64("cpu-target", 85, "stop ramping once the edge is at this CPU% of one core")
+		redisURL = flag.String("redis", "", "keep the rooms in this Redis (redis://…) instead of an in-process miniredis")
+		server   = flag.String("server", "", "drive an edge already running at HOST:PORT instead of starting one locally (the Fly generator)")
+		edgeID   = flag.String("edge-id", "", "the --server edge's id; empty counts the tunn:node:* leases instead")
+		dir      = flag.String("dir", "", "keep the harness state here instead of a temporary directory")
+		out      = flag.String("json", "", "write the run's full result JSON here")
+		keep     = flag.Bool("keep", false, "keep the state directory")
+		quiet    = flag.Bool("quiet", false, "suppress the generators' own output")
 	)
 	flag.Parse()
 
 	if *loadgen == "" {
 		*loadgen = filepath.Join(*binDir, "loadgen")
 	}
-	h, err := newHarness(*binDir, *loadgen, *nodes, *dir)
+	h, err := newHarness(harnessOpts{
+		Bin: *binDir, Loadgen: *loadgen, Nodes: *nodes, Dir: *dir,
+		Redis: *redisURL, Server: *server, EdgeID: *edgeID,
+	})
 	if err != nil {
 		fmt.Fprintln(os.Stderr, "loadtest:", err)
 		os.Exit(1)
@@ -74,7 +89,11 @@ func main() {
 	run := runSpec{Warmup: *warmup, Duration: *dur, Packet: *packet, CPUPercent: *target}
 	run.Steps = stepList(*steps, *start, *maxSess)
 	h.quiet = *quiet
-	fmt.Printf("edge %s on %s · %d node tunnels\n", h.edgeID, h.addr, len(h.nodes))
+	id := h.edgeID
+	if id == "" {
+		id = "remote"
+	}
+	fmt.Printf("edge %s on %s · %d node tunnels\n", id, h.addr, len(h.nodes))
 
 	rr := &harnessResult{Nodes: len(h.nodes), EdgeID: h.edgeID, Server: h.addr, Packet: *packet}
 	for i, n := range run.Steps {
@@ -143,11 +162,13 @@ type harness struct {
 	loadgen string
 
 	mr   *miniredis.Miniredis
+	rdb  *redis.Client // the real Redis, when --redis is set (for the leases)
 	st   store.Store
 	room string
 
 	hostKeyPath string
 	adminKey    string
+	host        string
 	port        int
 	addr        string
 
@@ -161,6 +182,27 @@ type harness struct {
 	tmp   bool
 }
 
+// harnessOpts is one run's shape. The zero value is the local harness: an
+// in-process miniredis, a local edge started from --bin, and this host's
+// /proc for the edge's cost. The Fly measurement (.prod/fly.load-gen.toml)
+// sets Redis, Server and EdgeID and starts no edge at all: the edge runs on
+// its own machine and samples its own /proc there.
+type harnessOpts struct {
+	Bin     string
+	Loadgen string
+	Nodes   int
+	Dir     string
+
+	// Redis is a real Redis URL (redis://…); empty starts a miniredis.
+	Redis string
+	// Server is an edge already running at HOST:PORT; empty starts a local one.
+	Server string
+	// EdgeID names the --server edge's lease space (tunn:edge:<id>:nodes);
+	// empty counts the tunn:node:* leases, which is the same number when the
+	// store holds only this run's nodes.
+	EdgeID string
+}
+
 type nodeProc struct {
 	name    string
 	key     string // member key
@@ -170,17 +212,24 @@ type nodeProc struct {
 	cache   string
 }
 
-func newHarness(binDir, loadgen string, nodeCount int, dir string) (*harness, error) {
-	for _, b := range []string{"tunn.sh", "tunn"} {
-		if _, err := os.Stat(filepath.Join(binDir, b)); err != nil {
-			return nil, fmt.Errorf("%s: %w (run `make build`)", filepath.Join(binDir, b), err)
+func newHarness(o harnessOpts) (*harness, error) {
+	remote := o.Server != ""
+	for _, b := range []string{"tunn"} {
+		if _, err := os.Stat(filepath.Join(o.Bin, b)); err != nil {
+			return nil, fmt.Errorf("%s: %w (run `make build`)", filepath.Join(o.Bin, b), err)
 		}
 	}
-	if _, err := os.Stat(loadgen); err != nil {
-		return nil, fmt.Errorf("%s: %w (make loadtest builds it)", loadgen, err)
+	if !remote {
+		if _, err := os.Stat(filepath.Join(o.Bin, "tunn.sh")); err != nil {
+			return nil, fmt.Errorf("%s: %w (run `make build`)", filepath.Join(o.Bin, "tunn.sh"), err)
+		}
 	}
-	h := &harness{bin: binDir, loadgen: loadgen}
-	h.tmp = dir == ""
+	if _, err := os.Stat(o.Loadgen); err != nil {
+		return nil, fmt.Errorf("%s: %w (make loadtest builds it)", o.Loadgen, err)
+	}
+	h := &harness{bin: o.Bin, loadgen: o.Loadgen, host: "127.0.0.1"}
+	h.tmp = o.Dir == ""
+	dir := o.Dir
 	if dir == "" {
 		d, err := os.MkdirTemp("", "tunn-loadtest")
 		if err != nil {
@@ -193,15 +242,32 @@ func newHarness(binDir, loadgen string, nodeCount int, dir string) (*harness, er
 		return nil, err
 	}
 
-	mr, err := miniredis.Run()
-	if err != nil {
-		return nil, fmt.Errorf("miniredis: %w", err)
-	}
-	h.mr = mr
-	h.st, err = store.OpenRedis("redis://" + mr.Addr())
-	if err != nil {
-		mr.Close()
-		return nil, fmt.Errorf("store: %w", err)
+	// The room lives in a real Redis when --redis is set (the Fly measurement
+	// shares the scratch store with the edge) and in a miniredis otherwise.
+	// The miniredis is also how the local harness reads the leases; a real
+	// Redis is read through the same go-redis client the store uses.
+	if o.Redis != "" {
+		st, err := store.OpenRedis(o.Redis)
+		if err != nil {
+			return nil, fmt.Errorf("redis: %w", err)
+		}
+		rdb, err := store.ConnectRedis(o.Redis)
+		if err != nil {
+			return nil, fmt.Errorf("redis: %w", err)
+		}
+		h.st, h.rdb = st, rdb
+	} else {
+		mr, err := miniredis.Run()
+		if err != nil {
+			return nil, fmt.Errorf("miniredis: %w", err)
+		}
+		h.mr = mr
+		st, err := store.OpenRedis("redis://" + mr.Addr())
+		if err != nil {
+			mr.Close()
+			return nil, fmt.Errorf("store: %w", err)
+		}
+		h.st = st
 	}
 
 	// The room: an admin (the generator's caller) and one member per node.
@@ -220,7 +286,7 @@ func newHarness(binDir, loadgen string, nodeCount int, dir string) (*harness, er
 	}
 	h.room = room.ID
 
-	for i := range nodeCount {
+	for i := range o.Nodes {
 		name := fmt.Sprintf("node%d", i+1)
 		keyPath, member, err := h.writeKey(name, name+"@loadtest")
 		if err != nil {
@@ -237,7 +303,17 @@ func newHarness(binDir, loadgen string, nodeCount int, dir string) (*harness, er
 			cache:   filepath.Join(h.dir, "cache-"+name),
 		})
 	}
-	if err := h.startEdge(); err != nil {
+	if remote {
+		host, portStr, err := net.SplitHostPort(o.Server)
+		if err != nil {
+			return nil, fmt.Errorf("--server %q: %w", o.Server, err)
+		}
+		port, err := strconv.Atoi(portStr)
+		if err != nil {
+			return nil, fmt.Errorf("--server %q: %w", o.Server, err)
+		}
+		h.host, h.port, h.addr, h.edgeID = host, port, o.Server, o.EdgeID
+	} else if err := h.startEdge(); err != nil {
 		return nil, err
 	}
 	if err := h.startNodes(); err != nil {
@@ -273,8 +349,8 @@ func (h *harness) writeKey(name, comment string) (path, member string, err error
 // host, and the node's identity is its generated key.
 func (h *harness) writeNodeConfig(name, keyPath string) (string, error) {
 	cfg := filepath.Join(h.dir, name+".ssh_config")
-	body := fmt.Sprintf(`Host 127.0.0.1
-  HostName 127.0.0.1
+	body := fmt.Sprintf(`Host %s
+  HostName %s
   Port %d
   IdentityFile %s
   IdentitiesOnly yes
@@ -283,7 +359,7 @@ func (h *harness) writeNodeConfig(name, keyPath string) (string, error) {
   LogLevel ERROR
   BatchMode yes
   ConnectTimeout 10
-`, h.port, keyPath)
+`, h.host, h.host, h.port, keyPath)
 	return cfg, os.WriteFile(cfg, []byte(body), 0o600)
 }
 
@@ -358,7 +434,7 @@ func (h *harness) startNodes() error {
 func (h *harness) waitNode(n *nodeProc, d time.Duration) error {
 	deadline := time.Now().Add(d)
 	for {
-		if h.mr.Exists("tunn:node:" + n.key) {
+		if h.leaseHeld(n.key) {
 			return nil
 		}
 		if n.cmd.ProcessState != nil {
@@ -369,6 +445,17 @@ func (h *harness) waitNode(n *nodeProc, d time.Duration) error {
 		}
 		time.Sleep(50 * time.Millisecond)
 	}
+}
+
+// leaseHeld reports whether the edge holds node key's tunnel.
+func (h *harness) leaseHeld(key string) bool {
+	if h.rdb != nil {
+		ctx, cancel := context.WithTimeout(context.Background(), 2*time.Second)
+		defer cancel()
+		n, err := h.rdb.Exists(ctx, "tunn:node:"+key).Result()
+		return err == nil && n > 0
+	}
+	return h.mr.Exists("tunn:node:" + key)
 }
 
 func (h *harness) cleanup(keep bool) {
@@ -425,6 +512,11 @@ type stepResult struct {
 	MBpsPerCore    float64 `json:"edge_mb_per_s_per_core"`
 
 	WindowSeconds float64 `json:"window_s"`
+	// The measured window's wall clock, on the generator's own clock: the
+	// edge's /proc is sampled on the edge's machine (scripts/loadtest-fly), so
+	// these are what an offline capture is joined on.
+	WindowStartNS int64 `json:"window_start_unix_nano"`
+	WindowEndNS   int64 `json:"window_end_unix_nano"`
 }
 
 func (h *harness) step(sessions int, spec runSpec) (*stepResult, error) {
@@ -457,6 +549,12 @@ func (h *harness) step(sessions int, spec runSpec) (*stepResult, error) {
 	done := make(chan struct{})
 	go func() {
 		defer close(done)
+		// A remote edge (--server) runs on another host: there is no pid to
+		// read here, and its /proc is sampled by scripts/loadtest-fly/sampler.sh
+		// on the edge's own machine.
+		if h.pid <= 0 {
+			return
+		}
 		t := time.NewTicker(100 * time.Millisecond)
 		defer t.Stop()
 		for {
@@ -511,6 +609,8 @@ func (h *harness) step(sessions int, spec runSpec) (*stepResult, error) {
 		BytesOut:      lg.BytesOut,
 		BytesIn:       lg.BytesIn,
 		WindowSeconds: lg.WindowSeconds,
+		WindowStartNS: lg.WindowStartNS,
+		WindowEndNS:   lg.WindowEndNS,
 	}
 	mu.Lock()
 	st.EdgeCPUPercent, st.EdgeRSSKB, st.EdgePeakRSSKB, st.EdgeSyscallsPS, st.EdgeMBps = windowStats(samples, lg.WindowStartNS, lg.WindowEndNS)
@@ -536,11 +636,29 @@ func (h *harness) nodeNames() string {
 }
 
 // tunnelsHeld is the number of node tunnels the edge holds: the cardinality
-// of tunn:edge:<id>:nodes, the lease space.
+// of tunn:edge:<id>:nodes, the lease space. With a real Redis and no edge id
+// (--server without --edge-id) it counts the tunn:node:* leases instead,
+// which is the same number in a scratch store that holds only this run.
 func (h *harness) tunnelsHeld() int {
-	n, err := h.mr.SCard("tunn:edge:" + h.edgeID + ":nodes")
-	if err != nil {
-		return 0
+	if h.rdb == nil {
+		n, err := h.mr.SCard("tunn:edge:" + h.edgeID + ":nodes")
+		if err != nil {
+			return 0
+		}
+		return n
+	}
+	ctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
+	defer cancel()
+	if h.edgeID != "" {
+		n, err := h.rdb.SCard(ctx, "tunn:edge:"+h.edgeID+":nodes").Result()
+		if err == nil {
+			return int(n)
+		}
+	}
+	n := 0
+	iter := h.rdb.Scan(ctx, 0, "tunn:node:*", 100).Iterator()
+	for iter.Next(ctx) {
+		n++
 	}
 	return n
 }

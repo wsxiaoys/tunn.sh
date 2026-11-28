@@ -104,6 +104,13 @@ loadtest: build
 	CGO_ENABLED=0 $(GO) build -trimpath -o bin/loadtest ./cmd/loadtest
 	./bin/loadtest $(LOADTEST_ARGS)
 
+## loadtest-dist: build the Fly generator's binaries into dist/ (linux/amd64; the generator image scripts/loadtest-fly/Dockerfile copies them)
+.PHONY: loadtest-dist
+loadtest-dist:
+	mkdir -p $(DIST)
+	CGO_ENABLED=0 GOOS=linux GOARCH=amd64 $(GO) build -trimpath -o $(DIST)/loadgen-linux-amd64 ./cmd/loadgen
+	CGO_ENABLED=0 GOOS=linux GOARCH=amd64 $(GO) build -trimpath -o $(DIST)/loadtest-linux-amd64 ./cmd/loadtest
+
 ## preview: render the admin TUI to stdout without SSH (auto light/dark; PREVIEW_THEME=light|dark forces)
 .PHONY: preview
 preview:

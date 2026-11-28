@@ -15,6 +15,11 @@ web/app/playwright-report
 # files the image COPYs may reach the builder: the two unused tunn.sh-* binaries
 # are ~29 MB each and would otherwise upload to Fly's builder on every deploy.
 dist/*
+
+# The generator image (scripts/loadtest-fly/Dockerfile) shares this context and
+# COPYs these two; the server image itself uses none of them.
+!dist/loadgen-linux-amd64
+!dist/loadtest-linux-amd64
 !dist/tunn.sh-linux-amd64
 !dist/tunn-linux-amd64
 !dist/tunn-linux-arm64

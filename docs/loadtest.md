@@ -1,9 +1,10 @@
 # Edge load test — the local harness and the per-connection cost profile
 
-Status: **the local harness landed** (`cmd/loadtest`, `cmd/loadgen`, `make
-loadtest`). The measured capacity table on a named Fly instance is the
-follow-up card (t_e4a7ebd1); this document is the platform-independent half:
-what one relayed session costs the edge, in CPU, RSS and syscalls.
+Status: **both halves landed** (2026-11-28). The local harness and the
+platform-independent cost profile are first — one relayed session's CPU, RSS and
+syscalls, measured on loopback. The table measured on the named instance the
+cost model assumes, `shared-cpu-1x` / 256 MB, with the generator on a second Fly
+Machine, is the section "The measured table" below.
 
 ## Why
 
@@ -144,15 +145,139 @@ slightly cheaper per MB because the SSH/relay per-message overhead is amortised.
   add almost nothing measurable: the 4 held tunnels cost no visible CPU or RSS,
   the lease refresh (`leaseRefresh = 10 s`) being off the hot path.
 
+## The measured table: a `shared-cpu-1x` / 256 MB edge on Fly
+
+Measured 2026-11-28 in `nrt`, on throwaway apps that were destroyed afterwards.
+`tunn-load` (the edge under test) and `tunn-load-gen` (the generator) are two
+apps on two separate Machines, so the generator's CPU never lands in the number
+being measured. Neither is `tunn.sh`, and neither shares `tunn.sh`'s Redis: a
+second edge on the production store would subscribe to the same room bus and
+write into the same `tunn:node:*` / `tunn:edge:*` lease space. The scratch
+Redis is its own Upstash database (`--disable-eviction --no-replicas`, `nrt`).
+
+| where | what |
+| --- | --- |
+| edge under test | `tunn-load`, `shared-cpu-1x` / 256 MB, `nrt` — `.prod/fly.load.toml` |
+| generator | `tunn-load-gen`, `shared-cpu-8x` / 2 GB, `nrt`, its own Machine — holds the 4 node tunnels and drives `cmd/loadgen`; `.prod/fly.load-gen.toml` + `scripts/loadtest-fly/Dockerfile` |
+| sampler | `scripts/loadtest-fly/sampler.sh` run **on the edge's Machine**, reading `/proc/<edge>/stat`, `status` and `io` once a second |
+
+The two Machines ping each other in 0.8 ms with 0 % loss. The edge ran the
+production server image, built from this tree with `--session-rate 0`: the
+per-session rate limit is policy, and this table is about the relay's cost. The
+harness ran in its remote shape (`--redis <scratch> --server
+tunn-load.internal:2222`), so the room lives in the scratch Redis, the nodes
+dial the edge over the private 6PN network, and the edge's CPU, RSS and syscalls
+come from the sampler on the edge's own Machine. The generator's measured
+windows and the sampler's samples are joined afterwards on the generator's
+window timestamps, which both halves carry.
+
+### Sessions (4 node tunnels, `--packet 4096`, 10 s warmup + 30 s window)
+
+| sessions | tunnels held | MB/s | packets/s | CPU% | CPU%/session | RSS MB | syscalls/s |
+| ---: | ---: | ---: | ---: | ---: | ---: | ---: | ---: |
+| 1 | 4 | 34.3 | 8 382 | 36.9 | 36.9 | 24.5 | 10 366 |
+| 2 | 4 | 5.6 | 1 360 | 5.1 | 2.5 | 30.5 | 1 606 |
+| 4 | 4 | 6.8 | 1 650 | 5.4 | 1.3 | 35.2 | 1 905 |
+| 8 | 4 | 6.9 | 1 695 | 5.1 | 0.6 | 65.7 | 2 042 |
+| 16 | 4 | 6.6 | 1 615 | 4.9 | 0.3 | 113.2 | 2 034 |
+
+`MB/s` and `packets/s` are the generator's payload, both directions, one frame
+counted per `--packet` bytes; `CPU%` is the edge process's own `utime+stime` as a
+percentage of **one core**; `RSS` is its `VmRSS`; `syscalls/s` is its
+`read`+`write`. The edge's own `rchar+wchar` over the same windows agrees with
+the generator's tally at the expected ~2× (68.6/70.7, 11.2/11.4, 13.6/13.7,
+13.8/14.4, 13.2/13.5 MB/s, sampler first) — two independent readings of the same
+traffic.
+
+The 1-session row is the exception: it started while the Machine still had burst
+credit (below), so while the whole row averages 34.3 MB/s, the first ~22 s of it
+ran at ~74 MB/s and the rest at ~6 MB/s. From 2 sessions on, the table is the
+steady state.
+
+The peak `VmHWM` over all the runs on that Machine was 130 MB, against the
+instance's 256 MB: memory is not what an edge runs out of.
+
+### What sets the ceiling: the instance's CPU quota, not the relay
+
+Fly gives a `shared` vCPU a quota of **5 ms every 80 ms — 6.25 % of a core** —
+plus a burst balance it may spend above that: 5 s at first boot, up to 500 s
+accumulated while idle ([CPU
+Performance](https://docs.fly.io/machines/cpu-performance)). The edge's own
+`/proc/stat`, sampled once a second during the same run, is that mechanism seen
+from inside the Machine:
+
+| phase | busy % | idle % | steal % |
+| --- | ---: | ---: | ---: |
+| the first ~25 s (credit left) | 77–87 | 13–16 | ~1 |
+| the rest of the run | 5–8 | 0–20 | **~92** |
+
+`steal` is time the vCPU was runnable but not scheduled. The Machine is not
+waiting on anything — it is throttled. The relay's cost is AEAD and copies, all
+CPU, so at 6.25 % of a core it moves 6.25 % of what it moves at 100 %, which is
+what the table shows and why the table stops scaling past two sessions: 16
+sessions share the same throttled core as 2.
+
+Nothing else on the Machine is close to its limit, which is what makes this a
+CPU-quota measurement rather than a resource-collapse story. RSS peaks at 113 MB
+of 256 MB; the edge's own io is 13–20 MB/s; the generator's 8 vCPUs were 2–3 %
+busy (22 % during the burst); and a plain `nc` transfer between the same two
+Machines moved 300 MB in 1 s, so the private network is not the constraint.
+
+**The burst is what a bursty edge actually gets.** With credit left, the same
+sampler measured the edge at **77 % CPU and 148.5 MB/s of its own io — ≈ 74 MB/s
+of payload, 21 600 syscalls/s — for ~25 s**, and the first ramp run on a freshly
+deployed Machine held 67–94 MB/s of payload across two whole 30 s windows before
+dropping to 7.6–8.4 MB/s for the rest of the run.
+
+### Run-to-run spread
+
+Four ramps of the same shape, same apps, same region, payload MB/s per session
+count:
+
+| ramp | 1 | 2 | 4 | 8 | 16 |
+| --- | ---: | ---: | ---: | ---: | ---: |
+| fresh Machine, credit full | 67.3 | 93.6 | 7.6 | 8.1 | 8.4 |
+| 3 min after the previous ramp | 5.9 | 7.8 | 9.1 | 10.3 | 10.8 |
+| 2 min after that | 6.5 | 7.3 | 9.1 | 9.6 | 9.9 |
+| 10 min idle (the table above) | 34.3 | 5.6 | 6.8 | 6.9 | 6.6 |
+
+The steady rows move by up to ~40 % between runs: a shared vCPU reports `steal`
+for other tenants competing on the host as well as for its own throttling (Fly's
+docs say so), so the number is what this instance class does, not what one
+Machine will do at any hour. The burst is what varies most, and it varies with
+the credit balance rather than with the host.
+
+### Sizing an edge from this
+
+- **`shared-cpu-1x` sustains ~6–11 MB/s of relayed payload**, because 6.25 % of
+  a core is all it may use and the relay needs ~1 % of a core per MB/s. That is
+  2 000–2 600 frames/s of full-tilt 4 KiB traffic — far more than the
+  interactive SSH traffic an edge actually carries, far less than a saturating
+  bulk copy.
+- **A single session costs ~1 % of a core per MB/s too** (36.9 % of a core for
+  the one session at 34.3 MB/s): there is no meaningful fixed per-session CPU
+  below the noise, as the local profile also found. Per-session cost is total
+  CPU ÷ sessions, so the `CPU%/session` column is only a restatement of the
+  total against the throttle.
+- **Burst credits cover a spike, not a load**: ~25 s at 70–90 MB/s after a short
+  idle, up to minutes of it after a long one. The production shape — a handful
+  of interactive sessions with occasional `scp` — lives inside the credit; a
+  continuously saturating relay does not.
+- **To sustain throughput, buy cores, not memory.** One dedicated core
+  (`performance-1x`) holds ~150 MB/s continuously; `shared-cpu-Nx` grants
+  N × 6.25 % of one, so `shared-cpu-4x` is the cheapest way to hold ~25 MB/s
+  continuously and `performance-1x` the cheapest way past that. 256 MB is not
+  the binding constraint at any of these sizes: ~24 MB idle plus ~5.5 MB per
+  held session.
+
 ## What this does not measure
 
 - **A network.** Loopback has no RTT, no loss and no MSS limit, so a session
   here is far faster than a real one and the millisecond-level scheduling a
   real edge sees is absent.
-- **A named instance.** These are the costs of this host's cores; the table for
-  `shared-cpu-1x` / 256 MB, measured with the generator on a separate Fly
-  machine, is the follow-up card. This profile is the platform-independent
-  input to it.
+- **A named instance.** The Fly table above is one region and one instance
+  size, measured once on one host; other sizes are other CPU allowances, not
+  other relay code, and the run-to-run spread above is the honest error bar.
 - **The inter-edge splice.** One edge, nodes held locally: the local fast path
   only. The inter-edge hop doubles the relay work on the holding edge and adds
   a second edge's cost; it is not in these numbers.
@@ -173,4 +298,34 @@ CGO_ENABLED=0 go build -o bin/loadtest ./cmd/loadtest
 ./bin/loadtest --steps 4 --nodes 4 --packet 65536 \
                --warmup 3s --duration 6s --cpu-target 1000 \
                --quiet --json /tmp/window.json
+```
+
+The Fly half — two throwaway apps, the generator on its own Machine, and the
+sampler on the edge's — reproduced end to end:
+
+```sh
+make dist loadtest-dist                 # the server image and the generator image
+
+fly apps create tunn-load     --org <org>
+fly apps create tunn-load-gen --org <org>
+fly redis create -n tunn-load-redis --region nrt --disable-eviction --no-replicas
+ssh-keygen -t ed25519 -N '' -f /tmp/load/host_ed25519 -C host@loadtest
+fly secrets set --app tunn-load \
+  TUNN_REDIS_URL='redis://default:…@fly-tunn-load-redis.upstash.io:6379' \
+  TUNN_HOST_KEY="$(cat /tmp/load/host_ed25519)"
+fly secrets set --app tunn-load-gen \
+  TUNN_REDIS_URL='redis://default:…@fly-tunn-load-redis.upstash.io:6379'
+
+fly deploy -c .prod/fly.load.toml     --app tunn-load     --depot=false
+fly deploy -c .prod/fly.load-gen.toml --app tunn-load-gen --depot=false
+
+# the edge's own /proc, once a second, stamped with this host's clock on arrival
+fly ssh console -a tunn-load -C 'sh -s auto 1' \
+  < scripts/loadtest-fly/sampler.sh | while IFS= read -r l; do
+      printf '%s %s\n' "$(date +%s.%N)" "$l"; done > samples.txt &
+
+fly ssh console -a tunn-load-gen -C 'generator.sh ramp' > ramp.log
+
+fly apps destroy tunn-load tunn-load-gen
+fly redis destroy tunn-load-redis -y
 ```
