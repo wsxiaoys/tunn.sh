@@ -264,12 +264,20 @@ Each phase ships on its own and is useful without the next.
 - Render the snapshot as a read-only graph: edges (grouped by region), nodes on
   each, rooms, splice links weighted by stream count (bytes come from Fly's
   edge metrics, not the snapshot).
-- Drive refresh from the existing event bus: `Mesh.Watch()` already wakes UIs
-  on `node.online` / `node.offline` / `room.changed`; the stats tick adds a
-  periodic wake. Node moves are instant, counters update every 10 s.
-- Surface: either `tunn top` (a TUI over `ssh tunn.sh`) or an operator page on
-  the existing web surface, pushed over the existing authenticated WebSocket
-  control channel (`webproto.PathControl`) — not a new endpoint.
+- Drive refresh from the **in-process** event bus: `Mesh.Watch()`
+  (`internal/mesh/events.go`) wakes UIs on `node.online` / `node.offline` /
+  `room.changed`, which reach the edge over Redis pub/sub on `tunn:events`
+  (`redisBus`). It is the local seam, not Redis itself, but Redis is what
+  feeds it — the same Redis as the stats keys. Note `refresh()` renews leases
+  **without** publishing, so the stats tick must call the mesh's `publish()`
+  explicitly to wake the panel every 10 s; node moves stay instant.
+- Surface: either `tunn top` (a TUI over `ssh tunn.sh`) or a web page. The
+  web page reuses the existing control WebSocket (`webproto.PathControl`)
+  only for the **room-scoped** view that socket is already authenticated for:
+  `signIn` is a room device and `RoomView` is that room's nodes. A
+  **fleet-wide operator** view does not fit that identity model — it needs the
+  operator key (open question 1) on its own authenticated channel/message
+  type, never a public endpoint.
 - Optional additions to the record: per-peer splice dial RTT (the inter-edge
   pool already times dials), per-room stream counts for the operator view.
 - No history, no alerting. A short in-memory window for sparklines at most.
@@ -322,7 +330,7 @@ and focuses on what Fly cannot see — live streams, splices, node counts.
 | Crash handling | TTL expiry (30 s), same as leases | explicit deregistration can't run when an edge dies |
 | Byte counters | per-interval deltas | cumulative counters need per-boot epochs to diff across restarts; the panel only needs rates |
 | Room-scoped counters | in the node lease | room ids in the fleet record would leak cross-room data to anyone reading it |
-| Live updates | existing event bus + WebSocket control channel | SSE or a new endpoint is a second auth surface |
+| Live updates | in-process event bus (fed by Redis pub/sub) + the control WebSocket for the room view; a separate operator channel for the fleet view | SSE or a new public endpoint is a second auth surface |
 | Fleet health | Fly's built-in metrics + managed Grafana, first; custom `tunn_*` endpoint deferred | a hand-built time-series backend and UI, or an OTel SDK with no consumer |
 | Metric labels | `edge_id`, `region`, reason enums only | per-room/stream labels explode cardinality and leak room data into the metrics pipeline |
 
