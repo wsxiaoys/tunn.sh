@@ -131,8 +131,8 @@ const AutoPort = 7443
 
 // ResolveAddr returns the inter-edge address to bind and advertise for the
 // setting addr: addr itself, unless it is Auto (M11-D26). Auto resolves to
-// the host's single unique-local IPv6 address (fc00::/7, an IANA range; on
-// Fly it is the 6PN address) on AutoPort, taken from interfaceAddrs
+// the host's single unique-local IPv6 address (fc00::/7, an IANA range) on
+// AutoPort, taken from interfaceAddrs
 // (net.InterfaceAddrs outside tests). Loopback, link-local and IPv4
 // addresses are never candidates. Zero or several candidates is an error
 // naming the explicit form: Auto refuses rather than guesses.

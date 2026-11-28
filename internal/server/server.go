@@ -57,7 +57,7 @@ type Config struct {
 	WebOrigins  []string // allowed page origins (default: AppURL's origin)
 	AppURL      string   // the page, e.g. "https://app.tunn.sh" (pairing links)
 	RelayURL    string   // how the page reaches the relay, e.g. "wss://relay.tunn.sh"
-	WebIPHeader string   // client IP header from a trusted proxy, e.g. "Fly-Client-IP"
+	WebIPHeader string   // client IP header from a trusted proxy, e.g. "X-Real-IP"
 }
 
 // The hosted page and relay. A pairing link names the relay only when it

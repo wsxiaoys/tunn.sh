@@ -12,7 +12,7 @@ FROM --platform=linux/amd64 alpine:3.22
 
 # OCI labels, so an image names its source however it was built. CI's
 # docker/metadata-action passes --label flags that override every one of these;
-# a `fly deploy` build has no metadata-action, so it passes
+# a plain `docker build` has no metadata-action, so it passes
 # `--build-arg GIT_SHA=$(git rev-parse HEAD)` (and optionally VERSION) instead.
 ARG GIT_SHA=""
 ARG VERSION=""

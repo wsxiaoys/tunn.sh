@@ -104,9 +104,9 @@ const (
 //
 // Measured envelope (TestConnectRedisSilentConns): the boot survives Redis
 // staying silent on two fresh connections (~3.1 s) and exits after the
-// third, ~6.6 s of silence; past that the platform's restart (Fly, ~4 s) is
-// the next layer, as on nrt on 2026-11-28, which exited on two boots in a
-// row. That exit read "read tcp …: i/o timeout", but the string does not
+// third, ~6.6 s of silence; past that the platform's restart is the next
+// layer, as observed in production, which exited on two boots in a row.
+// That exit read "read tcp …: i/o timeout", but the string does not
 // mean the 5 s socket timeout fired: the socket deadline is the earlier of
 // the context's and ReadTimeout, so an attempt budget's expiry reads the
 // same.

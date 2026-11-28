@@ -88,15 +88,15 @@ func TestResolveAddrExplicitVerbatim(t *testing.T) {
 	}
 }
 
-// auto on the measured prod interface set: two container-local IPv4s, one
-// ULA (the 6PN address), a link-local and loopback. The ULA is used.
+// auto on a representative interface set: two container-local IPv4s, one
+// ULA, a link-local and loopback. The ULA is used.
 func TestResolveAddrAutoSingleULA(t *testing.T) {
 	got, err := ResolveAddr(Auto, interfaceAddrs(t,
 		"127.0.0.1/8", "::1/128",
-		"172.19.5.178/29", "172.19.5.179/29",
-		"fdaa:1f:24f3:a7b:543:14f3:5d2e:2/112",
+		"10.1.2.3/29", "10.1.2.4/29",
+		"fd00:abcd::5/112",
 		"fe80::1:2ff:fe03:405/64"))
-	if want := "[fdaa:1f:24f3:a7b:543:14f3:5d2e:2]:7443"; err != nil || got != want {
+	if want := "[fd00:abcd::5]:7443"; err != nil || got != want {
 		t.Fatalf("ResolveAddr(auto) = %q, %v; want %q", got, err, want)
 	}
 	if err := CheckAddr(got); err != nil {
@@ -110,7 +110,7 @@ func TestResolveAddrAutoRefused(t *testing.T) {
 	for name, cidrs := range map[string][]string{
 		"zero ULA":  {"::1/128", "fe80::1/64", "2001:db8::1/64"},
 		"two ULAs":  {"fdaa:0:1::2/112", "fd00:abcd::5/64"},
-		"IPv4 only": {"127.0.0.1/8", "10.0.0.5/24", "172.19.5.178/29"},
+		"IPv4 only": {"127.0.0.1/8", "10.0.0.5/24", "172.16.0.9/24"},
 	} {
 		got, err := ResolveAddr(Auto, interfaceAddrs(t, cidrs...))
 		if err == nil || !strings.Contains(err.Error(), "--edge-addr HOST:PORT") {

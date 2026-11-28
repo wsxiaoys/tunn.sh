@@ -9,7 +9,7 @@ import (
 const (
 	// drainTimeout bounds how long a draining edge waits for its live
 	// streams to end. It must stay comfortably under the platform's
-	// kill_timeout (operator config — .prod/fly.toml), the grace period
+	// kill_timeout (operator config), the grace period
 	// between SIGTERM and SIGKILL: drainTimeout plus leaseReleaseTimeout
 	// must leave room for the process to exit on its own.
 	drainTimeout = 8 * time.Second

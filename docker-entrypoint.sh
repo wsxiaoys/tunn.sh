@@ -2,8 +2,7 @@
 # tunn.sh container entrypoint.
 #
 # Everything the server needs to know about its deployment is an environment
-# variable, so the same image runs on Fly, Railway or a plain VPS with no
-# rebuild:
+# variable, so the same image runs on any host with no rebuild:
 #
 #   TUNN_PUBLIC   host[:port] clients use to reach this server (default tunn.sh)
 #   TUNN_ADDR     listen address (default :2222)
@@ -16,19 +15,18 @@
 #   TUNN_CLIENTS  directory of tunn-<os>-<arch> clients (default: image path)
 #   TUNN_EDGE_ADDR this machine's private inter-edge HOST:PORT, bound and
 #                 advertised verbatim, or "auto": the host's single ULA IPv6
-#                 address (fc00::/7; on Fly, the 6PN address) on :7443, so
-#                 one fleet-wide value serves every machine; never a
-#                 wildcard, needs TUNN_REDIS_URL; unset = no listener
+#                 address (fc00::/7) on :7443, so one fleet-wide value serves
+#                 every machine; never a wildcard, needs TUNN_REDIS_URL;
+#                 unset = no listener
 #   TUNN_EDGE_REGION this machine's region, shown on the nodes whose tunnel it
-#                 holds (default: FLY_REGION, which Fly sets on every
-#                 machine; unset = none shown); used with TUNN_REDIS_URL only
+#                 holds (unset = none shown); used with TUNN_REDIS_URL only
 #
 # relay.tunn.sh (browsers, PLAN-M4):
 #   TUNN_WEB_ADDR       relay HTTP listen address (default :8080; empty = off)
 #   TUNN_APP_URL        the web app pairing links point to (default https://app.tunn.sh)
 #   TUNN_RELAY_URL      how the web app reaches the relay (default wss://relay.tunn.sh)
 #   TUNN_WEB_ORIGIN     comma-separated allowed page origins (default: TUNN_APP_URL's)
-#   TUNN_WEB_IP_HEADER  client IP header set by the proxy (Fly: Fly-Client-IP)
+#   TUNN_WEB_IP_HEADER  client IP header set by the proxy (e.g. X-Real-IP)
 #
 # `--public` is the one flag that cannot be guessed: it is printed in every
 # `ssh -J` command and baked into the bootstrapper that nodes pipe to `sh`.
@@ -73,7 +71,7 @@ set -- --web-addr "${TUNN_WEB_ADDR-:8080}" "$@"
 [ -n "${TUNN_WEB_ORIGIN:-}" ] && set -- --web-origin "$TUNN_WEB_ORIGIN" "$@"
 [ -n "${TUNN_WEB_IP_HEADER:-}" ] && set -- --web-ip-header "$TUNN_WEB_IP_HEADER" "$@"
 [ -n "${TUNN_EDGE_ADDR:-}" ] && set -- --edge-addr "$TUNN_EDGE_ADDR" "$@"
-edge_region="${TUNN_EDGE_REGION:-${FLY_REGION:-}}"
+edge_region="${TUNN_EDGE_REGION:-}"
 [ -n "$edge_region" ] && set -- --edge-region "$edge_region" "$@"
 
 # An inline host key needs no file: the server reads TUNN_HOST_KEY itself, so

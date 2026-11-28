@@ -34,7 +34,7 @@ func main() {
 		appURL     = flag.String("app-url", server.DefaultAppURL, "the web app pairing links point to")
 		relayURL   = flag.String("relay-url", server.DefaultRelayURL, "how the web app reaches --web-addr (put in pairing links when not the default)")
 		webOrigins = flag.String("web-origin", "", "comma-separated page origins allowed on the relay (default: --app-url's origin)")
-		webIP      = flag.String("web-ip-header", "", `trusted proxy header with the client IP, e.g. "Fly-Client-IP"`)
+		webIP      = flag.String("web-ip-header", "", `trusted proxy header with the client IP, e.g. "X-Real-IP"`)
 
 		edgeAddr   = flag.String("edge-addr", "", `this edge's private inter-edge HOST:PORT, bound and advertised verbatim, or "auto" for this host's single ULA IPv6 address (fc00::/7) on :7443; never a wildcard, needs TUNN_REDIS_URL ("" = no listener)`)
 		edgeRegion = flag.String("edge-region", "", `this edge's region, shown on the nodes whose tunnel it holds, e.g. "sin"; used with TUNN_REDIS_URL only ("" = none shown)`)

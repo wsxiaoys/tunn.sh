@@ -46,7 +46,7 @@ type Config struct {
 	Origins []string // allowed page origins, e.g. "https://app.tunn.sh"; "*" allows any (dev only)
 	Jump    string   // `ssh -J` host shown in the room view
 	// IPHeader names a header holding the client IP set by a trusted proxy
-	// (e.g. "Fly-Client-IP"); empty uses the TCP peer address.
+	// (e.g. "X-Real-IP"); empty uses the TCP peer address.
 	IPHeader string
 	// SSHAddr is the local SSH service an authenticated root upgrade dials
 	// (M-ssh-443), e.g. "127.0.0.1:2222"; empty disables the :443 SSH path.
