@@ -97,6 +97,13 @@ yamux-interop:
 e2e:
 	$(GO) test ./e2e/ -count=1 -v
 
+## loadtest: build the load harness and run the local edge load test (no Fly account)
+.PHONY: loadtest
+loadtest: build
+	CGO_ENABLED=0 $(GO) build -trimpath -o bin/loadgen ./cmd/loadgen
+	CGO_ENABLED=0 $(GO) build -trimpath -o bin/loadtest ./cmd/loadtest
+	./bin/loadtest $(LOADTEST_ARGS)
+
 ## preview: render the admin TUI to stdout without SSH (auto light/dark; PREVIEW_THEME=light|dark forces)
 .PHONY: preview
 preview:
