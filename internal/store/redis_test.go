@@ -8,6 +8,7 @@ import (
 	"io"
 	"net"
 	"strings"
+	"sync/atomic"
 	"syscall"
 	"testing"
 	"time"
@@ -292,25 +293,26 @@ func TestReadWithRetryHonoursCallerContext(t *testing.T) {
 	}
 }
 
-// stallFirstConn listens on loopback in front of the Redis at target. The
-// first connection it accepts is held open and never answered — Redis
+// stallConns listens on loopback in front of the Redis at target. The first
+// silent connections it accepts are held open and never sent a byte — Redis
 // reachable but silent, as in a burst at boot — and every later connection
-// is passed through to target.
-func stallFirstConn(t *testing.T, target string) string {
+// is passed through to target. accepted counts the connections accepted.
+func stallConns(t *testing.T, target string, silent int32) (addr string, accepted *atomic.Int32) {
 	t.Helper()
 	ln, err := net.Listen("tcp", "127.0.0.1:0")
 	if err != nil {
 		t.Fatal(err)
 	}
 	t.Cleanup(func() { ln.Close() })
+	accepted = new(atomic.Int32)
 	go func() {
-		for first := true; ; first = false {
+		for {
 			c, err := ln.Accept()
 			if err != nil {
 				return
 			}
 			t.Cleanup(func() { c.Close() })
-			if first {
+			if accepted.Add(1) <= silent {
 				go io.Copy(io.Discard, c)
 				continue
 			}
@@ -326,20 +328,50 @@ func stallFirstConn(t *testing.T, target string) string {
 			}()
 		}
 	}()
-	return ln.Addr().String()
+	return ln.Addr().String(), accepted
 }
 
-// ConnectRedis's boot check is retried like a store read: a first
-// connection Redis never answers costs one attempt, not the boot.
-func TestConnectRedisRetriesSilentFirstConn(t *testing.T) {
-	mr := miniredis.RunT(t)
-	addr := stallFirstConn(t, mr.Addr())
-	start := time.Now()
-	c, err := ConnectRedis("redis://" + addr)
-	took := time.Since(start)
-	if err != nil {
-		t.Fatalf("ConnectRedis with a silent first connection failed after %v: %v", took, err)
+// ConnectRedis's boot check is retried like a store read, so it survives
+// Redis staying silent on up to two fresh connections and gives up on the
+// third, after about 6.6 s (1 s + 2 s + 3 s budgets plus jitter), with the
+// same error prod logged on nrt on 2026-11-28: a per-attempt expiry surfaces
+// as "read tcp …: i/o timeout", not as a context error. The lower bounds are
+// the attempt budgets; the upper bounds only leave room for a loaded machine.
+func TestConnectRedisSilentConns(t *testing.T) {
+	for _, tc := range []struct {
+		silent   int32
+		ok       bool
+		accepted int32
+		min, max time.Duration
+	}{
+		{silent: 1, ok: true, accepted: 2, min: time.Second, max: 2500 * time.Millisecond},
+		{silent: 2, ok: true, accepted: 3, min: 3 * time.Second, max: 5 * time.Second},
+		{silent: 3, ok: false, accepted: 3, min: 6 * time.Second, max: 9 * time.Second},
+	} {
+		t.Run(fmt.Sprintf("silent=%d", tc.silent), func(t *testing.T) {
+			t.Parallel()
+			mr := miniredis.RunT(t)
+			addr, accepted := stallConns(t, mr.Addr(), tc.silent)
+			start := time.Now()
+			c, err := ConnectRedis("redis://" + addr)
+			took := time.Since(start)
+			if c != nil {
+				defer c.Close()
+			}
+			t.Logf("took %v, %d connections, err %v", took, accepted.Load(), err)
+			if tc.ok && err != nil {
+				t.Fatalf("ConnectRedis failed after %v: %v", took, err)
+			}
+			var netErr net.Error
+			if !tc.ok && (err == nil || !errors.As(err, &netErr) || !netErr.Timeout() || !strings.Contains(err.Error(), "read tcp")) {
+				t.Fatalf("ConnectRedis = %v after %v; want a read i/o timeout", err, took)
+			}
+			if n := accepted.Load(); n != tc.accepted {
+				t.Errorf("%d connections accepted, want %d", n, tc.accepted)
+			}
+			if took < tc.min || took > tc.max {
+				t.Errorf("took %v, want %v–%v", took, tc.min, tc.max)
+			}
+		})
 	}
-	defer c.Close()
-	t.Logf("connected after %v", took)
 }

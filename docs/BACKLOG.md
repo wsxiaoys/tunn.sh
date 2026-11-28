@@ -580,6 +580,35 @@ attempts).
 
 ---
 
+## Boot Redis budget (PLAN-M11 / Phase 4 follow-up)
+
+On 2026-11-28 `nrt` exited at boot twice in a row with `startup: redis: read
+tcp […]:57564->[fdaa:1f:24f3:0:1::4]:6379: i/o timeout`, on an image whose
+`store.ConnectRedis` already retries its `Ping` through `readWithRetry`; Fly
+restarted it and it was healthy about 4 s later. The suspicion was that a
+connection-level stall escaped the 1/2/3 s attempt budgets and hit the 5 s
+socket timeout. Measured, it does not: a proxy that accepts and never sends a
+byte (`TestConnectRedisSilentConns`, `internal/store`) shows the handshake
+read is bounded by each attempt's budget. Redis silent on the first fresh
+connection → connected at ~1.1 s (2 connections); on the first two → ~3.1 s
+(3); on all three → exit at ~6.6 s (3) with the prod error string. go-redis
+sets the socket deadline to the earlier of the context's and `ReadTimeout`, so
+an attempt budget's expiry reads as a `net` `i/o timeout` too. So `nrt` saw
+Redis silent for ~6.5 s on three fresh connections, on each of two boots.
+Suspected cause: a rolling deploy reconnecting every edge at once.
+
+Option: give the boot its own, longer budget (its own constant, not
+`redisTimeout`), e.g. per-attempt 1/2/3/4/5 s, ≈ 16 s worst case, so a boot
+rides out a longer silence. Declined for now: exiting fast and letting the
+platform restart the machine already recovered `nrt` in seconds, and a wider
+window only makes the exit on a real outage slower. Trigger: boots failing
+often enough that the restart loop itself costs more than a longer wait.
+
+Related: `internal/store/redis.go` (`ConnectRedis`, `readWithRetry`); the
+retry-policy entry above.
+
+---
+
 ## Splice write path: flush interval and per-kind buffers (PLAN-M11 follow-up)
 
 LiveKit's config names two bounds we leave implicit: a write-coalescing window
