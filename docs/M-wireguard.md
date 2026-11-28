@@ -1,7 +1,7 @@
 # M-wireguard — WireGuard Mesh as a Room Mode
 
 Status: **draft / unscheduled** (isolated design roadmap; no milestone number
-yet). Sibling to [`M-edge-network.md`](M-edge-network.md).
+yet). Sibling to [`archive/M-edge-network.md`](archive/M-edge-network.md).
 
 **In one line:** give a tunn.sh room an optional L3 mode over WireGuard — a
 machine's **SSH ed25519 key is its network identity**, so root machines

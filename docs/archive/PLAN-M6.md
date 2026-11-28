@@ -2,7 +2,7 @@
 
 > **Archived.** M6 shipped: the static landing page at tunn.sh and the
 > `web/app` + `web/site` split. Kept for history. There is no active milestone
-> plan right now; [`../M-edge-network.md`](../M-edge-network.md) is a draft,
+> plan right now; [`M-edge-network.md`](M-edge-network.md) is a draft,
 > unscheduled roadmap.
 
 No backward compatibility (as in M2–M5): this is a new surface plus a clean

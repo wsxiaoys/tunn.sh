@@ -3,7 +3,7 @@
 > **Archived.** M7 shipped: a machine joins a room as a node with a short
 > `connect --code` invite — the browser pairing flow, extended to nodes. Kept
 > for history. There is no active milestone plan right now;
-> [`../M-edge-network.md`](../M-edge-network.md) is a draft, unscheduled
+> [`M-edge-network.md`](M-edge-network.md) is a draft, unscheduled
 > roadmap.
 
 No backward compatibility (as in M2–M6): the ssh surface is a developing

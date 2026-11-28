@@ -212,7 +212,7 @@ callers to a live but wrong edge; or ghost leases surfacing as user-visible
 phantoms beyond the display-only phantom M11-D27 already accepts. Not a task
 until one of those is observed.
 
-Related: `docs/PLAN-M10.md` §5, `docs/PLAN-M11.md` M11.5.
+Related: `docs/archive/PLAN-M10.md` §5, `docs/archive/PLAN-M11.md` M11.5.
 
 ---
 
@@ -232,7 +232,7 @@ Related: `internal/node/session.go` (`pty.StartWithSize`).
 ## Tell a revoked caller why its session closed (node client)
 
 Revoking a caller's key closes its live `ssh -J` / `-L` / `tunn.sh open`
-session at the edge that granted it (`docs/PLAN-M11.md` M11-D30). The caller
+session at the edge that granted it (`docs/archive/PLAN-M11.md` M11-D30). The caller
 sees only `Connection to … closed by remote host.`, like a network drop,
 because the edge carries the encrypted inner session and can only close it.
 A node-side `SSH_MSG_DISCONNECT` with a reason ("key revoked") would tell the
@@ -241,7 +241,7 @@ connection's key (the `fp` permission records it) and disconnect those whose
 key it drops. A nicety, not a gap: the edge already enforces the revocation.
 Ships through the self-upgrade path like any node-client change.
 
-Related: `docs/PLAN-M11.md` M11-D30; e2e `TestSpliceCallerRevocation`.
+Related: `docs/archive/PLAN-M11.md` M11-D30; e2e `TestSpliceCallerRevocation`.
 
 ---
 
@@ -255,7 +255,7 @@ and cross-region throughput can be measured. The node ↔ edge leg keeps the
 default window, so it can still cap a spliced stream before the inter-edge
 hop does. Raising that one is a node-client change.
 
-Related: `docs/PLAN-M11.md` M11-D20, §2.3 (backpressure).
+Related: `docs/archive/PLAN-M11.md` M11-D20, §2.3 (backpressure).
 
 ---
 
@@ -270,7 +270,7 @@ bulk copies through tunn.sh ever matter, the levers are the node ↔ edge and
 nested-SSH windows, not the inter-edge hop. Trigger: a user complaint about
 `scp`/`rsync` speed through a node.
 
-Related: `docs/PLAN-M11.md` M11.5 (verified by hand), M11-D20.
+Related: `docs/archive/PLAN-M11.md` M11.5 (verified by hand), M11-D20.
 
 ---
 
@@ -288,7 +288,7 @@ named instance size. Trigger: M11.5, which already stands up the second machine
 and tunes the lease TTL. Packets/s matters to us more than bytes/s: our cost is
 syscalls, not parsing.
 
-Related: `docs/PLAN-M11.md` M11.5.
+Related: `docs/archive/PLAN-M11.md` M11.5.
 Source: LiveKit self-hosting — <https://docs.livekit.io/transport/self-hosting/>,
 benchmarks <https://docs.livekit.io/transport/self-hosting/benchmark/>.
 
@@ -305,7 +305,7 @@ placement policy once there is a choice: prefer an edge that already holds the
 target, then the least loaded edge in the caller's region. Trigger: Phase 4,
 when there is more than one edge to choose between.
 
-Related: `docs/M-edge-network.md` §4; `docs/PLAN-M11.md` §1.1.
+Related: `docs/archive/M-edge-network.md` §4; `docs/archive/PLAN-M11.md` §1.1.
 Source: LiveKit self-hosting — <https://docs.livekit.io/transport/self-hosting/>,
 distributed <https://docs.livekit.io/transport/self-hosting/distributed/>.
 
@@ -334,7 +334,7 @@ on check state. Trigger: a user-visible complaint about refused connects
 during deploys, or a deploy cadence that makes drains with live sessions
 common.
 
-Related: `docs/M-edge-network.md` Phase 4 (graceful drain);
+Related: `docs/archive/M-edge-network.md` Phase 4 (graceful drain);
 `internal/server/drain.go`.
 
 ---
@@ -347,7 +347,7 @@ room directory cannot be read, but the page's error switch (`App.tsx`
 blip needs a manual reload. Intent: treat `unavailable` like a dropped
 connection and reuse the existing `connecting` retry-with-backoff path.
 
-Related: `docs/PLAN-M11.md` M11-D29; `web/app/src/views/App.tsx`.
+Related: `docs/archive/PLAN-M11.md` M11-D29; `web/app/src/views/App.tsx`.
 
 ---
 
@@ -355,8 +355,8 @@ Related: `docs/PLAN-M11.md` M11-D29; `web/app/src/views/App.tsx`.
 
 Our ports are scattered: `:22` (raw SSH) and the relay's `:443`/`:8080` in the
 operator runbook (`.prod/DEPLOY.md`), the SSH-over-443 path in
-`docs/M-ssh-443.md`, and the inter-edge `:7443` only in `docs/PLAN-M11.md`
-(M11-D5) and `docs/M-edge-network.md`. There is no single list, and the runbook
+`docs/M-ssh-443.md`, and the inter-edge `:7443` only in `docs/archive/PLAN-M11.md`
+(M11-D5) and `docs/archive/M-edge-network.md`. There is no single list, and the runbook
 says nothing about firewall rules. LiveKit keeps a dedicated page of required
 ports and suggested firewall rules. Worth one table once the inter-edge listener
 is real.
@@ -367,7 +367,7 @@ port is exposed. Send data and read a line. Measured 2026-11-27: off-platform,
 `:22` answers `SSH-2.0-tunn.sh` while `:7443` gives no reply in 4 s; from 6PN,
 `:7443` is reachable.
 
-Related: `docs/PLAN-M11.md` M11-D5; `.prod/DEPLOY.md`.
+Related: `docs/archive/PLAN-M11.md` M11-D5; `.prod/DEPLOY.md`.
 Source: LiveKit self-hosting — <https://docs.livekit.io/transport/self-hosting/>,
 ports and firewall <https://docs.livekit.io/transport/self-hosting/ports-firewall/>.
 
@@ -416,7 +416,7 @@ Also open:
   was stopping was not investigated.
 
 Related: `internal/mesh/redis.go`, `internal/pair/redis.go`,
-`internal/store/redis.go`; `docs/PLAN-M10.md` §5.
+`internal/store/redis.go`; `docs/archive/PLAN-M10.md` §5.
 Source: LiveKit self-hosting — <https://docs.livekit.io/transport/self-hosting/>,
 distributed <https://docs.livekit.io/transport/self-hosting/distributed/>; server
 config sample <https://github.com/livekit/livekit/blob/master/config-sample.yaml>;
@@ -468,7 +468,7 @@ consider an explicit small flush/coalescing window if the splice turns out to
 trade syscalls for latency. Trigger: M11.4, when the splice exists and can be
 measured.
 
-Related: `docs/PLAN-M11.md` M11-D20, §2.3.
+Related: `docs/archive/PLAN-M11.md` M11-D20, §2.3.
 Source: LiveKit self-hosting — <https://docs.livekit.io/transport/self-hosting/>,
 server config sample <https://github.com/livekit/livekit/blob/master/config-sample.yaml>.
 
@@ -489,14 +489,14 @@ lease keys (or the mesh about the cache's revalidation), which blurs the
 cross-region control-plane design, not bolted onto the splice. Trigger: the
 first edge in another region than the Redis primary.
 
-Related: `docs/PLAN-M11.md` §5.3, M11-D6, M11-D18, M11-D22.
+Related: `docs/archive/PLAN-M11.md` §5.3, M11-D6, M11-D18, M11-D22.
 
 ---
 
 ## Presence phantoms after an edge dies (PLAN-M11 follow-up)
 
 Every edge keeps a display-only presence view of the nodes the other edges
-hold (`docs/PLAN-M11.md` M11-D27), rebuilt from the leases on every
+hold (`docs/archive/PLAN-M11.md` M11-D27), rebuilt from the leases on every
 (re)subscribe. An edge that dies without publishing `node.offline` leaves its
 nodes "online" in `info` and the browser snapshot on the other edges until
 they reconnect, the next resync, or a splice to them is answered `offline`
@@ -504,7 +504,7 @@ they reconnect, the next resync, or a splice to them is answered `offline`
 observed lingering in practice; the cheap fix then is a resync on a timer, not
 a heartbeat.
 
-Related: `docs/PLAN-M10.md` M10-D8, `docs/PLAN-M11.md` M11-D27,
+Related: `docs/archive/PLAN-M10.md` M10-D8, `docs/archive/PLAN-M11.md` M11-D27,
 `internal/mesh/redis.go` (presence view), `internal/mesh/mesh.go` `Online`.
 
 ---
@@ -523,5 +523,5 @@ address is the former: `TUNN_EDGE_ADDR=auto` resolves the host's single ULA
 (`fc00::/7`) on `:7443` and refuses when ambiguous. Trigger: the next
 per-machine setting anyone proposes.
 
-Related: `docs/PLAN-M11.md` M11-D5 (corrected), M11-D26;
+Related: `docs/archive/PLAN-M11.md` M11-D5 (corrected), M11-D26;
 `internal/interedge` `ResolveAddr`.

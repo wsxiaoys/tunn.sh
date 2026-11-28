@@ -1,7 +1,7 @@
 # PLAN — tunn.sh (M4, archived)
 
 > **Archived.** M4.1–M4.3 implemented. Kept for history. There is no active
-> milestone plan right now; [`../M-edge-network.md`](../M-edge-network.md) is a
+> milestone plan right now; [`M-edge-network.md`](M-edge-network.md) is a
 > draft, unscheduled roadmap.
 
 Status: **M4.1–M4.3 shipped** (local app detection removed) · builds on [`PLAN-M3.md`](PLAN-M3.md) ·
