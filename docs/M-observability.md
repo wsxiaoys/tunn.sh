@@ -32,10 +32,10 @@ busy** they are:
 - The **browser room page is a separate deploy** (Cloudflare Pages, built by
   `make web-build` into `web/app/dist`; not in the relay binary). Its source
   has the fields (`webproto.Node`, and `Home.tsx` appends ` · <region>` with
-  the edge id only as a hover tooltip), but the deployed bundle can lag the
-  relay — as of writing `app.tunn.sh` predates the commit that added them, so
-  no edge info shows at all. The browser room view is therefore **part of P0**,
-  not a given, and even rebuilt the edge id is a tooltip, not a visible field.
+  the edge id only as a hover tooltip). Because it deploys on its own, it can
+  lag the relay — it has to be rebuilt and redeployed after a relay-side
+  change. Even freshly built, the edge id is a tooltip, not a visible field,
+  so the browser room view is **part of P0**, not a given.
 - What is missing is a **live session count**. `mesh.NodeInfo.Streams` (an
   active relayed-session count) is filled only for nodes *this* edge holds; a
   node another edge holds comes from its lease with `Streams` zero — the
@@ -134,7 +134,7 @@ Each phase ships on its own.
   show it too — region as a visible field, and decide whether the edge id is
   more than a tooltip. This needs the web app rebuilt and redeployed
   (`make web-build` → `app.tunn.sh`), which is a separate deploy from the
-  relay; the deployed bundle is currently stale.
+  relay; the web app must be rebuilt and redeployed for web changes to show.
 - Display `NodeInfo.Streams` for the nodes the serving edge holds.
 - No lease, protocol or hot-path change. Useful immediately, with the
   anycast-dependent inconsistency of Cut A.
