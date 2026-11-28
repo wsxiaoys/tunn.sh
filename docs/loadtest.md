@@ -167,9 +167,13 @@ per-session rate limit is policy, and this table is about the relay's cost. The
 harness ran in its remote shape (`--redis <scratch> --server
 tunn-load.internal:2222`), so the room lives in the scratch Redis, the nodes
 dial the edge over the private 6PN network, and the edge's CPU, RSS and syscalls
-come from the sampler on the edge's own Machine. The generator's measured
-windows and the sampler's samples are joined afterwards on the generator's
-window timestamps, which both halves carry.
+come from the sampler on the edge's own Machine. The two halves are joined
+afterwards by `scripts/loadtest-fly/join.py`: `cmd/loadtest` prints a step's
+summary right after that step's window closes, so the streamed line's arrival
+(taken on the operator's host) is the window's end and the `window_s` the same
+run reports is its length — the per-step window timestamps the harness puts in
+its JSON confirmed that anchor to within 0.8 s — and the sampler's own io rate
+lines up with the generator's payload in the table below.
 
 ### Sessions (4 node tunnels, `--packet 4096`, 10 s warmup + 30 s window)
 
@@ -324,7 +328,13 @@ fly ssh console -a tunn-load -C 'sh -s auto 1' \
   < scripts/loadtest-fly/sampler.sh | while IFS= read -r l; do
       printf '%s %s\n' "$(date +%s.%N)" "$l"; done > samples.txt &
 
-fly ssh console -a tunn-load-gen -C 'generator.sh ramp' > ramp.log
+# the ramp, stamped the same way: join.py anchors each measured window on the
+# arrival of the step line cmd/loadtest prints when that window closes
+fly ssh console -a tunn-load-gen -C 'generator.sh ramp' \
+  | while IFS= read -r l; do printf '%s %s\n' "$(date +%s.%N)" "$l"; done > ramp.log
+
+# and the table itself: the sampler's capture joined to the generator's windows
+python3 scripts/loadtest-fly/join.py samples.txt ramp.log
 
 fly apps destroy tunn-load tunn-load-gen
 fly redis destroy tunn-load-redis -y
