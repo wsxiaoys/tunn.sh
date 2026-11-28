@@ -48,11 +48,12 @@ func TestCrossEdgePresenceInInfoAndSnapshot(t *testing.T) {
 	}
 }
 
-// A node shows the region and edge id of the edge holding its tunnel, on
-// that edge (its own identity) and on another edge (from the lease): `info`
-// ends the node's line with the region, the browser snapshot carries both.
-// A node held by an edge without a region shows none on either edge.
-func TestCrossEdgeRegionInInfoAndSnapshot(t *testing.T) {
+// A node shows the region of the edge holding its tunnel in `info`, on that
+// edge (its own identity) and on another edge (from the lease): `info` ends
+// the node's line with the region. The browser snapshot, by contrast, carries
+// no relay identity at all — no region, no edge id. A node held by an edge
+// without a region shows none in `info`.
+func TestCrossEdgeRegionInInfoButNotSnapshot(t *testing.T) {
 	mr := miniredis.RunT(t)
 	a := newRedisServerIn(t, mr, freeEdgeAddr(t), "sjc")
 	b := newRedisServerIn(t, mr, freeEdgeAddr(t), "")
@@ -84,19 +85,23 @@ func TestCrossEdgeRegionInInfoAndSnapshot(t *testing.T) {
 		if out.String() != want {
 			t.Errorf("info on %s:\n%s\nwant:\n%s", name, out.String(), want)
 		}
-		snap := web.RoomView(room, me, s.Mesh.Online(room.ID), "tunn.sh")
-		if len(snap.Nodes) != 2 || snap.Nodes[0].Region != "sjc" || snap.Nodes[1].Region != "" {
-			t.Fatalf("browser snapshot on %s = %+v; want gpu in sjc, mac in no region", name, snap.Nodes)
-		}
-		// The edge's own id is never sent: it names our relay machine, and
+		// The snapshot lists both nodes online but carries no relay identity:
 		// telling edges apart would let a member count how many relay in a
-		// region. The holder's region is all a client needs.
+		// region.
+		snap := web.RoomView(room, me, s.Mesh.Online(room.ID), "tunn.sh")
+		online := map[string]bool{}
+		for _, n := range snap.Nodes {
+			online[n.Name] = n.Online
+		}
+		if len(online) != 2 || !online["gpu"] || !online["mac"] {
+			t.Fatalf("browser snapshot on %s = %+v; want gpu and mac online", name, snap.Nodes)
+		}
 		raw, err := json.Marshal(snap)
 		if err != nil {
 			t.Fatal(err)
 		}
-		if bytes.Contains(raw, []byte("edge_id")) {
-			t.Errorf("browser snapshot on %s carries an edge id: %s", name, raw)
+		if bytes.Contains(raw, []byte(`"region"`)) || bytes.Contains(raw, []byte(`"edge_id"`)) {
+			t.Errorf("browser snapshot on %s carries relay identity: %s", name, raw)
 		}
 	}
 }

@@ -81,7 +81,6 @@ export function Home({ room, live }: { room: Msg; live: boolean }) {
                   <span class="name">{n.name}</span>
                   <span class="platform">
                     {n.online ? (n.platform ?? "") : "offline"}
-                    {n.online && n.region && <span> · {n.region}</span>}
                   </span>
                   <span class={mux ? "shell mux" : "shell"} title={n.shell || "the login shell (default)"}>
                     {n.online ? shellLabel(n) : ""}

@@ -31,11 +31,12 @@ busy** they are:
   `internal/server/info.go`, `internal/tui/view.go`). The edge's own id stays in
   the lease and never reaches a client (§6).
 - The **browser room page is a separate deploy** (Cloudflare Pages, built by
-  `make web-build` into `web/app/dist`; not in the relay binary). It appends
-  ` · <region>` to a node (`webproto.Node.Region`, `Home.tsx`). Because it
-  deploys on its own, it can lag the relay — it has to be rebuilt and redeployed
-  after a relay-side change, so the browser room view is **part of P0**, not a
-  given.
+  `make web-build` into `web/app/dist`; not in the relay binary). It carries no
+  relay identity at all: the region it used to append to a node is gone
+  (removed 2026-11-28, `webproto.Node`, `Home.tsx`), and the edge id was never
+  sent. Because it deploys on its own, it can lag the relay — it has to be
+  rebuilt and redeployed after a relay-side change, so the browser room view is
+  **part of P0**, not a given.
 - What is missing is a **live session count**. `mesh.NodeInfo.Streams` (an
   active relayed-session count) is filled only for nodes *this* edge holds; a
   node another edge holds comes from its lease with `Streams` zero — the
@@ -129,12 +130,13 @@ doc's room-only scope.
 
 Each phase ships on its own.
 
-### P0: show the edge region on the room view (info / TUI / web)
-- `info` and the TUI show the region; the **browser room page** shows it too.
-  **The edge id is never sent to a client** (decided 2026-11-28, §5): it names
-  our relay machine, and telling edges apart would let a room member count how
-  many relays we run in a region. The holder's region is all a client needs.
-  This still needs the web app rebuilt and redeployed (`make web-build` →
+### P0: show the edge region on the room view (info / TUI)
+- `info` and the TUI show the region of the edge holding each node's tunnel.
+  **The edge id is never sent to a client** (decided 2026-11-28, §5), and the
+  **browser room page carries no relay identity either** — the region it used to
+  append to the node list was dropped the same day (`webproto.Node`,
+  `Home.tsx`), so a member cannot count our relays per region from the page. A
+  web-app change still needs the app rebuilt and redeployed (`make web-build` →
   `app.tunn.sh`), a separate deploy from the relay.
 - Display `NodeInfo.Streams` for the nodes the serving edge holds.
 - No lease, protocol or hot-path change. Useful immediately, with the
@@ -176,7 +178,7 @@ identity question.
 | Write cadence | inside the existing 10 s lease transaction | a separate ticker doubles round trips and can disagree with the leases |
 | Live updates | existing room-scoped control WebSocket (`PathControl`) | SSE or a new endpoint is a second auth surface |
 | Bytes | deferred | a room view needs session counts, not throughput |
-| Relay identity | a node shows the **region** holding it; the edge id never reaches a client | the edge id names our relay machine, so a member could count how many relays run in a region |
+| Relay identity | the admin views (`info`, TUI) show the **region** holding a node; no relay identity (region or edge id) reaches the browser | the edge id names our relay machine, and either on the page would let a member count how many relays run in a region |
 
 ---
 
@@ -193,8 +195,9 @@ identity question.
 - **No panel that bypasses room scoping.** Room admins see their room; no
   token, no public dashboard.
 - **No fleet-health tooling** (metrics, time series, alerting) here.
-- **No relay identity to clients.** A node carries the region of the edge
-  holding its tunnel; the edge's own id (`hostname-<random>`) stays in the
+- **No relay identity to clients.** The admin views (`info`, the TUI) show the
+  region of the edge holding a node's tunnel; the browser carries no relay
+  identity at all. The edge's own id (`hostname-<random>`) stays in the
   lease, the splice path and our logs. A client that could tell edges apart
   could count our relays per region.
 
