@@ -13,7 +13,7 @@
   --notice-bg: #2a2410;
   --notice-fg: #e8d48a;
   --scrim: rgba(10, 10, 10, 0.72);
-  --statusbar: var(--panel);
+  --statusbar: var(--bg);
   --key-bg: #262626;
   --key-edge: #0c0c0c;
   --key-active: #333333;
@@ -97,6 +97,13 @@ body,
   height: 100%;
   margin: 0;
 }
+/* iOS 26 Safari stops honouring the static theme-color and instead tints its
+   chrome (status bar / tab bar) from the background of a fixed/sticky element
+   at the top, falling back to html/body. An unset html falls back to white, so
+   paint it like the page too. */
+html {
+  background: var(--bg);
+}
 body {
   background: var(--bg);
   color: var(--text);
@@ -152,7 +159,10 @@ button.primary {
 }
 
 /* The status bar area. A Home Screen app draws under it (black-translucent:
-   white status text), so keep it dark there; it's 0px tall in a browser tab. */
+   white status text), so keep it dark there; it's 0px tall in a browser tab.
+   This is also the fixed top element iOS 26 samples for its chrome tint, so it
+   carries --statusbar (= the page bg in dark; a dark strip in light, so white
+   status text stays legible). */
 body::before {
   content: "";
   position: fixed;
