@@ -18,11 +18,17 @@ needed.
 ## The certificate is operator-local
 
 The `Developer ID Application` certificate and its private key never enter the
-public tree or CI (this repo carries no production secrets). Export it once
-from Keychain Access — *My Certificates* → `Developer ID Application: <Name>
-(<TEAMID>)`, expanded so the private key is included → Export — as a `.p12`
-plus a password, and keep both on the machine that signs. Nothing in this repo
-reads them at rest; the script takes only paths, never secret values.
+public tree or CI (this repo carries no production secrets), and they must
+**never** be pasted into a chat or an issue. The one-off Apple-side step is to
+export them from Keychain Access — *My Certificates* → `Developer ID
+Application: <Name> (<TEAMID>)`, expanded so the private key is included →
+Export — as a `.p12` plus a password, then drop **both files** (mode 0600) on
+the machine that signs. The password travels as a file, never as text. An App
+Store Connect API key (`*.p8` + key id + issuer id) would be needed only if we
+notarized, which we do not (see below).
+
+Nothing in this repo reads them at rest; the script takes only paths, never
+secret values.
 
 ## Signing
 
@@ -50,10 +56,24 @@ does **not** submit anything for notarization.
 "$RC_SIGN" print-signature-info dist/tunn-darwin-arm64
 ```
 
-must show `identifier: sh.tunn.client`, a real `TeamIdentifier`, and the
-`RUNTIME` flag. Two consecutive signed builds must show the **same identifier**
-(the cdhash may differ) — that is the stable identity TCC keys folder access
-to.
+Observed on a real signed build (`rcodesign` 0.29.0, certificate `Developer ID
+Application: TabbyML, Inc (8TV34LSJW3)`):
+
+```
+flags:      CodeSignatureFlags(RUNTIME)
+identifier: sh.tunn.client
+team_name:  8TV34LSJW3
+designated: (identifier "sh.tunn.client") and ((anchor apple generic) and
+            (... (certificate leaf[subject.OU] = "8TV34LSJW3"))));
+cms:        … signature_verifies: true
+```
+
+So: a stable `identifier`, a real Team ID, the hardened-runtime flag, and no
+`ADHOC`. Two consecutive signed builds report the **same `identifier`** (the
+cdhash differs — the trusted timestamp differs), which is the stable identity
+TCC keys folder access to. Without the certificate the client stays
+linker-signed ad-hoc (`identifier: a.out`, `ADHOC | LINKER_SIGNED`) and the
+public/CI build still succeeds: signing is additive, never a hard failure.
 
 ## Notarization: not needed
 
