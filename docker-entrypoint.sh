@@ -19,7 +19,10 @@
 #                 every machine; never a wildcard, needs TUNN_REDIS_URL;
 #                 unset = no listener
 #   TUNN_EDGE_REGION this machine's region, shown on the nodes whose tunnel it
-#                 holds (unset = none shown); used with TUNN_REDIS_URL only
+#                 holds: a literal ("sin"), or "$VAR" to read it at boot from
+#                 the environment variable VAR (one fleet-wide value, each
+#                 machine resolving its own); unset = none shown; used with
+#                 TUNN_REDIS_URL only
 #
 # relay.tunn.sh (browsers, PLAN-M4):
 #   TUNN_WEB_ADDR       relay HTTP listen address (default :8080; empty = off)
@@ -72,6 +75,9 @@ set -- --web-addr "${TUNN_WEB_ADDR-:8080}" "$@"
 [ -n "${TUNN_WEB_IP_HEADER:-}" ] && set -- --web-ip-header "$TUNN_WEB_IP_HEADER" "$@"
 [ -n "${TUNN_EDGE_ADDR:-}" ] && set -- --edge-addr "$TUNN_EDGE_ADDR" "$@"
 edge_region="${TUNN_EDGE_REGION:-}"
+case "$edge_region" in
+'$'*) edge_region="$(printenv "${edge_region#\$}" 2>/dev/null || true)" ;;
+esac
 [ -n "$edge_region" ] && set -- --edge-region "$edge_region" "$@"
 
 # An inline host key needs no file: the server reads TUNN_HOST_KEY itself, so
