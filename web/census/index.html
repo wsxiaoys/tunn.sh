@@ -1,0 +1,234 @@
+<!doctype html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<meta name="referrer" content="no-referrer">
+<meta name="color-scheme" content="dark light">
+<title>census</title>
+<style>
+:root {
+  --bg: #161616;
+  --text: #e4e4e4;
+  --muted: #8a8a8a;
+  --accent: #7dd3a8;
+  --bad: #e07a7a;
+  --sel: #2c2c2c;
+  color-scheme: dark;
+}
+@media (prefers-color-scheme: light) {
+  :root {
+    --bg: #f6f6f4;
+    --text: #1f1f1f;
+    --muted: #6b6b6b;
+    --accent: #177a52;
+    --bad: #b3261e;
+    --sel: #dadad6;
+    color-scheme: light;
+  }
+}
+* { box-sizing: border-box; }
+html { -webkit-text-size-adjust: 100%; }
+body {
+  margin: 0;
+  background: var(--bg);
+  color: var(--text);
+  font: 13px/1.7 ui-monospace, "SF Mono", Menlo, Consolas, "DejaVu Sans Mono", monospace;
+}
+::selection { background: var(--sel); }
+main { max-width: 76rem; padding: 2rem 1.5rem 4rem; }
+header { color: var(--muted); margin: 0 0 0.5rem; }
+header .ps { color: var(--accent); user-select: none; -webkit-user-select: none; }
+.totals { margin: 0 0 2rem; }
+section { margin: 0 0 2rem; overflow-x: auto; }
+h2 { font: inherit; font-weight: 400; color: var(--muted); margin: 0 0 0.4rem; }
+table { border-collapse: collapse; width: 100%; }
+th, td { text-align: left; padding: 0.1rem 1.4rem 0.1rem 0; vertical-align: top; white-space: nowrap; }
+th { color: var(--muted); font-weight: 400; }
+td.num, th.num { text-align: right; }
+td.bad, th.bad { color: var(--bad); }
+td.warn { color: var(--muted); }
+td.msg { white-space: normal; }
+td.ttl { text-align: right; color: var(--muted); }
+tr.fading td { color: var(--muted); }
+tr.fading td.bad { color: var(--bad); }
+tr.gone { opacity: 0.45; }
+.empty { color: var(--muted); }
+/* A phone shows the columns worth glancing at; the rest are one tap away on a
+   wider window, and every section still scrolls sideways if a value is long. */
+@media (max-width: 700px) {
+  th, td { padding-right: 1rem; }
+  .col-fp, .col-platform, .col-shell, .col-kinds, .col-edge, .col-since,
+  .col-created, .col-rev, .col-admins, .col-reachable, .col-devices, .col-addr { display: none; }
+}
+.bad { color: var(--bad); }
+#events { color: var(--muted); white-space: pre-wrap; margin: 0; }
+#err { color: var(--bad); margin: 0 0 1rem; }
+</style>
+</head>
+<body>
+<main>
+<header><span class="ps"># </span>census — read-only, operator-only</header>
+<p class="totals" id="totals"></p>
+<p id="err" hidden></p>
+
+<section id="findings-sec" hidden>
+  <h2>findings</h2>
+  <table id="findings"></table>
+</section>
+
+<section>
+  <h2>rooms</h2>
+  <table id="rooms"></table>
+</section>
+
+<section>
+  <h2>nodes</h2>
+  <table id="nodes"></table>
+</section>
+
+<section>
+  <h2>edges</h2>
+  <table id="edges"></table>
+</section>
+
+<section id="pairs-sec" hidden>
+  <h2>pairing claims</h2>
+  <table id="pairs"></table>
+</section>
+
+<section id="events-sec" hidden>
+  <h2>events</h2>
+  <pre id="events"></pre>
+</section>
+</main>
+
+<script>
+"use strict";
+const $ = (id) => document.getElementById(id);
+const esc = (s) => String(s ?? "").replace(/[&<>"]/g, (c) => ({ "&": "&amp;", "<": "&lt;", ">": "&gt;", '"': "&quot;" }[c]));
+const plural = (n, w) => w + (n === 1 ? "" : "s");
+const dash = (s) => (s ? esc(s) : "—");
+const fmtDate = (t) => { const d = new Date(t); return isNaN(d) ? "—" : d.toISOString().slice(0, 10); };
+const fmtTime = (t) => { const d = new Date(t); return isNaN(d) ? "—" : d.toISOString().slice(0, 16).replace("T", " "); };
+// A fingerprint is an identifier, not a value to copy from here: show a prefix
+// that tells nodes apart and keep the whole one in the title.
+const shortFp = (s) => (s && s.length > 23 ? `<span title="${esc(s)}">${esc(s.slice(0, 23))}…</span>` : dash(s));
+
+let nodeRows = [];
+
+function table(id, headers, rows, classes = []) {
+  const cls = (i) => (classes[i] ? ` class="${classes[i]}"` : "");
+  let h = "<tr>" + headers.map((x, i) => `<th${cls(i)}>${esc(x)}</th>`).join("") + "</tr>";
+  for (const row of rows) {
+    h += "<tr>" + row.map((cell, i) => `<td${cls(i)}>${cell}</td>`).join("") + "</tr>";
+  }
+  $(id).innerHTML = h;
+}
+
+function renderNodes(nodes) {
+  table("nodes",
+    ["name", "fingerprint", "room", "region", "platform", "shell", "kinds", "edge", "since", "ttl"],
+    nodes.map((n) => [dash(n.name), shortFp(n.fingerprint), dash(n.room), dash(n.region), dash(n.platform),
+      dash(n.shell), dash((n.kinds || []).join(",")), dash(n.edgeID), fmtTime(n.since), n.ttlSeconds + "s"]),
+    ["", "col-fp", "", "", "col-platform", "col-shell", "col-kinds", "col-edge", "col-since", "num ttl"]);
+  nodeRows = [];
+  const trs = $("nodes").querySelectorAll("tr");
+  nodes.forEach((n, i) => {
+    const tr = trs[i + 1];
+    nodeRows.push({ tr, cell: tr.querySelector(".ttl"), deadline: Date.now() + n.ttlSeconds * 1000 });
+  });
+}
+
+function renderFindings(findings) {
+  const sec = $("findings-sec");
+  if (!findings.length) {
+    sec.hidden = true;
+    $("findings").innerHTML = "";
+    return;
+  }
+  sec.hidden = false;
+  let h = "<tr><th>severity</th><th>message</th></tr>";
+  for (const f of findings) {
+    const cls = f.severity === "error" ? "bad" : "warn";
+    h += `<tr><td class="${cls}">${esc(f.severity)}</td><td class="msg">${esc(f.message)}</td></tr>`;
+  }
+  $("findings").innerHTML = h;
+}
+
+function render(s) {
+  const t = s.totals;
+  let line = `${t.rooms} ${plural(t.rooms, "room")} · ${t.nodes} ${plural(t.nodes, "node")} · ${t.nodesOnline} online · ${t.edges} ${plural(t.edges, "edge")} · ${t.pairs} pairing ${plural(t.pairs, "claim")}`;
+  if (t.roomsNoLiveNode > 0) {
+    line += ` · ${t.roomsNoLiveNode} ${plural(t.roomsNoLiveNode, "room")} with no live node`;
+  }
+  $("totals").textContent = line;
+
+  table("rooms", ["id", "rev", "created", "members", "nodes", "online", "devices", "admins", "reachable"],
+    s.rooms.map((r) => [esc(r.id), r.rev, fmtDate(r.created), r.members, r.nodes, r.onlineNodes, r.devices, r.admins, r.reachable]),
+    ["", "col-rev", "col-created", "", "", "", "col-devices", "col-admins", "col-reachable"]);
+
+  renderNodes(s.nodes);
+
+  table("edges", ["edge", "addr", "nodes", "ttl"],
+    s.edges.map((e) => [esc(e.edgeID), dash(e.addr), e.nodesHeld, e.ttlSeconds + "s"]),
+    ["", "col-addr", "", ""]);
+
+  const pairsSec = $("pairs-sec");
+  if (s.pairs.count > 0) {
+    pairsSec.hidden = false;
+    table("pairs", ["kind", "ttl"], s.pairs.items.map((p) => [dash(p.kind), p.ttlSeconds + "s"]));
+  } else {
+    pairsSec.hidden = true;
+  }
+
+  renderFindings(s.findings);
+}
+
+async function refresh() {
+  try {
+    const res = await fetch("/api/snapshot", { cache: "no-store" });
+    if (!res.ok) throw new Error(res.status + " " + res.statusText);
+    render(await res.json());
+    $("err").hidden = true;
+  } catch (e) {
+    $("err").textContent = "snapshot failed: " + e.message;
+    $("err").hidden = false;
+  }
+}
+
+function tick() {
+  const now = Date.now();
+  for (const r of nodeRows) {
+    if (!r.cell) continue;
+    const left = Math.max(0, Math.round((r.deadline - now) / 1000));
+    r.cell.textContent = left + "s";
+    r.tr.classList.toggle("fading", left <= 10 && left > 0);
+    r.tr.classList.toggle("gone", left <= 0);
+  }
+}
+
+function startEvents() {
+  const tail = [];
+  const src = new EventSource("/api/events");
+  src.onmessage = (e) => {
+    let line = e.data;
+    try {
+      const ev = JSON.parse(e.data);
+      line = `${ev.type} ${ev.room || ""}${ev.rev ? " rev " + ev.rev : ""}${ev.closed ? " (closed)" : ""}`.trim();
+    } catch (_) { /* keep the raw payload */ }
+    tail.push(line);
+    while (tail.length > 20) tail.shift();
+    $("events").textContent = tail.join("\n");
+    $("events-sec").hidden = false;
+  };
+}
+
+refresh();
+tick();
+startEvents();
+setInterval(refresh, 5000);
+setInterval(tick, 1000);
+</script>
+</body>
+</html>

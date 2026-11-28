@@ -72,6 +72,11 @@ web-build:
 web-test:
 	cd web/app && npx vitest run && npx playwright test
 
+## census: run the read-only Redis dashboard (needs CENSUS_REDIS_URL)
+.PHONY: census
+census:
+	$(GO) run ./web/census
+
 ## yamux-interop: the browser's yamux lib against the node's (hashicorp/yamux), both ways
 .PHONY: yamux-interop
 yamux-interop:
