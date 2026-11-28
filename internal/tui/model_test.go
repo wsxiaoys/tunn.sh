@@ -506,6 +506,13 @@ func previewDark() bool {
 	case "dark":
 		return true
 	}
+	// go test pipes the test binary's stdout, so os.Stdin/os.Stdout are not
+	// terminals even when make preview runs in one — query the controlling
+	// terminal instead.
+	if f, err := os.OpenFile("/dev/tty", os.O_RDWR, 0); err == nil {
+		defer f.Close()
+		return lipgloss.HasDarkBackground(f, f)
+	}
 	return lipgloss.HasDarkBackground(os.Stdin, os.Stdout)
 }
 
