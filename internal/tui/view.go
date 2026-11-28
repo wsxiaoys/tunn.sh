@@ -86,6 +86,8 @@ func (m Model) mainView() string {
 		body = m.confirmView(W)
 	case m.tab == tabDevices:
 		body = m.devicesView(W)
+	case m.tab == tabMesh:
+		body = m.meshView(W)
 	default:
 		body = m.nodesView(W)
 	}
@@ -661,6 +663,13 @@ func (m Model) footer(W int) string {
 			hints = []key.Binding{k.Invite, k.Add, k.Edit, k.Revoke, k.Help, k.Quit}
 		}
 		switch {
+		case m.tab == tabMesh:
+			// Read-only: no add/edit/revoke. Shared hints keep their order.
+			hints = []key.Binding{k.Tab, k.Help, k.Quit}
+			if m.meshMaxScroll(W) > 0 {
+				scroll := key.NewBinding(key.WithKeys("up", "down"), key.WithHelp("↑/↓", "scroll"))
+				hints = append([]key.Binding{scroll}, hints...)
+			}
 		case len(m.rows()) == 0:
 			hints = []key.Binding{k.Add, k.Tab, k.Help, k.Quit}
 			if m.tab == tabNodes && m.pairReg != nil {
