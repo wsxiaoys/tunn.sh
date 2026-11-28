@@ -6,6 +6,7 @@ import (
 	"encoding/json"
 	"io"
 	"net"
+	"regexp"
 	"strings"
 	"testing"
 	"time"
@@ -107,6 +108,11 @@ func TestWebTerminal(t *testing.T) {
 	c.WriteFrame(webproto.FrameResize, webproto.EncodeSize(webproto.Size{Cols: 120, Rows: 40}))
 	c.WriteFrame(webproto.FrameData, []byte("stty size\n"))
 	readUntil(t, c, conn, "40 120")
+	c.WriteFrame(webproto.FrameData, []byte("echo ssh_tty=${SSH_TTY}\n"))
+	out, _, _ = readUntil(t, c, conn, "/dev/pts/")
+	if !regexp.MustCompile(`ssh_tty=/dev/pts/\d+`).MatchString(out) {
+		t.Fatalf("web SSH_TTY: %q", out)
+	}
 	c.WriteFrame(webproto.FrameData, []byte("exit 3\n"))
 	if _, code, exited := readUntil(t, c, conn, ""); !exited || code != 3 {
 		t.Fatalf("exit = %d %v", code, exited)

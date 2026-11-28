@@ -5,6 +5,7 @@ import (
 	"crypto/ed25519"
 	"crypto/rand"
 	"net"
+	"regexp"
 	"strings"
 	"testing"
 
@@ -150,5 +151,45 @@ func TestCustomShell(t *testing.T) {
 	s, _ = cl2.NewSession()
 	if o, err := s.Output("echo rescue"); err != nil || string(o) != "rescue\n" {
 		t.Fatalf("exec on broken --shell node: %q %v", o, err)
+	}
+}
+
+// A pty session exports SSH_TTY as the allocated terminal device, like
+// OpenSSH; a non-pty exec inherits none (not even the node's own).
+func TestPtySSHTTY(t *testing.T) {
+	t.Setenv("SHELL", "/bin/sh")
+	t.Setenv("SSH_TTY", "/dev/pts/999") // the node's own; must not leak
+	srv := newInnerServer(hostKey(t), `printf 'TTY:%s:END\n' "$SSH_TTY"`)
+	k := signer(t)
+	srv.setKeys([]string{string(ssh.MarshalAuthorizedKey(k.PublicKey()))})
+	cl, err := dial(t, srv, k)
+	if err != nil {
+		t.Fatal(err)
+	}
+
+	// Interactive login with a pty: SSH_TTY is the allocated device.
+	s, _ := cl.NewSession()
+	var out bytes.Buffer
+	s.Stdout = &out
+	if err := s.RequestPty("xterm", 24, 80, ssh.TerminalModes{}); err != nil {
+		t.Fatal(err)
+	}
+	if err := s.Shell(); err != nil {
+		t.Fatal(err)
+	}
+	_ = s.Wait()
+	if !regexp.MustCompile(`TTY:/dev/pts/\d+:END`).MatchString(out.String()) {
+		t.Fatalf("pty SSH_TTY: %q", out.String())
+	}
+
+	// A non-pty exec sees no SSH_TTY, matching OpenSSH.
+	out.Reset()
+	s, _ = cl.NewSession()
+	s.Stdout = &out
+	if err := s.Run(`printf 'TTY:%s:END\n' "$SSH_TTY"`); err != nil {
+		t.Fatal(err)
+	}
+	if got := out.String(); !strings.Contains(got, "TTY::END") {
+		t.Fatalf("non-pty SSH_TTY leaked or mangled: %q", got)
 	}
 }

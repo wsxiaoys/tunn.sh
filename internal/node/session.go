@@ -238,7 +238,7 @@ func (s *session) runPipes(cmd *exec.Cmd) error {
 }
 
 func (s *session) runPty(cmd *exec.Cmd, p *ptyRequest) error {
-	ptmx, err := pty.StartWithSize(cmd, &pty.Winsize{Cols: uint16(p.Cols), Rows: uint16(p.Rows)})
+	ptmx, err := startPty(cmd, &pty.Winsize{Cols: uint16(p.Cols), Rows: uint16(p.Rows)})
 	if err != nil {
 		return err
 	}
@@ -259,6 +259,42 @@ func (s *session) runPty(cmd *exec.Cmd, p *ptyRequest) error {
 	}
 	_ = ptmx.Close()
 	return err
+}
+
+// startPty runs cmd on a fresh pseudo-terminal and returns the master. It
+// mirrors pty.StartWithSize (new session, controlling terminal) but opens the
+// terminal itself so it can name the slave and export SSH_TTY — the terminal
+// device path — the way OpenSSH's sshd does when a PTY is allocated. Without
+// it, a script that keys on SSH_TTY to detect an interactive login takes the
+// wrong branch through tunn.
+func startPty(cmd *exec.Cmd, ws *pty.Winsize) (*os.File, error) {
+	ptmx, tty, err := pty.Open()
+	if err != nil {
+		return nil, err
+	}
+	defer func() { _ = tty.Close() }() // best effort; the child holds its own fd
+	if ws != nil && ws.Cols != 0 && ws.Rows != 0 {
+		if err := pty.Setsize(ptmx, ws); err != nil {
+			_ = ptmx.Close()
+			return nil, err
+		}
+	}
+	if cmd.Stdout == nil {
+		cmd.Stdout = tty
+	}
+	if cmd.Stderr == nil {
+		cmd.Stderr = tty
+	}
+	if cmd.Stdin == nil {
+		cmd.Stdin = tty
+	}
+	cmd.SysProcAttr = &syscall.SysProcAttr{Setsid: true, Setctty: true}
+	cmd.Env = append(cmd.Env, "SSH_TTY="+tty.Name())
+	if err := cmd.Start(); err != nil {
+		_ = ptmx.Close()
+		return nil, err
+	}
+	return ptmx, nil
 }
 
 func (s *session) resize(cols, rows uint32) {
@@ -333,7 +369,10 @@ func buildEnv(extra []string, p *ptyRequest) []string {
 	var env []string
 	for _, kv := range os.Environ() {
 		k, _, _ := strings.Cut(kv, "=")
-		if nestingEnv(k) {
+		// SSH_TTY is set per-session: startPty adds it when a PTY is
+		// allocated, and a non-PTY exec must not inherit the node's own
+		// (as with OpenSSH).
+		if k == "SSH_TTY" || nestingEnv(k) {
 			continue
 		}
 		env = append(env, kv)
