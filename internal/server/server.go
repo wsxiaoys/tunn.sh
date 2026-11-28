@@ -40,16 +40,18 @@ import (
 
 // Config configures the server.
 type Config struct {
-	Addr        string // listen address
-	HostKeyPath string // generated on first run if absent
-	HostKeyPEM  []byte // inline private key; alternative to HostKeyPath
-	RoomsDir    string // room-<id>.json files ("" = in memory)
-	RedisURL    string // keep rooms in this Redis instead; alternative to RoomsDir
-	ClientPath  string // single `tunn` client binary (server OS/arch)
-	ClientsDir  string // directory of tunn-<os>-<arch> binaries (overrides ClientPath)
-	Public      string // how clients reach us: "tunn.sh" or "host:port"
-	EdgeAddr    string // inter-edge HOST:PORT, bound and advertised verbatim, or "auto" ("" = none); needs RedisURL
-	EdgeRegion  string // this edge's region, shown on the nodes it holds ("" = none); used with RedisURL only
+	Addr         string // listen address
+	HostKeyPath  string // generated on first run if absent
+	HostKeyPEM   []byte // inline private key; alternative to HostKeyPath
+	RoomsDir     string // room-<id>.json files ("" = in memory)
+	RedisURL     string // keep rooms in this Redis instead; alternative to RoomsDir
+	ClientPath   string // single `tunn` client binary (server OS/arch)
+	ClientsDir   string // directory of tunn-<os>-<arch> binaries (overrides ClientPath)
+	Public       string // how clients reach us: "tunn.sh" or "host:port"
+	EdgeAddr     string // inter-edge HOST:PORT, bound and advertised verbatim, or "auto" ("" = none); needs RedisURL
+	EdgeRegion   string // this edge's region, shown on the nodes it holds ("" = none); used with RedisURL only
+	SessionRate  int    // bytes per second per session to a node, both directions together (0 = no limit)
+	SessionBurst int    // bytes a session moves before SessionRate applies (0 = mesh.DefaultSessionBurst); no flag
 
 	WebAddr     string   // relay.tunn.sh HTTP listen address ("" = off)
 	WebOrigins  []string // allowed page origins (default: AppURL's origin)
@@ -217,6 +219,10 @@ func New(cfg Config) (*Server, error) {
 	_ = s.callers.sweep(callerSweepInterval) // runs as long as the process, like the mesh
 	// A node is told which client build the server serves for its platform;
 	// the node replaces itself when that differs from the running binary.
+	s.Mesh.SessionRate, s.Mesh.SessionBurst = cfg.SessionRate, cfg.SessionBurst
+	if s.Mesh.SessionBurst == 0 {
+		s.Mesh.SessionBurst = mesh.DefaultSessionBurst
+	}
 	s.Mesh.ClientSum = func(platform string) (string, bool) {
 		c, ok := clients.get(platform)
 		if !ok {

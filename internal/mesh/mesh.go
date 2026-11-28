@@ -138,6 +138,11 @@ type Mesh struct {
 	// tests and non-server uses) simply omits Build from the welcome.
 	ClientSum func(platform string) (string, bool)
 
+	// SessionRate caps each session's node stream, both directions sharing
+	// one token bucket, in bytes per second once SessionBurst bytes are
+	// spent; 0 = no limit.
+	SessionRate, SessionBurst int
+
 	nodes  nodeDirectory // online node tunnels
 	events eventBus      // change fanout (for UIs)
 	// peers dials the edges holding the nodes this edge does not (PLAN-M11

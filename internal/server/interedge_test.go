@@ -54,8 +54,8 @@ func newRedisServerIn(t *testing.T, mr *miniredis.Miniredis, edgeAddr, region st
 const fakeNodeHostKey = "ssh-ed25519 AAAAC3NzaC1lZDI1NTE5AAAAIFakeNodeHostKey"
 
 // connectFakeNode runs a node tunnel for key on s's mesh over an in-memory
-// pipe and waits for the welcome.
-func connectFakeNode(t *testing.T, s *Server, key string) {
+// pipe and waits for the welcome. It returns the node's tunnel session.
+func connectFakeNode(t *testing.T, s *Server, key string) *yamux.Session {
 	t.Helper()
 	a, b := net.Pipe()
 	go s.Mesh.Serve(a, key)
@@ -78,6 +78,7 @@ func connectFakeNode(t *testing.T, s *Server, key string) {
 	if w, err := ctrl.Recv(); err != nil || w.Type == proto.TypeError {
 		t.Fatalf("welcome: %+v, %v", w, err)
 	}
+	return sess
 }
 
 // leaseIn reads node key's lease JSON from mr, waiting until it exists.

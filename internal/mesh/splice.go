@@ -58,9 +58,9 @@ func errUnsupported(kind string) error {
 // inside: the bytes are an inner SSH connection or a Noise session,
 // end-to-end encrypted either way.
 type Stream struct {
-	st         *yamux.Stream
-	node       *Node         // held here, and counts the bytes; nil when spliced (the holding edge counts)
-	splicedOut *atomic.Int64 // the mesh's count of live spliced-out streams, when node is nil
+	st         io.ReadWriteCloser // the node stream, shaped where it is opened (openNode); or the splice
+	node       *Node              // held here, and counts the bytes; nil when spliced (the holding edge counts)
+	splicedOut *atomic.Int64      // the mesh's count of live spliced-out streams, when node is nil
 }
 
 // Open opens a stream of kind (proto.StreamSSH / StreamWeb) to t and
@@ -75,7 +75,7 @@ type Stream struct {
 // ErrUnsupported and store.ErrUnavailable. Close a Stream that is not relayed.
 func (m *Mesh) Open(t *Target, kind string) (*Stream, error) {
 	if t.node != nil {
-		return t.openLocal(t.node, kind)
+		return m.openLocal(t, t.node, kind)
 	}
 	if !t.Serves(kind) {
 		return nil, errUnsupported(kind)
@@ -107,7 +107,7 @@ func (m *Mesh) Open(t *Target, kind string) (*Stream, error) {
 			return nil, t.offline()
 		}
 		if n := m.node(t.room, t.key); n != nil {
-			return t.openLocal(n, kind)
+			return m.openLocal(t, n, kind)
 		}
 		next, ok := m.nodes.holder(t.key)
 		if !ok || (next.EdgeID == l.EdgeID && next.Epoch <= l.Epoch) {
@@ -117,9 +117,9 @@ func (m *Mesh) Open(t *Target, kind string) (*Stream, error) {
 	}
 }
 
-// openLocal opens a stream of kind on node n's tunnel.
-func (t *Target) openLocal(n *Node, kind string) (*Stream, error) {
-	st, err := openNode(n, kind)
+// openLocal opens a stream of kind to t on node n's tunnel.
+func (m *Mesh) openLocal(t *Target, n *Node, kind string) (*Stream, error) {
+	st, err := m.openNode(n, kind)
 	if err != nil {
 		if errors.Is(err, errNodeGone) {
 			return nil, t.offline()
@@ -131,8 +131,12 @@ func (t *Target) openLocal(n *Node, kind string) (*Stream, error) {
 
 var errNodeGone = errors.New("node tunnel closed")
 
-// openNode opens a stream of kind on n's tunnel and writes its header.
-func openNode(n *Node, kind string) (*yamux.Stream, error) {
+// openNode opens a stream of kind on n's tunnel and writes its header. It
+// is the one place a session's node stream is opened (a local session, the
+// holding edge of a splice, a browser terminal), so it is where the stream
+// is shaped to m.SessionRate, once per session: a spliced session is shaped
+// on the holding edge only.
+func (m *Mesh) openNode(n *Node, kind string) (io.ReadWriteCloser, error) {
 	if !n.Serves(kind) {
 		return nil, errUnsupported(kind)
 	}
@@ -144,7 +148,7 @@ func openNode(n *Node, kind string) (*yamux.Stream, error) {
 		abort(st)
 		return nil, errNodeGone
 	}
-	return st, nil
+	return shape(st, m.SessionRate, m.SessionBurst), nil
 }
 
 // splice opens a stream to the edge holding l's node and asks it for the
@@ -194,9 +198,9 @@ func (m *Mesh) ServeSplice(st *yamux.Stream, peer string) {
 		return
 	}
 	n, name, result := m.spliceCheck(open)
-	var ns *yamux.Stream
+	var ns io.ReadWriteCloser
 	if result == interedge.ResultOK {
-		if ns, err = openNode(n, open.Kind); err != nil {
+		if ns, err = m.openNode(n, open.Kind); err != nil {
 			result = interedge.ResultOffline
 		}
 	}
@@ -263,7 +267,7 @@ func (s *Stream) Close() { abort(s.st) }
 // both edges of a splice (PLAN-M11 §2.3). yamux Close is a FIN: a caller's
 // EOF reaches the node as a write-close and the node's output still drains
 // back. in and out, if set, count caller → node and node → caller bytes.
-func relay(caller io.ReadWriteCloser, closeWrite func() error, st *yamux.Stream, in, out *atomic.Int64) {
+func relay(caller io.ReadWriteCloser, closeWrite func() error, st io.ReadWriteCloser, in, out *atomic.Int64) {
 	done := make(chan struct{})
 	go func() {
 		c, _ := io.Copy(st, caller)
@@ -300,8 +304,12 @@ func add(n *atomic.Int64, c int64) {
 // Read blocked on the stream keeps waiting for the far side's FIN. A read
 // deadline in the past returns that Read now, so a torn-down splice never
 // waits on the other side; the FIN still tells the far side, which tears
-// its own half down the same way.
+// its own half down the same way. A shaped stream's pending waits end too.
 func abort(c io.Closer) {
+	if s, ok := c.(*shapedStream); ok {
+		s.cancel()
+		c = s.st
+	}
 	_ = c.Close()
 	if d, ok := c.(interface{ SetReadDeadline(time.Time) error }); ok {
 		_ = d.SetReadDeadline(time.Now())
