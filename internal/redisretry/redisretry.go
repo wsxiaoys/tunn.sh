@@ -22,9 +22,13 @@ import (
 //
 // It sits above the store's read path (three attempts of 1/2/3 s plus their
 // jittered waits) and well below the mesh's 30 s leaseTTL, so a stalled
-// operation costs a fraction of a lease, not the lease. A truly stalled
-// socket gives up earlier still, at the client's 5 s socket timeout
-// (store.ConnectRedis), which bounds the earlier of the two.
+// operation costs a fraction of a lease, not the lease. The client's 5 s
+// socket timeout (store.ConnectRedis) does not shorten a stalled operation:
+// it bounds one attempt, and go-redis retries a timed-out read, so a
+// black-holed read costs the full bound (measured 10.005 s in
+// TestRedisBlockedReadBoundedByContext, and 10.0 s in a raw-client probe at a
+// 5 s ReadTimeout, with and without ContextTimeoutEnabled). One bound per
+// operation — this one — and one per attempt.
 const Timeout = 10 * time.Second
 
 // Policy is the shape of one background retry run: a wait before each attempt,

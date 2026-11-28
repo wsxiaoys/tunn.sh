@@ -110,11 +110,14 @@ const (
 // the context's and ReadTimeout, so an attempt budget's expiry reads the
 // same.
 //
-// The client honours the caller's context: a blocked read or write gives
-// up at the earlier of the context's deadline and redisSocketTimeout.
-// Without ContextTimeoutEnabled go-redis hands the socket
-// context.Background(), and only the socket timeout would bound it. These
-// settings override any the URL carries.
+// The client honours the caller's context: one socket read or write gives
+// up at the earlier of the context's deadline and redisSocketTimeout. That
+// bounds an attempt, not the operation — go-redis retries a timed-out read,
+// so a blocked operation costs more than one socket timeout (measured 10.0 s
+// at a 5 s redisSocketTimeout, with and without ContextTimeoutEnabled; the
+// operation bound is redisretry.Timeout). Without ContextTimeoutEnabled
+// go-redis hands the socket context.Background(), and only the socket timeout
+// would bound it. These settings override any the URL carries.
 func ConnectRedis(url string) (*redis.Client, error) {
 	opt, err := redis.ParseURL(url)
 	if err != nil {
