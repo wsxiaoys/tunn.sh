@@ -417,27 +417,29 @@ go-redis bounds explicitly (`ContextTimeoutEnabled`, 5 s read/write, 3 library
 retries). Tests: `internal/mesh` `TestRedisStoreRead*`, `internal/store`
 `TestConnectRedisSilentConns`.
 
-**What remains is the background cadence.** Its reconnect delays are fixed
-constants with no backoff and no jitter: `resubscribeDelay = 1s`
-(`internal/mesh/redis.go`), the lease-refresh ticker at 10 s, and
-`redisPoll = 500ms` (`internal/pair/redis.go`). If Redis (or Upstash's proxy)
-is unhealthy, every edge retries on the same fixed cadence, roughly in
-lockstep — a retry storm across the edges sharing one Redis. LiveKit's server
-config names the shape we lack: a total retry window (`retry_timeout`),
-exponentially increasing waits bounded between `min_retry_interval` and
-`max_retry_interval`, and a buffer that drops beyond `stream_buffer_size`. Its
-relay write loop (`pkg/routing/signal.go`) doubles the interval up to the cap
-and has **no jitter**; the jitter is ours to add, because our edges retry in
-lockstep. Absorb: exponential backoff plus jitter for the lease refresh, the
-event resubscribe and the pair poll, capped, with a total window; and a
-refresh failure should be an explicit state, not a silent path to lease
-expiry.
+**The background cadence is done too** (this card). `internal/redisretry` is
+the one place the operation bound and the retry shape live. `Timeout` (10 s) is
+the single operation bound the store, the mesh and pair share — the mesh's old
+3 s and the store's and pair's 10 s collapsed into one (a blocked read gives up
+at it, `TestRedisBlockedReadBoundedByContext`). `Policy` is LiveKit's shape: a
+wait before each attempt, fully jittered below a cap that doubles from `Min` to
+`Max`, over a total `Window` past which the run gives up; `Jitter` spreads a
+cadence that is otherwise healthy so edges do not refresh and poll on the same
+tick. The lease refresh (`refreshPolicy`), the event resubscribe
+(`resubscribePolicy`) and the pair poll all back off with that policy, so edges
+that fail in the same instant do not retry on the same schedule
+(`internal/redisretry` `TestTwoEdgesDoNotRetryTogether`). A failed refresh is
+its own state, not a silent slide to expiry: the directory records the run of
+failures (`redisDirectory.refreshState`) and logs its start, and a run that
+reaches the window is logged as the edge losing its leases
+(`TestRedisRefreshFailureIsObservable`).
 
 Also open:
 
-- `internal/store` and `internal/pair` keep their own 10 s `redisTimeout`
-  against the mesh's 3 s; the policy should leave one explicit set of bounds,
-  and may retune the 5 s socket bound, with evidence.
+- Lockstep was the reason for the jitter; with one bound (`redisretry.Timeout`)
+  the mesh's worst-case stalled operation grew from 3 s to 10 s, still a
+  fraction of the 30 s lease TTL but a smaller margin than before. Revisit if a
+  stalled mesh call is ever seen to cost a lease.
 - Lowering the *incidence* of dead pooled connections (a `ConnMaxIdleTime` or
   TCP-keepalive reaper). A dead pooled connection is only detected after the
   5 s `ReadTimeout`; the read retry shortens that blip, it does not prevent it.

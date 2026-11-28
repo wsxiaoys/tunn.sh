@@ -10,6 +10,7 @@ import (
 
 	"github.com/redis/go-redis/v9"
 
+	"tunn.sh/internal/redisretry"
 	"tunn.sh/internal/store"
 )
 
@@ -48,15 +49,18 @@ const (
 	// poll, or after a Redis blip.
 	decidedTTL = time.Minute
 	// redisPoll is how often a waiting claimer re-reads its link without a
-	// wakeup.
+	// wakeup: a full-jitter draw below it (redisretry.Jitter), so claimers on
+	// different edges do not poll on the same tick. A read that fails backs
+	// off from it instead (redisPollMax).
 	redisPoll = 500 * time.Millisecond
+	// redisPollMax caps the backoff of a claimer whose Redis reads keep
+	// failing: the wait grows from redisPoll, fully jittered below a cap
+	// doubling to this, and a run that lasts the link's life gives up (the
+	// link is gone, or Redis with it).
+	redisPollMax = 5 * time.Second
 
 	// redisMaxAttempts bounds the optimistic retries of one compare-and-set.
 	redisMaxAttempts = 32
-	// redisTimeout bounds one Redis operation, retries included. A single
-	// blocked read gives up sooner, at the client's socket timeout
-	// (store.ConnectRedis).
-	redisTimeout = 10 * time.Second
 )
 
 var errRedisContention = errors.New("pair: redis: too many concurrent updates")
@@ -64,7 +68,7 @@ var errRedisContention = errors.New("pair: redis: too many concurrent updates")
 func redisPairKey(secret string) string { return redisPairPrefix + secret }
 
 func redisCtx() (context.Context, context.CancelFunc) {
-	return context.WithTimeout(context.Background(), redisTimeout)
+	return context.WithTimeout(context.Background(), redisretry.Timeout)
 }
 
 // NewRedis returns a registry whose links live in the Redis behind c, shared
@@ -226,8 +230,11 @@ func (s *redisLinks) claim(ctx context.Context, secret string, c Claim, onPendin
 	l := &Link{Secret: secret, Kind: rl.Kind, Room: rl.Room, Expires: rl.Expires}
 	expire := time.NewTimer(time.Until(rl.Expires))
 	defer expire.Stop()
-	poll := time.NewTicker(s.poll)
-	defer poll.Stop()
+	// The poll cadence: a healthy read waits a jittered poll (redisretry.Jitter),
+	// a read that failed backs off (Min redisPoll, cap redisPollMax), and a run
+	// of failures that lasts the link's life gives up — the link is gone, or
+	// Redis with it.
+	bo := redisretry.Policy{Min: s.poll, Max: redisPollMax, Window: time.Until(rl.Expires)}.New()
 	for {
 		var wake <-chan struct{}
 		if s.watch != nil {
@@ -238,20 +245,36 @@ func (s *redisLinks) claim(ctx context.Context, secret string, c Claim, onPendin
 		cancel()
 		switch {
 		case err != nil:
-			log.Printf("pair: redis: read link: %v", err) // retried on the next poll
+			log.Printf("pair: redis: read link: %v", err) // retried with backoff
 		case !ok:
 			return "", "", ErrInvalid // expired
 		case cur.Result != nil:
 			res := cur.Result.result()
 			return cur.Room, res.Name, res.Err
 		}
+		wait := redisretry.Jitter(s.poll)
+		if err == nil {
+			bo.Reset()
+		} else if w, ok := bo.Next(); ok {
+			wait = w
+		} else {
+			// Redis has not answered for the link's whole life: treat the
+			// link as gone.
+			s.finish(l, Result{Err: ErrInvalid})
+			return "", "", ErrInvalid
+		}
+		poll := time.NewTimer(wait)
 		select {
 		case <-wake:
+			poll.Stop()
+			bo.Reset()
 		case <-poll.C:
 		case <-expire.C:
+			poll.Stop()
 			s.finish(l, Result{Err: ErrInvalid})
 			return "", "", ErrInvalid
 		case <-ctx.Done():
+			poll.Stop()
 			s.finish(l, Result{Err: ctx.Err()})
 			return "", "", ctx.Err()
 		}

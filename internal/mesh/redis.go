@@ -14,6 +14,7 @@ import (
 	"github.com/redis/go-redis/v9"
 
 	"tunn.sh/internal/interedge"
+	"tunn.sh/internal/redisretry"
 	"tunn.sh/internal/store"
 )
 
@@ -47,24 +48,33 @@ const (
 	// (PLAN-M11 M11-D28).
 	leaseTTL     = 30 * time.Second
 	leaseRefresh = 10 * time.Second
+)
 
-	// redisTimeout bounds one directory or bus operation. It is kept well
-	// below leaseRefresh (3 s vs 10 s) so that one slow Redis call costs a
-	// fraction of a refresh cycle; equal to it, a single stall would eat a
-	// whole cycle, a third of what leaseTTL tolerates. It is the bound
-	// because it is earlier than the client's socket timeout
-	// (store.ConnectRedis), which honours the context.
-	redisTimeout = 3 * time.Second
-	// resubscribeDelay paces resubscribing after the event stream fails.
-	resubscribeDelay = time.Second
+// The background cadence's retry shape (redisretry.Policy) and the one
+// operation bound the mesh shares with the store and pair (redisretry.Timeout).
+// A failed refresh is otherwise silent until leaseTTL expires; here it grows a
+// jittered wait and, past its window, is logged as the edge losing its leases.
+var (
+	// refreshPolicy backs off a lease refresh that failed: the wait grows from
+	// 1 s, fully jittered below a cap doubling to leaseRefresh, and a run that
+	// lasts leaseTTL gives up — the leases have expired by then.
+	refreshPolicy = redisretry.Policy{Min: time.Second, Max: leaseRefresh, Window: leaseTTL}
+	// resubscribePolicy backs off resubscribing after the event stream dies:
+	// the wait grows from 1 s, fully jittered below a cap doubling to 30 s, and
+	// a run that lasts a minute gives up (logged as the edge being off the
+	// mesh) before a fresh run starts.
+	resubscribePolicy = redisretry.Policy{Min: time.Second, Max: 30 * time.Second, Window: time.Minute}
 )
 
 func redisNodeKey(key string) string     { return redisNodePrefix + key }
 func redisEdgeKey(id string) string      { return redisEdgePrefix + id }
 func redisEdgeNodesKey(id string) string { return redisEdgePrefix + id + ":nodes" }
 
+// redisCtx bounds one directory or bus operation: the one bound the mesh
+// shares with the store and pair (redisretry.Timeout), rather than the mesh's
+// own 3 s drifting from their 10 s.
 func redisCtx() (context.Context, context.CancelFunc) {
-	return context.WithTimeout(context.Background(), redisTimeout)
+	return context.WithTimeout(context.Background(), redisretry.Timeout)
 }
 
 // epoch orders the registrations of one node key (M10-D10): the
@@ -183,6 +193,14 @@ type redisDirectory struct {
 	local    *localDirectory
 	held     map[string]heldNode  // node key → the node this edge holds
 	presence map[string]nodeLease // node key → its lease, held by another edge
+
+	// refreshFails is how many lease refreshes have failed in a row, and
+	// refreshSince is when that run began (zero when the leases are healthy).
+	// A failed refresh is otherwise silent until leaseTTL expires; this makes
+	// the edge losing its leases an observable state (logged and readable),
+	// not only a later expiry someone has to explain. Guarded by mu.
+	refreshFails int
+	refreshSince time.Time
 }
 
 func newRedisDirectory(c *redis.Client, edgeID, edgeAddr, region string) *redisDirectory {
@@ -474,8 +492,10 @@ func (d *redisDirectory) readPresence() (map[string]nodeLease, error) {
 // refresh renews the leases of every node this edge holds, its node set and
 // its address in one transaction — a constant number of round trips per
 // edge, however many nodes it holds (M10-D9). A node whose lease a strictly
-// newer registration took meanwhile (a kick this edge missed) is dropped.
-func (d *redisDirectory) refresh() {
+// newer registration took meanwhile (a kick this edge missed) is dropped. It
+// reports whether the refresh committed, and notes the outcome so a failure
+// is an observable state (noteRefresh), not a silent slide toward expiry.
+func (d *redisDirectory) refresh() bool {
 	d.mu.Lock()
 	held := make([]heldNode, 0, len(d.held))
 	for _, h := range d.held {
@@ -487,7 +507,8 @@ func (d *redisDirectory) refresh() {
 	defer cancel()
 	if err := refreshLeaseScript.Load(ctx, d.c).Err(); err != nil {
 		log.Printf("mesh: redis: refresh node leases: %v", err)
-		return
+		d.noteRefresh(false)
+		return false
 	}
 	ttl := int(leaseTTL / time.Second)
 	renews := make([]*redis.Cmd, len(held))
@@ -509,7 +530,8 @@ func (d *redisDirectory) refresh() {
 	})
 	if err != nil {
 		log.Printf("mesh: redis: refresh node leases: %v", err)
-		return
+		d.noteRefresh(false)
+		return false
 	}
 	for i, h := range held {
 		if n, _ := renews[i].Int(); n == 0 {
@@ -521,19 +543,69 @@ func (d *redisDirectory) refresh() {
 			}
 		}
 	}
+	d.noteRefresh(true)
+	return true
 }
 
-// run refreshes the leases every leaseRefresh until ctx is done.
+// noteRefresh records a refresh outcome: a failure starts (or extends) a run
+// of failed refreshes, a success ends it. The run beginning is logged, so an
+// operator sees the edge start to lose its leases rather than only their
+// later expiry.
+func (d *redisDirectory) noteRefresh(ok bool) {
+	d.mu.Lock()
+	defer d.mu.Unlock()
+	if ok {
+		if d.refreshFails > 0 {
+			log.Printf("mesh: redis: node leases renewed after %d failed refresh(es) over %v",
+				d.refreshFails, time.Since(d.refreshSince).Round(time.Second))
+		}
+		d.refreshFails, d.refreshSince = 0, time.Time{}
+		return
+	}
+	if d.refreshFails == 0 {
+		d.refreshSince = time.Now()
+		log.Printf("mesh: redis: cannot refresh node leases: their %v TTL is no longer being renewed", leaseTTL)
+	}
+	d.refreshFails++
+}
+
+// refreshState returns the current run of failed refreshes: how many have
+// failed in a row (0 when the leases are healthy) and when the run began. It
+// is the observable state of an edge losing its leases.
+func (d *redisDirectory) refreshState() (fails int, since time.Time) {
+	d.mu.Lock()
+	defer d.mu.Unlock()
+	return d.refreshFails, d.refreshSince
+}
+
+// run refreshes the leases until ctx is done: every leaseRefresh while Redis
+// answers, and, after a failure, with exponential backoff and full jitter —
+// the wait growing from refreshPolicy.Min, below a cap doubling to
+// refreshPolicy.Max, the run giving up at refreshPolicy.Window. So a Redis
+// outage does not have every edge retry on the same schedule, and a failure
+// is not silent: refresh notes it, and a run that reaches the window is
+// logged as the edge losing its leases.
 func (d *redisDirectory) run(ctx context.Context) {
-	t := time.NewTicker(leaseRefresh)
-	defer t.Stop()
+	bo := refreshPolicy.New()
 	for {
+		wait := redisretry.Jitter(leaseRefresh)
+		if fails, _ := d.refreshState(); fails > 0 {
+			w, ok := bo.Next()
+			if !ok {
+				log.Printf("mesh: redis: node leases unrenewed for %v: this edge is losing its leases", refreshPolicy.Window)
+				bo.Reset()
+				w, _ = bo.Next()
+			}
+			wait = w
+		} else {
+			bo.Reset()
+		}
 		select {
 		case <-ctx.Done():
 			return
-		case <-t.C:
-			d.refresh()
+		case <-time.After(wait):
 		}
+		d.refresh()
 	}
 }
 
@@ -600,8 +672,12 @@ func (b *redisBus) handle(payload string) {
 }
 
 // run subscribes to tunn:events and handles its messages until ctx is done.
-// A failed subscription is logged and retried; every (re)subscribe resyncs.
+// A failed subscription is logged and retried with exponential backoff and
+// full jitter (resubscribePolicy), so a Redis outage does not have every edge
+// resubscribe on the same schedule; a run that lasts the policy's whole window
+// is logged as the edge being off the mesh. Every (re)subscribe resyncs.
 func (b *redisBus) run(ctx context.Context) {
+	bo := resubscribePolicy.New()
 	for ctx.Err() == nil {
 		ps := b.c.Subscribe(ctx, redisEvents)
 		for {
@@ -618,6 +694,7 @@ func (b *redisBus) run(ctx context.Context) {
 			switch msg := msg.(type) {
 			case *redis.Subscription:
 				if msg.Kind == "subscribe" {
+					bo.Reset()
 					if b.onResync != nil {
 						b.onResync()
 					}
@@ -628,9 +705,15 @@ func (b *redisBus) run(ctx context.Context) {
 			}
 		}
 		_ = ps.Close()
+		wait, ok := bo.Next()
+		if !ok {
+			log.Printf("mesh: redis: events: no subscription for %v: this edge is off the mesh", resubscribePolicy.Window)
+			bo.Reset()
+			wait, _ = bo.Next()
+		}
 		select {
 		case <-ctx.Done():
-		case <-time.After(resubscribeDelay):
+		case <-time.After(wait):
 		}
 	}
 }
