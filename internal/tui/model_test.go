@@ -99,13 +99,75 @@ func member(t *testing.T, ms *mesh.Mesh, room, name string) store.Member {
 	return mem
 }
 
-func TestEmptyRoomShowsOnboarding(t *testing.T) {
-	m, _ := newTestModel(t, 100, 30)
+// The empty Nodes view names the keys that open the dialogs; the dialogs
+// themselves show the commands, so no command is repeated here.
+func TestEmptyNodesShowsInviteFirst(t *testing.T) {
+	m, _ := newTestModel(t, frameMinW+4, 30)
+	// Node invites don't need browser pairing.
+	m = m.WithPairing(pair.New(), nil)
 	v := plain(m)
-	for _, want := range []string{"tunn.sh", "[1] nodes", "[2] devices", "No nodes yet", "ssh tunn.sh connect --daemon | sh"} {
-		if !strings.Contains(v, want) {
+	text := strings.Join(strings.Fields(v), " ")
+	invite, byKey := strings.Index(text, "Press i to invite a node"), strings.Index(text, "or a to add a public key directly")
+	if invite < 0 || byKey < 0 || invite >= byKey {
+		t.Errorf("want invite before add-by-key:\n%s", v)
+	}
+	if !strings.Contains(text, emptyHint) {
+		t.Errorf("missing the access-model hint %q:\n%s", emptyHint, v)
+	}
+	if strings.Contains(text, m.connectCmd()) {
+		t.Errorf("the empty view repeats the connect command:\n%s", v)
+	}
+}
+
+func TestEmptyNodesWithoutPairingShowsAddByKey(t *testing.T) {
+	m, _ := newTestModel(t, frameMinW+4, 30)
+	v := plain(m)
+	text := strings.Join(strings.Fields(v), " ")
+	for _, want := range []string{"No nodes yet", "Press a to add a node's public key directly", emptyHint} {
+		if !strings.Contains(text, want) {
 			t.Errorf("missing %q:\n%s", want, v)
 		}
+	}
+	for _, unwanted := range []string{"invite", m.connectCmd()} {
+		if strings.Contains(text, unwanted) {
+			t.Errorf("unexpected %q in the empty view:\n%s", unwanted, v)
+		}
+	}
+}
+
+// The ssh-config installer is the first row of the help view: the short
+// targets below it only work once it has been installed. Every row fits in
+// bodyH lines at the default frame width.
+func TestHelpShowsSSHConfigFirst(t *testing.T) {
+	for _, w := range []int{frameMinW + 4, frameMaxW + 4} {
+		t.Run(fmt.Sprint(w), func(t *testing.T) {
+			m, _ := newTestModel(t, w, 30)
+			v := plain(send(m, keyPress("?")))
+			text := strings.Join(strings.Fields(v), " ")
+			install, login := strings.Index(text, "install config"), strings.Index(text, "log in")
+			if install < 0 || login < 0 || install >= login {
+				t.Errorf("want the installer row before the short-target rows:\n%s", v)
+			}
+			// A narrow frame truncates rows rather than wrapping them, so the
+			// full commands are only asserted where they fit.
+			if w > frameMinW+4 {
+				for _, want := range []string{
+					"install config ssh tunn.sh ssh-config | sh",
+					"log in ssh tunn.sh+<name>", "run a command ssh tunn.sh+<name> '<cmd>'",
+					"copy files scp file tunn.sh+<name>:~/",
+					"connect a node ssh tunn.sh connect --daemon | sh",
+					"visibility e edit a node, then toggle Access", "room info ssh tunn.sh info",
+					"pair a browser a on the devices tab, choose browser", "close room x revokes every key",
+					"Node traffic is end-to-end encrypted: tunn.sh relays",
+					"ciphertext and never sees your terminal or files.",
+					"room " + m.roomID, "you " + m.self,
+				} {
+					if !strings.Contains(text, want) {
+						t.Errorf("missing %q:\n%s", want, v)
+					}
+				}
+			}
+		})
 	}
 }
 
@@ -541,6 +603,11 @@ func TestPreview(t *testing.T) {
 	}
 	m, ms := newTestModel(t, 100, 28)
 	m.setTheme(previewDark())
+	// The first screen an admin sees: no nodes yet, with invites enabled.
+	empty, _ := newTestModel(t, 100, 28)
+	empty.setTheme(previewDark())
+	empty = empty.WithPairing(pair.New(), nil)
+	fmt.Println(empty.render())
 	ms.AddMember(m.roomID, newKey(t, ""), "macbook", nodeOnly)
 	ms.AddMember(m.roomID, newKey(t, ""), "gpu-1", reachable)
 	ms.AddMember(m.roomID, newKey(t, ""), "phone", adminOnly)
@@ -580,7 +647,8 @@ func TestPairBrowser(t *testing.T) {
 		t.Fatal("pair dialog not open")
 	}
 	v := plain(m)
-	if !strings.Contains(v, "https://app.example/pair#t="+m.link.Secret) || !strings.Contains(v, "Waiting for a browser") {
+	if !strings.Contains(v, "https://app.example/pair#t="+m.link.Secret) || !strings.Contains(v, "Waiting for a browser") ||
+		!strings.Contains(v, "c copy link") {
 		t.Fatalf("pair view:\n%s", v)
 	}
 
@@ -659,9 +727,18 @@ func TestInviteNode(t *testing.T) {
 	}
 	code := m.link.Secret
 	cmd := "ssh tunn.sh connect --code " + pair.GroupCode(code) + " --daemon | sh"
-	if v := plain(m); !strings.Contains(v, "Invite a machine") || !strings.Contains(v, cmd) ||
-		!strings.Contains(v, pair.GroupCode(code)) || !strings.Contains(v, "expires in") {
-		t.Fatalf("invite view:\n%s", v)
+	for _, w := range []int{frameMinW + 4, frameMaxW + 4} {
+		v := plain(send(m, tea.WindowSizeMsg{Width: w, Height: 40}))
+		text := strings.Join(strings.Fields(v), " ")
+		for _, want := range []string{"Invite a node", cmd, "expires in", "c copy join command esc back"} {
+			if !strings.Contains(text, want) {
+				t.Errorf("%d columns: missing %q in invite view:\n%s", w, want, v)
+			}
+		}
+	}
+	_, copyCmd := m.Update(keyPress("c"))
+	if copyCmd == nil || !strings.Contains(fmt.Sprint(copyCmd()), cmd) {
+		t.Fatal("c should copy the invite command with its code")
 	}
 
 	nodeKey := newKey(t, "")
@@ -680,8 +757,14 @@ func TestInviteNode(t *testing.T) {
 		}
 		time.Sleep(time.Millisecond)
 	}
-	if v := plain(m); !strings.Contains(v, "SHA256:node") || !strings.Contains(v, "wants to join") {
-		t.Fatalf("claim view:\n%s", v)
+	for _, w := range []int{frameMinW + 4, frameMaxW + 4} {
+		v := plain(send(m, tea.WindowSizeMsg{Width: w, Height: 40}))
+		text := strings.Join(strings.Fields(v), " ")
+		for _, want := range []string{"A node wants to join:", "SHA256:node", "y approve n deny esc back"} {
+			if !strings.Contains(text, want) {
+				t.Errorf("%d columns: missing %q in claim view:\n%s", w, want, v)
+			}
+		}
 	}
 	m = send(m, keyPress("y"))
 	name := <-result

@@ -7,6 +7,7 @@ import (
 
 	tea "charm.land/bubbletea/v2"
 	"charm.land/lipgloss/v2"
+	"github.com/charmbracelet/x/ansi"
 	"rsc.io/qr"
 
 	"tunn.sh/internal/pair"
@@ -116,7 +117,7 @@ func (m Model) pairKey(msg tea.KeyPressMsg) (tea.Model, tea.Cmd) {
 		return m.closePair(), nil
 	case "c":
 		if node {
-			m.setFlash("copied the invite command")
+			m.setFlash("copied the join command")
 			return m, tea.SetClipboard(m.inviteCmd())
 		}
 		m.setFlash("copied the pairing link")
@@ -169,7 +170,7 @@ func (m Model) pairKey(msg tea.KeyPressMsg) (tea.Model, tea.Cmd) {
 			l.Deny()
 			m.link, m.mode = nil, modeNormal
 			if node {
-				m.setFlash("denied the machine " + claim.Fingerprint)
+				m.setFlash("denied the node " + claim.Fingerprint)
 			} else {
 				m.setFlash("denied the browser " + claim.Label)
 			}
@@ -187,7 +188,7 @@ func (m Model) pairView(W int) string {
 		return ""
 	}
 	if l.Kind == pair.KindNode {
-		return m.inviteView()
+		return ansi.Wrap(m.inviteView(), W, "")
 	}
 	t := m.theme
 	url := m.pairLink(l.Secret)
@@ -251,12 +252,12 @@ func (m Model) inviteView() string {
 	left := time.Until(l.Expires).Round(time.Second)
 	claim, pending := l.Pending()
 
-	title := t.Bold.Render("Invite a machine") + t.Muted.Render(" · room "+m.roomID)
+	title := t.Bold.Render("Invite a node") + t.Muted.Render(" · room "+m.roomID)
 	var status []string
 	switch {
 	case pending:
 		status = []string{
-			t.Accent.Render("A machine wants to join:"),
+			t.Accent.Render("A node wants to join:"),
 			"",
 			t.Muted.Render(padRight("key", 8)) + t.Text.Render(claim.Fingerprint),
 			"",
@@ -267,14 +268,14 @@ func (m Model) inviteView() string {
 		status = []string{t.Bad.Render("This invite expired."), "", t.Key.Render("r") + t.Muted.Render(" new code   ") + t.Key.Render("esc") + t.Muted.Render(" close")}
 	default:
 		status = []string{
-			t.Muted.Render("On the new machine, run:"),
+			t.Muted.Render("On the node, run:"),
 			"",
 			t.Accent.UnsetBold().Render(m.inviteCmd()),
 			"",
 			t.Muted.Render("code ") + t.Accent.Render(pair.GroupCode(l.Secret)) +
 				t.Muted.Render(fmt.Sprintf(" · single use · expires in %d:%02d", int(left.Minutes()), int(left.Seconds())%60)),
 			"",
-			t.Muted.Render("Waiting for a machine…"),
+			t.Muted.Render("Waiting for a node…"),
 		}
 	}
 	return strings.Join(append([]string{title, ""}, status...), "\n")
