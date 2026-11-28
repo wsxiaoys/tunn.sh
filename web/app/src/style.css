@@ -208,7 +208,9 @@ body::before {
   font-size: 13px;
 }
 
-/* home: the node list. Top-aligned page: bar, nodes, footer; same rows at every width. */
+/* home: the node list. Header and footer are the page chrome; the node cluster
+   is centred in the slack between them, so a short list does not strand at the
+   top of a tall viewport. */
 .home {
   display: flex;
   flex-direction: column;
@@ -248,6 +250,12 @@ body::before {
 }
 .home .body {
   flex: 1;
+  display: flex;
+  flex-direction: column;
+  /* Full-screen page: header and footer stay pinned, the node cluster is
+     centred in the slack between them. `safe` keeps the top reachable once a
+     long list outgrows the viewport (the page then scrolls from the top). */
+  justify-content: safe center;
   width: 100%;
   max-width: 640px;
   margin: 0 auto;
@@ -326,6 +334,27 @@ body::before {
   justify-content: space-between;
   gap: 16px;
   padding: 12px max(20px, calc((100% - 600px) / 2));
+}
+/* Roomy viewport: one vertically-centred cluster — brand, nodes and footer
+   together — instead of a header stranded at the top of a tall empty page. A
+   phone keeps the pinned top bar, which is the right shape at that size. */
+@media (min-width: 701px) and (pointer: fine) {
+  .home {
+    max-width: 640px;
+    margin: 0 auto;
+    padding: 16px 0 12px;
+    justify-content: safe center;
+  }
+  .home header {
+    padding: 8px 14px;
+  }
+  .home .body {
+    flex: 0 0 auto;
+    padding: 8px 0 12px;
+  }
+  .home footer {
+    padding: 10px 14px 0;
+  }
 }
 
 /* terminal page: one node, no chrome — the terminal is the page */
