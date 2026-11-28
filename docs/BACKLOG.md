@@ -376,7 +376,7 @@ Related: `docs/archive/PLAN-M11.md` M11-D29; `web/app/src/views/App.tsx`.
 
 Our ports are scattered: `:22` (raw SSH) and the relay's `:443`/`:8080` in the
 operator runbook (`.prod/DEPLOY.md`), the SSH-over-443 path in
-`docs/M-ssh-443.md`, and the inter-edge `:7443` only in `docs/archive/PLAN-M11.md`
+`docs/archive/M-ssh-443.md`, and the inter-edge `:7443` only in `docs/archive/PLAN-M11.md`
 (M11-D5) and `docs/archive/M-edge-network.md`. There is no single list, and the runbook
 says nothing about firewall rules. LiveKit keeps a dedicated page of required
 ports and suggested firewall rules. Worth one table once the inter-edge listener
