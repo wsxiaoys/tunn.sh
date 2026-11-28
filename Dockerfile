@@ -9,8 +9,7 @@
 # The image runs the linux/amd64 server and carries the tunn clients for
 # linux/amd64, linux/arm64 and darwin/arm64, because the server hands them
 # out to nodes over SSH. The darwin client is signed out of band before this
-# build (scripts/sign-clients.sh) so macOS treats every version as the same
-# app — see docs/signing.md.
+# build (scripts/sign-clients.sh) so macOS treats every version as the same app.
 FROM --platform=linux/amd64 alpine:3.22
 
 # OCI labels, so an image names its source however it was built. CI's

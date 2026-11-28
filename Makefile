@@ -6,6 +6,16 @@ PUBLIC  ?= 127.0.0.1:2222
 STATE   ?= .dev
 DIST    ?= dist
 LDFLAGS ?= -s -w
+# Binaries `make sign-clients` signs; empty = the script's default
+# (dist/tunn-darwin-arm64).
+SIGN_CLIENTS ?=
+
+# Passed through to scripts/sign-clients.sh. Nothing here
+# is a secret: CODESIGN_P12 and CODESIGN_P12_PASS_FILE are *paths* to the
+# operator's certificate and password file, held outside the tree. The script
+# no-ops, exiting 0, when CODESIGN_P12 is unset, so a build without the
+# certificate stays green.
+export CODESIGN_P12 CODESIGN_P12_PASS_FILE CODESIGN_IDENTIFIER RC_SIGN NOTARY_API_KEY_FILE
 
 .DEFAULT_GOAL := help
 
@@ -41,7 +51,12 @@ dist:
 	@cd $(DIST) && { if command -v sha256sum >/dev/null 2>&1; then sha256sum tunn.sh-linux-amd64 tunn.sh-linux-arm64 tunn.sh-darwin-arm64 tunn-linux-amd64 tunn-linux-arm64 tunn-darwin-arm64 > SHA256SUMS; else shasum -a 256 tunn.sh-linux-amd64 tunn.sh-linux-arm64 tunn.sh-darwin-arm64 tunn-linux-amd64 tunn-linux-arm64 tunn-darwin-arm64 > SHA256SUMS; fi; }
 	@ls -lh $(DIST)
 
-## docker: build the server image from source (self-contained; no dist/ needed)
+## sign-clients: Developer ID-sign the macOS client in dist/ (no-op without CODESIGN_P12)
+.PHONY: sign-clients
+sign-clients:
+	scripts/sign-clients.sh $(SIGN_CLIENTS)
+
+## docker: build the server image (packages the dist/ binaries; run `make dist` first)
 .PHONY: docker
 docker:
 	docker build -t tunn.sh:latest .
