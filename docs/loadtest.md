@@ -185,8 +185,8 @@ window timestamps, which both halves carry.
 counted per `--packet` bytes; `CPU%` is the edge process's own `utime+stime` as a
 percentage of **one core**; `RSS` is its `VmRSS`; `syscalls/s` is its
 `read`+`write`. The edge's own `rchar+wchar` over the same windows agrees with
-the generator's tally at the expected ~2× (68.6/70.7, 11.2/11.4, 13.6/13.7,
-13.8/14.4, 13.2/13.5 MB/s, sampler first) — two independent readings of the same
+the generator's tally at the expected ~2× (70.7/68.6, 11.4/11.2, 13.7/13.6,
+14.4/13.8, 13.5/13.2 MB/s, sampler first) — two independent readings of the same
 traffic.
 
 The 1-session row is the exception: it started while the Machine still had burst
