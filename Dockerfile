@@ -10,6 +10,20 @@
 # out to nodes over SSH.
 FROM --platform=linux/amd64 alpine:3.22
 
+# OCI labels, so an image names its source however it was built. CI's
+# docker/metadata-action passes --label flags that override every one of these;
+# a `fly deploy` build has no metadata-action, so it passes
+# `--build-arg GIT_SHA=$(git rev-parse HEAD)` (and optionally VERSION) instead.
+ARG GIT_SHA=""
+ARG VERSION=""
+LABEL org.opencontainers.image.revision=$GIT_SHA \
+      org.opencontainers.image.version=$VERSION \
+      org.opencontainers.image.source="https://github.com/wsxiaoys/tunn.sh" \
+      org.opencontainers.image.url="https://github.com/wsxiaoys/tunn.sh" \
+      org.opencontainers.image.title="tunn.sh" \
+      org.opencontainers.image.description="One agent that thinks, many boxes that execute — E2EE SSH mesh" \
+      org.opencontainers.image.licenses=""
+
 RUN apk add --no-cache ca-certificates && \
     mkdir -p /usr/local/share/tunn/clients /data/rooms
 
