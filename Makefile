@@ -41,9 +41,9 @@ dist:
 	@cd $(DIST) && { if command -v sha256sum >/dev/null 2>&1; then sha256sum tunn.sh-linux-amd64 tunn.sh-linux-arm64 tunn.sh-darwin-arm64 tunn-linux-amd64 tunn-linux-arm64 tunn-darwin-arm64 > SHA256SUMS; else shasum -a 256 tunn.sh-linux-amd64 tunn.sh-linux-arm64 tunn.sh-darwin-arm64 tunn-linux-amd64 tunn-linux-arm64 tunn-darwin-arm64 > SHA256SUMS; fi; }
 	@ls -lh $(DIST)
 
-## docker: build the server image from dist/ (runs make dist first)
+## docker: build the server image from source (self-contained; no dist/ needed)
 .PHONY: docker
-docker: dist
+docker:
 	docker build -t tunn.sh:latest .
 
 ## test: run the full test suite (unit + e2e), uncached
