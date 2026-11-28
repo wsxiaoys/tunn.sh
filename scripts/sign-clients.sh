@@ -35,14 +35,12 @@
 #                           (rcodesign's notary.json: issuer, key id, private
 #                           key). When set, the signed binary is wrapped in a
 #                           ZIP and submitted for notarization. Notarization is
-#                           not required for the SSH-delivered client — see
-#                           docs/signing.md.
+#                           not required for the SSH-delivered client.
 #   RC_SIGN                 path to an rcodesign binary to use. When unset, the
 #                           pinned release below is downloaded and
 #                           sha256-verified before use.
 #   CODESIGN_IDENTIFIER     signing identifier; default sh.tunn.client.
 #
-# See docs/signing.md.
 set -eu
 
 usage() {
@@ -101,7 +99,7 @@ DIST_FILES="tunn.sh-linux-amd64 tunn.sh-linux-arm64 tunn.sh-darwin-arm64 tunn-li
 
 if [ -z "${CODESIGN_P12:-}" ]; then
 	echo "sign-clients: CODESIGN_P12 is not set; leaving the macOS client ad-hoc signed."
-	echo "sign-clients: set CODESIGN_P12 (and CODESIGN_P12_PASS_FILE) to sign it — see docs/signing.md."
+	echo "sign-clients: set CODESIGN_P12 (and CODESIGN_P12_PASS_FILE) to sign it."
 	exit 0
 fi
 
@@ -175,7 +173,7 @@ for bin in "$@"; do
 	# timestamp server, and sets the hardened-runtime flag. It does not submit
 	# anything for notarization. The client is delivered over SSH (a redirected
 	# download, so no com.apple.quarantine), which is why notarization is not
-	# needed — see docs/signing.md.
+	# needed.
 	if ! "$rcodesign" sign \
 		--p12-file "$CODESIGN_P12" \
 		--p12-password-file "$P12_PASS_FILE" \

@@ -221,18 +221,16 @@ The client installs at one stable path (`$cache/tunn`), but was only
 linker-signed ad-hoc (`codesign -dvv`: `Identifier=a.out`,
 `TeamIdentifier=not set`), so its code identity (cdhash) changed on every build
 and macOS's TCC could drop folder access across an upgrade. Done:
-`scripts/sign-clients.sh` gives `tunn-darwin-arm64` a **Developer ID
-Application** signature (stable `sh.tunn.client` identifier + Team ID, hardened
-runtime) using `rcodesign`, off-Mac, and the image is now package-only —
-`Dockerfile` copies the signed client straight from `dist/`, so no injection
-step is needed. The certificate stays operator-local.
+`make sign-clients` (via `scripts/sign-clients.sh`) gives `tunn-darwin-arm64` a
+**Developer ID Application** signature (stable `sh.tunn.client` identifier +
+Team ID, hardened runtime) using `rcodesign`, off-Mac, and the image is now
+package-only — `Dockerfile` copies the signed client straight from `dist/`, so
+no injection step is needed. The certificate stays operator-local.
 
 **Notarization is not needed**: the client is delivered over SSH (a shell
 redirect to `$cache/tunn`, so no `com.apple.quarantine`), and TCC's
 folder-access identity comes from the Developer ID signature alone. Revisit
 only if the client ever ships through a browser download, a `.pkg` or AirDrop.
-
-See [`signing.md`](signing.md).
 
 Related: `internal/server/bootstrap.go` (the install block).
 
