@@ -228,22 +228,6 @@ Related: `internal/node/session.go` (`pty.StartWithSize`).
 
 ---
 
-## Tell a revoked caller why its session closed (node client)
-
-Revoking a caller's key closes its live `ssh -J` / `-L` / `tunn.sh open`
-session at the edge that granted it (`docs/archive/PLAN-M11.md` M11-D30). The caller
-sees only `Connection to … closed by remote host.`, like a network drop,
-because the edge carries the encrypted inner session and can only close it.
-A node-side `SSH_MSG_DISCONNECT` with a reason ("key revoked") would tell the
-caller why; the node's `innerServer.setKeys` would have to track each inner
-connection's key (the `fp` permission records it) and disconnect those whose
-key it drops. A nicety, not a gap: the edge already enforces the revocation.
-Ships through the self-upgrade path like any node-client change.
-
-Related: `docs/archive/PLAN-M11.md` M11-D30; e2e `TestSpliceCallerRevocation`.
-
----
-
 ## Sign the tunn client (stable macOS identity)
 
 The client now installs at one stable path, `$cache/tunn`, so an upgrade no
@@ -546,3 +530,38 @@ per-machine setting anyone proposes.
 
 Related: `docs/archive/PLAN-M11.md` M11-D5 (corrected), M11-D26;
 `internal/interedge` `ResolveAddr`.
+
+---
+
+## Dropped ideas
+
+Considered and consciously not done. Kept so they are not re-derived — each
+carries why it was dropped and what would revive it.
+
+### Tell a revoked caller why its session closed (node client) — dropped 2026-11-28
+
+Revoking a caller's key closes its live `ssh -J` / `-L` / `tunn.sh open` session
+at the edge that granted it (`docs/archive/PLAN-M11.md` M11-D30), and the caller
+sees only `Connection to … closed by remote host.` — like a network drop. A
+node-side `SSH_MSG_DISCONNECT` with a reason ("key revoked") would say why.
+**Dropped:** every option that meets the goal costs more than the diagnostic is
+worth.
+
+- **No public API.** `golang.org/x/crypto/ssh` exposes no way to send
+  `SSH_MSG_DISCONNECT` on an established connection: `(*ServerConn)` offers only
+  the `Conn` interface, and `disconnectMsg` / `mux.sendMessage` /
+  `transport.writePacket` are unexported, with the TODO still open
+  (`connection.go:72-74`). Verified absent in v0.57.0 and v0.59.0. Delivering it
+  needs a fork of the package or vendoring it (~20k lines); `//go:linkname` is
+  blocked by Go 1.23+ `-checklinkname` and is unreviewable anyway.
+- **The granting edge races it anyway.** On revocation the edge closes the
+  caller's channel first — `internal/server/server.go:689`
+  (`go func(){ ch.Close(); stream.Close() }()`). Edge and node react to the same
+  `room.changed` in different processes, so the node's packet cannot reliably
+  reach the client first; a reliable reason needs the edge changed too, beyond a
+  node-only scope.
+
+Revival trigger: if upstream lands the proposed `Disconnect` method on `Conn`,
+this becomes a routine node change. A zero-cost alternative covering the
+`tunn.sh open` client (not the bare `ssh -J`) — print a hint when the remote
+closes the connection — was left undone with it.
