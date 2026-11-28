@@ -126,17 +126,27 @@ func installLaunchd(args []string, env map[string]string, cache string) (string,
 		return "", err
 	}
 	domain := fmt.Sprintf("gui/%d", os.Getuid())
+	// bootout legitimately fails with "not found" on a first install, and the
+	// bootstrap below recreates the job regardless, so its error is not fatal.
 	_ = exec.Command("launchctl", "bootout", domain+"/"+launchLabel).Run()
 	// bootout returns before the old agent is gone; bootstrapping meanwhile
 	// fails with error 5 (and leaves no agent at all). Retry for a while.
 	var out []byte
 	for try := 0; ; try++ {
 		if out, err = exec.Command("launchctl", "bootstrap", domain, path).CombinedOutput(); err == nil {
-			return path, nil
+			break
 		}
 		if try == 20 {
 			return path, fmt.Errorf("launchctl bootstrap: %v: %s", err, out)
 		}
 		time.Sleep(250 * time.Millisecond)
 	}
+	// bootstrap only registers the job; when an old instance is still running
+	// (the upgrade case) launchd keeps it, so it never picks up the replaced
+	// $cache/tunn and the daemon stays on the old build. kickstart -k kills
+	// that process and starts a fresh one from the rewritten plist.
+	if out, err = exec.Command("launchctl", "kickstart", "-k", domain+"/"+launchLabel).CombinedOutput(); err != nil {
+		return path, fmt.Errorf("launchctl kickstart: %v: %s", err, out)
+	}
+	return path, nil
 }
