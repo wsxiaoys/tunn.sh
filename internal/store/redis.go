@@ -13,6 +13,8 @@ import (
 	"time"
 
 	"github.com/redis/go-redis/v9"
+
+	"tunn.sh/internal/redisretry"
 )
 
 // Redis is a Store kept in Redis, uncached: every read goes to Redis, so any
@@ -59,9 +61,6 @@ const (
 
 	// redisMaxAttempts bounds the optimistic retries of one mutation.
 	redisMaxAttempts = 32
-	// redisTimeout bounds one store operation, retries included. A single
-	// blocked read gives up sooner, at redisSocketTimeout (see ConnectRedis).
-	redisTimeout = 10 * time.Second
 )
 
 // errRedisContention means a mutation lost its optimistic race
@@ -111,11 +110,14 @@ const (
 // the context's and ReadTimeout, so an attempt budget's expiry reads the
 // same.
 //
-// The client honours the caller's context: a blocked read or write gives
-// up at the earlier of the context's deadline and redisSocketTimeout.
-// Without ContextTimeoutEnabled go-redis hands the socket
-// context.Background(), and only the socket timeout would bound it. These
-// settings override any the URL carries.
+// The client honours the caller's context: one socket read or write gives
+// up at the earlier of the context's deadline and redisSocketTimeout. That
+// bounds an attempt, not the operation — go-redis retries a timed-out read,
+// so a blocked operation costs more than one socket timeout (measured 10.0 s
+// at a 5 s redisSocketTimeout, with and without ContextTimeoutEnabled; the
+// operation bound is redisretry.Timeout). Without ContextTimeoutEnabled
+// go-redis hands the socket context.Background(), and only the socket timeout
+// would bound it. These settings override any the URL carries.
 func ConnectRedis(url string) (*redis.Client, error) {
 	opt, err := redis.ParseURL(url)
 	if err != nil {
@@ -128,7 +130,7 @@ func ConnectRedis(url string) (*redis.Client, error) {
 	opt.MinRetryBackoff = redisMinBackoff
 	opt.MaxRetryBackoff = redisMaxBackoff
 	c := redis.NewClient(opt)
-	ctx, cancel := context.WithTimeout(context.Background(), redisTimeout)
+	ctx, cancel := context.WithTimeout(context.Background(), redisretry.Timeout)
 	defer cancel()
 	if err := readWithRetry(ctx, func(ctx context.Context) error { return c.Ping(ctx).Err() }); err != nil {
 		c.Close()
@@ -238,7 +240,7 @@ func (s *Redis) commitRoom(ctx context.Context, tx *redis.Tx, r *Room, claim, re
 }
 
 func redisCtx() (context.Context, context.CancelFunc) {
-	return context.WithTimeout(context.Background(), redisTimeout)
+	return context.WithTimeout(context.Background(), redisretry.Timeout)
 }
 
 // A store read is retried when Redis did not answer, shaped after LiveKit's
@@ -247,7 +249,7 @@ func redisCtx() (context.Context, context.CancelFunc) {
 // costs one attempt, not the client's 5 s socket timeout, and the next
 // attempt can take a fresh one. The delay between attempts is fully
 // jittered (LiveKit's has none) so edges do not retry in lockstep. All
-// attempts and delays fit well inside redisTimeout.
+// attempts and delays fit well inside redisretry.Timeout.
 var readAttemptTimeouts = [...]time.Duration{time.Second, 2 * time.Second, 3 * time.Second}
 
 // readRetryDelay caps the jittered delay before the second attempt; it

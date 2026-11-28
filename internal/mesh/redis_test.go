@@ -17,6 +17,7 @@ import (
 	"github.com/redis/go-redis/v9"
 
 	"tunn.sh/internal/proto"
+	"tunn.sh/internal/redisretry"
 	"tunn.sh/internal/store"
 )
 
@@ -174,6 +175,51 @@ func TestRedisDirectoryResolvesHoldingEdge(t *testing.T) {
 	waitFor(t, "lease deleted", func() bool { _, ok := leaseOf(t, b, key); return !ok })
 	if ok, _ := f.mr.SIsMember(redisEdgeNodesKey("a"), key); ok {
 		t.Fatal("node still in a's node set after disconnect")
+	}
+}
+
+// A lease refresh that fails is an observable state, not a silent slide
+// toward expiry: the directory records the failed run (and logs its start),
+// the count grows with each further failure, and a later success clears it.
+func TestRedisRefreshFailureIsObservable(t *testing.T) {
+	mr := miniredis.RunT(t)
+	c, err := store.ConnectRedis("redis://" + mr.Addr())
+	if err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(func() { c.Close() })
+	d := newRedisDirectory(c, "a", "a.internal:7443", "")
+
+	if fails, _ := d.refreshState(); fails != 0 {
+		t.Fatalf("a healthy directory reports %d failed refreshes, want 0", fails)
+	}
+	if !d.refresh() {
+		t.Fatal("refresh against a live Redis failed")
+	}
+
+	mr.Close()
+	if d.refresh() {
+		t.Fatal("refresh reported success against a closed Redis")
+	}
+	fails, since := d.refreshState()
+	if fails != 1 || since.IsZero() {
+		t.Fatalf("after one failed refresh: fails=%d since=%v; want 1 and a start time", fails, since)
+	}
+	if d.refresh() {
+		t.Fatal("a second refresh reported success against a closed Redis")
+	}
+	if fails, _ := d.refreshState(); fails != 2 {
+		t.Fatalf("failed refreshes = %d, want 2", fails)
+	}
+
+	if err := mr.Restart(); err != nil {
+		t.Fatal(err)
+	}
+	if !d.refresh() {
+		t.Fatal("refresh did not recover after Redis returned")
+	}
+	if fails, since := d.refreshState(); fails != 0 || !since.IsZero() {
+		t.Fatalf("after recovery: fails=%d since=%v; want 0 and the zero time", fails, since)
 	}
 }
 
@@ -605,11 +651,12 @@ func newBlackHoleProxy(t *testing.T, target string) *blackHoleProxy {
 	return p
 }
 
-// A blocked Redis read in the mesh gives up at the mesh's redisTimeout
-// (3 s), not at the client's longer socket timeout: the client built by
-// store.ConnectRedis honours the context, so the earlier of the two bounds
-// it. Before that, a mesh call against a silent Redis took the 5 s socket
-// timeout.
+// A blocked Redis read in the mesh is bounded by the one operation bound the
+// mesh shares with the store and pair (redisretry.Timeout): with
+// ContextTimeoutEnabled the client reads under the context's deadline, so the
+// read gives up at the bound rather than hanging on the socket. This is the
+// mesh's bound moving from its old 3 s to the store's and pair's 10 s, one
+// explicit set instead of three.
 func TestRedisBlockedReadBoundedByContext(t *testing.T) {
 	mr := miniredis.RunT(t)
 	p := newBlackHoleProxy(t, mr.Addr())
@@ -633,10 +680,10 @@ func TestRedisBlockedReadBoundedByContext(t *testing.T) {
 		if err == nil {
 			t.Fatal("leaseOf against a silent Redis succeeded")
 		}
-		if took > redisTimeout+time.Second {
-			t.Fatalf("blocked leaseOf took %v; want about redisTimeout (%v)", took, redisTimeout)
+		if took > redisretry.Timeout+time.Second {
+			t.Fatalf("blocked leaseOf took %v; want about redisretry.Timeout (%v)", took, redisretry.Timeout)
 		}
-	case <-time.After(10 * time.Second):
+	case <-time.After(redisretry.Timeout + time.Second):
 		t.Fatal("blocked leaseOf never returned")
 	}
 }
