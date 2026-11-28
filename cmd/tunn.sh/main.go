@@ -17,6 +17,7 @@ import (
 	"strings"
 	"syscall"
 
+	"tunn.sh/internal/mesh"
 	"tunn.sh/internal/server"
 )
 
@@ -37,6 +38,8 @@ func main() {
 
 		edgeAddr   = flag.String("edge-addr", "", `this edge's private inter-edge HOST:PORT, bound and advertised verbatim, or "auto" for this host's single ULA IPv6 address (fc00::/7) on :7443; never a wildcard, needs TUNN_REDIS_URL ("" = no listener)`)
 		edgeRegion = flag.String("edge-region", "", `this edge's region, shown on the nodes whose tunnel it holds, e.g. "sin"; used with TUNN_REDIS_URL only ("" = none shown)`)
+
+		sessionRate = flag.Int("session-rate", mesh.DefaultSessionRate, fmt.Sprintf("bytes per second each session to a node (ssh -J, browser terminal) may move, both directions together, after its first %d bytes (0 = no limit)", mesh.DefaultSessionBurst))
 	)
 	flag.Usage = func() {
 		fmt.Fprintln(os.Stderr, "usage: tunn.sh (--rooms DIR | TUNN_REDIS_URL) (--key FILE | TUNN_HOST_KEY) [--addr :2222] [--public HOST[:PORT]] [--client PATH] [--clients DIR] [--web-addr :8080 …]")
@@ -118,6 +121,7 @@ func main() {
 		WebIPHeader: *webIP,
 		EdgeAddr:    *edgeAddr,
 		EdgeRegion:  *edgeRegion,
+		SessionRate: *sessionRate,
 	})
 	if err != nil {
 		log.Fatalf("startup: %v", err)

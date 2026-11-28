@@ -19,6 +19,7 @@ require (
 	github.com/redis/go-redis/v9 v9.24.0
 	golang.org/x/crypto v0.57.0
 	golang.org/x/sys v0.50.0
+	golang.org/x/time v0.16.0
 	rsc.io/qr v0.2.0
 )
 

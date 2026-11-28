@@ -215,8 +215,9 @@ func newMeshWith(t *testing.T, edit func([]member) []member) *mesh {
 	return newMeshOpts(t, edit, true)
 }
 
-// newMeshOpts builds the harness; web controls whether the relay is served.
-func newMeshOpts(t *testing.T, edit func([]member) []member, web bool) *mesh {
+// newMeshOpts builds the harness; web controls whether the relay is served,
+// and serverArgs are added to the server's flags.
+func newMeshOpts(t *testing.T, edit func([]member) []member, web bool, serverArgs ...string) *mesh {
 	t.Helper()
 	m := &mesh{t: t, dir: t.TempDir(), port: freePort(t), web: freePort(t),
 		cfg: map[string]string{}, pub: map[string]string{}, logs: map[string]*syncBuf{}}
@@ -316,7 +317,7 @@ Host *
 	if web {
 		args = append(args, "--web-addr", fmt.Sprintf("127.0.0.1:%d", m.web), "--web-origin", webOrigin)
 	}
-	startServer(t, srvLog, m.port, nil, args...)
+	startServer(t, srvLog, m.port, nil, append(args, serverArgs...)...)
 	return m
 }
 
