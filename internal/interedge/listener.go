@@ -64,9 +64,18 @@ func (l *Listener) Streams() int {
 	return l.streams
 }
 
-// Close stops accepting peer connections. The peer sessions already
-// established stay up, so the splices on them keep relaying (a draining
-// edge, M-edge-network Phase 4): they end with their node tunnels or the process.
+// Close stops accepting peer connections: it stops answering hellos, so a
+// further dial is refused, and it closes the listener. The peer sessions
+// already established stay up, so the splices on them keep relaying (a
+// draining edge, M-edge-network Phase 4): they end with their node tunnels or
+// the process.
+//
+// "Established" is decided once, under l.mu, and only then does serveConn
+// answer the hello; a dialer treats its session as established the moment its
+// dial returns, which is after that answer. So Close can never land between
+// the two sides' idea of established: a dial still in flight at Close is
+// refused cleanly (its hello goes unanswered), and a session the dialer
+// holds was registered before Close and is kept.
 func (l *Listener) Close() error {
 	l.mu.Lock()
 	l.closed = true
@@ -89,8 +98,10 @@ func (l *Listener) acceptLoop() {
 	}
 }
 
-// serveConn runs one peer connection: the hello exchange, then the yamux
-// server session until it ends.
+// serveConn runs one peer connection: read the peer's hello, start the yamux
+// server session, register it, and answer the hello. The answer is the
+// registration ack: the dialer's dial returns once it reads it, so the dialer
+// never holds a session this listener has not registered.
 func (l *Listener) serveConn(c net.Conn) {
 	_ = c.SetDeadline(time.Now().Add(helloTimeout))
 	r := bufio.NewReaderSize(c, maxHello)
@@ -100,17 +111,17 @@ func (l *Listener) serveConn(c net.Conn) {
 		_ = c.Close()
 		return
 	}
-	if err := writeHello(c, hello{Version: Version, Edge: l.edgeID}); err != nil {
-		log.Printf("inter-edge: %s (edge %s): %v", c.RemoteAddr(), peer.Edge, err)
-		_ = c.Close()
-		return
-	}
 	_ = c.SetDeadline(time.Time{})
 	sess, err := yamux.Server(bufConn{Conn: c, r: r}, yamuxConfig())
 	if err != nil {
 		_ = c.Close()
 		return
 	}
+	// Register under l.mu, and answer the hello only after: the dialer's
+	// dial returns once it reads the answer, so a session it holds is one
+	// Close has already let through. A dial racing Close is refused here,
+	// with no answer, so the dialer errors out instead of being handed a
+	// session that Close then tears down.
 	l.mu.Lock()
 	if l.closed {
 		l.mu.Unlock()
@@ -120,6 +131,15 @@ func (l *Listener) serveConn(c net.Conn) {
 	l.sessions[sess] = true
 	l.accepted++
 	l.mu.Unlock()
+	if err := writeHello(c, hello{Version: Version, Edge: l.edgeID}); err != nil {
+		log.Printf("inter-edge: %s (edge %s): %v", c.RemoteAddr(), peer.Edge, err)
+		l.mu.Lock()
+		delete(l.sessions, sess)
+		l.accepted--
+		l.mu.Unlock()
+		_ = sess.Close()
+		return
+	}
 	log.Printf("inter-edge: edge %s connected from %s", peer.Edge, c.RemoteAddr())
 	defer func() {
 		l.mu.Lock()

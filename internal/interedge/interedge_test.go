@@ -8,6 +8,8 @@ import (
 	"strings"
 	"testing"
 	"time"
+
+	"github.com/hashicorp/yamux"
 )
 
 // listen starts edge id's listener on a free loopback port.
@@ -311,4 +313,51 @@ func TestListenerCloseKeepsSessions(t *testing.T) {
 		t.Fatal("new peer dial after Close succeeded; want it refused")
 	}
 	dropPeer(l)
+}
+
+// A peer dial whose handshake is in flight when Close runs must not leave the
+// dialer holding a session the listener then tears down. The dialer treats its
+// session as established the moment its dial returns, so the listener must
+// either refuse the dial before answering the hello, or keep the session. This
+// was the TestListenerCloseKeepsSessions flake: the listener answered the
+// hello before deciding, then refused a session the dialer already held.
+func TestListenerCloseRefusesInFlightDial(t *testing.T) {
+	l := listen(t, "b")
+	if err := l.Close(); err != nil {
+		t.Fatal(err)
+	}
+	// The connection was accepted, but Close lands before its handshake
+	// finishes; drive serveConn on a pipe as it would on the accepted conn.
+	srv, cli := net.Pipe()
+	defer srv.Close()
+	defer cli.Close()
+	done := make(chan struct{})
+	go func() {
+		defer close(done)
+		l.serveConn(srv)
+	}()
+	_ = cli.SetDeadline(time.Now().Add(2 * time.Second))
+	if err := writeHello(cli, hello{Version: Version, Edge: "a"}); err != nil {
+		t.Fatalf("hello: %v", err)
+	}
+	r := bufio.NewReaderSize(cli, maxHello)
+	if _, err := readHello(r); err != nil {
+		// Refused outright: the dialer gets no session. Fine.
+		_ = cli.Close()
+		<-done
+		return
+	}
+	// The listener answered the hello, so the session it implied must stay up.
+	sess, err := yamux.Client(bufConn{Conn: cli, r: r}, yamuxConfig())
+	if err != nil {
+		t.Fatalf("session after answered hello: %v", err)
+	}
+	if _, err := sess.Ping(); err != nil || sess.IsClosed() {
+		t.Fatalf("listener answered the hello, then dropped the session: ping %v, closed %v; want it kept", err, sess.IsClosed())
+	}
+	if n := l.Accepted(); n != 1 {
+		t.Fatalf("listener accepted %d sessions; want 1", n)
+	}
+	_ = cli.Close() // end the session; serveConn's accept loop returns
+	<-done
 }
