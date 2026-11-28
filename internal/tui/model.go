@@ -8,6 +8,8 @@
 //   - [2] devices:  what may use this room — ssh keys (which open this TUI
 //     and reach every node) and paired browsers (PLAN-M4), added with `p`.
 //     A device's type is `ssh` or `browser`.
+//   - [3] mesh:  the room's topology — the edges holding its nodes' tunnels
+//     and the nodes under each, with this edge marked. Read-only.
 //
 // Being a node and having ssh access are independent; one key may appear in
 // both tabs (your laptop as a node and as an ssh key). Each tab only changes
@@ -40,10 +42,11 @@ type tab int
 const (
 	tabNodes tab = iota
 	tabDevices
+	tabMesh
 	numTabs
 )
 
-var tabNames = [numTabs]string{"[1] nodes", "[2] devices"}
+var tabNames = [numTabs]string{"[1] nodes", "[2] devices", "[3] mesh"}
 
 type mode int
 
@@ -68,7 +71,7 @@ const (
 )
 
 type keyMap struct {
-	Tab, One, Two, Up, Down, Copy, Add, Invite, Edit, Revoke, Close, Help, Back, Quit key.Binding
+	Tab, One, Two, Three, Up, Down, Copy, Add, Invite, Edit, Revoke, Close, Help, Back, Quit key.Binding
 }
 
 func defaultKeys() keyMap {
@@ -76,6 +79,7 @@ func defaultKeys() keyMap {
 		Tab:    key.NewBinding(key.WithKeys("tab", "shift+tab"), key.WithHelp("tab", "switch")),
 		One:    key.NewBinding(key.WithKeys("1"), key.WithHelp("1", "nodes")),
 		Two:    key.NewBinding(key.WithKeys("2"), key.WithHelp("2", "devices")),
+		Three:  key.NewBinding(key.WithKeys("3"), key.WithHelp("3", "mesh")),
 		Up:     key.NewBinding(key.WithKeys("up", "k"), key.WithHelp("↑/k", "up")),
 		Down:   key.NewBinding(key.WithKeys("down", "j"), key.WithHelp("↓/j", "down")),
 		Copy:   key.NewBinding(key.WithKeys("space", " "), key.WithHelp("space", "copy")),
@@ -112,6 +116,7 @@ type Model struct {
 
 	tab       tab
 	cursor    int // selected row of the current tab
+	scroll    int // first line of the mesh tab, when it overflows
 	mode      mode
 	addChoice int    // devices add dialog: 0 ssh key, 1 browser
 	closed    string // reason shown in modeClosed
@@ -141,6 +146,10 @@ type Model struct {
 	room   store.Room
 	online map[string]mesh.NodeInfo
 	gen    uint64
+
+	// edgeID and region name the edge serving this TUI, as it tags the
+	// nodes it holds (mesh.Edge); "" on a local mesh.
+	edgeID, region string
 }
 
 // New builds a Model for `self` (the ssh key running the TUI) in room roomID.
@@ -164,6 +173,7 @@ func New(m *mesh.Mesh, roomID, self, jump, sshCmd string) Model {
 	md.noteIn.DynamicHeight = true
 	md.noteIn.MinHeight = 1
 	md.noteIn.MaxHeight = 8
+	md.edgeID, md.region = m.Edge()
 	md.setTheme(true)
 	md.refresh()
 	return md
@@ -414,6 +424,18 @@ func (m Model) handleKey(msg tea.KeyPressMsg) (tea.Model, tea.Cmd) {
 		m.setTab(tabNodes)
 	case key.Matches(msg, k.Two):
 		m.setTab(tabDevices)
+	case key.Matches(msg, k.Three):
+		m.setTab(tabMesh)
+	case m.tab == tabMesh:
+		// The topology is read-only: only scrolling, when it overflows.
+		switch {
+		case key.Matches(msg, k.Up):
+			m.scroll = max(m.scroll-1, 0)
+		case key.Matches(msg, k.Down):
+			m.scroll = min(m.scroll+1, m.meshMaxScroll(m.frameW()))
+		case key.Matches(msg, k.Close):
+			m.mode = modeConfirmClose
+		}
 	case key.Matches(msg, k.Up):
 		if m.cursor > 0 {
 			m.cursor--
@@ -449,7 +471,7 @@ func (m Model) handleKey(msg tea.KeyPressMsg) (tea.Model, tea.Cmd) {
 
 func (m *Model) setTab(t tab) {
 	if t != m.tab {
-		m.tab, m.cursor = t, 0
+		m.tab, m.cursor, m.scroll = t, 0, 0
 	}
 }
 

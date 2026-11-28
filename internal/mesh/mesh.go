@@ -436,6 +436,10 @@ func (m *Mesh) LiveStreams() LiveStreams {
 	return l
 }
 
+// Edge names this edge as it tags the nodes it holds (NodeInfo.EdgeID and
+// Region): both "" on a local (single-edge) mesh.
+func (m *Mesh) Edge() (id, region string) { return m.edgeID, m.region }
+
 // HeldNodes counts the node tunnels this edge holds. A closed tunnel is
 // still counted until its unregistration, lease removal included, is done.
 func (m *Mesh) HeldNodes() int { return int(m.held.Load()) }
