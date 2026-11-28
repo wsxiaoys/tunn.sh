@@ -319,33 +319,52 @@ var reinstallOnce sync.Once
 // binary and rewrites the unit. It runs in its own session: the service restart it
 // triggers would otherwise kill the very process running it.
 //
-// On success the bootstrapper execs the new client, which replaces this
-// process. If it exits first, the fetch failed — a server mid-restart, say —
-// so retry with backoff rather than leave the node on the old build until its
-// next reconnect (the check only runs on connect).
+// On success the bootstrapper restarts us and this process dies, so the
+// goroutine never returns. Any return therefore means we were not replaced —
+// the bootstrapper exited cleanly without restarting us, or it failed — and
+// reinstallLoop retries with backoff rather than leave the node on the old
+// build until its next reconnect (the check only runs on connect).
 func reinstall(cfg Config) {
 	reinstallOnce.Do(func() {
-		go func() {
-			backoff := 2 * time.Second
-			for {
-				cmd := exec.Command("/bin/sh", "-c", reinstallCommand(cfg))
-				cmd.Env = os.Environ()
-				cmd.Stdout = cfg.Log
-				cmd.Stderr = cfg.Log
-				cmd.SysProcAttr = &syscall.SysProcAttr{Setsid: true}
-				err := cmd.Start()
-				if err == nil {
-					err = cmd.Wait() // blocks while the fresh client runs
-					if err == nil {
-						return
-					}
-				}
-				fmt.Fprintf(cfg.Log, "tunn.sh: upgrade: %v; retrying in %s\n", err, backoff)
-				time.Sleep(backoff)
-				backoff = min(backoff*2, 30*time.Second)
+		// nil done: the loop runs for the life of the process, which a
+		// successful replacement ends by killing it.
+		go reinstallLoop(nil, func() error {
+			cmd := exec.Command("/bin/sh", "-c", reinstallCommand(cfg))
+			cmd.Env = os.Environ()
+			cmd.Stdout = cfg.Log
+			cmd.Stderr = cfg.Log
+			cmd.SysProcAttr = &syscall.SysProcAttr{Setsid: true}
+			if err := cmd.Start(); err != nil {
+				return err
 			}
-		}()
+			return cmd.Wait() // blocks while the fresh client runs
+		}, func(err error, backoff time.Duration) {
+			reason := "not replaced"
+			if err != nil {
+				reason = err.Error()
+			}
+			fmt.Fprintf(cfg.Log, "tunn.sh: upgrade: %s; retrying in %s\n", reason, backoff)
+		}, time.Sleep)
 	})
+}
+
+// reinstallLoop retries run until this process is replaced. run returns only if
+// the bootstrapper exited without restarting us; a real success kills this
+// process, so every return — nil or error — is a retry. done, when non-nil,
+// stops the loop (tests); onRetry reports each attempt and sleep paces them.
+func reinstallLoop(done <-chan struct{}, run func() error, onRetry func(error, time.Duration), sleep func(time.Duration)) {
+	backoff := 2 * time.Second
+	for {
+		err := run()
+		select {
+		case <-done:
+			return
+		default:
+		}
+		onRetry(err, backoff)
+		sleep(backoff)
+		backoff = min(backoff*2, 30*time.Second)
+	}
 }
 
 // reinstallCommand is the bootstrapper re-run: `ssh <server> connect --daemon

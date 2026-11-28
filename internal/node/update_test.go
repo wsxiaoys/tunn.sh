@@ -3,6 +3,7 @@ package node
 import (
 	"strings"
 	"testing"
+	"time"
 )
 
 func TestSelfBuildIsSha256(t *testing.T) {
@@ -48,6 +49,41 @@ func TestReinstallCommand(t *testing.T) {
 		if got := reinstallCommand(c.cfg); got != c.want {
 			t.Errorf("reinstallCommand = %s, want %s", got, c.want)
 		}
+	}
+}
+
+// A clean exit from the bootstrapper does NOT mean this process was replaced:
+// `connect --daemon` only rewrites the unit and exits 0. The loop must retry
+// rather than go stale on the old build (the macOS daemon bug).
+func TestReinstallLoopRetriesCleanExit(t *testing.T) {
+	done := make(chan struct{})
+	var runs int
+	var retries []error
+	var waits []time.Duration
+	run := func() error {
+		runs++
+		if runs == 3 {
+			close(done)
+		}
+		return nil // clean exit: nothing replaced us
+	}
+	reinstallLoop(done, run,
+		func(err error, d time.Duration) { retries = append(retries, err); waits = append(waits, d) },
+		func(time.Duration) {})
+
+	if runs != 3 {
+		t.Fatalf("ran %d times, want 3: a clean exit must be retried", runs)
+	}
+	if len(retries) != 2 {
+		t.Fatalf("retried %d times, want 2", len(retries))
+	}
+	for i, err := range retries {
+		if err != nil {
+			t.Errorf("retry %d: got %v, want nil (a clean exit is not success)", i, err)
+		}
+	}
+	if waits[0] != 2*time.Second || waits[1] != 4*time.Second {
+		t.Errorf("backoff = %v, want [2s 4s]", waits)
 	}
 }
 
