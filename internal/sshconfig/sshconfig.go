@@ -3,7 +3,9 @@
 // that gives every caller the short `ssh <relay>+<name>` form. Both the node
 // client (via `connect`, which pins the node's identity) and the server
 // (which serves the block to any machine with `ssh tunn.sh ssh-config | sh`)
-// build the same block, so there is one format and one installer.
+// build the same block, so there is one format and one installer. It is the
+// ssh-config half of the room's two served installers; internal/skill serves
+// the agent skill the same way, with `ssh tunn.sh skill | sh`.
 package sshconfig
 
 import (

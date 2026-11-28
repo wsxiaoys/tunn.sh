@@ -121,30 +121,3 @@ func writeFakeSSH(t *testing.T, path string, lines ...string) {
 		t.Fatal(err)
 	}
 }
-
-func TestSkillMarkdown(t *testing.T) {
-	md := SkillMarkdown("hazy-gecko-59")
-	for _, want := range []string{
-		"name: tunn",
-		"managed-by: tunn connect",
-		"(hazy-gecko-59)",
-		"ssh tunn.sh info",
-		"ssh tunn.sh+<name> '<cmd>'",
-		"scp ./file tunn.sh+<name>:~/work/",
-		"ssh -N -L <port>:127.0.0.1:<port> tunn.sh+<name>",
-	} {
-		if !strings.Contains(md, want) {
-			t.Errorf("skill missing %q", want)
-		}
-	}
-	if strings.Contains(md, "{{room}}") {
-		t.Error("room placeholder left in the skill")
-	}
-	// The documented target is the short form only: neither the -J form nor
-	// its node+ prefix appears anywhere in the skill.
-	for _, banned := range []string{"node+", "-J"} {
-		if strings.Contains(md, banned) {
-			t.Errorf("skill must not mention %q", banned)
-		}
-	}
-}

@@ -14,6 +14,7 @@ import (
 	gossh "golang.org/x/crypto/ssh"
 
 	"tunn.sh/internal/proto"
+	"tunn.sh/internal/skill"
 	"tunn.sh/internal/store"
 )
 
@@ -126,6 +127,14 @@ func TestAllowed(t *testing.T) {
 		if got := Allowed(c.caller, c.target); got != c.want {
 			t.Errorf("Allowed(%s → %s) = %v", c.caller.Key, c.target.Key, got)
 		}
+	}
+}
+
+func TestWelcomeCarriesSkill(t *testing.T) {
+	f := newFixture(t)
+	gpu := connectNode(t, f.m, f.gpu)
+	if want := skill.Markdown(f.room); gpu.w.Skill != want {
+		t.Fatalf("welcome skill:\n%q\nwant:\n%q", gpu.w.Skill, want)
 	}
 }
 

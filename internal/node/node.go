@@ -218,9 +218,9 @@ func handshake(sess *yamux.Session, cfg Config, srv *innerServer, connected *boo
 		return fmt.Errorf("handshake: unexpected %q", w.Type)
 	}
 	srv.setKeys(w.AuthorizedKeys)
-	// The agent skill is installed on the node and refreshed on every
-	// connect, so it always matches the running client (M5-D4).
-	if err := installSkill(w.Room); err != nil {
+	// The agent skill comes from the server in the welcome and is refreshed
+	// on every connect, so it always matches the room (M12).
+	if err := installSkill(w.Skill); err != nil {
 		fmt.Fprintf(cfg.Log, "tunn.sh: skill: %v\n", err)
 	}
 
