@@ -215,19 +215,6 @@ Related: `docs/archive/PLAN-M10.md` §5, `docs/archive/PLAN-M11.md` M11.5.
 
 ---
 
-## Node sshd does not export `SSH_TTY` (node client)
-
-The node's built-in sshd allocates a PTY when asked (measured 2026-11-27: 24×80,
-20 000 lines intact) but does not set `SSH_TTY` in the session's environment,
-as OpenSSH does. The PTY works; scripts and shell rc files that key on
-`SSH_TTY` to detect an interactive SSH login take the wrong branch. Small fix:
-export it, set to the PTY's terminal device, when a PTY is allocated. Ships
-through the self-upgrade path like any node-client change.
-
-Related: `internal/node/session.go` (`pty.StartWithSize`).
-
----
-
 ## Sign the tunn client (stable macOS identity)
 
 The client now installs at one stable path, `$cache/tunn`, so an upgrade no

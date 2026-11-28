@@ -20,6 +20,7 @@ func TestBuildEnvDropsNestingMarkers(t *testing.T) {
 		"WINDOW":              "0",
 		"WINDOWNAME":          "bash",
 		"TERM":                "screen-256color",
+		"SSH_TTY":             "/dev/pts/7",
 	} {
 		t.Setenv(k, v)
 	}
@@ -40,7 +41,7 @@ func TestBuildEnvDropsNestingMarkers(t *testing.T) {
 		t.Fatalf("caller's accepted env did not win: %q", effective["LANG"])
 	}
 	for _, k := range []string{"TUNN_SSH", "HERDR_SOCKET_PATH", "ZELLIJ", "ZELLIJ_SESSION_NAME",
-		"TMUX", "TMUX_PANE", "STY", "WINDOW", "WINDOWNAME"} {
+		"TMUX", "TMUX_PANE", "STY", "WINDOW", "WINDOWNAME", "SSH_TTY"} {
 		if counts[k] != 0 {
 			t.Errorf("%s leaked into child env", k)
 		}

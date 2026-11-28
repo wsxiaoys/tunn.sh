@@ -256,7 +256,7 @@ func (w *webStream) run(size webproto.Size) {
 	if home, err := os.UserHomeDir(); err == nil {
 		cmd.Dir = home
 	}
-	ptmx, err := pty.StartWithSize(cmd, &pty.Winsize{Cols: size.Cols, Rows: size.Rows})
+	ptmx, err := startPty(cmd, &pty.Winsize{Cols: size.Cols, Rows: size.Rows})
 	if err != nil {
 		_ = w.fc.WriteFrame(webproto.FrameError, []byte("tunn: "+err.Error()))
 		return
