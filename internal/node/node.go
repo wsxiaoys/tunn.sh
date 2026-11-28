@@ -315,8 +315,8 @@ func upgradeAvailable(build string) bool {
 var reinstallOnce sync.Once
 
 // reinstall re-runs the server's bootstrapper (`ssh <server> connect --daemon
-// | sh`), which fetches the client the server now serves, repoints the symlink
-// and rewrites the unit. It runs in its own session: the service restart it
+// | sh`), which fetches the client the server now serves, replaces the cached
+// binary and rewrites the unit. It runs in its own session: the service restart it
 // triggers would otherwise kill the very process running it.
 //
 // On success the bootstrapper execs the new client, which replaces this

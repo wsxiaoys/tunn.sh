@@ -1,9 +1,11 @@
 package server
 
 import (
+	"bytes"
 	"os"
 	"os/exec"
 	"path/filepath"
+	"runtime"
 	"strings"
 	"testing"
 )
@@ -31,11 +33,16 @@ func TestBootstrapScript(t *testing.T) {
 	for _, want := range []string{
 		`'linux/amd64') sum=` + cs.byPlatform["linux/amd64"].sum(),
 		`download "$platform" </dev/null`,
-		"--server 'example.com:2222' --daemon", `"$cache/tunn"`,
+		"--server 'example.com:2222' --daemon", `bin="$cache/tunn"`,
+		`suffix=${name#tunn-}`,
 	} {
 		if !strings.Contains(s, want) {
 			t.Errorf("script missing %q:\n%s", want, s)
 		}
+	}
+	// No versioned filename and no symlink: one stable path (macOS TCC).
+	if strings.Contains(s, "ln -sf") || strings.Contains(s, `tunn-$sum`) {
+		t.Errorf("script still writes a versioned path/symlink:\n%s", s)
 	}
 	cs.add("darwin/arm64", bin)
 	multi := bootstrapScript(ParsePublic("example.com:2222"), cs, connectOpts{})
@@ -133,6 +140,72 @@ func TestParseConnectArgs(t *testing.T) {
 		if _, err := parseConnectArgs(bad); err == nil {
 			t.Errorf("%s: accepted", bad)
 		}
+	}
+}
+
+// The bootstrapper lands the client at the single stable path $cache/tunn as
+// a regular file, replacing a legacy symlink, and prunes the older
+// tunn-<sha256> copies there (each was a distinct app to macOS's TCC).
+func TestBootstrapStableInstall(t *testing.T) {
+	dir := t.TempDir()
+	payload := []byte("#!/bin/sh\nprintf connected > \"$MARKER\"\n")
+	clientBin := filepath.Join(dir, "client")
+	if err := os.WriteFile(clientBin, payload, 0o755); err != nil {
+		t.Fatal(err)
+	}
+	cs := newClientSet()
+	platform := runtime.GOOS + "/" + runtime.GOARCH
+	cs.add(platform, clientBin)
+
+	cache := filepath.Join(dir, "cache")
+	if err := os.MkdirAll(cache, 0o755); err != nil {
+		t.Fatal(err)
+	}
+	legacy := filepath.Join(cache, "tunn-"+strings.Repeat("a", 64))
+	if err := os.WriteFile(legacy, []byte("old"), 0o755); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.Symlink(filepath.Base(legacy), filepath.Join(cache, "tunn")); err != nil {
+		t.Skipf("symlink: %v", err)
+	}
+
+	// A fake ssh that serves the payload for `… download <platform>`.
+	binDir := filepath.Join(dir, "bin")
+	if err := os.MkdirAll(binDir, 0o755); err != nil {
+		t.Fatal(err)
+	}
+	fakeSSH := filepath.Join(binDir, "ssh")
+	if err := os.WriteFile(fakeSSH, []byte("#!/bin/sh\ncat "+shq(clientBin)+"\n"), 0o755); err != nil {
+		t.Fatal(err)
+	}
+	marker := filepath.Join(dir, "marker")
+
+	cmd := exec.Command("sh", "-c", bootstrapScript(ParsePublic("tunn.sh"), cs, connectOpts{}))
+	cmd.Env = []string{
+		"PATH=" + binDir + ":" + os.Getenv("PATH"),
+		"TUNN_SSH=" + fakeSSH,
+		"TUNN_CACHE=" + cache,
+		"MARKER=" + marker,
+	}
+	if out, err := cmd.CombinedOutput(); err != nil {
+		t.Fatalf("bootstrap: %v\n%s", err, out)
+	}
+
+	fi, err := os.Lstat(filepath.Join(cache, "tunn"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	if fi.Mode()&os.ModeSymlink != 0 {
+		t.Fatal("$cache/tunn is still a symlink")
+	}
+	if got, err := os.ReadFile(filepath.Join(cache, "tunn")); err != nil || !bytes.Equal(got, payload) {
+		t.Fatalf("installed binary = %q, %v; want the payload", got, err)
+	}
+	if _, err := os.Lstat(legacy); !os.IsNotExist(err) {
+		t.Fatalf("legacy %s not pruned: %v", filepath.Base(legacy), err)
+	}
+	if _, err := os.Stat(marker); err != nil {
+		t.Fatalf("the installed client did not run: %v", err)
 	}
 }
 
