@@ -25,11 +25,17 @@ has. There is **no operator concept** and no fleet-wide panel.
 A room admin can already see **where** their room's nodes are, but not **how
 busy** they are:
 
-- `info`, the admin TUI and the browser room page already list the room's
-  online nodes with the holding edge's `region` / `edge_id` — filled from the
-  node lease (`nodeLease.Region` / `EdgeID` → `NodeInfo`, `internal/mesh/
-  redis.go`; shown in `internal/server/info.go`, `internal/tui/view.go`,
-  `webproto.Node`).
+- `info` and the admin TUI already list the room's online nodes with the
+  holding edge's `region` / `edge_id` — filled from the node lease
+  (`nodeLease.Region` / `EdgeID` → `NodeInfo`, `internal/mesh/redis.go`; shown
+  in `internal/server/info.go`, `internal/tui/view.go`).
+- The **browser room page is a separate deploy** (Cloudflare Pages, built by
+  `make web-build` into `web/app/dist`; not in the relay binary). Its source
+  has the fields (`webproto.Node`, and `Home.tsx` appends ` · <region>` with
+  the edge id only as a hover tooltip), but the deployed bundle can lag the
+  relay — as of writing `app.tunn.sh` predates the commit that added them, so
+  no edge info shows at all. The browser room view is therefore **part of P0**,
+  not a given, and even rebuilt the edge id is a tooltip, not a visible field.
 - What is missing is a **live session count**. `mesh.NodeInfo.Streams` (an
   active relayed-session count) is filled only for nodes *this* edge holds; a
   node another edge holds comes from its lease with `Streams` zero — the
@@ -123,11 +129,15 @@ doc's room-only scope.
 
 Each phase ships on its own.
 
-### P0: show live sessions in `info` / the TUI (Cut A)
-- Display `NodeInfo.Streams` for the nodes the serving edge holds; region /
-  edge already show for all of the room's nodes.
+### P0: show the edge on the room view (info / TUI / web)
+- `info` and the TUI already show region / edge; make the **browser room page**
+  show it too — region as a visible field, and decide whether the edge id is
+  more than a tooltip. This needs the web app rebuilt and redeployed
+  (`make web-build` → `app.tunn.sh`), which is a separate deploy from the
+  relay; the deployed bundle is currently stale.
+- Display `NodeInfo.Streams` for the nodes the serving edge holds.
 - No lease, protocol or hot-path change. Useful immediately, with the
-  anycast-dependent inconsistency above.
+  anycast-dependent inconsistency of Cut A.
 
 ### P1: make the count available for remote nodes (Cut B) and push it live
 - Add the node's live `streams` to the lease (`leaseJSON`) so every edge shows
