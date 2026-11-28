@@ -2,7 +2,7 @@
 
 > **Archived.** M5 shipped: the room is exposed to coding agents with the
 > installed skill. Kept for history. There is no active milestone plan right
-> now; [`../M-edge-network.md`](../M-edge-network.md) is a draft, unscheduled
+> now; [`M-edge-network.md`](M-edge-network.md) is a draft, unscheduled
 > roadmap.
 
 No backward compatibility (as in M2–M4): the ssh surface, `info` output and

@@ -1,6 +1,9 @@
 # M-edge-network — Multi-Host Global Edge Network
 
-Status: **draft / unscheduled** (isolated architectural roadmap; no milestone number yet)
+Status: **complete** (2026-11-28). Phases 0–4 shipped — Phase 1 as M9, Phase 2
+as M10, Phase 3 as PLAN-M11, Phase 4 as the four-region rollout below. There is
+no Phase 5: P2P was dropped. Archived as the record; the text below is the
+roadmap as it was planned, annotated with what landed.
 
 **In one line:** run stateless `tunn.sh` instances across multiple global
 regions behind a single static Anycast IP, terminating nodes and callers at
@@ -77,7 +80,7 @@ Unlike HTTP (`307 Redirect` / `fly-replay`), **SSH has no redirect mechanism**.
 Once `openssh` completes the outer SSH handshake with Edge A and requests
 `direct-tcpip` for `<name>`, Edge A must serve that stream itself.
 
-Earlier notes ([`archive/PLAN-M2.md`](archive/PLAN-M2.md) §8) mentioned a
+Earlier notes ([`PLAN-M2.md`](PLAN-M2.md) §8) mentioned a
 *room-aware router*, which is less attractive here:
 
 - On port 22 there is no Host/SNI header before SSH auth — an edge already has
@@ -291,8 +294,15 @@ which had nothing.
   against the `nrt` Redis, got `(i/o timeout)`, and answered `unavailable`, so
   the caller saw `channel 0: open failed: connect failed: the room directory is
   unavailable; try again shortly`. That is fail-closed and honest (M11-D29) but
-  a hard user-visible failure. A **bounded retry of the read** is the chosen
-  direction; it is not fixed.
+  a hard user-visible failure. **Fixed** by a bounded retry of the read
+  (PR #44, `readWithRetry` in `internal/store/redis.go`): every store read
+  (`Redis.Lookup`, `Redis.Room`, `Cache.currentRev`) gets 3 attempts with
+  growing per-attempt budgets (1 s, 2 s, 3 s) and jittered waits between
+  them, retrying only a Redis that did not answer, never a miss or an error
+  reply; the boot `Ping` uses it too (PR #47). It stays fail-closed
+  (M11-D29): a Redis silent through all three attempts still answers
+  `unavailable`, now at ~6.5 s instead of 10 s. Details in
+  [`BACKLOG.md`](../BACKLOG.md#redis-control-plane-retry-policy-plan-m11-follow-up).
 - **Multi-region is not a speed-up for the operator's own pair.** Singapore-VPN
   ↔ California measured **no change** (about 3.2–3.4 s per connect before and
   after), because `nrt` already sits near the great circle. The honest wins are
@@ -313,8 +323,14 @@ which had nothing.
   with `· <region>`; the TUI detail shows region and edge id; the web node list
   shows the region with the edge id as a tooltip. Each is omitted when the
   region is empty.
-- Decide whether `internal/web`'s pairing rate limiter stays per-edge or moves
-  to shared KV.
+- **Decided: `internal/web`'s pairing rate limiter stays per-edge**
+  (`internal/web/util.go`; `newLimiter(10, time.Minute)` = 10 pairing claims
+  per IP per minute, per edge). The limiter is flood control, not the auth
+  boundary: an invite code is `pair.codeLen = 10` Crockford base32 characters
+  = **50 bits** with a 5-minute TTL, so four edges multiplying the budget by 4
+  changes nothing about guessing. A shared counter would add a Redis round trip
+  and a new failure mode to the onboarding path, and the `local` (single-host)
+  store would still need the in-memory implementation.
 
 ---
 
