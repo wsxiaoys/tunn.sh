@@ -13,6 +13,7 @@ import { openControl, type RelayError } from "../net/relay";
 import type { Msg } from "../proto/webproto";
 import { isIOS, standalone } from "../platform";
 import { nodeFromPath, usePath } from "../router";
+import { errorAction } from "./errors";
 import { Home } from "./Home";
 import { Icon } from "./icons";
 import { Terminal } from "./Terminal";
@@ -74,6 +75,18 @@ export function App() {
   const retry = useRef(0);
   const timer = useRef<number | undefined>(undefined);
 
+  /**
+   * Reconnects after a dropped socket — or a transient relay outage — with
+   * exponential backoff (1s, 2s, … capped at 30s), never resending anything.
+   */
+  function reconnect(d: Device, url: string) {
+    const n = retry.current++;
+    const wait = Math.min(1000 * 2 ** n, 30_000);
+    setPhase({ k: "connecting", retry: n + 1 });
+    window.clearTimeout(timer.current);
+    timer.current = window.setTimeout(() => connect(d, url), wait);
+  }
+
   function connect(d: Device, url: string, token?: string) {
     ctl.current?.close();
     live.current = false;
@@ -92,12 +105,17 @@ export function App() {
         },
         onRoom: (m) => setRoom(m),
         onError: (e: RelayError) => {
-          switch (e.code) {
+          switch (errorAction(e.code, !!token)) {
             case "revoked":
               setPhase({ k: "revoked", msg: "This browser was removed from the room." });
               break;
-            case "denied":
-              setPhase(token ? { k: "failed", msg: e.message } : { k: "unpaired" });
+            case "unpaired":
+              setPhase({ k: "unpaired" });
+              break;
+            case "retry":
+              // The relay couldn't read its store: it has no answer about this
+              // key, so reconnect with backoff like a dropped socket.
+              reconnect(d, url);
               break;
             default:
               setPhase({ k: "failed", msg: e.message });
@@ -110,11 +128,7 @@ export function App() {
             return;
           }
           // Dropped: reconnect with backoff (never resends anything).
-          const n = retry.current++;
-          const wait = Math.min(1000 * 2 ** n, 30_000);
-          setPhase({ k: "connecting", retry: n + 1 });
-          window.clearTimeout(timer.current);
-          timer.current = window.setTimeout(() => connect(d, url), wait);
+          reconnect(d, url);
         },
       },
       token,

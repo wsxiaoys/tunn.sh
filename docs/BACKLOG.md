@@ -344,18 +344,6 @@ Related: `docs/archive/M-edge-network.md` Phase 4 (graceful drain);
 
 ---
 
-## The browser page dead-ends on `unavailable` (web app)
-
-Since M11-D29 the relay closes the page's socket with `unavailable` when the
-room directory cannot be read, but the page's error switch (`App.tsx`
-`onError`) falls through to its `failed` screen for it, so a transient store
-blip needs a manual reload. Intent: treat `unavailable` like a dropped
-connection and reuse the existing `connecting` retry-with-backoff path.
-
-Related: `docs/archive/PLAN-M11.md` M11-D29; `web/app/src/views/App.tsx`.
-
----
-
 ## Ports and firewall reference (PLAN-M11 follow-up)
 
 Our ports are scattered: `:22` (raw SSH) and the relay's `:443`/`:8080` in the
