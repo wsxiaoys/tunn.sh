@@ -1,7 +1,7 @@
 # BACKLOG — tunn.sh
 
 Status: **unplanned ideas** — no concrete plan, no committed scope.
-Last updated: 2026-11-27
+Last updated: 2026-11-28
 
 This is a scratchpad for directions worth exploring. Nothing here is a
 milestone; when an idea becomes work it moves to a `PLAN-M*.md` with a real
@@ -216,33 +216,6 @@ Related: `docs/PLAN-M10.md` §5, `docs/PLAN-M11.md` M11.5.
 
 ---
 
-## Close live `ssh -J` sessions on caller revocation — landed
-
-**Landed** as `docs/PLAN-M11.md` M11-D30, at the edge rather than on the node
-as first proposed here. Revoking a caller's key used to leave its live
-`ssh -J` (and `-L`, `tunn.sh open`) session running, on one edge or across
-edges: only revoking the target node or closing the room ended it. Now the
-edge that granted the session keeps it in a registry (room → caller key →
-session) and, on every change to the room it learns of — its own, another
-edge's `room.changed`, or a resync — re-runs the predicate that admitted it
-(`Lookup(caller)` in the same room, `Allowed(caller, target)`) and closes the
-channel when the answer changed. A sweep re-runs the same check every 5 s, so
-a session granted concurrently with a revocation is closed within one
-interval. A store read that fails closes nothing (M11-D29). No node change, no new inter-edge protocol. The browser terminal
-already ended on device revocation (`kickDevice` / `kickRevokedDevices`,
-`e2e` `TestSpliceRevocation`). Tests: `e2e` `TestSpliceCallerRevocation`,
-`TestSpliceCallerOutageKeepsSessions`, `internal/server`
-`TestCallerSessions*`.
-
-Follow-up, deferred: the caller sees only `Connection to … closed by remote
-host.`, like a network drop, because the edge carries the encrypted inner
-session and can only close it. A node-side `SSH_MSG_DISCONNECT` with a reason
-("key revoked") would tell the caller why; the node's `innerServer.setKeys`
-would have to track each inner connection's key (the `fp` permission records
-it) and disconnect those whose key it drops. A nicety, not a gap.
-
----
-
 ## Node sshd does not export `SSH_TTY` (node client)
 
 The node's built-in sshd allocates a PTY when asked (measured 2026-11-27: 24×80,
@@ -253,6 +226,22 @@ export it, set to the PTY's terminal device, when a PTY is allocated. Ships
 through the self-upgrade path like any node-client change.
 
 Related: `internal/node/session.go` (`pty.StartWithSize`).
+
+---
+
+## Tell a revoked caller why its session closed (node client)
+
+Revoking a caller's key closes its live `ssh -J` / `-L` / `tunn.sh open`
+session at the edge that granted it (`docs/PLAN-M11.md` M11-D30). The caller
+sees only `Connection to … closed by remote host.`, like a network drop,
+because the edge carries the encrypted inner session and can only close it.
+A node-side `SSH_MSG_DISCONNECT` with a reason ("key revoked") would tell the
+caller why; the node's `innerServer.setKeys` would have to track each inner
+connection's key (the `fp` permission records it) and disconnect those whose
+key it drops. A nicety, not a gap: the edge already enforces the revocation.
+Ships through the self-upgrade path like any node-client change.
+
+Related: `docs/PLAN-M11.md` M11-D30; e2e `TestSpliceCallerRevocation`.
 
 ---
 
@@ -322,98 +311,6 @@ distributed <https://docs.livekit.io/transport/self-hosting/distributed/>.
 
 ---
 
-## Graceful drain on `SIGTERM` (Phase 4) — landed
-
-**Landed** as the `docs/M-edge-network.md` Phase 4 drain. On `SIGTERM` (or
-`SIGINT`) the edge logs `draining: N live stream(s) (L local, S spliced out),
-M node(s); up to 8s`, closes its **listeners only** — SSH (`Shutdown` with an
-already-canceled context: the listener closes, connections stay), the relay
-(same, and its WebSockets are hijacked so `http.Server` never touches them),
-and the inter-edge listener (`interedge.Listener.Close` now stops accepting
-and leaves established peer sessions up) — and waits for its live streams to
-end, polling every 50 ms, bounded by `drainTimeout = 8s`. Empty is
-`Mesh.LiveStreams().Total() == 0`, the sum of two counts:
-
-- **held-node streams**: `Node.streams` on every node this edge holds — SSH
-  and web callers here, and splices other edges opened here;
-- **caller streams this edge relays out** to nodes other edges hold
-  (`Stream.Relay` of a spliced stream, counted in `Mesh.splicedOut`,
-  decremented by `defer` on every exit path).
-
-The second count is why the measure is not "held-node streams" alone: a
-caller's `ssh -J` session on A to a node on B counts on B's `Node`, not on
-A, so with held-node streams alone A would exit at once and cut it. Node
-tunnels without streams do not hold the drain: a node reconnects elsewhere
-after its 1 s backoff. When empty — at once if nothing was live — or at the
-bound, the edge closes everything left (SSH, relay, peer pool), waits up to
-1 s for its node tunnels to unregister (their normal close removes the
-leases, so callers stop being sent to a dead edge), and exits 0: at most 9 s,
-comfortably under the platform's `kill_timeout` (operator config — the grace
-period between SIGTERM and SIGKILL). Authorization is unchanged while draining:
-the `callerSessions` sweep and the revocation re-check keep running. No new
-flag or env var.
-
-Of LiveKit's definition we adopted: stop growing, finish live work, exit as
-soon as empty, bounded. We deliberately did **not** adopt "keep accepting new
-participants into existing rooms": a draining edge's listener closes, so a
-new caller (to any room) is refused and lands on another edge, which is what
-the Phase 4 bullet always said. A draining edge does still serve new splices
-other edges open over an established peer session to a node it still holds.
-
-Measured (`e2e`, two real edges, real OpenSSH, laptop): an idle edge (one
-node tunnel, no stream) exits **53–56 ms** after `SIGTERM`; with a live local
-session ended 1.5 s in, the edge exits **90–107 ms** after the session ends
-(1.65 s after `SIGTERM`); with a spliced-out session alive past the bound it
-exits at **8.01–8.02 s**; a new `ssh` to the draining edge is refused in
-7–15 ms; the node is reachable again through the other edge **1.06–1.10 s**
-after its edge exited. Tests: `e2e` `TestDrainIdleEdgeExitsAtOnce`,
-`TestDrainWaitsForLocalSession`, `TestDrainHoldsSplicedOutSessionToBound`;
-`internal/mesh` `TestLiveStreamsCountsSplicedSessionOnBothEdges`;
-`internal/interedge` `TestListenerCloseKeepsSessions`.
-
-**Verified in prod (v65, two edges in nrt, 2026-11-27).** Three restarts with
-`fly machine restart -s SIGTERM`; the log shows `Sending signal SIGTERM` each
-time. Measured:
-
-- **Idle** (`8d3014aee52448`): `draining: 0 live stream(s) (0 local, 0
-  spliced out), 2 node(s)`, `drain: no live stream after 0s`, `drained in
-  152ms`; `started` with both checks passing about 4 s after SIGTERM. Both
-  nodes were `tunnel up` on `8d96660a327998` 3 s after the stop.
-- **Live, spliced out** (`8d3014aee52448`): `draining: 2 live stream(s) (0
-  local, 2 spliced out), 0 node(s)`, then `drain: 8s bound reached with 2
-  live stream(s): closing them`, `drained in 8.048s`; back about 11 s after
-  SIGTERM. One of the two streams was a live **browser web session**
-  (`web tunn.sh+laptop`), the other an `ssh -J` — so `LiveStreams` counted
-  both kinds on the caller's edge.
-- **Live, local** (`8d96660a327998`, holding both nodes): `draining: 2 live
-  stream(s) (2 local, 0 spliced out), 2 node(s)`, bound reached, `drained in
-  8.101s`; back about 10 s after SIGTERM. tinybox was `tunnel up` on the
-  other machine 2 s after the drain ended, and a new `ssh -J tunn.sh
-  node+tinybox` succeeded in 3.26 s and 3.30 s, the same as an ordinary
-  connect.
-- The caller's session ended with the clean `Connection to node+tinybox
-  closed by remote host.`
-
-A session still live at the bound **is cut at the bound, by design**:
-graceful here means bounded, not seamless. In both live runs that included
-someone else's browser session.
-
-Not verified in prod (unit/e2e only): the up-to-1 s wait for node leases to
-be released, the "second signal exits at once" escape hatch, and the sweep
-while draining (not separately observable in prod). Two findings came out of
-the live runs: *A draining edge refuses new connections instead of rerouting
-them* (below) and a store read timing out mid-drain (*Redis control-plane
-retry policy*, below).
-
-Operational note: `fly machine restart` sends **SIGINT** by default
-(`fly machine restart --help`); the server drains on either signal.
-
-Related: `docs/M-edge-network.md` Phase 4 (graceful drain); `docs/PLAN-M11.md` §8.
-Source: LiveKit self-hosting — <https://docs.livekit.io/transport/self-hosting/>,
-distributed <https://docs.livekit.io/transport/self-hosting/distributed/>.
-
----
-
 ## A draining edge refuses new connections instead of rerouting them (Phase 4 follow-up)
 
 Measured in prod (v65, 2026-11-27): about 5 s into `8d3014aee52448`'s drain,
@@ -437,8 +334,8 @@ on check state. Trigger: a user-visible complaint about refused connects
 during deploys, or a deploy cadence that makes drains with live sessions
 common.
 
-Related: *Graceful drain on `SIGTERM`* (above); `docs/M-edge-network.md`
-Phase 4.
+Related: `docs/M-edge-network.md` Phase 4 (graceful drain);
+`internal/server/drain.go`.
 
 ---
 
@@ -478,99 +375,48 @@ ports and firewall <https://docs.livekit.io/transport/self-hosting/ports-firewal
 
 ## Redis control-plane retry policy (PLAN-M11 follow-up)
 
-Our reconnect delays are fixed constants with no backoff and no jitter:
-`resubscribeDelay = 1s` (`internal/mesh/redis.go`), the lease-refresh ticker at
-10 s, and `redisPoll = 500ms` (`internal/pair/redis.go`). If Redis (or Upstash's
-proxy) is unhealthy, every edge retries on the same fixed cadence, roughly in
-lockstep — a retry storm. LiveKit's server config names the shape we lack: a
-total retry window (`retry_timeout`), exponentially increasing waits bounded
-between `min_retry_interval` and `max_retry_interval`, and a buffer that drops
-beyond `stream_buffer_size`. Its relay write loop (`pkg/routing/signal.go`)
-doubles the interval up to the cap and has **no jitter** — an earlier version
-of this entry credited LiveKit with "backoff+jitter"; that was wrong, the
-jitter is ours to add, because our edges retry in lockstep. Absorb:
-exponential backoff, plus our own jitter, for the lease refresh, the event
-resubscribe and the pair poll, capped, with a total window; and a refresh failure should be an explicit state, not a silent path to
-lease expiry. Trigger: M11.5, when a second edge shares the Redis and a lockstep
-retry across edges first exists.
+**The read path is done.** Every store read (`Redis.Lookup`, `Redis.Room`,
+`Cache.currentRev`) and the boot `Ping` go through `readWithRetry`
+(`internal/store/redis.go`, PR #44 and PR #47): 3 attempts with growing
+per-attempt budgets (1 s, 2 s, 3 s) and fully jittered waits between them,
+retrying only a Redis that did not answer. `store.ConnectRedis` sets the
+go-redis bounds explicitly (`ContextTimeoutEnabled`, 5 s read/write, 3 library
+retries). Tests: `internal/mesh` `TestRedisStoreRead*`, `internal/store`
+`TestConnectRedisSilentConns`.
 
-From the same reading: `redisTimeout` equalled `leaseRefresh` (10 s,
-`internal/mesh/redis.go`), so one slow Redis interval consumed a whole refresh
-cycle — a 30 s TTL tolerates three. **Fixed in M11.5 (M11-D28):** the mesh's
-`redisTimeout` is now 3 s against the 10 s refresh. What remains here is the
-policy itself: backoff with jitter, a total retry window, and an explicit
-refresh-failure state. (`internal/store` and `internal/pair` keep their own
-10 s `redisTimeout`; neither runs on the lease-refresh cadence.)
+**What remains is the background cadence.** Its reconnect delays are fixed
+constants with no backoff and no jitter: `resubscribeDelay = 1s`
+(`internal/mesh/redis.go`), the lease-refresh ticker at 10 s, and
+`redisPoll = 500ms` (`internal/pair/redis.go`). If Redis (or Upstash's proxy)
+is unhealthy, every edge retries on the same fixed cadence, roughly in
+lockstep — a retry storm across the edges sharing one Redis. LiveKit's server
+config names the shape we lack: a total retry window (`retry_timeout`),
+exponentially increasing waits bounded between `min_retry_interval` and
+`max_retry_interval`, and a buffer that drops beyond `stream_buffer_size`. Its
+relay write loop (`pkg/routing/signal.go`) doubles the interval up to the cap
+and has **no jitter**; the jitter is ours to add, because our edges retry in
+lockstep. Absorb: exponential backoff plus jitter for the lease refresh, the
+event resubscribe and the pair poll, capped, with a total window; and a
+refresh failure should be an explicit state, not a silent path to lease
+expiry.
 
-Evidence from the prod drain runs (v65, 2026-11-27): about 5 s into a drain
-the draining machine logged `ssh -J: re-check: the room directory is
-unavailable; try again shortly (i/o timeout): keeping 1 session(s)`. The
-behaviour is correct and fail-closed (M11-D29): an outage closes nothing. The
-consequence is that **a revocation cannot be enforced** while the store cannot
-be read — here bounded by the drain. Inferred: the read was the caller-session
-sweep (`callerSweepInterval = 5s`). Why it timed out while the machine was
-being stopped is unknown; it was not investigated.
+Also open:
 
-The timeouts are scattered, and some cannot fire. The hand-written ones are
-contexts: `redisTimeout` is 10 s in `internal/store/redis.go` and
-`internal/pair/redis.go`, and 3 s in `internal/mesh/redis.go`. Underneath
-them, `go.mod` pins `github.com/redis/go-redis/v9 v9.24.0`, whose `Options`
-defaults `ReadTimeout` to 5 s (and `WriteTimeout` follows it). The client
-(`store.ConnectRedis`: `redis.ParseURL` + `redis.NewClient`) sets neither, so
-it inherits that 5 s, unless the operator's Redis URL sets one. Whichever fires
-first is the real bound, so the store's and pair's 10 s contexts are partly
-fictional: a blocked read gives up at 5 s. Also from the v9.24.0 source:
-with `ContextTimeoutEnabled` unset (the default, and ours),
-`baseClient.context` hands the socket `context.Background()`, so no context
-deadline shortens a blocked socket read, not even the mesh's 3 s. The mid-drain
-`i/o timeout`, about 5 s after SIGTERM, matches the inherited 5 s socket read,
-not the store's 10 s context. The retry policy should replace this with one
-explicit set of bounds.
+- `internal/store` and `internal/pair` keep their own 10 s `redisTimeout`
+  against the mesh's 3 s; the policy should leave one explicit set of bounds,
+  and may retune the 5 s socket bound, with evidence.
+- Lowering the *incidence* of dead pooled connections (a `ConnMaxIdleTime` or
+  TCP-keepalive reaper). A dead pooled connection is only detected after the
+  5 s `ReadTimeout`; the read retry shortens that blip, it does not prevent it.
+- While the store cannot be read, a revocation cannot be enforced: the
+  caller-session re-check keeps sessions through an outage (M11-D29, correct
+  and fail-closed). Seen in prod (v65, 2026-11-27) mid-drain as `ssh -J:
+  re-check: the room directory is unavailable; try again shortly (i/o
+  timeout): keeping 1 session(s)`; why that read timed out while the machine
+  was stopping was not investigated.
 
-**Library-side bounds made explicit.** `store.ConnectRedis` now sets
-`ContextTimeoutEnabled`, `ReadTimeout`/`WriteTimeout` (5 s, today's effective
-read bound) and `MaxRetries`/`MinRetryBackoff`/`MaxRetryBackoff` (3, 10 ms,
-1 s, the values go-redis gave us), overriding the URL — each because go-redis
-reads `0` as "the default", not "none". The context is now authoritative: a
-blocked read gives up at the earlier of the context deadline and the 5 s
-socket timeout. Measured against a black-holed socket
-(`TestRedisBlockedReadBoundedByContext`, `internal/mesh`): a mesh read returns
-at 3.0 s, its `redisTimeout`, where it took 5.0 s before. What remains open
-is only our own call-site retry policy above; it may also retune the 5 s
-socket bound, with evidence.
-
-**Connect-path store reads now retry** (fix/store-read-retry). Measured in
-prod (four edges, 2026-11-27): about 1 connect in 12 failed with `the room
-directory is unavailable`, because the holding edge's splice re-check
-(`Store.Lookup`, `internal/mesh/splice.go` `spliceCheck`) timed out against
-the `nrt` Redis. Reproduced locally (loopback proxy in front of miniredis,
-stalling the client's pooled connections): a dead pooled connection is only
-detected after the 5 s `ReadTimeout`, so one dead connection already cost a
-5 s stall (go-redis's own retry on a fresh connection then saved the read,
-5.03 s), and **two** dead connections ended in `unavailable` at the store's
-10 s bound — the prod error shape. Every store read (`Redis.Lookup`,
-`Redis.Room`, `Cache.currentRev`) now goes through `readWithRetry`
-(`internal/store/redis.go`), modelled on LiveKit: 3 attempts
-(`SignalRelayConfig.ConnectAttempts: 3`, `pkg/config/config.go`, beside
-`RetryTimeout: 7500ms`, `MinRetryInterval: 500ms`, `MaxRetryInterval: 4s`)
-with a per-attempt budget that grows (1 s, 2 s, 3 s; LiveKit's join loop in
-`pkg/service/rtcservice.go` uses `time.Duration(3+attempt) * time.Second`),
-and a fully jittered delay between attempts (≤250 ms, then ≤500 ms; ours,
-not LiveKit's). Each attempt is bounded by its budget and the caller's
-context; only "no answer" is retried (net errors and timeouts,
-EOF/ECONNRESET/ECONNREFUSED, `ErrUnavailable`), never a miss or an error
-reply, and the caller's own cancellation returns at once. Measured
-(`internal/mesh` `TestRedisStoreRead*`): two dead connections → the room at
-3.3 s (was `unavailable` at 10.0 s); one → 1.15 s (was 5.03 s); a silent
-Redis → `unavailable` at 6.5 s (was 10.0 s) — fail-closed (M11-D29), only
-faster. Three or more dead connections still end in `unavailable`: this
-shortens a blip, it does not make an unhealthy Redis succeed. Not done here:
-lowering the *incidence* of dead pooled connections (a `ConnMaxIdleTime` or
-TCP-keepalive reaper), and the background cadence above (`resubscribeDelay`,
-the lease refresh, the `pair` poll), which is what remains open in this
-entry.
-
-Related: `internal/mesh/redis.go`, `internal/pair/redis.go`; `docs/PLAN-M10.md` §5.
+Related: `internal/mesh/redis.go`, `internal/pair/redis.go`,
+`internal/store/redis.go`; `docs/PLAN-M10.md` §5.
 Source: LiveKit self-hosting — <https://docs.livekit.io/transport/self-hosting/>,
 distributed <https://docs.livekit.io/transport/self-hosting/distributed/>; server
 config sample <https://github.com/livekit/livekit/blob/master/config-sample.yaml>;
@@ -647,23 +493,16 @@ Related: `docs/PLAN-M11.md` §5.3, M11-D6, M11-D18, M11-D22.
 
 ---
 
-## Cross-edge presence in `info` and the browser snapshot — landed (PR #34)
+## Presence phantoms after an edge dies (PLAN-M11 follow-up)
 
-**Landed** before M11.5, as `docs/PLAN-M11.md` M11-D27. `Mesh.Online` used to
-list only the nodes this edge holds, so with two edges `ssh tunn.sh info` and
-the browser's room snapshot on edge A showed a node held by edge B as offline,
-with no host key, and the page on A offered no terminal for it. Now every
-edge keeps a presence view of the nodes the other edges hold: `node.online`
-carries the node's lease (host key, platform, shell, stream kinds, room,
-since), `node.offline` removes it, and every (re)subscribe rebuilds the view
-from the leases (pub/sub has no replay). The display read is unchanged —
-`Room()` from RAM gates it by membership — and no grant path reads the view.
-
-What remains is the accepted **phantom**: an edge that dies without
-`node.offline` leaves its nodes "online" elsewhere until they reconnect, the
-next resync, or a splice to them is answered `offline`. A click on one is told
-`offline` (M11-D7). Revisit only if M11.5 shows phantoms lingering in
-practice; the cheap fix then is a resync on a timer, not a heartbeat.
+Every edge keeps a display-only presence view of the nodes the other edges
+hold (`docs/PLAN-M11.md` M11-D27), rebuilt from the leases on every
+(re)subscribe. An edge that dies without publishing `node.offline` leaves its
+nodes "online" in `info` and the browser snapshot on the other edges until
+they reconnect, the next resync, or a splice to them is answered `offline`
+(M11-D7). The phantom is accepted: no grant reads the view. Trigger: phantoms
+observed lingering in practice; the cheap fix then is a resync on a timer, not
+a heartbeat.
 
 Related: `docs/PLAN-M10.md` M10-D8, `docs/PLAN-M11.md` M11-D27,
 `internal/mesh/redis.go` (presence view), `internal/mesh/mesh.go` `Online`.
