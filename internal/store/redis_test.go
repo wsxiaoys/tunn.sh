@@ -334,7 +334,7 @@ func stallConns(t *testing.T, target string, silent int32) (addr string, accepte
 // ConnectRedis's boot check is retried like a store read, so it survives
 // Redis staying silent on up to two fresh connections and gives up on the
 // third, after about 6.6 s (1 s + 2 s + 3 s budgets plus jitter), with the
-// same error prod logged on nrt on 2026-11-28: a per-attempt expiry surfaces
+// same error observed in production: a per-attempt expiry surfaces
 // as "read tcp …: i/o timeout", not as a context error. The lower bounds are
 // the attempt budgets; the upper bounds only leave room for a loaded machine.
 func TestConnectRedisSilentConns(t *testing.T) {
