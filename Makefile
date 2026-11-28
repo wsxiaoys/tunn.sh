@@ -82,7 +82,7 @@ yamux-interop:
 e2e:
 	$(GO) test ./e2e/ -count=1 -v
 
-## preview: render the admin TUI to stdout without SSH
+## preview: render the admin TUI to stdout without SSH (auto light/dark; PREVIEW_THEME=light|dark forces)
 .PHONY: preview
 preview:
 	@PREVIEW=1 $(GO) test ./internal/tui/ -run TestPreview -count=1 -v

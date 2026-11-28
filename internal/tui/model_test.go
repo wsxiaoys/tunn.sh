@@ -496,12 +496,26 @@ func TestLongKeyKeepsLayoutStable(t *testing.T) {
 	}
 }
 
+// previewDark picks the palette make preview renders with: PREVIEW_THEME
+// (light|dark) forces it, otherwise the terminal is queried (OSC 11) and
+// falls back to dark when it does not answer.
+func previewDark() bool {
+	switch strings.ToLower(strings.TrimSpace(os.Getenv("PREVIEW_THEME"))) {
+	case "light":
+		return false
+	case "dark":
+		return true
+	}
+	return lipgloss.HasDarkBackground(os.Stdin, os.Stdout)
+}
+
 // TestPreview prints the screens (make preview).
 func TestPreview(t *testing.T) {
 	if os.Getenv("PREVIEW") == "" {
 		t.Skip("set PREVIEW=1")
 	}
 	m, ms := newTestModel(t, 100, 28)
+	m.setTheme(previewDark())
 	ms.AddMember(m.roomID, newKey(t, ""), "macbook", nodeOnly)
 	ms.AddMember(m.roomID, newKey(t, ""), "gpu-1", reachable)
 	ms.AddMember(m.roomID, newKey(t, ""), "phone", adminOnly)
