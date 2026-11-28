@@ -55,12 +55,7 @@ type fakeNode struct {
 
 func connectNode(t *testing.T, m *Mesh, key string) *fakeNode {
 	t.Helper()
-	return connectHost(t, m, key, "")
-}
-
-func connectHost(t *testing.T, m *Mesh, key, hostname string) *fakeNode {
-	t.Helper()
-	return connectHello(t, m, key, proto.Msg{Type: proto.TypeHello, Platform: "linux/amd64", Hostname: hostname, Shell: "herdr",
+	return connectHello(t, m, key, proto.Msg{Type: proto.TypeHello, Platform: "linux/amd64", Shell: "herdr",
 		Streams: []string{proto.StreamSSH, proto.StreamWeb}})
 }
 
@@ -391,24 +386,30 @@ func TestEnrollFreshKeyIsNodeOnly(t *testing.T) {
 	}
 }
 
-// An automatically named node is renamed after its hostname on first connect.
-func TestFirstConnectNamesNode(t *testing.T) {
+// A node's name is derived once from its key comment when the key is added;
+// connecting never renames it.
+func TestConnectKeepsName(t *testing.T) {
 	f := newFixture(t)
 	k := newKey(t)
-	if _, err := f.m.AddMember(f.room, k, "", store.Access{Node: true}); err != nil {
+	line := k + " meng@GPU-1.local"
+	norm, err := store.NormalizeKey(line)
+	if err != nil {
 		t.Fatal(err)
 	}
-	gen := f.m.Generation()
-	n := connectHost(t, f.m, k, "GPU.lan")
-	if n.w.Name != "gpu-1" { // "gpu" is taken
-		t.Fatalf("welcome name: %+v", n.w)
+	mem, err := f.m.AddMember(f.room, line, "", store.Access{Node: true})
+	if err != nil {
+		t.Fatal(err)
 	}
-	if f.m.Generation() == gen {
-		t.Fatal("rename did not bump the generation")
+	if mem.Name != "gpu-1" {
+		t.Fatalf("derived name: %+v", mem)
+	}
+	n := connectNode(t, f.m, norm)
+	if n.w.Name != "gpu-1" {
+		t.Fatalf("welcome name %q, want gpu-1", n.w.Name)
 	}
 	room, _, _ := f.m.Store.Room(f.room)
-	if m, ok := room.Member("gpu-1"); !ok || m.NameAuto {
-		t.Fatalf("member after first connect: %+v", m)
+	if m, ok := room.Member("gpu-1"); !ok {
+		t.Fatalf("member after connect: %+v", m)
 	}
 }
 

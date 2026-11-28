@@ -56,7 +56,7 @@ func TestRedisRoomLifecycle(t *testing.T) {
 		t.Fatal(err)
 	}
 	r, m, _, _ := s.Lookup(admin)
-	if r.ID != room.ID || !m.Admin || m.Node || m.Name != "macbook-pro" || !m.NameAuto {
+	if r.ID != room.ID || !m.Admin || m.Node || m.Name != "macbook-pro" {
 		t.Fatalf("creator: %+v", m)
 	}
 	if _, err := s.CreateRoom(admin); !errors.Is(err, ErrRoomCreated) {
@@ -101,7 +101,7 @@ func TestRedisRoomLifecycle(t *testing.T) {
 
 	s2 := openRedis(t, mr)
 	r, m, ok, _ := s2.Lookup(box)
-	if !ok || r.ID != room.ID || m.Name != "gpu-1" || !m.Node || !m.Reachable || m.Admin || m.NameAuto {
+	if !ok || r.ID != room.ID || m.Name != "gpu-1" || !m.Node || !m.Reachable || m.Admin {
 		t.Fatalf("reload lookup: %v %+v %+v", ok, r, m)
 	}
 
@@ -165,17 +165,6 @@ func TestRedisSetNote(t *testing.T) {
 func TestRedisNodes(t *testing.T)        { _, s := newRedis(t); testNodes(t, s) }
 func TestRedisUpdateMember(t *testing.T) { _, s := newRedis(t); testUpdateMember(t, s) }
 func TestRedisDerivedNames(t *testing.T) { _, s := newRedis(t); testDerivedNames(t, s) }
-
-func TestRedisNameFromHostErrors(t *testing.T) {
-	_, s := newRedis(t)
-	room, _ := s.CreateRoom(newKey(t))
-	if _, _, err := s.NameFromHost("no-such-room", newKey(t), "h"); !errors.Is(err, ErrNoRoom) {
-		t.Fatalf("missing room: %v", err)
-	}
-	if _, _, err := s.NameFromHost(room.ID, newKey(t), "h"); !errors.Is(err, ErrNoMember) {
-		t.Fatalf("missing member: %v", err)
-	}
-}
 
 // store_test.go TestDevices on redis.
 func TestRedisDevices(t *testing.T) {

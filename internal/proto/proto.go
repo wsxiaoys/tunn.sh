@@ -43,7 +43,6 @@ type Msg struct {
 	HostKey  string   `json:"host_key,omitempty"` // node's inner SSH host key (authorized_keys format)
 	Platform string   `json:"platform,omitempty"` // GOOS/GOARCH, e.g. "linux/amd64"
 	Shell    string   `json:"shell,omitempty"`    // --shell command, "" = login shell (display only)
-	Hostname string   `json:"hostname,omitempty"` // os.Hostname(), for automatic naming
 	Streams  []string `json:"streams,omitempty"`  // stream kinds the node serves
 
 	// welcome

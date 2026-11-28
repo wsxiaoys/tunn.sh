@@ -24,8 +24,6 @@ import (
 	"syscall"
 	"testing"
 	"time"
-
-	"tunn.sh/internal/store"
 )
 
 var serverBin, clientBin string
@@ -189,7 +187,6 @@ func boundedCmd(ctx context.Context, name string, args ...string) *exec.Cmd {
 // member is a room-file member (M2 format).
 type member struct {
 	Name      string `json:"name"`
-	NameAuto  bool   `json:"name_auto,omitempty"`
 	Key       string `json:"key"`
 	Note      string `json:"note,omitempty"`
 	Node      bool   `json:"node,omitempty"`
@@ -279,7 +276,7 @@ Host *
 			{Name: "admin", Key: strip(m.pub["admin"]), Admin: true},
 			{Name: "mac", Key: strip(m.pub["mac"]), Node: true},
 			{Name: "gpu", Key: strip(m.pub["gpu"]), Node: true, Reachable: true, Note: "gpu: training"},
-			{Name: "node-auto", NameAuto: true, Key: strip(m.pub["auto"]), Node: true},
+			{Name: "node-auto", Key: strip(m.pub["auto"]), Node: true},
 			{Name: "chrome-e2e", Key: strip(m.pub["browser"]), Device: true},
 		}),
 	}
@@ -711,24 +708,16 @@ func TestConnectShell(t *testing.T) {
 	}
 }
 
-// An automatically named node takes its hostname on first connect.
-func TestFirstConnectNaming(t *testing.T) {
-	hn, _ := os.Hostname()
-	want := normalizeHost(hn)
-	if want == "" || want == "admin" || want == "mac" || want == "gpu" {
-		t.Skipf("hostname %q not usable for this test", hn)
-	}
+// A node's name is fixed when the key is added; connecting never renames it.
+func TestConnectKeepsName(t *testing.T) {
 	m := newMesh(t)
 	m.connect("auto")
-	if !strings.Contains(m.logs["auto"].String(), "as "+want+" ") {
-		t.Fatalf("connect line (want %q):\n%s", want, m.logs["auto"])
-	}
-	if r := m.run("admin", "ssh", "", "-J", host, "node+"+want, "echo named"); r.stdout != "named\n" {
-		t.Fatalf("exec by hostname name: %+v", r)
+	if !strings.Contains(m.logs["auto"].String(), "as node-auto ") {
+		t.Fatalf("connect line:\n%s", m.logs["auto"])
 	}
 	b, _ := os.ReadFile(filepath.Join(m.dir, "data", "room-test-room-01.json"))
 	if strings.Contains(string(b), "name_auto") {
-		t.Fatalf("name should be frozen:\n%s", b)
+		t.Fatalf("name_auto should be gone:\n%s", b)
 	}
 }
 
@@ -748,9 +737,6 @@ func TestAdminKeyIsNode(t *testing.T) {
 		t.Fatalf("self login: %+v", r)
 	}
 }
-
-// normalizeHost mirrors store.NormalizeName for the hostname.
-func normalizeHost(h string) string { return store.NormalizeName(h) }
 
 // `ssh -L`/`-W` reach any loopback port on a node, and only loopback
 // (PLAN-M3 §5).

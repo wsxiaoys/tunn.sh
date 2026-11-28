@@ -638,7 +638,7 @@ func (m *Model) suggestName() {
 		if _, existing, ok, _ := m.mesh.Store.Lookup(key); ok {
 			sug = existing.Name
 		} else {
-			base := store.DeriveName(store.KeyComment(line), "", key, m.formTab == tabNodes)
+			base := store.DeriveName(store.KeyComment(line), key, m.formTab == tabNodes)
 			sug = store.UniqueName(m.room, base, "")
 		}
 	}

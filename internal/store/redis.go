@@ -353,7 +353,7 @@ func (s *Redis) CreateRoom(keyLine string) (Room, error) {
 	if err != nil {
 		return Room{}, err
 	}
-	name := DeriveName(KeyComment(keyLine), "", key, false)
+	name := DeriveName(KeyComment(keyLine), key, false)
 	ctx, cancel := redisCtx()
 	defer cancel()
 	for {
@@ -372,7 +372,7 @@ func (s *Redis) CreateRoom(keyLine string) (Room, error) {
 			}
 			now := time.Now().UTC()
 			r = &Room{ID: id, Created: now, Members: []Member{{
-				Name: name, NameAuto: true, Key: key, Access: Access{Admin: true}, Added: now,
+				Name: name, Key: key, Access: Access{Admin: true}, Added: now,
 			}}}
 			return s.commitRoom(ctx, tx, r, []string{key}, nil)
 		}, redisKeyKey(key), redisRoomKey(id))
@@ -387,7 +387,7 @@ func (s *Redis) CreateRoom(keyLine string) (Room, error) {
 }
 
 // AddMember authorizes a new key in room. An empty name is derived from the
-// key comment (§1.4) and stays automatic until the node's first connect.
+// key comment (§1.4) when the key is added and then stays fixed.
 func (s *Redis) AddMember(roomID, keyLine, name string, a Access) (Member, error) {
 	key, err := NormalizeKey(keyLine)
 	if err != nil {
@@ -416,11 +416,11 @@ func (s *Redis) AddMember(roomID, keyLine, name string, a Access) (Member, error
 		}
 		n := name
 		if auto {
-			n = uniqueName(*r, DeriveName(KeyComment(keyLine), "", key, a.Node), "")
+			n = uniqueName(*r, DeriveName(KeyComment(keyLine), key, a.Node), "")
 		} else if _, taken := r.Member(n); taken {
 			return ErrNameTaken
 		}
-		m = Member{Name: n, NameAuto: auto, Key: key, Access: a, Added: time.Now().UTC()}
+		m = Member{Name: n, Key: key, Access: a, Added: time.Now().UTC()}
 		r.Members = append(r.Members, m)
 		return s.commitRoom(ctx, tx, r, []string{key}, nil)
 	}, redisRoomKey(roomID), redisKeyKey(key))
@@ -508,7 +508,7 @@ func (s *Redis) UpdateMember(roomID, name, newName string, a Access) (Member, er
 		}
 		m = old
 		if newName != old.Name {
-			m.Name, m.NameAuto = newName, false
+			m.Name = newName
 		}
 		m.Access = a
 		r.Members[idx] = m
@@ -544,43 +544,6 @@ func (s *Redis) SetNote(roomID, name, note string) (Member, error) {
 		return Member{}, err
 	}
 	return m, nil
-}
-
-// NameFromHost is the first-connect rename (§1.4): a node whose name is
-// still automatic is renamed after its hostname (made unique), and its name
-// is frozen from then on. changed reports whether the name changed.
-func (s *Redis) NameFromHost(roomID, key, hostname string) (m Member, changed bool, err error) {
-	ctx, cancel := redisCtx()
-	defer cancel()
-	var old Member
-	err = s.txn(ctx, func(tx *redis.Tx) error {
-		r, err := getRoom(ctx, tx, roomID)
-		if err != nil {
-			return err
-		}
-		idx := slices.IndexFunc(r.Members, func(m Member) bool { return m.Key == key })
-		if idx < 0 {
-			return ErrNoMember
-		}
-		old = r.Members[idx]
-		m = old
-		if !old.NameAuto || !old.Node {
-			return nil
-		}
-		m.NameAuto = false
-		if base := NormalizeName(hostname); base != "" {
-			m.Name = uniqueName(*r, base, key)
-		}
-		r.Members[idx] = m
-		return s.commitRoom(ctx, tx, r, nil, nil)
-	}, redisRoomKey(roomID))
-	switch {
-	case errors.Is(err, ErrNoRoom), errors.Is(err, ErrNoMember):
-		return Member{}, false, err
-	case err != nil:
-		return old, false, err
-	}
-	return m, m.Name != old.Name, nil
 }
 
 // RemoveMember revokes the member called name. The last admin cannot be

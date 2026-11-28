@@ -196,14 +196,12 @@ func handshake(sess *yamux.Session, cfg Config, srv *innerServer, connected *boo
 		return err
 	}
 	ctrl := proto.NewConn(st)
-	hostname, _ := os.Hostname()
 	if err := ctrl.Send(proto.Msg{
 		Type:     proto.TypeHello,
 		Version:  proto.Version,
 		HostKey:  srv.hostKeyString(),
 		Platform: runtime.GOOS + "/" + runtime.GOARCH,
 		Shell:    cfg.Shell,
-		Hostname: hostname,
 		Streams:  []string{proto.StreamSSH, proto.StreamWeb, proto.StreamMux},
 	}); err != nil {
 		return err

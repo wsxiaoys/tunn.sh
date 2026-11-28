@@ -216,7 +216,7 @@ func TestAuthorizeNodeKey(t *testing.T) {
 		t.Fatalf("form still open: %q", m.formErr)
 	}
 	mem := member(t, ms, m.roomID, "gpu-1")
-	if !mem.Node || !mem.Reachable || mem.Admin || !mem.NameAuto {
+	if !mem.Node || !mem.Reachable || mem.Admin {
 		t.Fatalf("gpu-1 = %+v", mem)
 	}
 	if v := plain(m); !strings.Contains(v, "authorized gpu-1 (node, reachable)") {
@@ -232,7 +232,7 @@ func TestAuthorizeNodeKey(t *testing.T) {
 	m.inputs[fieldName].SetValue("")
 	m = typeText(m, "mac")
 	m = send(m, keyPress("tab"), keyPress("tab"), keyPress("enter"))
-	if mem := member(t, ms, m.roomID, "mac"); !mem.Reachable || mem.NameAuto {
+	if mem := member(t, ms, m.roomID, "mac"); !mem.Reachable {
 		t.Fatalf("mac = %+v", mem)
 	}
 	if v := plain(m); !strings.Contains(v, "▸ mac") || !strings.Contains(v, "offline") || !strings.Contains(v, "visibility shared") {
