@@ -1,6 +1,6 @@
 #!/bin/sh
 # generator.sh — the generator machine's half of the measured capacity table
-# (docs/loadtest.md). It runs the local harness (cmd/loadtest) in its remote
+# (docs/loadtest.md). It runs the local harness (e2e/loadtest) in its remote
 # shape: the room lives in the scratch Redis, the edge is an address rather
 # than a child process, and the edge's /proc is sampled on the edge's own
 # machine (scripts/loadtest-fly/sampler.sh).

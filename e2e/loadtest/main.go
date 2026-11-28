@@ -1,6 +1,6 @@
 // Command loadtest is tunn.sh's local edge load harness: it stands up one
 // real edge (cmd/tunn.sh) on an in-process miniredis, connects real cmd/tunn
-// node binaries to it, and ramps a separate generator process (cmd/loadgen)
+// node binaries to it, and ramps a separate generator process (e2e/loadgen)
 // until the edge saturates. It prints the six numbers the capacity table
 // needs — tunnels held, concurrent spliced sessions, MB/s, packets/s, CPU%,
 // RSS — plus the edge's syscalls/s, and needs no Fly account.
@@ -17,7 +17,7 @@
 // scripts/loadtest-fly/Dockerfile): the edge's own machine samples its /proc
 // (scripts/loadtest-fly/sampler.sh) and the two halves are joined afterwards.
 //
-//	go run ./cmd/loadtest            # after `make build` (or: make loadtest)
+//	go run ./e2e/loadtest            # after `make build` (or: make loadtest)
 package main
 
 import (

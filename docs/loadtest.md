@@ -71,7 +71,7 @@ involved.
 make loadtest                                   # ramp sessions until the edge saturates
 make loadtest LOADTEST_ARGS='--steps 1,2,4,8,16 --cpu-target 1000 --packet 4096'
 make loadtest LOADTEST_ARGS='--steps 4 --packet 65536 --duration 5s'
-go run ./cmd/loadtest --help
+go run ./e2e/loadtest --help
 ```
 
 `LOADTEST_ARGS` reaches `bin/loadtest` verbatim. The useful flags:
@@ -158,7 +158,7 @@ Redis is its own Upstash database (`--disable-eviction --no-replicas`, `nrt`).
 | where | what |
 | --- | --- |
 | edge under test | `tunn-load`, `shared-cpu-1x` / 256 MB, `nrt` — `.prod/fly.load.toml` |
-| generator | `tunn-load-gen`, `shared-cpu-8x` / 2 GB, `nrt`, its own Machine — holds the 4 node tunnels and drives `cmd/loadgen`; `.prod/fly.load-gen.toml` + `scripts/loadtest-fly/Dockerfile` |
+| generator | `tunn-load-gen`, `shared-cpu-8x` / 2 GB, `nrt`, its own Machine — holds the 4 node tunnels and drives `e2e/loadgen`; `.prod/fly.load-gen.toml` + `scripts/loadtest-fly/Dockerfile` |
 | sampler | `scripts/loadtest-fly/sampler.sh` run **on the edge's Machine**, reading `/proc/<edge>/stat`, `status` and `io` once a second |
 
 The two Machines ping each other in 0.8 ms with 0 % loss. The edge ran the
@@ -168,7 +168,7 @@ harness ran in its remote shape (`--redis <scratch> --server
 tunn-load.internal:2222`), so the room lives in the scratch Redis, the nodes
 dial the edge over the private 6PN network, and the edge's CPU, RSS and syscalls
 come from the sampler on the edge's own Machine. The two halves are joined
-afterwards by `scripts/loadtest-fly/join.py`: `cmd/loadtest` prints a step's
+afterwards by `scripts/loadtest-fly/join.py`: `e2e/loadtest` prints a step's
 summary right after that step's window closes, so the streamed line's arrival
 (taken on the operator's host) is the window's end and the `window_s` the same
 run reports is its length — the per-step window timestamps the harness puts in
@@ -290,8 +290,8 @@ the credit balance rather than with the host.
 
 ```sh
 make build
-CGO_ENABLED=0 go build -o bin/loadgen ./cmd/loadgen
-CGO_ENABLED=0 go build -o bin/loadtest ./cmd/loadtest
+CGO_ENABLED=0 go build -o bin/loadgen ./e2e/loadgen
+CGO_ENABLED=0 go build -o bin/loadtest ./e2e/loadtest
 
 # the session ramp
 ./bin/loadtest --steps 1,2,4,8,16 --nodes 4 --packet 4096 \
@@ -329,7 +329,7 @@ fly ssh console -a tunn-load -C 'sh -s auto 1' \
       printf '%s %s\n' "$(date +%s.%N)" "$l"; done > samples.txt &
 
 # the ramp, stamped the same way: join.py anchors each measured window on the
-# arrival of the step line cmd/loadtest prints when that window closes
+# arrival of the step line e2e/loadtest prints when that window closes
 fly ssh console -a tunn-load-gen -C 'generator.sh ramp' \
   | while IFS= read -r l; do printf '%s %s\n' "$(date +%s.%N)" "$l"; done > ramp.log
 
