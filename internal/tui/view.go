@@ -8,6 +8,7 @@ import (
 	"charm.land/bubbles/v2/key"
 	tea "charm.land/bubbletea/v2"
 	"charm.land/lipgloss/v2"
+	"github.com/charmbracelet/x/ansi"
 
 	"tunn.sh/internal/pair"
 	"tunn.sh/internal/store"
@@ -285,29 +286,27 @@ func (m Model) you(mem store.Member) string {
 }
 
 // emptyHint explains the access model in one line.
-const emptyHint = "Your keys reach every node; peer nodes reach each other only when the target is shared."
+const emptyHint = "Your keys reach every node. Peers reach shared nodes only."
 
 func (m Model) nodesView(W int) string {
 	t := m.theme
-	cmd := func(s string) string { return t.Accent.UnsetBold().Render(s) }
 	rows := m.nodes()
 	if len(rows) == 0 {
-		lines := []string{
-			t.Bold.Render("No nodes yet."),
-			"",
-			t.Muted.Render("1. Press ") + t.Key.Render("a") + t.Muted.Render(" and paste the node's public key"),
-			t.Muted.Render("   (your own key works too)"),
-			t.Muted.Render("2. On that node run:"),
-			"   " + cmd(m.connectCmd()) + t.Muted.Render("  space copy"),
-		}
+		// The invite and add dialogs show the commands, so the empty view
+		// only says which key opens them.
+		lines := []string{t.Bold.Render("No nodes yet."), ""}
 		if m.pairReg != nil {
-			lines = append(lines, t.Muted.Render("Or press ")+t.Key.Render("i")+
-				t.Muted.Render(" for an invite code the machine joins with."))
+			lines = append(lines,
+				t.Muted.Render("Press ")+t.Key.Render("i")+t.Muted.Render(" to invite a node,"),
+				t.Muted.Render("or ")+t.Key.Render("a")+t.Muted.Render(" to add a public key directly."),
+			)
+		} else {
+			lines = append(lines,
+				t.Muted.Render("Press ")+t.Key.Render("a")+t.Muted.Render(" to add a node's public key directly."),
+			)
 		}
-		lines = append(lines, "",
-			lipgloss.NewStyle().Width(W).Render(t.Muted.Render("Nodes run ")+cmd(m.connectCmd())+
-				t.Muted.Render(". "+emptyHint)))
-		return strings.Join(lines, "\n")
+		lines = append(lines, "", t.Muted.Render(emptyHint))
+		return ansi.Wrap(strings.Join(lines, "\n"), W, "")
 	}
 	// Which node, whether it is up and its OS/arch; the public key is in the
 	// detail block below.
@@ -589,20 +588,21 @@ func (m Model) helpView(W int) string {
 	cmd := func(s string) string { return t.Accent.UnsetBold().Render(s) }
 	row := func(label, val string) string { return t.Muted.Render(padRight(label, 18)) + val }
 	j := m.jump
+	// A rule under the installer, so the one-time setup reads as the preamble.
+	// Exactly bodyH lines: clipHeight drops the tail otherwise.
 	return strings.Join([]string{
+		row("install config", cmd(m.sshCmd+" ssh-config | sh")),
+		t.Border.Render(strings.Repeat("─", W)),
 		row("log in", cmd("ssh "+j+"+<name>")),
 		row("run a command", cmd("ssh "+j+"+<name> '<cmd>'")),
 		row("copy files", cmd("scp file "+j+"+<name>:~/")),
-		row("install config", cmd(m.sshCmd+" ssh-config | sh")),
 		row("connect a node", cmd(m.connectCmd())),
 		row("visibility", t.Key.Render("e")+t.Muted.Render("  edit a node, then toggle Access")),
 		row("room info", cmd(m.sshCmd+" info")),
 		row("pair a browser", t.Key.Render("a")+t.Muted.Render("  on the devices tab, choose browser")),
 		row("close room", t.Key.Render("x")+t.Muted.Render("  revokes every key")),
-		"",
 		t.Muted.Render("Node traffic is end-to-end encrypted: tunn.sh relays"),
 		t.Muted.Render("ciphertext and never sees your terminal or files."),
-		"",
 		row("room", t.Text.Render(m.roomID)),
 		row("you", t.Text.Render(m.self)),
 	}, "\n")
@@ -642,7 +642,7 @@ func (m Model) footer(W int) string {
 	case modePair:
 		copyLabel := "copy link"
 		if m.link != nil && m.link.Kind == pair.KindNode {
-			copyLabel = "copy command"
+			copyLabel = "copy join command"
 		}
 		hints = []key.Binding{key.NewBinding(key.WithKeys("c"), key.WithHelp("c", copyLabel)), k.Back}
 		if m.link != nil {
