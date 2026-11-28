@@ -68,6 +68,60 @@ no catalog, no naming layer.
 
 ---
 
+## Local HTTP access to any room node (connect daemon)
+
+Reaching a node's HTTP app today is a per-port `ssh -L` (`tunn open`) and then
+`http://localhost:<port>` — the most-annoying gap (above). Generalize *one `-L`
+per port* into **one loopback listener for the whole room**, owned by the
+connect daemon already on the machine.
+
+**Shape.** The daemon listens on a fixed high loopback port and routes by
+hostname:
+
+```
+http://<port>.<node>.tunn.localhost:<daemon-port>/
+```
+
+`<port>` is the target's loopback port, `<node>` its room name; the daemon
+parses `Host` (or SNI) → opens the **existing** session to that node → the node
+dials `127.0.0.1:<port>` (its `forward`, already there). Upstream is the
+existing `ssh -J` / `direct-tcpip` path, so the only new code is the listener +
+a `Host`/SNI parser + dispatch — no relay or node change.
+
+**No WG, no mesh, no TUN/netstack/netfilter.** It is a session-plane feature:
+the daemon already holds a relay session to every node it may reach. Mesh stays
+the L3 story (arbitrary protocols, subnets); this covers HTTP/HTTPS/WS for
+every node, peer or not.
+
+**Why `*.localhost`.** Browsers are not the only resolver that maps it: on
+macOS the system resolver returns `::1` **and** `127.0.0.1` for
+`9090.nonpeer.tunn.localhost` (`getaddrinfo`), so `curl`, Go and agents work
+too. `*.localhost` and `127.0.0.0/8` are both "potentially trustworthy" (W3C
+Secure Contexts §3.1), so plain HTTP is already a secure context — no cert, no
+CA. The fixed high port avoids taking `:80`/`:443`, which collide with local
+services and need privilege.
+
+**Bind both stacks.** `*.localhost` resolves to `::1` and `127.0.0.1`; the
+listener must bind both, since Happy Eyeballs picks either.
+
+**Caveats.**
+
+- HTTPS: plain HTTP is already a secure context, so prefer it; `https://<name>`
+  would need a certificate valid for `9090.nonpeer.tunn.localhost` (a local
+  CA) — don't unless forced.
+- Linux: `*.localhost` via the OS resolver depends on
+  `nss-myhostname`/`systemd-resolved`; browsers handle `.localhost` themselves,
+  so the browser path is the guarantee.
+- Security: this is the daemon's **first listener** (it is outbound-only
+  today). Once open, any local page can `fetch()` any node in the room — the
+  `daemon-local-forward` boundary. Gate with a per-node open action, or a
+  one-time token in the name.
+
+Related: the section above, "Mobile access", `internal/node/daemon.go`;
+loopback resolution measured 2026-11-28.
+
+---
+
 ## Mobile access
 
 A native app shell that wraps the existing `-L` forward in a WebView; apps
