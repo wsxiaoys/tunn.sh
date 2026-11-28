@@ -3,7 +3,7 @@
 //
 // It is deliberately a separate process from the edge (cmd/tunn.sh): the real
 // capacity measurement runs the generator on another machine, and the local
-// harness (cmd/loadtest) runs it the same way, as a child process, so the
+// harness (e2e/loadtest) runs it the same way, as a child process, so the
 // shape never changes between the two.
 //
 // A caller here is what `ssh -J tunnsrv node+gpu '<cmd>'` is: an SSH client
@@ -12,7 +12,7 @@
 // the relayed stream (the node's embedded SSH server is the far end). The
 // edge's own cost is the relay of those bytes, so the generator only measures
 // what it pushed and pulled; the edge's CPU, RSS and syscalls are sampled by
-// whoever owns the edge process (cmd/loadtest locally, a Fly machine in the
+// whoever owns the edge process (e2e/loadtest locally, a Fly machine in the
 // real measurement).
 //
 // Usage:

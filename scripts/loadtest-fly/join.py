@@ -1,7 +1,7 @@
 #!/usr/bin/env python3
 """join.py — reduce the Fly measurement's two halves into the capacity table.
 
-The generator (cmd/loadtest in its --server/--redis shape, on tunn-load-gen)
+The generator (e2e/loadtest in its --server/--redis shape, on tunn-load-gen)
 owns the measured windows; the edge's CPU, RSS and syscalls are sampled on the
 edge's own Machine (sampler.sh, tunn-load). Neither half can produce the table
 alone, so this joins them.
@@ -17,7 +17,7 @@ alone, so this joins them.
 
     python3 join.py samples.txt ramp.log [window_s]
 
-`cmd/loadtest` prints a step's summary line right after that step's measured
+`e2e/loadtest` prints a step's summary line right after that step's measured
 window closes, so the line's arrival is the window's end (within the console
 stream's latency, ~0.1-0.8 s in the measurement above) and `window_s` — the
 `window_s` the same JSON reports — is its length. The edge's own io rate

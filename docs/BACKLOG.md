@@ -337,13 +337,13 @@ Related: `docs/archive/PLAN-M11.md` M11.5.
 Source: LiveKit self-hosting — <https://docs.livekit.io/transport/self-hosting/>,
 benchmarks <https://docs.livekit.io/transport/self-hosting/benchmark/>.
 
-**Landed locally (2026-11-28):** `cmd/loadtest` + `cmd/loadgen` behind `make
+**Landed locally (2026-11-28):** `e2e/loadtest` + `e2e/loadgen` behind `make
 loadtest` stand up one edge on miniredis, connect real node binaries, and ramp a
 separate generator process; the per-connection cost profile is in
 `docs/loadtest.md`.
 
 **Landed on Fly (2026-11-28):** the same harness in its remote shape
-(`cmd/loadtest --redis --server`) on a second Machine, `scripts/loadtest-fly/`
+(`e2e/loadtest --redis --server`) on a second Machine, `scripts/loadtest-fly/`
 for the generator image and the edge-side `/proc` sampler, one ramp per config in
 `.prod/fly.load*.toml`. The table — `shared-cpu-1x` / 256 MB, tunnels held,
 sessions, MB/s, packets/s, CPU%, RSS — is in `docs/loadtest.md`, with what sets
