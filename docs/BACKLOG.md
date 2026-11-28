@@ -340,8 +340,15 @@ benchmarks <https://docs.livekit.io/transport/self-hosting/benchmark/>.
 **Landed locally (2026-11-28):** `cmd/loadtest` + `cmd/loadgen` behind `make
 loadtest` stand up one edge on miniredis, connect real node binaries, and ramp a
 separate generator process; the per-connection cost profile is in
-`docs/loadtest.md`. Open: the table on a named instance (`shared-cpu-1x` /
-256 MB) with the generator on its own machine — the Fly-measured half.
+`docs/loadtest.md`.
+
+**Landed on Fly (2026-11-28):** the same harness in its remote shape
+(`cmd/loadtest --redis --server`) on a second Machine, `scripts/loadtest-fly/`
+for the generator image and the edge-side `/proc` sampler, one ramp per config in
+`.prod/fly.load*.toml`. The table — `shared-cpu-1x` / 256 MB, tunnels held,
+sessions, MB/s, packets/s, CPU%, RSS — is in `docs/loadtest.md`, with what sets
+it: the instance's 6.25 %-of-a-core CPU quota, not the relay. Both apps and the
+scratch Redis were destroyed after the run.
 
 ---
 
