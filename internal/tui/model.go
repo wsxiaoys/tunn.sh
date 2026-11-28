@@ -541,7 +541,6 @@ func (m Model) moveFocus(step int) (Model, tea.Cmd) {
 }
 
 func (m Model) formKey(msg tea.KeyPressMsg) (tea.Model, tea.Cmd) {
-	fs := m.fields()
 	switch msg.String() {
 	case "esc":
 		m.mode = modeNormal
@@ -550,16 +549,15 @@ func (m Model) formKey(msg tea.KeyPressMsg) (tea.Model, tea.Cmd) {
 		return m.moveFocus(1)
 	case "shift+tab", "up":
 		return m.moveFocus(-1)
-	case "ctrl+s":
+	case "ctrl+s", "enter":
+		// Enter always saves: a form's text fields never use it to
+		// advance, and the note/access rows act on space (below).
 		return m.submit()
-	case "enter":
+	case " ", "space":
+		// Space is the field's own action: edit the note, toggle access.
 		if m.focus == fieldNote {
 			return m.openNoteDialog()
 		}
-		if m.focus == fs[len(fs)-1] {
-			return m.submit()
-		}
-		return m.moveFocus(1)
 	}
 	if m.focus == fieldReach {
 		switch msg.String() {

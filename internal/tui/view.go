@@ -625,7 +625,9 @@ func (m Model) footer(W int) string {
 				key.NewBinding(key.WithKeys("space"), key.WithHelp("space", "toggle")),
 				key.NewBinding(key.WithKeys("enter"), key.WithHelp("enter", "save")))
 		case fieldNote:
-			hints = append(hints, key.NewBinding(key.WithKeys("enter"), key.WithHelp("enter", "edit note")))
+			hints = append(hints,
+				key.NewBinding(key.WithKeys("space"), key.WithHelp("space", "edit")),
+				key.NewBinding(key.WithKeys("enter"), key.WithHelp("enter", "save")))
 		default:
 			hints = append(hints, key.NewBinding(key.WithKeys("enter"), key.WithHelp("enter", "save")))
 		}

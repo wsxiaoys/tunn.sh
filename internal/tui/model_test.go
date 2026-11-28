@@ -264,6 +264,24 @@ func TestEditNode(t *testing.T) {
 	}
 }
 
+// Enter saves from the Name field without tabbing to the end of the form: the
+// footer promises it, and the Nodes form has fields (note, access) after Name.
+func TestEditNodeEnterSavesFromName(t *testing.T) {
+	m, ms := newTestModel(t, 100, 30)
+	ms.AddMember(m.roomID, newKey(t, ""), "gpu", nodeOnly)
+	m.refresh()
+	m = send(m, keyPress("e")) // focus starts on Name
+	m.inputs[fieldName].SetValue("")
+	m = typeText(m, "hermes-agent")
+	m = send(m, keyPress("enter"))
+	if m.mode != modeNormal {
+		t.Fatalf("enter on Name should save, form still open: %q", m.formErr)
+	}
+	if mem := member(t, ms, m.roomID, "hermes-agent"); !mem.Node {
+		t.Fatalf("rename via enter did not save: %+v", mem)
+	}
+}
+
 // Editing a node also edits its note (M5-D7): the note row opens a full-width
 // dialog, and the value shows in the detail block after saving.
 func TestEditNodeNote(t *testing.T) {
@@ -274,9 +292,9 @@ func TestEditNodeNote(t *testing.T) {
 	if m.focus != fieldName {
 		t.Fatalf("edit should focus the name, got %d", m.focus)
 	}
-	m = send(m, keyPress("tab"), keyPress("enter"))
+	m = send(m, keyPress("tab"), keyPress(" "))
 	if m.mode != modeNote {
-		t.Fatalf("enter on the note row should open the dialog, mode=%v", m.mode)
+		t.Fatalf("space on the note row should open the dialog, mode=%v", m.mode)
 	}
 	m = typeText(m, "gpu: training")
 	m = send(m, keyPress("enter"))
@@ -301,7 +319,7 @@ func TestEditNodeLongNoteDialog(t *testing.T) {
 	m, ms := newTestModel(t, 44, 30) // narrow, so the dialog must wrap
 	ms.AddMember(m.roomID, newKey(t, ""), "gpu", nodeOnly)
 	m.refresh()
-	m = send(m, keyPress("e"), keyPress("tab"), keyPress("enter"))
+	m = send(m, keyPress("e"), keyPress("tab"), keyPress(" "))
 	if m.mode != modeNote {
 		t.Fatalf("mode = %v", m.mode)
 	}
