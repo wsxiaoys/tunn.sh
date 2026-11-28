@@ -303,7 +303,7 @@ which had nothing.
   **Landed:** listeners close, live streams (on held nodes, and caller streams
   spliced out to other edges) keep running up to 8 s, exit as soon as none is
   left (an idle edge in ~55 ms); a node is back through another edge ~1.1 s
-  after. See [`BACKLOG.md`](BACKLOG.md#graceful-drain-on-sigterm-phase-4--landed).
+  after. See `internal/server/drain.go` and e2e `TestDrain*`.
 - Surface `region` / `edge_id` in `NodeInfo` (`info` / TUI / `app.tunn.sh`).
   **Done:** they name the edge **holding the node's tunnel** (where the node is
   homed, not where the machine is). The region is derived at boot —

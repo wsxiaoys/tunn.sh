@@ -368,7 +368,8 @@ line.
 
 - **M3 — Ovis discovery + `ssh -L`** ([`PLAN-M3.md`](PLAN-M3.md)): Ovis
   probe, apps in `info` / TUI, node `direct-tcpip`. Mobile and the relay
-  gateway are in [`BACKLOG.md`](../BACKLOG.md#local-apps-beyond-m3).
+  gateway are in `BACKLOG.md`: [Mobile access](../BACKLOG.md#mobile-access),
+  [Node web apps from the browser](../BACKLOG.md#node-web-apps-from-the-browser).
 - **Groups / rules** replacing `Allowed` (§3).
 - **Multi-instance / room-aware router** before scaling past one server
   machine (see DEPLOY.md).
