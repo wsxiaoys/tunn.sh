@@ -6,8 +6,17 @@ bin
 .ovis
 .prod
 .cloudflare
-dist
 web/app/node_modules
 web/app/dist
 web/app/test-results
 web/app/playwright-report
+
+# dist/ is the image's input now (the prebuilt release binaries), but only the
+# files the image COPYs may reach the builder: the two unused tunn.sh-* binaries
+# are ~29 MB each and would otherwise upload to Fly's builder on every deploy.
+dist/*
+!dist/tunn.sh-linux-amd64
+!dist/tunn-linux-amd64
+!dist/tunn-linux-arm64
+!dist/tunn-darwin-arm64
+!dist/SHA256SUMS

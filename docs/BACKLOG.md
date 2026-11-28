@@ -215,23 +215,24 @@ Related: `docs/archive/PLAN-M10.md` §5, `docs/archive/PLAN-M11.md` M11.5.
 
 ---
 
-## Sign the tunn client (stable macOS identity)
+## Sign the tunn client (stable macOS identity) — implemented 2026-11-28
 
-The client now installs at one stable path, `$cache/tunn`, so an upgrade no
-longer piles up `tunn-<sha256>` copies that macOS's TCC listed as separate
-apps. But the binary is only **linker-signed ad-hoc** (`codesign -dvv`:
-`Identifier=a.out`, `TeamIdentifier=not set`), so its code identity (cdhash)
-changes on every build — TCC can still read a fresh program at the same path
-and not carry folder access across an upgrade. A real **Developer ID
-Application** signature (hardened runtime; notarize only if Gatekeeper blocks
-the download path) gives the client a stable signing identifier + Team ID, so
-macOS treats every version as the same app. **The operator has an Apple
-Developer account**, so this is a build/release step, not a purchase: sign the
-per-platform clients the image serves from `/usr/local/share/tunn/clients/`,
-keeping the certificate operator-local (the public tree carries no production
-secrets).
+The client installs at one stable path (`$cache/tunn`), but was only
+linker-signed ad-hoc (`codesign -dvv`: `Identifier=a.out`,
+`TeamIdentifier=not set`), so its code identity (cdhash) changed on every build
+and macOS's TCC could drop folder access across an upgrade. Done:
+`scripts/sign-clients.sh` gives `tunn-darwin-arm64` a **Developer ID
+Application** signature (stable `sh.tunn.client` identifier + Team ID, hardened
+runtime) using `rcodesign`, off-Mac, and the image is now package-only —
+`Dockerfile` copies the signed client straight from `dist/`, so no injection
+step is needed. The certificate stays operator-local.
 
-`codesign -dvv ~/.cache/tunn.sh/tunn` is the check.
+**Notarization is not needed**: the client is delivered over SSH (a shell
+redirect to `$cache/tunn`, so no `com.apple.quarantine`), and TCC's
+folder-access identity comes from the Developer ID signature alone. Revisit
+only if the client ever ships through a browser download, a `.pkg` or AirDrop.
+
+See [`signing.md`](signing.md).
 
 Related: `internal/server/bootstrap.go` (the install block).
 
