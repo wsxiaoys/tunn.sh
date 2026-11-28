@@ -1,7 +1,13 @@
 .git
 .github
+.agents
 bin
 .dev
 .ovis
 .prod
 .cloudflare
+dist
+web/app/node_modules
+web/app/dist
+web/app/test-results
+web/app/playwright-report
