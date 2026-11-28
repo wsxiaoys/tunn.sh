@@ -88,13 +88,45 @@ func (s *syncBuf) String() string {
 
 const host = "tunnsrv" // resolved via the per-identity ssh config
 
+// freePortsHandedOut holds every port freePort has returned in this process:
+// a closed :0 listener's port is free again, and Linux may hand it out to the
+// very next bind, so freePort redraws rather than return it twice.
+var freePortsHandedOut = struct {
+	sync.Mutex
+	ports map[int]bool
+}{ports: map[int]bool{}}
+
+// freePort returns a loopback port that is free now and that it has not
+// returned before in this process.
 func freePort(t *testing.T) int {
-	l, err := net.Listen("tcp", "127.0.0.1:0")
-	if err != nil {
-		t.Fatal(err)
+	freePortsHandedOut.Lock()
+	defer freePortsHandedOut.Unlock()
+	for {
+		l, err := net.Listen("tcp", "127.0.0.1:0")
+		if err != nil {
+			t.Fatal(err)
+		}
+		port := l.Addr().(*net.TCPAddr).Port
+		l.Close()
+		if !freePortsHandedOut.ports[port] {
+			freePortsHandedOut.ports[port] = true
+			return port
+		}
 	}
-	defer l.Close()
-	return l.Addr().(*net.TCPAddr).Port
+}
+
+// Linux picks a random ephemeral port for each bind to :0, so a harness that
+// draws several ports could be handed one twice (two listeners of one server,
+// say --edge-addr and --web-addr, on one port: "address already in use").
+func TestFreePortNeverRepeats(t *testing.T) {
+	seen := map[int]int{}
+	for i := range 1000 {
+		p := freePort(t)
+		if j, ok := seen[p]; ok {
+			t.Fatalf("freePort handed out port %d twice (draws %d and %d)", p, j, i)
+		}
+		seen[p] = i
+	}
 }
 
 // startServer runs the server binary with args (and any extra env), capturing
