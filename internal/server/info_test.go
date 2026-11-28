@@ -25,6 +25,7 @@ func TestWriteInfo(t *testing.T) {
 	want := `room hazy-gecko-59 · you are admin
 
 mac       offline
+
 tinybox   linux/amd64      ssh tunn.sh+tinybox
 `
 	if b.String() != want {
@@ -70,6 +71,7 @@ func TestWriteInfoRegion(t *testing.T) {
 	want := `room hazy-gecko-59 · you are admin
 
 mac       darwin/arm64      ssh tunn.sh+mac
+
 tinybox   linux/amd64       ssh tunn.sh+tinybox · sin
 `
 	if b.String() != want {
@@ -92,6 +94,7 @@ func TestWriteInfoNotes(t *testing.T) {
 	want := `room hazy-gecko-59 · you are admin
 
 gpu-1   linux/amd64   gpu: training   ssh tunn.sh+gpu-1
+
 mac     offline       laptop: light work
 `
 	if b.String() != want {

@@ -37,9 +37,11 @@ func (s *Server) cmdInfo(sess ssh.Session) int {
 	return 0
 }
 
-// writeInfo prints what you need to act (PLAN-M3 §6): one line per node
-// you can reach — its name, OS/arch, and the login command, followed by the
-// region of the edge holding the node's tunnel when it has one.
+// writeInfo prints what you need to act (PLAN-M3 §6): one block per node you
+// can reach — its name, OS/arch and the login command (followed by the region
+// of the edge holding the node's tunnel when it has one), its note, and then
+// a blank line before the next node. A note that does not fit the inline
+// column wraps in full under its node.
 func (s *Server) writeInfo(w io.Writer, room store.Room, me store.Member, online []mesh.NodeInfo) {
 	on := map[string]mesh.NodeInfo{}
 	for _, n := range online {
@@ -84,6 +86,7 @@ func (s *Server) writeInfo(w io.Writer, room store.Room, me store.Member, online
 	}
 	// Short notes stay as an inline column (dense and scannable); a long note
 	// moves onto its own line so it reads as prose instead of a narrow strip.
+	// Either way one blank line separates the nodes.
 	if maxNote <= noteColW {
 		noteW := 0
 		for _, r := range rows {
@@ -92,7 +95,10 @@ func (s *Server) writeInfo(w io.Writer, room store.Room, me store.Member, online
 			}
 		}
 		indent := nameW + 3 + statusW + 3
-		for _, r := range rows {
+		for i, r := range rows {
+			if i > 0 {
+				fmt.Fprintln(w)
+			}
 			segs := wrapWords(r.note, noteColW)
 			if len(segs) == 0 {
 				segs = []string{""}
@@ -110,7 +116,10 @@ func (s *Server) writeInfo(w io.Writer, room store.Room, me store.Member, online
 		}
 		return
 	}
-	for _, r := range rows {
+	for i, r := range rows {
+		if i > 0 {
+			fmt.Fprintln(w)
+		}
 		line := padRight(r.name, nameW) + "   " + padRight(r.status, statusW)
 		if r.cmd != "" {
 			line += "   " + r.cmd
