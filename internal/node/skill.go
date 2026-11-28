@@ -1,34 +1,22 @@
 package node
 
 import (
-	_ "embed"
 	"os"
 	"path/filepath"
-	"strings"
 )
 
-// skillTemplate is the agent skill embedded in the tunn binary (M5-D4): one
-// source of truth, refreshed by `tunn connect`, so it cannot drift from the
-// client. {{room}} is the connecting node's room.
-//
-//go:embed SKILL.md
-var skillTemplate string
-
-// SkillMarkdown returns the agent skill for a room.
-func SkillMarkdown(room string) string {
-	return strings.ReplaceAll(skillTemplate, "{{room}}", room)
-}
-
-// installSkill writes the embedded skill to the shared cross-agent location
-// (~/.agents/skills/tunn/SKILL.md) and refreshes per-agent links where those
-// agents are installed (M5-D5). It is idempotent and runs on every connect.
-func installSkill(room string) error {
+// installSkill writes the room's agent skill to the shared cross-agent
+// location (~/.agents/skills/tunn/SKILL.md) and refreshes per-agent links
+// where those agents are installed (M5-D5). The content comes from the
+// server in the welcome (M12), so the client no longer embeds it. It is
+// idempotent and runs on every connect.
+func installSkill(content string) error {
 	home, err := os.UserHomeDir()
 	if err != nil || home == "" {
 		return err
 	}
 	main := filepath.Join(home, ".agents", "skills", "tunn", "SKILL.md")
-	if err := writeFile(main, []byte(SkillMarkdown(room))); err != nil {
+	if err := writeFile(main, []byte(content)); err != nil {
 		return err
 	}
 	for _, dir := range []string{

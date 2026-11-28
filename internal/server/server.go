@@ -369,6 +369,8 @@ func (s *Server) handleSession(sess ssh.Session) {
 		code = s.cmdDownload(sess, args[1:])
 	case "ssh-config":
 		code = s.cmdSSHConfig(sess)
+	case "skill":
+		code = s.cmdSkill(sess)
 	case "help", "--help", "-h":
 		s.writeHelp(sess)
 	default:
@@ -432,6 +434,7 @@ func (s *Server) writeHelp(w io.Writer) {
 		{c + " connect [--daemon] [--shell '<cmd>'] | sh", "connect this machine as its authorized node"},
 		{c + " connect --code <code> | sh", "join with an invite code an admin minted in the TUI ([1] nodes → i)"},
 		{c + " ssh-config | sh", "install the ssh config block on this machine (once)"},
+		{c + " skill | sh", "install the agent skill for coding agents (once)"},
 		{c + " info", "the nodes you can reach: OS and commands to use"},
 		{"ssh " + h + "+<name>", "login shell on a node (or its --shell command) (E2EE)"},
 		{"ssh " + h + "+<name> '<cmd>'", "run a command; scp/sftp/rsync work too"},
@@ -442,12 +445,10 @@ func (s *Server) writeHelp(w io.Writer) {
 	tw.Flush()
 	fmt.Fprintln(w)
 	fmt.Fprintln(w, "The "+h+"+<name> target needs the ssh config block once: install it with")
-	fmt.Fprintln(w, "`"+c+" ssh-config | sh` (`connect` installs it on a node).")
-	fmt.Fprintln(w)
-	fmt.Fprintln(w, "Coding agents: `connect` installs a skill at ~/.agents/skills/tunn/SKILL.md")
-	fmt.Fprintln(w, "so an agent on a node can reach the room's other machines with `ssh "+h+"+<name>`.")
-	fmt.Fprintln(w, "The agent runs with the key that node enrolled with, so its reach is that")
-	fmt.Fprintln(w, "member's access; enrol a node with a node-only key (not admin) to bound it.")
+	fmt.Fprintln(w, "`"+c+" ssh-config | sh` (`connect` installs it on a node). Coding agents read")
+	fmt.Fprintln(w, "the room's agent skill, installed with `"+c+" skill | sh` (`connect` too).")
+	fmt.Fprintln(w, "An agent reaches the room as the key of the machine it runs on, so its reach")
+	fmt.Fprintln(w, "is that member's access; enrol a node with a node-only key (not admin) to bound it.")
 }
 
 // connectOpts are the flags of `ssh tunn.sh connect …`.

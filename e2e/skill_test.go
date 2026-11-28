@@ -1,6 +1,7 @@
-// The agent skill (M5) is embedded in the tunn binary and installed by
-// `tunn connect`; these tests prove the installed skill still describes the
-// real CLI, and that the managed ssh-config block makes the short form work.
+// The agent skill (M12) is served by the server and installed on every
+// connect; these tests prove the installed skill still describes the real
+// CLI, that a non-node admin key is served the same skill, and that the
+// managed ssh-config block makes the short form work.
 package e2e
 
 import (
@@ -17,9 +18,9 @@ import (
 	"time"
 )
 
-// TestAgentSkill parses the shell commands out of the embedded skill and runs
+// TestAgentSkill parses the shell commands out of the served skill and runs
 // them against the throwaway room: a renamed or removed command fails CI
-// instead of leaving the skill wrong (M5-D4).
+// instead of leaving the skill wrong (M5-D4, M12).
 func TestAgentSkill(t *testing.T) {
 	m := newMesh(t)
 	m.connect("gpu")
@@ -35,7 +36,7 @@ func TestAgentSkill(t *testing.T) {
 	if !strings.Contains(skill, "test-room-01") {
 		t.Errorf("skill does not name the room:\n%s", skill)
 	}
-	if !strings.Contains(skill, "metadata:\n  managed-by: tunn connect") {
+	if !strings.Contains(skill, "metadata:\n  managed-by: tunn.sh") {
 		t.Errorf("skill has no managed-by marker:\n%s", skill)
 	}
 	// A fresh HOME has no ~/.claude, so connect must not create one.
@@ -292,5 +293,36 @@ Host *
 	// The short form now works from the block alone, with no tunn binary.
 	if r := m.runHome("fresh", "sh", "", "-c", "ssh tunn.sh+gpu 'echo fresh-ok'"); r.code != 0 || !strings.Contains(r.stdout, "fresh-ok") {
 		t.Fatalf("ssh tunn.sh+gpu after install: %+v", r)
+	}
+}
+
+// A machine that is not a node (no tunn binary, so `connect` never runs)
+// installs the room's agent skill from the server: `ssh tunn.sh skill | sh`.
+// A node fetches the same skill over the control channel, so its installed
+// copy matches the served one byte for byte (M12).
+func TestSkillInstaller(t *testing.T) {
+	m := newMesh(t)
+	m.connect("gpu")
+	m.connect("mac")
+
+	// The admin identity is in the room but is not a node, so only the server
+	// can hand it the skill.
+	r := m.runHome("admin", "sh", "", "-c", "ssh tunn.sh skill | sh")
+	if r.code != 0 || !strings.Contains(r.stderr, "installed the agent skill") {
+		t.Fatalf("skill install: %+v", r)
+	}
+	served, err := os.ReadFile(filepath.Join(m.dir, "home-admin", ".agents", "skills", "tunn", "SKILL.md"))
+	if err != nil {
+		t.Fatalf("served skill not installed: %v", err)
+	}
+	if !strings.Contains(string(served), "test-room-01") {
+		t.Errorf("served skill does not name the room:\n%s", served)
+	}
+	installed, err := os.ReadFile(filepath.Join(m.dir, "home-mac", ".agents", "skills", "tunn", "SKILL.md"))
+	if err != nil {
+		t.Fatalf("node skill not installed: %v", err)
+	}
+	if string(installed) != string(served) {
+		t.Errorf("node's installed skill differs from the served one:\n--- node ---\n%s\n--- served ---\n%s", installed, served)
 	}
 }

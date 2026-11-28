@@ -53,6 +53,9 @@ type Msg struct {
 	// node's platform, so the node can replace itself when the server
 	// publishes a newer build. "" when the server has none for the platform.
 	Build string `json:"build,omitempty"`
+	// Skill is the room's agent skill (markdown), which the node installs on
+	// every connect (M12). The server is its single source of truth.
+	Skill string `json:"skill,omitempty"`
 
 	// welcome, keys: public keys (authorized_keys format) allowed to open an
 	// inner SSH session on this node.

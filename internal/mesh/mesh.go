@@ -22,6 +22,7 @@ import (
 
 	"tunn.sh/internal/interedge"
 	"tunn.sh/internal/proto"
+	"tunn.sh/internal/skill"
 	"tunn.sh/internal/store"
 )
 
@@ -337,6 +338,7 @@ func (m *Mesh) Serve(conn io.ReadWriteCloser, key string) error {
 		Type: proto.TypeWelcome, Version: proto.Version,
 		Room: room.ID, Name: mem.Name, Reachable: mem.Reachable,
 		Build:          build,
+		Skill:          skill.Markdown(room.ID),
 		AuthorizedKeys: CallerKeys(room, mem),
 	}); err != nil {
 		return err
@@ -472,8 +474,9 @@ const TargetPrefix = "node+"
 
 // ShortPrefix is the documented, one-token target `ssh tunn.sh+<name>`, which
 // resolves through the managed ssh config block (`Host tunn.sh+*` →
-// `ProxyJump tunn.sh`) that `connect` or `ssh tunn.sh ssh-config | sh`
-// installs.
+// `ProxyJump tunn.sh`) that `connect` installs, or `ssh tunn.sh ssh-config |
+// sh` on any other machine. The agent skill is served the same way, with
+// `ssh tunn.sh skill | sh`.
 const ShortPrefix = "tunn.sh+"
 
 // ParseTarget validates a ProxyJump host: "tunn.sh+<name>" (the documented

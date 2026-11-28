@@ -9,13 +9,14 @@ description: >-
   same target, a node's loopback service via `-L`. Use also when the user
   names a machine or mentions the room ({{room}}).
 metadata:
-  managed-by: tunn connect   # regenerated on connect; do not hand-edit
+  managed-by: tunn.sh   # served by the room; refreshed by `connect` or `ssh tunn.sh skill | sh`
 ---
 
 # tunn.sh — another machine is just another cwd
 
-This machine is one node in a tunn.sh room; the other machines are reachable
-over the same `ssh` you already have.
+You are working with the machines in the tunn.sh room `{{room}}`. They are
+reachable over the same `ssh` you already have, whether or not the machine
+you run on is itself one of the room's nodes.
 
 ## Find the machines
 
@@ -46,8 +47,10 @@ rsync -az ./dir/ tunn.sh+<name>:~/work/dir/
 ```
 
 The `tunn.sh+<name>` target resolves through the ssh config block
-(`Host tunn.sh+*` → `ProxyJump tunn.sh`) that `connect` installs on a node;
-on any other machine install it once with `ssh tunn.sh ssh-config | sh`.
+(`Host tunn.sh+*` → `ProxyJump tunn.sh`): a node's `connect` installs it, and
+on any other machine install it once with `ssh tunn.sh ssh-config | sh`. This
+skill is served by the room the same way; refresh it with
+`ssh tunn.sh skill | sh`.
 
 ## A node's loopback service
 

@@ -5,9 +5,11 @@ import (
 	"path/filepath"
 	"strings"
 	"testing"
+
+	"tunn.sh/internal/skill"
 )
 
-// installSkill writes the shared skill and links it into the agents that are
+// installSkill writes the room's skill and links it into the agents that are
 // actually installed; it must not create a config dir for an absent agent.
 func TestInstallSkill(t *testing.T) {
 	home := t.TempDir()
@@ -20,7 +22,7 @@ func TestInstallSkill(t *testing.T) {
 			t.Fatal(err)
 		}
 	}
-	if err := installSkill("hazy-gecko-59"); err != nil {
+	if err := installSkill(skill.Markdown("hazy-gecko-59")); err != nil {
 		t.Fatal(err)
 	}
 	b, err := os.ReadFile(filepath.Join(home, ".agents", "skills", "tunn", "SKILL.md"))
@@ -46,14 +48,14 @@ func TestInstallSkill(t *testing.T) {
 		}
 	}
 	// Idempotent.
-	if err := installSkill("hazy-gecko-59"); err != nil {
+	if err := installSkill(skill.Markdown("hazy-gecko-59")); err != nil {
 		t.Fatal(err)
 	}
 	// An agent that is not installed gets no link and no directory.
 	if err := os.RemoveAll(filepath.Join(home, ".claude")); err != nil {
 		t.Fatal(err)
 	}
-	if err := installSkill("hazy-gecko-59"); err != nil {
+	if err := installSkill(skill.Markdown("hazy-gecko-59")); err != nil {
 		t.Fatal(err)
 	}
 	if _, err := os.Lstat(filepath.Join(home, ".claude")); !os.IsNotExist(err) {
