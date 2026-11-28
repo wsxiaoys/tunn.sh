@@ -244,6 +244,28 @@ Related: `docs/archive/PLAN-M11.md` M11-D30; e2e `TestSpliceCallerRevocation`.
 
 ---
 
+## Sign the tunn client (stable macOS identity)
+
+The client now installs at one stable path, `$cache/tunn`, so an upgrade no
+longer piles up `tunn-<sha256>` copies that macOS's TCC listed as separate
+apps. But the binary is only **linker-signed ad-hoc** (`codesign -dvv`:
+`Identifier=a.out`, `TeamIdentifier=not set`), so its code identity (cdhash)
+changes on every build — TCC can still read a fresh program at the same path
+and not carry folder access across an upgrade. A real **Developer ID
+Application** signature (hardened runtime; notarize only if Gatekeeper blocks
+the download path) gives the client a stable signing identifier + Team ID, so
+macOS treats every version as the same app. **The operator has an Apple
+Developer account**, so this is a build/release step, not a purchase: sign the
+per-platform clients the image serves from `/usr/local/share/tunn/clients/`,
+keeping the certificate operator-local (the public tree carries no production
+secrets).
+
+`codesign -dvv ~/.cache/tunn.sh/tunn` is the check.
+
+Related: `internal/server/bootstrap.go` (the install block).
+
+---
+
 ## Inter-edge stream window tuning (PLAN-M11 follow-up)
 
 The inter-edge yamux session uses a 4 MB stream window (`PLAN-M11`

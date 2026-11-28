@@ -176,6 +176,8 @@ const noClientScript = "#!/bin/sh\necho 'tunn.sh: this server has no tunn client
 // bootstrapScript is the POSIX sh printed by `ssh tunn.sh connect`. It
 // detects the node's OS/arch, fetches the matching `tunn` client over ssh
 // itself (no curl needed), verifies its checksum, and execs `tunn connect`.
+// The client lives at a single stable path, `$cache/tunn`, so an upgrade
+// replaces it in place (see the install block for why).
 //
 // TUNN_SSH overrides the ssh command (default "ssh"), e.g.
 // `ssh tunn.sh connect | TUNN_SSH='ssh -i ~/.ssh/node' sh`; TUNN_SHELL is
@@ -228,24 +230,42 @@ platform="$os/$arch"
 case "$platform" in
 ` + cases.String() + `  *) echo "tunn.sh: no tunn client for $platform (available: ` + strings.Join(available, ", ") + `)" >&2; exit 1 ;;
 esac
-bin="$cache/tunn-$sum"
-if [ ! -x "$bin" ]; then
+# Install to one stable path, not tunn-<sha256>: macOS ties folder access
+# (TCC) to the executable path, so a versioned name read as a new app on every
+# upgrade and it re-asked for Desktop/Documents/Downloads. A legacy install
+# left $cache/tunn a symlink, so resolve it to a real file too.
+sha256_of() {
+  if command -v sha256sum >/dev/null 2>&1; then sha256sum "$1" | cut -d' ' -f1
+  elif command -v shasum >/dev/null 2>&1; then shasum -a 256 "$1" | cut -d' ' -f1
+  fi
+}
+bin="$cache/tunn"
+need=1
+if [ -x "$bin" ] && [ ! -L "$bin" ] && [ "$(sha256_of "$bin")" = "$sum" ]; then
+  need=0
+fi
+if [ "$need" = 1 ]; then
   mkdir -p "$cache"
   tmp="$bin.tmp.$$"
   trap 'rm -f "$tmp"' EXIT
   echo "tunn.sh: fetching tunn client ($platform)" >&2
   $ssh_cmd ` + sshArgs + ` download "$platform" </dev/null > "$tmp"
-  got=
-  if command -v sha256sum >/dev/null 2>&1; then got=$(sha256sum "$tmp" | cut -d' ' -f1)
-  elif command -v shasum >/dev/null 2>&1; then got=$(shasum -a 256 "$tmp" | cut -d' ' -f1); fi
+  got=$(sha256_of "$tmp")
   if [ -n "$got" ] && [ "$got" != "$sum" ]; then
     echo "tunn.sh: checksum mismatch for tunn client" >&2; exit 1
   fi
   chmod 755 "$tmp"
-  mv "$tmp" "$bin"
+  mv -f "$tmp" "$bin"
   trap - EXIT
 fi
-ln -sf "tunn-$sum" "$cache/tunn"
+# Drop the versioned tunn-<sha256> copies older tunn.sh left behind; each was
+# a separate app to macOS, so they piled up in the privacy list.
+for old in "$cache"/tunn-*; do
+  [ -f "$old" ] || continue
+  name=${old##*/}
+  suffix=${name#tunn-}
+  if [ ${#suffix} -eq 64 ]; then rm -f "$old"; fi
+done
 TUNN_SSH=$ssh_cmd TUNN_CACHE=$cache exec "$bin" connect --server ` + shq(server) + extra + `
 `
 }
