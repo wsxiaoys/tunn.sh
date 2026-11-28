@@ -387,7 +387,7 @@ func RoomView(room store.Room, me store.Member, online []mesh.NodeInfo, jump str
 			n.Online = true
 			n.Platform, n.Shell, n.HostKey = info.Platform, info.Shell, info.HostKey
 			n.Streams = append([]string(nil), info.Kinds...)
-			n.Region, n.EdgeID = info.Region, info.EdgeID
+			n.Region = info.Region
 		}
 		msg.Nodes = append(msg.Nodes, n)
 	}

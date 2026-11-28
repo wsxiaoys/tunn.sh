@@ -254,19 +254,7 @@ body::before {
   padding: 28px 20px 24px;
 }
 .home .label {
-  display: flex;
-  justify-content: space-between;
-  gap: 16px;
   padding: 0 14px 8px;
-}
-.home .label a {
-  color: var(--muted);
-  text-decoration: none;
-}
-.home .label a:hover,
-.home .label a:focus-visible {
-  color: var(--text);
-  text-decoration: underline;
 }
 .home .nodes {
   list-style: none;
@@ -338,61 +326,6 @@ body::before {
   justify-content: space-between;
   gap: 16px;
   padding: 12px max(20px, calc((100% - 600px) / 2));
-}
-
-/* mesh page: the room's topology as an SVG — edges (hubs) and node cards,
-   a line from each node to the edge holding its tunnel. Same column as home. */
-.topo .graph {
-  margin: 4px 14px 0;
-}
-.topo .graph svg {
-  display: block;
-  overflow: visible;
-}
-.topo .graph .empty {
-  padding: 0;
-}
-.topo .link {
-  fill: none;
-  stroke: var(--muted);
-  stroke-opacity: 0.5;
-  stroke-width: 1.25;
-}
-.topo .hub rect {
-  fill: var(--sel);
-}
-.topo .hub .title {
-  fill: var(--text);
-  font: 600 15px var(--mono);
-}
-.topo .sub {
-  fill: var(--muted);
-  font: 12px var(--mono);
-}
-.topo .card {
-  outline: none;
-}
-.topo .card rect {
-  fill: var(--panel);
-  stroke: var(--line);
-}
-.topo .card:hover rect,
-.topo .card:focus-visible rect {
-  stroke: var(--muted);
-}
-.topo .card .name {
-  fill: var(--text);
-  font: 600 14px var(--mono);
-}
-.topo .card .dot {
-  fill: var(--accent);
-}
-.topo .aside {
-  margin: 0;
-  padding: 16px 14px 0;
-}
-.topo .aside + .aside {
-  padding-top: 4px;
 }
 
 /* terminal page: one node, no chrome — the terminal is the page */

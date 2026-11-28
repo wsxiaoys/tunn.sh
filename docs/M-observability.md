@@ -26,16 +26,16 @@ A room admin can already see **where** their room's nodes are, but not **how
 busy** they are:
 
 - `info` and the admin TUI already list the room's online nodes with the
-  holding edge's `region` / `edge_id` — filled from the node lease
-  (`nodeLease.Region` / `EdgeID` → `NodeInfo`, `internal/mesh/redis.go`; shown
-  in `internal/server/info.go`, `internal/tui/view.go`).
+  **region** of the edge holding each tunnel — filled from the node lease
+  (`nodeLease.Region` → `NodeInfo.Region`, `internal/mesh/redis.go`; shown in
+  `internal/server/info.go`, `internal/tui/view.go`). The edge's own id stays in
+  the lease and never reaches a client (§6).
 - The **browser room page is a separate deploy** (Cloudflare Pages, built by
-  `make web-build` into `web/app/dist`; not in the relay binary). Its source
-  has the fields (`webproto.Node`, and `Home.tsx` appends ` · <region>` with
-  the edge id only as a hover tooltip). Because it deploys on its own, it can
-  lag the relay — it has to be rebuilt and redeployed after a relay-side
-  change. Even freshly built, the edge id is a tooltip, not a visible field,
-  so the browser room view is **part of P0**, not a given.
+  `make web-build` into `web/app/dist`; not in the relay binary). It appends
+  ` · <region>` to a node (`webproto.Node.Region`, `Home.tsx`). Because it
+  deploys on its own, it can lag the relay — it has to be rebuilt and redeployed
+  after a relay-side change, so the browser room view is **part of P0**, not a
+  given.
 - What is missing is a **live session count**. `mesh.NodeInfo.Streams` (an
   active relayed-session count) is filled only for nodes *this* edge holds; a
   node another edge holds comes from its lease with `Streams` zero — the
@@ -129,12 +129,13 @@ doc's room-only scope.
 
 Each phase ships on its own.
 
-### P0: show the edge on the room view (info / TUI / web)
-- `info` and the TUI already show region / edge; make the **browser room page**
-  show it too — region as a visible field, and decide whether the edge id is
-  more than a tooltip. This needs the web app rebuilt and redeployed
-  (`make web-build` → `app.tunn.sh`), which is a separate deploy from the
-  relay; the web app must be rebuilt and redeployed for web changes to show.
+### P0: show the edge region on the room view (info / TUI / web)
+- `info` and the TUI show the region; the **browser room page** shows it too.
+  **The edge id is never sent to a client** (decided 2026-11-28, §5): it names
+  our relay machine, and telling edges apart would let a room member count how
+  many relays we run in a region. The holder's region is all a client needs.
+  This still needs the web app rebuilt and redeployed (`make web-build` →
+  `app.tunn.sh`), a separate deploy from the relay.
 - Display `NodeInfo.Streams` for the nodes the serving edge holds.
 - No lease, protocol or hot-path change. Useful immediately, with the
   anycast-dependent inconsistency of Cut A.
@@ -155,6 +156,14 @@ Each phase ships on its own.
 - Any fleet-wide / mesh-topology view — it has no consumer without an operator
   identity, which is out of scope.
 
+### Removed: the room topology view (built and dropped 2026-11-28)
+A TUI tab and a web route drew the room's edges (grouped by region) with the
+nodes under each. It went away in the same change as the edge id: it made our
+relay footprint legible, and with no per-peer splice counter it could only ever
+draw a star — every node hanging off the edge holding it, with nothing between
+edges. Revisit only with a real per-peer counter *and* an answer to the
+identity question.
+
 ---
 
 ## 5. Decisions
@@ -167,6 +176,7 @@ Each phase ships on its own.
 | Write cadence | inside the existing 10 s lease transaction | a separate ticker doubles round trips and can disagree with the leases |
 | Live updates | existing room-scoped control WebSocket (`PathControl`) | SSE or a new endpoint is a second auth surface |
 | Bytes | deferred | a room view needs session counts, not throughput |
+| Relay identity | a node shows the **region** holding it; the edge id never reaches a client | the edge id names our relay machine, so a member could count how many relays run in a region |
 
 ---
 
@@ -183,6 +193,10 @@ Each phase ships on its own.
 - **No panel that bypasses room scoping.** Room admins see their room; no
   token, no public dashboard.
 - **No fleet-health tooling** (metrics, time series, alerting) here.
+- **No relay identity to clients.** A node carries the region of the edge
+  holding its tunnel; the edge's own id (`hostname-<random>`) stays in the
+  lease, the splice path and our logs. A client that could tell edges apart
+  could count our relays per region.
 
 ---
 

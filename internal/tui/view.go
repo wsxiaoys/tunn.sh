@@ -86,8 +86,6 @@ func (m Model) mainView() string {
 		body = m.confirmView(W)
 	case m.tab == tabDevices:
 		body = m.devicesView(W)
-	case m.tab == tabMesh:
-		body = m.meshView(W)
 	default:
 		body = m.nodesView(W)
 	}
@@ -350,14 +348,11 @@ func (m Model) nodeDetail(mem store.Member, W int) string {
 	if on && n.Shell != "" {
 		lines = append(lines, row("shell", t.Text.Render(truncate(n.Shell, W-10))))
 	}
-	// The edge holding the node's tunnel: its region, then its id, muted.
+	// The region of the edge holding the node's tunnel. Its id is never
+	// shown: it names our relay machine, and telling edges apart would let a
+	// member count how many relay in a region.
 	if on && n.Region != "" {
-		region := truncate(n.Region, max(W-detailLabelW, 10))
-		edge := t.Text.Render(region)
-		if rest := W - detailLabelW - lipgloss.Width(region) - 2; n.EdgeID != "" && rest >= 10 {
-			edge += t.Muted.Render("  " + truncate(n.EdgeID, rest))
-		}
-		lines = append(lines, row("edge", edge))
+		lines = append(lines, row("edge", t.Text.Render(truncate(n.Region, max(W-detailLabelW, 10)))))
 	}
 	lines = append(lines, m.keyLine("key", mem.Key, W))
 	return strings.Join(lines, "\n")
@@ -663,13 +658,6 @@ func (m Model) footer(W int) string {
 			hints = []key.Binding{k.Invite, k.Add, k.Edit, k.Revoke, k.Help, k.Quit}
 		}
 		switch {
-		case m.tab == tabMesh:
-			// Read-only: no add/edit/revoke. Shared hints keep their order.
-			hints = []key.Binding{k.Tab, k.Help, k.Quit}
-			if m.meshMaxScroll(W) > 0 {
-				scroll := key.NewBinding(key.WithKeys("up", "down"), key.WithHelp("↑/↓", "scroll"))
-				hints = append([]key.Binding{scroll}, hints...)
-			}
 		case len(m.rows()) == 0:
 			hints = []key.Binding{k.Add, k.Tab, k.Help, k.Quit}
 			if m.tab == tabNodes && m.pairReg != nil {

@@ -12,9 +12,8 @@ import {
 import { openControl, type RelayError } from "../net/relay";
 import type { Msg } from "../proto/webproto";
 import { isIOS, standalone } from "../platform";
-import { isMeshPath, nodeFromPath, usePath } from "../router";
+import { nodeFromPath, usePath } from "../router";
 import { Home } from "./Home";
-import { Topology } from "./Topology";
 import { Icon } from "./icons";
 import { Terminal } from "./Terminal";
 
@@ -186,8 +185,11 @@ export function App() {
   if (device && room && (phase.k === "ready" || phase.k === "connecting")) {
     const live = phase.k === "ready";
     const node = nodeFromPath(path);
-    if (node !== null) return <Terminal key={node} name={node} room={room} device={device} relay={relay} live={live} />;
-    return isMeshPath(path) ? <Topology room={room} live={live} /> : <Home room={room} live={live} />;
+    return node !== null ? (
+      <Terminal key={node} name={node} room={room} device={device} relay={relay} live={live} />
+    ) : (
+      <Home room={room} live={live} />
+    );
   }
   return <Gate phase={phase} device={device} relay={relay} onPairInBrowser={pairInBrowser} />;
 }

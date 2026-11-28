@@ -2,6 +2,7 @@ package server
 
 import (
 	"bytes"
+	"encoding/json"
 	"testing"
 
 	"github.com/alicebob/miniredis/v2"
@@ -74,7 +75,6 @@ func TestCrossEdgeRegionInInfoAndSnapshot(t *testing.T) {
 	}
 	room, _, _ = b.Mesh.Store.Room(room.ID)
 	me, _ := room.MemberByKey(admin)
-	edgeIDs := map[string]string{} // node → the edge id each edge shows for it
 	for name, s := range map[string]*Server{"A": a, "B": b} {
 		var out bytes.Buffer
 		s.writeInfo(&out, room, me, s.Mesh.Online(room.ID))
@@ -88,14 +88,15 @@ func TestCrossEdgeRegionInInfoAndSnapshot(t *testing.T) {
 		if len(snap.Nodes) != 2 || snap.Nodes[0].Region != "sjc" || snap.Nodes[1].Region != "" {
 			t.Fatalf("browser snapshot on %s = %+v; want gpu in sjc, mac in no region", name, snap.Nodes)
 		}
-		for _, n := range snap.Nodes {
-			if n.EdgeID == "" || (edgeIDs[n.Name] != "" && edgeIDs[n.Name] != n.EdgeID) {
-				t.Errorf("snapshot on %s: %s edge id %q; the other edge showed %q", name, n.Name, n.EdgeID, edgeIDs[n.Name])
-			}
-			edgeIDs[n.Name] = n.EdgeID
+		// The edge's own id is never sent: it names our relay machine, and
+		// telling edges apart would let a member count how many relay in a
+		// region. The holder's region is all a client needs.
+		raw, err := json.Marshal(snap)
+		if err != nil {
+			t.Fatal(err)
 		}
-	}
-	if edgeIDs["gpu"] == edgeIDs["mac"] {
-		t.Errorf("gpu and mac, held by different edges, show the same edge id %q", edgeIDs["gpu"])
+		if bytes.Contains(raw, []byte("edge_id")) {
+			t.Errorf("browser snapshot on %s carries an edge id: %s", name, raw)
+		}
 	}
 }
