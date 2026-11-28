@@ -322,18 +322,6 @@ func (m *Mesh) Serve(conn io.ReadWriteCloser, key string) error {
 	if !ok || !mem.Node {
 		return fail(ErrNotNodeKey)
 	}
-	if mem.NameAuto {
-		// First connect: name the node after its host (§1.4).
-		if renamed, changed, err := m.Store.NameFromHost(room.ID, key, hello.Hostname); err == nil {
-			mem = renamed
-			if changed {
-				if r, ok, err := m.Store.Room(room.ID); err == nil && ok {
-					room = r
-				}
-				m.changed(room.ID)
-			}
-		}
-	}
 
 	n := &Node{
 		Room: room.ID, Key: key,

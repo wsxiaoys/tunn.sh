@@ -68,10 +68,9 @@ const MaxNote = 240
 
 // Member is one authorized public key in a room.
 type Member struct {
-	Name     string `json:"name"`
-	NameAuto bool   `json:"name_auto,omitempty"` // derived; may still change on first connect
-	Key      string `json:"key"`                 // authorized_keys format, no comment
-	Note     string `json:"note,omitempty"`      // free text: what the node is for (M5-D7)
+	Name string `json:"name"`
+	Key  string `json:"key"`            // authorized_keys format, no comment
+	Note string `json:"note,omitempty"` // free text: what the node is for (M5-D7)
 	Access
 	Added time.Time `json:"added"`
 }
@@ -204,7 +203,6 @@ type Store interface {
 	AddDevice(roomID, keyLine, label string) (Member, error)
 	UpdateMember(roomID, name, newName string, a Access) (Member, error)
 	SetNote(roomID, name, note string) (Member, error)
-	NameFromHost(roomID, key, hostname string) (m Member, changed bool, err error)
 	RemoveMember(roomID, name string) (Member, error)
 	CloseRoom(roomID string) (Room, error)
 	// Warnings found while loading (skipped members, admin-less rooms).
@@ -351,9 +349,9 @@ func (s *Local) CreateRoom(keyLine string) (Room, error) {
 		}
 	}
 	now := time.Now().UTC()
-	name := DeriveName(KeyComment(keyLine), "", key, false)
+	name := DeriveName(KeyComment(keyLine), key, false)
 	r := &Room{ID: id, Created: now, Members: []Member{{
-		Name: name, NameAuto: true, Key: key, Access: Access{Admin: true}, Added: now,
+		Name: name, Key: key, Access: Access{Admin: true}, Added: now,
 	}}}
 	s.rooms[id] = r
 	s.byKey[key] = id
@@ -366,7 +364,7 @@ func (s *Local) CreateRoom(keyLine string) (Room, error) {
 }
 
 // AddMember authorizes a new key in room. An empty name is derived from the
-// key comment (§1.4) and stays automatic until the node's first connect.
+// key comment (§1.4) when the key is added and then stays fixed.
 func (s *Local) AddMember(roomID, keyLine, name string, a Access) (Member, error) {
 	key, err := NormalizeKey(keyLine)
 	if err != nil {
@@ -391,11 +389,11 @@ func (s *Local) AddMember(roomID, keyLine, name string, a Access) (Member, error
 		return Member{}, ErrKeyTaken
 	}
 	if auto {
-		name = uniqueName(*r, DeriveName(KeyComment(keyLine), "", key, a.Node), "")
+		name = uniqueName(*r, DeriveName(KeyComment(keyLine), key, a.Node), "")
 	} else if _, taken := r.Member(name); taken {
 		return Member{}, ErrNameTaken
 	}
-	m := Member{Name: name, NameAuto: auto, Key: key, Access: a, Added: time.Now().UTC()}
+	m := Member{Name: name, Key: key, Access: a, Added: time.Now().UTC()}
 	r.Members = append(r.Members, m)
 	s.byKey[key] = roomID
 	if err := s.saveLocked(r); err != nil {
@@ -480,7 +478,7 @@ func (s *Local) UpdateMember(roomID, name, newName string, a Access) (Member, er
 	}
 	m := old
 	if newName != old.Name {
-		m.Name, m.NameAuto = newName, false
+		m.Name = newName
 	}
 	m.Access = a
 	r.Members[idx] = m
@@ -513,37 +511,6 @@ func (s *Local) SetNote(roomID, name, note string) (Member, error) {
 		return Member{}, err
 	}
 	return m, nil
-}
-
-// NameFromHost is the first-connect rename (§1.4): a node whose name is
-// still automatic is renamed after its hostname (made unique), and its name
-// is frozen from then on. changed reports whether the name changed.
-func (s *Local) NameFromHost(roomID, key, hostname string) (m Member, changed bool, err error) {
-	s.mu.Lock()
-	defer s.mu.Unlock()
-	r, ok := s.rooms[roomID]
-	if !ok {
-		return Member{}, false, ErrNoRoom
-	}
-	idx := slices.IndexFunc(r.Members, func(m Member) bool { return m.Key == key })
-	if idx < 0 {
-		return Member{}, false, ErrNoMember
-	}
-	old := r.Members[idx]
-	if !old.NameAuto || !old.Node {
-		return old, false, nil
-	}
-	m = old
-	m.NameAuto = false
-	if base := NormalizeName(hostname); base != "" {
-		m.Name = uniqueName(*r, base, key)
-	}
-	r.Members[idx] = m
-	if err := s.saveLocked(r); err != nil {
-		r.Members[idx] = old
-		return old, false, err
-	}
-	return m, m.Name != old.Name, nil
 }
 
 // RemoveMember revokes the member called name. The last admin cannot be

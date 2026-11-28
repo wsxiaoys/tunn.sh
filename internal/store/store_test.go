@@ -44,7 +44,7 @@ func TestRoomLifecycle(t *testing.T) {
 		t.Fatal(err)
 	}
 	r, m, _, _ := s.Lookup(admin)
-	if r.ID != room.ID || !m.Admin || m.Node || m.Name != "macbook-pro" || !m.NameAuto {
+	if r.ID != room.ID || !m.Admin || m.Node || m.Name != "macbook-pro" {
 		t.Fatalf("creator: %+v", m)
 	}
 	if _, err := s.CreateRoom(admin); !errors.Is(err, ErrRoomCreated) {
@@ -83,7 +83,7 @@ func TestRoomLifecycle(t *testing.T) {
 		t.Fatal(err)
 	}
 	r, m, ok, _ := s2.Lookup(box)
-	if !ok || r.ID != room.ID || m.Name != "gpu-1" || !m.Node || !m.Reachable || m.Admin || m.NameAuto {
+	if !ok || r.ID != room.ID || m.Name != "gpu-1" || !m.Node || !m.Reachable || m.Admin {
 		t.Fatalf("reload lookup: %v %+v %+v", ok, r, m)
 	}
 
@@ -191,7 +191,7 @@ func testUpdateMember(t *testing.T, s Store) {
 	s.AddMember(room.ID, box, "gpu", nodeOnly)
 
 	m, err := s.UpdateMember(room.ID, self, "laptop", Access{Node: true, Admin: true})
-	if err != nil || m.Name != "laptop" || !m.Node || !m.Admin || m.Key != admin || m.NameAuto {
+	if err != nil || m.Name != "laptop" || !m.Node || !m.Admin || m.Key != admin {
 		t.Fatalf("update: %+v %v", m, err)
 	}
 	if _, err := s.UpdateMember(room.ID, "laptop", "laptop", nodeOnly); !errors.Is(err, ErrLastAdmin) {
@@ -254,7 +254,7 @@ func testDerivedNames(t *testing.T, s Store) {
 		{k3 + " gpu", "gpu-2"},
 	} {
 		m, err := s.AddMember(room.ID, c.key, "", nodeOnly)
-		if err != nil || m.Name != c.want || !m.NameAuto {
+		if err != nil || m.Name != c.want {
 			t.Fatalf("%d: %+v %v, want %q", i, m, err, c.want)
 		}
 	}
@@ -263,25 +263,9 @@ func testDerivedNames(t *testing.T, s Store) {
 		t.Fatalf("fallback node name %q", m.Name)
 	}
 
-	// First connect renames an automatic node after its hostname, once.
-	m, changed, err := s.NameFromHost(room.ID, k4, "Build-Box.corp.example")
-	if err != nil || !changed || m.Name != "build-box" || m.NameAuto {
-		t.Fatalf("first connect: %+v %v %v", m, changed, err)
-	}
-	if m, changed, _ := s.NameFromHost(room.ID, k4, "other"); changed || m.Name != "build-box" {
-		t.Fatalf("second connect renamed: %+v", m)
-	}
-	// Conflicts get a suffix; the node's own name doesn't conflict.
-	if m, _, _ := s.NameFromHost(room.ID, k3, "gpu"); m.Name != "gpu-2" || m.NameAuto {
-		t.Fatalf("own name: %+v", m)
-	}
-	if m, _, _ := s.NameFromHost(room.ID, k2, "gpu-2"); m.Name != "gpu-2-1" {
-		t.Fatalf("conflict: %+v", m)
-	}
-	// A manual name is never overwritten.
-	s.UpdateMember(room.ID, "gpu", "mine", nodeOnly)
-	if m, changed, _ := s.NameFromHost(room.ID, k1, "host"); changed || m.Name != "mine" {
-		t.Fatalf("manual name changed: %+v", m)
+	// The derived name is the name; only a human rename changes it.
+	if m, err := s.UpdateMember(room.ID, "gpu", "mine", nodeOnly); err != nil || m.Name != "mine" {
+		t.Fatalf("rename: %+v %v", m, err)
 	}
 
 	// Suffixes trim the base to fit 32.

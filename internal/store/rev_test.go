@@ -57,18 +57,7 @@ func testRevIncrements(t *testing.T, s Store) {
 	}
 	check("AddDevice of a device already in the room")
 
-	m, changed, err := s.NameFromHost(room.ID, box, "gpu-1")
-	if err != nil || !changed {
-		t.Fatalf("NameFromHost: %+v %v %v", m, changed, err)
-	}
-	want++
-	check("NameFromHost")
-	if _, _, err := s.NameFromHost(room.ID, box, "other"); err != nil {
-		t.Fatal(err)
-	}
-	check("NameFromHost of a frozen name")
-
-	if _, err := s.UpdateMember(room.ID, "gpu-1", "gpu", reachable); err != nil {
+	if _, err := s.UpdateMember(room.ID, "gpu-box", "gpu", reachable); err != nil {
 		t.Fatal(err)
 	}
 	want++

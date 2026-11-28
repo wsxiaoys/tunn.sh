@@ -57,12 +57,10 @@ func KeyComment(line string) string {
 	return strings.Join(f[2:], " ")
 }
 
-// DeriveName picks an automatic name (§1.4): from the hostname if given,
-// else the key comment, else "node-<hex>" / "admin-<hex>" from the key.
-func DeriveName(keyComment, hostname, key string, node bool) string {
-	if n := NormalizeName(hostname); n != "" {
-		return n
-	}
+// DeriveName picks a name from the key comment, else "node-<hex>" /
+// "admin-<hex>" from the key. It is called once when the key is added; the
+// name never changes on its own afterwards.
+func DeriveName(keyComment, key string, node bool) string {
 	if n := NormalizeName(keyComment); n != "" {
 		return n
 	}
