@@ -15,24 +15,72 @@
 #
 # Usage:
 #   CODESIGN_P12=/path/tunn-dev-id.p12 \
-#   CODESIGN_P12_PASS=/path/p12.pass \
+#   CODESIGN_P12_PASS_FILE=/path/p12.pass \
 #     scripts/sign-clients.sh [binary ...]
+#
+#   scripts/sign-clients.sh --help
 #
 # The binaries are signed in place (default: dist/tunn-darwin-arm64), and
 # dist/SHA256SUMS is refreshed to match.
 #
 # Environment:
-#   CODESIGN_P12         path to a .p12 holding the "Developer ID Application"
-#                        certificate and its private key. Required to sign.
-#   CODESIGN_P12_PASS    path to a file holding the .p12 password. The password
-#                        is only ever handled as a file path, never read here.
-#   RC_SIGN              path to an rcodesign binary to use. When unset, the
-#                        pinned release below is downloaded and sha256-verified
-#                        before use.
-#   CODESIGN_IDENTIFIER  signing identifier; default sh.tunn.client.
+#   CODESIGN_P12            path to a .p12 holding the "Developer ID Application"
+#                           certificate and its private key. Required to sign.
+#                           When unset the script is a no-op that exits 0.
+#   CODESIGN_P12_PASS_FILE  path to a file holding the .p12 password. The
+#                           password is only ever handled as a file path, never
+#                           read here. (CODESIGN_P12_PASS is accepted as a
+#                           legacy alias.)
+#   NOTARY_API_KEY_FILE     optional path to an App Store Connect API key JSON
+#                           (rcodesign's notary.json: issuer, key id, private
+#                           key). When set, the signed binary is wrapped in a
+#                           ZIP and submitted for notarization. Notarization is
+#                           not required for the SSH-delivered client — see
+#                           docs/signing.md.
+#   RC_SIGN                 path to an rcodesign binary to use. When unset, the
+#                           pinned release below is downloaded and
+#                           sha256-verified before use.
+#   CODESIGN_IDENTIFIER     signing identifier; default sh.tunn.client.
 #
 # See docs/signing.md.
 set -eu
+
+usage() {
+	cat <<'EOF'
+Sign the macOS client with a Developer ID Application signature (no Mac needed).
+
+Usage:
+  CODESIGN_P12=... CODESIGN_P12_PASS_FILE=... scripts/sign-clients.sh [binary ...]
+  scripts/sign-clients.sh --help
+
+With no binary arguments, dist/tunn-darwin-arm64 is signed in place and
+dist/SHA256SUMS is refreshed. Signing is ADDITIVE: when CODESIGN_P12 is unset
+the script prints a notice and exits 0, so public/CI builds keep succeeding
+with the ad-hoc signature.
+
+Environment:
+  CODESIGN_P12            .p12 with the "Developer ID Application" cert + key.
+                          Required to sign; unset means no-op.
+  CODESIGN_P12_PASS_FILE  file holding the .p12 password (never read here).
+                          CODESIGN_P12_PASS is accepted as a legacy alias.
+  NOTARY_API_KEY_FILE     optional App Store Connect API key JSON; when set the
+                          signed binary is zipped and submitted to the notary
+                          service and the script waits for the result.
+  RC_SIGN                 explicit rcodesign binary to use (default: the pinned,
+                          sha256-verified download).
+  CODESIGN_IDENTIFIER     signing identifier (default sh.tunn.client).
+
+The signed output keeps a stable identifier (sh.tunn.client) and carries the
+hardened-runtime flag, so macOS treats every version as the same app.
+EOF
+}
+
+case "${1:-}" in
+-h | --help)
+	usage
+	exit 0
+	;;
+esac
 
 # Pinned rcodesign (indygreg/apple-platform-rs), verified by sha256. Bump both
 # together, deliberately.
@@ -44,13 +92,16 @@ RC_SHA256=dbe85cedd8ee4217b64e9a0e4c2aef92ab8bcaaa41f20bde99781ff02e600002
 
 IDENTIFIER=${CODESIGN_IDENTIFIER:-sh.tunn.client}
 
+# CODESIGN_P12_PASS_FILE is canonical; CODESIGN_P12_PASS is a legacy alias.
+P12_PASS_FILE=${CODESIGN_P12_PASS_FILE:-${CODESIGN_P12_PASS:-}}
+
 # The six binaries `make dist` writes, in its order — mirrored from the Makefile
 # so a refreshed SHA256SUMS keeps the same shape.
 DIST_FILES="tunn.sh-linux-amd64 tunn.sh-linux-arm64 tunn.sh-darwin-arm64 tunn-linux-amd64 tunn-linux-arm64 tunn-darwin-arm64"
 
 if [ -z "${CODESIGN_P12:-}" ]; then
 	echo "sign-clients: CODESIGN_P12 is not set; leaving the macOS client ad-hoc signed."
-	echo "sign-clients: set CODESIGN_P12 (and CODESIGN_P12_PASS) to sign it — see docs/signing.md."
+	echo "sign-clients: set CODESIGN_P12 (and CODESIGN_P12_PASS_FILE) to sign it — see docs/signing.md."
 	exit 0
 fi
 
@@ -58,12 +109,17 @@ if [ ! -f "$CODESIGN_P12" ]; then
 	echo "sign-clients: CODESIGN_P12=$CODESIGN_P12: not a file" >&2
 	exit 1
 fi
-if [ -z "${CODESIGN_P12_PASS:-}" ]; then
-	echo "sign-clients: CODESIGN_P12_PASS must be the path to a file holding the .p12 password" >&2
+if [ -z "$P12_PASS_FILE" ]; then
+	echo "sign-clients: CODESIGN_P12_PASS_FILE must be the path to a file holding the .p12 password" >&2
 	exit 1
 fi
-if [ ! -f "$CODESIGN_P12_PASS" ]; then
-	echo "sign-clients: CODESIGN_P12_PASS=$CODESIGN_P12_PASS: not a file" >&2
+if [ ! -f "$P12_PASS_FILE" ]; then
+	echo "sign-clients: CODESIGN_P12_PASS_FILE=$P12_PASS_FILE: not a file" >&2
+	exit 1
+fi
+
+if [ -n "${NOTARY_API_KEY_FILE:-}" ] && [ ! -f "$NOTARY_API_KEY_FILE" ]; then
+	echo "sign-clients: NOTARY_API_KEY_FILE=$NOTARY_API_KEY_FILE: not a file" >&2
 	exit 1
 fi
 
@@ -122,7 +178,7 @@ for bin in "$@"; do
 	# needed — see docs/signing.md.
 	if ! "$rcodesign" sign \
 		--p12-file "$CODESIGN_P12" \
-		--p12-password-file "$CODESIGN_P12_PASS" \
+		--p12-password-file "$P12_PASS_FILE" \
 		--for-notarization \
 		--binary-identifier "$IDENTIFIER" \
 		"$bin" "$out"; then
@@ -131,6 +187,35 @@ for bin in "$@"; do
 	fi
 	mv "$out" "$bin"
 done
+
+# --- notarize (optional) -----------------------------------------------------
+
+# A bare Mach-O cannot be stapled, so notarization runs on a ZIP wrapping the
+# (now signed) binary. Opt-in via NOTARY_API_KEY_FILE; not required for the
+# SSH-delivered client.
+if [ -n "${NOTARY_API_KEY_FILE:-}" ]; then
+	if ! command -v zip >/dev/null 2>&1 && ! command -v python3 >/dev/null 2>&1; then
+		echo "sign-clients: notarization needs 'zip' or 'python3'; skipping notary-submit" >&2
+		exit 1
+	fi
+	ntmp=$(mktemp -d "${TMPDIR:-/tmp}/notarize.XXXXXX")
+	trap 'rm -rf "$ntmp"' EXIT
+	for bin in "$@"; do
+		zipfile=$ntmp/$(basename "$bin").zip
+		echo "sign-clients: notarizing $bin (via $(basename "$zipfile"))"
+		if command -v zip >/dev/null 2>&1; then
+			zip -q -j "$zipfile" "$bin"
+		else
+			# A bare Mach-O cannot be stapled, so it is wrapped in a ZIP whose
+			# single entry is the signed binary at the archive root.
+			python3 -c 'import sys,zipfile; z=zipfile.ZipFile(sys.argv[1],"w",zipfile.ZIP_DEFLATED); z.write(sys.argv[2], sys.argv[3]); z.close()' \
+				"$zipfile" "$bin" "$(basename "$bin")"
+		fi
+		"$rcodesign" notary-submit --api-key-file "$NOTARY_API_KEY_FILE" --wait "$zipfile"
+	done
+	rm -rf "$ntmp"
+	trap - EXIT
+fi
 
 # --- refresh SHA256SUMS ------------------------------------------------------
 
