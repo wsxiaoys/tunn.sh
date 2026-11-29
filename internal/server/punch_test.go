@@ -83,18 +83,24 @@ func servePunchNode(sess *yamux.Session, resp proto.PunchResp, reqs chan<- proto
 // embedded (nil) interface or stubbed, as keyedSession does.
 type punchSession struct {
 	ssh.Session
-	pk  ssh.PublicKey
-	in  bytes.Buffer
-	out bytes.Buffer
-	err bytes.Buffer
+	pk          ssh.PublicKey
+	in          bytes.Buffer
+	out         bytes.Buffer
+	err         bytes.Buffer
+	writeClosed bool
 }
 
-func (f *punchSession) Read(p []byte) (int, error)  { return f.in.Read(p) }
-func (f *punchSession) Write(p []byte) (int, error) { return f.out.Write(p) }
-func (f *punchSession) Stderr() io.ReadWriter       { return &f.err }
-func (f *punchSession) PublicKey() ssh.PublicKey    { return f.pk }
-func (f *punchSession) CloseWrite() error           { return nil }
-func (f *punchSession) Close() error                { return nil }
+func (f *punchSession) Read(p []byte) (int, error) { return f.in.Read(p) }
+func (f *punchSession) Write(p []byte) (int, error) {
+	if f.writeClosed {
+		return 0, io.ErrClosedPipe
+	}
+	return f.out.Write(p)
+}
+func (f *punchSession) Stderr() io.ReadWriter    { return &f.err }
+func (f *punchSession) PublicKey() ssh.PublicKey { return f.pk }
+func (f *punchSession) CloseWrite() error        { f.writeClosed = true; return nil }
+func (f *punchSession) Close() error             { return nil }
 
 // punchServer builds a local-mesh server with a room owned by a fresh admin.
 func punchServer(t *testing.T) (s *Server, roomID string, adminPK ssh.PublicKey) {

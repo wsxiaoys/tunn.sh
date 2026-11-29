@@ -65,7 +65,6 @@ func (s *Server) cmdPunch(sess ssh.Session, args []string) int {
 	// closes the session after this returns.
 	go func() {
 		_, _ = io.Copy(stream, sess)
-		_ = sess.CloseWrite()
 	}()
 	_, _ = io.Copy(sess, stream)
 	return 0
