@@ -271,6 +271,7 @@ func handshake(sess *yamux.Session, cfg Config, srv *innerServer, direct *direct
 		Shell:      cfg.Shell,
 		Streams:    advertisedStreams(direct, cfg.NoRelay),
 		Candidates: direct.candidates(),
+		NAT:        direct.natClass(),
 	}); err != nil {
 		return err
 	}

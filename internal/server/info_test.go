@@ -217,7 +217,7 @@ func TestWriteInfoJSON(t *testing.T) {
 	tinybox := store.Member{Name: "tinybox", Key: "t", Access: store.Access{Node: true}}
 	mac := store.Member{Name: "mac", Key: "m", Access: store.Access{Node: true, Reachable: true}, Note: "laptop: light work"}
 	room := store.Room{ID: "hazy-gecko-59", Members: []store.Member{admin, tinybox, mac}}
-	online := []mesh.NodeInfo{{Name: "tinybox", Key: "t", Platform: "linux/amd64", HostKey: "ssh-ed25519 KEY"}}
+	online := []mesh.NodeInfo{{Name: "tinybox", Key: "t", Platform: "linux/amd64", HostKey: "ssh-ed25519 KEY", NAT: "symmetric"}}
 
 	var b bytes.Buffer
 	if code := s.writeInfoJSON(&b, room, admin, online); code != 0 {
@@ -237,7 +237,7 @@ func TestWriteInfoJSON(t *testing.T) {
 	if m := out.Nodes[0]; m.Online || m.Platform != "" || m.HostKey != "" || !m.Reachable || m.Note != "laptop: light work" {
 		t.Fatalf("mac = %+v", m)
 	}
-	if tb := out.Nodes[1]; !tb.Online || tb.Platform != "linux/amd64" || tb.HostKey != "ssh-ed25519 KEY" || tb.Reachable {
+	if tb := out.Nodes[1]; !tb.Online || tb.Platform != "linux/amd64" || tb.HostKey != "ssh-ed25519 KEY" || tb.Reachable || tb.NAT != "symmetric" {
 		t.Fatalf("tinybox = %+v", tb)
 	}
 
@@ -248,6 +248,24 @@ func TestWriteInfoJSON(t *testing.T) {
 	}
 	if got := strings.TrimSpace(b.String()); got != `{"room":"hazy-gecko-59","self":"mac","admin":false,"nodes":[]}` {
 		t.Fatalf("empty list = %s", got)
+	}
+}
+
+// A node that reported no NAT classification omits the field entirely, so an
+// older node's info line is unchanged.
+func TestWriteInfoJSONOmitsEmptyNAT(t *testing.T) {
+	s := &Server{Public: ParsePublic("tunn.sh")}
+	admin := store.Member{Name: "admin", Key: "a", Access: store.Access{Admin: true}}
+	tiny := store.Member{Name: "tinybox", Key: "t", Access: store.Access{Node: true, Reachable: true}}
+	room := store.Room{ID: "hazy-gecko-59", Members: []store.Member{admin, tiny}}
+	online := []mesh.NodeInfo{{Name: "tinybox", Key: "t", Platform: "linux/amd64"}}
+
+	var b bytes.Buffer
+	if code := s.writeInfoJSON(&b, room, admin, online); code != 0 {
+		t.Fatalf("writeInfoJSON = %d", code)
+	}
+	if strings.Contains(b.String(), "nat") {
+		t.Errorf("empty NAT must be omitted:\n%s", b.String())
 	}
 }
 

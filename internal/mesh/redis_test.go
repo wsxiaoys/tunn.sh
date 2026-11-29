@@ -19,6 +19,7 @@ import (
 	"tunn.sh/internal/proto"
 	"tunn.sh/internal/redisretry"
 	"tunn.sh/internal/store"
+	"tunn.sh/internal/stun"
 )
 
 // redisFleet is several edges sharing one Redis: the rooms (the redis
@@ -217,6 +218,43 @@ func TestRedisLeaseCarriesCandidates(t *testing.T) {
 	if got := ta.Candidates(); len(got) != 1 || got[0].Host != "192.168.1.20" {
 		t.Fatalf("a resolved candidates = %+v", got)
 	}
+}
+
+// A node's NAT classification rides its hello and its live "candidates"
+// refresh into the shared lease, so `info` on any edge can say why WAN
+// punching is unavailable — and a value the server does not recognize is
+// normalized away rather than echoed into the lease.
+func TestRedisLeaseCarriesNAT(t *testing.T) {
+	f := newRedisFleet(t)
+	a, b := f.edge(t, "a"), f.edge(t, "b")
+	key := newKey(t)
+	if _, err := a.AddMember(f.room, key, "gpu", store.Access{Node: true}); err != nil {
+		t.Fatal(err)
+	}
+	n := connectHello(t, a, key, proto.Msg{Type: proto.TypeHello, Platform: "linux/amd64",
+		Streams: []string{proto.StreamSSH}, NAT: stun.NATSymmetric})
+	waitFor(t, "lease registered with nat", func() bool {
+		l, ok := leaseOf(t, a, key)
+		return ok && l.NAT == stun.NATSymmetric
+	})
+
+	// An unrecognized value is dropped, not persisted.
+	if err := n.ctrl.Send(proto.Msg{Type: proto.TypeCandidates, NAT: "bogus"}); err != nil {
+		t.Fatal(err)
+	}
+	waitFor(t, "unrecognized nat dropped", func() bool {
+		l, ok := leaseOf(t, a, key)
+		return ok && l.NAT == ""
+	})
+
+	// A valid refresh propagates to the other edge's view of the lease.
+	if err := n.ctrl.Send(proto.Msg{Type: proto.TypeCandidates, NAT: stun.NATCone}); err != nil {
+		t.Fatal(err)
+	}
+	waitFor(t, "cone reaches the other edge", func() bool {
+		l, ok := leaseOf(t, b, key)
+		return ok && l.NAT == stun.NATCone
+	})
 }
 
 // A node's live "candidates" control message rewrites its lease, so a caller on

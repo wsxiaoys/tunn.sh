@@ -136,6 +136,19 @@ func addrPort(a net.Addr) (netip.AddrPort, bool) {
 	return ap, true
 }
 
+// Sentinel errors a Binding exchange returns, so a classifier can tell a
+// blocked UDP path from a merely silent one (DetectNAT):
+//
+//   - ErrNoResponse: the request was sent but no reply arrived within the
+//     timeout/retry budget — a silent server or a NAT/firewall dropping the
+//     reply; indistinguishable from a blocked path on the client alone.
+//   - ErrWrite: the request could not even be sent (no route, a socket error)
+//     — the signature of UDP being blocked outright, before any reply.
+var (
+	ErrNoResponse = errors.New("stun: no response")
+	ErrWrite      = errors.New("stun: write")
+)
+
 // client is the timeout/retry policy for outbound Binding exchanges.
 type client struct {
 	timeout time.Duration
@@ -152,40 +165,49 @@ func Bind(ctx context.Context, pc PacketConn, server *net.UDPAddr) (netip.AddrPo
 }
 
 func (c client) bind(ctx context.Context, pc PacketConn, server *net.UDPAddr) (netip.AddrPort, error) {
+	mapped, _, err := c.bindRTT(ctx, pc, server)
+	return mapped, err
+}
+
+// bindRTT is bind plus the round-trip time to the first accepted Binding
+// Success Response, so a gather can report the STUN latency alongside the
+// mapping (Bind and DetectSymmetric keep the narrower signature).
+func (c client) bindRTT(ctx context.Context, pc PacketConn, server *net.UDPAddr) (netip.AddrPort, time.Duration, error) {
 	// Clear whatever deadline we set on the way out, so a later read on this
 	// socket (a second Bind, or QUIC after the punch) is not cut short.
 	defer func() { _ = pc.SetReadDeadline(time.Time{}) }()
 
 	txID, err := NewTransactionID()
 	if err != nil {
-		return netip.AddrPort{}, err
+		return netip.AddrPort{}, 0, err
 	}
 	req := EncodeBindingRequest(txID)
 	buf := make([]byte, maxDatagram)
 	var lastErr error
 	for attempt := 0; attempt < c.retries; attempt++ {
 		if err := ctx.Err(); err != nil {
-			return netip.AddrPort{}, err
+			return netip.AddrPort{}, 0, err
 		}
+		sent := time.Now()
 		if _, err := pc.WriteTo(req, server); err != nil {
-			return netip.AddrPort{}, fmt.Errorf("stun: write to %s: %w", server, err)
+			return netip.AddrPort{}, 0, fmt.Errorf("%w to %s: %v", ErrWrite, server, err)
 		}
 		deadline := time.Now().Add(c.timeout)
 		if err := pc.SetReadDeadline(deadline); err != nil {
-			return netip.AddrPort{}, err
+			return netip.AddrPort{}, 0, err
 		}
 		for {
 			n, _, err := pc.ReadFrom(buf)
 			if err != nil {
 				if ctx.Err() != nil {
-					return netip.AddrPort{}, ctx.Err()
+					return netip.AddrPort{}, 0, ctx.Err()
 				}
 				var ne net.Error
 				if errors.As(err, &ne) && ne.Timeout() {
-					lastErr = fmt.Errorf("stun: no response from %s", server)
+					lastErr = fmt.Errorf("%w from %s", ErrNoResponse, server)
 					break // resend
 				}
-				return netip.AddrPort{}, err
+				return netip.AddrPort{}, 0, err
 			}
 			msg, err := Decode(buf[:n])
 			if err != nil {
@@ -200,15 +222,15 @@ func (c client) bind(ctx context.Context, pc PacketConn, server *net.UDPAddr) (n
 			case !msg.HasMapped:
 				lastErr = fmt.Errorf("stun: %s returned no mapped address", server)
 			default:
-				return msg.Mapped, nil
+				return msg.Mapped, time.Since(sent), nil
 			}
 			break // a matching but unusable reply: retry
 		}
 	}
 	if lastErr == nil {
-		lastErr = fmt.Errorf("stun: no response from %s", server)
+		lastErr = fmt.Errorf("%w from %s", ErrNoResponse, server)
 	}
-	return netip.AddrPort{}, lastErr
+	return netip.AddrPort{}, 0, lastErr
 }
 
 // DetectSymmetric queries primary and secondary STUN servers over the same
@@ -241,4 +263,96 @@ func (c client) detectSymmetric(ctx context.Context, pc PacketConn, primary, sec
 		return first, false, nil
 	}
 	return first, first != second, nil
+}
+
+// NAT classification values. They are the stable vocabulary the node publishes
+// (proto.Msg.NAT over hello and candidates), the shared lease carries, and
+// `ssh tunn.sh info --json` and `tunn netcheck` print. Every value says what
+// the socket actually saw; none is inferred from a failure the client could not
+// observe:
+//
+//   - NATCone: primary and a distinct secondary both answered with the SAME
+//     mapping — the NAT is endpoint-independent (a "cone"), so WAN punching can
+//     work. This is the only positive, proven-cone result.
+//   - NATSymmetric: both answered with DIFFERENT mappings — the NAT assigns a
+//     mapping per destination, so WAN punching cannot work; the caller skips
+//     the punch window and falls back to the relay.
+//   - NATUDPBlocked: the Binding Request could not even be sent (no route, a
+//     socket error) — UDP egress is blocked outright.
+//   - NATStunTimeout: the request was sent but no reply came within the timeout
+//     and retries — a silent server, or a firewall dropping the replies.
+//   - NATDisabled: STUN is turned off in configuration ("off"/empty primary);
+//     no mapping was attempted.
+//   - NATUnknown: primary answered but the symmetric test was inconclusive —
+//     the secondary is unconfigured, its address equals the primary, or it did
+//     not answer. The mapping is real but cannot be called a cone.
+const (
+	NATCone        = "cone"
+	NATSymmetric   = "symmetric"
+	NATUDPBlocked  = "udp-blocked"
+	NATStunTimeout = "stun-timeout"
+	NATDisabled    = "disabled"
+	NATUnknown     = "unknown"
+)
+
+// ValidNAT reports whether s is one of the classification values, so a
+// consumer of a value that arrived over the wire (proto.Msg.NAT) can reject a
+// host-supplied string it does not recognize.
+func ValidNAT(s string) bool {
+	switch s {
+	case NATCone, NATSymmetric, NATUDPBlocked, NATStunTimeout, NATDisabled, NATUnknown:
+		return true
+	}
+	return false
+}
+
+// NATResult is the outcome of DetectNAT: the socket's NAT classification, the
+// server-reflexive mapping when one was learned, and the primary round-trip.
+// Mapped is the zero AddrPort (invalid) when no mapping was learned.
+type NATResult struct {
+	Class  string
+	Mapped netip.AddrPort
+	RTT    time.Duration
+}
+
+// DetectNAT classifies the socket's NAT with the dual-STUN test and reports the
+// primary RTT, distinguishing the failure modes DetectSymmetric folds into a
+// bare error. It returns an error only when it cannot classify at all — a
+// canceled context; a blocked or silent primary is itself a classification
+// (NATUDPBlocked / NATStunTimeout) and comes back with a nil error so a caller
+// (tunn netcheck, the node's hello) can report it.
+//
+// secondary may be nil (or equal to primary), in which case the cone/symmetric
+// comparison is skipped and the class is NATUnknown when the primary answered.
+func DetectNAT(ctx context.Context, pc PacketConn, primary, secondary *net.UDPAddr) (NATResult, error) {
+	return defaultClient.detectNAT(ctx, pc, primary, secondary)
+}
+
+func (c client) detectNAT(ctx context.Context, pc PacketConn, primary, secondary *net.UDPAddr) (NATResult, error) {
+	first, rtt, err := c.bindRTT(ctx, pc, primary)
+	if err != nil {
+		// A canceled context is the one failure that is not a NAT verdict the
+		// caller can act on; every other error names a class.
+		if errors.Is(err, context.Canceled) || errors.Is(err, context.DeadlineExceeded) {
+			return NATResult{}, err
+		}
+		class := NATStunTimeout
+		if errors.Is(err, ErrWrite) {
+			class = NATUDPBlocked
+		}
+		return NATResult{Class: class}, nil
+	}
+	if secondary == nil || secondary.String() == primary.String() {
+		return NATResult{Class: NATUnknown, Mapped: first, RTT: rtt}, nil
+	}
+	second, _, err := c.bindRTT(ctx, pc, secondary)
+	if err != nil {
+		// The mapping is real, but without a second vantage the comparison is
+		// inconclusive: report it honestly rather than claiming a cone.
+		return NATResult{Class: NATUnknown, Mapped: first, RTT: rtt}, nil
+	}
+	if first == second {
+		return NATResult{Class: NATCone, Mapped: first, RTT: rtt}, nil
+	}
+	return NATResult{Class: NATSymmetric, Mapped: first, RTT: rtt}, nil
 }

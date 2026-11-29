@@ -183,6 +183,7 @@ type directLink struct {
 
 	mu    sync.Mutex
 	srflx *proto.Candidate // nil when absent or symmetric NAT
+	nat   string           // NAT classification (internal/stun taxonomy); "" until the first gather
 
 	ctrlMu         sync.Mutex
 	ctrl           *proto.Conn // active control stream, for a live candidates refresh
@@ -226,6 +227,9 @@ func listenDirect(srv *innerServer, log io.Writer, sc StunConfig) *directLink {
 		fmt.Fprintf(log, "tunn.sh: direct listener: quic: %v (direct links disabled)\n", err)
 		_ = d.Close()
 		return nil
+	}
+	if sc.disabled() {
+		d.nat = stun.NATDisabled
 	}
 	d.stunPC = &stunConn{tr: d.quicTr, ch: d.stunCh, closed: d.closed}
 	return d
@@ -300,9 +304,31 @@ func (d *directLink) publish() {
 	}
 	d.pendingPublish = false
 	d.ctrlMu.Unlock()
-	if err := c.Send(proto.Msg{Type: proto.TypeCandidates, Candidates: d.candidates()}); err != nil {
+	if err := c.Send(proto.Msg{Type: proto.TypeCandidates, Candidates: d.candidates(), NAT: d.natClass()}); err != nil {
 		fmt.Fprintf(d.log, "tunn.sh: candidates refresh: %v\n", err)
 	}
+}
+
+// natClass returns the node's current NAT classification ("" until the first
+// STUN gather, "disabled" when WAN STUN is off). Nil-safe.
+func (d *directLink) natClass() string {
+	if d == nil {
+		return ""
+	}
+	d.mu.Lock()
+	defer d.mu.Unlock()
+	return d.nat
+}
+
+// setNAT records the NAT classification and reports whether it changed.
+func (d *directLink) setNAT(class string) bool {
+	d.mu.Lock()
+	defer d.mu.Unlock()
+	if d.nat == class {
+		return false
+	}
+	d.nat = class
+	return true
 }
 
 // setSrflx records the srflx candidate (nil for none/symmetric) and reports
@@ -650,11 +676,15 @@ func (d *directLink) refreshStun(ctx context.Context, initial bool) {
 	}
 	rctx, cancel := context.WithTimeout(ctx, stunRefreshTimeout)
 	defer cancel()
-	mapped, symmetric, err := stun.DetectSymmetric(rctx, d.stunPC, primary, secondary)
+	res, err := stun.DetectNAT(rctx, d.stunPC, primary, secondary)
 	if err != nil {
 		return
 	}
-	if d.setSrflx(srflxCandidate(mapped, symmetric)) {
+	changed := d.setNAT(res.Class)
+	if d.setSrflx(srflxCandidate(res.Mapped, res.Class == stun.NATSymmetric)) {
+		changed = true
+	}
+	if changed {
 		d.publish()
 	}
 }

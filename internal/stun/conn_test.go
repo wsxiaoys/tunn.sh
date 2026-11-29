@@ -2,6 +2,7 @@ package stun
 
 import (
 	"context"
+	"errors"
 	"net"
 	"net/netip"
 	"testing"
@@ -322,5 +323,153 @@ func TestServeStopsOnClose(t *testing.T) {
 func TestListenAndServeBindError(t *testing.T) {
 	if err := ListenAndServe(t.Context(), "127.0.0.1:99999"); err == nil {
 		t.Fatal("ListenAndServe on a bad port: err = nil, want error")
+	}
+}
+
+// errWriteConn is a PacketConn whose WriteTo always fails — a socket with no
+// route, the signature of UDP being blocked outright.
+type errWriteConn struct{}
+
+func (errWriteConn) WriteTo([]byte, net.Addr) (int, error) {
+	return 0, errors.New("network is unreachable")
+}
+func (errWriteConn) ReadFrom([]byte) (int, net.Addr, error) {
+	return 0, nil, errors.New("unused")
+}
+func (errWriteConn) SetReadDeadline(time.Time) error { return nil }
+
+// TestDetectNAT covers the honest classifications DetectNAT reports where
+// DetectSymmetric folds every non-cone outcome into a bare error: a proven cone
+// (both servers agree), a symmetric NAT (they differ), a silent primary
+// (stun-timeout), a primary that cannot be written to (udp-blocked), and an
+// unreachable secondary (unknown — the primary answer cannot be confirmed).
+func TestDetectNAT(t *testing.T) {
+	a := netip.MustParseAddrPort("203.0.113.5:50000")
+	b := netip.MustParseAddrPort("203.0.113.5:50001") // same IP, different port
+	far := netip.MustParseAddrPort("203.0.113.99:50000")
+
+	t.Run("cone", func(t *testing.T) {
+		primary := startResponder(t, fixedReply(a, false))
+		secondary := startResponder(t, fixedReply(a, false))
+		pc := clientSocket(t)
+		res, err := testClient().detectNAT(t.Context(), pc, primary, secondary)
+		if err != nil {
+			t.Fatalf("detectNAT: %v", err)
+		}
+		if res.Class != NATCone {
+			t.Errorf("class = %q, want %q", res.Class, NATCone)
+		}
+		if res.Mapped != a {
+			t.Errorf("mapped = %s, want %s", res.Mapped, a)
+		}
+		if res.RTT <= 0 {
+			t.Errorf("rtt = %v, want > 0", res.RTT)
+		}
+	})
+
+	t.Run("symmetric", func(t *testing.T) {
+		primary := startResponder(t, fixedReply(a, false))
+		secondary := startResponder(t, fixedReply(b, false))
+		pc := clientSocket(t)
+		res, err := testClient().detectNAT(t.Context(), pc, primary, secondary)
+		if err != nil {
+			t.Fatalf("detectNAT: %v", err)
+		}
+		if res.Class != NATSymmetric {
+			t.Errorf("class = %q, want %q", res.Class, NATSymmetric)
+		}
+		if res.Mapped != a {
+			t.Errorf("mapped = %s, want primary's %s", res.Mapped, a)
+		}
+	})
+
+	t.Run("primary silent is stun-timeout", func(t *testing.T) {
+		blackhole, err := net.ListenPacket("udp", "127.0.0.1:0")
+		if err != nil {
+			t.Fatalf("listen: %v", err)
+		}
+		defer blackhole.Close()
+		primary := blackhole.LocalAddr().(*net.UDPAddr)
+		secondary := startResponder(t, fixedReply(far, false))
+		pc := clientSocket(t)
+		res, err := testClient().detectNAT(t.Context(), pc, primary, secondary)
+		if err != nil {
+			t.Fatalf("detectNAT: %v", err)
+		}
+		if res.Class != NATStunTimeout {
+			t.Errorf("class = %q, want %q", res.Class, NATStunTimeout)
+		}
+		if res.Mapped.IsValid() {
+			t.Errorf("mapped = %s, want invalid on a silent primary", res.Mapped)
+		}
+	})
+
+	t.Run("primary blocked is udp-blocked", func(t *testing.T) {
+		primary := &net.UDPAddr{IP: net.ParseIP("203.0.113.5"), Port: 3478}
+		res, err := testClient().detectNAT(t.Context(), errWriteConn{}, primary, nil)
+		if err != nil {
+			t.Fatalf("detectNAT: %v", err)
+		}
+		if res.Class != NATUDPBlocked {
+			t.Errorf("class = %q, want %q", res.Class, NATUDPBlocked)
+		}
+	})
+
+	t.Run("secondary unreachable is unknown", func(t *testing.T) {
+		primary := startResponder(t, fixedReply(a, false))
+		blackhole, err := net.ListenPacket("udp", "127.0.0.1:0")
+		if err != nil {
+			t.Fatalf("listen: %v", err)
+		}
+		defer blackhole.Close()
+		secondary := blackhole.LocalAddr().(*net.UDPAddr)
+		pc := clientSocket(t)
+		res, err := testClient().detectNAT(t.Context(), pc, primary, secondary)
+		if err != nil {
+			t.Fatalf("detectNAT: %v", err)
+		}
+		if res.Class != NATUnknown {
+			t.Errorf("class = %q, want %q", res.Class, NATUnknown)
+		}
+		if res.Mapped != a {
+			t.Errorf("mapped = %s, want primary's %s", res.Mapped, a)
+		}
+	})
+
+	t.Run("no secondary is unknown", func(t *testing.T) {
+		primary := startResponder(t, fixedReply(a, false))
+		pc := clientSocket(t)
+		res, err := testClient().detectNAT(t.Context(), pc, primary, nil)
+		if err != nil {
+			t.Fatalf("detectNAT: %v", err)
+		}
+		if res.Class != NATUnknown {
+			t.Errorf("class = %q, want %q", res.Class, NATUnknown)
+		}
+	})
+
+	t.Run("canceled context is an error", func(t *testing.T) {
+		primary := startResponder(t, fixedReply(a, false))
+		pc := clientSocket(t)
+		ctx, cancel := context.WithCancel(context.Background())
+		cancel()
+		if _, err := testClient().detectNAT(ctx, pc, primary, nil); err == nil {
+			t.Fatal("detectNAT with a canceled context: err = nil, want error")
+		}
+	})
+}
+
+// TestValidNAT pins the taxonomy so a value on the wire that is not one of the
+// known classes is rejected.
+func TestValidNAT(t *testing.T) {
+	for _, s := range []string{NATCone, NATSymmetric, NATUDPBlocked, NATStunTimeout, NATDisabled, NATUnknown} {
+		if !ValidNAT(s) {
+			t.Errorf("ValidNAT(%q) = false, want true", s)
+		}
+	}
+	for _, s := range []string{"", "CONE", "open", "full-cone"} {
+		if ValidNAT(s) {
+			t.Errorf("ValidNAT(%q) = true, want false", s)
+		}
 	}
 }

@@ -25,6 +25,7 @@ import (
 	"tunn.sh/internal/proto"
 	"tunn.sh/internal/skill"
 	"tunn.sh/internal/store"
+	"tunn.sh/internal/stun"
 )
 
 // Errors returned when resolving targets.
@@ -101,6 +102,10 @@ type Node struct {
 	// Held behind a pointer so a resolve on another goroutine reads them
 	// without a data race; nil until the first hello candidates are stored.
 	cands atomic.Pointer[[]proto.Candidate]
+	// nat is the node's NAT classification (internal/stun taxonomy), from its
+	// hello and refreshed on a "candidates" control message. Behind a pointer
+	// for the same reason as cands; nil until the first hello.
+	nat   atomic.Pointer[string]
 	Since time.Time
 
 	sess *yamux.Session
@@ -120,20 +125,35 @@ type Node struct {
 type NodeInfo struct {
 	Name, Key, HostKey, Platform, Shell string
 	Kinds                               []string // stream kinds served
-	Since                               time.Time
-	BytesIn, BytesOut                   int64
-	Streams                             int64
-	EdgeID, Region                      string
+	// NAT is the node's NAT classification (internal/stun taxonomy), "" when it
+	// reported none (an old node, or before its first gather).
+	NAT               string
+	Since             time.Time
+	BytesIn, BytesOut int64
+	Streams           int64
+	EdgeID, Region    string
 }
 
 // info snapshots n.
 func (n *Node) info(name string) NodeInfo {
 	return NodeInfo{
 		Name: name, Key: n.Key, HostKey: n.HostKey, Platform: n.Platform, Shell: n.Shell,
-		Kinds: n.Kinds, Since: n.Since,
+		Kinds: n.Kinds, NAT: n.NAT(), Since: n.Since,
 		BytesIn: n.bytesIn.Load(), BytesOut: n.bytesOut.Load(), Streams: n.streams.Load(),
 	}
 }
+
+// NAT returns the node's last reported NAT classification ("" when it reported
+// none). Safe to call while the node hot-updates it.
+func (n *Node) NAT() string {
+	if p := n.nat.Load(); p != nil {
+		return *p
+	}
+	return ""
+}
+
+// setNAT records the node's NAT classification.
+func (n *Node) setNAT(class string) { n.nat.Store(&class) }
 
 // Candidates returns the node's current direct-link candidates (ip:port),
 // sanitized. It is safe to call while the node hot-updates them (a live
@@ -358,6 +378,7 @@ func (m *Mesh) Serve(conn io.ReadWriteCloser, key, publicIP string) error {
 		Since: time.Now(), sess: sess, ctrl: ctrl,
 	}
 	n.setCandidates(cleanCandidates(hello.Candidates))
+	n.setNAT(cleanNAT(hello.NAT))
 	build := ""
 	if m.ClientSum != nil {
 		build, _ = m.ClientSum(n.Platform)
@@ -386,6 +407,7 @@ func (m *Mesh) Serve(conn io.ReadWriteCloser, key, publicIP string) error {
 			}
 			if msg.Type == proto.TypeCandidates {
 				n.setCandidates(cleanCandidates(msg.Candidates))
+				n.setNAT(cleanNAT(msg.NAT))
 				m.nodes.updateLease(n)
 			}
 		}
@@ -492,6 +514,17 @@ func cleanPublicIP(s string) string {
 		return ""
 	}
 	return ip.Unmap().String()
+}
+
+// cleanNAT keeps a NAT classification the server recognizes ("cone",
+// "symmetric", "udp-blocked", "stun-timeout", "disabled", "unknown"),
+// normalizing anything else — an old node's empty string, or a hostile value —
+// to "" so it is omitted from the lease and info rather than echoed back.
+func cleanNAT(s string) string {
+	if stun.ValidNAT(s) {
+		return s
+	}
+	return ""
 }
 
 // printable keeps ASCII letters, digits and . - + _ / (no control chars or

@@ -80,6 +80,10 @@ type infoNode struct {
 	Note      string `json:"note"`
 	HostKey   string `json:"host_key,omitempty"`
 	Reachable bool   `json:"reachable"`
+	// NAT is the node's NAT classification (internal/stun taxonomy), so a
+	// caller can tell why WAN punching is unavailable. Omitted when the node
+	// reported none (an old node).
+	NAT string `json:"nat,omitempty"`
 }
 
 // writeInfoJSON prints the reachable nodes as one JSON object on stdout, the
@@ -98,6 +102,7 @@ func (s *Server) writeInfoJSON(w io.Writer, room store.Room, me store.Member, on
 			n.Online = true
 			n.Platform = node.Platform
 			n.HostKey = node.HostKey
+			n.NAT = node.NAT
 		}
 		out.Nodes = append(out.Nodes, n)
 	}

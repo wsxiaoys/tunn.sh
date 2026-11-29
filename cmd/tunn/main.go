@@ -32,6 +32,7 @@ import (
 	"syscall"
 
 	"tunn.sh/internal/dial"
+	"tunn.sh/internal/netcheck"
 	"tunn.sh/internal/node"
 	"tunn.sh/internal/sshconfig"
 )
@@ -56,6 +57,8 @@ func main() {
 		runSync(os.Args[2:])
 	case "refresh-ssh-config":
 		runRefreshSSHConfig(os.Args[2:])
+	case "netcheck":
+		runNetcheck(os.Args[2:])
 	default:
 		usage()
 	}
@@ -65,6 +68,7 @@ func usage() {
 	fmt.Fprintln(os.Stderr, "usage:")
 	fmt.Fprintln(os.Stderr, "  tunn connect --server <host[:port]> [--no-daemon] [--no-relay] [--shell '<cmd>']")
 	fmt.Fprintln(os.Stderr, "  tunn dial --relay <host[:port]> <target> [port]")
+	fmt.Fprintln(os.Stderr, "  tunn netcheck [--relay <host[:port]>] [--json]")
 	fmt.Fprintln(os.Stderr, "normally started via: ssh tunn.sh connect | sh")
 	os.Exit(exitUsage)
 }
@@ -224,6 +228,31 @@ func runRefreshSSHConfig(args []string) {
 		fmt.Fprintln(os.Stderr, "tunn.sh: refresh-ssh-config:", err)
 		os.Exit(exitErr)
 	}
+}
+
+// runNetcheck is `tunn netcheck`: a standalone local network check (NAT class,
+// mapped endpoint, local host candidates, relay RTT/region). It writes to
+// stdout (not a dial pipe), so it may print freely.
+func runNetcheck(args []string) {
+	fs := flag.NewFlagSet("netcheck", flag.ExitOnError)
+	relay := fs.String("relay", netcheck.DefaultRelay, "tunn.sh relay address (host or host:port)")
+	jsonOut := fs.Bool("json", false, "print the result as one JSON object")
+	_ = fs.Parse(args)
+	if fs.NArg() > 0 {
+		fmt.Fprintln(os.Stderr, "usage: tunn netcheck [--relay <host[:port]>] [--json]")
+		os.Exit(exitUsage)
+	}
+	ctx, stop := signal.NotifyContext(context.Background(), os.Interrupt, syscall.SIGTERM)
+	defer stop()
+	res := netcheck.Run(ctx, netcheck.Config{Relay: *relay})
+	if *jsonOut {
+		if err := res.WriteJSON(os.Stdout); err != nil {
+			fmt.Fprintln(os.Stderr, "tunn.sh: netcheck:", err)
+			os.Exit(exitErr)
+		}
+		return
+	}
+	res.WriteHuman(os.Stdout)
 }
 
 // envTruthy reports whether an environment variable names "on" (1/true/yes).
