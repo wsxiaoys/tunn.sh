@@ -189,6 +189,8 @@ func cgNat(ip netip.Addr) bool {
 }
 
 // prefixOf converts a *net.IPNet to a netip.Prefix, unmapping 4-in-6 forms.
+// The prefix keeps the interface's own address (not the masked network): callers
+// read Prefix.Addr() as the dialable address and Prefix.Masked() as the subnet.
 func prefixOf(n *net.IPNet) (netip.Prefix, bool) {
 	ip, ok := netip.AddrFromSlice(n.IP)
 	if !ok {
@@ -199,11 +201,9 @@ func prefixOf(n *net.IPNet) (netip.Prefix, bool) {
 	if ones < 0 || bits != ip.BitLen() {
 		return netip.Prefix{}, false
 	}
-	p, err := ip.Prefix(ones)
-	if err != nil {
-		return netip.Prefix{}, false
-	}
-	return p, true
+	// PrefixFrom (unlike Addr.Prefix) does not mask the host bits, so the
+	// address a peer must dial is preserved.
+	return netip.PrefixFrom(ip, ones), true
 }
 
 // defaultIfaceName is the interface the kernel would use for the default route.

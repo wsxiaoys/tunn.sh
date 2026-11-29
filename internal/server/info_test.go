@@ -160,7 +160,7 @@ func (f *fakeSession) Write(p []byte) (int, error) { return f.out.Write(p) }
 func TestCmdSSHConfig(t *testing.T) {
 	s := &Server{Public: ParsePublic("tunn.sh")}
 	fake := &fakeSession{}
-	if code := s.cmdSSHConfig(fake); code != 0 {
+	if code := s.cmdSSHConfig(fake, nil); code != 0 {
 		t.Fatalf("cmdSSHConfig = %d, want 0", code)
 	}
 	got := fake.out.String()

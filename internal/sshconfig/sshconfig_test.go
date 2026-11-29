@@ -119,6 +119,39 @@ func TestSnippetPreservesUserConfig(t *testing.T) {
 	}
 }
 
+// DialBlock writes the ProxyCommand mode, whose guard falls back to `ssh -W`
+// when the tunn client is missing, and whose installer is idempotent.
+func TestDialBlock(t *testing.T) {
+	block := DialBlock("tunn.sh", "22", "~/.ssh/id")
+	for _, want := range []string{
+		BlockStart,
+		"Host tunn.sh+*\n",
+		"  ProxyCommand sh -c ",
+		`dial --relay tunn.sh "$1" "$2"`,
+		`ssh -W "$1:$2" tunn.sh`,
+		"  IdentityFile ~/.ssh/id\n",
+		BlockEnd,
+	} {
+		if !strings.Contains(block, want) {
+			t.Errorf("dial block missing %q:\n%s", want, block)
+		}
+	}
+	home := t.TempDir()
+	script := InstallScript("tunn.sh", block)
+	runSnippet(t, home, script)
+	runSnippet(t, home, script)
+	b, err := os.ReadFile(filepath.Join(home, ".ssh", "config"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	if n := strings.Count(string(b), BlockStart); n != 1 {
+		t.Fatalf("%d blocks after two installs:\n%s", n, b)
+	}
+	if !strings.Contains(string(b), "ProxyCommand") {
+		t.Errorf("installer did not write the dial block:\n%s", b)
+	}
+}
+
 func runSnippet(t *testing.T, home, script string) {
 	t.Helper()
 	cmd := exec.Command("sh", "-c", script)
