@@ -131,11 +131,11 @@ func (s *nodeSim) accept(token string, backend func(net.Conn)) {
 			if err != nil {
 				return
 			}
-			tok, resume, err := proto.ReadDirectHello(st)
+			tok, flags, err := proto.ReadDirectHello(st)
 			if err != nil || (token != "" && tok != token) {
 				return
 			}
-			if err := proto.WriteDirectAck(st, resume); err != nil {
+			if err := proto.WriteDirectAck(st, flags); err != nil {
 				return
 			}
 			backend(&simStream{Stream: st, conn: conn})

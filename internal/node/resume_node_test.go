@@ -263,7 +263,7 @@ func TestResumeCrossTransportQUICToStreamSSH(t *testing.T) {
 			if err != nil {
 				return nil, err
 			}
-			if err := proto.WriteDirectHello(st, "resume-quic", true); err != nil {
+			if err := proto.WriteDirectHello(st, "resume-quic", proto.DirectFlagResume); err != nil {
 				return nil, err
 			}
 			if _, err := proto.ReadDirectAck(st); err != nil {
@@ -574,7 +574,7 @@ func TestResumeDirectSlowFirstByte(t *testing.T) {
 		if err != nil {
 			return nil, err
 		}
-		if err := proto.WriteDirectHello(st, "slow-direct", true); err != nil {
+		if err := proto.WriteDirectHello(st, "slow-direct", proto.DirectFlagResume); err != nil {
 			return nil, err
 		}
 		if _, err := proto.ReadDirectAck(st); err != nil {

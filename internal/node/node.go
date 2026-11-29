@@ -460,17 +460,17 @@ func reinstallCommand(cfg Config) string {
 }
 
 // advertisedStreams is the stream-kind set a node puts in its hello: the base
-// kinds it always serves (StreamSSHResume only when resume is enabled), plus
-// the in-room peer-relay capability when its direct listener is up and it has
-// not opted out (--no-relay). A node without the capability is never picked as
-// R. Resume is advertised exactly when enableResume ran, so the punch's
-// PunchResp.Resume and this set agree.
+// kinds it always serves (StreamSSHResume only when resume is enabled; the
+// diagnostic stream always), plus the in-room peer-relay capability when its
+// direct listener is up and it has not opted out (--no-relay). A node without
+// the capability is never picked as R. Resume is advertised exactly when
+// enableResume ran, so the punch's PunchResp.Resume and this set agree.
 func advertisedStreams(direct *directLink, noRelay, resume bool) []string {
 	streams := []string{proto.StreamSSH}
 	if resume {
 		streams = append(streams, proto.StreamSSHResume)
 	}
-	streams = append(streams, proto.StreamWeb, proto.StreamPunch)
+	streams = append(streams, proto.StreamWeb, proto.StreamPunch, proto.StreamDiag)
 	if direct != nil && !noRelay {
 		streams = append(streams, proto.StreamRelay)
 	}

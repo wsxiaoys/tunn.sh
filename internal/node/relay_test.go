@@ -77,11 +77,11 @@ func TestRelaySpliceEndToEnd(t *testing.T) {
 	}
 }
 
-// R forwards the resume flag between the two legs: a caller leg that declared
-// resume makes R answer the target's leg with resume set, so B routes the
-// resumed session with no sniff — the mechanism that lets a resume caller use
-// an in-room peer relay without a timer.
-func TestRelaySpliceResumeFlagPassthrough(t *testing.T) {
+// R forwards the full flags byte between the two legs: a caller leg that
+// declared resume (and diag) makes R answer the target's leg with the same
+// flags, so B routes the session with no sniff — the mechanism that lets a
+// resumed or diagnostic caller use an in-room peer relay without a timer.
+func TestRelaySpliceFlagsPassthrough(t *testing.T) {
 	r := newInnerServer(hostKey(t), "")
 	dlR := startDirect2(t, r, StunConfig{Primary: "off"})
 	if _, ok := dlR.relays.install("resFlagA", "resFlagB", nil, nil); !ok {
@@ -95,7 +95,8 @@ func TestRelaySpliceResumeFlagPassthrough(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	if err := proto.WriteDirectHello(aSt, "resFlagA", true); err != nil {
+	aFlags := byte(proto.DirectFlagResume | proto.DirectFlagDiag)
+	if err := proto.WriteDirectHello(aSt, "resFlagA", aFlags); err != nil {
 		t.Fatal(err)
 	}
 
@@ -106,18 +107,18 @@ func TestRelaySpliceResumeFlagPassthrough(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	if err := proto.WriteDirectHello(bSt, "resFlagB", false); err != nil {
+	if err := proto.WriteDirectHello(bSt, "resFlagB", 0); err != nil {
 		t.Fatal(err)
 	}
 
-	// Each ack carries the OTHER leg's resume intent.
+	// Each ack carries the OTHER leg's flags.
 	_ = aSt.SetReadDeadline(time.Now().Add(3 * time.Second))
-	if aResume, err := proto.ReadDirectAck(aSt); err != nil || aResume {
-		t.Fatalf("A ack = resume %v, err %v; want false, nil (B did not declare resume)", aResume, err)
+	if aFlagsGot, err := proto.ReadDirectAck(aSt); err != nil || aFlagsGot != 0 {
+		t.Fatalf("A ack = flags %d, err %v; want 0, nil (B declared nothing)", aFlagsGot, err)
 	}
 	_ = bSt.SetReadDeadline(time.Now().Add(3 * time.Second))
-	if bResume, err := proto.ReadDirectAck(bSt); err != nil || !bResume {
-		t.Fatalf("B ack = resume %v, err %v; want true (A declared resume)", bResume, err)
+	if bFlagsGot, err := proto.ReadDirectAck(bSt); err != nil || bFlagsGot != aFlags {
+		t.Fatalf("B ack = flags %d, err %v; want %d (A declared resume+diag)", bFlagsGot, err, aFlags)
 	}
 }
 
@@ -203,7 +204,7 @@ func TestRelaySlotExpiry(t *testing.T) {
 	if err != nil {
 		t.Fatalf("open stream: %v", err)
 	}
-	if err := proto.WriteDirectHello(st, "expA", false); err != nil {
+	if err := proto.WriteDirectHello(st, "expA", 0); err != nil {
 		t.Fatal(err)
 	}
 	_ = st.SetDeadline(time.Now().Add(3 * time.Second))

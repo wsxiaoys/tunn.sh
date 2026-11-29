@@ -222,6 +222,16 @@ type runner struct {
 	srflx *proto.Candidate
 }
 
+// directFlags is the flags byte this caller writes in a direct-link hello:
+// DirectFlagResume when it holds its stdio with the resume engine.
+func (r *runner) directFlags() byte {
+	var flags byte
+	if r.resumeMode {
+		flags = proto.DirectFlagResume
+	}
+	return flags
+}
+
 // datagram is one UDP payload the demux routed to a consumer.
 type datagram struct {
 	data []byte
@@ -760,7 +770,7 @@ func (r *runner) probeQUIC(ctx context.Context, a *attempt, c proto.Candidate, k
 		return
 	}
 	_ = st.SetDeadline(time.Now().Add(prefaceTimeout))
-	if err := proto.WriteDirectHello(st, token, r.resumeMode); err != nil {
+	if err := proto.WriteDirectHello(st, token, r.directFlags()); err != nil {
 		r.dbg("probe %s: hello: %v", c.Host, err)
 		_ = st.Close()
 		_ = qconn.CloseWithError(0, "")

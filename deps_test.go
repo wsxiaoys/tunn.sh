@@ -40,11 +40,11 @@ func TestServerHasNoNoise(t *testing.T) {
 	}
 }
 
-// webproto, proto and resume are dependency-free (standard library only).
+// webproto, proto, resume and diag are dependency-free (standard library only).
 func TestProtoStdlibOnly(t *testing.T) {
-	for _, pkg := range []string{"./internal/webproto", "./internal/proto", "./internal/resume"} {
+	for _, pkg := range []string{"./internal/webproto", "./internal/proto", "./internal/resume", "./internal/diag"} {
 		for _, d := range deps(t, pkg) {
-			if strings.Contains(strings.Split(d, "/")[0], ".") && !strings.HasPrefix(d, "tunn.sh/internal/webproto") && !strings.HasPrefix(d, "tunn.sh/internal/proto") && !strings.HasPrefix(d, "tunn.sh/internal/resume") {
+			if strings.Contains(strings.Split(d, "/")[0], ".") && !strings.HasPrefix(d, "tunn.sh/internal/webproto") && !strings.HasPrefix(d, "tunn.sh/internal/proto") && !strings.HasPrefix(d, "tunn.sh/internal/resume") && !strings.HasPrefix(d, "tunn.sh/internal/diag") {
 				t.Errorf("%s links %s", pkg, d)
 			}
 		}
