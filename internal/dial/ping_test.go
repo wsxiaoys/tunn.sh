@@ -278,7 +278,7 @@ func sampleResult() PingResult {
 			{Route: RouteLAN, Status: StatusOK, Detail: "10.0.0.5:53412", Count: 5, MinMs: 0.4, AvgMs: 0.6, P95Ms: 1.1},
 			{Route: RouteWAN, Status: StatusSkipped, Detail: "node symmetric NAT"},
 			{Route: RoutePeer, Status: StatusOK, Detail: "via mac", Count: 5, MinMs: 12.3, AvgMs: 15.1, P95Ms: 22.0, UpMbs: 3.2, DownMbs: 9.9},
-			{Route: RouteCentral, Status: StatusOK, Detail: "region fra", Count: 5, MinMs: 41.0, AvgMs: 44.2, P95Ms: 60.5},
+			{Route: RouteCentral, Status: StatusOK, Detail: "relay", Count: 5, MinMs: 41.0, AvgMs: 44.2, P95Ms: 60.5},
 		},
 		Verdict: "fastest: direct-lan (0.4ms vs central 41.0ms, 102.5x faster)",
 	}
@@ -288,13 +288,16 @@ func TestWriteHuman(t *testing.T) {
 	var b strings.Builder
 	sampleResult().WriteHuman(&b)
 	out := b.String()
-	for _, want := range []string{"tunn ping gpu", "you cone", "node cone", "region fra",
+	for _, want := range []string{"tunn ping gpu", "you cone", "node cone",
 		"direct-lan", "10.0.0.5:53412", "0.4 / 0.6 / 1.1", "direct-wan", "node symmetric NAT",
-		"peer-relay", "via mac", "up/down MB/s", "3.2 / 9.9", "central", "region fra",
+		"peer-relay", "via mac", "up/down MB/s", "3.2 / 9.9", "central",
 		"fastest: direct-lan"} {
 		if !strings.Contains(out, want) {
 			t.Fatalf("human output missing %q:\n%s", want, out)
 		}
+	}
+	if strings.Contains(out, "region") {
+		t.Errorf("human output must not name a region:\n%s", out)
 	}
 }
 
@@ -303,7 +306,7 @@ func TestWriteHumanNoBwOmitsColumn(t *testing.T) {
 		Target: "gpu",
 		Routes: []RouteResult{
 			{Route: RouteLAN, Status: StatusOK, Detail: "10.0.0.5:53412", Count: 5, MinMs: 0.4, AvgMs: 0.6, P95Ms: 1.1},
-			{Route: RouteCentral, Status: StatusOK, Detail: "region fra", Count: 5, MinMs: 41, AvgMs: 44, P95Ms: 60},
+			{Route: RouteCentral, Status: StatusOK, Detail: "relay", Count: 5, MinMs: 41, AvgMs: 44, P95Ms: 60},
 		},
 		Verdict: "fastest: direct-lan (0.4ms vs central 41.0ms, 102.5x faster)",
 	}

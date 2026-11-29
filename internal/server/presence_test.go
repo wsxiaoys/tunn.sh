@@ -48,12 +48,11 @@ func TestCrossEdgePresenceInInfoAndSnapshot(t *testing.T) {
 	}
 }
 
-// A node shows the region of the edge holding its tunnel in `info`, on that
-// edge (its own identity) and on another edge (from the lease): `info` ends
-// the node's line with the region. The browser snapshot, by contrast, carries
-// no relay identity at all — no region, no edge id. A node held by an edge
-// without a region shows none in `info`.
-func TestCrossEdgeRegionInInfoButNotSnapshot(t *testing.T) {
+// `info` names only the node — it carries no relay identity, whether the
+// node is held on the caller's own edge or another edge (from the lease).
+// The browser snapshot likewise carries no relay identity: no region, no
+// edge id.
+func TestCrossEdgeInfoAndSnapshotHideRelayIdentity(t *testing.T) {
 	mr := miniredis.RunT(t)
 	a := newRedisServerIn(t, mr, freeEdgeAddr(t), "sjc")
 	b := newRedisServerIn(t, mr, freeEdgeAddr(t), "")
@@ -80,7 +79,7 @@ func TestCrossEdgeRegionInInfoButNotSnapshot(t *testing.T) {
 		var out bytes.Buffer
 		s.writeInfo(&out, room, me, s.Mesh.Online(room.ID))
 		want := "room " + room.ID + " · you are " + me.Name + "\n\n" +
-			"gpu   linux/amd64      ssh tunn.sh+gpu · sjc\n\n" +
+			"gpu   linux/amd64      ssh tunn.sh+gpu\n\n" +
 			"mac   linux/amd64      ssh tunn.sh+mac\n"
 		if out.String() != want {
 			t.Errorf("info on %s:\n%s\nwant:\n%s", name, out.String(), want)

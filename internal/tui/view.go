@@ -444,12 +444,6 @@ func (m Model) nodeDetail(mem store.Member, W int) string {
 	if on && n.Shell != "" {
 		lines = append(lines, row("shell", t.Text.Render(truncate(n.Shell, W-10))))
 	}
-	// The region of the edge holding the node's tunnel. Its id is never
-	// shown: it names our relay machine, and telling edges apart would let a
-	// member count how many relay in a region.
-	if on && n.Region != "" {
-		lines = append(lines, row("edge", t.Text.Render(truncate(n.Region, max(W-detailLabelW, 10)))))
-	}
 	lines = append(lines, m.keyLine("key", mem.Key, W))
 	return strings.Join(lines, "\n")
 }
