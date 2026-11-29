@@ -595,13 +595,13 @@ func (r *runner) probeQUIC(ctx context.Context, a *attempt, c proto.Candidate, k
 		return
 	}
 	_ = st.SetDeadline(time.Now().Add(prefaceTimeout))
-	if err := proto.WriteDirectHello2(st, token); err != nil {
+	if err := proto.WriteDirectHello(st, token, r.resumeMode); err != nil {
 		r.dbg("probe %s: hello: %v", c.Host, err)
 		_ = st.Close()
 		_ = qconn.CloseWithError(0, "")
 		return
 	}
-	if err := proto.ReadDirectAck2(st); err != nil {
+	if _, err := proto.ReadDirectAck(st); err != nil {
 		r.dbg("probe %s: ack: %v", c.Host, err)
 		_ = st.Close()
 		_ = qconn.CloseWithError(0, "")

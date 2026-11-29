@@ -77,6 +77,50 @@ func TestRelaySpliceEndToEnd(t *testing.T) {
 	}
 }
 
+// R forwards the resume flag between the two legs: a caller leg that declared
+// resume makes R answer the target's leg with resume set, so B routes the
+// resumed session with no sniff — the mechanism that lets a resume caller use
+// an in-room peer relay without a timer.
+func TestRelaySpliceResumeFlagPassthrough(t *testing.T) {
+	r := newInnerServer(hostKey(t), "")
+	dlR := startDirect2(t, r, StunConfig{Primary: "off"})
+	if _, ok := dlR.relays.install("resFlagA", "resFlagB", nil, nil); !ok {
+		t.Fatal("install relay slot")
+	}
+
+	aConn := quicDial(t, dlR, r.hostPriv)
+	aCtx, acancel := context.WithTimeout(context.Background(), 3*time.Second)
+	defer acancel()
+	aSt, err := aConn.OpenStreamSync(aCtx)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := proto.WriteDirectHello(aSt, "resFlagA", true); err != nil {
+		t.Fatal(err)
+	}
+
+	bConn := quicDial(t, dlR, r.hostPriv)
+	bCtx, bcancel := context.WithTimeout(context.Background(), 3*time.Second)
+	defer bcancel()
+	bSt, err := bConn.OpenStreamSync(bCtx)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := proto.WriteDirectHello(bSt, "resFlagB", false); err != nil {
+		t.Fatal(err)
+	}
+
+	// Each ack carries the OTHER leg's resume intent.
+	_ = aSt.SetReadDeadline(time.Now().Add(3 * time.Second))
+	if aResume, err := proto.ReadDirectAck(aSt); err != nil || aResume {
+		t.Fatalf("A ack = resume %v, err %v; want false, nil (B did not declare resume)", aResume, err)
+	}
+	_ = bSt.SetReadDeadline(time.Now().Add(3 * time.Second))
+	if bResume, err := proto.ReadDirectAck(bSt); err != nil || !bResume {
+		t.Fatalf("B ack = resume %v, err %v; want true (A declared resume)", bResume, err)
+	}
+}
+
 // R is a 100% blind forwarder: an unauthorized caller key is refused by B's
 // inner server, so R cannot be terminating (or authenticating) the SSH session.
 func TestRelaySpliceUnauthorizedKeyRefused(t *testing.T) {
@@ -159,11 +203,11 @@ func TestRelaySlotExpiry(t *testing.T) {
 	if err != nil {
 		t.Fatalf("open stream: %v", err)
 	}
-	if err := proto.WriteDirectHello2(st, "expA"); err != nil {
+	if err := proto.WriteDirectHello(st, "expA", false); err != nil {
 		t.Fatal(err)
 	}
 	_ = st.SetDeadline(time.Now().Add(3 * time.Second))
-	if err := proto.ReadDirectAck2(st); err == nil {
+	if _, err := proto.ReadDirectAck(st); err == nil {
 		t.Fatal("a lone leg got an ack with no partner")
 	}
 
@@ -244,23 +288,30 @@ func TestServeRelayRoles(t *testing.T) {
 }
 
 // advertisedStreams advertises the relay capability only with a direct listener
-// and without --no-relay, and always advertises the three base kinds.
+// and without --no-relay, the resume kind only when resume is enabled, and
+// always advertises the base kinds.
 func TestAdvertisedStreams(t *testing.T) {
 	for _, k := range []string{proto.StreamSSH, proto.StreamWeb, proto.StreamPunch} {
-		if !slices.Contains(advertisedStreams(nil, false), k) {
+		if !slices.Contains(advertisedStreams(nil, false, false), k) {
 			t.Errorf("base kind %q missing from the hello", k)
 		}
 	}
-	if slices.Contains(advertisedStreams(nil, false), proto.StreamRelay) {
+	if slices.Contains(advertisedStreams(nil, false, false), proto.StreamSSHResume) {
+		t.Error("resume kind advertised while resume is disabled")
+	}
+	if !slices.Contains(advertisedStreams(nil, false, true), proto.StreamSSHResume) {
+		t.Error("resume kind missing while resume is enabled")
+	}
+	if slices.Contains(advertisedStreams(nil, false, false), proto.StreamRelay) {
 		t.Error("a node without a direct listener advertised the relay capability")
 	}
 
 	srv := newInnerServer(hostKey(t), "")
 	dl := startDirect2(t, srv, StunConfig{Primary: "off"})
-	if !slices.Contains(advertisedStreams(dl, false), proto.StreamRelay) {
+	if !slices.Contains(advertisedStreams(dl, false, false), proto.StreamRelay) {
 		t.Error("the relay capability is not advertised by default")
 	}
-	if slices.Contains(advertisedStreams(dl, true), proto.StreamRelay) {
+	if slices.Contains(advertisedStreams(dl, true, false), proto.StreamRelay) {
 		t.Error("--no-relay still advertised the relay capability")
 	}
 }

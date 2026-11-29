@@ -196,14 +196,20 @@ func (s *innerServer) serveStream(c net.Conn) {
 	}
 	switch h.Kind {
 	case proto.StreamSSH:
-		// A resume-capable node routes a resumed inner SSH session (preface
-		// = resume magic) to the shared SSH manager; a bare `ssh` / ProxyJump
-		// / legacy `tunn dial` stream is untouched.
-		s.serveMaybeResume(c, s.resume, s.serveConn)
+		// A bare `ssh` / ProxyJump / legacy `tunn dial` stream: serve the
+		// inner sshd directly, with no preface sniff and no timer.
+		s.serveConn(c)
+	case proto.StreamSSHResume:
+		// A resumed session: the caller wrote the resume magic first, so the
+		// stream goes straight to the resume manager (no sniff, works at any
+		// RTT).
+		s.serveResume(c, s.resume)
 	case proto.StreamWeb:
-		// Same peek for a resumed web terminal; an existing browser without
-		// the resume preface keeps working unchanged.
-		s.serveMaybeResume(c, s.webResume, s.serveWeb)
+		// A resumed web terminal writes the resume magic first; an existing
+		// browser without the preface (Noise message 1) also speaks first.
+		// Both are routed by one bounded peek with the full handshake
+		// deadline, so neither is misrouted on a high-latency link.
+		s.serveMaybeResumeWeb(c)
 	case proto.StreamPunch:
 		s.servePunch(c)
 	case proto.StreamRelay:

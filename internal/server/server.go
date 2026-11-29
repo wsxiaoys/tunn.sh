@@ -705,8 +705,15 @@ func (s *Server) handleDirectTCPIP(_ *ssh.Server, _ *gossh.ServerConn, nc gossh.
 	// Resolve, then open and confirm the stream before accepting the
 	// channel: a node held by another edge is reached
 	// through the splice, and every failure is a reject with the same
-	// codes as on one edge.
-	t, stream, err := s.openTarget(key, d.DestAddr)
+	// codes as on one edge. The dest may carry the resume marker, which
+	// selects the StreamSSHResume node stream so a resumed session is routed
+	// explicitly (no node-side preface sniff) — the resume magic still stays
+	// end to end.
+	dest, kind := d.DestAddr, proto.StreamSSH
+	if h, ok := strings.CutPrefix(dest, proto.ResumeTargetPrefix); ok {
+		dest, kind = h, proto.StreamSSHResume
+	}
+	t, stream, err := s.openTarget(key, dest, kind)
 	if err != nil {
 		reason := gossh.ConnectionFailed
 		if errors.Is(err, mesh.ErrDenied) {
@@ -734,13 +741,13 @@ func (s *Server) handleDirectTCPIP(_ *ssh.Server, _ *gossh.ServerConn, nc gossh.
 	stream.Relay(ch, ch.CloseWrite)
 }
 
-// openTarget resolves host for key and opens an SSH stream to it.
-func (s *Server) openTarget(key, host string) (*mesh.Target, *mesh.Stream, error) {
+// openTarget resolves host for key and opens a stream of kind to it.
+func (s *Server) openTarget(key, host, kind string) (*mesh.Target, *mesh.Stream, error) {
 	t, err := s.Mesh.Resolve(key, host)
 	if err != nil {
 		return nil, nil, err
 	}
-	st, err := s.Mesh.Open(t, proto.StreamSSH)
+	st, err := s.Mesh.Open(t, kind)
 	return t, st, err
 }
 

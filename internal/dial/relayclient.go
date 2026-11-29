@@ -40,7 +40,14 @@ type RelayClient struct {
 
 	mu     sync.Mutex
 	client *ssh.Client
+
+	// resumeFallback is set by the runner when the node supports resume, so
+	// DialRelay marks the target to open the resume stream kind.
+	resumeFallback bool
 }
+
+// SetResumeFallback implements resumeFallbackTransport.
+func (c *RelayClient) SetResumeFallback(v bool) { c.resumeFallback = v }
 
 // NewRelayClient builds the in-process transport. A nil HostKey accepts any
 // relay host key: the embedded app must supply a pinned callback (it already
@@ -207,8 +214,12 @@ func (c *RelayClient) DialRelay(ctx context.Context) (duplex, error) {
 	if err != nil {
 		return nil, err
 	}
+	dest := c.cfg.Target
+	if c.resumeFallback {
+		dest = proto.ResumeTargetPrefix + dest
+	}
 	payload := ssh.Marshal(directTCPIP{
-		DestAddr:   c.cfg.Target,
+		DestAddr:   dest,
 		DestPort:   c.innerPort(),
 		OriginAddr: "127.0.0.1",
 	})

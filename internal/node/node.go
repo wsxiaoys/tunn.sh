@@ -269,7 +269,7 @@ func handshake(sess *yamux.Session, cfg Config, srv *innerServer, direct *direct
 		HostKey:    srv.hostKeyString(),
 		Platform:   runtime.GOOS + "/" + runtime.GOARCH,
 		Shell:      cfg.Shell,
-		Streams:    advertisedStreams(direct, cfg.NoRelay),
+		Streams:    advertisedStreams(direct, cfg.NoRelay, srv.resume != nil),
 		Candidates: direct.candidates(),
 	}); err != nil {
 		return err
@@ -458,12 +458,18 @@ func reinstallCommand(cfg Config) string {
 	return line.String()
 }
 
-// advertisedStreams is the stream-kind set a node puts in its hello: the three
-// it always serves, plus the in-room peer-relay capability when its direct
-// listener is up and it has not opted out (--no-relay). A node without the
-// capability is never picked as R.
-func advertisedStreams(direct *directLink, noRelay bool) []string {
-	streams := []string{proto.StreamSSH, proto.StreamWeb, proto.StreamPunch}
+// advertisedStreams is the stream-kind set a node puts in its hello: the base
+// kinds it always serves (StreamSSHResume only when resume is enabled), plus
+// the in-room peer-relay capability when its direct listener is up and it has
+// not opted out (--no-relay). A node without the capability is never picked as
+// R. Resume is advertised exactly when enableResume ran, so the punch's
+// PunchResp.Resume and this set agree.
+func advertisedStreams(direct *directLink, noRelay, resume bool) []string {
+	streams := []string{proto.StreamSSH}
+	if resume {
+		streams = append(streams, proto.StreamSSHResume)
+	}
+	streams = append(streams, proto.StreamWeb, proto.StreamPunch)
 	if direct != nil && !noRelay {
 		streams = append(streams, proto.StreamRelay)
 	}

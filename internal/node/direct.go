@@ -456,7 +456,7 @@ func (d *directLink) handleQUIC(ctx context.Context, conn *quic.Conn) {
 		return
 	}
 	_ = st.SetDeadline(time.Now().Add(d.prefaceTimeout))
-	tok, err := proto.ReadDirectHello2(st)
+	tok, resume, err := proto.ReadDirectHello(st)
 	if err != nil {
 		_ = st.Close()
 		return
@@ -465,25 +465,30 @@ func (d *directLink) handleQUIC(ctx context.Context, conn *quic.Conn) {
 		// Not a direct token for this node: it may be a peer-relay leg (a
 		// caller or a target dialing R for a rung-3 splice).
 		if slot, side, ok := d.relays.match(tok); ok {
-			d.serveRelayLeg(slot, side, st, conn)
+			d.serveRelayLeg(slot, side, st, conn, resume)
 			return
 		}
 		_ = st.Close()
 		return
 	}
-	if err := proto.WriteDirectAck2(st); err != nil {
+	if err := proto.WriteDirectAck(st, resume); err != nil {
 		_ = st.Close()
 		return
 	}
 	d.signalPunch(tok)
 	_ = st.SetDeadline(time.Time{})
-	// A resume-capable caller opens its session through the resume engine (the
-	// stream's next bytes are the resume magic), so it can reattach over the
-	// relayed StreamSSH leg if the direct link drops; a plain rung-2 caller
-	// keeps its raw inner SSH session. Both legs share the node's SSH resume
-	// manager, which is what makes the cross-transport reattach work.
+	// The hello declares how the caller speaks the inner session: a resume
+	// flag routes straight to the resume engine (the stream's next bytes are
+	// the resume magic) so it can reattach over the relayed leg if the direct
+	// link drops; otherwise the raw inner sshd is served. Both legs share the
+	// node's resume manager, which is what makes the cross-transport reattach
+	// work.
 	qc := &quicStreamConn{Stream: st, conn: conn}
-	d.srv.serveMaybeResume(qc, d.srv.resume, d.srv.serveConn)
+	if resume {
+		d.srv.serveResume(qc, d.srv.resume)
+		return
+	}
+	d.srv.serveConn(qc)
 }
 
 // quicStreamConn adapts a QUIC stream to net.Conn for the inner SSH server: the
@@ -785,6 +790,11 @@ const (
 type relayLeg struct {
 	c    *quicStreamConn
 	conn *quic.Conn
+	// resume is the leg's declared resume intent: true when this side speaks
+	// the ET resume magic as the first inner-stream bytes (the caller). It is
+	// copied into the partner's ack, so the serving side (the target B) routes
+	// the resumed session without sniffing.
+	resume bool
 }
 
 // relaySlot is one pairing armed by R for a caller ↔ target pair: the two
@@ -962,9 +972,9 @@ func (t *relayTable) expire(s *relaySlot) {
 // splices them. The first leg blocks until the pair resolves (splice done or TTL
 // expiry); the second writes both acks and runs the splice. R never inspects the
 // bytes, so the inner session stays end to end between the two peers.
-func (d *directLink) serveRelayLeg(slot *relaySlot, side relaySide, st *quic.Stream, conn *quic.Conn) {
+func (d *directLink) serveRelayLeg(slot *relaySlot, side relaySide, st *quic.Stream, conn *quic.Conn, resume bool) {
 	_ = st.SetDeadline(time.Time{})
-	leg := &relayLeg{c: &quicStreamConn{Stream: st, conn: conn}, conn: conn}
+	leg := &relayLeg{c: &quicStreamConn{Stream: st, conn: conn}, conn: conn, resume: resume}
 	partner, second, ok := slot.attach(side, leg)
 	if !ok {
 		_ = leg.c.Close()
@@ -981,15 +991,18 @@ func (d *directLink) serveRelayLeg(slot *relaySlot, side relaySide, st *quic.Str
 		_ = leg.c.Close()
 		return
 	}
-	// Second leg: the pair is complete and owns both legs now.
+	// Second leg: the pair is complete and owns both legs now. Each ack
+	// carries the OTHER leg's resume intent, so the target B (whichever leg it
+	// is) learns the caller will speak the resume magic and routes it straight
+	// to its resume engine — no timer, any RTT.
 	d.relays.complete(slot)
-	if err := proto.WriteDirectAck2(leg.c); err != nil {
+	if err := proto.WriteDirectAck(leg.c, partner.resume); err != nil {
 		_ = leg.c.Close()
 		_ = partner.c.Close()
 		slot.closeDone()
 		return
 	}
-	if err := proto.WriteDirectAck2(partner.c); err != nil {
+	if err := proto.WriteDirectAck(partner.c, leg.resume); err != nil {
 		_ = leg.c.Close()
 		_ = partner.c.Close()
 		slot.closeDone()
@@ -1079,8 +1092,9 @@ func (d *directLink) dialRelay(ctrl proto.RelayControl) {
 	}
 
 	type winner struct {
-		c    *quicStreamConn
-		conn *quic.Conn
+		c      *quicStreamConn
+		conn   *quic.Conn
+		resume bool
 	}
 	win := make(chan winner, 1)
 	var once sync.Once
@@ -1100,11 +1114,12 @@ func (d *directLink) dialRelay(ctrl proto.RelayControl) {
 				return
 			}
 			_ = st.SetDeadline(time.Now().Add(relayDialTimeout))
-			if err := proto.WriteDirectHello2(st, ctrl.Token); err != nil {
+			if err := proto.WriteDirectHello(st, ctrl.Token, false); err != nil {
 				_ = conn.CloseWithError(0, "")
 				return
 			}
-			if err := proto.ReadDirectAck2(st); err != nil {
+			peerResume, err := proto.ReadDirectAck(st)
+			if err != nil {
 				_ = conn.CloseWithError(0, "")
 				return
 			}
@@ -1112,7 +1127,7 @@ func (d *directLink) dialRelay(ctrl proto.RelayControl) {
 			won := false
 			once.Do(func() {
 				won = true
-				win <- winner{c: &quicStreamConn{Stream: st, conn: conn}, conn: conn}
+				win <- winner{c: &quicStreamConn{Stream: st, conn: conn}, conn: conn, resume: peerResume}
 			})
 			if !won {
 				_ = conn.CloseWithError(0, "")
@@ -1127,7 +1142,13 @@ func (d *directLink) dialRelay(ctrl proto.RelayControl) {
 		return
 	}
 	cancel() // abort the losing dials
-	d.srv.serveMaybeResume(w.c, d.srv.resume, d.srv.serveConn)
+	// The relay ack carried the caller's resume intent (R copies it from the
+	// caller's leg), so route straight to the resume engine without a sniff.
+	if w.resume {
+		d.srv.serveResume(w.c, d.srv.resume)
+	} else {
+		d.srv.serveConn(w.c)
+	}
 	_ = w.conn.CloseWithError(0, "")
 }
 

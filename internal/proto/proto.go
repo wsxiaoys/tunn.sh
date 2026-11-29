@@ -95,6 +95,14 @@ const (
 	StreamSSH   = "ssh"   // inner SSH connection (ssh -J)
 	StreamWeb   = "web"   // Noise IK session from a paired browser
 	StreamPunch = "punch" // punch signaling: one JSON line each way (PunchReq / PunchResp)
+	// StreamSSHResume is an inner SSH connection spoken through the ET session-
+	// resume engine. It carries the same bytes as StreamSSH, but the node routes
+	// it straight to the resume manager instead of sniffing the first bytes for
+	// the resume magic — so a resumed session works at any RTT (the old sniff
+	// used a short timer that a high-latency link outpaced). A node advertises
+	// it only when resume is enabled. The caller requests it with the
+	// ResumeTargetPrefix marker on the relay's `ssh -W` target.
+	StreamSSHResume = "ssh-resume"
 	// StreamRelay is in-room peer-relay signaling: the server opens one to an
 	// eligible relay node R (RelayControl Role "relay") and one to the target
 	// node B (Role "target"), each carrying one JSON line and expecting one
@@ -102,6 +110,14 @@ const (
 	// direct listener is enabled and it did not opt out (--no-relay).
 	StreamRelay = "relay"
 )
+
+// ResumeTargetPrefix marks a relayed `ssh -W` target whose node stream must be
+// opened as StreamSSHResume: the caller writes it in front of the node name in
+// the direct-tcpip DestAddr ("resume+tunn.sh+gpu"), and the relay strips it
+// before resolving the node and opens the resume stream kind. Keep the relay a
+// blind forwarder the same way a bare target does (it names the kind; the
+// resume magic still stays end to end).
+const ResumeTargetPrefix = "resume+"
 
 // StreamHeader is the first line of a server-opened stream.
 type StreamHeader struct {
@@ -342,72 +358,125 @@ var ErrDirectPreface = errors.New("direct: bad preface")
 // the token is one it just handed the caller over the relay (StreamPunch).
 const DirectVersion2 = 2
 
+// DirectVersion3 extends the rung-2 preface with a one-byte flags field right
+// after the version, so a caller declares explicitly how it will speak the
+// inner stream instead of the node sniffing the first bytes against a timer
+// (which a high-latency link outpaced). DirectFlagResume means the caller
+// writes the ET resume magic as the first bytes after the ack. The flag rides
+// both directions: the node echoes the caller's request in the ack, and on the
+// in-room peer-relay path the relay R copies the caller's flag into the ack it
+// sends the target B, so B routes the resumed session without a timer too. A
+// reader accepts version 2 (no flags) and version 3 alike, so an old caller's
+// version-2 preface is served unchanged.
+const DirectVersion3 = 3
+
+// DirectFlagResume is the resume bit in a version-3 hello or ack: the sender's
+// peer will speak the ET resume magic as the first inner-stream bytes.
+const DirectFlagResume = 1
+
 // MaxDirectToken bounds the punch token a rung-2 preface may carry (the tokens
 // are 16–32 random bytes; the cap is generous, but finite).
 const MaxDirectToken = 128
 
-// WriteDirectHello2 writes the caller's rung-2 direct-link preface: the magic,
-// version 2, and the token (length-prefixed so an empty token is unambiguous).
-func WriteDirectHello2(w io.Writer, token string) error {
+// WriteDirectHello writes the caller's direct-link preface: the magic, version
+// 3, the flags byte, and the token (length-prefixed so an empty token is
+// unambiguous). resume sets DirectFlagResume.
+func WriteDirectHello(w io.Writer, token string, resume bool) error {
 	if len(token) > MaxDirectToken {
 		return fmt.Errorf("%w: token too long", ErrDirectPreface)
 	}
-	b := make([]byte, 0, len(DirectMagic)+3+len(token))
+	var flags byte
+	if resume {
+		flags = DirectFlagResume
+	}
+	b := make([]byte, 0, len(DirectMagic)+4+len(token))
 	b = append(b, DirectMagic...)
-	b = append(b, DirectVersion2, byte(len(token)>>8), byte(len(token)))
+	b = append(b, DirectVersion3, flags, byte(len(token)>>8), byte(len(token)))
 	b = append(b, token...)
 	_, err := w.Write(b)
 	return err
 }
 
-// ReadDirectHello2 reads and validates a rung-2 direct-link preface, returning
-// its token. A wrong magic, an unsupported version, or an over-long token is
+// ReadDirectHello reads and validates a direct-link preface, returning its
+// token and whether the caller asked to speak through the resume engine. A
+// version-2 preface (an old caller) carries no flags, so resume is false. A
+// wrong magic, an unsupported version, or an over-long token is
 // ErrDirectPreface.
-func ReadDirectHello2(r io.Reader) (string, error) {
-	var hdr [len(DirectMagic) + 3]byte
-	if _, err := io.ReadFull(r, hdr[:]); err != nil {
-		return "", err
+func ReadDirectHello(r io.Reader) (token string, resume bool, err error) {
+	var head [len(DirectMagic) + 1]byte
+	if _, err = io.ReadFull(r, head[:]); err != nil {
+		return "", false, err
 	}
-	if string(hdr[:len(DirectMagic)]) != DirectMagic {
-		return "", ErrDirectPreface
+	if string(head[:len(DirectMagic)]) != DirectMagic {
+		return "", false, ErrDirectPreface
 	}
-	if v := int(hdr[len(DirectMagic)]); v != DirectVersion2 {
-		return "", fmt.Errorf("%w: unsupported version %d", ErrDirectPreface, v)
+	var flags byte
+	switch v := int(head[len(DirectMagic)]); v {
+	case DirectVersion2:
+	case DirectVersion3:
+		var f [1]byte
+		if _, err = io.ReadFull(r, f[:]); err != nil {
+			return "", false, err
+		}
+		flags = f[0]
+	default:
+		return "", false, fmt.Errorf("%w: unsupported version %d", ErrDirectPreface, v)
 	}
-	n := int(hdr[len(DirectMagic)+1])<<8 | int(hdr[len(DirectMagic)+2])
+	var lb [2]byte
+	if _, err = io.ReadFull(r, lb[:]); err != nil {
+		return "", false, err
+	}
+	n := int(lb[0])<<8 | int(lb[1])
 	if n > MaxDirectToken {
-		return "", fmt.Errorf("%w: token too long", ErrDirectPreface)
+		return "", false, fmt.Errorf("%w: token too long", ErrDirectPreface)
 	}
-	if n == 0 {
-		return "", nil
+	if n > 0 {
+		tok := make([]byte, n)
+		if _, err = io.ReadFull(r, tok); err != nil {
+			return "", false, err
+		}
+		token = string(tok)
 	}
-	tok := make([]byte, n)
-	if _, err := io.ReadFull(r, tok); err != nil {
-		return "", err
-	}
-	return string(tok), nil
+	return token, flags&DirectFlagResume != 0, nil
 }
 
-// WriteDirectAck2 writes the node's answer to a rung-2 direct-link preface:
-// the magic and version 2, no token.
-func WriteDirectAck2(w io.Writer) error {
-	_, err := w.Write(append([]byte(DirectMagic), DirectVersion2))
+// WriteDirectAck writes the node's (or the relay's) answer to a direct-link
+// preface: the magic, version 3, and the flags byte. resume tells the reader
+// its peer on this leg will speak the resume magic (used by the target B on a
+// peer-relay leg); on a plain direct leg the node echoes the caller's request.
+func WriteDirectAck(w io.Writer, resume bool) error {
+	var flags byte
+	if resume {
+		flags = DirectFlagResume
+	}
+	_, err := w.Write(append([]byte(DirectMagic), DirectVersion3, flags))
 	return err
 }
 
-// ReadDirectAck2 reads and validates a node's rung-2 direct-link ack.
-func ReadDirectAck2(r io.Reader) error {
-	b := make([]byte, len(DirectMagic)+1)
-	if _, err := io.ReadFull(r, b); err != nil {
-		return err
+// ReadDirectAck reads and validates a direct-link ack, returning whether the
+// peer on this leg will speak the resume magic. A version-2 ack (an old node)
+// carries no flags, so resume is false.
+func ReadDirectAck(r io.Reader) (resume bool, err error) {
+	var head [len(DirectMagic) + 1]byte
+	if _, err = io.ReadFull(r, head[:]); err != nil {
+		return false, err
 	}
-	if string(b[:len(DirectMagic)]) != DirectMagic {
-		return ErrDirectPreface
+	if string(head[:len(DirectMagic)]) != DirectMagic {
+		return false, ErrDirectPreface
 	}
-	if v := int(b[len(DirectMagic)]); v != DirectVersion2 {
-		return fmt.Errorf("%w: unsupported version %d", ErrDirectPreface, v)
+	var flags byte
+	switch v := int(head[len(DirectMagic)]); v {
+	case DirectVersion2:
+	case DirectVersion3:
+		var f [1]byte
+		if _, err = io.ReadFull(r, f[:]); err != nil {
+			return false, err
+		}
+		flags = f[0]
+	default:
+		return false, fmt.Errorf("%w: unsupported version %d", ErrDirectPreface, v)
 	}
-	return nil
+	return flags&DirectFlagResume != 0, nil
 }
 
 // DirectALPN is the ALPN the rung-2 direct link negotiates, versioned so a

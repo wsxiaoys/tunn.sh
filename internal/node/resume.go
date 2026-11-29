@@ -9,17 +9,13 @@ import (
 	"tunn.sh/internal/resume"
 )
 
-// resumePeekTimeout bounds the 8-byte peek that tells a resumed session apart
-// from a bare client. A resume client writes its magic as the very first bytes,
-// immediately behind the stream header, so it is seen almost at once; a
-// *legacy* caller may instead stay silent until the node's sshd speaks first
-// (OpenSSH with a ProxyCommand of a racer — `tunn dial`'s `ssh -W` relay
-// fallback — withholds the caller's ident until it has seen the node's banner
-// for readiness). The peek must therefore give up and serve the stream the
-// bare way after this short window, so it stays bounded and never delays a
-// legacy connection by more than this. The deadline is cleared once the peek
-// is done.
-const resumePeekTimeout = 250 * time.Millisecond
+// webResumePeekTimeout bounds the web-terminal resume sniff. Both kinds of web
+// client speak first — a legacy browser sends its Noise message 1 and a resume
+// browser sends the resume magic — so this is not a "how long to wait for a
+// server-speaks-first peer" timer; it is the same 30s the Noise handshake gets
+// (serveWeb's own deadline), giving a high-latency link all the time it needs
+// without ever misrouting a resume client on a slow RTT.
+const webResumePeekTimeout = 30 * time.Second
 
 // enableResume wires the ET-style session-resume managers and starts their
 // accept loops. One manager carries inner SSH sessions — shared by the relayed
@@ -61,39 +57,49 @@ func (s *innerServer) acceptResumed(m *resume.Manager, serve func(net.Conn)) {
 	}
 }
 
-// serveMaybeResume routes one incoming byte stream: a resumed session (its
-// first bytes are the resume magic) is handed to the manager m, which owns the
-// transport and reattaches the logical session; anything else is passed to
-// serve unchanged (bare `ssh`, a legacy browser Noise handshake, a non-resume
-// `tunn dial`). A nil m (resume disabled) skips the peek entirely, so the
-// non-resume path is byte-for-byte what it was.
-func (s *innerServer) serveMaybeResume(c net.Conn, m *resume.Manager, serve func(net.Conn)) {
+// serveResume feeds one transport straight to the SSH resume manager: a
+// StreamSSHResume stream, or a direct-QUIC stream whose hello declared the
+// resume flag. The routing is explicit (the stream kind or the hello flag), so
+// there is no sniff and no timer — a resumed session works at any RTT. The
+// manager owns the transport for its life; the logical session (delivered via
+// Accept) outlives it. Serve blocks, so it runs where the caller is already one
+// goroutine per stream. A nil manager (resume disabled) falls back to the bare
+// sshd, so an unexpected resume stream is still served rather than dropped.
+func (s *innerServer) serveResume(c net.Conn, m *resume.Manager) {
 	if m == nil {
-		serve(c)
+		s.serveConn(c)
 		return
 	}
-	pc := peekResume(c)
-	if len(pc.prefix) == len(resume.Magic) && resume.IsMagic(pc.prefix) {
-		// Serve owns the transport for its lifetime; the logical session
-		// (delivered via Accept) outlives it. Serve blocks, so it runs where
-		// the caller already is one goroutine per stream.
-		_ = m.Serve(pc)
-		return
-	}
-	// Not a resume stream (or the peer stayed silent past the peek window):
-	// serve it the legacy way, replaying any peeked bytes (none for a silent
-	// server-speaks-first caller, whose banner is then written by the sshd).
-	serve(pc)
+	_ = m.Serve(c)
 }
 
-// peekResume reads up to len(resume.Magic) bytes with a short deadline (cleared
+// serveMaybeResumeWeb routes one incoming web-terminal stream: a resumed
+// terminal (its first bytes are the resume magic) is handed to the manager,
+// which owns the transport and reattaches the logical session; anything else
+// (a legacy browser's Noise message 1) is passed to serveWeb unchanged. Both
+// send their first bytes at once, so the peek waits up to the full handshake
+// deadline — never a short RTT timer that a high-latency link could outpace.
+func (s *innerServer) serveMaybeResumeWeb(c net.Conn) {
+	if s.webResume == nil {
+		s.serveWeb(c)
+		return
+	}
+	pc := peekResume(c, webResumePeekTimeout)
+	if len(pc.prefix) == len(resume.Magic) && resume.IsMagic(pc.prefix) {
+		_ = s.webResume.Serve(pc)
+		return
+	}
+	s.serveWeb(pc)
+}
+
+// peekResume reads up to len(resume.Magic) bytes with deadline d (cleared
 // after), so the caller can tell a resume stream from a bare one without the
 // relay knowing anything. Any bytes read are buffered and replayed by the
 // returned conn — including a partial read or none at all when the peer stayed
 // silent — so no byte is ever lost and a non-resume stream is served intact.
-func peekResume(c net.Conn) *peekConn {
+func peekResume(c net.Conn, d time.Duration) *peekConn {
 	buf := make([]byte, len(resume.Magic))
-	_ = c.SetReadDeadline(time.Now().Add(resumePeekTimeout))
+	_ = c.SetReadDeadline(time.Now().Add(d))
 	n, _ := io.ReadFull(c, buf)
 	_ = c.SetReadDeadline(time.Time{})
 	return &peekConn{Conn: c, prefix: buf[:n]}
