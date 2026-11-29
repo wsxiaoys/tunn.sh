@@ -82,6 +82,15 @@ func clipHeight(s string, h int) string {
 	return strings.Join(lines[:h], "\n")
 }
 
+// padHeight grows s to exactly h lines with trailing blanks, so a block keeps
+// its height when its content is short.
+func padHeight(s string, h int) string {
+	if d := h - height(s); d > 0 {
+		s += strings.Repeat("\n", d)
+	}
+	return s
+}
+
 // justify places left and right at the edges of a W-wide line.
 func justify(left, right string, W int) string {
 	gap := W - lipgloss.Width(left) - lipgloss.Width(right)

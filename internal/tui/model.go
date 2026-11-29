@@ -68,25 +68,30 @@ const (
 )
 
 type keyMap struct {
-	Tab, One, Two, Up, Down, Copy, Add, Invite, Edit, Revoke, Close, Help, Back, Quit key.Binding
+	Tab, One, Two, Up, Down, PageUp, PageDown, Top, Bottom, Copy, Add, Invite, Edit, Revoke,
+	Close, Help, Back, Quit key.Binding
 }
 
 func defaultKeys() keyMap {
 	return keyMap{
-		Tab:    key.NewBinding(key.WithKeys("tab", "shift+tab"), key.WithHelp("tab", "switch")),
-		One:    key.NewBinding(key.WithKeys("1"), key.WithHelp("1", "nodes")),
-		Two:    key.NewBinding(key.WithKeys("2"), key.WithHelp("2", "devices")),
-		Up:     key.NewBinding(key.WithKeys("up", "k"), key.WithHelp("↑/k", "up")),
-		Down:   key.NewBinding(key.WithKeys("down", "j"), key.WithHelp("↓/j", "down")),
-		Copy:   key.NewBinding(key.WithKeys("space", " "), key.WithHelp("space", "copy")),
-		Add:    key.NewBinding(key.WithKeys("a", "+"), key.WithHelp("a", "add")),
-		Invite: key.NewBinding(key.WithKeys("i"), key.WithHelp("i", "invite")),
-		Edit:   key.NewBinding(key.WithKeys("e"), key.WithHelp("e", "edit")),
-		Revoke: key.NewBinding(key.WithKeys("d", "delete", "backspace"), key.WithHelp("d", "revoke")),
-		Close:  key.NewBinding(key.WithKeys("x"), key.WithHelp("x", "close room")),
-		Help:   key.NewBinding(key.WithKeys("?"), key.WithHelp("?", "help")),
-		Back:   key.NewBinding(key.WithKeys("esc"), key.WithHelp("esc", "back")),
-		Quit:   key.NewBinding(key.WithKeys("q", "ctrl+c"), key.WithHelp("q", "quit")),
+		Tab:      key.NewBinding(key.WithKeys("tab", "shift+tab"), key.WithHelp("tab", "switch")),
+		One:      key.NewBinding(key.WithKeys("1"), key.WithHelp("1", "nodes")),
+		Two:      key.NewBinding(key.WithKeys("2"), key.WithHelp("2", "devices")),
+		Up:       key.NewBinding(key.WithKeys("up", "k"), key.WithHelp("↑/k", "up")),
+		Down:     key.NewBinding(key.WithKeys("down", "j"), key.WithHelp("↓/j", "down")),
+		PageUp:   key.NewBinding(key.WithKeys("pgup", "ctrl+b"), key.WithHelp("pgup", "page up")),
+		PageDown: key.NewBinding(key.WithKeys("pgdown", "ctrl+f"), key.WithHelp("pgdn", "page down")),
+		Top:      key.NewBinding(key.WithKeys("home", "g"), key.WithHelp("g", "first")),
+		Bottom:   key.NewBinding(key.WithKeys("end", "G"), key.WithHelp("G", "last")),
+		Copy:     key.NewBinding(key.WithKeys("space", " "), key.WithHelp("space", "copy")),
+		Add:      key.NewBinding(key.WithKeys("a", "+"), key.WithHelp("a", "add")),
+		Invite:   key.NewBinding(key.WithKeys("i"), key.WithHelp("i", "invite")),
+		Edit:     key.NewBinding(key.WithKeys("e"), key.WithHelp("e", "edit")),
+		Revoke:   key.NewBinding(key.WithKeys("d", "delete", "backspace"), key.WithHelp("d", "revoke")),
+		Close:    key.NewBinding(key.WithKeys("x"), key.WithHelp("x", "close room")),
+		Help:     key.NewBinding(key.WithKeys("?"), key.WithHelp("?", "help")),
+		Back:     key.NewBinding(key.WithKeys("esc"), key.WithHelp("esc", "back")),
+		Quit:     key.NewBinding(key.WithKeys("q", "ctrl+c"), key.WithHelp("q", "quit")),
 	}
 }
 
@@ -247,6 +252,11 @@ func (m *Model) refresh() {
 	}
 }
 
+// moveCursor moves the selection by d rows, clamped to the list.
+func (m *Model) moveCursor(d int) {
+	m.cursor = min(max(m.cursor+d, 0), max(m.rowCount()-1, 0))
+}
+
 func memberByKey(r store.Room, key string) (store.Member, bool) {
 	for _, mem := range r.Members {
 		if mem.Key == key {
@@ -350,6 +360,19 @@ func (m Model) Update(msg tea.Msg) (tea.Model, tea.Cmd) {
 			return m, nil
 		}
 		return m.advance()
+	case tea.MouseWheelMsg:
+		// Wheel up/down scrolls the list; the pane only moves the selection,
+		// so the detail block stays put.
+		if m.phase != phaseMain || m.mode != modeNormal {
+			return m, nil
+		}
+		switch msg.Mouse().Button {
+		case tea.MouseWheelUp:
+			m.moveCursor(-scrollStep)
+		case tea.MouseWheelDown:
+			m.moveCursor(scrollStep)
+		}
+		return m, nil
 	case tea.PasteMsg:
 		if m.mode == modeForm || m.mode == modeNote {
 			return m.updateInput(msg)
@@ -415,13 +438,17 @@ func (m Model) handleKey(msg tea.KeyPressMsg) (tea.Model, tea.Cmd) {
 	case key.Matches(msg, k.Two):
 		m.setTab(tabDevices)
 	case key.Matches(msg, k.Up):
-		if m.cursor > 0 {
-			m.cursor--
-		}
+		m.moveCursor(-1)
 	case key.Matches(msg, k.Down):
-		if m.cursor < m.rowCount()-1 {
-			m.cursor++
-		}
+		m.moveCursor(1)
+	case key.Matches(msg, k.PageUp):
+		m.moveCursor(-scrollStep)
+	case key.Matches(msg, k.PageDown):
+		m.moveCursor(scrollStep)
+	case key.Matches(msg, k.Top):
+		m.cursor = 0
+	case key.Matches(msg, k.Bottom):
+		m.cursor = max(m.rowCount()-1, 0)
 	case key.Matches(msg, k.Copy):
 		return m.copyCmd()
 	case key.Matches(msg, k.Add):

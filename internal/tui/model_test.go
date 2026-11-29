@@ -532,6 +532,93 @@ func TestViewFitsTerminal(t *testing.T) {
 	}
 }
 
+// TestListColumnsAlignAcrossTabs guards the layout invariant: the OS and TYPE
+// columns share a width and the column bases never depend on the cells, so
+// switching tabs must not shift the STATUS column.
+func TestListColumnsAlignAcrossTabs(t *testing.T) {
+	statusCol := func(view string) int {
+		t.Helper()
+		for _, l := range strings.Split(view, "\n") {
+			if i := strings.Index(l, "STATUS"); i >= 0 {
+				return i
+			}
+		}
+		t.Fatalf("no STATUS header in:\n%s", view)
+		return -1
+	}
+	for _, sz := range [][2]int{{40, 30}, {60, 24}, {80, 24}, {120, 40}} {
+		m, ms := newTestModel(t, sz[0], sz[1])
+		ms.AddMember(m.roomID, newKey(t, ""), "gpu", nodeOnly)
+		ms.AddDevice(m.roomID, newKey(t, ""), "chrome-macos")
+		m.refresh()
+		nodes := statusCol(plain(send(m, keyPress("1"))))
+		devices := statusCol(plain(send(m, keyPress("2"))))
+		if nodes != devices {
+			t.Errorf("%v: STATUS at col %d on nodes, %d on devices", sz, nodes, devices)
+		}
+	}
+}
+
+// TestDetailBlockStaysPut guards the invariant that the detail block owns a
+// fixed slice of the body: it is top-anchored, so its first line must not move
+// when rows are added, when the selection changes, or when the tab changes.
+func TestDetailBlockStaysPut(t *testing.T) {
+	// detailTop is the screen line of the detail block's first content line.
+	// The block is top-anchored and padded at the bottom, so this pins its
+	// position whatever the list holds.
+	detailTop := func(view string) int {
+		t.Helper()
+		for i, l := range strings.Split(view, "\n") {
+			t := strings.TrimSpace(l)
+			for _, label := range []string{"added ", "ssh ", "start "} {
+				if strings.HasPrefix(t, label) {
+					return i
+				}
+			}
+		}
+		t.Fatalf("no detail block in:\n%s", view)
+		return -1
+	}
+	nodes := func(m Model, ms *mesh.Mesh, n int) Model {
+		for i := 0; i < n; i++ {
+			name := fmt.Sprintf("node-%02d", i)
+			if _, err := ms.AddMember(m.roomID, newKey(t, ""), name, reachable); err != nil {
+				t.Fatal(err)
+			}
+		}
+		m.refresh()
+		for _, mem := range m.nodes() {
+			// All node-detail fields set, so the block is at its tallest.
+			m.online[mem.Key] = mesh.NodeInfo{Name: mem.Name, Key: mem.Key, Platform: "linux/amd64",
+				Shell: "/bin/bash", Region: "sjc"}
+		}
+		return m
+	}
+
+	short, ms := newTestModel(t, 100, 30)
+	short = nodes(short, ms, 3)
+	ms.AddDevice(short.roomID, newKey(t, ""), "chrome-macos")
+	short.refresh()
+	long, ms2 := newTestModel(t, 100, 30)
+	long = nodes(long, ms2, 9)
+
+	want := detailTop(plain(send(short, keyPress("1"))))
+	if got := detailTop(plain(send(short, keyPress("2")))); got != want {
+		t.Errorf("detail block at line %d on nodes, %d on devices", want, got)
+	}
+	if got := detailTop(plain(long)); got != want {
+		t.Errorf("detail block moved to line %d with 9 rows (want %d)", got, want)
+	}
+	// It must also stay put while the selection scrolls the list.
+	cur := long
+	for i := 0; i < len(long.nodes()); i++ {
+		if got := detailTop(plain(cur)); got != want {
+			t.Fatalf("cursor at row %d: detail block at line %d (want %d)", i, got, want)
+		}
+		cur = send(cur, keyPress("j"))
+	}
+}
+
 // TestLongKeyKeepsLayoutStable guards against a long ssh key growing the
 // body and re-centering the whole frame when it is selected.
 func TestLongKeyKeepsLayoutStable(t *testing.T) {
