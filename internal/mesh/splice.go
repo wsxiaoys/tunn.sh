@@ -47,6 +47,21 @@ func (t *Target) Serves(kind string) bool {
 	return slices.Contains(t.lease.Kinds, kind)
 }
 
+// Candidates returns the node's direct-link host candidates (ip:port): read
+// off the node when this edge holds it, else the lease the holding edge wrote
+// (so a caller on any edge resolves them). Empty when the node reports none.
+// It is metadata only — the relay never carries LAN bytes — so a caller can
+// try the candidates directly and fall back to the relay.
+func (t *Target) Candidates() []proto.Candidate {
+	if t.node != nil {
+		return t.node.Candidates
+	}
+	if t.lease != nil {
+		return t.lease.Candidates
+	}
+	return nil
+}
+
 func (t *Target) offline() error { return fmt.Errorf("%s: %w", t.host, ErrOffline) }
 
 func errUnsupported(kind string) error {

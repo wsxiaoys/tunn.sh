@@ -493,3 +493,90 @@ func TestSSHPresence(t *testing.T) {
 		t.Fatal("last-seen not recorded on detach")
 	}
 }
+
+// cleanCandidates keeps only usable host candidates: a peer-dialable IP, a
+// real port, the "host" type, and no loopback/link-local/unspecified/
+// multicast/CGNAT address.
+func TestCleanCandidates(t *testing.T) {
+	got := cleanCandidates([]proto.Candidate{
+		{Type: "host", Host: "192.168.1.20", Port: 2222},        // kept
+		{Type: "host", Host: "10.0.0.5", Port: 2222},            // kept
+		{Type: "host", Host: "fd00::1", Port: 2222},             // kept (ULA)
+		{Type: "host", Host: "100.128.0.1", Port: 2222},         // kept (just past CGNAT)
+		{Type: "host", Host: "::ffff:192.168.1.20", Port: 2222}, // kept, unmapped to a dup
+		{Type: "srflx", Host: "203.0.113.7", Port: 2222},        // dropped: type
+		{Type: "host", Host: "127.0.0.1", Port: 2222},           // dropped: loopback
+		{Type: "host", Host: "::1", Port: 2222},                 // dropped: loopback v6
+		{Type: "host", Host: "169.254.1.1", Port: 2222},         // dropped: link-local
+		{Type: "host", Host: "fe80::1", Port: 2222},             // dropped: link-local v6
+		{Type: "host", Host: "0.0.0.0", Port: 2222},             // dropped: unspecified
+		{Type: "host", Host: "224.0.0.1", Port: 2222},           // dropped: multicast
+		{Type: "host", Host: "100.64.0.1", Port: 2222},          // dropped: CGNAT
+		{Type: "host", Host: "100.127.255.1", Port: 2222},       // dropped: CGNAT ceiling
+		{Type: "host", Host: "not-an-ip", Port: 2222},           // dropped: bad host
+		{Type: "host", Host: "192.168.1.20", Port: 0},           // dropped: port
+		{Type: "host", Host: "192.168.1.20", Port: 70000},       // dropped: port
+		{Type: "host", Host: "192.168.1.20", Port: 2222},        // dropped: duplicate
+	})
+	want := []proto.Candidate{
+		{Type: "host", Host: "192.168.1.20", Port: 2222},
+		{Type: "host", Host: "10.0.0.5", Port: 2222},
+		{Type: "host", Host: "fd00::1", Port: 2222},
+		{Type: "host", Host: "100.128.0.1", Port: 2222},
+	}
+	if len(got) != len(want) {
+		t.Fatalf("cleanCandidates = %+v; want %+v", got, want)
+	}
+	for i := range want {
+		if got[i] != want[i] {
+			t.Fatalf("cleanCandidates[%d] = %+v; want %+v", i, got[i], want[i])
+		}
+	}
+}
+
+// The candidate count is capped, so a node cannot bloat the lease or a
+// resolve response.
+func TestCleanCandidatesCaps(t *testing.T) {
+	var in []proto.Candidate
+	for i := 0; i < maxCandidates+8; i++ {
+		in = append(in, proto.Candidate{Type: "host", Host: "10.1." + itoa(i/256) + "." + itoa(i%256), Port: 2222})
+	}
+	if got := cleanCandidates(in); len(got) != maxCandidates {
+		t.Fatalf("cleanCandidates kept %d, want the cap %d", len(got), maxCandidates)
+	}
+}
+
+func itoa(n int) string {
+	if n == 0 {
+		return "0"
+	}
+	var b []byte
+	for n > 0 {
+		b = append([]byte{byte('0' + n%10)}, b...)
+		n /= 10
+	}
+	return string(b)
+}
+
+// A resolving caller reads the node's sanitized candidates off the live Node.
+func TestResolveReadsNodeCandidates(t *testing.T) {
+	f := newFixture(t)
+	connectHello(t, f.m, f.gpu, proto.Msg{Type: proto.TypeHello, Platform: "linux/amd64",
+		Streams: []string{proto.StreamSSH},
+		Candidates: []proto.Candidate{
+			{Type: "host", Host: "192.168.1.20", Port: 2222},
+			{Type: "host", Host: "127.0.0.1", Port: 2222},
+		}})
+	waitOnline(t, f.m, f.room, 1)
+	tg, err := f.m.Resolve(f.admin, "tunn.sh+gpu")
+	if err != nil {
+		t.Fatal(err)
+	}
+	if tg.node == nil {
+		t.Fatal("expected a local target")
+	}
+	got := tg.Candidates()
+	if len(got) != 1 || got[0].Host != "192.168.1.20" || got[0].Port != 2222 {
+		t.Fatalf("candidates = %+v", got)
+	}
+}

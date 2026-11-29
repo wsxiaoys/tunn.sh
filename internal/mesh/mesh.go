@@ -11,6 +11,7 @@ import (
 	"fmt"
 	"io"
 	"log"
+	"net/netip"
 	"slices"
 	"sort"
 	"strings"
@@ -89,7 +90,10 @@ type Node struct {
 	Platform string // "linux/amd64"
 	Shell    string
 	Kinds    []string // stream kinds the node serves ("ssh", "web")
-	Since    time.Time
+	// Candidates are the node's direct-link host candidates (ip:port),
+	// sanitized from its hello; empty when it reports none.
+	Candidates []proto.Candidate
+	Since      time.Time
 
 	sess *yamux.Session
 	ctrl *proto.Conn
@@ -327,7 +331,7 @@ func (m *Mesh) Serve(conn io.ReadWriteCloser, key string) error {
 	n := &Node{
 		Room: room.ID, Key: key,
 		HostKey: hello.HostKey, Platform: cleanPlatform(hello.Platform), Shell: hello.Shell,
-		Kinds: cleanStreams(hello.Streams),
+		Kinds: cleanStreams(hello.Streams), Candidates: cleanCandidates(hello.Candidates),
 		Since: time.Now(), sess: sess, ctrl: ctrl,
 	}
 	build := ""
@@ -377,6 +381,62 @@ func (n NodeInfo) Serves(kind string) bool { return slices.Contains(n.Kinds, kin
 
 // Serves reports whether the node accepts streams of kind.
 func (n *Node) Serves(kind string) bool { return slices.Contains(n.Kinds, kind) }
+
+// maxCandidates bounds the host candidates kept from a node's hello, so a
+// buggy or hostile hello cannot bloat the lease or a resolve response.
+const maxCandidates = 16
+
+// cleanCandidates keeps the usable host candidates from a node's hello: type
+// "host", a literal IP, a real port, and an address a peer can actually dial.
+// It drops loopback, link-local, unspecified and multicast addresses plus
+// CGNAT (100.64/10), and caps the count. IPv4 and IPv6 are both kept (IPv4 in
+// IPv6 form is unmapped), and duplicates collapse.
+func cleanCandidates(in []proto.Candidate) []proto.Candidate {
+	var out []proto.Candidate
+	seen := map[proto.Candidate]bool{}
+	for _, c := range in {
+		if len(out) >= maxCandidates {
+			break
+		}
+		if c.Type != "host" || c.Port < 1 || c.Port > 65535 {
+			continue
+		}
+		ip, err := netip.ParseAddr(c.Host)
+		if err != nil {
+			continue
+		}
+		ip = ip.Unmap()
+		if !usableCandidate(ip) {
+			continue
+		}
+		cand := proto.Candidate{Type: "host", Host: ip.String(), Port: c.Port}
+		if seen[cand] {
+			continue
+		}
+		seen[cand] = true
+		out = append(out, cand)
+	}
+	return out
+}
+
+// usableCandidate reports whether ip is an address a peer could dial: not
+// loopback, link-local, unspecified or multicast, and not CGNAT.
+func usableCandidate(ip netip.Addr) bool {
+	if !ip.IsValid() || ip.IsLoopback() || ip.IsLinkLocalUnicast() || ip.IsUnspecified() || ip.IsMulticast() {
+		return false
+	}
+	return !cgNat(ip)
+}
+
+// cgNat reports whether ip is in 100.64.0.0/10, the carrier-grade NAT range no
+// peer can reach.
+func cgNat(ip netip.Addr) bool {
+	if !ip.Is4() {
+		return false
+	}
+	b := ip.As4()
+	return b[0] == 100 && b[1]&0xc0 == 0x40
+}
 
 // printable keeps ASCII letters, digits and . - + _ / (no control chars or
 // terminal escapes reach the TUI), at most n bytes.

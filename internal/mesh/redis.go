@@ -14,6 +14,7 @@ import (
 	"github.com/redis/go-redis/v9"
 
 	"tunn.sh/internal/interedge"
+	"tunn.sh/internal/proto"
 	"tunn.sh/internal/redisretry"
 	"tunn.sh/internal/store"
 )
@@ -21,8 +22,9 @@ import (
 // The redis implementations of the node directory and the event bus share
 // the live mesh between edges on one Redis:
 //
-//	tunn:node:<key>       lease JSON {edge_id, edge_addr, epoch, kinds, room,
-//	                      host_key, platform, shell, since}, EX 30
+//	tunn:node:<key>       lease JSON {edge_id, edge_addr, epoch, kinds,
+//	                      candidates, room, host_key, platform, shell,
+//	                      since}, EX 30
 //	tunn:edge:<id>:nodes  set of the node keys edge <id> holds, EX 30
 //	tunn:edge:<id>        edge <id>'s inter-edge dial address, EX 30; absent
 //	                      when the edge has none (no --edge-addr)
@@ -97,6 +99,11 @@ type nodeLease struct {
 	Region   string   `json:"region,omitempty"`    // the holder's region ("" = none given)
 	Epoch    epoch    `json:"epoch"`
 	Kinds    []string `json:"kinds"`
+	// Candidates are the node's direct-link host candidates (ip:port), so an
+	// edge other than the holder can answer `resolve` for it. Additive and
+	// omitempty: a node that reports none, and an old edge that never reads
+	// it, both round-trip unchanged.
+	Candidates []proto.Candidate `json:"candidates,omitempty"`
 
 	Room     string    `json:"room"`
 	HostKey  string    `json:"host_key,omitempty"`
@@ -209,7 +216,8 @@ func newRedisDirectory(c *redis.Client, edgeID, edgeAddr, region string) *redisD
 
 func (d *redisDirectory) lease(n *Node, e epoch) nodeLease {
 	return nodeLease{EdgeID: d.edgeID, EdgeAddr: d.edgeAddr, Region: d.region, Epoch: e, Kinds: n.Kinds,
-		Room: n.Room, HostKey: n.HostKey, Platform: n.Platform, Shell: n.Shell, Since: n.Since}
+		Candidates: n.Candidates,
+		Room:       n.Room, HostKey: n.HostKey, Platform: n.Platform, Shell: n.Shell, Since: n.Since}
 }
 
 func (d *redisDirectory) leaseJSON(n *Node, e epoch) []byte {
