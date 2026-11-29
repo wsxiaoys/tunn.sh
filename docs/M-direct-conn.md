@@ -213,109 +213,73 @@ rung 3/4. Do not try to "fix" it client-side.
 
 ---
 
-## 7. `tunn dial` — data plane (proposed)
+## 7. `tunn dial` — data plane
 
-`tunn dial` is a **byte-transparent `ProxyCommand`**: whatever OpenSSH writes to
-its `stdin` it ships to the node, and vice-versa. Its data plane is deliberately
-thin — one **QUIC** connection carrying the caller's proxied SSH bytes into the
-node, where an existing serve path takes over.
+`tunn dial` is a **byte-transparent `ProxyCommand`**: OpenSSH execs it and talks
+to its `stdin`/`stdout`; `tunn dial` never parses those bytes. Two hops matter,
+and only the relay hop is real today.
 
-```
-caller ssh ──stdin/stdout── tunn dial ══QUIC/UDP══▶ node direct listener
-                                                         │ (loopback)
-                                                         ▼
-                                                    innerServer  (unchanged)
-```
+### 7a. `tunn dial` ↔ OpenSSH (fixed)
 
-- **Transport:** QUIC over UDP, ALPN `tunn-dial/1`. UDP because rung 2 requires
-  a punchable transport; QUIC supplies reliability, muxing, congestion control
-  and migration on top of it (see §8).
-- **Where QUIC runs:** the QUIC link is **node↔node only** — a direct link, or
-  via an in-room peer relay. It **never terminates on Fly**, and the central
-  relay stays **TCP** (see §8, §9). Fly's anycast-UDP-hates-stateful-QUIC
-  limitation therefore does **not** apply to this transport.
-- **Authentication:** mutually authenticated QUIC/TLS bound to the **room
-  identity**, verified by *pinning* against the directory's known key for the
-  peer (no CA). The node always holds an ed25519 host key
-  (`internal/node/sshd.go:203`), so the caller can pin it; the caller's identity
-  is whatever the room holds. See the key-type note in §7a.
+The pipe carries the caller's **inner SSH** byte stream — the connection OpenSSH
+would have opened to the node's `innerServer`. `tunn dial` copies bytes in both
+directions and nothing else, so the caller's `ssh` is unchanged and still
+end-to-end encrypted to the node.
 
-- **Payload:** exactly the bytes OpenSSH would have sent through the relay —
-  the caller's SSH protocol addressed to the node's `innerServer`. End-to-end
-  encryption is therefore preserved; the QUIC layer is an outer link, not a
-  replacement.
-- **Framing:** one `tunn dial` invocation = one QUIC connection = one
-  bidirectional stream carrying the pipe bytes verbatim (1 stream = 1 pipe; no
-  extra framing; stream FIN = pipe EOF). The node accepts the stream, wraps it
-  as a `net.Conn` and feeds `innerServer` — the **same serve path as a relayed
-  stream**, so `innerServer` is unchanged.
-- **Fallback:** on any direct failure the identical bytes go over the central
-  relay's mux; pipe semantics are the same, so the caller's `ssh` cannot tell.
-- **Migration / keepalive:** QUIC connection IDs let the link survive a source
-  address change (VPN switch, Wi-Fi ↔ 5G); an application keepalive holds NAT
-  mappings.
-- **Process model:** start with a **per-invocation** `tunn dial` process (what
-  `ProxyCommand` naturally gives). A persistent local daemon — stable UDP port,
-  multiplexed streams — is a later option; a stable port is friendlier to NAT
-  mappings, but the single-shot form is simpler and sufficient for rung 1.
-- **Multiplexing (future):** one QUIC connection can carry many streams (one per
-  ssh session / `-L` forward / agent), which is the reason to prefer QUIC-native
-  streams over reusing `yamux`.
+### 7b. `tunn dial` ↔ relay (the baseline data plane — no new protocol)
 
-### 7a. Key types — rooms are not ed25519-only
+This hop is **exactly what `ProxyJump tunn.sh` does today**, just driven from a
+process instead of by OpenSSH:
 
-Room membership accepts **any** SSH public key: `store.NormalizeKey` is just
-`ssh.ParseAuthorizedKey` + `MarshalAuthorizedKey` (`internal/store/store.go:291`),
-so RSA / ECDSA / ed25519 all enroll. But binding a static X25519 key to the link
-(the `M-wireguard.md` §4 trick) is only clean for **ed25519**. Two options:
-
-| Option | Eligibility | Cost |
-| --- | --- | --- |
-| **A (recommended)** | the direct link is **ed25519-only**; other key types stay on the relay | small; matches `M-wireguard.md` §4 and the web-device path (`internal/web/web.go:263`) |
-| **B** | any key type: ephemeral TLS keys + a room-key **signature** over the handshake transcript, verified against the directory | more design work; no member left out |
-
-Either way this stays **additive**: a non-ed25519 peer is never worse off — it
-just keeps today's relay path.
-
-### 7b. Wire format (v1)
+- `tunn dial` is a normal **SSH client to the relay**, authenticating with the
+  caller's member key.
+- It opens a **`direct-tcpip`** channel naming the target node
+  (`internal/server/server.go:647`, `handleDirectTCPIP`) — the channel a jump
+  host forwards.
+- The relay resolves the name and opens an `"ssh"` stream to the node
+  (`s.Mesh.Open(t, proto.StreamSSH)`, `internal/server/server.go:698`), then
+  splices the two (`stream.Relay`, `internal/server/server.go:687`); the node
+  hands that stream to `innerServer`.
+- So the wire on this hop is: **SSH transport to the relay + one `direct-tcpip`
+  channel + the opaque inner-SSH bytes** (`internal/proto/proto.go`).
 
 ```
-transport : QUIC v1 (RFC 9000) over UDP
-ALPN      : tunn-dial/1
-auth      : TLS 1.3; peer verified by pinning against the directory's known
-            room key (no CA). ed25519-only by default (see §7a)
-streams   : client-initiated bidirectional; one per pipe
+OpenSSH ──stdin/stdout── tunn dial ──[SSH client, direct-tcpip]──▶ relay
+                                                                    │ "ssh" stream (yamux)
+                                                                    ▼
+                                                                   node ──▶ innerServer
 ```
 
-**Stream header** — the first bytes of every client-opened bidi stream, so a
-later version can add stream kinds without a new ALPN:
+Consequences:
 
-```
-byte 0      version  0x01
-byte 1      kind     0x00 = control (reserved) / 0x01 = ssh pipe
-bytes 2..3  flags    reserved, 0
----- kind-specific body follows ----
-kind 0x01 (ssh pipe): the body is the raw proxied SSH byte stream, no framing
-                      (it is already end-to-end encrypted by the caller's SSH)
-```
+- **No new relay protocol.** `tunn dial` reuses the relay's existing SSH
+  forwarding; the relay cannot tell it from a plain `ssh -J` caller.
+- **Byte identity with the proxy path.** The bytes are the same ones OpenSSH
+  would have sent via `ProxyJump`; the relay only ever forwards E2E-encrypted
+  bytes.
+- **This hop is always available.** A direct path (rung 1/2) only *replaces* the
+  `tunn dial ↔ relay` leg; it never removes it, so the fallback needs no new code
+  path on the relay.
 
-- The node reads the 4-byte header; for `0x01` it wraps the rest of the stream as
-  a `net.Conn` and hands it to `innerServer`. Unknown version/kind → close the
-  stream with an error, no body.
-- **EOF:** stream FIN in either direction = pipe EOF (`stdin` / `stdout` close).
-  Half-close is preserved: client FIN ≠ tear down the other direction.
-- **No reply header:** for `0x01` the node's `innerServer` already sends the SSH
-  banner; a refusal is a stream close, not a payload.
-- **Keepalive:** QUIC PING / a short idle timeout. A dead path is replaced by a
-  fresh dial, not by TCP-style timeouts.
-- **Fallback carries no `tunn-dial` header:** over the central relay the same
-  bytes ride the existing `yamux` stream, so this header exists *only* on the
-  direct path. The two entry points are distinct (direct QUIC listener vs
-  relay-fed stream), so the node always knows whether to expect it.
+### 7c. `tunn dial` ↔ node direct leg (provisional — not designed here)
 
-That 4-byte header is the **entire** application framing on the direct path;
-retransmission, ordering, flow control, multiplexing, crypto and migration are
-all QUIC's.
+Rungs 1–2 replace the relay leg with a direct link. Only the decisions are fixed
+now; the wire format is deliberately left open:
+
+- **Transport is QUIC over UDP** (see §8) — required because rung 2 must punch
+  and TCP cannot. It is **node↔node only**; it never terminates on Fly, and the
+  central relay stays TCP.
+- **One stream per pipe**, carrying the same inner-SSH bytes as §7b, so the
+  OpenSSH pipe and the node's `innerServer` are identical on either path.
+- **Key type:** the relay leg has no restriction (plain SSH auth); the direct leg
+  needs a static X25519 for its link, which is only clean for **ed25519** room
+  keys. Non-ed25519 members simply stay on the relay (additive) — mirroring
+  `M-wireguard.md` §4 and the web-device path (`internal/web/web.go:263`). If
+  that eligibility is too narrow, a room-key **signature** over the handshake
+  (any key type) is the escape hatch.
+
+Everything else — ALPN, handshake, framing, migration — is **deferred**; §8
+records why QUIC, not how.
 
 ---
 
@@ -422,8 +386,9 @@ So rung 2 does **not** force leaving Fly.
 - **Central relay stays TCP**; only a UDP *data* relay would need UDP.
 - **`tunn dial` is a `ProxyCommand` pipe**; `ssh tunn.sh+<name>` is unchanged.
 - **Bare-`ssh` callers are untouched** and always have the relay.
-- **`tunn dial` data plane = one QUIC connection, one bidi stream per pipe**, terminated at the node into the existing `innerServer` (see §7); the direct link is an outer transport, never a replacement for end-to-end SSH.
-- **Direct link is ed25519-only by default** (Option A, §7a); other room key types keep the relay. Option B (room-key signature binding) is the escape hatch if that eligibility is too narrow.
+- **`tunn dial` reaches the relay with the existing SSH `direct-tcpip` path — no new relay protocol** (§7b).
+- **The direct leg is a provisional QUIC alternative** (§7c); its wire format is deferred.
+- **Direct leg is ed25519-only by default**; other room key types keep the relay (§7c).
 
 ## 14. Related
 
