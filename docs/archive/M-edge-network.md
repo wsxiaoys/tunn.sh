@@ -80,7 +80,7 @@ Unlike HTTP (`307 Redirect` / `fly-replay`), **SSH has no redirect mechanism**.
 Once `openssh` completes the outer SSH handshake with Edge A and requests
 `direct-tcpip` for `<name>`, Edge A must serve that stream itself.
 
-Earlier notes ([`PLAN-M2.md`](PLAN-M2.md) §8) mentioned a
+Earlier notes (the M2 plan, §8) mentioned a
 *room-aware router*, which is less attractive here:
 
 - On port 22 there is no Host/SNI header before SSH auth — an edge already has

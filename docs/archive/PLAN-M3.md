@@ -3,8 +3,7 @@
 > **Archived.** Implemented, deployed and kept for history. Next plan:
 > [`PLAN-M4.md`](PLAN-M4.md).
 
-Status: **implemented, deployed** · builds on
-[`PLAN-M2.md`](PLAN-M2.md) · Last updated: 2026-11-25
+Status: **implemented, deployed** · builds on M2 · Last updated: 2026-11-25
 
 No backward compatibility (as in M2): protocol, room files and CLI are a
 developing interface.
