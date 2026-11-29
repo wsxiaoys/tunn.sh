@@ -132,7 +132,7 @@ metadata, never LAN bytes. The relay is a directory, not a data path.
 
 ```
 {"type":"hello","version":1,"host_key":"ssh-ed25519 …","platform":"linux/amd64",
- "streams":["ssh","web"],"endpoints":[{"host":"192.168.1.20","port":2222},{"host":"10.8.0.3","port":2222}]}
+ "streams":["ssh","web","mux"],"endpoints":[{"host":"192.168.1.20","port":2222},{"host":"10.8.0.3","port":2222}]}
 ```
 
 New `Msg` field `Endpoints []Endpoint` (`Endpoint{host, port}`). It is part of the
