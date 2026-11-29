@@ -219,66 +219,22 @@ func ReadPunchLine(r io.Reader, v any) error {
 
 // ── direct-link preface ────────────────────────────────────────────────────
 
-// A direct link (caller → node, bypassing the relay) opens with this fixed
-// handshake before any inner-SSH byte, so the same preface frames rung 1 (TCP)
-// and a later rung 2 (QUIC, where SSH rides inside a QUIC stream and there is
-// no transport-level banner to key a "hit" on). The caller writes the hello
-// (magic + version) and the node answers with the ack (the same bytes today);
-// the version byte is what lets a rung-1 and a rung-2 endpoint tell each other
-// apart, and what rung 2 extends in place with link auth.
+// A direct link (caller → node, bypassing the relay) opens with a fixed
+// preface before any inner-SSH byte. Rung 2 carries the link over QUIC, so the
+// preface rides the first QUIC stream, in front of the inner SSH bytes: the
+// DirectMagic, a version byte, and a one-time punch token (see DirectVersion2
+// below). The version byte is what lets a future rung tell endpoints apart and
+// extend the framing in place.
 const (
 	// DirectMagic prefixes every direct-link preface, in both directions. It is
 	// long enough that a stray service on a candidate's port is not mistaken
 	// for a tunn node.
 	DirectMagic = "tunndir!"
-	// DirectVersion is the direct-link preface version this build speaks.
-	DirectVersion = 1
 )
 
 // ErrDirectPreface is the error for a malformed, mismatched or unsupported
 // direct-link preface.
 var ErrDirectPreface = errors.New("direct: bad preface")
-
-// WriteDirectHello writes the caller's direct-link preface: the magic followed
-// by one version byte.
-func WriteDirectHello(w io.Writer, version int) error { return writeDirectFrame(w, version) }
-
-// ReadDirectHello reads and validates a caller's direct-link preface and
-// returns its version. A wrong magic or an unsupported version is
-// ErrDirectPreface; a short read is io.ErrUnexpectedEOF (io.EOF when nothing
-// arrived), so a caller can tell "not a tunn node" from "gone".
-func ReadDirectHello(r io.Reader) (int, error) { return readDirectFrame(r) }
-
-// WriteDirectAck writes the node's answer to a direct-link preface. Today it
-// is the same magic + version shape as the hello; rung 2 grows it with link
-// auth, which is why the two directions have their own names now.
-func WriteDirectAck(w io.Writer, version int) error { return writeDirectFrame(w, version) }
-
-// ReadDirectAck reads and validates a node's direct-link ack.
-func ReadDirectAck(r io.Reader) (int, error) { return readDirectFrame(r) }
-
-func writeDirectFrame(w io.Writer, version int) error {
-	b := make([]byte, len(DirectMagic)+1)
-	copy(b, DirectMagic)
-	b[len(DirectMagic)] = byte(version)
-	_, err := w.Write(b)
-	return err
-}
-
-func readDirectFrame(r io.Reader) (int, error) {
-	b := make([]byte, len(DirectMagic)+1)
-	if _, err := io.ReadFull(r, b); err != nil {
-		return 0, err
-	}
-	if string(b[:len(DirectMagic)]) != DirectMagic {
-		return 0, ErrDirectPreface
-	}
-	v := int(b[len(DirectMagic)])
-	if v != DirectVersion {
-		return 0, fmt.Errorf("%w: unsupported version %d", ErrDirectPreface, v)
-	}
-	return v, nil
-}
 
 // ── direct-link preface, rung 2 (QUIC) ──────────────────────────────────────
 
@@ -358,6 +314,58 @@ func ReadDirectAck2(r io.Reader) error {
 	}
 	return nil
 }
+
+// DirectALPN is the ALPN the rung-2 direct link negotiates, versioned so a
+// future rung can tell endpoints apart. Both the node's QUIC listener and the
+// caller's QUIC dialer set it, so neither would talk to a foreign QUIC service
+// on the shared port.
+const DirectALPN = "tunn-direct/2"
+
+// ── UDP punch probes ────────────────────────────────────────────────────────
+
+// A punch probe is a small datagram sent at a peer's candidate to open a NAT
+// pinhole before the QUIC handshake: the peer's demultiplexed UDP socket tells
+// a probe from a STUN message or a QUIC packet by its leading bytes. It is
+// magic + one version byte + one kind byte + the one-time punch token that
+// authorized the punch over the relay. Both the node (spray) and the caller
+// (spray) speak it, so the codec lives here, not in either end.
+const (
+	// PunchMagic prefixes a UDP punch probe/pong.
+	PunchMagic = "tunnpnc!"
+	// PunchVersion is the punch-probe wire version.
+	PunchVersion = 1
+	// PunchKindPing asks the peer to open / confirm the path.
+	PunchKindPing byte = 'p'
+	// PunchKindPong answers a ping; it is never itself answered.
+	PunchKindPong byte = 'q'
+	// MaxPunchToken bounds a token carried on a probe or in a PunchReq.
+	MaxPunchToken = 256
+)
+
+// punchProbePrefixLen is the fixed part of a probe: magic + version + kind.
+const punchProbePrefixLen = len(PunchMagic) + 2
+
+// EncodePunchProbe builds a punch probe: magic, version, kind, token.
+func EncodePunchProbe(kind byte, token string) []byte {
+	b := make([]byte, 0, punchProbePrefixLen+len(token))
+	b = append(b, PunchMagic...)
+	b = append(b, PunchVersion, kind)
+	return append(b, token...)
+}
+
+// IsPunchProbe reports whether b is a well-formed punch probe or pong.
+func IsPunchProbe(b []byte) bool {
+	return len(b) >= punchProbePrefixLen &&
+		string(b[:len(PunchMagic)]) == PunchMagic &&
+		b[len(PunchMagic)] == PunchVersion &&
+		(b[len(PunchMagic)+1] == PunchKindPing || b[len(PunchMagic)+1] == PunchKindPong)
+}
+
+// PunchKind returns the kind byte of a well-formed probe.
+func PunchKind(b []byte) byte { return b[len(PunchMagic)+1] }
+
+// PunchToken returns the token of a well-formed probe.
+func PunchToken(b []byte) string { return string(b[punchProbePrefixLen:]) }
 
 // Conn reads and writes control messages. Send is safe for concurrent use.
 type Conn struct {

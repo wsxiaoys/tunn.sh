@@ -1,29 +1,40 @@
 // Package dial implements `tunn dial`, the caller-side ProxyCommand agent for
-// rung-1 (LAN direct) links. OpenSSH execs it as the `ProxyCommand` of the
-// managed `Host <relay>+*` block and talks to its stdin/stdout; everything
-// tunn adds on the wire is the versioned direct-link preface (proto).
+// direct links. OpenSSH execs it as the `ProxyCommand` of the managed
+// `Host <relay>+*` block and talks to its stdin/stdout; everything tunn adds on
+// the wire is the versioned, UDP/QUIC direct link (proto).
 //
 // It runs in three steps:
 //
-//  1. resolve — shell out to stock ssh (`ssh <relay> resolve <target>`) to read
-//     the node's host candidates as one JSON line. No candidates (or a failed
-//     resolve) goes straight to the relay.
-//  2. race — dial the candidates over TCP and exchange the direct-link preface
-//     (proto.WriteDirectHello → proto.ReadDirectAck). Same-subnet candidates
-//     first. If none is ready within a short head start (~175ms, Happy
-//     Eyeballs), start the relay fallback (`ssh -W <target>:<port> <relay>`,
-//     reusing the resolve ControlMaster socket) in parallel; the first path to
-//     become ready wins and the losers are closed.
+//  1. punch — shell out to stock ssh (`ssh <relay> punch <target>`) over a
+//     short-lived ControlMaster. The node answers with its current direct
+//     candidates and its inner SSH host key, and records a one-time punch token
+//     the caller must present on the direct link. In parallel the caller
+//     gathers its own server-reflexive mapping with STUN (a dual-STUN check
+//     detects a symmetric NAT), so it can offer the node a WAN candidate.
+//  2. race — dial the candidates over QUIC on the caller's own UDP socket
+//     (shared with STUN and the punch probes, so LAN and WAN use the same NAT
+//     mapping). Stage 1 races the node's host (LAN) candidates with a short
+//     head start; stage 2, only when both ends are non-symmetric and have a
+//     srflx, sprays punch probes and races the srflx (WAN) candidates; the
+//     `ssh -W` relay fallback starts once the windows elapse (or at once when
+//     WAN punching cannot help). The first path ready wins, the losers closed.
 //  3. pipe — copy the caller's stdin/stdout to the winning path, byte for byte.
 //     The bytes are the caller's own end-to-end SSH stream; tunn never parses
 //     them.
+//
+// The node's QUIC certificate is pinned against the host key learned over the
+// relay, so a LAN or WAN impostor is rejected without trusting the network.
 package dial
 
 import (
 	"bufio"
 	"bytes"
 	"context"
-	"encoding/json"
+	"crypto/ed25519"
+	"crypto/rand"
+	"crypto/tls"
+	"crypto/x509"
+	"encoding/hex"
 	"errors"
 	"fmt"
 	"io"
@@ -39,34 +50,65 @@ import (
 	"sync/atomic"
 	"time"
 
+	"github.com/quic-go/quic-go"
+	"golang.org/x/crypto/ssh"
+
 	"tunn.sh/internal/netiface"
 	"tunn.sh/internal/proto"
+	"tunn.sh/internal/stun"
 )
 
-// DefaultHeadStart is how long the direct candidates get before the relay
-// fallback starts. On a real LAN (1–20ms) a candidate answers well within it,
-// so the relay is never touched; on an unreachable candidate the relay starts
-// right after it instead of waiting out a long TCP timeout.
-const DefaultHeadStart = 175 * time.Millisecond
+// DefaultHeadStart is how long the direct LAN candidates get before the race
+// escalates (to WAN punching, or straight to the relay). On a real LAN
+// (1–20ms) a candidate answers well within it, so the relay is never touched.
+const DefaultHeadStart = 150 * time.Millisecond
+
+// DefaultWanWindow is how long WAN punching gets (spray + QUIC) before the
+// relay fallback starts. It is only spent when both ends are punchable; a
+// symmetric NAT skips it entirely.
+const DefaultWanWindow = 700 * time.Millisecond
 
 const (
-	candidateDialTimeout = 4 * time.Second // one candidate: connect + preface
-	prefaceTimeout       = 5 * time.Second // the direct-link preface exchange
-	resolveTimeout       = 8 * time.Second // `ssh <relay> resolve`
+	candidateDialTimeout = 4 * time.Second // one QUIC candidate: handshake + preface
+	prefaceTimeout       = 5 * time.Second // the direct-link preface exchange (rung 2)
+	punchTimeout         = 8 * time.Second // the punch signaling exchange (ssh)
 	relayStartTimeout    = 8 * time.Second // the relay's first byte (readiness)
+	// stunGatherTimeout bounds the caller's STUN gather so a slow or
+	// unreachable STUN server never delays the LAN race for long: the caller
+	// punches with whatever mapping (if any) it has by then.
+	stunGatherTimeout = 700 * time.Millisecond
+	// punchSprayInterval paces the caller's punch probes at the node's WAN
+	// candidates while it tries to open its own NAT pinhole.
+	punchSprayInterval = 150 * time.Millisecond
 )
 
 // Config configures one `tunn dial` run.
 type Config struct {
-	Relay     string   // relay ssh host (or host:port): "tunn.sh"
-	Target    string   // the node as ProxyCommand named it: "tunn.sh+gpu"
-	Port      string   // inner ssh port (default "22")
-	SSH       []string // ssh command prefix (TUNN_SSH), default ["ssh"]
-	CacheDir  string   // ControlMaster socket + default cache (TUNN_CACHE)
-	Log       io.Writer
-	Stdin     io.Reader // default os.Stdin (set by cmd/tunn)
-	Stdout    io.Writer // default os.Stdout (set by cmd/tunn)
-	HeadStart time.Duration
+	Relay         string   // relay ssh host (or host:port): "tunn.sh"
+	Target        string   // the node as ProxyCommand named it: "tunn.sh+gpu"
+	Port          string   // inner ssh port (default "22")
+	SSH           []string // ssh command prefix (TUNN_SSH), default ["ssh"]
+	CacheDir      string   // ControlMaster socket + default cache (TUNN_CACHE)
+	StunPrimary   string   // STUN mapping server (TUNN_STUN); "" derives, "off" disables
+	StunSecondary string   // second STUN server for symmetric-NAT detection
+	Log           io.Writer
+	Stdin         io.Reader // default os.Stdin (set by cmd/tunn)
+	Stdout        io.Writer // default os.Stdout (set by cmd/tunn)
+	HeadStart     time.Duration
+	WanWindow     time.Duration
+
+	// Test seams. Nil in production, where Run wires the real implementations.
+	newSocket    func() (net.PacketConn, error)
+	learnPeer    func(ctx context.Context) (peer, error)
+	startRelayFn func(ctx context.Context, ch chan<- *winner)
+}
+
+// peer is what the caller learned about the node over the relay: its direct
+// candidates, its pinned host key, and whether WAN punching is worth trying.
+type peer struct {
+	cands   []proto.Candidate
+	hostPub ed25519.PublicKey
+	wan     bool
 }
 
 // duplex is one live path: a byte stream to the node's inner sshd with a
@@ -78,8 +120,8 @@ type duplex interface {
 	CloseWrite() error
 }
 
-// Run resolves the target, races a direct link against the relay fallback, and
-// pipes stdin/stdout to the winner until it ends.
+// Run resolves the target, races a direct (QUIC) link against the relay
+// fallback, and pipes stdin/stdout to the winner until it ends.
 func Run(ctx context.Context, cfg Config) error {
 	if cfg.Log == nil {
 		cfg.Log = io.Discard
@@ -100,11 +142,26 @@ type runner struct {
 	cfg    Config
 	sshCmd []string
 	port   string
+	token  string
+
+	pc     net.PacketConn
+	stunPC *chanConn
+	quicPC *chanConn
+	stunCh chan datagram
+	quicCh chan datagram
+	tr     *quic.Transport
+	tlsx   *tls.Config
 
 	mu       sync.Mutex
 	attempts []*attempt
 	chosen   atomic.Pointer[winner]
 	count    counter
+}
+
+// datagram is one UDP payload the demux routed to a consumer.
+type datagram struct {
+	data []byte
+	addr net.Addr
 }
 
 // counter tracks launched vs finished attempts and whether the relay fallback
@@ -157,7 +214,7 @@ type winner struct {
 type attempt struct {
 	cancel context.CancelFunc
 	w      atomic.Pointer[winner]
-	conn   atomic.Pointer[net.Conn]
+	quic   atomic.Pointer[quic.Conn]
 	proc   atomic.Pointer[process]
 }
 
@@ -171,11 +228,47 @@ func (p *process) Kill() {
 }
 
 func (r *runner) run(ctx context.Context) error {
-	cands, err := r.resolve(ctx)
-	if err != nil && os.Getenv("TUNN_DEBUG") != "" {
-		fmt.Fprintf(r.cfg.Log, "tunn.sh: resolve: %v (using the relay)\n", err)
+	pc, err := r.bind()
+	if err != nil {
+		// No local UDP socket: the relay is the only path.
+		_, rerr := r.race(ctx, peer{})
+		return rerr
 	}
-	w, err := r.race(ctx, cands)
+	r.pc = pc
+	// On exit, unblock the demux readers first (close closed) so the QUIC
+	// transport's read loop can return and Close does not block; then stop the
+	// socket.
+	closed := make(chan struct{})
+	defer func() {
+		close(closed)
+		if r.tr != nil {
+			_ = r.tr.Close()
+		}
+		_ = pc.Close()
+	}()
+
+	r.stunCh = make(chan datagram, 32)
+	r.quicCh = make(chan datagram, 256)
+	r.stunPC = &chanConn{pc: pc, ch: r.stunCh, closed: closed}
+	r.quicPC = &chanConn{pc: pc, ch: r.quicCh, closed: closed}
+	go r.readLoop()
+
+	r.token = newToken()
+
+	learn := r.cfg.learnPeer
+	if learn == nil {
+		learn = r.learnPeer
+	}
+	p, perr := learn(ctx)
+	if perr != nil && os.Getenv("TUNN_DEBUG") != "" {
+		fmt.Fprintf(r.cfg.Log, "tunn.sh: punch: %v (using the relay)\n", perr)
+	}
+	if p.hostPub != nil {
+		r.tlsx = pinTLS(p.hostPub)
+		r.tr = &quic.Transport{Conn: r.quicPC}
+	}
+
+	w, err := r.race(ctx, p)
 	if err != nil {
 		return err
 	}
@@ -185,75 +278,259 @@ func (r *runner) run(ctx context.Context) error {
 	return r.pipe(w)
 }
 
-// resolve runs `ssh <relay> resolve <target>` and parses the one JSON line.
-func (r *runner) resolve(ctx context.Context) ([]proto.Candidate, error) {
-	rctx, cancel := context.WithTimeout(ctx, resolveTimeout)
-	defer cancel()
-	args := r.resolveArgs()
-	cmd := exec.CommandContext(rctx, r.sshCmd[0], append(append([]string(nil), r.sshCmd[1:]...), args...)...)
-	var out, errb bytes.Buffer
-	cmd.Stdout, cmd.Stderr = &out, &errb
-	if err := cmd.Run(); err != nil {
-		msg := strings.TrimSpace(errb.String())
+// bind returns the caller's local UDP socket: the shared transport for STUN,
+// punch probes and QUIC, so LAN and WAN see the same NAT mapping.
+func (r *runner) bind() (net.PacketConn, error) {
+	if r.cfg.newSocket != nil {
+		return r.cfg.newSocket()
+	}
+	return net.ListenUDP("udp", &net.UDPAddr{})
+}
+
+// readLoop demultiplexes every inbound datagram on the shared UDP socket by its
+// first bytes: a STUN message to the STUN client view, a punch probe/pong
+// handled inline, and everything else to the QUIC transport.
+func (r *runner) readLoop() {
+	buf := make([]byte, 65535)
+	for {
+		n, addr, err := r.pc.ReadFrom(buf)
+		if err != nil {
+			return
+		}
+		b := make([]byte, n)
+		copy(b, buf[:n])
+		switch {
+		case stun.IsPacket(b):
+			r.enqueue(r.stunCh, datagram{data: b, addr: addr})
+		case proto.IsPunchProbe(b):
+			// A pong (or a stray ping): the caller's own spray only needs the
+			// outbound packet, so nothing to do here.
+		default:
+			r.enqueue(r.quicCh, datagram{data: b, addr: addr})
+		}
+	}
+}
+
+// enqueue never blocks: a full queue drops the datagram (fine for UDP).
+func (r *runner) enqueue(ch chan datagram, d datagram) {
+	select {
+	case ch <- d:
+	default:
+	}
+}
+
+// ── peer discovery (punch) ──────────────────────────────────────────────────
+
+// learnPeer runs the punch signaling over the relay and gathers the caller's
+// own srflx in parallel, returning the node's endpoint. Any failure means "no
+// direct link" and the race falls back to the relay.
+func (r *runner) learnPeer(ctx context.Context) (peer, error) {
+	// Start ssh (ControlMaster + punch stream) first so its handshake overlaps
+	// the local STUN gather.
+	pch, err := r.startPunch(ctx)
+	if err != nil {
+		return peer{}, err
+	}
+	defer pch.kill()
+	srflx, symmetric := r.gatherStun(ctx)
+	resp, err := pch.exchange(r.token, r.callerCandidates(srflx))
+	if err != nil {
+		return peer{}, err
+	}
+	if !resp.OK {
+		msg := resp.Error
 		if msg == "" {
-			msg = err.Error()
+			msg = "punch refused"
 		}
-		return nil, errors.New(msg)
+		return peer{}, errors.New(msg)
 	}
-	line := lastJSONLine(out.Bytes())
-	if len(line) == 0 {
-		return nil, errors.New("empty resolve output")
+	pub, err := parseHostKey(resp.HostKey)
+	if err != nil {
+		return peer{}, fmt.Errorf("punch host key: %w", err)
 	}
-	var res struct {
-		Candidates []proto.Candidate `json:"candidates"`
-	}
-	if err := json.Unmarshal(line, &res); err != nil {
-		return nil, fmt.Errorf("resolve output: %w", err)
-	}
-	return res.Candidates, nil
+	p := peer{cands: resp.Candidates, hostPub: pub}
+	p.wan = !symmetric && srflx != nil && hasCandidateType(resp.Candidates, "srflx")
+	return p, nil
 }
 
-// lastJSONLine returns the last non-empty line of b.
-func lastJSONLine(b []byte) []byte {
-	lines := bytes.Split(bytes.TrimRight(b, "\n"), []byte("\n"))
-	for i := len(lines) - 1; i >= 0; i-- {
-		if len(bytes.TrimSpace(lines[i])) > 0 {
-			return lines[i]
-		}
+// gatherStun learns the caller's server-reflexive mapping and whether its NAT
+// is symmetric. A disabled or failing STUN returns (nil, false): the caller
+// still punches for a LAN link, it just offers no WAN candidate.
+func (r *runner) gatherStun(ctx context.Context) (*proto.Candidate, bool) {
+	primary := r.stunServer(r.cfg.StunPrimary, "TUNN_STUN")
+	if disabledStun(primary) {
+		return nil, false
 	}
-	return nil
+	paddr, err := net.ResolveUDPAddr("udp", primary)
+	if err != nil {
+		return nil, false
+	}
+	secondary := r.stunServer(r.cfg.StunSecondary, "TUNN_STUN_SECONDARY")
+	var saddr *net.UDPAddr
+	if !disabledStun(secondary) {
+		saddr, _ = net.ResolveUDPAddr("udp", secondary)
+	}
+	sctx, cancel := context.WithTimeout(ctx, stunGatherTimeout)
+	defer cancel()
+	mapped, symmetric, err := stun.DetectSymmetric(sctx, r.stunPC, paddr, saddr)
+	if err != nil {
+		return nil, symmetric
+	}
+	if symmetric {
+		return nil, true
+	}
+	return &proto.Candidate{Type: "srflx", Host: mapped.Addr().String(), Port: int(mapped.Port())}, false
 }
 
-// race dials the candidates in parallel and, after the head start with no
-// direct winner, the relay fallback. The first path to become ready wins and
-// every other attempt is closed.
-func (r *runner) race(ctx context.Context, cands []proto.Candidate) (*winner, error) {
+// stunServer resolves a STUN server: the explicit value, else the environment,
+// else (primary) the relay host at :3478 — or "off" for a loopback relay, where
+// no public STUN can exist — and (secondary) a public fallback.
+func (r *runner) stunServer(explicit, env string) string {
+	if explicit != "" {
+		return explicit
+	}
+	if v := os.Getenv(env); v != "" {
+		return v
+	}
+	if env == "TUNN_STUN_SECONDARY" {
+		return "stun.cloudflare.com:3478"
+	}
+	host, _ := splitRelay(r.cfg.Relay)
+	if host != "" && !isLoopbackHost(host) {
+		return net.JoinHostPort(host, "3478")
+	}
+	return "off"
+}
+
+func disabledStun(s string) bool { return s == "" || s == "off" }
+
+func isLoopbackHost(host string) bool {
+	if host == "localhost" {
+		return true
+	}
+	if ip, err := netip.ParseAddr(host); err == nil {
+		return ip.IsLoopback()
+	}
+	return false
+}
+
+// callerCandidates is the set of candidates the caller sends the node so it can
+// spray its probes back: the caller's srflx (when known) and its host
+// addresses, all on the shared socket's port.
+func (r *runner) callerCandidates(srflx *proto.Candidate) []proto.Candidate {
+	port := 0
+	if ua, ok := r.pc.LocalAddr().(*net.UDPAddr); ok {
+		port = ua.Port
+	}
+	var out []proto.Candidate
+	if srflx != nil {
+		out = append(out, *srflx)
+	}
+	for _, a := range netiface.List() {
+		out = append(out, proto.Candidate{Type: "host", Host: a.IP.String(), Port: port})
+	}
+	return out
+}
+
+// punchConn is the live `ssh <relay> punch <target>` process: its stdin carries
+// the PunchReq and its stdout the PunchResp.
+type punchConn struct {
+	cmd    *exec.Cmd
+	cancel context.CancelFunc
+	stdin  io.WriteCloser
+	stdout io.ReadCloser
+	errb   *bytes.Buffer
+}
+
+// startPunch launches the punch ssh process without writing the request yet, so
+// its connection handshake overlaps the STUN gather.
+func (r *runner) startPunch(ctx context.Context) (*punchConn, error) {
+	pctx, cancel := context.WithTimeout(ctx, punchTimeout)
+	args := r.punchArgs()
+	cmd := exec.CommandContext(pctx, r.sshCmd[0], append(append([]string(nil), r.sshCmd[1:]...), args...)...)
+	stdin, err := cmd.StdinPipe()
+	if err != nil {
+		cancel()
+		return nil, err
+	}
+	stdout, err := cmd.StdoutPipe()
+	if err != nil {
+		cancel()
+		return nil, err
+	}
+	errb := &bytes.Buffer{}
+	cmd.Stderr = errb
+	if err := cmd.Start(); err != nil {
+		cancel()
+		return nil, err
+	}
+	return &punchConn{cmd: cmd, cancel: cancel, stdin: stdin, stdout: stdout, errb: errb}, nil
+}
+
+// exchange writes the caller's PunchReq and waits for the node's PunchResp.
+func (p *punchConn) exchange(token string, cands []proto.Candidate) (proto.PunchResp, error) {
+	if err := proto.WritePunchLine(p.stdin, proto.PunchReq{Token: token, Candidates: cands}); err != nil {
+		return proto.PunchResp{}, err
+	}
+	_ = p.stdin.Close()
+	var resp proto.PunchResp
+	err := proto.ReadPunchLine(p.stdout, &resp)
+	if err != nil {
+		if msg := strings.TrimSpace(p.errb.String()); msg != "" {
+			return resp, errors.New(msg)
+		}
+	}
+	return resp, err
+}
+
+// kill stops a punch process that is still running (e.g. exchange never ran).
+func (p *punchConn) kill() {
+	if p.cancel != nil {
+		p.cancel()
+	}
+	_ = p.stdin.Close()
+	if p.cmd.Process != nil {
+		_ = p.cmd.Process.Kill()
+	}
+	go func() { _ = p.cmd.Wait() }()
+}
+
+// ── race ────────────────────────────────────────────────────────────────────
+
+// race dials the candidates in parallel and, after each stage's window with no
+// winner, escalates: LAN head start → WAN punch window → relay fallback. The
+// first path to become ready wins and every other attempt is closed.
+func (r *runner) race(ctx context.Context, p peer) (*winner, error) {
 	ctx, cancelAll := context.WithCancel(ctx)
 	defer cancelAll()
-	ch := make(chan *winner, len(cands)+1)
+	ch := make(chan *winner, 8)
 
-	for _, c := range orderCandidates(cands) {
-		actx, acancel := context.WithTimeout(ctx, candidateDialTimeout)
-		a := r.register(acancel)
-		r.count.launch()
-		go r.probeDirect(actx, a, c, ch)
+	lan := candidatesOfType(p.cands, "host")
+	for _, c := range orderCandidates(lan) {
+		r.launchProbe(ctx, c, "direct", ch)
 	}
 
-	headStart := r.cfg.HeadStart
-	if headStart <= 0 {
-		headStart = DefaultHeadStart
-	}
 	go func() {
-		if len(cands) == 0 {
-			r.startRelay(ctx, ch)
-			return
+		if len(lan) > 0 {
+			if !sleepCtx(ctx, r.headStart()) {
+				return
+			}
+			if r.chosen.Load() != nil {
+				return
+			}
 		}
-		t := time.NewTimer(headStart)
-		defer t.Stop()
-		select {
-		case <-ctx.Done():
-			return
-		case <-t.C:
+		wan := candidatesOfType(p.cands, "srflx")
+		if p.wan && len(wan) > 0 {
+			r.launchSpray(ctx, wan)
+			for _, c := range orderCandidates(wan) {
+				r.launchProbe(ctx, c, "direct-wan", ch)
+			}
+			if !sleepCtx(ctx, r.wanWindow()) {
+				return
+			}
+			if r.chosen.Load() != nil {
+				return
+			}
 		}
 		r.startRelay(ctx, ch)
 	}()
@@ -279,17 +556,200 @@ func (r *runner) race(ctx context.Context, cands []proto.Candidate) (*winner, er
 	}
 }
 
+func (r *runner) headStart() time.Duration {
+	if r.cfg.HeadStart > 0 {
+		return r.cfg.HeadStart
+	}
+	return DefaultHeadStart
+}
+
+func (r *runner) wanWindow() time.Duration {
+	if r.cfg.WanWindow > 0 {
+		return r.cfg.WanWindow
+	}
+	return DefaultWanWindow
+}
+
+func (r *runner) launchProbe(ctx context.Context, c proto.Candidate, kind string, ch chan<- *winner) {
+	actx, acancel := context.WithTimeout(ctx, candidateDialTimeout)
+	a := r.register(acancel)
+	r.count.launch()
+	go r.probeQUIC(actx, a, c, kind, ch)
+}
+
+// probeQUIC opens a QUIC connection to one candidate, pins the node's host key,
+// exchanges the rung-2 preface (which carries the punch token), and offers the
+// stream as a winner.
+func (r *runner) probeQUIC(ctx context.Context, a *attempt, c proto.Candidate, kind string, ch chan<- *winner) {
+	defer r.count.finish()
+	if r.tr == nil || r.tlsx == nil {
+		r.dbg("probe %s: no transport", c.Host)
+		return
+	}
+	addr, err := net.ResolveUDPAddr("udp", net.JoinHostPort(c.Host, strconv.Itoa(c.Port)))
+	if err != nil {
+		r.dbg("probe %s: %v", c.Host, err)
+		return
+	}
+	qconn, err := r.tr.Dial(ctx, addr, r.tlsx, &quic.Config{MaxIdleTimeout: 60 * time.Second, KeepAlivePeriod: 25 * time.Second})
+	if err != nil {
+		r.dbg("probe %s: dial: %v", c.Host, err)
+		return
+	}
+	a.quic.Store(qconn)
+	if r.chosen.Load() != nil {
+		_ = qconn.CloseWithError(0, "")
+		return
+	}
+	sctx, cancel := context.WithTimeout(ctx, prefaceTimeout)
+	st, err := qconn.OpenStreamSync(sctx)
+	cancel()
+	if err != nil {
+		r.dbg("probe %s: open stream: %v", c.Host, err)
+		_ = qconn.CloseWithError(0, "")
+		return
+	}
+	_ = st.SetDeadline(time.Now().Add(prefaceTimeout))
+	if err := proto.WriteDirectHello2(st, r.token); err != nil {
+		r.dbg("probe %s: hello: %v", c.Host, err)
+		_ = st.Close()
+		_ = qconn.CloseWithError(0, "")
+		return
+	}
+	if err := proto.ReadDirectAck2(st); err != nil {
+		r.dbg("probe %s: ack: %v", c.Host, err)
+		_ = st.Close()
+		_ = qconn.CloseWithError(0, "")
+		return
+	}
+	_ = st.SetDeadline(time.Time{})
+	w := &winner{kind: kind, rw: &quicPipe{st: st, conn: qconn}}
+	if !r.chosen.CompareAndSwap(nil, w) {
+		_ = w.rw.Close()
+		return
+	}
+	a.w.Store(w)
+	ch <- w
+}
+
+// dbg logs a diagnostic when TUNN_DEBUG is set (never on stdout).
+func (r *runner) dbg(format string, args ...any) {
+	if os.Getenv("TUNN_DEBUG") != "" {
+		fmt.Fprintf(r.cfg.Log, "tunn.sh: "+format+"\n", args...)
+	}
+}
+
+// launchSpray sends punch probes at the node's WAN candidates for the WAN
+// window, so the caller's own NAT pinhole opens while the node does the same.
+func (r *runner) launchSpray(ctx context.Context, cands []proto.Candidate) {
+	if r.pc == nil {
+		return
+	}
+	var addrs []*net.UDPAddr
+	for _, c := range cands {
+		if a, err := net.ResolveUDPAddr("udp", net.JoinHostPort(c.Host, strconv.Itoa(c.Port))); err == nil {
+			addrs = append(addrs, a)
+		}
+	}
+	if len(addrs) == 0 {
+		return
+	}
+	pkt := proto.EncodePunchProbe(proto.PunchKindPing, r.token)
+	go func() {
+		fire := func() {
+			for _, a := range addrs {
+				_, _ = r.pc.WriteTo(pkt, a)
+			}
+		}
+		fire()
+		t := time.NewTicker(punchSprayInterval)
+		defer t.Stop()
+		deadline := time.NewTimer(r.wanWindow())
+		defer deadline.Stop()
+		for {
+			select {
+			case <-ctx.Done():
+				return
+			case <-deadline.C:
+				return
+			case <-t.C:
+				fire()
+			}
+		}
+	}()
+}
+
 func (r *runner) startRelay(ctx context.Context, ch chan<- *winner) {
 	if r.chosen.Load() != nil {
 		return
 	}
+	start := r.cfg.startRelayFn
+	if start == nil {
+		start = r.startRelaySSH
+	}
+	start(ctx, ch)
+}
+
+// startRelaySSH starts the relay fallback (`ssh -W`) and offers it once the
+// node's first byte has arrived. It is the trusted path, so reading the node's
+// banner for readiness is fine — bufio keeps the bytes and the pipe replays
+// them.
+func (r *runner) startRelaySSH(_ context.Context, ch chan<- *winner) {
 	a := r.register(func() {})
 	r.count.launch()
 	r.count.relayStarted()
 	if r.chosen.Load() != nil {
+		r.count.finish()
 		return
 	}
-	go r.probeRelay(a, ch)
+	go func() {
+		defer r.count.finish()
+		args := r.relayArgs()
+		// Not CommandContext: the relay process must outlive the race context
+		// (which is canceled the moment the winner is chosen); it is killed
+		// explicitly as a loser or on Close.
+		cmd := exec.Command(r.sshCmd[0], append(append([]string(nil), r.sshCmd[1:]...), args...)...)
+		stdin, err := cmd.StdinPipe()
+		if err != nil {
+			return
+		}
+		stdout, err := cmd.StdoutPipe()
+		if err != nil {
+			return
+		}
+		var errb bytes.Buffer
+		cmd.Stderr = &errb
+		if err := cmd.Start(); err != nil {
+			return
+		}
+		// Always reap the child so a killed loser does not linger as a zombie
+		// for the lifetime of a long-lived direct session.
+		go func() { _ = cmd.Wait() }()
+		p := &process{cmd: cmd}
+		a.proc.Store(p)
+		if r.chosen.Load() != nil {
+			p.Kill()
+			return
+		}
+		if f, ok := stdout.(interface{ SetReadDeadline(time.Time) error }); ok {
+			_ = f.SetReadDeadline(time.Now().Add(relayStartTimeout))
+		}
+		br := bufio.NewReader(stdout)
+		if _, err := br.Peek(1); err != nil {
+			p.Kill()
+			return
+		}
+		if f, ok := stdout.(interface{ SetReadDeadline(time.Time) error }); ok {
+			_ = f.SetReadDeadline(time.Time{})
+		}
+		w := &winner{kind: "relay", rw: &relayPipe{br: br, w: stdin, proc: p}}
+		if !r.chosen.CompareAndSwap(nil, w) {
+			_ = w.rw.Close()
+			return
+		}
+		a.w.Store(w)
+		ch <- w
+	}()
 }
 
 func (r *runner) register(cancel context.CancelFunc) *attempt {
@@ -309,8 +769,8 @@ func (r *runner) abortLosers(chosen *winner) {
 			continue
 		}
 		a.cancel()
-		if c := a.conn.Load(); c != nil {
-			_ = (*c).Close()
+		if c := a.quic.Load(); c != nil {
+			_ = c.CloseWithError(0, "")
 		}
 		if p := a.proc.Load(); p != nil {
 			p.Kill()
@@ -319,90 +779,6 @@ func (r *runner) abortLosers(chosen *winner) {
 			_ = w.rw.Close()
 		}
 	}
-}
-
-// probeDirect connects to one candidate, exchanges the direct-link preface, and
-// offers the link as a winner. The preface (not an SSH banner) is the readiness
-// signal, so the same probe survives the transport becoming QUIC in rung 2.
-func (r *runner) probeDirect(ctx context.Context, a *attempt, c proto.Candidate, ch chan<- *winner) {
-	defer r.count.finish()
-	addr := net.JoinHostPort(c.Host, strconv.Itoa(c.Port))
-	var d net.Dialer
-	conn, err := d.DialContext(ctx, "tcp", addr)
-	if err != nil {
-		return
-	}
-	a.conn.Store(&conn)
-	if r.chosen.Load() != nil {
-		_ = conn.Close()
-		return
-	}
-	_ = conn.SetDeadline(time.Now().Add(prefaceTimeout))
-	if err := proto.WriteDirectHello(conn, proto.DirectVersion); err != nil {
-		_ = conn.Close()
-		return
-	}
-	if _, err := proto.ReadDirectAck(conn); err != nil {
-		_ = conn.Close()
-		return
-	}
-	_ = conn.SetDeadline(time.Time{})
-	w := &winner{kind: "direct", rw: &tcpPipe{conn: conn.(*net.TCPConn)}}
-	if !r.chosen.CompareAndSwap(nil, w) {
-		_ = w.rw.Close()
-		return
-	}
-	a.w.Store(w)
-	ch <- w
-}
-
-// probeRelay starts the relay fallback (`ssh -W`) and offers it once the node's
-// first byte has arrived. It is the trusted path, so reading the node's banner
-// for readiness is fine — bufio keeps the bytes and the pipe replays them.
-func (r *runner) probeRelay(a *attempt, ch chan<- *winner) {
-	defer r.count.finish()
-	args := r.relayArgs()
-	cmd := exec.Command(r.sshCmd[0], append(append([]string(nil), r.sshCmd[1:]...), args...)...)
-	stdin, err := cmd.StdinPipe()
-	if err != nil {
-		return
-	}
-	stdout, err := cmd.StdoutPipe()
-	if err != nil {
-		return
-	}
-	var errb bytes.Buffer
-	cmd.Stderr = &errb
-	if err := cmd.Start(); err != nil {
-		return
-	}
-	// Always reap the child so a killed loser does not linger as a zombie for
-	// the lifetime of a long-lived direct session.
-	go func() { _ = cmd.Wait() }()
-	p := &process{cmd: cmd}
-	a.proc.Store(p)
-	if r.chosen.Load() != nil {
-		p.Kill()
-		return
-	}
-	if f, ok := stdout.(interface{ SetReadDeadline(time.Time) error }); ok {
-		_ = f.SetReadDeadline(time.Now().Add(relayStartTimeout))
-	}
-	br := bufio.NewReader(stdout)
-	if _, err := br.Peek(1); err != nil {
-		p.Kill()
-		return
-	}
-	if f, ok := stdout.(interface{ SetReadDeadline(time.Time) error }); ok {
-		_ = f.SetReadDeadline(time.Time{})
-	}
-	w := &winner{kind: "relay", rw: &relayPipe{br: br, w: stdin, proc: p}}
-	if !r.chosen.CompareAndSwap(nil, w) {
-		_ = w.rw.Close()
-		return
-	}
-	a.w.Store(w)
-	ch <- w
 }
 
 // pipe copies the caller's stdin/stdout to the winning path until the remote
@@ -415,13 +791,21 @@ func (r *runner) pipe(w *winner) error {
 		_ = w.rw.CloseWrite()
 	}()
 	_, err := io.Copy(r.cfg.Stdout, w.rw)
+	// A QUIC application close with code 0 is the peer's normal end-of-stream
+	// (both ends use it); read it as a clean EOF, not a failure.
+	var ae *quic.ApplicationError
+	if errors.As(err, &ae) && ae.ErrorCode == 0 {
+		err = nil
+	}
 	_ = w.rw.Close()
 	return err
 }
 
-// baseSSHArgs builds the common ssh flags shared by resolve and the relay
+// ── ssh arguments ───────────────────────────────────────────────────────────
+
+// baseSSHArgs builds the common ssh flags shared by punch and the relay
 // fallback, including the short-lived ControlMaster socket so the fallback
-// reuses the resolve connection with no extra SSH handshake.
+// reuses the punch connection with no extra SSH handshake.
 func (r *runner) baseSSHArgs(batch bool) []string {
 	args := []string{
 		"-T",
@@ -440,11 +824,11 @@ func (r *runner) baseSSHArgs(batch bool) []string {
 	return args
 }
 
-// resolveArgs builds `ssh [opts] <host> resolve <target>` (remote command after
-// the host).
-func (r *runner) resolveArgs() []string {
+// punchArgs builds `ssh [opts] <host> punch <target>` (remote command after the
+// host).
+func (r *runner) punchArgs() []string {
 	host, _ := splitRelay(r.cfg.Relay)
-	return append(r.baseSSHArgs(true), host, "resolve", r.cfg.Target)
+	return append(r.baseSSHArgs(true), host, "punch", r.cfg.Target)
 }
 
 // relayArgs builds `ssh [opts] -W <target>:<port> <host>`. `-W` is an ssh flag
@@ -457,8 +841,8 @@ func (r *runner) relayArgs() []string {
 // controlPath is the ControlMaster socket both ssh invocations share. It lives
 // in a short directory (a Unix domain socket path is capped near 100 bytes) and
 // uses ssh's %C token — a hash of the connection's local host, remote host,
-// port and user — so the resolve connection and the `ssh -W` fallback resolve
-// to the same socket with no extra handshake.
+// port and user — so the punch connection and the `ssh -W` fallback resolve to
+// the same socket with no extra handshake.
 func (r *runner) controlPath() string {
 	dir := filepath.Join(os.TempDir(), "tunn-cm-"+strconv.Itoa(os.Getuid()))
 	_ = os.MkdirAll(dir, 0o700)
@@ -471,6 +855,83 @@ func splitRelay(s string) (host, port string) {
 		return h, p
 	}
 	return s, ""
+}
+
+// ── TLS pinning ─────────────────────────────────────────────────────────────
+
+// parseHostKey parses the node's inner SSH host key (authorized_keys format)
+// and returns its ed25519 public key: the value the QUIC certificate must carry.
+func parseHostKey(line string) (ed25519.PublicKey, error) {
+	key, _, _, _, err := ssh.ParseAuthorizedKey([]byte(strings.TrimSpace(line)))
+	if err != nil {
+		return nil, err
+	}
+	cpk, ok := key.(ssh.CryptoPublicKey)
+	if !ok {
+		return nil, errors.New("host key is not a crypto key")
+	}
+	pub, ok := cpk.CryptoPublicKey().(ed25519.PublicKey)
+	if !ok {
+		return nil, errors.New("host key is not ed25519")
+	}
+	return pub, nil
+}
+
+// pinTLS builds the QUIC client TLS config: the node's certificate is accepted
+// only when its leaf key equals hostPub, so an impostor (LAN or WAN, first
+// connect included) is rejected. SNI/hostname verification is not used — the
+// pin is the whole identity.
+func pinTLS(hostPub ed25519.PublicKey) *tls.Config {
+	return &tls.Config{
+		InsecureSkipVerify: true,
+		NextProtos:         []string{proto.DirectALPN},
+		MinVersion:         tls.VersionTLS13,
+		VerifyPeerCertificate: func(raw [][]byte, _ [][]*x509.Certificate) error {
+			if len(raw) == 0 {
+				return errors.New("direct: no certificate")
+			}
+			c, err := x509.ParseCertificate(raw[0])
+			if err != nil {
+				return err
+			}
+			pub, ok := c.PublicKey.(ed25519.PublicKey)
+			if !ok || !pub.Equal(hostPub) {
+				return errors.New("direct: node certificate does not match its host key")
+			}
+			return nil
+		},
+	}
+}
+
+// newToken is a one-time punch token (16 random bytes, hex).
+func newToken() string {
+	var b [16]byte
+	if _, err := rand.Read(b[:]); err != nil {
+		return strconv.FormatInt(time.Now().UnixNano(), 36)
+	}
+	return hex.EncodeToString(b[:])
+}
+
+// ── candidate helpers ───────────────────────────────────────────────────────
+
+// candidatesOfType returns the candidates of one ICE type, in input order.
+func candidatesOfType(cands []proto.Candidate, typ string) []proto.Candidate {
+	var out []proto.Candidate
+	for _, c := range cands {
+		if c.Type == typ {
+			out = append(out, c)
+		}
+	}
+	return out
+}
+
+func hasCandidateType(cands []proto.Candidate, typ string) bool {
+	for _, c := range cands {
+		if c.Type == typ {
+			return true
+		}
+	}
+	return false
 }
 
 // orderCandidates sorts the candidates so the ones sharing a subnet with a
@@ -496,15 +957,43 @@ func rank(local []netiface.Addr, c proto.Candidate) int {
 	return 1
 }
 
-// ── duplex paths ───────────────────────────────────────────────────────────
+// sleepCtx sleeps for d unless ctx ends first, reporting whether the full sleep
+// elapsed.
+func sleepCtx(ctx context.Context, d time.Duration) bool {
+	t := time.NewTimer(d)
+	defer t.Stop()
+	select {
+	case <-ctx.Done():
+		return false
+	case <-t.C:
+		return true
+	}
+}
 
-// tcpPipe is a direct TCP link with a half-close.
-type tcpPipe struct{ conn *net.TCPConn }
+// ── duplex paths ────────────────────────────────────────────────────────────
 
-func (t *tcpPipe) Read(p []byte) (int, error)  { return t.conn.Read(p) }
-func (t *tcpPipe) Write(p []byte) (int, error) { return t.conn.Write(p) }
-func (t *tcpPipe) Close() error                { return t.conn.Close() }
-func (t *tcpPipe) CloseWrite() error           { return t.conn.CloseWrite() }
+// quicPipe is a QUIC direct link: the stream carries the caller's end-to-end
+// SSH bytes, the connection is closed with it.
+type quicPipe struct {
+	st   *quic.Stream
+	conn *quic.Conn
+}
+
+func (p *quicPipe) Read(b []byte) (int, error)  { return p.st.Read(b) }
+func (p *quicPipe) Write(b []byte) (int, error) { return p.st.Write(b) }
+
+// CloseWrite half-closes the stream (OpenSSH's channel CloseWrite); QUIC's
+// Stream.Close ends the write direction.
+func (p *quicPipe) CloseWrite() error { return p.st.Close() }
+
+// Close terminates both directions of the stream and the connection, so a
+// blocked read against a stalled peer unblocks.
+func (p *quicPipe) Close() error {
+	p.st.CancelRead(0)
+	err := p.st.Close()
+	_ = p.conn.CloseWithError(0, "")
+	return err
+}
 
 // relayPipe is the `ssh -W` fallback: the process's stdout is the read side and
 // its stdin the write side. br is a buffered reader so the readiness peek's
@@ -525,3 +1014,56 @@ func (p *relayPipe) Close() error {
 	}
 	return err
 }
+
+// ── demux views ─────────────────────────────────────────────────────────────
+
+// chanConn is a net.PacketConn view over a demultiplexed packet channel: reads
+// come from ch, writes go to the shared real socket pc. It lets the caller hand
+// the same UDP socket to two consumers (the STUN client and the QUIC transport)
+// without either reading the other's datagrams.
+type chanConn struct {
+	pc     net.PacketConn
+	ch     chan datagram
+	closed <-chan struct{}
+
+	mu       sync.Mutex
+	deadline time.Time
+}
+
+func (c *chanConn) ReadFrom(p []byte) (int, net.Addr, error) {
+	c.mu.Lock()
+	dl := c.deadline
+	c.mu.Unlock()
+	var timeout <-chan time.Time
+	if !dl.IsZero() {
+		t := time.NewTimer(time.Until(dl))
+		defer t.Stop()
+		timeout = t.C
+	}
+	select {
+	case d := <-c.ch:
+		n := copy(p, d.data)
+		return n, d.addr, nil
+	case <-timeout:
+		return 0, nil, os.ErrDeadlineExceeded
+	case <-c.closed:
+		return 0, nil, net.ErrClosed
+	}
+}
+
+func (c *chanConn) WriteTo(p []byte, addr net.Addr) (int, error) { return c.pc.WriteTo(p, addr) }
+
+func (c *chanConn) Close() error { return nil } // the shared socket is closed by runner
+
+func (c *chanConn) LocalAddr() net.Addr { return c.pc.LocalAddr() }
+
+func (c *chanConn) SetDeadline(t time.Time) error { return c.SetReadDeadline(t) }
+
+func (c *chanConn) SetReadDeadline(t time.Time) error {
+	c.mu.Lock()
+	c.deadline = t
+	c.mu.Unlock()
+	return nil
+}
+
+func (c *chanConn) SetWriteDeadline(time.Time) error { return nil }

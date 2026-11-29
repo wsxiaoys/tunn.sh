@@ -31,30 +31,20 @@ const (
 	// or a stray service cannot pin a goroutine.
 	directPrefaceTimeout = 5 * time.Second
 
-	// directALPN is the ALPN the rung-2 direct link negotiates, versioned so a
-	// future rung can tell endpoints apart.
-	directALPN = "tunn-direct/2"
-
-	// punchMagic prefixes a UDP punch probe/pong, so the single UDP socket can
-	// tell a probe from a STUN message or a QUIC packet by its first bytes.
-	punchMagic     = "tunnpnc!"
-	punchVersion   = 1
-	punchKindPing  = 'p' // ask the peer to open / confirm the path
-	punchKindPong  = 'q' // the answer; never itself answered
-	punchPrefixLen = len(punchMagic) + 2
 	// punchTokenTTL is how long a recorded punch token admits a probe or a
 	// QUIC session. Short: it is spent within the race window, and a stale
 	// token must not reopen a path.
 	punchTokenTTL = 15 * time.Second
 	// punchTokenMax bounds a recorded token and a token presented on the wire.
-	punchTokenMax = 256
+	punchTokenMax = proto.MaxPunchToken
 	// punchSprayInterval and punchSprayDuration pace the node's probe spray at
 	// the caller's candidates: every 100ms for ~1.5s, stopping early once a
 	// probe is answered or the QUIC session lands.
 	punchSprayInterval = 100 * time.Millisecond
 	punchSprayDuration = 1500 * time.Millisecond
-	// punchProbeMax bounds a received probe datagram (magic + token).
-	punchProbeMax = punchPrefixLen + punchTokenMax
+	// punchProbeMax bounds a received probe datagram (magic + version + kind +
+	// token).
+	punchProbeMax = len(proto.PunchMagic) + 2 + punchTokenMax
 
 	// stunKeepalive is how often the node re-binds its srflx mapping so the NAT
 	// keeps the pinhole open and the lease stays current.
@@ -162,23 +152,18 @@ func (t *tokenTable) pruneLocked() {
 //
 //   - a single UDP socket, demultiplexed by first bytes into STUN responses,
 //     UDP punch probes, and QUIC packets (`quic.Transport`);
-//   - a rung-1 TCP listener on the same port number, kept as a compatibility
-//     shim so the shipped rung-1 `tunn dial` keeps working until rung 2's
-//     caller replaces it (then the TCP listener is removed and the UDP socket
-//     stands alone);
 //   - a persistent STUN keepalive that learns/refreshes the srflx candidate and
 //     pushes a `candidates` control-plane refresh whenever it changes.
 //
-// The advertised candidate port is therefore the shared port: a rung-1 caller
-// reaches it over TCP, a rung-2 caller over QUIC.
+// LAN and WAN both run over QUIC on this shared port: a caller reaches the
+// advertised candidate with a QUIC handshake (LAN direct to a host address,
+// WAN to the srflx mapping after a punch).
 type directLink struct {
 	srv *innerServer
 	log io.Writer
 
 	pc     net.PacketConn // the unified UDP socket
 	port   int
-	tcpLn  net.Listener // rung-1 compat listener on the same port (may be nil)
-	tcpOK  bool
 	stunPC *chanConn // demultiplexed STUN view
 
 	stunCh chan directPacket
@@ -206,25 +191,20 @@ type directLink struct {
 	closeOnce sync.Once
 }
 
-// listenDirect binds the direct listeners (UDP always, TCP as a rung-1 shim) on
-// one shared port and wires the QUIC server. A bind failure is not fatal: the
-// node still serves over the relay and just advertises no candidates. It
+// listenDirect binds the direct listener (a single UDP socket shared by STUN,
+// punching and QUIC) and wires the QUIC server. A bind failure is not fatal:
+// the node still serves over the relay and just advertises no candidates. It
 // returns nil in that case (all methods are nil-safe).
 func listenDirect(srv *innerServer, log io.Writer, sc StunConfig) *directLink {
-	pc, tcpLn, port, err := bindPairedPort()
+	pc, port, err := bindUDPPort()
 	if err != nil {
 		fmt.Fprintf(log, "tunn.sh: direct listener: %v (direct links disabled)\n", err)
 		return nil
-	}
-	if tcpLn == nil {
-		fmt.Fprintf(log, "tunn.sh: direct listener: no free TCP port for the rung-1 shim; direct TCP disabled\n")
 	}
 	d := &directLink{
 		srv:            srv,
 		log:            log,
 		pc:             pc,
-		tcpLn:          tcpLn,
-		tcpOK:          tcpLn != nil,
 		port:           port,
 		stunCh:         make(chan directPacket, 32),
 		quicCh:         make(chan directPacket, 256),
@@ -243,30 +223,15 @@ func listenDirect(srv *innerServer, log io.Writer, sc StunConfig) *directLink {
 	return d
 }
 
-// bindPairedPort binds a UDP socket and a TCP listener on the same port number,
-// so one advertised candidate answers both a rung-1 TCP dial and a rung-2 QUIC
-// dial. It retries a few times because the OS may hand out an ephemeral UDP
-// port already taken by another process's TCP socket. If no shared port is
-// found it returns a UDP-only binding (tcpLn nil).
-func bindPairedPort() (net.PacketConn, net.Listener, int, error) {
-	for i := 0; i < 25; i++ {
-		pc, err := net.ListenPacket("udp", ":0")
-		if err != nil {
-			return nil, nil, 0, err
-		}
-		port := pc.LocalAddr().(*net.UDPAddr).Port
-		ln, err := net.Listen("tcp", fmt.Sprintf(":%d", port))
-		if err != nil {
-			_ = pc.Close()
-			continue
-		}
-		return pc, ln, port, nil
-	}
+// bindUDPPort binds the node's single direct UDP socket on an ephemeral port.
+// STUN, punch probes and QUIC all share this one socket, so a caller that
+// learned the advertised port reaches every path on it.
+func bindUDPPort() (net.PacketConn, int, error) {
 	pc, err := net.ListenPacket("udp", ":0")
 	if err != nil {
-		return nil, nil, 0, err
+		return nil, 0, err
 	}
-	return pc, nil, pc.LocalAddr().(*net.UDPAddr).Port, nil
+	return pc, pc.LocalAddr().(*net.UDPAddr).Port, nil
 }
 
 // candidates returns the node's direct candidates for its hello or a live
@@ -353,9 +318,6 @@ func (d *directLink) serve(ctx context.Context) {
 		return
 	}
 	go d.readLoop(ctx)
-	if d.tcpLn != nil {
-		go d.serveTCP(ctx)
-	}
 	go d.acceptQUIC(ctx)
 	if !d.stun.disabled() {
 		go d.stunLoop(ctx)
@@ -402,7 +364,7 @@ func classifyPacket(b []byte) packetClass {
 	switch {
 	case stun.IsPacket(b):
 		return packetSTUN
-	case isPunchProbe(b):
+	case proto.IsPunchProbe(b):
 		return packetPunch
 	default:
 		return packetQUIC
@@ -417,35 +379,6 @@ func (d *directLink) enqueue(ch chan directPacket, p directPacket) {
 	}
 }
 
-// serveTCP accepts rung-1 TCP dials (the compatibility shim) until ctx is done.
-func (d *directLink) serveTCP(_ context.Context) {
-	for {
-		c, err := d.tcpLn.Accept()
-		if err != nil {
-			return
-		}
-		go d.handle(c)
-	}
-}
-
-// handle validates the rung-1 direct-link preface, answers the ack, then hands
-// the socket to the inner SSH server. Both preface read and ack write are
-// bounded; the deadline is cleared before the hand-off so the SSH handshake is
-// not rushed.
-func (d *directLink) handle(c net.Conn) {
-	_ = c.SetDeadline(time.Now().Add(d.prefaceTimeout))
-	if _, err := proto.ReadDirectHello(c); err != nil {
-		_ = c.Close()
-		return
-	}
-	if err := proto.WriteDirectAck(c, proto.DirectVersion); err != nil {
-		_ = c.Close()
-		return
-	}
-	_ = c.SetDeadline(time.Time{})
-	d.srv.serveConn(c)
-}
-
 // Close stops the listener and every goroutine it owns. Idempotent.
 func (d *directLink) Close() error {
 	if d == nil {
@@ -458,9 +391,6 @@ func (d *directLink) Close() error {
 		}
 		if d.quicTr != nil {
 			_ = d.quicTr.Close()
-		}
-		if d.tcpLn != nil {
-			_ = d.tcpLn.Close()
 		}
 		_ = d.pc.Close()
 	})
@@ -478,7 +408,7 @@ func (d *directLink) startQUIC(pc net.PacketConn) error {
 	}
 	tlsConf := &tls.Config{
 		Certificates: []tls.Certificate{cert},
-		NextProtos:   []string{directALPN},
+		NextProtos:   []string{proto.DirectALPN},
 		MinVersion:   tls.VersionTLS13,
 	}
 	qconf := &quic.Config{
@@ -584,36 +514,17 @@ func selfSignedCert(priv ed25519.PrivateKey) (tls.Certificate, error) {
 
 // ── punch ───────────────────────────────────────────────────────────────────
 
-// encodeProbe builds a punch probe/pong: magic, version, kind, token.
-func encodeProbe(kind byte, token string) []byte {
-	b := make([]byte, 0, punchPrefixLen+len(token))
-	b = append(b, punchMagic...)
-	b = append(b, punchVersion, kind)
-	return append(b, token...)
-}
-
-// isPunchProbe reports whether b is a well-formed punch probe or pong.
-func isPunchProbe(b []byte) bool {
-	return len(b) >= punchPrefixLen &&
-		string(b[:len(punchMagic)]) == punchMagic &&
-		b[len(punchMagic)] == punchVersion &&
-		(b[len(punchMagic)+1] == punchKindPing || b[len(punchMagic)+1] == punchKindPong)
-}
-
-// punchKind returns the kind byte of a probe (valid only when isPunchProbe).
-func punchKind(b []byte) byte { return b[len(punchMagic)+1] }
-
 // handleProbe answers a valid ping with a pong and signals the punch as seen
 // (so its spray can stop). A pong only signals. An invalid/expired token is
 // ignored, so the node never answers a scanner or a stale peer.
 func (d *directLink) handleProbe(b []byte, addr net.Addr) {
-	tok := string(b[punchPrefixLen:])
+	tok := proto.PunchToken(b)
 	if len(tok) == 0 || len(b) > punchProbeMax || !d.tokens.valid(tok) {
 		return
 	}
 	d.signalPunch(tok)
-	if punchKind(b) == punchKindPing {
-		_, _ = d.pc.WriteTo(encodeProbe(punchKindPong, tok), addr)
+	if proto.PunchKind(b) == proto.PunchKindPing {
+		_, _ = d.pc.WriteTo(proto.EncodePunchProbe(proto.PunchKindPong, tok), addr)
 	}
 }
 
@@ -657,7 +568,7 @@ func (d *directLink) spray(token string, cands []proto.Candidate) {
 	if len(addrs) == 0 {
 		return
 	}
-	pkt := encodeProbe(punchKindPing, token)
+	pkt := proto.EncodePunchProbe(proto.PunchKindPing, token)
 	fire := func() {
 		for _, a := range addrs {
 			_, _ = d.pc.WriteTo(pkt, a)

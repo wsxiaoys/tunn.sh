@@ -5,7 +5,6 @@ import (
 	"context"
 	"fmt"
 	"io"
-	"net"
 	"os"
 	"path/filepath"
 	"strings"
@@ -16,42 +15,10 @@ import (
 	"tunn.sh/internal/proto"
 )
 
-// startPrefaceEcho listens on an ephemeral loopback port, answers the direct
-// preface, and then echoes whatever the caller sends — a stand-in for the node
-// behind a direct link.
-func startPrefaceEcho(t *testing.T) int {
-	t.Helper()
-	ln, err := net.Listen("tcp", "127.0.0.1:0")
-	if err != nil {
-		t.Fatal(err)
-	}
-	t.Cleanup(func() { ln.Close() })
-	go func() {
-		for {
-			c, err := ln.Accept()
-			if err != nil {
-				return
-			}
-			go func(c net.Conn) {
-				defer c.Close()
-				v, err := proto.ReadDirectHello(c)
-				if err != nil {
-					return
-				}
-				if err := proto.WriteDirectAck(c, v); err != nil {
-					return
-				}
-				_, _ = io.Copy(c, c)
-			}(c)
-		}
-	}()
-	return ln.Addr().(*net.TCPAddr).Port
-}
-
 // writeFakeSSH writes a stand-in `ssh`: it logs every invocation, answers
-// `resolve` with resolveJSON, and, when the `${-W}` arg is present, prints a
-// banner (if banner) and echoes stdin — a stand-in for the relay path.
-func writeFakeSSH(t *testing.T, resolveJSON string, banner bool) (ssh, log string) {
+// `punch` with punchResp (one JSON line), and, when `-W` is present, prints the
+// relay banner (so the readiness peek succeeds) and echoes stdin.
+func writeFakeSSH(t *testing.T, punchResp string, relayBanner bool) (ssh, log string) {
 	t.Helper()
 	dir := t.TempDir()
 	ssh = filepath.Join(dir, "ssh")
@@ -59,9 +26,9 @@ func writeFakeSSH(t *testing.T, resolveJSON string, banner bool) (ssh, log strin
 	body := "#!/bin/sh\n" +
 		"echo \"$@\" >> " + shQuote(log) + "\n" +
 		"for a in \"$@\"; do\n" +
-		"  if [ \"$a\" = resolve ]; then printf '%s\\n' " + shQuote(resolveJSON) + "; exit 0; fi\n" +
+		"  if [ \"$a\" = punch ]; then cat >/dev/null; printf '%s\\n' " + shQuote(punchResp) + "; exit 0; fi\n" +
 		"  if [ \"$a\" = -W ]; then\n"
-	if banner {
+	if relayBanner {
 		body += "    printf 'SSH-2.0-fake\\r\\n'\n    cat\n    exit 0\n"
 	}
 	body += "    exit 1\n  fi\ndone\nexit 1\n"
@@ -79,19 +46,19 @@ func readLog(t *testing.T, path string) string {
 	return string(b)
 }
 
-// TestRunDirect proves the direct leg wins: with a candidate that answers the
-// preface, the bytes are echoed back over the direct socket and the relay
-// `ssh -W` is never invoked (zero relay bytes).
+// TestRunDirect proves the direct leg wins over QUIC: with a candidate serving
+// the rung-2 preface, the bytes are echoed back over the QUIC stream and the
+// relay `ssh -W` is never invoked (zero relay bytes).
 func TestRunDirect(t *testing.T) {
-	port := startPrefaceEcho(t)
-	ssh, log := writeFakeSSH(t, fmt.Sprintf(
-		`{"name":"gpu","candidates":[{"type":"host","host":"127.0.0.1","port":%d}]}`, port), true)
+	node := startTestNode(t, testHostKey(t), "", echoBackend)
+	resp := punchRespJSON(node.hostKeyLine, "host", "127.0.0.1", node.port)
+	ssh, log := writeFakeSSH(t, resp, true)
 
 	var out bytes.Buffer
 	start := time.Now()
 	err := Run(context.Background(), Config{
 		Relay: "relay", Target: "tunn.sh+gpu", Port: "22",
-		SSH: []string{ssh}, CacheDir: t.TempDir(),
+		SSH: []string{ssh}, CacheDir: t.TempDir(), StunPrimary: "off",
 		Stdin: strings.NewReader("hello\n"), Stdout: &out, Log: io.Discard,
 		HeadStart: 3 * time.Second,
 	})
@@ -112,15 +79,16 @@ func TestRunDirect(t *testing.T) {
 // TestRunFallback proves an unreachable candidate falls back to the relay: the
 // `ssh -W` leg is used and the node's banner plus the echoed bytes come back.
 func TestRunFallback(t *testing.T) {
-	ssh, log := writeFakeSSH(t,
-		`{"name":"gpu","candidates":[{"type":"host","host":"127.0.0.1","port":1}]}`, true)
+	node := startTestNode(t, testHostKey(t), "", echoBackend)
+	resp := punchRespJSON(node.hostKeyLine, "host", "127.0.0.1", 1) // an unreachable port
+	ssh, log := writeFakeSSH(t, resp, true)
 
 	var out bytes.Buffer
 	ctx, cancel := context.WithTimeout(context.Background(), 10*time.Second)
 	defer cancel()
 	err := Run(ctx, Config{
 		Relay: "relay", Target: "tunn.sh+gpu", Port: "22",
-		SSH: []string{ssh}, CacheDir: t.TempDir(),
+		SSH: []string{ssh}, CacheDir: t.TempDir(), StunPrimary: "off",
 		Stdin: strings.NewReader("hello\n"), Stdout: &out, Log: io.Discard,
 		HeadStart: 50 * time.Millisecond,
 	})
@@ -135,16 +103,16 @@ func TestRunFallback(t *testing.T) {
 	}
 }
 
-// TestRunNoPath: with no candidates and a relay that dies, Run returns an error
-// instead of hanging.
+// TestRunNoPath: a refused punch and a relay that dies makes Run return an
+// error instead of hanging.
 func TestRunNoPath(t *testing.T) {
-	ssh, _ := writeFakeSSH(t, `{"name":"gpu","candidates":[]}`, false)
+	ssh, _ := writeFakeSSH(t, `{"ok":false,"error":"no such node"}`, false)
 
 	ctx, cancel := context.WithTimeout(context.Background(), 10*time.Second)
 	defer cancel()
 	err := Run(ctx, Config{
 		Relay: "relay", Target: "tunn.sh+gpu", Port: "22",
-		SSH: []string{ssh}, CacheDir: t.TempDir(),
+		SSH: []string{ssh}, CacheDir: t.TempDir(), StunPrimary: "off",
 		Stdin: strings.NewReader(""), Stdout: io.Discard, Log: io.Discard,
 		HeadStart: 20 * time.Millisecond,
 	})
@@ -177,8 +145,8 @@ func TestOrderCandidates(t *testing.T) {
 }
 
 // TestSSHArgOrder: -W is an ssh flag and must precede the relay host (BSD/macOS
-// getopt stops parsing flags at the host), whereas `resolve` is a remote command
-// and must follow the host.
+// getopt stops parsing flags at the host), whereas the punch remote command
+// must follow the host.
 func TestSSHArgOrder(t *testing.T) {
 	r := &runner{cfg: Config{Relay: "tunn.sh:2222", Target: "tunn.sh+gpu"}, port: "22"}
 
@@ -196,8 +164,85 @@ func TestSSHArgOrder(t *testing.T) {
 		t.Fatalf("relayArgs = %v; want -W before host", rel)
 	}
 
-	res := r.resolveArgs()
-	if len(res) < 3 || res[len(res)-3] != "tunn.sh" || res[len(res)-2] != "resolve" || res[len(res)-1] != "tunn.sh+gpu" {
-		t.Fatalf("resolveArgs = %v; want trailing [tunn.sh resolve tunn.sh+gpu]", res)
+	pun := r.punchArgs()
+	if len(pun) < 3 || pun[len(pun)-3] != "tunn.sh" || pun[len(pun)-2] != "punch" || pun[len(pun)-1] != "tunn.sh+gpu" {
+		t.Fatalf("punchArgs = %v; want trailing [tunn.sh punch tunn.sh+gpu]", pun)
 	}
+}
+
+// TestStunServer: an explicit server wins, then the environment, then (for the
+// primary) the relay host or "off" for a loopback relay; the secondary always
+// falls back to a public server.
+func TestStunServer(t *testing.T) {
+	r := &runner{cfg: Config{Relay: "tunn.sh"}}
+	if got := r.stunServer("", "TUNN_STUN"); got != "tunn.sh:3478" {
+		t.Errorf("relay-derived primary = %q", got)
+	}
+	if got := r.stunServer("", "TUNN_STUN_SECONDARY"); got != "stun.cloudflare.com:3478" {
+		t.Errorf("secondary default = %q", got)
+	}
+	if got := r.stunServer("1.2.3.4:3478", "TUNN_STUN"); got != "1.2.3.4:3478" {
+		t.Errorf("explicit primary = %q", got)
+	}
+	loop := &runner{cfg: Config{Relay: "127.0.0.1:2222"}}
+	if got := loop.stunServer("", "TUNN_STUN"); got != "off" {
+		t.Errorf("loopback primary = %q, want off", got)
+	}
+	t.Setenv("TUNN_STUN", "9.9.9.9:3478")
+	if got := loop.stunServer("", "TUNN_STUN"); got != "9.9.9.9:3478" {
+		t.Errorf("env primary = %q", got)
+	}
+}
+
+// TestRaceSkipsWanWhenNotPunchable: with no host candidates and WAN punching
+// unavailable, the race goes straight to the relay (no extra wait) instead of
+// probing the srflx.
+func TestRaceSkipsWanWhenNotPunchable(t *testing.T) {
+	r := &runner{cfg: Config{Target: "x", HeadStart: 50 * time.Millisecond}, count: newCounter()}
+	relayCh := make(chan struct{}, 1)
+	r.cfg.startRelayFn = func(context.Context, chan<- *winner) { relayCh <- struct{}{} }
+
+	p := peer{wan: false, cands: []proto.Candidate{{Type: "srflx", Host: "203.0.113.9", Port: 9}}}
+	ctx, cancel := context.WithTimeout(context.Background(), 500*time.Millisecond)
+	defer cancel()
+	start := time.Now()
+	go func() { _, _ = r.race(ctx, p) }()
+	select {
+	case <-relayCh:
+		if d := time.Since(start); d > 200*time.Millisecond {
+			t.Errorf("relay started after %s; a non-punchable node should skip the WAN window", d)
+		}
+	case <-time.After(400 * time.Millisecond):
+		t.Fatal("relay was not started; WAN window was not skipped")
+	}
+}
+
+// TestRaceUsesWanWindowWhenPunchable: with a punchable node and a srflx
+// candidate, the relay is deferred until the WAN window elapses (so the punch
+// gets its chance).
+func TestRaceUsesWanWindowWhenPunchable(t *testing.T) {
+	r := &runner{cfg: Config{Target: "x", HeadStart: 30 * time.Millisecond, WanWindow: 300 * time.Millisecond}, count: newCounter()}
+	relayCh := make(chan struct{}, 1)
+	r.cfg.startRelayFn = func(context.Context, chan<- *winner) { relayCh <- struct{}{} }
+
+	p := peer{wan: true, cands: []proto.Candidate{{Type: "srflx", Host: "203.0.113.9", Port: 9}}}
+	ctx, cancel := context.WithTimeout(context.Background(), 2*time.Second)
+	defer cancel()
+	start := time.Now()
+	go func() { _, _ = r.race(ctx, p) }()
+	select {
+	case <-relayCh:
+		d := time.Since(start)
+		if d < 250*time.Millisecond {
+			t.Errorf("relay started after %s; want the WAN window (~300ms) to elapse first", d)
+		}
+	case <-time.After(time.Second):
+		t.Fatal("relay was never started")
+	}
+}
+
+// punchRespJSON marshals a node PunchResp embedding a host key and one candidate.
+func punchRespJSON(hostKeyLine, typ, host string, port int) string {
+	return fmt.Sprintf(`{"ok":true,"host_key":%q,"candidates":[{"type":%q,"host":%q,"port":%d}]}`,
+		hostKeyLine, typ, host, port)
 }

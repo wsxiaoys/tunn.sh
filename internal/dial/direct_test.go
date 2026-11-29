@@ -1,0 +1,461 @@
+package dial
+
+import (
+	"context"
+	"crypto/ed25519"
+	"crypto/rand"
+	"crypto/tls"
+	"crypto/x509"
+	"crypto/x509/pkix"
+	"io"
+	"math/big"
+	"net"
+	"net/netip"
+	"strings"
+	"sync"
+	"testing"
+	"time"
+
+	"github.com/quic-go/quic-go"
+	"golang.org/x/crypto/ssh"
+
+	"tunn.sh/internal/proto"
+	"tunn.sh/internal/stun"
+)
+
+// ── test node (a stand-in for the real node's QUIC direct listener) ─────────
+
+// testHostKey generates an ed25519 host key for the test node.
+func testHostKey(t *testing.T) ed25519.PrivateKey {
+	t.Helper()
+	_, priv, err := ed25519.GenerateKey(rand.Reader)
+	if err != nil {
+		t.Fatal(err)
+	}
+	return priv
+}
+
+// authKeyLine renders priv's public key in authorized_keys form, the same value
+// the node returns as host_key and the caller pins.
+func authKeyLine(t *testing.T, priv ed25519.PrivateKey) string {
+	t.Helper()
+	pub, err := ssh.NewPublicKey(priv.Public())
+	if err != nil {
+		t.Fatal(err)
+	}
+	return strings.TrimSpace(string(ssh.MarshalAuthorizedKey(pub)))
+}
+
+// echoBackend echoes whatever the caller sends, then half-closes its write
+// side, so a direct link round-trips and the caller sees a clean EOF.
+func echoBackend(c net.Conn) {
+	_, _ = io.Copy(c, c)
+	if cw, ok := c.(interface{ CloseWrite() error }); ok {
+		_ = cw.CloseWrite()
+		return
+	}
+	_ = c.Close()
+}
+
+// testNode is a node sim bound on loopback.
+type testNode struct {
+	hostKeyLine string
+	port        int
+	sim         *nodeSim
+}
+
+// startTestNode starts a plain (unfiltered) node sim answering the rung-2
+// preface with token and running backend per stream.
+func startTestNode(t *testing.T, key ed25519.PrivateKey, token string, backend func(net.Conn)) *testNode {
+	t.Helper()
+	pc, err := net.ListenUDP("udp", &net.UDPAddr{IP: net.IPv4(127, 0, 0, 1)})
+	if err != nil {
+		t.Fatal(err)
+	}
+	sim := startSim(t, key, token, pc, nil, backend)
+	return &testNode{hostKeyLine: authKeyLine(t, key), port: sim.port, sim: sim}
+}
+
+// nodeSim is a minimal node direct listener: a demultiplexed UDP socket that
+// answers punch pings, optionally sprays probes at caller candidates, and
+// serves the rung-2 QUIC preface into backend.
+type nodeSim struct {
+	port   int
+	pc     net.PacketConn
+	tr     *quic.Transport
+	ln     *quic.Listener
+	stop   chan struct{}
+	closed chan struct{}
+	once   sync.Once
+}
+
+func startSim(t *testing.T, key ed25519.PrivateKey, token string, pc net.PacketConn, sprayAt []*net.UDPAddr, backend func(net.Conn)) *nodeSim {
+	t.Helper()
+	quicCh := make(chan datagram, 256)
+	closed := make(chan struct{})
+	go func() {
+		buf := make([]byte, 65535)
+		for {
+			n, addr, err := pc.ReadFrom(buf)
+			if err != nil {
+				return
+			}
+			b := append([]byte(nil), buf[:n]...)
+			if proto.IsPunchProbe(b) {
+				if (token == "" || proto.PunchToken(b) == token) && proto.PunchKind(b) == proto.PunchKindPing {
+					_, _ = pc.WriteTo(proto.EncodePunchProbe(proto.PunchKindPong, proto.PunchToken(b)), addr)
+				}
+				continue
+			}
+			select {
+			case quicCh <- datagram{data: b, addr: addr}:
+			default:
+			}
+		}
+	}()
+
+	cert, err := selfSignedCert(key)
+	if err != nil {
+		t.Fatal(err)
+	}
+	tr := &quic.Transport{Conn: &chanConn{pc: pc, ch: quicCh, closed: closed}}
+	ln, err := tr.Listen(&tls.Config{
+		Certificates: []tls.Certificate{cert},
+		NextProtos:   []string{proto.DirectALPN},
+		MinVersion:   tls.VersionTLS13,
+	}, &quic.Config{})
+	if err != nil {
+		t.Fatal(err)
+	}
+	sim := &nodeSim{port: pc.LocalAddr().(*net.UDPAddr).Port, pc: pc, tr: tr, ln: ln, stop: make(chan struct{}), closed: closed}
+	t.Cleanup(func() {
+		sim.close()
+	})
+	go sim.accept(token, backend)
+	if len(sprayAt) > 0 {
+		go sim.spray(sprayAt)
+	}
+	return sim
+}
+
+func (s *nodeSim) accept(token string, backend func(net.Conn)) {
+	for {
+		conn, err := s.ln.Accept(context.Background())
+		if err != nil {
+			return
+		}
+		go func(conn *quic.Conn) {
+			ctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
+			defer cancel()
+			st, err := conn.AcceptStream(ctx)
+			if err != nil {
+				return
+			}
+			tok, err := proto.ReadDirectHello2(st)
+			if err != nil || (token != "" && tok != token) {
+				return
+			}
+			if err := proto.WriteDirectAck2(st); err != nil {
+				return
+			}
+			backend(&simStream{Stream: st, conn: conn})
+		}(conn)
+	}
+}
+
+// spray sends punch pings at the caller's candidates periodically, opening the
+// node's NAT pinhole (the restricted-cone case).
+func (s *nodeSim) spray(addrs []*net.UDPAddr) {
+	pkt := proto.EncodePunchProbe(proto.PunchKindPing, "spray")
+	for {
+		for _, a := range addrs {
+			_, _ = s.pc.WriteTo(pkt, a)
+		}
+		select {
+		case <-s.stop:
+			return
+		case <-time.After(80 * time.Millisecond):
+		}
+	}
+}
+
+func (s *nodeSim) close() {
+	s.once.Do(func() {
+		close(s.stop)
+		_ = s.ln.Close()
+		close(s.closed) // unblock the transport's demux read loop before Close
+		_ = s.tr.Close()
+		_ = s.pc.Close()
+	})
+}
+
+// simStream adapts a QUIC stream to net.Conn for the backend.
+type simStream struct {
+	*quic.Stream
+	conn *quic.Conn
+}
+
+func (s *simStream) LocalAddr() net.Addr  { return s.conn.LocalAddr() }
+func (s *simStream) RemoteAddr() net.Addr { return s.conn.RemoteAddr() }
+func (s *simStream) CloseWrite() error    { return s.Stream.Close() }
+func (s *simStream) Close() error {
+	s.Stream.CancelRead(0)
+	err := s.Stream.Close()
+	_ = s.conn.CloseWithError(0, "")
+	return err
+}
+
+// selfSignedCert builds a TLS cert whose key is priv (ed25519), the same shape
+// the node mints for its QUIC listener.
+func selfSignedCert(priv ed25519.PrivateKey) (tls.Certificate, error) {
+	pub := priv.Public().(ed25519.PublicKey)
+	tmpl := &x509.Certificate{
+		SerialNumber:          big.NewInt(1),
+		Subject:               pkix.Name{CommonName: "tunn.sh test"},
+		NotBefore:             time.Now().Add(-time.Hour),
+		NotAfter:              time.Now().Add(24 * time.Hour),
+		KeyUsage:              x509.KeyUsageDigitalSignature,
+		ExtKeyUsage:           []x509.ExtKeyUsage{x509.ExtKeyUsageServerAuth},
+		BasicConstraintsValid: true,
+	}
+	der, err := x509.CreateCertificate(rand.Reader, tmpl, tmpl, pub, priv)
+	if err != nil {
+		return tls.Certificate{}, err
+	}
+	return tls.Certificate{Certificate: [][]byte{der}, PrivateKey: priv}, nil
+}
+
+// ── restricted-cone NAT simulator ───────────────────────────────────────────
+
+// filteredConn is a UDP socket that drops inbound datagrams from a source the
+// local app has not sent to — the restricted-cone NAT rule. Translation is
+// identity (the app's own socket is the "external" address), which is all a
+// same-host simulation needs: the pinhole semantics are what matter.
+type filteredConn struct {
+	u *net.UDPConn
+
+	mu      sync.Mutex
+	allowed map[string]bool
+}
+
+func newFiltered(t *testing.T) *filteredConn {
+	t.Helper()
+	u, err := net.ListenUDP("udp", &net.UDPAddr{IP: net.IPv4(127, 0, 0, 1)})
+	if err != nil {
+		t.Fatal(err)
+	}
+	f := &filteredConn{u: u, allowed: map[string]bool{}}
+	t.Cleanup(func() { _ = u.Close() })
+	return f
+}
+
+func (f *filteredConn) port() int { return f.u.LocalAddr().(*net.UDPAddr).Port }
+
+func (f *filteredConn) WriteTo(p []byte, addr net.Addr) (int, error) {
+	f.mu.Lock()
+	f.allowed[addr.String()] = true
+	f.mu.Unlock()
+	return f.u.WriteTo(p, addr)
+}
+
+// ReadFrom drops any datagram whose source the app has not sent to, looping
+// until one is admitted or the deadline fires.
+func (f *filteredConn) ReadFrom(p []byte) (int, net.Addr, error) {
+	for {
+		n, addr, err := f.u.ReadFrom(p)
+		if err != nil {
+			return 0, nil, err
+		}
+		f.mu.Lock()
+		ok := f.allowed[addr.String()]
+		f.mu.Unlock()
+		if ok {
+			return n, addr, nil
+		}
+	}
+}
+
+func (f *filteredConn) Close() error                       { return f.u.Close() }
+func (f *filteredConn) LocalAddr() net.Addr                { return f.u.LocalAddr() }
+func (f *filteredConn) SetDeadline(t time.Time) error      { return f.u.SetDeadline(t) }
+func (f *filteredConn) SetReadDeadline(t time.Time) error  { return f.u.SetReadDeadline(t) }
+func (f *filteredConn) SetWriteDeadline(t time.Time) error { return f.u.SetWriteDeadline(t) }
+
+// ── scenarios ───────────────────────────────────────────────────────────────
+
+// TestWANPunchThroughRestrictedConeNAT drives the caller's WAN stage against a
+// node behind a second restricted-cone NAT sim: the caller's spray opens its own
+// pinhole toward the node, the node's spray opens its pinhole toward the caller,
+// and the QUIC direct link completes end to end with bytes echoed back.
+func TestWANPunchThroughRestrictedConeNAT(t *testing.T) {
+	key := testHostKey(t)
+	pub := key.Public().(ed25519.PublicKey)
+
+	callerPC := newFiltered(t)
+	nodePC := newFiltered(t)
+	// The node learns the caller's candidate over punch signalling (exercised
+	// elsewhere); here the harness hands it over directly.
+	callerCandidate := &net.UDPAddr{IP: net.IPv4(127, 0, 0, 1), Port: callerPC.port()}
+	node := startSim(t, key, "", nodePC, []*net.UDPAddr{callerCandidate}, echoBackend)
+
+	var out strings.Builder
+	ctx, cancel := context.WithTimeout(context.Background(), 10*time.Second)
+	defer cancel()
+	err := Run(ctx, Config{
+		Relay: "relay", Target: "tunn.sh+gpu", Port: "22", SSH: []string{"false"},
+		HeadStart: 50 * time.Millisecond, WanWindow: 3 * time.Second,
+		Stdin: strings.NewReader("wan\n"), Stdout: &out, Log: io.Discard,
+		newSocket: func() (net.PacketConn, error) { return callerPC, nil },
+		learnPeer: func(context.Context) (peer, error) {
+			return peer{
+				wan:     true,
+				hostPub: pub,
+				cands:   []proto.Candidate{{Type: "srflx", Host: "127.0.0.1", Port: node.port}},
+			}, nil
+		},
+		startRelayFn: func(context.Context, chan<- *winner) {},
+	})
+	if err != nil {
+		t.Fatalf("Run: %v", err)
+	}
+	if out.String() != "wan\n" {
+		t.Fatalf("WAN echo = %q, want %q", out.String(), "wan\n")
+	}
+}
+
+// TestHostKeyPinRejectsImpostor proves the caller never completes a QUIC link to
+// a node whose certificate does not match the host key learned over the relay:
+// the direct leg is rejected and the relay fallback is used.
+func TestHostKeyPinRejectsImpostor(t *testing.T) {
+	node := startTestNode(t, testHostKey(t), "", echoBackend)
+	impostorKey := testHostKey(t) // a key the node does NOT have
+	resp := punchRespJSON(authKeyLine(t, impostorKey), "host", "127.0.0.1", node.port)
+	ssh, log := writeFakeSSH(t, resp, true)
+
+	var out strings.Builder
+	ctx, cancel := context.WithTimeout(context.Background(), 10*time.Second)
+	defer cancel()
+	err := Run(ctx, Config{
+		Relay: "relay", Target: "tunn.sh+gpu", Port: "22",
+		SSH: []string{ssh}, CacheDir: t.TempDir(), StunPrimary: "off",
+		Stdin: strings.NewReader("hi\n"), Stdout: &out, Log: io.Discard,
+		HeadStart: 50 * time.Millisecond,
+	})
+	if err != nil {
+		t.Fatalf("Run: %v", err)
+	}
+	if !strings.Contains(out.String(), "SSH-2.0-fake") {
+		t.Fatalf("expected the relay fallback, got %q", out.String())
+	}
+	if l := readLog(t, log); !strings.Contains(l, "-W") {
+		t.Errorf("the relay fallback did not run; invocations:\n%s", l)
+	}
+}
+
+// TestHostKeyPinAcceptsTrueNode proves the pin is not blanket-rejecting: the
+// same setup with the node's real host key completes over QUIC.
+func TestHostKeyPinAcceptsTrueNode(t *testing.T) {
+	key := testHostKey(t)
+	node := startTestNode(t, key, "", echoBackend)
+	resp := punchRespJSON(node.hostKeyLine, "host", "127.0.0.1", node.port)
+	ssh, log := writeFakeSSH(t, resp, true)
+
+	var out strings.Builder
+	err := Run(context.Background(), Config{
+		Relay: "relay", Target: "tunn.sh+gpu", Port: "22",
+		SSH: []string{ssh}, CacheDir: t.TempDir(), StunPrimary: "off",
+		Stdin: strings.NewReader("hi\n"), Stdout: &out, Log: io.Discard,
+		HeadStart: 3 * time.Second,
+	})
+	if err != nil {
+		t.Fatalf("Run: %v", err)
+	}
+	if out.String() != "hi\n" {
+		t.Fatalf("echo = %q", out.String())
+	}
+	if strings.Contains(readLog(t, log), "-W") {
+		t.Error("the relay ran though the pinned node should have answered")
+	}
+}
+
+// ── symmetric-NAT detection (STUN) ──────────────────────────────────────────
+
+// TestGatherStunSymmetric: two STUN servers reporting different mappings (a
+// per-destination NAT) yields symmetric=true and no srflx candidate, so the
+// caller skips WAN punching; agreeing servers yield a srflx.
+func TestGatherStunSymmetric(t *testing.T) {
+	a := startLyingStun(t, 41000)
+	b := startLyingStun(t, 41001)
+
+	r := newStunRunner(t, a.String(), b.String())
+	ctx, cancel := context.WithTimeout(context.Background(), 3*time.Second)
+	defer cancel()
+	srflx, symmetric := r.gatherStun(ctx)
+	if !symmetric {
+		t.Fatalf("expected symmetric NAT, got srflx=%+v symmetric=%v", srflx, symmetric)
+	}
+	if srflx != nil {
+		t.Fatalf("a symmetric NAT must not advertise a srflx, got %+v", srflx)
+	}
+
+	// The same server twice: non-symmetric, with a srflx.
+	r2 := newStunRunner(t, a.String(), a.String())
+	ctx2, cancel2 := context.WithTimeout(context.Background(), 3*time.Second)
+	defer cancel2()
+	srflx2, symmetric2 := r2.gatherStun(ctx2)
+	if symmetric2 {
+		t.Fatal("one server cannot be symmetric")
+	}
+	if srflx2 == nil || srflx2.Type != "srflx" {
+		t.Fatalf("expected a srflx candidate, got %+v", srflx2)
+	}
+}
+
+// newStunRunner builds a runner with a bound UDP socket and the demux read loop
+// running, so gatherStun can STUN against the given servers.
+func newStunRunner(t *testing.T, primary, secondary string) *runner {
+	t.Helper()
+	pc, err := net.ListenUDP("udp", &net.UDPAddr{IP: net.IPv4(127, 0, 0, 1)})
+	if err != nil {
+		t.Fatal(err)
+	}
+	closed := make(chan struct{})
+	t.Cleanup(func() {
+		close(closed)
+		_ = pc.Close()
+	})
+	r := &runner{cfg: Config{StunPrimary: primary, StunSecondary: secondary}, count: newCounter(), pc: pc}
+	r.stunCh = make(chan datagram, 32)
+	r.quicCh = make(chan datagram, 32)
+	r.stunPC = &chanConn{pc: pc, ch: r.stunCh, closed: closed}
+	go r.readLoop()
+	return r
+}
+
+// startLyingStun starts a STUN endpoint on 127.0.0.1:port that reports every
+// request's source as 127.0.0.1:port (a fixed forged mapping), so two of them
+// disagree and simulate a symmetric NAT.
+func startLyingStun(t *testing.T, port int) *net.UDPAddr {
+	t.Helper()
+	pc, err := net.ListenUDP("udp", &net.UDPAddr{IP: net.IPv4(127, 0, 0, 1), Port: port})
+	if err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(func() { _ = pc.Close() })
+	go func() {
+		buf := make([]byte, 1500)
+		for {
+			n, from, err := pc.ReadFromUDP(buf)
+			if err != nil {
+				return
+			}
+			msg, err := stun.Decode(buf[:n])
+			if err != nil || msg.Type != stun.BindingRequest {
+				continue
+			}
+			mapped := netip.AddrPortFrom(netip.AddrFrom4([4]byte{127, 0, 0, 1}), uint16(port))
+			_, _ = pc.WriteToUDP(stun.EncodeBindingResponse(msg.TransactionID, mapped), from)
+		}
+	}()
+	return pc.LocalAddr().(*net.UDPAddr)
+}
