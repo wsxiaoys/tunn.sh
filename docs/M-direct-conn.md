@@ -120,22 +120,28 @@ with the relay untouched as the floor.
 - Bare-`ssh` callers do **not** participate: they cannot run `tunn dial`, so
   they stay on the relay.
 
-### 5c. Control-plane additions (the only two new messages)
+### 5c. Control-plane additions (one field + one command)
 
 The node learns its own LAN addresses (it enumerates its interfaces,
-`net.Interfaces`). Rung 1 adds exactly **two** control messages — metadata, never
-LAN bytes. The relay stores and serves them: **a directory, not a data path.**
+`net.Interfaces`) and binds its direct listener **before** dialling the relay, so
+the port is known at hello time. Rung 1 adds one field and one command —
+metadata, never LAN bytes. The relay is a directory, not a data path.
 
-**1. Report — node → relay**, on the node's existing `tunn.sh` subsystem control
-stream (alongside `hello`/`welcome`; `internal/proto/proto.go`):
+**1. Report — node → relay**, as a new field on the existing **`hello`** message
+(`internal/proto/proto.go`):
 
 ```
-{"type":"endpoints","endpoints":[{"host":"192.168.1.20","port":2222},{"host":"10.8.0.3","port":2222}]}
+{"type":"hello","version":1,"host_key":"ssh-ed25519 …","platform":"linux/amd64",
+ "streams":["ssh","web"],"endpoints":[{"host":"192.168.1.20","port":2222},{"host":"10.8.0.3","port":2222}]}
 ```
 
-New `endpoints` `Msg` type + `Endpoints []Endpoint` field
-(`Endpoint{host, port}`). Sent after `welcome`, re-sent whenever interfaces or
-the listener port change. The relay keeps the latest set per node.
+New `Msg` field `Endpoints []Endpoint` (`Endpoint{host, port}`). It is part of the
+node's self-description at connect time; the relay stores it for the life of the
+session and drops it on disconnect. **No separate message is needed:** the
+endpoint changes that matter (the primary LAN IP changing, an interface going
+down) also drop the node→relay control connection, so the node reconnects and
+re-`hello`s. A live refresh message is deferred — it would only cover a
+*secondary* interface changing without dropping the control connection.
 
 **2. Discover — caller → relay**, a new command (`ssh tunn.sh endpoints <name>`),
 dispatched like the existing ones (`internal/server/server.go:353`):
@@ -447,7 +453,7 @@ So rung 2 does **not** force leaving Fly.
 - **`tunn dial` is a `ProxyCommand` pipe**; `ssh tunn.sh+<name>` is unchanged.
 - **Bare-`ssh` callers are untouched** and always have the relay.
 - **`tunn dial` is built in Rung 1** (§5, §7): `ProxyCommand` pipe + LAN direct leg + relay fallback.
-- **Rung 1 adds exactly two control messages** (§5c): node→relay `endpoints` report, caller→relay `ssh tunn.sh endpoints <name>` query (JSON `{host,port}`).
+- **Rung 1 control plane: one `hello` field + one command** (§5c): `Endpoints []Endpoint` on `hello`, and `ssh tunn.sh endpoints <name>` (`{host,port}` JSON). No separate report message — endpoint changes that matter also drop the control connection and re-`hello`.
 - **The relay leg is the existing SSH `direct-tcpip` path — no new relay protocol** (§7b).
 - **Rung 1's LAN leg may be TCP (no new protocol)**; the WAN leg is QUIC/UDP and its wire format is deferred (§7c, §7d, §8).
 - **WAN direct leg is ed25519-only by default**; other room key types keep the relay (§7d).
