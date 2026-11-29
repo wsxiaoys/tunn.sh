@@ -90,10 +90,15 @@ punching" as one later milestone.
 
 ---
 
-## 5. Rung 1 — LAN direct
+## 5. Rung 1 — LAN direct (deliverable: `tunn dial`)
 
 **Goal:** when caller and node share a LAN/VPC/host, connect directly and never
 touch the relay.
+
+**Deliverable:** this rung builds **`tunn dial`** — the `ProxyCommand` agent, its
+LAN direct leg, and its relay fallback (its data plane is §7). Done when
+`ssh tunn.sh+<node>` between two LAN nodes stops carrying data on the relay,
+with the relay untouched as the floor.
 
 ### 5a. Candidates
 
@@ -213,11 +218,12 @@ rung 3/4. Do not try to "fix" it client-side.
 
 ---
 
-## 7. `tunn dial` — data plane
+## 7. `tunn dial` — data plane (built in Rung 1)
 
 `tunn dial` is a **byte-transparent `ProxyCommand`**: OpenSSH execs it and talks
-to its `stdin`/`stdout`; `tunn dial` never parses those bytes. Two hops matter,
-and only the relay hop is real today.
+to its `stdin`/`stdout`; `tunn dial` never parses those bytes. The pipe (§7a) is
+fixed; the relay leg (§7b) and the **LAN direct leg (§7c) are Rung 1**; the WAN
+direct leg (§7d) is deferred.
 
 ### 7a. `tunn dial` ↔ OpenSSH (fixed)
 
@@ -261,25 +267,36 @@ Consequences:
   `tunn dial ↔ relay` leg; it never removes it, so the fallback needs no new code
   path on the relay.
 
-### 7c. `tunn dial` ↔ node direct leg (provisional — not designed here)
+### 7c. `tunn dial` ↔ node — LAN direct leg (Rung 1)
 
-Rungs 1–2 replace the relay leg with a direct link. Only the decisions are fixed
-now; the wire format is deliberately left open:
+- `tunn dial` reads the target's **host candidates** from the directory (§5c),
+  tries each (short timeout, probed in parallel), and on the first that answers
+  pipes the inner-SSH bytes to the node directly.
+- The node's listener accepts the connection and hands it to `innerServer` —
+  **no new wire protocol**: the caller's SSH handshake is the first thing on the
+  stream, exactly as on a relayed stream (§7a).
+- The leg is a plain **TCP** connection to the candidate
+  (`net.Dial("tcp", cand)`) for Rung 1; no new framing, no QUIC.
+- **Fallback:** if no candidate answers, it falls through to §7b's relay leg.
 
-- **Transport is QUIC over UDP** (see §8) — required because rung 2 must punch
-  and TCP cannot. It is **node↔node only**; it never terminates on Fly, and the
-  central relay stays TCP.
-- **One stream per pipe**, carrying the same inner-SSH bytes as §7b, so the
-  OpenSSH pipe and the node's `innerServer` are identical on either path.
-- **Key type:** the relay leg has no restriction (plain SSH auth); the direct leg
-  needs a static X25519 for its link, which is only clean for **ed25519** room
-  keys. Non-ed25519 members simply stay on the relay (additive) — mirroring
-  `M-wireguard.md` §4 and the web-device path (`internal/web/web.go:263`). If
-  that eligibility is too narrow, a room-key **signature** over the handshake
-  (any key type) is the escape hatch.
+### 7d. `tunn dial` ↔ node — WAN direct leg (deferred, rung 2+)
 
-Everything else — ALPN, handshake, framing, migration — is **deferred**; §8
-records why QUIC, not how.
+Reaching a peer behind NAT differs from LAN only in *how the path is found*
+(punching, §6); the *shape* is the same — pipe the inner-SSH bytes to the node's
+listener. What the WAN leg adds, and what is **deliberately not designed here**:
+
+- **Transport becomes QUIC/UDP** — punching requires UDP and TCP cannot (§8). It
+  is **node↔node only**; it never terminates on Fly, and the central relay stays
+  TCP.
+- **Candidate types** (srflx) and simultaneous-send signalling over the relay
+  (§6).
+- **Link auth** beyond LAN: a static X25519 needs an **ed25519** room key. The
+  node is always ed25519 (`internal/node/sshd.go:203`) so the caller can pin it;
+  the caller is ed25519-only by default (mirrors `M-wireguard.md` §4 and the
+  web-device path `internal/web/web.go:263`). Non-ed25519 members stay on the
+  relay (additive).
+
+Wire format (ALPN, framing, migration) is **TBD**; §8 records why QUIC, not how.
 
 ---
 
@@ -300,10 +317,11 @@ open is unreliable and widely blocked) and **connection migration** (survives
 Wi-Fi ↔ 5G / VPN-node changes). If the roadmap includes rung 2, the data
 transport must be UDP-based.
 
-**Decision:** because rung 2 will happen, use **QUIC as the direct data
-transport from the start**, including for rung 1. Running QUIC on a LAN is
-fine, and it avoids throwing away a TCP data plane later. (Rejected: TCP for
-rung 1 then swap — it forces a rewrite and TCP can never punch.)
+**Decision:** Rung 1's LAN leg may be plain **TCP** — it needs no new protocol
+(§7c). The **WAN leg (rung 2) must be QUIC/UDP**, because punching needs UDP and
+TCP cannot. Unifying LAN and WAN on QUIC later is optional; the LAN TCP path is
+small and can coexist (or move to QUIC) when rung 2 lands. Settled now: the WAN
+direct link is UDP-based, and the central relay stays TCP.
 
 **(B) Carrying a user's UDP traffic** (DNS, games, QUIC, mosh) is a separate
 feature, unrelated to (A):
@@ -386,9 +404,10 @@ So rung 2 does **not** force leaving Fly.
 - **Central relay stays TCP**; only a UDP *data* relay would need UDP.
 - **`tunn dial` is a `ProxyCommand` pipe**; `ssh tunn.sh+<name>` is unchanged.
 - **Bare-`ssh` callers are untouched** and always have the relay.
-- **`tunn dial` reaches the relay with the existing SSH `direct-tcpip` path — no new relay protocol** (§7b).
-- **The direct leg is a provisional QUIC alternative** (§7c); its wire format is deferred.
-- **Direct leg is ed25519-only by default**; other room key types keep the relay (§7c).
+- **`tunn dial` is built in Rung 1** (§5, §7): `ProxyCommand` pipe + LAN direct leg + relay fallback.
+- **The relay leg is the existing SSH `direct-tcpip` path — no new relay protocol** (§7b).
+- **Rung 1's LAN leg may be TCP (no new protocol)**; the WAN leg is QUIC/UDP and its wire format is deferred (§7c, §7d, §8).
+- **WAN direct leg is ed25519-only by default**; other room key types keep the relay (§7d).
 
 ## 14. Related
 
