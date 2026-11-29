@@ -412,6 +412,8 @@ func (s *Server) handleSession(sess ssh.Session) {
 		code = s.cmdPunch(sess, args[1:])
 	case "relay":
 		code = s.cmdRelay(sess, args[1:])
+	case "diag":
+		code = s.cmdDiag(sess, args[1:])
 	case "help", "--help", "-h":
 		s.writeHelp(sess)
 	default:

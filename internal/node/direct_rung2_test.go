@@ -110,7 +110,7 @@ func quicSSH(t *testing.T, conn *quic.Conn, token string, hostPub ssh.PublicKey,
 	if err != nil {
 		t.Fatalf("open stream: %v", err)
 	}
-	if err := proto.WriteDirectHello(st, token, false); err != nil {
+	if err := proto.WriteDirectHello(st, token, 0); err != nil {
 		return nil, err
 	}
 	if _, err := proto.ReadDirectAck(st); err != nil {

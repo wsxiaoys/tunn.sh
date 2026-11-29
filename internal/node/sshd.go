@@ -18,6 +18,7 @@ import (
 	"github.com/flynn/noise"
 	"golang.org/x/crypto/ssh"
 
+	"tunn.sh/internal/diag"
 	"tunn.sh/internal/proto"
 	"tunn.sh/internal/resume"
 	"tunn.sh/internal/webnoise"
@@ -214,9 +215,22 @@ func (s *innerServer) serveStream(c net.Conn) {
 		s.servePunch(c)
 	case proto.StreamRelay:
 		s.serveRelay(c)
+	case proto.StreamDiag:
+		s.serveDiag(c)
 	default:
 		c.Close()
 	}
+}
+
+// serveDiag handles one StreamDiag stream (the central-relay route to the
+// node's diagnostic handler): the node runs the internal/diag protocol on the
+// stream — echo pings and bounded bandwidth phases — with no inner SSH session.
+// The same handler serves a direct QUIC leg (DirectFlagDiag) and a peer-relay
+// leg, so diagnostics are uniform across every route. The session is bounded by
+// diag.MaxSession and each bandwidth phase by diag.MaxPhase.
+func (s *innerServer) serveDiag(c net.Conn) {
+	defer c.Close()
+	_ = diag.Serve(c)
 }
 
 // servePunch handles one StreamPunch stream: the node reads the caller's

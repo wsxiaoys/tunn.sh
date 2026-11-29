@@ -129,50 +129,51 @@ func TestPunchSignalingJSON(t *testing.T) {
 	}
 }
 
-// The direct-link preface carries a token and a resume flag (version 3) and its
-// ack echoes the flag; an empty token (a LAN dial) is unambiguous, a version-2
-// preface (an old caller) is still read with resume false, and a bad
+// The direct-link preface carries a token and a flags byte (version 3) and its
+// ack echoes the flags; an empty token (a LAN dial) is unambiguous, a version-2
+// preface (an old caller) is still read with flags 0, and a bad
 // magic/version/over-long token is rejected.
 func TestDirectPrefaceRoundTrip(t *testing.T) {
+	flagSets := []byte{0, DirectFlagResume, DirectFlagDiag, DirectFlagResume | DirectFlagDiag}
 	for _, tok := range []string{"", "abc123", strings.Repeat("t", MaxDirectToken)} {
-		for _, res := range []bool{false, true} {
+		for _, flags := range flagSets {
 			var buf bytes.Buffer
-			if err := WriteDirectHello(&buf, tok, res); err != nil {
-				t.Fatalf("token %q resume %v: write: %v", tok, res, err)
+			if err := WriteDirectHello(&buf, tok, flags); err != nil {
+				t.Fatalf("token %q flags %d: write: %v", tok, flags, err)
 			}
-			got, gotRes, err := ReadDirectHello(&buf)
-			if err != nil || got != tok || gotRes != res {
-				t.Fatalf("ReadDirectHello = %q,%v,%v; want %q,%v", got, gotRes, err, tok, res)
+			got, gotFlags, err := ReadDirectHello(&buf)
+			if err != nil || got != tok || gotFlags != flags {
+				t.Fatalf("ReadDirectHello = %q,%d,%v; want %q,%d", got, gotFlags, err, tok, flags)
 			}
 		}
 	}
 
-	for _, res := range []bool{false, true} {
+	for _, flags := range flagSets {
 		var buf bytes.Buffer
-		if err := WriteDirectAck(&buf, res); err != nil {
+		if err := WriteDirectAck(&buf, flags); err != nil {
 			t.Fatal(err)
 		}
 		if buf.Len() != len(DirectMagic)+2 || buf.Bytes()[len(DirectMagic)] != DirectVersion3 {
 			t.Fatalf("ack wire = %q", buf.Bytes())
 		}
-		gotRes, err := ReadDirectAck(&buf)
-		if err != nil || gotRes != res {
-			t.Fatalf("ReadDirectAck = %v,%v; want %v", gotRes, err, res)
+		gotFlags, err := ReadDirectAck(&buf)
+		if err != nil || gotFlags != flags {
+			t.Fatalf("ReadDirectAck = %d,%v; want %d", gotFlags, err, flags)
 		}
 	}
 
-	// A legacy version-2 hello and ack (no flags byte) are read with resume
-	// false, so an old caller is served unchanged.
+	// A legacy version-2 hello and ack (no flags byte) are read with flags 0,
+	// so an old caller is served unchanged.
 	legacy := append([]byte(DirectMagic), DirectVersion2, 0x00, 0x03)
 	legacy = append(legacy, "tok"...)
-	if got, res, err := ReadDirectHello(bytes.NewReader(legacy)); err != nil || got != "tok" || res {
-		t.Fatalf("legacy hello = %q,%v,%v; want tok,false,nil", got, res, err)
+	if got, flags, err := ReadDirectHello(bytes.NewReader(legacy)); err != nil || got != "tok" || flags != 0 {
+		t.Fatalf("legacy hello = %q,%d,%v; want tok,0,nil", got, flags, err)
 	}
-	if res, err := ReadDirectAck(bytes.NewReader(append([]byte(DirectMagic), DirectVersion2))); err != nil || res {
-		t.Fatalf("legacy ack = %v,%v; want false,nil", res, err)
+	if flags, err := ReadDirectAck(bytes.NewReader(append([]byte(DirectMagic), DirectVersion2))); err != nil || flags != 0 {
+		t.Fatalf("legacy ack = %d,%v; want 0,nil", flags, err)
 	}
 
-	if err := WriteDirectHello(&bytes.Buffer{}, strings.Repeat("t", MaxDirectToken+1), false); !errors.Is(err, ErrDirectPreface) {
+	if err := WriteDirectHello(&bytes.Buffer{}, strings.Repeat("t", MaxDirectToken+1), 0); !errors.Is(err, ErrDirectPreface) {
 		t.Errorf("over-long token: err = %v; want ErrDirectPreface", err)
 	}
 	for _, c := range []string{

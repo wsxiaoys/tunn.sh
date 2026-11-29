@@ -116,6 +116,13 @@ const (
 	// back (RelayControlResp). A node advertises it in its hello only when its
 	// direct listener is enabled and it did not opt out (--no-relay).
 	StreamRelay = "relay"
+	// StreamDiag is an active diagnostic session: the server opens one to a
+	// node and proxies the caller's bytes to it, and the node serves the
+	// internal/diag protocol (echo pings and bounded bandwidth phases) on it —
+	// no inner SSH session. It is served identically over the central relay
+	// (this stream), a direct QUIC leg (DirectFlagDiag) and a peer-relay leg,
+	// so one node handler gives uniform diagnostics on every route.
+	StreamDiag = "diag"
 )
 
 // ResumeTargetPrefix marks a relayed `ssh -W` target whose node stream must be
@@ -369,17 +376,28 @@ const DirectVersion2 = 2
 // after the version, so a caller declares explicitly how it will speak the
 // inner stream instead of the node sniffing the first bytes against a timer
 // (which a high-latency link outpaced). DirectFlagResume means the caller
-// writes the ET resume magic as the first bytes after the ack. The flag rides
-// both directions: the node echoes the caller's request in the ack, and on the
-// in-room peer-relay path the relay R copies the caller's flag into the ack it
-// sends the target B, so B routes the resumed session without a timer too. A
-// reader accepts version 2 (no flags) and version 3 alike, so an old caller's
-// version-2 preface is served unchanged.
+// writes the ET resume magic as the first bytes after the ack; DirectFlagDiag
+// means it writes the internal/diag protocol there instead of an SSH session.
+// The flags ride both directions: the node echoes the caller's request in the
+// ack, and on the in-room peer-relay path the relay R copies the caller's flags
+// into the ack it sends the target B, so B routes the session without a timer
+// too. A reader accepts version 2 (no flags) and version 3 alike, so an old
+// caller's version-2 preface is served unchanged, and an ack it cannot answer
+// carries no flag bit (a pre-diag node or relay echoes 0), so a caller detects
+// an unsupported peer immediately.
 const DirectVersion3 = 3
 
 // DirectFlagResume is the resume bit in a version-3 hello or ack: the sender's
 // peer will speak the ET resume magic as the first inner-stream bytes.
 const DirectFlagResume = 1
+
+// DirectFlagDiag is the diagnostic bit in a version-3 hello or ack: the sender
+// will speak the internal/diag protocol as the first inner-stream bytes (an
+// echo-ping and bandwidth session), so the node routes the stream straight to
+// its diagnostic handler and never to the inner sshd. A caller asks with it in
+// the hello and learns whether the peer supports diagnostics from the same bit
+// in the ack.
+const DirectFlagDiag = 1 << 1
 
 // MaxDirectToken bounds the punch token a rung-2 preface may carry (the tokens
 // are 16–32 random bytes; the cap is generous, but finite).
@@ -387,14 +405,11 @@ const MaxDirectToken = 128
 
 // WriteDirectHello writes the caller's direct-link preface: the magic, version
 // 3, the flags byte, and the token (length-prefixed so an empty token is
-// unambiguous). resume sets DirectFlagResume.
-func WriteDirectHello(w io.Writer, token string, resume bool) error {
+// unambiguous). flags carries DirectFlagResume and/or DirectFlagDiag, the way
+// the caller will speak the inner stream.
+func WriteDirectHello(w io.Writer, token string, flags byte) error {
 	if len(token) > MaxDirectToken {
 		return fmt.Errorf("%w: token too long", ErrDirectPreface)
-	}
-	var flags byte
-	if resume {
-		flags = DirectFlagResume
 	}
 	b := make([]byte, 0, len(DirectMagic)+4+len(token))
 	b = append(b, DirectMagic...)
@@ -405,85 +420,80 @@ func WriteDirectHello(w io.Writer, token string, resume bool) error {
 }
 
 // ReadDirectHello reads and validates a direct-link preface, returning its
-// token and whether the caller asked to speak through the resume engine. A
-// version-2 preface (an old caller) carries no flags, so resume is false. A
-// wrong magic, an unsupported version, or an over-long token is
-// ErrDirectPreface.
-func ReadDirectHello(r io.Reader) (token string, resume bool, err error) {
+// token and the caller's flags (DirectFlagResume / DirectFlagDiag). A
+// version-2 preface (an old caller) carries no flags, so flags is 0. A wrong
+// magic, an unsupported version, or an over-long token is ErrDirectPreface.
+func ReadDirectHello(r io.Reader) (token string, flags byte, err error) {
 	var head [len(DirectMagic) + 1]byte
 	if _, err = io.ReadFull(r, head[:]); err != nil {
-		return "", false, err
+		return "", 0, err
 	}
 	if string(head[:len(DirectMagic)]) != DirectMagic {
-		return "", false, ErrDirectPreface
+		return "", 0, ErrDirectPreface
 	}
-	var flags byte
 	switch v := int(head[len(DirectMagic)]); v {
 	case DirectVersion2:
 	case DirectVersion3:
 		var f [1]byte
 		if _, err = io.ReadFull(r, f[:]); err != nil {
-			return "", false, err
+			return "", 0, err
 		}
 		flags = f[0]
 	default:
-		return "", false, fmt.Errorf("%w: unsupported version %d", ErrDirectPreface, v)
+		return "", 0, fmt.Errorf("%w: unsupported version %d", ErrDirectPreface, v)
 	}
 	var lb [2]byte
 	if _, err = io.ReadFull(r, lb[:]); err != nil {
-		return "", false, err
+		return "", 0, err
 	}
 	n := int(lb[0])<<8 | int(lb[1])
 	if n > MaxDirectToken {
-		return "", false, fmt.Errorf("%w: token too long", ErrDirectPreface)
+		return "", 0, fmt.Errorf("%w: token too long", ErrDirectPreface)
 	}
 	if n > 0 {
 		tok := make([]byte, n)
 		if _, err = io.ReadFull(r, tok); err != nil {
-			return "", false, err
+			return "", 0, err
 		}
 		token = string(tok)
 	}
-	return token, flags&DirectFlagResume != 0, nil
+	return token, flags, nil
 }
 
 // WriteDirectAck writes the node's (or the relay's) answer to a direct-link
-// preface: the magic, version 3, and the flags byte. resume tells the reader
-// its peer on this leg will speak the resume magic (used by the target B on a
-// peer-relay leg); on a plain direct leg the node echoes the caller's request.
-func WriteDirectAck(w io.Writer, resume bool) error {
-	var flags byte
-	if resume {
-		flags = DirectFlagResume
-	}
+// preface: the magic, version 3, and the flags byte. flags tells the reader how
+// its peer on this leg will speak the inner stream (echoed from the caller's
+// request on a plain direct leg; copied from the OTHER leg by the relay R, so
+// the target B learns the caller's intent); a peer that cannot serve a flagged
+// stream leaves the bit clear.
+func WriteDirectAck(w io.Writer, flags byte) error {
 	_, err := w.Write(append([]byte(DirectMagic), DirectVersion3, flags))
 	return err
 }
 
-// ReadDirectAck reads and validates a direct-link ack, returning whether the
-// peer on this leg will speak the resume magic. A version-2 ack (an old node)
-// carries no flags, so resume is false.
-func ReadDirectAck(r io.Reader) (resume bool, err error) {
+// ReadDirectAck reads and validates a direct-link ack, returning the peer's
+// flags (DirectFlagResume / DirectFlagDiag). A version-2 ack (an old node)
+// carries no flags, so the result is 0.
+func ReadDirectAck(r io.Reader) (flags byte, err error) {
 	var head [len(DirectMagic) + 1]byte
 	if _, err = io.ReadFull(r, head[:]); err != nil {
-		return false, err
+		return 0, err
 	}
 	if string(head[:len(DirectMagic)]) != DirectMagic {
-		return false, ErrDirectPreface
+		return 0, ErrDirectPreface
 	}
-	var flags byte
 	switch v := int(head[len(DirectMagic)]); v {
 	case DirectVersion2:
 	case DirectVersion3:
 		var f [1]byte
 		if _, err = io.ReadFull(r, f[:]); err != nil {
-			return false, err
+			return 0, err
 		}
 		flags = f[0]
 	default:
-		return false, fmt.Errorf("%w: unsupported version %d", ErrDirectPreface, v)
+		return 0, fmt.Errorf("%w: unsupported version %d", ErrDirectPreface, v)
 	}
-	return flags&DirectFlagResume != 0, nil
+	return flags, nil
 }
 
 // DirectALPN is the ALPN the rung-2 direct link negotiates, versioned so a
