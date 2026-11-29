@@ -325,6 +325,29 @@ func TestCandidatesRefresh(t *testing.T) {
 	if host == 0 {
 		t.Fatalf("refresh carried no host candidates: %+v", m.Candidates)
 	}
+	// STUN is off in this listener, so the refresh names the disabled class.
+	if m.NAT != stun.NATDisabled {
+		t.Fatalf("refresh NAT = %q, want %q", m.NAT, stun.NATDisabled)
+	}
+}
+
+// A STUN-disabled listener reports NATDisabled from the start (before any
+// gather), and a STUN-driven NAT change counts as a publish-worthy change.
+func TestNATClass(t *testing.T) {
+	srv := newInnerServer(hostKey(t), "")
+	dl := startDirect2(t, srv, StunConfig{Primary: "off"})
+	if got := dl.natClass(); got != stun.NATDisabled {
+		t.Fatalf("disabled listener natClass = %q, want %q", got, stun.NATDisabled)
+	}
+	if dl.setNAT(stun.NATDisabled) {
+		t.Fatal("setting the same class should not count as a change")
+	}
+	if !dl.setNAT(stun.NATCone) {
+		t.Fatal("changing the class should count as a change")
+	}
+	if got := dl.natClass(); got != stun.NATCone {
+		t.Fatalf("natClass = %q, want %q", got, stun.NATCone)
+	}
 }
 
 // The STUN client view of the shared socket gets its Binding responses: a Bind

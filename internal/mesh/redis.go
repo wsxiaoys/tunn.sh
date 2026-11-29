@@ -105,6 +105,11 @@ type nodeLease struct {
 	// reports none, and an old edge that never reads it, both round-trip
 	// unchanged.
 	Candidates []proto.Candidate `json:"candidates,omitempty"`
+	// NAT is the node's NAT classification (internal/stun taxonomy), so an edge
+	// other than the holder shows `info` the same way. Additive and omitempty:
+	// a node that reported none, and an old edge that never reads it, both
+	// round-trip unchanged.
+	NAT string `json:"nat,omitempty"`
 	// PublicIP is the node's observed TCP source IP at its holding edge, so a
 	// peer-relay pick on any edge can detect a co-located relay behind a
 	// disjoint private subnet. Additive and omitempty: an edge that never
@@ -122,7 +127,7 @@ type nodeLease struct {
 // The byte and stream counters stay at the holding edge (advisory).
 func (l nodeLease) info(key, name string) NodeInfo {
 	return NodeInfo{Name: name, Key: key, HostKey: l.HostKey, Platform: l.Platform, Shell: l.Shell,
-		Kinds: l.Kinds, Since: l.Since, EdgeID: l.EdgeID, Region: l.Region}
+		Kinds: l.Kinds, NAT: l.NAT, Since: l.Since, EdgeID: l.EdgeID, Region: l.Region}
 }
 
 // Event types on tunn:events.
@@ -222,7 +227,7 @@ func newRedisDirectory(c *redis.Client, edgeID, edgeAddr, region string) *redisD
 
 func (d *redisDirectory) lease(n *Node, e epoch) nodeLease {
 	return nodeLease{EdgeID: d.edgeID, EdgeAddr: d.edgeAddr, Region: d.region, Epoch: e, Kinds: n.Kinds,
-		Candidates: n.Candidates(), PublicIP: n.PublicIP,
+		Candidates: n.Candidates(), NAT: n.NAT(), PublicIP: n.PublicIP,
 		Room: n.Room, HostKey: n.HostKey, Platform: n.Platform, Shell: n.Shell, Since: n.Since}
 }
 

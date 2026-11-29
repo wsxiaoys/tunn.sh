@@ -69,6 +69,13 @@ type Msg struct {
 	// when the node reports none; the server sanitizes them before storing.
 	// Additive: an old node omits it and an old server ignores it.
 	Candidates []Candidate `json:"candidates,omitempty"`
+	// NAT is the node's NAT classification for its direct socket, from the
+	// internal/stun taxonomy ("cone", "symmetric", "udp-blocked",
+	// "stun-timeout", "disabled", "unknown"), so the server and `info` can
+	// say why a node cannot WAN-punch instead of only showing an empty srflx.
+	// Additive and omitempty: an old node omits it (the server shows none)
+	// and an old server ignores it.
+	NAT string `json:"nat,omitempty"`
 
 	// welcome
 	Room      string `json:"room,omitempty"`
