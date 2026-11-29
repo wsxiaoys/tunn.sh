@@ -20,6 +20,12 @@ type nodeDirectory interface {
 	// holder returns the lease of node key when another edge, one with an
 	// inter-edge address, holds it; ok is false otherwise.
 	holder(key string) (l nodeLease, ok bool)
+	// updateLease rewrites the shared lease of node n (its candidates
+	// changed) under its current registration, so another edge reads the new
+	// set on its next lease read without the node reconnecting. It reports
+	// whether the lease was rewritten; a no-op where leases are not shared
+	// returns true.
+	updateLease(n *Node) bool
 	// elsewhere lists the nodes of roomID other edges hold, unnamed, from
 	// this edge's presence view; forget drops node key from it if
 	// its entry is the registration upTo or older, reporting a change.
@@ -70,6 +76,10 @@ func (d *localDirectory) get(roomID, key string) *Node {
 
 // holder is always false: in one process no other edge holds a node.
 func (d *localDirectory) holder(string) (nodeLease, bool) { return nodeLease{}, false }
+
+// updateLease is a no-op locally: in one process the node's in-memory
+// candidates are already the truth for every resolve.
+func (d *localDirectory) updateLease(*Node) bool { return true }
 
 // elsewhere is always empty: in one process no other edge holds a node.
 func (d *localDirectory) elsewhere(string) []NodeInfo { return nil }

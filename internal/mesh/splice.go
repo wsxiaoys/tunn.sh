@@ -47,19 +47,34 @@ func (t *Target) Serves(kind string) bool {
 	return slices.Contains(t.lease.Kinds, kind)
 }
 
-// Candidates returns the node's direct-link host candidates (ip:port): read
-// off the node when this edge holds it, else the lease the holding edge wrote
-// (so a caller on any edge resolves them). Empty when the node reports none.
-// It is metadata only — the relay never carries LAN bytes — so a caller can
-// try the candidates directly and fall back to the relay.
+// Candidates returns the node's current direct-link candidates (ip:port):
+// read off the node when this edge holds it (so a live refresh is seen at
+// once), else the lease the holding edge wrote (so a caller on any edge
+// resolves them). Empty when the node reports none. It is metadata only — the
+// relay never carries direct-link bytes — so a caller can try the candidates
+// directly and fall back to the relay.
 func (t *Target) Candidates() []proto.Candidate {
 	if t.node != nil {
-		return t.node.Candidates
+		return t.node.Candidates()
 	}
 	if t.lease != nil {
 		return t.lease.Candidates
 	}
 	return nil
+}
+
+// HostKey returns the node's inner SSH host key (authorized_keys format), for
+// a caller to pin the node's QUIC certificate on a direct link: read off the
+// node when this edge holds it, else the lease the holding edge wrote. Empty
+// when the node reported none.
+func (t *Target) HostKey() string {
+	if t.node != nil {
+		return t.node.HostKey
+	}
+	if t.lease != nil {
+		return t.lease.HostKey
+	}
+	return ""
 }
 
 func (t *Target) offline() error { return fmt.Errorf("%s: %w", t.host, ErrOffline) }
@@ -277,6 +292,14 @@ func (s *Stream) Relay(caller io.ReadWriteCloser, closeWrite func() error) {
 // Close ends a stream that will not be relayed (the caller went away
 // between Open and accepting its channel).
 func (s *Stream) Close() { abort(s.st) }
+
+// Read reads the node stream directly, for a bounded control exchange (the
+// punch signaling round trip) rather than a relayed session; Relay is the
+// usual path for a session. Write is its counterpart.
+func (s *Stream) Read(p []byte) (int, error) { return s.st.Read(p) }
+
+// Write writes the node stream directly, as Read does.
+func (s *Stream) Write(p []byte) (int, error) { return s.st.Write(p) }
 
 // relay copies caller ↔ st with the half-close semantics of one edge, on
 // both edges of a splice. yamux Close is a FIN: a caller's

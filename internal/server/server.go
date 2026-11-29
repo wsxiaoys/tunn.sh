@@ -373,6 +373,8 @@ func (s *Server) handleSession(sess ssh.Session) {
 		code = s.cmdSkill(sess)
 	case "resolve":
 		code = s.cmdResolve(sess, args[1:])
+	case "punch":
+		code = s.cmdPunch(sess, args[1:])
 	case "help", "--help", "-h":
 		s.writeHelp(sess)
 	default:

@@ -494,17 +494,25 @@ func TestSSHPresence(t *testing.T) {
 	}
 }
 
-// cleanCandidates keeps only usable host candidates: a peer-dialable IP, a
-// real port, the "host" type, and no loopback/link-local/unspecified/
-// multicast/CGNAT address.
+// cleanCandidates keeps only usable candidates: a peer-dialable IP, a real
+// port, a known type ("host" or "srflx"), and no loopback/link-local/
+// unspecified/multicast/CGNAT address. A "srflx" candidate must also be
+// globally routable, so a private (RFC 1918) or ULA address is dropped; only a
+// "host" candidate may be a LAN address.
 func TestCleanCandidates(t *testing.T) {
 	got := cleanCandidates([]proto.Candidate{
-		{Type: "host", Host: "192.168.1.20", Port: 2222},        // kept
-		{Type: "host", Host: "10.0.0.5", Port: 2222},            // kept
-		{Type: "host", Host: "fd00::1", Port: 2222},             // kept (ULA)
+		{Type: "host", Host: "192.168.1.20", Port: 2222},        // kept: LAN host
+		{Type: "host", Host: "10.0.0.5", Port: 2222},            // kept: LAN host
+		{Type: "host", Host: "fd00::1", Port: 2222},             // kept: ULA host
 		{Type: "host", Host: "100.128.0.1", Port: 2222},         // kept (just past CGNAT)
 		{Type: "host", Host: "::ffff:192.168.1.20", Port: 2222}, // kept, unmapped to a dup
-		{Type: "srflx", Host: "203.0.113.7", Port: 2222},        // dropped: type
+		{Type: "srflx", Host: "203.0.113.7", Port: 2222},        // kept: public srflx
+		{Type: "srflx", Host: "198.51.100.9", Port: 40000},      // kept: public srflx
+		{Type: "srflx", Host: "192.168.1.20", Port: 2222},       // dropped: private srflx
+		{Type: "srflx", Host: "10.0.0.5", Port: 2222},           // dropped: private srflx
+		{Type: "srflx", Host: "fd00::1", Port: 2222},            // dropped: ULA srflx
+		{Type: "srflx", Host: "100.64.0.1", Port: 2222},         // dropped: CGNAT
+		{Type: "relay", Host: "203.0.113.7", Port: 2222},        // dropped: unknown type
 		{Type: "host", Host: "127.0.0.1", Port: 2222},           // dropped: loopback
 		{Type: "host", Host: "::1", Port: 2222},                 // dropped: loopback v6
 		{Type: "host", Host: "169.254.1.1", Port: 2222},         // dropped: link-local
@@ -523,6 +531,8 @@ func TestCleanCandidates(t *testing.T) {
 		{Type: "host", Host: "10.0.0.5", Port: 2222},
 		{Type: "host", Host: "fd00::1", Port: 2222},
 		{Type: "host", Host: "100.128.0.1", Port: 2222},
+		{Type: "srflx", Host: "203.0.113.7", Port: 2222},
+		{Type: "srflx", Host: "198.51.100.9", Port: 40000},
 	}
 	if len(got) != len(want) {
 		t.Fatalf("cleanCandidates = %+v; want %+v", got, want)
@@ -578,5 +588,43 @@ func TestResolveReadsNodeCandidates(t *testing.T) {
 	got := tg.Candidates()
 	if len(got) != 1 || got[0].Host != "192.168.1.20" || got[0].Port != 2222 {
 		t.Fatalf("candidates = %+v", got)
+	}
+}
+
+// A live "candidates" control message replaces a node's candidates on the live
+// Node, so a resolving caller sees the new set without the node reconnecting.
+func TestCandidatesRefreshUpdatesNode(t *testing.T) {
+	f := newFixture(t)
+	n := connectHello(t, f.m, f.gpu, proto.Msg{Type: proto.TypeHello, Platform: "linux/amd64",
+		Streams:    []string{proto.StreamSSH, proto.StreamPunch},
+		Candidates: []proto.Candidate{{Type: "host", Host: "192.168.1.20", Port: 2222}}})
+	waitOnline(t, f.m, f.room, 1)
+	tg, err := f.m.Resolve(f.admin, "tunn.sh+gpu")
+	if err != nil || tg.node == nil {
+		t.Fatalf("resolve: %+v, %v", tg, err)
+	}
+	if got := tg.Candidates(); len(got) != 1 || got[0].Type != "host" {
+		t.Fatalf("initial candidates = %+v", got)
+	}
+	if err := n.ctrl.Send(proto.Msg{Type: proto.TypeCandidates, Candidates: []proto.Candidate{
+		{Type: "srflx", Host: "203.0.113.7", Port: 40000},
+		{Type: "host", Host: "192.168.1.20", Port: 2222},
+		{Type: "srflx", Host: "192.168.1.20", Port: 40000}, // private srflx: dropped
+	}}); err != nil {
+		t.Fatal(err)
+	}
+	want := []proto.Candidate{
+		{Type: "srflx", Host: "203.0.113.7", Port: 40000},
+		{Type: "host", Host: "192.168.1.20", Port: 2222},
+	}
+	deadline := time.Now().Add(2 * time.Second)
+	for {
+		if got := tg.Candidates(); len(got) == len(want) && got[0] == want[0] && got[1] == want[1] {
+			break
+		}
+		if time.Now().After(deadline) {
+			t.Fatalf("candidates after refresh = %+v; want %+v", tg.Candidates(), want)
+		}
+		time.Sleep(5 * time.Millisecond)
 	}
 }
