@@ -17,8 +17,11 @@ const (
 )
 
 // InstallDaemon installs and starts a user-level autostart unit (systemd
-// --user on Linux, launchd on macOS) running `<bin> connect --server …
-// [--shell …]` with the current TUNN_SSH / TUNN_CACHE / PATH.
+// --user on Linux, launchd on macOS) running `<bin> connect --no-daemon
+// --server … [--shell …]` with the current TUNN_SSH / TUNN_CACHE / PATH.
+// `--no-daemon` is mandatory: `tunn connect` defaults to installing the unit
+// and exiting, so the unit's own ExecStart / ProgramArguments must run the
+// node in the foreground of the service manager.
 func InstallDaemon(cfg Config, bin string) (string, error) {
 	env := map[string]string{
 		"TUNN_SSH":   strings.Join(cfg.SSH, " "),
@@ -29,10 +32,7 @@ func InstallDaemon(cfg Config, bin string) (string, error) {
 		// or ephemeral) has no marker and is left alone.
 		"TUNN_DAEMON": "1",
 	}
-	args := []string{bin, "connect", "--server", cfg.Server}
-	if cfg.Shell != "" {
-		args = append(args, "--shell", cfg.Shell)
-	}
+	args := daemonArgs(cfg, bin)
 	switch runtime.GOOS {
 	case "linux":
 		return installSystemd(args, env)
@@ -40,6 +40,14 @@ func InstallDaemon(cfg Config, bin string) (string, error) {
 		return installLaunchd(args, env, cfg.CacheDir)
 	}
 	return "", fmt.Errorf("the daemon is not supported on %s", runtime.GOOS)
+}
+
+func daemonArgs(cfg Config, bin string) []string {
+	args := []string{bin, "connect", "--no-daemon", "--server", cfg.Server}
+	if cfg.Shell != "" {
+		args = append(args, "--shell", cfg.Shell)
+	}
+	return args
 }
 
 func installSystemd(args []string, env map[string]string) (string, error) {
