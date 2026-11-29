@@ -136,6 +136,8 @@ with the relay untouched as the floor.
 - End-to-end encryption is unchanged: the `innerServer` handshake still gates
   access with the room's keys, so a direct link is **not** more trusted than the
   relay — the relay was never trusted with plaintext anyway.
+- **On the wire there is no new packet**: from byte 0 the connection is the
+  caller's SSH stream (byte sketch in §7c).
 
 ### 5e. Fallback
 
@@ -269,15 +271,30 @@ Consequences:
 
 ### 7c. `tunn dial` ↔ node — LAN direct leg (Rung 1)
 
-- `tunn dial` reads the target's **host candidates** from the directory (§5c),
-  tries each (short timeout, probed in parallel), and on the first that answers
-  pipes the inner-SSH bytes to the node directly.
-- The node's listener accepts the connection and hands it to `innerServer` —
-  **no new wire protocol**: the caller's SSH handshake is the first thing on the
-  stream, exactly as on a relayed stream (§7a).
-- The leg is a plain **TCP** connection to the candidate
-  (`net.Dial("tcp", cand)`) for Rung 1; no new framing, no QUIC.
-- **Fallback:** if no candidate answers, it falls through to §7b's relay leg.
+**No new application protocol.** `tunn dial` connects to a host candidate over
+TCP and, from byte 0, that connection *is* the caller's inner SSH stream — the
+same bytes the relay would carry — so the node's listener hands the socket
+straight to `innerServer`.
+
+```
+tunn dial  ──TCP SYN/SYN-ACK/ACK──▶  192.168.x.y:<port>   (node direct listener)
+           ──"SSH-2.0-OpenSSH_9.x\r\n"──▶                  (caller identification)
+           ◀──"SSH-2.0-…\r\n" + SSH KEX ──────────────────  (innerServer)
+           ───────── rest of the SSH session, byte for byte ─────────
+```
+
+- **Packets:** none of tunn's own. TCP handshake, then the SSH protocol (the
+  identification line first). The node reads **no prefix** before `innerServer`.
+- **A candidate "answers"** only when the TCP handshake completes *and* the node
+  sends an `SSH-2.0-…\r\n` line within the timeout — a bare TCP accept from a
+  wrong service is not a hit.
+- **EOF:** socket close in either direction = pipe EOF (§7a); half-close passes.
+- **Identity:** unchanged — OpenSSH verifies the node's host key against
+  `known_hosts` and `innerServer` gates the caller by room key, so the direct leg
+  adds no trust (§5d).
+
+If a preamble is ever needed (a version byte, multiplexing), it can be added
+later; **Rung 1 has none**.
 
 ### 7d. `tunn dial` ↔ node — WAN direct leg (deferred, rung 2+)
 
