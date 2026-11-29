@@ -527,6 +527,11 @@ type quicStreamConn struct {
 func (c *quicStreamConn) LocalAddr() net.Addr  { return c.conn.LocalAddr() }
 func (c *quicStreamConn) RemoteAddr() net.Addr { return c.conn.RemoteAddr() }
 
+// CloseWrite half-closes the stream's write side (a QUIC FIN), so the peer
+// reads the remaining bytes and its own end while this side's Read still drains
+// the peer's direction. It is the splice's half-close; Close resets both.
+func (c *quicStreamConn) CloseWrite() error { return c.Stream.Close() }
+
 // Close terminates both directions of the QUIC stream (quic.Stream.Close alone
 // only closes the write side, leaving a blocked Read open against a stalled
 // revoked peer).
@@ -805,6 +810,11 @@ const (
 	relayIdleTimeout = 10 * time.Minute
 	// relayDialTimeout bounds the target B's race to dial the relay R.
 	relayDialTimeout = 15 * time.Second
+	// relayDrainTimeout is how long a splice waits, once one direction has
+	// ended, for the other to finish (mirroring the central relay's drain), so
+	// the survivor's pending bytes — a resume CLOSE frame included — reach the
+	// peer before the leg is torn down.
+	relayDrainTimeout = 5 * time.Second
 )
 
 // relaySide names which leg of a pairing a token identifies.
@@ -1042,9 +1052,15 @@ func (d *directLink) serveRelayLeg(slot *relaySlot, side relaySide, st *quic.Str
 	slot.closeDone()
 }
 
-// spliceRelay copies bytes between the two legs in both directions until one
-// ends (EOF or error) or the pair is idle for relayIdle, then tears both down.
-// Closing either side ends both — R holds no session state across the copy.
+// spliceRelay copies bytes between the two legs in both directions until both
+// end (EOF) or the pair is idle for relayIdle, then tears both down. Each
+// direction is HALF-closed when it ends (a QUIC stream Close is a FIN, not a
+// reset), so the peer reads the survivor's remaining bytes — the resume
+// engine's CLOSE frame included — before its side finishes. A hard close the
+// instant one direction ended would reset the survivor leg and make an ended
+// session look like a dropped transport, sending a resume client into a
+// reconnect loop. Closing either side ends both — R holds no session state
+// across the copy.
 func (d *directLink) spliceRelay(x, y *relayLeg) {
 	xa, ya := newActivityConn(x.c), newActivityConn(y.c)
 	idle := d.relayIdle
@@ -1074,21 +1090,23 @@ func (d *directLink) spliceRelay(x, y *relayLeg) {
 			}
 		}
 	}()
-	var wg sync.WaitGroup
-	wg.Add(2)
+	done := make(chan struct{})
 	go func() {
-		defer wg.Done()
-		_, _ = io.Copy(xa, ya)
-		_ = x.c.Close()
-		_ = y.c.Close()
+		_, _ = io.Copy(ya, xa) // x → y
+		_ = y.c.CloseWrite()   // FIN to y's peer, so it reads the last bytes
+		close(done)
 	}()
-	go func() {
-		defer wg.Done()
-		_, _ = io.Copy(ya, xa)
-		_ = x.c.Close()
-		_ = y.c.Close()
-	}()
-	wg.Wait()
+	_, _ = io.Copy(xa, ya) // y → x
+	_ = x.c.CloseWrite()   // FIN to x's peer
+	// Give the other direction a bounded window to finish (mirroring the
+	// central relay's drain) before tearing both legs down.
+	select {
+	case <-done:
+	case <-time.After(relayDrainTimeout):
+	case <-d.closed:
+	}
+	_ = x.c.Close()
+	_ = y.c.Close()
 	close(stop)
 }
 

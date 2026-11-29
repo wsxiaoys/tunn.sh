@@ -15,9 +15,13 @@
 //     (shared with STUN and the punch probes, so LAN and WAN use the same NAT
 //     mapping). Stage 1 races the node's host (LAN) candidates with a short
 //     head start; stage 2, only when both ends are non-symmetric and have a
-//     srflx, sprays punch probes and races the srflx (WAN) candidates; the
-//     `ssh -W` relay fallback starts once the windows elapse (or at once when
-//     WAN punching cannot help). The first path ready wins, the losers closed.
+//     srflx, sprays punch probes and races the srflx (WAN) candidates; stage 3
+//     asks the relay for in-room peer relays (`ssh <relay> relay <target>`) and
+//     races the top ones, which splice the caller to the node without the
+//     relay's data plane seeing a byte; the `ssh -W` relay fallback starts once
+//     the windows elapse (or at once when WAN punching cannot help, or when the
+//     relay names no in-room relay). The first path ready wins, the losers
+//     closed. TUNN_NO_PEER_RELAY disables stage 3.
 //  3. pipe — copy the caller's stdin/stdout to the winning path, byte for byte.
 //     The bytes are the caller's own end-to-end SSH stream; tunn never parses
 //     them.
@@ -70,6 +74,16 @@ const DefaultHeadStart = 150 * time.Millisecond
 // symmetric NAT skips it entirely.
 const DefaultWanWindow = 700 * time.Millisecond
 
+// DefaultPeerRelayWindow is how long the in-room peer-relay stage gets (dial the
+// top relays in parallel) before the central relay fallback starts. A room with
+// no eligible relay answers the signaling after a single round trip, so the
+// stage skips the wait entirely and the central relay starts at once.
+const DefaultPeerRelayWindow = 600 * time.Millisecond
+
+// maxPeerRelays is how many in-room relays the caller races in parallel: the
+// server signals up to this many and the first whose leg completes wins.
+const maxPeerRelays = 2
+
 const (
 	candidateDialTimeout = 4 * time.Second // one QUIC candidate: handshake + preface
 	prefaceTimeout       = 5 * time.Second // the direct-link preface exchange (rung 2)
@@ -98,6 +112,9 @@ type Config struct {
 	Stdout        io.Writer // default os.Stdout (set by cmd/tunn)
 	HeadStart     time.Duration
 	WanWindow     time.Duration
+	// PeerRelayWindow is how long the in-room peer-relay stage gets before the
+	// central relay fallback starts (0 = DefaultPeerRelayWindow).
+	PeerRelayWindow time.Duration
 
 	// RelayTransport overrides the relay-side transport. Nil selects the
 	// desktop default (stock ssh, sshCLI); the embedded app bridge sets an
@@ -180,6 +197,10 @@ type runner struct {
 	// outage, or the caller having been revoked) rather than retrying the relay
 	// until the grace window expires.
 	lastPeer peer
+	// srflx is the caller's own server-reflexive mapping (nil when absent or
+	// symmetric), learned with the punch, so the peer-relay signaling can offer
+	// it to the server for ranking and to R for its punch spray.
+	srflx *proto.Candidate
 }
 
 // datagram is one UDP payload the demux routed to a consumer.
@@ -375,6 +396,7 @@ func (r *runner) learnPeer(ctx context.Context) (peer, error) {
 	}
 	defer pch.Close()
 	srflx, symmetric := r.gatherStun(ctx)
+	r.srflx = srflx
 	resp, err := pch.Exchange(proto.PunchReq{Token: r.token, Candidates: r.callerCandidates(srflx)})
 	if err != nil {
 		return peer{}, err
@@ -477,8 +499,9 @@ func (r *runner) callerCandidates(srflx *proto.Candidate) []proto.Candidate {
 // ── race ────────────────────────────────────────────────────────────────────
 
 // race dials the candidates in parallel and, after each stage's window with no
-// winner, escalates: LAN head start → WAN punch window → relay fallback. The
-// first path to become ready wins and every other attempt is closed.
+// winner, escalates: LAN head start → WAN punch window → in-room peer-relay
+// window → relay fallback. The first path to become ready wins and every other
+// attempt is closed.
 func (r *runner) race(ctx context.Context, p peer) (*winner, error) {
 	ctx, cancelAll := context.WithCancel(ctx)
 	defer cancelAll()
@@ -495,6 +518,16 @@ func (r *runner) race(ctx context.Context, p peer) (*winner, error) {
 		r.launchProbe(ctx, c, "direct", ch, token, tlsx)
 	}
 
+	// The caller's own candidates for the peer-relay signaling, snapshotted on
+	// the race's goroutine before any attempt starts, so the stage-3 goroutine
+	// never reads runner state a later reconnect might mutate. Computed only
+	// when the stage can run; a direct win never touches the relay for it.
+	var prCands []proto.Candidate
+	peerRelay := r.peerRelayEnabled()
+	if peerRelay {
+		prCands = r.callerCandidates(r.srflx)
+	}
+
 	go func() {
 		if len(lan) > 0 {
 			if !sleepCtx(ctx, r.headStart()) {
@@ -506,13 +539,24 @@ func (r *runner) race(ctx context.Context, p peer) (*winner, error) {
 		}
 		wan := candidatesOfType(p.cands, "srflx")
 		if p.wan && len(wan) > 0 {
-			r.launchSpray(ctx, wan, token)
+			r.launchSpray(ctx, wan, token, r.wanWindow())
 			for _, c := range orderCandidates(wan) {
 				r.launchProbe(ctx, c, "direct-wan", ch, token, tlsx)
 			}
 			if !sleepCtx(ctx, r.wanWindow()) {
 				return
 			}
+			if r.chosen.Load() != nil {
+				return
+			}
+		}
+		if peerRelay {
+			// Fire the signaling only now (a direct/WAN win never reaches the
+			// relay for a peer relay); the window below covers its round trip
+			// and the relays' legs together.
+			prCh := make(chan peerRelayResp, 1)
+			go r.signalPeerRelay(ctx, prCh, prCands)
+			r.peerRelayStage(ctx, prCh, ch)
 			if r.chosen.Load() != nil {
 				return
 			}
@@ -553,6 +597,94 @@ func (r *runner) wanWindow() time.Duration {
 		return r.cfg.WanWindow
 	}
 	return DefaultWanWindow
+}
+
+func (r *runner) peerRelayWindow() time.Duration {
+	if r.cfg.PeerRelayWindow > 0 {
+		return r.cfg.PeerRelayWindow
+	}
+	return DefaultPeerRelayWindow
+}
+
+// peerRelayEnabled reports whether the in-room peer-relay stage runs: it needs
+// a direct UDP path (r.tr) and is off when TUNN_NO_PEER_RELAY is set.
+func (r *runner) peerRelayEnabled() bool {
+	return os.Getenv("TUNN_NO_PEER_RELAY") == "" && r.tr != nil
+}
+
+// peerRelayResp is the in-room relay signaling result, delivered on a buffered
+// channel so the signaling goroutine never blocks when the stage has already
+// moved on to the central relay.
+type peerRelayResp struct {
+	resp proto.RelayResp
+	err  error
+}
+
+// signalPeerRelay runs the in-room peer-relay signaling over the transport and
+// delivers the answer on out. It offers the caller's own candidates so the
+// server can rank relays by proximity and R can spray its probes back.
+func (r *runner) signalPeerRelay(ctx context.Context, out chan<- peerRelayResp, cands []proto.Candidate) {
+	req := proto.RelayReq{Version: 1, Candidates: cands}
+	resp, err := r.transport.Relay(ctx, req)
+	out <- peerRelayResp{resp: resp, err: err}
+}
+
+// peerRelayStage runs the in-room peer-relay stage: it waits for the signaling
+// answer (fired in parallel with the LAN/WAN stages), dials the top relays it
+// named, and holds the stage open for the rest of the window so a peer relay
+// gets its chance before the central relay starts. A room with no eligible
+// relay — an error, !OK, or no offers — returns at once, so the caller falls
+// straight back to the central relay with no extra wait.
+func (r *runner) peerRelayStage(ctx context.Context, prCh <-chan peerRelayResp, ch chan<- *winner) {
+	timer := time.NewTimer(r.peerRelayWindow())
+	defer timer.Stop()
+	select {
+	case pr := <-prCh:
+		if pr.err != nil || !pr.resp.OK || len(pr.resp.Relays) == 0 {
+			if pr.err != nil {
+				r.dbg("peer-relay: signaling: %v (using the relay)", pr.err)
+			} else {
+				r.dbg("peer-relay: no relay offered (using the relay)")
+			}
+			return
+		}
+		offers := pr.resp.Relays
+		if len(offers) > maxPeerRelays {
+			offers = offers[:maxPeerRelays]
+		}
+		for _, off := range offers {
+			r.launchPeerRelay(ctx, off, ch)
+		}
+	case <-timer.C:
+		r.dbg("peer-relay: no signaling answer within %s (using the relay)", r.peerRelayWindow())
+		return
+	case <-ctx.Done():
+		return
+	}
+	// Give the relays the rest of the window to answer before the central
+	// relay starts, so a working peer relay keeps the relay data-plane empty.
+	select {
+	case <-timer.C:
+	case <-ctx.Done():
+	}
+}
+
+// launchPeerRelay dials one in-room relay R in parallel: it sprays punch probes
+// at R's srflx candidates (so R's NAT opens toward the caller) and dials every
+// one of R's candidates over QUIC pinned to R's host key, presenting the
+// one-time token. The first candidate whose leg completes the preface wins.
+func (r *runner) launchPeerRelay(ctx context.Context, off proto.RelayOffer, ch chan<- *winner) {
+	pub, err := parseHostKey(off.HostKey)
+	if err != nil || off.Token == "" {
+		r.dbg("peer-relay %s: bad offer: %v", off.Name, err)
+		return
+	}
+	r.dbg("peer-relay: dialing %s (%d candidate(s))", off.Name, len(off.Candidates))
+	tlsx := pinTLS(pub)
+	r.launchSpray(ctx, candidatesOfType(off.Candidates, "srflx"), off.Token, r.peerRelayWindow())
+	for _, c := range orderCandidates(off.Candidates) {
+		r.launchProbe(ctx, c, "peer-relay", ch, off.Token, tlsx)
+	}
 }
 
 func (r *runner) launchProbe(ctx context.Context, c proto.Candidate, kind string, ch chan<- *winner, token string, tlsx *tls.Config) {
@@ -624,9 +756,10 @@ func (r *runner) dbg(format string, args ...any) {
 	}
 }
 
-// launchSpray sends punch probes at the node's WAN candidates for the WAN
-// window, so the caller's own NAT pinhole opens while the node does the same.
-func (r *runner) launchSpray(ctx context.Context, cands []proto.Candidate, token string) {
+// launchSpray sends punch probes at cands for dur, so the caller's own NAT
+// pinhole opens while the peer does the same. It is used for the WAN stage (the
+// target's WAN candidates) and for each in-room relay (R's srflx candidates).
+func (r *runner) launchSpray(ctx context.Context, cands []proto.Candidate, token string, dur time.Duration) {
 	if r.pc == nil {
 		return
 	}
@@ -649,7 +782,7 @@ func (r *runner) launchSpray(ctx context.Context, cands []proto.Candidate, token
 		fire()
 		t := time.NewTicker(punchSprayInterval)
 		defer t.Stop()
-		deadline := time.NewTimer(r.wanWindow())
+		deadline := time.NewTimer(dur)
 		defer deadline.Stop()
 		for {
 			select {

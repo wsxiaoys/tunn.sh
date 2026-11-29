@@ -33,6 +33,12 @@ func (f *fakeTransport) DialRelay(context.Context) (dial.Duplex, error) {
 	return c.(*net.TCPConn), nil // *net.TCPConn has Read/Write/Close/CloseWrite
 }
 
+// Relay answers the in-room peer-relay signaling with no relay, so the race
+// skips its peer-relay window and falls straight to the relay.
+func (f *fakeTransport) Relay(context.Context, proto.RelayReq) (proto.RelayResp, error) {
+	return proto.RelayResp{Error: "no peer relay available"}, nil
+}
+
 type fakePunch struct{}
 
 func (fakePunch) Exchange(proto.PunchReq) (proto.PunchResp, error) {

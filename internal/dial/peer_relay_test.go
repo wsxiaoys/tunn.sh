@@ -1,0 +1,231 @@
+package dial
+
+import (
+	"context"
+	"io"
+	"net"
+	"strings"
+	"sync/atomic"
+	"testing"
+	"time"
+
+	"github.com/quic-go/quic-go"
+
+	"tunn.sh/internal/proto"
+)
+
+// prTransport is a scripted RelayTransport for the peer-relay race tests: it
+// answers the signaling with a fixed RelayResp (optionally after a delay),
+// counts the calls, and never wins through punch or the relay itself.
+type prTransport struct {
+	resp  proto.RelayResp
+	delay time.Duration
+	calls atomic.Int32
+}
+
+func (t *prTransport) StartPunch(context.Context) (RelayPunch, error) { return prPunch{}, nil }
+
+func (t *prTransport) DialRelay(ctx context.Context) (duplex, error) {
+	<-ctx.Done()
+	return nil, ctx.Err()
+}
+
+func (t *prTransport) Relay(ctx context.Context, _ proto.RelayReq) (proto.RelayResp, error) {
+	t.calls.Add(1)
+	if t.delay > 0 {
+		select {
+		case <-time.After(t.delay):
+		case <-ctx.Done():
+			return proto.RelayResp{}, ctx.Err()
+		}
+	}
+	return t.resp, nil
+}
+
+type prPunch struct{}
+
+func (prPunch) Exchange(proto.PunchReq) (proto.PunchResp, error) {
+	return proto.PunchResp{OK: false, Error: "no direct link"}, nil
+}
+func (prPunch) Close() error { return nil }
+
+// newPeerRelayRunner builds a runner with a bound UDP socket handed to a
+// quic.Transport, so the peer-relay stage has a real direct path.
+func newPeerRelayRunner(t *testing.T, cfg Config, tr RelayTransport) *runner {
+	t.Helper()
+	pc, err := net.ListenUDP("udp", &net.UDPAddr{IP: net.IPv4(127, 0, 0, 1)})
+	if err != nil {
+		t.Fatal(err)
+	}
+	r := &runner{cfg: cfg, transport: tr, port: "22", pc: pc, count: newCounter()}
+	r.tr = &quic.Transport{Conn: pc}
+	ctx, cancel := context.WithCancel(context.Background())
+	r.stunCh = make(chan datagram, 32)
+	r.stunPC = &stunConn{tr: r.tr, ch: r.stunCh, closed: make(chan struct{})}
+	go r.readNonQUIC(ctx)
+	t.Cleanup(func() {
+		cancel()
+		_ = r.tr.Close()
+		_ = pc.Close()
+	})
+	return r
+}
+
+// TestRaceFallsToRelayWithoutPeerRelays: a room that offers no in-room relay
+// (the signaling answers !OK) must not spend the peer-relay window — the
+// central relay starts at once (the 1-RTT fast-fail).
+func TestRaceFallsToRelayWithoutPeerRelays(t *testing.T) {
+	tr := &prTransport{resp: proto.RelayResp{Error: "no peer relay available"}}
+	r := newPeerRelayRunner(t, Config{Target: "x", HeadStart: 20 * time.Millisecond, PeerRelayWindow: 600 * time.Millisecond}, tr)
+	relayCh := make(chan struct{}, 1)
+	r.cfg.startRelayFn = func(context.Context, chan<- *winner) { relayCh <- struct{}{} }
+
+	start := time.Now()
+	go func() { _, _ = r.race(context.Background(), peer{}) }()
+	select {
+	case <-relayCh:
+		if d := time.Since(start); d > 300*time.Millisecond {
+			t.Errorf("relay started after %s; a no-offer room should skip the peer-relay window", d)
+		}
+	case <-time.After(2 * time.Second):
+		t.Fatal("the relay was never started")
+	}
+	if tr.calls.Load() != 1 {
+		t.Errorf("peer-relay signaling calls = %d, want 1", tr.calls.Load())
+	}
+}
+
+// TestRaceSkipsPeerRelayWhenDisabled: TUNN_NO_PEER_RELAY skips the stage
+// entirely — the signaling never runs.
+func TestRaceSkipsPeerRelayWhenDisabled(t *testing.T) {
+	t.Setenv("TUNN_NO_PEER_RELAY", "1")
+	tr := &prTransport{resp: proto.RelayResp{OK: true, Relays: []proto.RelayOffer{{Name: "r", Token: "t"}}}}
+	r := newPeerRelayRunner(t, Config{Target: "x", HeadStart: 20 * time.Millisecond, PeerRelayWindow: 600 * time.Millisecond}, tr)
+	relayCh := make(chan struct{}, 1)
+	r.cfg.startRelayFn = func(context.Context, chan<- *winner) { relayCh <- struct{}{} }
+
+	start := time.Now()
+	go func() { _, _ = r.race(context.Background(), peer{}) }()
+	select {
+	case <-relayCh:
+		if d := time.Since(start); d > 200*time.Millisecond {
+			t.Errorf("relay started after %s; the disabled stage should not wait", d)
+		}
+	case <-time.After(2 * time.Second):
+		t.Fatal("the relay was never started")
+	}
+	if tr.calls.Load() != 0 {
+		t.Errorf("peer-relay signaling ran with TUNN_NO_PEER_RELAY set (%d calls)", tr.calls.Load())
+	}
+}
+
+// TestRaceHoldsWindowWhenRelayOffered: when the signaling names a relay whose
+// leg never answers (an unreachable candidate), the central relay waits out the
+// peer-relay window first.
+func TestRaceHoldsWindowWhenRelayOffered(t *testing.T) {
+	off := proto.RelayOffer{
+		Name:       "r1",
+		HostKey:    authKeyLine(t, testHostKey(t)),
+		Candidates: []proto.Candidate{{Type: "host", Host: "192.0.2.1", Port: 9}},
+		Token:      "tok",
+	}
+	tr := &prTransport{resp: proto.RelayResp{OK: true, Relays: []proto.RelayOffer{off}}}
+	r := newPeerRelayRunner(t, Config{Target: "x", HeadStart: 20 * time.Millisecond, PeerRelayWindow: 400 * time.Millisecond}, tr)
+	relayCh := make(chan struct{}, 1)
+	r.cfg.startRelayFn = func(context.Context, chan<- *winner) { relayCh <- struct{}{} }
+
+	start := time.Now()
+	go func() { _, _ = r.race(context.Background(), peer{}) }()
+	select {
+	case <-relayCh:
+		if d := time.Since(start); d < 350*time.Millisecond {
+			t.Errorf("relay started after %s; the peer-relay window (~400ms) should elapse first", d)
+		}
+	case <-time.After(2 * time.Second):
+		t.Fatal("the relay was never started")
+	}
+}
+
+// TestRaceDelaysSignalingAnswerStillFalls: when the signaling is slower than the
+// window, the stage gives up and the central relay starts.
+func TestRaceDelaysSignalingAnswerStillFalls(t *testing.T) {
+	tr := &prTransport{delay: time.Second, resp: proto.RelayResp{OK: true, Relays: []proto.RelayOffer{{Name: "r", Token: "t"}}}}
+	r := newPeerRelayRunner(t, Config{Target: "x", HeadStart: 10 * time.Millisecond, PeerRelayWindow: 200 * time.Millisecond}, tr)
+	relayCh := make(chan struct{}, 1)
+	r.cfg.startRelayFn = func(context.Context, chan<- *winner) { relayCh <- struct{}{} }
+
+	go func() { _, _ = r.race(context.Background(), peer{}) }()
+	select {
+	case <-relayCh:
+	case <-time.After(2 * time.Second):
+		t.Fatal("the relay was never started")
+	}
+}
+
+// TestRunPeerRelayWins: an in-room relay that answers the caller's leg wins the
+// race over the central relay, and the bytes flow through it (echo end to end).
+func TestRunPeerRelayWins(t *testing.T) {
+	relay := startTestNode(t, testHostKey(t), "tokA", echoBackend)
+	off := proto.RelayOffer{
+		Name:       "r1",
+		HostKey:    relay.hostKeyLine,
+		Candidates: []proto.Candidate{{Type: "host", Host: "127.0.0.1", Port: relay.port}},
+		Token:      "tokA",
+	}
+	tr := &prTransport{resp: proto.RelayResp{OK: true, Relays: []proto.RelayOffer{off}}}
+
+	var out strings.Builder
+	ctx, cancel := context.WithTimeout(context.Background(), 10*time.Second)
+	defer cancel()
+	err := Run(ctx, Config{
+		Relay: "relay", Target: "tunn.sh+gpu", Port: "22", SSH: []string{"false"},
+		StunPrimary: "off", Stdin: strings.NewReader("hi\n"), Stdout: &out, Log: io.Discard,
+		HeadStart: 20 * time.Millisecond, PeerRelayWindow: 3 * time.Second,
+		RelayTransport: tr,
+		learnPeer:      func(context.Context) (peer, error) { return peer{}, nil },
+		startRelayFn:   func(context.Context, chan<- *winner) {},
+	})
+	if err != nil {
+		t.Fatalf("Run: %v", err)
+	}
+	if out.String() != "hi\n" {
+		t.Fatalf("peer-relay echo = %q, want %q", out.String(), "hi\n")
+	}
+}
+
+// TestRunPeerRelayTop2Racing: the top relays are dialed in parallel and the
+// first reachable one wins even when an earlier offer is dead.
+func TestRunPeerRelayTop2Racing(t *testing.T) {
+	relay := startTestNode(t, testHostKey(t), "tokB", echoBackend)
+	dead := proto.RelayOffer{
+		Name:       "dead",
+		HostKey:    authKeyLine(t, testHostKey(t)),
+		Candidates: []proto.Candidate{{Type: "host", Host: "192.0.2.1", Port: 9}},
+		Token:      "tokDead",
+	}
+	live := proto.RelayOffer{
+		Name:       "live",
+		HostKey:    relay.hostKeyLine,
+		Candidates: []proto.Candidate{{Type: "host", Host: "127.0.0.1", Port: relay.port}},
+		Token:      "tokB",
+	}
+	tr := &prTransport{resp: proto.RelayResp{OK: true, Relays: []proto.RelayOffer{dead, live}}}
+
+	var out strings.Builder
+	ctx, cancel := context.WithTimeout(context.Background(), 10*time.Second)
+	defer cancel()
+	err := Run(ctx, Config{
+		Relay: "relay", Target: "tunn.sh+gpu", Port: "22", SSH: []string{"false"},
+		StunPrimary: "off", Stdin: strings.NewReader("two\n"), Stdout: &out, Log: io.Discard,
+		HeadStart: 20 * time.Millisecond, PeerRelayWindow: 3 * time.Second,
+		RelayTransport: tr,
+		learnPeer:      func(context.Context) (peer, error) { return peer{}, nil },
+		startRelayFn:   func(context.Context, chan<- *winner) {},
+	})
+	if err != nil {
+		t.Fatalf("Run: %v", err)
+	}
+	if out.String() != "two\n" {
+		t.Fatalf("top-2 peer-relay echo = %q, want %q", out.String(), "two\n")
+	}
+}

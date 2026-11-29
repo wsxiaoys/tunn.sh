@@ -1,7 +1,6 @@
 package dial
 
 import (
-	"bytes"
 	"context"
 	"errors"
 	"io"
@@ -143,7 +142,7 @@ func (c *RelayClient) StartPunch(ctx context.Context) (RelayPunch, error) {
 		_ = sess.Close()
 		return nil, err
 	}
-	errb := &bytes.Buffer{}
+	errb := &syncBuffer{}
 	sess.Stderr = errb
 	if err := sess.Start("punch " + c.cfg.Target); err != nil {
 		_ = sess.Close()
@@ -170,7 +169,7 @@ type sessionPunch struct {
 	sess   *ssh.Session
 	stdin  io.WriteCloser
 	stdout io.Reader
-	errb   *bytes.Buffer
+	errb   *syncBuffer
 	done   chan struct{}
 	closed sync.Once
 }
@@ -194,6 +193,62 @@ func (p *sessionPunch) Close() error {
 	p.closed.Do(func() { close(p.done) })
 	_ = p.stdin.Close()
 	return p.sess.Close()
+}
+
+// Relay runs the in-room peer-relay signaling on the existing relay
+// connection: an ssh session running `relay <target>`, carrying one RelayReq
+// and one RelayResp line. It reuses the connection StartPunch and DialRelay
+// share, so it costs no extra SSH handshake.
+func (c *RelayClient) Relay(ctx context.Context, req proto.RelayReq) (proto.RelayResp, error) {
+	cl, err := c.connect(ctx)
+	if err != nil {
+		return proto.RelayResp{}, err
+	}
+	sess, err := cl.NewSession()
+	if err != nil {
+		return proto.RelayResp{}, err
+	}
+	defer sess.Close()
+	stdin, err := sess.StdinPipe()
+	if err != nil {
+		return proto.RelayResp{}, err
+	}
+	stdout, err := sess.StdoutPipe()
+	if err != nil {
+		return proto.RelayResp{}, err
+	}
+	errb := &syncBuffer{}
+	sess.Stderr = errb
+	if err := sess.Start("relay " + c.cfg.Target); err != nil {
+		return proto.RelayResp{}, err
+	}
+	// Bound the exchange: a node that never answers must not pin the session.
+	done := make(chan struct{})
+	go func() {
+		t := time.NewTimer(relaySignalTimeout)
+		defer t.Stop()
+		select {
+		case <-ctx.Done():
+			_ = sess.Close()
+		case <-t.C:
+			_ = sess.Close()
+		case <-done:
+		}
+	}()
+	var resp proto.RelayResp
+	if werr := proto.WriteRelayLine(stdin, req); werr != nil {
+		close(done)
+		return resp, werr
+	}
+	_ = stdin.Close()
+	err = proto.ReadRelayLine(stdout, &resp)
+	close(done)
+	if err != nil {
+		if msg := strings.TrimSpace(errb.String()); msg != "" {
+			return resp, errors.New(msg)
+		}
+	}
+	return resp, err
 }
 
 // directTCPIP is the direct-tcpip channel payload the relay's handleDirectTCPIP
