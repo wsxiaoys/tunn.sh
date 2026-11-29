@@ -17,6 +17,17 @@ import (
 //
 //   - name: the program as the node runs it — the base of the --shell
 //     command, or the executable the node started ("tmux", "herdr").
+//   - attach: the invocation the install picker offers as --shell, an
+//     attach-or-create that lands a reconnecting login back in the same
+//     session. The bare name is not enough: `tmux` with no arguments runs
+//     new-session (a fresh session on every login), and only herdr's bare
+//     invocation is already attach-or-create. The picker's `value` is this
+//     string, not name; programName reads its first word, so detection and
+//     cwd are unaffected.
+//   - attachable: whether the picker may offer it. False when the muxer has
+//     no interactive terminal attach (rex: its CLI `attach` only prints
+//     output; keys are not sent), so it is still detected for nestingEnv /
+//     muxerCwd but never becomes a --shell choice.
 //   - env: environment variables the muxer sets, which a child terminal must
 //     not inherit. Otherwise a muxer run as the terminal's --shell would
 //     attach to the daemon's own session instead of starting its own. A
@@ -26,32 +37,44 @@ import (
 //
 // Add a muxer by adding one entry and, if it can be queried, a cwd function.
 type muxer struct {
-	name string
-	env  []string
-	cwd  func(context.Context, term) string
+	name       string
+	attach     string
+	attachable bool
+	env        []string
+	cwd        func(context.Context, term) string
 }
 
 var muxers = []muxer{
 	{
-		name: "tmux",
-		env:  []string{"TMUX", "TMUX_PANE"},
-		cwd:  tmuxCwd,
+		name:       "tmux",
+		attach:     "tmux new -A -s tunn",
+		attachable: true,
+		env:        []string{"TMUX", "TMUX_PANE"},
+		cwd:        tmuxCwd,
 	},
 	{
-		name: "screen",
-		env:  []string{"STY", "WINDOW", "WINDOWNAME"},
+		name:       "screen",
+		attach:     "screen -xRR -S tunn",
+		attachable: true,
+		env:        []string{"STY", "WINDOW", "WINDOWNAME"},
 	},
 	{
-		name: "herdr",
-		env:  []string{"HERDR_*"},
-		cwd:  herdrCwd,
+		name:       "herdr",
+		attach:     "herdr",
+		attachable: true,
+		env:        []string{"HERDR_*"},
+		cwd:        herdrCwd,
 	},
 	{
-		name: "zellij",
-		env:  []string{"ZELLIJ*"},
-		cwd:  zellijCwd,
+		name:       "zellij",
+		attach:     "zellij attach -c tunn",
+		attachable: true,
+		env:        []string{"ZELLIJ*"},
+		cwd:        zellijCwd,
 	},
 	{
+		// Attach is print-only (keys are not sent), so rex is not a picker
+		// choice; it stays here for nestingEnv / muxerCwd detection.
 		name: "rex",
 		env:  []string{"REX_*"},
 		cwd:  rexCwd,
