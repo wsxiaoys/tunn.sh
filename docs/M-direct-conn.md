@@ -120,14 +120,40 @@ with the relay untouched as the floor.
 - Bare-`ssh` callers do **not** participate: they cannot run `tunn dial`, so
   they stay on the relay.
 
-### 5c. Discovery / reporting
+### 5c. How `tunn dial` gets the LAN address
 
-- The node reports its host candidates to the **control plane** over its
-  existing outbound SSH channel, and refreshes them as interfaces change.
-- `tunn dial` reads the **target's** candidates from the directory; it does not
-  discover them itself.
-- The control plane is the same room store; this adds a small per-node
-  "endpoints" record, not a new service.
+The address is the **node's own report**, carried by the control plane. The
+caller never scans and never guesses:
+
+1. **Node notes itself.** The node enumerates its interfaces (`net.Interfaces`),
+   keeps the eligible ones (§5a), binds its direct listener on a known port, and
+   forms host candidates `LAN-IP:port`.
+2. **Node → relay.** Over its existing outbound SSH channel (the `tunn.sh`
+   subsystem, `internal/node/node.go`), it sends those candidates to the relay as
+   a control message — a new `Msg` alongside `hello`/`welcome`
+   (`internal/proto/proto.go`), e.g.
+   `{"type":"endpoints","host":["192.168.1.20:2222"]}`. Re-sent on change.
+3. **Relay → directory.** The relay stores the candidates per node in the room
+   store (the same store that holds keys) — **metadata only**; the relay never
+   carries the LAN bytes.
+4. **`tunn dial` → relay.** On `ssh tunn.sh+desk`, `tunn dial` asks the relay for
+   desk's candidates (a new relay query reusing the caller's SSH auth, e.g.
+   `ssh tunn.sh peers desk --json`). It gets `["192.168.1.20:2222", …]`.
+5. **`tunn dial` tries them** (`net.Dial` per §7c) and, failing, falls back to
+   the relay leg (§7b).
+
+The LAN address therefore travels **node → relay directory → caller**, inside
+the room's existing authenticated control plane. **The relay is a directory,
+not a data path** — same shape as a DERP map, but for endpoints.
+
+```
+node ──(self report, existing SSH outbound)──▶ relay directory
+                                                   ▲
+                     ssh tunn.sh+desk, query ──────┘  (tunn dial reads)
+```
+
+Bare-`ssh` callers do **not** participate: they cannot run `tunn dial`, so they
+stay on the relay.
 
 ### 5d. What runs over the direct link
 
