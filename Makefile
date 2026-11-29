@@ -99,6 +99,11 @@ dial-lib:
 	CGO_ENABLED=1 GOOS=darwin GOARCH=arm64 $(GO) build -buildmode=c-shared -o flutter/macos/Frameworks/libtunn.dylib ./cmd/libtunn
 	@ls -lh flutter/macos/Frameworks/libtunn.dylib
 
+## dial-lib-ios: build the embedded dial engine (TunnDial.xcframework) for the Flutter iOS app (run on macOS)
+.PHONY: dial-lib-ios
+dial-lib-ios:
+	sh flutter/tool/build_tunn_dial_ios.sh
+
 ## e2e: run only the end-to-end tests, verbosely
 .PHONY: e2e
 e2e:

@@ -44,9 +44,17 @@ typedef _StopDart = void Function(Pointer<Utf8>);
 typedef _FreeNative = Void Function(Pointer<Utf8>);
 typedef _FreeDart = void Function(Pointer<Utf8>);
 
-/// `libtunn.dylib`, built by `make dial-lib` and linked into the macOS app, is
-/// the embedded Go `tunn dial` engine. This is the dart:ffi view of its C API:
-/// `tunn_dial_start` (returns `127.0.0.1:<port>`) and `tunn_dial_stop`.
+/// The embedded Go `tunn dial` engine, exposed to dart:ffi through its C API:
+/// `tunn_dial_start` (returns `127.0.0.1:<port>`), `tunn_dial_stop`, and
+/// `tunn_dial_free`.
+///
+/// On macOS the engine ships as the `libtunn.dylib` built by `make dial-lib`
+/// and linked into the app bundle; it is loaded there with [DynamicLibrary.open].
+/// On iOS the engine is statically linked into Runner.app (built by
+/// `make dial-lib-ios` into `TunnDial.xcframework`), so its symbols live in the
+/// process image and are resolved with [DynamicLibrary.process]. Either way,
+/// when the symbols cannot be found the loader returns null and the caller
+/// falls back to the relay bastion.
 class TunnDialLibrary implements TunnDialBackend {
   TunnDialLibrary._(this._start, this._stop, this._free);
 
@@ -54,27 +62,68 @@ class TunnDialLibrary implements TunnDialBackend {
   final _StopDart _stop;
   final _FreeDart _free;
 
-  /// Loads the bridge, trying an explicit path, `$TUNN_DIAL_LIB`, the app
-  /// bundle's `@rpath`, and a dev checkout, in that order. Returns null when
-  /// none load (the caller then falls back to the relay bastion), so a build
-  /// without the dylib still runs.
-  static TunnDialLibrary? tryLoad({String? overridePath}) {
-    for (final path in _candidates(overridePath)) {
-      try {
-        final lib = DynamicLibrary.open(path);
-        return TunnDialLibrary._(
-          lib.lookupFunction<_StartNative, _StartDart>('tunn_dial_start'),
-          lib.lookupFunction<_StopNative, _StopDart>('tunn_dial_stop'),
-          lib.lookupFunction<_FreeNative, _FreeDart>('tunn_dial_free'),
-        );
-      } catch (_) {
-        // Try the next candidate.
+  /// Loads the bridge. An explicit [overridePath] (and `$TUNN_DIAL_LIB`) wins on
+  /// every platform, so tests and dev runs can point at a specific library.
+  ///
+  /// Then, on iOS, the process image is consulted via [processLibrary]
+  /// ([DynamicLibrary.process] by default): the Go engine is linked into
+  /// Runner.app there rather than side-loaded as a dylib. On other platforms the
+  /// `@rpath` bundle and dev-checkout candidates are tried with
+  /// [DynamicLibrary.open] as before.
+  ///
+  /// Returns null when nothing resolves (the caller then falls back to the relay
+  /// bastion), so a build without the engine still runs.
+  ///
+  /// [isIOS] and [processLibrary] exist only so a test can exercise the iOS path
+  /// on a host that is not iOS itself.
+  static TunnDialLibrary? tryLoad({
+    String? overridePath,
+    bool? isIOS,
+    DynamicLibrary Function()? processLibrary,
+  }) {
+    final ios = isIOS ?? Platform.isIOS;
+
+    for (final path in _explicitCandidates(overridePath)) {
+      final library = _openLibrary(() => DynamicLibrary.open(path));
+      if (library != null) {
+        return library;
+      }
+    }
+
+    if (ios) {
+      // The statically linked engine cannot be found by a path lookup; resolve
+      // it from the process image. Absent symbols mean a build without the Go
+      // engine, so fall back to the relay bastion.
+      return _openLibrary(processLibrary ?? DynamicLibrary.process);
+    }
+
+    for (final path in _dylibCandidates()) {
+      final library = _openLibrary(() => DynamicLibrary.open(path));
+      if (library != null) {
+        return library;
       }
     }
     return null;
   }
 
-  static Iterable<String> _candidates(String? overridePath) sync* {
+  /// Resolves the three C symbols from [open]; returns null (rather than
+  /// throwing) when the library cannot be loaded or a symbol is missing, so one
+  /// bad candidate does not abort the search.
+  static TunnDialLibrary? _openLibrary(DynamicLibrary Function() open) {
+    try {
+      final lib = open();
+      return TunnDialLibrary._(
+        lib.lookupFunction<_StartNative, _StartDart>('tunn_dial_start'),
+        lib.lookupFunction<_StopNative, _StopDart>('tunn_dial_stop'),
+        lib.lookupFunction<_FreeNative, _FreeDart>('tunn_dial_free'),
+      );
+    } catch (_) {
+      return null;
+    }
+  }
+
+  /// The explicit override and the `$TUNN_DIAL_LIB` env var, in that order.
+  static Iterable<String> _explicitCandidates(String? overridePath) sync* {
     if (overridePath != null && overridePath.isNotEmpty) {
       yield overridePath;
     }
@@ -82,6 +131,11 @@ class TunnDialLibrary implements TunnDialBackend {
     if (env != null && env.isNotEmpty) {
       yield env;
     }
+  }
+
+  /// The macOS-oriented `@rpath` / dev-checkout candidates, tried on every
+  /// non-iOS platform.
+  static Iterable<String> _dylibCandidates() sync* {
     yield '@rpath/libtunn.dylib';
     yield '${Directory.current.path}/macos/Frameworks/libtunn.dylib';
     final executable = File(Platform.resolvedExecutable).parent;
