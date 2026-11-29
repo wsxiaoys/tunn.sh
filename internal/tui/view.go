@@ -29,17 +29,38 @@ const (
 	// with continuation lines aligned to this column.
 	formLabelW = 14
 
-	// listNameW / listInfoW size the nodes and devices lists. The OS and
-	// TYPE columns share listInfoW so switching tabs does not shift the
-	// STATUS column.
-	listNameW = 18
-	listInfoW = 12
+	// listNameW / listInfoW / listStatusW are the base widths of the nodes
+	// and devices list columns. colWidths spreads the frame's leftover width
+	// evenly on top of them. The bases never depend on the cells (the OS and
+	// TYPE columns share listInfoW), so both tabs lay out identically and
+	// switching tabs does not shift a column.
+	listNameW   = 18
+	listInfoW   = 12
+	listStatusW = 10
+
+	// detailH is the slice of the body reserved for the selected row's
+	// detail block. Node detail is the tallest (ssh/start, visibility, note,
+	// shell, edge, key), so reserving it keeps the block on the same line
+	// whichever tab or row is selected, and keeps the list's row count
+	// constant as the selection moves.
+	detailH = 6
+
+	// listRows is the height of the scroll pane below the table header: the
+	// body minus the header, the blank separator and the detail block.
+	listRows = bodyH - 2 - detailH
 )
+
+// scrollStep is how many rows PageUp / PageDown move the selection: one pane
+// of list minus the row the hint line takes.
+const scrollStep = listRows - 1
 
 // View implements tea.Model.
 func (m Model) View() tea.View {
 	v := tea.NewView(m.render())
 	v.AltScreen = true
+	// CellMotion (not AllMotion) so the wheel scrolls the list without
+	// flooding us with motion events.
+	v.MouseMode = tea.MouseModeCellMotion
 	v.WindowTitle = "tunn.sh · " + m.roomID
 	return v
 }
@@ -203,56 +224,42 @@ func (m Model) boxRow(cells []string, widths []int) string {
 
 // ── nodes / devices tabs ─ ──────────────────────────────────────────────────
 
-// table renders a selectable list with fixed-width columns (the last one
-// takes the remaining width) and the selected row's detail below it.
-func (m Model) table(W int, heads []string, widths []int, n int,
+// table renders a selectable list whose columns span the full frame (see
+// colWidths) and the selected row's detail below it. The list is a fixed-height
+// scroll pane: rows that do not fit are reached by moving the selection, and
+// the pane shows "… N above" / "… N more" hints plus a scrollbar in a
+// one-column gutter on the right.
+func (m Model) table(W int, heads []string, bases []int, n int,
 	cells func(i int) ([]string, bool), detail func(i int) string) string {
 	t := m.theme
-	last := max(W-2-sum(widths), 4)
+	// 2 columns for the selection mark, 1 for the scrollbar gutter.
+	widths := colWidths(bases, W-3)
 	line := func(mark string, cols []string, st lipgloss.Style) string {
 		var b strings.Builder
 		b.WriteString(mark)
 		for i, c := range cols {
-			if i < len(widths) {
-				b.WriteString(padRight(st.Render(truncate(c, widths[i]-1)), widths[i]))
-			} else {
-				b.WriteString(st.Render(truncate(c, last)))
-			}
+			w := widths[min(i, len(widths)-1)]
+			b.WriteString(padRight(st.Render(truncate(c, w-1)), w))
 		}
 		return b.String()
 	}
-	// Size the detail block first, then give the list whatever is left, so
-	// the body always occupies exactly bodyH lines. A long ssh key would
-	// otherwise grow the frame and shove the header, list and footer around
-	// whenever the selection changes.
+	// The list and the detail block each own a fixed slice of the body, so
+	// adding a row or moving the selection never shifts the detail block or
+	// changes how many rows are listed. A long ssh key is clipped and a
+	// short detail padded, so the body is always exactly bodyH lines.
 	det := ""
 	if n > 0 {
 		det = detail(min(m.cursor, n-1))
 	}
-	budget := bodyH - 2 - height(det) // table header + blank separator
-	if budget < 1 {
-		budget = 1
-		det = clipHeight(det, bodyH-3)
-	}
-	out := []string{line("  ", heads, t.TableHd)}
+	det = padHeight(clipHeight(det, detailH), detailH)
+	start, rows := window(m.cursor, listRows, n)
+	above, below := start, max(n-(start+rows), 0)
 
-	start := 0
-	if m.cursor >= budget {
-		start = m.cursor - budget + 1
+	block := make([]string, 0, listRows)
+	if above > 0 {
+		block = append(block, t.Muted.Render(fmt.Sprintf("  … %d above", above)))
 	}
-	more := n - (start + budget)
-	if more > 0 && budget > 1 {
-		// The "… N more" hint takes one of the list's lines so the body
-		// height stays exact.
-		budget--
-		if m.cursor >= start+budget {
-			start = m.cursor - budget + 1
-		}
-		more = n - (start + budget)
-	} else if more > 0 {
-		more = 0 // a single visible row is worth more than the hint
-	}
-	for i := start; i < n && i < start+budget; i++ {
+	for i := start; i < min(start+rows, n); i++ {
 		cols, live := cells(i)
 		mark, st := "  ", t.Muted
 		if live {
@@ -261,13 +268,81 @@ func (m Model) table(W int, heads []string, widths []int, n int,
 		if i == m.cursor {
 			mark, st = t.Accent.Render("▸ "), st.Bold(true)
 		}
-		out = append(out, line(mark, cols, st))
+		block = append(block, line(mark, cols, st))
 	}
-	if more > 0 {
-		out = append(out, t.Muted.Render(fmt.Sprintf("  … %d more", more)))
+	if below > 0 {
+		block = append(block, t.Muted.Render(fmt.Sprintf("  … %d more", below)))
+	}
+	// Pad the pane to its full height so the detail block keeps the same top
+	// line whether the list holds one row or twenty.
+	for len(block) < listRows {
+		block = append(block, "")
+	}
+
+	out := []string{padRight(line("  ", heads, t.TableHd), W-1) + " "}
+	bar := scrollbar(n, start, rows, listRows)
+	for i, l := range block {
+		g := " "
+		switch bar[i] {
+		case '█':
+			g = t.Muted.Render("█")
+		case '│':
+			g = t.Subtle.Render("│")
+		}
+		out = append(out, padRight(l, W-1)+g)
 	}
 	out = append(out, "", det)
 	return strings.Join(out, "\n")
+}
+
+// window returns the first visible row and how many rows the list shows for a
+// list of n with the cursor at c. The pane is listRows lines tall, and each
+// overflow hint it needs ("… N above" / "… N more") takes one of them, so the
+// number of visible rows shrinks as the hints appear. The cursor stays
+// visible.
+func window(cursor, budget, n int) (start, rows int) {
+	rows = budget
+	for {
+		start = min(max(cursor-rows+1, 0), max(n-rows, 0))
+		need := 0
+		if start > 0 {
+			need++
+		}
+		if start+rows < n {
+			need++
+		}
+		want := min(max(budget-need, 1), budget)
+		if want == rows {
+			return start, rows
+		}
+		rows = want
+	}
+}
+
+// scrollbar returns one gutter rune per list line: a thumb over the visible
+// slice of a list of n rows, a track on the rest, and blanks when the whole
+// list fits the pane.
+func scrollbar(n, start, rows, budget int) []rune {
+	bar := make([]rune, budget)
+	for i := range bar {
+		bar[i] = ' '
+	}
+	if n <= rows {
+		return bar
+	}
+	for i := range bar {
+		bar[i] = '│'
+	}
+	top := 0
+	if start > 0 {
+		top = 1 // the top hint owns the pane's first line
+	}
+	thumb := max(1, rows*rows/n)
+	pos := start * (rows - thumb) / max(n-rows, 1)
+	for i := 0; i < thumb && top+pos+i < budget; i++ {
+		bar[top+pos+i] = '█'
+	}
+	return bar
 }
 
 func sum(xs []int) int {
@@ -276,6 +351,28 @@ func sum(xs []int) int {
 		n += x
 	}
 	return n
+}
+
+// colWidths grows or shrinks the base column widths so they exactly fill the
+// avail columns available to the row (the frame minus the selection mark and
+// the scrollbar gutter), sharing the difference evenly. It never looks at the
+// cells, so the nodes and devices tabs get identical columns and switching
+// tabs does not shift a column.
+func colWidths(bases []int, avail int) []int {
+	n := len(bases)
+	extra := avail - sum(bases)
+	q, r := extra/n, extra%n
+	widths := make([]int, n)
+	for i, b := range bases {
+		widths[i] = max(b+q, 4)
+	}
+	for i := 0; i < r && i < n; i++ {
+		widths[i]++
+	}
+	for i := 0; i < -r && i < n; i++ {
+		widths[n-1-i]--
+	}
+	return widths
 }
 
 func (m Model) you(mem store.Member) string {
@@ -318,7 +415,7 @@ func (m Model) nodesView(W int) string {
 		}
 		return []string{m.you(mem), n.Platform, "● online"}, true
 	}
-	return m.table(W, []string{"NAME", "OS", "STATUS"}, []int{listNameW, listInfoW},
+	return m.table(W, []string{"NAME", "OS", "STATUS"}, []int{listNameW, listInfoW, listStatusW},
 		len(rows), cells, func(i int) string { return m.nodeDetail(rows[i], W) })
 }
 
@@ -377,7 +474,7 @@ func (m Model) devicesView(W int) string {
 		}
 		return []string{m.you(mem), "ssh", m.sshStatus(mem)}, true
 	}
-	return m.table(W, []string{"NAME", "TYPE", "STATUS"}, []int{listNameW, listInfoW},
+	return m.table(W, []string{"NAME", "TYPE", "STATUS"}, []int{listNameW, listInfoW, listStatusW},
 		len(rows), cells, func(i int) string {
 			mem := rows[i]
 			// Metadata first, then the key (matching the nodes tab), on one
