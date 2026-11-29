@@ -383,6 +383,22 @@
 				CURRENT_PROJECT_VERSION = "$(FLUTTER_BUILD_NUMBER)";
 				ENABLE_BITCODE = NO;
 				INFOPLIST_FILE = Runner/Info.plist;
+				"OTHER_LDFLAGS[sdk=iphoneos*]" = (
+					"$(inherited)",
+					"-force_load",
+					"$(PROJECT_DIR)/Frameworks/TunnDial.xcframework/ios-arm64/libtunn.a",
+					"-Wl,-u,_tunn_dial_start",
+					"-Wl,-u,_tunn_dial_stop",
+					"-Wl,-u,_tunn_dial_free",
+				);
+				"OTHER_LDFLAGS[sdk=iphonesimulator*]" = (
+					"$(inherited)",
+					"-force_load",
+					"$(PROJECT_DIR)/Frameworks/TunnDial.xcframework/ios-arm64_x86_64-simulator/libtunn.a",
+					"-Wl,-u,_tunn_dial_start",
+					"-Wl,-u,_tunn_dial_stop",
+					"-Wl,-u,_tunn_dial_free",
+				);
 				LD_RUNPATH_SEARCH_PATHS = (
 					"$(inherited)",
 					"@executable_path/Frameworks",
@@ -563,6 +579,22 @@
 				CURRENT_PROJECT_VERSION = "$(FLUTTER_BUILD_NUMBER)";
 				ENABLE_BITCODE = NO;
 				INFOPLIST_FILE = Runner/Info.plist;
+				"OTHER_LDFLAGS[sdk=iphoneos*]" = (
+					"$(inherited)",
+					"-force_load",
+					"$(PROJECT_DIR)/Frameworks/TunnDial.xcframework/ios-arm64/libtunn.a",
+					"-Wl,-u,_tunn_dial_start",
+					"-Wl,-u,_tunn_dial_stop",
+					"-Wl,-u,_tunn_dial_free",
+				);
+				"OTHER_LDFLAGS[sdk=iphonesimulator*]" = (
+					"$(inherited)",
+					"-force_load",
+					"$(PROJECT_DIR)/Frameworks/TunnDial.xcframework/ios-arm64_x86_64-simulator/libtunn.a",
+					"-Wl,-u,_tunn_dial_start",
+					"-Wl,-u,_tunn_dial_stop",
+					"-Wl,-u,_tunn_dial_free",
+				);
 				LD_RUNPATH_SEARCH_PATHS = (
 					"$(inherited)",
 					"@executable_path/Frameworks",
@@ -586,6 +618,22 @@
 				CURRENT_PROJECT_VERSION = "$(FLUTTER_BUILD_NUMBER)";
 				ENABLE_BITCODE = NO;
 				INFOPLIST_FILE = Runner/Info.plist;
+				"OTHER_LDFLAGS[sdk=iphoneos*]" = (
+					"$(inherited)",
+					"-force_load",
+					"$(PROJECT_DIR)/Frameworks/TunnDial.xcframework/ios-arm64/libtunn.a",
+					"-Wl,-u,_tunn_dial_start",
+					"-Wl,-u,_tunn_dial_stop",
+					"-Wl,-u,_tunn_dial_free",
+				);
+				"OTHER_LDFLAGS[sdk=iphonesimulator*]" = (
+					"$(inherited)",
+					"-force_load",
+					"$(PROJECT_DIR)/Frameworks/TunnDial.xcframework/ios-arm64_x86_64-simulator/libtunn.a",
+					"-Wl,-u,_tunn_dial_start",
+					"-Wl,-u,_tunn_dial_stop",
+					"-Wl,-u,_tunn_dial_free",
+				);
 				LD_RUNPATH_SEARCH_PATHS = (
 					"$(inherited)",
 					"@executable_path/Frameworks",

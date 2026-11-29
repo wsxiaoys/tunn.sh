@@ -1,4 +1,5 @@
 import 'dart:async';
+import 'dart:ffi';
 import 'dart:io';
 import 'dart:typed_data';
 
@@ -267,6 +268,46 @@ void main() {
       );
 
       expect(await factory.tunnDialForTesting(node), isNull);
+    });
+  });
+
+  group('TunnDialLibrary.tryLoad', () {
+    test('iOS resolves the engine from the process image and falls back to null',
+        () {
+      var consulted = false;
+      final library = TunnDialLibrary.tryLoad(
+        isIOS: true,
+        processLibrary: () {
+          consulted = true;
+          return DynamicLibrary.process();
+        },
+      );
+      expect(consulted, isTrue);
+      // The test process carries no tunn_dial_* symbols, so the loader must
+      // degrade to null (the caller then uses the relay bastion) rather than
+      // throwing.
+      expect(library, isNull);
+    });
+
+    test('iOS falls back to null when the process lookup throws', () {
+      final library = TunnDialLibrary.tryLoad(
+        isIOS: true,
+        processLibrary: () => throw StateError('no process image'),
+      );
+      expect(library, isNull);
+    });
+
+    test('a non-iOS host does not consult the process image', () {
+      var consulted = false;
+      TunnDialLibrary.tryLoad(
+        isIOS: false,
+        overridePath: '/nonexistent/libtunn.dylib',
+        processLibrary: () {
+          consulted = true;
+          return DynamicLibrary.process();
+        },
+      );
+      expect(consulted, isFalse);
     });
   });
 }
