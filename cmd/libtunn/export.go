@@ -8,13 +8,16 @@ package main
 import "C"
 
 import (
+	"context"
 	"encoding/json"
 	"sync"
+	"time"
 	"unsafe"
 
 	"golang.org/x/crypto/ssh"
 
 	"tunn.sh/internal/dialbridge"
+	"tunn.sh/internal/netcheck"
 )
 
 // proxies maps a live proxy's loopback address back to it, so tunn_dial_stop
@@ -82,6 +85,57 @@ func tunn_dial_stop(cAddr *C.char) {
 	if p != nil {
 		_ = p.Close()
 	}
+}
+
+// tunn_dial_status returns the live route of the proxy whose loopback address
+// tunn_dial_start returned, as a JSON object:
+//
+//	{"state":"ready","route":"direct","rtt_ms":12}   a route is known
+//	{"state":"pending"}                                 proxy up, no route yet
+//	{"error":"unknown proxy"}                            the address is not registered
+//
+// It never blocks: the route is read from the proxy's in-process state, so the
+// caller can poll it on a short timer. The caller owns the returned string and
+// frees it with tunn_dial_free.
+//
+//export tunn_dial_status
+func tunn_dial_status(cAddr *C.char) *C.char {
+	addr := C.GoString(cAddr)
+	mu.Lock()
+	p := proxies[addr]
+	mu.Unlock()
+	if p == nil {
+		return C.CString(`{"error":"unknown proxy"}`)
+	}
+	rt, ok := p.Route()
+	if !ok {
+		return C.CString(`{"state":"pending"}`)
+	}
+	b, _ := json.Marshal(map[string]any{
+		"state":  "ready",
+		"route":  rt.Kind,
+		"rtt_ms": rt.RTT.Milliseconds(),
+	})
+	return C.CString(string(b))
+}
+
+// tunn_netcheck runs `tunn netcheck` for the given relay ("" => tunn.sh) and
+// returns its Result marshalled as JSON. It is BLOCKING, up to ~10s: the check
+// gathers the local NAT mapping over STUN and probes the relay edge, so the
+// caller must run it off its UI thread (a background isolate on the Dart side).
+// A 12s context bounds it. The caller owns the returned string and frees it
+// with tunn_dial_free.
+//
+//export tunn_netcheck
+func tunn_netcheck(cRelay *C.char) *C.char {
+	ctx, cancel := context.WithTimeout(context.Background(), 12*time.Second)
+	defer cancel()
+	res := netcheck.Run(ctx, netcheck.Config{Relay: C.GoString(cRelay)})
+	b, err := json.Marshal(res)
+	if err != nil {
+		return result("", err)
+	}
+	return C.CString(string(b))
 }
 
 // tunn_dial_free releases a string returned by tunn_dial_start.

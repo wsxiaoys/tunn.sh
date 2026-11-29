@@ -19,6 +19,15 @@ abstract interface class TunnDialBackend {
 
   /// Stops the proxy whose loopback address [start] returned.
   void stop(String addr);
+
+  /// Returns the bridge's raw JSON route reply for the proxy at [addr]:
+  /// `{"state":"ready","route":...,"rtt_ms":...}`, `{"state":"pending"}`, or
+  /// `{"error":"unknown proxy"}`. Cheap enough to poll.
+  String status(String addr);
+
+  /// Runs `tunn netcheck` for [relay] and returns its Result JSON. BLOCKING, up
+  /// to ~10s; the caller must run it off the UI thread (a background isolate).
+  String netcheck(String relay);
 }
 
 typedef _StartNative =
@@ -41,12 +50,17 @@ typedef _StartDart =
     );
 typedef _StopNative = Void Function(Pointer<Utf8>);
 typedef _StopDart = void Function(Pointer<Utf8>);
+typedef _StatusNative = Pointer<Utf8> Function(Pointer<Utf8>);
+typedef _StatusDart = Pointer<Utf8> Function(Pointer<Utf8>);
+typedef _NetcheckNative = Pointer<Utf8> Function(Pointer<Utf8>);
+typedef _NetcheckDart = Pointer<Utf8> Function(Pointer<Utf8>);
 typedef _FreeNative = Void Function(Pointer<Utf8>);
 typedef _FreeDart = void Function(Pointer<Utf8>);
 
 /// The embedded Go `tunn dial` engine, exposed to dart:ffi through its C API:
-/// `tunn_dial_start` (returns `127.0.0.1:<port>`), `tunn_dial_stop`, and
-/// `tunn_dial_free`.
+/// `tunn_dial_start` (returns `127.0.0.1:<port>`), `tunn_dial_stop`,
+/// `tunn_dial_status` (the live route), `tunn_netcheck` (the local NAT/edge
+/// check), and `tunn_dial_free`.
 ///
 /// On macOS the engine ships as the `libtunn.dylib` built by `make dial-lib`
 /// and linked into the app bundle; it is loaded there with [DynamicLibrary.open].
@@ -56,10 +70,12 @@ typedef _FreeDart = void Function(Pointer<Utf8>);
 /// when the symbols cannot be found the loader returns null and the caller
 /// falls back to the relay bastion.
 class TunnDialLibrary implements TunnDialBackend {
-  TunnDialLibrary._(this._start, this._stop, this._free);
+  TunnDialLibrary._(this._start, this._stop, this._status, this._netcheck, this._free);
 
   final _StartDart _start;
   final _StopDart _stop;
+  final _StatusDart _status;
+  final _NetcheckDart _netcheck;
   final _FreeDart _free;
 
   /// Loads the bridge. An explicit [overridePath] (and `$TUNN_DIAL_LIB`) wins on
@@ -106,15 +122,18 @@ class TunnDialLibrary implements TunnDialBackend {
     return null;
   }
 
-  /// Resolves the three C symbols from [open]; returns null (rather than
+  /// Resolves the five C symbols from [open]; returns null (rather than
   /// throwing) when the library cannot be loaded or a symbol is missing, so one
-  /// bad candidate does not abort the search.
+  /// bad candidate does not abort the search (and an older library without the
+  /// route/netcheck symbols falls back to the relay bastion).
   static TunnDialLibrary? _openLibrary(DynamicLibrary Function() open) {
     try {
       final lib = open();
       return TunnDialLibrary._(
         lib.lookupFunction<_StartNative, _StartDart>('tunn_dial_start'),
         lib.lookupFunction<_StopNative, _StopDart>('tunn_dial_stop'),
+        lib.lookupFunction<_StatusNative, _StatusDart>('tunn_dial_status'),
+        lib.lookupFunction<_NetcheckNative, _NetcheckDart>('tunn_netcheck'),
         lib.lookupFunction<_FreeNative, _FreeDart>('tunn_dial_free'),
       );
     } catch (_) {
@@ -185,6 +204,32 @@ class TunnDialLibrary implements TunnDialBackend {
       _stop(addrC);
     } finally {
       malloc.free(addrC);
+    }
+  }
+
+  @override
+  String status(String addr) => _stringCall(_status, addr);
+
+  @override
+  String netcheck(String relay) => _stringCall(_netcheck, relay);
+
+  /// Calls a `char* f(char*)` export, copying the returned string and freeing
+  /// both it and the argument. A null return is surfaced as an error object so
+  /// the caller's parser degrades instead of dereferencing null.
+  String _stringCall(_StatusDart fn, String arg) {
+    final argC = arg.toNativeUtf8();
+    try {
+      final result = fn(argC);
+      if (result == nullptr) {
+        return '{"error":"the tunn dial bridge returned nothing"}';
+      }
+      try {
+        return result.toDartString();
+      } finally {
+        _free(result);
+      }
+    } finally {
+      malloc.free(argC);
     }
   }
 }

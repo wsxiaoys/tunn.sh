@@ -24,6 +24,7 @@ import 'package:conduit/features/terminal/domain/predictive_terminal_session.dar
 import 'package:conduit/features/terminal/domain/roaming_terminal_session.dart';
 import 'package:conduit/features/terminal/domain/ssh_terminal_repository.dart';
 import 'package:conduit/features/terminal/domain/ssh_terminal_session.dart';
+import 'package:conduit/features/terminal/domain/tunn_dial.dart';
 import 'package:dartssh2/dartssh2.dart';
 import 'package:fido2/fido2_client.dart';
 import 'package:flutter/foundation.dart';
@@ -220,6 +221,9 @@ class FakeTerminalSession implements SshTerminalSession {
   bool alive = true;
 
   @override
+  ValueListenable<TunnelRoute?>? get tunnelRoute => null;
+
+  @override
   Future<void> get done => _done.future;
 
   @override
@@ -246,13 +250,16 @@ class FakeTerminalSession implements SshTerminalSession {
 }
 
 class TrackableTerminalSession implements SshTerminalSession {
-  TrackableTerminalSession({this.completeAfterSends});
+  TrackableTerminalSession({this.completeAfterSends, this.tunnelRoute});
 
   final int? completeAfterSends;
   final Completer<void> _done = Completer<void>();
   final List<List<int>> sent = <List<int>>[];
   int closeCount = 0;
   bool alive = true;
+
+  @override
+  final ValueListenable<TunnelRoute?>? tunnelRoute;
 
   @override
   Future<void> get done => _done.future;
@@ -330,6 +337,9 @@ class FakeRoamingTerminalSession
   bool alive = true;
 
   @override
+  ValueListenable<TunnelRoute?>? get tunnelRoute => null;
+
+  @override
   Future<void> get done => _done.future;
 
   @override
@@ -372,6 +382,9 @@ class FakePredictiveTerminalSession
   final List<List<int>> sent = <List<int>>[];
   int _inputState = 0;
   bool alive = true;
+
+  @override
+  ValueListenable<TunnelRoute?>? get tunnelRoute => null;
 
   @override
   Future<void> get done => _done.future;

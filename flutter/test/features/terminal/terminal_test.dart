@@ -13,10 +13,12 @@ import 'package:conduit/features/terminal/data/ssh_error_formatter.dart';
 import 'package:conduit/features/terminal/domain/host_key_prompt.dart';
 import 'package:conduit/features/terminal/domain/host_key_verifier.dart';
 import 'package:conduit/features/terminal/domain/security_key_interaction.dart';
+import 'package:conduit/features/terminal/domain/tunn_dial.dart';
 import 'package:conduit/features/terminal/presentation/host_key_prompt_coordinator.dart';
 import 'package:conduit/features/terminal/presentation/terminal_keyboard_bar.dart';
 import 'package:conduit/features/terminal/presentation/terminal_keyboard_controller.dart';
 import 'package:conduit/features/terminal/presentation/terminal_session_controller.dart';
+import 'package:conduit/features/terminal/presentation/widgets/terminal_header.dart';
 import 'package:conduit/features/terminal/presentation/widgets/terminal_surface.dart';
 import 'package:conduit_vt/conduit_vt.dart';
 import 'package:crypto/crypto.dart' as crypto;
@@ -2045,6 +2047,119 @@ void main() {
         expect(coordinator.current, isNull);
       },
     );
+  });
+
+  group('live tunnel route', () {
+    test('the controller surfaces the session route and clears it on close',
+        () async {
+      final route = ValueNotifier<TunnelRoute?>(
+        const TunnelRoute(kind: TunnelRouteKind.relay, rtt: Duration.zero),
+      );
+      final controller = TerminalSessionController(
+        host: buildHost('route'),
+        repository: ImmediateTerminalRepository(
+          TrackableTerminalSession(tunnelRoute: route),
+        ),
+      );
+      addTearDown(controller.dispose);
+
+      await controller.connect();
+      expect(controller.tunnelRoute?.kind, TunnelRouteKind.relay);
+
+      var notifications = 0;
+      controller.addListener(() => notifications += 1);
+      route.value = const TunnelRoute(
+        kind: TunnelRouteKind.direct,
+        rtt: Duration(milliseconds: 9),
+      );
+      expect(controller.tunnelRoute?.kind, TunnelRouteKind.direct);
+      expect(controller.tunnelRoute?.rtt, const Duration(milliseconds: 9));
+      expect(notifications, 1);
+
+      await controller.disconnect();
+      expect(controller.tunnelRoute, isNull);
+      route.dispose();
+    });
+
+    test('tunnelRouteLabel maps every kind and appends the RTT', () {
+      expect(
+        tunnelRouteLabel(
+          const TunnelRoute(kind: TunnelRouteKind.direct, rtt: Duration(milliseconds: 12)),
+        ),
+        '直连 · 12ms',
+      );
+      expect(
+        tunnelRouteLabel(
+          const TunnelRoute(kind: TunnelRouteKind.directWan, rtt: Duration.zero),
+        ),
+        '打洞',
+      );
+      expect(
+        tunnelRouteLabel(
+          const TunnelRoute(kind: TunnelRouteKind.peerRelay, rtt: Duration(milliseconds: 20)),
+        ),
+        '房间中继 · 20ms',
+      );
+      expect(
+        tunnelRouteLabel(
+          const TunnelRoute(kind: TunnelRouteKind.relay, rtt: Duration.zero),
+        ),
+        '中继',
+      );
+      // An unknown future kind is shown verbatim rather than hidden.
+      expect(
+        tunnelRouteLabel(
+          const TunnelRoute(kind: 'quantum', rtt: Duration.zero),
+        ),
+        'quantum',
+      );
+    });
+
+    testWidgets('the header chip updates in place when the route changes',
+        (tester) async {
+      final route = ValueNotifier<TunnelRoute?>(
+        const TunnelRoute(kind: TunnelRouteKind.relay, rtt: Duration.zero),
+      );
+      final controller = TerminalSessionController(
+        host: buildHost('chip'),
+        repository: ImmediateTerminalRepository(
+          TrackableTerminalSession(tunnelRoute: route),
+        ),
+      );
+      addTearDown(controller.dispose);
+      // connect() awaits the session's subscriptions, which the widget-test
+      // fake-async zone does not drive; runAsync runs it on the real loop (the
+      // same pattern terminal_upload_test.dart uses).
+      await tester.runAsync(controller.connect);
+
+      await tester.pumpWidget(
+        MaterialApp(
+          home: Scaffold(
+            body: ListenableBuilder(
+              listenable: controller,
+              builder: (context, _) => TerminalHeader(
+                session: controller,
+                palette: AppPalette.catppuccin,
+                brightness: Brightness.dark,
+                onBack: () {},
+                onReconnect: () {},
+              ),
+            ),
+          ),
+        ),
+      );
+      expect(find.text('中继'), findsOneWidget);
+
+      route.value = const TunnelRoute(
+        kind: TunnelRouteKind.direct,
+        rtt: Duration(milliseconds: 12),
+      );
+      await tester.pump();
+      expect(find.text('直连 · 12ms'), findsOneWidget);
+      expect(find.text('中继'), findsNothing);
+
+      route.dispose();
+    });
   });
 }
 

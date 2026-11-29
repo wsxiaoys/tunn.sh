@@ -98,6 +98,15 @@ const (
 	punchSprayInterval = 150 * time.Millisecond
 )
 
+// Route is the live path a dial session settled on. Kind is the UI vocabulary
+// the race assigns to a winner ("direct", "direct-wan", "peer-relay", "relay");
+// RTT is the candidate path's measured latency, 0 when unknown (the central
+// relay carries no measurement).
+type Route struct {
+	Kind string
+	RTT  time.Duration
+}
+
 // Config configures one `tunn dial` run.
 type Config struct {
 	Relay         string   // relay ssh host (or host:port): "tunn.sh"
@@ -132,6 +141,11 @@ type Config struct {
 	// desktop default (stock ssh, sshCLI); the embedded app bridge sets an
 	// in-process golang.org/x/crypto/ssh transport (RelayClient) instead.
 	RelayTransport RelayTransport
+
+	// OnRoute is called whenever the session's live path is set or changes: the
+	// initial race winner, a resume reattach, and a background path upgrade. It
+	// must not block (it runs on the race/upgrade goroutine).
+	OnRoute func(Route)
 
 	// Test seams. Nil in production, where Run wires the real implementations.
 	newSocket    func() (net.PacketConn, error)
@@ -609,6 +623,9 @@ func (r *runner) raceMode(ctx context.Context, p peer, allowRelay bool) (*winner
 	select {
 	case w := <-ch:
 		r.chosen.Store(w)
+		if allowRelay {
+			r.reportRoute(w)
+		}
 		r.abortLosers(w)
 		return w, nil
 	case <-r.count.done:
@@ -617,6 +634,9 @@ func (r *runner) raceMode(ctx context.Context, p peer, allowRelay bool) (*winner
 		select {
 		case w := <-ch:
 			r.chosen.Store(w)
+			if allowRelay {
+				r.reportRoute(w)
+			}
 			r.abortLosers(w)
 			return w, nil
 		default:
@@ -632,6 +652,19 @@ func (r *runner) headStart() time.Duration {
 		return r.cfg.HeadStart
 	}
 	return DefaultHeadStart
+}
+
+// reportRoute hands a chosen path to Config.OnRoute. It is called for the
+// initial race and a resume reattach (both race with allowRelay set), and by
+// the upgrade loop once a background swap lands. The background upgrade probe
+// races with allowRelay=false and is deliberately not reported here: its winner
+// is only a candidate until SwapTransport succeeds, so surfacing it would show
+// a route the session is not actually riding yet.
+func (r *runner) reportRoute(w *winner) {
+	if r.cfg.OnRoute == nil {
+		return
+	}
+	r.cfg.OnRoute(Route{Kind: w.kind, RTT: w.rtt})
 }
 
 func (r *runner) wanWindow() time.Duration {

@@ -3,6 +3,73 @@ import 'dart:convert';
 import 'package:conduit/core/app_failure.dart';
 import 'package:dartssh2/dartssh2.dart';
 
+/// The route-kind vocabulary the Go dial engine assigns to a winning path
+/// (`internal/dial/Route.Kind`). It is the single source of truth the UI maps to
+/// labels, so a kind string is never spelled twice.
+abstract final class TunnelRouteKind {
+  /// A LAN direct QUIC link (the node answered on a host candidate).
+  static const String direct = 'direct';
+
+  /// A WAN hole-punched direct QUIC link (an srflx candidate answered).
+  static const String directWan = 'direct-wan';
+
+  /// An in-room peer relay that splices the caller to the node.
+  static const String peerRelay = 'peer-relay';
+
+  /// The central relay fallback (`ssh -W`).
+  static const String relay = 'relay';
+}
+
+/// The live path one embedded-dial session is riding, as the Go bridge reports
+/// it. [rtt] is the candidate path's measured latency; it is zero when the route
+/// carries no measurement (the central relay).
+class TunnelRoute {
+  const TunnelRoute({required this.kind, required this.rtt});
+
+  final String kind;
+  final Duration rtt;
+
+  @override
+  bool operator ==(Object other) =>
+      other is TunnelRoute && other.kind == kind && other.rtt == rtt;
+
+  @override
+  int get hashCode => Object.hash(kind, rtt);
+}
+
+/// Parses the JSON `tunn_dial_status` returns:
+///
+///   `{"state":"ready","route":"direct","rtt_ms":12}` a route is known
+///   `{"state":"pending"}`                             proxy up, no route yet
+///   `{"error":"unknown proxy"}`                       the address is unregistered
+///
+/// Returns the route when ready, or null while pending, on an error, or on a
+/// malformed reply (the badge simply does not show). It never throws, so a poll
+/// against a proxy that is starting up or gone is not an error.
+TunnelRoute? parseTunnDialStatus(String json) {
+  final Object? decoded;
+  try {
+    decoded = jsonDecode(json);
+  } on FormatException {
+    return null;
+  }
+  if (decoded is! Map) {
+    return null;
+  }
+  if (decoded['state'] != 'ready') {
+    return null;
+  }
+  final kind = decoded['route'];
+  if (kind is! String || kind.isEmpty) {
+    return null;
+  }
+  final ms = decoded['rtt_ms'];
+  return TunnelRoute(
+    kind: kind,
+    rtt: Duration(milliseconds: ms is num ? ms.round() : 0),
+  );
+}
+
 /// Where the embedded Go `dial` engine should reach one tunn.sh node: the relay
 /// to signal through and the node as the relay names it (`tunn.sh+<name>`).
 class TunnDialTarget {

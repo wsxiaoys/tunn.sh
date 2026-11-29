@@ -15,11 +15,19 @@ import 'package:flutter_test/flutter_test.dart';
 import '../../support/test_doubles.dart';
 
 class FakeTunnDialBackend implements TunnDialBackend {
-  FakeTunnDialBackend(this.reply);
+  FakeTunnDialBackend(
+    this.reply, {
+    this.statusReply = '{"state":"pending"}',
+    this.netcheckReply = '{}',
+  });
 
   final String reply;
+  String statusReply;
+  final String netcheckReply;
   final starts = <Map<String, String>>[];
   final stops = <String>[];
+  final statuses = <String>[];
+  final netchecks = <String>[];
 
   @override
   String start({
@@ -43,6 +51,18 @@ class FakeTunnDialBackend implements TunnDialBackend {
 
   @override
   void stop(String addr) => stops.add(addr);
+
+  @override
+  String status(String addr) {
+    statuses.add(addr);
+    return statusReply;
+  }
+
+  @override
+  String netcheck(String relay) {
+    netchecks.add(relay);
+    return netcheckReply;
+  }
 }
 
 class FakeTunnDial implements TunnDial {
@@ -135,6 +155,30 @@ void main() {
     });
   });
 
+  group('parseTunnDialStatus', () {
+    test('reads a ready route with its RTT', () {
+      final route = parseTunnDialStatus(
+        '{"state":"ready","route":"direct","rtt_ms":12}',
+      );
+      expect(route, isNotNull);
+      expect(route!.kind, TunnelRouteKind.direct);
+      expect(route.rtt, const Duration(milliseconds: 12));
+    });
+
+    test('is null while the proxy is still racing', () {
+      expect(parseTunnDialStatus('{"state":"pending"}'), isNull);
+    });
+
+    test('is null for an unknown proxy', () {
+      expect(parseTunnDialStatus('{"error":"unknown proxy"}'), isNull);
+    });
+
+    test('is null for a malformed reply', () {
+      expect(parseTunnDialStatus('not json'), isNull);
+      expect(parseTunnDialStatus('{"state":"ready"}'), isNull);
+    });
+  });
+
   group('NativeTunnDial', () {
     test('starts the bridge, connects the loopback socket, and stops on close',
         () async {
@@ -168,6 +212,45 @@ void main() {
 
       await socket.close();
       expect(backend.stops, ['127.0.0.1:${server.port}']);
+    });
+
+    test('exposes the live route and updates it in place while open', () async {
+      final server = await _echoServer();
+      addTearDown(server.close);
+      final backend = FakeTunnDialBackend(
+        '{"addr":"127.0.0.1:${server.port}"}',
+        statusReply: '{"state":"ready","route":"relay"}',
+      );
+      final dial = NativeTunnDial(
+        backend,
+        routePollInterval: const Duration(milliseconds: 10),
+      );
+
+      final socket = await dial.connect(
+        const TunnDialTarget(
+          relay: 'tunn.sh',
+          relayPort: 22,
+          target: 'tunn.sh+gpu',
+        ),
+        keyPem: 'KEY',
+        timeout: const Duration(seconds: 5),
+      );
+      final dialSocket = socket as TunnDialSocket;
+      expect(dialSocket.route.value?.kind, TunnelRouteKind.relay);
+
+      // The engine's background upgrade moves the session off the relay; the
+      // next poll must publish the new kind and RTT.
+      backend.statusReply =
+          '{"state":"ready","route":"direct","rtt_ms":7}';
+      await Future<void>.delayed(const Duration(milliseconds: 40));
+      expect(dialSocket.route.value?.kind, TunnelRouteKind.direct);
+      expect(dialSocket.route.value?.rtt, const Duration(milliseconds: 7));
+
+      // Closing the socket stops the poll, so a dead proxy is never queried.
+      await socket.close();
+      final polls = backend.statuses.length;
+      await Future<void>.delayed(const Duration(milliseconds: 40));
+      expect(backend.statuses.length, polls);
     });
 
     test('rejects an empty identity key before starting the bridge', () {

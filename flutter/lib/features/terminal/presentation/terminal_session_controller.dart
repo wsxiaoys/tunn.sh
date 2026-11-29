@@ -12,6 +12,7 @@ import 'package:conduit/features/terminal/domain/security_key_interaction.dart';
 import 'package:conduit/features/terminal/domain/ssh_terminal_repository.dart';
 import 'package:conduit/features/terminal/domain/ssh_terminal_session.dart';
 import 'package:conduit/features/terminal/domain/terminal_string_sequence_filter.dart';
+import 'package:conduit/features/terminal/domain/tunn_dial.dart';
 import 'package:conduit/features/terminal/presentation/terminal_keyboard_controller.dart';
 import 'package:conduit_vt/conduit_vt.dart';
 import 'package:flutter/foundation.dart';
@@ -50,6 +51,8 @@ class TerminalSessionController extends ChangeNotifier {
 
   TerminalConnectionStatus _status = TerminalConnectionStatus.idle;
   SshTerminalSession? _session;
+  ValueListenable<TunnelRoute?>? _tunnelRouteListenable;
+  TunnelRoute? _tunnelRoute;
   StreamSubscription<String>? _stdoutSubscription;
   StreamSubscription<String>? _stderrSubscription;
   StreamSubscription<void>? _doneSubscription;
@@ -73,6 +76,11 @@ class TerminalSessionController extends ChangeNotifier {
 
   TerminalConnectionStatus get status => _status;
   String get title => host.name;
+
+  /// The live tunnel route for the active session, when the embedded dial
+  /// bridge reports one; null for ordinary transports and until the first
+  /// winner. It updates in place on a background path upgrade.
+  TunnelRoute? get tunnelRoute => _tunnelRoute;
   bool get isConnected => _status == TerminalConnectionStatus.connected;
   bool get predictiveEchoEnabled => _predictiveEchoEnabled;
   TerminalEnterSequence get enterSequence => _enterSequence;
@@ -153,6 +161,10 @@ class TerminalSessionController extends ChangeNotifier {
         return;
       }
       _session = session;
+      _tunnelRouteListenable?.removeListener(_handleTunnelRouteChanged);
+      _tunnelRouteListenable = session.tunnelRoute;
+      _tunnelRoute = _tunnelRouteListenable?.value;
+      _tunnelRouteListenable?.addListener(_handleTunnelRouteChanged);
 
       if (!_silentReconnect) {
         terminal.buffer.clear();
@@ -261,6 +273,10 @@ class TerminalSessionController extends ChangeNotifier {
     _connectivitySubscription = null;
     _echoAckSubscription = null;
     _predictiveEcho.reset();
+
+    _tunnelRouteListenable?.removeListener(_handleTunnelRouteChanged);
+    _tunnelRouteListenable = null;
+    _tunnelRoute = null;
 
     final session = _session;
     _session = null;
@@ -563,6 +579,17 @@ class TerminalSessionController extends ChangeNotifier {
     notifyListeners();
   }
 
+  /// Repaints the header when the engine's live route changes (a background
+  /// upgrade moves the session off the relay without any session event).
+  void _handleTunnelRouteChanged() {
+    final next = _tunnelRouteListenable?.value;
+    if (next == _tunnelRoute) {
+      return;
+    }
+    _tunnelRoute = next;
+    notifyListeners();
+  }
+
   void _fail(String message) {
     if (_disposed) {
       return;
@@ -576,6 +603,8 @@ class TerminalSessionController extends ChangeNotifier {
   void dispose() {
     _disposed = true;
     _connectionGeneration += 1;
+    _tunnelRouteListenable?.removeListener(_handleTunnelRouteChanged);
+    _tunnelRouteListenable = null;
     _resizeTimer?.cancel();
     unawaited(_stdoutSubscription?.cancel());
     unawaited(_stderrSubscription?.cancel());
