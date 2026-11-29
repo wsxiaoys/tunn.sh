@@ -41,7 +41,7 @@ RUN chmod 0755 /usr/local/bin/tunn.sh /usr/local/bin/docker-entrypoint.sh && \
     chmod 0644 /usr/local/share/tunn/clients/*
 
 VOLUME ["/data"]
-EXPOSE 2222 8080
+EXPOSE 2222 8080 3478/udp
 
 # --public is the host[:port] clients use to reach this server, so it cannot be
 # baked into the image: the entrypoint reads TUNN_PUBLIC (plus TUNN_ADDR,

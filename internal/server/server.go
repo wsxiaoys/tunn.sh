@@ -34,6 +34,7 @@ import (
 	"tunn.sh/internal/pair"
 	"tunn.sh/internal/proto"
 	"tunn.sh/internal/store"
+	"tunn.sh/internal/stun"
 	"tunn.sh/internal/tui"
 	"tunn.sh/internal/web"
 )
@@ -58,6 +59,13 @@ type Config struct {
 	AppURL      string   // the page, e.g. "https://app.tunn.sh" (pairing links)
 	RelayURL    string   // how the page reaches the relay, e.g. "wss://relay.tunn.sh"
 	WebIPHeader string   // client IP header from a trusted proxy, e.g. "X-Real-IP"
+
+	// STUNAddr is the UDP address of the optional STUN server for the direct
+	// (rung 2) path: a node learns the server-reflexive mapping of its
+	// peer-to-peer socket by Binding here, and a caller uses the same server to
+	// detect a symmetric NAT. "" disables it. On Fly.io it binds
+	// "fly-global-services:3478" so the client source IP and port survive.
+	STUNAddr string
 }
 
 // The hosted page and relay. A pairing link names the relay only when it
@@ -83,7 +91,15 @@ type Server struct {
 	Public    Public
 	AppURL    string
 
+	// StunAddr is the bound STUN UDP address ("" = off). It is the real bound
+	// address, so ":0" or "fly-global-services:3478" resolves to what the
+	// socket actually listens on.
+	StunAddr string
+
 	relayURL string
+
+	stunPC   net.PacketConn
+	stunStop context.CancelFunc
 
 	clients *clientSet
 	callers *callerSessions // the live ssh -J sessions this edge granted
@@ -250,6 +266,23 @@ func New(cfg Config) (*Server, error) {
 			Jump: s.Public.Jump(), IPHeader: cfg.WebIPHeader,
 			SSHAddr: net.JoinHostPort("127.0.0.1", port)})
 		s.Web = &http.Server{Addr: cfg.WebAddr, Handler: rel.Handler(), ReadHeaderTimeout: 10 * time.Second}
+	}
+	// The optional STUN server for the direct (rung 2) path. It binds here, at
+	// startup, so a bad address (a taken port, a bad --stun-addr) fails the
+	// process rather than a node discovering it later; it serves for the
+	// process's life and Drain closes it like the other listeners.
+	if cfg.STUNAddr != "" {
+		pc, err := net.ListenPacket("udp", cfg.STUNAddr)
+		if err != nil {
+			return nil, fmt.Errorf("stun: %w", err)
+		}
+		ctx, stop := context.WithCancel(context.Background())
+		s.stunPC, s.stunStop, s.StunAddr = pc, stop, pc.LocalAddr().String()
+		go func() {
+			if err := stun.Serve(ctx, pc); err != nil {
+				log.Printf("stun: %v", err)
+			}
+		}()
 	}
 	s.tea = wishtea.Middleware(func(sess ssh.Session) (tea.Model, []tea.ProgramOption) {
 		room, mem, _, _ := s.Mesh.Store.Lookup(sessionKey(sess)) // shell() read it just now

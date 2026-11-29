@@ -39,6 +39,8 @@ func main() {
 		edgeAddr   = flag.String("edge-addr", "", `this edge's private inter-edge HOST:PORT, bound and advertised verbatim, or "auto" for this host's single ULA IPv6 address (fc00::/7) on :7443; never a wildcard, needs TUNN_REDIS_URL ("" = no listener)`)
 		edgeRegion = flag.String("edge-region", "", `this edge's region, shown on the nodes whose tunnel it holds, e.g. "sin"; used with TUNN_REDIS_URL only ("" = none shown)`)
 
+		stunAddr = flag.String("stun-addr", "", `UDP address of the optional STUN server for the direct path, e.g. "fly-global-services:3478" ("" = off)`)
+
 		sessionRate = flag.Int("session-rate", mesh.DefaultSessionRate, fmt.Sprintf("bytes per second each session to a node (ssh -J, browser terminal) may move, both directions together, after its first %d bytes (0 = no limit)", mesh.DefaultSessionBurst))
 	)
 	flag.Usage = func() {
@@ -122,6 +124,7 @@ func main() {
 		EdgeAddr:    *edgeAddr,
 		EdgeRegion:  *edgeRegion,
 		SessionRate: *sessionRate,
+		STUNAddr:    *stunAddr,
 	})
 	if err != nil {
 		log.Fatalf("startup: %v", err)
@@ -151,6 +154,9 @@ func main() {
 		log.Printf("  inter-edge: %s", srv.EdgeAddr)
 	} else {
 		log.Printf("  inter-edge: off")
+	}
+	if srv.StunAddr != "" {
+		log.Printf("  stun: %s", srv.StunAddr)
 	}
 	if srv.Web != nil {
 		log.Printf("  relay: %s (page %s, relay %s)", *webAddr, *appURL, *relayURL)

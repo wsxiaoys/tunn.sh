@@ -23,6 +23,9 @@
 #                 the environment variable VAR (one fleet-wide value, each
 #                 machine resolving its own); unset = none shown; used with
 #                 TUNN_REDIS_URL only
+#   TUNN_STUN_ADDR UDP address of the optional STUN server for the direct
+#                 (rung 2) path, e.g. "fly-global-services:3478" on Fly.io
+#                 (needs a UDP [[services]] on :3478); unset = off
 #
 # relay.tunn.sh (browsers):
 #   TUNN_WEB_ADDR       relay HTTP listen address (default :8080; empty = off)
@@ -79,6 +82,7 @@ case "$edge_region" in
 '$'*) edge_region="$(printenv "${edge_region#\$}" 2>/dev/null || true)" ;;
 esac
 [ -n "$edge_region" ] && set -- --edge-region "$edge_region" "$@"
+[ -n "${TUNN_STUN_ADDR:-}" ] && set -- --stun-addr "$TUNN_STUN_ADDR" "$@"
 
 # An inline host key needs no file: the server reads TUNN_HOST_KEY itself, so
 # --key (which would be a second, conflicting source) must not be passed.
