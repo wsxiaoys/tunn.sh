@@ -47,6 +47,9 @@ func daemonArgs(cfg Config, bin string) []string {
 	if cfg.Shell != "" {
 		args = append(args, "--shell", cfg.Shell)
 	}
+	if cfg.NoRelay {
+		args = append(args, "--no-relay")
+	}
 	return args
 }
 

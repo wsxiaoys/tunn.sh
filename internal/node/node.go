@@ -41,6 +41,11 @@ type Config struct {
 	// env vars TUNN_STUN / TUNN_STUN_SECONDARY override them.
 	StunPrimary   string
 	StunSecondary string
+
+	// NoRelay opts a node out of serving as an in-room peer relay (rung 3):
+	// it does not advertise the StreamRelay capability, so the server never
+	// picks it as R. Set by `tunn connect --no-relay` / TUNN_NO_RELAY=1.
+	NoRelay bool
 }
 
 // FatalError is a server-side refusal; retrying will not help.
@@ -264,7 +269,7 @@ func handshake(sess *yamux.Session, cfg Config, srv *innerServer, direct *direct
 		HostKey:    srv.hostKeyString(),
 		Platform:   runtime.GOOS + "/" + runtime.GOARCH,
 		Shell:      cfg.Shell,
-		Streams:    []string{proto.StreamSSH, proto.StreamWeb, proto.StreamPunch},
+		Streams:    advertisedStreams(direct, cfg.NoRelay),
 		Candidates: direct.candidates(),
 	}); err != nil {
 		return err
@@ -439,6 +444,9 @@ func reinstallCommand(cfg Config) string {
 	if cfg.Shell != "" {
 		words = append(words, "--shell", cfg.Shell)
 	}
+	if cfg.NoRelay {
+		words = append(words, "--no-relay")
+	}
 	var line strings.Builder
 	for i, w := range words {
 		if i > 0 {
@@ -448,6 +456,18 @@ func reinstallCommand(cfg Config) string {
 	}
 	line.WriteString(" | sh")
 	return line.String()
+}
+
+// advertisedStreams is the stream-kind set a node puts in its hello: the three
+// it always serves, plus the in-room peer-relay capability when its direct
+// listener is up and it has not opted out (--no-relay). A node without the
+// capability is never picked as R.
+func advertisedStreams(direct *directLink, noRelay bool) []string {
+	streams := []string{proto.StreamSSH, proto.StreamWeb, proto.StreamPunch}
+	if direct != nil && !noRelay {
+		streams = append(streams, proto.StreamRelay)
+	}
+	return streams
 }
 
 // sumPrefix shortens a sha256 for a log line.

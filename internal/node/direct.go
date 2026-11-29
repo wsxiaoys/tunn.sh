@@ -16,9 +16,11 @@ import (
 	"os"
 	"strconv"
 	"sync"
+	"sync/atomic"
 	"time"
 
 	"github.com/quic-go/quic-go"
+	"golang.org/x/crypto/ssh"
 
 	"tunn.sh/internal/netiface"
 	"tunn.sh/internal/proto"
@@ -173,6 +175,12 @@ type directLink struct {
 
 	tokens *tokenTable
 
+	// relays holds the in-room peer-relay pairing slots this node arms as R
+	// (rung 3): a slot pairs a caller's leg with a target's leg and splices
+	// them. relayIdle bounds a spliced pair that has gone quiet.
+	relays    *relayTable
+	relayIdle time.Duration
+
 	mu    sync.Mutex
 	srflx *proto.Candidate // nil when absent or symmetric NAT
 
@@ -207,6 +215,8 @@ func listenDirect(srv *innerServer, log io.Writer, sc StunConfig) *directLink {
 		port:           port,
 		stunCh:         make(chan directPacket, 32),
 		tokens:         newTokenTable(punchTokenTTL, punchTokenMax),
+		relays:         newRelayTable(relaySlotTTL, relayMaxPairs),
+		relayIdle:      relayIdleTimeout,
 		punchSeen:      map[string]chan struct{}{},
 		prefaceTimeout: directPrefaceTimeout,
 		stun:           sc,
@@ -452,6 +462,12 @@ func (d *directLink) handleQUIC(ctx context.Context, conn *quic.Conn) {
 		return
 	}
 	if !d.tokens.use(tok) {
+		// Not a direct token for this node: it may be a peer-relay leg (a
+		// caller or a target dialing R for a rung-3 splice).
+		if slot, side, ok := d.relays.match(tok); ok {
+			d.serveRelayLeg(slot, side, st, conn)
+			return
+		}
 		_ = st.Close()
 		return
 	}
@@ -523,7 +539,7 @@ func selfSignedCert(priv ed25519.PrivateKey) (tls.Certificate, error) {
 // ignored, so the node never answers a scanner or a stale peer.
 func (d *directLink) handleProbe(b []byte, addr net.Addr) {
 	tok := proto.PunchToken(b)
-	if len(tok) == 0 || len(b) > punchProbeMax || !d.tokens.valid(tok) {
+	if len(tok) == 0 || len(b) > punchProbeMax || (!d.tokens.valid(tok) && !d.relays.valid(tok)) {
 		return
 	}
 	d.signalPunch(tok)
@@ -739,3 +755,463 @@ func (c *stunConn) SetReadDeadline(t time.Time) error {
 }
 
 func (c *stunConn) SetWriteDeadline(time.Time) error { return nil }
+
+// ── in-room peer relay (rung 3) ─────────────────────────────────────────────
+
+const (
+	// relaySlotTTL bounds how long a pairing slot on R waits for its second leg
+	// before it is abandoned; it matches the server's relay setup window.
+	relaySlotTTL = 15 * time.Second
+	// relayMaxPairs bounds concurrently armed (and active) relayed pairs, so a
+	// busy or hostile room cannot make a node splice unbounded streams.
+	relayMaxPairs = 32
+	// relayIdleTimeout closes a spliced pair that has carried no bytes for this
+	// long, reclaiming a half-dead pair even if neither leg ever sends FIN.
+	relayIdleTimeout = 10 * time.Minute
+	// relayDialTimeout bounds the target B's race to dial the relay R.
+	relayDialTimeout = 15 * time.Second
+)
+
+// relaySide names which leg of a pairing a token identifies.
+type relaySide uint8
+
+const (
+	sideA relaySide = iota
+	sideB
+)
+
+// relayLeg is one dialed-in leg of a relayed pair: its QUIC connection and the
+// stream that carries the (end-to-end encrypted) session through R.
+type relayLeg struct {
+	c    *quicStreamConn
+	conn *quic.Conn
+}
+
+// relaySlot is one pairing armed by R for a caller ↔ target pair: the two
+// one-time tokens, both peers' candidates (for the punch spray), and the two
+// legs as they arrive. Whichever leg arrives second splices the pair; the first
+// waits for the pair to resolve.
+type relaySlot struct {
+	tokenA, tokenB string
+	peerACands     []proto.Candidate
+	peerBCands     []proto.Candidate
+
+	mu      sync.Mutex
+	a, b    *relayLeg // legs as they arrive
+	started bool      // pairing resolved (both legs present): rejects a duplicate leg
+	expired bool      // the TTL elapsed before the partner arrived
+	done    chan struct{}
+	once    sync.Once
+	timer   *time.Timer
+}
+
+// attach records a leg for side. ok is false for a duplicate leg, or a slot
+// that already paired/expired. second reports that this leg completed the
+// pairing and must run the splice; partner is the other leg when second is true.
+func (s *relaySlot) attach(side relaySide, leg *relayLeg) (partner *relayLeg, second, ok bool) {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	if s.started || s.expired {
+		return nil, false, false
+	}
+	if side == sideA {
+		if s.a != nil {
+			return nil, false, false
+		}
+		s.a = leg
+	} else {
+		if s.b != nil {
+			return nil, false, false
+		}
+		s.b = leg
+	}
+	if s.a != nil && s.b != nil {
+		s.started = true
+		if side == sideA {
+			return s.b, true, true
+		}
+		return s.a, true, true
+	}
+	return nil, false, true
+}
+
+// closeDone wakes the first leg exactly once (pairing finished or TTL elapsed).
+func (s *relaySlot) closeDone() { s.once.Do(func() { close(s.done) }) }
+
+// relayTable maps the one-time pairing tokens of armed slots to their slot and
+// side, bounded by max live pairs. A slot leaves the table when it pairs (its
+// splice owns the legs) or when its TTL timer fires.
+type relayTable struct {
+	mu      sync.Mutex
+	entries map[string]relayEntry
+	active  map[*relaySlot]struct{}
+	ttl     time.Duration
+	max     int
+}
+
+// relayEntry is the table's mapping for one token: the slot it belongs to and
+// which leg it names.
+type relayEntry struct {
+	slot *relaySlot
+	side relaySide
+}
+
+func newRelayTable(ttl time.Duration, max int) *relayTable {
+	return &relayTable{
+		entries: map[string]relayEntry{},
+		active:  map[*relaySlot]struct{}{},
+		ttl:     ttl,
+		max:     max,
+	}
+}
+
+// install arms a pairing slot for the token pair (tokA, tokB). It returns false
+// when a token is empty, duplicated, or already armed, or when the live-pair cap
+// is reached — the caller answers the server "relay busy".
+func (t *relayTable) install(tokA, tokB string, aC, bC []proto.Candidate) (*relaySlot, bool) {
+	if tokA == "" || tokB == "" || tokA == tokB ||
+		len(tokA) > proto.MaxDirectToken || len(tokB) > proto.MaxDirectToken {
+		return nil, false
+	}
+	t.mu.Lock()
+	defer t.mu.Unlock()
+	if len(t.active) >= t.max {
+		return nil, false
+	}
+	if _, ok := t.entries[tokA]; ok {
+		return nil, false
+	}
+	if _, ok := t.entries[tokB]; ok {
+		return nil, false
+	}
+	s := &relaySlot{tokenA: tokA, tokenB: tokB, peerACands: aC, peerBCands: bC, done: make(chan struct{})}
+	t.active[s] = struct{}{}
+	t.entries[tokA] = relayEntry{s, sideA}
+	t.entries[tokB] = relayEntry{s, sideB}
+	s.timer = time.AfterFunc(t.ttl, func() { t.expire(s) })
+	return s, true
+}
+
+// match returns the slot and side a leg carrying tok belongs to.
+func (t *relayTable) match(tok string) (*relaySlot, relaySide, bool) {
+	t.mu.Lock()
+	defer t.mu.Unlock()
+	e, ok := t.entries[tok]
+	if !ok {
+		return nil, 0, false
+	}
+	return e.slot, e.side, true
+}
+
+// valid reports whether tok belongs to an armed slot (for a punch probe, which
+// must not consume it before the splice leg uses it).
+func (t *relayTable) valid(tok string) bool {
+	t.mu.Lock()
+	defer t.mu.Unlock()
+	_, ok := t.entries[tok]
+	return ok
+}
+
+// activeCount is the number of armed slots (a test aid).
+func (t *relayTable) activeCount() int {
+	t.mu.Lock()
+	defer t.mu.Unlock()
+	return len(t.active)
+}
+
+// removeLocked detaches a slot: it leaves the table and its timer stops.
+func (t *relayTable) removeLocked(s *relaySlot) {
+	if _, ok := t.active[s]; !ok {
+		return
+	}
+	delete(t.active, s)
+	delete(t.entries, s.tokenA)
+	delete(t.entries, s.tokenB)
+	if s.timer != nil {
+		s.timer.Stop()
+	}
+}
+
+// complete resolves a slot whose two legs have paired: it leaves the table and
+// stops its expiry timer, so the splice owns both legs from here.
+func (t *relayTable) complete(s *relaySlot) {
+	t.mu.Lock()
+	t.removeLocked(s)
+	t.mu.Unlock()
+}
+
+// expire abandons a slot whose TTL elapsed before its partner arrived. It is
+// the time.AfterFunc callback (its own goroutine), so it is written to be safe
+// against a pairing that races the timer.
+func (t *relayTable) expire(s *relaySlot) {
+	s.mu.Lock()
+	if s.started || s.expired {
+		s.mu.Unlock()
+		return
+	}
+	s.expired = true
+	s.mu.Unlock()
+	t.mu.Lock()
+	t.removeLocked(s)
+	t.mu.Unlock()
+	s.closeDone()
+}
+
+// serveRelayLeg runs one dialed-in leg of a relayed pair on R: it rendezvouses
+// with the partner leg and, once both are present, writes DirectAck2 to both and
+// splices them. The first leg blocks until the pair resolves (splice done or TTL
+// expiry); the second writes both acks and runs the splice. R never inspects the
+// bytes, so the inner session stays end to end between the two peers.
+func (d *directLink) serveRelayLeg(slot *relaySlot, side relaySide, st *quic.Stream, conn *quic.Conn) {
+	_ = st.SetDeadline(time.Time{})
+	leg := &relayLeg{c: &quicStreamConn{Stream: st, conn: conn}, conn: conn}
+	partner, second, ok := slot.attach(side, leg)
+	if !ok {
+		_ = leg.c.Close()
+		return
+	}
+	if !second {
+		// First leg: it does not own closure. The splice (second leg) closes
+		// both legs before it closes done; on a TTL expiry, closing here is
+		// still safe (the leg is not part of any splice).
+		select {
+		case <-slot.done:
+		case <-d.closed:
+		}
+		_ = leg.c.Close()
+		return
+	}
+	// Second leg: the pair is complete and owns both legs now.
+	d.relays.complete(slot)
+	if err := proto.WriteDirectAck2(leg.c); err != nil {
+		_ = leg.c.Close()
+		_ = partner.c.Close()
+		slot.closeDone()
+		return
+	}
+	if err := proto.WriteDirectAck2(partner.c); err != nil {
+		_ = leg.c.Close()
+		_ = partner.c.Close()
+		slot.closeDone()
+		return
+	}
+	d.spliceRelay(leg, partner)
+	slot.closeDone()
+}
+
+// spliceRelay copies bytes between the two legs in both directions until one
+// ends (EOF or error) or the pair is idle for relayIdle, then tears both down.
+// Closing either side ends both — R holds no session state across the copy.
+func (d *directLink) spliceRelay(x, y *relayLeg) {
+	xa, ya := newActivityConn(x.c), newActivityConn(y.c)
+	idle := d.relayIdle
+	if idle <= 0 {
+		idle = relayIdleTimeout
+	}
+	tick := idle / 4
+	if tick < 10*time.Millisecond {
+		tick = 10 * time.Millisecond
+	}
+	stop := make(chan struct{})
+	go func() {
+		t := time.NewTicker(tick)
+		defer t.Stop()
+		for {
+			select {
+			case <-stop:
+				return
+			case <-d.closed:
+				return
+			case <-t.C:
+				if time.Since(xa.lastActive()) > idle || time.Since(ya.lastActive()) > idle {
+					_ = x.c.Close()
+					_ = y.c.Close()
+					return
+				}
+			}
+		}
+	}()
+	var wg sync.WaitGroup
+	wg.Add(2)
+	go func() {
+		defer wg.Done()
+		_, _ = io.Copy(xa, ya)
+		_ = x.c.Close()
+		_ = y.c.Close()
+	}()
+	go func() {
+		defer wg.Done()
+		_, _ = io.Copy(ya, xa)
+		_ = x.c.Close()
+		_ = y.c.Close()
+	}()
+	wg.Wait()
+	close(stop)
+}
+
+// dialRelay runs the target node's side of a relayed pairing (B): it races R's
+// candidates (host and srflx, so a co-located sandbox or VM reaches R over host
+// routing even behind a symmetric NAT) with a QUIC dial pinned to R's host key,
+// presents the pairing token, and hands the first leg that completes the preface
+// to the inner SSH server — so a relayed session inherits ET resume and setKeys
+// revocation. Losing dials are cancelled and closed.
+func (d *directLink) dialRelay(ctrl proto.RelayControl) {
+	hostPub, err := parseEd25519HostKey(ctrl.RelayHostKey)
+	if err != nil || ctrl.Token == "" {
+		return
+	}
+	cands := usableCandidates(ctrl.RelayCands)
+	if len(cands) == 0 {
+		return
+	}
+	ctx, cancel := context.WithTimeout(context.Background(), relayDialTimeout)
+	defer cancel()
+
+	// Keep the leg alive across idle stretches of an interactive session: R's
+	// listener uses the same idle/keepalive, so neither side drops a quiet
+	// splice at the QUIC idle timeout.
+	qconf := &quic.Config{MaxIdleTimeout: 60 * time.Second, KeepAlivePeriod: 25 * time.Second}
+
+	// Spray the token at R's srflx candidates so R's NAT pinhole opens toward
+	// this node; best effort and bounded.
+	if srflx := filterSrflx(cands); len(srflx) > 0 {
+		go d.spray(ctrl.Token, srflx)
+	}
+
+	type winner struct {
+		c    *quicStreamConn
+		conn *quic.Conn
+	}
+	win := make(chan winner, 1)
+	var once sync.Once
+	for _, cand := range cands {
+		go func(cand proto.Candidate) {
+			addr, err := net.ResolveUDPAddr("udp", net.JoinHostPort(cand.Host, strconv.Itoa(cand.Port)))
+			if err != nil {
+				return
+			}
+			conn, err := d.quicTr.Dial(ctx, addr, directClientTLS(hostPub), qconf)
+			if err != nil {
+				return
+			}
+			st, err := conn.OpenStreamSync(ctx)
+			if err != nil {
+				_ = conn.CloseWithError(0, "")
+				return
+			}
+			_ = st.SetDeadline(time.Now().Add(relayDialTimeout))
+			if err := proto.WriteDirectHello2(st, ctrl.Token); err != nil {
+				_ = conn.CloseWithError(0, "")
+				return
+			}
+			if err := proto.ReadDirectAck2(st); err != nil {
+				_ = conn.CloseWithError(0, "")
+				return
+			}
+			_ = st.SetDeadline(time.Time{})
+			won := false
+			once.Do(func() {
+				won = true
+				win <- winner{c: &quicStreamConn{Stream: st, conn: conn}, conn: conn}
+			})
+			if !won {
+				_ = conn.CloseWithError(0, "")
+			}
+		}(cand)
+	}
+
+	var w winner
+	select {
+	case w = <-win:
+	case <-ctx.Done():
+		return
+	}
+	cancel() // abort the losing dials
+	d.srv.serveMaybeResume(w.c, d.srv.resume, d.srv.serveConn)
+	_ = w.conn.CloseWithError(0, "")
+}
+
+// filterSrflx returns only the server-reflexive candidates of cands.
+func filterSrflx(cands []proto.Candidate) []proto.Candidate {
+	var out []proto.Candidate
+	for _, c := range cands {
+		if c.Type == "srflx" {
+			out = append(out, c)
+		}
+	}
+	return out
+}
+
+// directClientTLS builds the QUIC client TLS config for a direct or relayed
+// leg: the cert's ed25519 public key must equal hostPub (the peer's host key
+// learned over the relay), so a foreign QUIC service on the port is refused.
+func directClientTLS(hostPub ed25519.PublicKey) *tls.Config {
+	return &tls.Config{
+		InsecureSkipVerify: true,
+		NextProtos:         []string{proto.DirectALPN},
+		MinVersion:         tls.VersionTLS13,
+		VerifyPeerCertificate: func(raw [][]byte, _ [][]*x509.Certificate) error {
+			if len(raw) == 0 {
+				return errors.New("direct: no server certificate")
+			}
+			c, err := x509.ParseCertificate(raw[0])
+			if err != nil {
+				return err
+			}
+			pub, ok := c.PublicKey.(ed25519.PublicKey)
+			if !ok || !pub.Equal(hostPub) {
+				return errors.New("direct: peer certificate does not match its host key")
+			}
+			return nil
+		},
+	}
+}
+
+// parseEd25519HostKey parses an authorized_keys line into its ed25519 public key.
+func parseEd25519HostKey(line string) (ed25519.PublicKey, error) {
+	pk, _, _, _, err := ssh.ParseAuthorizedKey([]byte(line))
+	if err != nil {
+		return nil, err
+	}
+	cp, ok := pk.(ssh.CryptoPublicKey)
+	if !ok {
+		return nil, errors.New("relay host key is not a crypto key")
+	}
+	pub, ok := cp.CryptoPublicKey().(ed25519.PublicKey)
+	if !ok {
+		return nil, errors.New("relay host key is not ed25519")
+	}
+	return pub, nil
+}
+
+// activityConn stamps the last read/write time on a wrapped conn, so a spliced
+// relayed pair can be reclaimed after an idle period.
+type activityConn struct {
+	net.Conn
+	last atomic.Int64
+}
+
+func newActivityConn(c net.Conn) *activityConn {
+	a := &activityConn{Conn: c}
+	a.touch()
+	return a
+}
+
+func (a *activityConn) Read(b []byte) (int, error) {
+	n, err := a.Conn.Read(b)
+	if n > 0 {
+		a.touch()
+	}
+	return n, err
+}
+
+func (a *activityConn) Write(b []byte) (int, error) {
+	n, err := a.Conn.Write(b)
+	if n > 0 {
+		a.touch()
+	}
+	return n, err
+}
+
+func (a *activityConn) touch()                { a.last.Store(time.Now().UnixNano()) }
+func (a *activityConn) lastActive() time.Time { return time.Unix(0, a.last.Load()) }

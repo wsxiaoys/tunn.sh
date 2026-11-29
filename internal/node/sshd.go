@@ -206,6 +206,8 @@ func (s *innerServer) serveStream(c net.Conn) {
 		s.serveMaybeResume(c, s.webResume, s.serveWeb)
 	case proto.StreamPunch:
 		s.servePunch(c)
+	case proto.StreamRelay:
+		s.serveRelay(c)
 	default:
 		c.Close()
 	}
@@ -246,6 +248,71 @@ func (s *innerServer) servePunch(c net.Conn) {
 
 func (s *innerServer) hostKeyString() string {
 	return strings.TrimSpace(string(ssh.MarshalAuthorizedKey(s.hostKey.PublicKey())))
+}
+
+// serveRelay handles one StreamRelay stream: the server sends one RelayControl
+// line and expects one RelayControlResp. Role "relay" arms R's pairing slot
+// (token pair + both peers' candidates) and sprays punch probes; role "target"
+// tells B to dial R. The relay's data plane never touches this stream — the
+// peers' bytes flow over QUIC between them, spliced on R.
+func (s *innerServer) serveRelay(c net.Conn) {
+	defer c.Close()
+	_ = c.SetReadDeadline(time.Now().Add(directPrefaceTimeout))
+	var ctrl proto.RelayControl
+	if err := proto.ReadRelayLine(c, &ctrl); err != nil {
+		return
+	}
+	_ = c.SetReadDeadline(time.Time{})
+	d := s.direct
+	if d == nil {
+		_ = proto.WriteRelayLine(c, proto.RelayControlResp{OK: false, Error: "direct links unavailable"})
+		return
+	}
+	switch ctrl.Role {
+	case "relay":
+		s.armRelaySlot(c, d, ctrl)
+	case "target":
+		s.dialRelayTarget(c, d, ctrl)
+	default:
+		_ = proto.WriteRelayLine(c, proto.RelayControlResp{OK: false, Error: "unknown role"})
+	}
+}
+
+// armRelaySlot installs R's pairing slot for a caller ↔ target pair and answers
+// the server. It refuses a malformed token pair and a full slot table ("relay
+// busy"). Once armed, it sprays punch probes at each peer so R's NAT opens
+// toward both; the actual legs then arrive as QUIC dials (handleQUIC).
+func (s *innerServer) armRelaySlot(c net.Conn, d *directLink, ctrl proto.RelayControl) {
+	slot, ok := d.relays.install(ctrl.TokenA, ctrl.TokenB,
+		usableCandidates(ctrl.PeerACands), usableCandidates(ctrl.PeerBCands))
+	if !ok {
+		_ = proto.WriteRelayLine(c, proto.RelayControlResp{OK: false, Error: "relay busy"})
+		return
+	}
+	if err := proto.WriteRelayLine(c, proto.RelayControlResp{OK: true}); err != nil {
+		d.relays.complete(slot) // never leave an orphan slot behind
+		return
+	}
+	go d.spray(ctrl.TokenA, slot.peerACands)
+	go d.spray(ctrl.TokenB, slot.peerBCands)
+}
+
+// dialRelayTarget answers the server and starts B's outbound dial to R. The
+// answer is written first (the server only waits for the confirmation), then the
+// dial race runs in its own goroutine for the life of the relayed session.
+func (s *innerServer) dialRelayTarget(c net.Conn, d *directLink, ctrl proto.RelayControl) {
+	if ctrl.Token == "" || ctrl.RelayHostKey == "" {
+		_ = proto.WriteRelayLine(c, proto.RelayControlResp{OK: false, Error: "bad target request"})
+		return
+	}
+	if _, err := parseEd25519HostKey(ctrl.RelayHostKey); err != nil {
+		_ = proto.WriteRelayLine(c, proto.RelayControlResp{OK: false, Error: "bad relay host key"})
+		return
+	}
+	if err := proto.WriteRelayLine(c, proto.RelayControlResp{OK: true}); err != nil {
+		return
+	}
+	go d.dialRelay(ctrl)
 }
 
 // serveConn runs one inner SSH connection on a relayed stream or a direct
