@@ -51,7 +51,7 @@ only the *candidate types* and the *probing strategy* grow.
 **Out of scope (here)**
 
 - L3 / TUN / transparency — that is `M-wireguard.md`.
-- Peer relay as a *relay* — sketched in §8, detailed elsewhere.
+- Peer relay as a *relay* — sketched in §9, detailed elsewhere.
 - Changing what a **bare `ssh`** caller can reach. It stays on the central
   relay; this doc never regresses it.
 
@@ -109,7 +109,7 @@ touch the relay.
 ### 5b. Who dials, who listens
 
 - Every node already needs a listener for peer links; for rung 1 a **TCP**
-  listener is enough (see §7).
+  listener is enough (see §8).
 - The dialer is `tunn dial` on the caller side. A node-to-node direct link
   (e.g. for future peer relay) uses the same primitive.
 - Bare-`ssh` callers do **not** participate: they cannot run `tunn dial`, so
@@ -188,7 +188,7 @@ mapping that stays unused is **not** connectable.
   via STUN, from that *same* socket (the mapping is per-socket).
 - Report `[host, srflx]` as candidates.
 - Public STUN (Google/Cloudflare) is fine to start; a self-hosted STUN can come
-  later (§9).
+  later (§10).
 
 ### 6c. Punching (why 2 and 3 merge)
 
@@ -213,7 +213,52 @@ rung 3/4. Do not try to "fix" it client-side.
 
 ---
 
-## 7. Transport selection: TCP vs QUIC (the "support UDP" question)
+## 7. `tunn dial` — data plane (proposed)
+
+`tunn dial` is a **byte-transparent `ProxyCommand`**: whatever OpenSSH writes to
+its `stdin` it ships to the node, and vice-versa. Its data plane is deliberately
+thin — one **QUIC** connection carrying the caller's proxied SSH bytes into the
+node, where an existing serve path takes over.
+
+```
+caller ssh ──stdin/stdout── tunn dial ══QUIC/UDP══▶ node direct listener
+                                                         │ (loopback)
+                                                         ▼
+                                                    innerServer  (unchanged)
+```
+
+- **Transport:** QUIC over UDP, ALPN `tunn-dial/1`. UDP because rung 2 requires
+  a punchable transport; QUIC supplies reliability, muxing, congestion control
+  and migration on top of it (see §8).
+- **Authentication:** mutually authenticated QUIC/TLS using the room's ed25519
+  identity (derive X25519, as in `M-wireguard.md` §4) — **no new key material**.
+  This authenticates the *link*; authorization is still the `innerServer`
+  handshake, so a direct link is no more trusted than the relay.
+- **Payload:** exactly the bytes OpenSSH would have sent through the relay —
+  the caller's SSH protocol addressed to the node's `innerServer`. End-to-end
+  encryption is therefore preserved; the QUIC layer is an outer link, not a
+  replacement.
+- **Framing:** one `tunn dial` invocation = one QUIC connection = one
+  bidirectional stream carrying the pipe bytes verbatim (1 stream = 1 pipe; no
+  extra framing; stream FIN = pipe EOF). The node accepts the stream, wraps it
+  as a `net.Conn` and feeds `innerServer` — the **same serve path as a relayed
+  stream**, so `innerServer` is unchanged.
+- **Fallback:** on any direct failure the identical bytes go over the central
+  relay's mux; pipe semantics are the same, so the caller's `ssh` cannot tell.
+- **Migration / keepalive:** QUIC connection IDs let the link survive a source
+  address change (VPN switch, Wi-Fi ↔ 5G); an application keepalive holds NAT
+  mappings.
+- **Process model:** start with a **per-invocation** `tunn dial` process (what
+  `ProxyCommand` naturally gives). A persistent local daemon — stable UDP port,
+  multiplexed streams — is a later option; a stable port is friendlier to NAT
+  mappings, but the single-shot form is simpler and sufficient for rung 1.
+- **Multiplexing (future):** one QUIC connection can carry many streams (one per
+  ssh session / `-L` forward / agent), which is the reason to prefer QUIC-native
+  streams over reusing `yamux`.
+
+---
+
+## 8. Transport selection: TCP vs QUIC (the "support UDP" question)
 
 "Support UDP" has two meanings that must not be mixed:
 
@@ -248,7 +293,7 @@ over TCP.
 
 ---
 
-## 8. Rung 3 — peer relay (sketch)
+## 9. Rung 3 — peer relay (sketch)
 
 - A node may advertise itself as an in-room relay (a UDP port, off by default).
 - Authorized by **room membership + ed25519 key**, never open (contrast a naive
@@ -262,7 +307,7 @@ over TCP.
 
 ---
 
-## 9. Fly fit — what stays, what would move
+## 10. Fly fit — what stays, what would move
 
 The control plane, TCP signaling, the TCP fallback relay, and **stateless
 STUN** can all stay on Fly (see `.prod/fly.toml`: 4 edges, anycast:22,
@@ -282,7 +327,7 @@ So rung 2 does **not** force leaving Fly.
 
 ---
 
-## 10. Bare-`ssh` boundary (must not regress)
+## 11. Bare-`ssh` boundary (must not regress)
 
 - Native `ssh` is TCP-only and cannot reach a UDP peer relay or punch; its first
   hop stays the central relay.
@@ -293,7 +338,7 @@ So rung 2 does **not** force leaving Fly.
 
 ---
 
-## 11. Open questions
+## 12. Open questions
 
 - Candidate reporting cadence and how a node learns its *own* srflx without a
   third-party STUN (self-hosted vs public).
@@ -307,7 +352,7 @@ So rung 2 does **not** force leaving Fly.
 - Extra platform firewall prompts from a UDP listener (macOS TCC), and how to
   present it.
 
-## 12. Decisions
+## 13. Decisions
 
 - **Rung 1 (LAN direct) first.** Zero NAT complexity, immediate value.
 - **Rungs 2/3 are one later milestone** (srflx + punching), not separate steps.
@@ -316,8 +361,9 @@ So rung 2 does **not** force leaving Fly.
 - **Central relay stays TCP**; only a UDP *data* relay would need UDP.
 - **`tunn dial` is a `ProxyCommand` pipe**; `ssh tunn.sh+<name>` is unchanged.
 - **Bare-`ssh` callers are untouched** and always have the relay.
+- **`tunn dial` data plane = one QUIC connection, one bidi stream per pipe**, terminated at the node into the existing `innerServer` (see §7); the direct link is an outer transport, never a replacement for end-to-end SSH.
 
-## 13. Related
+## 14. Related
 
 - `docs/M-wireguard.md` — the L3/TUN mode (root; different axis).
 - `docs/BACKLOG.md` — per-link cap and relay-cost notes.
