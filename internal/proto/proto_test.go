@@ -40,6 +40,73 @@ func TestCandidateJSON(t *testing.T) {
 	}
 }
 
+// A "candidates" control message and both punch signaling lines survive a JSON
+// round-trip; the punch codec is one newline-delimited line each.
+func TestPunchSignalingJSON(t *testing.T) {
+	// A live candidates refresh reuses the hello's Candidates field.
+	b, err := json.Marshal(Msg{Type: TypeCandidates, Candidates: []Candidate{
+		{Type: "srflx", Host: "203.0.113.7", Port: 40000},
+	}})
+	if err != nil {
+		t.Fatal(err)
+	}
+	var gotMsg Msg
+	if err := json.Unmarshal(b, &gotMsg); err != nil {
+		t.Fatal(err)
+	}
+	if gotMsg.Type != TypeCandidates || len(gotMsg.Candidates) != 1 || gotMsg.Candidates[0].Type != "srflx" {
+		t.Fatalf("candidates refresh round-trip: %+v", gotMsg)
+	}
+
+	req := PunchReq{Token: "AQIDBA", Version: 1, Candidates: []Candidate{
+		{Type: "host", Host: "10.0.0.5", Port: 2222},
+		{Type: "srflx", Host: "198.51.100.9", Port: 5000},
+	}}
+	var buf bytes.Buffer
+	if err := WritePunchLine(&buf, req); err != nil {
+		t.Fatal(err)
+	}
+	if !strings.HasSuffix(buf.String(), "\n") {
+		t.Fatalf("punch line is not newline-delimited: %q", buf.String())
+	}
+	var gotReq PunchReq
+	if err := ReadPunchLine(&buf, &gotReq); err != nil {
+		t.Fatal(err)
+	}
+	if gotReq.Token != "AQIDBA" || gotReq.Version != 1 || len(gotReq.Candidates) != 2 ||
+		gotReq.Candidates[0].Host != "10.0.0.5" || gotReq.Candidates[1].Type != "srflx" {
+		t.Fatalf("PunchReq round-trip: %+v", gotReq)
+	}
+
+	resp := PunchResp{OK: true, HostKey: "ssh-ed25519 AAAAC3NzaC1lZDI1NTE5AAAAI", Candidates: []Candidate{
+		{Type: "srflx", Host: "203.0.113.7", Port: 40000},
+	}}
+	buf.Reset()
+	if err := WritePunchLine(&buf, resp); err != nil {
+		t.Fatal(err)
+	}
+	var gotResp PunchResp
+	if err := ReadPunchLine(&buf, &gotResp); err != nil {
+		t.Fatal(err)
+	}
+	if !gotResp.OK || gotResp.HostKey != resp.HostKey || len(gotResp.Candidates) != 1 {
+		t.Fatalf("PunchResp round-trip: %+v", gotResp)
+	}
+
+	// An error response round-trips too.
+	buf.Reset()
+	if err := WritePunchLine(&buf, PunchResp{OK: false, Error: "no punch"}); err != nil {
+		t.Fatal(err)
+	}
+	var gotErr PunchResp
+	if err := ReadPunchLine(&buf, &gotErr); err != nil {
+		t.Fatal(err)
+	}
+	if gotErr.OK || gotErr.Error != "no punch" {
+		t.Fatalf("error PunchResp round-trip: %+v", gotErr)
+	}
+}
+
 // The caller's hello and the node's ack round-trip over a byte stream.
 func TestDirectPrefaceRoundTrip(t *testing.T) {
 	var buf bytes.Buffer

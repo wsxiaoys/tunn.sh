@@ -219,6 +219,51 @@ func TestRedisLeaseCarriesCandidates(t *testing.T) {
 	}
 }
 
+// A node's live "candidates" control message rewrites its lease, so a caller on
+// another edge reads the new set on its next resolve, without the node
+// reconnecting.
+func TestRedisLeaseCandidatesRefresh(t *testing.T) {
+	f := newRedisFleet(t)
+	a, b := f.edge(t, "a"), f.edge(t, "b")
+	key := newKey(t)
+	if _, err := a.AddMember(f.room, key, "gpu", store.Access{Node: true}); err != nil {
+		t.Fatal(err)
+	}
+	n := connectHello(t, a, key, proto.Msg{Type: proto.TypeHello, Platform: "linux/amd64",
+		Streams:    []string{proto.StreamSSH},
+		Candidates: []proto.Candidate{{Type: "host", Host: "192.168.1.20", Port: 2222}}})
+	waitFor(t, "lease registered with candidates", func() bool {
+		l, ok := leaseOf(t, a, key)
+		return ok && len(l.Candidates) == 1 && l.Candidates[0].Port == 2222
+	})
+
+	// B reads the initial set off the lease (a remote resolve).
+	tg, err := b.Resolve(f.admin, "tunn.sh+gpu")
+	if err != nil || tg.node != nil {
+		t.Fatalf("b resolves a's node: %+v, %v", tg, err)
+	}
+	if got := tg.Candidates(); len(got) != 1 || got[0].Port != 2222 {
+		t.Fatalf("b's initial candidates = %+v", got)
+	}
+
+	if err := n.ctrl.Send(proto.Msg{Type: proto.TypeCandidates, Candidates: []proto.Candidate{
+		{Type: "srflx", Host: "203.0.113.7", Port: 40000},
+	}}); err != nil {
+		t.Fatal(err)
+	}
+
+	// A reads the refreshed set off the live node; B reads it off the lease.
+	want := proto.Candidate{Type: "srflx", Host: "203.0.113.7", Port: 40000}
+	waitFor(t, "a's node candidates refreshed", func() bool {
+		tg, err := a.Resolve(f.admin, "tunn.sh+gpu")
+		return err == nil && tg.node != nil && len(tg.Candidates()) == 1 && tg.Candidates()[0] == want
+	})
+	waitFor(t, "b sees the refreshed candidates", func() bool {
+		tg, err := b.Resolve(f.admin, "tunn.sh+gpu")
+		return err == nil && len(tg.Candidates()) == 1 && tg.Candidates()[0] == want
+	})
+}
+
 // A lease refresh that fails is an observable state, not a silent slide
 // toward expiry: the directory records the failed run (and logs its start),
 // the count grows with each further failure, and a later success clears it.

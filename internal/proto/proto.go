@@ -32,13 +32,20 @@ const (
 	TypeHello   = "hello"   // node → server, first message
 	TypeWelcome = "welcome" // server → node, reply to hello
 	TypeKeys    = "keys"    // server → node, authorized caller keys changed
-	TypeError   = "error"   // server → node, fatal; the server hangs up
+	// TypeCandidates is a node → server live refresh of its direct-link
+	// candidates (Msg.Candidates), sent on the control stream whenever its
+	// host/srflx set changes, so a resolve and the shared lease stay current
+	// without the node reconnecting. An old server ignores it.
+	TypeCandidates = "candidates"
+	TypeError      = "error" // server → node, fatal; the server hangs up
 )
 
 // Candidate is one way to reach a node directly, as the node reports it in
-// its hello so that a `tunn`-installed caller can dial it without the relay.
-// Type uses ICE naming: "host" today; "srflx" / "relay" later. Host is a
-// literal IP address (never a name) and Port the listening socket's port, so a
+// its hello (and refreshes on a "candidates" control message) so that a
+// `tunn`-installed caller can dial it without the relay. Type uses ICE naming:
+// "host" (a local interface address) and "srflx" (a server-reflexive, i.e.
+// STUN-discovered, public mapping); "relay" is a later rung. Host is a literal
+// IP address (never a name) and Port the listening socket's port, so a
 // candidate always names the ip:port a peer must reach.
 type Candidate struct {
 	Type string `json:"type"`
@@ -56,10 +63,11 @@ type Msg struct {
 	Platform string   `json:"platform,omitempty"` // GOOS/GOARCH, e.g. "linux/amd64"
 	Shell    string   `json:"shell,omitempty"`    // --shell command, "" = login shell (display only)
 	Streams  []string `json:"streams,omitempty"`  // stream kinds the node serves
-	// Candidates are the node's direct-link host candidates (ip:port), for a
-	// caller to reach it without the relay. Empty when the node reports none;
-	// the server sanitizes them before storing. Additive: an old node omits it
-	// and an old server ignores it.
+	// Candidates are the node's direct-link candidates (ip:port), for a
+	// caller to reach it without the relay. In a hello they are the node's
+	// initial set; in a "candidates" control message they replace it. Empty
+	// when the node reports none; the server sanitizes them before storing.
+	// Additive: an old node omits it and an old server ignores it.
 	Candidates []Candidate `json:"candidates,omitempty"`
 
 	// welcome
@@ -84,8 +92,9 @@ type Msg struct {
 
 // Stream kinds (the header of every server-opened stream).
 const (
-	StreamSSH = "ssh" // inner SSH connection (ssh -J)
-	StreamWeb = "web" // Noise IK session from a paired browser
+	StreamSSH   = "ssh"   // inner SSH connection (ssh -J)
+	StreamWeb   = "web"   // Noise IK session from a paired browser
+	StreamPunch = "punch" // punch signaling: one JSON line each way (PunchReq / PunchResp)
 )
 
 // StreamHeader is the first line of a server-opened stream.
@@ -128,6 +137,84 @@ func ReadStreamHeader(r io.Reader) (StreamHeader, error) {
 		return StreamHeader{}, err
 	}
 	return h, nil
+}
+
+// ── punch signaling ────────────────────────────────────────────────────────
+
+// A punch stream (StreamPunch) is the relay-authenticated signaling channel
+// between a `tunn dial` caller and a node: one JSON line each way. The caller
+// sends a PunchReq (a one-time token plus its own candidates) and the node
+// answers a PunchResp (ok/error, its host key, and its current candidates).
+//
+// Neither line carries key material. The token only proves the punch was
+// authorized over the relay-authenticated path, the caller's final auth stays
+// the inner SSH session, and the node's host key is for pinning the node's
+// QUIC certificate on the direct leg. The relay never parses these lines — it
+// proxies the stream's bytes (internal/server's punch command) — so the
+// signaling stays end to end.
+
+// PunchReq is the caller's line on a punch stream.
+type PunchReq struct {
+	// Token is a one-time, unpredictable punch token (16–32 random bytes,
+	// base64 or hex), exchanged over the relay so the node can require it on
+	// the UDP probes and the QUIC session it accepts.
+	Token string `json:"token"`
+	// Candidates are the caller's own candidates (its srflx mapping and any
+	// host candidates), sanitized, so the node can spray its probes at them.
+	Candidates []Candidate `json:"candidates,omitempty"`
+	// Version is the punch protocol version the caller speaks; 0 = version 1.
+	Version int `json:"version,omitempty"`
+}
+
+// PunchResp is the node's line on a punch stream.
+type PunchResp struct {
+	// OK is true when the node accepted the punch and will listen for it.
+	OK bool `json:"ok"`
+	// Error is the reason when OK is false.
+	Error string `json:"error,omitempty"`
+	// HostKey is the node's inner SSH host key (authorized_keys format), for
+	// the caller to pin the node's QUIC certificate.
+	HostKey string `json:"host_key,omitempty"`
+	// Candidates are the node's current candidates (host + srflx), so the
+	// caller can spray its probes back.
+	Candidates []Candidate `json:"candidates,omitempty"`
+}
+
+// maxPunchLine bounds one punch signaling line.
+const maxPunchLine = 8192
+
+// WritePunchLine writes v as one JSON line.
+func WritePunchLine(w io.Writer, v any) error {
+	b, err := json.Marshal(v)
+	if err != nil {
+		return err
+	}
+	if len(b) > maxPunchLine {
+		return errors.New("punch: line too long")
+	}
+	_, err = w.Write(append(b, '\n'))
+	return err
+}
+
+// ReadPunchLine reads one JSON line into v, bounded by maxPunchLine. Like
+// ReadStreamHeader it reads byte by byte, so nothing after the line is
+// consumed from r.
+func ReadPunchLine(r io.Reader, v any) error {
+	var line []byte
+	b := make([]byte, 1)
+	for {
+		if _, err := io.ReadFull(r, b); err != nil {
+			return err
+		}
+		if b[0] == '\n' {
+			break
+		}
+		if len(line) >= maxPunchLine {
+			return errors.New("punch: line too long")
+		}
+		line = append(line, b[0])
+	}
+	return json.Unmarshal(line, v)
 }
 
 // ── direct-link preface ────────────────────────────────────────────────────

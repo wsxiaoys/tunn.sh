@@ -99,10 +99,11 @@ type nodeLease struct {
 	Region   string   `json:"region,omitempty"`    // the holder's region ("" = none given)
 	Epoch    epoch    `json:"epoch"`
 	Kinds    []string `json:"kinds"`
-	// Candidates are the node's direct-link host candidates (ip:port), so an
-	// edge other than the holder can answer `resolve` for it. Additive and
-	// omitempty: a node that reports none, and an old edge that never reads
-	// it, both round-trip unchanged.
+	// Candidates are the node's direct-link candidates (host/srflx ip:port),
+	// so an edge other than the holder can answer `resolve` for it, and a live
+	// refresh rewrites them in place. Additive and omitempty: a node that
+	// reports none, and an old edge that never reads it, both round-trip
+	// unchanged.
 	Candidates []proto.Candidate `json:"candidates,omitempty"`
 
 	Room     string    `json:"room"`
@@ -216,7 +217,7 @@ func newRedisDirectory(c *redis.Client, edgeID, edgeAddr, region string) *redisD
 
 func (d *redisDirectory) lease(n *Node, e epoch) nodeLease {
 	return nodeLease{EdgeID: d.edgeID, EdgeAddr: d.edgeAddr, Region: d.region, Epoch: e, Kinds: n.Kinds,
-		Candidates: n.Candidates,
+		Candidates: n.Candidates(),
 		Room:       n.Room, HostKey: n.HostKey, Platform: n.Platform, Shell: n.Shell, Since: n.Since}
 }
 
@@ -296,6 +297,31 @@ func (d *redisDirectory) get(roomID, key string) *Node { return d.local.get(room
 func (d *redisDirectory) inRoom(roomID string) []*Node { return d.local.inRoom(roomID) }
 
 func (d *redisDirectory) all() []*Node { return d.local.all() }
+
+// updateLease rewrites n's lease with its current candidates under the same
+// epoch, renewing the TTL, so another edge reads the new set on its next lease
+// GET (Resolve) without waiting for the periodic refresh. A node whose lease a
+// strictly newer registration took meanwhile is left alone (the refresh script
+// no-ops), and a node this edge no longer holds is not written at all.
+func (d *redisDirectory) updateLease(n *Node) bool {
+	d.mu.Lock()
+	h, ok := d.held[n.Key]
+	current := ok && h.n == n
+	d.mu.Unlock()
+	if !current {
+		return false
+	}
+	ttl := int(leaseTTL / time.Second)
+	ctx, cancel := redisCtx()
+	defer cancel()
+	res, err := refreshLeaseScript.Eval(ctx, d.c, []string{redisNodeKey(n.Key)},
+		d.leaseJSON(n, h.epoch), string(h.epoch), ttl).Int()
+	if err != nil {
+		log.Printf("mesh: redis: refresh node lease: %v", err)
+		return false
+	}
+	return res == 1
+}
 
 // leaseOf returns the lease of node key: the edge holding it, whichever edge
 // that is. ok is false when no edge holds the node.

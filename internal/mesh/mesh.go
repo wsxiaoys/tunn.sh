@@ -89,11 +89,13 @@ type Node struct {
 	HostKey  string
 	Platform string // "linux/amd64"
 	Shell    string
-	Kinds    []string // stream kinds the node serves ("ssh", "web")
-	// Candidates are the node's direct-link host candidates (ip:port),
-	// sanitized from its hello; empty when it reports none.
-	Candidates []proto.Candidate
-	Since      time.Time
+	Kinds    []string // stream kinds the node serves ("ssh", "web", "punch")
+	// cands are the node's direct-link candidates (ip:port), sanitized from
+	// its hello and hot-updated when it sends a "candidates" control message.
+	// Held behind a pointer so a resolve on another goroutine reads them
+	// without a data race; nil until the first hello candidates are stored.
+	cands atomic.Pointer[[]proto.Candidate]
+	Since time.Time
 
 	sess *yamux.Session
 	ctrl *proto.Conn
@@ -126,6 +128,19 @@ func (n *Node) info(name string) NodeInfo {
 		BytesIn: n.bytesIn.Load(), BytesOut: n.bytesOut.Load(), Streams: n.streams.Load(),
 	}
 }
+
+// Candidates returns the node's current direct-link candidates (ip:port),
+// sanitized. It is safe to call while the node hot-updates them (a live
+// "candidates" control message).
+func (n *Node) Candidates() []proto.Candidate {
+	if p := n.cands.Load(); p != nil {
+		return *p
+	}
+	return nil
+}
+
+// setCandidates replaces the node's candidates with the sanitized set c.
+func (n *Node) setCandidates(c []proto.Candidate) { n.cands.Store(&c) }
 
 func (n *Node) kick(reason string) {
 	_ = n.ctrl.Send(proto.Msg{Type: proto.TypeError, Error: reason})
@@ -331,9 +346,10 @@ func (m *Mesh) Serve(conn io.ReadWriteCloser, key string) error {
 	n := &Node{
 		Room: room.ID, Key: key,
 		HostKey: hello.HostKey, Platform: cleanPlatform(hello.Platform), Shell: hello.Shell,
-		Kinds: cleanStreams(hello.Streams), Candidates: cleanCandidates(hello.Candidates),
+		Kinds: cleanStreams(hello.Streams),
 		Since: time.Now(), sess: sess, ctrl: ctrl,
 	}
+	n.setCandidates(cleanCandidates(hello.Candidates))
 	build := ""
 	if m.ClientSum != nil {
 		build, _ = m.ClientSum(n.Platform)
@@ -350,12 +366,19 @@ func (m *Mesh) Serve(conn io.ReadWriteCloser, key string) error {
 	m.register(n)
 	defer m.unregister(n)
 
-	// The control stream stays open: a node that goes away closes it.
+	// The control stream stays open: a node that goes away closes it, and a
+	// node's live "candidates" refresh updates its candidates — and, on
+	// Redis, its lease — without reconnecting.
 	go func() {
 		for {
-			if _, err := ctrl.Recv(); err != nil {
+			msg, err := ctrl.Recv()
+			if err != nil {
 				_ = sess.Close()
 				return
+			}
+			if msg.Type == proto.TypeCandidates {
+				n.setCandidates(cleanCandidates(msg.Candidates))
+				m.nodes.updateLease(n)
 			}
 		}
 	}()
@@ -369,7 +392,7 @@ func cleanPlatform(p string) string { return printable(p, 32) }
 func cleanStreams(in []string) []string {
 	var out []string
 	for _, k := range in {
-		if (k == proto.StreamSSH || k == proto.StreamWeb) && !slices.Contains(out, k) {
+		if (k == proto.StreamSSH || k == proto.StreamWeb || k == proto.StreamPunch) && !slices.Contains(out, k) {
 			out = append(out, k)
 		}
 	}
@@ -382,15 +405,19 @@ func (n NodeInfo) Serves(kind string) bool { return slices.Contains(n.Kinds, kin
 // Serves reports whether the node accepts streams of kind.
 func (n *Node) Serves(kind string) bool { return slices.Contains(n.Kinds, kind) }
 
-// maxCandidates bounds the host candidates kept from a node's hello, so a
-// buggy or hostile hello cannot bloat the lease or a resolve response.
+// maxCandidates bounds the candidates kept from a node's hello or a live
+// refresh, so a buggy or hostile node cannot bloat the lease or a resolve
+// response.
 const maxCandidates = 16
 
-// cleanCandidates keeps the usable host candidates from a node's hello: type
-// "host", a literal IP, a real port, and an address a peer can actually dial.
-// It drops loopback, link-local, unspecified and multicast addresses plus
-// CGNAT (100.64/10), and caps the count. IPv4 and IPv6 are both kept (IPv4 in
-// IPv6 form is unmapped), and duplicates collapse.
+// cleanCandidates keeps the usable candidates from a node's hello or a live
+// "candidates" refresh: type "host" or "srflx", a literal IP, a real port, and
+// an address a peer could actually dial. It drops loopback, link-local,
+// unspecified and multicast addresses plus CGNAT (100.64/10), and caps the
+// count. A "srflx" (server-reflexive) candidate must moreover be globally
+// routable, so a private (RFC 1918) or ULA address is dropped — only a "host"
+// candidate may be a LAN address. IPv4 and IPv6 are both kept (IPv4 in IPv6
+// form is unmapped), and duplicates collapse.
 func cleanCandidates(in []proto.Candidate) []proto.Candidate {
 	var out []proto.Candidate
 	seen := map[proto.Candidate]bool{}
@@ -398,7 +425,10 @@ func cleanCandidates(in []proto.Candidate) []proto.Candidate {
 		if len(out) >= maxCandidates {
 			break
 		}
-		if c.Type != "host" || c.Port < 1 || c.Port > 65535 {
+		if c.Type != "host" && c.Type != "srflx" {
+			continue
+		}
+		if c.Port < 1 || c.Port > 65535 {
 			continue
 		}
 		ip, err := netip.ParseAddr(c.Host)
@@ -409,7 +439,10 @@ func cleanCandidates(in []proto.Candidate) []proto.Candidate {
 		if !usableCandidate(ip) {
 			continue
 		}
-		cand := proto.Candidate{Type: "host", Host: ip.String(), Port: c.Port}
+		if c.Type == "srflx" && ip.IsPrivate() {
+			continue // a server-reflexive address must be globally routable
+		}
+		cand := proto.Candidate{Type: c.Type, Host: ip.String(), Port: c.Port}
 		if seen[cand] {
 			continue
 		}
