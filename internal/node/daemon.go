@@ -17,11 +17,11 @@ const (
 )
 
 // InstallDaemon installs and starts a user-level autostart unit (systemd
-// --user on Linux, launchd on macOS) running `<bin> connect --no-daemon
-// --server … [--shell …]` with the current TUNN_SSH / TUNN_CACHE / PATH.
-// `--no-daemon` is mandatory: `tunn connect` defaults to installing the unit
-// and exiting, so the unit's own ExecStart / ProgramArguments must run the
-// node in the foreground of the service manager.
+// --user on Linux, launchd on macOS) running `<bin> node --server …
+// [--shell …]` with the current TUNN_SSH / TUNN_CACHE / PATH. `node` is the
+// foreground verb: unlike `connect` (which installs the unit and exits), it
+// runs the node loop directly, so the unit's ExecStart / ProgramArguments
+// need no extra flag to keep it in the foreground of the service manager.
 func InstallDaemon(cfg Config, bin string) (string, error) {
 	env := map[string]string{
 		"TUNN_SSH":   strings.Join(cfg.SSH, " "),
@@ -43,7 +43,7 @@ func InstallDaemon(cfg Config, bin string) (string, error) {
 }
 
 func daemonArgs(cfg Config, bin string) []string {
-	args := []string{bin, "connect", "--no-daemon", "--server", cfg.Server}
+	args := []string{bin, "node", "--server", cfg.Server}
 	if cfg.Shell != "" {
 		args = append(args, "--shell", cfg.Shell)
 	}

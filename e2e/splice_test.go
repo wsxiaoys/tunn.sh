@@ -238,7 +238,7 @@ Host *
 func (h *spliceHarness) connectNode() {
 	h.t.Helper()
 	log := &syncBuf{}
-	cmd := exec.Command("sh", "-c", fmt.Sprintf("ssh -F %s tunnsrv connect --no-daemon | sh", h.gpuCfg))
+	cmd := exec.Command("sh", "-c", fmt.Sprintf("ssh -F %s tunnsrv connect --foreground | sh", h.gpuCfg))
 	cmd.Env = append(os.Environ(),
 		"TUNN_SSH=ssh -F "+h.gpuCfg,
 		"TUNN_CACHE="+filepath.Join(h.dir, "cache-gpu"),

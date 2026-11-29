@@ -175,7 +175,9 @@ const noClientScript = "#!/bin/sh\necho 'tunn.sh: this server has no tunn client
 
 // bootstrapScript is the POSIX sh printed by `ssh tunn.sh connect`. It
 // detects the node's OS/arch, fetches the matching `tunn` client over ssh
-// itself (no curl needed), verifies its checksum, and execs `tunn connect`.
+// itself (no curl needed), verifies its checksum, and execs the client:
+// `tunn connect` (onboard + install the autostart unit), or `tunn node`
+// (foreground loop) when the caller passed --foreground.
 // The client lives at a single stable path, `$cache/tunn`, so an upgrade
 // replaces it in place (see the install block for why).
 //
@@ -207,12 +209,15 @@ func bootstrapScript(pub Public, clients *clientSet, opts connectOpts) string {
 	if pub.Port != "22" && pub.Port != "" {
 		sshArgs = "-p " + pub.Port + " " + pub.Host
 	}
-	extra := ""
-	if opts.noDaemon {
-		extra += " --no-daemon"
+	// The bootstrapper execs the foreground verb: `node` when the caller asked
+	// for --foreground (debug/CI), `connect` otherwise (onboard + install).
+	verb := "connect"
+	if opts.foreground {
+		verb = "node"
 	}
+	shell := ""
 	if opts.shell != "" {
-		extra += " --shell " + shq(opts.shell)
+		shell = " --shell " + shq(opts.shell)
 	}
 
 	return `#!/bin/sh
@@ -266,7 +271,7 @@ for old in "$cache"/tunn-*; do
   suffix=${name#tunn-}
   if [ ${#suffix} -eq 64 ]; then rm -f "$old"; fi
 done
-TUNN_SSH=$ssh_cmd TUNN_CACHE=$cache exec "$bin" connect --server ` + shq(server) + extra + `
+TUNN_SSH=$ssh_cmd TUNN_CACHE=$cache exec "$bin" ` + verb + ` --server ` + shq(server) + shell + `
 `
 }
 

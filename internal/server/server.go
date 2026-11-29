@@ -472,7 +472,7 @@ func (s *Server) writeHelp(w io.Writer) {
 	tw := tabwriter.NewWriter(w, 0, 0, 3, ' ', 0)
 	for _, l := range [][2]string{
 		{c, "admin TUI (creates a room for a new key)"},
-		{c + " connect [--no-daemon] [--shell '<cmd>'] | sh", "connect this machine as its authorized node"},
+		{c + " connect [--foreground] [--shell '<cmd>'] | sh", "connect this machine as its authorized node"},
 		{c + " connect --code <code> | sh", "join with an invite code an admin minted in the TUI ([1] nodes → i)"},
 		{c + " ssh-config | sh", "install the ssh config block on this machine (once)"},
 		{c + " skill | sh", "install the agent skill for coding agents (once)"},
@@ -494,9 +494,9 @@ func (s *Server) writeHelp(w io.Writer) {
 
 // connectOpts are the flags of `ssh tunn.sh connect …`.
 type connectOpts struct {
-	noDaemon bool
-	shell    string
-	code     string // invite code; server-only, never forwarded to the node
+	foreground bool
+	shell      string
+	code       string // invite code; server-only, never forwarded to the node
 }
 
 // parseConnectArgs parses `connect …` from the raw SSH exec string. ssh
@@ -516,7 +516,7 @@ func parseConnectArgs(raw string) (connectOpts, error) {
 	}
 	isFlag := func(w string) bool {
 		switch w {
-		case "--no-daemon", "-no-daemon", "--shell", "-shell", "--code", "-code":
+		case "--foreground", "-foreground", "--shell", "-shell", "--code", "-code":
 			return true
 		}
 		return strings.HasPrefix(w, "--shell=") || strings.HasPrefix(w, "-shell=") ||
@@ -525,8 +525,8 @@ func parseConnectArgs(raw string) (connectOpts, error) {
 	for i := 1; i < len(words); i++ {
 		w := words[i].s
 		switch {
-		case w == "--no-daemon" || w == "-no-daemon":
-			o.noDaemon = true
+		case w == "--foreground" || w == "-foreground":
+			o.foreground = true
 		case strings.HasPrefix(w, "--shell=") || strings.HasPrefix(w, "-shell="):
 			_, o.shell, _ = strings.Cut(w, "=")
 		case w == "--shell" || w == "-shell":
@@ -556,6 +556,12 @@ func parseConnectArgs(raw string) (connectOpts, error) {
 		}
 	}
 	o.shell = strings.TrimSpace(o.shell)
+	// --shell takes every word up to the next connect flag, so a value that
+	// still looks like one means the command was left out (the deleted
+	// foreground flag is no longer a boundary, so `--shell <it>` lands here).
+	if strings.HasPrefix(o.shell, "-") {
+		return o, errors.New("--shell needs a command")
+	}
 	if strings.ContainsAny(o.shell, "\x00\n\r") {
 		return o, errors.New("--shell must be a single line")
 	}
