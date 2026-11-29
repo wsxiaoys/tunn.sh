@@ -178,6 +178,12 @@ type PunchResp struct {
 	// Candidates are the node's current candidates (host + srflx), so the
 	// caller can spray its probes back.
 	Candidates []Candidate `json:"candidates,omitempty"`
+	// Resume is true when the node supports ET-style session resume (its
+	// StreamSSH and direct-QUIC legs accept a resume-magic preface), so a
+	// `tunn dial` caller may open its session through the resume engine and
+	// survive a transport drop. Additive: an old node omits it (false) and an
+	// old caller ignores it.
+	Resume bool `json:"resume,omitempty"`
 }
 
 // maxPunchLine bounds one punch signaling line.

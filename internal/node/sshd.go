@@ -19,6 +19,7 @@ import (
 	"golang.org/x/crypto/ssh"
 
 	"tunn.sh/internal/proto"
+	"tunn.sh/internal/resume"
 	"tunn.sh/internal/webnoise"
 )
 
@@ -51,6 +52,15 @@ type innerServer struct {
 	// direct (non-relay) session has no relay in its data path, so the node must
 	// close it itself in setKeys — see §5d of the direct-connect PRD.
 	sshConns map[*ssh.ServerConn]string
+
+	// resume and webResume are the ET-style session-resume managers: resume
+	// carries inner SSH sessions (shared by the relayed StreamSSH leg and the
+	// direct QUIC leg), webResume carries web terminals. Both are nil until
+	// enableResume (Run calls it; a bare unit-test server may leave them nil,
+	// which simply disables resume). They live for the process, not one relay
+	// connection, so a session survives a relay reconnect.
+	resume    *resume.Manager
+	webResume *resume.Manager
 
 	cfg *ssh.ServerConfig
 }
@@ -105,6 +115,7 @@ func (s *innerServer) setKeys(lines []string) {
 		}
 	}
 	s.mu.Lock()
+	prevFps, prevXkeys := s.fps, s.xkeys
 	s.keys, s.fps, s.xkeys = keys, fps, xkeys
 	var gone []*webSession
 	for w := range s.webs {
@@ -119,6 +130,9 @@ func (s *innerServer) setKeys(lines []string) {
 		}
 	}
 	s.mu.Unlock()
+	// A revoked key's resumed sessions (SSH and web) must die whether they are
+	// active or detached, so they cannot reattach during the grace TTL.
+	s.revokeResume(prevFps, fps, prevXkeys, xkeys)
 	for _, w := range gone {
 		w.close()
 	}
@@ -151,6 +165,26 @@ func (s *innerServer) untrackConn(sc *ssh.ServerConn) {
 	s.mu.Unlock()
 }
 
+// bindSSHResumeOwner tags a resumed inner SSH session with its caller's key
+// fingerprint, so a later setKeys that drops that key can close the logical
+// session even after its transport detaches (CloseByOwner). A non-resume conn
+// (a bare `ssh`/ProxyJump stream, or resume disabled) has no VirtualConn and
+// is skipped — such sessions are still terminated via sshConns if they are
+// active, and never need reattach revocation.
+func (s *innerServer) bindSSHResumeOwner(c net.Conn, sc *ssh.ServerConn) {
+	vc, ok := c.(*resume.VirtualConn)
+	if !ok || s.resume == nil {
+		return
+	}
+	fp := ""
+	if sc.Permissions != nil {
+		fp = sc.Permissions.Extensions["fp"]
+	}
+	if fp != "" {
+		s.resume.AttachOwner(vc.SID(), sshResumeOwner(fp))
+	}
+}
+
 // serveStream dispatches a server-opened stream on its header.
 func (s *innerServer) serveStream(c net.Conn) {
 	_ = c.SetReadDeadline(time.Now().Add(30 * time.Second))
@@ -162,9 +196,14 @@ func (s *innerServer) serveStream(c net.Conn) {
 	}
 	switch h.Kind {
 	case proto.StreamSSH:
-		s.serveConn(c)
+		// A resume-capable node routes a resumed inner SSH session (preface
+		// = resume magic) to the shared SSH manager; a bare `ssh` / ProxyJump
+		// / legacy `tunn dial` stream is untouched.
+		s.serveMaybeResume(c, s.resume, s.serveConn)
 	case proto.StreamWeb:
-		s.serveWeb(c)
+		// Same peek for a resumed web terminal; an existing browser without
+		// the resume preface keeps working unchanged.
+		s.serveMaybeResume(c, s.webResume, s.serveWeb)
 	case proto.StreamPunch:
 		s.servePunch(c)
 	default:
@@ -196,6 +235,7 @@ func (s *innerServer) servePunch(c net.Conn) {
 		OK:         true,
 		HostKey:    s.hostKeyString(),
 		Candidates: d.candidates(),
+		Resume:     s.resume != nil,
 	}); err != nil {
 		return
 	}
@@ -221,6 +261,10 @@ func (s *innerServer) serveConn(c net.Conn) {
 		return
 	}
 	defer s.untrackConn(sc)
+	// Bind the resumed session (if this conn is one) to the caller's key
+	// fingerprint, so setKeys can revoke it — active or detached — when the
+	// key is removed. A bare (non-resume) conn has no VirtualConn to bind.
+	s.bindSSHResumeOwner(c, sc)
 	go ssh.DiscardRequests(reqs) // no global requests (no -R forwarding)
 	for nc := range chans {
 		switch nc.ChannelType() {

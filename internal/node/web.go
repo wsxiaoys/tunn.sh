@@ -65,6 +65,9 @@ func (s *innerServer) serveWeb(c net.Conn) {
 	}
 	s.webs[w] = true
 	s.mu.Unlock()
+	// Bind the resumed session (if any) to the peer key so setKeys can revoke a
+	// detached web terminal too. A legacy (non-resume) browser is skipped.
+	s.bindWebResumeOwner(c, w.peer)
 	defer func() {
 		s.mu.Lock()
 		delete(s.webs, w)
