@@ -280,6 +280,85 @@ func readDirectFrame(r io.Reader) (int, error) {
 	return v, nil
 }
 
+// ── direct-link preface, rung 2 (QUIC) ──────────────────────────────────────
+
+// DirectVersion2 is the rung-2 direct-link preface version. Rung 2 carries the
+// link over QUIC, so the preface rides the first QUIC stream, in front of the
+// inner SSH bytes. It extends the rung-1 preface (magic + version byte) with a
+// one-time punch token: DirectMagic + version(2) + a 2-byte big-endian token
+// length + the token. The token is empty for a LAN dial that did not punch, so
+// the framing is the same on both paths; the node admits the stream only when
+// the token is one it just handed the caller over the relay (StreamPunch).
+const DirectVersion2 = 2
+
+// MaxDirectToken bounds the punch token a rung-2 preface may carry (the tokens
+// are 16–32 random bytes; the cap is generous, but finite).
+const MaxDirectToken = 128
+
+// WriteDirectHello2 writes the caller's rung-2 direct-link preface: the magic,
+// version 2, and the token (length-prefixed so an empty token is unambiguous).
+func WriteDirectHello2(w io.Writer, token string) error {
+	if len(token) > MaxDirectToken {
+		return fmt.Errorf("%w: token too long", ErrDirectPreface)
+	}
+	b := make([]byte, 0, len(DirectMagic)+3+len(token))
+	b = append(b, DirectMagic...)
+	b = append(b, DirectVersion2, byte(len(token)>>8), byte(len(token)))
+	b = append(b, token...)
+	_, err := w.Write(b)
+	return err
+}
+
+// ReadDirectHello2 reads and validates a rung-2 direct-link preface, returning
+// its token. A wrong magic, an unsupported version, or an over-long token is
+// ErrDirectPreface.
+func ReadDirectHello2(r io.Reader) (string, error) {
+	var hdr [len(DirectMagic) + 3]byte
+	if _, err := io.ReadFull(r, hdr[:]); err != nil {
+		return "", err
+	}
+	if string(hdr[:len(DirectMagic)]) != DirectMagic {
+		return "", ErrDirectPreface
+	}
+	if v := int(hdr[len(DirectMagic)]); v != DirectVersion2 {
+		return "", fmt.Errorf("%w: unsupported version %d", ErrDirectPreface, v)
+	}
+	n := int(hdr[len(DirectMagic)+1])<<8 | int(hdr[len(DirectMagic)+2])
+	if n > MaxDirectToken {
+		return "", fmt.Errorf("%w: token too long", ErrDirectPreface)
+	}
+	if n == 0 {
+		return "", nil
+	}
+	tok := make([]byte, n)
+	if _, err := io.ReadFull(r, tok); err != nil {
+		return "", err
+	}
+	return string(tok), nil
+}
+
+// WriteDirectAck2 writes the node's answer to a rung-2 direct-link preface:
+// the magic and version 2, no token.
+func WriteDirectAck2(w io.Writer) error {
+	_, err := w.Write(append([]byte(DirectMagic), DirectVersion2))
+	return err
+}
+
+// ReadDirectAck2 reads and validates a node's rung-2 direct-link ack.
+func ReadDirectAck2(r io.Reader) error {
+	b := make([]byte, len(DirectMagic)+1)
+	if _, err := io.ReadFull(r, b); err != nil {
+		return err
+	}
+	if string(b[:len(DirectMagic)]) != DirectMagic {
+		return ErrDirectPreface
+	}
+	if v := int(b[len(DirectMagic)]); v != DirectVersion2 {
+		return fmt.Errorf("%w: unsupported version %d", ErrDirectPreface, v)
+	}
+	return nil
+}
+
 // Conn reads and writes control messages. Send is safe for concurrent use.
 type Conn struct {
 	r   *bufio.Reader

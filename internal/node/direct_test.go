@@ -20,7 +20,7 @@ import (
 func startDirect(t *testing.T, srv *innerServer) *directLink {
 	t.Helper()
 	ctx, cancel := context.WithCancel(context.Background())
-	dl := listenDirect(srv, io.Discard)
+	dl := listenDirect(srv, io.Discard, StunConfig{Primary: "off"})
 	if dl == nil {
 		cancel()
 		t.Fatal("listenDirect returned nil")
@@ -117,7 +117,7 @@ func TestDirectPrefaceReject(t *testing.T) {
 func TestDirectPrefaceTimeout(t *testing.T) {
 	srv := newInnerServer(hostKey(t), "")
 	ctx, cancel := context.WithCancel(context.Background())
-	dl := listenDirect(srv, io.Discard)
+	dl := listenDirect(srv, io.Discard, StunConfig{Primary: "off"})
 	if dl == nil {
 		cancel()
 		t.Fatal("listenDirect returned nil")

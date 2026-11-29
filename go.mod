@@ -16,6 +16,7 @@ require (
 	github.com/flynn/noise v1.1.0
 	github.com/hashicorp/yamux v0.1.2
 	github.com/pkg/sftp v1.13.12
+	github.com/quic-go/quic-go v0.66.0
 	github.com/redis/go-redis/v9 v9.24.0
 	golang.org/x/crypto v0.57.0
 	golang.org/x/sys v0.50.0
@@ -49,5 +50,6 @@ require (
 	github.com/yuin/gopher-lua v1.1.1 // indirect
 	go.uber.org/atomic v1.12.0 // indirect
 	golang.org/x/exp v0.0.0-20260908205506-85c1c2202aba // indirect
+	golang.org/x/net v0.59.0 // indirect
 	golang.org/x/sync v0.23.0 // indirect
 )

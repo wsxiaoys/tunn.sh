@@ -154,3 +154,45 @@ func TestDirectPrefaceRejects(t *testing.T) {
 		t.Errorf("empty: err = %v; want io.EOF", err)
 	}
 }
+
+// The rung-2 preface carries a token and its ack is version-2 framed; an empty
+// token (a LAN dial) is unambiguous, and a bad magic/version/over-long token is
+// rejected.
+func TestDirectPreface2RoundTrip(t *testing.T) {
+	for _, tok := range []string{"", "abc123", strings.Repeat("t", MaxDirectToken)} {
+		var buf bytes.Buffer
+		if err := WriteDirectHello2(&buf, tok); err != nil {
+			t.Fatalf("token %q: write: %v", tok, err)
+		}
+		got, err := ReadDirectHello2(&buf)
+		if err != nil || got != tok {
+			t.Fatalf("ReadDirectHello2 = %q, %v; want %q", got, err, tok)
+		}
+	}
+
+	var buf bytes.Buffer
+	if err := WriteDirectAck2(&buf); err != nil {
+		t.Fatal(err)
+	}
+	if buf.String() != DirectMagic+"\x02" {
+		t.Fatalf("ack wire = %q", buf.String())
+	}
+	if err := ReadDirectAck2(&buf); err != nil {
+		t.Fatalf("ReadDirectAck2: %v", err)
+	}
+
+	if err := WriteDirectHello2(&bytes.Buffer{}, strings.Repeat("t", MaxDirectToken+1)); !errors.Is(err, ErrDirectPreface) {
+		t.Errorf("over-long token: err = %v; want ErrDirectPreface", err)
+	}
+	for _, c := range []string{
+		strings.Repeat("x", len(DirectMagic)) + "\x02\x00\x00", // wrong magic
+		DirectMagic + "\x09\x00\x00",                           // wrong version
+	} {
+		if _, err := ReadDirectHello2(strings.NewReader(c)); !errors.Is(err, ErrDirectPreface) {
+			t.Errorf("%q: err = %v; want ErrDirectPreface", c, err)
+		}
+		if err := ReadDirectAck2(strings.NewReader(c)); !errors.Is(err, ErrDirectPreface) {
+			t.Errorf("%q (ack): err = %v; want ErrDirectPreface", c, err)
+		}
+	}
+}
