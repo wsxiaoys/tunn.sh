@@ -1,6 +1,6 @@
-import 'package:conduit/core/presentation/conduit_brand.dart';
 import 'package:conduit/core/presentation/system_navigation_insets.dart';
 import 'package:conduit/core/presentation/theme_sheet.dart';
+import 'package:conduit/core/presentation/tunn_brand.dart';
 import 'package:conduit/core/theme/app_palette.dart';
 import 'package:conduit/core/theme/theme_controller.dart';
 import 'package:conduit/features/app_lock/presentation/app_lock_controller.dart';
@@ -42,7 +42,7 @@ class _LockPageState extends State<LockPage> {
         final palette = widget.themeController.palette;
 
         return Scaffold(
-          body: ConduitBackdrop(
+          body: TunnBackdrop(
             palette: palette,
             child: SafeArea(
               bottom: shouldApplyBottomSafeArea(context),
@@ -77,7 +77,7 @@ class _LockPageState extends State<LockPage> {
                               unavailable: unavailable,
                             ),
                             const SizedBox(height: 32),
-                            const ConduitWordmark(size: 36),
+                            const TunnWordmark(size: 36),
                             const SizedBox(height: 14),
                             Text(
                               widget.controller.message ??

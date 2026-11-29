@@ -7,7 +7,7 @@ import 'package:conduit/features/room/domain/room_repository.dart';
 import 'package:flutter/foundation.dart';
 
 /// The relay is the bastion every node session hops through. It is a real
-/// [SavedHost] so the existing Conduit bastion machinery (`SshClientFactory` →
+/// [SavedHost] so the existing bastion machinery (`SshClientFactory` →
 /// `forwardLocal`) drives the two-hop connection unchanged.
 const String roomRelayHostId = 'tunn.room.relay';
 

@@ -1,5 +1,5 @@
-import 'package:conduit/core/presentation/conduit_brand.dart';
 import 'package:conduit/core/presentation/system_navigation_insets.dart';
+import 'package:conduit/core/presentation/tunn_brand.dart';
 import 'package:conduit/core/theme/theme_controller.dart';
 import 'package:conduit/features/terminal/domain/host_key_verifier.dart';
 import 'package:flutter/material.dart';
@@ -103,7 +103,7 @@ class _TrustedKeysPageState extends State<TrustedKeysPage> {
     return Scaffold(
       body: palette == null
           ? body
-          : ConduitBackdrop(palette: palette, child: body),
+          : TunnBackdrop(palette: palette, child: body),
     );
   }
 }
@@ -140,7 +140,7 @@ class _Header extends StatelessWidget {
               ],
             ),
           ),
-          const ConduitGlyph(size: 26),
+          const TunnGlyph(size: 26),
         ],
       ),
     );

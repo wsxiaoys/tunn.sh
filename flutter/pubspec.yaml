@@ -1,5 +1,5 @@
 name: conduit
-description: "tunn.sh macOS client — native SSH terminal and SFTP over the tunn.sh relay (Conduit fork)."
+description: "tunn.sh macOS client — native SSH terminal and SFTP over the tunn.sh relay."
 publish_to: 'none'
 version: 1.4.14+39
 

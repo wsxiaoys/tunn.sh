@@ -1,4 +1,4 @@
-import 'package:conduit/core/presentation/conduit_brand.dart';
+import 'package:conduit/core/presentation/tunn_brand.dart';
 import 'package:flutter/material.dart';
 
 class HostsHero extends StatelessWidget {
@@ -28,7 +28,7 @@ class HostsHero extends StatelessWidget {
         children: [
           Row(
             children: [
-              const ConduitGlyph(size: 30),
+              const TunnGlyph(size: 30),
               const Spacer(),
               _GhostIconButton(
                 tooltip: 'Trusted keys',

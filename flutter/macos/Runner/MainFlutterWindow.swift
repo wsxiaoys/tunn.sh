@@ -46,7 +46,7 @@ class MainFlutterWindow: NSWindow {
     ).size
     self.minSize = phoneFrameSize
     self.maxSize = phoneFrameSize
-    self.title = "conduit · iPhone 15 (393 x 852)"
+    self.title = "tunn.sh · iPhone 15 (393 x 852)"
 
     if let visible = primaryScreen?.visibleFrame {
       let frameSize = self.frame.size

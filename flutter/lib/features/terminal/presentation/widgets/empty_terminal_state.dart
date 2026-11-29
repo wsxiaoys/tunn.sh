@@ -1,4 +1,4 @@
-import 'package:conduit/core/presentation/conduit_brand.dart';
+import 'package:conduit/core/presentation/tunn_brand.dart';
 import 'package:flutter/material.dart';
 
 class EmptyTerminalState extends StatelessWidget {
@@ -15,7 +15,7 @@ class EmptyTerminalState extends StatelessWidget {
         child: Column(
           mainAxisSize: MainAxisSize.min,
           children: [
-            const ConduitGlyph(size: 48),
+            const TunnGlyph(size: 48),
             const SizedBox(height: 16),
             Text('No sessions open', style: theme.textTheme.titleLarge),
             const SizedBox(height: 6),

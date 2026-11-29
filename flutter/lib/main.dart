@@ -62,7 +62,7 @@ void main() {
 
   // The room-first client: an app-generated key in the Keychain, a live node
   // list from `ssh tunn.sh info --json`, and a two-hop terminal/SFTP for each
-  // node. The relay is addressed as a bastion, so the existing Conduit bastion
+  // node. The relay is addressed as a bastion, so the existing bastion
   // machinery drives both hops.
   final RoomController roomController = RoomController(
     SecureRoomRepository(secureStorage, const Dartssh2SshKeyService()),
@@ -101,7 +101,7 @@ void main() {
   unawaited(themeController.load());
 
   runApp(
-    ConduitApp(
+    TunnApp(
       themeController: themeController,
       lockController: lockController,
       hostsController: hostsController,
@@ -117,8 +117,8 @@ void main() {
   );
 }
 
-class ConduitApp extends StatefulWidget {
-  const ConduitApp({
+class TunnApp extends StatefulWidget {
+  const TunnApp({
     required this.themeController,
     required this.lockController,
     required this.hostsController,
@@ -146,10 +146,10 @@ class ConduitApp extends StatefulWidget {
   final FileExport fileExport;
 
   @override
-  State<ConduitApp> createState() => _ConduitAppState();
+  State<TunnApp> createState() => _TunnAppState();
 }
 
-class _ConduitAppState extends State<ConduitApp> with WidgetsBindingObserver {
+class _TunnAppState extends State<TunnApp> with WidgetsBindingObserver {
   final _backgroundKeepalive = const TerminalBackgroundKeepalive();
   AppLifecycleState _lifecycleState = AppLifecycleState.resumed;
   bool _keepaliveRunning = false;

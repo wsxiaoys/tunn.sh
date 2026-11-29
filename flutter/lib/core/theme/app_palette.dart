@@ -2,6 +2,7 @@ import 'package:conduit_vt/conduit_vt.dart';
 import 'package:flutter/material.dart';
 
 enum AppPalette {
+  tunn,
   catppuccin,
   tokyoNight,
   dracula,
@@ -52,6 +53,23 @@ class PaletteSpec {
     required this.foregroundLight,
     required this.terminalDark,
     required this.terminalLight,
+    this.accentLight,
+    this.accentContrast,
+    this.accentContrastLight,
+    this.panelLight,
+    this.panelElevatedLight,
+    this.hairlineLight,
+    this.borderLight,
+    this.mutedForegroundLight,
+    this.subtleForegroundLight,
+    this.dangerLight,
+    this.warningLight,
+    this.keyBackground,
+    this.keyEdge,
+    this.keyActive,
+    this.keyBackgroundLight,
+    this.keyEdgeLight,
+    this.keyActiveLight,
   });
 
   final String label;
@@ -73,6 +91,30 @@ class PaletteSpec {
   final Color foregroundLight;
   final TerminalTheme terminalDark;
   final TerminalTheme terminalLight;
+
+  /// Optional light-mode / brightness-aware overrides. When null the derived
+  /// value in [AppPaletteDetails] is used, so palettes that do not author them
+  /// keep their existing appearance.
+  final Color? accentLight;
+  final Color? accentContrast;
+  final Color? accentContrastLight;
+  final Color? panelLight;
+  final Color? panelElevatedLight;
+  final Color? hairlineLight;
+  final Color? borderLight;
+  final Color? mutedForegroundLight;
+  final Color? subtleForegroundLight;
+  final Color? dangerLight;
+  final Color? warningLight;
+
+  /// Terminal key-bar tokens (Web `KeyBar`: `--key-bg` / `--key-edge` /
+  /// `--key-active`). Null falls back to panel/border/canvas shades.
+  final Color? keyBackground;
+  final Color? keyEdge;
+  final Color? keyActive;
+  final Color? keyBackgroundLight;
+  final Color? keyEdgeLight;
+  final Color? keyActiveLight;
 }
 
 /// Shared light terminal theme for palettes that do not author their own.
@@ -122,19 +164,56 @@ extension AppPaletteDetails on AppPalette {
   Color get warning => _spec.warning;
   Color get danger => _spec.danger;
 
+  /// Brightness-aware tokens. `tunn` authors a darker light-mode accent so text
+  /// and fills stay legible on the light canvas; palettes that do not author
+  /// light overrides reuse their dark values (the previous behaviour).
+  Color get accentLight => _spec.accentLight ?? accent;
+  Color get dangerLight => _spec.dangerLight ?? danger;
+  Color get warningLight => _spec.warningLight ?? warning;
+
+  Color accentFor(Brightness b) => b == Brightness.dark ? accent : accentLight;
+  Color dangerFor(Brightness b) => b == Brightness.dark ? danger : dangerLight;
+  Color warningFor(Brightness b) =>
+      b == Brightness.dark ? warning : warningLight;
+
+  /// Foreground drawn on top of [accent] fills (buttons, FAB, selection).
+  Color onAccentFor(Brightness b) => b == Brightness.dark
+      ? (_spec.accentContrast ?? canvas)
+      : (_spec.accentContrastLight ?? Colors.white);
+
+  /// Terminal key-bar tokens, aligned with the web `KeyBar`.
+  Color get keyBackground => _spec.keyBackground ?? panelElevated;
+  Color get keyEdge => _spec.keyEdge ?? canvas;
+  Color get keyActive => _spec.keyActive ?? panelElevated;
+
+  Color keyBackgroundFor(Brightness b) => b == Brightness.dark
+      ? keyBackground
+      : (_spec.keyBackgroundLight ?? panelElevatedFor(b));
+  Color keyEdgeFor(Brightness b) => b == Brightness.dark
+      ? keyEdge
+      : (_spec.keyEdgeLight ?? borderFor(b));
+  Color keyActiveFor(Brightness b) => b == Brightness.dark
+      ? keyActive
+      : (_spec.keyActiveLight ?? hairlineFor(b));
+
   Color get accentSoft => accent.withValues(alpha: 0.16);
   Color get accentGlow => accent.withValues(alpha: 0.08);
   Color get accentOnDark => Color.lerp(accent, Colors.black, 0.55)!;
 
   Color get canvasLight => _spec.canvasLight;
-  Color get panelLight => Color.lerp(canvasLight, Colors.white, 0.55)!;
-  Color get panelElevatedLight => Colors.white;
-  Color get hairlineLight => Color.lerp(canvasLight, accent, 0.06)!;
-  Color get borderLight => Color.lerp(canvasLight, accent, 0.16)!;
+  Color get panelLight =>
+      _spec.panelLight ?? Color.lerp(canvasLight, Colors.white, 0.55)!;
+  Color get panelElevatedLight => _spec.panelElevatedLight ?? Colors.white;
+  Color get hairlineLight =>
+      _spec.hairlineLight ?? Color.lerp(canvasLight, accent, 0.06)!;
+  Color get borderLight =>
+      _spec.borderLight ?? Color.lerp(canvasLight, accent, 0.16)!;
   Color get foregroundLight => _spec.foregroundLight;
   Color get mutedForegroundLight =>
+      _spec.mutedForegroundLight ??
       Color.lerp(foregroundLight, canvasLight, 0.35)!;
   Color get subtleForegroundLight =>
+      _spec.subtleForegroundLight ??
       Color.lerp(foregroundLight, canvasLight, 0.55)!;
 
   Color canvasFor(Brightness b) => b == Brightness.dark ? canvas : canvasLight;
@@ -164,6 +243,92 @@ extension AppPaletteDetails on AppPalette {
   TerminalTheme get lightTerminalTheme => _spec.terminalLight;
 
   PaletteSpec get _spec => switch (this) {
+    AppPalette.tunn => const PaletteSpec(
+      label: 'tunn.sh',
+      caption: 'Flat terminal green on near-black',
+      accent: Color(0xFF7DD3A8),
+      accentSecondary: Color(0xFF82AAFF),
+      canvas: Color(0xFF161616),
+      panel: Color(0xFF1C1C1C),
+      panelElevated: Color(0xFF232323),
+      hairline: Color(0xFF2C2C2C),
+      border: Color(0xFF2C2C2C),
+      foreground: Color(0xFFE4E4E4),
+      mutedForeground: Color(0xFF8A8A8A),
+      subtleForeground: Color(0xFF6A6A6A),
+      success: Color(0xFF7DD3A8),
+      warning: Color(0xFFE8D48A),
+      danger: Color(0xFFF07178),
+      canvasLight: Color(0xFFF6F6F4),
+      foregroundLight: Color(0xFF1F1F1F),
+      accentLight: Color(0xFF177A52),
+      accentContrast: Color(0xFF0B0B0B),
+      accentContrastLight: Color(0xFFFFFFFF),
+      panelLight: Color(0xFFFFFFFF),
+      panelElevatedLight: Color(0xFFFFFFFF),
+      hairlineLight: Color(0xFFDADAD6),
+      borderLight: Color(0xFFDADAD6),
+      mutedForegroundLight: Color(0xFF6B6B6B),
+      subtleForegroundLight: Color(0xFF8A8A8A),
+      dangerLight: Color(0xFFC0392B),
+      warningLight: Color(0xFF8A6D1A),
+      keyBackground: Color(0xFF262626),
+      keyEdge: Color(0xFF0C0C0C),
+      keyActive: Color(0xFF333333),
+      keyBackgroundLight: Color(0xFFFFFFFF),
+      keyEdgeLight: Color(0xFFC9C9C4),
+      keyActiveLight: Color(0xFFE7E7E3),
+      terminalDark: TerminalTheme(
+        cursor: Color(0xFF7DD3A8),
+        selection: Color(0x664A4A4A),
+        foreground: Color(0xFFE4E4E4),
+        background: Color(0xFF161616),
+        black: Color(0xFF2E2E2E),
+        red: Color(0xFFF07178),
+        green: Color(0xFF7DD3A8),
+        yellow: Color(0xFFE8D48A),
+        blue: Color(0xFF82AAFF),
+        magenta: Color(0xFFC792EA),
+        cyan: Color(0xFF7FDBCA),
+        white: Color(0xFFD0D0D0),
+        brightBlack: Color(0xFF6A6A6A),
+        brightRed: Color(0xFFFF8B92),
+        brightGreen: Color(0xFF9EE7C2),
+        brightYellow: Color(0xFFF2E2A0),
+        brightBlue: Color(0xFFA3C0FF),
+        brightMagenta: Color(0xFFD9B0F0),
+        brightCyan: Color(0xFFA0E8DB),
+        brightWhite: Color(0xFFF5F5F5),
+        searchHitBackground: Color(0xFFE8D48A),
+        searchHitBackgroundCurrent: Color(0xFF7DD3A8),
+        searchHitForeground: Color(0xFF161616),
+      ),
+      terminalLight: TerminalTheme(
+        cursor: Color(0xFF177A52),
+        selection: Color(0x66C9C9C4),
+        foreground: Color(0xFF1F1F1F),
+        background: Color(0xFFF6F6F4),
+        black: Color(0xFF383A42),
+        red: Color(0xFFE45649),
+        green: Color(0xFF50A14F),
+        yellow: Color(0xFFC18401),
+        blue: Color(0xFF4078F2),
+        magenta: Color(0xFFA626A4),
+        cyan: Color(0xFF0184BC),
+        white: Color(0xFF80838A),
+        brightBlack: Color(0xFF696C77),
+        brightRed: Color(0xFFE45649),
+        brightGreen: Color(0xFF50A14F),
+        brightYellow: Color(0xFFC18401),
+        brightBlue: Color(0xFF4078F2),
+        brightMagenta: Color(0xFFA626A4),
+        brightCyan: Color(0xFF0184BC),
+        brightWhite: Color(0xFFA6A8AD),
+        searchHitBackground: Color(0xFFC18401),
+        searchHitBackgroundCurrent: Color(0xFF50A14F),
+        searchHitForeground: Color(0xFFF6F6F4),
+      ),
+    ),
     AppPalette.catppuccin => const PaletteSpec(
       label: 'Catppuccin',
       caption: 'Mocha, calm and polished',

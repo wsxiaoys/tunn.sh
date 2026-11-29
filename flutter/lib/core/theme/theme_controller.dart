@@ -9,8 +9,8 @@ class ThemeController extends ChangeNotifier {
 
   final ThemePreferencesRepository _repository;
 
-  ThemeMode _themeMode = ThemeMode.dark;
-  AppPalette _palette = AppPalette.synthwave;
+  ThemeMode _themeMode = ThemeMode.system;
+  AppPalette _palette = AppPalette.tunn;
   TerminalFontOption _terminalFont = TerminalFontOption.atkynsonNerdFont;
   double _terminalFontSize = terminalFontSizeDefault;
   List<TerminalKeyboardRow> _terminalKeyboardRows = defaultTerminalKeyboardRows;
