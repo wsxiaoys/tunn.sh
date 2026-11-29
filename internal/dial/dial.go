@@ -56,6 +56,7 @@ import (
 
 	"tunn.sh/internal/netiface"
 	"tunn.sh/internal/proto"
+	"tunn.sh/internal/resume"
 	"tunn.sh/internal/stun"
 )
 
@@ -115,6 +116,10 @@ type peer struct {
 	cands   []proto.Candidate
 	hostPub ed25519.PublicKey
 	wan     bool
+	// resume is true when the node accepts a resume-magic preface on its
+	// StreamSSH and direct-QUIC legs, so the caller may hold its session in a
+	// resume.Client and survive a transport drop.
+	resume bool
 }
 
 // duplex is one live path: a byte stream to the node's inner sshd with a
@@ -165,6 +170,16 @@ type runner struct {
 	attempts []*attempt
 	chosen   atomic.Pointer[winner]
 	count    counter
+
+	// resumeMode is set once the punch has confirmed the node supports the
+	// resume engine: the caller then holds its stdio with a resume.Client and
+	// re-races on every transport drop.
+	resumeMode bool
+	// lastPeer is the most recently learned peer, kept so a resume reconnect can
+	// still try its known candidates when a re-punch fails (a transient relay
+	// outage, or the caller having been revoked) rather than retrying the relay
+	// until the grace window expires.
+	lastPeer peer
 }
 
 // datagram is one UDP payload the demux routed to a consumer.
@@ -204,6 +219,20 @@ func (c *counter) relayStarted() {
 	c.mu.Lock()
 	c.relayDone = true
 	c.maybeDone()
+	c.mu.Unlock()
+}
+
+// reset returns the counter to its zero state for a new race (a resume
+// reconnect), under the same lock every accessor uses, so the field itself is
+// never swapped while a late goroutine from the previous race is still
+// finishing.
+func (c *counter) reset() {
+	c.mu.Lock()
+	c.launched = 0
+	c.finished = 0
+	c.relayDone = false
+	c.closed = false
+	c.done = make(chan struct{})
 	c.mu.Unlock()
 }
 
@@ -261,31 +290,42 @@ func (r *runner) run(ctx context.Context) error {
 
 	r.token = newToken()
 
-	learn := r.cfg.learnPeer
-	if learn == nil {
-		learn = r.learnPeer
-	}
-	p, perr := learn(ctx)
+	p, perr := r.learn(ctx)
 	if perr == nil {
+		r.lastPeer = p
 		// The punch succeeded, so the relay master is warm: refresh the
 		// caller's client, ssh config and skill in the background.
 		r.spawnSync()
 	}
-	if perr != nil && os.Getenv("TUNN_DEBUG") != "" {
-		fmt.Fprintf(r.cfg.Log, "tunn.sh: punch: %v (using the relay)\n", perr)
+	if perr != nil {
+		r.dbg("punch: %v (using the relay)", perr)
 	}
 	if p.hostPub != nil {
 		r.tlsx = pinTLS(p.hostPub)
 	}
+	// Resume mode is opt-in per node (its punch names the capability) and per
+	// run (TUNN_NO_RESUME forces the legacy raw pipe). A punch failure is not a
+	// resume-capable peer, so it keeps the exact previous behavior.
+	r.resumeMode = p.resume && os.Getenv("TUNN_NO_RESUME") == ""
 
 	w, err := r.race(ctx, p)
 	if err != nil {
 		return err
 	}
-	if os.Getenv("TUNN_DEBUG") != "" {
-		fmt.Fprintf(r.cfg.Log, "tunn.sh: %s link\n", w.kind)
+	r.dbg("%s link", w.kind)
+	if r.resumeMode {
+		return r.pipeResume(ctx, w)
 	}
 	return r.pipe(w)
+}
+
+// learn resolves the peer for one transport acquisition, honoring the test
+// seam. It is called on the first dial and on every resume reconnect.
+func (r *runner) learn(ctx context.Context) (peer, error) {
+	if r.cfg.learnPeer != nil {
+		return r.cfg.learnPeer(ctx)
+	}
+	return r.learnPeer(ctx)
 }
 
 // bind returns the caller's local UDP socket: the shared transport for STUN,
@@ -350,7 +390,7 @@ func (r *runner) learnPeer(ctx context.Context) (peer, error) {
 	if err != nil {
 		return peer{}, fmt.Errorf("punch host key: %w", err)
 	}
-	p := peer{cands: resp.Candidates, hostPub: pub}
+	p := peer{cands: resp.Candidates, hostPub: pub, resume: resp.Resume}
 	p.wan = !symmetric && srflx != nil && hasCandidateType(resp.Candidates, "srflx")
 	return p, nil
 }
@@ -444,9 +484,15 @@ func (r *runner) race(ctx context.Context, p peer) (*winner, error) {
 	defer cancelAll()
 	ch := make(chan *winner, 8)
 
+	// Snapshot the per-race material once, so a reconnect's later mutation of
+	// r.token / r.tlsx cannot race a probe goroutine still winding down from
+	// this race.
+	token := r.token
+	tlsx := r.tlsx
+
 	lan := candidatesOfType(p.cands, "host")
 	for _, c := range orderCandidates(lan) {
-		r.launchProbe(ctx, c, "direct", ch)
+		r.launchProbe(ctx, c, "direct", ch, token, tlsx)
 	}
 
 	go func() {
@@ -460,9 +506,9 @@ func (r *runner) race(ctx context.Context, p peer) (*winner, error) {
 		}
 		wan := candidatesOfType(p.cands, "srflx")
 		if p.wan && len(wan) > 0 {
-			r.launchSpray(ctx, wan)
+			r.launchSpray(ctx, wan, token)
 			for _, c := range orderCandidates(wan) {
-				r.launchProbe(ctx, c, "direct-wan", ch)
+				r.launchProbe(ctx, c, "direct-wan", ch, token, tlsx)
 			}
 			if !sleepCtx(ctx, r.wanWindow()) {
 				return
@@ -509,19 +555,19 @@ func (r *runner) wanWindow() time.Duration {
 	return DefaultWanWindow
 }
 
-func (r *runner) launchProbe(ctx context.Context, c proto.Candidate, kind string, ch chan<- *winner) {
+func (r *runner) launchProbe(ctx context.Context, c proto.Candidate, kind string, ch chan<- *winner, token string, tlsx *tls.Config) {
 	actx, acancel := context.WithTimeout(ctx, candidateDialTimeout)
 	a := r.register(acancel)
 	r.count.launch()
-	go r.probeQUIC(actx, a, c, kind, ch)
+	go r.probeQUIC(actx, a, c, kind, ch, token, tlsx)
 }
 
 // probeQUIC opens a QUIC connection to one candidate, pins the node's host key,
 // exchanges the rung-2 preface (which carries the punch token), and offers the
 // stream as a winner.
-func (r *runner) probeQUIC(ctx context.Context, a *attempt, c proto.Candidate, kind string, ch chan<- *winner) {
+func (r *runner) probeQUIC(ctx context.Context, a *attempt, c proto.Candidate, kind string, ch chan<- *winner, token string, tlsx *tls.Config) {
 	defer r.count.finish()
-	if r.tr == nil || r.tlsx == nil {
+	if r.tr == nil || tlsx == nil {
 		r.dbg("probe %s: no transport", c.Host)
 		return
 	}
@@ -530,7 +576,7 @@ func (r *runner) probeQUIC(ctx context.Context, a *attempt, c proto.Candidate, k
 		r.dbg("probe %s: %v", c.Host, err)
 		return
 	}
-	qconn, err := r.tr.Dial(ctx, addr, r.tlsx, &quic.Config{MaxIdleTimeout: 60 * time.Second, KeepAlivePeriod: 25 * time.Second})
+	qconn, err := r.tr.Dial(ctx, addr, tlsx, &quic.Config{MaxIdleTimeout: 60 * time.Second, KeepAlivePeriod: 25 * time.Second})
 	if err != nil {
 		r.dbg("probe %s: dial: %v", c.Host, err)
 		return
@@ -549,7 +595,7 @@ func (r *runner) probeQUIC(ctx context.Context, a *attempt, c proto.Candidate, k
 		return
 	}
 	_ = st.SetDeadline(time.Now().Add(prefaceTimeout))
-	if err := proto.WriteDirectHello2(st, r.token); err != nil {
+	if err := proto.WriteDirectHello2(st, token); err != nil {
 		r.dbg("probe %s: hello: %v", c.Host, err)
 		_ = st.Close()
 		_ = qconn.CloseWithError(0, "")
@@ -580,7 +626,7 @@ func (r *runner) dbg(format string, args ...any) {
 
 // launchSpray sends punch probes at the node's WAN candidates for the WAN
 // window, so the caller's own NAT pinhole opens while the node does the same.
-func (r *runner) launchSpray(ctx context.Context, cands []proto.Candidate) {
+func (r *runner) launchSpray(ctx context.Context, cands []proto.Candidate, token string) {
 	if r.pc == nil {
 		return
 	}
@@ -593,7 +639,7 @@ func (r *runner) launchSpray(ctx context.Context, cands []proto.Candidate) {
 	if len(addrs) == 0 {
 		return
 	}
-	pkt := proto.EncodePunchProbe(proto.PunchKindPing, r.token)
+	pkt := proto.EncodePunchProbe(proto.PunchKindPing, token)
 	go func() {
 		fire := func() {
 			for _, a := range addrs {
@@ -645,6 +691,12 @@ func (r *runner) startRelayTransport(ch chan<- *winner) {
 	}
 	go func() {
 		defer r.count.finish()
+		// A resume node speaks second: the caller writes the resume magic first,
+		// so tell a banner-gating transport to offer its stream without waiting
+		// for the node's sshd banner (else the node falls through to legacy).
+		if rt, ok := r.transport.(resumeFallbackTransport); ok {
+			rt.SetResumeFallback(r.resumeMode)
+		}
 		rw, err := r.transport.DialRelay(dctx)
 		if err != nil {
 			r.dbg("relay: %v", err)
@@ -704,6 +756,110 @@ func (r *runner) pipe(w *winner) error {
 	}
 	_ = w.rw.Close()
 	return err
+}
+
+// ── resume (transport-agnostic session survival) ─────────────────────────────
+
+// pipeResume holds the caller's stdio with a resume.Client so the inner SSH
+// session survives a transport drop. The first dial hands the already-raced
+// winner to the client; every later dial re-punches and re-races, so the session
+// can migrate across transports (LAN QUIC ↔ WAN QUIC ↔ relay) without the
+// OpenSSH on the far end noticing. The session id, buffers and reattach HMAC
+// live in the client/node resume engines; the relay stays a blind forwarder.
+func (r *runner) pipeResume(ctx context.Context, w *winner) error {
+	rctx, cancel := context.WithCancel(ctx)
+	defer cancel()
+
+	var mu sync.Mutex
+	first := true
+	dial := func() (net.Conn, error) {
+		mu.Lock()
+		if first {
+			first = false
+			mu.Unlock()
+			return newTransportConn(w.rw), nil
+		}
+		mu.Unlock()
+		return r.redial(rctx)
+	}
+
+	cl, err := resume.NewClient(dial, resume.ClientDefaults())
+	if err != nil {
+		_ = w.rw.Close()
+		return err
+	}
+	done := make(chan error, 1)
+	go func() { done <- cl.Run(rctx) }()
+
+	select {
+	case <-cl.Ready():
+	case rerr := <-done:
+		return rerr
+	case <-ctx.Done():
+		return ctx.Err()
+	}
+
+	// End the session if the caller's context is cancelled, so the byte pipe
+	// and Run unblock instead of lingering on an idle-but-live transport.
+	go func() {
+		<-ctx.Done()
+		_ = cl.Close()
+	}()
+
+	// The read side drives termination: when the node closes the session (the
+	// inner sshd exits) the stream reads EOF and we return, without joining the
+	// stdin copy goroutine — OpenSSH does not close its stdin until this
+	// ProxyCommand exits, so joining it would deadlock. A local stdin EOF is not
+	// a session end (the half-close rides the inner SSH protocol, not the
+	// transport), so the goroutine simply stops copying.
+	go func() { _, _ = io.Copy(cl.Conn(), r.cfg.Stdin) }()
+	_, cerr := io.Copy(r.cfg.Stdout, cl.Conn())
+	_ = cl.Close()
+	return cerr
+}
+
+// redial acquires a fresh transport for a resume reconnect: a new punch (so the
+// node issues a new one-time token and current candidates) and a fresh race on
+// the same UDP socket, so the caller's NAT mapping is reused.
+func (r *runner) redial(ctx context.Context) (net.Conn, error) {
+	r.dbg("resume: transport dropped; reconnecting")
+	r.token = newToken()
+	r.resetRace()
+	p, err := r.learn(ctx)
+	if err != nil {
+		// A failed re-punch (a transient relay outage, or the caller having been
+		// revoked) must not strand an established session retrying the relay:
+		// fall back to the candidates already learned, so the reattach can still
+		// be attempted — and a revoked session learns INVALID_SESSION from the
+		// node instead of hanging until the grace window.
+		if len(r.lastPeer.cands) == 0 {
+			return nil, err
+		}
+		r.dbg("resume: punch failed (%v); retrying known candidates", err)
+		p = r.lastPeer
+	} else {
+		r.lastPeer = p
+	}
+	if p.hostPub != nil {
+		r.tlsx = pinTLS(p.hostPub)
+	}
+	w, err := r.race(ctx, p)
+	if err != nil {
+		return nil, err
+	}
+	r.dbg("resume: reattached over %s", w.kind)
+	return newTransportConn(w.rw), nil
+}
+
+// resetRace clears the per-race state so race can run again for a reconnect: the
+// previous attempt set is finished and its winner handed off, and the one-shot
+// counter is reset in place (its done channel already closed) for the new race.
+func (r *runner) resetRace() {
+	r.mu.Lock()
+	r.attempts = nil
+	r.mu.Unlock()
+	r.chosen.Store(nil)
+	r.count.reset()
 }
 
 // ── ssh arguments ───────────────────────────────────────────────────────────
@@ -882,6 +1038,49 @@ func sleepCtx(ctx context.Context, d time.Duration) bool {
 
 // ── duplex paths ────────────────────────────────────────────────────────────
 
+// transportConn adapts a raced duplex path to net.Conn for the resume engine,
+// which owns a transport as an opaque net.Conn. Deadlines are forwarded to the
+// underlying path when it supports them (a QUIC stream and an ssh child's
+// pipes do), so the resume handshake timeout is enforced on every transport.
+type transportConn struct{ d duplex }
+
+func newTransportConn(d duplex) *transportConn { return &transportConn{d: d} }
+
+func (c *transportConn) Read(b []byte) (int, error)  { return c.d.Read(b) }
+func (c *transportConn) Write(b []byte) (int, error) { return c.d.Write(b) }
+func (c *transportConn) Close() error                { return c.d.Close() }
+func (c *transportConn) CloseWrite() error           { return c.d.CloseWrite() }
+func (c *transportConn) LocalAddr() net.Addr         { return resumeAddr{} }
+func (c *transportConn) RemoteAddr() net.Addr        { return resumeAddr{} }
+
+func (c *transportConn) SetDeadline(t time.Time) error {
+	if ds, ok := c.d.(interface{ SetDeadline(time.Time) error }); ok {
+		return ds.SetDeadline(t)
+	}
+	return nil
+}
+
+func (c *transportConn) SetReadDeadline(t time.Time) error {
+	if ds, ok := c.d.(interface{ SetReadDeadline(time.Time) error }); ok {
+		return ds.SetReadDeadline(t)
+	}
+	return nil
+}
+
+func (c *transportConn) SetWriteDeadline(t time.Time) error {
+	if ds, ok := c.d.(interface{ SetWriteDeadline(time.Time) error }); ok {
+		return ds.SetWriteDeadline(t)
+	}
+	return nil
+}
+
+// resumeAddr is a placeholder address for a transport whose endpoints are the
+// resume engine's concern, not the caller's.
+type resumeAddr struct{}
+
+func (resumeAddr) Network() string { return "tunn" }
+func (resumeAddr) String() string  { return "tunn" }
+
 // quicPipe is a QUIC direct link: the stream carries the caller's end-to-end
 // SSH bytes, the connection is closed with it.
 type quicPipe struct {
@@ -891,6 +1090,9 @@ type quicPipe struct {
 
 func (p *quicPipe) Read(b []byte) (int, error)  { return p.st.Read(b) }
 func (p *quicPipe) Write(b []byte) (int, error) { return p.st.Write(b) }
+
+// SetDeadline forwards the resume handshake deadline to the QUIC stream.
+func (p *quicPipe) SetDeadline(t time.Time) error { return p.st.SetDeadline(t) }
 
 // CloseWrite half-closes the stream (OpenSSH's channel CloseWrite); QUIC's
 // Stream.Close ends the write direction.
@@ -907,10 +1109,12 @@ func (p *quicPipe) Close() error {
 
 // relayPipe is the `ssh -W` fallback: the process's stdout is the read side and
 // its stdin the write side. br is a buffered reader so the readiness peek's
-// bytes are not lost (io.Copy emits them first).
+// bytes are not lost (io.Copy emits them first). rd is the raw stdout, so the
+// resume engine's handshake deadline can be set on the child's pipe.
 type relayPipe struct {
 	br   *bufio.Reader
 	w    io.WriteCloser
+	rd   io.ReadCloser
 	proc *process
 }
 
@@ -923,6 +1127,28 @@ func (p *relayPipe) Close() error {
 		p.proc.Kill()
 	}
 	return err
+}
+
+// SetDeadline forwards the resume handshake deadline to the ssh child's pipes,
+// so a relay that accepts the connection but never speaks does not stall the
+// handshake until the OS gives up.
+func (p *relayPipe) SetDeadline(t time.Time) error {
+	_ = p.SetReadDeadline(t)
+	return p.SetWriteDeadline(t)
+}
+
+func (p *relayPipe) SetReadDeadline(t time.Time) error {
+	if d, ok := p.rd.(interface{ SetReadDeadline(time.Time) error }); ok {
+		return d.SetReadDeadline(t)
+	}
+	return nil
+}
+
+func (p *relayPipe) SetWriteDeadline(t time.Time) error {
+	if d, ok := p.w.(interface{ SetWriteDeadline(time.Time) error }); ok {
+		return d.SetWriteDeadline(t)
+	}
+	return nil
 }
 
 // ── demux views ─────────────────────────────────────────────────────────────

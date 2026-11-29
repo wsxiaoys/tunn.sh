@@ -43,8 +43,16 @@ func Block(relay, port, identity string) string {
 // fallback) when `$cache/tunn` is present, and degrades to a plain
 // `ssh -W %h:%p <relay>` when it is not — so the block stays safe even on a
 // machine that lost the binary.
+//
+// ServerAliveInterval 0 disables OpenSSH's own keepalive: liveness of the
+// connection is owned by `tunn dial`, whose resume engine holds the byte
+// stream across a transport drop (lid-close, Wi-Fi↔5G roam) and detects a dead
+// path with its own heartbeat. Without this, OpenSSH would tear the whole SSH
+// session down — and `tunn dial` would exit — the moment a keepalive is not
+// answered during a network blip, defeating the resume. The plain ProxyJump
+// block (Block) is untouched: it has no resume engine behind it.
 func DialBlock(relay, port, identity string) string {
-	return block(relay, port, identity, "  ProxyCommand "+proxyCommand(relay)+"\n")
+	return block(relay, port, identity, "  ProxyCommand "+proxyCommand(relay)+"\n  ServerAliveInterval 0\n")
 }
 
 func block(relay, port, identity, hostLine string) string {

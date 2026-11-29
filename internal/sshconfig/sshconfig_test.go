@@ -129,12 +129,16 @@ func TestDialBlock(t *testing.T) {
 		"  ProxyCommand sh -c ",
 		`dial --relay tunn.sh "$1" "$2"`,
 		`ssh -W "$1:$2" tunn.sh`,
+		"  ServerAliveInterval 0\n",
 		"  IdentityFile ~/.ssh/id\n",
 		BlockEnd,
 	} {
 		if !strings.Contains(block, want) {
 			t.Errorf("dial block missing %q:\n%s", want, block)
 		}
+	}
+	if strings.Contains(Block("tunn.sh", "22", ""), "ServerAliveInterval") {
+		t.Errorf("the ProxyJump block must not disable OpenSSH keepalive:\n%s", Block("tunn.sh", "22", ""))
 	}
 	home := t.TempDir()
 	script := InstallScript("tunn.sh", block)
