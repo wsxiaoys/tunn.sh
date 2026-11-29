@@ -61,6 +61,11 @@ func Run(ctx context.Context, cfg Config) error {
 	}
 	srv := newInnerServer(hostKey, cfg.Shell)
 
+	// Session resume lives for the whole process (not one relay connection), so
+	// a resumed session survives a relay reconnect. Start it before dialing.
+	srv.enableResume()
+	defer srv.closeResume()
+
 	// Bind the direct listener once for the process lifetime, before dialing
 	// the relay, so the candidate port is known at hello time and a caller's
 	// direct session survives a relay reconnect. The rung-2 UDP/QUIC socket

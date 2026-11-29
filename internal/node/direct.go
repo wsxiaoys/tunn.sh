@@ -461,7 +461,13 @@ func (d *directLink) handleQUIC(ctx context.Context, conn *quic.Conn) {
 	}
 	d.signalPunch(tok)
 	_ = st.SetDeadline(time.Time{})
-	d.srv.serveConn(&quicStreamConn{Stream: st, conn: conn})
+	// A resume-capable caller opens its session through the resume engine (the
+	// stream's next bytes are the resume magic), so it can reattach over the
+	// relayed StreamSSH leg if the direct link drops; a plain rung-2 caller
+	// keeps its raw inner SSH session. Both legs share the node's SSH resume
+	// manager, which is what makes the cross-transport reattach work.
+	qc := &quicStreamConn{Stream: st, conn: conn}
+	d.srv.serveMaybeResume(qc, d.srv.resume, d.srv.serveConn)
 }
 
 // quicStreamConn adapts a QUIC stream to net.Conn for the inner SSH server: the
