@@ -170,3 +170,54 @@ func TestDirectPreface2RoundTrip(t *testing.T) {
 		}
 	}
 }
+
+// The relay signaling structs survive a JSON line round-trip in both
+// directions, and the line reader is bounded.
+func TestRelayLineRoundTrip(t *testing.T) {
+	var buf bytes.Buffer
+	req := RelayReq{Version: 1, Candidates: []Candidate{{Type: "srflx", Host: "198.51.100.9", Port: 5000}}}
+	if err := WriteRelayLine(&buf, req); err != nil {
+		t.Fatal(err)
+	}
+	var gotReq RelayReq
+	if err := ReadRelayLine(&buf, &gotReq); err != nil || gotReq.Version != 1 || len(gotReq.Candidates) != 1 {
+		t.Fatalf("RelayReq round-trip = %+v, %v", gotReq, err)
+	}
+
+	resp := RelayResp{OK: true, Relays: []RelayOffer{{
+		Name: "relay", HostKey: "ssh-ed25519 AAAA", Token: "tok_a",
+		Candidates: []Candidate{{Type: "host", Host: "10.0.0.4", Port: 2222}},
+	}}}
+	buf.Reset()
+	if err := WriteRelayLine(&buf, resp); err != nil {
+		t.Fatal(err)
+	}
+	var gotResp RelayResp
+	if err := ReadRelayLine(&buf, &gotResp); err != nil || !gotResp.OK || len(gotResp.Relays) != 1 || gotResp.Relays[0].Token != "tok_a" {
+		t.Fatalf("RelayResp round-trip = %+v, %v", gotResp, err)
+	}
+
+	ctrl := RelayControl{Role: "relay", TokenA: "a", TokenB: "b", PeerBCands: []Candidate{{Type: "srflx", Host: "203.0.113.1", Port: 9}}}
+	buf.Reset()
+	if err := WriteRelayLine(&buf, ctrl); err != nil {
+		t.Fatal(err)
+	}
+	var gotCtrl RelayControl
+	if err := ReadRelayLine(&buf, &gotCtrl); err != nil || gotCtrl.Role != "relay" || gotCtrl.TokenA != "a" || gotCtrl.TokenB != "b" {
+		t.Fatalf("RelayControl round-trip = %+v, %v", gotCtrl, err)
+	}
+	var ack RelayControlResp
+	buf.Reset()
+	if err := WriteRelayLine(&buf, RelayControlResp{OK: true}); err != nil {
+		t.Fatal(err)
+	}
+	if err := ReadRelayLine(&buf, &ack); err != nil || !ack.OK {
+		t.Fatalf("RelayControlResp round-trip = %+v, %v", ack, err)
+	}
+
+	// A line over the bound is refused rather than buffered without limit.
+	big := RelayResp{Relays: []RelayOffer{{Name: strings.Repeat("x", maxPunchLine)}}}
+	if err := WriteRelayLine(&bytes.Buffer{}, big); err == nil {
+		t.Error("over-long relay line was written; want an error")
+	}
+}

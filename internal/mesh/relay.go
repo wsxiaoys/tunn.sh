@@ -1,0 +1,230 @@
+package mesh
+
+import (
+	"net/netip"
+	"slices"
+	"sort"
+	"strings"
+	"time"
+
+	"tunn.sh/internal/proto"
+)
+
+// relayPeer is one online node of a room as a peer-relay pick sees it,
+// assembled from this edge's memory (a node it holds) or the shared lease (a
+// node another edge holds), so a cross-edge pick ranks the same fields a local
+// one does. It is the directory's room-wide node view (see nodeDirectory.peers).
+type relayPeer struct {
+	Key        string
+	Kinds      []string
+	Candidates []proto.Candidate
+	PublicIP   string // observed TCP source IP at the holding edge ("" = unknown)
+	HostKey    string
+	Platform   string
+	Region     string // the holding edge's region ("" = none)
+	Since      time.Time
+}
+
+// RelayPeer is an in-room node PickRelays picked as a peer relay: how to reach
+// it (its full host + srflx candidates and its host key) and its room name.
+type RelayPeer struct {
+	Name       string
+	Key        string
+	HostKey    string
+	Candidates []proto.Candidate
+}
+
+// relayAnchors is the proximity data a pick ranks a relay against: the
+// caller's and the target's addresses and observed public IPs, and the
+// target's edge region.
+type relayAnchors struct {
+	aAddrs  []netip.Addr // the caller's addresses (observed IP + candidates)
+	aPublic string       // the caller's observed public IP ("" = unknown)
+	bAddrs  []netip.Addr // the target's addresses (observed IP + candidates)
+	bPublic string       // the target's observed public IP ("" = unknown)
+	bRegion string       // the target's edge region ("" = none)
+}
+
+// PickRelays returns up to max in-room nodes that can serve as a peer relay
+// for callerKey reaching targetKey: best first, for parallel racing. It reads
+// the room's online nodes room-wide (held here and, on Redis, held elsewhere),
+// excludes the caller and the target, and requires a node to advertise the
+// relay capability. The caller's observed TCP source IP and candidates anchor
+// the ranking; the target's are read from its own node view.
+//
+// It returns nil when the room cannot be read or holds no eligible relay, so a
+// caller can report "no peer relay available" after one round trip.
+func (m *Mesh) PickRelays(roomID, callerKey, targetKey, callerIP string, callerCands []proto.Candidate, max int) []RelayPeer {
+	if max <= 0 {
+		return nil
+	}
+	room, ok, err := m.Store.Room(roomID)
+	if err != nil || !ok {
+		return nil
+	}
+	peers := m.nodes.peers(roomID)
+	an := relayAnchors{aPublic: cleanPublicIP(callerIP), aAddrs: hostAddrs(callerIP, callerCands)}
+	for i := range peers {
+		if peers[i].Key == targetKey {
+			an.bPublic = peers[i].PublicIP
+			an.bRegion = peers[i].Region
+			an.bAddrs = hostAddrs(peers[i].PublicIP, peers[i].Candidates)
+			break
+		}
+	}
+	picked := pickRelays(peers, callerKey, targetKey, an, max)
+	var out []RelayPeer
+	for _, p := range picked {
+		mem, ok := room.MemberByKey(p.Key)
+		if !ok || !mem.Node {
+			continue // revoked while the pick ran
+		}
+		out = append(out, RelayPeer{Name: mem.Name, Key: p.Key, HostKey: p.HostKey, Candidates: p.Candidates})
+	}
+	return out
+}
+
+// pickRelays filters and ranks the room's peers into a peer-relay pick. It is
+// pure (no I/O), so the policy is unit-tested directly.
+//
+// Filter: has the relay kind, is neither the caller nor the target, and is
+// reachable at all — it has an srflx candidate, or it shares a LAN subnet or
+// observed public IP with the caller or the target (a symmetric node that can
+// only be relayed to co-located peers).
+//
+// Rank (priority tiers, not hard filters):
+//  1. co-located with the caller or target (same LAN subnet or public IP)
+//  2. a direct public IP node (no NAT: a host candidate IP equals an srflx IP)
+//  3. same edge region as the target
+//  4. everything else eligible
+//
+// Ties break by platform (linux/* before others), then by earlier Since
+// (longer uptime). At most max are returned.
+func pickRelays(peers []relayPeer, callerKey, targetKey string, an relayAnchors, max int) []relayPeer {
+	type ranked struct {
+		p    relayPeer
+		tier int
+		plat int
+	}
+	var rs []ranked
+	for _, p := range peers {
+		if p.Key == callerKey || p.Key == targetKey {
+			continue
+		}
+		if !slices.Contains(p.Kinds, proto.StreamRelay) {
+			continue
+		}
+		addrs := hostAddrs(p.PublicIP, p.Candidates)
+		coLocated := (an.aPublic != "" && p.PublicIP == an.aPublic) ||
+			(an.bPublic != "" && p.PublicIP == an.bPublic) ||
+			lanAny(addrs, an.aAddrs) || lanAny(addrs, an.bAddrs)
+		if !hasSrflx(p.Candidates) && !coLocated {
+			continue
+		}
+		var tier int
+		switch {
+		case coLocated:
+			tier = 1
+		case directPublic(p):
+			tier = 2
+		case p.Region != "" && p.Region == an.bRegion:
+			tier = 3
+		default:
+			tier = 4
+		}
+		rs = append(rs, ranked{p: p, tier: tier, plat: platformRank(p.Platform)})
+	}
+	sort.SliceStable(rs, func(i, j int) bool {
+		if rs[i].tier != rs[j].tier {
+			return rs[i].tier < rs[j].tier
+		}
+		if rs[i].plat != rs[j].plat {
+			return rs[i].plat < rs[j].plat
+		}
+		return rs[i].p.Since.Before(rs[j].p.Since)
+	})
+	if max > 0 && len(rs) > max {
+		rs = rs[:max]
+	}
+	out := make([]relayPeer, 0, len(rs))
+	for _, r := range rs {
+		out = append(out, r.p)
+	}
+	return out
+}
+
+// hostAddrs parses a public IP and the host addresses of a candidate set into
+// unmapped IPs, skipping anything unparseable.
+func hostAddrs(publicIP string, cands []proto.Candidate) []netip.Addr {
+	var out []netip.Addr
+	if publicIP != "" {
+		if ip, err := netip.ParseAddr(publicIP); err == nil {
+			out = append(out, ip.Unmap())
+		}
+	}
+	for _, c := range cands {
+		if ip, err := netip.ParseAddr(c.Host); err == nil {
+			out = append(out, ip.Unmap())
+		}
+	}
+	return out
+}
+
+// hasSrflx reports whether a candidate set has a server-reflexive candidate.
+func hasSrflx(cands []proto.Candidate) bool {
+	return slices.ContainsFunc(cands, func(c proto.Candidate) bool { return c.Type == "srflx" })
+}
+
+// directPublic reports whether a node sits on a public IP with no NAT: one of
+// its host candidates has the same IP as one of its srflx candidates.
+func directPublic(p relayPeer) bool {
+	host := map[string]bool{}
+	for _, c := range p.Candidates {
+		if c.Type == "host" {
+			host[c.Host] = true
+		}
+	}
+	for _, c := range p.Candidates {
+		if c.Type == "srflx" && host[c.Host] {
+			return true
+		}
+	}
+	return false
+}
+
+// lanAny reports whether any address in addrs shares a private LAN subnet with
+// any address in others.
+func lanAny(addrs, others []netip.Addr) bool {
+	for _, a := range addrs {
+		for _, o := range others {
+			if lanMatch(a, o) {
+				return true
+			}
+		}
+	}
+	return false
+}
+
+// lanMatch reports whether two addresses are the same private LAN: both
+// private, the same family, and equal under a /24 (IPv4) or /64 (IPv6) mask.
+// PrefixFrom keeps the interface address (Masked derives the subnet), so it
+// never collapses a host onto a masked network.
+func lanMatch(a, b netip.Addr) bool {
+	if !a.IsValid() || !b.IsValid() || !a.IsPrivate() || !b.IsPrivate() || a.Is4() != b.Is4() {
+		return false
+	}
+	bits := 64
+	if a.Is4() {
+		bits = 24
+	}
+	return netip.PrefixFrom(a, bits).Masked() == netip.PrefixFrom(b, bits).Masked()
+}
+
+// platformRank prefers a server platform (linux/*) over a desktop one for a
+// relay, which must stay awake to forward: 0 for linux, 1 otherwise.
+func platformRank(p string) int {
+	if strings.HasPrefix(p, "linux/") {
+		return 0
+	}
+	return 1
+}

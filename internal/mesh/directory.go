@@ -31,6 +31,11 @@ type nodeDirectory interface {
 	// its entry is the registration upTo or older, reporting a change.
 	elsewhere(roomID string) []NodeInfo
 	forget(key string, upTo epoch) bool
+	// peers lists every online node of roomID this edge can see — the nodes
+	// it holds and, on Redis, those other edges hold from the presence view —
+	// with the fields a peer-relay pick ranks on. Unlike inRoom/elsewhere it
+	// is room-wide, so PickRelays reads one list however the nodes are held.
+	peers(roomID string) []relayPeer
 }
 
 // localDirectory is the in-process node directory: a node not in its map is
@@ -104,6 +109,22 @@ func (d *localDirectory) inRoom(roomID string) []*Node {
 	var out []*Node
 	for _, n := range d.nodes[roomID] {
 		out = append(out, n)
+	}
+	return out
+}
+
+// peers lists the nodes of roomID this edge holds. A local mesh holds every
+// node, so this is the whole room; Region is left empty (a local mesh has no
+// edge region).
+func (d *localDirectory) peers(roomID string) []relayPeer {
+	d.mu.Lock()
+	defer d.mu.Unlock()
+	var out []relayPeer
+	for _, n := range d.nodes[roomID] {
+		out = append(out, relayPeer{
+			Key: n.Key, Kinds: n.Kinds, Candidates: n.Candidates(), PublicIP: n.PublicIP,
+			HostKey: n.HostKey, Platform: n.Platform, Since: n.Since,
+		})
 	}
 	return out
 }

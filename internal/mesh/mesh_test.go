@@ -63,9 +63,16 @@ func connectNode(t *testing.T, m *Mesh, key string) *fakeNode {
 // connectHello is connectNode with the node's hello.
 func connectHello(t *testing.T, m *Mesh, key string, hello proto.Msg) *fakeNode {
 	t.Helper()
+	return connectHelloIP(t, m, key, hello, "")
+}
+
+// connectHelloIP is connectHello with the node's observed TCP source IP, the
+// value that becomes its lease PublicIP.
+func connectHelloIP(t *testing.T, m *Mesh, key string, hello proto.Msg, publicIP string) *fakeNode {
+	t.Helper()
 	a, b := net.Pipe()
 	n := &fakeNode{done: make(chan error, 1)}
-	go func() { n.done <- m.Serve(a, key) }()
+	go func() { n.done <- m.Serve(a, key, publicIP) }()
 	cfg := yamux.DefaultConfig()
 	cfg.LogOutput = io.Discard
 	sess, err := yamux.Client(b, cfg)

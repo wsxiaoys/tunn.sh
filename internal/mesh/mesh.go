@@ -90,6 +90,12 @@ type Node struct {
 	Platform string // "linux/amd64"
 	Shell    string
 	Kinds    []string // stream kinds the node serves ("ssh", "web", "punch")
+	// PublicIP is the node's observed TCP source IP at this edge, from the
+	// node tunnel's RemoteAddr. It is what lets a peer-relay pick detect two
+	// co-located nodes behind disjoint private subnets (a sandbox/VM and its
+	// host) even when neither's srflx survives symmetric-NAT filtering. "" when
+	// unknown (an old caller path, or a test).
+	PublicIP string
 	// cands are the node's direct-link candidates (ip:port), sanitized from
 	// its hello and hot-updated when it sends a "candidates" control message.
 	// Held behind a pointer so a resolve on another goroutine reads them
@@ -306,8 +312,10 @@ func (m *Mesh) kickDevice(key string) {
 }
 
 // Serve runs a node tunnel on conn (the node's `tunn.sh` subsystem channel)
-// for the caller's key. It returns when the tunnel ends.
-func (m *Mesh) Serve(conn io.ReadWriteCloser, key string) error {
+// for the caller's key. publicIP is the node's observed TCP source IP at this
+// edge ("" when unknown); it is recorded on the node and its lease so a
+// peer-relay pick can detect co-located nodes. It returns when the tunnel ends.
+func (m *Mesh) Serve(conn io.ReadWriteCloser, key, publicIP string) error {
 	cfg := yamux.DefaultConfig()
 	cfg.LogOutput = io.Discard
 	cfg.EnableKeepAlive = true
@@ -346,7 +354,7 @@ func (m *Mesh) Serve(conn io.ReadWriteCloser, key string) error {
 	n := &Node{
 		Room: room.ID, Key: key,
 		HostKey: hello.HostKey, Platform: cleanPlatform(hello.Platform), Shell: hello.Shell,
-		Kinds: cleanStreams(hello.Streams),
+		Kinds: cleanStreams(hello.Streams), PublicIP: cleanPublicIP(publicIP),
 		Since: time.Now(), sess: sess, ctrl: ctrl,
 	}
 	n.setCandidates(cleanCandidates(hello.Candidates))
@@ -392,7 +400,7 @@ func cleanPlatform(p string) string { return printable(p, 32) }
 func cleanStreams(in []string) []string {
 	var out []string
 	for _, k := range in {
-		if (k == proto.StreamSSH || k == proto.StreamWeb || k == proto.StreamPunch) && !slices.Contains(out, k) {
+		if (k == proto.StreamSSH || k == proto.StreamWeb || k == proto.StreamPunch || k == proto.StreamRelay) && !slices.Contains(out, k) {
 			out = append(out, k)
 		}
 	}
@@ -469,6 +477,21 @@ func cgNat(ip netip.Addr) bool {
 	}
 	b := ip.As4()
 	return b[0] == 100 && b[1]&0xc0 == 0x40
+}
+
+// cleanPublicIP normalizes a node's observed TCP source IP to a bare,
+// unmapped IP string, or "" when it is empty or unparseable. It keeps the
+// value the server records on a node and its lease, so a peer-relay pick
+// compares like with like.
+func cleanPublicIP(s string) string {
+	if s == "" {
+		return ""
+	}
+	ip, err := netip.ParseAddr(s)
+	if err != nil {
+		return ""
+	}
+	return ip.Unmap().String()
 }
 
 // printable keeps ASCII letters, digits and . - + _ / (no control chars or

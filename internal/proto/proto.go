@@ -95,6 +95,12 @@ const (
 	StreamSSH   = "ssh"   // inner SSH connection (ssh -J)
 	StreamWeb   = "web"   // Noise IK session from a paired browser
 	StreamPunch = "punch" // punch signaling: one JSON line each way (PunchReq / PunchResp)
+	// StreamRelay is in-room peer-relay signaling: the server opens one to an
+	// eligible relay node R (RelayControl Role "relay") and one to the target
+	// node B (Role "target"), each carrying one JSON line and expecting one
+	// back (RelayControlResp). A node advertises it in its hello only when its
+	// direct listener is enabled and it did not opt out (--no-relay).
+	StreamRelay = "relay"
 )
 
 // StreamHeader is the first line of a server-opened stream.
@@ -186,26 +192,41 @@ type PunchResp struct {
 	Resume bool `json:"resume,omitempty"`
 }
 
-// maxPunchLine bounds one punch signaling line.
+// maxPunchLine bounds one punch or relay signaling line.
 const maxPunchLine = 8192
 
 // WritePunchLine writes v as one JSON line.
-func WritePunchLine(w io.Writer, v any) error {
+func WritePunchLine(w io.Writer, v any) error { return writeLine(w, v) }
+
+// ReadPunchLine reads one JSON line into v, bounded by maxPunchLine. Like
+// ReadStreamHeader it reads byte by byte, so nothing after the line is
+// consumed from r.
+func ReadPunchLine(r io.Reader, v any) error { return readLine(r, v) }
+
+// WriteRelayLine writes v as one JSON line (relay signaling uses the same
+// bounded line framing as punch).
+func WriteRelayLine(w io.Writer, v any) error { return writeLine(w, v) }
+
+// ReadRelayLine reads one relay signaling line into v, bounded by maxPunchLine.
+func ReadRelayLine(r io.Reader, v any) error { return readLine(r, v) }
+
+// writeLine writes v as one JSON line, bounded by maxPunchLine.
+func writeLine(w io.Writer, v any) error {
 	b, err := json.Marshal(v)
 	if err != nil {
 		return err
 	}
 	if len(b) > maxPunchLine {
-		return errors.New("punch: line too long")
+		return errors.New("signaling: line too long")
 	}
 	_, err = w.Write(append(b, '\n'))
 	return err
 }
 
-// ReadPunchLine reads one JSON line into v, bounded by maxPunchLine. Like
+// readLine reads one JSON line into v, bounded by maxPunchLine. Like
 // ReadStreamHeader it reads byte by byte, so nothing after the line is
 // consumed from r.
-func ReadPunchLine(r io.Reader, v any) error {
+func readLine(r io.Reader, v any) error {
 	var line []byte
 	b := make([]byte, 1)
 	for {
@@ -216,11 +237,79 @@ func ReadPunchLine(r io.Reader, v any) error {
 			break
 		}
 		if len(line) >= maxPunchLine {
-			return errors.New("punch: line too long")
+			return errors.New("signaling: line too long")
 		}
 		line = append(line, b[0])
 	}
 	return json.Unmarshal(line, v)
+}
+
+// ── in-room peer relay signaling ────────────────────────────────────────────
+
+// Peer relay is a three-party control exchange over the relay-authenticated
+// paths, all blind to the relay's data plane:
+//
+//   - Caller ↔ server (`ssh tunn.sh relay <target>`, a RelayReq and RelayResp
+//     on the command session): the caller names its target and offers its own
+//     candidates; the server answers with the in-room relays it picked, each
+//     with its full candidates, its host key and a one-time token.
+//   - Server → relay node R (a StreamRelay stream, RelayControl Role "relay"):
+//     the two one-time tokens and both peers' candidates, so R can spray punch
+//     probes and later splice the two callers onto each other.
+//   - Server → target node B (a StreamRelay stream, RelayControl Role
+//     "target"): R's host key and candidates and B's token, so B dials R.
+//
+// No line carries key material. The tokens only prove the pairing was
+// authorized over the relay-authenticated path; R stays a blind forwarder and
+// the inner SSH session stays end to end.
+
+// RelayReq is the caller's line on a relay command session.
+type RelayReq struct {
+	// Candidates are the caller's own candidates (host + srflx), sanitized, so
+	// the server can rank relays by proximity and R can spray its probes.
+	Candidates []Candidate `json:"candidates,omitempty"`
+	// Version is the relay protocol version the caller speaks; 0 = version 1.
+	Version int `json:"version,omitempty"`
+}
+
+// RelayOffer is one picked in-room relay R: how the caller reaches it and the
+// one-time token it presents to R.
+type RelayOffer struct {
+	Name       string      `json:"name"`
+	HostKey    string      `json:"host_key,omitempty"`
+	Candidates []Candidate `json:"candidates,omitempty"`
+	Token      string      `json:"token"`
+}
+
+// RelayResp is the server's line on a relay command session.
+type RelayResp struct {
+	OK     bool         `json:"ok"`
+	Error  string       `json:"error,omitempty"`
+	Relays []RelayOffer `json:"relays,omitempty"`
+}
+
+// RelayControl is the server's line on a StreamRelay stream it opens to a
+// node. Role is "relay" for R or "target" for B; the fields used depend on it.
+type RelayControl struct {
+	Role string `json:"role"`
+
+	// Role "relay" (R): the two one-time tokens and both peers' candidates.
+	TokenA     string      `json:"token_a,omitempty"`
+	TokenB     string      `json:"token_b,omitempty"`
+	PeerACands []Candidate `json:"peer_a_candidates,omitempty"`
+	PeerBCands []Candidate `json:"peer_b_candidates,omitempty"`
+
+	// Role "target" (B): R's host key and candidates, and B's token.
+	RelayHostKey string      `json:"relay_host_key,omitempty"`
+	RelayCands   []Candidate `json:"relay_candidates,omitempty"`
+	Token        string      `json:"token,omitempty"` // tok_b
+}
+
+// RelayControlResp is the node's answer to a RelayControl: whether the pairing
+// slot is armed (R) or the target accepted and started dialing R (B).
+type RelayControlResp struct {
+	OK    bool   `json:"ok"`
+	Error string `json:"error,omitempty"`
 }
 
 // ── direct-link preface ────────────────────────────────────────────────────
