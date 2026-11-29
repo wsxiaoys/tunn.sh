@@ -116,8 +116,7 @@ func (s *Server) writeInfoJSON(w io.Writer, room store.Room, me store.Member, on
 }
 
 // writeInfo prints what you need to act: one block per node you
-// can reach — its name, OS/arch and the login command (followed by the region
-// of the edge holding the node's tunnel when it has one), its note, and then
+// can reach — its name, OS/arch and the login command, its note, and then
 // a blank line before the next node. A note that does not fit the inline
 // column wraps in full under its node.
 func (s *Server) writeInfo(w io.Writer, room store.Room, me store.Member, online []mesh.NodeInfo) {
@@ -151,9 +150,6 @@ func (s *Server) writeInfo(w io.Writer, room store.Room, me store.Member, online
 		if node, ok := on[m.Key]; ok {
 			r.status = orDash(node.Platform)
 			r.cmd = mesh.JumpCmd(relay, m.Name)
-			if node.Region != "" {
-				r.cmd += " · " + node.Region // the region of the edge holding its tunnel
-			}
 		} else {
 			r.status = "offline"
 		}
