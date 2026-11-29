@@ -43,6 +43,7 @@ import (
 	"os"
 	"os/exec"
 	"path/filepath"
+	"runtime"
 	"sort"
 	"strconv"
 	"strings"
@@ -839,12 +840,20 @@ func (r *runner) relayArgs() []string {
 }
 
 // controlPath is the ControlMaster socket both ssh invocations share. It lives
-// in a short directory (a Unix domain socket path is capped near 100 bytes) and
-// uses ssh's %C token — a hash of the connection's local host, remote host,
-// port and user — so the punch connection and the `ssh -W` fallback resolve to
-// the same socket with no extra handshake.
+// in a short directory (a Unix domain socket path is capped at 104 bytes on
+// macOS, and ssh appends a 40-char %C hash plus a ~17-byte temp bind suffix)
+// so the punch connection and the `ssh -W` fallback resolve to the same socket
+// with no extra handshake. On Unix we prefer /tmp over os.TempDir() because
+// macOS sets $TMPDIR to /var/folders/.../T/ (~49 bytes), which overflows
+// sun_path.
 func (r *runner) controlPath() string {
-	dir := filepath.Join(os.TempDir(), "tunn-cm-"+strconv.Itoa(os.Getuid()))
+	base := os.TempDir()
+	if runtime.GOOS != "windows" {
+		if info, err := os.Stat("/tmp"); err == nil && info.IsDir() {
+			base = "/tmp"
+		}
+	}
+	dir := filepath.Join(base, "tunn-"+strconv.Itoa(os.Getuid()))
 	_ = os.MkdirAll(dir, 0o700)
 	return filepath.Join(dir, "%C")
 }

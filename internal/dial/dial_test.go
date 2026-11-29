@@ -246,3 +246,18 @@ func punchRespJSON(hostKeyLine, typ, host string, port int) string {
 	return fmt.Sprintf(`{"ok":true,"host_key":%q,"candidates":[{"type":%q,"host":%q,"port":%d}]}`,
 		hostKeyLine, typ, host, port)
 }
+
+// TestControlPathFitsSunPathWithLongTMPDIR verifies that a macOS-length TMPDIR
+// (/var/folders/.../T/) does not push the ControlMaster socket path past the
+// 104-byte Unix domain socket limit once ssh expands %C (40 chars) and appends
+// its temporary bind suffix (~17 chars).
+func TestControlPathFitsSunPathWithLongTMPDIR(t *testing.T) {
+	t.Setenv("TMPDIR", "/var/folders/ab/cdef0123456789abcdefghijklmnop/T/")
+	r := &runner{}
+	got := r.controlPath()
+	// Replace "%C" (2 bytes) with a 40-char SHA1 hex + 17-char OpenSSH temp suffix.
+	expandedLen := len(got) - 2 + 40 + 17
+	if expandedLen >= 104 {
+		t.Fatalf("controlPath %q expands to %d bytes (>= 104-byte macOS sun_path limit)", got, expandedLen)
+	}
+}
