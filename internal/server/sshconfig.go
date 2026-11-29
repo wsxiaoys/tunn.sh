@@ -14,8 +14,11 @@ import (
 // `ProxyCommand` mode, whose `Host <relay>+*` runs the tunn `dial` agent (LAN
 // direct, relay fallback). The installer first fetches the client to
 // `$cache/tunn` (reusing the `connect` bootstrapper's download + sha256 path),
-// because a ProxyCommand cannot point at a binary that is not there; a missing
-// or un-fetchable client is not fatal — the block's guard degrades to `ssh -W`.
+// because a ProxyCommand cannot point at a binary that is not there; it then
+// links it onto PATH at `$HOME/.local/bin/tunn` (clientLink), so a caller-only
+// machine can run the local diagnostics (`tunn ping`, `tunn netcheck`). A
+// missing or un-fetchable client is not fatal — the block's guard degrades to
+// `ssh -W`.
 //
 // With --no-dial it prints the `ProxyJump` mode instead: the same block, but
 // `Host tunn.sh+*` → `ProxyJump tunn.sh`, for a machine that must not (or
@@ -35,9 +38,10 @@ func (s *Server) cmdSSHConfig(sess ssh.Session, args []string) int {
 }
 
 // dialSnippet is the default (dial) installer: fetch the tunn client (best
-// effort), then install the ProxyCommand block. It mirrors the fetch + sha256
-// logic of bootstrapScript, but a download failure only warns — the block's
-// missing-binary guard keeps `ssh <relay>+<name>` working.
+// effort), link it onto PATH (clientLink), then install the ProxyCommand block.
+// It mirrors the fetch + sha256 logic of bootstrapScript, but a download
+// failure only warns — the block's missing-binary guard keeps
+// `ssh <relay>+<name>` working.
 func dialSnippet(pub Public, clients *clientSet) string {
 	var cases strings.Builder
 	if clients != nil {
@@ -99,6 +103,6 @@ if [ -n "$sum" ]; then
     trap - EXIT
     rm -f "$tmp"
   fi
-fi
+` + clientLink + `fi
 ` + sshconfig.BlockInstaller(pub.Host, sshconfig.DialBlock(pub.Host, pub.Port, ""))
 }
