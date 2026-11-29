@@ -73,7 +73,7 @@ func (s *innerServer) serveMaybeResume(c net.Conn, m *resume.Manager, serve func
 		return
 	}
 	pc := peekResume(c)
-	if resume.IsMagic(pc.prefix) {
+	if len(pc.prefix) == len(resume.Magic) && resume.IsMagic(pc.prefix) {
 		// Serve owns the transport for its lifetime; the logical session
 		// (delivered via Accept) outlives it. Serve blocks, so it runs where
 		// the caller already is one goroutine per stream.
