@@ -216,8 +216,14 @@ class PendingTerminalRepository implements SshTerminalRepository {
 }
 
 class FakeTerminalSession implements SshTerminalSession {
+  final Completer<void> _done = Completer<void>();
+  bool alive = true;
+
   @override
-  Future<void> get done => Completer<void>().future;
+  Future<void> get done => _done.future;
+
+  @override
+  bool get isAlive => alive && !_done.isCompleted;
 
   @override
   Stream<List<int>> get stderr => const Stream.empty();
@@ -226,7 +232,11 @@ class FakeTerminalSession implements SshTerminalSession {
   Stream<List<int>> get stdout => const Stream.empty();
 
   @override
-  Future<void> close() async {}
+  Future<void> close() async {
+    if (!_done.isCompleted) {
+      _done.complete();
+    }
+  }
 
   @override
   void resize(int columns, int rows, int pixelWidth, int pixelHeight) {}
@@ -242,9 +252,13 @@ class TrackableTerminalSession implements SshTerminalSession {
   final Completer<void> _done = Completer<void>();
   final List<List<int>> sent = <List<int>>[];
   int closeCount = 0;
+  bool alive = true;
 
   @override
   Future<void> get done => _done.future;
+
+  @override
+  bool get isAlive => alive && !_done.isCompleted;
 
   @override
   Stream<List<int>> get stderr => const Stream.empty();
@@ -289,13 +303,37 @@ class ImmediateTerminalRepository implements SshTerminalRepository {
   }
 }
 
+/// A repository that hands out a session per connect and counts the calls, so
+/// tests can observe silent reconnects.
+class CountingTerminalRepository implements SshTerminalRepository {
+  CountingTerminalRepository(this._sessionForCount);
+
+  final SshTerminalSession Function(int connectCount) _sessionForCount;
+  int connectCount = 0;
+
+  @override
+  Future<SshTerminalSession> connect(
+    SavedHost host, {
+    required int columns,
+    required int rows,
+  }) async {
+    final session = _sessionForCount(connectCount);
+    connectCount += 1;
+    return session;
+  }
+}
+
 class FakeRoamingTerminalSession
     implements SshTerminalSession, RoamingTerminalSession {
   final Completer<void> _done = Completer<void>();
   int rehomeCount = 0;
+  bool alive = true;
 
   @override
   Future<void> get done => _done.future;
+
+  @override
+  bool get isAlive => alive && !_done.isCompleted;
 
   @override
   Stream<List<int>> get stderr => const Stream.empty();
@@ -333,9 +371,13 @@ class FakePredictiveTerminalSession
   final StreamController<List<int>> _stdout = StreamController<List<int>>();
   final List<List<int>> sent = <List<int>>[];
   int _inputState = 0;
+  bool alive = true;
 
   @override
   Future<void> get done => _done.future;
+
+  @override
+  bool get isAlive => alive && !_done.isCompleted;
 
   @override
   Stream<int> get echoAcks => _echoAcks.stream;
@@ -787,7 +829,9 @@ class InMemoryRoomRepository implements RoomRepository {
   Future<RoomIdentity> createIdentity() async {
     createCount += 1;
     final generated = const Dartssh2SshKeyService().generateEd25519(
-      comment: 'conduit-macos',
+      comment: defaultTargetPlatform == TargetPlatform.iOS
+          ? 'tunn-ios'
+          : 'tunn-macos',
     );
     return identity = RoomIdentity(
       privateKeyPem: generated.privateKeyPem,

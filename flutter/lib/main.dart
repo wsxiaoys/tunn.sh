@@ -173,12 +173,20 @@ class _ConduitAppState extends State<ConduitApp> with WidgetsBindingObserver {
 
   @override
   void didChangeAppLifecycleState(AppLifecycleState state) {
+    final previous = _lifecycleState;
     _lifecycleState = state;
     _syncBackgroundKeepalive();
 
     if (state == AppLifecycleState.resumed) {
       for (final session in widget.workspaceController.sessions) {
         session.forceResize();
+      }
+      // Only refresh the room / re-verify sessions when genuinely returning
+      // from the background — not on the initial resumed state.
+      if (previous == AppLifecycleState.paused ||
+          previous == AppLifecycleState.hidden) {
+        unawaited(widget.roomController.refreshSilently());
+        unawaited(widget.workspaceController.handleAppResumed());
       }
     }
   }
@@ -237,7 +245,7 @@ class _ConduitAppState extends State<ConduitApp> with WidgetsBindingObserver {
       listenable: widget.themeController,
       builder: (context, _) {
         return MaterialApp(
-          title: 'Conduit',
+          title: 'tunn.sh',
           debugShowCheckedModeBanner: false,
           theme: AppTheme.build(
             brightness: Brightness.light,

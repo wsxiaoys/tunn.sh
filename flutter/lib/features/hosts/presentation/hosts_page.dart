@@ -173,7 +173,7 @@ class _HostsPageState extends State<HostsPage> {
               icon: Icons.dns_outlined,
               title: 'No saved machines yet',
               message:
-                  'Add an SSH server and Conduit will keep its '
+                  'Add an SSH server and tunn.sh will keep its '
                   'credentials in your device’s secure storage.',
               actionLabel: 'Add machine',
               onAction: _openForm,
@@ -488,7 +488,7 @@ class _HostsPageState extends State<HostsPage> {
       context: context,
       builder: (context) => AlertDialog(
         title: const Text('Delete machine?'),
-        content: Text('Conduit will forget “${host.name}”.'),
+        content: Text('tunn.sh will forget “${host.name}”.'),
         actions: [
           TextButton(
             onPressed: () => Navigator.of(context).pop(false),

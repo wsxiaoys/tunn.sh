@@ -61,6 +61,7 @@ class TerminalSessionController extends ChangeNotifier {
   int _pendingColumns = 0;
   int _pendingRows = 0;
   bool _disconnecting = false;
+  bool _silentReconnect = false;
   bool _disposed = false;
   bool _predictiveEchoEnabled = false;
   TerminalEnterSequence _enterSequence = TerminalEnterSequence.cr;
@@ -132,7 +133,9 @@ class TerminalSessionController extends ChangeNotifier {
     _outputFilter.reset();
     _predictiveEcho.reset();
     _status = TerminalConnectionStatus.connecting;
-    terminal.write('Connecting to ${host.endpoint}...\r\n');
+    if (!_silentReconnect) {
+      terminal.write('Connecting to ${host.endpoint}...\r\n');
+    }
     notifyListeners();
 
     StreamSubscription<String>? securityKeySubscription;
@@ -151,8 +154,10 @@ class TerminalSessionController extends ChangeNotifier {
       }
       _session = session;
 
-      terminal.buffer.clear();
-      terminal.buffer.setCursor(0, 0);
+      if (!_silentReconnect) {
+        terminal.buffer.clear();
+        terminal.buffer.setCursor(0, 0);
+      }
       if (kDebugMode) {
         debugPrint(
           '[term ${host.name}] connect size -> '
@@ -227,6 +232,20 @@ class TerminalSessionController extends ChangeNotifier {
       return;
     }
     _disconnecting = true;
+    await _closeSession();
+    keyboard.clearModifiers();
+    _status = TerminalConnectionStatus.disconnected;
+    if (!_silentReconnect && !_disposed) {
+      terminal.write('\r\nDisconnected.\r\n');
+      notifyListeners();
+    }
+    _disconnecting = false;
+  }
+
+  /// Cancels every session subscription and tears down the live session,
+  /// leaving the controller ready for a fresh [connect]. Shared by
+  /// [disconnect] and the silent foreground-resume reconnect.
+  Future<void> _closeSession() async {
     _connectionGeneration += 1;
 
     _resizeTimer?.cancel();
@@ -247,14 +266,43 @@ class TerminalSessionController extends ChangeNotifier {
     _session = null;
     try {
       await session?.close();
-    } finally {
-      keyboard.clearModifiers();
-      _status = TerminalConnectionStatus.disconnected;
-      if (!_disposed) {
-        terminal.write('\r\nDisconnected.\r\n');
-        notifyListeners();
-      }
+    } on Object {
+      // A close failure must not block teardown; the transport is already
+      // being discarded.
+    }
+  }
+
+  /// Called when the app returns to the foreground. On iOS the OS suspends
+  /// sockets while backgrounded, so a session that was connected may have
+  /// quietly died. If it is still alive, re-assert the pty size; if it
+  /// dropped, reconnect silently — keeping the on-screen buffer (the
+  /// reconnect does not clear it), showing no "Connecting…"/"Disconnected"
+  /// banner, and re-sending nothing the user had already typed.
+  Future<void> handleAppResumed() async {
+    if (_disposed || _session == null) return;
+    if (_status == TerminalConnectionStatus.connected && _session!.isAlive) {
+      forceResize();
+      return;
+    }
+    if (_status == TerminalConnectionStatus.connected ||
+        _status == TerminalConnectionStatus.disconnected ||
+        _status == TerminalConnectionStatus.failed) {
+      await _reconnectSilently();
+    }
+  }
+
+  Future<void> _reconnectSilently() async {
+    if (_disposed) return;
+    _silentReconnect = true;
+    try {
+      _disconnecting = true;
+      await _closeSession();
       _disconnecting = false;
+      _status = TerminalConnectionStatus.disconnected;
+      notifyListeners();
+      await connect();
+    } finally {
+      _silentReconnect = false;
     }
   }
 

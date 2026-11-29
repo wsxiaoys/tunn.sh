@@ -3,6 +3,7 @@ import 'dart:convert';
 import 'package:conduit/features/hosts/domain/ssh_key.dart';
 import 'package:conduit/features/room/domain/room_identity.dart';
 import 'package:conduit/features/room/domain/room_repository.dart';
+import 'package:flutter/foundation.dart';
 import 'package:flutter_secure_storage/flutter_secure_storage.dart';
 
 class SecureRoomRepository implements RoomRepository {
@@ -11,7 +12,9 @@ class SecureRoomRepository implements RoomRepository {
   static const _identityKey = 'conduit.room.identity.v1';
   static const _relayKey = 'conduit.room.relay.v1';
   static const _pairedKey = 'conduit.room.paired.v1';
-  static const _comment = 'conduit-macos';
+  static String get _comment => defaultTargetPlatform == TargetPlatform.iOS
+      ? 'tunn-ios'
+      : 'tunn-macos';
 
   final FlutterSecureStorage _storage;
   final SshKeyService _keyService;
