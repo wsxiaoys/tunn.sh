@@ -63,6 +63,8 @@ func main() {
 		runRefreshSSHConfig(os.Args[2:])
 	case "netcheck":
 		runNetcheck(os.Args[2:])
+	case "ping":
+		runPing(os.Args[2:])
 	default:
 		usage()
 	}
@@ -74,6 +76,7 @@ func usage() {
 	fmt.Fprintln(os.Stderr, "  tunn node --server <host[:port]> [--no-relay] [--shell '<cmd>']")
 	fmt.Fprintln(os.Stderr, "  tunn dial --relay <host[:port]> <target> [port]")
 	fmt.Fprintln(os.Stderr, "  tunn netcheck [--relay <host[:port]>] [--json]")
+	fmt.Fprintln(os.Stderr, "  tunn ping [--relay <host[:port]>] [--count N] [--bw] [--json] <node>")
 	fmt.Fprintln(os.Stderr, "normally started via: ssh tunn.sh connect | sh")
 	os.Exit(exitUsage)
 }
@@ -276,6 +279,52 @@ func runNetcheck(args []string) {
 	if *jsonOut {
 		if err := res.WriteJSON(os.Stdout); err != nil {
 			fmt.Fprintln(os.Stderr, "tunn.sh: netcheck:", err)
+			os.Exit(exitErr)
+		}
+		return
+	}
+	res.WriteHuman(os.Stdout)
+}
+
+// runPing is `tunn ping`: an active diagnostic that measures every route to a
+// node — LAN direct (host), WAN hole punch (srflx), in-room Peer Relay (via
+// <R>) and the Central Relay — independently, then prints a side-by-side
+// comparison and a verdict. It writes to stdout (not a dial pipe), so it may
+// print freely.
+func runPing(args []string) {
+	fs := flag.NewFlagSet("ping", flag.ExitOnError)
+	relay := fs.String("relay", "tunn.sh", "tunn.sh relay address (host or host:port)")
+	count := fs.Int("count", 5, "echo probes per route")
+	bw := fs.Bool("bw", false, "also measure bounded upload/download throughput per route")
+	jsonOut := fs.Bool("json", false, "print the result as one JSON object")
+	_ = fs.Parse(args)
+	rest := fs.Args()
+	if len(rest) != 1 {
+		fmt.Fprintln(os.Stderr, "usage: tunn ping [--relay <host[:port]>] [--count N] [--bw] [--json] <node>")
+		os.Exit(exitUsage)
+	}
+	sshCmd := strings.Fields(os.Getenv("TUNN_SSH"))
+	if len(sshCmd) == 0 {
+		sshCmd = []string{"ssh"}
+	}
+	ctx, stop := signal.NotifyContext(context.Background(), os.Interrupt, syscall.SIGTERM)
+	defer stop()
+	res, err := dial.Ping(ctx, dial.PingConfig{
+		Relay:    *relay,
+		Target:   rest[0],
+		SSH:      sshCmd,
+		CacheDir: cacheDir(),
+		Count:    *count,
+		Bw:       *bw,
+		Log:      os.Stderr,
+	})
+	if err != nil {
+		fmt.Fprintln(os.Stderr, "tunn.sh: ping:", err)
+		os.Exit(exitErr)
+	}
+	if *jsonOut {
+		if err := res.WriteJSON(os.Stdout); err != nil {
+			fmt.Fprintln(os.Stderr, "tunn.sh: ping:", err)
 			os.Exit(exitErr)
 		}
 		return

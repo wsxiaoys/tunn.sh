@@ -12,14 +12,12 @@ import (
 )
 
 // resolveOutput is the one JSON line `resolve` prints: the node's name, its
-// direct-link candidates, and its inner SSH host key. Candidates is never null
-// in the output — a node reporting none prints an empty list — so the caller
-// always parses a list. HostKey is omitted when the node reported none.
-type resolveOutput struct {
-	Name       string            `json:"name"`
-	Candidates []proto.Candidate `json:"candidates"`
-	HostKey    string            `json:"host_key,omitempty"`
-}
+// direct-link candidates, its inner SSH host key, and the diagnostic metadata
+// `tunn ping` reports (NAT class, holding-edge region, served stream kinds).
+// Candidates is never null in the output — a node reporting none prints an
+// empty list — so the caller always parses a list. It is proto.ResolveInfo so
+// the caller decodes exactly what the server wrote.
+type resolveOutput = proto.ResolveInfo
 
 // cmdResolve prints the direct-link candidates (and host key) of a node as one
 // JSON line on stdout, so `tunn dial` can try them before falling back to the
@@ -47,7 +45,18 @@ func (s *Server) cmdResolve(sess ssh.Session, args []string) int {
 	if cands == nil {
 		cands = []proto.Candidate{}
 	}
-	b, err := json.Marshal(resolveOutput{Name: name, Candidates: cands, HostKey: t.HostKey()})
+	out := resolveOutput{Name: name, Candidates: cands, HostKey: t.HostKey()}
+	// The diagnostic metadata (NAT class, holding-edge region, served stream
+	// kinds) rides the room's online view, which the target always appears in
+	// (Resolve just authorized it). A node held by another edge is reported
+	// from its lease, so the caller learns it uniformly on any edge.
+	for _, n := range s.Mesh.Online(t.Room()) {
+		if n.Key == t.NodeKey() {
+			out.NAT, out.Region, out.Streams = n.NAT, n.Region, n.Kinds
+			break
+		}
+	}
+	b, err := json.Marshal(out)
 	if err != nil {
 		fmt.Fprintf(sess.Stderr(), "tunn.sh: %v\n", err)
 		return 1

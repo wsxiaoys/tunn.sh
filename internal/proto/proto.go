@@ -175,6 +175,33 @@ func ReadStreamHeader(r io.Reader) (StreamHeader, error) {
 	return h, nil
 }
 
+// ── resolve ────────────────────────────────────────────────────────────────
+
+// ResolveInfo is the one JSON line `resolve <name>` prints on the
+// relay-authenticated path: a node's direct-link candidates and inner SSH host
+// key (what `tunn dial` needs before it can punch) plus the diagnostic metadata
+// `tunn ping` reports — the node's NAT classification and the served stream
+// kinds, and the region of the edge holding the node's tunnel when one is known.
+// Candidates is never null in the output, so a caller always parses a list; the
+// remaining fields are omitempty so a caller can tell "absent" from "empty".
+// Additive: an old caller ignores the new fields, and a single-edge mesh omits
+// Region.
+type ResolveInfo struct {
+	Name       string      `json:"name"`
+	Candidates []Candidate `json:"candidates"`
+	HostKey    string      `json:"host_key,omitempty"`
+	// NAT is the node's NAT classification (internal/stun taxonomy), so a
+	// caller can tell why WAN punching is unavailable. Omitted when the node
+	// reported none (an old node).
+	NAT string `json:"nat,omitempty"`
+	// Region is the region of the edge holding the node's tunnel ("" on a
+	// local mesh or an edge given none).
+	Region string `json:"region,omitempty"`
+	// Streams are the stream kinds the node serves (e.g. "diag"), so a caller
+	// can tell an old node from a current one without a wire break.
+	Streams []string `json:"streams,omitempty"`
+}
+
 // ── punch signaling ────────────────────────────────────────────────────────
 
 // A punch stream (StreamPunch) is the relay-authenticated signaling channel
