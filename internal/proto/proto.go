@@ -330,8 +330,14 @@ const DirectALPN = "tunn-direct/2"
 // authorized the punch over the relay. Both the node (spray) and the caller
 // (spray) speak it, so the codec lives here, not in either end.
 const (
-	// PunchMagic prefixes a UDP punch probe/pong.
-	PunchMagic = "tunnpnc!"
+	// PunchMagic prefixes a UDP punch probe/pong. Its first byte must have its
+	// two leading bits clear (00) — the same shape RFC 9443 reserves for
+	// non-QUIC datagrams: rung 2 hands the raw UDP socket to quic.Transport,
+	// whose native demux (ReadNonQUICPacket) routes only packets with
+	// b[0]&0xc0 == 0 here (STUN and punch probes); everything else is QUIC.
+	// Bytes 4..8 are also deliberately not STUN's 0x2112A442 magic cookie, so
+	// a probe is never mistaken for a STUN message.
+	PunchMagic = "\x00tunnpnc"
 	// PunchVersion is the punch-probe wire version.
 	PunchVersion = 1
 	// PunchKindPing asks the peer to open / confirm the path.

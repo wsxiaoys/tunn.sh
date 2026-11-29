@@ -6,7 +6,30 @@ import (
 	"errors"
 	"strings"
 	"testing"
+
+	"tunn.sh/internal/stun"
 )
+
+// A punch probe must survive the rung-2 demux quic.Transport performs: its
+// first byte has the two leading bits clear (so ReadNonQUICPacket routes it to
+// us, not to the QUIC decoder), and it is not a STUN message (bytes 4..8 are
+// not STUN's magic cookie).
+func TestPunchProbeIsNonQUIC(t *testing.T) {
+	if PunchMagic[0]&0xc0 != 0 {
+		t.Fatalf("PunchMagic starts 0x%02x; quic.Transport.ReadNonQUICPacket needs b[0]&0xc0 == 0", PunchMagic[0])
+	}
+	for _, tok := range []string{"", "tok", strings.Repeat("t", MaxPunchToken)} {
+		for _, kind := range []byte{PunchKindPing, PunchKindPong} {
+			p := EncodePunchProbe(kind, tok)
+			if !IsPunchProbe(p) {
+				t.Fatalf("EncodePunchProbe(%q, %d-byte token) is not a probe: %x", kind, len(tok), p)
+			}
+			if stun.IsPacket(p) {
+				t.Fatalf("a punch probe (kind %q, %d-byte token) is misread as STUN: %x", kind, len(tok), p)
+			}
+		}
+	}
+}
 
 // A hello's candidates survive a JSON round-trip, and a node reporting none
 // omits the field entirely (so an old edge's lease is unchanged).

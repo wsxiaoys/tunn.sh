@@ -371,20 +371,23 @@ func TestSrflxCandidate(t *testing.T) {
 	}
 }
 
-// A punch probe and a STUN message are told apart from a QUIC packet by
-// leading bytes.
-func TestClassifyPacket(t *testing.T) {
+// A non-QUIC datagram is told apart by leading bytes: a STUN message goes to
+// the STUN client view, a punch probe to the probe handler, and anything else
+// (which quic.Transport would itself have decoded as QUIC) is ignored.
+func TestClassifyNonQUIC(t *testing.T) {
 	stunReq := stun.EncodeBindingRequest([12]byte{1, 2, 3})
-	if got := classifyPacket(stunReq); got != packetSTUN {
+	if got := classifyNonQUIC(stunReq); got != packetSTUN {
 		t.Errorf("STUN request classified as %d, want packetSTUN", got)
 	}
 	probe := proto.EncodePunchProbe(proto.PunchKindPing, "tok")
-	if got := classifyPacket(probe); got != packetPunch {
+	if got := classifyNonQUIC(probe); got != packetPunch {
 		t.Errorf("punch probe classified as %d, want packetPunch", got)
 	}
+	// A QUIC-looking packet never reaches this demux (the transport consumes
+	// it), but must not be misrouted if it did.
 	for _, b := range [][]byte{{0x80, 0, 0, 0, 0, 0, 0, 0}, []byte("hello")} {
-		if got := classifyPacket(b); got != packetQUIC {
-			t.Errorf("%q classified as %d, want packetQUIC", b, got)
+		if got := classifyNonQUIC(b); got != packetOther {
+			t.Errorf("%q classified as %d, want packetOther", b, got)
 		}
 	}
 }

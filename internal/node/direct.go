@@ -164,10 +164,9 @@ type directLink struct {
 
 	pc     net.PacketConn // the unified UDP socket
 	port   int
-	stunPC *chanConn // demultiplexed STUN view
+	stunPC *stunConn // demultiplexed STUN view (reads non-QUIC packets; writes via quicTr)
 
 	stunCh chan directPacket
-	quicCh chan directPacket
 
 	quicTr *quic.Transport
 	quicLn *quic.Listener
@@ -207,19 +206,18 @@ func listenDirect(srv *innerServer, log io.Writer, sc StunConfig) *directLink {
 		pc:             pc,
 		port:           port,
 		stunCh:         make(chan directPacket, 32),
-		quicCh:         make(chan directPacket, 256),
 		tokens:         newTokenTable(punchTokenTTL, punchTokenMax),
 		punchSeen:      map[string]chan struct{}{},
 		prefaceTimeout: directPrefaceTimeout,
 		stun:           sc,
 		closed:         make(chan struct{}),
 	}
-	d.stunPC = &chanConn{pc: pc, ch: d.stunCh, closed: d.closed}
 	if err := d.startQUIC(pc); err != nil {
 		fmt.Fprintf(log, "tunn.sh: direct listener: quic: %v (direct links disabled)\n", err)
 		_ = d.Close()
 		return nil
 	}
+	d.stunPC = &stunConn{tr: d.quicTr, ch: d.stunCh, closed: d.closed}
 	return d
 }
 
@@ -317,7 +315,7 @@ func (d *directLink) serve(ctx context.Context) {
 	if d == nil {
 		return
 	}
-	go d.readLoop(ctx)
+	go d.readNonQUIC(ctx)
 	go d.acceptQUIC(ctx)
 	if !d.stun.disabled() {
 		go d.stunLoop(ctx)
@@ -326,48 +324,48 @@ func (d *directLink) serve(ctx context.Context) {
 	_ = d.Close()
 }
 
-// readLoop demultiplexes every inbound datagram on the shared UDP socket by its
-// first bytes: a STUN message to the STUN client view, a punch probe to the
-// probe handler, and everything else to the QUIC transport.
-func (d *directLink) readLoop(_ context.Context) {
+// readNonQUIC drains the datagrams quic.Transport classifies as non-QUIC (both
+// leading bits of the first byte clear) — STUN messages and punch probes — and
+// dispatches them. QUIC packets never reach here: the transport owns the raw
+// socket and decodes them itself. The loop ends when the transport is closed.
+func (d *directLink) readNonQUIC(ctx context.Context) {
 	buf := make([]byte, 65535)
 	for {
-		n, addr, err := d.pc.ReadFrom(buf)
+		n, addr, err := d.quicTr.ReadNonQUICPacket(ctx, buf)
 		if err != nil {
 			return
 		}
 		b := make([]byte, n)
 		copy(b, buf[:n])
-		switch classifyPacket(b) {
+		switch classifyNonQUIC(b) {
 		case packetSTUN:
-			d.enqueue(d.stunCh, directPacket{b, addr})
+			d.enqueue(d.stunCh, directPacket{data: b, addr: addr})
 		case packetPunch:
 			d.handleProbe(b, addr)
-		default:
-			d.enqueue(d.quicCh, directPacket{b, addr})
 		}
 	}
 }
 
-// packetClass names what the demux does with a datagram.
+// packetClass names what the non-QUIC demux does with a datagram.
 type packetClass int
 
 const (
-	packetSTUN  packetClass = iota // a STUN message → the STUN client view
+	packetOther packetClass = iota // neither STUN nor a punch probe: ignored
+	packetSTUN                     // a STUN message → the STUN client view
 	packetPunch                    // a punch probe/pong → handled inline
-	packetQUIC                     // everything else → the QUIC transport
 )
 
-// classifyPacket routes a datagram by its leading bytes: STUN is magic-cookie
-// framed, a punch probe carries the punch magic, and the rest is QUIC.
-func classifyPacket(b []byte) packetClass {
+// classifyNonQUIC routes a non-QUIC datagram by its leading bytes: STUN is
+// magic-cookie framed and a punch probe carries the punch magic; anything else
+// is ignored. A QUIC packet is never seen here — quic.Transport consumes it.
+func classifyNonQUIC(b []byte) packetClass {
 	switch {
 	case stun.IsPacket(b):
 		return packetSTUN
 	case proto.IsPunchProbe(b):
 		return packetPunch
 	default:
-		return packetQUIC
+		return packetOther
 	}
 }
 
@@ -415,7 +413,7 @@ func (d *directLink) startQUIC(pc net.PacketConn) error {
 		MaxIdleTimeout:  60 * time.Second,
 		KeepAlivePeriod: 25 * time.Second,
 	}
-	d.quicTr = &quic.Transport{Conn: &chanConn{pc: pc, ch: d.quicCh, closed: d.closed}}
+	d.quicTr = &quic.Transport{Conn: pc}
 	ln, err := d.quicTr.Listen(tlsConf, qconf)
 	if err != nil {
 		return err
@@ -524,7 +522,7 @@ func (d *directLink) handleProbe(b []byte, addr net.Addr) {
 	}
 	d.signalPunch(tok)
 	if proto.PunchKind(b) == proto.PunchKindPing {
-		_, _ = d.pc.WriteTo(proto.EncodePunchProbe(proto.PunchKindPong, tok), addr)
+		_, _ = d.quicTr.WriteTo(proto.EncodePunchProbe(proto.PunchKindPong, tok), addr)
 	}
 }
 
@@ -571,7 +569,7 @@ func (d *directLink) spray(token string, cands []proto.Candidate) {
 	pkt := proto.EncodePunchProbe(proto.PunchKindPing, token)
 	fire := func() {
 		for _, a := range addrs {
-			_, _ = d.pc.WriteTo(pkt, a)
+			_, _ = d.quicTr.WriteTo(pkt, a)
 		}
 	}
 	fire()
@@ -684,12 +682,13 @@ func usableCandidates(in []proto.Candidate) []proto.Candidate {
 
 // ── demux views ─────────────────────────────────────────────────────────────
 
-// chanConn is a net.PacketConn view over a demultiplexed packet channel: reads
-// come from ch, writes go to the shared real socket pc. It lets the node hand
-// the same UDP socket to two consumers (the STUN client and the QUIC
-// transport) without either reading the other's datagrams.
-type chanConn struct {
-	pc     net.PacketConn
+// stunConn is the STUN client's view of the shared UDP socket. The raw socket
+// now belongs to quic.Transport, so reads come from the non-QUIC channel that
+// readNonQUIC fills and writes go through the transport (tr.WriteTo); this lets
+// the STUN client gather on the same NAT mapping QUIC uses without either
+// reading the other's datagrams. It satisfies stun.PacketConn.
+type stunConn struct {
+	tr     *quic.Transport
 	ch     chan directPacket
 	closed <-chan struct{}
 
@@ -697,7 +696,7 @@ type chanConn struct {
 	deadline time.Time
 }
 
-func (c *chanConn) ReadFrom(p []byte) (int, net.Addr, error) {
+func (c *stunConn) ReadFrom(p []byte) (int, net.Addr, error) {
 	c.mu.Lock()
 	dl := c.deadline
 	c.mu.Unlock()
@@ -718,19 +717,19 @@ func (c *chanConn) ReadFrom(p []byte) (int, net.Addr, error) {
 	}
 }
 
-func (c *chanConn) WriteTo(p []byte, addr net.Addr) (int, error) { return c.pc.WriteTo(p, addr) }
+func (c *stunConn) WriteTo(p []byte, addr net.Addr) (int, error) { return c.tr.WriteTo(p, addr) }
 
-func (c *chanConn) Close() error { return nil } // the shared socket is closed by directLink
+func (c *stunConn) Close() error { return nil } // the shared socket is closed by directLink
 
-func (c *chanConn) LocalAddr() net.Addr { return c.pc.LocalAddr() }
+func (c *stunConn) LocalAddr() net.Addr { return c.tr.Conn.LocalAddr() }
 
-func (c *chanConn) SetDeadline(t time.Time) error { return c.SetReadDeadline(t) }
+func (c *stunConn) SetDeadline(t time.Time) error { return c.SetReadDeadline(t) }
 
-func (c *chanConn) SetReadDeadline(t time.Time) error {
+func (c *stunConn) SetReadDeadline(t time.Time) error {
 	c.mu.Lock()
 	c.deadline = t
 	c.mu.Unlock()
 	return nil
 }
 
-func (c *chanConn) SetWriteDeadline(time.Time) error { return nil }
+func (c *stunConn) SetWriteDeadline(time.Time) error { return nil }
