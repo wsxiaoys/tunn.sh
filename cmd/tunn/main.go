@@ -63,7 +63,7 @@ func main() {
 
 func usage() {
 	fmt.Fprintln(os.Stderr, "usage:")
-	fmt.Fprintln(os.Stderr, "  tunn connect --server <host[:port]> [--no-daemon] [--shell '<cmd>']")
+	fmt.Fprintln(os.Stderr, "  tunn connect --server <host[:port]> [--no-daemon] [--no-relay] [--shell '<cmd>']")
 	fmt.Fprintln(os.Stderr, "  tunn dial --relay <host[:port]> <target> [port]")
 	fmt.Fprintln(os.Stderr, "normally started via: ssh tunn.sh connect | sh")
 	os.Exit(exitUsage)
@@ -77,6 +77,7 @@ func runConnect(args []string) {
 	server := fs.String("server", "tunn.sh", "tunn.sh address (host or host:port)")
 	noDaemon := fs.Bool("no-daemon", false, "run in the foreground; do not install the autostart daemon (default: install)")
 	shell := fs.String("shell", os.Getenv("TUNN_SHELL"), "command for plain interactive logins (asked for when installing)")
+	noRelay := fs.Bool("no-relay", envTruthy(os.Getenv("TUNN_NO_RELAY")), "do not serve as an in-room peer relay (default: relay when reachable)")
 	_ = fs.Parse(args)
 	shellSet := false
 	fs.Visit(func(f *flag.Flag) {
@@ -94,6 +95,7 @@ func runConnect(args []string) {
 		SSH:      sshCmd,
 		CacheDir: cacheDir(),
 		Shell:    strings.TrimSpace(*shell),
+		NoRelay:  *noRelay,
 		Log:      os.Stderr,
 	}
 
@@ -222,6 +224,15 @@ func runRefreshSSHConfig(args []string) {
 		fmt.Fprintln(os.Stderr, "tunn.sh: refresh-ssh-config:", err)
 		os.Exit(exitErr)
 	}
+}
+
+// envTruthy reports whether an environment variable names "on" (1/true/yes).
+func envTruthy(v string) bool {
+	switch strings.ToLower(strings.TrimSpace(v)) {
+	case "1", "true", "yes", "on":
+		return true
+	}
+	return false
 }
 
 func cacheDir() string {
