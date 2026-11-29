@@ -383,6 +383,35 @@ feature, unrelated to (A):
 relay only needs UDP if it forwards *UDP data*; signaling and fallback are fine
 over TCP.
 
+### 8a. NAT punching: `tunn dial` owns it; STUN is only a codec
+
+There is **no "STUN component"** in tunn.sh. `tunn dial` is the connectivity
+agent and punching is one of its responsibilities — not a separate thing bolted
+on. STUN's *wire format* is borrowed (or a minimal subset hand-written); the
+*strategy* is ours.
+
+| Layer | Whose | What |
+| --- | --- | --- |
+| STUN codec | borrowed (`pion/stun`) or a minimal subset | Binding request/response, `XOR-MAPPED-ADDRESS`; optional RFC 5780 NAT-behaviour probes |
+| **Punching strategy** | **ours** | gather → exchange via the directory (§5c) → simultaneous send → path validation → fallback; NAT class decides how many address/port pairs to spray |
+| Transport | `quic-go` | runs over the UDP socket the puncher established |
+
+**Interface point:** the puncher exposes the **`net.PacketConn`** it used for
+STUN and probing; QUIC binds to that same socket. This seam matters more than
+which STUN library we pick — get it right and the pieces stay swappable.
+
+**Why ours, not ICE (`pion/ice`):** our directory model (`hello`/`resolve`)
+does not fit ICE's signaling assumptions; the puncher must hand a socket to QUIC;
+and the direct → peer-relay → center fallback is our orchestration. ICE's
+role/nomination state machine would fight all three.
+
+**Scope, explicitly:** Rung 2 covers **LAN + regular cone NATs**. Symmetric / hard
+NATs degrade to the relay (§6e) — **no port prediction / birthday attacks**.
+
+**What we then own** (the real cost): retransmission/RTO schedule, candidate
+priority, races, NAT rebinding mid-punch, multiple interfaces, IPv6, mobile.
+Scope it down: correctness on the common cases first, exotic ones fall back.
+
 ---
 
 ## 9. Rung 3 — peer relay (sketch)
@@ -458,6 +487,7 @@ So rung 2 does **not** force leaving Fly.
 - **The relay leg is the existing SSH `direct-tcpip` path — no new relay protocol** (§7b).
 - **Rung 1's LAN leg may be TCP (no new protocol)**; the WAN leg is QUIC/UDP and its wire format is deferred (§7c, §7d, §8).
 - **WAN direct leg is ed25519-only by default**; other room key types keep the relay (§7d).
+- **`tunn dial` is the connectivity agent; there is no STUN component.** The punching strategy is ours; STUN is a borrowed codec, and QUIC binds to the UDP socket the puncher established (§8a). Symmetric/hard NAT → relay.
 
 ## 14. Related
 
