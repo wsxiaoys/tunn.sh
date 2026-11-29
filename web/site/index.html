@@ -37,7 +37,7 @@ body {
   font: 14px/1.6 ui-monospace, "SF Mono", Menlo, Consolas, "DejaVu Sans Mono", monospace;
 }
 ::selection { background: var(--sel); }
-main { max-width: 68rem; padding: 3rem 1.5rem; }
+main { max-width: calc(80ch + 3rem); padding: 3rem 1.5rem; }
 h1 { display: inline; font: inherit; font-weight: 700; margin: 0; }
 header { margin: 0 0 2rem; }
 p { margin: 0; }
@@ -45,25 +45,18 @@ code { font: inherit; }
 .tagline { display: block; }
 .note { color: var(--muted); }
 .ps { color: var(--accent); user-select: none; -webkit-user-select: none; }
-.group { color: var(--muted); margin: 0.1rem 0 0.7rem; }
-/* narrow: each comment sits above its command, long commands wrap under the prompt */
-.row { display: flex; flex-direction: column-reverse; margin: 0 0 0.9rem; }
+.group { color: var(--muted); margin: 1.5rem 0 0.7rem; }
+.group:first-child { margin-top: 0; }
+.row { display: flex; flex-direction: column; margin: 0 0 0.9rem; }
 .cmd { white-space: pre-wrap; padding-left: 2ch; text-indent: -2ch; }
 .cmd span:last-child { user-select: all; -webkit-user-select: all; }
 footer { margin-top: 1.5rem; }
-/* wide: the header's second line hangs under the first line's text */
+footer .note + .note { margin-top: 0.25rem; }
+/* wide: 80-column single column, hanging indent on header's second line */
 @media (min-width: 50rem) {
-  main { padding: 4rem 3rem; }
+  main { max-width: calc(80ch + 6rem); padding: 4rem 3rem; }
   footer { margin-top: 2rem; }
   .tagline { padding-left: 10ch; }
-  .session { display: grid; grid-template-columns: max-content auto; column-gap: 3ch; row-gap: 0.25rem; }
-  .group { grid-column: 1 / -1; margin: 0.7rem 0 0.4rem; }
-  .row { display: contents; }
-  .cmd { white-space: pre; }
-}
-/* wide enough that a command and its comment both fit on one line */
-@media (min-width: 64rem) {
-  .note { white-space: nowrap; }
 }
 </style>
 </head>
@@ -72,11 +65,11 @@ footer { margin-top: 1.5rem; }
 <header><h1>tunn.sh</h1> — peer-to-peer SSH to any machine, container, or sandbox.<span class="tagline">No root, no /dev/net/tun, no open ports.</span></header>
 <div class="session">
 <p class="group"># set up:</p>
-<div class="row"><code class="cmd"><span class="ps">$ </span><span>ssh tunn.sh</span></code><span class="note"># on your computer: invite a node in the TUI</span></div>
-<div class="row"><code class="cmd"><span class="ps">$ </span><span>ssh tunn.sh connect --code &lt;code&gt; --daemon | sh</span></code><span class="note"># on the node: single static binary, outbound-only</span></div>
+<div class="row"><span class="note"># on your computer: invite a node in the TUI</span><code class="cmd"><span class="ps">$ </span><span>ssh tunn.sh</span></code></div>
+<div class="row"><span class="note"># on the node: single static binary, outbound-only</span><code class="cmd"><span class="ps">$ </span><span>ssh tunn.sh connect --code &lt;code&gt; --daemon | sh</span></code></div>
 <p class="group"># reach a node:</p>
-<div class="row"><code class="cmd"><span class="ps">$ </span><span>ssh tunn.sh ssh-config --dial | sh</span></code><span class="note"># install ssh config + direct QUIC dialer</span></div>
-<div class="row"><code class="cmd"><span class="ps">$ </span><span>ssh tunn.sh+&lt;node&gt;</span></code><span class="note"># works with ssh, scp, rsync, -L, Remote-SSH</span></div>
+<div class="row"><span class="note"># install ssh config + direct QUIC dialer</span><code class="cmd"><span class="ps">$ </span><span>ssh tunn.sh ssh-config --dial | sh</span></code></div>
+<div class="row"><span class="note"># works with ssh, scp, rsync, -L, Remote-SSH</span><code class="cmd"><span class="ps">$ </span><span>ssh tunn.sh+&lt;node&gt;</span></code></div>
 </div>
 <footer><p class="note"># end-to-end encrypted — tunn.sh never sees your traffic</p>
 <p class="note"># no account, no signup — your SSH key is the identity</p></footer>
