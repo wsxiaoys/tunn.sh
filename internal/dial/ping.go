@@ -97,8 +97,8 @@ type PingConfig struct {
 type RouteResult struct {
 	Route  string `json:"route"`
 	Status string `json:"status"`
-	// Detail names the winning endpoint (a candidate, "via <R>", "region <r>")
-	// for an ok route, or the skip/failure reason otherwise.
+	// Detail names the winning endpoint (a candidate, "via <R>") for an ok
+	// route, or the skip/failure reason otherwise.
 	Detail string `json:"detail,omitempty"`
 	// Count is the echo probes that returned; Lost those that did not; the
 	// three RTT values are milliseconds.
@@ -215,7 +215,7 @@ func (p *pinger) run(ctx context.Context, res PingResult) (PingResult, error) {
 		p.routeLAN(ctx, srflx),
 		p.routeWAN(ctx, srflx, class, info),
 		p.routePeer(ctx, srflx),
-		p.routeCentral(ctx, info),
+		p.routeCentral(ctx),
 	}
 	res.Verdict = verdict(res.Routes)
 	return res, nil
@@ -403,18 +403,14 @@ func (p *pinger) routePeer(ctx context.Context, srflx *proto.Candidate) RouteRes
 // StreamDiag to the node through the Fly relay's data plane, and the caller runs
 // the same diagnostic protocol on it. A node too old for StreamDiag is refused
 // by the relay with a reason on stderr, reported here as unsupported.
-func (p *pinger) routeCentral(ctx context.Context, info proto.ResolveInfo) RouteResult {
+func (p *pinger) routeCentral(ctx context.Context) RouteResult {
 	r := RouteResult{Route: RouteCentral}
 	ds, err := p.diagTrans.DialDiag(ctx)
 	if err != nil {
 		return r.fail(err.Error())
 	}
 	live := &liveDiag{c: diag.NewConn(ds), close: ds.Close}
-	detail := "relay"
-	if info.Region != "" {
-		detail = "region " + info.Region
-	}
-	return p.finish(ctx, r, live, detail)
+	return p.finish(ctx, r, live, "relay")
 }
 
 // punched is one punch exchange's result: the node's candidates, the one-time
@@ -746,9 +742,6 @@ func (r PingResult) WriteHuman(w io.Writer) {
 	}
 	if r.NodeNAT != "" {
 		meta = append(meta, "node "+r.NodeNAT)
-	}
-	if r.Region != "" {
-		meta = append(meta, "region "+r.Region)
 	}
 	if len(meta) > 0 {
 		head += " · " + strings.Join(meta, " · ")
