@@ -15,6 +15,7 @@ dependencies:
   cbor: ^6.3.7
   crypto: ^3.0.7
   cupertino_icons: ^1.0.8
+  ffi: ^2.2.0
   dartssh2:
     git:
       url: https://github.com/gwitko/dartssh2_conduit.git

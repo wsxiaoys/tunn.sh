@@ -92,6 +92,13 @@ web-test:
 yamux-interop:
 	cd e2e/yamuxconformance && npm ci && node run.mjs
 
+## dial-lib: build the embedded dial library (libtunn.dylib + libtunn.h) for the Flutter macOS app (run on macOS)
+.PHONY: dial-lib
+dial-lib:
+	@mkdir -p flutter/macos/Frameworks
+	CGO_ENABLED=1 GOOS=darwin GOARCH=arm64 $(GO) build -buildmode=c-shared -o flutter/macos/Frameworks/libtunn.dylib ./cmd/libtunn
+	@ls -lh flutter/macos/Frameworks/libtunn.dylib
+
 ## e2e: run only the end-to-end tests, verbosely
 .PHONY: e2e
 e2e:
