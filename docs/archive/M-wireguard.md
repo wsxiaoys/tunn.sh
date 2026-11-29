@@ -308,7 +308,7 @@ Two costs to own:
   Fine for interactive shells / agent exec; **poor for bulk transfer.**
 - **The relay now carries machine-to-machine bytes.** Shell traffic is
   kilobytes; a mesh moves real data. This **breaks the "big data never crosses
-  tunn.sh" policy** ([`PLAN-M1.md`](PLAN-M1.md) D11) and changes
+  tunn.sh" policy** (the M1-D11 decision) and changes
   the cost model. Decide explicitly whether to accept it or give the mesh a
   separate ingress (§13).
 
