@@ -172,17 +172,15 @@ func (p *process) Kill() {
 
 func (r *runner) run(ctx context.Context) error {
 	cands, err := r.resolve(ctx)
-	if err != nil {
+	if err != nil && os.Getenv("TUNN_DEBUG") != "" {
 		fmt.Fprintf(r.cfg.Log, "tunn.sh: resolve: %v (using the relay)\n", err)
 	}
 	w, err := r.race(ctx, cands)
 	if err != nil {
 		return err
 	}
-	if w.kind == "direct" {
-		fmt.Fprintf(r.cfg.Log, "tunn.sh: direct link\n")
-	} else {
-		fmt.Fprintf(r.cfg.Log, "tunn.sh: relay link\n")
+	if os.Getenv("TUNN_DEBUG") != "" {
+		fmt.Fprintf(r.cfg.Log, "tunn.sh: %s link\n", w.kind)
 	}
 	return r.pipe(w)
 }
@@ -191,7 +189,7 @@ func (r *runner) run(ctx context.Context) error {
 func (r *runner) resolve(ctx context.Context) ([]proto.Candidate, error) {
 	rctx, cancel := context.WithTimeout(ctx, resolveTimeout)
 	defer cancel()
-	args := r.sshArgs("resolve", r.cfg.Target)
+	args := r.resolveArgs()
 	cmd := exec.CommandContext(rctx, r.sshCmd[0], append(append([]string(nil), r.sshCmd[1:]...), args...)...)
 	var out, errb bytes.Buffer
 	cmd.Stdout, cmd.Stderr = &out, &errb
@@ -363,7 +361,7 @@ func (r *runner) probeDirect(ctx context.Context, a *attempt, c proto.Candidate,
 // for readiness is fine — bufio keeps the bytes and the pipe replays them.
 func (r *runner) probeRelay(a *attempt, ch chan<- *winner) {
 	defer r.count.finish()
-	args := r.sshArgs("-W", r.cfg.Target+":"+r.port)
+	args := r.relayArgs()
 	cmd := exec.Command(r.sshCmd[0], append(append([]string(nil), r.sshCmd[1:]...), args...)...)
 	stdin, err := cmd.StdinPipe()
 	if err != nil {
@@ -378,6 +376,9 @@ func (r *runner) probeRelay(a *attempt, ch chan<- *winner) {
 	if err := cmd.Start(); err != nil {
 		return
 	}
+	// Always reap the child so a killed loser does not linger as a zombie for
+	// the lifetime of a long-lived direct session.
+	go func() { _ = cmd.Wait() }()
 	p := &process{cmd: cmd}
 	a.proc.Store(p)
 	if r.chosen.Load() != nil {
@@ -404,39 +405,53 @@ func (r *runner) probeRelay(a *attempt, ch chan<- *winner) {
 	ch <- w
 }
 
-// pipe copies the caller's stdin/stdout to the winning path until it ends.
+// pipe copies the caller's stdin/stdout to the winning path until the remote
+// side closes. It does not wait for the stdin copy goroutine after remote EOF:
+// on an abrupt disconnect (e.g. revocation), OpenSSH will not close stdin until
+// the ProxyCommand exits and closes stdout.
 func (r *runner) pipe(w *winner) error {
-	done := make(chan struct{})
 	go func() {
 		_, _ = io.Copy(w.rw, r.cfg.Stdin)
 		_ = w.rw.CloseWrite()
-		close(done)
 	}()
 	_, err := io.Copy(r.cfg.Stdout, w.rw)
 	_ = w.rw.Close()
-	<-done
 	return err
 }
 
-// sshArgs builds the ssh argument list shared by resolve and the relay fallback
-// (`cmd` is "resolve" or "-W"). Both share a short-lived ControlMaster socket
-// under the cache, so the fallback reuses the resolve connection with no extra
-// SSH handshake.
-func (r *runner) sshArgs(cmd, arg string) []string {
+// baseSSHArgs builds the common ssh flags shared by resolve and the relay
+// fallback, including the short-lived ControlMaster socket so the fallback
+// reuses the resolve connection with no extra SSH handshake.
+func (r *runner) baseSSHArgs(batch bool) []string {
 	args := []string{
 		"-T",
-		"-o", "BatchMode=yes",
 		"-o", "ConnectTimeout=5",
 		"-o", "ControlMaster=auto",
 		"-o", "ControlPath=" + r.controlPath(),
 		"-o", "ControlPersist=60",
 	}
-	host, port := splitRelay(r.cfg.Relay)
+	if batch {
+		args = append(args, "-o", "BatchMode=yes")
+	}
+	_, port := splitRelay(r.cfg.Relay)
 	if port != "" && port != "22" {
 		args = append(args, "-p", port)
 	}
-	args = append(args, host, cmd, arg)
 	return args
+}
+
+// resolveArgs builds `ssh [opts] <host> resolve <target>` (remote command after
+// the host).
+func (r *runner) resolveArgs() []string {
+	host, _ := splitRelay(r.cfg.Relay)
+	return append(r.baseSSHArgs(true), host, "resolve", r.cfg.Target)
+}
+
+// relayArgs builds `ssh [opts] -W <target>:<port> <host>`. `-W` is an ssh flag
+// and must precede <host> (BSD/macOS getopt stops parsing options at <host>).
+func (r *runner) relayArgs() []string {
+	host, _ := splitRelay(r.cfg.Relay)
+	return append(r.baseSSHArgs(false), "-W", r.cfg.Target+":"+r.port, host)
 }
 
 // controlPath is the ControlMaster socket both ssh invocations share. It lives

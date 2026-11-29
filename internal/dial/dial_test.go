@@ -175,3 +175,29 @@ func TestOrderCandidates(t *testing.T) {
 		t.Errorf("same-subnet candidate not first: %+v", got)
 	}
 }
+
+// TestSSHArgOrder: -W is an ssh flag and must precede the relay host (BSD/macOS
+// getopt stops parsing flags at the host), whereas `resolve` is a remote command
+// and must follow the host.
+func TestSSHArgOrder(t *testing.T) {
+	r := &runner{cfg: Config{Relay: "tunn.sh:2222", Target: "tunn.sh+gpu"}, port: "22"}
+
+	rel := r.relayArgs()
+	wIdx, hostIdx := -1, -1
+	for i, a := range rel {
+		if a == "-W" {
+			wIdx = i
+		}
+		if a == "tunn.sh" {
+			hostIdx = i
+		}
+	}
+	if wIdx < 0 || hostIdx < 0 || wIdx >= hostIdx {
+		t.Fatalf("relayArgs = %v; want -W before host", rel)
+	}
+
+	res := r.resolveArgs()
+	if len(res) < 3 || res[len(res)-3] != "tunn.sh" || res[len(res)-2] != "resolve" || res[len(res)-1] != "tunn.sh+gpu" {
+		t.Fatalf("resolveArgs = %v; want trailing [tunn.sh resolve tunn.sh+gpu]", res)
+	}
+}
