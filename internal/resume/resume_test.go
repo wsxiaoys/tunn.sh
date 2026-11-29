@@ -1,0 +1,704 @@
+package resume
+
+import (
+	"bufio"
+	"bytes"
+	"context"
+	"crypto/rand"
+	"encoding/binary"
+	"errors"
+	"io"
+	"net"
+	"sync"
+	"testing"
+	"time"
+)
+
+// --- test harness -----------------------------------------------------------
+
+// cuttableConn wraps a client transport so a test can sever it (simulating a
+// link drop) deterministically.
+type cuttableConn struct {
+	net.Conn
+	once sync.Once
+}
+
+func (c *cuttableConn) cut() { c.once.Do(func() { c.Conn.Close() }) }
+
+// stallConn wraps a server transport so a test can make it go silently dead:
+// while stalled, reads block and writes are dropped, but the sockets stay open
+// (no EOF/RST), which is what exercises the heartbeat.
+type stallConn struct {
+	net.Conn
+	mu      sync.Mutex
+	stalled bool
+	release chan struct{}
+}
+
+func (c *stallConn) stall() {
+	c.mu.Lock()
+	c.stalled = true
+	c.mu.Unlock()
+}
+
+func (c *stallConn) Read(p []byte) (int, error) {
+	c.mu.Lock()
+	s := c.stalled
+	rel := c.release
+	c.mu.Unlock()
+	if s {
+		<-rel
+		return 0, io.EOF
+	}
+	return c.Conn.Read(p)
+}
+
+func (c *stallConn) Write(p []byte) (int, error) {
+	c.mu.Lock()
+	s := c.stalled
+	c.mu.Unlock()
+	if s {
+		return len(p), nil
+	}
+	return c.Conn.Write(p)
+}
+
+type harness struct {
+	t       *testing.T
+	m       *Manager
+	connCh  chan *VirtualConn
+	release chan struct{}
+
+	mu         sync.Mutex
+	offline    bool
+	lastClient *cuttableConn
+	lastServer *stallConn
+}
+
+func newHarness(t *testing.T, cfg Config) *harness {
+	t.Helper()
+	h := &harness{
+		t:       t,
+		m:       NewManager(cfg),
+		connCh:  make(chan *VirtualConn, 8),
+		release: make(chan struct{}),
+	}
+	go func() {
+		for {
+			c, err := h.m.Accept()
+			if err != nil {
+				return
+			}
+			h.connCh <- c
+		}
+	}()
+	t.Cleanup(func() {
+		h.m.Close()
+		close(h.release)
+	})
+	return h
+}
+
+func (h *harness) setOffline(v bool) {
+	h.mu.Lock()
+	h.offline = v
+	h.mu.Unlock()
+}
+
+// dial is the DialFunc a Client uses: it builds an in-memory transport pair,
+// serves the server end, and returns the (cuttable) client end.
+func (h *harness) dial() (net.Conn, error) {
+	h.mu.Lock()
+	off := h.offline
+	h.mu.Unlock()
+	if off {
+		return nil, errors.New("harness: offline")
+	}
+	cc, sc := net.Pipe()
+	client := &cuttableConn{Conn: cc}
+	server := &stallConn{Conn: sc, release: h.release}
+	h.mu.Lock()
+	h.lastClient = client
+	h.lastServer = server
+	h.mu.Unlock()
+	go h.m.Serve(server)
+	return client, nil
+}
+
+// cut severs the current transport from the client side.
+func (h *harness) cut() {
+	h.mu.Lock()
+	c := h.lastClient
+	h.mu.Unlock()
+	if c != nil {
+		c.cut()
+	}
+}
+
+// stall makes the current server transport go silently dead.
+func (h *harness) stall() {
+	h.mu.Lock()
+	s := h.lastServer
+	h.mu.Unlock()
+	if s != nil {
+		s.stall()
+	}
+}
+
+func (h *harness) serverConn(t *testing.T, d time.Duration) *VirtualConn {
+	t.Helper()
+	select {
+	case c := <-h.connCh:
+		return c
+	case <-time.After(d):
+		t.Fatal("server never accepted a session")
+		return nil
+	}
+}
+
+// rawConn opens a transport straight to the Manager, bypassing any Client, for
+// handshake-level tests.
+func (h *harness) rawConn(t *testing.T) (net.Conn, *bufio.Reader) {
+	t.Helper()
+	cc, sc := net.Pipe()
+	go h.m.Serve(sc)
+	t.Cleanup(func() { cc.Close() })
+	if err := cc.SetDeadline(time.Now().Add(5 * time.Second)); err != nil {
+		t.Fatal(err)
+	}
+	return cc, bufio.NewReader(cc)
+}
+
+// --- helpers ----------------------------------------------------------------
+
+func pattern(seed, n int) []byte {
+	b := make([]byte, n)
+	for i := range b {
+		b[i] = byte((seed+i)*131 + 7)
+	}
+	return b
+}
+
+func readNErr(r net.Conn, n int) ([]byte, error) {
+	_ = r.SetReadDeadline(time.Now().Add(20 * time.Second))
+	b := make([]byte, n)
+	_, err := io.ReadFull(r, b)
+	return b, err
+}
+
+func readN(t *testing.T, r net.Conn, n int) []byte {
+	t.Helper()
+	b, err := readNErr(r, n)
+	if err != nil {
+		t.Fatalf("readN(%d): %v", n, err)
+	}
+	return b
+}
+
+func waitFor(d time.Duration, cond func() bool) bool {
+	deadline := time.Now().Add(d)
+	for time.Now().Before(deadline) {
+		if cond() {
+			return true
+		}
+		time.Sleep(5 * time.Millisecond)
+	}
+	return cond()
+}
+
+// connect wires a harness, a Client and a running Run loop, and waits for the
+// first session to be accepted.
+func connect(t *testing.T, scfg, ccfg Config) (*harness, *Client, *VirtualConn, context.CancelFunc) {
+	t.Helper()
+	h := newHarness(t, scfg)
+	cl, err := NewClient(h.dial, ccfg)
+	if err != nil {
+		t.Fatal(err)
+	}
+	ctx, cancel := context.WithCancel(context.Background())
+	go cl.Run(ctx)
+	t.Cleanup(cancel)
+	select {
+	case <-cl.Ready():
+	case <-time.After(3 * time.Second):
+		t.Fatal("client never became ready")
+	}
+	sc := h.serverConn(t, 3*time.Second)
+	return h, cl, sc, cancel
+}
+
+// attemptReattach drives a bare REATTACH handshake and returns the final frame
+// type the server answers with (frameOK or frameInvalid).
+func attemptReattach(t *testing.T, m *Manager, sid SID, peerRecv uint64, tag []byte) byte {
+	t.Helper()
+	cc, sc := net.Pipe()
+	defer cc.Close()
+	go m.Serve(sc)
+	_ = cc.SetDeadline(time.Now().Add(5 * time.Second))
+	br := bufio.NewReader(cc)
+	if err := writeMagic(cc); err != nil {
+		t.Fatal(err)
+	}
+	pl := make([]byte, 0, SidLen+8)
+	pl = append(pl, sid[:]...)
+	var b [8]byte
+	binary.BigEndian.PutUint64(b[:], peerRecv)
+	pl = append(pl, b[:]...)
+	if err := writeFrame(cc, frameReattach, pl); err != nil {
+		t.Fatal(err)
+	}
+	typ, _, err := readFrame(br)
+	if err != nil {
+		t.Fatalf("reading challenge: %v", err)
+	}
+	if typ == frameInvalid {
+		return typ
+	}
+	if typ != frameChallenge {
+		t.Fatalf("want challenge, got frame %d", typ)
+	}
+	if tag == nil {
+		tag = make([]byte, HMACLen)
+	}
+	if err := writeFrame(cc, frameAuth, tag); err != nil {
+		t.Fatal(err)
+	}
+	typ, _, err = readFrame(br)
+	if err != nil {
+		t.Fatalf("reading ok/invalid: %v", err)
+	}
+	return typ
+}
+
+// --- tests ------------------------------------------------------------------
+
+func TestMagicIsolation(t *testing.T) {
+	if !IsMagic([]byte("tunnres!")) {
+		t.Fatal("8-byte peek of our own prefix not detected")
+	}
+	if !IsMagic([]byte("tunnres!\x01whatever")) {
+		t.Fatal("full prefix not detected")
+	}
+	if IsMagic([]byte("SSH-2.0-OpenSSH_9.0")) {
+		t.Fatal("SSH banner misdetected as resume")
+	}
+	if IsMagic([]byte("tunnresX")) {
+		t.Fatal("wrong magic misdetected")
+	}
+	if IsMagic([]byte("tunnres!\x02")) {
+		t.Fatal("wrong version misdetected")
+	}
+	if IsMagic(nil) {
+		t.Fatal("nil misdetected")
+	}
+}
+
+func TestParseSID(t *testing.T) {
+	id, err := newSID()
+	if err != nil {
+		t.Fatal(err)
+	}
+	got, err := ParseSID(id.String())
+	if err != nil {
+		t.Fatal(err)
+	}
+	if got != id {
+		t.Fatalf("round trip mismatch: %s vs %s", got, id)
+	}
+	if _, err := ParseSID("zz"); err == nil {
+		t.Fatal("expected error on bad hex")
+	}
+	if _, err := ParseSID("00"); err == nil {
+		t.Fatal("expected error on short sid")
+	}
+}
+
+func TestStreamingBothWays(t *testing.T) {
+	_, cl, sc, _ := connect(t, ServerDefaults(), ClientDefaults())
+	cc := cl.Conn()
+
+	up := []byte("hello from the client")
+	if _, err := cc.Write(up); err != nil {
+		t.Fatal(err)
+	}
+	if got := readN(t, sc, len(up)); !bytes.Equal(got, up) {
+		t.Fatalf("client->server = %q, want %q", got, up)
+	}
+
+	down := []byte("hello from the server")
+	if _, err := sc.Write(down); err != nil {
+		t.Fatal(err)
+	}
+	if got := readN(t, cc, len(down)); !bytes.Equal(got, down) {
+		t.Fatalf("server->client = %q, want %q", got, down)
+	}
+}
+
+func TestCloseFromServer(t *testing.T) {
+	_, cl, sc, _ := connect(t, ServerDefaults(), ClientDefaults())
+	cc := cl.Conn()
+	sc.Close()
+
+	_ = cc.SetReadDeadline(time.Now().Add(3 * time.Second))
+	buf := make([]byte, 8)
+	if _, err := cc.Read(buf); !errors.Is(err, io.EOF) {
+		t.Fatalf("client read after server CLOSE = %v, want io.EOF", err)
+	}
+}
+
+func TestCloseFromClient(t *testing.T) {
+	_, cl, sc, _ := connect(t, ServerDefaults(), ClientDefaults())
+	cc := cl.Conn()
+	cc.Close()
+
+	_ = sc.SetReadDeadline(time.Now().Add(3 * time.Second))
+	buf := make([]byte, 8)
+	if _, err := sc.Read(buf); !errors.Is(err, io.EOF) {
+		t.Fatalf("server read after client CLOSE = %v, want io.EOF", err)
+	}
+}
+
+// TestDropResumeByteExact drops the transport mid-session, in both directions,
+// and checks that every byte arrives exactly once and in order.
+func TestDropResumeByteExact(t *testing.T) {
+	h, cl, sc, _ := connect(t, ServerDefaults(), ClientDefaults())
+	cc := cl.Conn()
+
+	// A: client -> server, fully delivered before the drop.
+	a := pattern(0, 100000)
+	if _, err := cc.Write(a); err != nil {
+		t.Fatal(err)
+	}
+	if got := readN(t, sc, len(a)); !bytes.Equal(got, a) {
+		t.Fatal("phase A mismatch")
+	}
+
+	// S: server -> client, fully delivered before the drop.
+	s := pattern(7, 60000)
+	if _, err := sc.Write(s); err != nil {
+		t.Fatal(err)
+	}
+	if got := readN(t, cc, len(s)); !bytes.Equal(got, s) {
+		t.Fatal("phase S mismatch")
+	}
+
+	// Drop the link while both directions are mid-transfer: queue a large write
+	// on each side and sever the transport immediately, without waiting for the
+	// bytes to be drained. Reattach must replay exactly from wherever each side
+	// stopped.
+	b := pattern(100000, 500000)
+	s2 := pattern(200000, 300000)
+
+	readB := make(chan []byte, 1)
+	readS2 := make(chan []byte, 1)
+	go func() {
+		_ = sc.SetReadDeadline(time.Now().Add(20 * time.Second))
+		buf := make([]byte, len(b))
+		_, _ = io.ReadFull(sc, buf)
+		readB <- buf
+	}()
+	go func() {
+		_ = cc.SetReadDeadline(time.Now().Add(20 * time.Second))
+		buf := make([]byte, len(s2))
+		_, _ = io.ReadFull(cc, buf)
+		readS2 <- buf
+	}()
+
+	var wg sync.WaitGroup
+	wg.Add(2)
+	var cerr, serr error
+	go func() { defer wg.Done(); _, cerr = cc.Write(b) }()
+	go func() { defer wg.Done(); _, serr = sc.Write(s2) }()
+	time.Sleep(5 * time.Millisecond) // let some bytes reach the wire
+	h.cut()
+	wg.Wait()
+	if cerr != nil {
+		t.Fatalf("client write after drop: %v", cerr)
+	}
+	if serr != nil {
+		t.Fatalf("server write after drop: %v", serr)
+	}
+
+	select {
+	case x := <-readB:
+		if !bytes.Equal(x, b) {
+			t.Fatal("replayed client->server bytes mismatch")
+		}
+	case <-time.After(20 * time.Second):
+		t.Fatal("timed out reading replayed client bytes")
+	}
+	select {
+	case x := <-readS2:
+		if !bytes.Equal(x, s2) {
+			t.Fatal("replayed server->client bytes mismatch")
+		}
+	case <-time.After(20 * time.Second):
+		t.Fatal("timed out reading replayed server bytes")
+	}
+
+	if cl.s.isClosed() {
+		t.Fatalf("client session closed unexpectedly: %v", cl.s.closeErrOf())
+	}
+}
+
+// TestLargeCatchup replays a large tail in both directions at once to prove the
+// concurrent catchup exchange cannot deadlock.
+func TestLargeCatchup(t *testing.T) {
+	scfg := ServerDefaults()
+	ccfg := ClientDefaults()
+	ccfg.MaxBackup = 4 << 20
+	ccfg.DisconnectBuf = 8 << 20
+	scfg.MaxBackup = 4 << 20
+	scfg.DisconnectBuf = 8 << 20
+
+	h, cl, sc, _ := connect(t, scfg, ccfg)
+	cc := cl.Conn()
+
+	prime := pattern(0, 4096)
+	if _, err := cc.Write(prime); err != nil {
+		t.Fatal(err)
+	}
+	readN(t, sc, len(prime))
+
+	h.cut()
+
+	const big = 2 << 20
+	cdata := pattern(1, big)
+	sdata := pattern(2, big)
+
+	gotC := make(chan []byte, 1)
+	gotS := make(chan []byte, 1)
+	go func() { x, _ := readNErr(sc, big); gotC <- x }()
+	go func() { x, _ := readNErr(cc, big); gotS <- x }()
+
+	var wg sync.WaitGroup
+	wg.Add(2)
+	go func() { defer wg.Done(); _, _ = cc.Write(cdata) }()
+	go func() { defer wg.Done(); _, _ = sc.Write(sdata) }()
+	wg.Wait()
+
+	select {
+	case x := <-gotC:
+		if !bytes.Equal(x, cdata) {
+			t.Fatal("large client->server catchup mismatch")
+		}
+	case <-time.After(30 * time.Second):
+		t.Fatal("deadlock: client->server catchup never completed")
+	}
+	select {
+	case x := <-gotS:
+		if !bytes.Equal(x, sdata) {
+			t.Fatal("large server->client catchup mismatch")
+		}
+	case <-time.After(30 * time.Second):
+		t.Fatal("deadlock: server->client catchup never completed")
+	}
+}
+
+// TestBackpressureAndRevive fills the disconnect buffer, proves the writer
+// blocks, then reconnects and proves delivery resumes and the buffer is trimmed.
+func TestBackpressureAndRevive(t *testing.T) {
+	ccfg := ClientDefaults()
+	ccfg.MaxBackup = 1024
+	ccfg.DisconnectBuf = 4096
+	h, cl, sc, _ := connect(t, ServerDefaults(), ccfg)
+	cc := cl.Conn()
+
+	h.setOffline(true)
+	h.cut()
+
+	const total = 200000
+	data := pattern(3, total)
+	done := make(chan error, 1)
+	go func() {
+		_, err := cc.Write(data)
+		done <- err
+	}()
+
+	// The writer must block once the disconnect buffer is full.
+	select {
+	case <-done:
+		t.Fatal("write returned while the transport was down; expected backpressure")
+	case <-time.After(500 * time.Millisecond):
+	}
+
+	// Bring the link back; the client reattaches and drains the buffer.
+	h.setOffline(false)
+
+	if got := readN(t, sc, total); !bytes.Equal(got, data) {
+		t.Fatal("bytes after revive mismatch")
+	}
+	select {
+	case err := <-done:
+		if err != nil {
+			t.Fatalf("write after revive: %v", err)
+		}
+	case <-time.After(20 * time.Second):
+		t.Fatal("blocked writer never unblocked after revive")
+	}
+
+	// revive() must trim the outgoing buffer back to MaxBackup.
+	if !waitFor(3*time.Second, func() bool {
+		cl.s.mu.Lock()
+		defer cl.s.mu.Unlock()
+		return cl.s.out.size() <= ccfg.MaxBackup
+	}) {
+		cl.s.mu.Lock()
+		sz := cl.s.out.size()
+		cl.s.mu.Unlock()
+		t.Fatalf("out buffer not trimmed after revive: %d bytes", sz)
+	}
+}
+
+// TestAuthRejected checks that a bad HMAC and an unknown sid are both rejected
+// and that neither disturbs the live session.
+func TestAuthRejected(t *testing.T) {
+	h, cl, sc, _ := connect(t, ServerDefaults(), ClientDefaults())
+	cc := cl.Conn()
+	sid := cl.SID()
+
+	bad := make([]byte, HMACLen)
+	if typ := attemptReattach(t, h.m, sid, 0, bad); typ != frameInvalid {
+		t.Fatalf("wrong HMAC: got frame %d, want frameInvalid", typ)
+	}
+
+	var unknown SID
+	if _, err := rand.Read(unknown[:]); err != nil {
+		t.Fatal(err)
+	}
+	if typ := attemptReattach(t, h.m, unknown, 0, bad); typ != frameInvalid {
+		t.Fatalf("unknown sid: got frame %d, want frameInvalid", typ)
+	}
+
+	// The live session must be untouched.
+	msg := []byte("still alive")
+	if _, err := cc.Write(msg); err != nil {
+		t.Fatal(err)
+	}
+	if got := readN(t, sc, len(msg)); !bytes.Equal(got, msg) {
+		t.Fatalf("live session disturbed: got %q", got)
+	}
+}
+
+func TestCloseByOwnerActive(t *testing.T) {
+	h, cl, sc, _ := connect(t, ServerDefaults(), ClientDefaults())
+
+	if !h.m.AttachOwner(cl.SID(), "keyA") {
+		t.Fatal("AttachOwner on live session failed")
+	}
+	if n := h.m.CloseByOwner("keyA"); n != 1 {
+		t.Fatalf("CloseByOwner closed %d sessions, want 1", n)
+	}
+
+	_ = sc.SetReadDeadline(time.Now().Add(3 * time.Second))
+	buf := make([]byte, 8)
+	if _, err := sc.Read(buf); !errors.Is(err, net.ErrClosed) {
+		t.Fatalf("read after revocation = %v, want net.ErrClosed", err)
+	}
+
+	// A later reattach of the revoked session must be refused.
+	if typ := attemptReattach(t, h.m, cl.SID(), 0, make([]byte, HMACLen)); typ != frameInvalid {
+		t.Fatalf("reattach after revocation: got frame %d, want frameInvalid", typ)
+	}
+}
+
+func TestCloseByOwnerDetached(t *testing.T) {
+	h, cl, _, _ := connect(t, ServerDefaults(), ClientDefaults())
+
+	if !h.m.AttachOwner(cl.SID(), "keyB") {
+		t.Fatal("AttachOwner failed")
+	}
+	h.setOffline(true)
+	h.cut()
+	if !waitFor(3*time.Second, func() bool { return cl.s.isDetached() }) {
+		t.Fatal("session never detached")
+	}
+	if n := h.m.CloseByOwner("keyB"); n != 1 {
+		t.Fatalf("CloseByOwner on detached session closed %d, want 1", n)
+	}
+	if !waitFor(2*time.Second, func() bool { return h.m.SessionCount() == 0 }) {
+		t.Fatal("detached session not removed from the table")
+	}
+	if typ := attemptReattach(t, h.m, cl.SID(), 0, make([]byte, HMACLen)); typ != frameInvalid {
+		t.Fatalf("reattach after revocation: got frame %d, want frameInvalid", typ)
+	}
+}
+
+// TestHeartbeatDeadLink proves a silently dead transport is detected and the
+// session reconnects.
+func TestHeartbeatDeadLink(t *testing.T) {
+	ccfg := ClientDefaults()
+	ccfg.PingInterval = 40 * time.Millisecond
+	ccfg.DeadTimeout = 120 * time.Millisecond
+	h, cl, sc, _ := connect(t, ServerDefaults(), ccfg)
+	cc := cl.Conn()
+
+	h.stall()
+
+	// This byte is queued while the link is silently dead.
+	msg := []byte("after the blip")
+	if _, err := cc.Write(msg); err != nil {
+		t.Fatal(err)
+	}
+	// The client's watchdog must sever the dead link and reattach; the byte then
+	// arrives on the (same) server-side session.
+	if got := readN(t, sc, len(msg)); !bytes.Equal(got, msg) {
+		t.Fatalf("got %q after heartbeat reconnect", got)
+	}
+}
+
+// TestGraceTTLExpiry checks that a detached session is reaped after its grace
+// window and that a blocked writer is released.
+func TestGraceTTLExpiry(t *testing.T) {
+	scfg := ServerDefaults()
+	scfg.GraceTTL = 800 * time.Millisecond
+	scfg.ReapInterval = 20 * time.Millisecond
+	scfg.MaxBackup = 512
+	scfg.DisconnectBuf = 2048
+
+	ccfg := ClientDefaults()
+	ccfg.GraceTTL = time.Hour // keep the client retrying so the server is the one to reap
+
+	h, _, sc, _ := connect(t, scfg, ccfg)
+
+	h.setOffline(true)
+	h.cut()
+
+	// Fill the server's disconnect buffer so its writer blocks.
+	done := make(chan error, 1)
+	go func() {
+		_, err := sc.Write(pattern(9, 100000))
+		done <- err
+	}()
+	select {
+	case <-done:
+		t.Fatal("server write did not block while detached")
+	case <-time.After(300 * time.Millisecond):
+	}
+
+	// Grace expiry terminates the session and releases the writer.
+	select {
+	case <-done:
+	case <-time.After(3 * time.Second):
+		t.Fatal("graced-out session never released the blocked writer")
+	}
+
+	_ = sc.SetReadDeadline(time.Now().Add(3 * time.Second))
+	buf := make([]byte, 64)
+	var err error
+	for {
+		if _, err = sc.Read(buf); err != nil {
+			break
+		}
+	}
+	if !errors.Is(err, ErrGraceExpired) {
+		t.Fatalf("read after grace expiry = %v, want ErrGraceExpired", err)
+	}
+}
+
+// TestAddrStrings guards that a session's LocalAddr/RemoteAddr render.
+func TestAddrStrings(t *testing.T) {
+	_, cl, _, _ := connect(t, ServerDefaults(), ClientDefaults())
+	_ = cl.Conn().LocalAddr().String()
+	_ = cl.Conn().RemoteAddr().String()
+}

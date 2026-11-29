@@ -1,0 +1,298 @@
+package resume
+
+import (
+	"bufio"
+	"crypto/hmac"
+	"crypto/rand"
+	"encoding/binary"
+	"errors"
+	"net"
+	"sync"
+	"time"
+)
+
+// Manager is the node-side session table. It accepts incoming resume transports
+// (one per node stream that begins with the resume magic), opens or reattaches
+// the logical session they name, and hands a stable VirtualConn to the node's
+// consumer. A session survives the loss of its transport: the Manager keeps its
+// replay buffers and a detached session is reaped only after Config.GraceTTL.
+//
+// A Manager is safe for concurrent use. Serve may be called from many
+// goroutines; each call blocks for the life of that transport (returning when it
+// detaches), while the session persists.
+type Manager struct {
+	cfg Config
+
+	mu       sync.Mutex
+	sessions map[SID]*session
+
+	accept    chan *VirtualConn
+	done      chan struct{}
+	closeOnce sync.Once
+	sem       chan struct{} // bounds concurrent REATTACH handshakes
+}
+
+// NewManager returns a Manager with the given config (ServerDefaults fills any
+// unset field, so ServerDefaults() is the usual argument).
+func NewManager(cfg Config) *Manager {
+	cfg = cfg.merge(ServerDefaults())
+	m := &Manager{
+		cfg:      cfg,
+		sessions: make(map[SID]*session),
+		accept:   make(chan *VirtualConn),
+		done:     make(chan struct{}),
+		sem:      make(chan struct{}, cfg.MaxPendingHandshakes),
+	}
+	go m.reapLoop()
+	return m
+}
+
+// Accept returns the next newly opened session as a net.Conn. It blocks until a
+// client OPENs a session or the Manager is closed.
+func (m *Manager) Accept() (*VirtualConn, error) {
+	select {
+	case v := <-m.accept:
+		return v, nil
+	case <-m.done:
+		return nil, ErrClosed
+	}
+}
+
+// Close ends the Manager: it stops accepting, terminates every session, and
+// unblocks Accept.
+func (m *Manager) Close() error {
+	m.closeOnce.Do(func() {
+		close(m.done)
+		m.mu.Lock()
+		victims := make([]*session, 0, len(m.sessions))
+		for _, s := range m.sessions {
+			victims = append(victims, s)
+		}
+		m.mu.Unlock()
+		for _, s := range victims {
+			s.terminate(ErrClosed)
+		}
+	})
+	return nil
+}
+
+// AttachOwner tags a session with an owner key (a caller fingerprint), so a
+// later CloseByOwner can revoke it.
+func (m *Manager) AttachOwner(id SID, owner string) bool {
+	m.mu.Lock()
+	s := m.sessions[id]
+	m.mu.Unlock()
+	if s == nil {
+		return false
+	}
+	s.setOwner(owner)
+	return true
+}
+
+// CloseByOwner terminates every active or detached session tagged with owner,
+// and reports how many it closed.
+func (m *Manager) CloseByOwner(owner string) int {
+	m.mu.Lock()
+	var victims []*session
+	for _, s := range m.sessions {
+		if s.ownerOf() == owner {
+			victims = append(victims, s)
+		}
+	}
+	m.mu.Unlock()
+	for _, s := range victims {
+		s.closeGraceful()
+	}
+	return len(victims)
+}
+
+// SessionCount reports the number of live (active + detached) sessions.
+func (m *Manager) SessionCount() int {
+	m.mu.Lock()
+	defer m.mu.Unlock()
+	return len(m.sessions)
+}
+
+// forget removes a terminated session from the table.
+func (m *Manager) forget(s *session) {
+	m.mu.Lock()
+	if cur, ok := m.sessions[s.sid]; ok && cur == s {
+		delete(m.sessions, s.sid)
+	}
+	m.mu.Unlock()
+}
+
+// reapLoop terminates detached sessions whose grace window has elapsed.
+func (m *Manager) reapLoop() {
+	t := time.NewTicker(m.cfg.ReapInterval)
+	defer t.Stop()
+	for {
+		select {
+		case <-m.done:
+			return
+		case <-t.C:
+			now := time.Now()
+			var expired []*session
+			m.mu.Lock()
+			for _, s := range m.sessions {
+				s.mu.Lock()
+				bad := !s.closed && !s.connected && !s.detachedAt.IsZero() && now.Sub(s.detachedAt) > m.cfg.GraceTTL
+				s.mu.Unlock()
+				if bad {
+					expired = append(expired, s)
+				}
+			}
+			m.mu.Unlock()
+			for _, s := range expired {
+				s.terminate(ErrGraceExpired)
+			}
+		}
+	}
+}
+
+// Serve handles one incoming transport. It reads the fixed prefix, dispatches to
+// OPEN or REATTACH, and (on success) blocks until the transport detaches or the
+// session ends. A rejected handshake is answered with a frameInvalid; the caller
+// closes the transport.
+func (m *Manager) Serve(tr net.Conn) error {
+	if m.cfg.HandshakeTimeout > 0 {
+		_ = tr.SetDeadline(time.Now().Add(m.cfg.HandshakeTimeout))
+	}
+	br := bufio.NewReader(tr)
+	if err := readMagic(br); err != nil {
+		m.reject(tr, codeBadFrame)
+		return err
+	}
+	typ, payload, err := readFrame(br)
+	if err != nil {
+		tr.Close()
+		return err
+	}
+	switch typ {
+	case frameOpen:
+		return m.serveOpen(tr, br, payload)
+	case frameReattach:
+		return m.serveReattach(tr, br, payload)
+	default:
+		m.reject(tr, codeBadFrame)
+		return errBadFrame
+	}
+}
+
+// reject answers a handshake with a frameInvalid reason and closes the
+// transport. It never touches a live session.
+func (m *Manager) reject(tr net.Conn, code byte) {
+	_ = writeFrame(tr, frameInvalid, []byte{code})
+	tr.Close()
+}
+
+// serveOpen creates a new session. The client picks the sid and secret.
+func (m *Manager) serveOpen(tr net.Conn, br *bufio.Reader, payload []byte) error {
+	if len(payload) != SidLen+SecretLen {
+		m.reject(tr, codeBadFrame)
+		return errBadFrame
+	}
+	var id SID
+	copy(id[:], payload[:SidLen])
+	secret := append([]byte(nil), payload[SidLen:]...)
+
+	m.mu.Lock()
+	if _, ok := m.sessions[id]; ok {
+		m.mu.Unlock()
+		m.reject(tr, codeBadFrame)
+		return errors.New("resume: session id already open")
+	}
+	if len(m.sessions) >= m.cfg.MaxSessions {
+		m.mu.Unlock()
+		m.reject(tr, codeFull)
+		return ErrSessionLimit
+	}
+	sess := newSession(id, secret, m.cfg, roleServer)
+	sess.onClose = m.forget
+	m.sessions[id] = sess
+	m.mu.Unlock()
+
+	var zero [8]byte
+	if err := writeFrame(tr, frameOK, zero[:]); err != nil {
+		sess.terminate(err)
+		return err
+	}
+	_ = tr.SetDeadline(time.Time{})
+	gen := sess.setOpen(tr)
+
+	select {
+	case m.accept <- newVirtualConn(sess):
+	case <-m.done:
+		sess.terminate(ErrClosed)
+		return ErrClosed
+	}
+	sess.serve(tr, br, gen)
+	return nil
+}
+
+// serveReattach resumes an existing session after authenticating the client's
+// HMAC response to a fresh challenge. It never disturbs the live transport
+// before that check passes.
+func (m *Manager) serveReattach(tr net.Conn, br *bufio.Reader, payload []byte) error {
+	if len(payload) != SidLen+8 {
+		m.reject(tr, codeBadFrame)
+		return errBadFrame
+	}
+	var id SID
+	copy(id[:], payload[:SidLen])
+	peerRecv := binary.BigEndian.Uint64(payload[SidLen:])
+
+	// Bound concurrent handshakes; a full table is a benign rejection.
+	select {
+	case m.sem <- struct{}{}:
+		defer func() { <-m.sem }()
+	default:
+		m.reject(tr, codeBusy)
+		return ErrSessionLimit
+	}
+
+	m.mu.Lock()
+	sess := m.sessions[id]
+	m.mu.Unlock()
+	if sess == nil {
+		m.reject(tr, codeUnknownSid)
+		return ErrInvalidSession
+	}
+
+	nonce := make([]byte, NonceLen)
+	if _, err := rand.Read(nonce); err != nil {
+		m.reject(tr, codeBadFrame)
+		return err
+	}
+	if err := writeFrame(tr, frameChallenge, nonce); err != nil {
+		tr.Close()
+		return err
+	}
+	typ, tag, err := readFrame(br)
+	if err != nil || typ != frameAuth || len(tag) != HMACLen {
+		m.reject(tr, codeAuthFail)
+		return ErrInvalidSession
+	}
+	want := authMAC(sess.secret, nonce, id[:], peerRecv)
+	if !hmac.Equal(tag, want) {
+		m.reject(tr, codeAuthFail)
+		return ErrInvalidSession
+	}
+
+	// Authenticated: it is now safe to supersede any live transport.
+	gen, ok := sess.setReattach(tr, peerRecv)
+	if !ok {
+		m.reject(tr, codeUnrecov)
+		return ErrInvalidSession
+	}
+	_, _, recv := sess.offsets()
+	var b [8]byte
+	binary.BigEndian.PutUint64(b[:], recv)
+	if err := writeFrame(tr, frameOK, b[:]); err != nil {
+		sess.detach(gen)
+		return err
+	}
+	_ = tr.SetDeadline(time.Time{})
+	sess.serve(tr, br, gen)
+	return nil
+}
