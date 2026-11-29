@@ -35,6 +35,15 @@ type RelayTransport interface {
 	DialRelay(ctx context.Context) (duplex, error)
 }
 
+// resumeFallbackTransport is implemented by a RelayTransport that can open its
+// fallback stream WITHOUT first reading the node's banner. A resume caller
+// speaks first (its engine writes the resume magic), so the node identifies its
+// stream by peeking the first bytes within a short window: any readiness delay
+// here would make the node fall through to the legacy bare-ssh path and the
+// resume handshake would never complete. The embedded RelayClient already does
+// not gate on a banner; sshCLI does, and honors this switch.
+type resumeFallbackTransport interface{ SetResumeFallback(bool) }
+
 // RelayPunch is one live punch signaling channel: the caller writes a PunchReq
 // (its one-time token and its own candidates) and reads the node's PunchResp.
 type RelayPunch interface {
@@ -53,7 +62,15 @@ type sshCLI struct {
 	relay  string
 	target string
 	port   string
+
+	// resumeFallback is set by the runner when the node supports resume: the
+	// fallback stream is then offered without reading the node's banner, so the
+	// caller's resume magic reaches the node inside its peek window.
+	resumeFallback bool
 }
+
+// SetResumeFallback implements resumeFallbackTransport.
+func (t *sshCLI) SetResumeFallback(v bool) { t.resumeFallback = v }
 
 // newSSHCLI builds the desktop transport from a Config.
 func newSSHCLI(cfg Config, port string) *sshCLI {
@@ -127,9 +144,13 @@ func (p *sshPunch) Close() error {
 	return nil
 }
 
-// DialRelay starts the relay fallback (`ssh -W`) and blocks until the node's
-// first byte has arrived. It is the trusted path, so reading the node's banner
-// for readiness is fine — bufio keeps the bytes and the pipe replays them.
+// DialRelay starts the relay fallback (`ssh -W`) and blocks until the path is
+// ready. For a legacy caller it waits for the node's first byte (its sshd
+// banner): it is the trusted path, so reading the banner for readiness is fine
+// and bufio keeps the bytes for replay. For a resume caller — which speaks
+// first, writing the resume magic — it offers the stream at once, so the magic
+// reaches the node inside its short peek window instead of the node falling
+// through to the legacy path.
 func (t *sshCLI) DialRelay(ctx context.Context) (duplex, error) {
 	args := t.relayArgs()
 	// CommandContext so a loser's dial is reaped when its attempt is canceled;
@@ -152,18 +173,20 @@ func (t *sshCLI) DialRelay(ctx context.Context) (duplex, error) {
 	// the lifetime of a long-lived direct session.
 	go func() { _ = cmd.Wait() }()
 	p := &process{cmd: cmd}
-	if f, ok := stdout.(interface{ SetReadDeadline(time.Time) error }); ok {
-		_ = f.SetReadDeadline(time.Now().Add(relayStartTimeout))
-	}
 	br := bufio.NewReader(stdout)
-	if _, err := br.Peek(1); err != nil {
-		p.Kill()
-		return nil, err
+	if !t.resumeFallback {
+		if f, ok := stdout.(interface{ SetReadDeadline(time.Time) error }); ok {
+			_ = f.SetReadDeadline(time.Now().Add(relayStartTimeout))
+		}
+		if _, err := br.Peek(1); err != nil {
+			p.Kill()
+			return nil, err
+		}
+		if f, ok := stdout.(interface{ SetReadDeadline(time.Time) error }); ok {
+			_ = f.SetReadDeadline(time.Time{})
+		}
 	}
-	if f, ok := stdout.(interface{ SetReadDeadline(time.Time) error }); ok {
-		_ = f.SetReadDeadline(time.Time{})
-	}
-	return &relayPipe{br: br, w: stdin, proc: p}, nil
+	return &relayPipe{br: br, w: stdin, rd: stdout, proc: p}, nil
 }
 
 // baseArgs builds the common ssh flags shared by punch and the relay fallback,
