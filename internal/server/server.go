@@ -410,6 +410,8 @@ func (s *Server) handleSession(sess ssh.Session) {
 		code = s.cmdResolve(sess, args[1:])
 	case "punch":
 		code = s.cmdPunch(sess, args[1:])
+	case "relay":
+		code = s.cmdRelay(sess, args[1:])
 	case "help", "--help", "-h":
 		s.writeHelp(sess)
 	default:
@@ -667,7 +669,7 @@ func (s *Server) handleNode(sess ssh.Session) {
 	key := sessionKey(sess)
 	fp := fingerprint(sess.PublicKey())
 	log.Printf("node %s: tunnel up", fp)
-	err := s.Mesh.Serve(sess, key)
+	err := s.Mesh.Serve(sess, key, clientIP(sess.RemoteAddr()))
 	if err != nil {
 		log.Printf("node %s: %v", fp, err)
 	}

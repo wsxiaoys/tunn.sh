@@ -105,6 +105,11 @@ type nodeLease struct {
 	// reports none, and an old edge that never reads it, both round-trip
 	// unchanged.
 	Candidates []proto.Candidate `json:"candidates,omitempty"`
+	// PublicIP is the node's observed TCP source IP at its holding edge, so a
+	// peer-relay pick on any edge can detect a co-located relay behind a
+	// disjoint private subnet. Additive and omitempty: an edge that never
+	// reads it, and a node that reported none, both round-trip unchanged.
+	PublicIP string `json:"public_ip,omitempty"`
 
 	Room     string    `json:"room"`
 	HostKey  string    `json:"host_key,omitempty"`
@@ -217,8 +222,8 @@ func newRedisDirectory(c *redis.Client, edgeID, edgeAddr, region string) *redisD
 
 func (d *redisDirectory) lease(n *Node, e epoch) nodeLease {
 	return nodeLease{EdgeID: d.edgeID, EdgeAddr: d.edgeAddr, Region: d.region, Epoch: e, Kinds: n.Kinds,
-		Candidates: n.Candidates(),
-		Room:       n.Room, HostKey: n.HostKey, Platform: n.Platform, Shell: n.Shell, Since: n.Since}
+		Candidates: n.Candidates(), PublicIP: n.PublicIP,
+		Room: n.Room, HostKey: n.HostKey, Platform: n.Platform, Shell: n.Shell, Since: n.Since}
 }
 
 func (d *redisDirectory) leaseJSON(n *Node, e epoch) []byte {
@@ -419,6 +424,36 @@ func (d *redisDirectory) elsewhere(roomID string) []NodeInfo {
 // with an inter-edge address, on an edge that has one too.
 func (d *redisDirectory) shows(l nodeLease) bool {
 	return d.edgeAddr != "" && l.EdgeID != d.edgeID && l.EdgeAddr != "" && l.Room != ""
+}
+
+// peers lists the nodes of roomID this edge sees: the ones it holds, and the
+// ones other edges hold from its presence view. Region is this edge's own for
+// a held node (the node is homed here) and the lease's for a remote one, so a
+// ranking that prefers the target's region reads it the same way wherever the
+// candidate is held.
+func (d *redisDirectory) peers(roomID string) []relayPeer {
+	d.mu.Lock()
+	defer d.mu.Unlock()
+	var out []relayPeer
+	for _, n := range d.local.inRoom(roomID) {
+		out = append(out, relayPeer{
+			Key: n.Key, Kinds: n.Kinds, Candidates: n.Candidates(), PublicIP: n.PublicIP,
+			HostKey: n.HostKey, Platform: n.Platform, Region: d.region, Since: n.Since,
+		})
+	}
+	for key, l := range d.presence {
+		if l.Room != roomID {
+			continue
+		}
+		if _, held := d.held[key]; held {
+			continue // held here after all; already listed above
+		}
+		out = append(out, relayPeer{
+			Key: key, Kinds: l.Kinds, Candidates: l.Candidates, PublicIP: l.PublicIP,
+			HostKey: l.HostKey, Platform: l.Platform, Region: l.Region, Since: l.Since,
+		})
+	}
+	return out
 }
 
 // nodeOnline records another edge's registration of node key, unless the

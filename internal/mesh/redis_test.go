@@ -606,7 +606,7 @@ func TestRedisOutageNeverRefusesANode(t *testing.T) {
 	late := newKey(t)
 	c, s := net.Pipe()
 	done := make(chan error, 1)
-	go func() { done <- a.Serve(c, late) }()
+	go func() { done <- a.Serve(c, late, "") }()
 	cfg := yamux.DefaultConfig()
 	cfg.LogOutput = io.Discard
 	sess, err := yamux.Client(s, cfg)

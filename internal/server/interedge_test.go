@@ -58,7 +58,7 @@ const fakeNodeHostKey = "ssh-ed25519 AAAAC3NzaC1lZDI1NTE5AAAAIFakeNodeHostKey"
 func connectFakeNode(t *testing.T, s *Server, key string) *yamux.Session {
 	t.Helper()
 	a, b := net.Pipe()
-	go s.Mesh.Serve(a, key)
+	go s.Mesh.Serve(a, key, "")
 	cfg := yamux.DefaultConfig()
 	cfg.LogOutput = io.Discard
 	sess, err := yamux.Client(b, cfg)

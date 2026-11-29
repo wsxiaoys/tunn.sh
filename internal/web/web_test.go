@@ -101,7 +101,7 @@ func connectNode(t *testing.T, m *mesh.Mesh, key string, streams []string) *node
 	t.Helper()
 	_, hk, _ := ed25519.GenerateKey(rand.Reader)
 	a, b := net.Pipe()
-	go m.Serve(a, key)
+	go m.Serve(a, key, "")
 	cfg := yamux.DefaultConfig()
 	cfg.LogOutput = io.Discard
 	sess, _ := yamux.Client(b, cfg)

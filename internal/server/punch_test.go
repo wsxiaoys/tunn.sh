@@ -25,7 +25,7 @@ func connectNodeTunnel(t *testing.T, s *Server, key string, hello proto.Msg) (*y
 	t.Helper()
 	hello.Type = proto.TypeHello
 	a, b := net.Pipe()
-	go s.Mesh.Serve(a, key)
+	go s.Mesh.Serve(a, key, "")
 	cfg := yamux.DefaultConfig()
 	cfg.LogOutput = io.Discard
 	sess, err := yamux.Client(b, cfg)
