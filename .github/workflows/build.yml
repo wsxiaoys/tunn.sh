@@ -3,7 +3,11 @@ name: build
 on:
   push:
     branches: [master]
+    paths-ignore:
+      - 'flutter/**'
   pull_request:
+    paths-ignore:
+      - 'flutter/**'
   workflow_dispatch:
 
 permissions:
