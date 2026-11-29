@@ -2,6 +2,7 @@ package server
 
 import (
 	"bytes"
+	"encoding/json"
 	"io"
 	"strings"
 	"testing"
@@ -203,5 +204,124 @@ func TestCmdSSHConfig(t *testing.T) {
 	}
 	if !strings.Contains(bad.err.String(), "usage") {
 		t.Errorf("--dial error: %q", bad.err.String())
+	}
+}
+
+// info --json is the structured twin of the plain table: the same reachable
+// set as one JSON object, online nodes carrying platform and host key, the
+// full note, and the reachable access flag. A caller with no reachable node
+// prints an empty list, never null.
+func TestWriteInfoJSON(t *testing.T) {
+	s := &Server{Public: ParsePublic("tunn.sh")}
+	admin := store.Member{Name: "admin", Key: "a", Access: store.Access{Admin: true}}
+	tinybox := store.Member{Name: "tinybox", Key: "t", Access: store.Access{Node: true}}
+	mac := store.Member{Name: "mac", Key: "m", Access: store.Access{Node: true, Reachable: true}, Note: "laptop: light work"}
+	room := store.Room{ID: "hazy-gecko-59", Members: []store.Member{admin, tinybox, mac}}
+	online := []mesh.NodeInfo{{Name: "tinybox", Key: "t", Platform: "linux/amd64", HostKey: "ssh-ed25519 KEY"}}
+
+	var b bytes.Buffer
+	if code := s.writeInfoJSON(&b, room, admin, online); code != 0 {
+		t.Fatalf("writeInfoJSON = %d", code)
+	}
+	var out infoOutput
+	if err := json.Unmarshal(b.Bytes(), &out); err != nil {
+		t.Fatalf("not JSON: %v\n%s", err, b.String())
+	}
+	if out.Room != "hazy-gecko-59" || out.Self != "admin" || !out.Admin {
+		t.Fatalf("header = %+v", out)
+	}
+	// mac sorts before tinybox; admin reaches every node.
+	if len(out.Nodes) != 2 || out.Nodes[0].Name != "mac" || out.Nodes[1].Name != "tinybox" {
+		t.Fatalf("nodes = %+v", out.Nodes)
+	}
+	if m := out.Nodes[0]; m.Online || m.Platform != "" || m.HostKey != "" || !m.Reachable || m.Note != "laptop: light work" {
+		t.Fatalf("mac = %+v", m)
+	}
+	if tb := out.Nodes[1]; !tb.Online || tb.Platform != "linux/amd64" || tb.HostKey != "ssh-ed25519 KEY" || tb.Reachable {
+		t.Fatalf("tinybox = %+v", tb)
+	}
+
+	// A reachable node sees no other reachable node here, so it gets [].
+	b.Reset()
+	if code := s.writeInfoJSON(&b, room, mac, online); code != 0 {
+		t.Fatalf("writeInfoJSON = %d", code)
+	}
+	if got := strings.TrimSpace(b.String()); got != `{"room":"hazy-gecko-59","self":"mac","admin":false,"nodes":[]}` {
+		t.Fatalf("empty list = %s", got)
+	}
+}
+
+// A note up to store.MaxNote is shown in full in JSON — the plain table wraps
+// it, the JSON never truncates it.
+func TestWriteInfoJSONFullNote(t *testing.T) {
+	s := &Server{Public: ParsePublic("tunn.sh")}
+	admin := store.Member{Name: "admin", Key: "a", Access: store.Access{Admin: true}}
+	note := strings.Repeat("x", store.MaxNote)
+	tiny := store.Member{Name: "tinybox", Key: "t", Access: store.Access{Node: true, Reachable: true}, Note: note}
+	room := store.Room{ID: "hazy-gecko-59", Members: []store.Member{admin, tiny}}
+
+	var b bytes.Buffer
+	if code := s.writeInfoJSON(&b, room, admin, nil); code != 0 {
+		t.Fatalf("writeInfoJSON = %d", code)
+	}
+	var out infoOutput
+	if err := json.Unmarshal(b.Bytes(), &out); err != nil {
+		t.Fatal(err)
+	}
+	if len(out.Nodes) != 1 || out.Nodes[0].Note != note {
+		t.Fatalf("note shown %d/%d runes", len([]rune(out.Nodes[0].Note)), store.MaxNote)
+	}
+	if out.Nodes[0].Online {
+		t.Fatalf("a node with no tunnel is offline: %+v", out.Nodes[0])
+	}
+}
+
+// cmdInfo parses its argument: --json selects JSON, a plain info is unchanged,
+// and an unknown flag or extra argument is a usage error (exit 2).
+func TestCmdInfoFlags(t *testing.T) {
+	st, err := store.Open("")
+	if err != nil {
+		t.Fatal(err)
+	}
+	adminPK, adminKey := sessionKeyPair(t)
+	room, err := st.CreateRoom(adminKey)
+	if err != nil {
+		t.Fatal(err)
+	}
+	s := &Server{Mesh: mesh.New(st), Public: ParsePublic("tunn.sh")}
+	gpuKey := testKey(t)
+	if _, err := s.Mesh.AddMember(room.ID, gpuKey, "gpu", store.Access{Node: true, Reachable: true}); err != nil {
+		t.Fatal(err)
+	}
+	connectFakeNode(t, s, gpuKey)
+	waitFor(t, "gpu online", func() bool { return len(s.Mesh.Online(room.ID)) == 1 })
+
+	sess := &keyedSession{pk: adminPK}
+	if code := s.cmdInfo(sess, []string{"--json"}); code != 0 {
+		t.Fatalf("cmdInfo --json = %d, stderr %s", code, sess.err.String())
+	}
+	var out infoOutput
+	if err := json.Unmarshal([]byte(strings.TrimSpace(sess.out.String())), &out); err != nil {
+		t.Fatalf("cmdInfo --json not JSON: %v\n%s", err, sess.out.String())
+	}
+	if out.Room != room.ID || out.Self == "" || !out.Admin || len(out.Nodes) != 1 {
+		t.Fatalf("info --json = %+v", out)
+	}
+	n := out.Nodes[0]
+	if n.Name != "gpu" || !n.Online || n.Platform != "linux/amd64" || n.HostKey != fakeNodeHostKey || !n.Reachable {
+		t.Fatalf("gpu = %+v", n)
+	}
+
+	// A plain `info` still prints the table.
+	sess.out.Reset()
+	if code := s.cmdInfo(sess, nil); code != 0 || !strings.Contains(sess.out.String(), "ssh tunn.sh+gpu") {
+		t.Fatalf("plain info = %d, %q", code, sess.out.String())
+	}
+
+	if code := s.cmdInfo(sess, []string{"--bogus"}); code != 2 {
+		t.Fatalf("unknown flag = %d, want 2", code)
+	}
+	if code := s.cmdInfo(sess, []string{"--json", "extra"}); code != 2 {
+		t.Fatalf("extra argument = %d, want 2", code)
 	}
 }

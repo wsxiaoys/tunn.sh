@@ -397,7 +397,7 @@ func (s *Server) handleSession(sess ssh.Session) {
 	case "connect":
 		code = s.cmdConnect(sess)
 	case "info":
-		code = s.cmdInfo(sess)
+		code = s.cmdInfo(sess, args[1:])
 	case "download":
 		code = s.cmdDownload(sess, args[1:])
 	case "ssh-config":
@@ -474,7 +474,7 @@ func (s *Server) writeHelp(w io.Writer) {
 		{c + " connect --code <code> | sh", "join with an invite code an admin minted in the TUI ([1] nodes → i)"},
 		{c + " ssh-config | sh", "install the ssh config block on this machine (once)"},
 		{c + " skill | sh", "install the agent skill for coding agents (once)"},
-		{c + " info", "the nodes you can reach: OS and commands to use"},
+		{c + " info [--json]", "the nodes you can reach: OS and commands to use"},
 		{"ssh " + h + "+<name>", "login shell on a node (or its --shell command) (E2EE)"},
 		{"ssh " + h + "+<name> '<cmd>'", "run a command; scp/sftp/rsync work too"},
 		{"ssh -N -L <port>:127.0.0.1:<port> " + h + "+<name>", "forward a node's loopback port to your machine"},
