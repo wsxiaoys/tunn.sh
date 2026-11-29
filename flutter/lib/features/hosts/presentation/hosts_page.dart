@@ -19,11 +19,8 @@ import 'package:conduit/features/sftp/domain/file_export.dart';
 import 'package:conduit/features/sftp/domain/sftp_repository.dart';
 import 'package:conduit/features/sftp/domain/upload_manifest.dart';
 import 'package:conduit/features/sftp/presentation/sftp_browser_page.dart';
-import 'package:conduit/features/terminal/domain/host_key_prompt.dart';
 import 'package:conduit/features/terminal/domain/host_key_verifier.dart';
 import 'package:conduit/features/terminal/domain/ssh_terminal_repository.dart';
-import 'package:conduit/features/terminal/presentation/host_key_prompt_coordinator.dart';
-import 'package:conduit/features/terminal/presentation/host_key_prompt_dialog.dart';
 import 'package:conduit/features/terminal/presentation/terminal_page.dart';
 import 'package:conduit/features/terminal/presentation/terminal_workspace_controller.dart';
 import 'package:conduit/features/terminal/presentation/trusted_keys_page.dart';
@@ -39,7 +36,6 @@ class HostsPage extends StatefulWidget {
     required this.workspaceController,
     required this.themeController,
     required this.hostKeyVerifier,
-    required this.promptCoordinator,
     required this.sftpRepository,
     required this.uploadManifestRepository,
     required this.fileExport,
@@ -52,7 +48,6 @@ class HostsPage extends StatefulWidget {
   final TerminalWorkspaceController workspaceController;
   final ThemeController themeController;
   final HostKeyVerifier hostKeyVerifier;
-  final HostKeyPromptCoordinator promptCoordinator;
   final SftpRepository sftpRepository;
   final UploadManifestRepository uploadManifestRepository;
   final FileExport fileExport;
@@ -64,7 +59,6 @@ class HostsPage extends StatefulWidget {
 class _HostsPageState extends State<HostsPage> {
   final _searchController = TextEditingController();
   bool _terminalPageOpen = false;
-  bool _showingHostKeyPrompt = false;
   String _query = '';
   String? _selectedTag;
 
@@ -73,43 +67,13 @@ class _HostsPageState extends State<HostsPage> {
     super.initState();
     WidgetsBinding.instance.addPostFrameCallback((_) {
       unawaited(widget.hostsController.load());
-      _handlePromptChanged();
     });
-    widget.promptCoordinator.addListener(_handlePromptChanged);
   }
 
   @override
   void dispose() {
-    widget.promptCoordinator.removeListener(_handlePromptChanged);
-    widget.promptCoordinator.rejectAll();
     _searchController.dispose();
     super.dispose();
-  }
-
-  void _handlePromptChanged() {
-    if (_showingHostKeyPrompt || !mounted) return;
-    if (widget.promptCoordinator.current == null) return;
-    _showingHostKeyPrompt = true;
-    Future<void>.microtask(() async {
-      try {
-        while (true) {
-          final next = widget.promptCoordinator.current;
-          if (next == null) break;
-          final decision = await _requestHostKeyDecision(next);
-          widget.promptCoordinator.resolve(next, decision);
-        }
-      } finally {
-        _showingHostKeyPrompt = false;
-      }
-    });
-  }
-
-  Future<HostKeyDecision> _requestHostKeyDecision(
-    HostKeyPromptRequest request,
-  ) async {
-    if (!mounted) return HostKeyDecision.reject;
-    return await showHostKeyPromptDialog(context: context, request: request) ??
-        HostKeyDecision.reject;
   }
 
   @override

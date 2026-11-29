@@ -1,0 +1,141 @@
+import 'package:conduit/core/app_failure.dart';
+import 'package:conduit/features/hosts/domain/saved_host.dart';
+import 'package:conduit/features/room/domain/room_client.dart';
+import 'package:conduit/features/room/domain/room_identity.dart';
+import 'package:conduit/features/room/domain/room_info.dart';
+import 'package:conduit/features/room/domain/room_repository.dart';
+import 'package:flutter/foundation.dart';
+
+/// The relay is the bastion every node session hops through. It is a real
+/// [SavedHost] so the existing Conduit bastion machinery (`SshClientFactory` →
+/// `forwardLocal`) drives the two-hop connection unchanged.
+const String roomRelayHostId = 'tunn.room.relay';
+
+/// The `SavedHost.id` a node is addressed by, so an already-open session is
+/// reused when the same node is tapped twice.
+String roomNodeHostId(String nodeName) => 'tunn.room.node.$nodeName';
+
+enum RoomStatus { loading, needsSetup, connecting, ready, error }
+
+/// Owns the room-first app state: the enrolled identity, the relay address, and
+/// the live node list. It is the single source of truth the onboarding screen
+/// and the room screen render from, and it turns a [RoomNode] into the
+/// [SavedHost] the terminal and SFTP screens open.
+class RoomController extends ChangeNotifier {
+  RoomController(this._repository, this._client);
+
+  final RoomRepository _repository;
+  final RoomClient _client;
+
+  RelayConfig _relay = const RelayConfig();
+  RoomIdentity? _identity;
+  RoomInfo? _room;
+  RoomStatus _status = RoomStatus.loading;
+  String? _errorMessage;
+
+  RelayConfig get relay => _relay;
+  RoomIdentity? get identity => _identity;
+  RoomInfo? get room => _room;
+  RoomStatus get status => _status;
+  String? get errorMessage => _errorMessage;
+
+  /// The bastion every node session hops through.
+  SavedHost get relayHost => SavedHost(
+    id: roomRelayHostId,
+    name: _relay.host.trim(),
+    host: _relay.host.trim(),
+    port: _relay.port,
+    username: 'tunn.sh',
+    authMethod: SshAuthMethod.privateKey,
+    privateKey: _identity?.privateKeyPem ?? '',
+    connectionTimeoutSeconds: 15,
+  );
+
+  bool isRelayHost(String id) => id == roomRelayHostId;
+
+  /// The two-hop connection profile for [node]: an inner SSH to the node's
+  /// embedded server, tunnelled through the relay bastion via `direct-tcpip`
+  /// to `tunn.sh+<node>`.
+  SavedHost hostFor(RoomNode node) => SavedHost(
+    id: roomNodeHostId(node.name),
+    name: node.name,
+    host: 'tunn.sh+${node.name}',
+    port: 22,
+    username: node.name,
+    authMethod: SshAuthMethod.privateKey,
+    privateKey: _identity?.privateKeyPem ?? '',
+    connectionTimeoutSeconds: 15,
+    bastionHostId: roomRelayHostId,
+  );
+
+  /// Loads the persisted identity and relay, generating a keypair on the very
+  /// first launch, then either opens the room (already enrolled) or shows
+  /// onboarding.
+  Future<void> init() async {
+    _status = RoomStatus.loading;
+    _errorMessage = null;
+    notifyListeners();
+
+    _relay = await _repository.loadRelay();
+    _identity = await _repository.loadIdentity();
+    _identity ??= await _repository.createIdentity();
+    if (!await _repository.loadPaired()) {
+      _status = RoomStatus.needsSetup;
+      notifyListeners();
+      return;
+    }
+    await _refresh();
+  }
+
+  /// Regenerates the identity (a fresh key the caller re-enrolls).
+  Future<void> regenerateIdentity() async {
+    _identity = await _repository.createIdentity();
+    await _repository.savePaired(false);
+    _room = null;
+    _status = RoomStatus.needsSetup;
+    notifyListeners();
+  }
+
+  /// Returns to onboarding without discarding the identity, so the same public
+  /// key can be re-enrolled.
+  void showOnboarding() {
+    _room = null;
+    _errorMessage = null;
+    _status = RoomStatus.needsSetup;
+    notifyListeners();
+  }
+
+  Future<void> setRelay(RelayConfig config) async {
+    _relay = config;
+    await _repository.saveRelay(config);
+    notifyListeners();
+  }
+
+  Future<void> connect() => _refresh();
+
+  Future<void> refresh() => _refresh();
+
+  Future<void> _refresh() async {
+    final identity = _identity;
+    if (identity == null) {
+      _status = RoomStatus.needsSetup;
+      notifyListeners();
+      return;
+    }
+    _status = RoomStatus.connecting;
+    _errorMessage = null;
+    notifyListeners();
+    try {
+      _room = await _client.fetchRoom(relay: _relay, identity: identity);
+      _status = RoomStatus.ready;
+      await _repository.savePaired(true);
+    } on AppFailure catch (failure) {
+      _errorMessage = failure.toString();
+      _status = RoomStatus.error;
+    } catch (error) {
+      _errorMessage = error.toString();
+      _status = RoomStatus.error;
+    }
+    notifyListeners();
+  }
+}

@@ -7,10 +7,14 @@ import 'package:conduit/core/theme/theme_preferences_repository.dart';
 import 'package:conduit/features/app_lock/data/local_app_authenticator.dart';
 import 'package:conduit/features/app_lock/presentation/app_lock_controller.dart';
 import 'package:conduit/features/app_lock/presentation/lock_page.dart';
+import 'package:conduit/features/hosts/data/dartssh2_ssh_key_service.dart';
 import 'package:conduit/features/hosts/data/secure_saved_hosts_repository.dart';
 import 'package:conduit/features/hosts/domain/saved_host.dart';
 import 'package:conduit/features/hosts/presentation/hosts_controller.dart';
-import 'package:conduit/features/hosts/presentation/hosts_page.dart';
+import 'package:conduit/features/room/data/dartssh2_room_client.dart';
+import 'package:conduit/features/room/data/secure_room_repository.dart';
+import 'package:conduit/features/room/presentation/room_controller.dart';
+import 'package:conduit/features/room/presentation/room_shell.dart';
 import 'package:conduit/features/sftp/data/dart_ssh_sftp_repository.dart';
 import 'package:conduit/features/sftp/data/file_picker_file_export.dart';
 import 'package:conduit/features/sftp/data/secure_upload_manifest_repository.dart';
@@ -49,7 +53,26 @@ void main() {
   final hostsController = HostsController(
     SecureSavedHostsRepository(secureStorage),
   );
+
+  final promptCoordinator = HostKeyPromptCoordinator();
+  final hostKeyVerifier = SecureHostKeyVerifier(
+    secureStorage,
+    promptCoordinator,
+  );
+
+  // The room-first client: an app-generated key in the Keychain, a live node
+  // list from `ssh tunn.sh info --json`, and a two-hop terminal/SFTP for each
+  // node. The relay is addressed as a bastion, so the existing Conduit bastion
+  // machinery drives both hops.
+  final RoomController roomController = RoomController(
+    SecureRoomRepository(secureStorage, const Dartssh2SshKeyService()),
+    Dartssh2RoomClient(hostKeyVerifier),
+  );
+
   SavedHost? resolveBastionHost(String id) {
+    if (roomController.isRelayHost(id)) {
+      return roomController.relayHost;
+    }
     for (final host in hostsController.hosts) {
       if (host.id == id) {
         return host;
@@ -58,11 +81,6 @@ void main() {
     return null;
   }
 
-  final promptCoordinator = HostKeyPromptCoordinator();
-  final hostKeyVerifier = SecureHostKeyVerifier(
-    secureStorage,
-    promptCoordinator,
-  );
   final terminalRepository = DartSshTerminalRepository(
     hostKeyVerifier,
     resolveBastionHost: resolveBastionHost,
@@ -87,6 +105,7 @@ void main() {
       themeController: themeController,
       lockController: lockController,
       hostsController: hostsController,
+      roomController: roomController,
       terminalRepository: terminalRepository,
       workspaceController: workspaceController,
       hostKeyVerifier: hostKeyVerifier,
@@ -103,6 +122,7 @@ class ConduitApp extends StatefulWidget {
     required this.themeController,
     required this.lockController,
     required this.hostsController,
+    required this.roomController,
     required this.terminalRepository,
     required this.workspaceController,
     required this.hostKeyVerifier,
@@ -116,6 +136,7 @@ class ConduitApp extends StatefulWidget {
   final ThemeController themeController;
   final AppLockController lockController;
   final HostsController hostsController;
+  final RoomController roomController;
   final SshTerminalRepository terminalRepository;
   final TerminalWorkspaceController workspaceController;
   final HostKeyVerifier hostKeyVerifier;
@@ -254,12 +275,13 @@ class _ConduitAppState extends State<ConduitApp> with WidgetsBindingObserver {
                 );
               }
 
-              return HostsPage(
+              return RoomShell(
+                roomController: widget.roomController,
                 hostsController: widget.hostsController,
-                lockController: widget.lockController,
                 terminalRepository: widget.terminalRepository,
                 workspaceController: widget.workspaceController,
                 themeController: widget.themeController,
+                lockController: widget.lockController,
                 hostKeyVerifier: widget.hostKeyVerifier,
                 promptCoordinator: widget.promptCoordinator,
                 sftpRepository: widget.sftpRepository,
