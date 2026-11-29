@@ -6,8 +6,10 @@
 //
 // `connect` installs the autostart unit, asking, with an arrow picker, what a
 // plain login should run; a non-interactive install keeps the login shell.
-// The unit runs `tunn node` in the foreground, which is also how debug and CI
-// run the node loop directly (no daemon install, no prompt).
+// Where no user service manager is reachable (an unprivileged container or
+// sandbox), it falls back to a self-managed detached `tunn node` instead of
+// failing. The unit runs `tunn node` in the foreground, which is also how debug
+// and CI run the node loop directly (no daemon install, no prompt).
 //
 //	ssh tunn.sh ssh-config | sh      # writes the ProxyCommand (dial) block
 //	<tunn> dial --relay tunn.sh <target> [port]
@@ -124,7 +126,7 @@ func runConnect(args []string) {
 			bin = exe
 		}
 	}
-	path, err := node.InstallDaemon(cfg, bin)
+	res, err := node.InstallDaemon(cfg, bin)
 	if err != nil {
 		fmt.Fprintln(os.Stderr, "tunn.sh: daemon:", err)
 		os.Exit(exitErr)
@@ -135,7 +137,18 @@ func runConnect(args []string) {
 		what = cfg.Shell
 		reinstall = "ssh tunn.sh connect --shell '" + cfg.Shell + "' | sh"
 	}
-	fmt.Fprintf(os.Stderr, "✔ installed %s\n  starts at login · reconnects automatically\n  `ssh %s+<node>` runs: %s\n  re-install without prompts: %s\n", path, node.RelayHost(cfg.Server), what, reinstall)
+	if res.Fallback {
+		fmt.Fprintf(os.Stderr, "✔ installed (background mode)\n"+
+			"  no systemd --user / launchd here, so `tunn node` runs detached (log: %s)\n"+
+			"  survives this shell/logout · does NOT survive a container restart\n"+
+			"  to also survive a restart, start it from your entrypoint / startup hook:\n"+
+			"    %s\n"+
+			"  `ssh %s+<node>` runs: %s\n"+
+			"  re-install without prompts: %s\n",
+			filepath.Join(cfg.CacheDir, "tunn.log"), res.Command, node.RelayHost(cfg.Server), what, reinstall)
+		return
+	}
+	fmt.Fprintf(os.Stderr, "✔ installed %s\n  starts at login · reconnects automatically\n  `ssh %s+<node>` runs: %s\n  re-install without prompts: %s\n", res.Path, node.RelayHost(cfg.Server), what, reinstall)
 }
 
 // runNode runs the node loop in the foreground: it is what the installed

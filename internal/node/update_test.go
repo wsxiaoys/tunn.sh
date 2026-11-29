@@ -1,9 +1,12 @@
 package node
 
 import (
+	"context"
+	"os"
+	"path/filepath"
+	"slices"
 	"strings"
 	"testing"
-	"time"
 )
 
 func TestSelfBuildIsSha256(t *testing.T) {
@@ -13,77 +16,95 @@ func TestSelfBuildIsSha256(t *testing.T) {
 	}
 }
 
+// Only the update-managed $cache/tunn binary self-upgrades: a dev, test or
+// package-managed binary outside it is never clobbered, and any official
+// install (systemd, launchd, the detached fallback, Docker CMD, --foreground)
+// upgrades uniformly — no TUNN_DAEMON marker needed.
 func TestUpgradeAvailable(t *testing.T) {
-	saved := selfBuild
-	t.Cleanup(func() { selfBuild = saved })
+	savedBuild, savedExec := selfBuild, execPath
+	t.Cleanup(func() { selfBuild, execPath = savedBuild, savedExec })
 	selfBuild = func() string { return "aaaa" }
+	t.Setenv("TUNN_NO_SYNC", "")
 
-	t.Setenv(daemonEnv, "1")
-	if !upgradeAvailable("bbbb") {
-		t.Error("a daemon should upgrade when the served build differs")
+	cache := filepath.Join(t.TempDir(), "cache")
+	if err := os.MkdirAll(cache, 0o755); err != nil {
+		t.Fatal(err)
 	}
-	if upgradeAvailable("aaaa") {
+	if resolved, err := filepath.EvalSymlinks(cache); err == nil {
+		cache = resolved
+	}
+	bin := filepath.Join(cache, "tunn")
+	if err := os.WriteFile(bin, []byte("x"), 0o755); err != nil {
+		t.Fatal(err)
+	}
+
+	// A binary outside $cache/tunn must never self-upgrade.
+	execPath = func() (string, error) { return "/usr/bin/tunn", nil }
+	if upgradeAvailable(Config{CacheDir: cache}, "bbbb") {
+		t.Error("a binary outside $cache/tunn must not self-upgrade")
+	}
+
+	// The $cache/tunn binary upgrades when the served build differs.
+	execPath = func() (string, error) { return bin, nil }
+	if !upgradeAvailable(Config{CacheDir: cache}, "bbbb") {
+		t.Error("the $cache/tunn binary should upgrade when the served build differs")
+	}
+	if upgradeAvailable(Config{CacheDir: cache}, "aaaa") {
 		t.Error("a matching build must not upgrade")
 	}
-	if upgradeAvailable("") {
+	if upgradeAvailable(Config{CacheDir: cache}, "") {
 		t.Error("no served build must not upgrade")
 	}
-	t.Setenv(daemonEnv, "")
-	if upgradeAvailable("bbbb") {
-		t.Error("a foreground connect must never upgrade itself")
+	t.Setenv("TUNN_NO_SYNC", "1")
+	if upgradeAvailable(Config{CacheDir: cache}, "bbbb") {
+		t.Error("TUNN_NO_SYNC must disable self-upgrade")
 	}
 }
 
-func TestReinstallCommand(t *testing.T) {
-	for _, c := range []struct {
-		cfg  Config
-		want string
-	}{
-		{Config{SSH: []string{"ssh", "-i", "/k k"}, Server: "tunn.sh"},
-			`'ssh' '-i' '/k k' 'tunn.sh' 'connect' | sh`},
-		{Config{SSH: []string{"ssh"}, Server: "tunn.sh", Shell: "herdr"},
-			`'ssh' 'tunn.sh' 'connect' '--shell' 'herdr' | sh`},
-		{Config{SSH: []string{"ssh"}, Server: "tunn.sh", Shell: "herdr --session work"},
-			`'ssh' 'tunn.sh' 'connect' '--shell' 'herdr --session work' | sh`},
-	} {
-		if got := reinstallCommand(c.cfg); got != c.want {
-			t.Errorf("reinstallCommand = %s, want %s", got, c.want)
-		}
+// selfUpgrade downloads the served build, then re-execs $cache/tunn in place.
+func TestSelfUpgradeReExec(t *testing.T) {
+	savedDl, savedExec := downloadClient, execSelf
+	t.Cleanup(func() { downloadClient, execSelf = savedDl, savedExec })
+	dir := t.TempDir()
+
+	var gotWant string
+	downloadClient = func(_ context.Context, _ Config, want string) error {
+		gotWant = want
+		return nil
+	}
+	var gotBin string
+	var gotArgv []string
+	execSelf = func(bin string, argv, _ []string) error {
+		gotBin, gotArgv = bin, argv
+		return nil // exec "fails" here, so selfUpgrade returns for the assertions
+	}
+
+	cfg := Config{CacheDir: dir, Server: "tunn.sh"}
+	if err := selfUpgrade(cfg, "bbbb"); err != nil {
+		t.Fatalf("selfUpgrade: %v", err)
+	}
+	if gotWant != "bbbb" {
+		t.Errorf("download want = %q, want %q", gotWant, "bbbb")
+	}
+	if want := filepath.Join(dir, "tunn"); gotBin != want {
+		t.Errorf("exec bin = %q, want %q", gotBin, want)
+	}
+	if !slices.Equal(gotArgv, os.Args) {
+		t.Errorf("exec argv = %v, want os.Args %v", gotArgv, os.Args)
 	}
 }
 
-// A clean exit from the bootstrapper does NOT mean this process was replaced:
-// `connect` only rewrites the unit and exits 0. The loop must retry
-// rather than go stale on the old build (the macOS daemon bug).
-func TestReinstallLoopRetriesCleanExit(t *testing.T) {
-	done := make(chan struct{})
-	var runs int
-	var retries []error
-	var waits []time.Duration
-	run := func() error {
-		runs++
-		if runs == 3 {
-			close(done)
-		}
-		return nil // clean exit: nothing replaced us
+// A download failure must not exec: the node keeps running on the old build.
+func TestSelfUpgradeDownloadError(t *testing.T) {
+	savedDl, savedExec := downloadClient, execSelf
+	t.Cleanup(func() { downloadClient, execSelf = savedDl, savedExec })
+	downloadClient = func(context.Context, Config, string) error { return os.ErrPermission }
+	execSelf = func(string, []string, []string) error {
+		t.Error("exec must not run when the download failed")
+		return nil
 	}
-	reinstallLoop(done, run,
-		func(err error, d time.Duration) { retries = append(retries, err); waits = append(waits, d) },
-		func(time.Duration) {})
-
-	if runs != 3 {
-		t.Fatalf("ran %d times, want 3: a clean exit must be retried", runs)
-	}
-	if len(retries) != 2 {
-		t.Fatalf("retried %d times, want 2", len(retries))
-	}
-	for i, err := range retries {
-		if err != nil {
-			t.Errorf("retry %d: got %v, want nil (a clean exit is not success)", i, err)
-		}
-	}
-	if waits[0] != 2*time.Second || waits[1] != 4*time.Second {
-		t.Errorf("backoff = %v, want [2s 4s]", waits)
+	if err := selfUpgrade(Config{CacheDir: t.TempDir(), Server: "tunn.sh"}, "bbbb"); err == nil {
+		t.Fatal("selfUpgrade should report the download failure")
 	}
 }
 
