@@ -116,6 +116,18 @@ type Config struct {
 	// central relay fallback starts (0 = DefaultPeerRelayWindow).
 	PeerRelayWindow time.Duration
 
+	// UpgradeDelay is how long the background path upgrade waits after landing
+	// on the relay before its first probe (0 = DefaultUpgradeDelay).
+	UpgradeDelay time.Duration
+	// UpgradeWindow bounds one background upgrade race (0 = DefaultUpgradeWindow).
+	UpgradeWindow time.Duration
+	// UpgradeBackoff is the retry schedule after a failed upgrade probe; the
+	// last entry repeats (0 = DefaultUpgradeBackoff).
+	UpgradeBackoff []time.Duration
+	// UpgradeCooldown is the re-arm delay after the session is detached when a
+	// probe is due (0 = DefaultUpgradeCooldown).
+	UpgradeCooldown time.Duration
+
 	// RelayTransport overrides the relay-side transport. Nil selects the
 	// desktop default (stock ssh, sshCLI); the embedded app bridge sets an
 	// in-process golang.org/x/crypto/ssh transport (RelayClient) instead.
@@ -187,6 +199,13 @@ type runner struct {
 	attempts []*attempt
 	chosen   atomic.Pointer[winner]
 	count    counter
+
+	// raceMu serializes transport races (the resume reconnect and the
+	// background path upgrade) so they never share the one-shot race state.
+	raceMu sync.Mutex
+	// upgraded is set once a background upgrade has moved the session off the
+	// relay, so the upgrade loop stops probing.
+	upgraded atomic.Bool
 
 	// resumeMode is set once the punch has confirmed the node supports the
 	// resume engine: the caller then holds its stdio with a resume.Client and
@@ -268,6 +287,9 @@ func (c *counter) maybeDone() {
 type winner struct {
 	kind string
 	rw   duplex
+	// rtt is the candidate path's measured latency (QUIC handshake + direct
+	// preface), used by the background upgrade's speed-selection policy.
+	rtt time.Duration
 }
 
 type attempt struct {
@@ -503,6 +525,14 @@ func (r *runner) callerCandidates(srflx *proto.Candidate) []proto.Candidate {
 // window → relay fallback. The first path to become ready wins and every other
 // attempt is closed.
 func (r *runner) race(ctx context.Context, p peer) (*winner, error) {
+	return r.raceMode(ctx, p, true)
+}
+
+// raceMode is race with an explicit relay policy: allowRelay false omits the
+// central relay fallback (the background upgrade races only direct and peer
+// relay paths, since the session already rides the relay) and lets the caller's
+// bounded context end the race instead of a relay-start signal.
+func (r *runner) raceMode(ctx context.Context, p peer, allowRelay bool) (*winner, error) {
 	ctx, cancelAll := context.WithCancel(ctx)
 	defer cancelAll()
 	ch := make(chan *winner, 8)
@@ -561,7 +591,9 @@ func (r *runner) race(ctx context.Context, p peer) (*winner, error) {
 				return
 			}
 		}
-		r.startRelay(ctx, ch)
+		if allowRelay {
+			r.startRelay(ctx, ch)
+		}
 	}()
 
 	select {
@@ -708,6 +740,7 @@ func (r *runner) probeQUIC(ctx context.Context, a *attempt, c proto.Candidate, k
 		r.dbg("probe %s: %v", c.Host, err)
 		return
 	}
+	start := time.Now()
 	qconn, err := r.tr.Dial(ctx, addr, tlsx, &quic.Config{MaxIdleTimeout: 60 * time.Second, KeepAlivePeriod: 25 * time.Second})
 	if err != nil {
 		r.dbg("probe %s: dial: %v", c.Host, err)
@@ -740,7 +773,7 @@ func (r *runner) probeQUIC(ctx context.Context, a *attempt, c proto.Candidate, k
 		return
 	}
 	_ = st.SetDeadline(time.Time{})
-	w := &winner{kind: kind, rw: &quicPipe{st: st, conn: qconn}}
+	w := &winner{kind: kind, rw: &quicPipe{st: st, conn: qconn}, rtt: time.Since(start)}
 	if !r.chosen.CompareAndSwap(nil, w) {
 		_ = w.rw.Close()
 		return
@@ -932,6 +965,12 @@ func (r *runner) pipeResume(ctx context.Context, w *winner) error {
 		return ctx.Err()
 	}
 
+	// Landed on the relay in resume mode: probe in the background for a faster
+	// direct or peer-relay path and swap to it seamlessly if one is better.
+	if w.kind == "relay" {
+		r.startUpgrade(rctx, cl)
+	}
+
 	// End the session if the caller's context is cancelled, so the byte pipe
 	// and Run unblock instead of lingering on an idle-but-live transport.
 	go func() {
@@ -956,6 +995,8 @@ func (r *runner) pipeResume(ctx context.Context, w *winner) error {
 // the same UDP socket, so the caller's NAT mapping is reused.
 func (r *runner) redial(ctx context.Context) (net.Conn, error) {
 	r.dbg("resume: transport dropped; reconnecting")
+	r.raceMu.Lock()
+	defer r.raceMu.Unlock()
 	r.token = newToken()
 	r.resetRace()
 	p, err := r.learn(ctx)
@@ -981,6 +1022,8 @@ func (r *runner) redial(ctx context.Context) (net.Conn, error) {
 		return nil, err
 	}
 	r.dbg("resume: reattached over %s", w.kind)
+	// A fall back to the relay re-arms the background upgrade.
+	r.upgraded.Store(w.kind != "relay")
 	return newTransportConn(w.rw), nil
 }
 

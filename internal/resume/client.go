@@ -32,6 +32,18 @@ type Client struct {
 	opened    bool
 	ready     chan struct{}
 	readyOnce sync.Once
+
+	// swapMu serializes live transport swaps against each other and against the
+	// reconnect handshake, and guards the swapCh handoff to the Run loop.
+	swapMu sync.Mutex
+	swapCh chan *swapConn
+}
+
+// swapConn is a freshly reattached transport handed by SwapTransport to the Run
+// loop, which starts serving it.
+type swapConn struct {
+	tr net.Conn
+	br *bufio.Reader
 }
 
 // NewClient creates a client session. cfg may be zero; ClientDefaults fills it.
@@ -52,6 +64,7 @@ func NewClient(dial DialFunc, cfg Config) (*Client, error) {
 		s:      newSession(id, secret, cfg, roleClient),
 		dial:   dial,
 		ready:  make(chan struct{}),
+		swapCh: make(chan *swapConn, 1),
 	}, nil
 }
 
@@ -93,14 +106,14 @@ func (c *Client) Run(ctx context.Context) error {
 
 		tr, derr := c.dial()
 		if derr == nil {
+			c.swapMu.Lock()
 			br, herr := c.handshake(tr)
+			c.swapMu.Unlock()
 			if herr == nil {
 				attempt = 0
 				graceStart = time.Time{}
 				c.readyOnce.Do(func() { close(c.ready) })
-				gen := c.s.genOf()
-				c.startWatchdog(tr, gen)
-				c.s.serve(tr, br, gen)
+				c.serveTransport(tr, br)
 				if c.s.isClosed() {
 					return c.s.closeErrOf()
 				}
@@ -161,43 +174,69 @@ func isFatal(err error) bool {
 // installs the transport generation. On success it returns the buffered reader
 // (shared with the read loop so no bytes are lost) and the session is connected.
 func (c *Client) handshake(tr net.Conn) (*bufio.Reader, error) {
+	if !c.opened {
+		return c.open(tr)
+	}
+	return c.reattach(tr)
+}
+
+// setHandshakeDeadline bounds a handshake's I/O when configured.
+func (c *Client) setHandshakeDeadline(tr net.Conn) {
 	if c.cfg.HandshakeTimeout > 0 {
 		_ = tr.SetDeadline(time.Now().Add(c.cfg.HandshakeTimeout))
 	}
-	br := bufio.NewReader(tr)
-	if err := writeMagic(tr); err != nil {
-		tr.Close()
-		return nil, err
-	}
+}
+
+// open performs the first OPEN of the session: it writes the magic, presents
+// the session id and secret, and installs the transport.
+func (c *Client) open(tr net.Conn) (*bufio.Reader, error) {
+	c.setHandshakeDeadline(tr)
 	fail := func(err error) (*bufio.Reader, error) {
 		tr.Close()
 		return nil, err
 	}
-
-	if !c.opened {
-		payload := make([]byte, 0, SidLen+SecretLen)
-		payload = append(payload, c.sid[:]...)
-		payload = append(payload, c.secret...)
-		if err := writeFrame(tr, frameOpen, payload); err != nil {
-			return fail(err)
-		}
-		typ, pl, err := readFrame(br)
-		if err != nil {
-			return fail(err)
-		}
-		if typ == frameInvalid {
-			return fail(invalidFrom(pl))
-		}
-		if typ != frameOK {
-			return fail(errBadFrame)
-		}
-		c.opened = true
-		_ = tr.SetDeadline(time.Time{})
-		c.s.setOpen(tr)
-		return br, nil
+	br := bufio.NewReader(tr)
+	if err := writeMagic(tr); err != nil {
+		return fail(err)
 	}
+	payload := make([]byte, 0, SidLen+SecretLen)
+	payload = append(payload, c.sid[:]...)
+	payload = append(payload, c.secret...)
+	if err := writeFrame(tr, frameOpen, payload); err != nil {
+		return fail(err)
+	}
+	typ, pl, err := readFrame(br)
+	if err != nil {
+		return fail(err)
+	}
+	if typ == frameInvalid {
+		return fail(invalidFrom(pl))
+	}
+	if typ != frameOK {
+		return fail(errBadFrame)
+	}
+	c.opened = true
+	_ = tr.SetDeadline(time.Time{})
+	c.s.setOpen(tr)
+	return br, nil
+}
 
-	// REATTACH.
+// reattach performs the tunnres! REATTACH challenge-response on tr and, on
+// success, installs tr as the session's transport (bumping the generation and
+// scheduling the previous transport's close). It never disturbs the currently
+// active transport until the peer has authenticated us: every failure closes
+// only tr. It is used both by the reconnect loop and by SwapTransport's live
+// transport handoff.
+func (c *Client) reattach(tr net.Conn) (*bufio.Reader, error) {
+	c.setHandshakeDeadline(tr)
+	fail := func(err error) (*bufio.Reader, error) {
+		tr.Close()
+		return nil, err
+	}
+	br := bufio.NewReader(tr)
+	if err := writeMagic(tr); err != nil {
+		return fail(err)
+	}
 	_, _, recv := c.s.offsets()
 	payload := make([]byte, 0, SidLen+8)
 	payload = append(payload, c.sid[:]...)
@@ -237,6 +276,107 @@ func (c *Client) handshake(tr net.Conn) (*bufio.Reader, error) {
 	}
 	_ = tr.SetDeadline(time.Time{})
 	return br, nil
+}
+
+// serveTransport serves tr and any transports swapped in for it, until the
+// transport detaches for real or the session closes. A live swap (SwapTransport)
+// supersedes the current generation; when that happens, serve returns and the
+// new transport handed over on swapCh is served instead, so no reconnect is
+// attempted and the caller sees no interruption.
+func (c *Client) serveTransport(tr net.Conn, br *bufio.Reader) {
+	for {
+		gen := c.s.genOf()
+		c.startWatchdog(tr, gen)
+		c.s.serve(tr, br, gen)
+		sc := c.takeSwap()
+		if sc == nil {
+			return
+		}
+		tr, br = sc.tr, sc.br
+	}
+}
+
+// takeSwap returns a transport handed over by SwapTransport, if one is pending.
+// It takes swapMu so it cannot observe a swap's generation bump before its
+// handoff is queued.
+func (c *Client) takeSwap() *swapConn {
+	c.swapMu.Lock()
+	defer c.swapMu.Unlock()
+	select {
+	case sc := <-c.swapCh:
+		return sc
+	default:
+		return nil
+	}
+}
+
+// Connected reports whether the session currently has a live transport.
+func (c *Client) Connected() bool { return c.s.isConnected() }
+
+// LastRTT returns the most recent PING/PONG round-trip sample and whether one
+// has been recorded yet.
+func (c *Client) LastRTT() (time.Duration, bool) { return c.s.rttOf() }
+
+// SampleRTT sends a PING and waits for the next PONG, returning a current
+// round-trip measurement. It is used by the caller's background path upgrade to
+// get a live relay RTT before deciding whether a candidate path is worth
+// switching to.
+func (c *Client) SampleRTT(ctx context.Context) (time.Duration, bool) {
+	if ctx == nil {
+		ctx = context.Background()
+	}
+	// Drop any stale sample so the wait below is satisfied by our own ping.
+	select {
+	case <-c.s.rttCh:
+	default:
+	}
+	c.s.queuePing()
+	select {
+	case d := <-c.s.rttCh:
+		return d, true
+	case <-ctx.Done():
+		return 0, false
+	case <-c.s.done:
+		return 0, false
+	}
+}
+
+// SwapTransport performs a live transport handoff: it runs the REATTACH
+// authentication on newTr while the current transport stays live, and only once
+// the peer has authenticated us does it install newTr (superseding and closing
+// the old transport). The incoming read loop is frozen at a frame boundary
+// first, so the receive offset reported to the peer is exactly the offset the
+// read loop resumes from: no byte is dropped and none is replayed twice. A
+// failed handshake or a detached session closes newTr and leaves the live
+// transport untouched.
+func (c *Client) SwapTransport(ctx context.Context, newTr net.Conn) error {
+	c.swapMu.Lock()
+	defer c.swapMu.Unlock()
+	if ctx != nil && ctx.Err() != nil {
+		_ = newTr.Close()
+		return ctx.Err()
+	}
+	if c.s.isClosed() {
+		_ = newTr.Close()
+		return ErrClosed
+	}
+	if !c.s.freeze(c.s.genOf()) {
+		// No live transport to hand off from (already detached or superseded):
+		// let the reconnect loop own recovery instead of swapping.
+		_ = newTr.Close()
+		return errors.New("resume: no live transport to swap")
+	}
+	br, err := c.reattach(newTr)
+	if err != nil {
+		c.s.unfreeze()
+		return err
+	}
+	// reattach installed newTr and scheduled the old transport's close. Wake the
+	// frozen read loop (it returns because its generation is now stale); the Run
+	// loop starts serving the new transport.
+	c.s.unfreeze()
+	c.swapCh <- &swapConn{tr: newTr, br: br}
+	return nil
 }
 
 // invalidFrom maps a frameInvalid reason to an error. Busy/limit rejections are

@@ -702,3 +702,121 @@ func TestAddrStrings(t *testing.T) {
 	_ = cl.Conn().LocalAddr().String()
 	_ = cl.Conn().RemoteAddr().String()
 }
+
+// TestSwapTransportByteExact proves a live transport swap is seamless: with
+// both directions streaming at full speed, SwapTransport hands the session to a
+// fresh transport mid-transfer and every byte arrives exactly once, in order,
+// with the logical session never closing.
+func TestSwapTransportByteExact(t *testing.T) {
+	h, cl, sc, _ := connect(t, ServerDefaults(), ClientDefaults())
+	cc := cl.Conn()
+
+	// Prime both directions so both replay buffers hold sent history.
+	a := pattern(0, 20000)
+	if _, err := cc.Write(a); err != nil {
+		t.Fatal(err)
+	}
+	if got := readN(t, sc, len(a)); !bytes.Equal(got, a) {
+		t.Fatal("prime client->server mismatch")
+	}
+	s := pattern(5000, 30000)
+	if _, err := sc.Write(s); err != nil {
+		t.Fatal(err)
+	}
+	if got := readN(t, cc, len(s)); !bytes.Equal(got, s) {
+		t.Fatal("prime server->client mismatch")
+	}
+
+	// A fresh transport for the live swap.
+	ntr, err := h.dial()
+	if err != nil {
+		t.Fatal(err)
+	}
+
+	// Stream both directions while the swap happens.
+	cData := pattern(300000, 400000)
+	sData := pattern(600000, 400000)
+	gotC := make(chan []byte, 1)
+	gotS := make(chan []byte, 1)
+	go func() { x, _ := readNErr(sc, len(cData)); gotC <- x }()
+	go func() { x, _ := readNErr(cc, len(sData)); gotS <- x }()
+
+	var wg sync.WaitGroup
+	wg.Add(2)
+	go func() { defer wg.Done(); _, _ = cc.Write(cData) }()
+	go func() { defer wg.Done(); _, _ = sc.Write(sData) }()
+
+	time.Sleep(5 * time.Millisecond) // let bytes reach the wire before the swap
+	if err := cl.SwapTransport(context.Background(), ntr); err != nil {
+		t.Fatalf("SwapTransport: %v", err)
+	}
+	wg.Wait()
+
+	select {
+	case x := <-gotC:
+		if !bytes.Equal(x, cData) {
+			t.Fatal("client->server bytes dropped or duplicated across the swap")
+		}
+	case <-time.After(20 * time.Second):
+		t.Fatal("timed out reading client->server bytes after the swap")
+	}
+	select {
+	case x := <-gotS:
+		if !bytes.Equal(x, sData) {
+			t.Fatal("server->client bytes dropped or duplicated across the swap")
+		}
+	case <-time.After(20 * time.Second):
+		t.Fatal("timed out reading server->client bytes after the swap")
+	}
+	if cl.s.isClosed() {
+		t.Fatalf("session closed across a live swap: %v", cl.s.closeErrOf())
+	}
+	if n := h.m.SessionCount(); n != 1 {
+		t.Fatalf("node holds %d sessions, want 1 (a swap reattaches, it does not open a new session)", n)
+	}
+}
+
+// TestSwapTransportFailureKeepsLiveTransport proves a failed swap closes only
+// the candidate transport and leaves the live session completely undisturbed:
+// the session keeps delivering bytes afterwards.
+func TestSwapTransportFailureKeepsLiveTransport(t *testing.T) {
+	h, cl, sc, _ := connect(t, ServerDefaults(), ClientDefaults())
+	cc := cl.Conn()
+
+	// A candidate whose peer end is already dead: the handshake fails.
+	bad, peer := net.Pipe()
+	_ = peer.Close()
+	if err := cl.SwapTransport(context.Background(), bad); err == nil {
+		t.Fatal("SwapTransport succeeded on a dead candidate transport")
+	}
+	if !cl.Connected() {
+		t.Fatal("a failed swap detached the live session")
+	}
+
+	// The live transport still round-trips.
+	a := pattern(11, 40000)
+	if _, err := cc.Write(a); err != nil {
+		t.Fatal(err)
+	}
+	if got := readN(t, sc, len(a)); !bytes.Equal(got, a) {
+		t.Fatal("live transport broken after a failed swap")
+	}
+	if n := h.m.SessionCount(); n != 1 {
+		t.Fatalf("node holds %d sessions, want 1", n)
+	}
+}
+
+// TestSampleRTTAndLastRTT proves the PING/PONG round-trip is measured and
+// exposed both as an on-demand sample and as the last recorded value.
+func TestSampleRTTAndLastRTT(t *testing.T) {
+	_, cl, _, _ := connect(t, ServerDefaults(), ClientDefaults())
+	ctx, cancel := context.WithTimeout(context.Background(), 3*time.Second)
+	defer cancel()
+	d, ok := cl.SampleRTT(ctx)
+	if !ok || d <= 0 {
+		t.Fatalf("SampleRTT = %v,%v; want a positive sample", d, ok)
+	}
+	if got, ok2 := cl.LastRTT(); !ok2 || got <= 0 {
+		t.Fatalf("LastRTT = %v,%v; want the recorded sample", got, ok2)
+	}
+}

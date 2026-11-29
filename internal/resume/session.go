@@ -190,6 +190,20 @@ type session struct {
 	lastRecv   time.Time
 	detachedAt time.Time
 
+	// lastPingSent is when the most recent PING frame was written; a PONG
+	// completing it yields an RTT sample (used by the caller's background path
+	// upgrade). rtt/haveRTT hold the latest sample and rttCh fans each new
+	// sample out to SampleRTT waiters.
+	lastPingSent time.Time
+	rtt          time.Duration
+	haveRTT      bool
+	rttCh        chan time.Duration
+
+	// frozen implements the live-swap freeze: while frozen the read loop parks
+	// at a frame boundary (holding the frame it read) so a handoff can read a
+	// stable receive offset.
+	frozen bool
+
 	owner string
 
 	readDeadline  time.Time
@@ -213,6 +227,7 @@ func newSession(id SID, secret []byte, cfg Config, r role) *session {
 		cfg:    cfg,
 		wake:   make(chan struct{}),
 		done:   make(chan struct{}),
+		rttCh:  make(chan time.Duration, 1),
 	}
 }
 
@@ -344,7 +359,9 @@ func (s *session) sendFrame(tr net.Conn, gen uint64, typ byte, payload []byte) e
 
 // readLoop consumes frames from one transport until it fails or the session
 // ends, then detaches. br is shared with the handshake so buffered bytes are not
-// lost.
+// lost. While the session is frozen for a live transport swap it parks at a
+// frame boundary, holding the frame it has read unprocessed so the receive
+// offset the swap reports is exactly the offset the read loop will resume from.
 func (s *session) readLoop(tr net.Conn, br *bufio.Reader, gen uint64) {
 	defer s.detach(gen)
 	for {
@@ -353,7 +370,18 @@ func (s *session) readLoop(tr net.Conn, br *bufio.Reader, gen uint64) {
 			return
 		}
 		s.mu.Lock()
+		for s.frozen && !s.closed && s.gen == gen {
+			wake := s.wake
+			s.mu.Unlock()
+			select {
+			case <-wake:
+			case <-s.done:
+			}
+			s.mu.Lock()
+		}
 		if s.gen != gen || s.closed {
+			// Superseded by a swap (the held frame will be replayed by the peer
+			// on the new transport) or terminated.
 			s.mu.Unlock()
 			return
 		}
@@ -368,6 +396,7 @@ func (s *session) readLoop(tr net.Conn, br *bufio.Reader, gen uint64) {
 			s.queueLocked(frame{typ: framePong})
 			s.mu.Unlock()
 		case framePong:
+			s.notePongLocked()
 			s.mu.Unlock()
 		case frameClose:
 			s.mu.Unlock()
@@ -376,6 +405,49 @@ func (s *session) readLoop(tr net.Conn, br *bufio.Reader, gen uint64) {
 		default:
 			s.mu.Unlock()
 		}
+	}
+}
+
+// freeze stops the read loop from consuming further incoming frames, so the
+// receive offset a live reattach reports is stable and matches the offset the
+// read loop resumes from: the peer replays from it with no gap and no
+// duplication. It returns false when the generation is already superseded or the
+// session ended. The write loop keeps running: the outgoing offset is reconciled
+// by the reattach's peer receive offset, so only the incoming direction freezes.
+func (s *session) freeze(gen uint64) bool {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	if s.closed || s.gen != gen || !s.connected {
+		return false
+	}
+	s.frozen = true
+	s.lastRecv = time.Now() // keep the watchdog from severing the frozen transport
+	s.broadcastLocked()
+	return true
+}
+
+// unfreeze resumes a frozen read loop (a no-op when it is not frozen). It is
+// called on both the success and failure exits of a live swap.
+func (s *session) unfreeze() {
+	s.mu.Lock()
+	s.frozen = false
+	s.broadcastLocked()
+	s.mu.Unlock()
+}
+
+// notePongLocked records the round-trip of the outstanding PING (mu must be
+// held) and fans the sample out to any SampleRTT waiter.
+func (s *session) notePongLocked() {
+	if s.lastPingSent.IsZero() {
+		return
+	}
+	d := time.Since(s.lastPingSent)
+	s.lastPingSent = time.Time{}
+	s.rtt = d
+	s.haveRTT = true
+	select {
+	case s.rttCh <- d:
+	default:
 	}
 }
 
@@ -398,6 +470,9 @@ func (s *session) writeLoop(tr net.Conn, gen uint64) {
 		if len(s.pending) > 0 {
 			f := s.pending[0]
 			s.pending = s.pending[1:]
+			if f.typ == framePing {
+				s.lastPingSent = time.Now()
+			}
 			s.mu.Unlock()
 			err := s.sendFrame(tr, gen, f.typ, f.payload)
 			if f.typ == frameClose {
@@ -427,6 +502,13 @@ func (s *session) writeLoop(tr net.Conn, gen uint64) {
 		}
 
 		s.mu.Lock()
+		if s.gen != gen {
+			// A live swap superseded this transport while the chunk was in
+			// flight; the new generation owns sentOffset now, so do not advance
+			// it (doing so would skip bytes the peer still needs replayed).
+			s.mu.Unlock()
+			return
+		}
 		s.sentOffset += uint64(n)
 		s.trimLocked()
 		s.broadcastLocked()
@@ -607,6 +689,21 @@ func (s *session) connectedAndGen() (bool, uint64) {
 	s.mu.Lock()
 	defer s.mu.Unlock()
 	return s.connected, s.gen
+}
+
+// isConnected reports whether the session currently has a live transport.
+func (s *session) isConnected() bool {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	return s.connected && !s.closed
+}
+
+// rttOf returns the most recent PING/PONG round-trip sample and whether one has
+// been recorded yet.
+func (s *session) rttOf() (time.Duration, bool) {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	return s.rtt, s.haveRTT
 }
 
 // lastRecvTime returns the time the last frame was received.
