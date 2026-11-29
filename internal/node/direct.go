@@ -192,8 +192,9 @@ type directLink struct {
 	mu    sync.Mutex
 	srflx *proto.Candidate // nil when absent or symmetric NAT
 
-	ctrlMu sync.Mutex
-	ctrl   *proto.Conn // active control stream, for a live candidates refresh
+	ctrlMu         sync.Mutex
+	ctrl           *proto.Conn // active control stream, for a live candidates refresh
+	pendingPublish bool        // srflx changed while ctrl was nil (e.g. during hello↔welcome)
 
 	punchMu   sync.Mutex
 	punchSeen map[string]chan struct{}
@@ -291,28 +292,41 @@ func (d *directLink) candidates() []proto.Candidate {
 }
 
 // setControl records the active control stream (or clears it on disconnect) so
-// a STUN-driven candidate change can be pushed without reconnecting.
+// a STUN-driven candidate change can be pushed without reconnecting. If a
+// refresh happened while ctrl was nil (e.g. during the hello↔welcome RTT), it
+// flushes immediately so the new srflx is not lost until the next change.
 func (d *directLink) setControl(c *proto.Conn) {
 	if d == nil {
 		return
 	}
 	d.ctrlMu.Lock()
 	d.ctrl = c
+	flush := c != nil && d.pendingPublish
+	if flush {
+		d.pendingPublish = false
+	}
 	d.ctrlMu.Unlock()
+	if flush {
+		d.publish()
+	}
 }
 
 // publish pushes the current candidate set over the active control stream, if
-// any. A no-op before the first connect or after a disconnect.
+// any. If called before the control stream is installed, it marks a pending
+// flush so setControl sends it once the handshake completes.
 func (d *directLink) publish() {
 	if d == nil {
 		return
 	}
 	d.ctrlMu.Lock()
 	c := d.ctrl
-	d.ctrlMu.Unlock()
 	if c == nil {
+		d.pendingPublish = true
+		d.ctrlMu.Unlock()
 		return
 	}
+	d.pendingPublish = false
+	d.ctrlMu.Unlock()
 	if err := c.Send(proto.Msg{Type: proto.TypeCandidates, Candidates: d.candidates()}); err != nil {
 		fmt.Fprintf(d.log, "tunn.sh: candidates refresh: %v\n", err)
 	}
@@ -531,6 +545,14 @@ type quicStreamConn struct {
 
 func (c *quicStreamConn) LocalAddr() net.Addr  { return c.conn.LocalAddr() }
 func (c *quicStreamConn) RemoteAddr() net.Addr { return c.conn.RemoteAddr() }
+
+// Close terminates both directions of the QUIC stream (quic.Stream.Close alone
+// only closes the write side, leaving a blocked Read open against a stalled
+// revoked peer).
+func (c *quicStreamConn) Close() error {
+	c.Stream.CancelRead(0)
+	return c.Stream.Close()
+}
 
 // selfSignedCert builds an in-memory TLS certificate whose key is the node's
 // ed25519 host key, so a caller can pin the QUIC cert against the host_key it
