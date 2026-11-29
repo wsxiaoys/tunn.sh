@@ -157,20 +157,49 @@ func connectNode(t *testing.T, m *mesh.Mesh, key string, streams []string) *node
 				if err != nil {
 					return
 				}
-				for {
-					typ, p, err := c.ReadFrame()
-					if err != nil {
-						return
-					}
-					if typ == webproto.FrameData {
-						c.WriteFrame(webproto.FrameData, append([]byte("echo:"), p...))
-					}
-				}
+				serveFakeWeb(c)
 			}()
 		}
 	}()
 	t.Cleanup(func() { sess.Close() })
 	return &node{sess: sess, hk: hk}
+}
+
+// serveFakeWeb is the node half of the web protocol, minimally: it accepts the
+// nested yamux session every browser opens (FrameMux) and echoes FrameData on
+// each stream, so a test client sees its frames come back.
+func serveFakeWeb(c *webnoise.Conn) {
+	typ, _, err := c.ReadFrame()
+	if err != nil || typ != webproto.FrameMux {
+		return
+	}
+	cfg := yamux.DefaultConfig()
+	cfg.LogOutput = io.Discard
+	cfg.EnableKeepAlive = false
+	sess, err := yamux.Server(&webproto.ByteStream{FC: c}, cfg)
+	if err != nil {
+		return
+	}
+	defer sess.Close()
+	for {
+		st, err := sess.Accept()
+		if err != nil {
+			return
+		}
+		go func() {
+			defer st.Close()
+			fc := &webproto.StreamFrames{RW: st}
+			for {
+				typ, p, err := fc.ReadFrame()
+				if err != nil {
+					return
+				}
+				if typ == webproto.FrameData {
+					_ = fc.WriteFrame(webproto.FrameData, append([]byte("echo:"), p...))
+				}
+			}
+		}()
+	}
 }
 
 func TestPairRoomRevoke(t *testing.T) {

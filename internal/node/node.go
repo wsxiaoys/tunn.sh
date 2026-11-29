@@ -202,7 +202,7 @@ func handshake(sess *yamux.Session, cfg Config, srv *innerServer, connected *boo
 		HostKey:  srv.hostKeyString(),
 		Platform: runtime.GOOS + "/" + runtime.GOARCH,
 		Shell:    cfg.Shell,
-		Streams:  []string{proto.StreamSSH, proto.StreamWeb, proto.StreamMux},
+		Streams:  []string{proto.StreamSSH, proto.StreamWeb},
 	}); err != nil {
 		return err
 	}

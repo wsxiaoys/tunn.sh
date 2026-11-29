@@ -8,12 +8,14 @@ import (
 	"crypto/ed25519"
 	"errors"
 	"fmt"
+	"io"
 	"net"
 	"net/http"
 	"strings"
 
 	"github.com/coder/websocket"
 	"github.com/coder/websocket/wsjson"
+	"github.com/hashicorp/yamux"
 	gossh "golang.org/x/crypto/ssh"
 
 	"tunn.sh/internal/webnoise"
@@ -128,9 +130,10 @@ func (c *Control) Next(ctx context.Context) (webproto.Msg, error) {
 func (c *Control) Close() { c.c.Close(websocket.StatusNormalClosure, "") }
 
 // Terminal is an open web terminal. Read frames from Frames (closed when
-// the session ends); write with WriteFrame.
+// the session ends); write with WriteFrame. Its frames ride one stream of the
+// session's nested yamux session (webproto.FrameMux), as the page's do.
 type Terminal struct {
-	*webnoise.Conn
+	fc     webproto.FrameConn
 	ws     *websocket.Conn
 	nc     net.Conn
 	Frames <-chan Frame
@@ -142,6 +145,13 @@ type Frame struct {
 	Payload []byte
 }
 
+// ReadFrame and WriteFrame speak the web frame protocol on this terminal's
+// yamux stream.
+func (t *Terminal) ReadFrame() (byte, []byte, error) { return t.fc.ReadFrame() }
+func (t *Terminal) WriteFrame(typ byte, payload []byte) error {
+	return t.fc.WriteFrame(typ, payload)
+}
+
 // Close ends the terminal.
 func (t *Terminal) Close() { _ = t.nc.Close() }
 
@@ -151,7 +161,7 @@ func (t *Terminal) pump() {
 	go func() {
 		defer close(ch)
 		for {
-			typ, p, err := t.ReadFrame()
+			typ, p, err := t.fc.ReadFrame()
 			if err != nil {
 				return
 			}
@@ -202,11 +212,30 @@ func (d Device) Open(ctx context.Context, node, hostKey string, size webproto.Si
 		nc.Close()
 		return nil, err
 	}
-	if err := conn.WriteFrame(webproto.FrameOpen, webproto.EncodeSize(size)); err != nil {
+	// Every web terminal is a nested yamux session: FrameMux first, then one
+	// yamux stream per logical stream. The node refuses anything else.
+	if err := conn.WriteFrame(webproto.FrameMux, nil); err != nil {
 		nc.Close()
 		return nil, err
 	}
-	t := &Terminal{Conn: conn, ws: c, nc: nc}
+	cfg := yamux.DefaultConfig()
+	cfg.LogOutput = io.Discard
+	cfg.EnableKeepAlive = false // the client drives yamux pings
+	sess, err := yamux.Client(&webproto.ByteStream{FC: conn}, cfg)
+	if err != nil {
+		nc.Close()
+		return nil, err
+	}
+	stream, err := sess.OpenStream()
+	if err != nil {
+		nc.Close()
+		return nil, err
+	}
+	t := &Terminal{fc: &webproto.StreamFrames{RW: stream}, ws: c, nc: nc}
+	if err := t.WriteFrame(webproto.FrameOpen, webproto.EncodeSize(size)); err != nil {
+		nc.Close()
+		return nil, err
+	}
 	t.pump()
 	return t, nil
 }
