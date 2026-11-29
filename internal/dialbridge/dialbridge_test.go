@@ -1,0 +1,126 @@
+package dialbridge
+
+import (
+	"context"
+	"io"
+	"net"
+	"sync/atomic"
+	"testing"
+
+	"tunn.sh/internal/dial"
+	"tunn.sh/internal/proto"
+)
+
+// fakeTransport stands in for the in-process relay client: its punch answers
+// with no candidates (so the race goes straight to the relay) and its DialRelay
+// dials a local echo server, so the test exercises the proxy's loopback wiring
+// without a node.
+type fakeTransport struct {
+	echoAddr string
+	dialed   atomic.Int32
+}
+
+func (f *fakeTransport) StartPunch(context.Context) (dial.RelayPunch, error) {
+	return fakePunch{}, nil
+}
+
+func (f *fakeTransport) DialRelay(context.Context) (dial.Duplex, error) {
+	f.dialed.Add(1)
+	c, err := net.Dial("tcp", f.echoAddr)
+	if err != nil {
+		return nil, err
+	}
+	return c.(*net.TCPConn), nil // *net.TCPConn has Read/Write/Close/CloseWrite
+}
+
+type fakePunch struct{}
+
+func (fakePunch) Exchange(proto.PunchReq) (proto.PunchResp, error) {
+	return proto.PunchResp{OK: false, Error: "no direct link"}, nil
+}
+func (fakePunch) Close() error { return nil }
+
+// startEcho runs a loopback echo server and returns its address.
+func startEcho(t *testing.T) string {
+	t.Helper()
+	ln, err := net.Listen("tcp", "127.0.0.1:0")
+	if err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(func() { _ = ln.Close() })
+	go func() {
+		for {
+			c, err := ln.Accept()
+			if err != nil {
+				return
+			}
+			go func() {
+				_, _ = io.Copy(c, c)
+				_ = c.Close()
+			}()
+		}
+	}()
+	return ln.Addr().String()
+}
+
+// TestProxyServesRelayPath: a client that connects to the proxy's loopback port
+// gets the relay path end to end — write, half-close, read the echo — proving
+// the proxy pipes its accepted connection through dial.Run.
+func TestProxyServesRelayPath(t *testing.T) {
+	ft := &fakeTransport{echoAddr: startEcho(t)}
+	old := newTransport
+	newTransport = func(Config) dial.RelayTransport { return ft }
+	defer func() { newTransport = old }()
+
+	// A loopback relay makes dial derive "no STUN", so the race does not wait
+	// on a gather the fake transport never performs.
+	p, err := Start(Config{Relay: "127.0.0.1:2222", Target: "tunn.sh+gpu", Port: "22"})
+	if err != nil {
+		t.Fatalf("Start: %v", err)
+	}
+	defer func() { _ = p.Close() }()
+
+	c, err := net.Dial("tcp", p.Addr())
+	if err != nil {
+		t.Fatalf("dial proxy: %v", err)
+	}
+	defer c.Close()
+	if _, err := c.Write([]byte("hi\n")); err != nil {
+		t.Fatalf("write: %v", err)
+	}
+	if err := c.(*net.TCPConn).CloseWrite(); err != nil {
+		t.Fatalf("CloseWrite: %v", err)
+	}
+	got, err := io.ReadAll(c)
+	if err != nil {
+		t.Fatalf("read: %v", err)
+	}
+	if string(got) != "hi\n" {
+		t.Fatalf("echo through proxy = %q, want %q", got, "hi\n")
+	}
+	if ft.dialed.Load() != 1 {
+		t.Fatalf("relay dials = %d, want 1", ft.dialed.Load())
+	}
+}
+
+// TestProxyCloseStopsListener: after Close, the loopback port refuses
+// connections.
+func TestProxyCloseStopsListener(t *testing.T) {
+	ft := &fakeTransport{echoAddr: startEcho(t)}
+	old := newTransport
+	newTransport = func(Config) dial.RelayTransport { return ft }
+	defer func() { newTransport = old }()
+
+	p, err := Start(Config{Relay: "127.0.0.1:2222", Target: "tunn.sh+gpu", Port: "22"})
+	if err != nil {
+		t.Fatalf("Start: %v", err)
+	}
+	addr := p.Addr()
+	if err := p.Close(); err != nil {
+		t.Fatalf("Close: %v", err)
+	}
+	if c, err := net.Dial("tcp", addr); err == nil {
+		_ = c.Close()
+		t.Fatal("the proxy still accepts connections after Close")
+	}
+}

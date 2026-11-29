@@ -1,0 +1,205 @@
+package dial
+
+import (
+	"bufio"
+	"bytes"
+	"context"
+	"errors"
+	"io"
+	"os/exec"
+	"strings"
+	"time"
+
+	"tunn.sh/internal/proto"
+)
+
+// RelayTransport is the relay-side half of `tunn dial`: the punch signaling
+// channel and the relay fallback stream. The desktop client implements it by
+// shelling out to stock ssh (sshCLI), which inherits ssh-agent, the Keychain,
+// 1Password, FIDO2 and ~/.ssh/config; the embedded app bridge implements it
+// in-process with golang.org/x/crypto/ssh (RelayClient), which cannot exec.
+//
+// It is a two-method seam on purpose: everything the race needs from the relay
+// is "open the signaling channel" and "open the fallback stream". The direct
+// link itself (STUN, punch probes, the QUIC race) stays entirely in this
+// package, so the transport never sees candidate addresses or the pinned node
+// host key.
+type RelayTransport interface {
+	// StartPunch begins the relay-authenticated punch signaling channel to the
+	// target. It returns once the channel is opening, without sending the
+	// request, so the caller can overlap the connection handshake with its own
+	// local STUN gather.
+	StartPunch(ctx context.Context) (RelayPunch, error)
+	// DialRelay opens the relay fallback byte stream to the target's inner ssh
+	// port and blocks until the path is ready, or fails.
+	DialRelay(ctx context.Context) (duplex, error)
+}
+
+// RelayPunch is one live punch signaling channel: the caller writes a PunchReq
+// (its one-time token and its own candidates) and reads the node's PunchResp.
+type RelayPunch interface {
+	Exchange(req proto.PunchReq) (proto.PunchResp, error)
+	Close() error
+}
+
+// ── desktop transport: stock ssh ────────────────────────────────────────────
+
+// sshCLI is the desktop RelayTransport: it runs stock ssh as a child process,
+// so the caller's existing SSH identity (agent, Keychain, FIDO2) and their
+// ~/.ssh/config keep working with zero extra handshake — the punch connection
+// and the relay fallback share one short-lived ControlMaster socket.
+type sshCLI struct {
+	sshCmd []string
+	relay  string
+	target string
+	port   string
+}
+
+// newSSHCLI builds the desktop transport from a Config.
+func newSSHCLI(cfg Config, port string) *sshCLI {
+	sshCmd := cfg.SSH
+	if len(sshCmd) == 0 {
+		sshCmd = []string{"ssh"}
+	}
+	return &sshCLI{sshCmd: sshCmd, relay: cfg.Relay, target: cfg.Target, port: port}
+}
+
+func (t *sshCLI) StartPunch(ctx context.Context) (RelayPunch, error) {
+	pctx, cancel := context.WithTimeout(ctx, punchTimeout)
+	args := t.punchArgs()
+	cmd := exec.CommandContext(pctx, t.sshCmd[0], append(append([]string(nil), t.sshCmd[1:]...), args...)...)
+	stdin, err := cmd.StdinPipe()
+	if err != nil {
+		cancel()
+		return nil, err
+	}
+	stdout, err := cmd.StdoutPipe()
+	if err != nil {
+		cancel()
+		return nil, err
+	}
+	errb := &bytes.Buffer{}
+	cmd.Stderr = errb
+	if err := cmd.Start(); err != nil {
+		cancel()
+		return nil, err
+	}
+	return &sshPunch{cmd: cmd, cancel: cancel, stdin: stdin, stdout: stdout, errb: errb}, nil
+}
+
+// sshPunch is the live `ssh <relay> punch <target>` process: its stdin carries
+// the PunchReq and its stdout the PunchResp.
+type sshPunch struct {
+	cmd    *exec.Cmd
+	cancel context.CancelFunc
+	stdin  io.WriteCloser
+	stdout io.ReadCloser
+	errb   *bytes.Buffer
+}
+
+func (p *sshPunch) Exchange(req proto.PunchReq) (proto.PunchResp, error) {
+	if err := proto.WritePunchLine(p.stdin, req); err != nil {
+		return proto.PunchResp{}, err
+	}
+	_ = p.stdin.Close()
+	var resp proto.PunchResp
+	err := proto.ReadPunchLine(p.stdout, &resp)
+	if err != nil {
+		if msg := strings.TrimSpace(p.errb.String()); msg != "" {
+			return resp, errors.New(msg)
+		}
+	}
+	return resp, err
+}
+
+// Close stops a punch process (whether or not Exchange ever ran). Killing the
+// ssh child does not kill the ControlMaster, so the relay fallback still reuses
+// the warm connection.
+func (p *sshPunch) Close() error {
+	if p.cancel != nil {
+		p.cancel()
+	}
+	_ = p.stdin.Close()
+	if p.cmd.Process != nil {
+		_ = p.cmd.Process.Kill()
+	}
+	go func() { _ = p.cmd.Wait() }()
+	return nil
+}
+
+// DialRelay starts the relay fallback (`ssh -W`) and blocks until the node's
+// first byte has arrived. It is the trusted path, so reading the node's banner
+// for readiness is fine — bufio keeps the bytes and the pipe replays them.
+func (t *sshCLI) DialRelay(ctx context.Context) (duplex, error) {
+	args := t.relayArgs()
+	// CommandContext so a loser's dial is reaped when its attempt is canceled;
+	// the winner's context is never canceled, so the process outlives the race.
+	cmd := exec.CommandContext(ctx, t.sshCmd[0], append(append([]string(nil), t.sshCmd[1:]...), args...)...)
+	stdin, err := cmd.StdinPipe()
+	if err != nil {
+		return nil, err
+	}
+	stdout, err := cmd.StdoutPipe()
+	if err != nil {
+		return nil, err
+	}
+	var errb bytes.Buffer
+	cmd.Stderr = &errb
+	if err := cmd.Start(); err != nil {
+		return nil, err
+	}
+	// Always reap the child so a killed loser does not linger as a zombie for
+	// the lifetime of a long-lived direct session.
+	go func() { _ = cmd.Wait() }()
+	p := &process{cmd: cmd}
+	if f, ok := stdout.(interface{ SetReadDeadline(time.Time) error }); ok {
+		_ = f.SetReadDeadline(time.Now().Add(relayStartTimeout))
+	}
+	br := bufio.NewReader(stdout)
+	if _, err := br.Peek(1); err != nil {
+		p.Kill()
+		return nil, err
+	}
+	if f, ok := stdout.(interface{ SetReadDeadline(time.Time) error }); ok {
+		_ = f.SetReadDeadline(time.Time{})
+	}
+	return &relayPipe{br: br, w: stdin, proc: p}, nil
+}
+
+// baseArgs builds the common ssh flags shared by punch and the relay fallback,
+// including the short-lived ControlMaster socket so the fallback reuses the
+// punch connection with no extra SSH handshake.
+func (t *sshCLI) baseArgs(batch bool) []string {
+	args := []string{
+		"-T",
+		"-o", "ConnectTimeout=5",
+		"-o", "ControlMaster=auto",
+		"-o", "ControlPath=" + t.controlPath(),
+		"-o", "ControlPersist=60",
+	}
+	if batch {
+		args = append(args, "-o", "BatchMode=yes")
+	}
+	_, port := splitRelay(t.relay)
+	if port != "" && port != "22" {
+		args = append(args, "-p", port)
+	}
+	return args
+}
+
+// punchArgs builds `ssh [opts] <host> punch <target>` (remote command after the
+// host).
+func (t *sshCLI) punchArgs() []string {
+	host, _ := splitRelay(t.relay)
+	return append(t.baseArgs(true), host, "punch", t.target)
+}
+
+// relayArgs builds `ssh [opts] -W <target>:<port> <host>`. `-W` is an ssh flag
+// and must precede <host> (BSD/macOS getopt stops parsing options at <host>).
+func (t *sshCLI) relayArgs() []string {
+	host, _ := splitRelay(t.relay)
+	return append(t.baseArgs(false), "-W", t.target+":"+t.port, host)
+}
+
+// controlPath is the ControlMaster socket both ssh invocations share.
+func (t *sshCLI) controlPath() string { return controlSocketPath() }

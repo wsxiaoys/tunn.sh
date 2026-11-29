@@ -5,3 +5,7 @@
 # Xcode-related
 **/dgph
 **/xcuserdata/
+
+# Embedded Go dial library, built by `make dial-lib` / flutter/tool/build_tunn_dial.sh
+Frameworks/libtunn.dylib
+Frameworks/libtunn.h

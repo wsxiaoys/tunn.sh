@@ -148,9 +148,9 @@ func TestOrderCandidates(t *testing.T) {
 // getopt stops parsing flags at the host), whereas the punch remote command
 // must follow the host.
 func TestSSHArgOrder(t *testing.T) {
-	r := &runner{cfg: Config{Relay: "tunn.sh:2222", Target: "tunn.sh+gpu"}, port: "22"}
+	c := &sshCLI{relay: "tunn.sh:2222", target: "tunn.sh+gpu", port: "22"}
 
-	rel := r.relayArgs()
+	rel := c.relayArgs()
 	wIdx, hostIdx := -1, -1
 	for i, a := range rel {
 		if a == "-W" {
@@ -164,7 +164,7 @@ func TestSSHArgOrder(t *testing.T) {
 		t.Fatalf("relayArgs = %v; want -W before host", rel)
 	}
 
-	pun := r.punchArgs()
+	pun := c.punchArgs()
 	if len(pun) < 3 || pun[len(pun)-3] != "tunn.sh" || pun[len(pun)-2] != "punch" || pun[len(pun)-1] != "tunn.sh+gpu" {
 		t.Fatalf("punchArgs = %v; want trailing [tunn.sh punch tunn.sh+gpu]", pun)
 	}
@@ -253,8 +253,8 @@ func punchRespJSON(hostKeyLine, typ, host string, port int) string {
 // its temporary bind suffix (~17 chars).
 func TestControlPathFitsSunPathWithLongTMPDIR(t *testing.T) {
 	t.Setenv("TMPDIR", "/var/folders/ab/cdef0123456789abcdefghijklmnop/T/")
-	r := &runner{}
-	got := r.controlPath()
+	c := &sshCLI{}
+	got := c.controlPath()
 	// Replace "%C" (2 bytes) with a 40-char SHA1 hex + 17-char OpenSSH temp suffix.
 	expandedLen := len(got) - 2 + 40 + 17
 	if expandedLen >= 104 {

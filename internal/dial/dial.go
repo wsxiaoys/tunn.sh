@@ -28,7 +28,6 @@ package dial
 
 import (
 	"bufio"
-	"bytes"
 	"context"
 	"crypto/ed25519"
 	"crypto/rand"
@@ -99,6 +98,11 @@ type Config struct {
 	HeadStart     time.Duration
 	WanWindow     time.Duration
 
+	// RelayTransport overrides the relay-side transport. Nil selects the
+	// desktop default (stock ssh, sshCLI); the embedded app bridge sets an
+	// in-process golang.org/x/crypto/ssh transport (RelayClient) instead.
+	RelayTransport RelayTransport
+
 	// Test seams. Nil in production, where Run wires the real implementations.
 	newSocket    func() (net.PacketConn, error)
 	learnPeer    func(ctx context.Context) (peer, error)
@@ -122,29 +126,34 @@ type duplex interface {
 	CloseWrite() error
 }
 
+// Duplex is the exported name for duplex, so a RelayTransport implemented
+// outside this package (the embedded app bridge, a test) can name the stream
+// type its DialRelay returns. It is a type alias: identical to duplex.
+type Duplex = duplex
+
 // Run resolves the target, races a direct (QUIC) link against the relay
 // fallback, and pipes stdin/stdout to the winner until it ends.
 func Run(ctx context.Context, cfg Config) error {
 	if cfg.Log == nil {
 		cfg.Log = io.Discard
 	}
-	sshCmd := cfg.SSH
-	if len(sshCmd) == 0 {
-		sshCmd = []string{"ssh"}
-	}
 	port := cfg.Port
 	if port == "" {
 		port = "22"
 	}
-	r := &runner{cfg: cfg, sshCmd: sshCmd, port: port, count: newCounter()}
+	tr := cfg.RelayTransport
+	if tr == nil {
+		tr = newSSHCLI(cfg, port)
+	}
+	r := &runner{cfg: cfg, transport: tr, port: port, count: newCounter()}
 	return r.run(ctx)
 }
 
 type runner struct {
-	cfg    Config
-	sshCmd []string
-	port   string
-	token  string
+	cfg       Config
+	transport RelayTransport
+	port      string
+	token     string
 
 	pc     net.PacketConn
 	stunPC *stunConn
@@ -215,7 +224,6 @@ type attempt struct {
 	cancel context.CancelFunc
 	w      atomic.Pointer[winner]
 	quic   atomic.Pointer[quic.Conn]
-	proc   atomic.Pointer[process]
 }
 
 // process wraps an *exec.Cmd so the attempt can kill it without a raw pointer.
@@ -321,13 +329,13 @@ func (r *runner) readNonQUIC(ctx context.Context) {
 func (r *runner) learnPeer(ctx context.Context) (peer, error) {
 	// Start ssh (ControlMaster + punch stream) first so its handshake overlaps
 	// the local STUN gather.
-	pch, err := r.startPunch(ctx)
+	pch, err := r.transport.StartPunch(ctx)
 	if err != nil {
 		return peer{}, err
 	}
-	defer pch.kill()
+	defer pch.Close()
 	srflx, symmetric := r.gatherStun(ctx)
-	resp, err := pch.exchange(r.token, r.callerCandidates(srflx))
+	resp, err := pch.Exchange(proto.PunchReq{Token: r.token, Candidates: r.callerCandidates(srflx)})
 	if err != nil {
 		return peer{}, err
 	}
@@ -424,69 +432,6 @@ func (r *runner) callerCandidates(srflx *proto.Candidate) []proto.Candidate {
 		out = append(out, proto.Candidate{Type: "host", Host: a.IP.String(), Port: port})
 	}
 	return out
-}
-
-// punchConn is the live `ssh <relay> punch <target>` process: its stdin carries
-// the PunchReq and its stdout the PunchResp.
-type punchConn struct {
-	cmd    *exec.Cmd
-	cancel context.CancelFunc
-	stdin  io.WriteCloser
-	stdout io.ReadCloser
-	errb   *bytes.Buffer
-}
-
-// startPunch launches the punch ssh process without writing the request yet, so
-// its connection handshake overlaps the STUN gather.
-func (r *runner) startPunch(ctx context.Context) (*punchConn, error) {
-	pctx, cancel := context.WithTimeout(ctx, punchTimeout)
-	args := r.punchArgs()
-	cmd := exec.CommandContext(pctx, r.sshCmd[0], append(append([]string(nil), r.sshCmd[1:]...), args...)...)
-	stdin, err := cmd.StdinPipe()
-	if err != nil {
-		cancel()
-		return nil, err
-	}
-	stdout, err := cmd.StdoutPipe()
-	if err != nil {
-		cancel()
-		return nil, err
-	}
-	errb := &bytes.Buffer{}
-	cmd.Stderr = errb
-	if err := cmd.Start(); err != nil {
-		cancel()
-		return nil, err
-	}
-	return &punchConn{cmd: cmd, cancel: cancel, stdin: stdin, stdout: stdout, errb: errb}, nil
-}
-
-// exchange writes the caller's PunchReq and waits for the node's PunchResp.
-func (p *punchConn) exchange(token string, cands []proto.Candidate) (proto.PunchResp, error) {
-	if err := proto.WritePunchLine(p.stdin, proto.PunchReq{Token: token, Candidates: cands}); err != nil {
-		return proto.PunchResp{}, err
-	}
-	_ = p.stdin.Close()
-	var resp proto.PunchResp
-	err := proto.ReadPunchLine(p.stdout, &resp)
-	if err != nil {
-		if msg := strings.TrimSpace(p.errb.String()); msg != "" {
-			return resp, errors.New(msg)
-		}
-	}
-	return resp, err
-}
-
-// kill stops a punch process that is still running (e.g. exchange never ran).
-func (p *punchConn) kill() {
-	if p.cancel != nil {
-		p.cancel()
-	}
-	_ = p.stdin.Close()
-	if p.cmd.Process != nil {
-		_ = p.cmd.Process.Kill()
-	}
-	go func() { _ = p.cmd.Wait() }()
 }
 
 // ── race ────────────────────────────────────────────────────────────────────
@@ -677,68 +622,37 @@ func (r *runner) startRelay(ctx context.Context, ch chan<- *winner) {
 	if r.chosen.Load() != nil {
 		return
 	}
-	start := r.cfg.startRelayFn
-	if start == nil {
-		start = r.startRelaySSH
+	if start := r.cfg.startRelayFn; start != nil {
+		start(ctx, ch)
+		return
 	}
-	start(ctx, ch)
+	r.startRelayTransport(ch)
 }
 
-// startRelaySSH starts the relay fallback (`ssh -W`) and offers it once the
-// node's first byte has arrived. It is the trusted path, so reading the node's
-// banner for readiness is fine — bufio keeps the bytes and the pipe replays
-// them.
-func (r *runner) startRelaySSH(_ context.Context, ch chan<- *winner) {
-	a := r.register(func() {})
+// startRelayTransport opens the relay fallback through the RelayTransport and
+// offers it as a winner once the stream is ready. The dial runs on a detached
+// context: the winner must outlive the race (which is canceled the moment a
+// path is chosen), so a loser is torn down explicitly by abortLosers.
+func (r *runner) startRelayTransport(ch chan<- *winner) {
+	dctx, dcancel := context.WithCancel(context.Background())
+	a := r.register(dcancel)
 	r.count.launch()
 	r.count.relayStarted()
 	if r.chosen.Load() != nil {
+		dcancel()
 		r.count.finish()
 		return
 	}
 	go func() {
 		defer r.count.finish()
-		args := r.relayArgs()
-		// Not CommandContext: the relay process must outlive the race context
-		// (which is canceled the moment the winner is chosen); it is killed
-		// explicitly as a loser or on Close.
-		cmd := exec.Command(r.sshCmd[0], append(append([]string(nil), r.sshCmd[1:]...), args...)...)
-		stdin, err := cmd.StdinPipe()
+		rw, err := r.transport.DialRelay(dctx)
 		if err != nil {
+			r.dbg("relay: %v", err)
 			return
 		}
-		stdout, err := cmd.StdoutPipe()
-		if err != nil {
-			return
-		}
-		var errb bytes.Buffer
-		cmd.Stderr = &errb
-		if err := cmd.Start(); err != nil {
-			return
-		}
-		// Always reap the child so a killed loser does not linger as a zombie
-		// for the lifetime of a long-lived direct session.
-		go func() { _ = cmd.Wait() }()
-		p := &process{cmd: cmd}
-		a.proc.Store(p)
-		if r.chosen.Load() != nil {
-			p.Kill()
-			return
-		}
-		if f, ok := stdout.(interface{ SetReadDeadline(time.Time) error }); ok {
-			_ = f.SetReadDeadline(time.Now().Add(relayStartTimeout))
-		}
-		br := bufio.NewReader(stdout)
-		if _, err := br.Peek(1); err != nil {
-			p.Kill()
-			return
-		}
-		if f, ok := stdout.(interface{ SetReadDeadline(time.Time) error }); ok {
-			_ = f.SetReadDeadline(time.Time{})
-		}
-		w := &winner{kind: "relay", rw: &relayPipe{br: br, w: stdin, proc: p}}
+		w := &winner{kind: "relay", rw: rw}
 		if !r.chosen.CompareAndSwap(nil, w) {
-			_ = w.rw.Close()
+			_ = rw.Close()
 			return
 		}
 		a.w.Store(w)
@@ -765,9 +679,6 @@ func (r *runner) abortLosers(chosen *winner) {
 		a.cancel()
 		if c := a.quic.Load(); c != nil {
 			_ = c.CloseWithError(0, "")
-		}
-		if p := a.proc.Load(); p != nil {
-			p.Kill()
 		}
 		if w := a.w.Load(); w != nil {
 			_ = w.rw.Close()
@@ -832,50 +743,6 @@ func (r *runner) spawnSync() {
 		devnull.Close()
 	}()
 }
-
-// baseSSHArgs builds the common ssh flags shared by punch and the relay
-// fallback, including the short-lived ControlMaster socket so the fallback
-// reuses the punch connection with no extra SSH handshake.
-func (r *runner) baseSSHArgs(batch bool) []string {
-	args := []string{
-		"-T",
-		"-o", "ConnectTimeout=5",
-		"-o", "ControlMaster=auto",
-		"-o", "ControlPath=" + r.controlPath(),
-		"-o", "ControlPersist=60",
-	}
-	if batch {
-		args = append(args, "-o", "BatchMode=yes")
-	}
-	_, port := splitRelay(r.cfg.Relay)
-	if port != "" && port != "22" {
-		args = append(args, "-p", port)
-	}
-	return args
-}
-
-// punchArgs builds `ssh [opts] <host> punch <target>` (remote command after the
-// host).
-func (r *runner) punchArgs() []string {
-	host, _ := splitRelay(r.cfg.Relay)
-	return append(r.baseSSHArgs(true), host, "punch", r.cfg.Target)
-}
-
-// relayArgs builds `ssh [opts] -W <target>:<port> <host>`. `-W` is an ssh flag
-// and must precede <host> (BSD/macOS getopt stops parsing options at <host>).
-func (r *runner) relayArgs() []string {
-	host, _ := splitRelay(r.cfg.Relay)
-	return append(r.baseSSHArgs(false), "-W", r.cfg.Target+":"+r.port, host)
-}
-
-// controlPath is the ControlMaster socket both ssh invocations share. It lives
-// in a short directory (a Unix domain socket path is capped at 104 bytes on
-// macOS, and ssh appends a 40-char %C hash plus a ~17-byte temp bind suffix)
-// so the punch connection and the `ssh -W` fallback resolve to the same socket
-// with no extra handshake. On Unix we prefer /tmp over os.TempDir() because
-// macOS sets $TMPDIR to /var/folders/.../T/ (~49 bytes), which overflows
-// sun_path.
-func (r *runner) controlPath() string { return controlSocketPath() }
 
 // controlSocketPath is the shared ControlMaster socket path pattern (ssh's
 // %C). `tunn sync` reuses it so its background ssh reuses the dial agent's warm
