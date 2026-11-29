@@ -230,10 +230,26 @@ caller ssh ──stdin/stdout── tunn dial ══QUIC/UDP══▶ node direc
 - **Transport:** QUIC over UDP, ALPN `tunn-dial/1`. UDP because rung 2 requires
   a punchable transport; QUIC supplies reliability, muxing, congestion control
   and migration on top of it (see §8).
-- **Authentication:** mutually authenticated QUIC/TLS using the room's ed25519
-  identity (derive X25519, as in `M-wireguard.md` §4) — **no new key material**.
-  This authenticates the *link*; authorization is still the `innerServer`
-  handshake, so a direct link is no more trusted than the relay.
+- **Authentication:** mutually authenticated QUIC/TLS bound to the **room
+  identity**, verified by *pinning* against the directory's known key for the
+  peer (no CA). The node always holds an ed25519 host key
+  (`internal/node/sshd.go:203`), so the caller can pin it; the caller's identity
+  is whatever the room holds. See the key-type note below.
+
+### 7a. Key types — rooms are not ed25519-only
+
+Room membership accepts **any** SSH public key: `store.NormalizeKey` is just
+`ssh.ParseAuthorizedKey` + `MarshalAuthorizedKey` (`internal/store/store.go:291`),
+so RSA / ECDSA / ed25519 all enroll. But binding a static X25519 key to the link
+(the `M-wireguard.md` §4 trick) is only clean for **ed25519**. Two options:
+
+| Option | Eligibility | Cost |
+| --- | --- | --- |
+| **A (recommended)** | the direct link is **ed25519-only**; other key types stay on the relay | small; matches `M-wireguard.md` §4 and the web-device path (`internal/web/web.go:263`) |
+| **B** | any key type: ephemeral TLS keys + a room-key **signature** over the handshake transcript, verified against the directory | more design work; no member left out |
+
+Either way this stays **additive**: a non-ed25519 peer is never worse off — it
+just keeps today's relay path.
 - **Payload:** exactly the bytes OpenSSH would have sent through the relay —
   the caller's SSH protocol addressed to the node's `innerServer`. End-to-end
   encryption is therefore preserved; the QUIC layer is an outer link, not a
@@ -256,14 +272,13 @@ caller ssh ──stdin/stdout── tunn dial ══QUIC/UDP══▶ node direc
   ssh session / `-L` forward / agent), which is the reason to prefer QUIC-native
   streams over reusing `yamux`.
 
-### 7a. Wire format (v1)
+### 7b. Wire format (v1)
 
 ```
 transport : QUIC v1 (RFC 9000) over UDP
 ALPN      : tunn-dial/1
-auth      : TLS 1.3; leaf key derived from the room ed25519 identity (X25519),
-            peer verified by pinning against the dialed node's known room key
-            (no CA)
+auth      : TLS 1.3; peer verified by pinning against the directory's known
+            room key (no CA). ed25519-only by default (see §7a)
 streams   : client-initiated bidirectional; one per pipe
 ```
 
@@ -403,6 +418,7 @@ So rung 2 does **not** force leaving Fly.
 - **`tunn dial` is a `ProxyCommand` pipe**; `ssh tunn.sh+<name>` is unchanged.
 - **Bare-`ssh` callers are untouched** and always have the relay.
 - **`tunn dial` data plane = one QUIC connection, one bidi stream per pipe**, terminated at the node into the existing `innerServer` (see §7); the direct link is an outer transport, never a replacement for end-to-end SSH.
+- **Direct link is ed25519-only by default** (Option A, §7a); other room key types keep the relay. Option B (room-key signature binding) is the escape hatch if that eligibility is too narrow.
 
 ## 14. Related
 
