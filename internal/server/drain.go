@@ -74,6 +74,10 @@ func (s *Server) stopAccepting() {
 	if s.InterEdge != nil {
 		_ = s.InterEdge.Close()
 	}
+	if s.stunPC != nil {
+		s.stunStop()
+		_ = s.stunPC.Close()
+	}
 }
 
 // closeAll ends every connection left: SSH (node tunnels, ssh -J callers,
