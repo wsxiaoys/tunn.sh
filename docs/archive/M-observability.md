@@ -1,6 +1,6 @@
 # M-observability — Live Room View
 
-Status: **draft / unscheduled** (isolated architectural roadmap; no milestone number yet)
+Status: **archived** (draft / unscheduled — parked 2026-11-29; no milestone number assigned)
 
 **In one line:** give a room admin a live, room-scoped view of their room
 across the mesh — each node's edge/region and how many live sessions it carries
@@ -207,6 +207,6 @@ identity question.
 
 1. **Count locality (P0 → P1):** ship Cut A first (local counts only, cheap and
    honest) and add Cut B, or go straight to the lease extension? Cut B reverses
-   M10-D8; `archive/M-edge-network.md` §7.2 currently marks the old behaviour *Settled*.
+   M10-D8; `M-edge-network.md` §7.2 currently marks the old behaviour *Settled*.
 2. **P1 surface:** the browser room page (reuse the existing control socket),
    or the admin TUI as well.
