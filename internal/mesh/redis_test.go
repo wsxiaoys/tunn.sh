@@ -178,6 +178,47 @@ func TestRedisDirectoryResolvesHoldingEdge(t *testing.T) {
 	}
 }
 
+// A node's direct-link candidates ride in its lease, so a caller on another
+// edge resolves them (the multi-edge case): edge B reads edge A's node lease
+// and gets the same candidates A holds in memory.
+func TestRedisLeaseCarriesCandidates(t *testing.T) {
+	f := newRedisFleet(t)
+	a, b := f.edge(t, "a"), f.edge(t, "b")
+	key := newKey(t)
+	if _, err := a.AddMember(f.room, key, "gpu", store.Access{Node: true}); err != nil {
+		t.Fatal(err)
+	}
+	cands := []proto.Candidate{
+		{Type: "host", Host: "192.168.1.20", Port: 2222},
+		{Type: "host", Host: "127.0.0.1", Port: 2222}, // sanitized away
+	}
+	connectHello(t, a, key, proto.Msg{Type: proto.TypeHello, Platform: "linux/amd64",
+		Streams: []string{proto.StreamSSH}, Candidates: cands})
+	waitFor(t, "lease registered", func() bool { l, ok := leaseOf(t, a, key); return ok && l.EdgeID == "a" })
+
+	l, ok := leaseOf(t, b, key)
+	if !ok || len(l.Candidates) != 1 || l.Candidates[0] != (proto.Candidate{Type: "host", Host: "192.168.1.20", Port: 2222}) {
+		t.Fatalf("b's lease candidates = %+v", l.Candidates)
+	}
+
+	// B resolves A's node and reads the candidates off the lease.
+	tg, err := b.Resolve(f.admin, "tunn.sh+gpu")
+	if err != nil || tg.node != nil || tg.lease == nil || tg.lease.EdgeID != "a" {
+		t.Fatalf("b resolves a's node: %+v, %v", tg, err)
+	}
+	if got := tg.Candidates(); len(got) != 1 || got[0].Host != "192.168.1.20" || got[0].Port != 2222 {
+		t.Fatalf("b resolved candidates = %+v", got)
+	}
+	// A reads the same candidates off the live node.
+	ta, err := a.Resolve(f.admin, "tunn.sh+gpu")
+	if err != nil || ta.node == nil {
+		t.Fatalf("a resolves its own node: %+v, %v", ta, err)
+	}
+	if got := ta.Candidates(); len(got) != 1 || got[0].Host != "192.168.1.20" {
+		t.Fatalf("a resolved candidates = %+v", got)
+	}
+}
+
 // A lease refresh that fails is an observable state, not a silent slide
 // toward expiry: the directory records the failed run (and logs its start),
 // the count grows with each further failure, and a later success clears it.
