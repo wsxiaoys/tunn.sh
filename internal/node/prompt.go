@@ -48,16 +48,22 @@ func ChooseShell(preselect string) (command string, ok bool, err error) {
 	return "", true, nil
 }
 
-// shellChoices is the picker's menu: every muxer tunn.sh knows (marked
-// installed / not installed), the login shell, and a free-text "other".
+// shellChoices is the picker's menu: every attachable muxer tunn.sh knows
+// (marked installed / not installed), the login shell, and a free-text
+// "other". The value is the muxer's attach-or-create invocation, so picking
+// tmux or zellij reattaches the one session instead of starting a new one
+// (see muxer.attach). A muxer with no interactive attach (rex) is left out.
 func shellChoices() []shellChoice {
 	var out []shellChoice
 	for _, m := range muxers {
+		if !m.attachable {
+			continue
+		}
 		note := "not installed"
 		if _, err := exec.LookPath(m.name); err == nil {
 			note = "installed"
 		}
-		out = append(out, shellChoice{label: m.name, value: m.name, note: note})
+		out = append(out, shellChoice{label: m.name, value: m.attach, note: note})
 	}
 	out = append(out, shellChoice{label: LoginShellName(), note: "your login shell"})
 	out = append(out, shellChoice{label: "other…", note: "type a command", custom: true})
