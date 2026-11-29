@@ -364,7 +364,8 @@ func allowedEnv(name string) bool {
 }
 
 // buildEnv starts from the node's environment (minus our own and nesting
-// markers) and applies the caller's accepted variables and terminal type.
+// markers) and applies the caller's accepted variables and terminal type,
+// resolving an unknown type to one the node can drive (resolveTerm).
 func buildEnv(extra []string, p *ptyRequest) []string {
 	var env []string
 	for _, kv := range os.Environ() {
@@ -379,7 +380,7 @@ func buildEnv(extra []string, p *ptyRequest) []string {
 	}
 	env = append(env, extra...)
 	if p != nil && p.Term != "" {
-		env = append(env, "TERM="+p.Term)
+		env = append(env, "TERM="+resolveTerm(p.Term))
 	}
 	return env
 }

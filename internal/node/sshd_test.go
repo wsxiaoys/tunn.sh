@@ -86,6 +86,7 @@ func TestInnerAuth(t *testing.T) {
 // without a terminal are unaffected.
 func TestCustomShell(t *testing.T) {
 	t.Setenv("SHELL", "/bin/sh")
+	withTerminfo(t, "xterm-test") // the caller's type is known, so it survives
 	srv := newInnerServer(hostKey(t), `echo "CUSTOM $0 $TERM"`)
 	k := signer(t)
 	srv.setKeys([]string{string(ssh.MarshalAuthorizedKey(k.PublicKey()))})
