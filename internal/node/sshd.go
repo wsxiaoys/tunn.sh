@@ -36,6 +36,12 @@ type innerServer struct {
 	xkeys map[[32]byte]bool // the ed25519 ones in X25519 form (web terminals)
 	webs  map[*webSession]bool
 
+	// sshConns are the active inner SSH connections, keyed by the caller's key
+	// fingerprint. The relay terminates *relayed* sessions on revocation, but a
+	// direct (non-relay) session has no relay in its data path, so the node must
+	// close it itself in setKeys — see §5d of the direct-connect PRD.
+	sshConns map[*ssh.ServerConn]string
+
 	cfg *ssh.ServerConfig
 }
 
@@ -49,7 +55,8 @@ func newInnerServer(hostKey ed25519.PrivateKey, shell string) *innerServer {
 		panic(err)
 	}
 	s := &innerServer{hostKey: signer, noise: nk, shell: shell,
-		keys: map[string]bool{}, xkeys: map[[32]byte]bool{}, webs: map[*webSession]bool{}}
+		keys: map[string]bool{}, xkeys: map[[32]byte]bool{}, webs: map[*webSession]bool{},
+		sshConns: map[*ssh.ServerConn]string{}}
 	s.cfg = &ssh.ServerConfig{
 		ServerVersion: "SSH-2.0-tunn.sh-node",
 		PublicKeyCallback: func(_ ssh.ConnMetadata, key ssh.PublicKey) (*ssh.Permissions, error) {
@@ -68,17 +75,21 @@ func newInnerServer(hostKey ed25519.PrivateKey, shell string) *innerServer {
 	return s
 }
 
-// setKeys replaces the authorized caller keys. Web terminals of keys no
-// longer authorized are closed at once (a revoked browser loses its shells).
+// setKeys replaces the authorized caller keys. Web terminals and inner SSH
+// connections of keys no longer authorized are closed at once: a revoked
+// browser loses its shells, and a revoked direct (non-relay) SSH session is
+// terminated by the node, since no relay sits in its data path.
 func (s *innerServer) setKeys(lines []string) {
 	keys := map[string]bool{}
 	xkeys := map[[32]byte]bool{}
+	fps := map[string]bool{}
 	for _, l := range lines {
 		pk, _, _, _, err := ssh.ParseAuthorizedKey([]byte(l))
 		if err != nil {
 			continue
 		}
 		keys[string(pk.Marshal())] = true
+		fps[ssh.FingerprintSHA256(pk)] = true
 		if x, err := webnoise.X25519FromSSH(pk); err == nil {
 			xkeys[[32]byte(x)] = true
 		}
@@ -91,10 +102,36 @@ func (s *innerServer) setKeys(lines []string) {
 			gone = append(gone, w)
 		}
 	}
+	var revoked []*ssh.ServerConn
+	for sc, fp := range s.sshConns {
+		if !fps[fp] {
+			revoked = append(revoked, sc)
+		}
+	}
 	s.mu.Unlock()
 	for _, w := range gone {
 		w.close()
 	}
+	for _, sc := range revoked {
+		_ = sc.Close()
+	}
+}
+
+// trackConn registers or unregisters an active inner SSH connection with the
+// server (keyed by the caller's key fingerprint), so setKeys can close it when
+// the key is revoked.
+func (s *innerServer) trackConn(sc *ssh.ServerConn, add bool) {
+	fp := ""
+	if sc.Permissions != nil {
+		fp = sc.Permissions.Extensions["fp"]
+	}
+	s.mu.Lock()
+	if add {
+		s.sshConns[sc] = fp
+	} else {
+		delete(s.sshConns, sc)
+	}
+	s.mu.Unlock()
 }
 
 // serveStream dispatches a server-opened stream on its header.
@@ -120,7 +157,8 @@ func (s *innerServer) hostKeyString() string {
 	return strings.TrimSpace(string(ssh.MarshalAuthorizedKey(s.hostKey.PublicKey())))
 }
 
-// serveConn runs one inner SSH connection on a relayed stream.
+// serveConn runs one inner SSH connection on a relayed stream or a direct
+// socket, tracking it so a revoked caller key closes it (setKeys).
 func (s *innerServer) serveConn(c net.Conn) {
 	defer c.Close()
 	sc, chans, reqs, err := ssh.NewServerConn(c, s.cfg)
@@ -128,6 +166,8 @@ func (s *innerServer) serveConn(c net.Conn) {
 		return
 	}
 	defer sc.Close()
+	s.trackConn(sc, true)
+	defer s.trackConn(sc, false)
 	go ssh.DiscardRequests(reqs) // no global requests (no -R forwarding)
 	for nc := range chans {
 		switch nc.ChannelType() {

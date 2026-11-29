@@ -1,0 +1,141 @@
+package netiface
+
+import (
+	"net"
+	"net/netip"
+	"testing"
+)
+
+func pfx(t *testing.T, s string) netip.Prefix {
+	t.Helper()
+	p, err := netip.ParsePrefix(s)
+	if err != nil {
+		t.Fatalf("bad test prefix %q: %v", s, err)
+	}
+	return p
+}
+
+func addr(t *testing.T, s string) netip.Addr {
+	t.Helper()
+	a, err := netip.ParseAddr(s)
+	if err != nil {
+		t.Fatalf("bad test addr %q: %v", s, err)
+	}
+	return a
+}
+
+// Usable keeps RFC1918 / ULA / global and drops exactly the objectively
+// unusable classes (loopback, link-local, multicast, unspecified, CGNAT).
+func TestUsable(t *testing.T) {
+	keep := []string{
+		"192.168.1.20", // RFC1918
+		"10.0.0.5",     // RFC1918
+		"172.17.0.1",   // docker bridge — reported (mesh rule)
+		"10.8.0.3",     // VPN
+		"203.0.113.5",  // global
+		"fd00::1",      // ULA
+		"2001:db8::1",  // global v6
+		"100.128.0.1",  // just outside CGNAT /10
+		"::ffff:10.1.2.3",
+	}
+	for _, s := range keep {
+		if !Usable(addr(t, s)) {
+			t.Errorf("Usable(%s) = false, want true", s)
+		}
+	}
+	drop := []string{
+		"127.0.0.1",       // loopback
+		"127.9.9.9",       // loopback /8
+		"::1",             // loopback
+		"169.254.1.1",     // link-local
+		"fe80::1",         // link-local
+		"224.0.0.1",       // multicast
+		"ff02::1",         // multicast
+		"0.0.0.0",         // unspecified
+		"::",              // unspecified
+		"100.64.0.1",      // CGNAT start
+		"100.127.255.254", // CGNAT end
+	}
+	for _, s := range drop {
+		if Usable(addr(t, s)) {
+			t.Errorf("Usable(%s) = true, want false", s)
+		}
+	}
+	if Usable(netip.Addr{}) {
+		t.Error("Usable(invalid) = true, want false")
+	}
+}
+
+// build keeps docker0/veth (deprioritized but reported) and drops down
+// interfaces and unusable addresses; the default-route interface sorts first.
+func TestBuildFilteringAndPriority(t *testing.T) {
+	raw := []rawIface{
+		{Name: "eth0", Up: true, Addrs: []netip.Prefix{pfx(t, "192.168.1.20/24")}},
+		{Name: "enp3s0", Up: true, Addrs: []netip.Prefix{pfx(t, "10.9.1.1/24")}}, // physical
+		{Name: "docker0", Up: true, Addrs: []netip.Prefix{pfx(t, "172.17.0.1/16")}},
+		{Name: "veth123", Up: true, Addrs: []netip.Prefix{pfx(t, "10.8.0.3/32")}},
+		{Name: "lo", Up: true, Addrs: []netip.Prefix{pfx(t, "127.0.0.1/8"), pfx(t, "::1/128")}},
+		{Name: "eth1", Up: false, Addrs: []netip.Prefix{pfx(t, "10.9.9.9/24")}},   // down
+		{Name: "eth2", Up: true, Addrs: []netip.Prefix{pfx(t, "169.254.1.1/16")}}, // link-local
+		{Name: "wg0", Up: true, Addrs: []netip.Prefix{pfx(t, "100.64.0.1/10")}},   // CGNAT
+	}
+	got := build(raw, "eth0")
+
+	// default first, then physical, then virtual (docker0 before veth123 by name).
+	want := []string{"192.168.1.20", "10.9.1.1", "172.17.0.1", "10.8.0.3"}
+	var gotIPs []string
+	for _, a := range got {
+		gotIPs = append(gotIPs, a.IP.String())
+	}
+	if len(gotIPs) != len(want) {
+		t.Fatalf("build kept %v, want %v", gotIPs, want)
+	}
+	for i := range want {
+		if gotIPs[i] != want[i] {
+			t.Fatalf("order = %v, want %v", gotIPs, want)
+		}
+	}
+	if got[0].Priority != prioDefault {
+		t.Errorf("first candidate priority = %d, want default(%d)", got[0].Priority, prioDefault)
+	}
+	if got[1].Priority != prioPhysical {
+		t.Errorf("physical priority = %d, want physical(%d)", got[1].Priority, prioPhysical)
+	}
+	if got[2].Priority != prioVirtual || got[3].Priority != prioVirtual {
+		t.Errorf("docker0/veth priorities = %d/%d, want virtual(%d)", got[2].Priority, got[3].Priority, prioVirtual)
+	}
+	// The prefix is the interface subnet, so same-subnet matching works.
+	if got[0].Prefix.String() != "192.168.1.0/24" {
+		t.Errorf("eth0 prefix = %s, want 192.168.1.0/24", got[0].Prefix)
+	}
+}
+
+// SameSubnet matches a remote address against the local interfaces' subnets.
+func TestSameSubnet(t *testing.T) {
+	addrs := []Addr{
+		{IP: addr(t, "192.168.1.20"), Prefix: pfx(t, "192.168.1.0/24"), Iface: "eth0"},
+		{IP: addr(t, "10.8.0.3"), Prefix: pfx(t, "10.8.0.0/24"), Iface: "eth1"},
+	}
+	if p, ok := SameSubnet(addrs, addr(t, "192.168.1.99")); !ok || p.String() != "192.168.1.0/24" {
+		t.Errorf("SameSubnet(192.168.1.99) = %v, %v; want 192.168.1.0/24", p, ok)
+	}
+	if _, ok := SameSubnet(addrs, addr(t, "8.8.8.8")); ok {
+		t.Error("SameSubnet(8.8.8.8) matched, want no match")
+	}
+	// 4-in-6 remote form still matches the IPv4 subnet.
+	if _, ok := SameSubnet(addrs, addr(t, "::ffff:10.8.0.9")); !ok {
+		t.Error("SameSubnet(::ffff:10.8.0.9) = no match, want 10.8.0.0/24")
+	}
+}
+
+func TestPrefixOf(t *testing.T) {
+	// A 4-byte IPv4 net and a 16-byte IPv6 net both convert.
+	v4 := &net.IPNet{IP: net.IP{192, 168, 1, 20}, Mask: net.CIDRMask(24, 32)}
+	if p, ok := prefixOf(v4); !ok || p.String() != "192.168.1.0/24" {
+		t.Errorf("prefixOf(v4) = %v, %v", p, ok)
+	}
+	v6 := &net.IPNet{IP: net.ParseIP("fd00::1"), Mask: net.CIDRMask(64, 128)}
+	if p, ok := prefixOf(v6); !ok || p.String() != "fd00::/64" {
+		t.Errorf("prefixOf(v6) = %v, %v", p, ok)
+	}
+}
