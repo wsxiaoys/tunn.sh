@@ -173,6 +173,37 @@ func shq(s string) string { return "'" + strings.ReplaceAll(s, "'", `'\''`) + "'
 
 const noClientScript = "#!/bin/sh\necho 'tunn.sh: this server has no tunn client binary to hand out' >&2\nexit 1\n"
 
+// clientLink is the POSIX sh fragment that puts the client on PATH by linking
+// $HOME/.local/bin/tunn -> $cache/tunn. Both served installers use it
+// (`ssh tunn.sh connect | sh` and `ssh tunn.sh ssh-config | sh`); `bin` (the
+// client path under `cache`) must already be set.
+//
+// The link points at the stable cache path, so an in-place upgrade (the `mv -f`
+// onto $cache/tunn) never dangles it — and the client still self-updates,
+// because `tunn sync` resolves os.Executable() through the link back to
+// $cache/tunn. $cache/tunn itself stays a regular file: macOS keys folder
+// access (TCC) on that path, and the updater refuses a symlinked $cache/tunn.
+//
+// It never clobbers what it did not create. A real dev/package-managed binary,
+// or another tool's link, is left alone: only an absent name is created, and
+// only a link that already points into the tunn cache (or dangles) is
+// re-pointed. A missing client links nothing, so a failed install never lands a
+// dangling `tunn` on PATH.
+const clientLink = `# Put tunn on PATH: link ~/.local/bin/tunn at the stable cache path.
+if [ -x "$bin" ]; then
+  link=${HOME:-}/.local/bin/tunn
+  if [ -L "$link" ]; then
+    cur=$(readlink "$link" 2>/dev/null || :)
+    case "$cur" in
+      "$bin"|"$cache"/*|"") rm -f "$link"; ln -s "$bin" "$link" 2>/dev/null || : ;;
+    esac
+  elif [ ! -e "$link" ]; then
+    mkdir -p "${link%/*}" 2>/dev/null || :
+    ln -s "$bin" "$link" 2>/dev/null || :
+  fi
+fi
+`
+
 // bootstrapScript is the POSIX sh printed by `ssh tunn.sh connect`. It
 // detects the node's OS/arch, fetches the matching `tunn` client over ssh
 // itself (no curl needed), verifies its checksum, and execs the client:
@@ -271,7 +302,7 @@ for old in "$cache"/tunn-*; do
   suffix=${name#tunn-}
   if [ ${#suffix} -eq 64 ]; then rm -f "$old"; fi
 done
-TUNN_SSH=$ssh_cmd TUNN_CACHE=$cache exec "$bin" ` + verb + ` --server ` + shq(server) + shell + `
+` + clientLink + `TUNN_SSH=$ssh_cmd TUNN_CACHE=$cache exec "$bin" ` + verb + ` --server ` + shq(server) + shell + `
 `
 }
 

@@ -291,6 +291,12 @@ Host *
 	if block := got[strings.Index(got, "# >>> tunn.sh connect (managed) >>>"):]; strings.Contains(block, "IdentityFile") {
 		t.Errorf("installer pinned an identity in the managed block:\n%s", block)
 	}
+	// The installer also puts the fetched client on PATH: ~/.local/bin/tunn
+	// points at the stable cache path.
+	cache := filepath.Join(home, ".cache", "tunn.sh", "tunn")
+	if target, err := os.Readlink(filepath.Join(home, ".local", "bin", "tunn")); err != nil || target != cache {
+		t.Fatalf("installer did not link tunn on PATH: %q, %v; want -> %s", target, err, cache)
+	}
 	// The short form now works from the block alone, with no tunn binary.
 	if r := m.runHome("fresh", "sh", "", "-c", "ssh tunn.sh+gpu 'echo fresh-ok'"); r.code != 0 || !strings.Contains(r.stdout, "fresh-ok") {
 		t.Fatalf("ssh tunn.sh+gpu after install: %+v", r)

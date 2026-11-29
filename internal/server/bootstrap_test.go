@@ -40,9 +40,13 @@ func TestBootstrapScript(t *testing.T) {
 			t.Errorf("script missing %q:\n%s", want, s)
 		}
 	}
-	// No versioned filename and no symlink: one stable path (macOS TCC).
-	if strings.Contains(s, "ln -sf") || strings.Contains(s, `tunn-$sum`) {
-		t.Errorf("script still writes a versioned path/symlink:\n%s", s)
+	// No versioned filename: one stable path (macOS TCC). The client stays a
+	// regular file — the PATH link points AT it, never the other way round.
+	if strings.Contains(s, `tunn-$sum`) || strings.Contains(s, `ln -s "$cache/tunn"`) {
+		t.Errorf("script still writes a versioned path or symlinks $cache/tunn:\n%s", s)
+	}
+	if !strings.Contains(s, `link=${HOME:-}/.local/bin/tunn`) || !strings.Contains(s, `ln -s "$bin" "$link"`) {
+		t.Errorf("script does not put tunn on PATH:\n%s", s)
 	}
 	if !strings.Contains(s, `exec "$bin" connect --server`) {
 		t.Errorf("default script should exec connect:\n%s", s)
@@ -187,10 +191,12 @@ func TestBootstrapStableInstall(t *testing.T) {
 		t.Fatal(err)
 	}
 	marker := filepath.Join(dir, "marker")
+	home := filepath.Join(dir, "home")
 
 	cmd := exec.Command("sh", "-c", bootstrapScript(ParsePublic("tunn.sh"), cs, connectOpts{}))
 	cmd.Env = []string{
 		"PATH=" + binDir + ":" + os.Getenv("PATH"),
+		"HOME=" + home,
 		"TUNN_SSH=" + fakeSSH,
 		"TUNN_CACHE=" + cache,
 		"MARKER=" + marker,
@@ -208,6 +214,10 @@ func TestBootstrapStableInstall(t *testing.T) {
 	}
 	if got, err := os.ReadFile(filepath.Join(cache, "tunn")); err != nil || !bytes.Equal(got, payload) {
 		t.Fatalf("installed binary = %q, %v; want the payload", got, err)
+	}
+	// And it is linked onto PATH, pointing at the stable cache path.
+	if target, err := os.Readlink(filepath.Join(home, ".local", "bin", "tunn")); err != nil || target != filepath.Join(cache, "tunn") {
+		t.Fatalf("PATH link = %q, %v; want -> %s", target, err, filepath.Join(cache, "tunn"))
 	}
 	if _, err := os.Lstat(legacy); !os.IsNotExist(err) {
 		t.Fatalf("legacy %s not pruned: %v", filepath.Base(legacy), err)
@@ -244,5 +254,91 @@ func TestBootstrapShellQuoting(t *testing.T) {
 		if string(out) != want {
 			t.Errorf("shell %q: argv\n%s\nwant\n%s", shell, out, want)
 		}
+	}
+}
+
+// clientLink puts the client on PATH ($HOME/.local/bin/tunn -> $cache/tunn) but
+// never clobbers what it did not create: an absent name is created, our own (or
+// a dangling) link is re-pointed, and a real binary or another tool's link is
+// left alone. A missing client links nothing.
+func TestClientLink(t *testing.T) {
+	dir := t.TempDir()
+	cache := filepath.Join(dir, "cache")
+	bin := filepath.Join(cache, "tunn")
+	home := filepath.Join(dir, "home")
+	link := filepath.Join(home, ".local", "bin", "tunn")
+	for _, d := range []string{cache, filepath.Dir(link)} {
+		if err := os.MkdirAll(d, 0o755); err != nil {
+			t.Fatal(err)
+		}
+	}
+	if err := os.WriteFile(bin, []byte("#!/bin/sh\n"), 0o755); err != nil {
+		t.Fatal(err)
+	}
+
+	run := func() {
+		t.Helper()
+		cmd := exec.Command("sh", "-eu", "-c", `bin=$1; cache=$2; `+clientLink, "sh", bin, cache)
+		cmd.Env = []string{"HOME=" + home, "PATH=" + os.Getenv("PATH")}
+		if out, err := cmd.CombinedOutput(); err != nil {
+			t.Fatalf("clientLink: %v\n%s", err, out)
+		}
+	}
+	target := func() string {
+		t.Helper()
+		got, err := os.Readlink(link)
+		if err != nil {
+			t.Fatalf("readlink %s: %v", link, err)
+		}
+		return got
+	}
+
+	run() // absent: created
+	if got := target(); got != bin {
+		t.Fatalf("created link = %q, want %q", got, bin)
+	}
+	run() // already ours: unchanged
+	if got := target(); got != bin {
+		t.Fatalf("second run link = %q, want %q", got, bin)
+	}
+
+	// A stale (dangling) link under the cache is re-pointed.
+	os.Remove(link)
+	if err := os.Symlink(filepath.Join(cache, "tunn-gone"), link); err != nil {
+		t.Fatal(err)
+	}
+	run()
+	if got := target(); got != bin {
+		t.Fatalf("stale link = %q, want %q", got, bin)
+	}
+
+	// Another tool's link is left alone.
+	os.Remove(link)
+	foreign := filepath.Join(dir, "other-tunn")
+	if err := os.Symlink(foreign, link); err != nil {
+		t.Fatal(err)
+	}
+	run()
+	if got := target(); got != foreign {
+		t.Fatalf("foreign link was clobbered: %q", got)
+	}
+
+	// A real (dev/package-managed) binary is left alone.
+	os.Remove(link)
+	dev := []byte("#!/bin/sh\necho dev\n")
+	if err := os.WriteFile(link, dev, 0o755); err != nil {
+		t.Fatal(err)
+	}
+	run()
+	if got, err := os.ReadFile(link); err != nil || !bytes.Equal(got, dev) {
+		t.Fatalf("dev binary was clobbered: %q, %v", got, err)
+	}
+
+	// A missing client links nothing: no dangling `tunn` on PATH.
+	os.Remove(link)
+	os.Remove(bin)
+	run()
+	if _, err := os.Lstat(link); !os.IsNotExist(err) {
+		t.Fatalf("missing client still linked: %v", err)
 	}
 }

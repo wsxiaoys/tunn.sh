@@ -4,6 +4,7 @@ import (
 	"bytes"
 	"encoding/json"
 	"io"
+	"os/exec"
 	"strings"
 	"testing"
 
@@ -176,6 +177,7 @@ func TestCmdSSHConfig(t *testing.T) {
 		"  ProxyCommand sh -c ",
 		"dial --relay tunn.sh",
 		"ssh-config | sh",
+		`link=${HOME:-}/.local/bin/tunn`,
 	} {
 		if !strings.Contains(got, want) {
 			t.Errorf("default ssh-config snippet missing %q:\n%s", want, got)
@@ -183,6 +185,10 @@ func TestCmdSSHConfig(t *testing.T) {
 	}
 	if strings.Contains(got, "IdentityFile") {
 		t.Errorf("a non-node installer must not pin an identity:\n%s", got)
+	}
+	// The served installer is POSIX sh.
+	if out, err := exec.Command("sh", "-n", "-c", got).CombinedOutput(); err != nil {
+		t.Fatalf("sh -n: %v\n%s\n%s", err, out, got)
 	}
 
 	// --no-dial: the ProxyJump block.
