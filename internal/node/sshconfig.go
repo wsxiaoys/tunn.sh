@@ -110,7 +110,7 @@ func writeManagedBlock(path, jump, port, identity string) (bool, error) {
 // managedBlock renders the node's managed block: the outer hop pins the
 // identity, the `tunn.sh+*` host gives the caller the short form.
 func managedBlock(jump, port, identity string) string {
-	return sshconfig.Block(jump, port, identity)
+	return sshconfig.DialBlock(jump, port, identity)
 }
 
 // replaceBlock drops any existing managed block from existing and appends a

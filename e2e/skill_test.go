@@ -216,7 +216,8 @@ func TestIdentitySSHConfig(t *testing.T) {
 	for _, want := range []string{
 		">>> tunn.sh connect (managed) >>>",
 		"Host tunn.sh+*",
-		"  ProxyJump tunn.sh",
+		"ProxyCommand",
+		"dial --relay tunn.sh",
 		"  IdentityFile " + filepath.Join(m.dir, "mac"),
 	} {
 		if !strings.Contains(cfg, want) {

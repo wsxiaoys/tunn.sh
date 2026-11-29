@@ -1,0 +1,436 @@
+// Direct (rung 1, LAN) caller end-to-end tests. These drive the real `tunn`
+// client binary as OpenSSH's ProxyCommand against an in-process server, so the
+// relay's byte counters are readable directly (the out-of-process harness in
+// e2e_test.go cannot see tunnmesh.NodeInfo). They prove the caller's `ssh` reaches
+// the node over the direct leg with zero relay bytes, and that it falls back to
+// the relay when the direct leg cannot be used.
+package e2e
+
+import (
+	"bytes"
+	"context"
+	"crypto/rand"
+	"fmt"
+	"net"
+	"os"
+	"os/exec"
+	"path/filepath"
+	"runtime"
+	"strings"
+	"testing"
+	"time"
+
+	tunnmesh "tunn.sh/internal/mesh"
+	"tunn.sh/internal/netiface"
+	"tunn.sh/internal/node"
+	"tunn.sh/internal/server"
+	"tunn.sh/internal/sshconfig"
+	"tunn.sh/internal/store"
+
+	"github.com/alicebob/miniredis/v2"
+)
+
+// directMesh is an in-process relay (so tunnmesh.NodeInfo is readable) plus a real
+// node subprocess and a caller whose ssh config uses the `tunn dial`
+// ProxyCommand. On the multi-edge variant the node dials into holder and the
+// caller talks to caller.
+type directMesh struct {
+	t        *testing.T
+	dir      string
+	clients  string
+	roomID   string
+	adminKey string
+	nodeKey  string
+	nodeCfg  string
+
+	holder     *server.Server // the edge the node dials into
+	holderPort int
+	caller     *server.Server // the edge the caller talks to (== holder on one edge)
+	callerPort int
+
+	nodeCancel context.CancelFunc
+	nodeDone   chan struct{}
+	nodeCache  string
+}
+
+// requireDirect skips when the host has no usable non-loopback address, since
+// the node would then advertise no direct candidates.
+func requireDirect(t *testing.T) {
+	t.Helper()
+	if len(netiface.List()) == 0 {
+		t.Skip("no usable non-loopback interface: a node would advertise no direct candidates")
+	}
+}
+
+func newDirectMesh(t *testing.T, cfg server.Config) *directMesh {
+	t.Helper()
+	requireDirect(t)
+	m := &directMesh{t: t, dir: t.TempDir()}
+	m.nodeDone = make(chan struct{})
+	m.clients = m.writeClients(t)
+	m.holder, m.holderPort = m.startEdge(t, cfg)
+	m.caller, m.callerPort = m.holder, m.holderPort
+	m.setupRoom(t)
+	return m
+}
+
+// newDirectMeshTwoEdge is newDirectMesh with two edges on one Redis: the node
+// dials into holder and the caller talks to caller, so a `resolve` on the
+// caller's edge must read the node's candidates from the shared lease.
+func newDirectMeshTwoEdge(t *testing.T, redisURL string) *directMesh {
+	t.Helper()
+	requireDirect(t)
+	m := &directMesh{t: t, dir: t.TempDir()}
+	m.nodeDone = make(chan struct{})
+	m.clients = m.writeClients(t)
+	edge := func() server.Config {
+		return server.Config{RedisURL: redisURL, EdgeAddr: fmt.Sprintf("127.0.0.1:%d", freePort(t))}
+	}
+	m.holder, m.holderPort = m.startEdge(t, edge())
+	m.caller, m.callerPort = m.startEdge(t, edge())
+	m.setupRoom(t)
+	return m
+}
+
+// writeClients lays down the --clients directory the server hands out.
+func (m *directMesh) writeClients(t *testing.T) string {
+	t.Helper()
+	clients := filepath.Join(m.dir, "clients")
+	if err := os.MkdirAll(clients, 0o700); err != nil {
+		t.Fatal(err)
+	}
+	data, err := os.ReadFile(clientBin)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(filepath.Join(clients, fmt.Sprintf("tunn-%s-%s", runtime.GOOS, runtime.GOARCH)), data, 0o755); err != nil {
+		t.Fatal(err)
+	}
+	return clients
+}
+
+// startEdge starts one in-process edge and returns it with its SSH port.
+func (m *directMesh) startEdge(t *testing.T, cfg server.Config) (*server.Server, int) {
+	t.Helper()
+	port := freePort(t)
+	cfg.Addr = fmt.Sprintf("127.0.0.1:%d", port)
+	cfg.HostKeyPath = filepath.Join(m.dir, fmt.Sprintf("host_%d", port))
+	cfg.ClientsDir = m.clients
+	if cfg.Public == "" {
+		cfg.Public = "tunn.sh"
+	}
+	srv, err := server.New(cfg)
+	if err != nil {
+		t.Fatal(err)
+	}
+	go func() { _ = srv.SSH.ListenAndServe() }()
+	t.Cleanup(func() { _ = srv.SSH.Close() })
+	waitDial(t, "127.0.0.1", port)
+	return srv, port
+}
+
+// setupRoom makes the admin (the caller) and a node "gpu" in one room on the
+// holder edge (shared via Redis on the multi-edge variant).
+func (m *directMesh) setupRoom(t *testing.T) {
+	t.Helper()
+	m.adminKey = m.newKey("admin")
+	m.nodeKey = m.newKey("gpu")
+	adminPub, _ := os.ReadFile(m.adminKey + ".pub")
+	nodePub, _ := os.ReadFile(m.nodeKey + ".pub")
+	room, err := m.holder.Mesh.Store.CreateRoom(strings.TrimSpace(string(adminPub)))
+	if err != nil {
+		t.Fatal(err)
+	}
+	m.roomID = room.ID
+	if _, err := m.holder.Mesh.AddMember(room.ID, strings.TrimSpace(string(nodePub)), "gpu", store.Access{Node: true}); err != nil {
+		t.Fatal(err)
+	}
+}
+
+func (m *directMesh) newKey(name string) string {
+	m.t.Helper()
+	key := filepath.Join(m.dir, name)
+	run(m.t, "ssh-keygen", "-t", "ed25519", "-N", "", "-q", "-C", name+"@e2e", "-f", key)
+	return key
+}
+
+// startNode runs the real node client against the in-process relay and waits
+// until it is online.
+func (m *directMesh) startNode() {
+	m.t.Helper()
+	m.nodeCfg = filepath.Join(m.dir, "node-ssh-config")
+	cfg := "Host *\n  IdentityFile " + m.nodeKey + "\n  IdentitiesOnly yes\n" +
+		"  StrictHostKeyChecking no\n  UserKnownHostsFile /dev/null\n  LogLevel ERROR\n  BatchMode yes\n  ConnectTimeout 10\n"
+	if err := os.WriteFile(m.nodeCfg, []byte(cfg), 0o600); err != nil {
+		m.t.Fatal(err)
+	}
+	m.nodeCache = filepath.Join(m.dir, "cache-node")
+	ctx, cancel := context.WithCancel(context.Background())
+	m.nodeCancel = cancel
+	go func() {
+		_ = node.Run(ctx, node.Config{
+			Server:   fmt.Sprintf("127.0.0.1:%d", m.holderPort),
+			SSH:      []string{"ssh", "-F", m.nodeCfg},
+			CacheDir: m.nodeCache,
+			Log:      os.Stderr,
+		})
+		close(m.nodeDone)
+	}()
+	m.waitOnline(true)
+}
+
+func (m *directMesh) stopNode() {
+	m.t.Helper()
+	if m.nodeCancel == nil {
+		return
+	}
+	m.nodeCancel()
+	select {
+	case <-m.nodeDone:
+	case <-time.After(10 * time.Second):
+		m.t.Fatal("node did not stop")
+	}
+	m.nodeCancel = nil
+	m.nodeDone = make(chan struct{})
+	m.waitOnline(false)
+}
+
+// waitOnline polls until the node is (online==true) or gone.
+func (m *directMesh) waitOnline(online bool) {
+	m.t.Helper()
+	deadline := time.Now().Add(20 * time.Second)
+	for {
+		if _, ok := m.node(); ok == online {
+			return
+		}
+		if time.Now().After(deadline) {
+			m.t.Fatalf("node online=%v not reached", online)
+		}
+		time.Sleep(50 * time.Millisecond)
+	}
+}
+
+func (m *directMesh) node() (tunnmesh.NodeInfo, bool) {
+	for _, n := range m.holder.Mesh.Online(m.roomID) {
+		if n.Name == "gpu" {
+			return n, true
+		}
+	}
+	return tunnmesh.NodeInfo{}, false
+}
+
+// callerHome provisions a caller HOME: an ssh config whose `Host tunn.sh`
+// reaches the relay and whose `Host tunn.sh+*` carries proxy (a ProxyCommand
+// line, or "" for none), plus an ssh PATH wrapper so nested `ssh` calls (the
+// dial agent's resolve / fallback) read the same config.
+func (m *directMesh) callerHome(proxy string) (home string) {
+	m.t.Helper()
+	home = filepath.Join(m.dir, "caller-"+randSuffix())
+	if err := os.MkdirAll(filepath.Join(home, ".ssh"), 0o700); err != nil {
+		m.t.Fatal(err)
+	}
+	if err := os.MkdirAll(filepath.Join(home, "bin"), 0o700); err != nil {
+		m.t.Fatal(err)
+	}
+	cfgPath := filepath.Join(home, ".ssh", "config")
+	base := fmt.Sprintf(`Host tunn.sh
+  HostName 127.0.0.1
+  Port %d
+  IdentityFile %s
+  IdentitiesOnly yes
+  StrictHostKeyChecking no
+  UserKnownHostsFile /dev/null
+  LogLevel ERROR
+  BatchMode yes
+Host tunn.sh+*
+`, m.callerPort, m.adminKey)
+	if proxy != "" {
+		base += "  " + proxy + "\n"
+	}
+	base += fmt.Sprintf(`Host *
+  IdentityFile %s
+  IdentitiesOnly yes
+  StrictHostKeyChecking no
+  UserKnownHostsFile /dev/null
+  LogLevel ERROR
+  BatchMode yes
+`, m.adminKey)
+	if err := os.WriteFile(cfgPath, []byte(base), 0o600); err != nil {
+		m.t.Fatal(err)
+	}
+	real, err := exec.LookPath("ssh")
+	if err != nil {
+		m.t.Fatal(err)
+	}
+	wrapper := "#!/bin/sh\nexec " + real + " -F '" + cfgPath + "' \"$@\"\n"
+	if err := os.WriteFile(filepath.Join(home, "bin", "ssh"), []byte(wrapper), 0o755); err != nil {
+		m.t.Fatal(err)
+	}
+	return home
+}
+
+// ssh runs `ssh <target> <cmd>` as the caller, with the wrapper ssh on PATH.
+func (m *directMesh) ssh(home, target, cmd string) result {
+	m.t.Helper()
+	ctx, cancel := context.WithTimeout(context.Background(), 40*time.Second)
+	defer cancel()
+	c := boundedCmd(ctx, filepath.Join(home, "bin", "ssh"), target, cmd)
+	c.Env = append(os.Environ(),
+		"HOME="+home,
+		"PATH="+filepath.Join(home, "bin")+":"+os.Getenv("PATH"),
+		"TUNN_CACHE=", // a clean cache: the dial binary is passed by absolute path
+	)
+	var out, errb bytes.Buffer
+	c.Stdout, c.Stderr = &out, &errb
+	return finish(m.t, c, "ssh", []string{target, cmd}, &out, &errb)
+}
+
+func randSuffix() string {
+	b := make([]byte, 4)
+	_, _ = rand.Read(b)
+	return fmt.Sprintf("%x", b)
+}
+
+// dialBlockProxy returns the ProxyCommand line of the --dial managed block, so
+// the guard scenario exercises the shipped block text.
+func dialBlockProxy(t *testing.T) string {
+	t.Helper()
+	for _, line := range strings.Split(sshconfig.DialBlock("tunn.sh", "22", ""), "\n") {
+		if s, ok := strings.CutPrefix(line, "  ProxyCommand "); ok {
+			return "ProxyCommand " + s
+		}
+	}
+	t.Fatal("DialBlock has no ProxyCommand")
+	return ""
+}
+
+// dialProxy is the ProxyCommand line that runs the real dial agent.
+func dialProxy() string {
+	return "ProxyCommand " + clientBin + " dial --relay tunn.sh %h %p"
+}
+
+// ── scenarios ────────────────────────────────────────────────────────────────
+
+// Scenario 1: two nodes on one host (LAN direct) — `ssh tunn.sh+gpu` succeeds
+// with the relay carrying no data, across a node restart.
+func TestDirectLAN(t *testing.T) {
+	m := newDirectMesh(t, server.Config{})
+	m.startNode()
+
+	for i := 0; i < 2; i++ { // before and after a restart
+		home := m.callerHome(dialProxy())
+		r := m.ssh(home, "tunn.sh+gpu", "echo direct-ok")
+		if r.code != 0 || !strings.Contains(r.stdout, "direct-ok") {
+			t.Fatalf("direct ssh (round %d): %+v", i, r)
+		}
+		n, _ := m.node()
+		if n.BytesIn != 0 || n.BytesOut != 0 {
+			t.Fatalf("relay carried data on a direct link (round %d): in=%d out=%d\nssh stderr:\n%s", i, n.BytesIn, n.BytesOut, r.stderr)
+		}
+		if i == 0 {
+			m.stopNode()
+			m.startNode()
+		}
+	}
+}
+
+// Scenario 3: the resolve answer names an unreachable candidate; the real dial
+// agent falls back to the relay and `ssh` still succeeds.
+func TestDirectFallbackUnreachable(t *testing.T) {
+	m := newDirectMesh(t, server.Config{})
+	m.startNode()
+
+	// Shim `ssh` on PATH: answer `resolve` with an unreachable (TEST-NET-1)
+	// candidate; every other invocation is the real ssh.
+	home := m.callerHome(dialProxy())
+	real, err := exec.LookPath("ssh")
+	if err != nil {
+		t.Fatal(err)
+	}
+	cfgPath := filepath.Join(home, ".ssh", "config")
+	shim := "#!/bin/sh\n" +
+		"for a in \"$@\"; do\n" +
+		"  if [ \"$a\" = resolve ]; then\n" +
+		"    printf '%s\\n' '{\"name\":\"gpu\",\"candidates\":[{\"type\":\"host\",\"host\":\"192.0.2.1\",\"port\":9}]}'\n" +
+		"    exit 0\n" +
+		"  fi\n" +
+		"done\n" +
+		"exec " + real + " -F '" + cfgPath + "' \"$@\"\n"
+	if err := os.WriteFile(filepath.Join(home, "bin", "ssh"), []byte(shim), 0o755); err != nil {
+		t.Fatal(err)
+	}
+
+	r := m.ssh(home, "tunn.sh+gpu", "echo fallback-ok")
+	if r.code != 0 || !strings.Contains(r.stdout, "fallback-ok") {
+		t.Fatalf("fallback ssh: %+v", r)
+	}
+	n, _ := m.node()
+	if n.BytesIn == 0 && n.BytesOut == 0 {
+		t.Fatalf("expected the relay to carry the session: in=%d out=%d", n.BytesIn, n.BytesOut)
+	}
+}
+
+// Scenario 4: the installed --dial block on a machine whose $cache/tunn is
+// absent degrades to `ssh -W` (the relay leg) and still connects.
+func TestDirectMissingBinaryGuard(t *testing.T) {
+	m := newDirectMesh(t, server.Config{})
+	m.startNode()
+
+	// Install the block itself (no ProxyCommand override here): the guard must
+	// fall back because no client is in $cache.
+	home := m.callerHome("")
+	cfgPath := filepath.Join(home, ".ssh", "config")
+	guard := dialBlockProxy(t)
+	b, _ := os.ReadFile(cfgPath)
+	b = append(b, []byte("Host tunn.sh+*\n  "+guard+"\n")...)
+	if err := os.WriteFile(cfgPath, b, 0o600); err != nil {
+		t.Fatal(err)
+	}
+
+	r := m.ssh(home, "tunn.sh+gpu", "echo guard-ok")
+	if r.code != 0 || !strings.Contains(r.stdout, "guard-ok") {
+		t.Fatalf("guard ssh: %+v", r)
+	}
+	n, _ := m.node()
+	if n.BytesIn == 0 && n.BytesOut == 0 {
+		t.Fatalf("the guard should have used the relay: in=%d out=%d", n.BytesIn, n.BytesOut)
+	}
+}
+
+// Scenario 2: the node is held by one edge and the caller talks to another; the
+// caller's `resolve` reads the node's candidates from the shared Redis lease, so
+// the direct link still fires and neither edge carries data.
+func TestDirectMultiEdge(t *testing.T) {
+	mr := miniredis.RunT(t)
+	m := newDirectMeshTwoEdge(t, "redis://"+mr.Addr())
+	m.startNode()
+
+	home := m.callerHome(dialProxy())
+	r := m.ssh(home, "tunn.sh+gpu", "echo multiedge-ok")
+	if r.code != 0 || !strings.Contains(r.stdout, "multiedge-ok") {
+		t.Fatalf("multi-edge direct ssh: %+v", r)
+	}
+	n, _ := m.node()
+	if n.BytesIn != 0 || n.BytesOut != 0 {
+		t.Fatalf("relay carried data across edges: in=%d out=%d\nssh stderr:\n%s", n.BytesIn, n.BytesOut, r.stderr)
+	}
+	if s := m.caller.Mesh.LiveStreams(); s.SplicedOut != 0 {
+		t.Fatalf("the caller's edge spliced %d stream(s); the direct link should not touch it", s.SplicedOut)
+	}
+}
+
+func waitDial(t *testing.T, host string, port int) {
+	t.Helper()
+	deadline := time.Now().Add(10 * time.Second)
+	for {
+		c, err := net.Dial("tcp", net.JoinHostPort(host, fmt.Sprint(port)))
+		if err == nil {
+			_ = c.Close()
+			return
+		}
+		if time.Now().After(deadline) {
+			t.Fatalf("relay did not start: %v", err)
+		}
+		time.Sleep(50 * time.Millisecond)
+	}
+}

@@ -129,13 +129,14 @@ func TestSameSubnet(t *testing.T) {
 }
 
 func TestPrefixOf(t *testing.T) {
-	// A 4-byte IPv4 net and a 16-byte IPv6 net both convert.
+	// A 4-byte IPv4 net and a 16-byte IPv6 net both convert, keeping the
+	// interface's own address (not the masked network).
 	v4 := &net.IPNet{IP: net.IP{192, 168, 1, 20}, Mask: net.CIDRMask(24, 32)}
-	if p, ok := prefixOf(v4); !ok || p.String() != "192.168.1.0/24" {
-		t.Errorf("prefixOf(v4) = %v, %v", p, ok)
+	if p, ok := prefixOf(v4); !ok || p.Addr().String() != "192.168.1.20" || p.Masked().String() != "192.168.1.0/24" {
+		t.Errorf("prefixOf(v4) = %v (addr %v), %v", p, p.Addr(), ok)
 	}
 	v6 := &net.IPNet{IP: net.ParseIP("fd00::1"), Mask: net.CIDRMask(64, 128)}
-	if p, ok := prefixOf(v6); !ok || p.String() != "fd00::/64" {
-		t.Errorf("prefixOf(v6) = %v, %v", p, ok)
+	if p, ok := prefixOf(v6); !ok || p.Addr().String() != "fd00::1" || p.Masked().String() != "fd00::/64" {
+		t.Errorf("prefixOf(v6) = %v (addr %v), %v", p, p.Addr(), ok)
 	}
 }

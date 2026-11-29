@@ -368,7 +368,7 @@ func (s *Server) handleSession(sess ssh.Session) {
 	case "download":
 		code = s.cmdDownload(sess, args[1:])
 	case "ssh-config":
-		code = s.cmdSSHConfig(sess)
+		code = s.cmdSSHConfig(sess, args[1:])
 	case "skill":
 		code = s.cmdSkill(sess)
 	case "resolve":
