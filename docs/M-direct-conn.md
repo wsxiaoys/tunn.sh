@@ -132,28 +132,29 @@ metadata, never LAN bytes. The relay is a directory, not a data path.
 
 ```
 {"type":"hello","version":1,"host_key":"ssh-ed25519 …","platform":"linux/amd64",
- "streams":["ssh","web","mux"],"endpoints":[{"host":"192.168.1.20","port":2222},{"host":"10.8.0.3","port":2222}]}
+ "streams":["ssh","web","mux"],"candidates":[{"type":"host","host":"192.168.1.20","port":2222},{"type":"host","host":"10.8.0.3","port":2222}]}
 ```
 
-New `Msg` field `Endpoints []Endpoint` (`Endpoint{host, port}`). It is part of the
-node's self-description at connect time; the relay stores it for the life of the
-session and drops it on disconnect. **No separate message is needed:** the
-endpoint changes that matter (the primary LAN IP changing, an interface going
-down) also drop the node→relay control connection, so the node reconnects and
-re-`hello`s. A live refresh message is deferred — it would only cover a
-*secondary* interface changing without dropping the control connection.
+New `Msg` field `Candidates []Candidate` (`Candidate{type, host, port}` — ICE
+naming: `type` is `host` now, `srflx`/`relay` later). It is part of the node's
+self-description at connect time; the relay stores it for the life of the session
+and drops it on disconnect. **No separate message is needed:** the candidate
+changes that matter (the primary LAN IP changing, an interface going down) also
+drop the node→relay control connection, so the node reconnects and re-`hello`s. A
+live refresh message is deferred — it would only cover a *secondary* interface
+changing without dropping the control connection.
 
-**2. Discover — caller → relay**, a new command (`ssh tunn.sh endpoints <name>`),
+**2. Resolve — caller → relay**, a new command (`ssh tunn.sh resolve <name>`),
 dispatched like the existing ones (`internal/server/server.go:353`):
 
 ```
-$ ssh tunn.sh endpoints desk
-{"name":"desk","endpoints":[{"host":"192.168.1.20","port":2222}]}
+$ ssh tunn.sh resolve desk
+{"name":"desk","candidates":[{"type":"host","host":"192.168.1.20","port":2222}]}
 ```
 
 Request = the target name. Auth/authorization reuse the caller's member key and
 `Mesh.Resolve` (the same check `direct-tcpip` does). Response = one JSON line on
-stdout, exit 0; empty `endpoints` if the target reports none; non-zero + stderr
+stdout, exit 0; empty `candidates` if the target reports none; non-zero + stderr
 if unknown or denied.
 
 `tunn dial` runs (2), then `net.Dial`s the candidates from (1) directly (§7c),
@@ -453,7 +454,7 @@ So rung 2 does **not** force leaving Fly.
 - **`tunn dial` is a `ProxyCommand` pipe**; `ssh tunn.sh+<name>` is unchanged.
 - **Bare-`ssh` callers are untouched** and always have the relay.
 - **`tunn dial` is built in Rung 1** (§5, §7): `ProxyCommand` pipe + LAN direct leg + relay fallback.
-- **Rung 1 control plane: one `hello` field + one command** (§5c): `Endpoints []Endpoint` on `hello`, and `ssh tunn.sh endpoints <name>` (`{host,port}` JSON). No separate report message — endpoint changes that matter also drop the control connection and re-`hello`.
+- **Rung 1 control plane: one `hello` field + one command** (§5c): `Candidates []Candidate` on `hello` (`{type,host,port}`, ICE naming), and `ssh tunn.sh resolve <name>` returning `{"candidates":[…]}`. No separate report message — candidate changes that matter also drop the control connection and re-`hello`.
 - **The relay leg is the existing SSH `direct-tcpip` path — no new relay protocol** (§7b).
 - **Rung 1's LAN leg may be TCP (no new protocol)**; the WAN leg is QUIC/UDP and its wire format is deferred (§7c, §7d, §8).
 - **WAN direct leg is ed25519-only by default**; other room key types keep the relay (§7d).
