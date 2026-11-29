@@ -279,6 +279,10 @@ func (m *directMesh) ssh(home, target, cmd string) result {
 		"HOME="+home,
 		"PATH="+filepath.Join(home, "bin")+":"+os.Getenv("PATH"),
 		"TUNN_CACHE=", // a clean cache: the dial binary is passed by absolute path
+		// The relay is a loopback edge, so there is no STUN server; disable the
+		// WAN gather so the dialer never tries the public default.
+		"TUNN_STUN=off",
+		"TUNN_STUN_SECONDARY=off",
 	)
 	var out, errb bytes.Buffer
 	c.Stdout, c.Stderr = &out, &errb
@@ -334,26 +338,29 @@ func TestDirectLAN(t *testing.T) {
 	}
 }
 
-// Scenario 3: the resolve answer names an unreachable candidate; the real dial
+// Scenario 3: the punch answer names an unreachable candidate; the real dial
 // agent falls back to the relay and `ssh` still succeeds.
 func TestDirectFallbackUnreachable(t *testing.T) {
 	m := newDirectMesh(t, server.Config{})
 	m.startNode()
 
-	// Shim `ssh` on PATH: answer `resolve` with an unreachable (TEST-NET-1)
-	// candidate; every other invocation is the real ssh.
+	// Shim `ssh` on PATH: answer `punch` with an unreachable (TEST-NET-1)
+	// candidate and a valid host key; every other invocation is the real ssh.
 	home := m.callerHome(dialProxy())
 	real, err := exec.LookPath("ssh")
 	if err != nil {
 		t.Fatal(err)
 	}
 	cfgPath := filepath.Join(home, ".ssh", "config")
+	impostorPub, err := os.ReadFile(m.newKey("impostor") + ".pub")
+	if err != nil {
+		t.Fatal(err)
+	}
+	resp := fmt.Sprintf(`{"ok":true,"host_key":%q,"candidates":[{"type":"host","host":"192.0.2.1","port":9}]}`,
+		strings.TrimSpace(string(impostorPub)))
 	shim := "#!/bin/sh\n" +
 		"for a in \"$@\"; do\n" +
-		"  if [ \"$a\" = resolve ]; then\n" +
-		"    printf '%s\\n' '{\"name\":\"gpu\",\"candidates\":[{\"type\":\"host\",\"host\":\"192.0.2.1\",\"port\":9}]}'\n" +
-		"    exit 0\n" +
-		"  fi\n" +
+		"  if [ \"$a\" = punch ]; then printf '%s\\n' '" + resp + "'; exit 0; fi\n" +
 		"done\n" +
 		"exec " + real + " -F '" + cfgPath + "' \"$@\"\n"
 	if err := os.WriteFile(filepath.Join(home, "bin", "ssh"), []byte(shim), 0o755); err != nil {
@@ -397,9 +404,18 @@ func TestDirectMissingBinaryGuard(t *testing.T) {
 	}
 }
 
+// directPunchBudget bounds the bytes the relay may carry for a *direct* link:
+// the punch signalling is one small JSON exchange each way (a few hundred
+// bytes), whereas a relayed SSH session is multiple kilobytes. So a direct link
+// keeps the node's relay byte counters well under this, and a relayed one blows
+// past it.
+const directPunchBudget = 1024
+
 // Scenario 2: the node is held by one edge and the caller talks to another; the
-// caller's `resolve` reads the node's candidates from the shared Redis lease, so
-// the direct link still fires and neither edge carries data.
+// caller's `punch` crosses the relay to read the node's candidates from the
+// shared Redis lease, so the direct link still fires and the relay carries only
+// the small punch exchange, not the session. The caller's edge splices nothing
+// by the time the session is over.
 func TestDirectMultiEdge(t *testing.T) {
 	mr := miniredis.RunT(t)
 	m := newDirectMeshTwoEdge(t, "redis://"+mr.Addr())
@@ -411,8 +427,8 @@ func TestDirectMultiEdge(t *testing.T) {
 		t.Fatalf("multi-edge direct ssh: %+v", r)
 	}
 	n, _ := m.node()
-	if n.BytesIn != 0 || n.BytesOut != 0 {
-		t.Fatalf("relay carried data across edges: in=%d out=%d\nssh stderr:\n%s", n.BytesIn, n.BytesOut, r.stderr)
+	if n.BytesIn > directPunchBudget || n.BytesOut > directPunchBudget {
+		t.Fatalf("the relay carried more than the punch exchange across edges: in=%d out=%d\nssh stderr:\n%s", n.BytesIn, n.BytesOut, r.stderr)
 	}
 	if s := m.caller.Mesh.LiveStreams(); s.SplicedOut != 0 {
 		t.Fatalf("the caller's edge spliced %d stream(s); the direct link should not touch it", s.SplicedOut)

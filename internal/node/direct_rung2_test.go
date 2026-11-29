@@ -15,6 +15,7 @@ import (
 	"github.com/quic-go/quic-go"
 	"golang.org/x/crypto/ssh"
 
+	"tunn.sh/internal/netiface"
 	"tunn.sh/internal/proto"
 	"tunn.sh/internal/stun"
 )
@@ -71,7 +72,7 @@ func quicDial(t *testing.T, dl *directLink, hostPriv ed25519.PrivateKey) *quic.C
 	tr := &quic.Transport{Conn: pc}
 	tlsConf := &tls.Config{
 		InsecureSkipVerify: true,
-		NextProtos:         []string{directALPN},
+		NextProtos:         []string{proto.DirectALPN},
 		MinVersion:         tls.VersionTLS13,
 		VerifyPeerCertificate: func(raw [][]byte, _ [][]*x509.Certificate) error {
 			c, err := x509.ParseCertificate(raw[0])
@@ -260,14 +261,14 @@ func TestPunchReplyAndSpray(t *testing.T) {
 	if err != nil {
 		t.Fatalf("no punch probe arrived: %v", err)
 	}
-	if !isPunchProbe(buf[:n]) || punchKind(buf[:n]) != punchKindPing {
+	if !proto.IsPunchProbe(buf[:n]) || proto.PunchKind(buf[:n]) != proto.PunchKindPing {
 		t.Fatalf("probe is not a punch ping: %q", buf[:n])
 	}
-	if got := string(buf[punchPrefixLen:n]); got != "spray-1" {
+	if got := proto.PunchToken(buf[:n]); got != "spray-1" {
 		t.Fatalf("probe token = %q, want spray-1", got)
 	}
 	// Answer the ping: the node signals the punch and stops spraying.
-	if _, err := caller.WriteToUDP(encodeProbe(punchKindPong, "spray-1"), from); err != nil {
+	if _, err := caller.WriteToUDP(proto.EncodePunchProbe(proto.PunchKindPong, "spray-1"), from); err != nil {
 		t.Fatal(err)
 	}
 }
@@ -377,7 +378,7 @@ func TestClassifyPacket(t *testing.T) {
 	if got := classifyPacket(stunReq); got != packetSTUN {
 		t.Errorf("STUN request classified as %d, want packetSTUN", got)
 	}
-	probe := encodeProbe(punchKindPing, "tok")
+	probe := proto.EncodePunchProbe(proto.PunchKindPing, "tok")
 	if got := classifyPacket(probe); got != packetPunch {
 		t.Errorf("punch probe classified as %d, want packetPunch", got)
 	}
@@ -431,4 +432,27 @@ func containsCandidate(list []proto.Candidate, want proto.Candidate) bool {
 		}
 	}
 	return false
+}
+
+// candidates carry the listener's port and only addresses a peer could dial,
+// re-enumerated from the host's interfaces; a nil listener reports none.
+func TestDirectCandidates(t *testing.T) {
+	srv := newInnerServer(hostKey(t), "")
+	dl := startDirect2(t, srv, StunConfig{Primary: "off"})
+	for _, c := range dl.candidates() {
+		if c.Type != "host" {
+			t.Errorf("candidate type = %q, want host", c.Type)
+		}
+		if c.Port != dl.port {
+			t.Errorf("candidate port = %d, want %d", c.Port, dl.port)
+		}
+		ip, err := netip.ParseAddr(c.Host)
+		if err != nil || !netiface.Usable(ip) {
+			t.Errorf("candidate host %q is not a usable address (%v)", c.Host, err)
+		}
+	}
+	var nilLink *directLink
+	if nilLink.candidates() != nil {
+		t.Error("a missing listener must report no candidates")
+	}
 }
