@@ -115,12 +115,19 @@ func TestDirectPrefaceReject(t *testing.T) {
 
 // A connection that never sends its preface is closed after the timeout.
 func TestDirectPrefaceTimeout(t *testing.T) {
-	old := directPrefaceTimeout
-	directPrefaceTimeout = 150 * time.Millisecond
-	defer func() { directPrefaceTimeout = old }()
-
 	srv := newInnerServer(hostKey(t), "")
-	dl := startDirect(t, srv)
+	ctx, cancel := context.WithCancel(context.Background())
+	dl := listenDirect(srv, io.Discard)
+	if dl == nil {
+		cancel()
+		t.Fatal("listenDirect returned nil")
+	}
+	dl.prefaceTimeout = 150 * time.Millisecond
+	go dl.serve(ctx)
+	t.Cleanup(func() {
+		cancel()
+		_ = dl.Close()
+	})
 
 	c, err := net.Dial("tcp", fmt.Sprintf("127.0.0.1:%d", dl.port))
 	if err != nil {
@@ -133,7 +140,7 @@ func TestDirectPrefaceTimeout(t *testing.T) {
 		t.Fatal("idle connection stayed open; want close")
 	}
 	if d := time.Since(start); d > 2*time.Second {
-		t.Fatalf("preface timeout took %s, want ~%s", d, directPrefaceTimeout)
+		t.Fatalf("preface timeout took %s, want ~%s", d, dl.prefaceTimeout)
 	}
 }
 

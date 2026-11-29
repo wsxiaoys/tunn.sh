@@ -11,10 +11,10 @@ import (
 	"tunn.sh/internal/proto"
 )
 
-// directPrefaceTimeout bounds how long a direct connection may take to send its
-// preface before the node hangs up, so a port scanner or a stray service cannot
-// pin a goroutine. A variable so a test can shorten it.
-var directPrefaceTimeout = 5 * time.Second
+// directPrefaceTimeout bounds how long a direct connection may take to finish
+// its preface exchange before the node hangs up, so a port scanner or a stray
+// service cannot pin a goroutine.
+const directPrefaceTimeout = 5 * time.Second
 
 // directLink is the node's direct (rung 1, LAN) listener: a TCP socket separate
 // from the relay path, whose connections open with the versioned direct-link
@@ -26,10 +26,11 @@ var directPrefaceTimeout = 5 * time.Second
 // caller's direct session survives a relay reconnect; the candidate port it
 // advertises is therefore stable across reconnects.
 type directLink struct {
-	ln   net.Listener
-	port int
-	srv  *innerServer
-	log  io.Writer
+	ln             net.Listener
+	port           int
+	srv            *innerServer
+	log            io.Writer
+	prefaceTimeout time.Duration
 }
 
 // listenDirect binds the direct listener on an ephemeral port. A bind failure
@@ -47,7 +48,7 @@ func listenDirect(srv *innerServer, log io.Writer) *directLink {
 		fmt.Fprintf(log, "tunn.sh: direct listener: unexpected addr %T (direct links disabled)\n", ln.Addr())
 		return nil
 	}
-	return &directLink{ln: ln, port: addr.Port, srv: srv, log: log}
+	return &directLink{ln: ln, port: addr.Port, srv: srv, log: log, prefaceTimeout: directPrefaceTimeout}
 }
 
 // candidates returns the node's host candidates for its hello — the machine's
@@ -82,10 +83,10 @@ func (d *directLink) serve(ctx context.Context) {
 }
 
 // handle validates the direct-link preface, answers the ack, then hands the
-// socket to the inner SSH server. The preface read is bounded; the deadline is
-// cleared before the hand-off so the SSH handshake is not rushed.
+// socket to the inner SSH server. Both preface read and ack write are bounded;
+// the deadline is cleared before the hand-off so the SSH handshake is not rushed.
 func (d *directLink) handle(c net.Conn) {
-	_ = c.SetReadDeadline(time.Now().Add(directPrefaceTimeout))
+	_ = c.SetDeadline(time.Now().Add(d.prefaceTimeout))
 	if _, err := proto.ReadDirectHello(c); err != nil {
 		_ = c.Close()
 		return
@@ -94,7 +95,7 @@ func (d *directLink) handle(c net.Conn) {
 		_ = c.Close()
 		return
 	}
-	_ = c.SetReadDeadline(time.Time{})
+	_ = c.SetDeadline(time.Time{})
 	d.srv.serveConn(c)
 }
 

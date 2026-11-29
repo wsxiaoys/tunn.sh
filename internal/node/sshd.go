@@ -33,6 +33,7 @@ type innerServer struct {
 
 	mu    sync.RWMutex
 	keys  map[string]bool   // ssh wire-format public keys
+	fps   map[string]bool   // SHA256 fingerprints of authorized keys (for conn tracking)
 	xkeys map[[32]byte]bool // the ed25519 ones in X25519 form (web terminals)
 	webs  map[*webSession]bool
 
@@ -55,8 +56,8 @@ func newInnerServer(hostKey ed25519.PrivateKey, shell string) *innerServer {
 		panic(err)
 	}
 	s := &innerServer{hostKey: signer, noise: nk, shell: shell,
-		keys: map[string]bool{}, xkeys: map[[32]byte]bool{}, webs: map[*webSession]bool{},
-		sshConns: map[*ssh.ServerConn]string{}}
+		keys: map[string]bool{}, fps: map[string]bool{}, xkeys: map[[32]byte]bool{},
+		webs: map[*webSession]bool{}, sshConns: map[*ssh.ServerConn]string{}}
 	s.cfg = &ssh.ServerConfig{
 		ServerVersion: "SSH-2.0-tunn.sh-node",
 		PublicKeyCallback: func(_ ssh.ConnMetadata, key ssh.PublicKey) (*ssh.Permissions, error) {
@@ -95,7 +96,7 @@ func (s *innerServer) setKeys(lines []string) {
 		}
 	}
 	s.mu.Lock()
-	s.keys, s.xkeys = keys, xkeys
+	s.keys, s.fps, s.xkeys = keys, fps, xkeys
 	var gone []*webSession
 	for w := range s.webs {
 		if !xkeys[w.peer] {
@@ -117,20 +118,27 @@ func (s *innerServer) setKeys(lines []string) {
 	}
 }
 
-// trackConn registers or unregisters an active inner SSH connection with the
-// server (keyed by the caller's key fingerprint), so setKeys can close it when
-// the key is revoked.
-func (s *innerServer) trackConn(sc *ssh.ServerConn, add bool) {
+// trackConn registers an active inner SSH connection with the server (keyed by
+// the caller's key fingerprint) and reports whether the key is still authorized.
+// Re-checking under s.mu closes the TOCTOU window if setKeys revoked the key
+// between PublicKeyCallback and trackConn.
+func (s *innerServer) trackConn(sc *ssh.ServerConn) bool {
 	fp := ""
 	if sc.Permissions != nil {
 		fp = sc.Permissions.Extensions["fp"]
 	}
 	s.mu.Lock()
-	if add {
-		s.sshConns[sc] = fp
-	} else {
-		delete(s.sshConns, sc)
+	defer s.mu.Unlock()
+	if !s.fps[fp] {
+		return false
 	}
+	s.sshConns[sc] = fp
+	return true
+}
+
+func (s *innerServer) untrackConn(sc *ssh.ServerConn) {
+	s.mu.Lock()
+	delete(s.sshConns, sc)
 	s.mu.Unlock()
 }
 
@@ -166,8 +174,10 @@ func (s *innerServer) serveConn(c net.Conn) {
 		return
 	}
 	defer sc.Close()
-	s.trackConn(sc, true)
-	defer s.trackConn(sc, false)
+	if !s.trackConn(sc) {
+		return
+	}
+	defer s.untrackConn(sc)
 	go ssh.DiscardRequests(reqs) // no global requests (no -R forwarding)
 	for nc := range chans {
 		switch nc.ChannelType() {
