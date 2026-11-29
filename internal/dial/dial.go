@@ -146,10 +146,8 @@ type runner struct {
 	token  string
 
 	pc     net.PacketConn
-	stunPC *chanConn
-	quicPC *chanConn
+	stunPC *stunConn
 	stunCh chan datagram
-	quicCh chan datagram
 	tr     *quic.Transport
 	tlsx   *tls.Config
 
@@ -236,23 +234,21 @@ func (r *runner) run(ctx context.Context) error {
 		return rerr
 	}
 	r.pc = pc
-	// On exit, unblock the demux readers first (close closed) so the QUIC
-	// transport's read loop can return and Close does not block; then stop the
-	// socket.
+	// The raw UDP socket goes straight to quic.Transport, so the transport owns
+	// every read: it decodes QUIC packets natively and hands the rest back
+	// through ReadNonQUICPacket (readNonQUIC feeds the STUN client). On exit,
+	// close the transport first (unblocking its reader) and then the socket.
+	r.tr = &quic.Transport{Conn: pc}
 	closed := make(chan struct{})
 	defer func() {
 		close(closed)
-		if r.tr != nil {
-			_ = r.tr.Close()
-		}
+		_ = r.tr.Close()
 		_ = pc.Close()
 	}()
 
 	r.stunCh = make(chan datagram, 32)
-	r.quicCh = make(chan datagram, 256)
-	r.stunPC = &chanConn{pc: pc, ch: r.stunCh, closed: closed}
-	r.quicPC = &chanConn{pc: pc, ch: r.quicCh, closed: closed}
-	go r.readLoop()
+	r.stunPC = &stunConn{tr: r.tr, ch: r.stunCh, closed: closed}
+	go r.readNonQUIC(ctx)
 
 	r.token = newToken()
 
@@ -266,7 +262,6 @@ func (r *runner) run(ctx context.Context) error {
 	}
 	if p.hostPub != nil {
 		r.tlsx = pinTLS(p.hostPub)
-		r.tr = &quic.Transport{Conn: r.quicPC}
 	}
 
 	w, err := r.race(ctx, p)
@@ -288,35 +283,27 @@ func (r *runner) bind() (net.PacketConn, error) {
 	return net.ListenUDP("udp", &net.UDPAddr{})
 }
 
-// readLoop demultiplexes every inbound datagram on the shared UDP socket by its
-// first bytes: a STUN message to the STUN client view, a punch probe/pong
-// handled inline, and everything else to the QUIC transport.
-func (r *runner) readLoop() {
+// readNonQUIC drains the datagrams quic.Transport classifies as non-QUIC (both
+// leading bits of the first byte clear), forwarding STUN replies to the STUN
+// client view. A punch pong from the node needs no handling — the caller only
+// needs the probes it sends out, which open its own NAT pinhole — so a
+// non-STUN datagram is dropped.
+func (r *runner) readNonQUIC(ctx context.Context) {
 	buf := make([]byte, 65535)
 	for {
-		n, addr, err := r.pc.ReadFrom(buf)
+		n, addr, err := r.tr.ReadNonQUICPacket(ctx, buf)
 		if err != nil {
 			return
 		}
+		if !stun.IsPacket(buf[:n]) {
+			continue
+		}
 		b := make([]byte, n)
 		copy(b, buf[:n])
-		switch {
-		case stun.IsPacket(b):
-			r.enqueue(r.stunCh, datagram{data: b, addr: addr})
-		case proto.IsPunchProbe(b):
-			// A pong (or a stray ping): the caller's own spray only needs the
-			// outbound packet, so nothing to do here.
+		select {
+		case r.stunCh <- datagram{data: b, addr: addr}:
 		default:
-			r.enqueue(r.quicCh, datagram{data: b, addr: addr})
 		}
-	}
-}
-
-// enqueue never blocks: a full queue drops the datagram (fine for UDP).
-func (r *runner) enqueue(ch chan datagram, d datagram) {
-	select {
-	case ch <- d:
-	default:
 	}
 }
 
@@ -659,7 +646,7 @@ func (r *runner) launchSpray(ctx context.Context, cands []proto.Candidate) {
 	go func() {
 		fire := func() {
 			for _, a := range addrs {
-				_, _ = r.pc.WriteTo(pkt, a)
+				_, _ = r.tr.WriteTo(pkt, a)
 			}
 		}
 		fire()
@@ -1026,12 +1013,13 @@ func (p *relayPipe) Close() error {
 
 // ── demux views ─────────────────────────────────────────────────────────────
 
-// chanConn is a net.PacketConn view over a demultiplexed packet channel: reads
-// come from ch, writes go to the shared real socket pc. It lets the caller hand
-// the same UDP socket to two consumers (the STUN client and the QUIC transport)
-// without either reading the other's datagrams.
-type chanConn struct {
-	pc     net.PacketConn
+// stunConn is the STUN client's view of the caller's shared UDP socket. The raw
+// socket now belongs to quic.Transport, so reads come from the non-QUIC channel
+// that readNonQUIC fills and writes go through the transport (tr.WriteTo); this
+// lets the STUN client gather on the same NAT mapping QUIC uses without either
+// reading the other's datagrams. It satisfies stun.PacketConn.
+type stunConn struct {
+	tr     *quic.Transport
 	ch     chan datagram
 	closed <-chan struct{}
 
@@ -1039,7 +1027,7 @@ type chanConn struct {
 	deadline time.Time
 }
 
-func (c *chanConn) ReadFrom(p []byte) (int, net.Addr, error) {
+func (c *stunConn) ReadFrom(p []byte) (int, net.Addr, error) {
 	c.mu.Lock()
 	dl := c.deadline
 	c.mu.Unlock()
@@ -1060,19 +1048,19 @@ func (c *chanConn) ReadFrom(p []byte) (int, net.Addr, error) {
 	}
 }
 
-func (c *chanConn) WriteTo(p []byte, addr net.Addr) (int, error) { return c.pc.WriteTo(p, addr) }
+func (c *stunConn) WriteTo(p []byte, addr net.Addr) (int, error) { return c.tr.WriteTo(p, addr) }
 
-func (c *chanConn) Close() error { return nil } // the shared socket is closed by runner
+func (c *stunConn) Close() error { return nil } // the shared socket is closed by runner
 
-func (c *chanConn) LocalAddr() net.Addr { return c.pc.LocalAddr() }
+func (c *stunConn) LocalAddr() net.Addr { return c.tr.Conn.LocalAddr() }
 
-func (c *chanConn) SetDeadline(t time.Time) error { return c.SetReadDeadline(t) }
+func (c *stunConn) SetDeadline(t time.Time) error { return c.SetReadDeadline(t) }
 
-func (c *chanConn) SetReadDeadline(t time.Time) error {
+func (c *stunConn) SetReadDeadline(t time.Time) error {
 	c.mu.Lock()
 	c.deadline = t
 	c.mu.Unlock()
 	return nil
 }
 
-func (c *chanConn) SetWriteDeadline(time.Time) error { return nil }
+func (c *stunConn) SetWriteDeadline(time.Time) error { return nil }

@@ -76,49 +76,28 @@ func startTestNode(t *testing.T, key ed25519.PrivateKey, token string, backend f
 	return &testNode{hostKeyLine: authKeyLine(t, key), port: sim.port, sim: sim}
 }
 
-// nodeSim is a minimal node direct listener: a demultiplexed UDP socket that
-// answers punch pings, optionally sprays probes at caller candidates, and
-// serves the rung-2 QUIC preface into backend.
+// nodeSim is a minimal node direct listener: a raw UDP socket handed to
+// quic.Transport that answers the non-QUIC punch pings it reads back, optionally
+// sprays probes at caller candidates, and serves the rung-2 QUIC preface into
+// backend.
 type nodeSim struct {
-	port   int
-	pc     net.PacketConn
-	tr     *quic.Transport
-	ln     *quic.Listener
-	stop   chan struct{}
-	closed chan struct{}
-	once   sync.Once
+	port int
+	pc   net.PacketConn
+	tr   *quic.Transport
+	ln   *quic.Listener
+	stop chan struct{}
+	once sync.Once
 }
 
 func startSim(t *testing.T, key ed25519.PrivateKey, token string, pc net.PacketConn, sprayAt []*net.UDPAddr, backend func(net.Conn)) *nodeSim {
 	t.Helper()
-	quicCh := make(chan datagram, 256)
-	closed := make(chan struct{})
-	go func() {
-		buf := make([]byte, 65535)
-		for {
-			n, addr, err := pc.ReadFrom(buf)
-			if err != nil {
-				return
-			}
-			b := append([]byte(nil), buf[:n]...)
-			if proto.IsPunchProbe(b) {
-				if (token == "" || proto.PunchToken(b) == token) && proto.PunchKind(b) == proto.PunchKindPing {
-					_, _ = pc.WriteTo(proto.EncodePunchProbe(proto.PunchKindPong, proto.PunchToken(b)), addr)
-				}
-				continue
-			}
-			select {
-			case quicCh <- datagram{data: b, addr: addr}:
-			default:
-			}
-		}
-	}()
-
 	cert, err := selfSignedCert(key)
 	if err != nil {
 		t.Fatal(err)
 	}
-	tr := &quic.Transport{Conn: &chanConn{pc: pc, ch: quicCh, closed: closed}}
+	// The raw socket goes straight to the transport; punch pings arrive back
+	// through ReadNonQUICPacket (answerProbes), QUIC packets are decoded here.
+	tr := &quic.Transport{Conn: pc}
 	ln, err := tr.Listen(&tls.Config{
 		Certificates: []tls.Certificate{cert},
 		NextProtos:   []string{proto.DirectALPN},
@@ -127,11 +106,12 @@ func startSim(t *testing.T, key ed25519.PrivateKey, token string, pc net.PacketC
 	if err != nil {
 		t.Fatal(err)
 	}
-	sim := &nodeSim{port: pc.LocalAddr().(*net.UDPAddr).Port, pc: pc, tr: tr, ln: ln, stop: make(chan struct{}), closed: closed}
+	sim := &nodeSim{port: pc.LocalAddr().(*net.UDPAddr).Port, pc: pc, tr: tr, ln: ln, stop: make(chan struct{})}
 	t.Cleanup(func() {
 		sim.close()
 	})
 	go sim.accept(token, backend)
+	go sim.answerProbes(token)
 	if len(sprayAt) > 0 {
 		go sim.spray(sprayAt)
 	}
@@ -163,13 +143,32 @@ func (s *nodeSim) accept(token string, backend func(net.Conn)) {
 	}
 }
 
+// answerProbes reads the datagrams quic.Transport classifies as non-QUIC and
+// answers a punch ping with a pong, the node's probe handler.
+func (s *nodeSim) answerProbes(token string) {
+	buf := make([]byte, 65535)
+	for {
+		n, addr, err := s.tr.ReadNonQUICPacket(context.Background(), buf)
+		if err != nil {
+			return
+		}
+		b := buf[:n]
+		if !proto.IsPunchProbe(b) {
+			continue
+		}
+		if (token == "" || proto.PunchToken(b) == token) && proto.PunchKind(b) == proto.PunchKindPing {
+			_, _ = s.tr.WriteTo(proto.EncodePunchProbe(proto.PunchKindPong, proto.PunchToken(b)), addr)
+		}
+	}
+}
+
 // spray sends punch pings at the caller's candidates periodically, opening the
 // node's NAT pinhole (the restricted-cone case).
 func (s *nodeSim) spray(addrs []*net.UDPAddr) {
 	pkt := proto.EncodePunchProbe(proto.PunchKindPing, "spray")
 	for {
 		for _, a := range addrs {
-			_, _ = s.pc.WriteTo(pkt, a)
+			_, _ = s.tr.WriteTo(pkt, a)
 		}
 		select {
 		case <-s.stop:
@@ -183,7 +182,6 @@ func (s *nodeSim) close() {
 	s.once.Do(func() {
 		close(s.stop)
 		_ = s.ln.Close()
-		close(s.closed) // unblock the transport's demux read loop before Close
 		_ = s.tr.Close()
 		_ = s.pc.Close()
 	})
@@ -411,8 +409,9 @@ func TestGatherStunSymmetric(t *testing.T) {
 	}
 }
 
-// newStunRunner builds a runner with a bound UDP socket and the demux read loop
-// running, so gatherStun can STUN against the given servers.
+// newStunRunner builds a runner with a bound UDP socket handed to a
+// quic.Transport and the non-QUIC reader running, so gatherStun can STUN against
+// the given servers.
 func newStunRunner(t *testing.T, primary, secondary string) *runner {
 	t.Helper()
 	pc, err := net.ListenUDP("udp", &net.UDPAddr{IP: net.IPv4(127, 0, 0, 1)})
@@ -420,15 +419,18 @@ func newStunRunner(t *testing.T, primary, secondary string) *runner {
 		t.Fatal(err)
 	}
 	closed := make(chan struct{})
+	ctx, cancel := context.WithCancel(context.Background())
+	r := &runner{cfg: Config{StunPrimary: primary, StunSecondary: secondary}, count: newCounter(), pc: pc}
+	r.tr = &quic.Transport{Conn: pc}
+	r.stunCh = make(chan datagram, 32)
+	r.stunPC = &stunConn{tr: r.tr, ch: r.stunCh, closed: closed}
+	go r.readNonQUIC(ctx)
 	t.Cleanup(func() {
+		cancel()
 		close(closed)
+		_ = r.tr.Close()
 		_ = pc.Close()
 	})
-	r := &runner{cfg: Config{StunPrimary: primary, StunSecondary: secondary}, count: newCounter(), pc: pc}
-	r.stunCh = make(chan datagram, 32)
-	r.quicCh = make(chan datagram, 32)
-	r.stunPC = &chanConn{pc: pc, ch: r.stunCh, closed: closed}
-	go r.readLoop()
 	return r
 }
 
