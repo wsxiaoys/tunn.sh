@@ -8,6 +8,7 @@ import (
 // A child terminal must not inherit tunn.sh's own variables or the markers of
 // whatever multiplexer the node daemon happened to be started inside.
 func TestBuildEnvDropsNestingMarkers(t *testing.T) {
+	withTerminfo(t, "xterm-256color") // keep the terminfo lookup off the host
 	for k, v := range map[string]string{
 		"KEEP_ME":             "1",
 		"TUNN_SSH":            "ssh -i k",
