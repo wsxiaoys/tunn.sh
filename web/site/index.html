@@ -39,13 +39,14 @@ body {
 ::selection { background: var(--sel); }
 main { max-width: calc(80ch + 3rem); padding: 3rem 1.5rem; }
 h1 { display: inline; font: inherit; font-weight: 700; margin: 0; }
-h2 { font: inherit; font-weight: 700; color: var(--text); margin: 1.75rem 0 0.75rem; }
+h2 { font: inherit; color: var(--text); margin: 1.75rem 0 0.75rem; }
 h2:first-child { margin-top: 0; }
 header { margin: 0 0 2rem; }
 p { margin: 0; }
 code { font: inherit; }
 .tagline { display: block; }
 .note { color: var(--muted); }
+.dim { color: var(--muted); }
 .ps { color: var(--accent); user-select: none; -webkit-user-select: none; }
 .row { display: flex; flex-direction: column; margin: 0 0 0.9rem; }
 .cmd { white-space: pre-wrap; padding-left: 2ch; text-indent: -2ch; }
@@ -62,10 +63,10 @@ footer .note + .note { margin-top: 0.25rem; }
 <main>
 <header><h1>tunn.sh</h1> — peer-to-peer SSH to any machine, container, or sandbox.<span class="tagline">No root, no /dev/net/tun, no open ports.</span></header>
 <div class="session">
-<h2>## set up</h2>
+<h2><span class="dim"># -- </span>set up</h2>
 <div class="row"><span class="note"># on your computer: invite a node in the TUI</span><code class="cmd"><span class="ps">$ </span><span>ssh tunn.sh</span></code></div>
 <div class="row"><span class="note"># on the node: single static binary, outbound-only</span><code class="cmd"><span class="ps">$ </span><span>ssh tunn.sh connect --code &lt;code&gt; --daemon | sh</span></code></div>
-<h2>## reach a node</h2>
+<h2><span class="dim"># -- </span>reach a node</h2>
 <div class="row"><span class="note"># install ssh config + direct QUIC dialer</span><code class="cmd"><span class="ps">$ </span><span>ssh tunn.sh ssh-config --dial | sh</span></code></div>
 <div class="row"><span class="note"># works with ssh, scp, rsync, -L, Remote-SSH</span><code class="cmd"><span class="ps">$ </span><span>ssh tunn.sh+&lt;node&gt;</span></code></div>
 </div>
