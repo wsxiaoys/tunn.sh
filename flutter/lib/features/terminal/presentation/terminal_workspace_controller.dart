@@ -45,6 +45,13 @@ class TerminalWorkspaceController extends ChangeNotifier {
     }
   }
 
+  /// Foreground-resume hook: ask every open session to verify/reconnect.
+  Future<void> handleAppResumed() async {
+    for (final session in List<TerminalSessionController>.of(_sessions)) {
+      await session.handleAppResumed();
+    }
+  }
+
   TerminalSessionController open(SavedHost host) {
     final existingIndex = _sessions.indexWhere(
       (session) => session.host.id == host.id,

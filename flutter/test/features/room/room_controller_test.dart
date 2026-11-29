@@ -110,4 +110,69 @@ void main() {
       expect(controller.isRelayHost('something-else'), isFalse);
     });
   });
+
+  group('refreshSilently', () {
+    test('updates the node list without flashing connecting/loading', () async {
+      final repository = InMemoryRoomRepository(paired: true);
+      final client = FakeRoomClient(
+        info: const RoomInfo(
+          room: 'ab12',
+          self: 'meng',
+          admin: true,
+          nodes: [RoomNode(name: 'laptop', online: true)],
+        ),
+      );
+      final controller = build(repository, client);
+      await controller.init();
+      expect(controller.status, RoomStatus.ready);
+
+      final observedStatuses = <RoomStatus>[];
+      controller.addListener(() => observedStatuses.add(controller.status));
+
+      client.info = const RoomInfo(
+        room: 'ab12',
+        self: 'meng',
+        admin: true,
+        nodes: [
+          RoomNode(name: 'gpu', online: true),
+          RoomNode(name: 'laptop', online: false),
+        ],
+      );
+
+      await controller.refreshSilently();
+
+      expect(controller.status, RoomStatus.ready);
+      expect(
+        controller.room!.nodes.map((node) => node.name),
+        ['gpu', 'laptop'],
+      );
+      expect(client.fetchCount, 2);
+      expect(observedStatuses, isNot(contains(RoomStatus.connecting)));
+      expect(observedStatuses, isNot(contains(RoomStatus.loading)));
+    });
+
+    test('keeps the last good room when the refresh throws', () async {
+      final repository = InMemoryRoomRepository(paired: true);
+      final client = FakeRoomClient(
+        info: const RoomInfo(
+          room: 'ab12',
+          self: 'meng',
+          admin: true,
+          nodes: [RoomNode(name: 'laptop', online: true)],
+        ),
+      );
+      final controller = build(repository, client);
+      await controller.init();
+      expect(controller.status, RoomStatus.ready);
+
+      client.error = const AppFailure('relay unreachable');
+
+      await controller.refreshSilently();
+
+      expect(controller.status, RoomStatus.ready);
+      expect(controller.room!.room, 'ab12');
+      expect(controller.room!.nodes.single.name, 'laptop');
+      expect(controller.errorMessage, isNull);
+    });
+  });
 }

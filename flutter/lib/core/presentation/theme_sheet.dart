@@ -208,7 +208,7 @@ class _TerminalAppearanceControls extends StatelessWidget {
             border: Border.all(color: colorScheme.outlineVariant),
           ),
           child: Text(
-            r'  ~/conduit  ❯ git status',
+            r'  ~/tunn  ❯ git status',
             style: TextStyle(
               fontFamily: controller.terminalFont.fontFamily,
               fontSize: controller.terminalFontSize,

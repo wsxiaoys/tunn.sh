@@ -115,6 +115,24 @@ class RoomController extends ChangeNotifier {
 
   Future<void> refresh() => _refresh();
 
+  /// Re-fetches the node list for a foreground resume WITHOUT flashing the
+  /// loading/connecting UI. A transient failure keeps the last-good room.
+  Future<void> refreshSilently() async {
+    final identity = _identity;
+    if (identity == null || _status == RoomStatus.needsSetup) return;
+    try {
+      final room = await _client.fetchRoom(relay: _relay, identity: identity);
+      _room = room;
+      _errorMessage = null;
+      _status = RoomStatus.ready;
+      await _repository.savePaired(true);
+      notifyListeners();
+    } catch (_) {
+      // Keep the current room on screen; a background refresh failure is
+      // not an error state.
+    }
+  }
+
   Future<void> _refresh() async {
     final identity = _identity;
     if (identity == null) {

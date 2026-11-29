@@ -26,7 +26,7 @@ class ConduitWordmark extends StatelessWidget {
           crossAxisAlignment: CrossAxisAlignment.start,
           children: [
             Text(
-              'Conduit',
+              'tunn.sh',
               style: theme.textTheme.headlineSmall?.copyWith(
                 fontSize: size * 0.78,
                 height: 1,

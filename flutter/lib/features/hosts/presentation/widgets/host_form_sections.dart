@@ -382,7 +382,7 @@ class HostAdvancedSection extends StatelessWidget {
             decoration: const InputDecoration(
               labelText: 'Tmux session name',
               hintText: defaultTmuxSessionName,
-              helperText: 'Conduit attaches to this session, or creates it.',
+              helperText: 'tunn.sh attaches to this session, or creates it.',
               helperMaxLines: 2,
               prefixIcon: Icon(Icons.view_stream_outlined),
             ),
@@ -448,7 +448,7 @@ class HostAdvancedSection extends StatelessWidget {
           decoration: const InputDecoration(
             labelText: 'Delete my uploads after',
             helperText:
-                'Only files Conduit itself uploaded are ever deleted, on the '
+                'Only files tunn.sh itself uploaded are ever deleted, on the '
                 'next upload to this machine.',
             helperMaxLines: 3,
             prefixIcon: Icon(Icons.auto_delete_outlined),
@@ -730,7 +730,7 @@ class HostBastionSection extends StatelessWidget {
               const SizedBox(height: 12),
               Text(
                 'The bastion authenticates externally, without a password or '
-                'key stored in Conduit.',
+                'key stored in tunn.sh.',
                 style: theme.textTheme.bodySmall?.copyWith(
                   color: colorScheme.onSurfaceVariant,
                 ),

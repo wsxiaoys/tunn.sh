@@ -50,11 +50,20 @@ class DartSshTerminalRepository implements SshTerminalRepository {
 }
 
 class DartSshTerminalSession implements SshTerminalSession {
-  DartSshTerminalSession({required this.client, required this.shell});
+  DartSshTerminalSession({required this.client, required this.shell}) {
+    shell.done.then(
+      (_) => _shellEnded = true,
+      onError: (_) => _shellEnded = true,
+    );
+  }
 
   final SSHClient client;
   final SSHSession shell;
   bool _closed = false;
+  bool _shellEnded = false;
+
+  @override
+  bool get isAlive => !_closed && !client.isClosed && !_shellEnded;
 
   @override
   Stream<List<int>> get stdout => shell.stdout;

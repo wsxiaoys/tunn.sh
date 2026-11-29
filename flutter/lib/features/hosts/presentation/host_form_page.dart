@@ -653,7 +653,7 @@ class _HostFormPageState extends State<HostFormPage> {
   Future<({String comment, String passphrase})?> _promptGenerateOptions() {
     final username = _usernameController.text.trim();
     final commentController = TextEditingController(
-      text: username.isEmpty ? 'conduit' : '$username@conduit',
+      text: username.isEmpty ? 'tunn.sh' : '$username@tunn.sh',
     );
     final passphraseController = TextEditingController();
     return showDialog<({String comment, String passphrase})>(
