@@ -120,40 +120,39 @@ with the relay untouched as the floor.
 - Bare-`ssh` callers do **not** participate: they cannot run `tunn dial`, so
   they stay on the relay.
 
-### 5c. How `tunn dial` gets the LAN address
+### 5c. Control-plane additions (the only two new messages)
 
-The address is the **node's own report**, carried by the control plane. The
-caller never scans and never guesses:
+The node learns its own LAN addresses (it enumerates its interfaces,
+`net.Interfaces`). Rung 1 adds exactly **two** control messages — metadata, never
+LAN bytes. The relay stores and serves them: **a directory, not a data path.**
 
-1. **Node notes itself.** The node enumerates its interfaces (`net.Interfaces`),
-   keeps the eligible ones (§5a), binds its direct listener on a known port, and
-   forms host candidates `LAN-IP:port`.
-2. **Node → relay.** Over its existing outbound SSH channel (the `tunn.sh`
-   subsystem, `internal/node/node.go`), it sends those candidates to the relay as
-   a control message — a new `Msg` alongside `hello`/`welcome`
-   (`internal/proto/proto.go`), e.g.
-   `{"type":"endpoints","host":["192.168.1.20:2222"]}`. Re-sent on change.
-3. **Relay → directory.** The relay stores the candidates per node in the room
-   store (the same store that holds keys) — **metadata only**; the relay never
-   carries the LAN bytes.
-4. **`tunn dial` → relay.** On `ssh tunn.sh+desk`, `tunn dial` asks the relay for
-   desk's candidates (a new relay query reusing the caller's SSH auth, e.g.
-   `ssh tunn.sh peers desk --json`). It gets `["192.168.1.20:2222", …]`.
-5. **`tunn dial` tries them** (`net.Dial` per §7c) and, failing, falls back to
-   the relay leg (§7b).
-
-The LAN address therefore travels **node → relay directory → caller**, inside
-the room's existing authenticated control plane. **The relay is a directory,
-not a data path** — same shape as a DERP map, but for endpoints.
+**1. Report — node → relay**, on the node's existing `tunn.sh` subsystem control
+stream (alongside `hello`/`welcome`; `internal/proto/proto.go`):
 
 ```
-node ──(self report, existing SSH outbound)──▶ relay directory
-                                                   ▲
-                     ssh tunn.sh+desk, query ──────┘  (tunn dial reads)
+{"type":"endpoints","endpoints":[{"host":"192.168.1.20","port":2222},{"host":"10.8.0.3","port":2222}]}
 ```
 
-Bare-`ssh` callers do **not** participate: they cannot run `tunn dial`, so they
-stay on the relay.
+New `endpoints` `Msg` type + `Endpoints []Endpoint` field
+(`Endpoint{host, port}`). Sent after `welcome`, re-sent whenever interfaces or
+the listener port change. The relay keeps the latest set per node.
+
+**2. Discover — caller → relay**, a new command (`ssh tunn.sh endpoints <name>`),
+dispatched like the existing ones (`internal/server/server.go:353`):
+
+```
+$ ssh tunn.sh endpoints desk
+{"name":"desk","endpoints":[{"host":"192.168.1.20","port":2222}]}
+```
+
+Request = the target name. Auth/authorization reuse the caller's member key and
+`Mesh.Resolve` (the same check `direct-tcpip` does). Response = one JSON line on
+stdout, exit 0; empty `endpoints` if the target reports none; non-zero + stderr
+if unknown or denied.
+
+`tunn dial` runs (2), then `net.Dial`s the candidates from (1) directly (§7c),
+falling back to the relay leg (§7b) if none answer. Bare-`ssh` callers do not
+participate.
 
 ### 5d. What runs over the direct link
 
@@ -448,6 +447,7 @@ So rung 2 does **not** force leaving Fly.
 - **`tunn dial` is a `ProxyCommand` pipe**; `ssh tunn.sh+<name>` is unchanged.
 - **Bare-`ssh` callers are untouched** and always have the relay.
 - **`tunn dial` is built in Rung 1** (§5, §7): `ProxyCommand` pipe + LAN direct leg + relay fallback.
+- **Rung 1 adds exactly two control messages** (§5c): node→relay `endpoints` report, caller→relay `ssh tunn.sh endpoints <name>` query (JSON `{host,port}`).
 - **The relay leg is the existing SSH `direct-tcpip` path — no new relay protocol** (§7b).
 - **Rung 1's LAN leg may be TCP (no new protocol)**; the WAN leg is QUIC/UDP and its wire format is deferred (§7c, §7d, §8).
 - **WAN direct leg is ed25519-only by default**; other room key types keep the relay (§7d).
