@@ -1,4 +1,4 @@
-# Cloudflare Pages headers for app.tunn.sh (PLAN-M4 §9). The page holds the
+# Cloudflare Pages headers for app.tunn.sh. The page holds the
 # device key: no third-party code, nothing inline. 'wasm-unsafe-eval' lets
 # the terminal's libghostty WASM compile (it can't run JS strings).
 /*

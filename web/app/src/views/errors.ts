@@ -1,4 +1,4 @@
-// What a relay error means for the page (PLAN-M4 §3 / PLAN-M11 M11-D29).
+// What a relay error means for the page (PLAN-M11 M11-D29).
 //
 // The relay fails closed on every surface, but it says *why*: `revoked` and
 // `denied` are answers about this browser's key, so the page stops. `unavailable`

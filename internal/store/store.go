@@ -42,8 +42,8 @@ var (
 )
 
 // Access is what a key may do in its room. Node and Admin are independent;
-// Reachable only means something for nodes. Device excludes the other three
-// (PLAN-M4 §3): a paired browser reaches every node through relay.tunn.sh but
+// Reachable only means something for nodes. Device excludes the other three:
+// a paired browser reaches every node through relay.tunn.sh but
 // can't manage the room or use the SSH front door.
 type Access struct {
 	Node      bool `json:"node,omitempty"`      // runs `connect`

@@ -24,7 +24,7 @@
 #                 machine resolving its own); unset = none shown; used with
 #                 TUNN_REDIS_URL only
 #
-# relay.tunn.sh (browsers, PLAN-M4):
+# relay.tunn.sh (browsers):
 #   TUNN_WEB_ADDR       relay HTTP listen address (default :8080; empty = off)
 #   TUNN_APP_URL        the web app pairing links point to (default https://app.tunn.sh)
 #   TUNN_RELAY_URL      how the web app reaches the relay (default wss://relay.tunn.sh)

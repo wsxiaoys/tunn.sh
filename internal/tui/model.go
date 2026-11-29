@@ -6,7 +6,7 @@
 //     one's reachable switch and end-to-end encrypted `ssh tunn.sh+<name>`
 //     command (copied via OSC 52).
 //   - [2] devices:  what may use this room — ssh keys (which open this TUI
-//     and reach every node) and paired browsers (PLAN-M4), added with `p`.
+//     and reach every node) and paired browsers, added with `p`.
 //     A device's type is `ssh` or `browser`.
 //
 // Being a node and having ssh access are independent; one key may appear in

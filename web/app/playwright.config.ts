@@ -1,6 +1,6 @@
 import { defineConfig } from "@playwright/test";
 
-// Browser e2e (PLAN-M4 M4.2): the real page against a real relay and node
+// Browser e2e: the real page against a real relay and node
 // (e2e/webharness), in headless Chromium.
 export default defineConfig({
   testDir: "e2e",

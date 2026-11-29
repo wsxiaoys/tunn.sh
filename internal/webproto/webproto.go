@@ -1,4 +1,4 @@
-// Package webproto defines the browser protocol of relay.tunn.sh (PLAN-M4):
+// Package webproto defines the browser protocol of relay.tunn.sh:
 // the JSON messages on the relay's WebSockets, the device sign-in message,
 // and the frames carried inside a web terminal's Noise session.
 //

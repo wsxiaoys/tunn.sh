@@ -572,7 +572,7 @@ func (m *Mesh) UpdateMember(roomID, name, newName string, a store.Access) (store
 	return mem, nil
 }
 
-// AddDevice authorizes a paired browser (PLAN-M4 §4) and pushes its key to
+// AddDevice authorizes a paired browser and pushes its key to
 // the room's nodes so they accept its web terminals.
 func (m *Mesh) AddDevice(roomID, key, label string) (store.Member, error) {
 	mem, err := m.Store.AddDevice(roomID, key, label)

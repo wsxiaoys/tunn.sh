@@ -6,7 +6,7 @@ import (
 	"testing"
 )
 
-// deps lists the packages a command links (PLAN-M4 §10).
+// deps lists the packages a command links.
 func deps(t *testing.T, pkg string) []string {
 	t.Helper()
 	out, err := exec.Command("go", "list", "-deps", pkg).Output()

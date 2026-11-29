@@ -1,4 +1,4 @@
-// The browser's device identity (PLAN-M4 §3): an Ed25519 seed in IndexedDB,
+// The browser's device identity: an Ed25519 seed in IndexedDB,
 // used to sign in to the relay and, in X25519 form, as the Noise initiator.
 // Also keeps the pinned node host keys (trust on first use, like known_hosts).
 import { ed25519 } from "@noble/curves/ed25519.js";

@@ -3,8 +3,8 @@
 // `ssh -J` (direct-tcpip) blind relay. It also builds the relay.tunn.sh HTTP
 // server (internal/web) sharing the same mesh.
 //
-// Device keys (paired browsers) are refused at this SSH front door
-// (PLAN-M4 §3): they only work through the relay.
+// Device keys (paired browsers) are refused at this SSH front door:
+// they only work through the relay.
 package server
 
 import (

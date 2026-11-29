@@ -28,7 +28,7 @@ type frameConn interface {
 	WriteFrame(typ byte, payload []byte) error
 }
 
-// webSession is one web terminal (PLAN-M4 §6): a Noise IK session from a
+// webSession is one web terminal: a Noise IK session from a
 // paired browser, ending in a PTY running the same thing a plain
 // `ssh tunn.sh+<node>` login gets. A session carries either one logical
 // stream (the direct protocol) or a nested yamux session of many.

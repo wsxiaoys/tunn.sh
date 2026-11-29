@@ -738,8 +738,7 @@ func TestAdminKeyIsNode(t *testing.T) {
 	}
 }
 
-// `ssh -L`/`-W` reach any loopback port on a node, and only loopback
-// (PLAN-M3 §5).
+// `ssh -L`/`-W` reach any loopback port on a node, and only loopback.
 func TestLoopbackForward(t *testing.T) {
 	m := newMesh(t)
 	ln, err := net.Listen("tcp", "127.0.0.1:0")

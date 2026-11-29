@@ -37,7 +37,7 @@ func (s *Server) cmdInfo(sess ssh.Session) int {
 	return 0
 }
 
-// writeInfo prints what you need to act (PLAN-M3 §6): one block per node you
+// writeInfo prints what you need to act: one block per node you
 // can reach — its name, OS/arch and the login command (followed by the region
 // of the edge holding the node's tunnel when it has one), its note, and then
 // a blank line before the next node. A note that does not fit the inline
