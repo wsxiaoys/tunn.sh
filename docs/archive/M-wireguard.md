@@ -1,7 +1,7 @@
 # M-wireguard — WireGuard Mesh as a Room Mode
 
-Status: **draft / unscheduled** (isolated design roadmap; no milestone number
-yet). Sibling to [`archive/M-edge-network.md`](archive/M-edge-network.md).
+Status: **archived** (draft / unscheduled — parked 2026-11-29; no milestone
+number assigned). Sibling to [`M-edge-network.md`](M-edge-network.md).
 
 **In one line:** give a tunn.sh room an optional L3 mode over WireGuard — a
 machine's **SSH ed25519 key is its network identity**, so root machines
@@ -308,7 +308,7 @@ Two costs to own:
   Fine for interactive shells / agent exec; **poor for bulk transfer.**
 - **The relay now carries machine-to-machine bytes.** Shell traffic is
   kilobytes; a mesh moves real data. This **breaks the "big data never crosses
-  tunn.sh" policy** ([`archive/PLAN-M1.md`](archive/PLAN-M1.md) D11) and changes
+  tunn.sh" policy** ([`PLAN-M1.md`](PLAN-M1.md) D11) and changes
   the cost model. Decide explicitly whether to accept it or give the mesh a
   separate ingress (§13).
 

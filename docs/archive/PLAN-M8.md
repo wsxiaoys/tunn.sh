@@ -4,8 +4,8 @@
 > **`ssh tunn.sh+<node>`**, a single stock-ssh target backed by the managed ssh
 > config block — installed by `connect` on a node or `ssh tunn.sh ssh-config |
 > sh` on any other machine. Kept for history. There is no active milestone
-> plan right now; [`../M-wireguard.md`](../M-wireguard.md) and
-> [`M-edge-network.md`](M-edge-network.md) are draft, unscheduled
+> plan right now; [`M-wireguard.md`](M-wireguard.md) and
+> [`M-edge-network.md`](M-edge-network.md) are archived, unscheduled
 > roadmaps.
 
 No backward compatibility (as in M2–M7): the ssh surface is a developing
