@@ -36,12 +36,11 @@ type RelayTransport interface {
 }
 
 // resumeFallbackTransport is implemented by a RelayTransport that can open its
-// fallback stream WITHOUT first reading the node's banner. A resume caller
-// speaks first (its engine writes the resume magic), so the node identifies its
-// stream by peeking the first bytes within a short window: any readiness delay
-// here would make the node fall through to the legacy bare-ssh path and the
-// resume handshake would never complete. The embedded RelayClient already does
-// not gate on a banner; sshCLI does, and honors this switch.
+// fallback stream marked as a resume stream without first reading the node's
+// banner. A resume caller speaks first (its engine writes the resume magic), and
+// the node never speaks first on a resume stream, so a banner-readiness wait
+// would block: sshCLI honors this switch, and the embedded RelayClient marks the
+// target directly.
 type resumeFallbackTransport interface{ SetResumeFallback(bool) }
 
 // RelayPunch is one live punch signaling channel: the caller writes a PunchReq
@@ -64,8 +63,9 @@ type sshCLI struct {
 	port   string
 
 	// resumeFallback is set by the runner when the node supports resume: the
-	// fallback stream is then offered without reading the node's banner, so the
-	// caller's resume magic reaches the node inside its peek window.
+	// fallback stream is then marked to open the resume stream kind and offered
+	// without reading the node's banner (a resume caller speaks first, and the
+	// node never speaks first on a resume stream).
 	resumeFallback bool
 }
 
@@ -148,9 +148,10 @@ func (p *sshPunch) Close() error {
 // ready. For a legacy caller it waits for the node's first byte (its sshd
 // banner): it is the trusted path, so reading the banner for readiness is fine
 // and bufio keeps the bytes for replay. For a resume caller — which speaks
-// first, writing the resume magic — it offers the stream at once, so the magic
-// reaches the node inside its short peek window instead of the node falling
-// through to the legacy path.
+// first, writing the resume magic — it offers the stream at once (the node
+// never speaks first on a resume stream, so a banner wait would block), and the
+// resume marker on the target opens the resume stream kind so the node routes
+// it explicitly.
 func (t *sshCLI) DialRelay(ctx context.Context) (duplex, error) {
 	args := t.relayArgs()
 	// CommandContext so a loser's dial is reaped when its attempt is canceled;
@@ -219,9 +220,16 @@ func (t *sshCLI) punchArgs() []string {
 
 // relayArgs builds `ssh [opts] -W <target>:<port> <host>`. `-W` is an ssh flag
 // and must precede <host> (BSD/macOS getopt stops parsing options at <host>).
+// A resume caller prefixes the target with the resume marker, so the relay
+// opens a StreamSSHResume node stream and the node routes it without a preface
+// sniff.
 func (t *sshCLI) relayArgs() []string {
 	host, _ := splitRelay(t.relay)
-	return append(t.baseArgs(false), "-W", t.target+":"+t.port, host)
+	dest := t.target
+	if t.resumeFallback {
+		dest = proto.ResumeTargetPrefix + dest
+	}
+	return append(t.baseArgs(false), "-W", dest+":"+t.port, host)
 }
 
 // controlPath is the ControlMaster socket both ssh invocations share.

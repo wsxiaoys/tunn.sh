@@ -27,8 +27,8 @@ import (
 // resumeEntry is a DialFunc for a resume.Client that feeds each transport into
 // the node exactly as a real caller would, over one of its entry points. A kind
 // of "" skips the relay stream header and enters at the direct-leg tail (as
-// handleQUIC does after its preface); otherwise it writes a StreamSSH/StreamWeb
-// header first.
+// handleQUIC does after its preface, which declared the resume flag); otherwise
+// it writes a StreamSSHResume/StreamWeb header first.
 type resumeEntry struct {
 	t   *testing.T
 	srv *innerServer
@@ -39,6 +39,9 @@ type resumeEntry struct {
 	attempt int
 	offline bool
 	last    net.Conn
+	// slowFirstWrite, when positive, delays the first transport Write by that
+	// much — a caller whose resume magic arrives after a high-latency RTT.
+	slowFirstWrite time.Duration
 }
 
 func (d *resumeEntry) dial() (net.Conn, error) {
@@ -61,7 +64,7 @@ func (d *resumeEntry) dial() (net.Conn, error) {
 	cc, sc := net.Pipe()
 	go func() {
 		if kind == "" {
-			d.srv.serveMaybeResume(sc, d.srv.resume, d.srv.serveConn)
+			d.srv.serveResume(sc, d.srv.resume)
 			return
 		}
 		d.srv.serveStream(sc)
@@ -73,8 +76,25 @@ func (d *resumeEntry) dial() (net.Conn, error) {
 	}
 	d.mu.Lock()
 	d.last = cc
+	slow := d.slowFirstWrite
 	d.mu.Unlock()
+	if slow > 0 {
+		return &slowFirstWrite{Conn: cc, d: slow}, nil
+	}
 	return cc, nil
+}
+
+// slowFirstWrite delays the first Write by d, simulating a high-RTT link where
+// a caller's first bytes (its resume magic) arrive late.
+type slowFirstWrite struct {
+	net.Conn
+	d    time.Duration
+	once sync.Once
+}
+
+func (c *slowFirstWrite) Write(p []byte) (int, error) {
+	c.once.Do(func() { time.Sleep(c.d) })
+	return c.Conn.Write(p)
 }
 
 func (d *resumeEntry) setOffline(v bool) {
@@ -153,7 +173,7 @@ func TestResumeSSHOverStreamSSH(t *testing.T) {
 	k := signer(t)
 	srv.setKeys([]string{string(ssh.MarshalAuthorizedKey(k.PublicKey()))})
 
-	d := &resumeEntry{t: t, srv: srv, kind: proto.StreamSSH}
+	d := &resumeEntry{t: t, srv: srv, kind: proto.StreamSSHResume}
 	cl, _ := runResumeClient(t, d)
 	client := sshOverResume(t, cl, srv, k)
 
@@ -215,7 +235,7 @@ func TestResumeCrossTransportQUICToStreamSSH(t *testing.T) {
 		t.Fatalf("punch refused: %+v", r)
 	}
 
-	relayed := &resumeEntry{t: t, srv: srv, kind: proto.StreamSSH}
+	relayed := &resumeEntry{t: t, srv: srv, kind: proto.StreamSSHResume}
 
 	var (
 		mu       sync.Mutex
@@ -243,10 +263,10 @@ func TestResumeCrossTransportQUICToStreamSSH(t *testing.T) {
 			if err != nil {
 				return nil, err
 			}
-			if err := proto.WriteDirectHello2(st, "resume-quic"); err != nil {
+			if err := proto.WriteDirectHello(st, "resume-quic", true); err != nil {
 				return nil, err
 			}
-			if err := proto.ReadDirectAck2(st); err != nil {
+			if _, err := proto.ReadDirectAck(st); err != nil {
 				return nil, err
 			}
 			qc := conn
@@ -351,7 +371,7 @@ func TestRevokeDetachedResumeSession(t *testing.T) {
 	k := signer(t)
 	srv.setKeys([]string{string(ssh.MarshalAuthorizedKey(k.PublicKey()))})
 
-	d := &resumeEntry{t: t, srv: srv, kind: proto.StreamSSH}
+	d := &resumeEntry{t: t, srv: srv, kind: proto.StreamSSHResume}
 	cl, err := resume.NewClient(d.dial, resume.ClientDefaults())
 	if err != nil {
 		t.Fatal(err)
@@ -469,8 +489,8 @@ func TestPunchAdvertisesResume(t *testing.T) {
 
 // TestServeStreamSilentClientServed guards the legacy server-speaks-first path:
 // a caller that writes nothing (as `tunn dial`'s `ssh -W` relay fallback does,
-// waiting for the node's banner for readiness) must still be served after the
-// peek window — the node's sshd writes the banner first.
+// waiting for the node's banner for readiness) is served on a plain StreamSSH
+// with no preface sniff — the node's sshd writes the banner first, immediately.
 func TestServeStreamSilentClientServed(t *testing.T) {
 	srv := newInnerServer(hostKey(t), "")
 	srv.enableResume()
@@ -498,7 +518,7 @@ func TestPeekConnReplaysPrefix(t *testing.T) {
 	defer cc.Close()
 	defer sc.Close()
 	go func() { _, _ = sc.Write([]byte("tunnres!rest")) }()
-	pc := peekResume(cc)
+	pc := peekResume(cc, time.Second)
 	if !resume.IsMagic(pc.prefix) {
 		t.Fatalf("peeked prefix %q is not the resume magic", pc.prefix)
 	}
@@ -508,5 +528,75 @@ func TestPeekConnReplaysPrefix(t *testing.T) {
 	}
 	if string(got) != "tunnres!rest" {
 		t.Fatalf("replayed bytes = %q, want %q", got, "tunnres!rest")
+	}
+}
+
+// TestResumeRelayedSlowFirstByte proves a resumed StreamSSHResume stream is
+// routed to the resume engine with no timer: even when the caller's resume
+// magic arrives 500ms late — a >250ms RTT the old preface-peek window missed —
+// the session opens on the first try.
+func TestResumeRelayedSlowFirstByte(t *testing.T) {
+	t.Setenv("SHELL", "/bin/sh")
+	srv := newInnerServer(hostKey(t), "")
+	srv.enableResume()
+	defer srv.closeResume()
+	k := signer(t)
+	srv.setKeys([]string{string(ssh.MarshalAuthorizedKey(k.PublicKey()))})
+
+	d := &resumeEntry{t: t, srv: srv, kind: proto.StreamSSHResume, slowFirstWrite: 500 * time.Millisecond}
+	cl, _ := runResumeClient(t, d)
+	client := sshOverResume(t, cl, srv, k)
+	if got := mustOutput(t, client, "echo late"); !strings.Contains(got, "late") {
+		t.Fatalf("slow-first-byte relayed session output = %q", got)
+	}
+}
+
+// TestResumeDirectSlowFirstByte proves the direct-QUIC leg routes a resume-
+// flagged hello straight to the resume engine with no timer: a caller whose
+// resume magic arrives 500ms late still opens on the first try over real QUIC.
+func TestResumeDirectSlowFirstByte(t *testing.T) {
+	t.Setenv("SHELL", "/bin/sh")
+	srv := newInnerServer(hostKey(t), "")
+	srv.enableResume()
+	defer srv.closeResume()
+	k := signer(t)
+	srv.setKeys([]string{string(ssh.MarshalAuthorizedKey(k.PublicKey()))})
+	dl := startDirect2(t, srv, StunConfig{Primary: "off"})
+	if r := punch(t, srv, proto.PunchReq{Token: "slow-direct"}); !r.OK {
+		t.Fatalf("punch refused: %+v", r)
+	}
+
+	dial := func() (net.Conn, error) {
+		conn := quicDial(t, dl, srv.hostPriv)
+		ctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
+		defer cancel()
+		st, err := conn.OpenStreamSync(ctx)
+		if err != nil {
+			return nil, err
+		}
+		if err := proto.WriteDirectHello(st, "slow-direct", true); err != nil {
+			return nil, err
+		}
+		if _, err := proto.ReadDirectAck(st); err != nil {
+			return nil, err
+		}
+		return &slowFirstWrite{Conn: &quicStreamConn{Stream: st, conn: conn}, d: 500 * time.Millisecond}, nil
+	}
+	cl, err := resume.NewClient(dial, resume.ClientDefaults())
+	if err != nil {
+		t.Fatal(err)
+	}
+	ctx, cancel := context.WithCancel(context.Background())
+	defer cancel()
+	go cl.Run(ctx)
+	select {
+	case <-cl.Ready():
+	case <-time.After(5 * time.Second):
+		t.Fatal("resume client never became ready over the direct leg")
+	}
+
+	client := sshOverResume(t, cl, srv, k)
+	if got := mustOutput(t, client, "echo late-quic"); !strings.Contains(got, "late-quic") {
+		t.Fatalf("slow-first-byte direct-QUIC session output = %q", got)
 	}
 }
