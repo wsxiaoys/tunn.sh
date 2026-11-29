@@ -52,11 +52,21 @@ func Run(ctx context.Context, cfg Config) error {
 	}
 	srv := newInnerServer(hostKey, cfg.Shell)
 
+	// Bind the direct (rung 1, LAN) listener once for the process lifetime,
+	// before dialing the relay, so the candidate port is known at hello time and
+	// a caller's direct session survives a relay reconnect. A missing listener
+	// just means no direct candidates (relay still works).
+	direct := listenDirect(srv, cfg.Log)
+	if direct != nil {
+		defer direct.Close()
+		go direct.serve(ctx)
+	}
+
 	connected := false
 	backoff := time.Second
 	for {
 		start := time.Now()
-		err := runOnce(ctx, cfg, srv, &connected)
+		err := runOnce(ctx, cfg, srv, direct, &connected)
 		if ctx.Err() != nil {
 			return nil
 		}
@@ -133,7 +143,7 @@ func (p *pipeConn) Close() error {
 	return nil
 }
 
-func runOnce(ctx context.Context, cfg Config, srv *innerServer, connected *bool) error {
+func runOnce(ctx context.Context, cfg Config, srv *innerServer, direct *directLink, connected *bool) error {
 	cmd := exec.CommandContext(ctx, cfg.SSH[0], sshArgs(cfg)...)
 	cmd.Stderr = cfg.Log
 	stdin, err := cmd.StdinPipe()
@@ -163,7 +173,7 @@ func runOnce(ctx context.Context, cfg Config, srv *innerServer, connected *bool)
 
 	result := make(chan error, 1)
 	go func() {
-		result <- handshake(sess, cfg, srv, connected)
+		result <- handshake(sess, cfg, srv, direct, connected)
 	}()
 
 	select {
@@ -190,19 +200,20 @@ func runOnce(ctx context.Context, cfg Config, srv *innerServer, connected *bool)
 }
 
 // handshake runs the control stream and the accept loop.
-func handshake(sess *yamux.Session, cfg Config, srv *innerServer, connected *bool) error {
+func handshake(sess *yamux.Session, cfg Config, srv *innerServer, direct *directLink, connected *bool) error {
 	st, err := sess.OpenStream()
 	if err != nil {
 		return err
 	}
 	ctrl := proto.NewConn(st)
 	if err := ctrl.Send(proto.Msg{
-		Type:     proto.TypeHello,
-		Version:  proto.Version,
-		HostKey:  srv.hostKeyString(),
-		Platform: runtime.GOOS + "/" + runtime.GOARCH,
-		Shell:    cfg.Shell,
-		Streams:  []string{proto.StreamSSH, proto.StreamWeb},
+		Type:       proto.TypeHello,
+		Version:    proto.Version,
+		HostKey:    srv.hostKeyString(),
+		Platform:   runtime.GOOS + "/" + runtime.GOARCH,
+		Shell:      cfg.Shell,
+		Streams:    []string{proto.StreamSSH, proto.StreamWeb},
+		Candidates: direct.candidates(),
 	}); err != nil {
 		return err
 	}

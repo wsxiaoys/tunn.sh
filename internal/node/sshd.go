@@ -33,8 +33,15 @@ type innerServer struct {
 
 	mu    sync.RWMutex
 	keys  map[string]bool   // ssh wire-format public keys
+	fps   map[string]bool   // SHA256 fingerprints of authorized keys (for conn tracking)
 	xkeys map[[32]byte]bool // the ed25519 ones in X25519 form (web terminals)
 	webs  map[*webSession]bool
+
+	// sshConns are the active inner SSH connections, keyed by the caller's key
+	// fingerprint. The relay terminates *relayed* sessions on revocation, but a
+	// direct (non-relay) session has no relay in its data path, so the node must
+	// close it itself in setKeys — see §5d of the direct-connect PRD.
+	sshConns map[*ssh.ServerConn]string
 
 	cfg *ssh.ServerConfig
 }
@@ -49,7 +56,8 @@ func newInnerServer(hostKey ed25519.PrivateKey, shell string) *innerServer {
 		panic(err)
 	}
 	s := &innerServer{hostKey: signer, noise: nk, shell: shell,
-		keys: map[string]bool{}, xkeys: map[[32]byte]bool{}, webs: map[*webSession]bool{}}
+		keys: map[string]bool{}, fps: map[string]bool{}, xkeys: map[[32]byte]bool{},
+		webs: map[*webSession]bool{}, sshConns: map[*ssh.ServerConn]string{}}
 	s.cfg = &ssh.ServerConfig{
 		ServerVersion: "SSH-2.0-tunn.sh-node",
 		PublicKeyCallback: func(_ ssh.ConnMetadata, key ssh.PublicKey) (*ssh.Permissions, error) {
@@ -68,33 +76,70 @@ func newInnerServer(hostKey ed25519.PrivateKey, shell string) *innerServer {
 	return s
 }
 
-// setKeys replaces the authorized caller keys. Web terminals of keys no
-// longer authorized are closed at once (a revoked browser loses its shells).
+// setKeys replaces the authorized caller keys. Web terminals and inner SSH
+// connections of keys no longer authorized are closed at once: a revoked
+// browser loses its shells, and a revoked direct (non-relay) SSH session is
+// terminated by the node, since no relay sits in its data path.
 func (s *innerServer) setKeys(lines []string) {
 	keys := map[string]bool{}
 	xkeys := map[[32]byte]bool{}
+	fps := map[string]bool{}
 	for _, l := range lines {
 		pk, _, _, _, err := ssh.ParseAuthorizedKey([]byte(l))
 		if err != nil {
 			continue
 		}
 		keys[string(pk.Marshal())] = true
+		fps[ssh.FingerprintSHA256(pk)] = true
 		if x, err := webnoise.X25519FromSSH(pk); err == nil {
 			xkeys[[32]byte(x)] = true
 		}
 	}
 	s.mu.Lock()
-	s.keys, s.xkeys = keys, xkeys
+	s.keys, s.fps, s.xkeys = keys, fps, xkeys
 	var gone []*webSession
 	for w := range s.webs {
 		if !xkeys[w.peer] {
 			gone = append(gone, w)
 		}
 	}
+	var revoked []*ssh.ServerConn
+	for sc, fp := range s.sshConns {
+		if !fps[fp] {
+			revoked = append(revoked, sc)
+		}
+	}
 	s.mu.Unlock()
 	for _, w := range gone {
 		w.close()
 	}
+	for _, sc := range revoked {
+		_ = sc.Close()
+	}
+}
+
+// trackConn registers an active inner SSH connection with the server (keyed by
+// the caller's key fingerprint) and reports whether the key is still authorized.
+// Re-checking under s.mu closes the TOCTOU window if setKeys revoked the key
+// between PublicKeyCallback and trackConn.
+func (s *innerServer) trackConn(sc *ssh.ServerConn) bool {
+	fp := ""
+	if sc.Permissions != nil {
+		fp = sc.Permissions.Extensions["fp"]
+	}
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	if !s.fps[fp] {
+		return false
+	}
+	s.sshConns[sc] = fp
+	return true
+}
+
+func (s *innerServer) untrackConn(sc *ssh.ServerConn) {
+	s.mu.Lock()
+	delete(s.sshConns, sc)
+	s.mu.Unlock()
 }
 
 // serveStream dispatches a server-opened stream on its header.
@@ -120,7 +165,8 @@ func (s *innerServer) hostKeyString() string {
 	return strings.TrimSpace(string(ssh.MarshalAuthorizedKey(s.hostKey.PublicKey())))
 }
 
-// serveConn runs one inner SSH connection on a relayed stream.
+// serveConn runs one inner SSH connection on a relayed stream or a direct
+// socket, tracking it so a revoked caller key closes it (setKeys).
 func (s *innerServer) serveConn(c net.Conn) {
 	defer c.Close()
 	sc, chans, reqs, err := ssh.NewServerConn(c, s.cfg)
@@ -128,6 +174,10 @@ func (s *innerServer) serveConn(c net.Conn) {
 		return
 	}
 	defer sc.Close()
+	if !s.trackConn(sc) {
+		return
+	}
+	defer s.untrackConn(sc)
 	go ssh.DiscardRequests(reqs) // no global requests (no -R forwarding)
 	for nc := range chans {
 		switch nc.ChannelType() {

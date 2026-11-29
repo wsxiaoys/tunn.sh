@@ -1,0 +1,249 @@
+// Package netiface enumerates a host's usable local unicast addresses for
+// tunn.sh's direct (LAN) links: the node advertises them as host candidates in
+// its hello, and a `tunn` caller uses the same walk to rank candidates that
+// share a subnet with it first.
+//
+// It follows Tailscale's mesh rule, not the browser ICE stack's: an address is
+// a candidate if it is neither loopback nor link-local, so docker / VM /
+// container / VPN interfaces are *reported* (a peer may be on the same overlay
+// or VPC), only deprioritized — never dropped by name. Name heuristics are a
+// priority hint, never an exclusion.
+//
+// It is stdlib-only (net, net/netip) so the tiny static `tunn` client does not
+// grow a dependency for this.
+package netiface
+
+import (
+	"net"
+	"net/netip"
+	"sort"
+	"strings"
+)
+
+// Addr is one usable local address and the interface it came from. Prefix is
+// the interface's subnet (the address masked by the interface mask), so a
+// dialer can test whether a remote candidate shares a local subnet. Priority
+// orders candidates, lower first.
+type Addr struct {
+	IP       netip.Addr
+	Prefix   netip.Prefix
+	Iface    string
+	Priority int
+}
+
+// Priority tiers. The default-route interface is tried first, then plain
+// physical interfaces, then virtual / container / VPN interfaces (still
+// reported, just later — a same-overlay peer is a real, if less common, case).
+const (
+	prioDefault  = 0
+	prioPhysical = 1
+	prioVirtual  = 2
+)
+
+// List returns the machine's usable local unicast addresses, highest priority
+// first. It never returns an address a peer could not dial (see Usable).
+func List() []Addr {
+	ifaces, err := net.Interfaces()
+	if err != nil {
+		return nil
+	}
+	raw := make([]rawIface, 0, len(ifaces))
+	for _, ifc := range ifaces {
+		addrs, err := ifc.Addrs()
+		if err != nil {
+			continue
+		}
+		var prefixes []netip.Prefix
+		for _, a := range addrs {
+			ipnet, ok := a.(*net.IPNet)
+			if !ok {
+				continue
+			}
+			if p, ok := prefixOf(ipnet); ok {
+				prefixes = append(prefixes, p)
+			}
+		}
+		raw = append(raw, rawIface{
+			Name:  ifc.Name,
+			Up:    ifc.Flags&net.FlagUp != 0,
+			Addrs: prefixes,
+		})
+	}
+	return build(raw, defaultIfaceName())
+}
+
+// Usable reports whether ip is an address a peer could dial: not loopback,
+// link-local unicast, multicast or unspecified, and not CGNAT (100.64/10).
+// RFC1918, ULA and global unicast are all kept.
+func Usable(ip netip.Addr) bool {
+	if !ip.IsValid() {
+		return false
+	}
+	ip = ip.Unmap()
+	if ip.IsLoopback() || ip.IsLinkLocalUnicast() || ip.IsUnspecified() || ip.IsMulticast() {
+		return false
+	}
+	return !cgNat(ip)
+}
+
+// SameSubnet reports the prefix shared between ip and one of addrs, so a dialer
+// can try same-LAN candidates before the rest. ok is false when ip shares no
+// subnet with any local address.
+func SameSubnet(addrs []Addr, ip netip.Addr) (netip.Prefix, bool) {
+	ip = ip.Unmap()
+	if !ip.IsValid() {
+		return netip.Prefix{}, false
+	}
+	for _, a := range addrs {
+		if a.Prefix.IsValid() && a.Prefix.Contains(ip) {
+			return a.Prefix, true
+		}
+	}
+	return netip.Prefix{}, false
+}
+
+// rawIface is one interface as enumeration found it, before filtering and
+// ordering; the pure build step takes this so tests can drive it without a
+// real host.
+type rawIface struct {
+	Name  string
+	Up    bool
+	Addrs []netip.Prefix
+}
+
+// build filters and orders raw interfaces into the candidate list. It is pure.
+func build(ifaces []rawIface, defaultName string) []Addr {
+	var out []Addr
+	for _, ifc := range ifaces {
+		if !ifc.Up {
+			continue
+		}
+		for _, p := range ifc.Addrs {
+			ip := p.Addr().Unmap()
+			if !Usable(ip) {
+				continue
+			}
+			out = append(out, Addr{
+				IP:       ip,
+				Prefix:   p.Masked(),
+				Iface:    ifc.Name,
+				Priority: priority(ifc.Name, defaultName),
+			})
+		}
+	}
+	sort.SliceStable(out, func(i, j int) bool {
+		if out[i].Priority != out[j].Priority {
+			return out[i].Priority < out[j].Priority
+		}
+		// IPv4 before IPv6 (the common LAN case), then a stable interface/address
+		// ordering so the list does not flap between enumerations.
+		if out[i].IP.Is4() != out[j].IP.Is4() {
+			return out[i].IP.Is4()
+		}
+		if out[i].Iface != out[j].Iface {
+			return out[i].Iface < out[j].Iface
+		}
+		return out[i].IP.Less(out[j].IP)
+	})
+	return out
+}
+
+// priority is the ordering tier for an interface: the default-route interface
+// first, virtual / container / VPN interfaces last, everything else in between.
+func priority(name, defaultName string) int {
+	if name != "" && name == defaultName {
+		return prioDefault
+	}
+	if virtualName(name) {
+		return prioVirtual
+	}
+	return prioPhysical
+}
+
+// virtualPrefixes name the virtual / container / VPN interface families that
+// are deprioritized (never excluded). Matching is by name prefix and is a hint
+// only: an address is still reported, just later in the list.
+var virtualPrefixes = []string{
+	"docker", "veth", "br-", "bridge", "virbr", "vmnet", "vboxnet",
+	"utun", "wg", "tailscale", "tun", "tap", "zt", "cni", "flannel",
+	"podman", "lxc", "kube", "nerdctl",
+}
+
+func virtualName(name string) bool {
+	for _, p := range virtualPrefixes {
+		if strings.HasPrefix(name, p) {
+			return true
+		}
+	}
+	return false
+}
+
+// cgNat reports whether ip is in 100.64.0.0/10, the carrier-grade NAT range no
+// peer can reach.
+func cgNat(ip netip.Addr) bool {
+	if !ip.Is4() {
+		return false
+	}
+	b := ip.As4()
+	return b[0] == 100 && b[1]&0xc0 == 0x40
+}
+
+// prefixOf converts a *net.IPNet to a netip.Prefix, unmapping 4-in-6 forms.
+func prefixOf(n *net.IPNet) (netip.Prefix, bool) {
+	ip, ok := netip.AddrFromSlice(n.IP)
+	if !ok {
+		return netip.Prefix{}, false
+	}
+	ip = ip.Unmap()
+	ones, bits := n.Mask.Size()
+	if ones < 0 || bits != ip.BitLen() {
+		return netip.Prefix{}, false
+	}
+	p, err := ip.Prefix(ones)
+	if err != nil {
+		return netip.Prefix{}, false
+	}
+	return p, true
+}
+
+// defaultIfaceName is the interface the kernel would use for the default route.
+// A UDP "dial" only runs a route lookup — it sends nothing — so this works with
+// no network access as long as a default route exists. "" when it cannot be
+// determined (then no interface is prioritized).
+func defaultIfaceName() string {
+	c, err := net.Dial("udp", "8.8.8.8:53")
+	if err != nil {
+		return ""
+	}
+	defer c.Close()
+	la, ok := c.LocalAddr().(*net.UDPAddr)
+	if !ok || la.IP == nil {
+		return ""
+	}
+	want, ok := netip.AddrFromSlice(la.IP)
+	if !ok {
+		return ""
+	}
+	want = want.Unmap()
+	ifaces, err := net.Interfaces()
+	if err != nil {
+		return ""
+	}
+	for _, ifc := range ifaces {
+		addrs, err := ifc.Addrs()
+		if err != nil {
+			continue
+		}
+		for _, a := range addrs {
+			ipnet, ok := a.(*net.IPNet)
+			if !ok {
+				continue
+			}
+			ip, ok := netip.AddrFromSlice(ipnet.IP)
+			if ok && ip.Unmap() == want {
+				return ifc.Name
+			}
+		}
+	}
+	return ""
+}
