@@ -54,6 +54,8 @@ export function Terminal(p: { name: string; room: Msg; device: Device; relay: st
   roomRef.current = p.room;
   const [status, setStatus] = useState<Status>("starting");
   const [msg, setMsg] = useState("");
+  // Whether the resume transport is currently up (a subtle hint, never a teardown).
+  const [linked, setLinked] = useState(true);
   const statusRef = useRef(status);
   statusRef.current = status;
 
@@ -182,6 +184,12 @@ export function Terminal(p: { name: string; room: Msg; device: Device; relay: st
     let exited = false;
     let refused = false;
     muxRef.current = getMux(p.relay, p.device, cur.name, cur.host_key);
+    // While the resume client reattaches underneath, keep the terminal up and
+    // show a subtle hint instead of tearing the session down.
+    setLinked(true);
+    muxRef.current.onLinkState = (up) => {
+      if (!disposed.current) setLinked(up);
+    };
     const s = new TermSession(muxRef.current, t.size(), {
       onReady: () => {
         retry.current = 0;
@@ -614,6 +622,12 @@ export function Terminal(p: { name: string; room: Msg; device: Device; relay: st
 
   return (
     <div class={"termpage" + (touch ? " touch" : "") + (keyboard ? " kb" : "")} data-status={status} ref={page}>
+      {open && !linked && (
+        <div class="relink" role="status" aria-live="polite" title="Tunn.sh is reconnecting this session; the shell keeps running.">
+          <span class="dot warn" aria-hidden="true" />
+          <span>reconnecting…</span>
+        </div>
+      )}
       {touch && (
         <header class="termbar">
           <div class="tb-main">
