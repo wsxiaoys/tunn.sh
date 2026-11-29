@@ -256,6 +256,47 @@ caller ssh ──stdin/stdout── tunn dial ══QUIC/UDP══▶ node direc
   ssh session / `-L` forward / agent), which is the reason to prefer QUIC-native
   streams over reusing `yamux`.
 
+### 7a. Wire format (v1)
+
+```
+transport : QUIC v1 (RFC 9000) over UDP
+ALPN      : tunn-dial/1
+auth      : TLS 1.3; leaf key derived from the room ed25519 identity (X25519),
+            peer verified by pinning against the dialed node's known room key
+            (no CA)
+streams   : client-initiated bidirectional; one per pipe
+```
+
+**Stream header** — the first bytes of every client-opened bidi stream, so a
+later version can add stream kinds without a new ALPN:
+
+```
+byte 0      version  0x01
+byte 1      kind     0x00 = control (reserved) / 0x01 = ssh pipe
+bytes 2..3  flags    reserved, 0
+---- kind-specific body follows ----
+kind 0x01 (ssh pipe): the body is the raw proxied SSH byte stream, no framing
+                      (it is already end-to-end encrypted by the caller's SSH)
+```
+
+- The node reads the 4-byte header; for `0x01` it wraps the rest of the stream as
+  a `net.Conn` and hands it to `innerServer`. Unknown version/kind → close the
+  stream with an error, no body.
+- **EOF:** stream FIN in either direction = pipe EOF (`stdin` / `stdout` close).
+  Half-close is preserved: client FIN ≠ tear down the other direction.
+- **No reply header:** for `0x01` the node's `innerServer` already sends the SSH
+  banner; a refusal is a stream close, not a payload.
+- **Keepalive:** QUIC PING / a short idle timeout. A dead path is replaced by a
+  fresh dial, not by TCP-style timeouts.
+- **Fallback carries no `tunn-dial` header:** over the central relay the same
+  bytes ride the existing `yamux` stream, so this header exists *only* on the
+  direct path. The two entry points are distinct (direct QUIC listener vs
+  relay-fed stream), so the node always knows whether to expect it.
+
+That 4-byte header is the **entire** application framing on the direct path;
+retransmission, ordering, flow control, multiplexing, crypto and migration are
+all QUIC's.
+
 ---
 
 ## 8. Transport selection: TCP vs QUIC (the "support UDP" question)
