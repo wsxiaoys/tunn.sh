@@ -1,8 +1,8 @@
 import 'dart:async';
 
-import 'package:conduit/core/presentation/conduit_brand.dart';
 import 'package:conduit/core/presentation/system_navigation_insets.dart';
 import 'package:conduit/core/presentation/theme_sheet.dart';
+import 'package:conduit/core/presentation/tunn_brand.dart';
 import 'package:conduit/core/theme/theme_controller.dart';
 import 'package:conduit/features/app_lock/presentation/app_lock_controller.dart';
 import 'package:conduit/features/hosts/domain/saved_host.dart';
@@ -92,7 +92,7 @@ class _HostsPageState extends State<HostsPage> {
               : ConnectionFab(onTap: _openForm);
         },
       ),
-      body: ConduitBackdrop(
+      body: TunnBackdrop(
         palette: palette,
         child: SafeArea(
           bottom: shouldApplyBottomSafeArea(context),

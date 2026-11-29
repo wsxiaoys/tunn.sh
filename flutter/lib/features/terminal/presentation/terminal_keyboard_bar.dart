@@ -657,17 +657,20 @@ class _Key extends StatelessWidget {
   Widget build(BuildContext context) {
     final isIconKey = icon != null;
     final enabled = onPressed != null;
+    final accent = palette.accentFor(brightness);
+    final line = palette.hairlineFor(brightness);
+    final keyEdge = palette.keyEdgeFor(brightness);
     final foreground = enabled
         ? selected
-              ? palette.accent
+              ? accent
               : palette.foregroundFor(brightness)
         : palette.mutedForegroundFor(brightness);
     final background = selected
         ? Color.alphaBlend(
-            palette.accent.withValues(alpha: 0.22),
-            palette.panelFor(brightness),
+            accent.withValues(alpha: 0.12),
+            palette.keyActiveFor(brightness),
           )
-        : palette.panelFor(brightness);
+        : palette.keyBackgroundFor(brightness);
     return _KeySurface(
       color: background,
       onPressed: onPressed,
@@ -682,15 +685,16 @@ class _Key extends StatelessWidget {
         ),
         alignment: Alignment.center,
         decoration: BoxDecoration(
-          borderRadius: BorderRadius.circular(8),
-          border: Border.all(
-            color: selected
-                ? palette.accent.withValues(alpha: 0.7)
-                : enabled
-                ? palette.hairlineFor(brightness)
-                : palette.hairlineFor(brightness).withValues(alpha: 0.55),
-            width: selected ? 1.3 : 1,
-          ),
+          color: background,
+          borderRadius: BorderRadius.circular(9),
+          border: Border.all(color: selected ? accent : line),
+          boxShadow: [
+            BoxShadow(
+              color: selected ? accent : keyEdge,
+              offset: const Offset(0, 1),
+              blurRadius: 0,
+            ),
+          ],
         ),
         child: icon == null
             ? Text(
@@ -820,7 +824,7 @@ class _KeySurfaceState extends State<_KeySurface> {
       padding: const EdgeInsets.symmetric(horizontal: 2),
       child: Material(
         color: widget.color,
-        borderRadius: BorderRadius.circular(8),
+        borderRadius: BorderRadius.circular(9),
         child: Listener(
           onPointerDown: enabled
               ? (event) => _startPress(event.localPosition)
@@ -831,7 +835,7 @@ class _KeySurfaceState extends State<_KeySurface> {
           onPointerUp: enabled ? (_) => _endPress() : null,
           onPointerCancel: enabled ? (_) => _cancelPress() : null,
           child: InkWell(
-            borderRadius: BorderRadius.circular(8),
+            borderRadius: BorderRadius.circular(9),
             onTap: enabled ? () {} : null,
             child: widget.child,
           ),
@@ -858,13 +862,15 @@ class _ToggleKey extends StatelessWidget {
 
   @override
   Widget build(BuildContext context) {
-    final accent = palette.accent;
+    final accent = palette.accentFor(brightness);
+    final line = palette.hairlineFor(brightness);
+    final keyEdge = palette.keyEdgeFor(brightness);
     final background = selected
         ? Color.alphaBlend(
-            accent.withValues(alpha: 0.22),
-            palette.panelFor(brightness),
+            accent.withValues(alpha: 0.12),
+            palette.keyActiveFor(brightness),
           )
-        : palette.panelFor(brightness);
+        : palette.keyBackgroundFor(brightness);
     return _KeySurface(
       color: background,
       onPressed: onPressed,
@@ -877,13 +883,16 @@ class _ToggleKey extends StatelessWidget {
         ),
         alignment: Alignment.center,
         decoration: BoxDecoration(
-          borderRadius: BorderRadius.circular(8),
-          border: Border.all(
-            color: selected
-                ? accent.withValues(alpha: 0.7)
-                : palette.hairlineFor(brightness),
-            width: selected ? 1.3 : 1,
-          ),
+          color: background,
+          borderRadius: BorderRadius.circular(9),
+          border: Border.all(color: selected ? accent : line),
+          boxShadow: [
+            BoxShadow(
+              color: selected ? accent : keyEdge,
+              offset: const Offset(0, 1),
+              blurRadius: 0,
+            ),
+          ],
         ),
         child: Text(
           label,
@@ -933,9 +942,16 @@ class _MenuKey<T> extends StatelessWidget {
           padding: const EdgeInsets.symmetric(horizontal: 10),
           alignment: Alignment.center,
           decoration: BoxDecoration(
-            color: palette.panelFor(brightness),
-            borderRadius: BorderRadius.circular(8),
+            color: palette.keyBackgroundFor(brightness),
+            borderRadius: BorderRadius.circular(9),
             border: Border.all(color: palette.hairlineFor(brightness)),
+            boxShadow: [
+              BoxShadow(
+                color: palette.keyEdgeFor(brightness),
+                offset: const Offset(0, 1),
+                blurRadius: 0,
+              ),
+            ],
           ),
           child: Text(
             label,

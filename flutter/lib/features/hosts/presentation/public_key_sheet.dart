@@ -1,7 +1,7 @@
 import 'dart:convert';
 
-import 'package:conduit/core/presentation/conduit_brand.dart';
 import 'package:conduit/core/presentation/system_navigation_insets.dart';
+import 'package:conduit/core/presentation/tunn_brand.dart';
 import 'package:conduit/core/theme/app_theme.dart';
 import 'package:conduit/features/hosts/domain/ssh_key.dart';
 import 'package:file_picker/file_picker.dart';
@@ -58,7 +58,7 @@ class _PublicKeySheet extends StatelessWidget {
                     style: theme.textTheme.headlineSmall,
                   ),
                   const Spacer(),
-                  const ConduitGlyph(size: 24),
+                  const TunnGlyph(size: 24),
                 ],
               ),
               const SizedBox(height: 6),

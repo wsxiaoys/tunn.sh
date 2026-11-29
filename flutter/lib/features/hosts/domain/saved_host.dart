@@ -97,7 +97,7 @@ extension TmuxPrefixKeyDetails on TmuxPrefixKey {
 
 /// An optional SSH jump host (bastion) for a saved machine.
 ///
-/// This is the mobile equivalent of `ssh -J user@bastion:port`: Conduit opens
+/// This is the mobile equivalent of `ssh -J user@bastion:port`: tunn.sh opens
 /// an SSH connection to the bastion and forwards a `direct-tcpip` channel to
 /// the target host through it.
 class SshBastion {
@@ -276,7 +276,7 @@ class SavedHost {
   /// `~/.conduit/uploads/<date>`; may be absolute or `~/`-relative.
   final String uploadDirectory;
 
-  /// Age in days after which Conduit-uploaded files are deleted on the next
+  /// Age in days after which tunn.sh-uploaded files are deleted on the next
   /// upload. Null disables automatic cleanup (the default).
   final int? uploadCleanupDays;
 

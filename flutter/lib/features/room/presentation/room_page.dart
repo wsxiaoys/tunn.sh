@@ -1,4 +1,4 @@
-import 'package:conduit/core/presentation/conduit_brand.dart';
+import 'package:conduit/core/presentation/tunn_brand.dart';
 import 'package:conduit/core/theme/app_palette.dart';
 import 'package:conduit/features/room/domain/room_info.dart';
 import 'package:conduit/features/room/presentation/room_controller.dart';
@@ -54,7 +54,7 @@ class RoomPage extends StatelessWidget {
           ),
         ],
       ),
-      body: ConduitBackdrop(
+      body: TunnBackdrop(
         palette: palette,
         child: SafeArea(
           child: ListenableBuilder(
@@ -102,7 +102,7 @@ class RoomPage extends StatelessWidget {
           const SizedBox(height: 16),
           Row(
             children: [
-              const ConduitSectionLabel('Nodes'),
+              const TunnSectionLabel('Nodes'),
               const SizedBox(width: 8),
               if (controller.status == RoomStatus.connecting)
                 const SizedBox(
@@ -169,7 +169,7 @@ class _RoomHeader extends StatelessWidget {
                   ),
                 ),
                 if (room.admin)
-                  const ConduitStatusPill(
+                  const TunnStatusPill(
                     label: 'admin',
                     color: Color(0xFF3B82F6),
                   ),

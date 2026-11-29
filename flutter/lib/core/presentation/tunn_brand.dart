@@ -1,8 +1,17 @@
 import 'package:conduit/core/theme/app_palette.dart';
 import 'package:flutter/material.dart';
 
-class ConduitWordmark extends StatelessWidget {
-  const ConduitWordmark({
+/// Flat tunn.sh brand mark: a `#161616` rounded square carrying the `>_`
+/// terminal glyph in `#7dd3a8`, matching `web/app/public/icon.svg`.
+class TunnBrandMark {
+  const TunnBrandMark._();
+
+  static const Color square = Color(0xFF161616);
+  static const Color glyph = Color(0xFF7DD3A8);
+}
+
+class TunnWordmark extends StatelessWidget {
+  const TunnWordmark({
     super.key,
     this.size = 28,
     this.showSubtitle = false,
@@ -19,7 +28,7 @@ class ConduitWordmark extends StatelessWidget {
     return Row(
       mainAxisSize: MainAxisSize.min,
       children: [
-        ConduitGlyph(size: size * 0.95),
+        TunnGlyph(size: size * 0.95),
         SizedBox(width: size * 0.4),
         Column(
           mainAxisSize: MainAxisSize.min,
@@ -30,7 +39,7 @@ class ConduitWordmark extends StatelessWidget {
               style: theme.textTheme.headlineSmall?.copyWith(
                 fontSize: size * 0.78,
                 height: 1,
-                fontWeight: FontWeight.w900,
+                fontWeight: FontWeight.w700,
                 letterSpacing: -0.4,
               ),
             ),
@@ -42,7 +51,7 @@ class ConduitWordmark extends StatelessWidget {
                   fontSize: size * 0.4,
                   color: theme.colorScheme.onSurfaceVariant,
                   letterSpacing: 0.6,
-                  fontWeight: FontWeight.w700,
+                  fontWeight: FontWeight.w600,
                 ),
               ),
             ],
@@ -53,15 +62,15 @@ class ConduitWordmark extends StatelessWidget {
   }
 }
 
-class ConduitGlyph extends StatelessWidget {
-  const ConduitGlyph({super.key, this.size = 28, this.color});
+class TunnGlyph extends StatelessWidget {
+  const TunnGlyph({super.key, this.size = 28, this.color});
 
   final double size;
   final Color? color;
 
   @override
   Widget build(BuildContext context) {
-    final tint = color ?? Theme.of(context).colorScheme.primary;
+    final tint = color ?? TunnBrandMark.glyph;
     return SizedBox(
       width: size,
       height: size,
@@ -79,43 +88,46 @@ class _GlyphPainter extends CustomPainter {
   void paint(Canvas canvas, Size size) {
     final w = size.width;
     final h = size.height;
-    final stroke = w * 0.1;
 
-    final front = Path()
-      ..moveTo(w * 0.264, h * 0.721)
-      ..lineTo(w * 0.498, h * 0.5)
-      ..lineTo(w * 0.264, h * 0.279);
-    final back = Path()
-      ..moveTo(w * 0.512, h * 0.721)
-      ..lineTo(w * 0.746, h * 0.5)
-      ..lineTo(w * 0.512, h * 0.279);
+    // Rounded-square plate (#161616, rx 12 on a 64-unit grid).
+    final plate = Paint()..color = TunnBrandMark.square;
+    canvas.drawRRect(
+      RRect.fromRectAndRadius(
+        Rect.fromLTWH(0, 0, w, h),
+        Radius.circular(w * (12 / 64)),
+      ),
+      plate,
+    );
 
-    final glow = Paint()
-      ..color = color.withValues(alpha: 0.35)
-      ..style = PaintingStyle.stroke
-      ..strokeWidth = stroke
-      ..strokeCap = StrokeCap.round
-      ..strokeJoin = StrokeJoin.round
-      ..maskFilter = MaskFilter.blur(BlurStyle.normal, stroke * 0.55);
-    canvas.drawPath(front, glow);
-    canvas.drawPath(back, glow);
-
-    final base = Paint()
+    // `>` chevron and `_` cursor, stroke 5 on a 64-unit grid.
+    final stroke = w * (5 / 64);
+    final pen = Paint()
+      ..color = color
       ..style = PaintingStyle.stroke
       ..strokeWidth = stroke
       ..strokeCap = StrokeCap.round
       ..strokeJoin = StrokeJoin.round;
 
-    canvas.drawPath(back, base..color = color.withValues(alpha: 0.62));
-    canvas.drawPath(front, base..color = color);
+    final chevron = Path()
+      ..moveTo(w * (16 / 64), h * (22 / 64))
+      ..lineTo(w * (28 / 64), h * (32 / 64))
+      ..lineTo(w * (16 / 64), h * (42 / 64));
+    canvas.drawPath(chevron, pen);
+
+    final cursor = Path()
+      ..moveTo(w * (32 / 64), h * (44 / 64))
+      ..lineTo(w * (48 / 64), h * (44 / 64));
+    canvas.drawPath(cursor, pen);
   }
 
   @override
   bool shouldRepaint(_GlyphPainter oldDelegate) => oldDelegate.color != color;
 }
 
-class ConduitBackdrop extends StatelessWidget {
-  const ConduitBackdrop({
+/// Flat canvas backdrop — no gradient glow blobs, matching the web app's
+/// `--bg` surface.
+class TunnBackdrop extends StatelessWidget {
+  const TunnBackdrop({
     required this.palette,
     required this.child,
     super.key,
@@ -127,57 +139,15 @@ class ConduitBackdrop extends StatelessWidget {
   @override
   Widget build(BuildContext context) {
     final brightness = Theme.of(context).brightness;
-    final canvas = palette.canvasFor(brightness);
-    final glow = palette.accent.withValues(
-      alpha: brightness == Brightness.dark ? 0.10 : 0.06,
-    );
-    final secondaryGlow = palette.accentSecondary.withValues(
-      alpha: brightness == Brightness.dark ? 0.06 : 0.04,
-    );
     return DecoratedBox(
-      decoration: BoxDecoration(color: canvas),
-      child: Stack(
-        children: [
-          Positioned(
-            top: -160,
-            left: -120,
-            child: _Blob(color: glow, size: 360),
-          ),
-          Positioned(
-            top: 80,
-            right: -160,
-            child: _Blob(color: secondaryGlow, size: 320),
-          ),
-          Positioned.fill(child: child),
-        ],
-      ),
+      decoration: BoxDecoration(color: palette.canvasFor(brightness)),
+      child: child,
     );
   }
 }
 
-class _Blob extends StatelessWidget {
-  const _Blob({required this.color, required this.size});
-
-  final Color color;
-  final double size;
-
-  @override
-  Widget build(BuildContext context) {
-    return IgnorePointer(
-      child: Container(
-        width: size,
-        height: size,
-        decoration: BoxDecoration(
-          shape: BoxShape.circle,
-          gradient: RadialGradient(colors: [color, color.withValues(alpha: 0)]),
-        ),
-      ),
-    );
-  }
-}
-
-class ConduitStatusPill extends StatelessWidget {
-  const ConduitStatusPill({
+class TunnStatusPill extends StatelessWidget {
+  const TunnStatusPill({
     required this.label,
     required this.color,
     super.key,
@@ -219,7 +189,7 @@ class ConduitStatusPill extends StatelessWidget {
             style: TextStyle(
               color: color,
               fontSize: 11.5,
-              fontWeight: FontWeight.w800,
+              fontWeight: FontWeight.w600,
               letterSpacing: 0.3,
             ),
           ),
@@ -229,8 +199,8 @@ class ConduitStatusPill extends StatelessWidget {
   }
 }
 
-class ConduitSectionLabel extends StatelessWidget {
-  const ConduitSectionLabel(this.label, {super.key});
+class TunnSectionLabel extends StatelessWidget {
+  const TunnSectionLabel(this.label, {super.key});
 
   final String label;
 
@@ -242,7 +212,7 @@ class ConduitSectionLabel extends StatelessWidget {
       style: TextStyle(
         color: colorScheme.onSurfaceVariant,
         fontSize: 11,
-        fontWeight: FontWeight.w800,
+        fontWeight: FontWeight.w600,
         letterSpacing: 1.2,
       ),
     );

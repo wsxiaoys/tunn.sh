@@ -79,11 +79,11 @@ class ThemePreferencesRepository {
     return ThemePreferences(
       themeMode: ThemeMode.values.firstWhere(
         (mode) => mode.name == rawMode,
-        orElse: () => ThemeMode.dark,
+        orElse: () => ThemeMode.system,
       ),
       palette: AppPalette.values.firstWhere(
         (palette) => palette.name == rawPalette,
-        orElse: () => AppPalette.synthwave,
+        orElse: () => AppPalette.tunn,
       ),
       terminalFont: TerminalFontOption.values.firstWhere(
         (font) => font.name == rawTerminalFont,

@@ -1,4 +1,4 @@
-import 'package:conduit/core/presentation/conduit_brand.dart';
+import 'package:conduit/core/presentation/tunn_brand.dart';
 import 'package:conduit/core/theme/app_palette.dart';
 import 'package:conduit/features/room/domain/room_identity.dart';
 import 'package:conduit/features/room/presentation/room_controller.dart';
@@ -82,7 +82,7 @@ class _OnboardingPageState extends State<OnboardingPage> {
           ),
         ],
       ),
-      body: ConduitBackdrop(
+      body: TunnBackdrop(
         palette: widget.palette,
         child: SafeArea(
           child: ListView(

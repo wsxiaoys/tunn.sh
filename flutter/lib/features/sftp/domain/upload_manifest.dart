@@ -1,4 +1,4 @@
-/// A record of one file Conduit uploaded to a host, used so automatic
+/// A record of one file tunn.sh uploaded to a host, used so automatic
 /// cleanup can only ever touch files the app itself wrote.
 class UploadManifestEntry {
   const UploadManifestEntry({required this.path, required this.uploadedAt});
@@ -36,7 +36,7 @@ class UploadManifestEntry {
   int get hashCode => Object.hash(path, uploadedAt);
 }
 
-/// Per-host ledger of Conduit-owned remote uploads.
+/// Per-host ledger of tunn.sh-owned remote uploads.
 abstract class UploadManifestRepository {
   Future<List<UploadManifestEntry>> entriesFor(String hostId);
 

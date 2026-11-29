@@ -1,5 +1,5 @@
-import 'package:conduit/core/presentation/conduit_brand.dart';
 import 'package:conduit/core/presentation/system_navigation_insets.dart';
+import 'package:conduit/core/presentation/tunn_brand.dart';
 import 'package:conduit/core/theme/app_palette.dart';
 import 'package:conduit/core/theme/app_theme.dart';
 import 'package:conduit/core/theme/terminal_appearance.dart';
@@ -49,7 +49,7 @@ class _ThemeSheet extends StatelessWidget {
                     children: [
                       Text('Appearance', style: theme.textTheme.headlineSmall),
                       const Spacer(),
-                      const ConduitGlyph(size: 24),
+                      const TunnGlyph(size: 24),
                     ],
                   ),
                   const SizedBox(height: 6),
@@ -60,15 +60,15 @@ class _ThemeSheet extends StatelessWidget {
                     ),
                   ),
                   const SizedBox(height: 18),
-                  const ConduitSectionLabel('Mode'),
+                  const TunnSectionLabel('Mode'),
                   const SizedBox(height: 10),
                   _ModeSelector(controller: controller),
                   const SizedBox(height: 22),
-                  const ConduitSectionLabel('Terminal'),
+                  const TunnSectionLabel('Terminal'),
                   const SizedBox(height: 10),
                   _TerminalAppearanceControls(controller: controller),
                   const SizedBox(height: 22),
-                  const ConduitSectionLabel('Palette'),
+                  const TunnSectionLabel('Palette'),
                   const SizedBox(height: 10),
                   GridView.builder(
                     shrinkWrap: true,
@@ -1076,7 +1076,7 @@ class _PaletteCard extends StatelessWidget {
                         child: Column(
                           crossAxisAlignment: CrossAxisAlignment.start,
                           children: [
-                            ConduitGlyph(size: 22, color: palette.accent),
+                            TunnGlyph(size: 22, color: palette.accent),
                             const Spacer(),
                             Row(
                               children: [

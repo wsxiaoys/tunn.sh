@@ -1,5 +1,5 @@
-import 'package:conduit/core/presentation/conduit_brand.dart';
 import 'package:conduit/core/presentation/system_navigation_insets.dart';
+import 'package:conduit/core/presentation/tunn_brand.dart';
 import 'package:conduit/core/theme/theme_controller.dart';
 import 'package:conduit/features/hosts/domain/saved_host.dart';
 import 'package:conduit/features/sftp/domain/file_export.dart';
@@ -89,7 +89,7 @@ class _SftpBrowserPageState extends State<SftpBrowserPage> {
       listenable: _controller,
       builder: (context, _) {
         return Scaffold(
-          body: ConduitBackdrop(
+          body: TunnBackdrop(
             palette: palette,
             child: SafeArea(
               bottom: shouldApplyBottomSafeArea(context),

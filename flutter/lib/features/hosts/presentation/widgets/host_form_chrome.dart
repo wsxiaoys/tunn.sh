@@ -1,4 +1,4 @@
-import 'package:conduit/core/presentation/conduit_brand.dart';
+import 'package:conduit/core/presentation/tunn_brand.dart';
 import 'package:flutter/material.dart';
 
 class HostFormHeader extends StatelessWidget {
@@ -39,7 +39,7 @@ class HostFormHeader extends StatelessWidget {
             ],
           ),
         ),
-        const ConduitGlyph(size: 26),
+        const TunnGlyph(size: 26),
       ],
     );
   }

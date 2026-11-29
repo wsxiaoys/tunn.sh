@@ -73,7 +73,7 @@ void main() {
       FakeRoomClient(),
     );
     await tester.pumpWidget(
-      ConduitApp(
+      TunnApp(
         lockController: AppLockController(AlwaysAuthenticates()),
         themeController: themeController,
         hostsController: hostsController,

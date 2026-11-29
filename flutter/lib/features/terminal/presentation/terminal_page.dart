@@ -1,7 +1,7 @@
 import 'dart:async';
 
-import 'package:conduit/core/presentation/conduit_brand.dart';
 import 'package:conduit/core/presentation/system_navigation_insets.dart';
+import 'package:conduit/core/presentation/tunn_brand.dart';
 import 'package:conduit/core/theme/app_palette.dart';
 import 'package:conduit/core/theme/terminal_appearance.dart';
 import 'package:conduit/core/theme/theme_controller.dart';
@@ -211,7 +211,7 @@ class _TerminalPageState extends State<TerminalPage> {
               final activeSession = widget.workspace.activeSession;
               final brightness = Theme.of(context).brightness;
               if (activeSession == null) {
-                return ConduitBackdrop(
+                return TunnBackdrop(
                   palette: palette,
                   child: SafeArea(
                     bottom: shouldApplyBottomSafeArea(context),
