@@ -1,0 +1,53 @@
+name: conduit
+description: "tunn.sh macOS client — native SSH terminal and SFTP over the tunn.sh relay (Conduit fork)."
+publish_to: 'none'
+version: 1.4.14+39
+
+environment:
+  sdk: ^3.12.0
+  flutter: ">=3.44.1"
+
+dependencies:
+  flutter:
+    sdk: flutter
+
+  connectivity_plus: ^6.1.0
+  cbor: ^6.3.7
+  crypto: ^3.0.7
+  cupertino_icons: ^1.0.8
+  dartssh2:
+    git:
+      url: https://github.com/gwitko/dartssh2_conduit.git
+      ref: c39f316a853e6d6a21db698503450a39d9e96d68
+  conduit_vt:
+    git:
+      url: https://github.com/gwitko/conduit_vt.git
+      ref: b486b894ea12b18b2ad76339ccd8c6ae3c12416f
+  flutter_secure_storage: ^10.3.1
+  local_auth: ^3.0.1
+  pinenacl: ^0.6.0
+  uuid: ^4.5.3
+  wakelock_plus: ^1.2.10
+  file_picker: ^11.0.2
+  fido2: ^1.1.0
+  flutter_nfc_kit: ^3.6.2
+
+dev_dependencies:
+  flutter_test:
+    sdk: flutter
+
+  flutter_lints: ^6.0.0
+  flutter_launcher_icons: ^0.14.4
+  wakelock_plus_platform_interface: ^1.5.1
+
+flutter_launcher_icons:
+  ios: true
+  remove_alpha_ios: true
+  image_path: "assets/icon/icon.png"
+
+flutter:
+  uses-material-design: true
+  fonts:
+    - family: AtkynsonMonoNerdFontMono
+      fonts:
+        - asset: assets/fonts/AtkynsonMonoNerdFontMono-Regular.otf
