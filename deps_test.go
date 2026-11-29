@@ -17,7 +17,7 @@ func deps(t *testing.T, pkg string) []string {
 }
 
 // The node client stays small and static: no server-side state. It does link
-// the Charm stack for the install picker (`tunn connect --daemon`).
+// the Charm stack for the install picker (`tunn connect`).
 func TestClientDeps(t *testing.T) {
 	for _, d := range deps(t, "./cmd/tunn") {
 		for _, bad := range []string{"tunn.sh/internal/mesh", "tunn.sh/internal/store", "tunn.sh/internal/server",

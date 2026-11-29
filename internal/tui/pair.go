@@ -91,7 +91,7 @@ func (m Model) openInvite() (tea.Model, tea.Cmd) {
 
 // inviteCmd is the exact command a joining machine runs, with this code.
 func (m Model) inviteCmd() string {
-	return m.sshCmd + " connect --code " + pair.GroupCode(m.link.Secret) + " --daemon | sh"
+	return m.sshCmd + " connect --code " + pair.GroupCode(m.link.Secret) + " | sh"
 }
 
 // closePair cancels the link; a waiting browser or machine is told.

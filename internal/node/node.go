@@ -374,7 +374,7 @@ func upgradeAvailable(build string) bool {
 // bootstrapper replaces us, so there is no later call.
 var reinstallOnce sync.Once
 
-// reinstall re-runs the server's bootstrapper (`ssh <server> connect --daemon
+// reinstall re-runs the server's bootstrapper (`ssh <server> connect
 // | sh`), which fetches the client the server now serves, replaces the cached
 // binary and rewrites the unit. It runs in its own session: the service restart it
 // triggers would otherwise kill the very process running it.
@@ -427,10 +427,10 @@ func reinstallLoop(done <-chan struct{}, run func() error, onRetry func(error, t
 	}
 }
 
-// reinstallCommand is the bootstrapper re-run: `ssh <server> connect --daemon
+// reinstallCommand is the bootstrapper re-run: `ssh <server> connect
 // | sh`, every word shell-quoted so a path with spaces survives.
 func reinstallCommand(cfg Config) string {
-	words := append(append([]string(nil), cfg.SSH...), cfg.Server, "connect", "--daemon")
+	words := append(append([]string(nil), cfg.SSH...), cfg.Server, "connect")
 	if cfg.Shell != "" {
 		words = append(words, "--shell", cfg.Shell)
 	}

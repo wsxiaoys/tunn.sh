@@ -942,7 +942,7 @@ function overlayFor(
     case "outdated":
       return {
         title: `${name} runs an older tunn`,
-        body: "Restart it with the current client (ssh tunn.sh connect --daemon | sh) to use web terminals.",
+        body: "Restart it with the current client (ssh tunn.sh connect | sh) to use web terminals.",
         retry: "Retry",
       };
     case "pin":

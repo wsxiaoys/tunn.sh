@@ -295,7 +295,7 @@ func randSuffix() string {
 	return fmt.Sprintf("%x", b)
 }
 
-// dialBlockProxy returns the ProxyCommand line of the --dial managed block, so
+// dialBlockProxy returns the ProxyCommand line of the dial managed block, so
 // the guard scenario exercises the shipped block text.
 func dialBlockProxy(t *testing.T) string {
 	t.Helper()
@@ -377,7 +377,7 @@ func TestDirectFallbackUnreachable(t *testing.T) {
 	}
 }
 
-// Scenario 4: the installed --dial block on a machine whose $cache/tunn is
+// Scenario 4: the installed dial block on a machine whose $cache/tunn is
 // absent degrades to `ssh -W` (the relay leg) and still connects.
 func TestDirectMissingBinaryGuard(t *testing.T) {
 	m := newDirectMesh(t, server.Config{})
