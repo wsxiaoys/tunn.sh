@@ -44,6 +44,12 @@ func TestBootstrapScript(t *testing.T) {
 	if strings.Contains(s, "ln -sf") || strings.Contains(s, `tunn-$sum`) {
 		t.Errorf("script still writes a versioned path/symlink:\n%s", s)
 	}
+	if !strings.Contains(s, `exec "$bin" connect --server`) {
+		t.Errorf("default script should exec connect:\n%s", s)
+	}
+	if fg := bootstrapScript(ParsePublic("example.com:2222"), cs, connectOpts{foreground: true}); !strings.Contains(fg, `exec "$bin" node --server`) {
+		t.Errorf("foreground script should exec node:\n%s", fg)
+	}
 	cs.add("darwin/arm64", bin)
 	multi := bootstrapScript(ParsePublic("example.com:2222"), cs, connectOpts{})
 	for _, want := range []string{
@@ -108,36 +114,37 @@ func TestSplitWords(t *testing.T) {
 
 func TestParseConnectArgs(t *testing.T) {
 	for _, c := range []struct {
-		raw      string
-		noDaemon bool
-		shell    string
-		code     string
+		raw        string
+		foreground bool
+		shell      string
+		code       string
 	}{
 		{`connect`, false, "", ""},
-		{`connect --no-daemon`, true, "", ""},
+		{`connect --foreground`, true, "", ""},
 		// ssh joins argv with spaces: the quotes are gone remotely.
 		{`connect --shell herdr --session default`, false, "herdr --session default", ""},
-		{`connect --no-daemon --shell herdr`, true, "herdr", ""},
-		{`connect --shell herdr --no-daemon`, true, "herdr", ""},
+		{`connect --foreground --shell herdr`, true, "herdr", ""},
+		{`connect --shell herdr --foreground`, true, "herdr", ""},
 		// Quoted for the remote side: used verbatim.
 		{`connect --shell 'herdr --session "a b" $X'`, false, `herdr --session "a b" $X`, ""},
 		{`connect --shell=zellij`, false, "zellij", ""},
 		// Several words: the raw text, quotes and $ intact.
-		{`connect --shell echo 'a b' "it's" $((1+1)) --no-daemon`, true, `echo 'a b' "it's" $((1+1))`, ""},
+		{`connect --shell echo 'a b' "it's" $((1+1)) --foreground`, true, `echo 'a b' "it's" $((1+1))`, ""},
 		{`connect --shell echo CUSTOM $((20+1))`, false, `echo CUSTOM $((20+1))`, ""},
 		// An invite code is normalized, and --shell stops at it.
 		{`connect --code K7QW2-9XM4T`, false, "", "K7QW29XM4T"},
-		{`connect --code k7qw2-9xm4t --no-daemon`, true, "", "K7QW29XM4T"},
+		{`connect --code k7qw2-9xm4t --foreground`, true, "", "K7QW29XM4T"},
 		{`connect --code=K7QW2-9XM4T`, false, "", "K7QW29XM4T"},
 		{`connect --shell herdr --code K7QW2-9XM4T`, false, "herdr", "K7QW29XM4T"},
 	} {
 		o, err := parseConnectArgs(c.raw)
-		if err != nil || o.noDaemon != c.noDaemon || o.shell != c.shell || o.code != c.code {
-			t.Errorf("%s: %+v %v, want noDaemon=%v shell=%q code=%q", c.raw, o, err, c.noDaemon, c.shell, c.code)
+		if err != nil || o.foreground != c.foreground || o.shell != c.shell || o.code != c.code {
+			t.Errorf("%s: %+v %v, want foreground=%v shell=%q code=%q", c.raw, o, err, c.foreground, c.shell, c.code)
 		}
 	}
-	// --daemon was removed (clean break): it is now an unknown flag.
-	for _, bad := range []string{`connect --shell`, `connect --nope`, `connect --daemon`, `connect --shell --no-daemon`, `connect --shell 'x`, `connect --code`} {
+	// --daemon and --no-daemon were both removed (clean break, no alias): each
+	// is now an unknown flag.
+	for _, bad := range []string{`connect --shell`, `connect --nope`, `connect --daemon`, `connect --no-daemon`, `connect --shell --no-daemon`, `connect --shell 'x`, `connect --code`} {
 		if _, err := parseConnectArgs(bad); err == nil {
 			t.Errorf("%s: accepted", bad)
 		}
