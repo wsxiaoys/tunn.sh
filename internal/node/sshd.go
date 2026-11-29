@@ -166,6 +166,26 @@ func (s *innerServer) untrackConn(sc *ssh.ServerConn) {
 	s.mu.Unlock()
 }
 
+// idle reports whether the node is serving no sessions: no live inner SSH
+// connection, no web terminal, and no resumable session (active or detached).
+// Self-upgrade re-execs only when idle, so a live or resumable session is never
+// dropped mid-flight by replacing the process image under it.
+func (s *innerServer) idle() bool {
+	s.mu.RLock()
+	busy := len(s.sshConns) > 0 || len(s.webs) > 0
+	s.mu.RUnlock()
+	if busy {
+		return false
+	}
+	if s.resume != nil && s.resume.SessionCount() > 0 {
+		return false
+	}
+	if s.webResume != nil && s.webResume.SessionCount() > 0 {
+		return false
+	}
+	return true
+}
+
 // bindSSHResumeOwner tags a resumed inner SSH session with its caller's key
 // fingerprint, so a later setKeys that drops that key can close the logical
 // session even after its transport detaches (CloseByOwner). A non-resume conn

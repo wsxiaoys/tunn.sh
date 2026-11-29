@@ -48,19 +48,26 @@ func TestSystemdQuote(t *testing.T) {
 type daemonHarness struct {
 	goos     string
 	home     string
+	cache    string
 	log      strings.Builder
 	calls    []string // service-manager verbs run to completion, space-joined
 	detached []string // shell lines handed to the detached child
+	systemd  bool     // systemctl --user reachable?
+	launchd  bool     // launchctl gui/<uid> reachable?
+	alive    map[int]bool
 }
 
 func newDaemonHarness(t *testing.T, wantGOOS string) *daemonHarness {
 	t.Helper()
-	h := &daemonHarness{goos: wantGOOS, home: t.TempDir()}
+	home := t.TempDir()
+	h := &daemonHarness{goos: wantGOOS, home: home, cache: filepath.Join(home, "cache"), alive: map[int]bool{}}
 	prevGOOS, prevHome := goos, userHomeDir
 	prevRun, prevStart := runService, startDetached
+	prevSystemd, prevLaunchd, prevAlive := systemdReachable, launchdReachable, pidAlive
 	t.Cleanup(func() {
 		goos, userHomeDir = prevGOOS, prevHome
 		runService, startDetached = prevRun, prevStart
+		systemdReachable, launchdReachable, pidAlive = prevSystemd, prevLaunchd, prevAlive
 	})
 	goos = wantGOOS
 	userHomeDir = func() (string, error) { return h.home, nil }
@@ -72,6 +79,9 @@ func newDaemonHarness(t *testing.T, wantGOOS string) *daemonHarness {
 		h.detached = append(h.detached, line)
 		return nil
 	}
+	systemdReachable = func() bool { return h.systemd }
+	launchdReachable = func() bool { return h.launchd }
+	pidAlive = func(pid int) bool { return h.alive[pid] }
 	return h
 }
 
@@ -95,10 +105,9 @@ func (h *daemonHarness) unitBytes(args []string, env map[string]string, cache st
 
 func testEnv() map[string]string {
 	return map[string]string{
-		"TUNN_SSH":    "ssh",
-		"TUNN_CACHE":  "/cache/tunn.sh",
-		"PATH":        "/usr/bin:/bin",
-		"TUNN_DAEMON": "1",
+		"TUNN_SSH":   "ssh",
+		"TUNN_CACHE": "/cache/tunn.sh",
+		"PATH":       "/usr/bin:/bin",
 	}
 }
 
@@ -349,5 +358,117 @@ func TestInstallDaemonChangedUnitLaunchd(t *testing.T) {
 	}
 	if string(got) != launchdPlist(args, testEnv(), cache) {
 		t.Fatalf("plist on disk is not the regenerated one:\n%s", got)
+	}
+}
+
+// A host without a reachable `systemctl --user` must not get a dead unit file:
+// `connect` exits 0 and falls back to a detached background node instead.
+func TestInstallDaemonFallbackNoSystemd(t *testing.T) {
+	h := newDaemonHarness(t, "linux")
+	h.systemd = false
+	res, err := InstallDaemon(Config{Server: "tunn.sh", CacheDir: h.cache, Log: &h.log}, "/cache/tunn")
+	if err != nil {
+		t.Fatalf("InstallDaemon: %v", err)
+	}
+	if !res.Fallback {
+		t.Fatalf("expected the detached fallback, got %+v", res)
+	}
+	if _, err := os.Stat(h.systemdPath()); !os.IsNotExist(err) {
+		t.Fatalf("fallback must not write a dead systemd unit (stat err = %v)", err)
+	}
+	if len(h.calls) != 0 {
+		t.Fatalf("fallback must run no service-manager verb, got %v", h.calls)
+	}
+	if len(h.detached) != 1 {
+		t.Fatalf("want exactly one detached launch, got %v", h.detached)
+	}
+	line := h.detached[0]
+	for _, want := range []string{
+		"'/cache/tunn'", "'node'", "'--server'", "'tunn.sh'",
+		"</dev/null", "tunn.log", "tunn.pid",
+	} {
+		if !strings.Contains(line, want) {
+			t.Fatalf("detached line %q missing %q", line, want)
+		}
+	}
+	if strings.Contains(line, "sleep") {
+		t.Fatalf("a first install must start at once, got %q", line)
+	}
+	if res.Command != "/cache/tunn node --server tunn.sh" {
+		t.Fatalf("persist command = %q", res.Command)
+	}
+}
+
+// On a host WITH systemd the normal unit path is unchanged: no fallback.
+func TestInstallDaemonSystemdWhenReachable(t *testing.T) {
+	h := newDaemonHarness(t, "linux")
+	h.systemd = true
+	res, err := InstallDaemon(Config{Server: "tunn.sh", CacheDir: h.cache, Log: &h.log}, "/cache/tunn")
+	if err != nil {
+		t.Fatalf("InstallDaemon: %v", err)
+	}
+	if res.Fallback {
+		t.Fatalf("a reachable systemd must not fall back: %+v", res)
+	}
+	if _, err := os.Stat(h.systemdPath()); err != nil {
+		t.Fatalf("unit not written: %v", err)
+	}
+	if len(h.detached) != 0 {
+		t.Fatalf("systemd path must not spawn a detached node, got %v", h.detached)
+	}
+}
+
+// Re-running `connect` in fallback mode replaces the running detached instance:
+// the launcher stops the previous pid after the short delay (so connect prints
+// its ✔ first) and starts a fresh node.
+func TestInstallDaemonFallbackReplacesDetached(t *testing.T) {
+	h := newDaemonHarness(t, "linux")
+	h.systemd = false
+	if err := os.MkdirAll(h.cache, 0o755); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(pidFilePath(h.cache), []byte("4242\n"), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	h.alive[4242] = true
+	res, err := InstallDaemon(Config{Server: "tunn.sh", CacheDir: h.cache, Log: &h.log}, "/cache/tunn")
+	if err != nil {
+		t.Fatalf("InstallDaemon: %v", err)
+	}
+	if !res.Fallback {
+		t.Fatalf("expected the detached fallback, got %+v", res)
+	}
+	if len(h.detached) != 1 {
+		t.Fatalf("want exactly one detached launch, got %v", h.detached)
+	}
+	line := h.detached[0]
+	if !strings.Contains(line, "sleep 2") || !strings.Contains(line, "kill 4242") {
+		t.Fatalf("expected a delayed replacement of pid 4242, got %q", line)
+	}
+	if !strings.Contains(h.logString(), "about to restart") {
+		t.Fatalf("expected a restart warning to the | sh user, got %q", h.logString())
+	}
+}
+
+// A second `connect` while the first holds the pid lock must not spawn a
+// duplicate node: the flock guard turns it into a no-op.
+func TestInstallDetachedLockPreventsDuplicate(t *testing.T) {
+	h := newDaemonHarness(t, "linux")
+	if err := os.MkdirAll(h.cache, 0o755); err != nil {
+		t.Fatal(err)
+	}
+	unlock, ok := lockFile(pidFilePath(h.cache))
+	if !ok {
+		t.Fatal("could not take the pid lock")
+	}
+	defer unlock()
+	if _, err := installDetached(Config{Server: "tunn.sh", CacheDir: h.cache, Log: &h.log}, "/cache/tunn", &h.log); err != nil {
+		t.Fatalf("installDetached: %v", err)
+	}
+	if len(h.detached) != 0 {
+		t.Fatalf("a locked install must not spawn a duplicate, got %v", h.detached)
+	}
+	if !strings.Contains(h.logString(), "already in progress") {
+		t.Fatalf("expected an 'already in progress' note, got %q", h.logString())
 	}
 }

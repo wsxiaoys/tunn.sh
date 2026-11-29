@@ -9,6 +9,7 @@ import (
 	"path/filepath"
 	"runtime"
 	"sort"
+	"strconv"
 	"strings"
 	"syscall"
 	"time"
@@ -46,7 +47,40 @@ var (
 		cmd.SysProcAttr = &syscall.SysProcAttr{Setsid: true}
 		return cmd.Start()
 	}
+
+	// systemdReachable probes whether `systemctl --user` can actually talk to a
+	// user manager. `show-environment` is a side-effect-free query: it fails
+	// ("Failed to connect to bus") when there is no user bus — the unprivileged
+	// container / sandbox case — so the unit file is never written there.
+	systemdReachable = func() bool {
+		_, err := runService("systemctl", "--user", "show-environment")
+		return err == nil
+	}
+
+	// launchdReachable probes whether this user's launchd GUI domain is
+	// reachable. Over a plain SSH session with no GUI domain `launchctl print
+	// gui/<uid>` fails, and the node falls through to the detached path.
+	launchdReachable = func() bool {
+		_, err := runService("launchctl", "print", fmt.Sprintf("gui/%d", os.Getuid()))
+		return err == nil
+	}
+
+	// pidAlive reports whether pid names a live process (signal 0). A seam so
+	// tests can drive the pid-replacement path deterministically.
+	pidAlive = func(pid int) bool {
+		return syscall.Kill(pid, 0) == nil
+	}
 )
+
+// InstallResult describes what InstallDaemon installed: the unit / pid file it
+// wrote, whether it fell back to a self-managed detached process (no usable
+// user service manager), and — for the fallback — the command to place in a
+// container entrypoint or startup hook so the node also survives a restart.
+type InstallResult struct {
+	Path     string
+	Fallback bool
+	Command  string
+}
 
 // InstallDaemon installs and starts a user-level autostart unit (systemd
 // --user on Linux, launchd on macOS) running `<bin> node --server …
@@ -55,13 +89,19 @@ var (
 // runs the node loop directly, so the unit's ExecStart / ProgramArguments
 // need no extra flag to keep it in the foreground of the service manager.
 //
+// When no supported user service manager is reachable — an unprivileged
+// container or sandbox with no `systemd --user`, or a macOS SSH session with
+// no GUI launchd domain — it does NOT write a dead unit file and does NOT
+// fail: it falls back to a self-managed detached `tunn node` (installDetached)
+// so `tunn connect` still exits 0 and the node comes online.
+//
 // It is idempotent: when the generated unit is byte-identical to the one on
 // disk nothing is written and the running node is left alone — the advertised
 // re-install (`ssh tunn.sh connect | sh`) must not cycle the node. When the
 // unit did change and one was already installed, the restart is scheduled
 // detached (after a short delay, with a warning on cfg.Log) so it cannot kill
 // the session that is running `connect`.
-func InstallDaemon(cfg Config, bin string) (string, error) {
+func InstallDaemon(cfg Config, bin string) (InstallResult, error) {
 	log := cfg.Log
 	if log == nil {
 		log = os.Stderr
@@ -70,24 +110,145 @@ func InstallDaemon(cfg Config, bin string) (string, error) {
 		"TUNN_SSH":   strings.Join(cfg.SSH, " "),
 		"TUNN_CACHE": cfg.CacheDir,
 		"PATH":       os.Getenv("PATH"),
-		// Marks a service-installed daemon: only it replaces itself when the
-		// server publishes a newer client. A foreground `tunn connect` (debug
-		// or ephemeral) has no marker and is left alone.
-		"TUNN_DAEMON": "1",
 	}
 	args := daemonArgs(cfg, bin)
 	home, err := userHomeDir()
 	if err != nil {
-		return "", err
+		return InstallResult{}, err
 	}
 	reconnect := RelayHost(cfg.Server)
 	switch goos {
 	case "linux":
-		return installSystemd(args, env, home, reconnect, log)
+		if systemdReachable() {
+			if path, err := installSystemd(args, env, home, reconnect, log); err == nil {
+				return InstallResult{Path: path}, nil
+			} else {
+				fmt.Fprintf(log, "tunn.sh: systemd --user install failed (%v); using a background node\n", err)
+			}
+		} else {
+			fmt.Fprintln(log, "tunn.sh: systemd --user is not reachable here; using a background node")
+		}
 	case "darwin":
-		return installLaunchd(args, env, home, cfg.CacheDir, reconnect, log)
+		if launchdReachable() {
+			if path, err := installLaunchd(args, env, home, cfg.CacheDir, reconnect, log); err == nil {
+				return InstallResult{Path: path}, nil
+			} else {
+				fmt.Fprintf(log, "tunn.sh: launchd install failed (%v); using a background node\n", err)
+			}
+		} else {
+			fmt.Fprintln(log, "tunn.sh: launchd is not reachable here; using a background node")
+		}
+	default:
+		fmt.Fprintf(log, "tunn.sh: no user service manager on %s; using a background node\n", goos)
 	}
-	return "", fmt.Errorf("the daemon is not supported on %s", goos)
+	return installDetached(cfg, bin, log)
+}
+
+// installDetached is the fallback when no user service manager is available:
+// run `tunn node` as a self-managed detached background process instead of a
+// systemd / launchd unit. The node's stdio is bound to /dev/null and the log
+// file — never to the caller's pipes — so `ssh host 'ssh tunn.sh connect | sh'`
+// does not hang waiting for them to close. The launcher Setsid-detaches it from
+// connect's session so it survives the caller logging out, but a container or
+// sandbox restart destroys the PID namespace and takes the node with it; the
+// returned Command is what to put in an entrypoint if persistence is required.
+//
+// A non-blocking flock on the pid file serializes concurrent installs, and a
+// previous instance named by that file is replaced after restartDelaySeconds.
+func installDetached(cfg Config, bin string, log io.Writer) (InstallResult, error) {
+	if err := os.MkdirAll(cfg.CacheDir, 0o755); err != nil {
+		return InstallResult{}, err
+	}
+	pidPath := pidFilePath(cfg.CacheDir)
+	unlock, ok := lockFile(pidPath)
+	if !ok {
+		// Another `connect` holds the install lock; it is already (re)starting
+		// the node, so do not spawn a duplicate.
+		fmt.Fprintln(log, "tunn.sh: a background node install is already in progress")
+		return InstallResult{Path: pidPath, Fallback: true, Command: persistCommand(cfg, bin)}, nil
+	}
+	defer unlock()
+
+	old := 0
+	if p := readPID(pidPath); p > 0 && p != os.Getpid() && pidAlive(p) {
+		old = p
+	}
+	if err := startDetached(detachedScript(cfg, bin, old)); err != nil {
+		return InstallResult{}, err
+	}
+	if old > 0 {
+		warnRestart(log, RelayHost(cfg.Server))
+	}
+	return InstallResult{Path: pidPath, Fallback: true, Command: persistCommand(cfg, bin)}, nil
+}
+
+// detachedScript is the /bin/sh line the detached launcher runs: stop a
+// previous instance (after a short delay, so `connect` — which runs inside the
+// session that node serves — prints its ✔ and exits before the node goes away),
+// then start a fresh `tunn node` with its stdio bound to /dev/null and
+// $cache/tunn.log, and record its pid.
+func detachedScript(cfg Config, bin string, oldPID int) string {
+	var b strings.Builder
+	if oldPID > 0 {
+		fmt.Fprintf(&b, "sleep %d\n", restartDelaySeconds)
+		fmt.Fprintf(&b, "kill %d 2>/dev/null || true\n", oldPID)
+	}
+	words := daemonArgs(cfg, bin)
+	q := make([]string, len(words))
+	for i, w := range words {
+		q[i] = shQuote(w)
+	}
+	logPath := filepath.Join(cfg.CacheDir, "tunn.log")
+	fmt.Fprintf(&b, "%s </dev/null >>%s 2>&1 &\n", strings.Join(q, " "), shQuote(logPath))
+	fmt.Fprintf(&b, "echo $! > %s\n", shQuote(pidFilePath(cfg.CacheDir)))
+	return b.String()
+}
+
+// pidFilePath is the pid file the detached fallback node records itself in.
+func pidFilePath(cache string) string { return filepath.Join(cache, "tunn.pid") }
+
+// lockFile takes a non-blocking exclusive flock on path. It returns a release
+// func and whether the lock was taken; a second `connect` gets ok=false and
+// leaves the (re)start to the first.
+func lockFile(path string) (func(), bool) {
+	f, err := os.OpenFile(path, os.O_CREATE|os.O_RDWR, 0o644)
+	if err != nil {
+		return func() {}, false
+	}
+	if err := syscall.Flock(int(f.Fd()), syscall.LOCK_EX|syscall.LOCK_NB); err != nil {
+		f.Close()
+		return func() {}, false
+	}
+	return func() {
+		_ = syscall.Flock(int(f.Fd()), syscall.LOCK_UN)
+		f.Close()
+	}, true
+}
+
+// readPID reads a pid from path, returning 0 when it is absent or malformed.
+func readPID(path string) int {
+	b, err := os.ReadFile(path)
+	if err != nil {
+		return 0
+	}
+	pid, err := strconv.Atoi(strings.TrimSpace(string(b)))
+	if err != nil || pid <= 0 {
+		return 0
+	}
+	return pid
+}
+
+// persistCommand is the command a user places in a container entrypoint or
+// startup hook to start the node without `connect`.
+func persistCommand(cfg Config, bin string) string {
+	c := bin + " node --server " + cfg.Server
+	if cfg.Shell != "" {
+		c += " --shell " + shQuote(cfg.Shell)
+	}
+	if cfg.NoRelay {
+		c += " --no-relay"
+	}
+	return c
 }
 
 func daemonArgs(cfg Config, bin string) []string {

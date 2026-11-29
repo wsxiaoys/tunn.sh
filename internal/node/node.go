@@ -15,6 +15,7 @@ import (
 	"net/netip"
 	"os"
 	"os/exec"
+	"path/filepath"
 	"runtime"
 	"strings"
 	"sync"
@@ -312,9 +313,11 @@ func handshake(sess *yamux.Session, cfg Config, srv *innerServer, direct *direct
 	}
 	fmt.Fprintf(cfg.Log, "✔ %s %s as %s  %s  %s\n", verb, w.Room, w.Name, reach, detail)
 
-	if upgradeAvailable(w.Build) {
+	if upgradeAvailable(cfg, w.Build) && srv.idle() {
 		fmt.Fprintf(cfg.Log, "tunn.sh: the server serves a newer client (%s…); upgrading\n", sumPrefix(w.Build))
-		reinstall(cfg)
+		if err := selfUpgrade(cfg, w.Build); err != nil {
+			fmt.Fprintf(cfg.Log, "tunn.sh: upgrade: %v; will retry on the next connect\n", err)
+		}
 	}
 
 	fatal := make(chan error, 1)
@@ -349,114 +352,138 @@ func handshake(sess *yamux.Session, cfg Config, srv *innerServer, direct *direct
 	}
 }
 
-// daemonEnv is set by the autostart unit (InstallDaemon). Only a process the
-// service manager started replaces itself; a foreground `tunn connect` — a
-// debug or ephemeral run — is left alone.
-const daemonEnv = "TUNN_DAEMON"
-
 // selfBuild is the sha256 of the running tunn binary. The server puts the
 // sha256 of the client it serves in the welcome; when they differ this node
-// re-runs the bootstrapper. A variable so a test can substitute it.
+// replaces itself. A variable so a test can substitute it.
 var selfBuild = sync.OnceValue(func() string {
 	exe, err := os.Executable()
 	if err != nil {
 		return ""
 	}
-	f, err := os.Open(exe)
+	sum, err := fileSHA256(exe)
 	if err != nil {
 		return ""
+	}
+	return sum
+})
+
+// execPath is os.Executable, a seam so tests can stand in an eligible binary.
+var execPath = os.Executable
+
+// execSelf replaces the current process image, a seam for tests.
+var execSelf = syscall.Exec
+
+// eligible reports whether the running executable is the update-managed binary
+// at <cache>/tunn (the install path `connect` links to): the resolved executable
+// path equals it and the entry is not a symlink. A dev, test or package-managed
+// binary is therefore never clobbered. TUNN_NO_SYNC (as `tunn sync` uses)
+// disables self-upgrade entirely. Mirrors internal/dial.sync's eligibility
+// check so both ends agree on who may replace the cached client.
+func eligible(cache string) bool {
+	if os.Getenv("TUNN_NO_SYNC") != "" {
+		return false
+	}
+	exe, err := execPath()
+	if err != nil {
+		return false
+	}
+	exe, err = filepath.EvalSymlinks(exe)
+	if err != nil {
+		return false
+	}
+	bin := filepath.Join(cache, "tunn")
+	fi, err := os.Lstat(bin)
+	if err != nil || fi.Mode()&os.ModeSymlink != 0 {
+		return false
+	}
+	return exe == bin
+}
+
+// upgradeAvailable reports whether this process should replace itself with the
+// client the server serves: only when we are the update-managed $cache/tunn
+// binary — so any official install (systemd, launchd, the detached fallback,
+// Docker CMD, --foreground) upgrades uniformly, while dev/test/package binaries
+// are left alone — and only when the server names a different build.
+func upgradeAvailable(cfg Config, build string) bool {
+	return build != "" && build != selfBuild() && eligible(cfg.CacheDir)
+}
+
+// downloadClient fetches the served client and atomically replaces $cache/tunn,
+// verifying its sha256 against want. A seam for tests.
+var downloadClient = downloadSelf
+
+// selfUpgrade downloads the client the server serves, verifies and atomically
+// replaces $cache/tunn, then re-execs the new binary in place (same PID). Unlike
+// a service-manager restart, syscall.Exec works under systemd, launchd, a
+// detached Setsid launcher, and as container PID 1 alike. On success it never
+// returns; any return is a failure to replace, and the node keeps running on the
+// old build until its next connect.
+func selfUpgrade(cfg Config, build string) error {
+	if err := downloadClient(context.Background(), cfg, build); err != nil {
+		return err
+	}
+	return execSelf(filepath.Join(cfg.CacheDir, "tunn"), os.Args, os.Environ())
+}
+
+// downloadSelf fetches `ssh <server> download <platform>` into a unique temp
+// file in cfg.CacheDir, verifies its sha256 equals want, chmods it 0755 and
+// renames it over <cache>/tunn. On a checksum mismatch it removes the temp file
+// and leaves the existing binary untouched.
+func downloadSelf(ctx context.Context, cfg Config, want string) error {
+	host, port := splitServer(cfg.Server)
+	args := append([]string(nil), cfg.SSH[1:]...)
+	args = append(args, "-T", "-o", "ConnectTimeout=10", "-o", "BatchMode=yes")
+	if port != "" {
+		args = append(args, "-p", port)
+	}
+	args = append(args, host, "download", runtime.GOOS+"/"+runtime.GOARCH)
+	cmd := exec.CommandContext(ctx, cfg.SSH[0], args...)
+	f, err := os.CreateTemp(cfg.CacheDir, "tunn.dl.*")
+	if err != nil {
+		return err
+	}
+	tmp := f.Name()
+	var stderr strings.Builder
+	cmd.Stdout, cmd.Stderr = f, &stderr
+	runErr := cmd.Run()
+	if cerr := f.Close(); runErr == nil {
+		runErr = cerr
+	}
+	if runErr != nil {
+		os.Remove(tmp)
+		if msg := strings.TrimSpace(stderr.String()); msg != "" {
+			return fmt.Errorf("%v: %s", runErr, msg)
+		}
+		return runErr
+	}
+	got, err := fileSHA256(tmp)
+	if err != nil {
+		os.Remove(tmp)
+		return err
+	}
+	if got != want {
+		os.Remove(tmp)
+		return errors.New("checksum mismatch for tunn client")
+	}
+	if err := os.Chmod(tmp, 0o755); err != nil {
+		os.Remove(tmp)
+		return err
+	}
+	return os.Rename(tmp, filepath.Join(cfg.CacheDir, "tunn"))
+}
+
+// fileSHA256 is the hex sha256 of the file at path.
+func fileSHA256(path string) (string, error) {
+	f, err := os.Open(path)
+	if err != nil {
+		return "", err
 	}
 	defer f.Close()
 	h := sha256.New()
 	if _, err := io.Copy(h, f); err != nil {
-		return ""
+		return "", err
 	}
-	return hex.EncodeToString(h.Sum(nil))
-})
-
-// upgradeAvailable reports whether this process should replace itself with the
-// client the server serves: only a service-installed daemon, and only when the
-// server names a build that differs from ours.
-func upgradeAvailable(build string) bool {
-	return os.Getenv(daemonEnv) == "1" && build != "" && build != selfBuild()
-}
-
-// reinstallOnce runs the upgrade at most once per process: on success the
-// bootstrapper replaces us, so there is no later call.
-var reinstallOnce sync.Once
-
-// reinstall re-runs the server's bootstrapper (`ssh <server> connect
-// | sh`), which fetches the client the server now serves, replaces the cached
-// binary and rewrites the unit. It runs in its own session: the service restart it
-// triggers would otherwise kill the very process running it.
-//
-// On success the bootstrapper restarts us and this process dies, so the
-// goroutine never returns. Any return therefore means we were not replaced —
-// the bootstrapper exited cleanly without restarting us, or it failed — and
-// reinstallLoop retries with backoff rather than leave the node on the old
-// build until its next reconnect (the check only runs on connect).
-func reinstall(cfg Config) {
-	reinstallOnce.Do(func() {
-		// nil done: the loop runs for the life of the process, which a
-		// successful replacement ends by killing it.
-		go reinstallLoop(nil, func() error {
-			cmd := exec.Command("/bin/sh", "-c", reinstallCommand(cfg))
-			cmd.Env = os.Environ()
-			cmd.Stdout = cfg.Log
-			cmd.Stderr = cfg.Log
-			cmd.SysProcAttr = &syscall.SysProcAttr{Setsid: true}
-			if err := cmd.Start(); err != nil {
-				return err
-			}
-			return cmd.Wait() // blocks while the fresh client runs
-		}, func(err error, backoff time.Duration) {
-			reason := "not replaced"
-			if err != nil {
-				reason = err.Error()
-			}
-			fmt.Fprintf(cfg.Log, "tunn.sh: upgrade: %s; retrying in %s\n", reason, backoff)
-		}, time.Sleep)
-	})
-}
-
-// reinstallLoop retries run until this process is replaced. run returns only if
-// the bootstrapper exited without restarting us; a real success kills this
-// process, so every return — nil or error — is a retry. done, when non-nil,
-// stops the loop (tests); onRetry reports each attempt and sleep paces them.
-func reinstallLoop(done <-chan struct{}, run func() error, onRetry func(error, time.Duration), sleep func(time.Duration)) {
-	backoff := 2 * time.Second
-	for {
-		err := run()
-		select {
-		case <-done:
-			return
-		default:
-		}
-		onRetry(err, backoff)
-		sleep(backoff)
-		backoff = min(backoff*2, 30*time.Second)
-	}
-}
-
-// reinstallCommand is the bootstrapper re-run: `ssh <server> connect
-// | sh`, every word shell-quoted so a path with spaces survives.
-func reinstallCommand(cfg Config) string {
-	words := append(append([]string(nil), cfg.SSH...), cfg.Server, "connect")
-	if cfg.Shell != "" {
-		words = append(words, "--shell", cfg.Shell)
-	}
-	if cfg.NoRelay {
-		words = append(words, "--no-relay")
-	}
-	var line strings.Builder
-	for i, w := range words {
-		if i > 0 {
-			line.WriteByte(' ')
-		}
-		line.WriteString(shQuote(w))
-	}
-	line.WriteString(" | sh")
-	return line.String()
+	return hex.EncodeToString(h.Sum(nil)), nil
 }
 
 // advertisedStreams is the stream-kind set a node puts in its hello: the base
