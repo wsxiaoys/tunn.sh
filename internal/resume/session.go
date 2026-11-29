@@ -287,13 +287,16 @@ func (s *session) closeGraceful() {
 }
 
 // detach marks the current transport dead but keeps the session alive. It is a
-// no-op if the generation is stale or the session already terminated.
+// no-op if the generation is stale or the session already terminated. If a
+// graceful CLOSE was already requested before the transport dropped, terminate
+// immediately so Close() does not linger until GraceTTL.
 func (s *session) detach(gen uint64) {
 	s.mu.Lock()
 	if s.gen != gen || s.closed || !s.connected {
 		s.mu.Unlock()
 		return
 	}
+	closing := s.closeSent
 	s.connected = false
 	s.detachedAt = time.Now()
 	tr := s.tr
@@ -302,6 +305,9 @@ func (s *session) detach(gen uint64) {
 	s.mu.Unlock()
 	if tr != nil {
 		tr.Close()
+	}
+	if closing {
+		s.terminate(net.ErrClosed)
 	}
 }
 
@@ -543,38 +549,43 @@ func (s *session) read(p []byte) (int, error) {
 }
 
 // setReattach installs a freshly authenticated transport generation, resets the
-// send position to replayStart, and reports whether replayStart is recoverable
-// from the retained window.
-func (s *session) setReattach(tr net.Conn, replayStart uint64) bool {
+// send position to replayStart, trims the retained replay window back to
+// MaxBackup (revive), and returns the installed generation plus whether
+// replayStart is recoverable from the retained window.
+func (s *session) setReattach(tr net.Conn, replayStart uint64) (uint64, bool) {
 	s.mu.Lock()
 	defer s.mu.Unlock()
 	if s.closed || replayStart < s.out.start || replayStart > s.sendOffset {
-		return false
+		return 0, false
 	}
 	old := s.tr
 	s.gen++
+	gen := s.gen
 	s.tr = tr
 	s.connected = true
 	s.sentOffset = replayStart
+	s.trimLocked()
 	s.lastRecv = time.Now()
 	s.detachedAt = time.Time{}
 	s.broadcastLocked()
 	if old != nil {
 		go old.Close()
 	}
-	return true
+	return gen, true
 }
 
 // setOpen installs the first transport generation for a new session.
-func (s *session) setOpen(tr net.Conn) {
+func (s *session) setOpen(tr net.Conn) uint64 {
 	s.mu.Lock()
 	s.gen++
+	gen := s.gen
 	s.tr = tr
 	s.connected = true
 	s.sentOffset = s.sendOffset
 	s.lastRecv = time.Now()
 	s.broadcastLocked()
 	s.mu.Unlock()
+	return gen
 }
 
 // genOf returns the current transport generation.

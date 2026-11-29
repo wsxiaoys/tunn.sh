@@ -232,7 +232,7 @@ func (c *Client) handshake(tr net.Conn) (*bufio.Reader, error) {
 		return fail(errBadFrame)
 	}
 	serverRecv := binary.BigEndian.Uint64(pl)
-	if !c.s.setReattach(tr, serverRecv) {
+	if _, ok := c.s.setReattach(tr, serverRecv); !ok {
 		return fail(ErrInvalidSession)
 	}
 	_ = tr.SetDeadline(time.Time{})

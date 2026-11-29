@@ -218,7 +218,7 @@ func (m *Manager) serveOpen(tr net.Conn, br *bufio.Reader, payload []byte) error
 		return err
 	}
 	_ = tr.SetDeadline(time.Time{})
-	sess.setOpen(tr)
+	gen := sess.setOpen(tr)
 
 	select {
 	case m.accept <- newVirtualConn(sess):
@@ -226,7 +226,7 @@ func (m *Manager) serveOpen(tr net.Conn, br *bufio.Reader, payload []byte) error
 		sess.terminate(ErrClosed)
 		return ErrClosed
 	}
-	sess.serve(tr, br, sess.genOf())
+	sess.serve(tr, br, gen)
 	return nil
 }
 
@@ -280,7 +280,8 @@ func (m *Manager) serveReattach(tr net.Conn, br *bufio.Reader, payload []byte) e
 	}
 
 	// Authenticated: it is now safe to supersede any live transport.
-	if !sess.setReattach(tr, peerRecv) {
+	gen, ok := sess.setReattach(tr, peerRecv)
+	if !ok {
 		m.reject(tr, codeUnrecov)
 		return ErrInvalidSession
 	}
@@ -288,10 +289,10 @@ func (m *Manager) serveReattach(tr net.Conn, br *bufio.Reader, payload []byte) e
 	var b [8]byte
 	binary.BigEndian.PutUint64(b[:], recv)
 	if err := writeFrame(tr, frameOK, b[:]); err != nil {
-		sess.detach(sess.genOf())
+		sess.detach(gen)
 		return err
 	}
 	_ = tr.SetDeadline(time.Time{})
-	sess.serve(tr, br, sess.genOf())
+	sess.serve(tr, br, gen)
 	return nil
 }
