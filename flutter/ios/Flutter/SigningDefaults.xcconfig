@@ -1,0 +1,10 @@
+// Checked-in defaults for the shared tunn.sh app identity.
+//
+// Do NOT put personal credentials here — this file is committed. Override the
+// Apple team id and (if needed) the bundle id in the untracked
+// `Signing.xcconfig`, which Debug/Release include *after* this file. See
+// `Signing.xcconfig.example` and ../README.md.
+
+// Feeds PRODUCT_BUNDLE_IDENTIFIER in Runner.xcodeproj. Override in
+// Signing.xcconfig when com.gwitko.conduit is not available in your team.
+TUNN_BUNDLE_ID = com.gwitko.conduit

@@ -1,10 +1,11 @@
-# tunnels.sh macOS client (Conduit fork)
+# tunn.sh client (Conduit fork)
 
-A native macOS client for [tunn.sh](https://tunn.sh): reach the machines in your
-room from a desktop SSH terminal and SFTP browser, with no account and no cloud
-sync. This is a stripped fork of [`gwitko/Conduit`](https://github.com/gwitko/Conduit)
-(Apache-2.0) kept in the tunn.sh monorepo under `./flutter` so its protocol
-changes (`info --json`, `tunn dial`) stay in lockstep with the Go server.
+A native client for [tunn.sh](https://tunn.sh): reach the machines in your room
+from a desktop SSH terminal and SFTP browser, with no account and no cloud sync.
+It runs on macOS and on a physical iPhone. This is a stripped fork of
+[`gwitko/Conduit`](https://github.com/gwitko/Conduit) (Apache-2.0) kept in the
+tunn.sh monorepo under `./flutter` so its protocol changes (`info --json`,
+`tunn dial`) stay in lockstep with the Go server.
 
 ## What's here
 
@@ -24,21 +25,116 @@ changes (`info --json`, `tunn dial`) stay in lockstep with the Go server.
 
 ## What was stripped from upstream Conduit
 
-To keep `./flutter` pure Apache-2.0 and macOS-focused, this fork removes the
-upstream Android `proot`/Arch local shell (and its GPL/LGPL bundled binaries and
-`third_party/` source-offer tree), Mosh sessions (`dart_mosh`), the
-backup/export feature, and the upstream website/fastlane release tooling. The
-Android platform target is deferred to a later milestone; iOS will be added in a
-follow-up. See tunn.sh issue #102 for the roadmap.
+To keep `./flutter` pure Apache-2.0 and focused on the two tunn.sh targets, this
+fork removes the upstream Android `proot`/Arch local shell (and its GPL/LGPL
+bundled binaries and `third_party/` source-offer tree), Mosh sessions
+(`dart_mosh`), the backup/export feature, and the upstream website/fastlane
+release tooling. The Android platform target is deferred to a later milestone.
+See tunn.sh issue #102 for the roadmap.
 
-## Build
+## Build & run
+
+Prerequisites: Flutter (stable), an Xcode toolchain, and a Go toolchain — the
+`tunn dial` engine is embedded from the Go tree in this repo.
+
+The app links an embedded Go `tunn dial` engine that differs per platform:
+
+| Platform | Engine | Make target | Where it lands |
+| --- | --- | --- | --- |
+| macOS | `libtunn.dylib` (dynamic, `c-shared`) | `make dial-lib` | `flutter/macos/Frameworks/libtunn.dylib` |
+| iOS | `TunnDial.xcframework` (static, `c-archive`) | `make dial-lib-ios` | `flutter/ios/Frameworks/TunnDial.xcframework` |
+
+Both build outputs are generated and gitignored — build the matching one before
+compiling the app. `make dial-lib` and `make dial-lib-ios` must run on macOS.
+
+### macOS
 
 ```sh
+make dial-lib        # build the embedded dial engine
+cd flutter
 flutter pub get
 flutter analyze
 flutter test
-flutter build macos
+flutter run -d macos
 ```
+
+### Physical iPhone
+
+The user-facing target is a real device, not the iOS Simulator. A signed device
+build needs your own Apple Developer team.
+
+```sh
+# 1. Build the embedded dial engine (device + simulator slices).
+make dial-lib-ios
+
+# 2. Configure signing — once, per machine (see "Signing" below).
+cd flutter
+cp ios/Flutter/Signing.xcconfig.example ios/Flutter/Signing.xcconfig
+$EDITOR ios/Flutter/Signing.xcconfig   # set DEVELOPMENT_TEAM
+
+# 3. Confirm the phone is visible, then run on it.
+flutter devices                        # or: xcrun devicectl list devices
+flutter run -d <device-id>
+```
+
+To install without `flutter run`'s debug attach:
+
+```sh
+flutter build ios --release            # prints the Runner.app path
+# or, for an installable archive (needs a distribution/export team):
+flutter build ipa --release
+```
+
+A build with no signing set up at all still compiles the binary and is useful for
+CI — `flutter build ios --no-codesign` — but it cannot be installed on a device.
+
+## Signing
+
+No team id or bundle id is committed. `ios/Flutter/Signing.xcconfig` is untracked
+(gitignored) and included by the checked-in `Debug.xcconfig` / `Release.xcconfig`
+*after* the defaults, so whatever it sets wins:
+
+```
+flutter/ios/Flutter/SigningDefaults.xcconfig     # committed: default bundle id
+flutter/ios/Flutter/Signing.xcconfig.example     # committed: template to copy
+flutter/ios/Flutter/Signing.xcconfig             # yours, gitignored
+```
+
+Set these in `Signing.xcconfig`:
+
+- `DEVELOPMENT_TEAM` — your 10-character Apple Developer Team ID (required to run
+  on a device). Find it with `security find-identity -v -p codesigning`; an
+  `Apple Development: … (XXXXXXXXXX)` line carries it in parentheses, or read it
+  from Xcode → Settings → Accounts → Team ID.
+- `TUNN_BUNDLE_ID` — optional. Overrides the default `com.gwitko.conduit` when
+  that identifier is not available in your team (`Runner.xcodeproj` feeds
+  `PRODUCT_BUNDLE_IDENTIFIER` from this variable). Use a reverse-DNS id you
+  control. Automatic signing registers it under your team on first build.
+
+Signing uses Xcode's automatic signing (`CODE_SIGN_STYLE = Automatic`); the app
+entitlement it needs (NFC reader session) is in `ios/Runner/Runner.entitlements`.
+
+If you prefer the Xcode UI instead of an xcconfig, open
+`ios/Runner.xcworkspace`, select the **Runner** target → **Signing &
+Capabilities**, pick your team, and change the bundle identifier there (note that
+this writes the team into the tracked `project.pbxproj`, which is why the
+xcconfig route is preferred).
+
+## Verify on a physical iPhone
+
+Tick these on the device after `flutter run -d <device-id>`:
+
+- [ ] **Enrollment** — first launch generates the room identity key in the device
+      Keychain (or, for tunn.sh, imports your existing one) and the key is usable.
+- [ ] **Room list** — `info --json` returns your machines; the room list renders
+      in the app and refreshes.
+- [ ] **Wi-Fi direct** — on the same LAN as a node, a session connects over the
+      direct (`tunn dial`) path.
+- [ ] **Cellular relay fallback** — with Wi-Fi off (carrier CGNAT), the same
+      session still connects via the relay.
+- [ ] **SFTP browse** — open the SFTP browser on a machine and list a directory.
+- [ ] **Background/foreground** — lock the phone, unlock, and confirm an open
+      session reattaches (background reconnect) with scrollback intact.
 
 ## License
 

@@ -1,0 +1,17 @@
+// Copy this file to `Signing.xcconfig` (same directory) and fill in your Apple
+// Developer team. It is gitignored, so your team id / bundle id never get
+// committed. Debug/Release xcconfigs include it after SigningDefaults.xcconfig,
+// so the values here win.
+
+// Your 10-character Apple Developer Team ID — required to build and install on
+// a physical iPhone. Find it with:
+//   security find-identity -v -p codesigning
+// (the id in "Apple Development: … (XXXXXXXXXX)") or Xcode → Settings →
+// Accounts → your team → "Team ID".
+DEVELOPMENT_TEAM = ABCDE12345
+
+// Optional: override the app bundle id. It must be unique and registered to
+// your team (Xcode automatic signing will create it). Use the reverse-DNS form
+// of a domain you control. Default (SigningDefaults.xcconfig):
+// com.gwitko.conduit
+// TUNN_BUNDLE_ID = sh.tunn.client
