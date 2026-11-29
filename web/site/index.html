@@ -7,7 +7,7 @@
 <meta name="color-scheme" content="dark light">
 <meta name="theme-color" content="#161616" media="(prefers-color-scheme: dark)">
 <meta name="theme-color" content="#f6f6f4" media="(prefers-color-scheme: light)">
-<meta name="description" content="End-to-end encrypted SSH to your machines, wherever they are.">
+<meta name="description" content="Peer-to-peer SSH to any machine, container, or sandbox. No root, no /dev/net/tun, no open ports.">
 <title>tunn.sh</title>
 <style>
 :root {
@@ -42,6 +42,7 @@ h1 { display: inline; font: inherit; font-weight: 700; margin: 0; }
 header { margin: 0 0 2rem; }
 p { margin: 0; }
 code { font: inherit; }
+.tagline { display: block; }
 .note { color: var(--muted); }
 .ps { color: var(--accent); user-select: none; -webkit-user-select: none; }
 .group { color: var(--muted); margin: 0.1rem 0 0.7rem; }
@@ -50,10 +51,11 @@ code { font: inherit; }
 .cmd { white-space: pre-wrap; padding-left: 2ch; text-indent: -2ch; }
 .cmd span:last-child { user-select: all; -webkit-user-select: all; }
 footer { margin-top: 1.5rem; }
-/* wide: one aligned column of comments to the right of the commands */
+/* wide: the header's second line hangs under the first line's text */
 @media (min-width: 50rem) {
   main { padding: 4rem 3rem; }
   footer { margin-top: 2rem; }
+  .tagline { padding-left: 10ch; }
   .session { display: grid; grid-template-columns: max-content auto; column-gap: 3ch; row-gap: 0.25rem; }
   .group { grid-column: 1 / -1; margin: 0.7rem 0 0.4rem; }
   .row { display: contents; }
@@ -67,16 +69,17 @@ footer { margin-top: 1.5rem; }
 </head>
 <body>
 <main>
-<header><h1>tunn.sh</h1> — end-to-end encrypted SSH to your machines, wherever they are.</header>
+<header><h1>tunn.sh</h1> — peer-to-peer SSH to any machine, container, or sandbox.<span class="tagline">No root, no /dev/net/tun, no open ports.</span></header>
 <div class="session">
 <p class="group"># set up:</p>
 <div class="row"><code class="cmd"><span class="ps">$ </span><span>ssh tunn.sh</span></code><span class="note"># on your computer: invite a node in the TUI</span></div>
-<div class="row"><code class="cmd"><span class="ps">$ </span><span>ssh tunn.sh connect --code &lt;code&gt; --daemon | sh</span></code><span class="note"># on the node: accept the invite and join your room</span></div>
+<div class="row"><code class="cmd"><span class="ps">$ </span><span>ssh tunn.sh connect --code &lt;code&gt; --daemon | sh</span></code><span class="note"># on the node: single static binary, outbound-only</span></div>
 <p class="group"># reach a node:</p>
-<div class="row"><code class="cmd"><span class="ps">$ </span><span>ssh tunn.sh ssh-config | sh</span></code><span class="note"># install the ssh config</span></div>
-<div class="row"><code class="cmd"><span class="ps">$ </span><span>ssh tunn.sh+&lt;node&gt;</span></code><span class="note"># a shell on that node</span></div>
+<div class="row"><code class="cmd"><span class="ps">$ </span><span>ssh tunn.sh ssh-config --dial | sh</span></code><span class="note"># install ssh config + direct QUIC dialer</span></div>
+<div class="row"><code class="cmd"><span class="ps">$ </span><span>ssh tunn.sh+&lt;node&gt;</span></code><span class="note"># works with ssh, scp, rsync, -L, Remote-SSH</span></div>
 </div>
-<footer><p class="note"># no account, no signup — your SSH key is the identity</p></footer>
+<footer><p class="note"># end-to-end encrypted — tunn.sh never sees your traffic</p>
+<p class="note"># no account, no signup — your SSH key is the identity</p></footer>
 </main>
 </body>
 </html>
