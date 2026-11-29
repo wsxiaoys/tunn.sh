@@ -1,7 +1,9 @@
 package dial
 
 import (
+	"bytes"
 	"context"
+	"encoding/json"
 	"errors"
 	"io"
 	"net"
@@ -293,3 +295,90 @@ func (p *channelPipe) Read(b []byte) (int, error)  { return p.ch.Read(b) }
 func (p *channelPipe) Write(b []byte) (int, error) { return p.ch.Write(b) }
 func (p *channelPipe) CloseWrite() error           { return p.ch.CloseWrite() }
 func (p *channelPipe) Close() error                { return p.ch.Close() }
+
+// Resolve runs `resolve <target>` on the shared relay connection and decodes
+// the one JSON line. A relay that exits with a reason on stderr (an unknown,
+// offline or denied target) surfaces that message as the error.
+func (c *RelayClient) Resolve(ctx context.Context) (proto.ResolveInfo, error) {
+	cl, err := c.connect(ctx)
+	if err != nil {
+		return proto.ResolveInfo{}, err
+	}
+	sess, err := cl.NewSession()
+	if err != nil {
+		return proto.ResolveInfo{}, err
+	}
+	defer sess.Close()
+	errb := &syncBuffer{}
+	sess.Stderr = errb
+	// Bound the exchange: a relay that never answers must not pin the session.
+	done := make(chan struct{})
+	go func() {
+		t := time.NewTimer(resolveTimeout)
+		defer t.Stop()
+		select {
+		case <-ctx.Done():
+			_ = sess.Close()
+		case <-t.C:
+			_ = sess.Close()
+		case <-done:
+		}
+	}()
+	out, err := sess.Output("resolve " + c.cfg.Target)
+	close(done)
+	if err != nil {
+		if msg := strings.TrimSpace(errb.String()); msg != "" {
+			return proto.ResolveInfo{}, errors.New(msg)
+		}
+		return proto.ResolveInfo{}, err
+	}
+	var info proto.ResolveInfo
+	if err := json.Unmarshal(bytes.TrimSpace(out), &info); err != nil {
+		return proto.ResolveInfo{}, err
+	}
+	return info, nil
+}
+
+// DialDiag opens the relay diagnostic session (`diag <target>`) on the shared
+// relay connection and returns its stdin/stdout as a duplex.
+func (c *RelayClient) DialDiag(ctx context.Context) (DiagStream, error) {
+	cl, err := c.connect(ctx)
+	if err != nil {
+		return nil, err
+	}
+	sess, err := cl.NewSession()
+	if err != nil {
+		return nil, err
+	}
+	stdin, err := sess.StdinPipe()
+	if err != nil {
+		_ = sess.Close()
+		return nil, err
+	}
+	stdout, err := sess.StdoutPipe()
+	if err != nil {
+		_ = sess.Close()
+		return nil, err
+	}
+	errb := &syncBuffer{}
+	sess.Stderr = errb
+	if err := sess.Start("diag " + c.cfg.Target); err != nil {
+		_ = sess.Close()
+		return nil, err
+	}
+	return &sessionDiag{sess: sess, stdin: stdin, stdout: stdout, errb: errb}, nil
+}
+
+// sessionDiag is one live diagnostic session on the in-process relay client.
+type sessionDiag struct {
+	sess   *ssh.Session
+	stdin  io.WriteCloser
+	stdout io.Reader
+	errb   *syncBuffer
+}
+
+func (d *sessionDiag) Read(b []byte) (int, error)  { return d.stdout.Read(b) }
+func (d *sessionDiag) Write(b []byte) (int, error) { return d.stdin.Write(b) }
+func (d *sessionDiag) CloseWrite() error           { return d.stdin.Close() }
+func (d *sessionDiag) Close() error                { return d.sess.Close() }
+func (d *sessionDiag) Reason() string              { return strings.TrimSpace(d.errb.String()) }

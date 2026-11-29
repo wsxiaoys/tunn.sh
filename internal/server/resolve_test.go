@@ -92,12 +92,13 @@ func TestCmdResolve(t *testing.T) {
 		t.Fatalf("prefixed resolve output = %s", sess.out.String())
 	}
 
-	// A node reporting no candidates prints an empty list, not null.
+	// A node reporting no candidates prints an empty list, not null. Its
+	// served stream kinds ride along (the diagnostic metadata `tunn ping` uses).
 	sess.out.Reset()
 	if code := s.cmdResolve(sess, []string{"box"}); code != 0 {
 		t.Fatalf("cmdResolve box = %d, stderr %s", code, sess.err.String())
 	}
-	if got := strings.TrimSpace(sess.out.String()); got != `{"name":"box","candidates":[]}` {
+	if got := strings.TrimSpace(sess.out.String()); got != `{"name":"box","candidates":[],"streams":["ssh"]}` {
 		t.Fatalf("empty candidates output = %s", got)
 	}
 }

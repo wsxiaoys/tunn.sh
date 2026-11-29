@@ -4,7 +4,9 @@ import (
 	"bufio"
 	"bytes"
 	"context"
+	"encoding/json"
 	"errors"
+	"fmt"
 	"io"
 	"os/exec"
 	"strings"
@@ -51,6 +53,32 @@ type RelayTransport interface {
 // would block: sshCLI honors this switch, and the embedded RelayClient marks the
 // target directly.
 type resumeFallbackTransport interface{ SetResumeFallback(bool) }
+
+// DiagTransport is the optional relay-side capability the diagnostic runner
+// (`tunn ping`) needs beyond RelayTransport: a per-node metadata lookup and the
+// central-relay diagnostic stream. Both the desktop sshCLI and the embedded
+// RelayClient implement it, so `tunn ping` works wherever `tunn dial` does; a
+// RelayTransport that does not is reported as "diagnostics unavailable".
+type DiagTransport interface {
+	// Resolve asks the relay for the target's direct candidates, host key and
+	// diagnostic metadata (NAT class, holding-edge region, served stream
+	// kinds) — one `resolve <target>` line on the relay-authenticated path.
+	Resolve(ctx context.Context) (proto.ResolveInfo, error)
+	// DialDiag opens the relay diagnostic stream (`ssh <relay> diag <target>`)
+	// and returns once the session has started; the caller then speaks the
+	// internal/diag protocol over it (echo pings and bounded bandwidth phases).
+	DialDiag(ctx context.Context) (DiagStream, error)
+}
+
+// DiagStream is a live central-relay diagnostic stream. It is a duplex byte
+// pipe, plus Reason, which reports any transport diagnostic (the relay's
+// stderr) once the session has ended — the node's client being too old for
+// StreamDiag surfaces there, so `tunn ping` can report it instead of a bare
+// timeout.
+type DiagStream interface {
+	duplex
+	Reason() string
+}
 
 // RelayPunch is one live punch signaling channel: the caller writes a PunchReq
 // (its one-time token and its own candidates) and reads the node's PunchResp.
@@ -319,3 +347,84 @@ func (t *sshCLI) relaySignalArgs() []string {
 
 // controlPath is the ControlMaster socket both ssh invocations share.
 func (t *sshCLI) controlPath() string { return controlSocketPath() }
+
+// resolveTimeout bounds the resolve metadata lookup (ssh).
+const resolveTimeout = 8 * time.Second
+
+// resolveArgs builds `ssh [opts] <host> resolve <target>` (remote command after
+// the host, like punch), reusing the warm ControlMaster.
+func (t *sshCLI) resolveArgs() []string {
+	host, _ := splitRelay(t.relay)
+	return append(t.baseArgs(true), host, "resolve", t.target)
+}
+
+// diagArgs builds `ssh [opts] <host> diag <target>`: the relay proxies this
+// session's bytes to the node's StreamDiag, so a caller can run the
+// internal/diag protocol over it.
+func (t *sshCLI) diagArgs() []string {
+	host, _ := splitRelay(t.relay)
+	return append(t.baseArgs(true), host, "diag", t.target)
+}
+
+// Resolve runs `ssh <relay> resolve <target>` and decodes the one JSON line. A
+// relay that answers on stderr and exits (an unknown/offline/denied target with
+// no line) surfaces that message as the error.
+func (t *sshCLI) Resolve(ctx context.Context) (proto.ResolveInfo, error) {
+	rctx, cancel := context.WithTimeout(ctx, resolveTimeout)
+	defer cancel()
+	cmd := exec.CommandContext(rctx, t.sshCmd[0], append(append([]string(nil), t.sshCmd[1:]...), t.resolveArgs()...)...)
+	var out, errb bytes.Buffer
+	cmd.Stdout, cmd.Stderr = &out, &errb
+	if err := cmd.Run(); err != nil {
+		if msg := strings.TrimSpace(errb.String()); msg != "" {
+			return proto.ResolveInfo{}, errors.New(msg)
+		}
+		return proto.ResolveInfo{}, err
+	}
+	var info proto.ResolveInfo
+	if err := json.Unmarshal(bytes.TrimSpace(out.Bytes()), &info); err != nil {
+		return proto.ResolveInfo{}, fmt.Errorf("resolve: %w", err)
+	}
+	return info, nil
+}
+
+// DialDiag starts the relay diagnostic session (`ssh <relay> diag <target>`) and
+// returns its stdin/stdout as a duplex. The child is reaped in the background; a
+// killed loser does not linger as a zombie.
+func (t *sshCLI) DialDiag(ctx context.Context) (DiagStream, error) {
+	cmd := exec.CommandContext(ctx, t.sshCmd[0], append(append([]string(nil), t.sshCmd[1:]...), t.diagArgs()...)...)
+	stdin, err := cmd.StdinPipe()
+	if err != nil {
+		return nil, err
+	}
+	stdout, err := cmd.StdoutPipe()
+	if err != nil {
+		return nil, err
+	}
+	errb := &syncBuffer{}
+	cmd.Stderr = errb
+	if err := cmd.Start(); err != nil {
+		return nil, err
+	}
+	go func() { _ = cmd.Wait() }()
+	return &diagProcess{stdin: stdin, stdout: stdout, errb: errb, proc: &process{cmd: cmd}}, nil
+}
+
+// diagProcess is the desktop central-relay diagnostic stream: the `ssh <relay>
+// diag` child's stdin is the write side and its stdout the read side.
+type diagProcess struct {
+	stdin  io.WriteCloser
+	stdout io.ReadCloser
+	errb   *syncBuffer
+	proc   *process
+}
+
+func (d *diagProcess) Read(b []byte) (int, error)  { return d.stdout.Read(b) }
+func (d *diagProcess) Write(b []byte) (int, error) { return d.stdin.Write(b) }
+func (d *diagProcess) CloseWrite() error           { return d.stdin.Close() }
+func (d *diagProcess) Close() error {
+	err := d.stdin.Close()
+	d.proc.Kill()
+	return err
+}
+func (d *diagProcess) Reason() string { return strings.TrimSpace(d.errb.String()) }
