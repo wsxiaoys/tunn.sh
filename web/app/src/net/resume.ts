@@ -74,6 +74,7 @@ const EMPTY = new Uint8Array(0);
 /** Why a resume session ended or a handshake failed. */
 export type ResumeErrorCode =
   | "unsupported" // the node never answered the first OPEN: predates resume
+  | "retry" // transient handshake failure (drop/timeout/busy): retry with backoff
   | "invalid" // the node rejected the session (unknown sid, auth, unrecoverable)
   | "closed" // the session was closed (peer CLOSE, or a local close)
   | "grace" // the reattach grace window elapsed while detached
@@ -150,7 +151,7 @@ export async function authMAC(
 function invalidFrom(payload: Uint8Array): ResumeError {
   const reason = payload.length === 1 ? payload[0] : 0;
   if (reason === REASON_BUSY || reason === REASON_FULL) {
-    return new ResumeError("resume: node busy", "invalid");
+    return new ResumeError("resume: node busy", "retry");
   }
   return new ResumeError("resume: session rejected", "invalid");
 }
@@ -463,11 +464,11 @@ export class ResumeClient {
       if (this.frames.length) return this.frames.shift()!;
       if (this.closed) throw this.closeErr;
       if (this.ductClosed) {
-        throw new ResumeError("resume: transport closed", this.opened ? "invalid" : "unsupported");
+        throw new ResumeError("resume: transport closed", this.opened ? "retry" : "unsupported");
       }
       const left = deadline - Date.now();
       if (left <= 0) {
-        throw new ResumeError("resume: handshake timed out", this.opened ? "invalid" : "unsupported");
+        throw new ResumeError("resume: handshake timed out", this.opened ? "retry" : "unsupported");
       }
       await this.wait(Math.min(left, 250));
     }
