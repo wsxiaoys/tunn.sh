@@ -73,12 +73,8 @@ footer { margin-top: 1.5rem; }
 <div class="row"><code class="cmd"><span class="ps">$ </span><span>ssh tunn.sh</span></code><span class="note"># on your computer: invite a node in the TUI</span></div>
 <div class="row"><code class="cmd"><span class="ps">$ </span><span>ssh tunn.sh connect --code &lt;code&gt; --daemon | sh</span></code><span class="note"># on the node: accept the invite and join your room</span></div>
 <p class="group"># reach a node:</p>
-<div class="row"><code class="cmd"><span class="ps">$ </span><span>ssh tunn.sh ssh-config | sh</span></code><span class="note"># non-node machines only (e.g. your computer): install the ssh config</span></div>
-<div class="row"><code class="cmd"><span class="ps">$ </span><span>ssh tunn.sh skill | sh</span></code><span class="note"># non-node machines only: install the agent skill for coding agents</span></div>
+<div class="row"><code class="cmd"><span class="ps">$ </span><span>ssh tunn.sh ssh-config | sh</span></code><span class="note"># install the ssh config</span></div>
 <div class="row"><code class="cmd"><span class="ps">$ </span><span>ssh tunn.sh+&lt;node&gt;</span></code><span class="note"># a shell on that node</span></div>
-<div class="row"><code class="cmd"><span class="ps">$ </span><span>ssh -L 3000:127.0.0.1:3000 tunn.sh+&lt;node&gt;</span></code><span class="note"># a local app on that node</span></div>
-<p class="group"># browser / mobile:</p>
-<div class="row"><code class="cmd"><span class="ps">$ </span><span>ssh tunn.sh</span></code><span class="note"># pair a browser or phone in [2] devices</span></div>
 </div>
 <footer><p class="note"># no account, no signup — your SSH key is the identity</p></footer>
 </main>
