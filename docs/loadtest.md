@@ -8,10 +8,9 @@ Machine, is the section "The measured table" below.
 
 ## Why
 
-`docs/BACKLOG.md` → "Edge load test and a published capacity table". The thesis
-— a cheap shared-CPU machine is enough as an edge — was argued, never
-measured: there was no load-test code in the repo. Packets/s matter more than
-bytes/s, because the edge's cost is syscalls and AEAD, not parsing.
+The thesis — a cheap shared-CPU machine is enough as an edge — was argued,
+never measured: there was no load-test code in the repo. Packets/s matter more
+than bytes/s, because the edge's cost is syscalls and AEAD, not parsing.
 
 ## What it measures
 
