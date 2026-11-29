@@ -1,0 +1,234 @@
+// Package resume implements a transport-agnostic, ET-style byte-stream session
+// resume engine for tunn.sh.
+//
+// A tunn.sh session (an inner SSH connection to a node, or the web terminal's
+// PTY stream) is a bidirectional byte stream that today dies with its transport:
+// the node's dial-out yamux transport reconnects, but the session on top of it
+// does not survive a lid-close or a Wi-Fi to 5G roam. This package keeps the
+// session alive across transport drops: each side retains the bytes it has sent
+// but not yet seen consumed by the peer, and on a reconnect it replays exactly
+// the missing tail, so the inner SSH stream (with its strict sequence numbers
+// and MAC) survives the gap with zero loss and zero duplication.
+//
+// It is deliberately stdlib-only and self-contained: the same package is linked
+// into the node and into the tiny static `tunn` client (internal/dial holds the
+// client side), and the wire format is fronted by a fixed 8-byte magic so a node
+// can peek the first 8 bytes of an incoming stream and hand it here without a
+// relay change.
+//
+// The design follows EternalTerminal's dual-buffer model: a per-direction
+// bounded replay buffer, trimmed to MaxBackup while the transport is up and
+// frozen (growing to DisconnectBuf, then blocking the writer) while it is down.
+// There are no steady-state acknowledgement frames: on a reconnect each side
+// learns the peer's consumed offset from the reattach handshake and replays from
+// there. Session authentication on reattach is a 1-RTT HMAC-SHA256 challenge
+// response, so the 32-byte session secret never crosses the wire (the Fly relay
+// forwards the bytes).
+package resume
+
+import (
+	"crypto/hmac"
+	"crypto/rand"
+	"crypto/sha256"
+	"encoding/binary"
+	"encoding/hex"
+	"errors"
+	"fmt"
+	"io"
+)
+
+// Sizes of the fixed-length handshake fields.
+const (
+	// SidLen is the length of a session id: 16 random bytes.
+	SidLen = 16
+	// SecretLen is the length of a session secret: 32 random bytes.
+	SecretLen = 32
+	// NonceLen is the length of the reattach challenge nonce: 32 random bytes.
+	NonceLen = 32
+	// HMACLen is the length of an HMAC-SHA256 tag.
+	HMACLen = sha256.Size
+)
+
+// Version is the wire-protocol version. It follows the 8-byte magic.
+const Version byte = 1
+
+// Magic is the 8-byte prefix every resume stream starts with. It is chosen so a
+// node can 8-byte peek an incoming stream and distinguish a resume stream from a
+// bare `ssh` client (which starts "SSH-2.0-") or a Noise handshake, without the
+// relay growing any awareness of this protocol.
+var Magic = [8]byte{'t', 'u', 'n', 'n', 'r', 'e', 's', '!'}
+
+// magicLen is len(Magic) + 1 for the version byte.
+const magicLen = 9
+
+// Frame types. The first byte of every frame is one of these; the next four are
+// a big-endian length, then the payload.
+const (
+	frameOpen      byte = 1 // client -> server: sid || secret        (open a session)
+	frameReattach  byte = 2 // client -> server: sid || peer_recv_off  (resume a session)
+	frameChallenge byte = 3 // server -> client: nonce                 (reattach challenge)
+	frameAuth      byte = 4 // client -> server: hmac                   (reattach response)
+	frameOK        byte = 5 // server -> client: recv_off               (accepted)
+	frameInvalid   byte = 6 // server -> client: 1-byte reason          (rejected)
+	frameData      byte = 7 // either: opaque payload bytes
+	framePing      byte = 8 // either: liveness probe
+	framePong      byte = 9 // either: liveness reply
+	frameClose     byte = 10
+)
+
+// Rejection reasons carried in a frameInvalid payload.
+const (
+	codeBadFrame   byte = 1 // malformed handshake frame
+	codeUnknownSid byte = 2 // no such session
+	codeAuthFail   byte = 3 // HMAC verification failed
+	codeUnrecov    byte = 4 // peer offset predates our retained replay window
+	codeFull       byte = 5 // session table full
+	codeBusy       byte = 6 // too many concurrent handshakes
+	codeClosed     byte = 7 // session already closed
+)
+
+// maxFramePayload bounds a single frame's payload so a malformed length cannot
+// make us allocate without bound. Data is chunked well below this.
+const maxFramePayload = 1 << 20
+
+// maxDataChunk is the largest DATA payload the writer emits.
+const maxDataChunk = 32 << 10
+
+var (
+	errBadMagic   = errors.New("resume: bad magic")
+	errBadVersion = errors.New("resume: unsupported version")
+	errBadFrame   = errors.New("resume: malformed handshake frame")
+	errFrameSize  = errors.New("resume: frame too large")
+)
+
+// writeMagic writes the fixed prefix (magic + version).
+func writeMagic(w io.Writer) error {
+	var b [magicLen]byte
+	copy(b[:8], Magic[:])
+	b[8] = Version
+	_, err := w.Write(b[:])
+	return err
+}
+
+// readMagic consumes and validates the fixed prefix.
+func readMagic(r io.Reader) error {
+	var b [magicLen]byte
+	if _, err := io.ReadFull(r, b[:]); err != nil {
+		return err
+	}
+	if b[0] != Magic[0] || b[1] != Magic[1] || b[2] != Magic[2] || b[3] != Magic[3] ||
+		b[4] != Magic[4] || b[5] != Magic[5] || b[6] != Magic[6] || b[7] != Magic[7] {
+		return errBadMagic
+	}
+	if b[8] != Version {
+		return errBadVersion
+	}
+	return nil
+}
+
+// IsMagic reports whether b starts with the resume magic and version, i.e.
+// whether this stream is for us. b may be shorter than the full prefix, in which
+// case it is compared only up to len(b).
+func IsMagic(b []byte) bool {
+	if len(b) == 0 {
+		return false
+	}
+	prefix := make([]byte, 0, magicLen)
+	prefix = append(prefix, Magic[:]...)
+	prefix = append(prefix, Version)
+	n := len(b)
+	if n > len(prefix) {
+		n = len(prefix)
+	}
+	for i := 0; i < n; i++ {
+		if b[i] != prefix[i] {
+			return false
+		}
+	}
+	return true
+}
+
+// writeFrame writes one framed message.
+func writeFrame(w io.Writer, typ byte, payload []byte) error {
+	var hdr [5]byte
+	hdr[0] = typ
+	binary.BigEndian.PutUint32(hdr[1:], uint32(len(payload)))
+	if _, err := w.Write(hdr[:]); err != nil {
+		return err
+	}
+	if len(payload) > 0 {
+		if _, err := w.Write(payload); err != nil {
+			return err
+		}
+	}
+	return nil
+}
+
+// readFrame reads one framed message, allocating the payload.
+func readFrame(r io.Reader) (typ byte, payload []byte, err error) {
+	var hdr [5]byte
+	if _, err = io.ReadFull(r, hdr[:]); err != nil {
+		return 0, nil, err
+	}
+	typ = hdr[0]
+	n := binary.BigEndian.Uint32(hdr[1:])
+	if n > maxFramePayload {
+		return 0, nil, errFrameSize
+	}
+	if n > 0 {
+		payload = make([]byte, n)
+		if _, err = io.ReadFull(r, payload); err != nil {
+			return 0, nil, err
+		}
+	}
+	return typ, payload, nil
+}
+
+// authMAC computes the reattach response: HMAC-SHA256(secret, nonce || sid ||
+// peer_recv_offset). The secret is never sent on the wire; a reader of the relay
+// traffic (or the relay itself) sees only the nonce and the tag.
+func authMAC(secret, nonce, sid []byte, peerRecv uint64) []byte {
+	mac := hmac.New(sha256.New, secret)
+	mac.Write(nonce)
+	mac.Write(sid)
+	var b [8]byte
+	binary.BigEndian.PutUint64(b[:], peerRecv)
+	mac.Write(b[:])
+	return mac.Sum(nil)
+}
+
+// SID is a 16-byte session id, usable as a map key.
+type SID [SidLen]byte
+
+// newSID returns a fresh random session id.
+func newSID() (SID, error) {
+	var s SID
+	_, err := rand.Read(s[:])
+	return s, err
+}
+
+// ParseSID parses a hex-encoded session id.
+func ParseSID(s string) (SID, error) {
+	var id SID
+	b, err := hex.DecodeString(s)
+	if err != nil {
+		return id, err
+	}
+	if len(b) != SidLen {
+		return id, fmt.Errorf("resume: session id must be %d bytes, got %d", SidLen, len(b))
+	}
+	copy(id[:], b)
+	return id, nil
+}
+
+// newSecret returns a fresh random 32-byte session secret.
+func newSecret() ([]byte, error) {
+	s := make([]byte, SecretLen)
+	_, err := rand.Read(s)
+	return s, err
+}
+
+// String renders a SID in hex for logs.
+func (s SID) String() string {
+	return fmt.Sprintf("%x", s[:])
+}
