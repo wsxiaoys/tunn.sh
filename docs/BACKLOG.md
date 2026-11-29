@@ -1,7 +1,7 @@
 # BACKLOG — tunn.sh
 
 Status: **unplanned ideas** — no concrete plan, no committed scope.
-Last updated: 2026-11-28
+Last updated: 2026-11-29
 
 This is a scratchpad for directions worth exploring. Nothing here is a
 milestone; when an idea becomes work it moves to a `PLAN-M*.md` with a real
@@ -269,27 +269,6 @@ Related: `docs/loadtest.md`.
 
 ---
 
-## Sign the tunn client (stable macOS identity) — implemented 2026-11-28
-
-The client installs at one stable path (`$cache/tunn`), but was only
-linker-signed ad-hoc (`codesign -dvv`: `Identifier=a.out`,
-`TeamIdentifier=not set`), so its code identity (cdhash) changed on every build
-and macOS's TCC could drop folder access across an upgrade. Done:
-`make sign-clients` (via `scripts/sign-clients.sh`) gives `tunn-darwin-arm64` a
-**Developer ID Application** signature (stable `sh.tunn.client` identifier +
-Team ID, hardened runtime) using `rcodesign`, off-Mac, and the image is now
-package-only — `Dockerfile` copies the signed client straight from `dist/`, so
-no injection step is needed. The certificate stays operator-local.
-
-**Notarization is not needed**: the client is delivered over SSH (a shell
-redirect to `$cache/tunn`, so no `com.apple.quarantine`), and TCC's
-folder-access identity comes from the Developer ID signature alone. Revisit
-only if the client ever ships through a browser download, a `.pkg` or AirDrop.
-
-Related: `internal/server/bootstrap.go` (the install block).
-
----
-
 ## Inter-edge stream window tuning
 
 The inter-edge yamux session uses a 4 MB stream window,
@@ -316,39 +295,6 @@ nested-SSH windows, not the inter-edge hop. Trigger: a user complaint about
 `scp`/`rsync` speed through a node.
 
 Related: `docs/loadtest.md`.
-
----
-
-## Edge load test and a published capacity table
-
-The repo has functional e2e but no load test, so "is a cheap CPU enough for an
-edge" is answered by argument, not measurement. LiveKit ships `lk load-test` and
-publishes a table — pubs/subs, bytes/s in *and* out, packets/s, CPU% — measured
-on a named reference instance, with the practical notes that the load generator
-must run on a separate machine and needs `ulimit -n 65535`. Absorb the shape: a
-load harness (real node binaries and many callers against one edge, or the
-existing miniredis two-instance harness) plus a measured table of our own —
-tunnels held, concurrent spliced sessions, MB/s, packets/s, CPU%, RSS — on a
-named instance size. Trigger: the load test, which already stands up the second machine
-and tunes the lease TTL. Packets/s matters to us more than bytes/s: our cost is
-syscalls, not parsing.
-
-Related: `docs/loadtest.md`.
-Source: LiveKit self-hosting — <https://docs.livekit.io/transport/self-hosting/>,
-benchmarks <https://docs.livekit.io/transport/self-hosting/benchmark/>.
-
-**Landed locally (2026-11-28):** `e2e/loadtest` + `e2e/loadgen` behind `make
-loadtest` stand up one edge on miniredis, connect real node binaries, and ramp a
-separate generator process; the per-connection cost profile is in
-`docs/loadtest.md`.
-
-**Landed on Fly (2026-11-28):** the same harness in its remote shape
-(`e2e/loadtest --redis --server`) on a second Machine, `scripts/loadtest-fly/`
-for the generator image and the edge-side `/proc` sampler, one ramp per config in
-`.prod/fly.load*.toml`. The table — `shared-cpu-1x` / 256 MB, tunnels held,
-sessions, MB/s, packets/s, CPU%, RSS — is in `docs/loadtest.md`, with what sets
-it: the instance's 6.25 %-of-a-core CPU quota, not the relay. Both apps and the
-scratch Redis were destroyed after the run.
 
 ---
 
@@ -421,56 +367,35 @@ ports and firewall <https://docs.livekit.io/transport/self-hosting/ports-firewal
 
 ## Redis control-plane retry policy
 
-**The read path is done.** Every store read (`Redis.Lookup`, `Redis.Room`,
-`Cache.currentRev`) and the boot `Ping` go through `readWithRetry`
-(`internal/store/redis.go`, PR #44 and PR #47): 3 attempts with growing
-per-attempt budgets (1 s, 2 s, 3 s) and fully jittered waits between them,
-retrying only a Redis that did not answer. `store.ConnectRedis` sets the
-go-redis bounds explicitly (`ContextTimeoutEnabled`, 5 s read/write, 3 library
-retries). Tests: `internal/mesh` `TestRedisStoreRead*`, `internal/store`
-`TestConnectRedisSilentConns`.
+**Done — both halves.** Every store read (`Redis.Lookup`, `Redis.Room`,
+`Cache.currentRev`) and the boot `Ping` go through `readWithRetry`: 3 attempts
+with growing per-attempt budgets (1/2/3 s) and fully jittered waits, retrying
+only a Redis that did not answer (`internal/store/redis.go`;
+`TestRedisStoreRead*`, `TestConnectRedisSilentConns`). The background cadence —
+lease refresh, event resubscribe, pair poll — backs off with the one
+`internal/redisretry` `Timeout` (10 s) and one `Policy` (a wait before each
+attempt, fully jittered below a cap doubling from `Min` to `Max` over a
+`Window`), so edges that fail in the same instant do not retry in lockstep
+(`TestTwoEdgesDoNotRetryTogether`); a failed refresh is its own observable
+state, not a silent slide to expiry (`redisDirectory.refreshState`).
 
-**The background cadence is done too** (this card). `internal/redisretry` is
-the one place the operation bound and the retry shape live. `Timeout` (10 s) is
-the single operation bound the store, the mesh and pair share — the mesh's old
-3 s and the store's and pair's 10 s collapsed into one (a blocked read gives up
-at it, `TestRedisBlockedReadBoundedByContext`). `Policy` is LiveKit's shape: a
-wait before each attempt, fully jittered below a cap that doubles from `Min` to
-`Max`, over a total `Window` past which the run gives up; `Jitter` spreads a
-cadence that is otherwise healthy so edges do not refresh and poll on the same
-tick. The lease refresh (`refreshPolicy`), the event resubscribe
-(`resubscribePolicy`) and the pair poll all back off with that policy, so edges
-that fail in the same instant do not retry on the same schedule
-(`internal/redisretry` `TestTwoEdgesDoNotRetryTogether`). A failed refresh is
-its own state, not a silent slide to expiry: the directory records the run of
-failures (`redisDirectory.refreshState`) and logs its start, and a run that
-reaches the window is logged as the edge losing its leases
-(`TestRedisRefreshFailureIsObservable`).
+**Still open:**
 
-Also open:
-
-- Lockstep was the reason for the jitter; with one bound (`redisretry.Timeout`)
-  the mesh's worst-case stalled operation grew from 3 s to 10 s, still a
-  fraction of the 30 s lease TTL but a smaller margin than before. Revisit if a
-  stalled mesh call is ever seen to cost a lease.
+- With one bound (`redisretry.Timeout`, 10 s) the mesh's worst-case stalled
+  operation grew from 3 s to 10 s — still a fraction of the 30 s lease TTL but
+  a smaller margin than before. Revisit if a stalled mesh call is ever seen to
+  cost a lease.
 - Lowering the *incidence* of dead pooled connections (a `ConnMaxIdleTime` or
-  TCP-keepalive reaper). A dead pooled connection is only detected after the
-  5 s `ReadTimeout`; the read retry shortens that blip, it does not prevent it.
+  TCP-keepalive reaper; go-redis's own default is 30 min). A dead pooled
+  connection is spent in about one attempt now, not prevented — a connect no
+  longer fails, but the first read after a blip still costs that attempt.
 - While the store cannot be read, a revocation cannot be enforced: the
-  caller-session re-check keeps sessions through an outage (correct
-  and fail-closed). Seen in prod (v65, 2026-11-27) mid-drain as `ssh -J:
-  re-check: the room directory is unavailable; try again shortly (i/o
-  timeout): keeping 1 session(s)`; why that read timed out while the machine
-  was stopping was not investigated.
+  caller-session re-check keeps sessions through an outage (correct and
+  fail-closed). Seen in prod (v65, 2026-11-27) mid-drain as `ssh -J: re-check:
+  the room directory is unavailable … keeping 1 session(s)`.
 
 Related: `internal/mesh/redis.go`, `internal/pair/redis.go`,
-`internal/store/redis.go`.
-Source: LiveKit self-hosting — <https://docs.livekit.io/transport/self-hosting/>,
-distributed <https://docs.livekit.io/transport/self-hosting/distributed/>; server
-config sample <https://github.com/livekit/livekit/blob/master/config-sample.yaml>;
-retry code in `livekit/livekit` `pkg/config/config.go` (defaults),
-`pkg/routing/signal.go` (relay write loop), `pkg/service/rtcservice.go` (join
-attempts).
+`internal/store/redis.go`, `internal/redisretry`.
 
 ---
 
