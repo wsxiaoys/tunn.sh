@@ -1,0 +1,434 @@
+package node
+
+import (
+	"context"
+	"crypto/ed25519"
+	"crypto/tls"
+	"crypto/x509"
+	"errors"
+	"io"
+	"net"
+	"net/netip"
+	"testing"
+	"time"
+
+	"github.com/quic-go/quic-go"
+	"golang.org/x/crypto/ssh"
+
+	"tunn.sh/internal/proto"
+	"tunn.sh/internal/stun"
+)
+
+// startDirect2 binds and serves a rung-2 direct listener over a cancellable
+// context and wires it onto the inner server (so servePunch finds it).
+func startDirect2(t *testing.T, srv *innerServer, sc StunConfig) *directLink {
+	t.Helper()
+	ctx, cancel := context.WithCancel(context.Background())
+	dl := listenDirect(srv, io.Discard, sc)
+	if dl == nil {
+		cancel()
+		t.Fatal("listenDirect returned nil")
+	}
+	srv.direct = dl
+	go dl.serve(ctx)
+	t.Cleanup(func() {
+		cancel()
+		_ = dl.Close()
+	})
+	return dl
+}
+
+// punch runs one StreamPunch exchange against srv over an in-memory pipe and
+// returns the node's answer.
+func punch(t *testing.T, srv *innerServer, req proto.PunchReq) proto.PunchResp {
+	t.Helper()
+	node, caller := net.Pipe()
+	done := make(chan struct{})
+	go func() {
+		defer close(done)
+		srv.servePunch(node)
+	}()
+	if err := proto.WritePunchLine(caller, req); err != nil {
+		t.Fatal(err)
+	}
+	var resp proto.PunchResp
+	if err := proto.ReadPunchLine(caller, &resp); err != nil {
+		t.Fatalf("read punch resp: %v", err)
+	}
+	_ = caller.Close()
+	<-done
+	return resp
+}
+
+// quicDial opens a QUIC connection to the node's shared port, pinning the
+// server certificate's ed25519 key against the node's host key.
+func quicDial(t *testing.T, dl *directLink, hostPriv ed25519.PrivateKey) *quic.Conn {
+	t.Helper()
+	pc, err := net.ListenUDP("udp", &net.UDPAddr{IP: net.IPv4(127, 0, 0, 1)})
+	if err != nil {
+		t.Fatal(err)
+	}
+	tr := &quic.Transport{Conn: pc}
+	tlsConf := &tls.Config{
+		InsecureSkipVerify: true,
+		NextProtos:         []string{directALPN},
+		MinVersion:         tls.VersionTLS13,
+		VerifyPeerCertificate: func(raw [][]byte, _ [][]*x509.Certificate) error {
+			c, err := x509.ParseCertificate(raw[0])
+			if err != nil {
+				return err
+			}
+			pub, ok := c.PublicKey.(ed25519.PublicKey)
+			if !ok || !pub.Equal(hostPriv.Public()) {
+				return errors.New("node cert key does not match host key")
+			}
+			return nil
+		},
+	}
+	ctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
+	defer cancel()
+	conn, err := tr.Dial(ctx, &net.UDPAddr{IP: net.IPv4(127, 0, 0, 1), Port: dl.port}, tlsConf, &quic.Config{})
+	if err != nil {
+		t.Fatalf("quic dial: %v", err)
+	}
+	t.Cleanup(func() {
+		_ = conn.CloseWithError(0, "")
+		_ = tr.Close()
+		_ = pc.Close()
+	})
+	return conn
+}
+
+// quicSSH runs the rung-2 preface on conn's first stream and completes the
+// inner SSH handshake with key.
+func quicSSH(t *testing.T, conn *quic.Conn, token string, hostPub ssh.PublicKey, key ssh.Signer) (*ssh.Client, error) {
+	t.Helper()
+	ctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
+	defer cancel()
+	st, err := conn.OpenStreamSync(ctx)
+	if err != nil {
+		t.Fatalf("open stream: %v", err)
+	}
+	if err := proto.WriteDirectHello2(st, token); err != nil {
+		return nil, err
+	}
+	if err := proto.ReadDirectAck2(st); err != nil {
+		_ = st.Close()
+		return nil, err
+	}
+	sc, chans, reqs, err := ssh.NewClientConn(&quicStreamConn{Stream: st, conn: conn}, "tunn.sh", &ssh.ClientConfig{
+		User:            "x",
+		Auth:            []ssh.AuthMethod{ssh.PublicKeys(key)},
+		HostKeyCallback: ssh.FixedHostKey(hostPub),
+	})
+	if err != nil {
+		_ = st.Close()
+		return nil, err
+	}
+	cl := ssh.NewClient(sc, chans, reqs)
+	t.Cleanup(func() { cl.Close() })
+	return cl, nil
+}
+
+// A full direct SSH session over QUIC: the node admits a punched token, the
+// caller pins the node's cert, an authorized key is served and a stranger is
+// not.
+func TestDirectQUICSSHSession(t *testing.T) {
+	srv := newInnerServer(hostKey(t), `printf ok`)
+	good := signer(t)
+	srv.setKeys([]string{string(ssh.MarshalAuthorizedKey(good.PublicKey()))})
+	dl := startDirect2(t, srv, StunConfig{Primary: "off"})
+
+	// Unauthorized key: the punch admits the link, the inner SSH auth refuses.
+	r1 := punch(t, srv, proto.PunchReq{Token: "tok-bad"})
+	if !r1.OK {
+		t.Fatalf("punch refused: %+v", r1)
+	}
+	if _, err := quicSSH(t, quicDial(t, dl, srv.hostPriv), "tok-bad", srv.hostKey.PublicKey(), signer(t)); err == nil {
+		t.Fatal("unauthorized key accepted over QUIC direct link")
+	}
+
+	// Authorized key: end to end.
+	r2 := punch(t, srv, proto.PunchReq{Token: "tok-good"})
+	if !r2.OK || r2.HostKey != srv.hostKeyString() {
+		t.Fatalf("punch resp: %+v (want host key %q)", r2, srv.hostKeyString())
+	}
+	if len(r2.Candidates) == 0 {
+		t.Fatal("punch resp carried no candidates")
+	}
+	cl, err := quicSSH(t, quicDial(t, dl, srv.hostPriv), "tok-good", srv.hostKey.PublicKey(), good)
+	if err != nil {
+		t.Fatalf("authorized quic ssh: %v", err)
+	}
+	s, _ := cl.NewSession()
+	out, err := s.Output("echo hi")
+	if err != nil || string(out) != "hi\n" {
+		t.Fatalf("direct exec over quic: %q %v", out, err)
+	}
+}
+
+// An unknown or empty punch token is refused at the preface: the stream is
+// closed before the ack.
+func TestDirectQUICRejectsBadToken(t *testing.T) {
+	srv := newInnerServer(hostKey(t), "")
+	dl := startDirect2(t, srv, StunConfig{Primary: "off"})
+	for _, tok := range []string{"", "not-a-recorded-token"} {
+		if _, err := quicSSH(t, quicDial(t, dl, srv.hostPriv), tok, srv.hostKey.PublicKey(), signer(t)); err == nil {
+			t.Fatalf("token %q was accepted", tok)
+		}
+	}
+}
+
+// A direct session is revoked on the node: setKeys closes an active QUIC SSH
+// connection whose caller key is no longer authorized.
+func TestDirectQUICRevocation(t *testing.T) {
+	srv := newInnerServer(hostKey(t), "")
+	k := signer(t)
+	srv.setKeys([]string{string(ssh.MarshalAuthorizedKey(k.PublicKey()))})
+	dl := startDirect2(t, srv, StunConfig{Primary: "off"})
+
+	punch(t, srv, proto.PunchReq{Token: "revoke"})
+	cl, err := quicSSH(t, quicDial(t, dl, srv.hostPriv), "revoke", srv.hostKey.PublicKey(), k)
+	if err != nil {
+		t.Fatal(err)
+	}
+	s, _ := cl.NewSession()
+	if out, err := s.Output("echo live"); err != nil || string(out) != "live\n" {
+		t.Fatalf("live session: %q %v", out, err)
+	}
+	done := make(chan error, 1)
+	go func() { done <- cl.Wait() }()
+	srv.setKeys(nil) // revoke
+	select {
+	case <-done:
+	case <-time.After(3 * time.Second):
+		t.Fatal("revoked QUIC direct session stayed open")
+	}
+}
+
+// The QUIC server certificate carries the node's ed25519 host key, so a caller
+// can pin it against the host_key learned over the relay.
+func TestSelfSignedCertMatchesHostKey(t *testing.T) {
+	priv := hostKey(t)
+	cert, err := selfSignedCert(priv)
+	if err != nil {
+		t.Fatal(err)
+	}
+	leaf, err := x509.ParseCertificate(cert.Certificate[0])
+	if err != nil {
+		t.Fatal(err)
+	}
+	pub, ok := leaf.PublicKey.(ed25519.PublicKey)
+	if !ok || !pub.Equal(priv.Public()) {
+		t.Fatal("QUIC certificate key does not match the node host key")
+	}
+}
+
+// servePunch records the token, answers with the host key and candidates, and
+// sprays a UDP ping at the caller's candidate that the caller can answer.
+func TestPunchReplyAndSpray(t *testing.T) {
+	srv := newInnerServer(hostKey(t), "")
+	dl := startDirect2(t, srv, StunConfig{Primary: "off"})
+
+	caller, err := net.ListenUDP("udp", &net.UDPAddr{IP: net.IPv4(127, 0, 0, 1)})
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer caller.Close()
+	cport := caller.LocalAddr().(*net.UDPAddr).Port
+
+	resp := punch(t, srv, proto.PunchReq{
+		Token:      "spray-1",
+		Candidates: []proto.Candidate{{Type: "host", Host: "127.0.0.1", Port: cport}},
+	})
+	if !resp.OK {
+		t.Fatalf("punch refused: %+v", resp)
+	}
+	if resp.HostKey != srv.hostKeyString() {
+		t.Fatalf("host key = %q, want %q", resp.HostKey, srv.hostKeyString())
+	}
+	if len(resp.Candidates) == 0 {
+		t.Fatal("punch resp carried no candidates")
+	}
+	if !dl.tokens.valid("spray-1") {
+		t.Fatal("punch token was not recorded")
+	}
+
+	buf := make([]byte, 1024)
+	_ = caller.SetReadDeadline(time.Now().Add(2 * time.Second))
+	n, from, err := caller.ReadFromUDP(buf)
+	if err != nil {
+		t.Fatalf("no punch probe arrived: %v", err)
+	}
+	if !isPunchProbe(buf[:n]) || punchKind(buf[:n]) != punchKindPing {
+		t.Fatalf("probe is not a punch ping: %q", buf[:n])
+	}
+	if got := string(buf[punchPrefixLen:n]); got != "spray-1" {
+		t.Fatalf("probe token = %q, want spray-1", got)
+	}
+	// Answer the ping: the node signals the punch and stops spraying.
+	if _, err := caller.WriteToUDP(encodeProbe(punchKindPong, "spray-1"), from); err != nil {
+		t.Fatal(err)
+	}
+}
+
+// An empty token gets an explicit refusal rather than a link.
+func TestPunchEmptyTokenRefused(t *testing.T) {
+	srv := newInnerServer(hostKey(t), "")
+	startDirect2(t, srv, StunConfig{Primary: "off"})
+	resp := punch(t, srv, proto.PunchReq{Token: ""})
+	if resp.OK || resp.Error == "" {
+		t.Fatalf("empty token: %+v, want refusal", resp)
+	}
+}
+
+// A change to the srflx candidate pushes a "candidates" control message over
+// the active control stream, and an unchanged one does not.
+func TestCandidatesRefresh(t *testing.T) {
+	srv := newInnerServer(hostKey(t), "")
+	dl := startDirect2(t, srv, StunConfig{Primary: "off"})
+
+	nodeSide, peerSide := net.Pipe()
+	dl.setControl(proto.NewConn(nodeSide))
+	defer dl.setControl(nil)
+
+	srflx := &proto.Candidate{Type: "srflx", Host: "203.0.113.7", Port: 40000}
+	if !dl.setSrflx(srflx) {
+		t.Fatal("first srflx should count as a change")
+	}
+	if dl.setSrflx(&proto.Candidate{Type: "srflx", Host: "203.0.113.7", Port: 40000}) {
+		t.Fatal("an identical srflx should not count as a change")
+	}
+	if !containsCandidate(dl.candidates(), *srflx) {
+		t.Fatal("candidates() does not include the srflx")
+	}
+
+	go dl.publish()
+	_ = peerSide.SetReadDeadline(time.Now().Add(2 * time.Second))
+	m, err := proto.NewConn(peerSide).Recv()
+	if err != nil {
+		t.Fatal(err)
+	}
+	if m.Type != proto.TypeCandidates {
+		t.Fatalf("message type = %q, want %q", m.Type, proto.TypeCandidates)
+	}
+	if !containsCandidate(m.Candidates, *srflx) {
+		t.Fatalf("refresh carried no srflx: %+v", m.Candidates)
+	}
+	var host int
+	for _, c := range m.Candidates {
+		if c.Type == "host" {
+			host++
+		}
+	}
+	if host == 0 {
+		t.Fatalf("refresh carried no host candidates: %+v", m.Candidates)
+	}
+}
+
+// The STUN client view of the shared socket gets its Binding responses: a Bind
+// through the demux learns the socket's own mapped address.
+func TestStunBindThroughDemux(t *testing.T) {
+	stunPC, err := net.ListenPacket("udp", "127.0.0.1:0")
+	if err != nil {
+		t.Fatal(err)
+	}
+	sctx, scancel := context.WithCancel(context.Background())
+	defer scancel()
+	go func() { _ = stun.Serve(sctx, stunPC) }()
+	defer stunPC.Close()
+
+	srv := newInnerServer(hostKey(t), "")
+	dl := startDirect2(t, srv, StunConfig{Primary: "off"})
+
+	ctx, cancel := context.WithTimeout(context.Background(), 3*time.Second)
+	defer cancel()
+	mapped, err := stun.Bind(ctx, dl.stunPC, stunPC.LocalAddr().(*net.UDPAddr))
+	if err != nil {
+		t.Fatalf("stun bind through demux: %v", err)
+	}
+	if int(mapped.Port()) != dl.port {
+		t.Fatalf("mapped port = %d, want the shared socket port %d", mapped.Port(), dl.port)
+	}
+}
+
+// srflxCandidate drops a symmetric NAT and a non-public mapping, and keeps a
+// public one.
+func TestSrflxCandidate(t *testing.T) {
+	public := netip.MustParseAddrPort("203.0.113.7:40000")
+	private := netip.MustParseAddrPort("192.168.1.5:40000")
+
+	if c := srflxCandidate(public, true); c != nil {
+		t.Errorf("symmetric NAT must omit srflx, got %+v", c)
+	}
+	if c := srflxCandidate(private, false); c != nil {
+		t.Errorf("a private mapping must be omitted, got %+v", c)
+	}
+	c := srflxCandidate(public, false)
+	if c == nil || c.Type != "srflx" || c.Host != "203.0.113.7" || c.Port != 40000 {
+		t.Errorf("public mapping = %+v, want srflx 203.0.113.7:40000", c)
+	}
+}
+
+// A punch probe and a STUN message are told apart from a QUIC packet by
+// leading bytes.
+func TestClassifyPacket(t *testing.T) {
+	stunReq := stun.EncodeBindingRequest([12]byte{1, 2, 3})
+	if got := classifyPacket(stunReq); got != packetSTUN {
+		t.Errorf("STUN request classified as %d, want packetSTUN", got)
+	}
+	probe := encodeProbe(punchKindPing, "tok")
+	if got := classifyPacket(probe); got != packetPunch {
+		t.Errorf("punch probe classified as %d, want packetPunch", got)
+	}
+	for _, b := range [][]byte{{0x80, 0, 0, 0, 0, 0, 0, 0}, []byte("hello")} {
+		if got := classifyPacket(b); got != packetQUIC {
+			t.Errorf("%q classified as %d, want packetQUIC", b, got)
+		}
+	}
+}
+
+// The punch token table admits a token once, expires it, and stays bounded.
+func TestTokenTable(t *testing.T) {
+	tt := newTokenTable(80*time.Millisecond, 2)
+	tt.add("a")
+	if !tt.valid("a") {
+		t.Fatal("a recorded token should be valid")
+	}
+	if !tt.use("a") {
+		t.Fatal("first use should succeed")
+	}
+	if tt.use("a") {
+		t.Fatal("a token is one-time")
+	}
+	if tt.valid("") {
+		t.Fatal("the empty token is never valid")
+	}
+	tt.add("b")
+	tt.add("c")
+	tt.add("d") // over the cap: evicts one
+	live := 0
+	for _, tok := range []string{"a", "b", "c", "d"} {
+		if tt.valid(tok) {
+			live++
+		}
+	}
+	if live > 2 {
+		t.Fatalf("token table holds %d live tokens, want <= 2", live)
+	}
+
+	tt.add("exp")
+	time.Sleep(120 * time.Millisecond)
+	if tt.valid("exp") {
+		t.Fatal("an expired token must not be valid")
+	}
+}
+
+func containsCandidate(list []proto.Candidate, want proto.Candidate) bool {
+	for _, c := range list {
+		if c == want {
+			return true
+		}
+	}
+	return false
+}

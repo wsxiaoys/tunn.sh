@@ -12,6 +12,7 @@ import (
 	"errors"
 	"fmt"
 	"io"
+	"net/netip"
 	"os"
 	"os/exec"
 	"runtime"
@@ -32,6 +33,14 @@ type Config struct {
 	CacheDir string   // ~/.cache/tunn.sh
 	Shell    string   // command for plain interactive logins ("" = login shell)
 	Log      io.Writer
+
+	// StunPrimary and StunSecondary configure the rung-2 STUN gather (the
+	// node's srflx mapping and symmetric-NAT check). Empty derives defaults:
+	// primary = the relay host at :3478 (or "off" for a loopback relay),
+	// secondary = stun.cloudflare.com:3478. "off" disables WAN STUN. The
+	// env vars TUNN_STUN / TUNN_STUN_SECONDARY override them.
+	StunPrimary   string
+	StunSecondary string
 }
 
 // FatalError is a server-side refusal; retrying will not help.
@@ -52,12 +61,14 @@ func Run(ctx context.Context, cfg Config) error {
 	}
 	srv := newInnerServer(hostKey, cfg.Shell)
 
-	// Bind the direct (rung 1, LAN) listener once for the process lifetime,
-	// before dialing the relay, so the candidate port is known at hello time and
-	// a caller's direct session survives a relay reconnect. A missing listener
-	// just means no direct candidates (relay still works).
-	direct := listenDirect(srv, cfg.Log)
+	// Bind the direct listener once for the process lifetime, before dialing
+	// the relay, so the candidate port is known at hello time and a caller's
+	// direct session survives a relay reconnect. The rung-2 UDP/QUIC socket
+	// and the rung-1 TCP shim share one port. A missing listener just means no
+	// direct candidates (relay still works).
+	direct := listenDirect(srv, cfg.Log, stunConfigFor(cfg))
 	if direct != nil {
+		srv.direct = direct
 		defer direct.Close()
 		go direct.serve(ctx)
 	}
@@ -126,6 +137,42 @@ func splitServer(server string) (host, port string) {
 		host, port = server[:i], server[i+1:]
 	}
 	return strings.TrimSuffix(strings.TrimPrefix(host, "["), "]"), port
+}
+
+// stunConfigFor derives the node's STUN configuration from Config and the
+// environment. A loopback relay (a test or a local run) disables WAN STUN: the
+// relay host is not a STUN server and no public mapping exists.
+func stunConfigFor(cfg Config) StunConfig {
+	primary := cfg.StunPrimary
+	if primary == "" {
+		primary = os.Getenv("TUNN_STUN")
+	}
+	secondary := cfg.StunSecondary
+	if secondary == "" {
+		secondary = os.Getenv("TUNN_STUN_SECONDARY")
+	}
+	if primary == "" {
+		if host := RelayHost(cfg.Server); host != "" && !isLoopbackHost(host) {
+			primary = host + ":3478"
+		} else {
+			primary = "off"
+		}
+	}
+	if secondary == "" {
+		secondary = "stun.cloudflare.com:3478"
+	}
+	return StunConfig{Primary: primary, Secondary: secondary}
+}
+
+// isLoopbackHost reports whether host names the local machine.
+func isLoopbackHost(host string) bool {
+	if host == "localhost" {
+		return true
+	}
+	if ip, err := netip.ParseAddr(host); err == nil {
+		return ip.IsLoopback()
+	}
+	return false
 }
 
 // pipeConn joins an ssh subprocess's stdout/stdin into one stream.
@@ -212,7 +259,7 @@ func handshake(sess *yamux.Session, cfg Config, srv *innerServer, direct *direct
 		HostKey:    srv.hostKeyString(),
 		Platform:   runtime.GOOS + "/" + runtime.GOARCH,
 		Shell:      cfg.Shell,
-		Streams:    []string{proto.StreamSSH, proto.StreamWeb},
+		Streams:    []string{proto.StreamSSH, proto.StreamWeb, proto.StreamPunch},
 		Candidates: direct.candidates(),
 	}); err != nil {
 		return err
@@ -228,6 +275,10 @@ func handshake(sess *yamux.Session, cfg Config, srv *innerServer, direct *direct
 	default:
 		return fmt.Errorf("handshake: unexpected %q", w.Type)
 	}
+	// From here a STUN-driven srflx change can push a live candidates refresh
+	// on this stream; clear it when the connection ends.
+	direct.setControl(ctrl)
+	defer direct.setControl(nil)
 	srv.setKeys(w.AuthorizedKeys)
 	// The agent skill comes from the server in the welcome and is refreshed
 	// on every connect, so it always matches the room (M12).

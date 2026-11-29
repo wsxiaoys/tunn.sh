@@ -27,7 +27,16 @@ import (
 // authenticate (admins, plus the other nodes if this one is reachable).
 type innerServer struct {
 	hostKey ssh.Signer
-	shell   string // --shell: command for plain interactive logins
+	// hostPriv is the raw ed25519 host key the signer wraps, kept so the
+	// rung-2 QUIC server can mint a TLS 1.3 certificate from the SAME key: a
+	// caller pins the QUIC cert's ed25519 public key against the host_key
+	// returned over the relay (resolve / punch).
+	hostPriv ed25519.PrivateKey
+	shell    string // --shell: command for plain interactive logins
+
+	// direct is the node's direct-listener aggregate (rung 1 TCP + rung 2
+	// UDP/QUIC), set in Run. A StreamPunch header is handed to it.
+	direct *directLink
 
 	noise noise.DHKey // host key in X25519 form: Noise responder static (web terminals)
 
@@ -55,7 +64,7 @@ func newInnerServer(hostKey ed25519.PrivateKey, shell string) *innerServer {
 	if err != nil {
 		panic(err)
 	}
-	s := &innerServer{hostKey: signer, noise: nk, shell: shell,
+	s := &innerServer{hostKey: signer, hostPriv: hostKey, noise: nk, shell: shell,
 		keys: map[string]bool{}, fps: map[string]bool{}, xkeys: map[[32]byte]bool{},
 		webs: map[*webSession]bool{}, sshConns: map[*ssh.ServerConn]string{}}
 	s.cfg = &ssh.ServerConfig{
@@ -156,8 +165,42 @@ func (s *innerServer) serveStream(c net.Conn) {
 		s.serveConn(c)
 	case proto.StreamWeb:
 		s.serveWeb(c)
+	case proto.StreamPunch:
+		s.servePunch(c)
 	default:
 		c.Close()
+	}
+}
+
+// servePunch handles one StreamPunch stream: the node reads the caller's
+// PunchReq (a one-time token plus the caller's candidates), records the token
+// for a short TTL, answers with its host key and current candidates, and sprays
+// UDP punch probes at the caller so a WAN path opens. The relay only proxied
+// the stream's bytes, so the token and host key stay end to end. The stream is
+// closed once the answer is written; the punch continues on the UDP socket.
+func (s *innerServer) servePunch(c net.Conn) {
+	defer c.Close()
+	_ = c.SetReadDeadline(time.Now().Add(directPrefaceTimeout))
+	var req proto.PunchReq
+	if err := proto.ReadPunchLine(c, &req); err != nil {
+		return
+	}
+	_ = c.SetReadDeadline(time.Time{})
+	d := s.direct
+	if d == nil || req.Token == "" || len(req.Token) > punchTokenMax {
+		_ = proto.WritePunchLine(c, proto.PunchResp{OK: false, Error: "direct links unavailable"})
+		return
+	}
+	d.tokens.add(req.Token)
+	if err := proto.WritePunchLine(c, proto.PunchResp{
+		OK:         true,
+		HostKey:    s.hostKeyString(),
+		Candidates: d.candidates(),
+	}); err != nil {
+		return
+	}
+	if cands := usableCandidates(req.Candidates); len(cands) > 0 {
+		go d.spray(req.Token, cands)
 	}
 }
 
