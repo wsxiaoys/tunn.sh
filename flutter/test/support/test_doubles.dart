@@ -5,8 +5,13 @@ import 'package:cbor/cbor.dart';
 import 'package:conduit/core/theme/app_palette.dart';
 import 'package:conduit/core/theme/theme_preferences_repository.dart';
 import 'package:conduit/features/app_lock/domain/app_authenticator.dart';
+import 'package:conduit/features/hosts/data/dartssh2_ssh_key_service.dart';
 import 'package:conduit/features/hosts/domain/saved_host.dart';
 import 'package:conduit/features/hosts/domain/saved_hosts_repository.dart';
+import 'package:conduit/features/room/domain/room_client.dart';
+import 'package:conduit/features/room/domain/room_identity.dart';
+import 'package:conduit/features/room/domain/room_info.dart';
+import 'package:conduit/features/room/domain/room_repository.dart';
 import 'package:conduit/features/sftp/domain/file_export.dart';
 import 'package:conduit/features/sftp/domain/sftp_entry.dart';
 import 'package:conduit/features/sftp/domain/sftp_repository.dart';
@@ -747,4 +752,92 @@ class InMemorySecureStorage extends FlutterSecureStorage {
       _store[key] = value;
     }
   }
+
+  @override
+  Future<void> delete({
+    required String key,
+    AppleOptions? iOptions,
+    AndroidOptions? aOptions,
+    LinuxOptions? lOptions,
+    WebOptions? webOptions,
+    AppleOptions? mOptions,
+    WindowsOptions? wOptions,
+  }) async {
+    _store.remove(key);
+  }
 }
+
+/// An in-memory [RoomRepository] for room tests.
+class InMemoryRoomRepository implements RoomRepository {
+  InMemoryRoomRepository({
+    this.identity,
+    this.relay = const RelayConfig(),
+    this.paired = false,
+  });
+
+  RoomIdentity? identity;
+  RelayConfig relay;
+  bool paired;
+  int createCount = 0;
+
+  @override
+  Future<RoomIdentity?> loadIdentity() async => identity;
+
+  @override
+  Future<RoomIdentity> createIdentity() async {
+    createCount += 1;
+    final generated = const Dartssh2SshKeyService().generateEd25519(
+      comment: 'conduit-macos',
+    );
+    return identity = RoomIdentity(
+      privateKeyPem: generated.privateKeyPem,
+      publicKeyOpenSsh: generated.details.publicKeyOpenSsh,
+      fingerprintSha256: generated.details.fingerprintSha256,
+      comment: generated.details.comment,
+    );
+  }
+
+  @override
+  Future<void> clearIdentity() async {
+    identity = null;
+    paired = false;
+  }
+
+  @override
+  Future<RelayConfig> loadRelay() async => relay;
+
+  @override
+  Future<void> saveRelay(RelayConfig config) async => relay = config;
+
+  @override
+  Future<bool> loadPaired() async => paired;
+
+  @override
+  Future<void> savePaired(bool isPaired) async => paired = isPaired;
+}
+
+/// A [RoomClient] that returns a canned room (or throws it).
+class FakeRoomClient implements RoomClient {
+  FakeRoomClient({this.info, this.error});
+
+  RoomInfo? info;
+  Object? error;
+  int fetchCount = 0;
+  RelayConfig? lastRelay;
+
+  @override
+  Future<RoomInfo> fetchRoom({
+    required RelayConfig relay,
+    required RoomIdentity identity,
+  }) async {
+    fetchCount += 1;
+    lastRelay = relay;
+    final failure = error;
+    if (failure != null) {
+      throw failure;
+    }
+    return info ??
+        const RoomInfo(room: 'r', self: 'me', admin: false, nodes: []);
+  }
+}
+

@@ -1,11 +1,11 @@
 import 'dart:async';
-import 'dart:convert';
 
 import 'package:conduit/core/app_failure.dart';
 import 'package:conduit/features/hosts/domain/saved_host.dart';
 import 'package:conduit/features/terminal/data/bastion_ssh_socket.dart';
 import 'package:conduit/features/terminal/data/fido_hardware_key_ctap_device.dart';
 import 'package:conduit/features/terminal/data/openssh_security_key_signer.dart';
+import 'package:conduit/features/terminal/data/ssh_fingerprint.dart';
 import 'package:conduit/features/terminal/data/tcp_ssh_socket.dart';
 import 'package:conduit/features/terminal/domain/host_key_verifier.dart';
 import 'package:conduit/features/terminal/domain/security_key_interaction.dart';
@@ -288,12 +288,5 @@ class SshClientFactory {
     );
   }
 
-  String _formatFingerprint(Uint8List bytes) {
-    final text = utf8.decode(bytes, allowMalformed: true);
-    if (text.startsWith('SHA256:')) {
-      return text;
-    }
-    final parts = bytes.map((byte) => byte.toRadixString(16).padLeft(2, '0'));
-    return 'MD5:${parts.join(':')}';
-  }
+  String _formatFingerprint(Uint8List bytes) => formatSshFingerprint(bytes);
 }

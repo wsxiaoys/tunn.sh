@@ -4,6 +4,7 @@ import 'package:conduit/core/theme/theme_controller.dart';
 import 'package:conduit/features/app_lock/presentation/app_lock_controller.dart';
 import 'package:conduit/features/hosts/domain/saved_host.dart';
 import 'package:conduit/features/hosts/presentation/hosts_controller.dart';
+import 'package:conduit/features/room/presentation/room_controller.dart';
 import 'package:conduit/features/terminal/presentation/host_key_prompt_coordinator.dart';
 import 'package:conduit/features/terminal/presentation/terminal_page.dart';
 import 'package:conduit/features/terminal/presentation/terminal_workspace_controller.dart';
@@ -60,16 +61,23 @@ void main() {
     });
   });
 
-  testWidgets('unlocks into the saved machine list', (tester) async {
+  testWidgets('unlocks into the room onboarding on a fresh install', (
+    tester,
+  ) async {
     final promptCoordinator = HostKeyPromptCoordinator();
     final verifier = NoopVerifier();
     final themeController = ThemeController(InMemoryThemePreferences());
     final hostsController = HostsController(EmptyHostsRepository());
+    final roomController = RoomController(
+      InMemoryRoomRepository(),
+      FakeRoomClient(),
+    );
     await tester.pumpWidget(
       ConduitApp(
         lockController: AppLockController(AlwaysAuthenticates()),
         themeController: themeController,
         hostsController: hostsController,
+        roomController: roomController,
         terminalRepository: NoNetworkTerminalRepository(),
         workspaceController: TerminalWorkspaceController(
           NoNetworkTerminalRepository(),
@@ -84,10 +92,8 @@ void main() {
 
     await tester.pumpAndSettle();
 
-    expect(find.text('Saved machines'), findsOneWidget);
-    expect(find.text('No saved machines yet'), findsOneWidget);
-    expect(find.text('Add machine'), findsOneWidget);
-    expect(find.text('New machine'), findsNothing);
+    expect(find.text('Join your room'), findsOneWidget);
+    expect(find.text('Add this public key to your room'), findsOneWidget);
   });
 
   test('workspace opens, focuses, and closes machine tabs', () async {

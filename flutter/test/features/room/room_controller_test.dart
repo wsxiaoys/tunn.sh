@@ -1,0 +1,113 @@
+import 'package:conduit/core/app_failure.dart';
+import 'package:conduit/features/room/domain/room_identity.dart';
+import 'package:conduit/features/room/domain/room_info.dart';
+import 'package:conduit/features/room/presentation/room_controller.dart';
+import 'package:flutter_test/flutter_test.dart';
+
+import '../../support/test_doubles.dart';
+
+void main() {
+  RoomController build(InMemoryRoomRepository repository, FakeRoomClient client) {
+    return RoomController(repository, client);
+  }
+
+  test('a fresh install generates a key and shows onboarding', () async {
+    final repository = InMemoryRoomRepository();
+    final controller = build(repository, FakeRoomClient());
+
+    await controller.init();
+
+    expect(repository.createCount, 1);
+    expect(controller.identity, isNotNull);
+    expect(controller.identity!.publicKeyOpenSsh, startsWith('ssh-ed25519 '));
+    expect(controller.status, RoomStatus.needsSetup);
+    expect(controller.room, isNull);
+  });
+
+  test('an enrolled install opens the room on launch', () async {
+    final repository = InMemoryRoomRepository(paired: true);
+    final client = FakeRoomClient(
+      info: const RoomInfo(
+        room: 'ab12',
+        self: 'meng',
+        admin: true,
+        nodes: [RoomNode(name: 'laptop', online: true)],
+      ),
+    );
+    final controller = build(repository, client);
+
+    await controller.init();
+
+    expect(controller.status, RoomStatus.ready);
+    expect(controller.room!.room, 'ab12');
+    expect(controller.room!.nodes.single.name, 'laptop');
+    expect(client.fetchCount, 1);
+  });
+
+  test('connecting after onboarding stores the paired flag', () async {
+    final repository = InMemoryRoomRepository();
+    final controller = build(repository, FakeRoomClient());
+
+    await controller.init();
+    expect(controller.status, RoomStatus.needsSetup);
+
+    await controller.connect();
+
+    expect(controller.status, RoomStatus.ready);
+    expect(await repository.loadPaired(), isTrue);
+  });
+
+  test('a relay failure surfaces as an error state with the message', () async {
+    final repository = InMemoryRoomRepository(paired: true);
+    final controller = build(
+      repository,
+      FakeRoomClient(error: const AppFailure('not in a room')),
+    );
+
+    await controller.init();
+
+    expect(controller.status, RoomStatus.error);
+    expect(controller.errorMessage, contains('not in a room'));
+  });
+
+  test('setRelay persists the new address', () async {
+    final repository = InMemoryRoomRepository();
+    final controller = build(repository, FakeRoomClient());
+    await controller.init();
+
+    await controller.setRelay(
+      const RelayConfig(host: 'relay.example.com', port: 2200),
+    );
+
+    expect(controller.relay.host, 'relay.example.com');
+    expect((await repository.loadRelay()).port, 2200);
+  });
+
+  group('SavedHost builders', () {
+    test('hostFor addresses the node through the relay bastion', () async {
+      final repository = InMemoryRoomRepository(paired: true);
+      final controller = build(repository, FakeRoomClient());
+      await controller.init();
+
+      final host = controller.hostFor(
+        const RoomNode(name: 'gpu', online: true),
+      );
+
+      expect(host.host, 'tunn.sh+gpu');
+      expect(host.port, 22);
+      expect(host.bastionHostId, roomRelayHostId);
+      expect(host.privateKey, controller.identity!.privateKeyPem);
+    });
+
+    test('relayHost is recognised by the bastion resolver', () async {
+      final repository = InMemoryRoomRepository(paired: true);
+      final controller = build(repository, FakeRoomClient());
+      await controller.init();
+
+      expect(controller.relayHost.id, roomRelayHostId);
+      expect(controller.relayHost.host, 'tunn.sh');
+      expect(controller.isRelayHost(roomRelayHostId), isTrue);
+      expect(controller.isRelayHost('something-else'), isFalse);
+    });
+  });
+}
