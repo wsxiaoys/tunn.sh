@@ -59,7 +59,7 @@ client discovers → connects → names it" is the shape of etcd / Consul / K8s
 services. tunn.sh is a registry of *nodes* plus policy (`Mesh`, `Allowed`),
 not of *services*; the blind relay, per-target `Allowed` and session semantics
 are not a service mesh. This pull is a **brake signal, not a roadmap**. The
-precedent is in the repo: M3 built the first half — `hello.apps` / `caps`, the
+precedent is in the repo: the first half shipped — `hello.apps` / `caps`, the
 node-side app probe listed in the TUI — and it was deliberately removed
 (`5e909fc` "remove local app detection; `ssh -L` reaches any loopback port").
 Once forwarding was generic, per-service detection stopped earning its keep.
@@ -207,11 +207,11 @@ member *before* they connect; there is no self-service join. Two shapes:
    adds its public key as a node member via the existing store API, injects
    the private key with cloud-init, and the box runs the normal bootstrapper.
    No new server primitive.
-2. **Enrollment token (→ [`archive/PLAN-M7.md`](archive/PLAN-M7.md), shipped).**
+2. **Enrollment token (shipped).**
    This is the browser *pairing* flow, for a node: an admin mints a
    room-scoped, single-use, short-TTL code; the box runs `connect --code …`,
    files a pending join and waits; the admin approves the key in the TUI.
-   Node-only, so a leaked code can't take over a room. M7 shipped this as a
+   Node-only, so a leaked code can't take over a room. It shipped as a
    standalone milestone (useful without spawning); this section keeps only the
    spawn-specific parts.
 
@@ -236,7 +236,7 @@ the room records the spawn as an event.
 
 ---
 
-## Lease TTL / refresh tuning (M-edge-network M10 follow-up)
+## Lease TTL / refresh tuning (M-edge-network follow-up)
 
 A node's presence in the mesh is a lease, `tunn:node:<key>`, with `EX 30`
 refreshed every ~10s by the edge that holds the node. The refresh is batched
@@ -245,8 +245,8 @@ which is why a shorter TTL is affordable. A clean disconnect deletes the lease
 immediately; the TTL only covers a crash or partition, and 30s tolerates three
 missed beats.
 
-The pair is a **constant, not a design decision** (`PLAN-M10` §5).
-**Measured and settled in `PLAN-M11` M11.5 (2026-11-27, M11-D28): kept at
+The pair is a **constant, not a design decision**.
+**Measured and settled (2026-11-27): kept at
 `EX 30` / 10s.** Stopping the prod machine that held a node gave a
 caller-visible outage of **≈2 s** (one fast `Connection closed`, then `ok`):
 the node reconnected to the surviving edge, its newer registration replaced
@@ -257,15 +257,15 @@ window on a machine stop and set the constant" — was wrong about the lever:
 shortening the TTL adds Redis writes and shortens nothing a caller can observe.
 The TTL only bounds how long a *ghost* lease lingers when a node never comes
 back, and that costs a caller nothing: a dial to the dead edge fails and is
-answered `offline` (M11-D7).
+answered `offline`.
 
 What would change our mind: a measured caller-visible window that tracks the
 TTL, for example a node unable to reconnect while its old lease still routes
 callers to a live but wrong edge; or ghost leases surfacing as user-visible
-phantoms beyond the display-only phantom M11-D27 already accepts. Not a task
+phantoms beyond the display-only phantom already accepted. Not a task
 until one of those is observed.
 
-Related: `docs/archive/PLAN-M10.md` §5, `docs/archive/PLAN-M11.md` M11.5.
+Related: `docs/loadtest.md`.
 
 ---
 
@@ -290,17 +290,17 @@ Related: `internal/server/bootstrap.go` (the install block).
 
 ---
 
-## Inter-edge stream window tuning (PLAN-M11 follow-up)
+## Inter-edge stream window tuning
 
-The inter-edge yamux session uses a 4 MB stream window (`PLAN-M11`
-M11-D20), against yamux's 256 KB default. A stream's throughput is bounded at
+The inter-edge yamux session uses a 4 MB stream window,
+against yamux's 256 KB default. A stream's throughput is bounded at
 window/RTT, so 4 MB allows about 27 MB/s at 150 ms. This is a **constant,
 not a design decision**: tune it once Phase 4 puts edges in different regions
 and cross-region throughput can be measured. The node ↔ edge leg keeps the
 default window, so it can still cap a spliced stream before the inter-edge
 hop does. Raising that one is a node-client change.
 
-Related: `docs/archive/PLAN-M11.md` M11-D20, §2.3 (backpressure).
+Related: `internal/interedge/interedge.go` (`streamWindow`).
 
 ---
 
@@ -315,11 +315,11 @@ bulk copies through tunn.sh ever matter, the levers are the node ↔ edge and
 nested-SSH windows, not the inter-edge hop. Trigger: a user complaint about
 `scp`/`rsync` speed through a node.
 
-Related: `docs/archive/PLAN-M11.md` M11.5 (verified by hand), M11-D20.
+Related: `docs/loadtest.md`.
 
 ---
 
-## Edge load test and a published capacity table (PLAN-M11 follow-up)
+## Edge load test and a published capacity table
 
 The repo has functional e2e but no load test, so "is a cheap CPU enough for an
 edge" is answered by argument, not measurement. LiveKit ships `lk load-test` and
@@ -329,11 +329,11 @@ must run on a separate machine and needs `ulimit -n 65535`. Absorb the shape: a
 load harness (real node binaries and many callers against one edge, or the
 existing miniredis two-instance harness) plus a measured table of our own —
 tunnels held, concurrent spliced sessions, MB/s, packets/s, CPU%, RSS — on a
-named instance size. Trigger: M11.5, which already stands up the second machine
+named instance size. Trigger: the load test, which already stands up the second machine
 and tunes the lease TTL. Packets/s matters to us more than bytes/s: our cost is
 syscalls, not parsing.
 
-Related: `docs/archive/PLAN-M11.md` M11.5.
+Related: `docs/loadtest.md`.
 Source: LiveKit self-hosting — <https://docs.livekit.io/transport/self-hosting/>,
 benchmarks <https://docs.livekit.io/transport/self-hosting/benchmark/>.
 
@@ -363,7 +363,7 @@ placement policy once there is a choice: prefer an edge that already holds the
 target, then the least loaded edge in the caller's region. Trigger: Phase 4,
 when there is more than one edge to choose between.
 
-Related: `docs/archive/M-edge-network.md` §4; `docs/archive/PLAN-M11.md` §1.1.
+Related: `docs/archive/M-edge-network.md` §4.
 Source: LiveKit self-hosting — <https://docs.livekit.io/transport/self-hosting/>,
 distributed <https://docs.livekit.io/transport/self-hosting/distributed/>.
 
@@ -397,12 +397,12 @@ Related: `docs/archive/M-edge-network.md` Phase 4 (graceful drain);
 
 ---
 
-## Ports and firewall reference (PLAN-M11 follow-up)
+## Ports and firewall reference
 
 Our ports are scattered: `:22` (raw SSH) and the relay's `:443`/`:8080` in the
 operator runbook (`.prod/DEPLOY.md`), the SSH-over-443 path in
-`docs/archive/M-ssh-443.md`, and the inter-edge `:7443` only in `docs/archive/PLAN-M11.md`
-(M11-D5) and `docs/archive/M-edge-network.md`. There is no single list, and the runbook
+`docs/archive/M-ssh-443.md`, and the inter-edge `:7443` only in
+`docs/archive/M-edge-network.md`. There is no single list, and the runbook
 says nothing about firewall rules. LiveKit keeps a dedicated page of required
 ports and suggested firewall rules. Worth one table once the inter-edge listener
 is real.
@@ -413,13 +413,13 @@ port is exposed. Send data and read a line. Measured 2026-11-27: off-platform,
 `:22` answers `SSH-2.0-tunn.sh` while `:7443` gives no reply in 4 s; from 6PN,
 `:7443` is reachable.
 
-Related: `docs/archive/PLAN-M11.md` M11-D5; `.prod/DEPLOY.md`.
+Related: `.prod/DEPLOY.md`.
 Source: LiveKit self-hosting — <https://docs.livekit.io/transport/self-hosting/>,
 ports and firewall <https://docs.livekit.io/transport/self-hosting/ports-firewall/>.
 
 ---
 
-## Redis control-plane retry policy (PLAN-M11 follow-up)
+## Redis control-plane retry policy
 
 **The read path is done.** Every store read (`Redis.Lookup`, `Redis.Room`,
 `Cache.currentRev`) and the boot `Ping` go through `readWithRetry`
@@ -457,14 +457,14 @@ Also open:
   TCP-keepalive reaper). A dead pooled connection is only detected after the
   5 s `ReadTimeout`; the read retry shortens that blip, it does not prevent it.
 - While the store cannot be read, a revocation cannot be enforced: the
-  caller-session re-check keeps sessions through an outage (M11-D29, correct
+  caller-session re-check keeps sessions through an outage (correct
   and fail-closed). Seen in prod (v65, 2026-11-27) mid-drain as `ssh -J:
   re-check: the room directory is unavailable; try again shortly (i/o
   timeout): keeping 1 session(s)`; why that read timed out while the machine
   was stopping was not investigated.
 
 Related: `internal/mesh/redis.go`, `internal/pair/redis.go`,
-`internal/store/redis.go`; `docs/archive/PLAN-M10.md` §5.
+`internal/store/redis.go`.
 Source: LiveKit self-hosting — <https://docs.livekit.io/transport/self-hosting/>,
 distributed <https://docs.livekit.io/transport/self-hosting/distributed/>; server
 config sample <https://github.com/livekit/livekit/blob/master/config-sample.yaml>;
@@ -474,7 +474,7 @@ attempts).
 
 ---
 
-## Boot Redis budget (PLAN-M11 / Phase 4 follow-up)
+## Boot Redis budget (Phase 4 follow-up)
 
 On 2026-11-28 `nrt` exited at boot twice in a row with `startup: redis: read
 tcp […]:57564->[fdaa:1f:24f3:0:1::4]:6379: i/o timeout`, on an image whose
@@ -503,20 +503,20 @@ retry-policy entry above.
 
 ---
 
-## Splice write path: flush interval and per-kind buffers (PLAN-M11 follow-up)
+## Splice write path: flush interval and per-kind buffers
 
 LiveKit's config names two bounds we leave implicit: a write-coalescing window
 (`batch_io` — flush when the queue reaches `batch_size` or `max_flush_interval`
 elapses) and a per-stream packet buffer (`packet_buffer_size_video` /
 `packet_buffer_size_audio`), i.e. video and audio do not share one number. Our
-equivalents are a single `4 MB` inter-edge window constant (`PLAN-M11` M11-D20)
+equivalents are a single `4 MB` inter-edge window constant
 and whatever the copy path does per write. Absorb: size the window per stream
 kind — a terminal stream and a bulk stream do not want the same buffer — and
 consider an explicit small flush/coalescing window if the splice turns out to
-trade syscalls for latency. Trigger: M11.4, when the splice exists and can be
+trade syscalls for latency. Trigger: once the splice exists and can be
 measured.
 
-Related: `docs/archive/PLAN-M11.md` M11-D20, §2.3.
+Related: `internal/interedge/interedge.go` (`streamWindow`).
 Source: LiveKit self-hosting — <https://docs.livekit.io/transport/self-hosting/>,
 server config sample <https://github.com/livekit/livekit/blob/master/config-sample.yaml>.
 
@@ -525,35 +525,34 @@ server config sample <https://github.com/livekit/livekit/blob/master/config-samp
 ## One round trip for a remote splice's grant and lease (Phase 4)
 
 A remote splice reads Redis twice on the caller's edge, in sequence: the
-grant's `HGET tunn:rooms <id>` revalidation (M11-D18, inside
+grant's `HGET tunn:rooms <id>` revalidation (inside
 `store.Cache.Lookup`), then `GET tunn:node:<key>` to find the holding edge
-(M11-D6). They cannot share a pipeline today because the lease is keyed by
+They cannot share a pipeline today because the lease is keyed by
 the node's key, which is known only once the cached room has named the
-target. With Redis in the edges' region (M11.5, ≈1 ms) this is not
+target. With Redis in the edges' region (≈1 ms) this is not
 measurable; it becomes one cross-region RTT per connection once Phase 4 puts
 an edge far from the primary. Collapsing them means the store learns about
 lease keys (or the mesh about the cache's revalidation), which blurs the
-`Room`/`Lookup` split M11-D22 settled — so it belongs with the Phase 4
+`Room`/`Lookup` split settled — so it belongs with the Phase 4
 cross-region control-plane design, not bolted onto the splice. Trigger: the
 first edge in another region than the Redis primary.
 
-Related: `docs/archive/PLAN-M11.md` §5.3, M11-D6, M11-D18, M11-D22.
+Related: `internal/store/cache.go`, `internal/mesh/redis.go`.
 
 ---
 
-## Presence phantoms after an edge dies (PLAN-M11 follow-up)
+## Presence phantoms after an edge dies
 
 Every edge keeps a display-only presence view of the nodes the other edges
-hold (`docs/archive/PLAN-M11.md` M11-D27), rebuilt from the leases on every
+hold, rebuilt from the leases on every
 (re)subscribe. An edge that dies without publishing `node.offline` leaves its
 nodes "online" in `info` and the browser snapshot on the other edges until
 they reconnect, the next resync, or a splice to them is answered `offline`
-(M11-D7). The phantom is accepted: no grant reads the view. Trigger: phantoms
+The phantom is accepted: no grant reads the view. Trigger: phantoms
 observed lingering in practice; the cheap fix then is a resync on a timer, not
 a heartbeat.
 
-Related: `docs/archive/PLAN-M10.md` M10-D8, `docs/archive/PLAN-M11.md` M11-D27,
-`internal/mesh/redis.go` (presence view), `internal/mesh/mesh.go` `Online`.
+Related: `internal/mesh/redis.go` (presence view), `internal/mesh/mesh.go` `Online`.
 
 ---
 
@@ -571,8 +570,7 @@ address is the former: `TUNN_EDGE_ADDR=auto` resolves the host's single ULA
 (`fc00::/7`) on `:7443` and refuses when ambiguous. Trigger: the next
 per-machine setting anyone proposes.
 
-Related: `docs/archive/PLAN-M11.md` M11-D5 (corrected), M11-D26;
-`internal/interedge` `ResolveAddr`.
+Related: `internal/interedge` `ResolveAddr`.
 
 ---
 
@@ -584,7 +582,7 @@ carries why it was dropped and what would revive it.
 ### Tell a revoked caller why its session closed (node client) — dropped 2026-11-28
 
 Revoking a caller's key closes its live `ssh -J` / `-L` / `tunn.sh open` session
-at the edge that granted it (`docs/archive/PLAN-M11.md` M11-D30), and the caller
+at the edge that granted it, and the caller
 sees only `Connection to … closed by remote host.` — like a network drop. A
 node-side `SSH_MSG_DISCONNECT` with a reason ("key revoked") would say why.
 **Dropped:** every option that meets the goal costs more than the diagnostic is

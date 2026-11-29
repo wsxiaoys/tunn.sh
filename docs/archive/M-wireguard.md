@@ -144,7 +144,7 @@ ssh tunn.sh
 # command that uses the new `mesh@tunn.sh` entry point
 ssh mesh@tunn.sh connect [--daemon] | sudo sh
 
-# invite another machine (M7 invite semantics: code, TTL, TUI approval)
+# invite another machine (invite semantics: code, TTL, TUI approval)
 ssh tunn.sh invite                          # prints the code
 ssh mesh@tunn.sh connect --code 7QK2- | sudo sh
 ```
@@ -308,7 +308,7 @@ Two costs to own:
   Fine for interactive shells / agent exec; **poor for bulk transfer.**
 - **The relay now carries machine-to-machine bytes.** Shell traffic is
   kilobytes; a mesh moves real data. This **breaks the "big data never crosses
-  tunn.sh" policy** (the M1-D11 decision) and changes
+  tunn.sh" policy** and changes
   the cost model. Decide explicitly whether to accept it or give the mesh a
   separate ingress (§13).
 

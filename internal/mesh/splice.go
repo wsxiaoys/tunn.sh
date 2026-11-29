@@ -21,7 +21,7 @@ import (
 const relayDrain = 5 * time.Second
 
 // Target is a node Resolve authorized a caller to reach: held by this edge,
-// or by the edge its lease names (PLAN-M11 §2.2).
+// or by the edge its lease names.
 type Target struct {
 	host   string // as the caller named it, for errors
 	room   string
@@ -65,11 +65,11 @@ type Stream struct {
 
 // Open opens a stream of kind (proto.StreamSSH / StreamWeb) to t and
 // confirms it, so a caller's channel is accepted only once the node is
-// reached (M11-D8). A local target is today's path: a stream on the node's
+// reached. A local target is today's path: a stream on the node's
 // tunnel with its header. A remote one is a splice: the holding edge
 // re-checks the grant and opens the node stream, and A gets its answer; on
 // offline (a stale lease) the lease is read again and the splice retried
-// once if it now names another edge or a newer registration (M11-D7).
+// once if it now names another edge or a newer registration.
 //
 // The errors are those callers already map: ErrOffline, ErrDenied,
 // ErrUnsupported and store.ErrUnavailable. Close a Stream that is not relayed.
@@ -183,10 +183,10 @@ func (m *Mesh) splice(l nodeLease, t *Target, kind string) (*yamux.Stream, strin
 }
 
 // ServeSplice serves one splice stream the edge called peer opened on this
-// edge's inter-edge listener (PLAN-M11 §2.2). This edge re-checks the grant
-// in its own store, which is the splice's authorization (M11-D1/D9): the
+// edge's inter-edge listener. This edge re-checks the grant
+// in its own store, which is the splice's authorization: the
 // node is held here, in the named room, serves the kind, and the caller is
-// Allowed on it. Lookup revalidates the room's revision (M11-D18), so a
+// Allowed on it. Lookup revalidates the room's revision, so a
 // change the events have not delivered yet is still seen. Then it opens the
 // node stream, answers ok and relays; the node's counters accrue here.
 func (m *Mesh) ServeSplice(st *yamux.Stream, peer string) {
@@ -220,7 +220,7 @@ func (m *Mesh) ServeSplice(st *yamux.Stream, peer string) {
 	relay(st, st.Close, ns, &n.bytesIn, &n.bytesOut)
 }
 
-// spliceCheck is the holding edge's re-check of a splice (M11-D9).
+// spliceCheck is the holding edge's re-check of a splice.
 func (m *Mesh) spliceCheck(o interedge.Open) (n *Node, name, result string) {
 	room, caller, ok, err := m.Store.Lookup(o.Caller)
 	if err != nil {
@@ -264,7 +264,7 @@ func (s *Stream) Relay(caller io.ReadWriteCloser, closeWrite func() error) {
 func (s *Stream) Close() { abort(s.st) }
 
 // relay copies caller ↔ st with the half-close semantics of one edge, on
-// both edges of a splice (PLAN-M11 §2.3). yamux Close is a FIN: a caller's
+// both edges of a splice. yamux Close is a FIN: a caller's
 // EOF reaches the node as a write-close and the node's output still drains
 // back. in and out, if set, count caller → node and node → caller bytes.
 func relay(caller io.ReadWriteCloser, closeWrite func() error, st io.ReadWriteCloser, in, out *atomic.Int64) {

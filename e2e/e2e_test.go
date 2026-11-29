@@ -164,7 +164,7 @@ func startServer(t *testing.T, log *syncBuf, port int, env []string, args ...str
 // waitGrace bounds how long a harness command may keep its stdout/stderr pipes
 // open after it exits or its context is done. A grandchild (rsync's ssh, say)
 // that outlives the killed `sh -c` otherwise holds the pipe open and blocks
-// cmd.Wait forever — the CI 10m package timeout (M5).
+// cmd.Wait forever — the CI 10m package timeout.
 const waitGrace = 5 * time.Second
 
 // boundedCmd is exec.CommandContext with the whole process tree taken down on
@@ -184,7 +184,7 @@ func boundedCmd(ctx context.Context, name string, args ...string) *exec.Cmd {
 	return cmd
 }
 
-// member is a room-file member (M2 format).
+// member is a room-file member (the older on-disk format).
 type member struct {
 	Name      string `json:"name"`
 	Key       string `json:"key"`
@@ -610,7 +610,7 @@ func TestMesh(t *testing.T) {
 		if r := m.run("admin", "ssh", "", "-J", host, "gpu", "echo pwned"); r.code == 0 || strings.Contains(r.stdout, "pwned") {
 			t.Errorf("bare target should be refused: %+v", r)
 		}
-		// Other prefixes are refused too (M1 forms are gone).
+		// Other prefixes are refused too (the old forms are gone).
 		for _, target := range []string{"example.com", "agent", "box+gpu"} {
 			r := m.run("admin", "ssh", "", "-J", host, target, "echo pwned")
 			if r.code == 0 || strings.Contains(r.stdout, "pwned") {
@@ -881,7 +881,7 @@ func scanHostKey(t *testing.T, keyscan string, port int) string {
 	return ""
 }
 
-// TestBoundedCommand is the regression guard for the M5 CI hang: a direct
+// TestBoundedCommand is the regression guard for the CI hang: a direct
 // child exits but a grandchild keeps the stdout pipe open (rsync's ssh
 // outliving the killed `sh -c`). Wait must return after WaitDelay instead of
 // blocking to the 10m package timeout.

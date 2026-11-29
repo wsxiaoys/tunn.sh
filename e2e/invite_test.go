@@ -1,4 +1,4 @@
-// Invite-code node joining (PLAN-M7): an admin mints a code in the TUI, a
+// Invite-code node joining: an admin mints a code in the TUI, a
 // fresh machine joins with `connect --code`, the admin approves it in the
 // dialog, and the machine comes up as an ordinary node.
 package e2e

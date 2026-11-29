@@ -19,7 +19,7 @@ import (
 )
 
 // Two server binaries on one Redis (TUNN_REDIS_URL, no --rooms) share their
-// rooms (PLAN-M9 M9.2): a room created by `ssh` on A is what `ssh … info`
+// rooms: a room created by `ssh` on A is what `ssh … info`
 // shows on B, and a member revoked through the store is gone on both.
 func TestRedisTwoServers(t *testing.T) {
 	mr := miniredis.RunT(t)

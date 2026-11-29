@@ -8,9 +8,9 @@
 > [`M-edge-network.md`](M-edge-network.md) are archived, unscheduled
 > roadmaps.
 
-No backward compatibility (as in M2–M7): the ssh surface is a developing
-interface. M8 adds no persisted format — the ssh config block already exists
-(M5.2); M8 changes its shape and promotes what it enables.
+No backward compatibility (as in every milestone): the ssh surface is a developing
+interface. M8 adds no persisted format — the ssh config block already exists;
+M8 changes its shape and promotes what it enables.
 
 The project is OSS but the relay is **not self-hosted**: everyone uses
 `tunn.sh`. So the address is fixed to `tunn.sh` everywhere — no per-server
@@ -46,7 +46,7 @@ must know and compose. That works, but it is not an address: there is no single
 string that *names* a node, so nothing that speaks ssh can simply be pointed at
 one.
 
-`node+<name>` was itself a workaround (M2, D18) for one hazard: a `Host <name>`
+`node+<name>` was itself a workaround for one hazard: a `Host <name>`
 block in `~/.ssh/config` rewrites a bare target, so `node+` picked a target a
 local block is unlikely to match. It solved that and left the interface
 two-token and opaque.
@@ -87,8 +87,8 @@ The block is the advertised way in; a fresh machine installs it first.
 
 **Relay side — why M8 touches the server at all.** The target is resolved *on
 the relay*: the sshd hands the direct-tcpip target to `Mesh.Resolve` →
-`ParseTarget`, which today **hardcodes** the prefix as `TargetPrefix = "node+"`
-(M2, D18). Send it `tunn.sh+tinybox` and it does
+`ParseTarget`, which today **hardcodes** the prefix as `TargetPrefix = "node+"`.
+Send it `tunn.sh+tinybox` and it does
 `TrimPrefix(host, "node+")`, misses, and rejects the string as a bad node name.
 So the server edit is **unavoidable, and it is unavoidable precisely because
 `node+` is a literal in the relay**. (The only way to dodge it is a client-side
@@ -117,8 +117,8 @@ ssh config part of the documented contract and changes the block it writes.
 | # | Job | Where |
 | --- | --- | --- |
 | 1 | **Start the client** — foreground, or install the autostart daemon | `node.Run` / `node.InstallDaemon` |
-| 2 | **Write the ssh config block** — pin the identity, define `Host tunn.sh+*` | `node.InstallSSHConfig` (M5.2) |
-| 3 | **Install the agent skill** — `~/.agents/skills/tunn/SKILL.md` (+ per-agent links) | `node.installSkill` (M5-D4) |
+| 2 | **Write the ssh config block** — pin the identity, define `Host tunn.sh+*` | `node.InstallSSHConfig` |
+| 3 | **Install the agent skill** — `~/.agents/skills/tunn/SKILL.md` (+ per-agent links) | `node.installSkill` |
 
 The managed block (`~/.ssh/config`) becomes:
 
@@ -241,7 +241,7 @@ and `writeHelp` lists `ssh-config` as the one-time setup that makes it work.
 - [x] The Herdr / pi-subagents example; update the BACKLOG wildcard bullet.
 
 ### M8.4 — e2e
-- [x] `ssh tunn.sh+<name>` works from a config block alone (M5.2 test,
+- [x] `ssh tunn.sh+<name>` works from a config block alone (its own test,
       renamed); the parser still silently accepts `node+<name>`.
 - [x] `ssh tunn.sh ssh-config | sh` on a fresh machine installs the block, and
       the short form then works — with no `tunn` binary present.
@@ -326,7 +326,7 @@ choice.
 | --- | --- | --- |
 | M8-D1 | The canonical node address is **`tunn.sh+<node>`**, one ssh target usable by humans and tools alike. | Tools take one target, not an `ssh -J …` recipe; the target names the relay. |
 | M8-D2 | The relay accepts **exactly two prefixes**, both literal: `tunn.sh+` and `node+`. | A small closed set, not free-form. The product is OSS but not self-hosted, so `tunn.sh` is fixed — no per-server parameterization. |
-| M8-D3 | `connect` **installs the ssh config block** (`Host tunn.sh+* → ProxyJump tunn.sh`), alongside the skill and the client. | It already does (M5.2); M8 makes it a documented part of `connect` and changes its shape. |
+| M8-D3 | `connect` **installs the ssh config block** (`Host tunn.sh+* → ProxyJump tunn.sh`), alongside the skill and the client. | It already does; M8 makes it a documented part of `connect` and changes its shape. |
 | M8-D4 | The parser **silently accepts `node+`** so an explicit `ssh -J tunn.sh node+<node>` still works, but that form is **not documented** on any surface. | The block is the advertised way in; there is no need to claim or teach the `-J` form. |
 | M8-D5 | Herdr / pi-subagents is a **documented consumer, not a dependency**. | Installing an agent runtime on a node is the operator's choice; M8 is the addressing, not the runtime. |
 | M8-D6 | The **short form is `tunn.sh+<node>`** (the one token a tool consumes); the **`-J` form keeps `node+`**. | Each reads well where used: the relay is in the target only when there is no `-J` to carry it. |

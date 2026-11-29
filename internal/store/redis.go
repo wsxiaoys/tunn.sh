@@ -18,8 +18,8 @@ import (
 )
 
 // Redis is a Store kept in Redis, uncached: every read goes to Redis, so any
-// number of instances sharing one Redis see the same rooms (PLAN-M9 §3, M9.2).
-// An edge reads it through a Cache (PLAN-M11 §5).
+// number of instances sharing one Redis see the same rooms.
+// An edge reads it through a Cache.
 //
 // Keys:
 //
@@ -33,7 +33,7 @@ import (
 // another instance got there first. So a key belongs to at most one room and
 // no room update is lost. The same MULTI/EXEC sets the room's revision to
 // the revision it read plus one, mirrors it in tunn:rooms and publishes
-// room.changed with it (PLAN-M11 M11-D10/D11): a change is never committed
+// room.changed with it: a change is never committed
 // without its event, and a retry after a lost race re-reads the room, so one
 // change advances the revision once.
 type Redis struct {

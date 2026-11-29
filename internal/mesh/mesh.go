@@ -146,8 +146,8 @@ type Mesh struct {
 
 	nodes  nodeDirectory // online node tunnels
 	events eventBus      // change fanout (for UIs)
-	// peers dials the edges holding the nodes this edge does not (PLAN-M11
-	// §2.2); nil without an inter-edge address, and then such a node is
+	// peers dials the edges holding the nodes this edge does not; nil without
+	// an inter-edge address, and then such a node is
 	// offline here.
 	peers *interedge.Pool
 	// splicedOut counts the live caller streams this edge relays to nodes
@@ -181,7 +181,7 @@ func New(st store.Store) *Mesh {
 
 // AttachSSH registers an open SSH connection of key; call the returned func
 // when the connection ends. Presence only: the server ends a revoked key's
-// `ssh -J` sessions itself (PLAN-M11 M11-D30), and its commands re-check
+// `ssh -J` sessions itself, and its commands re-check
 // access as they run.
 func (m *Mesh) AttachSSH(key string) (detach func()) {
 	m.mu.Lock()
@@ -437,9 +437,9 @@ func (m *Mesh) HeldNodes() int { return int(m.held.Load()) }
 
 // Online lists the online nodes of a room under their current names, sorted
 // by name: the nodes this edge holds and, on Redis, those its presence view
-// shows held by other edges (M10-D8; counters zero, they count where held).
+// shows held by other edges (counters zero, they count where held).
 // It is the display path (`info`, the browser snapshot, the TUI), so it reads
-// the room with Room, from RAM (M11-D22); a key no longer a member is left out.
+// the room with Room, from RAM; a key no longer a member is left out.
 func (m *Mesh) Online(roomID string) []NodeInfo {
 	room, _, _ := m.Store.Room(roomID) // unreadable: no member, so no node shows online
 	var out []NodeInfo
@@ -500,7 +500,7 @@ func ParseTarget(host string) (name string, err error) {
 
 // Resolve authorizes callerKey to reach host and returns the target: the
 // node held by this edge, or, on Redis with an inter-edge address, the lease
-// of the edge holding it (PLAN-M11 §2.2). Open turns the target into a
+// of the edge holding it. Open turns the target into a
 // stream; the errors Resolve returns are the same either way.
 func (m *Mesh) Resolve(callerKey, host string) (*Target, error) {
 	name, err := ParseTarget(host)
@@ -529,7 +529,7 @@ func (m *Mesh) Resolve(callerKey, host string) (*Target, error) {
 		return t, nil
 	}
 	if m.peers == nil {
-		return nil, t.offline() // no inter-edge address: a node held elsewhere is offline (M11-D5)
+		return nil, t.offline() // no inter-edge address: a node held elsewhere is offline
 	}
 	l, ok := m.nodes.holder(target.Key)
 	if !ok {
@@ -584,7 +584,7 @@ func (m *Mesh) AddDevice(roomID, key, label string) (store.Member, error) {
 	return mem, nil
 }
 
-// Enroll authorizes key as a node (M7): the invite flow's approve step. An
+// Enroll authorizes key as a node: the invite flow's approve step. An
 // unknown key becomes a node-only member whose empty name is derived and
 // refined from the node's hostname on its first tunnel, like any node added in
 // the TUI. A key already in the same room — the admin's own key, typically —
@@ -606,11 +606,11 @@ func (m *Mesh) Enroll(roomID, key string) (store.Member, error) {
 		a.Node, a.Reachable = true, true
 		return m.UpdateMember(roomID, mem.Name, mem.Name, a)
 	}
-	// A joined node is shared with peer nodes by default (M7).
+	// A joined node is shared with peer nodes by default.
 	return m.AddMember(roomID, key, "", store.Access{Node: true, Reachable: true})
 }
 
-// SetNote sets the node's free-text note (M5-D7) and bumps the UI. The note
+// SetNote sets the node's free-text note and bumps the UI. The note
 // is room metadata; it does not affect access.
 func (m *Mesh) SetNote(roomID, name, note string) (store.Member, error) {
 	mem, err := m.Store.SetNote(roomID, name, note)

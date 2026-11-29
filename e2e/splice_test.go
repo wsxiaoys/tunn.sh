@@ -1,4 +1,4 @@
-// The two-edge gate of the inter-edge splice (PLAN-M11 M11.4, M11-D16): two
+// The two-edge gate of the inter-edge splice: two
 // real cmd/tunn.sh edges on one in-process miniredis, the real `tunn` node
 // binary on edge B, and callers on edge A — the stock OpenSSH client over
 // `ssh -J` and the real webclient over the browser's Noise terminal.
@@ -1105,10 +1105,10 @@ func probeSplice(t *testing.T, pool *interedge.Pool, addr string, o interedge.Op
 	return result, relayed
 }
 
-// The holding edge's re-check is the splice's authorization (M11-D9): a
+// The holding edge's re-check is the splice's authorization: a
 // crafted Open line on edge B's inter-edge listener, as any machine on the
 // private network could send, is answered with the exact result for each
-// case, and on every refusal B never relays a byte (M11-D8): the stream
+// case, and on every refusal B never relays a byte: the stream
 // ends right after the result, and the node's inner SSH server, which
 // answers the accepted control with its banner, never sees the stream.
 // B's answer does not tell an unauthorized caller whether a node is

@@ -1,4 +1,4 @@
-// How a relay error routes the page: M11-D29 made a failed store read report
+// How a relay error routes the page: a failed store read reports
 // `unavailable` (no answer about the key) instead of `revoked`/`denied`, so the
 // page must retry it rather than dead-end on a transient store blip.
 import { describe, expect, it } from "vitest";

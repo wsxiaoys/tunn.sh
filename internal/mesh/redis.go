@@ -19,7 +19,7 @@ import (
 )
 
 // The redis implementations of the node directory and the event bus share
-// the live mesh between edges on one Redis (PLAN-M10 §2.1, M10.2):
+// the live mesh between edges on one Redis:
 //
 //	tunn:node:<key>       lease JSON {edge_id, edge_addr, epoch, kinds, room,
 //	                      host_key, platform, shell, since}, EX 30
@@ -28,12 +28,12 @@ import (
 //	                      when the edge has none (no --edge-addr)
 //	tunn:events           the one pub/sub channel, JSON {type, ...}; the
 //	                      redis store publishes room.changed on it, in the
-//	                      commit of the change (PLAN-M11 M11-D11)
+//	                      commit of the change
 //
 // Only routing metadata, the node's display metadata and events are shared:
 // a node's tunnel stays on the edge that holds it, and a caller on another
-// edge reaches it through the inter-edge splice to the edge its lease names
-// (PLAN-M11 §2.2). The other edges' nodes are shown from a presence view
+// edge reaches it through the inter-edge splice to the edge its lease names.
+// The other edges' nodes are shown from a presence view
 // (see presence) composed from node.online / node.offline, which carry the
 // lease, and rebuilt from the leases on every (re)subscribe.
 const (
@@ -43,9 +43,8 @@ const (
 
 	// leaseTTL is how long a lease outlives its edge's last refresh;
 	// leaseRefresh is how often an edge refreshes all of its leases.
-	// Kept at 30 s / 10 s after the M11.5 measurement: a caller's outage on
-	// a machine stop is bounded by the node reconnecting, not by the TTL
-	// (PLAN-M11 M11-D28).
+	// Kept at 30 s / 10 s after the measurement: a caller's outage on
+	// a machine stop is bounded by the node reconnecting, not by the TTL.
 	leaseTTL     = 30 * time.Second
 	leaseRefresh = 10 * time.Second
 )
@@ -77,7 +76,7 @@ func redisCtx() (context.Context, context.CancelFunc) {
 	return context.WithTimeout(context.Background(), redisretry.Timeout)
 }
 
-// epoch orders the registrations of one node key (M10-D10): the
+// epoch orders the registrations of one node key: the
 // registration time in UnixNano plus a random tiebreak, fixed-width so that
 // comparing the strings (in Go and in the Lua lease script) orders them.
 type epoch string
@@ -87,8 +86,8 @@ func newEpoch() epoch {
 }
 
 // nodeLease is the value of tunn:node:<key>: which edge holds the node, and
-// what the node said in its hello, so that the other edges can show it
-// (M10-D8, PLAN-M11 M11-D27). It is routing and display metadata, never the
+// what the node said in its hello, so that the other edges can show it.
+// It is routing and display metadata, never the
 // room record: a node connecting is not a room change and bumps no revision.
 // The node's name is not in it: names live in the room, which every edge
 // already reads, so a rename never leaves a lease stale.
@@ -107,7 +106,7 @@ type nodeLease struct {
 }
 
 // info is the NodeInfo of the node key under name, as its lease shows it.
-// The byte and stream counters stay at the holding edge (advisory, M10-D8).
+// The byte and stream counters stay at the holding edge (advisory).
 func (l nodeLease) info(key, name string) NodeInfo {
 	return NodeInfo{Name: name, Key: key, HostKey: l.HostKey, Platform: l.Platform, Shell: l.Shell,
 		Kinds: l.Kinds, Since: l.Since, EdgeID: l.EdgeID, Region: l.Region}
@@ -180,11 +179,11 @@ type heldNode struct {
 // edge holds are in local, as in the in-process directory; every one of them
 // also has a lease naming this edge, so other edges can tell where it is.
 //
-// presence is this edge's view of the nodes other edges hold (M10-D8):
+// presence is this edge's view of the nodes other edges hold:
 // edge-local RAM, kept by node.online / node.offline and rebuilt from the
-// leases on every (re)subscribe, since pub/sub has no replay (M10-D11,
-// M11-D27). It is a display view only: Resolve still reads the lease per
-// splice (M11-D6), so a stale entry can mislead a page, never a grant.
+// leases on every (re)subscribe, since pub/sub has no replay. It is a display
+// view only: Resolve still reads the lease per splice, so a stale entry can
+// mislead a page, never a grant.
 type redisDirectory struct {
 	c                        *redis.Client
 	edgeID, edgeAddr, region string
@@ -309,9 +308,9 @@ func (d *redisDirectory) leaseOf(key string) (l nodeLease, ok bool, err error) {
 }
 
 // holder reads node key's lease and returns it when it names another edge
-// with an inter-edge address: one GET per splice, the lease being the truth
-// (M11-D6). A lease naming this edge, whose node is not here, is offline
-// (M11-D7); a read error is logged and offline too.
+// with an inter-edge address: one GET per splice, the lease being the truth.
+// A lease naming this edge, whose node is not here, is offline;
+// a read error is logged and offline too.
 func (d *redisDirectory) holder(key string) (nodeLease, bool) {
 	l, ok, err := d.leaseOf(key)
 	if err != nil {
@@ -353,19 +352,19 @@ func (d *redisDirectory) kickOlder(key string, olderThan epoch) {
 
 // ── presence view ──────────────────────────────────────────────────────────
 //
-// An edge shows the nodes other edges hold from its presence map (M10-D8,
-// M11-D27). Only nodes this edge could splice to are in it: an edge without
-// an inter-edge address keeps none (such a node is offline here, M11-D5), and
+// An edge shows the nodes other edges hold from its presence map.
+// Only nodes this edge could splice to are in it: an edge without
+// an inter-edge address keeps none (such a node is offline here), and
 // a lease without one is skipped. Entries come and go with node.online /
 // node.offline (ordered by epoch) and are rebuilt from the leases on every
 // (re)subscribe; a lost subscription or a failed rebuild clears the map, so
-// the view fails closed to "offline", like the room cache (M11-D12).
+// the view fails closed to "offline", like the room cache.
 //
 // An edge that dies without publishing node.offline leaves its nodes in the
 // other edges' views until those nodes reconnect (a newer registration
 // replaces the entry), the next resync, or a splice to them is answered
 // offline (forget). That phantom is accepted: presence is soft display state
-// and every grant re-reads the lease (M11-D6/D7), so a click on it is told
+// and every grant re-reads the lease, so a click on it is told
 // offline. There is deliberately no heartbeat or TTL on the view.
 
 // elsewhere lists the nodes of roomID that other edges hold, as this edge
@@ -431,7 +430,7 @@ func (d *redisDirectory) clearPresence() {
 
 // resyncPresence rebuilds the view from the leases: one SCAN of
 // tunn:node:* (a round trip per presenceScanCount keys) and one MGET, once
-// per (re)subscribe, never per view. It is the resync M10-D11 prescribes:
+// per (re)subscribe, never per view. It is the resync the mesh prescribes:
 // pub/sub has no replay, so an edge that just (re)subscribed would otherwise
 // never hear of the nodes already online elsewhere. A failure clears it.
 func (d *redisDirectory) resyncPresence() {
@@ -491,7 +490,7 @@ func (d *redisDirectory) readPresence() (map[string]nodeLease, error) {
 
 // refresh renews the leases of every node this edge holds, its node set and
 // its address in one transaction — a constant number of round trips per
-// edge, however many nodes it holds (M10-D9). A node whose lease a strictly
+// edge, however many nodes it holds. A node whose lease a strictly
 // newer registration took meanwhile (a kick this edge missed) is dropped. It
 // reports whether the refresh committed, and notes the outcome so a failure
 // is an observable state (noteRefresh), not a silent slide toward expiry.
@@ -731,7 +730,7 @@ func (b *redisBus) run(ctx context.Context) {
 // (NodeInfo). Lease refresh and the event subscription run until ctx is
 // done.
 //
-// The event subscription keeps st's room cache current (PLAN-M11 §5.4):
+// The event subscription keeps st's room cache current:
 // another edge's room.changed is applied to the cache before the live
 // sessions are reconciled, so the reconciliation reads the new room; a
 // failed subscription takes the cache out of service, and every

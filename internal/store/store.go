@@ -70,7 +70,7 @@ const MaxNote = 240
 type Member struct {
 	Name string `json:"name"`
 	Key  string `json:"key"`            // authorized_keys format, no comment
-	Note string `json:"note,omitempty"` // free text: what the node is for (M5-D7)
+	Note string `json:"note,omitempty"` // free text: what the node is for
 	Access
 	Added time.Time `json:"added"`
 }

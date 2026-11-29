@@ -93,8 +93,8 @@ func leaseIn(t *testing.T, mr *miniredis.Miniredis, key string) map[string]any {
 	return l
 }
 
-// The real inter-edge transport between two server instances (PLAN-M11
-// M11.3): A listens on its --edge-addr and advertises exactly that address
+// The real inter-edge transport between two server instances: A listens on its
+// --edge-addr and advertises exactly that address
 // in its node's lease; B dials the advertised address through its pool,
 // completes the hello and learns A's edge id, and a second use reuses the
 // pooled session, which then carries B's splice to A's node.
@@ -140,7 +140,7 @@ func TestInterEdgeTwoServers(t *testing.T) {
 		t.Fatalf("second use: same session %v, A accepted %d; want the pooled session and 1", s2 == s1, a.InterEdge.Accepted())
 	}
 
-	// B splices to A's node: the stream is A's listener's first (M11.4).
+	// B splices to A's node: the stream is A's listener's first.
 	tg, err := b.Mesh.Resolve(admin, mesh.ShortPrefix+"gpu")
 	if err != nil {
 		t.Fatalf("B resolves A's node: %v", err)
@@ -184,7 +184,7 @@ func TestNoEdgeAddrNoListener(t *testing.T) {
 }
 
 // A wildcard inter-edge address stops startup: the listener is
-// unauthenticated by design (M11-D2), so it binds only a given address.
+// unauthenticated by design, so it binds only a given address.
 func TestEdgeAddrWildcardRefused(t *testing.T) {
 	mr := miniredis.RunT(t)
 	for _, addr := range []string{"0.0.0.0:7443", "[::]:7443", ":7443"} {
@@ -205,7 +205,7 @@ func TestEdgeAddrNeedsRedis(t *testing.T) {
 	}
 }
 
-// auto with the local store stops startup too (M11-D24, M11-D26), before
+// auto with the local store stops startup too, before
 // any interface is read.
 func TestEdgeAddrAutoNeedsRedis(t *testing.T) {
 	_, err := New(Config{RoomsDir: t.TempDir(), EdgeAddr: "auto", Public: "tunn.sh"})

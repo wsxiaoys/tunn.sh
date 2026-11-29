@@ -14,9 +14,9 @@ import (
 	"tunn.sh/internal/store"
 )
 
-// redisLinks keeps links in a Redis shared by every edge (PLAN-M10 §2.1,
-// M10.3), so the admin TUI that mints a link and the browser or machine that
-// claims it may be on different edges:
+// redisLinks keeps links in a Redis shared by every edge, so the admin TUI
+// that mints a link and the browser or machine that claims it may be on
+// different edges:
 //
 //	tunn:pair:<secret>  the link as JSON (redisLink), EX its TTL
 //
@@ -30,7 +30,7 @@ import (
 //
 // The claimer waits by re-reading the link: whenever watch fires and at
 // least every poll. An approval adds a member, which every edge sees as the
-// ordinary room.changed event (M10-D12) — the mesh's Watch fires on it, so
+// ordinary room.changed event — the mesh's Watch fires on it, so
 // the claiming edge re-reads at once; there is no pairing-specific event. A
 // denial or cancel changes no room, and pub/sub is best-effort, so the poll
 // bounds how late a claimer learns any decision.

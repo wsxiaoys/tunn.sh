@@ -1,7 +1,8 @@
 # M-edge-network — Multi-Host Global Edge Network
 
-Status: **complete** (2026-11-28). Phases 0–4 shipped — Phase 1 as M9, Phase 2
-as M10, Phase 3 as PLAN-M11, Phase 4 as the four-region rollout below. There is
+Status: **complete** (2026-11-28). Phases 0–4 shipped — Phase 1 the room store, Phase 2
+the mesh control plane, Phase 3 the inter-edge splice, Phase 4 the four-region
+rollout below. There is
 no Phase 5: P2P was dropped. Archived as the record; the text below is the
 roadmap as it was planned, annotated with what landed.
 
@@ -80,7 +81,7 @@ Unlike HTTP (`307 Redirect` / `fly-replay`), **SSH has no redirect mechanism**.
 Once `openssh` completes the outer SSH handshake with Edge A and requests
 `direct-tcpip` for `<name>`, Edge A must serve that stream itself.
 
-Earlier notes (the M2 plan, §8) mentioned a
+Earlier notes (§8) mentioned a
 *room-aware router*, which is less attractive here:
 
 - On port 22 there is no Host/SNI header before SSH auth — an edge already has
@@ -237,8 +238,6 @@ Each phase leaves `tunn.sh` working and deployable.
 
 ### Phase 1: Externalize Durable State (`internal/store`)
 
-*(planned in [`PLAN-M9.md`](PLAN-M9.md).)*
-
 - Implement the distributed `Store` backend (per chosen option in §3) with
   atomic `byKey` uniqueness, `CreateRoom`, `NameFromHost`, and member
   mutations.
@@ -246,8 +245,6 @@ Each phase leaves `tunn.sh` working and deployable.
 - Remove the `/data` volume dependency from the deployment config once migrated.
 
 ### Phase 2: Cluster Directory, Event Bus & Distributed Pairing
-
-*(planned in [`PLAN-M10.md`](PLAN-M10.md).)*
 
 - Implement node lease registration (`edge_id`, `edge_addr`, `epoch`, metadata,
   TTL ~30s refreshed every ~10s, deleted on clean disconnect).
@@ -293,16 +290,16 @@ which had nothing.
   failed — the holding edge (`sjc`) ran the splice re-check `Store.Lookup`
   against the `nrt` Redis, got `(i/o timeout)`, and answered `unavailable`, so
   the caller saw `channel 0: open failed: connect failed: the room directory is
-  unavailable; try again shortly`. That is fail-closed and honest (M11-D29) but
+  unavailable; try again shortly`. That is fail-closed and honest but
   a hard user-visible failure. **Fixed** by a bounded retry of the read
   (PR #44, `readWithRetry` in `internal/store/redis.go`): every store read
   (`Redis.Lookup`, `Redis.Room`, `Cache.currentRev`) gets 3 attempts with
   growing per-attempt budgets (1 s, 2 s, 3 s) and jittered waits between
   them, retrying only a Redis that did not answer, never a miss or an error
-  reply; the boot `Ping` uses it too (PR #47). It stays fail-closed
-  (M11-D29): a Redis silent through all three attempts still answers
+  reply; the boot `Ping` uses it too (PR #47). It stays fail-closed:
+  a Redis silent through all three attempts still answers
   `unavailable`, now at ~6.5 s instead of 10 s. Details in
-  [`BACKLOG.md`](../BACKLOG.md#redis-control-plane-retry-policy-plan-m11-follow-up).
+  [`BACKLOG.md`](../BACKLOG.md#redis-control-plane-retry-policy).
 - **Multi-region is not a speed-up for the operator's own pair.** Singapore-VPN
   ↔ California measured **no change** (about 3.2–3.4 s per connect before and
   after), because `nrt` already sits near the great circle. The honest wins are
@@ -365,14 +362,12 @@ Benefits of this split:
    (§3).
 2. **Presence & byte counters:** *Settled* — presence is edge-local and
    event-driven, rebuilt from the leases on (re)subscribe; byte counters stay
-   local and advisory ([`PLAN-M10.md`](PLAN-M10.md) M10-D8,
-   [`PLAN-M11.md`](PLAN-M11.md) M11-D27).
+   local and advisory.
 3. **Inter-edge auth:** *Answered (2026-11-27)* — Fly 6PN network isolation
    alone, **without** a shared secret; edges trust the network, no mTLS. A
    splice is authorized by the room (`Allowed`, re-checked by the holding
    edge), not by the hop; 6PN is org-scoped, so any org machine can reach the
-   listener. Multi-edge is Fly-dependent for now. See
-   [`PLAN-M11.md`](PLAN-M11.md) M11-D1/D2.
+   listener. Multi-edge is Fly-dependent for now.
 4. **Initial region footprint:** *Answered (2026-11-27)* — **four regions, one
    machine each: `fra`, `sin`, `nrt`, `sjc`**, rolled out 2026-11-27. `sin` is
    the operator's own egress PoP (a mainland-China laptop behind a Singapore

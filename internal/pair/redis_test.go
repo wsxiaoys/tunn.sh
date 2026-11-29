@@ -239,7 +239,7 @@ func TestRedisNodeInvite(t *testing.T) {
 }
 
 // An approval wakes the claimer through the change feed (the room.changed
-// event, M10-D12), without waiting for a poll.
+// event), without waiting for a poll.
 func TestRedisApprovalWakesClaimer(t *testing.T) {
 	mr := miniredis.RunT(t)
 	changed := make(chan struct{})

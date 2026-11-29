@@ -1,7 +1,7 @@
 import type { Node } from "./proto/webproto";
 
 // Session managers that survive a dropped connection: reconnecting attaches
-// to the same session. tunn.sh keeps no terminal state of its own (M3-D1);
+// to the same session. tunn.sh keeps no terminal state of its own;
 // persistence is the muxer's job.
 const MUXERS = new Set(["herdr", "tmux", "zellij", "rex", "screen", "dtach", "abduco"]);
 

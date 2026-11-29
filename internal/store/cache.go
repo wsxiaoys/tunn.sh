@@ -11,11 +11,11 @@ import (
 )
 
 // cacheMaxRooms caps the rooms one edge keeps in RAM. It is a memory guard,
-// not a tuning knob: the least recently used room goes first (PLAN-M11 §5.5).
+// not a tuning knob: the least recently used room goes first.
 const cacheMaxRooms = 1024
 
-// Cache is an edge's RAM cache in front of the Redis store (PLAN-M11 §5,
-// M9.2b). It caches rooms by id at their revision, plus a key → room index
+// Cache is an edge's RAM cache in front of the Redis store. It caches rooms by
+// id at their revision, plus a key → room index
 // derived from the cached rooms' members — never from tunn:key: reads on
 // their own, so the index cannot disagree with the rooms it points into.
 // Mutations go straight to the Redis store; the room each one commits is
@@ -28,7 +28,7 @@ const cacheMaxRooms = 1024
 //   - Lookup is what every grant reads (Mesh.Resolve, the web sign-in, the
 //     SSH front door, the TUI and commands), so it revalidates: one
 //     HGET tunn:rooms <id> compared to the cached revision, and a read
-//     through on any mismatch (M11-D18). A key the cache does not index is
+//     through on any mismatch. A key the cache does not index is
 //     always read through: there is no negative caching, so a device just
 //     approved on another edge is found at once.
 //

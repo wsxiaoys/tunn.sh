@@ -25,7 +25,7 @@ func testCallerSession(c *callerSessions, room, caller, node string) *atomic.Boo
 }
 
 // A room change re-runs the admitting predicate for the room's caller
-// sessions (M11-D30) and closes exactly those it no longer admits: the
+// sessions and closes exactly those it no longer admits: the
 // caller revoked, the caller downgraded, the node no longer reachable to
 // it, the room closed.
 func TestCallerSessionsRecheckOnRoomChange(t *testing.T) {
@@ -105,7 +105,7 @@ func (unavailableStore) Lookup(string) (store.Room, store.Member, bool, error) {
 }
 
 // A re-check that cannot read the store closes nothing: an outage is no
-// answer about the caller (M11-D29, M11-D30).
+// answer about the caller.
 func TestCallerSessionsRecheckKeepsSessionsOnOutage(t *testing.T) {
 	c := newCallerSessions(unavailableStore{})
 	s := testCallerSession(c, "room", testKey(t), testKey(t))
@@ -132,7 +132,7 @@ func TestCallerSessionsRemove(t *testing.T) {
 // testSweepInterval is the sweep interval the tests inject.
 const testSweepInterval = 20 * time.Millisecond
 
-// The sweep is the bound behind the event path (M11-D30): a session whose
+// The sweep is the bound behind the event path: a session whose
 // caller is revoked with no notification delivered at all — as when it was
 // registered after a revocation's notification took its snapshot — is
 // closed by the next sweep, and an admitted session is left alone. (This is

@@ -62,7 +62,7 @@ func main() {
 	}
 
 	// Pin the identity and define `Host tunn.sh+*` in ~/.ssh/config so the
-	// skill's short `ssh tunn.sh+<name>` form works for a tool (M5.2, M8).
+	// skill's short `ssh tunn.sh+<name>` form works for a tool (M8).
 	if _, err := node.InstallSSHConfig(cfg); err != nil {
 		fmt.Fprintln(os.Stderr, "tunn.sh: ssh config:", err)
 	}

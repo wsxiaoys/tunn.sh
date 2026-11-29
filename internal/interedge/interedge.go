@@ -1,14 +1,14 @@
-// Package interedge is the transport between edges (PLAN-M11 §2.2): a
+// Package interedge is the transport between edges: a
 // listener on this edge's private inter-edge address and a pool of yamux
 // sessions dialed to the other edges, one per peer.
 //
 // Every TCP connection starts with a hello exchange, one JSON line each way:
 // the dialer sends {version, edge}, the listener answers with its own, then
 // the connection carries a yamux session (dialer = client). The hello is
-// informational, never authentication (M11-D1/D2): the version makes a
+// informational, never authentication: the version makes a
 // mixed-version roll fail cleanly, the edge id names the peer in logs. The
 // private network is the trust boundary, and a splice is authorized by the
-// holding edge's own Allowed re-check (M11-D9).
+// holding edge's own Allowed re-check.
 package interedge
 
 import (
@@ -37,7 +37,7 @@ const (
 	// keepAliveInterval detects a dead peer, as Mesh.Serve does on a node
 	// tunnel, so its pooled session is discarded and redialed.
 	keepAliveInterval = 20 * time.Second
-	// streamWindow is the inter-edge yamux stream window (M11-D20): a
+	// streamWindow is the inter-edge yamux stream window: a
 	// tunable constant, not a design decision. A stream's throughput is at
 	// most window/RTT, and yamux's 256 KB default would cap a cross-region
 	// splice at ~1.7 MB/s; 4 MB allows ~27 MB/s at 150 ms.
@@ -103,9 +103,9 @@ func yamuxConfig() *yamux.Config {
 	return cfg
 }
 
-// CheckAddr validates an inter-edge address (M11-D5): HOST:PORT, bound and
+// CheckAddr validates an inter-edge address: HOST:PORT, bound and
 // advertised verbatim. The listener has no app-layer authentication
-// (M11-D2), so a wildcard host is refused: it would expose the listener on
+// so a wildcard host is refused: it would expose the listener on
 // every interface, far past the private network. Port 0 is refused too: an
 // ephemeral port could not be advertised verbatim.
 func CheckAddr(addr string) error {
@@ -123,14 +123,14 @@ func CheckAddr(addr string) error {
 }
 
 // Auto is the inter-edge address setting that means "this machine's own
-// address" (M11-D26): one fleet-wide value, resolved at boot by ResolveAddr.
+// address": one fleet-wide value, resolved at boot by ResolveAddr.
 const Auto = "auto"
 
 // AutoPort is the port an Auto address binds and advertises.
 const AutoPort = 7443
 
 // ResolveAddr returns the inter-edge address to bind and advertise for the
-// setting addr: addr itself, unless it is Auto (M11-D26). Auto resolves to
+// setting addr: addr itself, unless it is Auto. Auto resolves to
 // the host's single unique-local IPv6 address (fc00::/7, an IANA range) on
 // AutoPort, taken from interfaceAddrs
 // (net.InterfaceAddrs outside tests). Loopback, link-local and IPv4

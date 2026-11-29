@@ -13,7 +13,7 @@ import (
 	"tunn.sh/internal/pair"
 )
 
-// WithPairing enables node invites (M7) and browser pairing:
+// WithPairing enables node invites and browser pairing:
 // the registry serves both and does not depend on the relay. Device links
 // are formatted by link (the page URL with the secret in its #fragment);
 // the invite dialog formats the join command itself. Browser pairing is

@@ -75,7 +75,7 @@ type Server struct {
 	Pair *pair.Registry
 	// InterEdge listens on Config.EdgeAddr and serves splices to the nodes
 	// this edge holds; Peers dials the other edges for splices to theirs
-	// (PLAN-M11 §2.2). Both nil without an inter-edge address.
+	// Both nil without an inter-edge address.
 	InterEdge *interedge.Listener
 	Peers     *interedge.Pool
 	EdgeAddr  string // the inter-edge address peers see: Config.EdgeAddr, or what "auto" resolved to ("" = none)
@@ -98,18 +98,18 @@ type live struct {
 	pair      *pair.Registry
 	interEdge *interedge.Listener // nil without Config.EdgeAddr
 	peers     *interedge.Pool     // nil without Config.EdgeAddr
-	edgeAddr  string              // Config.EdgeAddr, resolved (M11-D26)
+	edgeAddr  string              // Config.EdgeAddr, resolved
 	desc      string              // the choice, for the startup log
 }
 
 // openLive picks the store, mesh and pairing together by the one switch,
-// RedisURL (PLAN-M10 §2): all on the Redis at RedisURL, sharing one client,
+// RedisURL: all on the Redis at RedisURL, sharing one client,
 // or all local (rooms on RoomsDir). So a partial config cannot arise; an
 // unreachable Redis fails here.
 //
 // With RedisURL, EdgeAddr also starts the inter-edge listener and the peer
-// pool (PLAN-M11 M11-D5); "auto" resolves to this host's own address
-// first (M11-D26). EdgeAddr without RedisURL is refused, "auto" included:
+// pool; "auto" resolves to this host's own address
+// first. EdgeAddr without RedisURL is refused, "auto" included:
 // with no shared directory there is no peer, so the address could only
 // fail silently.
 func openLive(cfg Config) (live, error) {
@@ -144,7 +144,7 @@ func openLive(cfg Config) (live, error) {
 		lv.mesh = mesh.NewRedis(ctx, st, c, edgeID, edgeAddr, cfg.EdgeRegion)
 		if edgeAddr != "" {
 			// Every stream another edge opens here is a splice to a node
-			// this edge holds (PLAN-M11 §2.2).
+			// this edge holds.
 			lv.interEdge, err = interedge.Listen(edgeAddr, edgeID, lv.mesh.ServeSplice)
 			lv.peers = lv.mesh.Peers()
 		}
@@ -155,7 +155,7 @@ func openLive(cfg Config) (live, error) {
 		}
 		_ = stop // the mesh runs until the process exits
 		// A claimer waits on the mesh's change feed: an approval adds a
-		// member, a room.changed from whichever edge approved (M10-D12).
+		// member, a room.changed from whichever edge approved.
 		lv.pair = pair.NewRedis(c, lv.mesh.Watch)
 		lv.desc = "redis (edge " + edgeID + ")"
 		if cfg.EdgeRegion != "" {
@@ -175,7 +175,7 @@ func openLive(cfg Config) (live, error) {
 // plus a random suffix: unique per process even when two edges share a
 // host, and it need not survive a restart, as an edge's leases are
 // ephemeral. Its inter-edge address is not derived from the hostname; it is
-// Config.EdgeAddr (PLAN-M11 M11-D5, M11-D26).
+// Config.EdgeAddr.
 func edgeIdentity() string {
 	host, err := os.Hostname()
 	if err != nil || host == "" {
@@ -455,7 +455,7 @@ func (s *Server) writeHelp(w io.Writer) {
 type connectOpts struct {
 	daemon bool
 	shell  string
-	code   string // invite code (M7); server-only, never forwarded to the node
+	code   string // invite code; server-only, never forwarded to the node
 }
 
 // parseConnectArgs parses `connect …` from the raw SSH exec string. ssh
@@ -662,7 +662,7 @@ func (s *Server) handleDirectTCPIP(_ *ssh.Server, _ *gossh.ServerConn, nc gossh.
 		return
 	}
 	// Resolve, then open and confirm the stream before accepting the
-	// channel (PLAN-M11 M11-D8): a node held by another edge is reached
+	// channel: a node held by another edge is reached
 	// through the splice, and every failure is a reject with the same
 	// codes as on one edge.
 	t, stream, err := s.openTarget(key, d.DestAddr)
@@ -681,7 +681,7 @@ func (s *Server) handleDirectTCPIP(_ *ssh.Server, _ *gossh.ServerConn, nc gossh.
 	}
 	go gossh.DiscardRequests(reqs)
 	// This edge granted the session, so it ends it when a room change
-	// revokes the grant (M11-D30).
+	// revokes the grant.
 	pk, _ := ctx.Value(ssh.ContextKeyPublicKey).(ssh.PublicKey)
 	remove := s.callers.add(t.Room(), &callerSession{
 		caller: key, node: t.NodeKey(), fingerprint: fingerprint(pk),
