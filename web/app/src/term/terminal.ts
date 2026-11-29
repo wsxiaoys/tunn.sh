@@ -1,4 +1,4 @@
-// The terminal widget behind one small interface (PLAN-M4 §6): wterm's DOM
+// The terminal widget behind one small interface: wterm's DOM
 // renderer with libghostty's VT core (@wterm/ghostty). If the Ghostty WASM
 // can't load, wterm's built-in core is used. Swapping in ghostty-web or
 // xterm.js later only touches this file.

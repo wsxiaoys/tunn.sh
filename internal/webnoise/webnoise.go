@@ -1,4 +1,4 @@
-// Package webnoise is the web terminal's end-to-end channel (PLAN-M4 §6):
+// Package webnoise is the web terminal's end-to-end channel:
 // Noise_IK_25519_ChaChaPoly_SHA256 between a paired browser (initiator, its
 // device key) and a node (responder, its SSH host key), both Ed25519 keys
 // used in their X25519 form.

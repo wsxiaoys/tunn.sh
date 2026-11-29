@@ -40,7 +40,7 @@ const shellWord = (p: string) => (/^[\w@%+=:,./-]+$/.test(p) ? p : `'${p.replace
 const storedFont = () => Number(localStorage.getItem(FONT_KEY)) || 0;
 const dim = (s: string) => enc.encode(`\r\n\x1b[2m${s}\x1b[0m\r\n`);
 
-/** One node, full screen: a single end-to-end terminal (PLAN-M4 §5–6). */
+/** One node, full screen: a single end-to-end terminal. */
 export function Terminal(p: { name: string; room: Msg; device: Device; relay: string; live: boolean }) {
   const el = useRef<HTMLDivElement>(null);
   const widget = useRef<Widget | null>(null);

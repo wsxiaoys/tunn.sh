@@ -325,7 +325,7 @@ func TestOriginAllowlist(t *testing.T) {
 	}
 }
 
-// TestRootByHost: the apex gets the landing page (PLAN-M6), any other host
+// TestRootByHost: the apex gets the landing page, any other host
 // (relay.tunn.sh) the plain-text pointer to the app.
 func TestRootByHost(t *testing.T) {
 	h := New(Config{}).Handler()

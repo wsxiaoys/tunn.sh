@@ -97,7 +97,7 @@ func (s *innerServer) setKeys(lines []string) {
 	}
 }
 
-// serveStream dispatches a server-opened stream on its header (PLAN-M4 §6).
+// serveStream dispatches a server-opened stream on its header.
 func (s *innerServer) serveStream(c net.Conn) {
 	_ = c.SetReadDeadline(time.Now().Add(30 * time.Second))
 	h, err := proto.ReadStreamHeader(c)

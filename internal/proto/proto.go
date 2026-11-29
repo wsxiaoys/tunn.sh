@@ -6,7 +6,7 @@
 // on it. Every later stream is opened by tunn.sh, starts with a one-line JSON
 // stream header naming its kind, and then carries one opaque, end-to-end
 // encrypted session: an inner SSH connection (a `ssh -J` caller) or a Noise
-// session from a paired browser (a web terminal, PLAN-M4 §6).
+// session from a paired browser (a web terminal).
 //
 // This package must stay dependency-free: it is linked into the tiny static
 // `tunn` client.

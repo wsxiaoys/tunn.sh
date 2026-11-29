@@ -3,7 +3,7 @@
   "private": true,
   "version": "0.0.0",
   "type": "module",
-  "description": "app.tunn.sh — the browser side of tunn.sh (PLAN-M4)",
+  "description": "app.tunn.sh — the browser side of tunn.sh",
   "scripts": {
     "dev": "vite",
     "build": "tsc --noEmit && vite build",

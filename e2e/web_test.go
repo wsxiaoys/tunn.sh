@@ -32,7 +32,7 @@ func (m *mesh) browser() webclient.Device {
 	return webclient.Device{Key: *k.(*ed25519.PrivateKey), Relay: fmt.Sprintf("ws://127.0.0.1:%d", m.web), Origin: webOrigin}
 }
 
-// The browser path end to end with real binaries (PLAN-M4 M4.1/M4.2): a
+// The browser path end to end with real binaries: a
 // paired browser signs in, sees the room live, and runs a command in a
 // Noise web terminal on a node — while its key is useless at the SSH door.
 func TestBrowser(t *testing.T) {

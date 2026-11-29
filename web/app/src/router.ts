@@ -2,7 +2,7 @@ import { useEffect, useState } from "preact/hooks";
 
 // Two routes: "/" (node list) and "/n/<node>" (that node's terminal).
 // Real paths, so a node is a bookmark and ⌘-click opens it in a new tab;
-// the browser is the tab manager (PLAN-M4 §5).
+// the browser is the tab manager.
 
 export function nodePath(name: string): string {
   return "/n/" + encodeURIComponent(name);

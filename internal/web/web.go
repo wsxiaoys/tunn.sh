@@ -1,10 +1,10 @@
-// Package web is relay.tunn.sh (PLAN-M4): the browser side of the tunn.sh
+// Package web is relay.tunn.sh: the browser side of the tunn.sh
 // server. Paired browsers ("devices") sign in with their own Ed25519 key on
 // every WebSocket, get the room's state live, and open web terminals whose
 // Noise ciphertext is relayed to nodes unread.
 //
 // The app (app.tunn.sh) is not served here (M4-D4); only the static landing
-// page for the apex, tunn.sh (PLAN-M6). There are no cookies; the Origin
+// page for the apex, tunn.sh. There are no cookies; the Origin
 // header is checked against an allowlist.
 //
 // This package must not import a Noise implementation: the relay can't
@@ -96,7 +96,7 @@ func (s *Server) root(w http.ResponseWriter, r *http.Request) {
 	_, _ = w.Write([]byte("relay.tunn.sh — open https://app.tunn.sh\n"))
 }
 
-// siteHost is the apex: its root is the landing page (PLAN-M6), every other
+// siteHost is the apex: its root is the landing page, every other
 // host's root is the relay's pointer to the app.
 const siteHost = "tunn.sh"
 
@@ -172,7 +172,7 @@ type errSignIn struct {
 
 func (e *errSignIn) Error() string { return e.err.Error() }
 
-// signIn runs the challenge (PLAN-M4 §3): the browser signs
+// signIn runs the challenge: the browser signs
 // SignInMessage(nonce, origin) with its device key. With a pairing token and
 // pairing (the control socket), an unknown key waits for the admin's
 // approval in the TUI; the socket then reads nothing more, and the returned
@@ -372,7 +372,7 @@ func (s *Server) control(w http.ResponseWriter, r *http.Request) {
 	}
 }
 
-// RoomView is the room snapshot a member sees (PLAN-M4 §5): the nodes it can
+// RoomView is the room snapshot a member sees: the nodes it can
 // reach, filtered like `info`, metadata only.
 func RoomView(room store.Room, me store.Member, online []mesh.NodeInfo, jump string) webproto.Msg {
 	on := map[string]mesh.NodeInfo{}

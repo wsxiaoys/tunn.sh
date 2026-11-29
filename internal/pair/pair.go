@@ -1,5 +1,5 @@
 // Package pair holds the one-time secrets an admin creates in the TUI: browser
-// pairing links (PLAN-M4 §4) and node invite codes (PLAN-M7). A browser or a
+// pairing links and node invite codes (PLAN-M7). A browser or a
 // machine claims one, waits, and the admin then approves or denies it in the
 // TUI.
 //
