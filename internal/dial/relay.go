@@ -8,6 +8,7 @@ import (
 	"io"
 	"os/exec"
 	"strings"
+	"sync"
 	"time"
 
 	"tunn.sh/internal/proto"
@@ -19,11 +20,11 @@ import (
 // 1Password, FIDO2 and ~/.ssh/config; the embedded app bridge implements it
 // in-process with golang.org/x/crypto/ssh (RelayClient), which cannot exec.
 //
-// It is a two-method seam on purpose: everything the race needs from the relay
-// is "open the signaling channel" and "open the fallback stream". The direct
-// link itself (STUN, punch probes, the QUIC race) stays entirely in this
-// package, so the transport never sees candidate addresses or the pinned node
-// host key.
+// It is a three-method seam on purpose: everything the race needs from the
+// relay is "open the signaling channel", "open the fallback stream" and "ask
+// the relay to pair me with an in-room peer". The direct link itself (STUN,
+// punch probes, the QUIC race) stays entirely in this package, so the transport
+// never sees candidate addresses or the pinned node host key.
 type RelayTransport interface {
 	// StartPunch begins the relay-authenticated punch signaling channel to the
 	// target. It returns once the channel is opening, without sending the
@@ -33,6 +34,14 @@ type RelayTransport interface {
 	// DialRelay opens the relay fallback byte stream to the target's inner ssh
 	// port and blocks until the path is ready, or fails.
 	DialRelay(ctx context.Context) (duplex, error)
+	// Relay runs the in-room peer-relay signaling (`ssh <relay> relay <target>`)
+	// on the relay-authenticated path: the caller offers its own candidates and
+	// the relay answers the in-room relays it may race (their candidates, host
+	// keys and one-time tokens). A room with no eligible relay answers with
+	// !OK after a single round trip, so the caller can skip its peer-relay
+	// window and fall straight back to the central relay. It carries no key
+	// material and never touches the relay's data plane.
+	Relay(ctx context.Context, req proto.RelayReq) (proto.RelayResp, error)
 }
 
 // resumeFallbackTransport is implemented by a RelayTransport that can open its
@@ -48,6 +57,27 @@ type resumeFallbackTransport interface{ SetResumeFallback(bool) }
 type RelayPunch interface {
 	Exchange(req proto.PunchReq) (proto.PunchResp, error)
 	Close() error
+}
+
+// syncBuffer is an io.Writer over a bytes.Buffer guarded by a mutex. ssh (the
+// exec.Cmd stderr copier and the x/crypto/ssh session stderr) writes to it from
+// a goroutine, so reading the captured diagnostics back while the session may
+// still be live needs synchronization.
+type syncBuffer struct {
+	mu sync.Mutex
+	b  bytes.Buffer
+}
+
+func (s *syncBuffer) Write(p []byte) (int, error) {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	return s.b.Write(p)
+}
+
+func (s *syncBuffer) String() string {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	return s.b.String()
 }
 
 // ── desktop transport: stock ssh ────────────────────────────────────────────
@@ -95,7 +125,7 @@ func (t *sshCLI) StartPunch(ctx context.Context) (RelayPunch, error) {
 		cancel()
 		return nil, err
 	}
-	errb := &bytes.Buffer{}
+	errb := &syncBuffer{}
 	cmd.Stderr = errb
 	if err := cmd.Start(); err != nil {
 		cancel()
@@ -111,7 +141,7 @@ type sshPunch struct {
 	cancel context.CancelFunc
 	stdin  io.WriteCloser
 	stdout io.ReadCloser
-	errb   *bytes.Buffer
+	errb   *syncBuffer
 }
 
 func (p *sshPunch) Exchange(req proto.PunchReq) (proto.PunchResp, error) {
@@ -142,6 +172,54 @@ func (p *sshPunch) Close() error {
 	}
 	go func() { _ = p.cmd.Wait() }()
 	return nil
+}
+
+// relaySignalTimeout bounds the peer-relay signaling exchange (ssh).
+const relaySignalTimeout = 8 * time.Second
+
+// Relay runs `ssh [opts] <host> relay <target>` over the same ControlMaster the
+// punch and fallback share (zero extra handshake): it writes one RelayReq line
+// and reads one RelayResp line. A relay that answers on stderr and exits (a
+// resolve failure with no line) surfaces that message as the error.
+func (t *sshCLI) Relay(ctx context.Context, req proto.RelayReq) (proto.RelayResp, error) {
+	rctx, cancel := context.WithTimeout(ctx, relaySignalTimeout)
+	args := t.relaySignalArgs()
+	cmd := exec.CommandContext(rctx, t.sshCmd[0], append(append([]string(nil), t.sshCmd[1:]...), args...)...)
+	stdin, err := cmd.StdinPipe()
+	if err != nil {
+		cancel()
+		return proto.RelayResp{}, err
+	}
+	stdout, err := cmd.StdoutPipe()
+	if err != nil {
+		cancel()
+		return proto.RelayResp{}, err
+	}
+	errb := &syncBuffer{}
+	cmd.Stderr = errb
+	if err := cmd.Start(); err != nil {
+		cancel()
+		return proto.RelayResp{}, err
+	}
+	defer func() {
+		cancel()
+		if cmd.Process != nil {
+			_ = cmd.Process.Kill()
+		}
+		go func() { _ = cmd.Wait() }()
+	}()
+	var resp proto.RelayResp
+	if werr := proto.WriteRelayLine(stdin, req); werr != nil {
+		return resp, werr
+	}
+	_ = stdin.Close()
+	err = proto.ReadRelayLine(stdout, &resp)
+	if err != nil {
+		if msg := strings.TrimSpace(errb.String()); msg != "" {
+			return resp, errors.New(msg)
+		}
+	}
+	return resp, err
 }
 
 // DialRelay starts the relay fallback (`ssh -W`) and blocks until the path is
@@ -230,6 +308,13 @@ func (t *sshCLI) relayArgs() []string {
 		dest = proto.ResumeTargetPrefix + dest
 	}
 	return append(t.baseArgs(false), "-W", dest+":"+t.port, host)
+}
+
+// relaySignalArgs builds `ssh [opts] <host> relay <target>` (remote command
+// after the host, like punch).
+func (t *sshCLI) relaySignalArgs() []string {
+	host, _ := splitRelay(t.relay)
+	return append(t.baseArgs(true), host, "relay", t.target)
 }
 
 // controlPath is the ControlMaster socket both ssh invocations share.
