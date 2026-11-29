@@ -490,7 +490,9 @@ func TestMesh(t *testing.T) {
 		if len(byName) != 3 || !byName["gpu"].Online || !byName["mac"].Online || byName["node-auto"].Online {
 			t.Fatalf("admin nodes: %+v", out.Nodes)
 		}
-		if gpu := byName["gpu"]; gpu.Platform != "linux/amd64" || gpu.Note != "gpu: training" ||
+		// gpu is a node this test starts on the host, so its reported
+		// platform is the host's, not one fixed at write time (linux/amd64).
+		if gpu := byName["gpu"]; gpu.Platform != runtime.GOOS+"/"+runtime.GOARCH || gpu.Note != "gpu: training" ||
 			gpu.HostKey == "" || !gpu.Reachable {
 			t.Fatalf("admin gpu: %+v", gpu)
 		}
