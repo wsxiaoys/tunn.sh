@@ -108,7 +108,7 @@ func (m *mesh) join(id, code string) *syncBuf {
 	m.t.Helper()
 	log := &syncBuf{}
 	m.logs[id] = log
-	cmd := exec.Command("sh", "-c", fmt.Sprintf("ssh -F %s %s connect --code %s | sh", m.cfg[id], host, code))
+	cmd := exec.Command("sh", "-c", fmt.Sprintf("ssh -F %s %s connect --code %s --no-daemon | sh", m.cfg[id], host, code))
 	cmd.Env = append(os.Environ(),
 		"TUNN_SSH=ssh -F "+m.cfg[id],
 		"TUNN_CACHE="+filepath.Join(m.dir, "cache-"+id),
@@ -283,7 +283,7 @@ func TestInviteCancel(t *testing.T) {
 func TestInviteUnknownCode(t *testing.T) {
 	m := newMesh(t)
 	out, err := exec.Command("sh", "-c",
-		fmt.Sprintf("ssh -F %s %s connect --code ZZZZZ-ZZZZZ | sh", m.cfg["stranger"], host)).CombinedOutput()
+		fmt.Sprintf("ssh -F %s %s connect --code ZZZZZ-ZZZZZ --no-daemon | sh", m.cfg["stranger"], host)).CombinedOutput()
 	if err == nil || !strings.Contains(string(out), "invalid, expired or already used") {
 		t.Fatalf("unknown code: %v\n%s", err, out)
 	}

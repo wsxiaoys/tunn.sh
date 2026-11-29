@@ -7,16 +7,19 @@
 // ssh-config half of the room's two served installers; internal/skill serves
 // the agent skill the same way, with `ssh tunn.sh skill | sh`.
 //
-// The `Host <relay>+*` entry has two modes. The default `ProxyJump` needs
-// nothing installed and works on any machine; the `--dial` mode writes a
-// `ProxyCommand` that runs the tunn client's `dial` agent (LAN direct with a
-// relay fallback), degrading to a plain `ssh -W` when that binary is absent,
-// for machines that have the client. `tunn connect` installs `--dial` mode,
-// because a node already has `$cache/tunn`.
+// The `Host <relay>+*` entry has two modes. The default (what `ssh-config`
+// and `tunn connect` install) writes a `ProxyCommand` that runs the tunn
+// client's `dial` agent (LAN direct with a relay fallback), degrading to a
+// plain `ssh -W` when that binary is absent. The opt-out `--no-dial` mode
+// writes a `ProxyJump`, which needs nothing installed and works on any
+// machine. `tunn connect` installs the dial mode, because a node already has
+// `$cache/tunn`.
 package sshconfig
 
 import (
 	"fmt"
+	"os"
+	"path/filepath"
 	"strings"
 )
 
@@ -35,7 +38,7 @@ func Block(relay, port, identity string) string {
 	return block(relay, port, identity, "  ProxyJump "+relay+"\n")
 }
 
-// DialBlock is Block with the `--dial` mode: `Host <relay>+*` carries a
+// DialBlock is the default (dial) mode: `Host <relay>+*` carries a
 // ProxyCommand that runs the tunn `dial` agent (LAN direct with a relay
 // fallback) when `$cache/tunn` is present, and degrades to a plain
 // `ssh -W %h:%p <relay>` when it is not — so the block stays safe even on a
@@ -65,7 +68,7 @@ func block(relay, port, identity, hostLine string) string {
 	return b.String()
 }
 
-// proxyCommand is the --dial ProxyCommand value. OpenSSH substitutes %h / %p
+// proxyCommand is the dial ProxyCommand value. OpenSSH substitutes %h / %p
 // and runs it through the user's shell; the inner sh positions them as $1/$2.
 // The guard execs the tunn agent when `$cache/tunn` is executable, else falls
 // back to `ssh -W` (what ProxyJump does anyway), so a missing binary is never
@@ -91,6 +94,91 @@ func Replace(existing, block string) string {
 		return block
 	}
 	return existing + "\n\n" + block
+}
+
+// Refresh rewrites the managed block in the ssh config at path with a fresh
+// DialBlock (dial is the default mode), replacing the old block in place. It
+// preserves any IdentityFile and Port lines found inside the OLD managed
+// block, so a dual-role node+caller machine keeps the identity and port a
+// `tunn connect` pinned for it. When the managed block is absent it is a
+// no-op: (false, nil). The file is written through a unique temp file in the
+// same directory and renamed into place (atomic, mode 0600).
+func Refresh(path, relay string) (changed bool, err error) {
+	b, err := os.ReadFile(path)
+	if err != nil {
+		if os.IsNotExist(err) {
+			return false, nil
+		}
+		return false, err
+	}
+	existing := string(b)
+	start := strings.Index(existing, BlockStart)
+	if start < 0 {
+		return false, nil
+	}
+	end := strings.Index(existing, BlockEnd)
+	if end < start {
+		return false, nil
+	}
+	oldBlock := existing[start : end+len(BlockEnd)]
+	port, identity := blockIdentity(oldBlock)
+	next := Replace(existing, DialBlock(relay, port, identity))
+	if next == existing {
+		return false, nil
+	}
+	if err := writeAtomic(path, []byte(next)); err != nil {
+		return false, err
+	}
+	return true, nil
+}
+
+// blockIdentity extracts the Port and IdentityFile values from a rendered
+// managed block, so Refresh can carry them into the new block. Empty when the
+// old block pinned neither.
+func blockIdentity(block string) (port, identity string) {
+	for _, line := range strings.Split(block, "\n") {
+		t := strings.TrimSpace(line)
+		if v, ok := strings.CutPrefix(t, "Port "); ok && port == "" {
+			port = strings.TrimSpace(v)
+		}
+		if v, ok := strings.CutPrefix(t, "IdentityFile "); ok && identity == "" {
+			identity = strings.TrimSpace(v)
+		}
+	}
+	return port, identity
+}
+
+// writeAtomic writes b to path through a unique temp file in the same
+// directory, then renames it into place (atomic). The file is mode 0600, the
+// mode an ssh config should have.
+func writeAtomic(path string, b []byte) error {
+	dir := filepath.Dir(path)
+	if err := os.MkdirAll(dir, 0o700); err != nil {
+		return err
+	}
+	f, err := os.CreateTemp(dir, "config.*.tmp")
+	if err != nil {
+		return err
+	}
+	tmp := f.Name()
+	if _, err := f.Write(b); err != nil {
+		f.Close()
+		os.Remove(tmp)
+		return err
+	}
+	if err := f.Close(); err != nil {
+		os.Remove(tmp)
+		return err
+	}
+	if err := os.Chmod(tmp, 0o600); err != nil {
+		os.Remove(tmp)
+		return err
+	}
+	if err := os.Rename(tmp, path); err != nil {
+		os.Remove(tmp)
+		return err
+	}
+	return nil
 }
 
 // Snippet is a self-contained POSIX sh program that installs the managed

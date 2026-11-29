@@ -7,6 +7,8 @@ package skill
 
 import (
 	_ "embed"
+	"os"
+	"path/filepath"
 	"strings"
 )
 
@@ -16,6 +18,103 @@ var markdown string
 // Markdown returns the agent skill for a room.
 func Markdown(room string) string {
 	return strings.ReplaceAll(markdown, "{{room}}", room)
+}
+
+// Install writes the room's agent skill to the shared cross-agent location
+// (~/.agents/skills/tunn/SKILL.md) and refreshes per-agent links where those
+// agents are installed. The content comes from the server (the welcome on a
+// node, or the `sync` endpoint on a caller), so the package no longer embeds
+// it. The main file is written through a unique temp file in the target
+// directory and renamed into place, so a reader never sees a half-written
+// skill and concurrent installs cannot clash. It is idempotent and runs on
+// every connect/sync.
+func Install(content string) error {
+	home, err := os.UserHomeDir()
+	if err != nil || home == "" {
+		return err
+	}
+	main := filepath.Join(home, ".agents", "skills", "tunn", "SKILL.md")
+	if err := writeFileAtomic(main, []byte(content), 0o644); err != nil {
+		return err
+	}
+	for _, dir := range []string{
+		filepath.Join(home, ".claude", "skills", "tunn"),
+		filepath.Join(home, ".config", "opencode", "skills", "tunn"),
+	} {
+		// Only touch an agent that is actually installed (its config dir
+		// exists); otherwise leave the user's home alone.
+		if _, err := os.Stat(filepath.Dir(filepath.Dir(dir))); err != nil {
+			continue
+		}
+		if err := linkOrCopy(dir, filepath.Dir(main)); err != nil {
+			return err
+		}
+	}
+	return nil
+}
+
+// linkOrCopy makes dir a symlink to srcDir, falling back to a copy of
+// srcDir/SKILL.md when symlinks are unavailable.
+func linkOrCopy(dir, srcDir string) error {
+	if err := os.MkdirAll(filepath.Dir(dir), 0o755); err != nil {
+		return err
+	}
+	rel, err := filepath.Rel(filepath.Dir(dir), srcDir)
+	if err != nil {
+		rel = srcDir
+	}
+	if target, err := os.Readlink(dir); err == nil && target == rel {
+		return nil
+	}
+	if _, err := os.Lstat(dir); err == nil {
+		if err := os.RemoveAll(dir); err != nil {
+			return err
+		}
+	}
+	if err := os.Symlink(rel, dir); err == nil {
+		return nil
+	}
+	if err := os.MkdirAll(dir, 0o755); err != nil {
+		return err
+	}
+	b, err := os.ReadFile(filepath.Join(srcDir, "SKILL.md"))
+	if err != nil {
+		return err
+	}
+	return writeFileAtomic(filepath.Join(dir, "SKILL.md"), b, 0o644)
+}
+
+// writeFileAtomic writes b to path through a unique temp file in the same
+// directory, then renames it into place (atomic), so a reader never sees a
+// half-written file and two writers cannot collide on a fixed temp name.
+func writeFileAtomic(path string, b []byte, mode os.FileMode) error {
+	dir := filepath.Dir(path)
+	if err := os.MkdirAll(dir, 0o755); err != nil {
+		return err
+	}
+	f, err := os.CreateTemp(dir, "SKILL.md.*.tmp")
+	if err != nil {
+		return err
+	}
+	tmp := f.Name()
+	if _, err := f.Write(b); err != nil {
+		f.Close()
+		os.Remove(tmp)
+		return err
+	}
+	if err := f.Close(); err != nil {
+		os.Remove(tmp)
+		return err
+	}
+	if err := os.Chmod(tmp, mode); err != nil {
+		os.Remove(tmp)
+		return err
+	}
+	if err := os.Rename(tmp, path); err != nil {
+		os.Remove(tmp)
+		return err
+	}
+	return nil
 }
 
 // snippetDelim ends the heredoc that carries the skill body. It is quoted

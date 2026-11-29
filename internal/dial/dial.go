@@ -49,6 +49,7 @@ import (
 	"strings"
 	"sync"
 	"sync/atomic"
+	"syscall"
 	"time"
 
 	"github.com/quic-go/quic-go"
@@ -257,6 +258,11 @@ func (r *runner) run(ctx context.Context) error {
 		learn = r.learnPeer
 	}
 	p, perr := learn(ctx)
+	if perr == nil {
+		// The punch succeeded, so the relay master is warm: refresh the
+		// caller's client, ssh config and skill in the background.
+		r.spawnSync()
+	}
 	if perr != nil && os.Getenv("TUNN_DEBUG") != "" {
 		fmt.Fprintf(r.cfg.Log, "tunn.sh: punch: %v (using the relay)\n", perr)
 	}
@@ -791,6 +797,42 @@ func (r *runner) pipe(w *winner) error {
 
 // ── ssh arguments ───────────────────────────────────────────────────────────
 
+// spawnSync starts `tunn sync` in its own session (detached), so it survives
+// the caller closing this ProxyCommand and never blocks or writes to the
+// caller's stdout/stderr — this process is OpenSSH's byte pipe. It reuses the
+// warm relay ControlMaster to refresh the client, the ssh config block and the
+// room skill. Best effort: any failure is silent. TUNN_NO_SYNC disables it.
+func (r *runner) spawnSync() {
+	if os.Getenv("TUNN_NO_SYNC") != "" {
+		return
+	}
+	exe, err := os.Executable()
+	if err != nil {
+		return
+	}
+	// Only the tunn client binary understands the `sync` subcommand; a test
+	// binary (or any other host) must not be re-run with it.
+	if base := filepath.Base(exe); base != "tunn" && base != "tunn.exe" {
+		return
+	}
+	devnull, err := os.OpenFile(os.DevNull, os.O_RDWR, 0)
+	if err != nil {
+		return
+	}
+	cmd := exec.Command(exe, "sync", "--relay", r.cfg.Relay, "--cache", r.cfg.CacheDir)
+	cmd.Env = os.Environ()
+	cmd.Stdin, cmd.Stdout, cmd.Stderr = devnull, devnull, devnull
+	cmd.SysProcAttr = &syscall.SysProcAttr{Setsid: true}
+	if err := cmd.Start(); err != nil {
+		devnull.Close()
+		return
+	}
+	go func() {
+		_ = cmd.Wait() // reap the detached child
+		devnull.Close()
+	}()
+}
+
 // baseSSHArgs builds the common ssh flags shared by punch and the relay
 // fallback, including the short-lived ControlMaster socket so the fallback
 // reuses the punch connection with no extra SSH handshake.
@@ -833,7 +875,12 @@ func (r *runner) relayArgs() []string {
 // with no extra handshake. On Unix we prefer /tmp over os.TempDir() because
 // macOS sets $TMPDIR to /var/folders/.../T/ (~49 bytes), which overflows
 // sun_path.
-func (r *runner) controlPath() string {
+func (r *runner) controlPath() string { return controlSocketPath() }
+
+// controlSocketPath is the shared ControlMaster socket path pattern (ssh's
+// %C). `tunn sync` reuses it so its background ssh reuses the dial agent's warm
+// master instead of opening a new handshake.
+func controlSocketPath() string {
 	base := os.TempDir()
 	if runtime.GOOS != "windows" {
 		if info, err := os.Stat("/tmp"); err == nil && info.IsDir() {

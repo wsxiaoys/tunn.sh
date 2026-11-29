@@ -40,11 +40,11 @@ func TestReinstallCommand(t *testing.T) {
 		want string
 	}{
 		{Config{SSH: []string{"ssh", "-i", "/k k"}, Server: "tunn.sh"},
-			`'ssh' '-i' '/k k' 'tunn.sh' 'connect' '--daemon' | sh`},
+			`'ssh' '-i' '/k k' 'tunn.sh' 'connect' | sh`},
 		{Config{SSH: []string{"ssh"}, Server: "tunn.sh", Shell: "herdr"},
-			`'ssh' 'tunn.sh' 'connect' '--daemon' '--shell' 'herdr' | sh`},
+			`'ssh' 'tunn.sh' 'connect' '--shell' 'herdr' | sh`},
 		{Config{SSH: []string{"ssh"}, Server: "tunn.sh", Shell: "herdr --session work"},
-			`'ssh' 'tunn.sh' 'connect' '--daemon' '--shell' 'herdr --session work' | sh`},
+			`'ssh' 'tunn.sh' 'connect' '--shell' 'herdr --session work' | sh`},
 	} {
 		if got := reinstallCommand(c.cfg); got != c.want {
 			t.Errorf("reinstallCommand = %s, want %s", got, c.want)
@@ -53,7 +53,7 @@ func TestReinstallCommand(t *testing.T) {
 }
 
 // A clean exit from the bootstrapper does NOT mean this process was replaced:
-// `connect --daemon` only rewrites the unit and exits 0. The loop must retry
+// `connect` only rewrites the unit and exits 0. The loop must retry
 // rather than go stale on the old build (the macOS daemon bug).
 func TestReinstallLoopRetriesCleanExit(t *testing.T) {
 	done := make(chan struct{})

@@ -541,7 +541,7 @@ func (s *Server) stream(w http.ResponseWriter, r *http.Request) {
 	// The browser names a node; the relay resolves it through the canonical
 	// short target, the same string `ssh tunn.sh+<name>` uses (M8).
 	target, err := s.cfg.Mesh.Resolve(mem.Key, mesh.ShortPrefix+open.Node)
-	outdated := errors.New(open.Node + " runs an older tunn client without web terminals; reconnect it with `connect --daemon | sh`")
+	outdated := errors.New(open.Node + " runs an older tunn client without web terminals; reconnect it with `connect | sh`")
 	switch {
 	case errors.Is(err, mesh.ErrOffline):
 		fail(ctx, c, webproto.CodeOffline, err)

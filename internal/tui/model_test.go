@@ -155,7 +155,7 @@ func TestHelpShowsSSHConfigFirst(t *testing.T) {
 					"install config ssh tunn.sh ssh-config | sh",
 					"log in ssh tunn.sh+<name>", "run a command ssh tunn.sh+<name> '<cmd>'",
 					"copy files scp file tunn.sh+<name>:~/",
-					"connect a node ssh tunn.sh connect --daemon | sh",
+					"connect a node ssh tunn.sh connect | sh",
 					"visibility e edit a node, then toggle Access", "room info ssh tunn.sh info",
 					"pair a browser a on the devices tab, choose browser", "close room x revokes every key",
 					"Node traffic is end-to-end encrypted: tunn.sh relays",
@@ -476,7 +476,7 @@ func TestCopyCommand(t *testing.T) {
 	if cmd == nil {
 		t.Fatal("space should copy")
 	}
-	if got := fmt.Sprint(cmd()); !strings.Contains(got, "ssh tunn.sh connect --daemon | sh") {
+	if got := fmt.Sprint(cmd()); !strings.Contains(got, "ssh tunn.sh connect | sh") {
 		t.Errorf("clipboard = %q", got)
 	}
 }
@@ -726,7 +726,7 @@ func TestInviteNode(t *testing.T) {
 		t.Fatalf("i should open the invite dialog: mode=%v link=%+v", m.mode, m.link)
 	}
 	code := m.link.Secret
-	cmd := "ssh tunn.sh connect --code " + pair.GroupCode(code) + " --daemon | sh"
+	cmd := "ssh tunn.sh connect --code " + pair.GroupCode(code) + " | sh"
 	for _, w := range []int{frameMinW + 4, frameMaxW + 4} {
 		v := plain(send(m, tea.WindowSizeMsg{Width: w, Height: 40}))
 		text := strings.Join(strings.Fields(v), " ")

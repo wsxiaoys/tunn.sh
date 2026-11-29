@@ -2,7 +2,7 @@
 //
 // It never carries node traffic. Tabs:
 //
-//   - [1] nodes:  the machines that connect with `connect --daemon | sh` — with each
+//   - [1] nodes:  the machines that connect with `connect | sh` — with each
 //     one's reachable switch and end-to-end encrypted `ssh tunn.sh+<name>`
 //     command (copied via OSC 52).
 //   - [2] devices:  what may use this room — ssh keys (which open this TUI
@@ -313,7 +313,7 @@ func (m Model) onlineNode(mem store.Member) (mesh.NodeInfo, bool) {
 	return n, ok
 }
 
-func (m Model) connectCmd() string { return m.sshCmd + " connect --daemon | sh" }
+func (m Model) connectCmd() string { return m.sshCmd + " connect | sh" }
 
 // Init implements tea.Model.
 func (m Model) Init() tea.Cmd {

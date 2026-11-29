@@ -164,7 +164,7 @@ must already exist and be enrolled by hand; this is the missing "make me a
 node" step.
 
 **It is not a new concept.** A spawned node is an ordinary node: it runs
-`ssh tunn.sh connect --daemon | sh` (the existing bootstrapper), appears in
+`ssh tunn.sh connect | sh` (the existing bootstrapper), appears in
 `ssh tunn.sh info`, is reached per `Allowed`, and is dispatched to like any
 other. Nothing downstream — agent skill, `-J`, port forwards, web terminal —
 changes. The node note ("gpu: training") is how it advertises what it is for.

@@ -404,6 +404,8 @@ func (s *Server) handleSession(sess ssh.Session) {
 		code = s.cmdSSHConfig(sess, args[1:])
 	case "skill":
 		code = s.cmdSkill(sess)
+	case "sync":
+		code = s.cmdSync(sess, args[1:])
 	case "resolve":
 		code = s.cmdResolve(sess, args[1:])
 	case "punch":
@@ -448,7 +450,7 @@ func (s *Server) shell(sess ssh.Session) {
 		if isPty {
 			nl = "\r\n"
 		}
-		fmt.Fprintf(sess.Stderr(), "tunn.sh: this key is node %s, not an admin. Try: %s connect --daemon | sh  or  %s info%s",
+		fmt.Fprintf(sess.Stderr(), "tunn.sh: this key is node %s, not an admin. Try: %s connect | sh  or  %s info%s",
 			mem.Name, s.Public.SSH(), s.Public.SSH(), nl)
 		_ = sess.Exit(1)
 		return
@@ -468,7 +470,7 @@ func (s *Server) writeHelp(w io.Writer) {
 	tw := tabwriter.NewWriter(w, 0, 0, 3, ' ', 0)
 	for _, l := range [][2]string{
 		{c, "admin TUI (creates a room for a new key)"},
-		{c + " connect [--daemon] [--shell '<cmd>'] | sh", "connect this machine as its authorized node"},
+		{c + " connect [--no-daemon] [--shell '<cmd>'] | sh", "connect this machine as its authorized node"},
 		{c + " connect --code <code> | sh", "join with an invite code an admin minted in the TUI ([1] nodes → i)"},
 		{c + " ssh-config | sh", "install the ssh config block on this machine (once)"},
 		{c + " skill | sh", "install the agent skill for coding agents (once)"},
@@ -490,9 +492,9 @@ func (s *Server) writeHelp(w io.Writer) {
 
 // connectOpts are the flags of `ssh tunn.sh connect …`.
 type connectOpts struct {
-	daemon bool
-	shell  string
-	code   string // invite code; server-only, never forwarded to the node
+	noDaemon bool
+	shell    string
+	code     string // invite code; server-only, never forwarded to the node
 }
 
 // parseConnectArgs parses `connect …` from the raw SSH exec string. ssh
@@ -512,7 +514,7 @@ func parseConnectArgs(raw string) (connectOpts, error) {
 	}
 	isFlag := func(w string) bool {
 		switch w {
-		case "--daemon", "-daemon", "--shell", "-shell", "--code", "-code":
+		case "--no-daemon", "-no-daemon", "--shell", "-shell", "--code", "-code":
 			return true
 		}
 		return strings.HasPrefix(w, "--shell=") || strings.HasPrefix(w, "-shell=") ||
@@ -521,8 +523,8 @@ func parseConnectArgs(raw string) (connectOpts, error) {
 	for i := 1; i < len(words); i++ {
 		w := words[i].s
 		switch {
-		case w == "--daemon" || w == "-daemon":
-			o.daemon = true
+		case w == "--no-daemon" || w == "-no-daemon":
+			o.noDaemon = true
 		case strings.HasPrefix(w, "--shell=") || strings.HasPrefix(w, "-shell="):
 			_, o.shell, _ = strings.Cut(w, "=")
 		case w == "--shell" || w == "-shell":

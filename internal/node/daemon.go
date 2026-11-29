@@ -39,7 +39,7 @@ func InstallDaemon(cfg Config, bin string) (string, error) {
 	case "darwin":
 		return installLaunchd(args, env, cfg.CacheDir)
 	}
-	return "", fmt.Errorf("--daemon is not supported on %s", runtime.GOOS)
+	return "", fmt.Errorf("the daemon is not supported on %s", runtime.GOOS)
 }
 
 func installSystemd(args []string, env map[string]string) (string, error) {

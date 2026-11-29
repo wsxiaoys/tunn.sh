@@ -282,7 +282,7 @@ Host *
 	}
 	b, _ := os.ReadFile(cfg)
 	got := string(b)
-	for _, want := range []string{"# >>> tunn.sh connect (managed) >>>", "Host tunn.sh+*", "ProxyJump tunn.sh"} {
+	for _, want := range []string{"# >>> tunn.sh connect (managed) >>>", "Host tunn.sh+*", "ProxyCommand", "dial --relay tunn.sh"} {
 		if !strings.Contains(got, want) {
 			t.Fatalf("installer did not write %q:\n%s", want, got)
 		}

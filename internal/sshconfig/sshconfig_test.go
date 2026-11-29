@@ -152,6 +152,82 @@ func TestDialBlock(t *testing.T) {
 	}
 }
 
+// Refresh rewrites the managed block in place with the dial block, keeping
+// any IdentityFile/Port the old block pinned. It is a no-op when the block is
+// absent and idempotent once current.
+func TestRefresh(t *testing.T) {
+	dir := t.TempDir()
+	cfg := filepath.Join(dir, "config")
+
+	// No managed block: a no-op that leaves the file untouched.
+	user := "Host myserver\n  HostName example.com\n"
+	if err := os.WriteFile(cfg, []byte(user), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	if changed, err := Refresh(cfg, "tunn.sh"); err != nil || changed {
+		t.Fatalf("absent block: changed=%v err=%v, want false nil", changed, err)
+	}
+	if b, _ := os.ReadFile(cfg); string(b) != user {
+		t.Fatalf("absent-block refresh rewrote the file:\n%s", b)
+	}
+
+	// A pinned ProxyJump block (no identity): refresh to the dial block,
+	// flipped with no IdentityFile carried over.
+	pinned := user + "\n" + Block("tunn.sh", "22", "")
+	if err := os.WriteFile(cfg, []byte(pinned), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	changed, err := Refresh(cfg, "tunn.sh")
+	if err != nil || !changed {
+		t.Fatalf("refresh: changed=%v err=%v, want true nil", changed, err)
+	}
+	b, _ := os.ReadFile(cfg)
+	got := string(b)
+	for _, want := range []string{user, BlockStart, "  ProxyCommand sh -c ", `dial --relay tunn.sh`, "  ProxyJump"} {
+		if want == "  ProxyJump" {
+			if strings.Contains(got, want) {
+				t.Errorf("refresh left the ProxyJump block in place:\n%s", got)
+			}
+			continue
+		}
+		if !strings.Contains(got, want) {
+			t.Errorf("refreshed config missing %q:\n%s", want, got)
+		}
+	}
+	if n := strings.Count(got, BlockStart); n != 1 {
+		t.Errorf("%d managed blocks:\n%s", n, got)
+	}
+
+	// Idempotent: a second refresh changes nothing.
+	if changed, err := Refresh(cfg, "tunn.sh"); err != nil || changed {
+		t.Fatalf("second refresh: changed=%v err=%v, want false nil", changed, err)
+	}
+}
+
+// Refresh carries an existing IdentityFile and Port from the old managed
+// block into the fresh dial block (a dual-role node+caller machine).
+func TestRefreshPreservesIdentityAndPort(t *testing.T) {
+	dir := t.TempDir()
+	cfg := filepath.Join(dir, "config")
+	old := Block("tunn.sh", "2222", "~/.ssh/id")
+	if err := os.WriteFile(cfg, []byte(old), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	if changed, err := Refresh(cfg, "tunn.sh"); err != nil || !changed {
+		t.Fatalf("refresh: changed=%v err=%v, want true nil", changed, err)
+	}
+	b, _ := os.ReadFile(cfg)
+	got := string(b)
+	for _, want := range []string{"  Port 2222\n", "  IdentityFile ~/.ssh/id\n", "  ProxyCommand sh -c "} {
+		if !strings.Contains(got, want) {
+			t.Errorf("refreshed config missing %q:\n%s", want, got)
+		}
+	}
+	if fi, err := os.Stat(cfg); err != nil || fi.Mode().Perm() != 0o600 {
+		t.Errorf("config mode = %v (err %v); want 0600", fi.Mode(), err)
+	}
+}
+
 func runSnippet(t *testing.T, home, script string) {
 	t.Helper()
 	cmd := exec.Command("sh", "-c", script)

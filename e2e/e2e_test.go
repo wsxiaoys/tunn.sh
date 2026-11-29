@@ -330,7 +330,7 @@ func (m *mesh) connectArgs(id, flags string, extraEnv ...string) *exec.Cmd {
 	m.t.Helper()
 	log := &syncBuf{}
 	m.logs[id] = log
-	cmd := exec.Command("sh", "-c", fmt.Sprintf("ssh -F %s %s connect %s | sh", m.cfg[id], host, flags))
+	cmd := exec.Command("sh", "-c", fmt.Sprintf("ssh -F %s %s connect --no-daemon %s | sh", m.cfg[id], host, flags))
 	cmd.Env = append(os.Environ(),
 		"TUNN_SSH=ssh -F "+m.cfg[id],
 		"TUNN_CACHE="+filepath.Join(m.dir, "cache-"+id),
@@ -620,7 +620,7 @@ func TestMesh(t *testing.T) {
 	})
 
 	t.Run("unauthorized connect", func(t *testing.T) {
-		cmd := exec.Command("sh", "-c", fmt.Sprintf("ssh -F %s %s connect | sh", m.cfg["stranger"], host))
+		cmd := exec.Command("sh", "-c", fmt.Sprintf("ssh -F %s %s connect --no-daemon | sh", m.cfg["stranger"], host))
 		out, err := cmd.CombinedOutput()
 		if err == nil || !strings.Contains(string(out), "not authorized") ||
 			!strings.Contains(string(out), strings.Fields(m.pub["stranger"])[1]) {

@@ -208,8 +208,8 @@ func bootstrapScript(pub Public, clients *clientSet, opts connectOpts) string {
 		sshArgs = "-p " + pub.Port + " " + pub.Host
 	}
 	extra := ""
-	if opts.daemon {
-		extra += " --daemon"
+	if opts.noDaemon {
+		extra += " --no-daemon"
 	}
 	if opts.shell != "" {
 		extra += " --shell " + shq(opts.shell)

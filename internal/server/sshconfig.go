@@ -10,38 +10,33 @@ import (
 )
 
 // cmdSSHConfig prints a self-contained POSIX sh installer for the managed ssh
-// config block. A machine with no `tunn` binary (a room owner that is not a
-// node) runs `ssh tunn.sh ssh-config | sh` to get the short
-// `ssh tunn.sh+<name>` form. No IdentityFile: the caller is not enrolling a
-// node, so the block is just `Host tunn.sh+*` → `ProxyJump tunn.sh`.
+// config block. Dial is the default: `ssh tunn.sh ssh-config | sh` prints the
+// `ProxyCommand` mode, whose `Host <relay>+*` runs the tunn `dial` agent (LAN
+// direct, relay fallback). The installer first fetches the client to
+// `$cache/tunn` (reusing the `connect` bootstrapper's download + sha256 path),
+// because a ProxyCommand cannot point at a binary that is not there; a missing
+// or un-fetchable client is not fatal — the block's guard degrades to `ssh -W`.
 //
-// With --dial it prints the `ProxyCommand` mode instead: the same block, but
-// `Host <relay>+*` runs the tunn `dial` agent (LAN direct, relay fallback). The
-// installer first fetches the client to `$cache/tunn` (reusing the `connect`
-// bootstrapper's download + sha256 path), because a ProxyCommand cannot point
-// at a binary that is not there; a missing or un-fetchable client is not fatal
-// — the block's guard degrades to `ssh -W`.
+// With --no-dial it prints the `ProxyJump` mode instead: the same block, but
+// `Host tunn.sh+*` → `ProxyJump tunn.sh`, for a machine that must not (or
+// cannot) run the client. No IdentityFile: the caller is not enrolling a node.
 func (s *Server) cmdSSHConfig(sess ssh.Session, args []string) int {
-	dial := false
 	switch {
 	case len(args) == 0:
-	case len(args) == 1 && args[0] == "--dial":
-		dial = true
-	default:
-		fmt.Fprintln(sess.Stderr(), "tunn.sh: usage: ssh-config [--dial]")
-		return 2
-	}
-	if !dial {
+		fmt.Fprint(sess, dialSnippet(s.Public, s.clients))
+		return 0
+	case len(args) == 1 && args[0] == "--no-dial":
 		fmt.Fprint(sess, sshconfig.Snippet(s.Public.Host, s.Public.Port, ""))
 		return 0
+	default:
+		fmt.Fprintln(sess.Stderr(), "tunn.sh: usage: ssh-config [--no-dial]")
+		return 2
 	}
-	fmt.Fprint(sess, dialSnippet(s.Public, s.clients))
-	return 0
 }
 
-// dialSnippet is the `--dial` installer: fetch the tunn client (best effort),
-// then install the ProxyCommand block. It mirrors the fetch + sha256 logic of
-// bootstrapScript, but a download failure only warns — the block's
+// dialSnippet is the default (dial) installer: fetch the tunn client (best
+// effort), then install the ProxyCommand block. It mirrors the fetch + sha256
+// logic of bootstrapScript, but a download failure only warns — the block's
 // missing-binary guard keeps `ssh <relay>+<name>` working.
 func dialSnippet(pub Public, clients *clientSet) string {
 	var cases strings.Builder
@@ -60,7 +55,7 @@ func dialSnippet(pub Public, clients *clientSet) string {
 	}
 
 	return `#!/bin/sh
-# tunn.sh ssh config installer (--dial) — pipe me to sh:  ` + pub.SSH() + ` ssh-config --dial | sh
+# tunn.sh ssh config installer — pipe me to sh:  ` + pub.SSH() + ` ssh-config | sh
 set -eu
 umask 077
 # Install the tunn client at $cache/tunn, so the ProxyCommand below can find it.

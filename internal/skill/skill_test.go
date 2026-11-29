@@ -82,3 +82,51 @@ func TestSnippet(t *testing.T) {
 	// Idempotent.
 	run()
 }
+
+// Install writes the main file atomically (no leftover temp files), links
+// only the agents that are present, and is idempotent.
+func TestInstall(t *testing.T) {
+	home := t.TempDir()
+	t.Setenv("HOME", home)
+	if err := os.MkdirAll(filepath.Join(home, ".claude"), 0o755); err != nil {
+		t.Fatal(err)
+	}
+	if err := Install(Markdown("hazy-gecko-59")); err != nil {
+		t.Fatal(err)
+	}
+	mainDir := filepath.Join(home, ".agents", "skills", "tunn")
+	b, err := os.ReadFile(filepath.Join(mainDir, "SKILL.md"))
+	if err != nil {
+		t.Fatalf("main skill: %v", err)
+	}
+	if !strings.Contains(string(b), "(hazy-gecko-59)") {
+		t.Errorf("room not substituted into the skill")
+	}
+	// Only the present agent is linked; the absent one keeps no directory.
+	link := filepath.Join(home, ".claude", "skills", "tunn")
+	if target, err := os.Readlink(link); err != nil {
+		t.Fatalf("%s is not a symlink: %v", link, err)
+	} else if !strings.HasPrefix(target, "..") {
+		t.Errorf("%s target %q is not relative", link, target)
+	}
+	if _, err := os.Lstat(filepath.Join(home, ".config", "opencode")); !os.IsNotExist(err) {
+		t.Errorf("Install created an absent agent's dir: %v", err)
+	}
+	// No leftover temp file from the atomic write.
+	entries, err := os.ReadDir(mainDir)
+	if err != nil {
+		t.Fatal(err)
+	}
+	for _, e := range entries {
+		if strings.HasSuffix(e.Name(), ".tmp") {
+			t.Errorf("leftover temp file: %s", e.Name())
+		}
+	}
+	// Idempotent.
+	if err := Install(Markdown("hazy-gecko-59")); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := os.Readlink(link); err != nil {
+		t.Errorf("link dropped after a second install: %v", err)
+	}
+}
