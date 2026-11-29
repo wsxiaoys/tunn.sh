@@ -364,6 +364,24 @@ type result struct {
 	code           int
 }
 
+// infoJSON is the shape `ssh tunn.sh info --json` prints, for the harness to
+// decode.
+type infoJSON struct {
+	Room  string         `json:"room"`
+	Self  string         `json:"self"`
+	Admin bool           `json:"admin"`
+	Nodes []infoNodeJSON `json:"nodes"`
+}
+
+type infoNodeJSON struct {
+	Name      string `json:"name"`
+	Online    bool   `json:"online"`
+	Platform  string `json:"platform"`
+	Note      string `json:"note"`
+	HostKey   string `json:"host_key"`
+	Reachable bool   `json:"reachable"`
+}
+
 // ssh runs a stock OpenSSH tool as identity.
 func (m *mesh) run(id, tool string, stdin string, args ...string) result {
 	m.t.Helper()
@@ -452,6 +470,47 @@ func TestMesh(t *testing.T) {
 		}
 		if r := m.run("stranger", "ssh", "", host, "info"); r.code == 0 {
 			t.Fatalf("stranger info should be denied: %+v", r)
+		}
+	})
+
+	t.Run("info --json", func(t *testing.T) {
+		var out infoJSON
+		if r := m.run("admin", "ssh", "", host, "info", "--json"); r.code != 0 {
+			t.Fatalf("admin info --json: %+v", r)
+		} else if err := json.Unmarshal([]byte(r.stdout), &out); err != nil {
+			t.Fatalf("info --json is not one JSON object: %v\n%s", err, r.stdout)
+		}
+		if out.Room != "test-room-01" || out.Self != "admin" || !out.Admin {
+			t.Fatalf("info --json header: %+v", out)
+		}
+		byName := map[string]infoNodeJSON{}
+		for _, n := range out.Nodes {
+			byName[n.Name] = n
+		}
+		if len(byName) != 3 || !byName["gpu"].Online || !byName["mac"].Online || byName["node-auto"].Online {
+			t.Fatalf("admin nodes: %+v", out.Nodes)
+		}
+		if gpu := byName["gpu"]; gpu.Platform != "linux/amd64" || gpu.Note != "gpu: training" ||
+			gpu.HostKey == "" || !gpu.Reachable {
+			t.Fatalf("admin gpu: %+v", gpu)
+		}
+		if auto := byName["node-auto"]; auto.Platform != "" || auto.HostKey != "" {
+			t.Fatalf("offline node-auto: %+v", auto)
+		}
+
+		// A plain node sees only the reachable nodes — gpu, not mac or itself.
+		out = infoJSON{}
+		if r := m.run("mac", "ssh", "", host, "info", "--json"); r.code != 0 {
+			t.Fatalf("mac info --json: %+v", r)
+		} else if err := json.Unmarshal([]byte(r.stdout), &out); err != nil {
+			t.Fatal(err)
+		}
+		if len(out.Nodes) != 1 || out.Nodes[0].Name != "gpu" {
+			t.Fatalf("mac nodes: %+v", out.Nodes)
+		}
+
+		if r := m.run("stranger", "ssh", "", host, "info", "--json"); r.code == 0 {
+			t.Fatalf("stranger info --json should be denied: %+v", r)
 		}
 	})
 

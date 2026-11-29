@@ -1,6 +1,7 @@
 package server
 
 import (
+	"encoding/json"
 	"fmt"
 	"io"
 	"strings"
@@ -21,9 +22,25 @@ const noteColW = 30
 // noteBlockW is the wrap width for a long note printed under its node.
 const noteBlockW = 74
 
-// cmdInfo prints plain-text room info: the nodes the caller can reach
-// (every node for admins), their status and labels.
-func (s *Server) cmdInfo(sess ssh.Session) int {
+// cmdInfo prints room info: the nodes the caller can reach (every node for
+// admins), their status and labels. With --json it prints the same data as one
+// JSON object on stdout instead of the aligned plain-text table, for the
+// Flutter client and other programmatic callers.
+func (s *Server) cmdInfo(sess ssh.Session, args []string) int {
+	jsonOut := false
+	switch len(args) {
+	case 0:
+	case 1:
+		if args[0] != "--json" {
+			fmt.Fprintf(sess.Stderr(), "tunn.sh: unknown flag %q\n", args[0])
+			fmt.Fprintln(sess.Stderr(), "tunn.sh: usage: info [--json]")
+			return 2
+		}
+		jsonOut = true
+	default:
+		fmt.Fprintln(sess.Stderr(), "tunn.sh: usage: info [--json]")
+		return 2
+	}
 	room, mem, ok, err := s.Mesh.Store.Lookup(sessionKey(sess))
 	if err != nil {
 		fmt.Fprintf(sess.Stderr(), "tunn.sh: %v\n", store.ErrUnavailable)
@@ -33,7 +50,63 @@ func (s *Server) cmdInfo(sess ssh.Session) int {
 		fmt.Fprintln(sess.Stderr(), "tunn.sh: permission denied (this key is not in a room)")
 		return 1
 	}
-	s.writeInfo(sess, room, mem, s.Mesh.Online(room.ID))
+	online := s.Mesh.Online(room.ID)
+	if jsonOut {
+		return s.writeInfoJSON(sess, room, mem, online)
+	}
+	s.writeInfo(sess, room, mem, online)
+	return 0
+}
+
+// infoOutput is the one JSON line `info --json` prints: the room, the caller,
+// and the nodes the caller may reach. Nodes is never null in the output — a
+// caller with no reachable node prints an empty list — so the caller always
+// parses an array.
+type infoOutput struct {
+	Room  string     `json:"room"`
+	Self  string     `json:"self"`
+	Admin bool       `json:"admin"`
+	Nodes []infoNode `json:"nodes"`
+}
+
+// infoNode is one reachable node: its name and note always; its platform and
+// host key while it is online. HostKey is omitted when the node reported none.
+// Reachable reports the access flag (other nodes may ssh -J into it); every
+// node in the list is already reachable by the caller.
+type infoNode struct {
+	Name      string `json:"name"`
+	Online    bool   `json:"online"`
+	Platform  string `json:"platform,omitempty"`
+	Note      string `json:"note"`
+	HostKey   string `json:"host_key,omitempty"`
+	Reachable bool   `json:"reachable"`
+}
+
+// writeInfoJSON prints the reachable nodes as one JSON object on stdout, the
+// structured twin of writeInfo. The note is the full normalized note, never
+// truncated.
+func (s *Server) writeInfoJSON(w io.Writer, room store.Room, me store.Member, online []mesh.NodeInfo) int {
+	on := map[string]mesh.NodeInfo{}
+	for _, n := range online {
+		on[n.Key] = n
+	}
+	nodes := mesh.Reachable(room, me)
+	out := infoOutput{Room: room.ID, Self: me.Name, Admin: me.Admin, Nodes: make([]infoNode, 0, len(nodes))}
+	for _, m := range nodes {
+		n := infoNode{Name: m.Name, Note: store.NormalizeNote(m.Note), Reachable: m.Reachable}
+		if node, ok := on[m.Key]; ok {
+			n.Online = true
+			n.Platform = node.Platform
+			n.HostKey = node.HostKey
+		}
+		out.Nodes = append(out.Nodes, n)
+	}
+	b, err := json.Marshal(out)
+	if err != nil {
+		fmt.Fprintf(w, "tunn.sh: %v\n", err)
+		return 1
+	}
+	fmt.Fprintln(w, string(b))
 	return 0
 }
 
