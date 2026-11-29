@@ -1,8 +1,9 @@
 // One page, one muxed session: the terminal, the files panel (SFTP) and exec
 // all ride a single /v1/stream WebSocket → one Noise session → one nested
 // yamux session (net/mux). This drives the real page against the real relay +
-// node (e2e/webharness), counts the sockets, and forces a session drop to
-// check the supervisor rebuilds it and every live stream recovers.
+// node (e2e/webharness), counts the sockets, and severs the transport to check
+// the ET-style resume client reattaches underneath: the SAME session — the PTY
+// and its shell state — survives the gap, so the terminal never drops.
 import { type ChildProcess, spawn } from "node:child_process";
 import { createInterface } from "node:readline";
 import { expect, test, type Page, type WebSocket as PWWebSocket } from "@playwright/test";
@@ -56,14 +57,9 @@ async function openFiles(page: Page) {
   return files;
 }
 
-test("terminal, files and exec share one muxed session; a drop recovers", async ({ page }) => {
-  const { streams, control } = trackSockets(page);
-  await openTerminal(page);
-
-  // Files (SFTP) opens over the same session.
-  const files = await openFiles(page);
-  // Exec: the files panel's git status runs a command over the shared exec mux.
-  const ran = await page.evaluate(async () => {
+/** Runs the files panel's git prefetch, which rides the shared exec mux. */
+async function prefetch(page: Page): Promise<boolean> {
+  return page.evaluate(async () => {
     const t = (window as unknown as { __tunn: { prefetch: (p: string) => Promise<unknown> } }).__tunn;
     try {
       await t.prefetch("/tmp");
@@ -72,7 +68,23 @@ test("terminal, files and exec share one muxed session; a drop recovers", async 
       return false;
     }
   });
-  expect(ran).toBe(true);
+}
+
+test("terminal, files and exec share one muxed session; a transport drop resumes it", async ({ page }) => {
+  const { streams, control } = trackSockets(page);
+  await openTerminal(page);
+
+  const term = page.locator(".term");
+  await term.click();
+  // A shell variable proves the PTY survives the drop: a fresh shell would
+  // start empty.
+  await page.keyboard.type("export TUNN_MARK=survived-$((20+22))\n");
+  await page.waitForTimeout(300);
+
+  // Files (SFTP) opens over the same session.
+  const files = await openFiles(page);
+  // Exec: the files panel's git status runs a command over the shared exec mux.
+  expect(await prefetch(page)).toBe(true);
 
   // One stream socket carries the terminal, files and exec together, beside
   // the one control socket.
@@ -82,34 +94,24 @@ test("terminal, files and exec share one muxed session; a drop recovers", async 
   await page.keyboard.press("Escape");
   await expect(files).toHaveCount(0);
 
-  // Force the session down: the supervisor rebuilds it and the terminal's
-  // reattach path starts a fresh session on the new mux.
+  // Sever the transport the way a Wi-Fi→5G roam would: the resume client
+  // reattaches underneath on a fresh socket, so the SAME session — the PTY,
+  // its shell state, the scrollback — survives and the terminal never falls
+  // back to the "Connection lost" overlay.
   await page.evaluate(() => (window as unknown as { __tunn: { killMux: () => void } }).__tunn.killMux());
-  await expect(page.locator(".overlay")).toContainText("Connection lost", { timeout: 20_000 });
-  await page.keyboard.press("Enter");
-  await expect(page.locator(".termpage")).toHaveAttribute("data-status", "open", { timeout: 30_000 });
-  await page.waitForTimeout(1500);
+  await expect(page.locator(".overlay")).toHaveCount(0);
+  await expect(page.locator(".termpage")).toHaveAttribute("data-status", "open");
 
-  // The shell answers again...
-  const term = page.locator(".term");
+  // The shell answers again, and the variable set before the drop is intact.
   await term.click();
-  await page.keyboard.type("echo back-$((6*7))\n");
-  await expect(term).toContainText("back-42", { timeout: 15_000 });
+  await page.keyboard.type("echo mark:$TUNN_MARK\n");
+  await expect(term).toContainText("mark:survived-42", { timeout: 20_000 });
 
-  // ...and files + exec work again over the rebuilt session.
+  // files + exec work again over the resumed session.
   const files2 = await openFiles(page);
   await expect(files2.locator(".row").first()).toBeVisible();
-  const ran2 = await page.evaluate(async () => {
-    const t = (window as unknown as { __tunn: { prefetch: (p: string) => Promise<unknown> } }).__tunn;
-    try {
-      await t.prefetch("/tmp");
-      return true;
-    } catch {
-      return false;
-    }
-  });
-  expect(ran2).toBe(true);
+  expect(await prefetch(page)).toBe(true);
 
-  // Exactly one stream socket is live at a time, even after the rebuild.
+  // Exactly one stream socket is live at a time, even after the resume.
   expect(streams.size).toBe(1);
 });

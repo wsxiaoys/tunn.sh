@@ -1,0 +1,50 @@
+{
+  "magic": "74756e6e72657321",
+  "version": 1,
+  "frame_types": {
+    "auth": 4,
+    "challenge": 3,
+    "close": 10,
+    "data": 7,
+    "invalid": 6,
+    "ok": 5,
+    "open": 1,
+    "ping": 8,
+    "pong": 9,
+    "reattach": 2
+  },
+  "reasons": {
+    "auth_fail": 3,
+    "bad_frame": 1,
+    "busy": 6,
+    "closed": 7,
+    "full": 5,
+    "unknown_sid": 2,
+    "unrecov": 4
+  },
+  "sizes": {
+    "hmac": 32,
+    "nonce": 32,
+    "secret": 32,
+    "sid": 16
+  },
+  "case": {
+    "sid": "0102030405060708090a0b0c0d0e0f10",
+    "secret": "a0a1a2a3a4a5a6a7a8a9aaabacadaeafb0b1b2b3b4b5b6b7b8b9babbbcbdbebf",
+    "nonce": "404142434445464748494a4b4c4d4e4f505152535455565758595a5b5c5d5e5f",
+    "peer_recv": 4096,
+    "auth_mac": "8298bdab02baf9571fc6911c171339bf2899af3538c859d60a3faca43422822b",
+    "frames": {
+      "auth": "04000000208298bdab02baf9571fc6911c171339bf2899af3538c859d60a3faca43422822b",
+      "challenge": "0300000020404142434445464748494a4b4c4d4e4f505152535455565758595a5b5c5d5e5f",
+      "close": "0a00000000",
+      "data": "070000000a68656c6c6f2074756e6e",
+      "invalid": "060000000106",
+      "ok": "05000000080000000000002000",
+      "open": "01000000300102030405060708090a0b0c0d0e0f10a0a1a2a3a4a5a6a7a8a9aaabacadaeafb0b1b2b3b4b5b6b7b8b9babbbcbdbebf",
+      "ping": "0800000000",
+      "pong": "0900000000",
+      "reattach": "02000000180102030405060708090a0b0c0d0e0f100000000000001000"
+    }
+  }
+}

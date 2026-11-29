@@ -333,6 +333,7 @@ body::before {
   display: flex;
   flex-direction: column;
   height: 100%;
+  position: relative;
 }
 /* desktop header: the node, where the shell is, what the machine is doing */
 .termhead {
@@ -431,6 +432,28 @@ body::before {
 }
 .conn.bad {
   color: var(--bad);
+}
+/* A subtle, non-destructive hint while the resume client reattaches underneath:
+   the terminal stays mounted, so this never clears the screen or the scrollback. */
+.relink {
+  position: absolute;
+  top: 8px;
+  left: 50%;
+  transform: translateX(-50%);
+  z-index: 20;
+  display: inline-flex;
+  align-items: center;
+  gap: 7px;
+  padding: 4px 10px;
+  border-radius: 999px;
+  border: 1px solid var(--line);
+  background: var(--panel);
+  color: var(--warn);
+  font-size: 12px;
+  white-space: nowrap;
+  pointer-events: none;
+  user-select: none;
+  -webkit-user-select: none;
 }
 /* where the shell is: the folder, then its branch */
 .where {
