@@ -94,43 +94,38 @@ func TestWebTerminal(t *testing.T) {
 		t.Fatal("unauthorized device key completed the handshake")
 	}
 
-	c, conn, err := dialWeb(t, srv, dev)
-	if err != nil {
-		t.Fatal(err)
-	}
-	c.WriteFrame(webproto.FrameOpen, webproto.EncodeSize(webproto.Size{Cols: 100, Rows: 30}))
-	waitPrompt(t, c, conn)
-	c.WriteFrame(webproto.FrameData, []byte("stty size; echo tu''nn-$((40+2))\n"))
-	out, _, _ := readUntil(t, c, conn, "tunn-42")
+	sess := dialMux(t, srv, dev)
+	term := openMux(t, sess)
+	term.WriteFrame(webproto.FrameOpen, webproto.EncodeSize(webproto.Size{Cols: 100, Rows: 30}))
+	waitPrompt(t, term, term.RW.(net.Conn))
+	term.WriteFrame(webproto.FrameData, []byte("stty size; echo tu''nn-$((40+2))\n"))
+	out, _, _ := readUntil(t, term, term.RW.(net.Conn), "tunn-42")
 	if !strings.Contains(out, "30 100") {
 		t.Fatalf("size not applied: %q", out)
 	}
-	c.WriteFrame(webproto.FrameResize, webproto.EncodeSize(webproto.Size{Cols: 120, Rows: 40}))
-	c.WriteFrame(webproto.FrameData, []byte("stty size\n"))
-	readUntil(t, c, conn, "40 120")
-	c.WriteFrame(webproto.FrameData, []byte("echo ssh_tty=${SSH_TTY}\n"))
-	out, _, _ = readUntil(t, c, conn, "/dev/pts/")
+	term.WriteFrame(webproto.FrameResize, webproto.EncodeSize(webproto.Size{Cols: 120, Rows: 40}))
+	term.WriteFrame(webproto.FrameData, []byte("stty size\n"))
+	readUntil(t, term, term.RW.(net.Conn), "40 120")
+	term.WriteFrame(webproto.FrameData, []byte("echo ssh_tty=${SSH_TTY}\n"))
+	out, _, _ = readUntil(t, term, term.RW.(net.Conn), "/dev/pts/")
 	if !regexp.MustCompile(`ssh_tty=/dev/pts/\d+`).MatchString(out) {
 		t.Fatalf("web SSH_TTY: %q", out)
 	}
-	c.WriteFrame(webproto.FrameData, []byte("exit 3\n"))
-	if _, code, exited := readUntil(t, c, conn, ""); !exited || code != 3 {
+	term.WriteFrame(webproto.FrameData, []byte("exit 3\n"))
+	if _, code, exited := readUntil(t, term, term.RW.(net.Conn), ""); !exited || code != 3 {
 		t.Fatalf("exit = %d %v", code, exited)
 	}
 
 	// Revoking the key closes a live terminal.
-	c, conn, err = dialWeb(t, srv, dev)
-	if err != nil {
-		t.Fatal(err)
-	}
-	c.WriteFrame(webproto.FrameOpen, webproto.EncodeSize(webproto.Size{Cols: 80, Rows: 24}))
-	waitPrompt(t, c, conn)
-	c.WriteFrame(webproto.FrameData, []byte("echo up\n"))
-	readUntil(t, c, conn, "up")
+	rev := openMux(t, sess)
+	rev.WriteFrame(webproto.FrameOpen, webproto.EncodeSize(webproto.Size{Cols: 80, Rows: 24}))
+	waitPrompt(t, rev, rev.RW.(net.Conn))
+	rev.WriteFrame(webproto.FrameData, []byte("echo up\n"))
+	readUntil(t, rev, rev.RW.(net.Conn), "up")
 	srv.setKeys(nil)
-	_ = conn.SetReadDeadline(time.Now().Add(5 * time.Second))
+	_ = rev.RW.(net.Conn).SetReadDeadline(time.Now().Add(5 * time.Second))
 	for {
-		if _, _, err := c.ReadFrame(); err != nil {
+		if _, _, err := rev.ReadFrame(); err != nil {
 			break
 		}
 	}
@@ -143,13 +138,10 @@ func TestWebSFTP(t *testing.T) {
 	_, dev, _ := ed25519.GenerateKey(rand.Reader)
 	srv.setKeys([]string{webnoise.AuthorizedKey(dev.Public().(ed25519.PublicKey))})
 
-	c, conn, err := dialWeb(t, srv, dev)
-	if err != nil {
-		t.Fatal(err)
-	}
-	defer conn.Close()
-	c.WriteFrame(webproto.FrameSFTP, nil)
-	fs := &frameStream{fc: c}
+	sess := dialMux(t, srv, dev)
+	sf := openMux(t, sess)
+	sf.WriteFrame(webproto.FrameSFTP, nil)
+	fs := &webproto.ByteStream{FC: sf}
 	cl, err := sftp.NewClientPipe(fs, fs)
 	if err != nil {
 		t.Fatal(err)
@@ -194,24 +186,18 @@ func TestWebExec(t *testing.T) {
 	_, dev, _ := ed25519.GenerateKey(rand.Reader)
 	srv.setKeys([]string{webnoise.AuthorizedKey(dev.Public().(ed25519.PublicKey))})
 
-	c, conn, err := dialWeb(t, srv, dev)
-	if err != nil {
-		t.Fatal(err)
-	}
-	defer conn.Close()
-	c.WriteFrame(webproto.FrameExec, []byte("printf 'tunn-%s\\n' exec"))
-	out, code, exited := readUntil(t, c, conn, "")
+	sess := dialMux(t, srv, dev)
+	ex := openMux(t, sess)
+	ex.WriteFrame(webproto.FrameExec, []byte("printf 'tunn-%s\\n' exec"))
+	out, code, exited := readUntil(t, ex, ex.RW.(net.Conn), "")
 	if !strings.Contains(out, "tunn-exec") || !exited || code != 0 {
 		t.Fatalf("out=%q code=%d exited=%v", out, code, exited)
 	}
 
 	// A failing command still answers with its exit code.
-	c, conn, err = dialWeb(t, srv, dev)
-	if err != nil {
-		t.Fatal(err)
-	}
-	c.WriteFrame(webproto.FrameExec, []byte("exit 7"))
-	if _, code, exited := readUntil(t, c, conn, ""); !exited || code != 7 {
+	ex = openMux(t, sess)
+	ex.WriteFrame(webproto.FrameExec, []byte("exit 7"))
+	if _, code, exited := readUntil(t, ex, ex.RW.(net.Conn), ""); !exited || code != 7 {
 		t.Fatalf("exit = %d %v", code, exited)
 	}
 }
@@ -223,23 +209,20 @@ func TestWebExecMux(t *testing.T) {
 	_, dev, _ := ed25519.GenerateKey(rand.Reader)
 	srv.setKeys([]string{webnoise.AuthorizedKey(dev.Public().(ed25519.PublicKey))})
 
-	c, conn, err := dialWeb(t, srv, dev)
-	if err != nil {
-		t.Fatal(err)
-	}
-	defer conn.Close()
-	c.WriteFrame(webproto.FrameExecMux, nil)
+	sess := dialMux(t, srv, dev)
+	em := openMux(t, sess)
+	em.WriteFrame(webproto.FrameExecMux, nil)
 
 	// Two commands share the one stream, told apart by id.
-	c.WriteFrame(webproto.FrameExecRun, webproto.EncodeExecRun(1, "printf one; sleep 0.1; printf done"))
-	c.WriteFrame(webproto.FrameExecRun, webproto.EncodeExecRun(2, "printf two; exit 3"))
+	em.WriteFrame(webproto.FrameExecRun, webproto.EncodeExecRun(1, "printf one; sleep 0.1; printf done"))
+	em.WriteFrame(webproto.FrameExecRun, webproto.EncodeExecRun(2, "printf two; exit 3"))
 
 	out := map[uint32]string{}
 	code := map[uint32]int{}
 	exited := map[uint32]bool{}
-	_ = conn.SetReadDeadline(time.Now().Add(15 * time.Second))
+	_ = em.RW.(net.Conn).SetReadDeadline(time.Now().Add(15 * time.Second))
 	for len(exited) < 2 {
-		typ, p, err := c.ReadFrame()
+		typ, p, err := em.ReadFrame()
 		if err != nil {
 			t.Fatalf("read: %v (out=%v)", err, out)
 		}
@@ -266,10 +249,10 @@ func TestWebExecMux(t *testing.T) {
 	}
 
 	// Cancel kills a running command's process group, so its exit comes now.
-	c.WriteFrame(webproto.FrameExecRun, webproto.EncodeExecRun(7, "printf started; sleep 30"))
-	_ = conn.SetReadDeadline(time.Now().Add(15 * time.Second))
+	em.WriteFrame(webproto.FrameExecRun, webproto.EncodeExecRun(7, "printf started; sleep 30"))
+	_ = em.RW.(net.Conn).SetReadDeadline(time.Now().Add(15 * time.Second))
 	for {
-		typ, p, err := c.ReadFrame()
+		typ, p, err := em.ReadFrame()
 		if err != nil {
 			t.Fatalf("start read: %v", err)
 		}
@@ -279,9 +262,9 @@ func TestWebExecMux(t *testing.T) {
 			}
 		}
 	}
-	c.WriteFrame(webproto.FrameExecCancel, webproto.EncodeExecID(7))
+	em.WriteFrame(webproto.FrameExecCancel, webproto.EncodeExecID(7))
 	for {
-		typ, p, err := c.ReadFrame()
+		typ, p, err := em.ReadFrame()
 		if err != nil {
 			t.Fatalf("cancel read: %v", err)
 		}
@@ -300,18 +283,15 @@ func TestWebStats(t *testing.T) {
 	_, dev, _ := ed25519.GenerateKey(rand.Reader)
 	srv.setKeys([]string{webnoise.AuthorizedKey(dev.Public().(ed25519.PublicKey))})
 
-	c, conn, err := dialWeb(t, srv, dev)
-	if err != nil {
-		t.Fatal(err)
-	}
-	defer conn.Close()
-	c.WriteFrame(webproto.FrameOpen, webproto.EncodeSize(webproto.Size{Cols: 80, Rows: 24}))
-	waitPrompt(t, c, conn)
+	sess := dialMux(t, srv, dev)
+	term := openMux(t, sess)
+	term.WriteFrame(webproto.FrameOpen, webproto.EncodeSize(webproto.Size{Cols: 80, Rows: 24}))
+	waitPrompt(t, term, term.RW.(net.Conn))
 
-	_ = conn.SetReadDeadline(time.Now().Add(15 * time.Second))
-	c.WriteFrame(webproto.FrameStats, nil)
+	_ = term.RW.(net.Conn).SetReadDeadline(time.Now().Add(15 * time.Second))
+	term.WriteFrame(webproto.FrameStats, nil)
 	for {
-		typ, p, err := c.ReadFrame()
+		typ, p, err := term.ReadFrame()
 		if err != nil {
 			t.Fatalf("read: %v", err)
 		}
@@ -332,8 +312,8 @@ func TestWebStats(t *testing.T) {
 }
 
 // dialMux opens a FrameMux web session and runs a hashicorp/yamux client over
-// it (the browser half): the same frameStream adapter the node serves, on the
-// test's side.
+// it (the browser half): the same webproto.ByteStream adapter the node serves,
+// on the test's side.
 func dialMux(t *testing.T, srv *innerServer, dev ed25519.PrivateKey) *yamux.Session {
 	t.Helper()
 	c, conn, err := dialWeb(t, srv, dev)
@@ -346,7 +326,7 @@ func dialMux(t *testing.T, srv *innerServer, dev ed25519.PrivateKey) *yamux.Sess
 	cfg := yamux.DefaultConfig()
 	cfg.LogOutput = io.Discard
 	cfg.EnableKeepAlive = false
-	sess, err := yamux.Client(&frameStream{fc: c}, cfg)
+	sess, err := yamux.Client(&webproto.ByteStream{FC: c}, cfg)
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -355,14 +335,14 @@ func dialMux(t *testing.T, srv *innerServer, dev ed25519.PrivateKey) *yamux.Sess
 }
 
 // openMux opens one logical stream and returns its frame codec.
-func openMux(t *testing.T, sess *yamux.Session) *streamFrames {
+func openMux(t *testing.T, sess *yamux.Session) *webproto.StreamFrames {
 	t.Helper()
 	st, err := sess.OpenStream()
 	if err != nil {
 		t.Fatal(err)
 	}
 	t.Cleanup(func() { _ = st.Close() })
-	return &streamFrames{rw: st}
+	return &webproto.StreamFrames{RW: st}
 }
 
 // TestWebMux drives the production FrameMux path: a terminal, a file session,
@@ -381,9 +361,9 @@ func TestWebMux(t *testing.T) {
 	// A terminal on one stream.
 	term := openMux(t, sess)
 	term.WriteFrame(webproto.FrameOpen, webproto.EncodeSize(webproto.Size{Cols: 90, Rows: 20}))
-	waitPrompt(t, term, term.rw.(net.Conn))
+	waitPrompt(t, term, term.RW.(net.Conn))
 	term.WriteFrame(webproto.FrameData, []byte("stty size; echo tu''nn-$((40+2))\n"))
-	out, _, _ := readUntil(t, term, term.rw.(net.Conn), "tunn-42")
+	out, _, _ := readUntil(t, term, term.RW.(net.Conn), "tunn-42")
 	if !strings.Contains(out, "20 90") {
 		t.Fatalf("size not applied: %q", out)
 	}
@@ -391,19 +371,19 @@ func TestWebMux(t *testing.T) {
 	// A command on a second stream, while the terminal stays open.
 	exec := openMux(t, sess)
 	exec.WriteFrame(webproto.FrameExec, []byte("printf 'mux-%s\\n' exec"))
-	eout, code, exited := readUntil(t, exec, exec.rw.(net.Conn), "")
+	eout, code, exited := readUntil(t, exec, exec.RW.(net.Conn), "")
 	if !strings.Contains(eout, "mux-exec") || !exited || code != 0 {
 		t.Fatalf("exec: out=%q code=%d exited=%v", eout, code, exited)
 	}
 
 	// The terminal is unaffected by the other stream.
 	term.WriteFrame(webproto.FrameData, []byte("echo still-$((2*3))\n"))
-	readUntil(t, term, term.rw.(net.Conn), "still-6")
+	readUntil(t, term, term.RW.(net.Conn), "still-6")
 
 	// SFTP on its own stream.
 	sftpStream := openMux(t, sess)
 	sftpStream.WriteFrame(webproto.FrameSFTP, nil)
-	fs := &frameStream{fc: sftpStream}
+	fs := &webproto.ByteStream{FC: sftpStream}
 	cl, err := sftp.NewClientPipe(fs, fs)
 	if err != nil {
 		t.Fatal(err)
@@ -415,7 +395,7 @@ func TestWebMux(t *testing.T) {
 		t.Fatal(err)
 	}
 	// Closing the stream lets the client's reader exit; cl.Close would wait on it.
-	_ = sftpStream.rw.(net.Conn).Close()
+	_ = sftpStream.RW.(net.Conn).Close()
 
 	// A shared exec mux on a fourth stream: two commands told apart by id.
 	em := openMux(t, sess)
@@ -445,10 +425,10 @@ func TestWebMux(t *testing.T) {
 
 	// Resetting one stream leaves the others running: the exec mux stream goes
 	// away, the terminal keeps answering.
-	emStream := em.rw.(net.Conn)
+	emStream := em.RW.(net.Conn)
 	_ = emStream.Close()
 	term.WriteFrame(webproto.FrameData, []byte("echo after-$((5+1))\n"))
-	readUntil(t, term, term.rw.(net.Conn), "after-6")
+	readUntil(t, term, term.RW.(net.Conn), "after-6")
 }
 
 // TestWebMuxStreamIsolation checks that one stream's process group is killed
@@ -464,15 +444,15 @@ func TestWebMuxStreamIsolation(t *testing.T) {
 	sess := dialMux(t, srv, dev)
 	term := openMux(t, sess)
 	term.WriteFrame(webproto.FrameOpen, webproto.EncodeSize(webproto.Size{Cols: 80, Rows: 24}))
-	waitPrompt(t, term, term.rw.(net.Conn))
+	waitPrompt(t, term, term.RW.(net.Conn))
 
 	// A long command on its own stream, cancelled by closing that stream.
 	long := openMux(t, sess)
 	long.WriteFrame(webproto.FrameExec, []byte("sleep 30; echo never"))
-	_ = long.rw.(net.Conn).Close()
+	_ = long.RW.(net.Conn).Close()
 
 	term.WriteFrame(webproto.FrameData, []byte("echo alive\n"))
-	readUntil(t, term, term.rw.(net.Conn), "alive")
+	readUntil(t, term, term.RW.(net.Conn), "alive")
 }
 
 // TestStreamFrames checks the per-yamux-stream frame codec: a length-prefixed
@@ -480,7 +460,7 @@ func TestWebMuxStreamIsolation(t *testing.T) {
 // writers an exec mux produces.
 func TestStreamFrames(t *testing.T) {
 	var buf bytes.Buffer
-	f := &streamFrames{rw: &buf}
+	f := &webproto.StreamFrames{RW: &buf}
 	if err := f.WriteFrame(webproto.FrameData, []byte("hello")); err != nil {
 		t.Fatal(err)
 	}
@@ -498,7 +478,7 @@ func TestStreamFrames(t *testing.T) {
 
 	// Concurrent writers never interleave: every frame reads back whole.
 	var conc bytes.Buffer
-	c := &streamFrames{rw: &conc}
+	c := &webproto.StreamFrames{RW: &conc}
 	var wg sync.WaitGroup
 	for g := 0; g < 8; g++ {
 		wg.Add(1)

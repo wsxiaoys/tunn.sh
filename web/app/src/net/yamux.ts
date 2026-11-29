@@ -1,11 +1,12 @@
 // Spike (proto/yamux-js): nest one yamux session inside one tunn.sh Noise web
 // session. The Noise transport is message-framed (2-byte length + 1 type byte,
 // see crypto/noise.ts); yamux wants a duplex byte stream, so this adapter
-// carries yamux bytes in FrameData frames — the mirror of internal/node's
-// frameStream, which does the same on the node side.
+// carries yamux bytes in FrameData frames — the mirror of internal/webproto's
+// ByteStream, which does the same on the node side.
 //
-// The node's serveWeb would read the first frame and, on FrameMux, run
-// yamux.Server over frameStream; this class is the browser half.
+// Every web session is muxed: serveWeb reads the first frame, requires
+// FrameMux, and runs yamux.Server over a ByteStream; this class is the browser
+// half.
 import { createClient, type Session as YamuxSession } from "@stateforward/yamux.ts";
 import {
   type CipherState,

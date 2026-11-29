@@ -1012,7 +1012,7 @@ func TestSpliceFailure(t *testing.T) {
 	h.stopNode()
 	offline("no lease")
 	lease, _ := json.Marshal(map[string]any{"edge_id": h.edgeID[edgeB], "edge_addr": h.edge[edgeB],
-		"epoch": "0", "kinds": []string{"ssh", "web", "mux"}})
+		"epoch": "0", "kinds": []string{"ssh", "web"}})
 	h.mr.Set("tunn:node:"+h.gpuKey, string(lease))
 	before := strings.Count(h.logs[edgeB].String(), "gpu: offline")
 	offline("stale lease naming B")
@@ -1170,7 +1170,7 @@ func TestSpliceAuthorization(t *testing.T) {
 
 	// A lease naming edge A for idle changes nothing B tells: offline.
 	lease, _ := json.Marshal(map[string]any{"edge_id": h.edgeID[edgeA], "edge_addr": h.edge[edgeA],
-		"epoch": "0", "kinds": []string{"ssh", "web", "mux"}, "room": h.room})
+		"epoch": "0", "kinds": []string{"ssh", "web"}, "room": h.room})
 	h.mr.Set("tunn:node:"+idle, string(lease))
 	if got, relayed := splice(interedge.Open{Room: h.room, Target: idle, Kind: "ssh", Caller: admin}); got != interedge.ResultOffline || len(relayed) != 0 {
 		t.Errorf("idle leased by A: B answered %q and relayed %q; want offline and nothing", got, relayed)

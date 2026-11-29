@@ -29,7 +29,6 @@ type Status =
   | "failed"
   | "missing" // no such node in the room
   | "outdated" // node's tunn has no web terminals
-  | "nomux" // node's tunn has web terminals but no nested mux (out of date)
   | "pin"; // host key changed: ask
 
 const enc = new TextEncoder();
@@ -173,7 +172,6 @@ export function Terminal(p: { name: string; room: Msg; device: Device; relay: st
     if (!cur) return setStatus("missing");
     if (!cur.online || !cur.host_key) return setStatus("waiting");
     if (!cur.streams?.includes("web")) return setStatus("outdated");
-    if (!cur.streams?.includes("mux")) return setStatus("nomux");
     const room = roomRef.current.room ?? "";
     if (trustNewKey) await repin(room, cur.name, cur.host_key);
     else if ((await checkPin(room, cur.name, cur.host_key)) === "changed") return setStatus("pin");
@@ -578,9 +576,7 @@ export function Terminal(p: { name: string; room: Msg; device: Device; relay: st
         ? { cls: "muted", text: "connecting…" }
         : status === "reconnecting"
           ? { cls: "warn", text: "reattaching…" }
-          : status === "nomux"
-            ? { cls: "bad", text: "out of date" }
-            : { cls: "bad", text: status };
+          : { cls: "bad", text: status };
   const connTitle = open
     ? `Connected · end-to-end encrypted${mux ? ` · ${mux}` : ""}`
     : conn.text;
@@ -947,12 +943,6 @@ function overlayFor(
       return {
         title: `${name} runs an older tunn`,
         body: "Restart it with the current client (ssh tunn.sh connect --daemon | sh) to use web terminals.",
-        retry: "Retry",
-      };
-    case "nomux":
-      return {
-        title: `${name} is out of date`,
-        body: "Its tunn updates itself on the next reconnect; then this page runs the terminal, files and git over one session.",
         retry: "Retry",
       };
     case "pin":
