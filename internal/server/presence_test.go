@@ -13,7 +13,7 @@ import (
 
 // Cross-edge presence through two server instances: a node held by edge A is
 // online in `info` and in the browser's room snapshot on edge B, host key
-// included, exactly as it would be on A (M10-D8, M11-D27). info's format is
+// included, exactly as it would be on A. info's format is
 // unchanged.
 func TestCrossEdgePresenceInInfoAndSnapshot(t *testing.T) {
 	mr := miniredis.RunT(t)

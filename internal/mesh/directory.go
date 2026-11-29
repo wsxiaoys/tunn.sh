@@ -21,7 +21,7 @@ type nodeDirectory interface {
 	// inter-edge address, holds it; ok is false otherwise.
 	holder(key string) (l nodeLease, ok bool)
 	// elsewhere lists the nodes of roomID other edges hold, unnamed, from
-	// this edge's presence view (M10-D8); forget drops node key from it if
+	// this edge's presence view; forget drops node key from it if
 	// its entry is the registration upTo or older, reporting a change.
 	elsewhere(roomID string) []NodeInfo
 	forget(key string, upTo epoch) bool

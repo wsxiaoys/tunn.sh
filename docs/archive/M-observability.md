@@ -40,7 +40,7 @@ busy** they are:
 - What is missing is a **live session count**. `mesh.NodeInfo.Streams` (an
   active relayed-session count) is filled only for nodes *this* edge holds; a
   node another edge holds comes from its lease with `Streams` zero — the
-  counters stay at the holding edge (M10-D8). So `info` and the browser show
+  counters stay at the holding edge. So `info` and the browser show
   nothing live for remote nodes.
 
 A naming trap to avoid: `webproto.Node.Streams []string` is already the *kinds*
@@ -82,7 +82,7 @@ Two cuts, cheapest first:
   it depends on which edge the admin's request landed on (anycast).
 - **Cut B — put the count in the lease.** Add the node's live `streams` to
   `leaseJSON` so every edge can show a count for every node; at most one
-  `leaseRefresh` (10 s) stale. This is a small, real **reversal of M10-D8**
+  `leaseRefresh` (10 s) stale. This is a small, real **reversal of the holding-edge counters**
   ("counters stay at the holding edge") and the only design decision here. It
   touches one field on the existing 10 s tick, not the hot path.
 
@@ -144,7 +144,7 @@ Each phase ships on its own.
 
 ### P1: make the count available for remote nodes (Cut B) and push it live
 - Add the node's live `streams` to the lease (`leaseJSON`) so every edge shows
-  a count for every node — the M10-D8 reversal, ≤10 s stale.
+  a count for every node — the reversal, ≤10 s stale.
 - Surface it in the **browser room page** over the existing room-scoped control
   WebSocket (`webproto.PathControl`, `TypeRoom` snapshots driven by
   `Mesh.Watch()`). The room view is exactly what that socket is authenticated
@@ -174,7 +174,7 @@ identity question.
 | --- | --- | --- |
 | Scope | room view only | a fleet view needs a non-room identity we are not adding |
 | Data source | the room-tagged node lease | a fleet-level record leaks room ids and has no consumer here |
-| Count locality (P1) | put the live count in the lease (Cut B) | keeping counters at the holding edge (M10-D8) makes the count depend on which edge served the request |
+| Count locality (P1) | put the live count in the lease (Cut B) | keeping counters at the holding edge makes the count depend on which edge served the request |
 | Write cadence | inside the existing 10 s lease transaction | a separate ticker doubles round trips and can disagree with the leases |
 | Live updates | existing room-scoped control WebSocket (`PathControl`) | SSE or a new endpoint is a second auth surface |
 | Bytes | deferred | a room view needs session counts, not throughput |
@@ -207,6 +207,7 @@ identity question.
 
 1. **Count locality (P0 → P1):** ship Cut A first (local counts only, cheap and
    honest) and add Cut B, or go straight to the lease extension? Cut B reverses
-   M10-D8; `M-edge-network.md` §7.2 currently marks the old behaviour *Settled*.
+   the holding-edge counters; `M-edge-network.md` §7.2 currently marks the old
+   behaviour *Settled*.
 2. **P1 surface:** the browser room page (reuse the existing control socket),
    or the admin TUI as well.

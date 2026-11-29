@@ -3,7 +3,7 @@
 // every WebSocket, get the room's state live, and open web terminals whose
 // Noise ciphertext is relayed to nodes unread.
 //
-// The app (app.tunn.sh) is not served here (M4-D4); only the static landing
+// The app (app.tunn.sh) is not served here; only the static landing
 // page for the apex, tunn.sh. There are no cookies; the Origin
 // header is checked against an allowlist.
 //
@@ -556,7 +556,7 @@ func (s *Server) stream(w http.ResponseWriter, r *http.Request) {
 		fail(ctx, c, webproto.CodeOutdated, outdated)
 		return
 	}
-	// Open and confirm the node stream before ready (PLAN-M11 M11-D8): a
+	// Open and confirm the node stream before ready: a
 	// node held by another edge is reached through the splice, and its
 	// failures map to the same codes.
 	stream, err := s.cfg.Mesh.Open(target, proto.StreamWeb)

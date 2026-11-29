@@ -134,9 +134,9 @@ func TestSpliceCallerRevocation(t *testing.T) {
 }
 
 // Redis stopped mid-session must not close a live caller session: the edge
-// cannot read the room, which is no answer about the caller (M11-D29).
+// cannot read the room, which is no answer about the caller.
 // Callers on both edges keep echoing through an outage longer than two
-// sweep intervals (M11-D30) — each edge logs that a re-check could not read
+// sweep intervals — each edge logs that a re-check could not read
 // the store and kept its sessions — and after Redis returns.
 func TestSpliceCallerOutageKeepsSessions(t *testing.T) {
 	h := newCallerHarness(t)

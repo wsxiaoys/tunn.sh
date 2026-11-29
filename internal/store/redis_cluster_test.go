@@ -7,8 +7,8 @@ import (
 	"testing"
 )
 
-// Two instances (A and B) share one Redis, as two relay machines would
-// (PLAN-M9 M9.2): each sees the other's writes, and concurrent writes keep
+// Two instances (A and B) share one Redis, as two relay machines would:
+// each sees the other's writes, and concurrent writes keep
 // one key in at most one room without losing room updates.
 func TestRedisTwoInstances(t *testing.T) {
 	mr, a := newRedis(t)

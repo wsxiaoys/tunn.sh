@@ -145,7 +145,7 @@ func TestPresenceResyncFromLeases(t *testing.T) {
 }
 
 // Only nodes this edge could splice to are shown: an edge without an
-// inter-edge address keeps no view (such a node is offline there, M11-D5),
+// inter-edge address keeps no view (such a node is offline there),
 // and a node held by an edge without one is not shown elsewhere.
 func TestPresenceNeedsInterEdgeAddresses(t *testing.T) {
 	f := newRedisFleet(t)

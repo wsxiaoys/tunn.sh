@@ -21,7 +21,7 @@ import (
 	"tunn.sh/internal/store"
 )
 
-// redisFleet is several edges sharing one Redis: the rooms (M9's redis
+// redisFleet is several edges sharing one Redis: the rooms (the redis
 // store) and one live mesh (the redis directory and bus). Each edge has its
 // own store, publishing room.changed under the edge's id, as in a server.
 type redisFleet struct {
@@ -405,7 +405,7 @@ func TestRedisRefreshDropsOverwrittenLease(t *testing.T) {
 }
 
 // A change made through an edge's mesh is announced once, by the store in
-// its commit (M11-D11): the mesh no longer publishes its own room.changed,
+// its commit: the mesh no longer publishes its own room.changed,
 // and the event carries the room's revision, and closed when it closed it.
 func TestRedisRoomChangedPublishedOnceByStore(t *testing.T) {
 	f := newRedisFleet(t)
@@ -771,8 +771,8 @@ func TestRedisStoreReadDeadConnCostsOneAttempt(t *testing.T) {
 	}
 }
 
-// A Redis that stays silent still yields ErrUnavailable (M11-D29: fail
-// closed, never "not found"), once the attempts are spent and well inside
+// A Redis that stays silent still yields ErrUnavailable (fail closed,
+// never "not found"), once the attempts are spent and well inside
 // the store's 10 s bound.
 func TestRedisStoreReadSilentRedisUnavailable(t *testing.T) {
 	_, p, st, _, key := storeBehindProxy(t, 1)

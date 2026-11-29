@@ -344,7 +344,7 @@ func TestEditNodeEnterSavesFromName(t *testing.T) {
 	}
 }
 
-// Editing a node also edits its note (M5-D7): the note row opens a full-width
+// Editing a node also edits its note: the note row opens a full-width
 // dialog, and the value shows in the detail block after saving.
 func TestEditNodeNote(t *testing.T) {
 	m, ms := newTestModel(t, 100, 30)
@@ -376,7 +376,7 @@ func TestEditNodeNote(t *testing.T) {
 }
 
 // A long note wraps in the dialog at the frame width; the form row stays one
-// line and the full note is still saved (M5-D7).
+// line and the full note is still saved.
 func TestEditNodeLongNoteDialog(t *testing.T) {
 	m, ms := newTestModel(t, 44, 30) // narrow, so the dialog must wrap
 	ms.AddMember(m.roomID, newKey(t, ""), "gpu", nodeOnly)

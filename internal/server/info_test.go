@@ -79,7 +79,7 @@ tinybox   linux/amd64       ssh tunn.sh+tinybox · sin
 	}
 }
 
-// The node note (M5-D7) is an extra column: online rows show platform + note
+// The node note is an extra column: online rows show platform + note
 // + command, offline rows show offline + note.
 func TestWriteInfoNotes(t *testing.T) {
 	s := &Server{Public: ParsePublic("tunn.sh")}

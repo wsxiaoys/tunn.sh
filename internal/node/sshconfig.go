@@ -13,7 +13,7 @@ import (
 // The managed block `tunn connect` writes into the user's ssh config: it
 // pins the identity this node connects with and defines `Host tunn.sh+*` so
 // `ssh tunn.sh+<name> '<cmd>'` and `scp` reach the room through tunn.sh
-// (M5.2, M8). The block format and markers live in internal/sshconfig, shared
+// (M8). The block format and markers live in internal/sshconfig, shared
 // with the server's `ssh-config` installer. The markers let the block be
 // found, refreshed, and removed by hand.
 const (

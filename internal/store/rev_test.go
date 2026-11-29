@@ -212,8 +212,8 @@ func nextEvent(t *testing.T, events <-chan *redis.Message) roomChangedEvent {
 	return roomChangedEvent{}
 }
 
-// The write, its tunn:rooms entry and its room.changed are one MULTI/EXEC
-// (M11-D10/D11): each committed change publishes exactly one event carrying
+// The write, its tunn:rooms entry and its room.changed are one MULTI/EXEC:
+// each committed change publishes exactly one event carrying
 // its new revision, and a refused change publishes none.
 func TestRedisRoomChangedInCommit(t *testing.T) {
 	mr := miniredis.RunT(t)

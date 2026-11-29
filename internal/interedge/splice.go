@@ -8,11 +8,11 @@ import (
 	"time"
 )
 
-// A splice is one yamux stream on an inter-edge session (PLAN-M11 §2.2). The
+// A splice is one yamux stream on an inter-edge session. The
 // caller's edge (A) opens it and writes one Open line; the holding edge (B)
-// re-checks the grant against its own store (M11-D9), opens the node stream
+// re-checks the grant against its own store, opens the node stream
 // and answers one Result line. Only on ResultOK does A accept the caller's
-// channel (M11-D8); after the two lines neither edge parses a byte.
+// channel; after the two lines neither edge parses a byte.
 
 // Open is the first line A writes on a splice stream: which node, for which
 // caller, in which room, and the stream kind (proto.StreamSSH/StreamWeb).

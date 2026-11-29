@@ -723,7 +723,7 @@ func (m Model) submit() (tea.Model, tea.Cmd) {
 		}
 	}
 	if err == nil && nodeTab {
-		// The note is room metadata (M5-D7); set it on the member that
+		// The note is room metadata; set it on the member that
 		// this tab just authorized or edited.
 		if upd, nerr := m.mesh.SetNote(m.roomID, mem.Name, m.noteIn.Value()); nerr == nil {
 			mem = upd

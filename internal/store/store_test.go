@@ -276,7 +276,7 @@ func testDerivedNames(t *testing.T, s Store) {
 	}
 }
 
-// Members with neither node nor admin (e.g. the M1 {"role": "box"} format)
+// Members with neither node nor admin (e.g. the legacy {"role": "box"} format)
 // are skipped with a warning rather than migrated.
 func TestInvalidMembersWarn(t *testing.T) {
 	dir := t.TempDir()

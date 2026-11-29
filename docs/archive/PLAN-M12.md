@@ -8,7 +8,7 @@
 > (`TypeWelcome.Skill`). The skill prose now holds for any room member, node
 > or not. Kept for history.
 
-No backward compatibility (as in M2–M11): the ssh surface is a developing
+No backward compatibility (as in every milestone): the ssh surface is a developing
 interface. M12 adds no persisted format.
 
 **M12 in one line:** make the two local installers independent server

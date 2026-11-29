@@ -1,5 +1,5 @@
 // Package pair holds the one-time secrets an admin creates in the TUI: browser
-// pairing links and node invite codes (PLAN-M7). A browser or a
+// pairing links and node invite codes. A browser or a
 // machine claims one, waits, and the admin then approves or denies it in the
 // TUI.
 //
@@ -19,7 +19,7 @@ import (
 	"unicode"
 )
 
-// Kind is what a link enrolls: a paired browser (M4) or a node (M7).
+// Kind is what a link enrolls: a paired browser or a node.
 type Kind string
 
 const (
@@ -102,7 +102,7 @@ type Registry struct {
 
 // linkStore is the registry's internal seam for where links live and how a
 // claimer waits for the decision. localLinks keeps them in this process;
-// redisLinks keeps them in Redis (PLAN-M10 §2.1, M10.3).
+// redisLinks keeps them in Redis.
 type linkStore interface {
 	// add records a new link.
 	add(l *Link)

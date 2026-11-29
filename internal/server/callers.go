@@ -11,7 +11,7 @@ import (
 )
 
 // callerSweepInterval paces the periodic re-check of every live caller
-// session, the bound behind the immediate event path (M11-D30): a session
+// session, the bound behind the immediate event path: a session
 // granted concurrently with a revocation can miss that revocation's
 // notification, and then it is closed by the next sweep. So no session
 // outlives its revocation by more than this. It equals the 5 s revocation
@@ -41,7 +41,7 @@ func (s *callerSession) end(room string) {
 
 // callerSessions is the registry of the live caller sessions this edge
 // granted, by room and caller key. The edge that granted a session enforces
-// its revocation (PLAN-M11 M11-D30): on every change to a room it re-runs the
+// its revocation: on every change to a room it re-runs the
 // predicate that admitted each session there, and closes the sessions whose
 // answer changed. The relayed bytes are the end-to-end encrypted inner
 // session, so closing the channel is all it can do: the caller sees its
@@ -109,7 +109,7 @@ func (c *callerSessions) sweep(interval time.Duration) (stop func()) {
 // roomID ("" = every room) and closes those it no longer admits: the caller
 // revoked, downgraded or moved, the node revoked or no longer reachable to
 // it, or the room closed. A store it cannot read closes nothing: an outage
-// is no answer about the caller (M11-D29); it is logged once per re-check.
+// is no answer about the caller; it is logged once per re-check.
 func (c *callerSessions) recheck(roomID string) {
 	c.mu.Lock()
 	byCaller := map[string][]*callerSession{}

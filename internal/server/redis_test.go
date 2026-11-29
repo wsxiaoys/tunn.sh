@@ -29,7 +29,7 @@ func testKey(t *testing.T) string {
 }
 
 // Two servers on one Redis (TUNN_REDIS_URL) share their rooms: a room created
-// on A resolves on B, and a member added on B is visible on A (PLAN-M9 M9.2).
+// on A resolves on B, and a member added on B is visible on A.
 func TestTwoServersShareRedis(t *testing.T) {
 	mr := miniredis.RunT(t)
 	newServer := func() *Server {
@@ -59,7 +59,7 @@ func TestTwoServersShareRedis(t *testing.T) {
 }
 
 // The one switch wires the live mesh and pairing to Redis too, not just the
-// store (PLAN-M10 M10.4): a browser pairing link minted on A is claimed
+// store: a browser pairing link minted on A is claimed
 // through B and approved on A, and the approval's room change reaches B's
 // change feed. With either still in-process, B would not know the link and
 // would never see A's change.

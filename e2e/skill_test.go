@@ -20,7 +20,7 @@ import (
 
 // TestAgentSkill parses the shell commands out of the served skill and runs
 // them against the throwaway room: a renamed or removed command fails CI
-// instead of leaving the skill wrong (M5-D4, M12).
+// instead of leaving the skill wrong (M12).
 func TestAgentSkill(t *testing.T) {
 	m := newMesh(t)
 	m.connect("gpu")
@@ -201,7 +201,7 @@ func (m *mesh) runSkillForward(t *testing.T, id, home, line string) {
 
 // TestIdentitySSHConfig checks the managed block `tunn connect` writes: it
 // pins the node's identity, backs the file up, is idempotent, and makes the
-// short `ssh tunn.sh+<name>` form work from ~/.ssh/config alone (M5.2, M8).
+// short `ssh tunn.sh+<name>` form work from ~/.ssh/config alone (M8).
 func TestIdentitySSHConfig(t *testing.T) {
 	m := newMesh(t)
 	m.connect("gpu")

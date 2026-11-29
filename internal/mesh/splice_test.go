@@ -176,7 +176,7 @@ func TestSpliceLocalFastPathHasNoHop(t *testing.T) {
 	}
 }
 
-// A stale lease (M11-D7): the edge it names answers offline, A reads the
+// A stale lease: the edge it names answers offline, A reads the
 // lease again and retries once when it names another edge, and gives up
 // with ErrOffline when it does not. A never deletes a lease it does not hold,
 // and an edge it cannot reach is offline at once.
@@ -238,7 +238,7 @@ func TestSpliceStaleLease(t *testing.T) {
 	}
 }
 
-// B's re-check revalidates the room's revision (M11-D9, M11-D18): a caller
+// B's re-check revalidates the room's revision: a caller
 // removed behind B's cache, with no event delivered, is denied by B although
 // B's RAM copy of the room still lists it.
 func TestSpliceRecheckRevalidatesRevision(t *testing.T) {

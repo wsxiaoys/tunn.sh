@@ -208,7 +208,7 @@ func TestCacheRevIncrements(t *testing.T) {
 	testRevIncrements(t, newCacheEdge(t, miniredis.RunT(t), "a"))
 }
 
-// The 2-instance test (PLAN-M11 §5.6): two edges with caches on one Redis.
+// The 2-instance test: two edges with caches on one Redis.
 func TestCacheTwoInstances(t *testing.T) {
 	mr := miniredis.RunT(t)
 	a, b := newCacheEdge(t, mr, "a"), newCacheEdge(t, mr, "b")
@@ -436,7 +436,7 @@ func TestCacheBounds(t *testing.T) {
 }
 
 // Redis down: a live cache holding the room still reports Lookup as
-// unavailable (it cannot revalidate, M11-D18), never a hit or a miss, and
+// unavailable (it cannot revalidate), never a hit or a miss, and
 // caches nothing of the failure: with Redis back the key is found.
 func TestCacheUnavailable(t *testing.T) {
 	mr := miniredis.RunT(t)
