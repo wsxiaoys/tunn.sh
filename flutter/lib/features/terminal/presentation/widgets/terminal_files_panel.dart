@@ -5,6 +5,8 @@ import 'package:conduit/features/sftp/domain/sftp_entry.dart';
 import 'package:conduit/features/sftp/domain/sftp_session.dart';
 import 'package:conduit/features/terminal/domain/git_changes.dart';
 import 'package:conduit/features/terminal/domain/node_status.dart';
+import 'package:conduit/features/terminal/presentation/terminal_files_cache.dart';
+import 'package:conduit/features/terminal/presentation/terminal_files_paths.dart';
 import 'package:conduit/features/terminal/presentation/terminal_session_controller.dart';
 import 'package:conduit/features/terminal/presentation/widgets/terminal_file_viewer.dart';
 import 'package:flutter/material.dart';
@@ -17,8 +19,9 @@ enum TerminalFilesTab { browse, changes, docs }
 const double filesPanelDrawerBreakpoint = 720;
 
 /// Opens the in-terminal files panel: a drawer on wide screens, a draggable
-/// bottom sheet on phones. The panel shares the terminal's own SSH connection
-/// through [TerminalSessionController.openSftp] and [TerminalSessionController.exec].
+/// bottom sheet on phones. The panel reads the terminal session's
+/// [TerminalSessionController.filesCache], so it shares the session's SFTP
+/// connection and its TTL caches.
 Future<void> showTerminalFilesPanel({
   required BuildContext context,
   required TerminalSessionController session,
@@ -76,6 +79,11 @@ Future<void> showTerminalFilesPanel({
 
 /// The files panel itself: Browse (folders), Changes (git status + diff) and
 /// Docs (documents under the folder), plus a built-in file viewer.
+///
+/// Every read goes through [TerminalSessionController.filesCache]: a warm cache
+/// paints on the first frame, a fresh entry is reused instead of refetched, and
+/// a stale one is shown while it refreshes in the background. The shared SFTP
+/// session belongs to the cache and outlives the panel.
 class TerminalFilesPanel extends StatefulWidget {
   const TerminalFilesPanel({
     required this.session,
@@ -99,15 +107,6 @@ class TerminalFilesPanel extends StatefulWidget {
   State<TerminalFilesPanel> createState() => _TerminalFilesPanelState();
 }
 
-const int _docsLimit = 500;
-
-class _DocEntry {
-  const _DocEntry({required this.path, required this.name, required this.dir});
-  final String path;
-  final String name;
-  final String dir;
-}
-
 class _TerminalFilesPanelState extends State<TerminalFilesPanel> {
   SftpSession? _sftp;
   String? _home;
@@ -122,13 +121,10 @@ class _TerminalFilesPanelState extends State<TerminalFilesPanel> {
   bool _browseBusy = false;
   String? _browseError;
 
-  String? _repo;
-  GitBranch? _branch;
-  GitChangeGroup? _groups;
+  CachedGitStatus? _git;
   bool _changesBusy = false;
-  String? _changesEmpty;
 
-  List<_DocEntry> _docs = const [];
+  List<TerminalDoc> _docs = const [];
   bool _docsBusy = false;
 
   String? _viewing;
@@ -139,37 +135,78 @@ class _TerminalFilesPanelState extends State<TerminalFilesPanel> {
   ScrollController get _scroll =>
       widget.scrollController ?? (_ownScroll ??= ScrollController());
 
+  TerminalFilesCache get _cache => widget.session.filesCache;
+
   @override
   void initState() {
     super.initState();
+    final reported = widget.session.cwd;
+    if (reported != null && reported.isNotEmpty) {
+      _cwd = reported;
+      _ready = true;
+      _seedFromCache();
+    }
     unawaited(_init());
   }
 
   @override
   void dispose() {
-    // Close only this files session; the terminal's SSH connection stays up.
-    unawaited(_sftp?.close());
+    // The shared SFTP session is owned by the session cache and stays open for
+    // the next panel; the panel never closes it.
     _ownScroll?.dispose();
     super.dispose();
   }
 
+  /// Paints the active tab from a warm cache before the async init resolves, so
+  /// opening the panel never flashes a spinner when a prefetch already ran.
+  void _seedFromCache() {
+    final cwd = _cwd;
+    if (cwd == null) {
+      return;
+    }
+    switch (_tab) {
+      case TerminalFilesTab.browse:
+        final cached = _cache.peekEntries(cwd);
+        if (cached != null) {
+          _entries = cached.entries;
+        } else {
+          _browseBusy = true;
+        }
+      case TerminalFilesTab.changes:
+        final cached = _cache.peekGitStatus(cwd);
+        if (cached != null) {
+          _git = cached;
+        } else {
+          _changesBusy = true;
+        }
+      case TerminalFilesTab.docs:
+        final cached = _cache.peekDocs(cwd);
+        if (cached != null) {
+          _docs = cached.docs;
+        } else {
+          _docsBusy = true;
+        }
+    }
+  }
+
   Future<void> _init() async {
     try {
-      final sftp = await widget.session.openSftp();
+      final home = await _cache.resolveHome();
+      final sftp = await _cache.sharedSftp();
       if (!mounted) {
-        unawaited(sftp.close());
         return;
       }
       _sftp = sftp;
-      final home = await _resolveHome(sftp);
-      var cwd = '';
-      final reported = widget.session.cwd;
-      if (reported != null &&
-          reported.isNotEmpty &&
-          await _isDirectory(sftp, reported)) {
-        cwd = reported;
+      var cwd = _cwd;
+      if (cwd == null || cwd.isEmpty) {
+        final reported = widget.session.cwd;
+        cwd = (reported != null && reported.isNotEmpty) ? reported : home;
       }
-      if (cwd.isEmpty) {
+      // The reported folder may be gone; fall back to home. A cached listing
+      // already proves it is a directory, so this costs nothing when warm.
+      if (cwd != home &&
+          _cache.peekEntries(cwd) == null &&
+          !await _cache.isDirectory(cwd)) {
         cwd = home;
       }
       if (!mounted) {
@@ -189,55 +226,46 @@ class _TerminalFilesPanelState extends State<TerminalFilesPanel> {
     }
   }
 
-  Future<String> _resolveHome(SftpSession sftp) async {
-    try {
-      final resolved = await sftp.resolve('.');
-      return resolved.isEmpty ? '/' : resolved;
-    } catch (_) {
-      return '/';
-    }
-  }
-
-  Future<bool> _isDirectory(SftpSession sftp, String path) async {
-    try {
-      await sftp.list(path);
-      return true;
-    } catch (_) {
-      return false;
-    }
-  }
-
-  Future<void> _reload() async {
+  Future<void> _reload({bool force = false}) async {
     switch (_tab) {
       case TerminalFilesTab.browse:
-        await _loadBrowse();
+        await _loadBrowse(force: force);
       case TerminalFilesTab.changes:
-        await _loadChanges();
+        await _loadChanges(force: force);
       case TerminalFilesTab.docs:
-        await _loadDocs();
+        await _loadDocs(force: force);
     }
   }
 
   // ── Browse ───────────────────────────────────────────────────────────────
 
-  Future<void> _loadBrowse() async {
-    final sftp = _sftp;
+  Future<void> _loadBrowse({bool force = false}) async {
     final cwd = _cwd;
-    if (sftp == null || cwd == null) {
+    if (cwd == null) {
       return;
     }
-    setState(() {
-      _browseBusy = true;
-      _browseError = null;
-    });
+    final cached = _cache.peekEntries(cwd);
+    if (cached != null) {
+      // Stale-while-revalidate: show the last listing, no spinner.
+      setState(() {
+        _entries = cached.entries;
+        _browseError = null;
+        _browseBusy = false;
+      });
+    } else {
+      setState(() {
+        _browseBusy = true;
+        _browseError = null;
+      });
+    }
     try {
-      final entries = await sftp.list(cwd);
+      final result = await _cache.loadEntries(cwd, force: force);
       if (!mounted || _cwd != cwd) {
         return;
       }
-      final sorted = [...entries]..sort(_compareEntries);
       setState(() {
-        _entries = sorted;
+        _entries = result.entries;
+        _browseError = null;
         _browseBusy = false;
       });
     } catch (error) {
@@ -250,13 +278,6 @@ class _TerminalFilesPanelState extends State<TerminalFilesPanel> {
         _browseBusy = false;
       });
     }
-  }
-
-  int _compareEntries(SftpEntry a, SftpEntry b) {
-    if (a.isDirectory != b.isDirectory) {
-      return a.isDirectory ? -1 : 1;
-    }
-    return a.name.toLowerCase().compareTo(b.name.toLowerCase());
   }
 
   Future<void> _navigate(String path) async {
@@ -273,8 +294,7 @@ class _TerminalFilesPanelState extends State<TerminalFilesPanel> {
       await _navigate(entry.path);
       return;
     }
-    final sftp = _sftp;
-    if (entry.isSymlink && sftp != null && await _isDirectory(sftp, entry.path)) {
+    if (entry.isSymlink && await _cache.isDirectory(entry.path)) {
       await _navigate(entry.path);
       return;
     }
@@ -283,65 +303,35 @@ class _TerminalFilesPanelState extends State<TerminalFilesPanel> {
 
   // ── Changes ──────────────────────────────────────────────────────────────
 
-  Future<void> _loadChanges() async {
+  Future<void> _loadChanges({bool force = false}) async {
     final cwd = _cwd;
     if (cwd == null) {
       return;
     }
+    final cached = _cache.peekGitStatus(cwd);
+    if (cached != null) {
+      setState(() {
+        _git = cached;
+        _changesBusy = false;
+      });
+    } else {
+      setState(() => _changesBusy = true);
+    }
+    final result = await _cache.loadGitStatus(cwd, force: force);
+    if (!mounted || _cwd != cwd) {
+      return;
+    }
     setState(() {
-      _changesBusy = true;
-      _changesEmpty = null;
+      _git = result;
+      _changesBusy = false;
     });
-    try {
-      final result = await widget.session.exec(statusCmd(cwd));
-      if (!mounted) {
-        return;
-      }
-      final parsed = parseStatus(result.stdout);
-      if (parsed == null || parsed.repo.isEmpty || result.exitCode != 0) {
-        setState(() {
-          _changesEmpty = _repoMessage(result);
-          _repo = null;
-          _branch = null;
-          _groups = null;
-          _changesBusy = false;
-        });
-        return;
-      }
-      setState(() {
-        _repo = parsed.repo;
-        _branch = parseBranch(parsed.status);
-        _groups = groupChanges(parseChanges(parsed.status));
-        _changesEmpty = null;
-        _changesBusy = false;
-      });
-    } on Object {
-      if (!mounted) {
-        return;
-      }
-      setState(() {
-        _changesEmpty = 'Git is unavailable on this node';
-        _repo = null;
-        _branch = null;
-        _groups = null;
-        _changesBusy = false;
-      });
-    }
-  }
-
-  String _repoMessage(ExecOutput result) {
-    final stderr = result.stderr.toLowerCase();
-    if (stderr.contains('not found') || stderr.contains('no such file')) {
-      return 'Git is unavailable on this node';
-    }
-    return 'Not a git repository';
   }
 
   Future<void> _openChange(GitChange change, bool staged) async {
     if (change.x == '?' && change.y == '?') {
       final root = _repo ?? _cwd;
       if (root != null) {
-        setState(() => _viewing = _joinPath(root, change.path));
+        setState(() => _viewing = joinPath(root, change.path));
       }
       return;
     }
@@ -357,7 +347,7 @@ class _TerminalFilesPanelState extends State<TerminalFilesPanel> {
         return;
       }
       setState(() {
-        _diffPath = _joinPath(repo, change.path);
+        _diffPath = joinPath(repo, change.path);
         _diffText = result.stdout.isEmpty ? '(no changes)' : result.stdout;
       });
     } catch (error) {
@@ -365,106 +355,51 @@ class _TerminalFilesPanelState extends State<TerminalFilesPanel> {
         return;
       }
       setState(() {
-        _diffPath = _joinPath(repo, change.path);
+        _diffPath = joinPath(repo, change.path);
         _diffText = '$error';
       });
     }
   }
 
+  String? get _repo {
+    final repo = _git?.repo;
+    return (repo != null && repo.isNotEmpty) ? repo : null;
+  }
+
   // ── Docs ─────────────────────────────────────────────────────────────────
 
-  Future<void> _loadDocs() async {
-    final sftp = _sftp;
+  Future<void> _loadDocs({bool force = false}) async {
     final cwd = _cwd;
-    if (sftp == null || cwd == null) {
+    if (cwd == null) {
       return;
     }
-    setState(() => _docsBusy = true);
-    final docs = <_DocEntry>[];
-    final seen = <String>{};
-    await _collectDocs(sftp, cwd, docs, seen);
-    await _collectDocs(sftp, _joinPath(cwd, 'docs'), docs, seen);
-    if (docs.length < _docsLimit && widget.session.isConnected) {
-      try {
-        final result = await widget.session.exec(
-          gitCmd(
-            cwd,
-            'ls-files -z --cached --others --exclude-standard -- '
-            "'*.md' '*.mdx' '*.txt' '*.rst' '*.adoc'",
-          ),
-        );
-        if (result.exitCode == 0) {
-          for (final rel in result.stdout.split('\u0000')) {
-            if (rel.isEmpty) {
-              continue;
-            }
-            final path = _joinPath(cwd, rel);
-            if (seen.add(path)) {
-              docs.add(
-                _DocEntry(path: path, name: _baseName(path), dir: _dirName(path)),
-              );
-            }
-            if (docs.length >= _docsLimit) {
-              break;
-            }
-          }
-        }
-      } catch (_) {
-        // No git on the node: the SFTP scan above already answered.
-      }
+    final cached = _cache.peekDocs(cwd);
+    if (cached != null) {
+      setState(() {
+        _docs = cached.docs;
+        _docsBusy = false;
+      });
+    } else {
+      setState(() => _docsBusy = true);
     }
-    docs.sort((a, b) => a.path.toLowerCase().compareTo(b.path.toLowerCase()));
-    if (!mounted) {
-      return;
-    }
-    setState(() {
-      _docs = docs;
-      _docsBusy = false;
-    });
-  }
-
-  Future<void> _collectDocs(
-    SftpSession sftp,
-    String dir,
-    List<_DocEntry> docs,
-    Set<String> seen,
-  ) async {
-    if (docs.length >= _docsLimit) {
-      return;
-    }
-    List<SftpEntry> entries;
     try {
-      entries = await sftp.list(dir);
-    } catch (_) {
-      return;
-    }
-    for (final entry in entries) {
-      if (entry.isDirectory || !_isDocName(entry.name)) {
-        continue;
-      }
-      if (seen.add(entry.path)) {
-        docs.add(
-          _DocEntry(
-            path: entry.path,
-            name: entry.name,
-            dir: _dirName(entry.path),
-          ),
-        );
-      }
-      if (docs.length >= _docsLimit) {
+      final result = await _cache.loadDocs(cwd, force: force);
+      if (!mounted || _cwd != cwd) {
         return;
       }
+      setState(() {
+        _docs = result.docs;
+        _docsBusy = false;
+      });
+    } catch (_) {
+      if (!mounted || _cwd != cwd) {
+        return;
+      }
+      setState(() {
+        _docs = const [];
+        _docsBusy = false;
+      });
     }
-  }
-
-  bool _isDocName(String name) {
-    final dot = name.lastIndexOf('.');
-    if (dot <= 0) {
-      return false;
-    }
-    return const {'md', 'mdx', 'txt', 'rst', 'adoc'}.contains(
-      name.substring(dot + 1).toLowerCase(),
-    );
   }
 
   // ── Actions ──────────────────────────────────────────────────────────────
@@ -478,16 +413,7 @@ class _TerminalFilesPanelState extends State<TerminalFilesPanel> {
   }
 
   void _refresh() {
-    setState(() {
-      _entries = null;
-      _browseError = null;
-      _repo = null;
-      _branch = null;
-      _groups = null;
-      _changesEmpty = null;
-      _docs = const [];
-    });
-    unawaited(_reload());
+    unawaited(_reload(force: true));
   }
 
   void _insertPath(String path) {
@@ -507,8 +433,8 @@ class _TerminalFilesPanelState extends State<TerminalFilesPanel> {
       final path = _diffPath ?? '';
       return TerminalDiffView(
         path: path,
-        name: _baseName(path),
-        subtitle: _tilde(_dirName(path)),
+        name: baseName(path),
+        subtitle: _tilde(dirName(path)),
         text: _diffText!,
         palette: palette,
         brightness: brightness,
@@ -525,8 +451,8 @@ class _TerminalFilesPanelState extends State<TerminalFilesPanel> {
       return TerminalFileViewer(
         sftp: sftp,
         path: viewing,
-        name: _baseName(viewing),
-        subtitle: _tilde(_dirName(viewing)),
+        name: baseName(viewing),
+        subtitle: _tilde(dirName(viewing)),
         palette: palette,
         brightness: brightness,
         onBack: () => setState(() => _viewing = null),
@@ -624,7 +550,7 @@ class _TerminalFilesPanelState extends State<TerminalFilesPanel> {
       child: Row(
         children: [
           InkWell(
-            onTap: cwd == '/' ? null : () => unawaited(_navigate(_parentPath(cwd))),
+            onTap: cwd == '/' ? null : () => unawaited(_navigate(parentPath(cwd))),
             borderRadius: BorderRadius.circular(4),
             child: Padding(
               padding: const EdgeInsets.symmetric(horizontal: 8, vertical: 6),
@@ -722,22 +648,25 @@ class _TerminalFilesPanelState extends State<TerminalFilesPanel> {
   }
 
   Widget _changesBody(BuildContext context) {
-    if (_changesBusy) {
+    final git = _git;
+    if (_changesBusy && git == null) {
       return const Center(child: CircularProgressIndicator());
     }
-    final empty = _changesEmpty;
-    if (empty != null) {
-      return _emptyState(Icons.account_tree_outlined, empty);
-    }
-    final groups = _groups;
-    if (groups == null) {
+    if (git == null) {
       return _emptyState(Icons.account_tree_outlined, 'Not a git repository');
     }
+    if (!git.isRepo) {
+      return _emptyState(
+        Icons.account_tree_outlined,
+        git.message ?? 'Not a git repository',
+      );
+    }
+    final groups = groupChanges(git.changes);
     final total =
         groups.staged.length + groups.changes.length + groups.untracked.length;
     return Column(
       children: [
-        _branchHeader(context),
+        _branchHeader(context, git),
         Expanded(
           child: total == 0
               ? _emptyState(Icons.check_circle_outline_rounded, 'Working tree clean')
@@ -747,10 +676,10 @@ class _TerminalFilesPanelState extends State<TerminalFilesPanel> {
     );
   }
 
-  Widget _branchHeader(BuildContext context) {
+  Widget _branchHeader(BuildContext context, CachedGitStatus git) {
     final palette = widget.palette;
     final brightness = widget.brightness;
-    final branch = _branch;
+    final branch = git.branch;
     final muted = palette.mutedForegroundFor(brightness);
     return Padding(
       padding: const EdgeInsets.fromLTRB(12, 8, 12, 8),
@@ -789,7 +718,7 @@ class _TerminalFilesPanelState extends State<TerminalFilesPanel> {
           const SizedBox(width: 8),
           Expanded(
             child: Text(
-              _tilde(_repo ?? _cwd ?? ''),
+              _tilde(git.repo.isEmpty ? (_cwd ?? '') : git.repo),
               textAlign: TextAlign.right,
               maxLines: 1,
               overflow: TextOverflow.ellipsis,
@@ -858,7 +787,7 @@ class _TerminalFilesPanelState extends State<TerminalFilesPanel> {
     final palette = widget.palette;
     final brightness = widget.brightness;
     final mark = changeMark(change);
-    final dir = _dirName(change.path);
+    final dir = dirName(change.path);
     final where = (dir == '/' || dir == '.' || dir.isEmpty) ? '' : dir;
     final from = change.from;
     final subtitle = (where.isEmpty && from == null)
@@ -872,7 +801,7 @@ class _TerminalFilesPanelState extends State<TerminalFilesPanel> {
         brightness: brightness,
       ),
       title: Text(
-        _baseName(change.path),
+        baseName(change.path),
         maxLines: 1,
         overflow: TextOverflow.ellipsis,
         style: TextStyle(color: palette.foregroundFor(brightness)),
@@ -893,7 +822,7 @@ class _TerminalFilesPanelState extends State<TerminalFilesPanel> {
   }
 
   Widget _docsBody(BuildContext context) {
-    if (_docsBusy) {
+    if (_docsBusy && _docs.isEmpty) {
       return const Center(child: CircularProgressIndicator());
     }
     if (_docs.isEmpty) {
@@ -906,7 +835,7 @@ class _TerminalFilesPanelState extends State<TerminalFilesPanel> {
     );
   }
 
-  Widget _docRow(BuildContext context, _DocEntry doc) {
+  Widget _docRow(BuildContext context, TerminalDoc doc) {
     final palette = widget.palette;
     final brightness = widget.brightness;
     final muted = palette.mutedForegroundFor(brightness);
@@ -956,72 +885,7 @@ class _TerminalFilesPanelState extends State<TerminalFilesPanel> {
     );
   }
 
-  // ── Path helpers ─────────────────────────────────────────────────────────
-
-  String _baseName(String path) {
-    if (path.isEmpty) {
-      return path;
-    }
-    var trimmed = path;
-    while (trimmed.length > 1 && trimmed.endsWith('/')) {
-      trimmed = trimmed.substring(0, trimmed.length - 1);
-    }
-    if (trimmed == '/') {
-      return '/';
-    }
-    final slash = trimmed.lastIndexOf('/');
-    return slash == -1 ? trimmed : trimmed.substring(slash + 1);
-  }
-
-  String _dirName(String path) {
-    final slash = path.lastIndexOf('/');
-    if (slash < 0) {
-      return '';
-    }
-    if (slash == 0) {
-      return '/';
-    }
-    return path.substring(0, slash);
-  }
-
-  String _joinPath(String parent, String name) {
-    if (parent.isEmpty || parent == '/') {
-      return '/$name';
-    }
-    final base = parent.endsWith('/')
-        ? parent.substring(0, parent.length - 1)
-        : parent;
-    return '$base/$name';
-  }
-
-  String _parentPath(String path) {
-    if (path == '/') {
-      return '/';
-    }
-    var trimmed = path;
-    while (trimmed.length > 1 && trimmed.endsWith('/')) {
-      trimmed = trimmed.substring(0, trimmed.length - 1);
-    }
-    final slash = trimmed.lastIndexOf('/');
-    if (slash <= 0) {
-      return '/';
-    }
-    return trimmed.substring(0, slash);
-  }
-
-  String _tilde(String path) {
-    final home = _home;
-    if (home == null || home.isEmpty || home == '/') {
-      return path;
-    }
-    if (path == home) {
-      return '~';
-    }
-    if (path.startsWith('$home/')) {
-      return '~${path.substring(home.length)}';
-    }
-    return path;
-  }
+  String _tilde(String path) => tildePath(path, _home ?? '');
 }
 
 /// The Browse | Changes | Docs segmented control.
