@@ -7,10 +7,13 @@ import (
 	"crypto/tls"
 	"crypto/x509"
 	"crypto/x509/pkix"
+	"errors"
+	"fmt"
 	"io"
 	"math/big"
 	"net"
 	"net/netip"
+	"path/filepath"
 	"strings"
 	"sync"
 	"testing"
@@ -465,4 +468,161 @@ func startLyingStun(t *testing.T) *net.UDPAddr {
 		}
 	}()
 	return pc.LocalAddr().(*net.UDPAddr)
+}
+
+// ── local peer cache (early WAN dial) ────────────────────────────────────────
+
+// runnerWakeTransport answers the punch like a real node: on PunchReq it sprays a
+// direct PunchPing at the caller's candidates from the node's own socket, then
+// (after respDelay) returns the PunchResp. DialRelay and Relay fail, so a test
+// proves the session landed on the direct path, not the relay.
+type runnerWakeTransport struct {
+	hostKey   string
+	cands     []proto.Candidate
+	nodeTr    *quic.Transport
+	respDelay time.Duration
+}
+
+func (t *runnerWakeTransport) StartPunch(context.Context) (RelayPunch, error) {
+	return &runnerWakePunch{t: t}, nil
+}
+func (t *runnerWakeTransport) DialRelay(context.Context) (duplex, error) {
+	return nil, errors.New("no relay")
+}
+func (t *runnerWakeTransport) Relay(context.Context, proto.RelayReq) (proto.RelayResp, error) {
+	return proto.RelayResp{}, errors.New("no relay")
+}
+
+type runnerWakePunch struct{ t *runnerWakeTransport }
+
+func (p *runnerWakePunch) Exchange(req proto.PunchReq) (proto.PunchResp, error) {
+	pkt := proto.EncodePunchProbe(proto.PunchKindPing, req.Token)
+	for _, c := range req.Candidates {
+		if a, err := net.ResolveUDPAddr("udp", net.JoinHostPort(c.Host, fmt.Sprint(c.Port))); err == nil {
+			_, _ = p.t.nodeTr.WriteTo(pkt, a)
+		}
+	}
+	if p.t.respDelay > 0 {
+		time.Sleep(p.t.respDelay)
+	}
+	return proto.PunchResp{OK: true, HostKey: p.t.hostKey, Candidates: p.t.cands}, nil
+}
+func (p *runnerWakePunch) Close() error { return nil }
+
+// dialConfigFor builds a Config that drives a real tunnel Run against a node sim
+// over the given transport and a counting STUN server (so the caller has a
+// non-symmetric srflx and WAN punching is eligible).
+func dialConfigFor(t *testing.T, tr RelayTransport, stunAddr, peerCachePath string, in string, out *strings.Builder) Config {
+	t.Helper()
+	return Config{
+		Relay: "relay", Target: "tunn.sh+gpu", Port: "22",
+		StunPrimary: stunAddr, StunSecondary: "off",
+		PeerCachePath: peerCachePath,
+		Stdin:         strings.NewReader(in), Stdout: out, Log: io.Discard,
+		HeadStart: 50 * time.Millisecond, WanWindow: 3 * time.Second,
+		RelayTransport: tr,
+		newSocket: func() (net.PacketConn, error) {
+			return net.ListenUDP("udp", &net.UDPAddr{IP: net.IPv4(127, 0, 0, 1)})
+		},
+		startRelayFn: func(context.Context, chan<- *winner) {},
+	}
+}
+
+// TestDialStalePeerCacheFallsBackToPunchResp proves a stale peer-cache entry
+// degrades cleanly to the fresh PunchResp: with a cached srflx that cannot be
+// dialed, or a cached host key the node does not present, the session still comes
+// up over the fresh candidates with no failure.
+func TestDialStalePeerCacheFallsBackToPunchResp(t *testing.T) {
+	cases := []struct {
+		name  string
+		entry func(node *testNode, impostor string) peerCacheEntry
+	}{
+		{
+			name: "wrong port",
+			entry: func(node *testNode, _ string) peerCacheEntry {
+				return peerCacheEntry{
+					Candidates: []proto.Candidate{{Type: "srflx", Host: "192.0.2.9", Port: 9}},
+					HostKey:    node.hostKeyLine,
+				}
+			},
+		},
+		{
+			name: "rotated host key",
+			entry: func(node *testNode, impostor string) peerCacheEntry {
+				return peerCacheEntry{
+					Candidates: []proto.Candidate{{Type: "srflx", Host: "127.0.0.1", Port: node.port}},
+					HostKey:    impostor,
+				}
+			},
+		},
+	}
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			t.Setenv("TUNN_NAT_CACHE", "0")
+			t.Setenv("TUNN_PEER_CACHE", "1")
+			key := testHostKey(t)
+			node := startTestNode(t, key, "", echoBackend)
+			stunSrv := startCountingStun(t, 0)
+			tr := &runnerWakeTransport{
+				hostKey: node.hostKeyLine,
+				cands: []proto.Candidate{
+					{Type: "host", Host: "127.0.0.1", Port: node.port},
+					{Type: "srflx", Host: "127.0.0.1", Port: node.port},
+				},
+				nodeTr: node.sim.tr,
+			}
+			path := filepath.Join(t.TempDir(), "peercache.json")
+			seedPeerCache(t, path, "relay", "tunn.sh+gpu", tc.entry(node, authKeyLine(t, testHostKey(t))))
+
+			var out strings.Builder
+			ctx, cancel := context.WithTimeout(context.Background(), 20*time.Second)
+			defer cancel()
+			if err := Run(ctx, dialConfigFor(t, tr, stunSrv.addr.String(), path, "stale\n", &out)); err != nil {
+				t.Fatalf("Run: %v", err)
+			}
+			if out.String() != "stale\n" {
+				t.Fatalf("echo = %q; want %q (the fresh PunchResp candidate)", out.String(), "stale\n")
+			}
+		})
+	}
+}
+
+// TestDialPeerCacheEarlyPunchPingBeatsDelayedPunchResp proves the runner's early
+// wake: with the relay's PunchResp delayed 400ms, a warm peer cache lets the dial
+// land on the node's direct PunchPing well before the relay answers.
+func TestDialPeerCacheEarlyPunchPingBeatsDelayedPunchResp(t *testing.T) {
+	t.Setenv("TUNN_NAT_CACHE", "0")
+	t.Setenv("TUNN_PEER_CACHE", "1")
+	key := testHostKey(t)
+	node := startTestNode(t, key, "", echoBackend)
+	stunSrv := startCountingStun(t, 0)
+	tr := &runnerWakeTransport{
+		hostKey: node.hostKeyLine,
+		cands: []proto.Candidate{
+			{Type: "host", Host: "127.0.0.1", Port: node.port},
+			{Type: "srflx", Host: "127.0.0.1", Port: node.port},
+		},
+		nodeTr:    node.sim.tr,
+		respDelay: 400 * time.Millisecond,
+	}
+	path := filepath.Join(t.TempDir(), "peercache.json")
+	seedPeerCache(t, path, "relay", "tunn.sh+gpu", peerCacheEntry{
+		Candidates: []proto.Candidate{{Type: "srflx", Host: "127.0.0.1", Port: node.port}},
+		HostKey:    node.hostKeyLine,
+	})
+
+	var out strings.Builder
+	ctx, cancel := context.WithTimeout(context.Background(), 20*time.Second)
+	defer cancel()
+	start := time.Now()
+	if err := Run(ctx, dialConfigFor(t, tr, stunSrv.addr.String(), path, "early\n", &out)); err != nil {
+		t.Fatalf("Run: %v", err)
+	}
+	elapsed := time.Since(start)
+	if out.String() != "early\n" {
+		t.Fatalf("echo = %q; want %q", out.String(), "early\n")
+	}
+	if elapsed >= 350*time.Millisecond {
+		t.Fatalf("dial took %s; the peer-cache PunchPing wakeup should beat the 400ms-delayed PunchResp", elapsed)
+	}
 }

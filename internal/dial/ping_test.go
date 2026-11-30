@@ -507,6 +507,116 @@ func TestRouteRelaySurfacesReason(t *testing.T) {
 	}
 }
 
+// ── PunchPing wakeup (early WAN dial) ────────────────────────────────────────
+
+// wakeNodeTransport answers the punch like a real node: on PunchReq it sprays a
+// direct PunchPing at the caller's candidates from the node's own socket, then
+// waits respDelay before returning the PunchResp. That lets a test show the
+// caller's PunchPing wakeup dials before the relay's PunchResp comes back.
+type wakeNodeTransport struct {
+	hostKey   string
+	cands     []proto.Candidate
+	nodeTr    *quic.Transport
+	respDelay time.Duration
+}
+
+func (t *wakeNodeTransport) StartPunch(context.Context) (RelayPunch, error) {
+	return &wakePunch{t: t}, nil
+}
+func (t *wakeNodeTransport) DialRelay(context.Context) (duplex, error) {
+	return nil, errors.New("no relay")
+}
+func (t *wakeNodeTransport) Relay(context.Context, proto.RelayReq) (proto.RelayResp, error) {
+	return proto.RelayResp{}, errors.New("no relay")
+}
+
+type wakePunch struct{ t *wakeNodeTransport }
+
+func (p *wakePunch) Exchange(req proto.PunchReq) (proto.PunchResp, error) {
+	pkt := proto.EncodePunchProbe(proto.PunchKindPing, req.Token)
+	for _, c := range req.Candidates {
+		if a, err := net.ResolveUDPAddr("udp", net.JoinHostPort(c.Host, fmt.Sprint(c.Port))); err == nil {
+			_, _ = p.t.nodeTr.WriteTo(pkt, a)
+		}
+	}
+	time.Sleep(p.t.respDelay)
+	return proto.PunchResp{OK: true, HostKey: p.t.hostKey, Candidates: p.t.cands}, nil
+}
+func (p *wakePunch) Close() error { return nil }
+
+// TestRouteWANPunchPingBeatsDelayedPunchResp proves routeWAN dials the node's
+// known srflx candidates on the direct PunchPing, before the relay's PunchResp
+// returns: with the PunchResp deliberately delayed 400ms, routeWAN must still
+// connect in well under that. It fails if readNonQUIC drops the PunchPing (the
+// caller would then wait out the relay round trip).
+func TestRouteWANPunchPingBeatsDelayedPunchResp(t *testing.T) {
+	key := testHostKey(t)
+	node := startTestNode(t, key, "", echoBackend)
+	tr := &wakeNodeTransport{
+		hostKey:   node.hostKeyLine,
+		cands:     []proto.Candidate{{Type: "srflx", Host: "127.0.0.1", Port: node.port}},
+		nodeTr:    node.sim.tr,
+		respDelay: 400 * time.Millisecond,
+	}
+	p := newTestPinger(t, tr)
+	ctx, cancel := context.WithCancel(context.Background())
+	defer cancel()
+	go p.readNonQUIC(ctx)
+
+	callerAddr := p.pc.LocalAddr().(*net.UDPAddr)
+	srflx := &proto.Candidate{Type: "srflx", Host: "127.0.0.1", Port: callerAddr.Port}
+	info := proto.ResolveInfo{Candidates: tr.cands, HostKey: node.hostKeyLine}
+
+	start := time.Now()
+	a := p.routeWAN(ctx, srflx, stun.NATCone, info)
+	elapsed := time.Since(start)
+	if a.live == nil {
+		t.Fatalf("routeWAN = %+v; want a connected session", a.res)
+	}
+	defer func() { _ = a.live.close() }()
+	if elapsed >= 250*time.Millisecond {
+		t.Fatalf("routeWAN took %s; the PunchPing wakeup should beat the 400ms-delayed PunchResp", elapsed)
+	}
+	if want := net.JoinHostPort("127.0.0.1", fmt.Sprint(node.port)); a.detail != want {
+		t.Fatalf("routeWAN detail = %q; want %q", a.detail, want)
+	}
+}
+
+// TestRouteWANStaleKnownCandidateFallsBackToPunchResp proves a known srflx
+// candidate the punch cannot use (a blackhole port) degrades to the fresh
+// candidates the PunchResp names, with no failure: the early dial of the stale
+// candidate loses, and the fresh one wins.
+func TestRouteWANStaleKnownCandidateFallsBackToPunchResp(t *testing.T) {
+	key := testHostKey(t)
+	node := startTestNode(t, key, "", echoBackend)
+	tr := &wakeNodeTransport{
+		hostKey: node.hostKeyLine,
+		// The fresh PunchResp names the real node candidate; the caller's
+		// ResolveInfo below names a stale one.
+		cands:  []proto.Candidate{{Type: "srflx", Host: "127.0.0.1", Port: node.port}},
+		nodeTr: node.sim.tr,
+	}
+	p := newTestPinger(t, tr)
+	ctx, cancel := context.WithCancel(context.Background())
+	defer cancel()
+	go p.readNonQUIC(ctx)
+
+	callerAddr := p.pc.LocalAddr().(*net.UDPAddr)
+	srflx := &proto.Candidate{Type: "srflx", Host: "127.0.0.1", Port: callerAddr.Port}
+	// A stale candidate: 192.0.2.0/24 is TEST-NET-1, never routable.
+	stale := proto.Candidate{Type: "srflx", Host: "192.0.2.9", Port: 9}
+	info := proto.ResolveInfo{Candidates: []proto.Candidate{stale}, HostKey: node.hostKeyLine}
+
+	a := p.routeWAN(ctx, srflx, stun.NATCone, info)
+	if a.live == nil {
+		t.Fatalf("routeWAN = %+v; want a connected session via the fresh PunchResp candidate", a.res)
+	}
+	defer func() { _ = a.live.close() }()
+	if want := net.JoinHostPort("127.0.0.1", fmt.Sprint(node.port)); a.detail != want {
+		t.Fatalf("routeWAN detail = %q; want the fresh candidate %q", a.detail, want)
+	}
+}
+
 // ── verdict ──────────────────────────────────────────────────────────────────
 
 func TestVerdictFastestDirect(t *testing.T) {
