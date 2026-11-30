@@ -34,6 +34,7 @@ import (
 	"os"
 	"os/signal"
 	"path/filepath"
+	"runtime"
 	"strings"
 	"syscall"
 	"time"
@@ -75,9 +76,19 @@ func main() {
 		runSSH443Bridge(os.Args[2:])
 	case "_signal":
 		runSignal(os.Args[2:])
+	case "version":
+		runVersion()
 	default:
 		usage()
 	}
+}
+
+// runVersion prints a stable identification line and exits 0. It is the
+// pre-flight smoke check the updater runs against a freshly downloaded binary
+// (`tmp version`) before replacing $cache/tunn, so it must stay side-effect
+// free and always succeed on a healthy build.
+func runVersion() {
+	fmt.Printf("tunn %s/%s\n", runtime.GOOS, runtime.GOARCH)
 }
 
 func usage() {
@@ -87,6 +98,7 @@ func usage() {
 	fmt.Fprintln(os.Stderr, "  tunn dial --relay <host[:port]> <target> [port]")
 	fmt.Fprintln(os.Stderr, "  tunn netcheck [--relay <host[:port]>] [--json]")
 	fmt.Fprintln(os.Stderr, "  tunn ping [--relay <host[:port]>] [--count N] [--bw] [--json] <node>")
+	fmt.Fprintln(os.Stderr, "  tunn version")
 	fmt.Fprintln(os.Stderr, "normally started via: ssh tunn.sh connect | sh")
 	os.Exit(exitUsage)
 }
