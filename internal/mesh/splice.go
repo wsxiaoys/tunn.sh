@@ -83,6 +83,11 @@ func errUnsupported(kind string) error {
 	return fmt.Errorf("%w: the node's tunn client is too old for %s streams; update it", ErrUnsupported, kind)
 }
 
+// Unsupported is errUnsupported, for a caller that checks a target's Serves
+// itself — the punch command, before it reads the caller's request — and
+// reports the refusal exactly as Open would.
+func Unsupported(kind string) error { return errUnsupported(kind) }
+
 // Stream is a confirmed stream to a node: opened on its tunnel when this
 // edge holds it, else spliced through the holding edge. tunn.sh never looks
 // inside: the bytes are an inner SSH connection or a Noise session,
@@ -104,15 +109,28 @@ type Stream struct {
 // The errors are those callers already map: ErrOffline, ErrDenied,
 // ErrUnsupported and store.ErrUnavailable. Close a Stream that is not relayed.
 func (m *Mesh) Open(t *Target, kind string) (*Stream, error) {
+	return m.OpenWithPayload(t, kind, nil)
+}
+
+// OpenWithPayload is Open with the caller's bounded first request line written
+// right behind the open, on the same stream. Open sends nothing after the
+// open, so a cross-edge caller (StreamPunch / StreamRelay) pays an extra
+// inter-edge round trip: it writes nothing until the holding edge answers
+// ResultOK. Pipelining payload lets the holding edge forward it to the node the
+// moment it has opened the node stream, so the caller's first byte and the
+// node's first reply cost one inter-edge round trip, not two. payload is a
+// line already framed for the node (a PunchReq / RelayControl line); the edges
+// never look inside it. On a stale lease the retry replays open + payload.
+func (m *Mesh) OpenWithPayload(t *Target, kind string, payload []byte) (*Stream, error) {
 	if t.node != nil {
-		return m.openLocal(t, t.node, kind)
+		return m.openLocal(t, t.node, kind, payload)
 	}
 	if !t.Serves(kind) {
 		return nil, errUnsupported(kind)
 	}
 	l := *t.lease
 	for retried := false; ; retried = true {
-		st, result, err := m.splice(l, t, kind)
+		st, result, err := m.splice(l, t, kind, payload)
 		if err != nil {
 			log.Printf("inter-edge: splice to edge %s at %s: %v", l.EdgeID, l.EdgeAddr, err)
 			return nil, t.offline()
@@ -137,7 +155,7 @@ func (m *Mesh) Open(t *Target, kind string) (*Stream, error) {
 			return nil, t.offline()
 		}
 		if n := m.node(t.room, t.key); n != nil {
-			return m.openLocal(t, n, kind)
+			return m.openLocal(t, n, kind, payload)
 		}
 		next, ok := m.nodes.holder(t.key)
 		if !ok || (next.EdgeID == l.EdgeID && next.Epoch <= l.Epoch) {
@@ -148,8 +166,8 @@ func (m *Mesh) Open(t *Target, kind string) (*Stream, error) {
 }
 
 // openLocal opens a stream of kind to t on node n's tunnel.
-func (m *Mesh) openLocal(t *Target, n *Node, kind string) (*Stream, error) {
-	st, err := m.openNode(n, kind)
+func (m *Mesh) openLocal(t *Target, n *Node, kind string, payload []byte) (*Stream, error) {
+	st, err := m.openNode(n, kind, payload)
 	if err != nil {
 		if errors.Is(err, errNodeGone) {
 			return nil, t.offline()
@@ -161,12 +179,12 @@ func (m *Mesh) openLocal(t *Target, n *Node, kind string) (*Stream, error) {
 
 var errNodeGone = errors.New("node tunnel closed")
 
-// openNode opens a stream of kind on n's tunnel and writes its header. It
-// is the one place a session's node stream is opened (a local session, the
-// holding edge of a splice, a browser terminal), so it is where the stream
-// is shaped to m.SessionRate, once per session: a spliced session is shaped
-// on the holding edge only.
-func (m *Mesh) openNode(n *Node, kind string) (io.ReadWriteCloser, error) {
+// openNode opens a stream of kind on n's tunnel, writes its header, then
+// payload behind it when set. It is the one place a session's node stream is
+// opened (a local session, the holding edge of a splice, a browser terminal),
+// so it is where the stream is shaped to m.SessionRate, once per session: a
+// spliced session is shaped on the holding edge only.
+func (m *Mesh) openNode(n *Node, kind string, payload []byte) (io.ReadWriteCloser, error) {
 	if !n.Serves(kind) {
 		return nil, errUnsupported(kind)
 	}
@@ -178,12 +196,20 @@ func (m *Mesh) openNode(n *Node, kind string) (io.ReadWriteCloser, error) {
 		abort(st)
 		return nil, errNodeGone
 	}
+	if len(payload) > 0 {
+		if _, err := st.Write(payload); err != nil {
+			abort(st)
+			return nil, errNodeGone
+		}
+	}
 	return shape(st, m.SessionRate, m.SessionBurst), nil
 }
 
 // splice opens a stream to the edge holding l's node and asks it for the
-// node: the result is B's answer, err a failure to reach B at all.
-func (m *Mesh) splice(l nodeLease, t *Target, kind string) (*yamux.Stream, string, error) {
+// node: the result is B's answer, err a failure to reach B at all. payload, if
+// set, is written right behind the open, so B forwards it to the node as soon
+// as it has opened the node stream (one inter-edge round trip, not two).
+func (m *Mesh) splice(l nodeLease, t *Target, kind string, payload []byte) (*yamux.Stream, string, error) {
 	sess, err := m.peers.Session(l.EdgeAddr)
 	if err != nil {
 		return nil, "", err
@@ -197,6 +223,12 @@ func (m *Mesh) splice(l nodeLease, t *Target, kind string) (*yamux.Stream, strin
 	if err := interedge.WriteOpen(st, open); err != nil {
 		abort(st)
 		return nil, "", err
+	}
+	if len(payload) > 0 {
+		if _, err := st.Write(payload); err != nil {
+			abort(st)
+			return nil, "", err
+		}
 	}
 	result, err := interedge.ReadResult(st)
 	if err != nil {
@@ -218,7 +250,10 @@ func (m *Mesh) splice(l nodeLease, t *Target, kind string) (*yamux.Stream, strin
 // node is held here, in the named room, serves the kind, and the caller is
 // Allowed on it. Lookup revalidates the room's revision, so a
 // change the events have not delivered yet is still seen. Then it opens the
-// node stream, answers ok and relays; the node's counters accrue here.
+// node stream, answers ok and relays; the node's counters accrue here. A
+// caller that pipelined its request behind the open (OpenWithPayload) already
+// has those bytes in st; ReadOpen leaves them, and relay forwards them to the
+// node ahead of anything the caller sends later.
 func (m *Mesh) ServeSplice(st *yamux.Stream, peer string) {
 	_ = st.SetDeadline(time.Now().Add(interedge.OpenTimeout))
 	open, err := interedge.ReadOpen(st)
@@ -230,7 +265,7 @@ func (m *Mesh) ServeSplice(st *yamux.Stream, peer string) {
 	n, name, result := m.spliceCheck(open)
 	var ns io.ReadWriteCloser
 	if result == interedge.ResultOK {
-		if ns, err = m.openNode(n, open.Kind); err != nil {
+		if ns, err = m.openNode(n, open.Kind, nil); err != nil {
 			result = interedge.ResultOffline
 		}
 	}

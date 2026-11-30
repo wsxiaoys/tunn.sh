@@ -1,18 +1,20 @@
 package server
 
 import (
+	"errors"
 	"fmt"
 	"io"
 	"time"
 
 	"charm.land/ssh"
 
+	"tunn.sh/internal/mesh"
 	"tunn.sh/internal/proto"
 )
 
-// punchTimeout bounds one punch signaling exchange: a caller that never reads
-// its answer, or a node that never answers, must not pin a node stream. It is
-// a variable so a test can shorten it.
+// punchTimeout bounds one punch signaling exchange: a caller that never sends
+// its request or reads its answer, or a node that never answers, must not pin a
+// node stream. It is a variable so a test can shorten it.
 var punchTimeout = 5 * time.Second
 
 // cmdPunch is `ssh tunn.sh punch <name>`: it opens a StreamPunch stream to the
@@ -23,11 +25,13 @@ var punchTimeout = 5 * time.Second
 // the one-time token stay end to end.
 //
 // It authorizes the caller with the same Mesh.Resolve check `resolve` uses, and
-// opens the stream through Mesh.Open, which reuses the inter-edge splice when
-// the node is held by another edge and refuses a node whose client does not
-// serve StreamPunch (an old node). Every failure — unknown, offline or denied
-// target, or an old node — is an error on stderr and a non-zero exit, so the
-// caller falls back to the relay.
+// opens the stream through Mesh.OpenWithPayload with the caller's request
+// pipelined behind the open, so a cross-edge stream has the holding edge forward
+// the PunchReq to the node one inter-edge round trip sooner. It refuses a node
+// whose client does not serve StreamPunch (an old node) before reading the
+// caller's request. Every failure — unknown, offline or denied target, or an old
+// node — is an error on stderr and a non-zero exit, so the caller falls back to
+// the relay.
 func (s *Server) cmdPunch(sess ssh.Session, args []string) int {
 	if len(args) != 1 {
 		fmt.Fprintln(sess.Stderr(), "tunn.sh: usage: punch <name>")
@@ -43,7 +47,23 @@ func (s *Server) cmdPunch(sess ssh.Session, args []string) int {
 		fmt.Fprintf(sess.Stderr(), "tunn.sh: %v\n", err)
 		return 1
 	}
-	stream, err := s.Mesh.Open(t, proto.StreamPunch)
+	// Refuse an old node before touching the caller's stdin: the caller only
+	// writes its PunchReq once the stream is up, so a node that cannot serve
+	// StreamPunch must fail here, not after a read that never returns.
+	if !t.Serves(proto.StreamPunch) {
+		fmt.Fprintf(sess.Stderr(), "tunn.sh: %v\n", mesh.Unsupported(proto.StreamPunch))
+		return 1
+	}
+	// Read the caller's one-line PunchReq raw, so the relay stays a blind
+	// forwarder: never parse the signaling here. proto.ReadRawLine bounds the
+	// line, punchTimeout bounds the wait for it. The returned line keeps its
+	// terminating '\n', so the node's line reader frames it as written.
+	reqLine, err := readPunchReq(sess, punchTimeout)
+	if err != nil {
+		fmt.Fprintf(sess.Stderr(), "tunn.sh: punch: %v\n", err)
+		return 1
+	}
+	stream, err := s.Mesh.OpenWithPayload(t, proto.StreamPunch, reqLine)
 	if err != nil {
 		fmt.Fprintf(sess.Stderr(), "tunn.sh: %v\n", err)
 		return 1
@@ -52,20 +72,41 @@ func (s *Server) cmdPunch(sess ssh.Session, args []string) int {
 
 	// Bound the exchange. When the timer fires, closing the node stream
 	// unblocks the answer copy below and closing the session unblocks the
-	// caller-side copy.
+	// caller.
 	timer := time.AfterFunc(punchTimeout, func() {
 		stream.Close()
 		_ = sess.Close()
 	})
 	defer timer.Stop()
 
-	// The caller writes a PunchReq; the node's answer (PunchResp) is the part
-	// we wait on, and the node closes the stream once it has answered. The
-	// caller-side copy ends when the caller closes its stdin, or when handleSession
-	// closes the session after this returns.
-	go func() {
-		_, _ = io.Copy(stream, sess)
-	}()
+	// The PunchReq was written with the stream; the node's answer (PunchResp)
+	// is the part we wait on, and the node closes the stream once it has
+	// answered.
 	_, _ = io.Copy(sess, stream)
 	return 0
+}
+
+// readPunchReq reads the caller's one-line PunchReq raw — the relay never parses
+// the signaling, so it stays end to end — bounded by maxPunchLine bytes and by
+// timeout, so a caller that never writes does not pin the command. The line
+// keeps its terminating '\n': it is forwarded to the node as the caller wrote
+// it, and the node's line reader needs the newline to frame it. On the timer it
+// closes the session, which unblocks the read.
+func readPunchReq(sess ssh.Session, timeout time.Duration) ([]byte, error) {
+	timedOut := make(chan struct{})
+	timer := time.AfterFunc(timeout, func() {
+		close(timedOut)
+		_ = sess.Close()
+	})
+	defer timer.Stop()
+	line, err := proto.ReadRawLine(sess)
+	select {
+	case <-timedOut:
+		return nil, errors.New("timed out reading the punch request")
+	default:
+	}
+	if err != nil {
+		return nil, err
+	}
+	return append(line, '\n'), nil
 }
