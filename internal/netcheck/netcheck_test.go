@@ -139,14 +139,18 @@ func TestRunDisabled(t *testing.T) {
 	}
 }
 
-// TestRunOffline: a silent STUN server and an unreachable relay still produce a
-// classified result and an error naming the relay — Run never fails, so the
-// command exits cleanly with no network.
+// TestRunOffline: two silent STUN servers and an unreachable relay still
+// produce a classified result and an error naming the relay — Run never fails,
+// so the command exits cleanly with no network. The secondary is pinned to a
+// local black hole too, so the test does not depend on reaching the default
+// public secondary.
 func TestRunOffline(t *testing.T) {
 	primary := blackholeUDP(t)
+	secondary := blackholeUDP(t)
 	res := Run(context.Background(), Config{
-		Relay:       "127.0.0.1:1",
-		StunPrimary: primary.String(),
+		Relay:         "127.0.0.1:1",
+		StunPrimary:   primary.String(),
+		StunSecondary: secondary.String(),
 	})
 	if res.NAT != stun.NATStunTimeout {
 		t.Fatalf("nat = %q, want %q (notes %v)", res.NAT, stun.NATStunTimeout, res.Notes)

@@ -378,14 +378,10 @@ func (p *pinger) gatherNAT(ctx context.Context) (string, *proto.Candidate) {
 	if disabledStun(primary) {
 		return stun.NATDisabled, nil
 	}
-	paddr, err := net.ResolveUDPAddr("udp", primary)
+	secondary := p.stunServer(p.cfg.StunSecondary, "TUNN_STUN_SECONDARY")
+	paddr, saddr, err := resolveUDPPair(primary, secondary)
 	if err != nil {
 		return stun.NATUnknown, nil
-	}
-	secondary := p.stunServer(p.cfg.StunSecondary, "TUNN_STUN_SECONDARY")
-	var saddr *net.UDPAddr
-	if !disabledStun(secondary) {
-		saddr, _ = net.ResolveUDPAddr("udp", secondary)
 	}
 	sctx, cancel := context.WithTimeout(ctx, stunGatherTimeout)
 	defer cancel()
