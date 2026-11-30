@@ -1,7 +1,9 @@
 import 'package:conduit/core/theme/app_palette.dart';
 import 'package:conduit/core/theme/terminal_appearance.dart';
+import 'package:conduit/core/theme/theme_controller.dart';
 import 'package:conduit/features/room/domain/room_target.dart';
 import 'package:conduit/features/terminal/presentation/terminal_keyboard_bar.dart';
+import 'package:conduit/features/terminal/presentation/terminal_page.dart';
 import 'package:conduit/features/terminal/presentation/terminal_workspace_controller.dart';
 import 'package:conduit/features/terminal/presentation/widgets/session_tabs.dart';
 import 'package:conduit/features/terminal/presentation/widgets/terminal_header.dart';
@@ -121,5 +123,42 @@ void main() {
     expect(find.text('Ctrl'), findsOneWidget);
     expect(find.text('Esc'), findsOneWidget);
     expect(find.text('Tab'), findsOneWidget);
+    // The one-tap hide-keyboard affordance appears while the keyboard is up.
+    expect(find.byTooltip('Hide keyboard'), findsOneWidget);
+  });
+
+  testWidgets('Input line page fits an iPhone portrait with the keyboard up', (
+    tester,
+  ) async {
+    tester.view.physicalSize = const Size(390 * 3, 844 * 3);
+    tester.view.devicePixelRatio = 3.0;
+    tester.view.padding = const FakeViewPadding(top: 47 * 3, bottom: 34 * 3);
+    tester.view.viewInsets = const FakeViewPadding(bottom: 336 * 3);
+    addTearDown(tester.view.reset);
+
+    final themeController = ThemeController(InMemoryThemePreferences());
+    await themeController.load();
+    final workspace = TerminalWorkspaceController(
+      NoNetworkTerminalRepository(),
+    );
+    addTearDown(workspace.dispose);
+    workspace.open(buildHost('input-line-narrow'));
+
+    await tester.pumpWidget(
+      MaterialApp(
+        home: TerminalPage(
+          workspace: workspace,
+          themeController: themeController,
+          sftpRepository: NoNetworkSftpRepository(),
+          uploadManifestRepository: InMemoryUploadManifest(),
+        ),
+      ),
+    );
+    await tester.pump();
+    await tester.pump(const Duration(milliseconds: 300));
+
+    expect(tester.takeException(), isNull);
+    expect(find.byType(TextField), findsOneWidget);
+    expect(find.byType(TerminalKeyboardBar), findsOneWidget);
   });
 }

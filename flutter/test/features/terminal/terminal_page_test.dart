@@ -1,5 +1,6 @@
 import 'package:conduit/core/theme/terminal_appearance.dart';
 import 'package:conduit/core/theme/theme_controller.dart';
+import 'package:conduit/features/terminal/presentation/terminal_keyboard_bar.dart';
 import 'package:conduit/features/terminal/presentation/terminal_page.dart';
 import 'package:conduit/features/terminal/presentation/terminal_workspace_controller.dart';
 import 'package:conduit_vt/conduit_vt.dart';
@@ -9,6 +10,136 @@ import 'package:flutter_test/flutter_test.dart';
 import '../../support/test_doubles.dart';
 
 void main() {
+  /// Pumps a [TerminalPage] with one connected session and returns the live
+  /// [TrackableTerminalSession] so tests can inspect what reached the wire.
+  Future<TrackableTerminalSession> pumpInputLineTerminal(
+    WidgetTester tester,
+  ) async {
+    final themeController = ThemeController(InMemoryThemePreferences());
+    await themeController.load();
+    final session = TrackableTerminalSession();
+    final workspace = TerminalWorkspaceController(
+      ImmediateTerminalRepository(session),
+    );
+    addTearDown(workspace.dispose);
+    workspace.open(buildHost('input-line'));
+
+    await tester.pumpWidget(
+      MaterialApp(
+        home: TerminalPage(
+          workspace: workspace,
+          themeController: themeController,
+          sftpRepository: NoNetworkSftpRepository(),
+          uploadManifestRepository: InMemoryUploadManifest(),
+        ),
+      ),
+    );
+    // Build, then let the surface's post-frame connect complete.
+    await tester.pump();
+    await tester.pump(const Duration(milliseconds: 300));
+    return session;
+  }
+
+  testWidgets(
+    'opens in Input line mode with the input field and keyboard bar',
+    (tester) async {
+      final session = await pumpInputLineTerminal(tester);
+
+      expect(find.byType(TextField), findsOneWidget);
+      expect(find.byType(TerminalKeyboardBar), findsOneWidget);
+      expect(
+        tester.widget<TerminalView>(find.byType(TerminalView)).readOnly,
+        isTrue,
+      );
+
+      final field = tester.widget<TextField>(find.byType(TextField));
+      expect(field.focusNode?.hasFocus ?? false, isFalse);
+      expect(session.sent, isEmpty);
+    },
+  );
+
+  testWidgets('Insert without Enter sends raw text; Send appends Enter', (
+    tester,
+  ) async {
+    final session = await pumpInputLineTerminal(tester);
+
+    await tester.enterText(find.byType(TextField), 'git status');
+    await tester.pump();
+    await tester.tap(find.byTooltip('Insert without Enter'));
+    await tester.pump();
+    expect(session.sent.map(String.fromCharCodes), ['git status']);
+
+    await tester.enterText(find.byType(TextField), 'ls -la');
+    await tester.pump();
+    await tester.tap(find.byTooltip('Send'));
+    await tester.pump();
+    // Send delivers Enter as its own write a moment later.
+    await tester.pump(const Duration(milliseconds: 200));
+    expect(session.sent.map(String.fromCharCodes), [
+      'git status',
+      'ls -la',
+      '\r',
+    ]);
+  });
+
+  testWidgets('header Input line toggle switches modes and keeps the draft', (
+    tester,
+  ) async {
+    await pumpInputLineTerminal(tester);
+
+    await tester.enterText(find.byType(TextField), 'draft text');
+    await tester.pump();
+
+    await tester.tap(find.byTooltip('Input line'));
+    await tester.pump();
+
+    expect(find.byType(TextField), findsNothing);
+    expect(find.byType(TerminalKeyboardBar), findsOneWidget);
+    expect(
+      tester.widget<TerminalView>(find.byType(TerminalView)).readOnly,
+      isFalse,
+    );
+
+    await tester.tap(find.byTooltip('Input line'));
+    await tester.pump();
+
+    expect(
+      tester.widget<TerminalView>(find.byType(TerminalView)).readOnly,
+      isTrue,
+    );
+    expect(
+      tester.widget<TextField>(find.byType(TextField)).controller?.text,
+      'draft text',
+    );
+  });
+
+  testWidgets('Hide keyboard and tapping the terminal dismiss focus', (
+    tester,
+  ) async {
+    await pumpInputLineTerminal(tester);
+
+    await tester.enterText(find.byType(TextField), 'hi');
+    await tester.pump();
+    final fieldNode = tester
+        .widget<TextField>(find.byType(TextField))
+        .focusNode!;
+    expect(fieldNode.hasFocus, isTrue);
+
+    await tester.tap(find.byTooltip('Hide keyboard'));
+    await tester.pump();
+    expect(fieldNode.hasFocus, isFalse);
+
+    await tester.enterText(find.byType(TextField), 'there');
+    await tester.pump();
+    expect(fieldNode.hasFocus, isTrue);
+
+    await tester.tap(find.byType(TerminalView));
+    await tester.pump();
+    expect(fieldNode.hasFocus, isFalse);
+    // Let the terminal's tap-recognition timer elapse before teardown.
+    await tester.pump(const Duration(milliseconds: 400));
+  });
+
   testWidgets('pinch zoom changes the terminal appearance font size', (
     tester,
   ) async {

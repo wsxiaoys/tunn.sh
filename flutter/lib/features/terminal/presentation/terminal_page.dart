@@ -53,7 +53,11 @@ class _TerminalPageState extends State<TerminalPage> {
   TerminalSessionController? _focusedSession;
   bool _fullscreen = false;
   bool _tmuxScrollMode = false;
-  bool _composeMode = false;
+  // Input line mode (Web mobile's "Input line"): the soft keyboard stays hidden
+  // while reading/scrolling, and a dedicated field composes lines. ON by default
+  // so opening a terminal never pops the keyboard; the Compose key and the
+  // header toggle switch to Direct keyboard mode.
+  bool _inputLineMode = true;
   // Compose recall: recently SENT lines (deduped, oldest first, capped) so a
   // line sent into a mode that discarded it can be recalled; plus the current
   // UNSENT draft, preserved across close so closing compose can't lose it.
@@ -68,7 +72,7 @@ class _TerminalPageState extends State<TerminalPage> {
     widget.workspace.addListener(_handleWorkspaceChanged);
     WidgetsBinding.instance.addPostFrameCallback((_) {
       _focusedSession = widget.workspace.activeSession;
-      _focusNode.requestFocus();
+      _focusTerminalIfDirect();
     });
   }
 
@@ -89,8 +93,34 @@ class _TerminalPageState extends State<TerminalPage> {
       setState(() => _tmuxScrollMode = false);
     }
     WidgetsBinding.instance.addPostFrameCallback((_) {
-      if (mounted) _focusNode.requestFocus();
+      if (mounted) _focusTerminalIfDirect();
     });
+  }
+
+  /// Focuses the terminal only in Direct keyboard mode; in Input line mode the
+  /// soft keyboard stays hidden so the terminal is fully visible.
+  void _focusTerminalIfDirect() {
+    if (!_inputLineMode) {
+      _focusNode.requestFocus();
+    }
+  }
+
+  /// Hides the soft keyboard without touching the terminal's read-only focus.
+  void _dismissKeyboard() {
+    FocusManager.instance.primaryFocus?.unfocus();
+  }
+
+  void _toggleInputLineMode() {
+    setState(() => _inputLineMode = !_inputLineMode);
+    if (_inputLineMode) {
+      // Back to Input line mode: hide the keyboard so the terminal is fully
+      // visible until the user taps the input field.
+      _dismissKeyboard();
+    } else {
+      // Direct keyboard mode: focus the terminal so typing goes straight to
+      // the shell / TUI.
+      _focusNode.requestFocus();
+    }
   }
 
   void _toggleFullscreen() {
@@ -162,7 +192,7 @@ class _TerminalPageState extends State<TerminalPage> {
       onInsert: session.sendText,
     );
     controller.dispose();
-    _focusNode.requestFocus();
+    _focusTerminalIfDirect();
   }
 
   Future<void> _openFilesPanel(TerminalSessionController session) async {
@@ -172,7 +202,7 @@ class _TerminalPageState extends State<TerminalPage> {
       palette: widget.themeController.palette,
       brightness: Theme.of(context).brightness,
     );
-    _focusNode.requestFocus();
+    _focusTerminalIfDirect();
   }
 
   void _setSystemUiFullscreen(bool fullscreen) {
@@ -218,10 +248,12 @@ class _TerminalPageState extends State<TerminalPage> {
                         onBack: () => Navigator.of(context).pop(),
                         onOpenFiles: () =>
                             unawaited(_openFilesPanel(activeSession)),
+                        inputLineActive: _inputLineMode,
+                        onToggleInputLine: _toggleInputLineMode,
                         onReconnect: () async {
                           await activeSession.disconnect();
                           await activeSession.connect();
-                          _focusNode.requestFocus();
+                          _focusTerminalIfDirect();
                         },
                       ),
                       SessionTabs(
@@ -229,7 +261,7 @@ class _TerminalPageState extends State<TerminalPage> {
                         activeSession: activeSession,
                         palette: palette,
                         brightness: brightness,
-                        onChanged: _focusNode.requestFocus,
+                        onChanged: _focusTerminalIfDirect,
                       ),
                       TerminalStatusBar(
                         session: activeSession,
@@ -271,16 +303,20 @@ class _TerminalPageState extends State<TerminalPage> {
                                     : null,
                                 tmuxScrollMode:
                                     session == activeSession && _tmuxScrollMode,
+                                readOnly: _inputLineMode,
+                                onTapTerminal: _inputLineMode
+                                    ? _dismissKeyboard
+                                    : null,
                                 onExitTmuxScrollMode: () {
                                   setState(() => _tmuxScrollMode = false);
-                                  _focusNode.requestFocus();
+                                  _focusTerminalIfDirect();
                                 },
                               ),
                           ],
                         ),
                       ),
                     ),
-                    if (_composeMode)
+                    if (_inputLineMode)
                       _ComposeInputBar(
                         palette: palette,
                         brightness: brightness,
@@ -311,40 +347,37 @@ class _TerminalPageState extends State<TerminalPage> {
                             _composeDraft = '';
                           });
                         },
-                        onClose: (draft) {
-                          setState(() {
-                            _composeMode = false;
-                            _composeDraft = draft; // preserve the unsent draft
-                          });
-                          _focusNode.requestFocus();
-                        },
-                      )
-                    else
-                      TerminalKeyboardBar(
-                        controller: activeSession,
-                        focusNode: _focusNode,
-                        palette: palette,
-                        brightness: brightness,
-                        rows: widget.themeController.terminalKeyboardRows,
-                        globalSnippets: widget.themeController.terminalSnippets,
-                        fullscreen: _fullscreen,
-                        onToggleFullscreen: _toggleFullscreen,
-                        composeActive: _composeMode,
-                        onToggleCompose: () =>
-                            setState(() => _composeMode = !_composeMode),
-                        onUpload: () =>
-                            unawaited(_openUploadFlow(activeSession)),
-                        tmuxPrefixKey: activeSession.host.tmuxPrefixKey,
-                        tmuxScrollMode: _tmuxScrollMode,
-                        onEnterTmuxScrollMode: () {
-                          setState(() => _tmuxScrollMode = true);
-                          _focusNode.requestFocus();
-                        },
-                        onExitTmuxScrollMode: () {
-                          setState(() => _tmuxScrollMode = false);
-                          _focusNode.requestFocus();
-                        },
+                        // Insert without Enter: raw text, no trailing CR, so it can
+                        // be completed before submitting (Web mobile's button).
+                        onInsert: activeSession.sendText,
+                        // Preserve the unsent draft across an Input line toggle.
+                        onDraftChanged: (draft) => _composeDraft = draft,
                       ),
+                    TerminalKeyboardBar(
+                      controller: activeSession,
+                      focusNode: _focusNode,
+                      palette: palette,
+                      brightness: brightness,
+                      rows: widget.themeController.terminalKeyboardRows,
+                      globalSnippets: widget.themeController.terminalSnippets,
+                      fullscreen: _fullscreen,
+                      onToggleFullscreen: _toggleFullscreen,
+                      inputLineActive: _inputLineMode,
+                      composeActive: _inputLineMode,
+                      onToggleCompose: _toggleInputLineMode,
+                      onUpload: () =>
+                          unawaited(_openUploadFlow(activeSession)),
+                      tmuxPrefixKey: activeSession.host.tmuxPrefixKey,
+                      tmuxScrollMode: _tmuxScrollMode,
+                      onEnterTmuxScrollMode: () {
+                        setState(() => _tmuxScrollMode = true);
+                        _focusTerminalIfDirect();
+                      },
+                      onExitTmuxScrollMode: () {
+                        setState(() => _tmuxScrollMode = false);
+                        _focusTerminalIfDirect();
+                      },
+                    ),
                   ],
                 ),
               );
@@ -361,18 +394,25 @@ class _ComposeInputBar extends StatefulWidget {
     required this.palette,
     required this.brightness,
     required this.onSend,
-    required this.onClose,
+    required this.onInsert,
+    required this.onDraftChanged,
     this.history = const <String>[],
     this.initialText = '',
   });
 
   final AppPalette palette;
   final Brightness brightness;
+
+  /// Submits [text] as a line: the caller appends Enter.
   final ValueChanged<String> onSend;
 
-  /// Called on close with the current (unsent) field text so the caller can
-  /// preserve it — closing compose must not silently discard a draft.
-  final ValueChanged<String> onClose;
+  /// Sends [text] verbatim with no trailing Enter so it can be completed first
+  /// (Web mobile's "Insert without Enter").
+  final ValueChanged<String> onInsert;
+
+  /// Reports the current (unsent) field text so the caller can preserve it
+  /// across an Input line toggle without losing a draft.
+  final ValueChanged<String> onDraftChanged;
 
   /// Recently sent lines, oldest first; shown most-recent-first in the recall
   /// menu. Deduplicated by the caller.
@@ -398,17 +438,20 @@ class _ComposeInputBarState extends State<_ComposeInputBar> {
         selection: TextSelection.collapsed(offset: widget.initialText.length),
       );
     }
-    WidgetsBinding.instance.addPostFrameCallback(
-      (_) => _focusNode.requestFocus(),
-    );
+    _controller.addListener(_handleChanged);
+    // No requestFocus here: the terminal opens with the soft keyboard hidden so
+    // the full terminal is visible; the user taps the field to type.
   }
 
   @override
   void dispose() {
+    _controller.removeListener(_handleChanged);
     _controller.dispose();
     _focusNode.dispose();
     super.dispose();
   }
+
+  void _handleChanged() => widget.onDraftChanged(_controller.text);
 
   void _send() {
     final text = _controller.text.replaceAll(RegExp(r'[\r\n]'), '');
@@ -417,6 +460,16 @@ class _ComposeInputBarState extends State<_ComposeInputBar> {
       return;
     }
     widget.onSend(text);
+    _focusNode.requestFocus();
+  }
+
+  void _insert() {
+    final text = _controller.text.replaceAll(RegExp(r'[\r\n]'), '');
+    _controller.clear();
+    if (text.isEmpty) {
+      return;
+    }
+    widget.onInsert(text);
     _focusNode.requestFocus();
   }
 
@@ -462,10 +515,13 @@ class _ComposeInputBarState extends State<_ComposeInputBar> {
               child: TextField(
                 controller: _controller,
                 focusNode: _focusNode,
-                autofocus: true,
+                // Left unfocused so the terminal opens with the soft keyboard
+                // hidden and fully visible; the user taps the field to type.
                 autocorrect: true,
-                keyboardType: TextInputType.text,
+                keyboardType: TextInputType.multiline,
                 textInputAction: TextInputAction.send,
+                minLines: 1,
+                maxLines: 4,
                 onSubmitted: (_) => _send(),
                 inputFormatters: [
                   // Gboard's action key is inconsistent: sometimes 'Send' (fires
@@ -494,7 +550,7 @@ class _ComposeInputBarState extends State<_ComposeInputBar> {
                 ],
                 decoration: const InputDecoration(
                   isDense: true,
-                  hintText: 'Compose a line, Enter to send …',
+                  hintText: 'Type a line, Enter to send …',
                   border: OutlineInputBorder(),
                   contentPadding: EdgeInsets.symmetric(
                     horizontal: 10,
@@ -503,10 +559,29 @@ class _ComposeInputBarState extends State<_ComposeInputBar> {
                 ),
               ),
             ),
-            IconButton(
-              icon: const Icon(Icons.close_rounded),
-              tooltip: 'Close compose',
-              onPressed: () => widget.onClose(_controller.text),
+            ValueListenableBuilder<TextEditingValue>(
+              valueListenable: _controller,
+              builder: (context, value, _) => Row(
+                mainAxisSize: MainAxisSize.min,
+                children: [
+                  IconButton(
+                    icon: const Icon(Icons.subdirectory_arrow_right_rounded),
+                    tooltip: 'Insert without Enter',
+                    onPressed: value.text.trim().isEmpty ? null : _insert,
+                  ),
+                  IconButton(
+                    icon: const Icon(Icons.send_rounded),
+                    tooltip: 'Send',
+                    onPressed: _send,
+                  ),
+                  IconButton(
+                    icon: const Icon(Icons.keyboard_hide_rounded),
+                    tooltip: 'Hide keyboard',
+                    onPressed: () =>
+                        FocusManager.instance.primaryFocus?.unfocus(),
+                  ),
+                ],
+              ),
             ),
           ],
         ),

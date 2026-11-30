@@ -20,6 +20,7 @@ class TerminalKeyboardBar extends StatelessWidget {
     required this.globalSnippets,
     required this.fullscreen,
     required this.onToggleFullscreen,
+    this.inputLineActive = false,
     this.composeActive = false,
     this.onToggleCompose,
     this.onUpload,
@@ -38,6 +39,10 @@ class TerminalKeyboardBar extends StatelessWidget {
   final List<TerminalSnippet> globalSnippets;
   final bool fullscreen;
   final VoidCallback onToggleFullscreen;
+
+  /// Input line mode: key taps must NOT pull up the soft keyboard (the user is
+  /// reading/scrolling and typing goes through the separate input field).
+  final bool inputLineActive;
   final bool composeActive;
   final VoidCallback? onToggleCompose;
 
@@ -65,26 +70,49 @@ class TerminalKeyboardBar extends StatelessWidget {
             top: false,
             left: false,
             right: false,
-            child: Column(
-              mainAxisSize: MainAxisSize.min,
+            child: Row(
               children: [
-                for (final (index, row) in rows.indexed)
-                  SizedBox(
-                    height:
-                        row.height -
-                        (index == 0 ? 0 : 5) -
-                        (index == rows.length - 1 ? 0 : 5),
-                    child: ListView(
-                      scrollDirection: Axis.horizontal,
-                      padding: EdgeInsets.fromLTRB(
-                        safePadding.left + 8,
-                        index == 0 ? 7 : 2,
-                        safePadding.right + 8,
-                        index == rows.length - 1 ? 7 : 2,
-                      ),
-                      children: [
-                        for (final item in row.items) _buildItem(item),
-                      ],
+                Expanded(
+                  child: Column(
+                    mainAxisSize: MainAxisSize.min,
+                    children: [
+                      for (final (index, row) in rows.indexed)
+                        SizedBox(
+                          height:
+                              row.height -
+                              (index == 0 ? 0 : 5) -
+                              (index == rows.length - 1 ? 0 : 5),
+                          child: ListView(
+                            scrollDirection: Axis.horizontal,
+                            padding: EdgeInsets.fromLTRB(
+                              safePadding.left + 8,
+                              index == 0 ? 7 : 2,
+                              safePadding.right + 8,
+                              index == rows.length - 1 ? 7 : 2,
+                            ),
+                            children: [
+                              for (final item in row.items) _buildItem(item),
+                            ],
+                          ),
+                        ),
+                    ],
+                  ),
+                ),
+                // One-tap keyboard dismissal, shown only while the soft keyboard
+                // is up so it never competes for space otherwise. Read the raw
+                // view insets: the surrounding Scaffold strips bottom viewInsets
+                // from the body's MediaQuery, so viewInsetsOf would read 0 here.
+                if (View.of(context).viewInsets.bottom > 0)
+                  Padding(
+                    padding: EdgeInsets.only(right: safePadding.right + 4),
+                    child: IconButton(
+                      tooltip: 'Hide keyboard',
+                      iconSize: 20,
+                      visualDensity: VisualDensity.compact,
+                      color: palette.foregroundFor(brightness),
+                      icon: const Icon(Icons.keyboard_hide_rounded),
+                      onPressed: () =>
+                          FocusManager.instance.primaryFocus?.unfocus(),
                     ),
                   ),
               ],
@@ -411,6 +439,11 @@ class TerminalKeyboardBar extends StatelessWidget {
   }
 
   void _focusTerminal() {
+    // In Input line mode a key tap is a read/scroll aid: send the key but keep
+    // the soft keyboard hidden.
+    if (inputLineActive) {
+      return;
+    }
     if (focusNode.canRequestFocus) {
       focusNode.requestFocus();
     }
