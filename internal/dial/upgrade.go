@@ -42,6 +42,61 @@ const (
 // upgrade probe; the last entry repeats.
 var DefaultUpgradeBackoff = []time.Duration{30 * time.Second, time.Minute, 2 * time.Minute}
 
+// pathTier orders the transports a live session can ride: the central relay is
+// the fallback, an in-room peer relay offloads the edge, and a direct LAN/WAN
+// path is best. The background upgrade loop keeps the session on the best tier
+// it can reach — it probes upward from relay or peer-relay and idles on direct.
+type pathTier int32
+
+const (
+	pathRelay pathTier = iota
+	pathPeerRelay
+	pathDirect
+)
+
+func (t pathTier) String() string {
+	switch t {
+	case pathDirect:
+		return "direct"
+	case pathPeerRelay:
+		return "peer-relay"
+	default:
+		return "relay"
+	}
+}
+
+// tierForKind maps a chosen path's winner kind to its tier.
+func tierForKind(kind string) pathTier {
+	switch kind {
+	case "direct", "direct-wan":
+		return pathDirect
+	case "peer-relay":
+		return pathPeerRelay
+	default:
+		return pathRelay
+	}
+}
+
+// setPathTier records the tier of the path the session is riding.
+func (r *runner) setPathTier(t pathTier) { r.pathTier.Store(int32(t)) }
+
+// currentTier returns the tier of the path the session is currently riding.
+func (r *runner) currentTier() pathTier { return pathTier(r.pathTier.Load()) }
+
+// kickUpgrade wakes the background upgrade loop without waiting for its current
+// backoff or cooldown, so a fall back to a slower tier is re-probed at once. It
+// is a no-op when no loop is running (a nil upgradeKick — a runner built
+// without the channel, or one that never launched the loop).
+func (r *runner) kickUpgrade() {
+	if r.upgradeKick == nil {
+		return
+	}
+	select {
+	case r.upgradeKick <- struct{}{}:
+	default:
+	}
+}
+
 func (r *runner) upgradeDelay() time.Duration {
 	if r.cfg.UpgradeDelay > 0 {
 		return r.cfg.UpgradeDelay
@@ -75,24 +130,26 @@ func (r *runner) upgradeBackoff(idx int) time.Duration {
 }
 
 // acceptUpgrade is the speed-selection policy: never switch to a path slower
-// than the live relay. A direct LAN/WAN path is preferred unless it is
-// dramatically slower; a peer relay is preferred only when it is at least as
-// fast as the relay (within a small margin). With no relay RTT sample yet, any
-// answer is accepted (a direct/peer-relay path is generally preferable).
-func acceptUpgrade(kind string, candRTT, flyRTT time.Duration, haveFly bool) bool {
-	if !haveFly {
+// than the one the session is on now (the live transport's 1-RTT sample). A
+// direct LAN/WAN path is preferred unless it is dramatically slower; a peer
+// relay is preferred only when it is at least as fast as the current path
+// (within a small margin). With no current RTT sample yet, any answer is
+// accepted (a direct/peer-relay path is generally preferable).
+func acceptUpgrade(kind string, candRTT, curRTT time.Duration, haveCur bool) bool {
+	if !haveCur {
 		return true
 	}
 	switch kind {
 	case "peer-relay":
-		return candRTT <= flyRTT+PeerRelayRTTMargin
+		return candRTT <= curRTT+PeerRelayRTTMargin
 	default: // direct, direct-wan
-		return candRTT <= flyRTT*2+DirectRTTMargin
+		return candRTT <= curRTT*2+DirectRTTMargin
 	}
 }
 
-// startUpgrade launches the background path-upgrade loop for a resumed session
-// that landed on the relay. TUNN_NO_UPGRADE disables it.
+// startUpgrade launches the background path-upgrade loop for a resumed session.
+// It runs unconditionally — the loop decides what to do from the live path tier
+// — and TUNN_NO_UPGRADE disables it.
 func (r *runner) startUpgrade(ctx context.Context, cl *resume.Client) {
 	if os.Getenv("TUNN_NO_UPGRADE") != "" {
 		return
@@ -100,9 +157,12 @@ func (r *runner) startUpgrade(ctx context.Context, cl *resume.Client) {
 	go r.upgradeLoop(ctx, cl)
 }
 
-// upgradeLoop probes for a faster path and swaps to it. It stops once it has
-// upgraded (or the session ends); while the session is detached it waits out a
-// cooldown so a later fall back to the relay re-arms the probe.
+// upgradeLoop keeps the session on the best reachable path. It probes upward
+// from the current tier — relay → peer-relay/direct, peer-relay → direct — and
+// hands the live session to a faster path with a seamless transport swap. It
+// stays idle while the session rides direct, and a fall back to a slower tier
+// (redial, via kickUpgrade) wakes it at once so the probe re-arms without
+// waiting out a stale backoff.
 func (r *runner) upgradeLoop(ctx context.Context, cl *resume.Client) {
 	delay := r.upgradeDelay()
 	backoff := 0
@@ -110,31 +170,46 @@ func (r *runner) upgradeLoop(ctx context.Context, cl *resume.Client) {
 		select {
 		case <-ctx.Done():
 			return
+		case <-r.upgradeKick:
+			// A fall back just re-armed us: re-probe now, not after a stale
+			// backoff or cooldown.
+			delay = 0
 		case <-time.After(delay):
 		}
-		if r.upgraded.Load() {
-			return
+		tier := r.currentTier()
+		if tier == pathDirect {
+			// Already on the best path: idle until a drop falls back to a
+			// slower tier and kicks us. No probes are sent.
+			backoff = 0
+			delay = r.upgradeCooldown()
+			continue
 		}
 		if !cl.Connected() {
 			// Detached: the resume reconnect owns recovery. Re-arm after a
 			// cooldown so a fall back to the relay is picked up later.
+			backoff = 0
 			delay = r.upgradeCooldown()
 			continue
 		}
-		w, err := r.probeUpgrade(ctx)
+		// On the relay, race direct + peer-relay; on a peer relay, race only
+		// direct (a peer relay never upgrades sideways to another peer relay).
+		w, err := r.probeUpgrade(ctx, tier == pathRelay)
 		if err != nil || w == nil {
 			backoff++
 			delay = r.upgradeBackoff(backoff - 1)
 			continue
 		}
-		flyRTT, ok := cl.LastRTT()
+		// The live path's RTT is the current transport's PING/PONG sample,
+		// whatever tier it rides, so a candidate is always compared against
+		// the path the session actually has now.
+		curRTT, ok := cl.LastRTT()
 		if !ok {
 			sctx, cancel := context.WithTimeout(ctx, r.upgradeWindow())
-			flyRTT, ok = cl.SampleRTT(sctx)
+			curRTT, ok = cl.SampleRTT(sctx)
 			cancel()
 		}
-		if !acceptUpgrade(w.kind, w.rtt, flyRTT, ok) {
-			r.dbg("upgrade: rejected %s (cand=%s vs relay=%s)", w.kind, w.rtt, flyRTT)
+		if !acceptUpgrade(w.kind, w.rtt, curRTT, ok) {
+			r.dbg("upgrade: rejected %s (cand=%s vs current=%s)", w.kind, w.rtt, curRTT)
 			_ = w.rw.Close()
 			backoff++
 			delay = r.upgradeBackoff(backoff - 1)
@@ -146,12 +221,12 @@ func (r *runner) upgradeLoop(ctx context.Context, cl *resume.Client) {
 			delay = r.upgradeBackoff(backoff - 1)
 			continue
 		}
-		r.upgraded.Store(true)
-		r.dbg("upgraded relay → %s (cand=%s vs fly=%s)", w.kind, w.rtt, flyRTT)
-		// The swap has landed, so the live path really is w.kind now.
+		// The swap has landed, so the live path really is w.kind now: record
+		// its tier so the next iteration idles (direct) or keeps probing
+		// upward (peer-relay).
+		r.setPathTier(tierForKind(w.kind))
+		r.dbg("upgraded %s → %s (cand=%s vs current=%s)", tier, w.kind, w.rtt, curRTT)
 		r.reportRoute(w)
-		// Keep the loop alive but idle: redial clears the upgraded flag if the
-		// session later falls back to the relay, so the probe re-arms then.
 		backoff = 0
 		delay = r.upgradeCooldown()
 	}
@@ -159,9 +234,10 @@ func (r *runner) upgradeLoop(ctx context.Context, cl *resume.Client) {
 
 // probeUpgrade runs one upgrade race: a fresh punch (so the candidate probes
 // carry a current token) and a direct + peer-relay race with no central-relay
-// fallback, bounded by the upgrade window. It holds raceMu so it never shares
-// the reconnect race's one-shot state.
-func (r *runner) probeUpgrade(ctx context.Context) (*winner, error) {
+// fallback, bounded by the upgrade window. allowPeerRelay gates the peer-relay
+// stage — an upgrade from an existing peer relay races only direct paths. It
+// holds raceMu so it never shares the reconnect race's one-shot state.
+func (r *runner) probeUpgrade(ctx context.Context, allowPeerRelay bool) (*winner, error) {
 	r.raceMu.Lock()
 	defer r.raceMu.Unlock()
 	r.token = newToken()
@@ -180,5 +256,5 @@ func (r *runner) probeUpgrade(ctx context.Context) (*winner, error) {
 	}
 	rctx, cancel := context.WithTimeout(ctx, r.upgradeWindow())
 	defer cancel()
-	return r.raceMode(rctx, p, false)
+	return r.raceMode(rctx, p, false, allowPeerRelay)
 }
