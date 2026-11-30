@@ -167,7 +167,7 @@ void main() {
   group('TerminalStatusBar', () {
     Widget wrap(Widget child) => MaterialApp(home: Scaffold(body: child));
 
-    testWidgets('reserves its fixed height when the session has no status yet', (
+    testWidgets('shows stat placeholders when the session has no status yet', (
       tester,
     ) async {
       final controller = _StubStatusController();
@@ -186,7 +186,9 @@ void main() {
       expect(tester.getSize(find.byType(TerminalStatusBar)).height, 26);
       expect(find.byIcon(Icons.folder_outlined), findsNothing);
       expect(find.byIcon(Icons.call_split_rounded), findsNothing);
-      expect(find.textContaining('cpu', findRichText: true), findsNothing);
+      expect(find.textContaining('cpu —', findRichText: true), findsOneWidget);
+      expect(find.textContaining('mem —', findRichText: true), findsOneWidget);
+      expect(find.textContaining('disk —', findRichText: true), findsOneWidget);
     });
 
     testWidgets('shows the cwd basename, branch and metrics', (tester) async {
@@ -214,7 +216,9 @@ void main() {
       expect(find.textContaining('disk 44%', findRichText: true), findsOneWidget);
     });
 
-    testWidgets('omits metrics the node did not report', (tester) async {
+    testWidgets('shows placeholders for metrics the node did not report', (
+      tester,
+    ) async {
       final controller = _StubStatusController(
         statsValue: const NodeStats(cpu: 10, mem: -1, disk: -1),
       );
@@ -231,8 +235,8 @@ void main() {
       );
 
       expect(find.textContaining('cpu 10%', findRichText: true), findsOneWidget);
-      expect(find.textContaining('mem', findRichText: true), findsNothing);
-      expect(find.textContaining('disk', findRichText: true), findsNothing);
+      expect(find.textContaining('mem —', findRichText: true), findsOneWidget);
+      expect(find.textContaining('disk —', findRichText: true), findsOneWidget);
     });
 
     testWidgets('tapping the folder copies the full path', (tester) async {

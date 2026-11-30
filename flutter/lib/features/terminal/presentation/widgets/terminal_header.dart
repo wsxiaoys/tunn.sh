@@ -121,7 +121,6 @@ class TerminalStatusBar extends StatelessWidget {
     final cwd = session.cwd;
     final branch = session.gitBranch;
     final stats = session.nodeStats;
-    final hasStats = stats != null && stats.hasAny;
 
     final muted = palette.mutedForegroundFor(brightness);
     final textStyle = TextStyle(
@@ -167,18 +166,17 @@ class TerminalStatusBar extends StatelessWidget {
               ],
             ),
           ),
-          if (hasStats)
-            Flexible(
-              child: FittedBox(
-                fit: BoxFit.scaleDown,
-                child: _StatsRow(
-                  stats: stats,
-                  palette: palette,
-                  brightness: brightness,
-                  textStyle: textStyle,
-                ),
+          Flexible(
+            child: FittedBox(
+              fit: BoxFit.scaleDown,
+              child: _StatsRow(
+                stats: stats,
+                palette: palette,
+                brightness: brightness,
+                textStyle: textStyle,
               ),
             ),
+          ),
         ],
       ),
     );
@@ -290,17 +288,17 @@ class _StatsRow extends StatelessWidget {
     required this.textStyle,
   });
 
-  final NodeStats stats;
+  final NodeStats? stats;
   final AppPalette palette;
   final Brightness brightness;
   final TextStyle textStyle;
 
   @override
   Widget build(BuildContext context) {
-    final entries = <(String, int)>[
-      if (stats.cpu >= 0) ('cpu', stats.cpu),
-      if (stats.mem >= 0) ('mem', stats.mem),
-      if (stats.disk >= 0) ('disk', stats.disk),
+    final entries = <(String, int?)>[
+      ('cpu', stats?.cpu),
+      ('mem', stats?.mem),
+      ('disk', stats?.disk),
     ];
     return Row(
       mainAxisSize: MainAxisSize.min,
@@ -330,15 +328,16 @@ class _StatChip extends StatelessWidget {
   });
 
   final String label;
-  final int value;
+  final int? value;
   final AppPalette palette;
   final Brightness brightness;
   final TextStyle textStyle;
 
   @override
   Widget build(BuildContext context) {
-    // Near-saturation draws the eye without shouting; a low value stays muted.
-    final valueColor = value >= 90
+    final known = value != null && value! >= 0;
+    // Near-saturation draws the eye without shouting; a low/unknown value stays muted.
+    final valueColor = known && value! >= 90
         ? palette.warningFor(brightness)
         : textStyle.color;
     return Text.rich(
@@ -346,10 +345,10 @@ class _StatChip extends StatelessWidget {
         children: [
           TextSpan(text: '$label '),
           TextSpan(
-            text: '$value%',
+            text: known ? '$value%' : '—',
             style: TextStyle(
               color: valueColor,
-              fontWeight: FontWeight.w600,
+              fontWeight: known ? FontWeight.w600 : FontWeight.w400,
             ),
           ),
         ],
