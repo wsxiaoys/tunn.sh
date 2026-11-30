@@ -133,6 +133,7 @@ func gatherNow(t *testing.T, r *runner) (*proto.Candidate, bool, time.Duration) 
 // A cached "symmetric" entry returns (nil, true) without a single STUN packet,
 // in well under the stunGatherTimeout a live probe would cost.
 func TestNATCacheSymmetricBypassesStun(t *testing.T) {
+	t.Setenv("TUNN_NAT_CACHE", "1")
 	path := filepath.Join(t.TempDir(), "natcache.json")
 	primary := startCountingStun(t, 0)
 	secondary := startCountingStun(t, 0)
@@ -158,6 +159,7 @@ func TestNATCacheSymmetricBypassesStun(t *testing.T) {
 
 // A cached "blocked" entry likewise returns (nil, false) with no STUN packets.
 func TestNATCacheBlockedBypassesStun(t *testing.T) {
+	t.Setenv("TUNN_NAT_CACHE", "1")
 	path := filepath.Join(t.TempDir(), "natcache.json")
 	primary := startCountingStun(t, 0)
 	secondary := startCountingStun(t, 0)
@@ -181,6 +183,7 @@ func TestNATCacheBlockedBypassesStun(t *testing.T) {
 // A cached "cone" entry queries the primary only and never touches the
 // secondary, yet still returns the new socket's fresh srflx mapping.
 func TestNATCacheConeQueriesPrimaryOnly(t *testing.T) {
+	t.Setenv("TUNN_NAT_CACHE", "1")
 	path := filepath.Join(t.TempDir(), "natcache.json")
 	primary := startCountingStun(t, 0)
 	secondary := startCountingStun(t, 0)
@@ -208,6 +211,7 @@ func TestNATCacheConeQueriesPrimaryOnly(t *testing.T) {
 // the secondary entirely, so the gather returns fast instead of stalling for
 // stunGatherTimeout waiting on a dead server — the China home-Wi-Fi case.
 func TestNATCachePrimaryOnlySkipsBlackholedSecondary(t *testing.T) {
+	t.Setenv("TUNN_NAT_CACHE", "1")
 	path := filepath.Join(t.TempDir(), "natcache.json")
 	primary := startCountingStun(t, 0)
 	// A loopback port with no listener: a probe to it is silently dropped.
@@ -277,10 +281,10 @@ func TestNATCacheTTLExpiryMiss(t *testing.T) {
 	}
 }
 
-// TUNN_NAT_CACHE=off disables reads: a seeded entry is ignored and the dial
+// TUNN_NAT_CACHE=0 disables reads: a seeded entry is ignored and the dial
 // probes live.
-func TestNATCacheEnvOffDisablesReads(t *testing.T) {
-	t.Setenv("TUNN_NAT_CACHE", "off")
+func TestNATCacheEnvFalseDisablesReads(t *testing.T) {
+	t.Setenv("TUNN_NAT_CACHE", "0")
 	path := filepath.Join(t.TempDir(), "natcache.json")
 	primary := startCountingStun(t, 0)
 	secondary := startCountingStun(t, 0)
@@ -298,9 +302,9 @@ func TestNATCacheEnvOffDisablesReads(t *testing.T) {
 	}
 }
 
-// TUNN_NAT_CACHE=off disables writes: no cache file appears even after a probe.
-func TestNATCacheEnvOffDisablesWrites(t *testing.T) {
-	t.Setenv("TUNN_NAT_CACHE", "off")
+// TUNN_NAT_CACHE=false disables writes: no cache file appears even after a probe.
+func TestNATCacheEnvFalseDisablesWrites(t *testing.T) {
+	t.Setenv("TUNN_NAT_CACHE", "false")
 	path := filepath.Join(t.TempDir(), "sub", "natcache.json")
 	primary := startCountingStun(t, 0)
 	secondary := startCountingStun(t, 0)
@@ -343,7 +347,7 @@ func TestPingIgnoresNATCache(t *testing.T) {
 	primary := startCountingStun(t, 0)
 	// Seed a symmetric entry at the default cache path for the ping's server
 	// pair. If ping consulted the cache it would report symmetric with 0 packets.
-	defPath := filepath.Join(os.Getenv("XDG_CACHE_HOME"), "tunn", "natcache.json")
+	defPath := filepath.Join(os.Getenv("XDG_CACHE_HOME"), "tunn.sh", "natcache.json")
 	seedNatCache(t, defPath, map[string]natCacheEntry{
 		natKey(t, primary.addr.String(), ""): {Class: natCacheSymmetric, UpdatedAt: time.Now().UnixNano()},
 	})
@@ -421,5 +425,67 @@ func TestNatCacheFilePerms(t *testing.T) {
 func TestIfaceFingerprintStable(t *testing.T) {
 	if a, b := ifaceFingerprint(), ifaceFingerprint(); a != b {
 		t.Fatalf("fingerprint flapped: %q vs %q", a, b)
+	}
+}
+
+// newDefaultCacheRunner builds a runner with no NATCachePath override and a real
+// *net.UDPConn, so natCache() resolves the default cache location the way
+// production does (rather than short-circuiting on a test socket).
+func newDefaultCacheRunner(t *testing.T, cacheDir string) *runner {
+	t.Helper()
+	pc, err := net.ListenUDP("udp", &net.UDPAddr{IP: net.IPv4(127, 0, 0, 1)})
+	if err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(func() { _ = pc.Close() })
+	return &runner{cfg: Config{CacheDir: cacheDir}, pc: pc}
+}
+
+// The default natcache.json location is the shared client cache directory —
+// Config.CacheDir when set, else TUNN_CACHE, else $XDG_CACHE_HOME/tunn.sh (never
+// the old os.UserCacheDir()/tunn path) — so every client artifact shares one
+// directory and TUNN_CACHE isolates tests and custom installs.
+func TestNatCacheDefaultPath(t *testing.T) {
+	t.Setenv("TUNN_NAT_CACHE", "1") // the cache must stay enabled for a path to resolve
+
+	// Config.CacheDir wins when set.
+	dir := t.TempDir()
+	if got := newDefaultCacheRunner(t, dir).natCache(); got == nil || got.path != filepath.Join(dir, "natcache.json") {
+		t.Fatalf("Config.CacheDir path = %+v, want %s", got, filepath.Join(dir, "natcache.json"))
+	}
+
+	// With CacheDir empty, TUNN_CACHE drives it (and shadows XDG_CACHE_HOME).
+	cache := t.TempDir()
+	t.Setenv("TUNN_CACHE", cache)
+	t.Setenv("XDG_CACHE_HOME", t.TempDir())
+	if got := newDefaultCacheRunner(t, "").natCache(); got == nil || got.path != filepath.Join(cache, "natcache.json") {
+		t.Fatalf("TUNN_CACHE path = %+v, want %s", got, filepath.Join(cache, "natcache.json"))
+	}
+
+	// Without TUNN_CACHE it falls to $XDG_CACHE_HOME/tunn.sh, not .../tunn.
+	t.Setenv("TUNN_CACHE", "")
+	xdg := t.TempDir()
+	t.Setenv("XDG_CACHE_HOME", xdg)
+	want := filepath.Join(xdg, "tunn.sh", "natcache.json")
+	if got := newDefaultCacheRunner(t, "").natCache(); got == nil || got.path != want {
+		t.Fatalf("XDG path = %+v, want %s", got, want)
+	}
+}
+
+// TUNN_NAT_CACHE accepts every false spelling (0/false/no/off, any case) as
+// "disabled" and every true spelling as "enabled"; an unrecognized or empty
+// value keeps the on-by-default behavior.
+func TestNatCacheEnvBoolSpellings(t *testing.T) {
+	for _, v := range []string{"0", "false", "no", "off", "FALSE", "Off", " no "} {
+		t.Setenv("TUNN_NAT_CACHE", v)
+		if got := newDefaultCacheRunner(t, t.TempDir()).natCache(); got != nil {
+			t.Errorf("TUNN_NAT_CACHE=%q enabled the cache (%+v); want disabled", v, got)
+		}
+	}
+	for _, v := range []string{"1", "true", "yes", "on", "", "nonsense"} {
+		t.Setenv("TUNN_NAT_CACHE", v)
+		if got := newDefaultCacheRunner(t, t.TempDir()).natCache(); got == nil {
+			t.Errorf("TUNN_NAT_CACHE=%q disabled the cache; want enabled", v)
+		}
 	}
 }

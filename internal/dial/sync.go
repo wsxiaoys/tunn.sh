@@ -25,6 +25,7 @@ import (
 	"syscall"
 	"time"
 
+	"tunn.sh/internal/env"
 	"tunn.sh/internal/skill"
 )
 
@@ -223,9 +224,9 @@ func tryLock(path string) (func(), bool) {
 
 // eligible reports whether the running executable is the sync-managed binary
 // at <cache>/tunn: the resolved executable path equals it and the entry is not
-// a symlink. TUNN_NO_SYNC disables sync entirely.
+// a symlink. TUNN_SYNC=false disables sync entirely.
 func eligible(cache string) bool {
-	if os.Getenv("TUNN_NO_SYNC") != "" {
+	if !env.Bool("TUNN_SYNC", true) {
 		return false
 	}
 	exe, err := execPath()

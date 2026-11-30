@@ -24,7 +24,7 @@ func TestUpgradeAvailable(t *testing.T) {
 	savedBuild, savedExec := selfBuild, execPath
 	t.Cleanup(func() { selfBuild, execPath = savedBuild, savedExec })
 	selfBuild = func() string { return "aaaa" }
-	t.Setenv("TUNN_NO_SYNC", "")
+	t.Setenv("TUNN_SYNC", "")
 
 	cache := filepath.Join(t.TempDir(), "cache")
 	if err := os.MkdirAll(cache, 0o755); err != nil {
@@ -55,9 +55,9 @@ func TestUpgradeAvailable(t *testing.T) {
 	if upgradeAvailable(Config{CacheDir: cache}, "") {
 		t.Error("no served build must not upgrade")
 	}
-	t.Setenv("TUNN_NO_SYNC", "1")
+	t.Setenv("TUNN_SYNC", "0")
 	if upgradeAvailable(Config{CacheDir: cache}, "bbbb") {
-		t.Error("TUNN_NO_SYNC must disable self-upgrade")
+		t.Error("TUNN_SYNC must disable self-upgrade")
 	}
 }
 

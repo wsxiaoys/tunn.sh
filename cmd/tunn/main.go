@@ -36,6 +36,7 @@ import (
 	"syscall"
 
 	"tunn.sh/internal/dial"
+	"tunn.sh/internal/env"
 	"tunn.sh/internal/netcheck"
 	"tunn.sh/internal/node"
 	"tunn.sh/internal/ssh443"
@@ -77,8 +78,8 @@ func main() {
 
 func usage() {
 	fmt.Fprintln(os.Stderr, "usage:")
-	fmt.Fprintln(os.Stderr, "  tunn connect --relay <host[:port]> [--no-peer-relay] [--shell '<cmd>']")
-	fmt.Fprintln(os.Stderr, "  tunn daemon --relay <host[:port]> [--no-peer-relay] [--shell '<cmd>']")
+	fmt.Fprintln(os.Stderr, "  tunn connect --relay <host[:port]> [--peer-relay=false] [--shell '<cmd>']")
+	fmt.Fprintln(os.Stderr, "  tunn daemon --relay <host[:port]> [--peer-relay=false] [--shell '<cmd>']")
 	fmt.Fprintln(os.Stderr, "  tunn dial --relay <host[:port]> <target> [port]")
 	fmt.Fprintln(os.Stderr, "  tunn netcheck [--relay <host[:port]>] [--json]")
 	fmt.Fprintln(os.Stderr, "  tunn ping [--relay <host[:port]>] [--count N] [--bw] [--json] <node>")
@@ -93,7 +94,7 @@ func runConnect(args []string) {
 	fs := flag.NewFlagSet("connect", flag.ExitOnError)
 	relay := fs.String("relay", "tunn.sh", "tunn.sh relay address (host or host:port)")
 	shell := fs.String("shell", os.Getenv("TUNN_SHELL"), "command for plain interactive logins (asked for when installing)")
-	noRelay := fs.Bool("no-peer-relay", envTruthy(os.Getenv("TUNN_NO_PEER_RELAY")), "do not serve as an in-room peer relay (default: relay when reachable)")
+	peerRelay := fs.Bool("peer-relay", env.Bool("TUNN_PEER_RELAY", true), "serve as an in-room peer relay when reachable")
 	_ = fs.Parse(args)
 	shellSet := false
 	fs.Visit(func(f *flag.Flag) {
@@ -102,7 +103,7 @@ func runConnect(args []string) {
 		}
 	})
 
-	cfg := nodeConfig(*relay, *shell, *noRelay)
+	cfg := nodeConfig(*relay, *shell, !*peerRelay)
 
 	// Pin the identity and define `Host tunn.sh+*` in ~/.ssh/config so the
 	// skill's short `ssh tunn.sh+<name>` form works for a tool (M8).
@@ -163,10 +164,10 @@ func runDaemon(args []string) {
 	fs := flag.NewFlagSet("daemon", flag.ExitOnError)
 	relay := fs.String("relay", "tunn.sh", "tunn.sh relay address (host or host:port)")
 	shell := fs.String("shell", os.Getenv("TUNN_SHELL"), "command for plain interactive logins")
-	noRelay := fs.Bool("no-peer-relay", envTruthy(os.Getenv("TUNN_NO_PEER_RELAY")), "do not serve as an in-room peer relay (default: relay when reachable)")
+	peerRelay := fs.Bool("peer-relay", env.Bool("TUNN_PEER_RELAY", true), "serve as an in-room peer relay when reachable")
 	_ = fs.Parse(args)
 
-	cfg := nodeConfig(*relay, *shell, *noRelay)
+	cfg := nodeConfig(*relay, *shell, !*peerRelay)
 
 	// Refresh the managed ssh block on every service start, exactly as the
 	// old foreground `connect` did.
@@ -380,15 +381,6 @@ func (r *repeatedFlag) String() string { return strings.Join(*r, ",") }
 func (r *repeatedFlag) Set(v string) error {
 	*r = append(*r, v)
 	return nil
-}
-
-// envTruthy reports whether an environment variable names "on" (1/true/yes).
-func envTruthy(v string) bool {
-	switch strings.ToLower(strings.TrimSpace(v)) {
-	case "1", "true", "yes", "on":
-		return true
-	}
-	return false
 }
 
 func cacheDir() string {

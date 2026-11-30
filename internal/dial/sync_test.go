@@ -67,8 +67,9 @@ func TestDue(t *testing.T) {
 }
 
 // TestEligible proves the running executable must be the sync-managed binary
-// at <cache>/tunn as a real file, and that TUNN_NO_SYNC disables it.
+// at <cache>/tunn as a real file, and that TUNN_SYNC disables it.
 func TestEligible(t *testing.T) {
+	t.Setenv("TUNN_SYNC", "1")
 	old := execPath
 	t.Cleanup(func() { execPath = old })
 	cache := t.TempDir()
@@ -89,12 +90,12 @@ func TestEligible(t *testing.T) {
 		t.Error("the sync-managed binary must be eligible")
 	}
 
-	// TUNN_NO_SYNC opts out.
-	t.Setenv("TUNN_NO_SYNC", "1")
+	// TUNN_SYNC opts out.
+	t.Setenv("TUNN_SYNC", "0")
 	if eligible(cache) {
-		t.Error("TUNN_NO_SYNC must disable eligibility")
+		t.Error("TUNN_SYNC must disable eligibility")
 	}
-	t.Setenv("TUNN_NO_SYNC", "")
+	t.Setenv("TUNN_SYNC", "")
 
 	// A symlinked <cache>/tunn (a legacy install) is not eligible.
 	linkCache := t.TempDir()
@@ -168,7 +169,7 @@ func TestRunSyncCooldown(t *testing.T) {
 func TestRunSyncApplies(t *testing.T) {
 	home := t.TempDir()
 	t.Setenv("HOME", home)
-	t.Setenv("TUNN_NO_SYNC", "")
+	t.Setenv("TUNN_SYNC", "")
 	dir := t.TempDir()
 
 	bin := filepath.Join(dir, "tunn")
@@ -226,7 +227,7 @@ esac`)
 // untouched and records a failure.
 func TestRunSyncShaMismatch(t *testing.T) {
 	t.Setenv("HOME", t.TempDir())
-	t.Setenv("TUNN_NO_SYNC", "")
+	t.Setenv("TUNN_SYNC", "")
 	dir := t.TempDir()
 	bin := filepath.Join(dir, "tunn")
 	if err := os.WriteFile(bin, []byte("KEEP-ME"), 0o755); err != nil {
@@ -268,7 +269,7 @@ esac`)
 // server advertises a different build.
 func TestRunSyncSkipsIneligibleBinary(t *testing.T) {
 	t.Setenv("HOME", t.TempDir())
-	t.Setenv("TUNN_NO_SYNC", "")
+	t.Setenv("TUNN_SYNC", "")
 	dir := t.TempDir()
 	bin := filepath.Join(dir, "tunn")
 	if err := os.WriteFile(bin, []byte("KEEP-ME"), 0o755); err != nil {

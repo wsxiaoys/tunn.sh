@@ -306,7 +306,7 @@ func (pipeDuplex) CloseWrite() error { return nil }
 // upgrade probe races the node's direct candidate — a real QUIC handshake over
 // natlab — wins, and swaps the live session onto it without dropping bytes.
 func TestUpgradeToDirectOverWAN(t *testing.T) {
-	t.Setenv("TUNN_NO_PEER_RELAY", "1")
+	t.Setenv("TUNN_PEER_RELAY", "0")
 	w := natlab.New(9)
 	key := testHostKey(t)
 

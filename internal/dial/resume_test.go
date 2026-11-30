@@ -208,12 +208,12 @@ func TestRunResumeReconnect(t *testing.T) {
 	<-done
 }
 
-// TestRunResumeDisabled proves TUNN_NO_RESUME forces the exact legacy raw pipe
+// TestRunResumeDisabled proves TUNN_RESUME forces the exact legacy raw pipe
 // even when the node advertises resume: the raw echo backend (which does not
 // speak the resume protocol) round-trips the bytes verbatim, whereas a resume
 // session would have sent the tunnres! magic and echoed it back mangled.
 func TestRunResumeDisabled(t *testing.T) {
-	t.Setenv("TUNN_NO_RESUME", "1")
+	t.Setenv("TUNN_RESUME", "0")
 	key := testHostKey(t)
 	node := startTestNode(t, key, "", echoBackend)
 

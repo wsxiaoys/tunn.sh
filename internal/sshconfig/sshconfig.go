@@ -10,7 +10,7 @@
 // The `Host <relay>+*` entry has two modes. The default (what `ssh-config`
 // and `tunn connect` install) writes a `ProxyCommand` that runs the tunn
 // client's `dial` agent (LAN direct with a relay fallback), degrading to a
-// plain `ssh -W` when that binary is absent. The opt-out `--no-dial` mode
+// plain `ssh -W` when that binary is absent. The opt-out `--dial=false` mode
 // writes a `ProxyJump`, which needs nothing installed and works on any
 // machine. `tunn connect` installs the dial mode, because a node already has
 // `$cache/tunn`.

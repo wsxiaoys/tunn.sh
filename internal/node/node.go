@@ -24,6 +24,7 @@ import (
 
 	"github.com/hashicorp/yamux"
 
+	"tunn.sh/internal/env"
 	"tunn.sh/internal/netwin"
 	"tunn.sh/internal/proto"
 )
@@ -46,7 +47,7 @@ type Config struct {
 
 	// NoRelay opts a node out of serving as an in-room peer relay (rung 3):
 	// it does not advertise the StreamRelay capability, so the server never
-	// picks it as R. Set by `tunn connect --no-peer-relay` / TUNN_NO_PEER_RELAY=1.
+	// picks it as R. Set by `tunn connect --peer-relay=false` / TUNN_PEER_RELAY=0.
 	NoRelay bool
 }
 
@@ -429,11 +430,11 @@ var execSelf = syscall.Exec
 // eligible reports whether the running executable is the update-managed binary
 // at <cache>/tunn (the install path `connect` links to): the resolved executable
 // path equals it and the entry is not a symlink. A dev, test or package-managed
-// binary is therefore never clobbered. TUNN_NO_SYNC (as `tunn sync` uses)
+// binary is therefore never clobbered. TUNN_SYNC=false (as `tunn sync` uses)
 // disables self-upgrade entirely. Mirrors internal/dial.sync's eligibility
 // check so both ends agree on who may replace the cached client.
 func eligible(cache string) bool {
-	if os.Getenv("TUNN_NO_SYNC") != "" {
+	if !env.Bool("TUNN_SYNC", true) {
 		return false
 	}
 	exe, err := execPath()
@@ -542,8 +543,8 @@ func fileSHA256(path string) (string, error) {
 // advertisedStreams is the stream-kind set a node puts in its hello: the base
 // kinds it always serves (StreamSSHResume only when resume is enabled; the
 // diagnostic stream always), plus the in-room peer-relay capability when its
-// direct listener is up and it has not opted out (--no-peer-relay). A node without
-// the capability is never picked as R. Resume is advertised exactly when
+// direct listener is up and it has not opted out (--peer-relay=false). A node
+// without the capability is never picked as R. Resume is advertised exactly when
 // enableResume ran, so the punch's PunchResp.Resume and this set agree.
 func advertisedStreams(direct *directLink, noRelay, resume bool) []string {
 	streams := []string{proto.StreamSSH}
