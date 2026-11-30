@@ -1,5 +1,7 @@
-// Checked-in defaults for the tunn.sh iOS app identity.
-// Override locally in the gitignored `Signing.xcconfig` if needed.
+// Checked-in placeholder defaults for the tunn.sh iOS app identity.
+// A real build overrides these from the gitignored `Signing.xcconfig`;
+// copy Signing.xcconfig.example next to this file and fill in your team.
 
-DEVELOPMENT_TEAM = 8TV34LSJW3
+// Placeholder Apple Developer Team ID — replace via `Signing.xcconfig`.
+DEVELOPMENT_TEAM = ABCDE12345
 TUNN_BUNDLE_ID = sh.tunn.ios-app
