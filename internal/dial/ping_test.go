@@ -528,13 +528,19 @@ func TestRouteRelaySurfacesReason(t *testing.T) {
 
 // wakeNodeTransport answers the punch like a real node: on PunchReq it sprays a
 // direct PunchPing at the caller's candidates from the node's own socket, then
-// waits respDelay before returning the PunchResp. That lets a test show the
-// caller's PunchPing wakeup dials before the relay's PunchResp comes back.
+// withholds the PunchResp until respGate is closed. That lets a test show the
+// caller's PunchPing wakeup dials before the relay's PunchResp comes back, by
+// ordering rather than by a wall-clock bound that flakes on a loaded host.
 type wakeNodeTransport struct {
-	hostKey   string
-	cands     []proto.Candidate
-	nodeTr    *quic.Transport
-	respDelay time.Duration
+	hostKey string
+	cands   []proto.Candidate
+	nodeTr  *quic.Transport
+	// respGate withholds the PunchResp until the test closes it, and
+	// respReturned records that it was handed back. Together they let a test
+	// assert the ordering directly — the dial connected while the PunchResp was
+	// still withheld — with no dependence on how fast the host schedules.
+	respGate     chan struct{}
+	respReturned atomic.Bool
 }
 
 func (t *wakeNodeTransport) StartPunch(context.Context) (RelayPunch, error) {
@@ -556,24 +562,29 @@ func (p *wakePunch) Exchange(req proto.PunchReq) (proto.PunchResp, error) {
 			_, _ = p.t.nodeTr.WriteTo(pkt, a)
 		}
 	}
-	time.Sleep(p.t.respDelay)
+	if p.t.respGate != nil {
+		<-p.t.respGate
+	}
+	p.t.respReturned.Store(true)
 	return proto.PunchResp{OK: true, HostKey: p.t.hostKey, Candidates: p.t.cands}, nil
 }
 func (p *wakePunch) Close() error { return nil }
 
 // TestRouteWANPunchPingBeatsDelayedPunchResp proves routeWAN dials the node's
 // known srflx candidates on the direct PunchPing, before the relay's PunchResp
-// returns: with the PunchResp deliberately delayed 400ms, routeWAN must still
-// connect in well under that. It fails if readNonQUIC drops the PunchPing (the
-// caller would then wait out the relay round trip).
+// returns: the PunchResp is withheld entirely (respGate) until routeWAN has
+// already returned, so a connected session can only have ridden the wakeup. It
+// fails if readNonQUIC drops the PunchPing, because then routeWAN would wait on
+// a PunchResp that never comes.
 func TestRouteWANPunchPingBeatsDelayedPunchResp(t *testing.T) {
 	key := testHostKey(t)
 	node := startTestNode(t, key, "", echoBackend)
+	gate := make(chan struct{})
 	tr := &wakeNodeTransport{
-		hostKey:   node.hostKeyLine,
-		cands:     []proto.Candidate{{Type: "srflx", Host: "127.0.0.1", Port: node.port}},
-		nodeTr:    node.sim.tr,
-		respDelay: 400 * time.Millisecond,
+		hostKey:  node.hostKeyLine,
+		cands:    []proto.Candidate{{Type: "srflx", Host: "127.0.0.1", Port: node.port}},
+		nodeTr:   node.sim.tr,
+		respGate: gate,
 	}
 	p := newTestPinger(t, tr)
 	ctx, cancel := context.WithCancel(context.Background())
@@ -584,16 +595,34 @@ func TestRouteWANPunchPingBeatsDelayedPunchResp(t *testing.T) {
 	srflx := &proto.Candidate{Type: "srflx", Host: "127.0.0.1", Port: callerAddr.Port}
 	info := proto.ResolveInfo{Candidates: tr.cands, HostKey: node.hostKeyLine}
 
-	start := time.Now()
-	a := p.routeWAN(ctx, srflx, stun.NATCone, info)
-	elapsed := time.Since(start)
+	// Run routeWAN off the test goroutine so a route that ignores the wakeup and
+	// blocks on the withheld PunchResp does not hang the whole test binary; the
+	// wait is only a deadlock guard, not a latency assertion — a healthy route
+	// connects in milliseconds, and the ordering is pinned by respReturned, not
+	// by this clock.
+	type outcome struct{ a routeAttempt }
+	done := make(chan outcome, 1)
+	go func() { done <- outcome{p.routeWAN(ctx, srflx, stun.NATCone, info)} }()
+
+	var a routeAttempt
+	select {
+	case o := <-done:
+		a = o.a
+	case <-time.After(30 * time.Second):
+		close(gate)
+		t.Fatal("routeWAN never returned while the relay's PunchResp was withheld; the PunchPing wakeup did not fire")
+	}
+	// The PunchResp is still withheld here, so a route that connected cannot
+	// have ridden the relay round trip — it rode the direct PunchPing.
+	if tr.respReturned.Load() {
+		close(gate)
+		t.Fatal("the relay's PunchResp returned before routeWAN; the dial did not ride the PunchPing wakeup")
+	}
+	close(gate) // release the punch goroutine so it can finish instead of leaking
 	if a.live == nil {
 		t.Fatalf("routeWAN = %+v; want a connected session", a.res)
 	}
 	defer func() { _ = a.live.close() }()
-	if elapsed >= 250*time.Millisecond {
-		t.Fatalf("routeWAN took %s; the PunchPing wakeup should beat the 400ms-delayed PunchResp", elapsed)
-	}
 	if want := net.JoinHostPort("127.0.0.1", fmt.Sprint(node.port)); a.detail != want {
 		t.Fatalf("routeWAN detail = %q; want %q", a.detail, want)
 	}
