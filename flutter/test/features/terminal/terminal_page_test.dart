@@ -185,6 +185,41 @@ void main() {
     expect(themeController.terminalFontSize, greaterThan(initialFontSize));
   });
 
+  testWidgets('armed Ctrl turns the next typed character into a chord', (
+    tester,
+  ) async {
+    final session = await pumpInputLineTerminal(tester);
+
+    await tester.tap(find.text('Ctrl'));
+    await tester.pump();
+
+    await tester.enterText(find.byType(TextField), 'c');
+    await tester.pump();
+    await tester.pump();
+
+    // Ctrl+c, not a literal 'c', and the latch is consumed.
+    expect(session.sent.map(String.fromCharCodes), ['\x03']);
+    expect(
+      tester.widget<TextField>(find.byType(TextField)).controller?.text,
+      isEmpty,
+    );
+  });
+
+  testWidgets('a typed character inserts normally when no modifier is armed', (
+    tester,
+  ) async {
+    final session = await pumpInputLineTerminal(tester);
+
+    await tester.enterText(find.byType(TextField), 'e');
+    await tester.pump();
+
+    expect(session.sent, isEmpty);
+    expect(
+      tester.widget<TextField>(find.byType(TextField)).controller?.text,
+      'e',
+    );
+  });
+
   test('terminal font size supports the wider zoom range', () async {
     final themeController = ThemeController(InMemoryThemePreferences());
     await themeController.load();

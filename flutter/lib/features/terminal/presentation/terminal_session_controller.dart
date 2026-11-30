@@ -433,6 +433,26 @@ class TerminalSessionController extends ChangeNotifier {
     keyboard.clearModifiers();
   }
 
+  /// Sends [char] as a key with the latched Ctrl/Alt applied and consumes those
+  /// modifiers — the input line's armed-modifier path (Web mobile's
+  /// `onBeforeInput` chord): with Ctrl or Alt toggled, the next typed character
+  /// becomes a chord for the shell instead of text. Falls back to plain text
+  /// for a character the terminal cannot encode as a chord.
+  void sendModifierChord(String char) {
+    if (char.isEmpty) {
+      return;
+    }
+    final handled = terminal.charInput(
+      char.codeUnitAt(0),
+      ctrl: keyboard.ctrl,
+      alt: keyboard.alt,
+    );
+    if (!handled) {
+      terminal.textInput(char);
+    }
+    keyboard.clearModifiers();
+  }
+
   void paste(String text) {
     terminal.paste(text);
     keyboard.clearModifiers();
