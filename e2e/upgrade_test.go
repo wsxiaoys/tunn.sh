@@ -38,7 +38,7 @@ func TestUpgradeRelayToDirect(t *testing.T) {
 	run := m.startSSH(home, "tunn.sh+gpu", "sh -c 'echo A; sleep 4; echo B'")
 
 	// The session must open on the relay first: the punch answers with an
-	// unreachable candidate, so a `ssh -W` (Fly) child is spawned.
+	// unreachable candidate, so a `ssh -W` relay child is spawned.
 	waitPID(t, pidFile, 15*time.Second)
 
 	// Let the session settle on the relay, then let the dialer's punch become

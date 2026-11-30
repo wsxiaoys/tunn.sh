@@ -8,8 +8,8 @@ import (
 	"tunn.sh/internal/resume"
 )
 
-// Background path upgrade: when a resumed session lands on the central relay
-// (Fly), tunn dial keeps probing in the background for a faster direct (LAN/WAN)
+// Background path upgrade: when a resumed session lands on the central relay,
+// tunn dial keeps probing in the background for a faster direct (LAN/WAN)
 // or in-room peer-relay path, and hands the live session to it with a seamless
 // transport swap (resume.Client.SwapTransport) — zero disconnect, zero dropped
 // bytes. The probe is speed-aware: it never switches to a path that is slower

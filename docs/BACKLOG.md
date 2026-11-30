@@ -230,7 +230,7 @@ way for an ordinary member — or the agent — to spawn. An agent *requesting* 
 spawn (a note/request the operator approves) is a much later step; auto-spawn
 by an agent is not this idea.
 
-**Open questions.** Provider abstraction (Fly / Hetzner / AWS / GCP); instance
+**Open questions.** Provider abstraction (other cloud VM providers); instance
 types incl. GPUs; ephemeral-only or also persistent; cost visibility; whether
 the room records the spawn as an event.
 

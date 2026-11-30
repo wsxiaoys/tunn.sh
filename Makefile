@@ -109,7 +109,7 @@ dial-lib-ios:
 e2e:
 	$(GO) test ./e2e/ -count=1 -v
 
-## loadtest: build the load harness and run the local edge load test (no Fly account)
+## loadtest: build the load harness and run the local edge load test (no cloud account)
 .PHONY: loadtest
 loadtest: build
 	CGO_ENABLED=0 $(GO) build -trimpath -o bin/loadgen ./e2e/loadgen

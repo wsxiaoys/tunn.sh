@@ -22,7 +22,7 @@
 // There are no steady-state acknowledgement frames: on a reconnect each side
 // learns the peer's consumed offset from the reattach handshake and replays from
 // there. Session authentication on reattach is a 1-RTT HMAC-SHA256 challenge
-// response, so the 32-byte session secret never crosses the wire (the Fly relay
+// response, so the 32-byte session secret never crosses the wire (the relay
 // forwards the bytes).
 package resume
 

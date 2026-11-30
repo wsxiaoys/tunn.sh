@@ -3,7 +3,7 @@
 // node binaries to it, and ramps a separate generator process (e2e/loadgen)
 // until the edge saturates. It prints the six numbers the capacity table
 // needs — tunnels held, concurrent spliced sessions, MB/s, packets/s, CPU%,
-// RSS — plus the edge's syscalls/s, and needs no Fly account.
+// RSS — plus the edge's syscalls/s, and needs no cloud account.
 //
 // The generator is a child process on purpose: locally it shares the machine
 // with the edge, but the shape (a separate process driving one edge over
@@ -63,7 +63,7 @@ func main() {
 		packet   = flag.Int("packet", 4096, "application frame size in bytes (the unit of packets/s)")
 		target   = flag.Float64("cpu-target", 85, "stop ramping once the edge is at this CPU% of one core")
 		redisURL = flag.String("redis", "", "keep the rooms in this Redis (redis://…) instead of an in-process miniredis")
-		relay    = flag.String("relay", "", "drive an edge already running at HOST:PORT instead of starting one locally (the Fly generator)")
+		relay    = flag.String("relay", "", "drive an edge already running at HOST:PORT instead of starting one locally (the remote generator)")
 		edgeID   = flag.String("edge-id", "", "the --relay edge's id; empty counts the tunn:node:* leases instead")
 		dir      = flag.String("dir", "", "keep the harness state here instead of a temporary directory")
 		out      = flag.String("json", "", "write the run's full result JSON here")
@@ -241,7 +241,7 @@ func newHarness(o harnessOpts) (*harness, error) {
 		return nil, err
 	}
 
-	// The room lives in a real Redis when --redis is set (the Fly measurement
+	// The room lives in a real Redis when --redis is set (the remote measurement
 	// shares the scratch store with the edge) and in a miniredis otherwise.
 	// The miniredis is also how the local harness reads the leases; a real
 	// Redis is read through the same go-redis client the store uses.

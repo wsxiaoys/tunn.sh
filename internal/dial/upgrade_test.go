@@ -23,12 +23,12 @@ import (
 func TestAcceptUpgradePolicy(t *testing.T) {
 	const rtt = 40 * time.Millisecond
 	cases := []struct {
-		name    string
-		kind    string
-		cand    time.Duration
-		haveFly bool
-		fly     time.Duration
-		want    bool
+		name      string
+		kind      string
+		cand      time.Duration
+		haveRelay bool
+		relay     time.Duration
+		want      bool
 	}{
 		{"direct faster", "direct", 5 * time.Millisecond, true, rtt, true},
 		{"direct similar", "direct", 30 * time.Millisecond, true, rtt, true},
@@ -42,9 +42,9 @@ func TestAcceptUpgradePolicy(t *testing.T) {
 		{"peer-relay-unknown-relay", "peer-relay", time.Second, false, 0, true},
 	}
 	for _, tc := range cases {
-		if got := acceptUpgrade(tc.kind, tc.cand, tc.fly, tc.haveFly); got != tc.want {
+		if got := acceptUpgrade(tc.kind, tc.cand, tc.relay, tc.haveRelay); got != tc.want {
 			t.Errorf("%s: acceptUpgrade(%q, %s, %s, %v) = %v, want %v",
-				tc.name, tc.kind, tc.cand, tc.fly, tc.haveFly, got, tc.want)
+				tc.name, tc.kind, tc.cand, tc.relay, tc.haveRelay, got, tc.want)
 		}
 	}
 }

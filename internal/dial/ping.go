@@ -47,7 +47,7 @@ const (
 	RouteLAN   = "direct-lan" // a host candidate (same LAN)
 	RouteWAN   = "direct-wan" // an srflx candidate via UDP hole punching
 	RoutePeer  = "peer-relay" // spliced through an in-room relay R
-	RouteRelay = "relay"      // the Fly relay's data plane
+	RouteRelay = "relay"      // the central relay's data plane
 )
 
 // Route statuses.
@@ -547,7 +547,7 @@ func (p *pinger) routePeer(ctx context.Context, srflx *proto.Candidate) routeAtt
 }
 
 // routeRelay connects the Relay: `ssh <relay> diag <target>` opens a
-// StreamDiag to the node through the Fly relay's data plane, and the caller runs
+// StreamDiag to the node through the relay's data plane, and the caller runs
 // the same diagnostic protocol on it. A node too old for StreamDiag is refused
 // by the relay with a reason on stderr, reported here as unsupported.
 func (p *pinger) routeRelay(ctx context.Context) routeAttempt {
