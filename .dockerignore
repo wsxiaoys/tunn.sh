@@ -12,14 +12,12 @@ web/app/test-results
 web/app/playwright-report
 
 # dist/ is the image's input now (the prebuilt release binaries), but only the
-# files the image COPYs may reach the builder: the two unused tunn.sh-* binaries
-# are ~29 MB each and would otherwise upload to Fly's builder on every deploy.
+# files the image COPYs may reach the builder: `make dist` also emits the
+# load-test binaries (loadgen, loadtest), ~29 MB each, which this image never
+# uses and which would otherwise upload as build context on every deploy.
 dist/*
 
-# The generator image (scripts/loadtest-fly/Dockerfile) shares this context and
-# COPYs these two; the server image itself uses none of them.
-!dist/loadgen-linux-amd64
-!dist/loadtest-linux-amd64
+# The server image COPYs exactly these five files.
 !dist/tunn.sh-linux-amd64
 !dist/tunn-linux-amd64
 !dist/tunn-linux-arm64
