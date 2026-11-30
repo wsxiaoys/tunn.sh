@@ -219,6 +219,37 @@ func (m *directMesh) node() (tunnmesh.NodeInfo, bool) {
 	return tunnmesh.NodeInfo{}, false
 }
 
+// waitRelaySession polls the node's relay byte counters until the relay has
+// carried the session, and fails if it never does before the deadline.
+//
+// It polls rather than reading once because the edge accrues a session's bytes
+// only when its copy goroutine finishes (add() after io.Copy returns, in
+// internal/mesh), while the caller's ssh exits as soon as it has the remote
+// output and the channel closes — which can precede the edge finishing its
+// copy. So a single immediate read races the accounting and sees zero even
+// though the session really was relayed; that is a test synchronization gap,
+// not a routing bug.
+//
+// The bar is directPunchBudget, not merely non-zero: a *direct* link carries
+// only the small punch exchange through the relay (under the budget), whereas
+// a relayed SSH session is multiple kilobytes — so crossing the budget is what
+// proves the relay, not the punch, carried the session.
+func (m *directMesh) waitRelaySession() {
+	m.t.Helper()
+	deadline := time.Now().Add(5 * time.Second)
+	for {
+		n, _ := m.node()
+		if n.BytesIn > directPunchBudget || n.BytesOut > directPunchBudget {
+			return
+		}
+		if time.Now().After(deadline) {
+			m.t.Fatalf("the relay never carried the session (>%d bytes) before the deadline: in=%d out=%d",
+				directPunchBudget, n.BytesIn, n.BytesOut)
+		}
+		time.Sleep(10 * time.Millisecond)
+	}
+}
+
 // callerHome provisions a caller HOME: an ssh config whose `Host tunn.sh`
 // reaches the relay and whose `Host tunn.sh+*` carries proxy (a ProxyCommand
 // line, or "" for none), plus an ssh PATH wrapper so nested `ssh` calls (the
@@ -371,10 +402,10 @@ func TestDirectFallbackUnreachable(t *testing.T) {
 	if r.code != 0 || !strings.Contains(r.stdout, "fallback-ok") {
 		t.Fatalf("fallback ssh: %+v", r)
 	}
-	n, _ := m.node()
-	if n.BytesIn == 0 && n.BytesOut == 0 {
-		t.Fatalf("expected the relay to carry the session: in=%d out=%d", n.BytesIn, n.BytesOut)
-	}
+	// The relay must carry a full session (multi-KB), not just the punch
+	// exchange; wait for the counters to catch up to the session rather than
+	// reading once and racing the edge's accounting (see waitRelaySession).
+	m.waitRelaySession()
 }
 
 // Scenario 4: the installed dial block on a machine whose $cache/tunn is
@@ -398,10 +429,9 @@ func TestDirectMissingBinaryGuard(t *testing.T) {
 	if r.code != 0 || !strings.Contains(r.stdout, "guard-ok") {
 		t.Fatalf("guard ssh: %+v", r)
 	}
-	n, _ := m.node()
-	if n.BytesIn == 0 && n.BytesOut == 0 {
-		t.Fatalf("the guard should have used the relay: in=%d out=%d", n.BytesIn, n.BytesOut)
-	}
+	// Same accounting race as TestDirectFallbackUnreachable: wait for the
+	// relay to carry the session instead of reading the counters once.
+	m.waitRelaySession()
 }
 
 // directPunchBudget bounds the bytes the relay may carry for a *direct* link:
