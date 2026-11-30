@@ -1,0 +1,313 @@
+import 'dart:io';
+
+import 'package:flutter/material.dart';
+import 'package:flutter/services.dart';
+
+/// The view type the iOS and macOS `WKWebView` PlatformView factories register
+/// (`AppDelegate.swift` / `MainFlutterWindow.swift`).
+const String nativeBrowserViewType = 'sh.tunn/browser_webview';
+
+/// The per-view method channel a platform view's Dart side talks to: the
+/// `WKWebView` at [viewId] handles commands on it and pushes navigation events
+/// back.
+String nativeBrowserChannelName(int viewId) =>
+    'sh.tunn/browser_webview_$viewId';
+
+/// The navigation state a `WKWebView` reports, pushed up on `onNavigationState`.
+@immutable
+class BrowserNavigationState {
+  const BrowserNavigationState({
+    required this.url,
+    required this.title,
+    required this.canGoBack,
+    required this.canGoForward,
+    required this.isLoading,
+    required this.progress,
+  });
+
+  /// The current page URL, or `""` before the first load.
+  final String url;
+
+  /// The current page title, or `""` before it is known.
+  final String title;
+
+  final bool canGoBack;
+  final bool canGoForward;
+  final bool isLoading;
+
+  /// `WKWebView.estimatedProgress`, 0..1.
+  final double progress;
+
+  /// Reads a state out of an `onNavigationState` payload, or null when the
+  /// payload is not one (so a malformed event is ignored, not a crash).
+  static BrowserNavigationState? tryParse(Object? arguments) {
+    if (arguments is! Map) {
+      return null;
+    }
+    final url = arguments['url'];
+    final title = arguments['title'];
+    final canGoBack = arguments['canGoBack'];
+    final canGoForward = arguments['canGoForward'];
+    final isLoading = arguments['isLoading'];
+    if (url is! String ||
+        title is! String ||
+        canGoBack is! bool ||
+        canGoForward is! bool ||
+        isLoading is! bool) {
+      return null;
+    }
+    final progress = arguments['progress'];
+    return BrowserNavigationState(
+      url: url,
+      title: title,
+      canGoBack: canGoBack,
+      canGoForward: canGoForward,
+      isLoading: isLoading,
+      progress: progress is num ? progress.toDouble() : 0,
+    );
+  }
+
+  @override
+  bool operator ==(Object other) =>
+      other is BrowserNavigationState &&
+      other.url == url &&
+      other.title == title &&
+      other.canGoBack == canGoBack &&
+      other.canGoForward == canGoForward &&
+      other.isLoading == isLoading &&
+      other.progress == progress;
+
+  @override
+  int get hashCode =>
+      Object.hash(url, title, canGoBack, canGoForward, isLoading, progress);
+
+  @override
+  String toString() => 'BrowserNavigationState($url, loading: $isLoading)';
+}
+
+/// A page-load failure a `WKWebView` reports, pushed up on `onLoadError`. A
+/// cancelled navigation (`NSURLErrorCancelled`, -999) is never reported.
+@immutable
+class BrowserLoadError {
+  const BrowserLoadError({
+    required this.url,
+    required this.code,
+    required this.message,
+  });
+
+  final String url;
+
+  /// The `NSError` code (e.g. `-1004` for "cannot connect to host").
+  final int code;
+  final String message;
+
+  /// Reads an error out of an `onLoadError` payload, or null when the payload
+  /// is not one.
+  static BrowserLoadError? tryParse(Object? arguments) {
+    if (arguments is! Map) {
+      return null;
+    }
+    final url = arguments['url'];
+    final code = arguments['code'];
+    final message = arguments['message'];
+    if (url is! String || code is! int || message is! String) {
+      return null;
+    }
+    return BrowserLoadError(url: url, code: code, message: message);
+  }
+
+  @override
+  bool operator ==(Object other) =>
+      other is BrowserLoadError &&
+      other.url == url &&
+      other.code == code &&
+      other.message == message;
+
+  @override
+  int get hashCode => Object.hash(url, code, message);
+
+  @override
+  String toString() => 'BrowserLoadError($url, $code: $message)';
+}
+
+/// Drives one native `WKWebView` platform view and observes its navigation
+/// state. The controller talks to the view over the per-view method channel
+/// [nativeBrowserChannelName]; call [attach] with the view id the engine hands
+/// to the platform view's `onPlatformViewCreated`.
+class NativeBrowserController {
+  NativeBrowserController();
+
+  MethodChannel? _channel;
+  int? _viewId;
+
+  /// The latest navigation state the native view reported, or null until the
+  /// first report (or after [detach]).
+  final ValueNotifier<BrowserNavigationState?> navigation =
+      ValueNotifier<BrowserNavigationState?>(null);
+
+  /// The latest load failure the native view reported, or null when the last
+  /// navigation did not fail.
+  final ValueNotifier<BrowserLoadError?> error =
+      ValueNotifier<BrowserLoadError?>(null);
+
+  /// The id of the attached platform view, or null when none is attached.
+  int? get viewId => _viewId;
+
+  /// Binds the controller to the platform view [viewId] and starts listening
+  /// for its navigation events. Re-attaching (a rebuilt view) detaches the
+  /// previous channel first.
+  void attach(int viewId) {
+    detach();
+    _viewId = viewId;
+    final channel = MethodChannel(nativeBrowserChannelName(viewId));
+    channel.setMethodCallHandler(_handleCall);
+    _channel = channel;
+  }
+
+  /// Unbinds the controller from its view and clears the last navigation state.
+  /// Safe to call when nothing is attached.
+  void detach() {
+    _channel?.setMethodCallHandler(null);
+    _channel = null;
+    _viewId = null;
+    navigation.value = null;
+    error.value = null;
+  }
+
+  /// Loads [url]. A no-op before [attach].
+  Future<void> loadUrl(String url) => _invoke('loadUrl', {'url': url});
+
+  /// Goes back one history entry. A no-op before [attach].
+  Future<void> goBack() => _invoke('goBack');
+
+  /// Goes forward one history entry. A no-op before [attach].
+  Future<void> goForward() => _invoke('goForward');
+
+  /// Reloads the current page. A no-op before [attach].
+  Future<void> reload() => _invoke('reload');
+
+  /// Stops the in-flight load. A no-op before [attach].
+  Future<void> stopLoading() => _invoke('stopLoading');
+
+  /// Releases the channel and the notifiers.
+  void dispose() {
+    detach();
+    navigation.dispose();
+    error.dispose();
+  }
+
+  Future<void> _invoke(String method, [Map<String, Object?>? arguments]) async {
+    final channel = _channel;
+    if (channel == null) {
+      return;
+    }
+    await channel.invokeMethod<void>(method, arguments);
+  }
+
+  Future<Object?> _handleCall(MethodCall call) async {
+    switch (call.method) {
+      case 'onNavigationState':
+        final state = BrowserNavigationState.tryParse(call.arguments);
+        if (state != null) {
+          navigation.value = state;
+        }
+      case 'onLoadError':
+        final failure = BrowserLoadError.tryParse(call.arguments);
+        if (failure != null) {
+          error.value = failure;
+        }
+    }
+    return null;
+  }
+}
+
+/// Embeds the native `WKWebView` platform view, configured to route through the
+/// room's SOCKS5 proxy ([proxyHost]:[proxyPort] with [proxyUser]/[proxyPass]).
+///
+/// It renders a `UiKitView` on iOS and an `AppKitView` on macOS; on any other
+/// platform it renders a placeholder, so a widget test (or a desktop build
+/// without the view registered) degrades instead of failing.
+class NativeBrowserView extends StatelessWidget {
+  const NativeBrowserView({
+    super.key,
+    required this.controller,
+    required this.proxyHost,
+    required this.proxyPort,
+    required this.proxyUser,
+    required this.proxyPass,
+    this.initialUrl,
+    this.isIOS,
+    this.isMacOS,
+  });
+
+  /// The controller bound to the created view; it receives navigation events.
+  final NativeBrowserController controller;
+
+  /// The proxy's loopback host (`127.0.0.1` from [TunnSocksEndpoint.host]).
+  final String proxyHost;
+
+  /// The proxy's loopback port.
+  final int proxyPort;
+
+  /// The proxy's per-run username.
+  final String proxyUser;
+
+  /// The proxy's per-run password.
+  final String proxyPass;
+
+  /// A URL to load as soon as the view exists (the native side loads it), or
+  /// null to leave the view blank.
+  final String? initialUrl;
+
+  /// Test-only overrides of the host platform checks; null means "ask [Platform]".
+  final bool? isIOS;
+  final bool? isMacOS;
+
+  @override
+  Widget build(BuildContext context) {
+    final ios = isIOS ?? Platform.isIOS;
+    final macos = isMacOS ?? Platform.isMacOS;
+    final params = <String, Object?>{
+      'proxyHost': proxyHost,
+      'proxyPort': proxyPort,
+      'proxyUser': proxyUser,
+      'proxyPass': proxyPass,
+      if (initialUrl != null) 'initialUrl': initialUrl,
+    };
+    if (ios) {
+      return UiKitView(
+        viewType: nativeBrowserViewType,
+        onPlatformViewCreated: controller.attach,
+        creationParams: params,
+        creationParamsCodec: const StandardMessageCodec(),
+      );
+    }
+    if (macos) {
+      return AppKitView(
+        viewType: nativeBrowserViewType,
+        onPlatformViewCreated: controller.attach,
+        creationParams: params,
+        creationParamsCodec: const StandardMessageCodec(),
+      );
+    }
+    return const _UnsupportedBrowserPlaceholder();
+  }
+}
+
+/// Rendered where no native `WKWebView` platform view is registered.
+class _UnsupportedBrowserPlaceholder extends StatelessWidget {
+  const _UnsupportedBrowserPlaceholder();
+
+  @override
+  Widget build(BuildContext context) {
+    return const ColoredBox(
+      color: Color(0xFF11111B),
+      child: Center(
+        child: Text(
+          'Browsing is available on iOS and macOS.',
+          textAlign: TextAlign.center,
+        ),
+      ),
+    );
+  }
+}
