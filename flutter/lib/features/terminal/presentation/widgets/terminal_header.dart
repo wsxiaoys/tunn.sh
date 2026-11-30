@@ -185,10 +185,13 @@ class TerminalMetaRow extends StatelessWidget {
     );
 
     return Padding(
-      // Web's `.termmeta` indents the meta text past the primary row's actions.
-      padding: const EdgeInsets.symmetric(horizontal: 8),
+      // Web's `.termmeta` indents the meta text past the primary row's actions;
+      // the bottom padding is the resting space beneath the info text.
+      padding: const EdgeInsets.only(left: 8, right: 8, bottom: 5),
       child: SizedBox(
-        height: 16,
+        // The info row's box is exactly its content height, so it rides at the
+        // top of the row and the Padding's bottom is the space below it.
+        height: 13,
         child: Row(
           // The stats are pushed to the right edge and may scale down when the
           // row is tight; the left side ellipsizes, so the row never overflows.
@@ -280,7 +283,7 @@ class _CwdLabel extends StatelessWidget {
           onTap: () => _copy(context),
           borderRadius: BorderRadius.circular(4),
           child: Padding(
-            padding: const EdgeInsets.symmetric(horizontal: 2, vertical: 2),
+            padding: const EdgeInsets.symmetric(horizontal: 2),
             child: _StatusItem(
               icon: Icons.folder_outlined,
               label: statusBarBaseName(cwd),
