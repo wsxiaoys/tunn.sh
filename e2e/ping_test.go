@@ -50,6 +50,23 @@ func (p pingJSON) routeByName(name string) (pingRoute, bool) {
 	return pingRoute{}, false
 }
 
+// measuredFastest returns the ok route with the lowest measured min RTT,
+// replicating dial.verdict's ranking (status ok only; strict <, so on an exact
+// tie the earlier route in the report wins).
+func (p pingJSON) measuredFastest() (pingRoute, bool) {
+	var best pingRoute
+	found := false
+	for _, r := range p.Routes {
+		if r.Status != "ok" {
+			continue
+		}
+		if !found || r.MinMs < best.MinMs {
+			best, found = r, true
+		}
+	}
+	return best, found
+}
+
 // ping runs `tunn ping ... gpu` as the caller (wrapper ssh on PATH) and decodes
 // the --json output.
 func (m *directMesh) ping(home string, extra ...string) (pingJSON, result) {
@@ -120,7 +137,18 @@ func (m *directMesh) pingShimHomeCands(t *testing.T, candsJSON string) string {
 
 // TestPingLANAndRelay runs `tunn ping --json` on a LAN where the target is
 // directly reachable: LAN direct and the relay both answer, all four
-// routes are reported, and the verdict names the direct route as fastest.
+// routes are reported, and the verdict names the fastest *measured* route.
+//
+// It deliberately does not require direct-lan to win: in this harness both the
+// LAN candidate (the host's own address) and the relay (a loopback edge) are
+// host-local, so their min RTTs sit tens of microseconds apart and the absolute
+// winner is a sub-millisecond coin flip under CPU load (measured: relay ~0.2ms
+// vs direct-lan 0.35-6ms on a loaded 4-CPU host). Pinning "direct-lan is
+// fastest" here would be asserting the machine's scheduler, not the product. So
+// this asserts the deterministic, meaningful property instead — the verdict
+// agrees with the measurements it just took. The fixed-ranking cases (direct-lan
+// wins, relay wins, relay down) are covered deterministically by TestVerdict*
+// in internal/dial with synthetic RTTs.
 func TestPingLANAndRelay(t *testing.T) {
 	m := newDirectMesh(t, server.Config{})
 	m.startNode()
@@ -141,8 +169,16 @@ func TestPingLANAndRelay(t *testing.T) {
 	if !ok || relay.Status != "ok" {
 		t.Fatalf("relay = %+v; want ok (stderr: %s)", relay, res.stderr)
 	}
-	if !strings.Contains(pj.Verdict, "fastest:") || !strings.Contains(pj.Verdict, "direct-lan") {
-		t.Fatalf("verdict = %q; want it to name direct-lan as fastest", pj.Verdict)
+	// The verdict must name the fastest route the report actually measured (see
+	// the doc comment: which route wins here is not pinnable, but the verdict
+	// agreeing with the measurements is).
+	want, ok := pj.measuredFastest()
+	if !ok {
+		t.Fatalf("no route reported ok: %+v", pj.Routes)
+	}
+	if !strings.Contains(pj.Verdict, "fastest: "+want.Route) {
+		t.Fatalf("verdict = %q; want it to name %s, the fastest measured route (direct-lan %vms, relay %vms)",
+			pj.Verdict, want.Route, lan.MinMs, relay.MinMs)
 	}
 }
 
