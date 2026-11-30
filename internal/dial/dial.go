@@ -1933,7 +1933,9 @@ func (p *quicPipe) Close() error {
 // relayPipe is the `ssh -W` fallback: the process's stdout is the read side and
 // its stdin the write side. br is a buffered reader so the readiness peek's
 // bytes are not lost (io.Copy emits them first). rd is the raw stdout, so the
-// resume engine's handshake deadline can be set on the child's pipe.
+// resume engine's handshake deadline can be set on the child's pipe; it is an
+// explicit os.Pipe read end (not cmd.StdoutPipe) so the child's reaper never
+// closes it, and Close closes it here.
 type relayPipe struct {
 	br   *bufio.Reader
 	w    io.WriteCloser
@@ -1948,6 +1950,9 @@ func (p *relayPipe) Close() error {
 	err := p.w.Close()
 	if p.proc != nil {
 		p.proc.Kill()
+	}
+	if p.rd != nil {
+		_ = p.rd.Close()
 	}
 	return err
 }
