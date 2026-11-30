@@ -225,6 +225,10 @@ type runner struct {
 	// raceMu serializes transport races (the resume reconnect and the
 	// background path upgrade) so they never share the one-shot race state.
 	raceMu sync.Mutex
+	// logMu serializes writes to cfg.Log: several probe/relay goroutines call
+	// dbg concurrently, and cfg.Log may be a non-thread-safe writer (a test's
+	// *bytes.Buffer).
+	logMu sync.Mutex
 	// upgraded is set once a background upgrade has moved the session off the
 	// relay, so the upgrade loop stops probing.
 	upgraded atomic.Bool
@@ -855,9 +859,12 @@ func (r *runner) probeQUIC(ctx context.Context, a *attempt, c proto.Candidate, k
 
 // dbg logs a diagnostic when TUNN_DEBUG is set (never on stdout).
 func (r *runner) dbg(format string, args ...any) {
-	if os.Getenv("TUNN_DEBUG") != "" {
-		fmt.Fprintf(r.cfg.Log, "tunn.sh: "+format+"\n", args...)
+	if os.Getenv("TUNN_DEBUG") == "" {
+		return
 	}
+	r.logMu.Lock()
+	defer r.logMu.Unlock()
+	fmt.Fprintf(r.cfg.Log, "tunn.sh: "+format+"\n", args...)
 }
 
 // launchSpray sends punch probes at cands for dur, so the caller's own NAT
