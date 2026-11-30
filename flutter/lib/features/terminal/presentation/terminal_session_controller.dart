@@ -13,6 +13,7 @@ import 'package:conduit/features/terminal/domain/ssh_terminal_repository.dart';
 import 'package:conduit/features/terminal/domain/ssh_terminal_session.dart';
 import 'package:conduit/features/terminal/domain/terminal_string_sequence_filter.dart';
 import 'package:conduit/features/terminal/domain/tunn_dial.dart';
+import 'package:conduit/features/terminal/presentation/terminal_files_cache.dart';
 import 'package:conduit/features/terminal/presentation/terminal_keyboard_controller.dart';
 import 'package:conduit_vt/conduit_vt.dart';
 import 'package:flutter/foundation.dart';
@@ -33,6 +34,7 @@ class TerminalSessionController extends ChangeNotifier {
     this.statsPollInterval = const Duration(seconds: 5),
     this.cwdPollInterval = const Duration(seconds: 3),
     this.cpuWarmupDelay = const Duration(milliseconds: 1200),
+    this.prefetchDebounce = const Duration(milliseconds: 1200),
     TerminalEnterSequence enterSequence = TerminalEnterSequence.cr,
   }) : keyboard = TerminalKeyboardController(defaultInputHandler),
        terminal = Terminal(maxLines: 10000) {
@@ -53,6 +55,17 @@ class TerminalSessionController extends ChangeNotifier {
   /// A second stats read this long after connect, because Linux `/proc/stat`
   /// needs two samples to compute a CPU percentage.
   final Duration cpuWarmupDelay;
+
+  /// How long a new folder must hold still before its files are prefetched,
+  /// matching the web client's 1200 ms warm timer (`Terminal.tsx`).
+  final Duration prefetchDebounce;
+
+  /// The session's files cache and prefetch coordinator. Created on first use
+  /// so it can bind the (overridable) [openSftp] and [exec] of this instance.
+  late final TerminalFilesCache filesCache = TerminalFilesCache(
+    openSftp: openSftp,
+    exec: exec,
+  );
 
   final TerminalKeyboardController keyboard;
   final Terminal terminal;
@@ -85,6 +98,7 @@ class TerminalSessionController extends ChangeNotifier {
   Timer? _statsTimer;
   Timer? _cwdTimer;
   Timer? _cpuWarmupTimer;
+  Timer? _prefetchTimer;
   bool _pollingCwd = false;
   bool _pollingStats = false;
   int _cwdPollCount = 0;
@@ -220,6 +234,7 @@ class TerminalSessionController extends ChangeNotifier {
           _status = TerminalConnectionStatus.disconnected;
           _stopStatusPolling();
           _clearNodeStatus();
+          unawaited(_resetFilesCache());
           terminal.write('\r\nConnection closed.\r\n');
           notifyListeners();
         }
@@ -272,6 +287,7 @@ class TerminalSessionController extends ChangeNotifier {
 
     _stopStatusPolling();
     _clearNodeStatus();
+    await _resetFilesCache();
     _resizeTimer?.cancel();
     _resizeTimer = null;
     await _stdoutSubscription?.cancel();
@@ -487,6 +503,27 @@ class TerminalSessionController extends ChangeNotifier {
     _nodeStats = null;
   }
 
+  /// Debounces a files prefetch for a new [cwd], so a shell that walks through
+  /// folders warms only the folder it settles on.
+  void _schedulePrefetch(String cwd) {
+    _prefetchTimer?.cancel();
+    _prefetchTimer = Timer(prefetchDebounce, () {
+      _prefetchTimer = null;
+      if (_disposed || !isConnected) {
+        return;
+      }
+      unawaited(filesCache.prefetch(cwd));
+    });
+  }
+
+  /// Cancels the pending prefetch and drops the shared SFTP session and every
+  /// cached answer; the next connection starts clean.
+  Future<void> _resetFilesCache() async {
+    _prefetchTimer?.cancel();
+    _prefetchTimer = null;
+    await filesCache.reset();
+  }
+
   Future<void> _pollCwd() async {
     if (_disposed || !isConnected || _pollingCwd) {
       return;
@@ -508,6 +545,7 @@ class TerminalSessionController extends ChangeNotifier {
           _gitBranch = null;
           _notifyStatus();
           unawaited(_resolveBranch(cwd));
+          _schedulePrefetch(cwd);
         }
       } else if (_cwd != null) {
         _cwd = null;
@@ -636,6 +674,7 @@ class TerminalSessionController extends ChangeNotifier {
     _connectionGeneration += 1;
     _stopStatusPolling();
     _clearNodeStatus();
+    unawaited(_resetFilesCache());
     _tunnelRouteListenable?.removeListener(_handleTunnelRouteChanged);
     _tunnelRouteListenable = null;
     _resizeTimer?.cancel();

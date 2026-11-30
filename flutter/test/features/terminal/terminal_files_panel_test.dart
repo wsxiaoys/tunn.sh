@@ -157,7 +157,7 @@ void main() {
       expect(session.sent, ["'/home/u/my project' "]);
     });
 
-    testWidgets('closes only the files session, never the terminal', (
+    testWidgets('keeps the shared sftp open across panel opens and closes', (
       tester,
     ) async {
       final sftp = _FakeSftp(
@@ -174,7 +174,109 @@ void main() {
 
       await tester.pumpWidget(const SizedBox());
       await tester.pumpAndSettle();
+      // The session cache owns the SFTP session; closing the panel leaves it up.
+      expect(sftp.closeCount, 0);
+
+      await _pumpPanel(tester, session: session);
+      expect(session.sftpOpens, 1); // reused, not reopened
+      expect(sftp.closeCount, 0);
+    });
+
+    testWidgets('closes the shared sftp only when the terminal is disposed', (
+      tester,
+    ) async {
+      final sftp = _FakeSftp(home: '/home/u', tree: {'/home/u': []});
+      final session = _FakeFilesSession(sftp: sftp, cwdValue: '/home/u');
+      // No addTearDown: this test disposes the session itself.
+
+      await _pumpPanel(tester, session: session);
+      expect(session.sftpOpens, 1);
+      expect(sftp.closeCount, 0);
+
+      await tester.pumpWidget(const SizedBox());
+      await tester.pumpAndSettle();
+      session.dispose();
+      await tester.pump();
       expect(sftp.closeCount, 1);
+    });
+  });
+
+  group('warm cache', () {
+    testWidgets('renders Browse immediately from a prefetched cache', (
+      tester,
+    ) async {
+      const cwd = '/home/u';
+      final sftp = _FakeSftp(
+        home: cwd,
+        tree: {
+          cwd: [_file('$cwd/README.md', 'README.md')],
+        },
+      );
+      final session = _FakeFilesSession(sftp: sftp, cwdValue: cwd);
+      addTearDown(session.dispose);
+
+      await session.filesCache.prefetch(cwd);
+      final listed = sftp.listed.length;
+      final executed = session.execCalls.length;
+
+      await _pumpPanel(tester, session: session);
+
+      expect(find.text('README.md'), findsOneWidget);
+      // No extra round-trip: the warm listing is painted as-is.
+      expect(sftp.listed.length, listed);
+      expect(session.execCalls.length, executed);
+    });
+
+    testWidgets('renders Changes immediately from a prefetched cache', (
+      tester,
+    ) async {
+      const cwd = '/repo';
+      final sftp = _FakeSftp(home: '/home/u', tree: {cwd: []});
+      final session = _FakeFilesSession(
+        sftp: sftp,
+        cwdValue: cwd,
+        execResults: {
+          statusCmd(cwd): const ExecOutput(
+            stdout: '/repo\u0000## main\u0000 M a.txt\u0000',
+            stderr: '',
+            exitCode: 0,
+          ),
+        },
+      );
+      addTearDown(session.dispose);
+
+      await session.filesCache.prefetch(cwd);
+      final executed = session.execCalls.length;
+
+      await _pumpPanel(tester, session: session, tab: TerminalFilesTab.changes);
+
+      expect(find.text('main'), findsOneWidget);
+      expect(find.text('a.txt'), findsOneWidget);
+      expect(session.execCalls.length, executed);
+    });
+
+    testWidgets('renders Docs immediately from a prefetched cache', (
+      tester,
+    ) async {
+      const cwd = '/home/u';
+      final sftp = _FakeSftp(
+        home: cwd,
+        tree: {
+          cwd: [_file('$cwd/README.md', 'README.md')],
+          '$cwd/docs': [_file('$cwd/docs/guide.md', 'guide.md')],
+        },
+      );
+      final session = _FakeFilesSession(sftp: sftp, cwdValue: cwd);
+      addTearDown(session.dispose);
+
+      await session.filesCache.prefetch(cwd);
+      final listed = sftp.listed.length;
+
+      await _pumpPanel(tester, session: session, tab: TerminalFilesTab.docs);
+
+      expect(find.text('README.md'), findsOneWidget);
+      expect(find.text('guide.md'), findsOneWidget);
+      expect(sftp.listed.length, listed);
     });
   });
 
@@ -481,6 +583,7 @@ class _FakeFilesSession extends TerminalSessionController {
   final Map<String, ExecOutput> execResults;
   final bool execThrows;
   final List<String> sent = <String>[];
+  final List<String> execCalls = <String>[];
   int sftpOpens = 0;
 
   @override
@@ -500,6 +603,7 @@ class _FakeFilesSession extends TerminalSessionController {
     String command, {
     Duration timeout = const Duration(seconds: 8),
   }) async {
+    execCalls.add(command);
     if (execThrows) {
       throw StateError('exec unavailable');
     }
