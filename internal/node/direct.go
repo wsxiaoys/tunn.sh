@@ -445,10 +445,7 @@ func (d *directLink) startQUIC(pc net.PacketConn) error {
 		NextProtos:   []string{proto.DirectALPN},
 		MinVersion:   tls.VersionTLS13,
 	}
-	qconf := &quic.Config{
-		MaxIdleTimeout:  60 * time.Second,
-		KeepAlivePeriod: 25 * time.Second,
-	}
+	qconf := quicListenerConfig()
 	d.quicTr = &quic.Transport{Conn: pc}
 	ln, err := d.quicTr.Listen(tlsConf, qconf)
 	if err != nil {
@@ -1149,7 +1146,7 @@ func (d *directLink) dialRelay(ctrl proto.RelayControl) {
 	// Keep the leg alive across idle stretches of an interactive session: R's
 	// listener uses the same idle/keepalive, so neither side drops a quiet
 	// splice at the QUIC idle timeout.
-	qconf := &quic.Config{MaxIdleTimeout: 60 * time.Second, KeepAlivePeriod: 25 * time.Second}
+	qconf := quicConfig()
 
 	// Spray the token at R's srflx candidates so R's NAT pinhole opens toward
 	// this node; best effort and bounded.

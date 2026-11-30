@@ -808,7 +808,7 @@ func (r *runner) probeQUIC(ctx context.Context, a *attempt, c proto.Candidate, k
 		r.dbg("probe %s: %v", c.Host, err)
 		return
 	}
-	qconn, err := r.dialQUIC(ctx, addr, tlsx, &quic.Config{MaxIdleTimeout: 60 * time.Second, KeepAlivePeriod: 25 * time.Second})
+	qconn, err := r.dialQUIC(ctx, addr, tlsx, quicConfig())
 	if err != nil {
 		r.dbg("probe %s: dial: %v", c.Host, err)
 		return

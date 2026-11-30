@@ -698,7 +698,7 @@ func (p *pinger) dialCandidate(ctx context.Context, c proto.Candidate, token str
 	}
 	dctx, cancel := context.WithTimeout(ctx, timeout)
 	defer cancel()
-	qconn, err := p.tr.Dial(dctx, addr, tlsx, &quic.Config{MaxIdleTimeout: 60 * time.Second, KeepAlivePeriod: 25 * time.Second})
+	qconn, err := p.tr.Dial(dctx, addr, tlsx, quicConfig())
 	if err != nil {
 		return nil, err
 	}

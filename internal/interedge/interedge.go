@@ -23,6 +23,8 @@ import (
 	"time"
 
 	"github.com/hashicorp/yamux"
+
+	"tunn.sh/internal/netwin"
 )
 
 // Version is the inter-edge protocol version both ends must speak. An edge
@@ -34,14 +36,6 @@ const (
 	helloTimeout = 10 * time.Second
 	// maxHello bounds one hello line.
 	maxHello = 1024
-	// keepAliveInterval detects a dead peer, as Mesh.Serve does on a node
-	// tunnel, so its pooled session is discarded and redialed.
-	keepAliveInterval = 20 * time.Second
-	// streamWindow is the inter-edge yamux stream window: a
-	// tunable constant, not a design decision. A stream's throughput is at
-	// most window/RTT, and yamux's 256 KB default would cap a cross-region
-	// splice at ~1.7 MB/s; 4 MB allows ~27 MB/s at 150 ms.
-	streamWindow = 4 << 20
 )
 
 // hello is the first line each end sends.
@@ -93,13 +87,16 @@ type bufConn struct {
 
 func (c bufConn) Read(p []byte) (int, error) { return c.r.Read(p) }
 
-// yamuxConfig is the inter-edge session's yamux configuration.
+// yamuxConfig is the inter-edge session's yamux configuration: the defaults
+// plus the shared stream window and keepalive (see netwin). The keepalive
+// detects a dead peer, as Mesh.Serve does on a node tunnel, so the pooled
+// session is discarded and redialed.
 func yamuxConfig() *yamux.Config {
 	cfg := yamux.DefaultConfig()
 	cfg.LogOutput = io.Discard
 	cfg.EnableKeepAlive = true
-	cfg.KeepAliveInterval = keepAliveInterval
-	cfg.MaxStreamWindowSize = streamWindow
+	cfg.KeepAliveInterval = netwin.SessionKeepAlive
+	cfg.MaxStreamWindowSize = netwin.SessionStreamWindow
 	return cfg
 }
 
