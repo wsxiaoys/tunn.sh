@@ -399,13 +399,16 @@ func (r *runner) run(ctx context.Context) error {
 	if perr != nil {
 		r.dbg("punch: %v (using the relay)", perr)
 	}
-	if p.hostPub != nil {
-		r.tlsx = pinTLS(p.hostPub)
-	}
 	// Resume mode is opt-in per node (its punch names the capability) and per
 	// run (TUNN_RESUME=false forces the legacy raw pipe). A punch failure is not a
 	// resume-capable peer, so it keeps the exact previous behavior.
 	r.resumeMode = p.resume && env.Bool("TUNN_RESUME", true)
+	if p.hostPub != nil {
+		// The direct dial carries the token and the hello flags in the QUIC
+		// handshake (rung 3) when the node supports it, so the TLS config must
+		// know the resume flag: build it after resumeMode.
+		r.tlsx = pinTLSDirect(p.hostPub, r.token, r.directFlags())
+	}
 
 	w, err := r.race(ctx, p)
 	if err != nil {
@@ -928,6 +931,11 @@ func (r *runner) probeQUIC(ctx context.Context, a *attempt, c proto.Candidate, k
 		r.dbg("probe %s: %v", c.Host, err)
 		return
 	}
+	// dialStart marks the start of the QUIC handshake. On a rung-3 direct leg
+	// the handshake IS the connect — the token and flags ride it — so its
+	// duration is the path's direct RTT sample (≈1 RTT), directly comparable to
+	// the live relay's 1-RTT resume PING/PONG.
+	dialStart := time.Now()
 	qconn, err := r.dialQUIC(ctx, addr, tlsx, quicConfig())
 	if err != nil {
 		r.dbg("probe %s: dial: %v", c.Host, err)
@@ -936,6 +944,28 @@ func (r *runner) probeQUIC(ctx context.Context, a *attempt, c proto.Candidate, k
 	a.quic.Store(qconn)
 	if r.chosen.Load() != nil {
 		_ = qconn.CloseWithError(0, "")
+		return
+	}
+	if qconn.ConnectionState().TLS.NegotiatedProtocol == proto.DirectALPN3 {
+		// Rung 3: the node already authenticated the token during the TLS
+		// handshake, so there is no preface to write. Open the stream (local,
+		// 0-RTT) and offer it; rtt is the bare handshake.
+		rtt := time.Since(dialStart)
+		sctx, cancel := context.WithTimeout(ctx, prefaceTimeout)
+		st, err := qconn.OpenStreamSync(sctx)
+		cancel()
+		if err != nil {
+			r.dbg("probe %s: open stream: %v", c.Host, err)
+			_ = qconn.CloseWithError(0, "")
+			return
+		}
+		w := &winner{kind: kind, rw: &quicPipe{st: st, conn: qconn}, rtt: rtt}
+		if !r.chosen.CompareAndSwap(nil, w) {
+			_ = w.rw.Close()
+			return
+		}
+		a.w.Store(w)
+		ch <- w
 		return
 	}
 	sctx, cancel := context.WithTimeout(ctx, prefaceTimeout)
@@ -1239,7 +1269,7 @@ func (r *runner) redial(ctx context.Context) (net.Conn, error) {
 		r.lastPeer = p
 	}
 	if p.hostPub != nil {
-		r.tlsx = pinTLS(p.hostPub)
+		r.tlsx = pinTLSDirect(p.hostPub, r.token, r.directFlags())
 	}
 	w, err := r.race(ctx, p)
 	if err != nil {
@@ -1370,6 +1400,25 @@ func pinTLS(hostPub ed25519.PublicKey) *tls.Config {
 			return nil
 		},
 	}
+}
+
+// pinTLSDirect builds the QUIC client TLS config for a DIRECT (LAN or WAN) dial.
+// It pins the node's host key exactly like pinTLS and additionally carries the
+// one-time punch token and the hello flags in the TLS 1.3 ServerName while
+// offering the rung-3 ALPN (tunn-direct/3) ahead of rung 2: a node that supports
+// rung 3 negotiates it and the connect is one RTT with no stream preface, while
+// an older node or a peer-relay leg negotiates rung 2 and the preface runs as
+// before. When the token is empty or too long to fit the ServerName label, it
+// returns the plain rung-2 config (no SNI) so the caller falls back cleanly.
+func pinTLSDirect(hostPub ed25519.PublicKey, token string, flags byte) *tls.Config {
+	c := pinTLS(hostPub)
+	sni := proto.EncodeDirectSNI(token, flags)
+	if sni == "" {
+		return c
+	}
+	c.ServerName = sni
+	c.NextProtos = []string{proto.DirectALPN3, proto.DirectALPN}
+	return c
 }
 
 // newToken is a one-time punch token (16 random bytes, hex).

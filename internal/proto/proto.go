@@ -14,10 +14,13 @@ package proto
 
 import (
 	"bufio"
+	"encoding/hex"
 	"encoding/json"
 	"errors"
 	"fmt"
 	"io"
+	"strconv"
+	"strings"
 	"sync"
 )
 
@@ -539,6 +542,105 @@ func ReadDirectAck(r io.Reader) (flags byte, err error) {
 // caller's QUIC dialer set it, so neither would talk to a foreign QUIC service
 // on the shared port.
 const DirectALPN = "tunn-direct/2"
+
+// DirectALPN3 is the direct-link ALPN that carries the punch token and the
+// hello flags inside the TLS 1.3 handshake instead of a stream preface, so a
+// direct QUIC connect completes in one RTT rather than two. A caller offers both
+// DirectALPN3 and DirectALPN; the node selects DirectALPN3 only when the
+// ClientHello's ServerName encodes a token it just minted (see EncodeDirectSNI)
+// and otherwise falls back to DirectALPN and the stream preface, so old callers
+// and nodes keep working. Peer-relay legs stay on DirectALPN so the in-room
+// relay R keeps echoing the caller's flags in the ack.
+const DirectALPN3 = "tunn-direct/3"
+
+// MaxDirectSNIToken bounds the token EncodeDirectSNI can carry. The token is
+// hex-encoded (two characters per byte) and split across as many DNS labels as
+// needed, each up to 63 characters, so a token fits as long as the whole
+// ServerName stays within the DNS name limit; this cap is the token length at
+// which that limit is reached (126 hex characters). Current punch tokens are 32
+// bytes (a 16-byte nonce, hex).
+const MaxDirectSNIToken = 63
+
+// directSNIMaxLabel is the DNS label length cap EncodeDirectSNI keeps to when it
+// splits a long token across labels.
+const directSNIMaxLabel = 63
+
+// directSNISuffix is the final label of a direct-handshake ServerName, so a
+// tunn node's SNI is recognizable at a glance and cannot be mistaken for a real
+// hostname's. It is not a valid hex run, so it never collides with a token
+// label.
+const directSNISuffix = "tunn"
+
+// EncodeDirectSNI encodes a punch token and hello flags into a DNS-safe
+// ServerName: the hex token (split into ≤63-character labels when it is long),
+// a two-hex-digit flags byte, and the "tunn" suffix. It returns "" when the
+// token is empty, too long, or would overflow the DNS name limit, so a caller
+// with such a token keeps the DirectALPN stream preface instead.
+func EncodeDirectSNI(token string, flags byte) string {
+	if token == "" || len(token) > MaxDirectSNIToken {
+		return ""
+	}
+	h := hex.EncodeToString([]byte(token))
+	var b strings.Builder
+	for len(h) > directSNIMaxLabel {
+		b.WriteString(h[:directSNIMaxLabel])
+		b.WriteByte('.')
+		h = h[directSNIMaxLabel:]
+	}
+	b.WriteString(h)
+	b.WriteByte('.')
+	b.WriteString(hex.EncodeToString([]byte{flags}))
+	b.WriteByte('.')
+	b.WriteString(directSNISuffix)
+	if b.Len() > 253 {
+		return ""
+	}
+	return b.String()
+}
+
+// ParseDirectSNI decodes a ServerName produced by EncodeDirectSNI, returning the
+// token and the hello flags. ok is false for any other ServerName: a missing
+// "tunn" suffix, an empty/oversized/non-lowercase-hex token (read from the
+// joined leading labels), or a malformed flags label.
+func ParseDirectSNI(sni string) (token string, flags byte, ok bool) {
+	parts := strings.Split(sni, ".")
+	if len(parts) < 3 || parts[len(parts)-1] != directSNISuffix {
+		return "", 0, false
+	}
+	fb := parts[len(parts)-2]
+	if len(fb) != 2 || !isLowerHex(fb) {
+		return "", 0, false
+	}
+	tokLabels := parts[:len(parts)-2]
+	joined := strings.Join(tokLabels, "")
+	if joined == "" || len(joined)%2 != 0 || len(joined) > 2*MaxDirectSNIToken || !isLowerHex(joined) {
+		return "", 0, false
+	}
+	for _, l := range tokLabels {
+		if l == "" || len(l) > directSNIMaxLabel {
+			return "", 0, false
+		}
+	}
+	raw, err := hex.DecodeString(joined)
+	if err != nil {
+		return "", 0, false
+	}
+	fv, err := strconv.ParseUint(fb, 16, 8)
+	if err != nil {
+		return "", 0, false
+	}
+	return string(raw), byte(fv), true
+}
+
+// isLowerHex reports whether s is a non-empty run of lowercase hex digits.
+func isLowerHex(s string) bool {
+	for i := 0; i < len(s); i++ {
+		if c := s[i]; !(c >= '0' && c <= '9' || c >= 'a' && c <= 'f') {
+			return false
+		}
+	}
+	return true
+}
 
 // ── UDP punch probes ────────────────────────────────────────────────────────
 

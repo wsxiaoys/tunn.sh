@@ -29,12 +29,16 @@ const (
 	// RTT to win, so a nearby peer offloads the edge but a slow cross-ocean peer
 	// never degrades a fast local edge. Both sides are 1-RTT path samples: the
 	// peer-relay candidate RTT is the post-handshake preface round trip (see
-	// probeQUIC), and the relay RTT is resume.Client.SampleRTT's PING/PONG.
+	// probeQUIC, which peer-relay legs keep), and the relay RTT is
+	// resume.Client.SampleRTT's PING/PONG.
 	PeerRelayRTTMargin = 25 * time.Millisecond
 	// DirectRTTMargin: a direct path wins unless it is dramatically slower,
 	// protecting against bizarre asymmetric routing while never rejecting a
 	// normal LAN/WAN direct link. The direct candidate RTT is likewise a 1-RTT
-	// post-handshake preface sample, comparable to the relay's 1-RTT PING/PONG.
+	// sample, comparable to the relay's 1-RTT PING/PONG: on a rung-3 direct leg
+	// (tunn-direct/3) it is the bare QUIC+TLS handshake duration — the connect
+	// itself, since the token rides the handshake — and on a rung-2 fallback it
+	// is the post-handshake preface round trip.
 	DirectRTTMargin = 50 * time.Millisecond
 )
 
@@ -252,7 +256,7 @@ func (r *runner) probeUpgrade(ctx context.Context, allowPeerRelay bool) (*winner
 		r.lastPeer = p
 	}
 	if p.hostPub != nil {
-		r.tlsx = pinTLS(p.hostPub)
+		r.tlsx = pinTLSDirect(p.hostPub, r.token, r.directFlags())
 	}
 	rctx, cancel := context.WithTimeout(ctx, r.upgradeWindow())
 	defer cancel()

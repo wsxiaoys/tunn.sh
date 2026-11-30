@@ -239,3 +239,82 @@ func TestRelayLineRoundTrip(t *testing.T) {
 		t.Error("over-long relay line was written; want an error")
 	}
 }
+
+// The rung-3 ServerName carries the punch token and the hello flags as three
+// DNS labels; a full round-trip must reproduce both, every flag combination
+// included, and each label must stay within the 63-character DNS limit.
+func TestDirectSNIRoundTrip(t *testing.T) {
+	tokens := []string{
+		"t",
+		"0123456789abcdef0123456789abcdef", // 16 bytes, 32 hex chars
+		strings.Repeat("a", MaxDirectSNIToken),
+	}
+	flags := []byte{0, DirectFlagResume, DirectFlagDiag, DirectFlagResume | DirectFlagDiag, 0xff}
+	for _, tok := range tokens {
+		for _, f := range flags {
+			sni := EncodeDirectSNI(tok, f)
+			if sni == "" {
+				t.Fatalf("EncodeDirectSNI(%q, %d) = \"\"; want a ServerName", tok, f)
+			}
+			for _, label := range strings.Split(sni, ".") {
+				if len(label) > 63 {
+					t.Fatalf("EncodeDirectSNI(%q, %d) = %q; label %q exceeds 63 chars", tok, f, sni, label)
+				}
+			}
+			gotTok, gotFlags, ok := ParseDirectSNI(sni)
+			if !ok || gotTok != tok || gotFlags != f {
+				t.Fatalf("ParseDirectSNI(%q) = (%q, %d, %v); want (%q, %d, true)", sni, gotTok, gotFlags, ok, tok, f)
+			}
+		}
+	}
+}
+
+// A token that cannot fit a single DNS label (empty or over MaxDirectSNIToken)
+// yields no ServerName, so the caller falls back to the rung-2 stream preface.
+func TestDirectSNIEncodeRejectsUntransportable(t *testing.T) {
+	if got := EncodeDirectSNI("", 0); got != "" {
+		t.Errorf("EncodeDirectSNI(\"\", 0) = %q; want \"\"", got)
+	}
+	if got := EncodeDirectSNI(strings.Repeat("z", MaxDirectSNIToken+1), 0); got != "" {
+		t.Errorf("EncodeDirectSNI(oversized) = %q; want \"\"", got)
+	}
+}
+
+// Any ServerName that is not exactly <hex-token>.<2-hex-flags>.tunn is refused,
+// so a foreign SNI is never mistaken for a tunn handshake token.
+func TestDirectSNIParseRejectsMalformed(t *testing.T) {
+	oversized := strings.Repeat("ab", MaxDirectSNIToken+1) + ".00.tunn"
+	bad := []string{
+		"",
+		"tunn",
+		"72.01",            // two labels (no suffix)
+		"72.01.tunn.extra", // four labels, wrong suffix
+		".01.tunn",         // empty token label
+		"72..tunn",         // empty token label in the middle
+		"7.01.tunn",        // odd-length token hex
+		"7g.01.tunn",       // non-hex token
+		"AB.01.tunn",       // uppercase token hex
+		"72.1.tunn",        // short flags
+		"72.012.tunn",      // long flags
+		"72.zz.tunn",       // non-hex flags
+		"72.01.nope",       // wrong suffix
+		"72.01.tunn.",      // trailing empty label
+		oversized,          // token hex too long
+	}
+	for _, sni := range bad {
+		if tok, f, ok := ParseDirectSNI(sni); ok {
+			t.Errorf("ParseDirectSNI(%q) = (%q, %d, true); want ok=false", sni, tok, f)
+		}
+	}
+}
+
+// A parsed ServerName preserves an arbitrary binary token byte-for-byte, so a
+// token is never silently altered on the wire.
+func TestDirectSNIBinaryTokenRoundTrip(t *testing.T) {
+	tok := string([]byte{0x00, 0xff, 0x10, 0xab, 0x7f, 0x01})
+	sni := EncodeDirectSNI(tok, DirectFlagDiag)
+	gotTok, gotFlags, ok := ParseDirectSNI(sni)
+	if !ok || gotTok != tok || gotFlags != DirectFlagDiag {
+		t.Fatalf("binary token round-trip = (%q, %d, %v); want (%q, %d, true)", gotTok, gotFlags, ok, tok, DirectFlagDiag)
+	}
+}
