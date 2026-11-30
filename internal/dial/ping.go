@@ -29,6 +29,7 @@ import (
 	"slices"
 	"strconv"
 	"strings"
+	"sync"
 	"time"
 
 	"github.com/quic-go/quic-go"
@@ -110,6 +111,12 @@ type RouteResult struct {
 	// UpMbs and DownMbs are the --bw throughput in megabytes per second.
 	UpMbs   float64 `json:"up_mbs,omitempty"`
 	DownMbs float64 `json:"down_mbs,omitempty"`
+	// ConnectMs is how long establishing the route's session took (dial +
+	// preface), in milliseconds. It is 0/omitted for a route skipped before a
+	// session was attempted, and set for every route that connected or failed
+	// to connect, so a caller can attribute handshake latency separately from
+	// the echo RTT.
+	ConnectMs float64 `json:"connect_ms,omitempty"`
 	// Error repeats a failure detail for a machine consumer.
 	Error string `json:"error,omitempty"`
 }
@@ -166,6 +173,7 @@ type pinger struct {
 	stunPC *stunConn
 	stunCh chan datagram
 	closed chan struct{}
+	logMu  sync.Mutex
 }
 
 func (p *pinger) run(ctx context.Context, res PingResult) (PingResult, error) {
@@ -189,16 +197,34 @@ func (p *pinger) run(ctx context.Context, res PingResult) (PingResult, error) {
 	p.stunPC = &stunConn{tr: p.tr, ch: p.stunCh, closed: p.closed}
 	go p.readNonQUIC(ctx)
 
-	class, srflx := p.gatherNAT(ctx)
+	class := ""
+	var srflx *proto.Candidate
+	var info proto.ResolveInfo
+	var resolveErr error
+	var wg sync.WaitGroup
+	wg.Add(2)
+	stunStart := time.Now()
+	go func() {
+		defer wg.Done()
+		class, srflx = p.gatherNAT(ctx)
+		p.dbg("stun: gathered in %s (nat=%s)", time.Since(stunStart).Round(time.Millisecond), class)
+	}()
+	resolveStart := time.Now()
+	go func() {
+		defer wg.Done()
+		info, resolveErr = p.diagTrans.Resolve(ctx)
+		p.dbg("resolve: answered in %s", time.Since(resolveStart).Round(time.Millisecond))
+	}()
+	wg.Wait()
+
 	res.CallerNAT = class
 
 	// Resolve gives the target's diagnostic metadata (NAT class, holding-edge
 	// region, served stream kinds) and proves the caller may reach it. A
 	// failure here (unknown, offline or denied) is the one hard error: nothing
 	// else can be tried.
-	info, err := p.diagTrans.Resolve(ctx)
-	if err != nil {
-		return res, err
+	if resolveErr != nil {
+		return res, resolveErr
 	}
 	res.NodeNAT = info.NAT
 	res.Region = info.Region
@@ -211,14 +237,100 @@ func (p *pinger) run(ctx context.Context, res PingResult) (PingResult, error) {
 		return res, nil
 	}
 
-	res.Routes = []RouteResult{
-		p.routeLAN(ctx, srflx),
-		p.routeWAN(ctx, srflx, class, info),
-		p.routePeer(ctx, srflx),
-		p.routeCentral(ctx),
+	// Establish the four routes concurrently — they are independent network
+	// waits, and racing them keeps a stalled direct route from delaying a
+	// working peer or central relay. Measurement then runs serially (see
+	// orchestrate) so RTT and --bw samples never contend on the shared socket.
+	connects := []func(context.Context) routeAttempt{
+		func(ctx context.Context) routeAttempt { return p.routeLAN(ctx, info) },
+		func(ctx context.Context) routeAttempt { return p.routeWAN(ctx, srflx, class, info) },
+		func(ctx context.Context) routeAttempt { return p.routePeer(ctx, srflx) },
+		func(ctx context.Context) routeAttempt { return p.routeCentral(ctx) },
+	}
+	res.Routes = orchestrate(ctx, connects, p.measure)
+	for _, rt := range res.Routes {
+		p.dbg("route %s: connect=%.1fms status=%s%s", rt.Route, rt.ConnectMs, rt.Status, detailSuffix(rt.Detail))
 	}
 	res.Verdict = verdict(res.Routes)
 	return res, nil
+}
+
+// detailSuffix renders a route detail as a log suffix, or "" when there is none.
+func detailSuffix(detail string) string {
+	if detail == "" {
+		return ""
+	}
+	return " (" + detail + ")"
+}
+
+// orchestrate runs every route's connection attempt concurrently and waits for
+// all of them to settle, then runs measurement serially in route order.
+// Measurement is serial because the routes share the caller's single UDP socket
+// and concurrent echo/--bw traffic would contend. Every session still open when
+// orchestrate returns — a route left unmeasured after a ctx cancellation or an
+// early exit — is closed, so nothing leaks. It is a package function (not a
+// method) so a test can drive the connect/measure scheduling with its own
+// measure.
+func orchestrate(ctx context.Context, connects []func(context.Context) routeAttempt, measure func(routeAttempt) RouteResult) []RouteResult {
+	attempts := make([]routeAttempt, len(connects))
+	var wg sync.WaitGroup
+	for i, c := range connects {
+		wg.Add(1)
+		go func(i int, c func(context.Context) routeAttempt) {
+			defer wg.Done()
+			attempts[i] = c(ctx)
+		}(i, c)
+	}
+	wg.Wait()
+
+	defer func() {
+		for i := range attempts {
+			if attempts[i].live != nil {
+				_ = attempts[i].live.close()
+				attempts[i].live = nil
+			}
+		}
+	}()
+
+	out := make([]RouteResult, 0, len(attempts))
+	for i := range attempts {
+		out = append(out, measure(attempts[i]))
+		attempts[i].live = nil // measure closed the session
+	}
+	return out
+}
+
+// routeAttempt is the outcome of establishing one route's session, before any
+// measurement: a live session (detail names its winning endpoint) or a resolved
+// skip/failure carrying no session.
+type routeAttempt struct {
+	res    RouteResult // Route preset; Status/Detail/Error/ConnectMs for a skip/fail
+	live   *liveDiag   // non-nil iff a session was established
+	detail string      // winning endpoint for an ok session
+}
+
+func skippedAttempt(r RouteResult, reason string) routeAttempt {
+	return routeAttempt{res: r.skip(reason)}
+}
+
+func failedAttempt(r RouteResult, reason string, start time.Time) routeAttempt {
+	r = r.fail(reason)
+	r.ConnectMs = ms(time.Since(start))
+	return routeAttempt{res: r}
+}
+
+func connectedAttempt(r RouteResult, live *liveDiag, detail string, start time.Time) routeAttempt {
+	r.ConnectMs = ms(time.Since(start))
+	return routeAttempt{res: r, live: live, detail: detail}
+}
+
+// dbg logs a phase or per-route timing when TUNN_DEBUG is set (never on stdout).
+func (p *pinger) dbg(format string, args ...any) {
+	if os.Getenv("TUNN_DEBUG") != "" {
+		p.logMu.Lock()
+		fmt.Fprintf(p.cfg.Log, "tunn.sh: "+format+"\n", args...)
+		p.logMu.Unlock()
+	}
 }
 
 // ── socket / STUN ────────────────────────────────────────────────────────────
@@ -322,95 +434,130 @@ func (p *pinger) callerCandidates(srflx *proto.Candidate) []proto.Candidate {
 
 // ── routes ───────────────────────────────────────────────────────────────────
 
-// routeLAN probes the node's host candidates: a direct QUIC link that needs no
+// routeLAN connects the node's host candidates: a direct QUIC link that needs no
 // punching (both ends are on the same LAN), authorized by a fresh punch token.
-func (p *pinger) routeLAN(ctx context.Context, srflx *proto.Candidate) RouteResult {
+func (p *pinger) routeLAN(ctx context.Context, info proto.ResolveInfo) routeAttempt {
 	r := RouteResult{Route: RouteLAN}
-	pr, err := p.punch(ctx, srflx)
+	// The node already told us its candidates: no host candidate means no LAN
+	// path, so skip without burning a punch round and a dial timeout on it.
+	if info.Candidates != nil && !hasCandidateType(info.Candidates, "host") {
+		return skippedAttempt(r, "no host candidates")
+	}
+	start := time.Now()
+	// A LAN probe is host-only: offering the caller's srflx here would make the
+	// node spray WAN UDP probes for a route that never leaves the LAN.
+	pr, err := p.punch(ctx, nil)
 	if err != nil {
-		return r.fail("punch: " + err.Error())
+		return failedAttempt(r, "punch: "+err.Error(), start)
 	}
 	host := candidatesOfType(pr.cands, "host")
 	if len(host) == 0 {
-		return r.skip("no host candidates")
+		return skippedAttempt(r, "no host candidates")
 	}
-	live, err := p.openDirect(ctx, orderCandidates(host), pr.token, pr.tlsx)
+	live, err := p.openDirect(ctx, orderCandidates(host), pr.token, pr.tlsx, lanDialTimeout)
 	if err != nil {
-		return r.fail(failureText(err))
+		return failedAttempt(r, failureText(err), start)
 	}
-	return p.finish(ctx, r, live, live.cand)
+	return connectedAttempt(r, live, live.cand, start)
 }
 
-// routeWAN probes the node's srflx candidates through a UDP hole punch, but only
+// routeWAN connects the node's srflx candidates through a UDP hole punch, but only
 // when punching can work at all: a symmetric NAT on either side (or a missing
 // mapping) makes the path unpunchable, and it reports why rather than burning a
 // window on it.
-func (p *pinger) routeWAN(ctx context.Context, srflx *proto.Candidate, callerClass string, info proto.ResolveInfo) RouteResult {
+func (p *pinger) routeWAN(ctx context.Context, srflx *proto.Candidate, callerClass string, info proto.ResolveInfo) routeAttempt {
 	r := RouteResult{Route: RouteWAN}
 	switch {
 	case callerClass == stun.NATSymmetric:
-		return r.skip("caller symmetric NAT")
+		return skippedAttempt(r, "caller symmetric NAT")
 	case srflx == nil:
-		return r.skip("no caller srflx")
+		return skippedAttempt(r, "no caller srflx")
 	case info.NAT == stun.NATSymmetric:
-		return r.skip("node symmetric NAT")
+		return skippedAttempt(r, "node symmetric NAT")
 	}
+	// The node already told us its candidates: no srflx means no WAN path, so
+	// skip without burning a punch round and a dial timeout on it.
+	if info.Candidates != nil && !hasCandidateType(info.Candidates, "srflx") {
+		return skippedAttempt(r, "no node srflx")
+	}
+	start := time.Now()
 	pr, err := p.punch(ctx, srflx)
 	if err != nil {
-		return r.fail("punch: " + err.Error())
+		return failedAttempt(r, "punch: "+err.Error(), start)
 	}
 	wan := candidatesOfType(pr.cands, "srflx")
 	if len(wan) == 0 {
-		return r.skip("no node srflx")
+		return skippedAttempt(r, "no node srflx")
 	}
 	p.spray(ctx, wan, pr.token, wanSprayWindow)
-	live, err := p.openDirect(ctx, orderCandidates(wan), pr.token, pr.tlsx)
+	live, err := p.openDirect(ctx, orderCandidates(wan), pr.token, pr.tlsx, candidateDialTimeout)
 	if err != nil {
-		return r.fail(failureText(err))
+		return failedAttempt(r, failureText(err), start)
 	}
-	return p.finish(ctx, r, live, live.cand)
+	return connectedAttempt(r, live, live.cand, start)
 }
 
-// routePeer probes the in-room Peer Relay: the relay offers the R nodes it
+// routePeer connects the in-room Peer Relay: the relay offers the R nodes it
 // picked (their candidates, host keys and one-time tokens), and the caller dials
-// the top one with DirectFlagDiag, which R forwards to the target B so B routes
-// the session to its diagnostic handler. The relay's data plane is never used
-// for the session — it only spliced the two QUIC legs.
-func (p *pinger) routePeer(ctx context.Context, srflx *proto.Candidate) RouteResult {
+// them with DirectFlagDiag, which R forwards to the target B so B routes the
+// session to its diagnostic handler. The relay's data plane is never used for
+// the session — it only spliced the two QUIC legs. Up to maxPeerRelays offers
+// are raced together with every candidate of each, so an offer whose private
+// host candidates are unreachable cannot delay the one whose srflx answers.
+func (p *pinger) routePeer(ctx context.Context, srflx *proto.Candidate) routeAttempt {
 	r := RouteResult{Route: RoutePeer}
+	start := time.Now()
 	resp, err := p.transport.Relay(ctx, proto.RelayReq{Version: 1, Candidates: p.callerCandidates(srflx)})
 	if err != nil {
-		return r.fail("relay: " + err.Error())
+		return failedAttempt(r, "relay: "+err.Error(), start)
 	}
 	if !resp.OK || len(resp.Relays) == 0 {
-		return r.skip("no peer relay available")
+		return skippedAttempt(r, "no peer relay available")
 	}
-	off := resp.Relays[0]
-	pub, err := parseHostKey(off.HostKey)
-	if err != nil || off.Token == "" {
-		return r.fail("peer relay: bad offer")
+	offers := resp.Relays
+	if len(offers) > maxPeerRelays {
+		offers = offers[:maxPeerRelays]
 	}
-	tlsx := pinTLS(pub)
-	p.spray(ctx, candidatesOfType(off.Candidates, "srflx"), off.Token, wanSprayWindow)
-	live, err := p.openDirect(ctx, orderCandidates(off.Candidates), off.Token, tlsx)
+	var targets []dialTarget
+	for _, off := range offers {
+		pub, err := parseHostKey(off.HostKey)
+		if err != nil || off.Token == "" {
+			continue
+		}
+		tlsx := pinTLS(pub)
+		p.spray(ctx, candidatesOfType(off.Candidates, "srflx"), off.Token, wanSprayWindow)
+		for _, c := range orderCandidates(off.Candidates) {
+			targets = append(targets, dialTarget{
+				cand: c, token: off.Token, tlsx: tlsx,
+				detail: "via " + off.Name, timeout: candidateDialTimeout,
+			})
+		}
+	}
+	if len(targets) == 0 {
+		return failedAttempt(r, "peer relay: bad offer", start)
+	}
+	live, detail, err := p.raceCandidates(ctx, targets)
 	if err != nil {
-		return r.fail(failureText(err))
+		return failedAttempt(r, failureText(err), start)
 	}
-	return p.finish(ctx, r, live, "via "+off.Name)
+	return connectedAttempt(r, live, detail, start)
 }
 
-// routeCentral probes the Central Relay: `ssh <relay> diag <target>` opens a
+// routeCentral connects the Central Relay: `ssh <relay> diag <target>` opens a
 // StreamDiag to the node through the Fly relay's data plane, and the caller runs
 // the same diagnostic protocol on it. A node too old for StreamDiag is refused
 // by the relay with a reason on stderr, reported here as unsupported.
-func (p *pinger) routeCentral(ctx context.Context) RouteResult {
+func (p *pinger) routeCentral(ctx context.Context) routeAttempt {
 	r := RouteResult{Route: RouteCentral}
+	start := time.Now()
 	ds, err := p.diagTrans.DialDiag(ctx)
 	if err != nil {
-		return r.fail(err.Error())
+		return failedAttempt(r, err.Error(), start)
 	}
-	live := &liveDiag{c: diag.NewConn(ds), close: ds.Close}
-	return p.finish(ctx, r, live, "relay")
+	// The relay's stderr carries the reason a stalled session ends (an old
+	// node, a relay refusal), so keep it reachable for measurement to surface.
+	live := &liveDiag{c: diag.NewConn(ds), close: ds.Close, reason: ds.Reason}
+	return connectedAttempt(r, live, "relay", start)
 }
 
 // punched is one punch exchange's result: the node's candidates, the one-time
@@ -449,58 +596,132 @@ func (p *pinger) punch(ctx context.Context, srflx *proto.Candidate) (punched, er
 	return punched{cands: resp.Candidates, token: tok, tlsx: pinTLS(pub)}, nil
 }
 
-// openDirect dials each candidate in order over QUIC, presents the one-time
-// token with DirectFlagDiag, and returns the first session whose ack accepts the
-// diagnostic stream. An unsupported peer stops the loop at once.
-func (p *pinger) openDirect(ctx context.Context, cands []proto.Candidate, token string, tlsx *tls.Config) (*liveDiag, error) {
-	if p.tr == nil || tlsx == nil {
-		return nil, errors.New("no direct transport")
+// openDirect races every candidate to the node concurrently over QUIC,
+// presenting the one-time token with DirectFlagDiag, and returns the first
+// session whose ack accepts the diagnostic stream. Racing (rather than dialing
+// in order) is what keeps an unreachable candidate from stalling the route: a
+// LAN host that never answers no longer costs the next candidate a full dial
+// timeout.
+func (p *pinger) openDirect(ctx context.Context, cands []proto.Candidate, token string, tlsx *tls.Config, timeout time.Duration) (*liveDiag, error) {
+	targets := make([]dialTarget, 0, len(cands))
+	for _, c := range cands {
+		targets = append(targets, dialTarget{
+			cand: c, token: token, tlsx: tlsx,
+			detail: net.JoinHostPort(c.Host, strconv.Itoa(c.Port)), timeout: timeout,
+		})
+	}
+	live, _, err := p.raceCandidates(ctx, targets)
+	return live, err
+}
+
+// dialTarget is one candidate to race: where to dial, the one-time token and
+// pinned TLS config to present, the detail an ok session reports, and the
+// per-candidate dial timeout.
+type dialTarget struct {
+	cand    proto.Candidate
+	token   string
+	tlsx    *tls.Config
+	detail  string
+	timeout time.Duration
+}
+
+// raceResult is one raced dial's outcome.
+type raceResult struct {
+	live   *liveDiag
+	detail string
+	err    error
+}
+
+// raceCandidates dials every target concurrently and returns the first ready
+// session. On a win (or an unsupported peer) it cancels the remaining dials and
+// drains their results, closing any late-arriving loser session so a race never
+// leaks a connection. errUnsupported from any candidate is surfaced as-is: a
+// peer that rejects DirectFlagDiag rejects it on every candidate.
+func (p *pinger) raceCandidates(ctx context.Context, targets []dialTarget) (*liveDiag, string, error) {
+	if p.tr == nil {
+		return nil, "", errors.New("no direct transport")
+	}
+	if len(targets) == 0 {
+		return nil, "", errors.New("no candidates")
+	}
+	ctx, cancel := context.WithCancel(ctx)
+	defer cancel()
+	ch := make(chan raceResult, len(targets))
+	for _, tg := range targets {
+		go func(tg dialTarget) {
+			live, err := p.dialCandidate(ctx, tg.cand, tg.token, tg.tlsx, tg.timeout)
+			ch <- raceResult{live: live, detail: tg.detail, err: err}
+		}(tg)
 	}
 	var lastErr error
-	for _, c := range cands {
-		live, err := p.dialCandidate(ctx, c, token, tlsx)
-		if err == nil {
-			return live, nil
+	for i := 0; i < len(targets); i++ {
+		r := <-ch
+		if r.err == nil {
+			cancel()
+			drainRaces(ch, len(targets)-i-1)
+			return r.live, r.detail, nil
 		}
-		lastErr = err
-		if errors.Is(err, errUnsupported) {
-			return nil, err
+		if errors.Is(r.err, errUnsupported) {
+			cancel()
+			drainRaces(ch, len(targets)-i-1)
+			return nil, "", r.err
 		}
+		lastErr = r.err
 	}
 	if lastErr == nil {
 		lastErr = errors.New("no candidates")
 	}
-	return nil, lastErr
+	return nil, "", lastErr
+}
+
+// drainRaces reads the n still-in-flight results after a winner is chosen,
+// closing any session that arrived too late to win so it does not leak.
+func drainRaces(ch <-chan raceResult, n int) {
+	for i := 0; i < n; i++ {
+		if r := <-ch; r.live != nil {
+			_ = r.live.close()
+		}
+	}
 }
 
 // dialCandidate opens one QUIC connection to a candidate, pins the node's host
 // key, exchanges the rung-3 preface (which carries the token and DirectFlagDiag)
 // and returns the diagnostic session.
-func (p *pinger) dialCandidate(ctx context.Context, c proto.Candidate, token string, tlsx *tls.Config) (*liveDiag, error) {
+func (p *pinger) dialCandidate(ctx context.Context, c proto.Candidate, token string, tlsx *tls.Config, timeout time.Duration) (*liveDiag, error) {
+	if p.tr == nil || tlsx == nil {
+		return nil, errors.New("no direct transport")
+	}
 	host := net.JoinHostPort(c.Host, strconv.Itoa(c.Port))
 	addr, err := net.ResolveUDPAddr("udp", host)
 	if err != nil {
 		return nil, err
 	}
-	dctx, cancel := context.WithTimeout(ctx, candidateDialTimeout)
+	dctx, cancel := context.WithTimeout(ctx, timeout)
 	defer cancel()
 	qconn, err := p.tr.Dial(dctx, addr, tlsx, &quic.Config{MaxIdleTimeout: 60 * time.Second, KeepAlivePeriod: 25 * time.Second})
 	if err != nil {
 		return nil, err
 	}
+	// If another candidate wins and cancels ctx while this one is blocked in
+	// the preface (WriteDirectHello / ReadDirectAck), close qconn immediately
+	// so drainRaces does not wait out prefaceTimeout.
+	stopCancel := context.AfterFunc(ctx, func() { _ = qconn.CloseWithError(0, "") })
 	st, err := qconn.OpenStreamSync(ctx)
 	if err != nil {
+		stopCancel()
 		_ = qconn.CloseWithError(0, "")
 		return nil, err
 	}
 	_ = st.SetDeadline(time.Now().Add(prefaceTimeout))
 	if err := proto.WriteDirectHello(st, token, proto.DirectFlagDiag); err != nil {
+		stopCancel()
 		_ = st.Close()
 		_ = qconn.CloseWithError(0, "")
 		return nil, err
 	}
 	flags, err := proto.ReadDirectAck(st)
 	if err != nil {
+		stopCancel()
 		_ = st.Close()
 		_ = qconn.CloseWithError(0, "")
 		return nil, err
@@ -510,9 +731,15 @@ func (p *pinger) dialCandidate(ctx context.Context, c proto.Candidate, token str
 	// direct leg the node echoes the request, so the bit is always set for a
 	// current node (an old node rejects the v3 preface at the ack read above).
 	if flags&proto.DirectFlagDiag == 0 {
+		stopCancel()
 		_ = st.Close()
 		_ = qconn.CloseWithError(0, "")
 		return nil, fmt.Errorf("%w: the node does not serve diagnostics", errUnsupported)
+	}
+	if !stopCancel() {
+		_ = st.Close()
+		_ = qconn.CloseWithError(0, "")
+		return nil, ctx.Err()
 	}
 	_ = st.SetDeadline(time.Time{})
 	pipe := &quicPipe{st: st, conn: qconn}
@@ -561,22 +788,42 @@ func (p *pinger) spray(ctx context.Context, cands []proto.Candidate, token strin
 
 // ── session lifecycle ─────────────────────────────────────────────────────────
 
-// finish runs the echo probes (and, with --bw, the throughput phases) on an open
-// session, sets the route's outcome, and closes it.
-func (p *pinger) finish(ctx context.Context, r RouteResult, live *liveDiag, detail string) RouteResult {
-	defer func() { _ = live.close() }()
-	if live.deadline != nil {
-		budget := time.Duration(p.cfg.Count+2) * perProbeTimeout
-		if p.cfg.Bw {
-			budget += 2*bwPhase + 5*time.Second
-		}
-		_ = live.deadline(time.Now().Add(budget))
+// measure runs the echo probes (and, with --bw, the throughput phases) on an
+// established session, sets the route's outcome, and closes it. A route that
+// never connected is returned as its connect-phase skip/failure unchanged.
+func (p *pinger) measure(a routeAttempt) RouteResult {
+	if a.live == nil {
+		return a.res
 	}
+	live := a.live
+	defer func() { _ = live.close() }()
+
+	budget := time.Duration(p.cfg.Count+2) * perProbeTimeout
+	if p.cfg.Bw {
+		budget += 2*bwPhase + 5*time.Second
+	}
+	if live.deadline != nil {
+		_ = live.deadline(time.Now().Add(budget))
+	} else {
+		// No settable deadline on this session (the central relay's ssh child):
+		// bound it here so a stalled child cannot hang past the budget, up to
+		// the server's own diagTimeout.
+		t := time.AfterFunc(budget, func() { _ = live.close() })
+		defer t.Stop()
+	}
+
 	stats, err := pingLoop(live.c, p.cfg.Count)
 	if err != nil {
-		return r.fail(failureText(err))
+		// Prefer the transport's own reason (the relay's stderr) over a bare
+		// EOF: it names an old node or a relay refusal.
+		if live.reason != nil {
+			if reason := live.reason(); reason != "" {
+				return a.res.fail(reason)
+			}
+		}
+		return a.res.fail(failureText(err))
 	}
-	r = r.ok(detail, stats)
+	r := a.res.ok(a.detail, stats)
 	if p.cfg.Bw {
 		r.UpMbs, r.DownMbs = bwBoth(live.c, bwPhase)
 	}
@@ -590,6 +837,7 @@ type liveDiag struct {
 	cand     string                // the winning candidate address, when direct
 	close    func() error          // tear the session (and its transport) down
 	deadline func(time.Time) error // bound the session, when supported
+	reason   func() string         // transport diagnostic once ended, when known
 }
 
 // pingLoop runs count echo probes and summarizes the round trips. A failure on
