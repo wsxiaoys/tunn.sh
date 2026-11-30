@@ -37,6 +37,12 @@ type Client struct {
 	// reconnect handshake, and guards the swapCh handoff to the Run loop.
 	swapMu sync.Mutex
 	swapCh chan *swapConn
+
+	// probeMu guards the network-change liveness probe state (see ProbeNow): at
+	// most one probe is in flight per transport generation.
+	probeMu  sync.Mutex
+	probing  bool
+	probeGen uint64
 }
 
 // swapConn is a freshly reattached transport handed by SwapTransport to the Run
@@ -339,6 +345,53 @@ func (c *Client) SampleRTT(ctx context.Context) (time.Duration, bool) {
 	case <-c.s.done:
 		return 0, false
 	}
+}
+
+// ProbeNow asks the active transport to prove it is alive right now. It is
+// called when the caller notices a userspace network change or a wake from
+// sleep (internal/netmon): it sends a PING and, if no frame is received within
+// cfg.ProbeTimeout, severs the transport so Run reconnects immediately instead
+// of waiting the full DeadTimeout (15s by default). On a live transport the
+// PONG returns within a round trip and the session is not disturbed. It is a
+// no-op when the session has no live transport, or while a probe for the same
+// transport generation is already in flight.
+func (c *Client) ProbeNow() {
+	gen, ok := c.s.armProbe()
+	if !ok {
+		return
+	}
+	c.probeMu.Lock()
+	if c.probing && c.probeGen == gen {
+		c.probeMu.Unlock()
+		return
+	}
+	c.probing = true
+	c.probeGen = gen
+	c.probeMu.Unlock()
+
+	start := time.Now()
+	c.s.queuePing()
+	go func() {
+		t := time.NewTimer(c.cfg.ProbeTimeout)
+		defer t.Stop()
+		select {
+		case <-t.C:
+		case <-c.s.done:
+			return
+		}
+		c.probeMu.Lock()
+		if c.probeGen == gen {
+			c.probing = false
+		}
+		c.probeMu.Unlock()
+		if c.s.receivedSince(start) {
+			return
+		}
+		// Nothing arrived in the probe window: the transport is stale (the
+		// link moved or the host woke onto a dead path). Sever it so Run
+		// immediately enters redial rather than serving a black hole.
+		c.s.severTransport(gen)
+	}()
 }
 
 // SwapTransport performs a live transport handoff: it runs the REATTACH

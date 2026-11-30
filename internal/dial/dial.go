@@ -59,6 +59,7 @@ import (
 	"golang.org/x/crypto/ssh"
 
 	"tunn.sh/internal/netiface"
+	"tunn.sh/internal/netmon"
 	"tunn.sh/internal/proto"
 	"tunn.sh/internal/resume"
 	"tunn.sh/internal/stun"
@@ -1043,6 +1044,12 @@ func (r *runner) pipeResume(ctx context.Context, w *winner) error {
 		return ctx.Err()
 	}
 
+	// A userspace network change or a wake from sleep can strand the live
+	// transport on a dead path: watch for one and probe the transport at once,
+	// so Run redials within the probe window instead of waiting the full
+	// DeadTimeout.
+	go r.probeOnNetworkChange(rctx, cl)
+
 	// Landed on the relay in resume mode: probe in the background for a faster
 	// direct or peer-relay path and swap to it seamlessly if one is better.
 	if w.kind == "relay" {
@@ -1066,6 +1073,25 @@ func (r *runner) pipeResume(ctx context.Context, w *winner) error {
 	_, cerr := io.Copy(r.cfg.Stdout, cl.Conn())
 	_ = cl.Close()
 	return cerr
+}
+
+// probeOnNetworkChange watches for a userspace network change or a wake from
+// sleep (internal/netmon) and asks the live resume transport to prove liveness
+// at once, so a Wi-Fi↔5G roam or a laptop wake redials within the probe window
+// instead of waiting out the full resume DeadTimeout. A probe on a healthy
+// transport costs one round trip and changes nothing.
+func (r *runner) probeOnNetworkChange(ctx context.Context, cl *resume.Client) {
+	w := netmon.New(netmon.Config{})
+	w.Start(ctx)
+	defer w.Stop()
+	for {
+		select {
+		case <-ctx.Done():
+			return
+		case <-w.Changes():
+			cl.ProbeNow()
+		}
+	}
 }
 
 // redial acquires a fresh transport for a resume reconnect: a new punch (so the

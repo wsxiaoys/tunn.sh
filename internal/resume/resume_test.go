@@ -10,6 +10,7 @@ import (
 	"io"
 	"net"
 	"sync"
+	"sync/atomic"
 	"testing"
 	"time"
 )
@@ -69,6 +70,8 @@ type harness struct {
 	connCh  chan *VirtualConn
 	release chan struct{}
 
+	dials atomic.Int64
+
 	mu         sync.Mutex
 	offline    bool
 	lastClient *cuttableConn
@@ -108,6 +111,7 @@ func (h *harness) setOffline(v bool) {
 // dial is the DialFunc a Client uses: it builds an in-memory transport pair,
 // serves the server end, and returns the (cuttable) client end.
 func (h *harness) dial() (net.Conn, error) {
+	h.dials.Add(1)
 	h.mu.Lock()
 	off := h.offline
 	h.mu.Unlock()
@@ -644,6 +648,73 @@ func TestHeartbeatDeadLink(t *testing.T) {
 	// arrives on the (same) server-side session.
 	if got := readN(t, sc, len(msg)); !bytes.Equal(got, msg) {
 		t.Fatalf("got %q after heartbeat reconnect", got)
+	}
+}
+
+// TestProbeNowSeverDeadLink proves a network change/wake probe reconnects a
+// blackholed transport within the probe window instead of waiting out the full
+// DeadTimeout: the transport goes silently dead (reads block, writes are
+// dropped, the sockets stay open) and only ProbeNow may sever it.
+func TestProbeNowSeverDeadLink(t *testing.T) {
+	ccfg := ClientDefaults()
+	ccfg.PingInterval = time.Hour // no periodic ping: only the probe acts
+	ccfg.DeadTimeout = time.Hour  // the watchdog must not be what severs it
+	ccfg.ProbeTimeout = 150 * time.Millisecond
+
+	h, cl, sc, _ := connect(t, ServerDefaults(), ccfg)
+	cc := cl.Conn()
+
+	h.stall()
+
+	// A byte queued while the link is silently dead.
+	msg := []byte("after the roam")
+	if _, err := cc.Write(msg); err != nil {
+		t.Fatal(err)
+	}
+
+	start := time.Now()
+	cl.ProbeNow()
+
+	// The probe severs the dead transport, Run reattaches, and the queued byte
+	// arrives on the (same) server-side session — far under DeadTimeout.
+	if got := readN(t, sc, len(msg)); !bytes.Equal(got, msg) {
+		t.Fatalf("got %q after probe reconnect", got)
+	}
+	if d := time.Since(start); d > 3*time.Second {
+		t.Fatalf("probe reconnect took %v, want a couple of probe windows", d)
+	}
+}
+
+// TestProbeNowHealthyNoDisrupt proves a probe on a live transport is a no-op:
+// the PING is answered within the window, so no reconnect happens and the
+// session keeps serving.
+func TestProbeNowHealthyNoDisrupt(t *testing.T) {
+	ccfg := ClientDefaults()
+	ccfg.PingInterval = time.Hour
+	ccfg.DeadTimeout = time.Hour
+	ccfg.ProbeTimeout = 150 * time.Millisecond
+
+	h, cl, sc, _ := connect(t, ServerDefaults(), ccfg)
+	cc := cl.Conn()
+
+	before := h.dials.Load()
+	cl.ProbeNow()
+	// Let the probe window (and a little more) elapse.
+	time.Sleep(4 * ccfg.ProbeTimeout)
+
+	if got := h.dials.Load(); got != before {
+		t.Fatalf("ProbeNow on a healthy transport redialed %d time(s)", got-before)
+	}
+	if !cl.Connected() {
+		t.Fatal("ProbeNow disrupted a healthy transport")
+	}
+
+	msg := []byte("still alive")
+	if _, err := cc.Write(msg); err != nil {
+		t.Fatal(err)
+	}
+	if got := readN(t, sc, len(msg)); !bytes.Equal(got, msg) {
+		t.Fatalf("got %q after a no-op probe", got)
 	}
 }
 

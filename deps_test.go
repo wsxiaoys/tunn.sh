@@ -40,13 +40,33 @@ func TestServerHasNoNoise(t *testing.T) {
 	}
 }
 
-// webproto, proto, resume and diag are dependency-free (standard library only).
+// webproto, proto, resume, diag and netmon are dependency-free (standard
+// library only); netmon additionally uses netiface, itself stdlib-only.
 func TestProtoStdlibOnly(t *testing.T) {
-	for _, pkg := range []string{"./internal/webproto", "./internal/proto", "./internal/resume", "./internal/diag"} {
+	pkgs := []string{"./internal/webproto", "./internal/proto", "./internal/resume", "./internal/diag", "./internal/netmon"}
+	allowed := []string{
+		"tunn.sh/internal/webproto", "tunn.sh/internal/proto", "tunn.sh/internal/resume",
+		"tunn.sh/internal/diag", "tunn.sh/internal/netmon", "tunn.sh/internal/netiface",
+	}
+	for _, pkg := range pkgs {
 		for _, d := range deps(t, pkg) {
-			if strings.Contains(strings.Split(d, "/")[0], ".") && !strings.HasPrefix(d, "tunn.sh/internal/webproto") && !strings.HasPrefix(d, "tunn.sh/internal/proto") && !strings.HasPrefix(d, "tunn.sh/internal/resume") && !strings.HasPrefix(d, "tunn.sh/internal/diag") {
-				t.Errorf("%s links %s", pkg, d)
+			if !strings.Contains(strings.Split(d, "/")[0], ".") {
+				continue // standard library
 			}
+			if hasAnyPrefix(d, allowed) {
+				continue
+			}
+			t.Errorf("%s links %s", pkg, d)
 		}
 	}
+}
+
+// hasAnyPrefix reports whether s equals one of prefixes or lives under it.
+func hasAnyPrefix(s string, prefixes []string) bool {
+	for _, p := range prefixes {
+		if s == p || strings.HasPrefix(s, p+"/") {
+			return true
+		}
+	}
+	return false
 }

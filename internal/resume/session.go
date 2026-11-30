@@ -60,6 +60,11 @@ type Config struct {
 	// DeadTimeout is how long the client tolerates silence before it severs the
 	// transport and reconnects.
 	DeadTimeout time.Duration
+	// ProbeTimeout bounds a network-change/wake liveness probe: after ProbeNow a
+	// PING is sent and, if no frame is received within this window, the
+	// transport is severed so Run reconnects immediately instead of waiting out
+	// DeadTimeout. It must stay well under DeadTimeout.
+	ProbeTimeout time.Duration
 	// ReapInterval is how often a Manager scans for expired detached sessions.
 	ReapInterval time.Duration
 	// Backoff is the client's reconnect schedule; the last entry repeats.
@@ -96,6 +101,7 @@ func ClientDefaults() Config {
 		HandshakeTimeout:     10 * time.Second,
 		PingInterval:         5 * time.Second,
 		DeadTimeout:          15 * time.Second,
+		ProbeTimeout:         2 * time.Second,
 		ReapInterval:         time.Minute,
 		Backoff:              []time.Duration{200 * time.Millisecond, 500 * time.Millisecond, time.Second, 2 * time.Second, 5 * time.Second},
 	}
@@ -144,6 +150,9 @@ func (c Config) merge(d Config) Config {
 	}
 	if c.DeadTimeout <= 0 {
 		c.DeadTimeout = d.DeadTimeout
+	}
+	if c.ProbeTimeout <= 0 {
+		c.ProbeTimeout = d.ProbeTimeout
 	}
 	if c.ReapInterval <= 0 {
 		c.ReapInterval = d.ReapInterval
@@ -772,6 +781,33 @@ func (s *session) lastRecvTime() time.Time {
 	s.mu.Lock()
 	defer s.mu.Unlock()
 	return s.lastRecv
+}
+
+// armProbe reports the current transport generation and whether a probe may be
+// armed on it. It returns false when the session is not connected (already
+// detached or closed), in which case the reconnect loop already owns recovery.
+func (s *session) armProbe() (uint64, bool) {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	if s.closed || !s.connected {
+		return 0, false
+	}
+	return s.gen, true
+}
+
+// receivedSince reports whether any frame has been received since t. A probe
+// whose PING was answered (any frame, not just the PONG) observes true.
+func (s *session) receivedSince(t time.Time) bool {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	return s.lastRecv.After(t)
+}
+
+// severTransport severs the transport of generation gen, detaching the session
+// so the reconnect loop replaces it. It is a no-op once the generation has been
+// superseded or the session has ended.
+func (s *session) severTransport(gen uint64) {
+	s.detach(gen)
 }
 
 // isDetached reports whether the session is alive but has no transport.
