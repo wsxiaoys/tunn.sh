@@ -1,7 +1,7 @@
 // `tunn ping` end-to-end tests: the real `tunn` client binary runs the
 // four-route diagnostic against a real target node over the in-process server,
-// covering LAN direct (host), the in-room Peer Relay (via R) and the Central
-// Relay, printing a --json comparison and a verdict.
+// covering LAN direct (host), the in-room Peer Relay (via R) and the Relay,
+// printing a --json comparison and a verdict.
 package e2e
 
 import (
@@ -64,7 +64,7 @@ func (m *directMesh) ping(home string, extra ...string) (pingJSON, result) {
 		"PATH="+filepath.Join(home, "bin")+":"+os.Getenv("PATH"),
 		"TUNN_CACHE=",
 		// The relay is a loopback edge: no STUN, so the WAN gather is skipped
-		// (the LAN and central routes are unaffected).
+		// (the LAN and relay routes are unaffected).
 		"TUNN_STUN=off",
 		"TUNN_STUN_SECONDARY=off",
 	)
@@ -83,7 +83,7 @@ func (m *directMesh) ping(home string, extra ...string) (pingJSON, result) {
 // pingShimHome is a caller HOME whose `ssh` answers `punch` with a single
 // unreachable (TEST-NET-1) candidate — the symmetric-NAT case, so no direct
 // route can win — and delegates everything else (resolve, relay, diag) to the
-// real ssh. It proves the Peer Relay and Central Relay routes are measured
+// real ssh. It proves the Peer Relay and relay routes are measured
 // independently of the direct ones.
 func (m *directMesh) pingShimHome(t *testing.T) string {
 	t.Helper()
@@ -118,10 +118,10 @@ func (m *directMesh) pingShimHomeCands(t *testing.T, candsJSON string) string {
 	return home
 }
 
-// TestPingLANAndCentral runs `tunn ping --json` on a LAN where the target is
-// directly reachable: LAN direct and the Central Relay both answer, all four
+// TestPingLANAndRelay runs `tunn ping --json` on a LAN where the target is
+// directly reachable: LAN direct and the relay both answer, all four
 // routes are reported, and the verdict names the direct route as fastest.
-func TestPingLANAndCentral(t *testing.T) {
+func TestPingLANAndRelay(t *testing.T) {
 	m := newDirectMesh(t, server.Config{})
 	m.startNode()
 
@@ -137,16 +137,16 @@ func TestPingLANAndCentral(t *testing.T) {
 	if !ok || lan.Status != "ok" {
 		t.Fatalf("direct-lan = %+v; want ok (stderr: %s)", lan, res.stderr)
 	}
-	central, ok := pj.routeByName("central")
-	if !ok || central.Status != "ok" {
-		t.Fatalf("central = %+v; want ok (stderr: %s)", central, res.stderr)
+	relay, ok := pj.routeByName("relay")
+	if !ok || relay.Status != "ok" {
+		t.Fatalf("relay = %+v; want ok (stderr: %s)", relay, res.stderr)
 	}
 	if !strings.Contains(pj.Verdict, "fastest:") || !strings.Contains(pj.Verdict, "direct-lan") {
 		t.Fatalf("verdict = %q; want it to name direct-lan as fastest", pj.Verdict)
 	}
 }
 
-// TestPingBwJSON measures throughput with --bw: the Central Relay route (always
+// TestPingBwJSON measures throughput with --bw: the relay route (always
 // reachable here) reports non-zero upload and download MB/s.
 func TestPingBwJSON(t *testing.T) {
 	m := newDirectMesh(t, server.Config{})
@@ -157,18 +157,18 @@ func TestPingBwJSON(t *testing.T) {
 	if res.code != 0 {
 		t.Fatalf("tunn ping --bw: %+v\n%s", res, res.stderr)
 	}
-	central, ok := pj.routeByName("central")
-	if !ok || central.Status != "ok" {
-		t.Fatalf("central = %+v; want ok", central)
+	relay, ok := pj.routeByName("relay")
+	if !ok || relay.Status != "ok" {
+		t.Fatalf("relay = %+v; want ok", relay)
 	}
-	if central.UpMbs <= 0 || central.DownMbs <= 0 {
-		t.Fatalf("central --bw up=%v down=%v; want both > 0", central.UpMbs, central.DownMbs)
+	if relay.UpMbs <= 0 || relay.DownMbs <= 0 {
+		t.Fatalf("relay --bw up=%v down=%v; want both > 0", relay.UpMbs, relay.DownMbs)
 	}
 }
 
 // TestPingPeerRelay proves the in-room Peer Relay route is measured on its own:
 // the direct punch is shimmed to an unreachable candidate (no LAN/WAN win), yet
-// the peer-relay route answers via the relay node R, and the central relay is
+// the peer-relay route answers via the relay node R, and the relay is
 // still measured.
 func TestPingPeerRelay(t *testing.T) {
 	m := newDirectMesh(t, server.Config{})
@@ -188,16 +188,16 @@ func TestPingPeerRelay(t *testing.T) {
 	if !strings.HasPrefix(peer.Detail, "via ") {
 		t.Fatalf("peer-relay detail = %q; want \"via <R>\"", peer.Detail)
 	}
-	central, _ := pj.routeByName("central")
-	if central.Status != "ok" {
-		t.Fatalf("central = %+v; want ok", central)
+	relay, _ := pj.routeByName("relay")
+	if relay.Status != "ok" {
+		t.Fatalf("relay = %+v; want ok", relay)
 	}
 }
 
 // TestPingRacesUnreachableCandidates is the timing regression for the stall this
 // route used to have: three unreachable private host candidates ahead of a
-// working peer relay R and the central relay. The four routes still report, the
-// peer-relay and central routes answer, connect_ms is populated for every route
+// working peer relay R and the relay. The four routes still report, the
+// peer-relay and relay routes answer, connect_ms is populated for every route
 // that attempted a session, and the whole run finishes far below the serial
 // 3 x 4s a one-candidate-at-a-time LAN loop would cost.
 func TestPingRacesUnreachableCandidates(t *testing.T) {
@@ -225,19 +225,19 @@ func TestPingRacesUnreachableCandidates(t *testing.T) {
 	if !ok || peer.Status != "ok" {
 		t.Fatalf("peer-relay = %+v; want ok (stderr: %s)", peer, res.stderr)
 	}
-	central, _ := pj.routeByName("central")
-	if central.Status != "ok" {
-		t.Fatalf("central = %+v; want ok", central)
+	relay, _ := pj.routeByName("relay")
+	if relay.Status != "ok" {
+		t.Fatalf("relay = %+v; want ok", relay)
 	}
 	// direct-lan dials the three unreachable hosts and fails, but must record
-	// how long that took; peer-relay and central, which connected, must record
+	// how long that took; peer-relay and relay, which connected, must record
 	// their handshake time too.
 	lan, _ := pj.routeByName("direct-lan")
 	if lan.Status != "failed" || lan.ConnectMs <= 0 {
 		t.Fatalf("direct-lan = %+v; want failed with connect_ms > 0", lan)
 	}
-	if peer.ConnectMs <= 0 || central.ConnectMs <= 0 {
-		t.Fatalf("peer/central connect_ms = %v/%v; want both > 0", peer.ConnectMs, central.ConnectMs)
+	if peer.ConnectMs <= 0 || relay.ConnectMs <= 0 {
+		t.Fatalf("peer/relay connect_ms = %v/%v; want both > 0", peer.ConnectMs, relay.ConnectMs)
 	}
 	if elapsed >= 9*time.Second {
 		t.Fatalf("tunn ping took %s; want well below the serial 3 x 4s candidate stall", elapsed)

@@ -477,7 +477,7 @@ func (plainTransport) Relay(context.Context, proto.RelayReq) (proto.RelayResp, e
 	return proto.RelayResp{}, errors.New("x")
 }
 
-// ── central route robustness ─────────────────────────────────────────────────
+// ── relay route robustness ─────────────────────────────────────────────────
 
 // fakeDiagStream is a DiagStream whose reads always fail and whose Reason is
 // fixed, so measure() can be shown to surface the transport reason.
@@ -489,21 +489,21 @@ func (f *fakeDiagStream) CloseWrite() error           { return nil }
 func (f *fakeDiagStream) Close() error                { return nil }
 func (f *fakeDiagStream) Reason() string              { return f.reason }
 
-// TestRouteCentralSurfacesReason proves a failing central measurement reports
+// TestRouteRelaySurfacesReason proves a failing relay measurement reports
 // the relay's own reason (an old node or a refusal) rather than a bare EOF.
-func TestRouteCentralSurfacesReason(t *testing.T) {
+func TestRouteRelaySurfacesReason(t *testing.T) {
 	tr := &fakePingTransport{diag: &fakeDiagStream{reason: "relay: node too old for diag"}}
 	p := newTestPinger(t, tr)
-	a := p.routeCentral(context.Background())
+	a := p.routeRelay(context.Background())
 	if a.live == nil {
-		t.Fatalf("routeCentral = %+v; want a connected session", a.res)
+		t.Fatalf("routeRelay = %+v; want a connected session", a.res)
 	}
 	got := p.measure(a)
 	if got.Status != StatusFailed || got.Detail != "relay: node too old for diag" {
 		t.Fatalf("measure = %+v; want failed with the surfaced reason", got)
 	}
 	if got.ConnectMs == 0 {
-		t.Fatal("central connect_ms = 0; want the handshake time recorded")
+		t.Fatal("relay connect_ms = 0; want the handshake time recorded")
 	}
 }
 
@@ -513,7 +513,7 @@ func TestVerdictFastestDirect(t *testing.T) {
 	routes := []RouteResult{
 		{Route: RouteLAN, Status: StatusOK, MinMs: 2},
 		{Route: RoutePeer, Status: StatusSkipped, Detail: "no peer relay available"},
-		{Route: RouteCentral, Status: StatusOK, MinMs: 40},
+		{Route: RouteRelay, Status: StatusOK, MinMs: 40},
 	}
 	got := verdict(routes)
 	if !strings.Contains(got, "direct-lan") || !strings.Contains(got, "20.0x faster") {
@@ -521,21 +521,21 @@ func TestVerdictFastestDirect(t *testing.T) {
 	}
 }
 
-func TestVerdictCentralFastest(t *testing.T) {
+func TestVerdictRelayFastest(t *testing.T) {
 	routes := []RouteResult{
 		{Route: RoutePeer, Status: StatusOK, MinMs: 60},
-		{Route: RouteCentral, Status: StatusOK, MinMs: 20},
+		{Route: RouteRelay, Status: StatusOK, MinMs: 20},
 	}
 	got := verdict(routes)
-	if got != "fastest: central (20.0ms)" {
+	if got != "fastest: relay (20.0ms)" {
 		t.Fatalf("verdict = %q", got)
 	}
 }
 
-func TestVerdictCentralDown(t *testing.T) {
+func TestVerdictRelayDown(t *testing.T) {
 	routes := []RouteResult{
 		{Route: RouteLAN, Status: StatusOK, MinMs: 1},
-		{Route: RouteCentral, Status: StatusFailed, Detail: "unreachable"},
+		{Route: RouteRelay, Status: StatusFailed, Detail: "unreachable"},
 	}
 	got := verdict(routes)
 	if !strings.Contains(got, "direct-lan") || !strings.Contains(got, "unreachable") {
@@ -559,9 +559,9 @@ func sampleResult() PingResult {
 			{Route: RouteLAN, Status: StatusOK, Detail: "10.0.0.5:53412", Count: 5, MinMs: 0.4, AvgMs: 0.6, P95Ms: 1.1, ConnectMs: 3.2},
 			{Route: RouteWAN, Status: StatusSkipped, Detail: "node symmetric NAT"},
 			{Route: RoutePeer, Status: StatusOK, Detail: "via mac", Count: 5, MinMs: 12.3, AvgMs: 15.1, P95Ms: 22.0, UpMbs: 3.2, DownMbs: 9.9, ConnectMs: 145.5},
-			{Route: RouteCentral, Status: StatusOK, Detail: "relay", Count: 5, MinMs: 41.0, AvgMs: 44.2, P95Ms: 60.5, ConnectMs: 210.0},
+			{Route: RouteRelay, Status: StatusOK, Detail: "relay", Count: 5, MinMs: 41.0, AvgMs: 44.2, P95Ms: 60.5, ConnectMs: 210.0},
 		},
-		Verdict: "fastest: direct-lan (0.4ms vs central 41.0ms, 102.5x faster)",
+		Verdict: "fastest: direct-lan (0.4ms vs relay 41.0ms, 102.5x faster)",
 	}
 }
 
@@ -571,7 +571,7 @@ func TestWriteHuman(t *testing.T) {
 	out := b.String()
 	for _, want := range []string{"tunn ping gpu", "you cone", "node cone",
 		"direct-lan", "10.0.0.5:53412", "0.4 / 0.6 / 1.1", "direct-wan", "node symmetric NAT",
-		"peer-relay", "via mac", "up/down MB/s", "3.2 / 9.9", "central",
+		"peer-relay", "via mac", "up/down MB/s", "3.2 / 9.9", "relay",
 		"fastest: direct-lan"} {
 		if !strings.Contains(out, want) {
 			t.Fatalf("human output missing %q:\n%s", want, out)
@@ -590,9 +590,9 @@ func TestWriteHumanNoBwOmitsColumn(t *testing.T) {
 		Target: "gpu",
 		Routes: []RouteResult{
 			{Route: RouteLAN, Status: StatusOK, Detail: "10.0.0.5:53412", Count: 5, MinMs: 0.4, AvgMs: 0.6, P95Ms: 1.1},
-			{Route: RouteCentral, Status: StatusOK, Detail: "relay", Count: 5, MinMs: 41, AvgMs: 44, P95Ms: 60},
+			{Route: RouteRelay, Status: StatusOK, Detail: "relay", Count: 5, MinMs: 41, AvgMs: 44, P95Ms: 60},
 		},
-		Verdict: "fastest: direct-lan (0.4ms vs central 41.0ms, 102.5x faster)",
+		Verdict: "fastest: direct-lan (0.4ms vs relay 41.0ms, 102.5x faster)",
 	}
 	var b strings.Builder
 	res.WriteHuman(&b)

@@ -132,7 +132,7 @@ func newSpliceHarness(t *testing.T) *spliceHarness {
 			"--clients", clients, "--public", "tunn.sh", "--edge-addr", h.edge[i]}
 		if i == edgeA {
 			redis = "redis://" + aRedis
-			args = append(args, "--web-addr", fmt.Sprintf("127.0.0.1:%d", h.web), "--web-origin", webOrigin)
+			args = append(args, "--web-addr", fmt.Sprintf("127.0.0.1:%d", h.web), "--web-origins", webOrigin)
 		}
 		h.srv[i] = startServer(t, h.logs[i], h.ssh[i], []string{"TUNN_REDIS_URL=" + redis}, args...)
 		m := regexp.MustCompile(`redis \(edge (\S+)\)`).FindStringSubmatch(h.logs[i].String())

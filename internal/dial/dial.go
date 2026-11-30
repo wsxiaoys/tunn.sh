@@ -1267,7 +1267,7 @@ func (r *runner) resetRace() {
 
 // ── ssh arguments ───────────────────────────────────────────────────────────
 
-// spawnSync starts `tunn sync` in its own session (detached), so it survives
+// spawnSync starts `tunn _sync` in its own session (detached), so it survives
 // the caller closing this ProxyCommand and never blocks or writes to the
 // caller's stdout/stderr — this process is OpenSSH's byte pipe. It reuses the
 // warm relay ControlMaster to refresh the client, the ssh config block and the
@@ -1289,7 +1289,7 @@ func (r *runner) spawnSync() {
 	if err != nil {
 		return
 	}
-	cmd := exec.Command(exe, "sync", "--relay", r.cfg.Relay, "--cache", r.cfg.CacheDir)
+	cmd := exec.Command(exe, "_sync", "--relay", r.cfg.Relay, "--cache", r.cfg.CacheDir)
 	cmd.Env = os.Environ()
 	cmd.Stdin, cmd.Stdout, cmd.Stderr = devnull, devnull, devnull
 	cmd.SysProcAttr = &syscall.SysProcAttr{Setsid: true}
@@ -1304,7 +1304,7 @@ func (r *runner) spawnSync() {
 }
 
 // controlSocketPath is the shared ControlMaster socket path pattern (ssh's
-// %C). `tunn sync` reuses it so its background ssh reuses the dial agent's warm
+// %C). `tunn _sync` reuses it so its background ssh reuses the dial agent's warm
 // master instead of opening a new handshake.
 func controlSocketPath() string {
 	base := os.TempDir()

@@ -312,7 +312,7 @@ Host *
 		"--public", "tunn.sh",
 	}
 	if web {
-		args = append(args, "--web-addr", fmt.Sprintf("127.0.0.1:%d", m.web), "--web-origin", webOrigin)
+		args = append(args, "--web-addr", fmt.Sprintf("127.0.0.1:%d", m.web), "--web-origins", webOrigin)
 	}
 	startServer(t, srvLog, m.port, nil, append(args, serverArgs...)...)
 	return m

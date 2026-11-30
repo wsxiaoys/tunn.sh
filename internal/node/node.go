@@ -430,7 +430,7 @@ var execSelf = syscall.Exec
 // eligible reports whether the running executable is the update-managed binary
 // at <cache>/tunn (the install path `connect` links to): the resolved executable
 // path equals it and the entry is not a symlink. A dev, test or package-managed
-// binary is therefore never clobbered. TUNN_SYNC=false (as `tunn sync` uses)
+// binary is therefore never clobbered. TUNN_SYNC=false (as `tunn _sync` uses)
 // disables self-upgrade entirely. Mirrors internal/dial.sync's eligibility
 // check so both ends agree on who may replace the cached client.
 func eligible(cache string) bool {

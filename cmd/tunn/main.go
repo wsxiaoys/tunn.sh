@@ -61,9 +61,9 @@ func main() {
 		runDaemon(os.Args[2:])
 	case "dial":
 		runDial(os.Args[2:])
-	case "sync":
+	case "_sync":
 		runSync(os.Args[2:])
-	case "refresh-ssh-config":
+	case "_refresh-ssh-config":
 		runRefreshSSHConfig(os.Args[2:])
 	case "netcheck":
 		runNetcheck(os.Args[2:])
@@ -243,11 +243,11 @@ func runDial(args []string) {
 	}
 }
 
-// runSync is the internal `tunn sync` subcommand: the background refresh
+// runSync is the internal `tunn _sync` subcommand: the background refresh
 // spawned by `tunn dial`. It is best-effort; its output goes to the log (the
 // caller discards stdout/stderr), never to a dial pipe.
 func runSync(args []string) {
-	fs := flag.NewFlagSet("sync", flag.ExitOnError)
+	fs := flag.NewFlagSet("_sync", flag.ExitOnError)
 	relay := fs.String("relay", "tunn.sh", "tunn.sh relay address (host or host:port)")
 	cache := fs.String("cache", cacheDir(), "cache directory")
 	_ = fs.Parse(args)
@@ -257,17 +257,17 @@ func runSync(args []string) {
 		SSH:      strings.Fields(os.Getenv("TUNN_SSH")),
 		Log:      os.Stderr,
 	}); err != nil {
-		fmt.Fprintln(os.Stderr, "tunn.sh: sync:", err)
+		fmt.Fprintln(os.Stderr, "tunn.sh: _sync:", err)
 		os.Exit(exitErr)
 	}
 }
 
-// runRefreshSSHConfig is the internal `tunn refresh-ssh-config` subcommand: it
+// runRefreshSSHConfig is the internal `tunn _refresh-ssh-config` subcommand: it
 // rewrites the managed ssh config block in place from the current binary. It
 // is silent on success and is invoked by the detached sync worker; it is a
 // no-op when no managed block is present.
 func runRefreshSSHConfig(args []string) {
-	fs := flag.NewFlagSet("refresh-ssh-config", flag.ExitOnError)
+	fs := flag.NewFlagSet("_refresh-ssh-config", flag.ExitOnError)
 	relay := fs.String("relay", "tunn.sh", "tunn.sh relay address (host or host:port)")
 	_ = fs.Parse(args)
 	home, err := os.UserHomeDir()
@@ -275,7 +275,7 @@ func runRefreshSSHConfig(args []string) {
 		os.Exit(exitErr)
 	}
 	if _, err := sshconfig.Refresh(filepath.Join(home, ".ssh", "config"), *relay); err != nil {
-		fmt.Fprintln(os.Stderr, "tunn.sh: refresh-ssh-config:", err)
+		fmt.Fprintln(os.Stderr, "tunn.sh: _refresh-ssh-config:", err)
 		os.Exit(exitErr)
 	}
 }
