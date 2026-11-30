@@ -1,4 +1,3 @@
-import 'package:conduit/core/presentation/system_navigation_insets.dart';
 import 'package:conduit/core/presentation/theme_sheet.dart';
 import 'package:conduit/core/presentation/tunn_brand.dart';
 import 'package:conduit/core/theme/app_palette.dart';
@@ -45,7 +44,6 @@ class _LockPageState extends State<LockPage> {
           body: TunnBackdrop(
             palette: palette,
             child: SafeArea(
-              bottom: shouldApplyBottomSafeArea(context),
               child: Stack(
                 children: [
                   Align(

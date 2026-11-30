@@ -83,7 +83,7 @@ void main() {
     expect((await repository.loadRelay()).port, 2200);
   });
 
-  group('SavedHost builders', () {
+  group('RoomTarget builders', () {
     test('hostFor addresses the node through the relay bastion', () async {
       final repository = InMemoryRoomRepository(paired: true);
       final controller = build(repository, FakeRoomClient());

@@ -1,6 +1,6 @@
 import 'package:conduit/core/theme/app_palette.dart';
 import 'package:conduit/core/theme/terminal_appearance.dart';
-import 'package:conduit/features/hosts/domain/saved_host.dart';
+import 'package:conduit/features/room/domain/room_target.dart';
 import 'package:conduit/features/terminal/presentation/terminal_keyboard_bar.dart';
 import 'package:conduit/features/terminal/presentation/terminal_workspace_controller.dart';
 import 'package:conduit/features/terminal/presentation/widgets/session_tabs.dart';

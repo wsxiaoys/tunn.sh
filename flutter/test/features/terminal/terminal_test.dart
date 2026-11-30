@@ -1,18 +1,14 @@
 import 'dart:convert';
 
-import 'package:cbor/cbor.dart';
 import 'package:conduit/core/app_failure.dart';
 import 'package:conduit/core/theme/app_palette.dart';
 import 'package:conduit/core/theme/terminal_appearance.dart';
-import 'package:conduit/features/hosts/domain/saved_host.dart';
+import 'package:conduit/features/room/domain/room_target.dart';
 import 'package:conduit/features/snippets/domain/terminal_snippet.dart';
-import 'package:conduit/features/terminal/data/openssh_security_key_signer.dart';
 import 'package:conduit/features/terminal/data/secure_host_key_verifier.dart';
 import 'package:conduit/features/terminal/data/ssh_client_factory.dart';
-import 'package:conduit/features/terminal/data/ssh_error_formatter.dart';
 import 'package:conduit/features/terminal/domain/host_key_prompt.dart';
 import 'package:conduit/features/terminal/domain/host_key_verifier.dart';
-import 'package:conduit/features/terminal/domain/security_key_interaction.dart';
 import 'package:conduit/features/terminal/domain/tunn_dial.dart';
 import 'package:conduit/features/terminal/presentation/host_key_prompt_coordinator.dart';
 import 'package:conduit/features/terminal/presentation/terminal_keyboard_bar.dart';
@@ -21,45 +17,14 @@ import 'package:conduit/features/terminal/presentation/terminal_session_controll
 import 'package:conduit/features/terminal/presentation/widgets/terminal_header.dart';
 import 'package:conduit/features/terminal/presentation/widgets/terminal_surface.dart';
 import 'package:conduit_vt/conduit_vt.dart';
-import 'package:crypto/crypto.dart' as crypto;
-import 'package:dartssh2/dartssh2.dart';
-import 'package:fido2/fido2_client.dart';
 import 'package:flutter/foundation.dart';
 import 'package:flutter/material.dart';
-import 'package:flutter/services.dart';
 import 'package:flutter_test/flutter_test.dart';
 
 import '../../support/test_doubles.dart';
 
 void main() {
   group('TerminalSessionController', () {
-    test('builds quoted tmux startup command when enabled', () {
-      final controller = TerminalSessionController(
-        host: buildHost('tmux-create').copyWith(
-          startTmuxOnConnect: true,
-          tmuxSessionName: 'work session',
-          tmuxStartDirectory: "~/client's app",
-        ),
-        repository: ImmediateTerminalRepository(TrackableTerminalSession()),
-      );
-      addTearDown(controller.dispose);
-
-      expect(
-        controller.buildTmuxCommandForTesting(),
-        "tmux new-session -A -s 'work session' -c '~/client'\\''s app'\r",
-      );
-    });
-
-    test('does not build a tmux startup command when disabled', () {
-      final controller = TerminalSessionController(
-        host: buildHost('tmux-off'),
-        repository: ImmediateTerminalRepository(TrackableTerminalSession()),
-      );
-      addTearDown(controller.dispose);
-
-      expect(controller.buildTmuxCommandForTesting(), isNull);
-    });
-
     test('ignores a connection that completes after disconnect', () async {
       final repository = PendingTerminalRepository();
       final session = TrackableTerminalSession();
@@ -77,30 +42,6 @@ void main() {
 
       expect(controller.status, TerminalConnectionStatus.disconnected);
       expect(session.closeCount, 1);
-
-      controller.dispose();
-    });
-
-    test('runs the selected host snippet after connect', () async {
-      final session = TrackableTerminalSession();
-      final controller = TerminalSessionController(
-        host: buildHost('connect-snippet').copyWith(
-          snippets: const [
-            TerminalSnippet(
-              id: 'snippet:hello',
-              label: 'Hello',
-              text: 'echo hello',
-            ),
-          ],
-          connectSnippetId: 'snippet:hello',
-        ),
-        repository: ImmediateTerminalRepository(session),
-      );
-
-      await controller.connect();
-      await Future<void>.delayed(Duration.zero);
-
-      expect(session.sent.map(String.fromCharCodes), ['echo hello\r']);
 
       controller.dispose();
     });
@@ -143,139 +84,6 @@ void main() {
       await Future<void>.delayed(Duration.zero);
 
       expect(controller.status, TerminalConnectionStatus.connected);
-
-      controller.dispose();
-    });
-
-    test('keeps predictive overlays until confirmed output arrives', () async {
-      final session = FakePredictiveTerminalSession();
-      final controller = TerminalSessionController(
-        host: buildHost('predict'),
-        repository: ImmediateTerminalRepository(session),
-        predictiveEchoEnabled: true,
-      );
-
-      await controller.connect();
-      controller.sendText('l');
-      controller.sendText('s');
-
-      expect(session.sent.map(String.fromCharCodes), ['l', 's']);
-      expect(controller.overlays.map((overlay) => overlay.text).join(), 'ls');
-      expect(controller.overlays.map((overlay) => overlay.column), [0, 1]);
-
-      session.emitStdout('ls');
-      await Future<void>.delayed(Duration.zero);
-      expect(controller.overlays, isEmpty);
-
-      controller.dispose();
-    });
-
-    test(
-      'shows predictive overlays before the first RTT sample',
-      () async {
-        final session = FakePredictiveTerminalSession(smoothedRtt: null);
-        final controller = TerminalSessionController(
-          host: buildHost('predict-no-rtt'),
-          repository: ImmediateTerminalRepository(session),
-          predictiveEchoEnabled: true,
-        );
-
-        await controller.connect();
-        controller.sendText('x');
-
-        expect(controller.overlays.map((overlay) => overlay.text).join(), 'x');
-
-        controller.dispose();
-      },
-    );
-
-    test('leaves predictive echo disabled by default', () async {
-      final session = FakePredictiveTerminalSession();
-      final controller = TerminalSessionController(
-        host: buildHost('predict-default-off'),
-        repository: ImmediateTerminalRepository(session),
-      );
-
-      await controller.connect();
-      controller.sendText('x');
-
-      expect(session.sent.map(String.fromCharCodes), ['x']);
-      expect(controller.predictiveEchoEnabled, isFalse);
-      expect(controller.overlays, isEmpty);
-
-      controller.dispose();
-    });
-
-    test(
-      'hides predictive cells once confirmed output reaches the buffer',
-      () async {
-        final session = FakePredictiveTerminalSession();
-        final controller = TerminalSessionController(
-          host: buildHost('predict-confirmed'),
-          repository: ImmediateTerminalRepository(session),
-          predictiveEchoEnabled: true,
-        );
-
-        await controller.connect();
-        controller.sendText('l');
-        controller.sendText('s');
-        expect(controller.overlays.map((overlay) => overlay.text).join(), 'ls');
-
-        session.emitStdout('l');
-        await Future<void>.delayed(Duration.zero);
-        expect(controller.overlays.map((overlay) => overlay.text).join(), 's');
-
-        session.emitStdout('s');
-        await Future<void>.delayed(Duration.zero);
-        expect(controller.overlays, isEmpty);
-
-        controller.dispose();
-      },
-    );
-
-    test(
-      'clears stale predictive cells once output cursor passes them',
-      () async {
-        final session = FakePredictiveTerminalSession();
-        final controller = TerminalSessionController(
-          host: buildHost('predict-stale'),
-          repository: ImmediateTerminalRepository(session),
-          predictiveEchoEnabled: true,
-        );
-
-        await controller.connect();
-        controller.sendText('a');
-        controller.sendText('b');
-        expect(controller.overlays.map((overlay) => overlay.text).join(), 'ab');
-
-        session.emitStdout('xy');
-        await Future<void>.delayed(Duration.zero);
-        expect(controller.overlays, isEmpty);
-
-        controller.dispose();
-      },
-    );
-
-    test('predicts backspace over confirmed terminal text', () async {
-      final session = FakePredictiveTerminalSession();
-      final controller = TerminalSessionController(
-        host: buildHost('predict-backspace'),
-        repository: ImmediateTerminalRepository(session),
-        predictiveEchoEnabled: true,
-      );
-
-      await controller.connect();
-      controller.sendText('abc');
-      session.emitStdout('abc');
-      await Future<void>.delayed(Duration.zero);
-
-      controller.sendKey(TerminalKey.backspace);
-
-      expect(session.sent.map(String.fromCharCodes), ['abc', '\x7f']);
-      expect(controller.overlays, hasLength(1));
-      expect(controller.overlays.single.column, 2);
-      expect(controller.overlays.single.text, isEmpty);
-      expect(controller.overlays.single.erase, isTrue);
 
       controller.dispose();
     });
@@ -525,21 +333,8 @@ void main() {
       expect(controller.sentControlKeys, [TerminalKey.keyA]);
     });
 
-    testWidgets('snippets key sends host, global, and password entries', (
-      tester,
-    ) async {
-      final controller = _RecordingTerminalSessionController(
-        host: buildHost('snippets').copyWith(
-          password: 'secret-password',
-          snippets: const [
-            TerminalSnippet(
-              id: 'host-snippet',
-              label: 'Host deploy',
-              text: 'deploy host',
-            ),
-          ],
-        ),
-      );
+    testWidgets('snippets key sends the global snippets', (tester) async {
+      final controller = _RecordingTerminalSessionController();
       final focusNode = FocusNode();
       addTearDown(focusNode.dispose);
       addTearDown(controller.dispose);
@@ -582,22 +377,8 @@ void main() {
 
       await _openSnippetsMenu(tester);
       await tester.pumpAndSettle();
-      await tester.tap(find.text('Host deploy'));
-      expect(controller.sentText, ['deploy host\r']);
-
-      await _openSnippetsMenu(tester);
-      await tester.pumpAndSettle();
       await tester.tap(find.text('Global ls'));
-      expect(controller.sentText, ['deploy host\r', 'ls -la']);
-
-      await _openSnippetsMenu(tester);
-      await tester.pumpAndSettle();
-      await tester.tap(find.text('Password'));
-      expect(controller.sentText, [
-        'deploy host\r',
-        'ls -la',
-        'secret-password',
-      ]);
+      expect(controller.sentText, ['ls -la']);
     });
 
     testWidgets('tmux scroll key enters scrollback mode', (tester) async {
@@ -667,7 +448,6 @@ void main() {
               fontFamily: 'monospace',
               fontSize: 14,
               onFontSizeChanged: (_) {},
-              predictiveEchoEnabled: false,
               terminalMouseInput: false,
               focusNode: focusNode,
               tmuxScrollMode: true,
@@ -713,37 +493,13 @@ void main() {
       expect(keyboard.ctrl, isFalse);
     });
 
-    test('can disable predictive overlays while keeping input', () async {
-      final session = FakePredictiveTerminalSession();
-      final controller = TerminalSessionController(
-        host: buildHost('predict-off'),
-        repository: ImmediateTerminalRepository(session),
-      );
-
-      await controller.connect();
-      controller.sendText('l');
-      controller.sendText('s');
-
-      expect(session.sent.map(String.fromCharCodes), ['l', 's']);
-      expect(controller.overlays, isEmpty);
-
-      controller.predictiveEchoEnabled = true;
-      controller.sendText('!');
-      expect(controller.overlays.map((overlay) => overlay.text).join(), '!');
-
-      controller.predictiveEchoEnabled = false;
-      expect(controller.overlays, isEmpty);
-
-      controller.dispose();
-    });
-
     test(
       'deduplicates iOS enter events delivered through two input paths',
       () async {
         debugDefaultTargetPlatformOverride = TargetPlatform.iOS;
         addTearDown(() => debugDefaultTargetPlatformOverride = null);
 
-        final session = FakePredictiveTerminalSession();
+        final session = TrackableTerminalSession();
         final controller = TerminalSessionController(
           host: buildHost('ios-enter'),
           repository: ImmediateTerminalRepository(session),
@@ -764,7 +520,7 @@ void main() {
         debugDefaultTargetPlatformOverride = TargetPlatform.iOS;
         addTearDown(() => debugDefaultTargetPlatformOverride = null);
 
-        final session = FakePredictiveTerminalSession();
+        final session = TrackableTerminalSession();
         final controller = TerminalSessionController(
           host: buildHost('ios-mixed-enter'),
           repository: ImmediateTerminalRepository(session),
@@ -780,7 +536,7 @@ void main() {
     );
 
     test('normalizes enter key output to the configured sequence', () async {
-      final session = FakePredictiveTerminalSession();
+      final session = TrackableTerminalSession();
       final controller = TerminalSessionController(
         host: buildHost('enter-sequence'),
         repository: ImmediateTerminalRepository(session),
@@ -795,7 +551,7 @@ void main() {
     });
 
     test('normalizes raw LF enter output to the configured sequence', () async {
-      final session = FakePredictiveTerminalSession();
+      final session = TrackableTerminalSession();
       final controller = TerminalSessionController(
         host: buildHost('enter-lf'),
         repository: ImmediateTerminalRepository(session),
@@ -809,633 +565,17 @@ void main() {
     });
   });
 
-  group('OpenSSH security key signer', () {
-    test(
-      'security key PIN prompts use the latest registered handler',
-      () async {
-        Future<String?> first(SecurityKeyPinRequest request) async => 'first';
-        Future<String?> second(SecurityKeyPinRequest request) async {
-          expect(request.retriesRemaining, 2);
-          return 'second';
-        }
-
-        SecurityKeyInteraction.instance.registerPinPrompt(first);
-        SecurityKeyInteraction.instance.registerPinPrompt(second);
-        addTearDown(() {
-          SecurityKeyInteraction.instance.unregisterPinPrompt(second);
-          SecurityKeyInteraction.instance.unregisterPinPrompt(first);
-        });
-
-        expect(
-          await SecurityKeyInteraction.instance.requestPin(retriesRemaining: 2),
-          'second',
-        );
-
-        SecurityKeyInteraction.instance.unregisterPinPrompt(second);
-        expect(await SecurityKeyInteraction.instance.requestPin(), 'first');
-      },
-    );
-
-    test('converts CTAP ECDSA assertion into OpenSSH sk signature', () async {
-      final device = FakeCtapDevice(
-        signature: const [0x30, 0x06, 0x02, 0x01, 0x05, 0x02, 0x01, 0x07],
-        authData: [...List<int>.filled(32, 0), 0x01, 0x00, 0x00, 0x00, 0x09],
-      );
-      final signer = OpenSshSecurityKeySigner(openDevice: () async => device);
-      final keyPair = signer.attach([
-        OpenSSHSecurityKeyEcdsaKeyPair(
-          q: Uint8List.fromList([0x04, ...List<int>.filled(64, 0x01)]),
-          application: 'ssh:',
-          flags: 0x01,
-          keyHandle: Uint8List.fromList([0xAA, 0xBB]),
-          reserved: '',
-        ),
-      ]).single;
-
-      final signature = await keyPair.signAsync(Uint8List.fromList([1, 2, 3]));
-
-      expect(signature, isA<SSHSecurityKeyEcdsaSignature>());
-      final skSignature = signature as SSHSecurityKeyEcdsaSignature;
-      expect(skSignature.r, BigInt.from(5));
-      expect(skSignature.s, BigInt.from(7));
-      expect(skSignature.flags, 0x01);
-      expect(skSignature.counter, 9);
-
-      expect(device.commands, hasLength(2));
-      expect(isSilentProbe(device.commands.first), isTrue);
-      expect(allowedCredentialIdOf(device.commands.first), [0xAA, 0xBB]);
-
-      final request =
-          cbor.decode(device.commands.last.sublist(1)).toObject() as Map;
-      final allowList =
-          request[GetAssertionRequest.allowListIdx] as List<Object?>;
-      final allowedCredential = allowList.single as Map<Object?, Object?>;
-      expect(device.commands.last.first, Ctap2Commands.getAssertion.value);
-      expect(isSilentProbe(device.commands.last), isFalse);
-      expect(request[GetAssertionRequest.rpIdIdx], 'ssh:');
-      expect(
-        request[GetAssertionRequest.clientDataHashIdx],
-        crypto.sha256.convert([1, 2, 3]).bytes,
-      );
-      expect(allowedCredential['id'], [0xAA, 0xBB]);
-    });
-
-    test('converts CTAP Ed25519 assertion into OpenSSH sk signature', () async {
-      final rawSignature = List<int>.generate(64, (index) => index);
-      final device = FakeCtapDevice(
-        signature: rawSignature,
-        authData: [...List<int>.filled(32, 0), 0x05, 0x00, 0x00, 0x00, 0x0A],
-      );
-      final signer = OpenSshSecurityKeySigner(openDevice: () async => device);
-      final keyPair = signer.attach([
-        OpenSSHSecurityKeyEd25519KeyPair(
-          publicKey: Uint8List.fromList(List<int>.filled(32, 0x01)),
-          application: 'ssh:',
-          flags: 0x01,
-          keyHandle: Uint8List.fromList([0xCC, 0xDD]),
-          reserved: '',
-        ),
-      ]).single;
-
-      final signature = await keyPair.signAsync(Uint8List.fromList([4, 5, 6]));
-
-      expect(signature, isA<SSHSecurityKeyEd25519Signature>());
-      final skSignature = signature as SSHSecurityKeyEd25519Signature;
-      expect(skSignature.signature, rawSignature);
-      expect(skSignature.flags, 0x05);
-      expect(skSignature.counter, 10);
-    });
-
-    test('skips to the sibling stub held by the presented key', () async {
-      final authData = [
-        ...List<int>.filled(32, 0),
-        0x01,
-        0x00,
-        0x00,
-        0x00,
-        0x09,
-      ];
-      final device = FakeCtapDevice(
-        signature: List<int>.generate(64, (index) => index),
-        authData: authData,
-        respond: (command) => allowedCredentialIdOf(command).first == 0xAA
-            ? CtapResponse(CtapStatusCode.ctap2ErrNoCredentials.value, const [])
-            : null,
-      );
-      var opens = 0;
-      final messages = <String>[];
-      final signer = OpenSshSecurityKeySigner(
-        openDevice: () async {
-          opens++;
-          return device;
-        },
-        onStatus: messages.add,
-      );
-      final missingKey = OpenSSHSecurityKeyEd25519KeyPair(
-        publicKey: Uint8List.fromList(List<int>.filled(32, 3)),
-        application: 'ssh:',
-        flags: 0x01,
-        keyHandle: Uint8List.fromList([0xAA]),
-        reserved: '',
-      );
-      final presentKey = OpenSSHSecurityKeyEd25519KeyPair(
-        publicKey: Uint8List.fromList(List<int>.filled(32, 4)),
-        application: 'ssh:',
-        flags: 0x01,
-        keyHandle: Uint8List.fromList([0xBB]),
-        reserved: '',
-      );
-      final attached = signer.attach(
-        [missingKey, presentKey],
-        labels: ['work', 'backup'],
-      );
-
-      Object? error;
-      try {
-        await attached.first.signAsync(Uint8List.fromList([1, 2, 3]));
-      } catch (caught) {
-        error = caught;
-      }
-
-      expect(error, isA<SSHSecurityKeyNotPresentError>());
-      expect(
-        (error as SSHSecurityKeyNotPresentError).preferredPublicKey,
-        presentKey.toPublicKey().encode(),
-      );
-      expect(opens, 1);
-      expect(
-        messages,
-        contains('This security key holds "backup". Switching to it...'),
-      );
-
-      final signature = await attached.last.signAsync(
-        Uint8List.fromList([1, 2, 3]),
-      );
-      expect(signature, isA<SSHSecurityKeyEd25519Signature>());
-      expect(opens, 2);
-
-      await expectLater(
-        Future.sync(
-          () => attached.first.signAsync(Uint8List.fromList([1, 2, 3])),
-        ),
-        throwsA(isA<SSHSecurityKeyNotPresentError>()),
-      );
-      expect(opens, 2);
-    });
-
-    test('signs normally when the key rejects silent probes', () async {
-      final device = FakeCtapDevice(
-        signature: List<int>.generate(64, (index) => index),
-        authData: [...List<int>.filled(32, 0), 0x01, 0x00, 0x00, 0x00, 0x09],
-        respond: (command) => isSilentProbe(command)
-            ? CtapResponse(
-                CtapStatusCode.ctap2ErrUnsupportedOption.value,
-                const [],
-              )
-            : null,
-      );
-      final signer = OpenSshSecurityKeySigner(openDevice: () async => device);
-      final keyPair = signer.attach([
-        OpenSSHSecurityKeyEd25519KeyPair(
-          publicKey: Uint8List.fromList(List<int>.filled(32, 3)),
-          application: 'ssh:',
-          flags: 0x01,
-          keyHandle: Uint8List.fromList([0xAA]),
-          reserved: '',
-        ),
-      ]).single;
-
-      final signature = await keyPair.signAsync(Uint8List.fromList([7, 8]));
-
-      expect(signature, isA<SSHSecurityKeyEd25519Signature>());
-      expect(device.commands, hasLength(2));
-      expect(isSilentProbe(device.commands.first), isTrue);
-      expect(isSilentProbe(device.commands.last), isFalse);
-    });
-
-    test('reports a mismatch when the real assertion is refused', () async {
-      final device = FakeCtapDevice(
-        signature: const [],
-        authData: const [],
-        respond: (command) => isSilentProbe(command)
-            ? CtapResponse(
-                CtapStatusCode.ctap2ErrUnsupportedOption.value,
-                const [],
-              )
-            : CtapResponse(
-                CtapStatusCode.ctap2ErrNoCredentials.value,
-                const [],
-              ),
-      );
-      final signer = OpenSshSecurityKeySigner(openDevice: () async => device);
-      final keyPair = signer
-          .attach(
-            [
-              OpenSSHSecurityKeyEd25519KeyPair(
-                publicKey: Uint8List.fromList(List<int>.filled(32, 3)),
-                application: 'ssh:',
-                flags: 0x01,
-                keyHandle: Uint8List.fromList([0xAA]),
-                reserved: '',
-              ),
-            ],
-            labels: ['solo'],
-          )
-          .single;
-
-      await expectLater(
-        Future.sync(() => keyPair.signAsync(Uint8List.fromList([1]))),
-        throwsA(isA<SSHSecurityKeyNotPresentError>()),
-      );
-    });
-
-    test('switches to the presented key before asking for a PIN', () async {
-      final device = FakeCtapDevice(
-        signature: List<int>.generate(64, (index) => index),
-        authData: [...List<int>.filled(32, 0), 0x05, 0x00, 0x00, 0x00, 0x09],
-        respond: (command) =>
-            isGetAssertion(command) &&
-                allowedCredentialIdOf(command).first == 0xAA
-            ? CtapResponse(CtapStatusCode.ctap2ErrNoCredentials.value, const [])
-            : null,
-      );
-      var pinPrompts = 0;
-      final messages = <String>[];
-      final signer = OpenSshSecurityKeySigner(
-        openDevice: () async => device,
-        onStatus: messages.add,
-        onPinRequest: ({int? retriesRemaining}) async {
-          pinPrompts++;
-          return '123456';
-        },
-      );
-      final missingKey = OpenSSHSecurityKeyEd25519KeyPair(
-        publicKey: Uint8List.fromList(List<int>.filled(32, 3)),
-        application: 'ssh:',
-        flags: 0x05,
-        keyHandle: Uint8List.fromList([0xAA]),
-        reserved: '',
-      );
-      final presentKey = OpenSSHSecurityKeyEd25519KeyPair(
-        publicKey: Uint8List.fromList(List<int>.filled(32, 4)),
-        application: 'ssh:',
-        flags: 0x05,
-        keyHandle: Uint8List.fromList([0xBB]),
-        reserved: '',
-      );
-      final attached = signer.attach(
-        [missingKey, presentKey],
-        labels: ['work', 'backup'],
-      );
-
-      Object? error;
-      try {
-        await attached.first.signAsync(Uint8List.fromList([1, 2, 3]));
-      } catch (caught) {
-        error = caught;
-      }
-
-      expect(error, isA<SSHSecurityKeyNotPresentError>());
-      expect(
-        (error as SSHSecurityKeyNotPresentError).preferredPublicKey,
-        presentKey.toPublicKey().encode(),
-      );
-      expect(pinPrompts, 0);
-      expect(
-        messages,
-        contains('This security key holds "backup". Switching to it...'),
-      );
-
-      final signature = await attached.last.signAsync(
-        Uint8List.fromList([1, 2, 3]),
-      );
-      expect(signature, isA<SSHSecurityKeyEd25519Signature>());
-      expect(pinPrompts, 1);
-      final finalAssertion = device.commands
-          .where(
-            (command) => isGetAssertion(command) && !isSilentProbe(command),
-          )
-          .last;
-      expect(assertionPinAuthOf(finalAssertion), isNotNull);
-    });
-
-    test(
-      'reuses the PIN when switching between verify-required keys',
-      () async {
-        final device = FakeCtapDevice(
-          signature: List<int>.generate(64, (index) => index),
-          authData: [...List<int>.filled(32, 0), 0x05, 0x00, 0x00, 0x00, 0x09],
-          respond: (command) {
-            if (!isGetAssertion(command)) {
-              return null;
-            }
-            if (isSilentProbe(command) && assertionPinAuthOf(command) == null) {
-              return CtapResponse(
-                CtapStatusCode.ctap2ErrNoCredentials.value,
-                const [],
-              );
-            }
-            if (allowedCredentialIdOf(command).first == 0xAA) {
-              return CtapResponse(
-                CtapStatusCode.ctap2ErrNoCredentials.value,
-                const [],
-              );
-            }
-            return null;
-          },
-        );
-        var pinPrompts = 0;
-        final signer = OpenSshSecurityKeySigner(
-          openDevice: () async => device,
-          onPinRequest: ({int? retriesRemaining}) async {
-            pinPrompts++;
-            return '123456';
-          },
-        );
-        final missingKey = OpenSSHSecurityKeyEd25519KeyPair(
-          publicKey: Uint8List.fromList(List<int>.filled(32, 3)),
-          application: 'ssh:',
-          flags: 0x05,
-          keyHandle: Uint8List.fromList([0xAA]),
-          reserved: '',
-        );
-        final presentKey = OpenSSHSecurityKeyEd25519KeyPair(
-          publicKey: Uint8List.fromList(List<int>.filled(32, 4)),
-          application: 'ssh:',
-          flags: 0x05,
-          keyHandle: Uint8List.fromList([0xBB]),
-          reserved: '',
-        );
-        final attached = signer.attach(
-          [missingKey, presentKey],
-          labels: ['work', 'backup'],
-        );
-
-        Object? error;
-        try {
-          await attached.first.signAsync(Uint8List.fromList([1, 2, 3]));
-        } catch (caught) {
-          error = caught;
-        }
-
-        expect(error, isA<SSHSecurityKeyNotPresentError>());
-        expect(
-          (error as SSHSecurityKeyNotPresentError).preferredPublicKey,
-          presentKey.toPublicKey().encode(),
-        );
-        expect(pinPrompts, 1);
-
-        final signature = await attached.last.signAsync(
-          Uint8List.fromList([1, 2, 3]),
-        );
-        expect(signature, isA<SSHSecurityKeyEd25519Signature>());
-        expect(pinPrompts, 1);
-        expect(device.pinTokenGrants, 2);
-      },
-    );
-
-    test('re-prompts when the cached PIN is rejected', () async {
-      final device = FakeCtapDevice(
-        signature: List<int>.generate(64, (index) => index),
-        authData: [...List<int>.filled(32, 0), 0x05, 0x00, 0x00, 0x00, 0x09],
-      );
-      final promptedRetries = <int?>[];
-      final signer = OpenSshSecurityKeySigner(
-        openDevice: () async => device,
-        onPinRequest: ({int? retriesRemaining}) async {
-          promptedRetries.add(retriesRemaining);
-          return '123456';
-        },
-      );
-      final keyPair = signer.attach([
-        OpenSSHSecurityKeyEd25519KeyPair(
-          publicKey: Uint8List.fromList(List<int>.filled(32, 3)),
-          application: 'ssh:',
-          flags: 0x05,
-          keyHandle: Uint8List.fromList([0xAA]),
-          reserved: '',
-        ),
-      ]).single;
-
-      await keyPair.signAsync(Uint8List.fromList([1, 2, 3]));
-      expect(promptedRetries, hasLength(1));
-
-      device.rejectPinChecks = 1;
-      final signature = await keyPair.signAsync(Uint8List.fromList([4, 5]));
-      expect(signature, isA<SSHSecurityKeyEd25519Signature>());
-      expect(promptedRetries, hasLength(2));
-      expect(promptedRetries.last, 8);
-    });
-
-    test('key selection prompts fall back to null without a handler', () async {
-      expect(
-        await SecurityKeyInteraction.instance.requestKeySelection(['a', 'b']),
-        isNull,
-      );
-
-      Future<int?> handler(SecurityKeySelectionRequest request) async {
-        expect(request.labels, ['a', 'b']);
-        return 1;
-      }
-
-      SecurityKeyInteraction.instance.registerSelectionPrompt(handler);
-      addTearDown(
-        () =>
-            SecurityKeyInteraction.instance.unregisterSelectionPrompt(handler),
-      );
-
-      final selection = await SecurityKeyInteraction.instance
-          .requestKeySelection(['a', 'b']);
-      expect(selection?.index, 1);
-    });
-
-    test('asks which key to use and signs only with the selection', () async {
-      final device = FakeCtapDevice(
-        signature: List<int>.generate(64, (index) => index),
-        authData: [...List<int>.filled(32, 0), 0x01, 0x00, 0x00, 0x00, 0x09],
-      );
-      var opens = 0;
-      var selectorCalls = 0;
-      final signer = OpenSshSecurityKeySigner(
-        openDevice: () async {
-          opens++;
-          return device;
-        },
-        onKeySelect: (labels) async {
-          selectorCalls++;
-          expect(labels, ['work', 'backup']);
-          return const SecurityKeySelection(1);
-        },
-      );
-      final workKey = OpenSSHSecurityKeyEd25519KeyPair(
-        publicKey: Uint8List.fromList(List<int>.filled(32, 3)),
-        application: 'ssh:',
-        flags: 0x01,
-        keyHandle: Uint8List.fromList([0xAA]),
-        reserved: '',
-      );
-      final backupKey = OpenSSHSecurityKeyEd25519KeyPair(
-        publicKey: Uint8List.fromList(List<int>.filled(32, 4)),
-        application: 'ssh:',
-        flags: 0x01,
-        keyHandle: Uint8List.fromList([0xBB]),
-        reserved: '',
-      );
-      final attached = signer.attach(
-        [workKey, backupKey],
-        labels: ['work', 'backup'],
-      );
-
-      Object? error;
-      try {
-        await attached.first.signAsync(Uint8List.fromList([1, 2, 3]));
-      } catch (caught) {
-        error = caught;
-      }
-
-      expect(error, isA<SSHSecurityKeyNotPresentError>());
-      expect(
-        (error as SSHSecurityKeyNotPresentError).preferredPublicKey,
-        backupKey.toPublicKey().encode(),
-      );
-      expect(opens, 0);
-      expect(selectorCalls, 1);
-
-      final signature = await attached.last.signAsync(
-        Uint8List.fromList([1, 2, 3]),
-      );
-      expect(signature, isA<SSHSecurityKeyEd25519Signature>());
-      expect(opens, 1);
-      expect(selectorCalls, 1);
-      for (final command in device.commands.where(isGetAssertion)) {
-        expect(allowedCredentialIdOf(command), [0xBB]);
-      }
-    });
-
-    test('cancelling the key picker stops authentication', () async {
-      var opens = 0;
-      final messages = <String>[];
-      final signer = OpenSshSecurityKeySigner(
-        openDevice: () async {
-          opens++;
-          throw StateError('device should not be opened');
-        },
-        onStatus: messages.add,
-        onKeySelect: (labels) async => const SecurityKeySelection(null),
-      );
-      final attached = signer.attach(
-        [
-          OpenSSHSecurityKeyEd25519KeyPair(
-            publicKey: Uint8List.fromList(List<int>.filled(32, 3)),
-            application: 'ssh:',
-            flags: 0x01,
-            keyHandle: Uint8List.fromList([0xAA]),
-            reserved: '',
-          ),
-          OpenSSHSecurityKeyEd25519KeyPair(
-            publicKey: Uint8List.fromList(List<int>.filled(32, 4)),
-            application: 'ssh:',
-            flags: 0x01,
-            keyHandle: Uint8List.fromList([0xBB]),
-            reserved: '',
-          ),
-        ],
-        labels: ['work', 'backup'],
-      );
-
-      await expectLater(
-        Future.sync(() => attached.first.signAsync(Uint8List.fromList([1]))),
-        throwsA(isA<StateError>()),
-      );
-      expect(opens, 0);
-      expect(messages, contains('Security key selection was cancelled.'));
-    });
-
-    test('retries when the presented key is not the selected one', () async {
-      final device = FakeCtapDevice(
-        signature: const [],
-        authData: const [],
-        respond: (command) => isGetAssertion(command)
-            ? CtapResponse(CtapStatusCode.ctap2ErrNoCredentials.value, const [])
-            : null,
-      );
-      var opens = 0;
-      final messages = <String>[];
-      final signer = OpenSshSecurityKeySigner(
-        openDevice: () async {
-          opens++;
-          return device;
-        },
-        onStatus: messages.add,
-        onKeySelect: (labels) async => const SecurityKeySelection(1),
-      );
-      final attached = signer.attach(
-        [
-          OpenSSHSecurityKeyEd25519KeyPair(
-            publicKey: Uint8List.fromList(List<int>.filled(32, 3)),
-            application: 'ssh:',
-            flags: 0x01,
-            keyHandle: Uint8List.fromList([0xAA]),
-            reserved: '',
-          ),
-          OpenSSHSecurityKeyEd25519KeyPair(
-            publicKey: Uint8List.fromList(List<int>.filled(32, 4)),
-            application: 'ssh:',
-            flags: 0x01,
-            keyHandle: Uint8List.fromList([0xBB]),
-            reserved: '',
-          ),
-        ],
-        labels: ['work', 'backup'],
-      );
-
-      await expectLater(
-        Future.sync(() => attached.last.signAsync(Uint8List.fromList([1]))),
-        throwsA(isA<SSHSecurityKeyNotPresentError>()),
-      );
-      expect(opens, 3);
-      expect(
-        messages,
-        contains(
-          'That security key does not hold "backup". Present "backup" '
-          'instead.',
-        ),
-      );
-      expect(
-        messages,
-        contains('The presented security key does not hold "backup".'),
-      );
-    });
-
-    test('describes cancellation and timeout NFC codes', () {
-      expect(
-        describeSshConnectionError(
-          PlatformException(code: '409', message: 'SessionCanceled'),
-        ),
-        'Security key authentication was cancelled.',
-      );
-      expect(
-        describeSshConnectionError(
-          PlatformException(code: '408', message: 'SessionTimeOut'),
-        ),
-        'The NFC prompt timed out before a security key was read.',
-      );
-    });
-  });
-
   group('SshClientFactory bastion references', () {
-    const jump = SavedHost(
+    const jump = RoomTarget(
       id: 'jump',
       name: 'Jump',
       host: 'jump.example.com',
       port: 2222,
       username: 'jumper',
-      authMethod: SshAuthMethod.password,
-      password: 'pw',
-      forwardAgent: true,
+      privateKey: 'jump-key',
     );
 
-    test('resolves a saved machine and clears its own bastion', () {
+    test('resolves a referenced machine and clears its own bastion', () {
       final factory = SshClientFactory(
         NoopVerifier(),
         resolveBastionHost: (id) => id == 'jump' ? jump : null,
@@ -1449,7 +589,6 @@ void main() {
       expect(profile?.username, 'jumper');
       expect(profile?.bastionHostId, isEmpty);
       expect(profile?.hasBastion, isFalse);
-      expect(profile?.forwardAgent, isFalse);
     });
 
     test('throws when the referenced machine is missing', () {
@@ -1511,320 +650,6 @@ void main() {
       );
 
       expect(fingerprint, 'SHA256:abc');
-    });
-  });
-
-  group('SshClientFactory hardware key identities', () {
-    test('rejects security key stubs for private key auth', () {
-      final factory = SshClientFactory(
-        NoopVerifier(),
-        keyPairParser: (_, _) => [
-          OpenSSHSecurityKeyEd25519KeyPair(
-            publicKey: Uint8List.fromList(List<int>.filled(32, 3)),
-            application: 'ssh:',
-            flags: 0x01,
-            keyHandle: Uint8List.fromList([0xAA]),
-            reserved: '',
-          ),
-        ],
-      );
-
-      expect(
-        () => factory.identitiesForTesting(
-          const SavedHost(
-            id: 'id',
-            name: 'Host',
-            host: 'example.com',
-            port: 22,
-            username: 'root',
-            authMethod: SshAuthMethod.privateKey,
-            privateKey: 'openssh sk key',
-          ),
-        ),
-        throwsA(isA<AppFailure>()),
-      );
-    });
-
-    test('rejects normal private keys for hardware key auth', () {
-      final factory = SshClientFactory(
-        NoopVerifier(),
-        keyPairParser: (_, _) => [
-          OpenSSHEd25519KeyPair(
-            Uint8List.fromList(List<int>.filled(32, 1)),
-            Uint8List.fromList(List<int>.filled(64, 2)),
-            'normal key',
-          ),
-        ],
-      );
-
-      expect(
-        () => factory.identitiesForTesting(
-          const SavedHost(
-            id: 'id',
-            name: 'Host',
-            host: 'example.com',
-            port: 22,
-            username: 'root',
-            authMethod: SshAuthMethod.hardwareKey,
-            privateKey: 'normal openssh key',
-          ),
-        ),
-        throwsA(isA<AppFailure>()),
-      );
-    });
-
-    test('keeps only security key pairs for hardware key auth', () {
-      final factory = SshClientFactory(
-        NoopVerifier(),
-        keyPairParser: (_, _) => [
-          OpenSSHEd25519KeyPair(
-            Uint8List.fromList(List<int>.filled(32, 1)),
-            Uint8List.fromList(List<int>.filled(64, 2)),
-            'normal key',
-          ),
-          OpenSSHSecurityKeyEd25519KeyPair(
-            publicKey: Uint8List.fromList(List<int>.filled(32, 3)),
-            application: 'ssh:',
-            flags: 0x01,
-            keyHandle: Uint8List.fromList([0xAA]),
-            reserved: '',
-          ),
-        ],
-      );
-
-      final identities = factory.identitiesForTesting(
-        const SavedHost(
-          id: 'id',
-          name: 'Host',
-          host: 'example.com',
-          port: 22,
-          username: 'root',
-          authMethod: SshAuthMethod.hardwareKey,
-          privateKey: 'openssh sk key',
-        ),
-      );
-
-      expect(identities, hasLength(1));
-      expect(identities!.single, isA<OpenSSHSecurityKeyPair>());
-    });
-
-    test('builds one identity per hardware key entry', () {
-      final parsedPassphrases = <String, String?>{};
-      final factory = SshClientFactory(
-        NoopVerifier(),
-        keyPairParser: (pem, passphrase) {
-          parsedPassphrases[pem] = passphrase;
-          final marker = pem.codeUnitAt(pem.length - 1);
-          return [
-            OpenSSHSecurityKeyEd25519KeyPair(
-              publicKey: Uint8List.fromList(List<int>.filled(32, marker)),
-              application: 'ssh:',
-              flags: 0x01,
-              keyHandle: Uint8List.fromList([marker]),
-              reserved: '',
-            ),
-          ];
-        },
-      );
-
-      final identities = factory.identitiesForTesting(
-        const SavedHost(
-          id: 'id',
-          name: 'Host',
-          host: 'example.com',
-          port: 22,
-          username: 'root',
-          authMethod: SshAuthMethod.hardwareKey,
-          hardwareKeys: [
-            HardwareKeyEntry(id: 'a', privateKey: 'stub-a', label: 'work'),
-            HardwareKeyEntry(id: 'b', privateKey: 'stub-b', passphrase: 'pw'),
-          ],
-        ),
-      );
-
-      expect(identities, hasLength(2));
-      expect(identities, everyElement(isA<OpenSSHSecurityKeyPair>()));
-      expect(parsedPassphrases['stub-a'], isNull);
-      expect(parsedPassphrases['stub-b'], 'pw');
-    });
-
-    test('names the offending entry when a stub is invalid', () {
-      final factory = SshClientFactory(
-        NoopVerifier(),
-        keyPairParser: (_, _) => [
-          OpenSSHEd25519KeyPair(
-            Uint8List.fromList(List<int>.filled(32, 1)),
-            Uint8List.fromList(List<int>.filled(64, 2)),
-            'normal key',
-          ),
-        ],
-      );
-
-      expect(
-        () => factory.identitiesForTesting(
-          const SavedHost(
-            id: 'id',
-            name: 'Host',
-            host: 'example.com',
-            port: 22,
-            username: 'root',
-            authMethod: SshAuthMethod.hardwareKey,
-            hardwareKeys: [
-              HardwareKeyEntry(id: 'a', privateKey: 'stub', label: 'backup'),
-            ],
-          ),
-        ),
-        throwsA(
-          isA<AppFailure>().having(
-            (failure) => failure.message,
-            'message',
-            contains('backup'),
-          ),
-        ),
-      );
-    });
-  });
-
-  group('SshClientFactory external auth', () {
-    test('uses only an ephemeral public key identity', () {
-      final factory = SshClientFactory(NoopVerifier());
-      const host = SavedHost(
-        id: 'id',
-        name: 'Host',
-        host: 'example.com',
-        port: 22,
-        username: 'root',
-        authMethod: SshAuthMethod.external,
-        forwardAgent: true,
-      );
-
-      final identities = factory.identitiesForTesting(host);
-
-      expect(identities, hasLength(1));
-      expect(identities!.single, isA<OpenSSHEd25519KeyPair>());
-      expect(factory.agentHandlerForTesting(host), isNull);
-      expect(factory.passwordRequestForTesting(host), isNull);
-      expect(factory.userInfoRequestForTesting(host), isNull);
-    });
-
-    test('can use pure none auth without an ephemeral identity', () {
-      final factory = SshClientFactory(NoopVerifier());
-      const host = SavedHost(
-        id: 'id',
-        name: 'Host',
-        host: 'example.com',
-        port: 22,
-        username: 'root',
-        authMethod: SshAuthMethod.external,
-        externalAuthOfferKey: false,
-        forwardAgent: true,
-      );
-
-      expect(factory.identitiesForTesting(host), isNull);
-      expect(factory.agentHandlerForTesting(host), isNull);
-      expect(factory.passwordRequestForTesting(host), isNull);
-      expect(factory.userInfoRequestForTesting(host), isNull);
-    });
-  });
-
-  group('SshClientFactory agent forwarding', () {
-    SshClientFactory privateKeyFactory() => SshClientFactory(
-      NoopVerifier(),
-      keyPairParser: (_, _) => [
-        OpenSSHEd25519KeyPair(
-          Uint8List.fromList(List<int>.filled(32, 1)),
-          Uint8List.fromList(List<int>.filled(64, 2)),
-          'normal key',
-        ),
-      ],
-    );
-
-    SshClientFactory hardwareKeyFactory() => SshClientFactory(
-      NoopVerifier(),
-      keyPairParser: (_, _) => [
-        OpenSSHSecurityKeyEd25519KeyPair(
-          publicKey: Uint8List.fromList(List<int>.filled(32, 3)),
-          application: 'ssh:',
-          flags: 0x01,
-          keyHandle: Uint8List.fromList([0xAA]),
-          reserved: '',
-        ),
-      ],
-    );
-
-    test('no handler for password auth', () {
-      final factory = privateKeyFactory();
-      expect(
-        factory.agentHandlerForTesting(
-          const SavedHost(
-            id: 'id',
-            name: 'Host',
-            host: 'example.com',
-            port: 22,
-            username: 'root',
-            authMethod: SshAuthMethod.password,
-            password: 'secret',
-            forwardAgent: true,
-          ),
-        ),
-        isNull,
-      );
-    });
-
-    test('no handler when forwarding disabled', () {
-      final factory = privateKeyFactory();
-      expect(
-        factory.agentHandlerForTesting(
-          const SavedHost(
-            id: 'id',
-            name: 'Host',
-            host: 'example.com',
-            port: 22,
-            username: 'root',
-            authMethod: SshAuthMethod.privateKey,
-            privateKey: 'normal openssh key',
-          ),
-        ),
-        isNull,
-      );
-    });
-
-    test('attaches key-pair agent for private key auth', () {
-      final factory = privateKeyFactory();
-      expect(
-        factory.agentHandlerForTesting(
-          const SavedHost(
-            id: 'id',
-            name: 'Host',
-            host: 'example.com',
-            port: 22,
-            username: 'root',
-            authMethod: SshAuthMethod.privateKey,
-            privateKey: 'normal openssh key',
-            forwardAgent: true,
-          ),
-        ),
-        isA<SSHKeyPairAgent>(),
-      );
-    });
-
-    test('attaches key-pair agent for hardware key auth', () {
-      final factory = hardwareKeyFactory();
-      expect(
-        factory.agentHandlerForTesting(
-          const SavedHost(
-            id: 'id',
-            name: 'Host',
-            host: 'example.com',
-            port: 22,
-            username: 'root',
-            authMethod: SshAuthMethod.hardwareKey,
-            privateKey: 'openssh sk key',
-            forwardAgent: true,
-          ),
-        ),
-        isA<SSHKeyPairAgent>(),
-      );
     });
   });
 
@@ -2164,7 +989,7 @@ void main() {
 }
 
 class _RecordingTerminalSessionController extends TerminalSessionController {
-  _RecordingTerminalSessionController({SavedHost? host})
+  _RecordingTerminalSessionController({RoomTarget? host})
     : super(
         host: host ?? buildHost('repeat'),
         repository: NoNetworkTerminalRepository(),

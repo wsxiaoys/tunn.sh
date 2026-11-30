@@ -1,4 +1,4 @@
-import 'package:conduit/features/hosts/data/dartssh2_ssh_key_service.dart';
+import 'package:conduit/features/room/data/dartssh2_ssh_key_service.dart';
 import 'package:conduit/features/room/data/secure_room_repository.dart';
 import 'package:conduit/features/room/domain/room_identity.dart';
 import 'package:flutter_test/flutter_test.dart';

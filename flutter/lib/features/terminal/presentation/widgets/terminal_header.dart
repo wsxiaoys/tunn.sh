@@ -34,7 +34,7 @@ class TerminalHeader extends StatelessWidget {
       child: Row(
         children: [
           IconButton(
-            tooltip: 'Machines',
+            tooltip: 'Room',
             color: foreground,
             icon: const Icon(Icons.arrow_back_rounded),
             onPressed: onBack,

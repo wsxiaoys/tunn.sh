@@ -1,9 +1,8 @@
 import 'dart:async';
 
-import 'package:conduit/core/presentation/system_navigation_insets.dart';
 import 'package:conduit/core/theme/app_palette.dart';
 import 'package:conduit/core/theme/terminal_appearance.dart';
-import 'package:conduit/features/hosts/domain/saved_host.dart';
+import 'package:conduit/features/room/domain/room_target.dart';
 import 'package:conduit/features/snippets/domain/terminal_snippet.dart';
 import 'package:conduit/features/terminal/presentation/terminal_session_controller.dart';
 import 'package:conduit_vt/conduit_vt.dart';
@@ -64,7 +63,6 @@ class TerminalKeyboardBar extends StatelessWidget {
           ),
           child: SafeArea(
             top: false,
-            bottom: shouldApplyBottomSafeArea(context),
             left: false,
             right: false,
             child: Column(
@@ -302,63 +300,25 @@ class TerminalKeyboardBar extends StatelessWidget {
   }
 
   List<PopupMenuEntry<_SnippetMenuItem>> _snippetMenuItems() {
-    final entries = <PopupMenuEntry<_SnippetMenuItem>>[];
-    void addSnippetGroup(String label, List<TerminalSnippet> snippets) {
-      final valid = snippets.where((snippet) => snippet.isValid).toList();
-      if (valid.isEmpty) {
-        return;
-      }
-      if (entries.isNotEmpty) {
-        entries.add(const PopupMenuDivider(height: 8));
-      }
-      entries.add(PopupMenuItem(enabled: false, child: Text(label)));
-      for (final snippet in valid) {
-        entries.add(
-          PopupMenuItem(
-            value: _SnippetMenuItem.snippet(snippet),
-            child: _SnippetMenuRow(snippet: snippet),
-          ),
-        );
-      }
+    final valid = globalSnippets
+        .where((snippet) => snippet.isValid)
+        .toList(growable: false);
+    if (valid.isEmpty) {
+      return const [
+        PopupMenuItem(enabled: false, child: Text('No snippets saved')),
+      ];
     }
-
-    addSnippetGroup('Host', controller.host.snippets);
-    addSnippetGroup('Global', globalSnippets);
-    if (controller.host.password.isNotEmpty) {
-      if (entries.isNotEmpty) {
-        entries.add(const PopupMenuDivider(height: 8));
-      }
-      entries.add(
+    return [
+      for (final snippet in valid)
         PopupMenuItem(
-          value: _SnippetMenuItem.password(controller.host.password),
-          child: const _SnippetMenuRow(
-            snippet: TerminalSnippet(
-              id: 'host-password',
-              label: 'Password',
-              text: '',
-              hidden: true,
-              submit: false,
-            ),
-          ),
+          value: _SnippetMenuItem(snippet),
+          child: _SnippetMenuRow(snippet: snippet),
         ),
-      );
-    }
-
-    if (entries.isEmpty) {
-      entries.add(
-        const PopupMenuItem(enabled: false, child: Text('No snippets saved')),
-      );
-    }
-    return entries;
+    ];
   }
 
   void _triggerSnippetMenuItem(_SnippetMenuItem item) {
-    switch (item) {
-      case _SnippetMenuSnippet(:final snippet):
-        _sendSnippet(snippet);
-      case _SnippetMenuPassword(:final password):
-        _sendText(password);
-    }
+    _sendSnippet(item.snippet);
   }
 
   void _sendSnippet(TerminalSnippet snippet) {
@@ -457,25 +417,10 @@ class TerminalKeyboardBar extends StatelessWidget {
   }
 }
 
-sealed class _SnippetMenuItem {
-  const _SnippetMenuItem();
-
-  factory _SnippetMenuItem.snippet(TerminalSnippet snippet) =
-      _SnippetMenuSnippet;
-
-  factory _SnippetMenuItem.password(String password) = _SnippetMenuPassword;
-}
-
-class _SnippetMenuSnippet extends _SnippetMenuItem {
-  const _SnippetMenuSnippet(this.snippet);
+class _SnippetMenuItem {
+  const _SnippetMenuItem(this.snippet);
 
   final TerminalSnippet snippet;
-}
-
-class _SnippetMenuPassword extends _SnippetMenuItem {
-  const _SnippetMenuPassword(this.password);
-
-  final String password;
 }
 
 class _SnippetMenuRow extends StatelessWidget {

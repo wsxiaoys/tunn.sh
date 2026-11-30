@@ -1,7 +1,7 @@
 import 'dart:async';
 
 import 'package:conduit/core/theme/terminal_appearance.dart';
-import 'package:conduit/features/hosts/domain/saved_host.dart';
+import 'package:conduit/features/room/domain/room_target.dart';
 import 'package:conduit/features/terminal/domain/network_connectivity.dart';
 import 'package:conduit/features/terminal/domain/ssh_terminal_repository.dart';
 import 'package:conduit/features/terminal/presentation/terminal_session_controller.dart';
@@ -52,7 +52,7 @@ class TerminalWorkspaceController extends ChangeNotifier {
     }
   }
 
-  TerminalSessionController open(SavedHost host) {
+  TerminalSessionController open(RoomTarget host) {
     final existingIndex = _sessions.indexWhere(
       (session) => session.host.id == host.id,
     );
@@ -66,7 +66,6 @@ class TerminalWorkspaceController extends ChangeNotifier {
       host: host,
       repository: _repository,
       connectivity: _connectivity,
-      predictiveEchoEnabled: host.predictiveEchoEnabled,
       enterSequence: _enterSequence,
     );
     session.addListener(notifyListeners);

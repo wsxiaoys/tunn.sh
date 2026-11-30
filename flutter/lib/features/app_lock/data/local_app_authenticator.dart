@@ -21,7 +21,7 @@ class LocalAppAuthenticator implements AppAuthenticator {
   Future<AppAuthenticationResult> authenticate() async {
     try {
       final authenticated = await _localAuthentication.authenticate(
-        localizedReason: 'Unlock tunn.sh to access saved SSH machines.',
+        localizedReason: 'Unlock tunn.sh to access your room.',
       );
       return authenticated
           ? AppAuthenticationResult.success

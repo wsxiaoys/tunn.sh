@@ -62,6 +62,7 @@ void main() {
   Widget wrap(
     RoomController controller, {
     ValueChanged<RoomNode>? onTerminal,
+    VoidCallback? onAppearance,
     NetcheckProbe? netcheckProbe,
   }) {
     return MaterialApp(
@@ -70,7 +71,7 @@ void main() {
         palette: AppPalette.catppuccin,
         onOpenTerminal: onTerminal ?? (_) {},
         onOpenFiles: (_) {},
-        onOpenMachines: () {},
+        onOpenAppearance: onAppearance ?? () {},
         onOpenTrustedKeys: () {},
         onLock: () {},
         netcheckProbe: netcheckProbe ??
@@ -186,6 +187,34 @@ void main() {
     expect(probe.relays, ['tunn.sh', 'tunn.sh']);
     expect(find.textContaining('you are meng'), findsOneWidget);
     expect(find.text('cone'), findsOneWidget);
+  });
+
+  testWidgets('the room menu offers Appearance, trusted keys, and lock',
+      (tester) async {
+    var appearanceOpened = 0;
+    final controller = await readyController(const [
+      RoomNode(name: 'laptop', online: true),
+    ]);
+
+    await tester.pumpWidget(
+      wrap(controller, onAppearance: () => appearanceOpened += 1),
+    );
+    await tester.pumpAndSettle();
+
+    await tester.tap(
+      find.byWidgetPredicate((widget) => widget is PopupMenuButton),
+    );
+    await tester.pumpAndSettle();
+
+    expect(find.text('Appearance'), findsOneWidget);
+    expect(find.text('Trusted host keys'), findsOneWidget);
+    expect(find.text('Lock'), findsOneWidget);
+    expect(find.text('Saved machines'), findsNothing);
+
+    await tester.tap(find.text('Appearance'));
+    await tester.pumpAndSettle();
+
+    expect(appearanceOpened, 1);
   });
 
   testWidgets('a node card carries no per-node NAT / edge toggle',

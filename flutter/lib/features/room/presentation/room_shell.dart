@@ -1,9 +1,8 @@
 import 'dart:async';
 
+import 'package:conduit/core/presentation/theme_sheet.dart';
 import 'package:conduit/core/theme/theme_controller.dart';
 import 'package:conduit/features/app_lock/presentation/app_lock_controller.dart';
-import 'package:conduit/features/hosts/presentation/hosts_controller.dart';
-import 'package:conduit/features/hosts/presentation/hosts_page.dart';
 import 'package:conduit/features/room/domain/room_info.dart';
 import 'package:conduit/features/room/presentation/onboarding_page.dart';
 import 'package:conduit/features/room/presentation/room_controller.dart';
@@ -29,7 +28,6 @@ import 'package:flutter/material.dart';
 class RoomShell extends StatefulWidget {
   const RoomShell({
     required this.roomController,
-    required this.hostsController,
     required this.terminalRepository,
     required this.workspaceController,
     required this.themeController,
@@ -43,7 +41,6 @@ class RoomShell extends StatefulWidget {
   });
 
   final RoomController roomController;
-  final HostsController hostsController;
   final SshTerminalRepository terminalRepository;
   final TerminalWorkspaceController workspaceController;
   final ThemeController themeController;
@@ -143,7 +140,7 @@ class _RoomShellState extends State<RoomShell> {
       palette: widget.themeController.palette,
       onOpenTerminal: _openTerminal,
       onOpenFiles: _openFiles,
-      onOpenMachines: _openMachines,
+      onOpenAppearance: _openAppearance,
       onOpenTrustedKeys: _openTrustedKeys,
       onLock: _lock,
     );
@@ -179,21 +176,10 @@ class _RoomShellState extends State<RoomShell> {
     );
   }
 
-  Future<void> _openMachines() async {
-    await Navigator.of(context).push(
-      MaterialPageRoute<void>(
-        builder: (_) => HostsPage(
-          hostsController: widget.hostsController,
-          lockController: widget.lockController,
-          terminalRepository: widget.terminalRepository,
-          workspaceController: widget.workspaceController,
-          themeController: widget.themeController,
-          hostKeyVerifier: widget.hostKeyVerifier,
-          sftpRepository: widget.sftpRepository,
-          uploadManifestRepository: widget.uploadManifestRepository,
-          fileExport: widget.fileExport,
-        ),
-      ),
+  Future<void> _openAppearance() async {
+    await showThemeSheet(
+      context: context,
+      controller: widget.themeController,
     );
   }
 

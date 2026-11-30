@@ -16,7 +16,7 @@ class RoomPage extends StatelessWidget {
     required this.palette,
     required this.onOpenTerminal,
     required this.onOpenFiles,
-    required this.onOpenMachines,
+    required this.onOpenAppearance,
     required this.onOpenTrustedKeys,
     required this.onLock,
     this.netcheckProbe = const IsolateNetcheckProbe(),
@@ -27,7 +27,7 @@ class RoomPage extends StatelessWidget {
   final AppPalette palette;
   final ValueChanged<RoomNode> onOpenTerminal;
   final ValueChanged<RoomNode> onOpenFiles;
-  final VoidCallback onOpenMachines;
+  final VoidCallback onOpenAppearance;
   final VoidCallback onOpenTrustedKeys;
   final VoidCallback onLock;
 
@@ -52,8 +52,8 @@ class RoomPage extends StatelessWidget {
             onSelected: (action) => _handleMenu(context, action),
             itemBuilder: (context) => const [
               PopupMenuItem(
-                value: _RoomMenuAction.machines,
-                child: Text('Saved machines'),
+                value: _RoomMenuAction.appearance,
+                child: Text('Appearance'),
               ),
               PopupMenuItem(
                 value: _RoomMenuAction.trustedKeys,
@@ -78,8 +78,8 @@ class RoomPage extends StatelessWidget {
 
   void _handleMenu(BuildContext context, _RoomMenuAction action) {
     switch (action) {
-      case _RoomMenuAction.machines:
-        onOpenMachines();
+      case _RoomMenuAction.appearance:
+        onOpenAppearance();
       case _RoomMenuAction.trustedKeys:
         onOpenTrustedKeys();
       case _RoomMenuAction.lock:
@@ -152,7 +152,7 @@ class RoomPage extends StatelessWidget {
   }
 }
 
-enum _RoomMenuAction { machines, trustedKeys, lock }
+enum _RoomMenuAction { appearance, trustedKeys, lock }
 
 /// The room's identity card. It carries the room name, your identity in it, and
 /// — as one unit with that identity — the single device-global NAT/edge

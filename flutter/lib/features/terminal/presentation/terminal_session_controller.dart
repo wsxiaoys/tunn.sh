@@ -3,12 +3,9 @@ import 'dart:convert';
 
 import 'package:conduit/core/app_failure.dart';
 import 'package:conduit/core/theme/terminal_appearance.dart';
-import 'package:conduit/features/hosts/domain/saved_host.dart';
+import 'package:conduit/features/room/domain/room_target.dart';
 import 'package:conduit/features/terminal/domain/network_connectivity.dart';
-import 'package:conduit/features/terminal/domain/predictive_echo.dart';
-import 'package:conduit/features/terminal/domain/predictive_terminal_session.dart';
 import 'package:conduit/features/terminal/domain/roaming_terminal_session.dart';
-import 'package:conduit/features/terminal/domain/security_key_interaction.dart';
 import 'package:conduit/features/terminal/domain/ssh_terminal_repository.dart';
 import 'package:conduit/features/terminal/domain/ssh_terminal_session.dart';
 import 'package:conduit/features/terminal/domain/terminal_string_sequence_filter.dart';
@@ -30,23 +27,19 @@ class TerminalSessionController extends ChangeNotifier {
     required this.host,
     required this.repository,
     this.connectivity,
-    bool predictiveEchoEnabled = false,
     TerminalEnterSequence enterSequence = TerminalEnterSequence.cr,
   }) : keyboard = TerminalKeyboardController(defaultInputHandler),
        terminal = Terminal(maxLines: 10000) {
-    _predictiveEchoEnabled = predictiveEchoEnabled;
     _enterSequence = enterSequence;
     _configureTerminal();
   }
 
-  final SavedHost host;
+  final RoomTarget host;
   final SshTerminalRepository repository;
   final NetworkConnectivity? connectivity;
   final TerminalKeyboardController keyboard;
   final Terminal terminal;
   final _outputFilter = TerminalStringSequenceFilter();
-  final _predictiveEcho = PredictiveEcho();
-  final _terminalPaintNotifier = ChangeNotifier();
   final Stopwatch _inputClock = Stopwatch()..start();
 
   TerminalConnectionStatus _status = TerminalConnectionStatus.idle;
@@ -57,7 +50,6 @@ class TerminalSessionController extends ChangeNotifier {
   StreamSubscription<String>? _stderrSubscription;
   StreamSubscription<void>? _doneSubscription;
   StreamSubscription<void>? _connectivitySubscription;
-  StreamSubscription<int>? _echoAckSubscription;
   int _pixelWidth = 0;
   int _pixelHeight = 0;
   Timer? _resizeTimer;
@@ -66,13 +58,11 @@ class TerminalSessionController extends ChangeNotifier {
   bool _disconnecting = false;
   bool _silentReconnect = false;
   bool _disposed = false;
-  bool _predictiveEchoEnabled = false;
   TerminalEnterSequence _enterSequence = TerminalEnterSequence.cr;
   int _connectionGeneration = 0;
   int? _lastIosEnterOutputMs;
 
   static const _iosDuplicateEnterWindow = Duration(milliseconds: 80);
-  static const _connectSnippetAfterTmuxDelay = Duration(milliseconds: 250);
 
   TerminalConnectionStatus get status => _status;
   String get title => host.name;
@@ -82,38 +72,7 @@ class TerminalSessionController extends ChangeNotifier {
   /// winner. It updates in place on a background path upgrade.
   TunnelRoute? get tunnelRoute => _tunnelRoute;
   bool get isConnected => _status == TerminalConnectionStatus.connected;
-  bool get predictiveEchoEnabled => _predictiveEchoEnabled;
   TerminalEnterSequence get enterSequence => _enterSequence;
-  Listenable get terminalPaintListenable => _terminalPaintNotifier;
-
-  List<TerminalCellOverlay> get overlays {
-    if (!_predictiveEchoEnabled) {
-      return const <TerminalCellOverlay>[];
-    }
-
-    return [
-      for (final prediction in _predictiveEcho.overlay)
-        TerminalCellOverlay(
-          row: prediction.row,
-          column: prediction.column,
-          text: prediction.character,
-          opacity: prediction.erase ? 1 : 0.62,
-          erase: prediction.erase,
-        ),
-    ];
-  }
-
-  set predictiveEchoEnabled(bool enabled) {
-    if (_predictiveEchoEnabled == enabled) {
-      return;
-    }
-    _predictiveEchoEnabled = enabled;
-    if (!enabled) {
-      _predictiveEcho.reset();
-    }
-    _notifyTerminalPaint();
-    notifyListeners();
-  }
 
   set enterSequence(TerminalEnterSequence sequence) {
     if (_enterSequence == sequence) {
@@ -139,18 +98,13 @@ class TerminalSessionController extends ChangeNotifier {
 
     final generation = ++_connectionGeneration;
     _outputFilter.reset();
-    _predictiveEcho.reset();
     _status = TerminalConnectionStatus.connecting;
     if (!_silentReconnect) {
       terminal.write('Connecting to ${host.endpoint}...\r\n');
     }
     notifyListeners();
 
-    StreamSubscription<String>? securityKeySubscription;
     try {
-      securityKeySubscription = SecurityKeyInteraction.instance.messages.listen(
-        (message) => terminal.write('$message\r\n'),
-      );
       final session = await repository.connect(
         host,
         columns: terminal.viewWidth,
@@ -207,21 +161,9 @@ class TerminalSessionController extends ChangeNotifier {
           (_) => _rehome(),
         );
       }
-      if (session is PredictiveTerminalSession) {
-        final predictiveSession = session as PredictiveTerminalSession;
-        _predictiveEcho.updateSrtt(predictiveSession.smoothedRtt);
-        _echoAckSubscription = predictiveSession.echoAcks.listen((int ackNum) {
-          _predictiveEcho
-            ..updateSrtt(predictiveSession.smoothedRtt)
-            ..recordEchoAck(ackNum);
-          _notifyTerminalPaint();
-        }, onError: _handleStreamError);
-      }
 
       _status = TerminalConnectionStatus.connected;
       notifyListeners();
-      _startTmuxIfConfigured(session);
-      _runConnectSnippetIfConfigured(session);
     } on AppFailure catch (failure) {
       if (_disposed || generation != _connectionGeneration) {
         return;
@@ -232,8 +174,6 @@ class TerminalSessionController extends ChangeNotifier {
         return;
       }
       _fail('Connection failed: $error');
-    } finally {
-      await securityKeySubscription?.cancel();
     }
   }
 
@@ -266,13 +206,10 @@ class TerminalSessionController extends ChangeNotifier {
     await _stderrSubscription?.cancel();
     await _doneSubscription?.cancel();
     await _connectivitySubscription?.cancel();
-    await _echoAckSubscription?.cancel();
     _stdoutSubscription = null;
     _stderrSubscription = null;
     _doneSubscription = null;
     _connectivitySubscription = null;
-    _echoAckSubscription = null;
-    _predictiveEcho.reset();
 
     _tunnelRouteListenable?.removeListener(_handleTunnelRouteChanged);
     _tunnelRouteListenable = null;
@@ -342,85 +279,6 @@ class TerminalSessionController extends ChangeNotifier {
     keyboard.clearModifiers();
   }
 
-  void _startTmuxIfConfigured(SshTerminalSession session) {
-    final command = _buildTmuxCommand();
-    if (command == null) {
-      return;
-    }
-    unawaited(
-      session.send(utf8.encode(command)).catchError(_handleStreamError),
-    );
-  }
-
-  void _runConnectSnippetIfConfigured(SshTerminalSession session) {
-    final snippetId = host.connectSnippetId;
-    if (snippetId.isEmpty) {
-      return;
-    }
-    final snippet = host.snippets
-        .where((candidate) => candidate.id == snippetId)
-        .firstOrNull;
-    if (snippet == null) {
-      return;
-    }
-    final text = snippet.submit
-        ? '${snippet.text}${_enterSequence.value}'
-        : snippet.text;
-    if (text.isEmpty) {
-      return;
-    }
-    final delay = host.startTmuxOnConnect
-        ? _connectSnippetAfterTmuxDelay
-        : Duration.zero;
-    unawaited(_sendConnectSnippet(session, text, delay));
-  }
-
-  Future<void> _sendConnectSnippet(
-    SshTerminalSession session,
-    String text,
-    Duration delay,
-  ) async {
-    try {
-      await Future<void>.delayed(delay);
-      if (_session != session ||
-          _status != TerminalConnectionStatus.connected ||
-          _disposed ||
-          _disconnecting) {
-        return;
-      }
-      await session.send(utf8.encode(text));
-    } catch (error, stackTrace) {
-      _handleStreamError(error, stackTrace);
-    }
-  }
-
-  @visibleForTesting
-  String? buildTmuxCommandForTesting() => _buildTmuxCommand();
-
-  String? _buildTmuxCommand() {
-    if (!host.startTmuxOnConnect) {
-      return null;
-    }
-    final sessionName = host.tmuxSessionName.trim().isEmpty
-        ? defaultTmuxSessionName
-        : host.tmuxSessionName.trim();
-    final command = StringBuffer(
-      'tmux new-session -A -s ${_shellQuote(sessionName)}',
-    );
-    final startDirectory = host.tmuxStartDirectory.trim();
-    if (startDirectory.isNotEmpty) {
-      command.write(' -c ${_shellQuote(startDirectory)}');
-    }
-    command.write(_enterSequence.value);
-    return command.toString();
-  }
-
-  static final _unquotedPath = RegExp(r'^[A-Za-z0-9_~./:=+-]+$');
-
-  static String _shellQuote(String value) => _unquotedPath.hasMatch(value)
-      ? value
-      : "'${value.replaceAll("'", r"'\''")}'";
-
   void _configureTerminal() {
     terminal.inputHandler = keyboard;
     terminal.onResize = (columns, rows, pixelWidth, pixelHeight) {
@@ -445,29 +303,7 @@ class TerminalSessionController extends ChangeNotifier {
       return;
     }
 
-    final bytes = utf8.encode(normalized);
-    if (_predictiveEchoEnabled && session is PredictiveTerminalSession) {
-      final predictiveSession = session as PredictiveTerminalSession;
-      try {
-        final inputNum = predictiveSession.sendWithInputState(bytes);
-        _predictiveEcho
-          ..updateSrtt(predictiveSession.smoothedRtt)
-          ..recordInput(
-            normalized,
-            inputNum: inputNum,
-            cursorRow: terminal.absoluteCursorRow,
-            cursorColumn: terminal.cursorColumn,
-            viewWidth: terminal.viewWidth,
-            altScreen: terminal.isUsingAltBuffer,
-          );
-        _notifyTerminalPaint();
-      } catch (error, stackTrace) {
-        _handleStreamError(error, stackTrace);
-      }
-      return;
-    }
-
-    unawaited(session.send(bytes).catchError(_handleStreamError));
+    unawaited(session.send(utf8.encode(normalized)).catchError(_handleStreamError));
   }
 
   bool _shouldSuppressDuplicateIosEnter(String data) {
@@ -496,47 +332,6 @@ class TerminalSessionController extends ChangeNotifier {
 
   void _writeTerminalOutput(String data) {
     terminal.write(data);
-    if (_predictiveEcho.hasPredictions) {
-      _predictiveEcho.removeWhere(_isConfirmedPrediction);
-      _notifyTerminalPaint();
-    }
-  }
-
-  void _notifyTerminalPaint() {
-    _terminalPaintNotifier.notifyListeners();
-  }
-
-  bool _isConfirmedPrediction(TerminalPrediction prediction) {
-    if (prediction.erase) {
-      return !_hasTerminalContentAt(prediction.row, prediction.column);
-    }
-    return _terminalCharacterAt(prediction.row, prediction.column) ==
-            prediction.character ||
-        _terminalCursorPassed(prediction.row, prediction.column);
-  }
-
-  bool _hasTerminalContentAt(int row, int column) {
-    return _terminalCharacterAt(row, column) != null;
-  }
-
-  String? _terminalCharacterAt(int row, int column) {
-    if (row < 0 || row >= terminal.buffer.lines.length) {
-      return null;
-    }
-    final line = terminal.buffer.lines[row];
-    if (column < 0 || column >= line.length) {
-      return null;
-    }
-    final codePoint = line.getCodePoint(column);
-    return codePoint == 0 ? null : String.fromCharCode(codePoint);
-  }
-
-  bool _terminalCursorPassed(int row, int column) {
-    final cursorRow = terminal.absoluteCursorRow;
-    if (row < cursorRow) {
-      return true;
-    }
-    return row == cursorRow && column < terminal.cursorColumn;
   }
 
   void _rehome() {
@@ -610,14 +405,12 @@ class TerminalSessionController extends ChangeNotifier {
     unawaited(_stderrSubscription?.cancel());
     unawaited(_doneSubscription?.cancel());
     unawaited(_connectivitySubscription?.cancel());
-    unawaited(_echoAckSubscription?.cancel());
     final session = _session;
     _session = null;
     if (session != null) {
       unawaited(session.close());
     }
     keyboard.dispose();
-    _terminalPaintNotifier.dispose();
     super.dispose();
   }
 }

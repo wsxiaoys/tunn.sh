@@ -1,17 +1,17 @@
 import 'package:conduit/core/app_failure.dart';
-import 'package:conduit/features/hosts/domain/saved_host.dart';
 import 'package:conduit/features/room/domain/room_client.dart';
 import 'package:conduit/features/room/domain/room_identity.dart';
 import 'package:conduit/features/room/domain/room_info.dart';
 import 'package:conduit/features/room/domain/room_repository.dart';
+import 'package:conduit/features/room/domain/room_target.dart';
 import 'package:flutter/foundation.dart';
 
 /// The relay is the bastion every node session hops through. It is a real
-/// [SavedHost] so the existing bastion machinery (`SshClientFactory` →
+/// [RoomTarget] so the existing bastion machinery (`SshClientFactory` →
 /// `forwardLocal`) drives the two-hop connection unchanged.
 const String roomRelayHostId = 'tunn.room.relay';
 
-/// The `SavedHost.id` a node is addressed by, so an already-open session is
+/// The `RoomTarget.id` a node is addressed by, so an already-open session is
 /// reused when the same node is tapped twice.
 String roomNodeHostId(String nodeName) => 'tunn.room.node.$nodeName';
 
@@ -20,7 +20,7 @@ enum RoomStatus { loading, needsSetup, connecting, ready, error }
 /// Owns the room-first app state: the enrolled identity, the relay address, and
 /// the live node list. It is the single source of truth the onboarding screen
 /// and the room screen render from, and it turns a [RoomNode] into the
-/// [SavedHost] the terminal and SFTP screens open.
+/// [RoomTarget] the terminal and SFTP screens open.
 class RoomController extends ChangeNotifier {
   RoomController(this._repository, this._client);
 
@@ -40,15 +40,13 @@ class RoomController extends ChangeNotifier {
   String? get errorMessage => _errorMessage;
 
   /// The bastion every node session hops through.
-  SavedHost get relayHost => SavedHost(
+  RoomTarget get relayHost => RoomTarget(
     id: roomRelayHostId,
     name: _relay.host.trim(),
     host: _relay.host.trim(),
     port: _relay.port,
     username: 'tunn.sh',
-    authMethod: SshAuthMethod.privateKey,
     privateKey: _identity?.privateKeyPem ?? '',
-    connectionTimeoutSeconds: 15,
   );
 
   bool isRelayHost(String id) => id == roomRelayHostId;
@@ -56,15 +54,13 @@ class RoomController extends ChangeNotifier {
   /// The two-hop connection profile for [node]: an inner SSH to the node's
   /// embedded server, tunnelled through the relay bastion via `direct-tcpip`
   /// to `tunn.sh+<node>`.
-  SavedHost hostFor(RoomNode node) => SavedHost(
+  RoomTarget hostFor(RoomNode node) => RoomTarget(
     id: roomNodeHostId(node.name),
     name: node.name,
     host: 'tunn.sh+${node.name}',
     port: 22,
     username: node.name,
-    authMethod: SshAuthMethod.privateKey,
     privateKey: _identity?.privateKeyPem ?? '',
-    connectionTimeoutSeconds: 15,
     bastionHostId: roomRelayHostId,
   );
 
