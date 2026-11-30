@@ -108,12 +108,11 @@ class RoomPage extends StatelessWidget {
       child: ListView(
         padding: const EdgeInsets.fromLTRB(18, 12, 18, 40),
         children: [
-          _RoomHeader(room: room),
-          const SizedBox(height: 12),
-          _EdgeCard(
+          _RoomHeader(
+            room: room,
+            palette: palette,
             netcheckProbe: netcheckProbe,
             relay: controller.relayHost.host,
-            palette: palette,
           ),
           const SizedBox(height: 16),
           Row(
@@ -155,79 +154,32 @@ class RoomPage extends StatelessWidget {
 
 enum _RoomMenuAction { machines, trustedKeys, lock }
 
-class _RoomHeader extends StatelessWidget {
-  const _RoomHeader({required this.room});
-
-  final RoomInfo room;
-
-  @override
-  Widget build(BuildContext context) {
-    final theme = Theme.of(context);
-    final colorScheme = theme.colorScheme;
-    return Card(
-      elevation: 0,
-      color: colorScheme.surfaceContainerHighest,
-      child: Padding(
-        padding: const EdgeInsets.all(16),
-        child: Column(
-          crossAxisAlignment: CrossAxisAlignment.start,
-          children: [
-            Row(
-              children: [
-                Icon(Icons.groups_rounded, color: colorScheme.primary),
-                const SizedBox(width: 10),
-                Expanded(
-                  child: Text(
-                    room.room,
-                    style: theme.textTheme.titleLarge?.copyWith(
-                      fontWeight: FontWeight.w800,
-                    ),
-                  ),
-                ),
-                if (room.admin)
-                  const TunnStatusPill(
-                    label: 'admin',
-                    color: Color(0xFF3B82F6),
-                  ),
-              ],
-            ),
-            const SizedBox(height: 6),
-            Text(
-              'you are ${room.self.isEmpty ? 'unknown' : room.self}',
-              style: theme.textTheme.bodyMedium?.copyWith(
-                color: colorScheme.onSurfaceVariant,
-              ),
-            ),
-          ],
-        ),
-      ),
-    );
-  }
-}
-
-/// The single device-global NAT/edge reading. `netcheck` probes *this device →
-/// relay* — local NAT class, mapped endpoint, and relay RTT/region — so it is
-/// surfaced once for the room rather than repeated on every node card. Tapping
-/// (or the refresh affordance) runs the blocking probe in its background
-/// isolate; the node list never freezes.
-class _EdgeCard extends StatefulWidget {
-  const _EdgeCard({
+/// The room's identity card. It carries the room name, your identity in it, and
+/// — as one unit with that identity — the single device-global NAT/edge
+/// reading. `netcheck` probes *this device → relay* (local NAT class, mapped
+/// endpoint, relay RTT/region), so it is surfaced once here rather than
+/// repeated on every node card. Tapping the identity row runs the blocking
+/// probe in its background isolate; the node list never freezes.
+class _RoomHeader extends StatefulWidget {
+  const _RoomHeader({
+    required this.room,
+    required this.palette,
     required this.netcheckProbe,
     required this.relay,
-    required this.palette,
   });
 
+  final RoomInfo room;
+  final AppPalette palette;
   final NetcheckProbe netcheckProbe;
 
   /// The relay `netcheck` probes (the room's relay host).
   final String relay;
-  final AppPalette palette;
 
   @override
-  State<_EdgeCard> createState() => _EdgeCardState();
+  State<_RoomHeader> createState() => _RoomHeaderState();
 }
 
-class _EdgeCardState extends State<_EdgeCard> {
+class _RoomHeaderState extends State<_RoomHeader> {
   bool _loading = false;
   NetcheckResult? _result;
   Object? _error;
@@ -259,63 +211,87 @@ class _EdgeCardState extends State<_EdgeCard> {
   Widget build(BuildContext context) {
     final theme = Theme.of(context);
     final colorScheme = theme.colorScheme;
-    final brightness = theme.brightness;
-    final muted = theme.textTheme.bodySmall?.copyWith(
-      color: colorScheme.onSurfaceVariant,
-    );
+    final room = widget.room;
     return Card(
       elevation: 0,
       color: colorScheme.surfaceContainerHighest,
-      child: InkWell(
-        onTap: _probe,
-        borderRadius: BorderRadius.circular(10),
-        child: Padding(
-          padding: const EdgeInsets.fromLTRB(16, 12, 16, 14),
-          child: Column(
-            crossAxisAlignment: CrossAxisAlignment.start,
-            children: [
-              Row(
-                children: [
-                  Icon(
-                    Icons.travel_explore_rounded,
-                    size: 20,
-                    color: widget.palette.accentFor(brightness),
-                  ),
-                  const SizedBox(width: 10),
-                  Expanded(
-                    child: Text(
-                      'This device → relay',
-                      style: theme.textTheme.titleSmall?.copyWith(
-                        fontWeight: FontWeight.w700,
-                      ),
+      child: Padding(
+        padding: const EdgeInsets.all(16),
+        child: Column(
+          crossAxisAlignment: CrossAxisAlignment.start,
+          children: [
+            Row(
+              children: [
+                Icon(Icons.groups_rounded, color: colorScheme.primary),
+                const SizedBox(width: 10),
+                Expanded(
+                  child: Text(
+                    room.room,
+                    style: theme.textTheme.titleLarge?.copyWith(
+                      fontWeight: FontWeight.w800,
                     ),
                   ),
-                  if (_loading)
-                    const SizedBox(
-                      width: 14,
-                      height: 14,
-                      child: CircularProgressIndicator(strokeWidth: 2),
-                    )
-                  else
-                    Icon(
-                      Icons.refresh_rounded,
-                      size: 18,
-                      color: colorScheme.onSurfaceVariant,
+                ),
+                if (room.admin)
+                  const TunnStatusPill(
+                    label: 'admin',
+                    color: Color(0xFF3B82F6),
+                  ),
+              ],
+            ),
+            const SizedBox(height: 6),
+            InkWell(
+              onTap: _probe,
+              borderRadius: BorderRadius.circular(6),
+              child: Padding(
+                padding: const EdgeInsets.symmetric(vertical: 2),
+                child: Column(
+                  crossAxisAlignment: CrossAxisAlignment.start,
+                  children: [
+                    Row(
+                      children: [
+                        Flexible(
+                          child: Text(
+                            'you are '
+                            '${room.self.isEmpty ? 'unknown' : room.self}',
+                            style: theme.textTheme.bodyMedium?.copyWith(
+                              color: colorScheme.onSurfaceVariant,
+                            ),
+                          ),
+                        ),
+                        const SizedBox(width: 8),
+                        if (_loading)
+                          const SizedBox(
+                            width: 13,
+                            height: 13,
+                            child: CircularProgressIndicator(strokeWidth: 2),
+                          )
+                        else
+                          Icon(
+                            Icons.travel_explore_rounded,
+                            size: 15,
+                            color: widget.palette.accentFor(theme.brightness),
+                          ),
+                      ],
                     ),
-                ],
+                    const SizedBox(height: 3),
+                    _reading(theme),
+                  ],
+                ),
               ),
-              const SizedBox(height: 4),
-              _body(theme, muted),
-            ],
-          ),
+            ),
+          ],
         ),
       ),
     );
   }
 
-  Widget _body(ThemeData theme, TextStyle? muted) {
+  Widget _reading(ThemeData theme) {
+    final muted = theme.textTheme.bodySmall?.copyWith(
+      color: theme.colorScheme.onSurfaceVariant,
+    );
     if (_loading) {
-      return Text('Checking NAT / edge…', style: muted);
+      return Text('Checking NAT & relay…', style: muted);
     }
     if (_error != null) {
       return Text(
@@ -336,24 +312,48 @@ class _EdgeCardState extends State<_EdgeCard> {
       if (result.relayRtt != null) '${result.relayRtt!.inMilliseconds}ms',
       if (result.relayRegion.isNotEmpty) result.relayRegion,
     ];
-    return Column(
-      crossAxisAlignment: CrossAxisAlignment.start,
+    return Wrap(
+      spacing: 12,
+      runSpacing: 2,
+      crossAxisAlignment: WrapCrossAlignment.center,
       children: [
-        _edgeLine(
+        _readingPair(
           theme,
           'NAT',
           result.nat.isEmpty ? 'unknown' : result.nat,
           valueColor: _natColor(theme.brightness, result.nat),
         ),
-        _edgeLine(
+        _readingPair(
           theme,
           'External',
           result.external.isEmpty ? 'unknown' : result.external,
         ),
-        _edgeLine(
+        _readingPair(
           theme,
           'Relay',
           relayParts.isEmpty ? 'unknown' : relayParts.join(' · '),
+        ),
+      ],
+    );
+  }
+
+  Widget _readingPair(
+    ThemeData theme,
+    String label,
+    String value, {
+    Color? valueColor,
+  }) {
+    final base = theme.textTheme.bodySmall;
+    return Row(
+      mainAxisSize: MainAxisSize.min,
+      children: [
+        Text(
+          '$label ',
+          style: base?.copyWith(color: theme.colorScheme.onSurfaceVariant),
+        ),
+        Text(
+          value,
+          style: base?.copyWith(fontFamily: 'monospace', color: valueColor),
         ),
       ],
     );
@@ -369,41 +369,6 @@ class _EdgeCardState extends State<_EdgeCard> {
     'udp-blocked' || 'stun-timeout' => widget.palette.dangerFor(brightness),
     _ => widget.palette.mutedForegroundFor(brightness),
   };
-
-  Widget _edgeLine(
-    ThemeData theme,
-    String label,
-    String value, {
-    Color? valueColor,
-  }) {
-    final colorScheme = theme.colorScheme;
-    return Padding(
-      padding: const EdgeInsets.only(top: 2),
-      child: Row(
-        crossAxisAlignment: CrossAxisAlignment.start,
-        children: [
-          SizedBox(
-            width: 72,
-            child: Text(
-              label,
-              style: theme.textTheme.bodySmall?.copyWith(
-                color: colorScheme.onSurfaceVariant,
-              ),
-            ),
-          ),
-          Expanded(
-            child: Text(
-              value,
-              style: theme.textTheme.bodySmall?.copyWith(
-                fontFamily: 'monospace',
-                color: valueColor,
-              ),
-            ),
-          ),
-        ],
-      ),
-    );
-  }
 }
 
 class _NodeCard extends StatelessWidget {

@@ -22,7 +22,6 @@ class TerminalHeader extends StatelessWidget {
   @override
   Widget build(BuildContext context) {
     final foreground = palette.foregroundFor(brightness);
-    final muted = palette.mutedForegroundFor(brightness);
     final route = session.tunnelRoute;
     return Container(
       padding: const EdgeInsets.fromLTRB(8, 8, 8, 8),
@@ -41,45 +40,29 @@ class TerminalHeader extends StatelessWidget {
             onPressed: onBack,
           ),
           Expanded(
-            child: Column(
-              mainAxisAlignment: MainAxisAlignment.center,
-              crossAxisAlignment: CrossAxisAlignment.start,
+            child: Row(
               children: [
-                Text(
-                  session.title,
-                  maxLines: 1,
-                  overflow: TextOverflow.ellipsis,
-                  style: TextStyle(
-                    color: foreground,
-                    fontWeight: FontWeight.w800,
-                    fontSize: 15,
-                    letterSpacing: -0.1,
+                Flexible(
+                  child: Text(
+                    session.title,
+                    maxLines: 1,
+                    overflow: TextOverflow.ellipsis,
+                    style: TextStyle(
+                      color: foreground,
+                      fontWeight: FontWeight.w800,
+                      fontSize: 15,
+                      letterSpacing: -0.1,
+                    ),
                   ),
                 ),
-                Row(
-                  children: [
-                    Flexible(
-                      child: Text(
-                        session.host.endpoint,
-                        maxLines: 1,
-                        overflow: TextOverflow.ellipsis,
-                        style: TextStyle(
-                          fontFamily: 'monospace',
-                          color: muted,
-                          fontSize: 11.5,
-                        ),
-                      ),
-                    ),
-                    if (route != null) ...[
-                      const SizedBox(width: 6),
-                      TunnelRouteChip(
-                        route: route,
-                        palette: palette,
-                        brightness: brightness,
-                      ),
-                    ],
-                  ],
-                ),
+                if (route != null) ...[
+                  const SizedBox(width: 8),
+                  TunnelRouteChip(
+                    route: route,
+                    palette: palette,
+                    brightness: brightness,
+                  ),
+                ],
               ],
             ),
           ),
@@ -96,14 +79,14 @@ class TerminalHeader extends StatelessWidget {
 }
 
 /// The live-path label for a [TunnelRoute]: the route-kind vocabulary mapped to
-/// the compact Chinese labels the header shows, with the measured RTT appended
+/// the compact English labels the header shows, with the measured RTT appended
 /// when the path carries one (the central relay does not).
 String tunnelRouteLabel(TunnelRoute route) {
   final base = switch (route.kind) {
-    TunnelRouteKind.direct => '直连',
-    TunnelRouteKind.directWan => '打洞',
-    TunnelRouteKind.peerRelay => '房间中继',
-    TunnelRouteKind.relay => '中继',
+    TunnelRouteKind.direct => 'Direct',
+    TunnelRouteKind.directWan => 'Hole-punch',
+    TunnelRouteKind.peerRelay => 'Peer relay',
+    TunnelRouteKind.relay => 'Relay',
     // An unknown kind is a vocabulary the client does not know yet; show it
     // verbatim rather than hiding a real route.
     _ => route.kind,
@@ -115,7 +98,7 @@ String tunnelRouteLabel(TunnelRoute route) {
 
 /// A compact pill showing which route the live session is on. It rebuilds in
 /// place when the controller's route changes (a background upgrade), so the
-/// label moves from 中继 to 直连 without the header remounting.
+/// label moves from Relay to Direct without the header remounting.
 class TunnelRouteChip extends StatelessWidget {
   const TunnelRouteChip({
     required this.route,

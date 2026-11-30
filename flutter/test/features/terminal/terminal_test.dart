@@ -2086,25 +2086,25 @@ void main() {
         tunnelRouteLabel(
           const TunnelRoute(kind: TunnelRouteKind.direct, rtt: Duration(milliseconds: 12)),
         ),
-        '直连 · 12ms',
+        'Direct · 12ms',
       );
       expect(
         tunnelRouteLabel(
           const TunnelRoute(kind: TunnelRouteKind.directWan, rtt: Duration.zero),
         ),
-        '打洞',
+        'Hole-punch',
       );
       expect(
         tunnelRouteLabel(
           const TunnelRoute(kind: TunnelRouteKind.peerRelay, rtt: Duration(milliseconds: 20)),
         ),
-        '房间中继 · 20ms',
+        'Peer relay · 20ms',
       );
       expect(
         tunnelRouteLabel(
           const TunnelRoute(kind: TunnelRouteKind.relay, rtt: Duration.zero),
         ),
-        '中继',
+        'Relay',
       );
       // An unknown future kind is shown verbatim rather than hidden.
       expect(
@@ -2148,15 +2148,15 @@ void main() {
           ),
         ),
       );
-      expect(find.text('中继'), findsOneWidget);
+      expect(find.text('Relay'), findsOneWidget);
 
       route.value = const TunnelRoute(
         kind: TunnelRouteKind.direct,
         rtt: Duration(milliseconds: 12),
       );
       await tester.pump();
-      expect(find.text('直连 · 12ms'), findsOneWidget);
-      expect(find.text('中继'), findsNothing);
+      expect(find.text('Direct · 12ms'), findsOneWidget);
+      expect(find.text('Relay'), findsNothing);
 
       route.dispose();
     });

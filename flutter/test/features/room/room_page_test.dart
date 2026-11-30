@@ -115,8 +115,9 @@ void main() {
     expect(find.textContaining('No nodes yet'), findsOneWidget);
   });
 
-  testWidgets('the device-global NAT / edge row probes the room relay once',
-      (tester) async {
+  testWidgets(
+      'the device-global NAT / edge reading lives in the room header and '
+      'probes the room relay once', (tester) async {
     final probe = _FakeNetcheckProbe(
       const NetcheckResult(
         nat: 'cone',
@@ -133,10 +134,15 @@ void main() {
     await tester.pumpWidget(wrap(controller, netcheckProbe: probe));
     await tester.pumpAndSettle();
 
-    // The row is device-global and lazy: the node list does not probe, and it
-    // is shown once for the room, not repeated on each node card.
+    // The reading is folded into the header identity row, as one unit: the
+    // node list does not probe, and it is shown once for the room, not
+    // repeated on each node card.
     expect(probe.relays, isEmpty);
-    expect(find.text('This device → relay'), findsOneWidget);
+    expect(find.textContaining('you are meng'), findsOneWidget);
+    expect(
+      find.textContaining("Tap to check this device's NAT"),
+      findsOneWidget,
+    );
     expect(find.byIcon(Icons.travel_explore_rounded), findsOneWidget);
 
     await tester.tap(find.byIcon(Icons.travel_explore_rounded));
@@ -144,7 +150,7 @@ void main() {
 
     // Exactly one probe, against the room's relay, for the whole room.
     expect(probe.relays, ['tunn.sh']);
-    expect(find.text('This device → relay'), findsOneWidget);
+    expect(find.textContaining('you are meng'), findsOneWidget);
     expect(find.text('cone'), findsOneWidget);
     expect(find.text('1.2.3.4:5678'), findsOneWidget);
     expect(find.text('18ms · sjc'), findsOneWidget);
