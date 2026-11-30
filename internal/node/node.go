@@ -51,16 +51,23 @@ type Config struct {
 	NoRelay bool
 }
 
-// FatalError is a server-side refusal; retrying will not help.
+// FatalError is a server-side refusal — revoked, replaced, room closed — so
+// retrying will not help. `tunn daemon` exits 0 for it (see
+// cmd/tunn.runDaemon), which is how a supervisor is told to leave the node
+// down: there is nothing left for it to try.
 type FatalError struct{ Msg string }
 
 func (e *FatalError) Error() string { return "tunn.sh: " + e.Msg }
 
 // DaemonRunningError reports that another daemon already holds this cache dir's
 // single-instance lock ($cache/tunn.pid). Run returns it before doing any work,
-// so the caller must exit without a restart — the same treatment as FatalError,
-// which `tunn daemon` maps to exitRefused (3) for a supervisor's
-// RestartPreventExitStatus.
+// so the caller must exit without a restart — the same treatment as
+// FatalError, and for the same reason: the node is either already running or
+// not wanted, so a supervisor that restarts on failure must not restart this.
+// `tunn daemon` therefore exits 0 for it and prints the message; the exit code
+// says "nothing left to do", not "failed". That is the one rule systemd
+// (Restart=on-failure) and launchd (KeepAlive{SuccessfulExit:false}) share, and
+// launchd has no exit-code allowlist to express it with anyway.
 type DaemonRunningError struct{ PID int }
 
 func (e *DaemonRunningError) Error() string {
