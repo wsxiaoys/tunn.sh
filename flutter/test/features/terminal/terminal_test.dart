@@ -1,6 +1,7 @@
 import 'dart:convert';
 
 import 'package:conduit/core/app_failure.dart';
+import 'package:conduit/core/storage/local_kv_store.dart';
 import 'package:conduit/core/theme/app_palette.dart';
 import 'package:conduit/core/theme/terminal_appearance.dart';
 import 'package:conduit/features/room/domain/room_target.dart';
@@ -655,7 +656,7 @@ void main() {
 
   group('SecureHostKeyVerifier', () {
     test('first connection prompts and trusts on accept', () async {
-      final storage = InMemorySecureStorage();
+      final storage = MemoryKvStore();
       final prompt = StubPrompt(decision: HostKeyDecision.trust);
       final verifier = SecureHostKeyVerifier(storage, prompt);
 
@@ -672,7 +673,7 @@ void main() {
     });
 
     test('first connection rejected does not persist', () async {
-      final storage = InMemorySecureStorage();
+      final storage = MemoryKvStore();
       final prompt = StubPrompt(decision: HostKeyDecision.reject);
       final verifier = SecureHostKeyVerifier(storage, prompt);
 
@@ -688,7 +689,7 @@ void main() {
     });
 
     test('matching key returns true without prompting', () async {
-      final storage = InMemorySecureStorage();
+      final storage = MemoryKvStore();
       final prompt = StubPrompt(decision: HostKeyDecision.trust);
       final verifier = SecureHostKeyVerifier(storage, prompt);
       await verifier.verify(
@@ -711,7 +712,7 @@ void main() {
     });
 
     test('mismatch prompts; reject leaves prior key intact', () async {
-      final storage = InMemorySecureStorage();
+      final storage = MemoryKvStore();
       final accept = StubPrompt(decision: HostKeyDecision.trust);
       final verifier1 = SecureHostKeyVerifier(storage, accept);
       await verifier1.verify(
@@ -737,7 +738,7 @@ void main() {
     });
 
     test('mismatch accept replaces the stored fingerprint', () async {
-      final storage = InMemorySecureStorage();
+      final storage = MemoryKvStore();
       final accept = StubPrompt(decision: HostKeyDecision.trust);
       final verifier = SecureHostKeyVerifier(storage, accept);
       await verifier.verify(
@@ -763,14 +764,14 @@ void main() {
     test(
       'loadTrustedKeys repairs fingerprints polluted by SHA256 text bytes',
       () async {
-        final storage = InMemorySecureStorage();
+        final storage = MemoryKvStore();
         final verifier = SecureHostKeyVerifier(
           storage,
           StubPrompt(decision: HostKeyDecision.trust),
         );
         await storage.write(
-          key: 'tunn.trusted_host_keys.v1',
-          value: jsonEncode([
+          'tunn.trusted_host_keys.v1',
+          jsonEncode([
             HostKeyRecord(
               host: 'bad',
               port: 22,
@@ -793,9 +794,7 @@ void main() {
         expect(records, hasLength(1));
         expect(records.single.host, 'good');
         final persisted =
-            jsonDecode(
-                  (await storage.read(key: 'tunn.trusted_host_keys.v1'))!,
-                )
+            jsonDecode((await storage.read('tunn.trusted_host_keys.v1'))!)
                 as List<Object?>;
         expect(persisted, hasLength(1));
       },
@@ -804,10 +803,10 @@ void main() {
     test(
       'polluted stored fingerprint reconnect prompts as first trust',
       () async {
-        final storage = InMemorySecureStorage();
+        final storage = MemoryKvStore();
         await storage.write(
-          key: 'tunn.trusted_host_keys.v1',
-          value: jsonEncode([
+          'tunn.trusted_host_keys.v1',
+          jsonEncode([
             HostKeyRecord(
               host: 'a',
               port: 22,

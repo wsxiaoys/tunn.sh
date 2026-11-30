@@ -1,17 +1,17 @@
 import 'dart:convert';
 
+import 'package:conduit/core/storage/local_kv_store.dart';
 import 'package:conduit/features/sftp/domain/upload_manifest.dart';
-import 'package:flutter_secure_storage/flutter_secure_storage.dart';
 
 /// Stores the per-host upload manifest as one JSON map
-/// (`hostId -> [{path, at}]`) in secure storage. Corrupt payloads load as
+/// (`hostId -> [{path, at}]`) in local storage. Corrupt payloads load as
 /// an empty manifest; removing a host's last entry drops the host key.
 class SecureUploadManifestRepository implements UploadManifestRepository {
   const SecureUploadManifestRepository(this._storage);
 
   static const _key = 'tunn.upload_manifest.v1';
 
-  final FlutterSecureStorage _storage;
+  final KvStore _storage;
 
   @override
   Future<List<UploadManifestEntry>> entriesFor(String hostId) async {
@@ -31,8 +31,8 @@ class SecureUploadManifestRepository implements UploadManifestRepository {
       all[hostId] = List.of(entries);
     }
     await _storage.write(
-      key: _key,
-      value: jsonEncode({
+      _key,
+      jsonEncode({
         for (final MapEntry(:key, :value) in all.entries)
           key: [for (final entry in value) entry.toJson()],
       }),
@@ -40,7 +40,7 @@ class SecureUploadManifestRepository implements UploadManifestRepository {
   }
 
   Future<Map<String, List<UploadManifestEntry>>> _loadAll() async {
-    final raw = await _storage.read(key: _key);
+    final raw = await _storage.read(_key);
     if (raw == null || raw.trim().isEmpty) {
       return {};
     }

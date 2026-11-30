@@ -1,5 +1,6 @@
 import 'dart:async';
 
+import 'package:conduit/core/storage/local_kv_store.dart';
 import 'package:conduit/core/theme/app_theme.dart';
 import 'package:conduit/core/theme/theme_controller.dart';
 import 'package:conduit/core/theme/theme_preferences_repository.dart';
@@ -42,23 +43,21 @@ void main() {
         ? const MacOsOptions(usesDataProtectionKeychain: false)
         : const MacOsOptions(),
   );
-  final themeController = ThemeController(
-    ThemePreferencesRepository(secureStorage),
-  );
+  // Only the Ed25519 identity stays in the Keychain; every other preference
+  // goes through the JSON file store so rebuilds don't trigger a prompt per key.
+  final kvStore = FileKvStore();
+  final themeController = ThemeController(ThemePreferencesRepository(kvStore));
   final lockController = AppLockController(LocalAppAuthenticator());
 
   final promptCoordinator = HostKeyPromptCoordinator();
-  final hostKeyVerifier = SecureHostKeyVerifier(
-    secureStorage,
-    promptCoordinator,
-  );
+  final hostKeyVerifier = SecureHostKeyVerifier(kvStore, promptCoordinator);
 
   // The room-first client: an app-generated key in the Keychain, a live node
   // list from `ssh tunn.sh info --json`, and a two-hop terminal/SFTP for each
   // node. The relay is addressed as a bastion, so the existing bastion
   // machinery drives both hops.
   final RoomController roomController = RoomController(
-    SecureRoomRepository(secureStorage, const Dartssh2SshKeyService()),
+    SecureRoomRepository(secureStorage, kvStore, const Dartssh2SshKeyService()),
     Dartssh2RoomClient(hostKeyVerifier),
   );
 
@@ -77,9 +76,7 @@ void main() {
     hostKeyVerifier,
     resolveBastionHost: resolveBastionHost,
   );
-  final uploadManifestRepository = SecureUploadManifestRepository(
-    secureStorage,
-  );
+  final uploadManifestRepository = SecureUploadManifestRepository(kvStore);
   const fileExport = FilePickerFileExport();
 
   unawaited(themeController.load());

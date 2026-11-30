@@ -506,6 +506,9 @@ class RecordingFileExport implements FileExport {
 class InMemorySecureStorage extends FlutterSecureStorage {
   final Map<String, String> _store = {};
 
+  /// The keys currently held, so tests can assert what stays in the Keychain.
+  Set<String> get keys => _store.keys.toSet();
+
   @override
   Future<String?> read({
     required String key,

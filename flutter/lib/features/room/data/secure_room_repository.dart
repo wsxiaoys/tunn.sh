@@ -1,13 +1,20 @@
 import 'dart:convert';
 
+import 'package:conduit/core/storage/local_kv_store.dart';
 import 'package:conduit/features/room/domain/room_identity.dart';
 import 'package:conduit/features/room/domain/room_repository.dart';
 import 'package:conduit/features/room/domain/ssh_key.dart';
 import 'package:flutter/foundation.dart';
 import 'package:flutter_secure_storage/flutter_secure_storage.dart';
 
+/// Persists the room identity (the only secret) in the Keychain and the relay
+/// address plus paired flag in local storage.
 class SecureRoomRepository implements RoomRepository {
-  const SecureRoomRepository(this._storage, this._keyService);
+  const SecureRoomRepository(
+    this._secureStorage,
+    this._storage,
+    this._keyService,
+  );
 
   static const _identityKey = 'tunn.room.identity.v1';
   static const _relayKey = 'tunn.room.relay.v1';
@@ -16,12 +23,13 @@ class SecureRoomRepository implements RoomRepository {
       ? 'tunn-ios'
       : 'tunn-macos';
 
-  final FlutterSecureStorage _storage;
+  final FlutterSecureStorage _secureStorage;
+  final KvStore _storage;
   final SshKeyService _keyService;
 
   @override
   Future<RoomIdentity?> loadIdentity() async {
-    final raw = await _storage.read(key: _identityKey);
+    final raw = await _secureStorage.read(key: _identityKey);
     if (raw == null || raw.isEmpty) {
       return null;
     }
@@ -41,7 +49,7 @@ class SecureRoomRepository implements RoomRepository {
       fingerprintSha256: generated.details.fingerprintSha256,
       comment: generated.details.comment,
     );
-    await _storage.write(
+    await _secureStorage.write(
       key: _identityKey,
       value: jsonEncode(identity.toJson()),
     );
@@ -50,13 +58,13 @@ class SecureRoomRepository implements RoomRepository {
 
   @override
   Future<void> clearIdentity() async {
-    await _storage.delete(key: _identityKey);
-    await _storage.write(key: _pairedKey, value: 'false');
+    await _secureStorage.delete(key: _identityKey);
+    await _storage.write(_pairedKey, 'false');
   }
 
   @override
   Future<RelayConfig> loadRelay() async {
-    final raw = await _storage.read(key: _relayKey);
+    final raw = await _storage.read(_relayKey);
     if (raw == null || raw.isEmpty) {
       return const RelayConfig();
     }
@@ -73,16 +81,16 @@ class SecureRoomRepository implements RoomRepository {
 
   @override
   Future<void> saveRelay(RelayConfig config) async {
-    await _storage.write(key: _relayKey, value: jsonEncode(config.toJson()));
+    await _storage.write(_relayKey, jsonEncode(config.toJson()));
   }
 
   @override
   Future<bool> loadPaired() async {
-    return await _storage.read(key: _pairedKey) == 'true';
+    return await _storage.read(_pairedKey) == 'true';
   }
 
   @override
   Future<void> savePaired(bool paired) async {
-    await _storage.write(key: _pairedKey, value: paired ? 'true' : 'false');
+    await _storage.write(_pairedKey, paired ? 'true' : 'false');
   }
 }
