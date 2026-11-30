@@ -5,17 +5,17 @@ void main() {
   group('resolveUploadDirectory', () {
     final now = DateTime(2026, 7, 4);
 
-    test('defaults to a dated folder under ~/.conduit/uploads', () {
+    test('defaults to a dated folder under ~/.cache/tunn.sh/uploads', () {
       expect(
         resolveUploadDirectory(home: '/home/user', now: now),
-        '/home/user/.conduit/uploads/2026-07-04',
+        '/home/user/.cache/tunn.sh/uploads/2026-07-04',
       );
     });
 
     test('trims a trailing slash from home', () {
       expect(
         resolveUploadDirectory(home: '/home/user/', now: now),
-        '/home/user/.conduit/uploads/2026-07-04',
+        '/home/user/.cache/tunn.sh/uploads/2026-07-04',
       );
     });
 
@@ -38,7 +38,7 @@ void main() {
     test('treats blank overrides as the default', () {
       expect(
         resolveUploadDirectory(home: '/h', now: now, custom: '   '),
-        '/h/.conduit/uploads/2026-07-04',
+        '/h/.cache/tunn.sh/uploads/2026-07-04',
       );
     });
   });

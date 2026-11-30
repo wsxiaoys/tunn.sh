@@ -9,7 +9,7 @@ import 'package:flutter_secure_storage/flutter_secure_storage.dart';
 class SecureUploadManifestRepository implements UploadManifestRepository {
   const SecureUploadManifestRepository(this._storage);
 
-  static const _key = 'conduit.upload_manifest.v1';
+  static const _key = 'tunn.upload_manifest.v1';
 
   final FlutterSecureStorage _storage;
 

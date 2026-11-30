@@ -7,11 +7,11 @@ import '../../support/test_doubles.dart';
 void main() {
   group('SecureUploadManifestRepository', () {
     final entryA = UploadManifestEntry(
-      path: '/home/u/.conduit/uploads/2026-07-04/a.png',
+      path: '/home/u/.cache/tunn.sh/uploads/2026-07-04/a.png',
       uploadedAt: DateTime.utc(2026, 7, 4, 10),
     );
     final entryB = UploadManifestEntry(
-      path: '/home/u/.conduit/uploads/2026-07-04/b.pdf',
+      path: '/home/u/.cache/tunn.sh/uploads/2026-07-04/b.pdf',
       uploadedAt: DateTime.utc(2026, 7, 4, 11),
     );
 
@@ -35,16 +35,13 @@ void main() {
       await repository.setEntries('host-1', []);
 
       expect(await repository.entriesFor('host-1'), isEmpty);
-      final raw = await storage.read(key: 'conduit.upload_manifest.v1');
+      final raw = await storage.read(key: 'tunn.upload_manifest.v1');
       expect(raw, isNot(contains('host-1')));
     });
 
     test('loads corrupt payloads as an empty manifest', () async {
       final storage = InMemorySecureStorage();
-      await storage.write(
-        key: 'conduit.upload_manifest.v1',
-        value: 'not-json{{{',
-      );
+      await storage.write(key: 'tunn.upload_manifest.v1', value: 'not-json{{{');
       final repository = SecureUploadManifestRepository(storage);
 
       expect(await repository.entriesFor('host-1'), isEmpty);
@@ -53,7 +50,7 @@ void main() {
     test('skips malformed entries while keeping valid ones', () async {
       final storage = InMemorySecureStorage();
       await storage.write(
-        key: 'conduit.upload_manifest.v1',
+        key: 'tunn.upload_manifest.v1',
         value:
             '{"host-1":[{"path":"/ok","at":1000},{"path":"","at":2},'
             '{"nope":true},42]}',

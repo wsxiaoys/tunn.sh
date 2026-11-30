@@ -106,7 +106,7 @@ Set these in `Signing.xcconfig`:
   on a device). Find it with `security find-identity -v -p codesigning`; an
   `Apple Development: … (XXXXXXXXXX)` line carries it in parentheses, or read it
   from Xcode → Settings → Accounts → Team ID.
-- `TUNN_BUNDLE_ID` — optional. Overrides the default `com.gwitko.conduit` when
+- `TUNN_BUNDLE_ID` — optional. Overrides the default `sh.tunn.ios-app` when
   that identifier is not available in your team (`Runner.xcodeproj` feeds
   `PRODUCT_BUNDLE_IDENTIFIER` from this variable). Use a reverse-DNS id you
   control. Automatic signing registers it under your team on first build.

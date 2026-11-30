@@ -13,5 +13,5 @@ DEVELOPMENT_TEAM = ABCDE12345
 // Optional: override the app bundle id. It must be unique and registered to
 // your team (Xcode automatic signing will create it). Use the reverse-DNS form
 // of a domain you control. Default (SigningDefaults.xcconfig):
-// com.gwitko.conduit
+// sh.tunn.ios-app
 // TUNN_BUNDLE_ID = sh.tunn.client
