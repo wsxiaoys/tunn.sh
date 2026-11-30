@@ -15,7 +15,7 @@ class ThemeController extends ChangeNotifier {
   double _terminalFontSize = terminalFontSizeDefault;
   List<TerminalKeyboardRow> _terminalKeyboardRows = defaultTerminalKeyboardRows;
   List<TerminalSnippet> _terminalSnippets = const [];
-  bool _terminalMouseInput = false;
+  bool _terminalMouseInput = true;
   TerminalEnterSequence _terminalEnterSequence = TerminalEnterSequence.cr;
 
   ThemeMode get themeMode => _themeMode;

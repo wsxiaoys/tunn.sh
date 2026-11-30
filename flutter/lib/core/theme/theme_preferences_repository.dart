@@ -14,7 +14,7 @@ class ThemePreferences {
     this.terminalFontSize = terminalFontSizeDefault,
     this.terminalKeyboardRows = defaultTerminalKeyboardRows,
     this.terminalSnippets = const [],
-    this.terminalMouseInput = false,
+    this.terminalMouseInput = true,
     this.terminalEnterSequence = TerminalEnterSequence.cr,
   });
 
@@ -92,7 +92,9 @@ class ThemePreferencesRepository {
           : clampTerminalFontSize(terminalFontSize),
       terminalKeyboardRows: terminalKeyboardRows,
       terminalSnippets: _parseTerminalSnippets(rawTerminalSnippets),
-      terminalMouseInput: rawTerminalMouseInput == 'true',
+      terminalMouseInput: rawTerminalMouseInput == null
+          ? true
+          : rawTerminalMouseInput == 'true',
       terminalEnterSequence: TerminalEnterSequence.values.firstWhere(
         (sequence) => sequence.name == rawTerminalEnterSequence,
         orElse: () => TerminalEnterSequence.cr,

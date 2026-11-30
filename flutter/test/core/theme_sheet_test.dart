@@ -40,12 +40,12 @@ void main() {
     await tester.pumpAndSettle();
 
     expect(find.text('Send mouse taps'), findsOneWidget);
-    expect(controller.terminalMouseInput, isFalse);
+    expect(controller.terminalMouseInput, isTrue);
 
     await tester.tap(find.text('Send mouse taps'));
     await tester.pumpAndSettle();
 
-    expect(controller.terminalMouseInput, isTrue);
+    expect(controller.terminalMouseInput, isFalse);
   });
 
   testWidgets('appearance sheet changes terminal enter sequence', (
