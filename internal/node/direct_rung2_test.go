@@ -16,6 +16,7 @@ import (
 	"golang.org/x/crypto/ssh"
 
 	"tunn.sh/internal/netiface"
+	"tunn.sh/internal/netmon"
 	"tunn.sh/internal/proto"
 	"tunn.sh/internal/stun"
 )
@@ -412,6 +413,61 @@ func TestClassifyNonQUIC(t *testing.T) {
 		if got := classifyNonQUIC(b); got != packetOther {
 			t.Errorf("%q classified as %d, want packetOther", b, got)
 		}
+	}
+}
+
+// fakeWatch is a controllable netWatch: the test pushes change events.
+type fakeWatch struct{ ch chan netmon.Change }
+
+func (f *fakeWatch) Changes() <-chan netmon.Change { return f.ch }
+func (f *fakeWatch) Start(context.Context)         {}
+func (f *fakeWatch) Stop()                         {}
+
+// TestNetmonPublishesCandidates proves a netmon change (an interface switch or
+// a wake) republishes the node's candidates immediately, without waiting for the
+// stunKeepalive tick (25s): the LAN host candidates are what a subnet move
+// changes, and they must reach the caller at once.
+func TestNetmonPublishesCandidates(t *testing.T) {
+	srv := newInnerServer(hostKey(t), "")
+	dl := listenDirect(srv, io.Discard, StunConfig{Primary: "off"})
+	if dl == nil {
+		t.Fatal("listenDirect returned nil")
+	}
+	defer dl.Close()
+
+	fw := &fakeWatch{ch: make(chan netmon.Change, 1)}
+	dl.newWatch = func() netWatch { return fw }
+
+	nodeSide, peerSide := net.Pipe()
+	dl.setControl(proto.NewConn(nodeSide))
+	defer dl.setControl(nil)
+
+	ctx, cancel := context.WithCancel(context.Background())
+	defer cancel()
+	go dl.keepaliveLoop(ctx)
+
+	fw.ch <- netmon.Change{Reason: netmon.ReasonIface}
+
+	// The refresh must arrive promptly (a 2s deadline is far below the 25s
+	// keepalive tick, so a passing read can only come from the netmon path).
+	if err := peerSide.SetReadDeadline(time.Now().Add(2 * time.Second)); err != nil {
+		t.Fatal(err)
+	}
+	m, err := proto.NewConn(peerSide).Recv()
+	if err != nil {
+		t.Fatalf("no candidates refresh after a netmon event: %v", err)
+	}
+	if m.Type != proto.TypeCandidates {
+		t.Fatalf("message type = %q, want %q", m.Type, proto.TypeCandidates)
+	}
+	var host int
+	for _, c := range m.Candidates {
+		if c.Type == "host" {
+			host++
+		}
+	}
+	if host == 0 {
+		t.Fatalf("refresh carried no host candidates: %+v", m.Candidates)
 	}
 }
 

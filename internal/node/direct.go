@@ -23,6 +23,7 @@ import (
 	"golang.org/x/crypto/ssh"
 
 	"tunn.sh/internal/netiface"
+	"tunn.sh/internal/netmon"
 	"tunn.sh/internal/proto"
 	"tunn.sh/internal/stun"
 )
@@ -195,6 +196,10 @@ type directLink struct {
 	prefaceTimeout time.Duration
 	stun           StunConfig
 
+	// newWatch builds the netmon watcher for this listener; nil means a real
+	// netmon.Watcher. Tests inject a controllable one.
+	newWatch func() netWatch
+
 	closed    chan struct{}
 	closeOnce sync.Once
 }
@@ -353,9 +358,7 @@ func (d *directLink) serve(ctx context.Context) {
 	}
 	go d.readNonQUIC(ctx)
 	go d.acceptQUIC(ctx)
-	if !d.stun.disabled() {
-		go d.stunLoop(ctx)
-	}
+	go d.keepaliveLoop(ctx)
 	<-ctx.Done()
 	_ = d.Close()
 }
@@ -652,11 +655,38 @@ func (d *directLink) spray(token string, cands []proto.Candidate) {
 
 // ── STUN keepalive ──────────────────────────────────────────────────────────
 
-// stunLoop runs the initial dual-STUN gather and the periodic keepalive until
-// ctx is done. Every gather is bounded and failure-tolerant: an unreachable
-// STUN server leaves the node relay-only, it never blocks the relay connect.
-func (d *directLink) stunLoop(ctx context.Context) {
-	d.refreshStun(ctx, true)
+// netWatch is the slice of netmon.Watcher a directLink drives, so a test can
+// substitute a controllable source of change events.
+type netWatch interface {
+	Changes() <-chan netmon.Change
+	Start(ctx context.Context)
+	Stop()
+}
+
+// watch returns the change watcher for this listener: the injected one in
+// tests, otherwise a real netmon watcher.
+func (d *directLink) watch() netWatch {
+	if d.newWatch != nil {
+		return d.newWatch()
+	}
+	return netmon.New(netmon.Config{})
+}
+
+// keepaliveLoop maintains the node's advertised candidates for the life of the
+// listener: the initial STUN gather, the periodic srflx keepalive, and an
+// immediate re-gather + publish whenever a userspace network change or wake is
+// detected. It always runs, even with WAN STUN disabled, because a LAN switch
+// still changes the host candidates the node advertises to callers, and it is
+// the single goroutine that owns a STUN gather so the shared STUN socket never
+// sees two overlapping transactions.
+func (d *directLink) keepaliveLoop(ctx context.Context) {
+	w := d.watch()
+	w.Start(ctx)
+	defer w.Stop()
+
+	if !d.stun.disabled() {
+		d.refreshStun(ctx, true)
+	}
 	t := time.NewTicker(stunKeepalive)
 	defer t.Stop()
 	for {
@@ -665,8 +695,23 @@ func (d *directLink) stunLoop(ctx context.Context) {
 			return
 		case <-t.C:
 			d.refreshStun(ctx, false)
+		case <-w.Changes():
+			d.networkChanged(ctx)
 		}
 	}
+}
+
+// networkChanged reacts to a netmon event (an interface switch or a wake from
+// sleep): it re-gathers the srflx when WAN STUN is on, and always pushes the
+// current candidate set even if the srflx is unchanged, because the machine's
+// local host addresses are exactly what a LAN move changes. Without this the
+// new host candidates would not be published until the next keepalive tick
+// (stunKeepalive = 25s) or a relay drop and reconnect.
+func (d *directLink) networkChanged(ctx context.Context) {
+	if !d.stun.disabled() {
+		d.refreshStun(ctx, false)
+	}
+	d.publish()
 }
 
 // refreshStun re-learns the node's srflx mapping and symmetric-NAT verdict and,
