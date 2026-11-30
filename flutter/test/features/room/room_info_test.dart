@@ -5,7 +5,7 @@ const _roomLine =
     '{"room":"ab12","self":"meng","admin":true,"nodes":['
     '{"name":"laptop","online":true,"platform":"darwin/arm64",'
     '"note":"my laptop","host_key":"ssh-ed25519 AAAAC3 test","reachable":true,'
-    '"uploads":"/Users/meng/.local/share/tunn.sh/uploads"},'
+    '"uploads":"/Users/meng/.local/share/tunn.sh/uploads","shell":"herdr"},'
     '{"name":"gpu","online":false,"note":"build box","reachable":true}]}';
 
 void main() {
@@ -27,6 +27,7 @@ void main() {
       expect(laptop.hostKey, 'ssh-ed25519 AAAAC3 test');
       expect(laptop.reachable, isTrue);
       expect(laptop.uploads, '/Users/meng/.local/share/tunn.sh/uploads');
+      expect(laptop.shell, 'herdr');
 
       final gpu = info.nodes.last;
       expect(gpu.name, 'gpu');
@@ -34,6 +35,7 @@ void main() {
       expect(gpu.platform, '');
       expect(gpu.hostKey, '');
       expect(gpu.uploads, '');
+      expect(gpu.shell, '');
     });
 
     test('skips a login banner printed before the JSON object', () {

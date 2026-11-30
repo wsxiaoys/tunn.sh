@@ -52,6 +52,7 @@ extension TerminalEnterSequenceDetails on TerminalEnterSequence {
 
 enum TerminalKeyboardAction {
   escape,
+  muxer,
   control,
   alt,
   tab,
@@ -74,9 +75,6 @@ enum TerminalKeyboardAction {
   dash,
   paste,
   functionKeys,
-  tmuxPrefix,
-  tmuxScrollback,
-  tmuxMenu,
   snippets,
   compose,
   upload,
@@ -146,6 +144,7 @@ class TerminalKeyboardItem {
 
 const defaultTerminalKeyboardActions = [
   TerminalKeyboardAction.escape,
+  TerminalKeyboardAction.muxer,
   TerminalKeyboardAction.control,
   TerminalKeyboardAction.alt,
   TerminalKeyboardAction.tab,
@@ -167,9 +166,6 @@ const defaultTerminalKeyboardActions = [
   TerminalKeyboardAction.pageUp,
   TerminalKeyboardAction.pageDown,
   TerminalKeyboardAction.functionKeys,
-  TerminalKeyboardAction.tmuxPrefix,
-  TerminalKeyboardAction.tmuxScrollback,
-  TerminalKeyboardAction.tmuxMenu,
   TerminalKeyboardAction.snippets,
   TerminalKeyboardAction.upload,
   TerminalKeyboardAction.fullscreen,
@@ -225,20 +221,12 @@ const preTrackingTerminalKeyboardActionNames = <String>{
   'dash',
   'paste',
   'functionKeys',
-  'tmuxPrefix',
-  'tmuxScrollback',
-  'tmuxMenu',
   'compose',
 };
 
-const tmuxTerminalKeyboardActions = [
-  TerminalKeyboardAction.tmuxPrefix,
-  TerminalKeyboardAction.tmuxScrollback,
-  TerminalKeyboardAction.tmuxMenu,
-];
-
 const defaultTerminalKeyboardItems = [
   TerminalKeyboardItem.builtIn(TerminalKeyboardAction.escape),
+  TerminalKeyboardItem.builtIn(TerminalKeyboardAction.muxer),
   TerminalKeyboardItem.builtIn(TerminalKeyboardAction.control),
   TerminalKeyboardItem.builtIn(TerminalKeyboardAction.alt),
   TerminalKeyboardItem.builtIn(TerminalKeyboardAction.tab),
@@ -260,18 +248,9 @@ const defaultTerminalKeyboardItems = [
   TerminalKeyboardItem.builtIn(TerminalKeyboardAction.pageUp),
   TerminalKeyboardItem.builtIn(TerminalKeyboardAction.pageDown),
   TerminalKeyboardItem.builtIn(TerminalKeyboardAction.functionKeys),
-  TerminalKeyboardItem.builtIn(TerminalKeyboardAction.tmuxPrefix),
-  TerminalKeyboardItem.builtIn(TerminalKeyboardAction.tmuxScrollback),
-  TerminalKeyboardItem.builtIn(TerminalKeyboardAction.tmuxMenu),
   TerminalKeyboardItem.builtIn(TerminalKeyboardAction.snippets),
   TerminalKeyboardItem.builtIn(TerminalKeyboardAction.upload),
   TerminalKeyboardItem.builtIn(TerminalKeyboardAction.fullscreen),
-];
-
-const tmuxTerminalKeyboardItems = [
-  TerminalKeyboardItem.builtIn(TerminalKeyboardAction.tmuxPrefix),
-  TerminalKeyboardItem.builtIn(TerminalKeyboardAction.tmuxScrollback),
-  TerminalKeyboardItem.builtIn(TerminalKeyboardAction.tmuxMenu),
 ];
 
 const terminalKeyboardRowHeightDefault = 50.0;
@@ -381,9 +360,7 @@ extension TerminalKeyboardActionDetails on TerminalKeyboardAction {
     TerminalKeyboardAction.dash => '-',
     TerminalKeyboardAction.paste => 'Paste',
     TerminalKeyboardAction.functionKeys => 'Fn',
-    TerminalKeyboardAction.tmuxPrefix => 'Tmux',
-    TerminalKeyboardAction.tmuxScrollback => 'Scroll',
-    TerminalKeyboardAction.tmuxMenu => 'Tmux+',
+    TerminalKeyboardAction.muxer => 'Muxer',
     TerminalKeyboardAction.snippets => 'Snip',
     TerminalKeyboardAction.compose => 'Compose',
     TerminalKeyboardAction.upload => 'Upload',

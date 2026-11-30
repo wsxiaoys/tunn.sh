@@ -89,6 +89,11 @@ type infoNode struct {
 	// expects them and follows an XDG override. Omitted when the node reported
 	// none (an old node), where the caller falls back to its own default.
 	Uploads string `json:"uploads,omitempty"`
+	// Shell is the node's advertised --shell command line (e.g. "herdr",
+	// "tmux new -A -s tunn"). The flutter client reads it to offer the matching
+	// multiplexer key. Omitted when the node reported none (an old node) or is
+	// offline, so a plain-shell node carries no extra field.
+	Shell string `json:"shell,omitempty"`
 }
 
 // writeInfoJSON prints the reachable nodes as one JSON object on stdout, the
@@ -109,6 +114,7 @@ func (s *Server) writeInfoJSON(w io.Writer, room store.Room, me store.Member, on
 			n.HostKey = node.HostKey
 			n.NAT = node.NAT
 			n.Uploads = node.Uploads
+			n.Shell = node.Shell
 		}
 		out.Nodes = append(out.Nodes, n)
 	}

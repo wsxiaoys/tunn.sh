@@ -1,6 +1,11 @@
-enum TmuxPrefixKey { controlB, controlA }
+/// The prefix key a prefix-based muxer (tmux/herdr/screen) listens for, when a
+/// target pins one. Null (the default) means the muxer's own default applies
+/// (Ctrl+B for tmux/herdr, Ctrl+A for screen), so a screen node is not driven
+/// with tmux's chord.
+enum MuxerPrefixKey { controlB, controlA }
 
-const defaultTmuxPrefixKey = TmuxPrefixKey.controlB;
+/// The fallback prefix when neither the target nor the muxer names one.
+const defaultMuxerPrefixKey = MuxerPrefixKey.controlB;
 
 /// An SSH connection target in the room: the relay itself or one of its nodes.
 ///
@@ -18,10 +23,11 @@ class RoomTarget {
     this.privateKey = '',
     this.passphrase = '',
     this.connectionTimeoutSeconds = 15,
-    this.tmuxPrefixKey = defaultTmuxPrefixKey,
+    this.muxerPrefixKey,
     this.bastionHostId = '',
     this.uploadDirectory = '',
     this.nodeUploadDirectory = '',
+    this.shell = '',
     this.uploadCleanupDays,
   });
 
@@ -33,7 +39,11 @@ class RoomTarget {
   final String privateKey;
   final String passphrase;
   final int connectionTimeoutSeconds;
-  final TmuxPrefixKey tmuxPrefixKey;
+
+  /// The prefix key a prefix-based muxer listens for, pinned on the target
+  /// because the user may move tmux off its default. Null (the default) lets the
+  /// muxer use its own default prefix; ignored by zellij, which has none.
+  final MuxerPrefixKey? muxerPrefixKey;
 
   /// The relay host id this target hops through when the embedded dial bridge
   /// is unavailable. Empty means a direct connection.
@@ -48,6 +58,11 @@ class RoomTarget {
   /// resolved XDG data dir), used when [uploadDirectory] is empty. Empty when
   /// the node advertised none or this target has no advertised root.
   final String nodeUploadDirectory;
+
+  /// The node's advertised `--shell` command line, used to detect which
+  /// multiplexer the terminal attaches to. Empty for the relay or a plain-shell
+  /// node.
+  final String shell;
 
   /// Age in days after which tunn.sh-uploaded files are deleted on the next
   /// upload. Null disables automatic cleanup (the default).
@@ -73,10 +88,11 @@ class RoomTarget {
     String? privateKey,
     String? passphrase,
     int? connectionTimeoutSeconds,
-    TmuxPrefixKey? tmuxPrefixKey,
+    MuxerPrefixKey? muxerPrefixKey,
     String? bastionHostId,
     String? uploadDirectory,
     String? nodeUploadDirectory,
+    String? shell,
     int? uploadCleanupDays,
     bool clearUploadCleanupDays = false,
   }) {
@@ -90,10 +106,11 @@ class RoomTarget {
       passphrase: passphrase ?? this.passphrase,
       connectionTimeoutSeconds:
           connectionTimeoutSeconds ?? this.connectionTimeoutSeconds,
-      tmuxPrefixKey: tmuxPrefixKey ?? this.tmuxPrefixKey,
+      muxerPrefixKey: muxerPrefixKey ?? this.muxerPrefixKey,
       bastionHostId: bastionHostId ?? this.bastionHostId,
       uploadDirectory: uploadDirectory ?? this.uploadDirectory,
       nodeUploadDirectory: nodeUploadDirectory ?? this.nodeUploadDirectory,
+      shell: shell ?? this.shell,
       uploadCleanupDays: clearUploadCleanupDays
           ? null
           : uploadCleanupDays ?? this.uploadCleanupDays,
