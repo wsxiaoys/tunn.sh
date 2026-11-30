@@ -33,6 +33,8 @@ type session struct {
 	env     []string
 	pty     *ptyRequest
 	started bool
+	kind    string // action claimed by claimStart, launched after the request is acked
+	arg     string
 	cmd     *exec.Cmd
 	ptmx    *os.File
 	done    chan struct{}
@@ -85,11 +87,19 @@ func (s *session) serve(reqs <-chan *ssh.Request) {
 			if req.Type != "shell" {
 				_ = ssh.Unmarshal(req.Payload, &arg)
 			}
-			if !s.start(req.Type, arg.Value) {
+			if !s.claimStart(req.Type, arg.Value) {
 				_ = req.Reply(false, nil)
 				continue
 			}
+			// Acknowledge the request before launching the command it
+			// starts: the command runs in its own process, so if it
+			// finishes first it sends its exit status and closes the
+			// channel ahead of this acknowledgement — and a caller still
+			// inside ssh.Session.Start reads that close as a bare EOF, with
+			// no output and no exit status. Replying first puts the
+			// acknowledgement ahead of everything the command produces.
 			_ = req.Reply(true, nil)
+			s.launch()
 		default:
 			_ = req.Reply(false, nil)
 		}
@@ -104,22 +114,38 @@ func (s *session) isStarted() bool {
 	return s.started
 }
 
-// start launches the requested action; false rejects the request.
-func (s *session) start(kind, arg string) bool {
+// claimStart takes the session's single start request (shell/exec/subsystem),
+// recording what to run but launching nothing; false rejects the request. serve
+// acknowledges the request and only then calls launch, so the acknowledgement
+// is written before the command can produce output, an exit status or a channel
+// close: the command is a separate process, and one that exits at once on a
+// loaded host can otherwise close the channel while the caller is still waiting
+// for the acknowledgement — which the caller reads as a bare EOF.
+func (s *session) claimStart(kind, arg string) bool {
 	s.mu.Lock()
+	defer s.mu.Unlock()
 	if s.started {
-		s.mu.Unlock()
 		return false
 	}
 	s.started = true
-	hasPty := s.pty != nil
+	// A subsystem other than sftp is rejected — and, as before, still
+	// consumes the session's one start request.
+	if kind == "subsystem" && arg != "sftp" {
+		return false
+	}
+	s.kind, s.arg = kind, arg
+	return true
+}
+
+// launch runs the action claimed by claimStart. It must run only after the
+// start request has been acknowledged — see serve.
+func (s *session) launch() {
+	s.mu.Lock()
+	kind, arg, hasPty := s.kind, s.arg, s.pty != nil
 	s.mu.Unlock()
 
 	switch kind {
 	case "subsystem":
-		if arg != "sftp" {
-			return false
-		}
 		go s.sftp()
 	case "exec":
 		go s.run(shellCommand(arg)) // --shell is ignored
@@ -130,7 +156,6 @@ func (s *session) start(kind, arg string) bool {
 			go s.run(loginShell()) // a mux needs a terminal
 		}
 	}
-	return true
 }
 
 func (s *session) fail(msg string, code int) {
