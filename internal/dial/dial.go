@@ -1063,15 +1063,18 @@ func (r *runner) launchProbe(ctx context.Context, c proto.Candidate, kind string
 }
 
 // dialQUIC opens a QUIC connection to one candidate, using the runner's
-// transport unless a test injected dialFn. When tlsx carries a client session
-// cache (see pinTLSDirectCached) it uses DialEarly, so a cached ticket resumes
-// in 0-RTT; with no cache DialEarly is never chosen and the dial is a plain
-// 1-RTT handshake.
-func (r *runner) dialQUIC(ctx context.Context, addr net.Addr, tlsx *tls.Config, qc *quic.Config) (*quic.Conn, error) {
+// transport unless a test injected dialFn. When allow0RTT is true AND tlsx
+// carries a client session cache (see pinTLSDirectCached) it uses DialEarly,
+// so a cached ticket resumes in 0-RTT. Unverified candidates (e.g. LAN host
+// addresses raced in r.race) pass allow0RTT=false: DialEarly returns before
+// any packet arrives from the peer, so a blackhole IP would otherwise falsely
+// "win" the race and cancel working WAN/relay legs. Plain Dial still mints and
+// saves the session ticket via ClientSessionCache when the handshake succeeds.
+func (r *runner) dialQUIC(ctx context.Context, addr net.Addr, tlsx *tls.Config, qc *quic.Config, allow0RTT bool) (*quic.Conn, error) {
 	if r.dialFn != nil {
 		return r.dialFn(ctx, addr, tlsx, qc)
 	}
-	if tlsx.ClientSessionCache != nil {
+	if allow0RTT && tlsx.ClientSessionCache != nil {
 		return r.tr.DialEarly(ctx, addr, tlsx, qc)
 	}
 	return r.tr.Dial(ctx, addr, tlsx, qc)
@@ -1082,7 +1085,7 @@ func (r *runner) dialQUIC(ctx context.Context, addr net.Addr, tlsx *tls.Config, 
 // stream as a winner.
 func (r *runner) probeQUIC(ctx context.Context, a *attempt, c proto.Candidate, kind string, ch chan<- *winner, token string, tlsx *tls.Config) {
 	defer r.count.finish()
-	w, err := r.dialWinner(ctx, c, kind, token, tlsx, func(qc *quic.Conn) { a.quic.Store(qc) })
+	w, err := r.dialWinner(ctx, c, kind, token, tlsx, func(qc *quic.Conn) { a.quic.Store(qc) }, false)
 	if err != nil {
 		r.dbg("probe %s: %v", c.Host, err)
 		return
@@ -1107,7 +1110,7 @@ func (r *runner) probeQUIC(ctx context.Context, a *attempt, c proto.Candidate, k
 // completes, so a caller racing many candidates can tear down a loser still
 // blocked in the preface. Callers own the returned winner and must close it on a
 // loss.
-func (r *runner) dialWinner(ctx context.Context, c proto.Candidate, kind, token string, tlsx *tls.Config, onConn func(*quic.Conn)) (*winner, error) {
+func (r *runner) dialWinner(ctx context.Context, c proto.Candidate, kind, token string, tlsx *tls.Config, onConn func(*quic.Conn), allow0RTT bool) (*winner, error) {
 	if r.tr == nil || tlsx == nil {
 		return nil, errors.New("no transport")
 	}
@@ -1120,7 +1123,7 @@ func (r *runner) dialWinner(ctx context.Context, c proto.Candidate, kind, token 
 	// duration is the path's direct RTT sample (≈1 RTT), directly comparable to
 	// the live relay's 1-RTT resume PING/PONG.
 	dialStart := time.Now()
-	qconn, err := r.dialQUIC(ctx, addr, tlsx, quicConfig())
+	qconn, err := r.dialQUIC(ctx, addr, tlsx, quicConfig(), allow0RTT)
 	if err != nil {
 		return nil, err
 	}
@@ -1132,7 +1135,7 @@ func (r *runner) dialWinner(ctx context.Context, c proto.Candidate, kind, token 
 		// handshake, so there is no preface to write. Open the stream (local,
 		// 0-RTT) and return it; rtt is the bare handshake.
 		rtt := time.Since(dialStart)
-		qconn, pipe, err := openDirectRung3(ctx, qconn, tlsx.ClientSessionCache != nil)
+		qconn, pipe, err := openDirectRung3(ctx, qconn, allow0RTT && tlsx.ClientSessionCache != nil)
 		if err != nil {
 			_ = qconn.CloseWithError(0, "")
 			return nil, err
@@ -1255,7 +1258,7 @@ func (r *runner) earlyDirectRace(ctx context.Context, cands []proto.Candidate, p
 	ch := make(chan *winner, len(cands))
 	for _, c := range cands {
 		go func(c proto.Candidate) {
-			w, err := r.dialWinner(rctx, c, "direct-wan", tok, tlsx, nil)
+			w, err := r.dialWinner(rctx, c, "direct-wan", tok, tlsx, nil, true)
 			if err != nil {
 				ch <- nil
 				return
