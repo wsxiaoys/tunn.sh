@@ -212,6 +212,10 @@ type runner struct {
 	stunCh chan datagram
 	tr     *quic.Transport
 	tlsx   *tls.Config
+	// dialFn overrides the QUIC dial in probeQUIC; nil uses tr.Dial. It exists
+	// so a test can inject a slow handshake and pin the RTT measurement window
+	// to the preface exchange that follows it.
+	dialFn func(context.Context, net.Addr, *tls.Config, *quic.Config) (*quic.Conn, error)
 
 	mu       sync.Mutex
 	attempts []*attempt
@@ -315,8 +319,12 @@ func (c *counter) maybeDone() {
 type winner struct {
 	kind string
 	rw   duplex
-	// rtt is the candidate path's measured latency (QUIC handshake + direct
-	// preface), used by the background upgrade's speed-selection policy.
+	// rtt is the candidate path's measured latency: the post-handshake direct
+	// preface round trip (WriteDirectHello → ReadDirectAck) on the already
+	// established QUIC connection, i.e. one end-to-end RTT. It deliberately
+	// excludes the QUIC + TLS handshake so it is comparable to the live relay's
+	// 1-RTT resume PING/PONG sample (resume.Client.SampleRTT), which the
+	// background upgrade's speed-selection policy compares it against.
 	rtt time.Duration
 }
 
@@ -773,6 +781,15 @@ func (r *runner) launchProbe(ctx context.Context, c proto.Candidate, kind string
 	go r.probeQUIC(actx, a, c, kind, ch, token, tlsx)
 }
 
+// dialQUIC opens a QUIC connection to one candidate, using the runner's
+// transport unless a test injected dialFn.
+func (r *runner) dialQUIC(ctx context.Context, addr net.Addr, tlsx *tls.Config, qc *quic.Config) (*quic.Conn, error) {
+	if r.dialFn != nil {
+		return r.dialFn(ctx, addr, tlsx, qc)
+	}
+	return r.tr.Dial(ctx, addr, tlsx, qc)
+}
+
 // probeQUIC opens a QUIC connection to one candidate, pins the node's host key,
 // exchanges the rung-2 preface (which carries the punch token), and offers the
 // stream as a winner.
@@ -787,8 +804,7 @@ func (r *runner) probeQUIC(ctx context.Context, a *attempt, c proto.Candidate, k
 		r.dbg("probe %s: %v", c.Host, err)
 		return
 	}
-	start := time.Now()
-	qconn, err := r.tr.Dial(ctx, addr, tlsx, &quic.Config{MaxIdleTimeout: 60 * time.Second, KeepAlivePeriod: 25 * time.Second})
+	qconn, err := r.dialQUIC(ctx, addr, tlsx, &quic.Config{MaxIdleTimeout: 60 * time.Second, KeepAlivePeriod: 25 * time.Second})
 	if err != nil {
 		r.dbg("probe %s: dial: %v", c.Host, err)
 		return
@@ -807,6 +823,14 @@ func (r *runner) probeQUIC(ctx context.Context, a *attempt, c proto.Candidate, k
 		return
 	}
 	_ = st.SetDeadline(time.Now().Add(prefaceTimeout))
+	// Time only the preface exchange, not the handshake before it. On a direct
+	// or direct-wan candidate this is an exact 1-RTT end-to-end sample on the
+	// already-established QUIC connection (WriteDirectHello → ReadDirectAck);
+	// on a peer-relay leg it waits out R's rendezvous with B, so it measures
+	// the true caller → B path once B is waiting, and at worst over-counts a
+	// not-yet-arrived B's signaling rather than adding a spurious handshake
+	// RTT. Either way it is comparable to the relay's 1-RTT resume PING/PONG.
+	start := time.Now()
 	if err := proto.WriteDirectHello(st, token, r.directFlags()); err != nil {
 		r.dbg("probe %s: hello: %v", c.Host, err)
 		_ = st.Close()
