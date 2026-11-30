@@ -122,11 +122,15 @@ type Config struct {
 	CacheDir      string   // ControlMaster socket + default cache (TUNN_CACHE)
 	StunPrimary   string   // STUN mapping server (TUNN_STUN); "" derives, "off" disables
 	StunSecondary string   // second STUN server for symmetric-NAT detection
-	Log           io.Writer
-	Stdin         io.Reader // default os.Stdin (set by cmd/tunn)
-	Stdout        io.Writer // default os.Stdout (set by cmd/tunn)
-	HeadStart     time.Duration
-	WanWindow     time.Duration
+	// NATCachePath overrides the interface-fingerprinted NAT cache file ("" =
+	// $XDG_CACHE_HOME/tunn/natcache.json). Tests set it to keep the cache
+	// isolated; production leaves it empty. See natcache.go.
+	NATCachePath string
+	Log          io.Writer
+	Stdin        io.Reader // default os.Stdin (set by cmd/tunn)
+	Stdout       io.Writer // default os.Stdout (set by cmd/tunn)
+	HeadStart    time.Duration
+	WanWindow    time.Duration
 	// PeerRelayWindow is how long the in-room peer-relay stage gets before the
 	// central relay fallback starts (0 = DefaultPeerRelayWindow).
 	PeerRelayWindow time.Duration
@@ -523,6 +527,10 @@ func resolveUDPPair(primary, secondary string) (paddr, saddr *net.UDPAddr, err e
 // gatherStun learns the caller's server-reflexive mapping and whether its NAT
 // is symmetric. A disabled or failing STUN returns (nil, false): the caller
 // still punches for a LAN link, it just offers no WAN candidate.
+//
+// It consults the interface-fingerprinted short-TTL NAT cache first (see
+// natcache.go): a repeat dial on the same network skips the dual-STUN wait that
+// a blocked or throttled secondary server would otherwise cost every time.
 func (r *runner) gatherStun(ctx context.Context) (*proto.Candidate, bool) {
 	primary := r.stunServer(r.cfg.StunPrimary, "TUNN_STUN")
 	if disabledStun(primary) {
@@ -533,16 +541,77 @@ func (r *runner) gatherStun(ctx context.Context) (*proto.Candidate, bool) {
 	if err != nil {
 		return nil, false
 	}
+
+	// Consult the cache. The key mixes the local interface fingerprint with the
+	// server pair, so a network switch (or a different STUN pair) misses it.
+	cache := r.natCache()
+	var key string
+	var cached natCacheEntry
+	var hit bool
+	if cache != nil {
+		sec := ""
+		if saddr != nil {
+			sec = saddr.String()
+		}
+		key = natCacheKey(ifaceFingerprint(), paddr.String(), sec)
+		cached, hit = cache.get(key, time.Now())
+	}
+	if hit {
+		switch cached.Class {
+		case natCacheSymmetric:
+			return nil, true
+		case natCacheBlocked:
+			return nil, false
+		case natCacheCone, natCachePrimaryOnly:
+			// Drop the secondary: query the primary only, which still yields the
+			// new socket's fresh srflx port, while the blackholed secondary is
+			// skipped instead of stalling the gather.
+			saddr = nil
+		}
+	}
 	sctx, cancel := context.WithTimeout(ctx, stunGatherTimeout)
 	defer cancel()
-	mapped, symmetric, err := stun.DetectSymmetric(sctx, r.stunPC, paddr, saddr)
+	res, err := stun.DetectNAT(sctx, r.stunPC, paddr, saddr)
 	if err != nil {
-		return nil, symmetric
+		// Only a canceled or expired context reaches here: no verdict to cache.
+		return nil, false
 	}
-	if symmetric {
-		return nil, true
+	if cache != nil {
+		cacheClass(cache, key, res.Class, hit, cached)
 	}
-	return &proto.Candidate{Type: "srflx", Host: mapped.Addr().String(), Port: int(mapped.Port())}, false
+	return natCandidate(res), res.Class == stun.NATSymmetric
+}
+
+// natCandidate turns a NAT verdict into the srflx candidate the caller offers
+// the node, or nil when no usable mapping was learned (a symmetric NAT, or a
+// blocked/silent primary).
+func natCandidate(res stun.NATResult) *proto.Candidate {
+	if !res.Mapped.IsValid() || res.Class == stun.NATSymmetric {
+		return nil
+	}
+	return &proto.Candidate{Type: "srflx", Host: res.Mapped.Addr().String(), Port: int(res.Mapped.Port())}
+}
+
+// cacheClass records the classification of a fresh dual-STUN probe under key.
+// It never overwrites a "cone" entry with the weaker "primary_only" one while
+// the primary is still answering: a primary-only hit re-probes with the same
+// single-server shape and comes back NATUnknown, which must not erase the fact
+// that the mapping was proven endpoint-independent.
+func cacheClass(cache *natCache, key, class string, hit bool, cached natCacheEntry) {
+	switch class {
+	case stun.NATCone:
+		cache.put(key, natCacheCone)
+	case stun.NATSymmetric:
+		cache.put(key, natCacheSymmetric)
+	case stun.NATUDPBlocked, stun.NATStunTimeout:
+		cache.put(key, natCacheBlocked)
+	case stun.NATUnknown:
+		if hit && cached.Class == natCacheCone {
+			cache.put(key, natCacheCone)
+			return
+		}
+		cache.put(key, natCachePrimaryOnly)
+	}
 }
 
 // stunServer resolves a STUN server: the explicit value, else the environment,
