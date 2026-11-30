@@ -36,6 +36,7 @@ import (
 
 	"tunn.sh/internal/diag"
 	"tunn.sh/internal/netiface"
+	"tunn.sh/internal/netwin"
 	"tunn.sh/internal/proto"
 	"tunn.sh/internal/stun"
 )
@@ -339,7 +340,12 @@ func (p *pinger) bind() (net.PacketConn, error) {
 	if p.cfg.newSocket != nil {
 		return p.cfg.newSocket()
 	}
-	return net.ListenUDP("udp", &net.UDPAddr{})
+	pc, err := net.ListenUDP("udp", &net.UDPAddr{})
+	if err != nil {
+		return nil, err
+	}
+	netwin.TuneUDPBuffers(pc)
+	return pc, nil
 }
 
 // readNonQUIC drains the datagrams quic.Transport classifies as non-QUIC,

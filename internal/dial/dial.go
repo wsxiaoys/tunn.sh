@@ -60,6 +60,7 @@ import (
 
 	"tunn.sh/internal/netiface"
 	"tunn.sh/internal/netmon"
+	"tunn.sh/internal/netwin"
 	"tunn.sh/internal/proto"
 	"tunn.sh/internal/resume"
 	"tunn.sh/internal/stun"
@@ -426,7 +427,12 @@ func (r *runner) bind() (net.PacketConn, error) {
 	if r.cfg.newSocket != nil {
 		return r.cfg.newSocket()
 	}
-	return net.ListenUDP("udp", &net.UDPAddr{})
+	pc, err := net.ListenUDP("udp", &net.UDPAddr{})
+	if err != nil {
+		return nil, err
+	}
+	netwin.TuneUDPBuffers(pc)
+	return pc, nil
 }
 
 // readNonQUIC drains the datagrams quic.Transport classifies as non-QUIC (both
