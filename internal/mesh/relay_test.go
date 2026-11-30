@@ -88,6 +88,93 @@ func TestPickRelays(t *testing.T) {
 	}
 }
 
+// regionScore orders a relay's region against the caller's and the target's
+// edge regions: 0 when the relay sits in both known regions, 1 when it sits in
+// one of them, 2 otherwise (unknown region, no anchor, or a third region).
+func TestRegionScore(t *testing.T) {
+	cases := []struct {
+		region, a, b string
+		want         int
+	}{
+		{"nrt", "nrt", "nrt", 0}, // matches both
+		{"nrt", "nrt", "sin", 1}, // matches the caller only
+		{"sin", "nrt", "sin", 1}, // matches the target only
+		{"fra", "nrt", "nrt", 2}, // neither
+		{"", "nrt", "nrt", 2},    // relay has no region
+		{"nrt", "", "", 2},       // neither anchor known
+		{"nrt", "nrt", "", 1},    // target region unknown
+		{"nrt", "", "nrt", 1},    // caller region unknown
+	}
+	for _, c := range cases {
+		if got := regionScore(c.region, c.a, c.b); got != c.want {
+			t.Errorf("regionScore(%q, %q, %q) = %d; want %d", c.region, c.a, c.b, got, c.want)
+		}
+	}
+}
+
+// A direct public node in the caller's and target's own region is preferred
+// over an older one on a third continent: both sit in tier 2, so the pick must
+// break the tie by region affinity before uptime.
+func TestPickRelaysRegionAffinityBeatsUptime(t *testing.T) {
+	relayKind := []string{proto.StreamSSH, proto.StreamRelay}
+	now := time.Date(2026, 1, 1, 0, 0, 0, 0, time.UTC)
+	an := relayAnchors{aRegion: "nrt", bRegion: "nrt"}
+	peers := []relayPeer{
+		// The distant VPS is older and platform-identical, so only the region
+		// affinity can keep it from winning the tier-2 tie.
+		{Key: "fraOld", Kinds: relayKind, Region: "fra", Platform: "linux/amd64", Since: now,
+			Candidates: []proto.Candidate{cand("host", "203.0.113.10", 1), cand("srflx", "203.0.113.10", 1)}},
+		{Key: "nrtNew", Kinds: relayKind, Region: "nrt", Platform: "linux/amd64", Since: now.Add(time.Hour),
+			Candidates: []proto.Candidate{cand("host", "203.0.113.11", 2), cand("srflx", "203.0.113.11", 2)}},
+	}
+	if got := pickRelays(peers, "", "", an, 10); !samePick(got, "nrtNew", "fraOld") {
+		t.Fatalf("pick order = %v; want [nrtNew fraOld]", pickKeys(got))
+	}
+}
+
+// Inside one tier, a relay in either the caller's or the target's region ranks
+// above one in a third region, and the two matches tie-break by uptime.
+func TestPickRelaysRegionAffinityOrder(t *testing.T) {
+	relayKind := []string{proto.StreamSSH, proto.StreamRelay}
+	now := time.Date(2026, 1, 1, 0, 0, 0, 0, time.UTC)
+	an := relayAnchors{aRegion: "nrt", bRegion: "sin"}
+	peers := []relayPeer{
+		{Key: "nrt", Kinds: relayKind, Region: "nrt", Platform: "linux/amd64", Since: now.Add(2 * time.Minute),
+			Candidates: []proto.Candidate{cand("host", "203.0.113.20", 1), cand("srflx", "203.0.113.20", 1)}},
+		{Key: "sin", Kinds: relayKind, Region: "sin", Platform: "linux/amd64", Since: now.Add(time.Minute),
+			Candidates: []proto.Candidate{cand("host", "203.0.113.21", 2), cand("srflx", "203.0.113.21", 2)}},
+		// Oldest and in neither region: uptime alone would put it first, so it
+		// must come last once region affinity leads the tie-break.
+		{Key: "fra", Kinds: relayKind, Region: "fra", Platform: "linux/amd64", Since: now,
+			Candidates: []proto.Candidate{cand("host", "203.0.113.22", 3), cand("srflx", "203.0.113.22", 3)}},
+	}
+	if got := pickRelays(peers, "", "", an, 10); !samePick(got, "sin", "nrt", "fra") {
+		t.Fatalf("pick order = %v; want [sin nrt fra]", pickKeys(got))
+	}
+}
+
+// A relay that is not a direct public node but sits in the caller's region
+// (tier 3) beats one in an unrelated region (tier 4), even though neither is
+// co-located or directly reachable at a public IP.
+func TestPickRelaysRegionAffinityTier3(t *testing.T) {
+	relayKind := []string{proto.StreamSSH, proto.StreamRelay}
+	now := time.Date(2026, 1, 1, 0, 0, 0, 0, time.UTC)
+	// The target's region differs from the caller's: the caller's own region
+	// must still be enough to lift a relay above the rest.
+	an := relayAnchors{aRegion: "nrt", bRegion: "sin"}
+	peers := []relayPeer{
+		// A linux node in a third region, older: it loses on neither platform
+		// rank nor uptime, only on region.
+		{Key: "far", Kinds: relayKind, Region: "fra", Platform: "linux/amd64", Since: now,
+			Candidates: []proto.Candidate{cand("srflx", "192.0.2.31", 1)}},
+		{Key: "near", Kinds: relayKind, Region: "nrt", Platform: "darwin/arm64", Since: now.Add(time.Hour),
+			Candidates: []proto.Candidate{cand("srflx", "192.0.2.32", 2)}},
+	}
+	if got := pickRelays(peers, "", "", an, 10); !samePick(got, "near", "far") {
+		t.Fatalf("pick order = %v; want [near far]", pickKeys(got))
+	}
+}
+
 // relayHello is a node hello that advertises the relay kind with one srflx
 // candidate, as a direct-listener node does.
 func relayHello(port int) proto.Msg {
