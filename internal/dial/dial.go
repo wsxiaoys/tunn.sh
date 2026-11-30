@@ -571,17 +571,42 @@ func (r *runner) learnPeer(ctx context.Context) (peer, error) {
 		case w := <-earlyCh:
 			if w != nil {
 				// The direct path was proven before the relay answered: hand the
-				// winner to run() and let the punch finish in the background,
-				// only to refresh the cache.
+				// winner to run() and let the punch finish in the background to
+				// refresh the cache.
 				r.earlyW = w
 				go func() {
-					<-ech
+					if r := <-ech; r.err == nil && r.resp.OK && cache != nil {
+						cache.put(key, peerCacheEntry{Candidates: r.resp.Candidates, HostKey: r.resp.HostKey, Resume: r.resp.Resume})
+					}
 					_ = pch.Close()
 				}()
 				return cached, nil
 			}
 			res = <-ech
 		case res = <-ech:
+			// If earlyCh already completed at the same instant, take its winner
+			// (it already consumed r.token on the node) rather than leaking it.
+			select {
+			case w := <-earlyCh:
+				if w != nil {
+					if res.err == nil && res.resp.OK {
+						if cache != nil {
+							cache.put(key, peerCacheEntry{Candidates: res.resp.Candidates, HostKey: res.resp.HostKey, Resume: res.resp.Resume})
+						}
+						r.earlyW = w
+						_ = pch.Close()
+						return cached, nil
+					}
+					_ = w.rw.Close()
+				}
+			default:
+				earlyCancel()
+				go func() {
+					if w := <-earlyCh; w != nil {
+						_ = w.rw.Close()
+					}
+				}()
+			}
 		}
 	} else {
 		res = <-ech

@@ -16,6 +16,7 @@ import (
 	"path/filepath"
 	"strings"
 	"sync"
+	"sync/atomic"
 	"testing"
 	"time"
 
@@ -477,10 +478,11 @@ func startLyingStun(t *testing.T) *net.UDPAddr {
 // (after respDelay) returns the PunchResp. DialRelay and Relay fail, so a test
 // proves the session landed on the direct path, not the relay.
 type runnerWakeTransport struct {
-	hostKey   string
-	cands     []proto.Candidate
-	nodeTr    *quic.Transport
-	respDelay time.Duration
+	hostKey      string
+	cands        []proto.Candidate
+	nodeTr       *quic.Transport
+	respDelay    time.Duration
+	respReturned atomic.Bool
 }
 
 func (t *runnerWakeTransport) StartPunch(context.Context) (RelayPunch, error) {
@@ -505,6 +507,7 @@ func (p *runnerWakePunch) Exchange(req proto.PunchReq) (proto.PunchResp, error) 
 	if p.t.respDelay > 0 {
 		time.Sleep(p.t.respDelay)
 	}
+	p.t.respReturned.Store(true)
 	return proto.PunchResp{OK: true, HostKey: p.t.hostKey, Candidates: p.t.cands}, nil
 }
 func (p *runnerWakePunch) Close() error { return nil }
@@ -614,15 +617,13 @@ func TestDialPeerCacheEarlyPunchPingBeatsDelayedPunchResp(t *testing.T) {
 	var out strings.Builder
 	ctx, cancel := context.WithTimeout(context.Background(), 20*time.Second)
 	defer cancel()
-	start := time.Now()
 	if err := Run(ctx, dialConfigFor(t, tr, stunSrv.addr.String(), path, "early\n", &out)); err != nil {
 		t.Fatalf("Run: %v", err)
 	}
-	elapsed := time.Since(start)
 	if out.String() != "early\n" {
 		t.Fatalf("echo = %q; want %q", out.String(), "early\n")
 	}
-	if elapsed >= 350*time.Millisecond {
-		t.Fatalf("dial took %s; the peer-cache PunchPing wakeup should beat the 400ms-delayed PunchResp", elapsed)
+	if tr.respReturned.Load() {
+		t.Fatal("Exchange already returned PunchResp before Run finished; the peer-cache PunchPing wakeup should beat the delayed PunchResp")
 	}
 }

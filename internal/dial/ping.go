@@ -629,6 +629,8 @@ func (p *pinger) routeWANReady(ctx context.Context, r RouteResult, srflx *proto.
 				return failedAttempt(r, failureText(lastErr), start)
 			}
 		case <-ctx.Done():
+			cancel()
+			go drainWan(ch, inflight)
 			return failedAttempt(r, failureText(ctx.Err()), start)
 		}
 	}
