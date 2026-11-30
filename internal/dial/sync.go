@@ -1,4 +1,4 @@
-// This file is `tunn sync`: the caller-side background refresh that `tunn
+// This file is `tunn _sync`: the caller-side background refresh that `tunn
 // dial` spawns once a punch succeeds. Over the relay's warm ControlMaster it
 // asks `ssh <relay> sync <os>/<arch>` what the current client build and room
 // skill are, then refreshes the client binary at $cache/tunn, the managed
@@ -33,7 +33,7 @@ import (
 // 15m → 1h → 6h (see syncInterval).
 const syncSuccess = 6 * time.Hour
 
-// SyncConfig configures one `tunn sync` run.
+// SyncConfig configures one `tunn _sync` run.
 type SyncConfig struct {
 	Relay    string   // relay ssh host (or host:port): "tunn.sh"
 	CacheDir string   // cache dir; "" derives from TUNN_CACHE / ~/.cache/tunn.sh
@@ -320,10 +320,10 @@ func downloadBinary(ctx context.Context, sshCmd []string, relay, platform, dir, 
 	return os.Rename(tmp, filepath.Join(dir, "tunn"))
 }
 
-// runRefresh execs bin's `refresh-ssh-config --relay <relay>` to rewrite the
+// runRefresh execs bin's `_refresh-ssh-config --relay <relay>` to rewrite the
 // managed ssh config block in place.
 func runRefresh(ctx context.Context, bin, relay string) error {
-	cmd := exec.CommandContext(ctx, bin, "refresh-ssh-config", "--relay", relay)
+	cmd := exec.CommandContext(ctx, bin, "_refresh-ssh-config", "--relay", relay)
 	cmd.Stdout = io.Discard
 	cmd.Stderr = io.Discard
 	return cmd.Run()

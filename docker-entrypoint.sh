@@ -26,12 +26,15 @@
 #   TUNN_STUN_ADDR UDP address of the optional STUN server for the direct
 #                 (rung 2) path, e.g. "fly-global-services:3478" on Fly.io
 #                 (needs a UDP [[services]] on :3478); unset = off
+#   TUNN_SESSION_RATE bytes per second each session to a node (ssh -J,
+#                 browser terminal) may move, both directions together,
+#                 after its first chunk (default 125000; 0 = no limit)
 #
 # relay.tunn.sh (browsers):
 #   TUNN_WEB_ADDR       relay HTTP listen address (default :8080; empty = off)
 #   TUNN_APP_URL        the web app pairing links point to (default https://app.tunn.sh)
 #   TUNN_RELAY_URL      how the web app reaches the relay (default wss://relay.tunn.sh)
-#   TUNN_WEB_ORIGIN     comma-separated allowed page origins (default: TUNN_APP_URL's)
+#   TUNN_WEB_ORIGINS    comma-separated allowed page origins (default: TUNN_APP_URL's)
 #   TUNN_WEB_IP_HEADER  client IP header set by the proxy (e.g. X-Real-IP)
 #
 # `--public` is the one flag that cannot be guessed: it is printed in every
@@ -74,7 +77,7 @@ fi
 set -- --web-addr "${TUNN_WEB_ADDR-:8080}" "$@"
 [ -n "${TUNN_APP_URL:-}" ] && set -- --app-url "$TUNN_APP_URL" "$@"
 [ -n "${TUNN_RELAY_URL:-}" ] && set -- --relay-url "$TUNN_RELAY_URL" "$@"
-[ -n "${TUNN_WEB_ORIGIN:-}" ] && set -- --web-origin "$TUNN_WEB_ORIGIN" "$@"
+[ -n "${TUNN_WEB_ORIGINS:-}" ] && set -- --web-origins "$TUNN_WEB_ORIGINS" "$@"
 [ -n "${TUNN_WEB_IP_HEADER:-}" ] && set -- --web-ip-header "$TUNN_WEB_IP_HEADER" "$@"
 [ -n "${TUNN_EDGE_ADDR:-}" ] && set -- --edge-addr "$TUNN_EDGE_ADDR" "$@"
 edge_region="${TUNN_EDGE_REGION:-}"
@@ -83,6 +86,7 @@ case "$edge_region" in
 esac
 [ -n "$edge_region" ] && set -- --edge-region "$edge_region" "$@"
 [ -n "${TUNN_STUN_ADDR:-}" ] && set -- --stun-addr "$TUNN_STUN_ADDR" "$@"
+[ -n "${TUNN_SESSION_RATE:-}" ] && set -- --session-rate "$TUNN_SESSION_RATE" "$@"
 
 # An inline host key needs no file: the server reads TUNN_HOST_KEY itself, so
 # --key (which would be a second, conflicting source) must not be passed.

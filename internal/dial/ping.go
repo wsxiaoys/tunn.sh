@@ -3,10 +3,10 @@ package dial
 // This file implements `tunn ping`: an active, non-short-circuiting diagnostic
 // that measures every route to a node — LAN direct (host candidates), WAN hole
 // punch (srflx candidates), in-room Peer Relay (via an R the relay offers), and
-// the Central Relay — and prints a side-by-side comparison and a verdict.
+// the Relay — and prints a side-by-side comparison and a verdict.
 //
 // `tunn dial` races those routes and aborts the losers, so it can never tell a
-// user whether LAN/WAN/Peer Relay actually beat the Central Relay, or why a
+// user whether LAN/WAN/Peer Relay actually beat the Relay, or why a
 // faster route failed. `tunn ping` runs each route independently on its own
 // one-time punch token (the node consumes a token per accepted direct session,
 // so a shared token could only ever admit one route) and reports RTT
@@ -14,8 +14,8 @@ package dial
 //
 // The diagnostic protocol itself (echo pings and memory-only bandwidth phases)
 // lives in internal/diag and is served identically over a direct QUIC leg
-// (proto.DirectFlagDiag), a peer-relay leg spliced through R, and the central
-// relay (proto.StreamDiag) — so there is no route-specific diagnostic code.
+// (proto.DirectFlagDiag), a peer-relay leg spliced through R, and the relay
+// (proto.StreamDiag) — so there is no route-specific diagnostic code.
 
 import (
 	"context"
@@ -44,10 +44,10 @@ import (
 
 // Route names, as printed in the human table and in --json.
 const (
-	RouteLAN     = "direct-lan" // a host candidate (same LAN)
-	RouteWAN     = "direct-wan" // an srflx candidate via UDP hole punching
-	RoutePeer    = "peer-relay" // spliced through an in-room relay R
-	RouteCentral = "central"    // the Fly relay's data plane
+	RouteLAN   = "direct-lan" // a host candidate (same LAN)
+	RouteWAN   = "direct-wan" // an srflx candidate via UDP hole punching
+	RoutePeer  = "peer-relay" // spliced through an in-room relay R
+	RouteRelay = "relay"      // the Fly relay's data plane
 )
 
 // Route statuses.
@@ -241,13 +241,13 @@ func (p *pinger) run(ctx context.Context, res PingResult) (PingResult, error) {
 
 	// Establish the four routes concurrently — they are independent network
 	// waits, and racing them keeps a stalled direct route from delaying a
-	// working peer or central relay. Measurement then runs serially (see
+	// working peer or relay. Measurement then runs serially (see
 	// orchestrate) so RTT and --bw samples never contend on the shared socket.
 	connects := []func(context.Context) routeAttempt{
 		func(ctx context.Context) routeAttempt { return p.routeLAN(ctx, info) },
 		func(ctx context.Context) routeAttempt { return p.routeWAN(ctx, srflx, class, info) },
 		func(ctx context.Context) routeAttempt { return p.routePeer(ctx, srflx) },
-		func(ctx context.Context) routeAttempt { return p.routeCentral(ctx) },
+		func(ctx context.Context) routeAttempt { return p.routeRelay(ctx) },
 	}
 	res.Routes = orchestrate(ctx, connects, p.measure)
 	for _, rt := range res.Routes {
@@ -546,12 +546,12 @@ func (p *pinger) routePeer(ctx context.Context, srflx *proto.Candidate) routeAtt
 	return connectedAttempt(r, live, detail, start)
 }
 
-// routeCentral connects the Central Relay: `ssh <relay> diag <target>` opens a
+// routeRelay connects the Relay: `ssh <relay> diag <target>` opens a
 // StreamDiag to the node through the Fly relay's data plane, and the caller runs
 // the same diagnostic protocol on it. A node too old for StreamDiag is refused
 // by the relay with a reason on stderr, reported here as unsupported.
-func (p *pinger) routeCentral(ctx context.Context) routeAttempt {
-	r := RouteResult{Route: RouteCentral}
+func (p *pinger) routeRelay(ctx context.Context) routeAttempt {
+	r := RouteResult{Route: RouteRelay}
 	start := time.Now()
 	ds, err := p.diagTrans.DialDiag(ctx)
 	if err != nil {
@@ -808,7 +808,7 @@ func (p *pinger) measure(a routeAttempt) RouteResult {
 	if live.deadline != nil {
 		_ = live.deadline(time.Now().Add(budget))
 	} else {
-		// No settable deadline on this session (the central relay's ssh child):
+		// No settable deadline on this session (the relay's ssh child):
 		// bound it here so a stalled child cannot hang past the budget, up to
 		// the server's own diagTimeout.
 		t := time.AfterFunc(budget, func() { _ = live.close() })
@@ -917,18 +917,18 @@ func oldNodeRoutes() []RouteResult {
 		{Route: RouteLAN, Status: StatusSkipped, Detail: reason},
 		{Route: RouteWAN, Status: StatusSkipped, Detail: reason},
 		{Route: RoutePeer, Status: StatusSkipped, Detail: reason},
-		{Route: RouteCentral, Status: StatusSkipped, Detail: reason},
+		{Route: RouteRelay, Status: StatusSkipped, Detail: reason},
 	}
 }
 
 // verdict is the one-line conclusion: the fastest route that answered, compared
-// against the Central Relay.
+// against the Relay.
 func verdict(routes []RouteResult) string {
-	var fastest, central *RouteResult
+	var fastest, relay *RouteResult
 	for i := range routes {
 		rt := &routes[i]
-		if rt.Route == RouteCentral {
-			central = rt
+		if rt.Route == RouteRelay {
+			relay = rt
 		}
 		if rt.Status != StatusOK {
 			continue
@@ -938,29 +938,29 @@ func verdict(routes []RouteResult) string {
 		}
 	}
 	if fastest == nil {
-		if central != nil && central.Status != StatusOK {
-			return "no route: " + central.Detail
+		if relay != nil && relay.Status != StatusOK {
+			return "no route: " + relay.Detail
 		}
 		return "no route: nothing answered"
 	}
-	if central == nil || central.Status != StatusOK {
-		return fmt.Sprintf("fastest: %s (%s; central relay %s)", fastest.Route, rttStr(fastest.MinMs), centralStatus(central))
+	if relay == nil || relay.Status != StatusOK {
+		return fmt.Sprintf("fastest: %s (%s; relay %s)", fastest.Route, rttStr(fastest.MinMs), relayStatus(relay))
 	}
-	if fastest.Route == RouteCentral {
-		return fmt.Sprintf("fastest: central (%s)", rttStr(fastest.MinMs))
+	if fastest.Route == RouteRelay {
+		return fmt.Sprintf("fastest: relay (%s)", rttStr(fastest.MinMs))
 	}
-	speedup := central.MinMs / maxFloat(fastest.MinMs, 0.001)
-	return fmt.Sprintf("fastest: %s (%s vs central %s, %.1fx faster)", fastest.Route, rttStr(fastest.MinMs), rttStr(central.MinMs), speedup)
+	speedup := relay.MinMs / maxFloat(fastest.MinMs, 0.001)
+	return fmt.Sprintf("fastest: %s (%s vs relay %s, %.1fx faster)", fastest.Route, rttStr(fastest.MinMs), rttStr(relay.MinMs), speedup)
 }
 
-func centralStatus(central *RouteResult) string {
-	if central == nil {
+func relayStatus(relay *RouteResult) string {
+	if relay == nil {
 		return "unavailable"
 	}
-	if central.Detail != "" {
-		return central.Detail
+	if relay.Detail != "" {
+		return relay.Detail
 	}
-	return central.Status
+	return relay.Status
 }
 
 func rttStr(ms float64) string { return fmt.Sprintf("%.1fms", ms) }

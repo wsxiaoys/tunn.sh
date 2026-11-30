@@ -180,7 +180,7 @@ const noClientScript = "#!/bin/sh\necho 'tunn.sh: this server has no tunn client
 //
 // The link points at the stable cache path, so an in-place upgrade (the `mv -f`
 // onto $cache/tunn) never dangles it — and the client still self-updates,
-// because `tunn sync` resolves os.Executable() through the link back to
+// because `tunn _sync` resolves os.Executable() through the link back to
 // $cache/tunn. $cache/tunn itself stays a regular file: macOS keys folder
 // access (TCC) on that path, and the updater refuses a symlinked $cache/tunn.
 //
