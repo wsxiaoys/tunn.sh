@@ -46,7 +46,7 @@ type Config struct {
 
 	// NoRelay opts a node out of serving as an in-room peer relay (rung 3):
 	// it does not advertise the StreamRelay capability, so the server never
-	// picks it as R. Set by `tunn connect --no-relay` / TUNN_NO_RELAY=1.
+	// picks it as R. Set by `tunn connect --no-peer-relay` / TUNN_NO_PEER_RELAY=1.
 	NoRelay bool
 }
 
@@ -517,7 +517,7 @@ func fileSHA256(path string) (string, error) {
 // advertisedStreams is the stream-kind set a node puts in its hello: the base
 // kinds it always serves (StreamSSHResume only when resume is enabled; the
 // diagnostic stream always), plus the in-room peer-relay capability when its
-// direct listener is up and it has not opted out (--no-relay). A node without
+// direct listener is up and it has not opted out (--no-peer-relay). A node without
 // the capability is never picked as R. Resume is advertised exactly when
 // enableResume ran, so the punch's PunchResp.Resume and this set agree.
 func advertisedStreams(direct *directLink, noRelay, resume bool) []string {

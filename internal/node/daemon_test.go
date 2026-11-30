@@ -24,7 +24,7 @@ func TestDaemonArgs(t *testing.T) {
 		t.Fatalf("daemonArgs with shell = %v, want %v", gotShell, wantShell)
 	}
 	gotNoRelay := daemonArgs(Config{Server: "tunn.sh", NoRelay: true}, "/cache/tunn")
-	wantNoRelay := []string{"/cache/tunn", "node", "--relay", "tunn.sh", "--no-relay"}
+	wantNoRelay := []string{"/cache/tunn", "node", "--relay", "tunn.sh", "--no-peer-relay"}
 	if !slices.Equal(gotNoRelay, wantNoRelay) {
 		t.Fatalf("daemonArgs with no-relay = %v, want %v", gotNoRelay, wantNoRelay)
 	}

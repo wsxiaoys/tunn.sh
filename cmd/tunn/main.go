@@ -77,8 +77,8 @@ func main() {
 
 func usage() {
 	fmt.Fprintln(os.Stderr, "usage:")
-	fmt.Fprintln(os.Stderr, "  tunn connect --relay <host[:port]> [--no-relay] [--shell '<cmd>']")
-	fmt.Fprintln(os.Stderr, "  tunn node --relay <host[:port]> [--no-relay] [--shell '<cmd>']")
+	fmt.Fprintln(os.Stderr, "  tunn connect --relay <host[:port]> [--no-peer-relay] [--shell '<cmd>']")
+	fmt.Fprintln(os.Stderr, "  tunn node --relay <host[:port]> [--no-peer-relay] [--shell '<cmd>']")
 	fmt.Fprintln(os.Stderr, "  tunn dial --relay <host[:port]> <target> [port]")
 	fmt.Fprintln(os.Stderr, "  tunn netcheck [--relay <host[:port]>] [--json]")
 	fmt.Fprintln(os.Stderr, "  tunn ping [--relay <host[:port]>] [--count N] [--bw] [--json] <node>")
@@ -93,7 +93,7 @@ func runConnect(args []string) {
 	fs := flag.NewFlagSet("connect", flag.ExitOnError)
 	relay := fs.String("relay", "tunn.sh", "tunn.sh relay address (host or host:port)")
 	shell := fs.String("shell", os.Getenv("TUNN_SHELL"), "command for plain interactive logins (asked for when installing)")
-	noRelay := fs.Bool("no-relay", envTruthy(os.Getenv("TUNN_NO_RELAY")), "do not serve as an in-room peer relay (default: relay when reachable)")
+	noRelay := fs.Bool("no-peer-relay", envTruthy(os.Getenv("TUNN_NO_PEER_RELAY")), "do not serve as an in-room peer relay (default: relay when reachable)")
 	_ = fs.Parse(args)
 	shellSet := false
 	fs.Visit(func(f *flag.Flag) {
@@ -162,7 +162,7 @@ func runNode(args []string) {
 	fs := flag.NewFlagSet("node", flag.ExitOnError)
 	relay := fs.String("relay", "tunn.sh", "tunn.sh relay address (host or host:port)")
 	shell := fs.String("shell", os.Getenv("TUNN_SHELL"), "command for plain interactive logins")
-	noRelay := fs.Bool("no-relay", envTruthy(os.Getenv("TUNN_NO_RELAY")), "do not serve as an in-room peer relay (default: relay when reachable)")
+	noRelay := fs.Bool("no-peer-relay", envTruthy(os.Getenv("TUNN_NO_PEER_RELAY")), "do not serve as an in-room peer relay (default: relay when reachable)")
 	_ = fs.Parse(args)
 
 	cfg := nodeConfig(*relay, *shell, *noRelay)
