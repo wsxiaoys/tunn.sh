@@ -1,9 +1,13 @@
+import 'dart:async';
+
 import 'package:conduit/core/presentation/tunn_brand.dart';
 import 'package:conduit/core/theme/app_palette.dart';
 import 'package:conduit/features/room/data/netcheck_probe.dart';
 import 'package:conduit/features/room/domain/netcheck_result.dart';
 import 'package:conduit/features/room/domain/room_info.dart';
 import 'package:conduit/features/room/presentation/room_controller.dart';
+import 'package:conduit/features/terminal/presentation/terminal_session_controller.dart';
+import 'package:conduit/features/terminal/presentation/terminal_workspace_controller.dart';
 import 'package:flutter/material.dart';
 
 /// The room home: the room's name, your identity in it, the device-global
@@ -13,6 +17,7 @@ import 'package:flutter/material.dart';
 class RoomPage extends StatelessWidget {
   const RoomPage({
     required this.controller,
+    required this.workspace,
     required this.palette,
     required this.onOpenTerminal,
     required this.onOpenFiles,
@@ -24,6 +29,11 @@ class RoomPage extends StatelessWidget {
   });
 
   final RoomController controller;
+
+  /// The live terminal sessions. The room list is the session switcher: a node
+  /// card reads its state from here and long-press ends the node's session.
+  final TerminalWorkspaceController workspace;
+
   final AppPalette palette;
   final ValueChanged<RoomNode> onOpenTerminal;
   final ValueChanged<RoomNode> onOpenFiles;
@@ -68,11 +78,39 @@ class RoomPage extends StatelessWidget {
         palette: palette,
         child: SafeArea(
           child: ListenableBuilder(
-            listenable: controller,
+            listenable: Listenable.merge([controller, workspace]),
             builder: (context, _) => _buildBody(context),
           ),
         ),
       ),
+    );
+  }
+
+  /// The open session for [node], matched by the same `RoomTarget.id` the
+  /// terminal opens with, or null when the node has no session yet.
+  TerminalSessionController? _sessionFor(
+    RoomController controller,
+    RoomNode node,
+  ) {
+    final hostId = controller.hostFor(node).id;
+    for (final session in workspace.sessions) {
+      if (session.host.id == hostId) {
+        return session;
+      }
+    }
+    return null;
+  }
+
+  Widget _nodeCard(RoomController controller, RoomNode node) {
+    final session = _sessionFor(controller, node);
+    return _NodeCard(
+      node: node,
+      sessionLive: session != null,
+      onOpenTerminal: () => onOpenTerminal(node),
+      onOpenFiles: () => onOpenFiles(node),
+      onEndSession: session == null
+          ? null
+          : () => unawaited(workspace.close(session)),
     );
   }
 
@@ -132,11 +170,7 @@ class RoomPage extends StatelessWidget {
             _EmptyNodes(isAdmin: room.admin)
           else
             for (final node in room.nodes) ...[
-              _NodeCard(
-                node: node,
-                onOpenTerminal: () => onOpenTerminal(node),
-                onOpenFiles: () => onOpenFiles(node),
-              ),
+              _nodeCard(controller, node),
               const SizedBox(height: 8),
             ],
           if (controller.errorMessage != null) ...[
@@ -421,13 +455,48 @@ class _RoomHeaderState extends State<_RoomHeader> {
 class _NodeCard extends StatelessWidget {
   const _NodeCard({
     required this.node,
+    required this.sessionLive,
     required this.onOpenTerminal,
     required this.onOpenFiles,
+    this.onEndSession,
   });
 
   final RoomNode node;
+
+  /// Whether the workspace holds an open session for this node: the card shows
+  /// a session badge and long-press offers to end it.
+  final bool sessionLive;
+
   final VoidCallback onOpenTerminal;
   final VoidCallback onOpenFiles;
+
+  /// Ends this node's live session; null when there is none.
+  final VoidCallback? onEndSession;
+
+  Future<void> _confirmEndSession(BuildContext context) async {
+    final confirmed = await showDialog<bool>(
+      context: context,
+      builder: (context) => AlertDialog(
+        title: const Text('End session?'),
+        content: Text(
+          'Disconnect from ${node.name} and close its terminal session.',
+        ),
+        actions: [
+          TextButton(
+            onPressed: () => Navigator.of(context).pop(false),
+            child: const Text('Cancel'),
+          ),
+          FilledButton(
+            onPressed: () => Navigator.of(context).pop(true),
+            child: const Text('End session'),
+          ),
+        ],
+      ),
+    );
+    if (confirmed ?? false) {
+      onEndSession?.call();
+    }
+  }
 
   @override
   Widget build(BuildContext context) {
@@ -441,13 +510,12 @@ class _NodeCard extends StatelessWidget {
         color: colorScheme.surfaceContainerHighest,
         child: ListTile(
           onTap: online ? onOpenTerminal : null,
-          leading: Container(
-            width: 10,
-            height: 10,
-            decoration: BoxDecoration(
-              shape: BoxShape.circle,
-              color: online ? const Color(0xFF22C55E) : colorScheme.outline,
-            ),
+          onLongPress: sessionLive
+              ? () => unawaited(_confirmEndSession(context))
+              : null,
+          leading: _NodeStatusIndicator(
+            online: online,
+            sessionLive: sessionLive,
           ),
           title: Text(
             node.name,
@@ -461,6 +529,9 @@ class _NodeCard extends StatelessWidget {
                   ? (node.platform.isEmpty ? 'online' : node.platform)
                   : 'offline',
               if (node.note.isNotEmpty) node.note,
+              // The long-press end affordance is otherwise invisible; name the
+              // live state so a user learns there is something to end.
+              if (sessionLive) 'session live — long-press to end',
             ].join(' · '),
             maxLines: 2,
             overflow: TextOverflow.ellipsis,
@@ -473,6 +544,63 @@ class _NodeCard extends StatelessWidget {
                 )
               : null,
         ),
+      ),
+    );
+  }
+}
+
+/// The node card's leading status indicator. Offline is a gray dot; online is a
+/// green dot; online with a live session adds a terminal badge so the room list
+/// distinguishes "reachable" from "reachable and already open".
+class _NodeStatusIndicator extends StatelessWidget {
+  const _NodeStatusIndicator({
+    required this.online,
+    required this.sessionLive,
+  });
+
+  final bool online;
+  final bool sessionLive;
+
+  static const Color _online = Color(0xFF22C55E);
+
+  @override
+  Widget build(BuildContext context) {
+    final colorScheme = Theme.of(context).colorScheme;
+    return SizedBox(
+      width: 22,
+      height: 22,
+      child: Stack(
+        clipBehavior: Clip.none,
+        alignment: Alignment.center,
+        children: [
+          Container(
+            key: const ValueKey('node-status-dot'),
+            width: 10,
+            height: 10,
+            decoration: BoxDecoration(
+              shape: BoxShape.circle,
+              color: online ? _online : colorScheme.outline,
+            ),
+          ),
+          if (sessionLive)
+            Positioned(
+              right: -2,
+              bottom: -2,
+              child: Container(
+                key: const ValueKey('node-session-badge'),
+                padding: const EdgeInsets.all(1),
+                decoration: BoxDecoration(
+                  shape: BoxShape.circle,
+                  color: colorScheme.surfaceContainerHighest,
+                ),
+                child: const Icon(
+                  Icons.terminal_rounded,
+                  size: 12,
+                  color: _online,
+                ),
+              ),
+            ),
+        ],
       ),
     );
   }

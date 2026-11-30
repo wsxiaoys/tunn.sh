@@ -164,26 +164,31 @@ void main() {
     });
   });
 
-  group('TerminalStatusBar', () {
-    Widget wrap(Widget child) => MaterialApp(home: Scaffold(body: child));
+  group('TerminalMetaRow', () {
+    // The meta row now lives inside the header, sharing its single bottom
+    // hairline (web's `termbar` + `termmeta`); pump the header and target the
+    // row.
+    Widget wrap(TerminalSessionController session) => MaterialApp(
+      home: Scaffold(
+        body: TerminalHeader(
+          session: session,
+          palette: AppPalette.catppuccin,
+          brightness: Brightness.dark,
+          onBack: () {},
+          onReconnect: () {},
+        ),
+      ),
+    );
 
-    testWidgets('hides itself while disconnected or connecting', (
+    testWidgets('adds no meta row while disconnected or connecting', (
       tester,
     ) async {
       final controller = _StubStatusController(connected: false);
       addTearDown(controller.dispose);
 
-      await tester.pumpWidget(
-        wrap(
-          TerminalStatusBar(
-            session: controller,
-            palette: AppPalette.catppuccin,
-            brightness: Brightness.dark,
-          ),
-        ),
-      );
+      await tester.pumpWidget(wrap(controller));
 
-      expect(tester.getSize(find.byType(TerminalStatusBar)).height, 0);
+      expect(tester.getSize(find.byType(TerminalMetaRow)).height, 0);
     });
 
     testWidgets('shows stat placeholders once connected before samples arrive', (
@@ -192,17 +197,9 @@ void main() {
       final controller = _StubStatusController();
       addTearDown(controller.dispose);
 
-      await tester.pumpWidget(
-        wrap(
-          TerminalStatusBar(
-            session: controller,
-            palette: AppPalette.catppuccin,
-            brightness: Brightness.dark,
-          ),
-        ),
-      );
+      await tester.pumpWidget(wrap(controller));
 
-      expect(tester.getSize(find.byType(TerminalStatusBar)).height, 26);
+      expect(tester.getSize(find.byType(TerminalMetaRow)).height, 24);
       expect(find.byIcon(Icons.folder_outlined), findsNothing);
       expect(find.byIcon(Icons.call_split_rounded), findsNothing);
       expect(find.textContaining('cpu —', findRichText: true), findsOneWidget);
@@ -218,15 +215,7 @@ void main() {
       );
       addTearDown(controller.dispose);
 
-      await tester.pumpWidget(
-        wrap(
-          TerminalStatusBar(
-            session: controller,
-            palette: AppPalette.catppuccin,
-            brightness: Brightness.dark,
-          ),
-        ),
-      );
+      await tester.pumpWidget(wrap(controller));
 
       expect(find.text('project'), findsOneWidget);
       expect(find.text('main'), findsOneWidget);
@@ -243,15 +232,7 @@ void main() {
       );
       addTearDown(controller.dispose);
 
-      await tester.pumpWidget(
-        wrap(
-          TerminalStatusBar(
-            session: controller,
-            palette: AppPalette.catppuccin,
-            brightness: Brightness.dark,
-          ),
-        ),
-      );
+      await tester.pumpWidget(wrap(controller));
 
       expect(find.textContaining('cpu 10%', findRichText: true), findsOneWidget);
       expect(find.textContaining('mem —', findRichText: true), findsOneWidget);
@@ -279,15 +260,7 @@ void main() {
       final controller = _StubStatusController(cwdValue: '/home/user/project');
       addTearDown(controller.dispose);
 
-      await tester.pumpWidget(
-        wrap(
-          TerminalStatusBar(
-            session: controller,
-            palette: AppPalette.catppuccin,
-            brightness: Brightness.dark,
-          ),
-        ),
-      );
+      await tester.pumpWidget(wrap(controller));
 
       await tester.tap(find.byIcon(Icons.folder_outlined));
       await tester.pump();
@@ -312,15 +285,7 @@ void main() {
       );
       addTearDown(controller.dispose);
 
-      await tester.pumpWidget(
-        wrap(
-          TerminalStatusBar(
-            session: controller,
-            palette: AppPalette.catppuccin,
-            brightness: Brightness.dark,
-          ),
-        ),
-      );
+      await tester.pumpWidget(wrap(controller));
 
       expect(tester.takeException(), isNull);
       expect(find.byIcon(Icons.folder_outlined), findsOneWidget);

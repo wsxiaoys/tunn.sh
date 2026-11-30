@@ -5,6 +5,7 @@ import 'package:conduit/features/room/domain/room_info.dart';
 import 'package:conduit/features/room/presentation/onboarding_page.dart';
 import 'package:conduit/features/room/presentation/room_controller.dart';
 import 'package:conduit/features/room/presentation/room_page.dart';
+import 'package:conduit/features/terminal/presentation/terminal_workspace_controller.dart';
 import 'package:flutter/material.dart';
 import 'package:flutter_test/flutter_test.dart';
 
@@ -48,9 +49,14 @@ void main() {
   }
 
   Widget roomPage(RoomController controller) {
+    final workspace = TerminalWorkspaceController(
+      NoNetworkTerminalRepository(),
+    );
+    addTearDown(workspace.dispose);
     return MaterialApp(
       home: RoomPage(
         controller: controller,
+        workspace: workspace,
         palette: AppPalette.catppuccin,
         onOpenTerminal: (_) {},
         onOpenFiles: (_) {},

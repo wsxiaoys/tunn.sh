@@ -137,6 +137,7 @@ class _RoomShellState extends State<RoomShell> {
   Widget _roomPage(RoomController controller) {
     return RoomPage(
       controller: controller,
+      workspace: widget.workspaceController,
       palette: widget.themeController.palette,
       onOpenTerminal: _openTerminal,
       onOpenFiles: _openFiles,

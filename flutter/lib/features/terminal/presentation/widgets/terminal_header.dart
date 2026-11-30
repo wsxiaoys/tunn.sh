@@ -47,62 +47,75 @@ class TerminalHeader extends StatelessWidget {
           bottom: BorderSide(color: palette.hairlineFor(brightness)),
         ),
       ),
-      child: Row(
+      child: Column(
+        mainAxisSize: MainAxisSize.min,
         children: [
-          IconButton(
-            tooltip: 'Room',
-            color: foreground,
-            icon: const Icon(Icons.arrow_back_rounded),
-            onPressed: onBack,
-          ),
-          Expanded(
-            child: Row(
-              children: [
-                Flexible(
-                  child: Text(
-                    session.title,
-                    maxLines: 1,
-                    overflow: TextOverflow.ellipsis,
-                    style: TextStyle(
-                      color: foreground,
-                      fontWeight: FontWeight.w800,
-                      fontSize: 15,
-                      letterSpacing: -0.1,
+          Row(
+            children: [
+              IconButton(
+                tooltip: 'Room',
+                color: foreground,
+                icon: const Icon(Icons.arrow_back_rounded),
+                onPressed: onBack,
+              ),
+              Expanded(
+                child: Row(
+                  children: [
+                    Flexible(
+                      child: Text(
+                        session.title,
+                        maxLines: 1,
+                        overflow: TextOverflow.ellipsis,
+                        style: TextStyle(
+                          color: foreground,
+                          fontWeight: FontWeight.w800,
+                          fontSize: 15,
+                          letterSpacing: -0.1,
+                        ),
+                      ),
                     ),
-                  ),
+                    if (route != null) ...[
+                      const SizedBox(width: 8),
+                      TunnelRouteChip(
+                        route: route,
+                        palette: palette,
+                        brightness: brightness,
+                      ),
+                    ],
+                  ],
                 ),
-                if (route != null) ...[
-                  const SizedBox(width: 8),
-                  TunnelRouteChip(
-                    route: route,
-                    palette: palette,
-                    brightness: brightness,
-                  ),
-                ],
-              ],
-            ),
+              ),
+              if (onToggleInputLine != null)
+                IconButton(
+                  tooltip: 'Input line',
+                  color: inputLineActive
+                      ? palette.accentFor(brightness)
+                      : foreground,
+                  icon: const Icon(Icons.edit_note_rounded),
+                  onPressed: onToggleInputLine,
+                ),
+              if (onOpenFiles != null)
+                IconButton(
+                  tooltip: 'Files',
+                  color: foreground,
+                  icon: const Icon(Icons.folder_open_rounded),
+                  onPressed: onOpenFiles,
+                ),
+              IconButton(
+                tooltip: 'Reconnect',
+                color: foreground,
+                icon: const Icon(Icons.refresh_rounded),
+                onPressed: onReconnect,
+              ),
+            ],
           ),
-          if (onToggleInputLine != null)
-            IconButton(
-              tooltip: 'Input line',
-              color: inputLineActive
-                  ? palette.accentFor(brightness)
-                  : foreground,
-              icon: const Icon(Icons.edit_note_rounded),
-              onPressed: onToggleInputLine,
-            ),
-          if (onOpenFiles != null)
-            IconButton(
-              tooltip: 'Files',
-              color: foreground,
-              icon: const Icon(Icons.folder_open_rounded),
-              onPressed: onOpenFiles,
-            ),
-          IconButton(
-            tooltip: 'Reconnect',
-            color: foreground,
-            icon: const Icon(Icons.refresh_rounded),
-            onPressed: onReconnect,
+          // The slim second row (web's `termmeta`): where the shell is and what
+          // the machine is doing. It shares this header's single bottom hairline
+          // instead of drawing its own bordered strip.
+          TerminalMetaRow(
+            session: session,
+            palette: palette,
+            brightness: brightness,
           ),
         ],
       ),
@@ -130,12 +143,12 @@ String tunnelRouteLabel(TunnelRoute route) {
       : base;
 }
 
-/// A compact strip under [TerminalHeader]: the shell's folder and git branch on
-/// the left, the node's cpu/mem/disk sample on the right. It renders nothing at
-/// all when the session has none of those, so an older node or a disconnected
-/// session adds no height.
-class TerminalStatusBar extends StatelessWidget {
-  const TerminalStatusBar({
+/// The slim second row of [TerminalHeader]: the shell's folder and git branch on
+/// the left, the node's cpu/mem/disk sample on the right (web's `termmeta`). It
+/// renders nothing at all while the session is not connected, so a connecting or
+/// dropped session adds no height.
+class TerminalMetaRow extends StatelessWidget {
+  const TerminalMetaRow({
     required this.session,
     required this.palette,
     required this.brightness,
@@ -163,18 +176,11 @@ class TerminalStatusBar extends StatelessWidget {
       fontFeatures: const [FontFeature.tabularFigures()],
     );
 
-    return Container(
-      height: 26,
-      padding: const EdgeInsets.symmetric(horizontal: 10),
-      decoration: BoxDecoration(
-        color: palette.canvasFor(brightness),
-        border: Border(
-          bottom: BorderSide(color: palette.hairlineFor(brightness)),
-        ),
-      ),
+    return SizedBox(
+      height: 24,
       child: Row(
         // The stats are pushed to the right edge and may scale down when the
-        // row is tight; the left side ellipsizes, so the bar never overflows.
+        // row is tight; the left side ellipsizes, so the row never overflows.
         mainAxisAlignment: MainAxisAlignment.spaceBetween,
         children: [
           Expanded(

@@ -6,6 +6,7 @@ import 'package:conduit/features/room/domain/netcheck_result.dart';
 import 'package:conduit/features/room/domain/room_info.dart';
 import 'package:conduit/features/room/presentation/room_controller.dart';
 import 'package:conduit/features/room/presentation/room_page.dart';
+import 'package:conduit/features/terminal/presentation/terminal_workspace_controller.dart';
 import 'package:flutter/material.dart';
 import 'package:flutter_test/flutter_test.dart';
 
@@ -64,10 +65,16 @@ void main() {
     ValueChanged<RoomNode>? onTerminal,
     VoidCallback? onAppearance,
     NetcheckProbe? netcheckProbe,
+    TerminalWorkspaceController? workspace,
   }) {
+    final ws =
+        workspace ??
+        TerminalWorkspaceController(NoNetworkTerminalRepository());
+    addTearDown(ws.dispose);
     return MaterialApp(
       home: RoomPage(
         controller: controller,
+        workspace: ws,
         palette: AppPalette.catppuccin,
         onOpenTerminal: onTerminal ?? (_) {},
         onOpenFiles: (_) {},
@@ -139,6 +146,107 @@ void main() {
     await tester.pump();
 
     expect(taps, 0);
+  });
+
+  // The room list is the session switcher: the node card distinguishes
+  // offline / online / online-with-a-live-session.
+  Color dotColor(WidgetTester tester, String nodeName) {
+    final container = tester.widget<Container>(
+      find.descendant(
+        of: find.ancestor(
+          of: find.text(nodeName),
+          matching: find.byType(Card),
+        ),
+        matching: find.byKey(const ValueKey('node-status-dot')),
+      ),
+    );
+    return (container.decoration! as BoxDecoration).color!;
+  }
+
+  testWidgets('an offline node shows a gray dot and no session badge', (
+    tester,
+  ) async {
+    final controller = await readyController(const [
+      RoomNode(name: 'gpu', online: false),
+    ]);
+
+    await tester.pumpWidget(wrap(controller));
+    await tester.pumpAndSettle();
+
+    expect(dotColor(tester, 'gpu'), isNot(const Color(0xFF22C55E)));
+    expect(find.byKey(const ValueKey('node-session-badge')), findsNothing);
+  });
+
+  testWidgets('an online node with no session shows a plain green dot', (
+    tester,
+  ) async {
+    final controller = await readyController(const [
+      RoomNode(name: 'laptop', online: true),
+    ]);
+
+    await tester.pumpWidget(wrap(controller));
+    await tester.pumpAndSettle();
+
+    expect(dotColor(tester, 'laptop'), const Color(0xFF22C55E));
+    expect(find.byKey(const ValueKey('node-session-badge')), findsNothing);
+  });
+
+  testWidgets('an online node with a live session shows the session badge', (
+    tester,
+  ) async {
+    const node = RoomNode(name: 'laptop', online: true);
+    final controller = await readyController(const [node]);
+    final workspace = TerminalWorkspaceController(NoNetworkTerminalRepository());
+    workspace.open(controller.hostFor(node));
+
+    await tester.pumpWidget(wrap(controller, workspace: workspace));
+    await tester.pumpAndSettle();
+
+    expect(dotColor(tester, 'laptop'), const Color(0xFF22C55E));
+    expect(find.byKey(const ValueKey('node-session-badge')), findsOneWidget);
+    expect(find.textContaining('session live'), findsOneWidget);
+  });
+
+  testWidgets('long-press ends a live session after confirming', (
+    tester,
+  ) async {
+    const node = RoomNode(name: 'laptop', online: true);
+    final controller = await readyController(const [node]);
+    final workspace = TerminalWorkspaceController(NoNetworkTerminalRepository());
+    workspace.open(controller.hostFor(node));
+
+    await tester.pumpWidget(wrap(controller, workspace: workspace));
+    await tester.pumpAndSettle();
+
+    await tester.longPress(find.text('laptop'));
+    await tester.pumpAndSettle();
+
+    expect(find.text('End session?'), findsOneWidget);
+    await tester.tap(find.text('End session'));
+    await tester.pumpAndSettle();
+
+    expect(workspace.sessions, isEmpty);
+    expect(find.byKey(const ValueKey('node-session-badge')), findsNothing);
+  });
+
+  testWidgets('cancelling the end-session dialog keeps the session', (
+    tester,
+  ) async {
+    const node = RoomNode(name: 'laptop', online: true);
+    final controller = await readyController(const [node]);
+    final workspace = TerminalWorkspaceController(NoNetworkTerminalRepository());
+    workspace.open(controller.hostFor(node));
+
+    await tester.pumpWidget(wrap(controller, workspace: workspace));
+    await tester.pumpAndSettle();
+
+    await tester.longPress(find.text('laptop'));
+    await tester.pumpAndSettle();
+    await tester.tap(find.text('Cancel'));
+    await tester.pumpAndSettle();
+
+    expect(workspace.sessions, hasLength(1));
+    expect(find.byKey(const ValueKey('node-session-badge')), findsOneWidget);
   });
 
   testWidgets('an empty room shows the add-a-node hint', (tester) async {
