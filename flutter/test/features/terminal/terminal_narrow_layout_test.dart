@@ -41,7 +41,6 @@ void main() {
                   palette: AppPalette.catppuccin,
                   brightness: Brightness.dark,
                   onBack: () {},
-                  onReconnect: () {},
                 ),
                 const Expanded(child: SizedBox.expand()),
                 TerminalKeyboardBar(

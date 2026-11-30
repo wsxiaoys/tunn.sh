@@ -11,7 +11,6 @@ class TerminalHeader extends StatelessWidget {
     required this.palette,
     required this.brightness,
     required this.onBack,
-    required this.onReconnect,
     this.onOpenFiles,
     this.inputLineActive = false,
     this.onToggleInputLine,
@@ -22,7 +21,6 @@ class TerminalHeader extends StatelessWidget {
   final AppPalette palette;
   final Brightness brightness;
   final VoidCallback onBack;
-  final VoidCallback onReconnect;
 
   /// Opens the in-terminal files panel; null hides the button (an older node
   /// without the files capability).
@@ -108,12 +106,6 @@ class TerminalHeader extends StatelessWidget {
                     color: foreground,
                     onPressed: onOpenFiles,
                   ),
-                _HeaderButton(
-                  tooltip: 'Reconnect',
-                  icon: Icons.refresh_rounded,
-                  color: foreground,
-                  onPressed: onReconnect,
-                ),
               ],
             ),
           ),

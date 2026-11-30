@@ -131,6 +131,12 @@ class TerminalSessionController extends ChangeNotifier {
   /// winner. It updates in place on a background path upgrade.
   TunnelRoute? get tunnelRoute => _tunnelRoute;
   bool get isConnected => _status == TerminalConnectionStatus.connected;
+
+  /// Whether an automatic or foreground-resume reconnect is in flight or
+  /// pending. The disconnect overlay uses it to decide between "Reconnecting…"
+  /// and offering a manual Retry (once automatic reconnect has given up).
+  bool get isReconnecting => _silentReconnect || _reconnectTimer != null;
+
   TerminalEnterSequence get enterSequence => _enterSequence;
 
   /// The active shell's working directory, or null when the node does not
@@ -302,6 +308,17 @@ class TerminalSessionController extends ChangeNotifier {
       notifyListeners();
     }
     _disconnecting = false;
+  }
+
+  /// Tears down the current transport and connects again. Used by the
+  /// disconnect overlay's manual Retry — the only way back in once automatic
+  /// reconnect has given up. Cancels any pending automatic attempt first.
+  Future<void> reconnect() async {
+    if (_disposed) {
+      return;
+    }
+    await disconnect();
+    await connect();
   }
 
   /// Cancels every session subscription and tears down the live session,
