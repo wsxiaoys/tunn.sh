@@ -13,6 +13,8 @@ class TerminalHeader extends StatelessWidget {
     required this.onBack,
     required this.onReconnect,
     this.onOpenFiles,
+    this.inputLineActive = false,
+    this.onToggleInputLine,
     super.key,
   });
 
@@ -25,6 +27,13 @@ class TerminalHeader extends StatelessWidget {
   /// Opens the in-terminal files panel; null hides the button (an older node
   /// without the files capability).
   final VoidCallback? onOpenFiles;
+
+  /// Whether the Input line (soft-keyboard-free compose field) is active; the
+  /// toggle icon is tinted with the accent while it is.
+  final bool inputLineActive;
+
+  /// Toggles the Input line mode; null hides the button.
+  final VoidCallback? onToggleInputLine;
 
   @override
   Widget build(BuildContext context) {
@@ -73,6 +82,15 @@ class TerminalHeader extends StatelessWidget {
               ],
             ),
           ),
+          if (onToggleInputLine != null)
+            IconButton(
+              tooltip: 'Input line',
+              color: inputLineActive
+                  ? palette.accentFor(brightness)
+                  : foreground,
+              icon: const Icon(Icons.edit_note_rounded),
+              onPressed: onToggleInputLine,
+            ),
           if (onOpenFiles != null)
             IconButton(
               tooltip: 'Files',

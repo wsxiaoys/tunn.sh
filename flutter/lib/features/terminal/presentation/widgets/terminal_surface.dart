@@ -15,6 +15,8 @@ class TerminalSurface extends StatefulWidget {
     required this.focusNode,
     required this.tmuxScrollMode,
     required this.onExitTmuxScrollMode,
+    this.readOnly = false,
+    this.onTapTerminal,
     super.key,
   });
 
@@ -28,6 +30,14 @@ class TerminalSurface extends StatefulWidget {
   final FocusNode? focusNode;
   final bool tmuxScrollMode;
   final VoidCallback onExitTmuxScrollMode;
+
+  /// Input line mode: the terminal takes no soft-keyboard input, so a tap or
+  /// scroll never pops the keyboard up.
+  final bool readOnly;
+
+  /// Invoked on a terminal tap; used to dismiss the soft keyboard in Input line
+  /// mode.
+  final VoidCallback? onTapTerminal;
 
   @override
   State<TerminalSurface> createState() => _TerminalSurfaceState();
@@ -161,7 +171,11 @@ class _TerminalSurfaceState extends State<TerminalSurface> {
               widget.session.terminal,
               controller: _terminalController,
               focusNode: widget.focusNode,
-              autofocus: widget.focusNode != null,
+              autofocus: !widget.readOnly && widget.focusNode != null,
+              readOnly: widget.readOnly,
+              onTapUp: widget.onTapTerminal == null
+                  ? null
+                  : (_, _) => widget.onTapTerminal!(),
               deleteDetection: true,
               keyboardType: TextInputType.visiblePassword,
               theme: widget.palette.terminalThemeFor(widget.brightness),
