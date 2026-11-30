@@ -39,10 +39,19 @@ class DartSshSftpRepository implements SftpRepository {
 }
 
 class DartSshSftpSession implements SftpSession {
-  DartSshSftpSession({required this.client, required this.sftp});
+  DartSshSftpSession({
+    required this.client,
+    required this.sftp,
+    this.closeClient = true,
+  });
 
   final SSHClient client;
   final SftpClient sftp;
+
+  /// Whether [close] also tears down [client]. A standalone SFTP session owns
+  /// its client and closes it; a files session sharing a live terminal's
+  /// client only closes the sftp channel and leaves the terminal connected.
+  final bool closeClient;
   bool _closed = false;
 
   @override
@@ -136,6 +145,9 @@ class DartSshSftpSession implements SftpSession {
     }
     _closed = true;
     sftp.close();
+    if (!closeClient) {
+      return;
+    }
     client.close();
     await client.done;
   }

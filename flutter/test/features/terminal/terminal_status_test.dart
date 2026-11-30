@@ -1,0 +1,417 @@
+import 'dart:async';
+
+import 'package:conduit/core/app_failure.dart';
+import 'package:conduit/core/theme/app_palette.dart';
+import 'package:conduit/features/sftp/domain/sftp_session.dart';
+import 'package:conduit/features/terminal/domain/node_status.dart';
+import 'package:conduit/features/terminal/domain/ssh_session_aux.dart';
+import 'package:conduit/features/terminal/domain/ssh_terminal_session.dart';
+import 'package:conduit/features/terminal/domain/tunn_dial.dart';
+import 'package:conduit/features/terminal/presentation/terminal_session_controller.dart';
+import 'package:conduit/features/terminal/presentation/widgets/terminal_header.dart';
+import 'package:flutter/foundation.dart';
+import 'package:flutter/material.dart';
+import 'package:flutter/services.dart';
+import 'package:flutter_test/flutter_test.dart';
+
+import '../../support/test_doubles.dart';
+
+void main() {
+  group('TerminalSessionController status polling', () {
+    test('polls cwd and resolves the git branch', () async {
+      final session = _FakeAuxSession()..cwdValue = '/home/u/project';
+      session.execResults[gitCmd('/home/u/project', 'rev-parse --abbrev-ref HEAD')] =
+          const ExecOutput(stdout: 'main\n', stderr: '', exitCode: 0);
+      final controller = _controllerFor(session);
+      addTearDown(controller.dispose);
+
+      await controller.connect();
+      await _settle();
+
+      expect(controller.cwd, '/home/u/project');
+      expect(controller.gitBranch, 'main');
+      expect(controller.status, TerminalConnectionStatus.connected);
+    });
+
+    test('resolves a detached HEAD to its short commit', () async {
+      final session = _FakeAuxSession()..cwdValue = '/repo';
+      session.execResults[gitCmd('/repo', 'rev-parse --abbrev-ref HEAD')] =
+          const ExecOutput(stdout: 'HEAD\n', stderr: '', exitCode: 0);
+      session.execResults[gitCmd('/repo', 'rev-parse --short HEAD')] =
+          const ExecOutput(stdout: 'abc1234\n', stderr: '', exitCode: 0);
+      final controller = _controllerFor(session);
+      addTearDown(controller.dispose);
+
+      await controller.connect();
+      await _settle();
+
+      expect(controller.gitBranch, 'abc1234');
+    });
+
+    test('clears the branch silently when git fails', () async {
+      final session = _FakeAuxSession()..cwdValue = '/tmp';
+      session.execResults[gitCmd('/tmp', 'rev-parse --abbrev-ref HEAD')] =
+          const ExecOutput(
+            stdout: '',
+            stderr: 'fatal: not a git repository',
+            exitCode: 128,
+          );
+      final controller = _controllerFor(session);
+      addTearDown(controller.dispose);
+
+      await controller.connect();
+      await _settle();
+
+      expect(controller.cwd, '/tmp');
+      expect(controller.gitBranch, isNull);
+    });
+
+    test('polls node stats', () async {
+      final session = _FakeAuxSession()
+        ..statsValue = const NodeStats(cpu: 20, mem: 55, disk: 70);
+      final controller = _controllerFor(session);
+      addTearDown(controller.dispose);
+
+      await controller.connect();
+      await _settle();
+
+      expect(controller.nodeStats, const NodeStats(cpu: 20, mem: 55, disk: 70));
+      expect(session.statsCalls, greaterThanOrEqualTo(1));
+    });
+
+    test('polls stats again on the interval', () async {
+      final session = _FakeAuxSession()
+        ..statsValue = const NodeStats(cpu: 5, mem: 5, disk: 5);
+      final controller = _controllerFor(
+        session,
+        statsPollInterval: const Duration(milliseconds: 25),
+      );
+      addTearDown(controller.dispose);
+
+      await controller.connect();
+      await Future<void>.delayed(const Duration(milliseconds: 120));
+
+      expect(session.statsCalls, greaterThanOrEqualTo(2));
+    });
+
+    test('refetches stats once after connect when cpu is unknown', () async {
+      final session = _FakeAuxSession()
+        ..statsValue = const NodeStats(cpu: -1, mem: 30, disk: 40);
+      final controller = _controllerFor(
+        session,
+        statsPollInterval: const Duration(seconds: 30),
+        cwdPollInterval: const Duration(seconds: 30),
+        cpuWarmupDelay: const Duration(milliseconds: 30),
+      );
+      addTearDown(controller.dispose);
+
+      await controller.connect();
+      await Future<void>.delayed(const Duration(milliseconds: 90));
+
+      expect(session.statsCalls, greaterThanOrEqualTo(2));
+    });
+
+    test('clears status and stops polling on disconnect', () async {
+      final session = _FakeAuxSession()
+        ..cwdValue = '/home/u'
+        ..statsValue = const NodeStats(cpu: 10, mem: 20, disk: 30);
+      final controller = _controllerFor(
+        session,
+        statsPollInterval: const Duration(milliseconds: 20),
+        cwdPollInterval: const Duration(milliseconds: 20),
+      );
+      addTearDown(controller.dispose);
+
+      await controller.connect();
+      await _settle();
+      expect(controller.cwd, '/home/u');
+
+      await controller.disconnect();
+      expect(controller.cwd, isNull);
+      expect(controller.gitBranch, isNull);
+      expect(controller.nodeStats, isNull);
+
+      final statsCalls = session.statsCalls;
+      await Future<void>.delayed(const Duration(milliseconds: 80));
+      expect(session.statsCalls, statsCalls);
+    });
+
+    test('a session without aux capabilities polls nothing', () async {
+      final controller = TerminalSessionController(
+        host: buildHost('plain'),
+        repository: ImmediateTerminalRepository(TrackableTerminalSession()),
+        statsPollInterval: const Duration(milliseconds: 20),
+        cwdPollInterval: const Duration(milliseconds: 20),
+      );
+      addTearDown(controller.dispose);
+
+      await controller.connect();
+      await Future<void>.delayed(const Duration(milliseconds: 60));
+
+      expect(controller.cwd, isNull);
+      expect(controller.nodeStats, isNull);
+    });
+
+    test('exec and openSftp throw when not connected', () {
+      final controller = TerminalSessionController(
+        host: buildHost('offline'),
+        repository: NoNetworkTerminalRepository(),
+      );
+      addTearDown(controller.dispose);
+
+      expect(() => controller.exec('ls'), throwsA(isA<AppFailure>()));
+      expect(controller.openSftp, throwsA(isA<AppFailure>()));
+    });
+  });
+
+  group('TerminalStatusBar', () {
+    Widget wrap(Widget child) => MaterialApp(home: Scaffold(body: child));
+
+    testWidgets('hides entirely when the session has no status', (tester) async {
+      final controller = _StubStatusController();
+      addTearDown(controller.dispose);
+
+      await tester.pumpWidget(
+        wrap(
+          TerminalStatusBar(
+            session: controller,
+            palette: AppPalette.catppuccin,
+            brightness: Brightness.dark,
+          ),
+        ),
+      );
+
+      expect(tester.getSize(find.byType(TerminalStatusBar)).height, 0);
+      expect(find.byIcon(Icons.folder_outlined), findsNothing);
+      expect(find.byIcon(Icons.call_split_rounded), findsNothing);
+      expect(find.textContaining('cpu', findRichText: true), findsNothing);
+    });
+
+    testWidgets('shows the cwd basename, branch and metrics', (tester) async {
+      final controller = _StubStatusController(
+        cwdValue: '/home/user/project',
+        branchValue: 'main',
+        statsValue: const NodeStats(cpu: 23, mem: 61, disk: 44),
+      );
+      addTearDown(controller.dispose);
+
+      await tester.pumpWidget(
+        wrap(
+          TerminalStatusBar(
+            session: controller,
+            palette: AppPalette.catppuccin,
+            brightness: Brightness.dark,
+          ),
+        ),
+      );
+
+      expect(find.text('project'), findsOneWidget);
+      expect(find.text('main'), findsOneWidget);
+      expect(find.textContaining('cpu 23%', findRichText: true), findsOneWidget);
+      expect(find.textContaining('mem 61%', findRichText: true), findsOneWidget);
+      expect(find.textContaining('disk 44%', findRichText: true), findsOneWidget);
+    });
+
+    testWidgets('omits metrics the node did not report', (tester) async {
+      final controller = _StubStatusController(
+        statsValue: const NodeStats(cpu: 10, mem: -1, disk: -1),
+      );
+      addTearDown(controller.dispose);
+
+      await tester.pumpWidget(
+        wrap(
+          TerminalStatusBar(
+            session: controller,
+            palette: AppPalette.catppuccin,
+            brightness: Brightness.dark,
+          ),
+        ),
+      );
+
+      expect(find.textContaining('cpu 10%', findRichText: true), findsOneWidget);
+      expect(find.textContaining('mem', findRichText: true), findsNothing);
+      expect(find.textContaining('disk', findRichText: true), findsNothing);
+    });
+
+    testWidgets('tapping the folder copies the full path', (tester) async {
+      final calls = <MethodCall>[];
+      tester.binding.defaultBinaryMessenger.setMockMethodCallHandler(
+        SystemChannels.platform,
+        (call) async {
+          if (call.method == 'Clipboard.setData') {
+            calls.add(call);
+          }
+          return null;
+        },
+      );
+      addTearDown(
+        () => tester.binding.defaultBinaryMessenger.setMockMethodCallHandler(
+          SystemChannels.platform,
+          null,
+        ),
+      );
+
+      final controller = _StubStatusController(cwdValue: '/home/user/project');
+      addTearDown(controller.dispose);
+
+      await tester.pumpWidget(
+        wrap(
+          TerminalStatusBar(
+            session: controller,
+            palette: AppPalette.catppuccin,
+            brightness: Brightness.dark,
+          ),
+        ),
+      );
+
+      await tester.tap(find.byIcon(Icons.folder_outlined));
+      await tester.pump();
+
+      expect(calls, hasLength(1));
+      final args = calls.single.arguments as Map<Object?, Object?>;
+      expect(args['text'], '/home/user/project');
+      expect(find.text('Copied path'), findsOneWidget);
+    });
+
+    testWidgets('renders without overflow at a narrow phone width', (
+      tester,
+    ) async {
+      tester.view.physicalSize = const Size(320 * 3, 700 * 3);
+      tester.view.devicePixelRatio = 3.0;
+      addTearDown(tester.view.reset);
+
+      final controller = _StubStatusController(
+        cwdValue: '/Users/someone/very/long/path/to/a/deeply/nested/project',
+        branchValue: 'feature/very-long-branch-name',
+        statsValue: const NodeStats(cpu: 99, mem: 88, disk: 77),
+      );
+      addTearDown(controller.dispose);
+
+      await tester.pumpWidget(
+        wrap(
+          TerminalStatusBar(
+            session: controller,
+            palette: AppPalette.catppuccin,
+            brightness: Brightness.dark,
+          ),
+        ),
+      );
+
+      expect(tester.takeException(), isNull);
+      expect(find.byIcon(Icons.folder_outlined), findsOneWidget);
+      expect(find.byIcon(Icons.call_split_rounded), findsOneWidget);
+      expect(find.textContaining('cpu 99%', findRichText: true), findsOneWidget);
+    });
+
+    test('statusBarBaseName returns the folder name', () {
+      expect(statusBarBaseName('/home/user/project'), 'project');
+      expect(statusBarBaseName('/home/user/project/'), 'project');
+      expect(statusBarBaseName('/'), '/');
+      expect(statusBarBaseName('~'), '~');
+    });
+  });
+}
+
+TerminalSessionController _controllerFor(
+  _FakeAuxSession session, {
+  Duration statsPollInterval = const Duration(seconds: 5),
+  Duration cwdPollInterval = const Duration(seconds: 3),
+  Duration cpuWarmupDelay = const Duration(milliseconds: 1200),
+}) {
+  return TerminalSessionController(
+    host: buildHost('status'),
+    repository: ImmediateTerminalRepository(session),
+    statsPollInterval: statsPollInterval,
+    cwdPollInterval: cwdPollInterval,
+    cpuWarmupDelay: cpuWarmupDelay,
+  );
+}
+
+Future<void> _settle() =>
+    Future<void>.delayed(const Duration(milliseconds: 20));
+
+class _FakeAuxSession implements SshTerminalSession, SshSessionAux {
+  String? cwdValue;
+  NodeStats? statsValue;
+  final Map<String, ExecOutput> execResults = <String, ExecOutput>{};
+  final List<String> commands = <String>[];
+  int cwdCalls = 0;
+  int statsCalls = 0;
+  final Completer<void> _done = Completer<void>();
+
+  @override
+  Stream<List<int>> get stdout => const Stream.empty();
+
+  @override
+  Stream<List<int>> get stderr => const Stream.empty();
+
+  @override
+  Future<void> get done => _done.future;
+
+  @override
+  bool get isAlive => !_done.isCompleted;
+
+  @override
+  ValueListenable<TunnelRoute?>? get tunnelRoute => null;
+
+  @override
+  Future<void> send(List<int> data) async {}
+
+  @override
+  void resize(int columns, int rows, int pixelWidth, int pixelHeight) {}
+
+  @override
+  Future<void> close() async {
+    if (!_done.isCompleted) {
+      _done.complete();
+    }
+  }
+
+  @override
+  Future<NodeStats?> fetchStats() async {
+    statsCalls += 1;
+    return statsValue;
+  }
+
+  @override
+  Future<String?> fetchCwd() async {
+    cwdCalls += 1;
+    return cwdValue;
+  }
+
+  @override
+  Future<ExecOutput> exec(
+    String command, {
+    Duration timeout = const Duration(seconds: 8),
+  }) async {
+    commands.add(command);
+    return execResults[command] ??
+        const ExecOutput(stdout: '', stderr: '', exitCode: 1);
+  }
+
+  @override
+  Future<SftpSession> openSftp() async {
+    throw UnimplementedError();
+  }
+}
+
+class _StubStatusController extends TerminalSessionController {
+  _StubStatusController({
+    this.cwdValue,
+    this.branchValue,
+    this.statsValue,
+  }) : super(host: buildHost('stub'), repository: NoNetworkTerminalRepository());
+
+  final String? cwdValue;
+  final String? branchValue;
+  final NodeStats? statsValue;
+
+  @override
+  String? get cwd => cwdValue;
+
+  @override
+  String? get gitBranch => branchValue;
+
+  @override
+  NodeStats? get nodeStats => statsValue;
+}

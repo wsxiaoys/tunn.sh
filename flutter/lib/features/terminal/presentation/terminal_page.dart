@@ -211,6 +211,11 @@ class _TerminalPageState extends State<TerminalPage> {
                           _focusNode.requestFocus();
                         },
                       ),
+                      TerminalStatusBar(
+                        session: activeSession,
+                        palette: palette,
+                        brightness: brightness,
+                      ),
                       SessionTabs(
                         workspace: widget.workspace,
                         activeSession: activeSession,
