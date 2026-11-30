@@ -1,0 +1,572 @@
+import 'dart:convert';
+import 'dart:typed_data';
+
+import 'package:conduit/core/theme/app_palette.dart';
+import 'package:conduit/features/sftp/domain/sftp_entry.dart';
+import 'package:conduit/features/sftp/domain/sftp_session.dart';
+import 'package:conduit/features/terminal/domain/git_changes.dart';
+import 'package:conduit/features/terminal/domain/node_status.dart';
+import 'package:conduit/features/terminal/presentation/terminal_session_controller.dart';
+import 'package:conduit/features/terminal/presentation/widgets/terminal_file_viewer.dart';
+import 'package:conduit/features/terminal/presentation/widgets/terminal_files_panel.dart';
+import 'package:conduit/features/terminal/presentation/widgets/terminal_header.dart';
+import 'package:flutter/material.dart';
+import 'package:flutter_test/flutter_test.dart';
+
+import '../../support/test_doubles.dart';
+
+SftpEntry _dir(String path, String name) =>
+    SftpEntry(name: name, path: path, kind: SftpEntryKind.directory);
+
+SftpEntry _file(String path, String name, {int? size}) =>
+    SftpEntry(name: name, path: path, kind: SftpEntryKind.file, size: size);
+
+Future<void> _pumpPanel(
+  WidgetTester tester, {
+  required _FakeFilesSession session,
+  double width = 400,
+  double height = 700,
+  TerminalFilesTab tab = TerminalFilesTab.browse,
+}) async {
+  await tester.pumpWidget(
+    MaterialApp(
+      home: Scaffold(
+        body: Center(
+          child: SizedBox(
+            width: width,
+            height: height,
+            child: TerminalFilesPanel(
+              session: session,
+              palette: AppPalette.catppuccin,
+              brightness: Brightness.dark,
+              initialTab: tab,
+            ),
+          ),
+        ),
+      ),
+    ),
+  );
+  await tester.pumpAndSettle();
+}
+
+Future<void> _pumpViewer(
+  WidgetTester tester, {
+  required _FakeSftp sftp,
+  required String path,
+  required String name,
+}) async {
+  await tester.pumpWidget(
+    MaterialApp(
+      home: Scaffold(
+        body: TerminalFileViewer(
+          sftp: sftp,
+          path: path,
+          name: name,
+          subtitle: '/f',
+          palette: AppPalette.catppuccin,
+          brightness: Brightness.dark,
+          onBack: () {},
+          onInsert: (_) {},
+        ),
+      ),
+    ),
+  );
+  await tester.pumpAndSettle();
+}
+
+void main() {
+  group('Browse tab', () {
+    testWidgets('starts at the terminal cwd and navigates in and back up', (
+      tester,
+    ) async {
+      final sftp = _FakeSftp(
+        home: '/home/u',
+        tree: {
+          '/home/u': [
+            _dir('/home/u/project', 'project'),
+            _file('/home/u/notes.txt', 'notes.txt'),
+          ],
+          '/home/u/project': [
+            _dir('/home/u/project/src', 'src'),
+            _file('/home/u/project/README.md', 'README.md'),
+          ],
+          '/home/u/project/src': [
+            _file('/home/u/project/src/main.dart', 'main.dart'),
+          ],
+        },
+      );
+      final session = _FakeFilesSession(
+        sftp: sftp,
+        cwdValue: '/home/u/project',
+      );
+      addTearDown(session.dispose);
+
+      await _pumpPanel(tester, session: session);
+
+      expect(find.text('/home/u/project'), findsOneWidget);
+      expect(find.text('src'), findsOneWidget);
+      expect(find.text('README.md'), findsOneWidget);
+
+      await tester.tap(find.text('src'));
+      await tester.pumpAndSettle();
+      expect(find.text('main.dart'), findsOneWidget);
+
+      await tester.tap(find.text('..'));
+      await tester.pumpAndSettle();
+      expect(find.text('README.md'), findsOneWidget);
+    });
+
+    testWidgets('toggles hidden dotfiles', (tester) async {
+      final sftp = _FakeSftp(
+        home: '/home/u',
+        tree: {
+          '/home/u': [
+            _file('/home/u/.env', '.env'),
+            _file('/home/u/README.md', 'README.md'),
+          ],
+        },
+      );
+      final session = _FakeFilesSession(sftp: sftp, cwdValue: '/home/u');
+      addTearDown(session.dispose);
+
+      await _pumpPanel(tester, session: session);
+
+      expect(find.text('.env'), findsNothing);
+      await tester.tap(find.byTooltip('Show hidden files'));
+      await tester.pumpAndSettle();
+      expect(find.text('.env'), findsOneWidget);
+    });
+
+    testWidgets('inserts a shell-quoted path into the terminal', (
+      tester,
+    ) async {
+      final sftp = _FakeSftp(
+        home: '/home/u',
+        tree: {
+          '/home/u': [_dir('/home/u/my project', 'my project')],
+        },
+      );
+      final session = _FakeFilesSession(sftp: sftp, cwdValue: '/home/u');
+      addTearDown(session.dispose);
+
+      await _pumpPanel(tester, session: session);
+
+      await tester.tap(find.byTooltip('Insert path'));
+      await tester.pump();
+
+      expect(session.sent, ["'/home/u/my project' "]);
+    });
+
+    testWidgets('closes only the files session, never the terminal', (
+      tester,
+    ) async {
+      final sftp = _FakeSftp(
+        home: '/home/u',
+        tree: {
+          '/home/u': [_file('/home/u/README.md', 'README.md')],
+        },
+      );
+      final session = _FakeFilesSession(sftp: sftp, cwdValue: '/home/u');
+      addTearDown(session.dispose);
+
+      await _pumpPanel(tester, session: session);
+      expect(session.sftpOpens, 1);
+
+      await tester.pumpWidget(const SizedBox());
+      await tester.pumpAndSettle();
+      expect(sftp.closeCount, 1);
+    });
+  });
+
+  group('Changes tab', () {
+    testWidgets('renders the branch, ahead/behind and the three groups', (
+      tester,
+    ) async {
+      const cwd = '/home/u/project';
+      const status =
+          '/home/u/project\u0000'
+          '## main...origin/main [ahead 2, behind 1]\u0000'
+          ' M mod.txt\u0000'
+          'A  add.txt\u0000'
+          '?? new.txt\u0000';
+      final sftp = _FakeSftp(home: '/home/u', tree: {cwd: []});
+      final session = _FakeFilesSession(
+        sftp: sftp,
+        cwdValue: cwd,
+        execResults: {
+          statusCmd(cwd): const ExecOutput(
+            stdout: status,
+            stderr: '',
+            exitCode: 0,
+          ),
+        },
+      );
+      addTearDown(session.dispose);
+
+      await _pumpPanel(tester, session: session, tab: TerminalFilesTab.changes);
+
+      expect(find.text('main'), findsOneWidget);
+      expect(find.text('↑2'), findsOneWidget);
+      expect(find.text('↓1'), findsOneWidget);
+      expect(find.text('STAGED'), findsOneWidget);
+      expect(find.text('CHANGES'), findsOneWidget);
+      expect(find.text('UNTRACKED'), findsOneWidget);
+      expect(find.text('mod.txt'), findsOneWidget);
+      expect(find.text('add.txt'), findsOneWidget);
+      expect(find.text('new.txt'), findsOneWidget);
+    });
+
+    testWidgets('opens a unified diff when a changed file is tapped', (
+      tester,
+    ) async {
+      const cwd = '/repo';
+      const change = GitChange(x: ' ', y: 'M', path: 'a.txt');
+      const diff = '@@ -1 +1 @@\n-old\n+new\n';
+      final sftp = _FakeSftp(home: '/repo', tree: {cwd: []});
+      final session = _FakeFilesSession(
+        sftp: sftp,
+        cwdValue: cwd,
+        execResults: {
+          statusCmd(cwd): const ExecOutput(
+            stdout: '/repo\u0000## main\u0000 M a.txt\u0000',
+            stderr: '',
+            exitCode: 0,
+          ),
+          diffCmd(cwd, change, staged: false): const ExecOutput(
+            stdout: diff,
+            stderr: '',
+            exitCode: 0,
+          ),
+        },
+      );
+      addTearDown(session.dispose);
+
+      await _pumpPanel(tester, session: session, tab: TerminalFilesTab.changes);
+      await tester.tap(find.text('a.txt'));
+      await tester.pumpAndSettle();
+
+      expect(find.text('@@ -1 +1 @@'), findsOneWidget);
+      expect(find.text('-old'), findsOneWidget);
+      expect(find.text('+new'), findsOneWidget);
+    });
+
+    testWidgets('shows a calm state when the folder is not a repository', (
+      tester,
+    ) async {
+      const cwd = '/tmp';
+      final sftp = _FakeSftp(home: '/tmp', tree: {cwd: []});
+      final session = _FakeFilesSession(
+        sftp: sftp,
+        cwdValue: cwd,
+        execResults: {
+          statusCmd(cwd): const ExecOutput(
+            stdout: '',
+            stderr: 'fatal: not a git repository',
+            exitCode: 128,
+          ),
+        },
+      );
+      addTearDown(session.dispose);
+
+      await _pumpPanel(tester, session: session, tab: TerminalFilesTab.changes);
+
+      expect(find.text('Not a git repository'), findsOneWidget);
+    });
+
+    testWidgets('shows git unavailable when exec fails', (tester) async {
+      const cwd = '/repo';
+      final sftp = _FakeSftp(home: '/repo', tree: {cwd: []});
+      final session = _FakeFilesSession(
+        sftp: sftp,
+        cwdValue: cwd,
+        execThrows: true,
+      );
+      addTearDown(session.dispose);
+
+      await _pumpPanel(tester, session: session, tab: TerminalFilesTab.changes);
+
+      expect(find.text('Git is unavailable on this node'), findsOneWidget);
+    });
+
+    testWidgets('reports a clean working tree', (tester) async {
+      const cwd = '/repo';
+      final sftp = _FakeSftp(home: '/repo', tree: {cwd: []});
+      final session = _FakeFilesSession(
+        sftp: sftp,
+        cwdValue: cwd,
+        execResults: {
+          statusCmd(cwd): const ExecOutput(
+            stdout: '/repo\u0000## main\u0000',
+            stderr: '',
+            exitCode: 0,
+          ),
+        },
+      );
+      addTearDown(session.dispose);
+
+      await _pumpPanel(tester, session: session, tab: TerminalFilesTab.changes);
+
+      expect(find.text('Working tree clean'), findsOneWidget);
+    });
+  });
+
+  group('Docs tab', () {
+    testWidgets('lists documents and opens the Markdown preview + source', (
+      tester,
+    ) async {
+      const cwd = '/home/u';
+      final sftp = _FakeSftp(
+        home: cwd,
+        tree: {
+          cwd: [
+            _file('/home/u/README.md', 'README.md'),
+            _file('/home/u/notes.txt', 'notes.txt'),
+          ],
+          '/home/u/docs': [_file('/home/u/docs/guide.md', 'guide.md')],
+        },
+        files: {
+          '/home/u/README.md': Uint8List.fromList(
+            utf8.encode('# Title\n\nHello **world**\n'),
+          ),
+        },
+      );
+      final session = _FakeFilesSession(sftp: sftp, cwdValue: cwd);
+      addTearDown(session.dispose);
+
+      await _pumpPanel(tester, session: session, tab: TerminalFilesTab.docs);
+
+      expect(find.text('README.md'), findsOneWidget);
+      expect(find.text('notes.txt'), findsOneWidget);
+      expect(find.text('guide.md'), findsOneWidget);
+
+      await tester.tap(find.text('README.md'));
+      await tester.pumpAndSettle();
+      expect(find.text('Title'), findsOneWidget);
+
+      await tester.tap(find.byTooltip('Source'));
+      await tester.pumpAndSettle();
+      expect(find.textContaining('# Title'), findsOneWidget);
+    });
+  });
+
+  group('TerminalFileViewer', () {
+    testWidgets('renders text with line numbers', (tester) async {
+      final sftp = _FakeSftp(
+        home: '/f',
+        tree: {
+          '/f': [_file('/f/a.txt', 'a.txt', size: 8)],
+        },
+        files: {
+          '/f/a.txt': Uint8List.fromList(utf8.encode('one\ntwo\n')),
+        },
+      );
+
+      await _pumpViewer(tester, sftp: sftp, path: '/f/a.txt', name: 'a.txt');
+
+      expect(find.text('one\ntwo\n'), findsOneWidget);
+      expect(find.text('1\n2'), findsOneWidget);
+    });
+
+    testWidgets('notices a binary file', (tester) async {
+      final sftp = _FakeSftp(
+        home: '/f',
+        tree: {
+          '/f': [_file('/f/b.bin', 'b.bin', size: 4)],
+        },
+        files: {
+          '/f/b.bin': Uint8List.fromList([1, 0, 2, 3]),
+        },
+      );
+
+      await _pumpViewer(tester, sftp: sftp, path: '/f/b.bin', name: 'b.bin');
+
+      expect(find.text('Binary file'), findsOneWidget);
+    });
+
+    testWidgets('refuses a file larger than the preview limit', (tester) async {
+      final sftp = _FakeSftp(
+        home: '/f',
+        tree: {
+          '/f': [
+            _file('/f/big.bin', 'big.bin', size: previewMaxBytes + 1),
+          ],
+        },
+      );
+
+      await _pumpViewer(tester, sftp: sftp, path: '/f/big.bin', name: 'big.bin');
+
+      expect(find.text('File too large to preview'), findsOneWidget);
+    });
+  });
+
+  testWidgets('the header shows a Files button that opens the panel', (
+    tester,
+  ) async {
+    var opened = 0;
+    final sftp = _FakeSftp(home: '/home/u', tree: {'/home/u': []});
+    final session = _FakeFilesSession(sftp: sftp, cwdValue: '/home/u');
+    addTearDown(session.dispose);
+
+    await tester.pumpWidget(
+      MaterialApp(
+        home: Scaffold(
+          body: TerminalHeader(
+            session: session,
+            palette: AppPalette.catppuccin,
+            brightness: Brightness.dark,
+            onBack: () {},
+            onReconnect: () {},
+            onOpenFiles: () => opened++,
+          ),
+        ),
+      ),
+    );
+
+    expect(find.byIcon(Icons.folder_open_rounded), findsOneWidget);
+    await tester.tap(find.byTooltip('Files'));
+    expect(opened, 1);
+  });
+
+  testWidgets('renders cleanly at a narrow 320px width', (tester) async {
+    tester.view.physicalSize = const Size(320 * 3, 640 * 3);
+    tester.view.devicePixelRatio = 3.0;
+    addTearDown(tester.view.reset);
+
+    final sftp = _FakeSftp(
+      home: '/home/u',
+      tree: {
+        '/home/u': [
+          _dir('/home/u/project', 'project'),
+          _file('/home/u/.env', '.env'),
+          _file('/home/u/README.md', 'README.md'),
+        ],
+      },
+    );
+    final session = _FakeFilesSession(sftp: sftp, cwdValue: '/home/u');
+    addTearDown(session.dispose);
+
+    await tester.pumpWidget(
+      MaterialApp(
+        home: Scaffold(
+          body: TerminalFilesPanel(
+            session: session,
+            palette: AppPalette.catppuccin,
+            brightness: Brightness.dark,
+          ),
+        ),
+      ),
+    );
+    await tester.pumpAndSettle();
+
+    expect(tester.takeException(), isNull);
+    expect(find.text('Browse'), findsOneWidget);
+    expect(find.text('Changes'), findsOneWidget);
+    expect(find.text('Docs'), findsOneWidget);
+  });
+}
+
+class _FakeFilesSession extends TerminalSessionController {
+  _FakeFilesSession({
+    required this.sftp,
+    this.cwdValue,
+    this.execResults = const {},
+    this.execThrows = false,
+  }) : super(
+         host: buildHost('files'),
+         repository: NoNetworkTerminalRepository(),
+       );
+
+  final SftpSession sftp;
+  final String? cwdValue;
+  final Map<String, ExecOutput> execResults;
+  final bool execThrows;
+  final List<String> sent = <String>[];
+  int sftpOpens = 0;
+
+  @override
+  bool get isConnected => true;
+
+  @override
+  String? get cwd => cwdValue;
+
+  @override
+  Future<SftpSession> openSftp() async {
+    sftpOpens += 1;
+    return sftp;
+  }
+
+  @override
+  Future<ExecOutput> exec(
+    String command, {
+    Duration timeout = const Duration(seconds: 8),
+  }) async {
+    if (execThrows) {
+      throw StateError('exec unavailable');
+    }
+    return execResults[command] ??
+        const ExecOutput(stdout: '', stderr: '', exitCode: 1);
+  }
+
+  @override
+  void sendText(String text) {
+    sent.add(text);
+  }
+}
+
+class _FakeSftp implements SftpSession {
+  _FakeSftp({required this.home, required this.tree, this.files = const {}});
+
+  final String home;
+  final Map<String, List<SftpEntry>> tree;
+  final Map<String, Uint8List> files;
+  final List<String> listed = <String>[];
+  int closeCount = 0;
+
+  @override
+  Future<List<SftpEntry>> list(String path) async {
+    listed.add(path);
+    final entries = tree[path];
+    if (entries == null) {
+      throw StateError('No such directory: $path');
+    }
+    return List.of(entries);
+  }
+
+  @override
+  Future<String> resolve(String path) async => path == '.' ? home : path;
+
+  @override
+  Future<Uint8List> read(
+    String path, {
+    void Function(int bytesRead, int? total)? onProgress,
+  }) async {
+    final bytes = files[path];
+    if (bytes == null) {
+      throw StateError('No such file: $path');
+    }
+    onProgress?.call(bytes.length, bytes.length);
+    return bytes;
+  }
+
+  @override
+  Future<void> write(
+    String path,
+    Stream<Uint8List> data,
+    int length, {
+    void Function(int bytesSent)? onProgress,
+  }) async {}
+
+  @override
+  Future<void> makeDirectory(String path) async {}
+
+  @override
+  Future<void> rename(String from, String to) async {}
+
+  @override
+  Future<void> delete(SftpEntry entry) async {}
+
+  @override
+  Future<void> close() async {
+    closeCount += 1;
+  }
+}

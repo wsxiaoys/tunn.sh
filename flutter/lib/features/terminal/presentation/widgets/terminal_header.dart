@@ -12,6 +12,7 @@ class TerminalHeader extends StatelessWidget {
     required this.brightness,
     required this.onBack,
     required this.onReconnect,
+    this.onOpenFiles,
     super.key,
   });
 
@@ -20,6 +21,10 @@ class TerminalHeader extends StatelessWidget {
   final Brightness brightness;
   final VoidCallback onBack;
   final VoidCallback onReconnect;
+
+  /// Opens the in-terminal files panel; null hides the button (an older node
+  /// without the files capability).
+  final VoidCallback? onOpenFiles;
 
   @override
   Widget build(BuildContext context) {
@@ -68,6 +73,13 @@ class TerminalHeader extends StatelessWidget {
               ],
             ),
           ),
+          if (onOpenFiles != null)
+            IconButton(
+              tooltip: 'Files',
+              color: foreground,
+              icon: const Icon(Icons.folder_open_rounded),
+              onPressed: onOpenFiles,
+            ),
           IconButton(
             tooltip: 'Reconnect',
             color: foreground,
