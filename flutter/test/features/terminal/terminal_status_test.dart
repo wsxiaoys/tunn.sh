@@ -191,6 +191,22 @@ void main() {
       expect(tester.getSize(find.byType(TerminalMetaRow)).height, 0);
     });
 
+    testWidgets('stays compact: a 48px primary row plus the 24px meta row', (
+      tester,
+    ) async {
+      // Web parity (`.tb-main` 48 + `.termmeta` 24 + the 1px hairline): the old
+      // 8px container padding is gone, so the header must not creep back up.
+      final disconnected = _StubStatusController(connected: false);
+      addTearDown(disconnected.dispose);
+      await tester.pumpWidget(wrap(disconnected));
+      expect(tester.getSize(find.byType(TerminalHeader)).height, 49);
+
+      final connected = _StubStatusController();
+      addTearDown(connected.dispose);
+      await tester.pumpWidget(wrap(connected));
+      expect(tester.getSize(find.byType(TerminalHeader)).height, 73);
+    });
+
     testWidgets('shows stat placeholders once connected before samples arrive', (
       tester,
     ) async {

@@ -40,7 +40,9 @@ class TerminalHeader extends StatelessWidget {
     final foreground = palette.foregroundFor(brightness);
     final route = session.tunnelRoute;
     return Container(
-      padding: const EdgeInsets.fromLTRB(8, 8, 8, 8),
+      // Web parity: no vertical padding — the 48px primary row and the 24px
+      // meta row carry their own breathing room, so the header stays 72px tall.
+      padding: const EdgeInsets.fromLTRB(4, 0, 6, 0),
       decoration: BoxDecoration(
         color: palette.canvasFor(brightness),
         border: Border(
@@ -50,64 +52,68 @@ class TerminalHeader extends StatelessWidget {
       child: Column(
         mainAxisSize: MainAxisSize.min,
         children: [
-          Row(
-            children: [
-              IconButton(
-                tooltip: 'Room',
-                color: foreground,
-                icon: const Icon(Icons.arrow_back_rounded),
-                onPressed: onBack,
-              ),
-              Expanded(
-                child: Row(
-                  children: [
-                    Flexible(
-                      child: Text(
-                        session.title,
-                        maxLines: 1,
-                        overflow: TextOverflow.ellipsis,
-                        style: TextStyle(
-                          color: foreground,
-                          fontWeight: FontWeight.w800,
-                          fontSize: 15,
-                          letterSpacing: -0.1,
+          // Web's `.tb-main`: a 48px primary row with 40x40 actions.
+          SizedBox(
+            height: 48,
+            child: Row(
+              children: [
+                _HeaderButton(
+                  tooltip: 'Room',
+                  icon: Icons.arrow_back_rounded,
+                  color: foreground,
+                  onPressed: onBack,
+                ),
+                Expanded(
+                  child: Row(
+                    children: [
+                      Flexible(
+                        child: Text(
+                          session.title,
+                          maxLines: 1,
+                          overflow: TextOverflow.ellipsis,
+                          style: TextStyle(
+                            color: foreground,
+                            fontWeight: FontWeight.w800,
+                            fontSize: 15,
+                            letterSpacing: -0.1,
+                          ),
                         ),
                       ),
-                    ),
-                    if (route != null) ...[
-                      const SizedBox(width: 8),
-                      TunnelRouteChip(
-                        route: route,
-                        palette: palette,
-                        brightness: brightness,
-                      ),
+                      if (route != null) ...[
+                        const SizedBox(width: 8),
+                        TunnelRouteChip(
+                          route: route,
+                          palette: palette,
+                          brightness: brightness,
+                        ),
+                      ],
                     ],
-                  ],
+                  ),
                 ),
-              ),
-              if (onToggleInputLine != null)
-                IconButton(
-                  tooltip: 'Input line',
-                  color: inputLineActive
-                      ? palette.accentFor(brightness)
-                      : foreground,
-                  icon: const Icon(Icons.edit_note_rounded),
-                  onPressed: onToggleInputLine,
-                ),
-              if (onOpenFiles != null)
-                IconButton(
-                  tooltip: 'Files',
+                if (onToggleInputLine != null)
+                  _HeaderButton(
+                    tooltip: 'Input line',
+                    icon: Icons.edit_note_rounded,
+                    color: inputLineActive
+                        ? palette.accentFor(brightness)
+                        : foreground,
+                    onPressed: onToggleInputLine,
+                  ),
+                if (onOpenFiles != null)
+                  _HeaderButton(
+                    tooltip: 'Files',
+                    icon: Icons.folder_open_rounded,
+                    color: foreground,
+                    onPressed: onOpenFiles,
+                  ),
+                _HeaderButton(
+                  tooltip: 'Reconnect',
+                  icon: Icons.refresh_rounded,
                   color: foreground,
-                  icon: const Icon(Icons.folder_open_rounded),
-                  onPressed: onOpenFiles,
+                  onPressed: onReconnect,
                 ),
-              IconButton(
-                tooltip: 'Reconnect',
-                color: foreground,
-                icon: const Icon(Icons.refresh_rounded),
-                onPressed: onReconnect,
-              ),
-            ],
+              ],
+            ),
           ),
           // The slim second row (web's `termmeta`): where the shell is and what
           // the machine is doing. It shares this header's single bottom hairline
@@ -176,47 +182,47 @@ class TerminalMetaRow extends StatelessWidget {
       fontFeatures: const [FontFeature.tabularFigures()],
     );
 
-    return SizedBox(
-      height: 24,
-      child: Row(
-        // The stats are pushed to the right edge and may scale down when the
-        // row is tight; the left side ellipsizes, so the row never overflows.
-        mainAxisAlignment: MainAxisAlignment.spaceBetween,
-        children: [
-          Expanded(
-            child: Row(
-              children: [
-                if (cwd != null)
-                  _CwdLabel(
-                    cwd: cwd,
-                    color: muted,
-                    textStyle: textStyle,
-                  ),
-                if (cwd != null && branch != null) const SizedBox(width: 10),
-                if (branch != null)
-                  Flexible(
-                    child: _StatusItem(
-                      icon: Icons.call_split_rounded,
-                      label: branch,
-                      color: muted,
-                      textStyle: textStyle,
+    return Padding(
+      // Web's `.termmeta` indents the meta text past the primary row's actions.
+      padding: const EdgeInsets.symmetric(horizontal: 8),
+      child: SizedBox(
+        height: 24,
+        child: Row(
+          // The stats are pushed to the right edge and may scale down when the
+          // row is tight; the left side ellipsizes, so the row never overflows.
+          mainAxisAlignment: MainAxisAlignment.spaceBetween,
+          children: [
+            Expanded(
+              child: Row(
+                children: [
+                  if (cwd != null)
+                    _CwdLabel(cwd: cwd, color: muted, textStyle: textStyle),
+                  if (cwd != null && branch != null) const SizedBox(width: 10),
+                  if (branch != null)
+                    Flexible(
+                      child: _StatusItem(
+                        icon: Icons.call_split_rounded,
+                        label: branch,
+                        color: muted,
+                        textStyle: textStyle,
+                      ),
                     ),
-                  ),
-              ],
-            ),
-          ),
-          Flexible(
-            child: FittedBox(
-              fit: BoxFit.scaleDown,
-              child: _StatsRow(
-                stats: stats,
-                palette: palette,
-                brightness: brightness,
-                textStyle: textStyle,
+                ],
               ),
             ),
-          ),
-        ],
+            Flexible(
+              child: FittedBox(
+                fit: BoxFit.scaleDown,
+                child: _StatsRow(
+                  stats: stats,
+                  palette: palette,
+                  brightness: brightness,
+                  textStyle: textStyle,
+                ),
+              ),
+            ),
+          ],
+        ),
       ),
     );
   }
@@ -393,6 +399,38 @@ class _StatChip extends StatelessWidget {
         ],
       ),
       style: textStyle,
+    );
+  }
+}
+
+/// A slim header action: web's 40x40 `.tb` button, sized down from Material's
+/// 48px tap target so the header row stays compact (matching `app.tunn.sh`).
+class _HeaderButton extends StatelessWidget {
+  const _HeaderButton({
+    required this.tooltip,
+    required this.icon,
+    required this.color,
+    required this.onPressed,
+  });
+
+  final String tooltip;
+  final IconData icon;
+  final Color color;
+  final VoidCallback? onPressed;
+
+  @override
+  Widget build(BuildContext context) {
+    return IconButton(
+      tooltip: tooltip,
+      color: color,
+      iconSize: 22,
+      icon: Icon(icon),
+      onPressed: onPressed,
+      style: IconButton.styleFrom(
+        minimumSize: const Size(40, 40),
+        padding: EdgeInsets.zero,
+        tapTargetSize: MaterialTapTargetSize.shrinkWrap,
+      ),
     );
   }
 }
