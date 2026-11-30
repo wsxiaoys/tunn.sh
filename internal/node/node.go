@@ -55,13 +55,38 @@ type FatalError struct{ Msg string }
 
 func (e *FatalError) Error() string { return "tunn.sh: " + e.Msg }
 
+// DaemonRunningError reports that another daemon already holds this cache dir's
+// single-instance lock ($cache/tunn.pid). Run returns it before doing any work,
+// so the caller must exit without a restart — the same treatment as FatalError,
+// which `tunn daemon` maps to exitRefused (3) for a supervisor's
+// RestartPreventExitStatus.
+type DaemonRunningError struct{ PID int }
+
+func (e *DaemonRunningError) Error() string {
+	if e.PID > 0 {
+		return fmt.Sprintf("tunn.sh: another node is already running (pid %d); exiting", e.PID)
+	}
+	return "tunn.sh: another node is already running; exiting"
+}
+
 // Run connects to tunn.sh and serves until ctx is cancelled or the server
 // refuses the node. Disconnects are retried with backoff once the node has
 // connected successfully at least once.
+//
+// It first takes the single-instance lock on $cache/tunn.pid (lockDaemon) and
+// holds it for the whole process lifetime, so a supervised or detached node is
+// protected against a second start even though only `connect` used to hold a
+// lock (and only during install). A second instance exits with
+// DaemonRunningError instead of fighting the first over the room key.
 func Run(ctx context.Context, cfg Config) error {
 	if cfg.Log == nil {
 		cfg.Log = os.Stderr
 	}
+	lock, err := lockDaemon(cfg.CacheDir)
+	if err != nil {
+		return err
+	}
+	defer lock.release()
 	hostKey, err := loadOrCreateHostKey(cfg.CacheDir)
 	if err != nil {
 		return fmt.Errorf("host key: %w", err)

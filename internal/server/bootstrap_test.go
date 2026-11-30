@@ -51,8 +51,8 @@ func TestBootstrapScript(t *testing.T) {
 	if !strings.Contains(s, `exec "$bin" connect --relay`) {
 		t.Errorf("default script should exec connect:\n%s", s)
 	}
-	if fg := bootstrapScript(ParsePublic("example.com:2222"), cs, connectOpts{foreground: true}); !strings.Contains(fg, `exec "$bin" node --relay`) {
-		t.Errorf("foreground script should exec node:\n%s", fg)
+	if fg := bootstrapScript(ParsePublic("example.com:2222"), cs, connectOpts{foreground: true}); !strings.Contains(fg, `exec "$bin" daemon --relay`) {
+		t.Errorf("foreground script should exec daemon:\n%s", fg)
 	}
 	cs.add("darwin/arm64", bin)
 	multi := bootstrapScript(ParsePublic("example.com:2222"), cs, connectOpts{})

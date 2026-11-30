@@ -1,6 +1,7 @@
 package node
 
 import (
+	"errors"
 	"fmt"
 	"html"
 	"io"
@@ -70,6 +71,12 @@ var (
 	pidAlive = func(pid int) bool {
 		return syscall.Kill(pid, 0) == nil
 	}
+
+	// lockDaemon's retry cadence: how long to wait between attempts at the
+	// single-instance lock, and how many retries after the first try. A seam so
+	// a test does not have to sit through the real 3s.
+	daemonLockRetry = time.Second
+	daemonLockTries = 3
 )
 
 // InstallResult describes what InstallDaemon installed: the unit / pid file it
@@ -83,8 +90,8 @@ type InstallResult struct {
 }
 
 // InstallDaemon installs and starts a user-level autostart unit (systemd
-// --user on Linux, launchd on macOS) running `<bin> node --relay …
-// [--shell …]` with the current TUNN_SSH / TUNN_CACHE / PATH. `node` is the
+// --user on Linux, launchd on macOS) running `<bin> daemon --relay …
+// [--shell …]` with the current TUNN_SSH / TUNN_CACHE / PATH. `daemon` is the
 // foreground verb: unlike `connect` (which installs the unit and exits), it
 // runs the node loop directly, so the unit's ExecStart / ProgramArguments
 // need no extra flag to keep it in the foreground of the service manager.
@@ -92,7 +99,7 @@ type InstallResult struct {
 // When no supported user service manager is reachable — an unprivileged
 // container or sandbox with no `systemd --user`, or a macOS SSH session with
 // no GUI launchd domain — it does NOT write a dead unit file and does NOT
-// fail: it falls back to a self-managed detached `tunn node` (installDetached)
+// fail: it falls back to a self-managed detached `tunn daemon` (installDetached)
 // so `tunn connect` still exits 0 and the node comes online.
 //
 // It is idempotent: when the generated unit is byte-identical to the one on
@@ -145,7 +152,7 @@ func InstallDaemon(cfg Config, bin string) (InstallResult, error) {
 }
 
 // installDetached is the fallback when no user service manager is available:
-// run `tunn node` as a self-managed detached background process instead of a
+// run `tunn daemon` as a self-managed detached background process instead of a
 // systemd / launchd unit. The node's stdio is bound to /dev/null and the log
 // file — never to the caller's pipes — so `ssh host 'ssh tunn.sh connect | sh'`
 // does not hang waiting for them to close. The launcher Setsid-detaches it from
@@ -153,22 +160,20 @@ func InstallDaemon(cfg Config, bin string) (InstallResult, error) {
 // sandbox restart destroys the PID namespace and takes the node with it; the
 // returned Command is what to put in an entrypoint if persistence is required.
 //
-// A non-blocking flock on the pid file serializes concurrent installs, and a
-// previous instance named by that file is replaced after restartDelaySeconds.
+// A previous instance named by the pid file is replaced after
+// restartDelaySeconds. That pid is only a hint (readPID + signal 0); whether a
+// node is actually running is decided by the daemon's own flock on the pid file
+// (lockDaemon in Run), so a stale pid just means "start fresh" and the new
+// daemon exits with DaemonRunningError if the old one never died.
 func installDetached(cfg Config, bin string, log io.Writer) (InstallResult, error) {
 	if err := os.MkdirAll(cfg.CacheDir, 0o755); err != nil {
 		return InstallResult{}, err
 	}
 	pidPath := pidFilePath(cfg.CacheDir)
-	unlock, ok := lockFile(pidPath)
-	if !ok {
-		// Another `connect` holds the install lock; it is already (re)starting
-		// the node, so do not spawn a duplicate.
-		fmt.Fprintln(log, "tunn.sh: a background node install is already in progress")
-		return InstallResult{Path: pidPath, Fallback: true, Command: persistCommand(cfg, bin)}, nil
-	}
-	defer unlock()
-
+	// No install-time flock here: a running daemon holds the flock on this very
+	// file for its whole life (Run → lockDaemon), so taking it again would
+	// always fail against a live node and `connect` could never replace one.
+	// Single-instance is the daemon's lock, not this launcher's.
 	old := 0
 	if p := readPID(pidPath); p > 0 && p != os.Getpid() && pidAlive(p) {
 		old = p
@@ -185,8 +190,10 @@ func installDetached(cfg Config, bin string, log io.Writer) (InstallResult, erro
 // detachedScript is the /bin/sh line the detached launcher runs: stop a
 // previous instance (after a short delay, so `connect` — which runs inside the
 // session that node serves — prints its ✔ and exits before the node goes away),
-// then start a fresh `tunn node` with its stdio bound to /dev/null and
-// $cache/tunn.log, and record its pid.
+// then start a fresh `tunn daemon` with its stdio bound to /dev/null and
+// $cache/tunn.log. It does not write the pid file: the daemon records its own
+// pid once it holds the lock, so a refused start leaves the running node's pid
+// (and thus the next replace) intact.
 func detachedScript(cfg Config, bin string, oldPID int) string {
 	var b strings.Builder
 	if oldPID > 0 {
@@ -200,29 +207,73 @@ func detachedScript(cfg Config, bin string, oldPID int) string {
 	}
 	logPath := filepath.Join(cfg.CacheDir, "tunn.log")
 	fmt.Fprintf(&b, "%s </dev/null >>%s 2>&1 &\n", strings.Join(q, " "), shQuote(logPath))
-	fmt.Fprintf(&b, "echo $! > %s\n", shQuote(pidFilePath(cfg.CacheDir)))
 	return b.String()
 }
 
-// pidFilePath is the pid file the detached fallback node records itself in.
+// pidFilePath is the pid file the daemon records itself in — and the file whose
+// flock (see lockDaemon) is its single-instance lock.
 func pidFilePath(cache string) string { return filepath.Join(cache, "tunn.pid") }
 
-// lockFile takes a non-blocking exclusive flock on path. It returns a release
-// func and whether the lock was taken; a second `connect` gets ok=false and
-// leaves the (re)start to the first.
-func lockFile(path string) (func(), bool) {
-	f, err := os.OpenFile(path, os.O_CREATE|os.O_RDWR, 0o644)
-	if err != nil {
-		return func() {}, false
+// daemonLock is a held single-instance lock: the open pid file carrying the
+// exclusive flock. Keep it for the process lifetime.
+type daemonLock struct{ f *os.File }
+
+func (l *daemonLock) release() {
+	_ = syscall.Flock(int(l.f.Fd()), syscall.LOCK_UN)
+	_ = l.f.Close()
+}
+
+// lockDaemon takes the daemon's single-instance lock and records our pid in it.
+// The caller holds the result for the process lifetime; the kernel releases the
+// flock on exit, so a crash leaves no stale lock to clean up.
+//
+// It retries a held lock on the daemonLockRetry/daemonLockTries cadence (long
+// enough that a replace-style restart — the launcher stops the old node, then
+// starts a new one — does not depend on millisecond timing), then reports it as
+// DaemonRunningError rather than waiting forever: a second start must fail
+// fast and cleanly so a supervisor (systemd's RestartPreventExitStatus=3) leaves
+// it down instead of crash-looping.
+//
+// The pid file is never unlinked: unlinking a lock file is how two holders
+// appear (the second locks a fresh inode while the first still owns the old
+// one). The flock — not the recorded pid — is the liveness test; readPID is
+// only the detached launcher's replace-old hint.
+//
+// The exec interaction: self-upgrade replaces the image with syscall.Exec (same
+// pid). execve closes every FD_CLOEXEC descriptor — which is what os.OpenFile
+// gives by default — so the flock drops across the exec and the new image
+// re-acquires it here on startup. That leaves a sub-millisecond window in which
+// another instance could win the lock; we accept it, because the exec only
+// happens on self-upgrade and the loser exits cleanly with DaemonRunningError
+// instead of running a duplicate.
+func lockDaemon(cache string) (*daemonLock, error) {
+	if err := os.MkdirAll(cache, 0o755); err != nil {
+		return nil, err
 	}
-	if err := syscall.Flock(int(f.Fd()), syscall.LOCK_EX|syscall.LOCK_NB); err != nil {
+	path := pidFilePath(cache)
+	for try := 0; ; try++ {
+		f, err := os.OpenFile(path, os.O_CREATE|os.O_RDWR, 0o644)
+		if err != nil {
+			return nil, err
+		}
+		err = syscall.Flock(int(f.Fd()), syscall.LOCK_EX|syscall.LOCK_NB)
+		if err == nil {
+			_ = f.Truncate(0)
+			if _, werr := f.WriteAt([]byte(strconv.Itoa(os.Getpid())+"\n"), 0); werr != nil {
+				f.Close()
+				return nil, werr
+			}
+			return &daemonLock{f: f}, nil
+		}
 		f.Close()
-		return func() {}, false
+		if !errors.Is(err, syscall.EWOULDBLOCK) {
+			return nil, fmt.Errorf("lock %s: %w", path, err)
+		}
+		if try >= daemonLockTries { // daemonLockTries retries after the first try
+			return nil, &DaemonRunningError{PID: readPID(path)}
+		}
+		time.Sleep(daemonLockRetry)
 	}
-	return func() {
-		_ = syscall.Flock(int(f.Fd()), syscall.LOCK_UN)
-		f.Close()
-	}, true
 }
 
 // readPID reads a pid from path, returning 0 when it is absent or malformed.
@@ -241,7 +292,7 @@ func readPID(path string) int {
 // persistCommand is the command a user places in a container entrypoint or
 // startup hook to start the node without `connect`.
 func persistCommand(cfg Config, bin string) string {
-	c := bin + " node --relay " + cfg.Server
+	c := bin + " daemon --relay " + cfg.Server
 	if cfg.Shell != "" {
 		c += " --shell " + shQuote(cfg.Shell)
 	}
@@ -252,7 +303,7 @@ func persistCommand(cfg Config, bin string) string {
 }
 
 func daemonArgs(cfg Config, bin string) []string {
-	args := []string{bin, "node", "--relay", cfg.Server}
+	args := []string{bin, "daemon", "--relay", cfg.Server}
 	if cfg.Shell != "" {
 		args = append(args, "--shell", cfg.Shell)
 	}
