@@ -122,9 +122,6 @@ class TerminalStatusBar extends StatelessWidget {
     final branch = session.gitBranch;
     final stats = session.nodeStats;
     final hasStats = stats != null && stats.hasAny;
-    if (cwd == null && branch == null && !hasStats) {
-      return const SizedBox.shrink();
-    }
 
     final muted = palette.mutedForegroundFor(brightness);
     final textStyle = TextStyle(
