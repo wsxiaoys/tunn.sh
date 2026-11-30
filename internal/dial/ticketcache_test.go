@@ -178,7 +178,7 @@ func waitTicket(t *testing.T, c *ticketCache) {
 func echoTrip(t *testing.T, r *runner, cand proto.Candidate, token string, tlsx *tls.Config) (*winner, time.Duration, error) {
 	t.Helper()
 	t0 := time.Now()
-	w, err := r.dialWinner(ctx5(t), cand, "direct", token, tlsx, nil)
+	w, err := r.dialWinner(ctx5(t), cand, "direct", token, tlsx, nil, true)
 	if err != nil {
 		return nil, 0, err
 	}
@@ -363,7 +363,7 @@ func TestPingDialCandidateUses0RTT(t *testing.T) {
 	})
 	cand := proto.Candidate{Type: "srflx", Host: "127.0.0.1", Port: sim.port}
 
-	live1, err := p.dialCandidate(ctx5(t), cand, "tok-1", p.directTLS(pub, "tok-1", proto.DirectFlagDiag), 5*time.Second)
+	live1, err := p.dialCandidate(ctx5(t), cand, "tok-1", p.directTLS(pub, "tok-1", proto.DirectFlagDiag), 5*time.Second, false)
 	if err != nil {
 		t.Fatalf("warm dig: %v", err)
 	}
@@ -378,7 +378,7 @@ func TestPingDialCandidateUses0RTT(t *testing.T) {
 	waitTicket(t, p.ticketCacheFor(pub))
 	live1.close()
 
-	live2, err := p.dialCandidate(ctx5(t), cand, "tok-2", p.directTLS(pub, "tok-2", proto.DirectFlagDiag), 5*time.Second)
+	live2, err := p.dialCandidate(ctx5(t), cand, "tok-2", p.directTLS(pub, "tok-2", proto.DirectFlagDiag), 5*time.Second, true)
 	if err != nil {
 		t.Fatalf("0-RTT dig: %v", err)
 	}
@@ -388,6 +388,54 @@ func TestPingDialCandidateUses0RTT(t *testing.T) {
 	}
 	if u := sim.awaitUsed(t); !u {
 		t.Fatal("the second dig did not use 0-RTT")
+	}
+}
+
+// TestUnverifiedCandidateWithCachedTicketDoesNotFalseWin0RTT guards against the
+// classic 0-RTT + Happy-Eyeballs trap: DialEarly returns immediately before any
+// server packet arrives, so calling DialEarly on an unreachable candidate (e.g.
+// a remote node's private LAN IP in routeLAN or r.race) would falsely "connect"
+// in <1ms and blackhole the session or stall ping orchestration. With
+// allow0RTT=false, plain Dial still mints tickets on reachable legs while
+// failing cleanly at timeout on unreachable ones even when a ticket is cached.
+func TestUnverifiedCandidateWithCachedTicketDoesNotFalseWin0RTT(t *testing.T) {
+	key := testHostKey(t)
+	pub := key.Public().(ed25519.PublicKey)
+	var tk [32]byte
+	tk[0] = 4
+	sim := startEarlySim(t, key, tk, true, 0, func(c net.Conn) { _ = diag.Serve(c) })
+
+	cachePath := filepath.Join(t.TempDir(), "tlstickets.json")
+	pc := mustLoopback(t)
+	p := &pinger{cfg: PingConfig{Log: io.Discard, TicketCachePath: cachePath}, closed: make(chan struct{}), stunCh: make(chan datagram, 8), pc: pc}
+	p.tr = &quic.Transport{Conn: pc}
+	t.Cleanup(func() {
+		_ = p.tr.Close()
+		_ = pc.Close()
+	})
+	reachable := proto.Candidate{Type: "srflx", Host: "127.0.0.1", Port: sim.port}
+	live1, err := p.dialCandidate(ctx5(t), reachable, "tok-warm", p.directTLS(pub, "tok-warm", proto.DirectFlagDiag), 5*time.Second, false)
+	if err != nil {
+		t.Fatalf("warm dialCandidate: %v", err)
+	}
+	if _, err := live1.c.Ping([]byte("warm")); err != nil {
+		t.Fatalf("warm ping: %v", err)
+	}
+	waitTicket(t, p.ticketCacheFor(pub))
+	live1.close()
+
+	// Bind a UDP socket that never replies (simulates an unreachable LAN IP).
+	sink, err := net.ListenUDP("udp", &net.UDPAddr{IP: net.IPv4(127, 0, 0, 1)})
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer sink.Close()
+	blackhole := proto.Candidate{Type: "host", Host: "127.0.0.1", Port: sink.LocalAddr().(*net.UDPAddr).Port}
+
+	live2, err := p.dialCandidate(ctx5(t), blackhole, "tok-dead", p.directTLS(pub, "tok-dead", proto.DirectFlagDiag), 150*time.Millisecond, false)
+	if err == nil {
+		live2.close()
+		t.Fatal("unverified dialCandidate unexpectedly succeeded against blackhole with cached ticket")
 	}
 }
 

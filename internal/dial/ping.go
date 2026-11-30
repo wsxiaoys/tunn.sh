@@ -574,11 +574,11 @@ func (p *pinger) routeWANReady(ctx context.Context, r RouteResult, srflx *proto.
 
 	ch := make(chan wanDial, 64)
 	inflight := 0
-	launch := func(cands []proto.Candidate, tlsx *tls.Config) {
+	launch := func(cands []proto.Candidate, tlsx *tls.Config, allow0RTT bool) {
 		for _, c := range orderCandidates(cands) {
 			inflight++
 			go func(c proto.Candidate) {
-				live, err := p.dialCandidate(ctx, c, tok, tlsx, candidateDialTimeout)
+				live, err := p.dialCandidate(ctx, c, tok, tlsx, candidateDialTimeout, allow0RTT)
 				ch <- wanDial{live: live, detail: net.JoinHostPort(c.Host, strconv.Itoa(c.Port)), err: err}
 			}(c)
 		}
@@ -591,7 +591,7 @@ func (p *pinger) routeWANReady(ctx context.Context, r RouteResult, srflx *proto.
 	case <-seen:
 		woke = true
 		p.dbg("direct-wan: punch ping seen; dialing known srflx early")
-		launch(knownWAN, p.directTLS(knownPub, tok, proto.DirectFlagDiag))
+		launch(knownWAN, p.directTLS(knownPub, tok, proto.DirectFlagDiag), true)
 	case res := <-respCh:
 		a, done := p.applyWANResp(r, res, launch, start)
 		if done {
@@ -646,7 +646,7 @@ func (p *pinger) routeWANReady(ctx context.Context, r RouteResult, srflx *proto.
 // refused punch ends the race with its error, and fresh srflx candidates are
 // launched alongside the known ones. It returns done=true when the race must end
 // now.
-func (p *pinger) applyWANResp(r RouteResult, res wanOutcome, launch func([]proto.Candidate, *tls.Config), start time.Time) (routeAttempt, bool) {
+func (p *pinger) applyWANResp(r RouteResult, res wanOutcome, launch func([]proto.Candidate, *tls.Config, bool), start time.Time) (routeAttempt, bool) {
 	if res.err != nil {
 		return failedAttempt(r, "punch: "+res.err.Error(), start), true
 	}
@@ -654,7 +654,7 @@ func (p *pinger) applyWANResp(r RouteResult, res wanOutcome, launch func([]proto
 	if len(wan) == 0 {
 		return skippedAttempt(r, "no node srflx"), true
 	}
-	launch(wan, res.pr.tlsx)
+	launch(wan, res.pr.tlsx, false)
 	return routeAttempt{}, false
 }
 
@@ -826,7 +826,7 @@ func (p *pinger) raceCandidates(ctx context.Context, targets []dialTarget) (*liv
 	ch := make(chan raceResult, len(targets))
 	for _, tg := range targets {
 		go func(tg dialTarget) {
-			live, err := p.dialCandidate(ctx, tg.cand, tg.token, tg.tlsx, tg.timeout)
+			live, err := p.dialCandidate(ctx, tg.cand, tg.token, tg.tlsx, tg.timeout, false)
 			ch <- raceResult{live: live, detail: tg.detail, err: err}
 		}(tg)
 	}
@@ -861,11 +861,14 @@ func drainRaces(ch <-chan raceResult, n int) {
 	}
 }
 
-// dialQUIC opens one QUIC connection to a direction candidate. When tlsx
-// carries a client session cache (see directTLS) it uses DialEarly so a cached
-// ticket resumes in 0-RTT; otherwise it is a plain 1-RTT dial.
-func (p *pinger) dialQUIC(ctx context.Context, addr net.Addr, tlsx *tls.Config, qc *quic.Config) (*quic.Conn, error) {
-	if tlsx.ClientSessionCache != nil {
+// dialQUIC opens one QUIC connection to a direction candidate. When allow0RTT
+// is true AND tlsx carries a client session cache (see directTLS) it uses
+// DialEarly so a cached ticket resumes in 0-RTT; unverified candidates (such as
+// LAN host addresses in routeLAN) pass allow0RTT=false so an unreachable IP
+// cannot falsely "connect" before any server packet arrives. Plain Dial still
+// mints and saves the session ticket via ClientSessionCache on success.
+func (p *pinger) dialQUIC(ctx context.Context, addr net.Addr, tlsx *tls.Config, qc *quic.Config, allow0RTT bool) (*quic.Conn, error) {
+	if allow0RTT && tlsx.ClientSessionCache != nil {
 		return p.tr.DialEarly(ctx, addr, tlsx, qc)
 	}
 	return p.tr.Dial(ctx, addr, tlsx, qc)
@@ -882,7 +885,7 @@ func (p *pinger) directTLS(hostPub ed25519.PublicKey, token string, flags byte) 
 // dialCandidate opens one QUIC connection to a candidate, pins the node's host
 // key, exchanges the rung-3 preface (which carries the token and DirectFlagDiag)
 // and returns the diagnostic session.
-func (p *pinger) dialCandidate(ctx context.Context, c proto.Candidate, token string, tlsx *tls.Config, timeout time.Duration) (*liveDiag, error) {
+func (p *pinger) dialCandidate(ctx context.Context, c proto.Candidate, token string, tlsx *tls.Config, timeout time.Duration, allow0RTT bool) (*liveDiag, error) {
 	if p.tr == nil || tlsx == nil {
 		return nil, errors.New("no direct transport")
 	}
@@ -893,7 +896,7 @@ func (p *pinger) dialCandidate(ctx context.Context, c proto.Candidate, token str
 	}
 	dctx, cancel := context.WithTimeout(ctx, timeout)
 	defer cancel()
-	qconn, err := p.dialQUIC(dctx, addr, tlsx, quicConfig())
+	qconn, err := p.dialQUIC(dctx, addr, tlsx, quicConfig(), allow0RTT)
 	if err != nil {
 		return nil, err
 	}
@@ -907,7 +910,7 @@ func (p *pinger) dialCandidate(ctx context.Context, c proto.Candidate, token str
 		// and hand it back with no preface and no ack. A rejected 0-RTT attempt
 		// falls back to the 1-RTT connection (see openDirectRung3).
 		var pipe *quicPipe
-		qconn, pipe, err = openDirectRung3(ctx, qconn, tlsx.ClientSessionCache != nil)
+		qconn, pipe, err = openDirectRung3(ctx, qconn, allow0RTT && tlsx.ClientSessionCache != nil)
 		if err != nil {
 			stopCancel()
 			_ = qconn.CloseWithError(0, "")

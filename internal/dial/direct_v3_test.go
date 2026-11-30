@@ -337,7 +337,7 @@ func TestDialCandidateRung3(t *testing.T) {
 			ctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
 			defer cancel()
 			cand := proto.Candidate{Type: "srflx", Host: "127.0.0.1", Port: sim.port}
-			live, err := p.dialCandidate(ctx, cand, tok, pinTLSDirect(pub, tok, proto.DirectFlagDiag), 5*time.Second)
+			live, err := p.dialCandidate(ctx, cand, tok, pinTLSDirect(pub, tok, proto.DirectFlagDiag), 5*time.Second, false)
 			if err != nil {
 				t.Fatalf("dialCandidate: %v", err)
 			}
