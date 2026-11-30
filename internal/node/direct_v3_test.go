@@ -304,10 +304,19 @@ func TestDirectV3RejectsBadToken(t *testing.T) {
 		t.Fatal("rung-3 dial with an unknown token succeeded; want refusal")
 	}
 
-	// A good token admits one connect, then is spent.
-	conn, _ := dialDirect(t, loopbackPacketConn(t), dl, clientTLS3(t, srv.hostPriv, "v3-good", 0))
+	// A good token admits one stream, then is spent.
+	conn, _ := dialDirect(t, loopbackPacketConn(t), dl, clientTLS3(t, srv.hostPriv, "v3-good", proto.DirectFlagDiag))
+	ctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
+	defer cancel()
+	st, err := conn.OpenStreamSync(ctx)
+	if err != nil {
+		t.Fatalf("open stream: %v", err)
+	}
+	if _, err := diag.NewConn(&quicStreamConn{Stream: st, conn: conn}).Ping([]byte("spend")); err != nil {
+		t.Fatalf("diag ping: %v", err)
+	}
 	_ = conn.CloseWithError(0, "")
-	// handleQUIC3 consumes the token just after the handshake completes; wait
+	// handleQUIC3 consumes the token once the first stream is accepted; wait
 	// for that before asserting the second dial is refused.
 	deadline := time.Now().Add(2 * time.Second)
 	for dl.tokens.valid("v3-good") && time.Now().Before(deadline) {
@@ -315,6 +324,52 @@ func TestDirectV3RejectsBadToken(t *testing.T) {
 	}
 	if err := dialErr(t, dl, srv.hostPriv, "v3-good", 0); err == nil {
 		t.Fatal("rung-3 dial with a spent token succeeded; want refusal")
+	}
+}
+
+// A rung-3 connection that completes the handshake (or is half-open via
+// ListenEarly) and closes without opening/writing a stream must NOT consume the
+// one-time punch token. Callers race multiple LAN/WAN candidates in parallel
+// with the same token; burning the token before AcceptStream lets a losing or
+// asymmetric candidate kill every working candidate.
+func TestDirectV3UnopenedConnDoesNotBurnToken(t *testing.T) {
+	srv := newInnerServer(hostKey(t), "")
+	dl := startDirect2(t, srv, StunConfig{Primary: "off"})
+	if r := punch(t, srv, proto.PunchReq{Token: "v3-race"}); !r.OK {
+		t.Fatalf("punch refused: %+v", r)
+	}
+
+	// Simulate a losing / half-open parallel race candidate: completes QUIC
+	// handshake on the node, never writes a stream, and closes.
+	loser, _ := dialDirect(t, loopbackPacketConn(t), dl, clientTLS3(t, srv.hostPriv, "v3-race", proto.DirectFlagDiag))
+	_ = loser.CloseWithError(0, "")
+
+	// Give the node a moment to observe the loser; the token must remain valid.
+	time.Sleep(50 * time.Millisecond)
+	if !dl.tokens.valid("v3-race") {
+		t.Fatal("unopened rung-3 connection burned the one-time punch token")
+	}
+
+	// The winning parallel candidate with the same token must succeed.
+	winner, _ := dialDirect(t, loopbackPacketConn(t), dl, clientTLS3(t, srv.hostPriv, "v3-race", proto.DirectFlagDiag))
+	ctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
+	defer cancel()
+	st, err := winner.OpenStreamSync(ctx)
+	if err != nil {
+		t.Fatalf("winner open stream: %v", err)
+	}
+	if _, err := diag.NewConn(&quicStreamConn{Stream: st, conn: winner}).Ping([]byte("winner")); err != nil {
+		t.Fatalf("winner diag ping: %v", err)
+	}
+	_ = winner.CloseWithError(0, "")
+
+	// Once the winning stream has been served, the token must be spent.
+	deadline := time.Now().Add(2 * time.Second)
+	for dl.tokens.valid("v3-race") && time.Now().Before(deadline) {
+		time.Sleep(5 * time.Millisecond)
+	}
+	if err := dialErr(t, dl, srv.hostPriv, "v3-race", proto.DirectFlagDiag); err == nil {
+		t.Fatal("rung-3 dial after winning stream succeeded; want refusal")
 	}
 }
 

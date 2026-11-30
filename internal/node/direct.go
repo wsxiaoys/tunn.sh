@@ -589,21 +589,27 @@ func (d *directLink) handleQUIC(ctx context.Context, conn *quic.Conn) {
 // handleQUIC3 serves a rung-3 direct connection: the punch token and the hello
 // flags rode the TLS handshake (ServerName + the tunn-direct/3 ALPN), so there
 // is no stream preface and no ack. The handshake only validated the token (see
-// startQUIC); this consumes it (one-time), signals the punch, accepts the
-// caller's first stream, and routes it by the flags — exactly the routing the
-// rung-2 preface performed, minus the RTT.
+// startQUIC); we wait for the caller's first stream BEFORE consuming the
+// one-time token: ListenEarly.Accept returns before the client completes the
+// handshake, and callers race multiple candidates in parallel with the same
+// token, so consuming before AcceptStream would let a half-open or losing
+// candidate burn the token and reject every working candidate.
 func (d *directLink) handleQUIC3(ctx context.Context, conn *quic.Conn) {
 	tok, flags, ok := proto.ParseDirectSNI(conn.ConnectionState().TLS.ServerName)
-	if !ok || !d.tokens.use(tok) {
+	if !ok {
 		return
 	}
-	d.signalPunch(tok)
 	sctx, cancel := context.WithTimeout(ctx, d.prefaceTimeout)
 	defer cancel()
 	st, err := conn.AcceptStream(sctx)
 	if err != nil {
 		return
 	}
+	if !d.tokens.use(tok) {
+		_ = st.Close()
+		return
+	}
+	d.signalPunch(tok)
 	_ = st.SetDeadline(time.Time{})
 	qc := &quicStreamConn{Stream: st, conn: conn}
 	switch {
