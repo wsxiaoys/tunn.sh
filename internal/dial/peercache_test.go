@@ -174,7 +174,7 @@ func TestPeerCacheEnvDisabled(t *testing.T) {
 	}
 }
 
-// The default peercache.json location is the shared client cache directory:
+// The default peers.json location is the shared client cache directory:
 // Config.CacheDir when set, else TUNN_CACHE, else $XDG_CACHE_HOME/tunn.sh.
 func TestPeerCacheDefaultPath(t *testing.T) {
 	t.Setenv("TUNN_PEER_CACHE", "1")
@@ -182,22 +182,22 @@ func TestPeerCacheDefaultPath(t *testing.T) {
 	dir := t.TempDir()
 	r := newDefaultPeerCacheRunner(t, "")
 	r.cfg.CacheDir = dir
-	if got := r.peerCache(); got == nil || got.path != filepath.Join(dir, "peercache.json") {
-		t.Fatalf("Config.CacheDir path = %+v, want %s", got, filepath.Join(dir, "peercache.json"))
+	if got := r.peerCache(); got == nil || got.path != filepath.Join(dir, "peers.json") {
+		t.Fatalf("Config.CacheDir path = %+v, want %s", got, filepath.Join(dir, "peers.json"))
 	}
 
 	cache := t.TempDir()
 	t.Setenv("TUNN_CACHE", cache)
 	t.Setenv("XDG_CACHE_HOME", t.TempDir())
 	r2 := newDefaultPeerCacheRunner(t, "")
-	if got := r2.peerCache(); got == nil || got.path != filepath.Join(cache, "peercache.json") {
-		t.Fatalf("TUNN_CACHE path = %+v, want %s", got, filepath.Join(cache, "peercache.json"))
+	if got := r2.peerCache(); got == nil || got.path != filepath.Join(cache, "peers.json") {
+		t.Fatalf("TUNN_CACHE path = %+v, want %s", got, filepath.Join(cache, "peers.json"))
 	}
 
 	t.Setenv("TUNN_CACHE", "")
 	xdg := t.TempDir()
 	t.Setenv("XDG_CACHE_HOME", xdg)
-	want := filepath.Join(xdg, "tunn.sh", "peercache.json")
+	want := filepath.Join(xdg, "tunn.sh", "peers.json")
 	r3 := newDefaultPeerCacheRunner(t, "")
 	if got := r3.peerCache(); got == nil || got.path != want {
 		t.Fatalf("XDG path = %+v, want %s", got, want)

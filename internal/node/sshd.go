@@ -470,7 +470,7 @@ func isLoopback(host string) bool {
 	return ip != nil && ip.IsLoopback()
 }
 
-// loadOrCreateHostKey keeps a persistent ed25519 host key in the cache dir so
+// loadOrCreateHostKey keeps a persistent ed25519 host key in the state dir so
 // callers' known_hosts (and browsers' pinned keys) stay valid across
 // reconnects.
 func loadOrCreateHostKey(dir string) (ed25519.PrivateKey, error) {

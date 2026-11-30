@@ -154,7 +154,7 @@ func gatherNow(t *testing.T, r *runner) (*proto.Candidate, bool) {
 // a timing budget here would only measure how loaded the host is.
 func TestNATCacheSymmetricBypassesStun(t *testing.T) {
 	t.Setenv("TUNN_NAT_CACHE", "1")
-	path := filepath.Join(t.TempDir(), "natcache.json")
+	path := filepath.Join(t.TempDir(), "nat.json")
 	primary := startCountingStun(t, 0)
 	secondary := startCountingStun(t, 0)
 	seedNatCache(t, path, map[string]natCacheEntry{
@@ -178,7 +178,7 @@ func TestNATCacheSymmetricBypassesStun(t *testing.T) {
 // the zero request counters carry that contract without a wall-clock bound.
 func TestNATCacheBlockedBypassesStun(t *testing.T) {
 	t.Setenv("TUNN_NAT_CACHE", "1")
-	path := filepath.Join(t.TempDir(), "natcache.json")
+	path := filepath.Join(t.TempDir(), "nat.json")
 	primary := startCountingStun(t, 0)
 	secondary := startCountingStun(t, 0)
 	seedNatCache(t, path, map[string]natCacheEntry{
@@ -202,7 +202,7 @@ func TestNATCacheBlockedBypassesStun(t *testing.T) {
 // timing budget would measure the host's load, not the short-circuit.
 func TestNATCacheConeQueriesPrimaryOnly(t *testing.T) {
 	t.Setenv("TUNN_NAT_CACHE", "1")
-	path := filepath.Join(t.TempDir(), "natcache.json")
+	path := filepath.Join(t.TempDir(), "nat.json")
 	primary := startCountingStun(t, 0)
 	secondary := startCountingStun(t, 0)
 	seedNatCache(t, path, map[string]natCacheEntry{
@@ -229,7 +229,7 @@ func TestNATCacheConeQueriesPrimaryOnly(t *testing.T) {
 // "never contacted" from its request counter, with no wall-clock bound.
 func TestNATCachePrimaryOnlySkipsBlackholedSecondary(t *testing.T) {
 	t.Setenv("TUNN_NAT_CACHE", "1")
-	path := filepath.Join(t.TempDir(), "natcache.json")
+	path := filepath.Join(t.TempDir(), "nat.json")
 	primary := startCountingStun(t, 0)
 	blackhole := startSilentStun(t, 0)
 	seedNatCache(t, path, map[string]natCacheEntry{
@@ -252,7 +252,7 @@ func TestNATCachePrimaryOnlySkipsBlackholedSecondary(t *testing.T) {
 // Changing the interface fingerprint misses the cache: a classification learned
 // on another link never applies here, so the dial probes fresh.
 func TestNATCacheInterfaceFingerprintMiss(t *testing.T) {
-	path := filepath.Join(t.TempDir(), "natcache.json")
+	path := filepath.Join(t.TempDir(), "nat.json")
 	primary := startCountingStun(t, 0)
 	secondary := startCountingStun(t, 0)
 	p, _ := net.ResolveUDPAddr("udp", primary.addr.String())
@@ -274,7 +274,7 @@ func TestNATCacheInterfaceFingerprintMiss(t *testing.T) {
 
 // An entry past the 60s TTL is ignored and overwritten by a live probe.
 func TestNATCacheTTLExpiryMiss(t *testing.T) {
-	path := filepath.Join(t.TempDir(), "natcache.json")
+	path := filepath.Join(t.TempDir(), "nat.json")
 	primary := startCountingStun(t, 0)
 	secondary := startCountingStun(t, 0)
 	seedNatCache(t, path, map[string]natCacheEntry{
@@ -296,7 +296,7 @@ func TestNATCacheTTLExpiryMiss(t *testing.T) {
 // probes live.
 func TestNATCacheEnvFalseDisablesReads(t *testing.T) {
 	t.Setenv("TUNN_NAT_CACHE", "0")
-	path := filepath.Join(t.TempDir(), "natcache.json")
+	path := filepath.Join(t.TempDir(), "nat.json")
 	primary := startCountingStun(t, 0)
 	secondary := startCountingStun(t, 0)
 	seedNatCache(t, path, map[string]natCacheEntry{
@@ -316,7 +316,7 @@ func TestNATCacheEnvFalseDisablesReads(t *testing.T) {
 // TUNN_NAT_CACHE=false disables writes: no cache file appears even after a probe.
 func TestNATCacheEnvFalseDisablesWrites(t *testing.T) {
 	t.Setenv("TUNN_NAT_CACHE", "false")
-	path := filepath.Join(t.TempDir(), "sub", "natcache.json")
+	path := filepath.Join(t.TempDir(), "sub", "nat.json")
 	primary := startCountingStun(t, 0)
 	secondary := startCountingStun(t, 0)
 	r := newCacheRunner(t, path, primary.addr.String(), secondary.addr.String())
@@ -332,7 +332,7 @@ func TestNATCacheEnvFalseDisablesWrites(t *testing.T) {
 // A corrupt cache file degrades to an uncached probe: gatherStun never fails on
 // bad cache bytes.
 func TestNATCacheCorruptFileDegrades(t *testing.T) {
-	path := filepath.Join(t.TempDir(), "natcache.json")
+	path := filepath.Join(t.TempDir(), "nat.json")
 	if err := os.WriteFile(path, []byte("not json {{{"), 0o600); err != nil {
 		t.Fatal(err)
 	}
@@ -358,7 +358,7 @@ func TestPingIgnoresNATCache(t *testing.T) {
 	primary := startCountingStun(t, 0)
 	// Seed a symmetric entry at the default cache path for the ping's server
 	// pair. If ping consulted the cache it would report symmetric with 0 packets.
-	defPath := filepath.Join(os.Getenv("XDG_CACHE_HOME"), "tunn.sh", "natcache.json")
+	defPath := filepath.Join(os.Getenv("XDG_CACHE_HOME"), "tunn.sh", "nat.json")
 	seedNatCache(t, defPath, map[string]natCacheEntry{
 		natKey(t, primary.addr.String(), ""): {Class: natCacheSymmetric, UpdatedAt: time.Now().UnixNano()},
 	})
@@ -452,7 +452,7 @@ func newDefaultCacheRunner(t *testing.T, cacheDir string) *runner {
 	return &runner{cfg: Config{CacheDir: cacheDir}, pc: pc}
 }
 
-// The default natcache.json location is the shared client cache directory —
+// The default nat.json location is the shared client cache directory —
 // Config.CacheDir when set, else TUNN_CACHE, else $XDG_CACHE_HOME/tunn.sh (never
 // the old os.UserCacheDir()/tunn path) — so every client artifact shares one
 // directory and TUNN_CACHE isolates tests and custom installs.
@@ -461,23 +461,23 @@ func TestNatCacheDefaultPath(t *testing.T) {
 
 	// Config.CacheDir wins when set.
 	dir := t.TempDir()
-	if got := newDefaultCacheRunner(t, dir).natCache(); got == nil || got.path != filepath.Join(dir, "natcache.json") {
-		t.Fatalf("Config.CacheDir path = %+v, want %s", got, filepath.Join(dir, "natcache.json"))
+	if got := newDefaultCacheRunner(t, dir).natCache(); got == nil || got.path != filepath.Join(dir, "nat.json") {
+		t.Fatalf("Config.CacheDir path = %+v, want %s", got, filepath.Join(dir, "nat.json"))
 	}
 
 	// With CacheDir empty, TUNN_CACHE drives it (and shadows XDG_CACHE_HOME).
 	cache := t.TempDir()
 	t.Setenv("TUNN_CACHE", cache)
 	t.Setenv("XDG_CACHE_HOME", t.TempDir())
-	if got := newDefaultCacheRunner(t, "").natCache(); got == nil || got.path != filepath.Join(cache, "natcache.json") {
-		t.Fatalf("TUNN_CACHE path = %+v, want %s", got, filepath.Join(cache, "natcache.json"))
+	if got := newDefaultCacheRunner(t, "").natCache(); got == nil || got.path != filepath.Join(cache, "nat.json") {
+		t.Fatalf("TUNN_CACHE path = %+v, want %s", got, filepath.Join(cache, "nat.json"))
 	}
 
 	// Without TUNN_CACHE it falls to $XDG_CACHE_HOME/tunn.sh, not .../tunn.
 	t.Setenv("TUNN_CACHE", "")
 	xdg := t.TempDir()
 	t.Setenv("XDG_CACHE_HOME", xdg)
-	want := filepath.Join(xdg, "tunn.sh", "natcache.json")
+	want := filepath.Join(xdg, "tunn.sh", "nat.json")
 	if got := newDefaultCacheRunner(t, "").natCache(); got == nil || got.path != want {
 		t.Fatalf("XDG path = %+v, want %s", got, want)
 	}

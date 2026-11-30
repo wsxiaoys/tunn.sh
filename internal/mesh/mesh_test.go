@@ -635,3 +635,28 @@ func TestCandidatesRefreshUpdatesNode(t *testing.T) {
 		time.Sleep(5 * time.Millisecond)
 	}
 }
+
+// A node's advertised uploads root rides its hello into the NodeInfo the room
+// snapshot serves, so a browser or phone learns where uploads land.
+func TestUploadsAdvertisedInNodeInfo(t *testing.T) {
+	f := newFixture(t)
+	connectHello(t, f.m, f.gpu, proto.Msg{Type: proto.TypeHello, Platform: "linux/amd64",
+		Uploads: "/x/uploads"})
+	waitOnline(t, f.m, f.room, 1)
+	if on := f.m.Online(f.room); len(on) != 1 || on[0].Uploads != "/x/uploads" {
+		t.Fatalf("uploads advertisement = %+v, want /x/uploads", on)
+	}
+}
+
+// An uploads root that is not absolute is dropped rather than propagated.
+func TestCleanUploads(t *testing.T) {
+	for in, want := range map[string]string{
+		"/x/uploads":    "/x/uploads",
+		"relative/path": "",
+		"":              "",
+	} {
+		if got := cleanUploads(in); got != want {
+			t.Errorf("cleanUploads(%q) = %q, want %q", in, got, want)
+		}
+	}
+}

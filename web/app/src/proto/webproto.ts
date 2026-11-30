@@ -52,6 +52,8 @@ export interface Node {
   shell?: string;
   host_key?: string;
   streams?: string[];
+  /** Absolute uploads root on the node (<dataDir>/uploads). */
+  uploads?: string;
 }
 
 /** One relay message; []byte fields are base64 strings in JSON. */

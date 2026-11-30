@@ -69,7 +69,7 @@ func (r *runner) peerCache() *peerCache {
 		if dir == "" {
 			dir = defaultCacheDir()
 		}
-		path = filepath.Join(dir, "peercache.json")
+		path = filepath.Join(dir, "peers.json")
 	}
 	return &peerCache{path: path}
 }
@@ -116,7 +116,7 @@ func (c *peerCache) put(key string, e peerCacheEntry) {
 	if err != nil || os.MkdirAll(filepath.Dir(c.path), 0o700) != nil {
 		return
 	}
-	tmp, err := os.CreateTemp(filepath.Dir(c.path), "peercache-*.tmp")
+	tmp, err := os.CreateTemp(filepath.Dir(c.path), "peers-*.tmp")
 	if err != nil {
 		return
 	}

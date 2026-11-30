@@ -409,6 +409,7 @@ func (h *harness) startNodes() error {
 		cmd.Env = append(os.Environ(),
 			"TUNN_SSH=ssh -F "+cfg,
 			"TUNN_CACHE="+n.cache,
+			"TUNN_STATE="+n.cache,
 			"HOME="+n.home)
 		logPath := filepath.Join(h.dir, n.name+".log")
 		f, err := os.Create(logPath)

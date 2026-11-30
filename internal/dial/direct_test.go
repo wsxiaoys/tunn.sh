@@ -420,7 +420,7 @@ func newStunRunner(t *testing.T, primary, secondary string) *runner {
 	t.Helper()
 	// Keep this real-STUN test off the user's NAT cache: gatherStun writes a
 	// classification on a miss, and the test must not touch (or be affected by)
-	// $XDG_CACHE_HOME/tunn/natcache.json.
+	// $XDG_CACHE_HOME/tunn/nat.json.
 	t.Setenv("TUNN_NAT_CACHE", "off")
 	pc, err := net.ListenUDP("udp", &net.UDPAddr{IP: net.IPv4(127, 0, 0, 1)})
 	if err != nil {
@@ -574,7 +574,7 @@ func TestDialStalePeerCacheFallsBackToPunchResp(t *testing.T) {
 				},
 				nodeTr: node.sim.tr,
 			}
-			path := filepath.Join(t.TempDir(), "peercache.json")
+			path := filepath.Join(t.TempDir(), "peers.json")
 			seedPeerCache(t, path, "relay", "tunn.sh+gpu", tc.entry(node, authKeyLine(t, testHostKey(t))))
 
 			var out strings.Builder
@@ -608,7 +608,7 @@ func TestDialPeerCacheEarlyPunchPingBeatsDelayedPunchResp(t *testing.T) {
 		nodeTr:    node.sim.tr,
 		respDelay: 400 * time.Millisecond,
 	}
-	path := filepath.Join(t.TempDir(), "peercache.json")
+	path := filepath.Join(t.TempDir(), "peers.json")
 	seedPeerCache(t, path, "relay", "tunn.sh+gpu", peerCacheEntry{
 		Candidates: []proto.Candidate{{Type: "srflx", Host: "127.0.0.1", Port: node.port}},
 		HostKey:    node.hostKeyLine,

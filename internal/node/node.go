@@ -33,7 +33,9 @@ import (
 type Config struct {
 	Server   string   // tunn.sh address: "host" or "host:port"
 	SSH      []string // ssh command prefix, e.g. ["ssh", "-i", "key"]
-	CacheDir string   // ~/.cache/tunn.sh
+	CacheDir string   // ~/.cache/tunn.sh — regenerable (the self-updated binary)
+	StateDir string   // ~/.local/state/tunn.sh — durable (host key, daemon pid/log)
+	DataDir  string   // ~/.local/share/tunn.sh — user data (uploads); "" = unset
 	Shell    string   // command for plain interactive logins ("" = login shell)
 	Log      io.Writer
 
@@ -59,9 +61,9 @@ type FatalError struct{ Msg string }
 
 func (e *FatalError) Error() string { return "tunn.sh: " + e.Msg }
 
-// DaemonRunningError reports that another daemon already holds this cache dir's
-// single-instance lock ($cache/tunn.pid). Run returns it before doing any work,
-// so the caller must exit without a restart — the same treatment as
+// DaemonRunningError reports that another daemon already holds this state
+// dir's single-instance lock ($state/daemon.pid). Run returns it before doing
+// any work, so the caller must exit without a restart — the same treatment as
 // FatalError, and for the same reason: the node is either already running or
 // not wanted, so a supervisor that restarts on failure must not restart this.
 // `tunn daemon` therefore exits 0 for it and prints the message; the exit code
@@ -81,7 +83,7 @@ func (e *DaemonRunningError) Error() string {
 // refuses the node. Disconnects are retried with backoff once the node has
 // connected successfully at least once.
 //
-// It first takes the single-instance lock on $cache/tunn.pid (lockDaemon) and
+// It first takes the single-instance lock on $state/daemon.pid (lockDaemon) and
 // holds it for the whole process lifetime, so a supervised or detached node is
 // protected against a second start even though only `connect` used to hold a
 // lock (and only during install). A second instance exits with
@@ -90,12 +92,12 @@ func Run(ctx context.Context, cfg Config) error {
 	if cfg.Log == nil {
 		cfg.Log = os.Stderr
 	}
-	lock, err := lockDaemon(cfg.CacheDir)
+	lock, err := lockDaemon(cfg.StateDir)
 	if err != nil {
 		return err
 	}
 	defer lock.release()
-	hostKey, err := loadOrCreateHostKey(cfg.CacheDir)
+	hostKey, err := loadOrCreateHostKey(cfg.StateDir)
 	if err != nil {
 		return fmt.Errorf("host key: %w", err)
 	}
@@ -319,6 +321,19 @@ func runOnce(ctx context.Context, cfg Config, srv *innerServer, direct *directLi
 	}
 }
 
+// uploadsRoot is the absolute uploads root a node advertises in its hello:
+// <dataDir>/uploads, with dated subdirs written beneath it by clients. It is ""
+// when no data dir resolved (the home directory is unresolvable), so the field
+// is omitted rather than advertised as a relative path. The client cannot
+// compute this itself — it is an SFTP client with no channel to the node's
+// environment — so the node resolves it and the client consumes it.
+func uploadsRoot(cfg Config) string {
+	if cfg.DataDir == "" {
+		return ""
+	}
+	return filepath.Join(cfg.DataDir, "uploads")
+}
+
 // handshake runs the control stream and the accept loop.
 func handshake(sess *yamux.Session, cfg Config, srv *innerServer, direct *directLink, connected *bool) error {
 	st, err := sess.OpenStream()
@@ -335,6 +350,7 @@ func handshake(sess *yamux.Session, cfg Config, srv *innerServer, direct *direct
 		Streams:    advertisedStreams(direct, cfg.NoRelay, srv.resume != nil),
 		Candidates: direct.candidates(),
 		NAT:        direct.natClass(),
+		Uploads:    uploadsRoot(cfg),
 	}); err != nil {
 		return err
 	}

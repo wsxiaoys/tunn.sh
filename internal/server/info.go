@@ -84,6 +84,11 @@ type infoNode struct {
 	// caller can tell why WAN punching is unavailable. Omitted when the node
 	// reported none (an old node).
 	NAT string `json:"nat,omitempty"`
+	// Uploads is the node's absolute uploads root (<dataDir>/uploads), so a
+	// caller (e.g. the flutter client) saves pasted files where this node
+	// expects them and follows an XDG override. Omitted when the node reported
+	// none (an old node), where the caller falls back to its own default.
+	Uploads string `json:"uploads,omitempty"`
 }
 
 // writeInfoJSON prints the reachable nodes as one JSON object on stdout, the
@@ -103,6 +108,7 @@ func (s *Server) writeInfoJSON(w io.Writer, room store.Room, me store.Member, on
 			n.Platform = node.Platform
 			n.HostKey = node.HostKey
 			n.NAT = node.NAT
+			n.Uploads = node.Uploads
 		}
 		out.Nodes = append(out.Nodes, n)
 	}

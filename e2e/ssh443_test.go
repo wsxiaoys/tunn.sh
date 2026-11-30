@@ -29,6 +29,7 @@ func startNodeOver443(t *testing.T, m *mesh, id string, mode, wsURL string) *syn
 	cmd.Env = append(os.Environ(),
 		"TUNN_SSH=ssh -F "+m.cfg[id]+" -i "+key,
 		"TUNN_CACHE="+filepath.Join(m.dir, "cache-"+id),
+		"TUNN_STATE="+filepath.Join(m.dir, "cache-"+id),
 		"HOME="+filepath.Join(m.dir, "home-"+id),
 		"TUNN_SSH_443="+mode,
 		"TUNN_SSH_443_URL="+wsURL,
@@ -102,6 +103,7 @@ func TestNodeNoFallbackWhenOff(t *testing.T) {
 	cmd.Env = append(os.Environ(),
 		"TUNN_SSH=ssh -F "+m.cfg["mac"]+" -i "+key,
 		"TUNN_CACHE="+filepath.Join(m.dir, "cache-mac"),
+		"TUNN_STATE="+filepath.Join(m.dir, "cache-mac"),
 		"HOME="+filepath.Join(m.dir, "home-mac"),
 		"TUNN_SSH_443=off",
 	)
@@ -151,6 +153,7 @@ func TestDialFallsBackToSSH443(t *testing.T) {
 	cmd.Env = append(os.Environ(),
 		"TUNN_SSH=ssh -F "+m.cfg["admin"]+" -i "+filepath.Join(m.dir, "admin"),
 		"TUNN_CACHE="+filepath.Join(m.dir, "cache-admin"),
+		"TUNN_STATE="+filepath.Join(m.dir, "cache-admin"),
 		"HOME="+filepath.Join(m.dir, "home-admin"),
 		"TUNN_SSH_443=always",
 		"TUNN_SSH_443_URL="+wsURL,

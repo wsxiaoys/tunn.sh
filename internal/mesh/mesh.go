@@ -91,7 +91,11 @@ type Node struct {
 	HostKey  string
 	Platform string // "linux/amd64"
 	Shell    string
-	Kinds    []string // stream kinds the node serves ("ssh", "web", "punch")
+	// Uploads is the node's absolute uploads root (<dataDir>/uploads), from
+	// its hello; "" when the node resolved no data dir. Additive and
+	// omitempty on the wire: an old node omits it.
+	Uploads string
+	Kinds   []string // stream kinds the node serves ("ssh", "web", "punch")
 	// PublicIP is the node's observed TCP source IP at this edge, from the
 	// node tunnel's RemoteAddr. It is what lets a peer-relay pick detect two
 	// co-located nodes behind disjoint private subnets (a sandbox/VM and its
@@ -126,6 +130,9 @@ type Node struct {
 type NodeInfo struct {
 	Name, Key, HostKey, Platform, Shell string
 	Kinds                               []string // stream kinds served
+	// Uploads is the node's absolute uploads root (<dataDir>/uploads), or ""
+	// when it reported none (an old node, or one with no resolvable home).
+	Uploads string
 	// NAT is the node's NAT classification (internal/stun taxonomy), "" when it
 	// reported none (an old node, or before its first gather).
 	NAT               string
@@ -139,7 +146,7 @@ type NodeInfo struct {
 func (n *Node) info(name string) NodeInfo {
 	return NodeInfo{
 		Name: name, Key: n.Key, HostKey: n.HostKey, Platform: n.Platform, Shell: n.Shell,
-		Kinds: n.Kinds, NAT: n.NAT(), Since: n.Since,
+		Uploads: n.Uploads, Kinds: n.Kinds, NAT: n.NAT(), Since: n.Since,
 		BytesIn: n.bytesIn.Load(), BytesOut: n.bytesOut.Load(), Streams: n.streams.Load(),
 	}
 }
@@ -384,7 +391,7 @@ func (m *Mesh) Serve(conn io.ReadWriteCloser, key, publicIP string) error {
 	n := &Node{
 		Room: room.ID, Key: key,
 		HostKey: hello.HostKey, Platform: cleanPlatform(hello.Platform), Shell: hello.Shell,
-		Kinds: cleanStreams(hello.Streams), PublicIP: cleanPublicIP(publicIP),
+		Uploads: cleanUploads(hello.Uploads), Kinds: cleanStreams(hello.Streams), PublicIP: cleanPublicIP(publicIP),
 		Since: time.Now(), sess: sess, ctrl: ctrl,
 	}
 	n.setCandidates(cleanCandidates(hello.Candidates))
@@ -427,6 +434,16 @@ func (m *Mesh) Serve(conn io.ReadWriteCloser, key, publicIP string) error {
 }
 
 func cleanPlatform(p string) string { return printable(p, 32) }
+
+// cleanUploads sanitizes the node's advertised uploads root: an absolute,
+// printable path, capped so a buggy node cannot bloat the lease or a room
+// snapshot. Anything that is not absolute is dropped.
+func cleanUploads(p string) string {
+	if !strings.HasPrefix(p, "/") {
+		return ""
+	}
+	return printable(p, 4096)
+}
 
 // cleanStreams keeps the stream kinds this server knows.
 func cleanStreams(in []string) []string {

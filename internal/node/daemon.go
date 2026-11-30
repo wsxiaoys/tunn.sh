@@ -91,7 +91,8 @@ type InstallResult struct {
 
 // InstallDaemon installs and starts a user-level autostart unit (systemd
 // --user on Linux, launchd on macOS) running `<bin> daemon --relay …
-// [--shell …]` with the current TUNN_SSH / TUNN_CACHE / PATH. `daemon` is the
+// [--shell …]` with the current TUNN_SSH / TUNN_CACHE / TUNN_STATE / TUNN_DATA
+// / PATH. `daemon` is the
 // foreground verb: unlike `connect` (which installs the unit and exits), it
 // runs the node loop directly, so the unit's ExecStart / ProgramArguments
 // need no extra flag to keep it in the foreground of the service manager.
@@ -116,6 +117,8 @@ func InstallDaemon(cfg Config, bin string) (InstallResult, error) {
 	env := map[string]string{
 		"TUNN_SSH":   strings.Join(cfg.SSH, " "),
 		"TUNN_CACHE": cfg.CacheDir,
+		"TUNN_STATE": cfg.StateDir,
+		"TUNN_DATA":  cfg.DataDir,
 		"PATH":       os.Getenv("PATH"),
 	}
 	args := daemonArgs(cfg, bin)
@@ -137,7 +140,7 @@ func InstallDaemon(cfg Config, bin string) (InstallResult, error) {
 		}
 	case "darwin":
 		if launchdReachable() {
-			if path, err := installLaunchd(args, env, home, cfg.CacheDir, reconnect, log); err == nil {
+			if path, err := installLaunchd(args, env, home, cfg.StateDir, reconnect, log); err == nil {
 				return InstallResult{Path: path}, nil
 			} else {
 				fmt.Fprintf(log, "tunn.sh: launchd install failed (%v); using a background node\n", err)
@@ -166,10 +169,13 @@ func InstallDaemon(cfg Config, bin string) (InstallResult, error) {
 // (lockDaemon in Run), so a stale pid just means "start fresh" and the new
 // daemon exits with DaemonRunningError if the old one never died.
 func installDetached(cfg Config, bin string, log io.Writer) (InstallResult, error) {
+	if err := os.MkdirAll(cfg.StateDir, 0o755); err != nil {
+		return InstallResult{}, err
+	}
 	if err := os.MkdirAll(cfg.CacheDir, 0o755); err != nil {
 		return InstallResult{}, err
 	}
-	pidPath := pidFilePath(cfg.CacheDir)
+	pidPath := pidFilePath(cfg.StateDir)
 	// No install-time flock here: a running daemon holds the flock on this very
 	// file for its whole life (Run → lockDaemon), so taking it again would
 	// always fail against a live node and `connect` could never replace one.
@@ -191,7 +197,7 @@ func installDetached(cfg Config, bin string, log io.Writer) (InstallResult, erro
 // previous instance (after a short delay, so `connect` — which runs inside the
 // session that node serves — prints its ✔ and exits before the node goes away),
 // then start a fresh `tunn daemon` with its stdio bound to /dev/null and
-// $cache/tunn.log. It does not write the pid file: the daemon records its own
+// $state/daemon.log. It does not write the pid file: the daemon records its own
 // pid once it holds the lock, so a refused start leaves the running node's pid
 // (and thus the next replace) intact.
 func detachedScript(cfg Config, bin string, oldPID int) string {
@@ -205,14 +211,15 @@ func detachedScript(cfg Config, bin string, oldPID int) string {
 	for i, w := range words {
 		q[i] = shQuote(w)
 	}
-	logPath := filepath.Join(cfg.CacheDir, "tunn.log")
+	logPath := filepath.Join(cfg.StateDir, "daemon.log")
 	fmt.Fprintf(&b, "%s </dev/null >>%s 2>&1 &\n", strings.Join(q, " "), shQuote(logPath))
 	return b.String()
 }
 
 // pidFilePath is the pid file the daemon records itself in — and the file whose
-// flock (see lockDaemon) is its single-instance lock.
-func pidFilePath(cache string) string { return filepath.Join(cache, "tunn.pid") }
+// flock (see lockDaemon) is its single-instance lock. It lives in the state
+// dir, so it is not deleted with the cache; the name says whose lock it is.
+func pidFilePath(state string) string { return filepath.Join(state, "daemon.pid") }
 
 // daemonLock is a held single-instance lock: the open pid file carrying the
 // exclusive flock. Keep it for the process lifetime.
@@ -247,11 +254,11 @@ func (l *daemonLock) release() {
 // another instance could win the lock; we accept it, because the exec only
 // happens on self-upgrade and the loser exits cleanly with DaemonRunningError
 // instead of running a duplicate.
-func lockDaemon(cache string) (*daemonLock, error) {
-	if err := os.MkdirAll(cache, 0o755); err != nil {
+func lockDaemon(state string) (*daemonLock, error) {
+	if err := os.MkdirAll(state, 0o755); err != nil {
 		return nil, err
 	}
-	path := pidFilePath(cache)
+	path := pidFilePath(state)
 	for try := 0; ; try++ {
 		f, err := os.OpenFile(path, os.O_CREATE|os.O_RDWR, 0o644)
 		if err != nil {
@@ -376,13 +383,13 @@ func systemdQuote(s string) string {
 	return strings.ReplaceAll(q, "$", "$$")
 }
 
-func installLaunchd(args []string, env map[string]string, home, cache, reconnect string, log io.Writer) (string, error) {
+func installLaunchd(args []string, env map[string]string, home, state, reconnect string, log io.Writer) (string, error) {
 	dir := filepath.Join(home, "Library", "LaunchAgents")
 	if err := os.MkdirAll(dir, 0o755); err != nil {
 		return "", err
 	}
 	path := filepath.Join(dir, launchLabel+".plist")
-	want := launchdPlist(args, env, cache)
+	want := launchdPlist(args, env, state)
 	prev, rerr := os.ReadFile(path)
 	existed := rerr == nil
 	if existed && string(prev) == want {
@@ -446,7 +453,7 @@ launchctl kickstart -k %s
 
 // launchdPlist renders the agent plist. Environment keys are emitted in sorted
 // order so an unchanged install reproduces the file byte for byte.
-func launchdPlist(args []string, env map[string]string, cache string) string {
+func launchdPlist(args []string, env map[string]string, state string) string {
 	x := html.EscapeString
 	var b strings.Builder
 	b.WriteString(`<?xml version="1.0" encoding="UTF-8"?>
@@ -462,7 +469,7 @@ func launchdPlist(args []string, env map[string]string, cache string) string {
 	for _, k := range sortedKeys(env) {
 		b.WriteString("    <key>" + x(k) + "</key><string>" + x(env[k]) + "</string>\n")
 	}
-	logPath := filepath.Join(cache, "tunn.log")
+	logPath := filepath.Join(state, "daemon.log")
 	b.WriteString(`  </dict>
   <key>RunAtLoad</key><true/>
   <key>KeepAlive</key><dict><key>SuccessfulExit</key><false/></dict>

@@ -242,6 +242,7 @@ func (h *spliceHarness) connectNode() {
 	cmd.Env = append(os.Environ(),
 		"TUNN_SSH=ssh -F "+h.gpuCfg,
 		"TUNN_CACHE="+filepath.Join(h.dir, "cache-gpu"),
+		"TUNN_STATE="+filepath.Join(h.dir, "cache-gpu"),
 		"HOME="+filepath.Join(h.dir, "home-gpu"))
 	cmd.Stdout, cmd.Stderr = log, log
 	cmd.SysProcAttr = &syscall.SysProcAttr{Setpgid: true}

@@ -121,6 +121,7 @@ type Node struct {
 	Shell    string   `json:"shell,omitempty"`    // --shell command ("" = login shell)
 	HostKey  string   `json:"host_key,omitempty"` // Noise responder static (ssh-ed25519), pinned by the page
 	Streams  []string `json:"streams,omitempty"`  // "web" = web terminals supported
+	Uploads  string   `json:"uploads,omitempty"`  // absolute uploads root (<dataDir>/uploads)
 }
 
 // ── web terminal frames (inside Noise) ──────────────────────────────────────

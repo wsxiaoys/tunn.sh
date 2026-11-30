@@ -79,6 +79,12 @@ type Msg struct {
 	// Additive and omitempty: an old node omits it (the server shows none)
 	// and an old server ignores it.
 	NAT string `json:"nat,omitempty"`
+	// Uploads is the node's absolute uploads root (<dataDir>/uploads), so a
+	// client that cannot see the node's environment (a browser or a phone)
+	// knows where its uploads land. Empty when the node resolved no data dir.
+	// Additive and omitempty: an old node omits it and an old server ignores
+	// it.
+	Uploads string `json:"uploads,omitempty"`
 
 	// welcome
 	Room      string `json:"room,omitempty"`

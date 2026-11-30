@@ -116,18 +116,23 @@ type nodeLease struct {
 	// reads it, and a node that reported none, both round-trip unchanged.
 	PublicIP string `json:"public_ip,omitempty"`
 
-	Room     string    `json:"room"`
-	HostKey  string    `json:"host_key,omitempty"`
-	Platform string    `json:"platform,omitempty"`
-	Shell    string    `json:"shell,omitempty"`
-	Since    time.Time `json:"since"`
+	Room     string `json:"room"`
+	HostKey  string `json:"host_key,omitempty"`
+	Platform string `json:"platform,omitempty"`
+	Shell    string `json:"shell,omitempty"`
+	// Uploads is the node's absolute uploads root (<dataDir>/uploads), so an
+	// edge other than the holder shows it the same way. Additive and
+	// omitempty: a node that reported none, and an old edge that never reads
+	// it, both round-trip unchanged.
+	Uploads string    `json:"uploads,omitempty"`
+	Since   time.Time `json:"since"`
 }
 
 // info is the NodeInfo of the node key under name, as its lease shows it.
 // The byte and stream counters stay at the holding edge (advisory).
 func (l nodeLease) info(key, name string) NodeInfo {
 	return NodeInfo{Name: name, Key: key, HostKey: l.HostKey, Platform: l.Platform, Shell: l.Shell,
-		Kinds: l.Kinds, NAT: l.NAT, Since: l.Since, EdgeID: l.EdgeID, Region: l.Region}
+		Uploads: l.Uploads, Kinds: l.Kinds, NAT: l.NAT, Since: l.Since, EdgeID: l.EdgeID, Region: l.Region}
 }
 
 // Event types on tunn:events.
@@ -228,7 +233,7 @@ func newRedisDirectory(c *redis.Client, edgeID, edgeAddr, region string) *redisD
 func (d *redisDirectory) lease(n *Node, e epoch) nodeLease {
 	return nodeLease{EdgeID: d.edgeID, EdgeAddr: d.edgeAddr, Region: d.region, Epoch: e, Kinds: n.Kinds,
 		Candidates: n.Candidates(), NAT: n.NAT(), PublicIP: n.PublicIP,
-		Room: n.Room, HostKey: n.HostKey, Platform: n.Platform, Shell: n.Shell, Since: n.Since}
+		Room: n.Room, HostKey: n.HostKey, Platform: n.Platform, Shell: n.Shell, Uploads: n.Uploads, Since: n.Since}
 }
 
 func (d *redisDirectory) leaseJSON(n *Node, e epoch) []byte {
