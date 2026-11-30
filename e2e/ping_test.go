@@ -76,15 +76,19 @@ func (m *directMesh) ping(home string, extra ...string) (pingJSON, result) {
 	ctx, cancel := context.WithTimeout(context.Background(), 90*time.Second)
 	defer cancel()
 	c := boundedCmd(ctx, clientBin, args...)
-	c.Env = append(os.Environ(),
-		"HOME="+home,
-		"PATH="+filepath.Join(home, "bin")+":"+os.Getenv("PATH"),
+	env := []string{
+		"HOME=" + home,
+		"PATH=" + filepath.Join(home, "bin") + ":" + os.Getenv("PATH"),
 		"TUNN_CACHE=",
 		// The relay is a loopback edge: no STUN, so the WAN gather is skipped
 		// (the LAN and relay routes are unaffected).
 		"TUNN_STUN=off",
 		"TUNN_STUN_SECONDARY=off",
-	)
+	}
+	// A shim home fakes the per-call `ssh punch`, which the persistent signal
+	// stream bypasses: force the legacy path there (see signalOffMark).
+	env = append(env, signalEnv(home)...)
+	c.Env = append(os.Environ(), env...)
 	var out, errb bytes.Buffer
 	c.Stdout, c.Stderr = &out, &errb
 	res := finish(m.t, c, "tunn ping", args, &out, &errb)
@@ -132,6 +136,9 @@ func (m *directMesh) pingShimHomeCands(t *testing.T, candsJSON string) string {
 	if err := os.WriteFile(filepath.Join(home, "bin", "ssh"), []byte(shim), 0o755); err != nil {
 		t.Fatal(err)
 	}
+	// A shim home fakes the per-call `ssh punch`, which the signal stream
+	// bypasses: keep this home on the legacy path (see signalOffMark).
+	markSignalOff(t, home)
 	return home
 }
 

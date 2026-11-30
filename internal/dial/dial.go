@@ -1628,18 +1628,46 @@ func (r *runner) spawnSync() {
 	}()
 }
 
-// controlSocketPath is the shared ControlMaster socket path pattern (ssh's
-// %C). `tunn _sync` reuses it so its background ssh reuses the dial agent's warm
-// master instead of opening a new handshake.
-func controlSocketPath() string {
-	base := os.TempDir()
-	if runtime.GOOS != "windows" {
-		if info, err := os.Stat("/tmp"); err == nil && info.IsDir() {
-			base = "/tmp"
-		}
+// runtimeDir is the per-user runtime directory for ephemeral sockets and locks
+// (the ControlMaster socket and the signal proxy's Unix socket). It follows the
+// XDG runtime convention: $XDG_RUNTIME_DIR/tunn.sh when that variable is
+// non-empty and absolute (Linux systemd: /run/user/<uid>/tunn.sh), otherwise
+// /tmp/tunn-<uid> (or <os.TempDir()>/tunn on Windows). It is not created here;
+// ensureRuntimeDir does that, 0700.
+func runtimeDir() string {
+	if d := os.Getenv("XDG_RUNTIME_DIR"); d != "" && filepath.IsAbs(d) {
+		return filepath.Join(d, "tunn.sh")
 	}
-	dir := filepath.Join(base, "tunn-"+strconv.Itoa(os.Getuid()))
-	_ = os.MkdirAll(dir, 0o700)
+	if runtime.GOOS == "windows" {
+		return filepath.Join(os.TempDir(), "tunn")
+	}
+	base := os.TempDir()
+	if info, err := os.Stat("/tmp"); err == nil && info.IsDir() {
+		base = "/tmp"
+	}
+	return filepath.Join(base, "tunn-"+strconv.Itoa(os.Getuid()))
+}
+
+// ensureRuntimeDir creates runtimeDir() 0700 and returns it. A per-user 0700
+// directory keeps the ControlMaster socket and the signal socket private.
+func ensureRuntimeDir() (string, error) {
+	dir := runtimeDir()
+	if err := os.MkdirAll(dir, 0o700); err != nil {
+		return "", err
+	}
+	return dir, nil
+}
+
+// controlSocketPath is the shared ControlMaster socket path pattern (ssh's
+// %C), under runtimeDir(). `tunn _sync` reuses it so its background ssh reuses
+// the dial agent's warm master instead of opening a new handshake.
+func controlSocketPath() string {
+	dir, err := ensureRuntimeDir()
+	if err != nil {
+		// Fall back to a best-effort join: ssh will report a real error if the
+		// directory is unusable, and a dial must not fail on the control path.
+		dir = runtimeDir()
+	}
 	return filepath.Join(dir, "%C")
 }
 

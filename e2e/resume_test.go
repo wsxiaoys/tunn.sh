@@ -109,6 +109,7 @@ func (m *directMesh) resumeCallerHome(t *testing.T, switchFile, pidFile string) 
 	if err := os.WriteFile(filepath.Join(home, "bin", "ssh"), []byte(shim), 0o755); err != nil {
 		t.Fatal(err)
 	}
+	markSignalOff(t, home)
 	return home
 }
 
@@ -126,13 +127,14 @@ func (m *directMesh) startSSH(home, target, cmd string) *sshRun {
 	m.t.Helper()
 	ctx, cancel := context.WithTimeout(context.Background(), 60*time.Second)
 	c := boundedCmd(ctx, filepath.Join(home, "bin", "ssh"), target, cmd)
-	c.Env = append(os.Environ(),
+	env := append(os.Environ(),
 		"HOME="+home,
 		"PATH="+filepath.Join(home, "bin")+":"+os.Getenv("PATH"),
 		"TUNN_CACHE=",
 		"TUNN_STUN=off",
 		"TUNN_STUN_SECONDARY=off",
 	)
+	c.Env = append(env, signalEnv(home)...)
 	var out, errb syncBuf
 	c.Stdout, c.Stderr = &out, &errb
 	if err := c.Start(); err != nil {

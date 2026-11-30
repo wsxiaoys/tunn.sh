@@ -74,6 +74,21 @@ func TestBootstrapScript(t *testing.T) {
 			t.Fatalf("sh -n: %v\n%s\n%s", err, out, script)
 		}
 	}
+	// Both served installers pre-warm the persistent signal stream, best
+	// effort, so the first caller resolve/punch is fast.
+	warm := `_signal --relay 'example.com' --warm`
+	if !strings.Contains(s, warm) {
+		t.Errorf("bootstrapper does not pre-warm the signal stream:\n%s", s)
+	}
+	dial := dialSnippet(ParsePublic("example.com:2222"), cs)
+	if !strings.Contains(dial, warm) {
+		t.Errorf("dial installer does not pre-warm the signal stream:\n%s", dial)
+	}
+	for _, script := range []string{dial, dialSnippet(ParsePublic("tunn.sh"), newClientSet())} {
+		if out, err := exec.Command("sh", "-n", "-c", script).CombinedOutput(); err != nil {
+			t.Fatalf("dial installer sh -n: %v\n%s\n%s", err, out, script)
+		}
+	}
 }
 
 func TestLoadClientSet(t *testing.T) {

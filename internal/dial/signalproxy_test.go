@@ -1,0 +1,383 @@
+package dial
+
+import (
+	"bufio"
+	"context"
+	"encoding/json"
+	"errors"
+	"net"
+	"os"
+	"path/filepath"
+	"strconv"
+	"strings"
+	"sync"
+	"testing"
+	"time"
+
+	"tunn.sh/internal/proto"
+)
+
+// shortRuntimeDir points XDG_RUNTIME_DIR at a short temp dir (a Unix socket path
+// is capped near 108 bytes, and t.TempDir() is long) and returns it.
+func shortRuntimeDir(t *testing.T) string {
+	t.Helper()
+	dir, err := os.MkdirTemp("", "sigrt")
+	if err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(func() { os.RemoveAll(dir) })
+	t.Setenv("XDG_RUNTIME_DIR", dir)
+	return dir
+}
+
+// unixTestSock returns a socket path in a short temp dir.
+func unixTestSock(t *testing.T) string {
+	t.Helper()
+	dir, err := os.MkdirTemp("", "sigsock")
+	if err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(func() { os.RemoveAll(dir) })
+	return filepath.Join(dir, "s.sock")
+}
+
+// TestRuntimeDir pins the XDG rule: $XDG_RUNTIME_DIR/tunn.sh when it is
+// non-empty and absolute, else /tmp/tunn-<uid>.
+func TestRuntimeDir(t *testing.T) {
+	abs := t.TempDir()
+	t.Setenv("XDG_RUNTIME_DIR", abs)
+	if got, want := runtimeDir(), filepath.Join(abs, "tunn.sh"); got != want {
+		t.Fatalf("runtimeDir = %q, want %q", got, want)
+	}
+	fallback := filepath.Join("/tmp", "tunn-"+strconv.Itoa(os.Getuid()))
+	for _, v := range []string{"", "relative/dir", "  "} {
+		t.Setenv("XDG_RUNTIME_DIR", v)
+		if got := runtimeDir(); got != fallback {
+			t.Fatalf("runtimeDir with XDG_RUNTIME_DIR=%q = %q, want %q", v, got, fallback)
+		}
+	}
+	// The signal socket and lock live inside runtimeDir(), named by the relay.
+	t.Setenv("XDG_RUNTIME_DIR", abs)
+	sock, lock := signalSocketPath("tunn.sh"), signalLockPath("tunn.sh")
+	if filepath.Dir(sock) != filepath.Join(abs, "tunn.sh") || filepath.Dir(lock) != filepath.Join(abs, "tunn.sh") {
+		t.Fatalf("signal paths not under runtimeDir(): %q %q", sock, lock)
+	}
+	if !strings.HasSuffix(sock, ".sock") || !strings.HasSuffix(lock, ".lock") || signalKey("tunn.sh") == signalKey("other") {
+		t.Fatalf("signal paths malformed: %q %q", sock, lock)
+	}
+}
+
+// TestServeSignalMuxConcurrent proves two concurrent requests over one upstream
+// are multiplexed, not serialized: the upstream answers both out of order after a
+// single delay, and each caller still gets its own response by id — so the whole
+// exchange costs one delay, not two.
+func TestServeSignalMuxConcurrent(t *testing.T) {
+	sock := unixTestSock(t)
+	ln, err := net.Listen("unix", sock)
+	if err != nil {
+		t.Fatal(err)
+	}
+	upLocal, upRemote := net.Pipe()
+	t.Cleanup(func() { upRemote.Close() })
+	ctx, cancel := context.WithCancel(context.Background())
+	defer cancel()
+	done := make(chan error, 1)
+	go func() { done <- serveSignalMux(ctx, ln, upLocal, time.Minute) }()
+
+	const delay = 200 * time.Millisecond
+	go func() {
+		br := bufio.NewReader(upRemote)
+		var reqs []proto.SignalReq
+		for i := 0; i < 2; i++ {
+			var r proto.SignalReq
+			if err := proto.ReadSignalReq(br, &r); err != nil {
+				return
+			}
+			reqs = append(reqs, r)
+		}
+		time.Sleep(delay)
+		// Answer in reverse order: the mux must route by id, not by arrival.
+		for i := len(reqs) - 1; i >= 0; i-- {
+			payload := json.RawMessage(`{"up":` + strconv.FormatUint(reqs[i].ID, 10) + `}`)
+			_ = proto.WriteSignalResp(upRemote, proto.SignalResp{ID: reqs[i].ID, OK: true, Payload: payload})
+		}
+	}()
+
+	type result struct {
+		resp proto.SignalResp
+		d    time.Duration
+		err  error
+	}
+	call := func(localID uint64) result {
+		start := time.Now()
+		c, err := net.Dial("unix", sock)
+		if err != nil {
+			return result{err: err}
+		}
+		defer c.Close()
+		_ = c.SetDeadline(time.Now().Add(5 * time.Second))
+		if err := proto.WriteSignalReq(c, proto.SignalReq{ID: localID, Op: proto.SignalOpResolve, Target: "x"}); err != nil {
+			return result{err: err}
+		}
+		var resp proto.SignalResp
+		err = proto.ReadSignalResp(c, &resp)
+		return result{resp, time.Since(start), err}
+	}
+
+	results := make([]result, 2)
+	// Local ids differ from the upstream ids the mux assigns (1, 2), so a
+	// response only matches its caller if the mux rewrites the id back.
+	localIDs := []uint64{11, 22}
+	var wg sync.WaitGroup
+	for i := range results {
+		wg.Add(1)
+		go func(i int) { defer wg.Done(); results[i] = call(localIDs[i]) }(i)
+	}
+	wg.Wait()
+	for i, r := range results {
+		if r.err != nil {
+			t.Fatalf("call %d: %v", i, r.err)
+		}
+		if r.resp.ID != localIDs[i] || !r.resp.OK {
+			t.Fatalf("call %d response = %+v, want id %d", i, r.resp, localIDs[i])
+		}
+		if !strings.Contains(string(r.resp.Payload), `"up":`) {
+			t.Fatalf("call %d payload = %s", i, r.resp.Payload)
+		}
+		if r.d > delay*17/10 {
+			t.Fatalf("call %d took %v; want ~%v (multiplexed, not serialized)", i, r.d, delay)
+		}
+	}
+	cancel()
+	if err := <-done; err != nil && !errors.Is(err, context.Canceled) {
+		t.Fatalf("serveSignalMux returned %v", err)
+	}
+}
+
+// TestServeSignalMuxIdleTimeout proves the idle timer stops the mux and that a
+// request resets it: the mux is armed for 200ms, a request arrives at ~150ms, and
+// it must survive past the original 200ms deadline (reset to ~350ms) before it
+// stops with ErrSignalIdle.
+func TestServeSignalMuxIdleTimeout(t *testing.T) {
+	sock := unixTestSock(t)
+	ln, err := net.Listen("unix", sock)
+	if err != nil {
+		t.Fatal(err)
+	}
+	upLocal, upRemote := net.Pipe()
+	t.Cleanup(func() { upRemote.Close() })
+	done := make(chan error, 1)
+	go func() { done <- serveSignalMux(context.Background(), ln, upLocal, 200*time.Millisecond) }()
+
+	// A request at ~150ms must reset the 200ms deadline.
+	time.Sleep(150 * time.Millisecond)
+	c, err := net.Dial("unix", sock)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer c.Close()
+	if err := proto.WriteSignalReq(c, proto.SignalReq{ID: 1, Op: proto.SignalOpResolve}); err != nil {
+		t.Fatal(err)
+	}
+	go func() {
+		br := bufio.NewReader(upRemote)
+		for {
+			var r proto.SignalReq
+			if err := proto.ReadSignalReq(br, &r); err != nil {
+				return
+			}
+			if err := proto.WriteSignalResp(upRemote, proto.SignalResp{ID: r.ID, OK: true}); err != nil {
+				return
+			}
+		}
+	}()
+	// Past the original 200ms deadline: only the reset keeps it alive.
+	select {
+	case err := <-done:
+		t.Fatalf("mux stopped before the reset deadline: %v", err)
+	case <-time.After(120 * time.Millisecond):
+	}
+	// Then it stops once genuinely idle.
+	select {
+	case err := <-done:
+		if !errors.Is(err, ErrSignalIdle) {
+			t.Fatalf("serveSignalMux returned %v, want ErrSignalIdle", err)
+		}
+	case <-time.After(2 * time.Second):
+		t.Fatal("idle timeout did not fire")
+	}
+}
+
+// TestServeSignalMuxUpstreamDeath proves an upstream EOF fails an in-flight
+// request cleanly with the SignalUnavailable marker.
+func TestServeSignalMuxUpstreamDeath(t *testing.T) {
+	sock := unixTestSock(t)
+	ln, err := net.Listen("unix", sock)
+	if err != nil {
+		t.Fatal(err)
+	}
+	upLocal, upRemote := net.Pipe()
+	done := make(chan error, 1)
+	go func() { done <- serveSignalMux(context.Background(), ln, upLocal, time.Minute) }()
+
+	// The upstream reads one request, then dies without answering.
+	got := make(chan struct{})
+	go func() {
+		var r proto.SignalReq
+		_ = proto.ReadSignalReq(upRemote, &r)
+		close(got)
+		_ = upRemote.Close()
+	}()
+
+	c, err := net.Dial("unix", sock)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer c.Close()
+	_ = c.SetDeadline(time.Now().Add(5 * time.Second))
+	_ = proto.WriteSignalReq(c, proto.SignalReq{ID: 7, Op: proto.SignalOpResolve})
+	var resp proto.SignalResp
+	if err := proto.ReadSignalResp(c, &resp); err != nil {
+		t.Fatalf("read response: %v", err)
+	}
+	<-got
+	if resp.ID != 7 || resp.Error != proto.SignalUnavailable {
+		t.Fatalf("in-flight response = %+v, want id 7 with SignalUnavailable", resp)
+	}
+	select {
+	case err := <-done:
+		if err == nil {
+			t.Fatal("serveSignalMux returned nil after upstream death")
+		}
+	case <-time.After(time.Second):
+		t.Fatal("mux did not stop after upstream death")
+	}
+}
+
+// TestSignalRequestRespawns proves the caller half: after the upstream dies and
+// the proxy is gone, the next request transparently respawns a fresh proxy and
+// succeeds.
+func TestSignalRequestRespawns(t *testing.T) {
+	shortRuntimeDir(t)
+	t.Setenv("TUNN_SIGNAL", "1")
+	signalDownUntil.Store(0)
+	t.Cleanup(func() { signalDownUntil.Store(0) })
+
+	old := signalSpawnFn
+	t.Cleanup(func() { signalSpawnFn = old })
+
+	var (
+		mu    sync.Mutex
+		kills []func()
+		spawn int
+	)
+	signalSpawnFn = func(relay, sock string) error {
+		ln, err := net.Listen("unix", sock)
+		if err != nil {
+			return err
+		}
+		upLocal, upRemote := net.Pipe()
+		mu.Lock()
+		spawn++
+		kills = append(kills, func() { upRemote.Close() })
+		mu.Unlock()
+		go serveSignalMux(context.Background(), ln, upLocal, time.Minute)
+		go func() {
+			br := bufio.NewReader(upRemote)
+			for {
+				var r proto.SignalReq
+				if err := proto.ReadSignalReq(br, &r); err != nil {
+					return
+				}
+				_ = proto.WriteSignalResp(upRemote, proto.SignalResp{ID: r.ID, OK: true,
+					Payload: json.RawMessage(`{"name":"gpu","candidates":[]}`)})
+			}
+		}()
+		return nil
+	}
+
+	relay := "tunn.sh"
+	resp, err := signalRequest(context.Background(), relay, proto.SignalOpResolve, "gpu", nil)
+	if err != nil || !resp.OK {
+		t.Fatalf("first signalRequest: %+v, %v", resp, err)
+	}
+	// Kill the upstream: the proxy stops; its stale socket file is left behind.
+	mu.Lock()
+	kills[0]()
+	mu.Unlock()
+	if err := waitForSignalGone(signalSocketPath(relay)); err != nil {
+		t.Fatalf("stale socket did not clear: %v", err)
+	}
+
+	resp, err = signalRequest(context.Background(), relay, proto.SignalOpResolve, "gpu", nil)
+	if err != nil || !resp.OK {
+		t.Fatalf("respawned signalRequest: %+v, %v", resp, err)
+	}
+	mu.Lock()
+	n := spawn
+	mu.Unlock()
+	if n != 2 {
+		t.Fatalf("spawned %d proxies, want 2", n)
+	}
+}
+
+// waitForSignalGone waits until the socket stops accepting connections.
+func waitForSignalGone(sock string) error {
+	deadline := time.Now().Add(2 * time.Second)
+	for {
+		if !signalDialable(sock) {
+			return nil
+		}
+		if time.Now().After(deadline) {
+			return errors.New("socket still dialable")
+		}
+		time.Sleep(10 * time.Millisecond)
+	}
+}
+
+// TestSSHCLIResolveFallsBack proves graceful fallback: when the signal path is
+// unusable (here, the proxy cannot be spawned) Resolve transparently runs the
+// legacy per-call ssh.
+func TestSSHCLIResolveFallsBack(t *testing.T) {
+	shortRuntimeDir(t)
+	t.Setenv("TUNN_SIGNAL", "1")
+	t.Setenv("TUNN_SSH_443", "off")
+	signalDownUntil.Store(0)
+	t.Cleanup(func() { signalDownUntil.Store(0) })
+
+	old := signalSpawnFn
+	t.Cleanup(func() { signalSpawnFn = old })
+	signalSpawnFn = func(relay, sock string) error { return errors.New("no proxy") }
+
+	// A fake ssh that answers `resolve` with one JSON line.
+	dir := t.TempDir()
+	script := filepath.Join(dir, "ssh")
+	if err := os.WriteFile(script, []byte("#!/bin/sh\nprintf '%s\\n' '{\"name\":\"gpu\",\"candidates\":[],\"host_key\":\"ssh-ed25519 AAA\"}'\n"), 0o755); err != nil {
+		t.Fatal(err)
+	}
+	tr := newSSHCLI(Config{Relay: "tunn.sh", Target: "tunn.sh+gpu", SSH: []string{script}}, "22")
+	if !tr.signalOK {
+		t.Fatal("signal should be enabled before the first failure")
+	}
+	info, err := tr.Resolve(context.Background())
+	if err != nil {
+		t.Fatalf("Resolve: %v", err)
+	}
+	if info.Name != "gpu" || info.HostKey != "ssh-ed25519 AAA" {
+		t.Fatalf("Resolve legacy fallback = %+v", info)
+	}
+}
+
+// TestSignalDisabled proves TUNN_SIGNAL=0 turns the fast path off entirely.
+func TestSignalDisabled(t *testing.T) {
+	shortRuntimeDir(t)
+	t.Setenv("TUNN_SIGNAL", "0")
+	t.Setenv("TUNN_SSH_443", "off")
+	if signalEnabled() {
+		t.Fatal("signalEnabled() must be false with TUNN_SIGNAL=0")
+	}
+	tr := newSSHCLI(Config{Relay: "tunn.sh", Target: "tunn.sh+gpu", SSH: []string{"ssh"}}, "22")
+	if tr.signalOK {
+		t.Fatal("sshCLI.signalOK must be false with TUNN_SIGNAL=0")
+	}
+}

@@ -130,6 +130,12 @@ type sshCLI struct {
 	// without reading the node's banner (a resume caller speaks first, and the
 	// node never speaks first on a resume stream).
 	resumeFallback bool
+
+	// signalOK is whether the persistent signal path is usable (TUNN_SIGNAL=1
+	// and not recently learned unsupported). When set, resolve/punch/relay try
+	// the warm `_signal` proxy first and fall back to the per-call ssh on
+	// proto.ErrSignalUnsupported.
+	signalOK bool
 }
 
 // SetResumeFallback implements resumeFallbackTransport.
@@ -147,10 +153,70 @@ func newSSHCLI(cfg Config, port string) *sshCLI {
 	if pc, ok := ssh443Proxy(cfg); ok {
 		t.proxyCmd = pc
 	}
+	t.signalOK = signalEnabled()
 	return t
 }
 
+// useSignal reports whether this transport should try the persistent signal path
+// now: it is enabled (TUNN_SIGNAL, not Windows) and the process has not recently
+// learned the peer does not support it. Re-checking signalEnabled keeps a
+// concluded-unsupported peer from paying one ssh handshake per op.
+func (t *sshCLI) useSignal() bool { return t.signalOK && signalEnabled() }
+
+// StartPunch begins the punch signaling channel. With the signal path usable it
+// is a no-op that defers the exchange to the warm `_signal` proxy; otherwise it
+// starts the legacy `ssh <relay> punch` child.
 func (t *sshCLI) StartPunch(ctx context.Context) (RelayPunch, error) {
+	if t.useSignal() {
+		return &signalRelayPunch{t: t, ctx: ctx}, nil
+	}
+	return t.startPunchLegacy(ctx)
+}
+
+// signalRelayPunch is a punch channel served by the signal proxy. Exchange
+// issues the punch over the proxy and, if the signal path turns out unusable
+// (an old server), transparently falls back to the legacy ssh punch.
+type signalRelayPunch struct {
+	t   *sshCLI
+	ctx context.Context
+}
+
+func (p *signalRelayPunch) Exchange(req proto.PunchReq) (proto.PunchResp, error) {
+	if !p.t.useSignal() {
+		return p.t.punchLegacy(p.ctx, req)
+	}
+	resp, err := signalRequest(p.ctx, p.t.relay, proto.SignalOpPunch, p.t.target, req)
+	if errors.Is(err, proto.ErrSignalUnsupported) {
+		return p.t.punchLegacy(p.ctx, req)
+	}
+	if err != nil {
+		return proto.PunchResp{}, err
+	}
+	if !resp.OK {
+		return proto.PunchResp{}, errors.New(resp.Error)
+	}
+	var out proto.PunchResp
+	if err := json.Unmarshal(resp.Payload, &out); err != nil {
+		return out, err
+	}
+	return out, nil
+}
+
+func (p *signalRelayPunch) Close() error { return nil }
+
+// punchLegacy runs the legacy `ssh <relay> punch <target>` exchange: start the
+// child, write the PunchReq, read the PunchResp.
+func (t *sshCLI) punchLegacy(ctx context.Context, req proto.PunchReq) (proto.PunchResp, error) {
+	lp, err := t.startPunchLegacy(ctx)
+	if err != nil {
+		return proto.PunchResp{}, err
+	}
+	defer lp.Close()
+	return lp.Exchange(req)
+}
+
+// startPunchLegacy starts the `ssh <relay> punch <target>` child process.
+func (t *sshCLI) startPunchLegacy(ctx context.Context) (RelayPunch, error) {
 	pctx, cancel := context.WithTimeout(ctx, punchTimeout)
 	args := t.punchArgs()
 	cmd := exec.CommandContext(pctx, t.sshCmd[0], append(append([]string(nil), t.sshCmd[1:]...), args...)...)
@@ -216,11 +282,34 @@ func (p *sshPunch) Close() error {
 // relaySignalTimeout bounds the peer-relay signaling exchange (ssh).
 const relaySignalTimeout = 8 * time.Second
 
-// Relay runs `ssh [opts] <host> relay <target>` over the same ControlMaster the
+// Relay runs the in-room peer-relay signaling (`ssh <relay> relay <target>`):
+// with the signal path usable it issues the exchange over the warm `_signal`
+// proxy (reusing the one persistent stream); otherwise it falls back to the
+// per-call ssh exec below, sharing the ControlMaster the punch and fallback use
+// (zero extra handshake). Either way it writes one RelayReq line and reads one
+// RelayResp line, and a relay that answers on stderr and exits (a resolve
+// failure with no line) surfaces that message as the error.
+func (t *sshCLI) Relay(ctx context.Context, req proto.RelayReq) (proto.RelayResp, error) {
+	if t.useSignal() {
+		if resp, err := signalRequest(ctx, t.relay, proto.SignalOpRelay, t.target, req); err == nil {
+			if !resp.OK {
+				return proto.RelayResp{}, errors.New(resp.Error)
+			}
+			var out proto.RelayResp
+			if err := json.Unmarshal(resp.Payload, &out); err != nil {
+				return proto.RelayResp{}, fmt.Errorf("relay: %w", err)
+			}
+			return out, nil
+		}
+	}
+	return t.relayLegacy(ctx, req)
+}
+
+// relayLegacy runs `ssh [opts] <host> relay <target>` over the ControlMaster the
 // punch and fallback share (zero extra handshake): it writes one RelayReq line
 // and reads one RelayResp line. A relay that answers on stderr and exits (a
 // resolve failure with no line) surfaces that message as the error.
-func (t *sshCLI) Relay(ctx context.Context, req proto.RelayReq) (proto.RelayResp, error) {
+func (t *sshCLI) relayLegacy(ctx context.Context, req proto.RelayReq) (proto.RelayResp, error) {
 	rctx, cancel := context.WithTimeout(ctx, relaySignalTimeout)
 	args := t.relaySignalArgs()
 	cmd := exec.CommandContext(rctx, t.sshCmd[0], append(append([]string(nil), t.sshCmd[1:]...), args...)...)
@@ -380,10 +469,30 @@ func (t *sshCLI) diagArgs() []string {
 	return append(t.baseArgs(true), host, "diag", t.target)
 }
 
-// Resolve runs `ssh <relay> resolve <target>` and decodes the one JSON line. A
+// Resolve asks the relay for the target's metadata: with the signal path usable
+// it issues the lookup over the warm `_signal` proxy; otherwise it runs
+// `ssh <relay> resolve <target>` and decodes the one JSON line. Either way a
 // relay that answers on stderr and exits (an unknown/offline/denied target with
 // no line) surfaces that message as the error.
 func (t *sshCLI) Resolve(ctx context.Context) (proto.ResolveInfo, error) {
+	if t.useSignal() {
+		if resp, err := signalRequest(ctx, t.relay, proto.SignalOpResolve, t.target, nil); err == nil {
+			if !resp.OK {
+				return proto.ResolveInfo{}, errors.New(resp.Error)
+			}
+			var info proto.ResolveInfo
+			if err := json.Unmarshal(resp.Payload, &info); err != nil {
+				return proto.ResolveInfo{}, fmt.Errorf("resolve: %w", err)
+			}
+			return info, nil
+		}
+	}
+	return t.resolveLegacy(ctx)
+}
+
+// resolveLegacy runs `ssh <relay> resolve <target>` and decodes the one JSON
+// line.
+func (t *sshCLI) resolveLegacy(ctx context.Context) (proto.ResolveInfo, error) {
 	rctx, cancel := context.WithTimeout(ctx, resolveTimeout)
 	defer cancel()
 	cmd := exec.CommandContext(rctx, t.sshCmd[0], append(append([]string(nil), t.sshCmd[1:]...), t.resolveArgs()...)...)

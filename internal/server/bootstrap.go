@@ -302,7 +302,10 @@ for old in "$cache"/tunn-*; do
   suffix=${name#tunn-}
   if [ ${#suffix} -eq 64 ]; then rm -f "$old"; fi
 done
-` + clientLink + `TUNN_SSH=$ssh_cmd TUNN_CACHE=$cache exec "$bin" ` + verb + ` --relay ` + shq(server) + shell + `
+` + clientLink + `# Warm the persistent signal stream (best effort, non-blocking) so the first
+# caller resolve/punch is fast; a failure here is ignored.
+if [ -x "$bin" ]; then "$bin" _signal --relay ` + shq(pub.Host) + ` --warm >/dev/null 2>&1 || true; fi
+TUNN_SSH=$ssh_cmd TUNN_CACHE=$cache exec "$bin" ` + verb + ` --relay ` + shq(server) + shell + `
 `
 }
 

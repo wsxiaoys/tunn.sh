@@ -31,15 +31,33 @@ func (s *Server) cmdResolve(sess ssh.Session, args []string) int {
 		fmt.Fprintln(sess.Stderr(), "tunn.sh: usage: resolve <name>")
 		return 2
 	}
-	name, host, err := resolveTarget(args[0])
+	out, err := s.resolveInfo(sessionKey(sess), args[0])
 	if err != nil {
 		fmt.Fprintf(sess.Stderr(), "tunn.sh: %v\n", err)
 		return 1
 	}
-	t, err := s.Mesh.Resolve(sessionKey(sess), host)
+	b, err := json.Marshal(out)
 	if err != nil {
 		fmt.Fprintf(sess.Stderr(), "tunn.sh: %v\n", err)
 		return 1
+	}
+	fmt.Fprintln(sess, string(b))
+	return 0
+}
+
+// resolveInfo builds the metadata a `resolve` answers with for arg: the node's
+// name, direct-link candidates, inner SSH host key and diagnostic metadata. It
+// is shared by the single-shot `resolve` command and the multiplexed `signal`
+// command's resolve op. It authorizes the caller with the same Mesh.Resolve
+// check `direct-tcpip` uses.
+func (s *Server) resolveInfo(key, arg string) (resolveOutput, error) {
+	name, host, err := resolveTarget(arg)
+	if err != nil {
+		return resolveOutput{}, err
+	}
+	t, err := s.Mesh.Resolve(key, host)
+	if err != nil {
+		return resolveOutput{}, err
 	}
 	cands := t.Candidates()
 	if cands == nil {
@@ -56,13 +74,7 @@ func (s *Server) cmdResolve(sess ssh.Session, args []string) int {
 			break
 		}
 	}
-	b, err := json.Marshal(out)
-	if err != nil {
-		fmt.Fprintf(sess.Stderr(), "tunn.sh: %v\n", err)
-		return 1
-	}
-	fmt.Fprintln(sess, string(b))
-	return 0
+	return out, nil
 }
 
 // resolveTarget normalizes a resolve argument to the node name and the target

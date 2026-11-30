@@ -71,13 +71,14 @@ func (s *Server) cmdRelay(sess ssh.Session, args []string) int {
 		fmt.Fprintln(sess.Stderr(), "tunn.sh: usage: relay <name>")
 		return 2
 	}
-	_, host, err := resolveTarget(args[0])
-	if err != nil {
+	if _, _, err := resolveTarget(args[0]); err != nil {
 		fmt.Fprintf(sess.Stderr(), "tunn.sh: %v\n", err)
 		return 1
 	}
 	caller := sessionKey(sess)
-	t, err := s.Mesh.Resolve(caller, host)
+	// Authorize the caller before reading its request, so a denied or unknown
+	// target fails without waiting on input (matching cmdPunch).
+	t, err := s.relayTarget(caller, args[0])
 	if err != nil {
 		fmt.Fprintf(sess.Stderr(), "tunn.sh: %v\n", err)
 		return 1
@@ -87,12 +88,43 @@ func (s *Server) cmdRelay(sess ssh.Session, args []string) int {
 		fmt.Fprintf(sess.Stderr(), "tunn.sh: relay: %v\n", err)
 		return 1
 	}
-	peers := s.Mesh.PickRelays(t.Room(), caller, t.NodeKey(), clientIP(sess.RemoteAddr()), req.Candidates, maxRelays)
+	return s.writeRelayResp(sess, s.relayOffers(caller, clientIP(sess.RemoteAddr()), t, req))
+}
+
+// relayTarget authorizes caller against arg with the same Mesh.Resolve check
+// punch uses and returns the resolved target.
+func (s *Server) relayTarget(caller, arg string) (*mesh.Target, error) {
+	_, host, err := resolveTarget(arg)
+	if err != nil {
+		return nil, err
+	}
+	return s.Mesh.Resolve(caller, host)
+}
+
+// relaySignal runs the in-room peer-relay signaling for a caller's target: it
+// authorizes the caller, picks up to maxRelays in-room relays and signals each
+// relay R and the target B over StreamRelay in parallel, answering with one
+// RelayResp naming the relays the caller may race (or a "no peer relay
+// available" error after a single round trip). It is shared by the single-shot
+// `relay` command and the multiplexed `signal` command's relay op; ip is the
+// caller's observed source IP (the proximity anchor in a relay pick).
+func (s *Server) relaySignal(caller, ip, arg string, req proto.RelayReq) (proto.RelayResp, error) {
+	t, err := s.relayTarget(caller, arg)
+	if err != nil {
+		return proto.RelayResp{}, err
+	}
+	return s.relayOffers(caller, ip, t, req), nil
+}
+
+// relayOffers picks the in-room relays for a resolved target and arms them,
+// building the caller's RelayResp.
+func (s *Server) relayOffers(caller, ip string, t *mesh.Target, req proto.RelayReq) proto.RelayResp {
+	peers := s.Mesh.PickRelays(t.Room(), caller, t.NodeKey(), ip, req.Candidates, maxRelays)
 	offers := s.setupRelays(caller, t, peers, req.Candidates)
 	if len(offers) == 0 {
-		return s.writeRelayResp(sess, proto.RelayResp{Error: "no peer relay available"})
+		return proto.RelayResp{Error: "no peer relay available"}
 	}
-	return s.writeRelayResp(sess, proto.RelayResp{OK: true, Relays: offers})
+	return proto.RelayResp{OK: true, Relays: offers}
 }
 
 // setupRelays arms each picked relay in parallel and returns the offers that
