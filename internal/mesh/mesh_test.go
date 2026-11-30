@@ -259,9 +259,10 @@ func TestResolvePermissions(t *testing.T) {
 		{f.mac, "tunn.sh+nope", ErrDenied}, // nodes can't probe names
 		{stranger, "tunn.sh+gpu", ErrDenied},
 		{f.admin, "tunn.sh+cpu", ErrOffline},
-		// A bare name is refused (M8): the only way in is a prefix.
-		{f.admin, "mac", ErrBadTarget},
-		{f.admin, "GPU", ErrBadTarget},
+		// A bare name is the documented `-J` form (ssh -J tunn.sh <name>);
+		// only a name ValidName rejects is refused.
+		{f.admin, "mac", nil},
+		{f.admin, "GPU", nil}, // case-insensitive
 		{f.admin, "nope", ErrBadTarget},
 		{f.admin, "tunn.sh+nope", ErrBadTarget},
 		{f.admin, "node+nope", ErrBadTarget},
