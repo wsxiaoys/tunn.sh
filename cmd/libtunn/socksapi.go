@@ -1,0 +1,143 @@
+// SOCKS5 C-API logic, kept out of the cgo file so it can be unit-tested: a Go
+// test cannot import "C" itself, so the exported shims in export.go are one
+// line each and the JSON contract lives here.
+package main
+
+import (
+	"encoding/json"
+	"errors"
+	"fmt"
+	"sync"
+
+	"golang.org/x/crypto/ssh"
+
+	"tunn.sh/internal/socks"
+)
+
+// socksMu guards socksServers: a live SOCKS5 proxy is looked up by the loopback
+// address handed to the caller.
+var (
+	socksMu      sync.Mutex
+	socksServers = map[string]*socks.Server{}
+)
+
+// errUnknownSocks is the reply for an address no live proxy owns.
+var errUnknownSocks = errors.New("unknown socks proxy")
+
+// socksStart starts an in-process SOCKS5 proxy for one room and renders the
+// reply the C API returns:
+//
+//	{"addr":"127.0.0.1:54321","user":"<hex>","pass":"<hex>"}   on success
+//	{"error":"..."}                                            on failure
+//
+// nodesJSON is the room's nodes, each with the host key it must present:
+//
+//	[{"name":"laptop","host_key":"ssh-ed25519 AAAA..."}]
+func socksStart(relay, user, keyPEM, hostKeyLine, nodesJSON string) string {
+	signer, err := ssh.ParsePrivateKey([]byte(keyPEM))
+	if err != nil {
+		return errorJSON(err)
+	}
+	var hostKey ssh.HostKeyCallback
+	if hostKeyLine != "" {
+		pub, _, _, _, err := ssh.ParseAuthorizedKey([]byte(hostKeyLine))
+		if err != nil {
+			return errorJSON(err)
+		}
+		hostKey = ssh.FixedHostKey(pub)
+	}
+	nodes, err := parseNodes(nodesJSON)
+	if err != nil {
+		return errorJSON(err)
+	}
+	srv, err := socks.Start(socks.Config{
+		Relay:        relay,
+		User:         user,
+		Signer:       signer,
+		RelayHostKey: hostKey,
+		Nodes:        nodes,
+	})
+	if err != nil {
+		return errorJSON(err)
+	}
+	addr := srv.Addr()
+	socksMu.Lock()
+	socksServers[addr] = srv
+	socksMu.Unlock()
+	return jsonString(map[string]string{
+		"addr": addr, "user": srv.Username(), "pass": srv.Password(),
+	})
+}
+
+// socksUpdateNodes replaces the node list of the running proxy. An empty
+// nodesJSON means "no nodes".
+func socksUpdateNodes(addr, nodesJSON string) string {
+	srv := lookupSocks(addr)
+	if srv == nil {
+		return errorJSON(errUnknownSocks)
+	}
+	nodes, err := parseNodes(nodesJSON)
+	if err != nil {
+		return errorJSON(err)
+	}
+	srv.UpdateNodes(nodes)
+	return okJSON()
+}
+
+// socksReset drops the proxy's pooled node connections while keeping its
+// listener serving.
+func socksReset(addr string) string {
+	srv := lookupSocks(addr)
+	if srv == nil {
+		return errorJSON(errUnknownSocks)
+	}
+	srv.Reset()
+	return okJSON()
+}
+
+// socksStop closes the proxy and drops it from the registry. It is idempotent.
+func socksStop(addr string) {
+	socksMu.Lock()
+	srv := socksServers[addr]
+	delete(socksServers, addr)
+	socksMu.Unlock()
+	if srv != nil {
+		_ = srv.Close()
+	}
+}
+
+// lookupSocks returns the live proxy registered under addr, or nil.
+func lookupSocks(addr string) *socks.Server {
+	socksMu.Lock()
+	defer socksMu.Unlock()
+	return socksServers[addr]
+}
+
+// parseNodes decodes the nodes JSON the C API takes.
+func parseNodes(raw string) ([]socks.NodeEntry, error) {
+	if raw == "" {
+		return nil, nil
+	}
+	var nodes []socks.NodeEntry
+	if err := json.Unmarshal([]byte(raw), &nodes); err != nil {
+		return nil, fmt.Errorf("nodes: %w", err)
+	}
+	return nodes, nil
+}
+
+// jsonString renders any JSON reply the C API returns.
+func jsonString(v any) string {
+	b, err := json.Marshal(v)
+	if err != nil {
+		return `{"error":"marshal failed"}`
+	}
+	return string(b)
+}
+
+// okJSON is the {"ok":true} reply of the success-only verbs.
+func okJSON() string { return jsonString(map[string]bool{"ok": true}) }
+
+// errorJSON is the {"error":"..."} reply.
+func errorJSON(err error) string {
+	return jsonString(map[string]string{"error": err.Error()})
+}

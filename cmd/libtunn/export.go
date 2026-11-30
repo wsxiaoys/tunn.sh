@@ -20,7 +20,7 @@ import (
 	"tunn.sh/internal/netcheck"
 )
 
-// proxies maps a live proxy's loopback address back to it, so tunn_dial_stop
+// proxies maps a live dial proxy's loopback address back to it, so tunn_dial_stop
 // can find and close it. It is keyed by the address handed to the caller.
 var (
 	mu      sync.Mutex
@@ -138,7 +138,64 @@ func tunn_netcheck(cRelay *C.char) *C.char {
 	return C.CString(string(b))
 }
 
-// tunn_dial_free releases a string returned by tunn_dial_start.
+// tunn_socks_start starts an in-process SOCKS5 proxy for one room and returns
+// its loopback address together with the per-start credentials the browser must
+// present (RFC 1929):
+//
+//	{"addr":"127.0.0.1:54321","user":"<hex>","pass":"<hex>"}   on success
+//	{"error":"..."}                                            on failure
+//
+// nodesJSON is the room's nodes, and every node's host key is required:
+//
+//	[{"name":"laptop","host_key":"ssh-ed25519 AAAA..."}]
+//
+// A request for <name>.tunn:<port> is routed to that node's 127.0.0.1:<port>
+// over `tunn dial`'s in-process engine; any other request is dialed directly.
+// key is the caller's OpenSSH/PEM Ed25519 private key (from the app's
+// Keychain), relayHostKey is the relay's public key in authorized_keys form
+// (the pin), or "" to accept any (not for production). The caller owns the
+// returned string and frees it with tunn_dial_free.
+//
+//export tunn_socks_start
+func tunn_socks_start(cRelay, cUser, cKey, cHostKey, cNodesJSON *C.char) *C.char {
+	return C.CString(socksStart(
+		C.GoString(cRelay), C.GoString(cUser), C.GoString(cKey),
+		C.GoString(cHostKey), C.GoString(cNodesJSON),
+	))
+}
+
+// tunn_socks_update_nodes replaces the node list of the proxy whose address
+// tunn_socks_start returned, without touching its listener or its credentials.
+// An empty nodesJSON means "no nodes". It returns {"ok":true} or
+// {"error":"..."}. The caller owns the returned string and frees it with
+// tunn_dial_free.
+//
+//export tunn_socks_update_nodes
+func tunn_socks_update_nodes(cAddr, cNodesJSON *C.char) *C.char {
+	return C.CString(socksUpdateNodes(C.GoString(cAddr), C.GoString(cNodesJSON)))
+}
+
+// tunn_socks_reset drops the proxy's pooled node connections while keeping its
+// 127.0.0.1 listener serving, so an app returning to the foreground keeps the
+// address its browser is configured with and redials on the next request. It
+// returns {"ok":true} or {"error":"..."}. The caller owns the returned string
+// and frees it with tunn_dial_free.
+//
+//export tunn_socks_reset
+func tunn_socks_reset(cAddr *C.char) *C.char {
+	return C.CString(socksReset(C.GoString(cAddr)))
+}
+
+// tunn_socks_stop closes the proxy whose address tunn_socks_start returned and
+// drops it from the registry. It is idempotent.
+//
+//export tunn_socks_stop
+func tunn_socks_stop(cAddr *C.char) {
+	socksStop(C.GoString(cAddr))
+}
+
+// tunn_dial_free releases a string returned by tunn_dial_start, tunn_netcheck
+// or any tunn_socks_* call.
 //
 //export tunn_dial_free
 func tunn_dial_free(c *C.char) {
