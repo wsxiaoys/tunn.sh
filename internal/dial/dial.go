@@ -92,8 +92,12 @@ const (
 	// lanDialTimeout bounds one LAN (host-candidate) dial: a same-LAN peer
 	// answers in milliseconds, so a host candidate that does not is unreachable
 	// and waiting the full WAN timeout per candidate only stalls the route.
-	lanDialTimeout    = 1 * time.Second
-	prefaceTimeout    = 5 * time.Second // the direct-link preface exchange (rung 2)
+	lanDialTimeout = 1 * time.Second
+	prefaceTimeout = 5 * time.Second // the direct-link preface exchange (rung 2)
+	// rttReportTimeout bounds how long a 0-RTT winner waits for its handshake
+	// to settle before the route's RTT is published (see dialWinner); past it
+	// the route is reported by the next race instead of a stale sample.
+	rttReportTimeout  = 10 * time.Second
 	punchTimeout      = 8 * time.Second // the punch signaling exchange (ssh)
 	relayStartTimeout = 8 * time.Second // the relay's first byte (readiness)
 	// stunGatherTimeout bounds the caller's STUN gather so a slow or
@@ -363,6 +367,12 @@ type winner struct {
 	// 1-RTT resume PING/PONG sample (resume.Client.SampleRTT), which the
 	// background upgrade's speed-selection policy compares it against.
 	rtt time.Duration
+	// rttPending marks a winner whose rtt is not a latency sample yet: a 0-RTT
+	// dial returns before the handshake settles, so its elapsed time is not the
+	// path's RTT. The connect itself is done — the caller's first byte rode the
+	// 0-RTT flight — so reportRoute defers the route report until the handshake
+	// finishes and the real value is known (see dialWinner).
+	rttPending bool
 }
 
 type attempt struct {
@@ -943,7 +953,7 @@ func (r *runner) headStart() time.Duration {
 // is only a candidate until SwapTransport succeeds, so surfacing it would show
 // a route the session is not actually riding yet.
 func (r *runner) reportRoute(w *winner) {
-	if r.cfg.OnRoute == nil {
+	if r.cfg.OnRoute == nil || w.rttPending {
 		return
 	}
 	r.cfg.OnRoute(Route{Kind: w.kind, RTT: w.rtt})
@@ -1126,7 +1136,24 @@ func (r *runner) dialWinner(ctx context.Context, c proto.Candidate, kind, token 
 			_ = qconn.CloseWithError(0, "")
 			return nil, err
 		}
-		return &winner{kind: kind, rw: pipe, rtt: rtt}, nil
+		w := &winner{kind: kind, rw: pipe, rtt: rtt}
+		if !qconn.ConnectionState().TLS.HandshakeComplete {
+			// A 0-RTT dial returns as soon as early data can be sent, so elapsed
+			// time is not a latency sample. The connect is already done — the
+			// caller's first byte went out in 0-RTT — so report the route's real
+			// RTT once the handshake settles instead of an instantaneous 0.
+			w.rttPending = true
+			go func() {
+				tctx, cancel := context.WithTimeout(context.WithoutCancel(ctx), rttReportTimeout)
+				defer cancel()
+				select {
+				case <-qconn.HandshakeComplete():
+					r.reportRoute(&winner{kind: kind, rtt: time.Since(dialStart)})
+				case <-tctx.Done():
+				}
+			}()
+		}
+		return w, nil
 	}
 	sctx, cancel := context.WithTimeout(ctx, prefaceTimeout)
 	st, err := qconn.OpenStreamSync(sctx)

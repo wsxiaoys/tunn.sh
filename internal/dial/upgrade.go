@@ -256,6 +256,11 @@ func (r *runner) probeUpgrade(ctx context.Context, allowPeerRelay bool) (*winner
 		r.lastPeer = p
 	}
 	if p.hostPub != nil {
+		// Deliberately the cache-free config (not runner.directTLS): the probe
+		// needs a true 1-RTT handshake time in winner.rtt for acceptUpgrade to
+		// compare against the live session's PING/PONG sample, and a 0-RTT dial
+		// returns before that is measurable. The extra RTT costs a background
+		// probe nothing, and the resumed session keeps its 0-RTT fast path.
 		r.tlsx = pinTLSDirect(p.hostPub, r.token, r.directFlags())
 	}
 	rctx, cancel := context.WithTimeout(ctx, r.upgradeWindow())

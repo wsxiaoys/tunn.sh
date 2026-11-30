@@ -251,6 +251,59 @@ func TestDirectQUIC0RTTSavesOneRTT(t *testing.T) {
 	t.Logf("rtt=%v warm(1-RTT)=%v fast(0-RTT)=%v", rtt, warm, fast)
 }
 
+// TestDirect0RTTDefersRouteRTT: a 0-RTT dial returns before the handshake
+// settles, so its elapsed time is not a latency sample. The winner is marked
+// pending and the route's RTT is reported once the handshake finishes — a real
+// measurement, never the instantaneous 0 that would otherwise reach the route
+// display.
+func TestDirect0RTTDefersRouteRTT(t *testing.T) {
+	const d = 60 * time.Millisecond
+	key := testHostKey(t)
+	pub := key.Public().(ed25519.PublicKey)
+	var tk [32]byte
+	tk[0] = 3
+	sim := startEarlySim(t, key, tk, true, d, echoBackend)
+
+	cachePath := filepath.Join(t.TempDir(), "tlstickets.json")
+	r := earlyRunner(t, d, cachePath)
+	cache := r.ticketCacheFor(pub)
+	cand := proto.Candidate{Type: "srflx", Host: "127.0.0.1", Port: sim.port}
+	routes := make(chan Route, 8)
+	r.cfg.OnRoute = func(rt Route) { routes <- rt }
+
+	// Warm the ticket with a plain 1-RTT dial (no cached session yet).
+	if _, _, err := echoTrip(t, r, cand, "tok-warm", pinTLSDirectCached(pub, "tok-warm", 0, cache)); err != nil {
+		t.Fatalf("warm dial: %v", err)
+	}
+	if u := sim.awaitUsed(t); u {
+		t.Fatal("the warm dial reported 0-RTT")
+	}
+	waitTicket(t, cache)
+
+	// Resume in 0-RTT: the winner must be marked pending, and the route report
+	// must arrive late with the settled handshake time.
+	w, _, err := echoTrip(t, r, cand, "tok-fresh", pinTLSDirectCached(pub, "tok-fresh", 0, cache))
+	if err != nil {
+		t.Fatalf("0-RTT dial: %v", err)
+	}
+	defer w.rw.Close()
+	if u := sim.awaitUsed(t); !u {
+		t.Fatal("the second dial did not use 0-RTT")
+	}
+	if !w.rttPending {
+		t.Fatal("a 0-RTT winner was not marked pending: its RTT would be reported as ~0")
+	}
+	select {
+	case rt := <-routes:
+		if rt.RTT <= d {
+			t.Fatalf("0-RTT route RTT = %v; want the settled handshake time (> %v)", rt.RTT, d)
+		}
+		t.Logf("0-RTT route reported rtt=%v (%s)", rt.RTT, rt.Kind)
+	case <-time.After(5 * time.Second):
+		t.Fatal("the 0-RTT dial never reported a route RTT")
+	}
+}
+
 // TestDirectQUIC0RTTRejectedFallsBack proves a node that rotated its
 // session-ticket key (a restart) is recovered transparently: the client offers
 // its stale ticket with DialEarly, the node rejects the 0-RTT data, and the
