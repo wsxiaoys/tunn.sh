@@ -23,20 +23,37 @@ import (
 // server". Reporting the source means two counting servers agree on the mapping
 // (a cone), exactly as a public STUN pair would.
 type countingStun struct {
-	addr *net.UDPAddr
-	reqs atomic.Int64
+	addr   *net.UDPAddr
+	reqs   atomic.Int64
+	silent bool // when true, count Binding Requests but never reply
 }
 
 // startCountingStun starts a counting STUN endpoint on 127.0.0.1:port (0 picks
 // a free port).
 func startCountingStun(t *testing.T, port int) *countingStun {
 	t.Helper()
+	return newCountingStun(t, port, false)
+}
+
+// startSilentStun starts a counting STUN endpoint that records every Binding
+// Request but never replies. From the client it is indistinguishable from a
+// drop-only blackhole (the probe is answered by silence), yet the request
+// counter proves deterministically whether it was contacted at all — so a test
+// can assert "this server was skipped" without a wall-clock bound on how long a
+// stall against it would take.
+func startSilentStun(t *testing.T, port int) *countingStun {
+	t.Helper()
+	return newCountingStun(t, port, true)
+}
+
+func newCountingStun(t *testing.T, port int, silent bool) *countingStun {
+	t.Helper()
 	pc, err := net.ListenUDP("udp", &net.UDPAddr{IP: net.IPv4(127, 0, 0, 1), Port: port})
 	if err != nil {
 		t.Fatal(err)
 	}
 	t.Cleanup(func() { _ = pc.Close() })
-	cs := &countingStun{addr: pc.LocalAddr().(*net.UDPAddr)}
+	cs := &countingStun{addr: pc.LocalAddr().(*net.UDPAddr), silent: silent}
 	go func() {
 		buf := make([]byte, 1500)
 		for {
@@ -49,6 +66,9 @@ func startCountingStun(t *testing.T, port int) *countingStun {
 				continue
 			}
 			cs.reqs.Add(1)
+			if cs.silent {
+				continue
+			}
 			mapped, err := netip.ParseAddrPort(from.String())
 			if err != nil {
 				continue
@@ -119,19 +139,19 @@ func newCacheRunner(t *testing.T, cachePath, primary, secondary string) *runner 
 	return r
 }
 
-// gatherNow runs gatherStun with a bounded context and returns the result and
-// the wall time it took.
-func gatherNow(t *testing.T, r *runner) (*proto.Candidate, bool, time.Duration) {
+// gatherNow runs gatherStun with a bounded context and returns the result. The
+// callers assert the contract on the STUN request counters, never on how long
+// the gather took, so no duration is returned.
+func gatherNow(t *testing.T, r *runner) (*proto.Candidate, bool) {
 	t.Helper()
 	ctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
 	defer cancel()
-	start := time.Now()
-	srflx, symmetric := r.gatherStun(ctx)
-	return srflx, symmetric, time.Since(start)
+	return r.gatherStun(ctx)
 }
 
-// A cached "symmetric" entry returns (nil, true) without a single STUN packet,
-// in well under the stunGatherTimeout a live probe would cost.
+// A cached "symmetric" entry returns (nil, true) without a single STUN packet.
+// The request counters prove that exactly, so no wall-clock bound is asserted —
+// a timing budget here would only measure how loaded the host is.
 func TestNATCacheSymmetricBypassesStun(t *testing.T) {
 	t.Setenv("TUNN_NAT_CACHE", "1")
 	path := filepath.Join(t.TempDir(), "natcache.json")
@@ -142,12 +162,9 @@ func TestNATCacheSymmetricBypassesStun(t *testing.T) {
 	})
 	r := newCacheRunner(t, path, primary.addr.String(), secondary.addr.String())
 
-	srflx, symmetric, elapsed := gatherNow(t, r)
+	srflx, symmetric := gatherNow(t, r)
 	if !symmetric || srflx != nil {
 		t.Fatalf("gatherStun = (%+v, %v); want (nil, true) from the cache", srflx, symmetric)
-	}
-	if elapsed >= 10*time.Millisecond {
-		t.Fatalf("cached symmetric gather took %s; want <10ms (no STUN)", elapsed)
 	}
 	if n := primary.reqs.Load(); n != 0 {
 		t.Fatalf("primary STUN requests = %d; want 0 (cached)", n)
@@ -157,7 +174,8 @@ func TestNATCacheSymmetricBypassesStun(t *testing.T) {
 	}
 }
 
-// A cached "blocked" entry likewise returns (nil, false) with no STUN packets.
+// A cached "blocked" entry likewise returns (nil, false) with no STUN packets;
+// the zero request counters carry that contract without a wall-clock bound.
 func TestNATCacheBlockedBypassesStun(t *testing.T) {
 	t.Setenv("TUNN_NAT_CACHE", "1")
 	path := filepath.Join(t.TempDir(), "natcache.json")
@@ -168,12 +186,9 @@ func TestNATCacheBlockedBypassesStun(t *testing.T) {
 	})
 	r := newCacheRunner(t, path, primary.addr.String(), secondary.addr.String())
 
-	srflx, symmetric, elapsed := gatherNow(t, r)
+	srflx, symmetric := gatherNow(t, r)
 	if symmetric || srflx != nil {
 		t.Fatalf("gatherStun = (%+v, %v); want (nil, false) from the cache", srflx, symmetric)
-	}
-	if elapsed >= 10*time.Millisecond {
-		t.Fatalf("cached blocked gather took %s; want <10ms (no STUN)", elapsed)
 	}
 	if n := primary.reqs.Load() + secondary.reqs.Load(); n != 0 {
 		t.Fatalf("STUN requests = %d; want 0 (cached)", n)
@@ -181,7 +196,10 @@ func TestNATCacheBlockedBypassesStun(t *testing.T) {
 }
 
 // A cached "cone" entry queries the primary only and never touches the
-// secondary, yet still returns the new socket's fresh srflx mapping.
+// secondary, yet still returns the new socket's fresh srflx mapping. The
+// request counters are the contract: primary queried, secondary untouched.
+// There is no wall-clock bound — the secondary here is a live server, so a
+// timing budget would measure the host's load, not the short-circuit.
 func TestNATCacheConeQueriesPrimaryOnly(t *testing.T) {
 	t.Setenv("TUNN_NAT_CACHE", "1")
 	path := filepath.Join(t.TempDir(), "natcache.json")
@@ -192,7 +210,7 @@ func TestNATCacheConeQueriesPrimaryOnly(t *testing.T) {
 	})
 	r := newCacheRunner(t, path, primary.addr.String(), secondary.addr.String())
 
-	srflx, symmetric, elapsed := gatherNow(t, r)
+	srflx, symmetric := gatherNow(t, r)
 	if symmetric || srflx == nil || srflx.Type != "srflx" {
 		t.Fatalf("gatherStun = (%+v, %v); want a fresh srflx from the primary", srflx, symmetric)
 	}
@@ -202,39 +220,32 @@ func TestNATCacheConeQueriesPrimaryOnly(t *testing.T) {
 	if n := secondary.reqs.Load(); n != 0 {
 		t.Fatalf("secondary STUN requests = %d; want 0 (cone hit skips it)", n)
 	}
-	if elapsed >= 100*time.Millisecond {
-		t.Fatalf("cone hit took %s; want <100ms (secondary skipped)", elapsed)
-	}
 }
 
-// A cached "primary_only" entry with a blackholed secondary (no listener) skips
-// the secondary entirely, so the gather returns fast instead of stalling for
-// stunGatherTimeout waiting on a dead server — the China home-Wi-Fi case.
+// A cached "primary_only" entry with a blackholed secondary skips the secondary
+// entirely instead of stalling for stunGatherTimeout waiting on a dead server —
+// the China home-Wi-Fi case. The secondary is a counting endpoint that answers
+// silence (a drop-only blackhole from the client's view), so the test proves
+// "never contacted" from its request counter, with no wall-clock bound.
 func TestNATCachePrimaryOnlySkipsBlackholedSecondary(t *testing.T) {
 	t.Setenv("TUNN_NAT_CACHE", "1")
 	path := filepath.Join(t.TempDir(), "natcache.json")
 	primary := startCountingStun(t, 0)
-	// A loopback port with no listener: a probe to it is silently dropped.
-	dead, err := net.ListenUDP("udp", &net.UDPAddr{IP: net.IPv4(127, 0, 0, 1)})
-	if err != nil {
-		t.Fatal(err)
-	}
-	blackhole := dead.LocalAddr().String()
-	_ = dead.Close()
+	blackhole := startSilentStun(t, 0)
 	seedNatCache(t, path, map[string]natCacheEntry{
-		natKey(t, primary.addr.String(), blackhole): {Class: natCachePrimaryOnly, UpdatedAt: time.Now().UnixNano()},
+		natKey(t, primary.addr.String(), blackhole.addr.String()): {Class: natCachePrimaryOnly, UpdatedAt: time.Now().UnixNano()},
 	})
-	r := newCacheRunner(t, path, primary.addr.String(), blackhole)
+	r := newCacheRunner(t, path, primary.addr.String(), blackhole.addr.String())
 
-	srflx, symmetric, elapsed := gatherNow(t, r)
+	srflx, symmetric := gatherNow(t, r)
 	if symmetric || srflx == nil {
 		t.Fatalf("gatherStun = (%+v, %v); want a srflx from the primary only", srflx, symmetric)
 	}
 	if primary.reqs.Load() == 0 {
 		t.Fatal("primary was not queried")
 	}
-	if elapsed >= stunGatherTimeout/2 {
-		t.Fatalf("primary_only hit took %s; want well under the %s a dead-secondary probe costs", elapsed, stunGatherTimeout)
+	if n := blackhole.reqs.Load(); n != 0 {
+		t.Fatalf("blackholed secondary STUN requests = %d; want 0 (primary_only hit skips it)", n)
 	}
 }
 
@@ -251,7 +262,7 @@ func TestNATCacheInterfaceFingerprintMiss(t *testing.T) {
 	})
 	r := newCacheRunner(t, path, primary.addr.String(), secondary.addr.String())
 
-	srflx, symmetric, _ := gatherNow(t, r)
+	srflx, symmetric := gatherNow(t, r)
 	if symmetric || srflx == nil {
 		t.Fatalf("gatherStun = (%+v, %v); want a live dual-STUN result (fingerprint miss)", srflx, symmetric)
 	}
@@ -271,7 +282,7 @@ func TestNATCacheTTLExpiryMiss(t *testing.T) {
 	})
 	r := newCacheRunner(t, path, primary.addr.String(), secondary.addr.String())
 
-	srflx, symmetric, _ := gatherNow(t, r)
+	srflx, symmetric := gatherNow(t, r)
 	if symmetric || srflx == nil {
 		t.Fatalf("gatherStun = (%+v, %v); want a live dual-STUN result (TTL miss)", srflx, symmetric)
 	}
@@ -293,7 +304,7 @@ func TestNATCacheEnvFalseDisablesReads(t *testing.T) {
 	})
 	r := newCacheRunner(t, path, primary.addr.String(), secondary.addr.String())
 
-	_, symmetric, _ := gatherNow(t, r)
+	_, symmetric := gatherNow(t, r)
 	if symmetric {
 		t.Fatal("a seeded symmetric entry was honored with TUNN_NAT_CACHE=off")
 	}
@@ -310,7 +321,7 @@ func TestNATCacheEnvFalseDisablesWrites(t *testing.T) {
 	secondary := startCountingStun(t, 0)
 	r := newCacheRunner(t, path, primary.addr.String(), secondary.addr.String())
 
-	if _, _, _ = gatherNow(t, r); primary.reqs.Load() == 0 {
+	if _, _ = gatherNow(t, r); primary.reqs.Load() == 0 {
 		t.Fatal("the primary was not probed")
 	}
 	if _, err := os.Stat(path); !os.IsNotExist(err) {
@@ -329,7 +340,7 @@ func TestNATCacheCorruptFileDegrades(t *testing.T) {
 	secondary := startCountingStun(t, 0)
 	r := newCacheRunner(t, path, primary.addr.String(), secondary.addr.String())
 
-	srflx, symmetric, _ := gatherNow(t, r)
+	srflx, symmetric := gatherNow(t, r)
 	if symmetric || srflx == nil {
 		t.Fatalf("gatherStun = (%+v, %v); want a live result despite the corrupt cache", srflx, symmetric)
 	}
