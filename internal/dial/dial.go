@@ -133,11 +133,16 @@ type Config struct {
 	// ~/.cache/tunn.sh). Tests set it to keep the cache isolated; production
 	// leaves it empty. See peercache.go.
 	PeerCachePath string
-	Log           io.Writer
-	Stdin         io.Reader // default os.Stdin (set by cmd/tunn)
-	Stdout        io.Writer // default os.Stdout (set by cmd/tunn)
-	HeadStart     time.Duration
-	WanWindow     time.Duration
+	// TicketCachePath overrides the TLS session-ticket cache file ("" =
+	// $TUNN_CACHE/tlstickets.json, falling back to $XDG_CACHE_HOME/tunn.sh or
+	// ~/.cache/tunn.sh). Tests set it to keep the cache isolated; production
+	// leaves it empty. See ticketcache.go.
+	TicketCachePath string
+	Log             io.Writer
+	Stdin           io.Reader // default os.Stdin (set by cmd/tunn)
+	Stdout          io.Writer // default os.Stdout (set by cmd/tunn)
+	HeadStart       time.Duration
+	WanWindow       time.Duration
 	// PeerRelayWindow is how long the in-room peer-relay stage gets before the
 	// central relay fallback starts (0 = DefaultPeerRelayWindow).
 	PeerRelayWindow time.Duration
@@ -419,7 +424,7 @@ func (r *runner) run(ctx context.Context) error {
 		// The direct dial carries the token and the hello flags in the QUIC
 		// handshake (rung 3) when the node supports it, so the TLS config must
 		// know the resume flag: build it after resumeMode.
-		r.tlsx = pinTLSDirect(p.hostPub, r.token, r.directFlags())
+		r.tlsx = r.directTLS(p.hostPub, r.token, r.directFlags())
 	}
 
 	// A peer-cache hit may have established the direct link already, from the
@@ -1047,10 +1052,16 @@ func (r *runner) launchProbe(ctx context.Context, c proto.Candidate, kind string
 }
 
 // dialQUIC opens a QUIC connection to one candidate, using the runner's
-// transport unless a test injected dialFn.
+// transport unless a test injected dialFn. When tlsx carries a client session
+// cache (see pinTLSDirectCached) it uses DialEarly, so a cached ticket resumes
+// in 0-RTT; with no cache DialEarly is never chosen and the dial is a plain
+// 1-RTT handshake.
 func (r *runner) dialQUIC(ctx context.Context, addr net.Addr, tlsx *tls.Config, qc *quic.Config) (*quic.Conn, error) {
 	if r.dialFn != nil {
 		return r.dialFn(ctx, addr, tlsx, qc)
+	}
+	if tlsx.ClientSessionCache != nil {
+		return r.tr.DialEarly(ctx, addr, tlsx, qc)
 	}
 	return r.tr.Dial(ctx, addr, tlsx, qc)
 }
@@ -1105,19 +1116,17 @@ func (r *runner) dialWinner(ctx context.Context, c proto.Candidate, kind, token 
 	if onConn != nil {
 		onConn(qconn)
 	}
-	if qconn.ConnectionState().TLS.NegotiatedProtocol == proto.DirectALPN3 {
+	if directRung3(qconn, tlsx) {
 		// Rung 3: the node already authenticated the token during the TLS
 		// handshake, so there is no preface to write. Open the stream (local,
 		// 0-RTT) and return it; rtt is the bare handshake.
 		rtt := time.Since(dialStart)
-		sctx, cancel := context.WithTimeout(ctx, prefaceTimeout)
-		st, err := qconn.OpenStreamSync(sctx)
-		cancel()
+		qconn, pipe, err := openDirectRung3(ctx, qconn, tlsx.ClientSessionCache != nil)
 		if err != nil {
 			_ = qconn.CloseWithError(0, "")
 			return nil, err
 		}
-		return &winner{kind: kind, rw: &quicPipe{st: st, conn: qconn}, rtt: rtt}, nil
+		return &winner{kind: kind, rw: pipe, rtt: rtt}, nil
 	}
 	sctx, cancel := context.WithTimeout(ctx, prefaceTimeout)
 	st, err := qconn.OpenStreamSync(sctx)
@@ -1149,6 +1158,54 @@ func (r *runner) dialWinner(ctx context.Context, c proto.Candidate, kind, token 
 	return &winner{kind: kind, rw: &quicPipe{st: st, conn: qconn}, rtt: time.Since(start)}, nil
 }
 
+// directRung3 reports whether a freshly dialed QUIC connection must be served
+// as tunn-direct/3 (no stream preface). A 0-RTT dial returns the connection as
+// soon as early data can be sent, BEFORE the ALPN is negotiated, so
+// NegotiatedProtocol is still empty on it; a cached session ticket exists only
+// because a previous tunn-direct/3 handshake minted it, so an early connection
+// carrying the token SNI is rung 3. A connection whose handshake is already
+// complete is decided from the negotiated ALPN.
+func directRung3(qconn *quic.Conn, tlsx *tls.Config) bool {
+	st := qconn.ConnectionState()
+	if st.TLS.NegotiatedProtocol == proto.DirectALPN3 {
+		return true
+	}
+	return !st.TLS.HandshakeComplete && tlsx.ServerName != ""
+}
+
+// openDirectRung3 opens the caller's first stream on a rung-3 direct
+// connection. When the dial attempted 0-RTT and the node rejected it before the
+// stream opened (quic.Err0RTTRejected), it falls back to the connection's 1-RTT
+// side via quic.Conn.NextConnection — the same *Conn, handshake now complete —
+// and opens the stream there, so a node that rotated its ticket key costs one
+// extra RTT and never a failed dial. early reports whether the returned pipe
+// must keep recovering rejections while it runs (a 0-RTT attempt that opened
+// its stream before the rejection was known); see earlylink.go.
+func openDirectRung3(ctx context.Context, qconn *quic.Conn, early bool) (*quic.Conn, *quicPipe, error) {
+	open := func(c *quic.Conn) (*quic.Stream, error) {
+		sctx, cancel := context.WithTimeout(ctx, prefaceTimeout)
+		defer cancel()
+		return c.OpenStreamSync(sctx)
+	}
+	st, err := open(qconn)
+	if errors.Is(err, quic.Err0RTTRejected) {
+		nc, nerr := qconn.NextConnection(ctx)
+		if nerr != nil {
+			return qconn, nil, nerr
+		}
+		qconn = nc
+		st, err = open(qconn)
+	}
+	if err != nil {
+		return qconn, nil, err
+	}
+	pipe := &quicPipe{st: st, conn: qconn}
+	if early {
+		pipe.early = newEarlyLink(st, qconn)
+	}
+	return qconn, pipe, nil
+}
+
 // earlyDirectRace races the cached WAN candidates for one punch token, gated on
 // seen (the node's direct PunchPing, proof both pinholes are open) so the dial
 // starts with no QUIC Initial PTO loss. It returns the first winner, closing the
@@ -1164,7 +1221,7 @@ func (r *runner) earlyDirectRace(ctx context.Context, cands []proto.Candidate, p
 	if len(cands) == 0 {
 		return nil
 	}
-	tlsx := pinTLSDirect(pub, tok, r.directFlags())
+	tlsx := r.directTLS(pub, tok, r.directFlags())
 	rctx, cancel := context.WithCancel(ctx)
 	defer cancel()
 	ch := make(chan *winner, len(cands))
@@ -1456,7 +1513,7 @@ func (r *runner) redial(ctx context.Context) (net.Conn, error) {
 		r.lastPeer = p
 	}
 	if p.hostPub != nil {
-		r.tlsx = pinTLSDirect(p.hostPub, r.token, r.directFlags())
+		r.tlsx = r.directTLS(p.hostPub, r.token, r.directFlags())
 	}
 	// A peer-cache hit may have reestablished the direct link from the node's
 	// PunchPing before the relay's PunchResp; use it and skip the race.
@@ -1628,6 +1685,27 @@ func pinTLSDirect(hostPub ed25519.PublicKey, token string, flags byte) *tls.Conf
 	return c
 }
 
+// pinTLSDirectCached is pinTLSDirect with a client session-ticket cache attached
+// so a repeat direct dial to the same node can resume in 0-RTT. A nil cache
+// leaves the config exactly as pinTLSDirect built it (a plain 1-RTT dial). It
+// takes the concrete *ticketCache (not the interface) so a disabled cache
+// cannot arrive as a non-nil interface holding a nil pointer.
+func pinTLSDirectCached(hostPub ed25519.PublicKey, token string, flags byte, cache *ticketCache) *tls.Config {
+	c := pinTLSDirect(hostPub, token, flags)
+	if cache != nil {
+		c.ClientSessionCache = cache
+	}
+	return c
+}
+
+// directTLS builds the direct-dial TLS config for a node whose ed25519 host key
+// is hostPub, attaching this run's host-key-bound session-ticket cache when
+// 0-RTT is enabled (see ticketcache.go). It never attaches a cache to a
+// peer-relay leg (pinTLS): only rung 3 (tunn-direct/3) can resume.
+func (r *runner) directTLS(hostPub ed25519.PublicKey, token string, flags byte) *tls.Config {
+	return pinTLSDirectCached(hostPub, token, flags, r.ticketCacheFor(hostPub))
+}
+
 // newToken is a one-time punch token (16 random bytes, hex).
 func newToken() string {
 	var b [16]byte
@@ -1769,25 +1847,52 @@ func (resumeAddr) Network() string { return "tunn" }
 func (resumeAddr) String() string  { return "tunn" }
 
 // quicPipe is a QUIC direct link: the stream carries the caller's end-to-end
-// SSH bytes, the connection is closed with it.
+// SSH bytes, the connection is closed with it. early is non-nil when the dial
+// attempted 0-RTT resumption, in which case every operation goes through the
+// link so a server-side rejection recovers transparently (see earlylink.go).
 type quicPipe struct {
-	st   *quic.Stream
-	conn *quic.Conn
+	st    *quic.Stream
+	conn  *quic.Conn
+	early *earlyLink
 }
 
-func (p *quicPipe) Read(b []byte) (int, error)  { return p.st.Read(b) }
-func (p *quicPipe) Write(b []byte) (int, error) { return p.st.Write(b) }
+func (p *quicPipe) Read(b []byte) (int, error) {
+	if p.early != nil {
+		return p.early.read(b)
+	}
+	return p.st.Read(b)
+}
+
+func (p *quicPipe) Write(b []byte) (int, error) {
+	if p.early != nil {
+		return p.early.write(b)
+	}
+	return p.st.Write(b)
+}
 
 // SetDeadline forwards the resume handshake deadline to the QUIC stream.
-func (p *quicPipe) SetDeadline(t time.Time) error { return p.st.SetDeadline(t) }
+func (p *quicPipe) SetDeadline(t time.Time) error {
+	if p.early != nil {
+		return p.early.setDeadline(t)
+	}
+	return p.st.SetDeadline(t)
+}
 
 // CloseWrite half-closes the stream (OpenSSH's channel CloseWrite); QUIC's
 // Stream.Close ends the write direction.
-func (p *quicPipe) CloseWrite() error { return p.st.Close() }
+func (p *quicPipe) CloseWrite() error {
+	if p.early != nil {
+		return p.early.closeWrite()
+	}
+	return p.st.Close()
+}
 
 // Close terminates both directions of the stream and the connection, so a
 // blocked read against a stalled peer unblocks.
 func (p *quicPipe) Close() error {
+	if p.early != nil {
+		return p.early.close()
+	}
 	p.st.CancelRead(0)
 	err := p.st.Close()
 	_ = p.conn.CloseWithError(0, "")

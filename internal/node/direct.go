@@ -173,7 +173,7 @@ type directLink struct {
 	stunCh chan directPacket
 
 	quicTr *quic.Transport
-	quicLn *quic.Listener
+	quicLn *quic.EarlyListener
 
 	tokens *tokenTable
 
@@ -454,12 +454,28 @@ func (d *directLink) startQUIC(pc net.PacketConn) error {
 		Certificates: []tls.Certificate{cert},
 		NextProtos:   []string{proto.DirectALPN},
 		MinVersion:   tls.VersionTLS13,
+		// Rung 2 issues no session tickets. Its callers never resume, and a
+		// ticket minted here would let the client later offer 0-RTT to a leg
+		// that has no GetConfigForClient backstop — keeping tickets exclusively
+		// on v3 means a cached ticket always proves the node served rung 3.
+		SessionTicketsDisabled: true,
 	}
 	v3 := &tls.Config{
 		Certificates: []tls.Certificate{cert},
 		NextProtos:   []string{proto.DirectALPN3},
 		MinVersion:   tls.VersionTLS13,
 	}
+	// One session-ticket key for the whole directLink lifetime, set explicitly so
+	// tickets minted on one tunn-direct/3 connection decrypt on the next (a
+	// 0-RTT resumption). crypto/tls auto-generates keys lazily per *tls.Config;
+	// with a per-connection clone (older quic-go / Go workarounds) that would
+	// seed a fresh key per handshake and no ticket would ever resume. Only v3
+	// mints tickets, so v2 stays ticket-free.
+	var ticketKey [32]byte
+	if _, err := rand.Read(ticketKey[:]); err != nil {
+		return err
+	}
+	v3.SetSessionTicketKeys([][32]byte{ticketKey})
 	tlsConf := &tls.Config{
 		Certificates: []tls.Certificate{cert},
 		NextProtos:   []string{proto.DirectALPN},
@@ -480,7 +496,10 @@ func (d *directLink) startQUIC(pc net.PacketConn) error {
 	}
 	qconf := quicListenerConfig()
 	d.quicTr = &quic.Transport{Conn: pc}
-	ln, err := d.quicTr.Listen(tlsConf, qconf)
+	// ListenEarly (with Allow0RTT on qconf) lets a repeat caller resume and send
+	// its first byte in 0-RTT; Accept still returns an ordinary *quic.Conn, and
+	// a 1-RTT connection is served exactly as before.
+	ln, err := d.quicTr.ListenEarly(tlsConf, qconf)
 	if err != nil {
 		return err
 	}

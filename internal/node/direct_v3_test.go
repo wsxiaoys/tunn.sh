@@ -456,3 +456,157 @@ func TestDirectV3ConnectsInOneRTT(t *testing.T) {
 	}
 	t.Logf("rtt=%v rung3=%v rung2=%v", rtt, connect3, connect2)
 }
+
+// constSessionCache mirrors dial.ticketCache's host-key binding: it keeps one
+// ClientSessionState and ignores the session key, because the node's SNI carries
+// a fresh one-time punch token on every dial, so a stdlib cache keyed by the
+// ServerName would never resume.
+type constSessionCache struct {
+	mu sync.Mutex
+	cs *tls.ClientSessionState
+}
+
+func (c *constSessionCache) Get(string) (*tls.ClientSessionState, bool) {
+	c.mu.Lock()
+	defer c.mu.Unlock()
+	return c.cs, c.cs != nil
+}
+
+func (c *constSessionCache) Put(_ string, cs *tls.ClientSessionState) {
+	if cs == nil {
+		return
+	}
+	c.mu.Lock()
+	c.cs = cs
+	c.mu.Unlock()
+}
+
+func (c *constSessionCache) loaded() bool {
+	c.mu.Lock()
+	defer c.mu.Unlock()
+	return c.cs != nil
+}
+
+// TestDirectV30RTT proves the node's direct listener supports QUIC 0-RTT: after
+// one connect warms a session ticket, a second connect with a NEW punch token
+// (hence a new SNI) resumes from that ticket and the node reports Used0RTT, and
+// the whole dial + first echo fits in about one RTT where a 1-RTT connect plus
+// echo costs two. It fails if the listener stops calling ListenEarly / Allow0RTT
+// or if the session-ticket key is not stable across connections.
+func TestDirectV30RTT(t *testing.T) {
+	const d = 60 * time.Millisecond
+	rtt := 2 * d
+	bound := time.Duration(1.5 * float64(rtt))
+
+	srv := newInnerServer(hostKey(t), "")
+	dl := startDirectOn(t, srv, newDelayConn(loopbackPacketConn(t), d))
+	tokens := []string{"v3-0rtt-a", "v3-0rtt-b"}
+	for _, tok := range tokens {
+		if r := punch(t, srv, proto.PunchReq{Token: tok}); !r.OK {
+			t.Fatalf("punch refused: %+v", r)
+		}
+	}
+
+	pc := newDelayConn(loopbackPacketConn(t), d)
+	tr := &quic.Transport{Conn: pc}
+	t.Cleanup(func() {
+		_ = tr.Close()
+		_ = pc.Close()
+	})
+	addr := &net.UDPAddr{IP: net.IPv4(127, 0, 0, 1), Port: dl.port}
+	cache := &constSessionCache{}
+
+	dctx, dcancel := context.WithTimeout(context.Background(), 15*time.Second)
+	defer dcancel()
+
+	// Warm: a plain 1-RTT rung-3 connect that receives the session ticket.
+	warmTLS := clientTLS3(t, srv.hostPriv, tokens[0], proto.DirectFlagDiag)
+	warmTLS.ClientSessionCache = cache
+	warm, err := tr.Dial(dctx, addr, warmTLS, &quic.Config{})
+	if err != nil {
+		t.Fatalf("warm dial: %v", err)
+	}
+	if warm.ConnectionState().Used0RTT {
+		t.Fatal("the warm dial used 0-RTT (a ticket cannot exist yet)")
+	}
+	deadline := time.Now().Add(3 * time.Second)
+	for !cache.loaded() {
+		if time.Now().After(deadline) {
+			t.Fatal("the node never issued a session ticket")
+		}
+		time.Sleep(5 * time.Millisecond)
+	}
+	_ = warm.CloseWithError(0, "")
+
+	// 0-RTT: a NEW punch token (new SNI) resumed from the cached ticket.
+	earlyTLS := clientTLS3(t, srv.hostPriv, tokens[1], proto.DirectFlagDiag)
+	earlyTLS.ClientSessionCache = cache
+	t0 := time.Now()
+	conn, err := tr.DialEarly(dctx, addr, earlyTLS, &quic.Config{})
+	if err != nil {
+		t.Fatalf("0-RTT dial: %v", err)
+	}
+	defer conn.CloseWithError(0, "")
+	st, err := conn.OpenStreamSync(dctx)
+	if err != nil {
+		t.Fatalf("open stream: %v", err)
+	}
+	if _, err := diag.NewConn(&quicStreamConn{Stream: st, conn: conn}).Ping([]byte("0rtt")); err != nil {
+		t.Fatalf("0-RTT ping: %v", err)
+	}
+	elapsed := time.Since(t0)
+	select {
+	case <-conn.HandshakeComplete():
+	case <-time.After(5 * time.Second):
+		t.Fatal("the 0-RTT handshake never completed")
+	}
+	if !conn.ConnectionState().Used0RTT {
+		t.Fatal("the node did not accept 0-RTT (Allow0RTT / ListenEarly missing?)")
+	}
+	if elapsed > bound {
+		t.Fatalf("0-RTT dial + first echo = %v; want < 1.5×RTT (%v)", elapsed, bound)
+	}
+	t.Logf("rtt=%v 0-RTT dial+echo=%v", rtt, elapsed)
+}
+
+// TestDirectV2IssuesNoSessionTickets pins the invariant directRung3 relies on:
+// only tunn-direct/3 mints session tickets, so a cached ticket always proves the
+// node served rung 3 (never the rung-2 leg, whose only token check is the stream
+// preface). It fails if v2 stops setting SessionTicketsDisabled.
+func TestDirectV2IssuesNoSessionTickets(t *testing.T) {
+	srv := newInnerServer(hostKey(t), "")
+	dl := startDirectOn(t, srv, loopbackPacketConn(t))
+
+	pc := loopbackPacketConn(t)
+	tr := &quic.Transport{Conn: pc}
+	t.Cleanup(func() {
+		_ = tr.Close()
+		_ = pc.Close()
+	})
+	addr := &net.UDPAddr{IP: net.IPv4(127, 0, 0, 1), Port: dl.port}
+	cache := &constSessionCache{}
+
+	tls2 := pinClientTLS(srv.hostPriv, false, "", 0)
+	tls2.ClientSessionCache = cache
+	ctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
+	defer cancel()
+	conn, err := tr.Dial(ctx, addr, tls2, &quic.Config{})
+	if err != nil {
+		t.Fatalf("rung-2 dial: %v", err)
+	}
+	defer conn.CloseWithError(0, "")
+	select {
+	case <-conn.HandshakeComplete():
+	case <-ctx.Done():
+		t.Fatal("the rung-2 handshake never completed")
+	}
+	if got := conn.ConnectionState().TLS.NegotiatedProtocol; got != proto.DirectALPN {
+		t.Fatalf("negotiated %q; want rung 2 (%q)", got, proto.DirectALPN)
+	}
+	// NewSessionTicket follows the handshake immediately: give it a moment to
+	// (not) arrive.
+	time.Sleep(300 * time.Millisecond)
+	if cache.loaded() {
+		t.Fatal("rung 2 issued a session ticket")
+	}
+}
