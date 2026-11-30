@@ -279,3 +279,44 @@ func TestPingRacesUnreachableCandidates(t *testing.T) {
 		t.Fatalf("tunn ping took %s; want well below the serial 3 x 4s candidate stall", elapsed)
 	}
 }
+
+// TestPingTicketPersistsAcrossConsecutiveRuns verifies end-to-end that the
+// TLS session ticket minted on a direct ping is preserved across consecutive
+// `tunn ping` invocations (never wiped by Go crypto/tls's optimistic Put(nil)
+// eviction on subsequent runs or racing unreachable candidates).
+func TestPingTicketPersistsAcrossConsecutiveRuns(t *testing.T) {
+	t.Setenv("XDG_CACHE_HOME", "")
+	m := newDirectMesh(t, server.Config{})
+	m.startNode()
+
+	home := m.callerHome("")
+	ticketPath := filepath.Join(home, ".cache", "tunn.sh", "tlstickets.json")
+
+	readCount := func(run int) int {
+		b, err := os.ReadFile(ticketPath)
+		if err != nil {
+			t.Fatalf("run %d: read %s: %v", run, ticketPath, err)
+		}
+		var f struct {
+			Entries map[string]json.RawMessage `json:"entries"`
+		}
+		if err := json.Unmarshal(b, &f); err != nil {
+			t.Fatalf("run %d: parse %s: %v", run, ticketPath, err)
+		}
+		return len(f.Entries)
+	}
+
+	for run := 1; run <= 3; run++ {
+		pj, res := m.ping(home, "--count", "2")
+		if res.code != 0 {
+			t.Fatalf("run %d: tunn ping: %+v\n%s", run, res, res.stderr)
+		}
+		lan, ok := pj.routeByName("direct-lan")
+		if !ok || lan.Status != "ok" {
+			t.Fatalf("run %d: direct-lan = %+v; want ok (stderr: %s)", run, lan, res.stderr)
+		}
+		if n := readCount(run); n == 0 {
+			t.Fatalf("run %d: %s has 0 entries; ticket was evicted", run, ticketPath)
+		}
+	}
+}

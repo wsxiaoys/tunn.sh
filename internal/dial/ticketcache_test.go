@@ -439,6 +439,69 @@ func TestUnverifiedCandidateWithCachedTicketDoesNotFalseWin0RTT(t *testing.T) {
 	}
 }
 
+// TestPingConsecutive0RTT proves that consecutive 0-RTT dials (runs #2, #3, #4)
+// all resume in 0-RTT without alternating back to 1-RTT, even when an
+// unreachable LAN candidate races alongside them on every run.
+func TestPingConsecutive0RTT(t *testing.T) {
+	const d = 40 * time.Millisecond
+	key := testHostKey(t)
+	pub := key.Public().(ed25519.PublicKey)
+	var tk [32]byte
+	tk[0] = 5
+	sim := startEarlySim(t, key, tk, true, d, func(c net.Conn) { _ = diag.Serve(c) })
+
+	cachePath := filepath.Join(t.TempDir(), "tlstickets.json")
+	pc := newDelayPC(mustLoopback(t), d)
+	p := &pinger{cfg: PingConfig{Log: io.Discard, TicketCachePath: cachePath}, closed: make(chan struct{}), stunCh: make(chan datagram, 8), pc: pc}
+	p.tr = &quic.Transport{Conn: pc}
+	t.Cleanup(func() {
+		_ = p.tr.Close()
+		_ = pc.Close()
+	})
+	cand := proto.Candidate{Type: "srflx", Host: "127.0.0.1", Port: sim.port}
+
+	// Run 1: cold 1-RTT warms the ticket cache.
+	live1, err := p.dialCandidate(ctx5(t), cand, "tok-1", p.directTLS(pub, "tok-1", proto.DirectFlagDiag), 5*time.Second, false)
+	if err != nil {
+		t.Fatalf("warm: %v", err)
+	}
+	if _, err := live1.c.Ping([]byte("1")); err != nil {
+		t.Fatalf("warm ping: %v", err)
+	}
+	if sim.awaitUsed(t) {
+		t.Fatal("warm run unexpectedly reported 0-RTT")
+	}
+	waitTicket(t, p.ticketCacheFor(pub))
+	live1.close()
+
+	// Unreachable LAN candidate (simulates routeLAN on a remote caller).
+	sink, err := net.ListenUDP("udp", &net.UDPAddr{IP: net.IPv4(127, 0, 0, 1)})
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer sink.Close()
+	blackhole := proto.Candidate{Type: "host", Host: "127.0.0.1", Port: sink.LocalAddr().(*net.UDPAddr).Port}
+
+	// Runs 2, 3, 4: every single one must use 0-RTT despite the racing blackhole.
+	for i := 2; i <= 4; i++ {
+		tok := "tok-" + string(rune('0'+i))
+		live, err := p.dialCandidate(ctx5(t), cand, tok, p.directTLS(pub, tok, proto.DirectFlagDiag), 5*time.Second, true)
+		if err != nil {
+			t.Fatalf("dial %d: %v", i, err)
+		}
+		if _, err := live.c.Ping([]byte(tok)); err != nil {
+			live.close()
+			t.Fatalf("ping %d: %v", i, err)
+		}
+		if !sim.awaitUsed(t) {
+			live.close()
+			t.Fatalf("dial %d did NOT use 0-RTT", i)
+		}
+		live.close()
+		_, _ = p.dialCandidate(ctx5(t), blackhole, "tok-lan", p.directTLS(pub, "tok-lan", proto.DirectFlagDiag), 80*time.Millisecond, false)
+	}
+}
+
 // ── ticketCache unit tests ───────────────────────────────────────────────────
 
 // recordingCache captures a genuine ClientSessionState from a real handshake so
@@ -548,7 +611,11 @@ func TestTicketCacheRoundTripIgnoresSessionKey(t *testing.T) {
 	}
 }
 
-func TestTicketCachePutNilEvicts(t *testing.T) {
+// TestTicketCachePutNilPreservesTicket verifies that Put(_, nil) does NOT wipe
+// an existing on-disk ticket: crypto/tls calls Put(_, nil) optimistically when
+// starting a TLS 1.3 resumption attempt, which would let a racing unreachable
+// candidate or a short-lived 0-RTT ping evict the ticket for subsequent runs.
+func TestTicketCachePutNilPreservesTicket(t *testing.T) {
 	key := testHostKey(t)
 	pub := key.Public().(ed25519.PublicKey)
 	cs := captureSessionState(t, key, pub)
@@ -559,8 +626,8 @@ func TestTicketCachePutNilEvicts(t *testing.T) {
 		t.Fatal("put/get round trip failed")
 	}
 	c.Put("k", nil)
-	if _, ok := c.Get("k"); ok {
-		t.Fatal("Put(nil) must evict the entry")
+	if _, ok := c.Get("k"); !ok {
+		t.Fatal("Put(nil) must not evict the cached ticket")
 	}
 }
 
