@@ -10,6 +10,7 @@ import (
 	"testing"
 
 	"tunn.sh/internal/stun"
+	"tunn.sh/internal/webproto"
 )
 
 // stunResponder starts a scripted STUN server on loopback that answers every
@@ -163,19 +164,20 @@ func TestRunOffline(t *testing.T) {
 	}
 }
 
-// TestRegionFromHeader pins the region extraction: the explicit fly-region
-// header wins, else the region suffix of Fly's "<id>-<region>" request id.
+// TestRegionFromHeader pins the region extraction: the edge's own header is
+// the only source, trimmed, and a response without it yields "".
 func TestRegionFromHeader(t *testing.T) {
 	cases := []struct {
 		name   string
 		header http.Header
 		want   string
 	}{
-		{"fly-region", http.Header{"Fly-Region": {"sin"}}, "sin"},
-		{"request id suffix", http.Header{"Fly-Request-Id": {"01M8KPYPV34A9AF7M43PG2G171-lax"}}, "lax"},
-		{"region beats request id", http.Header{"Fly-Region": {"nrt"}, "Fly-Request-Id": {"abc-sin"}}, "nrt"},
+		{"edge header", http.Header{webproto.RegionHeader: {"sin"}}, "sin"},
+		{"trimmed", http.Header{webproto.RegionHeader: {" nrt "}}, "nrt"},
+		{"empty value", http.Header{webproto.RegionHeader: {""}}, ""},
 		{"absent", http.Header{}, ""},
-		{"request id without region", http.Header{"Fly-Request-Id": {"abc"}}, ""},
+		// A proxy-injected request id is no longer a region source.
+		{"unrelated headers", http.Header{"X-Request-Id": {"01M8KPYPV34A9AF7M43PG2G171-lax"}, "Server": {"proxy"}}, ""},
 	}
 	for _, c := range cases {
 		t.Run(c.name, func(t *testing.T) {

@@ -63,8 +63,9 @@ type Config struct {
 	// STUNAddr is the UDP address of the optional STUN server for the direct
 	// (rung 2) path: a node learns the server-reflexive mapping of its
 	// peer-to-peer socket by Binding here, and a caller uses the same server to
-	// detect a symmetric NAT. "" disables it. On Fly.io it binds
-	// "fly-global-services:3478" so the client source IP and port survive.
+	// detect a symmetric NAT. "" disables it. On a platform whose anycast
+	// ingress preserves the client source IP and port, bind that address so
+	// the mapping survives.
 	STUNAddr string
 }
 
@@ -92,8 +93,8 @@ type Server struct {
 	AppURL    string
 
 	// StunAddr is the bound STUN UDP address ("" = off). It is the real bound
-	// address, so ":0" or "fly-global-services:3478" resolves to what the
-	// socket actually listens on.
+	// address, so a wildcard or an ingress-preserving address resolves to what
+	// the socket actually listens on.
 	StunAddr string
 
 	relayURL string
@@ -263,7 +264,7 @@ func New(cfg Config) (*Server, error) {
 			return nil, fmt.Errorf("bad addr %q: %w", cfg.Addr, err)
 		}
 		rel := web.New(web.Config{Mesh: s.Mesh, Pair: s.Pair, Origins: origins,
-			Jump: s.Public.Jump(), IPHeader: cfg.WebIPHeader,
+			Jump: s.Public.Jump(), IPHeader: cfg.WebIPHeader, EdgeRegion: cfg.EdgeRegion,
 			SSHAddr: net.JoinHostPort("127.0.0.1", port)})
 		s.Web = &http.Server{Addr: cfg.WebAddr, Handler: rel.Handler(), ReadHeaderTimeout: 10 * time.Second}
 	}

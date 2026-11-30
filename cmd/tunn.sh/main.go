@@ -39,7 +39,7 @@ func main() {
 		edgeAddr   = flag.String("edge-addr", "", `this edge's private inter-edge HOST:PORT, bound and advertised verbatim, or "auto" for this host's single ULA IPv6 address (fc00::/7) on :7443; never a wildcard, needs TUNN_REDIS_URL ("" = no listener)`)
 		edgeRegion = flag.String("edge-region", "", `this edge's region, shown on the nodes whose tunnel it holds, e.g. "sin"; used with TUNN_REDIS_URL only ("" = none shown)`)
 
-		stunAddr = flag.String("stun-addr", "", `UDP address of the optional STUN server for the direct path, e.g. "fly-global-services:3478" ("" = off)`)
+		stunAddr = flag.String("stun-addr", "", `UDP address of the optional STUN server for the direct path, e.g. "203.0.113.7:3478" ("" = off)`)
 
 		sessionRate = flag.Int("session-rate", mesh.DefaultSessionRate, fmt.Sprintf("bytes per second each session to a node (ssh -J, browser terminal) may move, both directions together, after its first %d bytes (0 = no limit)", mesh.DefaultSessionBurst))
 	)

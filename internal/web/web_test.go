@@ -387,3 +387,20 @@ func isCode(err error, code string) bool {
 	var e *webclient.Error
 	return errors.As(err, &e) && e.Code == code
 }
+
+// TestHealthzRegion: /healthz carries the edge's region when it has one and
+// sets nothing when it has none, so `tunn netcheck` can read the landing
+// region off the relay itself.
+func TestHealthzRegion(t *testing.T) {
+	for _, region := range []string{"", "sin"} {
+		h := New(Config{EdgeRegion: region}).Handler()
+		w := httptest.NewRecorder()
+		h.ServeHTTP(w, httptest.NewRequest(http.MethodGet, "/healthz", nil))
+		if w.Code != http.StatusOK || w.Body.String() != "ok\n" {
+			t.Fatalf("region %q: %d %q", region, w.Code, w.Body.String())
+		}
+		if got := w.Header().Get(webproto.RegionHeader); got != region {
+			t.Errorf("region %q: %s = %q, want %q", region, webproto.RegionHeader, got, region)
+		}
+	}
+}
