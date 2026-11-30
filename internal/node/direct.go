@@ -24,6 +24,7 @@ import (
 
 	"tunn.sh/internal/netiface"
 	"tunn.sh/internal/netmon"
+	"tunn.sh/internal/netwin"
 	"tunn.sh/internal/proto"
 	"tunn.sh/internal/stun"
 )
@@ -248,6 +249,7 @@ func bindUDPPort() (net.PacketConn, int, error) {
 	if err != nil {
 		return nil, 0, err
 	}
+	netwin.TuneUDPBuffers(pc)
 	return pc, pc.LocalAddr().(*net.UDPAddr).Port, nil
 }
 
