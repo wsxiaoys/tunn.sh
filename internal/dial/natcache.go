@@ -85,7 +85,7 @@ func (r *runner) natCache() *natCache {
 		if dir == "" {
 			dir = defaultCacheDir()
 		}
-		path = filepath.Join(dir, "natcache.json")
+		path = filepath.Join(dir, "nat.json")
 	}
 	return &natCache{path: path}
 }
@@ -119,7 +119,7 @@ func (c *natCache) put(key, class string) {
 	if err != nil || os.MkdirAll(filepath.Dir(c.path), 0o700) != nil {
 		return
 	}
-	tmp, err := os.CreateTemp(filepath.Dir(c.path), "natcache-*.tmp")
+	tmp, err := os.CreateTemp(filepath.Dir(c.path), "nat-*.tmp")
 	if err != nil {
 		return
 	}

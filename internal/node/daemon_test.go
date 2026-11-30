@@ -52,6 +52,7 @@ type daemonHarness struct {
 	goos     string
 	home     string
 	cache    string
+	state    string
 	log      strings.Builder
 	calls    []string // service-manager verbs run to completion, space-joined
 	detached []string // shell lines handed to the detached child
@@ -63,7 +64,7 @@ type daemonHarness struct {
 func newDaemonHarness(t *testing.T, wantGOOS string) *daemonHarness {
 	t.Helper()
 	home := t.TempDir()
-	h := &daemonHarness{goos: wantGOOS, home: home, cache: filepath.Join(home, "cache"), alive: map[int]bool{}}
+	h := &daemonHarness{goos: wantGOOS, home: home, cache: filepath.Join(home, "cache"), state: filepath.Join(home, "state"), alive: map[int]bool{}}
 	prevGOOS, prevHome := goos, userHomeDir
 	prevRun, prevStart := runService, startDetached
 	prevSystemd, prevLaunchd, prevAlive := systemdReachable, launchdReachable, pidAlive
@@ -375,7 +376,7 @@ func TestInstallDaemonChangedUnitLaunchd(t *testing.T) {
 func TestInstallDaemonFallbackNoSystemd(t *testing.T) {
 	h := newDaemonHarness(t, "linux")
 	h.systemd = false
-	res, err := InstallDaemon(Config{Server: "tunn.sh", CacheDir: h.cache, Log: &h.log}, "/cache/tunn")
+	res, err := InstallDaemon(Config{Server: "tunn.sh", CacheDir: h.cache, StateDir: h.state, Log: &h.log}, "/cache/tunn")
 	if err != nil {
 		t.Fatalf("InstallDaemon: %v", err)
 	}
@@ -394,7 +395,7 @@ func TestInstallDaemonFallbackNoSystemd(t *testing.T) {
 	line := h.detached[0]
 	for _, want := range []string{
 		"'/cache/tunn'", "'daemon'", "'--relay'", "'tunn.sh'",
-		"</dev/null", "tunn.log",
+		"</dev/null", "daemon.log",
 	} {
 		if !strings.Contains(line, want) {
 			t.Fatalf("detached line %q missing %q", line, want)
@@ -402,7 +403,7 @@ func TestInstallDaemonFallbackNoSystemd(t *testing.T) {
 	}
 	// The launcher must not write the pid file: the daemon records its own pid
 	// once it holds the lock, so a refused start cannot clobber a live pid.
-	if strings.Contains(line, "tunn.pid") {
+	if strings.Contains(line, "daemon.pid") {
 		t.Fatalf("detached launcher must not write the pid file, got %q", line)
 	}
 	if strings.Contains(line, "sleep") {
@@ -417,7 +418,7 @@ func TestInstallDaemonFallbackNoSystemd(t *testing.T) {
 func TestInstallDaemonSystemdWhenReachable(t *testing.T) {
 	h := newDaemonHarness(t, "linux")
 	h.systemd = true
-	res, err := InstallDaemon(Config{Server: "tunn.sh", CacheDir: h.cache, Log: &h.log}, "/cache/tunn")
+	res, err := InstallDaemon(Config{Server: "tunn.sh", CacheDir: h.cache, StateDir: h.state, Log: &h.log}, "/cache/tunn")
 	if err != nil {
 		t.Fatalf("InstallDaemon: %v", err)
 	}
@@ -438,14 +439,14 @@ func TestInstallDaemonSystemdWhenReachable(t *testing.T) {
 func TestInstallDaemonFallbackReplacesDetached(t *testing.T) {
 	h := newDaemonHarness(t, "linux")
 	h.systemd = false
-	if err := os.MkdirAll(h.cache, 0o755); err != nil {
+	if err := os.MkdirAll(h.state, 0o755); err != nil {
 		t.Fatal(err)
 	}
-	if err := os.WriteFile(pidFilePath(h.cache), []byte("4242\n"), 0o644); err != nil {
+	if err := os.WriteFile(pidFilePath(h.state), []byte("4242\n"), 0o644); err != nil {
 		t.Fatal(err)
 	}
 	h.alive[4242] = true
-	res, err := InstallDaemon(Config{Server: "tunn.sh", CacheDir: h.cache, Log: &h.log}, "/cache/tunn")
+	res, err := InstallDaemon(Config{Server: "tunn.sh", CacheDir: h.cache, StateDir: h.state, Log: &h.log}, "/cache/tunn")
 	if err != nil {
 		t.Fatalf("InstallDaemon: %v", err)
 	}
@@ -516,6 +517,7 @@ func TestDaemonRefusesSecondInstance(t *testing.T) {
 			Server:        "tunn.sh",
 			SSH:           ssh,
 			CacheDir:      os.Getenv("TUNN_DAEMON_TEST_CACHE"),
+			StateDir:      os.Getenv("TUNN_DAEMON_TEST_CACHE"),
 			StunPrimary:   "off",
 			StunSecondary: "off",
 			Log:           io.Discard,

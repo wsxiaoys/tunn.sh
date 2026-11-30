@@ -21,7 +21,9 @@
 // the agent skill from the relay.
 //
 // Environment: TUNN_SSH (ssh command, default "ssh"), TUNN_CACHE (cache dir,
-// default ~/.cache/tunn.sh), TUNN_SHELL (default for --shell).
+// default ~/.cache/tunn.sh), TUNN_STATE (state dir, default
+// ~/.local/state/tunn.sh), TUNN_DATA (data dir, default
+// ~/.local/share/tunn.sh), TUNN_SHELL (default for --shell).
 package main
 
 import (
@@ -148,7 +150,7 @@ func runConnect(args []string) {
 			"    %s\n"+
 			"  `ssh %s+<node>` runs: %s\n"+
 			"  re-install without prompts: %s\n",
-			filepath.Join(cfg.CacheDir, "tunn.log"), res.Command, node.RelayHost(cfg.Server), what, reinstall)
+			filepath.Join(cfg.StateDir, "daemon.log"), res.Command, node.RelayHost(cfg.Server), what, reinstall)
 		return
 	}
 	fmt.Fprintf(os.Stderr, "✔ installed %s\n  starts at login · reconnects automatically\n  `ssh %s+<node>` runs: %s\n  re-install without prompts: %s\n", res.Path, node.RelayHost(cfg.Server), what, reinstall)
@@ -157,7 +159,7 @@ func runConnect(args []string) {
 // runDaemon runs the node loop in the foreground: it is what the installed
 // autostart unit runs (`tunn daemon --relay …`) and how debug/CI drive a node
 // without installing anything. It refreshes the managed ssh block on every
-// start, then blocks until interrupted. A second daemon on the same cache dir
+// start, then blocks until interrupted. A second daemon on the same state dir
 // prints the "already running" message and exits 0 (see the refusal branch
 // below).
 func runDaemon(args []string) {
@@ -198,8 +200,8 @@ func runDaemon(args []string) {
 }
 
 // nodeConfig builds the node.Config shared by `connect` (install) and `daemon`
-// (foreground loop): the server, the ssh command and cache dir from the
-// environment, and the login-shell command.
+// (foreground loop): the server, the ssh command and the cache/state/data dirs
+// from the environment, and the login-shell command.
 func nodeConfig(relay, shell string, noRelay bool) node.Config {
 	sshCmd := strings.Fields(os.Getenv("TUNN_SSH"))
 	if len(sshCmd) == 0 {
@@ -209,6 +211,8 @@ func nodeConfig(relay, shell string, noRelay bool) node.Config {
 		Server:   relay,
 		SSH:      sshCmd,
 		CacheDir: cacheDir(),
+		StateDir: stateDir(),
+		DataDir:  dataDir(),
 		Shell:    strings.TrimSpace(shell),
 		NoRelay:  noRelay,
 		Log:      os.Stderr,
@@ -242,6 +246,7 @@ func runDial(args []string) {
 		Port:     port,
 		SSH:      sshCmd,
 		CacheDir: cacheDir(),
+		StateDir: stateDir(),
 		Log:      os.Stderr,
 		Stdin:    os.Stdin,
 		Stdout:   os.Stdout,
@@ -259,10 +264,12 @@ func runSync(args []string) {
 	fs := flag.NewFlagSet("_sync", flag.ExitOnError)
 	relay := fs.String("relay", "tunn.sh", "tunn.sh relay address (host or host:port)")
 	cache := fs.String("cache", cacheDir(), "cache directory")
+	state := fs.String("state", stateDir(), "state directory")
 	_ = fs.Parse(args)
 	if err := dial.RunSync(context.Background(), dial.SyncConfig{
 		Relay:    *relay,
 		CacheDir: *cache,
+		StateDir: *state,
 		SSH:      strings.Fields(os.Getenv("TUNN_SSH")),
 		Log:      os.Stderr,
 	}); err != nil {
@@ -404,4 +411,40 @@ func cacheDir() string {
 		return ".tunn.sh-cache"
 	}
 	return filepath.Join(home, ".cache", "tunn.sh")
+}
+
+// stateDir resolves the durable state directory — the node's SSH host key, its
+// daemon pid/lock/log and the sync lock/stamp — which must not be deleted with
+// the regenerable cache. TUNN_STATE, then $XDG_STATE_HOME/tunn.sh, then
+// ~/.local/state/tunn.sh (one XDG-shaped tree on Linux and macOS).
+func stateDir() string {
+	if d := os.Getenv("TUNN_STATE"); d != "" {
+		return d
+	}
+	if d := os.Getenv("XDG_STATE_HOME"); d != "" {
+		return filepath.Join(d, "tunn.sh")
+	}
+	home, err := os.UserHomeDir()
+	if err != nil {
+		return ".tunn.sh-state"
+	}
+	return filepath.Join(home, ".local", "state", "tunn.sh")
+}
+
+// dataDir resolves the user-data directory, which holds uploads (under
+// <dataDir>/uploads). TUNN_DATA, then $XDG_DATA_HOME/tunn.sh, then
+// ~/.local/share/tunn.sh. It returns "" when the home directory cannot be
+// resolved, so a node advertises no uploads root rather than a relative one.
+func dataDir() string {
+	if d := os.Getenv("TUNN_DATA"); d != "" {
+		return d
+	}
+	if d := os.Getenv("XDG_DATA_HOME"); d != "" {
+		return filepath.Join(d, "tunn.sh")
+	}
+	home, err := os.UserHomeDir()
+	if err != nil {
+		return ""
+	}
+	return filepath.Join(home, ".local", "share", "tunn.sh")
 }

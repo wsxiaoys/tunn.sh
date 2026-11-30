@@ -121,15 +121,16 @@ type Config struct {
 	Port          string   // inner ssh port (default "22")
 	SSH           []string // ssh command prefix (TUNN_SSH), default ["ssh"]
 	CacheDir      string   // ControlMaster socket + default cache (TUNN_CACHE)
+	StateDir      string   // sync lock/stamp dir (TUNN_STATE); "" derives the default
 	StunPrimary   string   // STUN mapping server (TUNN_STUN); "" derives, "off" disables
 	StunSecondary string   // second STUN server for symmetric-NAT detection
 	// NATCachePath overrides the interface-fingerprinted NAT cache file ("" =
-	// $TUNN_CACHE/natcache.json, falling back to $XDG_CACHE_HOME/tunn.sh or
+	// $TUNN_CACHE/nat.json, falling back to $XDG_CACHE_HOME/tunn.sh or
 	// ~/.cache/tunn.sh). Tests set it to keep the cache isolated; production
 	// leaves it empty. See natcache.go.
 	NATCachePath string
 	// PeerCachePath overrides the local peer cache file ("" =
-	// $TUNN_CACHE/peercache.json, falling back to $XDG_CACHE_HOME/tunn.sh or
+	// $TUNN_CACHE/peers.json, falling back to $XDG_CACHE_HOME/tunn.sh or
 	// ~/.cache/tunn.sh). Tests set it to keep the cache isolated; production
 	// leaves it empty. See peercache.go.
 	PeerCachePath string
@@ -1526,7 +1527,7 @@ func (r *runner) spawnSync() {
 	if err != nil {
 		return
 	}
-	cmd := exec.Command(exe, "_sync", "--relay", r.cfg.Relay, "--cache", r.cfg.CacheDir)
+	cmd := exec.Command(exe, "_sync", "--relay", r.cfg.Relay, "--cache", r.cfg.CacheDir, "--state", r.cfg.StateDir)
 	cmd.Env = os.Environ()
 	cmd.Stdin, cmd.Stdout, cmd.Stderr = devnull, devnull, devnull
 	cmd.SysProcAttr = &syscall.SysProcAttr{Setsid: true}

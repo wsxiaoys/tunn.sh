@@ -36,7 +36,8 @@ const syncSuccess = 6 * time.Hour
 // SyncConfig configures one `tunn _sync` run.
 type SyncConfig struct {
 	Relay    string   // relay ssh host (or host:port): "tunn.sh"
-	CacheDir string   // cache dir; "" derives from TUNN_CACHE / ~/.cache/tunn.sh
+	CacheDir string   // cache dir (binary); "" derives from TUNN_CACHE / ~/.cache/tunn.sh
+	StateDir string   // state dir (sync lock + stamp); "" derives from TUNN_STATE / ~/.local/state/tunn.sh
 	SSH      []string // ssh command prefix (TUNN_SSH), default ["ssh"]
 	Log      io.Writer
 	Now      func() time.Time // test seam; nil = time.Now
@@ -62,18 +63,25 @@ func RunSync(ctx context.Context, cfg SyncConfig) error {
 	if dir == "" {
 		dir = defaultCacheDir()
 	}
+	state := cfg.StateDir
+	if state == "" {
+		state = defaultStateDir()
+	}
 	if err := os.MkdirAll(dir, 0o755); err != nil {
+		return err
+	}
+	if err := os.MkdirAll(state, 0o755); err != nil {
 		return err
 	}
 
 	// Non-blocking: if another sync is already running, bow out.
-	unlock, ok := tryLock(filepath.Join(dir, "tunn.lock"))
+	unlock, ok := tryLock(filepath.Join(state, "sync.lock"))
 	if !ok {
 		return nil
 	}
 	defer unlock()
 
-	stampPath := filepath.Join(dir, "sync-stamp")
+	stampPath := filepath.Join(state, "sync.stamp")
 	st := readStamp(stampPath)
 	if !due(st, now()) {
 		return nil
@@ -188,7 +196,7 @@ func readStamp(path string) stamp {
 
 func writeStamp(path string, s stamp) error {
 	dir := filepath.Dir(path)
-	f, err := os.CreateTemp(dir, "sync-stamp.*")
+	f, err := os.CreateTemp(dir, "sync.stamp.*")
 	if err != nil {
 		return err
 	}
@@ -357,4 +365,21 @@ func defaultCacheDir() string {
 		return ".tunn.sh-cache"
 	}
 	return filepath.Join(home, ".cache", "tunn.sh")
+}
+
+// defaultStateDir mirrors cmd/tunn's stateDir() (TUNN_STATE, then
+// XDG_STATE_HOME/tunn.sh, then ~/.local/state/tunn.sh): where the sync lock
+// and stamp live, apart from the regenerable cache.
+func defaultStateDir() string {
+	if d := os.Getenv("TUNN_STATE"); d != "" {
+		return d
+	}
+	if d := os.Getenv("XDG_STATE_HOME"); d != "" {
+		return filepath.Join(d, "tunn.sh")
+	}
+	home, err := os.UserHomeDir()
+	if err != nil {
+		return ".tunn.sh-state"
+	}
+	return filepath.Join(home, ".local", "state", "tunn.sh")
 }

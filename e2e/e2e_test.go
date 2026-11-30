@@ -334,6 +334,7 @@ func (m *mesh) connectArgs(id, flags string, extraEnv ...string) *exec.Cmd {
 	cmd.Env = append(os.Environ(),
 		"TUNN_SSH=ssh -F "+m.cfg[id],
 		"TUNN_CACHE="+filepath.Join(m.dir, "cache-"+id),
+		"TUNN_STATE="+filepath.Join(m.dir, "cache-"+id),
 		"HOME="+filepath.Join(m.dir, "home-"+id))
 	cmd.Env = append(cmd.Env, extraEnv...)
 	cmd.Stdout, cmd.Stderr = log, log
@@ -721,6 +722,7 @@ func (m *mesh) refusedConnect(id string) (result, string) {
 	cmd.Env = append(os.Environ(),
 		"TUNN_SSH=ssh -F "+m.cfg[id],
 		"TUNN_CACHE="+filepath.Join(m.dir, "cache-"+id),
+		"TUNN_STATE="+filepath.Join(m.dir, "cache-"+id),
 		"HOME="+filepath.Join(m.dir, "home-"+id))
 	var out, errb bytes.Buffer
 	cmd.Stdout, cmd.Stderr = &out, &errb

@@ -70,6 +70,7 @@ func (m *directMesh) startRoomNode(t *testing.T, rn *roomNode) {
 			Server:   fmt.Sprintf("127.0.0.1:%d", m.holderPort),
 			SSH:      []string{"ssh", "-F", rn.cfg},
 			CacheDir: rn.cache,
+			StateDir: filepath.Join(m.dir, "state-"+rn.name),
 			Log:      os.Stderr,
 		})
 		close(rn.done)

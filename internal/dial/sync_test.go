@@ -113,7 +113,7 @@ func TestEligible(t *testing.T) {
 }
 
 func TestTryLock(t *testing.T) {
-	path := filepath.Join(t.TempDir(), "tunn.lock")
+	path := filepath.Join(t.TempDir(), "sync.lock")
 	unlock, ok := tryLock(path)
 	if !ok {
 		t.Fatal("first lock should be acquired")
@@ -134,12 +134,12 @@ func TestRunSyncFlockConcurrency(t *testing.T) {
 	dir := t.TempDir()
 	marker := filepath.Join(dir, "ran")
 	ssh := writeSyncSSH(t, dir, "touch "+shQuote(marker)+"; exit 0")
-	unlock, ok := tryLock(filepath.Join(dir, "tunn.lock"))
+	unlock, ok := tryLock(filepath.Join(dir, "sync.lock"))
 	if !ok {
 		t.Fatal("lock")
 	}
 	defer unlock()
-	if err := RunSync(context.Background(), SyncConfig{Relay: "tunn.sh", CacheDir: dir, SSH: []string{ssh}}); err != nil {
+	if err := RunSync(context.Background(), SyncConfig{Relay: "tunn.sh", CacheDir: dir, StateDir: dir, SSH: []string{ssh}}); err != nil {
 		t.Fatalf("RunSync under a held lock = %v, want nil", err)
 	}
 	if _, err := os.Stat(marker); !os.IsNotExist(err) {
@@ -152,10 +152,10 @@ func TestRunSyncCooldown(t *testing.T) {
 	dir := t.TempDir()
 	marker := filepath.Join(dir, "ran")
 	ssh := writeSyncSSH(t, dir, "touch "+shQuote(marker)+"; exit 0")
-	if err := writeStamp(filepath.Join(dir, "sync-stamp"), stamp{last: time.Now().Unix(), failures: 0}); err != nil {
+	if err := writeStamp(filepath.Join(dir, "sync.stamp"), stamp{last: time.Now().Unix(), failures: 0}); err != nil {
 		t.Fatal(err)
 	}
-	if err := RunSync(context.Background(), SyncConfig{Relay: "tunn.sh", CacheDir: dir, SSH: []string{ssh}}); err != nil {
+	if err := RunSync(context.Background(), SyncConfig{Relay: "tunn.sh", CacheDir: dir, StateDir: dir, SSH: []string{ssh}}); err != nil {
 		t.Fatalf("RunSync within cooldown = %v, want nil", err)
 	}
 	if _, err := os.Stat(marker); !os.IsNotExist(err) {
@@ -201,7 +201,7 @@ esac`)
 	t.Cleanup(func() { execPath = old })
 	execPath = func() (string, error) { return bin, nil }
 
-	if err := RunSync(context.Background(), SyncConfig{Relay: "tunn.sh", CacheDir: dir, SSH: []string{ssh}}); err != nil {
+	if err := RunSync(context.Background(), SyncConfig{Relay: "tunn.sh", CacheDir: dir, StateDir: dir, SSH: []string{ssh}}); err != nil {
 		t.Fatalf("RunSync = %v", err)
 	}
 	got, err := os.ReadFile(bin)
@@ -218,7 +218,7 @@ esac`)
 	if b, err := os.ReadFile(skillFile); err != nil || string(b) != "SKILL-FOR-ROOM" {
 		t.Errorf("skill = %q, %v; want the served skill", b, err)
 	}
-	if st := readStamp(filepath.Join(dir, "sync-stamp")); st.failures != 0 {
+	if st := readStamp(filepath.Join(dir, "sync.stamp")); st.failures != 0 {
 		t.Errorf("stamp failures = %d, want 0", st.failures)
 	}
 }
@@ -254,13 +254,13 @@ esac`)
 	t.Cleanup(func() { execPath = old })
 	execPath = func() (string, error) { return bin, nil }
 
-	if err := RunSync(context.Background(), SyncConfig{Relay: "tunn.sh", CacheDir: dir, SSH: []string{ssh}}); err == nil {
+	if err := RunSync(context.Background(), SyncConfig{Relay: "tunn.sh", CacheDir: dir, StateDir: dir, SSH: []string{ssh}}); err == nil {
 		t.Fatal("a checksum mismatch must return an error")
 	}
 	if got, _ := os.ReadFile(bin); string(got) != "KEEP-ME" {
 		t.Errorf("<cache>/tunn = %q, want the untouched original", got)
 	}
-	if st := readStamp(filepath.Join(dir, "sync-stamp")); st.failures != 1 {
+	if st := readStamp(filepath.Join(dir, "sync.stamp")); st.failures != 1 {
 		t.Errorf("stamp failures = %d, want 1", st.failures)
 	}
 }
@@ -286,7 +286,7 @@ esac`)
 	t.Cleanup(func() { execPath = old })
 	execPath = func() (string, error) { return filepath.Join(dir, "dev-tunn"), nil }
 
-	if err := RunSync(context.Background(), SyncConfig{Relay: "tunn.sh", CacheDir: dir, SSH: []string{ssh}}); err != nil {
+	if err := RunSync(context.Background(), SyncConfig{Relay: "tunn.sh", CacheDir: dir, StateDir: dir, SSH: []string{ssh}}); err != nil {
 		t.Fatalf("RunSync = %v", err)
 	}
 	if got, _ := os.ReadFile(bin); string(got) != "KEEP-ME" {

@@ -112,6 +112,7 @@ func (m *mesh) join(id, code string) *syncBuf {
 	cmd.Env = append(os.Environ(),
 		"TUNN_SSH=ssh -F "+m.cfg[id],
 		"TUNN_CACHE="+filepath.Join(m.dir, "cache-"+id),
+		"TUNN_STATE="+filepath.Join(m.dir, "cache-"+id),
 		"HOME="+filepath.Join(m.dir, "home-"+id))
 	cmd.Stdout, cmd.Stderr = log, log
 	cmd.SysProcAttr = &syscall.SysProcAttr{Setpgid: true}

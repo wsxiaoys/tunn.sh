@@ -82,6 +82,7 @@ func main() {
 			SSH: []string{"ssh", "-i", nodeKeyFile, "-o", "IdentitiesOnly=yes", "-o", "StrictHostKeyChecking=no",
 				"-o", "UserKnownHostsFile=/dev/null", "-o", "LogLevel=ERROR", "-o", "BatchMode=yes"},
 			CacheDir: filepath.Join(dir, "cache"),
+			StateDir: filepath.Join(dir, "state"),
 			Log:      os.Stderr,
 		})
 		if err != nil {
