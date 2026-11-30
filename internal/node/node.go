@@ -282,8 +282,13 @@ func runOnce(ctx context.Context, cfg Config, srv *innerServer, direct *directLi
 	if err := cmd.Start(); err != nil {
 		return fmt.Errorf("start ssh: %w", err)
 	}
+	trackChild(cmd)
 	waitErr := make(chan error, 1)
-	go func() { waitErr <- cmd.Wait() }()
+	go func() {
+		err := cmd.Wait()
+		untrackChild(cmd)
+		waitErr <- err
+	}()
 	conn := &pipeConn{Reader: stdout, WriteCloser: stdin, cmd: cmd}
 
 	sess, err := yamux.Client(conn, yamuxConfig())
@@ -490,6 +495,74 @@ func upgradeAvailable(cfg Config, build string) bool {
 // verifying its sha256 against want. A seam for tests.
 var downloadClient = downloadSelf
 
+// children is the daemon's table of started-but-not-yet-reaped child processes.
+//
+// It exists for one reason: selfUpgrade re-execs this process image in place
+// (same pid). A child still running at that moment would lose the only
+// *exec.Cmd that could ever wait on it — the new image has no handle for it —
+// so when it exits it stays a zombie child of this pid for the rest of the
+// daemon's life. That is the `[ssh] <defunct>` the supervised node accumulates,
+// one per upgrade. reapChildren drains this table right before the exec.
+var children struct {
+	mu   sync.Mutex
+	list []*trackedChild
+}
+
+// trackedChild is a started child process whose Wait has not yet reaped it.
+// done is closed once it has been, releasing a reapChildren waiting on it.
+type trackedChild struct {
+	cmd  *exec.Cmd
+	done chan struct{}
+}
+
+// trackChild records a started cmd so reapChildren can reap it before a
+// self-upgrade re-exec. Every spawn site must pair it with untrackChild once it
+// has Wait()ed the child.
+func trackChild(cmd *exec.Cmd) {
+	tc := &trackedChild{cmd: cmd, done: make(chan struct{})}
+	children.mu.Lock()
+	children.list = append(children.list, tc)
+	children.mu.Unlock()
+}
+
+// untrackChild marks a tracked child reaped: it is removed from the table and
+// any reapChildren blocked on it is released. It is a no-op for an untracked
+// cmd, so a spawn site that may or may not wait (a cancelled web command) can
+// call it unconditionally.
+func untrackChild(cmd *exec.Cmd) {
+	children.mu.Lock()
+	for i, tc := range children.list {
+		if tc.cmd == cmd {
+			children.list = append(children.list[:i], children.list[i+1:]...)
+			children.mu.Unlock()
+			close(tc.done)
+			return
+		}
+	}
+	children.mu.Unlock()
+}
+
+// reapChildren kills every outstanding child and waits for its reaper, so none
+// of them survives the self-upgrade re-exec as an unreaped zombie of the new
+// image. Killing is the right call: the upgrade runs only when the node is idle
+// (innerServer.idle), so there is no live session to preserve, and a child that
+// outlived the exec would die of its closed descriptors anyway — it just would
+// never be waited on.
+func reapChildren(timeout time.Duration) {
+	children.mu.Lock()
+	live := append([]*trackedChild(nil), children.list...)
+	children.mu.Unlock()
+	for _, tc := range live {
+		if p := tc.cmd.Process; p != nil {
+			_ = p.Kill()
+		}
+		select {
+		case <-tc.done:
+		case <-time.After(timeout):
+		}
+	}
+}
+
 // selfUpgrade downloads the client the server serves, verifies and atomically
 // replaces $cache/tunn, then re-execs the new binary in place (same PID). Unlike
 // a service-manager restart, syscall.Exec works under systemd, launchd, a
@@ -500,6 +573,10 @@ func selfUpgrade(cfg Config, build string) error {
 	if err := downloadClient(context.Background(), cfg, build); err != nil {
 		return err
 	}
+	// Reap the daemon's children before replacing the image: none of them
+	// survives the exec (it closes their descriptors), and a child the new image
+	// has no *exec.Cmd for would stay an unreaped zombie of this pid forever.
+	reapChildren(5 * time.Second)
 	return execSelf(filepath.Join(cfg.CacheDir, "tunn"), os.Args, os.Environ())
 }
 

@@ -250,6 +250,7 @@ func (w *webStream) run(size webproto.Size) {
 	}()
 
 	err = cmd.Wait()
+	untrackChild(cmd)
 	select { // drain what the process wrote before exiting
 	case <-out:
 	case <-time.After(300 * time.Millisecond):
@@ -281,7 +282,9 @@ func (w *webStream) exec(cmdline string) {
 	w.mu.Unlock()
 	waited := make(chan error, 1)
 	go func() {
-		waited <- cmd.Wait()
+		err := cmd.Wait()
+		untrackChild(cmd)
+		waited <- err
 		pw.Close() // the reader reaches EOF when the command's output ends
 	}()
 	buf := make([]byte, webproto.MaxData)
@@ -359,7 +362,9 @@ func (w *webStream) execMux() {
 				defer pr.Close()
 				waited := make(chan error, 1)
 				go func() {
-					waited <- cmd.Wait()
+					err := cmd.Wait()
+					untrackChild(cmd)
+					waited <- err
 					pw.Close()
 				}()
 				buf := make([]byte, webproto.MaxData)
@@ -415,6 +420,7 @@ func startExec(cmdline string) (*exec.Cmd, *os.File, *os.File, error) {
 		pr.Close()
 		return nil, nil, nil, err
 	}
+	trackChild(cmd)
 	return cmd, pr, pw, nil
 }
 
