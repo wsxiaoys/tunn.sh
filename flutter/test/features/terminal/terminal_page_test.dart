@@ -3,6 +3,7 @@ import 'package:conduit/core/theme/theme_controller.dart';
 import 'package:conduit/features/terminal/presentation/terminal_keyboard_bar.dart';
 import 'package:conduit/features/terminal/presentation/terminal_page.dart';
 import 'package:conduit/features/terminal/presentation/terminal_workspace_controller.dart';
+import 'package:conduit/features/terminal/presentation/widgets/terminal_surface.dart';
 import 'package:conduit_vt/conduit_vt.dart';
 import 'package:flutter/material.dart';
 import 'package:flutter_test/flutter_test.dart';
@@ -218,6 +219,53 @@ void main() {
       tester.widget<TextField>(find.byType(TextField)).controller?.text,
       'e',
     );
+  });
+
+  testWidgets('mounts only the active session; a background session keeps its '
+      'scrollback for re-attach', (tester) async {
+    final themeController = ThemeController(InMemoryThemePreferences());
+    await themeController.load();
+    final workspace = TerminalWorkspaceController(
+      CompletingTerminalRepository(),
+    );
+    addTearDown(workspace.dispose);
+    final sessionA = workspace.open(buildHost('a'));
+    final sessionB = workspace.open(buildHost('b'));
+    // Both connected so re-mounting never reconnects (a connect clears the
+    // buffer); A is left in the background with scrollback, B is active.
+    await sessionA.connect();
+    await sessionB.connect();
+    sessionA.terminal.write('scrollback-from-a\r\n');
+
+    await tester.pumpWidget(
+      MaterialApp(
+        home: TerminalPage(
+          workspace: workspace,
+          themeController: themeController,
+          sftpRepository: NoNetworkSftpRepository(),
+          uploadManifestRepository: InMemoryUploadManifest(),
+        ),
+      ),
+    );
+    await tester.pump();
+
+    // Only one surface is mounted, bound to the active session.
+    expect(find.byType(TerminalSurface), findsOneWidget);
+    expect(
+      tester.widget<TerminalSurface>(find.byType(TerminalSurface)).session,
+      same(sessionB),
+    );
+
+    // Re-attaching to A mounts it fresh and repaints from A's persistent VT
+    // buffer (the Terminal lives on the session, not the surface).
+    workspace.activate(sessionA);
+    await tester.pump();
+
+    expect(find.byType(TerminalSurface), findsOneWidget);
+    final surface = tester.widget<TerminalSurface>(find.byType(TerminalSurface));
+    expect(surface.session, same(sessionA));
+    expect(surface.session.terminal, same(sessionA.terminal));
+    expect(sessionA.terminal.buffer.getText(), contains('scrollback-from-a'));
   });
 
   test('terminal font size supports the wider zoom range', () async {

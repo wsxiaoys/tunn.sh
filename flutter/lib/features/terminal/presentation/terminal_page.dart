@@ -13,7 +13,6 @@ import 'package:conduit/features/terminal/presentation/terminal_session_controll
 import 'package:conduit/features/terminal/presentation/terminal_upload_controller.dart';
 import 'package:conduit/features/terminal/presentation/terminal_workspace_controller.dart';
 import 'package:conduit/features/terminal/presentation/widgets/empty_terminal_state.dart';
-import 'package:conduit/features/terminal/presentation/widgets/session_tabs.dart';
 import 'package:conduit/features/terminal/presentation/widgets/terminal_files_panel.dart';
 import 'package:conduit/features/terminal/presentation/widgets/terminal_header.dart';
 import 'package:conduit/features/terminal/presentation/widgets/terminal_surface.dart';
@@ -262,63 +261,42 @@ class _TerminalPageState extends State<TerminalPage> {
                           _focusTerminalIfDirect();
                         },
                       ),
-                      SessionTabs(
-                        workspace: widget.workspace,
-                        activeSession: activeSession,
-                        palette: palette,
-                        brightness: brightness,
-                        onChanged: _focusTerminalIfDirect,
-                      ),
-                      TerminalStatusBar(
-                        session: activeSession,
-                        palette: palette,
-                        brightness: brightness,
-                      ),
                     ],
                     Expanded(
                       child: Container(
                         color: palette.terminalBackgroundFor(brightness),
-                        child: IndexedStack(
-                          index: widget.workspace.sessions.indexOf(
-                            activeSession,
-                          ),
-                          children: [
-                            for (final session in widget.workspace.sessions)
-                              TerminalSurface(
-                                key: ValueKey(session.host.id),
-                                session: session,
-                                palette: palette,
-                                brightness: brightness,
-                                fontFamily: widget
-                                    .themeController
-                                    .terminalFont
-                                    .fontFamily,
-                                fontSize:
-                                    widget.themeController.terminalFontSize,
-                                onFontSizeChanged: (fontSize) {
-                                  unawaited(
-                                    widget.themeController.setTerminalFontSize(
-                                      fontSize,
-                                    ),
-                                  );
-                                },
-                                terminalMouseInput:
-                                    widget.themeController.terminalMouseInput,
-                                focusNode: session == activeSession
-                                    ? _focusNode
-                                    : null,
-                                tmuxScrollMode:
-                                    session == activeSession && _tmuxScrollMode,
-                                readOnly: _inputLineMode,
-                                onTapTerminal: _inputLineMode
-                                    ? _dismissKeyboard
-                                    : null,
-                                onExitTmuxScrollMode: () {
-                                  setState(() => _tmuxScrollMode = false);
-                                  _focusTerminalIfDirect();
-                                },
+                        // One terminal page = one node. Only the active session
+                        // is mounted; the VT buffer lives on the session's
+                        // Terminal, so re-attaching repaints the scrollback.
+                        child: TerminalSurface(
+                          key: ValueKey(activeSession.host.id),
+                          session: activeSession,
+                          palette: palette,
+                          brightness: brightness,
+                          fontFamily: widget
+                              .themeController
+                              .terminalFont
+                              .fontFamily,
+                          fontSize: widget.themeController.terminalFontSize,
+                          onFontSizeChanged: (fontSize) {
+                            unawaited(
+                              widget.themeController.setTerminalFontSize(
+                                fontSize,
                               ),
-                          ],
+                            );
+                          },
+                          terminalMouseInput:
+                              widget.themeController.terminalMouseInput,
+                          focusNode: _focusNode,
+                          tmuxScrollMode: _tmuxScrollMode,
+                          readOnly: _inputLineMode,
+                          onTapTerminal: _inputLineMode
+                              ? _dismissKeyboard
+                              : null,
+                          onExitTmuxScrollMode: () {
+                            setState(() => _tmuxScrollMode = false);
+                            _focusTerminalIfDirect();
+                          },
                         ),
                       ),
                     ),
