@@ -580,10 +580,28 @@ func selfUpgrade(cfg Config, build string) error {
 	return execSelf(filepath.Join(cfg.CacheDir, "tunn"), os.Args, os.Environ())
 }
 
+// preflightTimeout bounds the `tmp version` smoke check.
+const preflightTimeout = 5 * time.Second
+
+// preflightCheck runs the freshly downloaded binary with `version` and requires
+// a zero exit within preflightTimeout, so a corrupt or foreign binary never
+// replaces a working $cache/tunn. A seam for tests.
+var preflightCheck = func(ctx context.Context, path string) error {
+	cctx, cancel := context.WithTimeout(ctx, preflightTimeout)
+	defer cancel()
+	cmd := exec.CommandContext(cctx, path, "version")
+	cmd.Stdout, cmd.Stderr = io.Discard, io.Discard
+	if err := cmd.Run(); err != nil {
+		return fmt.Errorf("pre-flight check failed: %w", err)
+	}
+	return nil
+}
+
 // downloadSelf fetches `ssh <server> download <platform>` into a unique temp
-// file in cfg.CacheDir, verifies its sha256 equals want, chmods it 0755 and
-// renames it over <cache>/tunn. On a checksum mismatch it removes the temp file
-// and leaves the existing binary untouched.
+// file in cfg.CacheDir, verifies its sha256 equals want, chmods it 0755, runs
+// the `tmp version` pre-flight check, and only then renames it over
+// <cache>/tunn. On any failure it removes the temp file and leaves the existing
+// binary untouched.
 func downloadSelf(ctx context.Context, cfg Config, want string) error {
 	host, port := splitServer(cfg.Server)
 	args := append([]string(nil), cfg.SSH[1:]...)
@@ -621,6 +639,10 @@ func downloadSelf(ctx context.Context, cfg Config, want string) error {
 		return errors.New("checksum mismatch for tunn client")
 	}
 	if err := os.Chmod(tmp, 0o755); err != nil {
+		os.Remove(tmp)
+		return err
+	}
+	if err := preflightCheck(ctx, tmp); err != nil {
 		os.Remove(tmp)
 		return err
 	}
