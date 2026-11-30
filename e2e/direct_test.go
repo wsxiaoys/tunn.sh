@@ -307,7 +307,7 @@ func (m *directMesh) ssh(home, target, cmd string) result {
 	ctx, cancel := context.WithTimeout(context.Background(), 40*time.Second)
 	defer cancel()
 	c := boundedCmd(ctx, filepath.Join(home, "bin", "ssh"), target, cmd)
-	c.Env = append(os.Environ(),
+	env := append(os.Environ(),
 		"HOME="+home,
 		"PATH="+filepath.Join(home, "bin")+":"+os.Getenv("PATH"),
 		"TUNN_CACHE=", // a clean cache: the dial binary is passed by absolute path
@@ -316,6 +316,7 @@ func (m *directMesh) ssh(home, target, cmd string) result {
 		"TUNN_STUN=off",
 		"TUNN_STUN_SECONDARY=off",
 	)
+	c.Env = append(env, signalEnv(home)...)
 	var out, errb bytes.Buffer
 	c.Stdout, c.Stderr = &out, &errb
 	return finish(m.t, c, "ssh", []string{target, cmd}, &out, &errb)
@@ -325,6 +326,29 @@ func randSuffix() string {
 	b := make([]byte, 4)
 	_, _ = rand.Read(b)
 	return fmt.Sprintf("%x", b)
+}
+
+// signalOffMark is the marker file a shim home carries when it fakes the
+// per-call `ssh punch`. The persistent signal stream multiplexes every op over
+// one `ssh signal`, which would bypass such a shim, so a home with this marker
+// runs with TUNN_SIGNAL=0 and stays on the legacy per-call path.
+const signalOffMark = ".tunn-signal-off"
+
+// markSignalOff writes the marker into a shim home.
+func markSignalOff(t *testing.T, home string) {
+	t.Helper()
+	if err := os.WriteFile(filepath.Join(home, signalOffMark), nil, 0o600); err != nil {
+		t.Fatal(err)
+	}
+}
+
+// signalEnv returns the env override that keeps a shim home on the legacy
+// per-call ssh path (empty for a normal home).
+func signalEnv(home string) []string {
+	if _, err := os.Stat(filepath.Join(home, signalOffMark)); err == nil {
+		return []string{"TUNN_SIGNAL=0"}
+	}
+	return nil
 }
 
 // dialBlockProxy returns the ProxyCommand line of the dial managed block, so
@@ -398,6 +422,7 @@ func TestDirectFallbackUnreachable(t *testing.T) {
 	if err := os.WriteFile(filepath.Join(home, "bin", "ssh"), []byte(shim), 0o755); err != nil {
 		t.Fatal(err)
 	}
+	markSignalOff(t, home)
 
 	r := m.ssh(home, "tunn.sh+gpu", "echo fallback-ok")
 	if r.code != 0 || !strings.Contains(r.stdout, "fallback-ok") {

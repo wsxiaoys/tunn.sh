@@ -1,0 +1,611 @@
+package dial
+
+import (
+	"bufio"
+	"context"
+	"crypto/sha256"
+	"encoding/hex"
+	"encoding/json"
+	"errors"
+	"fmt"
+	"io"
+	"net"
+	"os"
+	"os/exec"
+	"path/filepath"
+	"strings"
+	"sync"
+	"sync/atomic"
+	"syscall"
+	"time"
+
+	"tunn.sh/internal/env"
+	"tunn.sh/internal/proto"
+)
+
+// This file implements the persistent multiplexed signaling path that removes
+// the per-call `fork(ssh) + CHANNEL_OPEN + exec` overhead from `tunn dial`'s
+// resolve / punch / relay calls.
+//
+// Two halves live here:
+//
+//   - the caller half (signalRequest), used by sshCLI.Resolve / StartPunch /
+//     Relay: it dials $runtimeDir/signal-<hash>.sock and, when no proxy is warm,
+//     spawns a detached `tunn _signal` under $runtimeDir/signal-<hash>.lock, then
+//     issues one NDJSON SignalReq and reads its SignalResp.
+//   - the proxy half (RunSignalProxy, serveSignalMux), run as `tunn _signal`: it
+//     listens on the Unix socket immediately, keeps one `ssh -T <relay> signal`
+//     child open, and multiplexes every local caller's requests onto that one
+//     stream, remapping local ids onto upstream ids and routing responses back by
+//     id. On upstream EOF, per-request failure or an idle timeout it fails
+//     in-flight requests with proto.SignalUnavailable, removes the socket and
+//     exits, so the next call transparently respawns a fresh stream.
+
+const (
+	// SignalIdleDefault is how long an idle signal proxy stays up before it
+	// exits and removes its socket. TUNN_SIGNAL_IDLE overrides it.
+	SignalIdleDefault = 4 * time.Hour
+	// signalSpawnWait bounds how long a caller waits for a freshly spawned
+	// proxy's socket to become dialable.
+	signalSpawnWait = 3 * time.Second
+	// signalRequestTimeout bounds one request against the proxy (the op itself
+	// is bounded server-side by the punch/relay timeouts).
+	signalRequestTimeout = 20 * time.Second
+	// signalRetryCooldown is how long a process skips the signal path after it
+	// concludes the peer does not support it, so an old server is not handed a
+	// fresh ssh handshake per op.
+	signalRetryCooldown = 5 * time.Minute
+)
+
+// ── paths ───────────────────────────────────────────────────────────────────
+
+// signalKey is the stable 16-hex-character key of a relay string, used to name
+// its socket and lock file.
+func signalKey(relay string) string {
+	sum := sha256.Sum256([]byte(relay))
+	return hex.EncodeToString(sum[:8])
+}
+
+// signalSocketPath is the Unix socket a relay's signal proxy listens on, inside
+// runtimeDir().
+func signalSocketPath(relay string) string {
+	return filepath.Join(runtimeDir(), "signal-"+signalKey(relay)+".sock")
+}
+
+// signalLockPath is the spawn lock guarding one relay's signal proxy.
+func signalLockPath(relay string) string {
+	return filepath.Join(runtimeDir(), "signal-"+signalKey(relay)+".lock")
+}
+
+// ── caller half ─────────────────────────────────────────────────────────────
+
+// signalExecFn resolves the executable the caller spawns as `tunn _signal`. It
+// is a var so a test can point it at a helper.
+var signalExecFn = func() (string, error) {
+	exe, err := os.Executable()
+	if err != nil {
+		return "", err
+	}
+	if base := filepath.Base(exe); base != "tunn" && base != "tunn.exe" {
+		return "", errors.New("signal: not the tunn client binary")
+	}
+	return exe, nil
+}
+
+// signalDownUntil is the unix-nano time before which this process skips the
+// signal path (the peer reported it unavailable). It bounds the cost of an old
+// server to one probe per cooldown instead of one ssh handshake per op.
+var signalDownUntil atomic.Int64
+
+// signalEnabled reports whether the process should attempt the signal path at
+// all. Windows is excluded (no Unix sockets, and the caller uses Setsid), and so
+// is a process that recently learned the peer does not support it, or that was
+// told not to with TUNN_SIGNAL=0.
+func signalEnabled() bool {
+	if !env.Bool("TUNN_SIGNAL", true) {
+		return false
+	}
+	if until := signalDownUntil.Load(); until != 0 && time.Now().UnixNano() < until {
+		return false
+	}
+	return true
+}
+
+// markSignalDown records that the signal path is unusable for a while.
+func markSignalDown() {
+	signalDownUntil.Store(time.Now().Add(signalRetryCooldown).UnixNano())
+}
+
+// signalPayload marshals an op payload to raw JSON; a nil payload is empty.
+func signalPayload(v any) (json.RawMessage, error) {
+	if v == nil {
+		return nil, nil
+	}
+	b, err := json.Marshal(v)
+	if err != nil {
+		return nil, err
+	}
+	return b, nil
+}
+
+// signalRequest issues one signaling op to the relay through the local signal
+// proxy, spawning the proxy if none is warm. It returns proto.ErrSignalUnsupported
+// (and records the cooldown) whenever the signal path itself is unusable, so the
+// caller falls back to the legacy per-call ssh commands; an op that ran returns a
+// SignalResp whose OK reflects the application result.
+func signalRequest(ctx context.Context, relay, op, target string, payload any) (proto.SignalResp, error) {
+	raw, err := signalPayload(payload)
+	if err != nil {
+		return proto.SignalResp{}, err
+	}
+	sock := signalSocketPath(relay)
+	req := proto.SignalReq{ID: 1, Op: op, Target: target, Payload: raw}
+	if resp, err := signalRoundTrip(ctx, sock, req); err == nil {
+		return resp, nil
+	}
+	if err := spawnSignalProxy(relay, sock); err != nil {
+		markSignalDown()
+		return proto.SignalResp{}, proto.ErrSignalUnsupported
+	}
+	resp, err := signalRoundTrip(ctx, sock, req)
+	if err != nil {
+		markSignalDown()
+		return proto.SignalResp{}, proto.ErrSignalUnsupported
+	}
+	return resp, nil
+}
+
+// signalRoundTrip dials the proxy socket and exchanges one request/response.
+func signalRoundTrip(ctx context.Context, sock string, req proto.SignalReq) (proto.SignalResp, error) {
+	var d net.Dialer
+	conn, err := d.DialContext(ctx, "unix", sock)
+	if err != nil {
+		return proto.SignalResp{}, err
+	}
+	defer conn.Close()
+	deadline := time.Now().Add(signalRequestTimeout)
+	if t, ok := ctx.Deadline(); ok && t.Before(deadline) {
+		deadline = t
+	}
+	_ = conn.SetDeadline(deadline)
+	if err := proto.WriteSignalReq(conn, req); err != nil {
+		return proto.SignalResp{}, err
+	}
+	var resp proto.SignalResp
+	if err := proto.ReadSignalResp(conn, &resp); err != nil {
+		return proto.SignalResp{}, err
+	}
+	if resp.Error == proto.SignalUnavailable {
+		return proto.SignalResp{}, proto.ErrSignalUnsupported
+	}
+	return resp, nil
+}
+
+// WarmSignal ensures the detached signal proxy for relay is running, best
+// effort, and returns. It is what `tunn _signal --warm` and the installers call
+// so the very first resolve/punch after setup is warm.
+func WarmSignal(relay string) error {
+	sock := signalSocketPath(relay)
+	if signalDialable(sock) {
+		return nil
+	}
+	if err := spawnSignalProxy(relay, sock); err != nil {
+		return err
+	}
+	return waitForSignal(sock)
+}
+
+// signalSpawnFn starts the detached proxy. It is a var so a test can start an
+// in-process proxy instead of exec'ing the tunn binary.
+var signalSpawnFn = launchSignalProxy
+
+// spawnSignalProxy starts the detached `tunn _signal` proxy for relay if none is
+// running. It serializes on the spawn lock, re-checks the socket under the lock
+// (a concurrent spawner may have won), clears a stale socket file, and launches
+// the child in its own session with stdio on /dev/null.
+func spawnSignalProxy(relay, sock string) error {
+	if _, err := ensureRuntimeDir(); err != nil {
+		return err
+	}
+	if release, ok := tryLock(signalLockPath(relay)); ok {
+		defer release()
+		if signalDialable(sock) {
+			return nil
+		}
+		_ = os.Remove(sock) // a dead proxy can leave the socket file behind
+		if err := signalSpawnFn(relay, sock); err != nil {
+			return err
+		}
+	}
+	return waitForSignal(sock)
+}
+
+// launchSignalProxy starts the detached proxy child. It does not wait for it.
+func launchSignalProxy(relay, sock string) error {
+	exe, err := signalExecFn()
+	if err != nil {
+		return err
+	}
+	devnull, err := os.OpenFile(os.DevNull, os.O_RDWR, 0)
+	if err != nil {
+		return err
+	}
+	defer devnull.Close()
+	cmd := exec.Command(exe, "_signal", "--relay", relay, "--sock", sock)
+	cmd.Env = os.Environ()
+	cmd.Stdin, cmd.Stdout, cmd.Stderr = devnull, devnull, devnull
+	cmd.SysProcAttr = &syscall.SysProcAttr{Setsid: true}
+	if err := cmd.Start(); err != nil {
+		return err
+	}
+	go func() { _ = cmd.Wait() }() // reap the detached child
+	return nil
+}
+
+// signalDialable reports whether a signal proxy is listening on sock.
+func signalDialable(sock string) bool {
+	c, err := net.Dial("unix", sock)
+	if err != nil {
+		return false
+	}
+	_ = c.Close()
+	return true
+}
+
+// waitForSignal polls sock until a proxy accepts a connection or the spawn wait
+// elapses.
+func waitForSignal(sock string) error {
+	deadline := time.Now().Add(signalSpawnWait)
+	for {
+		if c, err := net.Dial("unix", sock); err == nil {
+			_ = c.Close()
+			return nil
+		} else if time.Now().After(deadline) {
+			return err
+		}
+		time.Sleep(10 * time.Millisecond)
+	}
+}
+
+// ── proxy half (`tunn _signal`) ─────────────────────────────────────────────
+
+// SignalProxyConfig configures the `tunn _signal` proxy.
+type SignalProxyConfig struct {
+	Relay string        // relay ssh host (or host:port)
+	Sock  string        // Unix socket path ("" = signalSocketPath(Relay))
+	Idle  time.Duration // idle timeout before the proxy exits (0 = SignalIdleDefault)
+	SSH   []string      // ssh command prefix (default $TUNN_SSH or ["ssh"])
+	Log   io.Writer     // diagnostics ("" = discard)
+}
+
+// ErrSignalIdle is the reason RunSignalProxy returns when its idle timer fires:
+// a clean shutdown, not an error.
+var ErrSignalIdle = errors.New("signal: idle timeout")
+
+// RunSignalProxy runs the `tunn _signal` proxy: it binds the Unix socket
+// immediately (so a caller can connect within milliseconds), starts one
+// persistent `ssh -T <relay> signal` child, and multiplexes local callers'
+// requests onto it until the child ends or the proxy goes idle. Either way it
+// removes its socket and returns, so the next call respawns a fresh stream.
+func RunSignalProxy(ctx context.Context, cfg SignalProxyConfig) error {
+	if cfg.Log == nil {
+		cfg.Log = io.Discard
+	}
+	if cfg.Sock == "" {
+		cfg.Sock = signalSocketPath(cfg.Relay)
+	}
+	if cfg.Idle <= 0 {
+		cfg.Idle = SignalIdleDefault
+	}
+	if _, err := ensureRuntimeDir(); err != nil {
+		return err
+	}
+	_ = os.Remove(cfg.Sock)
+	ln, err := net.Listen("unix", cfg.Sock)
+	if err != nil {
+		return err
+	}
+	defer os.Remove(cfg.Sock)
+	if err := os.Chmod(cfg.Sock, 0o600); err != nil {
+		ln.Close()
+		return err
+	}
+	cmd, up, err := startSignalUpstream(cfg)
+	if err != nil {
+		ln.Close()
+		return err
+	}
+	err = serveSignalMux(ctx, ln, up, cfg.Idle)
+	// The upstream ssh is our child: reap it (killing it via up.Close if it is
+	// still running) so the proxy process exits promptly.
+	go func() { _ = cmd.Wait() }()
+	return err
+}
+
+// signalUpstream is the read/write half of the persistent `ssh <relay> signal`
+// child: the proxy writes SignalReq lines to it and reads SignalResp lines.
+type signalUpstream interface {
+	io.Reader
+	io.Writer
+	io.Closer
+}
+
+// startSignalUpstream starts the persistent `ssh -T <relay> signal` child and
+// returns it with its stdio as the upstream.
+func startSignalUpstream(cfg SignalProxyConfig) (*exec.Cmd, signalUpstream, error) {
+	sshCmd := cfg.SSH
+	if len(sshCmd) == 0 {
+		sshCmd = strings.Fields(os.Getenv("TUNN_SSH"))
+	}
+	if len(sshCmd) == 0 {
+		sshCmd = []string{"ssh"}
+	}
+	proxyCmd := ""
+	if pc, ok := ssh443Proxy(Config{Relay: cfg.Relay, SSH: sshCmd}); ok {
+		proxyCmd = pc
+	}
+	args := signalUpstreamArgs(cfg.Relay, proxyCmd)
+	cmd := exec.Command(sshCmd[0], append(append([]string(nil), sshCmd[1:]...), args...)...)
+	stdin, err := cmd.StdinPipe()
+	if err != nil {
+		return nil, nil, err
+	}
+	stdout, err := cmd.StdoutPipe()
+	if err != nil {
+		return nil, nil, err
+	}
+	errb := &syncBuffer{}
+	cmd.Stderr = errb
+	if err := cmd.Start(); err != nil {
+		return nil, nil, err
+	}
+	up := &pipeUpstream{r: stdout, w: stdin, errb: errb, kill: func() {
+		if cmd.Process != nil {
+			_ = cmd.Process.Kill()
+		}
+	}}
+	return cmd, up, nil
+}
+
+// signalUpstreamArgs builds `ssh [opts] <host> signal`. It keeps the connection
+// alive with ssh's own keepalives so a dead path surfaces as an upstream EOF
+// instead of a silently half-open stream.
+func signalUpstreamArgs(relay, proxyCmd string) []string {
+	args := []string{
+		"-T",
+		"-o", "ConnectTimeout=5",
+		"-o", "BatchMode=yes",
+		"-o", "ServerAliveInterval=15",
+		"-o", "ServerAliveCountMax=2",
+	}
+	if proxyCmd != "" {
+		args = append(args, "-o", "ProxyCommand="+proxyCmd)
+	}
+	host, port := splitRelay(relay)
+	if port != "" && port != "22" {
+		args = append(args, "-p", port)
+	}
+	return append(args, host, "signal")
+}
+
+// pipeUpstream is the ssh child's stdin/stdout as a signalUpstream. Close kills
+// the child (the socket teardown is the caller's job).
+type pipeUpstream struct {
+	r    io.ReadCloser
+	w    io.WriteCloser
+	errb *syncBuffer
+	kill func()
+}
+
+func (u *pipeUpstream) Read(b []byte) (int, error)  { return u.r.Read(b) }
+func (u *pipeUpstream) Write(b []byte) (int, error) { return u.w.Write(b) }
+func (u *pipeUpstream) Close() error {
+	_ = u.w.Close()
+	_ = u.r.Close()
+	if u.kill != nil {
+		u.kill()
+	}
+	return nil
+}
+
+// signalClientConn is one accepted caller connection plus its write lock, so
+// concurrent responses for different requests on the same connection never
+// interleave bytes.
+type signalClientConn struct {
+	net.Conn
+	wmu sync.Mutex
+}
+
+func (c *signalClientConn) writeResp(resp proto.SignalResp) error {
+	c.wmu.Lock()
+	defer c.wmu.Unlock()
+	return proto.WriteSignalResp(c.Conn, resp)
+}
+
+// pendingSignal is one in-flight request: the caller connection to answer and
+// the caller's local id to rewrite the response to.
+type pendingSignal struct {
+	conn *signalClientConn
+	id   uint64
+}
+
+// signalMux multiplexes local caller connections onto one upstream stream.
+type signalMux struct {
+	ln   net.Listener
+	up   signalUpstream
+	idle time.Duration
+
+	mu        sync.Mutex
+	conns     map[*signalClientConn]struct{}
+	pending   map[uint64]pendingSignal
+	nextID    uint64
+	idleTimer *time.Timer
+
+	upWriteMu sync.Mutex
+	once      sync.Once
+	stopErr   error
+	done      chan struct{}
+}
+
+// serveSignalMux serves ln, multiplexing each accepted connection's requests
+// onto up, until the upstream ends, ctx is done, or the idle timer fires. It
+// does not remove any socket file.
+func serveSignalMux(ctx context.Context, ln net.Listener, up signalUpstream, idle time.Duration) error {
+	if idle <= 0 {
+		idle = SignalIdleDefault
+	}
+	p := &signalMux{
+		ln:      ln,
+		up:      up,
+		idle:    idle,
+		conns:   map[*signalClientConn]struct{}{},
+		pending: map[uint64]pendingSignal{},
+		done:    make(chan struct{}),
+	}
+	p.armIdle()
+	go p.readLoop()
+	go p.acceptLoop()
+	select {
+	case <-p.done:
+	case <-ctx.Done():
+		p.stop(ctx.Err())
+	}
+	return p.stopErr
+}
+
+// armIdle starts the idle timer; the first fire stops the mux.
+func (p *signalMux) armIdle() {
+	p.mu.Lock()
+	defer p.mu.Unlock()
+	p.idleTimer = time.AfterFunc(p.idle, func() { p.stop(ErrSignalIdle) })
+}
+
+// touch resets the idle timer on activity.
+func (p *signalMux) touch() {
+	p.mu.Lock()
+	defer p.mu.Unlock()
+	if p.idleTimer != nil {
+		p.idleTimer.Reset(p.idle)
+	}
+}
+
+// stop tears the mux down once: it fails in-flight requests, closes every
+// connection and the listener and the upstream, and records why.
+func (p *signalMux) stop(err error) error {
+	p.once.Do(func() {
+		p.stopErr = err
+		p.mu.Lock()
+		if p.idleTimer != nil {
+			p.idleTimer.Stop()
+		}
+		pend := make([]pendingSignal, 0, len(p.pending))
+		for _, pr := range p.pending {
+			pend = append(pend, pr)
+		}
+		p.pending = map[uint64]pendingSignal{}
+		conns := make([]*signalClientConn, 0, len(p.conns))
+		for c := range p.conns {
+			conns = append(conns, c)
+		}
+		p.conns = map[*signalClientConn]struct{}{}
+		p.mu.Unlock()
+
+		_ = p.up.Close()
+		_ = p.ln.Close()
+		for _, pr := range pend {
+			_ = pr.conn.writeResp(proto.SignalResp{ID: pr.id, Error: proto.SignalUnavailable})
+		}
+		for _, c := range conns {
+			_ = c.Close()
+		}
+		close(p.done)
+	})
+	return p.stopErr
+}
+
+// readLoop reads upstream responses and routes them to their callers until the
+// upstream ends.
+func (p *signalMux) readLoop() {
+	for {
+		var resp proto.SignalResp
+		if err := proto.ReadSignalResp(p.up, &resp); err != nil {
+			p.stop(fmt.Errorf("signal: upstream ended: %w", err))
+			return
+		}
+		p.dispatch(resp)
+	}
+}
+
+// dispatch routes one upstream response to its caller, rewriting the id back to
+// the caller's local id.
+func (p *signalMux) dispatch(resp proto.SignalResp) {
+	p.mu.Lock()
+	pr, ok := p.pending[resp.ID]
+	if ok {
+		delete(p.pending, resp.ID)
+	}
+	p.mu.Unlock()
+	if !ok {
+		return // response for a request we already failed or never tracked
+	}
+	resp.ID = pr.id
+	_ = pr.conn.writeResp(resp)
+	p.touch()
+}
+
+// acceptLoop accepts caller connections until the listener closes.
+func (p *signalMux) acceptLoop() {
+	for {
+		c, err := p.ln.Accept()
+		if err != nil {
+			p.stop(fmt.Errorf("signal: accept: %w", err))
+			return
+		}
+		sc := &signalClientConn{Conn: c}
+		p.mu.Lock()
+		p.conns[sc] = struct{}{}
+		p.mu.Unlock()
+		go p.serveConn(sc)
+	}
+}
+
+// serveConn reads a caller's requests and forwards them upstream, remapping and
+// recording each so the response can be routed back.
+func (p *signalMux) serveConn(c *signalClientConn) {
+	defer func() {
+		p.mu.Lock()
+		for id, pr := range p.pending {
+			if pr.conn == c {
+				delete(p.pending, id)
+			}
+		}
+		delete(p.conns, c)
+		p.mu.Unlock()
+		_ = c.Close()
+	}()
+	br := bufio.NewReader(c)
+	for {
+		var req proto.SignalReq
+		if err := proto.ReadSignalReq(br, &req); err != nil {
+			return
+		}
+		local := req.ID
+		p.mu.Lock()
+		p.nextID++
+		req.ID = p.nextID
+		p.pending[req.ID] = pendingSignal{conn: c, id: local}
+		p.mu.Unlock()
+		if err := p.writeUpstream(req); err != nil {
+			p.stop(fmt.Errorf("signal: write upstream: %w", err))
+			return
+		}
+		p.touch()
+	}
+}
+
+// writeUpstream serializes writes to the shared upstream stdin.
+func (p *signalMux) writeUpstream(req proto.SignalReq) error {
+	p.upWriteMu.Lock()
+	defer p.upWriteMu.Unlock()
+	return proto.WriteSignalReq(p.up, req)
+}

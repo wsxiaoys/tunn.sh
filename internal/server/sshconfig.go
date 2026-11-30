@@ -113,5 +113,8 @@ if [ -n "$sum" ]; then
     rm -f "$tmp"
   fi
 ` + clientLink + `fi
+# Warm the persistent signal stream (best effort, non-blocking) so the first
+# caller resolve/punch is fast; a failure here is ignored.
+if [ -x "$cache/tunn" ]; then "$cache/tunn" _signal --relay ` + shq(pub.Host) + ` --warm >/dev/null 2>&1 || true; fi
 ` + sshconfig.BlockInstaller(pub.Host, sshconfig.DialBlock(pub.Host, pub.Port, ""))
 }

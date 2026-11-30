@@ -86,6 +86,39 @@ func (s *Server) cmdPunch(sess ssh.Session, args []string) int {
 	return 0
 }
 
+// punchExchange runs one punch signaling exchange for a caller that reached the
+// relay over the multiplexed signal stream (`ssh -T <relay> signal`): it opens a
+// StreamPunch to the target with the caller's raw PunchReq line pipelined behind
+// the open, then returns the node's raw PunchResp line. The relay never parses
+// reqLine — the signaling stays opaque end to end. Every failure (unknown,
+// offline or denied target, an old node, or a timeout) is an error, matching
+// cmdPunch's contract.
+func (s *Server) punchExchange(key, arg string, reqLine []byte) ([]byte, error) {
+	_, host, err := resolveTarget(arg)
+	if err != nil {
+		return nil, err
+	}
+	t, err := s.Mesh.Resolve(key, host)
+	if err != nil {
+		return nil, err
+	}
+	if !t.Serves(proto.StreamPunch) {
+		return nil, mesh.Unsupported(proto.StreamPunch)
+	}
+	stream, err := s.Mesh.OpenWithPayload(t, proto.StreamPunch, reqLine)
+	if err != nil {
+		return nil, err
+	}
+	defer stream.Close()
+	timer := time.AfterFunc(punchTimeout, stream.Close)
+	defer timer.Stop()
+	line, err := proto.ReadRawLine(stream)
+	if err != nil {
+		return nil, err
+	}
+	return line, nil
+}
+
 // readPunchReq reads the caller's one-line PunchReq raw — the relay never parses
 // the signaling, so it stays end to end — bounded by maxPunchLine bytes and by
 // timeout, so a caller that never writes does not pin the command. The line

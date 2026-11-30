@@ -1,0 +1,128 @@
+package server
+
+import (
+	"context"
+	"encoding/json"
+	"fmt"
+	"sync"
+
+	"charm.land/ssh"
+
+	"tunn.sh/internal/proto"
+)
+
+// maxSignalInflight bounds the concurrent in-flight RPCs one signal session may
+// run, so a caller cannot pin unbounded node streams by pipelining requests.
+const maxSignalInflight = 16
+
+// cmdSignal serves `ssh -T <relay> signal`: the persistent, multiplexed
+// signaling session a `tunn dial` caller keeps open instead of forking stock ssh
+// once per resolve/punch/relay call. It reads NDJSON SignalReq lines until the
+// caller half-closes (EOF) or the session's context ends, runs each request in
+// its own goroutine (bounded by maxSignalInflight) reusing the same
+// resolveInfo/punchExchange/relaySignal paths the single-shot commands use, and
+// writes each SignalResp back as it completes — out of order, matched by id, with
+// writes serialized so concurrent responses never interleave.
+//
+// The existing single-shot `resolve`, `punch` and `relay` commands are kept
+// intact for backwards compatibility and Flutter's in-process RelayClient.
+func (s *Server) cmdSignal(sess ssh.Session) int {
+	return s.cmdSignalWith(sess.Context(), sess)
+}
+
+// cmdSignalWith is cmdSignal with an explicit context, so a test can drive it
+// without a real ssh session context.
+func (s *Server) cmdSignalWith(ctx context.Context, sess ssh.Session) int {
+	key := sessionKey(sess)
+	ip := clientIP(sess.RemoteAddr())
+
+	sem := make(chan struct{}, maxSignalInflight)
+	var (
+		wmu sync.Mutex
+		wg  sync.WaitGroup
+	)
+	for {
+		var req proto.SignalReq
+		if err := proto.ReadSignalReq(sess, &req); err != nil {
+			break // EOF or the session ended
+		}
+		select {
+		case sem <- struct{}{}:
+		case <-ctx.Done():
+			wg.Wait()
+			return 0
+		}
+		wg.Add(1)
+		go func(req proto.SignalReq) {
+			defer wg.Done()
+			defer func() { <-sem }()
+			resp := s.handleSignal(key, ip, req)
+			wmu.Lock()
+			err := proto.WriteSignalResp(sess, resp)
+			wmu.Unlock()
+			if err != nil {
+				_ = sess.Close()
+			}
+		}(req)
+	}
+	wg.Wait()
+	return 0
+}
+
+// handleSignal runs one signal request and builds its response. An op that ran
+// returns OK with the op's payload; a failure sets Error and leaves OK false, so
+// the caller can tell an application error (this op) from the signal path being
+// unusable (the proxy reports proto.SignalUnavailable instead).
+func (s *Server) handleSignal(key, ip string, req proto.SignalReq) proto.SignalResp {
+	resp := proto.SignalResp{ID: req.ID}
+	switch req.Op {
+	case proto.SignalOpResolve:
+		info, err := s.resolveInfo(key, req.Target)
+		if err != nil {
+			resp.Error = err.Error()
+			return resp
+		}
+		b, err := json.Marshal(info)
+		if err != nil {
+			resp.Error = err.Error()
+			return resp
+		}
+		resp.OK, resp.Payload = true, b
+
+	case proto.SignalOpPunch:
+		// The relay never parses the PunchReq: forward the caller's opaque
+		// payload (with the line terminator the node's reader frames on) and
+		// return the node's raw PunchResp line.
+		reqLine := append(append([]byte(nil), req.Payload...), '\n')
+		line, err := s.punchExchange(key, req.Target, reqLine)
+		if err != nil {
+			resp.Error = err.Error()
+			return resp
+		}
+		resp.OK, resp.Payload = true, line
+
+	case proto.SignalOpRelay:
+		var rreq proto.RelayReq
+		if len(req.Payload) > 0 {
+			if err := json.Unmarshal(req.Payload, &rreq); err != nil {
+				resp.Error = "relay: " + err.Error()
+				return resp
+			}
+		}
+		rr, err := s.relaySignal(key, ip, req.Target, rreq)
+		if err != nil {
+			resp.Error = err.Error()
+			return resp
+		}
+		b, err := json.Marshal(rr)
+		if err != nil {
+			resp.Error = err.Error()
+			return resp
+		}
+		resp.OK, resp.Payload = true, b
+
+	default:
+		resp.Error = fmt.Sprintf("unknown signal op %q", req.Op)
+	}
+	return resp
+}

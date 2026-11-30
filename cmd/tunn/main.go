@@ -36,6 +36,7 @@ import (
 	"path/filepath"
 	"strings"
 	"syscall"
+	"time"
 
 	"tunn.sh/internal/dial"
 	"tunn.sh/internal/env"
@@ -72,6 +73,8 @@ func main() {
 		runPing(os.Args[2:])
 	case "_ssh443":
 		runSSH443Bridge(os.Args[2:])
+	case "_signal":
+		runSignal(os.Args[2:])
 	default:
 		usage()
 	}
@@ -388,6 +391,59 @@ func runSSH443Bridge(args []string) {
 		fmt.Fprintln(os.Stderr, "tunn.sh: ssh443:", err)
 		os.Exit(exitErr)
 	}
+}
+
+// runSignal is the hidden `tunn _signal` subcommand: the local proxy that keeps
+// one persistent `ssh -T <relay> signal` stream open and multiplexes the caller's
+// resolve/punch/relay requests onto it (see internal/dial/signalproxy.go). With
+// --warm it only ensures the detached proxy is running and returns, which the
+// installers call after setup so the very first `tunn ping` is warm.
+func runSignal(args []string) {
+	fs := flag.NewFlagSet("_signal", flag.ExitOnError)
+	relay := fs.String("relay", "tunn.sh", "tunn.sh relay address (host or host:port)")
+	sock := fs.String("sock", "", "Unix socket path (default: the relay's runtime socket)")
+	idle := fs.Duration("idle", 0, "idle timeout before the proxy exits (default 4h; TUNN_SIGNAL_IDLE overrides)")
+	warm := fs.Bool("warm", false, "only ensure the detached proxy is running, then return")
+	_ = fs.Parse(args)
+
+	if *warm {
+		if err := dial.WarmSignal(*relay); err != nil {
+			fmt.Fprintln(os.Stderr, "tunn.sh: _signal --warm:", err)
+			os.Exit(exitErr)
+		}
+		return
+	}
+
+	idleDur := *idle
+	if idleDur == 0 {
+		idleDur = signalIdleDefault()
+	}
+	ctx, stop := signal.NotifyContext(context.Background(), os.Interrupt, syscall.SIGTERM)
+	defer stop()
+	if err := dial.RunSignalProxy(ctx, dial.SignalProxyConfig{
+		Relay: *relay,
+		Sock:  *sock,
+		Idle:  idleDur,
+		SSH:   strings.Fields(os.Getenv("TUNN_SSH")),
+	}); err != nil {
+		// An idle exit and a signal-driven shutdown are clean, not errors.
+		if errors.Is(err, dial.ErrSignalIdle) || errors.Is(err, context.Canceled) {
+			return
+		}
+		fmt.Fprintln(os.Stderr, "tunn.sh: _signal:", err)
+		os.Exit(exitErr)
+	}
+}
+
+// signalIdleDefault resolves the signal proxy's idle timeout: TUNN_SIGNAL_IDLE
+// when it parses as a duration, else the built-in default.
+func signalIdleDefault() time.Duration {
+	if v := strings.TrimSpace(os.Getenv("TUNN_SIGNAL_IDLE")); v != "" {
+		if d, err := time.ParseDuration(v); err == nil && d > 0 {
+			return d
+		}
+	}
+	return dial.SignalIdleDefault
 }
 
 // repeatedFlag collects a repeatable string flag.

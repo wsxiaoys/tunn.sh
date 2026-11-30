@@ -1,0 +1,112 @@
+// The persistent multiplexed signal stream end-to-end: the real `tunn` client
+// spawns the detached `tunn _signal` proxy and consecutive `tunn ping` / `ssh`
+// calls reuse the same warm signal-*.sock instead of forking a fresh ssh per
+// resolve/punch/relay call.
+package e2e
+
+import (
+	"bytes"
+	"context"
+	"crypto/sha256"
+	"encoding/hex"
+	"fmt"
+	"os"
+	"path/filepath"
+	"strings"
+	"testing"
+	"time"
+
+	"tunn.sh/internal/server"
+)
+
+// signalSock is the socket path the real client uses for relay inside an
+// XDG_RUNTIME_DIR, mirroring internal/dial's naming.
+func signalSock(rt, relay string) string {
+	sum := sha256.Sum256([]byte(relay))
+	return filepath.Join(rt, "tunn.sh", "signal-"+hex.EncodeToString(sum[:8])+".sock")
+}
+
+// runClientEnv runs the client binary (or ssh) with a caller HOME, an isolated
+// XDG_RUNTIME_DIR and the direct-mesh test env.
+func (m *directMesh) runClientEnv(ctx context.Context, rt, home, name string, args ...string) result {
+	c := boundedCmd(ctx, name, args...)
+	c.Env = append(os.Environ(),
+		"HOME="+home,
+		"PATH="+filepath.Join(home, "bin")+":"+os.Getenv("PATH"),
+		"TUNN_CACHE=",
+		"TUNN_STUN=off",
+		"TUNN_STUN_SECONDARY=off",
+		"XDG_RUNTIME_DIR="+rt,
+		"TUNN_SIGNAL_IDLE=60s",
+	)
+	var out, errb bytes.Buffer
+	c.Stdout, c.Stderr = &out, &errb
+	return finish(m.t, c, name, args, &out, &errb)
+}
+
+// TestSignalStreamReuse proves the warm signal socket is created and reused:
+// two consecutive `tunn ping` calls (relay addressed directly) and two
+// consecutive `ssh tunn.sh+gpu` calls (the dial ProxyCommand) each keep one
+// proxy alive, identified by the socket file's identity (dev+inode) staying the
+// same across the second call.
+func TestSignalStreamReuse(t *testing.T) {
+	m := newDirectMesh(t, server.Config{})
+	m.startNode()
+
+	rt, err := os.MkdirTemp("", "sigrt")
+	if err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(func() { os.RemoveAll(rt) })
+
+	home := m.callerHome(dialProxy())
+
+	// ── two consecutive `tunn ping` calls over the signal path ─────────────
+	pingRelay := fmt.Sprintf("127.0.0.1:%d", m.callerPort)
+	runPing := func() result {
+		ctx, cancel := context.WithTimeout(context.Background(), 90*time.Second)
+		defer cancel()
+		return m.runClientEnv(ctx, rt, home, clientBin, "ping", "--relay", pingRelay, "--json", "gpu")
+	}
+	if first := runPing(); first.code != 0 || !strings.Contains(first.stdout, `"target"`) {
+		t.Fatalf("first tunn ping: %+v", first)
+	}
+	pingSock := signalSock(rt, pingRelay)
+	fi1, err := os.Stat(pingSock)
+	if err != nil {
+		t.Fatalf("warm signal socket %s missing after the first ping: %v", pingSock, err)
+	}
+	if second := runPing(); second.code != 0 {
+		t.Fatalf("second tunn ping: %+v", second)
+	}
+	fi2, err := os.Stat(pingSock)
+	if err != nil {
+		t.Fatalf("signal socket gone after the second ping: %v", err)
+	}
+	if !os.SameFile(fi1, fi2) {
+		t.Fatal("the signal socket was recreated between pings; the warm stream was not reused")
+	}
+
+	// ── two consecutive dial-ProxyCommand ssh calls ────────────────────────
+	sshBin := filepath.Join(home, "bin", "ssh")
+	dialSock := signalSock(rt, "tunn.sh")
+	var firstDial, fiDial os.FileInfo
+	for i := 0; i < 2; i++ {
+		ctx, cancel := context.WithTimeout(context.Background(), 60*time.Second)
+		res := m.runClientEnv(ctx, rt, home, sshBin, "tunn.sh+gpu", "echo signal-dial-ok")
+		cancel()
+		if res.code != 0 || !strings.Contains(res.stdout, "signal-dial-ok") {
+			t.Fatalf("dial ssh (round %d): %+v", i, res)
+		}
+		fiDial, err = os.Stat(dialSock)
+		if err != nil {
+			t.Fatalf("dial signal socket %s missing (round %d): %v", dialSock, i, err)
+		}
+		if i == 0 {
+			firstDial = fiDial
+		}
+	}
+	if !os.SameFile(firstDial, fiDial) {
+		t.Fatalf("the dial signal socket %s was recreated; the warm stream was not reused", dialSock)
+	}
+}
