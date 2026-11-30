@@ -87,7 +87,7 @@ go run ./e2e/loadtest --help
 The generator alone is the remote shape and is usable on its own:
 
 ```sh
-bin/loadgen --server <edge>:2222 --key ./admin_key --node gpu \
+bin/loadgen --relay <edge>:2222 --key ./admin_key --node gpu \
             --sessions 64 --warmup 5s --duration 30s --packet 4096 --out m.json
 ```
 
@@ -163,7 +163,7 @@ Redis is its own Upstash database (`--disable-eviction --no-replicas`, `nrt`).
 The two Machines ping each other in 0.8 ms with 0 % loss. The edge ran the
 production server image, built from this tree with `--session-rate 0`: the
 per-session rate limit is policy, and this table is about the relay's cost. The
-harness ran in its remote shape (`--redis <scratch> --server
+harness ran in its remote shape (`--redis <scratch> --relay
 tunn-load.internal:2222`), so the room lives in the scratch Redis, the nodes
 dial the edge over the private 6PN network, and the edge's CPU, RSS and syscalls
 come from the sampler on the edge's own Machine. The two halves are joined

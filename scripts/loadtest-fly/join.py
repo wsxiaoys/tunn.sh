@@ -1,7 +1,7 @@
 #!/usr/bin/env python3
 """join.py — reduce the Fly measurement's two halves into the capacity table.
 
-The generator (e2e/loadtest in its --server/--redis shape, on tunn-load-gen)
+The generator (e2e/loadtest in its --relay/--redis shape, on tunn-load-gen)
 owns the measured windows; the edge's CPU, RSS and syscalls are sampled on the
 edge's own Machine (sampler.sh, tunn-load). Neither half can produce the table
 alone, so this joins them.
