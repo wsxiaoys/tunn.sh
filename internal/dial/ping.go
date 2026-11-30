@@ -173,6 +173,7 @@ type pinger struct {
 	stunPC *stunConn
 	stunCh chan datagram
 	closed chan struct{}
+	logMu  sync.Mutex
 }
 
 func (p *pinger) run(ctx context.Context, res PingResult) (PingResult, error) {
@@ -326,7 +327,9 @@ func connectedAttempt(r RouteResult, live *liveDiag, detail string, start time.T
 // dbg logs a phase or per-route timing when TUNN_DEBUG is set (never on stdout).
 func (p *pinger) dbg(format string, args ...any) {
 	if os.Getenv("TUNN_DEBUG") != "" {
+		p.logMu.Lock()
 		fmt.Fprintf(p.cfg.Log, "tunn.sh: "+format+"\n", args...)
+		p.logMu.Unlock()
 	}
 }
 
@@ -699,19 +702,26 @@ func (p *pinger) dialCandidate(ctx context.Context, c proto.Candidate, token str
 	if err != nil {
 		return nil, err
 	}
+	// If another candidate wins and cancels ctx while this one is blocked in
+	// the preface (WriteDirectHello / ReadDirectAck), close qconn immediately
+	// so drainRaces does not wait out prefaceTimeout.
+	stopCancel := context.AfterFunc(ctx, func() { _ = qconn.CloseWithError(0, "") })
 	st, err := qconn.OpenStreamSync(ctx)
 	if err != nil {
+		stopCancel()
 		_ = qconn.CloseWithError(0, "")
 		return nil, err
 	}
 	_ = st.SetDeadline(time.Now().Add(prefaceTimeout))
 	if err := proto.WriteDirectHello(st, token, proto.DirectFlagDiag); err != nil {
+		stopCancel()
 		_ = st.Close()
 		_ = qconn.CloseWithError(0, "")
 		return nil, err
 	}
 	flags, err := proto.ReadDirectAck(st)
 	if err != nil {
+		stopCancel()
 		_ = st.Close()
 		_ = qconn.CloseWithError(0, "")
 		return nil, err
@@ -721,9 +731,15 @@ func (p *pinger) dialCandidate(ctx context.Context, c proto.Candidate, token str
 	// direct leg the node echoes the request, so the bit is always set for a
 	// current node (an old node rejects the v3 preface at the ack read above).
 	if flags&proto.DirectFlagDiag == 0 {
+		stopCancel()
 		_ = st.Close()
 		_ = qconn.CloseWithError(0, "")
 		return nil, fmt.Errorf("%w: the node does not serve diagnostics", errUnsupported)
+	}
+	if !stopCancel() {
+		_ = st.Close()
+		_ = qconn.CloseWithError(0, "")
+		return nil, ctx.Err()
 	}
 	_ = st.SetDeadline(time.Time{})
 	pipe := &quicPipe{st: st, conn: qconn}
