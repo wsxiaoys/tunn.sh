@@ -4,7 +4,7 @@ import 'dart:io';
 import 'dart:typed_data';
 
 import 'package:conduit/core/app_failure.dart';
-import 'package:conduit/features/hosts/domain/saved_host.dart';
+import 'package:conduit/features/room/domain/room_target.dart';
 import 'package:conduit/features/terminal/data/native_tunn_dial.dart';
 import 'package:conduit/features/terminal/data/ssh_client_factory.dart';
 import 'package:conduit/features/terminal/data/tunn_dial_library.dart';
@@ -269,22 +269,20 @@ void main() {
   });
 
   group('SshClientFactory tunndial routing', () {
-    const relay = SavedHost(
+    const relay = RoomTarget(
       id: 'tunn.room.relay',
       name: 'tunn.sh',
       host: 'tunn.sh',
       port: 2222,
       username: 'tunn.sh',
-      authMethod: SshAuthMethod.privateKey,
       privateKey: 'RELAY-KEY',
     );
-    const node = SavedHost(
+    const node = RoomTarget(
       id: 'tunn.room.node.gpu',
       name: 'gpu',
       host: 'tunn.sh+gpu',
       port: 22,
       username: 'gpu',
-      authMethod: SshAuthMethod.privateKey,
       privateKey: 'NODE-KEY',
       bastionHostId: 'tunn.room.relay',
     );
@@ -320,25 +318,23 @@ void main() {
       expect(dial.lastTarget, isNull);
     });
 
-    test('does not dial a tunn node with a non-private-key identity', () async {
+    test('does not dial a tunn node without a private key', () async {
       final dial = FakeTunnDial();
       final factory = SshClientFactory(
         NoopVerifier(),
         resolveBastionHost: (id) => id == 'tunn.room.relay' ? relay : null,
         tunnDial: dial,
       );
-      const passwordNode = SavedHost(
-        id: 'tunn.room.node.pw',
-        name: 'pw',
-        host: 'tunn.sh+pw',
+      const keylessNode = RoomTarget(
+        id: 'tunn.room.node.nokey',
+        name: 'nokey',
+        host: 'tunn.sh+nokey',
         port: 22,
-        username: 'pw',
-        authMethod: SshAuthMethod.password,
-        password: 'pw',
+        username: 'nokey',
         bastionHostId: 'tunn.room.relay',
       );
 
-      expect(await factory.tunnDialForTesting(passwordNode), isNull);
+      expect(await factory.tunnDialForTesting(keylessNode), isNull);
       expect(dial.lastTarget, isNull);
     });
 

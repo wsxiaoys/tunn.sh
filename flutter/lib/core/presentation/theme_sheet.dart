@@ -1,4 +1,3 @@
-import 'package:conduit/core/presentation/system_navigation_insets.dart';
 import 'package:conduit/core/presentation/tunn_brand.dart';
 import 'package:conduit/core/theme/app_palette.dart';
 import 'package:conduit/core/theme/app_theme.dart';
@@ -40,7 +39,6 @@ class _ThemeSheet extends StatelessWidget {
           maxChildSize: 0.92,
           builder: (context, scrollController) {
             return SafeArea(
-              bottom: shouldApplyBottomSafeArea(context),
               child: ListView(
                 controller: scrollController,
                 padding: const EdgeInsets.fromLTRB(22, 8, 22, 28),
@@ -377,7 +375,6 @@ class _KeyboardRowsEditorState extends State<_KeyboardRowsEditor> {
     final theme = Theme.of(context);
     final colorScheme = theme.colorScheme;
     return SafeArea(
-      bottom: shouldApplyBottomSafeArea(context),
       child: SizedBox(
         height: MediaQuery.sizeOf(context).height * 0.82,
         child: Column(
@@ -635,7 +632,6 @@ class _KeyboardActionsEditorState extends State<_KeyboardActionsEditor> {
         .toList(growable: false);
 
     return SafeArea(
-      bottom: shouldApplyBottomSafeArea(context),
       child: SizedBox(
         height: MediaQuery.sizeOf(context).height * 0.82,
         child: Column(

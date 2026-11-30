@@ -1,5 +1,5 @@
 import 'package:conduit/core/app_failure.dart';
-import 'package:conduit/features/hosts/domain/saved_host.dart';
+import 'package:conduit/features/room/domain/room_target.dart';
 import 'package:conduit/features/terminal/data/native_tunn_dial.dart';
 import 'package:conduit/features/terminal/data/ssh_client_factory.dart';
 import 'package:conduit/features/terminal/data/ssh_error_formatter.dart';
@@ -27,7 +27,7 @@ class DartSshTerminalRepository implements SshTerminalRepository {
 
   @override
   Future<SshTerminalSession> connect(
-    SavedHost host, {
+    RoomTarget host, {
     required int columns,
     required int rows,
   }) async {

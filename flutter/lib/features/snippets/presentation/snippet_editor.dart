@@ -5,8 +5,6 @@ class SnippetListEditor extends StatelessWidget {
   const SnippetListEditor({
     required this.snippets,
     required this.onChanged,
-    this.connectSnippetId = '',
-    this.onConnectSnippetChanged,
     this.title = 'Snippets',
     this.caption,
     super.key,
@@ -14,8 +12,6 @@ class SnippetListEditor extends StatelessWidget {
 
   final List<TerminalSnippet> snippets;
   final ValueChanged<List<TerminalSnippet>> onChanged;
-  final String connectSnippetId;
-  final ValueChanged<String>? onConnectSnippetChanged;
   final String title;
   final String? caption;
 
@@ -67,9 +63,6 @@ class SnippetListEditor extends StatelessWidget {
             for (final snippet in snippets)
               _SnippetTile(
                 snippet: snippet,
-                runOnConnect: snippet.id == connectSnippetId,
-                canRunOnConnect: onConnectSnippetChanged != null,
-                onToggleRunOnConnect: () => _toggleRunOnConnect(snippet),
                 onEdit: () => _edit(context, snippet),
                 onRemove: () => _remove(snippet),
               ),
@@ -99,34 +92,17 @@ class SnippetListEditor extends StatelessWidget {
 
   void _remove(TerminalSnippet snippet) {
     onChanged(snippets.where((item) => item.id != snippet.id).toList());
-    if (connectSnippetId == snippet.id) {
-      onConnectSnippetChanged?.call('');
-    }
-  }
-
-  void _toggleRunOnConnect(TerminalSnippet snippet) {
-    final callback = onConnectSnippetChanged;
-    if (callback == null) {
-      return;
-    }
-    callback(connectSnippetId == snippet.id ? '' : snippet.id);
   }
 }
 
 class _SnippetTile extends StatelessWidget {
   const _SnippetTile({
     required this.snippet,
-    required this.runOnConnect,
-    required this.canRunOnConnect,
-    required this.onToggleRunOnConnect,
     required this.onEdit,
     required this.onRemove,
   });
 
   final TerminalSnippet snippet;
-  final bool runOnConnect;
-  final bool canRunOnConnect;
-  final VoidCallback onToggleRunOnConnect;
   final VoidCallback onEdit;
   final VoidCallback onRemove;
 
@@ -161,18 +137,6 @@ class _SnippetTile extends StatelessWidget {
         trailing: Row(
           mainAxisSize: MainAxisSize.min,
           children: [
-            if (canRunOnConnect)
-              IconButton(
-                tooltip: runOnConnect
-                    ? 'Disable run on connect'
-                    : 'Run on connect',
-                onPressed: onToggleRunOnConnect,
-                icon: Icon(
-                  runOnConnect
-                      ? Icons.play_circle_rounded
-                      : Icons.play_circle_outline_rounded,
-                ),
-              ),
             IconButton(
               tooltip: 'Edit',
               onPressed: onEdit,

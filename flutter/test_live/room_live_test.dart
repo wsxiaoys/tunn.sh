@@ -12,12 +12,12 @@ import 'dart:async';
 import 'dart:convert';
 import 'dart:io';
 
-import 'package:conduit/features/hosts/domain/saved_host.dart';
 import 'package:conduit/features/room/data/dartssh2_room_client.dart';
 import 'package:conduit/features/room/domain/room_client.dart';
 import 'package:conduit/features/room/domain/room_identity.dart';
 import 'package:conduit/features/room/domain/room_info.dart';
 import 'package:conduit/features/room/domain/room_repository.dart';
+import 'package:conduit/features/room/domain/room_target.dart';
 import 'package:conduit/features/room/presentation/room_controller.dart';
 import 'package:conduit/features/sftp/data/dart_ssh_sftp_repository.dart';
 import 'package:conduit/features/terminal/data/dart_ssh_terminal_repository.dart';
@@ -109,7 +109,7 @@ void main() {
 
   final verifier = _TrustAll();
   late RoomController controller;
-  late SavedHost nodeHost;
+  late RoomTarget nodeHost;
 
   setUpAll(() async {
     controller = RoomController(_LiveRoomRepository(identity), _UnusedClient());
@@ -117,7 +117,7 @@ void main() {
     nodeHost = controller.hostFor(RoomNode(name: nodeName, online: true));
   });
 
-  SavedHost? resolve(String id) {
+  RoomTarget? resolve(String id) {
     if (controller.isRelayHost(id)) {
       return controller.relayHost;
     }

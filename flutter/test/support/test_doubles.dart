@@ -1,17 +1,14 @@
 import 'dart:async';
-import 'dart:convert';
 
-import 'package:cbor/cbor.dart';
 import 'package:conduit/core/theme/app_palette.dart';
 import 'package:conduit/core/theme/theme_preferences_repository.dart';
 import 'package:conduit/features/app_lock/domain/app_authenticator.dart';
-import 'package:conduit/features/hosts/data/dartssh2_ssh_key_service.dart';
-import 'package:conduit/features/hosts/domain/saved_host.dart';
-import 'package:conduit/features/hosts/domain/saved_hosts_repository.dart';
+import 'package:conduit/features/room/data/dartssh2_ssh_key_service.dart';
 import 'package:conduit/features/room/domain/room_client.dart';
 import 'package:conduit/features/room/domain/room_identity.dart';
 import 'package:conduit/features/room/domain/room_info.dart';
 import 'package:conduit/features/room/domain/room_repository.dart';
+import 'package:conduit/features/room/domain/room_target.dart';
 import 'package:conduit/features/sftp/domain/file_export.dart';
 import 'package:conduit/features/sftp/domain/sftp_entry.dart';
 import 'package:conduit/features/sftp/domain/sftp_repository.dart';
@@ -20,13 +17,10 @@ import 'package:conduit/features/sftp/domain/upload_manifest.dart';
 import 'package:conduit/features/terminal/domain/host_key_prompt.dart';
 import 'package:conduit/features/terminal/domain/host_key_verifier.dart';
 import 'package:conduit/features/terminal/domain/network_connectivity.dart';
-import 'package:conduit/features/terminal/domain/predictive_terminal_session.dart';
 import 'package:conduit/features/terminal/domain/roaming_terminal_session.dart';
 import 'package:conduit/features/terminal/domain/ssh_terminal_repository.dart';
 import 'package:conduit/features/terminal/domain/ssh_terminal_session.dart';
 import 'package:conduit/features/terminal/domain/tunn_dial.dart';
-import 'package:dartssh2/dartssh2.dart';
-import 'package:fido2/fido2_client.dart';
 import 'package:flutter/foundation.dart';
 import 'package:flutter/material.dart';
 import 'package:flutter_secure_storage/flutter_secure_storage.dart';
@@ -34,15 +28,14 @@ import 'package:flutter_secure_storage/flutter_secure_storage.dart';
 SftpEntry entry(SftpEntryKind kind) =>
     SftpEntry(name: 'x', path: '/x', kind: kind);
 
-SavedHost buildHost(String id, {String username = 'user'}) {
-  return SavedHost(
+RoomTarget buildHost(String id, {String username = 'user'}) {
+  return RoomTarget(
     id: id,
     name: 'Host $id',
     host: '192.168.1.1',
     port: 22,
     username: username,
-    authMethod: SshAuthMethod.password,
-    password: 'pw',
+    privateKey: 'test-key',
   );
 }
 
@@ -124,62 +117,10 @@ class ThrowingAuthenticator implements AppAuthenticator {
   }
 }
 
-class EmptyHostsRepository implements SavedHostsRepository {
-  @override
-  Future<List<SavedHost>> loadHosts() async => const [];
-
-  @override
-  Future<void> saveHosts(List<SavedHost> hosts) async {}
-
-  @override
-  Future<HostListSortMode> loadSortMode() async =>
-      HostListSortMode.lastConnected;
-
-  @override
-  Future<void> saveSortMode(HostListSortMode mode) async {}
-
-  @override
-  Future<List<String>> loadManualOrder() async => const [];
-
-  @override
-  Future<void> saveManualOrder(List<String> hostIds) async {}
-}
-
-class FakeHostsRepository implements SavedHostsRepository {
-  List<SavedHost> persisted = [];
-  HostListSortMode persistedSortMode = HostListSortMode.lastConnected;
-  List<String> persistedManualOrder = [];
-
-  @override
-  Future<List<SavedHost>> loadHosts() async => List.unmodifiable(persisted);
-
-  @override
-  Future<void> saveHosts(List<SavedHost> hosts) async {
-    persisted = List.of(hosts);
-  }
-
-  @override
-  Future<HostListSortMode> loadSortMode() async => persistedSortMode;
-
-  @override
-  Future<void> saveSortMode(HostListSortMode mode) async {
-    persistedSortMode = mode;
-  }
-
-  @override
-  Future<List<String>> loadManualOrder() async =>
-      List.unmodifiable(persistedManualOrder);
-
-  @override
-  Future<void> saveManualOrder(List<String> hostIds) async {
-    persistedManualOrder = List.of(hostIds);
-  }
-}
-
 class NoNetworkTerminalRepository implements SshTerminalRepository {
   @override
   Future<SshTerminalSession> connect(
-    SavedHost host, {
+    RoomTarget host, {
     required int columns,
     required int rows,
   }) {
@@ -190,7 +131,7 @@ class NoNetworkTerminalRepository implements SshTerminalRepository {
 class CompletingTerminalRepository implements SshTerminalRepository {
   @override
   Future<SshTerminalSession> connect(
-    SavedHost host, {
+    RoomTarget host, {
     required int columns,
     required int rows,
   }) async {
@@ -204,7 +145,7 @@ class PendingTerminalRepository implements SshTerminalRepository {
 
   @override
   Future<SshTerminalSession> connect(
-    SavedHost host, {
+    RoomTarget host, {
     required int columns,
     required int rows,
   }) {
@@ -302,7 +243,7 @@ class ImmediateTerminalRepository implements SshTerminalRepository {
 
   @override
   Future<SshTerminalSession> connect(
-    SavedHost host, {
+    RoomTarget host, {
     required int columns,
     required int rows,
   }) async {
@@ -320,7 +261,7 @@ class CountingTerminalRepository implements SshTerminalRepository {
 
   @override
   Future<SshTerminalSession> connect(
-    SavedHost host, {
+    RoomTarget host, {
     required int columns,
     required int rows,
   }) async {
@@ -367,69 +308,6 @@ class FakeRoamingTerminalSession
   @override
   Future<void> rehome() async {
     rehomeCount += 1;
-  }
-}
-
-class FakePredictiveTerminalSession
-    implements SshTerminalSession, PredictiveTerminalSession {
-  FakePredictiveTerminalSession({
-    this.smoothedRtt = const Duration(milliseconds: 180),
-  });
-
-  final Completer<void> _done = Completer<void>();
-  final StreamController<int> _echoAcks = StreamController<int>.broadcast();
-  final StreamController<List<int>> _stdout = StreamController<List<int>>();
-  final List<List<int>> sent = <List<int>>[];
-  int _inputState = 0;
-  bool alive = true;
-
-  @override
-  ValueListenable<TunnelRoute?>? get tunnelRoute => null;
-
-  @override
-  Future<void> get done => _done.future;
-
-  @override
-  bool get isAlive => alive && !_done.isCompleted;
-
-  @override
-  Stream<int> get echoAcks => _echoAcks.stream;
-
-  @override
-  Stream<List<int>> get stderr => const Stream.empty();
-
-  @override
-  final Duration? smoothedRtt;
-
-  @override
-  Stream<List<int>> get stdout => _stdout.stream;
-
-  void emitStdout(String data) {
-    _stdout.add(utf8.encode(data));
-  }
-
-  @override
-  Future<void> close() async {
-    if (!_done.isCompleted) {
-      _done.complete();
-    }
-    await _echoAcks.close();
-    await _stdout.close();
-  }
-
-  @override
-  void resize(int columns, int rows, int pixelWidth, int pixelHeight) {}
-
-  @override
-  Future<void> send(List<int> data) async {
-    sendWithInputState(data);
-  }
-
-  @override
-  int sendWithInputState(List<int> data) {
-    sent.add(List<int>.of(data));
-    _inputState += 1;
-    return _inputState;
   }
 }
 
@@ -509,7 +387,7 @@ class InMemoryUploadManifest implements UploadManifestRepository {
 
 class NoNetworkSftpRepository implements SftpRepository {
   @override
-  Future<SftpSession> connect(SavedHost host) {
+  Future<SftpSession> connect(RoomTarget host) {
     throw StateError('This test does not open SFTP connections.');
   }
 }
@@ -520,12 +398,12 @@ class FakeSftpRepository implements SftpRepository {
   final FakeSftpSession session;
 
   @override
-  Future<SftpSession> connect(SavedHost host) async => session;
+  Future<SftpSession> connect(RoomTarget host) async => session;
 }
 
 class ThrowingSftpRepository implements SftpRepository {
   @override
-  Future<SftpSession> connect(SavedHost host) async => throw StateError('boom');
+  Future<SftpSession> connect(RoomTarget host) async => throw StateError('boom');
 }
 
 class FakeSftpSession implements SftpSession {
@@ -623,157 +501,6 @@ class RecordingFileExport implements FileExport {
     saved.add((fileName, bytes));
     return 'Downloads/$fileName';
   }
-}
-
-class FakeCtapDevice extends CtapDevice {
-  FakeCtapDevice({
-    required this.signature,
-    required this.authData,
-    this.respond,
-    this.pinRetries = 8,
-  });
-
-  final List<int> signature;
-  final List<int> authData;
-  final CtapResponse<List<int>>? Function(List<int> command)? respond;
-  final int pinRetries;
-  int rejectPinChecks = 0;
-  int pinTokenGrants = 0;
-  final List<List<int>> commands = [];
-
-  static final List<int> _p256GeneratorX = _hexBytes(
-    '6B17D1F2E12C4247F8BCE6E563A440F277037D812DEB33A0F4A13945D898C296',
-  );
-  static final List<int> _p256GeneratorY = _hexBytes(
-    '4FE342E2FE1A7F9B8EE7EB4A7C0F9E162BCE33576B315ECECBB6406837BF51F5',
-  );
-
-  static List<int> _hexBytes(String hex) => [
-    for (var i = 0; i < hex.length; i += 2)
-      int.parse(hex.substring(i, i + 2), radix: 16),
-  ];
-
-  @override
-  Future<CtapResponse<List<int>>> transceive(List<int> command) async {
-    commands.add(List.of(command));
-    final custom = respond?.call(command);
-    if (custom != null) {
-      return custom;
-    }
-    if (command.first == Ctap2Commands.getInfo.value) {
-      return _getInfoResponse();
-    }
-    if (command.first == Ctap2Commands.clientPIN.value) {
-      return _clientPinResponse(command);
-    }
-    return CtapResponse(
-      CtapStatusCode.ctap1ErrSuccess.value,
-      cbor.encode(
-        CborValue({
-          GetAssertionResponse.credentialIdx: {
-            'type': 'public-key',
-            'id': CborBytes(const [0x01]),
-          },
-          GetAssertionResponse.authDataIdx: CborBytes(authData),
-          GetAssertionResponse.signatureIdx: CborBytes(signature),
-        }),
-      ),
-    );
-  }
-
-  CtapResponse<List<int>> _getInfoResponse() {
-    return CtapResponse(
-      CtapStatusCode.ctap1ErrSuccess.value,
-      cbor.encode(
-        CborValue({
-          AuthenticatorInfo.versionsIdx: ['FIDO_2_0'],
-          AuthenticatorInfo.aaguidIdx: CborBytes(List<int>.filled(16, 0)),
-          AuthenticatorInfo.optionsIdx: {'clientPin': true},
-          AuthenticatorInfo.pinUvAuthProtocolsIdx: [1],
-        }),
-      ),
-    );
-  }
-
-  CtapResponse<List<int>> _clientPinResponse(List<int> command) {
-    final request = cbor.decode(command.sublist(1)).toObject() as Map;
-    final subCommand = request[ClientPinRequest.subCommandIdx] as int;
-    if (subCommand == ClientPinSubCommand.getPinRetries.value) {
-      return CtapResponse(
-        CtapStatusCode.ctap1ErrSuccess.value,
-        cbor.encode(CborValue({ClientPinResponse.pinRetriesIdx: pinRetries})),
-      );
-    }
-    if (subCommand == ClientPinSubCommand.getKeyAgreement.value) {
-      return CtapResponse(
-        CtapStatusCode.ctap1ErrSuccess.value,
-        cbor.encode(
-          CborValue({
-            ClientPinResponse.keyAgreementIdx: {
-              1: 2,
-              3: -25,
-              -1: 1,
-              -2: CborBytes(_p256GeneratorX),
-              -3: CborBytes(_p256GeneratorY),
-            },
-          }),
-        ),
-      );
-    }
-    if (subCommand == ClientPinSubCommand.getPinToken.value ||
-        subCommand ==
-            ClientPinSubCommand
-                .getPinUvAuthTokenUsingPinWithPermissions
-                .value) {
-      if (rejectPinChecks > 0) {
-        rejectPinChecks--;
-        return CtapResponse(CtapStatusCode.ctap2ErrPinInvalid.value, const []);
-      }
-      pinTokenGrants++;
-      return CtapResponse(
-        CtapStatusCode.ctap1ErrSuccess.value,
-        cbor.encode(
-          CborValue({
-            ClientPinResponse.pinUvAuthTokenIdx: CborBytes(
-              List<int>.generate(32, (index) => index + 1),
-            ),
-          }),
-        ),
-      );
-    }
-    return CtapResponse(CtapStatusCode.ctap1ErrInvalidCommand.value, const []);
-  }
-}
-
-bool isGetAssertion(List<int> command) =>
-    command.first == Ctap2Commands.getAssertion.value;
-
-List<int>? assertionPinAuthOf(List<int> command) {
-  final request = cbor.decode(command.sublist(1)).toObject() as Map;
-  return (request[GetAssertionRequest.pinAuthIdx] as List?)?.cast<int>();
-}
-
-List<int> allowedCredentialIdOf(List<int> command) {
-  final request = cbor.decode(command.sublist(1)).toObject() as Map;
-  final allowList = request[GetAssertionRequest.allowListIdx] as List<Object?>;
-  final credential = allowList.single as Map<Object?, Object?>;
-  return (credential['id'] as List).cast<int>();
-}
-
-bool isSilentProbe(List<int> command) {
-  final request = cbor.decode(command.sublist(1)).toObject() as Map;
-  final options = request[GetAssertionRequest.optionsIdx] as Map?;
-  return options?['up'] == false;
-}
-
-String fakeSecurityKeyPem() {
-  return OpenSSHSecurityKeyEd25519KeyPair(
-    publicKey: Uint8List.fromList(List<int>.filled(32, 3)),
-    application: 'ssh:',
-    flags: 0x01,
-    keyHandle: Uint8List.fromList([0xAA]),
-    reserved: '',
-  ).toPem();
 }
 
 class InMemorySecureStorage extends FlutterSecureStorage {

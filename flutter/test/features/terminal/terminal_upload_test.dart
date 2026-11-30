@@ -3,7 +3,7 @@ import 'dart:typed_data';
 
 import 'package:conduit/core/theme/terminal_appearance.dart';
 import 'package:conduit/core/theme/theme_controller.dart';
-import 'package:conduit/features/hosts/domain/saved_host.dart';
+import 'package:conduit/features/room/domain/room_target.dart';
 import 'package:conduit/features/sftp/domain/sftp_entry.dart';
 import 'package:conduit/features/sftp/domain/upload_manifest.dart';
 import 'package:conduit/features/sftp/presentation/sftp_browser_controller.dart'
@@ -49,7 +49,7 @@ void main() {
     late InMemoryUploadManifest manifest;
 
     TerminalUploadController buildController({
-      SavedHost? host,
+      RoomTarget? host,
       Object? writeError,
     }) {
       session = FakeSftpSession(

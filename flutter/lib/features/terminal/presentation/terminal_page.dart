@@ -1,6 +1,5 @@
 import 'dart:async';
 
-import 'package:conduit/core/presentation/system_navigation_insets.dart';
 import 'package:conduit/core/presentation/tunn_brand.dart';
 import 'package:conduit/core/theme/app_palette.dart';
 import 'package:conduit/core/theme/terminal_appearance.dart';
@@ -9,9 +8,6 @@ import 'package:conduit/features/sftp/domain/sftp_repository.dart';
 import 'package:conduit/features/sftp/domain/upload_manifest.dart';
 import 'package:conduit/features/sftp/presentation/sftp_browser_controller.dart'
     show SftpUploadFile;
-import 'package:conduit/features/terminal/domain/security_key_interaction.dart';
-import 'package:conduit/features/terminal/presentation/security_key_picker_dialog.dart';
-import 'package:conduit/features/terminal/presentation/security_key_pin_dialog.dart';
 import 'package:conduit/features/terminal/presentation/terminal_keyboard_bar.dart';
 import 'package:conduit/features/terminal/presentation/terminal_session_controller.dart';
 import 'package:conduit/features/terminal/presentation/terminal_upload_controller.dart';
@@ -68,10 +64,6 @@ class _TerminalPageState extends State<TerminalPage> {
   void initState() {
     super.initState();
     unawaited(WakelockPlus.enable());
-    SecurityKeyInteraction.instance.registerPinPrompt(_promptSecurityKeyPin);
-    SecurityKeyInteraction.instance.registerSelectionPrompt(
-      _promptSecurityKeySelection,
-    );
     widget.workspace.addListener(_handleWorkspaceChanged);
     WidgetsBinding.instance.addPostFrameCallback((_) {
       _focusedSession = widget.workspace.activeSession;
@@ -83,29 +75,9 @@ class _TerminalPageState extends State<TerminalPage> {
   void dispose() {
     unawaited(WakelockPlus.disable());
     _setSystemUiFullscreen(false);
-    SecurityKeyInteraction.instance.unregisterPinPrompt(_promptSecurityKeyPin);
-    SecurityKeyInteraction.instance.unregisterSelectionPrompt(
-      _promptSecurityKeySelection,
-    );
     widget.workspace.removeListener(_handleWorkspaceChanged);
     _focusNode.dispose();
     super.dispose();
-  }
-
-  Future<String?> _promptSecurityKeyPin(SecurityKeyPinRequest request) {
-    if (!mounted) {
-      return Future<String?>.value();
-    }
-    return showSecurityKeyPinDialog(context, request);
-  }
-
-  Future<int?> _promptSecurityKeySelection(
-    SecurityKeySelectionRequest request,
-  ) {
-    if (!mounted) {
-      return Future<int?>.value();
-    }
-    return showSecurityKeyPickerDialog(context, request);
   }
 
   void _handleWorkspaceChanged() {
@@ -214,7 +186,6 @@ class _TerminalPageState extends State<TerminalPage> {
                 return TunnBackdrop(
                   palette: palette,
                   child: SafeArea(
-                    bottom: shouldApplyBottomSafeArea(context),
                     child: EmptyTerminalState(
                       onBack: () => Navigator.of(context).pop(),
                     ),
@@ -222,14 +193,10 @@ class _TerminalPageState extends State<TerminalPage> {
                 );
               }
 
-              final landscape =
-                  MediaQuery.orientationOf(context) == Orientation.landscape;
-              final gestureNavigation = usesAndroidGestureNavigation(context);
               return SafeArea(
                 top: !_fullscreen,
-                bottom: shouldApplyBottomSafeArea(context),
-                left: !_fullscreen && (!landscape || !gestureNavigation),
-                right: !_fullscreen && (!landscape || !gestureNavigation),
+                left: !_fullscreen,
+                right: !_fullscreen,
                 child: Column(
                   children: [
                     if (!_fullscreen) ...[
@@ -279,8 +246,6 @@ class _TerminalPageState extends State<TerminalPage> {
                                     ),
                                   );
                                 },
-                                predictiveEchoEnabled:
-                                    session.host.predictiveEchoEnabled,
                                 terminalMouseInput:
                                     widget.themeController.terminalMouseInput,
                                 focusNode: session == activeSession

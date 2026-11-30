@@ -1,18 +1,15 @@
 import 'dart:async';
 
-import 'package:conduit/core/presentation/system_navigation_insets.dart';
 import 'package:conduit/core/theme/app_theme.dart';
 import 'package:conduit/core/theme/theme_controller.dart';
 import 'package:conduit/core/theme/theme_preferences_repository.dart';
 import 'package:conduit/features/app_lock/data/local_app_authenticator.dart';
 import 'package:conduit/features/app_lock/presentation/app_lock_controller.dart';
 import 'package:conduit/features/app_lock/presentation/lock_page.dart';
-import 'package:conduit/features/hosts/data/dartssh2_ssh_key_service.dart';
-import 'package:conduit/features/hosts/data/secure_saved_hosts_repository.dart';
-import 'package:conduit/features/hosts/domain/saved_host.dart';
-import 'package:conduit/features/hosts/presentation/hosts_controller.dart';
 import 'package:conduit/features/room/data/dartssh2_room_client.dart';
+import 'package:conduit/features/room/data/dartssh2_ssh_key_service.dart';
 import 'package:conduit/features/room/data/secure_room_repository.dart';
+import 'package:conduit/features/room/domain/room_target.dart';
 import 'package:conduit/features/room/presentation/room_controller.dart';
 import 'package:conduit/features/room/presentation/room_shell.dart';
 import 'package:conduit/features/sftp/data/dart_ssh_sftp_repository.dart';
@@ -27,7 +24,6 @@ import 'package:conduit/features/terminal/data/secure_host_key_verifier.dart';
 import 'package:conduit/features/terminal/domain/host_key_verifier.dart';
 import 'package:conduit/features/terminal/domain/ssh_terminal_repository.dart';
 import 'package:conduit/features/terminal/presentation/host_key_prompt_coordinator.dart';
-import 'package:conduit/features/terminal/presentation/terminal_background_keepalive.dart';
 import 'package:conduit/features/terminal/presentation/terminal_workspace_controller.dart';
 import 'package:flutter/foundation.dart';
 import 'package:flutter/material.dart';
@@ -50,9 +46,6 @@ void main() {
     ThemePreferencesRepository(secureStorage),
   );
   final lockController = AppLockController(LocalAppAuthenticator());
-  final hostsController = HostsController(
-    SecureSavedHostsRepository(secureStorage),
-  );
 
   final promptCoordinator = HostKeyPromptCoordinator();
   final hostKeyVerifier = SecureHostKeyVerifier(
@@ -69,17 +62,8 @@ void main() {
     Dartssh2RoomClient(hostKeyVerifier),
   );
 
-  SavedHost? resolveBastionHost(String id) {
-    if (roomController.isRelayHost(id)) {
-      return roomController.relayHost;
-    }
-    for (final host in hostsController.hosts) {
-      if (host.id == id) {
-        return host;
-      }
-    }
-    return null;
-  }
+  RoomTarget? resolveBastionHost(String id) =>
+      roomController.isRelayHost(id) ? roomController.relayHost : null;
 
   final terminalRepository = DartSshTerminalRepository(
     hostKeyVerifier,
@@ -104,7 +88,6 @@ void main() {
     TunnApp(
       themeController: themeController,
       lockController: lockController,
-      hostsController: hostsController,
       roomController: roomController,
       terminalRepository: terminalRepository,
       workspaceController: workspaceController,
@@ -121,7 +104,6 @@ class TunnApp extends StatefulWidget {
   const TunnApp({
     required this.themeController,
     required this.lockController,
-    required this.hostsController,
     required this.roomController,
     required this.terminalRepository,
     required this.workspaceController,
@@ -135,7 +117,6 @@ class TunnApp extends StatefulWidget {
 
   final ThemeController themeController;
   final AppLockController lockController;
-  final HostsController hostsController;
   final RoomController roomController;
   final SshTerminalRepository terminalRepository;
   final TerminalWorkspaceController workspaceController;
@@ -150,17 +131,12 @@ class TunnApp extends StatefulWidget {
 }
 
 class _TunnAppState extends State<TunnApp> with WidgetsBindingObserver {
-  final _backgroundKeepalive = const TerminalBackgroundKeepalive();
   AppLifecycleState _lifecycleState = AppLifecycleState.resumed;
-  bool _keepaliveRunning = false;
-  int _keepaliveSessionCount = 0;
-  bool _notificationPermissionRequested = false;
 
   @override
   void initState() {
     super.initState();
     WidgetsBinding.instance.addObserver(this);
-    widget.workspaceController.addListener(_syncBackgroundKeepalive);
     widget.themeController.addListener(_syncTerminalPreferences);
     _syncTerminalPreferences();
   }
@@ -175,7 +151,6 @@ class _TunnAppState extends State<TunnApp> with WidgetsBindingObserver {
   void didChangeAppLifecycleState(AppLifecycleState state) {
     final previous = _lifecycleState;
     _lifecycleState = state;
-    _syncBackgroundKeepalive();
 
     if (state == AppLifecycleState.resumed) {
       for (final session in widget.workspaceController.sessions) {
@@ -191,51 +166,10 @@ class _TunnAppState extends State<TunnApp> with WidgetsBindingObserver {
     }
   }
 
-  void _syncBackgroundKeepalive() {
-    final sessionCount = widget.workspaceController.liveSessionCount;
-    _maybeRequestNotificationPermission(sessionCount);
-    final shouldRun =
-        sessionCount > 0 &&
-        (_lifecycleState == AppLifecycleState.hidden ||
-            _lifecycleState == AppLifecycleState.paused);
-
-    if (shouldRun == _keepaliveRunning &&
-        (!shouldRun || sessionCount == _keepaliveSessionCount)) {
-      return;
-    }
-
-    _keepaliveRunning = shouldRun;
-    _keepaliveSessionCount = shouldRun ? sessionCount : 0;
-    unawaited(
-      (shouldRun
-              ? _backgroundKeepalive.start(sessionCount: sessionCount)
-              : _backgroundKeepalive.stop())
-          .catchError((_) {
-            _keepaliveRunning = !shouldRun;
-            _keepaliveSessionCount = 0;
-          }),
-    );
-  }
-
-  void _maybeRequestNotificationPermission(int sessionCount) {
-    if (_notificationPermissionRequested ||
-        sessionCount == 0 ||
-        _lifecycleState != AppLifecycleState.resumed ||
-        defaultTargetPlatform != TargetPlatform.android) {
-      return;
-    }
-    _notificationPermissionRequested = true;
-    unawaited(
-      _backgroundKeepalive.requestNotificationPermission().catchError((_) {}),
-    );
-  }
-
   @override
   void dispose() {
     WidgetsBinding.instance.removeObserver(this);
-    widget.workspaceController.removeListener(_syncBackgroundKeepalive);
     widget.themeController.removeListener(_syncTerminalPreferences);
-    unawaited(_backgroundKeepalive.stop());
     super.dispose();
   }
 
@@ -263,14 +197,7 @@ class _TunnAppState extends State<TunnApp> with WidgetsBindingObserver {
             SystemChrome.setSystemUIOverlayStyle(overlayStyle);
             return AnnotatedRegion<SystemUiOverlayStyle>(
               value: overlayStyle,
-              child: Stack(
-                children: [
-                  child ?? const SizedBox.shrink(),
-                  AndroidThreeButtonNavigationBackground(
-                    color: Theme.of(context).scaffoldBackgroundColor,
-                  ),
-                ],
-              ),
+              child: child ?? const SizedBox.shrink(),
             );
           },
           home: ListenableBuilder(
@@ -285,7 +212,6 @@ class _TunnAppState extends State<TunnApp> with WidgetsBindingObserver {
 
               return RoomShell(
                 roomController: widget.roomController,
-                hostsController: widget.hostsController,
                 terminalRepository: widget.terminalRepository,
                 workspaceController: widget.workspaceController,
                 themeController: widget.themeController,

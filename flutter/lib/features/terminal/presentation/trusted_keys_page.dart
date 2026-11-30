@@ -1,4 +1,3 @@
-import 'package:conduit/core/presentation/system_navigation_insets.dart';
 import 'package:conduit/core/presentation/tunn_brand.dart';
 import 'package:conduit/core/theme/theme_controller.dart';
 import 'package:conduit/features/terminal/domain/host_key_verifier.dart';
@@ -67,7 +66,6 @@ class _TrustedKeysPageState extends State<TrustedKeysPage> {
   Widget build(BuildContext context) {
     final palette = widget.themeController?.palette;
     final body = SafeArea(
-      bottom: shouldApplyBottomSafeArea(context),
       child: Column(
         children: [
           _Header(onBack: () => Navigator.of(context).pop()),

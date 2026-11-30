@@ -1,7 +1,7 @@
 import 'dart:typed_data';
 
 import 'package:conduit/core/app_failure.dart';
-import 'package:conduit/features/hosts/domain/saved_host.dart';
+import 'package:conduit/features/room/domain/room_target.dart';
 import 'package:conduit/features/sftp/domain/sftp_entry.dart';
 import 'package:conduit/features/sftp/domain/sftp_repository.dart';
 import 'package:conduit/features/sftp/domain/sftp_session.dart';
@@ -21,7 +21,7 @@ class DartSshSftpRepository implements SftpRepository {
   );
 
   @override
-  Future<SftpSession> connect(SavedHost host) async {
+  Future<SftpSession> connect(RoomTarget host) async {
     SSHClient? client;
     try {
       client = await _clientFactory.connect(host);

@@ -1,7 +1,6 @@
-import 'package:conduit/core/presentation/system_navigation_insets.dart';
 import 'package:conduit/core/presentation/tunn_brand.dart';
 import 'package:conduit/core/theme/theme_controller.dart';
-import 'package:conduit/features/hosts/domain/saved_host.dart';
+import 'package:conduit/features/room/domain/room_target.dart';
 import 'package:conduit/features/sftp/domain/file_export.dart';
 import 'package:conduit/features/sftp/domain/sftp_entry.dart';
 import 'package:conduit/features/sftp/domain/sftp_repository.dart';
@@ -11,9 +10,6 @@ import 'package:conduit/features/sftp/presentation/widgets/center_message.dart';
 import 'package:conduit/features/sftp/presentation/widgets/entry_tile.dart';
 import 'package:conduit/features/sftp/presentation/widgets/sftp_header.dart';
 import 'package:conduit/features/sftp/presentation/widgets/transfer_bar.dart';
-import 'package:conduit/features/terminal/domain/security_key_interaction.dart';
-import 'package:conduit/features/terminal/presentation/security_key_picker_dialog.dart';
-import 'package:conduit/features/terminal/presentation/security_key_pin_dialog.dart';
 import 'package:file_picker/file_picker.dart';
 import 'package:flutter/material.dart';
 import 'package:flutter/services.dart';
@@ -27,7 +23,7 @@ class SftpBrowserPage extends StatefulWidget {
     super.key,
   });
 
-  final SavedHost host;
+  final RoomTarget host;
   final SftpRepository repository;
   final FileExport fileExport;
   final ThemeController themeController;
@@ -43,10 +39,6 @@ class _SftpBrowserPageState extends State<SftpBrowserPage> {
   @override
   void initState() {
     super.initState();
-    SecurityKeyInteraction.instance.registerPinPrompt(_promptSecurityKeyPin);
-    SecurityKeyInteraction.instance.registerSelectionPrompt(
-      _promptSecurityKeySelection,
-    );
     _controller = SftpBrowserController(
       host: widget.host,
       repository: widget.repository,
@@ -57,29 +49,9 @@ class _SftpBrowserPageState extends State<SftpBrowserPage> {
 
   @override
   void dispose() {
-    SecurityKeyInteraction.instance.unregisterPinPrompt(_promptSecurityKeyPin);
-    SecurityKeyInteraction.instance.unregisterSelectionPrompt(
-      _promptSecurityKeySelection,
-    );
     _searchController.dispose();
     _controller.dispose();
     super.dispose();
-  }
-
-  Future<String?> _promptSecurityKeyPin(SecurityKeyPinRequest request) {
-    if (!mounted) {
-      return Future<String?>.value();
-    }
-    return showSecurityKeyPinDialog(context, request);
-  }
-
-  Future<int?> _promptSecurityKeySelection(
-    SecurityKeySelectionRequest request,
-  ) {
-    if (!mounted) {
-      return Future<int?>.value();
-    }
-    return showSecurityKeyPickerDialog(context, request);
   }
 
   @override
@@ -92,7 +64,6 @@ class _SftpBrowserPageState extends State<SftpBrowserPage> {
           body: TunnBackdrop(
             palette: palette,
             child: SafeArea(
-              bottom: shouldApplyBottomSafeArea(context),
               child: Column(
                 children: [
                   SftpHeader(
@@ -139,10 +110,9 @@ class _SftpBrowserPageState extends State<SftpBrowserPage> {
   Widget _buildBody(BuildContext context) {
     switch (_controller.status) {
       case SftpBrowserStatus.connecting:
-        return CenterMessage(
+        return const CenterMessage(
           icon: Icons.folder_open_rounded,
           title: 'Opening files…',
-          message: _controller.securityKeyMessage,
           showSpinner: true,
         );
       case SftpBrowserStatus.failed:
@@ -227,7 +197,6 @@ class _SftpBrowserPageState extends State<SftpBrowserPage> {
       context: context,
       showDragHandle: true,
       builder: (context) => SafeArea(
-        bottom: shouldApplyBottomSafeArea(context),
         child: Column(
           mainAxisSize: MainAxisSize.min,
           children: [

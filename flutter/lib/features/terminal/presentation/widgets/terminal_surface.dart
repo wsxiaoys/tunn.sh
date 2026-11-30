@@ -11,7 +11,6 @@ class TerminalSurface extends StatefulWidget {
     required this.fontFamily,
     required this.fontSize,
     required this.onFontSizeChanged,
-    required this.predictiveEchoEnabled,
     required this.terminalMouseInput,
     required this.focusNode,
     required this.tmuxScrollMode,
@@ -25,7 +24,6 @@ class TerminalSurface extends StatefulWidget {
   final String fontFamily;
   final double fontSize;
   final ValueChanged<double> onFontSizeChanged;
-  final bool predictiveEchoEnabled;
   final bool terminalMouseInput;
   final FocusNode? focusNode;
   final bool tmuxScrollMode;
@@ -54,17 +52,12 @@ class _TerminalSurfaceState extends State<TerminalSurface> {
     _terminalController = TerminalController(
       pointerInputs: _pointerInputsFor(widget.terminalMouseInput),
     );
-    widget.session.predictiveEchoEnabled = widget.predictiveEchoEnabled;
     WidgetsBinding.instance.addPostFrameCallback((_) => _connectIfNeeded());
   }
 
   @override
   void didUpdateWidget(covariant TerminalSurface oldWidget) {
     super.didUpdateWidget(oldWidget);
-    if (oldWidget.predictiveEchoEnabled != widget.predictiveEchoEnabled ||
-        oldWidget.session != widget.session) {
-      widget.session.predictiveEchoEnabled = widget.predictiveEchoEnabled;
-    }
     if (oldWidget.terminalMouseInput != widget.terminalMouseInput) {
       _terminalController.setPointerInputs(
         _pointerInputsFor(widget.terminalMouseInput),
@@ -164,31 +157,21 @@ class _TerminalSurfaceState extends State<TerminalSurface> {
         onPointerCancel: _handlePointerEnd,
         child: Stack(
           children: [
-            ListenableBuilder(
-              listenable: widget.session.terminalPaintListenable,
-              builder: (context, _) {
-                final overlays = widget.session.overlays;
-                return TerminalView(
-                  widget.session.terminal,
-                  controller: _terminalController,
-                  focusNode: widget.focusNode,
-                  autofocus: widget.focusNode != null,
-                  deleteDetection: true,
-                  keyboardType: TextInputType.visiblePassword,
-                  theme: widget.palette.terminalThemeFor(widget.brightness),
-                  overlays: overlays,
-                  textStyle: TerminalStyle(
-                    fontFamily: widget.fontFamily,
-                    fontSize: widget.fontSize,
-                  ),
-                  padding: const EdgeInsets.fromLTRB(0, 6, 0, 4),
-                  cursorType: overlays.isEmpty
-                      ? TerminalCursorType.block
-                      : TerminalCursorType.verticalBar,
-                  alwaysShowCursor: true,
-                  simulateScroll: !widget.tmuxScrollMode,
-                );
-              },
+            TerminalView(
+              widget.session.terminal,
+              controller: _terminalController,
+              focusNode: widget.focusNode,
+              autofocus: widget.focusNode != null,
+              deleteDetection: true,
+              keyboardType: TextInputType.visiblePassword,
+              theme: widget.palette.terminalThemeFor(widget.brightness),
+              textStyle: TerminalStyle(
+                fontFamily: widget.fontFamily,
+                fontSize: widget.fontSize,
+              ),
+              padding: const EdgeInsets.fromLTRB(0, 6, 0, 4),
+              alwaysShowCursor: true,
+              simulateScroll: !widget.tmuxScrollMode,
             ),
             if (widget.tmuxScrollMode)
               Positioned.fill(

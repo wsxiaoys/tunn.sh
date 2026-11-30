@@ -2,7 +2,7 @@
 
 import 'dart:async';
 
-import 'package:conduit/features/hosts/domain/saved_host.dart';
+import 'package:conduit/features/room/domain/room_target.dart';
 import 'package:conduit/features/sftp/domain/sftp_entry.dart';
 import 'package:conduit/features/sftp/domain/sftp_repository.dart';
 import 'package:conduit/features/sftp/domain/sftp_session.dart';
@@ -56,7 +56,7 @@ class TerminalUploadController extends ChangeNotifier {
        _manifest = manifest,
        _now = now ?? DateTime.now;
 
-  final SavedHost host;
+  final RoomTarget host;
   final SftpRepository _repository;
   final UploadManifestRepository _manifest;
   final DateTime Function() _now;
