@@ -1,7 +1,10 @@
 package node
 
 import (
+	"context"
+	"errors"
 	"fmt"
+	"io"
 	"os"
 	"os/exec"
 	"path/filepath"
@@ -14,17 +17,17 @@ import (
 
 func TestDaemonArgs(t *testing.T) {
 	got := daemonArgs(Config{Server: "tunn.sh"}, "/cache/tunn")
-	want := []string{"/cache/tunn", "node", "--relay", "tunn.sh"}
+	want := []string{"/cache/tunn", "daemon", "--relay", "tunn.sh"}
 	if !slices.Equal(got, want) {
 		t.Fatalf("daemonArgs = %v, want %v", got, want)
 	}
 	gotShell := daemonArgs(Config{Server: "tunn.sh:2222", Shell: "herdr"}, "/cache/tunn")
-	wantShell := []string{"/cache/tunn", "node", "--relay", "tunn.sh:2222", "--shell", "herdr"}
+	wantShell := []string{"/cache/tunn", "daemon", "--relay", "tunn.sh:2222", "--shell", "herdr"}
 	if !slices.Equal(gotShell, wantShell) {
 		t.Fatalf("daemonArgs with shell = %v, want %v", gotShell, wantShell)
 	}
 	gotNoRelay := daemonArgs(Config{Server: "tunn.sh", NoRelay: true}, "/cache/tunn")
-	wantNoRelay := []string{"/cache/tunn", "node", "--relay", "tunn.sh", "--no-peer-relay"}
+	wantNoRelay := []string{"/cache/tunn", "daemon", "--relay", "tunn.sh", "--no-peer-relay"}
 	if !slices.Equal(gotNoRelay, wantNoRelay) {
 		t.Fatalf("daemonArgs with no-relay = %v, want %v", gotNoRelay, wantNoRelay)
 	}
@@ -384,17 +387,22 @@ func TestInstallDaemonFallbackNoSystemd(t *testing.T) {
 	}
 	line := h.detached[0]
 	for _, want := range []string{
-		"'/cache/tunn'", "'node'", "'--relay'", "'tunn.sh'",
-		"</dev/null", "tunn.log", "tunn.pid",
+		"'/cache/tunn'", "'daemon'", "'--relay'", "'tunn.sh'",
+		"</dev/null", "tunn.log",
 	} {
 		if !strings.Contains(line, want) {
 			t.Fatalf("detached line %q missing %q", line, want)
 		}
 	}
+	// The launcher must not write the pid file: the daemon records its own pid
+	// once it holds the lock, so a refused start cannot clobber a live pid.
+	if strings.Contains(line, "tunn.pid") {
+		t.Fatalf("detached launcher must not write the pid file, got %q", line)
+	}
 	if strings.Contains(line, "sleep") {
 		t.Fatalf("a first install must start at once, got %q", line)
 	}
-	if res.Command != "/cache/tunn node --relay tunn.sh" {
+	if res.Command != "/cache/tunn daemon --relay tunn.sh" {
 		t.Fatalf("persist command = %q", res.Command)
 	}
 }
@@ -450,25 +458,117 @@ func TestInstallDaemonFallbackReplacesDetached(t *testing.T) {
 	}
 }
 
-// A second `connect` while the first holds the pid lock must not spawn a
-// duplicate node: the flock guard turns it into a no-op.
-func TestInstallDetachedLockPreventsDuplicate(t *testing.T) {
-	h := newDaemonHarness(t, "linux")
-	if err := os.MkdirAll(h.cache, 0o755); err != nil {
-		t.Fatal(err)
+// The daemon's single-instance lock is exclusive: while one holder has it, a
+// second lockDaemon on the same cache dir must fail with DaemonRunningError —
+// never silently share the lock.
+func TestLockDaemonIsExclusive(t *testing.T) {
+	prevRetry, prevTries := daemonLockRetry, daemonLockTries
+	daemonLockRetry, daemonLockTries = time.Millisecond, 2
+	t.Cleanup(func() { daemonLockRetry, daemonLockTries = prevRetry, prevTries })
+
+	cache := t.TempDir()
+	first, err := lockDaemon(cache)
+	if err != nil {
+		t.Fatalf("first lockDaemon: %v", err)
 	}
-	unlock, ok := lockFile(pidFilePath(h.cache))
-	if !ok {
-		t.Fatal("could not take the pid lock")
+	defer first.release()
+	if got := readPID(pidFilePath(cache)); got != os.Getpid() {
+		t.Fatalf("lockDaemon recorded pid %d, want %d", got, os.Getpid())
 	}
-	defer unlock()
-	if _, err := installDetached(Config{Server: "tunn.sh", CacheDir: h.cache, Log: &h.log}, "/cache/tunn", &h.log); err != nil {
-		t.Fatalf("installDetached: %v", err)
+
+	_, err = lockDaemon(cache)
+	if err == nil {
+		t.Fatal("a second lockDaemon acquired a held lock")
 	}
-	if len(h.detached) != 0 {
-		t.Fatalf("a locked install must not spawn a duplicate, got %v", h.detached)
+	var running *DaemonRunningError
+	if !errors.As(err, &running) {
+		t.Fatalf("second lockDaemon: got %v, want DaemonRunningError", err)
 	}
-	if !strings.Contains(h.logString(), "already in progress") {
-		t.Fatalf("expected an 'already in progress' note, got %q", h.logString())
+	if !strings.Contains(err.Error(), "already running") {
+		t.Fatalf("refusal message = %q", err.Error())
+	}
+}
+
+// Two daemon instances on one cache dir: the first holds the single-instance
+// lock, the second must exit 3 (exitRefused, which `tunn daemon` maps
+// DaemonRunningError to) with the "already running" message, and the first must
+// stay alive. Re-exec this test binary as each instance (as
+// TestStartDetachedSurvivesParentExit does): the first blocks on a fake ssh so
+// it keeps the lock, the second is refused before it dials anything. With the
+// lock removed from Run the second would dial its fake ssh and exit 0, so this
+// fails.
+func TestDaemonRefusesSecondInstance(t *testing.T) {
+	if role := os.Getenv("TUNN_DAEMON_TEST_ROLE"); role != "" {
+		// role=first holds the lock by blocking in runOnce; role=second must
+		// be refused before it ever starts this ssh.
+		ssh := []string{"/bin/sh", "-c", "sleep 300"}
+		if role == "second" {
+			ssh = []string{"/bin/false"}
+		}
+		err := Run(context.Background(), Config{
+			Server:        "tunn.sh",
+			SSH:           ssh,
+			CacheDir:      os.Getenv("TUNN_DAEMON_TEST_CACHE"),
+			StunPrimary:   "off",
+			StunSecondary: "off",
+			Log:           io.Discard,
+		})
+		var running *DaemonRunningError
+		if errors.As(err, &running) {
+			// Mirror cmd/tunn: DaemonRunningError is exitRefused (3).
+			fmt.Fprintln(os.Stderr, err)
+			os.Exit(3)
+		}
+		if role == "second" {
+			fmt.Fprintf(os.Stderr, "second instance did not refuse: %v\n", err)
+			os.Exit(1)
+		}
+		return
+	}
+
+	cache := t.TempDir()
+	first := exec.Command(os.Args[0], "-test.run=TestDaemonRefusesSecondInstance")
+	first.Env = append(os.Environ(), "TUNN_DAEMON_TEST_ROLE=first", "TUNN_DAEMON_TEST_CACHE="+cache)
+	if err := first.Start(); err != nil {
+		t.Fatalf("start first daemon: %v", err)
+	}
+	t.Cleanup(func() {
+		_ = first.Process.Kill()
+		_, _ = first.Process.Wait()
+	})
+
+	// The daemon records its pid once it holds the lock: that is the ready
+	// signal, and it proves the first instance is up and holding the lock.
+	pid := 0
+	deadline := time.Now().Add(10 * time.Second)
+	for pid == 0 {
+		if p := readPID(pidFilePath(cache)); p > 0 && pidAlive(p) {
+			pid = p
+			break
+		}
+		if time.Now().After(deadline) {
+			t.Fatalf("first daemon never took the lock (pid file = %d)", readPID(pidFilePath(cache)))
+		}
+		time.Sleep(20 * time.Millisecond)
+	}
+
+	second := exec.Command(os.Args[0], "-test.run=TestDaemonRefusesSecondInstance")
+	second.Env = append(os.Environ(), "TUNN_DAEMON_TEST_ROLE=second", "TUNN_DAEMON_TEST_CACHE="+cache)
+	out, err := second.CombinedOutput()
+	var exit *exec.ExitError
+	if !errors.As(err, &exit) {
+		t.Fatalf("second instance exited clean (err %v); it must fail:\n%s", err, out)
+	}
+	if code := exit.ExitCode(); code != 3 {
+		t.Fatalf("second instance exit = %d, want 3 (exitRefused):\n%s", code, out)
+	}
+	if !strings.Contains(string(out), "already running") {
+		t.Fatalf("second instance output missing the refusal:\n%s", out)
+	}
+	if !pidAlive(pid) {
+		t.Fatalf("first daemon (pid %d) is gone; the lock did not protect it", pid)
+	}
+	if p := readPID(pidFilePath(cache)); p != pid {
+		t.Fatalf("pid file = %d, want the first daemon %d", p, pid)
 	}
 }

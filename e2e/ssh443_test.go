@@ -1,6 +1,6 @@
 // SSH-over-:443 (M-ssh-443) client fallback end-to-end tests: they prove the
 // real `tunn` client binary reaches the relay over HTTPS :443 when outbound
-// TCP :22 is blocked, for both the node (`tunn node`) and the caller
+// TCP :22 is blocked, for both the node (`tunn daemon`) and the caller
 // (`tunn dial`), using the hidden `tunn _ssh443` ProxyCommand bridge.
 package e2e
 
@@ -18,14 +18,14 @@ import (
 	"time"
 )
 
-// startNodeOver443 starts the real client as `tunn node`, pointed at a dead
+// startNodeOver443 starts the real client as `tunn daemon`, pointed at a dead
 // :22 and told to use the relay's :443 endpoint, and returns its log.
 func startNodeOver443(t *testing.T, m *mesh, id string, mode, wsURL string) *syncBuf {
 	t.Helper()
 	dead := freePort(t)
 	key := filepath.Join(m.dir, id)
 	log := &syncBuf{}
-	cmd := exec.Command(clientBin, "node", "--relay", fmt.Sprintf("127.0.0.1:%d", dead))
+	cmd := exec.Command(clientBin, "daemon", "--relay", fmt.Sprintf("127.0.0.1:%d", dead))
 	cmd.Env = append(os.Environ(),
 		"TUNN_SSH=ssh -F "+m.cfg[id]+" -i "+key,
 		"TUNN_CACHE="+filepath.Join(m.dir, "cache-"+id),
@@ -98,7 +98,7 @@ func TestNodeNoFallbackWhenOff(t *testing.T) {
 	dead := freePort(t)
 	key := filepath.Join(m.dir, "mac")
 	log := &syncBuf{}
-	cmd := exec.Command(clientBin, "node", "--relay", fmt.Sprintf("127.0.0.1:%d", dead))
+	cmd := exec.Command(clientBin, "daemon", "--relay", fmt.Sprintf("127.0.0.1:%d", dead))
 	cmd.Env = append(os.Environ(),
 		"TUNN_SSH=ssh -F "+m.cfg["mac"]+" -i "+key,
 		"TUNN_CACHE="+filepath.Join(m.dir, "cache-mac"),

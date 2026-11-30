@@ -7,13 +7,13 @@
 // `connect` installs the autostart unit, asking, with an arrow picker, what a
 // plain login should run; a non-interactive install keeps the login shell.
 // Where no user service manager is reachable (an unprivileged container or
-// sandbox), it falls back to a self-managed detached `tunn node` instead of
-// failing. The unit runs `tunn node` in the foreground, which is also how debug
-// and CI run the node loop directly (no daemon install, no prompt).
+// sandbox), it falls back to a self-managed detached `tunn daemon` instead of
+// failing. The unit runs `tunn daemon` in the foreground, which is also how
+// debug and CI run the node loop directly (no daemon install, no prompt).
 //
 //	ssh tunn.sh ssh-config | sh      # writes the ProxyCommand (dial) block
 //	<tunn> dial --relay tunn.sh <target> [port]
-//	<tunn> node --relay tunn.sh [--shell '<cmd>']
+//	<tunn> daemon --relay tunn.sh [--shell '<cmd>']
 //
 // `tunn dial` is exec'd by OpenSSH as the `ProxyCommand`; it is a byte pipe and
 // must print nothing on stdout of its own. In the background it runs `tunn
@@ -56,8 +56,8 @@ func main() {
 	switch os.Args[1] {
 	case "connect":
 		runConnect(os.Args[2:])
-	case "node":
-		runNode(os.Args[2:])
+	case "daemon":
+		runDaemon(os.Args[2:])
 	case "dial":
 		runDial(os.Args[2:])
 	case "sync":
@@ -78,7 +78,7 @@ func main() {
 func usage() {
 	fmt.Fprintln(os.Stderr, "usage:")
 	fmt.Fprintln(os.Stderr, "  tunn connect --relay <host[:port]> [--no-peer-relay] [--shell '<cmd>']")
-	fmt.Fprintln(os.Stderr, "  tunn node --relay <host[:port]> [--no-peer-relay] [--shell '<cmd>']")
+	fmt.Fprintln(os.Stderr, "  tunn daemon --relay <host[:port]> [--no-peer-relay] [--shell '<cmd>']")
 	fmt.Fprintln(os.Stderr, "  tunn dial --relay <host[:port]> <target> [port]")
 	fmt.Fprintln(os.Stderr, "  tunn netcheck [--relay <host[:port]>] [--json]")
 	fmt.Fprintln(os.Stderr, "  tunn ping [--relay <host[:port]>] [--count N] [--bw] [--json] <node>")
@@ -88,7 +88,7 @@ func usage() {
 
 // runConnect onboards this machine as a node: it pins the identity and writes
 // the managed ssh block, asks which command a plain login should run, installs
-// the autostart daemon, and exits. The unit itself runs `tunn node`.
+// the autostart daemon, and exits. The unit itself runs `tunn daemon`.
 func runConnect(args []string) {
 	fs := flag.NewFlagSet("connect", flag.ExitOnError)
 	relay := fs.String("relay", "tunn.sh", "tunn.sh relay address (host or host:port)")
@@ -142,7 +142,7 @@ func runConnect(args []string) {
 	}
 	if res.Fallback {
 		fmt.Fprintf(os.Stderr, "✔ installed (background mode)\n"+
-			"  no systemd --user / launchd here, so `tunn node` runs detached (log: %s)\n"+
+			"  no systemd --user / launchd here, so `tunn daemon` runs detached (log: %s)\n"+
 			"  survives this shell/logout · does NOT survive a container restart\n"+
 			"  to also survive a restart, start it from your entrypoint / startup hook:\n"+
 			"    %s\n"+
@@ -154,12 +154,13 @@ func runConnect(args []string) {
 	fmt.Fprintf(os.Stderr, "✔ installed %s\n  starts at login · reconnects automatically\n  `ssh %s+<node>` runs: %s\n  re-install without prompts: %s\n", res.Path, node.RelayHost(cfg.Server), what, reinstall)
 }
 
-// runNode runs the node loop in the foreground: it is what the installed
-// autostart unit runs (`tunn node --relay …`) and how debug/CI drive a node
+// runDaemon runs the node loop in the foreground: it is what the installed
+// autostart unit runs (`tunn daemon --relay …`) and how debug/CI drive a node
 // without installing anything. It refreshes the managed ssh block on every
-// start, then blocks until interrupted.
-func runNode(args []string) {
-	fs := flag.NewFlagSet("node", flag.ExitOnError)
+// start, then blocks until interrupted. A second daemon on the same cache dir
+// exits 3 (exitRefused) with the "already running" message.
+func runDaemon(args []string) {
+	fs := flag.NewFlagSet("daemon", flag.ExitOnError)
 	relay := fs.String("relay", "tunn.sh", "tunn.sh relay address (host or host:port)")
 	shell := fs.String("shell", os.Getenv("TUNN_SHELL"), "command for plain interactive logins")
 	noRelay := fs.Bool("no-peer-relay", envTruthy(os.Getenv("TUNN_NO_PEER_RELAY")), "do not serve as an in-room peer relay (default: relay when reachable)")
@@ -178,14 +179,15 @@ func runNode(args []string) {
 	if err := node.Run(ctx, cfg); err != nil {
 		fmt.Fprintln(os.Stderr, err)
 		var fatal *node.FatalError
-		if errors.As(err, &fatal) {
+		var running *node.DaemonRunningError
+		if errors.As(err, &fatal) || errors.As(err, &running) {
 			os.Exit(exitRefused)
 		}
 		os.Exit(exitErr)
 	}
 }
 
-// nodeConfig builds the node.Config shared by `connect` (install) and `node`
+// nodeConfig builds the node.Config shared by `connect` (install) and `daemon`
 // (foreground loop): the server, the ssh command and cache dir from the
 // environment, and the login-shell command.
 func nodeConfig(relay, shell string, noRelay bool) node.Config {
