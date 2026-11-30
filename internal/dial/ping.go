@@ -596,7 +596,7 @@ func (p *pinger) punch(ctx context.Context, srflx *proto.Candidate) (punched, er
 	if err != nil {
 		return punched{}, fmt.Errorf("punch host key: %w", err)
 	}
-	return punched{cands: resp.Candidates, token: tok, tlsx: pinTLS(pub)}, nil
+	return punched{cands: resp.Candidates, token: tok, tlsx: pinTLSDirect(pub, tok, proto.DirectFlagDiag)}, nil
 }
 
 // openDirect races every candidate to the node concurrently over QUIC,
@@ -709,6 +709,24 @@ func (p *pinger) dialCandidate(ctx context.Context, c proto.Candidate, token str
 	// the preface (WriteDirectHello / ReadDirectAck), close qconn immediately
 	// so drainRaces does not wait out prefaceTimeout.
 	stopCancel := context.AfterFunc(ctx, func() { _ = qconn.CloseWithError(0, "") })
+	if qconn.ConnectionState().TLS.NegotiatedProtocol == proto.DirectALPN3 {
+		// Rung 3: the TLS handshake carried the token and DirectFlagDiag, so
+		// the node already routed the stream to its diagnostic handler; open it
+		// and hand it back with no preface and no ack.
+		st, err := qconn.OpenStreamSync(ctx)
+		if err != nil {
+			stopCancel()
+			_ = qconn.CloseWithError(0, "")
+			return nil, err
+		}
+		if !stopCancel() {
+			_ = st.Close()
+			_ = qconn.CloseWithError(0, "")
+			return nil, ctx.Err()
+		}
+		pipe := &quicPipe{st: st, conn: qconn}
+		return &liveDiag{c: diag.NewConn(pipe), cand: host, close: pipe.Close, deadline: pipe.SetDeadline}, nil
+	}
 	st, err := qconn.OpenStreamSync(ctx)
 	if err != nil {
 		stopCancel()

@@ -445,10 +445,38 @@ func (d *directLink) startQUIC(pc net.PacketConn) error {
 	if err != nil {
 		return err
 	}
+	// Two server configs, picked per ClientHello. Rung 2 (DirectALPN, the stream
+	// preface that carries the token) is the default, so an old caller or a
+	// peer-relay leg is served unchanged. Rung 3 (DirectALPN3) is selected only
+	// when the ClientHello offers it AND its SNI decodes to a token this node
+	// just minted: the handshake auth then replaces the preface, saving a RTT.
+	v2 := &tls.Config{
+		Certificates: []tls.Certificate{cert},
+		NextProtos:   []string{proto.DirectALPN},
+		MinVersion:   tls.VersionTLS13,
+	}
+	v3 := &tls.Config{
+		Certificates: []tls.Certificate{cert},
+		NextProtos:   []string{proto.DirectALPN3},
+		MinVersion:   tls.VersionTLS13,
+	}
 	tlsConf := &tls.Config{
 		Certificates: []tls.Certificate{cert},
 		NextProtos:   []string{proto.DirectALPN},
 		MinVersion:   tls.VersionTLS13,
+		GetConfigForClient: func(hello *tls.ClientHelloInfo) (*tls.Config, error) {
+			if !offersProto(hello.SupportedProtos, proto.DirectALPN3) {
+				return v2, nil
+			}
+			tok, _, ok := proto.ParseDirectSNI(hello.ServerName)
+			// Validate WITHOUT consuming (valid, not use): an unauthenticated
+			// spoofed ClientHello must not burn a token before the handshake
+			// completes. handleQUIC3 consumes it once the handshake is done.
+			if !ok || !d.tokens.valid(tok) {
+				return nil, errors.New("direct: unknown or missing punch token in SNI")
+			}
+			return v3, nil
+		},
 	}
 	qconf := quicListenerConfig()
 	d.quicTr = &quic.Transport{Conn: pc}
@@ -458,6 +486,16 @@ func (d *directLink) startQUIC(pc net.PacketConn) error {
 	}
 	d.quicLn = ln
 	return nil
+}
+
+// offersProto reports whether ALPN protos contains want.
+func offersProto(protos []string, want string) bool {
+	for _, p := range protos {
+		if p == want {
+			return true
+		}
+	}
+	return false
 }
 
 // acceptQUIC accepts QUIC connections until ctx is done.
@@ -477,6 +515,12 @@ func (d *directLink) acceptQUIC(ctx context.Context) {
 // session, tracked by the same setKeys revocation path as a relayed session.
 func (d *directLink) handleQUIC(ctx context.Context, conn *quic.Conn) {
 	defer func() { _ = conn.CloseWithError(0, "") }()
+	// Rung 3 carried the token and flags in the TLS handshake, so there is no
+	// stream preface to read: dispatch straight from the negotiated ALPN.
+	if conn.ConnectionState().TLS.NegotiatedProtocol == proto.DirectALPN3 {
+		d.handleQUIC3(ctx, conn)
+		return
+	}
 	sctx, cancel := context.WithTimeout(ctx, d.prefaceTimeout)
 	defer cancel()
 	st, err := conn.AcceptStream(sctx)
@@ -512,6 +556,36 @@ func (d *directLink) handleQUIC(ctx context.Context, conn *quic.Conn) {
 	// raw inner sshd is served. Both the resume and the raw legs share the
 	// node's resume manager, which is what makes the cross-transport reattach
 	// work.
+	qc := &quicStreamConn{Stream: st, conn: conn}
+	switch {
+	case flags&proto.DirectFlagDiag != 0:
+		d.srv.serveDiag(qc)
+	case flags&proto.DirectFlagResume != 0:
+		d.srv.serveResume(qc, d.srv.resume)
+	default:
+		d.srv.serveConn(qc)
+	}
+}
+
+// handleQUIC3 serves a rung-3 direct connection: the punch token and the hello
+// flags rode the TLS handshake (ServerName + the tunn-direct/3 ALPN), so there
+// is no stream preface and no ack. The handshake only validated the token (see
+// startQUIC); this consumes it (one-time), signals the punch, accepts the
+// caller's first stream, and routes it by the flags — exactly the routing the
+// rung-2 preface performed, minus the RTT.
+func (d *directLink) handleQUIC3(ctx context.Context, conn *quic.Conn) {
+	tok, flags, ok := proto.ParseDirectSNI(conn.ConnectionState().TLS.ServerName)
+	if !ok || !d.tokens.use(tok) {
+		return
+	}
+	d.signalPunch(tok)
+	sctx, cancel := context.WithTimeout(ctx, d.prefaceTimeout)
+	defer cancel()
+	st, err := conn.AcceptStream(sctx)
+	if err != nil {
+		return
+	}
+	_ = st.SetDeadline(time.Time{})
 	qc := &quicStreamConn{Stream: st, conn: conn}
 	switch {
 	case flags&proto.DirectFlagDiag != 0:
