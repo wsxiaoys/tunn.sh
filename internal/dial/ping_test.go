@@ -52,6 +52,12 @@ type fakePingTransport struct {
 	relayErr     error
 	diag         DiagStream
 	diagErr      error
+	// diagDelay makes DialDiag take measurable wall-clock time, the way a real
+	// relay handshake does. Without it the fake returns in well under a
+	// microsecond, and connect_ms (which truncates to whole microseconds) reads
+	// 0 — the assertion cannot tell "recorded a fast handshake" from "never
+	// recorded". A test that pins connect_ms must inject this.
+	diagDelay time.Duration
 
 	// punchCalls counts punch round-trips, so a test can prove the runner
 	// skipped a redundant punch.
@@ -81,7 +87,14 @@ func (f *fakePingTransport) Resolve(ctx context.Context) (proto.ResolveInfo, err
 	}
 	return f.resolve, f.resolveErr
 }
-func (f *fakePingTransport) DialDiag(context.Context) (DiagStream, error) {
+func (f *fakePingTransport) DialDiag(ctx context.Context) (DiagStream, error) {
+	if f.diagDelay > 0 {
+		select {
+		case <-time.After(f.diagDelay):
+		case <-ctx.Done():
+			return nil, ctx.Err()
+		}
+	}
 	if f.diagErr != nil {
 		return nil, f.diagErr
 	}
@@ -492,7 +505,7 @@ func (f *fakeDiagStream) Reason() string              { return f.reason }
 // TestRouteRelaySurfacesReason proves a failing relay measurement reports
 // the relay's own reason (an old node or a refusal) rather than a bare EOF.
 func TestRouteRelaySurfacesReason(t *testing.T) {
-	tr := &fakePingTransport{diag: &fakeDiagStream{reason: "relay: node too old for diag"}}
+	tr := &fakePingTransport{diag: &fakeDiagStream{reason: "relay: node too old for diag"}, diagDelay: 2 * time.Millisecond}
 	p := newTestPinger(t, tr)
 	a := p.routeRelay(context.Background())
 	if a.live == nil {
@@ -502,6 +515,10 @@ func TestRouteRelaySurfacesReason(t *testing.T) {
 	if got.Status != StatusFailed || got.Detail != "relay: node too old for diag" {
 		t.Fatalf("measure = %+v; want failed with the surfaced reason", got)
 	}
+	// connect_ms truncates to whole microseconds, so an instantaneous fake
+	// handshake reads 0 and cannot distinguish "recorded" from "forgotten".
+	// diagDelay gives the handshake the measurable duration a real relay dial
+	// has, so this pins the recording, not the clock's resolution.
 	if got.ConnectMs == 0 {
 		t.Fatal("relay connect_ms = 0; want the handshake time recorded")
 	}
