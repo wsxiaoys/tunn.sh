@@ -1133,6 +1133,18 @@ func (d *directLink) dialRelay(ctrl proto.RelayControl) {
 	}
 	ctx, cancel := context.WithTimeout(context.Background(), relayDialTimeout)
 	defer cancel()
+	// Cancel in-flight candidate dials promptly when the node shuts down, not
+	// only at relayDialTimeout: the watcher is stopped on normal return so no
+	// goroutine outlives dialRelay.
+	stopClosed := make(chan struct{})
+	defer close(stopClosed)
+	go func() {
+		select {
+		case <-d.closed:
+			cancel()
+		case <-stopClosed:
+		}
+	}()
 
 	// Keep the leg alive across idle stretches of an interactive session: R's
 	// listener uses the same idle/keepalive, so neither side drops a quiet
@@ -1162,8 +1174,14 @@ func (d *directLink) dialRelay(ctrl proto.RelayControl) {
 			if err != nil {
 				return
 			}
+			// If another candidate wins and cancels ctx (or the node shuts
+			// down) while this one is blocked in the preface
+			// (OpenStreamSync / WriteDirectHello / ReadDirectAck), close conn
+			// immediately so a loser is not leaked for relayDialTimeout.
+			stopCancel := context.AfterFunc(ctx, func() { _ = conn.CloseWithError(0, "") })
 			st, err := conn.OpenStreamSync(ctx)
 			if err != nil {
+				stopCancel()
 				_ = conn.CloseWithError(0, "")
 				return
 			}
@@ -1173,17 +1191,26 @@ func (d *directLink) dialRelay(ctrl proto.RelayControl) {
 			// the path supports diagnostics); it requests nothing itself, and
 			// learns the caller's intent from R's ack.
 			if err := proto.WriteDirectHello(st, ctrl.Token, proto.DirectFlagDiag); err != nil {
+				stopCancel()
 				_ = conn.CloseWithError(0, "")
 				return
 			}
 			peerFlags, err := proto.ReadDirectAck(st)
 			if err != nil {
+				stopCancel()
 				_ = conn.CloseWithError(0, "")
 				return
 			}
 			_ = st.SetDeadline(time.Time{})
 			won := false
 			once.Do(func() {
+				// Claim the win only if ctx was not cancelled at the same
+				// instant: stopCancel() returns false when the AfterFunc
+				// already fired and is closing conn, so never hand a closing
+				// conn to the session handler.
+				if !stopCancel() {
+					return
+				}
 				won = true
 				win <- winner{c: &quicStreamConn{Stream: st, conn: conn}, conn: conn, flags: peerFlags}
 			})
@@ -1199,7 +1226,7 @@ func (d *directLink) dialRelay(ctrl proto.RelayControl) {
 	case <-ctx.Done():
 		return
 	}
-	cancel() // abort the losing dials
+	cancel() // abort the losing dials (their AfterFunc closes each conn)
 	// The relay ack carried the caller's flags (R copies them from the
 	// caller's leg), so route straight to the right handler without a sniff: a
 	// diagnostic session to the diagnostic handler, a resumed session to the
