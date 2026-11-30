@@ -207,25 +207,25 @@ func TestAuthorizeNodeKey(t *testing.T) {
 	}
 	// Paste the key: the name is pre-filled from the comment; a new node
 	// is shared with peer nodes by default.
-	m = send(m, tea.PasteMsg{Content: newKey(t, "meng@GPU-1.local")})
-	if got := m.inputs[fieldName].Value(); got != "gpu-1" {
+	m = send(m, tea.PasteMsg{Content: newKey(t, "dev@Box-1.local")})
+	if got := m.inputs[fieldName].Value(); got != "box-1" {
 		t.Fatalf("pre-filled name = %q", got)
 	}
 	m = send(m, keyPress("tab"), keyPress("tab"), keyPress("tab"), keyPress("enter"))
 	if m.mode != modeNormal {
 		t.Fatalf("form still open: %q", m.formErr)
 	}
-	mem := member(t, ms, m.roomID, "gpu-1")
+	mem := member(t, ms, m.roomID, "box-1")
 	if !mem.Node || !mem.Reachable || mem.Admin {
-		t.Fatalf("gpu-1 = %+v", mem)
+		t.Fatalf("box-1 = %+v", mem)
 	}
-	if v := plain(m); !strings.Contains(v, "authorized gpu-1 (node, reachable)") {
+	if v := plain(m); !strings.Contains(v, "authorized box-1 (node, reachable)") {
 		t.Errorf("view:\n%s", v)
 	}
 
 	// Typed name; a new node is shared by default; a conflicting comment gets a suffix.
-	m = send(m, keyPress("a"), tea.PasteMsg{Content: newKey(t, "x@gpu-1")})
-	if got := m.inputs[fieldName].Value(); got != "gpu-1-1" {
+	m = send(m, keyPress("a"), tea.PasteMsg{Content: newKey(t, "x@box-1")})
+	if got := m.inputs[fieldName].Value(); got != "box-1-1" {
 		t.Fatalf("conflict suggestion = %q", got)
 	}
 	m = send(m, keyPress("tab"))

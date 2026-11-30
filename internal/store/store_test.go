@@ -39,18 +39,18 @@ func TestRoomLifecycle(t *testing.T) {
 	}
 	admin, box := newKey(t), newKey(t)
 
-	room, err := s.CreateRoom(admin + " meng@MacBook-Pro.local")
+	room, err := s.CreateRoom(admin + " dev@Workstation-A.local")
 	if err != nil {
 		t.Fatal(err)
 	}
 	r, m, _, _ := s.Lookup(admin)
-	if r.ID != room.ID || !m.Admin || m.Node || m.Name != "macbook-pro" {
+	if r.ID != room.ID || !m.Admin || m.Node || m.Name != "workstation-a" {
 		t.Fatalf("creator: %+v", m)
 	}
 	if _, err := s.CreateRoom(admin); !errors.Is(err, ErrRoomCreated) {
 		t.Fatalf("second CreateRoom: %v", err)
 	}
-	if _, err := s.AddMember(room.ID, box+" me@gpu-1", "gpu-1", reachable); err != nil {
+	if _, err := s.AddMember(room.ID, box+" me@box-1", "box-1", reachable); err != nil {
 		t.Fatal(err)
 	}
 	for _, c := range []struct {
@@ -59,7 +59,7 @@ func TestRoomLifecycle(t *testing.T) {
 		want      error
 	}{
 		{box, "other", nodeOnly, ErrKeyTaken},
-		{newKey(t), "gpu-1", nodeOnly, ErrNameTaken},
+		{newKey(t), "box-1", nodeOnly, ErrNameTaken},
 		{newKey(t), "Bad Name", nodeOnly, ErrBadName},
 		{newKey(t), "a.b", nodeOnly, ErrBadName},
 		{newKey(t), "a_b", nodeOnly, ErrBadName},
@@ -83,14 +83,14 @@ func TestRoomLifecycle(t *testing.T) {
 		t.Fatal(err)
 	}
 	r, m, ok, _ := s2.Lookup(box)
-	if !ok || r.ID != room.ID || m.Name != "gpu-1" || !m.Node || !m.Reachable || m.Admin {
+	if !ok || r.ID != room.ID || m.Name != "box-1" || !m.Node || !m.Reachable || m.Admin {
 		t.Fatalf("reload lookup: %v %+v %+v", ok, r, m)
 	}
 
-	if _, err := s2.RemoveMember(room.ID, "macbook-pro"); !errors.Is(err, ErrLastAdmin) {
+	if _, err := s2.RemoveMember(room.ID, "workstation-a"); !errors.Is(err, ErrLastAdmin) {
 		t.Fatalf("removing last admin: %v", err)
 	}
-	if _, err := s2.RemoveMember(room.ID, "gpu-1"); err != nil {
+	if _, err := s2.RemoveMember(room.ID, "box-1"); err != nil {
 		t.Fatal(err)
 	}
 	if _, _, ok, _ := s2.Lookup(box); ok {
@@ -217,8 +217,8 @@ func testUpdateMember(t *testing.T, s Store) {
 
 func TestNormalizeName(t *testing.T) {
 	for in, want := range map[string]string{
-		"meng@MacBook-Pro.local":       "macbook-pro",
-		"GPU-1.example.com":            "gpu-1",
+		"dev@Workstation-A.local":      "workstation-a",
+		"Box-1.example.com":            "box-1",
 		"laptop":                       "laptop",
 		"":                             "",
 		"me@my host":                   "my-host",
@@ -249,9 +249,9 @@ func testDerivedNames(t *testing.T, s Store) {
 	}
 	k1, k2, k3, k4 := newKey(t), newKey(t), newKey(t), newKey(t)
 	for i, c := range []struct{ key, want string }{
-		{k1 + " me@gpu", "gpu"},
-		{k2 + " other@gpu.lan", "gpu-1"},
-		{k3 + " gpu", "gpu-2"},
+		{k1 + " me@box", "box"},
+		{k2 + " other@box.lan", "box-1"},
+		{k3 + " box", "box-2"},
 	} {
 		m, err := s.AddMember(room.ID, c.key, "", nodeOnly)
 		if err != nil || m.Name != c.want {
@@ -264,7 +264,7 @@ func testDerivedNames(t *testing.T, s Store) {
 	}
 
 	// The derived name is the name; only a human rename changes it.
-	if m, err := s.UpdateMember(room.ID, "gpu", "mine", nodeOnly); err != nil || m.Name != "mine" {
+	if m, err := s.UpdateMember(room.ID, "box", "mine", nodeOnly); err != nil || m.Name != "mine" {
 		t.Fatalf("rename: %+v %v", m, err)
 	}
 

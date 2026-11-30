@@ -51,18 +51,18 @@ func TestRedisRoomLifecycle(t *testing.T) {
 	mr, s := newRedis(t)
 	admin, box := newKey(t), newKey(t)
 
-	room, err := s.CreateRoom(admin + " meng@MacBook-Pro.local")
+	room, err := s.CreateRoom(admin + " dev@Workstation-A.local")
 	if err != nil {
 		t.Fatal(err)
 	}
 	r, m, _, _ := s.Lookup(admin)
-	if r.ID != room.ID || !m.Admin || m.Node || m.Name != "macbook-pro" {
+	if r.ID != room.ID || !m.Admin || m.Node || m.Name != "workstation-a" {
 		t.Fatalf("creator: %+v", m)
 	}
 	if _, err := s.CreateRoom(admin); !errors.Is(err, ErrRoomCreated) {
 		t.Fatalf("second CreateRoom: %v", err)
 	}
-	if _, err := s.AddMember(room.ID, box+" me@gpu-1", "gpu-1", reachable); err != nil {
+	if _, err := s.AddMember(room.ID, box+" me@box-1", "box-1", reachable); err != nil {
 		t.Fatal(err)
 	}
 	for _, c := range []struct {
@@ -71,7 +71,7 @@ func TestRedisRoomLifecycle(t *testing.T) {
 		want            error
 	}{
 		{room.ID, box, "other", nodeOnly, ErrKeyTaken},
-		{room.ID, newKey(t), "gpu-1", nodeOnly, ErrNameTaken},
+		{room.ID, newKey(t), "box-1", nodeOnly, ErrNameTaken},
 		{room.ID, newKey(t), "Bad Name", nodeOnly, ErrBadName},
 		{room.ID, newKey(t), "trailing-", nodeOnly, ErrBadName},
 		{room.ID, newKey(t), "x", Access{Reachable: true}, ErrNoAccess},
@@ -101,17 +101,17 @@ func TestRedisRoomLifecycle(t *testing.T) {
 
 	s2 := openRedis(t, mr)
 	r, m, ok, _ := s2.Lookup(box)
-	if !ok || r.ID != room.ID || m.Name != "gpu-1" || !m.Node || !m.Reachable || m.Admin {
+	if !ok || r.ID != room.ID || m.Name != "box-1" || !m.Node || !m.Reachable || m.Admin {
 		t.Fatalf("reload lookup: %v %+v %+v", ok, r, m)
 	}
 
-	if _, err := s2.RemoveMember(room.ID, "macbook-pro"); !errors.Is(err, ErrLastAdmin) {
+	if _, err := s2.RemoveMember(room.ID, "workstation-a"); !errors.Is(err, ErrLastAdmin) {
 		t.Fatalf("removing last admin: %v", err)
 	}
 	if _, err := s2.RemoveMember(room.ID, "nope"); !errors.Is(err, ErrNoMember) {
 		t.Fatalf("removing missing member: %v", err)
 	}
-	if _, err := s2.RemoveMember(room.ID, "gpu-1"); err != nil {
+	if _, err := s2.RemoveMember(room.ID, "box-1"); err != nil {
 		t.Fatal(err)
 	}
 	if _, _, ok, _ := s2.Lookup(box); ok {

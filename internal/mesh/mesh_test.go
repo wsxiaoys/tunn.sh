@@ -407,7 +407,7 @@ func TestEnrollFreshKeyIsNodeOnly(t *testing.T) {
 func TestConnectKeepsName(t *testing.T) {
 	f := newFixture(t)
 	k := newKey(t)
-	line := k + " meng@GPU-1.local"
+	line := k + " dev@Box-1.local"
 	norm, err := store.NormalizeKey(line)
 	if err != nil {
 		t.Fatal(err)
@@ -416,15 +416,15 @@ func TestConnectKeepsName(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	if mem.Name != "gpu-1" {
+	if mem.Name != "box-1" {
 		t.Fatalf("derived name: %+v", mem)
 	}
 	n := connectNode(t, f.m, norm)
-	if n.w.Name != "gpu-1" {
-		t.Fatalf("welcome name %q, want gpu-1", n.w.Name)
+	if n.w.Name != "box-1" {
+		t.Fatalf("welcome name %q, want box-1", n.w.Name)
 	}
 	room, _, _ := f.m.Store.Room(f.room)
-	if m, ok := room.Member("gpu-1"); !ok {
+	if m, ok := room.Member("box-1"); !ok {
 		t.Fatalf("member after connect: %+v", m)
 	}
 }
