@@ -1,0 +1,217 @@
+package node
+
+import (
+	"bufio"
+	"encoding/json"
+	"fmt"
+	"io"
+	"net"
+	"path/filepath"
+	"strings"
+	"testing"
+	"time"
+
+	"golang.org/x/crypto/ssh"
+)
+
+// ctrlClient speaks the JSON-lines control protocol over one direct-tcpip
+// channel to tunn.ctrl:0, keeping a single buffered reader across requests.
+type ctrlClient struct {
+	c net.Conn
+	r *bufio.Reader
+}
+
+func openCtrl(t *testing.T, cl *ssh.Client) *ctrlClient {
+	t.Helper()
+	c, err := cl.Dial("tcp", "tunn.ctrl:0")
+	if err != nil {
+		t.Fatalf("open tunn.ctrl:0: %v", err)
+	}
+	t.Cleanup(func() { c.Close() })
+	return &ctrlClient{c: c, r: bufio.NewReader(c)}
+}
+
+func (cc *ctrlClient) send(t *testing.T, req string) string {
+	t.Helper()
+	if _, err := fmt.Fprintf(cc.c, "%s\n", req); err != nil {
+		t.Fatalf("write %q: %v", req, err)
+	}
+	line, err := cc.r.ReadString('\n')
+	if err != nil {
+		t.Fatalf("read reply to %q: %v", req, err)
+	}
+	return strings.TrimSpace(line)
+}
+
+// newCtrlServer starts an inner server with one authorized key and dials it,
+// returning the client connection.
+func newCtrlServer(t *testing.T) *ssh.Client {
+	t.Helper()
+	srv := newInnerServer(hostKey(t), "")
+	k := signer(t)
+	srv.setKeys([]string{string(ssh.MarshalAuthorizedKey(k.PublicKey()))})
+	cl, err := dial(t, srv, k)
+	if err != nil {
+		t.Fatal(err)
+	}
+	return cl
+}
+
+// tunn.ctrl:0 opens and answers {"op":"stats"} with cpu/mem/disk percentages.
+func TestCtrlStats(t *testing.T) {
+	cc := openCtrl(t, newCtrlServer(t))
+	var st struct {
+		CPU  *int `json:"cpu"`
+		Mem  *int `json:"mem"`
+		Disk *int `json:"disk"`
+	}
+	reply := cc.send(t, `{"op":"stats"}`)
+	if err := json.Unmarshal([]byte(reply), &st); err != nil {
+		t.Fatalf("stats reply not JSON: %q: %v", reply, err)
+	}
+	if st.CPU == nil || st.Mem == nil || st.Disk == nil {
+		t.Fatalf("stats reply missing fields: %q", reply)
+	}
+	for name, v := range map[string]int{"cpu": *st.CPU, "mem": *st.Mem, "disk": *st.Disk} {
+		if v < -1 || v > 100 {
+			t.Errorf("%s = %d, want -1..100", name, v)
+		}
+	}
+}
+
+// With no shell on the connection, {"op":"cwd"} reports an empty path.
+func TestCtrlCwdNoShell(t *testing.T) {
+	cc := openCtrl(t, newCtrlServer(t))
+	var got struct {
+		Cwd string `json:"cwd"`
+	}
+	if err := json.Unmarshal([]byte(cc.send(t, `{"op":"cwd"}`)), &got); err != nil {
+		t.Fatalf("cwd reply not JSON: %v", err)
+	}
+	if got.Cwd != "" {
+		t.Fatalf("cwd with no shell = %q, want empty", got.Cwd)
+	}
+}
+
+// With an interactive PTY shell open on the same SSH connection, {"op":"cwd"}
+// tracks it: the temp dir after the shell cds there.
+func TestCtrlCwdShell(t *testing.T) {
+	t.Setenv("SHELL", "/bin/sh")
+	cl := newCtrlServer(t)
+
+	dir := t.TempDir()
+	// macOS makes /var a symlink to /private/var; the node reports the
+	// physical path (lsof / /proc), so compare against the resolved one.
+	want, err := filepath.EvalSymlinks(dir)
+	if err != nil {
+		t.Fatal(err)
+	}
+
+	sess, err := cl.NewSession()
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer sess.Close()
+	pw, err := sess.StdinPipe()
+	if err != nil {
+		t.Fatal(err)
+	}
+	out, err := sess.StdoutPipe()
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := sess.RequestPty("xterm", 24, 80, ssh.TerminalModes{}); err != nil {
+		t.Fatal(err)
+	}
+	if err := sess.Shell(); err != nil {
+		t.Fatal(err)
+	}
+	// cd into the temp dir and echo a marker once the shell has moved.
+	if _, err := fmt.Fprintf(pw, "cd '%s'\n", dir); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := io.WriteString(pw, "printf 'MARKER:%s\\n' \"$PWD\"\n"); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := readCtrlUntil(out, "MARKER:", 10*time.Second); err != nil {
+		t.Fatalf("shell never reached %s: %v", dir, err)
+	}
+
+	cc := openCtrl(t, cl)
+	var got struct {
+		Cwd string `json:"cwd"`
+	}
+	if err := json.Unmarshal([]byte(cc.send(t, `{"op":"cwd"}`)), &got); err != nil {
+		t.Fatalf("cwd reply not JSON: %v", err)
+	}
+	if got.Cwd == "" {
+		t.Fatal("cwd with an open shell was empty")
+	}
+	if got.Cwd != want {
+		t.Fatalf("cwd = %q, want %q", got.Cwd, want)
+	}
+}
+
+// A malformed request or unknown op is answered with an error and the stream
+// keeps working; blank lines are ignored.
+func TestCtrlBadRequests(t *testing.T) {
+	cc := openCtrl(t, newCtrlServer(t))
+	if got := cc.send(t, `{"op":"nope"}`); got != `{"error":"unknown op"}` {
+		t.Fatalf("unknown op reply = %q", got)
+	}
+	if got := cc.send(t, `not json`); got != `{"error":"bad request"}` {
+		t.Fatalf("malformed reply = %q", got)
+	}
+	// A blank line is ignored: the next reply is the one we asked for.
+	if _, err := io.WriteString(cc.c, "\n"); err != nil {
+		t.Fatal(err)
+	}
+	var st struct {
+		CPU *int `json:"cpu"`
+	}
+	if err := json.Unmarshal([]byte(cc.send(t, `{"op":"stats"}`)), &st); err != nil {
+		t.Fatalf("stats after errors: %v", err)
+	}
+	if st.CPU == nil {
+		t.Fatal("stats after errors missing cpu")
+	}
+}
+
+// tunn.ctrl on a non-zero port is not loopback and stays rejected.
+func TestCtrlNonZeroPortRejected(t *testing.T) {
+	cl := newCtrlServer(t)
+	if c, err := cl.Dial("tcp", "tunn.ctrl:80"); err == nil {
+		c.Close()
+		t.Fatal("tunn.ctrl:80 accepted; should be rejected as non-loopback")
+	}
+}
+
+// readCtrlUntil reads r line by line until a line contains marker, returning the
+// output read so far; it fails the wait after timeout so a stuck shell cannot
+// hang the test.
+func readCtrlUntil(r io.Reader, marker string, timeout time.Duration) (string, error) {
+	type result struct {
+		out string
+		err error
+	}
+	ch := make(chan result, 1)
+	go func() {
+		sc := bufio.NewScanner(r)
+		var sb strings.Builder
+		for sc.Scan() {
+			line := sc.Text()
+			sb.WriteString(line + "\n")
+			if strings.Contains(line, marker) {
+				ch <- result{sb.String(), nil}
+				return
+			}
+		}
+		ch <- result{sb.String(), sc.Err()}
+	}()
+	select {
+	case res := <-ch:
+		return res.out, res.err
+	case <-time.After(timeout):
+		return "", fmt.Errorf("timeout waiting for %q", marker)
+	}
+}

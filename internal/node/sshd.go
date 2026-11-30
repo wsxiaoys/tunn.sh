@@ -368,6 +368,7 @@ func (s *innerServer) serveConn(c net.Conn) {
 		return
 	}
 	defer s.untrackConn(sc)
+	cs := &connState{}
 	// Bind the resumed session (if this conn is one) to the caller's key
 	// fingerprint, so setKeys can revoke it — active or detached — when the
 	// key is removed. A bare (non-resume) conn has no VirtualConn to bind.
@@ -380,9 +381,9 @@ func (s *innerServer) serveConn(c net.Conn) {
 			if err != nil {
 				continue
 			}
-			go newSession(s, ch).serve(creqs)
+			go newSession(s, ch, cs).serve(creqs)
 		case "direct-tcpip":
-			go s.forward(nc)
+			go s.forward(nc, cs)
 		default:
 			_ = nc.Reject(ssh.Prohibited, "tunn: unsupported channel type")
 		}
@@ -398,11 +399,22 @@ type directTCPIP struct {
 }
 
 // forward serves `ssh -L`: only to loopback on the node. The node dials the
-// port itself, so the target sees a local connection.
-func (s *innerServer) forward(nc ssh.NewChannel) {
+// port itself, so the target sees a local connection. It also serves the
+// connection's control channel: direct-tcpip to tunn.ctrl:0 is intercepted
+// before the loopback check and runs the JSON-lines protocol (ctrl.go).
+func (s *innerServer) forward(nc ssh.NewChannel, cs *connState) {
 	var d directTCPIP
 	if err := ssh.Unmarshal(nc.ExtraData(), &d); err != nil {
 		_ = nc.Reject(ssh.ConnectionFailed, "tunn: bad direct-tcpip request")
+		return
+	}
+	if d.Host == "tunn.ctrl" && d.Port == 0 {
+		ch, reqs, err := nc.Accept()
+		if err != nil {
+			return
+		}
+		go ssh.DiscardRequests(reqs)
+		cs.serveCtrl(ch)
 		return
 	}
 	if !isLoopback(d.Host) {

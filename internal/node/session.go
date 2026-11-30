@@ -28,6 +28,7 @@ type ptyRequest struct {
 type session struct {
 	srv *innerServer
 	ch  ssh.Channel
+	cs  *connState // owning connection's state (active shell for cwd); may be nil
 
 	mu      sync.Mutex
 	env     []string
@@ -38,10 +39,16 @@ type session struct {
 	cmd     *exec.Cmd
 	ptmx    *os.File
 	done    chan struct{}
+
+	// ptmxMu coordinates the pty's lifetime for cwd queries: a query holds the
+	// read lock across termCwd (which reads the pty's foreground pgid), and
+	// runPty holds the write lock while it clears and closes ptmx. Kept apart
+	// from mu, which must not be held across the 3s termCwd call.
+	ptmxMu sync.RWMutex
 }
 
-func newSession(s *innerServer, ch ssh.Channel) *session {
-	return &session{srv: s, ch: ch, done: make(chan struct{})}
+func newSession(s *innerServer, ch ssh.Channel, cs *connState) *session {
+	return &session{srv: s, ch: ch, cs: cs, done: make(chan struct{})}
 }
 
 func (s *session) serve(reqs <-chan *ssh.Request) {
@@ -150,6 +157,9 @@ func (s *session) launch() {
 	case "exec":
 		go s.run(shellCommand(arg)) // --shell is ignored
 	default:
+		if s.cs != nil {
+			s.cs.setShell(s) // this login answers the connection's cwd queries
+		}
 		if hasPty && s.srv.shell != "" {
 			go s.run(customShell(s.srv.shell))
 		} else {
@@ -204,6 +214,9 @@ func (noClose) Close() error { return nil }
 // reports its exit status.
 func (s *session) run(cmd *exec.Cmd) {
 	defer close(s.done)
+	if s.cs != nil {
+		defer s.cs.clearShell(s)
+	}
 	s.mu.Lock()
 	p := s.pty
 	cmd.Env = buildEnv(s.env, p)
@@ -282,8 +295,35 @@ func (s *session) runPty(cmd *exec.Cmd, p *ptyRequest) error {
 	case <-out:
 	case <-time.After(300 * time.Millisecond):
 	}
+	// Clear ptmx under mu so no later cwd query touches a closed fd, and hold
+	// ptmxMu so a query already inside termCwd finishes before the close.
+	s.ptmxMu.Lock()
+	s.mu.Lock()
+	s.ptmx = nil
+	s.mu.Unlock()
 	_ = ptmx.Close()
+	s.ptmxMu.Unlock()
 	return err
+}
+
+// cwd is the working directory of this session's process, for the control
+// channel's "cwd" request: "" before the process starts and after it exits.
+// termCwd may run for up to 3s, so ptmxMu (not mu) is held across it to keep
+// runPty from closing the pty fd underneath.
+func (s *session) cwd() string {
+	s.ptmxMu.RLock()
+	defer s.ptmxMu.RUnlock()
+	s.mu.Lock()
+	ptmx := s.ptmx
+	var pid int
+	if s.cmd != nil && s.cmd.Process != nil {
+		pid = s.cmd.Process.Pid
+	}
+	s.mu.Unlock()
+	if ptmx == nil && pid == 0 {
+		return ""
+	}
+	return termCwd(term{ptmx: ptmx, pid: pid, shell: s.srv.shell})
 }
 
 // startPty runs cmd on a fresh pseudo-terminal and returns the master. It
