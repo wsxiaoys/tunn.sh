@@ -3,7 +3,7 @@
 Status: **both halves landed** (2026-11-28). The local harness and the
 platform-independent cost profile are first — one relayed session's CPU, RSS and
 syscalls, measured on loopback. The table measured on the named instance the
-cost model assumes, `shared-cpu-1x` / 256 MB, with the generator on a second Fly
+cost model assumes, `shared-cpu-1x` / 256 MB, with the generator on a second
 Machine, is the section "The measured table" below.
 
 ## Why
@@ -144,7 +144,7 @@ slightly cheaper per MB because the SSH/relay per-message overhead is amortised.
   add almost nothing measurable: the 4 held tunnels cost no visible CPU or RSS,
   the lease refresh (`leaseRefresh = 10 s`) being off the hot path.
 
-## The measured table: a `shared-cpu-1x` / 256 MB edge on Fly
+## The measured table: a `shared-cpu-1x` / 256 MB edge
 
 Measured 2026-11-28 in `nrt`, on throwaway apps that were destroyed afterwards.
 `tunn-load` (the edge under test) and `tunn-load-gen` (the generator) are two
