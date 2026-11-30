@@ -382,8 +382,8 @@ func TestHostKeyPinAcceptsTrueNode(t *testing.T) {
 // per-destination NAT) yields symmetric=true and no srflx candidate, so the
 // caller skips WAN punching; agreeing servers yield a srflx.
 func TestGatherStunSymmetric(t *testing.T) {
-	a := startLyingStun(t, 41000)
-	b := startLyingStun(t, 41001)
+	a := startLyingStun(t)
+	b := startLyingStun(t)
 
 	r := newStunRunner(t, a.String(), b.String())
 	ctx, cancel := context.WithTimeout(context.Background(), 3*time.Second)
@@ -438,16 +438,17 @@ func newStunRunner(t *testing.T, primary, secondary string) *runner {
 	return r
 }
 
-// startLyingStun starts a STUN endpoint on 127.0.0.1:port that reports every
-// request's source as 127.0.0.1:port (a fixed forged mapping), so two of them
-// disagree and simulate a symmetric NAT.
-func startLyingStun(t *testing.T, port int) *net.UDPAddr {
+// startLyingStun starts a STUN endpoint on an ephemeral 127.0.0.1 port that
+// reports every request's source as that same 127.0.0.1:port (a fixed forged
+// mapping), so two of them disagree and simulate a symmetric NAT.
+func startLyingStun(t *testing.T) *net.UDPAddr {
 	t.Helper()
-	pc, err := net.ListenUDP("udp", &net.UDPAddr{IP: net.IPv4(127, 0, 0, 1), Port: port})
+	pc, err := net.ListenUDP("udp", &net.UDPAddr{IP: net.IPv4(127, 0, 0, 1)})
 	if err != nil {
 		t.Fatal(err)
 	}
 	t.Cleanup(func() { _ = pc.Close() })
+	port := pc.LocalAddr().(*net.UDPAddr).Port
 	go func() {
 		buf := make([]byte, 1500)
 		for {
