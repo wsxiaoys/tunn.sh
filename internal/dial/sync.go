@@ -27,7 +27,6 @@ import (
 
 	"tunn.sh/internal/env"
 	"tunn.sh/internal/skill"
-	"tunn.sh/internal/updatesig"
 )
 
 // syncSuccess is the cooldown after a successful refresh. Failures back off
@@ -105,10 +104,8 @@ func RunSync(ctx context.Context, cfg SyncConfig) error {
 		return fail(fmt.Errorf("sync: %w", err))
 	}
 	var resp struct {
-		Build   string `json:"build"`
-		Version uint64 `json:"version"`
-		Sig     string `json:"sig"`
-		Skill   string `json:"skill"`
+		Build string `json:"build"`
+		Skill string `json:"skill"`
 	}
 	if err := json.Unmarshal(out, &resp); err != nil {
 		return fail(fmt.Errorf("sync: %w", err))
@@ -126,7 +123,7 @@ func RunSync(ctx context.Context, cfg SyncConfig) error {
 	replaced := false
 	if resp.Build != "" && eligible(dir) {
 		if cur, _ := fileSHA256(bin); cur != resp.Build {
-			if err := downloadBinary(ctx, sshCmd, cfg.Relay, platform, dir, resp.Build, resp.Version, resp.Sig); err != nil {
+			if err := downloadBinary(ctx, sshCmd, cfg.Relay, platform, dir, resp.Build); err != nil {
 				return fail(fmt.Errorf("sync: binary: %w", err))
 			}
 			replaced = true
@@ -289,30 +286,11 @@ func runSSH(ctx context.Context, sshCmd, args []string) ([]byte, error) {
 	return stdout.Bytes(), nil
 }
 
-// preflightTimeout bounds the `tmp version` smoke check.
-const preflightTimeout = 5 * time.Second
-
-// preflightCheck runs the freshly downloaded binary with `version` and requires
-// a zero exit within preflightTimeout, so a corrupt or foreign binary never
-// replaces a working $cache/tunn. A seam for tests.
-var preflightCheck = func(ctx context.Context, path string) error {
-	cctx, cancel := context.WithTimeout(ctx, preflightTimeout)
-	defer cancel()
-	cmd := exec.CommandContext(cctx, path, "version")
-	cmd.Stdout, cmd.Stderr = io.Discard, io.Discard
-	if err := cmd.Run(); err != nil {
-		return fmt.Errorf("pre-flight check failed: %w", err)
-	}
-	return nil
-}
-
 // downloadBinary fetches `ssh [baseArgs] <host> download <platform>` into a
-// unique temp file in dir, verifies its sha256 equals want and its offline
-// Ed25519 signature (verified against the trusted keys when configured, with a
-// strictly increasing version), chmods it 0755, runs the `tmp version`
-// pre-flight check, and only then renames it over <dir>/tunn. On any failure it
-// removes the temp file and leaves the existing binary untouched.
-func downloadBinary(ctx context.Context, sshCmd []string, relay, platform, dir, want string, version uint64, sig string) error {
+// unique temp file in dir, verifies its sha256 equals want, chmods it 0755 and
+// renames it over <dir>/tunn. On a checksum mismatch it removes the temp file
+// and leaves the existing binary untouched.
+func downloadBinary(ctx context.Context, sshCmd []string, relay, platform, dir, want string) error {
 	host, _ := splitRelay(relay)
 	args := append(syncBaseArgs(relay), host, "download", platform)
 	cmd := exec.CommandContext(ctx, sshCmd[0], append(append([]string(nil), sshCmd[1:]...), args...)...)
@@ -343,15 +321,7 @@ func downloadBinary(ctx context.Context, sshCmd []string, relay, platform, dir, 
 		os.Remove(tmp)
 		return errors.New("checksum mismatch for tunn client")
 	}
-	if err := updatesig.VerifyUpdate(platform, want, version, sig); err != nil {
-		os.Remove(tmp)
-		return err
-	}
 	if err := os.Chmod(tmp, 0o755); err != nil {
-		os.Remove(tmp)
-		return err
-	}
-	if err := preflightCheck(ctx, tmp); err != nil {
 		os.Remove(tmp)
 		return err
 	}

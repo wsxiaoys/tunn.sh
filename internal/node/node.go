@@ -27,7 +27,6 @@ import (
 	"tunn.sh/internal/env"
 	"tunn.sh/internal/netwin"
 	"tunn.sh/internal/proto"
-	"tunn.sh/internal/updatesig"
 )
 
 // Config configures a node.
@@ -399,7 +398,7 @@ func handshake(sess *yamux.Session, cfg Config, srv *innerServer, direct *direct
 
 	if upgradeAvailable(cfg, w.Build) && srv.idle() {
 		fmt.Fprintf(cfg.Log, "tunn.sh: the server serves a newer client (%s…); upgrading\n", sumPrefix(w.Build))
-		if err := selfUpgrade(cfg, w.Build, w.BuildVersion, w.BuildSig); err != nil {
+		if err := selfUpgrade(cfg, w.Build); err != nil {
 			fmt.Fprintf(cfg.Log, "tunn.sh: upgrade: %v; will retry on the next connect\n", err)
 		}
 	}
@@ -493,8 +492,7 @@ func upgradeAvailable(cfg Config, build string) bool {
 }
 
 // downloadClient fetches the served client and atomically replaces $cache/tunn,
-// verifying its sha256 against want and its offline Ed25519 signature against
-// the trusted keys (when configured). A seam for tests.
+// verifying its sha256 against want. A seam for tests.
 var downloadClient = downloadSelf
 
 // children is the daemon's table of started-but-not-yet-reaped child processes.
@@ -565,31 +563,14 @@ func reapChildren(timeout time.Duration) {
 	}
 }
 
-// preflightTimeout bounds the `tmp version` smoke check.
-const preflightTimeout = 5 * time.Second
-
-// preflightCheck runs the freshly downloaded binary with `version` and requires
-// a zero exit within preflightTimeout, so a corrupt or foreign binary never
-// replaces a working $cache/tunn. A seam for tests.
-var preflightCheck = func(ctx context.Context, path string) error {
-	cctx, cancel := context.WithTimeout(ctx, preflightTimeout)
-	defer cancel()
-	cmd := exec.CommandContext(cctx, path, "version")
-	cmd.Stdout, cmd.Stderr = io.Discard, io.Discard
-	if err := cmd.Run(); err != nil {
-		return fmt.Errorf("pre-flight check failed: %w", err)
-	}
-	return nil
-}
-
 // selfUpgrade downloads the client the server serves, verifies and atomically
 // replaces $cache/tunn, then re-execs the new binary in place (same PID). Unlike
 // a service-manager restart, syscall.Exec works under systemd, launchd, a
 // detached Setsid launcher, and as container PID 1 alike. On success it never
 // returns; any return is a failure to replace, and the node keeps running on the
 // old build until its next connect.
-func selfUpgrade(cfg Config, build string, version uint64, sig string) error {
-	if err := downloadClient(context.Background(), cfg, build, version, sig); err != nil {
+func selfUpgrade(cfg Config, build string) error {
+	if err := downloadClient(context.Background(), cfg, build); err != nil {
 		return err
 	}
 	// Reap the daemon's children before replacing the image: none of them
@@ -600,20 +581,17 @@ func selfUpgrade(cfg Config, build string, version uint64, sig string) error {
 }
 
 // downloadSelf fetches `ssh <server> download <platform>` into a unique temp
-// file in cfg.CacheDir, verifies its sha256 equals want and its offline Ed25519
-// signature (verified against the trusted keys when configured, with a strictly
-// increasing version), chmods it 0755, runs the `tmp version` pre-flight check,
-// and only then renames it over <cache>/tunn. Any failure removes the temp file
+// file in cfg.CacheDir, verifies its sha256 equals want, chmods it 0755 and
+// renames it over <cache>/tunn. On a checksum mismatch it removes the temp file
 // and leaves the existing binary untouched.
-func downloadSelf(ctx context.Context, cfg Config, want string, version uint64, sig string) error {
+func downloadSelf(ctx context.Context, cfg Config, want string) error {
 	host, port := splitServer(cfg.Server)
 	args := append([]string(nil), cfg.SSH[1:]...)
 	args = append(args, "-T", "-o", "ConnectTimeout=10", "-o", "BatchMode=yes")
 	if port != "" {
 		args = append(args, "-p", port)
 	}
-	platform := runtime.GOOS + "/" + runtime.GOARCH
-	args = append(args, host, "download", platform)
+	args = append(args, host, "download", runtime.GOOS+"/"+runtime.GOARCH)
 	cmd := exec.CommandContext(ctx, cfg.SSH[0], args...)
 	f, err := os.CreateTemp(cfg.CacheDir, "tunn.dl.*")
 	if err != nil {
@@ -642,15 +620,7 @@ func downloadSelf(ctx context.Context, cfg Config, want string, version uint64, 
 		os.Remove(tmp)
 		return errors.New("checksum mismatch for tunn client")
 	}
-	if err := updatesig.VerifyUpdate(platform, want, version, sig); err != nil {
-		os.Remove(tmp)
-		return err
-	}
 	if err := os.Chmod(tmp, 0o755); err != nil {
-		os.Remove(tmp)
-		return err
-	}
-	if err := preflightCheck(ctx, tmp); err != nil {
 		os.Remove(tmp)
 		return err
 	}
