@@ -265,6 +265,7 @@ func (s *session) runPipes(cmd *exec.Cmd) error {
 	if err := cmd.Start(); err != nil {
 		return err
 	}
+	trackChild(cmd)
 	s.mu.Lock()
 	s.cmd = cmd
 	s.mu.Unlock()
@@ -272,7 +273,9 @@ func (s *session) runPipes(cmd *exec.Cmd) error {
 		_, _ = io.Copy(stdin, s.ch)
 		_ = stdin.Close()
 	}()
-	return cmd.Wait()
+	err = cmd.Wait()
+	untrackChild(cmd)
+	return err
 }
 
 func (s *session) runPty(cmd *exec.Cmd, p *ptyRequest) error {
@@ -290,6 +293,7 @@ func (s *session) runPty(cmd *exec.Cmd, p *ptyRequest) error {
 		close(out)
 	}()
 	err = cmd.Wait()
+	untrackChild(cmd)
 	// Drain what the process wrote before exiting, then hang up the PTY.
 	select {
 	case <-out:
@@ -359,6 +363,7 @@ func startPty(cmd *exec.Cmd, ws *pty.Winsize) (*os.File, error) {
 		_ = ptmx.Close()
 		return nil, err
 	}
+	trackChild(cmd)
 	return ptmx, nil
 }
 

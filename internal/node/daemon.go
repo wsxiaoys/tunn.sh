@@ -253,7 +253,10 @@ func (l *daemonLock) release() {
 // re-acquires it here on startup. That leaves a sub-millisecond window in which
 // another instance could win the lock; we accept it, because the exec only
 // happens on self-upgrade and the loser exits cleanly with DaemonRunningError
-// instead of running a duplicate.
+// instead of running a duplicate. It also strands a child process: one still
+// running across the exec loses the only *exec.Cmd that could ever wait on it
+// in the new image, so selfUpgrade reaps every tracked child before execing
+// (see the child table in node.go).
 func lockDaemon(state string) (*daemonLock, error) {
 	if err := os.MkdirAll(state, 0o755); err != nil {
 		return nil, err
