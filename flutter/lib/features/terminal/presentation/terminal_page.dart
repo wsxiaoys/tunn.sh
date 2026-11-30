@@ -574,12 +574,6 @@ class _ComposeInputBarState extends State<_ComposeInputBar> {
                     tooltip: 'Send',
                     onPressed: _send,
                   ),
-                  IconButton(
-                    icon: const Icon(Icons.keyboard_hide_rounded),
-                    tooltip: 'Hide keyboard',
-                    onPressed: () =>
-                        FocusManager.instance.primaryFocus?.unfocus(),
-                  ),
                 ],
               ),
             ),

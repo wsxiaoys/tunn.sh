@@ -74,11 +74,21 @@ class RoomController extends ChangeNotifier {
     notifyListeners();
 
     _relay = await _repository.loadRelay();
-    _identity = await _repository.loadIdentity();
-    _identity ??= await _repository.createIdentity();
-    if (!await _repository.loadPaired()) {
-      _status = RoomStatus.needsSetup;
-      notifyListeners();
+    final existing = await _repository.loadIdentity();
+    _identity = existing ?? await _repository.createIdentity();
+    final paired = await _repository.loadPaired();
+    if (!paired) {
+      // A brand-new key cannot be enrolled yet; go straight to onboarding.
+      if (existing == null) {
+        _status = RoomStatus.needsSetup;
+        notifyListeners();
+        return;
+      }
+      // On iOS, reinstalling the app wipes Application Support (prefs.json)
+      // while the Keychain retains the enrolled identity. Probe the relay
+      // once before falling back to onboarding so an already-enrolled device
+      // does not flash "Add this public key to your room".
+      await _refresh(fallbackToOnboardingOnDenial: true);
       return;
     }
     await _refresh();
@@ -130,7 +140,7 @@ class RoomController extends ChangeNotifier {
     }
   }
 
-  Future<void> _refresh() async {
+  Future<void> _refresh({bool fallbackToOnboardingOnDenial = false}) async {
     final identity = _identity;
     if (identity == null) {
       _status = RoomStatus.needsSetup;
@@ -145,11 +155,19 @@ class RoomController extends ChangeNotifier {
       _status = RoomStatus.ready;
       await _repository.savePaired(true);
     } on AppFailure catch (failure) {
-      _errorMessage = failure.toString();
-      _status = RoomStatus.error;
+      if (fallbackToOnboardingOnDenial) {
+        _status = RoomStatus.needsSetup;
+      } else {
+        _errorMessage = failure.toString();
+        _status = RoomStatus.error;
+      }
     } catch (error) {
-      _errorMessage = error.toString();
-      _status = RoomStatus.error;
+      if (fallbackToOnboardingOnDenial) {
+        _status = RoomStatus.needsSetup;
+      } else {
+        _errorMessage = error.toString();
+        _status = RoomStatus.error;
+      }
     }
     notifyListeners();
   }

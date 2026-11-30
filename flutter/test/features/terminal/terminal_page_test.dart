@@ -116,6 +116,9 @@ void main() {
   testWidgets('Hide keyboard and tapping the terminal dismiss focus', (
     tester,
   ) async {
+    tester.view.viewInsets = const FakeViewPadding(bottom: 300);
+    addTearDown(tester.view.resetViewInsets);
+
     await pumpInputLineTerminal(tester);
 
     await tester.enterText(find.byType(TextField), 'hi');
@@ -125,6 +128,7 @@ void main() {
         .focusNode!;
     expect(fieldNode.hasFocus, isTrue);
 
+    expect(find.byTooltip('Hide keyboard'), findsOneWidget);
     await tester.tap(find.byTooltip('Hide keyboard'));
     await tester.pump();
     expect(fieldNode.hasFocus, isFalse);
