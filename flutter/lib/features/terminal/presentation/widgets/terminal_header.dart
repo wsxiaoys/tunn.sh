@@ -84,7 +84,9 @@ class TerminalHeader extends StatelessWidget {
 String tunnelRouteLabel(TunnelRoute route) {
   final base = switch (route.kind) {
     TunnelRouteKind.direct => 'Direct',
-    TunnelRouteKind.directWan => 'Hole-punch',
+    // A WAN hole-punched link is still a direct link to the user, so it folds
+    // into the same label; only the transport underneath differs.
+    TunnelRouteKind.directWan => 'Direct',
     TunnelRouteKind.peerRelay => 'Peer relay',
     TunnelRouteKind.relay => 'Relay',
     // An unknown kind is a vocabulary the client does not know yet; show it

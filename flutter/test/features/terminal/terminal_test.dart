@@ -2092,7 +2092,7 @@ void main() {
         tunnelRouteLabel(
           const TunnelRoute(kind: TunnelRouteKind.directWan, rtt: Duration.zero),
         ),
-        'Hole-punch',
+        'Direct',
       );
       expect(
         tunnelRouteLabel(
