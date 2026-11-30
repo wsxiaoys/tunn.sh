@@ -158,6 +158,12 @@ class _TerminalSurfaceState extends State<TerminalSurface> {
 
   @override
   Widget build(BuildContext context) {
+    final terminalTheme = widget.palette.terminalThemeFor(widget.brightness);
+    // Keep the terminal's reported colors in sync so OSC 10 / OSC 11 queries
+    // from remote programs match what is on screen.
+    widget.session.terminal
+      ..foregroundColor = terminalTheme.foreground
+      ..backgroundColor = terminalTheme.background;
     return ClipRect(
       child: Listener(
         behavior: HitTestBehavior.translucent,
@@ -178,7 +184,7 @@ class _TerminalSurfaceState extends State<TerminalSurface> {
                   : (_, _) => widget.onTapTerminal!(),
               deleteDetection: true,
               keyboardType: TextInputType.visiblePassword,
-              theme: widget.palette.terminalThemeFor(widget.brightness),
+              theme: terminalTheme,
               textStyle: TerminalStyle(
                 fontFamily: widget.fontFamily,
                 fontSize: widget.fontSize,

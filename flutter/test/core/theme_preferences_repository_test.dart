@@ -150,24 +150,24 @@ void main() {
     });
 
     test(
-      'defaults terminal mouse input off and persists when enabled',
+      'defaults terminal mouse input on and persists when disabled',
       () async {
         final storage = MemoryKvStore();
         final repository = ThemePreferencesRepository(storage);
 
         final defaults = await repository.load();
-        expect(defaults.terminalMouseInput, isFalse);
+        expect(defaults.terminalMouseInput, isTrue);
 
         await repository.save(
           const ThemePreferences(
             themeMode: ThemeMode.dark,
             palette: AppPalette.synthwave,
-            terminalMouseInput: true,
+            terminalMouseInput: false,
           ),
         );
 
         final preferences = await repository.load();
-        expect(preferences.terminalMouseInput, isTrue);
+        expect(preferences.terminalMouseInput, isFalse);
       },
     );
 
