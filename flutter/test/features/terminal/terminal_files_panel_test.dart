@@ -157,6 +157,27 @@ void main() {
       expect(session.sent, ["'/home/u/my project' "]);
     });
 
+    testWidgets('the hidden-files toggle lines up with the row actions', (
+      tester,
+    ) async {
+      final sftp = _FakeSftp(
+        home: '/home/u',
+        tree: {
+          '/home/u': [_dir('/home/u/project', 'project')],
+        },
+      );
+      final session = _FakeFilesSession(sftp: sftp, cwdValue: '/home/u');
+      addTearDown(session.dispose);
+
+      await _pumpPanel(tester, session: session);
+
+      final eye = tester.getCenter(
+        find.byIcon(Icons.visibility_off_rounded),
+      );
+      final insert = tester.getCenter(find.byIcon(Icons.input_rounded).first);
+      expect((eye.dx - insert.dx).abs(), lessThan(0.5));
+    });
+
     testWidgets('keeps the shared sftp open across panel opens and closes', (
       tester,
     ) async {
