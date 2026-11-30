@@ -39,7 +39,6 @@ func Install(content string) error {
 	}
 	for _, dir := range []string{
 		filepath.Join(home, ".claude", "skills", "tunn"),
-		filepath.Join(home, ".config", "opencode", "skills", "tunn"),
 	} {
 		// Only touch an agent that is actually installed (its config dir
 		// exists); otherwise leave the user's home alone.
@@ -124,7 +123,7 @@ const snippetDelim = "TUNN_SKILL"
 
 // Snippet is a self-contained POSIX sh program that installs the room's agent
 // skill: it writes ~/.agents/skills/tunn/SKILL.md and links it into each
-// coding agent that is actually installed (~/.claude, ~/.config/opencode),
+// coding agent that is actually installed (~/.claude),
 // preferring a symlink and falling back to a copy — the same rules as the
 // node's Go writer (internal/node). It needs no tunn binary: the caller pipes
 // it to its own shell (`ssh tunn.sh skill | sh`). It is idempotent.
@@ -142,7 +141,7 @@ mv "$tmp" "$main/SKILL.md"
 # Link the skill into each coding agent that is actually installed (its config
 # dir exists); an absent agent's home is left alone. A symlink keeps the two in
 # step; where symlinks are unavailable a copy stands in.
-for spec in ".claude:../../.agents/skills/tunn" ".config/opencode:../../../.agents/skills/tunn"; do
+for spec in ".claude:../../.agents/skills/tunn"; do
   agent=${spec%%:*}
   rel=${spec#*:}
   [ -d "$HOME/$agent" ] || continue

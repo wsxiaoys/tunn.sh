@@ -4,6 +4,7 @@ import (
 	"os"
 	"os/exec"
 	"path/filepath"
+	"slices"
 	"strings"
 	"testing"
 )
@@ -75,12 +76,44 @@ func TestSnippet(t *testing.T) {
 	if _, err := os.Stat(filepath.Join(link, "SKILL.md")); err != nil {
 		t.Errorf("%s does not resolve to the skill: %v", link, err)
 	}
-	// An agent that is not installed gets no link and no directory.
-	if _, err := os.Lstat(filepath.Join(home, ".config", "opencode")); !os.IsNotExist(err) {
-		t.Errorf("snippet created an absent agent's dir: %v", err)
+	// Only the shared skill and the installed agent's link are created; no
+	// other agent's home is touched.
+	if got := tunnEntries(t, home); !slices.Equal(got, wantTunn) {
+		t.Errorf("skill entries = %v, want %v (shared write + .claude link only)", got, wantTunn)
 	}
 	// Idempotent.
 	run()
+}
+
+// wantTunn is the set of skill entries the installer must create under HOME:
+// the shared cross-agent skill and the link for an installed coding agent.
+var wantTunn = []string{".agents/skills/tunn", ".claude/skills/tunn"}
+
+// tunnEntries returns every entry (directory or symlink) named "tunn" under
+// home, as slash paths relative to home, sorted. The installer must create
+// exactly wantTunn; anything more means it touched a home it should not have.
+func tunnEntries(t *testing.T, home string) []string {
+	t.Helper()
+	var got []string
+	err := filepath.WalkDir(home, func(path string, d os.DirEntry, err error) error {
+		if err != nil {
+			return err
+		}
+		if d.Name() != "tunn" {
+			return nil
+		}
+		rel, err := filepath.Rel(home, path)
+		if err != nil {
+			return err
+		}
+		got = append(got, filepath.ToSlash(rel))
+		return nil
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	slices.Sort(got)
+	return got
 }
 
 // Install writes the main file atomically (no leftover temp files), links
@@ -109,8 +142,8 @@ func TestInstall(t *testing.T) {
 	} else if !strings.HasPrefix(target, "..") {
 		t.Errorf("%s target %q is not relative", link, target)
 	}
-	if _, err := os.Lstat(filepath.Join(home, ".config", "opencode")); !os.IsNotExist(err) {
-		t.Errorf("Install created an absent agent's dir: %v", err)
+	if got := tunnEntries(t, home); !slices.Equal(got, wantTunn) {
+		t.Errorf("skill entries = %v, want %v (shared write + .claude link only)", got, wantTunn)
 	}
 	// No leftover temp file from the atomic write.
 	entries, err := os.ReadDir(mainDir)
