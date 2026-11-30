@@ -8,6 +8,7 @@ import (
 	"errors"
 	"fmt"
 	"io"
+	"os"
 	"os/exec"
 	"strings"
 	"sync"
@@ -278,33 +279,42 @@ func (t *sshCLI) DialRelay(ctx context.Context) (duplex, error) {
 	if err != nil {
 		return nil, err
 	}
-	stdout, err := cmd.StdoutPipe()
+	// An explicit os.Pipe, not cmd.StdoutPipe: StdoutPipe's contract forbids
+	// calling Wait before all reads complete, and a short-lived `ssh -W` (its
+	// remote side closes at once) exits while the caller is still draining, so a
+	// background Wait would close the read end under the reader — surfacing as
+	// "read |0: file already closed". With cmd.Stdout set to our own write end,
+	// Wait only reaps the child and never touches pr; we close pr in Close.
+	pr, pw, err := os.Pipe()
 	if err != nil {
 		return nil, err
 	}
+	cmd.Stdout = pw
 	var errb bytes.Buffer
 	cmd.Stderr = &errb
 	if err := cmd.Start(); err != nil {
+		_ = pr.Close()
+		_ = pw.Close()
 		return nil, err
 	}
+	// Close the parent's copy of the write end so pr reads EOF once the child
+	// exits (the child holds its own dup of the descriptor).
+	_ = pw.Close()
 	// Always reap the child so a killed loser does not linger as a zombie for
 	// the lifetime of a long-lived direct session.
 	go func() { _ = cmd.Wait() }()
 	p := &process{cmd: cmd}
-	br := bufio.NewReader(stdout)
+	br := bufio.NewReader(pr)
 	if !t.resumeFallback {
-		if f, ok := stdout.(interface{ SetReadDeadline(time.Time) error }); ok {
-			_ = f.SetReadDeadline(time.Now().Add(relayStartTimeout))
-		}
+		_ = pr.SetReadDeadline(time.Now().Add(relayStartTimeout))
 		if _, err := br.Peek(1); err != nil {
 			p.Kill()
+			_ = pr.Close()
 			return nil, err
 		}
-		if f, ok := stdout.(interface{ SetReadDeadline(time.Time) error }); ok {
-			_ = f.SetReadDeadline(time.Time{})
-		}
+		_ = pr.SetReadDeadline(time.Time{})
 	}
-	return &relayPipe{br: br, w: stdin, rd: stdout, proc: p}, nil
+	return &relayPipe{br: br, w: stdin, rd: pr, proc: p}, nil
 }
 
 // baseArgs builds the common ssh flags shared by punch and the relay fallback,
@@ -411,17 +421,24 @@ func (t *sshCLI) DialDiag(ctx context.Context) (DiagStream, error) {
 	if err != nil {
 		return nil, err
 	}
-	stdout, err := cmd.StdoutPipe()
+	// An explicit os.Pipe (not cmd.StdoutPipe) so a background Wait only reaps
+	// the child and never closes the read end under an in-flight Read; see
+	// DialRelay. pr is closed by diagProcess.Close.
+	pr, pw, err := os.Pipe()
 	if err != nil {
 		return nil, err
 	}
+	cmd.Stdout = pw
 	errb := &syncBuffer{}
 	cmd.Stderr = errb
 	if err := cmd.Start(); err != nil {
+		_ = pr.Close()
+		_ = pw.Close()
 		return nil, err
 	}
+	_ = pw.Close()
 	go func() { _ = cmd.Wait() }()
-	return &diagProcess{stdin: stdin, stdout: stdout, errb: errb, proc: &process{cmd: cmd}}, nil
+	return &diagProcess{stdin: stdin, stdout: pr, errb: errb, proc: &process{cmd: cmd}}, nil
 }
 
 // diagProcess is the desktop central-relay diagnostic stream: the `ssh <relay>
@@ -439,6 +456,9 @@ func (d *diagProcess) CloseWrite() error           { return d.stdin.Close() }
 func (d *diagProcess) Close() error {
 	err := d.stdin.Close()
 	d.proc.Kill()
+	if d.stdout != nil {
+		_ = d.stdout.Close()
+	}
 	return err
 }
 func (d *diagProcess) Reason() string { return strings.TrimSpace(d.errb.String()) }
