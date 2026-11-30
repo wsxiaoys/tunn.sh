@@ -44,6 +44,26 @@ void main() {
     expect(client.fetchCount, 1);
   });
 
+  test('a reinstall with an existing Keychain identity auto-connects', () async {
+    final repository = InMemoryRoomRepository(paired: false);
+    await repository.createIdentity();
+    final client = FakeRoomClient(
+      info: const RoomInfo(
+        room: 'ab12',
+        self: 'meng',
+        admin: true,
+        nodes: [RoomNode(name: 'laptop', online: true)],
+      ),
+    );
+    final controller = build(repository, client);
+
+    await controller.init();
+
+    expect(controller.status, RoomStatus.ready);
+    expect(await repository.loadPaired(), isTrue);
+    expect(client.fetchCount, 1);
+  });
+
   test('connecting after onboarding stores the paired flag', () async {
     final repository = InMemoryRoomRepository();
     final controller = build(repository, FakeRoomClient());

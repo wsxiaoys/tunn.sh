@@ -54,9 +54,13 @@ class Dartssh2RoomClient implements RoomClient {
       );
 
       final session = await client.execute('info --json');
-      final output = await _drain(session.stdout);
+      final streams = await Future.wait([
+        _drain(session.stdout),
+        _drain(session.stderr),
+      ]);
       await session.done;
-      final errorOutput = await _drain(session.stderr);
+      final output = streams[0];
+      final errorOutput = streams[1];
       final code = session.exitCode;
 
       if (code != 0) {
