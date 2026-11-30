@@ -128,11 +128,16 @@ type Config struct {
 	// ~/.cache/tunn.sh). Tests set it to keep the cache isolated; production
 	// leaves it empty. See natcache.go.
 	NATCachePath string
-	Log          io.Writer
-	Stdin        io.Reader // default os.Stdin (set by cmd/tunn)
-	Stdout       io.Writer // default os.Stdout (set by cmd/tunn)
-	HeadStart    time.Duration
-	WanWindow    time.Duration
+	// PeerCachePath overrides the local peer cache file ("" =
+	// $TUNN_CACHE/peercache.json, falling back to $XDG_CACHE_HOME/tunn.sh or
+	// ~/.cache/tunn.sh). Tests set it to keep the cache isolated; production
+	// leaves it empty. See peercache.go.
+	PeerCachePath string
+	Log           io.Writer
+	Stdin         io.Reader // default os.Stdin (set by cmd/tunn)
+	Stdout        io.Writer // default os.Stdout (set by cmd/tunn)
+	HeadStart     time.Duration
+	WanWindow     time.Duration
 	// PeerRelayWindow is how long the in-room peer-relay stage gets before the
 	// central relay fallback starts (0 = DefaultPeerRelayWindow).
 	PeerRelayWindow time.Duration
@@ -219,6 +224,9 @@ type runner struct {
 	stunPC *stunConn
 	stunCh chan datagram
 	tr     *quic.Transport
+	// waiter signals a route's goroutine when the node's direct PunchPing
+	// arrives on the shared socket, before the relay's PunchResp returns.
+	waiter punchWaiter
 	tlsx   *tls.Config
 	// dialFn overrides the QUIC dial in probeQUIC; nil uses tr.Dial. It exists
 	// so a test can inject a slow handshake and pin the RTT measurement window
@@ -258,6 +266,10 @@ type runner struct {
 	// outage, or the caller having been revoked) rather than retrying the relay
 	// until the grace window expires.
 	lastPeer peer
+	// earlyW is a winner learnPeer established from the local peer cache: the
+	// node's direct PunchPing proved the path open before the relay's PunchResp
+	// returned. run() takes it and skips the race; nil otherwise.
+	earlyW *winner
 	// srflx is the caller's own server-reflexive mapping (nil when absent or
 	// symmetric), learned with the punch, so the peer-relay signaling can offer
 	// it to the server for ranking and to R for its punch spray.
@@ -410,6 +422,18 @@ func (r *runner) run(ctx context.Context) error {
 		r.tlsx = pinTLSDirect(p.hostPub, r.token, r.directFlags())
 	}
 
+	// A peer-cache hit may have established the direct link already, from the
+	// node's PunchPing rather than the relay's PunchResp; use it and skip the
+	// race entirely.
+	if w := r.takeEarlyWinner(); w != nil {
+		r.dbg("%s link (early punch)", w.kind)
+		r.reportRoute(w)
+		if r.resumeMode {
+			return r.pipeResume(ctx, w)
+		}
+		return r.pipe(w)
+	}
+
 	w, err := r.race(ctx, p)
 	if err != nil {
 		return err
@@ -446,9 +470,11 @@ func (r *runner) bind() (net.PacketConn, error) {
 
 // readNonQUIC drains the datagrams quic.Transport classifies as non-QUIC (both
 // leading bits of the first byte clear), forwarding STUN replies to the STUN
-// client view. A punch pong from the node needs no handling — the caller only
-// needs the probes it sends out, which open its own NAT pinhole — so a
-// non-STUN datagram is dropped.
+// client view. A punch probe is the node's direct-path proof: it wakes the
+// watcher registered for that token (so a route can dial without waiting for the
+// relay's PunchResp) and, for a Ping, answers with a Pong so the node stops
+// spraying early. An unregistered token is ignored — a probe the caller never
+// asked for must not draw a reply.
 func (r *runner) readNonQUIC(ctx context.Context) {
 	buf := make([]byte, 65535)
 	for {
@@ -456,13 +482,24 @@ func (r *runner) readNonQUIC(ctx context.Context) {
 		if err != nil {
 			return
 		}
-		if !stun.IsPacket(buf[:n]) {
+		b := buf[:n]
+		if proto.IsPunchProbe(b) {
+			tok := proto.PunchToken(b)
+			if tok == "" || !r.waiter.signalPunch(tok) {
+				continue
+			}
+			if proto.PunchKind(b) == proto.PunchKindPing {
+				_, _ = r.tr.WriteTo(proto.EncodePunchProbe(proto.PunchKindPong, tok), addr)
+			}
 			continue
 		}
-		b := make([]byte, n)
-		copy(b, buf[:n])
+		if !stun.IsPacket(b) {
+			continue
+		}
+		cb := make([]byte, n)
+		copy(cb, b)
 		select {
-		case r.stunCh <- datagram{data: b, addr: addr}:
+		case r.stunCh <- datagram{data: cb, addr: addr}:
 		default:
 		}
 	}
@@ -473,6 +510,13 @@ func (r *runner) readNonQUIC(ctx context.Context) {
 // learnPeer runs the punch signaling over the relay and gathers the caller's
 // own srflx in parallel, returning the node's endpoint. Any failure means "no
 // direct link" and the race falls back to the relay.
+//
+// On a local peer-cache hit it additionally sprays the cached srflx candidates
+// and races them as soon as the node's direct PunchPing arrives — before the
+// relay's PunchResp returns — handing that winner to run() through r.earlyW. The
+// PunchResp is still read (in the background once an early winner lands) to
+// refresh the cache, and a stale cached candidate or rotated host key degrades
+// harmlessly to the fresh PunchResp.
 func (r *runner) learnPeer(ctx context.Context) (peer, error) {
 	// Start ssh (ControlMaster + punch stream) first so its handshake overlaps
 	// the local STUN gather.
@@ -480,27 +524,121 @@ func (r *runner) learnPeer(ctx context.Context) (peer, error) {
 	if err != nil {
 		return peer{}, err
 	}
-	defer pch.Close()
 	srflx, symmetric := r.gatherStun(ctx)
 	r.srflx = srflx
-	resp, err := pch.Exchange(proto.PunchReq{Token: r.token, Candidates: r.callerCandidates(srflx)})
-	if err != nil {
-		return peer{}, err
+
+	cache := r.peerCache()
+	key := r.peerCacheKey()
+	var cached peer
+	hit := false
+	// A cached hint is only usable when the caller itself has a non-symmetric
+	// srflx (WAN punching is meaningful) and the entry names a srflx candidate
+	// with a parseable host key.
+	if cache != nil && !symmetric && srflx != nil {
+		if e, ok := cache.get(key, time.Now()); ok && usablePeerCacheEntry(e) {
+			if pub, err := parseHostKey(e.HostKey); err == nil {
+				cached = peer{cands: candidatesOfType(e.Candidates, "srflx"), hostPub: pub, wan: true, resume: e.Resume}
+				hit = true
+			}
+		}
 	}
-	if !resp.OK {
-		msg := resp.Error
+
+	earlyCtx, earlyCancel := context.WithCancel(ctx)
+	defer earlyCancel()
+	var earlyCh chan *winner
+	if hit {
+		seen := r.watchPunch(r.token)
+		defer r.unwatchPunch(r.token)
+		r.launchSpray(ctx, cached.cands, r.token, r.wanWindow())
+		// Resume mode is initialized from the cached hint so the early dial's TLS
+		// carries the right flags; a fresh PunchResp refreshes it below.
+		r.resumeMode = cached.resume && env.Bool("TUNN_RESUME", true)
+		earlyCh = make(chan *winner, 1)
+		go func() { earlyCh <- r.earlyDirectRace(earlyCtx, cached.cands, cached.hostPub, r.token, seen) }()
+	}
+
+	// The punch exchange runs in its own goroutine so a cached-candidate win can
+	// pre-empt the relay round trip.
+	ech := make(chan punchResult, 1)
+	go func() {
+		resp, err := pch.Exchange(proto.PunchReq{Token: r.token, Candidates: r.callerCandidates(srflx)})
+		ech <- punchResult{resp: resp, err: err}
+	}()
+
+	var res punchResult
+	if hit {
+		select {
+		case w := <-earlyCh:
+			if w != nil {
+				// The direct path was proven before the relay answered: hand the
+				// winner to run() and let the punch finish in the background to
+				// refresh the cache.
+				r.earlyW = w
+				go func() {
+					if r := <-ech; r.err == nil && r.resp.OK && cache != nil {
+						cache.put(key, peerCacheEntry{Candidates: r.resp.Candidates, HostKey: r.resp.HostKey, Resume: r.resp.Resume})
+					}
+					_ = pch.Close()
+				}()
+				return cached, nil
+			}
+			res = <-ech
+		case res = <-ech:
+			// If earlyCh already completed at the same instant, take its winner
+			// (it already consumed r.token on the node) rather than leaking it.
+			select {
+			case w := <-earlyCh:
+				if w != nil {
+					if res.err == nil && res.resp.OK {
+						if cache != nil {
+							cache.put(key, peerCacheEntry{Candidates: res.resp.Candidates, HostKey: res.resp.HostKey, Resume: res.resp.Resume})
+						}
+						r.earlyW = w
+						_ = pch.Close()
+						return cached, nil
+					}
+					_ = w.rw.Close()
+				}
+			default:
+				earlyCancel()
+				go func() {
+					if w := <-earlyCh; w != nil {
+						_ = w.rw.Close()
+					}
+				}()
+			}
+		}
+	} else {
+		res = <-ech
+	}
+	_ = pch.Close()
+	if res.err != nil {
+		return peer{}, res.err
+	}
+	if !res.resp.OK {
+		msg := res.resp.Error
 		if msg == "" {
 			msg = "punch refused"
 		}
 		return peer{}, errors.New(msg)
 	}
-	pub, err := parseHostKey(resp.HostKey)
+	pub, err := parseHostKey(res.resp.HostKey)
 	if err != nil {
 		return peer{}, fmt.Errorf("punch host key: %w", err)
 	}
-	p := peer{cands: resp.Candidates, hostPub: pub, resume: resp.Resume}
-	p.wan = !symmetric && srflx != nil && hasCandidateType(resp.Candidates, "srflx")
+	p := peer{cands: res.resp.Candidates, hostPub: pub, resume: res.resp.Resume}
+	p.wan = !symmetric && srflx != nil && hasCandidateType(res.resp.Candidates, "srflx")
+	if cache != nil {
+		cache.put(key, peerCacheEntry{Candidates: res.resp.Candidates, HostKey: res.resp.HostKey, Resume: res.resp.Resume})
+	}
 	return p, nil
+}
+
+// punchResult is one PunchResp (or its transport error), delivered on a channel
+// so the exchange can overlap the early dial.
+type punchResult struct {
+	resp proto.PunchResp
+	err  error
 }
 
 // resolveUDPPair resolves the primary and secondary STUN UDP addresses
@@ -922,14 +1060,38 @@ func (r *runner) dialQUIC(ctx context.Context, addr net.Addr, tlsx *tls.Config, 
 // stream as a winner.
 func (r *runner) probeQUIC(ctx context.Context, a *attempt, c proto.Candidate, kind string, ch chan<- *winner, token string, tlsx *tls.Config) {
 	defer r.count.finish()
-	if r.tr == nil || tlsx == nil {
-		r.dbg("probe %s: no transport", c.Host)
-		return
-	}
-	addr, err := net.ResolveUDPAddr("udp", net.JoinHostPort(c.Host, strconv.Itoa(c.Port)))
+	w, err := r.dialWinner(ctx, c, kind, token, tlsx, func(qc *quic.Conn) { a.quic.Store(qc) })
 	if err != nil {
 		r.dbg("probe %s: %v", c.Host, err)
 		return
+	}
+	if r.chosen.Load() != nil {
+		_ = w.rw.Close()
+		return
+	}
+	if !r.chosen.CompareAndSwap(nil, w) {
+		_ = w.rw.Close()
+		return
+	}
+	a.w.Store(w)
+	ch <- w
+}
+
+// dialWinner dials one candidate over QUIC, pins the node's host key, exchanges
+// the direct-link preface, and returns the ready winner. On a rung-3 leg the
+// handshake IS the connect (the token and flags ride the TLS ClientHello), so its
+// duration is the path's direct RTT sample; on rung 2 the preface round trip is.
+// onConn, when non-nil, receives the raw QUIC connection as soon as the handshake
+// completes, so a caller racing many candidates can tear down a loser still
+// blocked in the preface. Callers own the returned winner and must close it on a
+// loss.
+func (r *runner) dialWinner(ctx context.Context, c proto.Candidate, kind, token string, tlsx *tls.Config, onConn func(*quic.Conn)) (*winner, error) {
+	if r.tr == nil || tlsx == nil {
+		return nil, errors.New("no transport")
+	}
+	addr, err := net.ResolveUDPAddr("udp", net.JoinHostPort(c.Host, strconv.Itoa(c.Port)))
+	if err != nil {
+		return nil, err
 	}
 	// dialStart marks the start of the QUIC handshake. On a rung-3 direct leg
 	// the handshake IS the connect — the token and flags ride it — so its
@@ -938,43 +1100,31 @@ func (r *runner) probeQUIC(ctx context.Context, a *attempt, c proto.Candidate, k
 	dialStart := time.Now()
 	qconn, err := r.dialQUIC(ctx, addr, tlsx, quicConfig())
 	if err != nil {
-		r.dbg("probe %s: dial: %v", c.Host, err)
-		return
+		return nil, err
 	}
-	a.quic.Store(qconn)
-	if r.chosen.Load() != nil {
-		_ = qconn.CloseWithError(0, "")
-		return
+	if onConn != nil {
+		onConn(qconn)
 	}
 	if qconn.ConnectionState().TLS.NegotiatedProtocol == proto.DirectALPN3 {
 		// Rung 3: the node already authenticated the token during the TLS
 		// handshake, so there is no preface to write. Open the stream (local,
-		// 0-RTT) and offer it; rtt is the bare handshake.
+		// 0-RTT) and return it; rtt is the bare handshake.
 		rtt := time.Since(dialStart)
 		sctx, cancel := context.WithTimeout(ctx, prefaceTimeout)
 		st, err := qconn.OpenStreamSync(sctx)
 		cancel()
 		if err != nil {
-			r.dbg("probe %s: open stream: %v", c.Host, err)
 			_ = qconn.CloseWithError(0, "")
-			return
+			return nil, err
 		}
-		w := &winner{kind: kind, rw: &quicPipe{st: st, conn: qconn}, rtt: rtt}
-		if !r.chosen.CompareAndSwap(nil, w) {
-			_ = w.rw.Close()
-			return
-		}
-		a.w.Store(w)
-		ch <- w
-		return
+		return &winner{kind: kind, rw: &quicPipe{st: st, conn: qconn}, rtt: rtt}, nil
 	}
 	sctx, cancel := context.WithTimeout(ctx, prefaceTimeout)
 	st, err := qconn.OpenStreamSync(sctx)
 	cancel()
 	if err != nil {
-		r.dbg("probe %s: open stream: %v", c.Host, err)
 		_ = qconn.CloseWithError(0, "")
-		return
+		return nil, err
 	}
 	_ = st.SetDeadline(time.Now().Add(prefaceTimeout))
 	// Time only the preface exchange, not the handshake before it. On a direct
@@ -986,25 +1136,62 @@ func (r *runner) probeQUIC(ctx context.Context, a *attempt, c proto.Candidate, k
 	// RTT. Either way it is comparable to the relay's 1-RTT resume PING/PONG.
 	start := time.Now()
 	if err := proto.WriteDirectHello(st, token, r.directFlags()); err != nil {
-		r.dbg("probe %s: hello: %v", c.Host, err)
 		_ = st.Close()
 		_ = qconn.CloseWithError(0, "")
-		return
+		return nil, err
 	}
 	if _, err := proto.ReadDirectAck(st); err != nil {
-		r.dbg("probe %s: ack: %v", c.Host, err)
 		_ = st.Close()
 		_ = qconn.CloseWithError(0, "")
-		return
+		return nil, err
 	}
 	_ = st.SetDeadline(time.Time{})
-	w := &winner{kind: kind, rw: &quicPipe{st: st, conn: qconn}, rtt: time.Since(start)}
-	if !r.chosen.CompareAndSwap(nil, w) {
-		_ = w.rw.Close()
-		return
+	return &winner{kind: kind, rw: &quicPipe{st: st, conn: qconn}, rtt: time.Since(start)}, nil
+}
+
+// earlyDirectRace races the cached WAN candidates for one punch token, gated on
+// seen (the node's direct PunchPing, proof both pinholes are open) so the dial
+// starts with no QUIC Initial PTO loss. It returns the first winner, closing the
+// losers; losers and losing candidates are torn down on return. It is isolated
+// from the runner's main race state (chosen/attempts/count) because it may
+// complete before run() decides whether to race at all.
+func (r *runner) earlyDirectRace(ctx context.Context, cands []proto.Candidate, pub ed25519.PublicKey, tok string, seen <-chan struct{}) *winner {
+	select {
+	case <-seen:
+	case <-ctx.Done():
+		return nil
 	}
-	a.w.Store(w)
-	ch <- w
+	if len(cands) == 0 {
+		return nil
+	}
+	tlsx := pinTLSDirect(pub, tok, r.directFlags())
+	rctx, cancel := context.WithCancel(ctx)
+	defer cancel()
+	ch := make(chan *winner, len(cands))
+	for _, c := range cands {
+		go func(c proto.Candidate) {
+			w, err := r.dialWinner(rctx, c, "direct-wan", tok, tlsx, nil)
+			if err != nil {
+				ch <- nil
+				return
+			}
+			ch <- w
+		}(c)
+	}
+	var first *winner
+	for i := 0; i < len(cands); i++ {
+		w := <-ch
+		if w == nil {
+			continue
+		}
+		if first == nil {
+			first = w
+			cancel() // stop the remaining candidates once one wins
+			continue
+		}
+		_ = w.rw.Close()
+	}
+	return first
 }
 
 // dbg logs a diagnostic when TUNN_DEBUG is true (never on stdout).
@@ -1271,6 +1458,14 @@ func (r *runner) redial(ctx context.Context) (net.Conn, error) {
 	if p.hostPub != nil {
 		r.tlsx = pinTLSDirect(p.hostPub, r.token, r.directFlags())
 	}
+	// A peer-cache hit may have reestablished the direct link from the node's
+	// PunchPing before the relay's PunchResp; use it and skip the race.
+	if w := r.takeEarlyWinner(); w != nil {
+		r.dbg("resume: reattached over %s (early punch)", w.kind)
+		r.setPathTier(tierForKind(w.kind))
+		r.kickUpgrade()
+		return newTransportConn(w.rw), nil
+	}
 	w, err := r.race(ctx, p)
 	if err != nil {
 		return nil, err
@@ -1292,7 +1487,19 @@ func (r *runner) resetRace() {
 	r.attempts = nil
 	r.mu.Unlock()
 	r.chosen.Store(nil)
+	r.earlyW = nil
 	r.count.reset()
+}
+
+// takeEarlyWinner returns and clears any winner learnPeer established from the
+// local peer cache, recording it as the chosen path.
+func (r *runner) takeEarlyWinner() *winner {
+	w := r.earlyW
+	r.earlyW = nil
+	if w != nil {
+		r.chosen.Store(w)
+	}
+	return w
 }
 
 // ── ssh arguments ───────────────────────────────────────────────────────────

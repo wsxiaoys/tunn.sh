@@ -19,6 +19,7 @@ package dial
 
 import (
 	"context"
+	"crypto/ed25519"
 	"crypto/tls"
 	"encoding/json"
 	"errors"
@@ -174,6 +175,9 @@ type pinger struct {
 	tr     *quic.Transport
 	stunPC *stunConn
 	stunCh chan datagram
+	// waiter signals a route's goroutine when the node's direct PunchPing
+	// arrives on the shared socket, before the relay's PunchResp returns.
+	waiter punchWaiter
 	closed chan struct{}
 	logMu  sync.Mutex
 }
@@ -350,8 +354,11 @@ func (p *pinger) bind() (net.PacketConn, error) {
 }
 
 // readNonQUIC drains the datagrams quic.Transport classifies as non-QUIC,
-// forwarding STUN replies to the STUN client view; a punch pong needs no
-// handling (the caller only needs the probes it sends out).
+// forwarding STUN replies to the STUN client view. A punch probe is the node's
+// direct-path proof: it wakes the watcher registered for that token (so a route
+// can dial without waiting for the relay's PunchResp) and, for a Ping, answers
+// with a Pong so the node stops spraying early. An unregistered token is ignored
+// (a scanner or a stale peer must not draw a reply).
 func (p *pinger) readNonQUIC(ctx context.Context) {
 	buf := make([]byte, 65535)
 	for {
@@ -359,13 +366,24 @@ func (p *pinger) readNonQUIC(ctx context.Context) {
 		if err != nil {
 			return
 		}
-		if !stun.IsPacket(buf[:n]) {
+		b := buf[:n]
+		if proto.IsPunchProbe(b) {
+			tok := proto.PunchToken(b)
+			if tok == "" || !p.waiter.signalPunch(tok) {
+				continue
+			}
+			if proto.PunchKind(b) == proto.PunchKindPing {
+				_, _ = p.tr.WriteTo(proto.EncodePunchProbe(proto.PunchKindPong, tok), addr)
+			}
 			continue
 		}
-		b := make([]byte, n)
-		copy(b, buf[:n])
+		if !stun.IsPacket(b) {
+			continue
+		}
+		cb := make([]byte, n)
+		copy(cb, b)
 		select {
-		case p.stunCh <- datagram{data: b, addr: addr}:
+		case p.stunCh <- datagram{data: cb, addr: addr}:
 		default:
 		}
 	}
@@ -468,6 +486,12 @@ func (p *pinger) routeLAN(ctx context.Context, info proto.ResolveInfo) routeAtte
 // when punching can work at all: a symmetric NAT on either side (or a missing
 // mapping) makes the path unpunchable, and it reports why rather than burning a
 // window on it.
+//
+// When Resolve already named the node's srflx candidates and host key, the punch
+// is opened with a caller-minted token and the known srflx candidates are dialed
+// as soon as the node's direct PunchPing arrives — which precedes the relay's
+// PunchResp by the relay's round trip (see routeWANReady). Otherwise it falls
+// back to the classic punch-then-dial order.
 func (p *pinger) routeWAN(ctx context.Context, srflx *proto.Candidate, callerClass string, info proto.ResolveInfo) routeAttempt {
 	r := RouteResult{Route: RouteWAN}
 	switch {
@@ -484,6 +508,10 @@ func (p *pinger) routeWAN(ctx context.Context, srflx *proto.Candidate, callerCla
 		return skippedAttempt(r, "no node srflx")
 	}
 	start := time.Now()
+	knownWAN := candidatesOfType(info.Candidates, "srflx")
+	if pub, err := parseHostKey(info.HostKey); err == nil && len(knownWAN) > 0 {
+		return p.routeWANReady(ctx, r, srflx, knownWAN, pub, start)
+	}
 	pr, err := p.punch(ctx, srflx)
 	if err != nil {
 		return failedAttempt(r, "punch: "+err.Error(), start)
@@ -498,6 +526,140 @@ func (p *pinger) routeWAN(ctx context.Context, srflx *proto.Candidate, callerCla
 		return failedAttempt(r, failureText(err), start)
 	}
 	return connectedAttempt(r, live, live.cand, start)
+}
+
+// wanOutcome is one punch exchange's result, delivered asynchronously so the
+// relay round trip overlaps the early dial.
+type wanOutcome struct {
+	pr  punched
+	err error
+}
+
+// wanDial is one early WAN candidate dial's outcome.
+type wanDial struct {
+	live   *liveDiag
+	detail string
+	err    error
+}
+
+// routeWANReady dials the node's WAN candidates as soon as the punch path is
+// provably open. It opens the punch with a caller-minted token, sprays the known
+// srflx candidates at once (opening the caller's own NAT pinhole), then waits for
+// the earliest of two signals: the node's direct PunchPing — proof both pinholes
+// are open, so the dial starts with no QUIC Initial PTO loss — or the relay's
+// PunchResp, the status-quo trigger. The PunchResp is still observed while the
+// early dial runs: a failure or refusal aborts it, and fresh candidates it names
+// are raced alongside the known ones, so a stale known candidate degrades to the
+// fresh one with no failure.
+func (p *pinger) routeWANReady(ctx context.Context, r RouteResult, srflx *proto.Candidate, knownWAN []proto.Candidate, knownPub ed25519.PublicKey, start time.Time) routeAttempt {
+	ctx, cancel := context.WithCancel(ctx)
+	defer cancel()
+
+	tok := newToken()
+	seen := p.watchPunch(tok)
+	defer p.unwatchPunch(tok)
+
+	respCh := make(chan wanOutcome, 1)
+	go func() {
+		pr, err := p.punchWithToken(ctx, tok, srflx)
+		respCh <- wanOutcome{pr: pr, err: err}
+	}()
+	p.spray(ctx, knownWAN, tok, wanSprayWindow)
+
+	ch := make(chan wanDial, 64)
+	inflight := 0
+	launch := func(cands []proto.Candidate, tlsx *tls.Config) {
+		for _, c := range orderCandidates(cands) {
+			inflight++
+			go func(c proto.Candidate) {
+				live, err := p.dialCandidate(ctx, c, tok, tlsx, candidateDialTimeout)
+				ch <- wanDial{live: live, detail: net.JoinHostPort(c.Host, strconv.Itoa(c.Port)), err: err}
+			}(c)
+		}
+	}
+
+	// Gate the first dial on a direct signal: the node's PunchPing (best — both
+	// pinholes are open) or, failing that, the relay's PunchResp.
+	woke := false
+	select {
+	case <-seen:
+		woke = true
+		p.dbg("direct-wan: punch ping seen; dialing known srflx early")
+		launch(knownWAN, pinTLSDirect(knownPub, tok, proto.DirectFlagDiag))
+	case res := <-respCh:
+		a, done := p.applyWANResp(r, res, launch, start)
+		if done {
+			return a
+		}
+	case <-ctx.Done():
+		return failedAttempt(r, failureText(ctx.Err()), start)
+	}
+
+	// At least one wave is dialing now. Keep observing the relay response in
+	// parallel: it may still add fresh candidates or abort the early dial.
+	respDone := !woke
+	var lastErr error
+	for {
+		select {
+		case res := <-respCh:
+			respDone = true
+			a, done := p.applyWANResp(r, res, launch, start)
+			if done {
+				cancel()
+				go drainWan(ch, inflight)
+				return a
+			}
+		case d := <-ch:
+			inflight--
+			if d.err == nil {
+				cancel()
+				go drainWan(ch, inflight)
+				return connectedAttempt(r, d.live, d.detail, start)
+			}
+			if errors.Is(d.err, errUnsupported) {
+				cancel()
+				go drainWan(ch, inflight)
+				return failedAttempt(r, failureText(d.err), start)
+			}
+			lastErr = d.err
+			if inflight == 0 && respDone {
+				if lastErr == nil {
+					lastErr = errors.New("no candidates")
+				}
+				return failedAttempt(r, failureText(lastErr), start)
+			}
+		case <-ctx.Done():
+			cancel()
+			go drainWan(ch, inflight)
+			return failedAttempt(r, failureText(ctx.Err()), start)
+		}
+	}
+}
+
+// applyWANResp folds one punch outcome into an early WAN race: a failed or
+// refused punch ends the race with its error, and fresh srflx candidates are
+// launched alongside the known ones. It returns done=true when the race must end
+// now.
+func (p *pinger) applyWANResp(r RouteResult, res wanOutcome, launch func([]proto.Candidate, *tls.Config), start time.Time) (routeAttempt, bool) {
+	if res.err != nil {
+		return failedAttempt(r, "punch: "+res.err.Error(), start), true
+	}
+	wan := candidatesOfType(res.pr.cands, "srflx")
+	if len(wan) == 0 {
+		return skippedAttempt(r, "no node srflx"), true
+	}
+	launch(wan, res.pr.tlsx)
+	return routeAttempt{}, false
+}
+
+// drainWan reads the n still-in-flight early-dial results after the race is
+// decided, closing any session that arrived too late to win so nothing leaks.
+func drainWan(ch <-chan wanDial, n int) {
+	for i := 0; i < n; i++ {
+		if d := <-ch; d.live != nil {
+			_ = d.live.close()
+		}
+	}
 }
 
 // routePeer connects the in-room Peer Relay: the relay offers the R nodes it
@@ -575,12 +737,18 @@ type punched struct {
 // minting a fresh one-time token (the node consumes a token per accepted direct
 // session, so each route needs its own).
 func (p *pinger) punch(ctx context.Context, srflx *proto.Candidate) (punched, error) {
+	return p.punchWithToken(ctx, newToken(), srflx)
+}
+
+// punchWithToken runs the punch signaling with a caller-supplied one-time token,
+// so the caller can register its direct-path watcher and spray its probes at the
+// known candidates before the relay's PunchResp returns.
+func (p *pinger) punchWithToken(ctx context.Context, tok string, srflx *proto.Candidate) (punched, error) {
 	pch, err := p.transport.StartPunch(ctx)
 	if err != nil {
 		return punched{}, err
 	}
 	defer pch.Close()
-	tok := newToken()
 	resp, err := pch.Exchange(proto.PunchReq{Token: tok, Candidates: p.callerCandidates(srflx)})
 	if err != nil {
 		return punched{}, err
