@@ -131,6 +131,53 @@ func TestWebTerminal(t *testing.T) {
 	}
 }
 
+// lockedBuf is a bytes.Buffer safe to write from the server goroutine while
+// the test reads it.
+type lockedBuf struct {
+	mu sync.Mutex
+	b  bytes.Buffer
+}
+
+func (l *lockedBuf) Write(p []byte) (int, error) {
+	l.mu.Lock()
+	defer l.mu.Unlock()
+	return l.b.Write(p)
+}
+
+func (l *lockedBuf) String() string {
+	l.mu.Lock()
+	defer l.mu.Unlock()
+	return l.b.String()
+}
+
+// TestWebRefusalIsLogged pins the node's half of the TestSpliceRevocation
+// flake: a browser whose key the node has not authorized — a stranger, or one
+// the node has not yet learned after the key was just re-authorized in the room
+// — is refused at the Noise handshake. Noise IK answers such an initiator with
+// no reply, so the stream simply closes and the browser sees a bare EOF; the
+// node must say why in its log or the intended close is invisible. The move
+// that keeps the e2e test deterministic (retrying the open) depends on this
+// being the refusal, so it is pinned here.
+func TestWebRefusalIsLogged(t *testing.T) {
+	srv := newInnerServer(hostKey(t), "")
+	log := &lockedBuf{}
+	srv.log = log
+	_, dev, _ := ed25519.GenerateKey(rand.Reader)
+	_, stranger, _ := ed25519.GenerateKey(rand.Reader)
+	srv.setKeys([]string{webnoise.AuthorizedKey(dev.Public().(ed25519.PublicKey))})
+
+	if _, _, err := dialWeb(t, srv, stranger); err == nil {
+		t.Fatal("unauthorized device key completed the handshake")
+	}
+	deadline := time.Now().Add(2 * time.Second)
+	for !strings.Contains(log.String(), "refused a terminal") {
+		if time.Now().After(deadline) {
+			t.Fatalf("refusal not logged: %q", log.String())
+		}
+		time.Sleep(5 * time.Millisecond)
+	}
+}
+
 func TestWebSFTP(t *testing.T) {
 	home := t.TempDir()
 	t.Setenv("HOME", home)

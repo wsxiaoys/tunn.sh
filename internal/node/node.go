@@ -100,6 +100,7 @@ func Run(ctx context.Context, cfg Config) error {
 		return fmt.Errorf("host key: %w", err)
 	}
 	srv := newInnerServer(hostKey, cfg.Shell)
+	srv.log = cfg.Log
 
 	// Session resume lives for the whole process (not one relay connection), so
 	// a resumed session survives a relay reconnect. Start it before dialing.

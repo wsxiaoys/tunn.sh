@@ -63,7 +63,21 @@ type innerServer struct {
 	resume    *resume.Manager
 	webResume *resume.Manager
 
+	// log narrates node-side events worth a line but with no other channel —
+	// today, a refused web-terminal handshake (an unauthorized browser key, or
+	// one the node has not yet learned after it was just authorized). nil is
+	// silent, which is what the unit tests use.
+	log io.Writer
+
 	cfg *ssh.ServerConfig
+}
+
+// logf writes one node log line, or nothing when no log is wired.
+func (s *innerServer) logf(format string, args ...any) {
+	if s.log == nil {
+		return
+	}
+	fmt.Fprintf(s.log, "tunn.sh: "+format+"\n", args...)
 }
 
 func newInnerServer(hostKey ed25519.PrivateKey, shell string) *innerServer {

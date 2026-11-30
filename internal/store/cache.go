@@ -35,7 +35,8 @@ const cacheMaxRooms = 1024
 // The cache is authoritative only while live: from Unsubscribed until the
 // next Resync completes every read goes through to Redis and warms
 // nothing. Events are applied compare-and-apply on the revision
-// (ApplyRoomChanged). There is no TTL.
+// (ApplyRoomChanged), and a room's revision never goes back (see floor).
+// There is no TTL.
 type Cache struct {
 	*Redis
 
@@ -45,12 +46,24 @@ type Cache struct {
 	lru   *list.List               // of *Room, most recently used first
 	rooms map[string]*list.Element // room id → its element in lru
 	keys  map[string]string        // member key → id of the cached room listing it
+	// floor is the highest revision observed for a room, from an event
+	// (ApplyRoomChanged) or this edge's own commit (applyCommitted). A room
+	// below its floor is never cached again: without it a change that lands
+	// after a newer one evicted the entry — a late own-commit for rev N while
+	// an event for rev N+1 has already cleared it — reinstalls the older room
+	// (compare-and-apply has nothing left to compare against), and the cache
+	// is stuck behind the room it serves keys from.
+	floor map[string]uint64
 }
+
+// floorClosed is the floor recorded for a room that no longer exists: no
+// revision can be below it, so a stale read cannot resurrect a closed room.
+const floorClosed = ^uint64(0)
 
 // NewCache returns the cache in front of r. It starts not live: until the
 // first Resync, every read goes through.
 func NewCache(r *Redis) *Cache {
-	c := &Cache{Redis: r, lru: list.New(), rooms: map[string]*list.Element{}, keys: map[string]string{}}
+	c := &Cache{Redis: r, lru: list.New(), rooms: map[string]*list.Element{}, keys: map[string]string{}, floor: map[string]uint64{}}
 	r.committed = c.applyCommitted
 	return c
 }
@@ -133,9 +146,15 @@ func (c *Cache) ApplyRoomChanged(id string, rev uint64, closed bool) {
 	c.mu.Lock()
 	defer c.mu.Unlock()
 	c.seq++
+	if closed {
+		c.floor[id] = floorClosed
+	} else if rev > c.floor[id] {
+		c.floor[id] = rev
+	}
 	if e, ok := c.rooms[id]; ok && (closed || e.Value.(*Room).Rev < rev) {
 		c.evict(id)
 	}
+	c.pruneFloors()
 }
 
 // Unsubscribed marks the event subscription down: events may be missed, so
@@ -247,8 +266,12 @@ func (c *Cache) applyCommitted(r Room, closed bool) {
 	defer c.mu.Unlock()
 	c.seq++
 	if closed {
+		c.floor[r.ID] = floorClosed
 		c.evict(r.ID)
 		return
+	}
+	if r.Rev > c.floor[r.ID] {
+		c.floor[r.ID] = r.Rev
 	}
 	c.put(r)
 }
@@ -282,12 +305,13 @@ func (c *Cache) cachedRev(id string) uint64 {
 	return 0
 }
 
-// put caches r if it is newer than the cached copy (compare-and-apply).
-// A room at revision 0 — stored before revisions existed — is not cached:
-// tunn:rooms has no entry for it, which revalidation cannot tell from a
-// closed room. It is cached from its next change on.
+// put caches r if it is newer than the cached copy and no older than the
+// room's revision floor (compare-and-apply). A room at revision 0 — stored
+// before revisions existed — is not cached: tunn:rooms has no entry for it,
+// which revalidation cannot tell from a closed room. It is cached from its
+// next change on.
 func (c *Cache) put(r Room) {
-	if r.Rev == 0 {
+	if r.Rev == 0 || r.Rev < c.floor[r.ID] {
 		return
 	}
 	if e, ok := c.rooms[r.ID]; ok {
@@ -303,6 +327,21 @@ func (c *Cache) put(r Room) {
 	}
 	for c.lru.Len() > cacheMaxRooms {
 		c.evict(c.lru.Back().Value.(*Room).ID)
+	}
+	c.pruneFloors()
+}
+
+// pruneFloors bounds the revision floor: it is a guard, not a cache — it is
+// kept for a room that is no longer cached (that is the point) — so once it
+// outgrows the room cap, the floors of rooms nothing holds are dropped.
+func (c *Cache) pruneFloors() {
+	if len(c.floor) <= cacheMaxRooms {
+		return
+	}
+	for id := range c.floor {
+		if _, ok := c.rooms[id]; !ok {
+			delete(c.floor, id)
+		}
 	}
 }
 

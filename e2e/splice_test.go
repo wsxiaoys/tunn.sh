@@ -930,13 +930,27 @@ func TestSpliceRevocation(t *testing.T) {
 	h := newSpliceHarness(t)
 	ctx, cancel := context.WithTimeout(context.Background(), 4*time.Minute)
 	defer cancel()
+	// A web terminal opened right after the browser is (re)paired races the
+	// key propagation: the store edit reaches the node through the edge's
+	// subscription, and only then does the node accept the browser's Noise
+	// handshake. An open inside that window is refused (the node has no such
+	// authorized key yet), so the stream is closed and the browser sees a bare
+	// EOF. Retry until the node completes the handshake — the only observable
+	// that it has learned the key.
 	liveWeb := func() *webTerm {
-		w, err := h.openWeb(ctx)
-		if err != nil {
-			t.Fatal(err)
+		t.Helper()
+		deadline := time.Now().Add(10 * time.Second)
+		for {
+			w, err := h.openWeb(ctx)
+			if err == nil {
+				w.ready()
+				return w
+			}
+			if !errors.Is(err, webclient.ErrNoise) || time.Now().After(deadline) {
+				t.Fatal(err)
+			}
+			time.Sleep(20 * time.Millisecond)
 		}
-		w.ready()
-		return w
 	}
 	ends := func(what string, at time.Time, done ...func(time.Duration) (time.Duration, bool)) {
 		t.Helper()

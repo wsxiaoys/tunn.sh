@@ -51,8 +51,15 @@ func (s *innerServer) serveWeb(c net.Conn) {
 	_ = c.SetDeadline(time.Now().Add(30 * time.Second))
 	nc, err := webnoise.Accept(c, s.noise, func(peer []byte) bool {
 		s.mu.RLock()
-		defer s.mu.RUnlock()
-		return len(peer) == 32 && s.xkeys[[32]byte(peer)]
+		ok := len(peer) == 32 && s.xkeys[[32]byte(peer)]
+		s.mu.RUnlock()
+		if !ok {
+			// Noise IK refuses an unknown initiator with no reply, and the
+			// relay cannot tell: the browser only sees the stream close. Say
+			// why here, so the intended close is in the node log.
+			s.logf("web: refused a terminal: browser key %x is not authorized on this node", peer)
+		}
+		return ok
 	})
 	if err != nil {
 		return
