@@ -248,16 +248,6 @@ func New(cfg Config) (*Server, error) {
 		sum := c.sum()
 		return sum, sum != ""
 	}
-	// The offline Ed25519 signature (version + base64 sig) rides alongside the
-	// sha256 so a node with trusted keys can verify the update before it
-	// replaces itself.
-	s.Mesh.ClientSig = func(platform string) (uint64, string, bool) {
-		c, ok := clients.get(platform)
-		if !ok {
-			return 0, "", false
-		}
-		return c.version(), c.signature(), true
-	}
 	if cfg.WebAddr != "" {
 		origins := cfg.WebOrigins
 		if len(origins) == 0 {

@@ -17,23 +17,6 @@ SIGN_CLIENTS ?=
 # certificate stays green.
 export CODESIGN_P12 CODESIGN_P12_PASS_FILE CODESIGN_IDENTIFIER RC_SIGN NOTARY_API_KEY_FILE
 
-# Offline update signing (make sign-updates). TUNN_SIGN_KEY_FILE is a *path* to
-# the operator's Ed25519 private key, held outside the tree; UPDATE_VERSION is
-# the monotonic release version. scripts/sign-updates.sh no-ops, exiting 0, when
-# TUNN_SIGN_KEY_FILE is unset, so a from-source build stays green.
-#
-# Release flow:
-#   go run ./cmd/tunn-sign keygen --out tunn-sign.key      # once; keep the key offline
-#   UPDATE_VERSION=20260101120000 \
-#   LDFLAGS="-s -w -X tunn.sh/internal/updatesig.BuildVersion=20260101120000 \
-#            -X tunn.sh/internal/updatesig.TrustedPubKeys=<base64 public key>" \
-#     make dist
-#   TUNN_SIGN_KEY_FILE=tunn-sign.key UPDATE_VERSION=20260101120000 make sign-updates
-# The server serves dist/*.sig alongside each tunn-<os>-<arch>; a node with the
-# public key compiled in then verifies the signature and a strictly increasing
-# version before it replaces $cache/tunn.
-export TUNN_SIGN_KEY_FILE UPDATE_VERSION
-
 .DEFAULT_GOAL := help
 
 ## help: show this help
@@ -72,11 +55,6 @@ dist:
 .PHONY: sign-clients
 sign-clients:
 	scripts/sign-clients.sh $(SIGN_CLIENTS)
-
-## sign-updates: offline-sign dist/tunn-<os>-<arch> with the Ed25519 update key (no-op without TUNN_SIGN_KEY_FILE)
-.PHONY: sign-updates
-sign-updates:
-	scripts/sign-updates.sh $(DIST)
 
 ## docker: build the server image (packages the dist/ binaries; run `make dist` first)
 .PHONY: docker

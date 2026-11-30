@@ -36,7 +36,7 @@ func TestCmdSync(t *testing.T) {
 		t.Fatal(err)
 	}
 	cs := newClientSet()
-	cs.add("linux/amd64", bin, nil)
+	cs.add("linux/amd64", bin)
 	s := &Server{Mesh: mesh.New(st), Public: ParsePublic("tunn.sh"), clients: cs}
 
 	fake := &keyedSession{pk: adminPK}
