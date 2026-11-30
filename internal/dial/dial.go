@@ -494,6 +494,32 @@ func (r *runner) learnPeer(ctx context.Context) (peer, error) {
 	return p, nil
 }
 
+// resolveUDPPair resolves the primary and secondary STUN UDP addresses
+// concurrently, so a slow lookup for one does not serialize the other. primary
+// must resolve; the returned secondary is nil when secondary is disabled
+// ("off"/empty) or fails to resolve — an absent second server must not block
+// the gather.
+func resolveUDPPair(primary, secondary string) (paddr, saddr *net.UDPAddr, err error) {
+	var wg sync.WaitGroup
+	wg.Add(1)
+	go func() {
+		defer wg.Done()
+		paddr, err = net.ResolveUDPAddr("udp", primary)
+	}()
+	if !disabledStun(secondary) {
+		wg.Add(1)
+		go func() {
+			defer wg.Done()
+			saddr, _ = net.ResolveUDPAddr("udp", secondary)
+		}()
+	}
+	wg.Wait()
+	if err != nil {
+		return nil, nil, err
+	}
+	return paddr, saddr, nil
+}
+
 // gatherStun learns the caller's server-reflexive mapping and whether its NAT
 // is symmetric. A disabled or failing STUN returns (nil, false): the caller
 // still punches for a LAN link, it just offers no WAN candidate.
@@ -502,14 +528,10 @@ func (r *runner) gatherStun(ctx context.Context) (*proto.Candidate, bool) {
 	if disabledStun(primary) {
 		return nil, false
 	}
-	paddr, err := net.ResolveUDPAddr("udp", primary)
+	secondary := r.stunServer(r.cfg.StunSecondary, "TUNN_STUN_SECONDARY")
+	paddr, saddr, err := resolveUDPPair(primary, secondary)
 	if err != nil {
 		return nil, false
-	}
-	secondary := r.stunServer(r.cfg.StunSecondary, "TUNN_STUN_SECONDARY")
-	var saddr *net.UDPAddr
-	if !disabledStun(secondary) {
-		saddr, _ = net.ResolveUDPAddr("udp", secondary)
 	}
 	sctx, cancel := context.WithTimeout(ctx, stunGatherTimeout)
 	defer cancel()

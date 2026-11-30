@@ -716,25 +716,45 @@ func (d *directLink) networkChanged(ctx context.Context) {
 	d.publish()
 }
 
+// resolveStunPair resolves the node's primary and secondary STUN UDP addresses
+// concurrently, so a slow lookup for one does not serialize the other. primary
+// must resolve; secondary is nil when it is unset, "off", or unresolvable.
+func resolveStunPair(primary, secondary string) (paddr, saddr *net.UDPAddr, err error) {
+	var wg sync.WaitGroup
+	wg.Add(1)
+	go func() {
+		defer wg.Done()
+		paddr, err = net.ResolveUDPAddr("udp", primary)
+	}()
+	if secondary != "" && secondary != "off" {
+		wg.Add(1)
+		go func() {
+			defer wg.Done()
+			saddr, _ = net.ResolveUDPAddr("udp", secondary)
+		}()
+	}
+	wg.Wait()
+	if err != nil {
+		return nil, nil, err
+	}
+	return paddr, saddr, nil
+}
+
 // refreshStun re-learns the node's srflx mapping and symmetric-NAT verdict and,
 // when the srflx candidate changed, pushes a candidates refresh. On a
 // symmetric NAT the srflx is dropped (advertise host only), and the caller
 // skips WAN punching at no cost.
 func (d *directLink) refreshStun(ctx context.Context, initial bool) {
-	primary, err := net.ResolveUDPAddr("udp", d.stun.Primary)
+	paddr, secondary, err := resolveStunPair(d.stun.Primary, d.stun.Secondary)
 	if err != nil {
 		if initial {
 			fmt.Fprintf(d.log, "tunn.sh: stun: %v (srflx disabled)\n", err)
 		}
 		return
 	}
-	var secondary *net.UDPAddr
-	if d.stun.Secondary != "" && d.stun.Secondary != "off" {
-		secondary, _ = net.ResolveUDPAddr("udp", d.stun.Secondary)
-	}
 	rctx, cancel := context.WithTimeout(ctx, stunRefreshTimeout)
 	defer cancel()
-	res, err := stun.DetectNAT(rctx, d.stunPC, primary, secondary)
+	res, err := stun.DetectNAT(rctx, d.stunPC, paddr, secondary)
 	if err != nil {
 		return
 	}

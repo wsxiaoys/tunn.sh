@@ -6,6 +6,8 @@ import (
 	"fmt"
 	"net"
 	"net/netip"
+	"sync"
+	"sync/atomic"
 	"time"
 )
 
@@ -31,6 +33,10 @@ const (
 	// defaultBindRetries is how many times a Binding Request is sent before
 	// giving up, so a single dropped datagram does not fail the gather.
 	defaultBindRetries = 3
+	// readPollInterval bounds how long the shared dual-STUN reader blocks in one
+	// ReadFrom, so it can observe the stop flag between polls even on a
+	// PacketConn that ignores a past read deadline.
+	readPollInterval = 25 * time.Millisecond
 )
 
 // defaultClient is the timeout/retry policy Bind and DetectSymmetric use; the
@@ -233,36 +239,181 @@ func (c client) bindRTT(ctx context.Context, pc PacketConn, server *net.UDPAddr)
 	return netip.AddrPort{}, 0, lastErr
 }
 
+// bindOutcome is one Binding exchange's result: the address the server reported
+// as this socket's mapping (invalid when it did not answer), the round trip to
+// the first accepted response, and the failure when there was none.
+type bindOutcome struct {
+	mapped netip.AddrPort
+	rtt    time.Duration
+	err    error
+}
+
+// stunReader is the single reader over pc while one or more Binding exchanges
+// are in flight. Two concurrent ReadFrom callers would steal each other's
+// datagrams, so every response — for either server — is read here once and
+// routed to the exchange whose transaction ID it carries. routes is fixed
+// before run starts and never mutated, so no lock is needed.
+type stunReader struct {
+	pc     PacketConn
+	routes map[[12]byte]chan []byte
+	stop   atomic.Bool
+	done   chan struct{}
+}
+
+func (r *stunReader) run() {
+	defer close(r.done)
+	buf := make([]byte, maxDatagram)
+	for {
+		if r.stop.Load() {
+			return
+		}
+		// A PacketConn whose ReadFrom is not deadline-driven (the rung-2
+		// demultiplexed view) cannot be woken by a past deadline, so read with
+		// a bounded deadline and re-check stop between polls. A datagram that
+		// lands in the gap is buffered by the socket and read on the next poll,
+		// so no reply is lost — only shutdown waits up to one interval.
+		if err := r.pc.SetReadDeadline(time.Now().Add(readPollInterval)); err != nil {
+			return
+		}
+		n, _, err := r.pc.ReadFrom(buf)
+		if err != nil {
+			var ne net.Error
+			if errors.As(err, &ne) && ne.Timeout() {
+				continue // the poll deadline; re-check stop and keep reading
+			}
+			return // the socket closed or failed
+		}
+		msg, err := Decode(buf[:n])
+		if err != nil {
+			continue // malformed or not STUN
+		}
+		ch, ok := r.routes[msg.TransactionID]
+		if !ok {
+			continue // a stale or spoofed reply to another exchange
+		}
+		b := make([]byte, n)
+		copy(b, buf[:n])
+		select {
+		case ch <- b:
+		default: // an exchange that already has its reply: drop the extra
+		}
+	}
+}
+
+// bindOne runs one Binding exchange over the shared socket: it sends the
+// request, waits for the reader to deliver a matching response, and retries on
+// timeout up to the client's retry budget — the same per-attempt timing bindRTT
+// uses, so a single dropped datagram still does not fail the gather.
+func (c client) bindOne(ctx context.Context, pc PacketConn, server *net.UDPAddr, txID [12]byte, replies <-chan []byte) bindOutcome {
+	req := EncodeBindingRequest(txID)
+	var lastErr error
+	for attempt := 0; attempt < c.retries; attempt++ {
+		if err := ctx.Err(); err != nil {
+			return bindOutcome{err: err}
+		}
+		sent := time.Now()
+		if _, err := pc.WriteTo(req, server); err != nil {
+			return bindOutcome{err: fmt.Errorf("%w to %s: %v", ErrWrite, server, err)}
+		}
+		timer := time.NewTimer(c.timeout)
+		select {
+		case <-ctx.Done():
+			timer.Stop()
+			return bindOutcome{err: ctx.Err()}
+		case <-timer.C:
+			lastErr = fmt.Errorf("%w from %s", ErrNoResponse, server)
+		case b := <-replies:
+			timer.Stop()
+			msg, err := Decode(b)
+			if err != nil {
+				lastErr = fmt.Errorf("%w from %s", ErrNoResponse, server)
+				continue
+			}
+			if msg.Type != BindingSuccess {
+				lastErr = fmt.Errorf("stun: %s answered with type 0x%04x", server, msg.Type)
+				continue // a matching but unusable reply: retry
+			}
+			if !msg.HasMapped {
+				lastErr = fmt.Errorf("stun: %s returned no mapped address", server)
+				continue
+			}
+			return bindOutcome{mapped: msg.Mapped, rtt: time.Since(sent)}
+		}
+	}
+	if lastErr == nil {
+		lastErr = fmt.Errorf("%w from %s", ErrNoResponse, server)
+	}
+	return bindOutcome{err: lastErr}
+}
+
+// bindPair runs the primary and secondary Binding exchanges concurrently over
+// pc. A single reader (stunReader) demultiplexes the two replies by transaction
+// ID, so both requests are in flight at once and the exchange costs
+// max(RTT_primary, RTT_secondary) instead of their sum. primary and secondary
+// must be distinct; a nil or equal secondary is handled by bindRTT.
+func (c client) bindPair(ctx context.Context, pc PacketConn, primary, secondary *net.UDPAddr) (bindOutcome, bindOutcome) {
+	ptx, err := NewTransactionID()
+	if err != nil {
+		return bindOutcome{err: err}, bindOutcome{err: err}
+	}
+	stx, err := NewTransactionID()
+	if err != nil {
+		return bindOutcome{err: err}, bindOutcome{err: err}
+	}
+	preplies := make(chan []byte, 1)
+	sreplies := make(chan []byte, 1)
+	rd := &stunReader{
+		pc:     pc,
+		routes: map[[12]byte]chan []byte{ptx: preplies, stx: sreplies},
+		done:   make(chan struct{}),
+	}
+	go rd.run()
+
+	var wg sync.WaitGroup
+	var first, second bindOutcome
+	wg.Add(2)
+	go func() { defer wg.Done(); first = c.bindOne(ctx, pc, primary, ptx, preplies) }()
+	go func() { defer wg.Done(); second = c.bindOne(ctx, pc, secondary, stx, sreplies) }()
+	wg.Wait()
+
+	// Stop the reader: it observes stop between its bounded read-deadline polls,
+	// then the deadline is cleared so a later read (QUIC after the punch) is not
+	// cut short.
+	rd.stop.Store(true)
+	<-rd.done
+	_ = pc.SetReadDeadline(time.Time{})
+	return first, second
+}
+
 // DetectSymmetric queries primary and secondary STUN servers over the same
 // socket pc and reports the socket's server-reflexive mapping. symmetric is
 // true when the two servers observe different mappings (a different IP or
 // port), meaning the NAT assigns a mapping per destination — punching cannot
-// work and the caller falls back to the relay (PRD §6e). If secondary does not
-// answer, the check degrades to non-symmetric with primary's mapping rather
-// than failing hard: a missing second server must not block the common case.
+// work and the caller falls back to the relay (PRD §6e). The two servers are
+// queried concurrently (see DetectNAT). When only one server answers, the check
+// degrades to non-symmetric with that server's mapping rather than failing
+// hard: a missing second server must not block the common case.
 //
 // A nil secondary (or one equal to primary) skips the comparison and reports
-// non-symmetric. An error is returned only when primary — the mapping the
-// caller needs regardless — cannot be learned.
+// non-symmetric. An error is returned only when no server reports a mapping —
+// the mapping the caller needs besides.
 func DetectSymmetric(ctx context.Context, pc PacketConn, primary, secondary *net.UDPAddr) (mapped netip.AddrPort, symmetric bool, err error) {
 	return defaultClient.detectSymmetric(ctx, pc, primary, secondary)
 }
 
 func (c client) detectSymmetric(ctx context.Context, pc PacketConn, primary, secondary *net.UDPAddr) (netip.AddrPort, bool, error) {
-	first, err := c.bind(ctx, pc, primary)
+	res, err := c.detectNAT(ctx, pc, primary, secondary)
 	if err != nil {
 		return netip.AddrPort{}, false, err
 	}
-	if secondary == nil || secondary.String() == primary.String() {
-		return first, false, nil
+	if !res.Mapped.IsValid() {
+		// Neither server reported a mapping; the caller needs one to proceed.
+		if res.Class == NATUDPBlocked {
+			return netip.AddrPort{}, false, fmt.Errorf("%w to %s", ErrWrite, primary)
+		}
+		return netip.AddrPort{}, false, fmt.Errorf("%w from %s", ErrNoResponse, primary)
 	}
-	second, err := c.bind(ctx, pc, secondary)
-	if err != nil {
-		// One server is enough to report a mapping; only a second answer can
-		// reveal per-destination mapping, so degrade instead of failing.
-		return first, false, nil
-	}
-	return first, first != second, nil
+	return res.Mapped, res.Class == NATSymmetric, nil
 }
 
 // NAT classification values. They are the stable vocabulary the node publishes
@@ -317,42 +468,71 @@ type NATResult struct {
 
 // DetectNAT classifies the socket's NAT with the dual-STUN test and reports the
 // primary RTT, distinguishing the failure modes DetectSymmetric folds into a
-// bare error. It returns an error only when it cannot classify at all — a
-// canceled context; a blocked or silent primary is itself a classification
-// (NATUDPBlocked / NATStunTimeout) and comes back with a nil error so a caller
-// (tunn netcheck, the node's hello) can report it.
+// bare error. The two servers are queried concurrently on pc, so the exchange
+// costs one round trip rather than their sum. It returns an error only when it
+// cannot classify at all — a canceled context; a blocked or silent server is
+// itself a classification (NATUDPBlocked / NATStunTimeout) and comes back with
+// a nil error so a caller (tunn netcheck, the node's hello) can report it.
 //
 // secondary may be nil (or equal to primary), in which case the cone/symmetric
 // comparison is skipped and the class is NATUnknown when the primary answered.
+// When only the secondary answers, its mapping is reported (NATUnknown) rather
+// than dropped.
 func DetectNAT(ctx context.Context, pc PacketConn, primary, secondary *net.UDPAddr) (NATResult, error) {
 	return defaultClient.detectNAT(ctx, pc, primary, secondary)
 }
 
 func (c client) detectNAT(ctx context.Context, pc PacketConn, primary, secondary *net.UDPAddr) (NATResult, error) {
-	first, rtt, err := c.bindRTT(ctx, pc, primary)
-	if err != nil {
-		// A canceled context is the one failure that is not a NAT verdict the
-		// caller can act on; every other error names a class.
-		if errors.Is(err, context.Canceled) || errors.Is(err, context.DeadlineExceeded) {
-			return NATResult{}, err
-		}
-		class := NATStunTimeout
-		if errors.Is(err, ErrWrite) {
-			class = NATUDPBlocked
-		}
-		return NATResult{Class: class}, nil
-	}
 	if secondary == nil || secondary.String() == primary.String() {
+		first, rtt, err := c.bindRTT(ctx, pc, primary)
+		if err != nil {
+			return classifySingleFailure(err)
+		}
 		return NATResult{Class: NATUnknown, Mapped: first, RTT: rtt}, nil
 	}
-	second, _, err := c.bindRTT(ctx, pc, secondary)
-	if err != nil {
-		// The mapping is real, but without a second vantage the comparison is
-		// inconclusive: report it honestly rather than claiming a cone.
-		return NATResult{Class: NATUnknown, Mapped: first, RTT: rtt}, nil
+
+	first, second := c.bindPair(ctx, pc, primary, secondary)
+	switch {
+	case first.err == nil && second.err == nil:
+		class := NATSymmetric
+		if first.mapped == second.mapped {
+			class = NATCone
+		}
+		return NATResult{Class: class, Mapped: first.mapped, RTT: first.rtt}, nil
+	case first.err == nil:
+		// The primary answered but the second vantage did not: the mapping is
+		// real, but without a second answer the comparison is inconclusive.
+		return NATResult{Class: NATUnknown, Mapped: first.mapped, RTT: first.rtt}, nil
+	case second.err == nil:
+		// The primary failed or timed out but the secondary answered: keep the
+		// mapping and degrade to unknown rather than losing the srflx entirely.
+		return NATResult{Class: NATUnknown, Mapped: second.mapped, RTT: second.rtt}, nil
 	}
-	if first == second {
-		return NATResult{Class: NATCone, Mapped: first, RTT: rtt}, nil
+	// Neither server answered. A canceled context is the one failure that is
+	// not a NAT verdict the caller can act on.
+	if errors.Is(first.err, context.Canceled) || errors.Is(first.err, context.DeadlineExceeded) {
+		return NATResult{}, first.err
 	}
-	return NATResult{Class: NATSymmetric, Mapped: first, RTT: rtt}, nil
+	if errors.Is(second.err, context.Canceled) || errors.Is(second.err, context.DeadlineExceeded) {
+		return NATResult{}, second.err
+	}
+	class := NATStunTimeout
+	if errors.Is(first.err, ErrWrite) || errors.Is(second.err, ErrWrite) {
+		class = NATUDPBlocked
+	}
+	return NATResult{Class: class}, nil
+}
+
+// classifySingleFailure maps a single-server failure to a NAT verdict. A
+// canceled context is the one failure that is not a verdict the caller can act
+// on; every other error names a class.
+func classifySingleFailure(err error) (NATResult, error) {
+	if errors.Is(err, context.Canceled) || errors.Is(err, context.DeadlineExceeded) {
+		return NATResult{}, err
+	}
+	class := NATStunTimeout
+	if errors.Is(err, ErrWrite) {
+		class = NATUDPBlocked
+	}
+	return NATResult{Class: class}, nil
 }

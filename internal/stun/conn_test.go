@@ -92,6 +92,50 @@ func clientSocket(t *testing.T) net.PacketConn {
 	return pc
 }
 
+// blackholeAddr is a bound UDP socket that never replies — a STUN server that is
+// reachable but silent (as if replies were dropped in the path).
+func blackholeAddr(t *testing.T) *net.UDPAddr {
+	t.Helper()
+	pc, err := net.ListenPacket("udp", "127.0.0.1:0")
+	if err != nil {
+		t.Fatalf("listen: %v", err)
+	}
+	t.Cleanup(func() { _ = pc.Close() })
+	return pc.LocalAddr().(*net.UDPAddr)
+}
+
+// startDelayedResponder runs a scripted STUN responder that answers every
+// request reporting fixed, but only after delay — modelling a high-RTT WAN
+// server. It replies from its own goroutine so a slow answer does not stall the
+// read loop or a second request.
+func startDelayedResponder(t *testing.T, delay time.Duration, fixed netip.AddrPort) *net.UDPAddr {
+	t.Helper()
+	pc, err := net.ListenPacket("udp", "127.0.0.1:0")
+	if err != nil {
+		t.Fatalf("listen: %v", err)
+	}
+	t.Cleanup(func() { _ = pc.Close() })
+	go func() {
+		buf := make([]byte, maxDatagram)
+		for {
+			n, from, err := pc.ReadFrom(buf)
+			if err != nil {
+				return
+			}
+			req := append([]byte(nil), buf[:n]...)
+			go func() {
+				time.Sleep(delay)
+				msg, err := Decode(req)
+				if err != nil || msg.Type != BindingRequest {
+					return
+				}
+				_, _ = pc.WriteTo(EncodeBindingResponse(msg.TransactionID, fixed), from)
+			}()
+		}
+	}()
+	return pc.LocalAddr().(*net.UDPAddr)
+}
+
 // TestServeAndBindLoopback is the end-to-end path: a real Serve socket answers
 // a real Bind, and on loopback the mapped address is the client's own socket —
 // the server-reflexive address, here with nothing in between.
@@ -257,17 +301,28 @@ func TestDetectSymmetric(t *testing.T) {
 		}
 	})
 
-	t.Run("primary fails", func(t *testing.T) {
-		blackhole, err := net.ListenPacket("udp", "127.0.0.1:0")
-		if err != nil {
-			t.Fatalf("listen: %v", err)
-		}
-		defer blackhole.Close()
-		primary := blackhole.LocalAddr().(*net.UDPAddr)
+	t.Run("primary fails falls back to secondary", func(t *testing.T) {
+		primary := blackholeAddr(t)
 		secondary := startResponder(t, fixedReply(a, false))
 		pc := clientSocket(t)
+		mapped, sym, err := testClient().detectSymmetric(t.Context(), pc, primary, secondary)
+		if err != nil {
+			t.Fatalf("detectSymmetric with an unreachable primary: %v, want the secondary's mapping", err)
+		}
+		if sym {
+			t.Error("symmetric = true, want false on a single answer")
+		}
+		if mapped != a {
+			t.Errorf("mapped = %s, want secondary's %s", mapped, a)
+		}
+	})
+
+	t.Run("both silent errors", func(t *testing.T) {
+		primary := blackholeAddr(t)
+		secondary := blackholeAddr(t)
+		pc := clientSocket(t)
 		if _, _, err := testClient().detectSymmetric(t.Context(), pc, primary, secondary); err == nil {
-			t.Fatal("detectSymmetric with an unreachable primary: err = nil, want error")
+			t.Fatal("detectSymmetric with two silent servers: err = nil, want error")
 		}
 	})
 }
@@ -346,7 +401,6 @@ func (errWriteConn) SetReadDeadline(time.Time) error { return nil }
 func TestDetectNAT(t *testing.T) {
 	a := netip.MustParseAddrPort("203.0.113.5:50000")
 	b := netip.MustParseAddrPort("203.0.113.5:50001") // same IP, different port
-	far := netip.MustParseAddrPort("203.0.113.99:50000")
 
 	t.Run("cone", func(t *testing.T) {
 		primary := startResponder(t, fixedReply(a, false))
@@ -383,14 +437,9 @@ func TestDetectNAT(t *testing.T) {
 		}
 	})
 
-	t.Run("primary silent is stun-timeout", func(t *testing.T) {
-		blackhole, err := net.ListenPacket("udp", "127.0.0.1:0")
-		if err != nil {
-			t.Fatalf("listen: %v", err)
-		}
-		defer blackhole.Close()
-		primary := blackhole.LocalAddr().(*net.UDPAddr)
-		secondary := startResponder(t, fixedReply(far, false))
+	t.Run("both silent is stun-timeout", func(t *testing.T) {
+		primary := blackholeAddr(t)
+		secondary := blackholeAddr(t)
 		pc := clientSocket(t)
 		res, err := testClient().detectNAT(t.Context(), pc, primary, secondary)
 		if err != nil {
@@ -400,7 +449,7 @@ func TestDetectNAT(t *testing.T) {
 			t.Errorf("class = %q, want %q", res.Class, NATStunTimeout)
 		}
 		if res.Mapped.IsValid() {
-			t.Errorf("mapped = %s, want invalid on a silent primary", res.Mapped)
+			t.Errorf("mapped = %s, want invalid when neither server answered", res.Mapped)
 		}
 	})
 
@@ -457,6 +506,82 @@ func TestDetectNAT(t *testing.T) {
 			t.Fatal("detectNAT with a canceled context: err = nil, want error")
 		}
 	})
+}
+
+// TestDetectNATParallel pins the speedup: two servers that each take 200ms to
+// answer must complete in one round trip (<350ms), not their sum (>=400ms),
+// while still classifying cone and symmetric correctly.
+func TestDetectNATParallel(t *testing.T) {
+	a := netip.MustParseAddrPort("203.0.113.5:50000")
+	b := netip.MustParseAddrPort("203.0.113.5:50001") // same IP, different port
+	// A timeout longer than the server delay, so each exchange resolves on its
+	// first attempt and the measured time is a single round trip.
+	c := client{timeout: 300 * time.Millisecond, retries: 2}
+
+	t.Run("cone in one round trip", func(t *testing.T) {
+		primary := startDelayedResponder(t, 200*time.Millisecond, a)
+		secondary := startDelayedResponder(t, 200*time.Millisecond, a)
+		pc := clientSocket(t)
+		start := time.Now()
+		res, err := c.detectNAT(t.Context(), pc, primary, secondary)
+		elapsed := time.Since(start)
+		if err != nil {
+			t.Fatalf("detectNAT: %v", err)
+		}
+		if res.Class != NATCone {
+			t.Errorf("class = %q, want %q", res.Class, NATCone)
+		}
+		if res.Mapped != a {
+			t.Errorf("mapped = %s, want %s", res.Mapped, a)
+		}
+		if elapsed >= 350*time.Millisecond {
+			t.Errorf("detectNAT took %v, want < 350ms: the two 200ms servers were queried serially", elapsed)
+		}
+	})
+
+	t.Run("symmetric in one round trip", func(t *testing.T) {
+		primary := startDelayedResponder(t, 200*time.Millisecond, a)
+		secondary := startDelayedResponder(t, 200*time.Millisecond, b)
+		pc := clientSocket(t)
+		start := time.Now()
+		res, err := c.detectNAT(t.Context(), pc, primary, secondary)
+		elapsed := time.Since(start)
+		if err != nil {
+			t.Fatalf("detectNAT: %v", err)
+		}
+		if res.Class != NATSymmetric {
+			t.Errorf("class = %q, want %q", res.Class, NATSymmetric)
+		}
+		if res.Mapped != a {
+			t.Errorf("mapped = %s, want primary's %s", res.Mapped, a)
+		}
+		if elapsed >= 350*time.Millisecond {
+			t.Errorf("detectNAT took %v, want < 350ms: the two 200ms servers were queried serially", elapsed)
+		}
+	})
+}
+
+// TestDetectNATPrimaryDownFallback pins the graceful fallback: a silent primary
+// with a live secondary still returns the secondary's mapping instead of losing
+// the srflx entirely.
+func TestDetectNATPrimaryDownFallback(t *testing.T) {
+	mapped := netip.MustParseAddrPort("203.0.113.7:41000")
+	primary := blackholeAddr(t)
+	secondary := startResponder(t, fixedReply(mapped, false))
+	pc := clientSocket(t)
+	res, err := testClient().detectNAT(t.Context(), pc, primary, secondary)
+	if err != nil {
+		t.Fatalf("detectNAT: %v", err)
+	}
+	if res.Class != NATUnknown {
+		t.Errorf("class = %q, want %q", res.Class, NATUnknown)
+	}
+	if res.Mapped != mapped {
+		t.Errorf("mapped = %s, want secondary's %s", res.Mapped, mapped)
+	}
+	if res.RTT <= 0 {
+		t.Errorf("rtt = %v, want > 0", res.RTT)
+	}
 }
 
 // TestValidNAT pins the taxonomy so a value on the wire that is not one of the
