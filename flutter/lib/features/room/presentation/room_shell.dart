@@ -1,8 +1,13 @@
 import 'dart:async';
 
+import 'package:conduit/core/app_failure.dart';
 import 'package:conduit/core/presentation/theme_sheet.dart';
 import 'package:conduit/core/theme/theme_controller.dart';
 import 'package:conduit/features/app_lock/presentation/app_lock_controller.dart';
+import 'package:conduit/features/browser/data/tunn_socks_proxy.dart';
+import 'package:conduit/features/browser/presentation/browser_controller.dart';
+import 'package:conduit/features/browser/presentation/browser_page.dart';
+import 'package:conduit/features/room/domain/room_identity.dart';
 import 'package:conduit/features/room/domain/room_info.dart';
 import 'package:conduit/features/room/presentation/onboarding_page.dart';
 import 'package:conduit/features/room/presentation/room_controller.dart';
@@ -21,8 +26,9 @@ import 'package:flutter/material.dart';
 
 /// The room-first home. It routes between onboarding and the room, owns the
 /// global host-key prompt loop (so a key prompt raised while connecting to a
-/// node is shown even when the room screen is not the top route), and opens the
-/// two-hop terminal for a tapped node.
+/// node is shown even when the room screen is not the top route), opens the
+/// two-hop terminal for a tapped node, and coordinates the room's SOCKS5 proxy
+/// that backs the standalone Browser.
 class RoomShell extends StatefulWidget {
   const RoomShell({
     required this.roomController,
@@ -34,6 +40,7 @@ class RoomShell extends StatefulWidget {
     required this.promptCoordinator,
     required this.sftpRepository,
     required this.uploadManifestRepository,
+    this.socksProxy,
     super.key,
   });
 
@@ -47,29 +54,153 @@ class RoomShell extends StatefulWidget {
   final SftpRepository sftpRepository;
   final UploadManifestRepository uploadManifestRepository;
 
+  /// The room's in-process SOCKS5 proxy, or null when the embedded native
+  /// engine is missing from this build (browsing then reports it unavailable).
+  final TunnSocksProxy? socksProxy;
+
   @override
   State<RoomShell> createState() => _RoomShellState();
 }
 
-class _RoomShellState extends State<RoomShell> {
+class _RoomShellState extends State<RoomShell> with WidgetsBindingObserver {
   bool _terminalPageOpen = false;
+  bool _browserPageOpen = false;
   bool _showingHostKeyPrompt = false;
+
+  /// The recent Browser URLs, shared across Browser openings within the app
+  /// session. The Browser page hands its list back here on every change.
+  List<String> _browserRecents = const [];
+
+  /// The node list last pushed to the running proxy, so an unchanged refresh
+  /// does not re-send it.
+  List<SocksNode>? _socksNodesSynced;
 
   @override
   void initState() {
     super.initState();
+    WidgetsBinding.instance.addObserver(this);
     WidgetsBinding.instance.addPostFrameCallback((_) {
       unawaited(widget.roomController.init());
       _handlePromptChanged();
     });
     widget.promptCoordinator.addListener(_handlePromptChanged);
+    widget.roomController.addListener(_syncSocksProxy);
   }
 
   @override
   void dispose() {
+    WidgetsBinding.instance.removeObserver(this);
     widget.promptCoordinator.removeListener(_handlePromptChanged);
     widget.promptCoordinator.rejectAll();
+    widget.roomController.removeListener(_syncSocksProxy);
+    widget.socksProxy?.stop();
     super.dispose();
+  }
+
+  @override
+  void didChangeAppLifecycleState(AppLifecycleState state) {
+    // On iOS the resume sequence is paused -> inactive -> resumed; on the
+    // resumed edge the sockets the proxy pooled while backgrounded are stale,
+    // so drop them (keeping the loopback listener the web view is bound to).
+    if (state == AppLifecycleState.resumed) {
+      _resetSocksPool();
+    }
+  }
+
+  /// Drops the proxy's pooled node connections on a foreground resume. A no-op
+  /// when the proxy is not running; a bridge error is ignored (the next request
+  /// re-dials anyway).
+  void _resetSocksPool() {
+    final proxy = widget.socksProxy;
+    if (proxy == null || !proxy.isRunning) {
+      return;
+    }
+    try {
+      proxy.reset();
+    } catch (_) {
+      // Not fatal: the pooled sockets will be replaced on the next request.
+    }
+  }
+
+  /// Keeps the running proxy's node list in step with the room, and stops it
+  /// when the room is re-enrolled (a new identity invalidates the key it holds).
+  void _syncSocksProxy() {
+    final proxy = widget.socksProxy;
+    if (proxy == null) {
+      return;
+    }
+    if (widget.roomController.status == RoomStatus.needsSetup) {
+      proxy.stop();
+      _socksNodesSynced = null;
+      return;
+    }
+    if (!proxy.isRunning) {
+      return;
+    }
+    final nodes = _socksNodes();
+    if (_sameNodes(nodes, _socksNodesSynced)) {
+      return;
+    }
+    try {
+      proxy.updateNodes(nodes);
+      _socksNodesSynced = nodes;
+    } catch (_) {
+      // Leave the previous list in place; the next refresh retries.
+    }
+  }
+
+  List<SocksNode> _socksNodes() => [
+    for (final node in widget.roomController.room?.nodes ?? const <RoomNode>[])
+      SocksNode(name: node.name, hostKey: node.hostKey),
+  ];
+
+  bool _sameNodes(List<SocksNode> a, List<SocksNode>? b) {
+    if (b == null || a.length != b.length) {
+      return false;
+    }
+    for (var i = 0; i < a.length; i++) {
+      if (a[i] != b[i]) {
+        return false;
+      }
+    }
+    return true;
+  }
+
+  /// Lazily starts the room's SOCKS5 proxy (once) and returns its endpoint.
+  /// Throws [AppFailure] when the native engine is missing or the bridge
+  /// refuses to start, which the Browser renders as its unavailable state.
+  Future<TunnSocksEndpoint> _ensureSocksProxy() async {
+    final proxy = widget.socksProxy;
+    if (proxy == null) {
+      throw const AppFailure(
+        'Browsing needs the embedded tunn.sh engine, which is missing from '
+        'this build.',
+      );
+    }
+    final running = proxy.endpoint;
+    if (running != null) {
+      return running;
+    }
+    final relay = widget.roomController.relay;
+    final keyPem = widget.roomController.identity?.privateKeyPem ?? '';
+    final nodes = _socksNodes();
+    final endpoint = proxy.start(
+      relay: _relayAddress(relay),
+      user: 'tunn.sh',
+      keyPem: keyPem,
+      nodes: nodes,
+    );
+    _socksNodesSynced = nodes;
+    return endpoint;
+  }
+
+  /// The relay host the C API dials: `host`, unless the port is not the default.
+  String _relayAddress(RelayConfig relay) {
+    final host = relay.host.trim();
+    if (relay.port == RelayConfig.defaultPort || relay.port <= 0) {
+      return host;
+    }
+    return '$host:${relay.port}';
   }
 
   void _handlePromptChanged() {
@@ -139,6 +270,8 @@ class _RoomShellState extends State<RoomShell> {
       onOpenAppearance: _openAppearance,
       onOpenTrustedKeys: _openTrustedKeys,
       onLock: _lock,
+      onOpenBrowser: () => unawaited(_openBrowser()),
+      onOpenBrowserForNode: (node) => unawaited(_openBrowser(node: node)),
     );
   }
 
@@ -157,6 +290,31 @@ class _RoomShellState extends State<RoomShell> {
       ),
     );
     _terminalPageOpen = false;
+  }
+
+  /// Opens the standalone Browser, starting the room's SOCKS5 proxy lazily.
+  /// Passing [node] opens that node's port picker on first paint.
+  Future<void> _openBrowser({RoomNode? node}) async {
+    if (_browserPageOpen) return;
+    _browserPageOpen = true;
+    final controller = BrowserController(
+      startProxy: _ensureSocksProxy,
+      initialRecent: _browserRecents,
+      onRecentChanged: (recents) => _browserRecents = List<String>.of(recents),
+    );
+    unawaited(controller.ensureProxy());
+    await Navigator.of(context).push(
+      MaterialPageRoute<void>(
+        builder: (_) => BrowserPage(
+          controller: controller,
+          nodes: widget.roomController.room?.nodes ?? const <RoomNode>[],
+          palette: widget.themeController.palette,
+          presetNode: node,
+        ),
+      ),
+    );
+    controller.dispose();
+    _browserPageOpen = false;
   }
 
   Future<void> _openAppearance() async {

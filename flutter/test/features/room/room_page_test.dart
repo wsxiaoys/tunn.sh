@@ -64,6 +64,8 @@ void main() {
     RoomController controller, {
     ValueChanged<RoomNode>? onTerminal,
     VoidCallback? onAppearance,
+    VoidCallback? onBrowser,
+    ValueChanged<RoomNode>? onBrowserForNode,
     NetcheckProbe? netcheckProbe,
     TerminalWorkspaceController? workspace,
   }) {
@@ -80,6 +82,8 @@ void main() {
         onOpenAppearance: onAppearance ?? () {},
         onOpenTrustedKeys: () {},
         onLock: () {},
+        onOpenBrowser: onBrowser ?? () {},
+        onOpenBrowserForNode: onBrowserForNode ?? (_) {},
         netcheckProbe: netcheckProbe ??
             _FakeNetcheckProbe(
               const NetcheckResult(
@@ -334,9 +338,53 @@ void main() {
     await tester.pumpAndSettle();
 
     // Only the global row owns the NAT/edge affordance; the node card carries
-    // no trailing action.
+    // no trailing Files action, only the Browser action.
     expect(find.byIcon(Icons.travel_explore_rounded), findsOneWidget);
     expect(find.byIcon(Icons.folder_outlined), findsNothing);
+    expect(find.byTooltip('Browser'), findsNWidgets(2));
+  });
+
+  testWidgets('the AppBar Browser action opens the browser', (tester) async {
+    var opened = 0;
+    final controller = await readyController(const [
+      RoomNode(name: 'laptop', online: true),
+    ]);
+
+    await tester.pumpWidget(wrap(controller, onBrowser: () => opened += 1));
+    await tester.pumpAndSettle();
+
+    await tester.tap(
+      find.descendant(
+        of: find.byType(AppBar),
+        matching: find.byTooltip('Browser'),
+      ),
+    );
+    await tester.pump();
+
+    expect(opened, 1);
+  });
+
+  testWidgets('a node card Browser action opens the node pre-filled',
+      (tester) async {
+    RoomNode? opened;
+    final controller = await readyController(const [
+      RoomNode(name: 'laptop', online: true),
+    ]);
+
+    await tester.pumpWidget(
+      wrap(controller, onBrowserForNode: (node) => opened = node),
+    );
+    await tester.pumpAndSettle();
+
+    await tester.tap(
+      find.descendant(
+        of: find.byType(Card),
+        matching: find.byTooltip('Browser'),
+      ),
+    );
+    await tester.pump();
+
+    expect(opened?.name, 'laptop');
   });
 
   testWidgets('the reading shows a loading state while the probe runs',

@@ -22,6 +22,8 @@ class RoomPage extends StatelessWidget {
     required this.onOpenAppearance,
     required this.onOpenTrustedKeys,
     required this.onLock,
+    this.onOpenBrowser,
+    this.onOpenBrowserForNode,
     this.netcheckProbe = const IsolateNetcheckProbe(),
     super.key,
   });
@@ -38,6 +40,14 @@ class RoomPage extends StatelessWidget {
   final VoidCallback onOpenTrustedKeys;
   final VoidCallback onLock;
 
+  /// Opens the standalone Browser with the empty home state (online nodes and
+  /// recent URLs). Null hides the AppBar action.
+  final VoidCallback? onOpenBrowser;
+
+  /// Opens the Browser pre-filled for one node's port picker. Null hides the
+  /// per-node action.
+  final ValueChanged<RoomNode>? onOpenBrowserForNode;
+
   /// The blocking local NAT/edge probe behind the single device-global row.
   /// `netcheck` measures *this device → relay*, not a per-node path, so it is
   /// run once for the room. Injectable so a test does not spawn the
@@ -50,6 +60,12 @@ class RoomPage extends StatelessWidget {
       appBar: AppBar(
         title: const Text('Room'),
         actions: [
+          if (onOpenBrowser != null)
+            IconButton(
+              tooltip: 'Browser',
+              onPressed: onOpenBrowser,
+              icon: const Icon(Icons.public_rounded),
+            ),
           IconButton(
             tooltip: 'Refresh',
             onPressed: controller.refresh,
@@ -107,6 +123,9 @@ class RoomPage extends StatelessWidget {
       onEndSession: session == null
           ? null
           : () => unawaited(workspace.close(session)),
+      onOpenBrowser: onOpenBrowserForNode == null
+          ? null
+          : () => onOpenBrowserForNode!(node),
     );
   }
 
@@ -454,6 +473,7 @@ class _NodeCard extends StatelessWidget {
     required this.sessionLive,
     required this.onOpenTerminal,
     this.onEndSession,
+    this.onOpenBrowser,
   });
 
   final RoomNode node;
@@ -491,6 +511,9 @@ class _NodeCard extends StatelessWidget {
       onEndSession?.call();
     }
   }
+
+  /// Opens the Browser for this node. Null hides the action.
+  final VoidCallback? onOpenBrowser;
 
   @override
   Widget build(BuildContext context) {
@@ -530,6 +553,13 @@ class _NodeCard extends StatelessWidget {
             maxLines: 2,
             overflow: TextOverflow.ellipsis,
           ),
+          trailing: online && onOpenBrowser != null
+              ? IconButton(
+                  tooltip: 'Browser',
+                  onPressed: onOpenBrowser,
+                  icon: const Icon(Icons.public_rounded),
+                )
+              : null,
         ),
       ),
     );
