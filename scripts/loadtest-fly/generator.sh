@@ -48,7 +48,7 @@ ramp() {
 	loadtest \
 		--bin /usr/local/bin \
 		--redis "$TUNN_REDIS_URL" \
-		--server "$TUNN_EDGE" \
+		--relay "$TUNN_EDGE" \
 		--nodes "$nodes" \
 		--steps "$steps" \
 		--packet "$packet" \

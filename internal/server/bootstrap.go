@@ -302,7 +302,7 @@ for old in "$cache"/tunn-*; do
   suffix=${name#tunn-}
   if [ ${#suffix} -eq 64 ]; then rm -f "$old"; fi
 done
-` + clientLink + `TUNN_SSH=$ssh_cmd TUNN_CACHE=$cache exec "$bin" ` + verb + ` --server ` + shq(server) + shell + `
+` + clientLink + `TUNN_SSH=$ssh_cmd TUNN_CACHE=$cache exec "$bin" ` + verb + ` --relay ` + shq(server) + shell + `
 `
 }
 

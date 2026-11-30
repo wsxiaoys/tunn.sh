@@ -83,7 +83,7 @@ type InstallResult struct {
 }
 
 // InstallDaemon installs and starts a user-level autostart unit (systemd
-// --user on Linux, launchd on macOS) running `<bin> node --server …
+// --user on Linux, launchd on macOS) running `<bin> node --relay …
 // [--shell …]` with the current TUNN_SSH / TUNN_CACHE / PATH. `node` is the
 // foreground verb: unlike `connect` (which installs the unit and exits), it
 // runs the node loop directly, so the unit's ExecStart / ProgramArguments
@@ -241,7 +241,7 @@ func readPID(path string) int {
 // persistCommand is the command a user places in a container entrypoint or
 // startup hook to start the node without `connect`.
 func persistCommand(cfg Config, bin string) string {
-	c := bin + " node --server " + cfg.Server
+	c := bin + " node --relay " + cfg.Server
 	if cfg.Shell != "" {
 		c += " --shell " + shQuote(cfg.Shell)
 	}
@@ -252,7 +252,7 @@ func persistCommand(cfg Config, bin string) string {
 }
 
 func daemonArgs(cfg Config, bin string) []string {
-	args := []string{bin, "node", "--server", cfg.Server}
+	args := []string{bin, "node", "--relay", cfg.Server}
 	if cfg.Shell != "" {
 		args = append(args, "--shell", cfg.Shell)
 	}

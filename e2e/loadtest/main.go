@@ -11,7 +11,7 @@
 // so nothing has to be rewritten to take it off this host:
 //
 //	--redis URL   keep the room in a real Redis instead of a miniredis
-//	--server ADDR drive an edge already running at ADDR (no local edge, no pid)
+//	--relay ADDR drive an edge already running at ADDR (no local edge, no pid)
 //
 // That is what the Fly generator runs (.prod/fly.load-gen.toml, image built by
 // scripts/loadtest-fly/Dockerfile): the edge's own machine samples its /proc
@@ -64,8 +64,8 @@ func main() {
 		packet   = flag.Int("packet", 4096, "application frame size in bytes (the unit of packets/s)")
 		target   = flag.Float64("cpu-target", 85, "stop ramping once the edge is at this CPU% of one core")
 		redisURL = flag.String("redis", "", "keep the rooms in this Redis (redis://…) instead of an in-process miniredis")
-		server   = flag.String("server", "", "drive an edge already running at HOST:PORT instead of starting one locally (the Fly generator)")
-		edgeID   = flag.String("edge-id", "", "the --server edge's id; empty counts the tunn:node:* leases instead")
+		relay    = flag.String("relay", "", "drive an edge already running at HOST:PORT instead of starting one locally (the Fly generator)")
+		edgeID   = flag.String("edge-id", "", "the --relay edge's id; empty counts the tunn:node:* leases instead")
 		dir      = flag.String("dir", "", "keep the harness state here instead of a temporary directory")
 		out      = flag.String("json", "", "write the run's full result JSON here")
 		keep     = flag.Bool("keep", false, "keep the state directory")
@@ -78,7 +78,7 @@ func main() {
 	}
 	h, err := newHarness(harnessOpts{
 		Bin: *binDir, Loadgen: *loadgen, Nodes: *nodes, Dir: *dir,
-		Redis: *redisURL, Server: *server, EdgeID: *edgeID,
+		Redis: *redisURL, Server: *relay, EdgeID: *edgeID,
 	})
 	if err != nil {
 		fmt.Fprintln(os.Stderr, "loadtest:", err)
@@ -197,7 +197,7 @@ type harnessOpts struct {
 	Redis string
 	// Server is an edge already running at HOST:PORT; empty starts a local one.
 	Server string
-	// EdgeID names the --server edge's lease space (tunn:edge:<id>:nodes);
+	// EdgeID names the --relay edge's lease space (tunn:edge:<id>:nodes);
 	// empty counts the tunn:node:* leases, which is the same number when the
 	// store holds only this run's nodes.
 	EdgeID string
@@ -306,11 +306,11 @@ func newHarness(o harnessOpts) (*harness, error) {
 	if remote {
 		host, portStr, err := net.SplitHostPort(o.Server)
 		if err != nil {
-			return nil, fmt.Errorf("--server %q: %w", o.Server, err)
+			return nil, fmt.Errorf("--relay %q: %w", o.Server, err)
 		}
 		port, err := strconv.Atoi(portStr)
 		if err != nil {
-			return nil, fmt.Errorf("--server %q: %w", o.Server, err)
+			return nil, fmt.Errorf("--relay %q: %w", o.Server, err)
 		}
 		h.host, h.port, h.addr, h.edgeID = host, port, o.Server, o.EdgeID
 	} else if err := h.startEdge(); err != nil {
@@ -406,7 +406,7 @@ func (h *harness) startNodes() error {
 			return err
 		}
 		cfg := filepath.Join(h.dir, n.name+".ssh_config")
-		cmd := exec.Command(filepath.Join(h.bin, "tunn"), "connect", "--server", h.addr)
+		cmd := exec.Command(filepath.Join(h.bin, "tunn"), "connect", "--relay", h.addr)
 		cmd.Env = append(os.Environ(),
 			"TUNN_SSH=ssh -F "+cfg,
 			"TUNN_CACHE="+n.cache,
@@ -522,7 +522,7 @@ type stepResult struct {
 func (h *harness) step(sessions int, spec runSpec) (*stepResult, error) {
 	outFile := filepath.Join(h.dir, fmt.Sprintf("loadgen-%d.json", sessions))
 	cmd := exec.Command(h.loadgen,
-		"--server", h.addr,
+		"--relay", h.addr,
 		"--key", h.adminKey,
 		"--node", h.nodeNames(),
 		"--sessions", strconv.Itoa(sessions),
@@ -549,7 +549,7 @@ func (h *harness) step(sessions int, spec runSpec) (*stepResult, error) {
 	done := make(chan struct{})
 	go func() {
 		defer close(done)
-		// A remote edge (--server) runs on another host: there is no pid to
+		// A remote edge (--relay) runs on another host: there is no pid to
 		// read here, and its /proc is sampled by scripts/loadtest-fly/sampler.sh
 		// on the edge's own machine.
 		if h.pid <= 0 {
@@ -637,7 +637,7 @@ func (h *harness) nodeNames() string {
 
 // tunnelsHeld is the number of node tunnels the edge holds: the cardinality
 // of tunn:edge:<id>:nodes, the lease space. With a real Redis and no edge id
-// (--server without --edge-id) it counts the tunn:node:* leases instead,
+// (--relay without --edge-id) it counts the tunn:node:* leases instead,
 // which is the same number in a scratch store that holds only this run.
 func (h *harness) tunnelsHeld() int {
 	if h.rdb == nil {

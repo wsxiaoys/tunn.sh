@@ -17,7 +17,7 @@
 //
 // Usage:
 //
-//	loadgen --server 127.0.0.1:2222 --key admin_key --node gpu \
+//	loadgen --relay 127.0.0.1:2222 --key admin_key --node gpu \
 //	        --sessions 64 --warmup 5s --duration 20s --packet 4096 --out m.json
 package main
 
@@ -38,7 +38,7 @@ import (
 
 func main() {
 	var (
-		server   = flag.String("server", "", "edge address, host:port (required)")
+		relay    = flag.String("relay", "", "edge address, host:port (required)")
 		keyPath  = flag.String("key", "", "caller private key file, OpenSSH or PEM (required)")
 		user     = flag.String("user", "loadgen", "SSH user name sent to the edge (unused by tunn.sh)")
 		nodes    = flag.String("node", "", "target node name(s), comma-separated (required)")
@@ -51,7 +51,7 @@ func main() {
 		quiet    = flag.Bool("quiet", false, "no progress on stderr")
 	)
 	flag.Parse()
-	if *server == "" || *keyPath == "" || *nodes == "" {
+	if *relay == "" || *keyPath == "" || *nodes == "" {
 		flag.Usage()
 		os.Exit(2)
 	}
@@ -74,10 +74,10 @@ func main() {
 	}
 	targets := splitList(*nodes)
 
-	res := &result{Server: *server, Key: *keyPath, Nodes: targets, Requested: *sessions, Packet: *packet}
+	res := &result{Server: *relay, Key: *keyPath, Nodes: targets, Requested: *sessions, Packet: *packet}
 	start := time.Now()
 
-	live, fails, firstErr := establish(*server, *user, signer, targets, *sessions, *packet, *cmd, logf)
+	live, fails, firstErr := establish(*relay, *user, signer, targets, *sessions, *packet, *cmd, logf)
 	res.Established, res.Failed = len(live), fails
 	res.EstablishSeconds = time.Since(start).Seconds()
 	if firstErr != nil {

@@ -33,7 +33,7 @@ func TestBootstrapScript(t *testing.T) {
 	for _, want := range []string{
 		`'linux/amd64') sum=` + cs.byPlatform["linux/amd64"].sum(),
 		`download "$platform" </dev/null`,
-		"--server 'example.com:2222'", `bin="$cache/tunn"`,
+		"--relay 'example.com:2222'", `bin="$cache/tunn"`,
 		`suffix=${name#tunn-}`,
 	} {
 		if !strings.Contains(s, want) {
@@ -48,10 +48,10 @@ func TestBootstrapScript(t *testing.T) {
 	if !strings.Contains(s, `link=${HOME:-}/.local/bin/tunn`) || !strings.Contains(s, `ln -s "$bin" "$link"`) {
 		t.Errorf("script does not put tunn on PATH:\n%s", s)
 	}
-	if !strings.Contains(s, `exec "$bin" connect --server`) {
+	if !strings.Contains(s, `exec "$bin" connect --relay`) {
 		t.Errorf("default script should exec connect:\n%s", s)
 	}
-	if fg := bootstrapScript(ParsePublic("example.com:2222"), cs, connectOpts{foreground: true}); !strings.Contains(fg, `exec "$bin" node --server`) {
+	if fg := bootstrapScript(ParsePublic("example.com:2222"), cs, connectOpts{foreground: true}); !strings.Contains(fg, `exec "$bin" node --relay`) {
 		t.Errorf("foreground script should exec node:\n%s", fg)
 	}
 	cs.add("darwin/arm64", bin)
@@ -250,7 +250,7 @@ func TestBootstrapShellQuoting(t *testing.T) {
 		if err != nil {
 			t.Fatalf("%v: %s", err, out)
 		}
-		want := "[connect]\n[--server]\n[tunn.sh]\n[--shell]\n[" + shell + "]\n"
+		want := "[connect]\n[--relay]\n[tunn.sh]\n[--shell]\n[" + shell + "]\n"
 		if string(out) != want {
 			t.Errorf("shell %q: argv\n%s\nwant\n%s", shell, out, want)
 		}
