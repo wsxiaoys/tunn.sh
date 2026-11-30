@@ -699,10 +699,12 @@ func TestMesh(t *testing.T) {
 	})
 }
 
-// connectRefused is `tunn daemon`'s exit code when another node already holds
-// the cache dir's single-instance lock (cmd/tunn's exitRefused): this start was
-// refused and must not be restarted.
-const connectRefused = 3
+// connectDeclined is the exit code of a `connect` refused by the running
+// node's single-instance lock: 0, deliberately. The refusal is reported on
+// stderr, and the exit code says "nothing left to do" so that each supervisor's
+// restart-on-failure rule (systemd Restart=on-failure, launchd
+// KeepAlive{SuccessfulExit:false}) leaves the node down. See cmd/tunn.runDaemon.
+const connectDeclined = 0
 
 // refusedConnect is a second `connect --foreground` for id against the cache
 // dir its node is already in — the "connect again on a live machine" path. The
@@ -729,15 +731,16 @@ func (m *mesh) refusedConnect(id string) (result, string) {
 // can (the fetched client, the managed ssh block) and leaves the node alone:
 // the newcomer is refused by the single-instance lock, so there is no second
 // registration, no replace and no restart. Only a node that is actually gone
-// gets started again by a connect.
+// gets started again by a connect. The refusal exits 0 — the stderr line is
+// what reports it — so this test keys on the message, not the code.
 func TestReconnectUpdatesWithoutRestarting(t *testing.T) {
 	m := newMesh(t)
 	m.connect("gpu")
 	firstLog := m.logs["gpu"]
 
 	res, output := m.refusedConnect("gpu")
-	if res.code != connectRefused {
-		t.Fatalf("second connect: code %d, want %d:\n%s", res.code, connectRefused, output)
+	if res.code != connectDeclined {
+		t.Fatalf("second connect: code %d, want %d:\n%s", res.code, connectDeclined, output)
 	}
 	if !strings.Contains(output, "another node is already running") {
 		t.Fatalf("second connect did not name the running node:\n%s", output)

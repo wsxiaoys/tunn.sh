@@ -232,11 +232,12 @@ func TestIdentitySSHConfig(t *testing.T) {
 		t.Fatalf("ssh tunn.sh+gpu: %+v", r)
 	}
 	// Idempotent, and harmless while the node is up: a reconnect is refused by
-	// the running node's single-instance lock (exit 3) but still rewrites the
-	// managed block — exactly one, and the node is left running.
+	// the running node's single-instance lock (exit 0, reported on stderr) but
+	// still rewrites the managed block — exactly one, and the node is left
+	// running.
 	res, output := m.refusedConnect("mac")
-	if res.code != connectRefused {
-		t.Fatalf("reconnect: code %d, want %d:\n%s", res.code, connectRefused, output)
+	if res.code != connectDeclined {
+		t.Fatalf("reconnect: code %d, want %d:\n%s", res.code, connectDeclined, output)
 	}
 	b2, _ := os.ReadFile(cfgPath)
 	if n := strings.Count(string(b2), ">>> tunn.sh connect (managed) >>>"); n != 1 {

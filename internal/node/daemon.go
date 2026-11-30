@@ -230,9 +230,10 @@ func (l *daemonLock) release() {
 // It retries a held lock on the daemonLockRetry/daemonLockTries cadence (long
 // enough that a replace-style restart — the launcher stops the old node, then
 // starts a new one — does not depend on millisecond timing), then reports it as
-// DaemonRunningError rather than waiting forever: a second start must fail
-// fast and cleanly so a supervisor (systemd's RestartPreventExitStatus=3) leaves
-// it down instead of crash-looping.
+// DaemonRunningError rather than waiting forever: a second start must give up
+// fast and cleanly, because `tunn daemon` exits 0 for it (see
+// cmd/tunn.runDaemon) and a supervisor's restart-on-failure rule then leaves
+// the node down instead of relaunching it into the same refusal.
 //
 // The pid file is never unlinked: unlinking a lock file is how two holders
 // appear (the second locks a fresh inode while the first still owns the old
@@ -356,9 +357,13 @@ func systemdUnit(args []string, env map[string]string) string {
 	for i, a := range args {
 		q[i] = systemdQuote(a)
 	}
+	// Restart=on-failure is the whole "keep the node up" policy: a tunnel that
+	// dies comes back, while a refusal (exit 0 — see cmd/tunn.runDaemon) does
+	// not, because there is nothing left to try. No RestartPreventExitStatus is
+	// needed, and launchd has no equivalent of it: KeepAlive{SuccessfulExit:
+	// false} reads the same way.
 	fmt.Fprintf(&b, "ExecStart=%s\nRestart=on-failure\nRestartSec=5\n", strings.Join(q, " "))
-	// Exit 3 = refused by tunn.sh (revoked, replaced, room closed): stay down.
-	b.WriteString("RestartPreventExitStatus=3\n\n[Install]\nWantedBy=default.target\n")
+	b.WriteString("\n[Install]\nWantedBy=default.target\n")
 	return b.String()
 }
 

@@ -45,9 +45,8 @@ import (
 
 // Exit codes.
 const (
-	exitErr     = 1
-	exitUsage   = 2
-	exitRefused = 3 // tunn.sh refused this node; do not restart
+	exitErr   = 1
+	exitUsage = 2
 )
 
 func main() {
@@ -159,7 +158,8 @@ func runConnect(args []string) {
 // autostart unit runs (`tunn daemon --relay …`) and how debug/CI drive a node
 // without installing anything. It refreshes the managed ssh block on every
 // start, then blocks until interrupted. A second daemon on the same cache dir
-// exits 3 (exitRefused) with the "already running" message.
+// prints the "already running" message and exits 0 (see the refusal branch
+// below).
 func runDaemon(args []string) {
 	fs := flag.NewFlagSet("daemon", flag.ExitOnError)
 	relay := fs.String("relay", "tunn.sh", "tunn.sh relay address (host or host:port)")
@@ -182,7 +182,16 @@ func runDaemon(args []string) {
 		var fatal *node.FatalError
 		var running *node.DaemonRunningError
 		if errors.As(err, &fatal) || errors.As(err, &running) {
-			os.Exit(exitRefused)
+			// Refused, not failed: another daemon already holds this cache
+			// dir's lock, or tunn.sh will not have us (revoked, replaced, room
+			// closed). Retrying is pointless, so exit 0 and let each
+			// supervisor's restart-on-failure rule (systemd Restart=on-failure,
+			// launchd KeepAlive{SuccessfulExit:false}) leave the node down.
+			// That is the one rule both platforms share — neither an exit code
+			// nor an exit-code allowlist is needed, and launchd has no
+			// equivalent of RestartPreventExitStatus anyway. The stderr line
+			// above is the signal; the exit code means "nothing left to do".
+			return
 		}
 		os.Exit(exitErr)
 	}

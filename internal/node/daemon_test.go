@@ -144,10 +144,16 @@ func TestInstallDaemonFirstInstallSystemd(t *testing.T) {
 		t.Fatalf("read unit: %v", err)
 	}
 	unit := string(got)
-	for _, want := range []string{"Restart=on-failure", "RestartPreventExitStatus=3", "ExecStart="} {
+	for _, want := range []string{"Restart=on-failure", "ExecStart="} {
 		if !strings.Contains(unit, want) {
 			t.Fatalf("unit missing %q:\n%s", want, unit)
 		}
+	}
+	// A refusal must not be restarted, and that is carried by the exit code
+	// alone (`tunn daemon` exits 0 for it), so the unit needs no
+	// RestartPreventExitStatus — which launchd has no equivalent of anyway.
+	if strings.Contains(unit, "RestartPreventExitStatus") {
+		t.Fatalf("unit should not carry RestartPreventExitStatus:\n%s", unit)
 	}
 }
 
@@ -490,13 +496,14 @@ func TestLockDaemonIsExclusive(t *testing.T) {
 }
 
 // Two daemon instances on one cache dir: the first holds the single-instance
-// lock, the second must exit 3 (exitRefused, which `tunn daemon` maps
-// DaemonRunningError to) with the "already running" message, and the first must
-// stay alive. Re-exec this test binary as each instance (as
+// lock, the second must print the "already running" message and exit 0 — a
+// refusal is not a failure, because a supervisor's restart-on-failure rule is
+// what keeps the node down (see cmd/tunn.runDaemon) — and the first must stay
+// alive. Re-exec this test binary as each instance (as
 // TestStartDetachedSurvivesParentExit does): the first blocks on a fake ssh so
-// it keeps the lock, the second is refused before it dials anything. With the
-// lock removed from Run the second would dial its fake ssh and exit 0, so this
-// fails.
+// it keeps the lock, the second is refused before it dials anything. The
+// discriminator is the message, not the exit code: with the lock removed from
+// Run the second dials its /bin/false ssh and reports that instead.
 func TestDaemonRefusesSecondInstance(t *testing.T) {
 	if role := os.Getenv("TUNN_DAEMON_TEST_ROLE"); role != "" {
 		// role=first holds the lock by blocking in runOnce; role=second must
@@ -515,9 +522,10 @@ func TestDaemonRefusesSecondInstance(t *testing.T) {
 		})
 		var running *DaemonRunningError
 		if errors.As(err, &running) {
-			// Mirror cmd/tunn: DaemonRunningError is exitRefused (3).
+			// Mirror cmd/tunn: a refusal exits 0, so a supervisor's
+			// restart-on-failure leaves the node down.
 			fmt.Fprintln(os.Stderr, err)
-			os.Exit(3)
+			return
 		}
 		if role == "second" {
 			fmt.Fprintf(os.Stderr, "second instance did not refuse: %v\n", err)
@@ -555,13 +563,12 @@ func TestDaemonRefusesSecondInstance(t *testing.T) {
 	second := exec.Command(os.Args[0], "-test.run=TestDaemonRefusesSecondInstance")
 	second.Env = append(os.Environ(), "TUNN_DAEMON_TEST_ROLE=second", "TUNN_DAEMON_TEST_CACHE="+cache)
 	out, err := second.CombinedOutput()
-	var exit *exec.ExitError
-	if !errors.As(err, &exit) {
-		t.Fatalf("second instance exited clean (err %v); it must fail:\n%s", err, out)
+	if err != nil {
+		t.Fatalf("second instance failed (err %v); a refusal is not a failure:\n%s", err, out)
 	}
-	if code := exit.ExitCode(); code != 3 {
-		t.Fatalf("second instance exit = %d, want 3 (exitRefused):\n%s", code, out)
-	}
+	// The message, not the exit code, is the discriminator: exit 0 is
+	// deliberate (a supervisor's restart-on-failure rule is what keeps the node
+	// down), so the code cannot tell a refusal from a node that ran.
 	if !strings.Contains(string(out), "already running") {
 		t.Fatalf("second instance output missing the refusal:\n%s", out)
 	}
