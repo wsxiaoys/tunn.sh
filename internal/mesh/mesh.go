@@ -32,7 +32,7 @@ import (
 // Errors returned when resolving targets.
 var (
 	ErrDenied       = errors.New("permission denied")
-	ErrBadTarget    = errors.New("unknown target: use ssh tunn.sh+<name>; install the ssh config block once with `ssh tunn.sh ssh-config | sh`")
+	ErrBadTarget    = errors.New("unknown target: use ssh -J tunn.sh <name>, or ssh tunn.sh+<name>; install the ssh config block once with `ssh tunn.sh ssh-config | sh`")
 	ErrOffline      = errors.New("node is offline")
 	ErrNotNodeKey   = errors.New("this key is not authorized as a node")
 	ErrNoLongerNode = errors.New("this key is no longer a node")
@@ -642,10 +642,11 @@ func (m *Mesh) Online(roomID string) []NodeInfo {
 	return out
 }
 
-// TargetPrefix is the explicit `-J` form of a target, immune to ssh_config
-// entries for the bare name: `ssh -J` forwards to the *resolved* HostName, so
-// a `Host gpu-1` block would otherwise change the target. It is silently
-// accepted for `ssh -J tunn.sh node+<name>` but is not documented anywhere.
+// TargetPrefix is the explicit `-J` form of a target: `ssh -J tunn.sh
+// node+<name>`. It stays immune to ssh_config entries for the bare name —
+// `ssh -J` forwards to the *resolved* HostName, so a `Host gpu-1` block would
+// otherwise change the target — and remains a silent alias for callers that
+// spell it out. The bare name is the documented `-J` form (see ParseTarget).
 const TargetPrefix = "node+"
 
 // ShortPrefix is the documented, one-token target `ssh tunn.sh+<name>`, which
@@ -656,8 +657,9 @@ const TargetPrefix = "node+"
 const ShortPrefix = "tunn.sh+"
 
 // ParseTarget validates a ProxyJump host: "tunn.sh+<name>" (the documented
-// short form) or "node+<name>" (the silent `-J` form). A bare name or any
-// other prefix is refused.
+// short form), "node+<name>" (the ssh_config-immune alias), or a bare <name>
+// (the documented `ssh -J tunn.sh <name>` form). Anything that is not a valid
+// node name is refused.
 func ParseTarget(host string) (name string, err error) {
 	host = strings.ToLower(host)
 	switch {
@@ -666,7 +668,7 @@ func ParseTarget(host string) (name string, err error) {
 	case strings.HasPrefix(host, TargetPrefix):
 		name = host[len(TargetPrefix):]
 	default:
-		return "", fmt.Errorf("%q: %w", host, ErrBadTarget)
+		name = host // the bare `-J` form: ssh -J tunn.sh <name>
 	}
 	if !store.ValidName(name) {
 		return "", fmt.Errorf("%q: %w", host, ErrBadTarget)

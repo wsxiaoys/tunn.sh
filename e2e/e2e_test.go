@@ -541,10 +541,16 @@ func TestMesh(t *testing.T) {
 				t.Fatalf("%s → %s exec: %+v", c.id, c.target, r)
 			}
 		}
+		// The bare name is the documented -J form: no prefix needed.
+		r := m.run("mac", "ssh", "", "-J", host, "gpu", "echo out; echo err >&2; exit 7")
+		if r.stdout != "out\n" || r.stderr != "err\n" || r.code != 7 {
+			t.Fatalf("mac → gpu bare exec: %+v", r)
+		}
 	})
 
 	// A `Host gpu` block in ssh_config rewrites the forward target; both
-	// prefixed forms are immune, and a bare name is refused (M8).
+	// prefixed forms are immune, while the bare name follows the rewrite, so
+	// the relay sees `4.tcp.example.invalid` and refuses it as a bad node name.
 	t.Run("ssh_config clash", func(t *testing.T) {
 		base, _ := os.ReadFile(m.cfg["mac"])
 		cfg := filepath.Join(m.dir, "clash.ssh_config")
@@ -667,10 +673,13 @@ func TestMesh(t *testing.T) {
 		if r := m.run("admin", "ssh", "", "-J", host, "node+gpu", "echo pwned"); r.code != 0 || !strings.Contains(r.stdout, "pwned") {
 			t.Errorf("admin → node+gpu should run: %+v", r)
 		}
-		// A bare name is refused before any lookup (the message is checked
-		// under LogLevel INFO in the clash test above).
-		if r := m.run("admin", "ssh", "", "-J", host, "gpu", "echo pwned"); r.code == 0 || strings.Contains(r.stdout, "pwned") {
-			t.Errorf("bare target should be refused: %+v", r)
+		// A bare name is the documented `-J` form: it reaches Resolve like a
+		// prefixed one (the clash test above covers the rewritten-host case).
+		if r := m.run("admin", "ssh", "", "-J", host, "gpu", "echo pwned"); r.code != 0 || !strings.Contains(r.stdout, "pwned") {
+			t.Errorf("admin → bare gpu should run: %+v", r)
+		}
+		if r := m.run("gpu", "ssh", "", "-J", host, "mac", "echo pwned"); r.code == 0 || strings.Contains(r.stdout, "pwned") {
+			t.Errorf("gpu → bare mac should be denied: %+v", r)
 		}
 		// Other prefixes are refused too (the old forms are gone).
 		for _, target := range []string{"example.com", "agent", "box+gpu"} {

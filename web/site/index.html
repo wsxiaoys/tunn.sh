@@ -66,7 +66,7 @@ footer .note + .note { margin-top: 0.25rem; }
 <div class="row"><span class="note"># on your computer: invite a node in the tui</span><code class="cmd"><span class="ps">$ </span><span>ssh tunn.sh</span></code></div>
 <div class="row"><span class="note"># on the node: single static binary, outbound-only</span><code class="cmd"><span class="ps">$ </span><span>ssh tunn.sh connect --code &lt;code&gt; | sh</span></code></div>
 <h2># -- reach a node</h2>
-<div class="row"><span class="note"># ssh, scp, rsync, -L all work</span><span class="note"># end-to-end encrypted — tunn.sh never sees your traffic</span><code class="cmd"><span class="ps">$ </span><span>ssh -J tunn.sh node+&lt;node&gt;</span></code></div>
+<div class="row"><span class="note"># ssh, scp, rsync, -L all work</span><span class="note"># end-to-end encrypted — tunn.sh never sees your traffic</span><code class="cmd"><span class="ps">$ </span><span>ssh -J tunn.sh &lt;node&gt;</span></code></div>
 <div class="row"><span class="note"># or install ssh config + direct QUIC dialer</span><code class="cmd"><span class="ps">$ </span><span>ssh tunn.sh ssh-config | sh</span></code><code class="cmd"><span class="ps">$ </span><span>ssh tunn.sh+&lt;node&gt;</span></code></div>
 </div>
 <footer><p class="note"># no account, no signup — your SSH key is the identity</p></footer>
