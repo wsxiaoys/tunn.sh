@@ -7,10 +7,8 @@ import 'package:conduit/features/room/domain/room_info.dart';
 import 'package:conduit/features/room/presentation/onboarding_page.dart';
 import 'package:conduit/features/room/presentation/room_controller.dart';
 import 'package:conduit/features/room/presentation/room_page.dart';
-import 'package:conduit/features/sftp/domain/file_export.dart';
 import 'package:conduit/features/sftp/domain/sftp_repository.dart';
 import 'package:conduit/features/sftp/domain/upload_manifest.dart';
-import 'package:conduit/features/sftp/presentation/sftp_browser_page.dart';
 import 'package:conduit/features/terminal/domain/host_key_prompt.dart';
 import 'package:conduit/features/terminal/domain/host_key_verifier.dart';
 import 'package:conduit/features/terminal/domain/ssh_terminal_repository.dart';
@@ -24,7 +22,7 @@ import 'package:flutter/material.dart';
 /// The room-first home. It routes between onboarding and the room, owns the
 /// global host-key prompt loop (so a key prompt raised while connecting to a
 /// node is shown even when the room screen is not the top route), and opens the
-/// two-hop terminal and SFTP screens for a tapped node.
+/// two-hop terminal for a tapped node.
 class RoomShell extends StatefulWidget {
   const RoomShell({
     required this.roomController,
@@ -36,7 +34,6 @@ class RoomShell extends StatefulWidget {
     required this.promptCoordinator,
     required this.sftpRepository,
     required this.uploadManifestRepository,
-    required this.fileExport,
     super.key,
   });
 
@@ -49,7 +46,6 @@ class RoomShell extends StatefulWidget {
   final HostKeyPromptCoordinator promptCoordinator;
   final SftpRepository sftpRepository;
   final UploadManifestRepository uploadManifestRepository;
-  final FileExport fileExport;
 
   @override
   State<RoomShell> createState() => _RoomShellState();
@@ -140,7 +136,6 @@ class _RoomShellState extends State<RoomShell> {
       workspace: widget.workspaceController,
       palette: widget.themeController.palette,
       onOpenTerminal: _openTerminal,
-      onOpenFiles: _openFiles,
       onOpenAppearance: _openAppearance,
       onOpenTrustedKeys: _openTrustedKeys,
       onLock: _lock,
@@ -162,19 +157,6 @@ class _RoomShellState extends State<RoomShell> {
       ),
     );
     _terminalPageOpen = false;
-  }
-
-  Future<void> _openFiles(RoomNode node) async {
-    await Navigator.of(context).push(
-      MaterialPageRoute<void>(
-        builder: (_) => SftpBrowserPage(
-          host: widget.roomController.hostFor(node),
-          repository: widget.sftpRepository,
-          fileExport: widget.fileExport,
-          themeController: widget.themeController,
-        ),
-      ),
-    );
   }
 
   Future<void> _openAppearance() async {

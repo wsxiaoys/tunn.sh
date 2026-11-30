@@ -59,7 +59,6 @@ void main() {
         workspace: workspace,
         palette: AppPalette.catppuccin,
         onOpenTerminal: (_) {},
-        onOpenFiles: (_) {},
         onOpenAppearance: () {},
         onOpenTrustedKeys: () {},
         onLock: () {},

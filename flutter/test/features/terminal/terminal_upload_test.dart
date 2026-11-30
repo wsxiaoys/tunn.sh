@@ -5,9 +5,9 @@ import 'package:conduit/core/theme/terminal_appearance.dart';
 import 'package:conduit/core/theme/theme_controller.dart';
 import 'package:conduit/features/room/domain/room_target.dart';
 import 'package:conduit/features/sftp/domain/sftp_entry.dart';
-import 'package:conduit/features/sftp/domain/upload_manifest.dart';
-import 'package:conduit/features/sftp/presentation/sftp_browser_controller.dart'
+import 'package:conduit/features/sftp/domain/sftp_upload_file.dart'
     show SftpUploadFile;
+import 'package:conduit/features/sftp/domain/upload_manifest.dart';
 import 'package:conduit/features/terminal/presentation/terminal_page.dart';
 import 'package:conduit/features/terminal/presentation/terminal_upload_controller.dart';
 import 'package:conduit/features/terminal/presentation/terminal_workspace_controller.dart';
