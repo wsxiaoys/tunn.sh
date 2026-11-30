@@ -246,7 +246,7 @@ func eligible(cache string) bool {
 
 // syncBaseArgs matches the dial agent's ControlMaster options so the sync ssh
 // reuses the warm master: -T, a short connect timeout, ControlMaster=auto on
-// the same control path with ControlPersist=60, BatchMode, and -p for a
+// the same control path with ControlPersist=300, BatchMode, and -p for a
 // non-22 relay port.
 func syncBaseArgs(relay string) []string {
 	args := []string{
@@ -254,7 +254,7 @@ func syncBaseArgs(relay string) []string {
 		"-o", "ConnectTimeout=5",
 		"-o", "ControlMaster=auto",
 		"-o", "ControlPath=" + controlSocketPath(),
-		"-o", "ControlPersist=60",
+		"-o", "ControlPersist=300",
 		"-o", "BatchMode=yes",
 	}
 	if _, port := splitRelay(relay); port != "" && port != "22" {

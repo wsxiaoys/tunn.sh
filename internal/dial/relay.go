@@ -305,7 +305,7 @@ func (t *sshCLI) baseArgs(batch bool) []string {
 		"-o", "ConnectTimeout=5",
 		"-o", "ControlMaster=auto",
 		"-o", "ControlPath=" + t.controlPath(),
-		"-o", "ControlPersist=60",
+		"-o", "ControlPersist=300",
 	}
 	if batch {
 		args = append(args, "-o", "BatchMode=yes")
