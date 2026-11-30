@@ -35,6 +35,9 @@ class TerminalSessionController extends ChangeNotifier {
     this.cwdPollInterval = const Duration(seconds: 3),
     this.cpuWarmupDelay = const Duration(milliseconds: 1200),
     this.prefetchDebounce = const Duration(milliseconds: 1200),
+    this.reconnectInitialDelay = const Duration(seconds: 1),
+    this.reconnectMaxDelay = const Duration(seconds: 15),
+    this.maxAutoReconnectAttempts = 6,
     TerminalEnterSequence enterSequence = TerminalEnterSequence.cr,
   }) : keyboard = TerminalKeyboardController(defaultInputHandler),
        terminal = Terminal(maxLines: 10000) {
@@ -59,6 +62,15 @@ class TerminalSessionController extends ChangeNotifier {
   /// How long a new folder must hold still before its files are prefetched,
   /// matching the web client's 1200 ms warm timer (`Terminal.tsx`).
   final Duration prefetchDebounce;
+
+  /// Initial backoff before silently reconnecting after an unexpected drop.
+  final Duration reconnectInitialDelay;
+
+  /// Upper bound for exponential backoff between automatic reconnect attempts.
+  final Duration reconnectMaxDelay;
+
+  /// Maximum consecutive automatic reconnect attempts after an unexpected drop.
+  final int maxAutoReconnectAttempts;
 
   /// The session's files cache and prefetch coordinator. Created on first use
   /// so it can bind the (overridable) [openSftp] and [exec] of this instance.
@@ -86,8 +98,11 @@ class TerminalSessionController extends ChangeNotifier {
   int _pendingColumns = 0;
   int _pendingRows = 0;
   bool _disconnecting = false;
+  bool _userDisconnected = false;
   bool _silentReconnect = false;
   bool _disposed = false;
+  Timer? _reconnectTimer;
+  int _reconnectAttempt = 0;
   TerminalEnterSequence _enterSequence = TerminalEnterSequence.cr;
   int _connectionGeneration = 0;
   int? _lastIosEnterOutputMs;
@@ -177,6 +192,11 @@ class TerminalSessionController extends ChangeNotifier {
       return;
     }
 
+    if (!_silentReconnect) {
+      _userDisconnected = false;
+      _cancelAutoReconnect();
+    }
+
     final generation = ++_connectionGeneration;
     _outputFilter.reset();
     _status = TerminalConnectionStatus.connecting;
@@ -230,13 +250,15 @@ class TerminalSessionController extends ChangeNotifier {
           .transform(const Utf8Decoder(allowMalformed: true))
           .listen(_writeTerminalOutput, onError: _handleStreamError);
       _doneSubscription = session.done.asStream().listen((_) {
-        if (_status == TerminalConnectionStatus.connected) {
+        if (_status == TerminalConnectionStatus.connected &&
+            !_userDisconnected &&
+            !_disconnecting) {
           _status = TerminalConnectionStatus.disconnected;
           _stopStatusPolling();
           _clearNodeStatus();
           unawaited(_resetFilesCache());
-          terminal.write('\r\nConnection closed.\r\n');
           notifyListeners();
+          _scheduleAutoReconnect();
         }
       }, onError: _handleStreamError);
 
@@ -247,6 +269,7 @@ class TerminalSessionController extends ChangeNotifier {
       }
 
       _status = TerminalConnectionStatus.connected;
+      _cancelAutoReconnect();
       notifyListeners();
       _startStatusPolling();
     } on AppFailure catch (failure) {
@@ -263,6 +286,8 @@ class TerminalSessionController extends ChangeNotifier {
   }
 
   Future<void> disconnect() async {
+    _userDisconnected = true;
+    _cancelAutoReconnect();
     if (_disconnecting ||
         _status == TerminalConnectionStatus.disconnected ||
         _status == TerminalConnectionStatus.idle) {
@@ -320,15 +345,61 @@ class TerminalSessionController extends ChangeNotifier {
   /// reconnect does not clear it), showing no "Connecting…"/"Disconnected"
   /// banner, and re-sending nothing the user had already typed.
   Future<void> handleAppResumed() async {
-    if (_disposed || _session == null) return;
-    if (_status == TerminalConnectionStatus.connected && _session!.isAlive) {
+    if (_disposed ||
+        _userDisconnected ||
+        _status == TerminalConnectionStatus.idle ||
+        _status == TerminalConnectionStatus.connecting) {
+      return;
+    }
+    if (_status == TerminalConnectionStatus.connected &&
+        (_session?.isAlive ?? false)) {
       forceResize();
       return;
     }
-    if (_status == TerminalConnectionStatus.connected ||
-        _status == TerminalConnectionStatus.disconnected ||
-        _status == TerminalConnectionStatus.failed) {
-      await _reconnectSilently();
+    _cancelAutoReconnect();
+    await _reconnectSilently();
+    if (!_disposed &&
+        !_userDisconnected &&
+        _status != TerminalConnectionStatus.connected) {
+      _scheduleAutoReconnect();
+    }
+  }
+
+  void _cancelAutoReconnect() {
+    _reconnectTimer?.cancel();
+    _reconnectTimer = null;
+    _reconnectAttempt = 0;
+  }
+
+  void _scheduleAutoReconnect() {
+    if (_disposed || _userDisconnected || _reconnectTimer != null) {
+      return;
+    }
+    if (_reconnectAttempt >= maxAutoReconnectAttempts) {
+      terminal.write('\r\nConnection closed.\r\n');
+      notifyListeners();
+      return;
+    }
+    final shift = _reconnectAttempt.clamp(0, 10);
+    final rawDelay = reconnectInitialDelay * (1 << shift);
+    final delay = rawDelay > reconnectMaxDelay ? reconnectMaxDelay : rawDelay;
+    _reconnectAttempt += 1;
+    _reconnectTimer = Timer(delay, () => unawaited(_attemptAutoReconnect()));
+  }
+
+  Future<void> _attemptAutoReconnect() async {
+    _reconnectTimer = null;
+    if (_disposed ||
+        _userDisconnected ||
+        _status == TerminalConnectionStatus.connected ||
+        _status == TerminalConnectionStatus.connecting) {
+      return;
+    }
+    await _reconnectSilently();
+    if (!_disposed &&
+        !_userDisconnected &&
+        _status != TerminalConnectionStatus.connected) {
+      _scheduleAutoReconnect();
     }
   }
 
@@ -457,9 +528,17 @@ class TerminalSessionController extends ChangeNotifier {
     if (_disposed || _status != TerminalConnectionStatus.connected) {
       return;
     }
-    terminal.write('\r\n$error\r\n');
+    _stopStatusPolling();
+    _clearNodeStatus();
+    unawaited(_resetFilesCache());
     _status = TerminalConnectionStatus.failed;
+    if (_userDisconnected) {
+      terminal.write('\r\n$error\r\n');
+      notifyListeners();
+      return;
+    }
     notifyListeners();
+    _scheduleAutoReconnect();
   }
 
   /// Begins polling cwd and stats for a session that exposes [SshSessionAux].
@@ -664,13 +743,16 @@ class TerminalSessionController extends ChangeNotifier {
       return;
     }
     _status = TerminalConnectionStatus.failed;
-    terminal.write('\r\n$message\r\n');
+    if (!_silentReconnect) {
+      terminal.write('\r\n$message\r\n');
+    }
     notifyListeners();
   }
 
   @override
   void dispose() {
     _disposed = true;
+    _cancelAutoReconnect();
     _connectionGeneration += 1;
     _stopStatusPolling();
     _clearNodeStatus();

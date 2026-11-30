@@ -128,7 +128,7 @@ class TunnApp extends StatefulWidget {
 }
 
 class _TunnAppState extends State<TunnApp> with WidgetsBindingObserver {
-  AppLifecycleState _lifecycleState = AppLifecycleState.resumed;
+  bool _wasBackgrounded = false;
 
   @override
   void initState() {
@@ -146,17 +146,21 @@ class _TunnAppState extends State<TunnApp> with WidgetsBindingObserver {
 
   @override
   void didChangeAppLifecycleState(AppLifecycleState state) {
-    final previous = _lifecycleState;
-    _lifecycleState = state;
+    if (state == AppLifecycleState.paused ||
+        state == AppLifecycleState.hidden) {
+      _wasBackgrounded = true;
+      return;
+    }
 
     if (state == AppLifecycleState.resumed) {
       for (final session in widget.workspaceController.sessions) {
         session.forceResize();
       }
-      // Only refresh the room / re-verify sessions when genuinely returning
-      // from the background — not on the initial resumed state.
-      if (previous == AppLifecycleState.paused ||
-          previous == AppLifecycleState.hidden) {
+      // Track backgrounding with a latch instead of checking the immediately
+      // preceding state: on iOS the resume sequence is paused -> inactive ->
+      // resumed, so the previous state at resumed is always inactive.
+      if (_wasBackgrounded) {
+        _wasBackgrounded = false;
         unawaited(widget.roomController.refreshSilently());
         unawaited(widget.workspaceController.handleAppResumed());
       }

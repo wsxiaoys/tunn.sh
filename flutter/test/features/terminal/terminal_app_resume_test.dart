@@ -61,6 +61,110 @@ void main() {
         bannersBefore,
       );
     });
+
+    test('unexpected session drop auto-reconnects silently with backoff', () async {
+      final first = TrackableTerminalSession();
+      final second = TrackableTerminalSession();
+      var attempts = 0;
+      final repository = CountingTerminalRepository((_) {
+        attempts += 1;
+        if (attempts == 1) return first;
+        if (attempts == 2) {
+          throw Exception('network still down');
+        }
+        return second;
+      });
+      final controller = TerminalSessionController(
+        host: buildHost('auto-reconnect'),
+        repository: repository,
+        reconnectInitialDelay: const Duration(milliseconds: 10),
+        reconnectMaxDelay: const Duration(milliseconds: 20),
+      );
+      addTearDown(controller.dispose);
+
+      await controller.connect();
+      controller.terminal.write('KEEP-ME\r\n');
+      expect(controller.status, TerminalConnectionStatus.connected);
+
+      // Simulate an unexpected remote/socket drop.
+      await first.close();
+      await Future<void>.delayed(const Duration(milliseconds: 80));
+
+      expect(attempts, 3);
+      expect(controller.status, TerminalConnectionStatus.connected);
+      expect(_terminalText(controller.terminal), contains('KEEP-ME'));
+    });
+
+    test('explicit disconnect disables auto-reconnect and resume reconnect', () async {
+      final first = TrackableTerminalSession();
+      final repository = CountingTerminalRepository((_) => first);
+      final controller = TerminalSessionController(
+        host: buildHost('manual-disconnect'),
+        repository: repository,
+        reconnectInitialDelay: const Duration(milliseconds: 10),
+      );
+      addTearDown(controller.dispose);
+
+      await controller.connect();
+      await controller.disconnect();
+      await Future<void>.delayed(const Duration(milliseconds: 30));
+      await controller.handleAppResumed();
+
+      expect(repository.connectCount, 1);
+      expect(controller.status, TerminalConnectionStatus.disconnected);
+    });
+
+    test('handleAppResumed recovers a failed session with null _session', () async {
+      final recovered = TrackableTerminalSession();
+      var attempts = 0;
+      final repository = CountingTerminalRepository((_) {
+        attempts += 1;
+        if (attempts == 1) {
+          throw Exception('offline on initial connect');
+        }
+        return recovered;
+      });
+      final controller = TerminalSessionController(
+        host: buildHost('resume-after-fail'),
+        repository: repository,
+      );
+      addTearDown(controller.dispose);
+
+      await controller.connect();
+      expect(controller.status, TerminalConnectionStatus.failed);
+
+      await controller.handleAppResumed();
+
+      expect(attempts, 2);
+      expect(controller.status, TerminalConnectionStatus.connected);
+    });
+
+    test('auto-reconnect stops after maxAutoReconnectAttempts', () async {
+      final first = TrackableTerminalSession();
+      var attempts = 0;
+      final repository = CountingTerminalRepository((_) {
+        attempts += 1;
+        if (attempts == 1) return first;
+        throw Exception('still unreachable');
+      });
+      final controller = TerminalSessionController(
+        host: buildHost('exhausted'),
+        repository: repository,
+        reconnectInitialDelay: const Duration(milliseconds: 5),
+        reconnectMaxDelay: const Duration(milliseconds: 10),
+        maxAutoReconnectAttempts: 2,
+      );
+      addTearDown(controller.dispose);
+
+      await controller.connect();
+      await first.close();
+      await Future<void>.delayed(const Duration(milliseconds: 80));
+
+      // 1 initial connect + 2 retries = 3 total attempts.
+      expect(attempts, 3);
+      expect(controller.status, TerminalConnectionStatus.failed);
+      expect(_terminalText(controller.terminal), contains('Connection closed.'));
+    });
   });
 }
 
