@@ -14,6 +14,7 @@ import 'package:conduit/features/terminal/presentation/terminal_upload_controlle
 import 'package:conduit/features/terminal/presentation/terminal_workspace_controller.dart';
 import 'package:conduit/features/terminal/presentation/widgets/empty_terminal_state.dart';
 import 'package:conduit/features/terminal/presentation/widgets/session_tabs.dart';
+import 'package:conduit/features/terminal/presentation/widgets/terminal_files_panel.dart';
 import 'package:conduit/features/terminal/presentation/widgets/terminal_header.dart';
 import 'package:conduit/features/terminal/presentation/widgets/terminal_surface.dart';
 import 'package:conduit/features/terminal/presentation/widgets/terminal_upload_sheet.dart';
@@ -164,6 +165,16 @@ class _TerminalPageState extends State<TerminalPage> {
     _focusNode.requestFocus();
   }
 
+  Future<void> _openFilesPanel(TerminalSessionController session) async {
+    await showTerminalFilesPanel(
+      context: context,
+      session: session,
+      palette: widget.themeController.palette,
+      brightness: Theme.of(context).brightness,
+    );
+    _focusNode.requestFocus();
+  }
+
   void _setSystemUiFullscreen(bool fullscreen) {
     SystemChrome.setEnabledSystemUIMode(
       fullscreen ? SystemUiMode.immersiveSticky : SystemUiMode.edgeToEdge,
@@ -205,6 +216,8 @@ class _TerminalPageState extends State<TerminalPage> {
                         palette: palette,
                         brightness: brightness,
                         onBack: () => Navigator.of(context).pop(),
+                        onOpenFiles: () =>
+                            unawaited(_openFilesPanel(activeSession)),
                         onReconnect: () async {
                           await activeSession.disconnect();
                           await activeSession.connect();
