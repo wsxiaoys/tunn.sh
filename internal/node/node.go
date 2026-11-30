@@ -87,9 +87,15 @@ func Run(ctx context.Context, cfg Config) error {
 
 	connected := false
 	backoff := time.Second
+	// useFallback starts set when the policy forces :443; in auto mode the
+	// first direct :22 failure flips it on and the node retries over :443.
+	// Once chosen it stays on across reconnects, so a blocked :22 is not
+	// re-probed on every drop.
+	useFallback := ssh443Mode() == "always" && ssh443Applies(cfg)
+	triedFallback := useFallback
 	for {
 		start := time.Now()
-		err := runOnce(ctx, cfg, srv, direct, &connected)
+		err := runOnce(ctx, cfg, srv, direct, &connected, useFallback)
 		if ctx.Err() != nil {
 			return nil
 		}
@@ -98,6 +104,13 @@ func Run(ctx context.Context, cfg Config) error {
 			return err
 		}
 		if !connected {
+			if mode := ssh443Mode(); mode == "auto" && !triedFallback && ssh443Applies(cfg) {
+				triedFallback = true
+				useFallback = true
+				fmt.Fprintf(cfg.Log, "tunn.sh: could not reach %s over :22 (%v); retrying over :443\n",
+					cfg.Server, errOr(err, "closed"))
+				continue
+			}
 			if err == nil {
 				err = errors.New("connection closed")
 			}
@@ -123,12 +136,17 @@ func errOr(err error, s string) string {
 	return err.Error()
 }
 
-// sshArgs builds the stock ssh invocation opening the node subsystem.
-func sshArgs(cfg Config) []string {
+// sshArgs builds the stock ssh invocation opening the node subsystem. When
+// fallback is set, ssh reaches the relay through the :443 WebSocket bridge
+// (a ProxyCommand) instead of a direct TCP :22 connection.
+func sshArgs(cfg Config, fallback bool) []string {
 	host, port := splitServer(cfg.Server)
 	args := append([]string(nil), cfg.SSH[1:]...)
 	args = append(args, "-T", "-s",
 		"-o", "ServerAliveInterval=15", "-o", "ServerAliveCountMax=3")
+	if fallback {
+		args = append(args, "-o", "ProxyCommand="+ssh443ProxyCommand(cfg))
+	}
 	if port != "" {
 		args = append(args, "-p", port)
 	}
@@ -214,8 +232,8 @@ func yamuxConfig() *yamux.Config {
 	return cfg
 }
 
-func runOnce(ctx context.Context, cfg Config, srv *innerServer, direct *directLink, connected *bool) error {
-	cmd := exec.CommandContext(ctx, cfg.SSH[0], sshArgs(cfg)...)
+func runOnce(ctx context.Context, cfg Config, srv *innerServer, direct *directLink, connected *bool, fallback bool) error {
+	cmd := exec.CommandContext(ctx, cfg.SSH[0], sshArgs(cfg, fallback)...)
 	cmd.Stderr = cfg.Log
 	stdin, err := cmd.StdinPipe()
 	if err != nil {

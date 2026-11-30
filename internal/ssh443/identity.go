@@ -1,0 +1,59 @@
+package ssh443
+
+import (
+	"os"
+	"os/exec"
+	"path/filepath"
+	"strings"
+)
+
+// ResolveIdentity returns the private key stock ssh would use for host:port, as
+// `ssh -G` reports it: the first IdentityFile in its output that exists on disk,
+// else the first one it names, else "". sshCmd is the ssh command prefix
+// (e.g. ["ssh", "-i", "/key", "-F", "/cfg"]); an empty prefix means plain
+// "ssh". It runs no network I/O: `ssh -G` only prints the resolved config.
+func ResolveIdentity(sshCmd []string, host, port string) string {
+	prog := "ssh"
+	var args []string
+	if len(sshCmd) > 0 {
+		prog = sshCmd[0]
+		args = append(args, sshCmd[1:]...)
+	}
+	if port != "" && port != "22" {
+		args = append(args, "-p", port)
+	}
+	args = append(args, "-G", host)
+	out, err := exec.Command(prog, args...).Output()
+	if err != nil {
+		return ""
+	}
+	first := ""
+	for _, line := range strings.Split(string(out), "\n") {
+		v, ok := strings.CutPrefix(strings.TrimSpace(line), "identityfile ")
+		if !ok {
+			continue
+		}
+		v = expandHome(strings.TrimSpace(v))
+		if first == "" {
+			first = v
+		}
+		if _, err := os.Stat(v); err == nil {
+			return v
+		}
+	}
+	return first
+}
+
+func expandHome(p string) string {
+	if p != "~" && !strings.HasPrefix(p, "~/") {
+		return p
+	}
+	home, err := os.UserHomeDir()
+	if err != nil {
+		return p
+	}
+	if p == "~" {
+		return home
+	}
+	return filepath.Join(home, p[2:])
+}

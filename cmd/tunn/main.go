@@ -38,6 +38,7 @@ import (
 	"tunn.sh/internal/dial"
 	"tunn.sh/internal/netcheck"
 	"tunn.sh/internal/node"
+	"tunn.sh/internal/ssh443"
 	"tunn.sh/internal/sshconfig"
 )
 
@@ -67,6 +68,8 @@ func main() {
 		runNetcheck(os.Args[2:])
 	case "ping":
 		runPing(os.Args[2:])
+	case "_ssh443":
+		runSSH443Bridge(os.Args[2:])
 	default:
 		usage()
 	}
@@ -343,6 +346,38 @@ func runPing(args []string) {
 		return
 	}
 	res.WriteHuman(os.Stdout)
+}
+
+// runSSH443Bridge is the hidden `tunn _ssh443` stdio proxy: it dials the
+// relay's SSH-over-HTTPS endpoint and splices the byte stream between stdio and
+// the WebSocket, so stock ssh can use it as a ProxyCommand. Like a
+// ProxyCommand it writes nothing to stdout beyond the SSH stream (diagnostics
+// go to stderr) and exits when either side ends.
+func runSSH443Bridge(args []string) {
+	fs := flag.NewFlagSet("_ssh443", flag.ExitOnError)
+	var ids repeatedFlag
+	fs.Var(&ids, "i", "SSH identity file (repeatable; default: ssh-agent or ~/.ssh/id_ed25519)")
+	_ = fs.Parse(args)
+	rest := fs.Args()
+	if len(rest) != 1 {
+		fmt.Fprintln(os.Stderr, "usage: tunn _ssh443 [-i identity]... <ws|wss>://host[:port]")
+		os.Exit(exitUsage)
+	}
+	ctx, stop := signal.NotifyContext(context.Background(), os.Interrupt, syscall.SIGTERM)
+	defer stop()
+	if err := ssh443.Proxy(ctx, rest[0], ids, os.Stdin, os.Stdout); err != nil {
+		fmt.Fprintln(os.Stderr, "tunn.sh: ssh443:", err)
+		os.Exit(exitErr)
+	}
+}
+
+// repeatedFlag collects a repeatable string flag.
+type repeatedFlag []string
+
+func (r *repeatedFlag) String() string { return strings.Join(*r, ",") }
+func (r *repeatedFlag) Set(v string) error {
+	*r = append(*r, v)
+	return nil
 }
 
 // envTruthy reports whether an environment variable names "on" (1/true/yes).

@@ -120,6 +120,11 @@ type sshCLI struct {
 	target string
 	port   string
 
+	// proxyCmd, when set, is an ssh ProxyCommand that tunnels every relay ssh
+	// through the relay's :443 SSH-over-HTTPS endpoint (a network that blocks
+	// outbound :22). Empty means a direct TCP connection to the relay.
+	proxyCmd string
+
 	// resumeFallback is set by the runner when the node supports resume: the
 	// fallback stream is then marked to open the resume stream kind and offered
 	// without reading the node's banner (a resume caller speaks first, and the
@@ -136,7 +141,13 @@ func newSSHCLI(cfg Config, port string) *sshCLI {
 	if len(sshCmd) == 0 {
 		sshCmd = []string{"ssh"}
 	}
-	return &sshCLI{sshCmd: sshCmd, relay: cfg.Relay, target: cfg.Target, port: port}
+	t := &sshCLI{sshCmd: sshCmd, relay: cfg.Relay, target: cfg.Target, port: port}
+	// When :22 is blocked (or the policy forces it), tunnel the relay ssh
+	// through the :443 WebSocket endpoint instead.
+	if pc, ok := ssh443Proxy(cfg); ok {
+		t.proxyCmd = pc
+	}
+	return t
 }
 
 func (t *sshCLI) StartPunch(ctx context.Context) (RelayPunch, error) {
@@ -306,6 +317,9 @@ func (t *sshCLI) baseArgs(batch bool) []string {
 		"-o", "ControlMaster=auto",
 		"-o", "ControlPath=" + t.controlPath(),
 		"-o", "ControlPersist=300",
+	}
+	if t.proxyCmd != "" {
+		args = append(args, "-o", "ProxyCommand="+t.proxyCmd)
 	}
 	if batch {
 		args = append(args, "-o", "BatchMode=yes")
