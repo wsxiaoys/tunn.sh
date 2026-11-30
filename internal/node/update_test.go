@@ -185,13 +185,13 @@ func TestSelfUpgradeReapsChildrenBeforeExec(t *testing.T) {
 
 	saved := downloadClient
 	t.Cleanup(func() { downloadClient = saved })
-	downloadClient = func(context.Context, Config, string) error { return nil }
+	downloadClient = func(context.Context, Config, string, uint64, string) error { return nil }
 	t.Setenv("TUNN_REAP_PHASE", "2")
 	t.Setenv("TUNN_REAP_CHILD_PID", strconv.Itoa(child.Process.Pid))
 
 	// This replaces the process image — it does not return on success — so the
 	// assertion above runs in the re-exec'd image.
-	if err := selfUpgrade(Config{CacheDir: dir, Server: "tunn.sh"}, "bbbb"); err != nil {
+	if err := selfUpgrade(Config{CacheDir: dir, Server: "tunn.sh"}, "bbbb", 0, ""); err != nil {
 		t.Fatalf("selfUpgrade: %v", err)
 	}
 }
