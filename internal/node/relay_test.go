@@ -289,7 +289,7 @@ func TestServeRelayRoles(t *testing.T) {
 }
 
 // advertisedStreams advertises the relay capability only with a direct listener
-// and without --no-relay, the resume kind only when resume is enabled, and
+// and without --no-peer-relay, the resume kind only when resume is enabled, and
 // always advertises the base kinds.
 func TestAdvertisedStreams(t *testing.T) {
 	for _, k := range []string{proto.StreamSSH, proto.StreamWeb, proto.StreamPunch} {
@@ -313,6 +313,6 @@ func TestAdvertisedStreams(t *testing.T) {
 		t.Error("the relay capability is not advertised by default")
 	}
 	if slices.Contains(advertisedStreams(dl, true, false), proto.StreamRelay) {
-		t.Error("--no-relay still advertised the relay capability")
+		t.Error("--no-peer-relay still advertised the relay capability")
 	}
 }
