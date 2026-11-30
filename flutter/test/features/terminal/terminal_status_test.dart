@@ -167,7 +167,26 @@ void main() {
   group('TerminalStatusBar', () {
     Widget wrap(Widget child) => MaterialApp(home: Scaffold(body: child));
 
-    testWidgets('shows stat placeholders when the session has no status yet', (
+    testWidgets('hides itself while disconnected or connecting', (
+      tester,
+    ) async {
+      final controller = _StubStatusController(connected: false);
+      addTearDown(controller.dispose);
+
+      await tester.pumpWidget(
+        wrap(
+          TerminalStatusBar(
+            session: controller,
+            palette: AppPalette.catppuccin,
+            brightness: Brightness.dark,
+          ),
+        ),
+      );
+
+      expect(tester.getSize(find.byType(TerminalStatusBar)).height, 0);
+    });
+
+    testWidgets('shows stat placeholders once connected before samples arrive', (
       tester,
     ) async {
       final controller = _StubStatusController();
@@ -403,14 +422,19 @@ class _FakeAuxSession implements SshTerminalSession, SshSessionAux {
 
 class _StubStatusController extends TerminalSessionController {
   _StubStatusController({
+    this.connected = true,
     this.cwdValue,
     this.branchValue,
     this.statsValue,
   }) : super(host: buildHost('stub'), repository: NoNetworkTerminalRepository());
 
+  final bool connected;
   final String? cwdValue;
   final String? branchValue;
   final NodeStats? statsValue;
+
+  @override
+  bool get isConnected => connected;
 
   @override
   String? get cwd => cwdValue;
