@@ -167,7 +167,9 @@ void main() {
   group('TerminalStatusBar', () {
     Widget wrap(Widget child) => MaterialApp(home: Scaffold(body: child));
 
-    testWidgets('hides entirely when the session has no status', (tester) async {
+    testWidgets('reserves its fixed height when the session has no status yet', (
+      tester,
+    ) async {
       final controller = _StubStatusController();
       addTearDown(controller.dispose);
 
@@ -181,7 +183,7 @@ void main() {
         ),
       );
 
-      expect(tester.getSize(find.byType(TerminalStatusBar)).height, 0);
+      expect(tester.getSize(find.byType(TerminalStatusBar)).height, 26);
       expect(find.byIcon(Icons.folder_outlined), findsNothing);
       expect(find.byIcon(Icons.call_split_rounded), findsNothing);
       expect(find.textContaining('cpu', findRichText: true), findsNothing);
