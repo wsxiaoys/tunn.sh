@@ -72,7 +72,7 @@ func TestSelfUpgradeReExec(t *testing.T) {
 	dir := t.TempDir()
 
 	var gotWant string
-	downloadClient = func(_ context.Context, _ Config, want string) error {
+	downloadClient = func(_ context.Context, _ Config, want string, _ uint64, _ string) error {
 		gotWant = want
 		return nil
 	}
@@ -84,7 +84,7 @@ func TestSelfUpgradeReExec(t *testing.T) {
 	}
 
 	cfg := Config{CacheDir: dir, Server: "tunn.sh"}
-	if err := selfUpgrade(cfg, "bbbb"); err != nil {
+	if err := selfUpgrade(cfg, "bbbb", 0, ""); err != nil {
 		t.Fatalf("selfUpgrade: %v", err)
 	}
 	if gotWant != "bbbb" {
@@ -102,12 +102,12 @@ func TestSelfUpgradeReExec(t *testing.T) {
 func TestSelfUpgradeDownloadError(t *testing.T) {
 	savedDl, savedExec := downloadClient, execSelf
 	t.Cleanup(func() { downloadClient, execSelf = savedDl, savedExec })
-	downloadClient = func(context.Context, Config, string) error { return os.ErrPermission }
+	downloadClient = func(context.Context, Config, string, uint64, string) error { return os.ErrPermission }
 	execSelf = func(string, []string, []string) error {
 		t.Error("exec must not run when the download failed")
 		return nil
 	}
-	if err := selfUpgrade(Config{CacheDir: t.TempDir(), Server: "tunn.sh"}, "bbbb"); err == nil {
+	if err := selfUpgrade(Config{CacheDir: t.TempDir(), Server: "tunn.sh"}, "bbbb", 0, ""); err == nil {
 		t.Fatal("selfUpgrade should report the download failure")
 	}
 }
@@ -185,13 +185,13 @@ func TestSelfUpgradeReapsChildrenBeforeExec(t *testing.T) {
 
 	saved := downloadClient
 	t.Cleanup(func() { downloadClient = saved })
-	downloadClient = func(context.Context, Config, string) error { return nil }
+	downloadClient = func(context.Context, Config, string, uint64, string) error { return nil }
 	t.Setenv("TUNN_REAP_PHASE", "2")
 	t.Setenv("TUNN_REAP_CHILD_PID", strconv.Itoa(child.Process.Pid))
 
 	// This replaces the process image — it does not return on success — so the
 	// assertion above runs in the re-exec'd image.
-	if err := selfUpgrade(Config{CacheDir: dir, Server: "tunn.sh"}, "bbbb"); err != nil {
+	if err := selfUpgrade(Config{CacheDir: dir, Server: "tunn.sh"}, "bbbb", 0, ""); err != nil {
 		t.Fatalf("selfUpgrade: %v", err)
 	}
 }

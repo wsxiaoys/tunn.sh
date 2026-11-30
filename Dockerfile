@@ -31,9 +31,10 @@ RUN apk add --no-cache ca-certificates && \
 
 # The same six static binaries `make dist` produces, taken prebuilt from dist/,
 # so the darwin client carries whatever signature `scripts/sign-clients.sh`
-# gave it.
+# gave it, and any optional `<binary>.sig` sidecars from `make sign-updates`
+# are packaged alongside them.
 COPY dist/tunn.sh-linux-amd64 /usr/local/bin/tunn.sh
-COPY dist/tunn-linux-amd64 dist/tunn-linux-arm64 dist/tunn-darwin-arm64 /usr/local/share/tunn/clients/
+COPY dist/tunn-linux-amd64* dist/tunn-linux-arm64* dist/tunn-darwin-arm64* /usr/local/share/tunn/clients/
 COPY dist/SHA256SUMS /usr/local/share/tunn/clients/SHA256SUMS
 COPY docker-entrypoint.sh /usr/local/bin/docker-entrypoint.sh
 

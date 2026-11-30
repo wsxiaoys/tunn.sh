@@ -94,6 +94,15 @@ type Msg struct {
 	// node's platform, so the node can replace itself when the server
 	// publishes a newer build. "" when the server has none for the platform.
 	Build string `json:"build,omitempty"`
+	// BuildVersion and BuildSig carry the offline Ed25519 signature of the
+	// served build: the monotonic release version and the base64 signature
+	// over updatesig.Manifest(platform, Build, BuildVersion). Both are "" /
+	// 0 when the server serves an unsigned build; a node with trusted public
+	// keys compiled in then refuses the update (no downgrade, no unsigned).
+	// Additive and omitempty: an old node omits nothing and ignores them; an
+	// old server leaves them zero.
+	BuildVersion uint64 `json:"build_version,omitempty"`
+	BuildSig     string `json:"build_sig,omitempty"`
 	// Skill is the room's agent skill (markdown), which the node installs on
 	// every connect (M12). The server is its single source of truth.
 	Skill string `json:"skill,omitempty"`

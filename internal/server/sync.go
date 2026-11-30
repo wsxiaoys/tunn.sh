@@ -35,15 +35,21 @@ func (s *Server) cmdSync(sess ssh.Session, args []string) int {
 		return 2
 	}
 	build := ""
+	var version uint64
+	var sig string
 	if s.clients != nil {
 		if c, ok := s.clients.get(args[0]); ok {
 			build = c.sum()
+			version = c.version()
+			sig = c.signature()
 		}
 	}
 	if err := json.NewEncoder(sess).Encode(struct {
-		Build string `json:"build"`
-		Skill string `json:"skill"`
-	}{Build: build, Skill: skill.Markdown(room.ID)}); err != nil {
+		Build   string `json:"build"`
+		Version uint64 `json:"version,omitempty"`
+		Sig     string `json:"sig,omitempty"`
+		Skill   string `json:"skill"`
+	}{Build: build, Version: version, Sig: sig, Skill: skill.Markdown(room.ID)}); err != nil {
 		return 1
 	}
 	return 0
