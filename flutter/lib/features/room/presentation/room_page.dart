@@ -293,7 +293,16 @@ class _RoomHeaderState extends State<_RoomHeader> {
                       ],
                     ),
                     const SizedBox(height: 3),
-                    _reading(theme),
+                    ConstrainedBox(
+                      // Reserve two bodySmall lines so switching between
+                      // loading, wrapped NAT/External/Relay pairs, and errors
+                      // never bounces the node list below the header.
+                      constraints: const BoxConstraints(minHeight: 36),
+                      child: Align(
+                        alignment: Alignment.topLeft,
+                        child: _reading(theme),
+                      ),
+                    ),
                   ],
                 ),
               ),
@@ -308,18 +317,23 @@ class _RoomHeaderState extends State<_RoomHeader> {
     final muted = theme.textTheme.bodySmall?.copyWith(
       color: theme.colorScheme.onSurfaceVariant,
     );
-    if (_loading) {
+    final result = _result;
+    // Keep the previous reading visible while a manual refresh runs (the
+    // spinner next to the identity row already indicates activity); only show
+    // the loading caption before the first sample arrives.
+    if (_loading && result == null) {
       return Text('Checking NAT & relay…', style: muted);
     }
-    if (_error != null) {
+    if (!_loading && _error != null) {
       return Text(
         'Network check failed: ${_error!}',
+        maxLines: 2,
+        overflow: TextOverflow.ellipsis,
         style: theme.textTheme.bodySmall?.copyWith(
           color: widget.palette.dangerFor(theme.brightness),
         ),
       );
     }
-    final result = _result;
     if (result == null) {
       return Text(
         "Checking this device's NAT class and the relay round-trip…",
@@ -330,26 +344,37 @@ class _RoomHeaderState extends State<_RoomHeader> {
       if (result.relayRtt != null) '${result.relayRtt!.inMilliseconds}ms',
       if (result.relayRegion.isNotEmpty) result.relayRegion,
     ];
-    return Wrap(
-      spacing: 12,
-      runSpacing: 2,
-      crossAxisAlignment: WrapCrossAlignment.center,
+    // Fixed two-line layout so NAT + Relay sit on row 1 and External sits on
+    // row 2 (ellipsized if long, e.g. IPv6), keeping the card height constant.
+    return Column(
+      crossAxisAlignment: CrossAxisAlignment.start,
+      mainAxisSize: MainAxisSize.min,
       children: [
-        _readingPair(
-          theme,
-          'NAT',
-          result.nat.isEmpty ? 'unknown' : result.nat,
-          valueColor: _natColor(theme.brightness, result.nat),
+        Row(
+          children: [
+            Flexible(
+              child: _readingPair(
+                theme,
+                'NAT',
+                result.nat.isEmpty ? 'unknown' : result.nat,
+                valueColor: _natColor(theme.brightness, result.nat),
+              ),
+            ),
+            const SizedBox(width: 12),
+            Flexible(
+              child: _readingPair(
+                theme,
+                'Relay',
+                relayParts.isEmpty ? 'unknown' : relayParts.join(' · '),
+              ),
+            ),
+          ],
         ),
+        const SizedBox(height: 2),
         _readingPair(
           theme,
           'External',
           result.external.isEmpty ? 'unknown' : result.external,
-        ),
-        _readingPair(
-          theme,
-          'Relay',
-          relayParts.isEmpty ? 'unknown' : relayParts.join(' · '),
         ),
       ],
     );
@@ -369,9 +394,13 @@ class _RoomHeaderState extends State<_RoomHeader> {
           '$label ',
           style: base?.copyWith(color: theme.colorScheme.onSurfaceVariant),
         ),
-        Text(
-          value,
-          style: base?.copyWith(fontFamily: 'monospace', color: valueColor),
+        Flexible(
+          child: Text(
+            value,
+            maxLines: 1,
+            overflow: TextOverflow.ellipsis,
+            style: base?.copyWith(fontFamily: 'monospace', color: valueColor),
+          ),
         ),
       ],
     );

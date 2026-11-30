@@ -5,11 +5,12 @@
 # the repo root.
 #
 # Unlike macOS (which loads a side-loaded libtunn.dylib at runtime), iOS links
-# the engine statically into Runner.app and resolves the three C symbols
-# (tunn_dial_start / tunn_dial_stop / tunn_dial_free) at runtime through
-# DynamicLibrary.process() — see lib/features/terminal/data/tunn_dial_library.dart.
-# Runner.xcodeproj force-loads the matching slice's libtunn.a and roots the three
-# symbols, so the linker neither drops the archive nor dead-strips them.
+# the engine statically into Runner.app and resolves the exported C symbols
+# (tunn_dial_start / tunn_dial_stop / tunn_dial_status / tunn_netcheck /
+# tunn_dial_free) at runtime through DynamicLibrary.process() — see
+# lib/features/terminal/data/tunn_dial_library.dart. Runner.xcodeproj
+# force-loads the matching slice's libtunn.a and roots all five symbols, so the
+# linker neither drops the archive nor dead-strips them in Release builds.
 set -eu
 
 script_dir="$(cd "$(dirname "$0")" && pwd)"

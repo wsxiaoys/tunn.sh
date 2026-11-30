@@ -277,4 +277,34 @@ void main() {
     // Still exactly one probe, for the room, even on failure.
     expect(probe.relays, ['tunn.sh']);
   });
+
+  testWidgets('header card height stays stable across loading and result',
+      (tester) async {
+    tester.view.physicalSize = const Size(390, 844);
+    tester.view.devicePixelRatio = 1.0;
+    addTearDown(tester.view.reset);
+
+    final probe = _ControllableNetcheckProbe();
+    final controller = await readyController(const [
+      RoomNode(name: 'laptop', online: true),
+    ]);
+
+    await tester.pumpWidget(wrap(controller, netcheckProbe: probe));
+    await tester.pump();
+
+    final loadingHeight = tester.getSize(find.byType(Card).first).height;
+
+    probe.completer.complete(
+      const NetcheckResult(
+        nat: 'cone',
+        external: '203.0.113.42:54321',
+        relayRtt: Duration(milliseconds: 28),
+        relayRegion: 'lax',
+      ),
+    );
+    await tester.pumpAndSettle();
+
+    final loadedHeight = tester.getSize(find.byType(Card).first).height;
+    expect(loadedHeight, loadingHeight);
+  });
 }
