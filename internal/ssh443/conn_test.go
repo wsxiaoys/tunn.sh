@@ -1,0 +1,188 @@
+package ssh443
+
+import (
+	"bufio"
+	"bytes"
+	"encoding/binary"
+	"io"
+	"net"
+	"testing"
+	"time"
+)
+
+// tcpPair returns a connected loopback pair (server, client) with kernel
+// buffering in both directions, so a scripted peer can write frames without
+// deadlocking against the client's control reply.
+func tcpPair(t *testing.T) (net.Conn, net.Conn) {
+	t.Helper()
+	ln, err := net.Listen("tcp", "127.0.0.1:0")
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer ln.Close()
+	type res struct {
+		c   net.Conn
+		err error
+	}
+	ch := make(chan res, 1)
+	go func() {
+		c, err := ln.Accept()
+		ch <- res{c, err}
+	}()
+	cli, err := net.Dial("tcp", ln.Addr().String())
+	if err != nil {
+		t.Fatal(err)
+	}
+	r := <-ch
+	if r.err != nil {
+		t.Fatal(r.err)
+	}
+	t.Cleanup(func() { _ = cli.Close(); _ = r.c.Close() })
+	_ = cli.SetDeadline(time.Now().Add(10 * time.Second))
+	_ = r.c.SetDeadline(time.Now().Add(10 * time.Second))
+	return r.c, cli
+}
+
+// writeRawFrame writes an unmasked server frame (the peer never masks).
+func writeRawFrame(t *testing.T, w io.Writer, opcode byte, fin bool, payload []byte) {
+	t.Helper()
+	b0 := opcode
+	if fin {
+		b0 |= 0x80
+	}
+	hdr := []byte{b0}
+	n := len(payload)
+	switch {
+	case n < 126:
+		hdr = append(hdr, byte(n))
+	case n < 1<<16:
+		hdr = append(hdr, 126, byte(n>>8), byte(n))
+	default:
+		hdr = append(hdr, 127)
+		var e [8]byte
+		binary.BigEndian.PutUint64(e[:], uint64(n))
+		hdr = append(hdr, e[:]...)
+	}
+	if _, err := w.Write(append(hdr, payload...)); err != nil {
+		t.Errorf("write frame: %v", err)
+	}
+}
+
+// readRaw reads one frame, unmasking its payload when the MASK bit is set.
+func readRaw(t *testing.T, r io.Reader) (opcode byte, fin, masked bool, payload []byte) {
+	t.Helper()
+	var h [2]byte
+	if _, err := io.ReadFull(r, h[:]); err != nil {
+		t.Fatalf("read frame header: %v", err)
+	}
+	opcode = h[0] & 0x0f
+	fin = h[0]&0x80 != 0
+	masked = h[1]&0x80 != 0
+	n := int64(h[1] & 0x7f)
+	switch n {
+	case 126:
+		var e [2]byte
+		if _, err := io.ReadFull(r, e[:]); err != nil {
+			t.Fatal(err)
+		}
+		n = int64(binary.BigEndian.Uint16(e[:]))
+	case 127:
+		var e [8]byte
+		if _, err := io.ReadFull(r, e[:]); err != nil {
+			t.Fatal(err)
+		}
+		n = int64(binary.BigEndian.Uint64(e[:]))
+	}
+	var mask [4]byte
+	if masked {
+		if _, err := io.ReadFull(r, mask[:]); err != nil {
+			t.Fatal(err)
+		}
+	}
+	payload = make([]byte, n)
+	if _, err := io.ReadFull(r, payload); err != nil {
+		t.Fatal(err)
+	}
+	if masked {
+		for i := range payload {
+			payload[i] ^= mask[i%4]
+		}
+	}
+	return opcode, fin, masked, payload
+}
+
+// The client masks its frames (RFC 6455 §5.3) and picks the right payload-length
+// encoding: 7-bit, 16-bit and 64-bit.
+func TestConnMasksAndEncodesLengths(t *testing.T) {
+	peer, cli := tcpPair(t)
+	c := newConn(cli, bufio.NewReader(cli))
+
+	for _, size := range []int{5, 200, 70000} {
+		want := bytes.Repeat([]byte{0xAB}, size)
+		if _, err := c.Write(want); err != nil {
+			t.Fatalf("size %d: write: %v", size, err)
+		}
+		op, fin, masked, got := readRaw(t, peer)
+		if op != opBinary || !fin {
+			t.Fatalf("size %d: opcode %#x fin=%v, want binary fin", size, op, fin)
+		}
+		if !masked {
+			t.Fatalf("size %d: client frame is not masked", size)
+		}
+		if !bytes.Equal(got, want) {
+			t.Fatalf("size %d: round trip mismatch (%d bytes)", size, len(got))
+		}
+	}
+}
+
+// Read reassembles a fragmented message, answers Ping with Pong, and reports
+// Close as EOF.
+func TestConnFragmentPingClose(t *testing.T) {
+	peer, cli := tcpPair(t)
+	c := newConn(cli, bufio.NewReader(cli))
+
+	go func() {
+		writeRawFrame(t, peer, opPing, true, []byte("pi"))
+		writeRawFrame(t, peer, opBinary, false, []byte("hello"))
+		writeRawFrame(t, peer, opContinuation, true, []byte(" world"))
+		writeRawFrame(t, peer, opClose, true, []byte{0x03, 0xE8})
+	}()
+
+	got := make([]byte, 64)
+	n, err := c.Read(got)
+	if err != nil {
+		t.Fatalf("read: %v", err)
+	}
+	if string(got[:n]) != "hello world" {
+		t.Fatalf("reassembled %q, want %q", got[:n], "hello world")
+	}
+	// The Ping was answered with a Pong carrying the same payload.
+	op, _, _, p := readRaw(t, peer)
+	if op != opPong || string(p) != "pi" {
+		t.Fatalf("control reply = opcode %#x %q, want pong %q", op, p, "pi")
+	}
+	// The Close ends the stream, and is answered.
+	if _, err := c.Read(got); err != io.EOF {
+		t.Fatalf("read after close = %v, want EOF", err)
+	}
+	op, _, _, _ = readRaw(t, peer)
+	if op != opClose {
+		t.Fatalf("close reply opcode %#x, want %#x", op, opClose)
+	}
+}
+
+// A 64-bit-length server frame arrives intact.
+func TestConnReadsLargeFrame(t *testing.T) {
+	peer, cli := tcpPair(t)
+	c := newConn(cli, bufio.NewReader(cli))
+
+	payload := bytes.Repeat([]byte{0x5A}, 100000) // forces a 64-bit length
+	go writeRawFrame(t, peer, opBinary, true, payload)
+	got, err := io.ReadAll(io.LimitReader(c, int64(len(payload))))
+	if err != nil {
+		t.Fatal(err)
+	}
+	if !bytes.Equal(got, payload) {
+		t.Fatalf("large frame mismatch: got %d bytes", len(got))
+	}
+}

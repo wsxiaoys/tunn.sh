@@ -1,0 +1,162 @@
+// SSH-over-:443 (M-ssh-443) client fallback end-to-end tests: they prove the
+// real `tunn` client binary reaches the relay over HTTPS :443 when outbound
+// TCP :22 is blocked, for both the node (`tunn node`) and the caller
+// (`tunn dial`), using the hidden `tunn _ssh443` ProxyCommand bridge.
+package e2e
+
+import (
+	"context"
+	"encoding/json"
+	"fmt"
+	"os"
+	"os/exec"
+	"path/filepath"
+	"strconv"
+	"strings"
+	"syscall"
+	"testing"
+	"time"
+)
+
+// startNodeOver443 starts the real client as `tunn node`, pointed at a dead
+// :22 and told to use the relay's :443 endpoint, and returns its log.
+func startNodeOver443(t *testing.T, m *mesh, id string, mode, wsURL string) *syncBuf {
+	t.Helper()
+	dead := freePort(t)
+	key := filepath.Join(m.dir, id)
+	log := &syncBuf{}
+	cmd := exec.Command(clientBin, "node", "--server", fmt.Sprintf("127.0.0.1:%d", dead))
+	cmd.Env = append(os.Environ(),
+		"TUNN_SSH=ssh -F "+m.cfg[id]+" -i "+key,
+		"TUNN_CACHE="+filepath.Join(m.dir, "cache-"+id),
+		"HOME="+filepath.Join(m.dir, "home-"+id),
+		"TUNN_SSH_443="+mode,
+		"TUNN_SSH_443_URL="+wsURL,
+	)
+	cmd.Stdout, cmd.Stderr = log, log
+	cmd.SysProcAttr = &syscall.SysProcAttr{Setpgid: true}
+	cmd.WaitDelay = waitGrace
+	if err := cmd.Start(); err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(func() {
+		_ = syscall.Kill(-cmd.Process.Pid, syscall.SIGTERM)
+		_ = cmd.Wait()
+		if t.Failed() {
+			t.Logf("%s log:\n%s", id, log.String())
+		}
+	})
+	return log
+}
+
+// TestNodeFallsBackToSSH443: `tunn node` cannot reach the relay on :22 (a dead
+// port) but comes online over :443, and is visible to a caller as online. Both
+// the forced policy ("always") and the default ("auto", which tries :22 first)
+// are covered.
+func TestNodeFallsBackToSSH443(t *testing.T) {
+	for _, mode := range []string{"always", "auto"} {
+		t.Run(mode, func(t *testing.T) {
+			m := newMesh(t)
+			wsURL := "ws://127.0.0.1:" + strconv.Itoa(m.web)
+			log := startNodeOver443(t, m, "mac", mode, wsURL)
+
+			deadline := time.Now().Add(20 * time.Second)
+			for !strings.Contains(log.String(), "✔") {
+				if time.Now().After(deadline) {
+					t.Fatalf("node did not come online over :443 (%s):\n%s", mode, log.String())
+				}
+				time.Sleep(50 * time.Millisecond)
+			}
+
+			// The node is genuinely online in the room, not merely handshaken.
+			r := m.run("admin", "ssh", "", host, "info", "--json")
+			if r.code != 0 {
+				t.Fatalf("info --json: %+v", r)
+			}
+			var info infoJSON
+			if err := json.Unmarshal([]byte(r.stdout), &info); err != nil {
+				t.Fatalf("decode info: %v\n%s", err, r.stdout)
+			}
+			found := false
+			for _, n := range info.Nodes {
+				if n.Name == "mac" {
+					found = n.Online
+				}
+			}
+			if !found {
+				t.Fatalf("node mac is not online in the room: %s", r.stdout)
+			}
+		})
+	}
+}
+
+// TestNodeDefaultPolicyFallsBackToSSH443 is the mutation guard for the test
+// above: the success is the :443 fallback, not the harness. With the fallback
+// disabled the same node fails to reach the dead :22 and exits.
+func TestNodeNoFallbackWhenOff(t *testing.T) {
+	m := newMesh(t)
+	dead := freePort(t)
+	key := filepath.Join(m.dir, "mac")
+	log := &syncBuf{}
+	cmd := exec.Command(clientBin, "node", "--server", fmt.Sprintf("127.0.0.1:%d", dead))
+	cmd.Env = append(os.Environ(),
+		"TUNN_SSH=ssh -F "+m.cfg["mac"]+" -i "+key,
+		"TUNN_CACHE="+filepath.Join(m.dir, "cache-mac"),
+		"HOME="+filepath.Join(m.dir, "home-mac"),
+		"TUNN_SSH_443=off",
+	)
+	cmd.Stdout, cmd.Stderr = log, log
+	cmd.SysProcAttr = &syscall.SysProcAttr{Setpgid: true}
+	cmd.WaitDelay = waitGrace
+	done := make(chan error, 1)
+	if err := cmd.Start(); err != nil {
+		t.Fatal(err)
+	}
+	go func() { done <- cmd.Wait() }()
+	select {
+	case err := <-done:
+		if err == nil {
+			t.Fatalf("node connected with the fallback off (dead :22):\n%s", log.String())
+		}
+	case <-time.After(30 * time.Second):
+		_ = syscall.Kill(-cmd.Process.Pid, syscall.SIGTERM)
+		<-done
+		t.Fatalf("node neither connected nor failed with the fallback off:\n%s", log.String())
+	}
+	if strings.Contains(log.String(), "✔") {
+		t.Fatalf("node came online with the fallback off (dead :22):\n%s", log.String())
+	}
+}
+
+// TestDialFallsBackToSSH443: the caller's `tunn dial` reaches a node through
+// the relay's :443 endpoint when :22 is dead, driven end to end by stock ssh
+// with `tunn dial` as its ProxyCommand.
+func TestDialFallsBackToSSH443(t *testing.T) {
+	m := newMesh(t)
+	m.connect("gpu")
+
+	dead := freePort(t)
+	wsURL := "ws://127.0.0.1:" + strconv.Itoa(m.web)
+	proxy := clientBin + " dial --relay 127.0.0.1:" + strconv.Itoa(dead) + " %h %p"
+
+	ctx, cancel := context.WithTimeout(context.Background(), 40*time.Second)
+	defer cancel()
+	target := "tunn.sh+gpu"
+	cmd := boundedCmd(ctx, "ssh", "-F", m.cfg["admin"],
+		"-o", "ProxyCommand="+proxy,
+		"-o", "StrictHostKeyChecking no",
+		"-o", "UserKnownHostsFile /dev/null",
+		"-o", "LogLevel ERROR",
+		target, "echo", "via-443")
+	cmd.Env = append(os.Environ(),
+		"TUNN_SSH=ssh -F "+m.cfg["admin"]+" -i "+filepath.Join(m.dir, "admin"),
+		"TUNN_CACHE="+filepath.Join(m.dir, "cache-admin"),
+		"HOME="+filepath.Join(m.dir, "home-admin"),
+		"TUNN_SSH_443=always",
+		"TUNN_SSH_443_URL="+wsURL,
+	)
+	out, err := cmd.CombinedOutput()
+	if err != nil || !strings.Contains(string(out), "via-443") {
+		t.Fatalf("dial over :443: %v\n%s", err, out)
+	}
+}

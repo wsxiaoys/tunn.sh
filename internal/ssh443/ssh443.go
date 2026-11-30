@@ -1,0 +1,230 @@
+// Package ssh443 dials the tunn.sh SSH service over HTTPS :443: it upgrades a
+// binary WebSocket (RFC 6455) at the relay root, authenticated by the caller's
+// SSH key (the signed X-Tunn-Auth credential), and exposes the SSH byte stream
+// spliced behind it as a net.Conn.
+//
+// It is standard library + golang.org/x/crypto/ssh only: `cmd/tunn` must not
+// link the server's WebSocket library (deps_test.go), so the handshake and the
+// framing are implemented here.
+package ssh443
+
+import (
+	"bufio"
+	"context"
+	"crypto/rand"
+	"crypto/sha1"
+	"crypto/tls"
+	"encoding/base64"
+	"errors"
+	"fmt"
+	"io"
+	"net"
+	"net/url"
+	"strings"
+	"time"
+
+	"golang.org/x/crypto/ssh"
+)
+
+const (
+	// authHeader is the signed upgrade credential the relay verifies before it
+	// starts SSH (internal/web: sshAuthHeader).
+	authHeader = "X-Tunn-Auth"
+	// authDomain is the fixed first line of the string the caller signs; it is
+	// domain separation, not a URL (internal/web: sshAuthMessage).
+	authDomain = "tunn.sh-ssh-443"
+	// wsGUID is the RFC 6455 §4.2.2 accept-key GUID.
+	wsGUID = "258EAFA5-E914-47DA-95CA-C5AB0DC85B11"
+	// handshakeTimeout bounds an upgrade when the context has no deadline.
+	handshakeTimeout = 15 * time.Second
+)
+
+// errUnauthorized reports that the relay rejected the upgrade credential, so a
+// caller holding several identities can try the next one.
+var errUnauthorized = errors.New("ssh443: relay rejected the credential")
+
+// Dial opens the tunn.sh SSH-over-:443 endpoint at addr (host[:port]) over TLS
+// (wss://) and returns the spliced SSH byte stream as a net.Conn. The signer
+// authenticates the upgrade: it must be an SSH key that belongs to a room the
+// relay knows and is not a paired browser device.
+func Dial(ctx context.Context, addr string, signer ssh.Signer) (net.Conn, error) {
+	return dial(ctx, "wss", addr, signer, nil)
+}
+
+// DialWS is Dial over plaintext (ws://), for a local relay or a test where TLS
+// is provided out of band. It never negotiates TLS.
+func DialWS(ctx context.Context, addr string, signer ssh.Signer) (net.Conn, error) {
+	return dial(ctx, "ws", addr, signer, nil)
+}
+
+// DialTLS is Dial with an explicit TLS configuration (a pinned CA, a test
+// certificate). A nil cfg derives a default (ServerName from addr).
+func DialTLS(ctx context.Context, addr string, signer ssh.Signer, cfg *tls.Config) (net.Conn, error) {
+	return dial(ctx, "wss", addr, signer, cfg)
+}
+
+func dial(ctx context.Context, scheme, addr string, signer ssh.Signer, tlsCfg *tls.Config) (net.Conn, error) {
+	if signer == nil {
+		return nil, errors.New("ssh443: no signer")
+	}
+	host, _, err := net.SplitHostPort(addr)
+	if err != nil {
+		host = addr
+	}
+	var d net.Dialer
+	raw, err := d.DialContext(ctx, "tcp", addr)
+	if err != nil {
+		return nil, err
+	}
+	conn := raw
+	if scheme == "wss" {
+		cfg := tlsCfg
+		if cfg == nil {
+			cfg = &tls.Config{ServerName: host, MinVersion: tls.VersionTLS12}
+		}
+		tc := tls.Client(raw, cfg)
+		if err := tc.HandshakeContext(ctx); err != nil {
+			_ = raw.Close()
+			return nil, fmt.Errorf("ssh443: tls: %w", err)
+		}
+		conn = tc
+	}
+	br, err := upgrade(ctx, conn, addr, signer)
+	if err != nil {
+		_ = conn.Close()
+		return nil, err
+	}
+	return newConn(conn, br), nil
+}
+
+// upgrade performs the HTTP/1.1 WebSocket handshake at "/" with the signed
+// credential and returns the reader positioned at the first frame byte.
+func upgrade(ctx context.Context, conn net.Conn, host string, signer ssh.Signer) (*bufio.Reader, error) {
+	keyBytes := make([]byte, 16)
+	if _, err := rand.Read(keyBytes); err != nil {
+		return nil, err
+	}
+	key := base64.StdEncoding.EncodeToString(keyBytes)
+	ts := formatUnix(time.Now())
+	token, err := authToken(signer, host, ts)
+	if err != nil {
+		return nil, err
+	}
+
+	var sb strings.Builder
+	sb.WriteString("GET / HTTP/1.1\r\n")
+	sb.WriteString("Host: " + host + "\r\n")
+	sb.WriteString("Upgrade: websocket\r\n")
+	sb.WriteString("Connection: Upgrade\r\n")
+	sb.WriteString("Sec-WebSocket-Key: " + key + "\r\n")
+	sb.WriteString("Sec-WebSocket-Version: 13\r\n")
+	sb.WriteString(authHeader + ": " + token + "\r\n")
+	sb.WriteString("\r\n")
+
+	deadline := time.Now().Add(handshakeTimeout)
+	if dl, ok := ctx.Deadline(); ok {
+		deadline = dl
+	}
+	if err := conn.SetDeadline(deadline); err != nil {
+		return nil, err
+	}
+	defer func() { _ = conn.SetDeadline(time.Time{}) }()
+
+	if _, err := io.WriteString(conn, sb.String()); err != nil {
+		return nil, err
+	}
+	br := bufio.NewReader(conn)
+	status, headers, err := readResponseHead(br)
+	if err != nil {
+		return nil, fmt.Errorf("ssh443: upgrade: %w", err)
+	}
+	if status != "101" {
+		return nil, fmt.Errorf("%w: status %s", errUnauthorized, status)
+	}
+	if !headerHasToken(headers, "Connection", "upgrade") || !headerHasToken(headers, "Upgrade", "websocket") {
+		return nil, errors.New("ssh443: upgrade: missing upgrade headers")
+	}
+	if got, want := headers.Get("Sec-WebSocket-Accept"), acceptKey(key); got != want {
+		return nil, fmt.Errorf("ssh443: upgrade: bad accept %q", got)
+	}
+	return br, nil
+}
+
+// authToken builds the X-Tunn-Auth credential: <base64url pubkey>.<ts>.<base64url sig>,
+// where the signature covers the relay's exact upgrade message.
+func authToken(signer ssh.Signer, host, ts string) (string, error) {
+	msg := authDomain + "\nGET\n/\n" + host + "\n" + ts
+	sig, err := signer.Sign(rand.Reader, []byte(msg))
+	if err != nil {
+		return "", err
+	}
+	return base64.RawURLEncoding.EncodeToString(signer.PublicKey().Marshal()) + "." + ts + "." +
+		base64.RawURLEncoding.EncodeToString(sig.Blob), nil
+}
+
+// readResponseHead reads an HTTP/1.1 status line and headers, leaving the
+// reader at the first byte after the blank line (the first WebSocket frame).
+func readResponseHead(br *bufio.Reader) (string, headerMap, error) {
+	line, err := br.ReadString('\n')
+	if err != nil {
+		return "", nil, err
+	}
+	parts := strings.SplitN(strings.TrimRight(line, "\r\n"), " ", 3)
+	if len(parts) < 2 || !strings.HasPrefix(parts[0], "HTTP/") {
+		return "", nil, fmt.Errorf("bad status line %q", line)
+	}
+	h := headerMap{}
+	for {
+		line, err := br.ReadString('\n')
+		if err != nil {
+			return "", nil, err
+		}
+		line = strings.TrimRight(line, "\r\n")
+		if line == "" {
+			return parts[1], h, nil
+		}
+		k, v, ok := strings.Cut(line, ":")
+		if !ok {
+			return "", nil, fmt.Errorf("bad header %q", line)
+		}
+		h[strings.ToLower(strings.TrimSpace(k))] = strings.TrimSpace(v)
+	}
+}
+
+type headerMap map[string]string
+
+func (h headerMap) Get(k string) string { return h[strings.ToLower(k)] }
+
+func headerHasToken(h headerMap, name, token string) bool {
+	for _, f := range strings.Split(h.Get(name), ",") {
+		if strings.EqualFold(strings.TrimSpace(f), token) {
+			return true
+		}
+	}
+	return false
+}
+
+func acceptKey(key string) string {
+	sum := sha1.Sum([]byte(key + wsGUID))
+	return base64.StdEncoding.EncodeToString(sum[:])
+}
+
+// DialURL is Dial for a ws:// or wss:// URL (the form the ProxyCommand bridge
+// and the ssh config use).
+func DialURL(ctx context.Context, raw string, signer ssh.Signer) (net.Conn, error) {
+	u, err := url.Parse(raw)
+	if err != nil {
+		return nil, err
+	}
+	switch u.Scheme {
+	case "ws":
+		return DialWS(ctx, u.Host, signer)
+	case "wss":
+		return Dial(ctx, u.Host, signer)
+	default:
+		return nil, fmt.Errorf("ssh443: unsupported scheme %q", u.Scheme)
+	}
+}
+
+// formatUnix renders a Unix timestamp as the decimal seconds the relay parses.
+func formatUnix(t time.Time) string { return fmt.Sprintf("%d", t.Unix()) }

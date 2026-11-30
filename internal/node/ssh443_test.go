@@ -1,0 +1,94 @@
+package node
+
+import (
+	"slices"
+	"strings"
+	"testing"
+)
+
+// The fallback policy: TUNN_SSH_443 selects off/auto/always, default auto.
+func TestSSH443Mode(t *testing.T) {
+	for _, tc := range []struct{ val, want string }{
+		{"", "auto"},
+		{"auto", "auto"},
+		{"off", "off"},
+		{"0", "off"},
+		{"never", "off"},
+		{"always", "always"},
+		{"1", "always"},
+		{"force", "always"},
+		{"TRUE", "always"},
+		{"garbage", "auto"},
+	} {
+		t.Setenv(ssh443Env, tc.val)
+		if got := ssh443Mode(); got != tc.want {
+			t.Errorf("ssh443Mode(%q) = %q, want %q", tc.val, got, tc.want)
+		}
+	}
+}
+
+// The fallback applies to a default-port relay, is disabled by "off", and is
+// enabled for any relay when an explicit endpoint is configured.
+func TestSSH443Applies(t *testing.T) {
+	t.Setenv(ssh443Env, "auto")
+	t.Setenv(ssh443URLEnv, "")
+	if !ssh443Applies(Config{Server: "tunn.sh"}) {
+		t.Error("default-port relay should allow the fallback")
+	}
+	if !ssh443Applies(Config{Server: "tunn.sh:22"}) {
+		t.Error("explicit :22 relay should allow the fallback")
+	}
+	if ssh443Applies(Config{Server: "127.0.0.1:2222"}) {
+		t.Error("a custom-port relay should not fall back to tunn.sh:443")
+	}
+
+	t.Setenv(ssh443URLEnv, "ws://127.0.0.1:8080")
+	if !ssh443Applies(Config{Server: "127.0.0.1:2222"}) {
+		t.Error("an explicit endpoint should allow the fallback on any relay")
+	}
+
+	t.Setenv(ssh443Env, "off")
+	if ssh443Applies(Config{Server: "tunn.sh"}) {
+		t.Error("\"off\" must disable the fallback")
+	}
+}
+
+// The :443 URL defaults to the relay host on 443 and honors the override.
+func TestSSH443URL(t *testing.T) {
+	t.Setenv(ssh443URLEnv, "")
+	if got := ssh443URL(Config{Server: "tunn.sh:22"}); got != "wss://tunn.sh:443" {
+		t.Errorf("ssh443URL = %q, want wss://tunn.sh:443", got)
+	}
+	t.Setenv(ssh443URLEnv, "wss://relay.example:8443")
+	if got := ssh443URL(Config{Server: "tunn.sh"}); got != "wss://relay.example:8443" {
+		t.Errorf("ssh443URL override = %q", got)
+	}
+}
+
+// sshArgs only adds the ProxyCommand when the fallback is active, and preserves
+// the node's own ssh options (its identity) plus the subsystem request.
+func TestSSHArgsFallback(t *testing.T) {
+	t.Setenv(ssh443Env, "always")
+	t.Setenv(ssh443URLEnv, "")
+	cfg := Config{Server: "tunn.sh", SSH: []string{"ssh", "-i", "/keys/node"}}
+
+	direct := sshArgs(cfg, false)
+	if slices.ContainsFunc(direct, func(s string) bool { return strings.HasPrefix(s, "ProxyCommand=") }) {
+		t.Fatalf("direct ssh args carry a ProxyCommand: %v", direct)
+	}
+
+	fb := sshArgs(cfg, true)
+	i := slices.IndexFunc(fb, func(s string) bool { return strings.HasPrefix(s, "ProxyCommand=") })
+	if i < 0 {
+		t.Fatalf("fallback ssh args lack a ProxyCommand: %v", fb)
+	}
+	pc := strings.TrimPrefix(fb[i], "ProxyCommand=")
+	if !strings.Contains(pc, "_ssh443") || !strings.Contains(pc, "-i /keys/node") ||
+		!strings.Contains(pc, "wss://tunn.sh:443") {
+		t.Fatalf("ProxyCommand = %q; want the bridge, the identity and the :443 url", pc)
+	}
+	// The direct identity options and the subsystem request are still present.
+	if !strings.Contains(strings.Join(fb, " "), "-i /keys/node") || fb[len(fb)-1] != "tunn.sh" {
+		t.Fatalf("fallback ssh args lost identity/subsystem: %v", fb)
+	}
+}

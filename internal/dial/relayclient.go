@@ -15,6 +15,7 @@ import (
 	"golang.org/x/crypto/ssh"
 
 	"tunn.sh/internal/proto"
+	"tunn.sh/internal/ssh443"
 )
 
 // RelayClientConfig configures the in-process RelayTransport. Relay is an ssh
@@ -88,8 +89,7 @@ func (c *RelayClient) connect(ctx context.Context) (*ssh.Client, error) {
 	if c.cfg.Signer == nil {
 		return nil, errors.New("relay: no caller key")
 	}
-	var d net.Dialer
-	conn, err := d.DialContext(ctx, "tcp", c.addr())
+	conn, err := c.dial(ctx)
 	if err != nil {
 		return nil, err
 	}
@@ -108,6 +108,34 @@ func (c *RelayClient) connect(ctx context.Context) (*ssh.Client, error) {
 	}
 	c.client = ssh.NewClient(sc, chans, reqs)
 	return c.client, nil
+}
+
+// dial opens the transport to the relay: a direct TCP :22 connection normally,
+// or the relay's SSH-over-HTTPS :443 endpoint (M-ssh-443) when :22 is blocked
+// (auto) or forced (always). The two paths hand the same net.Conn to
+// ssh.NewClientConn, so everything above is identical.
+func (c *RelayClient) dial(ctx context.Context) (net.Conn, error) {
+	mode := dialSSH443Mode()
+	url, hasURL := dialSSH443URL(c.cfg.Relay)
+	if mode != "always" {
+		var d net.Dialer
+		conn, err := d.DialContext(ctx, "tcp", c.addr())
+		if err == nil {
+			return conn, nil
+		}
+		if mode == "off" || !hasURL {
+			return nil, err
+		}
+		// auto, :22 unreachable: fall through to :443.
+	}
+	if !hasURL {
+		var d net.Dialer
+		return d.DialContext(ctx, "tcp", c.addr())
+	}
+	if c.cfg.Signer == nil {
+		return nil, errors.New("relay: no caller key for the :443 fallback")
+	}
+	return ssh443.DialURL(ctx, url, c.cfg.Signer)
 }
 
 // Close tears down the relay connection and every stream on it.
