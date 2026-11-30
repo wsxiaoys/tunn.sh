@@ -699,26 +699,66 @@ func TestMesh(t *testing.T) {
 	})
 }
 
-// A second tunnel with the same key replaces the first; the replaced node
-// exits instead of fighting for the slot.
-func TestReplaceAndReconnect(t *testing.T) {
+// connectRefused is `tunn daemon`'s exit code when another node already holds
+// the cache dir's single-instance lock (cmd/tunn's exitRefused): this start was
+// refused and must not be restarted.
+const connectRefused = 3
+
+// refusedConnect is a second `connect --foreground` for id against the cache
+// dir its node is already in — the "connect again on a live machine" path. The
+// bootstrapper still fetches the client and the client still rewrites the
+// managed ssh block; the daemon then refuses the single-instance lock
+// (internal/node lockDaemon) instead of restarting the running node. It returns
+// the pipeline's result and everything it printed. It deliberately does NOT
+// touch m.logs, so the caller can still read the running node's own log.
+func (m *mesh) refusedConnect(id string) (result, string) {
+	m.t.Helper()
+	ctx, cancel := context.WithTimeout(context.Background(), 30*time.Second)
+	defer cancel()
+	cmd := boundedCmd(ctx, "sh", "-c", fmt.Sprintf("ssh -F %s %s connect --foreground | sh", m.cfg[id], host))
+	cmd.Env = append(os.Environ(),
+		"TUNN_SSH=ssh -F "+m.cfg[id],
+		"TUNN_CACHE="+filepath.Join(m.dir, "cache-"+id),
+		"HOME="+filepath.Join(m.dir, "home-"+id))
+	var out, errb bytes.Buffer
+	cmd.Stdout, cmd.Stderr = &out, &errb
+	return finish(m.t, cmd, "connect --foreground", nil, &out, &errb), out.String() + errb.String()
+}
+
+// Connecting again on a machine whose node is already running updates what it
+// can (the fetched client, the managed ssh block) and leaves the node alone:
+// the newcomer is refused by the single-instance lock, so there is no second
+// registration, no replace and no restart. Only a node that is actually gone
+// gets started again by a connect.
+func TestReconnectUpdatesWithoutRestarting(t *testing.T) {
 	m := newMesh(t)
-	first := m.connect("gpu")
-	firstLog := m.logs["gpu"]
 	m.connect("gpu")
-	done := make(chan error, 1)
-	go func() { done <- first.Wait() }()
-	select {
-	case <-done:
-	case <-time.After(10 * time.Second):
-		t.Fatalf("replaced node did not exit:\n%s", firstLog)
+	firstLog := m.logs["gpu"]
+
+	res, output := m.refusedConnect("gpu")
+	if res.code != connectRefused {
+		t.Fatalf("second connect: code %d, want %d:\n%s", res.code, connectRefused, output)
 	}
-	if !strings.Contains(firstLog.String(), "replaced") {
-		t.Fatalf("replaced node log:\n%s", firstLog)
+	if !strings.Contains(output, "another node is already running") {
+		t.Fatalf("second connect did not name the running node:\n%s", output)
 	}
-	r := m.run("mac", "ssh", "", "-J", host, "node+gpu", "echo still-here")
-	if strings.TrimSpace(r.stdout) != "still-here" {
-		t.Fatalf("exec after replace: %+v", r)
+	// Not restarted: the room never saw a second registration of the same key,
+	// so it never replaced the first connection.
+	if strings.Contains(firstLog.String(), "replaced by a newer connection") {
+		t.Fatalf("the running node was replaced:\n%s", firstLog)
+	}
+	// It still serves.
+	if r := m.run("mac", "ssh", "", "-J", host, "node+gpu", "echo still-here"); strings.TrimSpace(r.stdout) != "still-here" {
+		t.Fatalf("exec after a refused reconnect: %+v", r)
+	}
+	// Updated anyway: the managed block was rewritten by the refused connect,
+	// and only once.
+	cfg, err := os.ReadFile(filepath.Join(m.dir, "home-gpu", ".ssh", "config"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	if n := strings.Count(string(cfg), ">>> tunn.sh connect (managed) >>>"); n != 1 {
+		t.Fatalf("%d managed blocks after a refused reconnect:\n%s", n, cfg)
 	}
 	// The cached binary and host key are reused.
 	entries, _ := os.ReadDir(filepath.Join(m.dir, "cache-gpu"))
