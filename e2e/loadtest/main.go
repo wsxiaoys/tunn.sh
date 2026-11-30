@@ -7,15 +7,14 @@
 //
 // The generator is a child process on purpose: locally it shares the machine
 // with the edge, but the shape (a separate process driving one edge over
-// TCP) is exactly what the remote measurement puts on a second Fly machine,
+// TCP) is exactly what the remote measurement puts on a second machine,
 // so nothing has to be rewritten to take it off this host:
 //
 //	--redis URL   keep the room in a real Redis instead of a miniredis
 //	--relay ADDR drive an edge already running at ADDR (no local edge, no pid)
 //
-// That is what the Fly generator runs (.prod/fly.load-gen.toml, image built by
-// scripts/loadtest-fly/Dockerfile): the edge's own machine samples its /proc
-// (scripts/loadtest-fly/sampler.sh) and the two halves are joined afterwards.
+// That is what the operator-local generator config runs: the edge's own machine
+// samples its /proc and the two halves are joined afterwards.
 //
 //	go run ./e2e/loadtest            # after `make build` (or: make loadtest)
 package main
@@ -184,9 +183,9 @@ type harness struct {
 
 // harnessOpts is one run's shape. The zero value is the local harness: an
 // in-process miniredis, a local edge started from --bin, and this host's
-// /proc for the edge's cost. The Fly measurement (.prod/fly.load-gen.toml)
-// sets Redis, Server and EdgeID and starts no edge at all: the edge runs on
-// its own machine and samples its own /proc there.
+// /proc for the edge's cost. The remote measurement (the operator-local
+// generator config) sets Redis, Server and EdgeID and starts no edge at all:
+// the edge runs on its own machine and samples its own /proc there.
 type harnessOpts struct {
 	Bin     string
 	Loadgen string
@@ -513,7 +512,7 @@ type stepResult struct {
 
 	WindowSeconds float64 `json:"window_s"`
 	// The measured window's wall clock, on the generator's own clock: the
-	// edge's /proc is sampled on the edge's machine (scripts/loadtest-fly), so
+	// edge's /proc is sampled on the edge's machine, so
 	// these are what an offline capture is joined on.
 	WindowStartNS int64 `json:"window_start_unix_nano"`
 	WindowEndNS   int64 `json:"window_end_unix_nano"`
@@ -550,8 +549,8 @@ func (h *harness) step(sessions int, spec runSpec) (*stepResult, error) {
 	go func() {
 		defer close(done)
 		// A remote edge (--relay) runs on another host: there is no pid to
-		// read here, and its /proc is sampled by scripts/loadtest-fly/sampler.sh
-		// on the edge's own machine.
+		// read here, and its /proc is sampled on the edge's own machine by
+		// the generator's sampler.
 		if h.pid <= 0 {
 			return
 		}

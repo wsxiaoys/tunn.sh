@@ -152,13 +152,13 @@ apps on two separate Machines, so the generator's CPU never lands in the number
 being measured. Neither is `tunn.sh`, and neither shares `tunn.sh`'s Redis: a
 second edge on the production store would subscribe to the same room bus and
 write into the same `tunn:node:*` / `tunn:edge:*` lease space. The scratch
-Redis is its own Upstash database (`--disable-eviction --no-replicas`, `nrt`).
+Redis is its own database (`--disable-eviction --no-replicas`, `nrt`).
 
 | where | what |
 | --- | --- |
 | edge under test | `tunn-load`, `shared-cpu-1x` / 256 MB, `nrt` — `.prod/fly.load.toml` |
-| generator | `tunn-load-gen`, `shared-cpu-8x` / 2 GB, `nrt`, its own Machine — holds the 4 node tunnels and drives `e2e/loadgen`; `.prod/fly.load-gen.toml` + `scripts/loadtest-fly/Dockerfile` |
-| sampler | `scripts/loadtest-fly/sampler.sh` run **on the edge's Machine**, reading `/proc/<edge>/stat`, `status` and `io` once a second |
+| generator | `tunn-load-gen`, `shared-cpu-8x` / 2 GB, `nrt`, its own Machine — holds the 4 node tunnels and drives `e2e/loadgen`; the operator-local generator image and its `.prod/fly.load-gen.toml` |
+| sampler | the operator-local generator recipe's sampler, run **on the edge's Machine**, reading `/proc/<edge>/stat`, `status` and `io` once a second |
 
 The two Machines ping each other in 0.8 ms with 0 % loss. The edge ran the
 production server image, built from this tree with `--session-rate 0`: the
@@ -167,12 +167,12 @@ harness ran in its remote shape (`--redis <scratch> --relay
 tunn-load.internal:2222`), so the room lives in the scratch Redis, the nodes
 dial the edge over the private 6PN network, and the edge's CPU, RSS and syscalls
 come from the sampler on the edge's own Machine. The two halves are joined
-afterwards by `scripts/loadtest-fly/join.py`: `e2e/loadtest` prints a step's
-summary right after that step's window closes, so the streamed line's arrival
-(taken on the operator's host) is the window's end and the `window_s` the same
-run reports is its length — the per-step window timestamps the harness puts in
-its JSON confirmed that anchor to within 0.8 s — and the sampler's own io rate
-lines up with the generator's payload in the table below.
+afterwards by the operator-local generator recipe's join: `e2e/loadtest` prints
+a step's summary right after that step's window closes, so the streamed line's
+arrival (taken on the operator's host) is the window's end and the `window_s`
+the same run reports is its length — the per-step window timestamps the harness
+puts in its JSON confirmed that anchor to within 0.8 s — and the sampler's own
+io rate lines up with the generator's payload in the table below.
 
 ### Sessions (4 node tunnels, `--packet 4096`, 10 s warmup + 30 s window)
 
@@ -204,10 +204,8 @@ instance's 256 MB: memory is not what an edge runs out of.
 
 Fly gives a `shared` vCPU a quota of **5 ms every 80 ms — 6.25 % of a core** —
 plus a burst balance it may spend above that: 5 s at first boot, up to 500 s
-accumulated while idle ([CPU
-Performance](https://docs.fly.io/machines/cpu-performance)). The edge's own
-`/proc/stat`, sampled once a second during the same run, is that mechanism seen
-from inside the Machine:
+accumulated while idle. The edge's own `/proc/stat`, sampled once a second
+during the same run, is that mechanism seen from inside the Machine:
 
 | phase | busy % | idle % | steal % |
 | --- | ---: | ---: | ---: |
@@ -303,38 +301,10 @@ CGO_ENABLED=0 go build -o bin/loadtest ./e2e/loadtest
                --quiet --json /tmp/window.json
 ```
 
-The Fly half — two throwaway apps, the generator on its own Machine, and the
-sampler on the edge's — reproduced end to end:
-
-```sh
-make dist loadtest-dist                 # the server image and the generator image
-
-fly apps create tunn-load     --org <org>
-fly apps create tunn-load-gen --org <org>
-fly redis create -n tunn-load-redis --region nrt --disable-eviction --no-replicas
-ssh-keygen -t ed25519 -N '' -f /tmp/load/host_ed25519 -C host@loadtest
-fly secrets set --app tunn-load \
-  TUNN_REDIS_URL='redis://default:…@fly-tunn-load-redis.upstash.io:6379' \
-  TUNN_HOST_KEY="$(cat /tmp/load/host_ed25519)"
-fly secrets set --app tunn-load-gen \
-  TUNN_REDIS_URL='redis://default:…@fly-tunn-load-redis.upstash.io:6379'
-
-fly deploy -c .prod/fly.load.toml     --app tunn-load     --depot=false
-fly deploy -c .prod/fly.load-gen.toml --app tunn-load-gen --depot=false
-
-# the edge's own /proc, once a second, stamped with this host's clock on arrival
-fly ssh console -a tunn-load -C 'sh -s auto 1' \
-  < scripts/loadtest-fly/sampler.sh | while IFS= read -r l; do
-      printf '%s %s\n' "$(date +%s.%N)" "$l"; done > samples.txt &
-
-# the ramp, stamped the same way: join.py anchors each measured window on the
-# arrival of the step line e2e/loadtest prints when that window closes
-fly ssh console -a tunn-load-gen -C 'generator.sh ramp' \
-  | while IFS= read -r l; do printf '%s %s\n' "$(date +%s.%N)" "$l"; done > ramp.log
-
-# and the table itself: the sampler's capture joined to the generator's windows
-python3 scripts/loadtest-fly/join.py samples.txt ramp.log
-
-fly apps destroy tunn-load tunn-load-gen
-fly redis destroy tunn-load-redis -y
-```
+The remote reproduction — the generator on a second machine, the sampler on the
+edge's own machine, and a real Redis in place of the in-process miniredis
+(`redis://default:***@<your-redis-host>:6379`, created with
+`--disable-eviction --no-replicas`) — is driven by the generator's own recipe.
+That recipe is a set of platform invocations (the two throwaway apps, the
+generator image, and the deploy and sampling commands), so it is kept with the
+operator-local deployment config rather than in this tree.
