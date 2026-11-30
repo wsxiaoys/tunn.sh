@@ -3,7 +3,6 @@
 .agents
 bin
 .dev
-.ovis
 .prod
 .cloudflare
 flutter

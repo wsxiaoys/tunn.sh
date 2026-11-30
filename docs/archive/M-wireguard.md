@@ -299,7 +299,7 @@ All mesh packets go through the relay; there is **no direct peer path**.
 **Why relay-only is enough:** when there is no direct path (cross-network,
 symmetric NAT/CGNAT), two peers *necessarily* meet at the relay — connectivity
 never depends on a direct path. So the mesh is relay-only (edges reach each
-other over 6PN), and no direct or punched peer paths are planned.
+other over the private backbone), and no direct or punched peer paths are planned.
 
 Two costs to own:
 
@@ -321,16 +321,16 @@ The relay never needs UDP, at any stage:
   `conn.Bind` is backed by the relay stream (the DERP-only mode of
   `magicsock`), **not** a UDP socket. The node opens no UDP; the relay touches no
   UDP.
-- **Fly.io UDP is unnecessary.** It works, but costs: a dedicated public IPv4
-  ($2/mo), binding `fly-global-services` with identical internal/external port,
-  no public IPv6; and a machine change drops every in-flight flow. Anycast —
-  Fly's headline — buys nothing for a relay, which wants a *stable rendezvous
+- **UDP at the edge is unnecessary.** It works, but costs: a dedicated public IPv4,
+  binding a managed anycast IP with identical internal/external port,
+  no public IPv6; and a machine change drops every in-flight flow. Anycast
+  buys nothing for a relay, which wants a *stable rendezvous
   point*, not proximity.
 
 This is a statement about **our** transport, not a removal of the TCP-over-TCP
 caveat above: WG-over-TCP is, for inner-TCP flows (ssh/HTTP), genuine
 TCP-over-TCP, and that cost stays. "No UDP" and "TCP-over-TCP applies" are both
-true — the first is why the relay can live on Fly's TCP edge; the second is the
+true — the first is why the relay can live on a shared TCP edge; the second is the
 price of the TCP/443-everywhere property.
 
 ---
