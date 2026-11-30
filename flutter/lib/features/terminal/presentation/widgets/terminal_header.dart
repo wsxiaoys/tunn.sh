@@ -118,6 +118,9 @@ class TerminalStatusBar extends StatelessWidget {
 
   @override
   Widget build(BuildContext context) {
+    if (!session.isConnected) {
+      return const SizedBox.shrink();
+    }
     final cwd = session.cwd;
     final branch = session.gitBranch;
     final stats = session.nodeStats;
