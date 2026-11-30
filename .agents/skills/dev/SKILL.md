@@ -80,10 +80,10 @@ scripts/cast-to-gif.sh /tmp/demo.cast /tmp/demo.gif  # asciicast → GIF
 Give each actor (relay, admin TUI, joining node) its own tmux pane, then detach
 the client to finish. Keep it small (≲1–2 MB); `agg` already trims idle time.
 
-**Attach the GIF to the PR — do not commit binaries to the repo.** This repo is
-private, so GitHub's own raw/release/gist URLs won't render in the PR (camo
-fetches them unauthenticated and gets 404). Either drag the GIF into the PR
-body, or upload it to a public image host and embed the URL:
+**Attach the GIF to the PR — do not commit binaries to the repo.** GitHub's own
+raw/release/gist URLs won't render inline in a PR body (camo fetches them
+unauthenticated and gets 404). Either drag the GIF into the PR body, or upload
+it to a public image host and embed the URL:
 
 ```sh
 curl -sF reqtype=fileupload -F fileToUpload=@/tmp/demo.gif https://catbox.moe/user/api.php   # permanent

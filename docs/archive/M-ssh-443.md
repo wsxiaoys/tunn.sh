@@ -9,7 +9,7 @@ tunn.sh` / `ssh tunn.sh+<node>` need nothing beyond the endpoint the console
 already has.
 
 ```
-   wss://tunn.sh     (HTTPS :443; Fly terminates TLS)
+   wss://tunn.sh     (HTTPS :443; the edge terminates TLS)
      ├─ authenticated upgrade ─▶ local SSH service
      └─ otherwise                landing page
 ```
@@ -31,8 +31,8 @@ room model, or the `tunn.sh+<node>` address.
 ### Transport — the console's `:443`
 
 Ride the relay's **existing HTTPS listener on `:443`**, the one that already
-serves the console. No new port, no new certificate, no `fly.toml` change. Fly
-terminates TLS at the edge exactly as it does for the console; the relay sees
+serves the console. No new port, no new certificate, no container-config change.
+The edge terminates TLS exactly as it does for the console; the relay sees
 plain HTTP.
 
 ### Endpoint — `wss://tunn.sh`
@@ -113,7 +113,7 @@ and node) are accepted.
    `Accept` → dial the local SSH service and copy bytes; otherwise serve the
    landing page. Never starts SSH for an unauthenticated request.
 2. **Config** — expose the endpoint alongside the existing console routes; no
-   `fly.toml`, port, or certificate change.
+   container config, port, or certificate change.
 3. **Consistency** — a request without a valid header is handled as an ordinary
    `GET /` (landing page, `200`), never a partial upgrade. No rate limit and no
    separate log line on a rejected upgrade (see Decisions).
@@ -130,7 +130,7 @@ and node) are accepted.
   reuses the room's SSH key, so **no shared secret** to distribute or rotate. A
   public key is an identifier, so the signature is what proves possession.
 - **Ride the existing HTTPS listener** — no new port, no new certificate, no
-  `fly.toml` change.
+  container-config change.
 - **The check accepts only already-authorized keys** — new-room creation stays
   on raw SSH `:22`.
 - **No rate limit, and no separate log line, on a rejected upgrade.** A request

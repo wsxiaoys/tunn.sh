@@ -464,7 +464,7 @@ interface Doc {
 const SKIP = new Set(
   "node_modules vendor dist build out target coverage __pycache__ venv Library Applications Pictures Movies Music".split(" "),
 );
-/** The limits a walk keeps, as Ovis's does: a big tree answers with its first slice, marked partial. */
+/** The limits a walk keeps: a big tree answers with its first slice, marked partial. */
 const MAX_ENTRIES = 5000; // folders and Markdown files the walk counts
 const MAX_DEPTH = 6;
 const MAX_FOLDER = 1000; // Markdown files taken from one folder

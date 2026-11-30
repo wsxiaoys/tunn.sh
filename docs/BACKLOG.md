@@ -12,9 +12,9 @@ scope and phases. Shipped plans are in [`archive/`](archive/); there is no activ
 ## Node web apps from the browser
 
 The browser relay carries **terminals only** (`StreamWeb` Noise streams to a
-shell/port); it does not terminate HTTP, so a web app on a node (Ovis, a dev
-server) is not reachable from `app.tunn.sh`. Why that is hard, recorded so it
-is not re-derived:
+shell/port); it does not terminate HTTP, so a web app on a node (an ordinary
+dev server) is not reachable from `app.tunn.sh`. Why that is hard, recorded so
+it is not re-derived:
 
 - An app needs a **real HTTP origin** — storage, cookies and site isolation all
   hang off it — and that origin cannot be `app.tunn.sh`'s. Same-origin means
@@ -47,7 +47,7 @@ is this same idea on mobile (`-L` + a WebView local listener).
 Zero-install **and** arbitrary apps means a domain gateway is unavoidable — a
 per-app subdomain on the relay that terminates the app's HTTP — and that is
 rejected: the relay would hold plaintext and stop being blind. The only
-carve-out is a first-party app (Ovis), which the page could render by speaking
+carve-out is a first-party app, which the page could render by speaking
 HTTP/WebSocket over the existing Noise stream itself — a mini-proxy, not a
 generic mechanism.
 
@@ -139,7 +139,7 @@ SSH client whose home screen is the room's nodes and their loopback ports.
 - **Discovery:** node list from `info --json` — this app is the programmatic
   consumer that justifies the read-only listing.
 - **Lifecycle:** iOS suspends sockets in the background → reconnect on
-  foreground, never resend a draft (Ovis's `SshTunnel.wake` behaviour).
+  foreground, never resend a draft (a wake, not a resend).
 - **Identity:** device key in Keychain / Secure Enclave or Android Keystore,
   authorized as an admin key (or a future narrower "viewer" member). Host
   keys of tunn.sh and nodes pinned.
@@ -147,7 +147,7 @@ SSH client whose home screen is the room's nodes and their loopback ports.
   natively; SOCKS inside the shell possible but not needed.
 - App Store guideline 4.2: must carry real native value (key management, host
   pinning, terminal).
-- Prior art: Ovis's mobile "SSH PC" mode (phone-side SSH client +
+- Prior art: a mobile "SSH PC" mode (phone-side SSH client +
   `direct-tcpip` + WebView).
 - Open: first platform (iOS / Android), same repo or separate.
 
@@ -245,9 +245,8 @@ which is why a shorter TTL is affordable. A clean disconnect deletes the lease
 immediately; the TTL only covers a crash or partition, and 30s tolerates three
 missed beats.
 
-The pair is a **constant, not a design decision**.
-**Measured and settled (2026-11-27): kept at
-`EX 30` / 10s.** Stopping the prod machine that held a node gave a
+The pair is a **constant, not a design decision**, and it is settled —
+**kept at `EX 30` / 10s.** Stopping the machine that held a node gave a
 caller-visible outage of **≈2 s** (one fast `Connection closed`, then `ok`):
 the node reconnected to the surviving edge, its newer registration replaced
 the dead edge's lease, and the load balancer sent callers to the survivor. The
@@ -285,7 +284,7 @@ Related: `internal/interedge/interedge.go` (`streamWindow`).
 
 ## Single-session bulk throughput over `ssh -J` (if we ever care)
 
-Measured on prod 2026-11-27 (v62): 3 MiB through `ssh tunn.sh+<node>` took
+Measured end to end: 3 MiB through `ssh tunn.sh+<node>` took
 6–8 s, about 0.4–0.5 MB/s. The splice is **not** the cause: runs classified
 from the `splice to`/`splice from` log lines took the same time spliced and on
 the local fast path. The figure is RTT × the nested SSH channel window — the
@@ -317,9 +316,9 @@ distributed <https://docs.livekit.io/transport/self-hosting/distributed/>.
 
 ## A draining edge refuses new connections instead of rerouting them (Phase 4 follow-up)
 
-Measured in prod (v65, 2026-11-27): about 5 s into `8d3014aee52448`'s drain,
+Measured: about 5 s into a machine's drain,
 two new `ssh -J` connects both failed in about 0.25 s with `Connection closed
-by …`, and Fly's proxy logged `instance refused connection … 0.0.0.0:2222`
+by …`, and the edge proxy logged `instance refused connection … 0.0.0.0:2222`
 twice for that machine. The load balancer keeps sending new connections to a
 machine that is still `started`, and it did not retry them on the sibling.
 (A connect about 1 s into the same drain succeeded; it logged no splice line,
@@ -332,9 +331,9 @@ common deploy case is invisible; it shows only when live sessions hold the
 drain toward its 8 s bound.
 
 Possible improvement, **to be measured, not assumed**: fail the health check
-at drain start and see whether Fly takes the machine out of routing sooner.
-Today's checks run every 15 s, and we do not know how quickly the proxy acts
-on check state. Trigger: a user-visible complaint about refused connects
+at drain start and see whether the proxy takes the machine out of routing
+sooner. Today's checks run every 15 s, and we do not know how quickly the proxy
+acts on check state. Trigger: a user-visible complaint about refused connects
 during deploys, or a deploy cadence that makes drains with live sessions
 common.
 
@@ -346,20 +345,19 @@ Related: `docs/archive/M-edge-network.md` Phase 4 (graceful drain);
 ## Ports and firewall reference
 
 Our ports are scattered: `:22` (raw SSH) and the relay's `:443`/`:8080` in the
-operator runbook (`.prod/DEPLOY.md`), the SSH-over-443 path in
+operator runbook, the SSH-over-443 path in
 `docs/archive/M-ssh-443.md`, and the inter-edge `:7443` only in
 `docs/archive/M-edge-network.md`. There is no single list, and the runbook
 says nothing about firewall rules. LiveKit keeps a dedicated page of required
 ports and suggested firewall rules. Worth one table once the inter-edge listener
 is real.
 
-Probing pitfall for that table: on Fly, the edge completes the TCP handshake
+Probing pitfall for that table: the edge completes the TCP handshake
 on **any** port of the app's IP, so a bare `connect()` success does not mean a
-port is exposed. Send data and read a line. Measured 2026-11-27: off-platform,
-`:22` answers `SSH-2.0-tunn.sh` while `:7443` gives no reply in 4 s; from 6PN,
-`:7443` is reachable.
+port is exposed. Send data and read a line. Measured: off-platform,
+`:22` answers `SSH-2.0-tunn.sh` while `:7443` gives no reply in 4 s; from the
+private mesh, `:7443` is reachable.
 
-Related: `.prod/DEPLOY.md`.
 Source: LiveKit self-hosting — <https://docs.livekit.io/transport/self-hosting/>,
 ports and firewall <https://docs.livekit.io/transport/self-hosting/ports-firewall/>.
 
@@ -391,7 +389,7 @@ state, not a silent slide to expiry (`redisDirectory.refreshState`).
   longer fails, but the first read after a blip still costs that attempt.
 - While the store cannot be read, a revocation cannot be enforced: the
   caller-session re-check keeps sessions through an outage (correct and
-  fail-closed). Seen in prod (v65, 2026-11-27) mid-drain as `ssh -J: re-check:
+  fail-closed). Seen mid-drain as `ssh -J: re-check:
   the room directory is unavailable … keeping 1 session(s)`.
 
 Related: `internal/mesh/redis.go`, `internal/pair/redis.go`,
@@ -401,25 +399,25 @@ Related: `internal/mesh/redis.go`, `internal/pair/redis.go`,
 
 ## Boot Redis budget (Phase 4 follow-up)
 
-On 2026-11-28 `nrt` exited at boot twice in a row with `startup: redis: read
-tcp […]:57564->[fdaa:1f:24f3:0:1::4]:6379: i/o timeout`, on an image whose
-`store.ConnectRedis` already retries its `Ping` through `readWithRetry`; Fly
-restarted it and it was healthy about 4 s later. The suspicion was that a
+An edge once exited at boot twice in a row with `startup: redis: read
+tcp […]: i/o timeout`, on an image whose
+`store.ConnectRedis` already retries its `Ping` through `readWithRetry`; the
+platform restarted it and it was healthy about 4 s later. The suspicion was that a
 connection-level stall escaped the 1/2/3 s attempt budgets and hit the 5 s
 socket timeout. Measured, it does not: a proxy that accepts and never sends a
 byte (`TestConnectRedisSilentConns`, `internal/store`) shows the handshake
 read is bounded by each attempt's budget. Redis silent on the first fresh
 connection → connected at ~1.1 s (2 connections); on the first two → ~3.1 s
-(3); on all three → exit at ~6.6 s (3) with the prod error string. go-redis
+(3); on all three → exit at ~6.6 s (3) with the production error string. go-redis
 sets the socket deadline to the earlier of the context's and `ReadTimeout`, so
-an attempt budget's expiry reads as a `net` `i/o timeout` too. So `nrt` saw
+an attempt budget's expiry reads as a `net` `i/o timeout` too. So that edge saw
 Redis silent for ~6.5 s on three fresh connections, on each of two boots.
 Suspected cause: a rolling deploy reconnecting every edge at once.
 
 Option: give the boot its own, longer budget (its own constant, not
 `redisTimeout`), e.g. per-attempt 1/2/3/4/5 s, ≈ 16 s worst case, so a boot
 rides out a longer silence. Declined for now: exiting fast and letting the
-platform restart the machine already recovered `nrt` in seconds, and a wider
+platform restart the machine already recovered it in seconds, and a wider
 window only makes the exit on a real outage slower. Trigger: boots failing
 often enough that the restart loop itself costs more than a longer wait.
 
@@ -481,13 +479,13 @@ Related: `internal/mesh/redis.go` (presence view), `internal/mesh/mesh.go` `Onli
 
 ---
 
-## Per-machine Fly env does not survive a deploy (operational pitfall)
+## Per-machine env does not survive a deploy (operational pitfall)
 
-A machine-level env override (`fly machine update --env K=V`) is **wiped by the
-next `fly deploy`**: a deploy re-applies the app config to every machine.
-Measured on prod 2026-11-27: `TUNN_EDGE_ADDR` set that way was gone after the
-deploy, and the v57 process booted with `inter-edge: off`. The earlier
-"deploy keeps it" observation (v52→v53) predated the setting and never tested
+A machine-level env override (set on a single machine rather than in the app
+config) is **wiped by the next deploy**: a deploy re-applies the app config to
+every machine. Measured: `TUNN_EDGE_ADDR` set that way was gone after the
+deploy, and the process booted with `inter-edge: off`. The earlier
+"deploy keeps it" observation predated the setting and never tested
 this. Rule: anything machine-specific must be either **derivable at boot**
 from one fleet-wide value, or **re-applied after every deploy** — never set
 once per machine and assumed to stick. Today's resolution for the inter-edge
