@@ -7,6 +7,8 @@ import 'package:conduit/core/theme/theme_preferences_repository.dart';
 import 'package:conduit/features/app_lock/data/local_app_authenticator.dart';
 import 'package:conduit/features/app_lock/presentation/app_lock_controller.dart';
 import 'package:conduit/features/app_lock/presentation/lock_page.dart';
+import 'package:conduit/features/browser/data/tunn_socks_library.dart';
+import 'package:conduit/features/browser/data/tunn_socks_proxy.dart';
 import 'package:conduit/features/room/data/dartssh2_room_client.dart';
 import 'package:conduit/features/room/data/dartssh2_ssh_key_service.dart';
 import 'package:conduit/features/room/data/secure_room_repository.dart';
@@ -76,6 +78,14 @@ void main() {
   );
   final uploadManifestRepository = SecureUploadManifestRepository(kvStore);
 
+  // The embedded SOCKS5 engine that backs the standalone Browser, loaded from
+  // the same `libtunn` the dial bridge uses. When the symbols are missing (a
+  // build without the engine) the loader returns null and the Browser reports
+  // itself unavailable instead of crashing.
+  final socksLibrary = TunnSocksLibrary.tryLoad();
+  final TunnSocksProxy? socksProxy =
+      socksLibrary == null ? null : TunnSocksProxy(socksLibrary);
+
   unawaited(themeController.load());
 
   runApp(
@@ -89,6 +99,7 @@ void main() {
       promptCoordinator: promptCoordinator,
       sftpRepository: sftpRepository,
       uploadManifestRepository: uploadManifestRepository,
+      socksProxy: socksProxy,
     ),
   );
 }
@@ -104,6 +115,7 @@ class TunnApp extends StatefulWidget {
     required this.promptCoordinator,
     required this.sftpRepository,
     required this.uploadManifestRepository,
+    this.socksProxy,
     super.key,
   });
 
@@ -116,6 +128,10 @@ class TunnApp extends StatefulWidget {
   final HostKeyPromptCoordinator promptCoordinator;
   final SftpRepository sftpRepository;
   final UploadManifestRepository uploadManifestRepository;
+
+  /// The room's SOCKS5 proxy for the standalone Browser, or null when the
+  /// embedded engine is absent.
+  final TunnSocksProxy? socksProxy;
 
   @override
   State<TunnApp> createState() => _TunnAppState();
@@ -215,6 +231,7 @@ class _TunnAppState extends State<TunnApp> with WidgetsBindingObserver {
                 promptCoordinator: widget.promptCoordinator,
                 sftpRepository: widget.sftpRepository,
                 uploadManifestRepository: widget.uploadManifestRepository,
+                socksProxy: widget.socksProxy,
               );
             },
           ),

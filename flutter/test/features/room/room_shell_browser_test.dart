@@ -1,0 +1,232 @@
+import 'package:conduit/core/theme/theme_controller.dart';
+import 'package:conduit/features/app_lock/presentation/app_lock_controller.dart';
+import 'package:conduit/features/browser/data/tunn_socks_library.dart';
+import 'package:conduit/features/browser/data/tunn_socks_proxy.dart';
+import 'package:conduit/features/room/domain/room_info.dart';
+import 'package:conduit/features/room/presentation/room_controller.dart';
+import 'package:conduit/features/room/presentation/room_shell.dart';
+import 'package:conduit/features/terminal/presentation/host_key_prompt_coordinator.dart';
+import 'package:conduit/features/terminal/presentation/terminal_workspace_controller.dart';
+import 'package:flutter/material.dart';
+import 'package:flutter/services.dart';
+import 'package:flutter_test/flutter_test.dart';
+
+import '../../support/test_doubles.dart';
+
+/// A [TunnSocksBackend] with no native library behind it: it records every
+/// bridge call and reports success.
+class _FakeSocksBackend implements TunnSocksBackend {
+  final List<Map<String, String>> starts = <Map<String, String>>[];
+  final List<String> updates = <String>[];
+  final List<String> resets = <String>[];
+  final List<String> stops = <String>[];
+
+  @override
+  String start({
+    required String relay,
+    required String user,
+    required String keyPem,
+    required String relayHostKey,
+    required String nodesJson,
+  }) {
+    starts.add({
+      'relay': relay,
+      'user': user,
+      'keyPem': keyPem,
+      'relayHostKey': relayHostKey,
+      'nodesJson': nodesJson,
+    });
+    return '{"addr":"127.0.0.1:54321","user":"u","pass":"p"}';
+  }
+
+  @override
+  String updateNodes(String addr, String nodesJson) {
+    updates.add(nodesJson);
+    return '{"ok":true}';
+  }
+
+  @override
+  String reset(String addr) {
+    resets.add(addr);
+    return '{"ok":true}';
+  }
+
+  @override
+  void stop(String addr) => stops.add(addr);
+}
+
+void main() {
+  late _FakeSocksBackend backend;
+  late TunnSocksProxy proxy;
+  late FakeRoomClient client;
+
+  setUp(() {
+    backend = _FakeSocksBackend();
+    proxy = TunnSocksProxy(backend);
+    client = FakeRoomClient(
+      info: const RoomInfo(
+        room: 'ab12',
+        self: 'meng',
+        admin: true,
+        nodes: [
+          RoomNode(
+            name: 'laptop',
+            online: true,
+            hostKey: 'ssh-ed25519 LAPTOP',
+          ),
+        ],
+      ),
+    );
+  });
+
+  Future<RoomController> readyController() async {
+    final controller = RoomController(
+      InMemoryRoomRepository(paired: true),
+      client,
+    );
+    await controller.init();
+    return controller;
+  }
+
+  Widget shell(RoomController controller) {
+    return MaterialApp(
+      home: RoomShell(
+        roomController: controller,
+        terminalRepository: NoNetworkTerminalRepository(),
+        workspaceController: TerminalWorkspaceController(
+          NoNetworkTerminalRepository(),
+        ),
+        themeController: ThemeController(InMemoryThemePreferences()),
+        lockController: AppLockController(AlwaysAuthenticates()),
+        hostKeyVerifier: NoopVerifier(),
+        promptCoordinator: HostKeyPromptCoordinator(),
+        sftpRepository: NoNetworkSftpRepository(),
+        uploadManifestRepository: InMemoryUploadManifest(),
+        socksProxy: proxy,
+      ),
+    );
+  }
+
+  Future<void> settle(WidgetTester tester) async {
+    // The room header's NAT probe is a real isolate in this harness (RoomShell
+    // does not inject a probe), so its spinner never settles; drive a bounded
+    // number of frames instead of pumpAndSettle.
+    for (var i = 0; i < 25; i++) {
+      await tester.pump(const Duration(milliseconds: 20));
+    }
+  }
+
+  Future<void> openBrowser(WidgetTester tester) async {
+    await tester.tap(
+      find.descendant(
+        of: find.byType(AppBar),
+        matching: find.byTooltip('Browser'),
+      ),
+    );
+    await settle(tester);
+  }
+
+  Future<void> sendLifecycle(WidgetTester tester, String state) async {
+    await tester.binding.defaultBinaryMessenger.handlePlatformMessage(
+      'flutter/lifecycle',
+      const StringCodec().encodeMessage(state),
+      (_) {},
+    );
+    await tester.pump();
+  }
+
+  Future<void> resume(WidgetTester tester) async {
+    // A resumed edge is only valid from inactive; mirror the iOS sequence.
+    await sendLifecycle(tester, 'AppLifecycleState.inactive');
+    await sendLifecycle(tester, 'AppLifecycleState.resumed');
+  }
+
+  testWidgets('opening the Browser starts the proxy for the room',
+      (tester) async {
+    final controller = await readyController();
+
+    await tester.pumpWidget(shell(controller));
+    await settle(tester);
+    expect(backend.starts, isEmpty);
+
+    await openBrowser(tester);
+
+    expect(backend.starts, hasLength(1));
+    final start = backend.starts.single;
+    expect(start['relay'], 'tunn.sh');
+    expect(start['user'], 'tunn.sh');
+    expect(start['keyPem'], isNotEmpty);
+    expect(start['nodesJson'], contains('laptop'));
+    expect(start['nodesJson'], contains('ssh-ed25519 LAPTOP'));
+    expect(proxy.isRunning, isTrue);
+  });
+
+  testWidgets('a node refresh is pushed to the running proxy', (tester) async {
+    final controller = await readyController();
+
+    await tester.pumpWidget(shell(controller));
+    await settle(tester);
+    await openBrowser(tester);
+    expect(proxy.isRunning, isTrue);
+
+    client.info = const RoomInfo(
+      room: 'ab12',
+      self: 'meng',
+      admin: true,
+      nodes: [
+        RoomNode(name: 'laptop', online: true, hostKey: 'ssh-ed25519 LAPTOP'),
+        RoomNode(name: 'gpu', online: true, hostKey: 'ssh-ed25519 GPU'),
+      ],
+    );
+    await controller.refresh();
+    await tester.pump();
+
+    expect(backend.updates, hasLength(1));
+    expect(backend.updates.single, contains('gpu'));
+  });
+
+  testWidgets('a foreground resume resets the proxy pool', (tester) async {
+    final controller = await readyController();
+
+    await tester.pumpWidget(shell(controller));
+    await settle(tester);
+    await openBrowser(tester);
+    expect(proxy.isRunning, isTrue);
+
+    await resume(tester);
+
+    expect(backend.resets, ['127.0.0.1:54321']);
+    // The listener the web view is bound to is untouched.
+    expect(proxy.endpoint!.addr, '127.0.0.1:54321');
+  });
+
+  testWidgets('re-enrolling stops the proxy', (tester) async {
+    final controller = await readyController();
+
+    await tester.pumpWidget(shell(controller));
+    await settle(tester);
+    await openBrowser(tester);
+    expect(proxy.isRunning, isTrue);
+
+    controller.showOnboarding();
+    await settle(tester);
+
+    expect(backend.stops, ['127.0.0.1:54321']);
+    expect(proxy.isRunning, isFalse);
+  });
+
+  testWidgets('disposing the shell stops the proxy', (tester) async {
+    final controller = await readyController();
+
+    await tester.pumpWidget(shell(controller));
+    await settle(tester);
+    await openBrowser(tester);
+    expect(proxy.isRunning, isTrue);
+
+    await tester.pumpWidget(const SizedBox());
+    await tester.pump();
+
+    expect(backend.stops, ['127.0.0.1:54321']);
+    expect(proxy.isRunning, isFalse);
+  });
+}

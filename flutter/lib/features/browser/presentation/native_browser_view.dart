@@ -1,5 +1,6 @@
 import 'dart:io';
 
+import 'package:flutter/foundation.dart';
 import 'package:flutter/material.dart';
 import 'package:flutter/services.dart';
 
@@ -130,11 +131,41 @@ class BrowserLoadError {
   String toString() => 'BrowserLoadError($url, $code: $message)';
 }
 
+/// The web-view commands the [BrowserController] issues and the navigation
+/// state it observes. [NativeBrowserController] is the production
+/// implementation; a widget or unit test substitutes a fake so the controller
+/// can be exercised with no platform view (or native engine) present.
+abstract interface class BrowserWebViewDriver {
+  /// The latest navigation state, or null before the first report.
+  ValueListenable<BrowserNavigationState?> get navigation;
+
+  /// The latest load failure, or null when the last navigation did not fail.
+  ValueListenable<BrowserLoadError?> get error;
+
+  /// Loads [url].
+  Future<void> loadUrl(String url);
+
+  /// Goes back one history entry.
+  Future<void> goBack();
+
+  /// Goes forward one history entry.
+  Future<void> goForward();
+
+  /// Reloads the current page.
+  Future<void> reload();
+
+  /// Stops the in-flight load.
+  Future<void> stopLoading();
+
+  /// Clears the last load failure, so a Retry starts from a clean slate.
+  void clearError();
+}
+
 /// Drives one native `WKWebView` platform view and observes its navigation
 /// state. The controller talks to the view over the per-view method channel
 /// [nativeBrowserChannelName]; call [attach] with the view id the engine hands
 /// to the platform view's `onPlatformViewCreated`.
-class NativeBrowserController {
+class NativeBrowserController implements BrowserWebViewDriver {
   NativeBrowserController();
 
   MethodChannel? _channel;
@@ -142,11 +173,13 @@ class NativeBrowserController {
 
   /// The latest navigation state the native view reported, or null until the
   /// first report (or after [detach]).
+  @override
   final ValueNotifier<BrowserNavigationState?> navigation =
       ValueNotifier<BrowserNavigationState?>(null);
 
   /// The latest load failure the native view reported, or null when the last
   /// navigation did not fail.
+  @override
   final ValueNotifier<BrowserLoadError?> error =
       ValueNotifier<BrowserLoadError?>(null);
 
@@ -175,19 +208,28 @@ class NativeBrowserController {
   }
 
   /// Loads [url]. A no-op before [attach].
+  @override
   Future<void> loadUrl(String url) => _invoke('loadUrl', {'url': url});
 
   /// Goes back one history entry. A no-op before [attach].
+  @override
   Future<void> goBack() => _invoke('goBack');
 
   /// Goes forward one history entry. A no-op before [attach].
+  @override
   Future<void> goForward() => _invoke('goForward');
 
   /// Reloads the current page. A no-op before [attach].
+  @override
   Future<void> reload() => _invoke('reload');
 
   /// Stops the in-flight load. A no-op before [attach].
+  @override
   Future<void> stopLoading() => _invoke('stopLoading');
+
+  /// Clears the last load failure.
+  @override
+  void clearError() => error.value = null;
 
   /// Releases the channel and the notifiers.
   void dispose() {
