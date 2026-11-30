@@ -42,6 +42,11 @@ type Config struct {
 	// DisconnectBuf bounds it while the transport is down; past it, writes
 	// block (backpressure) rather than dropping bytes.
 	DisconnectBuf int
+	// MaxInbuf bounds the incoming byte queue (peer→local app bytes received
+	// but not yet read) while the transport is up: past it the read loop parks
+	// until the local consumer catches up, so a fast sender into a slow reader
+	// backpressures the transport instead of growing heap without bound.
+	MaxInbuf int
 	// GraceTTL is how long a detached session is kept before it is reaped.
 	GraceTTL time.Duration
 	// MaxSessions caps active+detached sessions in a Manager.
@@ -69,6 +74,12 @@ const (
 	DefaultServerDisconnectBuf = 32 << 20 // 32 MiB
 )
 
+// DefaultMaxInbuf bounds the incoming byte queue on both sides. It is
+// direction-independent: whichever side's local consumer stalls (a paused
+// terminal, a slow disk write) parks its read loop once this much peer data is
+// queued, letting transport flow control backpressure the sender.
+const DefaultMaxInbuf = 4 << 20 // 4 MiB
+
 // DefaultGraceTTL is how long a detached session survives awaiting a reattach.
 const DefaultGraceTTL = 15 * time.Minute
 
@@ -78,6 +89,7 @@ func ClientDefaults() Config {
 	return Config{
 		MaxBackup:            DefaultClientMaxBackup,
 		DisconnectBuf:        DefaultClientDisconnectBuf,
+		MaxInbuf:             DefaultMaxInbuf,
 		GraceTTL:             DefaultGraceTTL,
 		MaxSessions:          64,
 		MaxPendingHandshakes: 32,
@@ -111,6 +123,9 @@ func (c Config) merge(d Config) Config {
 		// not-yet-sent bytes, so the backpressure cap must exceed the window or
 		// a fully-drained buffer could never fall below the write gate.
 		c.DisconnectBuf = c.MaxBackup + 1
+	}
+	if c.MaxInbuf <= 0 {
+		c.MaxInbuf = d.MaxInbuf
 	}
 	if c.GraceTTL <= 0 {
 		c.GraceTTL = d.GraceTTL
@@ -370,18 +385,12 @@ func (s *session) readLoop(tr net.Conn, br *bufio.Reader, gen uint64) {
 			return
 		}
 		s.mu.Lock()
-		for s.frozen && !s.closed && s.gen == gen {
-			wake := s.wake
-			s.mu.Unlock()
-			select {
-			case <-wake:
-			case <-s.done:
-			}
-			s.mu.Lock()
-		}
-		if s.gen != gen || s.closed {
-			// Superseded by a swap (the held frame will be replayed by the peer
-			// on the new transport) or terminated.
+		// Park at a frame boundary while a live swap holds the receive offset
+		// stable; park on incoming backpressure while a frameData payload would
+		// push the incoming queue past its cap. Either way, if the generation
+		// was superseded while parked the held frame is dropped (the peer
+		// replays it on the new transport) and the loop returns.
+		if !s.parkLocked(gen, typ == frameData) {
 			s.mu.Unlock()
 			return
 		}
@@ -406,6 +415,53 @@ func (s *session) readLoop(tr net.Conn, br *bufio.Reader, gen uint64) {
 			s.mu.Unlock()
 		}
 	}
+}
+
+// parkLocked blocks the read loop while it must hold at a frame boundary
+// (frozen, for a live transport swap that reads a stable receive offset) or
+// while the incoming queue is at its cap and the frame about to be accepted is
+// frameData (receive backpressure). It returns false when the session ended or
+// the generation was superseded while parked, in which case the caller must
+// drop the frame it is holding and return. mu must be held and is held on
+// return. On the backpressure path it refreshes lastRecv on each wake so a
+// drain that unparks the loop is not mistaken for silence by the watchdog.
+func (s *session) parkLocked(gen uint64, backpressure bool) bool {
+	waiting := func() bool {
+		if s.closed || s.gen != gen {
+			return false
+		}
+		if s.frozen {
+			return true
+		}
+		return backpressure && s.cfg.MaxInbuf > 0 && s.inc.len() >= s.cfg.MaxInbuf
+	}
+	for waiting() {
+		if backpressure {
+			s.lastRecv = time.Now()
+		}
+		wake := s.wake
+		s.mu.Unlock()
+		select {
+		case <-wake:
+		case <-s.done:
+		}
+		s.mu.Lock()
+	}
+	return !s.closed && s.gen == gen
+}
+
+// backpressured reports whether the incoming queue is at its cap, i.e. the read
+// loop is parked (or about to park) waiting for the local consumer to catch up.
+// While parked, no frame is read, so a peer's silence watchdog must not treat
+// the stall as a dead transport: the transport is alive, we are deliberately
+// not draining it.
+func (s *session) backpressured() bool {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	if s.cfg.MaxInbuf <= 0 || s.closed || !s.connected {
+		return false
+	}
+	return s.inc.len() >= s.cfg.MaxInbuf
 }
 
 // freeze stops the read loop from consuming further incoming frames, so the
@@ -610,7 +666,12 @@ func (s *session) read(p []byte) (int, error) {
 	defer s.mu.Unlock()
 	for {
 		if s.inc.len() > 0 {
-			return s.inc.read(p), nil
+			n := s.inc.read(p)
+			// Wake a read loop parked on receive backpressure: the consumer
+			// just made room (or, if the queue is still at its cap, the loop
+			// re-evaluates and parks again).
+			s.broadcastLocked()
+			return n, nil
 		}
 		if s.closed {
 			return 0, s.closeErr

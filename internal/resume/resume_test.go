@@ -820,3 +820,136 @@ func TestSampleRTTAndLastRTT(t *testing.T) {
 		t.Fatalf("LastRTT = %v,%v; want the recorded sample", got, ok2)
 	}
 }
+
+// TestIncomingBackpressureBounded proves that with a small MaxInbuf and a paused
+// local reader a fast sender cannot grow the incoming queue past its cap (plus a
+// single frame), and that once the reader resumes every byte arrives intact and
+// in order.
+func TestIncomingBackpressureBounded(t *testing.T) {
+	ccfg := ClientDefaults()
+	ccfg.MaxInbuf = 64 << 10
+	_, cl, sc, _ := connect(t, ServerDefaults(), ccfg)
+
+	const total = 2 << 20
+	data := pattern(5, total)
+	go func() { _, _ = sc.Write(data) }()
+
+	// The reader is paused (we never call cc.Read); the queue must fill to its
+	// cap, which means the read loop has parked on backpressure.
+	if !waitFor(5*time.Second, func() bool {
+		cl.s.mu.Lock()
+		defer cl.s.mu.Unlock()
+		return cl.s.inc.len() >= ccfg.MaxInbuf
+	}) {
+		t.Fatal("incoming queue never reached its cap")
+	}
+
+	// Hold the reader paused: the queue cannot grow past the cap plus one frame.
+	limit := ccfg.MaxInbuf + maxFramePayload
+	for i := 0; i < 25; i++ {
+		cl.s.mu.Lock()
+		n := cl.s.inc.len()
+		cl.s.mu.Unlock()
+		if n > limit {
+			t.Fatalf("incoming queue grew to %d bytes, past cap+frame %d", n, limit)
+		}
+		time.Sleep(20 * time.Millisecond)
+	}
+
+	// Resume reading: every byte arrives intact and in order, with zero loss.
+	if got := readN(t, cl.Conn(), total); !bytes.Equal(got, data) {
+		t.Fatal("bytes after incoming backpressure mismatch")
+	}
+}
+
+// TestBackpressureKeepsSessionAlive proves a backpressured session is not
+// falsely severed by the client's silence watchdog while the local reader is
+// paused longer than DeadTimeout, and that it then resumes cleanly.
+func TestBackpressureKeepsSessionAlive(t *testing.T) {
+	ccfg := ClientDefaults()
+	ccfg.MaxInbuf = 64 << 10
+	ccfg.PingInterval = 20 * time.Millisecond
+	ccfg.DeadTimeout = 100 * time.Millisecond
+	_, cl, sc, _ := connect(t, ServerDefaults(), ccfg)
+	gen0 := cl.s.genOf()
+
+	const total = 1 << 20
+	data := pattern(6, total)
+	go func() { _, _ = sc.Write(data) }()
+
+	if !waitFor(5*time.Second, func() bool {
+		cl.s.mu.Lock()
+		defer cl.s.mu.Unlock()
+		return cl.s.inc.len() >= ccfg.MaxInbuf
+	}) {
+		t.Fatal("incoming queue never reached its cap")
+	}
+
+	// Pause the reader far past DeadTimeout: a healthy but backpressured
+	// session must survive the silence (we are deliberately not reading) and
+	// must not detach/reattach (which would bump the transport generation).
+	time.Sleep(8 * ccfg.DeadTimeout)
+	if cl.s.isClosed() {
+		t.Fatalf("backpressured session closed: %v", cl.s.closeErrOf())
+	}
+	if !cl.Connected() {
+		t.Fatal("backpressured session detached while the local reader was paused")
+	}
+	if g := cl.s.genOf(); g != gen0 {
+		t.Fatalf("backpressured session was severed (transport generation %d -> %d) while the reader was paused", gen0, g)
+	}
+
+	// Resuming the reader delivers everything, in order, with no corruption.
+	if got := readN(t, cl.Conn(), total); !bytes.Equal(got, data) {
+		t.Fatal("bytes after backpressure pause mismatch")
+	}
+
+	// Once drained, the session keeps living (the receive timestamp is fresh
+	// again) rather than being severed as soon as backpressure clears.
+	time.Sleep(4 * ccfg.DeadTimeout)
+	if cl.s.isClosed() {
+		t.Fatalf("session closed just after backpressure cleared: %v", cl.s.closeErrOf())
+	}
+	if g := cl.s.genOf(); g != gen0 {
+		t.Fatalf("session severed after backpressure cleared (gen %d -> %d)", gen0, g)
+	}
+}
+
+// TestInbufReleasesOversizedBackingArray proves a transient burst does not pin
+// its peak allocation: after the queue drains, an oversized backing array is
+// released, and the queue stays usable.
+func TestInbufReleasesOversizedBackingArray(t *testing.T) {
+	var b inbuf
+	burst := pattern(0, 1<<20)
+	b.push(burst)
+	if cap(b.buf) <= inbufShrinkCap {
+		t.Fatalf("test setup: backing cap %d not oversized", cap(b.buf))
+	}
+
+	// Drain the whole burst in one read: the backing array must be released
+	// rather than pinned at the burst's peak size.
+	out := make([]byte, len(burst))
+	if n := b.read(out); n != len(burst) || !bytes.Equal(out, burst) {
+		t.Fatalf("inbuf round trip mismatch: n=%d", n)
+	}
+	if cap(b.buf) > inbufShrinkCap {
+		t.Fatalf("inbuf retained a %d-byte backing array after draining, want <= %d", cap(b.buf), inbufShrinkCap)
+	}
+
+	// Still usable after the release.
+	b.push([]byte("again"))
+	out2 := make([]byte, 16)
+	if n := b.read(out2); string(out2[:n]) != "again" {
+		t.Fatalf("inbuf unusable after shrink: %q", out2[:n])
+	}
+
+	// A partially drained burst also reclaims its consumed prefix.
+	b.push(burst)
+	part := make([]byte, len(burst)/2+1)
+	if n := b.read(part); n != len(part) {
+		t.Fatalf("partial read = %d, want %d", n, len(part))
+	}
+	if cap(b.buf) > 3*len(b.buf)/2 {
+		t.Fatalf("consumed prefix not reclaimed: cap=%d len=%d", cap(b.buf), len(b.buf))
+	}
+}
