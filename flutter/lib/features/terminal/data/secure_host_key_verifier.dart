@@ -1,8 +1,8 @@
 import 'dart:convert';
 
+import 'package:conduit/core/storage/local_kv_store.dart';
 import 'package:conduit/features/terminal/domain/host_key_prompt.dart';
 import 'package:conduit/features/terminal/domain/host_key_verifier.dart';
-import 'package:flutter_secure_storage/flutter_secure_storage.dart';
 
 class SecureHostKeyVerifier implements HostKeyVerifier {
   SecureHostKeyVerifier(this._storage, this._prompt);
@@ -10,7 +10,7 @@ class SecureHostKeyVerifier implements HostKeyVerifier {
   static const _trustedKeysKey = 'tunn.trusted_host_keys.v1';
   static const _sha256AsciiHexFingerprintPrefix = 'MD5:53:48:41:32:35:36:3a';
 
-  final FlutterSecureStorage _storage;
+  final KvStore _storage;
   final HostKeyPrompt _prompt;
 
   @override
@@ -66,7 +66,7 @@ class SecureHostKeyVerifier implements HostKeyVerifier {
 
   @override
   Future<List<HostKeyRecord>> loadTrustedKeys() async {
-    final raw = await _storage.read(key: _trustedKeysKey);
+    final raw = await _storage.read(_trustedKeysKey);
     if (raw == null || raw.isEmpty) {
       return [];
     }
@@ -110,8 +110,8 @@ class SecureHostKeyVerifier implements HostKeyVerifier {
 
   Future<void> _save(List<HostKeyRecord> records) {
     return _storage.write(
-      key: _trustedKeysKey,
-      value: jsonEncode(records.map((record) => record.toJson()).toList()),
+      _trustedKeysKey,
+      jsonEncode(records.map((record) => record.toJson()).toList()),
     );
   }
 

@@ -1,10 +1,10 @@
 import 'dart:convert';
 
+import 'package:conduit/core/storage/local_kv_store.dart';
 import 'package:conduit/core/theme/app_palette.dart';
 import 'package:conduit/core/theme/terminal_appearance.dart';
 import 'package:conduit/features/snippets/domain/terminal_snippet.dart';
 import 'package:flutter/material.dart';
-import 'package:flutter_secure_storage/flutter_secure_storage.dart';
 
 class ThemePreferences {
   const ThemePreferences({
@@ -44,28 +44,26 @@ class ThemePreferencesRepository {
   static const _terminalMouseInputKey = 'tunn.terminal_mouse_input.v1';
   static const _terminalEnterSequenceKey = 'tunn.terminal_enter_sequence.v1';
 
-  final FlutterSecureStorage _storage;
+  final KvStore _storage;
 
   Future<ThemePreferences> load() async {
-    final rawMode = await _storage.read(key: _themeModeKey);
-    final rawPalette = await _storage.read(key: _paletteKey);
-    final rawTerminalFont = await _storage.read(key: _terminalFontKey);
-    final rawTerminalFontSize = await _storage.read(key: _terminalFontSizeKey);
+    final rawMode = await _storage.read(_themeModeKey);
+    final rawPalette = await _storage.read(_paletteKey);
+    final rawTerminalFont = await _storage.read(_terminalFontKey);
+    final rawTerminalFontSize = await _storage.read(_terminalFontSizeKey);
     final rawTerminalKeyboardActions = await _storage.read(
-      key: _terminalKeyboardActionsKey,
+      _terminalKeyboardActionsKey,
     );
     final rawTerminalKeyboardRows = await _storage.read(
-      key: _terminalKeyboardRowsKey,
+      _terminalKeyboardRowsKey,
     );
     final rawTerminalKeyboardSeenActions = await _storage.read(
-      key: _terminalKeyboardSeenActionsKey,
+      _terminalKeyboardSeenActionsKey,
     );
-    final rawTerminalSnippets = await _storage.read(key: _terminalSnippetsKey);
-    final rawTerminalMouseInput = await _storage.read(
-      key: _terminalMouseInputKey,
-    );
+    final rawTerminalSnippets = await _storage.read(_terminalSnippetsKey);
+    final rawTerminalMouseInput = await _storage.read(_terminalMouseInputKey);
     final rawTerminalEnterSequence = await _storage.read(
-      key: _terminalEnterSequenceKey,
+      _terminalEnterSequenceKey,
     );
     final terminalFontSize = double.tryParse(rawTerminalFontSize ?? '');
     final terminalKeyboardRows = _appendUnseenBuiltIns(
@@ -103,19 +101,16 @@ class ThemePreferencesRepository {
   }
 
   Future<void> save(ThemePreferences preferences) async {
-    await _storage.write(key: _themeModeKey, value: preferences.themeMode.name);
-    await _storage.write(key: _paletteKey, value: preferences.palette.name);
+    await _storage.write(_themeModeKey, preferences.themeMode.name);
+    await _storage.write(_paletteKey, preferences.palette.name);
+    await _storage.write(_terminalFontKey, preferences.terminalFont.name);
     await _storage.write(
-      key: _terminalFontKey,
-      value: preferences.terminalFont.name,
+      _terminalFontSizeKey,
+      preferences.terminalFontSize.toStringAsFixed(1),
     );
     await _storage.write(
-      key: _terminalFontSizeKey,
-      value: preferences.terminalFontSize.toStringAsFixed(1),
-    );
-    await _storage.write(
-      key: _terminalKeyboardRowsKey,
-      value: jsonEncode([
+      _terminalKeyboardRowsKey,
+      jsonEncode([
         for (final row in preferences.terminalKeyboardRows)
           {
             'height': row.height,
@@ -124,26 +119,24 @@ class ThemePreferencesRepository {
       ]),
     );
     await _storage.write(
-      key: _terminalKeyboardSeenActionsKey,
-      value: TerminalKeyboardAction.values
-          .map((action) => action.name)
-          .join(','),
+      _terminalKeyboardSeenActionsKey,
+      TerminalKeyboardAction.values.map((action) => action.name).join(','),
     );
     await _storage.write(
-      key: _terminalSnippetsKey,
-      value: jsonEncode(
+      _terminalSnippetsKey,
+      jsonEncode(
         preferences.terminalSnippets
             .map((snippet) => snippet.toJson())
             .toList(),
       ),
     );
     await _storage.write(
-      key: _terminalMouseInputKey,
-      value: preferences.terminalMouseInput.toString(),
+      _terminalMouseInputKey,
+      preferences.terminalMouseInput.toString(),
     );
     await _storage.write(
-      key: _terminalEnterSequenceKey,
-      value: preferences.terminalEnterSequence.name,
+      _terminalEnterSequenceKey,
+      preferences.terminalEnterSequence.name,
     );
   }
 

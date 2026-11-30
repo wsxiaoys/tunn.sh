@@ -1,3 +1,4 @@
+import 'package:conduit/core/storage/local_kv_store.dart';
 import 'package:conduit/features/room/data/dartssh2_ssh_key_service.dart';
 import 'package:conduit/features/room/data/secure_room_repository.dart';
 import 'package:conduit/features/room/domain/room_identity.dart';
@@ -7,13 +8,16 @@ import '../../support/test_doubles.dart';
 
 void main() {
   group('SecureRoomRepository', () {
-    late InMemorySecureStorage storage;
+    late InMemorySecureStorage secureStorage;
+    late MemoryKvStore kvStore;
     late SecureRoomRepository repository;
 
     setUp(() {
-      storage = InMemorySecureStorage();
+      secureStorage = InMemorySecureStorage();
+      kvStore = MemoryKvStore();
       repository = SecureRoomRepository(
-        storage,
+        secureStorage,
+        kvStore,
         const Dartssh2SshKeyService(),
       );
     });
@@ -67,6 +71,18 @@ void main() {
       expect(await repository.loadPaired(), isFalse);
       await repository.savePaired(true);
       expect(await repository.loadPaired(), isTrue);
+    });
+
+    test('keeps only the identity key in the Keychain', () async {
+      await repository.createIdentity();
+      await repository.saveRelay(
+        const RelayConfig(host: 'relay.example.com', port: 2222),
+      );
+      await repository.savePaired(true);
+
+      expect(secureStorage.keys, {'tunn.room.identity.v1'});
+      expect(await kvStore.read('tunn.room.relay.v1'), isNotNull);
+      expect(await kvStore.read('tunn.room.paired.v1'), 'true');
     });
   });
 }
