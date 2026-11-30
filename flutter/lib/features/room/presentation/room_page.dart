@@ -158,8 +158,10 @@ enum _RoomMenuAction { machines, trustedKeys, lock }
 /// — as one unit with that identity — the single device-global NAT/edge
 /// reading. `netcheck` probes *this device → relay* (local NAT class, mapped
 /// endpoint, relay RTT/region), so it is surfaced once here rather than
-/// repeated on every node card. Tapping the identity row runs the blocking
-/// probe in its background isolate; the node list never freezes.
+/// repeated on every node card. The probe runs automatically as soon as the
+/// header appears (no tap needed), and tapping the identity row runs it again
+/// to refresh; either way it happens in a background isolate, so the node list
+/// never freezes.
 class _RoomHeader extends StatefulWidget {
   const _RoomHeader({
     required this.room,
@@ -184,7 +186,23 @@ class _RoomHeaderState extends State<_RoomHeader> {
   NetcheckResult? _result;
   Object? _error;
 
-  /// Runs the probe once; tapping again refreshes the reading.
+  @override
+  void initState() {
+    super.initState();
+    // Run the probe on first paint so the reading is there without a tap.
+    _probe();
+  }
+
+  @override
+  void didUpdateWidget(_RoomHeader oldWidget) {
+    super.didUpdateWidget(oldWidget);
+    // Re-probe if the room's relay changed underneath us.
+    if (oldWidget.relay != widget.relay) {
+      _probe();
+    }
+  }
+
+  /// Runs the probe; the automatic first run and every tap share this path.
   Future<void> _probe() async {
     if (_loading) return;
     setState(() {
@@ -304,7 +322,7 @@ class _RoomHeaderState extends State<_RoomHeader> {
     final result = _result;
     if (result == null) {
       return Text(
-        "Tap to check this device's NAT class and the relay round-trip.",
+        "Checking this device's NAT class and the relay round-trip…",
         style: muted,
       );
     }

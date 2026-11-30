@@ -73,7 +73,15 @@ void main() {
         onOpenMachines: () {},
         onOpenTrustedKeys: () {},
         onLock: () {},
-        netcheckProbe: netcheckProbe ?? const IsolateNetcheckProbe(),
+        netcheckProbe: netcheckProbe ??
+            _FakeNetcheckProbe(
+              const NetcheckResult(
+                nat: 'cone',
+                external: '1.2.3.4:5678',
+                relayRtt: null,
+                relayRegion: '',
+              ),
+            ),
       ),
     );
   }
@@ -143,7 +151,8 @@ void main() {
 
   testWidgets(
       'the device-global NAT / edge reading lives in the room header and '
-      'probes the room relay once', (tester) async {
+      'probes the room relay automatically, then again on tap',
+      (tester) async {
     final probe = _FakeNetcheckProbe(
       const NetcheckResult(
         nat: 'cone',
@@ -162,24 +171,21 @@ void main() {
 
     // The reading is folded into the header identity row, as one unit: the
     // node list does not probe, and it is shown once for the room, not
-    // repeated on each node card.
-    expect(probe.relays, isEmpty);
-    expect(find.textContaining('you are meng'), findsOneWidget);
-    expect(
-      find.textContaining("Tap to check this device's NAT"),
-      findsOneWidget,
-    );
-    expect(find.byIcon(Icons.travel_explore_rounded), findsOneWidget);
-
-    await tester.tap(find.byIcon(Icons.travel_explore_rounded));
-    await tester.pumpAndSettle();
-
-    // Exactly one probe, against the room's relay, for the whole room.
+    // repeated on each node card. It runs on open without a tap.
     expect(probe.relays, ['tunn.sh']);
     expect(find.textContaining('you are meng'), findsOneWidget);
     expect(find.text('cone'), findsOneWidget);
     expect(find.text('1.2.3.4:5678'), findsOneWidget);
     expect(find.text('18ms · sjc'), findsOneWidget);
+    expect(find.byIcon(Icons.travel_explore_rounded), findsOneWidget);
+
+    // Tapping refreshes: one more probe against the room's relay.
+    await tester.tap(find.byIcon(Icons.travel_explore_rounded));
+    await tester.pumpAndSettle();
+
+    expect(probe.relays, ['tunn.sh', 'tunn.sh']);
+    expect(find.textContaining('you are meng'), findsOneWidget);
+    expect(find.text('cone'), findsOneWidget);
   });
 
   testWidgets('a node card carries no per-node NAT / edge toggle',
@@ -205,12 +211,10 @@ void main() {
     ]);
 
     await tester.pumpWidget(wrap(controller, netcheckProbe: probe));
-    await tester.pumpAndSettle();
-
-    await tester.tap(find.byIcon(Icons.travel_explore_rounded));
     await tester.pump();
 
-    // Between the tap and the probe returning, the row reads as loading.
+    // The probe starts on open, so the row already reads as loading before
+    // any tap.
     expect(find.textContaining('Checking NAT & relay'), findsOneWidget);
     expect(find.byType(CircularProgressIndicator), findsOneWidget);
     expect(probe.relays, ['tunn.sh']);
@@ -238,9 +242,6 @@ void main() {
     ]);
 
     await tester.pumpWidget(wrap(controller, netcheckProbe: probe));
-    await tester.pumpAndSettle();
-
-    await tester.tap(find.byIcon(Icons.travel_explore_rounded));
     await tester.pumpAndSettle();
 
     expect(find.textContaining('Network check failed'), findsOneWidget);
