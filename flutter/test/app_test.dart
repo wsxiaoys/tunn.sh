@@ -32,7 +32,6 @@ void main() {
         promptCoordinator: promptCoordinator,
         sftpRepository: NoNetworkSftpRepository(),
         uploadManifestRepository: InMemoryUploadManifest(),
-        fileExport: RecordingFileExport(),
       ),
     );
 

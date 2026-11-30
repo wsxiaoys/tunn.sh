@@ -9,7 +9,6 @@ import 'package:conduit/features/room/domain/room_identity.dart';
 import 'package:conduit/features/room/domain/room_info.dart';
 import 'package:conduit/features/room/domain/room_repository.dart';
 import 'package:conduit/features/room/domain/room_target.dart';
-import 'package:conduit/features/sftp/domain/file_export.dart';
 import 'package:conduit/features/sftp/domain/sftp_entry.dart';
 import 'package:conduit/features/sftp/domain/sftp_repository.dart';
 import 'package:conduit/features/sftp/domain/sftp_session.dart';
@@ -490,16 +489,6 @@ class FakeSftpSession implements SftpSession {
   @override
   Future<void> close() async {
     closeCount += 1;
-  }
-}
-
-class RecordingFileExport implements FileExport {
-  final List<(String, Uint8List)> saved = [];
-
-  @override
-  Future<String?> save(String fileName, Uint8List bytes) async {
-    saved.add((fileName, bytes));
-    return 'Downloads/$fileName';
   }
 }
 

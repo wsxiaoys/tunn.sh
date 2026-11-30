@@ -14,9 +14,7 @@ import 'package:conduit/features/room/domain/room_target.dart';
 import 'package:conduit/features/room/presentation/room_controller.dart';
 import 'package:conduit/features/room/presentation/room_shell.dart';
 import 'package:conduit/features/sftp/data/dart_ssh_sftp_repository.dart';
-import 'package:conduit/features/sftp/data/file_picker_file_export.dart';
 import 'package:conduit/features/sftp/data/secure_upload_manifest_repository.dart';
-import 'package:conduit/features/sftp/domain/file_export.dart';
 import 'package:conduit/features/sftp/domain/sftp_repository.dart';
 import 'package:conduit/features/sftp/domain/upload_manifest.dart';
 import 'package:conduit/features/terminal/data/connectivity_plus_network.dart';
@@ -53,7 +51,7 @@ void main() {
   final hostKeyVerifier = SecureHostKeyVerifier(kvStore, promptCoordinator);
 
   // The room-first client: an app-generated key in the Keychain, a live node
-  // list from `ssh tunn.sh info --json`, and a two-hop terminal/SFTP for each
+  // list from `ssh tunn.sh info --json`, and a two-hop terminal for each
   // node. The relay is addressed as a bastion, so the existing bastion
   // machinery drives both hops.
   final RoomController roomController = RoomController(
@@ -77,7 +75,6 @@ void main() {
     resolveBastionHost: resolveBastionHost,
   );
   final uploadManifestRepository = SecureUploadManifestRepository(kvStore);
-  const fileExport = FilePickerFileExport();
 
   unawaited(themeController.load());
 
@@ -92,7 +89,6 @@ void main() {
       promptCoordinator: promptCoordinator,
       sftpRepository: sftpRepository,
       uploadManifestRepository: uploadManifestRepository,
-      fileExport: fileExport,
     ),
   );
 }
@@ -108,7 +104,6 @@ class TunnApp extends StatefulWidget {
     required this.promptCoordinator,
     required this.sftpRepository,
     required this.uploadManifestRepository,
-    required this.fileExport,
     super.key,
   });
 
@@ -121,7 +116,6 @@ class TunnApp extends StatefulWidget {
   final HostKeyPromptCoordinator promptCoordinator;
   final SftpRepository sftpRepository;
   final UploadManifestRepository uploadManifestRepository;
-  final FileExport fileExport;
 
   @override
   State<TunnApp> createState() => _TunnAppState();
@@ -221,7 +215,6 @@ class _TunnAppState extends State<TunnApp> with WidgetsBindingObserver {
                 promptCoordinator: widget.promptCoordinator,
                 sftpRepository: widget.sftpRepository,
                 uploadManifestRepository: widget.uploadManifestRepository,
-                fileExport: widget.fileExport,
               );
             },
           ),

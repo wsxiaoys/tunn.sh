@@ -77,7 +77,6 @@ void main() {
         workspace: ws,
         palette: AppPalette.catppuccin,
         onOpenTerminal: onTerminal ?? (_) {},
-        onOpenFiles: (_) {},
         onOpenAppearance: onAppearance ?? () {},
         onOpenTrustedKeys: () {},
         onLock: () {},
@@ -334,10 +333,10 @@ void main() {
     await tester.pumpWidget(wrap(controller));
     await tester.pumpAndSettle();
 
-    // Only the global row owns the NAT/edge affordance; the node card keeps
-    // just its Files action.
+    // Only the global row owns the NAT/edge affordance; the node card carries
+    // no trailing action.
     expect(find.byIcon(Icons.travel_explore_rounded), findsOneWidget);
-    expect(find.byIcon(Icons.folder_outlined), findsOneWidget);
+    expect(find.byIcon(Icons.folder_outlined), findsNothing);
   });
 
   testWidgets('the reading shows a loading state while the probe runs',

@@ -20,7 +20,7 @@ enum RoomStatus { loading, needsSetup, connecting, ready, error }
 /// Owns the room-first app state: the enrolled identity, the relay address, and
 /// the live node list. It is the single source of truth the onboarding screen
 /// and the room screen render from, and it turns a [RoomNode] into the
-/// [RoomTarget] the terminal and SFTP screens open.
+/// [RoomTarget] the terminal opens.
 class RoomController extends ChangeNotifier {
   RoomController(this._repository, this._client);
 

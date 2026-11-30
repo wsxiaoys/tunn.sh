@@ -12,15 +12,13 @@ import 'package:flutter/material.dart';
 
 /// The room home: the room's name, your identity in it, the device-global
 /// NAT/edge reading, and the live list of nodes you can reach — the same shape
-/// `app.tunn.sh` renders. Tapping an online node opens a two-hop terminal; the
-/// file action opens SFTP.
+/// `app.tunn.sh` renders. Tapping an online node opens a two-hop terminal.
 class RoomPage extends StatelessWidget {
   const RoomPage({
     required this.controller,
     required this.workspace,
     required this.palette,
     required this.onOpenTerminal,
-    required this.onOpenFiles,
     required this.onOpenAppearance,
     required this.onOpenTrustedKeys,
     required this.onLock,
@@ -36,7 +34,6 @@ class RoomPage extends StatelessWidget {
 
   final AppPalette palette;
   final ValueChanged<RoomNode> onOpenTerminal;
-  final ValueChanged<RoomNode> onOpenFiles;
   final VoidCallback onOpenAppearance;
   final VoidCallback onOpenTrustedKeys;
   final VoidCallback onLock;
@@ -107,7 +104,6 @@ class RoomPage extends StatelessWidget {
       node: node,
       sessionLive: session != null,
       onOpenTerminal: () => onOpenTerminal(node),
-      onOpenFiles: () => onOpenFiles(node),
       onEndSession: session == null
           ? null
           : () => unawaited(workspace.close(session)),
@@ -457,7 +453,6 @@ class _NodeCard extends StatelessWidget {
     required this.node,
     required this.sessionLive,
     required this.onOpenTerminal,
-    required this.onOpenFiles,
     this.onEndSession,
   });
 
@@ -468,7 +463,6 @@ class _NodeCard extends StatelessWidget {
   final bool sessionLive;
 
   final VoidCallback onOpenTerminal;
-  final VoidCallback onOpenFiles;
 
   /// Ends this node's live session; null when there is none.
   final VoidCallback? onEndSession;
@@ -536,13 +530,6 @@ class _NodeCard extends StatelessWidget {
             maxLines: 2,
             overflow: TextOverflow.ellipsis,
           ),
-          trailing: online
-              ? IconButton(
-                  tooltip: 'Files',
-                  onPressed: onOpenFiles,
-                  icon: const Icon(Icons.folder_outlined),
-                )
-              : null,
         ),
       ),
     );

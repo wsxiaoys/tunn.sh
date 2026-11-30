@@ -6,10 +6,10 @@ import 'package:conduit/features/room/domain/room_target.dart';
 import 'package:conduit/features/sftp/domain/sftp_entry.dart';
 import 'package:conduit/features/sftp/domain/sftp_repository.dart';
 import 'package:conduit/features/sftp/domain/sftp_session.dart';
+import 'package:conduit/features/sftp/domain/sftp_upload_file.dart'
+    show SftpUploadFile;
 import 'package:conduit/features/sftp/domain/upload_manifest.dart';
 import 'package:conduit/features/sftp/domain/upload_path.dart';
-import 'package:conduit/features/sftp/presentation/sftp_browser_controller.dart'
-    show SftpUploadFile;
 import 'package:flutter/foundation.dart';
 
 enum TerminalUploadPhase {
