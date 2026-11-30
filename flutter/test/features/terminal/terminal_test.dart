@@ -47,6 +47,33 @@ void main() {
       controller.dispose();
     });
 
+    test('sendModifierChord applies the armed modifier and consumes it', () async {
+      final session = TrackableTerminalSession();
+      final controller = TerminalSessionController(
+        host: buildHost('chord'),
+        repository: ImmediateTerminalRepository(session),
+      );
+      addTearDown(controller.dispose);
+      await controller.connect();
+
+      controller.keyboard.ctrl = true;
+      controller.sendModifierChord('c');
+      expect(session.sent.map(String.fromCharCodes), ['\x03']);
+      expect(controller.keyboard.ctrl, isFalse);
+
+      controller.keyboard.alt = true;
+      controller.sendModifierChord('a');
+      expect(session.sent.map(String.fromCharCodes).last, '\x1bA');
+      expect(controller.keyboard.alt, isFalse);
+
+      // A character with no chord encoding still sends as text, and the
+      // modifier is consumed rather than sticking.
+      controller.keyboard.ctrl = true;
+      controller.sendModifierChord('1');
+      expect(session.sent.map(String.fromCharCodes).last, '1');
+      expect(controller.keyboard.ctrl, isFalse);
+    });
+
     test('re-homes a roaming session when connectivity changes', () async {
       final session = FakeRoamingTerminalSession();
       final connectivity = FakeNetworkConnectivity();

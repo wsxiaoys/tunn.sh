@@ -350,6 +350,10 @@ class _TerminalPageState extends State<TerminalPage> {
                         // Insert without Enter: raw text, no trailing CR, so it can
                         // be completed before submitting (Web mobile's button).
                         onInsert: activeSession.sendText,
+                        modifiersArmed: () =>
+                            activeSession.keyboard.ctrl ||
+                            activeSession.keyboard.alt,
+                        onModifierChord: activeSession.sendModifierChord,
                         // Preserve the unsent draft across an Input line toggle.
                         onDraftChanged: (draft) => _composeDraft = draft,
                       ),
@@ -396,6 +400,8 @@ class _ComposeInputBar extends StatefulWidget {
     required this.onSend,
     required this.onInsert,
     required this.onDraftChanged,
+    required this.modifiersArmed,
+    required this.onModifierChord,
     this.history = const <String>[],
     this.initialText = '',
   });
@@ -413,6 +419,13 @@ class _ComposeInputBar extends StatefulWidget {
   /// Reports the current (unsent) field text so the caller can preserve it
   /// across an Input line toggle without losing a draft.
   final ValueChanged<String> onDraftChanged;
+
+  /// Whether a sticky Ctrl/Alt is latched in the key bar. When true, the next
+  /// typed character is a chord for the shell, not text (Web mobile parity).
+  final bool Function() modifiersArmed;
+
+  /// Sends one typed character as a Ctrl/Alt chord and consumes the latch.
+  final ValueChanged<String> onModifierChord;
 
   /// Recently sent lines, oldest first; shown most-recent-first in the recall
   /// menu. Deduplicated by the caller.
@@ -524,6 +537,31 @@ class _ComposeInputBarState extends State<_ComposeInputBar> {
                 maxLines: 4,
                 onSubmitted: (_) => _send(),
                 inputFormatters: [
+                  // Armed Ctrl/Alt: the next typed character is a shell chord,
+                  // not text (Web mobile's input-line onBeforeInput). Send it and
+                  // keep the field unchanged instead of inserting the character.
+                  TextInputFormatter.withFunction((oldValue, newValue) {
+                    if (newValue.composing.isValid &&
+                        !newValue.composing.isCollapsed) {
+                      return newValue;
+                    }
+                    if (!widget.modifiersArmed()) {
+                      return newValue;
+                    }
+                    final char = _singleInsertedChar(
+                      oldValue.text,
+                      newValue.text,
+                    );
+                    if (char == null) {
+                      return newValue;
+                    }
+                    // Defer the send: mutating the terminal (and clearing the
+                    // latch) from inside an input formatter is unsafe.
+                    WidgetsBinding.instance.addPostFrameCallback(
+                      (_) => widget.onModifierChord(char),
+                    );
+                    return oldValue;
+                  }),
                   // Gboard's action key is inconsistent: sometimes 'Send' (fires
                   // onSubmitted), sometimes 'Enter' (inserts a newline into the
                   // field). Catch the newline-insert path here so submitting is
@@ -582,4 +620,22 @@ class _ComposeInputBarState extends State<_ComposeInputBar> {
       ),
     );
   }
+}
+
+/// The single character an edit inserted, or null when the edit is not a
+/// one-character insertion (a deletion, a paste, a replacement, or no change).
+/// Used to turn an armed Ctrl/Alt into a chord instead of inserting the char.
+String? _singleInsertedChar(String oldText, String newText) {
+  if (newText.length != oldText.length + 1) {
+    return null;
+  }
+  var i = 0;
+  while (i < oldText.length && oldText.codeUnitAt(i) == newText.codeUnitAt(i)) {
+    i += 1;
+  }
+  // Everything before i matches; the remainder after the inserted char must too.
+  if (newText.substring(i + 1) != oldText.substring(i)) {
+    return null;
+  }
+  return newText[i];
 }
