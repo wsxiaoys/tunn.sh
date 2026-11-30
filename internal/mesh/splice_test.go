@@ -1,6 +1,7 @@
 package mesh
 
 import (
+	"bufio"
 	"encoding/json"
 	"errors"
 	"fmt"
@@ -16,6 +17,69 @@ import (
 	"tunn.sh/internal/proto"
 	"tunn.sh/internal/store"
 )
+
+// slowLink returns the address of a TCP proxy in front of upstream that delays
+// every read by delay in each direction, so a request/response across it costs
+// a round trip of 2×delay — a one-way inter-edge link delay, for the RTT-gated
+// tests below.
+func slowLink(t *testing.T, upstream string, delay time.Duration) string {
+	t.Helper()
+	ln, err := net.Listen("tcp", "127.0.0.1:0")
+	if err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(func() { ln.Close() })
+	go func() {
+		for {
+			c, err := ln.Accept()
+			if err != nil {
+				return
+			}
+			u, err := net.Dial("tcp", upstream)
+			if err != nil {
+				c.Close()
+				continue
+			}
+			go delayedCopy(u, c, delay)
+			go delayedCopy(c, u, delay)
+		}
+	}()
+	return ln.Addr().String()
+}
+
+// delayedCopy forwards src to dst, releasing each chunk delay after it was read
+// (by arrival time, not serially), so back-to-back writes do not accumulate
+// delays and the link models a constant one-way latency.
+func delayedCopy(dst, src net.Conn, delay time.Duration) {
+	type chunk struct {
+		b  []byte
+		at time.Time
+	}
+	ch := make(chan chunk, 256)
+	go func() {
+		buf := make([]byte, 64<<10)
+		for {
+			n, err := src.Read(buf)
+			if n > 0 {
+				b := make([]byte, n)
+				copy(b, buf[:n])
+				ch <- chunk{b, time.Now().Add(delay)}
+			}
+			if err != nil {
+				close(ch)
+				return
+			}
+		}
+	}()
+	for c := range ch {
+		if wait := time.Until(c.at); wait > 0 {
+			time.Sleep(wait)
+		}
+		if _, err := dst.Write(c.b); err != nil {
+			return
+		}
+	}
+}
 
 // spliceEdge is an edge of a redis fleet with a real inter-edge listener
 // serving its splices, as a server with --edge-addr runs it.
@@ -477,4 +541,137 @@ func TestLiveStreamsCountsSplicedSessionOnBothEdges(t *testing.T) {
 	<-ended
 	idle("node lost")
 	waitFor(t, "b released the node", func() bool { return b.m.HeldNodes() == 0 })
+}
+
+// connectPunchNode connects a node advertising StreamPunch to m and waits until
+// its lease names m.
+func connectPunchNode(t *testing.T, m *Mesh, key, edgeID string) *fakeNode {
+	t.Helper()
+	n := connectHello(t, m, key, proto.Msg{Type: proto.TypeHello, Platform: "linux/amd64",
+		Streams: []string{proto.StreamSSH, proto.StreamPunch}})
+	waitFor(t, "lease names "+edgeID, func() bool {
+		l, ok := leaseOf(t, m, key)
+		return ok && l.EdgeID == edgeID
+	})
+	return n
+}
+
+// A cross-edge StreamPunch whose request is pipelined behind the open
+// (OpenWithPayload) pays one inter-edge round trip: the open and the node's
+// reply together complete in about one RTT of the inter-edge link, not two.
+// The inter-edge link is given a real one-way delay, and the assertion is
+// strictly below 1.6×RTT, so writing the payload after ReadResult — the old,
+// two-RTT shape — fails this test deterministically.
+func TestOpenWithPayloadSavesSpliceRoundTrip(t *testing.T) {
+	const delay = 100 * time.Millisecond
+	const rtt = 2 * delay
+
+	f := newRedisFleet(t)
+	a, b := f.spliceEdge(t, "a"), f.spliceEdge(t, "b")
+	key := newKey(t)
+	if _, err := b.m.AddMember(f.room, key, "gpu", store.Access{Node: true}); err != nil {
+		t.Fatal(err)
+	}
+	n := connectPunchNode(t, b.m, key, "b")
+	nodeStreams(n, func(kind string, st net.Conn) {
+		line, err := bufio.NewReader(st).ReadString('\n')
+		if err != nil {
+			st.Close()
+			return
+		}
+		fmt.Fprintf(st, "%s|%s", kind, line)
+		st.Close()
+	})
+
+	tg, err := a.m.Resolve(f.admin, "tunn.sh+gpu")
+	if err != nil || tg.node != nil {
+		t.Fatalf("resolve on a: %+v, %v; want a remote target", tg, err)
+	}
+	// A reaches b only over the delayed link.
+	l := *tg.lease
+	l.EdgeAddr = slowLink(t, b.addr, delay)
+	tg.lease = &l
+	// Warm the inter-edge session (dial + hello) outside the measurement, so the
+	// timing is the splice's own round trip and not the first-connect handshake.
+	if _, err := a.m.peers.Session(l.EdgeAddr); err != nil {
+		t.Fatalf("warm inter-edge session: %v", err)
+	}
+
+	start := time.Now()
+	st, err := a.m.OpenWithPayload(tg, proto.StreamPunch, []byte("punchreq\n"))
+	if err != nil {
+		t.Fatalf("open with payload: %v", err)
+	}
+	defer st.Close()
+	got := make(chan string, 1)
+	go func() {
+		out, _ := io.ReadAll(st)
+		got <- string(out)
+	}()
+	select {
+	case s := <-got:
+		took := time.Since(start)
+		if s != "punch|punchreq\n" {
+			t.Fatalf("node answered %q; want the pipelined payload echoed", s)
+		}
+		if took >= 8*rtt/5 {
+			t.Fatalf("open+reply took %v; want ~1 inter-edge RTT (%v), strictly under 1.6×RTT", took, rtt)
+		}
+		t.Logf("open+reply took %v (~1 inter-edge RTT %v)", took, rtt)
+	case <-time.After(5 * time.Second):
+		t.Fatal("no answer from the node through the splice")
+	}
+}
+
+// OpenWithPayload replays the payload on a stale lease: the edge the lease names
+// answers ResultOffline, the lease is read again and now names the edge that
+// holds the node, and the retry replays open + payload so the node still gets
+// the caller's request and answers it.
+func TestOpenWithPayloadReplaysOnStaleLease(t *testing.T) {
+	f := newRedisFleet(t)
+	a, b, c := f.spliceEdge(t, "a"), f.spliceEdge(t, "b"), f.spliceEdge(t, "c")
+	key := newKey(t)
+	if _, err := c.m.AddMember(f.room, key, "gpu", store.Access{Node: true}); err != nil {
+		t.Fatal(err)
+	}
+	n := connectPunchNode(t, c.m, key, "c")
+	nodeStreams(n, func(_ string, st net.Conn) {
+		line, err := bufio.NewReader(st).ReadString('\n')
+		if err != nil {
+			st.Close()
+			return
+		}
+		fmt.Fprintf(st, "ok:%s", line)
+		st.Close()
+	})
+
+	// a's lease names b, but c holds the node: b answers offline.
+	stale := nodeLease{EdgeID: "b", EdgeAddr: b.addr, Epoch: "0", Kinds: []string{proto.StreamPunch}}
+	tg, err := a.m.Resolve(f.admin, "tunn.sh+gpu")
+	if err != nil {
+		t.Fatal(err)
+	}
+	tg.lease = &stale
+
+	st, err := a.m.OpenWithPayload(tg, proto.StreamPunch, []byte("replay\n"))
+	if err != nil {
+		t.Fatalf("open with payload on a stale lease: %v", err)
+	}
+	defer st.Close()
+	got := make(chan string, 1)
+	go func() {
+		out, _ := io.ReadAll(st)
+		got <- string(out)
+	}()
+	select {
+	case s := <-got:
+		if s != "ok:replay\n" {
+			t.Fatalf("node answered %q; want the payload replayed to the new holder", s)
+		}
+	case <-time.After(3 * time.Second):
+		t.Fatal("no answer after the stale-lease retry")
+	}
+	if b.l.Streams() != 1 || c.l.Streams() != 1 {
+		t.Fatalf("listener streams b=%d c=%d; want one each", b.l.Streams(), c.l.Streams())
+	}
 }

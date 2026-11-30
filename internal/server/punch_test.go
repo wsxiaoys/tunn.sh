@@ -6,6 +6,7 @@ import (
 	"io"
 	"net"
 	"strings"
+	"sync"
 	"testing"
 	"time"
 
@@ -101,6 +102,24 @@ func (f *punchSession) Stderr() io.ReadWriter    { return &f.err }
 func (f *punchSession) PublicKey() ssh.PublicKey { return f.pk }
 func (f *punchSession) CloseWrite() error        { f.writeClosed = true; return nil }
 func (f *punchSession) Close() error             { return nil }
+
+// silentPunchSession's stdin never yields a byte: Read blocks until Close, so a
+// test can prove cmdPunch's read of the caller's request line is bounded.
+type silentPunchSession struct {
+	punchSession
+	closed chan struct{}
+	once   sync.Once
+}
+
+func (f *silentPunchSession) Read([]byte) (int, error) {
+	<-f.closed
+	return 0, io.EOF
+}
+
+func (f *silentPunchSession) Close() error {
+	f.once.Do(func() { close(f.closed) })
+	return nil
+}
 
 // punchServer builds a local-mesh server with a room owned by a fresh admin.
 func punchServer(t *testing.T) (s *Server, roomID string, adminPK ssh.PublicKey) {
@@ -296,5 +315,50 @@ func TestCmdPunchTimeoutCleanup(t *testing.T) {
 	case <-tornDown:
 	case <-time.After(time.Second):
 		t.Fatal("the node's punch stream was not torn down on timeout")
+	}
+}
+
+// cmdPunch reads the caller's PunchReq raw and bounded: a line longer than
+// maxPunchLine is refused at once, before the node is reached, and a caller that
+// never writes is bounded by punchTimeout, so neither pins the command.
+func TestCmdPunchRequestLineBounds(t *testing.T) {
+	s, room, adminPK := punchServer(t)
+	gpuKey := testKey(t)
+	if _, err := s.Mesh.AddMember(room, gpuKey, "gpu", store.Access{Node: true}); err != nil {
+		t.Fatal(err)
+	}
+	sess, _ := connectNodeTunnel(t, s, gpuKey, proto.Msg{Platform: "linux/amd64",
+		Streams: []string{proto.StreamSSH, proto.StreamPunch}, HostKey: fakeNodeHostKey})
+	servePunchNode(sess, proto.PunchResp{OK: true, HostKey: fakeNodeHostKey}, nil)
+	waitFor(t, "gpu online", func() bool { return len(s.Mesh.Online(room)) == 1 })
+
+	// A line with no newline within maxPunchLine is refused before the node.
+	oversized := &punchSession{pk: adminPK}
+	oversized.in.WriteString(strings.Repeat("x", 9000))
+	start := time.Now()
+	if code := s.cmdPunch(oversized, []string{"gpu"}); code == 0 {
+		t.Fatal("punch with an oversized request line succeeded")
+	}
+	if d := time.Since(start); d > time.Second {
+		t.Fatalf("oversized request line took %v; want an immediate refusal", d)
+	}
+	if !strings.Contains(oversized.err.String(), "too long") {
+		t.Fatalf("oversized stderr = %q; want the line-too-long reason", oversized.err.String())
+	}
+
+	// A caller that never writes is bounded by punchTimeout.
+	old := punchTimeout
+	punchTimeout = 100 * time.Millisecond
+	defer func() { punchTimeout = old }()
+	silent := &silentPunchSession{punchSession: punchSession{pk: adminPK}, closed: make(chan struct{})}
+	start = time.Now()
+	if code := s.cmdPunch(silent, []string{"gpu"}); code == 0 {
+		t.Fatal("punch with a silent caller succeeded")
+	}
+	if d := time.Since(start); d < punchTimeout || d > punchTimeout+2*time.Second {
+		t.Fatalf("silent caller took %v; want it bounded by punchTimeout (%v)", d, punchTimeout)
+	}
+	if !strings.Contains(silent.err.String(), "timed out") {
+		t.Fatalf("silent stderr = %q; want the timeout reason", silent.err.String())
 	}
 }

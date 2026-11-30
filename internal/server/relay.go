@@ -1,6 +1,7 @@
 package server
 
 import (
+	"bytes"
 	"crypto/rand"
 	"encoding/hex"
 	"errors"
@@ -136,50 +137,53 @@ func (s *Server) setupRelay(caller string, tB *mesh.Target, p mesh.RelayPeer, aC
 		return proto.RelayOffer{}, false
 	}
 
-	stR, err := s.Mesh.Open(tR, proto.StreamRelay)
+	stR, err := s.openRelay(tR, proto.RelayControl{Role: "relay", TokenA: tokA, TokenB: tokB,
+		PeerACands: aCands, PeerBCands: tB.Candidates()})
 	if err != nil {
 		return proto.RelayOffer{}, false
 	}
 	defer stR.Close()
-	if err := armRelay(stR, proto.RelayControl{Role: "relay", TokenA: tokA, TokenB: tokB,
-		PeerACands: aCands, PeerBCands: tB.Candidates()}); err != nil {
-		return proto.RelayOffer{}, false
-	}
 
-	stB, err := s.Mesh.Open(tB, proto.StreamRelay)
+	stB, err := s.openRelay(tB, proto.RelayControl{Role: "target",
+		RelayHostKey: tR.HostKey(), RelayCands: tR.Candidates(), Token: tokB})
 	if err != nil {
 		return proto.RelayOffer{}, false
 	}
 	defer stB.Close()
-	if err := armRelay(stB, proto.RelayControl{Role: "target",
-		RelayHostKey: tR.HostKey(), RelayCands: tR.Candidates(), Token: tokB}); err != nil {
-		return proto.RelayOffer{}, false
-	}
 
 	// B dials R with tok_b; the caller dials R with tok_a and pins R's host key.
 	return proto.RelayOffer{Name: p.Name, HostKey: tR.HostKey(), Candidates: tR.Candidates(), Token: tokA}, true
 }
 
-// armRelay writes one RelayControl and waits for the node's confirmation,
-// bounded by relayTimeout: on the timer it closes the stream, which unblocks
+// openRelay opens a StreamRelay to t with its one RelayControl line pipelined
+// behind the open (Mesh.OpenWithPayload), so a cross-edge stream pays one
+// inter-edge round trip, not two, and awaits the node's confirmation. The wait
+// is bounded by relayTimeout: on the timer it closes the stream, which unblocks
 // the read.
-func armRelay(st *mesh.Stream, ctrl proto.RelayControl) error {
+func (s *Server) openRelay(t *mesh.Target, ctrl proto.RelayControl) (*mesh.Stream, error) {
+	var buf bytes.Buffer
+	if err := proto.WriteRelayLine(&buf, ctrl); err != nil {
+		return nil, err
+	}
+	st, err := s.Mesh.OpenWithPayload(t, proto.StreamRelay, buf.Bytes())
+	if err != nil {
+		return nil, err
+	}
 	timer := time.AfterFunc(relayTimeout, st.Close)
 	defer timer.Stop()
-	if err := proto.WriteRelayLine(st, ctrl); err != nil {
-		return err
-	}
 	var resp proto.RelayControlResp
 	if err := proto.ReadRelayLine(st, &resp); err != nil {
-		return err
+		st.Close()
+		return nil, err
 	}
 	if !resp.OK {
+		st.Close()
 		if resp.Error != "" {
-			return errors.New(resp.Error)
+			return nil, errors.New(resp.Error)
 		}
-		return errors.New("relay refused the pairing")
+		return nil, errors.New("relay refused the pairing")
 	}
-	return nil
+	return st, nil
 }
 
 // writeRelayResp writes the one-line RelayResp to the caller.

@@ -280,23 +280,34 @@ func writeLine(w io.Writer, v any) error {
 	return err
 }
 
-// readLine reads one JSON line into v, bounded by maxPunchLine. Like
-// ReadStreamHeader it reads byte by byte, so nothing after the line is
-// consumed from r.
-func readLine(r io.Reader, v any) error {
+// ReadRawLine reads one '\n'-terminated line from r without parsing it and
+// without consuming anything after the line, bounded by maxPunchLine. Like
+// ReadStreamHeader it reads byte by byte. The relay uses it to forward a
+// signaling line blind: it must never parse the bytes it carries.
+func ReadRawLine(r io.Reader) ([]byte, error) {
 	var line []byte
 	b := make([]byte, 1)
 	for {
 		if _, err := io.ReadFull(r, b); err != nil {
-			return err
+			return nil, err
 		}
 		if b[0] == '\n' {
-			break
+			return line, nil
 		}
 		if len(line) >= maxPunchLine {
-			return errors.New("signaling: line too long")
+			return nil, errors.New("signaling: line too long")
 		}
 		line = append(line, b[0])
+	}
+}
+
+// readLine reads one JSON line into v, bounded by maxPunchLine. Like
+// ReadStreamHeader it reads byte by byte, so nothing after the line is
+// consumed from r.
+func readLine(r io.Reader, v any) error {
+	line, err := ReadRawLine(r)
+	if err != nil {
+		return err
 	}
 	return json.Unmarshal(line, v)
 }
