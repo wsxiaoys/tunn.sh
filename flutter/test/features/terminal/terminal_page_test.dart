@@ -59,6 +59,15 @@ void main() {
     },
   );
 
+  testWidgets('has neither a recall menu nor a header reconnect button', (
+    tester,
+  ) async {
+    await pumpInputLineTerminal(tester);
+
+    expect(find.byTooltip('Recall a sent line'), findsNothing);
+    expect(find.byTooltip('Reconnect'), findsNothing);
+  });
+
   testWidgets('Insert without Enter sends raw text; Send appends Enter', (
     tester,
   ) async {

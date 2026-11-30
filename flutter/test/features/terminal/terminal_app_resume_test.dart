@@ -165,6 +165,49 @@ void main() {
       expect(controller.status, TerminalConnectionStatus.failed);
       expect(_terminalText(controller.terminal), contains('Connection closed.'));
     });
+
+    test('isReconnecting is true while an automatic retry is pending', () async {
+      final first = TrackableTerminalSession();
+      final repository = CountingTerminalRepository(
+        (count) => count == 0 ? first : TrackableTerminalSession(),
+      );
+      final controller = TerminalSessionController(
+        host: buildHost('pending'),
+        repository: repository,
+        reconnectInitialDelay: const Duration(milliseconds: 40),
+      );
+      addTearDown(controller.dispose);
+
+      await controller.connect();
+      await first.close();
+      await Future<void>.delayed(Duration.zero);
+
+      expect(controller.status, TerminalConnectionStatus.disconnected);
+      expect(controller.isReconnecting, isTrue);
+    });
+
+    test('reconnect() tears down and connects again', () async {
+      final sessions = <TrackableTerminalSession>[];
+      final repository = CountingTerminalRepository((_) {
+        final session = TrackableTerminalSession();
+        sessions.add(session);
+        return session;
+      });
+      final controller = TerminalSessionController(
+        host: buildHost('retry'),
+        repository: repository,
+      );
+      addTearDown(controller.dispose);
+
+      await controller.connect();
+      await controller.disconnect();
+      expect(controller.isReconnecting, isFalse);
+
+      await controller.reconnect();
+
+      expect(controller.status, TerminalConnectionStatus.connected);
+      expect(sessions.length, 2);
+    });
   });
 }
 

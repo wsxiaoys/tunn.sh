@@ -13,6 +13,7 @@ import 'package:conduit/features/terminal/presentation/terminal_session_controll
 import 'package:conduit/features/terminal/presentation/terminal_upload_controller.dart';
 import 'package:conduit/features/terminal/presentation/terminal_workspace_controller.dart';
 import 'package:conduit/features/terminal/presentation/widgets/empty_terminal_state.dart';
+import 'package:conduit/features/terminal/presentation/widgets/terminal_disconnected_overlay.dart';
 import 'package:conduit/features/terminal/presentation/widgets/terminal_files_panel.dart';
 import 'package:conduit/features/terminal/presentation/widgets/terminal_header.dart';
 import 'package:conduit/features/terminal/presentation/widgets/terminal_surface.dart';
@@ -57,11 +58,8 @@ class _TerminalPageState extends State<TerminalPage> {
   // so opening a terminal never pops the keyboard; the Compose key and the
   // header toggle switch to Direct keyboard mode.
   bool _inputLineMode = true;
-  // Compose recall: recently SENT lines (deduped, oldest first, capped) so a
-  // line sent into a mode that discarded it can be recalled; plus the current
-  // UNSENT draft, preserved across close so closing compose can't lose it.
-  static const int _composeHistoryLimit = 20;
-  final List<String> _composeHistory = <String>[];
+  // The current UNSENT compose draft, preserved across close so closing the
+  // input line cannot lose it.
   String _composeDraft = '';
 
   @override
@@ -255,15 +253,12 @@ class _TerminalPageState extends State<TerminalPage> {
                             unawaited(_openFilesPanel(activeSession)),
                         inputLineActive: _inputLineMode,
                         onToggleInputLine: _toggleInputLineMode,
-                        onReconnect: () async {
-                          await activeSession.disconnect();
-                          await activeSession.connect();
-                          _focusTerminalIfDirect();
-                        },
                       ),
                     ],
                     Expanded(
-                      child: Container(
+                      child: Stack(
+                        children: [
+                          Container(
                         color: palette.terminalBackgroundFor(brightness),
                         // One terminal page = one node. Only the active session
                         // is mounted; the VT buffer lives on the session's
@@ -298,13 +293,29 @@ class _TerminalPageState extends State<TerminalPage> {
                             _focusTerminalIfDirect();
                           },
                         ),
+                          ),
+                          if (activeSession.status ==
+                                  TerminalConnectionStatus.disconnected ||
+                              activeSession.status ==
+                                  TerminalConnectionStatus.failed)
+                            Positioned.fill(
+                              child: TerminalDisconnectedOverlay(
+                                isReconnecting: activeSession.isReconnecting,
+                                failed: activeSession.status ==
+                                    TerminalConnectionStatus.failed,
+                                palette: palette,
+                                brightness: brightness,
+                                onReconnect: () =>
+                                    unawaited(activeSession.reconnect()),
+                              ),
+                            ),
+                        ],
                       ),
                     ),
                     if (_inputLineMode)
                       _ComposeInputBar(
                         palette: palette,
                         brightness: brightness,
-                        history: _composeHistory,
                         initialText: _composeDraft,
                         onSend: (line) {
                           // Send the line, then deliver Enter as a SEPARATE write a
@@ -320,14 +331,6 @@ class _TerminalPageState extends State<TerminalPage> {
                             activeSession.sendKey(TerminalKey.enter);
                           });
                           setState(() {
-                            // De-duplicate: drop any earlier identical entry so the
-                            // ring keeps distinct lines (re-sending a recalled line
-                            // can't churn duplicates that evict good older ones).
-                            _composeHistory.remove(line);
-                            _composeHistory.add(line);
-                            if (_composeHistory.length > _composeHistoryLimit) {
-                              _composeHistory.removeAt(0);
-                            }
                             _composeDraft = '';
                           });
                         },
@@ -386,7 +389,6 @@ class _ComposeInputBar extends StatefulWidget {
     required this.onDraftChanged,
     required this.modifiersArmed,
     required this.onModifierChord,
-    this.history = const <String>[],
     this.initialText = '',
   });
 
@@ -410,10 +412,6 @@ class _ComposeInputBar extends StatefulWidget {
 
   /// Sends one typed character as a Ctrl/Alt chord and consumes the latch.
   final ValueChanged<String> onModifierChord;
-
-  /// Recently sent lines, oldest first; shown most-recent-first in the recall
-  /// menu. Deduplicated by the caller.
-  final List<String> history;
 
   /// Draft text to restore into the field when compose reopens.
   final String initialText;
@@ -470,14 +468,6 @@ class _ComposeInputBarState extends State<_ComposeInputBar> {
     _focusNode.requestFocus();
   }
 
-  void _recall(String line) {
-    _controller.value = TextEditingValue(
-      text: line,
-      selection: TextSelection.collapsed(offset: line.length),
-    );
-    _focusNode.requestFocus();
-  }
-
   @override
   Widget build(BuildContext context) {
     return Material(
@@ -486,28 +476,6 @@ class _ComposeInputBarState extends State<_ComposeInputBar> {
         padding: const EdgeInsets.fromLTRB(2, 6, 4, 6),
         child: Row(
           children: [
-            PopupMenuButton<String>(
-              icon: const Icon(Icons.history_rounded),
-              tooltip: 'Recall a sent line',
-              color: widget.palette.panelFor(widget.brightness),
-              enabled: widget.history.isNotEmpty,
-              onSelected: _recall,
-              // Opening the menu takes focus off the field (hiding the soft
-              // keyboard). _recall restores focus on select; do the same on
-              // cancel so the keyboard always returns after the menu closes.
-              onCanceled: _focusNode.requestFocus,
-              itemBuilder: (context) => [
-                for (final line in widget.history.reversed)
-                  PopupMenuItem<String>(
-                    value: line,
-                    child: Text(
-                      line,
-                      maxLines: 1,
-                      overflow: TextOverflow.ellipsis,
-                    ),
-                  ),
-              ],
-            ),
             Expanded(
               child: TextField(
                 controller: _controller,

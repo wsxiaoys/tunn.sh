@@ -538,7 +538,6 @@ void main() {
             palette: AppPalette.catppuccin,
             brightness: Brightness.dark,
             onBack: () {},
-            onReconnect: () {},
             onOpenFiles: () => opened++,
           ),
         ),
