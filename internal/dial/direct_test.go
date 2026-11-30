@@ -414,6 +414,10 @@ func TestGatherStunSymmetric(t *testing.T) {
 // the given servers.
 func newStunRunner(t *testing.T, primary, secondary string) *runner {
 	t.Helper()
+	// Keep this real-STUN test off the user's NAT cache: gatherStun writes a
+	// classification on a miss, and the test must not touch (or be affected by)
+	// $XDG_CACHE_HOME/tunn/natcache.json.
+	t.Setenv("TUNN_NAT_CACHE", "off")
 	pc, err := net.ListenUDP("udp", &net.UDPAddr{IP: net.IPv4(127, 0, 0, 1)})
 	if err != nil {
 		t.Fatal(err)
