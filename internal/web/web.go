@@ -45,6 +45,10 @@ type Config struct {
 	Pair    *pair.Registry
 	Origins []string // allowed page origins, e.g. "https://app.tunn.sh"; "*" allows any (dev only)
 	Jump    string   // `ssh -J` host shown in the room view
+	// EdgeRegion is this edge's region (--edge-region); set as the
+	// webproto.RegionHeader on GET /healthz so a client can tell which edge
+	// anycast landed it on ("" = no header).
+	EdgeRegion string
 	// IPHeader names a header holding the client IP set by a trusted proxy
 	// (e.g. "X-Real-IP"); empty uses the TCP peer address.
 	IPHeader string
@@ -72,6 +76,9 @@ func New(cfg Config) *Server {
 func (s *Server) Handler() http.Handler {
 	mux := http.NewServeMux()
 	mux.HandleFunc("GET /healthz", func(w http.ResponseWriter, _ *http.Request) {
+		if s.cfg.EdgeRegion != "" {
+			w.Header().Set(webproto.RegionHeader, s.cfg.EdgeRegion)
+		}
 		_, _ = w.Write([]byte("ok\n"))
 	})
 	mux.HandleFunc("GET "+webproto.PathControl, s.control)

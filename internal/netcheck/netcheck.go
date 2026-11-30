@@ -4,10 +4,10 @@
 // endpoint (dual-STUN), the machine's local host candidates, and the round-trip
 // and landing region of the anycast-reached relay edge.
 //
-// It is stdlib-only plus the tiny internal/stun and internal/netiface packages,
-// so the static `tunn` client stays small. Every step is best-effort and
-// bounded: a blocked UDP path or no network at all still produces a report
-// (with the failures named) and exits cleanly.
+// It is stdlib-only plus the tiny internal/stun, internal/netiface and
+// internal/webproto packages, so the static `tunn` client stays small. Every
+// step is best-effort and bounded: a blocked UDP path or no network at all
+// still produces a report (with the failures named) and exits cleanly.
 package netcheck
 
 import (
@@ -23,6 +23,7 @@ import (
 
 	"tunn.sh/internal/netiface"
 	"tunn.sh/internal/stun"
+	"tunn.sh/internal/webproto"
 )
 
 // DefaultRelay is the relay `tunn netcheck` probes when none is given.
@@ -52,7 +53,7 @@ type Candidate struct {
 }
 
 // Relay is the anycast-reached relay edge: its TCP round-trip and, when the
-// edge's front proxy reports one, its landing region.
+// edge reports one, its landing region.
 type Relay struct {
 	Host   string `json:"host"`
 	RTTMs  int64  `json:"rtt_ms,omitempty"`
@@ -160,7 +161,7 @@ func localCandidates(pc net.PacketConn) []Candidate {
 }
 
 // probeRelay measures the TCP round-trip to the relay's SSH port and asks the
-// edge's front proxy for its landing region. Every step is best-effort.
+// edge for its landing region. Every step is best-effort.
 func probeRelay(ctx context.Context, relay, host string) Relay {
 	out := Relay{Host: relay}
 	addr := relay
@@ -181,10 +182,10 @@ func probeRelay(ctx context.Context, relay, host string) Relay {
 	return out
 }
 
-// regionOf asks the relay's front proxy for the landing region, over the same
-// anycast path a caller takes. The edge names the region it served from in the
-// fly-region header or, failing that, the suffix of fly-request-id (Fly's
-// "<id>-<region>" form). "" when the relay does not answer HTTP.
+// regionOf asks the relay's edge which region it served from, over the same
+// anycast path a caller takes: GET /healthz and read webproto.RegionHeader,
+// which the edge sets from --edge-region. "" when the relay does not answer
+// HTTP or has no region.
 func regionOf(ctx context.Context, host string) string {
 	reqCtx, cancel := context.WithTimeout(ctx, 3*time.Second)
 	defer cancel()
@@ -202,18 +203,11 @@ func regionOf(ctx context.Context, host string) string {
 	return regionFromHeader(resp.Header)
 }
 
-// regionFromHeader extracts the landing region from a relay response: the
-// fly-region header, else the region suffix of fly-request-id. Pure, so its
-// parsing is unit-testable without a live edge.
+// regionFromHeader extracts the landing region from a relay /healthz
+// response: the edge's own header, the only source. Pure, so its parsing is
+// unit-testable without a live edge.
 func regionFromHeader(h http.Header) string {
-	if v := strings.TrimSpace(h.Get("Fly-Region")); v != "" {
-		return v
-	}
-	reqID := strings.TrimSpace(h.Get("Fly-Request-Id"))
-	if i := strings.LastIndex(reqID, "-"); i >= 0 && i < len(reqID)-1 {
-		return reqID[i+1:]
-	}
-	return ""
+	return strings.TrimSpace(h.Get(webproto.RegionHeader))
 }
 
 // resolveSTUN mirrors the node/dial derivation: an explicit value, else the

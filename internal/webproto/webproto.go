@@ -26,6 +26,13 @@ const (
 // SignInContext is the domain separator of the device sign-in signature.
 const SignInContext = "tunn-relay-v1\x00"
 
+// RegionHeader is the response header the edge sets on GET /healthz to name
+// the region it served from (--edge-region); it is absent when the edge has no
+// region. It is the one thing `tunn netcheck` reads off the relay over the
+// anycast path, so the header name lives here where the server and the tiny
+// `tunn` client can share it.
+const RegionHeader = "X-Edge-Region"
+
 // SignInMessage is what a device signs to prove its key on one WebSocket:
 // SignInContext ‖ nonce ‖ origin ‖ 0x00 ‖ relay host. The origin is the
 // page's Origin header; the host is the relay's own (the Host header), so a

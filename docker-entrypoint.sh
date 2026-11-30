@@ -24,8 +24,9 @@
 #                 machine resolving its own); unset = none shown; used with
 #                 TUNN_REDIS_URL only
 #   TUNN_STUN_ADDR UDP address of the optional STUN server for the direct
-#                 (rung 2) path, e.g. "fly-global-services:3478" on Fly.io
-#                 (needs a UDP [[services]] on :3478); unset = off
+#                 (rung 2) path, e.g. "203.0.113.7:3478"; on a host whose
+#                 ingress preserves the client source IP and port, bind that
+#                 address so the mapping survives; unset = off
 #   TUNN_SESSION_RATE bytes per second each session to a node (ssh -J,
 #                 browser terminal) may move, both directions together,
 #                 after its first chunk (default 125000; 0 = no limit)
