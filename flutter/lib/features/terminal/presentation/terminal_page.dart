@@ -133,7 +133,13 @@ class _TerminalPageState extends State<TerminalPage> {
     if (custom != null) {
       return custom();
     }
+    // Web mobile opens an image picker for the terminal's attach flow
+    // (`<input type="file" accept="image/*" multiple>`); match it so screenshots
+    // and photos are one tap away. On iOS this is PHPicker (no photo
+    // permission needed); arbitrary documents are still reachable from the
+    // Files panel's own upload.
     final FilePickerResult? result = await FilePicker.pickFiles(
+      type: FileType.image,
       allowMultiple: true,
       withReadStream: true,
     );
