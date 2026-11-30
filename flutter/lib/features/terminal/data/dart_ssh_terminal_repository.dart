@@ -1,13 +1,14 @@
-import 'dart:typed_data';
-
 import 'package:conduit/core/app_failure.dart';
 import 'package:conduit/features/hosts/domain/saved_host.dart';
+import 'package:conduit/features/terminal/data/native_tunn_dial.dart';
 import 'package:conduit/features/terminal/data/ssh_client_factory.dart';
 import 'package:conduit/features/terminal/data/ssh_error_formatter.dart';
 import 'package:conduit/features/terminal/domain/host_key_verifier.dart';
 import 'package:conduit/features/terminal/domain/ssh_terminal_repository.dart';
 import 'package:conduit/features/terminal/domain/ssh_terminal_session.dart';
+import 'package:conduit/features/terminal/domain/tunn_dial.dart';
 import 'package:dartssh2/dartssh2.dart';
+import 'package:flutter/foundation.dart';
 
 class DartSshTerminalRepository implements SshTerminalRepository {
   const DartSshTerminalRepository(
@@ -38,7 +39,14 @@ class DartSshTerminalRepository implements SshTerminalRepository {
         pty: SSHPtyConfig(width: columns, height: rows),
       );
 
-      return DartSshTerminalSession(client: client, shell: shell);
+      // A session opened over the embedded dial bridge exposes its live route
+      // through the socket; any other transport has none.
+      final socket = client.socket;
+      return DartSshTerminalSession(
+        client: client,
+        shell: shell,
+        tunnelRoute: socket is TunnDialSocket ? socket.route : null,
+      );
     } catch (error) {
       client?.close();
       throw AppFailure(
@@ -50,7 +58,11 @@ class DartSshTerminalRepository implements SshTerminalRepository {
 }
 
 class DartSshTerminalSession implements SshTerminalSession {
-  DartSshTerminalSession({required this.client, required this.shell}) {
+  DartSshTerminalSession({
+    required this.client,
+    required this.shell,
+    this.tunnelRoute,
+  }) {
     shell.done.then(
       (_) => _shellEnded = true,
       onError: (_) => _shellEnded = true,
@@ -59,6 +71,10 @@ class DartSshTerminalSession implements SshTerminalSession {
 
   final SSHClient client;
   final SSHSession shell;
+
+  @override
+  final ValueListenable<TunnelRoute?>? tunnelRoute;
+
   bool _closed = false;
   bool _shellEnded = false;
 

@@ -145,6 +145,8 @@ func (r *runner) upgradeLoop(ctx context.Context, cl *resume.Client) {
 		}
 		r.upgraded.Store(true)
 		r.dbg("upgraded relay → %s (cand=%s vs fly=%s)", w.kind, w.rtt, flyRTT)
+		// The swap has landed, so the live path really is w.kind now.
+		r.reportRoute(w)
 		// Keep the loop alive but idle: redial clears the upgraded flag if the
 		// session later falls back to the relay, so the probe re-arms then.
 		backoff = 0

@@ -33,6 +33,11 @@ type Config struct {
 	Signer  ssh.Signer          // the app's key
 	HostKey ssh.HostKeyCallback // relay host-key pin; nil accepts any (the app must pin)
 	Log     io.Writer           // diagnostics; nil discards
+
+	// OnRoute, when set, is called with the live session's route each time it is
+	// set or changes (initial race, resume reattach, background upgrade). It must
+	// not block; the Proxy records the latest route before forwarding.
+	OnRoute func(dial.Route)
 }
 
 // newTransport builds the relay transport. It is a seam so a test can inject a
@@ -54,6 +59,10 @@ type Proxy struct {
 
 	mu    sync.Mutex
 	conns map[net.Conn]struct{}
+	// route is the live session's most recent route; hasRoute distinguishes "no
+	// route chosen yet" (a session still racing) from a zero Route.
+	route    dial.Route
+	hasRoute bool
 }
 
 // Start listens on 127.0.0.1:0 and returns the running proxy. Call Close to
@@ -78,14 +87,33 @@ func Start(cfg Config) (*Proxy, error) {
 		cancel: cancel,
 		ctx:    ctx,
 		conns:  map[net.Conn]struct{}{},
-		cfg: dial.Config{
-			Relay: cfg.Relay, Target: cfg.Target, Port: cfg.Port, Log: logw,
-			RelayTransport: newTransport(cfg),
+	}
+	onRoute := cfg.OnRoute
+	p.cfg = dial.Config{
+		Relay: cfg.Relay, Target: cfg.Target, Port: cfg.Port, Log: logw,
+		RelayTransport: newTransport(cfg),
+		OnRoute: func(rt dial.Route) {
+			p.mu.Lock()
+			p.route = rt
+			p.hasRoute = true
+			p.mu.Unlock()
+			if onRoute != nil {
+				onRoute(rt)
+			}
 		},
 	}
 	p.wg.Add(1)
 	go p.serve()
 	return p, nil
+}
+
+// Route returns the most recent route the proxy's live session settled on and
+// whether a route has been chosen yet. Before the first winner the second
+// result is false (the caller reports "pending").
+func (p *Proxy) Route() (dial.Route, bool) {
+	p.mu.Lock()
+	defer p.mu.Unlock()
+	return p.route, p.hasRoute
 }
 
 // Addr is the loopback address ("127.0.0.1:<port>") the app connects to.

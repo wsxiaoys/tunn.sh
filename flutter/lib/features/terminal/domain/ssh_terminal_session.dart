@@ -1,3 +1,6 @@
+import 'package:conduit/features/terminal/domain/tunn_dial.dart';
+import 'package:flutter/foundation.dart';
+
 abstract interface class SshTerminalSession {
   Stream<List<int>> get stdout;
 
@@ -10,6 +13,12 @@ abstract interface class SshTerminalSession {
   /// session that was connected may have quietly died by the time the app
   /// resumes.
   bool get isAlive;
+
+  /// The live tunnel route for this session when the transport reports one (the
+  /// embedded tunn dial bridge); null for ordinary transports. The value
+  /// updates in place when the engine's background upgrade swaps the session
+  /// onto a faster path.
+  ValueListenable<TunnelRoute?>? get tunnelRoute;
 
   Future<void> send(List<int> data);
 

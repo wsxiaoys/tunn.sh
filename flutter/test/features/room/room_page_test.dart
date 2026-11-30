@@ -1,4 +1,8 @@
+import 'dart:async';
+
 import 'package:conduit/core/theme/app_palette.dart';
+import 'package:conduit/features/room/data/netcheck_probe.dart';
+import 'package:conduit/features/room/domain/netcheck_result.dart';
 import 'package:conduit/features/room/domain/room_info.dart';
 import 'package:conduit/features/room/presentation/room_controller.dart';
 import 'package:conduit/features/room/presentation/room_page.dart';
@@ -6,6 +10,43 @@ import 'package:flutter/material.dart';
 import 'package:flutter_test/flutter_test.dart';
 
 import '../../support/test_doubles.dart';
+
+class _FakeNetcheckProbe implements NetcheckProbe {
+  _FakeNetcheckProbe(this.result);
+
+  final NetcheckResult result;
+  final relays = <String>[];
+
+  @override
+  Future<NetcheckResult> run(String relay) async {
+    relays.add(relay);
+    return result;
+  }
+}
+
+/// A probe held open until the test releases it, so the loading state can be
+/// observed between the tap and the reading.
+class _ControllableNetcheckProbe implements NetcheckProbe {
+  final completer = Completer<NetcheckResult>();
+  final relays = <String>[];
+
+  @override
+  Future<NetcheckResult> run(String relay) {
+    relays.add(relay);
+    return completer.future;
+  }
+}
+
+/// A probe that fails, so the error state can be observed.
+class _FailingNetcheckProbe implements NetcheckProbe {
+  final relays = <String>[];
+
+  @override
+  Future<NetcheckResult> run(String relay) async {
+    relays.add(relay);
+    throw StateError('no route to relay');
+  }
+}
 
 void main() {
   Future<RoomController> readyController(List<RoomNode> nodes) async {
@@ -18,7 +59,11 @@ void main() {
     return controller;
   }
 
-  Widget wrap(RoomController controller, {ValueChanged<RoomNode>? onTerminal}) {
+  Widget wrap(
+    RoomController controller, {
+    ValueChanged<RoomNode>? onTerminal,
+    NetcheckProbe? netcheckProbe,
+  }) {
     return MaterialApp(
       home: RoomPage(
         controller: controller,
@@ -28,6 +73,7 @@ void main() {
         onOpenMachines: () {},
         onOpenTrustedKeys: () {},
         onLock: () {},
+        netcheckProbe: netcheckProbe ?? const IsolateNetcheckProbe(),
       ),
     );
   }
@@ -93,5 +139,112 @@ void main() {
     await tester.pumpAndSettle();
 
     expect(find.textContaining('No nodes yet'), findsOneWidget);
+  });
+
+  testWidgets(
+      'the device-global NAT / edge reading lives in the room header and '
+      'probes the room relay once', (tester) async {
+    final probe = _FakeNetcheckProbe(
+      const NetcheckResult(
+        nat: 'cone',
+        external: '1.2.3.4:5678',
+        relayRtt: Duration(milliseconds: 18),
+        relayRegion: 'sjc',
+      ),
+    );
+    final controller = await readyController(const [
+      RoomNode(name: 'laptop', online: true),
+      RoomNode(name: 'gpu', online: true),
+    ]);
+
+    await tester.pumpWidget(wrap(controller, netcheckProbe: probe));
+    await tester.pumpAndSettle();
+
+    // The reading is folded into the header identity row, as one unit: the
+    // node list does not probe, and it is shown once for the room, not
+    // repeated on each node card.
+    expect(probe.relays, isEmpty);
+    expect(find.textContaining('you are meng'), findsOneWidget);
+    expect(
+      find.textContaining("Tap to check this device's NAT"),
+      findsOneWidget,
+    );
+    expect(find.byIcon(Icons.travel_explore_rounded), findsOneWidget);
+
+    await tester.tap(find.byIcon(Icons.travel_explore_rounded));
+    await tester.pumpAndSettle();
+
+    // Exactly one probe, against the room's relay, for the whole room.
+    expect(probe.relays, ['tunn.sh']);
+    expect(find.textContaining('you are meng'), findsOneWidget);
+    expect(find.text('cone'), findsOneWidget);
+    expect(find.text('1.2.3.4:5678'), findsOneWidget);
+    expect(find.text('18ms · sjc'), findsOneWidget);
+  });
+
+  testWidgets('a node card carries no per-node NAT / edge toggle',
+      (tester) async {
+    final controller = await readyController(const [
+      RoomNode(name: 'laptop', online: true),
+    ]);
+
+    await tester.pumpWidget(wrap(controller));
+    await tester.pumpAndSettle();
+
+    // Only the global row owns the NAT/edge affordance; the node card keeps
+    // just its Files action.
+    expect(find.byIcon(Icons.travel_explore_rounded), findsOneWidget);
+    expect(find.byIcon(Icons.folder_outlined), findsOneWidget);
+  });
+
+  testWidgets('the reading shows a loading state while the probe runs',
+      (tester) async {
+    final probe = _ControllableNetcheckProbe();
+    final controller = await readyController(const [
+      RoomNode(name: 'laptop', online: true),
+    ]);
+
+    await tester.pumpWidget(wrap(controller, netcheckProbe: probe));
+    await tester.pumpAndSettle();
+
+    await tester.tap(find.byIcon(Icons.travel_explore_rounded));
+    await tester.pump();
+
+    // Between the tap and the probe returning, the row reads as loading.
+    expect(find.textContaining('Checking NAT & relay'), findsOneWidget);
+    expect(find.byType(CircularProgressIndicator), findsOneWidget);
+    expect(probe.relays, ['tunn.sh']);
+
+    probe.completer.complete(
+      const NetcheckResult(
+        nat: 'symmetric',
+        external: '9.9.9.9:1',
+        relayRtt: Duration(milliseconds: 42),
+        relayRegion: 'fra',
+      ),
+    );
+    await tester.pumpAndSettle();
+
+    expect(find.text('symmetric'), findsOneWidget);
+    expect(find.text('42ms · fra'), findsOneWidget);
+  });
+
+  testWidgets('the reading shows an error state when the probe fails',
+      (tester) async {
+    final probe = _FailingNetcheckProbe();
+    final controller = await readyController(const [
+      RoomNode(name: 'laptop', online: true),
+      RoomNode(name: 'gpu', online: true),
+    ]);
+
+    await tester.pumpWidget(wrap(controller, netcheckProbe: probe));
+    await tester.pumpAndSettle();
+
+    await tester.tap(find.byIcon(Icons.travel_explore_rounded));
+    await tester.pumpAndSettle();
+
+    expect(find.textContaining('Network check failed'), findsOneWidget);
+    // Still exactly one probe, for the room, even on failure.
+    expect(probe.relays, ['tunn.sh']);
   });
 }

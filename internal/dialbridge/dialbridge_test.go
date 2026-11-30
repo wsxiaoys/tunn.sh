@@ -6,6 +6,7 @@ import (
 	"net"
 	"sync/atomic"
 	"testing"
+	"time"
 
 	"tunn.sh/internal/dial"
 	"tunn.sh/internal/proto"
@@ -128,5 +129,55 @@ func TestProxyCloseStopsListener(t *testing.T) {
 	if c, err := net.Dial("tcp", addr); err == nil {
 		_ = c.Close()
 		t.Fatal("the proxy still accepts connections after Close")
+	}
+}
+
+// TestProxyRouteReportsRelay: Route reports "no route yet" before a session has
+// settled, then the live session's kind once the race has picked a winner (the
+// fake transport only ever wins through the relay, so the kind is "relay").
+func TestProxyRouteReportsRelay(t *testing.T) {
+	ft := &fakeTransport{echoAddr: startEcho(t)}
+	old := newTransport
+	newTransport = func(Config) dial.RelayTransport { return ft }
+	defer func() { newTransport = old }()
+
+	p, err := Start(Config{Relay: "127.0.0.1:2222", Target: "tunn.sh+gpu", Port: "22"})
+	if err != nil {
+		t.Fatalf("Start: %v", err)
+	}
+	defer func() { _ = p.Close() }()
+
+	if _, ok := p.Route(); ok {
+		t.Fatal("Route reported a route before any session settled")
+	}
+
+	c, err := net.Dial("tcp", p.Addr())
+	if err != nil {
+		t.Fatalf("dial proxy: %v", err)
+	}
+	defer c.Close()
+	if _, err := c.Write([]byte("hi\n")); err != nil {
+		t.Fatalf("write: %v", err)
+	}
+	if err := c.(*net.TCPConn).CloseWrite(); err != nil {
+		t.Fatalf("CloseWrite: %v", err)
+	}
+	if _, err := io.ReadAll(c); err != nil {
+		t.Fatalf("read: %v", err)
+	}
+
+	deadline := time.Now().Add(2 * time.Second)
+	for {
+		rt, ok := p.Route()
+		if ok {
+			if rt.Kind != "relay" {
+				t.Fatalf("Route kind = %q, want relay", rt.Kind)
+			}
+			return
+		}
+		if time.Now().After(deadline) {
+			t.Fatal("Route was never set after a live relay session")
+		}
+		time.Sleep(10 * time.Millisecond)
 	}
 }
