@@ -52,9 +52,11 @@ class TerminalHeader extends StatelessWidget {
       child: Column(
         mainAxisSize: MainAxisSize.min,
         children: [
-          // Web's `.tb-main`: a 48px primary row with 40x40 actions.
+          // The 40x40 actions set the floor, so the row is exactly 40px; with the
+          // 16px meta row this puts the gap between the title and the info text
+          // at ~11px (operator's 8–12 target), tighter than web's 48+24.
           SizedBox(
-            height: 48,
+            height: 40,
             child: Row(
               children: [
                 _HeaderButton(
@@ -186,7 +188,7 @@ class TerminalMetaRow extends StatelessWidget {
       // Web's `.termmeta` indents the meta text past the primary row's actions.
       padding: const EdgeInsets.symmetric(horizontal: 8),
       child: SizedBox(
-        height: 24,
+        height: 16,
         child: Row(
           // The stats are pushed to the right edge and may scale down when the
           // row is tight; the left side ellipsizes, so the row never overflows.
