@@ -63,12 +63,30 @@ func (b *inbuf) len() int { return len(b.buf) - b.off }
 // push appends received bytes.
 func (b *inbuf) push(p []byte) { b.buf = append(b.buf, p...) }
 
+// inbufShrinkCap is the backing-array capacity above which a fully drained
+// inbuf releases its array instead of retaining it. A transient burst (a fast
+// sender filling the queue before a slow local consumer drains it) would
+// otherwise pin its peak allocation for the life of the session.
+const inbufShrinkCap = 64 << 10
+
 // read copies up to len(p) unread bytes into p and reports how many were copied.
 func (b *inbuf) read(p []byte) int {
 	n := copy(p, b.buf[b.off:])
 	b.off += n
-	if b.off == len(b.buf) {
-		b.buf = b.buf[:0]
+	switch {
+	case b.off == len(b.buf):
+		// Fully drained: drop the consumed prefix and, when the backing array
+		// is oversized, release it so a burst does not pin megabytes.
+		if cap(b.buf) > inbufShrinkCap {
+			b.buf = nil
+		} else {
+			b.buf = b.buf[:0]
+		}
+		b.off = 0
+	case b.off > 0 && b.off >= cap(b.buf)/2:
+		// Partially drained and the consumed prefix dominates the allocation:
+		// reclaim it so a long-lived session does not pin an ever-growing array.
+		b.buf = append([]byte(nil), b.buf[b.off:]...)
 		b.off = 0
 	}
 	return n

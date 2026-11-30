@@ -403,6 +403,16 @@ func (c *Client) startWatchdog(tr net.Conn, gen uint64) {
 					return
 				}
 				if time.Since(c.s.lastRecvTime()) > c.cfg.DeadTimeout {
+					if c.s.backpressured() {
+						// We are deliberately not reading (the local consumer is
+						// stalled and the incoming queue is full), so silence is
+						// expected, not a dead link. Probe with a PING instead:
+						// if the transport is genuinely gone the write fails and
+						// detaches the session, and a live transport lets the
+						// local reader catch up.
+						c.s.queuePing()
+						continue
+					}
 					tr.Close()
 					return
 				}
