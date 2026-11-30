@@ -176,7 +176,7 @@ test("phone: install, key bar, input line, swipe", async ({ page }) => {
     timeout: 10_000,
   });
   const saved = (await page.locator(".lineinput textarea").inputValue()).trim();
-  expect(saved.endsWith(".cache/tunn.sh/uploads/" + saved.split("/").pop())).toBe(true);
+  expect(saved.endsWith(".local/share/tunn.sh/uploads/" + saved.split("/").pop())).toBe(true);
   expect(readFileSync(saved).equals(png)).toBe(true);
   await shot("phone-attached");
 

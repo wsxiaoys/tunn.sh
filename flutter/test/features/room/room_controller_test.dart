@@ -99,6 +99,27 @@ void main() {
       expect(host.privateKey, controller.identity!.privateKeyPem);
     });
 
+    test('hostFor carries the uploads root the node advertised', () async {
+      final repository = InMemoryRoomRepository(paired: true);
+      final controller = build(repository, FakeRoomClient());
+      await controller.init();
+
+      final host = controller.hostFor(
+        const RoomNode(
+          name: 'gpu',
+          online: true,
+          uploads: '/srv/data/tunn.sh/uploads',
+        ),
+      );
+
+      expect(host.nodeUploadDirectory, '/srv/data/tunn.sh/uploads');
+      expect(
+        controller.hostFor(const RoomNode(name: 'gpu', online: true))
+            .nodeUploadDirectory,
+        '',
+      );
+    });
+
     test('relayHost is recognised by the bastion resolver', () async {
       final repository = InMemoryRoomRepository(paired: true);
       final controller = build(repository, FakeRoomClient());

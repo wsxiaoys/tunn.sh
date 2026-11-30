@@ -2,8 +2,18 @@
 // in a private folder next to the tunn client, swept after a week.
 import { join, type Sftp, SftpError } from "./sftp";
 
-/** Relative paths start at the node user's home. */
-export const UPLOADS = ".cache/tunn.sh/uploads";
+/**
+ * The uploads root used when the node advertised none. The node resolves its
+ * own XDG data dir (honouring `XDG_DATA_HOME` / `TUNN_DATA`) and advertises it
+ * in its handshake; a client-side constant cannot, so this is only a fallback.
+ * Relative paths start at the node user's home.
+ */
+export const UPLOADS_FALLBACK = ".local/share/tunn.sh/uploads";
+
+/** The absolute uploads root for a node: the one it advertised, else the fallback. */
+export function uploadsRoot(uploads?: string): string {
+  return uploads?.trim() || UPLOADS_FALLBACK;
+}
 const KEEP_DAYS = 7;
 const MAX_NAME = 80;
 
@@ -30,36 +40,37 @@ export function uploadName(name: string, now = new Date()): string {
   return `${stamp}-${rand}-${safeName(name)}`;
 }
 
-/** Creates each missing folder of a relative path; the last one private. */
+/** Creates each missing folder of `path`; the last one private. */
 async function mkdirs(s: Sftp, path: string) {
-  const parts = path.split("/");
-  for (let i = 1; i <= parts.length; i++) {
-    const p = parts.slice(0, i).join("/");
+  const parts = path.split("/").filter((p) => p.length > 0);
+  let cur = path.startsWith("/") ? "/" : "";
+  for (let i = 0; i < parts.length; i++) {
+    cur = cur === "" ? parts[i] : cur.replace(/\/+$/, "") + "/" + parts[i];
     try {
-      await s.mkdir(p);
-      if (i === parts.length) await s.chmod(p, 0o700);
+      await s.mkdir(cur);
+      if (i === parts.length - 1) await s.chmod(cur, 0o700);
     } catch (e) {
       // Exists already (the server says FAILURE): fine if it's a folder.
       if (!(e instanceof SftpError)) throw e;
-      await s.stat(p);
+      await s.stat(cur);
     }
   }
 }
 
-/** Saves a file under UPLOADS; resolves with its absolute path on the node. */
-export async function saveUpload(s: Sftp, f: Blob & { name?: string }, onProgress?: (sent: number) => void) {
-  await mkdirs(s, UPLOADS);
-  const path = join(UPLOADS, uploadName(f.name || "pasted.png"));
+/** Saves a file under `root`; resolves with its absolute path on the node. */
+export async function saveUpload(s: Sftp, root: string, f: Blob & { name?: string }, onProgress?: (sent: number) => void) {
+  await mkdirs(s, root);
+  const path = join(root, uploadName(f.name || "pasted.png"));
   await s.write(path, f, { exclusive: true, perms: 0o600, onProgress });
   return s.realpath(path);
 }
 
 /** Removes uploads older than a week (best effort). */
-export async function sweepUploads(s: Sftp, now = Date.now()) {
+export async function sweepUploads(s: Sftp, root: string, now = Date.now()) {
   const old = now / 1000 - KEEP_DAYS * 86400;
   try {
-    for (const e of await s.list(UPLOADS)) {
-      if (!e.dir && e.mtime && e.mtime < old) await s.remove(join(UPLOADS, e.name)).catch(() => {});
+    for (const e of await s.list(root)) {
+      if (!e.dir && e.mtime && e.mtime < old) await s.remove(join(root, e.name)).catch(() => {});
     }
   } catch {
     // no uploads yet

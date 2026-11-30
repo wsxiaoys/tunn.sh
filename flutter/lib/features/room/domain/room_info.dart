@@ -6,7 +6,8 @@ import 'dart:convert';
 ///
 ///   {"room":"ab12","self":"meng","admin":true,
 ///    "nodes":[{"name":"laptop","online":true,"platform":"darwin/arm64",
-///              "note":"","host_key":"ssh-ed25519 AAAA…","reachable":true}]}
+///              "note":"","host_key":"ssh-ed25519 AAAA…","reachable":true,
+///              "uploads":"/home/u/.local/share/tunn.sh/uploads"}]}
 ///
 /// This model is the client-side twin of `internal/server/info.go`'s
 /// `infoOutput`. Parsing is tolerant: an SSH banner or a stray line before the
@@ -85,6 +86,7 @@ class RoomNode {
     this.note = '',
     this.hostKey = '',
     this.reachable = true,
+    this.uploads = '',
   });
 
   final String name;
@@ -98,6 +100,11 @@ class RoomNode {
   final String hostKey;
   final bool reachable;
 
+  /// The absolute uploads root the node advertised (its resolved XDG data dir),
+  /// with dated subdirectories beneath it. Empty when the node advertised none,
+  /// so the client falls back to the XDG data default.
+  final String uploads;
+
   factory RoomNode.fromJson(Map<String, Object?> json) {
     return RoomNode(
       name: json['name'] as String? ?? '',
@@ -106,6 +113,7 @@ class RoomNode {
       note: json['note'] as String? ?? '',
       hostKey: json['host_key'] as String? ?? '',
       reachable: json['reachable'] as bool? ?? true,
+      uploads: json['uploads'] as String? ?? '',
     );
   }
 }

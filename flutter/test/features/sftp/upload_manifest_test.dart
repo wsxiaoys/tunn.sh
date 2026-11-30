@@ -7,11 +7,11 @@ import '../../support/test_doubles.dart';
 void main() {
   group('SecureUploadManifestRepository', () {
     final entryA = UploadManifestEntry(
-      path: '/home/u/.cache/tunn.sh/uploads/2026-07-04/a.png',
+      path: '/home/u/.local/share/tunn.sh/uploads/2026-07-04/a.png',
       uploadedAt: DateTime.utc(2026, 7, 4, 10),
     );
     final entryB = UploadManifestEntry(
-      path: '/home/u/.cache/tunn.sh/uploads/2026-07-04/b.pdf',
+      path: '/home/u/.local/share/tunn.sh/uploads/2026-07-04/b.pdf',
       uploadedAt: DateTime.utc(2026, 7, 4, 11),
     );
 

@@ -82,17 +82,18 @@ void main() {
         expect(session.madeDirectories, [
           '/home',
           '/home/u',
-          '/home/u/.cache',
-          '/home/u/.cache/tunn.sh',
-          '/home/u/.cache/tunn.sh/uploads',
-          '/home/u/.cache/tunn.sh/uploads/2026-07-04',
+          '/home/u/.local',
+          '/home/u/.local/share',
+          '/home/u/.local/share/tunn.sh',
+          '/home/u/.local/share/tunn.sh/uploads',
+          '/home/u/.local/share/tunn.sh/uploads/2026-07-04',
         ]);
-        const path = '/home/u/.cache/tunn.sh/uploads/2026-07-04/photo one.jpg';
+        const path = '/home/u/.local/share/tunn.sh/uploads/2026-07-04/photo one.jpg';
         expect(session.writtenFiles[path], [1, 2, 3, 4]);
         expect(controller.uploadedPaths, [path]);
         expect(
           controller.quotedPathsForInsertion,
-          "'/home/u/.cache/tunn.sh/uploads/2026-07-04/photo one.jpg'",
+          "'/home/u/.local/share/tunn.sh/uploads/2026-07-04/photo one.jpg'",
         );
         expect(manifest.entries['h1'], hasLength(1));
         expect(session.closeCount, 1);
@@ -101,7 +102,7 @@ void main() {
 
     test('sanitizes hostile names and resolves collisions', () async {
       final controller = buildController();
-      session.tree['/home/u/.cache/tunn.sh/uploads/2026-07-04'] = [
+      session.tree['/home/u/.local/share/tunn.sh/uploads/2026-07-04'] = [
         _entryNamed('photo.jpg'),
       ];
       // Pre-seeding the tree means makeDirectory must not clobber it.
@@ -114,9 +115,37 @@ void main() {
 
       expect(controller.phase, TerminalUploadPhase.success);
       expect(controller.uploadedPaths, [
-        '/home/u/.cache/tunn.sh/uploads/2026-07-04/photo-143502.jpg',
-        '/home/u/.cache/tunn.sh/uploads/2026-07-04/photo-143502-2.jpg',
+        '/home/u/.local/share/tunn.sh/uploads/2026-07-04/photo-143502.jpg',
+        '/home/u/.local/share/tunn.sh/uploads/2026-07-04/photo-143502-2.jpg',
       ]);
+    });
+
+    test('uses the node-advertised uploads root when the host carries one',
+        () async {
+      final controller = buildController(
+        host: buildHost(
+          'h2',
+        ).copyWith(nodeUploadDirectory: '/srv/data/tunn.sh/uploads'),
+      );
+      controller.prepare([
+        _file('a.png', [1]),
+      ]);
+
+      await controller.uploadAll();
+
+      expect(controller.phase, TerminalUploadPhase.success);
+      expect(controller.destination, '/srv/data/tunn.sh/uploads/2026-07-04');
+      expect(session.madeDirectories, [
+        '/srv',
+        '/srv/data',
+        '/srv/data/tunn.sh',
+        '/srv/data/tunn.sh/uploads',
+        '/srv/data/tunn.sh/uploads/2026-07-04',
+      ]);
+      expect(
+        controller.uploadedPaths.single,
+        startsWith('/srv/data/tunn.sh/uploads/2026-07-04/'),
+      );
     });
 
     test('uploads to a custom per-host directory', () async {
@@ -175,7 +204,7 @@ void main() {
       expect(controller.phase, TerminalUploadPhase.failed);
       // The first file reached the server, so cleanup must know about it.
       expect(manifest.entries['h1']!.map((e) => e.path), [
-        '/home/u/.cache/tunn.sh/uploads/2026-07-04/first.txt',
+        '/home/u/.local/share/tunn.sh/uploads/2026-07-04/first.txt',
       ]);
       // A failed batch never deletes anything.
       expect(session.deletedPaths, isEmpty);
@@ -210,7 +239,7 @@ void main() {
         manifest.entries['h1']!.map((e) => e.path),
         containsAll([
           '/old/expired.png',
-          '/home/u/.cache/tunn.sh/uploads/2026-07-04/a.txt',
+          '/home/u/.local/share/tunn.sh/uploads/2026-07-04/a.txt',
         ]),
       );
     });
@@ -265,7 +294,7 @@ void main() {
       expect(controller.phase, TerminalUploadPhase.success);
       expect(
         session
-            .writtenFiles['/home/u/.cache/tunn.sh/uploads/2026-07-04/empty.txt'],
+            .writtenFiles['/home/u/.local/share/tunn.sh/uploads/2026-07-04/empty.txt'],
         isEmpty,
       );
     });
@@ -278,11 +307,11 @@ void main() {
         );
         manifest.entries['h1'] = [
           UploadManifestEntry(
-            path: '/home/u/.cache/tunn.sh/uploads/2026-06-01/old.png',
+            path: '/home/u/.local/share/tunn.sh/uploads/2026-06-01/old.png',
             uploadedAt: DateTime.utc(2026, 6),
           ),
           UploadManifestEntry(
-            path: '/home/u/.cache/tunn.sh/uploads/2026-07-03/fresh.png',
+            path: '/home/u/.local/share/tunn.sh/uploads/2026-07-03/fresh.png',
             uploadedAt: DateTime.utc(2026, 7, 3),
           ),
         ];
@@ -293,20 +322,20 @@ void main() {
         await controller.uploadAll();
 
         expect(session.deletedPaths, [
-          '/home/u/.cache/tunn.sh/uploads/2026-06-01/old.png',
+          '/home/u/.local/share/tunn.sh/uploads/2026-06-01/old.png',
         ]);
         final kept = manifest.entries['h1']!.map((e) => e.path).toList();
         expect(
           kept,
-          isNot(contains('/home/u/.cache/tunn.sh/uploads/2026-06-01/old.png')),
+          isNot(contains('/home/u/.local/share/tunn.sh/uploads/2026-06-01/old.png')),
         );
         expect(
           kept,
-          contains('/home/u/.cache/tunn.sh/uploads/2026-07-03/fresh.png'),
+          contains('/home/u/.local/share/tunn.sh/uploads/2026-07-03/fresh.png'),
         );
         expect(
           kept,
-          contains('/home/u/.cache/tunn.sh/uploads/2026-07-04/new.txt'),
+          contains('/home/u/.local/share/tunn.sh/uploads/2026-07-04/new.txt'),
         );
       },
     );
