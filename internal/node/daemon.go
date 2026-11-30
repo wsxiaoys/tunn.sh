@@ -297,7 +297,7 @@ func persistCommand(cfg Config, bin string) string {
 		c += " --shell " + shQuote(cfg.Shell)
 	}
 	if cfg.NoRelay {
-		c += " --no-peer-relay"
+		c += " --peer-relay=false"
 	}
 	return c
 }
@@ -308,7 +308,7 @@ func daemonArgs(cfg Config, bin string) []string {
 		args = append(args, "--shell", cfg.Shell)
 	}
 	if cfg.NoRelay {
-		args = append(args, "--no-peer-relay")
+		args = append(args, "--peer-relay=false")
 	}
 	return args
 }

@@ -205,10 +205,10 @@ func TestCmdRelayErrors(t *testing.T) {
 		t.Fatalf("cmdRelay = %d, stderr %s", code, caller.err.String())
 	}
 	if d := time.Since(start); d > time.Second {
-		t.Fatalf("no-relay room took %v; want a fast error", d)
+		t.Fatalf("no in-room relay room took %v; want a fast error", d)
 	}
 	if resp := readRelayResp(t, caller); resp.OK || !strings.Contains(resp.Error, "no peer relay available") {
-		t.Fatalf("no-relay RelayResp = %+v", resp)
+		t.Fatalf("no in-room relay RelayResp = %+v", resp)
 	}
 
 	strangerPK, _ := sessionKeyPair(t)

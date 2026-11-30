@@ -114,7 +114,7 @@ const (
 	// eligible relay node R (RelayControl Role "relay") and one to the target
 	// node B (Role "target"), each carrying one JSON line and expecting one
 	// back (RelayControlResp). A node advertises it in its hello only when its
-	// direct listener is enabled and it did not opt out (--no-peer-relay).
+	// direct listener is enabled and it did not opt out (--peer-relay=false).
 	StreamRelay = "relay"
 	// StreamDiag is an active diagnostic session: the server opens one to a
 	// node and proxies the caller's bytes to it, and the node serves the

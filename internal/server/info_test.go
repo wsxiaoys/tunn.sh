@@ -135,8 +135,8 @@ func (f *fakeSession) Write(p []byte) (int, error) { return f.out.Write(p) }
 func (f *fakeSession) Stderr() io.ReadWriter       { return &f.err }
 
 // cmdSSHConfig serves the dial block by default (a ProxyCommand that runs the
-// tunn dial agent), the ProxyJump block with --no-dial, and rejects any other
-// flag (notably the removed --dial).
+// tunn dial agent), the ProxyJump block with --dial=false, and rejects an
+// unknown flag or a stray argument with a usage error on exit 2.
 func TestCmdSSHConfig(t *testing.T) {
 	s := &Server{Public: ParsePublic("tunn.sh")}
 	fake := &fakeSession{}
@@ -164,25 +164,39 @@ func TestCmdSSHConfig(t *testing.T) {
 		t.Fatalf("sh -n: %v\n%s\n%s", err, out, got)
 	}
 
-	// --no-dial: the ProxyJump block.
-	plain := &fakeSession{}
-	if code := s.cmdSSHConfig(plain, []string{"--no-dial"}); code != 0 {
-		t.Fatalf("--no-dial cmdSSHConfig = %d, want 0", code)
-	}
-	if !strings.Contains(plain.out.String(), "  ProxyJump tunn.sh") {
-		t.Errorf("--no-dial snippet missing the ProxyJump:\n%s", plain.out.String())
-	}
-	if strings.Contains(plain.out.String(), "ProxyCommand") {
-		t.Errorf("--no-dial must not write a ProxyCommand:\n%s", plain.out.String())
+	// --dial and --dial=true are the default: the dial block.
+	for _, args := range [][]string{{"--dial"}, {"--dial=true"}} {
+		dial := &fakeSession{}
+		if code := s.cmdSSHConfig(dial, args); code != 0 {
+			t.Fatalf("%v cmdSSHConfig = %d, want 0", args, code)
+		}
+		if !strings.Contains(dial.out.String(), "ProxyCommand sh -c ") {
+			t.Errorf("%v did not emit the dial snippet:\n%s", args, dial.out.String())
+		}
 	}
 
-	// --dial was removed: usage error, exit 2.
-	bad := &fakeSession{}
-	if code := s.cmdSSHConfig(bad, []string{"--dial"}); code != 2 {
-		t.Fatalf("--dial cmdSSHConfig = %d, want 2", code)
+	// --dial=false: the ProxyJump block.
+	plain := &fakeSession{}
+	if code := s.cmdSSHConfig(plain, []string{"--dial=false"}); code != 0 {
+		t.Fatalf("--dial=false cmdSSHConfig = %d, want 0", code)
 	}
-	if !strings.Contains(bad.err.String(), "usage") {
-		t.Errorf("--dial error: %q", bad.err.String())
+	if !strings.Contains(plain.out.String(), "  ProxyJump tunn.sh") {
+		t.Errorf("--dial=false snippet missing the ProxyJump:\n%s", plain.out.String())
+	}
+	if strings.Contains(plain.out.String(), "ProxyCommand") {
+		t.Errorf("--dial=false must not write a ProxyCommand:\n%s", plain.out.String())
+	}
+
+	// An unknown flag (including the removed opt-out) and a stray positional
+	// argument are usage errors too.
+	for _, args := range [][]string{{"--bogus"}, {"extra"}} {
+		u := &fakeSession{}
+		if code := s.cmdSSHConfig(u, args); code != 2 {
+			t.Fatalf("%v cmdSSHConfig = %d, want 2", args, code)
+		}
+		if !strings.Contains(u.err.String(), "usage: ssh-config [--dial=false]") {
+			t.Errorf("%v error: %q", args, u.err.String())
+		}
 	}
 }
 

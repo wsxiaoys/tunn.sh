@@ -9,6 +9,7 @@ import (
 	"strings"
 	"time"
 
+	"tunn.sh/internal/env"
 	"tunn.sh/internal/netiface"
 )
 
@@ -61,12 +62,15 @@ type natCache struct {
 }
 
 // natCache returns the cache this runner should consult, or nil when caching is
-// disabled. It is disabled when TUNN_NAT_CACHE=off, when the path cannot be
-// resolved, or when the runner uses an injected socket (a test) without an
-// explicit Config.NATCachePath — so the existing unit tests never touch the
-// user's real cache, while production and explicitly-configured tests do.
+// disabled. It is disabled when TUNN_NAT_CACHE is false (0/false/no/off), when
+// the path cannot be resolved, or when the runner uses an injected socket (a
+// test) without an explicit Config.NATCachePath — so the existing unit tests
+// never touch the user's real cache, while production and explicitly-configured
+// tests do. Without an override the file lands under Config.CacheDir (else
+// defaultCacheDir(): TUNN_CACHE, then $XDG_CACHE_HOME/tunn.sh, then
+// ~/.cache/tunn.sh), so every client artifact shares one cache directory.
 func (r *runner) natCache() *natCache {
-	if os.Getenv("TUNN_NAT_CACHE") == "off" {
+	if !env.Bool("TUNN_NAT_CACHE", true) {
 		return nil
 	}
 	path := r.cfg.NATCachePath
@@ -77,11 +81,11 @@ func (r *runner) natCache() *natCache {
 		if _, ok := r.pc.(*net.UDPConn); !ok {
 			return nil
 		}
-		dir, err := os.UserCacheDir()
-		if err != nil {
-			return nil
+		dir := r.cfg.CacheDir
+		if dir == "" {
+			dir = defaultCacheDir()
 		}
-		path = filepath.Join(dir, "tunn", "natcache.json")
+		path = filepath.Join(dir, "natcache.json")
 	}
 	return &natCache{path: path}
 }

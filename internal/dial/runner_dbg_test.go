@@ -29,3 +29,18 @@ func TestRunnerDbgConcurrent(t *testing.T) {
 		t.Fatal("TUNN_DEBUG=1 produced no diagnostics")
 	}
 }
+
+// TestRunnerDbgOff proves the false spellings keep diagnostics off: the old
+// `os.Getenv("TUNN_DEBUG") != ""` parser treated TUNN_DEBUG=0/-false as
+// *enabled*, so this pins the fix.
+func TestRunnerDbgOff(t *testing.T) {
+	for _, v := range []string{"0", "false", "no", "off", "FALSE"} {
+		t.Setenv("TUNN_DEBUG", v)
+		var buf bytes.Buffer
+		r := &runner{cfg: Config{Log: &buf}}
+		r.dbg("must not appear")
+		if buf.Len() != 0 {
+			t.Errorf("TUNN_DEBUG=%q emitted diagnostics: %q", v, buf.String())
+		}
+	}
+}

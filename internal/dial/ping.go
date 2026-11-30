@@ -35,6 +35,7 @@ import (
 	"github.com/quic-go/quic-go"
 
 	"tunn.sh/internal/diag"
+	"tunn.sh/internal/env"
 	"tunn.sh/internal/netiface"
 	"tunn.sh/internal/netwin"
 	"tunn.sh/internal/proto"
@@ -325,9 +326,9 @@ func connectedAttempt(r RouteResult, live *liveDiag, detail string, start time.T
 	return routeAttempt{res: r, live: live, detail: detail}
 }
 
-// dbg logs a phase or per-route timing when TUNN_DEBUG is set (never on stdout).
+// dbg logs a phase or per-route timing when TUNN_DEBUG is true (never on stdout).
 func (p *pinger) dbg(format string, args ...any) {
-	if os.Getenv("TUNN_DEBUG") != "" {
+	if env.Bool("TUNN_DEBUG", false) {
 		p.logMu.Lock()
 		fmt.Fprintf(p.cfg.Log, "tunn.sh: "+format+"\n", args...)
 		p.logMu.Unlock()

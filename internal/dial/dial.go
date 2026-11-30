@@ -21,7 +21,7 @@
 //     relay's data plane seeing a byte; the `ssh -W` relay fallback starts once
 //     the windows elapse (or at once when WAN punching cannot help, or when the
 //     relay names no in-room relay). The first path ready wins, the losers
-//     closed. TUNN_NO_PEER_RELAY disables stage 3.
+//     closed. TUNN_PEER_RELAY=false disables stage 3.
 //  3. pipe — copy the caller's stdin/stdout to the winning path, byte for byte.
 //     The bytes are the caller's own end-to-end SSH stream; tunn never parses
 //     them.
@@ -58,6 +58,7 @@ import (
 	"github.com/quic-go/quic-go"
 	"golang.org/x/crypto/ssh"
 
+	"tunn.sh/internal/env"
 	"tunn.sh/internal/netiface"
 	"tunn.sh/internal/netmon"
 	"tunn.sh/internal/netwin"
@@ -123,8 +124,9 @@ type Config struct {
 	StunPrimary   string   // STUN mapping server (TUNN_STUN); "" derives, "off" disables
 	StunSecondary string   // second STUN server for symmetric-NAT detection
 	// NATCachePath overrides the interface-fingerprinted NAT cache file ("" =
-	// $XDG_CACHE_HOME/tunn/natcache.json). Tests set it to keep the cache
-	// isolated; production leaves it empty. See natcache.go.
+	// $TUNN_CACHE/natcache.json, falling back to $XDG_CACHE_HOME/tunn.sh or
+	// ~/.cache/tunn.sh). Tests set it to keep the cache isolated; production
+	// leaves it empty. See natcache.go.
 	NATCachePath string
 	Log          io.Writer
 	Stdin        io.Reader // default os.Stdin (set by cmd/tunn)
@@ -401,9 +403,9 @@ func (r *runner) run(ctx context.Context) error {
 		r.tlsx = pinTLS(p.hostPub)
 	}
 	// Resume mode is opt-in per node (its punch names the capability) and per
-	// run (TUNN_NO_RESUME forces the legacy raw pipe). A punch failure is not a
+	// run (TUNN_RESUME=false forces the legacy raw pipe). A punch failure is not a
 	// resume-capable peer, so it keeps the exact previous behavior.
-	r.resumeMode = p.resume && os.Getenv("TUNN_NO_RESUME") == ""
+	r.resumeMode = p.resume && env.Bool("TUNN_RESUME", true)
 
 	w, err := r.race(ctx, p)
 	if err != nil {
@@ -816,9 +818,9 @@ func (r *runner) peerRelayWindow() time.Duration {
 }
 
 // peerRelayEnabled reports whether the in-room peer-relay stage runs: it needs
-// a direct UDP path (r.tr) and is off when TUNN_NO_PEER_RELAY is set.
+// a direct UDP path (r.tr) and is off when TUNN_PEER_RELAY=false.
 func (r *runner) peerRelayEnabled() bool {
-	return os.Getenv("TUNN_NO_PEER_RELAY") == "" && r.tr != nil
+	return env.Bool("TUNN_PEER_RELAY", true) && r.tr != nil
 }
 
 // peerRelayResp is the in-room relay signaling result, delivered on a buffered
@@ -975,9 +977,9 @@ func (r *runner) probeQUIC(ctx context.Context, a *attempt, c proto.Candidate, k
 	ch <- w
 }
 
-// dbg logs a diagnostic when TUNN_DEBUG is set (never on stdout).
+// dbg logs a diagnostic when TUNN_DEBUG is true (never on stdout).
 func (r *runner) dbg(format string, args ...any) {
-	if os.Getenv("TUNN_DEBUG") == "" {
+	if !env.Bool("TUNN_DEBUG", false) {
 		return
 	}
 	r.logMu.Lock()
@@ -1269,9 +1271,9 @@ func (r *runner) resetRace() {
 // the caller closing this ProxyCommand and never blocks or writes to the
 // caller's stdout/stderr — this process is OpenSSH's byte pipe. It reuses the
 // warm relay ControlMaster to refresh the client, the ssh config block and the
-// room skill. Best effort: any failure is silent. TUNN_NO_SYNC disables it.
+// room skill. Best effort: any failure is silent. TUNN_SYNC=false disables it.
 func (r *runner) spawnSync() {
-	if os.Getenv("TUNN_NO_SYNC") != "" {
+	if !env.Bool("TUNN_SYNC", true) {
 		return
 	}
 	exe, err := os.Executable()

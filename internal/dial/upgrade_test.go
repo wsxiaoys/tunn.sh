@@ -223,9 +223,9 @@ func TestUpgradeLoopStopsOnContext(t *testing.T) {
 	}
 }
 
-// TestStartUpgradeDisabledByEnv proves TUNN_NO_UPGRADE suppresses the loop.
+// TestStartUpgradeDisabledByEnv proves TUNN_UPGRADE suppresses the loop.
 func TestStartUpgradeDisabledByEnv(t *testing.T) {
-	t.Setenv("TUNN_NO_UPGRADE", "1")
+	t.Setenv("TUNN_UPGRADE", "0")
 	cl, err := resume.NewClient(func() (net.Conn, error) { return nil, errors.New("no transport") }, resume.ClientDefaults())
 	if err != nil {
 		t.Fatal(err)

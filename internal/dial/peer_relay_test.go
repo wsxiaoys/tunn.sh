@@ -95,10 +95,10 @@ func TestRaceFallsToRelayWithoutPeerRelays(t *testing.T) {
 	}
 }
 
-// TestRaceSkipsPeerRelayWhenDisabled: TUNN_NO_PEER_RELAY skips the stage
+// TestRaceSkipsPeerRelayWhenDisabled: TUNN_PEER_RELAY skips the stage
 // entirely — the signaling never runs.
 func TestRaceSkipsPeerRelayWhenDisabled(t *testing.T) {
-	t.Setenv("TUNN_NO_PEER_RELAY", "1")
+	t.Setenv("TUNN_PEER_RELAY", "0")
 	tr := &prTransport{resp: proto.RelayResp{OK: true, Relays: []proto.RelayOffer{{Name: "r", Token: "t"}}}}
 	r := newPeerRelayRunner(t, Config{Target: "x", HeadStart: 20 * time.Millisecond, PeerRelayWindow: 600 * time.Millisecond}, tr)
 	relayCh := make(chan struct{}, 1)
@@ -115,7 +115,7 @@ func TestRaceSkipsPeerRelayWhenDisabled(t *testing.T) {
 		t.Fatal("the relay was never started")
 	}
 	if tr.calls.Load() != 0 {
-		t.Errorf("peer-relay signaling ran with TUNN_NO_PEER_RELAY set (%d calls)", tr.calls.Load())
+		t.Errorf("peer-relay signaling ran with TUNN_PEER_RELAY set (%d calls)", tr.calls.Load())
 	}
 }
 

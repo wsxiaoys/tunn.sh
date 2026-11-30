@@ -225,7 +225,7 @@ func TestPeerRelayNoRelayFallback(t *testing.T) {
 
 	r := m.ssh(home, "tunn.sh+gpu", "echo fallback-ok")
 	if r.code != 0 || !strings.Contains(r.stdout, "fallback-ok") {
-		t.Fatalf("no-relay fallback ssh: %+v", r)
+		t.Fatalf("peer-relay=false fallback ssh: %+v", r)
 	}
 	if n := pidCount(t, pidFile); n < 1 {
 		t.Fatalf("the central relay leg did not run in a room with no in-room relay")

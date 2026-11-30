@@ -2,9 +2,9 @@ package dial
 
 import (
 	"context"
-	"os"
 	"time"
 
+	"tunn.sh/internal/env"
 	"tunn.sh/internal/resume"
 )
 
@@ -149,9 +149,9 @@ func acceptUpgrade(kind string, candRTT, curRTT time.Duration, haveCur bool) boo
 
 // startUpgrade launches the background path-upgrade loop for a resumed session.
 // It runs unconditionally — the loop decides what to do from the live path tier
-// — and TUNN_NO_UPGRADE disables it.
+// — and TUNN_UPGRADE=false disables it.
 func (r *runner) startUpgrade(ctx context.Context, cl *resume.Client) {
-	if os.Getenv("TUNN_NO_UPGRADE") != "" {
+	if !env.Bool("TUNN_UPGRADE", true) {
 		return
 	}
 	go r.upgradeLoop(ctx, cl)

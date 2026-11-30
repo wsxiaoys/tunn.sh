@@ -1,6 +1,7 @@
 package server
 
 import (
+	"flag"
 	"fmt"
 	"strings"
 
@@ -20,21 +21,29 @@ import (
 // missing or un-fetchable client is not fatal — the block's guard degrades to
 // `ssh -W`.
 //
-// With --no-dial it prints the `ProxyJump` mode instead: the same block, but
+// With --dial=false it prints the `ProxyJump` mode instead: the same block, but
 // `Host tunn.sh+*` → `ProxyJump tunn.sh`, for a machine that must not (or
 // cannot) run the client. No IdentityFile: the caller is not enrolling a node.
 func (s *Server) cmdSSHConfig(sess ssh.Session, args []string) int {
-	switch {
-	case len(args) == 0:
-		fmt.Fprint(sess, dialSnippet(s.Public, s.clients))
-		return 0
-	case len(args) == 1 && args[0] == "--no-dial":
-		fmt.Fprint(sess, sshconfig.Snippet(s.Public.Host, s.Public.Port, ""))
-		return 0
-	default:
-		fmt.Fprintln(sess.Stderr(), "tunn.sh: usage: ssh-config [--no-dial]")
+	fs := flag.NewFlagSet("ssh-config", flag.ContinueOnError)
+	fs.SetOutput(sess.Stderr())
+	fs.Usage = func() {
+		fmt.Fprintln(sess.Stderr(), "tunn.sh: usage: ssh-config [--dial=false]")
+	}
+	dial := fs.Bool("dial", true, "install the tunn dial ProxyCommand (--dial=false writes a ProxyJump instead)")
+	if err := fs.Parse(args); err != nil {
 		return 2
 	}
+	if fs.NArg() != 0 {
+		fs.Usage()
+		return 2
+	}
+	if *dial {
+		fmt.Fprint(sess, dialSnippet(s.Public, s.clients))
+		return 0
+	}
+	fmt.Fprint(sess, sshconfig.Snippet(s.Public.Host, s.Public.Port, ""))
+	return 0
 }
 
 // dialSnippet is the default (dial) installer: fetch the tunn client (best
