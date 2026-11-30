@@ -82,16 +82,17 @@ void main() {
         expect(session.madeDirectories, [
           '/home',
           '/home/u',
-          '/home/u/.conduit',
-          '/home/u/.conduit/uploads',
-          '/home/u/.conduit/uploads/2026-07-04',
+          '/home/u/.cache',
+          '/home/u/.cache/tunn.sh',
+          '/home/u/.cache/tunn.sh/uploads',
+          '/home/u/.cache/tunn.sh/uploads/2026-07-04',
         ]);
-        const path = '/home/u/.conduit/uploads/2026-07-04/photo one.jpg';
+        const path = '/home/u/.cache/tunn.sh/uploads/2026-07-04/photo one.jpg';
         expect(session.writtenFiles[path], [1, 2, 3, 4]);
         expect(controller.uploadedPaths, [path]);
         expect(
           controller.quotedPathsForInsertion,
-          "'/home/u/.conduit/uploads/2026-07-04/photo one.jpg'",
+          "'/home/u/.cache/tunn.sh/uploads/2026-07-04/photo one.jpg'",
         );
         expect(manifest.entries['h1'], hasLength(1));
         expect(session.closeCount, 1);
@@ -100,7 +101,7 @@ void main() {
 
     test('sanitizes hostile names and resolves collisions', () async {
       final controller = buildController();
-      session.tree['/home/u/.conduit/uploads/2026-07-04'] = [
+      session.tree['/home/u/.cache/tunn.sh/uploads/2026-07-04'] = [
         _entryNamed('photo.jpg'),
       ];
       // Pre-seeding the tree means makeDirectory must not clobber it.
@@ -113,8 +114,8 @@ void main() {
 
       expect(controller.phase, TerminalUploadPhase.success);
       expect(controller.uploadedPaths, [
-        '/home/u/.conduit/uploads/2026-07-04/photo-143502.jpg',
-        '/home/u/.conduit/uploads/2026-07-04/photo-143502-2.jpg',
+        '/home/u/.cache/tunn.sh/uploads/2026-07-04/photo-143502.jpg',
+        '/home/u/.cache/tunn.sh/uploads/2026-07-04/photo-143502-2.jpg',
       ]);
     });
 
@@ -174,7 +175,7 @@ void main() {
       expect(controller.phase, TerminalUploadPhase.failed);
       // The first file reached the server, so cleanup must know about it.
       expect(manifest.entries['h1']!.map((e) => e.path), [
-        '/home/u/.conduit/uploads/2026-07-04/first.txt',
+        '/home/u/.cache/tunn.sh/uploads/2026-07-04/first.txt',
       ]);
       // A failed batch never deletes anything.
       expect(session.deletedPaths, isEmpty);
@@ -209,7 +210,7 @@ void main() {
         manifest.entries['h1']!.map((e) => e.path),
         containsAll([
           '/old/expired.png',
-          '/home/u/.conduit/uploads/2026-07-04/a.txt',
+          '/home/u/.cache/tunn.sh/uploads/2026-07-04/a.txt',
         ]),
       );
     });
@@ -263,7 +264,8 @@ void main() {
 
       expect(controller.phase, TerminalUploadPhase.success);
       expect(
-        session.writtenFiles['/home/u/.conduit/uploads/2026-07-04/empty.txt'],
+        session
+            .writtenFiles['/home/u/.cache/tunn.sh/uploads/2026-07-04/empty.txt'],
         isEmpty,
       );
     });
@@ -276,11 +278,11 @@ void main() {
         );
         manifest.entries['h1'] = [
           UploadManifestEntry(
-            path: '/home/u/.conduit/uploads/2026-06-01/old.png',
+            path: '/home/u/.cache/tunn.sh/uploads/2026-06-01/old.png',
             uploadedAt: DateTime.utc(2026, 6),
           ),
           UploadManifestEntry(
-            path: '/home/u/.conduit/uploads/2026-07-03/fresh.png',
+            path: '/home/u/.cache/tunn.sh/uploads/2026-07-03/fresh.png',
             uploadedAt: DateTime.utc(2026, 7, 3),
           ),
         ];
@@ -291,15 +293,21 @@ void main() {
         await controller.uploadAll();
 
         expect(session.deletedPaths, [
-          '/home/u/.conduit/uploads/2026-06-01/old.png',
+          '/home/u/.cache/tunn.sh/uploads/2026-06-01/old.png',
         ]);
         final kept = manifest.entries['h1']!.map((e) => e.path).toList();
         expect(
           kept,
-          isNot(contains('/home/u/.conduit/uploads/2026-06-01/old.png')),
+          isNot(contains('/home/u/.cache/tunn.sh/uploads/2026-06-01/old.png')),
         );
-        expect(kept, contains('/home/u/.conduit/uploads/2026-07-03/fresh.png'));
-        expect(kept, contains('/home/u/.conduit/uploads/2026-07-04/new.txt'));
+        expect(
+          kept,
+          contains('/home/u/.cache/tunn.sh/uploads/2026-07-03/fresh.png'),
+        );
+        expect(
+          kept,
+          contains('/home/u/.cache/tunn.sh/uploads/2026-07-04/new.txt'),
+        );
       },
     );
 

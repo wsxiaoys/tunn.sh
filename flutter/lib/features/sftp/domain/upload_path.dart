@@ -3,7 +3,7 @@ library;
 
 /// Default remote directory (under the user's home) that uploads land in,
 /// with one dated subdirectory per day.
-const defaultUploadDirectoryName = '.conduit/uploads';
+const defaultUploadDirectoryName = '.cache/tunn.sh/uploads';
 
 /// Formats the dated subdirectory for an upload batch: `yyyy-mm-dd`.
 String uploadDateDirectory(DateTime now) {
@@ -16,7 +16,7 @@ String uploadDateDirectory(DateTime now) {
 ///
 /// [home] is the server-resolved home directory. A [custom] directory from
 /// host settings may be absolute, `~/`-relative, or home-relative; when
-/// absent, uploads go to `$home/.conduit/uploads/<yyyy-mm-dd>`.
+/// absent, uploads go to `$home/.cache/tunn.sh/uploads/<yyyy-mm-dd>`.
 String resolveUploadDirectory({
   required String home,
   required DateTime now,

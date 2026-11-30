@@ -14,7 +14,7 @@ void main() {
       () async {
         final storage = InMemorySecureStorage();
         await storage.write(
-          key: 'conduit.terminal_keyboard_actions.v1',
+          key: 'tunn.terminal_keyboard_actions.v1',
           value: 'escape,control,arrowDown',
         );
         final repository = ThemePreferencesRepository(storage);
@@ -40,7 +40,7 @@ void main() {
     test('appends built-in keys introduced after a layout was saved', () async {
       final storage = InMemorySecureStorage();
       await storage.write(
-        key: 'conduit.terminal_keyboard_actions.v1',
+        key: 'tunn.terminal_keyboard_actions.v1',
         value: '[{"id":"builtIn:escape","kind":"builtIn","action":"escape"}]',
       );
       final repository = ThemePreferencesRepository(storage);

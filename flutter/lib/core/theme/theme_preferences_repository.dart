@@ -31,18 +31,18 @@ class ThemePreferences {
 class ThemePreferencesRepository {
   const ThemePreferencesRepository(this._storage);
 
-  static const _themeModeKey = 'conduit.theme_mode.v1';
-  static const _paletteKey = 'conduit.palette.v1';
-  static const _terminalFontKey = 'conduit.terminal_font.v1';
-  static const _terminalFontSizeKey = 'conduit.terminal_font_size.v1';
+  static const _themeModeKey = 'tunn.theme_mode.v1';
+  static const _paletteKey = 'tunn.palette.v1';
+  static const _terminalFontKey = 'tunn.terminal_font.v1';
+  static const _terminalFontSizeKey = 'tunn.terminal_font_size.v1';
   static const _terminalKeyboardActionsKey =
-      'conduit.terminal_keyboard_actions.v1';
-  static const _terminalKeyboardRowsKey = 'conduit.terminal_keyboard_rows.v1';
+      'tunn.terminal_keyboard_actions.v1';
+  static const _terminalKeyboardRowsKey = 'tunn.terminal_keyboard_rows.v1';
   static const _terminalKeyboardSeenActionsKey =
-      'conduit.terminal_keyboard_seen_actions.v1';
-  static const _terminalSnippetsKey = 'conduit.terminal_snippets.v1';
-  static const _terminalMouseInputKey = 'conduit.terminal_mouse_input.v1';
-  static const _terminalEnterSequenceKey = 'conduit.terminal_enter_sequence.v1';
+      'tunn.terminal_keyboard_seen_actions.v1';
+  static const _terminalSnippetsKey = 'tunn.terminal_snippets.v1';
+  static const _terminalMouseInputKey = 'tunn.terminal_mouse_input.v1';
+  static const _terminalEnterSequenceKey = 'tunn.terminal_enter_sequence.v1';
 
   final FlutterSecureStorage _storage;
 

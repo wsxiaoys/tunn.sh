@@ -1944,7 +1944,7 @@ void main() {
           StubPrompt(decision: HostKeyDecision.trust),
         );
         await storage.write(
-          key: 'conduit.trusted_host_keys.v1',
+          key: 'tunn.trusted_host_keys.v1',
           value: jsonEncode([
             HostKeyRecord(
               host: 'bad',
@@ -1969,7 +1969,7 @@ void main() {
         expect(records.single.host, 'good');
         final persisted =
             jsonDecode(
-                  (await storage.read(key: 'conduit.trusted_host_keys.v1'))!,
+                  (await storage.read(key: 'tunn.trusted_host_keys.v1'))!,
                 )
                 as List<Object?>;
         expect(persisted, hasLength(1));
@@ -1981,7 +1981,7 @@ void main() {
       () async {
         final storage = InMemorySecureStorage();
         await storage.write(
-          key: 'conduit.trusted_host_keys.v1',
+          key: 'tunn.trusted_host_keys.v1',
           value: jsonEncode([
             HostKeyRecord(
               host: 'a',

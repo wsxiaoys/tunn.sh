@@ -5,7 +5,7 @@ enum SshAuthMethod { password, privateKey, hardwareKey, external }
 enum TmuxPrefixKey { controlB, controlA }
 
 const defaultTmuxPrefixKey = TmuxPrefixKey.controlB;
-const defaultTmuxSessionName = 'conduit';
+const defaultTmuxSessionName = 'tunn';
 
 bool _parseStartTmuxOnConnect(Map<String, Object?> json) {
   return json['startTmuxOnConnect'] as bool? ?? false;
@@ -273,7 +273,7 @@ class SavedHost {
   final String connectSnippetId;
 
   /// Remote directory for phone-file uploads. Empty means the default
-  /// `~/.conduit/uploads/<date>`; may be absolute or `~/`-relative.
+  /// `~/.cache/tunn.sh/uploads/<date>`; may be absolute or `~/`-relative.
   final String uploadDirectory;
 
   /// Age in days after which tunn.sh-uploaded files are deleted on the next

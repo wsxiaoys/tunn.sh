@@ -7,7 +7,7 @@ import 'package:flutter_secure_storage/flutter_secure_storage.dart';
 class SecureHostKeyVerifier implements HostKeyVerifier {
   SecureHostKeyVerifier(this._storage, this._prompt);
 
-  static const _trustedKeysKey = 'conduit.trusted_host_keys.v1';
+  static const _trustedKeysKey = 'tunn.trusted_host_keys.v1';
   static const _sha256AsciiHexFingerprintPrefix = 'MD5:53:48:41:32:35:36:3a';
 
   final FlutterSecureStorage _storage;

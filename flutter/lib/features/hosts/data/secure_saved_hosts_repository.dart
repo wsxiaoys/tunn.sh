@@ -8,9 +8,9 @@ import 'package:flutter_secure_storage/flutter_secure_storage.dart';
 class SecureSavedHostsRepository implements SavedHostsRepository {
   const SecureSavedHostsRepository(this._storage);
 
-  static const _hostsKey = 'conduit.saved_hosts.v1';
-  static const _sortModeKey = 'conduit.host_list_sort_mode.v1';
-  static const _manualOrderKey = 'conduit.host_list_manual_order.v1';
+  static const _hostsKey = 'tunn.saved_hosts.v1';
+  static const _sortModeKey = 'tunn.host_list_sort_mode.v1';
+  static const _manualOrderKey = 'tunn.host_list_manual_order.v1';
 
   final FlutterSecureStorage _storage;
 

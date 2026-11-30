@@ -431,10 +431,10 @@ class HostAdvancedSection extends StatelessWidget {
           controller: uploadDirectoryController,
           decoration: const InputDecoration(
             labelText: 'Upload directory',
-            hintText: '~/.conduit/uploads',
+            hintText: '~/.cache/tunn.sh/uploads',
             helperText:
                 'Where the key-row Upload key stores phone files. Empty uses '
-                '~/.conduit/uploads with one folder per day.',
+                '~/.cache/tunn.sh/uploads with one folder per day.',
             helperMaxLines: 3,
             prefixIcon: Icon(Icons.drive_folder_upload_outlined),
           ),
