@@ -22,6 +22,7 @@ import (
 	"github.com/hashicorp/yamux"
 
 	"tunn.sh/internal/interedge"
+	"tunn.sh/internal/netwin"
 	"tunn.sh/internal/proto"
 	"tunn.sh/internal/skill"
 	"tunn.sh/internal/store"
@@ -331,16 +332,25 @@ func (m *Mesh) kickDevice(key string) {
 	}
 }
 
+// yamuxConfig is the edge's node tunnel yamux configuration: the defaults plus
+// the raised stream window, so the node<->edge tunnel is not throttled to
+// window/RTT on a high-BDP link (see netwin). The node's dial-out client uses
+// the same window.
+func yamuxConfig() *yamux.Config {
+	cfg := yamux.DefaultConfig()
+	cfg.LogOutput = io.Discard
+	cfg.EnableKeepAlive = true
+	cfg.KeepAliveInterval = netwin.SessionKeepAlive
+	cfg.MaxStreamWindowSize = netwin.SessionStreamWindow
+	return cfg
+}
+
 // Serve runs a node tunnel on conn (the node's `tunn.sh` subsystem channel)
 // for the caller's key. publicIP is the node's observed TCP source IP at this
 // edge ("" when unknown); it is recorded on the node and its lease so a
 // peer-relay pick can detect co-located nodes. It returns when the tunnel ends.
 func (m *Mesh) Serve(conn io.ReadWriteCloser, key, publicIP string) error {
-	cfg := yamux.DefaultConfig()
-	cfg.LogOutput = io.Discard
-	cfg.EnableKeepAlive = true
-	cfg.KeepAliveInterval = 20 * time.Second
-	sess, err := yamux.Server(conn, cfg)
+	sess, err := yamux.Server(conn, yamuxConfig())
 	if err != nil {
 		return err
 	}
