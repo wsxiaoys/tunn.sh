@@ -584,6 +584,11 @@ func (r *runner) raceMode(ctx context.Context, p peer, allowRelay bool) (*winner
 	tlsx := r.tlsx
 
 	lan := candidatesOfType(p.cands, "host")
+	// Whether any LAN candidate is one the caller can actually reach on its own
+	// link (same subnet, or loopback for a same-host node). A node on another
+	// network still advertises its private host interfaces, so `lan` is almost
+	// always non-empty; only a local match justifies the head start below.
+	lanLocal := hasLocalLan(netiface.List(), lan)
 	for _, c := range orderCandidates(lan) {
 		r.launchProbe(ctx, c, "direct", ch, token, tlsx)
 	}
@@ -599,7 +604,12 @@ func (r *runner) raceMode(ctx context.Context, p peer, allowRelay bool) (*winner
 	}
 
 	go func() {
-		if len(lan) > 0 {
+		// Give the LAN candidates a head start only when one of them is on the
+		// caller's own link (see lanLocal). The probes were launched above
+		// either way, so a routed VLAN/VPN candidate can still win the race;
+		// waiting on a private address we cannot reach would just tax every
+		// remote dial before WAN punching / the relay can begin.
+		if lanLocal {
 			if !sleepCtx(ctx, r.headStart()) {
 				return
 			}
@@ -1267,14 +1277,42 @@ func orderCandidates(cands []proto.Candidate) []proto.Candidate {
 }
 
 func rank(local []netiface.Addr, c proto.Candidate) int {
-	ip, err := netip.ParseAddr(c.Host)
-	if err != nil {
-		return 2
-	}
-	if _, ok := netiface.SameSubnet(local, ip); ok {
+	if isLocalCandidate(local, c) {
 		return 0
 	}
+	if _, err := netip.ParseAddr(c.Host); err != nil {
+		return 2
+	}
 	return 1
+}
+
+// isLocalCandidate reports whether c is reachable over the caller's own link:
+// a loopback address (a same-host node, which netiface.List deliberately omits)
+// or a host sharing a subnet with one of the caller's interfaces. Such a
+// candidate is worth racing first, and — for `host` candidates — the LAN head
+// start; a private address in a different subnet is not (it can still answer
+// over a routed VLAN/VPN, just not via the local link).
+func isLocalCandidate(local []netiface.Addr, c proto.Candidate) bool {
+	ip, err := netip.ParseAddr(c.Host)
+	if err != nil {
+		return false
+	}
+	if ip.Unmap().IsLoopback() {
+		return true
+	}
+	_, ok := netiface.SameSubnet(local, ip)
+	return ok
+}
+
+// hasLocalLan reports whether any LAN (host) candidate is on the caller's own
+// link (see isLocalCandidate).
+func hasLocalLan(local []netiface.Addr, lan []proto.Candidate) bool {
+	for _, c := range lan {
+		if isLocalCandidate(local, c) {
+			return true
+		}
+	}
+	return false
 }
 
 // sleepCtx sleeps for d unless ctx ends first, reporting whether the full sleep
