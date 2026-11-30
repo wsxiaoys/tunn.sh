@@ -62,6 +62,7 @@ class RoomController extends ChangeNotifier {
     username: node.name,
     privateKey: _identity?.privateKeyPem ?? '',
     bastionHostId: roomRelayHostId,
+    nodeUploadDirectory: node.uploads,
   );
 
   /// Loads the persisted identity and relay, generating a keypair on the very

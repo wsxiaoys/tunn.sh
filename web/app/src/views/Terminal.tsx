@@ -6,7 +6,7 @@ import { getMux, type Mux, releaseMux } from "../net/mux";
 import { TermSession, type SysStats } from "../net/relay";
 import { Sftp } from "../net/sftp";
 import { runExec, type ExecResult } from "../net/exec";
-import { saveUpload, sweepUploads } from "../net/uploads";
+import { saveUpload, sweepUploads, uploadsRoot } from "../net/uploads";
 import type { Msg, Node } from "../proto/webproto";
 import { navigate, onLinkClick } from "../router";
 import { muxer } from "../shell";
@@ -479,14 +479,17 @@ export function Terminal(p: { name: string; room: Msg; device: Device; relay: st
     setUploading(true);
     try {
       const s = await sftp();
+      // The node resolves its own uploads dir (honouring XDG) and advertises it;
+      // fall back to the XDG data default for a node that reported none.
+      const root = uploadsRoot(node()?.uploads);
       for (const f of list) {
         const name = f.name || "pasted.png";
         setNote(`Sending ${name}…`);
-        const path = await saveUpload(s, f, (sent) => setNote(`Sending ${name}… ${Math.round((100 * sent) / (f.size || 1))}%`));
+        const path = await saveUpload(s, root, f, (sent) => setNote(`Sending ${name}… ${Math.round((100 * sent) / (f.size || 1))}%`));
         insertPath(path);
         setNote(`Attached ${name}`);
       }
-      void sweepUploads(s);
+      void sweepUploads(s, root);
     } catch (e) {
       setNote(`Couldn't send: ${(e as Error).message}`);
     } finally {

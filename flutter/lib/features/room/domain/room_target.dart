@@ -21,6 +21,7 @@ class RoomTarget {
     this.tmuxPrefixKey = defaultTmuxPrefixKey,
     this.bastionHostId = '',
     this.uploadDirectory = '',
+    this.nodeUploadDirectory = '',
     this.uploadCleanupDays,
   });
 
@@ -38,9 +39,15 @@ class RoomTarget {
   /// is unavailable. Empty means a direct connection.
   final String bastionHostId;
 
-  /// Remote directory for phone-file uploads. Empty means the default
-  /// `~/.cache/tunn.sh/uploads/<date>`; may be absolute or `~/`-relative.
+  /// Remote directory for phone-file uploads. Empty means the default (the
+  /// node-advertised uploads root, else `~/.local/share/tunn.sh/uploads/<date>`);
+  /// may be absolute or `~/`-relative.
   final String uploadDirectory;
+
+  /// The absolute uploads root the node advertised in its handshake (its
+  /// resolved XDG data dir), used when [uploadDirectory] is empty. Empty when
+  /// the node advertised none or this target has no advertised root.
+  final String nodeUploadDirectory;
 
   /// Age in days after which tunn.sh-uploaded files are deleted on the next
   /// upload. Null disables automatic cleanup (the default).
@@ -69,6 +76,7 @@ class RoomTarget {
     TmuxPrefixKey? tmuxPrefixKey,
     String? bastionHostId,
     String? uploadDirectory,
+    String? nodeUploadDirectory,
     int? uploadCleanupDays,
     bool clearUploadCleanupDays = false,
   }) {
@@ -85,6 +93,7 @@ class RoomTarget {
       tmuxPrefixKey: tmuxPrefixKey ?? this.tmuxPrefixKey,
       bastionHostId: bastionHostId ?? this.bastionHostId,
       uploadDirectory: uploadDirectory ?? this.uploadDirectory,
+      nodeUploadDirectory: nodeUploadDirectory ?? this.nodeUploadDirectory,
       uploadCleanupDays: clearUploadCleanupDays
           ? null
           : uploadCleanupDays ?? this.uploadCleanupDays,

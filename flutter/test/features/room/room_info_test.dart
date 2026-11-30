@@ -4,7 +4,8 @@ import 'package:flutter_test/flutter_test.dart';
 const _roomLine =
     '{"room":"ab12","self":"meng","admin":true,"nodes":['
     '{"name":"laptop","online":true,"platform":"darwin/arm64",'
-    '"note":"my laptop","host_key":"ssh-ed25519 AAAAC3 test","reachable":true},'
+    '"note":"my laptop","host_key":"ssh-ed25519 AAAAC3 test","reachable":true,'
+    '"uploads":"/Users/meng/.local/share/tunn.sh/uploads"},'
     '{"name":"gpu","online":false,"note":"build box","reachable":true}]}';
 
 void main() {
@@ -25,12 +26,14 @@ void main() {
       expect(laptop.note, 'my laptop');
       expect(laptop.hostKey, 'ssh-ed25519 AAAAC3 test');
       expect(laptop.reachable, isTrue);
+      expect(laptop.uploads, '/Users/meng/.local/share/tunn.sh/uploads');
 
       final gpu = info.nodes.last;
       expect(gpu.name, 'gpu');
       expect(gpu.online, isFalse);
       expect(gpu.platform, '');
       expect(gpu.hostKey, '');
+      expect(gpu.uploads, '');
     });
 
     test('skips a login banner printed before the JSON object', () {

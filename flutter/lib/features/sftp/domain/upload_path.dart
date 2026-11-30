@@ -1,9 +1,9 @@
 /// Pure helpers for building safe remote upload paths.
 library;
 
-/// Default remote directory (under the user's home) that uploads land in,
-/// with one dated subdirectory per day.
-const defaultUploadDirectoryName = '.cache/tunn.sh/uploads';
+/// Default remote directory (under the user's home) that uploads land in when
+/// the node advertises none, with one dated subdirectory per day.
+const defaultUploadDirectoryName = '.local/share/tunn.sh/uploads';
 
 /// Formats the dated subdirectory for an upload batch: `yyyy-mm-dd`.
 String uploadDateDirectory(DateTime now) {
@@ -14,18 +14,29 @@ String uploadDateDirectory(DateTime now) {
 
 /// Resolves the absolute remote upload directory for a host.
 ///
-/// [home] is the server-resolved home directory. A [custom] directory from
-/// host settings may be absolute, `~/`-relative, or home-relative; when
-/// absent, uploads go to `$home/.cache/tunn.sh/uploads/<yyyy-mm-dd>`.
+/// [home] is the server-resolved home directory. [nodeUploads] is the absolute
+/// uploads root the node advertised in its handshake, honoured so a node that
+/// overrides its own XDG data dir is followed (empty when it advertised none).
+/// A [custom] directory from host settings may be absolute, `~/`-relative, or
+/// home-relative.
+///
+/// Priority: [custom], then [nodeUploads], then the XDG data default
+/// `$home/.local/share/tunn.sh/uploads`. A dated subdirectory is appended to
+/// the [nodeUploads] or default root; an explicit [custom] is used as-is.
 String resolveUploadDirectory({
   required String home,
   required DateTime now,
   String? custom,
+  String nodeUploads = '',
 }) {
   final base = custom?.trim();
   final root = home.endsWith('/') ? home.substring(0, home.length - 1) : home;
   if (base == null || base.isEmpty) {
-    return '$root/$defaultUploadDirectoryName/${uploadDateDirectory(now)}';
+    final advertised = nodeUploads.trim();
+    final uploadRoot = advertised.isEmpty
+        ? '$root/$defaultUploadDirectoryName'
+        : _stripTrailingSlash(advertised);
+    return '$uploadRoot/${uploadDateDirectory(now)}';
   }
   if (base.startsWith('/')) {
     return _stripTrailingSlash(base);

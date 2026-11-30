@@ -139,6 +139,7 @@ class TerminalUploadController extends ChangeNotifier {
         home: home,
         now: _now(),
         custom: host.uploadDirectory,
+        nodeUploads: host.nodeUploadDirectory,
       );
       _destination = directory;
       await _ensureDirectory(session, directory);
