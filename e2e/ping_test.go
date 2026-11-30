@@ -30,13 +30,14 @@ type pingJSON struct {
 }
 
 type pingRoute struct {
-	Route   string  `json:"route"`
-	Status  string  `json:"status"`
-	Detail  string  `json:"detail"`
-	Count   int     `json:"count"`
-	MinMs   float64 `json:"min_ms"`
-	UpMbs   float64 `json:"up_mbs"`
-	DownMbs float64 `json:"down_mbs"`
+	Route     string  `json:"route"`
+	Status    string  `json:"status"`
+	Detail    string  `json:"detail"`
+	Count     int     `json:"count"`
+	MinMs     float64 `json:"min_ms"`
+	UpMbs     float64 `json:"up_mbs"`
+	DownMbs   float64 `json:"down_mbs"`
+	ConnectMs float64 `json:"connect_ms"`
 }
 
 // routeByName returns the route result with the given name.
@@ -86,6 +87,14 @@ func (m *directMesh) ping(home string, extra ...string) (pingJSON, result) {
 // independently of the direct ones.
 func (m *directMesh) pingShimHome(t *testing.T) string {
 	t.Helper()
+	return m.pingShimHomeCands(t, `[{"type":"host","host":"192.0.2.1","port":9}]`)
+}
+
+// pingShimHomeCands is pingShimHome with an explicit punch candidate list, so a
+// test can hand the caller several unreachable private host candidates ahead of
+// a working relay (the false-failure and stall this route used to have).
+func (m *directMesh) pingShimHomeCands(t *testing.T, candsJSON string) string {
+	t.Helper()
 	home := m.callerHome("")
 	cfgPath := filepath.Join(home, ".ssh", "config")
 	real, err := exec.LookPath("ssh")
@@ -96,8 +105,8 @@ func (m *directMesh) pingShimHome(t *testing.T) string {
 	if err != nil {
 		t.Fatal(err)
 	}
-	resp := fmt.Sprintf(`{"ok":true,"host_key":%q,"candidates":[{"type":"host","host":"192.0.2.1","port":9}]}`,
-		strings.TrimSpace(string(impostorPub)))
+	resp := fmt.Sprintf(`{"ok":true,"host_key":%q,"candidates":%s}`,
+		strings.TrimSpace(string(impostorPub)), candsJSON)
 	shim := "#!/bin/sh\n" +
 		"for a in \"$@\"; do\n" +
 		"  if [ \"$a\" = punch ]; then cat >/dev/null; printf '%s\\n' " + shQuote(resp) + "; exit 0; fi\n" +
@@ -182,5 +191,55 @@ func TestPingPeerRelay(t *testing.T) {
 	central, _ := pj.routeByName("central")
 	if central.Status != "ok" {
 		t.Fatalf("central = %+v; want ok", central)
+	}
+}
+
+// TestPingRacesUnreachableCandidates is the timing regression for the stall this
+// route used to have: three unreachable private host candidates ahead of a
+// working peer relay R and the central relay. The four routes still report, the
+// peer-relay and central routes answer, connect_ms is populated for every route
+// that attempted a session, and the whole run finishes far below the serial
+// 3 x 4s a one-candidate-at-a-time LAN loop would cost.
+func TestPingRacesUnreachableCandidates(t *testing.T) {
+	m := newDirectMesh(t, server.Config{})
+	rn := m.addRoomNode(t, "relay1")
+	m.startNode()
+	m.startRoomNode(t, rn)
+
+	home := m.pingShimHomeCands(t, `[`+
+		`{"type":"host","host":"192.0.2.1","port":9},`+
+		`{"type":"host","host":"192.0.2.2","port":9},`+
+		`{"type":"host","host":"192.0.2.3","port":9}]`)
+
+	start := time.Now()
+	pj, res := m.ping(home, "--count", "2")
+	elapsed := time.Since(start)
+	if res.code != 0 {
+		t.Fatalf("tunn ping: %+v\n%s", res, res.stderr)
+	}
+	if len(pj.Routes) != 4 {
+		t.Fatalf("routes = %d, want 4: %+v", len(pj.Routes), pj.Routes)
+	}
+
+	peer, ok := pj.routeByName("peer-relay")
+	if !ok || peer.Status != "ok" {
+		t.Fatalf("peer-relay = %+v; want ok (stderr: %s)", peer, res.stderr)
+	}
+	central, _ := pj.routeByName("central")
+	if central.Status != "ok" {
+		t.Fatalf("central = %+v; want ok", central)
+	}
+	// direct-lan dials the three unreachable hosts and fails, but must record
+	// how long that took; peer-relay and central, which connected, must record
+	// their handshake time too.
+	lan, _ := pj.routeByName("direct-lan")
+	if lan.Status != "failed" || lan.ConnectMs <= 0 {
+		t.Fatalf("direct-lan = %+v; want failed with connect_ms > 0", lan)
+	}
+	if peer.ConnectMs <= 0 || central.ConnectMs <= 0 {
+		t.Fatalf("peer/central connect_ms = %v/%v; want both > 0", peer.ConnectMs, central.ConnectMs)
+	}
+	if elapsed >= 9*time.Second {
+		t.Fatalf("tunn ping took %s; want well below the serial 3 x 4s candidate stall", elapsed)
 	}
 }

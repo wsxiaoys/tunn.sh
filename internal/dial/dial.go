@@ -86,9 +86,13 @@ const maxPeerRelays = 2
 
 const (
 	candidateDialTimeout = 4 * time.Second // one QUIC candidate: handshake + preface
-	prefaceTimeout       = 5 * time.Second // the direct-link preface exchange (rung 2)
-	punchTimeout         = 8 * time.Second // the punch signaling exchange (ssh)
-	relayStartTimeout    = 8 * time.Second // the relay's first byte (readiness)
+	// lanDialTimeout bounds one LAN (host-candidate) dial: a same-LAN peer
+	// answers in milliseconds, so a host candidate that does not is unreachable
+	// and waiting the full WAN timeout per candidate only stalls the route.
+	lanDialTimeout    = 1 * time.Second
+	prefaceTimeout    = 5 * time.Second // the direct-link preface exchange (rung 2)
+	punchTimeout      = 8 * time.Second // the punch signaling exchange (ssh)
+	relayStartTimeout = 8 * time.Second // the relay's first byte (readiness)
 	// stunGatherTimeout bounds the caller's STUN gather so a slow or
 	// unreachable STUN server never delays the LAN race for long: the caller
 	// punches with whatever mapping (if any) it has by then.
