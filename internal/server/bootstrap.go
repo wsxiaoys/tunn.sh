@@ -13,6 +13,8 @@ import (
 	"strings"
 	"sync"
 	"time"
+
+	"tunn.sh/internal/updatesig"
 )
 
 // Public is how clients reach tunn.sh ("tunn.sh" or "host:port").
@@ -51,7 +53,8 @@ func (p Public) SSH() string {
 // client is one `tunn` binary served to nodes.
 type client struct {
 	path     string
-	platform string // "darwin/arm64"
+	platform string             // "darwin/arm64"
+	sig      *updatesig.SigFile // optional <binary>.sig sidecar; nil when unsigned
 
 	mu   sync.Mutex
 	size int64
@@ -70,7 +73,7 @@ func newClientSet() *clientSet {
 	return &clientSet{byPlatform: map[string]*client{}}
 }
 
-func (cs *clientSet) add(platform, path string) {
+func (cs *clientSet) add(platform, path string, sig *updatesig.SigFile) {
 	if cs.byPlatform == nil {
 		cs.byPlatform = map[string]*client{}
 	}
@@ -78,12 +81,30 @@ func (cs *clientSet) add(platform, path string) {
 		cs.platforms = append(cs.platforms, platform)
 		sort.Strings(cs.platforms)
 	}
-	cs.byPlatform[platform] = &client{path: path, platform: platform}
+	cs.byPlatform[platform] = &client{path: path, platform: platform, sig: sig}
 }
 
 func (cs *clientSet) get(platform string) (*client, bool) {
 	c, ok := cs.byPlatform[platform]
 	return c, ok
+}
+
+// version is the monotonic release version of the client's signed sidecar, or
+// 0 when the binary is unsigned.
+func (c *client) version() uint64 {
+	if c.sig == nil {
+		return 0
+	}
+	return c.sig.Version
+}
+
+// signature is the base64 Ed25519 signature of the client's sidecar, or "" when
+// the binary is unsigned.
+func (c *client) signature() string {
+	if c.sig == nil {
+		return ""
+	}
+	return c.sig.Sig
 }
 
 func (cs *clientSet) empty() bool { return len(cs.byPlatform) == 0 }
@@ -92,28 +113,14 @@ func (cs *clientSet) list() string { return strings.Join(cs.platforms, ", ") }
 
 // parseClientName recognizes the release artifact names tunn-<os>-<arch>.
 func parseClientName(name string) (platform string, ok bool) {
-	if !strings.HasPrefix(name, "tunn-") {
-		return "", false
-	}
-	parts := strings.Split(strings.TrimPrefix(name, "tunn-"), "-")
-	if len(parts) != 2 {
-		return "", false
-	}
-	switch parts[0] {
-	case "linux", "darwin":
-	default:
-		return "", false
-	}
-	switch parts[1] {
-	case "amd64", "arm64":
-	default:
-		return "", false
-	}
-	return parts[0] + "/" + parts[1], true
+	return updatesig.PlatformForBinary(name)
 }
 
 // loadClientSet builds the set from a directory of tunn-<os>-<arch> files,
-// or from a single client binary for the server's own platform.
+// or from a single client binary for the server's own platform. An optional
+// <binary>.sig sidecar next to a binary (its offline Ed25519 signature) is
+// parsed and attached; a malformed sidecar is a startup error rather than a
+// silently unsigned build.
 func loadClientSet(clientPath, clientsDir string) (*clientSet, error) {
 	cs := newClientSet()
 	if clientsDir != "" {
@@ -129,7 +136,12 @@ func loadClientSet(clientPath, clientsDir string) (*clientSet, error) {
 			if !ok {
 				continue
 			}
-			cs.add(platform, filepath.Join(clientsDir, e.Name()))
+			path := filepath.Join(clientsDir, e.Name())
+			sig, err := loadSidecar(path)
+			if err != nil {
+				return nil, err
+			}
+			cs.add(platform, path, sig)
 		}
 		if cs.empty() {
 			return nil, fmt.Errorf("clients: no tunn-<os>-<arch> binaries in %s", clientsDir)
@@ -137,9 +149,31 @@ func loadClientSet(clientPath, clientsDir string) (*clientSet, error) {
 		return cs, nil
 	}
 	if clientPath != "" {
-		cs.add(runtime.GOOS+"/"+runtime.GOARCH, clientPath)
+		sig, err := loadSidecar(clientPath)
+		if err != nil {
+			return nil, err
+		}
+		cs.add(runtime.GOOS+"/"+runtime.GOARCH, clientPath, sig)
 	}
 	return cs, nil
+}
+
+// loadSidecar parses the optional <path>.sig file. It returns (nil, nil) when
+// the sidecar is absent (an unsigned build, e.g. a dev/local run), and an error
+// when it exists but cannot be parsed.
+func loadSidecar(path string) (*updatesig.SigFile, error) {
+	b, err := os.ReadFile(path + ".sig")
+	if err != nil {
+		if os.IsNotExist(err) {
+			return nil, nil
+		}
+		return nil, fmt.Errorf("clients: %s: %w", path+".sig", err)
+	}
+	sig, err := updatesig.Parse(b)
+	if err != nil {
+		return nil, fmt.Errorf("clients: %s: %w", path+".sig", err)
+	}
+	return &sig, nil
 }
 
 // sum returns the sha256 of the client binary, or "" if unavailable.

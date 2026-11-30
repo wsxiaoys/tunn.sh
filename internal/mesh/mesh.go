@@ -192,6 +192,12 @@ type Mesh struct {
 	// tests and non-server uses) simply omits Build from the welcome.
 	ClientSum func(platform string) (string, bool)
 
+	// ClientSig, when set, names the offline Ed25519 signature of the served
+	// client for a platform — the monotonic release version and the base64
+	// signature — so a node with trusted public keys can verify the update
+	// before it replaces itself. Nil omits both from the welcome.
+	ClientSig func(platform string) (version uint64, sig string, ok bool)
+
 	// SessionRate caps each session's node stream, both directions sharing
 	// one token bucket, in bytes per second once SessionBurst bytes are
 	// spent; 0 = no limit.
@@ -397,13 +403,20 @@ func (m *Mesh) Serve(conn io.ReadWriteCloser, key, publicIP string) error {
 	n.setCandidates(cleanCandidates(hello.Candidates))
 	n.setNAT(cleanNAT(hello.NAT))
 	build := ""
+	var buildVersion uint64
+	var buildSig string
 	if m.ClientSum != nil {
 		build, _ = m.ClientSum(n.Platform)
+	}
+	if m.ClientSig != nil {
+		buildVersion, buildSig, _ = m.ClientSig(n.Platform)
 	}
 	if err := ctrl.Send(proto.Msg{
 		Type: proto.TypeWelcome, Version: proto.Version,
 		Room: room.ID, Name: mem.Name, Reachable: mem.Reachable,
 		Build:          build,
+		BuildVersion:   buildVersion,
+		BuildSig:       buildSig,
 		Skill:          skill.Markdown(room.ID),
 		AuthorizedKeys: CallerKeys(room, mem),
 	}); err != nil {

@@ -158,6 +158,22 @@ func TestWelcomeCarriesClientBuild(t *testing.T) {
 	}
 }
 
+// The welcome also carries the served build's offline Ed25519 signature (version
+// + base64 sig) so a node with trusted keys can verify the update.
+func TestWelcomeCarriesClientSignature(t *testing.T) {
+	f := newFixture(t)
+	f.m.ClientSig = func(platform string) (uint64, string, bool) {
+		if platform == "linux/amd64" {
+			return 42, "c2ln", true
+		}
+		return 0, "", false
+	}
+	w := connectNode(t, f.m, f.mac).w
+	if w.BuildVersion != 42 || w.BuildSig != "c2ln" {
+		t.Fatalf("welcome signature: version=%d sig=%q, want 42/c2ln", w.BuildVersion, w.BuildSig)
+	}
+}
+
 func TestWelcomeAndCallerKeys(t *testing.T) {
 	f := newFixture(t)
 	gpu := connectNode(t, f.m, f.gpu)

@@ -28,7 +28,7 @@ func TestBootstrapScript(t *testing.T) {
 	bin := filepath.Join(dir, "tunn-linux-amd64")
 	os.WriteFile(bin, []byte("bin"), 0o755)
 	cs := newClientSet()
-	cs.add("linux/amd64", bin)
+	cs.add("linux/amd64", bin, nil)
 	s := bootstrapScript(ParsePublic("example.com:2222"), cs, connectOpts{})
 	for _, want := range []string{
 		`'linux/amd64') sum=` + cs.byPlatform["linux/amd64"].sum(),
@@ -54,7 +54,7 @@ func TestBootstrapScript(t *testing.T) {
 	if fg := bootstrapScript(ParsePublic("example.com:2222"), cs, connectOpts{foreground: true}); !strings.Contains(fg, `exec "$bin" daemon --relay`) {
 		t.Errorf("foreground script should exec daemon:\n%s", fg)
 	}
-	cs.add("darwin/arm64", bin)
+	cs.add("darwin/arm64", bin, nil)
 	multi := bootstrapScript(ParsePublic("example.com:2222"), cs, connectOpts{})
 	for _, want := range []string{
 		`'darwin/arm64') sum=`, `'linux/amd64') sum=`,
@@ -182,7 +182,7 @@ func TestBootstrapStableInstall(t *testing.T) {
 	}
 	cs := newClientSet()
 	platform := runtime.GOOS + "/" + runtime.GOARCH
-	cs.add(platform, clientBin)
+	cs.add(platform, clientBin, nil)
 
 	cache := filepath.Join(dir, "cache")
 	if err := os.MkdirAll(cache, 0o755); err != nil {
@@ -249,7 +249,7 @@ func TestBootstrapShellQuoting(t *testing.T) {
 	bin := filepath.Join(dir, "tunn-x")
 	os.WriteFile(bin, []byte("bin"), 0o755)
 	cs := newClientSet()
-	cs.add("linux/amd64", bin)
+	cs.add("linux/amd64", bin, nil)
 	for _, shell := range []string{"herdr", `herdr --session "a b"`, `it's $HOME; echo pwned`, "`id`"} {
 		script := bootstrapScript(ParsePublic("tunn.sh"), cs, connectOpts{shell: shell})
 		var last string
