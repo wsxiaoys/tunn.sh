@@ -5,6 +5,7 @@ import (
 	"context"
 	"fmt"
 	"io"
+	"net/netip"
 	"os"
 	"path/filepath"
 	"strings"
@@ -238,6 +239,93 @@ func TestRaceUsesWanWindowWhenPunchable(t *testing.T) {
 		}
 	case <-time.After(time.Second):
 		t.Fatal("relay was never started")
+	}
+}
+
+// TestRaceSkipsHeadStartWithoutLocalLan: a node on another network still
+// advertises private host addresses, but none shares a subnet with the caller,
+// so the race must not spend the head start before escalating to the relay.
+func TestRaceSkipsHeadStartWithoutLocalLan(t *testing.T) {
+	r := &runner{cfg: Config{Target: "x", HeadStart: 300 * time.Millisecond}, count: newCounter()}
+	relayCh := make(chan struct{}, 1)
+	r.cfg.startRelayFn = func(context.Context, chan<- *winner) { relayCh <- struct{}{} }
+
+	// A private address that cannot share a subnet with any real interface.
+	p := peer{cands: []proto.Candidate{{Type: "host", Host: "192.0.2.1", Port: 9}}}
+	ctx, cancel := context.WithTimeout(context.Background(), 2*time.Second)
+	defer cancel()
+	start := time.Now()
+	go func() { _, _ = r.race(ctx, p) }()
+	select {
+	case <-relayCh:
+		if d := time.Since(start); d > 100*time.Millisecond {
+			t.Errorf("relay started after %s; a non-local LAN candidate must not get the 300ms head start", d)
+		}
+	case <-time.After(time.Second):
+		t.Fatal("relay was never started")
+	}
+}
+
+// TestRaceKeepsHeadStartForLocalLan: a loopback (same-host) host candidate, and
+// any candidate on a local subnet, keep the full head start so a reachable LAN
+// path wins the race before the relay is ever started.
+func TestRaceKeepsHeadStartForLocalLan(t *testing.T) {
+	hosts := []string{"127.0.0.1"}
+	if local := netiface.List(); len(local) > 0 {
+		hosts = append(hosts, local[0].IP.String())
+	}
+	for _, host := range hosts {
+		t.Run(host, func(t *testing.T) {
+			r := &runner{cfg: Config{Target: "x", HeadStart: 300 * time.Millisecond}, count: newCounter()}
+			relayCh := make(chan struct{}, 1)
+			r.cfg.startRelayFn = func(context.Context, chan<- *winner) { relayCh <- struct{}{} }
+
+			p := peer{cands: []proto.Candidate{{Type: "host", Host: host, Port: 9}}}
+			ctx, cancel := context.WithTimeout(context.Background(), 2*time.Second)
+			defer cancel()
+			start := time.Now()
+			go func() { _, _ = r.race(ctx, p) }()
+			select {
+			case <-relayCh:
+				if d := time.Since(start); d < 250*time.Millisecond {
+					t.Errorf("relay started after %s; a local LAN candidate should get the full 300ms head start", d)
+				}
+			case <-time.After(time.Second):
+				t.Fatal("relay was never started")
+			}
+		})
+	}
+}
+
+// TestIsLocalCandidate: loopback counts as local even though netiface.List omits
+// it, a same-subnet address counts, and an off-subnet private address does not.
+func TestIsLocalCandidate(t *testing.T) {
+	local := []netiface.Addr{{
+		IP:     netip.MustParseAddr("192.168.1.10"),
+		Prefix: netip.MustParsePrefix("192.168.1.0/24"),
+	}}
+	cases := []struct {
+		host string
+		want bool
+	}{
+		{"127.0.0.1", true},
+		{"::1", true},
+		{"192.168.1.50", true},
+		{"192.0.2.1", false},
+		{"10.9.9.9", false},
+		{"not-an-ip", false},
+	}
+	for _, tc := range cases {
+		got := isLocalCandidate(local, proto.Candidate{Type: "host", Host: tc.host, Port: 9})
+		if got != tc.want {
+			t.Errorf("isLocalCandidate(%q) = %v, want %v", tc.host, got, tc.want)
+		}
+	}
+	if !hasLocalLan(local, []proto.Candidate{{Type: "host", Host: "192.0.2.1"}, {Type: "host", Host: "::1"}}) {
+		t.Error("hasLocalLan missed a loopback candidate in the set")
+	}
+	if hasLocalLan(local, []proto.Candidate{{Type: "host", Host: "192.0.2.1"}}) {
+		t.Error("hasLocalLan reported a local match for an off-subnet address")
 	}
 }
 

@@ -57,7 +57,7 @@ func newPeerRelayRunner(t *testing.T, cfg Config, tr RelayTransport) *runner {
 	if err != nil {
 		t.Fatal(err)
 	}
-	r := &runner{cfg: cfg, transport: tr, port: "22", pc: pc, count: newCounter()}
+	r := &runner{cfg: cfg, transport: tr, port: "22", pc: pc, count: newCounter(), upgradeKick: make(chan struct{}, 1)}
 	r.tr = &quic.Transport{Conn: pc}
 	ctx, cancel := context.WithCancel(context.Background())
 	r.stunCh = make(chan datagram, 32)
