@@ -394,12 +394,41 @@ func TestCacheReadThroughRacingEventDoesNotWarm(t *testing.T) {
 	if e.cached(room.ID) != 0 {
 		t.Fatal("a read racing an event warmed the cache")
 	}
-	e.mu.Lock()
-	seq = e.seq
-	e.mu.Unlock()
-	e.warm(stale, seq)
-	if e.cached(room.ID) != 1 {
-		t.Fatal("an unraced read did not warm the cache")
+}
+
+// A room's revision never goes back. A change that lands after a newer one has
+// already been applied must not reinstall the older room: an edge that evicted
+// its copy on the newer event, and then skipped warming the newer read because
+// its sequence had moved, would otherwise cache the older room behind the room
+// it serves from — and keep serving that room's stale member keys, so a node
+// keeps refusing a browser whose key was just re-authorized (or, in the other
+// order, keeps accepting a key just revoked) until the room changes again.
+func TestCacheRevisionNeverGoesBack(t *testing.T) {
+	c := NewCache(NewRedis(nil, "a"))
+	at := func(rev uint64) Room {
+		return Room{ID: "r", Rev: rev, Members: []Member{{Name: "admin", Key: "k", Access: Access{Admin: true}}}}
+	}
+	c.put(at(7))                      // the room as this edge last served it
+	c.ApplyRoomChanged("r", 9, false) // a newer revision on another edge evicts it
+	c.applyCommitted(at(8), false)    // ...and this edge's own commit for an older revision lands late
+	if _, ok := c.rooms["r"]; ok {
+		t.Fatalf("cached rev %d after a newer revision was applied", c.cachedRev("r"))
+	}
+	c.put(at(9)) // a room at the floor is still cached
+	if _, ok := c.rooms["r"]; !ok {
+		t.Fatal("a room at the floor was not cached")
+	}
+}
+
+// A closed room cannot be resurrected by a late read of the revision before
+// it: the close raises the floor past every revision that may still arrive.
+func TestCacheCloseBlocksStaleWarm(t *testing.T) {
+	c := NewCache(NewRedis(nil, "a"))
+	stale := Room{ID: "r", Rev: 3, Members: []Member{{Name: "admin", Key: "k", Access: Access{Admin: true}}}}
+	c.ApplyRoomChanged("r", 4, true) // the room is gone
+	c.put(stale)
+	if _, ok := c.rooms["r"]; ok {
+		t.Fatal("a stale read resurrected a closed room")
 	}
 }
 

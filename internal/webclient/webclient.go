@@ -170,6 +170,21 @@ func (t *Terminal) pump() {
 	}()
 }
 
+// ErrNoise marks an Open that failed at the Noise handshake: the node did not
+// complete it — it refused the browser's key (a browser key the node has not
+// authorized, or has not yet learned after a just-authorized key propagated) or
+// closed the stream mid-handshake. A caller may retry such an open; the node
+// accepts a key only once its key set has caught up.
+var ErrNoise = errors.New("noise handshake with the node")
+
+// noiseErr tags the Noise-step failure with ErrNoise while keeping the cause.
+type noiseErr struct{ cause error }
+
+func (e noiseErr) Error() string { return e.cause.Error() }
+func (e noiseErr) Unwrap() error { return e.cause }
+
+func (e noiseErr) Is(target error) bool { return target == ErrNoise }
+
 // Open opens a web terminal on node, whose host key (authorized_keys form,
 // from the room snapshot) is the pinned Noise responder key.
 func (d Device) Open(ctx context.Context, node, hostKey string, size webproto.Size) (*Terminal, error) {
@@ -187,36 +202,36 @@ func (d Device) Open(ctx context.Context, node, hostKey string, size webproto.Si
 	}
 	c, err := d.dial(ctx, webproto.PathStream)
 	if err != nil {
-		return nil, err
+		return nil, fmt.Errorf("open: dial: %w", err)
 	}
 	if err := d.signIn(ctx, c, "", ""); err != nil {
 		c.CloseNow()
-		return nil, err
+		return nil, fmt.Errorf("open: signin: %w", err)
 	}
 	if err := wsjson.Write(ctx, c, webproto.Msg{Type: webproto.TypeOpen, Node: node}); err != nil {
 		c.CloseNow()
-		return nil, err
+		return nil, fmt.Errorf("open: request: %w", err)
 	}
 	m, err := read(ctx, c)
 	if err != nil {
 		c.CloseNow()
-		return nil, err
+		return nil, fmt.Errorf("open: ready: %w", err)
 	}
 	if m.Type != webproto.TypeReady {
 		c.CloseNow()
-		return nil, errors.New("expected ready")
+		return nil, fmt.Errorf("open: ready: expected ready, got %q", m.Type)
 	}
 	nc := websocket.NetConn(context.Background(), c, websocket.MessageBinary)
 	conn, err := webnoise.Dial(nc, kp, peer)
 	if err != nil {
 		nc.Close()
-		return nil, err
+		return nil, fmt.Errorf("open: noise: %w", noiseErr{err})
 	}
 	// Every web terminal is a nested yamux session: FrameMux first, then one
 	// yamux stream per logical stream. The node refuses anything else.
 	if err := conn.WriteFrame(webproto.FrameMux, nil); err != nil {
 		nc.Close()
-		return nil, err
+		return nil, fmt.Errorf("open: mux: %w", err)
 	}
 	cfg := yamux.DefaultConfig()
 	cfg.LogOutput = io.Discard
@@ -224,17 +239,17 @@ func (d Device) Open(ctx context.Context, node, hostKey string, size webproto.Si
 	sess, err := yamux.Client(&webproto.ByteStream{FC: conn}, cfg)
 	if err != nil {
 		nc.Close()
-		return nil, err
+		return nil, fmt.Errorf("open: session: %w", err)
 	}
 	stream, err := sess.OpenStream()
 	if err != nil {
 		nc.Close()
-		return nil, err
+		return nil, fmt.Errorf("open: stream: %w", err)
 	}
 	t := &Terminal{fc: &webproto.StreamFrames{RW: stream}, ws: c, nc: nc}
 	if err := t.WriteFrame(webproto.FrameOpen, webproto.EncodeSize(size)); err != nil {
 		nc.Close()
-		return nil, err
+		return nil, fmt.Errorf("open: size: %w", err)
 	}
 	t.pump()
 	return t, nil
