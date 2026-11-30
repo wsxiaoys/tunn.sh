@@ -123,20 +123,25 @@ func (c *ticketCache) Get(string) (*tls.ClientSessionState, bool) {
 	return cs, true
 }
 
-// Put implements tls.ClientSessionCache. A nil cs evicts the entry (the stdlib
-// does this when a session is known-dead); otherwise the given state is
-// serialized over this key. The sessionKey argument is ignored, like Get.
+// Put implements tls.ClientSessionCache. A non-nil cs is serialized over this
+// key; a nil cs is intentionally ignored. Go's crypto/tls calls Put(key, nil)
+// optimistically before sending a TLS 1.3 ClientHello (single-use ticket
+// eviction), which in tunn.sh would let an unreachable racing candidate (such
+// as a remote node's private LAN IP) or a fast-closing 0-RTT ping wipe the
+// on-disk ticket and force every other run back to 1-RTT. If a node restarts
+// and rotates its ticket key, 0-RTT is rejected, earlyLink falls back to 1-RTT,
+// and the server's fresh NewSessionTicket immediately overwrites the stale
+// entry via Put(key, newCS). The sessionKey argument is ignored, like Get.
 func (c *ticketCache) Put(_ string, cs *tls.ClientSessionState) {
-	f := c.load()
-	e, ok := encodeTicket(cs)
-	switch {
-	case cs == nil:
-		delete(f.Entries, c.key)
-	case !ok:
+	if cs == nil {
 		return
-	default:
-		f.Entries[c.key] = e
 	}
+	e, ok := encodeTicket(cs)
+	if !ok {
+		return
+	}
+	f := c.load()
+	f.Entries[c.key] = e
 	c.save(f)
 }
 
