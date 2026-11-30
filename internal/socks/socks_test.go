@@ -1,0 +1,729 @@
+package socks
+
+import (
+	"bytes"
+	"context"
+	"crypto/ed25519"
+	"crypto/rand"
+	"encoding/binary"
+	"errors"
+	"io"
+	"net"
+	"strconv"
+	"strings"
+	"sync"
+	"testing"
+	"time"
+
+	"golang.org/x/crypto/ssh"
+
+	"tunn.sh/internal/dial"
+	"tunn.sh/internal/proto"
+)
+
+// ── test scaffolding ────────────────────────────────────────────────────────
+
+// testSigner is the caller's key: the app's Ed25519 identity, here ephemeral.
+func testSigner(t *testing.T) ssh.Signer {
+	t.Helper()
+	_, priv, err := ed25519.GenerateKey(rand.Reader)
+	if err != nil {
+		t.Fatal(err)
+	}
+	s, err := ssh.NewSignerFromKey(priv)
+	if err != nil {
+		t.Fatal(err)
+	}
+	return s
+}
+
+// fakeNode stands in for a node's inner sshd (internal/node): it authorizes one
+// caller key, pins its own host key, and serves every direct-tcpip channel by
+// dialing the requested loopback address on the node's behalf. It records each
+// connection and each channel target so a test can assert pooling and routing.
+type fakeNode struct {
+	addr        string
+	hostKeyLine string
+
+	mu       sync.Mutex
+	conns    map[net.Conn]struct{}
+	accepted int
+	targets  []string
+}
+
+func startFakeNode(t *testing.T, authorized ssh.PublicKey) *fakeNode {
+	t.Helper()
+	_, priv, err := ed25519.GenerateKey(rand.Reader)
+	if err != nil {
+		t.Fatal(err)
+	}
+	signer, err := ssh.NewSignerFromKey(priv)
+	if err != nil {
+		t.Fatal(err)
+	}
+	cfg := &ssh.ServerConfig{
+		ServerVersion: "SSH-2.0-fake-node",
+		PublicKeyCallback: func(_ ssh.ConnMetadata, key ssh.PublicKey) (*ssh.Permissions, error) {
+			if !bytes.Equal(key.Marshal(), authorized.Marshal()) {
+				return nil, errors.New("key not authorized for this node")
+			}
+			return nil, nil
+		},
+	}
+	cfg.AddHostKey(signer)
+	ln, err := net.Listen("tcp", "127.0.0.1:0")
+	if err != nil {
+		t.Fatal(err)
+	}
+	fn := &fakeNode{
+		addr:        ln.Addr().String(),
+		hostKeyLine: strings.TrimSpace(string(ssh.MarshalAuthorizedKey(signer.PublicKey()))),
+		conns:       map[net.Conn]struct{}{},
+	}
+	t.Cleanup(func() { _ = ln.Close() })
+	go func() {
+		for {
+			c, err := ln.Accept()
+			if err != nil {
+				return
+			}
+			fn.track(c)
+			go fn.serve(c, cfg)
+		}
+	}()
+	return fn
+}
+
+func (fn *fakeNode) serve(c net.Conn, cfg *ssh.ServerConfig) {
+	sc, chans, reqs, err := ssh.NewServerConn(c, cfg)
+	if err != nil {
+		fn.untrack(c)
+		_ = c.Close()
+		return
+	}
+	defer sc.Close()
+	defer fn.untrack(c)
+	go ssh.DiscardRequests(reqs)
+	for nc := range chans {
+		if nc.ChannelType() != "direct-tcpip" {
+			_ = nc.Reject(ssh.UnknownChannelType, "unsupported")
+			continue
+		}
+		var d struct {
+			Host     string
+			Port     uint32
+			OrigHost string
+			OrigPort uint32
+		}
+		if err := ssh.Unmarshal(nc.ExtraData(), &d); err != nil {
+			_ = nc.Reject(ssh.ConnectionFailed, "bad direct-tcpip payload")
+			continue
+		}
+		target := net.JoinHostPort(d.Host, strconv.Itoa(int(d.Port)))
+		ch, creqs, err := nc.Accept()
+		if err != nil {
+			continue
+		}
+		go ssh.DiscardRequests(creqs)
+		fn.record(target)
+		backend, err := net.DialTimeout("tcp", target, 5*time.Second)
+		if err != nil {
+			_ = ch.Close()
+			continue
+		}
+		spliceChannel(ch, backend)
+	}
+}
+
+func (fn *fakeNode) track(c net.Conn) {
+	fn.mu.Lock()
+	defer fn.mu.Unlock()
+	fn.conns[c] = struct{}{}
+	fn.accepted++
+}
+
+func (fn *fakeNode) untrack(c net.Conn) {
+	fn.mu.Lock()
+	defer fn.mu.Unlock()
+	delete(fn.conns, c)
+}
+
+func (fn *fakeNode) record(target string) {
+	fn.mu.Lock()
+	defer fn.mu.Unlock()
+	fn.targets = append(fn.targets, target)
+}
+
+// liveConns is how many SSH connections the node currently holds.
+func (fn *fakeNode) liveConns() int {
+	fn.mu.Lock()
+	defer fn.mu.Unlock()
+	return len(fn.conns)
+}
+
+// accepts is how many SSH connections the node has accepted in total.
+func (fn *fakeNode) accepts() int {
+	fn.mu.Lock()
+	defer fn.mu.Unlock()
+	return fn.accepted
+}
+
+// waitLiveConns waits for the node to notice that its connections went away:
+// the peer's teardown is asynchronous, so a closed client is only observable
+// here once the node's read loop ends.
+func waitLiveConns(t *testing.T, fn *fakeNode, want int) {
+	t.Helper()
+	deadline := time.Now().Add(2 * time.Second)
+	for {
+		if fn.liveConns() == want {
+			return
+		}
+		if time.Now().After(deadline) {
+			t.Fatalf("node holds %d connections after 2s, want %d", fn.liveConns(), want)
+		}
+		time.Sleep(5 * time.Millisecond)
+	}
+}
+
+// channels is the loopback target of every direct-tcpip channel opened.
+func (fn *fakeNode) channels() []string {
+	fn.mu.Lock()
+	defer fn.mu.Unlock()
+	return append([]string(nil), fn.targets...)
+}
+
+// kill drops every live SSH connection, standing in for a path the network
+// tore down while the app was backgrounded.
+func (fn *fakeNode) kill() {
+	fn.mu.Lock()
+	conns := make([]net.Conn, 0, len(fn.conns))
+	for c := range fn.conns {
+		conns = append(conns, c)
+	}
+	fn.mu.Unlock()
+	for _, c := range conns {
+		_ = c.Close()
+	}
+}
+
+// fakeTransport is the relay leg the dial engine races: its punch offers no
+// candidates (so the race goes straight to the relay) and its fallback stream
+// dials the fake node, exactly as the real relay's direct-tcpip would.
+type fakeTransport struct {
+	nodeAddr string
+
+	mu    sync.Mutex
+	dials int
+}
+
+func (f *fakeTransport) StartPunch(context.Context) (dial.RelayPunch, error) {
+	return fakePunch{}, nil
+}
+
+func (f *fakeTransport) DialRelay(context.Context) (dial.Duplex, error) {
+	f.mu.Lock()
+	f.dials++
+	f.mu.Unlock()
+	c, err := net.Dial("tcp", f.nodeAddr)
+	if err != nil {
+		return nil, err
+	}
+	return c.(*net.TCPConn), nil
+}
+
+func (f *fakeTransport) Relay(context.Context, proto.RelayReq) (proto.RelayResp, error) {
+	return proto.RelayResp{Error: "no peer relay available"}, nil
+}
+
+// dials counts the fallback streams opened, i.e. the node dials.
+func (f *fakeTransport) dialsDone() int {
+	f.mu.Lock()
+	defer f.mu.Unlock()
+	return f.dials
+}
+
+type fakePunch struct{}
+
+func (fakePunch) Exchange(proto.PunchReq) (proto.PunchResp, error) {
+	return proto.PunchResp{OK: false, Error: "no direct link"}, nil
+}
+func (fakePunch) Close() error { return nil }
+
+// routeRelay points the dial engine at a fake node through a fake relay, so the
+// package's real dial path (net.Pipe → dial.Run → SSH handshake) runs with no
+// network.
+func routeRelay(t *testing.T, nodeAddr string) *fakeTransport {
+	t.Helper()
+	ft := &fakeTransport{nodeAddr: nodeAddr}
+	old := newTransport
+	newTransport = func(dial.RelayClientConfig) dial.RelayTransport { return ft }
+	t.Cleanup(func() { newTransport = old })
+	return ft
+}
+
+// startSocks starts a proxy whose traffic is routed through the fake relay and
+// which authenticates to the nodes with signer (the key a fake node must have
+// authorized). A loopback Relay keeps the dial engine from waiting on a STUN
+// gather it never performs.
+func startSocks(t *testing.T, signer ssh.Signer, nodes []NodeEntry) *Server {
+	t.Helper()
+	s, err := Start(Config{
+		Relay: "127.0.0.1:2222", User: "tunn",
+		Signer: signer, Nodes: nodes,
+	})
+	if err != nil {
+		t.Fatalf("Start: %v", err)
+	}
+	t.Cleanup(func() { _ = s.Close() })
+	return s
+}
+
+// startEcho runs a loopback echo server: the stand-in for an app on a node and
+// for an arbitrary internet host.
+func startEcho(t *testing.T) string {
+	t.Helper()
+	ln, err := net.Listen("tcp", "127.0.0.1:0")
+	if err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(func() { _ = ln.Close() })
+	go func() {
+		for {
+			c, err := ln.Accept()
+			if err != nil {
+				return
+			}
+			go func() {
+				_, _ = io.Copy(c, c)
+				_ = c.Close()
+			}()
+		}
+	}()
+	return ln.Addr().String()
+}
+
+// spliceChannel pipes an ssh channel to a node-side TCP connection the way
+// internal/node's forward does.
+func spliceChannel(ch ssh.Channel, c net.Conn) {
+	done := make(chan struct{})
+	go func() {
+		defer close(done)
+		_, _ = io.Copy(c, ch)
+		if tc, ok := c.(*net.TCPConn); ok {
+			_ = tc.CloseWrite()
+		}
+	}()
+	_, _ = io.Copy(ch, c)
+	_ = ch.CloseWrite()
+	<-done
+	_ = ch.Close()
+	_ = c.Close()
+}
+
+// ── SOCKS5 client helpers ───────────────────────────────────────────────────
+
+func readFull(t *testing.T, c net.Conn, n int) []byte {
+	t.Helper()
+	b := make([]byte, n)
+	if _, err := io.ReadFull(c, b); err != nil {
+		t.Fatalf("read %d bytes: %v", n, err)
+	}
+	return b
+}
+
+// greet sends the RFC 1928 method list and returns the method the server chose.
+func greet(t *testing.T, addr string, methods ...byte) (net.Conn, byte) {
+	t.Helper()
+	c, err := net.Dial("tcp", addr)
+	if err != nil {
+		t.Fatalf("dial proxy: %v", err)
+	}
+	t.Cleanup(func() { _ = c.Close() })
+	_ = c.SetDeadline(time.Now().Add(10 * time.Second))
+	if _, err := c.Write(append([]byte{socksVersion, byte(len(methods))}, methods...)); err != nil {
+		t.Fatalf("write greeting: %v", err)
+	}
+	rep := readFull(t, c, 2)
+	if rep[0] != socksVersion {
+		t.Fatalf("greeting version = %#x, want 0x05", rep[0])
+	}
+	return c, rep[1]
+}
+
+// authenticate sends RFC 1929 credentials and returns the status byte.
+func authenticate(t *testing.T, c net.Conn, user, pass string) byte {
+	t.Helper()
+	buf := []byte{authVersion, byte(len(user))}
+	buf = append(buf, user...)
+	buf = append(buf, byte(len(pass)))
+	buf = append(buf, pass...)
+	if _, err := c.Write(buf); err != nil {
+		t.Fatalf("write auth: %v", err)
+	}
+	rep := readFull(t, c, 2)
+	if rep[0] != authVersion {
+		t.Fatalf("auth version = %#x, want 0x01", rep[0])
+	}
+	return rep[1]
+}
+
+// connect sends a CONNECT for host:port and returns the SOCKS5 reply code.
+func connect(t *testing.T, c net.Conn, host string, port int) byte {
+	t.Helper()
+	req := []byte{socksVersion, cmdConnect, 0x00}
+	if ip := net.ParseIP(host); ip != nil && ip.To4() != nil {
+		req = append(req, atypIPv4)
+		req = append(req, ip.To4()...)
+	} else {
+		req = append(req, atypDomain, byte(len(host)))
+		req = append(req, host...)
+	}
+	var p [2]byte
+	binary.BigEndian.PutUint16(p[:], uint16(port))
+	req = append(req, p[:]...)
+	if _, err := c.Write(req); err != nil {
+		t.Fatalf("write connect: %v", err)
+	}
+	rep := readFull(t, c, 10)
+	if rep[0] != socksVersion {
+		t.Fatalf("reply version = %#x, want 0x05", rep[0])
+	}
+	if rep[1] != repSuccess {
+		// The server closes a failed request; the caller only wants the code.
+		_ = c.SetDeadline(time.Now())
+	}
+	return rep[1]
+}
+
+// via is the whole client side: connect to the proxy, authenticate with its
+// per-start credentials, and request host:port.
+func via(t *testing.T, s *Server, host string, port int) (net.Conn, byte) {
+	t.Helper()
+	c, method := greet(t, s.Addr(), methodUserPass, methodNoAuth)
+	if method != methodUserPass {
+		t.Fatalf("server chose method %#x, want 0x02", method)
+	}
+	if st := authenticate(t, c, s.Username(), s.Password()); st != 0x00 {
+		t.Fatalf("auth status = %#x, want 0x00", st)
+	}
+	return c, connect(t, c, host, port)
+}
+
+// echoVia opens host:port through the proxy, writes want and reads the echo
+// back.
+func echoVia(t *testing.T, s *Server, host string, port int, want string) {
+	t.Helper()
+	c, rep := via(t, s, host, port)
+	if rep != repSuccess {
+		t.Fatalf("CONNECT %s:%d reply = %#x, want 0x00", host, port, rep)
+	}
+	if _, err := c.Write([]byte(want)); err != nil {
+		t.Fatalf("write payload: %v", err)
+	}
+	if err := c.(*net.TCPConn).CloseWrite(); err != nil {
+		t.Fatalf("CloseWrite: %v", err)
+	}
+	got, err := io.ReadAll(c)
+	if err != nil {
+		t.Fatalf("read payload: %v", err)
+	}
+	if string(got) != want {
+		t.Fatalf("echo = %q, want %q", got, want)
+	}
+}
+
+// ── tests ───────────────────────────────────────────────────────────────────
+
+// TestAuthIsMandatory: the no-auth method is refused, a wrong password is
+// refused, and the right credentials are accepted.
+func TestAuthIsMandatory(t *testing.T) {
+	echo := startEcho(t)
+	_, portStr, _ := net.SplitHostPort(echo)
+	port, _ := strconv.Atoi(portStr)
+	s := startSocks(t, testSigner(t), nil)
+
+	t.Run("no-auth method rejected", func(t *testing.T) {
+		c, method := greet(t, s.Addr(), methodNoAuth)
+		if method != methodNone {
+			t.Fatalf("method = %#x, want 0xff (no acceptable methods)", method)
+		}
+		_ = c.SetReadDeadline(time.Now().Add(5 * time.Second))
+		if _, err := c.Read(make([]byte, 1)); !errors.Is(err, io.EOF) {
+			t.Fatalf("connection stayed open after a refused greeting: err = %v", err)
+		}
+	})
+
+	t.Run("wrong password rejected", func(t *testing.T) {
+		c, method := greet(t, s.Addr(), methodUserPass)
+		if method != methodUserPass {
+			t.Fatalf("method = %#x, want 0x02", method)
+		}
+		if st := authenticate(t, c, s.Username(), "not-the-password"); st != 0x01 {
+			t.Fatalf("auth status = %#x, want 0x01", st)
+		}
+		_ = c.SetReadDeadline(time.Now().Add(5 * time.Second))
+		if _, err := c.Read(make([]byte, 1)); !errors.Is(err, io.EOF) {
+			t.Fatalf("connection stayed open after a refused auth: err = %v", err)
+		}
+	})
+
+	t.Run("wrong user rejected", func(t *testing.T) {
+		c, _ := greet(t, s.Addr(), methodUserPass)
+		if st := authenticate(t, c, "not-the-user", s.Password()); st != 0x01 {
+			t.Fatalf("auth status = %#x, want 0x01", st)
+		}
+	})
+
+	t.Run("right credentials accepted", func(t *testing.T) {
+		echoVia(t, s, "127.0.0.1", port, "authenticated\n")
+	})
+}
+
+// TestCredentialsAreRandomPerStart: each Start mints fresh credentials, so
+// another local process cannot ride a listener it did not start.
+func TestCredentialsAreRandomPerStart(t *testing.T) {
+	a := startSocks(t, testSigner(t), nil)
+	b := startSocks(t, testSigner(t), nil)
+	for _, s := range []*Server{a, b} {
+		if len(s.Username()) != tokenBytes*2 || len(s.Password()) != tokenBytes*2 {
+			t.Fatalf("credentials are not %d-byte hex: %q / %q", tokenBytes, s.Username(), s.Password())
+		}
+		if s.Username() == s.Password() {
+			t.Fatal("username and password are identical")
+		}
+		if !strings.HasPrefix(s.Addr(), "127.0.0.1:") {
+			t.Fatalf("addr = %q, want a 127.0.0.1 listener", s.Addr())
+		}
+	}
+	if a.Username() == b.Username() || a.Password() == b.Password() {
+		t.Fatal("two Starts minted the same credentials")
+	}
+}
+
+// TestDirectPassthrough: a non-.tunn host is dialed directly, by IP and by
+// domain name.
+func TestDirectPassthrough(t *testing.T) {
+	echo := startEcho(t)
+	_, portStr, _ := net.SplitHostPort(echo)
+	port, _ := strconv.Atoi(portStr)
+	s := startSocks(t, testSigner(t), nil)
+
+	echoVia(t, s, "127.0.0.1", port, "direct ipv4\n")
+	echoVia(t, s, "localhost", port, "direct domain\n")
+}
+
+// TestTunnRoutesToNodeLoopback: laptop.tunn:<port> opens a direct-tcpip
+// channel to 127.0.0.1:<port> on that node and carries the payload.
+func TestTunnRoutesToNodeLoopback(t *testing.T) {
+	signer := testSigner(t)
+	echo := startEcho(t)
+	_, portStr, _ := net.SplitHostPort(echo)
+	port, _ := strconv.Atoi(portStr)
+
+	fn := startFakeNode(t, signer.PublicKey())
+	ft := routeRelay(t, fn.addr)
+	s, err := Start(Config{
+		Relay: "127.0.0.1:2222", User: "tunn", Signer: signer,
+		Nodes: []NodeEntry{{Name: "laptop", HostKey: fn.hostKeyLine}},
+	})
+	if err != nil {
+		t.Fatalf("Start: %v", err)
+	}
+	defer func() { _ = s.Close() }()
+
+	echoVia(t, s, "laptop.tunn", port, "through the node\n")
+
+	if got := fn.channels(); len(got) != 1 || got[0] != net.JoinHostPort("127.0.0.1", portStr) {
+		t.Fatalf("node channels = %v, want [127.0.0.1:%s]", got, portStr)
+	}
+	if ft.dialsDone() != 1 {
+		t.Fatalf("node dials = %d, want 1", ft.dialsDone())
+	}
+}
+
+// TestTunnTargetsRejected: an unknown node, a multi-label name and a bare
+// ".tunn" are all refused with host-unreachable, and none of them falls through
+// to a direct dial.
+func TestTunnTargetsRejected(t *testing.T) {
+	signer := testSigner(t)
+	fn := startFakeNode(t, signer.PublicKey())
+	routeRelay(t, fn.addr)
+
+	cases := map[string]struct {
+		nodes []NodeEntry
+		host  string
+	}{
+		"unknown node":     {[]NodeEntry{{Name: "laptop", HostKey: fn.hostKeyLine}}, "ghost.tunn"},
+		"multi-label name": {[]NodeEntry{{Name: "laptop", HostKey: fn.hostKeyLine}}, "a.b.tunn"},
+		"bare .tunn":       {[]NodeEntry{{Name: "laptop", HostKey: fn.hostKeyLine}}, ".tunn"},
+		"no pinned key":    {[]NodeEntry{{Name: "laptop"}}, "laptop.tunn"},
+	}
+	for name, tc := range cases {
+		t.Run(name, func(t *testing.T) {
+			ft := routeRelay(t, fn.addr)
+			s := startSocks(t, signer, tc.nodes)
+			_, rep := via(t, s, tc.host, 8080)
+			if rep != repHostUnreachable {
+				t.Fatalf("reply = %#x, want 0x04 (host unreachable)", rep)
+			}
+			// The target is refused before any node dial: a bare or malformed
+			// room name must never fall through to a direct dial either.
+			if got := ft.dialsDone(); got != 0 {
+				t.Fatalf("node dials = %d, want 0 (refused before dialing)", got)
+			}
+		})
+	}
+}
+
+// TestNodeHostKeyMismatchRejected: a node whose advertised host key is not the
+// key its sshd actually presents is refused, so the relay's answer alone cannot
+// impersonate a node.
+func TestNodeHostKeyMismatchRejected(t *testing.T) {
+	signer := testSigner(t)
+	fn := startFakeNode(t, signer.PublicKey())
+	other := startFakeNode(t, signer.PublicKey())
+	ft := routeRelay(t, fn.addr)
+
+	s := startSocks(t, signer, []NodeEntry{{Name: "laptop", HostKey: other.hostKeyLine}})
+	_, rep := via(t, s, "laptop.tunn", 8080)
+	if rep != repHostUnreachable {
+		t.Fatalf("reply = %#x, want 0x04 (host unreachable)", rep)
+	}
+	// The handshake reached the node but was refused, and nothing is pooled.
+	waitLiveConns(t, fn, 0)
+	if ft.dialsDone() != 1 {
+		t.Fatalf("node dials = %d, want 1", ft.dialsDone())
+	}
+}
+
+// TestPoolingAndTransparentRedial: two requests reuse one SSH connection, and
+// a connection killed underneath the pool is redialed transparently by the next
+// request.
+func TestPoolingAndTransparentRedial(t *testing.T) {
+	signer := testSigner(t)
+	echo := startEcho(t)
+	_, portStr, _ := net.SplitHostPort(echo)
+	port, _ := strconv.Atoi(portStr)
+
+	fn := startFakeNode(t, signer.PublicKey())
+	ft := routeRelay(t, fn.addr)
+	s, err := Start(Config{
+		Relay: "127.0.0.1:2222", User: "tunn", Signer: signer,
+		Nodes: []NodeEntry{{Name: "laptop", HostKey: fn.hostKeyLine}},
+	})
+	if err != nil {
+		t.Fatalf("Start: %v", err)
+	}
+	defer func() { _ = s.Close() }()
+
+	echoVia(t, s, "laptop.tunn", port, "first\n")
+	echoVia(t, s, "laptop.tunn", port, "second\n")
+	if got := ft.dialsDone(); got != 1 {
+		t.Fatalf("node dials after two requests = %d, want 1 (pooled)", got)
+	}
+	if got := fn.accepts(); got != 1 {
+		t.Fatalf("node accepted %d SSH connections, want 1 (pooled)", got)
+	}
+
+	// The path dies the way a backgrounded app's path does.
+	fn.kill()
+	echoVia(t, s, "laptop.tunn", port, "after the drop\n")
+	if got := ft.dialsDone(); got != 2 {
+		t.Fatalf("node dials after the drop = %d, want 2 (redialed)", got)
+	}
+	if got := fn.accepts(); got != 2 {
+		t.Fatalf("node accepted %d SSH connections, want 2 (redialed)", got)
+	}
+}
+
+// TestUpdateNodes: an unchanged node keeps its pool, a removed node is closed
+// and refused, and a re-keyed node drops its pool.
+func TestUpdateNodes(t *testing.T) {
+	signer := testSigner(t)
+	echo := startEcho(t)
+	_, portStr, _ := net.SplitHostPort(echo)
+	port, _ := strconv.Atoi(portStr)
+
+	fn := startFakeNode(t, signer.PublicKey())
+	ft := routeRelay(t, fn.addr)
+	s, err := Start(Config{
+		Relay: "127.0.0.1:2222", User: "tunn", Signer: signer,
+		Nodes: []NodeEntry{{Name: "laptop", HostKey: fn.hostKeyLine}},
+	})
+	if err != nil {
+		t.Fatalf("Start: %v", err)
+	}
+	defer func() { _ = s.Close() }()
+
+	echoVia(t, s, "laptop.tunn", port, "before the update\n")
+	if got := ft.dialsDone(); got != 1 {
+		t.Fatalf("node dials = %d, want 1", got)
+	}
+
+	// Same name, same key: the pool survives.
+	s.UpdateNodes([]NodeEntry{{Name: "laptop", HostKey: fn.hostKeyLine}})
+	echoVia(t, s, "laptop.tunn", port, "same key\n")
+	if got := ft.dialsDone(); got != 1 {
+		t.Fatalf("node dials after an unchanged update = %d, want 1 (pool kept)", got)
+	}
+
+	// Re-keyed: the old pool is closed at once, and the new pin is enforced.
+	other := startFakeNode(t, signer.PublicKey())
+	s.UpdateNodes([]NodeEntry{{Name: "laptop", HostKey: other.hostKeyLine}})
+	waitLiveConns(t, fn, 0)
+	if _, rep := via(t, s, "laptop.tunn", port); rep != repHostUnreachable {
+		t.Fatalf("reply after a re-key = %#x, want 0x04 while the new pin is unreachable", rep)
+	}
+
+	// Removed: nothing is pooled and the name is refused.
+	s.UpdateNodes(nil)
+	if _, rep := via(t, s, "laptop.tunn", port); rep != repHostUnreachable {
+		t.Fatalf("reply after removal = %#x, want 0x04", rep)
+	}
+}
+
+// TestResetKeepsListener: Reset drops the pooled clients but leaves the
+// 127.0.0.1 listener serving, so a foreground resume just redials.
+func TestResetKeepsListener(t *testing.T) {
+	signer := testSigner(t)
+	echo := startEcho(t)
+	_, portStr, _ := net.SplitHostPort(echo)
+	port, _ := strconv.Atoi(portStr)
+
+	fn := startFakeNode(t, signer.PublicKey())
+	ft := routeRelay(t, fn.addr)
+	s, err := Start(Config{
+		Relay: "127.0.0.1:2222", User: "tunn", Signer: signer,
+		Nodes: []NodeEntry{{Name: "laptop", HostKey: fn.hostKeyLine}},
+	})
+	if err != nil {
+		t.Fatalf("Start: %v", err)
+	}
+	defer func() { _ = s.Close() }()
+
+	addr := s.Addr()
+	echoVia(t, s, "laptop.tunn", port, "before reset\n")
+
+	s.Reset()
+	if s.Addr() != addr {
+		t.Fatalf("addr changed across Reset: %s -> %s", addr, s.Addr())
+	}
+	waitLiveConns(t, fn, 0)
+	echoVia(t, s, "laptop.tunn", port, "after reset\n")
+	if got := ft.dialsDone(); got != 2 {
+		t.Fatalf("node dials after Reset = %d, want 2", got)
+	}
+}
+
+// TestCloseStopsListener: after Close the loopback port refuses connections.
+func TestCloseStopsListener(t *testing.T) {
+	s := startSocks(t, testSigner(t), nil)
+	addr := s.Addr()
+	if err := s.Close(); err != nil {
+		t.Fatalf("Close: %v", err)
+	}
+	if c, err := net.Dial("tcp", addr); err == nil {
+		_ = c.Close()
+		t.Fatal("the proxy still accepts connections after Close")
+	}
+}

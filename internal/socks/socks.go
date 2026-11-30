@@ -1,0 +1,686 @@
+// Package socks is an in-process SOCKS5 (RFC 1928) proxy with mandatory
+// username/password authentication (RFC 1929). It is the loopback entry point
+// the embedded app's WKWebView hands its traffic to: a request whose target
+// host ends in ".tunn" (http://laptop.tunn:8080) is routed to the named node's
+// 127.0.0.1:<port>, and every other request is passed straight through to the
+// internet.
+//
+// The node leg is one pooled SSH client per node, dialed with `tunn dial`'s
+// in-process engine (internal/dial), so a browser request gets the same LAN
+// direct / WAN QUIC punching / peer-relay / relay fallback path the CLI has.
+// A pooled connection that has gone stale is evicted and redialed
+// transparently, and the 127.0.0.1 listener stays up across it — which is what
+// lets a mobile app resume a browser session after being backgrounded.
+//
+// The listener is loopback-only and every session must complete RFC 1929 auth
+// with a per-start random username and password, so another local process
+// cannot ride it into the room.
+package socks
+
+import (
+	"bytes"
+	"context"
+	"crypto/rand"
+	"crypto/subtle"
+	"encoding/binary"
+	"encoding/hex"
+	"errors"
+	"fmt"
+	"io"
+	"net"
+	"strconv"
+	"strings"
+	"sync"
+	"time"
+
+	"golang.org/x/crypto/ssh"
+
+	"tunn.sh/internal/env"
+)
+
+// SOCKS5 constants (RFC 1928 §3, RFC 1929 §2).
+const (
+	socksVersion = 0x05
+	authVersion  = 0x01
+	cmdConnect   = 0x01
+
+	methodNoAuth   = 0x00
+	methodUserPass = 0x02
+	methodNone     = 0xff
+
+	atypIPv4   = 0x01
+	atypDomain = 0x03
+	atypIPv6   = 0x04
+
+	repSuccess              = 0x00
+	repGeneralFailure       = 0x01
+	repConnectionNotAllowed = 0x02
+	repNetworkUnreachable   = 0x03
+	repHostUnreachable      = 0x04
+	repConnectionRefused    = 0x05
+	repTTLExpired           = 0x06
+	repCommandNotSupported  = 0x07
+	repAddrNotSupported     = 0x08
+)
+
+const (
+	// tunnSuffix marks a target that belongs to the room: laptop.tunn:8080.
+	tunnSuffix = ".tunn"
+	// tokenBytes is the entropy of the per-start SOCKS5 credentials.
+	tokenBytes = 16
+	// handshakeTimeout bounds the SOCKS5 greeting/auth/request exchange, so a
+	// client that connects and stalls cannot pin a goroutine forever.
+	handshakeTimeout = 30 * time.Second
+	// directDialTimeout bounds a passthrough (non-.tunn) dial.
+	directDialTimeout = 15 * time.Second
+)
+
+// NodeEntry names one room node and pins its inner SSH host key (an
+// authorized_keys line). HostKey is required: a node without a pinned key is
+// not routed, since the relay's answer alone must not decide who the node is.
+type NodeEntry struct {
+	Name    string `json:"name"`
+	HostKey string `json:"host_key"`
+}
+
+// Dialer reaches one node's inner sshd. Dial returns a connected SSH client
+// plus a release func that tears down the dialer's own machinery (the
+// `tunn dial` run feeding the client); closing the client alone would leave
+// that run alive.
+//
+// It is a seam: production uses the `tunn dial` engine, while a test injects a
+// fake so the package's behaviour can be exercised with no relay and no
+// network.
+type Dialer interface {
+	Dial(ctx context.Context, node string, hostKey ssh.PublicKey) (client *ssh.Client, release func(), err error)
+}
+
+// Config configures one SOCKS5 proxy.
+type Config struct {
+	Relay        string              // relay ssh host (or host:port): "tunn.sh"
+	User         string              // ssh user for the relay and the nodes' inner sshd ("" => "tunn")
+	Signer       ssh.Signer          // the app's key
+	RelayHostKey ssh.HostKeyCallback // relay host-key pin; nil accepts any (the app must pin)
+	Nodes        []NodeEntry         // the room's nodes
+	Log          io.Writer           // diagnostics; nil discards
+
+	// Dialer overrides how a node's inner sshd is reached. Nil selects the
+	// production dialer (the in-process `tunn dial` engine); see Dialer.
+	Dialer Dialer
+}
+
+// Server is a running SOCKS5 proxy. Start listens on 127.0.0.1:0 and never
+// changes that address for the life of the server, so the caller can hand the
+// address to a browser once and keep it across a Reset.
+type Server struct {
+	ln     net.Listener
+	user   string
+	pass   string
+	dialer Dialer
+
+	ctx    context.Context
+	cancel context.CancelFunc
+	wg     sync.WaitGroup
+
+	logMu sync.Mutex
+	log   io.Writer
+
+	mu    sync.Mutex
+	nodes map[string]*nodeState
+	conns map[net.Conn]struct{}
+}
+
+// Start listens on 127.0.0.1:0, generates this run's SOCKS5 credentials and
+// serves the proxy in the background. Close stops it.
+func Start(cfg Config) (*Server, error) {
+	user, err := randToken()
+	if err != nil {
+		return nil, err
+	}
+	pass, err := randToken()
+	if err != nil {
+		return nil, err
+	}
+	d := cfg.Dialer
+	if d == nil {
+		if cfg.Signer == nil {
+			return nil, errors.New("socks: no caller key")
+		}
+		// quic-go's buffer-size advisory (which the kernel's rmem_max can force
+		// even on a plain *net.UDPConn) is silenced unless TUNN_DEBUG is true,
+		// so the embedding GUI's stderr stays clean. Same treatment as
+		// internal/dialbridge, whose dial engine this package shares.
+		if !env.Bool("TUNN_DEBUG", false) {
+			quietDialLogs()
+		}
+		d = &dialer{
+			relay: cfg.Relay, user: sshUser(cfg.User),
+			signer: cfg.Signer, relayKey: cfg.RelayHostKey, log: cfg.Log,
+		}
+	}
+	ln, err := net.Listen("tcp", "127.0.0.1:0")
+	if err != nil {
+		return nil, err
+	}
+	logw := cfg.Log
+	if logw == nil {
+		logw = io.Discard
+	}
+	ctx, cancel := context.WithCancel(context.Background())
+	s := &Server{
+		ln: ln, user: user, pass: pass, dialer: d,
+		ctx: ctx, cancel: cancel, log: logw,
+		nodes: map[string]*nodeState{}, conns: map[net.Conn]struct{}{},
+	}
+	s.UpdateNodes(cfg.Nodes)
+	s.wg.Add(1)
+	go s.serve()
+	return s, nil
+}
+
+// Addr is the loopback address ("127.0.0.1:<port>") the browser is configured
+// with.
+func (s *Server) Addr() string { return s.ln.Addr().String() }
+
+// Username is this run's random SOCKS5 username.
+func (s *Server) Username() string { return s.user }
+
+// Password is this run's random SOCKS5 password.
+func (s *Server) Password() string { return s.pass }
+
+// UpdateNodes replaces the node map atomically. A node that is removed, or
+// whose host key changed, has its pooled SSH client closed at once; a node that
+// keeps its host key keeps its pool.
+func (s *Server) UpdateNodes(nodes []NodeEntry) {
+	next := make(map[string]*nodeState, len(nodes))
+	s.mu.Lock()
+	prev := s.nodes
+	for _, e := range nodes {
+		key := nodeKey(e.Name)
+		if key == "" {
+			continue
+		}
+		if old := prev[key]; old != nil && old.hostKey == e.HostKey {
+			next[key] = old
+			continue
+		}
+		next[key] = newNodeState(e)
+	}
+	s.nodes = next
+	s.mu.Unlock()
+	// Close the pool of every node that did not survive the update.
+	for key, old := range prev {
+		if next[key] != old {
+			old.close()
+		}
+	}
+}
+
+// Reset drops every pooled SSH client while keeping the 127.0.0.1 listener
+// serving. A mobile app calls it on foreground resume: the browser keeps its
+// configured proxy address, and the next request redials the node.
+func (s *Server) Reset() {
+	s.mu.Lock()
+	states := make([]*nodeState, 0, len(s.nodes))
+	for _, ns := range s.nodes {
+		states = append(states, ns)
+	}
+	s.mu.Unlock()
+	for _, ns := range states {
+		ns.close()
+	}
+}
+
+// Close cancels the context, closes the listener, and closes every pooled SSH
+// client and active connection.
+func (s *Server) Close() error {
+	s.cancel()
+	err := s.ln.Close()
+	s.mu.Lock()
+	states := make([]*nodeState, 0, len(s.nodes))
+	for _, ns := range s.nodes {
+		states = append(states, ns)
+	}
+	conns := make([]net.Conn, 0, len(s.conns))
+	for c := range s.conns {
+		conns = append(conns, c)
+	}
+	s.mu.Unlock()
+	for _, ns := range states {
+		ns.close()
+	}
+	for _, c := range conns {
+		_ = c.Close()
+	}
+	s.wg.Wait()
+	return err
+}
+
+func (s *Server) logf(format string, args ...any) {
+	if s.log == nil {
+		return
+	}
+	s.logMu.Lock()
+	defer s.logMu.Unlock()
+	fmt.Fprintf(s.log, "tunn.sh: socks: "+format+"\n", args...)
+}
+
+func (s *Server) serve() {
+	defer s.wg.Done()
+	for {
+		c, err := s.ln.Accept()
+		if err != nil {
+			return
+		}
+		s.mu.Lock()
+		s.conns[c] = struct{}{}
+		s.mu.Unlock()
+		s.wg.Add(1)
+		go func() {
+			defer s.wg.Done()
+			s.handle(c)
+		}()
+	}
+}
+
+// handle serves one loopback connection: greet, authenticate, read the
+// request, route it, and splice.
+func (s *Server) handle(c net.Conn) {
+	defer func() {
+		s.mu.Lock()
+		delete(s.conns, c)
+		s.mu.Unlock()
+		_ = c.Close()
+	}()
+	_ = c.SetDeadline(time.Now().Add(handshakeTimeout))
+	req, err := s.handshake(c)
+	if err != nil {
+		var se *socksError
+		if errors.As(err, &se) {
+			_ = writeReply(c, se.code)
+		}
+		s.logf("handshake from %s: %v", c.RemoteAddr(), err)
+		return
+	}
+	_ = c.SetDeadline(time.Time{})
+
+	remote, err := s.open(req)
+	if err != nil {
+		_ = writeReply(c, replyCode(err))
+		s.logf("%s:%s: %v", req.host, req.port, err)
+		return
+	}
+	if err := writeReply(c, repSuccess); err != nil {
+		_ = remote.Close()
+		return
+	}
+	splice(c, remote)
+}
+
+// handshake runs the SOCKS5 greeting, the RFC 1929 auth exchange and the
+// CONNECT request, in that order. It writes the greeting/auth replies itself,
+// since the client needs them before it can proceed at all.
+func (s *Server) handshake(c net.Conn) (request, error) {
+	var head [2]byte
+	if _, err := io.ReadFull(c, head[:]); err != nil {
+		return request{}, err
+	}
+	if head[0] != socksVersion {
+		return request{}, fmt.Errorf("not SOCKS5 (version 0x%02x)", head[0])
+	}
+	methods := make([]byte, int(head[1]))
+	if _, err := io.ReadFull(c, methods); err != nil {
+		return request{}, err
+	}
+	if !bytes.Contains(methods, []byte{methodUserPass}) {
+		_, _ = c.Write([]byte{socksVersion, methodNone})
+		return request{}, errors.New("client offered no username/password method")
+	}
+	if _, err := c.Write([]byte{socksVersion, methodUserPass}); err != nil {
+		return request{}, err
+	}
+	if _, err := s.auth(c); err != nil {
+		return request{}, err
+	}
+	return s.readRequest(c)
+}
+
+// auth performs the RFC 1929 username/password exchange. It replies 0x00 on a
+// match and 0x01 otherwise (in constant time), so a wrong password is a clean
+// refusal rather than a dropped connection.
+func (s *Server) auth(c net.Conn) (byte, error) {
+	var head [2]byte
+	if _, err := io.ReadFull(c, head[:]); err != nil {
+		return 0, err
+	}
+	if head[0] != authVersion {
+		return 0, fmt.Errorf("bad auth version 0x%02x", head[0])
+	}
+	uname := make([]byte, int(head[1]))
+	if _, err := io.ReadFull(c, uname); err != nil {
+		return 0, err
+	}
+	var plen [1]byte
+	if _, err := io.ReadFull(c, plen[:]); err != nil {
+		return 0, err
+	}
+	pass := make([]byte, int(plen[0]))
+	if _, err := io.ReadFull(c, pass); err != nil {
+		return 0, err
+	}
+	ok := subtle.ConstantTimeCompare(uname, []byte(s.user)) == 1 &&
+		subtle.ConstantTimeCompare(pass, []byte(s.pass)) == 1
+	status := byte(0x01)
+	if ok {
+		status = 0x00
+	}
+	if _, err := c.Write([]byte{authVersion, status}); err != nil {
+		return status, err
+	}
+	if !ok {
+		return status, errors.New("bad username or password")
+	}
+	return status, nil
+}
+
+// request is one parsed SOCKS5 CONNECT: a normalized host and a decimal port.
+type request struct {
+	host string
+	port string
+}
+
+// readRequest parses the CONNECT request. A parse failure that the protocol
+// can be told about (a non-CONNECT command, an unknown address type) comes back
+// as a *socksError carrying the reply code the caller must send.
+func (s *Server) readRequest(c net.Conn) (request, error) {
+	var head [4]byte
+	if _, err := io.ReadFull(c, head[:]); err != nil {
+		return request{}, err
+	}
+	if head[0] != socksVersion {
+		return request{}, fmt.Errorf("bad request version 0x%02x", head[0])
+	}
+	if head[1] != cmdConnect {
+		return request{}, &socksError{code: repCommandNotSupported, msg: fmt.Sprintf("unsupported command 0x%02x", head[1])}
+	}
+	host, err := readAddr(c, head[3])
+	if err != nil {
+		return request{}, &socksError{code: repAddrNotSupported, msg: err.Error()}
+	}
+	var port [2]byte
+	if _, err := io.ReadFull(c, port[:]); err != nil {
+		return request{}, err
+	}
+	return request{
+		host: normalizeHost(host),
+		port: strconv.Itoa(int(binary.BigEndian.Uint16(port[:]))),
+	}, nil
+}
+
+// readAddr reads a DST.ADDR of the given address type (RFC 1928 §5).
+func readAddr(c net.Conn, atyp byte) (string, error) {
+	switch atyp {
+	case atypIPv4:
+		var b [4]byte
+		if _, err := io.ReadFull(c, b[:]); err != nil {
+			return "", err
+		}
+		return net.IP(b[:]).String(), nil
+	case atypIPv6:
+		var b [16]byte
+		if _, err := io.ReadFull(c, b[:]); err != nil {
+			return "", err
+		}
+		return net.IP(b[:]).String(), nil
+	case atypDomain:
+		var n [1]byte
+		if _, err := io.ReadFull(c, n[:]); err != nil {
+			return "", err
+		}
+		b := make([]byte, int(n[0]))
+		if _, err := io.ReadFull(c, b); err != nil {
+			return "", err
+		}
+		return string(b), nil
+	}
+	return "", fmt.Errorf("unsupported address type 0x%02x", atyp)
+}
+
+// open routes one request: a ".tunn" host goes to its node's loopback, anything
+// else is dialed directly.
+func (s *Server) open(req request) (io.ReadWriteCloser, error) {
+	if strings.HasSuffix(req.host, tunnSuffix) {
+		name, ok := tunnNode(req.host)
+		if !ok {
+			return nil, &socksError{code: repHostUnreachable, msg: "not a node name: " + req.host}
+		}
+		return s.openNode(name, req.port)
+	}
+	c, err := net.DialTimeout("tcp", net.JoinHostPort(req.host, req.port), directDialTimeout)
+	if err != nil {
+		return nil, err
+	}
+	return c, nil
+}
+
+// openNode returns a stream to 127.0.0.1:<port> on the named node, over that
+// node's pooled SSH client. A pooled client that fails to open the channel is
+// evicted and dialed once more, so a connection the network dropped while the
+// app was backgrounded heals on the next request.
+func (s *Server) openNode(name, port string) (io.ReadWriteCloser, error) {
+	s.mu.Lock()
+	ns := s.nodes[nodeKey(name)]
+	s.mu.Unlock()
+	if ns == nil {
+		return nil, &socksError{code: repHostUnreachable, msg: "unknown node " + name}
+	}
+	if ns.pub == nil {
+		return nil, &socksError{code: repHostUnreachable, msg: "node " + name + " has no pinned host key"}
+	}
+
+	// Fast path: a pooled client is normally live, and opening a channel on it
+	// is concurrent, so parallel browser streams to one node do not serialize.
+	if cl := ns.current(); cl != nil {
+		if ch, err := dialChannel(cl, port); err == nil {
+			return ch, nil
+		}
+		ns.drop(cl)
+	}
+
+	// Slow path: dial (or redial) this node's one client, serialized on the
+	// node so a burst of requests opens exactly one connection.
+	ns.mu.Lock()
+	defer ns.mu.Unlock()
+	if cl := ns.client; cl != nil {
+		if ch, err := dialChannel(cl, port); err == nil {
+			return ch, nil
+		}
+		ns.evictLocked()
+	}
+	cl, release, err := s.dialer.Dial(s.ctx, ns.entry.Name, ns.pub)
+	if err != nil {
+		return nil, &socksError{code: repHostUnreachable, msg: "node " + name + ": " + err.Error()}
+	}
+	// A concurrent UpdateNodes may have replaced the node while we dialed.
+	s.mu.Lock()
+	cur := s.nodes[nodeKey(name)]
+	s.mu.Unlock()
+	if cur != ns {
+		release()
+		_ = cl.Close()
+		return nil, &socksError{code: repHostUnreachable, msg: "node " + name + " changed while dialing"}
+	}
+	ns.client, ns.release = cl, release
+	ch, err := dialChannel(cl, port)
+	if err != nil {
+		ns.evictLocked()
+		return nil, &socksError{
+			code: repConnectionRefused,
+			msg:  "node " + name + " port " + port + ": " + err.Error(),
+		}
+	}
+	return ch, nil
+}
+
+// dialChannel opens the node-side byte stream: a direct-tcpip channel to the
+// node's own loopback, which its sshd dials. `client.Dial` is the ssh client's
+// wrapper for exactly that channel type.
+func dialChannel(cl *ssh.Client, port string) (io.ReadWriteCloser, error) {
+	return cl.Dial("tcp", net.JoinHostPort("127.0.0.1", port))
+}
+
+// splice copies bytes both ways between the browser connection and the node
+// stream (or the direct dial), half-closing each direction as its source ends
+// so a request/response protocol sees a clean EOF in both directions.
+func splice(client net.Conn, remote io.ReadWriteCloser) {
+	done := make(chan struct{})
+	go func() {
+		defer close(done)
+		_, _ = io.Copy(remote, client)
+		closeWrite(remote)
+	}()
+	_, _ = io.Copy(client, remote)
+	closeWrite(client)
+	<-done
+	_ = remote.Close()
+}
+
+// closeWrite half-closes w when it can (an ssh channel, a TCP conn), and closes
+// it otherwise.
+func closeWrite(w io.Writer) {
+	if hc, ok := w.(interface{ CloseWrite() error }); ok {
+		_ = hc.CloseWrite()
+		return
+	}
+	if c, ok := w.(io.Closer); ok {
+		_ = c.Close()
+	}
+}
+
+// writeReply writes a SOCKS5 reply with the conventional 0.0.0.0:0 bound
+// address (RFC 1928 §6).
+func writeReply(w io.Writer, rep byte) error {
+	_, err := w.Write([]byte{socksVersion, rep, 0x00, atypIPv4, 0, 0, 0, 0, 0, 0})
+	return err
+}
+
+// socksError is a routing failure with the SOCKS5 reply code the client should
+// see.
+type socksError struct {
+	code byte
+	msg  string
+}
+
+func (e *socksError) Error() string { return e.msg }
+
+// replyCode maps a routing error to its SOCKS5 reply: a node-side failure is
+// "host unreachable" and anything else (the direct dial) is "connection
+// refused".
+func replyCode(err error) byte {
+	var se *socksError
+	if errors.As(err, &se) {
+		return se.code
+	}
+	return repConnectionRefused
+}
+
+// nodeState is one known node and its pooled client. Server.mu guards the map;
+// nodeState.mu guards the pool entry and serializes dials for this node, so a
+// burst of requests opens one connection.
+type nodeState struct {
+	entry   NodeEntry
+	hostKey string
+	pub     ssh.PublicKey
+
+	mu      sync.Mutex
+	client  *ssh.Client
+	release func()
+}
+
+func newNodeState(e NodeEntry) *nodeState {
+	ns := &nodeState{entry: e, hostKey: e.HostKey}
+	if pub, _, _, _, err := ssh.ParseAuthorizedKey([]byte(e.HostKey)); err == nil {
+		ns.pub = pub
+	}
+	return ns
+}
+
+// current returns the pooled client, if any.
+func (ns *nodeState) current() *ssh.Client {
+	ns.mu.Lock()
+	defer ns.mu.Unlock()
+	return ns.client
+}
+
+// drop closes the pooled client if it is still the one the caller used (a
+// concurrent redial may already have replaced it).
+func (ns *nodeState) drop(cl *ssh.Client) {
+	ns.mu.Lock()
+	defer ns.mu.Unlock()
+	if ns.client == cl {
+		ns.evictLocked()
+	}
+}
+
+// evictLocked tears down the pooled client. The caller holds ns.mu.
+func (ns *nodeState) evictLocked() {
+	cl, release := ns.client, ns.release
+	ns.client, ns.release = nil, nil
+	if release != nil {
+		release()
+	}
+	if cl != nil {
+		_ = cl.Close()
+	}
+}
+
+// close tears down the pooled client, whatever its state.
+func (ns *nodeState) close() {
+	ns.mu.Lock()
+	defer ns.mu.Unlock()
+	ns.evictLocked()
+}
+
+// tunnNode reports whether host addresses a room node, and returns its name.
+// Only the one-label "laptop.tunn" form routes: a bare ".tunn" and a
+// multi-label "a.b.tunn" are not a node.
+func tunnNode(host string) (string, bool) {
+	if !strings.HasSuffix(host, tunnSuffix) {
+		return "", false
+	}
+	name := strings.TrimSuffix(host, tunnSuffix)
+	if name == "" || strings.Contains(name, ".") {
+		return "", false
+	}
+	return name, true
+}
+
+// normalizeHost lowercases the host and trims a trailing root dot, so
+// "Laptop.TUNN." and "laptop.tunn" are the same target.
+func normalizeHost(host string) string {
+	return strings.ToLower(strings.TrimRight(host, "."))
+}
+
+// nodeKey is the map key one node name is stored under.
+func nodeKey(name string) string {
+	return strings.ToLower(strings.TrimRight(strings.TrimSpace(name), "."))
+}
+
+// sshUser is the ssh user for both hops: the relay auths by key, and a node's
+// inner sshd authorizes by key too, so the name is a formality with a stable
+// default.
+func sshUser(user string) string {
+	if user != "" {
+		return user
+	}
+	return "tunn"
+}
+
+// randToken is one per-start credential: 16 random bytes, hex.
+func randToken() (string, error) {
+	b := make([]byte, tokenBytes)
+	if _, err := rand.Read(b); err != nil {
+		return "", err
+	}
+	return hex.EncodeToString(b), nil
+}
