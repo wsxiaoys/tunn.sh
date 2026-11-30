@@ -35,11 +35,12 @@ type RelayPeer struct {
 }
 
 // relayAnchors is the proximity data a pick ranks a relay against: the
-// caller's and the target's addresses and observed public IPs, and the
-// target's edge region.
+// caller's and the target's addresses and observed public IPs, and both
+// sides' edge regions.
 type relayAnchors struct {
 	aAddrs  []netip.Addr // the caller's addresses (observed IP + candidates)
 	aPublic string       // the caller's observed public IP ("" = unknown)
+	aRegion string       // the caller's edge region ("" = none)
 	bAddrs  []netip.Addr // the target's addresses (observed IP + candidates)
 	bPublic string       // the target's observed public IP ("" = unknown)
 	bRegion string       // the target's edge region ("" = none)
@@ -63,7 +64,7 @@ func (m *Mesh) PickRelays(roomID, callerKey, targetKey, callerIP string, callerC
 		return nil
 	}
 	peers := m.nodes.peers(roomID)
-	an := relayAnchors{aPublic: cleanPublicIP(callerIP), aAddrs: hostAddrs(callerIP, callerCands)}
+	an := relayAnchors{aPublic: cleanPublicIP(callerIP), aAddrs: hostAddrs(callerIP, callerCands), aRegion: m.region}
 	for i := range peers {
 		if peers[i].Key == targetKey {
 			an.bPublic = peers[i].PublicIP
@@ -95,16 +96,19 @@ func (m *Mesh) PickRelays(roomID, callerKey, targetKey, callerIP string, callerC
 // Rank (priority tiers, not hard filters):
 //  1. co-located with the caller or target (same LAN subnet or public IP)
 //  2. a direct public IP node (no NAT: a host candidate IP equals an srflx IP)
-//  3. same edge region as the target
+//  3. same edge region as the caller or the target
 //  4. everything else eligible
 //
-// Ties break by platform (linux/* before others), then by earlier Since
-// (longer uptime). At most max are returned.
+// Ties break by region affinity (a relay matching both the caller's and the
+// target's edge region, then one matching either, then the rest), then by
+// platform (linux/* before others), then by earlier Since (longer uptime). At
+// most max are returned.
 func pickRelays(peers []relayPeer, callerKey, targetKey string, an relayAnchors, max int) []relayPeer {
 	type ranked struct {
-		p    relayPeer
-		tier int
-		plat int
+		p     relayPeer
+		tier  int
+		score int
+		plat  int
 	}
 	var rs []ranked
 	for _, p := range peers {
@@ -127,16 +131,19 @@ func pickRelays(peers []relayPeer, callerKey, targetKey string, an relayAnchors,
 			tier = 1
 		case directPublic(p):
 			tier = 2
-		case p.Region != "" && p.Region == an.bRegion:
+		case p.Region != "" && (p.Region == an.aRegion || p.Region == an.bRegion):
 			tier = 3
 		default:
 			tier = 4
 		}
-		rs = append(rs, ranked{p: p, tier: tier, plat: platformRank(p.Platform)})
+		rs = append(rs, ranked{p: p, tier: tier, score: regionScore(p.Region, an.aRegion, an.bRegion), plat: platformRank(p.Platform)})
 	}
 	sort.SliceStable(rs, func(i, j int) bool {
 		if rs[i].tier != rs[j].tier {
 			return rs[i].tier < rs[j].tier
+		}
+		if rs[i].score != rs[j].score {
+			return rs[i].score < rs[j].score
 		}
 		if rs[i].plat != rs[j].plat {
 			return rs[i].plat < rs[j].plat
@@ -151,6 +158,24 @@ func pickRelays(peers []relayPeer, callerKey, targetKey string, an relayAnchors,
 		out = append(out, r.p)
 	}
 	return out
+}
+
+// regionScore ranks a relay's region against the caller's and the target's
+// edge regions for a tie inside one tier: 0 when the relay is in both (both
+// known and equal to it), 1 when it is in either, 2 otherwise (including a
+// relay with no region). Lower is better.
+func regionScore(region, aRegion, bRegion string) int {
+	if region == "" {
+		return 2
+	}
+	both := aRegion != "" && bRegion != "" && region == aRegion && region == bRegion
+	if both {
+		return 0
+	}
+	if region == aRegion || region == bRegion {
+		return 1
+	}
+	return 2
 }
 
 // hostAddrs parses a public IP and the host addresses of a candidate set into
