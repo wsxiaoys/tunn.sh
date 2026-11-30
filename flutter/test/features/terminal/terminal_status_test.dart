@@ -191,11 +191,12 @@ void main() {
       expect(tester.getSize(find.byType(TerminalMetaRow)).height, 0);
     });
 
-    testWidgets('stays compact: a 40px primary row plus the 16px meta row', (
+    testWidgets('stays compact: a 40px primary row plus an 18px meta row', (
       tester,
     ) async {
-      // Web parity, tightened for the operator: 40px primary + 16px meta + the
-      // 1px hairline. The old 8px container padding must not creep back up.
+      // Web parity, tightened for the operator: 40px primary + 18px meta (13px
+      // content + 5px resting space) + the 1px hairline. The old 8px container
+      // padding must not creep back up.
       final disconnected = _StubStatusController(connected: false);
       addTearDown(disconnected.dispose);
       await tester.pumpWidget(wrap(disconnected));
@@ -204,7 +205,7 @@ void main() {
       final connected = _StubStatusController();
       addTearDown(connected.dispose);
       await tester.pumpWidget(wrap(connected));
-      expect(tester.getSize(find.byType(TerminalHeader)).height, 57);
+      expect(tester.getSize(find.byType(TerminalHeader)).height, 59);
     });
 
     testWidgets('shows stat placeholders once connected before samples arrive', (
@@ -215,7 +216,7 @@ void main() {
 
       await tester.pumpWidget(wrap(controller));
 
-      expect(tester.getSize(find.byType(TerminalMetaRow)).height, 16);
+      expect(tester.getSize(find.byType(TerminalMetaRow)).height, 18);
       expect(find.byIcon(Icons.folder_outlined), findsNothing);
       expect(find.byIcon(Icons.call_split_rounded), findsNothing);
       expect(find.textContaining('cpu —', findRichText: true), findsOneWidget);
