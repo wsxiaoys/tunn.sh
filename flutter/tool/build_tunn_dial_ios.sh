@@ -47,7 +47,7 @@ build_slice() {
 }
 
 slices=""
-build_slice iphoneos "-mios-version-min=13.0" arm64 arm64 "$work/device"
+build_slice iphoneos "-mios-version-min=17.0" arm64 arm64 "$work/device"
 slices="$slices -library $work/device/libtunn.a -headers $work/device-headers"
 
 # The simulator slice is best-effort: it needs the iPhoneSimulator SDK, which a
@@ -55,8 +55,8 @@ slices="$slices -library $work/device/libtunn.a -headers $work/device-headers"
 # `flutter build ios --simulator` produces a universal binary; a thin slice would
 # leave one arch's symbols undefined at link time.
 if sim_sdk="$(xcrun --sdk iphonesimulator --show-sdk-path 2>/dev/null)" && [ -n "$sim_sdk" ]; then
-  build_slice iphonesimulator "-mios-simulator-version-min=13.0" arm64 arm64 "$work/sim-arm64"
-  build_slice iphonesimulator "-mios-simulator-version-min=13.0" amd64 x86_64 "$work/sim-x86_64"
+  build_slice iphonesimulator "-mios-simulator-version-min=17.0" arm64 arm64 "$work/sim-arm64"
+  build_slice iphonesimulator "-mios-simulator-version-min=17.0" amd64 x86_64 "$work/sim-x86_64"
   mkdir -p "$work/sim" "$work/sim-headers"
   lipo -create "$work/sim-arm64/libtunn.a" "$work/sim-x86_64/libtunn.a" -output "$work/sim/libtunn.a"
   cp "$work/sim-arm64/libtunn.h" "$work/sim-headers/libtunn.h"

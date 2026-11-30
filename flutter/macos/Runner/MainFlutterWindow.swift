@@ -10,6 +10,8 @@ class MainFlutterWindow: NSWindow {
 
     RegisterGeneratedPlugins(registry: flutterViewController)
 
+    TunnBrowserWebView.register(with: flutterViewController)
+
     super.awakeFromNib()
 
     // Scratch desktop target: present the app at an iPhone's logical size so
