@@ -389,6 +389,8 @@
 					"$(PROJECT_DIR)/Frameworks/TunnDial.xcframework/ios-arm64/libtunn.a",
 					"-Wl,-u,_tunn_dial_start",
 					"-Wl,-u,_tunn_dial_stop",
+					"-Wl,-u,_tunn_dial_status",
+					"-Wl,-u,_tunn_netcheck",
 					"-Wl,-u,_tunn_dial_free",
 				);
 				"OTHER_LDFLAGS[sdk=iphonesimulator*]" = (
@@ -397,6 +399,8 @@
 					"$(PROJECT_DIR)/Frameworks/TunnDial.xcframework/ios-arm64_x86_64-simulator/libtunn.a",
 					"-Wl,-u,_tunn_dial_start",
 					"-Wl,-u,_tunn_dial_stop",
+					"-Wl,-u,_tunn_dial_status",
+					"-Wl,-u,_tunn_netcheck",
 					"-Wl,-u,_tunn_dial_free",
 				);
 				LD_RUNPATH_SEARCH_PATHS = (
@@ -586,6 +590,8 @@
 					"$(PROJECT_DIR)/Frameworks/TunnDial.xcframework/ios-arm64/libtunn.a",
 					"-Wl,-u,_tunn_dial_start",
 					"-Wl,-u,_tunn_dial_stop",
+					"-Wl,-u,_tunn_dial_status",
+					"-Wl,-u,_tunn_netcheck",
 					"-Wl,-u,_tunn_dial_free",
 				);
 				"OTHER_LDFLAGS[sdk=iphonesimulator*]" = (
@@ -594,6 +600,8 @@
 					"$(PROJECT_DIR)/Frameworks/TunnDial.xcframework/ios-arm64_x86_64-simulator/libtunn.a",
 					"-Wl,-u,_tunn_dial_start",
 					"-Wl,-u,_tunn_dial_stop",
+					"-Wl,-u,_tunn_dial_status",
+					"-Wl,-u,_tunn_netcheck",
 					"-Wl,-u,_tunn_dial_free",
 				);
 				LD_RUNPATH_SEARCH_PATHS = (
@@ -626,6 +634,8 @@
 					"$(PROJECT_DIR)/Frameworks/TunnDial.xcframework/ios-arm64/libtunn.a",
 					"-Wl,-u,_tunn_dial_start",
 					"-Wl,-u,_tunn_dial_stop",
+					"-Wl,-u,_tunn_dial_status",
+					"-Wl,-u,_tunn_netcheck",
 					"-Wl,-u,_tunn_dial_free",
 				);
 				"OTHER_LDFLAGS[sdk=iphonesimulator*]" = (
@@ -634,6 +644,8 @@
 					"$(PROJECT_DIR)/Frameworks/TunnDial.xcframework/ios-arm64_x86_64-simulator/libtunn.a",
 					"-Wl,-u,_tunn_dial_start",
 					"-Wl,-u,_tunn_dial_stop",
+					"-Wl,-u,_tunn_dial_status",
+					"-Wl,-u,_tunn_netcheck",
 					"-Wl,-u,_tunn_dial_free",
 				);
 				LD_RUNPATH_SEARCH_PATHS = (
