@@ -12,7 +12,7 @@
 // the relayed stream (the node's embedded SSH server is the far end). The
 // edge's own cost is the relay of those bytes, so the generator only measures
 // what it pushed and pulled; the edge's CPU, RSS and syscalls are sampled by
-// whoever owns the edge process (e2e/loadtest locally, a Fly machine in the
+// whoever owns the edge process (e2e/loadtest locally, a remote machine in the
 // real measurement).
 //
 // Usage:
