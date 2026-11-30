@@ -72,7 +72,7 @@ func TestOnRouteIgnoresUpgradeProbe(t *testing.T) {
 
 	ctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
 	defer cancel()
-	w, err := r.probeUpgrade(ctx)
+	w, err := r.probeUpgrade(ctx, true)
 	if err != nil {
 		t.Fatalf("probeUpgrade: %v", err)
 	}

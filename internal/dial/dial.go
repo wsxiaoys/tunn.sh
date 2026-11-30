@@ -197,7 +197,7 @@ func Run(ctx context.Context, cfg Config) error {
 	if tr == nil {
 		tr = newSSHCLI(cfg, port)
 	}
-	r := &runner{cfg: cfg, transport: tr, port: port, count: newCounter()}
+	r := &runner{cfg: cfg, transport: tr, port: port, count: newCounter(), upgradeKick: make(chan struct{}, 1)}
 	return r.run(ctx)
 }
 
@@ -229,9 +229,17 @@ type runner struct {
 	// dbg concurrently, and cfg.Log may be a non-thread-safe writer (a test's
 	// *bytes.Buffer).
 	logMu sync.Mutex
-	// upgraded is set once a background upgrade has moved the session off the
-	// relay, so the upgrade loop stops probing.
-	upgraded atomic.Bool
+	// pathTier is the live session's current path tier (relay < peer-relay <
+	// direct). The background upgrade loop reads it to decide what to probe —
+	// and to stay idle when the session already rides the best path — while
+	// redial and every successful swap update it. It replaces the old
+	// upgraded bool: a fall back to a slower tier is what re-arms the probe.
+	pathTier atomic.Int32
+	// upgradeKick wakes the background upgrade loop immediately (buffered 1)
+	// when the live path falls back to a slower tier, so the re-probe does not
+	// wait out the loop's current backoff or cooldown. Nil when no loop is
+	// running; kickUpgrade tolerates that.
+	upgradeKick chan struct{}
 
 	// resumeMode is set once the punch has confirmed the node supports the
 	// resume engine: the caller then holds its stdio with a resume.Client and
@@ -565,14 +573,16 @@ func (r *runner) callerCandidates(srflx *proto.Candidate) []proto.Candidate {
 // window → relay fallback. The first path to become ready wins and every other
 // attempt is closed.
 func (r *runner) race(ctx context.Context, p peer) (*winner, error) {
-	return r.raceMode(ctx, p, true)
+	return r.raceMode(ctx, p, true, true)
 }
 
-// raceMode is race with an explicit relay policy: allowRelay false omits the
-// central relay fallback (the background upgrade races only direct and peer
-// relay paths, since the session already rides the relay) and lets the caller's
-// bounded context end the race instead of a relay-start signal.
-func (r *runner) raceMode(ctx context.Context, p peer, allowRelay bool) (*winner, error) {
+// raceMode is race with an explicit policy: allowRelay false omits the central
+// relay fallback (the background upgrade races only direct and peer-relay
+// paths, since the session already rides the relay) and lets the caller's
+// bounded context end the race instead of a relay-start signal; allowPeerRelay
+// false omits the peer-relay stage too, so an upgrade from an existing
+// peer relay races only direct paths.
+func (r *runner) raceMode(ctx context.Context, p peer, allowRelay, allowPeerRelay bool) (*winner, error) {
 	ctx, cancelAll := context.WithCancel(ctx)
 	defer cancelAll()
 	ch := make(chan *winner, 8)
@@ -593,7 +603,7 @@ func (r *runner) raceMode(ctx context.Context, p peer, allowRelay bool) (*winner
 	// never reads runner state a later reconnect might mutate. Computed only
 	// when the stage can run; a direct win never touches the relay for it.
 	var prCands []proto.Candidate
-	peerRelay := r.peerRelayEnabled()
+	peerRelay := allowPeerRelay && r.peerRelayEnabled()
 	if peerRelay {
 		prCands = r.callerCandidates(r.srflx)
 	}
@@ -1043,11 +1053,12 @@ func (r *runner) pipeResume(ctx context.Context, w *winner) error {
 		return ctx.Err()
 	}
 
-	// Landed on the relay in resume mode: probe in the background for a faster
-	// direct or peer-relay path and swap to it seamlessly if one is better.
-	if w.kind == "relay" {
-		r.startUpgrade(rctx, cl)
-	}
+	// Always run the background path upgrade: a session that lands on direct
+	// stays idle, one on peer-relay upgrades to direct when it appears, and a
+	// later fall back to the relay re-arms the probe (redial kicks it). Record
+	// the tier the session actually landed on first.
+	r.setPathTier(tierForKind(w.kind))
+	r.startUpgrade(rctx, cl)
 
 	// End the session if the caller's context is cancelled, so the byte pipe
 	// and Run unblock instead of lingering on an idle-but-live transport.
@@ -1100,8 +1111,11 @@ func (r *runner) redial(ctx context.Context) (net.Conn, error) {
 		return nil, err
 	}
 	r.dbg("resume: reattached over %s", w.kind)
-	// A fall back to the relay re-arms the background upgrade.
-	r.upgraded.Store(w.kind != "relay")
+	// Record the path the reconnect landed on and wake the upgrade loop at
+	// once: a fall back to the relay (or peer-relay) re-arms the probe without
+	// waiting out the loop's current backoff, and landing on direct idles it.
+	r.setPathTier(tierForKind(w.kind))
+	r.kickUpgrade()
 	return newTransportConn(w.rw), nil
 }
 
