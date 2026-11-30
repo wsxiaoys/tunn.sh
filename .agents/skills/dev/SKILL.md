@@ -65,6 +65,15 @@ gh pr create --base master --title "..." --body "..."
 Report the PR URL and **stop** — no merge, no deploy. Keep the PR body honest
 about anything unverified.
 
+### Nothing unpublished
+
+This tree is published as-is, so keep operator-private content out of it: the
+deployment platform's name and its config, real machine or user names (fixtures
+derive from a neutral host — `dev@Workstation-A.local` → `workstation-a`),
+operator values (team ids, host IPs, app domains), and secrets. Deploy and
+environment specifics stay operator-local, as the last line of this file says.
+Commit messages count too — a message outlives the change.
+
 ### Demos (optional)
 
 For a user-visible flow, do an ad-hoc **visual check**: run the real thing by
