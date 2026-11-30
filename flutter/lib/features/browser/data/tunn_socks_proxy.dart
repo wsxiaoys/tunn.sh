@@ -1,0 +1,207 @@
+import 'dart:convert';
+
+import 'package:conduit/core/app_failure.dart';
+import 'package:conduit/features/browser/data/tunn_socks_library.dart';
+
+/// One room node the SOCKS5 proxy may route to, as the Go bridge takes it: the
+/// node's name and the inner SSH host key it must present (an `authorized_keys`
+/// line). A node without a pinned key is not routed by the engine.
+class SocksNode {
+  const SocksNode({required this.name, required this.hostKey});
+
+  /// The node name as `tunn dial` knows it (e.g. `laptop`).
+  final String name;
+
+  /// The node's inner SSH host key (an `authorized_keys` line); empty means the
+  /// node is unpinned and the engine refuses to route to it.
+  final String hostKey;
+
+  Map<String, Object?> toJson() => {'name': name, 'host_key': hostKey};
+
+  @override
+  bool operator ==(Object other) =>
+      other is SocksNode && other.name == name && other.hostKey == hostKey;
+
+  @override
+  int get hashCode => Object.hash(name, hostKey);
+
+  @override
+  String toString() => 'SocksNode($name)';
+}
+
+/// The loopback endpoint a running SOCKS5 proxy listens on, plus the fresh
+/// username/password the engine generated for this run. The WebView's proxy
+/// configuration and its credentials come from here.
+class TunnSocksEndpoint {
+  const TunnSocksEndpoint({
+    required this.addr,
+    required this.user,
+    required this.password,
+  });
+
+  /// The proxy's loopback address (`127.0.0.1:<port>`).
+  final String addr;
+  final String user;
+  final String password;
+
+  /// The host half of [addr].
+  String get host => addr.substring(0, addr.lastIndexOf(':'));
+
+  /// The port half of [addr].
+  int get port => int.parse(addr.substring(addr.lastIndexOf(':') + 1));
+
+  @override
+  bool operator ==(Object other) =>
+      other is TunnSocksEndpoint &&
+      other.addr == addr &&
+      other.user == user &&
+      other.password == password;
+
+  @override
+  int get hashCode => Object.hash(addr, user, password);
+
+  @override
+  String toString() => 'TunnSocksEndpoint($addr)';
+}
+
+/// Encodes the node list the C API takes: a JSON array of `{name, host_key}`.
+/// An empty list renders `[]`, which the engine reads as "no nodes".
+String encodeSocksNodes(List<SocksNode> nodes) =>
+    jsonEncode([for (final node in nodes) node.toJson()]);
+
+/// Parses the JSON `tunn_socks_start` returns:
+///
+///   `{"addr":"127.0.0.1:<port>","user":"...","pass":"..."}` on success
+///   `{"error":"..."}`                                        on failure
+///
+/// Returns the endpoint, or throws [AppFailure] with the bridge's error.
+TunnSocksEndpoint parseTunnSocksStart(String json) {
+  final Object? decoded;
+  try {
+    decoded = jsonDecode(json);
+  } on FormatException {
+    throw const AppFailure('The tunn socks bridge returned an invalid reply.');
+  }
+  if (decoded is! Map) {
+    throw const AppFailure('The tunn socks bridge returned an invalid reply.');
+  }
+  final error = decoded['error'];
+  if (error is String && error.isNotEmpty) {
+    throw AppFailure('Could not start the tunn.sh SOCKS proxy.', error);
+  }
+  final addr = decoded['addr'];
+  final user = decoded['user'];
+  final pass = decoded['pass'];
+  if (addr is! String ||
+      addr.isEmpty ||
+      user is! String ||
+      pass is! String) {
+    throw const AppFailure(
+      'The tunn socks bridge returned no proxy address or credentials.',
+    );
+  }
+  return TunnSocksEndpoint(addr: addr, user: user, password: pass);
+}
+
+/// Parses the `{"ok":true}` / `{"error":"..."}` reply the success-only verbs
+/// (`tunn_socks_update_nodes`, `tunn_socks_reset`) return, throwing
+/// [AppFailure] on an error or a malformed reply.
+void parseTunnSocksAck(String json) {
+  final Object? decoded;
+  try {
+    decoded = jsonDecode(json);
+  } on FormatException {
+    throw const AppFailure('The tunn socks bridge returned an invalid reply.');
+  }
+  if (decoded is! Map) {
+    throw const AppFailure('The tunn socks bridge returned an invalid reply.');
+  }
+  final error = decoded['error'];
+  if (error is String && error.isNotEmpty) {
+    throw AppFailure('The tunn.sh SOCKS proxy refused the request.', error);
+  }
+  if (decoded['ok'] != true) {
+    throw const AppFailure('The tunn.sh SOCKS proxy returned no confirmation.');
+  }
+}
+
+/// The lifecycle of the app's single in-process SOCKS5 proxy: start it once for
+/// the current room, keep its node list current, drop pooled connections when
+/// the app returns to the foreground ([reset]), and stop it when browsing ends.
+///
+/// The backend is injectable so Card 3 and the unit tests can drive the manager
+/// with a fake, with no native library present.
+class TunnSocksProxy {
+  TunnSocksProxy(this._backend);
+
+  final TunnSocksBackend _backend;
+
+  TunnSocksEndpoint? _endpoint;
+
+  /// The running proxy's loopback endpoint and credentials, or null when the
+  /// proxy is not running.
+  TunnSocksEndpoint? get endpoint => _endpoint;
+
+  /// Whether the proxy is running.
+  bool get isRunning => _endpoint != null;
+
+  /// Starts the proxy for one room ([relay], [user], the caller's [keyPem], the
+  /// pinned relay [relayHostKey] or `""`, and the room's [nodes]) and returns
+  /// the endpoint the WebView is configured with. Throws [AppFailure] on a
+  /// bridge error.
+  TunnSocksEndpoint start({
+    required String relay,
+    required String user,
+    required String keyPem,
+    String relayHostKey = '',
+    List<SocksNode> nodes = const [],
+  }) {
+    final reply = _backend.start(
+      relay: relay,
+      user: user,
+      keyPem: keyPem,
+      relayHostKey: relayHostKey,
+      nodesJson: encodeSocksNodes(nodes),
+    );
+    final endpoint = parseTunnSocksStart(reply);
+    _endpoint = endpoint;
+    return endpoint;
+  }
+
+  /// Replaces the running proxy's node list, leaving its listener and
+  /// credentials untouched. Throws [AppFailure] when the proxy is not running
+  /// or the bridge refuses the update.
+  void updateNodes(List<SocksNode> nodes) {
+    final endpoint = _requireEndpoint('update nodes on');
+    parseTunnSocksAck(
+      _backend.updateNodes(endpoint.addr, encodeSocksNodes(nodes)),
+    );
+  }
+
+  /// Drops the proxy's pooled node connections, keeping its listener, so a
+  /// foregrounded browser redials on the next request. Throws [AppFailure] when
+  /// the proxy is not running or the bridge refuses the reset.
+  void reset() {
+    final endpoint = _requireEndpoint('reset');
+    parseTunnSocksAck(_backend.reset(endpoint.addr));
+  }
+
+  /// Stops the proxy. It is idempotent: a second [stop] (or a [stop] before any
+  /// [start]) does nothing.
+  void stop() {
+    final endpoint = _endpoint;
+    if (endpoint == null) {
+      return;
+    }
+    _endpoint = null;
+    _backend.stop(endpoint.addr);
+  }
+
+  TunnSocksEndpoint _requireEndpoint(String verb) {
+    final endpoint = _endpoint;
+    if (endpoint == null) {
+      throw AppFailure('Cannot $verb the tunn.sh SOCKS proxy: not running.');
+    }
+    return endpoint;
+  }
+}

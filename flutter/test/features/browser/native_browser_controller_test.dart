@@ -1,0 +1,218 @@
+import 'package:conduit/features/browser/presentation/native_browser_view.dart';
+import 'package:flutter/material.dart';
+import 'package:flutter/services.dart';
+import 'package:flutter_test/flutter_test.dart';
+
+const _codec = StandardMethodCodec();
+
+void main() {
+  TestWidgetsFlutterBinding.ensureInitialized();
+
+  final messenger = TestDefaultBinaryMessengerBinding.instance.defaultBinaryMessenger;
+
+  /// Feeds one platform -> Dart event into [channel] as the native view would.
+  Future<void> emit(int viewId, String method, Map<String, Object?> args) {
+    return messenger.handlePlatformMessage(
+      nativeBrowserChannelName(viewId),
+      _codec.encodeMethodCall(MethodCall(method, args)),
+      (_) {},
+    );
+  }
+
+  group('NativeBrowserController commands', () {
+    late NativeBrowserController controller;
+    late List<MethodCall> calls;
+
+    setUp(() {
+      controller = NativeBrowserController();
+      calls = <MethodCall>[];
+    });
+
+    tearDown(() {
+      controller.dispose();
+      messenger.setMockMethodCallHandler(
+        MethodChannel(nativeBrowserChannelName(7)),
+        null,
+      );
+    });
+
+    void attachWithRecorder() {
+      messenger.setMockMethodCallHandler(
+        MethodChannel(nativeBrowserChannelName(7)),
+        (call) async {
+          calls.add(call);
+          return null;
+        },
+      );
+      controller.attach(7);
+    }
+
+    test('loadUrl/goBack/goForward/reload/stopLoading reach the view channel',
+        () async {
+      attachWithRecorder();
+
+      await controller.loadUrl('http://laptop.tunn:8080');
+      await controller.goBack();
+      await controller.goForward();
+      await controller.reload();
+      await controller.stopLoading();
+
+      expect(calls.map((call) => call.method), [
+        'loadUrl',
+        'goBack',
+        'goForward',
+        'reload',
+        'stopLoading',
+      ]);
+      expect(calls.first.arguments, {'url': 'http://laptop.tunn:8080'});
+      expect(calls[1].arguments, isNull);
+    });
+
+    test('commands before attach are inert', () async {
+      await controller.loadUrl('http://laptop.tunn:8080');
+      expect(calls, isEmpty);
+      expect(controller.viewId, isNull);
+    });
+
+    test('re-attaching detaches the previous view', () async {
+      attachWithRecorder();
+      controller.attach(7);
+      expect(controller.viewId, 7);
+
+      await controller.loadUrl('http://gpu.tunn:3000');
+      expect(calls.single.arguments, {'url': 'http://gpu.tunn:3000'});
+    });
+  });
+
+  group('NativeBrowserController events', () {
+    late NativeBrowserController controller;
+
+    setUp(() {
+      controller = NativeBrowserController();
+      controller.attach(7);
+    });
+
+    tearDown(() {
+      controller.dispose();
+      messenger.setMockMethodCallHandler(
+        MethodChannel(nativeBrowserChannelName(7)),
+        null,
+      );
+    });
+
+    test('an onNavigationState event updates the navigation notifier', () async {
+      await emit(7, 'onNavigationState', {
+        'url': 'http://laptop.tunn:8080/login',
+        'title': 'Sign in',
+        'canGoBack': true,
+        'canGoForward': false,
+        'isLoading': false,
+        'progress': 1.0,
+      });
+
+      final state = controller.navigation.value!;
+      expect(state.url, 'http://laptop.tunn:8080/login');
+      expect(state.title, 'Sign in');
+      expect(state.canGoBack, isTrue);
+      expect(state.canGoForward, isFalse);
+      expect(state.isLoading, isFalse);
+      expect(state.progress, 1.0);
+    });
+
+    test('an onLoadError event updates the error notifier', () async {
+      await emit(7, 'onLoadError', {
+        'url': 'http://gpu.tunn:3000',
+        'code': -1004,
+        'message': 'Could not connect to the server.',
+      });
+
+      final failure = controller.error.value!;
+      expect(failure.url, 'http://gpu.tunn:3000');
+      expect(failure.code, -1004);
+      expect(failure.message, contains('connect'));
+    });
+
+    test('a malformed event payload is ignored', () async {
+      await emit(7, 'onNavigationState', {'url': 42});
+      expect(controller.navigation.value, isNull);
+
+      await emit(7, 'onLoadError', {'code': 'nope'});
+      expect(controller.error.value, isNull);
+    });
+
+    test('detach clears the state and stops listening', () async {
+      await emit(7, 'onNavigationState', {
+        'url': 'http://laptop.tunn:8080',
+        'title': 'home',
+        'canGoBack': false,
+        'canGoForward': false,
+        'isLoading': true,
+        'progress': 0.4,
+      });
+      expect(controller.navigation.value, isNotNull);
+
+      controller.detach();
+      expect(controller.navigation.value, isNull);
+      expect(controller.error.value, isNull);
+      expect(controller.viewId, isNull);
+    });
+  });
+
+  group('BrowserNavigationState/BrowserLoadError parsing', () {
+    test('reads a well-formed navigation payload', () {
+      final state = BrowserNavigationState.tryParse({
+        'url': 'http://x.tunn',
+        'title': 'x',
+        'canGoBack': true,
+        'canGoForward': true,
+        'isLoading': false,
+        'progress': 0.5,
+      });
+      expect(state, isNotNull);
+      expect(state!.progress, 0.5);
+    });
+
+    test('rejects an incomplete navigation payload', () {
+      expect(BrowserNavigationState.tryParse(null), isNull);
+      expect(BrowserNavigationState.tryParse('nope'), isNull);
+      expect(BrowserNavigationState.tryParse({'url': 'http://x.tunn'}), isNull);
+    });
+
+    test('reads a well-formed load-error payload and rejects others', () {
+      final failure = BrowserLoadError.tryParse({
+        'url': 'http://x.tunn',
+        'code': -999,
+        'message': 'cancelled',
+      });
+      expect(failure, isNotNull);
+      expect(failure!.code, -999);
+
+      expect(BrowserLoadError.tryParse({'url': 'http://x.tunn'}), isNull);
+      expect(BrowserLoadError.tryParse(null), isNull);
+    });
+  });
+
+  group('NativeBrowserView', () {
+    testWidgets('renders a placeholder off iOS/macOS', (tester) async {
+      final controller = NativeBrowserController();
+      addTearDown(controller.dispose);
+
+      await tester.pumpWidget(
+        MaterialApp(
+          home: NativeBrowserView(
+            controller: controller,
+            proxyHost: '127.0.0.1',
+            proxyPort: 54321,
+            proxyUser: 'u',
+            proxyPass: 'p',
+            isIOS: false,
+            isMacOS: false,
+          ),
+        ),
+      );
+
+      expect(find.textContaining('available on iOS and macOS'), findsOneWidget);
+      expect(controller.viewId, isNull);
+    });
+  });
+}
