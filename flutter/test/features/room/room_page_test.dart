@@ -1,3 +1,5 @@
+import 'dart:async';
+
 import 'package:conduit/core/theme/app_palette.dart';
 import 'package:conduit/features/room/data/netcheck_probe.dart';
 import 'package:conduit/features/room/domain/netcheck_result.dart';
@@ -19,6 +21,30 @@ class _FakeNetcheckProbe implements NetcheckProbe {
   Future<NetcheckResult> run(String relay) async {
     relays.add(relay);
     return result;
+  }
+}
+
+/// A probe held open until the test releases it, so the loading state can be
+/// observed between the tap and the reading.
+class _ControllableNetcheckProbe implements NetcheckProbe {
+  final completer = Completer<NetcheckResult>();
+  final relays = <String>[];
+
+  @override
+  Future<NetcheckResult> run(String relay) {
+    relays.add(relay);
+    return completer.future;
+  }
+}
+
+/// A probe that fails, so the error state can be observed.
+class _FailingNetcheckProbe implements NetcheckProbe {
+  final relays = <String>[];
+
+  @override
+  Future<NetcheckResult> run(String relay) async {
+    relays.add(relay);
+    throw StateError('no route to relay');
   }
 }
 
@@ -169,5 +195,56 @@ void main() {
     // just its Files action.
     expect(find.byIcon(Icons.travel_explore_rounded), findsOneWidget);
     expect(find.byIcon(Icons.folder_outlined), findsOneWidget);
+  });
+
+  testWidgets('the reading shows a loading state while the probe runs',
+      (tester) async {
+    final probe = _ControllableNetcheckProbe();
+    final controller = await readyController(const [
+      RoomNode(name: 'laptop', online: true),
+    ]);
+
+    await tester.pumpWidget(wrap(controller, netcheckProbe: probe));
+    await tester.pumpAndSettle();
+
+    await tester.tap(find.byIcon(Icons.travel_explore_rounded));
+    await tester.pump();
+
+    // Between the tap and the probe returning, the row reads as loading.
+    expect(find.textContaining('Checking NAT & relay'), findsOneWidget);
+    expect(find.byType(CircularProgressIndicator), findsOneWidget);
+    expect(probe.relays, ['tunn.sh']);
+
+    probe.completer.complete(
+      const NetcheckResult(
+        nat: 'symmetric',
+        external: '9.9.9.9:1',
+        relayRtt: Duration(milliseconds: 42),
+        relayRegion: 'fra',
+      ),
+    );
+    await tester.pumpAndSettle();
+
+    expect(find.text('symmetric'), findsOneWidget);
+    expect(find.text('42ms · fra'), findsOneWidget);
+  });
+
+  testWidgets('the reading shows an error state when the probe fails',
+      (tester) async {
+    final probe = _FailingNetcheckProbe();
+    final controller = await readyController(const [
+      RoomNode(name: 'laptop', online: true),
+      RoomNode(name: 'gpu', online: true),
+    ]);
+
+    await tester.pumpWidget(wrap(controller, netcheckProbe: probe));
+    await tester.pumpAndSettle();
+
+    await tester.tap(find.byIcon(Icons.travel_explore_rounded));
+    await tester.pumpAndSettle();
+
+    expect(find.textContaining('Network check failed'), findsOneWidget);
+    // Still exactly one probe, for the room, even on failure.
+    expect(probe.relays, ['tunn.sh']);
   });
 }
