@@ -89,6 +89,12 @@ type PingConfig struct {
 	Count         int      // echo probes per route (default 5)
 	Bw            bool     // also measure bounded upload/download throughput
 	Log           io.Writer
+	// TicketCachePath overrides the TLS session-ticket cache file ("" =
+	// $TUNN_CACHE/tlstickets.json, falling back to $XDG_CACHE_HOME/tunn.sh or
+	// ~/.cache/tunn.sh), shared with `tunn dial` so a ping warms the tickets a
+	// later dial resumes. Tests set it to keep the cache isolated; production
+	// leaves it empty. See ticketcache.go.
+	TicketCachePath string
 
 	// transport overrides the relay-side transport (a test seam). Nil selects
 	// the desktop stock-ssh transport.
@@ -585,7 +591,7 @@ func (p *pinger) routeWANReady(ctx context.Context, r RouteResult, srflx *proto.
 	case <-seen:
 		woke = true
 		p.dbg("direct-wan: punch ping seen; dialing known srflx early")
-		launch(knownWAN, pinTLSDirect(knownPub, tok, proto.DirectFlagDiag))
+		launch(knownWAN, p.directTLS(knownPub, tok, proto.DirectFlagDiag))
 	case res := <-respCh:
 		a, done := p.applyWANResp(r, res, launch, start)
 		if done {
@@ -764,7 +770,7 @@ func (p *pinger) punchWithToken(ctx context.Context, tok string, srflx *proto.Ca
 	if err != nil {
 		return punched{}, fmt.Errorf("punch host key: %w", err)
 	}
-	return punched{cands: resp.Candidates, token: tok, tlsx: pinTLSDirect(pub, tok, proto.DirectFlagDiag)}, nil
+	return punched{cands: resp.Candidates, token: tok, tlsx: p.directTLS(pub, tok, proto.DirectFlagDiag)}, nil
 }
 
 // openDirect races every candidate to the node concurrently over QUIC,
@@ -855,6 +861,24 @@ func drainRaces(ch <-chan raceResult, n int) {
 	}
 }
 
+// dialQUIC opens one QUIC connection to a direction candidate. When tlsx
+// carries a client session cache (see directTLS) it uses DialEarly so a cached
+// ticket resumes in 0-RTT; otherwise it is a plain 1-RTT dial.
+func (p *pinger) dialQUIC(ctx context.Context, addr net.Addr, tlsx *tls.Config, qc *quic.Config) (*quic.Conn, error) {
+	if tlsx.ClientSessionCache != nil {
+		return p.tr.DialEarly(ctx, addr, tlsx, qc)
+	}
+	return p.tr.Dial(ctx, addr, tlsx, qc)
+}
+
+// directTLS builds the direct-dial TLS config for a node whose ed25519 host key
+// is hostPub, attaching the host-key-bound session-ticket cache shared with
+// `tunn dial` when 0-RTT is enabled. Peer-relay legs keep pinTLS (no cache):
+// only rung 3 (tunn-direct/3) can resume.
+func (p *pinger) directTLS(hostPub ed25519.PublicKey, token string, flags byte) *tls.Config {
+	return pinTLSDirectCached(hostPub, token, flags, p.ticketCacheFor(hostPub))
+}
+
 // dialCandidate opens one QUIC connection to a candidate, pins the node's host
 // key, exchanges the rung-3 preface (which carries the token and DirectFlagDiag)
 // and returns the diagnostic session.
@@ -869,7 +893,7 @@ func (p *pinger) dialCandidate(ctx context.Context, c proto.Candidate, token str
 	}
 	dctx, cancel := context.WithTimeout(ctx, timeout)
 	defer cancel()
-	qconn, err := p.tr.Dial(dctx, addr, tlsx, quicConfig())
+	qconn, err := p.dialQUIC(dctx, addr, tlsx, quicConfig())
 	if err != nil {
 		return nil, err
 	}
@@ -877,22 +901,22 @@ func (p *pinger) dialCandidate(ctx context.Context, c proto.Candidate, token str
 	// the preface (WriteDirectHello / ReadDirectAck), close qconn immediately
 	// so drainRaces does not wait out prefaceTimeout.
 	stopCancel := context.AfterFunc(ctx, func() { _ = qconn.CloseWithError(0, "") })
-	if qconn.ConnectionState().TLS.NegotiatedProtocol == proto.DirectALPN3 {
+	if directRung3(qconn, tlsx) {
 		// Rung 3: the TLS handshake carried the token and DirectFlagDiag, so
 		// the node already routed the stream to its diagnostic handler; open it
-		// and hand it back with no preface and no ack.
-		st, err := qconn.OpenStreamSync(ctx)
+		// and hand it back with no preface and no ack. A rejected 0-RTT attempt
+		// falls back to the 1-RTT connection (see openDirectRung3).
+		var pipe *quicPipe
+		qconn, pipe, err = openDirectRung3(ctx, qconn, tlsx.ClientSessionCache != nil)
 		if err != nil {
 			stopCancel()
 			_ = qconn.CloseWithError(0, "")
 			return nil, err
 		}
 		if !stopCancel() {
-			_ = st.Close()
-			_ = qconn.CloseWithError(0, "")
+			_ = pipe.Close()
 			return nil, ctx.Err()
 		}
-		pipe := &quicPipe{st: st, conn: qconn}
 		return &liveDiag{c: diag.NewConn(pipe), cand: host, close: pipe.Close, deadline: pipe.SetDeadline}, nil
 	}
 	st, err := qconn.OpenStreamSync(ctx)

@@ -25,9 +25,16 @@ func quicConfig() *quic.Config {
 // QUIC listener. Each direct or peer-relay connection opens exactly one
 // bidirectional stream, so a peer that opens more is flooding and is refused
 // rather than allowed to pin goroutines until the preface timeout.
+//
+// Allow0RTT lets a repeat direct caller resume its TLS session and send the
+// first byte in 0-RTT (see direct.go startQUIC, dial/ticketcache.go). The
+// security boundary is unchanged: GetConfigForClient still validates the
+// one-time punch token on the ClientHello, handleQUIC3 still consumes it, and
+// real authorization stays in the inner SSH keys / resume nonce.
 func quicListenerConfig() *quic.Config {
 	c := quicConfig()
 	c.MaxIncomingStreams = netwin.QUICMaxIncomingStreams
 	c.MaxIncomingUniStreams = netwin.QUICMaxIncomingUniStreams
+	c.Allow0RTT = true
 	return c
 }
