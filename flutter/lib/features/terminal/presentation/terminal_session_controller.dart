@@ -4,8 +4,11 @@ import 'dart:convert';
 import 'package:conduit/core/app_failure.dart';
 import 'package:conduit/core/theme/terminal_appearance.dart';
 import 'package:conduit/features/room/domain/room_target.dart';
+import 'package:conduit/features/sftp/domain/sftp_session.dart';
 import 'package:conduit/features/terminal/domain/network_connectivity.dart';
+import 'package:conduit/features/terminal/domain/node_status.dart';
 import 'package:conduit/features/terminal/domain/roaming_terminal_session.dart';
+import 'package:conduit/features/terminal/domain/ssh_session_aux.dart';
 import 'package:conduit/features/terminal/domain/ssh_terminal_repository.dart';
 import 'package:conduit/features/terminal/domain/ssh_terminal_session.dart';
 import 'package:conduit/features/terminal/domain/terminal_string_sequence_filter.dart';
@@ -27,6 +30,9 @@ class TerminalSessionController extends ChangeNotifier {
     required this.host,
     required this.repository,
     this.connectivity,
+    this.statsPollInterval = const Duration(seconds: 5),
+    this.cwdPollInterval = const Duration(seconds: 3),
+    this.cpuWarmupDelay = const Duration(milliseconds: 1200),
     TerminalEnterSequence enterSequence = TerminalEnterSequence.cr,
   }) : keyboard = TerminalKeyboardController(defaultInputHandler),
        terminal = Terminal(maxLines: 10000) {
@@ -37,6 +43,17 @@ class TerminalSessionController extends ChangeNotifier {
   final RoomTarget host;
   final SshTerminalRepository repository;
   final NetworkConnectivity? connectivity;
+
+  /// How often the node's cpu/mem/disk sample is refreshed while connected.
+  final Duration statsPollInterval;
+
+  /// How often the active shell's working directory is refreshed.
+  final Duration cwdPollInterval;
+
+  /// A second stats read this long after connect, because Linux `/proc/stat`
+  /// needs two samples to compute a CPU percentage.
+  final Duration cpuWarmupDelay;
+
   final TerminalKeyboardController keyboard;
   final Terminal terminal;
   final _outputFilter = TerminalStringSequenceFilter();
@@ -62,6 +79,19 @@ class TerminalSessionController extends ChangeNotifier {
   int _connectionGeneration = 0;
   int? _lastIosEnterOutputMs;
 
+  String? _cwd;
+  String? _gitBranch;
+  NodeStats? _nodeStats;
+  Timer? _statsTimer;
+  Timer? _cwdTimer;
+  Timer? _cpuWarmupTimer;
+  bool _pollingCwd = false;
+  bool _pollingStats = false;
+  int _cwdPollCount = 0;
+  // Bumped whenever polling stops, so an in-flight poll that resolves after a
+  // disconnect cannot repopulate the cleared status.
+  int _statusEpoch = 0;
+
   static const _iosDuplicateEnterWindow = Duration(milliseconds: 80);
 
   TerminalConnectionStatus get status => _status;
@@ -73,6 +103,43 @@ class TerminalSessionController extends ChangeNotifier {
   TunnelRoute? get tunnelRoute => _tunnelRoute;
   bool get isConnected => _status == TerminalConnectionStatus.connected;
   TerminalEnterSequence get enterSequence => _enterSequence;
+
+  /// The active shell's working directory, or null when the node does not
+  /// report one (an older node, or no interactive shell).
+  String? get cwd => _cwd;
+
+  /// The git branch at [cwd], or null outside a repository / without git.
+  String? get gitBranch => _gitBranch;
+
+  /// The node's latest cpu/mem/disk sample, or null when unavailable.
+  NodeStats? get nodeStats => _nodeStats;
+
+  /// The auxiliary capabilities of the active session, when it exposes any.
+  SshSessionAux? get _aux {
+    final session = _session;
+    return session is SshSessionAux ? session as SshSessionAux : null;
+  }
+
+  /// Opens a files session sharing the active terminal's SSH connection.
+  Future<SftpSession> openSftp() {
+    final aux = _aux;
+    if (aux == null || !isConnected) {
+      throw const AppFailure('Not connected to a node.');
+    }
+    return aux.openSftp();
+  }
+
+  /// Runs one non-interactive command on the active terminal's connection.
+  Future<ExecOutput> exec(
+    String command, {
+    Duration timeout = const Duration(seconds: 8),
+  }) {
+    final aux = _aux;
+    if (aux == null || !isConnected) {
+      throw const AppFailure('Not connected to a node.');
+    }
+    return aux.exec(command, timeout: timeout);
+  }
 
   set enterSequence(TerminalEnterSequence sequence) {
     if (_enterSequence == sequence) {
@@ -151,6 +218,8 @@ class TerminalSessionController extends ChangeNotifier {
       _doneSubscription = session.done.asStream().listen((_) {
         if (_status == TerminalConnectionStatus.connected) {
           _status = TerminalConnectionStatus.disconnected;
+          _stopStatusPolling();
+          _clearNodeStatus();
           terminal.write('\r\nConnection closed.\r\n');
           notifyListeners();
         }
@@ -164,6 +233,7 @@ class TerminalSessionController extends ChangeNotifier {
 
       _status = TerminalConnectionStatus.connected;
       notifyListeners();
+      _startStatusPolling();
     } on AppFailure catch (failure) {
       if (_disposed || generation != _connectionGeneration) {
         return;
@@ -200,6 +270,8 @@ class TerminalSessionController extends ChangeNotifier {
   Future<void> _closeSession() async {
     _connectionGeneration += 1;
 
+    _stopStatusPolling();
+    _clearNodeStatus();
     _resizeTimer?.cancel();
     _resizeTimer = null;
     await _stdoutSubscription?.cancel();
@@ -374,6 +446,170 @@ class TerminalSessionController extends ChangeNotifier {
     notifyListeners();
   }
 
+  /// Begins polling cwd and stats for a session that exposes [SshSessionAux].
+  /// A session without those capabilities polls nothing.
+  void _startStatusPolling() {
+    _stopStatusPolling();
+    if (_aux == null) {
+      return;
+    }
+    _cwdPollCount = 0;
+    unawaited(_pollCwd());
+    unawaited(_pollStats());
+    _cpuWarmupTimer = Timer(cpuWarmupDelay, () {
+      if (_nodeStats == null || _nodeStats!.cpu < 0) {
+        unawaited(_pollStats());
+      }
+    });
+    _statsTimer = Timer.periodic(
+      statsPollInterval,
+      (_) => unawaited(_pollStats()),
+    );
+    _cwdTimer = Timer.periodic(cwdPollInterval, (_) => unawaited(_pollCwd()));
+  }
+
+  void _stopStatusPolling() {
+    _statusEpoch += 1;
+    _statsTimer?.cancel();
+    _cwdTimer?.cancel();
+    _cpuWarmupTimer?.cancel();
+    _statsTimer = null;
+    _cwdTimer = null;
+    _cpuWarmupTimer = null;
+    _pollingCwd = false;
+    _pollingStats = false;
+    _cwdPollCount = 0;
+  }
+
+  void _clearNodeStatus() {
+    _cwd = null;
+    _gitBranch = null;
+    _nodeStats = null;
+  }
+
+  Future<void> _pollCwd() async {
+    if (_disposed || !isConnected || _pollingCwd) {
+      return;
+    }
+    final aux = _aux;
+    if (aux == null) {
+      return;
+    }
+    _pollingCwd = true;
+    final epoch = _statusEpoch;
+    try {
+      final cwd = await aux.fetchCwd();
+      if (_disposed || !isConnected || epoch != _statusEpoch) {
+        return;
+      }
+      if (cwd != null && cwd.isNotEmpty) {
+        if (cwd != _cwd) {
+          _cwd = cwd;
+          _gitBranch = null;
+          _notifyStatus();
+          unawaited(_resolveBranch(cwd));
+        }
+      } else if (_cwd != null) {
+        _cwd = null;
+        _gitBranch = null;
+        _notifyStatus();
+      }
+      _cwdPollCount += 1;
+      // `git checkout` does not move the folder, so refresh the branch every
+      // few cwd polls as well as on a folder change.
+      final current = _cwd;
+      if (current != null && _cwdPollCount % 3 == 0) {
+        unawaited(_resolveBranch(current));
+      }
+    } catch (_) {
+      // A status probe must never surface an error.
+    } finally {
+      _pollingCwd = false;
+    }
+  }
+
+  Future<void> _resolveBranch(String cwd) async {
+    final aux = _aux;
+    if (aux == null) {
+      return;
+    }
+    final epoch = _statusEpoch;
+    String? branch;
+    try {
+      final result = await aux.exec(gitCmd(cwd, 'rev-parse --abbrev-ref HEAD'));
+      if (result.exitCode == 0) {
+        final name = result.stdout.trim();
+        if (name.isNotEmpty) {
+          final head = name.split('\n').first.trim();
+          branch = head == 'HEAD' ? await _detachedHead(aux, cwd) : head;
+        }
+      }
+    } catch (_) {
+      // git missing or the folder is not a repository: no branch.
+      branch = null;
+    }
+    if (_disposed || !isConnected || epoch != _statusEpoch || cwd != _cwd) {
+      return;
+    }
+    _setGitBranch(branch);
+  }
+
+  /// A detached HEAD's short commit id, or the literal `HEAD` when git cannot
+  /// resolve one.
+  Future<String?> _detachedHead(SshSessionAux aux, String cwd) async {
+    try {
+      final result = await aux.exec(gitCmd(cwd, 'rev-parse --short HEAD'));
+      if (result.exitCode == 0) {
+        final sha = result.stdout.trim();
+        if (sha.isNotEmpty) {
+          return sha.split('\n').first.trim();
+        }
+      }
+    } catch (_) {
+      // Fall through to the literal label.
+    }
+    return 'HEAD';
+  }
+
+  void _setGitBranch(String? branch) {
+    if (branch == _gitBranch) {
+      return;
+    }
+    _gitBranch = branch;
+    _notifyStatus();
+  }
+
+  Future<void> _pollStats() async {
+    if (_disposed || !isConnected || _pollingStats) {
+      return;
+    }
+    final aux = _aux;
+    if (aux == null) {
+      return;
+    }
+    _pollingStats = true;
+    final epoch = _statusEpoch;
+    try {
+      final stats = await aux.fetchStats();
+      if (_disposed || !isConnected || epoch != _statusEpoch || stats == null) {
+        return;
+      }
+      _nodeStats = stats;
+      _notifyStatus();
+    } catch (_) {
+      // Stats are best-effort; keep the last sample on a failure.
+    } finally {
+      _pollingStats = false;
+    }
+  }
+
+  void _notifyStatus() {
+    if (_disposed) {
+      return;
+    }
+    notifyListeners();
+  }
+
   /// Repaints the header when the engine's live route changes (a background
   /// upgrade moves the session off the relay without any session event).
   void _handleTunnelRouteChanged() {
@@ -398,6 +634,8 @@ class TerminalSessionController extends ChangeNotifier {
   void dispose() {
     _disposed = true;
     _connectionGeneration += 1;
+    _stopStatusPolling();
+    _clearNodeStatus();
     _tunnelRouteListenable?.removeListener(_handleTunnelRouteChanged);
     _tunnelRouteListenable = null;
     _resizeTimer?.cancel();
