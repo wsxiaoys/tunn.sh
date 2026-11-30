@@ -623,6 +623,7 @@ class _TerminalFilesPanelState extends State<TerminalFilesPanel> {
     final muted = palette.mutedForegroundFor(brightness);
     return ListTile(
       dense: true,
+      contentPadding: const EdgeInsets.only(left: 16, right: 4),
       leading: Icon(
         entry.isDirectory
             ? Icons.folder_rounded
