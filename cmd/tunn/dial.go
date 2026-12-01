@@ -46,8 +46,19 @@ func runDial(args []string, stderr io.Writer) int {
 		Stdout:   os.Stdout,
 	})
 	if err != nil {
-		fmt.Fprintln(stderr, "tunn.sh: dial:", err)
+		fmt.Fprintln(stderr, dialErrorLine(err))
 		return exitErr
 	}
 	return 0
+}
+
+// dialErrorLine renders a dial failure for stderr without double-prefixing a
+// message the server already stamped with "tunn.sh:". Such a message (an
+// unknown/offline/denied target, surfaced through the punch or the relay) is
+// printed verbatim; anything else gets the local "tunn.sh: dial:" tag.
+func dialErrorLine(err error) string {
+	if msg := err.Error(); strings.HasPrefix(msg, "tunn.sh:") {
+		return msg
+	}
+	return "tunn.sh: dial: " + err.Error()
 }

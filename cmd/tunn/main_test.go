@@ -3,6 +3,7 @@ package main
 import (
 	"context"
 	"encoding/json"
+	"errors"
 	"fmt"
 	"io"
 	"os"
@@ -640,5 +641,23 @@ func TestTopLevelVersion(t *testing.T) {
 	}
 	if !strings.HasPrefix(out.String(), "tunn ") {
 		t.Errorf("version stdout = %q", out.String())
+	}
+}
+
+// runDial must not double-prefix a message the server already stamped with
+// "tunn.sh:" (a refusal surfaced through the punch or the relay), while a local
+// failure keeps the "tunn.sh: dial:" tag.
+func TestDialErrorLineNoDoublePrefix(t *testing.T) {
+	cases := []struct {
+		err  error
+		want string
+	}{
+		{errors.New(`tunn.sh: unknown node "gpu2" (did you mean "gpu-2"?)`), `tunn.sh: unknown node "gpu2" (did you mean "gpu-2"?)`},
+		{errors.New("nonexistent: no path to tunn.sh+gpu2"), "tunn.sh: dial: nonexistent: no path to tunn.sh+gpu2"},
+	}
+	for _, tc := range cases {
+		if got := dialErrorLine(tc.err); got != tc.want {
+			t.Errorf("dialErrorLine(%q) = %q, want %q", tc.err, got, tc.want)
+		}
 	}
 }

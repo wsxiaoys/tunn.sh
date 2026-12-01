@@ -34,6 +34,7 @@ import (
 	"context"
 	"crypto/ed25519"
 	"crypto/tls"
+	"errors"
 	"fmt"
 	"io"
 	"net"
@@ -82,6 +83,10 @@ const (
 	rttReportTimeout  = 10 * time.Second
 	punchTimeout      = 8 * time.Second // the punch signaling exchange (ssh)
 	relayStartTimeout = 8 * time.Second // the relay's first byte (readiness)
+	// relayStderrGrace bounds how long DialRelay waits for the `ssh -W` child
+	// to flush its stderr (the relay's refusal line) after a failed readiness
+	// peek, so a definitive server error is surfaced instead of a bare EOF.
+	relayStderrGrace = 2 * time.Second
 	// stunGatherTimeout bounds the caller's STUN gather so a slow or
 	// unreachable STUN server never delays the LAN race for long: the caller
 	// punches with whatever mapping (if any) it has by then.
@@ -238,6 +243,11 @@ type runner struct {
 	attempts []*attempt
 	chosen   atomic.Pointer[winner]
 	count    counter
+	// relayErr is the relay fallback's own failure for the current race, so a
+	// race that ends with no winner can surface the server's real message
+	// (unknown/offline/denied target) instead of a generic "no path" line.
+	// Guarded by mu (set from the relay goroutine, read on the race goroutine).
+	relayErr error
 
 	// raceMu serializes transport races (the resume reconnect and the
 	// background path upgrade) so they never share the one-shot race state.
@@ -413,4 +423,31 @@ func (r *runner) warnPunchDenied(err error) {
 		return
 	}
 	r.warn("punch denied by the relay (%v); using the relay", err)
+}
+
+// recordRelayErr stores the relay fallback's failure for the current race. The
+// race reads it back through relayFailure once every attempt (the relay
+// included) has finished.
+func (r *runner) recordRelayErr(err error) {
+	r.mu.Lock()
+	r.relayErr = err
+	r.mu.Unlock()
+}
+
+// relayFailure returns the relay fallback's own error when it carries a message
+// worth surfacing, and nil when it says nothing more than "the relay did not
+// answer" (bare io.EOF, a canceled/expired context, or an empty message). The
+// race uses a non-nil result in place of its generic "no path" error, so the
+// server's real refusal (unknown/offline/denied target) reaches the user.
+func (r *runner) relayFailure() error {
+	r.mu.Lock()
+	err := r.relayErr
+	r.mu.Unlock()
+	if err == nil || strings.TrimSpace(err.Error()) == "" {
+		return nil
+	}
+	if errors.Is(err, io.EOF) || errors.Is(err, context.Canceled) || errors.Is(err, context.DeadlineExceeded) {
+		return nil
+	}
+	return err
 }

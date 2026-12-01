@@ -35,6 +35,9 @@ func (r *runner) raceMode(ctx context.Context, p peer, allowRelay, allowPeerRela
 	ctx, cancelAll := context.WithCancel(ctx)
 	defer cancelAll()
 	ch := make(chan *winner, 8)
+	// Clear the relay fallback's error from any previous race, so this race's
+	// "no path" report only ever reflects its own relay attempt.
+	r.recordRelayErr(nil)
 
 	// Snapshot the per-race material once, so a reconnect's later mutation of
 	// r.token / r.tlsx cannot race a probe goroutine still winding down from
@@ -125,6 +128,11 @@ func (r *runner) raceMode(ctx context.Context, p peer, allowRelay, allowPeerRela
 			r.abortLosers(w)
 			return w, nil
 		default:
+		}
+		// Surface the relay's own message (an unknown/offline/denied target)
+		// when it has one, instead of hiding it behind the generic line.
+		if rerr := r.relayFailure(); rerr != nil {
+			return nil, rerr
 		}
 		return nil, fmt.Errorf("tunn.sh: no path to %s (no candidate answered and the relay failed)", r.cfg.Target)
 	case <-ctx.Done():
@@ -550,6 +558,7 @@ func (r *runner) startRelayTransport(ch chan<- *winner) {
 		}
 		rw, err := r.transport.DialRelay(dctx)
 		if err != nil {
+			r.recordRelayErr(err)
 			r.dbg("relay: %v", err)
 			return
 		}
