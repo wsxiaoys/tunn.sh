@@ -877,7 +877,9 @@ class _BrowserPageState extends State<BrowserPage>
                 icon: const Icon(Icons.arrow_back_rounded),
                 onPressed: () => Navigator.of(context).maybePop(),
               ),
-        titleSpacing: 0,
+        // Editing drops the leading Room button, so the field takes the
+        // page's edge inset instead of running into the screen edge.
+        titleSpacing: editing ? TunnSpace.md : 0,
         title: ListenableBuilder(
           listenable: workspace,
           builder: (context, _) => _AddressBar(
