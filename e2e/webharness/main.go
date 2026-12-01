@@ -27,6 +27,7 @@ import (
 	gossh "golang.org/x/crypto/ssh"
 
 	"tunn.sh/e2e/internal/port"
+	"tunn.sh/internal/env"
 	"tunn.sh/internal/node"
 	"tunn.sh/internal/pair"
 	"tunn.sh/internal/server"
@@ -83,8 +84,11 @@ func main() {
 				"-o", "UserKnownHostsFile=/dev/null", "-o", "LogLevel=ERROR", "-o", "BatchMode=yes"},
 			CacheDir: filepath.Join(dir, "cache"),
 			StateDir: filepath.Join(dir, "state"),
-			DataDir:  filepath.Join(dir, "data"),
-			Log:      os.Stderr,
+			// The node resolves its data dir the way production does, from $HOME,
+			// so uploads land in $HOME/.local/share/tunn.sh/uploads — which the
+			// browser e2e asserts against — rather than a throwaway temp dir.
+			DataDir: env.DataDir(),
+			Log:     os.Stderr,
 		})
 		if err != nil {
 			log.Fatalf("node: %v", err)
