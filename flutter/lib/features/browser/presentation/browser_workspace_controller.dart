@@ -425,6 +425,32 @@ class BrowserWorkspaceController extends ChangeNotifier {
     await _persistBookmarks();
   }
 
+  /// Renames the bookmark for [url] to [newTitle], in place: the entry keeps
+  /// its slot in the list and its original `createdAt`, only its title changes.
+  /// [newTitle] is trimmed; a blank title or an unknown [url] is a no-op, and so
+  /// is a title that already matches, so the store is not rewritten needlessly.
+  Future<void> renameBookmark(String url, String newTitle) async {
+    final trimmed = newTitle.trim();
+    if (trimmed.isEmpty) {
+      return;
+    }
+    final index = _bookmarks.indexWhere((bookmark) => bookmark.url == url);
+    if (index == -1) {
+      return;
+    }
+    final current = _bookmarks[index];
+    if (current.title == trimmed) {
+      return;
+    }
+    _bookmarks[index] = BrowserBookmark(
+      url: current.url,
+      title: trimmed,
+      createdAt: current.createdAt,
+    );
+    notifyListeners();
+    await _persistBookmarks();
+  }
+
   /// Drops [url] from the recents. An unknown URL is a no-op.
   Future<void> removeRecent(String url) async {
     if (!_recent.remove(url)) {
@@ -654,6 +680,35 @@ class BrowserWorkspaceController extends ChangeNotifier {
       tab.removeListener(_onTabChanged);
       tab.dispose();
     }
+  }
+
+  /// Reopens a just-closed tab: inserts a fresh tab at [index] (clamped into the
+  /// current range, or appended when omitted), navigates it to [url] when that
+  /// is non-empty, and persists the session. The reopened tab becomes active
+  /// unless [activate] is false, in which case the previously active tab keeps
+  /// focus (its index shifts if the insert landed at or before it). Backs the
+  /// tab switcher's `Undo` action.
+  BrowserTab reopenTab({
+    required String url,
+    int? index,
+    bool activate = true,
+  }) {
+    final tab = _createTab();
+    final target = index == null ? _tabs.length : index.clamp(0, _tabs.length);
+    _tabs.insert(target, tab);
+    if (activate || _tabs.length == 1) {
+      _activeIndex = target;
+    } else if (target <= _activeIndex) {
+      _activeIndex += 1;
+    }
+    if (url.trim().isNotEmpty) {
+      unawaited(
+        tab.navigate(normalizeBrowserUrl(url, knownNodes: _knownNodeNames)),
+      );
+    }
+    notifyListeners();
+    _persistTabsIfChanged();
+    return tab;
   }
 
   /// Normalizes [input] (auto-qualifying a bare room node name), navigates the

@@ -474,6 +474,21 @@ class _BrowserPageState extends State<BrowserPage>
     _showSnackBar('Site data cleared');
   }
 
+  /// Opens the Rename bookmark dialog for [bookmark] and, when the user saves a
+  /// new title, renames the bookmark in place. A cancelled dialog (or one that
+  /// returns no title) leaves the bookmark alone.
+  Future<void> _renameBookmark(BrowserBookmark bookmark) async {
+    final newTitle = await showDialog<String>(
+      context: context,
+      builder: (context) =>
+          _RenameBookmarkDialog(initialTitle: bookmark.title),
+    );
+    if (!mounted || newTitle == null) {
+      return;
+    }
+    await widget.workspace.renameBookmark(bookmark.url, newTitle);
+  }
+
   /// Reveals the inline find bar over the active page and focuses its field.
   void _openFindBar() {
     final tab = widget.workspace.activeTab;
@@ -819,6 +834,7 @@ class _BrowserPageState extends State<BrowserPage>
             _BookmarkTile(
               bookmark: bookmark,
               onTap: () => unawaited(widget.workspace.openUrl(bookmark.url)),
+              onRename: () => unawaited(_renameBookmark(bookmark)),
               onRemove: () =>
                   unawaited(widget.workspace.removeBookmark(bookmark.url)),
             ),
@@ -1242,7 +1258,9 @@ class _TabCountButton extends StatelessWidget {
 }
 
 /// The mobile tab switcher: every open tab (title + host/URL, active tab
-/// highlighted, a close button each) and a `New tab` action.
+/// highlighted, a close button each, swipe-left to close) and a `New tab`
+/// action, with a `Close all` action in the header. Closing a tab that had a
+/// URL offers a brief `Undo` SnackBar that reopens it in its old slot.
 class TabSwitcherSheet extends StatelessWidget {
   const TabSwitcherSheet({required this.workspace, super.key});
 
@@ -1261,9 +1279,28 @@ class TabSwitcherSheet extends StatelessWidget {
             mainAxisSize: MainAxisSize.min,
             crossAxisAlignment: CrossAxisAlignment.stretch,
             children: [
-              const Padding(
-                padding: EdgeInsets.fromLTRB(18, 4, 18, 10),
-                child: TunnSectionLabel('Tabs'),
+              Padding(
+                padding: const EdgeInsets.fromLTRB(18, 4, 18, 10),
+                child: Row(
+                  children: [
+                    const TunnSectionLabel('Tabs'),
+                    const Spacer(),
+                    if (workspace.tabCount > 0)
+                      TextButton(
+                        key: const ValueKey('close-all-tabs'),
+                        onPressed: () => unawaited(_closeAll(context)),
+                        // Compact, matching the home `Recent` section's `Clear`,
+                        // so the header keeps the label's own height.
+                        style: TextButton.styleFrom(
+                          visualDensity: VisualDensity.compact,
+                          tapTargetSize: MaterialTapTargetSize.shrinkWrap,
+                          minimumSize: Size.zero,
+                          padding: const EdgeInsets.symmetric(horizontal: 8),
+                        ),
+                        child: const Text('Close all'),
+                      ),
+                  ],
+                ),
               ),
               if (tabs.isEmpty)
                 const Padding(
@@ -1272,33 +1309,42 @@ class TabSwitcherSheet extends StatelessWidget {
                 )
               else
                 for (final tab in tabs)
-                  ListTile(
-                    key: ValueKey('tab-row-${tab.id}'),
-                    selected: tab.id == activeId,
-                    leading: Icon(
-                      tab.id == activeId
-                          ? Icons.check_circle_rounded
-                          : Icons.public_rounded,
-                      color: tab.id == activeId ? theme.colorScheme.primary : null,
+                  Dismissible(
+                    key: ValueKey('dismiss-${tab.id}'),
+                    direction: DismissDirection.endToStart,
+                    onDismissed: (_) => unawaited(_closeTab(context, tab)),
+                    background: const _RemoveBackground(
+                      alignment: Alignment.centerRight,
                     ),
-                    title: Text(
-                      _tabTitle(tab),
-                      maxLines: 1,
-                      overflow: TextOverflow.ellipsis,
-                    ),
-                    subtitle: Text(
-                      tab.url.isEmpty ? 'about:blank' : tab.url,
-                      maxLines: 1,
-                      overflow: TextOverflow.ellipsis,
-                    ),
-                    onTap: () {
-                      workspace.switchTab(tab.id);
-                      Navigator.of(context).pop();
-                    },
-                    trailing: IconButton(
-                      tooltip: 'Close tab',
-                      icon: const Icon(Icons.close_rounded),
-                      onPressed: () => unawaited(workspace.closeTab(tab.id)),
+                    child: ListTile(
+                      key: ValueKey('tab-row-${tab.id}'),
+                      selected: tab.id == activeId,
+                      leading: Icon(
+                        tab.id == activeId
+                            ? Icons.check_circle_rounded
+                            : Icons.public_rounded,
+                        color:
+                            tab.id == activeId ? theme.colorScheme.primary : null,
+                      ),
+                      title: Text(
+                        _tabTitle(tab),
+                        maxLines: 1,
+                        overflow: TextOverflow.ellipsis,
+                      ),
+                      subtitle: Text(
+                        tab.url.isEmpty ? 'about:blank' : tab.url,
+                        maxLines: 1,
+                        overflow: TextOverflow.ellipsis,
+                      ),
+                      onTap: () {
+                        workspace.switchTab(tab.id);
+                        Navigator.of(context).pop();
+                      },
+                      trailing: IconButton(
+                        tooltip: 'Close tab',
+                        icon: const Icon(Icons.close_rounded),
+                        onPressed: () => unawaited(_closeTab(context, tab)),
+                      ),
                     ),
                   ),
               ListTile(
@@ -1315,6 +1361,66 @@ class TabSwitcherSheet extends StatelessWidget {
         );
       },
     );
+  }
+
+  /// Closes [tab]. The switcher is dismissed so the page (and its `Undo`
+  /// SnackBar) is visible behind it; when the closed tab had a URL, a brief
+  /// `Undo` action reopens it at the slot it just left.
+  Future<void> _closeTab(BuildContext context, BrowserTab tab) async {
+    final url = tab.url;
+    final index = workspace.tabs.indexOf(tab);
+    final label = _tabTitle(tab);
+    final messenger = ScaffoldMessenger.maybeOf(context);
+    Navigator.of(context).pop();
+    await workspace.closeTab(tab.id);
+    if (url.isEmpty) {
+      return;
+    }
+    messenger
+      ?..hideCurrentSnackBar()
+      ..showSnackBar(
+        SnackBar(
+          content: Text('Closed $label'),
+          action: SnackBarAction(
+            label: 'Undo',
+            onPressed: () => workspace.reopenTab(url: url, index: index),
+          ),
+        ),
+      );
+  }
+
+  /// Closes every tab. With more than one open, a brief confirmation guards the
+  /// bulk action; a single tab closes directly. The switcher is dismissed
+  /// afterwards.
+  Future<void> _closeAll(BuildContext context) async {
+    final count = workspace.tabCount;
+    if (count == 0) {
+      return;
+    }
+    final navigator = Navigator.of(context);
+    if (count > 1) {
+      final confirmed = await showDialog<bool>(
+        context: context,
+        builder: (context) => AlertDialog(
+          title: Text('Close $count tabs?'),
+          actions: [
+            TextButton(
+              onPressed: () => Navigator.of(context).pop(false),
+              child: const Text('Cancel'),
+            ),
+            FilledButton(
+              onPressed: () => Navigator.of(context).pop(true),
+              child: const Text('Close all'),
+            ),
+          ],
+        ),
+      );
+      if (confirmed != true) {
+        return;
+      }
+    }
+    await workspace.closeAllTabs();
+    navigator.pop();
   }
 
   static String _tabTitle(BrowserTab tab) {
@@ -1520,11 +1626,13 @@ class _BookmarkTile extends StatelessWidget {
   const _BookmarkTile({
     required this.bookmark,
     required this.onTap,
+    required this.onRename,
     required this.onRemove,
   });
 
   final BrowserBookmark bookmark;
   final VoidCallback onTap;
+  final VoidCallback onRename;
   final VoidCallback onRemove;
 
   @override
@@ -1558,13 +1666,84 @@ class _BookmarkTile extends StatelessWidget {
               color: theme.colorScheme.onSurfaceVariant,
             ),
           ),
-          trailing: IconButton(
-            tooltip: 'Remove bookmark',
-            icon: const Icon(Icons.star_rounded),
-            onPressed: onRemove,
+          trailing: Row(
+            mainAxisSize: MainAxisSize.min,
+            children: [
+              IconButton(
+                tooltip: 'Rename bookmark',
+                icon: const Icon(Icons.edit_outlined),
+                onPressed: onRename,
+              ),
+              IconButton(
+                tooltip: 'Remove bookmark',
+                icon: const Icon(Icons.star_rounded),
+                onPressed: onRemove,
+              ),
+            ],
           ),
         ),
       ),
+    );
+  }
+}
+
+/// The Rename bookmark dialog: a title field pre-filled with the bookmark's
+/// current title, selected so a keystroke replaces it, plus `Cancel` / `Save`.
+/// Pops the trimmed title on save, or null when cancelled.
+class _RenameBookmarkDialog extends StatefulWidget {
+  const _RenameBookmarkDialog({required this.initialTitle});
+
+  final String initialTitle;
+
+  @override
+  State<_RenameBookmarkDialog> createState() => _RenameBookmarkDialogState();
+}
+
+class _RenameBookmarkDialogState extends State<_RenameBookmarkDialog> {
+  late final TextEditingController _controller = TextEditingController(
+    text: widget.initialTitle,
+  );
+
+  @override
+  void initState() {
+    super.initState();
+    // Pre-select the whole title so the user can type over it at once.
+    _controller.selection = TextSelection(
+      baseOffset: 0,
+      extentOffset: widget.initialTitle.length,
+    );
+  }
+
+  @override
+  void dispose() {
+    _controller.dispose();
+    super.dispose();
+  }
+
+  void _save() => Navigator.of(context).pop(_controller.text);
+
+  @override
+  Widget build(BuildContext context) {
+    return AlertDialog(
+      title: const Text('Rename bookmark'),
+      content: TextField(
+        controller: _controller,
+        autofocus: true,
+        textInputAction: TextInputAction.done,
+        autocorrect: false,
+        onSubmitted: (_) => _save(),
+        decoration: const InputDecoration(labelText: 'Title'),
+      ),
+      actions: [
+        TextButton(
+          onPressed: () => Navigator.of(context).pop(),
+          child: const Text('Cancel'),
+        ),
+        FilledButton(
+          onPressed: _save,
+          child: const Text('Save'),
+        ),
+      ],
     );
   }
 }
