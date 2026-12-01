@@ -243,6 +243,7 @@ func (h *spliceHarness) connectNode() {
 		"TUNN_SSH=ssh -F "+h.gpuCfg,
 		"TUNN_CACHE="+filepath.Join(h.dir, "cache-gpu"),
 		"TUNN_STATE="+filepath.Join(h.dir, "cache-gpu"),
+		"TUNN_DATA="+filepath.Join(h.dir, "data-gpu"),
 		"HOME="+filepath.Join(h.dir, "home-gpu"))
 	cmd.Stdout, cmd.Stderr = log, log
 	cmd.SysProcAttr = &syscall.SysProcAttr{Setpgid: true}
@@ -321,10 +322,11 @@ func (h *spliceHarness) browser() webclient.Device {
 }
 
 // nodeHostKey is gpu's host key, "ssh-ed25519 AAAA…": the key the inner SSH
-// server and the Noise responder present, which callers pin.
+// server and the Noise responder present, which callers pin. It lives in the
+// node's data dir ($data, TUNN_DATA in connectNode), not the state/cache tree.
 func (h *spliceHarness) nodeHostKey() string {
 	h.t.Helper()
-	b, err := os.ReadFile(filepath.Join(h.dir, "cache-gpu", "host_ed25519"))
+	b, err := os.ReadFile(filepath.Join(h.dir, "data-gpu", "host_ed25519"))
 	if err != nil {
 		h.t.Fatal(err)
 	}

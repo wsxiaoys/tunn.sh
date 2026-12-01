@@ -83,6 +83,7 @@ func main() {
 				"-o", "UserKnownHostsFile=/dev/null", "-o", "LogLevel=ERROR", "-o", "BatchMode=yes"},
 			CacheDir: filepath.Join(dir, "cache"),
 			StateDir: filepath.Join(dir, "state"),
+			DataDir:  filepath.Join(dir, "data"),
 			Log:      os.Stderr,
 		})
 		if err != nil {

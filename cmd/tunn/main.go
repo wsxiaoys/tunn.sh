@@ -12,8 +12,9 @@
 // debug and CI run the node loop directly (no daemon install, no prompt).
 // `tunn status` reports whether that daemon is running and how it was installed;
 // `tunn logs` tails its recent output wherever `status` says it is logged;
-// `tunn disconnect` stops and removes the installation (the host key and the
-// managed ssh block are kept, so a later `connect` preserves the identity).
+// `tunn disconnect` stops and removes the installation (the host key in $data
+// and the managed ssh block are kept, so a later `connect` preserves the
+// identity).
 //
 //	ssh tunn.sh ssh-config | sh      # writes the ProxyCommand (dial) block
 //	<tunn> dial --relay tunn.sh <target> [port]
@@ -350,7 +351,7 @@ func writeStatus(w io.Writer, st node.DaemonStatus) {
 			fmt.Fprintf(w, "  relay:   %s\n", relayLine(st))
 		}
 	default:
-		// Running, but no readable status.json (an older daemon or one that has
+		// Running, but no readable daemon.json (an older daemon or one that has
 		// not finished connecting): the plain running summary.
 		fmt.Fprintf(w, "tunn node: running (pid %d)\n", st.PID)
 	}
