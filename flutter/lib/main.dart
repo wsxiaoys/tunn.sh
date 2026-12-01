@@ -7,6 +7,7 @@ import 'package:conduit/core/theme/theme_preferences_repository.dart';
 import 'package:conduit/features/app_lock/data/local_app_authenticator.dart';
 import 'package:conduit/features/app_lock/presentation/app_lock_controller.dart';
 import 'package:conduit/features/app_lock/presentation/lock_page.dart';
+import 'package:conduit/features/browser/data/browser_storage_repository.dart';
 import 'package:conduit/features/browser/data/tunn_socks_library.dart';
 import 'package:conduit/features/browser/data/tunn_socks_proxy.dart';
 import 'package:conduit/features/room/data/dartssh2_room_client.dart';
@@ -78,6 +79,10 @@ void main() {
   );
   final uploadManifestRepository = SecureUploadManifestRepository(kvStore);
 
+  // The Browser's bookmarks and recent URLs, so pinning a dev URL survives an
+  // app restart.
+  final browserStorage = BrowserStorageRepository(kvStore);
+
   // The embedded SOCKS5 engine that backs the standalone Browser, loaded from
   // the same `libtunn` the dial bridge uses. When the symbols are missing (a
   // build without the engine) the loader returns null and the Browser reports
@@ -99,6 +104,7 @@ void main() {
       promptCoordinator: promptCoordinator,
       sftpRepository: sftpRepository,
       uploadManifestRepository: uploadManifestRepository,
+      browserStorage: browserStorage,
       socksProxy: socksProxy,
     ),
   );
@@ -115,6 +121,7 @@ class TunnApp extends StatefulWidget {
     required this.promptCoordinator,
     required this.sftpRepository,
     required this.uploadManifestRepository,
+    required this.browserStorage,
     this.socksProxy,
     super.key,
   });
@@ -128,6 +135,9 @@ class TunnApp extends StatefulWidget {
   final HostKeyPromptCoordinator promptCoordinator;
   final SftpRepository sftpRepository;
   final UploadManifestRepository uploadManifestRepository;
+
+  /// The Browser's bookmark / recent-URL persistence.
+  final BrowserStorageRepository browserStorage;
 
   /// The room's SOCKS5 proxy for the standalone Browser, or null when the
   /// embedded engine is absent.
@@ -231,6 +241,7 @@ class _TunnAppState extends State<TunnApp> with WidgetsBindingObserver {
                 promptCoordinator: widget.promptCoordinator,
                 sftpRepository: widget.sftpRepository,
                 uploadManifestRepository: widget.uploadManifestRepository,
+                browserStorage: widget.browserStorage,
                 socksProxy: widget.socksProxy,
               );
             },

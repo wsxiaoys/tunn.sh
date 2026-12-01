@@ -4,6 +4,7 @@ import 'package:conduit/core/app_failure.dart';
 import 'package:conduit/core/presentation/theme_sheet.dart';
 import 'package:conduit/core/theme/theme_controller.dart';
 import 'package:conduit/features/app_lock/presentation/app_lock_controller.dart';
+import 'package:conduit/features/browser/data/browser_storage_repository.dart';
 import 'package:conduit/features/browser/data/tunn_socks_proxy.dart';
 import 'package:conduit/features/browser/presentation/browser_page.dart';
 import 'package:conduit/features/browser/presentation/browser_workspace_controller.dart';
@@ -40,6 +41,7 @@ class RoomShell extends StatefulWidget {
     required this.promptCoordinator,
     required this.sftpRepository,
     required this.uploadManifestRepository,
+    required this.browserStorage,
     this.socksProxy,
     super.key,
   });
@@ -54,6 +56,10 @@ class RoomShell extends StatefulWidget {
   final SftpRepository sftpRepository;
   final UploadManifestRepository uploadManifestRepository;
 
+  /// Where the Browser's bookmarks and recent URLs are persisted, so they
+  /// survive an app restart.
+  final BrowserStorageRepository browserStorage;
+
   /// The room's in-process SOCKS5 proxy, or null when the embedded native
   /// engine is missing from this build (browsing then reports it unavailable).
   final TunnSocksProxy? socksProxy;
@@ -66,10 +72,6 @@ class _RoomShellState extends State<RoomShell> with WidgetsBindingObserver {
   bool _terminalPageOpen = false;
   bool _browserPageOpen = false;
   bool _showingHostKeyPrompt = false;
-
-  /// The recent Browser URLs, shared across Browser openings within the app
-  /// session.
-  List<String> _browserRecents = const [];
 
   /// The room-wide Browser tabs, owned here so they outlive any single Browser
   /// page: navigating back to Room or Terminal keeps every tab alive, and they
@@ -85,10 +87,9 @@ class _RoomShellState extends State<RoomShell> with WidgetsBindingObserver {
     super.initState();
     _browserWorkspace = BrowserWorkspaceController(
       startProxy: _ensureSocksProxy,
-      initialRecent: _browserRecents,
-      onRecentChanged: (recents) =>
-          _browserRecents = List<String>.of(recents),
+      storage: widget.browserStorage,
     );
+    unawaited(_browserWorkspace.loadPersisted());
     WidgetsBinding.instance.addObserver(this);
     WidgetsBinding.instance.addPostFrameCallback((_) {
       unawaited(widget.roomController.init());

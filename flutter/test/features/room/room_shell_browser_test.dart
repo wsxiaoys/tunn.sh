@@ -1,5 +1,7 @@
+import 'package:conduit/core/storage/local_kv_store.dart';
 import 'package:conduit/core/theme/theme_controller.dart';
 import 'package:conduit/features/app_lock/presentation/app_lock_controller.dart';
+import 'package:conduit/features/browser/data/browser_storage_repository.dart';
 import 'package:conduit/features/browser/data/tunn_socks_library.dart';
 import 'package:conduit/features/browser/data/tunn_socks_proxy.dart';
 import 'package:conduit/features/room/domain/room_info.dart';
@@ -88,7 +90,10 @@ void main() {
     return controller;
   }
 
-  Widget shell(RoomController controller) {
+  Widget shell(
+    RoomController controller, {
+    BrowserStorageRepository? browserStorage,
+  }) {
     return MaterialApp(
       home: RoomShell(
         roomController: controller,
@@ -102,6 +107,8 @@ void main() {
         promptCoordinator: HostKeyPromptCoordinator(),
         sftpRepository: NoNetworkSftpRepository(),
         uploadManifestRepository: InMemoryUploadManifest(),
+        browserStorage:
+            browserStorage ?? BrowserStorageRepository(MemoryKvStore()),
         socksProxy: proxy,
       ),
     );
@@ -229,6 +236,28 @@ void main() {
 
     expect(backend.stops, ['127.0.0.1:54321']);
     expect(proxy.isRunning, isFalse);
+  });
+
+  testWidgets('the persisted Browser history loads into the home state',
+      (tester) async {
+    final storage = BrowserStorageRepository(MemoryKvStore());
+    await storage.saveBookmarks([
+      BrowserBookmark(
+        url: 'http://box.tunn:3000',
+        title: 'Box dev',
+        createdAt: DateTime.utc(2026),
+      ),
+    ]);
+    await storage.saveRecents(['http://grafana.tunn:8080']);
+    final controller = await readyController();
+
+    await tester.pumpWidget(shell(controller, browserStorage: storage));
+    await settle(tester);
+    await openBrowser(tester);
+
+    expect(find.text('BOOKMARKS'), findsOneWidget);
+    expect(find.text('Box dev'), findsOneWidget);
+    expect(find.text('http://grafana.tunn:8080'), findsOneWidget);
   });
 
   testWidgets('open tabs survive leaving and re-opening the Browser',

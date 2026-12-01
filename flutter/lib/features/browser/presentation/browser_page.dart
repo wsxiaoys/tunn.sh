@@ -2,6 +2,7 @@ import 'dart:async';
 
 import 'package:conduit/core/presentation/tunn_brand.dart';
 import 'package:conduit/core/theme/app_palette.dart';
+import 'package:conduit/features/browser/data/browser_storage_repository.dart';
 import 'package:conduit/features/browser/data/tunn_socks_proxy.dart';
 import 'package:conduit/features/browser/presentation/browser_controller.dart';
 import 'package:conduit/features/browser/presentation/browser_workspace_controller.dart';
@@ -14,9 +15,10 @@ import 'package:flutter/material.dart';
 const List<int> defaultBrowserPorts = <int>[3000, 5173, 8000, 8080];
 
 /// The room-wide Browser: a back-to-room button, an editable address bar with
-/// submit-on-Enter, a thin progress line, back/forward controls, a tab switcher,
-/// a room-node `.tunn` quick launcher, an empty home state with online nodes and
-/// recent URLs, an error overlay with Retry, and one native `WKWebView` per open
+/// submit-on-Enter, a thin progress line, back/forward controls, a bookmark
+/// star, a tab switcher, a room-node `.tunn` quick launcher, an empty home
+/// state with the pinned bookmarks, the online nodes and the recent URLs (each
+/// removable), an error overlay with Retry, and one native `WKWebView` per open
 /// tab, each routed through the room's SOCKS5 proxy.
 ///
 /// Every tab's view stays mounted (in an [IndexedStack]) so switching tabs — or
@@ -55,7 +57,11 @@ class BrowserPage extends StatefulWidget {
 }
 
 class _BrowserPageState extends State<BrowserPage> {
-  final TextEditingController _addressController = TextEditingController();
+  // Seeded from the active tab's address so re-opening the Browser with a tab
+  // already loaded shows its URL before the web view reports a navigation.
+  late final TextEditingController _addressController = TextEditingController(
+    text: widget.workspace.url,
+  );
   final FocusNode _addressFocus = FocusNode();
 
   /// The status we last rebuilt for. Navigation events must not rebuild the
@@ -111,10 +117,11 @@ class _BrowserPageState extends State<BrowserPage> {
 
   void _onWorkspaceChanged() {
     // Keep the address bar in step with the active tab, unless the user is
-    // editing it right now.
+    // editing it right now. An empty URL is applied too, so switching to a
+    // blank new tab (or closing the last one) clears the previous address.
     if (!_addressFocus.hasFocus) {
       final url = widget.workspace.url;
-      if (url.isNotEmpty && _addressController.text != url) {
+      if (_addressController.text != url) {
         _addressController.text = url;
       }
     }
@@ -208,6 +215,30 @@ class _BrowserPageState extends State<BrowserPage> {
           ),
         ),
         actions: [
+          ListenableBuilder(
+            listenable: workspace,
+            builder: (context, _) {
+              final url = workspace.url;
+              final bookmarked = workspace.isBookmarked(url);
+              return IconButton(
+                tooltip: bookmarked ? 'Remove bookmark' : 'Bookmark',
+                icon: Icon(
+                  bookmarked ? Icons.star_rounded : Icons.star_border_rounded,
+                  color: bookmarked
+                      ? widget.palette.accentFor(Theme.of(context).brightness)
+                      : null,
+                ),
+                onPressed: workspace.hasPage && url.isNotEmpty
+                    ? () => unawaited(
+                        workspace.toggleBookmark(
+                          url: url,
+                          title: workspace.title,
+                        ),
+                      )
+                    : null,
+              );
+            },
+          ),
           ListenableBuilder(
             listenable: workspace,
             builder: (context, _) => IconButton(
@@ -331,10 +362,23 @@ class _BrowserPageState extends State<BrowserPage> {
   Widget _home(BuildContext context) {
     final theme = Theme.of(context);
     final nodes = _onlineNodes;
+    final bookmarks = widget.workspace.bookmarks;
     final recents = widget.workspace.recentUrls;
     return ListView(
       padding: const EdgeInsets.fromLTRB(18, 16, 18, 32),
       children: [
+        if (bookmarks.isNotEmpty) ...[
+          const TunnSectionLabel('Bookmarks'),
+          const SizedBox(height: 10),
+          for (final bookmark in bookmarks)
+            _BookmarkTile(
+              bookmark: bookmark,
+              onTap: () => unawaited(widget.workspace.openUrl(bookmark.url)),
+              onRemove: () =>
+                  unawaited(widget.workspace.removeBookmark(bookmark.url)),
+            ),
+          const SizedBox(height: 20),
+        ],
         const TunnSectionLabel('Nodes'),
         const SizedBox(height: 10),
         if (nodes.isEmpty)
@@ -353,7 +397,17 @@ class _BrowserPageState extends State<BrowserPage> {
             const SizedBox(height: 8),
           ],
         const SizedBox(height: 20),
-        const TunnSectionLabel('Recent'),
+        Row(
+          children: [
+            const TunnSectionLabel('Recent'),
+            const Spacer(),
+            if (recents.isNotEmpty)
+              TextButton(
+                onPressed: () => unawaited(widget.workspace.clearRecents()),
+                child: const Text('Clear'),
+              ),
+          ],
+        ),
         const SizedBox(height: 10),
         if (recents.isEmpty)
           Text(
@@ -367,6 +421,7 @@ class _BrowserPageState extends State<BrowserPage> {
             _RecentTile(
               url: url,
               onTap: () => unawaited(widget.workspace.openUrl(url)),
+              onRemove: () => unawaited(widget.workspace.removeRecent(url)),
             ),
       ],
     );
@@ -660,28 +715,124 @@ class _NodeLaunchTile extends StatelessWidget {
   }
 }
 
-/// One recent URL in the home state.
-class _RecentTile extends StatelessWidget {
-  const _RecentTile({required this.url, required this.onTap});
+/// One pinned bookmark in the home state: its title and host, tap to open,
+/// swipe left or tap the star to unpin.
+class _BookmarkTile extends StatelessWidget {
+  const _BookmarkTile({
+    required this.bookmark,
+    required this.onTap,
+    required this.onRemove,
+  });
 
-  final String url;
+  final BrowserBookmark bookmark;
   final VoidCallback onTap;
+  final VoidCallback onRemove;
 
   @override
   Widget build(BuildContext context) {
     final theme = Theme.of(context);
-    return Card(
-      elevation: 0,
-      color: theme.colorScheme.surfaceContainerHighest,
-      child: ListTile(
-        onTap: onTap,
-        leading: const Icon(Icons.history_rounded),
-        title: Text(
-          url,
-          maxLines: 1,
-          overflow: TextOverflow.ellipsis,
-          style: theme.textTheme.bodyMedium?.copyWith(fontFamily: 'monospace'),
+    return Dismissible(
+      key: ValueKey('bookmark-${bookmark.url}'),
+      direction: DismissDirection.endToStart,
+      onDismissed: (_) => onRemove(),
+      background: const _RemoveBackground(alignment: Alignment.centerRight),
+      child: Card(
+        elevation: 0,
+        color: theme.colorScheme.surfaceContainerHighest,
+        child: ListTile(
+          onTap: onTap,
+          leading: Icon(
+            Icons.push_pin_rounded,
+            color: theme.colorScheme.primary,
+          ),
+          title: Text(
+            bookmark.title,
+            maxLines: 1,
+            overflow: TextOverflow.ellipsis,
+            style: theme.textTheme.bodyMedium,
+          ),
+          subtitle: Text(
+            browserHostOf(bookmark.url) ?? bookmark.url,
+            maxLines: 1,
+            overflow: TextOverflow.ellipsis,
+            style: theme.textTheme.bodySmall?.copyWith(
+              color: theme.colorScheme.onSurfaceVariant,
+            ),
+          ),
+          trailing: IconButton(
+            tooltip: 'Remove bookmark',
+            icon: const Icon(Icons.star_rounded),
+            onPressed: onRemove,
+          ),
         ),
+      ),
+    );
+  }
+}
+
+/// One recent URL in the home state: tap to open, swipe left or tap the close
+/// icon to drop it.
+class _RecentTile extends StatelessWidget {
+  const _RecentTile({
+    required this.url,
+    required this.onTap,
+    required this.onRemove,
+  });
+
+  final String url;
+  final VoidCallback onTap;
+  final VoidCallback onRemove;
+
+  @override
+  Widget build(BuildContext context) {
+    final theme = Theme.of(context);
+    return Dismissible(
+      key: ValueKey('recent-$url'),
+      direction: DismissDirection.endToStart,
+      onDismissed: (_) => onRemove(),
+      background: const _RemoveBackground(alignment: Alignment.centerRight),
+      child: Card(
+        elevation: 0,
+        color: theme.colorScheme.surfaceContainerHighest,
+        child: ListTile(
+          onTap: onTap,
+          leading: const Icon(Icons.history_rounded),
+          title: Text(
+            url,
+            maxLines: 1,
+            overflow: TextOverflow.ellipsis,
+            style: theme.textTheme.bodyMedium?.copyWith(fontFamily: 'monospace'),
+          ),
+          trailing: IconButton(
+            tooltip: 'Remove recent',
+            icon: const Icon(Icons.close_rounded),
+            onPressed: onRemove,
+          ),
+        ),
+      ),
+    );
+  }
+}
+
+/// The remove background a swipe-left reveals behind a home tile.
+class _RemoveBackground extends StatelessWidget {
+  const _RemoveBackground({required this.alignment});
+
+  final Alignment alignment;
+
+  @override
+  Widget build(BuildContext context) {
+    final theme = Theme.of(context);
+    return Container(
+      alignment: alignment,
+      padding: const EdgeInsets.symmetric(horizontal: 20),
+      decoration: BoxDecoration(
+        color: theme.colorScheme.errorContainer,
+        borderRadius: BorderRadius.circular(12),
+      ),
+      child: Icon(
+        Icons.delete_outline_rounded,
+        color: theme.colorScheme.onErrorContainer,
       ),
     );
   }

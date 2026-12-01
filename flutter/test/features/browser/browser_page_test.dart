@@ -1,6 +1,8 @@
 import 'package:conduit/core/app_failure.dart';
+import 'package:conduit/core/storage/local_kv_store.dart';
 import 'package:conduit/core/theme/app_palette.dart';
 import 'package:conduit/core/theme/app_theme.dart';
+import 'package:conduit/features/browser/data/browser_storage_repository.dart';
 import 'package:conduit/features/browser/data/tunn_socks_proxy.dart';
 import 'package:conduit/features/browser/presentation/browser_page.dart';
 import 'package:conduit/features/browser/presentation/browser_workspace_controller.dart';
@@ -21,12 +23,12 @@ void main() {
 
   BrowserWorkspaceController workspace({
     Future<TunnSocksEndpoint> Function()? startProxy,
-    List<String> initialRecent = const [],
+    BrowserStorageRepository? storage,
   }) {
     final controller = BrowserWorkspaceController(
       startProxy: startProxy ?? () async => testSocksEndpoint,
       createDriver: factory.call,
-      initialRecent: initialRecent,
+      storage: storage,
     );
     addTearDown(controller.dispose);
     return controller;
@@ -62,7 +64,11 @@ void main() {
     );
   }
 
-  testWidgets('renders the empty home with the online nodes only',
+  /// The text currently shown in the address bar.
+  String addressText(WidgetTester tester) =>
+      tester.widget<TextField>(find.byType(TextField)).controller!.text;
+
+  testWidgets('renders the home with the online nodes and an empty recent hint',
       (tester) async {
     final browserWorkspace = workspace();
     await browserWorkspace.ensureProxy();
@@ -77,8 +83,225 @@ void main() {
     expect(find.text('laptop'), findsOneWidget);
     expect(find.text('darwin/arm64'), findsOneWidget);
     expect(find.text('gpu'), findsNothing);
-    expect(find.text('Nodes'), findsOneWidget);
+    expect(find.text('NODES'), findsOneWidget);
+    expect(find.text('RECENT'), findsOneWidget);
+    // No bookmarks yet, so the section is absent.
+    expect(find.text('BOOKMARKS'), findsNothing);
     expect(find.textContaining('Nothing yet'), findsOneWidget);
+  });
+
+  testWidgets('the home lists Bookmarks, Nodes and Recent, in that order',
+      (tester) async {
+    final storage = BrowserStorageRepository(MemoryKvStore());
+    await storage.saveBookmarks([
+      BrowserBookmark(
+        url: 'http://box.tunn:3000',
+        title: 'Box dev',
+        createdAt: DateTime.utc(2026),
+      ),
+    ]);
+    await storage.saveRecents(['http://grafana.tunn:8080']);
+    final browserWorkspace = workspace(storage: storage);
+    await browserWorkspace.loadPersisted();
+    await browserWorkspace.ensureProxy();
+    final roomController = await room(const [
+      RoomNode(name: 'laptop', online: true),
+    ]);
+
+    await tester.pumpWidget(wrap(browserWorkspace, roomController));
+    await tester.pumpAndSettle();
+
+    expect(find.text('BOOKMARKS'), findsOneWidget);
+    expect(find.text('Box dev'), findsOneWidget);
+    expect(find.text('NODES'), findsOneWidget);
+    expect(find.text('RECENT'), findsOneWidget);
+    expect(find.text('http://grafana.tunn:8080'), findsOneWidget);
+    expect(find.text('Clear'), findsOneWidget);
+
+    final bookmarksY = tester.getTopLeft(find.text('BOOKMARKS')).dy;
+    final nodesY = tester.getTopLeft(find.text('NODES')).dy;
+    final recentY = tester.getTopLeft(find.text('RECENT')).dy;
+    expect(bookmarksY, lessThan(nodesY));
+    expect(nodesY, lessThan(recentY));
+
+    // A tapped bookmark opens in the active tab.
+    await tester.tap(find.text('Box dev'));
+    await tester.pumpAndSettle();
+    expect(factory.last.loads, ['http://box.tunn:3000']);
+  });
+
+  testWidgets('a tapped recent URL opens in the active tab', (tester) async {
+    final storage = BrowserStorageRepository(MemoryKvStore());
+    await storage.saveRecents(['http://grafana.tunn:8080']);
+    final browserWorkspace = workspace(storage: storage);
+    await browserWorkspace.loadPersisted();
+    await browserWorkspace.ensureProxy();
+    final roomController = await room(const []);
+
+    await tester.pumpWidget(wrap(browserWorkspace, roomController));
+    await tester.pumpAndSettle();
+
+    await tester.tap(find.text('http://grafana.tunn:8080'));
+    await tester.pumpAndSettle();
+
+    expect(factory.last.loads, ['http://grafana.tunn:8080']);
+  });
+
+  testWidgets('removing one bookmark and one recent, then clearing recents',
+      (tester) async {
+    final storage = BrowserStorageRepository(MemoryKvStore());
+    await storage.saveBookmarks([
+      BrowserBookmark(
+        url: 'http://box.tunn:3000',
+        title: 'Box dev',
+        createdAt: DateTime.utc(2026),
+      ),
+    ]);
+    await storage.saveRecents([
+      'http://grafana.tunn:8080',
+      'http://prom.tunn:9090',
+    ]);
+    final browserWorkspace = workspace(storage: storage);
+    await browserWorkspace.loadPersisted();
+    await browserWorkspace.ensureProxy();
+    final roomController = await room(const []);
+
+    await tester.pumpWidget(wrap(browserWorkspace, roomController));
+    await tester.pumpAndSettle();
+
+    await tester.tap(find.byTooltip('Remove bookmark'));
+    await tester.pumpAndSettle();
+    expect(browserWorkspace.bookmarks, isEmpty);
+    expect(find.text('Box dev'), findsNothing);
+    expect(find.text('BOOKMARKS'), findsNothing);
+
+    // The first recent tile's close button drops just that URL.
+    await tester.tap(find.byTooltip('Remove recent').first);
+    await tester.pumpAndSettle();
+    expect(browserWorkspace.recentUrls, ['http://prom.tunn:9090']);
+    expect(find.text('http://grafana.tunn:8080'), findsNothing);
+
+    await tester.tap(find.text('Clear'));
+    await tester.pumpAndSettle();
+    expect(browserWorkspace.recentUrls, isEmpty);
+    expect(find.textContaining('Nothing yet'), findsOneWidget);
+  });
+
+  testWidgets('swiping a recent tile left removes it', (tester) async {
+    final storage = BrowserStorageRepository(MemoryKvStore());
+    await storage.saveRecents(['http://grafana.tunn:8080']);
+    final browserWorkspace = workspace(storage: storage);
+    await browserWorkspace.loadPersisted();
+    await browserWorkspace.ensureProxy();
+    final roomController = await room(const []);
+
+    await tester.pumpWidget(wrap(browserWorkspace, roomController));
+    await tester.pumpAndSettle();
+
+    await tester.drag(
+      find.byKey(const ValueKey('recent-http://grafana.tunn:8080')),
+      const Offset(-500, 0),
+    );
+    await tester.pumpAndSettle();
+
+    expect(browserWorkspace.recentUrls, isEmpty);
+    expect(find.textContaining('Nothing yet'), findsOneWidget);
+  });
+
+  testWidgets('the AppBar star pins and unpins the active tab URL',
+      (tester) async {
+    final storage = BrowserStorageRepository(MemoryKvStore());
+    final browserWorkspace = workspace(storage: storage);
+    await browserWorkspace.ensureProxy();
+    final roomController = await room(const []);
+
+    await tester.pumpWidget(wrap(browserWorkspace, roomController));
+    await tester.pumpAndSettle();
+
+    browserWorkspace.newTab(url: 'http://box.tunn:3000');
+    await tester.pump();
+    factory.last.navigation.value = navigationState(
+      url: 'http://box.tunn:3000',
+      title: 'Box dev',
+    );
+    await tester.pump();
+
+    expect(find.byIcon(Icons.star_border_rounded), findsOneWidget);
+
+    await tester.tap(find.byTooltip('Bookmark'));
+    await tester.pumpAndSettle();
+
+    expect(browserWorkspace.isBookmarked('http://box.tunn:3000'), isTrue);
+    expect(find.byTooltip('Remove bookmark'), findsOneWidget);
+    expect(find.byIcon(Icons.star_rounded), findsOneWidget);
+    expect((await storage.loadBookmarks()).single.title, 'Box dev');
+
+    await tester.tap(find.byTooltip('Remove bookmark'));
+    await tester.pumpAndSettle();
+
+    expect(browserWorkspace.bookmarks, isEmpty);
+    expect(find.byIcon(Icons.star_border_rounded), findsOneWidget);
+  });
+
+  testWidgets('the address bar clears on a blank tab and closing the last tab',
+      (tester) async {
+    final browserWorkspace = workspace();
+    await browserWorkspace.ensureProxy();
+    final roomController = await room(const []);
+
+    final tab = browserWorkspace.newTab(url: 'http://box.tunn:3000');
+    await tester.pumpWidget(wrap(browserWorkspace, roomController));
+    await tester.pumpAndSettle();
+    factory.last.navigation.value = navigationState(
+      url: 'http://box.tunn:3000',
+    );
+    await tester.pump();
+    expect(addressText(tester), 'http://box.tunn:3000');
+
+    // A blank new tab (Home) clears the previous address.
+    browserWorkspace.newTab();
+    await tester.pumpAndSettle();
+    expect(addressText(tester), '');
+    expect(find.text('NODES'), findsOneWidget);
+
+    // …and closing the last tab clears it again from the loaded tab's URL.
+    browserWorkspace.switchTab(tab.id);
+    await tester.pumpAndSettle();
+    expect(addressText(tester), 'http://box.tunn:3000');
+
+    await browserWorkspace.closeTab(tab.id);
+    await tester.pumpAndSettle();
+    // The blank tab that took over keeps the bar empty.
+    expect(addressText(tester), '');
+    expect(browserWorkspace.tabCount, 1);
+
+    await browserWorkspace.closeTab(browserWorkspace.activeTab!.id);
+    await tester.pumpAndSettle();
+    expect(browserWorkspace.tabCount, 0);
+    expect(addressText(tester), '');
+    expect(find.text('NODES'), findsOneWidget);
+  });
+
+  testWidgets('the address bar is pre-filled when the page opens on a tab',
+      (tester) async {
+    final browserWorkspace = workspace();
+    await browserWorkspace.ensureProxy();
+    final roomController = await room(const []);
+    browserWorkspace.newTab(url: 'http://box.tunn:3000');
+
+    // The page's own post-frame node sync also fills the bar a moment later;
+    // capture the controller on the first frame, before that callback runs, so
+    // this pins the seed in `initState` and not the later sync.
+    String? firstFrame;
+    WidgetsBinding.instance.addPostFrameCallback((_) {
+      firstFrame = addressText(tester);
+    });
+
+    await tester.pumpWidget(wrap(browserWorkspace, roomController));
+    expect(firstFrame, 'http://box.tunn:3000');
+
+    await tester.pump();
+    expect(addressText(tester), 'http://box.tunn:3000');
   });
 
   testWidgets('shows the starting spinner while the proxy starts',
