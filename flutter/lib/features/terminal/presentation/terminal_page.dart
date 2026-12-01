@@ -150,16 +150,21 @@ class _TerminalPageState extends State<TerminalPage> {
     ).showSnackBar(const SnackBar(content: Text('URL copied')));
   }
 
-  void _toggleInputLineMode() {
-    setState(() => _inputLineMode = !_inputLineMode);
-    if (_inputLineMode) {
-      // Back to Input line mode: hide the keyboard so the terminal is fully
-      // visible until the user taps the input field.
+  /// The contextual keyboard/input-line control: with the soft keyboard up it
+  /// hides the keyboard; otherwise it hides the input line when it is shown, or
+  /// shows it when it is not. Hiding the input line deliberately does not focus
+  /// the terminal, so the keyboard stays down until the user taps the terminal.
+  void _handleKeyboardComposeToggle() {
+    final keyboardUp = MediaQuery.viewInsetsOf(context).bottom > 0;
+    if (keyboardUp) {
       _dismissKeyboard();
+      return;
+    }
+    if (_inputLineMode) {
+      setState(() => _inputLineMode = false);
     } else {
-      // Direct keyboard mode: focus the terminal so typing goes straight to
-      // the shell / TUI.
-      _focusNode.requestFocus();
+      setState(() => _inputLineMode = true);
+      _dismissKeyboard();
     }
   }
 
@@ -263,6 +268,9 @@ class _TerminalPageState extends State<TerminalPage> {
       listenable: widget.themeController,
       builder: (context, _) {
         final palette = widget.themeController.palette;
+        // Read the raw view insets above the Scaffold: the Scaffold strips the
+        // bottom inset from its body, so a descendant would always read 0.
+        final keyboardUp = MediaQuery.viewInsetsOf(context).bottom > 0;
         return Scaffold(
           body: ListenableBuilder(
             listenable: widget.workspace,
@@ -298,50 +306,51 @@ class _TerminalPageState extends State<TerminalPage> {
                         onOpenFiles: () =>
                             unawaited(_openFilesPanel(activeSession)),
                         inputLineActive: _inputLineMode,
-                        onToggleInputLine: _toggleInputLineMode,
+                        keyboardUp: keyboardUp,
+                        onToggleKeyboardCompose: _handleKeyboardComposeToggle,
                       ),
                     ],
                     Expanded(
                       child: Stack(
                         children: [
                           Container(
-                        color: palette.terminalBackgroundFor(brightness),
-                        // One terminal page = one node. Only the active session
-                        // is mounted; the VT buffer lives on the session's
-                        // Terminal, so re-attaching repaints the scrollback.
-                        child: TerminalSurface(
-                          key: ValueKey(activeSession.host.id),
-                          session: activeSession,
-                          palette: palette,
-                          brightness: brightness,
-                          fontFamily: widget
-                              .themeController
-                              .terminalFont
-                              .fontFamily,
-                          fontSize: widget.themeController.terminalFontSize,
-                          onFontSizeChanged: (fontSize) {
-                            unawaited(
-                              widget.themeController.setTerminalFontSize(
-                                fontSize,
-                              ),
-                            );
-                          },
-                          terminalMouseInput:
-                              widget.themeController.terminalMouseInput,
-                          focusNode: _focusNode,
-                          muxerScrollMode: _muxerScrollMode,
-                          readOnly: _inputLineMode,
-                          onTapTerminal: _inputLineMode
-                              ? _dismissKeyboard
-                              : null,
-                          onTapUrl: widget.onOpenBrowserUrl == null
-                              ? null
-                              : _handleTerminalUrlTap,
-                          onExitMuxerScrollMode: () {
-                            setState(() => _muxerScrollMode = false);
-                            _focusTerminalIfDirect();
-                          },
-                        ),
+                            color: palette.terminalBackgroundFor(brightness),
+                            // One terminal page = one node. Only the active session
+                            // is mounted; the VT buffer lives on the session's
+                            // Terminal, so re-attaching repaints the scrollback.
+                            child: TerminalSurface(
+                              key: ValueKey(activeSession.host.id),
+                              session: activeSession,
+                              palette: palette,
+                              brightness: brightness,
+                              fontFamily: widget
+                                  .themeController
+                                  .terminalFont
+                                  .fontFamily,
+                              fontSize: widget.themeController.terminalFontSize,
+                              onFontSizeChanged: (fontSize) {
+                                unawaited(
+                                  widget.themeController.setTerminalFontSize(
+                                    fontSize,
+                                  ),
+                                );
+                              },
+                              terminalMouseInput:
+                                  widget.themeController.terminalMouseInput,
+                              focusNode: _focusNode,
+                              muxerScrollMode: _muxerScrollMode,
+                              readOnly: _inputLineMode,
+                              onTapTerminal: _inputLineMode
+                                  ? _dismissKeyboard
+                                  : null,
+                              onTapUrl: widget.onOpenBrowserUrl == null
+                                  ? null
+                                  : _handleTerminalUrlTap,
+                              onExitMuxerScrollMode: () {
+                                setState(() => _muxerScrollMode = false);
+                                _focusTerminalIfDirect();
+                              },
+                            ),
                           ),
                           // The resume link is detached but the session is
                           // intact: a banner, not a takeover — the engine is
@@ -367,7 +376,8 @@ class _TerminalPageState extends State<TerminalPage> {
                             Positioned.fill(
                               child: TerminalDisconnectedOverlay(
                                 isReconnecting: activeSession.isReconnecting,
-                                failed: activeSession.status ==
+                                failed:
+                                    activeSession.status ==
                                     TerminalConnectionStatus.failed,
                                 palette: palette,
                                 brightness: brightness,
@@ -420,10 +430,9 @@ class _TerminalPageState extends State<TerminalPage> {
                       fullscreen: _fullscreen,
                       onToggleFullscreen: _toggleFullscreen,
                       inputLineActive: _inputLineMode,
-                      composeActive: _inputLineMode,
-                      onToggleCompose: _toggleInputLineMode,
-                      onUpload: () =>
-                          unawaited(_openUploadFlow(activeSession)),
+                      keyboardUp: keyboardUp,
+                      onToggleKeyboardCompose: _handleKeyboardComposeToggle,
+                      onUpload: () => unawaited(_openUploadFlow(activeSession)),
                       muxer: muxer,
                       muxerPrefixKey: activeSession.host.muxerPrefixKey,
                       muxerScrollMode: _muxerScrollMode,

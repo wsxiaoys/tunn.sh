@@ -24,7 +24,9 @@ void main() {
     }
     addTearDown(tester.view.reset);
 
-    final workspace = TerminalWorkspaceController(NoNetworkTerminalRepository());
+    final workspace = TerminalWorkspaceController(
+      NoNetworkTerminalRepository(),
+    );
     addTearDown(workspace.dispose);
     final session = workspace.open(buildHost('narrow'));
     final focusNode = FocusNode();
@@ -132,8 +134,6 @@ void main() {
     expect(find.text('Ctrl'), findsOneWidget);
     expect(find.text('Esc'), findsOneWidget);
     expect(find.text('Tab'), findsOneWidget);
-    // The one-tap hide-keyboard affordance appears while the keyboard is up.
-    expect(find.byTooltip('Hide keyboard'), findsOneWidget);
   });
 
   testWidgets('Input line page fits an iPhone portrait with the keyboard up', (

@@ -260,7 +260,7 @@ void main() {
       expect(controller.keyboard.ctrl, isFalse);
     });
 
-    testWidgets('sizes keyboard row toggles to fit longer labels', (
+    testWidgets('sizes keyboard keys to fit longer labels', (
       tester,
     ) async {
       final controller = _RecordingTerminalSessionController();
@@ -282,8 +282,11 @@ void main() {
                     TerminalKeyboardItem.builtIn(
                       TerminalKeyboardAction.control,
                     ),
-                    TerminalKeyboardItem.builtIn(
-                      TerminalKeyboardAction.compose,
+                    TerminalKeyboardItem(
+                      id: 'snapshot',
+                      kind: TerminalKeyboardItemKind.customText,
+                      label: 'Snapshot',
+                      text: 'snapshot',
                     ),
                   ],
                 ),
@@ -291,7 +294,6 @@ void main() {
               globalSnippets: const [],
               fullscreen: false,
               onToggleFullscreen: () {},
-              onToggleCompose: () {},
               onEnterMuxerScrollMode: () {},
               onExitMuxerScrollMode: () {},
               muxer: null,
@@ -306,14 +308,16 @@ void main() {
         of: find.text('Ctrl'),
         matching: find.byType(AnimatedContainer),
       );
-      final composeKey = find.ancestor(
-        of: find.text('Compose'),
-        matching: find.byType(AnimatedContainer),
-      );
+      final longKey = find
+          .ancestor(
+            of: find.text('Snapshot'),
+            matching: find.byType(Container),
+          )
+          .first;
 
-      expect(tester.getSize(composeKey).width, greaterThan(50));
+      expect(tester.getSize(longKey).width, greaterThan(50));
       expect(
-        tester.getSize(composeKey).width,
+        tester.getSize(longKey).width,
         greaterThan(tester.getSize(controlKey).width),
       );
     });

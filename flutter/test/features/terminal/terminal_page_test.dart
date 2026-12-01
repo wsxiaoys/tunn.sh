@@ -95,15 +95,16 @@ void main() {
     ]);
   });
 
-  testWidgets('header Input line toggle switches modes and keeps the draft', (
-    tester,
-  ) async {
+  testWidgets('header keyboard/input-line toggle switches modes and keeps the '
+      'draft', (tester) async {
     await pumpInputLineTerminal(tester);
 
     await tester.enterText(find.byType(TextField), 'draft text');
     await tester.pump();
 
-    await tester.tap(find.byTooltip('Input line'));
+    // The keyboard is down and the input line is shown, so the button hides the
+    // input line (it does not focus the terminal, so no keyboard comes up).
+    await tester.tap(find.byTooltip('Hide input line'));
     await tester.pump();
 
     expect(find.byType(TextField), findsNothing);
@@ -113,6 +114,7 @@ void main() {
       isFalse,
     );
 
+    // Now the input line is hidden, so the same button shows it again.
     await tester.tap(find.byTooltip('Input line'));
     await tester.pump();
 
@@ -274,7 +276,9 @@ void main() {
     await tester.pump();
 
     expect(find.byType(TerminalSurface), findsOneWidget);
-    final surface = tester.widget<TerminalSurface>(find.byType(TerminalSurface));
+    final surface = tester.widget<TerminalSurface>(
+      find.byType(TerminalSurface),
+    );
     expect(surface.session, same(sessionA));
     expect(surface.session.terminal, same(sessionA.terminal));
     expect(sessionA.terminal.buffer.getText(), contains('scrollback-from-a'));
@@ -329,10 +333,7 @@ void main() {
     /// from a real tap's pixel position.
     Future<void> tapCell(WidgetTester tester, CellOffset cell) async {
       final view = tester.widget<TerminalView>(find.byType(TerminalView));
-      view.onTapUp!(
-        TapUpDetails(kind: PointerDeviceKind.touch),
-        cell,
-      );
+      view.onTapUp!(TapUpDetails(kind: PointerDeviceKind.touch), cell);
       await tester.pumpAndSettle();
     }
 
@@ -350,10 +351,7 @@ void main() {
       expect(find.text('Open in Browser'), findsOneWidget);
       expect(find.text('Copy'), findsOneWidget);
       expect(find.text('http://box.tunn:5173'), findsOneWidget);
-      expect(
-        find.text('Rewritten from http://localhost:5173'),
-        findsOneWidget,
-      );
+      expect(find.text('Rewritten from http://localhost:5173'), findsOneWidget);
       expect(opened, isEmpty);
     });
 

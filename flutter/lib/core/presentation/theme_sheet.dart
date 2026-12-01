@@ -975,7 +975,6 @@ IconData _keyboardActionIcon(TerminalKeyboardAction action) {
     TerminalKeyboardAction.functionKeys => Icons.keyboard_rounded,
     TerminalKeyboardAction.muxer => Icons.terminal_rounded,
     TerminalKeyboardAction.snippets => Icons.snippet_folder_rounded,
-    TerminalKeyboardAction.compose => Icons.edit_note_rounded,
     TerminalKeyboardAction.upload => Icons.upload_file_rounded,
   };
 }
