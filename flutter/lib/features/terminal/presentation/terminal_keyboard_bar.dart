@@ -137,34 +137,38 @@ class _TerminalKeyboardBarState extends State<TerminalKeyboardBar> {
                     duration: const Duration(milliseconds: 140),
                     curve: Curves.easeOutCubic,
                     alignment: Alignment.topCenter,
-                    child: Column(
-                      mainAxisSize: MainAxisSize.min,
-                      children: [
-                        if (_expanded)
-                          KeyedSubtree(
-                            key: keyboardBarSymbolsKey,
-                            child: _buildStrip(
-                              context,
-                              items: topRow,
-                              safePadding: safePadding,
-                              height: rowHeight - 5,
-                              isFirst: true,
-                              isLast: false,
-                            ),
+                    child: _expanded
+                        ? _buildExpandedDrawer(
+                            context,
+                            topRow: topRow,
+                            bottomRow: bottomRow,
+                            arrows: arrows,
+                            safePadding: safePadding,
+                            rowHeight: rowHeight - 5,
+                          )
+                        : Row(
+                            children: [
+                              Expanded(
+                                child: _buildStrip(
+                                  context,
+                                  items: collapsed,
+                                  safePadding: safePadding,
+                                  height: rowHeight,
+                                  isFirst: true,
+                                  isLast: true,
+                                ),
+                              ),
+                              Padding(
+                                padding: EdgeInsets.only(
+                                  left: 2,
+                                  right: safePadding.right + 6,
+                                ),
+                                child: _buildDrawerToggle(expanded: false),
+                              ),
+                            ],
                           ),
-                        _buildStrip(
-                          context,
-                          items: _expanded ? bottomRow : collapsed,
-                          safePadding: safePadding,
-                          height: _expanded ? rowHeight - 5 : rowHeight,
-                          isFirst: !_expanded,
-                          isLast: true,
-                        ),
-                      ],
-                    ),
                   ),
                 ),
-                _buildDrawerControls(context, safePadding, arrows),
                 // One-tap keyboard dismissal, shown only while the soft keyboard
                 // is up so it never competes for space otherwise. Read the raw
                 // view insets: the surrounding Scaffold strips bottom viewInsets
@@ -222,68 +226,122 @@ class _TerminalKeyboardBarState extends State<TerminalKeyboardBar> {
     );
   }
 
-  /// The pinned right-hand cluster: the inverted-T arrow pad (expanded only)
-  /// and the drawer toggle chevron itself.
-  Widget _buildDrawerControls(
-    BuildContext context,
-    EdgeInsets safePadding,
-    List<TerminalKeyboardItem> arrows,
-  ) {
-    final expanded = _expanded;
-    return Padding(
-      padding: EdgeInsets.only(right: safePadding.right + 4),
-      child: Row(
-        mainAxisSize: MainAxisSize.min,
-        children: [
-          if (expanded && arrows.isNotEmpty)
-            Padding(
-              padding: const EdgeInsets.symmetric(horizontal: 2),
-              child: SizedBox(
-                key: keyboardBarArrowsKey,
-                width: _arrowSlotWidth * 3,
-                child: Column(
+  /// Expanded 2-row Ovis-style drawer:
+  /// - Top row: shell symbols strip extending all the way to the left of `↑`,
+  ///   followed by `↑` (directly above `↓`) and the collapse toggle (above `→`).
+  /// - Bottom row: modifiers/utility strip followed by `←`, `↓`, `→`.
+  /// Both rows share identical vertical padding and height so the arrow pad
+  /// matches the left rows' top/bottom edges and inter-row gap to the pixel.
+  Widget _buildExpandedDrawer(
+    BuildContext context, {
+    required List<TerminalKeyboardItem> topRow,
+    required List<TerminalKeyboardItem> bottomRow,
+    required List<TerminalKeyboardItem> arrows,
+    required EdgeInsets safePadding,
+    required double rowHeight,
+  }) {
+    final rightPad = safePadding.right + 6;
+    return Column(
+      key: arrows.isNotEmpty ? keyboardBarArrowsKey : null,
+      mainAxisSize: MainAxisSize.min,
+      children: [
+        SizedBox(
+          height: rowHeight,
+          child: Row(
+            children: [
+              Expanded(
+                child: KeyedSubtree(
+                  key: keyboardBarSymbolsKey,
+                  child: _buildStrip(
+                    context,
+                    items: topRow,
+                    safePadding: safePadding,
+                    height: rowHeight,
+                    isFirst: true,
+                    isLast: false,
+                  ),
+                ),
+              ),
+              Padding(
+                padding: EdgeInsets.fromLTRB(4, 7, rightPad, 2),
+                child: Row(
                   mainAxisSize: MainAxisSize.min,
                   children: [
-                    SizedBox(
-                      height: _keyHeight,
-                      // A Row (not a Center) so the key keeps its intrinsic
-                      // width: a bounded width would stretch the key surface to
-                      // the whole pad and break the inverted-T shape.
-                      child: Row(
-                        mainAxisAlignment: MainAxisAlignment.center,
-                        children: [
-                          _buildArrow(
-                            arrows,
-                            TerminalKeyboardAction.arrowUp,
-                          ),
-                        ],
-                      ),
-                    ),
-                    Row(
-                      mainAxisSize: MainAxisSize.min,
-                      children: [
-                        _buildArrow(arrows, TerminalKeyboardAction.arrowLeft),
-                        _buildArrow(arrows, TerminalKeyboardAction.arrowDown),
-                        _buildArrow(arrows, TerminalKeyboardAction.arrowRight),
-                      ],
-                    ),
+                    if (arrows.isNotEmpty)
+                      _buildArrow(arrows, TerminalKeyboardAction.arrowUp),
+                    _buildDrawerToggle(expanded: true),
                   ],
                 ),
               ),
-            ),
-          KeyedSubtree(
-            key: keyboardBarToggleKey,
-            child: _Key(
-              icon: expanded
-                  ? Icons.keyboard_arrow_down_rounded
-                  : Icons.keyboard_arrow_up_rounded,
-              tooltip: expanded ? 'Collapse keys' : 'Expand keys',
-              palette: palette,
-              brightness: brightness,
-              onPressed: () => setState(() => _expanded = !_expanded),
+            ],
+          ),
+        ),
+        SizedBox(
+          height: rowHeight,
+          child: Row(
+            children: [
+              Expanded(
+                child: _buildStrip(
+                  context,
+                  items: bottomRow,
+                  safePadding: safePadding,
+                  height: rowHeight,
+                  isFirst: false,
+                  isLast: true,
+                ),
+              ),
+              if (arrows.isNotEmpty)
+                Padding(
+                  padding: EdgeInsets.fromLTRB(4, 2, rightPad, 7),
+                  child: Row(
+                    mainAxisSize: MainAxisSize.min,
+                    children: [
+                      _buildArrow(arrows, TerminalKeyboardAction.arrowLeft),
+                      _buildArrow(arrows, TerminalKeyboardAction.arrowDown),
+                      _buildArrow(arrows, TerminalKeyboardAction.arrowRight),
+                    ],
+                  ),
+                ),
+            ],
+          ),
+        ),
+      ],
+    );
+  }
+
+  /// Borderless, subtly tinted drawer toggle that uses double-chevrons so it
+  /// reads as chrome rather than a terminal arrow keycap, while keeping the
+  /// exact slot width of an arrow key so `↑` aligns cleanly above `↓`.
+  Widget _buildDrawerToggle({required bool expanded}) {
+    final color = expanded
+        ? palette.accentFor(brightness)
+        : palette.mutedForegroundFor(brightness);
+    return Padding(
+      key: keyboardBarToggleKey,
+      padding: const EdgeInsets.symmetric(horizontal: 2),
+      child: Tooltip(
+        message: expanded ? 'Collapse keys' : 'Expand keys',
+        child: Material(
+          color: expanded
+              ? palette.accentFor(brightness).withValues(alpha: 0.14)
+              : Colors.transparent,
+          borderRadius: BorderRadius.circular(8),
+          child: InkWell(
+            borderRadius: BorderRadius.circular(8),
+            onTap: () => setState(() => _expanded = !_expanded),
+            child: SizedBox(
+              width: _iconKeyMinWidth,
+              height: _keyHeight,
+              child: Icon(
+                expanded
+                    ? Icons.keyboard_double_arrow_down_rounded
+                    : Icons.keyboard_double_arrow_up_rounded,
+                size: 18,
+                color: color,
+              ),
             ),
           ),
-        ],
+        ),
       ),
     );
   }
@@ -878,7 +936,6 @@ class _Key extends StatelessWidget {
     this.icon,
     this.repeat = false,
     this.selected = false,
-    this.tooltip,
   });
 
   final AppPalette palette;
@@ -888,9 +945,6 @@ class _Key extends StatelessWidget {
   final VoidCallback? onPressed;
   final bool repeat;
   final bool selected;
-
-  /// An accessibility/tooltip label, used by the drawer toggle chevron.
-  final String? tooltip;
 
   @override
   Widget build(BuildContext context) {
@@ -950,8 +1004,7 @@ class _Key extends StatelessWidget {
             : Icon(icon, color: foreground, size: 20),
       ),
     );
-    final tip = tooltip;
-    return tip == null ? surface : Tooltip(message: tip, child: surface);
+    return surface;
   }
 }
 

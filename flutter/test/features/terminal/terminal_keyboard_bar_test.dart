@@ -94,13 +94,13 @@ void main() {
     }
     expect(arrowIcon(Icons.keyboard_arrow_up_rounded), findsNothing);
 
-    // The far-right pinned control is the expand chevron.
+    // The far-right pinned control is the distinct double-chevron toggle.
     expect(find.byKey(keyboardBarToggleKey), findsOneWidget);
     expect(find.byTooltip('Expand keys'), findsOneWidget);
     expect(
       find.descendant(
         of: find.byKey(keyboardBarToggleKey),
-        matching: find.byIcon(Icons.keyboard_arrow_up_rounded),
+        matching: find.byIcon(Icons.keyboard_double_arrow_up_rounded),
       ),
       findsOneWidget,
     );
