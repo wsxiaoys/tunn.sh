@@ -50,11 +50,18 @@ Also needed:
   ID** shown above the key list. This key authenticates the **upload** and
   cloud-managed signing; it is not a signing certificate.
 - **A team** whose `DEVELOPMENT_TEAM` is set in the gitignored
-  `flutter/ios/Flutter/Signing.xcconfig`. The archive pass signs with Xcode's
-  automatic signing and that team's **Apple Distribution** certificate; the
-  **App Store provisioning profile** is created on the first archive — or, when
-  `TUNN_IOS_PROFILE_NAME` is set (see §1), resolved-or-created through the API
-  key instead.
+  `flutter/ios/Flutter/Signing.xcconfig`, and — on the automatic path — a signing
+  identity for that team in the login keychain. The `archive` step signs with
+  whatever Xcode's automatic signing resolves there: on a Mac with no Apple-ID
+  account that is a **development** identity (observed as `Apple Development`,
+  with an Xcode-managed team profile and `get-task-allow` true in the archive).
+  It is the **export** step that re-signs the app with the team's **Apple
+  Distribution** certificate and an **App Store** provisioning profile — that
+  profile is what the automatic path has Xcode create, and what setting
+  `TUNN_IOS_PROFILE_NAME` (see §1) resolves-or-creates through the API key and
+  names in a generated `signingStyle=manual` export plist instead. Either way the
+  archive half is unchanged, so the manual path removes the Apple-ID login, not
+  the need for a signing identity in the keychain.
 - **Not** the macOS client's **Developer ID Application** certificate — the one
   `make sign-clients` uses, with its p12. That certificate signs a Mac app
   distributed outside the App Store and **cannot** sign an iOS App Store build;
@@ -170,16 +177,22 @@ plain-HTTP load, not a remote cleartext fetch — which is why
 
 ## 5. Troubleshooting
 
-- **Archive fails with no signing identity.** Xcode is not signed in to the team
-  in `Signing.xcconfig`: Xcode → Settings → Accounts. The App Store Connect API
-  key authenticates the **upload**, not the archive pass, and cannot substitute
-  for the login.
+- **Archive fails with no signing identity.** Nothing in the login keychain can
+  sign for the team in `Signing.xcconfig`. Xcode → Settings → Accounts adds a
+  development identity; the API key cannot substitute for this — it authenticates
+  the **upload** and, on the manual path, fetches the profile. With a development
+  identity present the archive succeeds even with no Xcode account, so check the
+  export error below before assuming the archive is what broke.
 - **`TunnDial.xcframework` missing.** Run `make dial-lib-ios` (it needs macOS).
   Use `TUNN_IOS_SKIP_DIAL=1` only when the framework is already built.
-- **`Invalid Signature` / profile mismatch on upload.** The ipa was not signed
-  with an **Apple Distribution** certificate and an **App Store** provisioning
-  profile — most often because the Developer ID p12 was assumed to cover iOS. It
-  does not; let Xcode's automatic signing create the profile on the archive.
+- **`Invalid Signature` / profile mismatch on upload.** The exported ipa must
+  carry an **Apple Distribution** certificate and an **App Store** provisioning
+  profile — on the manual path from the generated `signingStyle=manual` plist, on
+  the automatic path from Xcode's export step. Most often the cause is assuming
+  the macOS client's Developer ID p12 covers iOS; it does not. Check what actually
+  landed rather than guessing: `security cms -D -i Payload/Runner.app/embedded.mobileprovision
+  | plutil -extract Name raw -` names the profile, and
+  `codesign -dvvv Payload/Runner.app` names the signing authority.
 - **`altool --upload-app` is deprecated.** Switch to `TUNN_IOS_UPLOADER=itms`
   (`xcrun iTMSTransporter -m upload`), or deliver the `.ipa` by hand with the
   Transporter app.
