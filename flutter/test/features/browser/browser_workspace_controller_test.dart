@@ -414,8 +414,25 @@ void main() {
       expect(controller.bookmarks, hasLength(1));
     });
 
-    test('renameBookmark renames in place, keeping order and createdAt',
-        () async {
+    test('pinning stores the given icon and opens non-fullscreen', () async {
+      final (controller, storage) = withStorage();
+
+      await controller.toggleBookmark(
+        url: 'http://a.tunn:3000',
+        title: 'A',
+        iconDataUrl: 'data:image/png;base64,AAAA',
+      );
+
+      final pinned = controller.bookmarks.single;
+      expect(pinned.iconDataUrl, 'data:image/png;base64,AAAA');
+      expect(pinned.standalone, isFalse);
+      expect(
+        (await storage.loadBookmarks()).single.iconDataUrl,
+        'data:image/png;base64,AAAA',
+      );
+    });
+
+    test('updateBookmark edits name, URL and fullscreen in place', () async {
       final (controller, storage) = withStorage();
       await storage.saveBookmarks([
         BrowserBookmark(
@@ -427,37 +444,86 @@ void main() {
           url: 'http://b.tunn:3000',
           title: 'Vite App',
           createdAt: DateTime.utc(2026, 2, 2),
+          iconDataUrl: 'data:image/png;base64,AAAA',
         ),
       ]);
       await controller.loadPersisted();
 
-      await controller.renameBookmark('http://b.tunn:3000', '  Laptop dev  ');
+      await controller.updateBookmark(
+        'http://b.tunn:3000',
+        title: '  Laptop dev  ',
+        newUrl: 'b.tunn:5173',
+        standalone: true,
+      );
 
-      // Same order, same createdAt, new (trimmed) title.
+      // Same order, same createdAt and icon; new (trimmed) name, normalized
+      // URL and the fullscreen flag.
       expect(controller.bookmarks.map((b) => b.url), [
         'http://a.tunn:3000',
-        'http://b.tunn:3000',
+        'http://b.tunn:5173',
       ]);
-      expect(controller.bookmarks[0].title, 'A');
-      expect(controller.bookmarks[1].title, 'Laptop dev');
-      expect(controller.bookmarks[1].createdAt, DateTime.utc(2026, 2, 2));
+      final edited = controller.bookmarks[1];
+      expect(edited.title, 'Laptop dev');
+      expect(edited.standalone, isTrue);
+      expect(edited.createdAt, DateTime.utc(2026, 2, 2));
+      expect(edited.iconDataUrl, 'data:image/png;base64,AAAA');
+      expect(controller.isBookmarked('http://b.tunn:3000'), isFalse);
 
       final stored = await storage.loadBookmarks();
-      expect(stored[1].title, 'Laptop dev');
-      expect(stored[1].createdAt, DateTime.utc(2026, 2, 2));
+      expect(stored[1], edited);
     });
 
-    test('renameBookmark ignores a blank title or an unknown URL', () async {
+    test('updateBookmark ignores an unknown URL or a blank new URL', () async {
       final (controller, storage) = withStorage();
       await controller.toggleBookmark(url: 'http://a.tunn:3000', title: 'A');
 
-      await controller.renameBookmark('http://a.tunn:3000', '   ');
-      expect(controller.bookmarks.single.title, 'A');
+      await controller.updateBookmark(
+        'http://a.tunn:3000',
+        title: 'B',
+        newUrl: '   ',
+        standalone: true,
+      );
+      await controller.updateBookmark(
+        'http://nope.tunn',
+        title: 'Nope',
+        newUrl: 'http://nope.tunn',
+        standalone: true,
+      );
 
-      await controller.renameBookmark('http://nope.tunn', 'Nope');
       expect(controller.bookmarks.single.title, 'A');
-
+      expect(controller.bookmarks.single.standalone, isFalse);
       expect((await storage.loadBookmarks()).single.title, 'A');
+    });
+
+    test('updateBookmark falls back to the URL for a blank name', () async {
+      final (controller, _) = withStorage();
+      await controller.toggleBookmark(url: 'http://a.tunn:3000', title: 'A');
+
+      await controller.updateBookmark(
+        'http://a.tunn:3000',
+        title: '  ',
+        newUrl: 'http://a.tunn:3000',
+        standalone: false,
+      );
+
+      expect(controller.bookmarks.single.title, 'http://a.tunn:3000');
+    });
+
+    test('updateBookmark onto another bookmark URL keeps URLs unique',
+        () async {
+      final (controller, _) = withStorage();
+      await controller.toggleBookmark(url: 'http://a.tunn:3000', title: 'A');
+      await controller.toggleBookmark(url: 'http://b.tunn:3000', title: 'B');
+
+      await controller.updateBookmark(
+        'http://b.tunn:3000',
+        title: 'B',
+        newUrl: 'http://a.tunn:3000',
+        standalone: false,
+      );
+
+      expect(controller.bookmarks, hasLength(1));
+      expect(controller.bookmarks.single.title, 'B');
     });
   });
 
@@ -923,133 +989,42 @@ void main() {
     });
   });
 
-  group('saved apps', () {
-    WebAppEntry app(
-      String id, {
-      String? name,
-      String? startUrl,
-      bool standalone = false,
-    }) {
-      return WebAppEntry(
-        id: id,
-        name: name ?? id,
-        startUrl: startUrl ?? 'http://$id.tunn:3000',
-        standalone: standalone,
-        createdAt: DateTime.utc(2026, 3, 4, 5, 6, 7),
-      );
-    }
-
-    test('addApp puts the newest first and persists it', () async {
-      final storage = BrowserStorageRepository(MemoryKvStore());
-      final controller = build(storage: storage);
-
-      await controller.addApp(app('ovis'));
-      await controller.addApp(app('grafana'));
-
-      expect(controller.apps.map((entry) => entry.id), ['grafana', 'ovis']);
-      expect(
-        (await storage.loadApps()).map((entry) => entry.id),
-        ['grafana', 'ovis'],
-      );
-    });
-
-    test('addApp with an existing id replaces rather than duplicates it',
+  group('opening a bookmark', () {
+    test('applies its fullscreen flag to the active tab and navigates',
         () async {
       final controller = build();
-      await controller.addApp(app('ovis', name: 'Ovis'));
-      await controller.addApp(app('ovis', name: 'Ovis 2'));
-
-      expect(controller.apps, hasLength(1));
-      expect(controller.apps.single.name, 'Ovis 2');
-    });
-
-    test('updateApp replaces in place, and adds an unknown id', () async {
-      final controller = build();
-      await controller.addApp(app('ovis', name: 'Ovis'));
-      await controller.addApp(app('grafana', name: 'Grafana'));
-
-      await controller.updateApp(app('ovis', name: 'Ovis HQ'));
-      expect(controller.apps.map((entry) => entry.name), [
-        'Grafana',
-        'Ovis HQ',
-      ]);
-
-      await controller.updateApp(app('ha', name: 'Home Assistant'));
-      expect(controller.apps.first.id, 'ha');
-    });
-
-    test('removeApp drops the app and persists the change', () async {
-      final storage = BrowserStorageRepository(MemoryKvStore());
-      final controller = build(storage: storage);
-      await controller.addApp(app('ovis'));
-      await controller.addApp(app('grafana'));
-
-      await controller.removeApp('ovis');
-      expect(controller.apps.map((entry) => entry.id), ['grafana']);
-      expect(
-        (await storage.loadApps()).map((entry) => entry.id),
-        ['grafana'],
+      final bookmark = BrowserBookmark(
+        url: 'http://laptop.tunn:7317',
+        title: 'Chat',
+        createdAt: DateTime.utc(2026),
+        standalone: true,
       );
 
-      // Removing an unknown id is a no-op.
-      await controller.removeApp('nope');
-      expect(controller.apps, hasLength(1));
-    });
+      await controller.openBookmark(bookmark);
 
-    test('findAppForUrl matches the exact start URL, then the origin',
-        () async {
-      final controller = build();
-      await controller.addApp(
-        app('ovis', startUrl: 'http://laptop.tunn:7317'),
+      expect(controller.tabCount, 1);
+      expect(controller.activeStandalone, isTrue);
+      expect(factory.last.loads, ['http://laptop.tunn:7317']);
+      expect(controller.recentUrls.first, 'http://laptop.tunn:7317');
+
+      // A non-fullscreen bookmark opened in the same tab leaves fullscreen.
+      await controller.openBookmark(
+        bookmark.copyWith(url: 'http://box.tunn:3000', standalone: false),
       );
-
-      expect(controller.findAppForUrl('http://laptop.tunn:7317')!.id, 'ovis');
-      expect(
-        controller.findAppForUrl('http://laptop.tunn:7317/#/chat')!.id,
-        'ovis',
-      );
-      expect(controller.findAppForUrl('http://grafana.tunn:8080'), isNull);
-      expect(controller.findAppForUrl(''), isNull);
-    });
-
-    test('loadPersisted restores the saved apps', () async {
-      final storage = BrowserStorageRepository(MemoryKvStore());
-      await storage.saveApps([app('ovis', name: 'Ovis')]);
-      final controller = build(storage: storage);
-
-      await controller.loadPersisted();
-
-      expect(controller.apps.single.id, 'ovis');
-      expect(controller.apps.single.name, 'Ovis');
+      expect(controller.tabCount, 1);
+      expect(controller.activeStandalone, isFalse);
+      expect(factory.last.loads.last, 'http://box.tunn:3000');
     });
   });
 
-  group('detected manifest', () {
-    test('the active tab surfaces the driver manifest and notifies', () async {
-      final controller = build();
-      controller.newTab();
-      var notifications = 0;
-      controller.addListener(() => notifications += 1);
-
-      factory.last.emitDetectedManifest(
-        const DetectedWebAppManifest(
-          name: 'Ovis',
-          startUrl: 'http://laptop.tunn:7317',
-        ),
-      );
-
-      expect(controller.detectedManifest, isNotNull);
-      expect(controller.activeTab!.detectedManifest!.name, 'Ovis');
-      expect(notifications, greaterThan(0));
-    });
-
-    test('a page with no manifest reads as null', () async {
+  group('favicon', () {
+    test('the active tab reads the driver favicon', () async {
       final controller = build();
       controller.newTab();
 
-      factory.last.emitDetectedManifest(null);
-
-      expect(controller.detectedManifest, isNull);
+      expect(controller.activeTab!.favicon, isNull);
+      factory.last.emitFavicon('data:image/png;base64,AAAA');
+      expect(controller.activeTab!.favicon, 'data:image/png;base64,AAAA');
     });
   });
 }

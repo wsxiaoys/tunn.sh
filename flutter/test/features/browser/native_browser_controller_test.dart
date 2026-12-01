@@ -1,4 +1,3 @@
-import 'package:conduit/features/browser/data/browser_storage_repository.dart';
 import 'package:conduit/features/browser/presentation/native_browser_view.dart';
 import 'package:flutter/material.dart';
 import 'package:flutter/services.dart';
@@ -12,7 +11,7 @@ void main() {
   final messenger = TestDefaultBinaryMessengerBinding.instance.defaultBinaryMessenger;
 
   /// Feeds one platform -> Dart event into [channel] as the native view would.
-  Future<void> emit(int viewId, String method, Map<String, Object?> args) {
+  Future<void> emit(int viewId, String method, Map<String, Object?>? args) {
     return messenger.handlePlatformMessage(
       nativeBrowserChannelName(viewId),
       _codec.encodeMethodCall(MethodCall(method, args)),
@@ -88,16 +87,13 @@ void main() {
       expect(controller.error.value, isNull);
     });
 
-    test('loadUrl clears a stale detected manifest', () async {
+    test('loadUrl clears a stale favicon', () async {
       attachWithRecorder();
-      controller.detectedManifest.value = const DetectedWebAppManifest(
-        name: 'Ovis',
-        startUrl: 'http://laptop.tunn:7317',
-      );
+      controller.favicon.value = 'data:image/png;base64,AAAA';
 
       await controller.loadUrl('http://laptop.tunn:8080');
 
-      expect(controller.detectedManifest.value, isNull);
+      expect(controller.favicon.value, isNull);
     });
 
     test('re-attaching detaches the previous view', () async {
@@ -275,44 +271,40 @@ void main() {
       expect(controller.viewId, isNull);
     });
 
-    test('an onWebAppManifest event updates the detected manifest', () async {
-      await emit(7, 'onWebAppManifest', {
-        'name': 'Ovis',
-        'shortName': 'Ovis',
-        'startUrl': 'http://laptop.tunn:7317/',
-        'display': 'standalone',
-        'themeColor': '#101014',
+    test('an onFavicon event updates the favicon', () async {
+      await emit(7, 'onFavicon', {
         'iconDataUrl': 'data:image/png;base64,AAAA',
       });
 
-      final manifest = controller.detectedManifest.value!;
-      expect(manifest.name, 'Ovis');
-      expect(manifest.startUrl, 'http://laptop.tunn:7317/');
-      expect(manifest.display, 'standalone');
-      expect(manifest.isStandalone, isTrue);
+      expect(controller.favicon.value, 'data:image/png;base64,AAAA');
     });
 
-    test('a malformed or manifest-less event clears the detected manifest',
-        () async {
-      await emit(7, 'onWebAppManifest', {
-        'name': 'Ovis',
-        'startUrl': 'http://laptop.tunn:7317',
-      });
-      expect(controller.detectedManifest.value, isNotNull);
+    test('a null, malformed or non-raster onFavicon event clears it', () async {
+      await emit(7, 'onFavicon', {'iconDataUrl': 'data:image/png;base64,AAAA'});
+      expect(controller.favicon.value, isNotNull);
 
-      await emit(7, 'onWebAppManifest', {'nope': true});
-      expect(controller.detectedManifest.value, isNull);
+      await emit(7, 'onFavicon', null);
+      expect(controller.favicon.value, isNull);
+
+      await emit(7, 'onFavicon', {'iconDataUrl': 'data:image/png;base64,AAAA'});
+      await emit(7, 'onFavicon', {'nope': true});
+      expect(controller.favicon.value, isNull);
+
+      await emit(7, 'onFavicon', {
+        'iconDataUrl': 'data:image/svg+xml;base64,AAAA',
+      });
+      expect(controller.favicon.value, isNull);
+
+      await emit(7, 'onFavicon', {'iconDataUrl': 'https://a.tunn/favicon.ico'});
+      expect(controller.favicon.value, isNull);
     });
 
-    test('detach clears the detected manifest', () async {
-      await emit(7, 'onWebAppManifest', {
-        'name': 'Ovis',
-        'startUrl': 'http://laptop.tunn:7317',
-      });
-      expect(controller.detectedManifest.value, isNotNull);
+    test('detach clears the favicon', () async {
+      await emit(7, 'onFavicon', {'iconDataUrl': 'data:image/png;base64,AAAA'});
+      expect(controller.favicon.value, isNotNull);
 
       controller.detach();
-      expect(controller.detectedManifest.value, isNull);
+      expect(controller.favicon.value, isNull);
     });
   });
 
