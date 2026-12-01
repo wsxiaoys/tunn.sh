@@ -61,11 +61,19 @@ class BrowserPage extends StatefulWidget {
 class _BrowserPageState extends State<BrowserPage>
     with SingleTickerProviderStateMixin {
   // Seeded from the active tab's address so re-opening the Browser with a tab
-  // already loaded shows its URL before the web view reports a navigation.
+  // already loaded shows its URL before the web view reports a navigation. The
+  // seed is the clean, scheme-stripped display form: the bar only shows the raw
+  // URL while it is focused for editing.
   late final TextEditingController _addressController = TextEditingController(
-    text: widget.workspace.url,
+    text: formatBrowserDisplayUrl(widget.workspace.url),
   );
   final FocusNode _addressFocus = FocusNode();
+
+  /// Whether the user has typed (or cleared) in the address bar since it gained
+  /// focus. While it is false the suggestions filter on an empty query, so the
+  /// instant focus on an active page lists the top Bookmarks and Online Nodes
+  /// rather than filtering against the page's own URL.
+  bool _addressEditedSinceFocus = false;
 
   /// The status we last rebuilt for. Navigation events must not rebuild the
   /// platform view (which would recreate the native web view), so only a
@@ -152,12 +160,27 @@ class _BrowserPageState extends State<BrowserPage>
   }
 
   void _onAddressFocusChanged() {
-    // Selecting the whole URL on focus means typing immediately replaces it.
     if (_addressFocus.hasFocus) {
+      // Show the full URL (the unfocused bar hides the scheme) and select it
+      // all, so typing immediately replaces it and copying keeps the scheme.
+      // An untouched selection is not an edit: the suggestions still list the
+      // top Bookmarks and Online Nodes until the user actually types.
+      _addressEditedSinceFocus = false;
+      final full = widget.workspace.url;
+      if (_addressController.text != full) {
+        _addressController.text = full;
+      }
       _addressController.selection = TextSelection(
         baseOffset: 0,
         extentOffset: _addressController.text.length,
       );
+    } else {
+      // Back to the clean host display when the bar loses focus.
+      _addressEditedSinceFocus = false;
+      final display = formatBrowserDisplayUrl(widget.workspace.url);
+      if (_addressController.text != display) {
+        _addressController.text = display;
+      }
     }
     // Focusing or leaving the bar shows / dismisses the autocomplete dropdown,
     // and always brings the chrome back (the whole bar must be visible to type).
@@ -176,14 +199,27 @@ class _BrowserPageState extends State<BrowserPage>
     }
   }
 
+  /// The user typed or cleared the field (the `TextField`'s `onChanged` fires
+  /// only for user edits, never for our programmatic swaps), so the suggestions
+  /// start filtering on what is actually in the bar.
+  void _onAddressEdited(String _) {
+    if (!_addressEditedSinceFocus) {
+      _addressEditedSinceFocus = true;
+    }
+    if (mounted) {
+      setState(() {});
+    }
+  }
+
   void _onWorkspaceChanged() {
     // Keep the address bar in step with the active tab, unless the user is
     // editing it right now. An empty URL is applied too, so switching to a
-    // blank new tab (or closing the last one) clears the previous address.
+    // blank new tab (or closing the last one) clears the previous address. The
+    // shown text is the clean host form; the full URL is restored on focus.
     if (!_addressFocus.hasFocus) {
-      final url = widget.workspace.url;
-      if (_addressController.text != url) {
-        _addressController.text = url;
+      final display = formatBrowserDisplayUrl(widget.workspace.url);
+      if (_addressController.text != display) {
+        _addressController.text = display;
       }
     }
     // The find bar is about the page it was opened on: switching tabs (or the
@@ -309,15 +345,22 @@ class _BrowserPageState extends State<BrowserPage>
     _submit(suggestion.url);
   }
 
-  /// The autocomplete dropdown shown directly under the AppBar while the address
-  /// bar is focused. Empty (so the body gains no overlay) when nothing is
-  /// focused or no suggestion matches.
+  /// The autocomplete dropdown shown over the page while the address bar is
+  /// focused. Empty (so the body gains no overlay) when nothing is focused or no
+  /// suggestion matches.
+  ///
+  /// Until the user types, the filter is empty, so tapping the bar on an active
+  /// page immediately surfaces the top Bookmarks and Online Nodes — jumping to a
+  /// saved bookmark is a one-tap action from any tab. A dark translucent scrim
+  /// sits beneath the list (and over the page body), so the dropdown no longer
+  /// visually slices the cards underneath; tapping the scrim blurs the bar and
+  /// dismisses the overlay.
   List<Widget> _suggestionOverlay() {
     if (!_addressFocus.hasFocus) {
       return const <Widget>[];
     }
     final suggestions = browserAddressSuggestions(
-      query: _addressController.text,
+      query: _addressEditedSinceFocus ? _addressController.text : '',
       bookmarks: widget.workspace.bookmarks,
       recents: widget.workspace.recentUrls,
       nodes: widget.workspace.nodes,
@@ -326,6 +369,16 @@ class _BrowserPageState extends State<BrowserPage>
       return const <Widget>[];
     }
     return <Widget>[
+      Positioned.fill(
+        key: const ValueKey('address-suggestions-scrim'),
+        child: GestureDetector(
+          behavior: HitTestBehavior.opaque,
+          onTap: _addressFocus.unfocus,
+          child: ColoredBox(
+            color: Colors.black.withValues(alpha: 0.45),
+          ),
+        ),
+      ),
       Positioned(
         key: const ValueKey('address-suggestions'),
         left: 0,
@@ -580,6 +633,7 @@ class _BrowserPageState extends State<BrowserPage>
             url: workspace.url,
             accent: widget.palette.accentFor(Theme.of(context).brightness),
             onSubmitted: _submit,
+            onChanged: _onAddressEdited,
           ),
         ),
         actions: [
@@ -846,45 +900,69 @@ class _BrowserPageState extends State<BrowserPage>
     );
   }
 
+  /// Steps the active tab [delta] places on a bottom-bar swipe, with a light
+  /// haptic tick only when a switch actually happened (so a swipe at a boundary
+  /// stays silent rather than falsely confirming).
+  void _switchAdjacentTab(int delta) {
+    if (widget.workspace.switchAdjacentTab(delta)) {
+      unawaited(HapticFeedback.selectionClick());
+    }
+  }
+
   Widget _toolbar(BuildContext context) {
     final workspace = widget.workspace;
-    return BottomAppBar(
-      height: 56,
-      padding: EdgeInsets.zero,
-      child: Row(
-        children: [
-          const SizedBox(width: 4),
-          IconButton(
-            tooltip: 'Back',
-            icon: const Icon(Icons.arrow_back_ios_new_rounded),
-            onPressed: workspace.canGoBack
-                ? () => unawaited(workspace.activeTab!.goBack())
-                : null,
-          ),
-          IconButton(
-            tooltip: 'Forward',
-            icon: const Icon(Icons.arrow_forward_ios_rounded),
-            onPressed: workspace.canGoForward
-                ? () => unawaited(workspace.activeTab!.goForward())
-                : null,
-          ),
-          _TabCountButton(
-            count: workspace.tabCount,
-            onPressed: () => unawaited(_openTabSwitcher()),
-          ),
-          const Spacer(),
-          TextButton.icon(
-            onPressed: () => unawaited(_openNodePicker()),
-            icon: const Icon(Icons.public_rounded),
-            label: const Text('Nodes'),
-          ),
-          IconButton(
-            tooltip: 'More',
-            icon: const Icon(Icons.more_vert_rounded),
-            onPressed: () => unawaited(_openPageActions()),
-          ),
-          const SizedBox(width: 8),
-        ],
+    // A horizontal swipe across the bottom bar switches tabs, Safari / Arc
+    // Search's one-handed gesture. The bar's own buttons keep their taps (the
+    // drag recognizer only claims a horizontal drag); the whole bar is a hit
+    // target, so a swipe anywhere along it works.
+    return GestureDetector(
+      behavior: HitTestBehavior.translucent,
+      onHorizontalDragEnd: (details) {
+        final velocity = details.primaryVelocity ?? 0;
+        if (velocity < -200) {
+          _switchAdjacentTab(1);
+        } else if (velocity > 200) {
+          _switchAdjacentTab(-1);
+        }
+      },
+      child: BottomAppBar(
+        height: 56,
+        padding: EdgeInsets.zero,
+        child: Row(
+          children: [
+            const SizedBox(width: 4),
+            IconButton(
+              tooltip: 'Back',
+              icon: const Icon(Icons.arrow_back_ios_new_rounded),
+              onPressed: workspace.canGoBack
+                  ? () => unawaited(workspace.activeTab!.goBack())
+                  : null,
+            ),
+            IconButton(
+              tooltip: 'Forward',
+              icon: const Icon(Icons.arrow_forward_ios_rounded),
+              onPressed: workspace.canGoForward
+                  ? () => unawaited(workspace.activeTab!.goForward())
+                  : null,
+            ),
+            _TabCountButton(
+              count: workspace.tabCount,
+              onPressed: () => unawaited(_openTabSwitcher()),
+            ),
+            const Spacer(),
+            TextButton.icon(
+              onPressed: () => unawaited(_openNodePicker()),
+              icon: const Icon(Icons.public_rounded),
+              label: const Text('Nodes'),
+            ),
+            IconButton(
+              tooltip: 'More',
+              icon: const Icon(Icons.more_vert_rounded),
+              onPressed: () => unawaited(_openPageActions()),
+            ),
+            const SizedBox(width: 8),
+          ],
+        ),
       ),
     );
   }
@@ -1259,6 +1337,7 @@ class _AddressBar extends StatelessWidget {
     required this.url,
     required this.accent,
     required this.onSubmitted,
+    required this.onChanged,
   });
 
   final TextEditingController controller;
@@ -1266,6 +1345,10 @@ class _AddressBar extends StatelessWidget {
   final String url;
   final Color accent;
   final ValueChanged<String> onSubmitted;
+
+  /// Called when the user edits the field (never for a programmatic swap), so
+  /// the page can start filtering the suggestions.
+  final ValueChanged<String> onChanged;
 
   bool get _isTunnel {
     final host = browserHostOf(url);
@@ -1300,6 +1383,7 @@ class _AddressBar extends StatelessWidget {
             textInputAction: TextInputAction.go,
             autocorrect: false,
             enableSuggestions: false,
+            onChanged: onChanged,
             onSubmitted: onSubmitted,
             decoration: InputDecoration(
               isDense: true,
