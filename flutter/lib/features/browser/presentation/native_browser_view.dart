@@ -1,3 +1,4 @@
+import 'dart:async';
 import 'dart:io';
 
 import 'package:flutter/foundation.dart';
@@ -131,16 +132,21 @@ class BrowserLoadError {
   String toString() => 'BrowserLoadError($url, $code: $message)';
 }
 
-/// The web-view commands the [BrowserController] issues and the navigation
-/// state it observes. [NativeBrowserController] is the production
-/// implementation; a widget or unit test substitutes a fake so the controller
-/// can be exercised with no platform view (or native engine) present.
+/// The web-view commands the Browser workspace issues and the navigation state
+/// it observes. [NativeBrowserController] is the production implementation; a
+/// widget or unit test substitutes a fake so the workspace can be exercised
+/// with no platform view (or native engine) present.
 abstract interface class BrowserWebViewDriver {
   /// The latest navigation state, or null before the first report.
   ValueListenable<BrowserNavigationState?> get navigation;
 
   /// The latest load failure, or null when the last navigation did not fail.
   ValueListenable<BrowserLoadError?> get error;
+
+  /// Emits the URL of each `target="_blank"` (or `window.open`) navigation the
+  /// web view asks to open in a new tab. Each event is one request; the
+  /// workspace opens and activates a tab for it.
+  Stream<String> get openNewTab;
 
   /// Loads [url].
   Future<void> loadUrl(String url);
@@ -183,6 +189,13 @@ class NativeBrowserController implements BrowserWebViewDriver {
   final ValueNotifier<BrowserLoadError?> error =
       ValueNotifier<BrowserLoadError?>(null);
 
+  final StreamController<String> _openNewTab =
+      StreamController<String>.broadcast();
+
+  /// The URL of each `target="_blank"` request the native view reports.
+  @override
+  Stream<String> get openNewTab => _openNewTab.stream;
+
   /// The id of the attached platform view, or null when none is attached.
   int? get viewId => _viewId;
 
@@ -207,9 +220,13 @@ class NativeBrowserController implements BrowserWebViewDriver {
     error.value = null;
   }
 
-  /// Loads [url]. A no-op before [attach].
+  /// Loads [url]. A no-op before [attach]. Clears any stale load error first, so
+  /// a recovered navigation does not leave the banner over a working page.
   @override
-  Future<void> loadUrl(String url) => _invoke('loadUrl', {'url': url});
+  Future<void> loadUrl(String url) {
+    error.value = null;
+    return _invoke('loadUrl', {'url': url});
+  }
 
   /// Goes back one history entry. A no-op before [attach].
   @override
@@ -231,9 +248,10 @@ class NativeBrowserController implements BrowserWebViewDriver {
   @override
   void clearError() => error.value = null;
 
-  /// Releases the channel and the notifiers.
+  /// Releases the channel, the notifiers, and the new-tab event stream.
   void dispose() {
     detach();
+    _openNewTab.close();
     navigation.dispose();
     error.dispose();
   }
@@ -252,14 +270,33 @@ class NativeBrowserController implements BrowserWebViewDriver {
         final state = BrowserNavigationState.tryParse(call.arguments);
         if (state != null) {
           navigation.value = state;
+          // A committed or finished navigation means the previous failure no
+          // longer applies; drop the stale error so the banner does not stick
+          // over a page that has since loaded.
+          if (!state.isLoading && state.url.isNotEmpty) {
+            error.value = null;
+          }
         }
       case 'onLoadError':
         final failure = BrowserLoadError.tryParse(call.arguments);
         if (failure != null) {
           error.value = failure;
         }
+      case 'onOpenNewTab':
+        final url = _openNewTabUrl(call.arguments);
+        if (url != null && url.isNotEmpty) {
+          _openNewTab.add(url);
+        }
     }
     return null;
+  }
+
+  static String? _openNewTabUrl(Object? arguments) {
+    if (arguments is! Map) {
+      return null;
+    }
+    final url = arguments['url'];
+    return url is String ? url : null;
   }
 }
 

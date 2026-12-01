@@ -74,6 +74,19 @@ void main() {
       expect(controller.viewId, isNull);
     });
 
+    test('loadUrl clears a stale load error', () async {
+      attachWithRecorder();
+      controller.error.value = const BrowserLoadError(
+        url: 'http://gpu.tunn:3000',
+        code: -1004,
+        message: 'Could not connect to the server.',
+      );
+
+      await controller.loadUrl('http://laptop.tunn:8080');
+
+      expect(controller.error.value, isNull);
+    });
+
     test('re-attaching detaches the previous view', () async {
       attachWithRecorder();
       controller.attach(7);
@@ -138,6 +151,69 @@ void main() {
 
       await emit(7, 'onLoadError', {'code': 'nope'});
       expect(controller.error.value, isNull);
+    });
+
+    test('an onOpenNewTab event emits the URL on the stream', () async {
+      final urls = <String>[];
+      final subscription = controller.openNewTab.listen(urls.add);
+      addTearDown(subscription.cancel);
+
+      await emit(7, 'onOpenNewTab', {'url': 'http://api.tunn:8080'});
+      await pumpEventQueue();
+
+      expect(urls, ['http://api.tunn:8080']);
+    });
+
+    test('a malformed onOpenNewTab payload is ignored', () async {
+      final urls = <String>[];
+      final subscription = controller.openNewTab.listen(urls.add);
+      addTearDown(subscription.cancel);
+
+      await emit(7, 'onOpenNewTab', {'url': 42});
+      await emit(7, 'onOpenNewTab', {'nope': true});
+      await pumpEventQueue();
+
+      expect(urls, isEmpty);
+    });
+
+    test('a finished navigation clears a stale load error', () async {
+      await emit(7, 'onLoadError', {
+        'url': 'http://gpu.tunn:3000',
+        'code': -1004,
+        'message': 'Could not connect to the server.',
+      });
+      expect(controller.error.value, isNotNull);
+
+      await emit(7, 'onNavigationState', {
+        'url': 'http://laptop.tunn:8080',
+        'title': 'home',
+        'canGoBack': false,
+        'canGoForward': false,
+        'isLoading': false,
+        'progress': 1.0,
+      });
+
+      expect(controller.error.value, isNull);
+    });
+
+    test('an in-flight navigation keeps the error until it finishes',
+        () async {
+      await emit(7, 'onLoadError', {
+        'url': 'http://gpu.tunn:3000',
+        'code': -1004,
+        'message': 'Could not connect to the server.',
+      });
+
+      await emit(7, 'onNavigationState', {
+        'url': 'http://laptop.tunn:8080',
+        'title': 'home',
+        'canGoBack': false,
+        'canGoForward': false,
+        'isLoading': true,
+        'progress': 0.2,
+      });
+
+      expect(controller.error.value, isNotNull);
     });
 
     test('detach clears the state and stops listening', () async {

@@ -1,6 +1,7 @@
 import 'dart:async';
 
 import 'package:conduit/core/theme/app_palette.dart';
+import 'package:conduit/features/browser/presentation/browser_workspace_controller.dart';
 import 'package:conduit/features/room/data/netcheck_probe.dart';
 import 'package:conduit/features/room/domain/netcheck_result.dart';
 import 'package:conduit/features/room/domain/room_info.dart';
@@ -60,12 +61,22 @@ void main() {
     return controller;
   }
 
+  /// A room-wide Browser workspace with no proxy behind it: the room page only
+  /// reads its tab state.
+  BrowserWorkspaceController browserWorkspace() {
+    final controller = BrowserWorkspaceController(
+      startProxy: () async => throw StateError('no proxy in this test'),
+    );
+    addTearDown(controller.dispose);
+    return controller;
+  }
+
   Widget wrap(
     RoomController controller, {
     ValueChanged<RoomNode>? onTerminal,
     VoidCallback? onAppearance,
     VoidCallback? onBrowser,
-    ValueChanged<RoomNode>? onBrowserForNode,
+    BrowserWorkspaceController? browser,
     NetcheckProbe? netcheckProbe,
     TerminalWorkspaceController? workspace,
   }) {
@@ -82,8 +93,8 @@ void main() {
         onOpenAppearance: onAppearance ?? () {},
         onOpenTrustedKeys: () {},
         onLock: () {},
+        browser: browser ?? browserWorkspace(),
         onOpenBrowser: onBrowser ?? () {},
-        onOpenBrowserForNode: onBrowserForNode ?? (_) {},
         netcheckProbe: netcheckProbe ??
             _FakeNetcheckProbe(
               const NetcheckResult(
@@ -338,13 +349,14 @@ void main() {
     await tester.pumpAndSettle();
 
     // Only the global row owns the NAT/edge affordance; the node card carries
-    // no trailing Files action, only the Browser action.
+    // no trailing action at all — the Browser lives at the room level.
     expect(find.byIcon(Icons.travel_explore_rounded), findsOneWidget);
     expect(find.byIcon(Icons.folder_outlined), findsNothing);
-    expect(find.byTooltip('Browser'), findsNWidgets(2));
+    expect(find.byTooltip('Browser'), findsNothing);
+    expect(find.byKey(const ValueKey('room-browser-entry')), findsOneWidget);
   });
 
-  testWidgets('the AppBar Browser action opens the browser', (tester) async {
+  testWidgets('the room-level Browser entry opens the browser', (tester) async {
     var opened = 0;
     final controller = await readyController(const [
       RoomNode(name: 'laptop', online: true),
@@ -353,38 +365,39 @@ void main() {
     await tester.pumpWidget(wrap(controller, onBrowser: () => opened += 1));
     await tester.pumpAndSettle();
 
-    await tester.tap(
+    // The AppBar carries no Browser action: the room-level entry is the single
+    // affordance.
+    expect(
       find.descendant(
         of: find.byType(AppBar),
         matching: find.byTooltip('Browser'),
       ),
+      findsNothing,
     );
+
+    await tester.tap(find.byKey(const ValueKey('room-browser-entry')));
     await tester.pump();
 
     expect(opened, 1);
   });
 
-  testWidgets('a node card Browser action opens the node pre-filled',
+  testWidgets('the room-level Browser entry shows the live tab count',
       (tester) async {
-    RoomNode? opened;
     final controller = await readyController(const [
       RoomNode(name: 'laptop', online: true),
     ]);
+    final browser = browserWorkspace();
 
-    await tester.pumpWidget(
-      wrap(controller, onBrowserForNode: (node) => opened = node),
-    );
+    await tester.pumpWidget(wrap(controller, browser: browser));
     await tester.pumpAndSettle();
 
-    await tester.tap(
-      find.descendant(
-        of: find.byType(Card),
-        matching: find.byTooltip('Browser'),
-      ),
-    );
+    expect(find.textContaining('tabs open'), findsNothing);
+
+    browser.newTab();
+    browser.newTab();
     await tester.pump();
 
-    expect(opened?.name, 'laptop');
+    expect(find.text('2 tabs open'), findsOneWidget);
   });
 
   testWidgets('the reading shows a loading state while the probe runs',

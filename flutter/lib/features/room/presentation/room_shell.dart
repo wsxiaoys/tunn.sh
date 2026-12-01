@@ -5,8 +5,8 @@ import 'package:conduit/core/presentation/theme_sheet.dart';
 import 'package:conduit/core/theme/theme_controller.dart';
 import 'package:conduit/features/app_lock/presentation/app_lock_controller.dart';
 import 'package:conduit/features/browser/data/tunn_socks_proxy.dart';
-import 'package:conduit/features/browser/presentation/browser_controller.dart';
 import 'package:conduit/features/browser/presentation/browser_page.dart';
+import 'package:conduit/features/browser/presentation/browser_workspace_controller.dart';
 import 'package:conduit/features/room/domain/room_identity.dart';
 import 'package:conduit/features/room/domain/room_info.dart';
 import 'package:conduit/features/room/presentation/onboarding_page.dart';
@@ -68,8 +68,13 @@ class _RoomShellState extends State<RoomShell> with WidgetsBindingObserver {
   bool _showingHostKeyPrompt = false;
 
   /// The recent Browser URLs, shared across Browser openings within the app
-  /// session. The Browser page hands its list back here on every change.
+  /// session.
   List<String> _browserRecents = const [];
+
+  /// The room-wide Browser tabs, owned here so they outlive any single Browser
+  /// page: navigating back to Room or Terminal keeps every tab alive, and they
+  /// are disposed only with the shell or when the room is reset.
+  late final BrowserWorkspaceController _browserWorkspace;
 
   /// The node list last pushed to the running proxy, so an unchanged refresh
   /// does not re-send it.
@@ -78,6 +83,12 @@ class _RoomShellState extends State<RoomShell> with WidgetsBindingObserver {
   @override
   void initState() {
     super.initState();
+    _browserWorkspace = BrowserWorkspaceController(
+      startProxy: _ensureSocksProxy,
+      initialRecent: _browserRecents,
+      onRecentChanged: (recents) =>
+          _browserRecents = List<String>.of(recents),
+    );
     WidgetsBinding.instance.addObserver(this);
     WidgetsBinding.instance.addPostFrameCallback((_) {
       unawaited(widget.roomController.init());
@@ -94,6 +105,7 @@ class _RoomShellState extends State<RoomShell> with WidgetsBindingObserver {
     widget.promptCoordinator.rejectAll();
     widget.roomController.removeListener(_syncSocksProxy);
     widget.socksProxy?.stop();
+    _browserWorkspace.dispose();
     super.dispose();
   }
 
@@ -132,6 +144,7 @@ class _RoomShellState extends State<RoomShell> with WidgetsBindingObserver {
     if (widget.roomController.status == RoomStatus.needsSetup) {
       proxy.stop();
       _socksNodesSynced = null;
+      unawaited(_browserWorkspace.closeAllTabs());
       return;
     }
     if (!proxy.isRunning) {
@@ -270,8 +283,8 @@ class _RoomShellState extends State<RoomShell> with WidgetsBindingObserver {
       onOpenAppearance: _openAppearance,
       onOpenTrustedKeys: _openTrustedKeys,
       onLock: _lock,
+      browser: _browserWorkspace,
       onOpenBrowser: () => unawaited(_openBrowser()),
-      onOpenBrowserForNode: (node) => unawaited(_openBrowser(node: node)),
     );
   }
 
@@ -292,28 +305,22 @@ class _RoomShellState extends State<RoomShell> with WidgetsBindingObserver {
     _terminalPageOpen = false;
   }
 
-  /// Opens the standalone Browser, starting the room's SOCKS5 proxy lazily.
-  /// Passing [node] opens that node's port picker on first paint.
-  Future<void> _openBrowser({RoomNode? node}) async {
+  /// Opens the room-wide Browser, starting the room's SOCKS5 proxy lazily. The
+  /// tabs belong to the shell, so popping the page keeps every tab (and its
+  /// `WKWebView`) alive.
+  Future<void> _openBrowser() async {
     if (_browserPageOpen) return;
     _browserPageOpen = true;
-    final controller = BrowserController(
-      startProxy: _ensureSocksProxy,
-      initialRecent: _browserRecents,
-      onRecentChanged: (recents) => _browserRecents = List<String>.of(recents),
-    );
-    unawaited(controller.ensureProxy());
+    unawaited(_browserWorkspace.ensureProxy());
     await Navigator.of(context).push(
       MaterialPageRoute<void>(
         builder: (_) => BrowserPage(
-          controller: controller,
-          nodes: widget.roomController.room?.nodes ?? const <RoomNode>[],
+          workspace: _browserWorkspace,
+          roomController: widget.roomController,
           palette: widget.themeController.palette,
-          presetNode: node,
         ),
       ),
     );
-    controller.dispose();
     _browserPageOpen = false;
   }
 

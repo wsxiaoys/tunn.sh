@@ -1,0 +1,390 @@
+import 'dart:async';
+
+import 'package:conduit/core/app_failure.dart';
+import 'package:conduit/features/browser/data/tunn_socks_proxy.dart';
+import 'package:conduit/features/browser/presentation/browser_controller.dart';
+import 'package:conduit/features/browser/presentation/native_browser_view.dart';
+import 'package:conduit/features/room/domain/room_info.dart';
+import 'package:flutter/foundation.dart';
+
+/// One open tab in the room Browser: a web-view driver plus the address the
+/// user last submitted, with a live view of the driver's navigation state.
+///
+/// A tab is a [ChangeNotifier] so the workspace (and the UI) can rebuild when a
+/// background tab's navigation state changes; the driver stays the source of
+/// truth for everything the platform reports.
+class BrowserTab extends ChangeNotifier {
+  BrowserTab({required this.id, required this.driver}) {
+    driver.navigation.addListener(_onDriverChanged);
+    driver.error.addListener(_onDriverChanged);
+    _newTabSubscription = driver.openNewTab.listen(_onOpenNewTab);
+  }
+
+  /// A stable id, used as the tab's widget key (so its platform view survives
+  /// switches) and by [BrowserWorkspaceController.switchTab] / [closeTab].
+  final String id;
+
+  /// The web view behind this tab.
+  final BrowserWebViewDriver driver;
+
+  StreamSubscription<String>? _newTabSubscription;
+
+  /// Called with each `target="_blank"` URL this tab's web view asked to open
+  /// in a new tab. Set by the owning workspace.
+  void Function(String url)? onOpenNewTab;
+
+  /// The last URL the user submitted (or a load error we retried). It backs the
+  /// address bar before the web view reports its first navigation.
+  String _address = '';
+
+  BrowserNavigationState? get _navigation => driver.navigation.value;
+
+  /// The current page URL: the web view's reported URL once it has one, else the
+  /// last address the user submitted.
+  String get url {
+    final navigation = _navigation;
+    if (navigation != null && navigation.url.isNotEmpty) {
+      return navigation.url;
+    }
+    return _address;
+  }
+
+  /// The current page title, or `""` before it is known.
+  String get title => _navigation?.title ?? '';
+
+  bool get canGoBack => _navigation?.canGoBack ?? false;
+
+  bool get canGoForward => _navigation?.canGoForward ?? false;
+
+  bool get isLoading => _navigation?.isLoading ?? false;
+
+  /// The load progress, 0..1.
+  double get progress => _navigation?.progress ?? 0;
+
+  /// The last load failure, or null when the last navigation did not fail.
+  BrowserLoadError? get lastError => driver.error.value;
+
+  /// Whether this tab has a page to show (a submitted URL or a navigation the
+  /// web view reported), as opposed to its empty new-tab state.
+  bool get hasPage =>
+      _address.isNotEmpty || (_navigation?.url.isNotEmpty ?? false);
+
+  /// The native web-view controller, when the driver is a real
+  /// [NativeBrowserController] (i.e. not a test fake). Null means the page
+  /// should render its "browsing is unavailable" placeholder instead of a
+  /// platform view.
+  NativeBrowserController? get nativeController {
+    final d = driver;
+    return d is NativeBrowserController ? d : null;
+  }
+
+  /// Navigates this tab to an already-resolved [url]. A blank URL is a no-op.
+  Future<void> navigate(String url) {
+    if (url.isEmpty) {
+      return Future<void>.value();
+    }
+    _address = url;
+    notifyListeners();
+    return driver.loadUrl(url);
+  }
+
+  Future<void> goBack() => driver.goBack();
+
+  Future<void> goForward() => driver.goForward();
+
+  Future<void> reload() => driver.reload();
+
+  Future<void> stop() => driver.stopLoading();
+
+  /// Clears the last load error and re-navigates to the failed URL (or the
+  /// current one), so the Retry button recovers a transient failure.
+  Future<void> retry() {
+    final failure = lastError;
+    driver.clearError();
+    final target = (failure != null && failure.url.isNotEmpty)
+        ? failure.url
+        : url;
+    if (target.isEmpty) {
+      notifyListeners();
+      return Future<void>.value();
+    }
+    _address = target;
+    notifyListeners();
+    return driver.loadUrl(target);
+  }
+
+  void _onDriverChanged() => notifyListeners();
+
+  void _onOpenNewTab(String url) => onOpenNewTab?.call(url);
+
+  @override
+  void dispose() {
+    _newTabSubscription?.cancel();
+    driver.navigation.removeListener(_onDriverChanged);
+    driver.error.removeListener(_onDriverChanged);
+    nativeController?.dispose();
+    super.dispose();
+  }
+}
+
+/// The room-wide Browser workspace: the room's SOCKS5 proxy lifecycle, the
+/// recent-URL list, and the open tabs.
+///
+/// It is owned by the room shell (like `TerminalWorkspaceController`) and lives
+/// past any single Browser page, so switching back to Room or Terminal keeps
+/// every tab's `WKWebView` alive; it is disposed only with the shell.
+///
+/// The proxy starter and the per-tab driver factory are both injectable, so the
+/// workspace — and the tests that drive it — run with no platform view and no
+/// native engine present.
+class BrowserWorkspaceController extends ChangeNotifier {
+  BrowserWorkspaceController({
+    required this.startProxy,
+    BrowserWebViewDriver Function()? createDriver,
+    List<String> initialRecent = const [],
+    this.onRecentChanged,
+    int maxRecent = 10,
+  })  : _createDriver = createDriver ?? NativeBrowserController.new,
+        _maxRecent = maxRecent,
+        _recent = _capacity(initialRecent, maxRecent);
+
+  /// Starts (or returns the already-running) room SOCKS5 proxy.
+  final Future<TunnSocksEndpoint> Function() startProxy;
+
+  final BrowserWebViewDriver Function() _createDriver;
+
+  /// Called with the recent list whenever it changes, so the owner can persist
+  /// it across Browser openings.
+  final void Function(List<String> recents)? onRecentChanged;
+
+  final int _maxRecent;
+  final List<String> _recent;
+
+  final List<BrowserTab> _tabs = <BrowserTab>[];
+  int _activeIndex = 0;
+  int _tabSeq = 0;
+  List<RoomNode> _nodes = const <RoomNode>[];
+
+  BrowserProxyStatus _status = BrowserProxyStatus.idle;
+  TunnSocksEndpoint? _endpoint;
+  String? _proxyError;
+
+  /// The open tabs, in order.
+  List<BrowserTab> get tabs => List<BrowserTab>.unmodifiable(_tabs);
+
+  /// How many tabs are open.
+  int get tabCount => _tabs.length;
+
+  bool get hasTabs => _tabs.isNotEmpty;
+
+  /// The tab the page is showing, or null when no tab is open.
+  BrowserTab? get activeTab =>
+      _tabs.isEmpty ? null : _tabs[activeIndex];
+
+  /// The index of the active tab into [tabs], always in range.
+  int get activeIndex =>
+      _tabs.isEmpty ? 0 : _activeIndex.clamp(0, _tabs.length - 1);
+
+  /// The room's nodes, so the address bar can auto-qualify bare node names and
+  /// the home state can list them.
+  List<RoomNode> get nodes => List<RoomNode>.unmodifiable(_nodes);
+
+  /// Updates the room's nodes (the page keeps this in step with the room
+  /// controller), so node refreshes reach the home state and the address bar's
+  /// node auto-qualification.
+  void updateNodes(List<RoomNode> nodes) {
+    _nodes = List<RoomNode>.of(nodes);
+    notifyListeners();
+  }
+
+  Iterable<String> get _knownNodeNames =>
+      [for (final node in _nodes) node.name];
+
+  /// The startup state of the proxy the tabs route through.
+  BrowserProxyStatus get status => _status;
+
+  /// The running proxy's loopback endpoint and credentials, or null until it is
+  /// ready.
+  TunnSocksEndpoint? get endpoint => _endpoint;
+
+  /// The proxy's startup error, or null.
+  String? get proxyError => _proxyError;
+
+  /// The message shown when the proxy could not start.
+  String get unavailableMessage =>
+      _proxyError ?? 'Browsing needs the embedded tunn.sh engine.';
+
+  /// The recent URLs, most recent first.
+  List<String> get recentUrls => List<String>.unmodifiable(_recent);
+
+  /// The active tab's URL, or `""` when no tab is open.
+  String get url => activeTab?.url ?? '';
+
+  /// The active tab's title, or `""`.
+  String get title => activeTab?.title ?? '';
+
+  bool get canGoBack => activeTab?.canGoBack ?? false;
+
+  bool get canGoForward => activeTab?.canGoForward ?? false;
+
+  bool get isLoading => activeTab?.isLoading ?? false;
+
+  /// The active tab's load progress, 0..1.
+  double get progress => activeTab?.progress ?? 0;
+
+  /// The active tab's last load failure, or null.
+  BrowserLoadError? get lastError => activeTab?.lastError;
+
+  /// Whether the active tab has a page to show.
+  bool get hasPage => activeTab?.hasPage ?? false;
+
+  /// The active tab's native controller, when it has one.
+  NativeBrowserController? get nativeController => activeTab?.nativeController;
+
+  /// Starts the room's SOCKS5 proxy (once) and records its endpoint. Idempotent
+  /// while starting or ready: a second call is a no-op. On failure the status
+  /// becomes [BrowserProxyStatus.unavailable] with [unavailableMessage] set.
+  Future<void> ensureProxy() async {
+    if (_status == BrowserProxyStatus.starting ||
+        _status == BrowserProxyStatus.ready) {
+      return;
+    }
+    _status = BrowserProxyStatus.starting;
+    _proxyError = null;
+    notifyListeners();
+    try {
+      final endpoint = await startProxy();
+      _endpoint = endpoint;
+      _status = BrowserProxyStatus.ready;
+    } catch (error) {
+      _endpoint = null;
+      _proxyError = error is AppFailure ? error.toString() : '$error';
+      _status = BrowserProxyStatus.unavailable;
+    }
+    notifyListeners();
+  }
+
+  /// Opens a new tab. When [url] is given it is normalized (bare room node
+  /// names auto-qualified) and loaded as soon as the tab's web view exists.
+  /// The new tab becomes active unless [activate] is false, in which case it
+  /// only stays active if it is the first tab.
+  BrowserTab newTab({String? url, bool activate = true}) {
+    final tab = BrowserTab(id: 'tab-${_tabSeq++}', driver: _createDriver());
+    tab.addListener(_onTabChanged);
+    tab.onOpenNewTab = _openInNewTab;
+    _tabs.add(tab);
+    if (activate || _tabs.length == 1) {
+      _activeIndex = _tabs.length - 1;
+    }
+    if (url != null && url.trim().isNotEmpty) {
+      unawaited(
+        tab.navigate(
+          normalizeBrowserUrl(url, knownNodes: _knownNodeNames),
+        ),
+      );
+    }
+    notifyListeners();
+    return tab;
+  }
+
+  /// Makes the tab with [id] the active one. Unknown or already-active ids are
+  /// ignored.
+  void switchTab(String id) {
+    final index = _tabs.indexWhere((tab) => tab.id == id);
+    if (index == -1 || index == _activeIndex) {
+      return;
+    }
+    _activeIndex = index;
+    notifyListeners();
+  }
+
+  /// Closes the tab with [id]. Closing the active tab falls back to the next
+  /// one (or the previous, at the end); closing the last tab leaves the
+  /// workspace with no tabs, which the page renders as the home state.
+  Future<void> closeTab(String id) async {
+    final index = _tabs.indexWhere((tab) => tab.id == id);
+    if (index == -1) {
+      return;
+    }
+    final tab = _tabs.removeAt(index);
+    tab.removeListener(_onTabChanged);
+    if (_tabs.isEmpty) {
+      _activeIndex = 0;
+    } else if (index < _activeIndex) {
+      _activeIndex -= 1;
+    } else if (index == _activeIndex) {
+      _activeIndex = index < _tabs.length ? index : _tabs.length - 1;
+    }
+    notifyListeners();
+    tab.dispose();
+  }
+
+  /// Closes every tab (used when the room is re-enrolled / reset, so no web
+  /// view keeps a stale proxy route).
+  Future<void> closeAllTabs() async {
+    final tabs = List<BrowserTab>.of(_tabs);
+    _tabs.clear();
+    _activeIndex = 0;
+    notifyListeners();
+    for (final tab in tabs) {
+      tab.removeListener(_onTabChanged);
+      tab.dispose();
+    }
+  }
+
+  /// Normalizes [input] (auto-qualifying a bare room node name), navigates the
+  /// active tab to it — creating a tab when none is open — and remembers the
+  /// resolved URL. A blank input is ignored.
+  Future<void> openUrl(String input) {
+    final resolved = normalizeBrowserUrl(input, knownNodes: _knownNodeNames);
+    if (resolved.isEmpty) {
+      return Future<void>.value();
+    }
+    final tab = activeTab ?? newTab();
+    _remember(resolved);
+    return tab.navigate(resolved);
+  }
+
+  /// Opens (and activates) a new tab for a `target="_blank"` request.
+  void _openInNewTab(String url) {
+    if (url.trim().isEmpty) {
+      return;
+    }
+    newTab(url: url);
+  }
+
+  void _onTabChanged() => notifyListeners();
+
+  /// Remembers [url] as the most recent, de-duplicating and capping the list.
+  void _remember(String url) {
+    _recent.remove(url);
+    _recent.insert(0, url);
+    if (_recent.length > _maxRecent) {
+      _recent.removeRange(_maxRecent, _recent.length);
+    }
+    onRecentChanged?.call(List<String>.unmodifiable(_recent));
+  }
+
+  static List<String> _capacity(List<String> urls, int max) {
+    final result = <String>[];
+    for (final url in urls) {
+      if (!result.contains(url)) {
+        result.add(url);
+      }
+      if (result.length == max) {
+        break;
+      }
+    }
+    return result;
+  }
+
+  @override
+  void dispose() {
+    for (final tab in _tabs) {
+      tab.removeListener(_onTabChanged);
+      tab.dispose();
+    }
+    _tabs.clear();
+    super.dispose();
+  }
+}

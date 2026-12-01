@@ -1,3 +1,5 @@
+import 'dart:async';
+
 import 'package:conduit/features/browser/data/tunn_socks_proxy.dart';
 import 'package:conduit/features/browser/presentation/native_browser_view.dart';
 import 'package:flutter/foundation.dart';
@@ -19,6 +21,15 @@ class FakeBrowserWebViewDriver implements BrowserWebViewDriver {
   @override
   final ValueNotifier<BrowserLoadError?> error =
       ValueNotifier<BrowserLoadError?>(null);
+
+  final StreamController<String> _openNewTab =
+      StreamController<String>.broadcast();
+
+  @override
+  Stream<String> get openNewTab => _openNewTab.stream;
+
+  /// Emits a `target="_blank"` request, as the native view would.
+  void emitOpenNewTab(String url) => _openNewTab.add(url);
 
   final List<String> loads = <String>[];
   int backs = 0;
@@ -59,8 +70,31 @@ class FakeBrowserWebViewDriver implements BrowserWebViewDriver {
   }
 
   void dispose() {
+    _openNewTab.close();
     navigation.dispose();
     error.dispose();
+  }
+}
+
+/// Creates a fresh [FakeBrowserWebViewDriver] per tab and keeps every one, so a
+/// test can drive each tab's web view after the workspace builds it.
+class FakeBrowserDriverFactory {
+  final List<FakeBrowserWebViewDriver> drivers = <FakeBrowserWebViewDriver>[];
+
+  /// Usable directly as the workspace's `createDriver` callback.
+  FakeBrowserWebViewDriver call() {
+    final driver = FakeBrowserWebViewDriver();
+    drivers.add(driver);
+    return driver;
+  }
+
+  FakeBrowserWebViewDriver get last => drivers.last;
+
+  void disposeAll() {
+    for (final driver in drivers) {
+      driver.dispose();
+    }
+    drivers.clear();
   }
 }
 

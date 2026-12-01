@@ -2,35 +2,51 @@ import 'package:conduit/core/app_failure.dart';
 import 'package:conduit/core/theme/app_palette.dart';
 import 'package:conduit/core/theme/app_theme.dart';
 import 'package:conduit/features/browser/data/tunn_socks_proxy.dart';
-import 'package:conduit/features/browser/presentation/browser_controller.dart';
 import 'package:conduit/features/browser/presentation/browser_page.dart';
+import 'package:conduit/features/browser/presentation/browser_workspace_controller.dart';
 import 'package:conduit/features/browser/presentation/native_browser_view.dart';
 import 'package:conduit/features/room/domain/room_info.dart';
+import 'package:conduit/features/room/presentation/room_controller.dart';
 import 'package:flutter/material.dart';
 import 'package:flutter_test/flutter_test.dart';
 
+import '../../support/test_doubles.dart';
 import 'browser_test_support.dart';
 
 void main() {
-  late FakeBrowserWebViewDriver driver;
+  late FakeBrowserDriverFactory factory;
 
-  setUp(() => driver = FakeBrowserWebViewDriver());
-  tearDown(() => driver.dispose());
+  setUp(() => factory = FakeBrowserDriverFactory());
+  tearDown(() => factory.disposeAll());
 
-  BrowserController readyController() {
-    final controller = BrowserController(
-      startProxy: () async => testSocksEndpoint,
-      webView: driver,
+  BrowserWorkspaceController workspace({
+    Future<TunnSocksEndpoint> Function()? startProxy,
+    List<String> initialRecent = const [],
+  }) {
+    final controller = BrowserWorkspaceController(
+      startProxy: startProxy ?? () async => testSocksEndpoint,
+      createDriver: factory.call,
+      initialRecent: initialRecent,
     );
     addTearDown(controller.dispose);
     return controller;
   }
 
+  Future<RoomController> room(List<RoomNode> nodes) async {
+    final controller = RoomController(
+      InMemoryRoomRepository(paired: true),
+      FakeRoomClient(
+        info: RoomInfo(room: 'ab12', self: 'meng', admin: true, nodes: nodes),
+      ),
+    );
+    await controller.init();
+    return controller;
+  }
+
   Widget wrap(
-    BrowserController controller, {
-    List<RoomNode> nodes = const [],
+    BrowserWorkspaceController browserWorkspace,
+    RoomController roomController, {
     String? initialUrl,
-    RoomNode? presetNode,
   }) {
     return MaterialApp(
       theme: AppTheme.build(
@@ -38,51 +54,44 @@ void main() {
         palette: AppPalette.catppuccin,
       ),
       home: BrowserPage(
-        controller: controller,
-        nodes: nodes,
+        workspace: browserWorkspace,
+        roomController: roomController,
         palette: AppPalette.catppuccin,
         initialUrl: initialUrl,
-        presetNode: presetNode,
       ),
     );
   }
 
   testWidgets('renders the empty home with the online nodes only',
       (tester) async {
-    final controller = readyController();
-    await controller.ensureProxy();
+    final browserWorkspace = workspace();
+    await browserWorkspace.ensureProxy();
+    final roomController = await room(const [
+      RoomNode(name: 'laptop', online: true, platform: 'darwin/arm64'),
+      RoomNode(name: 'gpu', online: false),
+    ]);
 
-    await tester.pumpWidget(
-      wrap(
-        controller,
-        nodes: const [
-          RoomNode(name: 'laptop', online: true, platform: 'darwin/arm64'),
-          RoomNode(name: 'gpu', online: false),
-        ],
-      ),
-    );
+    await tester.pumpWidget(wrap(browserWorkspace, roomController));
     await tester.pumpAndSettle();
 
     expect(find.text('laptop'), findsOneWidget);
     expect(find.text('darwin/arm64'), findsOneWidget);
     expect(find.text('gpu'), findsNothing);
-    expect(find.text('NODES'), findsOneWidget);
     expect(find.text('Nodes'), findsOneWidget);
     expect(find.textContaining('Nothing yet'), findsOneWidget);
   });
 
   testWidgets('shows the starting spinner while the proxy starts',
       (tester) async {
-    final controller = BrowserController(
+    final browserWorkspace = workspace(
       startProxy: () => Future<TunnSocksEndpoint>.delayed(
         const Duration(seconds: 30),
         () => testSocksEndpoint,
       ),
-      webView: driver,
     );
-    addTearDown(controller.dispose);
+    final roomController = await room(const []);
 
-    await tester.pumpWidget(wrap(controller));
+    await tester.pumpWidget(wrap(browserWorkspace, roomController));
     await tester.pump();
 
     expect(find.byType(CircularProgressIndicator), findsOneWidget);
@@ -90,14 +99,13 @@ void main() {
 
   testWidgets('reports the unavailable state when the proxy cannot start',
       (tester) async {
-    final controller = BrowserController(
+    final browserWorkspace = workspace(
       startProxy: () async => throw const AppFailure('no engine'),
-      webView: driver,
     );
-    addTearDown(controller.dispose);
-    await controller.ensureProxy();
+    await browserWorkspace.ensureProxy();
+    final roomController = await room(const []);
 
-    await tester.pumpWidget(wrap(controller));
+    await tester.pumpWidget(wrap(browserWorkspace, roomController));
     await tester.pumpAndSettle();
 
     expect(find.text('Browsing is unavailable'), findsOneWidget);
@@ -107,46 +115,54 @@ void main() {
 
   testWidgets('submitting the address bar dispatches the normalized URL',
       (tester) async {
-    final controller = readyController();
-    await controller.ensureProxy();
+    final browserWorkspace = workspace();
+    await browserWorkspace.ensureProxy();
+    final roomController = await room(const [
+      RoomNode(name: 'laptop', online: true),
+    ]);
 
-    await tester.pumpWidget(wrap(controller));
+    await tester.pumpWidget(wrap(browserWorkspace, roomController));
     await tester.pumpAndSettle();
 
-    await tester.enterText(find.byType(TextField), 'laptop.tunn:8080');
+    // A bare room node name is auto-qualified against the live node list.
+    await tester.enterText(find.byType(TextField), 'laptop:8080');
     await tester.testTextInput.receiveAction(TextInputAction.go);
     await tester.pumpAndSettle();
 
-    expect(driver.loads, ['http://laptop.tunn:8080']);
+    expect(factory.last.loads, ['http://laptop.tunn:8080']);
     expect(find.text('http://laptop.tunn:8080'), findsOneWidget);
   });
 
   testWidgets('an initial URL loads without typing', (tester) async {
-    final controller = readyController();
-    await controller.ensureProxy();
+    final browserWorkspace = workspace();
+    await browserWorkspace.ensureProxy();
+    final roomController = await room(const []);
 
     await tester.pumpWidget(
-      wrap(controller, initialUrl: 'laptop.tunn:3000'),
+      wrap(browserWorkspace, roomController, initialUrl: 'laptop.tunn:3000'),
     );
     await tester.pumpAndSettle();
 
-    expect(driver.loads, ['http://laptop.tunn:3000']);
+    expect(factory.last.loads, ['http://laptop.tunn:3000']);
   });
 
   testWidgets('back and forward reflect the reported navigation state',
       (tester) async {
-    final controller = readyController();
-    await controller.ensureProxy();
+    final browserWorkspace = workspace();
+    await browserWorkspace.ensureProxy();
+    final roomController = await room(const []);
 
-    await tester.pumpWidget(wrap(controller));
+    await tester.pumpWidget(wrap(browserWorkspace, roomController));
     await tester.pumpAndSettle();
 
-    driver.navigation.value = navigationState(canGoBack: true);
+    browserWorkspace.newTab(url: 'http://laptop.tunn:8080');
+    await tester.pump();
+    factory.last.navigation.value = navigationState(canGoBack: true);
     await tester.pump();
 
     await tester.tap(find.byTooltip('Back'));
     await tester.pump();
-    expect(driver.backs, 1);
+    expect(factory.last.backs, 1);
 
     final forward = tester.widget<IconButton>(
       find.ancestor(
@@ -156,7 +172,7 @@ void main() {
     );
     expect(forward.onPressed, isNull);
 
-    driver.navigation.value = navigationState(
+    factory.last.navigation.value = navigationState(
       canGoBack: true,
       canGoForward: true,
     );
@@ -164,22 +180,44 @@ void main() {
 
     await tester.tap(find.byTooltip('Forward'));
     await tester.pump();
-    expect(driver.forwards, 1);
-
-    await tester.tap(find.byTooltip('Reload'));
-    await tester.pump();
-    expect(driver.reloads, 1);
+    expect(factory.last.forwards, 1);
   });
 
-  testWidgets('a load error renders a retry action', (tester) async {
-    final controller = readyController();
-    await controller.ensureProxy();
+  testWidgets('the AppBar keeps the single Stop/Reload control', (tester) async {
+    final browserWorkspace = workspace();
+    await browserWorkspace.ensureProxy();
+    final roomController = await room(const []);
 
-    await tester.pumpWidget(wrap(controller));
+    await tester.pumpWidget(wrap(browserWorkspace, roomController));
     await tester.pumpAndSettle();
 
-    driver.navigation.value = navigationState(url: 'http://gpu.tunn:3000');
-    driver.error.value = const BrowserLoadError(
+    browserWorkspace.newTab(url: 'http://laptop.tunn:8080');
+    await tester.pump();
+    factory.last.navigation.value = navigationState();
+    await tester.pump();
+
+    // Only one reload/stop affordance on the page (the AppBar's).
+    expect(find.byTooltip('Reload page'), findsOneWidget);
+    expect(find.byIcon(Icons.refresh_rounded), findsOneWidget);
+
+    await tester.tap(find.byTooltip('Reload page'));
+    await tester.pump();
+    expect(factory.last.reloads, 1);
+  });
+
+  testWidgets('a load error renders a retry action that clears it',
+      (tester) async {
+    final browserWorkspace = workspace();
+    await browserWorkspace.ensureProxy();
+    final roomController = await room(const []);
+
+    await tester.pumpWidget(wrap(browserWorkspace, roomController));
+    await tester.pumpAndSettle();
+
+    browserWorkspace.newTab(url: 'http://gpu.tunn:3000');
+    await tester.pump();
+    factory.last.navigation.value = navigationState(url: 'http://gpu.tunn:3000');
+    factory.last.error.value = const BrowserLoadError(
       url: 'http://gpu.tunn:3000',
       code: 1,
       message: 'Could not connect to the server.',
@@ -191,23 +229,142 @@ void main() {
     await tester.tap(find.text('Retry'));
     await tester.pump();
 
-    expect(driver.clears, 1);
-    expect(driver.loads, ['http://gpu.tunn:3000']);
+    expect(factory.last.clears, 1);
+    expect(factory.last.loads.last, 'http://gpu.tunn:3000');
+  });
+
+  testWidgets('a recovered navigation removes the error banner', (tester) async {
+    final browserWorkspace = workspace();
+    await browserWorkspace.ensureProxy();
+    final roomController = await room(const []);
+
+    await tester.pumpWidget(wrap(browserWorkspace, roomController));
+    await tester.pumpAndSettle();
+
+    browserWorkspace.newTab(url: 'http://gpu.tunn:3000');
+    await tester.pump();
+    factory.last.navigation.value = navigationState(url: 'http://gpu.tunn:3000');
+    factory.last.error.value = const BrowserLoadError(
+      url: 'http://gpu.tunn:3000',
+      code: 1,
+      message: 'Could not connect to the server.',
+    );
+    await tester.pump();
+    expect(find.byKey(const ValueKey('browser-error')), findsOneWidget);
+
+    // The native controller clears the error once a navigation commits/finishes;
+    // drive the notifier the same way a recovered page would.
+    factory.last.error.value = null;
+    await tester.pump();
+    expect(find.byKey(const ValueKey('browser-error')), findsNothing);
+  });
+
+  testWidgets('the address bar icon reflects tunnel vs public hosts',
+      (tester) async {
+    final browserWorkspace = workspace();
+    await browserWorkspace.ensureProxy();
+    final roomController = await room(const []);
+
+    await tester.pumpWidget(wrap(browserWorkspace, roomController));
+    await tester.pumpAndSettle();
+
+    browserWorkspace.newTab(url: 'http://laptop.tunn:8080');
+    await tester.pump();
+    factory.last.navigation.value = navigationState();
+    await tester.pump();
+    expect(find.byIcon(Icons.vpn_lock_rounded), findsOneWidget);
+
+    factory.last.navigation.value = navigationState(url: 'https://example.com');
+    await tester.pump();
+    expect(find.byIcon(Icons.lock_outline_rounded), findsOneWidget);
+    expect(find.byIcon(Icons.vpn_lock_rounded), findsNothing);
+
+    factory.last.navigation.value = navigationState(url: 'http://example.com');
+    await tester.pump();
+    expect(find.byIcon(Icons.language_rounded), findsOneWidget);
+  });
+
+  testWidgets('focusing the address bar selects the whole URL', (tester) async {
+    final browserWorkspace = workspace();
+    await browserWorkspace.ensureProxy();
+    final roomController = await room(const []);
+
+    await tester.pumpWidget(
+      wrap(browserWorkspace, roomController, initialUrl: 'laptop.tunn:8080'),
+    );
+    await tester.pumpAndSettle();
+
+    final textField = tester.widget<TextField>(find.byType(TextField));
+    textField.focusNode!.requestFocus();
+    await tester.pump();
+
+    final editable = tester.widget<EditableText>(
+      find.byType(EditableText).first,
+    );
+    final selection = editable.controller.selection;
+    expect(selection.baseOffset, 0);
+    expect(selection.extentOffset, editable.controller.text.length);
+    expect(editable.controller.text, isNotEmpty);
+  });
+
+  testWidgets('the tab badge shows the count and opens the tab switcher',
+      (tester) async {
+    final browserWorkspace = workspace();
+    await browserWorkspace.ensureProxy();
+    final roomController = await room(const []);
+
+    await tester.pumpWidget(wrap(browserWorkspace, roomController));
+    await tester.pumpAndSettle();
+
+    browserWorkspace.newTab(url: 'http://a.tunn:3000');
+    browserWorkspace.newTab(url: 'http://b.tunn:8080');
+    await tester.pump();
+
+    expect(
+      find.descendant(of: find.byTooltip('Tabs'), matching: find.text('2')),
+      findsOneWidget,
+    );
+
+    await tester.tap(find.byTooltip('Tabs'));
+    await tester.pumpAndSettle();
+
+    expect(find.text('New tab'), findsOneWidget);
+    expect(
+      find.descendant(
+        of: find.byType(TabSwitcherSheet),
+        matching: find.text('http://a.tunn:3000'),
+      ),
+      findsOneWidget,
+    );
+    expect(
+      find.descendant(
+        of: find.byType(TabSwitcherSheet),
+        matching: find.text('http://b.tunn:8080'),
+      ),
+      findsOneWidget,
+    );
+    expect(find.byTooltip('Close tab'), findsNWidgets(2));
+
+    await tester.tap(find.text('New tab'));
+    await tester.pumpAndSettle();
+    expect(browserWorkspace.tabCount, 3);
+
+    await tester.tap(find.byTooltip('Tabs'));
+    await tester.pumpAndSettle();
+    await tester.tap(find.byTooltip('Close tab').first);
+    await tester.pumpAndSettle();
+    expect(browserWorkspace.tabCount, 2);
   });
 
   testWidgets('the Nodes picker lists the online nodes', (tester) async {
-    final controller = readyController();
-    await controller.ensureProxy();
+    final browserWorkspace = workspace();
+    await browserWorkspace.ensureProxy();
+    final roomController = await room(const [
+      RoomNode(name: 'laptop', online: true),
+      RoomNode(name: 'gpu', online: false),
+    ]);
 
-    await tester.pumpWidget(
-      wrap(
-        controller,
-        nodes: const [
-          RoomNode(name: 'laptop', online: true),
-          RoomNode(name: 'gpu', online: false),
-        ],
-      ),
-    );
+    await tester.pumpWidget(wrap(browserWorkspace, roomController));
     await tester.pumpAndSettle();
 
     await tester.tap(find.text('Nodes'));
@@ -280,20 +437,5 @@ void main() {
     final field = tester.getRect(find.byType(TextField));
     expect(field.bottom, lessThanOrEqualTo(keyboardTop));
     expect(find.text('Custom port'), findsOneWidget);
-  });
-
-  testWidgets('a preset node opens its port picker on first paint',
-      (tester) async {
-    final controller = readyController();
-    await controller.ensureProxy();
-    const node = RoomNode(name: 'laptop', online: true);
-
-    await tester.pumpWidget(
-      wrap(controller, nodes: const [node], presetNode: node),
-    );
-    await tester.pumpAndSettle();
-
-    expect(find.text('8080'), findsOneWidget);
-    expect(find.textContaining('http://laptop.tunn'), findsOneWidget);
   });
 }

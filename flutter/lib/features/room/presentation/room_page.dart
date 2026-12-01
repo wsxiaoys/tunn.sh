@@ -2,6 +2,8 @@ import 'dart:async';
 
 import 'package:conduit/core/presentation/tunn_brand.dart';
 import 'package:conduit/core/theme/app_palette.dart';
+import 'package:conduit/features/browser/presentation/browser_controller.dart';
+import 'package:conduit/features/browser/presentation/browser_workspace_controller.dart';
 import 'package:conduit/features/room/data/netcheck_probe.dart';
 import 'package:conduit/features/room/domain/netcheck_result.dart';
 import 'package:conduit/features/room/domain/room_info.dart';
@@ -22,8 +24,8 @@ class RoomPage extends StatelessWidget {
     required this.onOpenAppearance,
     required this.onOpenTrustedKeys,
     required this.onLock,
+    this.browser,
     this.onOpenBrowser,
-    this.onOpenBrowserForNode,
     this.netcheckProbe = const IsolateNetcheckProbe(),
     super.key,
   });
@@ -40,13 +42,13 @@ class RoomPage extends StatelessWidget {
   final VoidCallback onOpenTrustedKeys;
   final VoidCallback onLock;
 
-  /// Opens the standalone Browser with the empty home state (online nodes and
-  /// recent URLs). Null hides the AppBar action.
-  final VoidCallback? onOpenBrowser;
+  /// The room-wide Browser workspace, so the room-level entry can show the live
+  /// tab count. Null hides the entry.
+  final BrowserWorkspaceController? browser;
 
-  /// Opens the Browser pre-filled for one node's port picker. Null hides the
-  /// per-node action.
-  final ValueChanged<RoomNode>? onOpenBrowserForNode;
+  /// Opens the room-wide Browser (online nodes and recent URLs as its home
+  /// state, plus any open tabs). Null hides the room-level entry.
+  final VoidCallback? onOpenBrowser;
 
   /// The blocking local NAT/edge probe behind the single device-global row.
   /// `netcheck` measures *this device → relay*, not a per-node path, so it is
@@ -60,12 +62,6 @@ class RoomPage extends StatelessWidget {
       appBar: AppBar(
         title: const Text('Room'),
         actions: [
-          if (onOpenBrowser != null)
-            IconButton(
-              tooltip: 'Browser',
-              onPressed: onOpenBrowser,
-              icon: const Icon(Icons.public_rounded),
-            ),
           IconButton(
             tooltip: 'Refresh',
             onPressed: controller.refresh,
@@ -91,7 +87,11 @@ class RoomPage extends StatelessWidget {
         palette: palette,
         child: SafeArea(
           child: ListenableBuilder(
-            listenable: Listenable.merge([controller, workspace]),
+            listenable: Listenable.merge([
+              controller,
+              workspace,
+              ?browser,
+            ]),
             builder: (context, _) => _buildBody(context),
           ),
         ),
@@ -123,9 +123,6 @@ class RoomPage extends StatelessWidget {
       onEndSession: session == null
           ? null
           : () => unawaited(workspace.close(session)),
-      onOpenBrowser: onOpenBrowserForNode == null
-          ? null
-          : () => onOpenBrowserForNode!(node),
     );
   }
 
@@ -167,7 +164,11 @@ class RoomPage extends StatelessWidget {
             netcheckProbe: netcheckProbe,
             relay: controller.relayHost.host,
           ),
-          const SizedBox(height: 16),
+          const SizedBox(height: 12),
+          if (browser != null && onOpenBrowser != null) ...[
+            _BrowserEntry(browser: browser!, onTap: onOpenBrowser!),
+            const SizedBox(height: 16),
+          ],
           Row(
             children: [
               const TunnSectionLabel('Nodes'),
@@ -467,13 +468,85 @@ class _RoomHeaderState extends State<_RoomHeader> {
   };
 }
 
+/// The room-level Browser entry, shown directly under the room header.
+///
+/// It is the single Browser affordance for the room: the browser spans every
+/// node (`*.tunn`), so node cards stay terminal-only, and the entry shows the
+/// live tab count once tabs are open.
+class _BrowserEntry extends StatelessWidget {
+  const _BrowserEntry({required this.browser, required this.onTap});
+
+  final BrowserWorkspaceController browser;
+  final VoidCallback onTap;
+
+  String _subtitle() {
+    if (browser.tabCount == 0) {
+      return 'Every node in this room, one browser';
+    }
+    final title = browser.title;
+    if (title.isNotEmpty) {
+      return title;
+    }
+    final host = browserHostOf(browser.url);
+    if (host != null) {
+      return host;
+    }
+    return 'No page open yet';
+  }
+
+  @override
+  Widget build(BuildContext context) {
+    final theme = Theme.of(context);
+    return ListenableBuilder(
+      listenable: browser,
+      builder: (context, _) {
+        final count = browser.tabCount;
+        return Card(
+          elevation: 0,
+          color: theme.colorScheme.surfaceContainerHighest,
+          child: ListTile(
+            key: const ValueKey('room-browser-entry'),
+            onTap: onTap,
+            leading: Icon(
+              Icons.public_rounded,
+              color: theme.colorScheme.primary,
+            ),
+            title: Text(
+              'Browser',
+              style: theme.textTheme.titleMedium?.copyWith(
+                fontWeight: FontWeight.w700,
+              ),
+            ),
+            subtitle: Text(
+              _subtitle(),
+              maxLines: 1,
+              overflow: TextOverflow.ellipsis,
+            ),
+            trailing: Row(
+              mainAxisSize: MainAxisSize.min,
+              children: [
+                if (count > 0)
+                  TunnStatusPill(
+                    label: '$count tab${count == 1 ? '' : 's'} open',
+                    color: theme.colorScheme.primary,
+                  ),
+                const SizedBox(width: 6),
+                const Icon(Icons.chevron_right_rounded),
+              ],
+            ),
+          ),
+        );
+      },
+    );
+  }
+}
+
 class _NodeCard extends StatelessWidget {
   const _NodeCard({
     required this.node,
     required this.sessionLive,
     required this.onOpenTerminal,
     this.onEndSession,
-    this.onOpenBrowser,
   });
 
   final RoomNode node;
@@ -511,9 +584,6 @@ class _NodeCard extends StatelessWidget {
       onEndSession?.call();
     }
   }
-
-  /// Opens the Browser for this node. Null hides the action.
-  final VoidCallback? onOpenBrowser;
 
   @override
   Widget build(BuildContext context) {
@@ -553,13 +623,6 @@ class _NodeCard extends StatelessWidget {
             maxLines: 2,
             overflow: TextOverflow.ellipsis,
           ),
-          trailing: online && onOpenBrowser != null
-              ? IconButton(
-                  tooltip: 'Browser',
-                  onPressed: onOpenBrowser,
-                  icon: const Icon(Icons.public_rounded),
-                )
-              : null,
         ),
       ),
     );
