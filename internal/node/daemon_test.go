@@ -56,6 +56,7 @@ type daemonHarness struct {
 	log      strings.Builder
 	calls    []string // service-manager verbs run to completion, space-joined
 	detached []string // shell lines handed to the detached child
+	killed   []int    // pids killPID was asked to SIGTERM
 	systemd  bool     // systemctl --user reachable?
 	launchd  bool     // launchctl gui/<uid> reachable?
 	alive    map[int]bool
@@ -68,10 +69,12 @@ func newDaemonHarness(t *testing.T, wantGOOS string) *daemonHarness {
 	prevGOOS, prevHome := goos, userHomeDir
 	prevRun, prevStart := runService, startDetached
 	prevSystemd, prevLaunchd, prevAlive := systemdReachable, launchdReachable, pidAlive
+	prevKill := killPID
 	t.Cleanup(func() {
 		goos, userHomeDir = prevGOOS, prevHome
 		runService, startDetached = prevRun, prevStart
 		systemdReachable, launchdReachable, pidAlive = prevSystemd, prevLaunchd, prevAlive
+		killPID = prevKill
 	})
 	goos = wantGOOS
 	userHomeDir = func() (string, error) { return h.home, nil }
@@ -86,7 +89,39 @@ func newDaemonHarness(t *testing.T, wantGOOS string) *daemonHarness {
 	systemdReachable = func() bool { return h.systemd }
 	launchdReachable = func() bool { return h.launchd }
 	pidAlive = func(pid int) bool { return h.alive[pid] }
+	// killPID records the pid and marks the process dead, so Disconnect's
+	// wait loop cannot spin and no real signal is sent.
+	killPID = func(pid int) error {
+		h.killed = append(h.killed, pid)
+		h.alive[pid] = false
+		return nil
+	}
 	return h
+}
+
+// holdLock simulates a running detached daemon: it writes pid into the pid file
+// and holds the daemon's single-instance flock on it for the test's lifetime.
+// A second flock on the same file (what daemonRunning does) then blocks, which
+// is exactly the "a daemon is running" signal.
+func (h *daemonHarness) holdLock(t *testing.T, pid int) {
+	t.Helper()
+	if err := os.MkdirAll(h.state, 0o755); err != nil {
+		t.Fatal(err)
+	}
+	f, err := os.OpenFile(pidFilePath(h.state), os.O_CREATE|os.O_RDWR, 0o644)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := syscall.Flock(int(f.Fd()), syscall.LOCK_EX|syscall.LOCK_NB); err != nil {
+		t.Fatalf("hold daemon lock: %v", err)
+	}
+	if _, err := f.WriteAt([]byte(fmt.Sprintf("%d\n", pid)), 0); err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(func() {
+		_ = syscall.Flock(int(f.Fd()), syscall.LOCK_UN)
+		_ = f.Close()
+	})
 }
 
 func (h *daemonHarness) systemdPath() string {
@@ -579,6 +614,225 @@ func TestDaemonRefusesSecondInstance(t *testing.T) {
 	}
 	if p := readPID(pidFilePath(cache)); p != pid {
 		t.Fatalf("pid file = %d, want the first daemon %d", p, pid)
+	}
+}
+
+// Status on a machine where nothing is installed: not running, mode "none",
+// and — the card's "zero side effects" requirement — the state dir is not even
+// created.
+func TestStatusNotInstalled(t *testing.T) {
+	h := newDaemonHarness(t, "linux")
+	state := filepath.Join(h.home, "fresh-state")
+	st := Status(Config{CacheDir: h.cache, StateDir: state})
+	if st.Running {
+		t.Errorf("running = true with no daemon")
+	}
+	if st.PID != 0 {
+		t.Errorf("pid = %d, want 0", st.PID)
+	}
+	if st.Mode != "none" {
+		t.Errorf("mode = %q, want \"none\"", st.Mode)
+	}
+	if st.UnitPath != "" {
+		t.Errorf("unit_path = %q, want empty", st.UnitPath)
+	}
+	if st.StateDir != state || st.LogPath != filepath.Join(state, "daemon.log") {
+		t.Errorf("paths = %q / %q", st.StateDir, st.LogPath)
+	}
+	if st.Binary != filepath.Join(h.cache, "tunn") {
+		t.Errorf("binary = %q", st.Binary)
+	}
+	// Zero side effects: the state dir (and thus daemon.pid) must not exist.
+	if _, err := os.Stat(state); !os.IsNotExist(err) {
+		t.Errorf("Status created the state dir (stat err = %v)", err)
+	}
+}
+
+// A live daemon (a real flock held on the pid file) reads as running, with its
+// pid and mode "detached" when no unit/plist is present.
+func TestStatusRunningDetached(t *testing.T) {
+	h := newDaemonHarness(t, "linux")
+	h.holdLock(t, 4242)
+	st := Status(Config{CacheDir: h.cache, StateDir: h.state})
+	if !st.Running {
+		t.Fatalf("running = false with a held daemon lock")
+	}
+	if st.PID != 4242 {
+		t.Errorf("pid = %d, want 4242", st.PID)
+	}
+	if st.Mode != "detached" {
+		t.Errorf("mode = %q, want \"detached\"", st.Mode)
+	}
+}
+
+// An installed systemd unit is reported even when the daemon is stopped.
+func TestStatusSystemdUnitPresent(t *testing.T) {
+	h := newDaemonHarness(t, "linux")
+	if err := os.MkdirAll(filepath.Dir(h.systemdPath()), 0o755); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(h.systemdPath(), []byte("unit"), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	st := Status(Config{CacheDir: h.cache, StateDir: h.state})
+	if st.Mode != "systemd" {
+		t.Errorf("mode = %q, want \"systemd\"", st.Mode)
+	}
+	if st.UnitPath != h.systemdPath() {
+		t.Errorf("unit_path = %q, want %q", st.UnitPath, h.systemdPath())
+	}
+	if st.Running {
+		t.Errorf("running = true with no held lock")
+	}
+}
+
+// An installed launchd plist is reported with mode "launchd".
+func TestStatusLaunchdPlistPresent(t *testing.T) {
+	h := newDaemonHarness(t, "darwin")
+	if err := os.MkdirAll(filepath.Dir(h.launchdPath()), 0o755); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(h.launchdPath(), []byte("<plist/>"), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	st := Status(Config{CacheDir: h.cache, StateDir: h.state})
+	if st.Mode != "launchd" {
+		t.Errorf("mode = %q, want \"launchd\"", st.Mode)
+	}
+	if st.UnitPath != h.launchdPath() {
+		t.Errorf("unit_path = %q, want %q", st.UnitPath, h.launchdPath())
+	}
+}
+
+// Disconnect on a systemd host disables+stops the unit, removes it and reloads
+// the manager, in that order.
+func TestDisconnectSystemd(t *testing.T) {
+	h := newDaemonHarness(t, "linux")
+	h.systemd = true
+	if err := os.MkdirAll(filepath.Dir(h.systemdPath()), 0o755); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(h.systemdPath(), []byte("unit"), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	actions, err := Disconnect(Config{CacheDir: h.cache, StateDir: h.state})
+	if err != nil {
+		t.Fatalf("Disconnect: %v", err)
+	}
+	want := []string{
+		"systemctl --user disable --now tunn",
+		"systemctl --user daemon-reload",
+	}
+	if !slices.Equal(h.calls, want) {
+		t.Fatalf("service calls = %v, want %v", h.calls, want)
+	}
+	if _, err := os.Stat(h.systemdPath()); !os.IsNotExist(err) {
+		t.Errorf("unit file not removed (stat err = %v)", err)
+	}
+	if joined := strings.Join(actions, "\n"); !strings.Contains(joined, h.systemdPath()) {
+		t.Errorf("actions do not mention the removed unit: %v", actions)
+	}
+}
+
+// A unit present but with systemd unreachable is removed without running any
+// systemctl verb.
+func TestDisconnectSystemdUnreachable(t *testing.T) {
+	h := newDaemonHarness(t, "linux")
+	h.systemd = false
+	if err := os.MkdirAll(filepath.Dir(h.systemdPath()), 0o755); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(h.systemdPath(), []byte("unit"), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := Disconnect(Config{CacheDir: h.cache, StateDir: h.state}); err != nil {
+		t.Fatalf("Disconnect: %v", err)
+	}
+	if len(h.calls) != 0 {
+		t.Errorf("unreachable systemd must run no verb, got %v", h.calls)
+	}
+	if _, err := os.Stat(h.systemdPath()); !os.IsNotExist(err) {
+		t.Errorf("unit file not removed (stat err = %v)", err)
+	}
+}
+
+// Disconnect on a macOS host boots the agent out and removes the plist.
+func TestDisconnectLaunchd(t *testing.T) {
+	h := newDaemonHarness(t, "darwin")
+	h.launchd = true
+	if err := os.MkdirAll(filepath.Dir(h.launchdPath()), 0o755); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(h.launchdPath(), []byte("<plist/>"), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	actions, err := Disconnect(Config{CacheDir: h.cache, StateDir: h.state})
+	if err != nil {
+		t.Fatalf("Disconnect: %v", err)
+	}
+	want := []string{fmt.Sprintf("launchctl bootout gui/%d/%s", os.Getuid(), launchLabel)}
+	if !slices.Equal(h.calls, want) {
+		t.Fatalf("service calls = %v, want %v", h.calls, want)
+	}
+	if _, err := os.Stat(h.launchdPath()); !os.IsNotExist(err) {
+		t.Errorf("plist not removed (stat err = %v)", err)
+	}
+	if len(actions) == 0 {
+		t.Errorf("expected actions describing the removal")
+	}
+}
+
+// A running detached daemon (no unit) is SIGTERM'd via the killPID seam.
+func TestDisconnectDetachedSigterm(t *testing.T) {
+	h := newDaemonHarness(t, "linux")
+	h.holdLock(t, 4242)
+	h.alive[4242] = true
+	actions, err := Disconnect(Config{CacheDir: h.cache, StateDir: h.state})
+	if err != nil {
+		t.Fatalf("Disconnect: %v", err)
+	}
+	if !slices.Equal(h.killed, []int{4242}) {
+		t.Fatalf("killPID calls = %v, want [4242]", h.killed)
+	}
+	if joined := strings.Join(actions, "\n"); !strings.Contains(joined, "pid 4242") {
+		t.Errorf("actions do not report the stopped pid: %v", actions)
+	}
+}
+
+// A stale pid file with no daemon behind it (no held lock) must NOT be
+// signalled — the pid may have been reused.
+func TestDisconnectStalePidNotSignalled(t *testing.T) {
+	h := newDaemonHarness(t, "linux")
+	if err := os.MkdirAll(h.state, 0o755); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(pidFilePath(h.state), []byte("4242\n"), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	actions, err := Disconnect(Config{CacheDir: h.cache, StateDir: h.state})
+	if err != nil {
+		t.Fatalf("Disconnect: %v", err)
+	}
+	if len(h.killed) != 0 {
+		t.Errorf("a stale pid must not be signalled, killed = %v", h.killed)
+	}
+	if len(actions) != 0 {
+		t.Errorf("actions = %v, want none", actions)
+	}
+}
+
+// Nothing installed and nothing running: Disconnect is a clean no-op.
+func TestDisconnectIdempotent(t *testing.T) {
+	h := newDaemonHarness(t, "linux")
+	actions, err := Disconnect(Config{CacheDir: h.cache, StateDir: h.state})
+	if err != nil {
+		t.Fatalf("Disconnect on a clean host: %v", err)
+	}
+	if len(actions) != 0 {
+		t.Errorf("actions = %v, want none", actions)
+	}
+	if len(h.calls) != 0 || len(h.killed) != 0 {
+		t.Errorf("clean host ran side effects: calls=%v killed=%v", h.calls, h.killed)
 	}
 }
 

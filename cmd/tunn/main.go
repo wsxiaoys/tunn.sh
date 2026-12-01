@@ -10,10 +10,15 @@
 // sandbox), it falls back to a self-managed detached `tunn daemon` instead of
 // failing. The unit runs `tunn daemon` in the foreground, which is also how
 // debug and CI run the node loop directly (no daemon install, no prompt).
+// `tunn status` reports whether that daemon is running and how it was installed;
+// `tunn disconnect` stops and removes the installation (the host key and the
+// managed ssh block are kept, so a later `connect` preserves the identity).
 //
 //	ssh tunn.sh ssh-config | sh      # writes the ProxyCommand (dial) block
 //	<tunn> dial --relay tunn.sh <target> [port]
 //	<tunn> daemon --relay tunn.sh [--shell '<cmd>']
+//	<tunn> status [--json]           # is the node daemon running?
+//	<tunn> disconnect                # stop and remove the node install
 //
 // `tunn dial` is exec'd by OpenSSH as the `ProxyCommand`; it is a byte pipe and
 // must print nothing on stdout of its own. In the background it runs `tunn
@@ -28,9 +33,11 @@ package main
 
 import (
 	"context"
+	"encoding/json"
 	"errors"
 	"flag"
 	"fmt"
+	"io"
 	"os"
 	"os/signal"
 	"path/filepath"
@@ -64,6 +71,10 @@ func main() {
 		runDaemon(os.Args[2:])
 	case "dial":
 		runDial(os.Args[2:])
+	case "status":
+		runStatus(os.Args[2:])
+	case "disconnect":
+		runDisconnect(os.Args[2:])
 	case "_sync":
 		runSync(os.Args[2:])
 	case "_refresh-ssh-config":
@@ -92,15 +103,22 @@ func runVersion() {
 }
 
 func usage() {
-	fmt.Fprintln(os.Stderr, "usage:")
-	fmt.Fprintln(os.Stderr, "  tunn connect --relay <host[:port]> [--peer-relay=false] [--shell '<cmd>']")
-	fmt.Fprintln(os.Stderr, "  tunn daemon --relay <host[:port]> [--peer-relay=false] [--shell '<cmd>']")
-	fmt.Fprintln(os.Stderr, "  tunn dial --relay <host[:port]> <target> [port]")
-	fmt.Fprintln(os.Stderr, "  tunn netcheck [--relay <host[:port]>] [--json]")
-	fmt.Fprintln(os.Stderr, "  tunn ping [--relay <host[:port]>] [--count N] [--bw] [--json] <node>")
-	fmt.Fprintln(os.Stderr, "  tunn version")
-	fmt.Fprintln(os.Stderr, "normally started via: ssh tunn.sh connect | sh")
+	usageTo(os.Stderr)
 	os.Exit(exitUsage)
+}
+
+// usageTo writes the usage block, so a test can assert it without exiting.
+func usageTo(w io.Writer) {
+	fmt.Fprintln(w, "usage:")
+	fmt.Fprintln(w, "  tunn connect --relay <host[:port]> [--peer-relay=false] [--shell '<cmd>']")
+	fmt.Fprintln(w, "  tunn daemon --relay <host[:port]> [--peer-relay=false] [--shell '<cmd>']")
+	fmt.Fprintln(w, "  tunn dial --relay <host[:port]> <target> [port]")
+	fmt.Fprintln(w, "  tunn status [--json]")
+	fmt.Fprintln(w, "  tunn disconnect")
+	fmt.Fprintln(w, "  tunn netcheck [--relay <host[:port]>] [--json]")
+	fmt.Fprintln(w, "  tunn ping [--relay <host[:port]>] [--count N] [--bw] [--json] <node>")
+	fmt.Fprintln(w, "  tunn version")
+	fmt.Fprintln(w, "normally started via: ssh tunn.sh connect | sh")
 }
 
 // runConnect onboards this machine as a node: it pins the identity and writes
@@ -269,6 +287,97 @@ func runDial(args []string) {
 	if err != nil {
 		fmt.Fprintln(os.Stderr, "tunn.sh: dial:", err)
 		os.Exit(exitErr)
+	}
+}
+
+// runStatus is `tunn status`: whether the local node daemon is running, its
+// pid, how it was installed (systemd / launchd / detached / none), and the
+// paths to inspect. It exits 0 when running and 1 when stopped or not
+// installed, still printing the status either way.
+func runStatus(args []string) {
+	os.Exit(statusCmd(args, os.Stdout, os.Stderr))
+}
+
+// statusCmd implements `tunn status` and returns the exit code (0 running, 1
+// stopped), so a test can drive it without os.Exit.
+func statusCmd(args []string, stdout, stderr io.Writer) int {
+	fs := flag.NewFlagSet("status", flag.ExitOnError)
+	jsonOut := fs.Bool("json", false, "print the status as one JSON object")
+	_ = fs.Parse(args)
+	if fs.NArg() > 0 {
+		fmt.Fprintln(stderr, "usage: tunn status [--json]")
+		return exitUsage
+	}
+	st := node.Status(statusConfig())
+	if *jsonOut {
+		if err := json.NewEncoder(stdout).Encode(&st); err != nil {
+			fmt.Fprintln(stderr, "tunn.sh: status:", err)
+			return exitErr
+		}
+	} else {
+		writeStatus(stdout, st)
+	}
+	if !st.Running {
+		return exitErr
+	}
+	return 0
+}
+
+// writeStatus prints the human-readable status summary.
+func writeStatus(w io.Writer, st node.DaemonStatus) {
+	if st.Running {
+		fmt.Fprintf(w, "tunn node: running (pid %d)\n", st.PID)
+	} else {
+		fmt.Fprintln(w, "tunn node: stopped")
+	}
+	fmt.Fprintf(w, "  mode:   %s\n", st.Mode)
+	if st.UnitPath != "" {
+		fmt.Fprintf(w, "  unit:   %s\n", st.UnitPath)
+	}
+	fmt.Fprintf(w, "  log:    %s\n", st.LogPath)
+	fmt.Fprintf(w, "  binary: %s\n", st.Binary)
+}
+
+// runDisconnect is `tunn disconnect`: it stops and removes the local node
+// installation (systemd unit / launchd plist / detached daemon) and prints what
+// it did to stderr. It is idempotent.
+func runDisconnect(args []string) {
+	os.Exit(disconnectCmd(args, os.Stderr))
+}
+
+// disconnectCmd implements `tunn disconnect` and returns the exit code, so a
+// test can drive it without os.Exit.
+func disconnectCmd(args []string, stderr io.Writer) int {
+	fs := flag.NewFlagSet("disconnect", flag.ExitOnError)
+	_ = fs.Parse(args)
+	if fs.NArg() > 0 {
+		fmt.Fprintln(stderr, "usage: tunn disconnect")
+		return exitUsage
+	}
+	actions, err := node.Disconnect(statusConfig())
+	if err != nil {
+		fmt.Fprintln(stderr, "tunn.sh: disconnect:", err)
+		return exitErr
+	}
+	if len(actions) == 0 {
+		fmt.Fprintln(stderr, "tunn.sh: nothing installed or running; already disconnected")
+		return 0
+	}
+	for _, a := range actions {
+		fmt.Fprintln(stderr, "tunn.sh: "+a)
+	}
+	fmt.Fprintln(stderr, "tunn.sh: disconnected")
+	return 0
+}
+
+// statusConfig builds the minimal node.Config Status and Disconnect need — the
+// cache and state dirs. The relay and ssh fields are unused by them.
+func statusConfig() node.Config {
+	return node.Config{
+		CacheDir: cacheDir(),
+		StateDir: stateDir(),
+		DataDir:  dataDir(),
+		Log:      os.Stderr,
 	}
 }
 
