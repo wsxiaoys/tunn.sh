@@ -68,7 +68,7 @@ func requireDirect(t *testing.T) {
 func newDirectMesh(t *testing.T, cfg server.Config) *directMesh {
 	t.Helper()
 	requireDirect(t)
-	m := &directMesh{t: t, dir: t.TempDir()}
+	m := &directMesh{t: t, dir: meshTempDir(t)}
 	m.nodeDone = make(chan struct{})
 	m.clients = m.writeClients(t)
 	m.holder, m.holderPort = m.startEdge(t, cfg)
@@ -77,13 +77,75 @@ func newDirectMesh(t *testing.T, cfg server.Config) *directMesh {
 	return m
 }
 
+// meshSweep* bound the teardown sweep (see sweepMeshDir): how long the tree must
+// stay gone to count as quiescent, how often that is polled, and the total
+// budget for a writer that is still running when the test body returns.
+const (
+	meshSweepSettle = 150 * time.Millisecond
+	meshSweepPoll   = 10 * time.Millisecond
+	meshSweepBudget = 10 * time.Second
+)
+
+// meshTempDir is the direct-mesh tests' temp tree. It is t.TempDir() plus a
+// teardown guard: the cleanup below is registered AFTER t.TempDir()'s own, so
+// by LIFO it runs immediately BEFORE testing's TempDir cleanup.
+//
+// testing's cleanup calls os.RemoveAll and reports an error if the tree is
+// still non-empty when it walks it. The mesh's tree is written not only by the
+// test body but by work that outlives it: `tunn dial` spawns a detached `tunn
+// _sync` whose HOME is the caller HOME (it writes $HOME/.local/state/tunn.sh/
+// sync.lock + sync.stamp and $HOME/.cache/tunn.sh), and the in-process node's
+// status writer rewrites $state/daemon.json (temp file + rename) from its
+// direct-link refresh goroutine. An entry that appears between RemoveAll's walk
+// of a directory and its final rmdir reds the whole run with
+// "TempDir RemoveAll cleanup: unlinkat …: directory not empty" — a failure no
+// assertion caused. So remove the tree first and wait (bounded) for it to stay
+// gone, instead of racing testing's cleanup with those writers.
+func meshTempDir(t *testing.T) string {
+	t.Helper()
+	dir := t.TempDir()
+	t.Cleanup(func() { sweepMeshDir(dir) })
+	return dir
+}
+
+// sweepMeshDir removes dir and everything under it, retrying until the tree has
+// stayed gone for meshSweepSettle, or meshSweepBudget elapses (a writer that is
+// still running: give up rather than hang the suite — testing's cleanup then
+// takes its chances, exactly as before). Errors are ignored: the tree is
+// scratch, and the only thing that matters is that testing's RemoveAll finds
+// nothing left to race.
+func sweepMeshDir(dir string) {
+	deadline := time.Now().Add(meshSweepBudget)
+	for {
+		_ = os.RemoveAll(dir)
+		if absentFor(dir, meshSweepSettle) {
+			return
+		}
+		if time.Now().After(deadline) {
+			return
+		}
+	}
+}
+
+// absentFor reports whether path stayed absent for the whole window.
+func absentFor(path string, window time.Duration) bool {
+	deadline := time.Now().Add(window)
+	for time.Now().Before(deadline) {
+		if _, err := os.Lstat(path); err == nil {
+			return false
+		}
+		time.Sleep(meshSweepPoll)
+	}
+	return true
+}
+
 // newDirectMeshTwoEdge is newDirectMesh with two edges on one Redis: the node
 // dials into holder and the caller talks to caller, so a `resolve` on the
 // caller's edge must read the node's candidates from the shared lease.
 func newDirectMeshTwoEdge(t *testing.T, redisURL string) *directMesh {
 	t.Helper()
 	requireDirect(t)
-	m := &directMesh{t: t, dir: t.TempDir()}
+	m := &directMesh{t: t, dir: meshTempDir(t)}
 	m.nodeDone = make(chan struct{})
 	m.clients = m.writeClients(t)
 	edge := func() server.Config {
