@@ -200,6 +200,12 @@ abstract interface class BrowserWebViewDriver {
   /// workspace opens and activates a tab for it.
   Stream<String> get openNewTab;
 
+  /// Emits `true` while the native web view has scrolled far enough down that
+  /// the browser chrome should collapse out of the way, and `false` when the
+  /// user scrolls back up or reaches the top. Only state transitions are
+  /// emitted (deduped natively).
+  Stream<bool> get chromeCollapsed;
+
   /// Loads [url].
   Future<void> loadUrl(String url);
 
@@ -227,9 +233,10 @@ abstract interface class BrowserWebViewDriver {
   /// Removes the find-in-page highlights and selection.
   Future<void> clearFindInPage();
 
-  /// Switches the web view between the desktop and mobile content mode, and
-  /// reloads the current page so the site lays itself out again.
-  Future<void> setDesktopMode(bool enabled);
+  /// Sets the page zoom factor the web view renders at (`WKWebView.pageZoom`),
+  /// where `1.0` is the site's natural size. The page keeps its scroll
+  /// position; the change is not a reload.
+  Future<void> setPageZoom(double zoom);
 
   /// Clears every site's cookies, cache, and local storage.
   Future<void> clearSiteData();
@@ -263,6 +270,13 @@ class NativeBrowserController implements BrowserWebViewDriver {
   /// The URL of each `target="_blank"` request the native view reports.
   @override
   Stream<String> get openNewTab => _openNewTab.stream;
+
+  final StreamController<bool> _chromeCollapsed =
+      StreamController<bool>.broadcast();
+
+  /// Whether the native web view reports the browser chrome should collapse.
+  @override
+  Stream<bool> get chromeCollapsed => _chromeCollapsed.stream;
 
   /// The id of the attached platform view, or null when none is attached.
   int? get viewId => _viewId;
@@ -335,11 +349,10 @@ class NativeBrowserController implements BrowserWebViewDriver {
   @override
   Future<void> clearFindInPage() => _invoke('clearFindInPage');
 
-  /// Switches the desktop/mobile content mode and reloads the page. A no-op
-  /// before [attach].
+  /// Sets the page zoom factor and leaves the page where it is. A no-op before
+  /// [attach].
   @override
-  Future<void> setDesktopMode(bool enabled) =>
-      _invoke('setDesktopMode', {'enabled': enabled});
+  Future<void> setPageZoom(double zoom) => _invoke('setPageZoom', {'zoom': zoom});
 
   /// Clears every site's cookies, cache, and local storage. A no-op before
   /// [attach].
@@ -350,6 +363,7 @@ class NativeBrowserController implements BrowserWebViewDriver {
   void dispose() {
     detach();
     _openNewTab.close();
+    _chromeCollapsed.close();
     navigation.dispose();
     error.dispose();
   }
@@ -385,8 +399,24 @@ class NativeBrowserController implements BrowserWebViewDriver {
         if (url != null && url.isNotEmpty) {
           _openNewTab.add(url);
         }
+      case 'onChromeCollapsed':
+        final collapsed = chromeCollapsedFlag(call.arguments);
+        if (collapsed != null) {
+          _chromeCollapsed.add(collapsed);
+        }
     }
     return null;
+  }
+
+  /// Reads the `{"collapsed": Bool}` payload of an `onChromeCollapsed` event, or
+  /// null when the payload is not one (so a malformed event is ignored, not a
+  /// crash).
+  static bool? chromeCollapsedFlag(Object? arguments) {
+    if (arguments is! Map) {
+      return null;
+    }
+    final collapsed = arguments['collapsed'];
+    return collapsed is bool ? collapsed : null;
   }
 
   static String? _openNewTabUrl(Object? arguments) {

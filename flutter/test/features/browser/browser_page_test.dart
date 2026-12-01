@@ -698,7 +698,7 @@ void main() {
 
     expect(find.text('Copy URL'), findsOneWidget);
     expect(find.text('Find in page'), findsOneWidget);
-    expect(find.text('Desktop site'), findsOneWidget);
+    expect(find.text('Page zoom'), findsOneWidget);
     expect(find.text('Clear site data'), findsOneWidget);
   });
 
@@ -724,7 +724,7 @@ void main() {
 
     expect(enabled('Copy URL'), isFalse);
     expect(enabled('Find in page'), isFalse);
-    expect(enabled('Desktop site'), isFalse);
+    expect(enabled('Page zoom'), isFalse);
     // Clearing site data needs no page of its own.
     expect(enabled('Clear site data'), isTrue);
   });
@@ -830,33 +830,160 @@ void main() {
     expect(factory.last.findClears, 1);
   });
 
-  testWidgets('Desktop site toggles the active tab and shows its state',
+  testWidgets('Page zoom steps the active tab with A- / percent / A+',
       (tester) async {
     final browserWorkspace = workspace();
     await browserWorkspace.ensureProxy();
     final roomController = await room(const []);
     await pumpLoadedPage(tester, browserWorkspace, roomController);
 
-    expect(browserWorkspace.desktopMode, isFalse);
+    expect(browserWorkspace.pageZoom, 1.0);
 
     await tester.tap(find.byTooltip('More'));
     await tester.pumpAndSettle();
-    expect(find.text('Off'), findsOneWidget);
 
-    await tester.tap(find.text('Desktop site'));
+    // The desktop-site switch is gone, replaced by the page-zoom controls.
+    expect(find.text('Desktop site'), findsNothing);
+    expect(find.text('Page zoom'), findsOneWidget);
+    expect(find.text('100%'), findsOneWidget);
+
+    // A+ steps to the next factor.
+    await tester.tap(find.byTooltip('Zoom in'));
     await tester.pumpAndSettle();
-    expect(browserWorkspace.desktopMode, isTrue);
-    expect(factory.last.desktopModes, [true]);
+    expect(browserWorkspace.pageZoom, 1.15);
+    expect(factory.last.pageZooms, [1.15]);
 
-    // Re-opening the menu reflects the new per-tab state.
+    // Re-opening the menu reflects the new per-tab state; tapping the
+    // percentage resets it to 100%.
     await tester.tap(find.byTooltip('More'));
     await tester.pumpAndSettle();
-    expect(find.text('On'), findsOneWidget);
-
-    await tester.tap(find.text('Desktop site'));
+    expect(find.text('115%'), findsOneWidget);
+    await tester.tap(find.byKey(const ValueKey('page-zoom-reset')));
     await tester.pumpAndSettle();
-    expect(browserWorkspace.desktopMode, isFalse);
-    expect(factory.last.desktopModes, [true, false]);
+    expect(browserWorkspace.pageZoom, 1.0);
+    expect(factory.last.pageZooms, [1.15, 1.0]);
+
+    // A- from 100% steps down.
+    await tester.tap(find.byTooltip('More'));
+    await tester.pumpAndSettle();
+    await tester.tap(find.byTooltip('Zoom out'));
+    await tester.pumpAndSettle();
+    expect(browserWorkspace.pageZoom, 0.9);
+    expect(factory.last.pageZooms, [1.15, 1.0, 0.9]);
+  });
+
+  testWidgets('scrolling down collapses the chrome, scrolling up restores it',
+      (tester) async {
+    final browserWorkspace = workspace();
+    await browserWorkspace.ensureProxy();
+    final roomController = await room(const []);
+    await pumpLoadedPage(tester, browserWorkspace, roomController);
+
+    final expandedTop = tester
+        .getSize(find.byKey(const ValueKey('browser-top-chrome')))
+        .height;
+    final expandedBottom = tester
+        .getSize(find.byKey(const ValueKey('browser-bottom-chrome')))
+        .height;
+    expect(expandedTop, greaterThan(0));
+    expect(expandedBottom, greaterThan(0));
+    expect(find.byKey(const ValueKey('chrome-reveal-strip')), findsNothing);
+
+    factory.last.emitChromeCollapsed(true);
+    await tester.pumpAndSettle();
+
+    // Both bars are fully clipped away, and the reveal strip is offered
+    // instead so the chrome stays restorable.
+    expect(
+      tester.getSize(find.byKey(const ValueKey('browser-top-chrome'))).height,
+      0,
+    );
+    expect(
+      tester.getSize(find.byKey(const ValueKey('browser-bottom-chrome'))).height,
+      0,
+    );
+    expect(find.byKey(const ValueKey('chrome-reveal-strip')), findsOneWidget);
+
+    // Tapping the reveal strip brings the chrome back.
+    await tester.tap(find.byKey(const ValueKey('chrome-reveal-strip')));
+    await tester.pumpAndSettle();
+    expect(
+      tester.getSize(find.byKey(const ValueKey('browser-top-chrome'))).height,
+      expandedTop,
+    );
+    expect(
+      tester.getSize(find.byKey(const ValueKey('browser-bottom-chrome'))).height,
+      expandedBottom,
+    );
+
+    // The page scrolling back up expands it again too.
+    factory.last.emitChromeCollapsed(true);
+    await tester.pumpAndSettle();
+    expect(find.byKey(const ValueKey('chrome-reveal-strip')), findsOneWidget);
+    factory.last.emitChromeCollapsed(false);
+    await tester.pumpAndSettle();
+    expect(find.byKey(const ValueKey('chrome-reveal-strip')), findsNothing);
+  });
+
+  testWidgets('the chrome stays expanded while the address bar is focused',
+      (tester) async {
+    final browserWorkspace = workspace();
+    await browserWorkspace.ensureProxy();
+    final roomController = await room(const []);
+    await pumpLoadedPage(tester, browserWorkspace, roomController);
+
+    await tester.tap(find.byType(TextField).first);
+    await tester.pumpAndSettle();
+
+    factory.last.emitChromeCollapsed(true);
+    await tester.pumpAndSettle();
+
+    // The page asked for a collapse, but the bar must stay visible to type.
+    expect(find.byKey(const ValueKey('chrome-reveal-strip')), findsNothing);
+    expect(
+      tester.getSize(find.byKey(const ValueKey('browser-top-chrome'))).height,
+      greaterThan(0),
+    );
+  });
+
+  testWidgets('the chrome stays expanded while the find bar is open',
+      (tester) async {
+    final browserWorkspace = workspace();
+    await browserWorkspace.ensureProxy();
+    final roomController = await room(const []);
+    await pumpLoadedPage(tester, browserWorkspace, roomController);
+
+    await tester.tap(find.byTooltip('More'));
+    await tester.pumpAndSettle();
+    await tester.tap(find.text('Find in page'));
+    await tester.pumpAndSettle();
+
+    factory.last.emitChromeCollapsed(true);
+    await tester.pumpAndSettle();
+
+    expect(find.byKey(const ValueKey('find-in-page-bar')), findsOneWidget);
+    expect(find.byKey(const ValueKey('chrome-reveal-strip')), findsNothing);
+  });
+
+  testWidgets('switching tabs force-expands the chrome', (tester) async {
+    final browserWorkspace = workspace();
+    await browserWorkspace.ensureProxy();
+    final roomController = await room(const []);
+    await pumpLoadedPage(tester, browserWorkspace, roomController);
+
+    factory.last.emitChromeCollapsed(true);
+    await tester.pumpAndSettle();
+    expect(find.byKey(const ValueKey('chrome-reveal-strip')), findsOneWidget);
+
+    // Opening a second tab activates it, and the chrome comes back.
+    browserWorkspace.newTab(url: 'http://gpu.tunn:3000');
+    await tester.pumpAndSettle();
+
+    expect(find.byKey(const ValueKey('chrome-reveal-strip')), findsNothing);
+    expect(
+      tester.getSize(find.byKey(const ValueKey('browser-top-chrome'))).height,
+      greaterThan(0),
+    );
   });
 
   testWidgets('Clear site data asks for confirmation first', (tester) async {

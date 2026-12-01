@@ -466,41 +466,107 @@ void main() {
   });
 
   group('page actions', () {
-    test('desktop mode is per-tab: flipping one leaves the other alone',
-        () async {
+    test('page zoom is per-tab and steps through the factors', () async {
       final controller = build();
       final first = controller.newTab(url: 'http://a.tunn:3000');
       final second = controller.newTab(url: 'http://b.tunn:3000');
 
-      expect(first.desktopMode, isFalse);
-      expect(second.desktopMode, isFalse);
-      // The second tab is active, so the workspace reads its mode.
-      expect(controller.desktopMode, isFalse);
+      // Both tabs start at the natural zoom, and the workspace reads the active
+      // (second) tab's zoom.
+      expect(first.pageZoom, 1.0);
+      expect(second.pageZoom, 1.0);
+      expect(controller.pageZoom, 1.0);
 
-      await first.toggleDesktopMode();
+      await first.zoomIn();
 
-      expect(first.desktopMode, isTrue);
-      expect(second.desktopMode, isFalse);
-      expect(controller.desktopMode, isFalse);
-      expect(factory.drivers[0].desktopModes, [true]);
-      expect(factory.drivers[1].desktopModes, isEmpty);
+      expect(first.pageZoom, 1.15);
+      expect(second.pageZoom, 1.0);
+      expect(controller.pageZoom, 1.0);
+      expect(factory.drivers[0].pageZooms, [1.15]);
+      expect(factory.drivers[1].pageZooms, isEmpty);
 
-      // Flipping it back reaches the first tab's driver again.
-      await first.toggleDesktopMode();
-      expect(first.desktopMode, isFalse);
-      expect(factory.drivers[0].desktopModes, [true, false]);
+      await first.zoomOut();
+      expect(first.pageZoom, 1.0);
+      expect(factory.drivers[0].pageZooms, [1.15, 1.0]);
+
+      // The workspace's own stepping reaches the active tab only.
+      await controller.zoomIn();
+      expect(second.pageZoom, 1.15);
+      expect(first.pageZoom, 1.0);
+      expect(factory.drivers[1].pageZooms, [1.15]);
+
+      await controller.resetZoom();
+      expect(second.pageZoom, 1.0);
+      expect(factory.drivers[1].pageZooms, [1.15, 1.0]);
     });
 
-    test('setDesktopMode only tells the driver when the mode changes', () async {
+    test('zoomIn/zoomOut clamp at the ends of the factor list', () async {
       final controller = build();
       final tab = controller.newTab();
 
-      await tab.setDesktopMode(false);
-      expect(factory.drivers.single.desktopModes, isEmpty);
+      // Down to the minimum: 1.0 -> 0.9 -> 0.75 -> 0.5, then no further.
+      await tab.zoomOut();
+      await tab.zoomOut();
+      await tab.zoomOut();
+      expect(tab.pageZoom, 0.5);
+      expect(tab.canZoomOut, isFalse);
+      final atMin = factory.drivers.single.pageZooms.length;
+      await tab.zoomOut();
+      expect(tab.pageZoom, 0.5);
+      expect(factory.drivers.single.pageZooms.length, atMin);
 
-      await tab.setDesktopMode(true);
-      expect(factory.drivers.single.desktopModes, [true]);
-      expect(factory.drivers.single.desktopModes.length, 1);
+      // Up to the maximum, then no further.
+      for (var i = 0; i < 20; i++) {
+        await tab.zoomIn();
+      }
+      expect(tab.pageZoom, 2.0);
+      expect(tab.canZoomIn, isFalse);
+      final atMax = factory.drivers.single.pageZooms.length;
+      await tab.zoomIn();
+      expect(factory.drivers.single.pageZooms.length, atMax);
+    });
+
+    test('setPageZoom clamps and only tells the driver when it changes',
+        () async {
+      final controller = build();
+      final tab = controller.newTab();
+
+      await tab.setPageZoom(1.0);
+      expect(factory.drivers.single.pageZooms, isEmpty);
+
+      await tab.setPageZoom(5.0);
+      expect(tab.pageZoom, 2.0);
+      expect(factory.drivers.single.pageZooms, [2.0]);
+
+      await tab.setPageZoom(0.1);
+      expect(tab.pageZoom, 0.5);
+      expect(factory.drivers.single.pageZooms, [2.0, 0.5]);
+
+      await tab.setPageZoom(1.0);
+      expect(tab.pageZoom, 1.0);
+      expect(tab.canZoomIn, isTrue);
+      expect(tab.canZoomOut, isTrue);
+    });
+
+    test('the chrome collapse follows the driver and can be forced open',
+        () async {
+      final controller = build();
+      final tab = controller.newTab(url: 'http://a.tunn:3000');
+
+      expect(controller.chromeCollapsed, isFalse);
+
+      factory.drivers.single.emitChromeCollapsed(true);
+      await pumpEventQueue();
+      expect(tab.chromeCollapsed, isTrue);
+      expect(controller.chromeCollapsed, isTrue);
+
+      controller.expandChrome();
+      expect(controller.chromeCollapsed, isFalse);
+
+      // The driver stays collapsed, but the tab's own state was reset.
+      factory.drivers.single.emitChromeCollapsed(true);
+      await pumpEventQueue();
+      expect(controller.chromeCollapsed, isTrue);
     });
 
     test('find, clear-find and clear-site-data reach the active tab', () async {
@@ -526,11 +592,15 @@ void main() {
 
       expect(await controller.findInPage('log'), BrowserFindResult.none);
       await controller.clearFindInPage();
-      await controller.setDesktopMode(true);
-      await controller.toggleDesktopMode();
+      await controller.setPageZoom(1.5);
+      await controller.zoomIn();
+      await controller.zoomOut();
+      await controller.resetZoom();
+      controller.expandChrome();
       await controller.clearSiteData();
 
-      expect(controller.desktopMode, isFalse);
+      expect(controller.pageZoom, 1.0);
+      expect(controller.chromeCollapsed, isFalse);
     });
   });
 

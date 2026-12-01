@@ -176,6 +176,35 @@ void main() {
       expect(urls, isEmpty);
     });
 
+    test('an onChromeCollapsed event emits the state on the stream', () async {
+      final states = <bool>[];
+      final subscription = controller.chromeCollapsed.listen(states.add);
+      addTearDown(subscription.cancel);
+
+      await emit(7, 'onChromeCollapsed', {'collapsed': true});
+      await emit(7, 'onChromeCollapsed', {'collapsed': false});
+      await pumpEventQueue();
+
+      expect(states, [true, false]);
+    });
+
+    test('a malformed onChromeCollapsed payload is ignored', () async {
+      final states = <bool>[];
+      final subscription = controller.chromeCollapsed.listen(states.add);
+      addTearDown(subscription.cancel);
+
+      await emit(7, 'onChromeCollapsed', {'collapsed': 'yes'});
+      await emit(7, 'onChromeCollapsed', {'nope': true});
+      await pumpEventQueue();
+
+      expect(states, isEmpty);
+      expect(
+        NativeBrowserController.chromeCollapsedFlag({'collapsed': true}),
+        isTrue,
+      );
+      expect(NativeBrowserController.chromeCollapsedFlag(null), isNull);
+    });
+
     test('a finished navigation clears a stale load error', () async {
       await emit(7, 'onLoadError', {
         'url': 'http://gpu.tunn:3000',
@@ -287,28 +316,28 @@ void main() {
       expect(result, BrowserFindResult.none);
     });
 
-    test('clearFindInPage, setDesktopMode and clearSiteData reach the channel',
+    test('clearFindInPage, setPageZoom and clearSiteData reach the channel',
         () async {
       attachWithRecorder();
 
       await controller.clearFindInPage();
-      await controller.setDesktopMode(true);
+      await controller.setPageZoom(1.25);
       await controller.clearSiteData();
 
       expect(calls.map((call) => call.method), [
         'clearFindInPage',
-        'setDesktopMode',
+        'setPageZoom',
         'clearSiteData',
       ]);
       expect(calls[0].arguments, isNull);
-      expect(calls[1].arguments, {'enabled': true});
+      expect(calls[1].arguments, {'zoom': 1.25});
       expect(calls[2].arguments, isNull);
     });
 
     test('the page-action commands are inert before attach', () async {
       expect(await controller.findInPage('log'), BrowserFindResult.none);
       await controller.clearFindInPage();
-      await controller.setDesktopMode(true);
+      await controller.setPageZoom(1.25);
       await controller.clearSiteData();
 
       expect(calls, isEmpty);

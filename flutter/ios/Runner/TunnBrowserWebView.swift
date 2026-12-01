@@ -98,6 +98,7 @@ final class TunnBrowserPlatformView: NSObject, FlutterPlatformView {
     webView.navigationDelegate = self
     webView.uiDelegate = self
     observeNavigation()
+    observeScroll()
 
     channel.setMethodCallHandler { [weak self] call, result in
       self?.handle(call, result: result)
@@ -114,9 +115,25 @@ final class TunnBrowserPlatformView: NSObject, FlutterPlatformView {
   private let channel: FlutterMethodChannel
   private var observations: [NSKeyValueObservation] = []
 
-  /// Whether this view asks sites for their desktop layout. Flips the
-  /// `preferredContentMode` of every navigation from [handle]'s `setDesktopMode`.
-  private var desktopMode = false
+  /// Emits `onChromeCollapsed` when the page's scroll direction commits. Watches
+  /// the web view's own scroll view by KVO — WebKit owns
+  /// `webView.scrollView.delegate`, so taking it over would break scrolling.
+  private var scrollObservation: NSKeyValueObservation?
+
+  /// Whether the browser chrome is currently collapsed, so only state
+  /// transitions are pushed to Dart.
+  private var chromeCollapsed = false
+
+  /// The content offset at the previous KVO callback, and the distance scrolled
+  /// in the current direction since the last transition.
+  private var lastScrollOffset: CGFloat = 0
+  private var scrollAccumulator: CGFloat = 0
+
+  /// How far the page must scroll down before the chrome collapses, and up
+  /// before it expands again. Asymmetric, so a small upward nudge restores the
+  /// bars (as Safari does).
+  private static let collapseThreshold: CGFloat = 28
+  private static let expandThreshold: CGFloat = 16
 
   func view() -> UIView { webView }
 
@@ -171,6 +188,68 @@ final class TunnBrowserPlatformView: NSObject, FlutterPlatformView {
         "progress": webView.estimatedProgress,
       ]
     )
+  }
+
+  /// Watches the web view's scroll offset so a downward scroll collapses the
+  /// browser chrome and an upward scroll (or reaching the top) restores it.
+  /// KVO is used because `webView.scrollView.delegate` belongs to WebKit.
+  private func observeScroll() {
+    lastScrollOffset = webView.scrollView.contentOffset.y
+    scrollObservation = webView.scrollView.observe(
+      \.contentOffset,
+      options: [.new]
+    ) { [weak self] scrollView, _ in
+      self?.handleScroll(scrollView)
+    }
+  }
+
+  /// Tracks the scroll direction and pushes `onChromeCollapsed` on transitions:
+  /// collapsed once the page has scrolled down past [collapseThreshold],
+  /// expanded once it has scrolled up past [expandThreshold] (or bounced at the
+  /// top). Programmatic scrolls (a load, find-in-page) are ignored because no
+  /// drag or deceleration is in flight.
+  private func handleScroll(_ scrollView: UIScrollView) {
+    guard scrollView.isDragging || scrollView.isDecelerating else {
+      lastScrollOffset = scrollView.contentOffset.y
+      return
+    }
+    let y = scrollView.contentOffset.y
+    let delta = y - lastScrollOffset
+    lastScrollOffset = y
+
+    // At the top (including a pull-to-refresh rubber-band, where y < 0) the
+    // chrome is always expanded.
+    if y <= 0 {
+      scrollAccumulator = 0
+      setChromeCollapsed(false)
+      return
+    }
+
+    // A change of direction restarts the distance tally.
+    if (delta > 0 && scrollAccumulator < 0)
+      || (delta < 0 && scrollAccumulator > 0)
+    {
+      scrollAccumulator = 0
+    }
+    scrollAccumulator += delta
+
+    if scrollAccumulator > Self.collapseThreshold {
+      scrollAccumulator = 0
+      setChromeCollapsed(true)
+    } else if scrollAccumulator < -Self.expandThreshold {
+      scrollAccumulator = 0
+      setChromeCollapsed(false)
+    }
+  }
+
+  /// Pushes `onChromeCollapsed` to Dart, but only when the state actually
+  /// changed.
+  private func setChromeCollapsed(_ collapsed: Bool) {
+    guard chromeCollapsed != collapsed else {
+      return
+    }
+    chromeCollapsed = collapsed
+    channel.invokeMethod("onChromeCollapsed", arguments: ["collapsed": collapsed])
   }
 
   private func emitLoadError(url: String, error: Error) {
@@ -242,12 +321,9 @@ final class TunnBrowserPlatformView: NSObject, FlutterPlatformView {
       findInPage(query: query, forward: args["forward"] as? Bool ?? true, result: result)
     case "clearFindInPage":
       webView.evaluateJavaScript(Self.findClearCall) { _, _ in result(nil) }
-    case "setDesktopMode":
-      desktopMode = (call.arguments as? [String: Any])?["enabled"] as? Bool ?? false
-      // Reload so the site re-renders in the new content mode.
-      if let url = webView.url {
-        webView.load(URLRequest(url: url))
-      }
+    case "setPageZoom":
+      let zoom = (call.arguments as? [String: Any])?["zoom"] as? Double ?? 1.0
+      webView.pageZoom = CGFloat(zoom)
       result(nil)
     case "clearSiteData":
       WKWebsiteDataStore.default().removeData(
@@ -412,19 +488,6 @@ final class TunnBrowserPlatformView: NSObject, FlutterPlatformView {
 }
 
 extension TunnBrowserPlatformView: WKNavigationDelegate {
-  /// Applies the tab's desktop/mobile content mode to every navigation, so a
-  /// site lays itself out for the mode the user picked. Other policies are left
-  /// to the default (allow).
-  func webView(
-    _ webView: WKWebView,
-    decidePolicyFor navigationAction: WKNavigationAction,
-    preferences: WKWebpagePreferences,
-    decisionHandler: @escaping (WKNavigationActionPolicy, WKWebpagePreferences) -> Void
-  ) {
-    preferences.preferredContentMode = desktopMode ? .desktop : .mobile
-    decisionHandler(.allow, preferences)
-  }
-
   func webView(_ webView: WKWebView, didStartProvisionalNavigation navigation: WKNavigation!) {
     emitNavigationState()
   }
