@@ -31,7 +31,7 @@ import (
 
 // Errors returned when resolving targets.
 var (
-	ErrDenied       = errors.New("permission denied")
+	ErrDenied       = errors.New(proto.ErrDenied)
 	ErrBadTarget    = errors.New("unknown target: use ssh -J tunn.sh <name>, or ssh tunn.sh+<name>; install the ssh config block once with `ssh tunn.sh ssh-config | sh`")
 	ErrOffline      = errors.New("node is offline")
 	ErrNotNodeKey   = errors.New("this key is not authorized as a node")

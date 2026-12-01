@@ -2,8 +2,12 @@ package dial
 
 import (
 	"bytes"
+	"errors"
+	"strings"
 	"sync"
 	"testing"
+
+	"tunn.sh/internal/proto"
 )
 
 // TestRunnerDbgConcurrent proves (*runner).dbg serializes writes to cfg.Log:
@@ -41,6 +45,36 @@ func TestRunnerDbgOff(t *testing.T) {
 		r.dbg("must not appear")
 		if buf.Len() != 0 {
 			t.Errorf("TUNN_DEBUG=%q emitted diagnostics: %q", v, buf.String())
+		}
+	}
+}
+
+// TestRunnerWarnPunchDenied pins the one fallback line that has to appear at
+// default verbosity: a punch the relay refused for authorization must be
+// visible — whether the answer came from the signal path (the bare message) or
+// from the legacy `ssh punch` child (the relay's stderr, which carries it) —
+// while a routine direct-path miss stays silent so normal dialing is not noisy.
+func TestRunnerWarnPunchDenied(t *testing.T) {
+	cases := []struct {
+		name string
+		err  error
+		want bool
+	}{
+		{"signal denial", errors.New(proto.ErrDenied), true},
+		{"legacy stderr denial", errors.New("tunn.sh: " + proto.ErrDenied), true},
+		{"offline target", errors.New("node is offline"), false},
+		{"unreachable candidate", errors.New("dial: connection refused"), false},
+		{"no error", nil, false},
+	}
+	for _, tc := range cases {
+		var buf bytes.Buffer
+		r := &runner{cfg: Config{Log: &buf}}
+		r.warnPunchDenied(tc.err)
+		if got := buf.Len() > 0; got != tc.want {
+			t.Errorf("%s: logged=%v, want %v: %q", tc.name, got, tc.want, buf.String())
+		}
+		if tc.want && !strings.Contains(buf.String(), "using the relay") {
+			t.Errorf("%s: line does not say it fell back to the relay: %q", tc.name, buf.String())
 		}
 	}
 }

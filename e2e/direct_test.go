@@ -51,6 +51,9 @@ type directMesh struct {
 	nodeCancel context.CancelFunc
 	nodeDone   chan struct{}
 	nodeCache  string
+
+	// rt is the caller's isolated XDG_RUNTIME_DIR (see runtimeDir).
+	rt string
 }
 
 // requireDirect skips when the host has no usable non-loopback address, since
@@ -301,6 +304,38 @@ Host tunn.sh+*
 	return home
 }
 
+// runtimeDir returns the caller's isolated XDG_RUNTIME_DIR, created once per
+// mesh, and is the reason these tests are not at the mercy of the host's own
+// tunn state.
+//
+// The real client names its warm signal socket after the relay string alone
+// ($XDG_RUNTIME_DIR/tunn.sh/signal-<hash>.sock), so a caller that inherits the
+// host's runtime dir borrows whatever warm `tunn _signal` proxy the host user
+// already has — one connected to the host's own relay and authenticated with the
+// host's own ssh key. The dial's punch signaling then goes to that relay, is
+// denied there, and the dial falls back to the relay: the in-process edge under
+// test never sees the punch, and this suite reads the silent fallback as "relay
+// carried data on a direct link". An isolated runtime dir per mesh makes every
+// dial op land on the edge the harness just started (signal_test.go's
+// runClientEnv isolates for the same reason).
+func (m *directMesh) runtimeDir() string {
+	if m.rt == "" {
+		// A fresh dir, minted SHORT on purpose: the client puts its ssh
+		// ControlMaster socket at <rt>/tunn.sh/<40-hex>, and OpenSSH refuses a
+		// ControlPath over 108 bytes — so it cannot live under t.TempDir(),
+		// whose path is already deep. Removed when the test ends; the detached
+		// `tunn _signal` proxy holding the socket exits on its own within
+		// TUNN_SIGNAL_IDLE (60s, set in ssh below).
+		rt, err := os.MkdirTemp("", "sigrt")
+		if err != nil {
+			m.t.Fatal(err)
+		}
+		m.t.Cleanup(func() { _ = os.RemoveAll(rt) })
+		m.rt = rt
+	}
+	return m.rt
+}
+
 // ssh runs `ssh <target> <cmd>` as the caller, with the wrapper ssh on PATH.
 func (m *directMesh) ssh(home, target, cmd string) result {
 	m.t.Helper()
@@ -315,6 +350,11 @@ func (m *directMesh) ssh(home, target, cmd string) result {
 		// WAN gather so the dialer never tries the public default.
 		"TUNN_STUN=off",
 		"TUNN_STUN_SECONDARY=off",
+		// A private runtime dir (see runtimeDir), and a short idle timeout so
+		// the detached `tunn _signal` proxy this home spawns exits during
+		// cleanup instead of holding its socket for the default 4h.
+		"XDG_RUNTIME_DIR="+m.runtimeDir(),
+		"TUNN_SIGNAL_IDLE=60s",
 	)
 	c.Env = append(env, signalEnv(home)...)
 	var out, errb bytes.Buffer
