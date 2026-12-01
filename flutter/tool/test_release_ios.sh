@@ -10,6 +10,19 @@
 # upload, which is manual and needs the Mac (see scripts/release-ios.sh --help).
 set -eu
 
+# The operator environment must not leak in. release-ios.sh reads a set of TUNN_*
+# variables plus tool overrides, and a shell that has `. ~/.tunn-release.env`
+# sourced — the release Mac, and any agent session that staged a release — makes
+# the script take the manual-signing path, so the automatic-path cases below fail
+# and the suite reports failures that say nothing about the tree. Unset them all;
+# every case sets what it needs explicitly.
+for v in TUNN_ASC_KEY_FILE TUNN_ASC_KEY_ID TUNN_ASC_KEY_ISSUER TUNN_IOS_APP_ID \
+	TUNN_IOS_PROFILE_NAME TUNN_IOS_PROFILE_UUID TUNN_IOS_UPLOADER \
+	TUNN_IOS_BUILD_NAME TUNN_IOS_BUILD_NUMBER TUNN_IOS_SKIP_DIAL DRY_RUN \
+	FLUTTER XCRUN MAKE GIT UNAME PYTHON; do
+	unset "$v"
+done
+
 repo=$(cd "$(dirname "$0")/../.." && pwd)
 script=$repo/scripts/release-ios.sh
 work=$(mktemp -d "${TMPDIR:-/tmp}/test-release-ios.XXXXXX")
