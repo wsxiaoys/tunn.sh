@@ -95,84 +95,31 @@ class MuxerAction {
   final bool entersScrollMode;
 }
 
-/// Sends the muxer's prefix key without following it with an action.
-const _sendPrefixAction = MuxerAction(
-  label: 'Send prefix',
-  icon: Icons.keyboard_command_key_rounded,
-  steps: <MuxerKeyStep>[],
-);
-
 const _tmuxActions = <MuxerAction>[
-  _sendPrefixAction,
   MuxerAction(
-    label: 'New window',
-    icon: Icons.add_box_rounded,
-    steps: [MuxerTextStep('c')],
-  ),
-  MuxerAction(
-    label: 'Previous window',
+    label: 'Prev',
     icon: Icons.skip_previous_rounded,
     steps: [MuxerTextStep('p')],
   ),
   MuxerAction(
-    label: 'Next window',
+    label: 'Next',
     icon: Icons.skip_next_rounded,
     steps: [MuxerTextStep('n')],
   ),
   MuxerAction(
-    label: 'Window list',
+    label: 'New',
+    icon: Icons.add_box_rounded,
+    steps: [MuxerTextStep('c')],
+  ),
+  MuxerAction(
+    label: 'Windows',
     icon: Icons.view_list_rounded,
     steps: [MuxerTextStep('w')],
   ),
   MuxerAction(
-    label: 'Last window',
-    icon: Icons.history_rounded,
-    steps: [MuxerTextStep('l')],
-  ),
-  MuxerAction(
-    label: 'Rename window',
-    icon: Icons.drive_file_rename_outline_rounded,
-    steps: [MuxerTextStep(',')],
-  ),
-  MuxerAction(
-    label: 'Split horizontal',
-    icon: Icons.splitscreen_rounded,
-    steps: [MuxerTextStep('"')],
-  ),
-  MuxerAction(
-    label: 'Split vertical',
-    icon: Icons.vertical_split_rounded,
-    steps: [MuxerTextStep('%')],
-  ),
-  MuxerAction(
-    label: 'Pane left',
-    icon: Icons.keyboard_arrow_left_rounded,
-    steps: [MuxerKeyStroke(TerminalKey.arrowLeft)],
-  ),
-  MuxerAction(
-    label: 'Pane right',
-    icon: Icons.keyboard_arrow_right_rounded,
-    steps: [MuxerKeyStroke(TerminalKey.arrowRight)],
-  ),
-  MuxerAction(
-    label: 'Pane up',
-    icon: Icons.keyboard_arrow_up_rounded,
-    steps: [MuxerKeyStroke(TerminalKey.arrowUp)],
-  ),
-  MuxerAction(
-    label: 'Pane down',
-    icon: Icons.keyboard_arrow_down_rounded,
-    steps: [MuxerKeyStroke(TerminalKey.arrowDown)],
-  ),
-  MuxerAction(
-    label: 'Zoom pane',
+    label: 'Zoom',
     icon: Icons.zoom_out_map_rounded,
     steps: [MuxerTextStep('z')],
-  ),
-  MuxerAction(
-    label: 'Command prompt',
-    icon: Icons.keyboard_command_key_rounded,
-    steps: [MuxerTextStep(':')],
   ),
   MuxerAction(
     label: 'Scrollback',
@@ -180,29 +127,13 @@ const _tmuxActions = <MuxerAction>[
     steps: [MuxerTextStep('[')],
     entersScrollMode: true,
   ),
-  MuxerAction(
-    label: 'Close pane',
-    icon: Icons.close_fullscreen_rounded,
-    steps: [MuxerTextStep('x')],
-  ),
-  MuxerAction(
-    label: 'Close window',
-    icon: Icons.disabled_by_default_rounded,
-    steps: [MuxerTextStep('&')],
-  ),
-  MuxerAction(
-    label: 'Detach',
-    icon: Icons.logout_rounded,
-    steps: [MuxerTextStep('d')],
-  ),
 ];
 
 const _herdrActions = <MuxerAction>[
-  _sendPrefixAction,
   MuxerAction(
-    label: 'New tab',
-    icon: Icons.add_box_rounded,
-    steps: [MuxerTextStep('c')],
+    label: 'Prev tab',
+    icon: Icons.skip_previous_rounded,
+    steps: [MuxerTextStep('p')],
   ),
   MuxerAction(
     label: 'Next tab',
@@ -210,9 +141,9 @@ const _herdrActions = <MuxerAction>[
     steps: [MuxerTextStep('n')],
   ),
   MuxerAction(
-    label: 'Previous tab',
-    icon: Icons.skip_previous_rounded,
-    steps: [MuxerTextStep('p')],
+    label: 'New tab',
+    icon: Icons.add_box_rounded,
+    steps: [MuxerTextStep('c')],
   ),
   MuxerAction(
     label: 'Workspaces',
@@ -220,47 +151,12 @@ const _herdrActions = <MuxerAction>[
     steps: [MuxerTextStep('w')],
   ),
   MuxerAction(
-    label: 'Goto picker',
+    label: 'Goto',
     icon: Icons.arrow_forward_rounded,
     steps: [MuxerTextStep('g')],
   ),
   MuxerAction(
-    label: 'Toggle sidebar',
-    icon: Icons.view_sidebar_rounded,
-    steps: [MuxerTextStep('b')],
-  ),
-  MuxerAction(
-    label: 'Split right',
-    icon: Icons.vertical_split_rounded,
-    steps: [MuxerTextStep('v')],
-  ),
-  MuxerAction(
-    label: 'Split down',
-    icon: Icons.splitscreen_rounded,
-    steps: [MuxerTextStep('-')],
-  ),
-  MuxerAction(
-    label: 'Pane left',
-    icon: Icons.keyboard_arrow_left_rounded,
-    steps: [MuxerTextStep('h')],
-  ),
-  MuxerAction(
-    label: 'Pane down',
-    icon: Icons.keyboard_arrow_down_rounded,
-    steps: [MuxerTextStep('j')],
-  ),
-  MuxerAction(
-    label: 'Pane up',
-    icon: Icons.keyboard_arrow_up_rounded,
-    steps: [MuxerTextStep('k')],
-  ),
-  MuxerAction(
-    label: 'Pane right',
-    icon: Icons.keyboard_arrow_right_rounded,
-    steps: [MuxerTextStep('l')],
-  ),
-  MuxerAction(
-    label: 'Zoom pane',
+    label: 'Zoom',
     icon: Icons.zoom_out_map_rounded,
     steps: [MuxerTextStep('z')],
   ),
@@ -270,54 +166,28 @@ const _herdrActions = <MuxerAction>[
     steps: [MuxerTextStep('[')],
     entersScrollMode: true,
   ),
-  MuxerAction(
-    label: 'Close pane',
-    icon: Icons.close_fullscreen_rounded,
-    steps: [MuxerTextStep('x')],
-  ),
-  MuxerAction(
-    label: 'Detach',
-    icon: Icons.logout_rounded,
-    steps: [MuxerTextStep('q')],
-  ),
 ];
 
 const _screenActions = <MuxerAction>[
-  _sendPrefixAction,
   MuxerAction(
-    label: 'New window',
-    icon: Icons.add_box_rounded,
-    steps: [MuxerTextStep('c')],
-  ),
-  MuxerAction(
-    label: 'Next window',
-    icon: Icons.skip_next_rounded,
-    steps: [MuxerTextStep('n')],
-  ),
-  MuxerAction(
-    label: 'Previous window',
+    label: 'Prev',
     icon: Icons.skip_previous_rounded,
     steps: [MuxerTextStep('p')],
   ),
   MuxerAction(
-    label: 'Window list',
+    label: 'Next',
+    icon: Icons.skip_next_rounded,
+    steps: [MuxerTextStep('n')],
+  ),
+  MuxerAction(
+    label: 'New',
+    icon: Icons.add_box_rounded,
+    steps: [MuxerTextStep('c')],
+  ),
+  MuxerAction(
+    label: 'Windows',
     icon: Icons.view_list_rounded,
     steps: [MuxerTextStep('"')],
-  ),
-  MuxerAction(
-    label: 'Split horizontal',
-    icon: Icons.splitscreen_rounded,
-    steps: [MuxerTextStep('S')],
-  ),
-  MuxerAction(
-    label: 'Split vertical',
-    icon: Icons.vertical_split_rounded,
-    steps: [MuxerTextStep('|')],
-  ),
-  MuxerAction(
-    label: 'Next region',
-    icon: Icons.keyboard_tab_rounded,
-    steps: [MuxerKeyStroke(TerminalKey.tab)],
   ),
   MuxerAction(
     label: 'Scrollback',
@@ -325,23 +195,13 @@ const _screenActions = <MuxerAction>[
     steps: [MuxerTextStep('[')],
     entersScrollMode: true,
   ),
-  MuxerAction(
-    label: 'Kill window',
-    icon: Icons.close_fullscreen_rounded,
-    steps: [MuxerTextStep('k')],
-  ),
-  MuxerAction(
-    label: 'Detach',
-    icon: Icons.logout_rounded,
-    steps: [MuxerTextStep('d')],
-  ),
 ];
 
 const _zellijActions = <MuxerAction>[
   MuxerAction(
-    label: 'New tab',
-    icon: Icons.add_box_rounded,
-    steps: [MuxerControlShot(TerminalKey.keyT), MuxerTextStep('n')],
+    label: 'Prev tab',
+    icon: Icons.skip_previous_rounded,
+    steps: [MuxerControlShot(TerminalKey.keyT), MuxerTextStep('h')],
   ),
   MuxerAction(
     label: 'Next tab',
@@ -349,47 +209,12 @@ const _zellijActions = <MuxerAction>[
     steps: [MuxerControlShot(TerminalKey.keyT), MuxerTextStep('l')],
   ),
   MuxerAction(
-    label: 'Previous tab',
-    icon: Icons.skip_previous_rounded,
-    steps: [MuxerControlShot(TerminalKey.keyT), MuxerTextStep('h')],
-  ),
-  MuxerAction(
-    label: 'New pane',
+    label: 'New tab',
     icon: Icons.add_box_rounded,
-    steps: [MuxerControlShot(TerminalKey.keyP), MuxerTextStep('n')],
+    steps: [MuxerControlShot(TerminalKey.keyT), MuxerTextStep('n')],
   ),
   MuxerAction(
-    label: 'Split down',
-    icon: Icons.splitscreen_rounded,
-    steps: [MuxerControlShot(TerminalKey.keyP), MuxerTextStep('d')],
-  ),
-  MuxerAction(
-    label: 'Split right',
-    icon: Icons.vertical_split_rounded,
-    steps: [MuxerControlShot(TerminalKey.keyP), MuxerTextStep('r')],
-  ),
-  MuxerAction(
-    label: 'Pane left',
-    icon: Icons.keyboard_arrow_left_rounded,
-    steps: [MuxerControlShot(TerminalKey.keyP), MuxerTextStep('h')],
-  ),
-  MuxerAction(
-    label: 'Pane down',
-    icon: Icons.keyboard_arrow_down_rounded,
-    steps: [MuxerControlShot(TerminalKey.keyP), MuxerTextStep('j')],
-  ),
-  MuxerAction(
-    label: 'Pane up',
-    icon: Icons.keyboard_arrow_up_rounded,
-    steps: [MuxerControlShot(TerminalKey.keyP), MuxerTextStep('k')],
-  ),
-  MuxerAction(
-    label: 'Pane right',
-    icon: Icons.keyboard_arrow_right_rounded,
-    steps: [MuxerControlShot(TerminalKey.keyP), MuxerTextStep('l')],
-  ),
-  MuxerAction(
-    label: 'Toggle fullscreen',
+    label: 'Fullscreen',
     icon: Icons.fullscreen_rounded,
     steps: [MuxerControlShot(TerminalKey.keyP), MuxerTextStep('f')],
   ),
@@ -398,16 +223,6 @@ const _zellijActions = <MuxerAction>[
     icon: Icons.swap_vert_rounded,
     steps: [MuxerControlShot(TerminalKey.keyS)],
     entersScrollMode: true,
-  ),
-  MuxerAction(
-    label: 'Close pane',
-    icon: Icons.close_fullscreen_rounded,
-    steps: [MuxerControlShot(TerminalKey.keyP), MuxerTextStep('x')],
-  ),
-  MuxerAction(
-    label: 'Detach',
-    icon: Icons.logout_rounded,
-    steps: [MuxerControlShot(TerminalKey.keyO), MuxerTextStep('d')],
   ),
 ];
 

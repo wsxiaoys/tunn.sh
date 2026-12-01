@@ -1,4 +1,5 @@
 import 'dart:async';
+import 'dart:math' as math;
 
 import 'package:conduit/core/theme/app_palette.dart';
 import 'package:conduit/core/theme/terminal_appearance.dart';
@@ -97,7 +98,8 @@ class TerminalKeyboardBar extends StatelessWidget {
                               index == rows.length - 1 ? 7 : 2,
                             ),
                             children: [
-                              for (final item in row.items) _buildItem(item),
+                              for (final item in row.items)
+                                _buildItem(context, item),
                             ],
                           ),
                         ),
@@ -129,10 +131,10 @@ class TerminalKeyboardBar extends StatelessWidget {
     );
   }
 
-  Widget _buildItem(TerminalKeyboardItem item) {
+  Widget _buildItem(BuildContext context, TerminalKeyboardItem item) {
     final action = item.action;
     if (item.kind == TerminalKeyboardItemKind.builtIn && action != null) {
-      return _buildAction(action);
+      return _buildAction(context, action);
     }
     return _Key(
       label: item.displayLabel,
@@ -142,7 +144,7 @@ class TerminalKeyboardBar extends StatelessWidget {
     );
   }
 
-  Widget _buildAction(TerminalKeyboardAction action) {
+  Widget _buildAction(BuildContext context, TerminalKeyboardAction action) {
     return switch (action) {
       TerminalKeyboardAction.control => _ToggleKey(
         label: action.label,
@@ -227,7 +229,7 @@ class TerminalKeyboardBar extends StatelessWidget {
             PopupMenuItem(value: item.key, child: Text(item.label)),
         ],
       ),
-      TerminalKeyboardAction.muxer => _buildMuxerKey(),
+      TerminalKeyboardAction.muxer => _buildMuxerKey(context),
       TerminalKeyboardAction.snippets => _MenuKey<_SnippetMenuItem>(
         label: action.label,
         tooltip: 'Snippets',
@@ -332,7 +334,7 @@ class TerminalKeyboardBar extends StatelessWidget {
 
   /// Renders the context-aware muxer key, or nothing at all when the node
   /// advertises no multiplexer, so a plain shell wastes no space on it.
-  Widget _buildMuxerKey() {
+  Widget _buildMuxerKey(BuildContext context) {
     final muxer = this.muxer;
     if (muxer == null) {
       return const SizedBox.shrink();
@@ -352,31 +354,19 @@ class TerminalKeyboardBar extends StatelessWidget {
     return _MuxerMenuKey(
       label: muxer.label,
       tooltip: '${muxer.label} actions',
+      actions: muxer.actions,
+      anchorContext: context,
       palette: palette,
       brightness: brightness,
       onSelected: _triggerMuxerAction,
-      // A prefix-based muxer sends its prefix on a long press; zellij has no
-      // single prefix, so its long press is a harmless no-op.
+      // A prefix-based muxer offers its chord as a header pill and sends it on
+      // a long press; zellij is modal and has no single prefix, so both are
+      // absent there.
+      prefixLabel: muxer.isPrefixBased
+          ? _prefixChordLabel(_prefixFor(muxer))
+          : null,
+      onSendPrefix: muxer.isPrefixBased ? _sendMuxerPrefix : null,
       onLongPress: muxer.isPrefixBased ? _sendMuxerPrefix : null,
-      items: [
-        for (final action in muxer.actions)
-          PopupMenuItem(
-            value: action,
-            child: Row(
-              children: [
-                Icon(action.icon, size: 18),
-                const SizedBox(width: 10),
-                Flexible(
-                  child: Text(
-                    action.label,
-                    maxLines: 1,
-                    overflow: TextOverflow.ellipsis,
-                  ),
-                ),
-              ],
-            ),
-          ),
-      ],
     );
   }
 
@@ -918,71 +908,380 @@ class _MenuKey<T> extends StatelessWidget {
   }
 }
 
-/// The muxer key: like [_MenuKey], but a long press sends the muxer's prefix
-/// without opening the menu. A prefix-based muxer passes an [onLongPress]; a
-/// modal muxer (zellij) leaves it null and only opens the menu on tap.
-class _MuxerMenuKey extends StatelessWidget {
+/// The compact label for a muxer prefix chord: Ctrl+B renders as `^B`.
+String _prefixChordLabel(MuxerPrefixKey prefixKey) => switch (prefixKey) {
+  MuxerPrefixKey.controlB => '^B',
+  MuxerPrefixKey.controlA => '^A',
+};
+
+/// Identifies the muxer action popover panel (used by widget tests to measure
+/// its position above the keyboard bar).
+const muxerPopoverKey = Key('muxerPopover');
+
+const _muxerPopoverWidth = 300.0;
+const _muxerPopoverMargin = 12.0;
+const _muxerPopoverGap = 8.0;
+const _muxerTileHeight = 34.0;
+const _muxerScrim = Color(0x40000000);
+
+/// The muxer key. A tap opens a compact, two-column action popover anchored
+/// strictly above the keyboard bar; a long press sends the muxer's prefix
+/// directly without opening it. A prefix-based muxer passes [onSendPrefix] and
+/// [prefixLabel] so the popover header can offer the chord as a tappable pill;
+/// a modal muxer (zellij) leaves both null and the header shows only the label.
+class _MuxerMenuKey extends StatefulWidget {
   const _MuxerMenuKey({
     required this.label,
     required this.tooltip,
-    required this.items,
-    required this.onSelected,
+    required this.actions,
+    required this.anchorContext,
     required this.palette,
     required this.brightness,
+    required this.onSelected,
+    this.prefixLabel,
+    this.onSendPrefix,
     this.onLongPress,
   });
 
   final String label;
   final String tooltip;
-  final List<PopupMenuEntry<MuxerAction>> items;
-  final ValueChanged<MuxerAction> onSelected;
+  final List<MuxerAction> actions;
+
+  /// The keyboard bar's build context, used to anchor the popover strictly
+  /// above the bar rather than over it.
+  final BuildContext anchorContext;
   final AppPalette palette;
   final Brightness brightness;
+  final ValueChanged<MuxerAction> onSelected;
+  final String? prefixLabel;
+  final VoidCallback? onSendPrefix;
   final VoidCallback? onLongPress;
 
   @override
+  State<_MuxerMenuKey> createState() => _MuxerMenuKeyState();
+}
+
+class _MuxerMenuKeyState extends State<_MuxerMenuKey> {
+  final OverlayPortalController _portal = OverlayPortalController();
+  final GlobalKey _anchorKey = GlobalKey();
+
+  @override
+  void dispose() {
+    if (_portal.isShowing) {
+      _portal.hide();
+    }
+    super.dispose();
+  }
+
+  void _dismiss() {
+    if (_portal.isShowing) {
+      _portal.hide();
+    }
+  }
+
+  void _select(MuxerAction action) {
+    _dismiss();
+    widget.onSelected(action);
+  }
+
+  void _tapPrefix() {
+    final onSendPrefix = widget.onSendPrefix;
+    if (onSendPrefix == null) {
+      return;
+    }
+    _dismiss();
+    onSendPrefix();
+  }
+
+  @override
   Widget build(BuildContext context) {
-    final key = Padding(
+    return Padding(
       padding: const EdgeInsets.symmetric(horizontal: 2),
-      child: PopupMenuButton<MuxerAction>(
-        tooltip: tooltip,
-        onSelected: onSelected,
-        itemBuilder: (context) => items,
-        // The GestureDetector sits inside the button so its long press is the
-        // innermost recognizer and wins over the button's own tooltip long
-        // press (which otherwise swallows it); a tap still opens the menu.
+      child: OverlayPortal(
+        controller: _portal,
+        overlayChildBuilder: _buildOverlay,
         child: GestureDetector(
+          key: _anchorKey,
           behavior: HitTestBehavior.opaque,
-          onLongPress: onLongPress,
-          child: Container(
-            height: 36,
-            constraints: const BoxConstraints(minWidth: 44),
-            padding: const EdgeInsets.symmetric(horizontal: 10),
-            alignment: Alignment.center,
-            decoration: BoxDecoration(
-              color: palette.keyBackgroundFor(brightness),
-              borderRadius: BorderRadius.circular(9),
-              border: Border.all(color: palette.hairlineFor(brightness)),
-              boxShadow: [
-                BoxShadow(
-                  color: palette.keyEdgeFor(brightness),
-                  offset: const Offset(0, 1),
-                  blurRadius: 0,
+          onTap: _portal.toggle,
+          onLongPress: widget.onLongPress,
+          child: Semantics(
+            button: true,
+            label: widget.tooltip,
+            child: Container(
+              height: _keyHeight,
+              constraints: const BoxConstraints(minWidth: 44),
+              padding: const EdgeInsets.symmetric(horizontal: 10),
+              alignment: Alignment.center,
+              decoration: BoxDecoration(
+                color: widget.palette.keyBackgroundFor(widget.brightness),
+                borderRadius: BorderRadius.circular(9),
+                border: Border.all(
+                  color: widget.palette.hairlineFor(widget.brightness),
                 ),
-              ],
-            ),
-            child: Text(
-              label,
-              style: TextStyle(
-                color: palette.foregroundFor(brightness),
-                fontSize: 12.5,
-                fontWeight: FontWeight.w800,
+                boxShadow: [
+                  BoxShadow(
+                    color: widget.palette.keyEdgeFor(widget.brightness),
+                    offset: const Offset(0, 1),
+                    blurRadius: 0,
+                  ),
+                ],
+              ),
+              child: Text(
+                widget.label,
+                maxLines: 1,
+                overflow: TextOverflow.ellipsis,
+                softWrap: false,
+                style: TextStyle(
+                  color: widget.palette.foregroundFor(widget.brightness),
+                  fontSize: 12.5,
+                  fontWeight: FontWeight.w800,
+                ),
               ),
             ),
           ),
         ),
       ),
     );
-    return key;
+  }
+
+  /// The overlay: a full-screen scrim that dismisses on tap, plus the popover
+  /// itself, positioned above the keyboard bar and clamped inside the screen.
+  Widget _buildOverlay(BuildContext context) {
+    final overlayBox =
+        Overlay.of(context).context.findRenderObject() as RenderBox?;
+    final size = overlayBox?.size ?? MediaQuery.sizeOf(context);
+    final barBox = widget.anchorContext.findRenderObject() as RenderBox?;
+    final keyBox = _anchorKey.currentContext?.findRenderObject() as RenderBox?;
+
+    final barTop = barBox == null || overlayBox == null
+        ? size.height
+        : barBox.localToGlobal(Offset.zero, ancestor: overlayBox).dy;
+    final keyCenterX = keyBox == null || overlayBox == null
+        ? size.width / 2
+        : keyBox
+              .localToGlobal(
+                keyBox.size.center(Offset.zero),
+                ancestor: overlayBox,
+              )
+              .dx;
+
+    final width = math.min(
+      _muxerPopoverWidth,
+      size.width - _muxerPopoverMargin * 2,
+    );
+    final maxLeft = math.max(
+      _muxerPopoverMargin,
+      size.width - width - _muxerPopoverMargin,
+    );
+    final left = (keyCenterX - width / 2).clamp(
+      _muxerPopoverMargin,
+      maxLeft,
+    );
+    final bottom = math.max(
+      _muxerPopoverMargin,
+      size.height - barTop + _muxerPopoverGap,
+    );
+
+    return Positioned.fill(
+      child: Stack(
+        children: [
+          Positioned.fill(
+            child: GestureDetector(
+              behavior: HitTestBehavior.opaque,
+              onTap: _dismiss,
+              child: const ColoredBox(color: _muxerScrim),
+            ),
+          ),
+          Positioned(
+            left: left,
+            bottom: bottom,
+            width: width,
+            child: Focus(
+              autofocus: true,
+              onKeyEvent: (node, event) {
+                if (event is KeyDownEvent &&
+                    event.logicalKey == LogicalKeyboardKey.escape) {
+                  _dismiss();
+                  return KeyEventResult.handled;
+                }
+                return KeyEventResult.ignored;
+              },
+              child: _MuxerPopover(
+                label: widget.label,
+                actions: widget.actions,
+                prefixLabel: widget.prefixLabel,
+                onSendPrefix: widget.onSendPrefix == null ? null : _tapPrefix,
+                onSelected: _select,
+                palette: widget.palette,
+                brightness: widget.brightness,
+              ),
+            ),
+          ),
+        ],
+      ),
+    );
+  }
+}
+
+/// The compact, thumb-friendly muxer action popover: a header row (muxer label
+/// plus, for a prefix-based muxer, the tappable prefix pill) over a two-column
+/// grid of rounded action tiles.
+class _MuxerPopover extends StatelessWidget {
+  const _MuxerPopover({
+    required this.label,
+    required this.actions,
+    required this.palette,
+    required this.brightness,
+    required this.onSelected,
+    this.prefixLabel,
+    this.onSendPrefix,
+  });
+
+  final String label;
+  final List<MuxerAction> actions;
+  final AppPalette palette;
+  final Brightness brightness;
+  final ValueChanged<MuxerAction> onSelected;
+  final String? prefixLabel;
+  final VoidCallback? onSendPrefix;
+
+  @override
+  Widget build(BuildContext context) {
+    return Material(
+      key: muxerPopoverKey,
+      color: Colors.transparent,
+      child: Container(
+        padding: const EdgeInsets.all(9),
+        decoration: BoxDecoration(
+          color: palette.canvasFor(brightness),
+          borderRadius: BorderRadius.circular(14),
+          border: Border.all(color: palette.hairlineFor(brightness)),
+          boxShadow: [
+            BoxShadow(
+              color: Colors.black.withValues(alpha: 0.32),
+              offset: const Offset(0, 6),
+              blurRadius: 18,
+            ),
+          ],
+        ),
+        child: Column(
+          mainAxisSize: MainAxisSize.min,
+          crossAxisAlignment: CrossAxisAlignment.stretch,
+          children: [
+            _buildHeader(),
+            const SizedBox(height: _muxerPopoverGap),
+            ..._buildRows(),
+          ],
+        ),
+      ),
+    );
+  }
+
+  Widget _buildHeader() {
+    final prefixLabel = this.prefixLabel;
+    final onSendPrefix = this.onSendPrefix;
+    return Row(
+      children: [
+        Expanded(
+          child: Text(
+            label,
+            maxLines: 1,
+            overflow: TextOverflow.ellipsis,
+            softWrap: false,
+            style: TextStyle(
+              color: palette.foregroundFor(brightness),
+              fontSize: 12.5,
+              fontWeight: FontWeight.w800,
+              letterSpacing: 0.3,
+            ),
+          ),
+        ),
+        if (prefixLabel != null && onSendPrefix != null)
+          Tooltip(
+            message: 'Send $prefixLabel · hold the key to send it directly',
+            child: InkWell(
+              borderRadius: BorderRadius.circular(8),
+              onTap: onSendPrefix,
+              child: Container(
+                padding: const EdgeInsets.symmetric(horizontal: 9, vertical: 4),
+                decoration: BoxDecoration(
+                  color: palette.keyBackgroundFor(brightness),
+                  borderRadius: BorderRadius.circular(8),
+                  border: Border.all(color: palette.hairlineFor(brightness)),
+                ),
+                child: Text(
+                  prefixLabel,
+                  style: TextStyle(
+                    color: palette.accentFor(brightness),
+                    fontSize: 12,
+                    fontWeight: FontWeight.w800,
+                  ),
+                ),
+              ),
+            ),
+          ),
+      ],
+    );
+  }
+
+  List<Widget> _buildRows() {
+    final rows = <Widget>[];
+    for (var i = 0; i < actions.length; i += 2) {
+      final right = i + 1 < actions.length ? actions[i + 1] : null;
+      rows.add(
+        Row(
+          children: [
+            Expanded(child: _buildTile(actions[i])),
+            const SizedBox(width: _muxerPopoverGap),
+            Expanded(
+              child: right == null
+                  ? const SizedBox.shrink()
+                  : _buildTile(right),
+            ),
+          ],
+        ),
+      );
+      if (i + 2 < actions.length) {
+        rows.add(const SizedBox(height: _muxerPopoverGap));
+      }
+    }
+    return rows;
+  }
+
+  Widget _buildTile(MuxerAction action) {
+    final foreground = palette.foregroundFor(brightness);
+    return InkWell(
+      borderRadius: BorderRadius.circular(10),
+      onTap: () => onSelected(action),
+      child: Container(
+        height: _muxerTileHeight,
+        padding: const EdgeInsets.symmetric(horizontal: 9),
+        decoration: BoxDecoration(
+          color: palette.keyBackgroundFor(brightness),
+          borderRadius: BorderRadius.circular(10),
+          border: Border.all(color: palette.hairlineFor(brightness)),
+        ),
+        child: Row(
+          children: [
+            Icon(action.icon, size: 16, color: foreground),
+            const SizedBox(width: 7),
+            Expanded(
+              child: Text(
+                action.label,
+                maxLines: 1,
+                overflow: TextOverflow.ellipsis,
+                softWrap: false,
+                style: TextStyle(
+                  color: foreground,
+                  fontSize: 11.5,
+                  fontWeight: FontWeight.w600,
+                ),
+              ),
+            ),
+          ],
+        ),
+      ),
+    );
   }
 }
