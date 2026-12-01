@@ -75,14 +75,18 @@ func TestBootstrapScript(t *testing.T) {
 		}
 	}
 	// Both served installers pre-warm the persistent signal stream, best
-	// effort, so the first caller resolve/punch is fast.
-	warm := `_signal --relay 'example.com' --warm`
-	if !strings.Contains(s, warm) {
-		t.Errorf("bootstrapper does not pre-warm the signal stream:\n%s", s)
-	}
+	// effort, exporting TUNN_CACHE and the FULL relay (host:port — not just the
+	// host), so the first caller resolve/punch is fast and reaches a non-22
+	// relay.
 	dial := dialSnippet(ParsePublic("example.com:2222"), cs)
-	if !strings.Contains(dial, warm) {
-		t.Errorf("dial installer does not pre-warm the signal stream:\n%s", dial)
+	warm := `_signal --relay 'example.com:2222' --warm`
+	for _, tc := range []struct{ name, script, want string }{
+		{"bootstrapper", s, `TUNN_SSH=$ssh_cmd TUNN_CACHE=$cache "$bin" ` + warm},
+		{"dial installer", dial, `TUNN_SSH=$ssh_cmd TUNN_CACHE=$cache "$cache/tunn" ` + warm},
+	} {
+		if !strings.Contains(tc.script, tc.want) {
+			t.Errorf("%s does not pre-warm the signal stream:\nwant %q\n%s", tc.name, tc.want, tc.script)
+		}
 	}
 	for _, script := range []string{dial, dialSnippet(ParsePublic("tunn.sh"), newClientSet())} {
 		if out, err := exec.Command("sh", "-n", "-c", script).CombinedOutput(); err != nil {

@@ -304,7 +304,7 @@ for old in "$cache"/tunn-*; do
 done
 ` + clientLink + `# Warm the persistent signal stream (best effort, non-blocking) so the first
 # caller resolve/punch is fast; a failure here is ignored.
-if [ -x "$bin" ]; then "$bin" _signal --relay ` + shq(pub.Host) + ` --warm >/dev/null 2>&1 || true; fi
+if [ -x "$bin" ]; then TUNN_SSH=$ssh_cmd TUNN_CACHE=$cache "$bin" _signal --relay ` + shq(server) + ` --warm >/dev/null 2>&1 || true; fi
 TUNN_SSH=$ssh_cmd TUNN_CACHE=$cache exec "$bin" ` + verb + ` --relay ` + shq(server) + shell + `
 `
 }

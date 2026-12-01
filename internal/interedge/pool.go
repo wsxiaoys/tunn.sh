@@ -18,6 +18,11 @@ const (
 	// before a peer is dialed again; it doubles per consecutive failure.
 	backoffMin = 250 * time.Millisecond
 	backoffMax = 10 * time.Second
+	// peerIdleTTL is how long a peer with no live session is kept before its
+	// entry is dropped from the pool. Every rolling redeploy of an edge brings
+	// a new address, so without this the map would grow once per deploy
+	// forever. A peer still in backoff is kept, so its pause survives.
+	peerIdleTTL = 10 * time.Minute
 )
 
 // ErrBackoff is returned, wrapping the last failure, while a peer that just
@@ -33,7 +38,9 @@ type Session struct {
 // Pool keeps one yamux client session per peer edge, keyed by the peer's
 // inter-edge address. A session is dialed on first use and reused until it
 // ends (the peer closed it, or keepalive found it dead); the next use then
-// redials. A failed dial or hello backs the peer off.
+// redials. A failed dial or hello backs the peer off. Entries with no live
+// session are dropped after peerIdleTTL (see prune), so a peer that moves to
+// a new address across redeploys does not leak its old entry forever.
 type Pool struct {
 	edgeID string
 
@@ -46,6 +53,7 @@ type Pool struct {
 type peer struct {
 	mu       sync.Mutex
 	sess     *Session
+	lastUsed time.Time // last Session() call served by this entry
 	failures int
 	retryAt  time.Time
 	lastErr  error
@@ -59,6 +67,8 @@ func NewPool(edgeID string) *Pool {
 // Session returns the live session to the edge at addr, dialing it if there
 // is none.
 func (p *Pool) Session(addr string) (*Session, error) {
+	p.prune(time.Now())
+
 	p.mu.Lock()
 	pr := p.peers[addr]
 	if pr == nil {
@@ -70,6 +80,7 @@ func (p *Pool) Session(addr string) (*Session, error) {
 	pr.mu.Lock()
 	defer pr.mu.Unlock()
 	if pr.sess != nil && !pr.sess.IsClosed() {
+		pr.lastUsed = time.Now()
 		return pr.sess, nil
 	}
 	pr.sess = nil
@@ -84,8 +95,28 @@ func (p *Pool) Session(addr string) (*Session, error) {
 		return nil, err
 	}
 	pr.failures, pr.retryAt, pr.lastErr = 0, time.Time{}, nil
-	pr.sess = s
+	pr.sess, pr.lastUsed = s, time.Now()
 	return s, nil
+}
+
+// prune drops peer entries whose session is gone and which have not been used
+// for peerIdleTTL, so a dead address (an edge redeployed at a new one) does
+// not sit in the map forever. It runs opportunistically on each Session call,
+// so no background goroutine is needed. A peer still in backoff keeps its
+// entry, so its pause is not reset.
+func (p *Pool) prune(now time.Time) {
+	p.mu.Lock()
+	defer p.mu.Unlock()
+	for addr, pr := range p.peers {
+		pr.mu.Lock()
+		dead := pr.sess == nil || pr.sess.IsClosed()
+		idle := !pr.lastUsed.IsZero() && now.Sub(pr.lastUsed) >= peerIdleTTL
+		backingOff := now.Before(pr.retryAt)
+		pr.mu.Unlock()
+		if dead && idle && !backingOff {
+			delete(p.peers, addr)
+		}
+	}
 }
 
 // backoff is the pause after n consecutive failures.
