@@ -181,6 +181,25 @@ class BrowserTab extends ChangeNotifier {
     notifyListeners();
   }
 
+  bool _standalone = false;
+
+  /// Whether this tab is in Standalone full-screen app mode: the page's chrome
+  /// (the address bar and the bottom toolbar) is hidden so the web view fills
+  /// the viewport, as an installed web app would. Set when a saved App with
+  /// `standalone: true` opens, or by the page's own toggle. Per-tab, so leaving
+  /// one app full-screen does not affect the other tabs.
+  bool get standalone => _standalone;
+
+  /// Enters or leaves this tab's Standalone full-screen mode. A no-op (and no
+  /// notify) when [value] already matches, so a repeated toggle is cheap.
+  void setStandalone(bool value) {
+    if (_standalone == value) {
+      return;
+    }
+    _standalone = value;
+    notifyListeners();
+  }
+
   double _pageZoom = defaultPageZoom;
 
   /// This tab's page-zoom factor (1.0 is the site's natural size). Per-tab, so
@@ -622,6 +641,29 @@ class BrowserWorkspaceController extends ChangeNotifier {
     }
     final port = uri.hasPort ? ':${uri.port}' : '';
     return '${uri.scheme}://${uri.host}$port';
+  }
+
+  /// Whether the active tab is in Standalone full-screen app mode. False when
+  /// no tab is open. Backs the page hiding the address bar and the bottom
+  /// toolbar so the web view fills the viewport.
+  bool get activeStandalone => activeTab?.standalone ?? false;
+
+  /// Enters or leaves the active tab's Standalone full-screen mode. A no-op
+  /// with no tab open.
+  void setStandalone(bool value) => activeTab?.setStandalone(value);
+
+  /// Opens the saved [app] in the active tab (creating one when none is open),
+  /// honours its [WebAppEntry.standalone] flag, and remembers the start URL.
+  /// The page exits the Home overlay once it navigates, so launching a saved
+  /// App lands straight on the app.
+  Future<void> openApp(WebAppEntry app) async {
+    final tab = activeTab ?? newTab();
+    tab.setStandalone(app.standalone);
+    _remember(app.startUrl);
+    await tab.navigate(
+      normalizeBrowserUrl(app.startUrl, knownNodes: _knownNodeNames),
+    );
+    _persistTabsIfChanged();
   }
 
   Future<void> _persistApps() async {
