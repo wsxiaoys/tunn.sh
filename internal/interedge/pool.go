@@ -92,6 +92,11 @@ func (p *Pool) Session(addr string) (*Session, error) {
 		pr.failures++
 		pr.retryAt = time.Now().Add(backoff(pr.failures))
 		pr.lastErr = err
+		// Record the attempt too, so an address whose first dial fails is
+		// still an idle candidate for prune once its backoff expires. Without
+		// this lastUsed stays zero, prune's !IsZero() guard never holds, and a
+		// dead address (an edge redeployed elsewhere) leaks forever.
+		pr.lastUsed = time.Now()
 		return nil, err
 	}
 	pr.failures, pr.retryAt, pr.lastErr = 0, time.Time{}, nil
