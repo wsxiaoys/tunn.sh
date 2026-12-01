@@ -77,6 +77,16 @@ var (
 	// a test does not have to sit through the real 3s.
 	daemonLockRetry = time.Second
 	daemonLockTries = 3
+
+	// killPID sends SIGTERM to a daemon pid (Disconnect's detached path). A
+	// seam so a test never signals a real process.
+	killPID = func(pid int) error { return syscall.Kill(pid, syscall.SIGTERM) }
+
+	// disconnectWait bounds how long Disconnect waits for a SIGTERM'd daemon to
+	// exit, and disconnectPoll is the check interval. Seams so a test does not
+	// have to sit through the real ~2s.
+	disconnectWait = 2 * time.Second
+	disconnectPoll = 50 * time.Millisecond
 )
 
 // InstallResult describes what InstallDaemon installed: the unit / pid file it
@@ -306,6 +316,165 @@ func readPID(path string) int {
 		return 0
 	}
 	return pid
+}
+
+// fileExists reports whether path names an existing file (or a symlink to one).
+func fileExists(path string) bool {
+	_, err := os.Stat(path)
+	return err == nil
+}
+
+// daemonRunning reports whether a node daemon currently holds the single
+// instance lock on pidFilePath(state). It probes with a non-blocking LOCK_EX:
+// the daemon's own lockDaemon holds the flock for its whole life, so a failed
+// acquisition (EWOULDBLOCK) means a live daemon while an acquired lock means
+// none.
+//
+// It stats the pid file first and only ever opens an existing file, so
+// `tunn status` has ZERO side effects on a state dir where nothing is
+// installed — it never creates daemon.pid, nor the state dir.
+func daemonRunning(state string) bool {
+	path := pidFilePath(state)
+	if !fileExists(path) {
+		return false
+	}
+	f, err := os.Open(path)
+	if err != nil {
+		return false
+	}
+	defer f.Close()
+	if err := syscall.Flock(int(f.Fd()), syscall.LOCK_EX|syscall.LOCK_NB); err != nil {
+		return errors.Is(err, syscall.EWOULDBLOCK)
+	}
+	// We took the lock, so no daemon holds it. Release at once and report not
+	// running; the daemon's own lock is the only liveness signal.
+	_ = syscall.Flock(int(f.Fd()), syscall.LOCK_UN)
+	return false
+}
+
+// DaemonStatus is the reported state of the local node daemon: whether it runs,
+// its pid, which supervisor (if any) manages it, and the paths an operator
+// needs to inspect it. Mode is one of "systemd", "launchd", "detached" or
+// "none".
+type DaemonStatus struct {
+	Running  bool   `json:"running"`
+	PID      int    `json:"pid"`
+	Mode     string `json:"mode"`
+	UnitPath string `json:"unit_path,omitempty"`
+	StateDir string `json:"state_dir"`
+	LogPath  string `json:"log_path"`
+	Binary   string `json:"binary"`
+}
+
+// Status inspects the local node installation: whether the daemon is running
+// (see daemonRunning) and how it was installed. It is read-only — it never
+// creates the state dir or the pid file — so `tunn status` is safe to run
+// before the first `connect`.
+//
+// Mode is decided from the supervisor artifact on disk first (a systemd unit or
+// a launchd plist), so an installed-but-stopped node still reports "systemd"/
+// "launchd"; otherwise a running daemon or a leftover pid file means
+// "detached", and nothing at all means "none".
+func Status(cfg Config) DaemonStatus {
+	st := DaemonStatus{
+		StateDir: cfg.StateDir,
+		LogPath:  filepath.Join(cfg.StateDir, "daemon.log"),
+		Binary:   filepath.Join(cfg.CacheDir, "tunn"),
+	}
+	if home, err := userHomeDir(); err == nil && home != "" {
+		if p := filepath.Join(home, ".config", "systemd", "user", unitName+".service"); fileExists(p) {
+			st.Mode, st.UnitPath = "systemd", p
+		} else if p := filepath.Join(home, "Library", "LaunchAgents", launchLabel+".plist"); fileExists(p) {
+			st.Mode, st.UnitPath = "launchd", p
+		}
+	}
+	st.Running = daemonRunning(cfg.StateDir)
+	if st.Running {
+		st.PID = readPID(pidFilePath(cfg.StateDir))
+	}
+	if st.Mode == "" {
+		if st.Running || readPID(pidFilePath(cfg.StateDir)) > 0 {
+			st.Mode = "detached"
+		} else {
+			st.Mode = "none"
+		}
+	}
+	return st
+}
+
+// Disconnect stops and removes the local node installation across every mode it
+// can be installed in, and returns the actions it took (for the caller to
+// print) so a repeated `tunn disconnect` reports "nothing to do".
+//
+//   - systemd: `systemctl --user disable --now tunn` (when systemd is
+//     reachable), remove the unit file, then `systemctl --user daemon-reload`.
+//     A unit present but systemd unreachable is only removed.
+//   - launchd: `launchctl bootout gui/<uid>/sh.tunn.client` (when launchd is
+//     reachable), then remove the plist.
+//   - detached / still-running: SIGTERM the daemon (killPID) and wait up to
+//     disconnectWait for it to exit.
+//
+// It is idempotent: with nothing installed or running it does nothing and
+// returns an empty action list with a nil error. It deliberately does NOT touch
+// the host key or the managed ssh-config block, so a later `connect` preserves
+// the node's identity and caller access.
+func Disconnect(cfg Config) ([]string, error) {
+	var actions []string
+	home, _ := userHomeDir()
+
+	if home != "" {
+		unitPath := filepath.Join(home, ".config", "systemd", "user", unitName+".service")
+		if fileExists(unitPath) {
+			if systemdReachable() {
+				if err := service("systemctl", "--user", "disable", "--now", unitName); err != nil {
+					return actions, err
+				}
+				actions = append(actions, "stopped and disabled "+unitName+".service")
+			}
+			if err := os.Remove(unitPath); err != nil && !os.IsNotExist(err) {
+				return actions, err
+			}
+			actions = append(actions, "removed "+unitPath)
+			if systemdReachable() {
+				if err := service("systemctl", "--user", "daemon-reload"); err != nil {
+					return actions, err
+				}
+				actions = append(actions, "reloaded the systemd user manager")
+			}
+		}
+
+		plistPath := filepath.Join(home, "Library", "LaunchAgents", launchLabel+".plist")
+		if fileExists(plistPath) {
+			if launchdReachable() {
+				domain := fmt.Sprintf("gui/%d", os.Getuid())
+				if err := service("launchctl", "bootout", domain+"/"+launchLabel); err != nil {
+					return actions, err
+				}
+				actions = append(actions, "booted out "+domain+"/"+launchLabel)
+			}
+			if err := os.Remove(plistPath); err != nil && !os.IsNotExist(err) {
+				return actions, err
+			}
+			actions = append(actions, "removed "+plistPath)
+		}
+	}
+
+	// Detached / still-running daemon: it holds no unit, so stop it directly.
+	// daemonRunning guards against signalling a stale pid that has since been
+	// reused by an unrelated process.
+	if daemonRunning(cfg.StateDir) {
+		if pid := readPID(pidFilePath(cfg.StateDir)); pid > 0 {
+			if err := killPID(pid); err != nil && !errors.Is(err, syscall.ESRCH) {
+				return actions, err
+			}
+			actions = append(actions, fmt.Sprintf("stopped the node daemon (pid %d)", pid))
+			deadline := time.Now().Add(disconnectWait)
+			for pidAlive(pid) && time.Now().Before(deadline) {
+				time.Sleep(disconnectPoll)
+			}
+		}
+	}
+	return actions, nil
 }
 
 // persistCommand is the command a user places in a container entrypoint or
