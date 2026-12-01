@@ -74,6 +74,9 @@ final class TunnBrowserPlatformView: NSObject, FlutterPlatformView {
       store.proxyConfigurations = [proxy]
     }
     configuration.websiteDataStore = store
+    // Play embedded HTML5 media in place instead of jumping to the system
+    // fullscreen player, the way iOS Safari does for a non-fullscreen video.
+    configuration.allowsInlineMediaPlayback = true
 
     webView = WKWebView(frame: frame, configuration: configuration)
     channel = FlutterMethodChannel(
@@ -539,6 +542,43 @@ extension TunnBrowserPlatformView: WKUIDelegate {
       }
     }
     return nil
+  }
+
+  /// Shows the standard iOS link long-press menu for a link element: open it in
+  /// a new tab through the Dart side, or copy its URL to the pasteboard. Any
+  /// element that is not a link keeps WebKit's default menu (text selection,
+  /// image actions) by returning `nil`.
+  func webView(
+    _ webView: WKWebView,
+    contextMenuConfigurationForElement elementInfo: WKContextMenuElementInfo,
+    completionHandler: @escaping (UIContextMenuConfiguration?) -> Void
+  ) {
+    guard let url = elementInfo.linkURL else {
+      completionHandler(nil)
+      return
+    }
+    let configuration = UIContextMenuConfiguration(
+      identifier: nil,
+      previewProvider: nil
+    ) { [weak self] _ in
+      let openInNewTab = UIAction(
+        title: "Open in New Tab",
+        image: UIImage(systemName: "plus.square.on.square")
+      ) { _ in
+        self?.channel.invokeMethod(
+          "onOpenNewTab",
+          arguments: ["url": url.absoluteString]
+        )
+      }
+      let copyLink = UIAction(
+        title: "Copy Link",
+        image: UIImage(systemName: "doc.on.doc")
+      ) { _ in
+        UIPasteboard.general.string = url.absoluteString
+      }
+      return UIMenu(children: [openInNewTab, copyLink])
+    }
+    completionHandler(configuration)
   }
 
   /// Shows `window.alert(message)` as a native alert. Without this WebKit
