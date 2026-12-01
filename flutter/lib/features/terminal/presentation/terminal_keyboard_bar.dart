@@ -93,28 +93,24 @@ class _TerminalKeyboardBarState extends State<TerminalKeyboardBar> {
     final rowHeight = rows.isEmpty
         ? terminalKeyboardRowHeightDefault
         : rows.first.height;
-    // The configured rows stay the source of the key set, but the bar now owns
-    // the whole layout: the arrows move into a pinned inverted-T pad and the
-    // shell symbols into a second row, so neither crowds the scrolling strip
-    // (which is what hard-clipped `/` on a 390pt-wide phone).
+    // The configured row height sets the bar's vertical rhythm: the keycaps
+    // are a fixed height, centred with this inset above and below.
+    final inset = ((rowHeight - _keyHeight) / 2).clamp(4.0, 16.0);
+    // The configured rows stay the source of the key set, but the bar owns the
+    // layout. The main row is the same in both states — so expanding never
+    // moves a key the thumb already knows — and the drawer only adds the shell
+    // symbols on a row above it plus the arrows as one inverted-T pad in the
+    // right-hand dock.
     final items = _mergedItems();
     final arrows = [
       for (final item in items)
         if (_isArrow(item)) item,
     ];
-    final collapsed = [
+    final main = [
       for (final item in items)
         if (!_isArrow(item) && !_isSymbol(item)) item,
     ];
-    final topRow = [
-      for (final item in items)
-        if (_isQuick(item)) item,
-      ..._symbolItems(items),
-    ];
-    final bottomRow = [
-      for (final item in items)
-        if (!_isArrow(item) && !_isSymbol(item) && !_isQuick(item)) item,
-    ];
+    final symbols = _symbolItems(items);
 
     return ListenableBuilder(
       listenable: controller.keyboard,
@@ -130,63 +126,66 @@ class _TerminalKeyboardBarState extends State<TerminalKeyboardBar> {
             top: false,
             left: false,
             right: false,
-            child: Row(
-              children: [
-                Expanded(
-                  child: AnimatedSize(
-                    duration: const Duration(milliseconds: 140),
-                    curve: Curves.easeOutCubic,
-                    alignment: Alignment.topCenter,
-                    child: _expanded
-                        ? _buildExpandedDrawer(
-                            context,
-                            topRow: topRow,
-                            bottomRow: bottomRow,
-                            arrows: arrows,
-                            safePadding: safePadding,
-                            rowHeight: rowHeight - 5,
-                          )
-                        : Row(
-                            children: [
-                              Expanded(
+            child: AnimatedSize(
+              duration: const Duration(milliseconds: 140),
+              curve: Curves.easeOutCubic,
+              alignment: Alignment.bottomCenter,
+              child: Padding(
+                padding: EdgeInsets.only(
+                  top: inset,
+                  bottom: inset,
+                  right: safePadding.right + 4,
+                ),
+                child: SizedBox(
+                  height: _expanded ? _keyHeight * 2 + _rowGap : _keyHeight,
+                  child: Row(
+                    crossAxisAlignment: CrossAxisAlignment.stretch,
+                    children: [
+                      Expanded(
+                        child: Column(
+                          mainAxisSize: MainAxisSize.min,
+                          children: [
+                            if (_expanded) ...[
+                              KeyedSubtree(
+                                key: keyboardBarSymbolsKey,
                                 child: _buildStrip(
                                   context,
-                                  items: collapsed,
+                                  items: symbols,
                                   safePadding: safePadding,
-                                  height: rowHeight,
-                                  isFirst: true,
-                                  isLast: true,
                                 ),
                               ),
-                              Padding(
-                                padding: EdgeInsets.only(
-                                  left: 2,
-                                  right: safePadding.right + 6,
-                                ),
-                                child: _buildDrawerToggle(expanded: false),
-                              ),
+                              const SizedBox(height: _rowGap),
                             ],
+                            _buildStrip(
+                              context,
+                              items: main,
+                              safePadding: safePadding,
+                            ),
+                          ],
+                        ),
+                      ),
+                      _buildDockDivider(),
+                      _buildDock(arrows),
+                      // One-tap keyboard dismissal, shown only while the soft
+                      // keyboard is up so it never competes for space otherwise.
+                      // Read the raw view insets: the surrounding Scaffold strips
+                      // bottom viewInsets from the body's MediaQuery, so
+                      // viewInsetsOf would read 0 here.
+                      if (View.of(context).viewInsets.bottom > 0)
+                        Align(
+                          alignment: Alignment.bottomCenter,
+                          child: _ChromeButton(
+                            tooltip: 'Hide keyboard',
+                            icon: Icons.keyboard_hide_rounded,
+                            color: palette.mutedForegroundFor(brightness),
+                            onPressed: () =>
+                                FocusManager.instance.primaryFocus?.unfocus(),
                           ),
+                        ),
+                    ],
                   ),
                 ),
-                // One-tap keyboard dismissal, shown only while the soft keyboard
-                // is up so it never competes for space otherwise. Read the raw
-                // view insets: the surrounding Scaffold strips bottom viewInsets
-                // from the body's MediaQuery, so viewInsetsOf would read 0 here.
-                if (View.of(context).viewInsets.bottom > 0)
-                  Padding(
-                    padding: EdgeInsets.only(right: safePadding.right + 4),
-                    child: IconButton(
-                      tooltip: 'Hide keyboard',
-                      iconSize: 20,
-                      visualDensity: VisualDensity.compact,
-                      color: palette.foregroundFor(brightness),
-                      icon: const Icon(Icons.keyboard_hide_rounded),
-                      onPressed: () =>
-                          FocusManager.instance.primaryFocus?.unfocus(),
-                    ),
-                  ),
-              ],
+              ),
             ),
           ),
         );
@@ -194,160 +193,96 @@ class _TerminalKeyboardBarState extends State<TerminalKeyboardBar> {
     );
   }
 
-  /// One horizontally scrolling key strip behind a right-edge fade mask, so
-  /// overflowing keys fade out instead of being hard-clipped mid-glyph.
+  /// One horizontally scrolling row of keys. It clips hard at its own edge,
+  /// right against the dock's divider, so a key that does not fit is visibly
+  /// cut by a deliberate boundary (inviting a swipe) and nothing ever fades or
+  /// sits on top of a keycap.
   Widget _buildStrip(
     BuildContext context, {
     required List<TerminalKeyboardItem> items,
     required EdgeInsets safePadding,
-    required double height,
-    required bool isFirst,
-    required bool isLast,
   }) {
     return SizedBox(
-      height: height,
-      child: ShaderMask(
-        blendMode: BlendMode.dstIn,
-        shaderCallback: (rect) => const LinearGradient(
-          colors: [Colors.white, Colors.white, Color(0x00FFFFFF)],
-          stops: [0.0, 0.88, 1.0],
-        ).createShader(rect),
-        child: ListView(
-          scrollDirection: Axis.horizontal,
-          padding: EdgeInsets.fromLTRB(
-            safePadding.left + 8,
-            isFirst ? 7 : 2,
-            safePadding.right + 8,
-            isLast ? 7 : 2,
-          ),
-          children: [for (final item in items) _buildItem(context, item)],
-        ),
+      height: _keyHeight,
+      child: ListView(
+        scrollDirection: Axis.horizontal,
+        padding: EdgeInsets.only(left: safePadding.left + 6, right: 4),
+        children: [for (final item in items) _buildItem(context, item)],
       ),
     );
   }
 
-  /// Expanded 2-row Ovis-style drawer:
-  /// - Top row: shell symbols strip extending all the way to the left of `↑`,
-  ///   followed by `↑` (directly above `↓`) and the collapse toggle (above `→`).
-  /// - Bottom row: modifiers/utility strip followed by `←`, `↓`, `→`.
-  /// Both rows share identical vertical padding and height so the arrow pad
-  /// matches the left rows' top/bottom edges and inter-row gap to the pixel.
-  Widget _buildExpandedDrawer(
-    BuildContext context, {
-    required List<TerminalKeyboardItem> topRow,
-    required List<TerminalKeyboardItem> bottomRow,
-    required List<TerminalKeyboardItem> arrows,
-    required EdgeInsets safePadding,
-    required double rowHeight,
-  }) {
-    final rightPad = safePadding.right + 6;
+  /// The hairline between the scrolling strips and the fixed dock.
+  Widget _buildDockDivider() {
+    return Padding(
+      padding: const EdgeInsets.symmetric(horizontal: 2, vertical: 6),
+      child: SizedBox(
+        width: 1,
+        child: ColoredBox(color: palette.hairlineFor(brightness)),
+      ),
+    );
+  }
+
+  /// The fixed right-hand dock. Collapsed it holds only the drawer toggle.
+  /// Expanded it is a 3×2 grid: the toggle stays in the top-right corner (the
+  /// same column, riding the drawer's top edge) and the arrows form the
+  /// inverted-T beneath and beside it — Up directly above Down.
+  Widget _buildDock(List<TerminalKeyboardItem> arrows) {
+    if (!_expanded) {
+      return Align(
+        alignment: Alignment.bottomCenter,
+        child: _buildDrawerToggle(expanded: false),
+      );
+    }
     return Column(
       key: arrows.isNotEmpty ? keyboardBarArrowsKey : null,
       mainAxisSize: MainAxisSize.min,
       children: [
-        SizedBox(
-          height: rowHeight,
-          child: Row(
-            children: [
-              Expanded(
-                child: KeyedSubtree(
-                  key: keyboardBarSymbolsKey,
-                  child: _buildStrip(
-                    context,
-                    items: topRow,
-                    safePadding: safePadding,
-                    height: rowHeight,
-                    isFirst: true,
-                    isLast: false,
-                  ),
-                ),
-              ),
-              Padding(
-                padding: EdgeInsets.fromLTRB(4, 7, rightPad, 2),
-                child: Row(
-                  mainAxisSize: MainAxisSize.min,
-                  children: [
-                    if (arrows.isNotEmpty)
-                      _buildArrow(arrows, TerminalKeyboardAction.arrowUp),
-                    _buildDrawerToggle(expanded: true),
-                  ],
-                ),
-              ),
-            ],
-          ),
+        Row(
+          mainAxisSize: MainAxisSize.min,
+          children: [
+            const SizedBox(width: _arrowSlotWidth, height: _keyHeight),
+            if (arrows.isNotEmpty)
+              _buildArrow(arrows, TerminalKeyboardAction.arrowUp)
+            else
+              const SizedBox(width: _arrowSlotWidth, height: _keyHeight),
+            _buildDrawerToggle(expanded: true),
+          ],
         ),
-        SizedBox(
-          height: rowHeight,
-          child: Row(
-            children: [
-              Expanded(
-                child: _buildStrip(
-                  context,
-                  items: bottomRow,
-                  safePadding: safePadding,
-                  height: rowHeight,
-                  isFirst: false,
-                  isLast: true,
-                ),
-              ),
-              if (arrows.isNotEmpty)
-                Padding(
-                  padding: EdgeInsets.fromLTRB(4, 2, rightPad, 7),
-                  child: Row(
-                    mainAxisSize: MainAxisSize.min,
-                    children: [
-                      _buildArrow(arrows, TerminalKeyboardAction.arrowLeft),
-                      _buildArrow(arrows, TerminalKeyboardAction.arrowDown),
-                      _buildArrow(arrows, TerminalKeyboardAction.arrowRight),
-                    ],
-                  ),
-                ),
-            ],
-          ),
+        const SizedBox(height: _rowGap),
+        Row(
+          mainAxisSize: MainAxisSize.min,
+          children: [
+            if (arrows.isNotEmpty) ...[
+              _buildArrow(arrows, TerminalKeyboardAction.arrowLeft),
+              _buildArrow(arrows, TerminalKeyboardAction.arrowDown),
+              _buildArrow(arrows, TerminalKeyboardAction.arrowRight),
+            ] else
+              const SizedBox(width: _arrowSlotWidth * 3, height: _keyHeight),
+          ],
         ),
       ],
     );
   }
 
-  /// Borderless, subtly tinted drawer toggle that uses double-chevrons so it
-  /// reads as chrome rather than a terminal arrow keycap, while keeping the
-  /// exact slot width of an arrow key so `↑` aligns cleanly above `↓`.
+  /// The drawer toggle: chrome, not a keycap — a borderless muted double
+  /// chevron in an arrow-wide slot, so it never reads as a terminal key.
   Widget _buildDrawerToggle({required bool expanded}) {
-    final color = expanded
-        ? palette.accentFor(brightness)
-        : palette.mutedForegroundFor(brightness);
-    return Padding(
+    return KeyedSubtree(
       key: keyboardBarToggleKey,
-      padding: const EdgeInsets.symmetric(horizontal: 2),
-      child: Tooltip(
-        message: expanded ? 'Collapse keys' : 'Expand keys',
-        child: Material(
-          color: expanded
-              ? palette.accentFor(brightness).withValues(alpha: 0.14)
-              : Colors.transparent,
-          borderRadius: BorderRadius.circular(8),
-          child: InkWell(
-            borderRadius: BorderRadius.circular(8),
-            onTap: () => setState(() => _expanded = !_expanded),
-            child: SizedBox(
-              width: _iconKeyMinWidth,
-              height: _keyHeight,
-              child: Icon(
-                expanded
-                    ? Icons.keyboard_double_arrow_down_rounded
-                    : Icons.keyboard_double_arrow_up_rounded,
-                size: 18,
-                color: color,
-              ),
-            ),
-          ),
-        ),
+      child: _ChromeButton(
+        tooltip: expanded ? 'Collapse keys' : 'Expand keys',
+        icon: expanded
+            ? Icons.keyboard_double_arrow_down_rounded
+            : Icons.keyboard_double_arrow_up_rounded,
+        color: palette.mutedForegroundFor(brightness),
+        onPressed: () => setState(() => _expanded = !_expanded),
       ),
     );
   }
 
-  /// One arrow of the pinned pad. A configured-out arrow renders an empty slot
-  /// so the inverted-T alignment (Up directly above Down) never shifts.
+  /// One arrow of the pad. A configured-out arrow renders an empty slot so the
+  /// inverted-T alignment (Up directly above Down) never shifts.
   Widget _buildArrow(
     List<TerminalKeyboardItem> arrows,
     TerminalKeyboardAction action,
@@ -370,12 +305,16 @@ class _TerminalKeyboardBarState extends State<TerminalKeyboardBar> {
       ),
       _ => (Icons.keyboard_arrow_right_rounded, TerminalKey.arrowRight),
     };
-    return _Key(
-      icon: icon,
-      repeat: true,
-      palette: palette,
-      brightness: brightness,
-      onPressed: () => _sendKey(key),
+    return SizedBox(
+      width: _arrowSlotWidth,
+      child: _Key(
+        icon: icon,
+        repeat: true,
+        palette: palette,
+        brightness: brightness,
+        minWidth: _arrowKeyWidth,
+        onPressed: () => _sendKey(key),
+      ),
     );
   }
 
@@ -418,8 +357,6 @@ class _TerminalKeyboardBarState extends State<TerminalKeyboardBar> {
   bool _isArrow(TerminalKeyboardItem item) => _hasAction(item, _arrowActions);
 
   bool _isSymbol(TerminalKeyboardItem item) => _hasAction(item, _symbolActions);
-
-  bool _isQuick(TerminalKeyboardItem item) => _hasAction(item, _quickActions);
 
   bool _hasAction(
     TerminalKeyboardItem item,
@@ -839,18 +776,28 @@ const _repeatableActions = {
   TerminalKeyboardAction.pageDown,
 };
 const _keyHeight = 36.0;
+const _keyRadius = 8.0;
 const _iconKeyMinWidth = 44.0;
-const _textKeyMinWidth = 46.0;
+const _textKeyMinWidth = 44.0;
+
+/// A single-glyph key (`|`, `~`, `/`) is narrower than a word key, so the
+/// whole symbol row fits beside the arrow pad on a 390pt phone.
+const _glyphKeyMinWidth = 40.0;
 const _textKeyHorizontalPadding = 10.0;
 
-/// The pinned arrow pad's column width: one icon key plus the two-point gap
-/// [_KeySurface] adds on each side, so Up lands exactly above Down.
-const _arrowSlotWidth = _iconKeyMinWidth + 4;
+/// The gap between the drawer's two rows of keys.
+const _rowGap = 6.0;
 
-/// Identifies the collapsible drawer's toggle chevron.
+/// An arrow keycap's width, and its column in the pad (the keycap plus the
+/// two-point gap [_KeySurface] adds on each side), so Up lands exactly above
+/// Down and the toggle shares the column grid.
+const _arrowKeyWidth = 42.0;
+const _arrowSlotWidth = _arrowKeyWidth + 4;
+
+/// Identifies the collapsible drawer's toggle.
 const keyboardBarToggleKey = Key('keyboardBarToggle');
 
-/// Identifies the pinned inverted-T arrow pad shown while the drawer is open.
+/// Identifies the dock's inverted-T arrow pad shown while the drawer is open.
 const keyboardBarArrowsKey = Key('keyboardBarArrows');
 
 /// Identifies the drawer's shell-symbol row.
@@ -880,12 +827,6 @@ const _tildeItem = TerminalKeyboardItem(
   label: '~',
   text: '~',
 );
-
-/// The quick keys that head both the collapsed strip and the drawer's top row.
-const _quickActions = {
-  TerminalKeyboardAction.escape,
-  TerminalKeyboardAction.tab,
-};
 
 /// The arrows pulled out of the strip into the pinned inverted-T pad.
 const _arrowActions = {
@@ -927,6 +868,90 @@ TerminalKey? _controlKeyFor(String? key) {
   };
 }
 
+/// The one keycap look every key shares: the key surface with a hairline edge
+/// and a one-point bottom lip. An armed modifier (or the muxer key in scroll
+/// mode) swaps to an accent edge, lip and label over a soft accent wash.
+BoxDecoration _keycapDecoration(
+  AppPalette palette,
+  Brightness brightness, {
+  bool selected = false,
+}) {
+  final accent = palette.accentFor(brightness);
+  return BoxDecoration(
+    color: _keycapColor(palette, brightness, selected: selected),
+    borderRadius: BorderRadius.circular(_keyRadius),
+    border: Border.all(
+      color: selected ? accent : palette.hairlineFor(brightness),
+    ),
+    boxShadow: [
+      BoxShadow(
+        color: selected ? accent : palette.keyEdgeFor(brightness),
+        offset: const Offset(0, 1),
+      ),
+    ],
+  );
+}
+
+Color _keycapColor(
+  AppPalette palette,
+  Brightness brightness, {
+  bool selected = false,
+}) => selected
+    ? Color.alphaBlend(
+        palette.accentFor(brightness).withValues(alpha: 0.12),
+        palette.keyActiveFor(brightness),
+      )
+    : palette.keyBackgroundFor(brightness);
+
+/// The one keycap label style: 13pt semibold, accent when [selected].
+TextStyle _keycapLabelStyle(
+  AppPalette palette,
+  Brightness brightness, {
+  bool selected = false,
+  bool enabled = true,
+}) => TextStyle(
+  color: !enabled
+      ? palette.mutedForegroundFor(brightness)
+      : selected
+      ? palette.accentFor(brightness)
+      : palette.foregroundFor(brightness),
+  fontSize: 13,
+  fontWeight: FontWeight.w600,
+  letterSpacing: 0.2,
+);
+
+/// A bar control that is chrome rather than a key (the drawer toggle, hide
+/// keyboard): borderless, a muted glyph in an arrow-column-wide slot.
+class _ChromeButton extends StatelessWidget {
+  const _ChromeButton({
+    required this.tooltip,
+    required this.icon,
+    required this.color,
+    required this.onPressed,
+  });
+
+  final String tooltip;
+  final IconData icon;
+  final Color color;
+  final VoidCallback onPressed;
+
+  @override
+  Widget build(BuildContext context) {
+    return Tooltip(
+      message: tooltip,
+      child: InkWell(
+        borderRadius: BorderRadius.circular(_keyRadius),
+        onTap: onPressed,
+        child: SizedBox(
+          width: _arrowSlotWidth,
+          height: _keyHeight,
+          child: Icon(icon, size: 20, color: color),
+        ),
+      ),
+    );
+  }
+}
+
 class _Key extends StatelessWidget {
   const _Key({
     required this.palette,
@@ -936,6 +961,7 @@ class _Key extends StatelessWidget {
     this.icon,
     this.repeat = false,
     this.selected = false,
+    this.minWidth,
   });
 
   final AppPalette palette;
@@ -946,65 +972,51 @@ class _Key extends StatelessWidget {
   final bool repeat;
   final bool selected;
 
+  /// Overrides the keycap's minimum width (the arrow pad's fixed columns).
+  final double? minWidth;
+
   @override
   Widget build(BuildContext context) {
     final isIconKey = icon != null;
     final enabled = onPressed != null;
-    final accent = palette.accentFor(brightness);
-    final line = palette.hairlineFor(brightness);
-    final keyEdge = palette.keyEdgeFor(brightness);
-    final foreground = enabled
-        ? selected
-              ? accent
-              : palette.foregroundFor(brightness)
-        : palette.mutedForegroundFor(brightness);
-    final background = selected
-        ? Color.alphaBlend(
-            accent.withValues(alpha: 0.12),
-            palette.keyActiveFor(brightness),
-          )
-        : palette.keyBackgroundFor(brightness);
-    final surface = _KeySurface(
-      color: background,
+    final label = this.label ?? '';
+    final labelStyle = _keycapLabelStyle(
+      palette,
+      brightness,
+      selected: selected,
+      enabled: enabled,
+    );
+    return _KeySurface(
+      color: _keycapColor(palette, brightness, selected: selected),
       onPressed: onPressed,
       repeat: repeat,
       child: Container(
         height: _keyHeight,
         constraints: BoxConstraints(
-          minWidth: isIconKey ? _iconKeyMinWidth : _textKeyMinWidth,
+          minWidth:
+              minWidth ??
+              (isIconKey
+                  ? _iconKeyMinWidth
+                  : label.characters.length == 1
+                  ? _glyphKeyMinWidth
+                  : _textKeyMinWidth),
         ),
         padding: EdgeInsets.symmetric(
           horizontal: isIconKey ? 0 : _textKeyHorizontalPadding,
         ),
         alignment: Alignment.center,
-        decoration: BoxDecoration(
-          color: background,
-          borderRadius: BorderRadius.circular(9),
-          border: Border.all(color: selected ? accent : line),
-          boxShadow: [
-            BoxShadow(
-              color: selected ? accent : keyEdge,
-              offset: const Offset(0, 1),
-              blurRadius: 0,
-            ),
-          ],
-        ),
+        decoration: _keycapDecoration(palette, brightness, selected: selected),
         child: icon == null
             ? Text(
-                label ?? '',
-                style: TextStyle(
-                  color: foreground,
-                  fontSize: 12.5,
-                  fontWeight: FontWeight.w700,
-                ),
+                label,
+                style: labelStyle,
                 maxLines: 1,
                 overflow: TextOverflow.ellipsis,
                 softWrap: false,
               )
-            : Icon(icon, color: foreground, size: 20),
+            : Icon(icon, color: labelStyle.color, size: 20),
       ),
     );
-    return surface;
   }
 }
 
@@ -1118,7 +1130,7 @@ class _KeySurfaceState extends State<_KeySurface> {
       padding: const EdgeInsets.symmetric(horizontal: 2),
       child: Material(
         color: widget.color,
-        borderRadius: BorderRadius.circular(9),
+        borderRadius: BorderRadius.circular(_keyRadius),
         child: Listener(
           onPointerDown: enabled
               ? (event) => _startPress(event.localPosition)
@@ -1129,7 +1141,7 @@ class _KeySurfaceState extends State<_KeySurface> {
           onPointerUp: enabled ? (_) => _endPress() : null,
           onPointerCancel: enabled ? (_) => _cancelPress() : null,
           child: InkWell(
-            borderRadius: BorderRadius.circular(9),
+            borderRadius: BorderRadius.circular(_keyRadius),
             onTap: enabled ? () {} : null,
             child: widget.child,
           ),
@@ -1156,17 +1168,8 @@ class _ToggleKey extends StatelessWidget {
 
   @override
   Widget build(BuildContext context) {
-    final accent = palette.accentFor(brightness);
-    final line = palette.hairlineFor(brightness);
-    final keyEdge = palette.keyEdgeFor(brightness);
-    final background = selected
-        ? Color.alphaBlend(
-            accent.withValues(alpha: 0.12),
-            palette.keyActiveFor(brightness),
-          )
-        : palette.keyBackgroundFor(brightness);
     return _KeySurface(
-      color: background,
+      color: _keycapColor(palette, brightness, selected: selected),
       onPressed: onPressed,
       child: AnimatedContainer(
         duration: const Duration(milliseconds: 120),
@@ -1176,29 +1179,13 @@ class _ToggleKey extends StatelessWidget {
           horizontal: _textKeyHorizontalPadding,
         ),
         alignment: Alignment.center,
-        decoration: BoxDecoration(
-          color: background,
-          borderRadius: BorderRadius.circular(9),
-          border: Border.all(color: selected ? accent : line),
-          boxShadow: [
-            BoxShadow(
-              color: selected ? accent : keyEdge,
-              offset: const Offset(0, 1),
-              blurRadius: 0,
-            ),
-          ],
-        ),
+        decoration: _keycapDecoration(palette, brightness, selected: selected),
         child: Text(
           label,
           maxLines: 1,
           overflow: TextOverflow.ellipsis,
           softWrap: false,
-          style: TextStyle(
-            color: selected ? accent : palette.foregroundFor(brightness),
-            fontSize: 12.5,
-            fontWeight: FontWeight.w800,
-            letterSpacing: 0.4,
-          ),
+          style: _keycapLabelStyle(palette, brightness, selected: selected),
         ),
       ),
     );
@@ -1231,30 +1218,14 @@ class _MenuKey<T> extends StatelessWidget {
         onSelected: onSelected,
         itemBuilder: (context) => items,
         child: Container(
-          height: 36,
-          constraints: const BoxConstraints(minWidth: 44),
-          padding: const EdgeInsets.symmetric(horizontal: 10),
+          height: _keyHeight,
+          constraints: const BoxConstraints(minWidth: _textKeyMinWidth),
+          padding: const EdgeInsets.symmetric(
+            horizontal: _textKeyHorizontalPadding,
+          ),
           alignment: Alignment.center,
-          decoration: BoxDecoration(
-            color: palette.keyBackgroundFor(brightness),
-            borderRadius: BorderRadius.circular(9),
-            border: Border.all(color: palette.hairlineFor(brightness)),
-            boxShadow: [
-              BoxShadow(
-                color: palette.keyEdgeFor(brightness),
-                offset: const Offset(0, 1),
-                blurRadius: 0,
-              ),
-            ],
-          ),
-          child: Text(
-            label,
-            style: TextStyle(
-              color: palette.foregroundFor(brightness),
-              fontSize: 12.5,
-              fontWeight: FontWeight.w800,
-            ),
-          ),
+          decoration: _keycapDecoration(palette, brightness),
+          child: Text(label, style: _keycapLabelStyle(palette, brightness)),
         ),
       ),
     );
@@ -1363,33 +1334,18 @@ class _MuxerMenuKeyState extends State<_MuxerMenuKey> {
             label: widget.tooltip,
             child: Container(
               height: _keyHeight,
-              constraints: const BoxConstraints(minWidth: 44),
-              padding: const EdgeInsets.symmetric(horizontal: 10),
-              alignment: Alignment.center,
-              decoration: BoxDecoration(
-                color: widget.palette.keyBackgroundFor(widget.brightness),
-                borderRadius: BorderRadius.circular(9),
-                border: Border.all(
-                  color: widget.palette.hairlineFor(widget.brightness),
-                ),
-                boxShadow: [
-                  BoxShadow(
-                    color: widget.palette.keyEdgeFor(widget.brightness),
-                    offset: const Offset(0, 1),
-                    blurRadius: 0,
-                  ),
-                ],
+              constraints: const BoxConstraints(minWidth: _textKeyMinWidth),
+              padding: const EdgeInsets.symmetric(
+                horizontal: _textKeyHorizontalPadding,
               ),
+              alignment: Alignment.center,
+              decoration: _keycapDecoration(widget.palette, widget.brightness),
               child: Text(
                 widget.label,
                 maxLines: 1,
                 overflow: TextOverflow.ellipsis,
                 softWrap: false,
-                style: TextStyle(
-                  color: widget.palette.foregroundFor(widget.brightness),
-                  fontSize: 12.5,
-                  fontWeight: FontWeight.w800,
-                ),
+                style: _keycapLabelStyle(widget.palette, widget.brightness),
               ),
             ),
           ),
@@ -1427,10 +1383,7 @@ class _MuxerMenuKeyState extends State<_MuxerMenuKey> {
       _muxerPopoverMargin,
       size.width - width - _muxerPopoverMargin,
     );
-    final left = (keyCenterX - width / 2).clamp(
-      _muxerPopoverMargin,
-      maxLeft,
-    );
+    final left = (keyCenterX - width / 2).clamp(_muxerPopoverMargin, maxLeft);
     final bottom = math.max(
       _muxerPopoverMargin,
       size.height - barTop + _muxerPopoverGap,
@@ -1545,7 +1498,7 @@ class _MuxerPopover extends StatelessWidget {
             style: TextStyle(
               color: palette.foregroundFor(brightness),
               fontSize: 12.5,
-              fontWeight: FontWeight.w800,
+              fontWeight: FontWeight.w600,
               letterSpacing: 0.3,
             ),
           ),
@@ -1568,7 +1521,7 @@ class _MuxerPopover extends StatelessWidget {
                   style: TextStyle(
                     color: palette.accentFor(brightness),
                     fontSize: 12,
-                    fontWeight: FontWeight.w800,
+                    fontWeight: FontWeight.w600,
                   ),
                 ),
               ),

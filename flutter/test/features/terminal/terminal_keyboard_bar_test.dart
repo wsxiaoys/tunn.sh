@@ -76,9 +76,8 @@ void main() {
       expect(find.text(label), findsOneWidget, reason: label);
     }
 
-    // Paste rides at the end of the collapsed strip: on a narrow phone it sits
-    // behind the fade mask until the strip is scrolled, which is the point of
-    // the mask — overflow is hinted, never hard-clipped.
+    // Paste rides further along the collapsed strip: on a narrow phone it is
+    // cut by the dock's divider until the strip is scrolled.
     await tester.scrollUntilVisible(
       find.byIcon(Icons.content_paste_rounded),
       120,
@@ -94,7 +93,14 @@ void main() {
     }
     expect(arrowIcon(Icons.keyboard_arrow_up_rounded), findsNothing);
 
-    // The far-right pinned control is the distinct double-chevron toggle.
+    // The strip never fades its keycaps, and the far-right toggle lives in its
+    // own dock beside the strip rather than on top of it.
+    expect(find.byType(ShaderMask), findsNothing);
+    final stripRect = tester.getRect(find.byType(Scrollable));
+    final toggleRect = tester.getRect(find.byKey(keyboardBarToggleKey));
+    expect(toggleRect.left, greaterThanOrEqualTo(stripRect.right));
+
+    // The toggle is the distinct double-chevron, not a keycap.
     expect(find.byKey(keyboardBarToggleKey), findsOneWidget);
     expect(find.byTooltip('Expand keys'), findsOneWidget);
     expect(
@@ -170,6 +176,25 @@ void main() {
     // The pad is pinned to the right-hand edge of the bar.
     final barRect = tester.getRect(find.byType(TerminalKeyboardBar));
     expect(right.dx, greaterThan(barRect.center.dx));
+
+    // The main row is unchanged by expanding: Esc / Tab stay on the bottom
+    // row, level with the pad's Left / Down / Right, and the symbols row holds
+    // only the symbols.
+    expect((tester.getCenter(find.text('Esc')).dy - down.dy).abs(),
+        lessThan(0.5));
+    expect(
+      find.descendant(
+        of: find.byKey(keyboardBarSymbolsKey),
+        matching: find.text('Esc'),
+      ),
+      findsNothing,
+    );
+
+    // The toggle stays in the dock's top-right corner, in the same column it
+    // had while collapsed, beside Up rather than over any key.
+    final toggle = tester.getRect(find.byKey(keyboardBarToggleKey));
+    expect((toggle.center.dy - up.dy).abs(), lessThan(0.5));
+    expect(toggle.left, greaterThan(up.dx));
 
     // Tapping again folds it back to one row.
     await tester.tap(find.byKey(keyboardBarToggleKey));
