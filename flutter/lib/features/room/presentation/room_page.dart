@@ -640,10 +640,10 @@ class _NodeStatusIndicator extends StatelessWidget {
         clipBehavior: Clip.none,
         children: [
           if (sessionLive)
-            TunnIconWell(
-              key: const ValueKey('node-session-badge'),
+            const TunnIconWell(
+              key: ValueKey('node-session-badge'),
               tint: _online,
-              child: const Icon(
+              child: Icon(
                 Icons.terminal_rounded,
                 size: 20,
                 color: _online,
