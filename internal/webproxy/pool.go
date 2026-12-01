@@ -3,6 +3,7 @@ package webproxy
 import (
 	"bytes"
 	"context"
+	"errors"
 	"fmt"
 	"io"
 	"net"
@@ -11,6 +12,8 @@ import (
 	"strings"
 	"sync"
 	"time"
+
+	"tunn.sh/internal/netmon"
 )
 
 const (
@@ -56,12 +59,30 @@ func (e *DialError) Error() string {
 
 func (e *DialError) Unwrap() error { return e.Err }
 
+// netWatch is the slice of netmon.Watcher the pool drives, so a test can
+// substitute a controllable source of change events.
+type netWatch interface {
+	Start(ctx context.Context)
+	Stop()
+	Changes() <-chan netmon.Change
+}
+
+// newWebNetWatch builds the network watcher for a pool. Tests replace it to
+// inject a fake.
+var newWebNetWatch = func() netWatch { return netmon.New(netmon.Config{}) }
+
 // pool keeps one `ssh -N -D` backend per node, spawning lazily, deduplicating
 // concurrent cold starts, reaping idle children, and respawning after a crash.
 type pool struct {
 	idle  time.Duration
 	spawn spawnFunc
 	logf  func(format string, args ...any)
+
+	// watch reports userspace network changes (a Wi-Fi switch, a wake from
+	// sleep); each event flushes idle backends so the next request spawns a
+	// fresh `ssh -N -D` on the new network instead of reusing a half-open one.
+	watch     netWatch
+	watchStop context.CancelFunc
 
 	mu      sync.Mutex
 	nodes   map[string]*nodeBackend
@@ -78,6 +99,7 @@ func newPool(idle time.Duration, spawn spawnFunc, logf func(string, ...any)) *po
 		stop:  make(chan struct{}),
 	}
 	go p.reapLoop()
+	p.startNetWatch()
 	return p
 }
 
@@ -118,19 +140,76 @@ func (b *nodeBackend) stderrSnapshot() string {
 	return b.stderr
 }
 
-// dial opens a connection to 127.0.0.1:port on the target node, routed through
-// that node's pooled SOCKS5 listener.
+// dial opens a connection to localhost:port on the target node, routed through
+// that node's pooled SOCKS5 listener. A failure that is not the target port
+// refusing the connection (a stale or half-open child, an ssh transport that
+// died while the laptop slept) evicts the backend and retries once on a fresh
+// spawn; a connection refusal is definitive — nothing is listening on the node
+// — and is returned as-is.
 func (p *pool) dial(ctx context.Context, node string, port int) (net.Conn, error) {
-	b, err := p.acquire(ctx, node)
+	conn, b, err := p.dialBackend(ctx, node, port)
+	if err == nil {
+		return conn, nil
+	}
+	if b == nil || !retryableDialErr(ctx, err) {
+		return nil, err
+	}
+	p.logf("webproxy: node %s backend dial failed (%v); evicting and retrying once", node, err)
+	p.evict(b)
+	conn, _, err = p.dialBackend(ctx, node, port)
 	if err != nil {
 		return nil, err
 	}
-	conn, err := socks5Dial(ctx, b.socksAddr(), "127.0.0.1", port)
+	return conn, nil
+}
+
+// dialBackend runs one acquire + handshake attempt, returning the backend used
+// (even on handshake failure) so the caller can evict it.
+func (p *pool) dialBackend(ctx context.Context, node string, port int) (net.Conn, *nodeBackend, error) {
+	b, err := p.acquire(ctx, node)
+	if err != nil {
+		return nil, nil, err
+	}
+	conn, err := socks5Dial(ctx, b.socksAddr(), "localhost", port)
 	if err != nil {
 		p.release(b)
-		return nil, &DialError{Node: node, Stderr: b.stderrSnapshot(), Err: err}
+		return nil, b, &DialError{Node: node, Stderr: b.stderrSnapshot(), Err: err}
 	}
-	return &poolConn{Conn: conn, pool: p, backend: b}, nil
+	return &poolConn{Conn: conn, pool: p, backend: b}, b, nil
+}
+
+// retryableDialErr reports whether a failed handshake through a live backend
+// warrants evicting it and retrying: not a definitive connection refusal (the
+// target port is simply not listening on the node) and not a cancelled context.
+func retryableDialErr(ctx context.Context, err error) bool {
+	if ctx.Err() != nil {
+		return false
+	}
+	var re *ReplyError
+	if errors.As(err, &re) && re.Rep == socks5RepConnRefused {
+		return false
+	}
+	return true
+}
+
+// evict removes b from the pool (if it is still the current backend for its
+// node) and kills its child, so the next request spawns a fresh one.
+func (p *pool) evict(b *nodeBackend) {
+	if b == nil {
+		return
+	}
+	p.mu.Lock()
+	if p.nodes[b.node] == b {
+		delete(p.nodes, b.node)
+	}
+	p.mu.Unlock()
+	b.mu.Lock()
+	b.dead = true
+	proc := b.proc
+	b.mu.Unlock()
+	if proc != nil {
+		_ = proc.Kill()
+	}
 }
 
 // acquire returns a ready backend for node with one use registered, spawning it
@@ -250,6 +329,61 @@ func (p *pool) monitor(b *nodeBackend, exit <-chan error) {
 	b.mu.Unlock()
 }
 
+// startNetWatch begins delivering network-change events to the pool. Each event
+// flushes the idle backends so the next request respawns on the new network.
+func (p *pool) startNetWatch() {
+	p.watch = newWebNetWatch()
+	ctx, cancel := context.WithCancel(context.Background())
+	p.watchStop = cancel
+	p.watch.Start(ctx)
+	go func() {
+		for {
+			select {
+			case <-ctx.Done():
+				return
+			case <-p.watch.Changes():
+				p.flushIdleBackends()
+			}
+		}
+	}()
+}
+
+// flushIdleBackends evicts and kills every idle (started, no active
+// connection) backend, leaving in-flight ones untouched. It runs on a
+// userspace network change or a wake from sleep, so a browser request right
+// after a Wi-Fi switch spawns a fresh `ssh -N -D` instead of reusing a
+// half-open child that would hang for the ssh dead window.
+func (p *pool) flushIdleBackends() {
+	var kill []*nodeBackend
+	p.mu.Lock()
+	for name, b := range p.nodes {
+		if !b.started() {
+			continue
+		}
+		b.mu.Lock()
+		idle := b.active == 0 && !b.dead
+		if idle {
+			b.dead = true
+		}
+		b.mu.Unlock()
+		if idle {
+			delete(p.nodes, name)
+			kill = append(kill, b)
+		}
+	}
+	p.mu.Unlock()
+
+	for _, b := range kill {
+		p.logf("webproxy: network change: dropping idle ssh backend for node %s", b.node)
+		b.mu.Lock()
+		proc := b.proc
+		b.mu.Unlock()
+		if proc != nil {
+			_ = proc.Kill()
+		}
+	}
+}
+
 // reapLoop periodically evicts idle node children.
 func (p *pool) reapLoop() {
 	tick := p.idle / 4
@@ -304,7 +438,8 @@ func (p *pool) reap() {
 	}
 }
 
-// close terminates every pooled child and stops the reaper.
+// close terminates every pooled child and stops the reaper and the network
+// watcher.
 func (p *pool) close() {
 	p.mu.Lock()
 	if p.closing {
@@ -325,6 +460,12 @@ func (p *pool) close() {
 	}
 	p.mu.Unlock()
 
+	if p.watchStop != nil {
+		p.watchStop()
+	}
+	if p.watch != nil {
+		p.watch.Stop()
+	}
 	for _, pr := range procs {
 		_ = pr.Kill()
 	}
