@@ -1,4 +1,5 @@
 import 'dart:async';
+import 'dart:math' as math;
 
 import 'package:conduit/core/presentation/tunn_brand.dart';
 import 'package:conduit/core/theme/app_palette.dart';
@@ -533,6 +534,8 @@ class _BrowserPageState extends State<BrowserPage>
         detectedManifest: workspace.detectedManifest,
         savedApp: workspace.findAppForUrl(workspace.url),
         standalone: workspace.activeStandalone,
+        pageTitle: workspace.hasPage ? workspace.title : '',
+        pageUrl: workspace.hasPage ? workspace.url : '',
       ),
     );
     if (!mounted || action == null) {
@@ -972,7 +975,15 @@ class _BrowserPageState extends State<BrowserPage>
                           ? workspace.progress
                           : null,
                     )
-                  : null,
+                  // At rest the strip is the top chrome's hairline edge, the
+                  // mirror of the bottom toolbar's.
+                  : Align(
+                      alignment: Alignment.bottomCenter,
+                      child: Divider(
+                        height: 1,
+                        color: Theme.of(context).colorScheme.outlineVariant,
+                      ),
+                    ),
             ),
           ),
         ),
@@ -1119,96 +1130,114 @@ class _BrowserPageState extends State<BrowserPage>
     final apps = widget.workspace.apps;
     final bookmarks = widget.workspace.bookmarks;
     final recents = widget.workspace.recentUrls;
+    final muted = theme.colorScheme.onSurfaceVariant;
+    Widget emptyHint(String text) => Padding(
+      padding: const EdgeInsets.symmetric(vertical: TunnSpace.xs),
+      child: Text(
+        text,
+        style: theme.textTheme.bodyMedium?.copyWith(color: muted),
+      ),
+    );
+    // Every section is the same unit: a fixed-height header, a 12pt gap, its
+    // rows 8pt apart, then 24pt to the next header.
+    List<Widget> section({
+      required String label,
+      Widget? action,
+      required List<Widget> rows,
+    }) => [
+      TunnSectionHeader(label: TunnSectionLabel(label), action: action),
+      const SizedBox(height: TunnSpace.md),
+      for (var i = 0; i < rows.length; i++) ...[
+        if (i > 0) const SizedBox(height: TunnSpace.sm),
+        rows[i],
+      ],
+      const SizedBox(height: TunnSpace.xl),
+    ];
     return ColoredBox(
       key: const ValueKey('browser-home-surface'),
       color: theme.scaffoldBackgroundColor,
       child: ListView(
-        padding: const EdgeInsets.fromLTRB(18, 16, 18, 32),
-      children: [
-        if (apps.isNotEmpty) ...[
-          const TunnSectionLabel('Apps'),
-          const SizedBox(height: 12),
-          _AppsGrid(
-            apps: apps,
-            onOpen: _openAppFromHome,
-            onLongPress: (app) => unawaited(_showAppActions(app)),
-          ),
-          const SizedBox(height: 22),
-        ],
-        if (bookmarks.isNotEmpty) ...[
-          const TunnSectionLabel('Bookmarks'),
-          const SizedBox(height: 10),
-          for (final bookmark in bookmarks) ...[
-            _BookmarkTile(
-              bookmark: bookmark,
-              onTap: () => _openUrlFromHome(bookmark.url),
-              onRename: () => unawaited(_renameBookmark(bookmark)),
-              onRemove: () =>
-                  unawaited(widget.workspace.removeBookmark(bookmark.url)),
-            ),
-            const SizedBox(height: 8),
-          ],
-          const SizedBox(height: 20),
-        ],
-        const TunnSectionLabel('Nodes'),
-        const SizedBox(height: 10),
-        if (nodes.isEmpty)
-          Text(
-            'No nodes are online in this room yet.',
-            style: theme.textTheme.bodyMedium?.copyWith(
-              color: theme.colorScheme.onSurfaceVariant,
-            ),
-          )
-        else
-          for (final node in nodes) ...[
-            _NodeLaunchTile(
-              node: node,
-              onTap: () => unawaited(_launchNode(node)),
-            ),
-            const SizedBox(height: 8),
-          ],
-        const SizedBox(height: 20),
-        Row(
-          children: [
-            const TunnSectionLabel('Recent'),
-            const Spacer(),
-            if (recents.isNotEmpty)
-              TextButton(
-                onPressed: () => unawaited(widget.workspace.clearRecents()),
-                // A compact button keeps the `Recent` header the same height as
-                // the `Bookmarks` / `Nodes` labels, so the section spacing
-                // above and below stays even. Clearing the history is a
-                // secondary, destructive action, so it is muted rather than
-                // accented.
-                style: TextButton.styleFrom(
-                  foregroundColor: theme.colorScheme.onSurfaceVariant,
-                  visualDensity: VisualDensity.compact,
-                  tapTargetSize: MaterialTapTargetSize.shrinkWrap,
-                  minimumSize: Size.zero,
-                  padding: const EdgeInsets.symmetric(horizontal: 8),
-                ),
-                child: const Text('Clear'),
-              ),
-          ],
+        padding: const EdgeInsets.fromLTRB(
+          TunnSpace.lg,
+          TunnSpace.lg,
+          TunnSpace.lg,
+          TunnSpace.xxl,
         ),
-        const SizedBox(height: 10),
-        if (recents.isEmpty)
-          Text(
-            'Nothing yet — type an address above or pick a node.',
-            style: theme.textTheme.bodyMedium?.copyWith(
-              color: theme.colorScheme.onSurfaceVariant,
+        children: [
+          if (apps.isNotEmpty)
+            ...section(
+              label: 'Apps',
+              rows: [
+                _AppsGrid(
+                  apps: apps,
+                  onOpen: _openAppFromHome,
+                  onLongPress: (app) => unawaited(_showAppActions(app)),
+                ),
+              ],
             ),
-          )
-        else
-          for (final url in recents) ...[
-            _RecentTile(
-              url: url,
-              onTap: () => _openUrlFromHome(url),
-              onRemove: () => unawaited(widget.workspace.removeRecent(url)),
+          if (bookmarks.isNotEmpty)
+            ...section(
+              label: 'Bookmarks',
+              rows: [
+                for (final bookmark in bookmarks)
+                  _BookmarkTile(
+                    bookmark: bookmark,
+                    onTap: () => _openUrlFromHome(bookmark.url),
+                    onRename: () => unawaited(_renameBookmark(bookmark)),
+                    onRemove: () => unawaited(
+                      widget.workspace.removeBookmark(bookmark.url),
+                    ),
+                  ),
+              ],
             ),
-            const SizedBox(height: 8),
-          ],
-      ],
+          ...section(
+            label: 'Nodes',
+            rows: [
+              if (nodes.isEmpty)
+                emptyHint('No nodes are online in this room yet.')
+              else
+                for (final node in nodes)
+                  _NodeLaunchTile(
+                    node: node,
+                    onTap: () => unawaited(_launchNode(node)),
+                  ),
+            ],
+          ),
+          ...section(
+            label: 'Recent',
+            action: recents.isEmpty
+                ? null
+                : TextButton(
+                    onPressed: () =>
+                        unawaited(widget.workspace.clearRecents()),
+                    // Clearing the history is a secondary, destructive bulk
+                    // action, so it is muted rather than accented, and compact
+                    // so the header keeps its fixed height.
+                    style: TextButton.styleFrom(
+                      foregroundColor: muted,
+                      visualDensity: VisualDensity.compact,
+                      tapTargetSize: MaterialTapTargetSize.shrinkWrap,
+                      minimumSize: Size.zero,
+                      padding: const EdgeInsets.symmetric(
+                        horizontal: TunnSpace.sm,
+                      ),
+                    ),
+                    child: const Text('Clear'),
+                  ),
+            rows: [
+              if (recents.isEmpty)
+                emptyHint('Nothing yet — type an address above or pick a node.')
+              else
+                for (final url in recents)
+                  _RecentTile(
+                    url: url,
+                    onTap: () => _openUrlFromHome(url),
+                    onRemove: () =>
+                        unawaited(widget.workspace.removeRecent(url)),
+                  ),
+            ],
+          ),
+        ],
       ),
     );
   }
@@ -1335,43 +1364,33 @@ class _BrowserPageState extends State<BrowserPage>
           _switchAdjacentTab(-1);
         }
       },
-      child: BottomAppBar(
-        height: 56,
-        padding: EdgeInsets.zero,
-        child: Row(
-          children: [
-            const SizedBox(width: 4),
-            IconButton(
-              tooltip: 'Back',
-              icon: const Icon(Icons.arrow_back_ios_new_rounded),
-              onPressed: workspace.canGoBack
-                  ? () => unawaited(workspace.activeTab!.goBack())
-                  : null,
-            ),
-            IconButton(
-              tooltip: 'Forward',
-              icon: const Icon(Icons.arrow_forward_ios_rounded),
-              onPressed: workspace.canGoForward
-                  ? () => unawaited(workspace.activeTab!.goForward())
-                  : null,
-            ),
-            _TabCountButton(
-              count: workspace.tabCount,
-              onPressed: () => unawaited(_openTabSwitcher()),
-            ),
-            const Spacer(),
-            _HomeButton(
-              active: _homeShowing,
-              onPressed: _toggleHome,
-            ),
-            IconButton(
-              tooltip: 'More',
-              icon: const Icon(Icons.more_vert_rounded),
-              onPressed: () => unawaited(_openPageActions()),
-            ),
-            const SizedBox(width: 8),
-          ],
-        ),
+      child: _BrowserToolbar(
+        slots: [
+          _ToolbarIconButton(
+            tooltip: 'Back',
+            icon: Icons.arrow_back_ios_new_rounded,
+            onPressed: workspace.canGoBack
+                ? () => unawaited(workspace.activeTab!.goBack())
+                : null,
+          ),
+          _ToolbarIconButton(
+            tooltip: 'Forward',
+            icon: Icons.arrow_forward_ios_rounded,
+            onPressed: workspace.canGoForward
+                ? () => unawaited(workspace.activeTab!.goForward())
+                : null,
+          ),
+          _HomeButton(active: _homeShowing, onPressed: _toggleHome),
+          _TabCountButton(
+            count: workspace.tabCount,
+            onPressed: () => unawaited(_openTabSwitcher()),
+          ),
+          _ToolbarIconButton(
+            tooltip: 'More',
+            icon: Icons.more_horiz_rounded,
+            onPressed: () => unawaited(_openPageActions()),
+          ),
+        ],
       ),
     );
   }
@@ -1403,7 +1422,14 @@ class _PageActionsSheet extends StatelessWidget {
     required this.detectedManifest,
     required this.savedApp,
     required this.standalone,
+    required this.pageTitle,
+    required this.pageUrl,
   });
+
+  /// The active page's title and URL, named in the sheet's header so the
+  /// actions say which page they act on (both empty without a page).
+  final String pageTitle;
+  final String pageUrl;
 
   /// Whether there is a non-empty URL to copy.
   final bool canCopyUrl;
@@ -1440,136 +1466,107 @@ class _PageActionsSheet extends StatelessWidget {
   @override
   Widget build(BuildContext context) {
     final theme = Theme.of(context);
-    final danger = theme.colorScheme.error;
     final accent = theme.colorScheme.primary;
     final saved = savedApp;
-    return SafeArea(
-      child: SingleChildScrollView(
-        child: Column(
-          mainAxisSize: MainAxisSize.min,
-          crossAxisAlignment: CrossAxisAlignment.stretch,
-          children: [
-            // The `Add App` / `App saved` row leads the sheet: a page that
-            // declared a manifest is badged with its name, so it is the obvious
-            // one-tap action.
-            ListTile(
-            key: const ValueKey('page-action-add-app'),
-            enabled: canUsePage,
-            leading: Icon(
-              saved != null
-                  ? Icons.check_circle_rounded
-                  : Icons.add_to_home_screen_rounded,
-              color: saved != null ? accent : null,
-            ),
-            title: Text(saved != null ? 'App saved' : 'Add App'),
-            subtitle: saved != null
-                ? Text(
-                    saved.name,
-                    maxLines: 1,
-                    overflow: TextOverflow.ellipsis,
-                    style: theme.textTheme.bodySmall?.copyWith(
-                      color: theme.colorScheme.onSurfaceVariant,
-                    ),
-                  )
-                : detectedManifest != null
-                ? Text(
-                    'Detected: $_manifestLabel',
-                    maxLines: 1,
-                    overflow: TextOverflow.ellipsis,
-                    style: theme.textTheme.bodySmall?.copyWith(
-                      color: accent,
-                    ),
-                  )
-                : null,
-            trailing: detectedManifest != null && saved == null
-                ? Icon(Icons.auto_awesome_rounded, size: 18, color: accent)
-                : null,
-            onTap: canUsePage
-                ? () => Navigator.of(context).pop(_PageAction.addApp)
-                : null,
-          ),
-          const Divider(
-            key: ValueKey('page-actions-app-divider'),
-            height: 1,
-            indent: 16,
-            endIndent: 16,
-          ),
-          ListTile(
-            enabled: canUsePage,
-            leading: const Icon(Icons.link_rounded),
-            title: const Text('Copy URL'),
-            onTap: canCopyUrl
-                ? () => Navigator.of(context).pop(_PageAction.copyUrl)
-                : null,
-          ),
-          ListTile(
-            enabled: canUsePage,
-            leading: const Icon(Icons.search_rounded),
-            title: const Text('Find in page'),
-            onTap: canUsePage
-                ? () => Navigator.of(context).pop(_PageAction.findInPage)
-                : null,
-          ),
-          ListTile(
-            enabled: canUsePage,
-            leading: const Icon(Icons.text_fields_rounded),
-            title: const Text('Page zoom'),
-            trailing: _ZoomStepper(
-              label: _zoomLabel,
-              canReset: canUsePage,
-              canZoomIn: canUsePage && canZoomIn,
-              canZoomOut: canUsePage && canZoomOut,
-              onZoomOut: () => Navigator.of(context).pop(_PageAction.zoomOut),
-              onReset: () => Navigator.of(context).pop(_PageAction.resetZoom),
-              onZoomIn: () => Navigator.of(context).pop(_PageAction.zoomIn),
-            ),
-            onTap: canUsePage
-                ? () => Navigator.of(context).pop(_PageAction.resetZoom)
-                : null,
-          ),
-          ListTile(
-            key: const ValueKey('page-action-standalone'),
-            enabled: canUsePage,
-            leading: Icon(
-              standalone
-                  ? Icons.fullscreen_exit_rounded
-                  : Icons.fullscreen_rounded,
-            ),
-            title: Text(
-              standalone ? 'Exit standalone mode' : 'Standalone full-screen',
-            ),
-            onTap: canUsePage
-                ? () =>
-                      Navigator.of(context).pop(_PageAction.toggleStandalone)
-                : null,
-          ),
-          const Divider(
-            key: ValueKey('page-actions-divider'),
-            height: 1,
-            indent: 16,
-            endIndent: 16,
-          ),
-          ListTile(
-            leading: Icon(Icons.delete_outline_rounded, color: danger),
-            title: Text(
-              'Clear site data',
-              key: const ValueKey('clear-site-data-label'),
-              style: TextStyle(color: danger),
-            ),
-            onTap: () => Navigator.of(context).pop(_PageAction.clearSiteData),
-          ),
-          const SizedBox(height: 8),
-        ],
+    final pageLabel = pageTitle.isNotEmpty
+        ? pageTitle
+        : (browserHostOf(pageUrl) ?? 'No page open');
+    return _SheetBody(
+      scrollable: true,
+      children: [
+        _SheetHeader(
+          leading: TunnIconWell.icon(Icons.language_rounded),
+          title: pageLabel,
+          subtitle: pageUrl.isEmpty ? null : formatBrowserDisplayUrl(pageUrl),
         ),
-      ),
+        // The `Add App` / `App saved` row leads the sheet: a page that declared
+        // a manifest is badged with its name, so it is the obvious one-tap
+        // action.
+        _SheetActionTile(
+          key: const ValueKey('page-action-add-app'),
+          enabled: canUsePage,
+          icon: saved != null
+              ? Icons.check_circle_rounded
+              : Icons.add_to_home_screen_rounded,
+          iconColor: saved != null ? accent : null,
+          label: saved != null ? 'App saved' : 'Add App',
+          subtitle: saved != null
+              ? Text(saved.name, maxLines: 1, overflow: TextOverflow.ellipsis)
+              : detectedManifest != null
+              ? Text(
+                  'Detected: $_manifestLabel',
+                  maxLines: 1,
+                  overflow: TextOverflow.ellipsis,
+                  style: theme.textTheme.bodySmall?.copyWith(color: accent),
+                )
+              : null,
+          trailing: detectedManifest != null && saved == null
+              ? Icon(Icons.auto_awesome_rounded, size: 18, color: accent)
+              : null,
+          onTap: canUsePage
+              ? () => Navigator.of(context).pop(_PageAction.addApp)
+              : null,
+        ),
+        const _SheetDivider(key: ValueKey('page-actions-app-divider')),
+        _SheetActionTile(
+          enabled: canUsePage,
+          icon: Icons.link_rounded,
+          label: 'Copy URL',
+          onTap: canCopyUrl
+              ? () => Navigator.of(context).pop(_PageAction.copyUrl)
+              : null,
+        ),
+        _SheetActionTile(
+          enabled: canUsePage,
+          icon: Icons.search_rounded,
+          label: 'Find in page',
+          onTap: canUsePage
+              ? () => Navigator.of(context).pop(_PageAction.findInPage)
+              : null,
+        ),
+        _SheetActionTile(
+          enabled: canUsePage,
+          icon: Icons.text_fields_rounded,
+          label: 'Page zoom',
+          trailing: _ZoomStepper(
+            label: _zoomLabel,
+            canReset: canUsePage,
+            canZoomIn: canUsePage && canZoomIn,
+            canZoomOut: canUsePage && canZoomOut,
+            onZoomOut: () => Navigator.of(context).pop(_PageAction.zoomOut),
+            onReset: () => Navigator.of(context).pop(_PageAction.resetZoom),
+            onZoomIn: () => Navigator.of(context).pop(_PageAction.zoomIn),
+          ),
+          onTap: canUsePage
+              ? () => Navigator.of(context).pop(_PageAction.resetZoom)
+              : null,
+        ),
+        _SheetActionTile(
+          key: const ValueKey('page-action-standalone'),
+          enabled: canUsePage,
+          icon: standalone
+              ? Icons.fullscreen_exit_rounded
+              : Icons.fullscreen_rounded,
+          label: standalone ? 'Exit standalone mode' : 'Standalone full-screen',
+          onTap: canUsePage
+              ? () => Navigator.of(context).pop(_PageAction.toggleStandalone)
+              : null,
+        ),
+        const _SheetDivider(key: ValueKey('page-actions-divider')),
+        _SheetActionTile(
+          icon: Icons.delete_outline_rounded,
+          label: 'Clear site data',
+          labelKey: const ValueKey('clear-site-data-label'),
+          destructive: true,
+          onTap: () => Navigator.of(context).pop(_PageAction.clearSiteData),
+        ),
+      ],
     );
   }
 }
 
-/// The `A− / 100% / A+` page-zoom stepper: a bounded, bordered pill of two
-/// round 40×40 controls around a compact percentage, so the zoom controls read
-/// as buttons with comfortable touch targets rather than unbounded floating
-/// text. The percentage stays legible without competing with the buttons.
+/// The `A− / 100% / A+` page-zoom stepper: one bounded capsule holding two
+/// 40×40 controls around a compact, tappable percentage (which resets to 100%).
 class _ZoomStepper extends StatelessWidget {
   const _ZoomStepper({
     required this.label,
@@ -1596,10 +1593,9 @@ class _ZoomStepper extends StatelessWidget {
     final scheme = theme.colorScheme;
     return Container(
       key: const ValueKey('page-zoom-stepper'),
-      padding: const EdgeInsets.all(2),
       decoration: BoxDecoration(
-        color: scheme.surfaceContainerHighest,
-        borderRadius: BorderRadius.circular(999),
+        color: scheme.surfaceContainerLowest,
+        borderRadius: BorderRadius.circular(TunnRadius.control),
         border: Border.all(color: scheme.outlineVariant),
       ),
       child: Row(
@@ -1614,15 +1610,18 @@ class _ZoomStepper extends StatelessWidget {
             key: const ValueKey('page-zoom-reset'),
             onPressed: canReset ? onReset : null,
             style: TextButton.styleFrom(
-              minimumSize: const Size(48, 40),
-              padding: const EdgeInsets.symmetric(horizontal: 8),
+              foregroundColor: scheme.onSurface,
+              minimumSize: const Size(52, 40),
+              padding: const EdgeInsets.symmetric(horizontal: TunnSpace.xs),
               tapTargetSize: MaterialTapTargetSize.shrinkWrap,
               visualDensity: VisualDensity.compact,
             ),
             child: Text(
               label,
               key: const ValueKey('page-zoom-label'),
-              style: theme.textTheme.labelLarge,
+              style: theme.textTheme.labelLarge?.copyWith(
+                fontFeatures: const [FontFeature.tabularFigures()],
+              ),
             ),
           ),
           _ZoomStepButton(
@@ -1663,6 +1662,170 @@ class _ZoomStepButton extends StatelessWidget {
   }
 }
 
+/// The body every browser bottom sheet shares: safe-area aware, a fixed
+/// bottom inset, and (optionally) scrollable for short screens. The theme's
+/// drag handle sits above it, so every sheet has the same grabber.
+class _SheetBody extends StatelessWidget {
+  const _SheetBody({required this.children, this.scrollable = false});
+
+  final List<Widget> children;
+  final bool scrollable;
+
+  @override
+  Widget build(BuildContext context) {
+    final column = Column(
+      mainAxisSize: MainAxisSize.min,
+      crossAxisAlignment: CrossAxisAlignment.stretch,
+      children: [...children, const SizedBox(height: TunnSpace.sm)],
+    );
+    return SafeArea(
+      child: scrollable ? SingleChildScrollView(child: column) : column,
+    );
+  }
+}
+
+/// The header row every browser sheet opens with: an optional leading well
+/// or icon, the title (with an optional muted subtitle) and an optional
+/// compact trailing action.
+class _SheetHeader extends StatelessWidget {
+  const _SheetHeader({
+    required this.title,
+    this.subtitle,
+    this.leading,
+    this.trailing,
+  });
+
+  final String title;
+  final String? subtitle;
+  final Widget? leading;
+  final Widget? trailing;
+
+  @override
+  Widget build(BuildContext context) {
+    final theme = Theme.of(context);
+    final subtitle = this.subtitle;
+    return Padding(
+      padding: EdgeInsets.fromLTRB(
+        TunnSpace.lg,
+        0,
+        trailing == null ? TunnSpace.lg : TunnSpace.sm,
+        TunnSpace.md,
+      ),
+      child: Row(
+        children: [
+          if (leading != null) ...[
+            leading!,
+            const SizedBox(width: TunnSpace.md),
+          ],
+          Expanded(
+            child: Column(
+              mainAxisSize: MainAxisSize.min,
+              crossAxisAlignment: CrossAxisAlignment.start,
+              children: [
+                Text(
+                  title,
+                  maxLines: 1,
+                  overflow: TextOverflow.ellipsis,
+                  style: theme.textTheme.titleMedium,
+                ),
+                if (subtitle != null && subtitle.isNotEmpty)
+                  Text(
+                    subtitle,
+                    maxLines: 1,
+                    overflow: TextOverflow.ellipsis,
+                    style: theme.textTheme.bodySmall?.copyWith(
+                      color: theme.colorScheme.onSurfaceVariant,
+                    ),
+                  ),
+              ],
+            ),
+          ),
+          ?trailing,
+        ],
+      ),
+    );
+  }
+}
+
+/// One action row in a browser sheet: a muted 22pt glyph, a 15pt label, an
+/// optional subtitle and trailing widget, at one row height. [destructive]
+/// tints the glyph and label with the danger colour.
+class _SheetActionTile extends StatelessWidget {
+  const _SheetActionTile({
+    required this.icon,
+    required this.label,
+    required this.onTap,
+    this.enabled = true,
+    this.iconColor,
+    this.subtitle,
+    this.trailing,
+    this.destructive = false,
+    this.labelKey,
+    super.key,
+  });
+
+  final IconData icon;
+  final String label;
+  final VoidCallback? onTap;
+  final bool enabled;
+  final Color? iconColor;
+  final Widget? subtitle;
+  final Widget? trailing;
+  final bool destructive;
+  final Key? labelKey;
+
+  @override
+  Widget build(BuildContext context) {
+    final theme = Theme.of(context);
+    final scheme = theme.colorScheme;
+    final danger = scheme.error;
+    return ListTile(
+      enabled: enabled,
+      minTileHeight: 52,
+      contentPadding: const EdgeInsets.symmetric(horizontal: TunnSpace.lg),
+      horizontalTitleGap: TunnSpace.lg,
+      minLeadingWidth: 24,
+      leading: Icon(
+        icon,
+        size: 22,
+        color: destructive ? danger : (iconColor ?? scheme.onSurfaceVariant),
+      ),
+      title: Text(
+        label,
+        key: labelKey,
+        style: theme.textTheme.bodyLarge?.copyWith(
+          fontSize: 15,
+          color: destructive ? danger : null,
+        ),
+      ),
+      subtitle: subtitle == null
+          ? null
+          : DefaultTextStyle.merge(
+              style: theme.textTheme.bodySmall?.copyWith(
+                color: scheme.onSurfaceVariant,
+              ),
+              child: subtitle!,
+            ),
+      trailing: trailing,
+      onTap: onTap,
+    );
+  }
+}
+
+/// The hairline that separates groups inside a browser sheet, inset to the
+/// rows' content edges.
+class _SheetDivider extends StatelessWidget {
+  const _SheetDivider({super.key});
+
+  @override
+  Widget build(BuildContext context) {
+    return const Padding(
+      padding: EdgeInsets.symmetric(vertical: TunnSpace.xs),
+      child: Divider(height: 1, indent: TunnSpace.lg, endIndent: TunnSpace.lg),
+    );
+  }
+}
+
 /// The inline find-in-page bar: a query field, the `active/total` match counter,
 /// previous/next steppers, and a close button.
 class _FindInPageBar extends StatelessWidget {
@@ -1687,63 +1850,91 @@ class _FindInPageBar extends StatelessWidget {
   @override
   Widget build(BuildContext context) {
     final theme = Theme.of(context);
-    return Material(
-      color: theme.colorScheme.surfaceContainerHighest,
-      elevation: 2,
-      child: Padding(
-        padding: const EdgeInsets.fromLTRB(10, 6, 6, 6),
-        child: Row(
-          children: [
-            Expanded(
-              child: TextField(
-                key: const ValueKey('find-in-page-field'),
-                controller: controller,
-                focusNode: focusNode,
-                autocorrect: false,
-                enableSuggestions: false,
-                textInputAction: TextInputAction.search,
-                onChanged: onChanged,
-                onSubmitted: (_) => onNext(),
-                decoration: const InputDecoration(
-                  isDense: true,
-                  hintText: 'Find in page',
-                  prefixIcon: Icon(Icons.search_rounded, size: 18),
-                  prefixIconConstraints: BoxConstraints(minWidth: 36),
-                  border: OutlineInputBorder(),
+    final scheme = theme.colorScheme;
+    Widget step(String tooltip, IconData icon, VoidCallback onPressed) =>
+        IconButton(
+          tooltip: tooltip,
+          icon: Icon(icon, size: 22),
+          onPressed: onPressed,
+          style: IconButton.styleFrom(
+            fixedSize: const Size.square(40),
+            foregroundColor: scheme.onSurface,
+          ),
+        );
+    // The bar continues the top chrome: the canvas under a hairline, with the
+    // field on the same filled capsule as the address bar.
+    return DecoratedBox(
+      decoration: BoxDecoration(
+        color: theme.scaffoldBackgroundColor,
+        border: Border(bottom: BorderSide(color: scheme.outlineVariant)),
+      ),
+      child: Material(
+        type: MaterialType.transparency,
+        child: Padding(
+          padding: const EdgeInsets.fromLTRB(
+            TunnSpace.md,
+            TunnSpace.sm,
+            TunnSpace.xs,
+            TunnSpace.sm,
+          ),
+          child: Row(
+            children: [
+              Expanded(
+                child: TextField(
+                  key: const ValueKey('find-in-page-field'),
+                  controller: controller,
+                  focusNode: focusNode,
+                  autocorrect: false,
+                  enableSuggestions: false,
+                  textInputAction: TextInputAction.search,
+                  onChanged: onChanged,
+                  onSubmitted: (_) => onNext(),
+                  style: theme.textTheme.bodyLarge?.copyWith(fontSize: 15),
+                  decoration: InputDecoration(
+                    isDense: true,
+                    filled: true,
+                    fillColor: scheme.surfaceContainerHighest,
+                    contentPadding: const EdgeInsets.symmetric(vertical: 10),
+                    hintText: 'Find in page',
+                    prefixIcon: const Icon(Icons.search_rounded, size: 18),
+                    prefixIconConstraints: const BoxConstraints(minWidth: 36),
+                    suffixIcon: Padding(
+                      padding: const EdgeInsets.only(right: TunnSpace.md),
+                      child: Text(
+                        result.label,
+                        key: const ValueKey('find-in-page-counter'),
+                        style: theme.textTheme.labelMedium?.copyWith(
+                          fontFeatures: const [FontFeature.tabularFigures()],
+                        ),
+                      ),
+                    ),
+                    suffixIconConstraints: const BoxConstraints(minWidth: 0),
+                    enabledBorder: OutlineInputBorder(
+                      borderRadius: BorderRadius.circular(TunnRadius.control),
+                      borderSide: BorderSide.none,
+                    ),
+                  ),
                 ),
               ),
-            ),
-            const SizedBox(width: 8),
-            Text(
-              result.label,
-              key: const ValueKey('find-in-page-counter'),
-              style: theme.textTheme.labelLarge,
-            ),
-            IconButton(
-              tooltip: 'Previous match',
-              icon: const Icon(Icons.keyboard_arrow_up_rounded),
-              onPressed: onPrevious,
-            ),
-            IconButton(
-              tooltip: 'Next match',
-              icon: const Icon(Icons.keyboard_arrow_down_rounded),
-              onPressed: onNext,
-            ),
-            IconButton(
-              tooltip: 'Close find',
-              icon: const Icon(Icons.close_rounded),
-              onPressed: onClose,
-            ),
-          ],
+              const SizedBox(width: TunnSpace.xs),
+              step(
+                'Previous match',
+                Icons.keyboard_arrow_up_rounded,
+                onPrevious,
+              ),
+              step('Next match', Icons.keyboard_arrow_down_rounded, onNext),
+              step('Close find', Icons.close_rounded, onClose),
+            ],
+          ),
         ),
       ),
     );
   }
 }
 
-/// The subtle strip shown at the top of the page while the chrome is collapsed.
-/// Tapping it brings the AppBar and the bottom toolbar back, so the chrome is
-/// always restorable — even on a page that cannot scroll.
+/// The small capsule shown at the top of the page while the chrome is
+/// collapsed. Tapping it brings the top bar and the bottom toolbar back, so the
+/// chrome is always restorable — even on a page that cannot scroll.
 class _ChromeRevealStrip extends StatelessWidget {
   const _ChromeRevealStrip({required this.onTap});
 
@@ -1751,30 +1942,26 @@ class _ChromeRevealStrip extends StatelessWidget {
 
   @override
   Widget build(BuildContext context) {
-    final theme = Theme.of(context);
+    final scheme = Theme.of(context).colorScheme;
     return Padding(
-      padding: const EdgeInsets.only(top: 6),
+      padding: const EdgeInsets.only(top: TunnSpace.sm),
       child: Tooltip(
         message: 'Show browser controls',
-        child: InkWell(
-          key: const ValueKey('chrome-reveal-strip'),
-          onTap: onTap,
-          borderRadius: BorderRadius.circular(12),
-          child: Container(
-            width: 46,
-            height: 22,
-            alignment: Alignment.center,
-            decoration: BoxDecoration(
-              color: theme.colorScheme.surfaceContainerHighest.withValues(
-                alpha: 0.85,
+        child: Material(
+          color: scheme.surfaceContainerHighest.withValues(alpha: 0.9),
+          shape: StadiumBorder(side: BorderSide(color: scheme.outlineVariant)),
+          clipBehavior: Clip.antiAlias,
+          child: InkWell(
+            key: const ValueKey('chrome-reveal-strip'),
+            onTap: onTap,
+            child: SizedBox(
+              width: 48,
+              height: 24,
+              child: Icon(
+                Icons.keyboard_arrow_down_rounded,
+                size: 18,
+                color: scheme.onSurfaceVariant,
               ),
-              borderRadius: BorderRadius.circular(12),
-              border: Border.all(color: theme.colorScheme.outlineVariant),
-            ),
-            child: Icon(
-              Icons.keyboard_arrow_down_rounded,
-              size: 18,
-              color: theme.colorScheme.onSurfaceVariant,
             ),
           ),
         ),
@@ -1783,8 +1970,74 @@ class _ChromeRevealStrip extends StatelessWidget {
   }
 }
 
-/// The bottom-bar tab count: a rounded square showing how many tabs are open.
-/// Tapping it opens the [TabSwitcherSheet].
+/// The browser's bottom toolbar: one row of equal slots, each centring a
+/// [_toolbarTarget]-square control, on the canvas under a hairline (the same
+/// surface as the top bar), above the home-indicator inset.
+class _BrowserToolbar extends StatelessWidget {
+  const _BrowserToolbar({required this.slots});
+
+  final List<Widget> slots;
+
+  @override
+  Widget build(BuildContext context) {
+    final theme = Theme.of(context);
+    return DecoratedBox(
+      decoration: BoxDecoration(
+        color: theme.scaffoldBackgroundColor,
+        border: Border(top: BorderSide(color: theme.colorScheme.outlineVariant)),
+      ),
+      child: SafeArea(
+        top: false,
+        child: SizedBox(
+          height: 52,
+          child: Row(
+            children: [
+              for (final slot in slots) Expanded(child: Center(child: slot)),
+            ],
+          ),
+        ),
+      ),
+    );
+  }
+}
+
+/// The square tap target every bottom-toolbar control uses.
+const double _toolbarTarget = 44;
+
+/// The glyph size every bottom-toolbar control uses.
+const double _toolbarGlyph = 22;
+
+/// A plain bottom-toolbar icon control.
+class _ToolbarIconButton extends StatelessWidget {
+  const _ToolbarIconButton({
+    required this.tooltip,
+    required this.icon,
+    required this.onPressed,
+  });
+
+  final String tooltip;
+  final IconData icon;
+  final VoidCallback? onPressed;
+
+  @override
+  Widget build(BuildContext context) {
+    final scheme = Theme.of(context).colorScheme;
+    return IconButton(
+      tooltip: tooltip,
+      icon: Icon(icon, size: _toolbarGlyph),
+      onPressed: onPressed,
+      style: IconButton.styleFrom(
+        fixedSize: const Size.square(_toolbarTarget),
+        foregroundColor: scheme.onSurface,
+        disabledForegroundColor: scheme.onSurface.withValues(alpha: 0.28),
+      ),
+    );
+  }
+}
+
+/// The bottom-bar tab count: a small rounded square outlining the number of
+/// open tabs, drawn at the toolbar's glyph size so it sits level with the icon
+/// controls. Tapping it opens the [TabSwitcherSheet].
 class _TabCountButton extends StatelessWidget {
   const _TabCountButton({required this.count, required this.onPressed});
 
@@ -1794,25 +2047,31 @@ class _TabCountButton extends StatelessWidget {
   @override
   Widget build(BuildContext context) {
     final theme = Theme.of(context);
-    return Padding(
-      padding: const EdgeInsets.symmetric(horizontal: 4),
-      child: Tooltip(
-        message: 'Tabs',
-        child: InkWell(
-          onTap: onPressed,
-          borderRadius: BorderRadius.circular(10),
-          child: Container(
-            width: 34,
-            height: 30,
-            alignment: Alignment.center,
-            decoration: BoxDecoration(
-              border: Border.all(color: theme.colorScheme.outline),
-              borderRadius: BorderRadius.circular(10),
-            ),
-            child: Text(
-              '$count',
-              style: theme.textTheme.labelLarge?.copyWith(
-                fontWeight: FontWeight.w700,
+    final foreground = theme.colorScheme.onSurface;
+    return Tooltip(
+      message: 'Tabs',
+      child: InkResponse(
+        onTap: onPressed,
+        radius: _toolbarTarget / 2,
+        child: SizedBox.square(
+          dimension: _toolbarTarget,
+          child: Center(
+            child: Container(
+              width: _toolbarGlyph,
+              height: _toolbarGlyph,
+              alignment: Alignment.center,
+              decoration: BoxDecoration(
+                border: Border.all(color: foreground, width: 1.6),
+                borderRadius: BorderRadius.circular(6),
+              ),
+              child: Text(
+                count > 99 ? '∞' : '$count',
+                style: theme.textTheme.labelSmall?.copyWith(
+                  color: foreground,
+                  fontWeight: FontWeight.w700,
+                  letterSpacing: 0,
+                  height: 1,
+                ),
               ),
             ),
           ),
@@ -1842,115 +2101,133 @@ class TabSwitcherSheet extends StatelessWidget {
   @override
   Widget build(BuildContext context) {
     final theme = Theme.of(context);
+    final scheme = theme.colorScheme;
     return ListenableBuilder(
       listenable: workspace,
       builder: (context, _) {
         final tabs = workspace.tabs;
         final activeId = workspace.activeTab?.id;
-        return SafeArea(
-          child: Column(
-            mainAxisSize: MainAxisSize.min,
-            crossAxisAlignment: CrossAxisAlignment.stretch,
-            children: [
+        final count = workspace.tabCount;
+        final rowTitle = theme.textTheme.bodyLarge?.copyWith(
+          fontSize: 15,
+          fontWeight: FontWeight.w500,
+        );
+        return _SheetBody(
+          children: [
+            _SheetHeader(
+              title: 'Tabs',
+              subtitle: count == 0 ? null : '$count open',
+              // `Close all` is only meaningful with more than one tab open —
+              // with a single tab the row's own `×` says the same thing — and
+              // it is the destructive bulk action, so it is tinted with the
+              // danger colour rather than the accent.
+              trailing: count > 1
+                  ? TextButton(
+                      key: const ValueKey('close-all-tabs'),
+                      onPressed: () => unawaited(_closeAll(context)),
+                      // Compact; the sheet header's right inset lines the text
+                      // up with the rows' trailing `×` column.
+                      style: TextButton.styleFrom(
+                        foregroundColor: scheme.error,
+                        visualDensity: VisualDensity.compact,
+                        tapTargetSize: MaterialTapTargetSize.shrinkWrap,
+                        minimumSize: Size.zero,
+                        padding: const EdgeInsets.symmetric(
+                          horizontal: TunnSpace.sm,
+                        ),
+                      ),
+                      child: const Text('Close all'),
+                    )
+                  : null,
+            ),
+            if (tabs.isEmpty)
               Padding(
-                padding: const EdgeInsets.fromLTRB(18, 4, 8, 10),
-                child: Row(
-                  children: [
-                    const TunnSectionLabel('Tabs'),
-                    const Spacer(),
-                    // `Close all` is only meaningful with more than one tab
-                    // open — with a single tab the row's own `×` says the same
-                    // thing — and it is the destructive bulk action, so it is
-                    // tinted with the danger colour rather than the accent.
-                    if (workspace.tabCount > 1)
-                      TextButton(
-                        key: const ValueKey('close-all-tabs'),
-                        onPressed: () => unawaited(_closeAll(context)),
-                        // Compact, so the header keeps the label's own height;
-                        // the right inset lines the text up with the rows'
-                        // trailing `×`.
-                        style: TextButton.styleFrom(
-                          foregroundColor: theme.colorScheme.error,
-                          visualDensity: VisualDensity.compact,
-                          tapTargetSize: MaterialTapTargetSize.shrinkWrap,
-                          minimumSize: Size.zero,
-                          padding: const EdgeInsets.symmetric(horizontal: 8),
-                        ),
-                        child: const Text('Close all'),
-                      ),
-                  ],
+                padding: const EdgeInsets.fromLTRB(
+                  TunnSpace.lg,
+                  0,
+                  TunnSpace.lg,
+                  TunnSpace.md,
                 ),
-              ),
-              if (tabs.isEmpty)
-                const Padding(
-                  padding: EdgeInsets.fromLTRB(18, 0, 18, 12),
-                  child: Text('No open tabs.'),
-                )
-              else
-                for (final tab in tabs)
-                  Dismissible(
-                    key: ValueKey('dismiss-${tab.id}'),
-                    direction: DismissDirection.endToStart,
-                    onDismissed: (_) => unawaited(_closeTab(context, tab)),
-                    background: const _RemoveBackground(
-                      alignment: Alignment.centerRight,
+                child: Text(
+                  'No open tabs.',
+                  style: theme.textTheme.bodyMedium?.copyWith(
+                    color: scheme.onSurfaceVariant,
+                  ),
+                ),
+              )
+            else
+              for (final tab in tabs)
+                Dismissible(
+                  key: ValueKey('dismiss-${tab.id}'),
+                  direction: DismissDirection.endToStart,
+                  onDismissed: (_) => unawaited(_closeTab(context, tab)),
+                  background: const _RemoveBackground(
+                    alignment: Alignment.centerRight,
+                  ),
+                  child: ListTile(
+                    key: ValueKey('tab-row-${tab.id}'),
+                    minTileHeight: tunnRowMinHeight,
+                    // The right inset matches the header's, so every row's
+                    // trailing `×` sits in the same column as `Close all`.
+                    contentPadding: const EdgeInsets.only(
+                      left: TunnSpace.lg,
+                      right: TunnSpace.sm,
                     ),
-                    child: ListTile(
-                      key: ValueKey('tab-row-${tab.id}'),
-                      // The right inset matches the header's, so every row's
-                      // trailing `×` sits in the same column as `Close all`.
-                      contentPadding: const EdgeInsets.only(left: 16, right: 8),
-                      selected: tab.id == activeId,
-                      leading: Icon(
-                        tab.id == activeId
-                            ? Icons.check_circle_rounded
-                            : Icons.public_rounded,
-                        color:
-                            tab.id == activeId ? theme.colorScheme.primary : null,
+                    horizontalTitleGap: TunnSpace.md,
+                    selected: tab.id == activeId,
+                    leading: TunnIconWell.icon(
+                      tab.id == activeId
+                          ? Icons.check_rounded
+                          : Icons.language_rounded,
+                      tint: tab.id == activeId ? scheme.primary : null,
+                    ),
+                    title: Text(
+                      _tabTitle(tab),
+                      maxLines: 1,
+                      overflow: TextOverflow.ellipsis,
+                      style: tab.id == activeId
+                          ? rowTitle?.copyWith(
+                              color: scheme.primary,
+                              fontWeight: FontWeight.w600,
+                            )
+                          : rowTitle,
+                    ),
+                    // The URL is secondary information: always muted, even on
+                    // the accented active row, and stripped of its scheme.
+                    subtitle: Text(
+                      _tabSubtitle(tab),
+                      maxLines: 1,
+                      overflow: TextOverflow.ellipsis,
+                      style: theme.textTheme.bodySmall?.copyWith(
+                        color: scheme.onSurfaceVariant,
                       ),
-                      title: Text(
-                        _tabTitle(tab),
-                        maxLines: 1,
-                        overflow: TextOverflow.ellipsis,
-                        style: tab.id == activeId
-                            ? theme.textTheme.bodyLarge?.copyWith(
-                                color: theme.colorScheme.primary,
-                                fontWeight: FontWeight.w600,
-                              )
-                            : null,
-                      ),
-                      // The URL is secondary information: always muted, even on
-                      // the accented active row, and stripped of its scheme.
-                      subtitle: Text(
-                        _tabSubtitle(tab),
-                        maxLines: 1,
-                        overflow: TextOverflow.ellipsis,
-                        style: theme.textTheme.bodySmall?.copyWith(
-                          color: theme.colorScheme.onSurfaceVariant,
-                        ),
-                      ),
-                      onTap: () {
-                        workspace.switchTab(tab.id);
-                        onTabSelected?.call();
-                        Navigator.of(context).pop();
-                      },
-                      trailing: _TabCloseButton(
-                        onPressed: () => unawaited(_closeTab(context, tab)),
-                      ),
+                    ),
+                    onTap: () {
+                      workspace.switchTab(tab.id);
+                      onTabSelected?.call();
+                      Navigator.of(context).pop();
+                    },
+                    trailing: _TabCloseButton(
+                      onPressed: () => unawaited(_closeTab(context, tab)),
                     ),
                   ),
-              ListTile(
-                leading: const Icon(Icons.add_rounded),
-                title: const Text('New tab'),
-                onTap: () {
-                  workspace.newTab();
-                  onTabSelected?.call();
-                  Navigator.of(context).pop();
-                },
+                ),
+            const _SheetDivider(),
+            ListTile(
+              minTileHeight: tunnRowMinHeight,
+              contentPadding: const EdgeInsets.symmetric(
+                horizontal: TunnSpace.lg,
               ),
-              const SizedBox(height: 8),
-            ],
-          ),
+              horizontalTitleGap: TunnSpace.md,
+              leading: TunnIconWell.icon(Icons.add_rounded),
+              title: Text('New tab', style: rowTitle),
+              onTap: () {
+                workspace.newTab();
+                onTabSelected?.call();
+                Navigator.of(context).pop();
+              },
+            ),
+          ],
         );
       },
     );
@@ -2044,20 +2321,10 @@ class _TabCloseButton extends StatelessWidget {
 
   @override
   Widget build(BuildContext context) {
-    final theme = Theme.of(context);
-    return SizedBox(
-      width: 40,
-      height: 40,
-      child: IconButton(
-        tooltip: 'Close tab',
-        icon: const Icon(Icons.close_rounded),
-        onPressed: onPressed,
-        style: IconButton.styleFrom(
-          foregroundColor: theme.colorScheme.onSurfaceVariant,
-          padding: EdgeInsets.zero,
-          tapTargetSize: MaterialTapTargetSize.shrinkWrap,
-        ),
-      ),
+    return TunnRowAction(
+      tooltip: 'Close tab',
+      icon: Icons.close_rounded,
+      onPressed: onPressed,
     );
   }
 }
@@ -2134,9 +2401,11 @@ class _AddressBar extends StatelessWidget {
     );
   }
 
-  /// The editing form: the full URL in a bordered field with a clear button,
-  /// tall enough that the iOS selection handles stay clear of the focus border.
+  /// The editing form: the full URL with a clear button, on the same filled
+  /// capsule as the display (the accent focus ring is the only change), tall
+  /// enough that the iOS selection handles stay clear of the border.
   Widget _editableField(BuildContext context) {
+    final theme = Theme.of(context);
     return TextField(
       key: const ValueKey('address-field'),
       controller: controller,
@@ -2150,12 +2419,13 @@ class _AddressBar extends StatelessWidget {
       enableSuggestions: false,
       onChanged: onChanged,
       onSubmitted: onSubmitted,
+      style: _addressTextStyle(theme),
       decoration: InputDecoration(
         isDense: true,
-        // Roomy vertical padding keeps the caret's iOS selection handles off
-        // the focused border.
+        filled: true,
+        fillColor: theme.colorScheme.surfaceContainerHighest,
         contentPadding: const EdgeInsets.symmetric(
-          horizontal: 12,
+          horizontal: TunnSpace.md,
           vertical: 10,
         ),
         hintText: 'laptop:8080',
@@ -2165,14 +2435,15 @@ class _AddressBar extends StatelessWidget {
           color: _isTunnel ? accent : null,
         ),
         prefixIconConstraints: const BoxConstraints(minWidth: 38),
-        border: OutlineInputBorder(
-          borderRadius: BorderRadius.circular(10),
+        enabledBorder: OutlineInputBorder(
+          borderRadius: BorderRadius.circular(TunnRadius.control),
+          borderSide: BorderSide.none,
         ),
         suffixIcon: controller.text.isEmpty
             ? null
             : IconButton(
                 tooltip: 'Clear',
-                icon: const Icon(Icons.close_rounded, size: 18),
+                icon: const Icon(Icons.cancel_rounded, size: 18),
                 onPressed: () {
                   controller.clear();
                   focusNode.requestFocus();
@@ -2183,29 +2454,30 @@ class _AddressBar extends StatelessWidget {
     );
   }
 
-  /// The read-only form: the address on a single line, styled like the input it
-  /// stands in for. The line ellipsizes so `host.tunn:port` never reads as a
-  /// clipped half-glyph on a narrow phone. Tapping it opens the editor.
+  /// The address text style shared by the display and the editing field, so
+  /// the URL does not jump size when the bar is focused.
+  static TextStyle? _addressTextStyle(ThemeData theme) =>
+      theme.textTheme.bodyLarge?.copyWith(fontSize: 15, height: 1.3);
+
+  /// The read-only form: the address on a single line, on a filled capsule
+  /// (the same surface as the editing field). The line ellipsizes so
+  /// `host.tunn:port` never reads as a clipped half-glyph on a narrow phone.
+  /// Tapping it opens the editor.
   Widget _displayField(BuildContext context) {
     final theme = Theme.of(context);
     final scheme = theme.colorScheme;
-    final fill =
-        theme.inputDecorationTheme.fillColor ?? scheme.surfaceContainerHighest;
     final text = controller.text;
+    final style = _addressTextStyle(theme);
     return Material(
       key: const ValueKey('address-display'),
-      color: fill,
-      borderRadius: BorderRadius.circular(10),
+      color: scheme.surfaceContainerHighest,
+      borderRadius: BorderRadius.circular(TunnRadius.control),
       clipBehavior: Clip.antiAlias,
       child: InkWell(
         onTap: onTap,
         child: Container(
-          height: 44,
-          padding: const EdgeInsets.symmetric(horizontal: 12),
-          decoration: BoxDecoration(
-            borderRadius: BorderRadius.circular(10),
-            border: Border.all(color: scheme.outlineVariant),
-          ),
+          height: 40,
+          padding: const EdgeInsets.symmetric(horizontal: TunnSpace.md),
           child: Row(
             children: [
               Icon(
@@ -2213,7 +2485,7 @@ class _AddressBar extends StatelessWidget {
                 size: 18,
                 color: _isTunnel ? accent : scheme.onSurfaceVariant,
               ),
-              const SizedBox(width: 8),
+              const SizedBox(width: TunnSpace.sm),
               Expanded(
                 child: text.isEmpty
                     ? Text(
@@ -2221,16 +2493,14 @@ class _AddressBar extends StatelessWidget {
                         key: const ValueKey('address-display-hint'),
                         maxLines: 1,
                         overflow: TextOverflow.ellipsis,
-                        style: theme.textTheme.bodyLarge?.copyWith(
-                          color: scheme.onSurfaceVariant,
-                        ),
+                        style: style?.copyWith(color: scheme.onSurfaceVariant),
                       )
                     : Text(
                         text,
                         key: const ValueKey('address-display-text'),
                         maxLines: 1,
                         overflow: TextOverflow.ellipsis,
-                        style: theme.textTheme.bodyLarge,
+                        style: style,
                       ),
               ),
             ],
@@ -2256,27 +2526,36 @@ class _AddressSuggestions extends StatelessWidget {
   @override
   Widget build(BuildContext context) {
     final theme = Theme.of(context);
+    // A sheet dropped from the top bar: the sheet surface, rounded at the
+    // bottom with the sheets' radius, over the scrim.
     return Material(
       color: theme.colorScheme.surfaceContainerHigh,
-      elevation: 4,
+      shape: const RoundedRectangleBorder(
+        borderRadius: BorderRadius.vertical(bottom: Radius.circular(16)),
+      ),
+      clipBehavior: Clip.antiAlias,
       child: ConstrainedBox(
         constraints: const BoxConstraints(maxHeight: 320),
         child: ListView(
           shrinkWrap: true,
-          padding: EdgeInsets.zero,
+          padding: const EdgeInsets.symmetric(vertical: TunnSpace.xs),
           children: [
             for (final suggestion in suggestions)
               ListTile(
                 key: ValueKey(
                   'suggestion-${suggestion.kind.name}-${suggestion.url}',
                 ),
-                dense: true,
-                leading: Icon(_iconFor(suggestion.kind), size: 20),
+                minTileHeight: 56,
+                contentPadding: const EdgeInsets.symmetric(
+                  horizontal: TunnSpace.lg,
+                ),
+                horizontalTitleGap: TunnSpace.md,
+                leading: TunnIconWell.icon(_iconFor(suggestion.kind), size: 32),
                 title: Text(
                   suggestion.title,
                   maxLines: 1,
                   overflow: TextOverflow.ellipsis,
-                  style: theme.textTheme.bodyMedium,
+                  style: theme.textTheme.bodyLarge?.copyWith(fontSize: 15),
                 ),
                 subtitle: Text(
                   suggestion.subtitle,
@@ -2315,35 +2594,27 @@ class _NodeLaunchTile extends StatelessWidget {
 
   @override
   Widget build(BuildContext context) {
-    final theme = Theme.of(context);
-    return Card(
-      elevation: 0,
-      color: theme.colorScheme.surfaceContainerHighest,
-      child: ListTile(
-        onTap: onTap,
-        leading: const Icon(Icons.computer_rounded),
-        title: Text(
-          node.name,
-          style: theme.textTheme.titleMedium?.copyWith(
-            fontWeight: FontWeight.w600,
+    return TunnListRow(
+      onTap: onTap,
+      leading: TunnIconWell.icon(Icons.computer_rounded),
+      title: node.name,
+      subtitle: node.platform.isEmpty ? 'online' : node.platform,
+      trailing: [
+        SizedBox.square(
+          key: ValueKey('node-trailing-${node.name}'),
+          dimension: tunnRowActionExtent,
+          child: Icon(
+            Icons.chevron_right_rounded,
+            color: Theme.of(context).colorScheme.onSurfaceVariant,
           ),
         ),
-        subtitle: Text(
-          node.platform.isEmpty ? 'online' : node.platform,
-          maxLines: 1,
-          overflow: TextOverflow.ellipsis,
-        ),
-        trailing: _TileTrailingSlot(
-          key: ValueKey('node-trailing-${node.name}'),
-          child: const Icon(Icons.public_rounded, size: 24),
-        ),
-      ),
+      ],
     );
   }
 }
 
 /// One pinned bookmark in the home state: its title and host, tap to open,
-/// swipe left or tap the star to unpin.
+/// swipe left or tap the filled star (the same star as the AppBar's) to unpin.
 class _BookmarkTile extends StatelessWidget {
   const _BookmarkTile({
     required this.bookmark,
@@ -2359,55 +2630,30 @@ class _BookmarkTile extends StatelessWidget {
 
   @override
   Widget build(BuildContext context) {
-    final theme = Theme.of(context);
+    final accent = Theme.of(context).colorScheme.primary;
     return Dismissible(
       key: ValueKey('bookmark-${bookmark.url}'),
       direction: DismissDirection.endToStart,
       onDismissed: (_) => onRemove(),
       background: const _RemoveBackground(alignment: Alignment.centerRight),
-      child: Card(
-        elevation: 0,
-        color: theme.colorScheme.surfaceContainerHighest,
-        child: ListTile(
-          onTap: onTap,
-          leading: Icon(
-            Icons.push_pin_rounded,
-            color: theme.colorScheme.primary,
+      child: TunnListRow(
+        onTap: onTap,
+        leading: TunnIconWell.icon(Icons.bookmark_outline_rounded),
+        title: bookmark.title,
+        subtitle: browserHostOf(bookmark.url) ?? bookmark.url,
+        trailing: [
+          TunnRowAction(
+            tooltip: 'Rename bookmark',
+            icon: Icons.edit_outlined,
+            onPressed: onRename,
           ),
-          title: Text(
-            bookmark.title,
-            maxLines: 1,
-            overflow: TextOverflow.ellipsis,
-            // Matches the Nodes card's title weight, so the two sections read
-            // with one type hierarchy.
-            style: theme.textTheme.titleMedium?.copyWith(
-              fontWeight: FontWeight.w600,
-            ),
+          TunnRowAction(
+            tooltip: 'Remove bookmark',
+            icon: Icons.star_rounded,
+            color: accent,
+            onPressed: onRemove,
           ),
-          subtitle: Text(
-            browserHostOf(bookmark.url) ?? bookmark.url,
-            maxLines: 1,
-            overflow: TextOverflow.ellipsis,
-            style: theme.textTheme.bodySmall?.copyWith(
-              color: theme.colorScheme.onSurfaceVariant,
-            ),
-          ),
-          trailing: Row(
-            mainAxisSize: MainAxisSize.min,
-            children: [
-              IconButton(
-                tooltip: 'Rename bookmark',
-                icon: const Icon(Icons.edit_outlined),
-                onPressed: onRename,
-              ),
-              IconButton(
-                tooltip: 'Remove bookmark',
-                icon: const Icon(Icons.star_rounded),
-                onPressed: onRemove,
-              ),
-            ],
-          ),
-        ),
+        ],
       ),
     );
   }
@@ -2489,66 +2735,29 @@ class _RecentTile extends StatelessWidget {
 
   @override
   Widget build(BuildContext context) {
-    final theme = Theme.of(context);
     return Dismissible(
       key: ValueKey('recent-$url'),
       direction: DismissDirection.endToStart,
       onDismissed: (_) => onRemove(),
       background: const _RemoveBackground(alignment: Alignment.centerRight),
-      child: Card(
-        elevation: 0,
-        color: theme.colorScheme.surfaceContainerHighest,
-        child: ListTile(
-          onTap: onTap,
-          leading: const Icon(Icons.history_rounded),
-          title: Text(
-            // The clean host form, so the list is not cluttered with schemes.
-            formatBrowserDisplayUrl(url),
-            maxLines: 1,
-            overflow: TextOverflow.ellipsis,
-            style: theme.textTheme.bodyMedium?.copyWith(fontFamily: 'monospace'),
+      child: TunnListRow(
+        onTap: onTap,
+        leading: TunnIconWell.icon(Icons.history_rounded),
+        // The clean host form, so the list is not cluttered with schemes.
+        title: formatBrowserDisplayUrl(url),
+        trailing: [
+          TunnRowAction(
+            tooltip: 'Remove recent',
+            icon: Icons.close_rounded,
+            onPressed: onRemove,
           ),
-          trailing: _TileTrailingSlot(
-            child: IconButton(
-              tooltip: 'Remove recent',
-              // A dimmed, secondary grey — the tile's tap opens the URL, this
-              // only drops it.
-              icon: Icon(
-                Icons.close_rounded,
-                size: 24,
-                color: theme.colorScheme.onSurfaceVariant,
-              ),
-              onPressed: onRemove,
-              style: IconButton.styleFrom(
-                padding: EdgeInsets.zero,
-                tapTargetSize: MaterialTapTargetSize.shrinkWrap,
-              ),
-            ),
-          ),
-        ),
+        ],
       ),
     );
   }
 }
 
-/// A fixed 40×40 trailing slot shared by the home cards, so every card's
-/// trailing icon lands in the same right-edge column.
-class _TileTrailingSlot extends StatelessWidget {
-  const _TileTrailingSlot({required this.child, super.key});
-
-  final Widget child;
-
-  @override
-  Widget build(BuildContext context) {
-    return SizedBox(
-      width: 40,
-      height: 40,
-      child: Center(child: child),
-    );
-  }
-}
-
-/// The remove background a swipe-left reveals behind a home tile.
+/// The remove background a swipe-left reveals behind a home row.
 class _RemoveBackground extends StatelessWidget {
   const _RemoveBackground({required this.alignment});
 
@@ -2556,23 +2765,20 @@ class _RemoveBackground extends StatelessWidget {
 
   @override
   Widget build(BuildContext context) {
-    final theme = Theme.of(context);
+    final danger = Theme.of(context).colorScheme.error;
     return Container(
       alignment: alignment,
-      padding: const EdgeInsets.symmetric(horizontal: 20),
+      padding: const EdgeInsets.symmetric(horizontal: TunnSpace.xl),
       decoration: BoxDecoration(
-        color: theme.colorScheme.errorContainer,
-        borderRadius: BorderRadius.circular(12),
+        color: danger.withValues(alpha: 0.16),
+        borderRadius: BorderRadius.circular(TunnRadius.control),
       ),
-      child: Icon(
-        Icons.delete_outline_rounded,
-        color: theme.colorScheme.onErrorContainer,
-      ),
+      child: Icon(Icons.delete_outline_rounded, color: danger),
     );
   }
 }
 
-/// The node list shown by the toolbar's Nodes button.
+/// The node list the load-error view's `Nodes` escape opens.
 class _NodesSheet extends StatelessWidget {
   const _NodesSheet({required this.nodes});
 
@@ -2580,31 +2786,52 @@ class _NodesSheet extends StatelessWidget {
 
   @override
   Widget build(BuildContext context) {
-    return SafeArea(
-      child: Column(
-        mainAxisSize: MainAxisSize.min,
-        crossAxisAlignment: CrossAxisAlignment.stretch,
-        children: [
-          const Padding(
-            padding: EdgeInsets.fromLTRB(18, 4, 18, 10),
-            child: TunnSectionLabel('Open a node'),
-          ),
-          if (nodes.isEmpty)
-            const Padding(
-              padding: EdgeInsets.fromLTRB(18, 0, 18, 24),
-              child: Text('No nodes are online in this room yet.'),
-            )
-          else
-            for (final node in nodes)
-              ListTile(
-                leading: const Icon(Icons.computer_rounded),
-                title: Text(node.name),
-                subtitle: Text(node.platform.isEmpty ? 'online' : node.platform),
-                onTap: () => Navigator.of(context).pop(node),
+    final theme = Theme.of(context);
+    return _SheetBody(
+      scrollable: true,
+      children: [
+        const _SheetHeader(
+          title: 'Open a node',
+          subtitle: 'Browse a dev server on one of the room’s nodes',
+        ),
+        if (nodes.isEmpty)
+          Padding(
+            padding: const EdgeInsets.fromLTRB(
+              TunnSpace.lg,
+              0,
+              TunnSpace.lg,
+              TunnSpace.lg,
+            ),
+            child: Text(
+              'No nodes are online in this room yet.',
+              style: theme.textTheme.bodyMedium?.copyWith(
+                color: theme.colorScheme.onSurfaceVariant,
               ),
-          const SizedBox(height: 8),
-        ],
-      ),
+            ),
+          )
+        else
+          for (final node in nodes)
+            ListTile(
+              minTileHeight: tunnRowMinHeight,
+              contentPadding: const EdgeInsets.symmetric(
+                horizontal: TunnSpace.lg,
+              ),
+              horizontalTitleGap: TunnSpace.md,
+              leading: TunnIconWell.icon(Icons.computer_rounded),
+              title: Text(node.name, style: TunnListRow.titleStyleOf(context)),
+              subtitle: Text(
+                node.platform.isEmpty ? 'online' : node.platform,
+                style: theme.textTheme.bodySmall?.copyWith(
+                  color: theme.colorScheme.onSurfaceVariant,
+                ),
+              ),
+              trailing: Icon(
+                Icons.chevron_right_rounded,
+                color: theme.colorScheme.onSurfaceVariant,
+              ),
+              onTap: () => Navigator.of(context).pop(node),
+            ),
+      ],
     );
   }
 }
@@ -2645,64 +2872,64 @@ class _BrowserPortSheetState extends State<BrowserPortSheet> {
   @override
   Widget build(BuildContext context) {
     final theme = Theme.of(context);
-    return SafeArea(
-      child: Padding(
-        padding: const EdgeInsets.fromLTRB(18, 4, 18, 18),
-        child: Column(
-          mainAxisSize: MainAxisSize.min,
-          crossAxisAlignment: CrossAxisAlignment.start,
-          children: [
-            Text(
-              widget.node.name,
-              style: theme.textTheme.titleMedium?.copyWith(
-                fontWeight: FontWeight.w700,
+    final muted = theme.colorScheme.onSurfaceVariant;
+    return _SheetBody(
+      children: [
+        _SheetHeader(
+          leading: TunnIconWell.icon(Icons.computer_rounded),
+          title: widget.node.name,
+          subtitle: 'Opens http://${widget.node.name}.tunn:<port>',
+        ),
+        Padding(
+          padding: const EdgeInsets.symmetric(horizontal: TunnSpace.lg),
+          child: Column(
+            crossAxisAlignment: CrossAxisAlignment.stretch,
+            children: [
+              Text('Common ports', style: theme.textTheme.labelMedium),
+              const SizedBox(height: TunnSpace.sm),
+              Wrap(
+                spacing: TunnSpace.sm,
+                runSpacing: TunnSpace.sm,
+                children: [
+                  for (final port in widget.ports)
+                    ActionChip(
+                      label: Text('$port'),
+                      onPressed: () => Navigator.of(context).pop(port),
+                    ),
+                ],
               ),
-            ),
-            const SizedBox(height: 2),
-            Text(
-              'Pick a port to open http://${widget.node.name}.tunn:<port>',
-              style: theme.textTheme.bodySmall?.copyWith(
-                color: theme.colorScheme.onSurfaceVariant,
+              const SizedBox(height: TunnSpace.lg),
+              Text(
+                'Custom port',
+                style: theme.textTheme.labelMedium?.copyWith(color: muted),
               ),
-            ),
-            const SizedBox(height: 14),
-            Wrap(
-              spacing: 8,
-              runSpacing: 8,
-              children: [
-                for (final port in widget.ports)
-                  ActionChip(
-                    label: Text('$port'),
-                    onPressed: () => Navigator.of(context).pop(port),
-                  ),
-              ],
-            ),
-            const SizedBox(height: 14),
-            Row(
-              children: [
-                Expanded(
-                  child: TextField(
-                    controller: _portController,
-                    keyboardType: TextInputType.number,
-                    textInputAction: TextInputAction.go,
-                    onSubmitted: (_) => _submitCustom(),
-                    decoration: const InputDecoration(
-                      isDense: true,
-                      labelText: 'Custom port',
-                      border: OutlineInputBorder(),
+              const SizedBox(height: TunnSpace.sm),
+              Row(
+                children: [
+                  Expanded(
+                    child: TextField(
+                      controller: _portController,
+                      keyboardType: TextInputType.number,
+                      textInputAction: TextInputAction.go,
+                      onSubmitted: (_) => _submitCustom(),
+                      decoration: const InputDecoration(hintText: 'e.g. 4321'),
                     ),
                   ),
-                ),
-                const SizedBox(width: 10),
-                FilledButton(
-                  onPressed: _submitCustom,
-                  child: const Text('Open'),
-                ),
-              ],
-            ),
-          ],
+                  const SizedBox(width: TunnSpace.sm),
+                  FilledButton(
+                    onPressed: _submitCustom,
+                    style: FilledButton.styleFrom(
+                      minimumSize: const Size(72, 46),
+                    ),
+                    child: const Text('Open'),
+                  ),
+                ],
+              ),
+              const SizedBox(height: TunnSpace.sm),
+            ],
+          ),
         ),
-      ),
+      ],
     );
   }
 }
@@ -2728,11 +2955,130 @@ Future<int?> showBrowserPortSheet(
   );
 }
 
-/// The full-page load-failure state shown over the web view: a subtle centred
-/// icon, a concise headline, an actionable hint, `Retry` plus a `Nodes` escape,
-/// and the muted technical detail. It uses the theme's surface colour, so a
-/// failed navigation is a clean dark page rather than a blinding white
-/// `WKWebView` under a crimson strip.
+/// The one layout every full-page browser state uses (load error, connecting,
+/// proxy unavailable): on the page canvas, a 56pt round badge, a title, an
+/// optional muted message, the actions, and an optional fine-print detail —
+/// always at the same spacing and type scale.
+class _BrowserStateView extends StatelessWidget {
+  const _BrowserStateView({
+    required this.badge,
+    required this.title,
+    this.titleKey,
+    this.message,
+    this.messageKey,
+    this.actions = const <Widget>[],
+    this.detail,
+    this.detailKey,
+    this.badgeColor,
+  });
+
+  /// The glyph (or spinner) inside the round badge.
+  final Widget badge;
+
+  /// Tints the badge (e.g. danger for a broken engine); null is neutral.
+  final Color? badgeColor;
+  final String title;
+  final Key? titleKey;
+  final String? message;
+  final Key? messageKey;
+  final List<Widget> actions;
+  final String? detail;
+  final Key? detailKey;
+
+  @override
+  Widget build(BuildContext context) {
+    final theme = Theme.of(context);
+    final scheme = theme.colorScheme;
+    final message = this.message;
+    final detail = this.detail;
+    final tint = badgeColor;
+    return ColoredBox(
+      color: theme.scaffoldBackgroundColor,
+      child: Center(
+        child: SingleChildScrollView(
+          padding: const EdgeInsets.symmetric(
+            horizontal: TunnSpace.xxl,
+            vertical: TunnSpace.xl,
+          ),
+          child: ConstrainedBox(
+            constraints: const BoxConstraints(maxWidth: 320),
+            child: Column(
+              mainAxisSize: MainAxisSize.min,
+              children: [
+                Container(
+                  width: 56,
+                  height: 56,
+                  alignment: Alignment.center,
+                  decoration: BoxDecoration(
+                    shape: BoxShape.circle,
+                    color: tint != null
+                        ? tint.withValues(alpha: 0.12)
+                        : scheme.surfaceContainerHighest,
+                    border: Border.all(
+                      color: tint != null
+                          ? tint.withValues(alpha: 0.3)
+                          : scheme.outlineVariant,
+                    ),
+                  ),
+                  child: IconTheme.merge(
+                    data: IconThemeData(
+                      size: 26,
+                      color: tint ?? scheme.onSurfaceVariant,
+                    ),
+                    child: badge,
+                  ),
+                ),
+                const SizedBox(height: TunnSpace.lg),
+                Text(
+                  title,
+                  key: titleKey,
+                  textAlign: TextAlign.center,
+                  style: theme.textTheme.titleMedium,
+                ),
+                if (message != null && message.isNotEmpty) ...[
+                  const SizedBox(height: TunnSpace.sm),
+                  Text(
+                    message,
+                    key: messageKey,
+                    textAlign: TextAlign.center,
+                    style: theme.textTheme.bodyMedium?.copyWith(
+                      color: scheme.onSurfaceVariant,
+                    ),
+                  ),
+                ],
+                if (actions.isNotEmpty) ...[
+                  const SizedBox(height: TunnSpace.xl),
+                  for (var i = 0; i < actions.length; i++) ...[
+                    if (i > 0) const SizedBox(height: TunnSpace.sm),
+                    SizedBox(width: 200, child: actions[i]),
+                  ],
+                ],
+                if (detail != null && detail.isNotEmpty) ...[
+                  const SizedBox(height: TunnSpace.xl),
+                  Text(
+                    detail,
+                    key: detailKey,
+                    textAlign: TextAlign.center,
+                    maxLines: 3,
+                    overflow: TextOverflow.ellipsis,
+                    style: theme.textTheme.bodySmall?.copyWith(
+                      color: scheme.onSurfaceVariant.withValues(alpha: 0.8),
+                    ),
+                  ),
+                ],
+              ],
+            ),
+          ),
+        ),
+      ),
+    );
+  }
+}
+
+/// The full-page load-failure state shown over the web view: the concise
+/// headline, the actionable hint, `Retry` plus a `Nodes` escape, and the muted
+/// technical detail, so a failed navigation is a calm page on the canvas rather
+/// than a blinding white `WKWebView`.
 class _LoadErrorView extends StatelessWidget {
   const _LoadErrorView({
     required this.title,
@@ -2761,73 +3107,37 @@ class _LoadErrorView extends StatelessWidget {
 
   @override
   Widget build(BuildContext context) {
-    final theme = Theme.of(context);
-    final muted = theme.colorScheme.onSurfaceVariant;
-    return ColoredBox(
-      color: theme.colorScheme.surface,
-      child: Center(
-        child: SingleChildScrollView(
-          padding: const EdgeInsets.symmetric(horizontal: 28, vertical: 24),
-          child: Column(
-            mainAxisSize: MainAxisSize.min,
-            children: [
-              Icon(
-                offline ? Icons.wifi_off_rounded : Icons.cloud_off_rounded,
-                size: 44,
-                color: muted,
-              ),
-              const SizedBox(height: 16),
-              Text(
-                title,
-                key: const ValueKey('load-error-title'),
-                textAlign: TextAlign.center,
-                style: theme.textTheme.titleMedium?.copyWith(
-                  fontWeight: FontWeight.w600,
-                ),
-              ),
-              if (hint != null && hint!.isNotEmpty) ...[
-                const SizedBox(height: 8),
-                Text(
-                  hint!,
-                  key: const ValueKey('load-error-hint'),
-                  textAlign: TextAlign.center,
-                  style: theme.textTheme.bodyMedium?.copyWith(color: muted),
-                ),
-              ],
-              const SizedBox(height: 20),
-              FilledButton.icon(
-                key: const ValueKey('load-error-retry'),
-                onPressed: onRetry,
-                icon: const Icon(Icons.refresh_rounded, size: 18),
-                label: const Text('Retry'),
-              ),
-              const SizedBox(height: 4),
-              TextButton.icon(
-                key: const ValueKey('load-error-nodes'),
-                onPressed: onNodes,
-                icon: const Icon(Icons.public_rounded, size: 18),
-                label: const Text('Nodes'),
-              ),
-              const SizedBox(height: 18),
-              Text(
-                message,
-                key: const ValueKey('load-error-detail'),
-                textAlign: TextAlign.center,
-                maxLines: 3,
-                overflow: TextOverflow.ellipsis,
-                style: theme.textTheme.bodySmall?.copyWith(color: muted),
-              ),
-            ],
-          ),
+    return _BrowserStateView(
+      badge: Icon(offline ? Icons.wifi_off_rounded : Icons.cloud_off_rounded),
+      title: title,
+      titleKey: const ValueKey('load-error-title'),
+      message: hint,
+      messageKey: const ValueKey('load-error-hint'),
+      actions: [
+        FilledButton.icon(
+          key: const ValueKey('load-error-retry'),
+          onPressed: onRetry,
+          style: FilledButton.styleFrom(minimumSize: const Size.fromHeight(46)),
+          icon: const Icon(Icons.refresh_rounded, size: 18),
+          label: const Text('Retry'),
         ),
-      ),
+        TextButton.icon(
+          key: const ValueKey('load-error-nodes'),
+          onPressed: onNodes,
+          style: TextButton.styleFrom(minimumSize: const Size.fromHeight(46)),
+          icon: const Icon(Icons.computer_rounded, size: 18),
+          label: const Text('Nodes'),
+        ),
+      ],
+      detail: message,
+      detailKey: const ValueKey('load-error-detail'),
     );
   }
 }
 
-/// The minimal connecting state shown on a fresh load before the page has
-/// painted anything: a small spinner and `Connecting to <host>…` on the dark
-/// canvas, so the viewport never looks like a frozen black screen.
+/// The connecting state shown on a fresh load before the page has painted
+/// anything: the same badge with a spinner in it and `Connecting to <host>…`,
+/// so the viewport never looks like a frozen black screen.
 class _ConnectingOverlay extends StatelessWidget {
   const _ConnectingOverlay({required this.host});
 
@@ -2836,30 +3146,13 @@ class _ConnectingOverlay extends StatelessWidget {
 
   @override
   Widget build(BuildContext context) {
-    final theme = Theme.of(context);
-    return ColoredBox(
-      color: theme.colorScheme.surface,
-      child: Center(
-        child: Column(
-          mainAxisSize: MainAxisSize.min,
-          children: [
-            const SizedBox(
-              width: 26,
-              height: 26,
-              child: CircularProgressIndicator(strokeWidth: 2.5),
-            ),
-            const SizedBox(height: 14),
-            Text(
-              host.isEmpty ? 'Connecting…' : 'Connecting to $host…',
-              key: const ValueKey('connecting-label'),
-              textAlign: TextAlign.center,
-              style: theme.textTheme.bodyMedium?.copyWith(
-                color: theme.colorScheme.onSurfaceVariant,
-              ),
-            ),
-          ],
-        ),
+    return _BrowserStateView(
+      badge: const SizedBox.square(
+        dimension: 22,
+        child: CircularProgressIndicator(strokeWidth: 2.2),
       ),
+      title: host.isEmpty ? 'Connecting…' : 'Connecting to $host…',
+      titleKey: const ValueKey('connecting-label'),
     );
   }
 }
@@ -2873,30 +3166,19 @@ class _UnavailableState extends StatelessWidget {
 
   @override
   Widget build(BuildContext context) {
-    final theme = Theme.of(context);
-    return Center(
-      child: Padding(
-        padding: const EdgeInsets.all(24),
-        child: Column(
-          mainAxisSize: MainAxisSize.min,
-          children: [
-            Icon(
-              Icons.public_off_rounded,
-              size: 40,
-              color: theme.colorScheme.error,
-            ),
-            const SizedBox(height: 12),
-            const Text(
-              'Browsing is unavailable',
-              style: TextStyle(fontWeight: FontWeight.w700),
-            ),
-            const SizedBox(height: 6),
-            Text(message, textAlign: TextAlign.center),
-            const SizedBox(height: 16),
-            FilledButton(onPressed: onRetry, child: const Text('Retry')),
-          ],
+    return _BrowserStateView(
+      badge: const Icon(Icons.public_off_rounded),
+      badgeColor: Theme.of(context).colorScheme.error,
+      title: 'Browsing is unavailable',
+      message: message,
+      actions: [
+        FilledButton.icon(
+          onPressed: onRetry,
+          style: FilledButton.styleFrom(minimumSize: const Size.fromHeight(46)),
+          icon: const Icon(Icons.refresh_rounded, size: 18),
+          label: const Text('Retry'),
         ),
-      ),
+      ],
     );
   }
 }
@@ -2917,31 +3199,50 @@ class _UnsupportedBrowserBody extends StatelessWidget {
   }
 }
 
-/// The bottom bar's unified `Home` button: toggles the Browser Home / Launcher
-/// over the active tab (never opening a tab), highlighted while Home is
-/// showing.
+/// The bottom bar's `Home` control: toggles the Browser Home / Launcher over
+/// the active tab (never opening a tab). It is an icon slot like its
+/// neighbours; while Home is showing the glyph fills in and sits on the
+/// accent's soft wash.
 class _HomeButton extends StatelessWidget {
   const _HomeButton({required this.active, required this.onPressed});
 
-  /// Whether Home is currently on screen, so the label and icon are accented.
+  /// Whether Home is currently on screen.
   final bool active;
 
   final VoidCallback onPressed;
 
   @override
   Widget build(BuildContext context) {
-    final accent = Theme.of(context).colorScheme.primary;
-    return TextButton.icon(
+    final scheme = Theme.of(context).colorScheme;
+    return IconButton(
       key: const ValueKey('browser-home-button'),
+      tooltip: 'Home',
+      isSelected: active,
+      icon: const Icon(Icons.home_outlined, size: _toolbarGlyph),
+      selectedIcon: const Icon(Icons.home_rounded, size: _toolbarGlyph),
       onPressed: onPressed,
-      icon: Icon(Icons.home_rounded, color: active ? accent : null),
-      label: Text('Home', style: TextStyle(color: active ? accent : null)),
+      style: IconButton.styleFrom(
+        fixedSize: const Size.square(_toolbarTarget),
+        foregroundColor: scheme.onSurface,
+        backgroundColor: Colors.transparent,
+      ).copyWith(
+        foregroundColor: WidgetStateProperty.resolveWith(
+          (states) => states.contains(WidgetState.selected)
+              ? scheme.primary
+              : scheme.onSurface,
+        ),
+        backgroundColor: WidgetStateProperty.resolveWith(
+          (states) => states.contains(WidgetState.selected)
+              ? scheme.primary.withValues(alpha: 0.12)
+              : Colors.transparent,
+        ),
+      ),
     );
   }
 }
 
-/// The Home launcher's `APPS` grid: a fixed 4-column of [_AppTile]s, sized for a
-/// 390–428 pt phone so the labels stay readable. Long-press opens the tile's
+/// The Home launcher's `APPS` grid: a fixed 4-column grid of [_AppTile]s, each
+/// a fixed height, sized for a 390–428 pt phone. Long-press opens the tile's
 /// edit / remove actions.
 class _AppsGrid extends StatelessWidget {
   const _AppsGrid({
@@ -2963,9 +3264,9 @@ class _AppsGrid extends StatelessWidget {
       padding: EdgeInsets.zero,
       gridDelegate: const SliverGridDelegateWithFixedCrossAxisCount(
         crossAxisCount: 4,
-        mainAxisSpacing: 12,
-        crossAxisSpacing: 10,
-        childAspectRatio: 0.74,
+        mainAxisSpacing: TunnSpace.md,
+        crossAxisSpacing: TunnSpace.sm,
+        mainAxisExtent: _appTileIconSize + TunnSpace.sm + 20,
       ),
       itemCount: apps.length,
       itemBuilder: (context, index) {
@@ -2980,8 +3281,12 @@ class _AppsGrid extends StatelessWidget {
   }
 }
 
-/// One launcher tile: the app's icon (a real decoded icon or a coloured
-/// monogram badge) over its name. Tap launches, long-press opens the actions.
+/// The launcher icon size on Browser Home.
+const double _appTileIconSize = 52;
+
+/// One launcher tile: the app's icon (a real decoded icon or a quiet tonal
+/// monogram) over its single-line name. Tap launches, long-press opens the
+/// actions.
 class _AppTile extends StatelessWidget {
   const _AppTile({
     required this.app,
@@ -3000,24 +3305,23 @@ class _AppTile extends StatelessWidget {
       key: ValueKey('app-tile-${app.id}'),
       onTap: onTap,
       onLongPress: onLongPress,
-      borderRadius: BorderRadius.circular(14),
+      borderRadius: BorderRadius.circular(TunnRadius.control),
       child: Column(
-        mainAxisSize: MainAxisSize.min,
         children: [
           _AppIcon(
             name: app.name,
             iconDataUrl: app.iconDataUrl,
             themeColor: app.themeColor,
-            size: 54,
+            size: _appTileIconSize,
           ),
-          const SizedBox(height: 6),
-          Expanded(
-            child: Text(
-              app.name,
-              maxLines: 2,
-              textAlign: TextAlign.center,
-              overflow: TextOverflow.ellipsis,
-              style: theme.textTheme.bodySmall,
+          const SizedBox(height: TunnSpace.sm),
+          Text(
+            app.name,
+            maxLines: 1,
+            textAlign: TextAlign.center,
+            overflow: TextOverflow.ellipsis,
+            style: theme.textTheme.bodySmall?.copyWith(
+              color: theme.colorScheme.onSurface,
             ),
           ),
         ],
@@ -3027,8 +3331,11 @@ class _AppTile extends StatelessWidget {
 }
 
 /// A saved App's launcher icon: the decoded manifest icon when there is one,
-/// else a monogram badge on the app's theme colour (or a deterministic colour
-/// derived from the name).
+/// else a quiet tonal monogram. The monogram only borrows the hue of the app's
+/// theme colour (or a stable hue derived from its name): a soft wash on the
+/// panel with a light, desaturated letter, so a row of apps reads as part of
+/// the dark UI rather than a strip of saturated badges. Every variant shares
+/// one radius and a hairline edge.
 class _AppIcon extends StatelessWidget {
   const _AppIcon({
     required this.name,
@@ -3044,32 +3351,44 @@ class _AppIcon extends StatelessWidget {
 
   @override
   Widget build(BuildContext context) {
-    final radius = BorderRadius.circular(size * 0.26);
+    final radius = BorderRadius.circular(size * 0.27);
+    final edge = Theme.of(context).colorScheme.outlineVariant;
     final bytes = _decodeDataUrl(iconDataUrl);
-    if (bytes != null) {
-      return ClipRRect(
+    final Widget face = bytes != null
+        ? Image.memory(
+            bytes,
+            width: size,
+            height: size,
+            fit: BoxFit.cover,
+            gaplessPlayback: true,
+            errorBuilder: (context, _, _) => _monogram(context),
+          )
+        : _monogram(context);
+    return Container(
+      width: size,
+      height: size,
+      foregroundDecoration: BoxDecoration(
         borderRadius: radius,
-        child: Image.memory(
-          bytes,
-          width: size,
-          height: size,
-          fit: BoxFit.cover,
-          gaplessPlayback: true,
-          errorBuilder: (context, _, _) => _monogram(context),
-        ),
-      );
-    }
-    return _monogram(context);
+        border: Border.all(color: edge),
+      ),
+      child: ClipRRect(borderRadius: radius, child: face),
+    );
   }
 
   Widget _monogram(BuildContext context) {
-    final brightness = Theme.of(context).brightness;
-    final background =
-        _parseCssColor(themeColor) ?? _fallbackAccent(name, brightness);
-    final foreground =
-        ThemeData.estimateBrightnessForColor(background) == Brightness.dark
-        ? Colors.white
-        : Colors.black87;
+    final theme = Theme.of(context);
+    final dark = theme.brightness == Brightness.dark;
+    final hue = HSLColor.fromColor(
+      _parseCssColor(themeColor) ?? _fallbackAccent(name, theme.brightness),
+    );
+    final background = Color.alphaBlend(
+      hue.toColor().withValues(alpha: dark ? 0.18 : 0.12),
+      theme.colorScheme.surfaceContainerHighest,
+    );
+    final foreground = hue
+        .withSaturation(math.min(hue.saturation, 0.5))
+        .withLightness(dark ? 0.78 : 0.36)
+        .toColor();
     final label = name.trim().isEmpty
         ? '?'
         : name.trim().substring(0, 1).toUpperCase();
@@ -3077,16 +3396,14 @@ class _AppIcon extends StatelessWidget {
       width: size,
       height: size,
       alignment: Alignment.center,
-      decoration: BoxDecoration(
-        color: background,
-        borderRadius: BorderRadius.circular(size * 0.26),
-      ),
+      color: background,
       child: Text(
         label,
         style: TextStyle(
           color: foreground,
-          fontSize: size * 0.42,
-          fontWeight: FontWeight.w700,
+          fontSize: size * 0.4,
+          fontWeight: FontWeight.w600,
+          height: 1,
         ),
       ),
     );
@@ -3168,89 +3485,115 @@ class _AddAppSheetState extends State<_AddAppSheet> {
   @override
   Widget build(BuildContext context) {
     final theme = Theme.of(context);
-    return SafeArea(
-      child: Padding(
-        padding: const EdgeInsets.fromLTRB(18, 4, 18, 18),
-        child: Column(
-          mainAxisSize: MainAxisSize.min,
-          crossAxisAlignment: CrossAxisAlignment.stretch,
-          children: [
-            Text(
-              widget.editing ? 'Edit App' : 'Add App',
-              style: theme.textTheme.titleMedium?.copyWith(
-                fontWeight: FontWeight.w700,
+    final scheme = theme.colorScheme;
+    final labelStyle = theme.textTheme.labelMedium?.copyWith(
+      color: scheme.onSurfaceVariant,
+    );
+    final host = browserHostOf(_url.text.trim());
+    return _SheetBody(
+      scrollable: true,
+      children: [
+        // The header previews the launcher tile: the icon updates as the name
+        // is typed, next to the title and the host it will open.
+        _SheetHeader(
+          leading: _AppIcon(
+            name: _name.text,
+            iconDataUrl: widget.iconDataUrl,
+            themeColor: widget.themeColor,
+            size: 44,
+          ),
+          title: widget.editing ? 'Edit App' : 'Add App',
+          subtitle: host ?? 'Saved to Browser Home',
+        ),
+        Padding(
+          padding: const EdgeInsets.symmetric(horizontal: TunnSpace.lg),
+          child: Column(
+            crossAxisAlignment: CrossAxisAlignment.stretch,
+            children: [
+              Text('Name', style: labelStyle),
+              const SizedBox(height: TunnSpace.sm),
+              TextField(
+                key: const ValueKey('add-app-name'),
+                controller: _name,
+                textInputAction: TextInputAction.next,
+                autocorrect: false,
+                onChanged: (_) => setState(() {}),
+                decoration: const InputDecoration(hintText: 'App name'),
               ),
-            ),
-            const SizedBox(height: 14),
-            Row(
-              children: [
-                _AppIcon(
-                  name: _name.text,
-                  iconDataUrl: widget.iconDataUrl,
-                  themeColor: widget.themeColor,
-                  size: 56,
+              const SizedBox(height: TunnSpace.lg),
+              Text('Start URL', style: labelStyle),
+              const SizedBox(height: TunnSpace.sm),
+              TextField(
+                key: const ValueKey('add-app-url'),
+                controller: _url,
+                keyboardType: TextInputType.url,
+                autocorrect: false,
+                enableSuggestions: false,
+                onChanged: (_) => setState(() {}),
+                decoration: const InputDecoration(
+                  hintText: 'http://laptop.tunn:3000',
                 ),
-                const SizedBox(width: 14),
-                Expanded(
-                  child: TextField(
-                    key: const ValueKey('add-app-name'),
-                    controller: _name,
-                    textInputAction: TextInputAction.next,
-                    autocorrect: false,
-                    onChanged: (_) => setState(() {}),
-                    decoration: const InputDecoration(
-                      labelText: 'Name',
-                      isDense: true,
-                      border: OutlineInputBorder(),
+              ),
+              const SizedBox(height: TunnSpace.lg),
+              // The switch lives in the same bordered surface as the fields,
+              // so the form reads as one group of settings.
+              Material(
+                color: theme.inputDecorationTheme.fillColor,
+                shape: RoundedRectangleBorder(
+                  borderRadius: BorderRadius.circular(TunnRadius.control),
+                  side: BorderSide(color: scheme.outlineVariant),
+                ),
+                clipBehavior: Clip.antiAlias,
+                child: SwitchListTile(
+                  key: const ValueKey('add-app-standalone'),
+                  contentPadding: const EdgeInsets.only(
+                    left: TunnSpace.md + 2,
+                    right: TunnSpace.sm,
+                  ),
+                  shape: RoundedRectangleBorder(
+                    borderRadius: BorderRadius.circular(TunnRadius.control),
+                  ),
+                  value: _standalone,
+                  onChanged: (value) => setState(() => _standalone = value),
+                  title: Text(
+                    'Standalone full-screen',
+                    style: theme.textTheme.bodyLarge?.copyWith(fontSize: 15),
+                  ),
+                  subtitle: Text(
+                    'Hide the browser bars so the app fills the screen',
+                    style: theme.textTheme.bodySmall?.copyWith(
+                      color: scheme.onSurfaceVariant,
                     ),
                   ),
                 ),
-              ],
-            ),
-            const SizedBox(height: 12),
-            TextField(
-              key: const ValueKey('add-app-url'),
-              controller: _url,
-              keyboardType: TextInputType.url,
-              autocorrect: false,
-              enableSuggestions: false,
-              onChanged: (_) => setState(() {}),
-              decoration: const InputDecoration(
-                labelText: 'Start URL',
-                isDense: true,
-                border: OutlineInputBorder(),
               ),
-            ),
-            const SizedBox(height: 2),
-            SwitchListTile(
-              key: const ValueKey('add-app-standalone'),
-              contentPadding: EdgeInsets.zero,
-              value: _standalone,
-              onChanged: (value) => setState(() => _standalone = value),
-              title: const Text('Standalone full-screen'),
-              subtitle: const Text(
-                'Hide the browser bars so the app fills the screen',
+              const SizedBox(height: TunnSpace.xl),
+              Row(
+                children: [
+                  Expanded(
+                    child: OutlinedButton(
+                      onPressed: () => Navigator.of(context).pop(),
+                      child: const Text('Cancel'),
+                    ),
+                  ),
+                  const SizedBox(width: TunnSpace.md),
+                  Expanded(
+                    child: FilledButton(
+                      key: const ValueKey('add-app-save'),
+                      onPressed: _canSave ? _save : null,
+                      style: FilledButton.styleFrom(
+                        minimumSize: const Size.fromHeight(48),
+                      ),
+                      child: Text(widget.editing ? 'Save' : 'Add'),
+                    ),
+                  ),
+                ],
               ),
-            ),
-            const SizedBox(height: 10),
-            Row(
-              mainAxisAlignment: MainAxisAlignment.end,
-              children: [
-                TextButton(
-                  onPressed: () => Navigator.of(context).pop(),
-                  child: const Text('Cancel'),
-                ),
-                const SizedBox(width: 8),
-                FilledButton(
-                  key: const ValueKey('add-app-save'),
-                  onPressed: _canSave ? _save : null,
-                  child: Text(widget.editing ? 'Save' : 'Add'),
-                ),
-              ],
-            ),
-          ],
+              const SizedBox(height: TunnSpace.sm),
+            ],
+          ),
         ),
-      ),
+      ],
     );
   }
 }
@@ -3258,7 +3601,8 @@ class _AddAppSheetState extends State<_AddAppSheet> {
 /// The actions a saved App tile's long-press offers.
 enum _AppAction { open, edit, remove }
 
-/// The long-press actions for a saved App: `Open`, `Edit`, `Remove`.
+/// The long-press actions for a saved App: `Open`, `Edit`, and the
+/// destructive `Remove` set apart below a divider.
 class _AppActionsSheet extends StatelessWidget {
   const _AppActionsSheet({required this.app});
 
@@ -3266,76 +3610,46 @@ class _AppActionsSheet extends StatelessWidget {
 
   @override
   Widget build(BuildContext context) {
-    final theme = Theme.of(context);
-    final danger = theme.colorScheme.error;
-    return SafeArea(
-      child: Column(
-        mainAxisSize: MainAxisSize.min,
-        crossAxisAlignment: CrossAxisAlignment.stretch,
-        children: [
-          Padding(
-            padding: const EdgeInsets.fromLTRB(18, 4, 18, 10),
-            child: Row(
-              children: [
-                _AppIcon(
-                  name: app.name,
-                  iconDataUrl: app.iconDataUrl,
-                  themeColor: app.themeColor,
-                  size: 34,
-                ),
-                const SizedBox(width: 12),
-                Expanded(
-                  child: Column(
-                    crossAxisAlignment: CrossAxisAlignment.start,
-                    children: [
-                      Text(
-                        app.name,
-                        maxLines: 1,
-                        overflow: TextOverflow.ellipsis,
-                        style: theme.textTheme.titleMedium?.copyWith(
-                          fontWeight: FontWeight.w600,
-                        ),
-                      ),
-                      Text(
-                        browserHostOf(app.startUrl) ??
-                            formatBrowserDisplayUrl(app.startUrl),
-                        maxLines: 1,
-                        overflow: TextOverflow.ellipsis,
-                        style: theme.textTheme.bodySmall?.copyWith(
-                          color: theme.colorScheme.onSurfaceVariant,
-                        ),
-                      ),
-                    ],
-                  ),
-                ),
-              ],
-            ),
+    return _SheetBody(
+      children: [
+        _SheetHeader(
+          leading: _AppIcon(
+            name: app.name,
+            iconDataUrl: app.iconDataUrl,
+            themeColor: app.themeColor,
+            size: 44,
           ),
-          ListTile(
-            leading: const Icon(Icons.open_in_new_rounded),
-            title: const Text('Open'),
-            onTap: () => Navigator.of(context).pop(_AppAction.open),
-          ),
-          ListTile(
-            leading: const Icon(Icons.edit_outlined),
-            title: const Text('Edit'),
-            onTap: () => Navigator.of(context).pop(_AppAction.edit),
-          ),
-          ListTile(
-            leading: Icon(Icons.delete_outline_rounded, color: danger),
-            title: Text('Remove', style: TextStyle(color: danger)),
-            onTap: () => Navigator.of(context).pop(_AppAction.remove),
-          ),
-          const SizedBox(height: 8),
-        ],
-      ),
+          title: app.name,
+          subtitle:
+              browserHostOf(app.startUrl) ??
+              formatBrowserDisplayUrl(app.startUrl),
+        ),
+        _SheetActionTile(
+          icon: Icons.open_in_new_rounded,
+          label: 'Open',
+          onTap: () => Navigator.of(context).pop(_AppAction.open),
+        ),
+        _SheetActionTile(
+          icon: Icons.edit_outlined,
+          label: 'Edit',
+          onTap: () => Navigator.of(context).pop(_AppAction.edit),
+        ),
+        const _SheetDivider(),
+        _SheetActionTile(
+          icon: Icons.delete_outline_rounded,
+          label: 'Remove',
+          destructive: true,
+          onTap: () => Navigator.of(context).pop(_AppAction.remove),
+        ),
+      ],
     );
   }
 }
 
-/// The minimal, translucent floating pill shown in Standalone full-screen app
-/// mode: `Return to Home`, `Reload`, and `Show browser bar` in one tap, so a
-/// chromeless app is never a dead end.
+/// The floating control shown in Standalone full-screen app mode: `Return to
+/// Home`, `Reload`, and `Show browser bar`, so a chromeless app is never a dead
+/// end. It is the panel-and-hairline language in a translucent capsule (the
+/// page stays faintly visible through it), with a soft lift off the content.
 class _StandalonePill extends StatelessWidget {
   const _StandalonePill({
     required this.onHome,
@@ -3349,39 +3663,70 @@ class _StandalonePill extends StatelessWidget {
 
   @override
   Widget build(BuildContext context) {
-    final theme = Theme.of(context);
+    final scheme = Theme.of(context).colorScheme;
+    Widget button(Key key, String tooltip, IconData icon, VoidCallback onTap) =>
+        IconButton(
+          key: key,
+          tooltip: tooltip,
+          icon: Icon(icon, size: 20),
+          onPressed: onTap,
+          style: IconButton.styleFrom(
+            foregroundColor: scheme.onSurface,
+            fixedSize: const Size.square(40),
+            shape: const CircleBorder(),
+          ),
+        );
+    Widget separator() => Container(
+      width: 1,
+      height: 18,
+      color: scheme.outlineVariant,
+    );
     return Padding(
-      padding: const EdgeInsets.only(bottom: 12),
-      child: Material(
-        key: const ValueKey('standalone-pill'),
-        color: theme.colorScheme.surfaceContainerHighest.withValues(
-          alpha: 0.82,
-        ),
-        elevation: 4,
-        borderRadius: BorderRadius.circular(999),
-        clipBehavior: Clip.antiAlias,
-        child: Row(
-          mainAxisSize: MainAxisSize.min,
-          children: [
-            IconButton(
-              key: const ValueKey('standalone-home'),
-              tooltip: 'Return to Home',
-              icon: const Icon(Icons.home_rounded, size: 20),
-              onPressed: onHome,
-            ),
-            IconButton(
-              key: const ValueKey('standalone-reload'),
-              tooltip: 'Reload',
-              icon: const Icon(Icons.refresh_rounded, size: 20),
-              onPressed: onReload,
-            ),
-            IconButton(
-              key: const ValueKey('standalone-show-bars'),
-              tooltip: 'Show browser bar',
-              icon: const Icon(Icons.unfold_more_rounded, size: 20),
-              onPressed: onShowBars,
+      padding: const EdgeInsets.only(bottom: TunnSpace.md),
+      child: DecoratedBox(
+        decoration: BoxDecoration(
+          borderRadius: BorderRadius.circular(TunnRadius.pill),
+          boxShadow: [
+            BoxShadow(
+              color: Colors.black.withValues(alpha: 0.28),
+              blurRadius: 16,
+              offset: const Offset(0, 4),
             ),
           ],
+        ),
+        child: Material(
+          key: const ValueKey('standalone-pill'),
+          color: scheme.surfaceContainerHighest.withValues(alpha: 0.9),
+          shape: StadiumBorder(side: BorderSide(color: scheme.outlineVariant)),
+          clipBehavior: Clip.antiAlias,
+          child: Padding(
+            padding: const EdgeInsets.all(2),
+            child: Row(
+              mainAxisSize: MainAxisSize.min,
+              children: [
+                button(
+                  const ValueKey('standalone-home'),
+                  'Return to Home',
+                  Icons.home_outlined,
+                  onHome,
+                ),
+                separator(),
+                button(
+                  const ValueKey('standalone-reload'),
+                  'Reload',
+                  Icons.refresh_rounded,
+                  onReload,
+                ),
+                separator(),
+                button(
+                  const ValueKey('standalone-show-bars'),
+                  'Show browser bar',
+                  Icons.fullscreen_exit_rounded,
+                  onShowBars,
+                ),
+              ],
+            ),
+          ),
         ),
       ),
     );
