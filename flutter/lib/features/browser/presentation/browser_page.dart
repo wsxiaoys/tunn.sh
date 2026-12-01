@@ -10,6 +10,7 @@ import 'package:conduit/features/browser/presentation/native_browser_view.dart';
 import 'package:conduit/features/room/domain/room_info.dart';
 import 'package:conduit/features/room/presentation/room_controller.dart';
 import 'package:flutter/material.dart';
+import 'package:flutter/services.dart';
 
 /// The ports offered as one-tap chips when launching a node's dev server.
 const List<int> defaultBrowserPorts = <int>[3000, 5173, 8000, 8080];
@@ -72,6 +73,16 @@ class _BrowserPageState extends State<BrowserPage> {
 
   bool _initialHandled = false;
 
+  /// Whether the inline find-in-page bar is showing, and which tab it belongs
+  /// to (so its highlights are cleared on that tab even after a switch).
+  bool _findVisible = false;
+  BrowserTab? _findTab;
+
+  /// The find bar's query field and its result (the `active/total` counter).
+  final TextEditingController _findController = TextEditingController();
+  final FocusNode _findFocus = FocusNode();
+  BrowserFindResult _findResult = BrowserFindResult.none;
+
   @override
   void initState() {
     super.initState();
@@ -94,6 +105,8 @@ class _BrowserPageState extends State<BrowserPage> {
     _addressFocus.removeListener(_onAddressFocusChanged);
     _addressController.dispose();
     _addressFocus.dispose();
+    _findController.dispose();
+    _findFocus.dispose();
     super.dispose();
   }
 
@@ -124,6 +137,12 @@ class _BrowserPageState extends State<BrowserPage> {
       if (_addressController.text != url) {
         _addressController.text = url;
       }
+    }
+    // The find bar is about the page it was opened on: switching tabs (or the
+    // page going away) drops it, so a stale match count never sits over a
+    // different page.
+    if (_findVisible && widget.workspace.activeTab != _findTab) {
+      _hideFindBar();
     }
     if (widget.workspace.status != _status) {
       _status = widget.workspace.status;
@@ -191,6 +210,125 @@ class _BrowserPageState extends State<BrowserPage> {
       isScrollControlled: true,
       builder: (context) => TabSwitcherSheet(workspace: widget.workspace),
     );
+  }
+
+  /// Opens the `⋮` page-actions sheet and runs whichever action was picked.
+  Future<void> _openPageActions() async {
+    final workspace = widget.workspace;
+    final action = await showModalBottomSheet<_PageAction>(
+      context: context,
+      showDragHandle: true,
+      builder: (context) => _PageActionsSheet(
+        canCopyUrl: workspace.hasPage && workspace.url.isNotEmpty,
+        canUsePage: workspace.hasPage,
+        desktopMode: workspace.desktopMode,
+      ),
+    );
+    if (!mounted || action == null) {
+      return;
+    }
+    switch (action) {
+      case _PageAction.copyUrl:
+        await Clipboard.setData(ClipboardData(text: workspace.url));
+        _showSnackBar('URL copied');
+      case _PageAction.findInPage:
+        _openFindBar();
+      case _PageAction.toggleDesktopSite:
+        await workspace.toggleDesktopMode();
+      case _PageAction.clearSiteData:
+        await _confirmClearSiteData();
+    }
+  }
+
+  void _showSnackBar(String message) {
+    final messenger = ScaffoldMessenger.maybeOf(context);
+    messenger
+      ?..hideCurrentSnackBar()
+      ..showSnackBar(
+        SnackBar(content: Text(message), duration: const Duration(seconds: 2)),
+      );
+  }
+
+  Future<void> _confirmClearSiteData() async {
+    final confirmed = await showDialog<bool>(
+      context: context,
+      builder: (context) => AlertDialog(
+        title: const Text('Clear site data?'),
+        content: const Text(
+          'Clear cookies, cache, and site storage for all sites?',
+        ),
+        actions: [
+          TextButton(
+            onPressed: () => Navigator.of(context).pop(false),
+            child: const Text('Cancel'),
+          ),
+          FilledButton(
+            onPressed: () => Navigator.of(context).pop(true),
+            child: const Text('Clear'),
+          ),
+        ],
+      ),
+    );
+    if (!mounted || confirmed != true) {
+      return;
+    }
+    await widget.workspace.clearSiteData();
+    if (!mounted) {
+      return;
+    }
+    _showSnackBar('Site data cleared');
+  }
+
+  /// Reveals the inline find bar over the active page and focuses its field.
+  void _openFindBar() {
+    final tab = widget.workspace.activeTab;
+    if (tab == null) {
+      return;
+    }
+    setState(() {
+      _findVisible = true;
+      _findTab = tab;
+      _findResult = BrowserFindResult.none;
+      _findController.clear();
+    });
+    _findFocus.requestFocus();
+  }
+
+  /// Runs the find bar's current query, stepping to the next or previous match.
+  Future<void> _runFind({bool forward = true}) async {
+    final query = _findController.text;
+    if (query.isEmpty) {
+      await widget.workspace.clearFindInPage();
+      if (mounted) {
+        setState(() => _findResult = BrowserFindResult.none);
+      }
+      return;
+    }
+    final result = await widget.workspace.findInPage(query, forward: forward);
+    if (!mounted) {
+      return;
+    }
+    setState(() => _findResult = result);
+  }
+
+  /// Hides the find bar, optionally clearing the highlights on the tab it was
+  /// opened for.
+  void _hideFindBar({bool clearHighlights = true}) {
+    if (!_findVisible) {
+      return;
+    }
+    final tab = _findTab;
+    _findTab = null;
+    _findResult = BrowserFindResult.none;
+    _findController.clear();
+    if (mounted) {
+      setState(() => _findVisible = false);
+    } else {
+      _findVisible = false;
+    }
+    if (clearHighlights && tab != null) {
+      unawaited(tab.clearFindInPage());
+    }
   }
 
   @override
@@ -355,6 +493,26 @@ class _BrowserPageState extends State<BrowserPage> {
             ),
           );
         }
+        if (_findVisible && active.hasPage) {
+          // Directly beneath the AppBar, over the page.
+          children.add(
+            Positioned(
+              key: const ValueKey('find-in-page-bar'),
+              left: 0,
+              right: 0,
+              top: 0,
+              child: _FindInPageBar(
+                controller: _findController,
+                focusNode: _findFocus,
+                result: _findResult,
+                onChanged: (_) => unawaited(_runFind()),
+                onPrevious: () => unawaited(_runFind(forward: false)),
+                onNext: () => unawaited(_runFind()),
+                onClose: _hideFindBar,
+              ),
+            ),
+          );
+        }
         return Stack(children: children);
     }
   }
@@ -474,8 +632,169 @@ class _BrowserPageState extends State<BrowserPage> {
             icon: const Icon(Icons.public_rounded),
             label: const Text('Nodes'),
           ),
+          IconButton(
+            tooltip: 'More',
+            icon: const Icon(Icons.more_vert_rounded),
+            onPressed: () => unawaited(_openPageActions()),
+          ),
           const SizedBox(width: 8),
         ],
+      ),
+    );
+  }
+}
+
+/// The actions the page-actions (`⋮`) sheet can pop.
+enum _PageAction { copyUrl, findInPage, toggleDesktopSite, clearSiteData }
+
+/// The compact `⋮` page-actions sheet: copy the current URL, find in page, flip
+/// the desktop/mobile content mode, or clear the site data. Each tile pops its
+/// [_PageAction] (or is disabled when the page has nothing to act on).
+class _PageActionsSheet extends StatelessWidget {
+  const _PageActionsSheet({
+    required this.canCopyUrl,
+    required this.canUsePage,
+    required this.desktopMode,
+  });
+
+  /// Whether there is a non-empty URL to copy.
+  final bool canCopyUrl;
+
+  /// Whether the active tab has a page (find / desktop mode need one).
+  final bool canUsePage;
+
+  /// The active tab's current desktop/mobile mode.
+  final bool desktopMode;
+
+  @override
+  Widget build(BuildContext context) {
+    return SafeArea(
+      child: Column(
+        mainAxisSize: MainAxisSize.min,
+        crossAxisAlignment: CrossAxisAlignment.stretch,
+        children: [
+          const Padding(
+            padding: EdgeInsets.fromLTRB(18, 4, 18, 10),
+            child: TunnSectionLabel('Page'),
+          ),
+          ListTile(
+            enabled: canCopyUrl,
+            leading: const Icon(Icons.link_rounded),
+            title: const Text('Copy URL'),
+            onTap: canCopyUrl
+                ? () => Navigator.of(context).pop(_PageAction.copyUrl)
+                : null,
+          ),
+          ListTile(
+            enabled: canUsePage,
+            leading: const Icon(Icons.search_rounded),
+            title: const Text('Find in page'),
+            onTap: canUsePage
+                ? () => Navigator.of(context).pop(_PageAction.findInPage)
+                : null,
+          ),
+          ListTile(
+            enabled: canUsePage,
+            leading: const Icon(Icons.desktop_windows_rounded),
+            title: const Text('Desktop site'),
+            subtitle: Text(desktopMode ? 'On' : 'Off'),
+            trailing: Switch(
+              value: desktopMode,
+              onChanged: canUsePage
+                  ? (_) => Navigator.of(context).pop(
+                      _PageAction.toggleDesktopSite,
+                    )
+                  : null,
+            ),
+            onTap: canUsePage
+                ? () => Navigator.of(context).pop(_PageAction.toggleDesktopSite)
+                : null,
+          ),
+          ListTile(
+            leading: const Icon(Icons.delete_outline_rounded),
+            title: const Text('Clear site data'),
+            onTap: () => Navigator.of(context).pop(_PageAction.clearSiteData),
+          ),
+          const SizedBox(height: 8),
+        ],
+      ),
+    );
+  }
+}
+
+/// The inline find-in-page bar: a query field, the `active/total` match counter,
+/// previous/next steppers, and a close button.
+class _FindInPageBar extends StatelessWidget {
+  const _FindInPageBar({
+    required this.controller,
+    required this.focusNode,
+    required this.result,
+    required this.onChanged,
+    required this.onPrevious,
+    required this.onNext,
+    required this.onClose,
+  });
+
+  final TextEditingController controller;
+  final FocusNode focusNode;
+  final BrowserFindResult result;
+  final ValueChanged<String> onChanged;
+  final VoidCallback onPrevious;
+  final VoidCallback onNext;
+  final VoidCallback onClose;
+
+  @override
+  Widget build(BuildContext context) {
+    final theme = Theme.of(context);
+    return Material(
+      color: theme.colorScheme.surfaceContainerHighest,
+      elevation: 2,
+      child: Padding(
+        padding: const EdgeInsets.fromLTRB(10, 6, 6, 6),
+        child: Row(
+          children: [
+            Expanded(
+              child: TextField(
+                key: const ValueKey('find-in-page-field'),
+                controller: controller,
+                focusNode: focusNode,
+                autocorrect: false,
+                enableSuggestions: false,
+                textInputAction: TextInputAction.search,
+                onChanged: onChanged,
+                onSubmitted: (_) => onNext(),
+                decoration: const InputDecoration(
+                  isDense: true,
+                  hintText: 'Find in page',
+                  prefixIcon: Icon(Icons.search_rounded, size: 18),
+                  prefixIconConstraints: BoxConstraints(minWidth: 36),
+                  border: OutlineInputBorder(),
+                ),
+              ),
+            ),
+            const SizedBox(width: 8),
+            Text(
+              result.label,
+              key: const ValueKey('find-in-page-counter'),
+              style: theme.textTheme.labelLarge,
+            ),
+            IconButton(
+              tooltip: 'Previous match',
+              icon: const Icon(Icons.keyboard_arrow_up_rounded),
+              onPressed: onPrevious,
+            ),
+            IconButton(
+              tooltip: 'Next match',
+              icon: const Icon(Icons.keyboard_arrow_down_rounded),
+              onPressed: onNext,
+            ),
+            IconButton(
+              tooltip: 'Close find',
+              icon: const Icon(Icons.close_rounded),
+              onPressed: onClose,
+            ),
+          ],
+        ),
       ),
     );
   }

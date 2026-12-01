@@ -38,9 +38,44 @@ class FakeBrowserWebViewDriver implements BrowserWebViewDriver {
   int stops = 0;
   int clears = 0;
 
+  /// Each `findInPage` call, as `(query, forward)`.
+  final List<(String, bool)> finds = <(String, bool)>[];
+
+  /// The result the next `findInPage` returns. Tests set this to drive the find
+  /// bar's counter; it defaults to "no matches".
+  BrowserFindResult findResult = BrowserFindResult.none;
+
+  int findClears = 0;
+
+  /// Each `setDesktopMode` call, in order.
+  final List<bool> desktopModes = <bool>[];
+
+  int siteDataClears = 0;
+
   @override
   Future<void> loadUrl(String url) async {
     loads.add(url);
+  }
+
+  @override
+  Future<BrowserFindResult> findInPage(String query, {bool forward = true}) async {
+    finds.add((query, forward));
+    return findResult;
+  }
+
+  @override
+  Future<void> clearFindInPage() async {
+    findClears += 1;
+  }
+
+  @override
+  Future<void> setDesktopMode(bool enabled) async {
+    desktopModes.add(enabled);
+  }
+
+  @override
+  Future<void> clearSiteData() async {
+    siteDataClears += 1;
   }
 
   @override

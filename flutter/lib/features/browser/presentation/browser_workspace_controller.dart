@@ -97,6 +97,39 @@ class BrowserTab extends ChangeNotifier {
 
   Future<void> stop() => driver.stopLoading();
 
+  bool _desktopMode = false;
+
+  /// Whether this tab asks the web view for the desktop content mode. Starts
+  /// false (mobile) and is per-tab, so flipping it on one tab leaves the others
+  /// alone.
+  bool get desktopMode => _desktopMode;
+
+  /// Highlights [query] in this tab's page and reports the active match and the
+  /// total. See [BrowserWebViewDriver.findInPage].
+  Future<BrowserFindResult> findInPage(String query, {bool forward = true}) =>
+      driver.findInPage(query, forward: forward);
+
+  /// Removes this tab's find-in-page highlights.
+  Future<void> clearFindInPage() => driver.clearFindInPage();
+
+  /// Sets this tab's desktop/mobile mode. Flips the flag (and notifies, so the
+  /// menu reflects it at once) before the web view reloads the page. A no-op
+  /// when the mode already matches.
+  Future<void> setDesktopMode(bool enabled) {
+    if (_desktopMode == enabled) {
+      return Future<void>.value();
+    }
+    _desktopMode = enabled;
+    notifyListeners();
+    return driver.setDesktopMode(enabled);
+  }
+
+  /// Flips this tab between the desktop and mobile content mode.
+  Future<void> toggleDesktopMode() => setDesktopMode(!_desktopMode);
+
+  /// Clears every site's cookies, cache, and local storage.
+  Future<void> clearSiteData() => driver.clearSiteData();
+
   /// Clears the last load error and re-navigates to the failed URL (or the
   /// current one), so the Retry button recovers a transient failure.
   Future<void> retry() {
@@ -344,6 +377,33 @@ class BrowserWorkspaceController extends ChangeNotifier {
 
   /// The active tab's native controller, when it has one.
   NativeBrowserController? get nativeController => activeTab?.nativeController;
+
+  /// Whether the active tab asks for the desktop content mode, or false when no
+  /// tab is open. Backs the page-actions menu's toggle.
+  bool get desktopMode => activeTab?.desktopMode ?? false;
+
+  /// Sets the active tab's desktop/mobile mode. A no-op with no tab open.
+  Future<void> setDesktopMode(bool enabled) =>
+      activeTab?.setDesktopMode(enabled) ?? Future<void>.value();
+
+  /// Flips the active tab between the desktop and mobile content mode. A no-op
+  /// with no tab open.
+  Future<void> toggleDesktopMode() =>
+      activeTab?.toggleDesktopMode() ?? Future<void>.value();
+
+  /// Finds [query] in the active tab's page. A no-op returning
+  /// [BrowserFindResult.none] with no tab open.
+  Future<BrowserFindResult> findInPage(String query, {bool forward = true}) =>
+      activeTab?.findInPage(query, forward: forward) ??
+      Future<BrowserFindResult>.value(BrowserFindResult.none);
+
+  /// Removes the active tab's find-in-page highlights.
+  Future<void> clearFindInPage() =>
+      activeTab?.clearFindInPage() ?? Future<void>.value();
+
+  /// Clears every site's cookies, cache, and local storage.
+  Future<void> clearSiteData() =>
+      activeTab?.clearSiteData() ?? Future<void>.value();
 
   /// Starts the room's SOCKS5 proxy (once) and records its endpoint. Idempotent
   /// while starting or ready: a second call is a no-op. On failure the status
