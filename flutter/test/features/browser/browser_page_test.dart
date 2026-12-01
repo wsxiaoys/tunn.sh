@@ -515,6 +515,34 @@ void main() {
     expect(factory.last.forwards, 1);
   });
 
+  testWidgets(
+      'the bottom toolbar lays out Back, Forward, Home, Tabs, More in equal '
+      'slots', (tester) async {
+    final browserWorkspace = workspace();
+    await browserWorkspace.ensureProxy();
+    final roomController = await room(const []);
+
+    await tester.pumpWidget(wrap(browserWorkspace, roomController));
+    await tester.pumpAndSettle();
+
+    final centers = [
+      for (final tooltip in ['Back', 'Forward', 'Home', 'Tabs', 'More'])
+        tester.getCenter(find.byTooltip(tooltip)),
+    ];
+    for (var i = 1; i < centers.length; i++) {
+      // One row, left to right, with the same pitch between every slot.
+      expect((centers[i].dy - centers[0].dy).abs(), lessThan(0.5));
+      expect(centers[i].dx, greaterThan(centers[i - 1].dx));
+      expect(
+        (centers[i].dx - centers[i - 1].dx) - (centers[1].dx - centers[0].dx),
+        closeTo(0, 0.5),
+      );
+    }
+    // Home is the middle slot, centred on the screen.
+    final width = tester.getSize(find.byType(BrowserPage)).width;
+    expect(centers[2].dx, closeTo(width / 2, 0.5));
+  });
+
   testWidgets('the AppBar keeps the single Stop/Reload control', (tester) async {
     final browserWorkspace = workspace();
     await browserWorkspace.ensureProxy();
