@@ -1,0 +1,440 @@
+package webproxy
+
+import (
+	"bytes"
+	"context"
+	"fmt"
+	"io"
+	"net"
+	"os/exec"
+	"strconv"
+	"strings"
+	"sync"
+	"time"
+)
+
+const (
+	// coldStartTimeout bounds how long a fresh ssh child may take to open its
+	// dynamic-forward listener before the request is failed.
+	coldStartTimeout = 10 * time.Second
+	// readyPollInterval is how often the freshly picked loopback port is probed
+	// while waiting for ssh to bind it.
+	readyPollInterval = 20 * time.Millisecond
+)
+
+// process is a spawned dynamic-forward backend: a real `ssh -N -D` child in
+// production, or an in-process fake in tests.
+type process interface {
+	// Wait blocks until the process exits and returns its exit error.
+	Wait() error
+	// Kill terminates the process.
+	Kill() error
+	// Stderr returns the stderr captured so far.
+	Stderr() string
+}
+
+// spawnFunc launches a dynamic-forward backend that listens on
+// 127.0.0.1:socksPort for node and returns once the child has been started. It
+// is the seam tests replace to run without ssh.
+type spawnFunc func(node string, socksPort int) (process, error)
+
+// DialError reports a failure to reach a node's loopback target through its
+// pooled backend. Stderr carries whatever ssh wrote, for diagnostics.
+type DialError struct {
+	Node   string
+	Stderr string
+	Err    error
+}
+
+func (e *DialError) Error() string {
+	msg := fmt.Sprintf("webproxy: node %s: %v", e.Node, e.Err)
+	if s := strings.TrimSpace(e.Stderr); s != "" {
+		msg += ": " + s
+	}
+	return msg
+}
+
+func (e *DialError) Unwrap() error { return e.Err }
+
+// pool keeps one `ssh -N -D` backend per node, spawning lazily, deduplicating
+// concurrent cold starts, reaping idle children, and respawning after a crash.
+type pool struct {
+	idle  time.Duration
+	spawn spawnFunc
+	logf  func(format string, args ...any)
+
+	mu      sync.Mutex
+	nodes   map[string]*nodeBackend
+	closing bool
+	stop    chan struct{}
+}
+
+func newPool(idle time.Duration, spawn spawnFunc, logf func(string, ...any)) *pool {
+	p := &pool{
+		idle:  idle,
+		spawn: spawn,
+		logf:  logf,
+		nodes: make(map[string]*nodeBackend),
+		stop:  make(chan struct{}),
+	}
+	go p.reapLoop()
+	return p
+}
+
+// nodeBackend is the pooled state for a single node.
+type nodeBackend struct {
+	node      string
+	socksPort int
+	proc      process
+
+	ready    chan struct{} // closed once start settles (success or failure)
+	startErr error         // set before ready is closed
+	stderr   string        // spawn stderr snapshot for failure diagnostics
+
+	mu       sync.Mutex
+	active   int
+	lastUsed time.Time
+	dead     bool
+}
+
+// socksAddr is the loopback address of the node's dynamic-forward listener.
+func (b *nodeBackend) socksAddr() string {
+	return net.JoinHostPort("127.0.0.1", strconv.Itoa(b.socksPort))
+}
+
+// started reports whether the backend finished starting successfully.
+func (b *nodeBackend) started() bool {
+	select {
+	case <-b.ready:
+		return b.startErr == nil
+	default:
+		return false
+	}
+}
+
+func (b *nodeBackend) stderrSnapshot() string {
+	b.mu.Lock()
+	defer b.mu.Unlock()
+	return b.stderr
+}
+
+// dial opens a connection to 127.0.0.1:port on the target node, routed through
+// that node's pooled SOCKS5 listener.
+func (p *pool) dial(ctx context.Context, node string, port int) (net.Conn, error) {
+	b, err := p.acquire(ctx, node)
+	if err != nil {
+		return nil, err
+	}
+	conn, err := socks5Dial(ctx, b.socksAddr(), "127.0.0.1", port)
+	if err != nil {
+		p.release(b)
+		return nil, &DialError{Node: node, Stderr: b.stderrSnapshot(), Err: err}
+	}
+	return &poolConn{Conn: conn, pool: p, backend: b}, nil
+}
+
+// acquire returns a ready backend for node with one use registered, spawning it
+// if necessary. The caller must release it when done.
+func (p *pool) acquire(ctx context.Context, node string) (*nodeBackend, error) {
+	p.mu.Lock()
+	if p.closing {
+		p.mu.Unlock()
+		return nil, &DialError{Node: node, Err: fmt.Errorf("proxy is shutting down")}
+	}
+	b := p.nodes[node]
+	if b == nil {
+		b = &nodeBackend{
+			node:     node,
+			ready:    make(chan struct{}),
+			lastUsed: time.Now(),
+			active:   1,
+		}
+		p.nodes[node] = b
+		p.mu.Unlock()
+		p.logf("webproxy: spawning ssh -N -D backend for node %s", node)
+		go p.start(b)
+	} else {
+		b.mu.Lock()
+		b.active++
+		b.lastUsed = time.Now()
+		b.mu.Unlock()
+		p.mu.Unlock()
+	}
+
+	select {
+	case <-b.ready:
+	case <-ctx.Done():
+		p.release(b)
+		return nil, &DialError{Node: node, Err: ctx.Err()}
+	}
+	if b.startErr != nil {
+		stderr := b.stderrSnapshot()
+		p.release(b)
+		return nil, &DialError{Node: node, Stderr: stderr, Err: b.startErr}
+	}
+	return b, nil
+}
+
+// release drops one registered use of a backend.
+func (p *pool) release(b *nodeBackend) {
+	b.mu.Lock()
+	if b.active > 0 {
+		b.active--
+	}
+	b.lastUsed = time.Now()
+	b.mu.Unlock()
+}
+
+// start spawns the backend for b and waits until its listener accepts (or the
+// child exits early). It closes b.ready exactly once when it settles.
+func (p *pool) start(b *nodeBackend) {
+	port, err := freeLoopbackPort()
+	if err != nil {
+		p.failStart(b, err, "")
+		return
+	}
+	b.socksPort = port
+	proc, err := p.spawn(b.node, port)
+	if err != nil {
+		p.failStart(b, err, "")
+		return
+	}
+	b.mu.Lock()
+	b.proc = proc
+	b.mu.Unlock()
+	exit := make(chan error, 1)
+	go func() { exit <- proc.Wait() }()
+
+	if err := waitForAccept(port, exit); err != nil {
+		_ = proc.Kill()
+		p.failStart(b, err, proc.Stderr())
+		return
+	}
+	b.mu.Lock()
+	b.lastUsed = time.Now()
+	b.stderr = proc.Stderr()
+	b.mu.Unlock()
+	close(b.ready)
+	go p.monitor(b, exit)
+}
+
+// failStart records a start failure, removes the backend from the pool so the
+// next request retries, and unblocks any waiters.
+func (p *pool) failStart(b *nodeBackend, err error, stderr string) {
+	b.mu.Lock()
+	b.stderr = stderr
+	b.dead = true
+	b.mu.Unlock()
+	b.startErr = err
+
+	p.mu.Lock()
+	if p.nodes[b.node] == b {
+		delete(p.nodes, b.node)
+	}
+	p.mu.Unlock()
+	close(b.ready)
+}
+
+// monitor clears a backend's slot when its child exits, so the next request
+// transparently respawns it.
+func (p *pool) monitor(b *nodeBackend, exit <-chan error) {
+	err := <-exit
+	p.logf("webproxy: ssh backend for node %s exited (%v)", b.node, err)
+	p.mu.Lock()
+	if p.nodes[b.node] == b {
+		delete(p.nodes, b.node)
+	}
+	p.mu.Unlock()
+	b.mu.Lock()
+	b.dead = true
+	b.mu.Unlock()
+}
+
+// reapLoop periodically evicts idle node children.
+func (p *pool) reapLoop() {
+	tick := p.idle / 4
+	if tick < 10*time.Millisecond {
+		tick = 10 * time.Millisecond
+	}
+	if tick > time.Minute {
+		tick = time.Minute
+	}
+	t := time.NewTicker(tick)
+	defer t.Stop()
+	for {
+		select {
+		case <-p.stop:
+			return
+		case <-t.C:
+			p.reap()
+		}
+	}
+}
+
+// reap kills node children that have had no active connections for IdleTimeout.
+func (p *pool) reap() {
+	now := time.Now()
+	var kill []*nodeBackend
+	p.mu.Lock()
+	for name, b := range p.nodes {
+		if !b.started() {
+			continue
+		}
+		b.mu.Lock()
+		idle := b.active == 0 && !b.dead && now.Sub(b.lastUsed) >= p.idle
+		if idle {
+			b.dead = true
+		}
+		b.mu.Unlock()
+		if idle {
+			delete(p.nodes, name)
+			kill = append(kill, b)
+		}
+	}
+	p.mu.Unlock()
+
+	for _, b := range kill {
+		p.logf("webproxy: reaping idle ssh backend for node %s", b.node)
+		b.mu.Lock()
+		proc := b.proc
+		b.mu.Unlock()
+		if proc != nil {
+			_ = proc.Kill()
+		}
+	}
+}
+
+// close terminates every pooled child and stops the reaper.
+func (p *pool) close() {
+	p.mu.Lock()
+	if p.closing {
+		p.mu.Unlock()
+		return
+	}
+	p.closing = true
+	close(p.stop)
+	var procs []process
+	for name, b := range p.nodes {
+		delete(p.nodes, name)
+		b.mu.Lock()
+		proc := b.proc
+		b.mu.Unlock()
+		if proc != nil {
+			procs = append(procs, proc)
+		}
+	}
+	p.mu.Unlock()
+
+	for _, pr := range procs {
+		_ = pr.Kill()
+	}
+}
+
+// poolConn releases the backend use when the proxied connection closes.
+type poolConn struct {
+	net.Conn
+	pool    *pool
+	backend *nodeBackend
+	once    sync.Once
+}
+
+func (c *poolConn) Close() error {
+	err := c.Conn.Close()
+	c.once.Do(func() { c.pool.release(c.backend) })
+	return err
+}
+
+// execProcess is the production process implementation backed by `ssh`.
+type execProcess struct {
+	cmd    *exec.Cmd
+	stderr *syncBuffer
+}
+
+func (p *execProcess) Wait() error {
+	return p.cmd.Wait()
+}
+
+func (p *execProcess) Kill() error {
+	return killProcessGroup(p.cmd)
+}
+
+func (p *execProcess) Stderr() string { return p.stderr.String() }
+
+// spawnSSH launches `ssh -N -o BatchMode=yes -o ExitOnForwardFailure=yes
+// -o ServerAliveInterval=30 -D 127.0.0.1:<socksPort> <relay>+<node>`.
+func (s *Server) spawnSSH(node string, socksPort int) (process, error) {
+	args := append([]string(nil), s.cfg.SSH[1:]...)
+	args = append(args,
+		"-N",
+		"-o", "BatchMode=yes",
+		"-o", "ExitOnForwardFailure=yes",
+		"-o", "ServerAliveInterval=30",
+		"-D", net.JoinHostPort("127.0.0.1", strconv.Itoa(socksPort)),
+		s.cfg.Relay+"+"+node,
+	)
+	cmd := exec.Command(s.cfg.SSH[0], args...)
+	errb := &syncBuffer{}
+	cmd.Stderr = errb
+	cmd.Stdout = io.Discard
+	setProcGroup(cmd)
+	if err := cmd.Start(); err != nil {
+		return nil, err
+	}
+	return &execProcess{cmd: cmd, stderr: errb}, nil
+}
+
+// freeLoopbackPort picks an unused loopback port for a new dynamic-forward
+// listener.
+func freeLoopbackPort() (int, error) {
+	l, err := net.Listen("tcp", "127.0.0.1:0")
+	if err != nil {
+		return 0, err
+	}
+	defer l.Close()
+	return l.Addr().(*net.TCPAddr).Port, nil
+}
+
+// waitForAccept polls 127.0.0.1:port until it accepts a connection, the child
+// exits early, or coldStartTimeout elapses.
+func waitForAccept(port int, exit <-chan error) error {
+	addr := net.JoinHostPort("127.0.0.1", strconv.Itoa(port))
+	deadline := time.Now().Add(coldStartTimeout)
+	for {
+		select {
+		case err := <-exit:
+			return fmt.Errorf("ssh exited before its forward was ready: %v", err)
+		default:
+		}
+		if time.Now().After(deadline) {
+			return fmt.Errorf("timed out waiting for ssh dynamic forward on %s", addr)
+		}
+		c, err := net.DialTimeout("tcp", addr, 200*time.Millisecond)
+		if err == nil {
+			_ = c.Close()
+			return nil
+		}
+		select {
+		case err := <-exit:
+			return fmt.Errorf("ssh exited before its forward was ready: %v", err)
+		case <-time.After(readyPollInterval):
+		}
+	}
+}
+
+// syncBuffer is a concurrency-safe bytes.Buffer for capturing child stderr.
+type syncBuffer struct {
+	mu  sync.Mutex
+	buf bytes.Buffer
+}
+
+func (b *syncBuffer) Write(p []byte) (int, error) {
+	b.mu.Lock()
+	defer b.mu.Unlock()
+	return b.buf.Write(p)
+}
+
+func (b *syncBuffer) String() string {
+	b.mu.Lock()
+	defer b.mu.Unlock()
+	return b.buf.String()
+}
