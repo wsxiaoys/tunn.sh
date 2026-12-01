@@ -57,6 +57,7 @@ const (
 	modeClosed
 	modePair      // dialog: pair a browser or invite a machine (approve)
 	modeAddDevice // dialog: choose ssh key or browser to add
+	modeFilter    // "/" live filter: type to narrow the list, enter keeps it
 )
 
 // Form fields.
@@ -69,7 +70,7 @@ const (
 
 type keyMap struct {
 	Tab, One, Two, Up, Down, PageUp, PageDown, Top, Bottom, Copy, Add, Invite, Edit, Revoke,
-	Close, Help, Back, Quit key.Binding
+	Close, Help, Filter, Back, Quit key.Binding
 }
 
 func defaultKeys() keyMap {
@@ -90,6 +91,7 @@ func defaultKeys() keyMap {
 		Revoke:   key.NewBinding(key.WithKeys("d", "delete", "backspace"), key.WithHelp("d", "revoke")),
 		Close:    key.NewBinding(key.WithKeys("x"), key.WithHelp("x", "close room")),
 		Help:     key.NewBinding(key.WithKeys("?"), key.WithHelp("?", "help")),
+		Filter:   key.NewBinding(key.WithKeys("/"), key.WithHelp("/", "filter")),
 		Back:     key.NewBinding(key.WithKeys("esc"), key.WithHelp("esc", "back")),
 		Quit:     key.NewBinding(key.WithKeys("q", "ctrl+c"), key.WithHelp("q", "quit")),
 	}
@@ -120,6 +122,12 @@ type Model struct {
 	mode      mode
 	addChoice int    // devices add dialog: 0 ssh key, 1 browser
 	closed    string // reason shown in modeClosed
+
+	// "/" live filter: query is the applied substring; filterIn is the input
+	// while modeFilter is typing into it (its value is mirrored into query
+	// live). Both are cleared on a tab switch.
+	query    string
+	filterIn textinput.Model
 
 	// Form (add or edit a key) for the tab it was opened in.
 	formTab   tab
@@ -169,6 +177,9 @@ func New(m *mesh.Mesh, roomID, self, jump, sshCmd string) Model {
 	md.noteIn.DynamicHeight = true
 	md.noteIn.MinHeight = 1
 	md.noteIn.MaxHeight = 8
+	md.filterIn = textinput.New()
+	md.filterIn.Prompt = "/"
+	md.filterIn.Placeholder = "name, note, os"
 	md.setTheme(true)
 	md.refresh()
 	return md
@@ -195,6 +206,14 @@ func (m *Model) setTheme(isDark bool) {
 		s.Blurred.Placeholder = th.Subtle
 		m.inputs[i].SetStyles(s)
 	}
+	fs := m.filterIn.Styles()
+	fs.Focused.Text = th.Text
+	fs.Blurred.Text = th.Muted
+	fs.Focused.Placeholder = th.Subtle
+	fs.Blurred.Placeholder = th.Subtle
+	fs.Focused.Prompt = th.Muted
+	fs.Blurred.Prompt = th.Subtle
+	m.filterIn.SetStyles(fs)
 	// The note is a wrapping textarea; strip the default cursor-line
 	// background so it reads as the rest of the form (plain text, with a
 	// blinking block cursor) and stays calm on light and dark terminals.
@@ -257,6 +276,17 @@ func (m *Model) moveCursor(d int) {
 	m.cursor = min(max(m.cursor+d, 0), max(m.rowCount()-1, 0))
 }
 
+// clampCursor keeps the selection inside the current (possibly filtered) list.
+func (m *Model) clampCursor() {
+	m.cursor = min(max(m.cursor, 0), max(m.rowCount()-1, 0))
+}
+
+// clearFilter drops the active "/" filter and its input.
+func (m *Model) clearFilter() {
+	m.query = ""
+	m.filterIn.Reset()
+}
+
 func memberByKey(r store.Room, key string) (store.Member, bool) {
 	for _, mem := range r.Members {
 		if mem.Key == key {
@@ -290,15 +320,48 @@ func (m Model) devices() []store.Member {
 // rowCount is the length of the current tab's list.
 func (m Model) rowCount() int { return len(m.rows()) }
 
-// rows is the member list of the current tab.
+// rows is the member list of the current tab, narrowed by the active "/"
+// filter (the full list when the filter is empty).
 func (m Model) rows() []store.Member {
+	var all []store.Member
 	switch m.tab {
 	case tabNodes:
-		return m.nodes()
+		all = m.nodes()
 	case tabDevices:
-		return m.devices()
+		all = m.devices()
 	}
-	return nil
+	if m.query == "" {
+		return all
+	}
+	out := make([]store.Member, 0, len(all))
+	for _, mem := range all {
+		if m.matches(mem) {
+			out = append(out, mem)
+		}
+	}
+	return out
+}
+
+// matches reports whether mem passes the "/" filter: its name or note, plus
+// the OS on an online node, or the device type on the devices tab.
+func (m Model) matches(mem store.Member) bool {
+	q := strings.ToLower(m.query)
+	if strings.Contains(strings.ToLower(mem.Name), q) || strings.Contains(strings.ToLower(mem.Note), q) {
+		return true
+	}
+	switch m.tab {
+	case tabNodes:
+		if n, on := m.onlineNode(mem); on {
+			return strings.Contains(strings.ToLower(n.Platform), q)
+		}
+	case tabDevices:
+		typ := "ssh"
+		if mem.Device {
+			typ = "browser"
+		}
+		return strings.Contains(typ, q)
+	}
+	return false
 }
 
 func (m Model) selected() (store.Member, bool) {
@@ -368,14 +431,17 @@ func (m Model) Update(msg tea.Msg) (tea.Model, tea.Cmd) {
 		}
 		switch msg.Mouse().Button {
 		case tea.MouseWheelUp:
-			m.moveCursor(-scrollStep)
+			m.moveCursor(-m.scrollStep())
 		case tea.MouseWheelDown:
-			m.moveCursor(scrollStep)
+			m.moveCursor(m.scrollStep())
 		}
 		return m, nil
 	case tea.PasteMsg:
 		if m.mode == modeForm || m.mode == modeNote {
 			return m.updateInput(msg)
+		}
+		if m.mode == modeFilter {
+			return m.updateFilter(msg)
 		}
 		return m, nil
 	case tea.KeyPressMsg:
@@ -413,6 +479,8 @@ func (m Model) handleKey(msg tea.KeyPressMsg) (tea.Model, tea.Cmd) {
 		return m.pairKey(msg)
 	case modeAddDevice:
 		return m.addDeviceKey(msg)
+	case modeFilter:
+		return m.filterKey(msg)
 	case modeHelp:
 		if key.Matches(msg, m.keys.Quit) {
 			return m, tea.Quit
@@ -423,10 +491,17 @@ func (m Model) handleKey(msg tea.KeyPressMsg) (tea.Model, tea.Cmd) {
 
 	k := m.keys
 	switch {
+	case msg.String() == "esc" && m.query != "":
+		// A settled filter is cleared without leaving the list.
+		m.clearFilter()
+		m.clampCursor()
+		return m, nil
 	case key.Matches(msg, k.Quit):
 		return m, tea.Quit
 	case key.Matches(msg, k.Help):
 		m.mode = modeHelp
+	case key.Matches(msg, k.Filter):
+		return m.openFilter()
 	case key.Matches(msg, k.Tab):
 		step := tab(1)
 		if msg.String() == "shift+tab" {
@@ -442,9 +517,9 @@ func (m Model) handleKey(msg tea.KeyPressMsg) (tea.Model, tea.Cmd) {
 	case key.Matches(msg, k.Down):
 		m.moveCursor(1)
 	case key.Matches(msg, k.PageUp):
-		m.moveCursor(-scrollStep)
+		m.moveCursor(-m.scrollStep())
 	case key.Matches(msg, k.PageDown):
-		m.moveCursor(scrollStep)
+		m.moveCursor(m.scrollStep())
 	case key.Matches(msg, k.Top):
 		m.cursor = 0
 	case key.Matches(msg, k.Bottom):
@@ -477,7 +552,47 @@ func (m Model) handleKey(msg tea.KeyPressMsg) (tea.Model, tea.Cmd) {
 func (m *Model) setTab(t tab) {
 	if t != m.tab {
 		m.tab, m.cursor = t, 0
+		m.clearFilter()
 	}
+}
+
+// openFilter enters the "/" filter input, seeding it with the active query.
+func (m Model) openFilter() (tea.Model, tea.Cmd) {
+	m.mode = modeFilter
+	m.filterIn.SetValue(m.query)
+	m.filterIn.CursorEnd()
+	m.clampCursor()
+	return m, m.filterIn.Focus()
+}
+
+// filterKey drives the "/" filter input: esc clears the filter and leaves,
+// enter keeps the query and returns to the list, and every other key narrows
+// the list live.
+func (m Model) filterKey(msg tea.KeyPressMsg) (tea.Model, tea.Cmd) {
+	switch msg.String() {
+	case "esc":
+		m.mode = modeNormal
+		m.filterIn.Blur()
+		m.clearFilter()
+		m.clampCursor()
+		return m, nil
+	case "enter":
+		m.mode = modeNormal
+		m.filterIn.Blur()
+		return m, nil
+	}
+	return m.updateFilter(msg)
+}
+
+// updateFilter feeds a message to the filter input and mirrors its value into
+// the live query, keeping the cursor inside the narrowed list.
+func (m Model) updateFilter(msg tea.Msg) (tea.Model, tea.Cmd) {
+	m.filterIn.SetWidth(max(m.frameW()-2, 4))
+	var cmd tea.Cmd
+	m.filterIn, cmd = m.filterIn.Update(msg)
+	m.query = m.filterIn.Value()
+	m.clampCursor()
+	return m, cmd
 }
 
 // copyCmd copies the most useful command for the current view via OSC 52.

@@ -882,3 +882,179 @@ func TestInviteWithoutWeb(t *testing.T) {
 		t.Fatalf("a on the devices tab without a browser should open the ssh-key form: mode=%v", m.mode)
 	}
 }
+
+// lastSeen must dispatch on the device type: an ssh key's presence rides
+// SSHSeen, so a connected key reads "now" and a disconnected one a relative
+// time — never "never" (the bug this fixes).
+func TestLastSeenSSHKey(t *testing.T) {
+	m, ms := newTestModel(t, 100, 40)
+	ms.AddMember(m.roomID, newKey(t, ""), "phone", adminOnly)
+	m.refresh()
+	phone := member(t, ms, m.roomID, "phone")
+
+	if got := m.lastSeen(phone); got != "never" {
+		t.Fatalf("an ssh key never connected should read never, got %q", got)
+	}
+	detach := m.mesh.AttachSSH(phone.Key)
+	m.refresh()
+	if got := m.lastSeen(phone); got != "now" {
+		t.Fatalf("a connected ssh key should read now, got %q", got)
+	}
+	// The devices tab lists the key first (self) then phone; select phone.
+	m = send(m, keyPress("2"), keyPress("j"))
+	if v := strings.Join(strings.Fields(plain(m)), " "); !strings.Contains(v, "last seen now") {
+		t.Errorf("devices tab should show the ssh key online:\n%s", v)
+	}
+
+	detach()
+	m.refresh()
+	m.now = time.Now().Add(2 * time.Minute)
+	if got := m.lastSeen(phone); got != "2m ago" {
+		t.Fatalf("a disconnected ssh key should read a relative time, got %q (never is the bug)", got)
+	}
+	if v := strings.Join(strings.Fields(plain(m)), " "); !strings.Contains(v, "last seen 2m ago") {
+		t.Errorf("devices tab should show the ssh key's last seen:\n%s", v)
+	}
+}
+
+// A tall terminal grows the list pane past its old fixed 6 rows, and the
+// body still fits the frame exactly.
+func TestResponsiveListHeight(t *testing.T) {
+	m, ms := newTestModel(t, 100, 40)
+	for i := 0; i < 15; i++ {
+		if _, err := ms.AddMember(m.roomID, newKey(t, ""), fmt.Sprintf("node-%02d", i), reachable); err != nil {
+			t.Fatal(err)
+		}
+	}
+	m.refresh()
+	if got := m.listRows(); got <= 6 {
+		t.Fatalf("listRows = %d on a 40-row terminal, want more than 6", got)
+	}
+	v := plain(m)
+	for i := 0; i < 15; i++ {
+		if !strings.Contains(v, fmt.Sprintf("node-%02d", i)) {
+			t.Errorf("node-%02d is not visible without scrolling:\n%s", i, v)
+		}
+	}
+	if strings.Contains(v, "above") || strings.Contains(v, "more") {
+		t.Errorf("15 rows should fit without an overflow hint:\n%s", v)
+	}
+	if lines := strings.Split(m.render(), "\n"); len(lines) != 40 {
+		t.Errorf("frame is %d lines, want 40", len(lines))
+	}
+
+	// Compact and uninitialized terminals never list fewer than the old fixed
+	// 6 rows.
+	compact, _ := newTestModel(t, 100, 24)
+	if got := compact.listRows(); got < 6 {
+		t.Errorf("listRows on a 24-row terminal = %d, want at least 6", got)
+	}
+	compact.h = 0
+	if got := compact.listRows(); got != 6 {
+		t.Errorf("listRows with no size = %d, want 6", got)
+	}
+}
+
+// / narrows the list live, enter keeps the filter for navigation, esc clears
+// it, a zero-match filter explains itself, and a tab switch drops it.
+func TestFilterNodes(t *testing.T) {
+	m, ms := newTestModel(t, 100, 40)
+	ms.AddMember(m.roomID, newKey(t, ""), "gpu-1", reachable)
+	ms.AddMember(m.roomID, newKey(t, ""), "gpu-2", reachable)
+	ms.AddMember(m.roomID, newKey(t, ""), "macbook", reachable)
+	m.refresh()
+	all := m.rowCount()
+
+	m = send(m, keyPress("/"))
+	if m.mode != modeFilter {
+		t.Fatalf("/ should enter filter mode, mode=%v", m.mode)
+	}
+	m = typeText(m, "gpu")
+	if got := m.rowCount(); got != 2 {
+		t.Fatalf("filtered rows = %d, want 2", got)
+	}
+	if v := plain(m); !strings.Contains(v, "gpu-1") || strings.Contains(v, "macbook") {
+		t.Errorf("filtered view should hold only the gpu nodes:\n%s", v)
+	}
+
+	// enter keeps the filter active and returns to list navigation.
+	m = send(m, keyPress("enter"))
+	if m.mode != modeNormal {
+		t.Fatalf("enter should leave filter mode, mode=%v", m.mode)
+	}
+	if m.query != "gpu" {
+		t.Fatalf("enter should keep the query, got %q", m.query)
+	}
+	if v := plain(m); !strings.Contains(v, "/gpu") || !strings.Contains(v, "esc to clear") {
+		t.Errorf("an active filter should show its indicator:\n%s", v)
+	}
+	before := m.cursor
+	m = send(m, keyPress("j"))
+	if m.rowCount() > 1 && m.cursor == before {
+		t.Errorf("j should still move within the filtered list")
+	}
+
+	// esc clears the filter and restores every row.
+	m = send(m, keyPress("esc"))
+	if m.query != "" {
+		t.Fatalf("esc should clear the filter, got %q", m.query)
+	}
+	if got := m.rowCount(); got != all {
+		t.Fatalf("restored rows = %d, want %d", got, all)
+	}
+	if strings.Contains(plain(m), "esc to clear") {
+		t.Errorf("the indicator should be gone after esc:\n%s", plain(m))
+	}
+
+	// A filter that matches nothing explains itself.
+	m = send(m, keyPress("/"))
+	m = typeText(m, "zzz")
+	if v := plain(m); !strings.Contains(v, `No matches for "zzz"`) || !strings.Contains(v, "(esc to clear)") {
+		t.Errorf("zero matches should show the no-match message:\n%s", v)
+	}
+	if v := plain(m); strings.Contains(v, "No nodes yet") {
+		t.Errorf("the no-match state should be distinct from the empty room:\n%s", v)
+	}
+
+	// Switching tabs clears the active filter.
+	m = send(m, keyPress("esc"))
+	m = send(m, keyPress("/"))
+	m = typeText(m, "gpu")
+	m = send(m, keyPress("enter"))
+	if m.query != "gpu" {
+		t.Fatalf("filter should be active before the tab switch, got %q", m.query)
+	}
+	m = send(m, keyPress("2"))
+	if m.query != "" {
+		t.Fatalf("a tab switch should clear the filter, got %q", m.query)
+	}
+}
+
+// The node detail block surfaces the node's edge region and NAT class.
+func TestNodeDetailRegionNAT(t *testing.T) {
+	m, ms := newTestModel(t, 100, 40)
+	ms.AddMember(m.roomID, newKey(t, ""), "gpu", reachable)
+	m.refresh()
+	mem := member(t, ms, m.roomID, "gpu")
+
+	m.online[mem.Key] = mesh.NodeInfo{Name: "gpu", Key: mem.Key, Region: "sin", NAT: "cone"}
+	got := ansi.Strip(m.nodeDetail(mem, m.frameW()))
+	if !strings.Contains(got, "edge") || !strings.Contains(got, "sin · cone") {
+		t.Errorf("both set should render an edge row with region and nat:\n%s", got)
+	}
+
+	m.online[mem.Key] = mesh.NodeInfo{Name: "gpu", Key: mem.Key, Region: "sin"}
+	if got := ansi.Strip(m.nodeDetail(mem, m.frameW())); !strings.Contains(got, "sin") || strings.Contains(got, "nat:") {
+		t.Errorf("region only should render just the region:\n%s", got)
+	}
+
+	m.online[mem.Key] = mesh.NodeInfo{Name: "gpu", Key: mem.Key, NAT: "cone"}
+	if got := ansi.Strip(m.nodeDetail(mem, m.frameW())); !strings.Contains(got, "nat: cone") {
+		t.Errorf("nat only should render nat:\n%s", got)
+	}
+
+	m.online = map[string]mesh.NodeInfo{}
+	if got := ansi.Strip(m.nodeDetail(mem, m.frameW())); strings.Contains(got, "edge") {
+		t.Errorf("an offline node should have no edge row:\n%s", got)
+	}
+}
