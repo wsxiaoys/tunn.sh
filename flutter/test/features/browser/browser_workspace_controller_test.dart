@@ -922,4 +922,134 @@ void main() {
       );
     });
   });
+
+  group('saved apps', () {
+    WebAppEntry app(
+      String id, {
+      String? name,
+      String? startUrl,
+      bool standalone = false,
+    }) {
+      return WebAppEntry(
+        id: id,
+        name: name ?? id,
+        startUrl: startUrl ?? 'http://$id.tunn:3000',
+        standalone: standalone,
+        createdAt: DateTime.utc(2026, 3, 4, 5, 6, 7),
+      );
+    }
+
+    test('addApp puts the newest first and persists it', () async {
+      final storage = BrowserStorageRepository(MemoryKvStore());
+      final controller = build(storage: storage);
+
+      await controller.addApp(app('ovis'));
+      await controller.addApp(app('grafana'));
+
+      expect(controller.apps.map((entry) => entry.id), ['grafana', 'ovis']);
+      expect(
+        (await storage.loadApps()).map((entry) => entry.id),
+        ['grafana', 'ovis'],
+      );
+    });
+
+    test('addApp with an existing id replaces rather than duplicates it',
+        () async {
+      final controller = build();
+      await controller.addApp(app('ovis', name: 'Ovis'));
+      await controller.addApp(app('ovis', name: 'Ovis 2'));
+
+      expect(controller.apps, hasLength(1));
+      expect(controller.apps.single.name, 'Ovis 2');
+    });
+
+    test('updateApp replaces in place, and adds an unknown id', () async {
+      final controller = build();
+      await controller.addApp(app('ovis', name: 'Ovis'));
+      await controller.addApp(app('grafana', name: 'Grafana'));
+
+      await controller.updateApp(app('ovis', name: 'Ovis HQ'));
+      expect(controller.apps.map((entry) => entry.name), [
+        'Grafana',
+        'Ovis HQ',
+      ]);
+
+      await controller.updateApp(app('ha', name: 'Home Assistant'));
+      expect(controller.apps.first.id, 'ha');
+    });
+
+    test('removeApp drops the app and persists the change', () async {
+      final storage = BrowserStorageRepository(MemoryKvStore());
+      final controller = build(storage: storage);
+      await controller.addApp(app('ovis'));
+      await controller.addApp(app('grafana'));
+
+      await controller.removeApp('ovis');
+      expect(controller.apps.map((entry) => entry.id), ['grafana']);
+      expect(
+        (await storage.loadApps()).map((entry) => entry.id),
+        ['grafana'],
+      );
+
+      // Removing an unknown id is a no-op.
+      await controller.removeApp('nope');
+      expect(controller.apps, hasLength(1));
+    });
+
+    test('findAppForUrl matches the exact start URL, then the origin',
+        () async {
+      final controller = build();
+      await controller.addApp(
+        app('ovis', startUrl: 'http://laptop.tunn:7317'),
+      );
+
+      expect(controller.findAppForUrl('http://laptop.tunn:7317')!.id, 'ovis');
+      expect(
+        controller.findAppForUrl('http://laptop.tunn:7317/#/chat')!.id,
+        'ovis',
+      );
+      expect(controller.findAppForUrl('http://grafana.tunn:8080'), isNull);
+      expect(controller.findAppForUrl(''), isNull);
+    });
+
+    test('loadPersisted restores the saved apps', () async {
+      final storage = BrowserStorageRepository(MemoryKvStore());
+      await storage.saveApps([app('ovis', name: 'Ovis')]);
+      final controller = build(storage: storage);
+
+      await controller.loadPersisted();
+
+      expect(controller.apps.single.id, 'ovis');
+      expect(controller.apps.single.name, 'Ovis');
+    });
+  });
+
+  group('detected manifest', () {
+    test('the active tab surfaces the driver manifest and notifies', () async {
+      final controller = build();
+      controller.newTab();
+      var notifications = 0;
+      controller.addListener(() => notifications += 1);
+
+      factory.last.emitDetectedManifest(
+        const DetectedWebAppManifest(
+          name: 'Ovis',
+          startUrl: 'http://laptop.tunn:7317',
+        ),
+      );
+
+      expect(controller.detectedManifest, isNotNull);
+      expect(controller.activeTab!.detectedManifest!.name, 'Ovis');
+      expect(notifications, greaterThan(0));
+    });
+
+    test('a page with no manifest reads as null', () async {
+      final controller = build();
+      controller.newTab();
+
+      factory.last.emitDetectedManifest(null);
+
+      expect(controller.detectedManifest, isNull);
+    });
+  });
 }

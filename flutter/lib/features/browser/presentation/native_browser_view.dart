@@ -1,6 +1,7 @@
 import 'dart:async';
 import 'dart:io';
 
+import 'package:conduit/features/browser/data/browser_storage_repository.dart';
 import 'package:flutter/foundation.dart';
 import 'package:flutter/material.dart';
 import 'package:flutter/services.dart';
@@ -206,6 +207,11 @@ abstract interface class BrowserWebViewDriver {
   /// emitted (deduped natively).
   Stream<bool> get chromeCollapsed;
 
+  /// The Web App Manifest the current page declared, or null when the page is
+  /// not an installable web app. Reset to null when a new navigation starts,
+  /// so a stale manifest never outlives the page it came from.
+  ValueListenable<DetectedWebAppManifest?> get detectedManifest;
+
   /// Loads [url].
   Future<void> loadUrl(String url);
 
@@ -288,6 +294,12 @@ class NativeBrowserController implements BrowserWebViewDriver {
   @override
   Stream<bool> get chromeCollapsed => _chromeCollapsed.stream;
 
+  /// The latest Web App Manifest the native view detected for the current
+  /// page, or null when the page is not an installable web app.
+  @override
+  final ValueNotifier<DetectedWebAppManifest?> detectedManifest =
+      ValueNotifier<DetectedWebAppManifest?>(null);
+
   /// The id of the attached platform view, or null when none is attached.
   int? get viewId => _viewId;
 
@@ -310,6 +322,7 @@ class NativeBrowserController implements BrowserWebViewDriver {
     _viewId = null;
     navigation.value = null;
     error.value = null;
+    detectedManifest.value = null;
   }
 
   /// Loads [url]. A no-op before [attach]. Clears any stale load error first, so
@@ -317,6 +330,10 @@ class NativeBrowserController implements BrowserWebViewDriver {
   @override
   Future<void> loadUrl(String url) {
     error.value = null;
+    // A new navigation starts from a clean slate: drop the previous page's
+    // manifest so the "Add App" affordance does not linger on a page that has
+    // no manifest.
+    detectedManifest.value = null;
     return _invoke('loadUrl', {'url': url});
   }
 
@@ -391,6 +408,7 @@ class NativeBrowserController implements BrowserWebViewDriver {
     _chromeCollapsed.close();
     navigation.dispose();
     error.dispose();
+    detectedManifest.dispose();
   }
 
   Future<void> _invoke(String method, [Map<String, Object?>? arguments]) async {
@@ -429,6 +447,12 @@ class NativeBrowserController implements BrowserWebViewDriver {
         if (collapsed != null) {
           _chromeCollapsed.add(collapsed);
         }
+      case 'onWebAppManifest':
+        // A null (or malformed) payload means the page is not an installable
+        // web app; anything else is the detected manifest.
+        detectedManifest.value = DetectedWebAppManifest.tryParse(
+          call.arguments,
+        );
     }
     return null;
   }

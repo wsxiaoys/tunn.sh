@@ -1,3 +1,4 @@
+import 'package:conduit/features/browser/data/browser_storage_repository.dart';
 import 'package:conduit/features/browser/presentation/native_browser_view.dart';
 import 'package:flutter/material.dart';
 import 'package:flutter/services.dart';
@@ -85,6 +86,18 @@ void main() {
       await controller.loadUrl('http://laptop.tunn:8080');
 
       expect(controller.error.value, isNull);
+    });
+
+    test('loadUrl clears a stale detected manifest', () async {
+      attachWithRecorder();
+      controller.detectedManifest.value = const DetectedWebAppManifest(
+        name: 'Ovis',
+        startUrl: 'http://laptop.tunn:7317',
+      );
+
+      await controller.loadUrl('http://laptop.tunn:8080');
+
+      expect(controller.detectedManifest.value, isNull);
     });
 
     test('re-attaching detaches the previous view', () async {
@@ -260,6 +273,46 @@ void main() {
       expect(controller.navigation.value, isNull);
       expect(controller.error.value, isNull);
       expect(controller.viewId, isNull);
+    });
+
+    test('an onWebAppManifest event updates the detected manifest', () async {
+      await emit(7, 'onWebAppManifest', {
+        'name': 'Ovis',
+        'shortName': 'Ovis',
+        'startUrl': 'http://laptop.tunn:7317/',
+        'display': 'standalone',
+        'themeColor': '#101014',
+        'iconDataUrl': 'data:image/png;base64,AAAA',
+      });
+
+      final manifest = controller.detectedManifest.value!;
+      expect(manifest.name, 'Ovis');
+      expect(manifest.startUrl, 'http://laptop.tunn:7317/');
+      expect(manifest.display, 'standalone');
+      expect(manifest.isStandalone, isTrue);
+    });
+
+    test('a malformed or manifest-less event clears the detected manifest',
+        () async {
+      await emit(7, 'onWebAppManifest', {
+        'name': 'Ovis',
+        'startUrl': 'http://laptop.tunn:7317',
+      });
+      expect(controller.detectedManifest.value, isNotNull);
+
+      await emit(7, 'onWebAppManifest', {'nope': true});
+      expect(controller.detectedManifest.value, isNull);
+    });
+
+    test('detach clears the detected manifest', () async {
+      await emit(7, 'onWebAppManifest', {
+        'name': 'Ovis',
+        'startUrl': 'http://laptop.tunn:7317',
+      });
+      expect(controller.detectedManifest.value, isNotNull);
+
+      controller.detach();
+      expect(controller.detectedManifest.value, isNull);
     });
   });
 
