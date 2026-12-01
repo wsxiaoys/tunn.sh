@@ -66,9 +66,35 @@ void main() {
     );
   }
 
-  /// The text currently shown in the address bar.
-  String addressText(WidgetTester tester) =>
-      tester.widget<TextField>(find.byType(TextField)).controller!.text;
+  /// The editable address field (present only while the bar is focused).
+  final addressField = find.byKey(const ValueKey('address-field'));
+
+  /// The read-only address display (present only while the bar is blurred).
+  final addressDisplay = find.byKey(const ValueKey('address-display'));
+
+  /// The text currently shown in the address bar: the focused field's text, or
+  /// the blurred display's line (empty when the bar shows its hint).
+  String addressText(WidgetTester tester) {
+    if (addressField.evaluate().isNotEmpty) {
+      return tester.widget<TextField>(addressField).controller!.text;
+    }
+    final line = find.byKey(const ValueKey('address-display-text'));
+    if (line.evaluate().isNotEmpty) {
+      return tester.widget<Text>(line).data!;
+    }
+    return '';
+  }
+
+  /// Focuses the address bar: taps the read-only display when the bar is
+  /// blurred, or the field itself when it is already focused.
+  Future<void> focusAddress(WidgetTester tester) async {
+    if (addressField.evaluate().isEmpty) {
+      await tester.tap(addressDisplay);
+    } else {
+      tester.widget<TextField>(addressField).focusNode!.requestFocus();
+    }
+    await tester.pumpAndSettle();
+  }
 
   testWidgets('renders the home with the online nodes and an empty recent hint',
       (tester) async {
@@ -117,7 +143,9 @@ void main() {
     expect(find.text('Box dev'), findsOneWidget);
     expect(find.text('NODES'), findsOneWidget);
     expect(find.text('RECENT'), findsOneWidget);
-    expect(find.text('http://grafana.tunn:8080'), findsOneWidget);
+    // The Recent list shows the clean host form, without the scheme.
+    expect(find.text('grafana.tunn:8080'), findsOneWidget);
+    expect(find.text('http://grafana.tunn:8080'), findsNothing);
     expect(find.text('Clear'), findsOneWidget);
 
     final bookmarksY = tester.getTopLeft(find.text('BOOKMARKS')).dy;
@@ -143,7 +171,7 @@ void main() {
     await tester.pumpWidget(wrap(browserWorkspace, roomController));
     await tester.pumpAndSettle();
 
-    await tester.tap(find.text('http://grafana.tunn:8080'));
+    await tester.tap(find.text('grafana.tunn:8080'));
     await tester.pumpAndSettle();
 
     expect(factory.last.loads, ['http://grafana.tunn:8080']);
@@ -181,7 +209,7 @@ void main() {
     await tester.tap(find.byTooltip('Remove recent').first);
     await tester.pumpAndSettle();
     expect(browserWorkspace.recentUrls, ['http://prom.tunn:9090']);
-    expect(find.text('http://grafana.tunn:8080'), findsNothing);
+    expect(find.text('grafana.tunn:8080'), findsNothing);
 
     await tester.tap(find.text('Clear'));
     await tester.pumpAndSettle();
@@ -428,7 +456,8 @@ void main() {
     await tester.pumpAndSettle();
 
     // A bare room node name is auto-qualified against the live node list.
-    await tester.enterText(find.byType(TextField), 'laptop:8080');
+    await focusAddress(tester);
+    await tester.enterText(addressField, 'laptop:8080');
     await tester.testTextInput.receiveAction(TextInputAction.go);
     await tester.pumpAndSettle();
 
@@ -597,9 +626,9 @@ void main() {
     );
     await tester.pumpAndSettle();
 
-    final textField = tester.widget<TextField>(find.byType(TextField));
-    textField.focusNode!.requestFocus();
-    await tester.pump();
+    // Tapping the blurred display focuses the bar and reveals the editable
+    // field, with the whole URL selected.
+    await focusAddress(tester);
 
     final editable = tester.widget<EditableText>(
       find.byType(EditableText).first,
@@ -635,14 +664,14 @@ void main() {
     expect(
       find.descendant(
         of: find.byType(TabSwitcherSheet),
-        matching: find.text('http://a.tunn:3000'),
+        matching: find.text('a.tunn:3000'),
       ),
       findsOneWidget,
     );
     expect(
       find.descendant(
         of: find.byType(TabSwitcherSheet),
-        matching: find.text('http://b.tunn:8080'),
+        matching: find.text('b.tunn:8080'),
       ),
       findsOneWidget,
     );
@@ -767,7 +796,7 @@ void main() {
     expect(find.byType(TabSwitcherSheet), findsNothing);
   });
 
-  testWidgets('Close all closes a single tab without a dialog', (tester) async {
+  testWidgets('Close all is hidden while a single tab is open', (tester) async {
     final browserWorkspace = workspace();
     await browserWorkspace.ensureProxy();
     final roomController = await room(const []);
@@ -780,7 +809,15 @@ void main() {
 
     await tester.tap(find.byTooltip('Tabs'));
     await tester.pumpAndSettle();
-    await tester.tap(find.byKey(const ValueKey('close-all-tabs')));
+
+    // One tab: its row's own `×` says everything `Close all` would, so the
+    // bulk action is not offered at all.
+    expect(find.byKey(const ValueKey('close-all-tabs')), findsNothing);
+    expect(find.text('Close all'), findsNothing);
+    expect(find.byTooltip('Close tab'), findsOneWidget);
+
+    // The row's `×` still closes it, with no confirmation dialog.
+    await tester.tap(find.byTooltip('Close tab'));
     await tester.pumpAndSettle();
 
     expect(find.byType(AlertDialog), findsNothing);
@@ -1140,8 +1177,7 @@ void main() {
     final roomController = await room(const []);
     await pumpLoadedPage(tester, browserWorkspace, roomController);
 
-    await tester.tap(find.byType(TextField).first);
-    await tester.pumpAndSettle();
+    await focusAddress(tester);
 
     factory.last.emitChromeCollapsed(true);
     await tester.pumpAndSettle();
@@ -1271,13 +1307,12 @@ void main() {
     expect(find.byKey(const ValueKey('address-suggestions')), findsNothing);
 
     // Focusing on the home state offers the pinned bookmark and the online node.
-    await tester.tap(find.byType(TextField));
-    await tester.pumpAndSettle();
+    await focusAddress(tester);
     expect(find.byKey(const ValueKey('address-suggestions')), findsOneWidget);
     expect(find.text('laptop.tunn'), findsOneWidget);
 
     // Typing filters the dropdown to the matching bookmark.
-    await tester.enterText(find.byType(TextField), 'box');
+    await tester.enterText(addressField, 'box');
     await tester.pumpAndSettle();
     expect(find.text('Box dev'), findsWidgets);
     expect(find.text('laptop.tunn'), findsNothing);
@@ -1290,8 +1325,10 @@ void main() {
 
     expect(factory.last.loads, ['http://box.tunn:3000']);
     expect(find.byKey(const ValueKey('address-suggestions')), findsNothing);
-    expect(tester.widget<TextField>(find.byType(TextField)).focusNode!.hasFocus,
-        isFalse);
+    // Selecting leaves the editing form, back to the clean display.
+    expect(addressField, findsNothing);
+    expect(addressDisplay, findsOneWidget);
+    expect(addressText(tester), 'box.tunn:3000');
   });
 
   testWidgets('a node suggestion opens the port picker', (tester) async {
@@ -1304,8 +1341,7 @@ void main() {
     await tester.pumpWidget(wrap(browserWorkspace, roomController));
     await tester.pumpAndSettle();
 
-    await tester.tap(find.byType(TextField));
-    await tester.pumpAndSettle();
+    await focusAddress(tester);
 
     await tester.tap(
       find.byKey(const ValueKey('suggestion-node-http://laptop.tunn')),
@@ -1328,19 +1364,22 @@ void main() {
     );
     await tester.pumpAndSettle();
 
-    // Unfocused, with text: the clear button is collapsed so the port stays
-    // readable on a narrow screen, and the bar shows the clean host form.
+    // Unfocused, with text: the bar is a read-only, ellipsizing display in the
+    // clean host form, with no editable field to clip the port.
     expect(addressText(tester), 'laptop.tunn:8080');
+    expect(addressDisplay, findsOneWidget);
+    expect(addressField, findsNothing);
     expect(find.byTooltip('Clear'), findsNothing);
 
-    // Focused, with text: the full URL is restored and the clear button offered.
-    tester.widget<TextField>(find.byType(TextField)).focusNode!.requestFocus();
-    await tester.pumpAndSettle();
+    // Focusing swaps in the editable field, restores the full URL, and offers
+    // the clear button.
+    await focusAddress(tester);
     expect(addressText(tester), 'http://laptop.tunn:8080');
+    expect(addressField, findsOneWidget);
     expect(find.byTooltip('Clear'), findsOneWidget);
 
     // Focused, empty: nothing left to clear.
-    await tester.enterText(find.byType(TextField), '');
+    await tester.enterText(addressField, '');
     await tester.pumpAndSettle();
     expect(find.byTooltip('Clear'), findsNothing);
   });
@@ -1376,8 +1415,7 @@ void main() {
     expect(find.byKey(const ValueKey('address-suggestions')), findsNothing);
 
     // Focusing restores the full URL and selects it all.
-    tester.widget<TextField>(find.byType(TextField)).focusNode!.requestFocus();
-    await tester.pumpAndSettle();
+    await focusAddress(tester);
     expect(addressText(tester), 'http://grafana.tunn:3000/dashboards');
     final editable = tester.widget<EditableText>(
       find.byType(EditableText).first,
@@ -1395,7 +1433,7 @@ void main() {
     expect(find.text('laptop.tunn'), findsOneWidget);
 
     // Typing filters the list down to the matching bookmark.
-    await tester.enterText(find.byType(TextField), 'box');
+    await tester.enterText(addressField, 'box');
     await tester.pumpAndSettle();
     expect(find.text('Box dev'), findsOneWidget);
     expect(find.text('laptop.tunn'), findsNothing);
@@ -1426,8 +1464,7 @@ void main() {
         navigationState(url: 'http://grafana.tunn:3000/dashboards');
     await tester.pump();
 
-    tester.widget<TextField>(find.byType(TextField)).focusNode!.requestFocus();
-    await tester.pumpAndSettle();
+    await focusAddress(tester);
     final scrim = find.byKey(const ValueKey('address-suggestions-scrim'));
     expect(scrim, findsOneWidget);
     expect(find.byKey(const ValueKey('address-suggestions')), findsOneWidget);
@@ -1438,10 +1475,9 @@ void main() {
     await tester.pumpAndSettle();
 
     expect(find.byKey(const ValueKey('address-suggestions')), findsNothing);
-    expect(
-      tester.widget<TextField>(find.byType(TextField)).focusNode!.hasFocus,
-      isFalse,
-    );
+    // Blurring swaps the editable field back for the read-only display.
+    expect(addressField, findsNothing);
+    expect(addressDisplay, findsOneWidget);
     // The unfocused bar is back to the clean host form.
     expect(addressText(tester), 'grafana.tunn:3000/dashboards');
   });
@@ -1531,15 +1567,15 @@ void main() {
     await tester.pumpAndSettle();
     final sheet = find.byType(TabSwitcherSheet);
     expect(
-      find.descendant(of: sheet, matching: find.text('http://a.tunn:3000')),
+      find.descendant(of: sheet, matching: find.text('a.tunn:3000')),
       findsOneWidget,
     );
     expect(
-      find.descendant(of: sheet, matching: find.text('http://b.tunn:8080')),
+      find.descendant(of: sheet, matching: find.text('b.tunn:8080')),
       findsOneWidget,
     );
     expect(
-      find.descendant(of: sheet, matching: find.text('http://c.tunn:9090')),
+      find.descendant(of: sheet, matching: find.text('c.tunn:9090')),
       findsOneWidget,
     );
     expect(
@@ -1757,5 +1793,216 @@ void main() {
 
     expect(find.byKey(const ValueKey('browser-error')), findsOneWidget);
     expect(find.byKey(const ValueKey('browser-connecting')), findsNothing);
+  });
+
+  /// The foreground colour a `TextButton` resolves to when enabled.
+  Color? buttonForeground(WidgetTester tester, Finder finder) =>
+      tester
+          .widget<TextButton>(finder)
+          .style
+          ?.foregroundColor
+          ?.resolve(<WidgetState>{});
+
+  testWidgets('the focused address bar collapses the chrome and offers Cancel',
+      (tester) async {
+    final browserWorkspace = workspace();
+    await browserWorkspace.ensureProxy();
+    final roomController = await room(const []);
+
+    await tester.pumpWidget(
+      wrap(browserWorkspace, roomController, initialUrl: 'laptop.tunn:8080'),
+    );
+    await tester.pumpAndSettle();
+
+    // Blurred: the room button, the star and the reload control are all up,
+    // squeezing the bar into the middle of the top bar.
+    expect(find.byTooltip('Room'), findsOneWidget);
+    expect(find.byTooltip('Bookmark'), findsOneWidget);
+    expect(find.byTooltip('Reload page'), findsOneWidget);
+    expect(find.byKey(const ValueKey('address-cancel')), findsNothing);
+    final blurredWidth = tester.getSize(addressDisplay).width;
+
+    await focusAddress(tester);
+
+    // Focused: the peripheral chrome steps aside, Cancel takes the right edge,
+    // and the field gains the width the three controls used to occupy.
+    expect(addressField, findsOneWidget);
+    expect(find.byTooltip('Room'), findsNothing);
+    expect(find.byTooltip('Bookmark'), findsNothing);
+    expect(find.byTooltip('Reload page'), findsNothing);
+    expect(find.byKey(const ValueKey('address-cancel')), findsOneWidget);
+    expect(tester.getSize(addressField).width, greaterThan(blurredWidth));
+
+    // Cancel blurs the bar and restores the full chrome.
+    await tester.tap(find.byKey(const ValueKey('address-cancel')));
+    await tester.pumpAndSettle();
+    expect(addressField, findsNothing);
+    expect(addressDisplay, findsOneWidget);
+    expect(find.byTooltip('Room'), findsOneWidget);
+    expect(find.byTooltip('Bookmark'), findsOneWidget);
+  });
+
+  testWidgets('the tab switcher shows Start page, never about:blank',
+      (tester) async {
+    final browserWorkspace = workspace();
+    await browserWorkspace.ensureProxy();
+    final roomController = await room(const []);
+
+    await tester.pumpWidget(wrap(browserWorkspace, roomController));
+    await tester.pumpAndSettle();
+
+    // A blank tab plus a loaded one, so `Close all` is offered as well.
+    browserWorkspace.newTab();
+    browserWorkspace.newTab(url: 'http://a.tunn:3000');
+    await tester.pump();
+
+    await tester.tap(find.byTooltip('Tabs'));
+    await tester.pumpAndSettle();
+
+    final sheet = find.byType(TabSwitcherSheet);
+    expect(sheet, findsOneWidget);
+    expect(find.text('about:blank'), findsNothing);
+    // The blank tab reads as a start page, and its URL line carries no scheme.
+    expect(find.text('Start page'), findsOneWidget);
+    expect(find.descendant(of: sheet, matching: find.text('a.tunn:3000')),
+        findsOneWidget);
+
+    // `Close all` is up with two tabs, tinted with the danger colour rather
+    // than the positive accent.
+    final scheme = Theme.of(tester.element(sheet)).colorScheme;
+    expect(
+      buttonForeground(tester, find.byKey(const ValueKey('close-all-tabs'))),
+      scheme.error,
+    );
+
+    // The active row's title is accented and bold while its URL stays muted.
+    final activeTitle = tester.widget<Text>(
+      find.descendant(of: sheet, matching: find.text('a.tunn')),
+    );
+    expect(activeTitle.style?.color, scheme.primary);
+    expect(activeTitle.style?.fontWeight, FontWeight.w600);
+    final activeUrl = tester.widget<Text>(
+      find.descendant(of: sheet, matching: find.text('a.tunn:3000')),
+    );
+    expect(activeUrl.style?.color, scheme.onSurfaceVariant);
+
+    // Every row's `×` shares the right edge of `Close all`.
+    final closeAll = tester.getRect(
+      find.byKey(const ValueKey('close-all-tabs')),
+    );
+    final closes = find.byTooltip('Close tab');
+    expect(closes, findsNWidgets(2));
+    for (var i = 0; i < 2; i++) {
+      expect(
+        tester.getRect(closes.at(i)).right,
+        closeAll.right,
+        reason: 'the × column must line up with Close all',
+      );
+    }
+  });
+
+  testWidgets('the page-actions sheet bounds the zoom stepper and divides the '
+      'destructive row', (tester) async {
+    final browserWorkspace = workspace();
+    await browserWorkspace.ensureProxy();
+    final roomController = await room(const []);
+    await pumpLoadedPage(tester, browserWorkspace, roomController);
+
+    await tester.tap(find.byTooltip('More'));
+    await tester.pumpAndSettle();
+
+    // The redundant single-section `PAGE` header is gone.
+    expect(find.text('PAGE'), findsNothing);
+
+    // The zoom controls sit inside one bounded pill, each on a uniform 40×40
+    // touch target, with the percentage still readable between them.
+    final stepper = find.byKey(const ValueKey('page-zoom-stepper'));
+    expect(stepper, findsOneWidget);
+    expect(find.text('100%'), findsOneWidget);
+    final zoomOut = tester.getSize(find.byTooltip('Zoom out'));
+    final zoomIn = tester.getSize(find.byTooltip('Zoom in'));
+    expect(zoomOut.width, greaterThanOrEqualTo(40));
+    expect(zoomOut.height, greaterThanOrEqualTo(40));
+    expect(zoomIn.width, greaterThanOrEqualTo(40));
+    expect(zoomIn.height, greaterThanOrEqualTo(40));
+    expect(
+      tester.getSize(stepper).width,
+      greaterThan(zoomOut.width + zoomIn.width),
+    );
+
+    // `Clear site data` is separated by a hairline divider and danger-tinted.
+    final divider = find.byKey(const ValueKey('page-actions-divider'));
+    expect(divider, findsOneWidget);
+    expect(
+      tester.getTopLeft(divider).dy,
+      lessThan(tester.getTopLeft(find.text('Clear site data')).dy),
+    );
+    final danger = Theme.of(tester.element(stepper)).colorScheme.error;
+    expect(
+      tester
+          .widget<Text>(find.byKey(const ValueKey('clear-site-data-label')))
+          .style
+          ?.color,
+      danger,
+    );
+  });
+
+  testWidgets('the home aligns its trailing icons, title weights and muted '
+      'actions', (tester) async {
+    final storage = BrowserStorageRepository(MemoryKvStore());
+    await storage.saveBookmarks([
+      BrowserBookmark(
+        url: 'http://box.tunn:3000',
+        title: 'Box dev',
+        createdAt: DateTime.utc(2026),
+      ),
+    ]);
+    await storage.saveRecents(['http://grafana.tunn:8080']);
+    final browserWorkspace = workspace(storage: storage);
+    await browserWorkspace.loadPersisted();
+    await browserWorkspace.ensureProxy();
+    final roomController = await room(const [
+      RoomNode(name: 'laptop', online: true),
+    ]);
+
+    await tester.pumpWidget(wrap(browserWorkspace, roomController));
+    await tester.pumpAndSettle();
+
+    // The Recent tile shows the clean host form.
+    expect(find.text('grafana.tunn:8080'), findsOneWidget);
+
+    // Bookmarks and Nodes card titles share one weight.
+    final bookmarkTitle = tester.widget<Text>(find.text('Box dev'));
+    final nodeTitle = tester.widget<Text>(find.text('laptop'));
+    expect(bookmarkTitle.style?.fontWeight, nodeTitle.style?.fontWeight);
+
+    // The Recent `×` sits in the same right-edge column as the Nodes trailing
+    // icon.
+    final nodeTrailing = tester.getRect(
+      find.byKey(const ValueKey('node-trailing-laptop')),
+    );
+    final recentTrailing = tester.getRect(find.byTooltip('Remove recent'));
+    expect(recentTrailing.right, nodeTrailing.right);
+    expect(recentTrailing.width, nodeTrailing.width);
+
+    // The `Clear` action and the `×` icons are muted, not accented.
+    final scheme = Theme.of(
+      tester.element(find.text('grafana.tunn:8080')),
+    ).colorScheme;
+    expect(
+      buttonForeground(tester, find.widgetWithText(TextButton, 'Clear')),
+      scheme.onSurfaceVariant,
+    );
+    expect(
+      tester
+          .widget<Icon>(
+            find.descendant(
+              of: find.byTooltip('Remove recent'),
+              matching: find.byIcon(Icons.close_rounded),
+            ),
+          )
+          .color,
+      scheme.onSurfaceVariant,
+    );
   });
 }
