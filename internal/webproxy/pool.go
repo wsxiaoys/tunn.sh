@@ -10,7 +10,6 @@ import (
 	"strconv"
 	"strings"
 	"sync"
-	"syscall"
 	"time"
 )
 
@@ -356,15 +355,7 @@ func (p *execProcess) Wait() error {
 }
 
 func (p *execProcess) Kill() error {
-	if p.cmd.Process == nil {
-		return nil
-	}
-	// Kill the whole process group so an ssh ProxyCommand (`tunn dial`) child
-	// dies with it. Fall back to the direct kill if the group is gone.
-	if err := syscall.Kill(-p.cmd.Process.Pid, syscall.SIGKILL); err == nil {
-		return nil
-	}
-	return p.cmd.Process.Kill()
+	return killProcessGroup(p.cmd)
 }
 
 func (p *execProcess) Stderr() string { return p.stderr.String() }
@@ -385,7 +376,7 @@ func (s *Server) spawnSSH(node string, socksPort int) (process, error) {
 	errb := &syncBuffer{}
 	cmd.Stderr = errb
 	cmd.Stdout = io.Discard
-	cmd.SysProcAttr = &syscall.SysProcAttr{Setpgid: true}
+	setProcGroup(cmd)
 	if err := cmd.Start(); err != nil {
 		return nil, err
 	}
