@@ -629,6 +629,7 @@ func (r *runner) learnPeer(ctx context.Context) (peer, error) {
 	}
 	_ = pch.Close()
 	if res.err != nil {
+		r.warnPunchDenied(res.err)
 		return peer{}, res.err
 	}
 	if !res.resp.OK {
@@ -636,6 +637,7 @@ func (r *runner) learnPeer(ctx context.Context) (peer, error) {
 		if msg == "" {
 			msg = "punch refused"
 		}
+		r.warnPunchDenied(errors.New(msg))
 		return peer{}, errors.New(msg)
 	}
 	pub, err := parseHostKey(res.resp.HostKey)
@@ -1290,6 +1292,29 @@ func (r *runner) dbg(format string, args ...any) {
 	r.logMu.Lock()
 	defer r.logMu.Unlock()
 	fmt.Fprintf(r.cfg.Log, "tunn.sh: "+format+"\n", args...)
+}
+
+// warn logs a line unconditionally (never on stdout): for the few fallbacks
+// whose reason a user has to see without TUNN_DEBUG.
+func (r *runner) warn(format string, args ...any) {
+	r.logMu.Lock()
+	defer r.logMu.Unlock()
+	fmt.Fprintf(r.cfg.Log, "tunn.sh: "+format+"\n", args...)
+}
+
+// warnPunchDenied reports a punch the relay refused for authorization. The dial
+// falls back to the relay either way, but a denial says this caller may not
+// reach that node at all (proto.ErrDenied: the key is in no room, or the target
+// is not one it may reach) — a configuration fact, not a direct path that
+// merely lost a race — so it is worth one visible line at default verbosity.
+// Every other punch failure stays a dbg line, since a direct-path miss is
+// routine. Without this, a denied punch relays in total silence and looks
+// exactly like a slow direct path.
+func (r *runner) warnPunchDenied(err error) {
+	if err == nil || !strings.Contains(err.Error(), proto.ErrDenied) {
+		return
+	}
+	r.warn("punch denied by the relay (%v); using the relay", err)
 }
 
 // launchSpray sends punch probes at cands for dur, so the caller's own NAT

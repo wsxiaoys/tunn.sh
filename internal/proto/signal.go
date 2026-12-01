@@ -55,6 +55,13 @@ type SignalResp struct {
 // "the signal path is unusable; fall back to the legacy per-call ssh".
 const SignalUnavailable = "signal: unavailable"
 
+// ErrDenied is the relay's answer to an op it refuses on authorization grounds:
+// the caller's key is in no room, or the target is not one that caller may
+// reach (mesh.ErrDenied is this text, on the legacy stderr path and in a
+// SignalResp.Error). A caller matches it to report the fallback it has to make,
+// instead of relaying in silence.
+const ErrDenied = "permission denied"
+
 // ErrSignalUnsupported is the typed error a caller returns when the signal path
 // is not usable: the remote server has no `signal` command (an old server), the
 // proxy could not be spawned, or the upstream signal stream died before it
