@@ -12,8 +12,8 @@
 # Signing vs. upload: the *signing* half of `flutter build ipa` (its internal
 # `xcodebuild archive` / `-exportArchive` pass `-allowProvisioningUpdates` but
 # no `-authenticationKey*` flags) relies on this Mac's Xcode being signed in to
-# the Apple Developer team (8TV34LSJW3 for the tunn.sh account) — the team
-# recorded in the gitignored ios/Flutter/Signing.xcconfig. The App Store Connect
+# the Apple Developer team recorded in the gitignored
+# ios/Flutter/Signing.xcconfig. The App Store Connect
 # API key set here authenticates the *upload*, not the archive. A fully headless
 # archive that also passes -authenticationKeyPath / -authenticationKeyID /
 # -authenticationKeyIssuerID to xcodebuild is a separate change, not this one.
@@ -39,9 +39,10 @@
 #   TUNN_IOS_BUILD_NUMBER overrides the build number (default: the output of
 #                         `git rev-list --count HEAD`, monotonic per upload).
 #   TUNN_IOS_SKIP_DIAL=1  do not run `make dial-lib-ios`.
-#   TUNN_IOS_APP_ID       the App Store Connect *app record* id used in the
-#                         TestFlight URL printed at the end (default 6841248594,
-#                         the tunn.sh app record). Not the bundle-id resource id.
+#   TUNN_IOS_APP_ID       the App Store Connect *app record* id; when set, the
+#                         script prints a direct TestFlight link for it. An
+#                         operator value: unset by default, never committed. Not
+#                         the bundle-id resource id — a different object.
 #   DRY_RUN=1             print every command, run nothing.
 #
 #   FLUTTER, XCRUN, MAKE, GIT, UNAME  override the tools taken from PATH.
@@ -82,18 +83,17 @@ Environment:
                          HEAD`). Must be numeric and unique per upload.
   TUNN_IOS_SKIP_DIAL=1   skip `make dial-lib-ios` (use an already-built
                          flutter/ios/Frameworks/TunnDial.xcframework).
-  TUNN_IOS_APP_ID        App Store Connect app *record* id for the TestFlight URL
-                         printed at the end (default: 6841248594). This is not
-                         the bundle-id resource id (CFMXF226G2, the registered
-                         identifier's own object) — the web UI addresses apps by
-                         the app record id.
+  TUNN_IOS_APP_ID        App Store Connect app *record* id; when set, the script
+                         prints a direct TestFlight link for it. Unset by
+                         default (an operator value, never committed). Not the
+                         bundle-id resource id — that is a different object.
   DRY_RUN=1              print every command without running it.
 
   FLUTTER, XCRUN, MAKE, GIT, UNAME  override the tools taken from PATH.
 
 Signing: the signing half of `flutter build ipa` relies on this Mac's Xcode
-being signed in to the Apple Developer team in ios/Flutter/Signing.xcconfig
-(8TV34LSJW3 for the tunn.sh account); the API key authenticates the upload.
+being signed in to the Apple Developer team in ios/Flutter/Signing.xcconfig;
+the API key authenticates the upload.
 EOF
 }
 
@@ -108,11 +108,11 @@ root=$(cd "$(dirname "$0")/.." && pwd)
 flutter_dir=$root/flutter
 plist=$flutter_dir/ios/ExportOptions.plist
 
-# The App Store Connect *app record* id for sh.tunn.ios-app, used only for the
-# TestFlight URL printed at the end. It is NOT the bundle-id resource id
-# (CFMXF226G2, which belongs to the registered identifier and is a different
-# object) — the web UI addresses apps by the app record id.
-app_id=${TUNN_IOS_APP_ID:-6841248594}
+# The App Store Connect *app record* id, used only to print a direct TestFlight
+# link at the end. It is an operator value: unset by default, never committed.
+# It is NOT the bundle-id resource id — that belongs to the registered identifier
+# and is a different object; the web UI addresses apps by the app record id.
+app_id=${TUNN_IOS_APP_ID:-}
 
 flutter=${FLUTTER:-flutter}
 xcrun=${XCRUN:-xcrun}
@@ -317,4 +317,8 @@ esac
 # --- done -------------------------------------------------------------------
 
 echo "release-ios: uploaded $name ($number) to App Store Connect; it shows as *Processing* in TestFlight first."
-echo "release-ios: https://appstoreconnect.apple.com/apps/$app_id/testflight/ios"
+if [ -n "$app_id" ]; then
+	echo "release-ios: https://appstoreconnect.apple.com/apps/$app_id/testflight/ios"
+else
+	echo "release-ios: set TUNN_IOS_APP_ID to print a direct TestFlight link"
+fi

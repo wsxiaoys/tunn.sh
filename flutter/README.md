@@ -93,15 +93,15 @@ make release-ios                       # no-op that exits 0 when TUNN_ASC_* is u
 
 `make release-ios` runs `scripts/release-ios.sh`, which builds the embedded dial
 engine, archives and exports an `.ipa` against `ios/ExportOptions.plist`, and
-uploads it with the App Store Connect API key. See `docs/release-ios.md` for the
-operator runbook.
+uploads it with the App Store Connect API key. See
+`.agents/skills/ios-release/SKILL.md` for the release procedure.
 
 A build with no signing set up at all still compiles the binary and is useful for
 CI — `flutter build ios --no-codesign` — but it cannot be installed on a device.
 
 Signing is separate from the upload: the *signing* half of `flutter build ipa`
-relies on this Mac's Xcode being signed in to team `8TV34LSJW3` (the
-`DEVELOPMENT_TEAM` in the gitignored `Signing.xcconfig`); the App Store Connect
+relies on this Mac's Xcode being signed in to the team set as
+`DEVELOPMENT_TEAM` in the gitignored `Signing.xcconfig`; the App Store Connect
 API key only authenticates the *upload*.
 
 ## Signing

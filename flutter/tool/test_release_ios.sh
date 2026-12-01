@@ -60,6 +60,10 @@ mkdir -p "$keydir"
 keyfile=$keydir/AuthKey_$keyid.p8
 printf 'placeholder\n' > "$keyfile"
 
+# An app record id: a placeholder, so the printed URL is asserted against the
+# value the script was given rather than a committed operator value.
+test_app_id=1000000000
+
 # --- 1. --help --------------------------------------------------------------
 
 if sh "$script" --help > "$work/help.out" 2>&1; then
@@ -105,7 +109,7 @@ fi
 
 if TUNN_TEST_LOG=$log HOME=$home \
 	TUNN_ASC_KEY_FILE=$keyfile TUNN_ASC_KEY_ID=$keyid TUNN_ASC_KEY_ISSUER=$issuer \
-	DRY_RUN=1 PATH=$bins:$PATH \
+	TUNN_IOS_APP_ID=$test_app_id DRY_RUN=1 PATH=$bins:$PATH \
 	sh "$script" > "$work/dryrun.out" 2>&1; then
 	ok "DRY_RUN run exits 0"
 else
@@ -125,14 +129,7 @@ want "--export-options-plist=/" "export options plist is absolute"
 want "ExportOptions.plist" "export options is the ios plist"
 want "--apiKey $keyid" "upload passes --apiKey"
 want "--apiIssuer $issuer" "upload passes --apiIssuer"
-want "appstoreconnect.apple.com/apps/6841248594/testflight/ios" "prints the app record TestFlight URL"
-# The bundle-id resource id is a different object from the app record id; the
-# TestFlight URL only works with the latter (a regression guard).
-if grep -q "CFMXF226G2" "$log"; then
-	bad "printed the bundle-id resource id where the app record id belongs"
-else
-	ok "does not confuse the bundle-id resource id with the app record id"
-fi
+want "appstoreconnect.apple.com/apps/$test_app_id/testflight/ios" "prints the TestFlight URL for TUNN_IOS_APP_ID"
 if grep -q "appstoreconnect/private_keys" "$log"; then
 	bad "staged a key copy even though the key was already in a search path"
 else
@@ -164,7 +161,30 @@ else
 	ok "DRY_RUN writes nothing"
 fi
 
-# --- 4c. the export options the archive is pinned to ------------------------
+# --- 4c. no TUNN_IOS_APP_ID: no account-specific URL ------------------------
+
+# The app record id is an operator value and is unset by default, so the release
+# must work without it: only the direct link is skipped.
+if env -u TUNN_IOS_APP_ID TUNN_TEST_LOG="$log" HOME="$home" \
+	TUNN_ASC_KEY_FILE="$keyfile" TUNN_ASC_KEY_ID="$keyid" TUNN_ASC_KEY_ISSUER="$issuer" \
+	DRY_RUN=1 PATH="$bins:$PATH" \
+	sh "$script" > "$work/nourl.out" 2>&1; then
+	ok "DRY_RUN without TUNN_IOS_APP_ID exits 0"
+else
+	bad "DRY_RUN without TUNN_IOS_APP_ID exited non-zero"
+fi
+if grep -q "appstoreconnect.apple.com/apps/" "$work/nourl.out"; then
+	bad "printed an account-specific URL without TUNN_IOS_APP_ID"
+else
+	ok "prints no account-specific URL without TUNN_IOS_APP_ID"
+fi
+if grep -q "set TUNN_IOS_APP_ID" "$work/nourl.out"; then
+	ok "says how to get the direct TestFlight link"
+else
+	bad "did not mention TUNN_IOS_APP_ID in the no-link path"
+fi
+
+# --- 4d. the export options the archive is pinned to ------------------------
 
 # The plist decides what Xcode does with the version/build number the script just
 # printed, so assert its CONTENTS, not only the path handed to flutter:
