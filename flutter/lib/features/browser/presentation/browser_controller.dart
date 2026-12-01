@@ -120,39 +120,87 @@ enum BrowserProxyStatus {
 /// the common failure when a node's dev server is down.
 const int browserCannotConnectToHostErrorCode = -1004;
 
+/// The room-node name a `<name>.tunn` host names, when the room reports that
+/// node as offline (or does not know it at all), or null when the host names no
+/// room node — or one the room reports as online.
+String? browserOfflineNodeName(String url, Iterable<RoomNode> nodes) {
+  final host = browserHostOf(url);
+  if (host == null) {
+    return null;
+  }
+  const suffix = '.tunn';
+  if (!host.endsWith(suffix)) {
+    return null;
+  }
+  final nodeName = host.substring(0, host.length - suffix.length);
+  if (nodeName.isEmpty) {
+    return null;
+  }
+  for (final node in nodes) {
+    if (node.name == nodeName) {
+      return node.online ? null : nodeName;
+    }
+  }
+  return nodeName;
+}
+
+/// The URL a load failure is described against: the failing URL the web view
+/// reported, or [fallbackUrl] when the failure arrived with none. A provisional
+/// failure (`didFailProvisionalNavigation`) frequently carries an empty URL
+/// because the `WKWebView`'s own `url` is still nil, and host extraction must
+/// never be handed an empty string.
+String _errorUrl(BrowserLoadError error, String? fallbackUrl) =>
+    error.url.isNotEmpty ? error.url : (fallbackUrl ?? '');
+
 /// Builds the "why did this fail" hint shown under a load error, or null when
 /// the failure carries no useful, specific advice.
 ///
 /// A failure against a `<node>.tunn` host whose node is offline (or unknown)
 /// points at the Room screen; a plain connection refusal points at the service
-/// on the port.
-String? browserLoadErrorHint(BrowserLoadError error, Iterable<RoomNode> nodes) {
-  final host = browserHostOf(error.url);
+/// on the port. [fallbackUrl] stands in for a failure whose payload carried no
+/// URL, so the hint still names the host the user asked for.
+String? browserLoadErrorHint(
+  BrowserLoadError error,
+  Iterable<RoomNode> nodes, {
+  String? fallbackUrl,
+}) {
+  final url = _errorUrl(error, fallbackUrl);
+  final offlineNode = browserOfflineNodeName(url, nodes);
+  if (offlineNode != null) {
+    return '`$offlineNode` looks offline — bring it online from the Room '
+        'screen, then retry.';
+  }
+  final host = browserHostOf(url);
   if (host == null) {
     return null;
-  }
-  const suffix = '.tunn';
-  if (host.endsWith(suffix)) {
-    final nodeName = host.substring(0, host.length - suffix.length);
-    if (nodeName.isNotEmpty) {
-      RoomNode? match;
-      for (final node in nodes) {
-        if (node.name == nodeName) {
-          match = node;
-          break;
-        }
-      }
-      if (match == null || !match.online) {
-        return '`$nodeName` looks offline — bring it online from the Room '
-            'screen, then retry.';
-      }
-    }
   }
   if (error.code == browserCannotConnectToHostErrorCode) {
     return 'Nothing answered on $host. Check that your server is running on '
         'that port.';
   }
   return null;
+}
+
+/// The concise headline for a full-page load-failure state: `<node> is offline`
+/// when the failing host names a room node the room reports as offline (or
+/// unknown), `Can't reach <host>` otherwise, and a generic line when the URL
+/// carries no host at all. [fallbackUrl] stands in for a failure whose payload
+/// carried no URL.
+String browserLoadErrorTitle(
+  BrowserLoadError error,
+  Iterable<RoomNode> nodes, {
+  String? fallbackUrl,
+}) {
+  final url = _errorUrl(error, fallbackUrl);
+  final offlineNode = browserOfflineNodeName(url, nodes);
+  if (offlineNode != null) {
+    return '$offlineNode is offline';
+  }
+  final host = browserHostOf(url);
+  if (host == null) {
+    return "Can't load this page";
+  }
+  return "Can't reach $host";
 }
 
 /// The host of [url], or null when it carries none (blank or unparseable).

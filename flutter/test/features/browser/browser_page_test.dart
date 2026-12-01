@@ -4,6 +4,7 @@ import 'package:conduit/core/theme/app_palette.dart';
 import 'package:conduit/core/theme/app_theme.dart';
 import 'package:conduit/features/browser/data/browser_storage_repository.dart';
 import 'package:conduit/features/browser/data/tunn_socks_proxy.dart';
+import 'package:conduit/features/browser/presentation/browser_controller.dart';
 import 'package:conduit/features/browser/presentation/browser_page.dart';
 import 'package:conduit/features/browser/presentation/browser_workspace_controller.dart';
 import 'package:conduit/features/browser/presentation/native_browser_view.dart';
@@ -1547,5 +1548,214 @@ void main() {
           .selected,
       isTrue,
     );
+  });
+
+  testWidgets('a load error with an empty URL falls back to the tab URL',
+      (tester) async {
+    final browserWorkspace = workspace();
+    await browserWorkspace.ensureProxy();
+    final roomController = await room(const [
+      RoomNode(name: 'gpu', online: false),
+    ]);
+
+    await tester.pumpWidget(wrap(browserWorkspace, roomController));
+    await tester.pumpAndSettle();
+
+    browserWorkspace.newTab(url: 'http://gpu.tunn:3000');
+    await tester.pump();
+    factory.last.navigation.value = navigationState(url: 'http://gpu.tunn:3000');
+    // A provisional failure carries no URL: the `WKWebView`'s own `url` is nil.
+    factory.last.error.value = const BrowserLoadError(
+      url: '',
+      code: browserCannotConnectToHostErrorCode,
+      message: 'Could not connect to the server.',
+    );
+    await tester.pump();
+
+    expect(
+      tester.widget<Text>(find.byKey(const ValueKey('load-error-title'))).data,
+      'gpu is offline',
+    );
+    expect(
+      tester.widget<Text>(find.byKey(const ValueKey('load-error-hint'))).data,
+      contains('gpu'),
+    );
+    // The address bar keeps the attempted URL instead of reverting.
+    expect(addressText(tester), 'gpu.tunn:3000');
+  });
+
+  testWidgets('the load error is a full-page view with Retry and Nodes',
+      (tester) async {
+    final browserWorkspace = workspace();
+    await browserWorkspace.ensureProxy();
+    final roomController = await room(const [
+      RoomNode(name: 'laptop', online: true),
+    ]);
+
+    await tester.pumpWidget(wrap(browserWorkspace, roomController));
+    await tester.pumpAndSettle();
+
+    browserWorkspace.newTab(url: 'http://example.com:9999');
+    await tester.pump();
+    factory.last.navigation.value =
+        navigationState(url: 'http://example.com:9999');
+    factory.last.error.value = const BrowserLoadError(
+      url: 'http://example.com:9999',
+      code: browserCannotConnectToHostErrorCode,
+      message: 'Could not connect to the server.',
+    );
+    await tester.pump();
+
+    // The failure fills the whole web-view area rather than a strip.
+    final errorView = find.byKey(const ValueKey('browser-error'));
+    expect(errorView, findsOneWidget);
+    expect(
+      tester.getRect(errorView),
+      tester.getRect(find.byType(IndexedStack)),
+    );
+
+    expect(
+      tester.widget<Text>(find.byKey(const ValueKey('load-error-title'))).data,
+      "Can't reach example.com",
+    );
+    expect(find.byIcon(Icons.cloud_off_rounded), findsOneWidget);
+    expect(
+      tester.widget<Text>(find.byKey(const ValueKey('load-error-detail'))).data,
+      'Could not connect to the server.',
+    );
+    expect(find.byKey(const ValueKey('load-error-retry')), findsOneWidget);
+    expect(find.byKey(const ValueKey('load-error-nodes')), findsOneWidget);
+
+    // Retry clears the error and reloads the failed URL.
+    await tester.tap(find.byKey(const ValueKey('load-error-retry')));
+    await tester.pump();
+    expect(factory.last.clears, 1);
+    expect(factory.last.loads.last, 'http://example.com:9999');
+    expect(errorView, findsNothing);
+
+    // The Nodes action offers the room's nodes, which open the port picker.
+    factory.last.error.value = const BrowserLoadError(
+      url: 'http://example.com:9999',
+      code: browserCannotConnectToHostErrorCode,
+      message: 'Could not connect to the server.',
+    );
+    await tester.pump();
+    await tester.tap(find.byKey(const ValueKey('load-error-nodes')));
+    await tester.pumpAndSettle();
+    await tester.tap(find.text('laptop'));
+    await tester.pumpAndSettle();
+    expect(find.text('Custom port'), findsOneWidget);
+  });
+
+  testWidgets('an offline node failure uses the offline headline and icon',
+      (tester) async {
+    final browserWorkspace = workspace();
+    await browserWorkspace.ensureProxy();
+    final roomController = await room(const [
+      RoomNode(name: 'gpu', online: false),
+    ]);
+
+    await tester.pumpWidget(wrap(browserWorkspace, roomController));
+    await tester.pumpAndSettle();
+
+    browserWorkspace.newTab(url: 'http://gpu.tunn:3000');
+    await tester.pump();
+    factory.last.navigation.value = navigationState(url: 'http://gpu.tunn:3000');
+    factory.last.error.value = const BrowserLoadError(
+      url: 'http://gpu.tunn:3000',
+      code: browserCannotConnectToHostErrorCode,
+      message: 'Could not connect to the server.',
+    );
+    await tester.pump();
+
+    expect(
+      tester.widget<Text>(find.byKey(const ValueKey('load-error-title'))).data,
+      'gpu is offline',
+    );
+    expect(find.byIcon(Icons.wifi_off_rounded), findsOneWidget);
+  });
+
+  testWidgets('a fresh load shows a connecting state that dismisses',
+      (tester) async {
+    final browserWorkspace = workspace();
+    await browserWorkspace.ensureProxy();
+    final roomController = await room(const []);
+
+    await tester.pumpWidget(wrap(browserWorkspace, roomController));
+    await tester.pumpAndSettle();
+
+    browserWorkspace.newTab(url: 'http://laptop.tunn:3000');
+    await tester.pump();
+    // Nothing has painted yet: the viewport would otherwise be dead black.
+    factory.last.navigation.value = navigationState(
+      url: 'http://laptop.tunn:3000',
+      title: '',
+      isLoading: true,
+      progress: 0.05,
+    );
+    await tester.pump();
+
+    final connecting = find.byKey(const ValueKey('browser-connecting'));
+    expect(connecting, findsOneWidget);
+    expect(
+      tester.widget<Text>(find.byKey(const ValueKey('connecting-label'))).data,
+      'Connecting to laptop.tunn…',
+    );
+
+    // Progress advances: the document is painting, so the state goes away.
+    factory.last.navigation.value = navigationState(
+      url: 'http://laptop.tunn:3000',
+      isLoading: true,
+      progress: 0.6,
+    );
+    await tester.pump();
+    expect(connecting, findsNothing);
+
+    // The load finishes: still nothing.
+    factory.last.navigation.value = navigationState(
+      url: 'http://laptop.tunn:3000',
+    );
+    await tester.pump();
+    expect(connecting, findsNothing);
+
+    // A later load on a tab that has already rendered a page is not covered;
+    // the page it is leaving stays visible.
+    factory.last.navigation.value = navigationState(
+      url: 'http://laptop.tunn:3000/next',
+      isLoading: true,
+      progress: 0.02,
+    );
+    await tester.pump();
+    expect(connecting, findsNothing);
+  });
+
+  testWidgets('a failed load shows the error, never the connecting state',
+      (tester) async {
+    final browserWorkspace = workspace();
+    await browserWorkspace.ensureProxy();
+    final roomController = await room(const []);
+
+    await tester.pumpWidget(wrap(browserWorkspace, roomController));
+    await tester.pumpAndSettle();
+
+    browserWorkspace.newTab(url: 'http://example.com:9999');
+    await tester.pump();
+    factory.last.navigation.value = navigationState(
+      url: 'http://example.com:9999',
+      isLoading: true,
+      progress: 0.02,
+    );
+    await tester.pump();
+    expect(find.byKey(const ValueKey('browser-connecting')), findsOneWidget);
+
+    factory.last.error.value = const BrowserLoadError(
+      url: 'http://example.com:9999',
+      code: browserCannotConnectToHostErrorCode,
+      message: 'Could not connect to the server.',
+    );
+    await tester.pump();
+
+    expect(find.byKey(const ValueKey('browser-error')), findsOneWidget);
+    expect(find.byKey(const ValueKey('browser-connecting')), findsNothing);
   });
 }

@@ -98,6 +98,17 @@ final class TunnBrowserPlatformView: NSObject, FlutterPlatformView {
       for: .valueChanged
     )
     webView.scrollView.refreshControl = refreshControl
+    // A single-screen page (a login form on a `100vh` layout) has nothing to
+    // scroll, so without an always-bounceable scroll view the pull-to-refresh
+    // gesture never fires there.
+    webView.scrollView.bounces = true
+    webView.scrollView.alwaysBounceVertical = true
+    // Let Flutter's dark canvas show through instead of the web view's opaque
+    // white: before the first paint, and behind a page that has no background
+    // of its own, the default `#FFFFFF` flashes against the dark theme.
+    webView.isOpaque = false
+    webView.backgroundColor = .clear
+    webView.scrollView.backgroundColor = .clear
     webView.navigationDelegate = self
     webView.uiDelegate = self
     observeNavigation()
@@ -110,6 +121,7 @@ final class TunnBrowserPlatformView: NSObject, FlutterPlatformView {
     if let initialUrl = params["initialUrl"] as? String,
       let url = URL(string: initialUrl)
     {
+      lastRequestedURL = initialUrl
       webView.load(URLRequest(url: url))
     }
   }
@@ -117,6 +129,12 @@ final class TunnBrowserPlatformView: NSObject, FlutterPlatformView {
   private let webView: WKWebView
   private let channel: FlutterMethodChannel
   private var observations: [NSKeyValueObservation] = []
+
+  /// The last URL this view was asked to load. A provisional failure frequently
+  /// arrives with `webView.url == nil`, and WebKit does not always populate
+  /// `NSURLErrorFailingURLStringErrorKey`, so this is the last resort for naming
+  /// the URL that failed.
+  private var lastRequestedURL = ""
 
   /// Emits `onChromeCollapsed` when the page's scroll direction commits. Watches
   /// the web view's own scroll view by KVO — WebKit owns
@@ -271,6 +289,23 @@ final class TunnBrowserPlatformView: NSObject, FlutterPlatformView {
     channel.invokeMethod("onChromeCollapsed", arguments: ["collapsed": collapsed])
   }
 
+  /// The URL a load failure is attributed to: the URL WebKit names in the
+  /// error, then the URL this view was last asked to load, then whatever
+  /// `webView.url` reports. Keeping a non-empty failing URL avoids a blank
+  /// "Could not load " and keeps the offline-node / closed-port hints working.
+  private func failingUrl(for error: Error) -> String {
+    let nsError = error as NSError
+    if let failing = nsError.userInfo[NSURLErrorFailingURLStringErrorKey] as? String,
+      !failing.isEmpty
+    {
+      return failing
+    }
+    if !lastRequestedURL.isEmpty {
+      return lastRequestedURL
+    }
+    return webView.url?.absoluteString ?? ""
+  }
+
   private func emitLoadError(url: String, error: Error) {
     let nsError = error as NSError
     // A cancelled navigation (-999) is what a superseded load reports; it is not
@@ -310,6 +345,7 @@ final class TunnBrowserPlatformView: NSObject, FlutterPlatformView {
         )
         return
       }
+      lastRequestedURL = urlString
       webView.load(URLRequest(url: url))
       result(nil)
     case "goBack":
@@ -565,7 +601,7 @@ extension TunnBrowserPlatformView: WKNavigationDelegate {
     withError error: Error
   ) {
     webView.scrollView.refreshControl?.endRefreshing()
-    emitLoadError(url: webView.url?.absoluteString ?? "", error: error)
+    emitLoadError(url: failingUrl(for: error), error: error)
   }
 
   func webView(
@@ -574,7 +610,7 @@ extension TunnBrowserPlatformView: WKNavigationDelegate {
     withError error: Error
   ) {
     webView.scrollView.refreshControl?.endRefreshing()
-    emitLoadError(url: webView.url?.absoluteString ?? "", error: error)
+    emitLoadError(url: failingUrl(for: error), error: error)
   }
 
   /// iOS reclaims the WebContent process under memory pressure, most often
