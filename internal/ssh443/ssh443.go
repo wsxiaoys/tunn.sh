@@ -35,9 +35,14 @@ const (
 	authDomain = "tunn.sh-ssh-443"
 	// wsGUID is the RFC 6455 §4.2.2 accept-key GUID.
 	wsGUID = "258EAFA5-E914-47DA-95CA-C5AB0DC85B11"
-	// handshakeTimeout bounds an upgrade when the context has no deadline.
-	handshakeTimeout = 15 * time.Second
 )
+
+// handshakeTimeout bounds the whole :443 dial sequence — TCP connect, TLS
+// handshake and WebSocket upgrade — whenever the caller's context carries no
+// tighter deadline, so a blackholed :443 or a captive portal fails in seconds
+// instead of hanging for the OS TCP SYN timeout. It is a var so a test can
+// shrink it.
+var handshakeTimeout = 15 * time.Second
 
 // errUnauthorized reports that the relay rejected the upgrade credential, so a
 // caller holding several identities can try the next one.
@@ -63,10 +68,27 @@ func DialTLS(ctx context.Context, addr string, signer ssh.Signer, cfg *tls.Confi
 	return dial(ctx, "wss", addr, signer, cfg)
 }
 
+// withHandshakeTimeout returns a context bounded by handshakeTimeout unless
+// ctx already carries a deadline at least as tight (a caller that set one knows
+// better). The cancel func is a no-op for the caller's own deadline, so callers
+// can always defer it.
+func withHandshakeTimeout(ctx context.Context) (context.Context, context.CancelFunc) {
+	if dl, ok := ctx.Deadline(); ok && time.Until(dl) <= handshakeTimeout {
+		return ctx, func() {}
+	}
+	return context.WithTimeout(ctx, handshakeTimeout)
+}
+
 func dial(ctx context.Context, scheme, addr string, signer ssh.Signer, tlsCfg *tls.Config) (net.Conn, error) {
 	if signer == nil {
 		return nil, errors.New("ssh443: no signer")
 	}
+	// Bound the entire sequence — TCP dial, TLS handshake and the WebSocket
+	// upgrade — by handshakeTimeout unless the caller already set a tighter
+	// deadline. Without this a caller passing context.Background() hangs on a
+	// blackholed :443 until the OS gives up on the SYN.
+	ctx, cancel := withHandshakeTimeout(ctx)
+	defer cancel()
 	host, _, err := net.SplitHostPort(addr)
 	if err != nil {
 		host = addr
