@@ -22,6 +22,7 @@ class BrowserTab extends ChangeNotifier {
   }) : _address = initialUrl {
     driver.navigation.addListener(_onDriverChanged);
     driver.error.addListener(_onDriverChanged);
+    driver.detectedManifest.addListener(_onDriverChanged);
     _newTabSubscription = driver.openNewTab.listen(_onOpenNewTab);
     _chromeSubscription = driver.chromeCollapsed.listen(_onChromeCollapsed);
   }
@@ -71,8 +72,14 @@ class BrowserTab extends ChangeNotifier {
   BrowserNavigationState? get _navigation => driver.navigation.value;
 
   /// The current page URL: the web view's reported URL once it has one, else the
-  /// last address the user submitted.
+  /// last address the user submitted. While the last navigation failed, the
+  /// attempted URL is kept — a provisional failure leaves the web view reporting
+  /// the *previous* page, and the address bar must not silently revert to it.
   String get url {
+    final failure = lastError;
+    if (failure != null && failure.url.isNotEmpty) {
+      return failure.url;
+    }
     final navigation = _navigation;
     if (navigation != null && navigation.url.isNotEmpty) {
       return navigation.url;
@@ -95,10 +102,40 @@ class BrowserTab extends ChangeNotifier {
   /// The last load failure, or null when the last navigation did not fail.
   BrowserLoadError? get lastError => driver.error.value;
 
+  /// The Web App Manifest the current page declared (via
+  /// [BrowserWebViewDriver.detectedManifest]), or null when the page is not an
+  /// installable web app. Reset when a new navigation starts.
+  DetectedWebAppManifest? get detectedManifest =>
+      driver.detectedManifest.value;
+
   /// Whether this tab has a page to show (a submitted URL or a navigation the
   /// web view reported), as opposed to its empty new-tab state.
   bool get hasPage =>
       _address.isNotEmpty || (_navigation?.url.isNotEmpty ?? false);
+
+  /// The `estimatedProgress` below which a still-loading document has not
+  /// painted its content yet. The page shows the subtle connecting state while
+  /// a fresh load is under this mark, so a cold tab never looks frozen.
+  static const double connectingProgress = 0.15;
+
+  /// Whether this tab has ever finished loading a page (a navigation state that
+  /// reported a URL with `isLoading == false`). Once true, a new load paints
+  /// over the page already on screen, so the connecting state is not needed.
+  bool _hasRenderedContent = false;
+
+  /// Whether the tab is waiting on a fresh document that has not painted yet:
+  /// it is loading, has no failure, has never rendered a page, and its progress
+  /// is still early. The page covers the otherwise blank (black) viewport with
+  /// a minimal connecting state while this is true.
+  bool get isConnecting {
+    if (!isLoading || lastError != null || _hasRenderedContent) {
+      return false;
+    }
+    final navigation = _navigation;
+    return navigation != null &&
+        navigation.url.isNotEmpty &&
+        progress < connectingProgress;
+  }
 
   /// The native web-view controller, when the driver is a real
   /// [NativeBrowserController] (i.e. not a test fake). Null means the page
@@ -141,6 +178,25 @@ class BrowserTab extends ChangeNotifier {
       return;
     }
     _chromeCollapsed = false;
+    notifyListeners();
+  }
+
+  bool _standalone = false;
+
+  /// Whether this tab is in Standalone full-screen app mode: the page's chrome
+  /// (the address bar and the bottom toolbar) is hidden so the web view fills
+  /// the viewport, as an installed web app would. Set when a saved App with
+  /// `standalone: true` opens, or by the page's own toggle. Per-tab, so leaving
+  /// one app full-screen does not affect the other tabs.
+  bool get standalone => _standalone;
+
+  /// Enters or leaves this tab's Standalone full-screen mode. A no-op (and no
+  /// notify) when [value] already matches, so a repeated toggle is cheap.
+  void setStandalone(bool value) {
+    if (_standalone == value) {
+      return;
+    }
+    _standalone = value;
     notifyListeners();
   }
 
@@ -203,6 +259,16 @@ class BrowserTab extends ChangeNotifier {
   /// Clears every site's cookies, cache, and local storage.
   Future<void> clearSiteData() => driver.clearSiteData();
 
+  /// Re-points this tab's web view at [endpoint], after a foreground resume
+  /// re-bound the room proxy's loopback listener on a new port. The credentials
+  /// are unchanged (the engine mints them once per start).
+  Future<void> updateProxy(TunnSocksEndpoint endpoint) => driver.updateProxy(
+    host: endpoint.host,
+    port: endpoint.port,
+    user: endpoint.user,
+    password: endpoint.password,
+  );
+
   /// Clears the last load error and re-navigates to the failed URL (or the
   /// current one), so the Retry button recovers a transient failure.
   Future<void> retry() {
@@ -220,7 +286,16 @@ class BrowserTab extends ChangeNotifier {
     return driver.loadUrl(target);
   }
 
-  void _onDriverChanged() => notifyListeners();
+  void _onDriverChanged() {
+    final navigation = _navigation;
+    if (navigation != null &&
+        !navigation.isLoading &&
+        navigation.url.isNotEmpty) {
+      // The document finished: keep the connecting state off from now on.
+      _hasRenderedContent = true;
+    }
+    notifyListeners();
+  }
 
   void _onOpenNewTab(String url) => onOpenNewTab?.call(url);
 
@@ -238,6 +313,7 @@ class BrowserTab extends ChangeNotifier {
     _chromeSubscription?.cancel();
     driver.navigation.removeListener(_onDriverChanged);
     driver.error.removeListener(_onDriverChanged);
+    driver.detectedManifest.removeListener(_onDriverChanged);
     nativeController?.dispose();
     super.dispose();
   }
@@ -274,6 +350,7 @@ class BrowserWorkspaceController extends ChangeNotifier {
   final int _maxRecent;
   final List<String> _recent = <String>[];
   final List<BrowserBookmark> _bookmarks = <BrowserBookmark>[];
+  final List<WebAppEntry> _apps = <WebAppEntry>[];
   bool _storageLoaded = false;
   bool _disposed = false;
 
@@ -347,6 +424,13 @@ class BrowserWorkspaceController extends ChangeNotifier {
   /// The recent URLs, most recent first.
   List<String> get recentUrls => List<String>.unmodifiable(_recent);
 
+  /// The saved Web Apps, newest first. Backs the Home launcher's Apps grid.
+  List<WebAppEntry> get apps => List<WebAppEntry>.unmodifiable(_apps);
+
+  /// The active tab's detected Web App Manifest, or null when no tab is open
+  /// or the page is not an installable web app.
+  DetectedWebAppManifest? get detectedManifest => activeTab?.detectedManifest;
+
   /// Reads the persisted bookmarks, recents and open tabs, once, so they
   /// survive an app restart. A no-op without a storage, or on a second call.
   Future<void> loadPersisted() async {
@@ -358,6 +442,7 @@ class BrowserWorkspaceController extends ChangeNotifier {
     final bookmarks = await storage.loadBookmarks();
     final recents = await storage.loadRecents();
     final tabs = await storage.loadTabSession();
+    final apps = await storage.loadApps();
     if (_disposed) {
       return;
     }
@@ -367,6 +452,9 @@ class BrowserWorkspaceController extends ChangeNotifier {
     _recent
       ..clear()
       ..addAll(_capacity(recents, _maxRecent));
+    _apps
+      ..clear()
+      ..addAll(apps);
     // Restore the saved tabs only when none are open yet, so a tab the user
     // already opened is never overwritten by the stored session.
     if (_tabs.isEmpty) {
@@ -486,6 +574,106 @@ class BrowserWorkspaceController extends ChangeNotifier {
     await storage.saveRecents(List<String>.of(_recent));
   }
 
+  /// Saves the app [app] to the launcher, newest first. An app with the same id
+  /// is replaced, so re-adding one updates it rather than duplicating it.
+  Future<void> addApp(WebAppEntry app) async {
+    _apps.removeWhere((entry) => entry.id == app.id);
+    _apps.insert(0, app);
+    notifyListeners();
+    await _persistApps();
+  }
+
+  /// Replaces the saved app with the same id, keeping its slot in the list.
+  /// An unknown id is added instead, so an update never silently drops the app.
+  Future<void> updateApp(WebAppEntry app) async {
+    final index = _apps.indexWhere((entry) => entry.id == app.id);
+    if (index == -1) {
+      await addApp(app);
+      return;
+    }
+    _apps[index] = app;
+    notifyListeners();
+    await _persistApps();
+  }
+
+  /// Removes the saved app with [id]. An unknown id is a no-op.
+  Future<void> removeApp(String id) async {
+    final before = _apps.length;
+    _apps.removeWhere((entry) => entry.id == id);
+    if (_apps.length == before) {
+      return;
+    }
+    notifyListeners();
+    await _persistApps();
+  }
+
+  /// The saved app that [url] belongs to, or null. An exact `startUrl` match
+  /// wins; failing that, an app on the same origin covers a deeper page of the
+  /// app (e.g. `laptop.tunn:7317/#/chat` under a saved `laptop.tunn:7317`).
+  WebAppEntry? findAppForUrl(String url) {
+    final trimmed = url.trim();
+    if (trimmed.isEmpty) {
+      return null;
+    }
+    for (final app in _apps) {
+      if (app.startUrl == trimmed) {
+        return app;
+      }
+    }
+    final origin = _originOf(trimmed);
+    if (origin == null) {
+      return null;
+    }
+    for (final app in _apps) {
+      if (_originOf(app.startUrl) == origin) {
+        return app;
+      }
+    }
+    return null;
+  }
+
+  /// The `scheme://host[:port]` origin of [url], or null when it is not a URL
+  /// with a host.
+  static String? _originOf(String url) {
+    final uri = Uri.tryParse(url);
+    if (uri == null || uri.host.isEmpty) {
+      return null;
+    }
+    final port = uri.hasPort ? ':${uri.port}' : '';
+    return '${uri.scheme}://${uri.host}$port';
+  }
+
+  /// Whether the active tab is in Standalone full-screen app mode. False when
+  /// no tab is open. Backs the page hiding the address bar and the bottom
+  /// toolbar so the web view fills the viewport.
+  bool get activeStandalone => activeTab?.standalone ?? false;
+
+  /// Enters or leaves the active tab's Standalone full-screen mode. A no-op
+  /// with no tab open.
+  void setStandalone(bool value) => activeTab?.setStandalone(value);
+
+  /// Opens the saved [app] in the active tab (creating one when none is open),
+  /// honours its [WebAppEntry.standalone] flag, and remembers the start URL.
+  /// The page exits the Home overlay once it navigates, so launching a saved
+  /// App lands straight on the app.
+  Future<void> openApp(WebAppEntry app) async {
+    final tab = activeTab ?? newTab();
+    tab.setStandalone(app.standalone);
+    _remember(app.startUrl);
+    await tab.navigate(
+      normalizeBrowserUrl(app.startUrl, knownNodes: _knownNodeNames),
+    );
+    _persistTabsIfChanged();
+  }
+
+  Future<void> _persistApps() async {
+    final storage = _storage;
+    if (storage == null) {
+      return;
+    }
+    await storage.saveApps(List<WebAppEntry>.of(_apps));
+  }
+
   /// The active tab's URL, or `""` when no tab is open.
   String get url => activeTab?.url ?? '';
 
@@ -576,6 +764,26 @@ class BrowserWorkspaceController extends ChangeNotifier {
       _status = BrowserProxyStatus.unavailable;
     }
     notifyListeners();
+  }
+
+  /// Re-points the running proxy's endpoint after a foreground resume re-bound
+  /// its loopback listener on a new port: every live tab re-configures its web
+  /// view, and a tab opened later picks the new address up from [endpoint]. A
+  /// tab whose view cannot re-point keeps its old configuration (the address is
+  /// applied when the tab is recreated).
+  Future<void> updateProxyEndpoint(TunnSocksEndpoint endpoint) async {
+    if (_endpoint == endpoint) {
+      return;
+    }
+    _endpoint = endpoint;
+    notifyListeners();
+    for (final tab in _tabs) {
+      try {
+        await tab.updateProxy(endpoint);
+      } catch (_) {
+        // The tab keeps dialing the old address; nothing else to do.
+      }
+    }
   }
 
   /// Opens a new tab. When [url] is given it is normalized (bare room node

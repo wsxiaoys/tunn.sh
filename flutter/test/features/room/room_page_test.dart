@@ -349,11 +349,66 @@ void main() {
     await tester.pumpAndSettle();
 
     // Only the global row owns the NAT/edge affordance; the node card carries
-    // no trailing action at all — the Browser lives at the room level.
+    // no trailing NAT action — the Browser lives at the room level.
     expect(find.byIcon(Icons.travel_explore_rounded), findsOneWidget);
     expect(find.byIcon(Icons.folder_outlined), findsNothing);
     expect(find.byTooltip('Browser'), findsNothing);
     expect(find.byKey(const ValueKey('room-browser-entry')), findsOneWidget);
+  });
+
+  testWidgets(
+      'a node card ellipsizes a long description and shows a trailing chevron',
+      (tester) async {
+    final controller = await readyController(const [
+      RoomNode(
+        name: 'gpu-box',
+        online: true,
+        platform: 'linux/amd64',
+        note: 'A long description that runs on and on well past the second '
+            'line, clipping mid-sentence without an ellipsis if unhandled',
+      ),
+      RoomNode(name: 'raspberry', online: false),
+    ]);
+
+    await tester.pumpWidget(wrap(controller));
+    await tester.pumpAndSettle();
+
+    final onlineCard = find.ancestor(
+      of: find.text('gpu-box'),
+      matching: find.byType(Card),
+    );
+    final description = tester.widget<Text>(
+      find.descendant(
+        of: onlineCard,
+        matching: find.textContaining('linux/amd64'),
+      ),
+    );
+    // The description caps at two lines and truncates cleanly with an ellipsis,
+    // rather than hard-clipping mid-word.
+    expect(description.maxLines, 2);
+    expect(description.overflow, TextOverflow.ellipsis);
+
+    // A tappable (online) node reads as a disclosure row.
+    expect(
+      find.descendant(
+        of: onlineCard,
+        matching: find.byIcon(Icons.chevron_right_rounded),
+      ),
+      findsOneWidget,
+    );
+
+    // An offline node opens nothing, so it carries no chevron.
+    final offlineCard = find.ancestor(
+      of: find.text('raspberry'),
+      matching: find.byType(Card),
+    );
+    expect(
+      find.descendant(
+        of: offlineCard,
+        matching: find.byIcon(Icons.chevron_right_rounded),
+      ),
+      findsNothing,
+    );
   });
 
   testWidgets('the room-level Browser entry opens the browser', (tester) async {

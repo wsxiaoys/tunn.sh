@@ -128,6 +128,41 @@ void main() {
     });
   });
 
+  group('parseTunnSocksReset', () {
+    const current = TunnSocksEndpoint(
+      addr: '127.0.0.1:54321',
+      user: 'u',
+      password: 'p',
+    );
+
+    test('a reply without an address keeps the current endpoint', () {
+      expect(identical(parseTunnSocksReset('{"ok":true}', current), current), isTrue);
+      expect(identical(parseTunnSocksReset('{"ok":true,"addr":""}', current), current), isTrue);
+    });
+
+    test('a reply with a new address re-points it, keeping the credentials', () {
+      final updated = parseTunnSocksReset(
+        '{"ok":true,"addr":"127.0.0.1:60000"}',
+        current,
+      );
+      expect(updated.addr, '127.0.0.1:60000');
+      expect(updated.user, 'u');
+      expect(updated.password, 'p');
+    });
+
+    test('throws on a bridge error or a missing confirmation', () {
+      expect(
+        () => parseTunnSocksReset('{"error":"unknown socks proxy"}', current),
+        throwsA(isA<AppFailure>()),
+      );
+      expect(
+        () => parseTunnSocksReset('{"ok":false,"addr":"127.0.0.1:1"}', current),
+        throwsA(isA<AppFailure>()),
+      );
+      expect(() => parseTunnSocksReset('not json', current), throwsA(isA<AppFailure>()));
+    });
+  });
+
   group('TunnSocksProxy', () {
     test('starts the bridge and remembers the endpoint', () {
       final backend = FakeTunnSocksBackend(_endpointReply);
@@ -200,10 +235,43 @@ void main() {
       final backend = FakeTunnSocksBackend(_endpointReply);
       final proxy = TunnSocksProxy(backend)..start(relay: 'tunn.sh', user: 'u', keyPem: 'K');
 
-      proxy.reset();
+      final endpoint = proxy.reset();
 
       expect(backend.resets, ['127.0.0.1:54321']);
+      expect(endpoint.addr, '127.0.0.1:54321');
       expect(proxy.endpoint!.addr, '127.0.0.1:54321');
+    });
+
+    test('a reset that re-bound a new port updates the endpoint', () {
+      final backend = FakeTunnSocksBackend(
+        _endpointReply,
+        resetReply: '{"ok":true,"addr":"127.0.0.1:60000"}',
+      );
+      final proxy = TunnSocksProxy(backend)..start(relay: 'tunn.sh', user: 'u', keyPem: 'K');
+
+      final endpoint = proxy.reset();
+
+      expect(endpoint.addr, '127.0.0.1:60000');
+      expect(endpoint.port, 60000);
+      // The per-start credentials survive a re-bind.
+      expect(endpoint.user, 'abcd');
+      expect(endpoint.password, 'ef01');
+      expect(proxy.endpoint, endpoint);
+      expect(proxy.isRunning, isTrue);
+    });
+
+    test('a reset reply naming the same address keeps the same endpoint', () {
+      final backend = FakeTunnSocksBackend(
+        _endpointReply,
+        resetReply: '{"ok":true,"addr":"127.0.0.1:54321"}',
+      );
+      final proxy = TunnSocksProxy(backend)..start(relay: 'tunn.sh', user: 'u', keyPem: 'K');
+      final before = proxy.endpoint;
+
+      final endpoint = proxy.reset();
+
+      expect(identical(endpoint, before), isTrue);
+      expect(proxy.endpoint, before);
     });
 
     test('surfaces a reset bridge error', () {

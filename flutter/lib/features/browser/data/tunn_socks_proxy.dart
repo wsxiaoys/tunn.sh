@@ -107,6 +107,38 @@ TunnSocksEndpoint parseTunnSocksStart(String json) {
 /// (`tunn_socks_update_nodes`, `tunn_socks_reset`) return, throwing
 /// [AppFailure] on an error or a malformed reply.
 void parseTunnSocksAck(String json) {
+  _decodeAck(json);
+}
+
+/// Parses the reply `tunn_socks_reset` returns:
+///
+///   `{"ok":true,"addr":"127.0.0.1:<port>"}` on success (the address in effect
+///                                            after the listener was re-bound)
+///   `{"ok":true}`                            on success, address unchanged
+///   `{"error":"..."}`                        on failure
+///
+/// The engine re-binds its loopback listener on a foreground resume and returns
+/// a new `addr` when it could not reuse the old port. The returned endpoint then
+/// carries that address while keeping [current]'s credentials, so the caller can
+/// re-point its web view; a reply without an address (or naming the same one)
+/// returns [current] unchanged. Throws [AppFailure] on an error or a malformed
+/// reply.
+TunnSocksEndpoint parseTunnSocksReset(String json, TunnSocksEndpoint current) {
+  final decoded = _decodeAck(json);
+  final addr = decoded['addr'];
+  if (addr is String && addr.isNotEmpty && addr != current.addr) {
+    return TunnSocksEndpoint(
+      addr: addr,
+      user: current.user,
+      password: current.password,
+    );
+  }
+  return current;
+}
+
+/// Decodes a `{"ok":true[,"addr":"..."]}` reply, throwing [AppFailure] on a
+/// bridge error or a malformed/missing confirmation.
+Map<Object?, Object?> _decodeAck(String json) {
   final Object? decoded;
   try {
     decoded = jsonDecode(json);
@@ -123,6 +155,7 @@ void parseTunnSocksAck(String json) {
   if (decoded['ok'] != true) {
     throw const AppFailure('The tunn.sh SOCKS proxy returned no confirmation.');
   }
+  return Map<Object?, Object?>.from(decoded);
 }
 
 /// The lifecycle of the app's single in-process SOCKS5 proxy: start it once for
@@ -178,12 +211,17 @@ class TunnSocksProxy {
     );
   }
 
-  /// Drops the proxy's pooled node connections, keeping its listener, so a
-  /// foregrounded browser redials on the next request. Throws [AppFailure] when
-  /// the proxy is not running or the bridge refuses the reset.
-  void reset() {
+  /// Drops the proxy's pooled node connections and closes its stale loopback
+  /// connections, re-binding its listener, so a foregrounded browser redials on
+  /// the next request. Returns the endpoint in effect afterwards: the same one
+  /// unless the engine could not reuse the loopback port (then its [addr]
+  /// changed and the caller must re-point every live web view at it). Throws
+  /// [AppFailure] when the proxy is not running or the bridge refuses the reset.
+  TunnSocksEndpoint reset() {
     final endpoint = _requireEndpoint('reset');
-    parseTunnSocksAck(_backend.reset(endpoint.addr));
+    final updated = parseTunnSocksReset(_backend.reset(endpoint.addr), endpoint);
+    _endpoint = updated;
+    return updated;
   }
 
   /// Stops the proxy. It is idempotent: a second [stop] (or a [stop] before any
