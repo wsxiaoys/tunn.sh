@@ -15,7 +15,12 @@ SIGN_CLIENTS ?=
 # operator's certificate and password file, held outside the tree. The script
 # no-ops, exiting 0, when CODESIGN_P12 is unset, so a build without the
 # certificate stays green.
-export CODESIGN_P12 CODESIGN_P12_PASS_FILE CODESIGN_IDENTIFIER RC_SIGN NOTARY_API_KEY_FILE
+#
+# The TUNN_ASC_* / TUNN_IOS_* / DRY_RUN variables pass through to
+# scripts/release-ios.sh the same way: the App Store Connect key is only ever a
+# *path* (TUNN_ASC_KEY_FILE), and the script no-ops, exiting 0, when it is
+# unset.
+export CODESIGN_P12 CODESIGN_P12_PASS_FILE CODESIGN_IDENTIFIER RC_SIGN NOTARY_API_KEY_FILE TUNN_ASC_KEY_FILE TUNN_ASC_KEY_ID TUNN_ASC_KEY_ISSUER TUNN_IOS_UPLOADER TUNN_IOS_BUILD_NAME TUNN_IOS_BUILD_NUMBER TUNN_IOS_SKIP_DIAL TUNN_IOS_APP_ID DRY_RUN
 
 .DEFAULT_GOAL := help
 
@@ -103,6 +108,11 @@ dial-lib:
 .PHONY: dial-lib-ios
 dial-lib-ios:
 	sh flutter/tool/build_tunn_dial_ios.sh
+
+## release-ios: build, export and upload the Flutter iOS app to TestFlight (macOS; no-op without TUNN_ASC_*)
+.PHONY: release-ios
+release-ios:
+	scripts/release-ios.sh
 
 ## e2e: run only the end-to-end tests, verbosely
 .PHONY: e2e
