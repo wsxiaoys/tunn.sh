@@ -88,7 +88,7 @@ func TestHasTerminfoHexSubdir(t *testing.T) {
 // The resolved type is what the child's environment carries.
 func TestBuildEnvResolvesTerm(t *testing.T) {
 	withTerminfo(t, "xterm-256color")
-	env := buildEnv(nil, &ptyRequest{Term: "xterm-ghostty"})
+	env := buildEnv(nil, &ptyRequest{Term: "xterm-ghostty"}, "")
 	var got string
 	for _, kv := range env {
 		if k, v, ok := strings.Cut(kv, "="); ok && k == "TERM" {

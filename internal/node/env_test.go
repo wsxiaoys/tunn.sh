@@ -26,7 +26,7 @@ func TestBuildEnvDropsNestingMarkers(t *testing.T) {
 		t.Setenv(k, v)
 	}
 
-	env := buildEnv([]string{"LANG=C.UTF-8"}, &ptyRequest{Term: "xterm-256color"})
+	env := buildEnv([]string{"LANG=C.UTF-8"}, &ptyRequest{Term: "xterm-256color"}, "")
 	// os/exec uses the last value for a duplicate key, so record last-wins.
 	effective := map[string]string{}
 	counts := map[string]int{}

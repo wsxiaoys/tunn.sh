@@ -4,6 +4,7 @@ import (
 	"errors"
 	"fmt"
 	"io"
+	"net"
 	"os"
 	"os/exec"
 	"path/filepath"
@@ -27,6 +28,7 @@ type ptyRequest struct {
 // session is one inner SSH "session" channel.
 type session struct {
 	srv *innerServer
+	sc  *ssh.ServerConn // owning connection, for forwarding the caller's agent back
 	ch  ssh.Channel
 	cs  *connState // owning connection's state (active shell for cwd); may be nil
 
@@ -40,6 +42,14 @@ type session struct {
 	ptmx    *os.File
 	done    chan struct{}
 
+	// Agent forwarding (`ssh -A`): a Unix socket the session's commands find
+	// in SSH_AUTH_SOCK, whose connections are spliced back to the caller's
+	// agent over the connection. Only one is allowed per session.
+	agentLn   net.Listener
+	agentDir  string
+	agentSock string
+	agentOnce sync.Once
+
 	// ptmxMu coordinates the pty's lifetime for cwd queries: a query holds the
 	// read lock across termCwd (which reads the pty's foreground pgid), and
 	// runPty holds the write lock while it clears and closes ptmx. Kept apart
@@ -47,11 +57,15 @@ type session struct {
 	ptmxMu sync.RWMutex
 }
 
-func newSession(s *innerServer, ch ssh.Channel, cs *connState) *session {
-	return &session{srv: s, ch: ch, cs: cs, done: make(chan struct{})}
+func newSession(s *innerServer, sc *ssh.ServerConn, ch ssh.Channel, cs *connState) *session {
+	return &session{srv: s, sc: sc, ch: ch, cs: cs, done: make(chan struct{})}
 }
 
 func (s *session) serve(reqs <-chan *ssh.Request) {
+	// Close the forwarded-agent socket and temp dir however this session ends,
+	// including when a command never starts (an exec that failed to launch, an
+	// sftp session, or a bare channel close).
+	defer s.closeAgent()
 	for req := range reqs {
 		switch req.Type {
 		case "pty-req":
@@ -107,6 +121,15 @@ func (s *session) serve(reqs <-chan *ssh.Request) {
 			// acknowledgement ahead of everything the command produces.
 			_ = req.Reply(true, nil)
 			s.launch()
+		case "auth-agent-req@openssh.com":
+			if s.isStarted() || s.sc == nil || !s.startAgent() {
+				_ = req.Reply(false, nil)
+				continue
+			}
+			// Acknowledge before serving so the caller knows the forward is
+			// up; the socket is ready by now, so nothing can race to it.
+			_ = req.Reply(true, nil)
+			go s.serveAgent()
 		default:
 			_ = req.Reply(false, nil)
 		}
@@ -119,6 +142,114 @@ func (s *session) isStarted() bool {
 	s.mu.Lock()
 	defer s.mu.Unlock()
 	return s.started
+}
+
+// startAgent sets up `ssh -A` forwarding: a private 0700 temp dir holding a
+// 0600 Unix socket the session's commands dial through SSH_AUTH_SOCK. It
+// returns false (without touching the filesystem) if this session already has
+// one, so a repeated auth-agent-req is rejected rather than leaking a second
+// socket.
+func (s *session) startAgent() bool {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	if s.agentLn != nil {
+		return false
+	}
+	dir, err := os.MkdirTemp("", "tunn-agent-*")
+	if err != nil {
+		return false
+	}
+	// MkdirTemp honours umask; enforce 0700 so only the login user can reach
+	// the socket, whatever the daemon's umask.
+	if err := os.Chmod(dir, 0o700); err != nil {
+		_ = os.RemoveAll(dir)
+		return false
+	}
+	sock := filepath.Join(dir, "agent.sock")
+	ln, err := net.Listen("unix", sock)
+	if err != nil {
+		_ = os.RemoveAll(dir)
+		return false
+	}
+	if err := os.Chmod(sock, 0o600); err != nil {
+		_ = ln.Close()
+		_ = os.RemoveAll(dir)
+		return false
+	}
+	s.agentDir, s.agentSock, s.agentLn = dir, sock, ln
+	return true
+}
+
+// serveAgent splices every connection the session's commands open on the
+// forwarded socket back to the caller's SSH agent, until the listener closes
+// (session end).
+func (s *session) serveAgent() {
+	s.mu.Lock()
+	ln := s.agentLn
+	s.mu.Unlock()
+	if ln == nil {
+		return
+	}
+	for {
+		c, err := ln.Accept()
+		if err != nil {
+			return
+		}
+		go s.spliceAgent(c)
+	}
+}
+
+// spliceAgent opens an auth-agent@openssh.com reverse channel to the caller
+// and copies bytes both ways between it and the local Unix connection. A
+// failed open (the client refuses or the connection is gone) closes the local
+// connection; serveAgent keeps accepting.
+func (s *session) spliceAgent(c net.Conn) {
+	defer c.Close()
+	s.mu.Lock()
+	sc := s.sc
+	s.mu.Unlock()
+	if sc == nil {
+		return
+	}
+	ch, reqs, err := sc.OpenChannel("auth-agent@openssh.com", nil)
+	if err != nil {
+		return
+	}
+	defer ch.Close()
+	go ssh.DiscardRequests(reqs)
+
+	var wg sync.WaitGroup
+	wg.Add(2)
+	go func() {
+		defer wg.Done()
+		_, _ = io.Copy(ch, c)
+		_ = ch.CloseWrite() // EOF to the agent without closing the read side
+	}()
+	go func() {
+		defer wg.Done()
+		_, _ = io.Copy(c, ch)
+		if cw, ok := c.(interface{ CloseWrite() error }); ok {
+			_ = cw.CloseWrite()
+		}
+	}()
+	wg.Wait()
+}
+
+// closeAgent tears down the forwarded-agent socket and its temp dir exactly
+// once, for whichever of serve or run ends first.
+func (s *session) closeAgent() {
+	s.agentOnce.Do(func() {
+		s.mu.Lock()
+		ln, dir := s.agentLn, s.agentDir
+		s.agentLn, s.agentDir, s.agentSock = nil, "", ""
+		s.mu.Unlock()
+		if ln != nil {
+			_ = ln.Close()
+		}
+		if dir != "" {
+			_ = os.RemoveAll(dir)
+		}
+	})
 }
 
 // claimStart takes the session's single start request (shell/exec/subsystem),
@@ -214,12 +345,14 @@ func (noClose) Close() error { return nil }
 // reports its exit status.
 func (s *session) run(cmd *exec.Cmd) {
 	defer close(s.done)
+	defer s.closeAgent()
 	if s.cs != nil {
 		defer s.cs.clearShell(s)
 	}
 	s.mu.Lock()
 	p := s.pty
-	cmd.Env = buildEnv(s.env, p)
+	agentSock := s.agentSock
+	cmd.Env = buildEnv(s.env, p, agentSock)
 	s.mu.Unlock()
 	if home, err := os.UserHomeDir(); err == nil {
 		cmd.Dir = home
@@ -435,8 +568,11 @@ func allowedEnv(name string) bool {
 
 // buildEnv starts from the node's environment (minus our own and nesting
 // markers) and applies the caller's accepted variables and terminal type,
-// resolving an unknown type to one the node can drive (resolveTerm).
-func buildEnv(extra []string, p *ptyRequest) []string {
+// resolving an unknown type to one the node can drive (resolveTerm). When
+// agentSock is non-empty the session forwards the caller's SSH agent: the
+// node's own SSH_AUTH_SOCK is dropped so the forwarded socket wins
+// unambiguously, and agentSock is exported as SSH_AUTH_SOCK.
+func buildEnv(extra []string, p *ptyRequest, agentSock string) []string {
 	var env []string
 	for _, kv := range os.Environ() {
 		k, _, _ := strings.Cut(kv, "=")
@@ -446,9 +582,17 @@ func buildEnv(extra []string, p *ptyRequest) []string {
 		if k == "SSH_TTY" || nestingEnv(k) {
 			continue
 		}
+		// ssh -A: the forwarded socket must be the only SSH_AUTH_SOCK the
+		// child sees, so the node's own agent never shadows it.
+		if k == "SSH_AUTH_SOCK" && agentSock != "" {
+			continue
+		}
 		env = append(env, kv)
 	}
 	env = append(env, extra...)
+	if agentSock != "" {
+		env = append(env, "SSH_AUTH_SOCK="+agentSock)
+	}
 	if p != nil && p.Term != "" {
 		env = append(env, "TERM="+resolveTerm(p.Term))
 	}
