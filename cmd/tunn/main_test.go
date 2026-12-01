@@ -459,3 +459,138 @@ func TestLogsFollow(t *testing.T) {
 		t.Fatal("logs -f did not return after context cancel")
 	}
 }
+
+// usageTo advertises --relay as optional (bracketed) for every subcommand that
+// defaults it, matching netcheck and ping.
+func TestUsageRelayOptional(t *testing.T) {
+	var b strings.Builder
+	usageTo(&b)
+	out := b.String()
+	for _, want := range []string{
+		"tunn connect [--relay <host[:port]>]",
+		"tunn daemon [--relay <host[:port]>]",
+		"tunn dial [--relay <host[:port]>]",
+		"tunn netcheck [--relay <host[:port]>]",
+		"tunn ping [--relay <host[:port]>]",
+	} {
+		if !strings.Contains(out, want) {
+			t.Errorf("usage missing %q:\n%s", want, out)
+		}
+	}
+	// No subcommand may still show --relay as a required (unbracketed) argument.
+	for _, bad := range []string{
+		"connect --relay <host[:port]>",
+		"daemon --relay <host[:port]>",
+		"dial --relay <host[:port]>",
+	} {
+		if strings.Contains(out, bad) {
+			t.Errorf("usage still shows --relay as required (%q):\n%s", bad, out)
+		}
+	}
+}
+
+// A subcommand's usage block lists its usage line and each flag, with a single
+// dash for one-character flags and a double dash for longer ones.
+func TestSubcommandUsageBlocks(t *testing.T) {
+	statusEnv(t)
+	var out, errb strings.Builder
+	if code := statusCmd([]string{"-h"}, &out, &errb); code != 0 {
+		t.Fatalf("status -h exit = %d, want 0", code)
+	}
+	for _, want := range []string{"usage: tunn status [--json]", "  --json", "print the status as one JSON object"} {
+		if !strings.Contains(errb.String(), want) {
+			t.Errorf("status usage missing %q:\n%s", want, errb.String())
+		}
+	}
+
+	out.Reset()
+	errb.Reset()
+	if code := logsCmd(context.Background(), []string{"-h"}, &out, &errb); code != 0 {
+		t.Fatalf("logs -h exit = %d, want 0", code)
+	}
+	for _, want := range []string{"usage: tunn logs [-f] [-n N]", "  -f", "  -n"} {
+		if !strings.Contains(errb.String(), want) {
+			t.Errorf("logs usage missing %q:\n%s", want, errb.String())
+		}
+	}
+}
+
+// `-h`/`--help` on a subcommand's flag set is a clean exit 0 (no os.Exit), and
+// an unknown flag is a usage error (2) — all without exiting the test process.
+func TestSubcommandHelpAndBadFlag(t *testing.T) {
+	statusEnv(t)
+	cases := []struct {
+		name string
+		want string // the subcommand's usage line, echoed on a bad flag
+		run  func(args []string, out, errb *strings.Builder) int
+	}{
+		{"status", usageStatus, func(args []string, out, errb *strings.Builder) int {
+			return statusCmd(args, out, errb)
+		}},
+		{"disconnect", usageDisconnect, func(args []string, out, errb *strings.Builder) int {
+			return disconnectCmd(args, errb)
+		}},
+		{"logs", usageLogs, func(args []string, out, errb *strings.Builder) int {
+			return logsCmd(context.Background(), args, out, errb)
+		}},
+	}
+	for _, tc := range cases {
+		for _, help := range []string{"-h", "--help"} {
+			var out, errb strings.Builder
+			if code := tc.run([]string{help}, &out, &errb); code != 0 {
+				t.Errorf("%s %s exit = %d, want 0", tc.name, help, code)
+			}
+			if !strings.Contains(errb.String(), "usage: "+tc.want) {
+				t.Errorf("%s %s stderr = %q, want the usage line %q", tc.name, help, errb.String(), tc.want)
+			}
+		}
+		var out, errb strings.Builder
+		if code := tc.run([]string{"--nope"}, &out, &errb); code != exitUsage {
+			t.Errorf("%s --nope exit = %d, want %d", tc.name, code, exitUsage)
+		}
+		if !strings.Contains(errb.String(), "usage: "+tc.want) {
+			t.Errorf("%s --nope stderr = %q, want the usage line %q", tc.name, errb.String(), tc.want)
+		}
+	}
+}
+
+// `tunn help` / `-h` / `--help` print usage to stdout and exit 0; no args or an
+// unknown verb is a usage error on stderr (matching the old `usage()`).
+func TestTopLevelHelp(t *testing.T) {
+	for _, arg := range []string{"help", "-h", "--help"} {
+		var out, errb strings.Builder
+		if code := run([]string{arg}, &out, &errb); code != 0 {
+			t.Errorf("run(%q) exit = %d, want 0", arg, code)
+		}
+		if !strings.Contains(out.String(), "usage:") || !strings.Contains(out.String(), usageStatus) {
+			t.Errorf("run(%q) stdout = %q, want the usage block", arg, out.String())
+		}
+		if errb.Len() != 0 {
+			t.Errorf("run(%q) stderr = %q, want empty", arg, errb.String())
+		}
+	}
+
+	for _, args := range [][]string{nil, {"bogus"}} {
+		var out, errb strings.Builder
+		if code := run(args, &out, &errb); code != exitUsage {
+			t.Errorf("run(%v) exit = %d, want %d", args, code, exitUsage)
+		}
+		if out.Len() != 0 {
+			t.Errorf("run(%v) stdout = %q, want empty", args, out.String())
+		}
+		if !strings.Contains(errb.String(), "usage:") {
+			t.Errorf("run(%v) stderr = %q, want the usage block", args, errb.String())
+		}
+	}
+}
+
+// `tunn version` prints one identification line to stdout and exits 0.
+func TestTopLevelVersion(t *testing.T) {
+	var out, errb strings.Builder
+	if code := run([]string{"version"}, &out, &errb); code != 0 {
+		t.Fatalf("version exit = %d, want 0", code)
+	}
+	if !strings.HasPrefix(out.String(), "tunn ") {
+		t.Errorf("version stdout = %q", out.String())
+	}
+}
