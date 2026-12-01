@@ -185,6 +185,13 @@ func (c *RelayClient) Close() error {
 // closes the caller's data stream out from under it.
 var errSessionAbandoned = errors.New("tunn.sh: relay session abandoned by the caller")
 
+// relayAfterArm is a test seam, nil in production: Relay calls it once the
+// request's session watchdog is armed and before the request line is written, so
+// a test can pin the interleaving in which the watchdog closes the session under
+// a request that has not written yet — the abandonment that must not drop the
+// shared connection.
+var relayAfterArm func()
+
 // relayConnDead reports whether err means the relay connection itself is gone —
 // the connection-level failures a network change produces (EOF, a closed or
 // reset TCP: "use of closed network connection", "broken pipe") — as opposed to
@@ -247,6 +254,12 @@ func (c *RelayClient) invalidate(cl *ssh.Client, err error) {
 // handshake deadline. A timeout drops the connection so the next call reaches
 // dial(); a connection-level error drops it too. A relay-level refusal passes
 // through with the connection kept.
+//
+// A step cut short by the CALLER's context ending is neither: it is an
+// abandoned request (the race moved on to another path, or `probeUpgrade` gave
+// up on a background probe), and the connection it is running on is shared with
+// the live fallback stream, so dropping it would close that stream out from
+// under the caller. Only the setup bound's own expiry drops.
 func setup[T any](c *RelayClient, ctx context.Context, cl *ssh.Client, fn func() (T, error)) (T, error) {
 	sctx, cancel := context.WithTimeout(ctx, relaySetupTimeout)
 	defer cancel()
@@ -266,7 +279,12 @@ func setup[T any](c *RelayClient, ctx context.Context, cl *ssh.Client, fn func()
 		}
 		return o.v, o.err
 	case <-sctx.Done():
-		c.drop(cl)
+		// The caller's context ending means this request was abandoned, not
+		// that the connection stalled: keep the shared client (see this
+		// function's comment).
+		if ctx.Err() == nil {
+			c.drop(cl)
+		}
 		var zero T
 		return zero, sctx.Err()
 	}
@@ -424,9 +442,19 @@ func (c *RelayClient) Relay(ctx context.Context, req proto.RelayReq) (proto.Rela
 			case <-done:
 			}
 		}()
+		if relayAfterArm != nil {
+			relayAfterArm()
+		}
 		var resp proto.RelayResp
 		if werr := proto.WriteRelayLine(stdin, req); werr != nil {
 			close(done)
+			if abandoned.Load() {
+				// The watchdog closed this session under the write: our own
+				// teardown, not a dead relay connection — dropping the shared
+				// client here would close the fallback stream the caller won on
+				// (see errSessionAbandoned).
+				return resp, fmt.Errorf("%w: %v", errSessionAbandoned, werr)
+			}
 			c.invalidate(cl, werr)
 			return resp, werr
 		}
