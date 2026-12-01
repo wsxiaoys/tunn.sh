@@ -211,6 +211,26 @@ plain-HTTP load, not a remote cleartext fetch — which is why
 
 ## 5. Troubleshooting
 
+- **The Browser says "Browsing is unavailable" on a release build.** The engine
+  is linked but not **exported from the artifact that ships**. iOS resolves
+  `tunn_dial_*` / `tunn_socks_*` through `DynamicLibrary.process()` — `dlsym`
+  against the process image's **export trie** — and two things have to hold.
+  (1) The linker must be told to export them: for a main executable `ld64` does
+  not export a symbol by default, and `-Wl,-u,<sym>` only *roots* it so it is
+  kept. The Runner target passes
+  `-Wl,-exported_symbols_list,…/Runner/tunn-exports.txt`. (2) The **archive must
+  not strip them away**: Xcode's Release strip style is `all`, and on the main
+  executable the archive/Install step then runs a full `strip` after linking,
+  emptying the symbol table and the export trie whatever the linker was told —
+  the Runner target therefore sets `STRIP_STYLE = non-global`. This bites only
+  the uploaded build: `flutter build ios --release` never strips, so a device or
+  simulator run (and Debug's `ENABLE_TESTABILITY`) resolves the engine fine.
+  `scripts/release-ios.sh` refuses the upload when the finished binary misses
+  any of the nine, and the Terminal falls back to the relay bastion silently for
+  the same reason. Verify a build with
+  `xcrun dyld_info -exports <Runner.app>/Runner | grep -c ' _tunn_'   # 9`
+  (run it on the **archived** binary under `build/ios/archive/` — the iphoneos
+  build under `build/ios/iphoneos/` is unstripped and always shows the symbols).
 - **Archive fails with no signing identity.** Nothing in the login keychain can
   sign for the team in `Signing.xcconfig`. Xcode → Settings → Accounts adds a
   development identity; the API key cannot substitute for this — it authenticates
