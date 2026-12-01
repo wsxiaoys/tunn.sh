@@ -226,6 +226,83 @@ func TestCallerSessionsEndOnce(t *testing.T) {
 	}
 }
 
+// A revocation the event path and the sweep both missed still reaches
+// the log. The node enforces the caller keys too and can close a revoked
+// caller's session before this edge's re-check runs — its close tears the
+// caller's splice down — so the re-check finds nothing to end and would log
+// nothing. The session's own close records it (callerSessions.closed), once.
+func TestCallerSessionsClosedRecordsMissedRevocation(t *testing.T) {
+	st, err := store.Open("")
+	if err != nil {
+		t.Fatal(err)
+	}
+	c := newCallerSessions(st) // no Mesh: no room-change notification ever runs
+	admin, gpu, peer := testKey(t), testKey(t), testKey(t)
+	room, err := st.CreateRoom(admin)
+	if err != nil {
+		t.Fatal(err)
+	}
+	for name, key := range map[string]string{"gpu": gpu, "peer": peer} {
+		if _, err := st.AddMember(room.ID, key, name, store.Access{Node: true, Reachable: true}); err != nil {
+			t.Fatal(err)
+		}
+	}
+	var buf bytes.Buffer
+	var mu sync.Mutex
+	prev := log.Writer()
+	log.SetOutput(writerFunc(func(p []byte) (int, error) { mu.Lock(); defer mu.Unlock(); return buf.Write(p) }))
+	defer log.SetOutput(prev)
+	count := func() int {
+		mu.Lock()
+		defer mu.Unlock()
+		return strings.Count(buf.String(), "ssh -J: revoked caller SHA256:peer in room "+room.ID)
+	}
+
+	// The caller is revoked, but the re-check never runs on the session: the
+	// node closed it first. The close path records the revocation.
+	if _, err := st.RemoveMember(room.ID, "peer"); err != nil {
+		t.Fatal(err)
+	}
+	sess := &callerSession{caller: peer, node: gpu, fingerprint: "SHA256:peer", close: func() {}}
+	c.add(room.ID, sess)
+	c.closed(room.ID, sess)
+	if n := count(); n != 1 {
+		t.Fatalf("the session's close logged the revocation %d times; want 1", n)
+	}
+	// Once only: a re-check that runs after it must not log again.
+	c.recheck(room.ID)
+	if n := count(); n != 1 {
+		t.Fatalf("logged %d times after a re-check; want 1", n)
+	}
+}
+
+// A session whose caller is still admitted ended for some other reason (the
+// caller disconnected): the close path leaves it alone.
+func TestCallerSessionsClosedIgnoresNonRevocation(t *testing.T) {
+	st, err := store.Open("")
+	if err != nil {
+		t.Fatal(err)
+	}
+	c := newCallerSessions(st)
+	admin, gpu, peer := testKey(t), testKey(t), testKey(t)
+	room, err := st.CreateRoom(admin)
+	if err != nil {
+		t.Fatal(err)
+	}
+	for name, key := range map[string]string{"gpu": gpu, "peer": peer} {
+		if _, err := st.AddMember(room.ID, key, name, store.Access{Node: true, Reachable: true}); err != nil {
+			t.Fatal(err)
+		}
+	}
+	closed := &atomic.Bool{}
+	sess := &callerSession{caller: peer, node: gpu, fingerprint: "SHA256:peer", close: func() { closed.Store(true) }}
+	c.add(room.ID, sess)
+	c.closed(room.ID, sess)
+	if closed.Load() {
+		t.Fatal("a session whose caller is still admitted was closed")
+	}
+}
+
 type writerFunc func([]byte) (int, error)
 
 func (f writerFunc) Write(p []byte) (int, error) { return f(p) }
