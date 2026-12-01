@@ -247,6 +247,41 @@ void main() {
     expect(find.text('Custom port'), findsOneWidget);
   });
 
+  testWidgets('the port sheet stays above the soft keyboard', (tester) async {
+    const node = RoomNode(name: 'laptop', online: true);
+    // A keyboard takes the bottom third of the screen (values are physical px).
+    tester.view.viewInsets = const FakeViewPadding(bottom: 900);
+    addTearDown(tester.view.reset);
+
+    await tester.pumpWidget(
+      MaterialApp(
+        home: Scaffold(
+          body: Builder(
+            builder: (context) => TextButton(
+              onPressed: () => showBrowserPortSheet(
+                context,
+                node: node,
+                ports: defaultBrowserPorts,
+              ),
+              child: const Text('open'),
+            ),
+          ),
+        ),
+      ),
+    );
+
+    await tester.tap(find.text('open'));
+    await tester.pumpAndSettle();
+
+    final dpr = tester.view.devicePixelRatio;
+    final keyboardTop = tester.view.physicalSize.height / dpr - 900 / dpr;
+
+    // The custom-port field sits fully above the keyboard's top edge.
+    final field = tester.getRect(find.byType(TextField));
+    expect(field.bottom, lessThanOrEqualTo(keyboardTop));
+    expect(find.text('Custom port'), findsOneWidget);
+  });
+
   testWidgets('a preset node opens its port picker on first paint',
       (tester) async {
     final controller = readyController();
