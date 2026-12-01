@@ -1,6 +1,7 @@
 import 'dart:async';
 
 import 'package:conduit/core/app_failure.dart';
+import 'package:conduit/features/browser/data/browser_storage_repository.dart';
 import 'package:conduit/features/browser/data/tunn_socks_proxy.dart';
 import 'package:conduit/features/browser/presentation/browser_controller.dart';
 import 'package:conduit/features/browser/presentation/native_browser_view.dart';
@@ -128,37 +129,38 @@ class BrowserTab extends ChangeNotifier {
 }
 
 /// The room-wide Browser workspace: the room's SOCKS5 proxy lifecycle, the
-/// recent-URL list, and the open tabs.
+/// bookmarks and recent URLs, and the open tabs.
 ///
 /// It is owned by the room shell (like `TerminalWorkspaceController`) and lives
 /// past any single Browser page, so switching back to Room or Terminal keeps
 /// every tab's `WKWebView` alive; it is disposed only with the shell.
 ///
-/// The proxy starter and the per-tab driver factory are both injectable, so the
-/// workspace — and the tests that drive it — run with no platform view and no
-/// native engine present.
+/// The proxy starter, the per-tab driver factory, and the persistence layer are
+/// all injectable, so the workspace — and the tests that drive it — run with no
+/// platform view, no native engine, and no file store.
 class BrowserWorkspaceController extends ChangeNotifier {
   BrowserWorkspaceController({
     required this.startProxy,
     BrowserWebViewDriver Function()? createDriver,
-    List<String> initialRecent = const [],
-    this.onRecentChanged,
-    int maxRecent = 10,
+    BrowserStorageRepository? storage,
   })  : _createDriver = createDriver ?? NativeBrowserController.new,
-        _maxRecent = maxRecent,
-        _recent = _capacity(initialRecent, maxRecent);
+        _storage = storage,
+        _maxRecent = storage?.maxRecent ?? defaultBrowserMaxRecent;
 
   /// Starts (or returns the already-running) room SOCKS5 proxy.
   final Future<TunnSocksEndpoint> Function() startProxy;
 
   final BrowserWebViewDriver Function() _createDriver;
 
-  /// Called with the recent list whenever it changes, so the owner can persist
-  /// it across Browser openings.
-  final void Function(List<String> recents)? onRecentChanged;
+  /// Where the bookmarks and recents are kept, or null when this workspace does
+  /// not persist (a test that only drives tabs).
+  final BrowserStorageRepository? _storage;
 
   final int _maxRecent;
-  final List<String> _recent;
+  final List<String> _recent = <String>[];
+  final List<BrowserBookmark> _bookmarks = <BrowserBookmark>[];
+  bool _storageLoaded = false;
+  bool _disposed = false;
 
   final List<BrowserTab> _tabs = <BrowserTab>[];
   int _activeIndex = 0;
@@ -214,8 +216,110 @@ class BrowserWorkspaceController extends ChangeNotifier {
   String get unavailableMessage =>
       _proxyError ?? 'Browsing needs the embedded tunn.sh engine.';
 
+  /// The pinned bookmarks, newest first.
+  List<BrowserBookmark> get bookmarks => List<BrowserBookmark>.unmodifiable(
+    _bookmarks,
+  );
+
+  /// Whether [url] is pinned, so the UI can fill or outline its star.
+  bool isBookmarked(String url) =>
+      url.isNotEmpty && _bookmarks.any((bookmark) => bookmark.url == url);
+
   /// The recent URLs, most recent first.
   List<String> get recentUrls => List<String>.unmodifiable(_recent);
+
+  /// Reads the persisted bookmarks and recents, once, so they survive an app
+  /// restart. A no-op without a storage, or on a second call.
+  Future<void> loadPersisted() async {
+    final storage = _storage;
+    if (storage == null || _storageLoaded) {
+      return;
+    }
+    _storageLoaded = true;
+    final bookmarks = await storage.loadBookmarks();
+    final recents = await storage.loadRecents();
+    if (_disposed) {
+      return;
+    }
+    _bookmarks
+      ..clear()
+      ..addAll(bookmarks);
+    _recent
+      ..clear()
+      ..addAll(_capacity(recents, _maxRecent));
+    notifyListeners();
+  }
+
+  /// Pins [url] (with [title] as its label, falling back to the URL), or
+  /// unpins it when it is already pinned. The in-memory list updates first so
+  /// the star flips immediately; the write follows.
+  Future<void> toggleBookmark({required String url, String? title}) async {
+    final trimmed = url.trim();
+    if (trimmed.isEmpty) {
+      return;
+    }
+    if (isBookmarked(trimmed)) {
+      await removeBookmark(trimmed);
+      return;
+    }
+    final label = (title ?? '').trim();
+    _bookmarks.insert(
+      0,
+      BrowserBookmark(
+        url: trimmed,
+        title: label.isEmpty ? trimmed : label,
+        createdAt: DateTime.now(),
+      ),
+    );
+    notifyListeners();
+    await _persistBookmarks();
+  }
+
+  /// Unpins the bookmark for [url]. An unknown URL is a no-op.
+  Future<void> removeBookmark(String url) async {
+    final before = _bookmarks.length;
+    _bookmarks.removeWhere((bookmark) => bookmark.url == url);
+    if (_bookmarks.length == before) {
+      return;
+    }
+    notifyListeners();
+    await _persistBookmarks();
+  }
+
+  /// Drops [url] from the recents. An unknown URL is a no-op.
+  Future<void> removeRecent(String url) async {
+    if (!_recent.remove(url)) {
+      return;
+    }
+    notifyListeners();
+    await _persistRecents();
+  }
+
+  /// Drops every recent URL, keeping the bookmarks.
+  Future<void> clearRecents() async {
+    if (_recent.isEmpty) {
+      return;
+    }
+    _recent.clear();
+    notifyListeners();
+    await _persistRecents();
+  }
+
+  Future<void> _persistBookmarks() async {
+    final storage = _storage;
+    if (storage == null) {
+      return;
+    }
+    await storage.saveBookmarks(List<BrowserBookmark>.of(_bookmarks));
+  }
+
+  Future<void> _persistRecents() async {
+    final storage = _storage;
+    if (storage == null) {
+      return;
+    }
+    await storage.saveRecents(List<String>.of(_recent));
+  }
 
   /// The active tab's URL, or `""` when no tab is open.
   String get url => activeTab?.url ?? '';
@@ -355,14 +459,15 @@ class BrowserWorkspaceController extends ChangeNotifier {
 
   void _onTabChanged() => notifyListeners();
 
-  /// Remembers [url] as the most recent, de-duplicating and capping the list.
+  /// Remembers [url] as the most recent, de-duplicating and capping the list,
+  /// then persists it.
   void _remember(String url) {
     _recent.remove(url);
     _recent.insert(0, url);
     if (_recent.length > _maxRecent) {
       _recent.removeRange(_maxRecent, _recent.length);
     }
-    onRecentChanged?.call(List<String>.unmodifiable(_recent));
+    unawaited(_persistRecents());
   }
 
   static List<String> _capacity(List<String> urls, int max) {
@@ -380,6 +485,7 @@ class BrowserWorkspaceController extends ChangeNotifier {
 
   @override
   void dispose() {
+    _disposed = true;
     for (final tab in _tabs) {
       tab.removeListener(_onTabChanged);
       tab.dispose();

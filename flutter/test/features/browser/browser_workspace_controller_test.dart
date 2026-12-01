@@ -1,4 +1,6 @@
 import 'package:conduit/core/app_failure.dart';
+import 'package:conduit/core/storage/local_kv_store.dart';
+import 'package:conduit/features/browser/data/browser_storage_repository.dart';
 import 'package:conduit/features/browser/data/tunn_socks_proxy.dart';
 import 'package:conduit/features/browser/presentation/browser_controller.dart';
 import 'package:conduit/features/browser/presentation/browser_workspace_controller.dart';
@@ -22,17 +24,13 @@ void main() {
   });
 
   BrowserWorkspaceController build({
-    List<String> initialRecent = const [],
-    void Function(List<String>)? onRecentChanged,
-    int maxRecent = 10,
+    BrowserStorageRepository? storage,
     Future<TunnSocksEndpoint> Function()? startProxy,
   }) {
     workspace = BrowserWorkspaceController(
       startProxy: startProxy ?? () async => testSocksEndpoint,
       createDriver: factory.call,
-      initialRecent: initialRecent,
-      onRecentChanged: onRecentChanged,
-      maxRecent: maxRecent,
+      storage: storage,
     );
     return workspace;
   }
@@ -209,24 +207,180 @@ void main() {
       expect(factory.drivers, isEmpty);
     });
 
-    test('recents de-duplicate and cap at maxRecent', () async {
-      final recents = <List<String>>[];
-      final controller = build(
-        initialRecent: const ['http://a.tunn', 'http://b.tunn'],
-        onRecentChanged: recents.add,
-        maxRecent: 3,
-      );
+    test('recents de-duplicate and cap at the storage budget', () async {
+      final storage = BrowserStorageRepository(MemoryKvStore(), maxRecent: 3);
+      await storage.saveRecents(['http://a.tunn', 'http://b.tunn']);
+      final controller = build(storage: storage);
+      await controller.loadPersisted();
 
       await controller.openUrl('http://b.tunn'); // moves b to the front
       await controller.openUrl('http://c.tunn');
       await controller.openUrl('http://d.tunn');
+      await pumpEventQueue();
 
       expect(controller.recentUrls, [
         'http://d.tunn',
         'http://c.tunn',
         'http://b.tunn',
       ]);
-      expect(recents.last, controller.recentUrls);
+      expect(await storage.loadRecents(), controller.recentUrls);
+    });
+  });
+
+  group('history persistence', () {
+    test('loads the persisted bookmarks and recents once', () async {
+      final storage = BrowserStorageRepository(MemoryKvStore());
+      await storage.saveBookmarks([
+        BrowserBookmark(
+          url: 'http://box.tunn:3000',
+          title: 'Box',
+          createdAt: DateTime.utc(2026),
+        ),
+      ]);
+      await storage.saveRecents(['http://box.tunn:3000']);
+
+      final controller = build(storage: storage);
+      await controller.loadPersisted();
+
+      expect(controller.bookmarks.single.url, 'http://box.tunn:3000');
+      expect(controller.bookmarks.single.title, 'Box');
+      expect(controller.recentUrls, ['http://box.tunn:3000']);
+    });
+
+    test('survives a restart: a second workspace reads what the first wrote',
+        () async {
+      final storage = BrowserStorageRepository(MemoryKvStore());
+      final first = build(storage: storage);
+      await first.openUrl('http://box.tunn:3000');
+      await pumpEventQueue();
+      first.dispose();
+
+      final second = build(storage: storage);
+      await second.loadPersisted();
+
+      expect(second.recentUrls, ['http://box.tunn:3000']);
+    });
+
+    test('without a storage the history stays in memory', () async {
+      final controller = build();
+      await controller.openUrl('http://a.tunn');
+
+      expect(controller.recentUrls, ['http://a.tunn']);
+      expect(controller.bookmarks, isEmpty);
+    });
+  });
+
+  group('bookmarks', () {
+    (BrowserWorkspaceController, BrowserStorageRepository) withStorage() {
+      final storage = BrowserStorageRepository(MemoryKvStore());
+      return (build(storage: storage), storage);
+    }
+
+    test('toggling pins the active tab URL, then unpins it', () async {
+      final (controller, storage) = withStorage();
+      await controller.openUrl('http://box.tunn:3000');
+      final driver = factory.last;
+      driver.navigation.value = navigationState(
+        url: 'http://box.tunn:3000',
+        title: 'Box dev',
+      );
+
+      await controller.toggleBookmark(
+        url: controller.url,
+        title: controller.title,
+      );
+
+      expect(controller.isBookmarked('http://box.tunn:3000'), isTrue);
+      expect(controller.bookmarks.single.title, 'Box dev');
+
+      await controller.toggleBookmark(url: controller.url);
+
+      expect(controller.bookmarks, isEmpty);
+      expect(controller.isBookmarked('http://box.tunn:3000'), isFalse);
+      expect(await storage.loadBookmarks(), isEmpty);
+    });
+
+    test('a blank URL is never pinned', () async {
+      final (controller, storage) = withStorage();
+
+      await controller.toggleBookmark(url: '   ');
+
+      expect(controller.bookmarks, isEmpty);
+      expect(await storage.loadBookmarks(), isEmpty);
+    });
+
+    test('an empty title falls back to the URL', () async {
+      final (controller, _) = withStorage();
+
+      await controller.toggleBookmark(url: 'http://a.tunn:3000');
+
+      expect(controller.bookmarks.single.title, 'http://a.tunn:3000');
+    });
+
+    test('newest bookmark comes first and duplicates collapse', () async {
+      final (controller, storage) = withStorage();
+
+      await controller.toggleBookmark(url: 'http://a.tunn', title: 'A');
+      await controller.toggleBookmark(url: 'http://b.tunn', title: 'B');
+      await controller.toggleBookmark(url: 'http://a.tunn', title: 'A');
+
+      expect(controller.bookmarks.map((bookmark) => bookmark.url), [
+        'http://b.tunn',
+      ]);
+      expect(controller.isBookmarked('http://a.tunn'), isFalse);
+      expect((await storage.loadBookmarks()).map((b) => b.url), [
+        'http://b.tunn',
+      ]);
+    });
+
+    test('removeBookmark drops one entry and persists the rest', () async {
+      final (controller, storage) = withStorage();
+      await controller.toggleBookmark(url: 'http://a.tunn', title: 'A');
+      await controller.toggleBookmark(url: 'http://b.tunn', title: 'B');
+
+      await controller.removeBookmark('http://a.tunn');
+
+      expect(controller.bookmarks.map((bookmark) => bookmark.url), [
+        'http://b.tunn',
+      ]);
+      expect(await storage.loadBookmarks().then((b) => b.length), 1);
+
+      // An unknown URL is a no-op.
+      await controller.removeBookmark('http://nope.tunn');
+      expect(controller.bookmarks, hasLength(1));
+    });
+  });
+
+  group('recent edits', () {
+    test('removeRecent drops one entry and persists the rest', () async {
+      final storage = BrowserStorageRepository(MemoryKvStore());
+      final controller = build(storage: storage);
+
+      await controller.openUrl('http://a.tunn');
+      await controller.openUrl('http://b.tunn');
+      await pumpEventQueue();
+      expect(controller.recentUrls, ['http://b.tunn', 'http://a.tunn']);
+
+      await controller.removeRecent('http://b.tunn');
+
+      expect(controller.recentUrls, ['http://a.tunn']);
+      expect(await storage.loadRecents(), ['http://a.tunn']);
+
+      await controller.removeRecent('http://nope.tunn');
+      expect(controller.recentUrls, ['http://a.tunn']);
+    });
+
+    test('clearRecents empties the list but keeps the bookmarks', () async {
+      final storage = BrowserStorageRepository(MemoryKvStore());
+      final controller = build(storage: storage);
+      await controller.openUrl('http://a.tunn');
+      await controller.toggleBookmark(url: 'http://a.tunn', title: 'A');
+
+      await controller.clearRecents();
+
+      expect(controller.recentUrls, isEmpty);
+      expect(await storage.loadRecents(), isEmpty);
+      expect(controller.bookmarks, hasLength(1));
     });
   });
 
