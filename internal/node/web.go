@@ -43,6 +43,18 @@ func (w *webSession) close() {
 	w.once.Do(func() { _ = w.c.Close() })
 }
 
+// endWeb deregisters a finished web terminal and, if it was the last session,
+// installs a deferred upgrade armed while the node was busy. It is the web
+// counterpart of untrackConn: the node's idle transition must trigger the
+// pending upgrade however the last session happened to end.
+func (s *innerServer) endWeb(w *webSession) {
+	s.mu.Lock()
+	delete(s.webs, w)
+	s.mu.Unlock()
+	w.close()
+	s.upgradeIfIdle()
+}
+
 // serveWeb runs one web terminal on a relayed stream. Only keys tunn.sh
 // pushed for this node (paired browsers, admins) complete the handshake;
 // tunn.sh itself only ever sees ciphertext.
@@ -75,12 +87,7 @@ func (s *innerServer) serveWeb(c net.Conn) {
 	// Bind the resumed session (if any) to the peer key so setKeys can revoke a
 	// detached web terminal too. A legacy (non-resume) browser is skipped.
 	s.bindWebResumeOwner(c, w.peer)
-	defer func() {
-		s.mu.Lock()
-		delete(s.webs, w)
-		s.mu.Unlock()
-		w.close()
-	}()
+	defer s.endWeb(w)
 
 	// Every browser opens a nested yamux session: the first frame must say so.
 	typ, _, err := nc.ReadFrame()

@@ -1,16 +1,21 @@
 package node
 
 import (
+	"bytes"
 	"context"
 	"fmt"
+	"net"
 	"os"
 	"os/exec"
 	"path/filepath"
 	"slices"
 	"strconv"
 	"strings"
+	"sync"
 	"testing"
 	"time"
+
+	"golang.org/x/crypto/ssh"
 )
 
 func TestSelfBuildIsSha256(t *testing.T) {
@@ -206,5 +211,221 @@ func TestShQuote(t *testing.T) {
 		if got := shQuote(in); got != want {
 			t.Errorf("shQuote(%q) = %s, want %s", in, got, want)
 		}
+	}
+}
+
+// upgradeProbe stubs the download/exec seams and records what the node asked
+// for, so the deferred-upgrade tests observe the real decision path
+// (upgradeOnWelcome → upgradeIfIdle → upgrade) without a network or an exec.
+type upgradeProbe struct {
+	mu        sync.Mutex
+	downloads []string
+	execs     []string
+	// download, when set, runs in place of the real download.
+	download func(want string) error
+}
+
+func newUpgradeProbe(t *testing.T) *upgradeProbe {
+	t.Helper()
+	p := &upgradeProbe{}
+	savedDl, savedExec := downloadClient, execSelf
+	t.Cleanup(func() { downloadClient, execSelf = savedDl, savedExec })
+	downloadClient = func(_ context.Context, _ Config, want string) error {
+		p.mu.Lock()
+		p.downloads = append(p.downloads, want)
+		hook := p.download
+		p.mu.Unlock()
+		if hook != nil {
+			return hook(want)
+		}
+		return nil
+	}
+	execSelf = func(bin string, _, _ []string) error {
+		p.mu.Lock()
+		p.execs = append(p.execs, bin)
+		p.mu.Unlock()
+		return nil // exec "fails" so the upgrade path returns to the assertions
+	}
+	return p
+}
+
+func (p *upgradeProbe) execCount() int {
+	p.mu.Lock()
+	defer p.mu.Unlock()
+	return len(p.execs)
+}
+
+func (p *upgradeProbe) downloaded() []string {
+	p.mu.Lock()
+	defer p.mu.Unlock()
+	return append([]string(nil), p.downloads...)
+}
+
+// server builds a bare inner server with a log sink the tests can read.
+func (p *upgradeProbe) server(t *testing.T, log *bytes.Buffer) *innerServer {
+	t.Helper()
+	srv := newInnerServer(hostKey(t), "")
+	srv.log = log
+	return srv
+}
+
+// trackBusy marks the server busy with one active inner SSH session and returns
+// its connection, so a test can end it again.
+func trackBusy(srv *innerServer) *ssh.ServerConn {
+	sc := &ssh.ServerConn{}
+	srv.mu.Lock()
+	srv.sshConns[sc] = "fp"
+	srv.mu.Unlock()
+	return sc
+}
+
+// pending returns the build currently armed for a deferred upgrade.
+func pending(srv *innerServer) string {
+	srv.mu.RLock()
+	defer srv.mu.RUnlock()
+	return srv.pendingBuild
+}
+
+func waitFor(t *testing.T, cond func() bool, msg string) {
+	t.Helper()
+	deadline := time.Now().Add(5 * time.Second)
+	for time.Now().Before(deadline) {
+		if cond() {
+			return
+		}
+		time.Sleep(5 * time.Millisecond)
+	}
+	t.Fatal(msg)
+}
+
+// A welcome that advertises a newer build while a session is live must not
+// upgrade at once — that would replace the process image under the session — but
+// must remember the build so the upgrade is not lost.
+func TestDeferredUpgradeArmsWhileBusyAtWelcome(t *testing.T) {
+	p := newUpgradeProbe(t)
+	var log bytes.Buffer
+	srv := p.server(t, &log)
+	trackBusy(srv)
+
+	srv.upgradeOnWelcome(Config{CacheDir: t.TempDir(), Server: "tunn.sh"}, "bbbb")
+
+	if n := p.execCount(); n != 0 {
+		t.Errorf("exec ran %d times while a session was live; want 0", n)
+	}
+	if got := p.downloaded(); len(got) != 0 {
+		t.Errorf("downloaded %v while a session was live; want none", got)
+	}
+	if got := pending(srv); got != "bbbb" {
+		t.Errorf("pendingBuild = %q, want %q", got, "bbbb")
+	}
+	if s := log.String(); !strings.Contains(s, "will upgrade once active sessions end") {
+		t.Errorf("welcome did not announce the deferred upgrade; log = %q", s)
+	}
+}
+
+// Ending the last session must install the build armed while the node was busy —
+// without waiting for the next relay reconnect.
+func TestDeferredUpgradeFiresWhenLastSessionEnds(t *testing.T) {
+	p := newUpgradeProbe(t)
+	var log bytes.Buffer
+	srv := p.server(t, &log)
+	sc := trackBusy(srv)
+
+	srv.upgradeOnWelcome(Config{CacheDir: t.TempDir(), Server: "tunn.sh"}, "bbbb")
+	srv.untrackConn(sc)
+
+	waitFor(t, func() bool { return p.execCount() == 1 }, "the deferred upgrade did not re-exec after the last session ended")
+	if got := p.downloaded(); !slices.Equal(got, []string{"bbbb"}) {
+		t.Errorf("downloaded %v, want [bbbb]", got)
+	}
+	if got := pending(srv); got != "" {
+		t.Errorf("pendingBuild = %q after the upgrade fired, want cleared", got)
+	}
+}
+
+// A session that opens while the download is in flight must not be replaced
+// mid-flight: the re-exec is skipped, the build stays armed, and that session's
+// own end retries the upgrade.
+func TestDeferredUpgradeAbortsWhenSessionOpensDuringDownload(t *testing.T) {
+	p := newUpgradeProbe(t)
+	var log bytes.Buffer
+	srv := p.server(t, &log)
+	sc := trackBusy(srv)
+
+	started, release := make(chan struct{}), make(chan struct{})
+	var once sync.Once
+	p.download = func(string) error {
+		once.Do(func() { close(started); <-release })
+		return nil
+	}
+
+	srv.upgradeOnWelcome(Config{CacheDir: t.TempDir(), Server: "tunn.sh"}, "bbbb")
+	srv.untrackConn(sc) // the only session ends: the upgrade starts
+	select {
+	case <-started:
+	case <-time.After(5 * time.Second):
+		t.Fatal("the deferred upgrade never started its download")
+	}
+
+	// A new session opens while the download is in flight.
+	sc2 := trackBusy(srv)
+	close(release)
+
+	waitFor(t, func() bool {
+		srv.mu.RLock()
+		defer srv.mu.RUnlock()
+		return !srv.upgrading
+	}, "the aborted upgrade never finished")
+	if n := p.execCount(); n != 0 {
+		t.Errorf("exec ran %d times with a session live; want 0", n)
+	}
+	if got := pending(srv); got != "bbbb" {
+		t.Errorf("pendingBuild = %q after the aborted upgrade, want it still armed", got)
+	}
+
+	// That session ends → the upgrade is retried and completes.
+	srv.untrackConn(sc2)
+	waitFor(t, func() bool { return p.execCount() == 1 }, "the retried upgrade did not re-exec")
+}
+
+// The web counterpart: a build armed while a web terminal is live is installed
+// once that terminal closes.
+func TestDeferredUpgradeFiresWhenLastWebSessionCloses(t *testing.T) {
+	p := newUpgradeProbe(t)
+	var log bytes.Buffer
+	srv := p.server(t, &log)
+	c1, c2 := net.Pipe()
+	t.Cleanup(func() { _ = c2.Close() })
+	w := &webSession{srv: srv, c: c1}
+	srv.mu.Lock()
+	srv.webs[w] = true
+	srv.mu.Unlock()
+
+	srv.upgradeOnWelcome(Config{CacheDir: t.TempDir(), Server: "tunn.sh"}, "bbbb")
+	if n := p.execCount(); n != 0 {
+		t.Errorf("exec ran %d times with a web terminal live; want 0", n)
+	}
+
+	srv.endWeb(w) // what serveWeb's deferred teardown runs
+	waitFor(t, func() bool { return p.execCount() == 1 }, "closing the last web terminal did not trigger the upgrade")
+	if got := p.downloaded(); !slices.Equal(got, []string{"bbbb"}) {
+		t.Errorf("downloaded %v, want [bbbb]", got)
+	}
+}
+
+// The pre-existing behaviour must survive: an idle node still upgrades at once,
+// synchronously, before the handshake returns.
+func TestUpgradeAtWelcomeWhenIdle(t *testing.T) {
+	p := newUpgradeProbe(t)
+	var log bytes.Buffer
+	srv := p.server(t, &log)
+
+	srv.upgradeOnWelcome(Config{CacheDir: t.TempDir(), Server: "tunn.sh"}, "bbbb")
+
+	if n := p.execCount(); n != 1 {
+		t.Fatalf("exec ran %d times on an idle node; want 1 (immediately)", n)
+	}
+	if got := p.downloaded(); !slices.Equal(got, []string{"bbbb"}) {
+		t.Errorf("downloaded %v, want [bbbb]", got)
 	}
 }

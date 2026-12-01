@@ -65,6 +65,18 @@ type innerServer struct {
 	// close it itself in setKeys — see §5d of the direct-connect PRD.
 	sshConns map[*ssh.ServerConn]string
 
+	// pendingBuild and pendingCfg are the deferred self-upgrade: the build the
+	// server advertised as newer in a welcome that arrived while the node was
+	// busy (a live SSH or web session, or a resumable one). upgradeIfIdle
+	// installs it once the last session ends, so a skipped upgrade is retried at
+	// the end of that session instead of waiting for the next relay reconnect.
+	// pendingCfg is valid only while pendingBuild != "".
+	pendingBuild string
+	pendingCfg   Config
+	// upgrading is set while a deferred upgrade goroutine owns pendingBuild, so
+	// two session teardowns cannot start the same download twice.
+	upgrading bool
+
 	// resume and webResume are the ET-style session-resume managers: resume
 	// carries inner SSH sessions (shared by the relayed StreamSSH leg and the
 	// direct QUIC leg), webResume carries web terminals. Both are nil until
@@ -185,10 +197,13 @@ func (s *innerServer) trackConn(sc *ssh.ServerConn) bool {
 	return true
 }
 
+// untrackConn deregisters a finished inner SSH connection and, if it was the
+// last session, installs a deferred upgrade armed while the node was busy.
 func (s *innerServer) untrackConn(sc *ssh.ServerConn) {
 	s.mu.Lock()
 	delete(s.sshConns, sc)
 	s.mu.Unlock()
+	s.upgradeIfIdle()
 }
 
 // idle reports whether the node is serving no sessions: no live inner SSH
@@ -209,6 +224,58 @@ func (s *innerServer) idle() bool {
 		return false
 	}
 	return true
+}
+
+// upgradeIfIdle installs a deferred upgrade once the node has gone idle. It is
+// called after every session teardown (untrackConn, endWeb, a revoked key's
+// close), so a build the server advertised while the node was busy is installed
+// the moment the last session ends, instead of waiting for the next relay
+// reconnect (which may be weeks away).
+//
+// It never runs while s.mu is held: idle() takes s.mu itself, and the download
+// must not block a handshake or a session teardown. The upgrade runs in its own
+// goroutine and re-checks idle() after the download, before re-execing, so a
+// session that opened during the download is not replaced mid-flight — the
+// build stays armed and that session's own end retries it.
+func (s *innerServer) upgradeIfIdle() {
+	s.mu.Lock()
+	build, cfg := s.pendingBuild, s.pendingCfg
+	if build == "" || s.upgrading {
+		s.mu.Unlock()
+		return
+	}
+	s.upgrading = true
+	s.mu.Unlock()
+
+	if !s.idle() {
+		// A session is still live (or resumable): leave the build armed and let
+		// its own teardown trigger the next attempt.
+		s.mu.Lock()
+		s.upgrading = false
+		s.mu.Unlock()
+		return
+	}
+	go s.runUpgrade(cfg, build)
+}
+
+// runUpgrade downloads and installs build, then re-execs — unless a session
+// opened while the download was in flight, in which case the re-exec is skipped
+// and the build stays armed for the next teardown. A download that fails clears
+// the pending build and logs why: it is retried on the next connect or the next
+// advertised build, never in a spin loop.
+func (s *innerServer) runUpgrade(cfg Config, build string) {
+	err := upgrade(cfg, build, func() bool { return !s.idle() })
+
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	s.upgrading = false
+	if errors.Is(err, errUpgradeAborted) {
+		return // the build stays armed: the new session's end retries the exec
+	}
+	if err != nil {
+		s.logf("upgrade: %v; will retry on the next connect", err)
+	}
+	s.pendingBuild, s.pendingCfg = "", Config{}
 }
 
 // bindSSHResumeOwner tags a resumed inner SSH session with its caller's key
