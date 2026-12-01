@@ -1,0 +1,322 @@
+package mesh
+
+import (
+	"context"
+	"encoding/json"
+	"errors"
+	"fmt"
+	"log"
+	"time"
+
+	"github.com/redis/go-redis/v9"
+
+	"tunn.sh/internal/redisretry"
+)
+
+// ── node directory ─────────────────────────────────────────────────────────
+
+// refreshLeaseScript renews one lease (KEYS[1]) to ARGV[1] with epoch
+// ARGV[2] for ARGV[3] seconds, unless a strictly newer registration of the
+// node holds it; it returns 0 then (this edge's tunnel is stale), else 1.
+var refreshLeaseScript = redis.NewScript(`
+local cur = redis.call('GET', KEYS[1])
+if cur and cjson.decode(cur).epoch > ARGV[2] then
+  return 0
+end
+redis.call('SET', KEYS[1], ARGV[1], 'EX', ARGV[3])
+return 1
+`)
+
+// deleteLeaseScript deletes the lease KEYS[1] only if it still has epoch
+// ARGV[1], so a disconnect never deletes a newer registration's lease.
+var deleteLeaseScript = redis.NewScript(`
+local cur = redis.call('GET', KEYS[1])
+if cur and cjson.decode(cur).epoch == ARGV[1] then
+  redis.call('DEL', KEYS[1])
+end
+return 0
+`)
+
+// heldNode is a node this edge holds and the epoch of its registration.
+type heldNode struct {
+	n     *Node
+	epoch epoch
+}
+
+// setEdgeAddr queues the refresh of tunn:edge:<id>, this edge's advertised
+// inter-edge address, in p. An edge without one advertises nothing.
+func (d *redisDirectory) setEdgeAddr(ctx context.Context, p redis.Pipeliner) {
+	if d.edgeAddr != "" {
+		p.Set(ctx, redisEdgeKey(d.edgeID), d.edgeAddr, leaseTTL)
+	}
+}
+
+// put registers n with a new epoch: its lease is overwritten to name this
+// edge, and a kick tells the edge holding an older registration to drop it.
+func (d *redisDirectory) put(n *Node) *Node {
+	e := newEpoch()
+	l := d.lease(n, e)
+	d.mu.Lock()
+	old := d.local.put(n)
+	d.held[n.Key] = heldNode{n: n, epoch: e}
+	delete(d.presence, n.Key) // this registration is the newest
+	d.mu.Unlock()
+
+	// One MULTI/EXEC: no other client sees the lease without the node in
+	// this edge's node set, or the reverse.
+	ctx, cancel := redisCtx()
+	defer cancel()
+	_, err := d.c.TxPipelined(ctx, func(p redis.Pipeliner) error {
+		p.Set(ctx, redisNodeKey(n.Key), d.leaseJSON(n, e), leaseTTL)
+		p.SAdd(ctx, redisEdgeNodesKey(d.edgeID), n.Key)
+		p.Expire(ctx, redisEdgeNodesKey(d.edgeID), leaseTTL)
+		d.setEdgeAddr(ctx, p)
+		publishEvents(ctx, p,
+			meshEvent{Type: eventNodeOnline, Edge: d.edgeID, Key: n.Key, Epoch: e, Lease: &l},
+			meshEvent{Type: eventNodeKick, Edge: d.edgeID, Key: n.Key, OlderThan: e})
+		return nil
+	})
+	if err != nil {
+		log.Printf("mesh: redis: register node lease: %v", err)
+	}
+	return old
+}
+
+// remove unregisters n (a clean disconnect): its lease is deleted at once
+// unless a newer registration has replaced it.
+func (d *redisDirectory) remove(n *Node) {
+	d.mu.Lock()
+	h, ok := d.held[n.Key]
+	if !ok || h.n != n {
+		d.mu.Unlock()
+		return // replaced here; the newer node keeps the lease
+	}
+	delete(d.held, n.Key)
+	d.local.remove(n)
+	d.mu.Unlock()
+
+	// One MULTI/EXEC, as in put: the lease and the node-set member go together.
+	ctx, cancel := redisCtx()
+	defer cancel()
+	_, err := d.c.TxPipelined(ctx, func(p redis.Pipeliner) error {
+		deleteLeaseScript.Eval(ctx, p, []string{redisNodeKey(n.Key)}, string(h.epoch))
+		p.SRem(ctx, redisEdgeNodesKey(d.edgeID), n.Key)
+		publishEvents(ctx, p, meshEvent{Type: eventNodeOffline, Edge: d.edgeID, Key: n.Key, Epoch: h.epoch})
+		return nil
+	})
+	if err != nil {
+		log.Printf("mesh: redis: delete node lease: %v", err)
+	}
+}
+
+func (d *redisDirectory) get(roomID, key string) *Node { return d.local.get(roomID, key) }
+
+func (d *redisDirectory) inRoom(roomID string) []*Node { return d.local.inRoom(roomID) }
+
+func (d *redisDirectory) all() []*Node { return d.local.all() }
+
+// updateLease rewrites n's lease with its current candidates under the same
+// epoch, renewing the TTL, so another edge reads the new set on its next lease
+// GET (Resolve) without waiting for the periodic refresh. A node whose lease a
+// strictly newer registration took meanwhile is left alone (the refresh script
+// no-ops), and a node this edge no longer holds is not written at all.
+func (d *redisDirectory) updateLease(n *Node) bool {
+	d.mu.Lock()
+	h, ok := d.held[n.Key]
+	current := ok && h.n == n
+	d.mu.Unlock()
+	if !current {
+		return false
+	}
+	ttl := int(leaseTTL / time.Second)
+	ctx, cancel := redisCtx()
+	defer cancel()
+	res, err := refreshLeaseScript.Eval(ctx, d.c, []string{redisNodeKey(n.Key)},
+		d.leaseJSON(n, h.epoch), string(h.epoch), ttl).Int()
+	if err != nil {
+		log.Printf("mesh: redis: refresh node lease: %v", err)
+		return false
+	}
+	return res == 1
+}
+
+// leaseOf returns the lease of node key: the edge holding it, whichever edge
+// that is. ok is false when no edge holds the node.
+func (d *redisDirectory) leaseOf(key string) (l nodeLease, ok bool, err error) {
+	ctx, cancel := redisCtx()
+	defer cancel()
+	b, err := d.c.Get(ctx, redisNodeKey(key)).Bytes()
+	if errors.Is(err, redis.Nil) {
+		return nodeLease{}, false, nil
+	}
+	if err != nil {
+		return nodeLease{}, false, err
+	}
+	if err := json.Unmarshal(b, &l); err != nil {
+		return nodeLease{}, false, fmt.Errorf("node lease: %w", err)
+	}
+	return l, true, nil
+}
+
+// holder reads node key's lease and returns it when it names another edge
+// with an inter-edge address: one GET per splice, the lease being the truth.
+// A lease naming this edge, whose node is not here, is offline;
+// a read error is logged and offline too.
+func (d *redisDirectory) holder(key string) (nodeLease, bool) {
+	l, ok, err := d.leaseOf(key)
+	if err != nil {
+		log.Printf("mesh: redis: read node lease: %v", err)
+		return nodeLease{}, false
+	}
+	if !ok || l.EdgeID == d.edgeID || l.EdgeAddr == "" {
+		return nodeLease{}, false
+	}
+	return l, true
+}
+
+// rooms lists the rooms this edge holds nodes of.
+func (d *redisDirectory) rooms() []string {
+	d.mu.Lock()
+	defer d.mu.Unlock()
+	seen := map[string]bool{}
+	var out []string
+	for _, h := range d.held {
+		if !seen[h.n.Room] {
+			seen[h.n.Room] = true
+			out = append(out, h.n.Room)
+		}
+	}
+	return out
+}
+
+// kickOlder drops this edge's tunnel of node key if its registration is
+// strictly older than olderThan: the node reconnected elsewhere. The same
+// registration (a renew) is never kicked.
+func (d *redisDirectory) kickOlder(key string, olderThan epoch) {
+	d.mu.Lock()
+	h, ok := d.held[key]
+	d.mu.Unlock()
+	if ok && h.epoch < olderThan {
+		h.n.kick("replaced by a newer connection with the same key")
+	}
+}
+
+// refresh renews the leases of every node this edge holds, its node set and
+// its address in one transaction — a constant number of round trips per
+// edge, however many nodes it holds. A node whose lease a strictly
+// newer registration took meanwhile (a kick this edge missed) is dropped. It
+// reports whether the refresh committed, and notes the outcome so a failure
+// is an observable state (noteRefresh), not a silent slide toward expiry.
+func (d *redisDirectory) refresh() bool {
+	d.mu.Lock()
+	held := make([]heldNode, 0, len(d.held))
+	for _, h := range d.held {
+		held = append(held, h)
+	}
+	d.mu.Unlock()
+
+	ctx, cancel := redisCtx()
+	defer cancel()
+	if err := refreshLeaseScript.Load(ctx, d.c).Err(); err != nil {
+		log.Printf("mesh: redis: refresh node leases: %v", err)
+		d.noteRefresh(false)
+		return false
+	}
+	ttl := int(leaseTTL / time.Second)
+	renews := make([]*redis.Cmd, len(held))
+	_, err := d.c.TxPipelined(ctx, func(p redis.Pipeliner) error {
+		keys := make([]any, len(held))
+		for i, h := range held {
+			renews[i] = refreshLeaseScript.EvalSha(ctx, p, []string{redisNodeKey(h.n.Key)},
+				d.leaseJSON(h.n, h.epoch), string(h.epoch), ttl)
+			keys[i] = h.n.Key
+		}
+		// Rewrite the set so it holds exactly this edge's nodes.
+		p.Del(ctx, redisEdgeNodesKey(d.edgeID))
+		if len(keys) > 0 {
+			p.SAdd(ctx, redisEdgeNodesKey(d.edgeID), keys...)
+			p.Expire(ctx, redisEdgeNodesKey(d.edgeID), leaseTTL)
+		}
+		d.setEdgeAddr(ctx, p)
+		return nil
+	})
+	if err != nil {
+		log.Printf("mesh: redis: refresh node leases: %v", err)
+		d.noteRefresh(false)
+		return false
+	}
+	for i, h := range held {
+		if n, _ := renews[i].Int(); n == 0 {
+			d.mu.Lock()
+			current := d.held[h.n.Key] == h
+			d.mu.Unlock()
+			if current {
+				h.n.kick("replaced by a newer connection with the same key")
+			}
+		}
+	}
+	d.noteRefresh(true)
+	return true
+}
+
+// noteRefresh records a refresh outcome: a failure starts (or extends) a run
+// of failed refreshes, a success ends it. The run beginning is logged, so an
+// operator sees the edge start to lose its leases rather than only their
+// later expiry.
+func (d *redisDirectory) noteRefresh(ok bool) {
+	d.mu.Lock()
+	defer d.mu.Unlock()
+	if ok {
+		if d.refreshFails > 0 {
+			log.Printf("mesh: redis: node leases renewed after %d failed refresh(es) over %v",
+				d.refreshFails, time.Since(d.refreshSince).Round(time.Second))
+		}
+		d.refreshFails, d.refreshSince = 0, time.Time{}
+		return
+	}
+	if d.refreshFails == 0 {
+		d.refreshSince = time.Now()
+		log.Printf("mesh: redis: cannot refresh node leases: their %v TTL is no longer being renewed", leaseTTL)
+	}
+	d.refreshFails++
+}
+
+// refreshState returns the current run of failed refreshes: how many have
+// failed in a row (0 when the leases are healthy) and when the run began. It
+// is the observable state of an edge losing its leases.
+func (d *redisDirectory) refreshState() (fails int, since time.Time) {
+	d.mu.Lock()
+	defer d.mu.Unlock()
+	return d.refreshFails, d.refreshSince
+}
+
+// run refreshes the leases until ctx is done: every leaseRefresh while Redis
+// answers, and, after a failure, with exponential backoff and full jitter —
+// the wait growing from refreshPolicy.Min, below a cap doubling to
+// refreshPolicy.Max, the run giving up at refreshPolicy.Window. So a Redis
+// outage does not have every edge retry on the same schedule, and a failure
+// is not silent: refresh notes it, and a run that reaches the window is
+// logged as the edge losing its leases.
+func (d *redisDirectory) run(ctx context.Context) {
+	bo := refreshPolicy.New()
+	for {
+		wait := redisretry.Jitter(leaseRefresh)
+		if fails, _ := d.refreshState(); fails > 0 {
+			w, ok := bo.Next()
+			if !ok {
+				log.Printf("mesh: redis: node leases unrenewed for %v: this edge is losing its leases", refreshPolicy.Window)
+				bo.Reset()
+				w, _ = bo.Next()
+			}
+			wait = w
+		} else {
+			bo.Reset()
+		}
+		select {
+		case <-ctx.Done():
+			return
+		case <-time.After(wait):
+		}
+		d.refresh()
+	}
+}
