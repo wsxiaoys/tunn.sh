@@ -283,3 +283,27 @@ func TestPresenceLeaseCarriesRegion(t *testing.T) {
 		}
 	}
 }
+
+// The periodic resync drops a phantom on its own: an edge that dies without
+// publishing node.offline leaves its nodes in a sibling's presence view, and
+// the timer rebuilds the view from the live leases, so once its leases are
+// gone the sibling reads them offline without a reconnect or a splice.
+func TestPresencePeriodicResyncDropsPhantom(t *testing.T) {
+	old := presenceResyncInterval
+	presenceResyncInterval = 50 * time.Millisecond
+	t.Cleanup(func() { presenceResyncInterval = old })
+
+	f := newRedisFleet(t)
+	a, b := f.edge(t, "a"), f.edge(t, "b")
+	gpu := newKey(t)
+	if _, err := a.AddMember(f.room, gpu, "gpu", store.Access{Node: true}); err != nil {
+		t.Fatal(err)
+	}
+	connectGPU(t, a, gpu)
+	waitOnlineNames(t, b, f.room, "gpu") // b sees a's node
+
+	// a crashes ungracefully: its lease is gone, but no node.offline was
+	// published. b's view must drop the phantom within a few ticks.
+	f.mr.Del(redisNodeKey(gpu))
+	waitOnlineNames(t, b, f.room)
+}

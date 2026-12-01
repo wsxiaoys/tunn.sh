@@ -93,6 +93,11 @@ const (
 	redisMaxRetries    = 3
 	redisMinBackoff    = 10 * time.Millisecond
 	redisMaxBackoff    = time.Second
+	// redisConnMaxIdleTime reaps a pooled connection once it has been idle
+	// this long, so a socket a NAT or a firewall silently dropped after a few
+	// idle minutes is not handed to the next caller (go-redis's own default is
+	// 30 min, far past the idle timeouts seen on the wire).
+	redisConnMaxIdleTime = 2 * time.Minute
 )
 
 // ConnectRedis opens a client for the Redis at url (redis:// or rediss://)
@@ -118,6 +123,14 @@ const (
 // operation bound is redisretry.Timeout). Without ContextTimeoutEnabled
 // go-redis hands the socket context.Background(), and only the socket timeout
 // would bound it. These settings override any the URL carries.
+//
+// The connection pool reaps an idle socket after redisConnMaxIdleTime, so a
+// pooled connection a NAT or firewall dropped while idle is not handed to the
+// next caller. A custom Dialer is deliberately not set: go-redis's default
+// dialer already enables TCP keepalive (30 s idle, 5 s interval, 3 probes),
+// and setting one would mean re-implementing its TLS branch for a
+// rediss:// URL. This is the one client the store, the mesh and pair share,
+// so the idle bound covers all three.
 func ConnectRedis(url string) (*redis.Client, error) {
 	opt, err := redis.ParseURL(url)
 	if err != nil {
@@ -129,6 +142,7 @@ func ConnectRedis(url string) (*redis.Client, error) {
 	opt.MaxRetries = redisMaxRetries
 	opt.MinRetryBackoff = redisMinBackoff
 	opt.MaxRetryBackoff = redisMaxBackoff
+	opt.ConnMaxIdleTime = redisConnMaxIdleTime
 	c := redis.NewClient(opt)
 	ctx, cancel := context.WithTimeout(context.Background(), redisretry.Timeout)
 	defer cancel()

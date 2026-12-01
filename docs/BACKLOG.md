@@ -385,10 +385,6 @@ state, not a silent slide to expiry (`redisDirectory.refreshState`).
   operation grew from 3 s to 10 s — still a fraction of the 30 s lease TTL but
   a smaller margin than before. Revisit if a stalled mesh call is ever seen to
   cost a lease.
-- Lowering the *incidence* of dead pooled connections (a `ConnMaxIdleTime` or
-  TCP-keepalive reaper; go-redis's own default is 30 min). A dead pooled
-  connection is spent in about one attempt now, not prevented — a connect no
-  longer fails, but the first read after a blip still costs that attempt.
 - While the store cannot be read, a revocation cannot be enforced: the
   caller-session re-check keeps sessions through an outage (correct and
   fail-closed). Seen mid-drain as `ssh -J: re-check:
@@ -473,9 +469,10 @@ hold, rebuilt from the leases on every
 (re)subscribe. An edge that dies without publishing `node.offline` leaves its
 nodes "online" in `info` and the browser snapshot on the other edges until
 they reconnect, the next resync, or a splice to them is answered `offline`
-The phantom is accepted: no grant reads the view. Trigger: phantoms
-observed lingering in practice; the cheap fix then is a resync on a timer, not
-a heartbeat.
+The phantom is accepted: no grant reads the view. Each edge also rebuilds the
+view from the live leases on a timer (`presenceResyncInterval`, default 60 s),
+so a dead edge's nodes stop being shown once their leases expire — the timer,
+not a heartbeat.
 
 Related: `internal/mesh/redis.go` (presence view), `internal/mesh/mesh.go` `Online`.
 
