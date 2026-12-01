@@ -1,0 +1,176 @@
+#!/bin/sh
+# Stub harness for scripts/release-ios.sh. There is no `flutter test` runner
+# for it — run it directly:
+#
+#   sh flutter/tool/test_release_ios.sh
+#
+# It stubs flutter/xcrun/make/git on PATH (each logging its argv) and drives
+# release-ios.sh in DRY_RUN, so the whole release command line can be asserted
+# on a host with no Xcode. The only part it cannot prove is the real archive and
+# upload, which is manual and needs the Mac (see scripts/release-ios.sh --help).
+set -eu
+
+repo=$(cd "$(dirname "$0")/../.." && pwd)
+script=$repo/scripts/release-ios.sh
+work=$(mktemp -d "${TMPDIR:-/tmp}/test-release-ios.XXXXXX")
+trap 'rm -rf "$work"' EXIT
+
+bins=$work/bin
+log=$work/argv.log
+mkdir -p "$bins"
+: > "$log"
+
+fails=0
+ok() { echo "ok: $1"; }
+bad() {
+	echo "FAIL: $1" >&2
+	fails=$((fails + 1))
+}
+
+want() {
+	if grep -q -- "$1" "$log"; then ok "$2"; else bad "$2 (missing: $1)"; fi
+}
+
+# --- PATH stubs, each logging its argv --------------------------------------
+
+for tool in flutter xcrun make; do
+	cat > "$bins/$tool" <<'EOF'
+#!/bin/sh
+printf '%s\n' "$0 $*" >> "$TUNN_TEST_LOG"
+EOF
+	chmod +x "$bins/$tool"
+done
+# The build number comes from `git rev-list --count HEAD`; the stub answers it.
+cat > "$bins/git" <<'EOF'
+#!/bin/sh
+printf '%s\n' "$0 $*" >> "$TUNN_TEST_LOG"
+case "$*" in
+*rev-list*) echo 42 ;;
+esac
+EOF
+chmod +x "$bins/git"
+
+# The App Store Connect key: a real readable file, already sitting in one of the
+# uploaders' search paths under the name they expect, so no copy is staged.
+home=$work/home
+keyid=ABCDEFGHIJ
+issuer=00000000-0000-0000-0000-000000000000
+keydir=$home/.appstoreconnect/private_keys
+mkdir -p "$keydir"
+keyfile=$keydir/AuthKey_$keyid.p8
+printf 'placeholder\n' > "$keyfile"
+
+# --- 1. --help --------------------------------------------------------------
+
+if sh "$script" --help > "$work/help.out" 2>&1; then
+	ok "release-ios.sh --help exits 0"
+else
+	bad "release-ios.sh --help exits non-zero"
+fi
+for v in TUNN_ASC_KEY_FILE TUNN_ASC_KEY_ID TUNN_ASC_KEY_ISSUER TUNN_IOS_UPLOADER \
+	TUNN_IOS_BUILD_NAME TUNN_IOS_BUILD_NUMBER TUNN_IOS_SKIP_DIAL DRY_RUN altool itms; do
+	if grep -q "$v" "$work/help.out"; then ok "help documents $v"; else bad "help omits $v"; fi
+done
+
+# --- 2. no-op with TUNN_ASC_* unset -----------------------------------------
+
+if env -u TUNN_ASC_KEY_FILE -u TUNN_ASC_KEY_ID -u TUNN_ASC_KEY_ISSUER \
+	sh "$script" > "$work/noop.out" 2>&1; then
+	ok "unset TUNN_ASC_* is a no-op that exits 0"
+else
+	bad "unset TUNN_ASC_* did not exit 0"
+fi
+if grep -q "not releasing" "$work/noop.out"; then
+	ok "no-op prints the notice"
+else
+	bad "no-op did not print the notice"
+fi
+
+# --- 3. a missing key file is fatal and names the path ----------------------
+
+if TUNN_ASC_KEY_FILE=$work/does-not-exist.p8 TUNN_ASC_KEY_ID=$keyid \
+	TUNN_ASC_KEY_ISSUER=$issuer sh "$script" > "$work/missing.out" 2>&1; then
+	bad "a missing TUNN_ASC_KEY_FILE still exited 0"
+else
+	ok "a missing TUNN_ASC_KEY_FILE exits non-zero"
+fi
+if grep -q "$work/does-not-exist.p8" "$work/missing.out"; then
+	ok "the missing-key failure names the path"
+else
+	bad "the missing-key failure does not name the path"
+fi
+
+# --- 4. DRY_RUN with stubs: assert the whole command line -------------------
+
+if TUNN_TEST_LOG=$log HOME=$home \
+	TUNN_ASC_KEY_FILE=$keyfile TUNN_ASC_KEY_ID=$keyid TUNN_ASC_KEY_ISSUER=$issuer \
+	DRY_RUN=1 PATH=$bins:$PATH \
+	sh "$script" > "$work/dryrun.out" 2>&1; then
+	ok "DRY_RUN run exits 0"
+else
+	bad "DRY_RUN run exited non-zero"
+fi
+# Merge the DRY_RUN transcript into the argv log: release-ios.sh prints every
+# command it would run, and the stubs log the ones it actually invokes.
+cat "$work/dryrun.out" >> "$log"
+
+name=$(sed -n 's/^version:[[:space:]]*//p' "$repo/flutter/pubspec.yaml" | head -n 1 | cut -d+ -f1)
+want "releasing $name (42)" "prints the release version"
+want "build ipa" "invokes flutter build ipa"
+want "--release" "builds in release mode"
+want "--build-name=$name" "build name is the pubspec version"
+want "--build-number=42" "build number is git rev-list --count HEAD"
+want "--export-options-plist=/" "export options plist is absolute"
+want "ExportOptions.plist" "export options is the ios plist"
+want "--apiKey $keyid" "upload passes --apiKey"
+want "--apiIssuer $issuer" "upload passes --apiIssuer"
+if grep -q "appstoreconnect/private_keys" "$log"; then
+	bad "staged a key copy even though the key was already in a search path"
+else
+	ok "does not stage a key copy when the key is already in place"
+fi
+
+# --- 4b. a key outside the search paths is staged a 0600 copy ----------------
+
+keyid2=KLMNOPQRST
+elsewhere=$work/elsewhere
+mkdir -p "$elsewhere"
+printf 'placeholder\n' > "$elsewhere/AuthKey_$keyid2.p8"
+if TUNN_TEST_LOG=$log HOME=$home \
+	TUNN_ASC_KEY_FILE=$elsewhere/AuthKey_$keyid2.p8 TUNN_ASC_KEY_ID=$keyid2 \
+	TUNN_ASC_KEY_ISSUER=$issuer DRY_RUN=1 PATH=$bins:$PATH \
+	sh "$script" > "$work/stage.out" 2>&1; then
+	ok "DRY_RUN with an out-of-place key exits 0"
+else
+	bad "DRY_RUN with an out-of-place key exited non-zero"
+fi
+if grep -q "install -m 0600 $elsewhere/AuthKey_$keyid2.p8 $home/.appstoreconnect/private_keys/AuthKey_$keyid2.p8" "$work/stage.out"; then
+	ok "stages a 0600 copy when the key is outside the search paths"
+else
+	bad "did not stage the key copy"
+fi
+if [ -e "$home/.appstoreconnect/private_keys/AuthKey_$keyid2.p8" ]; then
+	bad "DRY_RUN actually wrote the staged key"
+else
+	ok "DRY_RUN writes nothing"
+fi
+
+# --- 5. the macOS-only guard ------------------------------------------------
+
+host=$(uname -s)
+if [ "$host" != Darwin ]; then
+	if TUNN_ASC_KEY_FILE=$keyfile TUNN_ASC_KEY_ID=$keyid TUNN_ASC_KEY_ISSUER=$issuer \
+		sh "$script" > "$work/host.out" 2>&1; then
+		bad "the macOS guard exited 0 on $host"
+	else
+		ok "the macOS guard exits 1 on $host"
+	fi
+fi
+
+# --- result -----------------------------------------------------------------
+
+if [ "$fails" -ne 0 ]; then
+	echo "release-ios: $fails check(s) failed" >&2
+	exit 1
+fi
+echo "release-ios: all checks passed"
