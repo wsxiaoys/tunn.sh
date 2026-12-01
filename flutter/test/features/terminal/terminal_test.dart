@@ -21,6 +21,7 @@ import 'package:conduit/features/terminal/presentation/widgets/terminal_surface.
 import 'package:conduit_vt/conduit_vt.dart';
 import 'package:flutter/foundation.dart';
 import 'package:flutter/material.dart';
+import 'package:flutter/services.dart';
 import 'package:flutter_test/flutter_test.dart';
 
 import '../../support/test_doubles.dart';
@@ -422,28 +423,33 @@ void main() {
       VoidCallback? onExit,
     }) => MaterialApp(
       home: Scaffold(
-        body: TerminalKeyboardBar(
-          controller: controller,
-          focusNode: focusNode,
-          palette: AppPalette.catppuccin,
-          brightness: Brightness.dark,
-          rows: const [
-            TerminalKeyboardRow(
-              items: [
-                TerminalKeyboardItem.builtIn(TerminalKeyboardAction.escape),
-                TerminalKeyboardItem.builtIn(TerminalKeyboardAction.muxer),
-                TerminalKeyboardItem.builtIn(TerminalKeyboardAction.control),
+        body: Column(
+          children: [
+            const Spacer(),
+            TerminalKeyboardBar(
+              controller: controller,
+              focusNode: focusNode,
+              palette: AppPalette.catppuccin,
+              brightness: Brightness.dark,
+              rows: const [
+                TerminalKeyboardRow(
+                  items: [
+                    TerminalKeyboardItem.builtIn(TerminalKeyboardAction.escape),
+                    TerminalKeyboardItem.builtIn(TerminalKeyboardAction.muxer),
+                    TerminalKeyboardItem.builtIn(TerminalKeyboardAction.control),
+                  ],
+                ),
               ],
+              globalSnippets: const [],
+              fullscreen: false,
+              onToggleFullscreen: () {},
+              onEnterMuxerScrollMode: onEnter ?? () {},
+              onExitMuxerScrollMode: onExit ?? () {},
+              muxer: muxer,
+              muxerPrefixKey: prefix,
+              muxerScrollMode: scrollMode,
             ),
           ],
-          globalSnippets: const [],
-          fullscreen: false,
-          onToggleFullscreen: () {},
-          onEnterMuxerScrollMode: onEnter ?? () {},
-          onExitMuxerScrollMode: onExit ?? () {},
-          muxer: muxer,
-          muxerPrefixKey: prefix,
-          muxerScrollMode: scrollMode,
         ),
       ),
     );
@@ -502,8 +508,79 @@ void main() {
       expect(withItem, withoutItem);
     });
 
-    testWidgets('muxer key shows the muxer label right after Esc and opens its '
-        'action menu on tap', (tester) async {
+    testWidgets('muxer key opens a compact 2-column popover anchored above the '
+        'keyboard bar', (tester) async {
+      tester.view.physicalSize = const Size(390, 844);
+      tester.view.devicePixelRatio = 1.0;
+      addTearDown(tester.view.reset);
+      final controller = _RecordingTerminalSessionController();
+      final focusNode = FocusNode();
+      addTearDown(focusNode.dispose);
+      addTearDown(controller.dispose);
+
+      await tester.pumpWidget(
+        muxerBar(controller, focusNode, TerminalMuxer.herdr),
+      );
+
+      final escX = tester.getTopLeft(find.text('Esc')).dx;
+      final muxerX = tester.getTopLeft(find.text('Herdr')).dx;
+      final ctrlX = tester.getTopLeft(find.text('Ctrl')).dx;
+      expect(muxerX, greaterThan(escX));
+      expect(muxerX, lessThan(ctrlX));
+
+      // Closed: the popover is not in the tree at all.
+      expect(find.byKey(muxerPopoverKey), findsNothing);
+
+      await tester.tap(find.text('Herdr'));
+      await tester.pumpAndSettle();
+
+      // The curated herdr set, exactly one tile per label.
+      for (final label in const [
+        'Prev tab',
+        'Next tab',
+        'New tab',
+        'Workspaces',
+        'Goto',
+        'Zoom',
+        'Scrollback',
+      ]) {
+        expect(find.text(label), findsOneWidget, reason: label);
+      }
+      for (final dropped in const [
+        'Detach',
+        'Split right',
+        'Split down',
+        'Toggle sidebar',
+        'Pane left',
+        'Send prefix',
+      ]) {
+        expect(find.text(dropped), findsNothing, reason: dropped);
+      }
+
+      // Two columns: a pair shares a row and the rows stack downwards.
+      final prev = tester.getRect(find.text('Prev tab'));
+      final next = tester.getRect(find.text('Next tab'));
+      final newTab = tester.getRect(find.text('New tab'));
+      expect((prev.center.dy - next.center.dy).abs(), lessThan(1.0));
+      expect(prev.right, lessThan(next.left));
+      expect(newTab.top, greaterThan(prev.bottom));
+
+      // Anchored strictly above the keyboard bar and clamped inside the screen.
+      final popover = tester.getRect(find.byKey(muxerPopoverKey));
+      final bar = tester.getRect(find.byType(TerminalKeyboardBar));
+      expect(popover.bottom, lessThanOrEqualTo(bar.top));
+      expect(popover.left, greaterThanOrEqualTo(12.0));
+      expect(popover.right, lessThanOrEqualTo(390.0 - 12.0));
+      expect(popover.top, greaterThan(0.0));
+      expect(popover.height, lessThan(230.0));
+    });
+
+    testWidgets('tapping outside the muxer popover dismisses it', (
+      tester,
+    ) async {
+      tester.view.physicalSize = const Size(390, 844);
+      tester.view.devicePixelRatio = 1.0;
+      addTearDown(tester.view.reset);
       final controller = _RecordingTerminalSessionController();
       final focusNode = FocusNode();
       addTearDown(focusNode.dispose);
@@ -512,18 +589,103 @@ void main() {
       await tester.pumpWidget(
         muxerBar(controller, focusNode, TerminalMuxer.tmux),
       );
-
-      final escX = tester.getTopLeft(find.text('Esc')).dx;
-      final muxerX = tester.getTopLeft(find.text('Tmux')).dx;
-      final ctrlX = tester.getTopLeft(find.text('Ctrl')).dx;
-      expect(muxerX, greaterThan(escX));
-      expect(muxerX, lessThan(ctrlX));
-
       await tester.tap(find.text('Tmux'));
       await tester.pumpAndSettle();
-      expect(find.text('Send prefix'), findsOneWidget);
-      expect(find.text('New window'), findsOneWidget);
-      expect(find.text('Scrollback'), findsOneWidget);
+      expect(find.byKey(muxerPopoverKey), findsOneWidget);
+
+      // Well above the panel: the scrim, not an action tile.
+      await tester.tapAt(const Offset(20, 20));
+      await tester.pumpAndSettle();
+
+      expect(find.byKey(muxerPopoverKey), findsNothing);
+      expect(controller.sentControlKeys, isEmpty);
+      expect(controller.sentText, isEmpty);
+    });
+
+    testWidgets('Escape dismisses the muxer popover', (tester) async {
+      final controller = _RecordingTerminalSessionController();
+      final focusNode = FocusNode();
+      addTearDown(focusNode.dispose);
+      addTearDown(controller.dispose);
+
+      await tester.pumpWidget(
+        muxerBar(controller, focusNode, TerminalMuxer.tmux),
+      );
+      await tester.tap(find.text('Tmux'));
+      await tester.pumpAndSettle();
+      expect(find.byKey(muxerPopoverKey), findsOneWidget);
+
+      await tester.sendKeyEvent(LogicalKeyboardKey.escape);
+      await tester.pumpAndSettle();
+
+      expect(find.byKey(muxerPopoverKey), findsNothing);
+      expect(controller.sentControlKeys, isEmpty);
+    });
+
+    testWidgets('the header prefix pill sends the prefix chord and dismisses', (
+      tester,
+    ) async {
+      tester.view.physicalSize = const Size(390, 844);
+      tester.view.devicePixelRatio = 1.0;
+      addTearDown(tester.view.reset);
+      final controller = _RecordingTerminalSessionController();
+      final focusNode = FocusNode();
+      addTearDown(focusNode.dispose);
+      addTearDown(controller.dispose);
+
+      await tester.pumpWidget(
+        muxerBar(controller, focusNode, TerminalMuxer.tmux),
+      );
+      await tester.tap(find.text('Tmux'));
+      await tester.pumpAndSettle();
+
+      // tmux defaults to Ctrl+B, shown as `^B`.
+      expect(find.text('^B'), findsOneWidget);
+      await tester.tap(find.text('^B'));
+      await tester.pumpAndSettle();
+
+      expect(controller.sentControlKeys, [TerminalKey.keyB]);
+      expect(controller.sentText, isEmpty);
+      expect(find.byKey(muxerPopoverKey), findsNothing);
+
+      // A pinned prefix key is what the pill shows and sends (screen is Ctrl+A).
+      controller.sentControlKeys.clear();
+      await tester.pumpWidget(
+        muxerBar(
+          controller,
+          focusNode,
+          TerminalMuxer.screen,
+          prefix: MuxerPrefixKey.controlA,
+        ),
+      );
+      await tester.tap(find.text('Screen'));
+      await tester.pumpAndSettle();
+      expect(find.text('^A'), findsOneWidget);
+      await tester.tap(find.text('^A'));
+      await tester.pumpAndSettle();
+      expect(controller.sentControlKeys, [TerminalKey.keyA]);
+      expect(controller.sentText, isEmpty);
+    });
+
+    testWidgets('the zellij popover has no prefix pill', (tester) async {
+      tester.view.physicalSize = const Size(390, 844);
+      tester.view.devicePixelRatio = 1.0;
+      addTearDown(tester.view.reset);
+      final controller = _RecordingTerminalSessionController();
+      final focusNode = FocusNode();
+      addTearDown(focusNode.dispose);
+      addTearDown(controller.dispose);
+
+      await tester.pumpWidget(
+        muxerBar(controller, focusNode, TerminalMuxer.zellij),
+      );
+      await tester.tap(find.text('Zellij'));
+      await tester.pumpAndSettle();
+
+      expect(find.byKey(muxerPopoverKey), findsOneWidget);
+      expect(find.text('^B'), findsNothing);
+      expect(find.text('^A'), findsNothing);
+      expect(find.text('Prev tab'), findsOneWidget);
     });
 
     testWidgets('long-pressing the muxer key sends the prefix', (tester) async {
@@ -539,22 +701,19 @@ void main() {
       );
       await tester.longPress(find.text('Tmux'));
       expect(controller.sentControlKeys, [TerminalKey.keyB]);
+      // A long press never opens the popover.
+      expect(find.byKey(muxerPopoverKey), findsNothing);
+
+      controller.sentControlKeys.clear();
+      await tester.pumpWidget(
+        muxerBar(controller, focusNode, TerminalMuxer.herdr),
+      );
+      await tester.longPress(find.text('Herdr'));
+      expect(controller.sentControlKeys, [TerminalKey.keyB]);
 
       controller.sentControlKeys.clear();
       await tester.pumpWidget(
         muxerBar(controller, focusNode, TerminalMuxer.screen),
-      );
-      await tester.longPress(find.text('Screen'));
-      expect(controller.sentControlKeys, [TerminalKey.keyA]);
-
-      controller.sentControlKeys.clear();
-      await tester.pumpWidget(
-        muxerBar(
-          controller,
-          focusNode,
-          TerminalMuxer.screen,
-          prefix: MuxerPrefixKey.controlA,
-        ),
       );
       await tester.longPress(find.text('Screen'));
       expect(controller.sentControlKeys, [TerminalKey.keyA]);
@@ -572,7 +731,7 @@ void main() {
     testWidgets('tmux actions send the prefix then the command character', (
       tester,
     ) async {
-      tester.view.physicalSize = const Size(1000, 2000);
+      tester.view.physicalSize = const Size(390, 844);
       tester.view.devicePixelRatio = 1.0;
       addTearDown(tester.view.reset);
       final controller = _RecordingTerminalSessionController();
@@ -585,17 +744,19 @@ void main() {
       );
       await tester.tap(find.text('Tmux'));
       await tester.pumpAndSettle();
-      await tester.tap(find.text('Split vertical').last);
+      await tester.tap(find.text('New'));
       await tester.pumpAndSettle();
 
       expect(controller.sentControlKeys, [TerminalKey.keyB]);
-      expect(controller.sentText, ['%']);
+      expect(controller.sentText, ['c']);
+      // Selecting an action dismisses the popover.
+      expect(find.byKey(muxerPopoverKey), findsNothing);
     });
 
     testWidgets('herdr actions send the prefix then the command character', (
       tester,
     ) async {
-      tester.view.physicalSize = const Size(1000, 2000);
+      tester.view.physicalSize = const Size(390, 844);
       tester.view.devicePixelRatio = 1.0;
       addTearDown(tester.view.reset);
       final controller = _RecordingTerminalSessionController();
@@ -608,17 +769,17 @@ void main() {
       );
       await tester.tap(find.text('Herdr'));
       await tester.pumpAndSettle();
-      await tester.tap(find.text('Split right').last);
+      await tester.tap(find.text('Goto'));
       await tester.pumpAndSettle();
 
       expect(controller.sentControlKeys, [TerminalKey.keyB]);
-      expect(controller.sentText, ['v']);
+      expect(controller.sentText, ['g']);
     });
 
     testWidgets('zellij actions send their own modal chord sequence', (
       tester,
     ) async {
-      tester.view.physicalSize = const Size(1000, 2000);
+      tester.view.physicalSize = const Size(390, 844);
       tester.view.devicePixelRatio = 1.0;
       addTearDown(tester.view.reset);
       final controller = _RecordingTerminalSessionController();
@@ -631,17 +792,18 @@ void main() {
       );
       await tester.tap(find.text('Zellij'));
       await tester.pumpAndSettle();
-      await tester.tap(find.text('Split right').last);
+      await tester.tap(find.text('Next tab'));
       await tester.pumpAndSettle();
 
-      expect(controller.sentControlKeys, [TerminalKey.keyP]);
-      expect(controller.sentText, ['r']);
+      expect(controller.sentControlKeys, [TerminalKey.keyT]);
+      expect(controller.sentText, ['l']);
+      expect(controller.sentKeys, isEmpty);
     });
 
-    testWidgets('screen actions send the configured prefix and a named key', (
+    testWidgets('screen actions send the configured prefix and a literal', (
       tester,
     ) async {
-      tester.view.physicalSize = const Size(1000, 2000);
+      tester.view.physicalSize = const Size(390, 844);
       tester.view.devicePixelRatio = 1.0;
       addTearDown(tester.view.reset);
       final controller = _RecordingTerminalSessionController();
@@ -659,17 +821,16 @@ void main() {
       );
       await tester.tap(find.text('Screen'));
       await tester.pumpAndSettle();
-      await tester.tap(find.text('Next region').last);
+      await tester.tap(find.text('Windows'));
       await tester.pumpAndSettle();
 
       expect(controller.sentControlKeys, [TerminalKey.keyA]);
-      expect(controller.sentKeys, [TerminalKey.tab]);
-      expect(controller.sentText, isEmpty);
+      expect(controller.sentText, ['"']);
+      expect(controller.sentKeys, isEmpty);
     });
 
     testWidgets('muxer key enters and exits scroll mode', (tester) async {
-      // A tall view keeps every menu entry (Scrollback included) on screen.
-      tester.view.physicalSize = const Size(1000, 2000);
+      tester.view.physicalSize = const Size(390, 844);
       tester.view.devicePixelRatio = 1.0;
       addTearDown(tester.view.reset);
       final controller = _RecordingTerminalSessionController();
@@ -679,7 +840,7 @@ void main() {
       addTearDown(focusNode.dispose);
       addTearDown(controller.dispose);
 
-      // Normal mode: the Scrollback action enters scroll mode.
+      // Normal mode: the Scrollback tile enters scroll mode.
       await tester.pumpWidget(
         muxerBar(
           controller,
@@ -691,11 +852,12 @@ void main() {
       );
       await tester.tap(find.text('Tmux'));
       await tester.pumpAndSettle();
-      await tester.tap(find.text('Scrollback').last);
+      await tester.tap(find.text('Scrollback'));
       await tester.pumpAndSettle();
       expect(controller.sentControlKeys, [TerminalKey.keyB]);
       expect(controller.sentText, ['[']);
       expect(entered, isTrue);
+      expect(find.byKey(muxerPopoverKey), findsNothing);
 
       controller.sentControlKeys.clear();
       controller.sentText.clear();
@@ -715,6 +877,7 @@ void main() {
       await tester.pump();
       expect(controller.sentText, ['q']);
       expect(exited, isTrue);
+      expect(find.byKey(muxerPopoverKey), findsNothing);
     });
 
     testWidgets('tmux scroll mode drags without visible overlay', (
