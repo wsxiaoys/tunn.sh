@@ -194,6 +194,14 @@ func installDetached(cfg Config, bin string, log io.Writer) (InstallResult, erro
 		return InstallResult{}, err
 	}
 	pidPath := pidFilePath(cfg.StateDir)
+	// Never append to an already-oversized log: rotate one that is at the cap
+	// before the new node opens it, so a restart (a crash loop, a replace)
+	// starts on a bounded file even if the previous run predates the in-process
+	// rotation and left a huge one behind.
+	logPath := daemonLogPath(cfg.StateDir)
+	if err := RotateLogIfNeeded(logPath, maxLogBytes); err != nil {
+		fmt.Fprintf(log, "tunn.sh: rotating %s: %v\n", logPath, err)
+	}
 	// No install-time flock here: a running daemon holds the flock on this very
 	// file for its whole life (Run → lockDaemon), so taking it again would
 	// always fail against a live node and `connect` could never replace one.
@@ -229,7 +237,7 @@ func detachedScript(cfg Config, bin string, oldPID int) string {
 	for i, w := range words {
 		q[i] = shQuote(w)
 	}
-	logPath := filepath.Join(cfg.StateDir, "daemon.log")
+	logPath := daemonLogPath(cfg.StateDir)
 	fmt.Fprintf(&b, "%s </dev/null >>%s 2>&1 &\n", strings.Join(q, " "), shQuote(logPath))
 	return b.String()
 }
