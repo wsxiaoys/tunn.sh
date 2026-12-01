@@ -342,6 +342,36 @@ void main() {
 
       expect(calls, isEmpty);
     });
+
+    test('updateProxy sends the new loopback endpoint to the view', () async {
+      attachWithRecorder();
+
+      await controller.updateProxy(
+        host: '127.0.0.1',
+        port: 60000,
+        user: 'u',
+        password: 'p',
+      );
+
+      expect(calls.single.method, 'updateProxy');
+      expect(calls.single.arguments, {
+        'proxyHost': '127.0.0.1',
+        'proxyPort': 60000,
+        'proxyUser': 'u',
+        'proxyPass': 'p',
+      });
+    });
+
+    test('updateProxy is inert before attach', () async {
+      await controller.updateProxy(
+        host: '127.0.0.1',
+        port: 60000,
+        user: 'u',
+        password: 'p',
+      );
+
+      expect(calls, isEmpty);
+    });
   });
 
   group('BrowserFindResult parsing', () {
