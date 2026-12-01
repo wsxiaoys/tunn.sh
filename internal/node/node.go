@@ -92,6 +92,18 @@ func Run(ctx context.Context, cfg Config) error {
 	if cfg.Log == nil {
 		cfg.Log = os.Stderr
 	}
+	// launchd (StandardOutPath / StandardErrorPath) and the detached launcher
+	// (`>> $state/daemon.log`) hand the node a log file to write into for the
+	// process's whole life. This is the one place that sees both the config and
+	// the process's own stderr, so it is where that file is bounded: when
+	// stderr IS $state/daemon.log, log through a rotating writer instead. A
+	// systemd --user node (stderr is journald's socket) and an interactive
+	// `tunn daemon` (stderr is the terminal) are not files we own, so they are
+	// left exactly as they were.
+	if rl := daemonRotatingLog(cfg); rl != nil {
+		defer rl.Close()
+		cfg.Log = rl
+	}
 	lock, err := lockDaemon(cfg.StateDir)
 	if err != nil {
 		return err

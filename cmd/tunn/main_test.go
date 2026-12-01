@@ -460,6 +460,54 @@ func TestLogsFollow(t *testing.T) {
 	}
 }
 
+// `tunn logs -f` follows the daemon log across the node's own rotation: the
+// fresh generation starts below the follower's offset, which is the "the file
+// shrank, re-read it from the start" path followLog already handles.
+func TestLogsFollowAcrossRotation(t *testing.T) {
+	_, state := statusEnv(t)
+	path := writeLog(t, state, 3)
+
+	rl, err := node.OpenRotatingLog(path, 64)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer rl.Close()
+
+	ctx, cancel := context.WithCancel(context.Background())
+	defer cancel()
+	var out syncBuffer
+	done := make(chan int, 1)
+	go func() {
+		var errb strings.Builder
+		done <- logsCmd(ctx, []string{"-f"}, &out, &errb)
+	}()
+	waitFor(t, func() bool { return strings.Contains(out.String(), "line 003") })
+
+	// Enough 9-byte lines to cross the 64-byte cap and rotate at least once.
+	for i := 4; i <= 12; i++ {
+		if _, err := fmt.Fprintf(rl, "line %03d\n", i); err != nil {
+			t.Fatal(err)
+		}
+	}
+	waitFor(t, func() bool { return strings.Contains(out.String(), "line 012") })
+	if _, err := os.Stat(path + ".1"); err != nil {
+		t.Fatalf("the log never rotated: %v", err)
+	}
+	if got := out.String(); !strings.Contains(got, "line 003") {
+		t.Errorf("the follower dropped the pre-rotation tail: %q", got)
+	}
+
+	cancel()
+	select {
+	case code := <-done:
+		if code != 0 {
+			t.Errorf("logs -f exit = %d, want 0", code)
+		}
+	case <-time.After(3 * time.Second):
+		t.Fatal("logs -f did not return after context cancel")
+	}
+}
+
 // usageTo advertises --relay as optional (bracketed) for every subcommand that
 // defaults it, matching netcheck and ping.
 func TestUsageRelayOptional(t *testing.T) {

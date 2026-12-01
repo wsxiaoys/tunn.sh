@@ -991,3 +991,65 @@ func TestInstallDaemonOmitsUnsetShell(t *testing.T) {
 		})
 	}
 }
+
+// A detached (re)start must not append to a log that is already at the cap: the
+// install rotates it aside first, and still points the launcher at daemon.log.
+func TestInstallDaemonFallbackRotatesOversizedLog(t *testing.T) {
+	h := newDaemonHarness(t, "linux")
+	h.systemd = false
+	setMaxLogBytes(t, 1024)
+	if err := os.MkdirAll(h.state, 0o755); err != nil {
+		t.Fatal(err)
+	}
+	path := daemonLogPath(h.state)
+	big := strings.Repeat("x", 2048)
+	if err := os.WriteFile(path, []byte(big), 0o600); err != nil {
+		t.Fatal(err)
+	}
+
+	res, err := InstallDaemon(Config{Server: "tunn.sh", CacheDir: h.cache, StateDir: h.state, Log: &h.log}, "/cache/tunn")
+	if err != nil {
+		t.Fatalf("InstallDaemon: %v", err)
+	}
+	if !res.Fallback {
+		t.Fatalf("expected the detached fallback, got %+v", res)
+	}
+	if _, err := os.Stat(path); !os.IsNotExist(err) {
+		t.Errorf("the oversized log is still in place (stat err = %v)", err)
+	}
+	if got, err := os.ReadFile(backupPath(path)); err != nil || string(got) != big {
+		t.Errorf("daemon.log.1 = (%q, %v), want the oversized generation", got, err)
+	}
+	if len(h.detached) != 1 || !strings.Contains(h.detached[0], "daemon.log") {
+		t.Fatalf("launcher must still write daemon.log, got %v", h.detached)
+	}
+	if strings.Contains(h.detached[0], "daemon.log.1") {
+		t.Errorf("launcher must not be redirected to the rotated file, got %q", h.detached[0])
+	}
+	if strings.Contains(h.logString(), "rotating") {
+		t.Errorf("a successful rotation must not warn: %q", h.logString())
+	}
+}
+
+// A log under the cap is left exactly where it is.
+func TestInstallDaemonFallbackKeepsSmallLog(t *testing.T) {
+	h := newDaemonHarness(t, "linux")
+	h.systemd = false
+	setMaxLogBytes(t, 1024)
+	if err := os.MkdirAll(h.state, 0o755); err != nil {
+		t.Fatal(err)
+	}
+	path := daemonLogPath(h.state)
+	if err := os.WriteFile(path, []byte("earlier run\n"), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := InstallDaemon(Config{Server: "tunn.sh", CacheDir: h.cache, StateDir: h.state, Log: &h.log}, "/cache/tunn"); err != nil {
+		t.Fatalf("InstallDaemon: %v", err)
+	}
+	if got, err := os.ReadFile(path); err != nil || string(got) != "earlier run\n" {
+		t.Errorf("daemon.log = (%q, %v), want it untouched", got, err)
+	}
+	if _, err := os.Stat(backupPath(path)); !os.IsNotExist(err) {
+		t.Errorf("a log under the cap must not rotate (stat err = %v)", err)
+	}
+}
