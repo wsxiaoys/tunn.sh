@@ -31,6 +31,9 @@ type fakeRelay struct {
 	direct  func(net.Conn)
 	opened  atomic.Int32
 	session atomic.Int32
+	// sessionClosed counts the signaling sessions this relay has seen end, so a
+	// test can wait for a session it abandoned to be gone from the relay's side.
+	sessionClosed atomic.Int32
 
 	// refuseDirect, when set, makes the relay reject a direct-tcpip channel
 	// with an *ssh.OpenChannelError — a relay-level refusal on a healthy
@@ -97,7 +100,12 @@ func (f *fakeRelay) serve(c net.Conn, cfg *ssh.ServerConfig) {
 			}
 			go ssh.DiscardRequests(dreqs)
 			f.opened.Add(1)
-			f.direct(chanConn{Channel: ch})
+			// Serve the stream on its own goroutine: the real relay keeps
+			// accepting channels on the connection while a data stream is
+			// live, and a blocking handler here would hide any concurrent
+			// session (the punch, the peer-relay signaling) the test drives
+			// on the same connection.
+			go f.direct(chanConn{Channel: ch})
 		default:
 			_ = nc.Reject(ssh.UnknownChannelType, "unsupported")
 		}
@@ -105,6 +113,7 @@ func (f *fakeRelay) serve(c net.Conn, cfg *ssh.ServerConfig) {
 }
 
 func (f *fakeRelay) serveSession(ch ssh.Channel, reqs <-chan *ssh.Request) {
+	defer f.sessionClosed.Add(1) // the session is gone from the relay's side
 	defer ch.Close()
 	for req := range reqs {
 		if req.Type != "exec" {
@@ -228,6 +237,162 @@ func TestRelayClientRejectsWrongHostKey(t *testing.T) {
 	c := NewRelayClient(RelayClientConfig{Relay: fr.addr, Target: "tunn.sh+gpu", Port: "22", Signer: testSigner(t), HostKey: ssh.FixedHostKey(otherSigner.PublicKey())})
 	if _, err := c.StartPunch(context.Background()); err == nil {
 		t.Fatal("StartPunch accepted a relay with the wrong host key")
+	}
+}
+
+// TestRelayClientAbandonedSignalingKeepsSharedStream: a signaling request the
+// caller abandons — its context ends because the race moved on to the fallback
+// stream — must not take the shared connection down with it.
+//
+// The transport's watchdog closes the abandoned session, and that local
+// teardown fails the read exactly like a dead connection does. Reading it as
+// one drops the cached client, and the client is shared: the fallback stream
+// opened moments earlier on the same client dies with it, so the caller's
+// bytes (here the echo of what it wrote) never come back.
+func TestRelayClientAbandonedSignalingKeepsSharedStream(t *testing.T) {
+	fr := startFakeRelay(t, proto.PunchResp{}, relayBannerBackend)
+	c := NewRelayClient(RelayClientConfig{Relay: fr.addr, Target: "tunn.sh+gpu", Port: "22", Signer: testSigner(t), HostKey: ssh.FixedHostKey(fr.pub)})
+
+	rw, err := c.DialRelay(context.Background())
+	if err != nil {
+		t.Fatalf("DialRelay: %v", err)
+	}
+	defer rw.Close()
+
+	// The fake relay answers only `punch`, so `relay <target>` stays in flight
+	// until the caller abandons it: the state the race leaves behind when it
+	// picks the central relay while the peer-relay signaling is still pending.
+	sctx, scancel := context.WithCancel(context.Background())
+	done := make(chan error, 1)
+	go func() {
+		_, err := c.Relay(sctx, proto.RelayReq{Version: 1})
+		done <- err
+	}()
+	deadline := time.Now().Add(5 * time.Second)
+	for fr.session.Load() < 1 && time.Now().Before(deadline) {
+		time.Sleep(2 * time.Millisecond)
+	}
+	if fr.session.Load() < 1 {
+		t.Fatal("the signaling session never opened")
+	}
+	// Let the request reach the read it blocks on, so the abandonment is the
+	// watchdog's session close and not a setup step seeing a canceled context.
+	time.Sleep(50 * time.Millisecond)
+	scancel()
+	if err := <-done; !errors.Is(err, errSessionAbandoned) {
+		t.Fatalf("Relay on an abandoned session: err = %v, want %v", err, errSessionAbandoned)
+	}
+
+	// The stream opened before the abandonment must still carry bytes: the
+	// server's banner and the echo of what we write.
+	if _, err := rw.Write([]byte("hello\n")); err != nil {
+		t.Fatalf("write to the live stream after the abandonment: %v", err)
+	}
+	const want = "SSH-2.0-fake\r\n" + "hello\n"
+	got := make(chan string, 1)
+	go func() {
+		b, _ := io.ReadAll(io.LimitReader(rw, int64(len(want))))
+		got <- string(b)
+	}()
+	select {
+	case s := <-got:
+		if s != want {
+			t.Fatalf("live stream = %q, want %q", s, want)
+		}
+	case <-time.After(5 * time.Second):
+		t.Fatal("the live stream stalled: the abandoned session dropped the shared connection")
+	}
+}
+
+// TestRelayClientWriteOnAbandonedSessionKeepsSharedStream pins the other half of
+// the abandonment: the watchdog can close the session *before* the request line
+// is written, so the write is the operation that fails on our own teardown. That
+// failure must not be read as the relay connection dying either — the live
+// stream on the same client has to survive it, with the same user-visible
+// consequence as the read path's case above.
+func TestRelayClientWriteOnAbandonedSessionKeepsSharedStream(t *testing.T) {
+	fr := startFakeRelay(t, proto.PunchResp{}, relayBannerBackend)
+	c := NewRelayClient(RelayClientConfig{Relay: fr.addr, Target: "tunn.sh+gpu", Port: "22", Signer: testSigner(t), HostKey: ssh.FixedHostKey(fr.pub)})
+
+	rw, err := c.DialRelay(context.Background())
+	if err != nil {
+		t.Fatalf("DialRelay: %v", err)
+	}
+	defer rw.Close()
+
+	// Hold the request between arming the watchdog and writing its line, then
+	// abandon it there and wait for the relay to see the session end: that
+	// proves the close has landed on this side, so the write below fails on it.
+	sctx, scancel := context.WithCancel(context.Background())
+	defer scancel()
+	relayAfterArm = func() {
+		scancel()
+		deadline := time.Now().Add(5 * time.Second)
+		for fr.sessionClosed.Load() == 0 && time.Now().Before(deadline) {
+			time.Sleep(2 * time.Millisecond)
+		}
+		if fr.sessionClosed.Load() == 0 {
+			t.Error("the abandoned session never reached the relay")
+		}
+	}
+	t.Cleanup(func() { relayAfterArm = nil })
+
+	if _, err := c.Relay(sctx, proto.RelayReq{Version: 1}); !errors.Is(err, errSessionAbandoned) {
+		t.Fatalf("Relay abandoned before its write: err = %v, want %v", err, errSessionAbandoned)
+	}
+
+	// The stream opened before the abandonment must still carry bytes.
+	if _, err := rw.Write([]byte("hello\n")); err != nil {
+		t.Fatalf("write to the live stream after the abandonment: %v", err)
+	}
+	const want = "SSH-2.0-fake\r\n" + "hello\n"
+	got := make(chan string, 1)
+	go func() {
+		b, _ := io.ReadAll(io.LimitReader(rw, int64(len(want))))
+		got <- string(b)
+	}()
+	select {
+	case s := <-got:
+		if s != want {
+			t.Fatalf("live stream = %q, want %q", s, want)
+		}
+	case <-time.After(5 * time.Second):
+		t.Fatal("the live stream stalled: the abandoned write dropped the shared connection")
+	}
+}
+
+// TestSetupAbandonedStepKeepsSharedConnection: a setup step (NewSession,
+// StdinPipe, …) cut short because the CALLER's context ended is an abandoned
+// request, not a stalled connection. The client is shared with the live stream,
+// so it must survive — the setup bound expiring is the other case and still
+// drops (TestRelayClientRebuildsDeadConn covers the connection-level one).
+func TestSetupAbandonedStepKeepsSharedConnection(t *testing.T) {
+	fr := startFakeRelay(t, proto.PunchResp{}, relayBannerBackend)
+	c := NewRelayClient(RelayClientConfig{Relay: fr.addr, Target: "tunn.sh+gpu", Port: "22", Signer: testSigner(t), HostKey: ssh.FixedHostKey(fr.pub)})
+	cl, err := c.connect(context.Background())
+	if err != nil {
+		t.Fatalf("connect: %v", err)
+	}
+
+	// Pin the interleaving: the step is in flight, then the caller abandons.
+	ctx, cancel := context.WithCancel(context.Background())
+	entered := make(chan struct{})
+	release := make(chan struct{})
+	go func() {
+		<-entered
+		cancel()
+	}()
+	_, err = setup(c, ctx, cl, func() (struct{}, error) {
+		close(entered)
+		<-release // in flight when the context ends
+		return struct{}{}, nil
+	})
+	close(release)
+	if !errors.Is(err, context.Canceled) {
+		t.Fatalf("setup on an abandoned step: err = %v, want context.Canceled", err)
+	}
+	if c.client == nil {
+		t.Fatal("an abandoned setup step dropped the shared connection")
 	}
 }
 

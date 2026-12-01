@@ -5,11 +5,13 @@ import (
 	"context"
 	"encoding/json"
 	"errors"
+	"fmt"
 	"io"
 	"net"
 	"strconv"
 	"strings"
 	"sync"
+	"sync/atomic"
 	"time"
 
 	"golang.org/x/crypto/ssh"
@@ -174,6 +176,22 @@ func (c *RelayClient) Close() error {
 	return err
 }
 
+// errSessionAbandoned marks an operation cut short by our OWN teardown of its
+// session — the watchdog closing it because the caller's context ended or the
+// request's bound elapsed — as opposed to the relay connection dying. The two
+// are indistinguishable to the read that fails, but only the second is grounds
+// for dropping the cached client: the client is shared with the live fallback
+// stream (and the punch channel), so dropping it over an abandoned request
+// closes the caller's data stream out from under it.
+var errSessionAbandoned = errors.New("tunn.sh: relay session abandoned by the caller")
+
+// relayAfterArm is a test seam, nil in production: Relay calls it once the
+// request's session watchdog is armed and before the request line is written, so
+// a test can pin the interleaving in which the watchdog closes the session under
+// a request that has not written yet — the abandonment that must not drop the
+// shared connection.
+var relayAfterArm func()
+
 // relayConnDead reports whether err means the relay connection itself is gone —
 // the connection-level failures a network change produces (EOF, a closed or
 // reset TCP: "use of closed network connection", "broken pipe") — as opposed to
@@ -182,6 +200,12 @@ func (c *RelayClient) Close() error {
 // refusal would turn one offline node into a re-dial storm.
 func relayConnDead(err error) bool {
 	if err == nil {
+		return false
+	}
+	// An abandoned session says nothing about the connection, whatever the read
+	// reported. Checked before the heuristics below so the wrapped cause's text
+	// is never re-read as a connection-level failure.
+	if errors.Is(err, errSessionAbandoned) {
 		return false
 	}
 	// The relay answered and refused the channel: the connection is fine.
@@ -230,6 +254,12 @@ func (c *RelayClient) invalidate(cl *ssh.Client, err error) {
 // handshake deadline. A timeout drops the connection so the next call reaches
 // dial(); a connection-level error drops it too. A relay-level refusal passes
 // through with the connection kept.
+//
+// A step cut short by the CALLER's context ending is neither: it is an
+// abandoned request (the race moved on to another path, or `probeUpgrade` gave
+// up on a background probe), and the connection it is running on is shared with
+// the live fallback stream, so dropping it would close that stream out from
+// under the caller. Only the setup bound's own expiry drops.
 func setup[T any](c *RelayClient, ctx context.Context, cl *ssh.Client, fn func() (T, error)) (T, error) {
 	sctx, cancel := context.WithTimeout(ctx, relaySetupTimeout)
 	defer cancel()
@@ -249,7 +279,12 @@ func setup[T any](c *RelayClient, ctx context.Context, cl *ssh.Client, fn func()
 		}
 		return o.v, o.err
 	case <-sctx.Done():
-		c.drop(cl)
+		// The caller's context ending means this request was abandoned, not
+		// that the connection stalled: keep the shared client (see this
+		// function's comment).
+		if ctx.Err() == nil {
+			c.drop(cl)
+		}
 		var zero T
 		return zero, sctx.Err()
 	}
@@ -387,20 +422,39 @@ func (c *RelayClient) Relay(ctx context.Context, req proto.RelayReq) (proto.Rela
 		}
 		// Bound the exchange: a node that never answers must not pin the session.
 		done := make(chan struct{})
+		// abandoned records that the watchdog below is about to close the
+		// session itself (the caller's context ended — the race moved on to
+		// another path — or the bound elapsed). The read then fails on that
+		// local teardown, which is not evidence about the shared connection:
+		// dropping the client over it would kill the fallback stream the
+		// caller just won on the very same client.
+		var abandoned atomic.Bool
 		go func() {
 			t := time.NewTimer(relaySignalTimeout)
 			defer t.Stop()
 			select {
 			case <-ctx.Done():
+				abandoned.Store(true)
 				_ = sess.Close()
 			case <-t.C:
+				abandoned.Store(true)
 				_ = sess.Close()
 			case <-done:
 			}
 		}()
+		if relayAfterArm != nil {
+			relayAfterArm()
+		}
 		var resp proto.RelayResp
 		if werr := proto.WriteRelayLine(stdin, req); werr != nil {
 			close(done)
+			if abandoned.Load() {
+				// The watchdog closed this session under the write: our own
+				// teardown, not a dead relay connection — dropping the shared
+				// client here would close the fallback stream the caller won on
+				// (see errSessionAbandoned).
+				return resp, fmt.Errorf("%w: %v", errSessionAbandoned, werr)
+			}
 			c.invalidate(cl, werr)
 			return resp, werr
 		}
@@ -412,6 +466,9 @@ func (c *RelayClient) Relay(ctx context.Context, req proto.RelayReq) (proto.Rela
 			// healthy connection: surface it without dropping the connection.
 			if msg := strings.TrimSpace(errb.String()); msg != "" {
 				return resp, errors.New(msg)
+			}
+			if abandoned.Load() {
+				return resp, fmt.Errorf("%w: %v", errSessionAbandoned, err)
 			}
 			c.invalidate(cl, err)
 		}
@@ -481,13 +538,18 @@ func (c *RelayClient) Resolve(ctx context.Context) (proto.ResolveInfo, error) {
 		sess.Stderr = errb
 		// Bound the exchange: a relay that never answers must not pin the session.
 		done := make(chan struct{})
+		// See Relay: a session this watchdog closed is an abandoned request,
+		// not evidence that the shared connection died.
+		var abandoned atomic.Bool
 		go func() {
 			t := time.NewTimer(resolveTimeout)
 			defer t.Stop()
 			select {
 			case <-ctx.Done():
+				abandoned.Store(true)
 				_ = sess.Close()
 			case <-t.C:
+				abandoned.Store(true)
 				_ = sess.Close()
 			case <-done:
 			}
@@ -498,6 +560,9 @@ func (c *RelayClient) Resolve(ctx context.Context) (proto.ResolveInfo, error) {
 			// A stderr reason is a relay-level refusal on a healthy connection.
 			if msg := strings.TrimSpace(errb.String()); msg != "" {
 				return proto.ResolveInfo{}, errors.New(msg)
+			}
+			if abandoned.Load() {
+				return proto.ResolveInfo{}, fmt.Errorf("%w: %v", errSessionAbandoned, err)
 			}
 			c.invalidate(cl, err)
 			return proto.ResolveInfo{}, err
