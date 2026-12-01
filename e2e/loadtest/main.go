@@ -43,6 +43,7 @@ import (
 	"github.com/redis/go-redis/v9"
 	gossh "golang.org/x/crypto/ssh"
 
+	"tunn.sh/e2e/internal/port"
 	"tunn.sh/internal/store"
 )
 
@@ -810,12 +811,7 @@ func printSummary(r *harnessResult) {
 // ── small helpers ──────────────────────────────────────────────────────────
 
 func freePort() (int, error) {
-	l, err := net.Listen("tcp", "127.0.0.1:0")
-	if err != nil {
-		return 0, err
-	}
-	defer l.Close()
-	return l.Addr().(*net.TCPAddr).Port, nil
+	return port.Get()
 }
 
 func waitTCP(addr string, d time.Duration) error {
