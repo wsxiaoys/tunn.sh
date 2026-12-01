@@ -308,15 +308,16 @@ Host tunn.sh+*
 // mesh, and is the reason these tests are not at the mercy of the host's own
 // tunn state.
 //
-// The real client names its warm signal socket after the relay string alone
-// ($XDG_RUNTIME_DIR/tunn.sh/signal-<hash>.sock), so a caller that inherits the
-// host's runtime dir borrows whatever warm `tunn _signal` proxy the host user
-// already has — one connected to the host's own relay and authenticated with the
-// host's own ssh key. The dial's punch signaling then goes to that relay, is
-// denied there, and the dial falls back to the relay: the in-process edge under
-// test never sees the punch, and this suite reads the silent fallback as "relay
-// carried data on a direct link". An isolated runtime dir per mesh makes every
-// dial op land on the edge the harness just started (signal_test.go's
+// The real client names its warm signal socket by the relay *and* the caller's
+// ssh identity ($XDG_RUNTIME_DIR/tunn.sh/signal-<identity-key>.sock), but that
+// was not always so: it used to be the relay string alone, so a caller that
+// inherited the host's runtime dir borrowed whatever warm `tunn _signal` proxy
+// the host user already had — one connected to the host's own relay and
+// authenticated with the host's own ssh key. The dial's punch signaling then
+// went to that relay, was denied there, and the dial fell back to the relay: the
+// in-process edge under test never saw the punch, and this suite read the silent
+// fallback as "relay carried data on a direct link". An isolated runtime dir per
+// mesh keeps every dial op on the edge the harness just started (signal_test.go's
 // runClientEnv isolates for the same reason).
 func (m *directMesh) runtimeDir() string {
 	if m.rt == "" {
