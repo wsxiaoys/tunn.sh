@@ -4,7 +4,9 @@ import (
 	"encoding/json"
 	"fmt"
 	"io"
+	"net"
 	"os"
+	"strconv"
 	"strings"
 	"time"
 
@@ -12,11 +14,32 @@ import (
 	"tunn.sh/internal/node"
 )
 
+// statusReport is the `tunn status --json` payload: the node daemon fields
+// (embedded, so they keep their top-level names and existing consumers keep
+// working) plus the caller-side web section.
+type statusReport struct {
+	node.DaemonStatus
+	Web webStatus `json:"web"`
+}
+
+// webStatus is the caller-side `tunn web` state `tunn status` reports: whether
+// the persistent service is installed/running, where it listens, and what
+// system-PAC state sysproxy recorded.
+type webStatus struct {
+	Installed bool   `json:"installed"`
+	Running   bool   `json:"running"`
+	Mode      string `json:"mode"`
+	UnitPath  string `json:"unit_path,omitempty"`
+	Listen    string `json:"listen,omitempty"`
+	PAC       string `json:"pac,omitempty"`
+	PACState  string `json:"pac_state"`
+}
+
 // statusCmd implements `tunn status`: whether the local node daemon is running,
-// its pid, how it was installed (systemd / launchd / detached / none), and the
-// paths to inspect. It returns the exit code (0 running, 1 stopped or not
-// installed), so a test can drive it without os.Exit, still printing the status
-// either way.
+// its pid, how it was installed (systemd / launchd / detached / none), the
+// paths to inspect, and the caller-side `tunn web` state. It returns the exit
+// code (0 node running, 1 stopped or not installed), so a test can drive it
+// without os.Exit, still printing the status either way.
 func statusCmd(args []string, stdout, stderr io.Writer) int {
 	fs := newFlagSet("status", usageStatus, stderr)
 	jsonOut := fs.Bool("json", false, "print the status as one JSON object")
@@ -28,18 +51,60 @@ func statusCmd(args []string, stdout, stderr io.Writer) int {
 		return exitUsage
 	}
 	st := node.Status(statusConfig())
+	ws := webStatusReport()
 	if *jsonOut {
-		if err := json.NewEncoder(stdout).Encode(&st); err != nil {
+		rep := statusReport{DaemonStatus: st, Web: ws}
+		if err := json.NewEncoder(stdout).Encode(&rep); err != nil {
 			fmt.Fprintln(stderr, "tunn.sh: status:", err)
 			return exitErr
 		}
 	} else {
 		writeStatus(stdout, st)
+		writeWebStatus(stdout, ws)
 	}
 	if !st.Running {
 		return exitErr
 	}
 	return 0
+}
+
+// webStatusReport inspects the caller-side `tunn web` installation: whether the
+// service artifact is on disk, whether its PAC endpoint answers, and what
+// sysproxy recorded. It is read-only — it never writes state or applies PAC.
+func webStatusReport() webStatus {
+	ws := webStatus{Mode: "none", PACState: "not-installed"}
+	if home, err := webUserHome(); err == nil && home != "" {
+		switch {
+		case fileExists(webUnitPath(home)):
+			ws.Installed, ws.Mode, ws.UnitPath = true, "systemd", webUnitPath(home)
+		case fileExists(webPlistPath(home)):
+			ws.Installed, ws.Mode, ws.UnitPath = true, "launchd", webPlistPath(home)
+		}
+	}
+	if st, ok, err := webLoadState(webPACStatePath()); err == nil && ok {
+		ws.PACState = "active"
+		ws.PAC = st.PACURL
+		if a := webListenFromPAC(st.PACURL); a != "" {
+			ws.Listen = a
+		}
+	}
+	if ws.Listen == "" {
+		ws.Listen = net.JoinHostPort("127.0.0.1", strconv.Itoa(webDefaultPort))
+	}
+	ws.Running = webProbe(ws.Listen)
+	return ws
+}
+
+// writeWebStatus prints the caller-side `tunn web` summary line.
+func writeWebStatus(w io.Writer, ws webStatus) {
+	switch {
+	case ws.Running:
+		fmt.Fprintf(w, "web:     running (%s) · PAC %s\n", ws.Listen, ws.PACState)
+	case ws.Installed:
+		fmt.Fprintf(w, "web:     installed, stopped (%s) · PAC %s\n", ws.Listen, ws.PACState)
+	default:
+		fmt.Fprintln(w, "web:     not installed")
+	}
 }
 
 // writeStatus prints the human-readable status summary. When the daemon has
