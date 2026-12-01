@@ -123,7 +123,7 @@ func startDirectOn(t *testing.T, srv *innerServer, pc net.PacketConn) *directLin
 		log:            io.Discard,
 		pc:             pc,
 		port:           pc.LocalAddr().(*net.UDPAddr).Port,
-		stunCh:         make(chan directPacket, 32),
+		stunCh:         make(chan stun.Datagram, 32),
 		tokens:         newTokenTable(punchTokenTTL, punchTokenMax),
 		relays:         newRelayTable(relaySlotTTL, relayMaxPairs),
 		relayIdle:      relayIdleTimeout,
@@ -136,7 +136,7 @@ func startDirectOn(t *testing.T, srv *innerServer, pc net.PacketConn) *directLin
 		t.Fatalf("startQUIC: %v", err)
 	}
 	dl.nat = stun.NATDisabled
-	dl.stunPC = &stunConn{tr: dl.quicTr, ch: dl.stunCh, closed: dl.closed}
+	dl.stunPC = stun.NewChanConn(dl.quicTr.WriteTo, dl.quicTr.Conn.LocalAddr, dl.stunCh, dl.closed)
 	srv.direct = dl
 	ctx, cancel := context.WithCancel(context.Background())
 	go dl.serve(ctx)

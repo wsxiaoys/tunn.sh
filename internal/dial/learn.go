@@ -38,8 +38,8 @@ func (r *runner) run(ctx context.Context) error {
 		_ = pc.Close()
 	}()
 
-	r.stunCh = make(chan datagram, 32)
-	r.stunPC = &stunConn{tr: r.tr, ch: r.stunCh, closed: closed}
+	r.stunCh = make(chan stun.Datagram, 32)
+	r.stunPC = stun.NewChanConn(r.tr.WriteTo, r.tr.Conn.LocalAddr, r.stunCh, closed)
 	go r.readNonQUIC(ctx)
 
 	r.token = newToken()
@@ -179,7 +179,7 @@ func (r *runner) readNonQUIC(ctx context.Context) {
 		cb := make([]byte, n)
 		copy(cb, b)
 		select {
-		case r.stunCh <- datagram{data: cb, addr: addr}:
+		case r.stunCh <- stun.Datagram{Data: cb, Addr: addr}:
 		default:
 		}
 	}

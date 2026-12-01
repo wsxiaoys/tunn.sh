@@ -204,57 +204,94 @@ if [ -x "$bin" ]; then
 fi
 `
 
-// bootstrapScript is the POSIX sh printed by `ssh tunn.sh connect`. It
-// detects the node's OS/arch, fetches the matching `tunn` client over ssh
-// itself (no curl needed), verifies its checksum, and execs the client:
-// `tunn connect` (onboard + install the autostart unit), or `tunn daemon`
-// (foreground loop) when the caller passed --foreground.
-// The client lives at a single stable path, `$cache/tunn`, so an upgrade
-// replaces it in place (see the install block for why).
+// clientInstallScript builds the POSIX sh block shared by both served
+// installers: it detects the node's OS/arch, fetches the matching `tunn` client
+// over ssh itself (no curl needed), verifies its checksum, installs it at the
+// single stable path $cache/tunn, links it onto PATH (clientLink) and pre-warms
+// the persistent signal stream (see clientLink for why the path is stable).
+// Keeping it in one place means a fix (e.g. the _signal --warm relay) lands in
+// both `connect | sh` and `ssh-config | sh` at once instead of drifting.
 //
-// TUNN_SSH overrides the ssh command (default "ssh"), e.g.
-// `ssh tunn.sh connect | TUNN_SSH='ssh -i ~/.ssh/node' sh`; TUNN_SHELL is
-// the --shell default (the connect flag wins).
-func bootstrapScript(pub Public, clients *clientSet, opts connectOpts) string {
-	if clients == nil || clients.empty() {
-		return noClientScript
-	}
+// strict selects the failure mode. The `connect` bootstrapper is strict: an
+// unsupported platform, a platform no client is served for, or a download /
+// checksum failure exits 1 — it goes on to exec the client. The `ssh-config`
+// dial installer is best effort: it warns and lets the block's missing-binary
+// guard fall back to `ssh -W`. ok reports whether at least one platform is
+// servable; the strict caller prints noClientScript when it is not.
+//
+// binExpr is the shell word naming the installed client in the warm line:
+// `"$bin"` for the bootstrapper (which sets bin itself), `"$cache/tunn"` for
+// the dial installer.
+func clientInstallScript(pub Public, clients *clientSet, strict bool, binExpr string) (string, bool) {
 	var cases strings.Builder
 	var available []string
-	for _, platform := range clients.platforms {
-		sum := clients.byPlatform[platform].sum()
-		if sum == "" {
-			continue
+	if clients != nil {
+		for _, platform := range clients.platforms {
+			sum := clients.byPlatform[platform].sum()
+			if sum == "" {
+				continue
+			}
+			available = append(available, platform)
+			fmt.Fprintf(&cases, "  %s) sum=%s ;;\n", shq(platform), sum)
 		}
-		available = append(available, platform)
-		fmt.Fprintf(&cases, "  %s) sum=%s ;;\n", shq(platform), sum)
 	}
-	if cases.Len() == 0 {
-		return noClientScript
-	}
-	server := pub.Host
-	if pub.Port != "22" && pub.Port != "" {
-		server = net.JoinHostPort(pub.Host, pub.Port)
+	if len(available) == 0 && strict {
+		return "", false
 	}
 	sshArgs := pub.Host
 	if pub.Port != "22" && pub.Port != "" {
 		sshArgs = "-p " + pub.Port + " " + pub.Host
 	}
-	// The bootstrapper execs the foreground verb: `daemon` when the caller asked
-	// for --foreground (debug/CI), `connect` otherwise (onboard + install).
-	verb := "connect"
-	if opts.foreground {
-		verb = "daemon"
-	}
-	shell := ""
-	if opts.shell != "" {
-		shell = " --shell " + shq(opts.shell)
+	relay := shq(pub.Jump())
+
+	if !strict {
+		return `ssh_cmd=${TUNN_SSH:-ssh}
+cache=${TUNN_CACHE:-${XDG_CACHE_HOME:-$HOME/.cache}/tunn.sh}
+os=$(uname -s | tr 'A-Z' 'a-z')
+case $(uname -m) in
+  x86_64|amd64) arch=amd64 ;;
+  aarch64|arm64) arch=arm64 ;;
+  *) arch= ;;
+esac
+platform="$os/$arch"
+sum=
+case "$platform" in
+` + cases.String() + `esac
+if [ -n "$sum" ]; then
+  sha256_of() {
+    if command -v sha256sum >/dev/null 2>&1; then sha256sum "$1" | cut -d' ' -f1
+    elif command -v shasum >/dev/null 2>&1; then shasum -a 256 "$1" | cut -d' ' -f1
+    fi
+  }
+  bin="$cache/tunn"
+  if [ -x "$bin" ] && [ ! -L "$bin" ] && [ "$(sha256_of "$bin")" = "$sum" ]; then
+    :
+  else
+    mkdir -p "$cache"
+    tmp="$bin.tmp.$$"
+    trap 'rm -f "$tmp"' EXIT
+    echo "tunn.sh: fetching tunn client ($platform)" >&2
+    if $ssh_cmd ` + sshArgs + ` download "$platform" </dev/null > "$tmp" 2>/dev/null; then
+      got=$(sha256_of "$tmp")
+      if [ -z "$got" ] || [ "$got" = "$sum" ]; then
+        chmod 755 "$tmp"; mv -f "$tmp" "$bin"
+      else
+        echo "tunn.sh: checksum mismatch for tunn client; keeping the relay path" >&2
+      fi
+    else
+      echo "tunn.sh: could not fetch the tunn client; the ssh config falls back to the relay" >&2
+    fi
+    trap - EXIT
+    rm -f "$tmp"
+  fi
+` + clientLink + `fi
+# Warm the persistent signal stream (best effort, non-blocking) so the first
+# caller resolve/punch is fast; a failure here is ignored.
+if [ -x ` + binExpr + ` ]; then TUNN_SSH=$ssh_cmd TUNN_CACHE=$cache ` + binExpr + ` _signal --relay ` + relay + ` --warm >/dev/null 2>&1 || true; fi
+`, true
 	}
 
-	return `#!/bin/sh
-# tunn.sh bootstrapper — pipe me to sh:  ` + pub.SSH() + ` connect | sh
-set -eu
-ssh_cmd=${TUNN_SSH:-ssh}
+	return `ssh_cmd=${TUNN_SSH:-ssh}
 cache=${TUNN_CACHE:-${XDG_CACHE_HOME:-$HOME/.cache}/tunn.sh}
 os=$(uname -s | tr 'A-Z' 'a-z')
 case $(uname -m) in
@@ -304,9 +341,40 @@ for old in "$cache"/tunn-*; do
 done
 ` + clientLink + `# Warm the persistent signal stream (best effort, non-blocking) so the first
 # caller resolve/punch is fast; a failure here is ignored.
-if [ -x "$bin" ]; then TUNN_SSH=$ssh_cmd TUNN_CACHE=$cache "$bin" _signal --relay ` + shq(server) + ` --warm >/dev/null 2>&1 || true; fi
-TUNN_SSH=$ssh_cmd TUNN_CACHE=$cache exec "$bin" ` + verb + ` --relay ` + shq(server) + shell + `
-`
+if [ -x ` + binExpr + ` ]; then TUNN_SSH=$ssh_cmd TUNN_CACHE=$cache ` + binExpr + ` _signal --relay ` + relay + ` --warm >/dev/null 2>&1 || true; fi
+`, true
+}
+
+// bootstrapScript is the POSIX sh printed by `ssh tunn.sh connect`. It
+// detects the node's OS/arch, fetches the matching `tunn` client over ssh
+// itself (no curl needed), verifies its checksum, and execs the client:
+// `tunn connect` (onboard + install the autostart unit), or `tunn daemon`
+// (foreground loop) when the caller passed --foreground.
+// The client lives at a single stable path, `$cache/tunn`, so an upgrade
+// replaces it in place (see the install block for why).
+//
+// TUNN_SSH overrides the ssh command (default "ssh"), e.g.
+// `ssh tunn.sh connect | TUNN_SSH='ssh -i ~/.ssh/node' sh`; TUNN_SHELL is
+// the --shell default (the connect flag wins).
+func bootstrapScript(pub Public, clients *clientSet, opts connectOpts) string {
+	fetch, ok := clientInstallScript(pub, clients, true, `"$bin"`)
+	if !ok {
+		return noClientScript
+	}
+	// The bootstrapper execs the foreground verb: `daemon` when the caller asked
+	// for --foreground (debug/CI), `connect` otherwise (onboard + install).
+	verb := "connect"
+	if opts.foreground {
+		verb = "daemon"
+	}
+	shell := ""
+	if opts.shell != "" {
+		shell = " --shell " + shq(opts.shell)
+	}
+	return `#!/bin/sh
+# tunn.sh bootstrapper — pipe me to sh:  ` + pub.SSH() + ` connect | sh
+set -eu
+` + fetch + `TUNN_SSH=$ssh_cmd TUNN_CACHE=$cache exec "$bin" ` + verb + ` --relay ` + shq(pub.Jump()) + shell + "\n"
 }
 
 // deniedScript tells an unauthorized machine how to get authorized.

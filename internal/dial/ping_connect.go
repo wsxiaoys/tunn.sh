@@ -65,7 +65,7 @@ func (p *pinger) readNonQUIC(ctx context.Context) {
 		cb := make([]byte, n)
 		copy(cb, b)
 		select {
-		case p.stunCh <- datagram{data: cb, addr: addr}:
+		case p.stunCh <- stun.Datagram{Data: cb, Addr: addr}:
 		default:
 		}
 	}

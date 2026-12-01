@@ -48,6 +48,7 @@ import (
 
 	"tunn.sh/internal/env"
 	"tunn.sh/internal/proto"
+	"tunn.sh/internal/stun"
 )
 
 // DefaultHeadStart is how long the direct LAN candidates get before the race
@@ -227,8 +228,8 @@ type runner struct {
 	token     string
 
 	pc     net.PacketConn
-	stunPC *stunConn
-	stunCh chan datagram
+	stunPC *stun.ChanConn
+	stunCh chan stun.Datagram
 	tr     *quic.Transport
 	// waiter signals a route's goroutine when the node's direct PunchPing
 	// arrives on the shared socket, before the relay's PunchResp returns.
@@ -295,12 +296,6 @@ func (r *runner) directFlags() byte {
 		flags = proto.DirectFlagResume
 	}
 	return flags
-}
-
-// datagram is one UDP payload the demux routed to a consumer.
-type datagram struct {
-	data []byte
-	addr net.Addr
 }
 
 // counter tracks launched vs finished attempts and whether the relay fallback

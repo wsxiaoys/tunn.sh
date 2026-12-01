@@ -127,8 +127,8 @@ func newCacheRunner(t *testing.T, cachePath, primary, secondary string) *runner 
 	ctx, cancel := context.WithCancel(context.Background())
 	r := &runner{cfg: Config{StunPrimary: primary, StunSecondary: secondary, NATCachePath: cachePath}, count: newCounter(), pc: pc}
 	r.tr = &quic.Transport{Conn: pc}
-	r.stunCh = make(chan datagram, 32)
-	r.stunPC = &stunConn{tr: r.tr, ch: r.stunCh, closed: closed}
+	r.stunCh = make(chan stun.Datagram, 32)
+	r.stunPC = stun.NewChanConn(r.tr.WriteTo, r.tr.Conn.LocalAddr, r.stunCh, closed)
 	go r.readNonQUIC(ctx)
 	t.Cleanup(func() {
 		cancel()

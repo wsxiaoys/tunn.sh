@@ -14,6 +14,7 @@ import (
 
 	"tunn.sh/internal/diag"
 	"tunn.sh/internal/proto"
+	"tunn.sh/internal/stun"
 )
 
 // ── rung-3 (tunn-direct/3) caller path ──────────────────────────────────────
@@ -305,7 +306,7 @@ func setDeadline(t *testing.T, w *winner) {
 func pingRunner(t *testing.T) *pinger {
 	t.Helper()
 	pc := mustLoopback(t)
-	p := &pinger{closed: make(chan struct{}), stunCh: make(chan datagram, 8)}
+	p := &pinger{closed: make(chan struct{}), stunCh: make(chan stun.Datagram, 8)}
 	p.pc = pc
 	p.tr = &quic.Transport{Conn: pc}
 	t.Cleanup(func() {

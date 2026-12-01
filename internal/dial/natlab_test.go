@@ -22,6 +22,7 @@ import (
 	"tunn.sh/internal/natlab"
 	"tunn.sh/internal/proto"
 	"tunn.sh/internal/resume"
+	"tunn.sh/internal/stun"
 )
 
 // natAddr renders a virtual AddrPort as the *net.UDPAddr production code
@@ -423,8 +424,8 @@ func stunRunnerOn(t *testing.T, ep *natlab.Endpoint, primary, secondary string) 
 	ctx, cancel := context.WithCancel(context.Background())
 	r := &runner{cfg: Config{StunPrimary: primary, StunSecondary: secondary}, count: newCounter(), pc: ep}
 	r.tr = &quic.Transport{Conn: ep}
-	r.stunCh = make(chan datagram, 32)
-	r.stunPC = &stunConn{tr: r.tr, ch: r.stunCh, closed: closed}
+	r.stunCh = make(chan stun.Datagram, 32)
+	r.stunPC = stun.NewChanConn(r.tr.WriteTo, r.tr.Conn.LocalAddr, r.stunCh, closed)
 	go r.readNonQUIC(ctx)
 	t.Cleanup(func() {
 		cancel()
