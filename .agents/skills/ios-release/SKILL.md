@@ -131,6 +131,21 @@ The alternative is Keychain Access → the key → Get Info → **Access Control
 process can then use them without asking — so make that trade deliberately and
 prefer it only on a dedicated release Mac.
 
+**Check that it took, from a non-interactive session** — the failure mode is a
+dialog, so a run started over `ssh` hangs instead of erroring. Sign a throwaway
+file with each identity the release uses (list them with
+`security find-identity -v -p codesigning`: one development identity for the
+archive, one distribution identity for the export):
+
+```sh
+printf 'x' > /tmp/probe
+for id in "<Apple Development: …>" "<Apple Distribution: …>"; do
+  codesign -f -s "$id" /tmp/probe && echo "no prompt: $id"
+done
+```
+
+Both lines printing means a release can run without anyone at the keyboard.
+
 ## 2. Releasing
 
 Run it on macOS with Xcode:
