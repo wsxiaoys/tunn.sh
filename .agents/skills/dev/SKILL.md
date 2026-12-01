@@ -111,4 +111,4 @@ happened: verify with `gh pr view <n> --json state,mergedAt,mergeCommit`, then
 delete the branch, fast-forward the main checkout's `master`, and remove the
 worktree.
 
-Deploy and environment specifics are operator-local and intentionally not part of the repo: the public tree carries no production config, no app/region, no runbook.
+Deploy and environment specifics are operator-local and intentionally not part of the repo: the public tree carries no production config, no app/region, no runbook. A release *procedure* that names no operator value is fine, and lives as its own skill beside this one — `ios-release` for the iOS client; the values it needs (team id, app record id, key id, issuer, key paths) stay in the operator's own environment, outside the tree.
