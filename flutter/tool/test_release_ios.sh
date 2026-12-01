@@ -65,7 +65,18 @@ chmod +x "$bins/git"
 
 # The App Store Connect key: a real readable file, already sitting in one of the
 # uploaders' search paths under the name they expect, so no copy is staged.
+#
+# $work is under $TMPDIR, which macOS points at the /var -> /private/var symlink
+# tree. release-ios.sh resolves the key's directory with `cd "$(dirname …)" && pwd`
+# before comparing it against HOME's search paths, so hand it a HOME that is
+# already resolved: with an unresolved HOME, /private/var/... never matches
+# /var/... and the in-place key looks out-of-place, which is not the decision
+# under test. Resolving here leaves release-ios.sh's search-path test — "the key
+# already sits in one of the uploader's paths, so no copy is staged" — exactly as
+# written. On a host without a symlinked $TMPDIR this is a no-op.
 home=$work/home
+mkdir -p "$home"
+home=$(cd "$home" && pwd)
 keyid=ABCDEFGHIJ
 issuer=00000000-0000-0000-0000-000000000000
 keydir=$home/.appstoreconnect/private_keys
@@ -389,9 +400,20 @@ printf '0x100004000  __mh_execute_header\n' > "$exports_short"
 printf '0x100004000  _tunn_dial_start\n' >> "$exports_short"
 
 run_gate() {
+	# release-ios.sh runs every Xcode step with /usr/bin ahead on PATH — a
+	# homebrew rsync 3.5.x turns Xcode's IPA copy step into `Copy failed` — so a
+	# stub that only leads PATH loses to the real tool on macOS, where
+	# /usr/bin/xcrun answers `dyld_info -exports` and `altool` itself. Name the
+	# stubs through the script's documented overrides (XCRUN/FLUTTER/MAKE/GIT/
+	# UNAME, release-ios.sh:164-169) instead of relying on PATH order. Each is an
+	# absolute path, so run()'s `PATH=/usr/bin:$PATH` cannot shadow it. The stubs
+	# still log their argv, so a real tool being called would show up as a missing
+	# entry in $log rather than a silent pass.
 	TUNN_TEST_LOG=$log TUNN_TEST_EXPORTS=$1 HOME=$home \
 		TUNN_ASC_KEY_FILE=$keyfile TUNN_ASC_KEY_ID=$keyid TUNN_ASC_KEY_ISSUER=$issuer \
-		TUNN_IOS_SKIP_DIAL=1 PATH=$gatebin:$PATH \
+		TUNN_IOS_SKIP_DIAL=1 \
+		XCRUN="$gatebin/xcrun" FLUTTER="$gatebin/flutter" MAKE="$gatebin/make" \
+		GIT="$gatebin/git" UNAME="$gatebin/uname" \
 		sh "$gate/scripts/release-ios.sh"
 }
 
