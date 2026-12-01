@@ -601,23 +601,45 @@ func TestRedisResubscribeResyncsRoomCache(t *testing.T) {
 	room, _, _ := f.st.Room(f.room)
 	waitFor(t, "b caches the room", func() bool { b.Store.Room(f.room); return fromRAM(room.Rev) })
 
+	// resynced fires once for every resync the bus runs, which the mesh
+	// reports as a room change with no room id. fromRAM puts "not json" in
+	// the room's Redis key and the resync reads it back, so a probe that runs
+	// while a resync is in flight can fail the resync itself (it reads the
+	// corruption and, unable to decode it, drops the cache) rather than
+	// observe it: the probe below waits for the resync to finish first.
+	resynced := make(chan struct{}, 1)
+	b.OnRoomChanged(func(roomID string) {
+		if roomID == "" {
+			select {
+			case resynced <- struct{}{}:
+			default:
+			}
+		}
+	})
+
 	// Drop every connection, then change the room with no event published.
+	gen := b.Generation()
 	f.mr.Close()
-	if err := f.mr.Restart(); err != nil {
-		t.Fatal(err)
-	}
+	waitFor(t, "b loses its subscription", func() bool { return b.Generation() > gen })
 	room.Rev++
 	room.Members[0].Note = "changed while b was not subscribed"
 	raw, _ := json.Marshal(room)
 	f.mr.Set(roomKey, string(raw))
 	f.mr.HSet("tunn:rooms", f.room, strconv.FormatUint(room.Rev, 10))
+	if err := f.mr.Restart(); err != nil {
+		t.Fatal(err)
+	}
 
-	deadline := time.Now().Add(5 * time.Second)
-	for !fromRAM(room.Rev) {
-		if time.Now().After(deadline) {
-			t.Fatal("b did not resync its room cache after resubscribing")
-		}
-		time.Sleep(10 * time.Millisecond)
+	// The resubscribe's resync runs before this probe: once it has, the cache
+	// must serve the room at its new revision, which only a cache that was
+	// resynced can do.
+	select {
+	case <-resynced:
+	case <-time.After(5 * time.Second):
+		t.Fatal("b did not resync its room cache after resubscribing")
+	}
+	if !fromRAM(room.Rev) {
+		t.Fatalf("b did not serve the resynced room at rev %d from its cache", room.Rev)
 	}
 }
 
