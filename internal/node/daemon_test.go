@@ -553,6 +553,7 @@ func TestDaemonRefusesSecondInstance(t *testing.T) {
 			SSH:           ssh,
 			CacheDir:      os.Getenv("TUNN_DAEMON_TEST_CACHE"),
 			StateDir:      os.Getenv("TUNN_DAEMON_TEST_CACHE"),
+			DataDir:       os.Getenv("TUNN_DAEMON_TEST_DATA"),
 			StunPrimary:   "off",
 			StunSecondary: "off",
 			Log:           io.Discard,
@@ -572,8 +573,9 @@ func TestDaemonRefusesSecondInstance(t *testing.T) {
 	}
 
 	cache := t.TempDir()
+	data := t.TempDir()
 	first := exec.Command(os.Args[0], "-test.run=TestDaemonRefusesSecondInstance")
-	first.Env = append(os.Environ(), "TUNN_DAEMON_TEST_ROLE=first", "TUNN_DAEMON_TEST_CACHE="+cache)
+	first.Env = append(os.Environ(), "TUNN_DAEMON_TEST_ROLE=first", "TUNN_DAEMON_TEST_CACHE="+cache, "TUNN_DAEMON_TEST_DATA="+data)
 	if err := first.Start(); err != nil {
 		t.Fatalf("start first daemon: %v", err)
 	}
@@ -598,7 +600,7 @@ func TestDaemonRefusesSecondInstance(t *testing.T) {
 	}
 
 	second := exec.Command(os.Args[0], "-test.run=TestDaemonRefusesSecondInstance")
-	second.Env = append(os.Environ(), "TUNN_DAEMON_TEST_ROLE=second", "TUNN_DAEMON_TEST_CACHE="+cache)
+	second.Env = append(os.Environ(), "TUNN_DAEMON_TEST_ROLE=second", "TUNN_DAEMON_TEST_CACHE="+cache, "TUNN_DAEMON_TEST_DATA="+data)
 	out, err := second.CombinedOutput()
 	if err != nil {
 		t.Fatalf("second instance failed (err %v); a refusal is not a failure:\n%s", err, out)
@@ -836,7 +838,7 @@ func TestDisconnectIdempotent(t *testing.T) {
 	}
 }
 
-// A live daemon (a real flock held on the pid file) plus a status.json it
+// A live daemon (a real flock held on the pid file) plus a daemon.json it
 // published reads back with the full live connection state.
 func TestStatusReadsLiveState(t *testing.T) {
 	h := newDaemonHarness(t, "linux")
@@ -882,7 +884,7 @@ func TestStatusReadsLiveState(t *testing.T) {
 	}
 }
 
-// A stale status.json left by a crashed daemon must NOT be reported as live: it
+// A stale daemon.json left by a crashed daemon must NOT be reported as live: it
 // is read only while the flock is held. Here the file exists but no lock is.
 func TestStatusIgnoresStaleLiveState(t *testing.T) {
 	h := newDaemonHarness(t, "linux")
@@ -899,7 +901,7 @@ func TestStatusIgnoresStaleLiveState(t *testing.T) {
 
 	st := Status(Config{CacheDir: h.cache, StateDir: h.state})
 	if st.Running {
-		t.Fatal("running = true with a stale status.json and no held lock")
+		t.Fatal("running = true with a stale daemon.json and no held lock")
 	}
 	if st.State != "" || st.Node != "" || st.Room != "" || st.Reachable != nil {
 		t.Errorf("stale live fields reported: %+v", st)
@@ -907,7 +909,7 @@ func TestStatusIgnoresStaleLiveState(t *testing.T) {
 }
 
 // Status on an existing-but-fresh state dir creates nothing: no daemon.pid and
-// no status.json.
+// no daemon.json.
 func TestStatusCreatesNoFiles(t *testing.T) {
 	h := newDaemonHarness(t, "linux")
 	if err := os.MkdirAll(h.state, 0o755); err != nil {

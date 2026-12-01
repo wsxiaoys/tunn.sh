@@ -333,6 +333,7 @@ func (m *mesh) connectArgs(id, flags string, extraEnv ...string) *exec.Cmd {
 		"TUNN_SSH=ssh -F "+m.cfg[id],
 		"TUNN_CACHE="+filepath.Join(m.dir, "cache-"+id),
 		"TUNN_STATE="+filepath.Join(m.dir, "cache-"+id),
+		"TUNN_DATA="+filepath.Join(m.dir, "data-"+id),
 		"HOME="+filepath.Join(m.dir, "home-"+id))
 	cmd.Env = append(cmd.Env, extraEnv...)
 	cmd.Stdout, cmd.Stderr = log, log
@@ -412,6 +413,21 @@ func finish(t *testing.T, cmd *exec.Cmd, tool string, args []string, out, errb *
 		}
 	}
 	return result{out.String(), errb.String(), code}
+}
+
+// listDir returns the entry names of dir, for assertions on what a step wrote
+// where. It fails the test when dir is unreadable.
+func listDir(t *testing.T, dir string) []string {
+	t.Helper()
+	entries, err := os.ReadDir(dir)
+	if err != nil {
+		t.Fatalf("read dir %s: %v", dir, err)
+	}
+	names := make([]string, len(entries))
+	for i, e := range entries {
+		names[i] = e.Name()
+	}
+	return names
 }
 
 // runHome runs a stock OpenSSH tool as identity with HOME set to the
@@ -730,6 +746,7 @@ func (m *mesh) refusedConnect(id string) (result, string) {
 		"TUNN_SSH=ssh -F "+m.cfg[id],
 		"TUNN_CACHE="+filepath.Join(m.dir, "cache-"+id),
 		"TUNN_STATE="+filepath.Join(m.dir, "cache-"+id),
+		"TUNN_DATA="+filepath.Join(m.dir, "data-"+id),
 		"HOME="+filepath.Join(m.dir, "home-"+id))
 	var out, errb bytes.Buffer
 	cmd.Stdout, cmd.Stderr = &out, &errb
@@ -772,14 +789,15 @@ func TestReconnectUpdatesWithoutRestarting(t *testing.T) {
 	if n := strings.Count(string(cfg), ">>> tunn.sh connect (managed) >>>"); n != 1 {
 		t.Fatalf("%d managed blocks after a refused reconnect:\n%s", n, cfg)
 	}
-	// The cached binary and host key are reused.
-	entries, _ := os.ReadDir(filepath.Join(m.dir, "cache-gpu"))
-	var names []string
-	for _, e := range entries {
-		names = append(names, e.Name())
+	// The cached binary is reused; the host key lives in $data (never the
+	// state/cache tree, so clearing $state cannot destroy the identity).
+	cache := listDir(t, filepath.Join(m.dir, "cache-gpu"))
+	if !strings.Contains(strings.Join(cache, " "), "tunn") {
+		t.Fatalf("cache dir: %v", cache)
 	}
-	if !strings.Contains(strings.Join(names, " "), "host_ed25519") {
-		t.Fatalf("cache dir: %v", names)
+	data := listDir(t, filepath.Join(m.dir, "data-gpu"))
+	if !strings.Contains(strings.Join(data, " "), "host_ed25519") {
+		t.Fatalf("data dir: %v", data)
 	}
 }
 

@@ -198,7 +198,7 @@ type directLink struct {
 	stun           StunConfig
 
 	// status mirrors this listener's NAT class / UDP port / candidate count
-	// into $state/status.json so `tunn status` reflects the live direct path.
+	// into $state/daemon.json so `tunn status` reflects the live direct path.
 	// nil in a bare unit-test listener.
 	status *statusWriter
 
@@ -333,7 +333,7 @@ func (d *directLink) natClass() string {
 }
 
 // refreshStatus mirrors the listener's current NAT class, UDP port and
-// candidate count into $state/status.json (a no-op while no live connection is
+// candidate count into $state/daemon.json (a no-op while no live connection is
 // recorded, or when nothing changed). Nil-safe.
 func (d *directLink) refreshStatus() {
 	if d == nil || d.status == nil {

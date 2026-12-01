@@ -34,8 +34,8 @@ type Config struct {
 	Server   string   // tunn.sh address: "host" or "host:port"
 	SSH      []string // ssh command prefix, e.g. ["ssh", "-i", "key"]
 	CacheDir string   // ~/.cache/tunn.sh — regenerable (the self-updated binary)
-	StateDir string   // ~/.local/state/tunn.sh — durable (host key, daemon pid/log)
-	DataDir  string   // ~/.local/share/tunn.sh — user data (uploads); "" = unset
+	StateDir string   // ~/.local/state/tunn.sh — runtime state (daemon pid/log/status); deletable
+	DataDir  string   // ~/.local/share/tunn.sh — durable user data (host key, uploads); "" = unset
 	Shell    string   // command for plain interactive logins ("" = login shell)
 	Log      io.Writer
 
@@ -97,12 +97,20 @@ func Run(ctx context.Context, cfg Config) error {
 		return err
 	}
 	defer lock.release()
-	// Live runtime state: once we hold the lock we own $state/status.json and
+	// Live runtime state: once we hold the lock we own $state/daemon.json and
 	// remove it on a clean exit, so a stopped daemon leaves no stale file for
 	// Status to misread (it reads the file only while the flock is held).
 	status := newStatusWriter(cfg.StateDir)
 	defer status.remove()
-	hostKey, err := loadOrCreateHostKey(cfg.StateDir)
+	// The host key is the node's long-lived identity — callers pin it in
+	// known_hosts and browsers — so it lives in the durable data dir, not the
+	// state dir: wiping $state (logs, pid, live status) must never destroy
+	// identity. There is no fallback to the state dir: a node with no
+	// resolvable data dir cannot keep an identity, so it refuses to start.
+	if cfg.DataDir == "" {
+		return errors.New("host key: no data dir ($TUNN_DATA, $XDG_DATA_HOME and $HOME all unset)")
+	}
+	hostKey, err := loadOrCreateHostKey(cfg.DataDir)
 	if err != nil {
 		return fmt.Errorf("host key: %w", err)
 	}
