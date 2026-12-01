@@ -16,16 +16,56 @@ import (
 	"tunn.sh/internal/netmon"
 )
 
-// swapNetWatch replaces the node's netmon watcher seam for one test, restoring
-// it on cleanup, and returns the controllable watcher Run will build. Not safe
-// under t.Parallel (it swaps a package var), and no test in this file uses it.
-func swapNetWatch(t *testing.T) *fakeWatch {
+// swapNetWatch installs a controllable netmon subscription seam for one test,
+// restoring it on cleanup, and returns the fan-out fake Run subscribes through.
+// Not safe under t.Parallel (it swaps a package var), and no test in this file
+// uses it.
+func swapNetWatch(t *testing.T) *netmonFake {
 	t.Helper()
-	prev := newNodeNetWatch
-	fw := &fakeWatch{ch: make(chan netmon.Change, 1)}
-	newNodeNetWatch = func() netWatch { return fw }
-	t.Cleanup(func() { newNodeNetWatch = prev })
-	return fw
+	prev := subscribeNetmon
+	f := &netmonFake{}
+	subscribeNetmon = f.subscribe
+	t.Cleanup(func() { subscribeNetmon = prev })
+	return f
+}
+
+// netmonFake stands in for the process-wide shared netmon subscription: each
+// Subscribe call gets its own channel and fire delivers to all of them,
+// mirroring the real per-subscriber fan-out, so a test can drive every consumer
+// of the shared watcher (Run's reconnect sleep, the direct listener's keepalive,
+// a tunnel watcher) deterministically.
+type netmonFake struct {
+	mu   sync.Mutex
+	subs []chan netmon.Change
+}
+
+func (f *netmonFake) subscribe(context.Context) (<-chan netmon.Change, func()) {
+	ch := make(chan netmon.Change, 1)
+	f.mu.Lock()
+	f.subs = append(f.subs, ch)
+	f.mu.Unlock()
+	return ch, func() {}
+}
+
+// fire delivers one change to every current subscriber.
+func (f *netmonFake) fire(r netmon.Reason) {
+	f.mu.Lock()
+	defer f.mu.Unlock()
+	for _, ch := range f.subs {
+		select {
+		case ch <- netmon.Change{Reason: r}:
+		default:
+		}
+	}
+}
+
+// swapSubscribeNetmon installs a controllable netmon subscription seam for one
+// test, restoring it on cleanup. Not safe under t.Parallel (it swaps a package
+// var), and no test that uses it is parallel.
+func swapSubscribeNetmon(fn func(context.Context) (<-chan netmon.Change, func())) func() {
+	prev := subscribeNetmon
+	subscribeNetmon = fn
+	return func() { subscribeNetmon = prev }
 }
 
 // withPingTimeout shrinks netmonPingTimeout for one test and returns the
@@ -103,7 +143,7 @@ func TestRunBackoffWakesOnNetworkChange(t *testing.T) {
 	})
 
 	start := time.Now()
-	fw.ch <- netmon.Change{Reason: netmon.ReasonWake}
+	fw.fire(netmon.ReasonWake)
 	await(t, "Run to retry after the netmon change", func() bool {
 		return atomic.LoadInt32(&attempts) >= 2
 	})
@@ -152,7 +192,7 @@ func TestRunPostDisconnectBackoffWakesOnNetworkChange(t *testing.T) {
 	})
 
 	start := time.Now()
-	fw.ch <- netmon.Change{Reason: netmon.ReasonIface}
+	fw.fire(netmon.ReasonIface)
 	await(t, "Run to retry after the netmon change", func() bool {
 		return atomic.LoadInt32(&attempts) >= 2
 	})
@@ -192,7 +232,7 @@ func TestWatchTunnelKeepsHealthySession(t *testing.T) {
 	}
 	defer psess.Close()
 
-	fw := &fakeWatch{ch: make(chan netmon.Change, 1)}
+	changes := make(chan netmon.Change, 1)
 	log := &lockedBuf{}
 	ctx, cancel := context.WithCancel(context.Background())
 	defer cancel()
@@ -200,10 +240,10 @@ func TestWatchTunnelKeepsHealthySession(t *testing.T) {
 	stopped := make(chan struct{})
 	go func() {
 		defer close(stopped)
-		watchTunnel(ctx, sess, fw, log, func() { t.Error("watchTunnel tore down a healthy tunnel") }, done)
+		watchTunnel(ctx, sess, changes, log, func() { t.Error("watchTunnel tore down a healthy tunnel") }, done)
 	}()
 
-	fw.ch <- netmon.Change{Reason: netmon.ReasonIface}
+	changes <- netmon.Change{Reason: netmon.ReasonIface}
 	// Wait well past the (shrunk) probe timeout: if the session were deemed
 	// dead the watcher would have exited and torn it down by now.
 	time.Sleep(300 * time.Millisecond)
@@ -236,7 +276,7 @@ func TestWatchTunnelTearsDownHungSession(t *testing.T) {
 	}
 	defer sess.Close()
 
-	fw := &fakeWatch{ch: make(chan netmon.Change, 1)}
+	changes := make(chan netmon.Change, 1)
 	log := &lockedBuf{}
 	ctx, cancel := context.WithCancel(context.Background())
 	defer cancel()
@@ -246,7 +286,7 @@ func TestWatchTunnelTearsDownHungSession(t *testing.T) {
 	stopped := make(chan struct{})
 	go func() {
 		defer close(stopped)
-		watchTunnel(ctx, sess, fw, log, func() {
+		watchTunnel(ctx, sess, changes, log, func() {
 			once.Do(func() { close(torn) })
 			sess.Close()
 			bc.Close()
@@ -254,7 +294,7 @@ func TestWatchTunnelTearsDownHungSession(t *testing.T) {
 	}()
 
 	start := time.Now()
-	fw.ch <- netmon.Change{Reason: netmon.ReasonWake}
+	changes <- netmon.Change{Reason: netmon.ReasonWake}
 	select {
 	case <-torn:
 	case <-time.After(3 * time.Second):
@@ -267,6 +307,91 @@ func TestWatchTunnelTearsDownHungSession(t *testing.T) {
 		t.Fatalf("missing the unresponsive-tunnel log line:\n%s", s)
 	}
 	<-stopped
+}
+
+// TestRunReconnectsImmediatelyAfterTunnelTeardown: when watchTunnel tears an
+// unresponsive relay tunnel down after a netmon event, runOnce returns
+// errTunnelNetChanged and Run must reconnect at once — reset the backoff and skip
+// jitterBackoff — instead of sleeping out initialBackoff (10s here).
+func TestRunReconnectsImmediatelyAfterTunnelTeardown(t *testing.T) {
+	t.Setenv(ssh443Env, "off")
+	defer withPingTimeout(t, 50*time.Millisecond)()
+
+	var attempts int32
+	ready := make(chan struct{})
+	// The connect seam stands in for runOnce: the first attempt brings up a live
+	// tunnel that a netmon event leaves half-open, so watchTunnel tears it down
+	// and the attempt returns errTunnelNetChanged — exactly what the real runOnce
+	// returns on a netmon teardown (see TestWatchTunnelTearsDownHungSession). A
+	// second attempt holds a connection until the test cancels.
+	swapRetrySeams(t, 10*time.Second, func(ctx context.Context, _ Config, _ *innerServer, _ *directLink, connected *bool, _ bool) error {
+		if atomic.AddInt32(&attempts, 1) > 1 {
+			*connected = true
+			<-ctx.Done()
+			return ctx.Err()
+		}
+		bc := newBlackhole()
+		sess, err := yamux.Client(bc, yamuxConfig())
+		if err != nil {
+			return err
+		}
+		changes, unsub := subscribeNetmon(ctx)
+		if unsub != nil {
+			defer unsub()
+		}
+		tunnelDone := make(chan struct{})
+		torn := make(chan struct{})
+		var once sync.Once
+		go watchTunnel(ctx, sess, changes, io.Discard, func() {
+			once.Do(func() { close(torn) })
+			sess.Close()
+			bc.Close()
+		}, tunnelDone)
+		close(ready)
+		<-torn
+		close(tunnelDone)
+		return errTunnelNetChanged
+	})
+	fw := swapNetWatch(t)
+
+	log := &lockedBuf{}
+	ctx, cancel := context.WithCancel(context.Background())
+	defer cancel()
+	done := make(chan error, 1)
+	go func() { done <- Run(ctx, retryConfig(t, log)) }()
+
+	// Wait until the first attempt has a live tunnel under watch, then move the
+	// network: only the netmon teardown can end that attempt.
+	await(t, "the first tunnel to come up", func() bool {
+		select {
+		case <-ready:
+			return true
+		default:
+			return false
+		}
+	})
+
+	start := time.Now()
+	fw.fire(netmon.ReasonWake)
+	await(t, "Run to reconnect after the tunnel teardown", func() bool {
+		return atomic.LoadInt32(&attempts) >= 2
+	})
+	if elapsed := time.Since(start); elapsed > 500*time.Millisecond {
+		t.Fatalf("reconnect after a torn-down tunnel took %v, want <500ms (Run slept initialBackoff=10s)", elapsed)
+	}
+	if s := log.String(); !strings.Contains(s, "relay tunnel torn down after a network change; reconnecting now") {
+		t.Fatalf("Run did not log the tunnel-teardown reconnect line:\n%s", s)
+	}
+
+	cancel()
+	select {
+	case err := <-done:
+		if err != nil {
+			t.Fatalf("Run returned %v after cancel, want nil", err)
+		}
+	case <-time.After(5 * time.Second):
+		t.Fatal("Run did not return after cancel")
+	}
 }
 
 // TestWatchTunnelNilWatcherIsInert: with no watcher (a server with the seam

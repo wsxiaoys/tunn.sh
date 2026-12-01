@@ -19,6 +19,7 @@ import (
 	"golang.org/x/crypto/ssh"
 
 	"tunn.sh/internal/diag"
+	"tunn.sh/internal/netmon"
 	"tunn.sh/internal/proto"
 	"tunn.sh/internal/resume"
 	"tunn.sh/internal/webnoise"
@@ -40,11 +41,11 @@ type innerServer struct {
 	// UDP/QUIC), set in Run. A StreamPunch header is handed to it.
 	direct *directLink
 
-	// watch is the process-wide netmon watcher Run installs, so runOnce can
-	// probe a live relay tunnel on a local network change (a sleep/wake or a
-	// Wi-Fi switch) and reconnect at once. nil in a bare unit-test server,
+	// watch is the process-wide netmon change stream Run installs, so runOnce
+	// can probe a live relay tunnel on a local network change (a sleep/wake or
+	// a Wi-Fi switch) and reconnect at once. nil in a bare unit-test server,
 	// where there is nothing to watch.
-	watch netWatch
+	watch <-chan netmon.Change
 
 	// status is the runtime status writer backing $state/daemon.json, set in
 	// Run once the daemon lock is held (nil in a bare unit-test server, so

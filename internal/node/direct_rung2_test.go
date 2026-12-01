@@ -416,13 +416,6 @@ func TestClassifyNonQUIC(t *testing.T) {
 	}
 }
 
-// fakeWatch is a controllable netWatch: the test pushes change events.
-type fakeWatch struct{ ch chan netmon.Change }
-
-func (f *fakeWatch) Changes() <-chan netmon.Change { return f.ch }
-func (f *fakeWatch) Start(context.Context)         {}
-func (f *fakeWatch) Stop()                         {}
-
 // TestNetmonPublishesCandidates proves a netmon change (an interface switch or
 // a wake) republishes the node's candidates immediately, without waiting for the
 // stunKeepalive tick (25s): the LAN host candidates are what a subnet move
@@ -435,8 +428,11 @@ func TestNetmonPublishesCandidates(t *testing.T) {
 	}
 	defer dl.Close()
 
-	fw := &fakeWatch{ch: make(chan netmon.Change, 1)}
-	dl.newWatch = func() netWatch { return fw }
+	changes := make(chan netmon.Change, 1)
+	restore := swapSubscribeNetmon(func(context.Context) (<-chan netmon.Change, func()) {
+		return changes, func() {}
+	})
+	defer restore()
 
 	nodeSide, peerSide := net.Pipe()
 	dl.setControl(proto.NewConn(nodeSide))
@@ -446,7 +442,7 @@ func TestNetmonPublishesCandidates(t *testing.T) {
 	defer cancel()
 	go dl.keepaliveLoop(ctx)
 
-	fw.ch <- netmon.Change{Reason: netmon.ReasonIface}
+	changes <- netmon.Change{Reason: netmon.ReasonIface}
 
 	// The refresh must arrive promptly (a 2s deadline is far below the 25s
 	// keepalive tick, so a passing read can only come from the netmon path).

@@ -19,6 +19,7 @@ import (
 	"runtime"
 	"strings"
 	"sync"
+	"sync/atomic"
 	"syscall"
 	"time"
 
@@ -153,14 +154,13 @@ func Run(ctx context.Context, cfg Config) error {
 	// Watch local network changes and host sleep/wake for the whole process, so
 	// a laptop that wakes or switches Wi-Fi recovers at once: the backoff sleeps
 	// below wake on an event, and a live tunnel is probed for liveness instead
-	// of waiting out OpenSSH's ServerAlive (up to 45s). A nil watcher (a test
-	// that disables the seam) leaves both paths at their plain ctx/timeout.
-	watch := newNodeNetWatch()
-	if watch != nil {
-		watch.Start(ctx)
-		defer watch.Stop()
+	// of waiting out OpenSSH's ServerAlive (up to 45s). A nil change stream (a
+	// test that disables the seam) leaves both paths at their plain ctx/timeout.
+	changes, unsubNetmon := subscribeNetmon(ctx)
+	if unsubNetmon != nil {
+		defer unsubNetmon()
 	}
-	srv.watch = watch
+	srv.watch = changes
 
 	connected := false
 	backoff := initialBackoff
@@ -175,6 +175,15 @@ func Run(ctx context.Context, cfg Config) error {
 		err := connectOnce(ctx, cfg, srv, direct, &connected, useFallback)
 		if ctx.Err() != nil {
 			return nil
+		}
+		if errors.Is(err, errTunnelNetChanged) {
+			// watchTunnel tore the relay tunnel down because a netmon event
+			// (a wake or an interface switch) left it half-open. It is a
+			// deliberate teardown, not a relay outage: reset the backoff and
+			// reconnect at once instead of sleeping out the disconnect timer.
+			fmt.Fprintf(cfg.Log, "tunn.sh: relay tunnel torn down after a network change; reconnecting now\n")
+			backoff = initialBackoff
+			continue
 		}
 		var fatal *FatalError
 		if errors.As(err, &fatal) {
@@ -209,7 +218,7 @@ func Run(ctx context.Context, cfg Config) error {
 			select {
 			case <-ctx.Done():
 				return nil
-			case ch := <-watchChanges(watch):
+			case ch := <-watchChanges(changes):
 				// The network came back (a wake from sleep, a Wi-Fi
 				// switch): retry at once with a fresh backoff rather
 				// than waiting out the rest of the timer.
@@ -240,7 +249,7 @@ func Run(ctx context.Context, cfg Config) error {
 		select {
 		case <-ctx.Done():
 			return nil
-		case ch := <-watchChanges(watch):
+		case ch := <-watchChanges(changes):
 			fmt.Fprintf(cfg.Log, "tunn.sh: network changed (%s); reconnecting now\n", ch.Reason)
 			backoff = initialBackoff
 		case <-time.After(jitterBackoff(backoff)):
@@ -266,12 +275,13 @@ var initialBackoff = time.Second
 // without a live relay.
 var connectOnce = runOnce
 
-// newNodeNetWatch builds this process's network watcher (internal/netmon),
-// which reports a local interface change (a Wi-Fi↔5G roam, a link coming up) or
-// a host wake from sleep within one ~2s poll. A variable so a test can
-// substitute a controllable source of events — or nil, which keeps the plain
-// ctx/timeout behaviour.
-var newNodeNetWatch = func() netWatch { return netmon.New(netmon.Config{}) }
+// subscribeNetmon returns this process's shared netmon change stream
+// (internal/netmon), which reports a local interface change (a Wi-Fi↔5G roam, a
+// link coming up) or a host wake from sleep within one ~2s poll. Every consumer
+// in the process shares one poll loop through netmon.Subscribe; a test replaces
+// this seam to drive a controllable source of events — or a nil channel, which
+// keeps the plain ctx/timeout behaviour.
+var subscribeNetmon = netmon.Subscribe
 
 // netmonPingTimeout bounds the liveness probe a network change triggers on the
 // live relay tunnel. A package var so tests can shrink it.
@@ -287,15 +297,18 @@ func jitterBackoff(d time.Duration) time.Duration {
 	return time.Duration(float64(d) * (0.8 + 0.4*rand.Float64()))
 }
 
-// watchChanges is the watcher's change channel, or a nil channel — which blocks
-// forever in a select — when there is no watcher, so a test that disables the
-// seam keeps the plain ctx/timeout select.
-func watchChanges(w netWatch) <-chan netmon.Change {
-	if w == nil {
-		return nil
-	}
-	return w.Changes()
+// watchChanges returns the change channel, or a nil channel — which blocks
+// forever in a select — when there is none, so a test that disables the seam
+// keeps the plain ctx/timeout select.
+func watchChanges(changes <-chan netmon.Change) <-chan netmon.Change {
+	return changes
 }
+
+// errTunnelNetChanged is returned by runOnce when watchTunnel tore the live
+// relay tunnel down because a netmon event (a host wake or an interface switch)
+// left it half-open. Run treats it like a deliberate teardown — reset the
+// backoff and reconnect at once — rather than a relay outage to back off from.
+var errTunnelNetChanged = errors.New("relay tunnel torn down after a network change")
 
 // probeSession reports whether the yamux session answers a Ping within
 // netmonPingTimeout. A half-open SSH pipe — a laptop that slept, or a Wi-Fi
@@ -316,10 +329,10 @@ func probeSession(sess *yamux.Session) bool {
 // each netmon event it pings the session: a tunnel that answers is left
 // undisturbed (a roam the relay leg already rode out), one that does not is
 // torn down via teardown, so runOnce returns at once and Run reconnects
-// immediately instead of waiting out ServerAlive. done ends the watcher when
-// runOnce returns for any other reason.
-func watchTunnel(ctx context.Context, sess *yamux.Session, w netWatch, log io.Writer, teardown func(), done <-chan struct{}) {
-	changes := watchChanges(w)
+// immediately instead of waiting out ServerAlive. changes is the shared netmon
+// change stream (nil disables the watcher); done ends the watcher when runOnce
+// returns for any other reason.
+func watchTunnel(ctx context.Context, sess *yamux.Session, changes <-chan netmon.Change, log io.Writer, teardown func(), done <-chan struct{}) {
 	if changes == nil {
 		return
 	}
@@ -447,10 +460,14 @@ func runOnce(ctx context.Context, cfg Config, srv *innerServer, direct *directLi
 	// stops answering is torn down at once — the yamux session closed and the
 	// ssh child killed — so this function returns and Run reconnects
 	// immediately, instead of the node serving nothing on a half-open socket
-	// until OpenSSH's ServerAlive fires 45s later.
+	// until OpenSSH's ServerAlive fires 45s later. netChanged marks that the
+	// teardown was this watcher's doing, so the sentinel below lets Run skip
+	// the reconnect backoff.
 	tunnelDone := make(chan struct{})
 	defer close(tunnelDone)
+	var netChanged atomic.Bool
 	go watchTunnel(ctx, sess, srv.watch, cfg.Log, func() {
+		netChanged.Store(true)
 		_ = conn.Close()
 		_ = sess.Close()
 	}, tunnelDone)
@@ -462,10 +479,16 @@ func runOnce(ctx context.Context, cfg Config, srv *innerServer, direct *directLi
 
 	select {
 	case err := <-result:
+		if netChanged.Load() {
+			return errTunnelNetChanged
+		}
 		return err
 	case err := <-waitErr:
 		// ssh exited (network / auth failure, or the server hung up).
 		sess.Close()
+		if netChanged.Load() {
+			return errTunnelNetChanged
+		}
 		select {
 		case herr := <-result:
 			if herr != nil {

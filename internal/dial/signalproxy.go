@@ -365,17 +365,11 @@ var ErrSignalIdle = errors.New("signal: idle timeout")
 // transparently respawns a fresh proxy.
 var ErrSignalNetChanged = errors.New("signal: network changed")
 
-// signalNetWatch is the slice of netmon.Watcher the signal proxy drives, so a
-// test can substitute a controllable source of change events.
-type signalNetWatch interface {
-	Start(ctx context.Context)
-	Stop()
-	Changes() <-chan netmon.Change
-}
-
-// newSignalNetWatch builds the network watcher for the proxy. It is a var so a
-// test can inject a controllable watcher.
-var newSignalNetWatch = func() signalNetWatch { return netmon.New(netmon.Config{}) }
+// subscribeNetmon returns the process-wide shared netmon change stream: every
+// consumer in the process (the node daemon's tunnel watcher and candidate
+// keepalive, the web pool, this persistent signal proxy) shares one poll loop. A
+// var so a test can inject a controllable source of change events.
+var subscribeNetmon = netmon.Subscribe
 
 // RunSignalProxy runs the `tunn _signal` proxy: it binds the Unix socket
 // immediately (so a caller can connect within milliseconds), starts one
@@ -418,7 +412,11 @@ func RunSignalProxy(ctx context.Context, cfg SignalProxyConfig) error {
 		ln.Close()
 		return err
 	}
-	err = serveSignalMux(ctx, ln, up, cfg.Idle, newSignalNetWatch())
+	changes, unsubNetmon := subscribeNetmon(ctx)
+	if unsubNetmon != nil {
+		defer unsubNetmon()
+	}
+	err = serveSignalMux(ctx, ln, up, cfg.Idle, changes)
 	// The upstream ssh is our child: reap it (killing it via up.Close if it is
 	// still running) so the proxy process exits promptly.
 	go func() { _ = cmd.Wait() }()
@@ -596,10 +594,11 @@ type signalMux struct {
 }
 
 // serveSignalMux serves ln, multiplexing each accepted connection's requests
-// onto up, until the upstream ends, ctx is done, the idle timer fires, or watch
-// reports a network change (a host wake or an interface switch). A nil watch
-// disables the network-change teardown. It does not remove any socket file.
-func serveSignalMux(ctx context.Context, ln net.Listener, up signalUpstream, idle time.Duration, watch signalNetWatch) error {
+// onto up, until the upstream ends, ctx is done, the idle timer fires, or a
+// netmon event arrives on changes (a host wake or an interface switch). A nil
+// changes disables the network-change teardown. It does not remove any socket
+// file.
+func serveSignalMux(ctx context.Context, ln net.Listener, up signalUpstream, idle time.Duration, changes <-chan netmon.Change) error {
 	if idle == 0 {
 		idle = SignalIdleDefault
 	}
@@ -613,12 +612,6 @@ func serveSignalMux(ctx context.Context, ln net.Listener, up signalUpstream, idl
 	}
 	if idle > 0 {
 		p.armIdle()
-	}
-	var changes <-chan netmon.Change
-	if watch != nil {
-		watch.Start(ctx)
-		defer watch.Stop()
-		changes = watch.Changes()
 	}
 	go p.readLoop()
 	go p.acceptLoop()
