@@ -219,5 +219,141 @@ void main() {
         isNull,
       );
     });
+
+    test('uses the fallback URL when the failure carries none', () {
+      // A provisional failure arrives with an empty URL; the tab's own address
+      // stands in, so the hint still names the node the user asked for.
+      final hint = browserLoadErrorHint(
+        const BrowserLoadError(
+          url: '',
+          code: browserCannotConnectToHostErrorCode,
+          message: 'Could not connect to the server.',
+        ),
+        offline,
+        fallbackUrl: 'http://gpu.tunn:3000',
+      );
+      expect(hint, contains('gpu'));
+      expect(hint, contains('offline'));
+    });
+
+    test('still gives no hint without a URL or a fallback', () {
+      expect(
+        browserLoadErrorHint(
+          const BrowserLoadError(
+            url: '',
+            code: browserCannotConnectToHostErrorCode,
+            message: 'x',
+          ),
+          offline,
+        ),
+        isNull,
+      );
+    });
+  });
+
+  group('browserLoadErrorTitle', () {
+    const nodes = [
+      RoomNode(name: 'gpu', online: false),
+      RoomNode(name: 'laptop', online: true),
+    ];
+
+    test('names a room node the room reports as offline', () {
+      expect(
+        browserLoadErrorTitle(
+          const BrowserLoadError(
+            url: 'http://gpu.tunn:3000',
+            code: browserCannotConnectToHostErrorCode,
+            message: 'Could not connect to the server.',
+          ),
+          nodes,
+        ),
+        'gpu is offline',
+      );
+    });
+
+    test('names an unknown node as offline too', () {
+      expect(
+        browserLoadErrorTitle(
+          const BrowserLoadError(
+            url: 'http://ghost.tunn:3000',
+            code: browserCannotConnectToHostErrorCode,
+            message: 'x',
+          ),
+          nodes,
+        ),
+        'ghost is offline',
+      );
+    });
+
+    test('falls back to the tab URL when the failure carries none', () {
+      expect(
+        browserLoadErrorTitle(
+          const BrowserLoadError(
+            url: '',
+            code: browserCannotConnectToHostErrorCode,
+            message: 'x',
+          ),
+          nodes,
+          fallbackUrl: 'http://gpu.tunn:3000',
+        ),
+        'gpu is offline',
+      );
+    });
+
+    test('reaches the host for a plain host', () {
+      expect(
+        browserLoadErrorTitle(
+          const BrowserLoadError(
+            url: 'http://example.com:9999',
+            code: browserCannotConnectToHostErrorCode,
+            message: 'x',
+          ),
+          nodes,
+        ),
+        "Can't reach example.com",
+      );
+    });
+
+    test('reaches the host for an online node that refused', () {
+      expect(
+        browserLoadErrorTitle(
+          const BrowserLoadError(
+            url: 'http://laptop.tunn:8080',
+            code: browserCannotConnectToHostErrorCode,
+            message: 'x',
+          ),
+          nodes,
+        ),
+        "Can't reach laptop.tunn",
+      );
+    });
+
+    test('is generic when no host can be extracted', () {
+      expect(
+        browserLoadErrorTitle(
+          const BrowserLoadError(url: '', code: -1004, message: 'x'),
+          nodes,
+        ),
+        "Can't load this page",
+      );
+    });
+  });
+
+  group('browserOfflineNodeName', () {
+    const nodes = [
+      RoomNode(name: 'gpu', online: false),
+      RoomNode(name: 'laptop', online: true),
+    ];
+
+    test('is null for an online node, a non-node host, and a blank URL', () {
+      expect(browserOfflineNodeName('http://laptop.tunn:8080', nodes), isNull);
+      expect(browserOfflineNodeName('http://example.com', nodes), isNull);
+      expect(browserOfflineNodeName('', nodes), isNull);
+    });
+
+    test('names an offline or unknown node', () {
+      expect(browserOfflineNodeName('http://gpu.tunn:3000', nodes), 'gpu');
+      expect(browserOfflineNodeName('http://ghost.tunn:3000', nodes), 'ghost');
+    });
   });
 }

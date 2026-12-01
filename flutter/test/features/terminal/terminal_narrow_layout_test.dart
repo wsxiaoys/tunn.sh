@@ -100,10 +100,27 @@ void main() {
     expect(find.text('Ctrl'), findsOneWidget);
     expect(find.text('Esc'), findsOneWidget);
     expect(find.text('Tab'), findsOneWidget);
-    expect(find.byIcon(Icons.keyboard_arrow_up_rounded), findsOneWidget);
-    expect(find.byIcon(Icons.keyboard_arrow_down_rounded), findsOneWidget);
-    expect(find.byIcon(Icons.keyboard_arrow_left_rounded), findsOneWidget);
-    expect(find.byIcon(Icons.keyboard_arrow_right_rounded), findsOneWidget);
+
+    // Arrows are pinned inside the drawer, so they only appear once it opens.
+    expect(find.byKey(keyboardBarArrowsKey), findsNothing);
+    await tester.tap(find.byKey(keyboardBarToggleKey));
+    await tester.pumpAndSettle();
+
+    expect(tester.takeException(), isNull);
+    final arrows = find.byKey(keyboardBarArrowsKey);
+    expect(arrows, findsOneWidget);
+    for (final icon in const [
+      Icons.keyboard_arrow_up_rounded,
+      Icons.keyboard_arrow_down_rounded,
+      Icons.keyboard_arrow_left_rounded,
+      Icons.keyboard_arrow_right_rounded,
+    ]) {
+      expect(
+        find.descendant(of: arrows, matching: find.byIcon(icon)),
+        findsOneWidget,
+        reason: '$icon',
+      );
+    }
   });
 
   testWidgets('keyboard bar keeps its controls with a soft-keyboard inset', (

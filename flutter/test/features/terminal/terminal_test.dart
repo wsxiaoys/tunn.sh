@@ -154,7 +154,14 @@ void main() {
         ),
       );
 
-      final key = find.byIcon(Icons.keyboard_arrow_down_rounded);
+      final key = find.descendant(
+        of: find.byKey(keyboardBarArrowsKey),
+        matching: find.byIcon(Icons.keyboard_arrow_down_rounded),
+      );
+      // The arrows sit in the drawer's pinned pad, revealed by the chevron.
+      await tester.tap(find.byKey(keyboardBarToggleKey));
+      await tester.pumpAndSettle();
+
       final gesture = await tester.press(key);
 
       expect(controller.sentKeys, isEmpty);
@@ -534,15 +541,14 @@ void main() {
       await tester.tap(find.text('Herdr'));
       await tester.pumpAndSettle();
 
-      // The curated herdr set, exactly one tile per label.
+      // The curated herdr set, exactly one tile per label. The low-value
+      // mobile Zoom / Scrollback actions are trimmed out.
       for (final label in const [
         'Prev tab',
         'Next tab',
         'New tab',
         'Workspaces',
         'Goto',
-        'Zoom',
-        'Scrollback',
       ]) {
         expect(find.text(label), findsOneWidget, reason: label);
       }
@@ -553,6 +559,8 @@ void main() {
         'Toggle sidebar',
         'Pane left',
         'Send prefix',
+        'Zoom',
+        'Scrollback',
       ]) {
         expect(find.text(dropped), findsNothing, reason: dropped);
       }
@@ -829,7 +837,9 @@ void main() {
       expect(controller.sentKeys, isEmpty);
     });
 
-    testWidgets('muxer key enters and exits scroll mode', (tester) async {
+    testWidgets('muxer key in scroll mode exits with the exit sequence', (
+      tester,
+    ) async {
       tester.view.physicalSize = const Size(390, 844);
       tester.view.devicePixelRatio = 1.0;
       addTearDown(tester.view.reset);
@@ -840,29 +850,10 @@ void main() {
       addTearDown(focusNode.dispose);
       addTearDown(controller.dispose);
 
-      // Normal mode: the Scrollback tile enters scroll mode.
-      await tester.pumpWidget(
-        muxerBar(
-          controller,
-          focusNode,
-          TerminalMuxer.tmux,
-          onEnter: () => entered = true,
-          onExit: () => exited = true,
-        ),
-      );
-      await tester.tap(find.text('Tmux'));
-      await tester.pumpAndSettle();
-      await tester.tap(find.text('Scrollback'));
-      await tester.pumpAndSettle();
-      expect(controller.sentControlKeys, [TerminalKey.keyB]);
-      expect(controller.sentText, ['[']);
-      expect(entered, isTrue);
-      expect(find.byKey(muxerPopoverKey), findsNothing);
-
-      controller.sentControlKeys.clear();
-      controller.sentText.clear();
-
-      // Scroll mode: tapping the key exits with the muxer's exit sequence.
+      // Scroll mode: the muxer key is a highlighted exit button that sends the
+      // muxer's scroll-exit sequence and leaves scroll mode. (The mobile popover
+      // no longer offers a Scrollback tile, so entry is not driven from here;
+      // the scroll-mode plumbing is still exercised.)
       await tester.pumpWidget(
         muxerBar(
           controller,
@@ -876,6 +867,7 @@ void main() {
       await tester.tap(find.text('Tmux'));
       await tester.pump();
       expect(controller.sentText, ['q']);
+      expect(entered, isFalse);
       expect(exited, isTrue);
       expect(find.byKey(muxerPopoverKey), findsNothing);
     });

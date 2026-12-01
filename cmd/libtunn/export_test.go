@@ -77,8 +77,8 @@ func TestSocksStartReplyShape(t *testing.T) {
 	if got := decodeReply(t, socksUpdateNodes(addr, "")); got["ok"] != true {
 		t.Fatalf("update_nodes(empty) = %v, want ok", got)
 	}
-	if got := decodeReply(t, socksReset(addr)); got["ok"] != true {
-		t.Fatalf("reset = %v, want ok", got)
+	if got := decodeReply(t, socksReset(addr)); got["ok"] != true || got["addr"] != addr {
+		t.Fatalf("reset = %v, want ok with addr %q", got, addr)
 	}
 
 	// stop is idempotent, and a stopped proxy is unknown to every verb.

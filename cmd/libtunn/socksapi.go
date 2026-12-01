@@ -84,15 +84,32 @@ func socksUpdateNodes(addr, nodesJSON string) string {
 	return okJSON()
 }
 
-// socksReset drops the proxy's pooled node connections while keeping its
-// listener serving.
+// socksReset drops the proxy's pooled node connections, closes its stale
+// loopback connections, and re-binds its listener, rendering the reply the C API
+// returns:
+//
+//	{"ok":true,"addr":"127.0.0.1:54321"}   the address in effect afterwards
+//	{"error":"..."}                        on failure
+//
+// The address is normally the same one the proxy was registered under; when the
+// port could not be rebound, it is a fresh one, and the registry key is moved so
+// every later verb (and stop) still finds the proxy.
 func socksReset(addr string) string {
-	srv := lookupSocks(addr)
+	socksMu.Lock()
+	defer socksMu.Unlock()
+	srv := socksServers[addr]
 	if srv == nil {
 		return errorJSON(errUnknownSocks)
 	}
-	srv.Reset()
-	return okJSON()
+	newAddr, err := srv.Reset()
+	if err != nil {
+		return errorJSON(err)
+	}
+	if newAddr != addr {
+		delete(socksServers, addr)
+		socksServers[newAddr] = srv
+	}
+	return jsonString(map[string]any{"ok": true, "addr": newAddr})
 }
 
 // socksStop closes the proxy and drops it from the registry. It is idempotent.

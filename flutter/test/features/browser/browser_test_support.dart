@@ -1,6 +1,7 @@
 import 'dart:async';
 
 import 'package:conduit/core/storage/local_kv_store.dart';
+import 'package:conduit/features/browser/data/browser_storage_repository.dart';
 import 'package:conduit/features/browser/data/tunn_socks_proxy.dart';
 import 'package:conduit/features/browser/presentation/native_browser_view.dart';
 import 'package:flutter/foundation.dart';
@@ -45,6 +46,15 @@ class FakeBrowserWebViewDriver implements BrowserWebViewDriver {
   final ValueNotifier<BrowserLoadError?> error =
       ValueNotifier<BrowserLoadError?>(null);
 
+  @override
+  final ValueNotifier<DetectedWebAppManifest?> detectedManifest =
+      ValueNotifier<DetectedWebAppManifest?>(null);
+
+  /// Reports a detected Web App Manifest (or null to clear it), as the native
+  /// view would after a page finishes loading.
+  void emitDetectedManifest(DetectedWebAppManifest? manifest) =>
+      detectedManifest.value = manifest;
+
   final StreamController<String> _openNewTab =
       StreamController<String>.broadcast();
 
@@ -83,6 +93,20 @@ class FakeBrowserWebViewDriver implements BrowserWebViewDriver {
   final List<double> pageZooms = <double>[];
 
   int siteDataClears = 0;
+
+  /// Each `updateProxy` call, as `(host, port, user, password)`.
+  final List<(String, int, String, String)> proxyUpdates =
+      <(String, int, String, String)>[];
+
+  @override
+  Future<void> updateProxy({
+    required String host,
+    required int port,
+    required String user,
+    required String password,
+  }) async {
+    proxyUpdates.add((host, port, user, password));
+  }
 
   @override
   Future<void> loadUrl(String url) async {
@@ -141,6 +165,7 @@ class FakeBrowserWebViewDriver implements BrowserWebViewDriver {
     _chromeCollapsed.close();
     navigation.dispose();
     error.dispose();
+    detectedManifest.dispose();
   }
 }
 

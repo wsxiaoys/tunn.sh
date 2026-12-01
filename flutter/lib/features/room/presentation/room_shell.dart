@@ -123,18 +123,27 @@ class _RoomShellState extends State<RoomShell> with WidgetsBindingObserver {
     }
   }
 
-  /// Drops the proxy's pooled node connections on a foreground resume. A no-op
-  /// when the proxy is not running; a bridge error is ignored (the next request
-  /// re-dials anyway).
+  /// Re-establishes the proxy on a foreground resume: drops its pooled node
+  /// connections and stale loopback connections, and re-binds its listener (iOS
+  /// reclaimed a suspended process's listening socket). When the engine could
+  /// not reuse the loopback port, every live tab is re-pointed at the new one;
+  /// when the proxy is not running this is a no-op, and a bridge error is ignored
+  /// (the next request re-dials anyway).
   void _resetSocksPool() {
     final proxy = widget.socksProxy;
     if (proxy == null || !proxy.isRunning) {
       return;
     }
+    final before = proxy.endpoint!.addr;
+    final TunnSocksEndpoint endpoint;
     try {
-      proxy.reset();
+      endpoint = proxy.reset();
     } catch (_) {
       // Not fatal: the pooled sockets will be replaced on the next request.
+      return;
+    }
+    if (endpoint.addr != before) {
+      unawaited(_browserWorkspace.updateProxyEndpoint(endpoint));
     }
   }
 
@@ -318,7 +327,7 @@ class _RoomShellState extends State<RoomShell> with WidgetsBindingObserver {
   /// Back returns straight to the terminal.
   void _openTerminalUrl(String url) {
     _browserWorkspace.newTab(url: url);
-    unawaited(_openBrowser());
+    unawaited(_openBrowser(showHome: false));
   }
 
   /// Opens the in-app demo: the ordinary terminal screen running the bundled,
@@ -342,7 +351,7 @@ class _RoomShellState extends State<RoomShell> with WidgetsBindingObserver {
   /// Opens the room-wide Browser, starting the room's SOCKS5 proxy lazily. The
   /// tabs belong to the shell, so popping the page keeps every tab (and its
   /// `WKWebView`) alive.
-  Future<void> _openBrowser() async {
+  Future<void> _openBrowser({bool showHome = true}) async {
     if (_browserPageOpen) return;
     _browserPageOpen = true;
     unawaited(_browserWorkspace.ensureProxy());
@@ -352,6 +361,7 @@ class _RoomShellState extends State<RoomShell> with WidgetsBindingObserver {
           workspace: _browserWorkspace,
           roomController: widget.roomController,
           palette: widget.themeController.palette,
+          initialShowHome: showHome,
         ),
       ),
     );

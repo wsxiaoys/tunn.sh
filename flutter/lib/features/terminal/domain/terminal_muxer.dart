@@ -116,17 +116,6 @@ const _tmuxActions = <MuxerAction>[
     icon: Icons.view_list_rounded,
     steps: [MuxerTextStep('w')],
   ),
-  MuxerAction(
-    label: 'Zoom',
-    icon: Icons.zoom_out_map_rounded,
-    steps: [MuxerTextStep('z')],
-  ),
-  MuxerAction(
-    label: 'Scrollback',
-    icon: Icons.swap_vert_rounded,
-    steps: [MuxerTextStep('[')],
-    entersScrollMode: true,
-  ),
 ];
 
 const _herdrActions = <MuxerAction>[
@@ -155,17 +144,6 @@ const _herdrActions = <MuxerAction>[
     icon: Icons.arrow_forward_rounded,
     steps: [MuxerTextStep('g')],
   ),
-  MuxerAction(
-    label: 'Zoom',
-    icon: Icons.zoom_out_map_rounded,
-    steps: [MuxerTextStep('z')],
-  ),
-  MuxerAction(
-    label: 'Scrollback',
-    icon: Icons.swap_vert_rounded,
-    steps: [MuxerTextStep('[')],
-    entersScrollMode: true,
-  ),
 ];
 
 const _screenActions = <MuxerAction>[
@@ -189,12 +167,6 @@ const _screenActions = <MuxerAction>[
     icon: Icons.view_list_rounded,
     steps: [MuxerTextStep('"')],
   ),
-  MuxerAction(
-    label: 'Scrollback',
-    icon: Icons.swap_vert_rounded,
-    steps: [MuxerTextStep('[')],
-    entersScrollMode: true,
-  ),
 ];
 
 const _zellijActions = <MuxerAction>[
@@ -217,12 +189,6 @@ const _zellijActions = <MuxerAction>[
     label: 'Fullscreen',
     icon: Icons.fullscreen_rounded,
     steps: [MuxerControlShot(TerminalKey.keyP), MuxerTextStep('f')],
-  ),
-  MuxerAction(
-    label: 'Scrollback',
-    icon: Icons.swap_vert_rounded,
-    steps: [MuxerControlShot(TerminalKey.keyS)],
-    entersScrollMode: true,
   ),
 ];
 

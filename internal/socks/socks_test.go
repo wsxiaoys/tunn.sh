@@ -682,8 +682,9 @@ func TestUpdateNodes(t *testing.T) {
 	}
 }
 
-// TestResetKeepsListener: Reset drops the pooled clients but leaves the
-// 127.0.0.1 listener serving, so a foreground resume just redials.
+// TestResetKeepsListener: Reset drops the pooled clients, re-binds the
+// listener, and reports the same address when the old port is free, so a
+// foreground resume just redials on the web view's configured proxy.
 func TestResetKeepsListener(t *testing.T) {
 	signer := testSigner(t)
 	echo := startEcho(t)
@@ -704,7 +705,13 @@ func TestResetKeepsListener(t *testing.T) {
 	addr := s.Addr()
 	echoVia(t, s, "laptop.tunn", port, "before reset\n")
 
-	s.Reset()
+	got, err := s.Reset()
+	if err != nil {
+		t.Fatalf("Reset: %v", err)
+	}
+	if got != addr {
+		t.Fatalf("Reset reused %s, want %s", got, addr)
+	}
 	if s.Addr() != addr {
 		t.Fatalf("addr changed across Reset: %s -> %s", addr, s.Addr())
 	}
@@ -712,6 +719,119 @@ func TestResetKeepsListener(t *testing.T) {
 	echoVia(t, s, "laptop.tunn", port, "after reset\n")
 	if got := ft.dialsDone(); got != 2 {
 		t.Fatalf("node dials after Reset = %d, want 2", got)
+	}
+}
+
+// TestResetRebindsReclaimedListener: iOS reclaims a suspended process's
+// listening socket, so the accept loop dies and the loopback port goes dead.
+// Reset must close the stale connections and re-listen on the same port, or the
+// browser keeps dialing nothing.
+func TestResetRebindsReclaimedListener(t *testing.T) {
+	signer := testSigner(t)
+	echo := startEcho(t)
+	_, portStr, _ := net.SplitHostPort(echo)
+	port, _ := strconv.Atoi(portStr)
+
+	fn := startFakeNode(t, signer.PublicKey())
+	ft := routeRelay(t, fn.addr)
+	s, err := Start(Config{
+		Relay: "127.0.0.1:2222", User: "tunn", Signer: signer,
+		Nodes: []NodeEntry{{Name: "laptop", HostKey: fn.hostKeyLine}},
+	})
+	if err != nil {
+		t.Fatalf("Start: %v", err)
+	}
+	defer func() { _ = s.Close() }()
+
+	addr := s.Addr()
+	echoVia(t, s, "laptop.tunn", port, "before the reclaim\n")
+
+	// The reclaim: the listening socket is gone and the accept loop has exited,
+	// exactly as a backgrounded app's listener is torn down.
+	s.lnMu.Lock()
+	_ = s.ln.Close()
+	s.lnMu.Unlock()
+
+	got, err := s.Reset()
+	if err != nil {
+		t.Fatalf("Reset: %v", err)
+	}
+	if got != addr {
+		t.Fatalf("Reset bound %s, want the reclaimed port %s reused", got, addr)
+	}
+	if s.Addr() != addr {
+		t.Fatalf("Addr = %s, want %s", s.Addr(), addr)
+	}
+	// It serves new requests on the port the web view is bound to.
+	echoVia(t, s, "laptop.tunn", port, "after the reclaim\n")
+	if got := ft.dialsDone(); got != 2 {
+		t.Fatalf("node dials after Reset = %d, want 2 (redialed)", got)
+	}
+}
+
+// TestResetFallsBackToFreshPort: when the reclaimed port cannot be rebound (a
+// local process grabbed it), Reset binds a fresh ephemeral port and reports it,
+// so the caller can re-point the web view instead of dialing a dead address.
+func TestResetFallsBackToFreshPort(t *testing.T) {
+	signer := testSigner(t)
+	echo := startEcho(t)
+	_, portStr, _ := net.SplitHostPort(echo)
+	port, _ := strconv.Atoi(portStr)
+
+	fn := startFakeNode(t, signer.PublicKey())
+	routeRelay(t, fn.addr)
+	s, err := Start(Config{
+		Relay: "127.0.0.1:2222", User: "tunn", Signer: signer,
+		Nodes: []NodeEntry{{Name: "laptop", HostKey: fn.hostKeyLine}},
+	})
+	if err != nil {
+		t.Fatalf("Start: %v", err)
+	}
+	defer func() { _ = s.Close() }()
+
+	addr := s.Addr()
+	// Reclaim the listener, then hold its port so it cannot be rebound.
+	s.lnMu.Lock()
+	_ = s.ln.Close()
+	s.lnMu.Unlock()
+	blocker, err := net.Listen("tcp", addr)
+	if err != nil {
+		t.Fatalf("occupy %s: %v", addr, err)
+	}
+	defer func() { _ = blocker.Close() }()
+
+	got, err := s.Reset()
+	if err != nil {
+		t.Fatalf("Reset: %v", err)
+	}
+	if got == addr {
+		t.Fatalf("Reset kept the occupied port %s", addr)
+	}
+	if !strings.HasPrefix(got, "127.0.0.1:") {
+		t.Fatalf("Reset bound %q, want a 127.0.0.1 listener", got)
+	}
+	if s.Addr() != got {
+		t.Fatalf("Addr = %s, want the bound %s", s.Addr(), got)
+	}
+	echoVia(t, s, "laptop.tunn", port, "on the fresh port\n")
+}
+
+// TestResetAfterCloseDoesNotRelisten: a Reset that races Close must not leave a
+// listener behind — the server is gone, so it reports an error and nothing is
+// listening.
+func TestResetAfterCloseDoesNotRelisten(t *testing.T) {
+	s := startSocks(t, testSigner(t), nil)
+	addr := s.Addr()
+	if err := s.Close(); err != nil {
+		t.Fatalf("Close: %v", err)
+	}
+
+	if _, err := s.Reset(); err == nil {
+		t.Fatal("Reset after Close returned no error")
+	}
+	if c, err := net.Dial("tcp", addr); err == nil {
+		_ = c.Close()
+		t.Fatal("Reset after Close left a listening socket")
 	}
 }
 

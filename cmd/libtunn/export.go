@@ -117,11 +117,17 @@ func tunn_socks_update_nodes(cAddr, cNodesJSON *C.char) *C.char {
 	return C.CString(socksUpdateNodes(C.GoString(cAddr), C.GoString(cNodesJSON)))
 }
 
-// tunn_socks_reset drops the proxy's pooled node connections while keeping its
-// 127.0.0.1 listener serving, so an app returning to the foreground keeps the
-// address its browser is configured with and redials on the next request. It
-// returns {"ok":true} or {"error":"..."}. The caller owns the returned string
-// and frees it with tunn_dial_free.
+// tunn_socks_reset drops the proxy's pooled node connections, closes its stale
+// loopback connections, and re-binds its 127.0.0.1 listener, so an app returning
+// to the foreground (whose suspended process had its listening socket reclaimed)
+// serves again. It returns the loopback address in effect afterwards:
+//
+//	{"ok":true,"addr":"127.0.0.1:54321"}   on success
+//	{"error":"..."}                        on failure
+//
+// The address is the same one unless the old port could not be rebound, in which
+// case it is a fresh one and the caller must re-point its browser at it. The
+// caller owns the returned string and frees it with tunn_dial_free.
 //
 //export tunn_socks_reset
 func tunn_socks_reset(cAddr *C.char) *C.char {
