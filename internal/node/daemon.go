@@ -121,6 +121,14 @@ func InstallDaemon(cfg Config, bin string) (InstallResult, error) {
 		"TUNN_DATA":  cfg.DataDir,
 		"PATH":       os.Getenv("PATH"),
 	}
+	// The service manager starts `tunn daemon` with a bare environment, so
+	// without SHELL the node's userShell() falls back to /bin/sh: interactive
+	// logins lose ~/.zshrc / ~/.bashrc and `--shell` PATH resolution. Carry the
+	// installing user's SHELL through; omit it when unset so an install is
+	// byte-identical to before on hosts (and tests) with no SHELL.
+	if sh := os.Getenv("SHELL"); sh != "" {
+		env["SHELL"] = sh
+	}
 	args := daemonArgs(cfg, bin)
 	home, err := userHomeDir()
 	if err != nil {
