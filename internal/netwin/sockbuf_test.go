@@ -2,6 +2,7 @@ package netwin
 
 import (
 	"net"
+	"syscall"
 	"testing"
 	"time"
 )
@@ -108,4 +109,93 @@ func TestTuneUDPBuffersRealSocket(t *testing.T) {
 	if rcv == 0 || snd == 0 {
 		t.Errorf("TuneUDPBuffers = (%d, %d), want both > 0 on a real socket", rcv, snd)
 	}
+}
+
+// A buffer already at or above every target is left untouched: the setter must
+// never be called to shrink it, and the reported size is the effective one.
+func TestTuneDirectionGrowOnly(t *testing.T) {
+	// Read clearly above the top target once the platform's readback factor is
+	// applied (Linux doubles the raw value, so the extra factor covers both).
+	raw := (16 << 20) * readbackFactor
+	sets := 0
+	got := tuneDirection(
+		func() (int, error) { return raw, nil },
+		func(size int, force bool) error { sets++; return nil },
+	)
+	if sets != 0 {
+		t.Errorf("setter called %d times, want 0: an already-larger buffer must not be shrunk", sets)
+	}
+	if want := raw / readbackFactor; got != want {
+		t.Errorf("tuneDirection = %d, want %d (the untouched effective size)", got, want)
+	}
+}
+
+// The privileged variant is attempted only at the top target, and a rejected
+// FORCE still lets the unforced step-down claim the highest accepted target.
+func TestTuneDirectionForceOnlyAtTopTarget(t *testing.T) {
+	const cap = 2 << 20
+	forces, unforced := 0, 0
+	got := tuneDirection(
+		func() (int, error) { return 0, nil }, // no readable current size -> pure step-down
+		func(size int, force bool) error {
+			if force {
+				forces++
+				return syscall.EPERM // unprivileged FORCE, rejected before the fallback
+			}
+			unforced++
+			if size > cap {
+				return errNoBufs
+			}
+			return nil
+		},
+	)
+	if got != cap {
+		t.Errorf("tuneDirection = %d, want %d: step-down claims the highest accepted target", got, cap)
+	}
+	if forces != 1 {
+		t.Errorf("FORCE attempted %d times, want 1 (only at the top target)", forces)
+	}
+}
+
+// On a real socket the buffer seen by the kernel never shrinks: SO_RCVBUF and
+// SO_SNDBUF after TuneUDPBuffers are >= their pre-call values.
+func TestTuneUDPBuffersRealSocketGrowOnly(t *testing.T) {
+	uc, err := net.ListenUDP("udp", &net.UDPAddr{IP: net.IPv4(127, 0, 0, 1)})
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer uc.Close()
+	preRcv, preSnd := rawSockBufs(t, uc)
+	TuneUDPBuffers(uc)
+	postRcv, postSnd := rawSockBufs(t, uc)
+	if postRcv < preRcv {
+		t.Errorf("SO_RCVBUF shrank: %d -> %d", preRcv, postRcv)
+	}
+	if postSnd < preSnd {
+		t.Errorf("SO_SNDBUF shrank: %d -> %d", preSnd, postSnd)
+	}
+}
+
+// rawSockBufs reads the socket's current SO_RCVBUF/SO_SNDBUF straight from the
+// kernel, in the kernel's own units, so a test can compare a buffer before and
+// after TuneUDPBuffers.
+func rawSockBufs(t *testing.T, conn syscall.Conn) (rcv, snd int) {
+	t.Helper()
+	rc, err := conn.SyscallConn()
+	if err != nil {
+		t.Fatalf("SyscallConn: %v", err)
+	}
+	var readErr error
+	if err := rc.Control(func(fd uintptr) {
+		if rcv, readErr = syscall.GetsockoptInt(int(fd), syscall.SOL_SOCKET, syscall.SO_RCVBUF); readErr != nil {
+			return
+		}
+		snd, readErr = syscall.GetsockoptInt(int(fd), syscall.SOL_SOCKET, syscall.SO_SNDBUF)
+	}); err != nil {
+		t.Fatalf("Control: %v", err)
+	}
+	if readErr != nil {
+		t.Fatalf("getsockopt: %v", readErr)
+	}
+	return rcv, snd
 }
