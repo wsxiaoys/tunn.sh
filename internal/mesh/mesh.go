@@ -33,6 +33,7 @@ import (
 var (
 	ErrDenied       = errors.New(proto.ErrDenied)
 	ErrBadTarget    = errors.New("unknown target: use ssh -J tunn.sh <name>, or ssh tunn.sh+<name>; install the ssh config block once with `ssh tunn.sh ssh-config | sh`")
+	ErrUnknownNode  = errors.New("unknown node")
 	ErrOffline      = errors.New("node is offline")
 	ErrNotNodeKey   = errors.New("this key is not authorized as a node")
 	ErrNoLongerNode = errors.New("this key is no longer a node")
@@ -676,6 +677,53 @@ func ParseTarget(host string) (name string, err error) {
 	return name, nil
 }
 
+// nodeSuggestion returns the node name that name most plausibly meant when it
+// is not a node of the room: an unambiguous prefix relation with a node name
+// (either one prefixes the other), else a node name within a small edit
+// distance. ok is false when nothing is close enough to be a plausible typo.
+func nodeSuggestion(name string, nodes []store.Member) (string, bool) {
+	var pref string
+	npref := 0
+	for _, n := range nodes {
+		if strings.HasPrefix(n.Name, name) || strings.HasPrefix(name, n.Name) {
+			pref, npref = n.Name, npref+1
+		}
+	}
+	if npref == 1 {
+		return pref, true
+	}
+	best, bestDist := "", 1<<30
+	for _, n := range nodes {
+		d := editDistance(name, n.Name)
+		if d <= 2 && d < len(name) && d < bestDist {
+			best, bestDist = n.Name, d
+		}
+	}
+	return best, best != ""
+}
+
+// editDistance is the Levenshtein distance between a and b in bytes: node
+// names are lowercase ASCII, so byte distance is rune distance.
+func editDistance(a, b string) int {
+	prev := make([]int, len(b)+1)
+	cur := make([]int, len(b)+1)
+	for j := range prev {
+		prev[j] = j
+	}
+	for i := 1; i <= len(a); i++ {
+		cur[0] = i
+		for j := 1; j <= len(b); j++ {
+			cost := 1
+			if a[i-1] == b[j-1] {
+				cost = 0
+			}
+			cur[j] = min(prev[j]+1, cur[j-1]+1, prev[j-1]+cost)
+		}
+		prev, cur = cur, prev
+	}
+	return prev[len(b)]
+}
+
 // Resolve authorizes callerKey to reach host and returns the target: the
 // node held by this edge, or, on Redis with an inter-edge address, the lease
 // of the edge holding it. Open turns the target into a
@@ -695,7 +743,10 @@ func (m *Mesh) Resolve(callerKey, host string) (*Target, error) {
 	target, ok := room.Member(name)
 	if !ok || !target.Node {
 		if caller.Admin {
-			return nil, fmt.Errorf("%s: %w", host, ErrBadTarget)
+			if cand, ok := nodeSuggestion(name, room.Nodes()); ok {
+				return nil, fmt.Errorf("%w %q (did you mean %q?)", ErrUnknownNode, name, cand)
+			}
+			return nil, fmt.Errorf("%w %q (run 'ssh tunn.sh info' to list nodes)", ErrUnknownNode, name)
 		}
 		return nil, ErrDenied // don't reveal names a node can't reach
 	}
