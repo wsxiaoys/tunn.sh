@@ -1,3 +1,4 @@
+import 'package:conduit/core/demo_mode.dart';
 import 'package:conduit/core/presentation/tunn_brand.dart';
 import 'package:conduit/core/theme/app_palette.dart';
 import 'package:conduit/features/room/domain/room_identity.dart';
@@ -11,10 +12,20 @@ import 'package:flutter/services.dart';
 /// on the server — this is the same copy/paste enrolment the desktop client's
 /// first setup uses.
 class OnboardingPage extends StatefulWidget {
-  const OnboardingPage({required this.controller, required this.palette, super.key});
+  const OnboardingPage({
+    required this.controller,
+    required this.palette,
+    this.onOpenDemo,
+    super.key,
+  });
 
   final RoomController controller;
   final AppPalette palette;
+
+  /// Opens the in-app demo. Null (or a build without the demo compiled in)
+  /// hides the entry; when set, "Try the demo" opens a fully local terminal and
+  /// files tree so the client can be exercised with no room, key or node.
+  final VoidCallback? onOpenDemo;
 
   @override
   State<OnboardingPage> createState() => _OnboardingPageState();
@@ -156,6 +167,32 @@ class _OnboardingPageState extends State<OnboardingPage> {
                 Text(
                   widget.controller.errorMessage!,
                   style: TextStyle(color: colorScheme.error),
+                ),
+              ],
+              if (tunnDemoEnabled && widget.onOpenDemo != null) ...[
+                const SizedBox(height: 32),
+                const Divider(),
+                const SizedBox(height: 12),
+                Text(
+                  'No room yet?',
+                  style: theme.textTheme.titleSmall?.copyWith(
+                    fontWeight: FontWeight.w700,
+                  ),
+                ),
+                const SizedBox(height: 4),
+                Text(
+                  'Try the demo to exercise the terminal and the file browser '
+                  'with no account, no key and no network.',
+                  style: theme.textTheme.bodySmall?.copyWith(
+                    color: colorScheme.onSurfaceVariant,
+                    height: 1.35,
+                  ),
+                ),
+                const SizedBox(height: 12),
+                OutlinedButton.icon(
+                  onPressed: widget.onOpenDemo,
+                  icon: const Icon(Icons.play_circle_outline_rounded),
+                  label: const Text('Try the demo'),
                 ),
               ],
             ],

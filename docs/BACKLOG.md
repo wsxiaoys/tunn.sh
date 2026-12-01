@@ -146,7 +146,9 @@ SSH client whose home screen is the room's nodes and their loopback ports.
 - Secure-context-only features (web push, PWA, mic, clipboard) replaced
   natively; SOCKS inside the shell possible but not needed.
 - App Store guideline 4.2: must carry real native value (key management, host
-  pinning, terminal).
+  pinning, terminal). The submitted iOS build ships an in-app demo that makes
+  the terminal and the file browser reachable with no room, key or node; the
+  reviewer steps live in `docs/app-review-notes.md`.
 - Prior art: a mobile "SSH PC" mode (phone-side SSH client +
   `direct-tcpip` + WebView).
 - Open: first platform (iOS / Android), same repo or separate.
