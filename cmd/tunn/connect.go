@@ -1,0 +1,154 @@
+package main
+
+import (
+	"context"
+	"errors"
+	"flag"
+	"fmt"
+	"io"
+	"os"
+	"os/signal"
+	"path/filepath"
+	"strings"
+	"syscall"
+
+	"tunn.sh/internal/env"
+	"tunn.sh/internal/node"
+)
+
+// runConnect onboards this machine as a node: it pins the identity and writes
+// the managed ssh block, asks which command a plain login should run, installs
+// the autostart daemon, and returns. The unit itself runs `tunn daemon`.
+func runConnect(args []string, stderr io.Writer) int {
+	fs := newFlagSet("connect", usageConnect, stderr)
+	relay := fs.String("relay", "tunn.sh", "tunn.sh relay address (host or host:port)")
+	shell := fs.String("shell", os.Getenv("TUNN_SHELL"), "command for plain interactive logins (asked for when installing)")
+	peerRelay := fs.Bool("peer-relay", env.Bool("TUNN_PEER_RELAY", true), "serve as an in-room peer relay when reachable")
+	if code := parseFlags(fs, args); code >= 0 {
+		return code
+	}
+	shellSet := false
+	fs.Visit(func(f *flag.Flag) {
+		if f.Name == "shell" {
+			shellSet = true
+		}
+	})
+
+	cfg := nodeConfig(*relay, *shell, !*peerRelay)
+
+	// Pin the identity and define `Host tunn.sh+*` in ~/.ssh/config so the
+	// skill's short `ssh tunn.sh+<name>` form works for a tool (M8).
+	if _, err := node.InstallSSHConfig(cfg); err != nil {
+		fmt.Fprintln(stderr, "tunn.sh: ssh config:", err)
+	}
+
+	if !shellSet && cfg.Shell == "" {
+		chosen, interactive, err := node.ChooseShell("")
+		switch {
+		case err != nil:
+			fmt.Fprintln(stderr, "tunn.sh:", err)
+			return exitErr
+		case interactive:
+			cfg.Shell = chosen
+		default:
+			fmt.Fprintf(stderr, "tunn.sh: no terminal to ask which shell; using the login shell (%s).\n", node.LoginShellName())
+			fmt.Fprintln(stderr, "tunn.sh: pass --shell '<cmd>' to choose, e.g. --shell herdr")
+		}
+	}
+	bin := filepath.Join(cfg.CacheDir, "tunn")
+	if _, err := os.Stat(bin); err != nil {
+		if exe, err := os.Executable(); err == nil {
+			bin = exe
+		}
+	}
+	res, err := node.InstallDaemon(cfg, bin)
+	if err != nil {
+		fmt.Fprintln(stderr, "tunn.sh: daemon:", err)
+		return exitErr
+	}
+	what := "the login shell (" + node.LoginShellName() + ")"
+	reinstall := "ssh tunn.sh connect | sh"
+	if cfg.Shell != "" {
+		what = cfg.Shell
+		reinstall = "ssh tunn.sh connect --shell '" + cfg.Shell + "' | sh"
+	}
+	if res.Fallback {
+		fmt.Fprintf(stderr, "✔ installed (background mode)\n"+
+			"  no systemd --user / launchd here, so `tunn daemon` runs detached (log: %s)\n"+
+			"  survives this shell/logout · does NOT survive a container restart\n"+
+			"  to also survive a restart, start it from your entrypoint / startup hook:\n"+
+			"    %s\n"+
+			"  `ssh %s+<node>` runs: %s\n"+
+			"  re-install without prompts: %s\n",
+			filepath.Join(cfg.StateDir, "daemon.log"), res.Command, node.RelayHost(cfg.Server), what, reinstall)
+		return 0
+	}
+	fmt.Fprintf(stderr, "✔ installed %s\n  starts at login · reconnects automatically\n  `ssh %s+<node>` runs: %s\n  re-install without prompts: %s\n", res.Path, node.RelayHost(cfg.Server), what, reinstall)
+	return 0
+}
+
+// runDaemon runs the node loop in the foreground: it is what the installed
+// autostart unit runs (`tunn daemon --relay …`) and how debug/CI drive a node
+// without installing anything. It refreshes the managed ssh block on every
+// start, then blocks until interrupted. A second daemon on the same state dir
+// prints the "already running" message and exits 0 (see the refusal branch
+// below).
+func runDaemon(args []string, stderr io.Writer) int {
+	fs := newFlagSet("daemon", usageDaemon, stderr)
+	relay := fs.String("relay", "tunn.sh", "tunn.sh relay address (host or host:port)")
+	shell := fs.String("shell", os.Getenv("TUNN_SHELL"), "command for plain interactive logins")
+	peerRelay := fs.Bool("peer-relay", env.Bool("TUNN_PEER_RELAY", true), "serve as an in-room peer relay when reachable")
+	if code := parseFlags(fs, args); code >= 0 {
+		return code
+	}
+
+	cfg := nodeConfig(*relay, *shell, !*peerRelay)
+
+	// Refresh the managed ssh block on every service start, exactly as the
+	// old foreground `connect` did.
+	if _, err := node.InstallSSHConfig(cfg); err != nil {
+		fmt.Fprintln(stderr, "tunn.sh: ssh config:", err)
+	}
+
+	ctx, stop := signal.NotifyContext(context.Background(), os.Interrupt, syscall.SIGTERM)
+	defer stop()
+	if err := node.Run(ctx, cfg); err != nil {
+		fmt.Fprintln(stderr, err)
+		var fatal *node.FatalError
+		var running *node.DaemonRunningError
+		if errors.As(err, &fatal) || errors.As(err, &running) {
+			// Refused, not failed: another daemon already holds this cache
+			// dir's lock, or tunn.sh will not have us (revoked, replaced, room
+			// closed). Retrying is pointless, so exit 0 and let each
+			// supervisor's restart-on-failure rule (systemd Restart=on-failure,
+			// launchd KeepAlive{SuccessfulExit:false}) leave the node down.
+			// That is the one rule both platforms share — neither an exit code
+			// nor an exit-code allowlist is needed, and launchd has no
+			// equivalent of RestartPreventExitStatus anyway. The stderr line
+			// above is the signal; the exit code means "nothing left to do".
+			return 0
+		}
+		return exitErr
+	}
+	return 0
+}
+
+// nodeConfig builds the node.Config shared by `connect` (install) and `daemon`
+// (foreground loop): the server, the ssh command and the cache/state/data dirs
+// from the environment, and the login-shell command.
+func nodeConfig(relay, shell string, noRelay bool) node.Config {
+	sshCmd := strings.Fields(os.Getenv("TUNN_SSH"))
+	if len(sshCmd) == 0 {
+		sshCmd = []string{"ssh"}
+	}
+	return node.Config{
+		Server:   relay,
+		SSH:      sshCmd,
+		CacheDir: env.CacheDir(),
+		StateDir: env.StateDir(),
+		DataDir:  env.DataDir(),
+		Shell:    strings.TrimSpace(shell),
+		NoRelay:  noRelay,
+		Log:      os.Stderr,
+	}
+}

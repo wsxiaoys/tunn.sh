@@ -1,0 +1,191 @@
+package main
+
+import (
+	"encoding/json"
+	"fmt"
+	"io"
+	"os"
+	"strings"
+	"time"
+
+	"tunn.sh/internal/env"
+	"tunn.sh/internal/node"
+)
+
+// statusCmd implements `tunn status`: whether the local node daemon is running,
+// its pid, how it was installed (systemd / launchd / detached / none), and the
+// paths to inspect. It returns the exit code (0 running, 1 stopped or not
+// installed), so a test can drive it without os.Exit, still printing the status
+// either way.
+func statusCmd(args []string, stdout, stderr io.Writer) int {
+	fs := newFlagSet("status", usageStatus, stderr)
+	jsonOut := fs.Bool("json", false, "print the status as one JSON object")
+	if code := parseFlags(fs, args); code >= 0 {
+		return code
+	}
+	if fs.NArg() > 0 {
+		fmt.Fprintln(stderr, "usage: "+usageStatus)
+		return exitUsage
+	}
+	st := node.Status(statusConfig())
+	if *jsonOut {
+		if err := json.NewEncoder(stdout).Encode(&st); err != nil {
+			fmt.Fprintln(stderr, "tunn.sh: status:", err)
+			return exitErr
+		}
+	} else {
+		writeStatus(stdout, st)
+	}
+	if !st.Running {
+		return exitErr
+	}
+	return 0
+}
+
+// writeStatus prints the human-readable status summary. When the daemon has
+// published live state, it shows the real connection (connected with uptime and
+// identity, or reconnecting with the last error); otherwise it falls back to the
+// plain running/stopped summary.
+func writeStatus(w io.Writer, st node.DaemonStatus) {
+	switch {
+	case !st.Running:
+		fmt.Fprintln(w, "tunn node: stopped")
+	case st.State == "connected":
+		fmt.Fprintf(w, "tunn node: connected (pid %d%s)\n", st.PID, uptimeSuffix(st.Since))
+		writeConnected(w, st)
+	case st.State == "reconnecting":
+		fmt.Fprintf(w, "tunn node: reconnecting (pid %d%s)\n", st.PID, retrySuffix(st.RetryIn))
+		if st.LastError != "" {
+			fmt.Fprintf(w, "  error:   %s\n", st.LastError)
+		}
+		if st.Relay != "" || st.Transport != "" {
+			fmt.Fprintf(w, "  relay:   %s\n", relayLine(st))
+		}
+	default:
+		// Running, but no readable daemon.json (an older daemon or one that has
+		// not finished connecting): the plain running summary.
+		fmt.Fprintf(w, "tunn node: running (pid %d)\n", st.PID)
+	}
+	fmt.Fprintf(w, "  mode:    %s\n", modeLine(st))
+	fmt.Fprintf(w, "  log:     %s\n", st.LogPath)
+	fmt.Fprintf(w, "  binary:  %s\n", st.Binary)
+}
+
+// writeConnected prints the connected node's identity, relay, direct path and
+// shell, in that order.
+func writeConnected(w io.Writer, st node.DaemonStatus) {
+	if st.Node != "" || st.Room != "" {
+		parts := make([]string, 0, 3)
+		if st.Node != "" {
+			parts = append(parts, st.Node)
+		}
+		if st.Room != "" {
+			parts = append(parts, "room "+st.Room)
+		}
+		visibility := "isolated"
+		if st.Reachable != nil && *st.Reachable {
+			visibility = "shared"
+		}
+		parts = append(parts, visibility)
+		fmt.Fprintf(w, "  node:    %s\n", strings.Join(parts, " · "))
+	}
+	if st.Relay != "" || st.Transport != "" {
+		fmt.Fprintf(w, "  relay:   %s\n", relayLine(st))
+	}
+	if st.NAT != "" || st.DirectPort != 0 {
+		fmt.Fprintf(w, "  direct:  %s\n", directLine(st))
+	}
+	if st.Shell != "" {
+		fmt.Fprintf(w, "  shell:   %s\n", st.Shell)
+	}
+}
+
+// relayLine renders "<host> (<transport>)", e.g. "tunn.sh (:22)".
+func relayLine(st node.DaemonStatus) string {
+	host := node.RelayHost(st.Relay)
+	switch {
+	case host != "" && st.Transport != "":
+		return host + " (" + st.Transport + ")"
+	case host != "":
+		return host
+	default:
+		return st.Transport
+	}
+}
+
+// directLine renders "<NAT> · udp :<port> (<n> candidates)", dropping the NAT
+// class when it is not yet known.
+func directLine(st node.DaemonStatus) string {
+	parts := make([]string, 0, 2)
+	if st.NAT != "" {
+		parts = append(parts, st.NAT)
+	}
+	if st.DirectPort != 0 {
+		parts = append(parts, fmt.Sprintf("udp :%d", st.DirectPort))
+	}
+	line := strings.Join(parts, " · ")
+	if st.Candidates > 0 {
+		line += fmt.Sprintf(" (%d candidates)", st.Candidates)
+	}
+	return line
+}
+
+// modeLine renders the supervisor mode, with its unit path in parentheses when
+// one is installed.
+func modeLine(st node.DaemonStatus) string {
+	if st.UnitPath != "" {
+		return st.Mode + " (" + st.UnitPath + ")"
+	}
+	return st.Mode
+}
+
+// uptimeSuffix renders " · up 3d 4h" for the connection's start time.
+func uptimeSuffix(since *time.Time) string {
+	if since == nil || since.IsZero() {
+		return ""
+	}
+	return " · up " + humanDuration(time.Since(*since))
+}
+
+// retrySuffix renders " · retrying in 8s" for a reconnect delay.
+func retrySuffix(retryIn string) string {
+	if retryIn == "" {
+		return ""
+	}
+	return " · retrying in " + retryIn
+}
+
+// humanDuration renders a duration as two units at most ("3d 4h", "5h 12m",
+// "4m 3s", "9s").
+func humanDuration(d time.Duration) string {
+	if d < 0 {
+		d = 0
+	}
+	switch {
+	case d >= 24*time.Hour:
+		days := int(d / (24 * time.Hour))
+		hours := int((d % (24 * time.Hour)) / time.Hour)
+		return fmt.Sprintf("%dd %dh", days, hours)
+	case d >= time.Hour:
+		hours := int(d / time.Hour)
+		mins := int((d % time.Hour) / time.Minute)
+		return fmt.Sprintf("%dh %dm", hours, mins)
+	case d >= time.Minute:
+		mins := int(d / time.Minute)
+		secs := int((d % time.Minute) / time.Second)
+		return fmt.Sprintf("%dm %ds", mins, secs)
+	default:
+		return fmt.Sprintf("%ds", int(d/time.Second))
+	}
+}
+
+// statusConfig builds the minimal node.Config Status and Disconnect need — the
+// cache and state dirs. The relay and ssh fields are unused by them.
+func statusConfig() node.Config {
+	return node.Config{
+		CacheDir: env.CacheDir(),
+		StateDir: env.StateDir(),
+		DataDir:  env.DataDir(),
+		Log:      os.Stderr,
+	}
+}
