@@ -619,7 +619,14 @@ Future<int?> showBrowserPortSheet(
     context: context,
     isScrollControlled: true,
     showDragHandle: true,
-    builder: (context) => BrowserPortSheet(node: node, ports: ports),
+    // Flutter's modal bottom sheet does not apply viewInsets on its own, so
+    // pad by the keyboard height to keep the custom-port field above it.
+    builder: (context) => Padding(
+      padding: EdgeInsets.only(
+        bottom: MediaQuery.viewInsetsOf(context).bottom,
+      ),
+      child: BrowserPortSheet(node: node, ports: ports),
+    ),
   );
 }
 
