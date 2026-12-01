@@ -101,7 +101,7 @@ func (f *signalFakeProxy) install(t *testing.T, allow func(home string) bool) {
 		f.lns = append(f.lns, ln)
 		f.mu.Unlock()
 		upLocal, upRemote := net.Pipe()
-		go serveSignalMux(context.Background(), ln, upLocal, time.Minute)
+		go serveSignalMux(context.Background(), ln, upLocal, time.Minute, nil)
 		go func() {
 			br := bufio.NewReader(upRemote)
 			for {

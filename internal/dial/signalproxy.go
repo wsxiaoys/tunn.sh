@@ -20,6 +20,7 @@ import (
 	"time"
 
 	"tunn.sh/internal/env"
+	"tunn.sh/internal/netmon"
 	"tunn.sh/internal/proto"
 )
 
@@ -355,6 +356,27 @@ var signalReconnectDelay = 5 * time.Second
 // a clean shutdown, not an error.
 var ErrSignalIdle = errors.New("signal: idle timeout")
 
+// ErrSignalNetChanged is the reason RunSignalProxy returns when netmon reports a
+// host wake or a network-interface change: the persistent upstream `ssh signal`
+// stream is then almost certainly half-open (the laptop slept or moved to a new
+// network), so the proxy tears itself down at once instead of handing the next
+// request to a dead stream and stalling for signalRequestTimeout. It is a clean
+// shutdown, like ErrSignalIdle: callers immediately fall back and the next call
+// transparently respawns a fresh proxy.
+var ErrSignalNetChanged = errors.New("signal: network changed")
+
+// signalNetWatch is the slice of netmon.Watcher the signal proxy drives, so a
+// test can substitute a controllable source of change events.
+type signalNetWatch interface {
+	Start(ctx context.Context)
+	Stop()
+	Changes() <-chan netmon.Change
+}
+
+// newSignalNetWatch builds the network watcher for the proxy. It is a var so a
+// test can inject a controllable watcher.
+var newSignalNetWatch = func() signalNetWatch { return netmon.New(netmon.Config{}) }
+
 // RunSignalProxy runs the `tunn _signal` proxy: it binds the Unix socket
 // immediately (so a caller can connect within milliseconds), starts one
 // persistent `ssh -T <relay> signal` child, and multiplexes local callers'
@@ -396,7 +418,7 @@ func RunSignalProxy(ctx context.Context, cfg SignalProxyConfig) error {
 		ln.Close()
 		return err
 	}
-	err = serveSignalMux(ctx, ln, up, cfg.Idle)
+	err = serveSignalMux(ctx, ln, up, cfg.Idle, newSignalNetWatch())
 	// The upstream ssh is our child: reap it (killing it via up.Close if it is
 	// still running) so the proxy process exits promptly.
 	go func() { _ = cmd.Wait() }()
@@ -420,7 +442,11 @@ func RunSignalProxyPersistent(ctx context.Context, cfg SignalProxyConfig) error 
 			return ctx.Err()
 		}
 		if cfg.Log != nil {
-			fmt.Fprintf(cfg.Log, "signal: upstream ended (%v); reconnecting in %s\n", err, signalReconnectDelay)
+			if errors.Is(err, ErrSignalNetChanged) {
+				fmt.Fprintf(cfg.Log, "signal: network changed; rebuilding upstream in %s\n", signalReconnectDelay)
+			} else {
+				fmt.Fprintf(cfg.Log, "signal: upstream ended (%v); reconnecting in %s\n", err, signalReconnectDelay)
+			}
 		}
 		select {
 		case <-ctx.Done():
@@ -556,9 +582,10 @@ type signalMux struct {
 }
 
 // serveSignalMux serves ln, multiplexing each accepted connection's requests
-// onto up, until the upstream ends, ctx is done, or the idle timer fires. It
-// does not remove any socket file.
-func serveSignalMux(ctx context.Context, ln net.Listener, up signalUpstream, idle time.Duration) error {
+// onto up, until the upstream ends, ctx is done, the idle timer fires, or watch
+// reports a network change (a host wake or an interface switch). A nil watch
+// disables the network-change teardown. It does not remove any socket file.
+func serveSignalMux(ctx context.Context, ln net.Listener, up signalUpstream, idle time.Duration, watch signalNetWatch) error {
 	if idle == 0 {
 		idle = SignalIdleDefault
 	}
@@ -573,12 +600,23 @@ func serveSignalMux(ctx context.Context, ln net.Listener, up signalUpstream, idl
 	if idle > 0 {
 		p.armIdle()
 	}
+	var changes <-chan netmon.Change
+	if watch != nil {
+		watch.Start(ctx)
+		defer watch.Stop()
+		changes = watch.Changes()
+	}
 	go p.readLoop()
 	go p.acceptLoop()
 	select {
 	case <-p.done:
 	case <-ctx.Done():
 		p.stop(ctx.Err())
+	case <-changes:
+		// A wake or interface switch means the upstream stream is stale:
+		// tear down now so in-flight callers fail fast and the next call
+		// respawns a fresh proxy.
+		p.stop(ErrSignalNetChanged)
 	}
 	return p.stopErr
 }
