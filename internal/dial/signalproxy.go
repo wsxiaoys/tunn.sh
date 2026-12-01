@@ -430,8 +430,12 @@ func RunSignalProxy(ctx context.Context, cfg SignalProxyConfig) error {
 // until ctx is done. It is what the long-lived `tunn _web` caller daemon hosts:
 // the socket stays bound across upstream reconnects, so `tunn dial` keeps
 // finding a warm `_signal` without the on-demand respawn a plain `tunn _signal`
-// relies on. It never returns a nil error except when ctx is cancelled (the
-// socket is then removed by RunSignalProxy's defer).
+// relies on. A netmon teardown (ErrSignalNetChanged) rebuilds the upstream
+// immediately — it is a deliberate teardown on a host wake or an interface
+// switch, and the caller wants a warm socket again at once — while every other
+// failure waits signalReconnectDelay so an unreachable relay cannot spin-loop
+// ssh. It never returns a nil error except when ctx is cancelled (the socket is
+// then removed by RunSignalProxy's defer).
 func RunSignalProxyPersistent(ctx context.Context, cfg SignalProxyConfig) error {
 	if cfg.Idle == 0 {
 		cfg.Idle = PersistentSignalIdle
@@ -441,12 +445,22 @@ func RunSignalProxyPersistent(ctx context.Context, cfg SignalProxyConfig) error 
 		if ctx.Err() != nil {
 			return ctx.Err()
 		}
-		if cfg.Log != nil {
-			if errors.Is(err, ErrSignalNetChanged) {
-				fmt.Fprintf(cfg.Log, "signal: network changed; rebuilding upstream in %s\n", signalReconnectDelay)
-			} else {
-				fmt.Fprintf(cfg.Log, "signal: upstream ended (%v); reconnecting in %s\n", err, signalReconnectDelay)
+		if errors.Is(err, ErrSignalNetChanged) {
+			// The upstream was torn down on purpose: a host wake or an
+			// interface switch left the persistent stream half-open, so the
+			// callers want a fresh one right away. Rebuild with no delay
+			// instead of leaving the socket cold for signalReconnectDelay
+			// just as the user resumes working. Loop back and let the
+			// top-of-loop ctx.Err() check end a cancelled context cleanly.
+			if cfg.Log != nil {
+				fmt.Fprintf(cfg.Log, "signal: network changed; rebuilding upstream now\n")
 			}
+			continue
+		}
+		// Any other failure may be a genuinely unreachable relay, so keep the
+		// unhurried reconnect delay to avoid respawning ssh in a tight loop.
+		if cfg.Log != nil {
+			fmt.Fprintf(cfg.Log, "signal: upstream ended (%v); reconnecting in %s\n", err, signalReconnectDelay)
 		}
 		select {
 		case <-ctx.Done():
