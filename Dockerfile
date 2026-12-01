@@ -45,6 +45,6 @@ EXPOSE 2222 8080 3478/udp
 
 # --public is the host[:port] clients use to reach this server, so it cannot be
 # baked into the image: the entrypoint reads TUNN_PUBLIC (plus TUNN_ADDR,
-# TUNN_ROOMS, TUNN_KEY, TUNN_CLIENTS) and execs the server, keeping PID 1 and
-# therefore SIGTERM handling intact.
+# TUNN_ROOMS, TUNN_HOST_KEY, TUNN_CLIENTS) and execs the server, keeping PID 1
+# and therefore SIGTERM handling intact.
 ENTRYPOINT ["/usr/local/bin/docker-entrypoint.sh"]

@@ -41,14 +41,31 @@ func unixTestSock(t *testing.T) string {
 	return filepath.Join(dir, "s.sock")
 }
 
-// TestRuntimeDir pins the XDG rule: $XDG_RUNTIME_DIR/tunn.sh when it is
-// non-empty and absolute, else /tmp/tunn-<uid>.
+// TestRuntimeDir pins the runtime-directory rule: TUNN_RUNTIME wins verbatim,
+// then $XDG_RUNTIME_DIR/tunn.sh when it is non-empty and absolute, else
+// /tmp/tunn-<uid>; the signal socket and lock live inside it.
 func TestRuntimeDir(t *testing.T) {
+	t.Setenv("TUNN_RUNTIME", "") // hermetic: observe only what this test sets
 	abs := t.TempDir()
 	t.Setenv("XDG_RUNTIME_DIR", abs)
 	if got, want := runtimeDir(), filepath.Join(abs, "tunn.sh"); got != want {
 		t.Fatalf("runtimeDir = %q, want %q", got, want)
 	}
+
+	// TUNN_RUNTIME wins verbatim over an absolute XDG_RUNTIME_DIR, and the
+	// signal socket/lock follow it — this is the override the dial client needs
+	// to place ephemeral sockets outside the systemd runtime dir.
+	run := t.TempDir()
+	t.Setenv("TUNN_RUNTIME", run)
+	if got := runtimeDir(); got != run {
+		t.Fatalf("runtimeDir with TUNN_RUNTIME=%q = %q, want %q", run, got, run)
+	}
+	sockRT, lockRT := signalSocketPath("tunn.sh"), signalLockPath("tunn.sh")
+	if filepath.Dir(sockRT) != run || filepath.Dir(lockRT) != run {
+		t.Fatalf("signal paths not under TUNN_RUNTIME: %q %q", sockRT, lockRT)
+	}
+	t.Setenv("TUNN_RUNTIME", "")
+
 	fallback := filepath.Join("/tmp", "tunn-"+strconv.Itoa(os.Getuid()))
 	for _, v := range []string{"", "relative/dir", "  "} {
 		t.Setenv("XDG_RUNTIME_DIR", v)

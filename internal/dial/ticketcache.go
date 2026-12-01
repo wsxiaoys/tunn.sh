@@ -53,8 +53,7 @@ type ticketFile struct {
 // without an explicit Config.TicketCachePath — so existing unit tests never
 // read or pollute the user's real cache, while production and explicitly
 // configured tests do. Without an override the file lands under Config.CacheDir
-// (else defaultCacheDir(): TUNN_CACHE, then $XDG_CACHE_HOME/tunn.sh, then
-// ~/.cache/tunn.sh), so every client artifact shares one cache directory.
+// (else env.CacheDir()), so every client artifact shares one cache directory.
 //
 // file is "ticket.json": the same name in both the runner and the pinger
 // accessors, so a machine's two entry points share one ticket store.
@@ -87,7 +86,7 @@ func newTicketCache(hostPub ed25519.PublicKey, disabled bool, override string, i
 		}
 		dir := cacheDir
 		if dir == "" {
-			dir = defaultCacheDir()
+			dir = env.CacheDir()
 		}
 		path = filepath.Join(dir, "ticket.json")
 	}

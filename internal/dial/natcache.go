@@ -67,8 +67,7 @@ type natCache struct {
 // test) without an explicit Config.NATCachePath — so the existing unit tests
 // never touch the user's real cache, while production and explicitly-configured
 // tests do. Without an override the file lands under Config.CacheDir (else
-// defaultCacheDir(): TUNN_CACHE, then $XDG_CACHE_HOME/tunn.sh, then
-// ~/.cache/tunn.sh), so every client artifact shares one cache directory.
+// env.CacheDir()), so every client artifact shares one cache directory.
 func (r *runner) natCache() *natCache {
 	if !env.Bool("TUNN_NAT_CACHE", true) {
 		return nil
@@ -83,7 +82,7 @@ func (r *runner) natCache() *natCache {
 		}
 		dir := r.cfg.CacheDir
 		if dir == "" {
-			dir = defaultCacheDir()
+			dir = env.CacheDir()
 		}
 		path = filepath.Join(dir, "nat.json")
 	}
