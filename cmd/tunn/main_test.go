@@ -1,10 +1,15 @@
 package main
 
 import (
+	"context"
 	"encoding/json"
+	"fmt"
+	"io"
 	"os"
 	"path/filepath"
+	"slices"
 	"strings"
+	"sync"
 	"testing"
 	"time"
 
@@ -326,5 +331,206 @@ func TestStatusJSONLiveFields(t *testing.T) {
 		if strings.Contains(string(b), absent) {
 			t.Errorf("stopped JSON should omit %q: %s", absent, b)
 		}
+	}
+}
+
+// writeLog puts a synthetic daemon log with n numbered lines under state.
+func writeLog(t *testing.T, state string, n int) string {
+	t.Helper()
+	if err := os.MkdirAll(state, 0o755); err != nil {
+		t.Fatal(err)
+	}
+	var b strings.Builder
+	for i := 1; i <= n; i++ {
+		fmt.Fprintf(&b, "line %03d\n", i)
+	}
+	path := filepath.Join(state, "daemon.log")
+	if err := os.WriteFile(path, []byte(b.String()), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	return path
+}
+
+// numberedLines renders the "line NNN" lines for i in [from, to].
+func numberedLines(from, to int) string {
+	var b strings.Builder
+	for i := from; i <= to; i++ {
+		fmt.Fprintf(&b, "line %03d\n", i)
+	}
+	return b.String()
+}
+
+// waitFor polls cond until it holds or the test times out.
+func waitFor(t *testing.T, cond func() bool) {
+	t.Helper()
+	deadline := time.Now().Add(5 * time.Second)
+	for time.Now().Before(deadline) {
+		if cond() {
+			return
+		}
+		time.Sleep(10 * time.Millisecond)
+	}
+	t.Fatal("condition not met within 5s")
+}
+
+// syncBuffer is a writer safe to hand a follow goroutine while the test reads it.
+type syncBuffer struct {
+	mu sync.Mutex
+	b  strings.Builder
+}
+
+func (s *syncBuffer) Write(p []byte) (int, error) {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	return s.b.Write(p)
+}
+
+func (s *syncBuffer) String() string {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	return s.b.String()
+}
+
+// `tunn logs -n 10` prints exactly the trailing 10 lines of the daemon log.
+func TestLogsTailLastN(t *testing.T) {
+	_, state := statusEnv(t)
+	writeLog(t, state, 100)
+	var out, errb strings.Builder
+	if code := logsCmd(context.Background(), []string{"-n", "10"}, &out, &errb); code != 0 {
+		t.Fatalf("logs exit = %d, want 0 (stderr %q)", code, errb.String())
+	}
+	if want := numberedLines(91, 100); out.String() != want {
+		t.Errorf("logs -n 10 =\n%q\nwant\n%q", out.String(), want)
+	}
+}
+
+// `-n` larger than the file prints every line.
+func TestLogsTailAllWhenNExceeds(t *testing.T) {
+	_, state := statusEnv(t)
+	writeLog(t, state, 100)
+	var out, errb strings.Builder
+	if code := logsCmd(context.Background(), []string{"-n", "200"}, &out, &errb); code != 0 {
+		t.Fatalf("logs exit = %d, want 0 (stderr %q)", code, errb.String())
+	}
+	if want := numberedLines(1, 100); out.String() != want {
+		t.Errorf("logs -n 200 =\n%q\nwant\n%q", out.String(), want)
+	}
+}
+
+// The default -n is 50: 100 lines in, the last 50 out.
+func TestLogsDefaultN(t *testing.T) {
+	_, state := statusEnv(t)
+	writeLog(t, state, 100)
+	var out, errb strings.Builder
+	if code := logsCmd(context.Background(), nil, &out, &errb); code != 0 {
+		t.Fatalf("logs exit = %d, want 0 (stderr %q)", code, errb.String())
+	}
+	if want := numberedLines(51, 100); out.String() != want {
+		t.Errorf("logs (default) =\n%q\nwant\n%q", out.String(), want)
+	}
+}
+
+// A missing log on a non-systemd host is a clear error and creates no files.
+func TestLogsMissingLog(t *testing.T) {
+	_, state := statusEnv(t)
+	var out, errb strings.Builder
+	if code := logsCmd(context.Background(), nil, &out, &errb); code != exitErr {
+		t.Fatalf("logs exit = %d, want %d", code, exitErr)
+	}
+	if got := errb.String(); !strings.Contains(got, "no daemon log at") || !strings.Contains(got, filepath.Join(state, "daemon.log")) {
+		t.Errorf("stderr = %q", got)
+	}
+	if out.Len() != 0 {
+		t.Errorf("stdout = %q, want empty", out.String())
+	}
+	if _, err := os.Stat(state); !os.IsNotExist(err) {
+		t.Errorf("logs created the state dir (stat err = %v)", err)
+	}
+}
+
+// Bad -n or an unexpected positional is a usage error.
+func TestLogsUsage(t *testing.T) {
+	statusEnv(t)
+	for _, args := range [][]string{{"-n", "0"}, {"-n", "-5"}, {"extra"}, {"-n", "10", "extra"}} {
+		var out, errb strings.Builder
+		if code := logsCmd(context.Background(), args, &out, &errb); code != exitUsage {
+			t.Errorf("logs %v exit = %d, want %d", args, code, exitUsage)
+		}
+		if !strings.Contains(errb.String(), "usage: tunn logs [-f] [-n N]") {
+			t.Errorf("logs %v stderr = %q", args, errb.String())
+		}
+	}
+}
+
+// On a systemd install the routing goes to the injected journalctl seam with
+// the exact arguments, and -f appends the follow flag.
+func TestLogsSystemdUsesJournalctl(t *testing.T) {
+	home, _ := statusEnv(t)
+	unit := filepath.Join(home, ".config", "systemd", "user", "tunn.service")
+	if err := os.MkdirAll(filepath.Dir(unit), 0o755); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(unit, []byte("[Unit]\n"), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	prev := runJournalctl
+	t.Cleanup(func() { runJournalctl = prev })
+	var got []string
+	runJournalctl = func(_ context.Context, args []string, _, _ io.Writer) error {
+		got = append([]string(nil), args...)
+		return nil
+	}
+
+	var out, errb strings.Builder
+	if code := logsCmd(context.Background(), []string{"-n", "25"}, &out, &errb); code != 0 {
+		t.Fatalf("logs exit = %d, want 0 (stderr %q)", code, errb.String())
+	}
+	want := []string{"--user", "-u", "tunn", "-n", "25", "--no-pager"}
+	if !slices.Equal(got, want) {
+		t.Errorf("journalctl args = %v, want %v", got, want)
+	}
+
+	got = nil
+	if code := logsCmd(context.Background(), []string{"-n", "25", "-f"}, &out, &errb); code != 0 {
+		t.Fatalf("logs -f exit = %d, want 0 (stderr %q)", code, errb.String())
+	}
+	if wantF := append(append([]string(nil), want...), "-f"); !slices.Equal(got, wantF) {
+		t.Errorf("journalctl -f args = %v, want %v", got, wantF)
+	}
+}
+
+// -f streams lines appended after the initial tail and returns 0 on cancel.
+func TestLogsFollow(t *testing.T) {
+	_, state := statusEnv(t)
+	path := writeLog(t, state, 3)
+
+	ctx, cancel := context.WithCancel(context.Background())
+	defer cancel()
+	var out syncBuffer
+	done := make(chan int, 1)
+	go func() {
+		var errb strings.Builder
+		done <- logsCmd(ctx, []string{"-f"}, &out, &errb)
+	}()
+	waitFor(t, func() bool { return strings.Contains(out.String(), "line 003") })
+
+	f, err := os.OpenFile(path, os.O_APPEND|os.O_WRONLY, 0o644)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if _, err := f.WriteString("line 004\n"); err != nil {
+		t.Fatal(err)
+	}
+	f.Close()
+	waitFor(t, func() bool { return strings.Contains(out.String(), "line 004") })
+
+	cancel()
+	select {
+	case code := <-done:
+		if code != 0 {
+			t.Errorf("logs -f exit = %d, want 0", code)
+		}
+	case <-time.After(3 * time.Second):
+		t.Fatal("logs -f did not return after context cancel")
 	}
 }
