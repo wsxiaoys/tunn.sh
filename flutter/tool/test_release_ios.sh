@@ -329,14 +329,22 @@ fi
 
 # --- 5. the macOS-only guard ------------------------------------------------
 
-host=$(uname -s)
-if [ "$host" != Darwin ]; then
-	if TUNN_ASC_KEY_FILE=$keyfile TUNN_ASC_KEY_ID=$keyid TUNN_ASC_KEY_ISSUER=$issuer \
-		sh "$script" > "$work/host.out" 2>&1; then
-		bad "the macOS guard exited 0 on $host"
-	else
-		ok "the macOS guard exits 1 on $host"
-	fi
+# release-ios.sh refuses to build on anything but macOS (`uname -s`). Drive it
+# with a stub uname that reports a non-Darwin host so the refusal is asserted on
+# every host. Asserting against the real `uname` would skip the check on the
+# macOS release host — the one place the harness most needs to run — and left the
+# guard's branch unproven there.
+fake_uname=$work/uname-not-darwin
+cat > "$fake_uname" <<'EOF'
+#!/bin/sh
+printf 'Linux\n'
+EOF
+chmod +x "$fake_uname"
+if UNAME="$fake_uname" TUNN_ASC_KEY_FILE="$keyfile" TUNN_ASC_KEY_ID="$keyid" \
+	TUNN_ASC_KEY_ISSUER="$issuer" sh "$script" > "$work/host.out" 2>&1; then
+	bad "the macOS guard exited 0 on a non-Darwin host"
+else
+	ok "the macOS guard exits 1 on a non-Darwin host"
 fi
 
 # --- 6. the engine export gate ----------------------------------------------
