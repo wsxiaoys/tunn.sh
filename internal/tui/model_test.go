@@ -75,6 +75,14 @@ func keyPress(s string) tea.KeyPressMsg {
 		return tea.KeyPressMsg{Code: tea.KeyEscape}
 	case "right":
 		return tea.KeyPressMsg{Code: tea.KeyRight}
+	case "up":
+		return tea.KeyPressMsg{Code: tea.KeyUp}
+	case "down":
+		return tea.KeyPressMsg{Code: tea.KeyDown}
+	case "ctrl+n":
+		return tea.KeyPressMsg{Code: 'n', Mod: tea.ModCtrl}
+	case "ctrl+p":
+		return tea.KeyPressMsg{Code: 'p', Mod: tea.ModCtrl}
 	}
 	r := []rune(s)[0]
 	return tea.KeyPressMsg{Code: r, Text: s}
@@ -917,11 +925,11 @@ func TestLastSeenSSHKey(t *testing.T) {
 	}
 }
 
-// A tall terminal grows the list pane past its old fixed 6 rows, and the
-// body still fits the frame exactly.
+// A tall terminal grows the list pane past its old fixed 6 rows, up to the
+// bodyHeight cap, and the body still fits the frame exactly.
 func TestResponsiveListHeight(t *testing.T) {
 	m, ms := newTestModel(t, 100, 40)
-	for i := 0; i < 15; i++ {
+	for i := 0; i < 10; i++ {
 		if _, err := ms.AddMember(m.roomID, newKey(t, ""), fmt.Sprintf("node-%02d", i), reachable); err != nil {
 			t.Fatal(err)
 		}
@@ -931,13 +939,13 @@ func TestResponsiveListHeight(t *testing.T) {
 		t.Fatalf("listRows = %d on a 40-row terminal, want more than 6", got)
 	}
 	v := plain(m)
-	for i := 0; i < 15; i++ {
+	for i := 0; i < 10; i++ {
 		if !strings.Contains(v, fmt.Sprintf("node-%02d", i)) {
 			t.Errorf("node-%02d is not visible without scrolling:\n%s", i, v)
 		}
 	}
 	if strings.Contains(v, "above") || strings.Contains(v, "more") {
-		t.Errorf("15 rows should fit without an overflow hint:\n%s", v)
+		t.Errorf("10 rows should fit without an overflow hint:\n%s", v)
 	}
 	if lines := strings.Split(m.render(), "\n"); len(lines) != 40 {
 		t.Errorf("frame is %d lines, want 40", len(lines))
@@ -985,8 +993,8 @@ func TestFilterNodes(t *testing.T) {
 	if m.query != "gpu" {
 		t.Fatalf("enter should keep the query, got %q", m.query)
 	}
-	if v := plain(m); !strings.Contains(v, "/gpu") || !strings.Contains(v, "esc to clear") {
-		t.Errorf("an active filter should show its indicator:\n%s", v)
+	if v := plain(m); !strings.Contains(v, "/gpu") || !strings.Contains(v, "esc clear filter") {
+		t.Errorf("an active filter should show its indicator in the footer:\n%s", v)
 	}
 	before := m.cursor
 	m = send(m, keyPress("j"))
@@ -1002,7 +1010,7 @@ func TestFilterNodes(t *testing.T) {
 	if got := m.rowCount(); got != all {
 		t.Fatalf("restored rows = %d, want %d", got, all)
 	}
-	if strings.Contains(plain(m), "esc to clear") {
+	if strings.Contains(plain(m), "esc clear filter") {
 		t.Errorf("the indicator should be gone after esc:\n%s", plain(m))
 	}
 
@@ -1056,5 +1064,184 @@ func TestNodeDetailRegionNAT(t *testing.T) {
 	m.online = map[string]mesh.NodeInfo{}
 	if got := ansi.Strip(m.nodeDetail(mem, m.frameW())); strings.Contains(got, "edge") {
 		t.Errorf("an offline node should have no edge row:\n%s", got)
+	}
+}
+
+// TestDesktopProportions pins the desktop geometry: a wide terminal uses the
+// full frame width, a tall one keeps the body compact instead of stretching
+// into an empty column, and a narrow one still clamps to the terminal.
+func TestDesktopProportions(t *testing.T) {
+	wide, _ := newTestModel(t, 160, 60)
+	if got := wide.frameW(); got != 104 {
+		t.Errorf("frameW on a 160-col terminal = %d, want 104", got)
+	}
+	tall, _ := newTestModel(t, 80, 60)
+	if got := tall.bodyHeight(); got != 20 {
+		t.Errorf("bodyHeight on a 60-row terminal = %d, want 20", got)
+	}
+	if got := tall.listRows(); got < 8 || got > 12 {
+		t.Errorf("listRows on a 60-row terminal = %d, want 8..12", got)
+	}
+	small, _ := newTestModel(t, 80, 24)
+	if got := small.bodyHeight(); got < bodyH {
+		t.Errorf("bodyHeight on a 24-row terminal = %d, want >= %d", got, bodyH)
+	}
+	narrow, _ := newTestModel(t, 40, 24)
+	if got := narrow.frameW(); got != 36 {
+		t.Errorf("frameW on a 40-col terminal = %d, want 36", got)
+	}
+}
+
+// TestFilterKeepsLayoutStable proves the "/" filter never shifts the frame:
+// mainView() renders the same number of lines before the filter, while a query
+// is being typed, on a zero-match query, and after enter and esc — so the
+// header, list and footer never jump by a line.
+func TestFilterKeepsLayoutStable(t *testing.T) {
+	count := func(m Model) int { return len(strings.Split(m.mainView(), "\n")) }
+	sizes := [][2]int{{160, 60}, {120, 40}, {100, 30}, {80, 24}, {40, 20}}
+	for _, sz := range sizes {
+		for _, nodes := range []int{0, 6} {
+			m, ms := newTestModel(t, sz[0], sz[1])
+			for i := 0; i < nodes; i++ {
+				if _, err := ms.AddMember(m.roomID, newKey(t, ""), fmt.Sprintf("node-%02d", i), reachable); err != nil {
+					t.Fatal(err)
+				}
+			}
+			m.refresh()
+			base := count(m)
+			opened := send(m, keyPress("/"))
+			if got := count(opened); got != base {
+				t.Errorf("%v nodes=%d: opening / changed the height %d -> %d", sz, nodes, base, got)
+			}
+			typed := typeText(opened, "node-0")
+			if got := count(typed); got != base {
+				t.Errorf("%v nodes=%d: typing a query changed the height %d -> %d", sz, nodes, base, got)
+			}
+			zero := typeText(send(m, keyPress("/")), "zzz")
+			if got := count(zero); got != base {
+				t.Errorf("%v nodes=%d: a zero-match query changed the height %d -> %d", sz, nodes, base, got)
+			}
+			entered := send(typed, keyPress("enter"))
+			if got := count(entered); got != base {
+				t.Errorf("%v nodes=%d: enter changed the height %d -> %d", sz, nodes, base, got)
+			}
+			cleared := send(entered, keyPress("esc"))
+			if got := count(cleared); got != base {
+				t.Errorf("%v nodes=%d: esc changed the height %d -> %d", sz, nodes, base, got)
+			}
+			// With the filter in the footer (vim-style), the table header
+			// itself stays on the exact same line across every filter state.
+			if nodes > 0 {
+				hdrLine := func(mod Model) int {
+					for i, l := range strings.Split(plain(mod), "\n") {
+						if strings.Contains(l, "NAME") && strings.Contains(l, "STATUS") {
+							return i
+						}
+					}
+					return -1
+				}
+				baseHdr := hdrLine(m)
+				for label, st := range map[string]Model{"typing": typed, "zero": zero, "entered": entered, "cleared": cleared} {
+					if got := hdrLine(st); got != baseHdr {
+						t.Errorf("%v nodes=%d: %s shifted table header line %d -> %d", sz, nodes, label, baseHdr, got)
+					}
+				}
+			}
+		}
+	}
+}
+
+// TestFilterZeroMatchHint: a filter that hides every row explains itself inside
+// the list pane instead of leaving a blank body.
+func TestFilterZeroMatchHint(t *testing.T) {
+	m, ms := newTestModel(t, 120, 40)
+	ms.AddMember(m.roomID, newKey(t, ""), "gpu", reachable)
+	m.refresh()
+	m = typeText(send(m, keyPress("/")), "zzz")
+	if m.rowCount() != 0 {
+		t.Fatalf("rowCount = %d, want 0", m.rowCount())
+	}
+	v := plain(m)
+	for _, want := range []string{`No matches for "zzz"`, "(esc to clear)"} {
+		if !strings.Contains(v, want) {
+			t.Errorf("missing %q in the zero-match view:\n%s", want, v)
+		}
+	}
+	if strings.Contains(v, "No nodes yet") {
+		t.Errorf("the zero-match state must be distinct from the empty room:\n%s", v)
+	}
+}
+
+// TestFilterArrowNavigation: up/down and ctrl+p/ctrl+n step the selection
+// through the filtered list while the query is still open, and the detail pane
+// follows — no need to leave filter mode first.
+func TestFilterArrowNavigation(t *testing.T) {
+	m, ms := newTestModel(t, 120, 40)
+	for _, name := range []string{"gpu-1", "gpu-2", "gpu-3"} {
+		ms.AddMember(m.roomID, newKey(t, ""), name, reachable)
+	}
+	m.refresh()
+	m = typeText(send(m, keyPress("/")), "gpu")
+	if m.mode != modeFilter || m.rowCount() != 3 {
+		t.Fatalf("setup: mode=%v rows=%d", m.mode, m.rowCount())
+	}
+	if m.cursor != 0 {
+		t.Fatalf("cursor = %d, want 0", m.cursor)
+	}
+	m = send(m, keyPress("down"), keyPress("ctrl+n"))
+	if m.cursor != 2 || m.mode != modeFilter {
+		t.Fatalf("two downs should reach row 2 in filter mode: cursor=%d mode=%v", m.cursor, m.mode)
+	}
+	if v := plain(m); !strings.Contains(v, "(on gpu-3)") {
+		t.Errorf("the detail pane should follow the selection while filtering:\n%s", v)
+	}
+	// Clamped at the last row.
+	if m = send(m, keyPress("down"), keyPress("ctrl+n"), keyPress("down")); m.cursor != 2 {
+		t.Fatalf("cursor = %d, want it clamped to 2", m.cursor)
+	}
+	m = send(m, keyPress("up"), keyPress("ctrl+p"))
+	if m.cursor != 0 || m.mode != modeFilter {
+		t.Fatalf("two ups should reach row 0 in filter mode: cursor=%d mode=%v", m.cursor, m.mode)
+	}
+	// Clamped at the first row.
+	if m = send(m, keyPress("up"), keyPress("ctrl+p")); m.cursor != 0 {
+		t.Fatalf("cursor = %d, want it clamped to 0", m.cursor)
+	}
+	if v := plain(m); !strings.Contains(v, "(on gpu-1)") {
+		t.Errorf("the detail pane should follow the selection back to the top:\n%s", v)
+	}
+	// enter keeps the selection and returns to list navigation.
+	m = send(m, keyPress("down"), keyPress("enter"))
+	if m.mode != modeNormal || m.cursor != 1 || m.query != "gpu" {
+		t.Fatalf("enter: mode=%v cursor=%d query=%q", m.mode, m.cursor, m.query)
+	}
+}
+
+// TestNodeDetailUptime: the edge row carries the node's uptime, matching
+// `ssh tunn.sh info` — `region · nat · up <dur>`, or just `up <dur>` when the
+// mesh reports no edge.
+func TestNodeDetailUptime(t *testing.T) {
+	m, ms := newTestModel(t, 120, 40)
+	ms.AddMember(m.roomID, newKey(t, ""), "gpu", reachable)
+	m.refresh()
+	mem := member(t, ms, m.roomID, "gpu")
+	m.now = time.Now()
+	since := m.now.Add(-3 * 24 * time.Hour)
+
+	m.online[mem.Key] = mesh.NodeInfo{Name: "gpu", Key: mem.Key, Region: "sjc", NAT: "cone", Since: since}
+	if got := ansi.Strip(m.nodeDetail(mem, m.frameW())); !strings.Contains(got, "sjc · cone · up 3d") {
+		t.Errorf("region, nat and uptime:\n%s", got)
+	}
+	m.online[mem.Key] = mesh.NodeInfo{Name: "gpu", Key: mem.Key, Since: since}
+	if got := ansi.Strip(m.nodeDetail(mem, m.frameW())); !strings.Contains(got, "up 3d") || strings.Contains(got, " · ") {
+		t.Errorf("uptime only (no edge):\n%s", got)
+	}
+	m.online[mem.Key] = mesh.NodeInfo{Name: "gpu", Key: mem.Key, Region: "sjc", NAT: "cone"}
+	if got := ansi.Strip(m.nodeDetail(mem, m.frameW())); !strings.Contains(got, "sjc · cone") || strings.Contains(got, "up ") {
+		t.Errorf("an old node with no uptime should show just the edge:\n%s", got)
+	}
+	m.online[mem.Key] = mesh.NodeInfo{Name: "gpu", Key: mem.Key}
+	if got := ansi.Strip(m.nodeDetail(mem, m.frameW())); strings.Contains(got, "edge") {
+		t.Errorf("a node with no edge info should have no edge row:\n%s", got)
 	}
 }

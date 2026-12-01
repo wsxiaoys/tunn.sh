@@ -580,6 +580,14 @@ func (m Model) filterKey(msg tea.KeyPressMsg) (tea.Model, tea.Cmd) {
 		m.mode = modeNormal
 		m.filterIn.Blur()
 		return m, nil
+	case "up", "ctrl+p":
+		// Arrows step the selection through the filtered list without
+		// leaving the filter, so the detail pane follows live.
+		m.moveCursor(-1)
+		return m, nil
+	case "down", "ctrl+n":
+		m.moveCursor(1)
+		return m, nil
 	}
 	return m.updateFilter(msg)
 }

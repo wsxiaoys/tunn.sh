@@ -15,7 +15,7 @@ import (
 )
 
 const (
-	frameMaxW = 76
+	frameMaxW = 104
 	frameMinW = 30
 	bodyH     = 14 // fixed so header/footer don't jump between views
 	headerH   = 3
@@ -48,12 +48,14 @@ const (
 
 // bodyHeight is the body's line budget: bodyH on a compact or uninitialized
 // terminal, growing with the terminal so a tall window lists more rows, and
-// capped so the frame stays balanced on a giant monitor (see mainView).
+// capped so the frame stays balanced on a giant monitor (see mainView). The
+// cap keeps the TUI in a landscape shape on a desktop terminal — a handful of
+// list rows over the detail block — instead of a tall empty column.
 func (m Model) bodyHeight() int {
 	if m.h <= 0 {
 		return bodyH
 	}
-	return max(bodyH, min(m.h-headerH-footerH-4, 30))
+	return max(bodyH, min(m.h-headerH-footerH-4, 20))
 }
 
 // listRows is the height of the scroll pane below the table header: the body
@@ -130,10 +132,13 @@ func (m Model) mainView() string {
 	if m.mode == modePair {
 		h = max(h, lipgloss.Height(body))
 	}
-	body = clipHeight(body, h)
-	if m.h == 0 || m.h >= headerH+h+footerH+2 {
-		body = lipgloss.Place(W, h, lipgloss.Left, lipgloss.Top, body)
-	}
+	// Every view renders exactly h body lines — a short one (a zero-match
+	// filter, an empty room) is padded with blanks — so the frame height is
+	// identical whatever the mode or the filter state, and the footer never
+	// jumps. Otherwise long content (e.g. a wrapped ssh key) grows the frame
+	// and re-centers the whole screen as the selection moves.
+	body = padHeight(clipHeight(body, h), h)
+	body = lipgloss.Place(W, h, lipgloss.Left, lipgloss.Top, body)
 	body = lipgloss.NewStyle().MaxWidth(W).Render(body)
 
 	frame := lipgloss.JoinVertical(lipgloss.Left,
@@ -257,14 +262,7 @@ func (m Model) table(W int, heads []string, bases []int, n int,
 	// adding a row or moving the selection never shifts the detail block or
 	// changes how many rows are listed. A long ssh key is clipped and a
 	// short detail padded, so the body is always exactly bodyHeight() lines.
-	// An active (or being typed) filter takes the pane's first line, so the
-	// list below it shrinks by one and the body height is unchanged.
 	budget := m.listRows()
-	var head []string
-	if fb := m.filterBar(W); fb != "" {
-		head = append(head, fb)
-		budget--
-	}
 	det := ""
 	if n > 0 {
 		det = detail(min(m.cursor, n-1))
@@ -274,7 +272,12 @@ func (m Model) table(W int, heads []string, bases []int, n int,
 	above, below := start, max(n-(start+rows), 0)
 
 	block := make([]string, 0, budget)
-	if above > 0 {
+	switch {
+	case n == 0 && m.query != "":
+		// A filter that hides every row explains itself inside the list
+		// pane, so the body keeps its height and the footer never jumps.
+		block = append(block, lipgloss.PlaceHorizontal(W-1, lipgloss.Center, m.noMatch()))
+	case above > 0:
 		block = append(block, t.Muted.Render(fmt.Sprintf("  … %d above", above)))
 	}
 	for i := start; i < min(start+rows, n); i++ {
@@ -297,7 +300,7 @@ func (m Model) table(W int, heads []string, bases []int, n int,
 		block = append(block, "")
 	}
 
-	out := append(head, padRight(line("  ", heads, t.TableHd), W-1)+" ")
+	out := []string{padRight(line("  ", heads, t.TableHd), W-1) + " "}
 	bar := scrollbar(n, start, rows, budget)
 	for i, l := range block {
 		g := " "
@@ -406,10 +409,7 @@ const emptyHint = "Your keys reach every node. Peers reach shared nodes only."
 func (m Model) nodesView(W int) string {
 	t := m.theme
 	rows := m.rows()
-	if len(rows) == 0 {
-		if m.query != "" {
-			return m.noMatch()
-		}
+	if len(rows) == 0 && m.query == "" {
 		// The invite and add dialogs show the commands, so the empty view
 		// only says which key opens them.
 		lines := []string{t.Bold.Render("No nodes yet."), ""}
@@ -465,17 +465,27 @@ func (m Model) nodeDetail(mem store.Member, W int) string {
 	if on && n.Shell != "" {
 		lines = append(lines, row("shell", t.Text.Render(truncate(n.Shell, W-10))))
 	}
-	// The edge that holds the tunnel and its NAT class; either may be empty on
-	// a local mesh, and the row is omitted when both are.
-	if on && (n.Region != "" || n.NAT != "") {
-		val := n.Region
+	// The edge that holds the tunnel, its NAT class and how long the node has
+	// been up — matching `ssh tunn.sh info`'s `region · nat · up <dur>` cell.
+	// Each part is optional (a local mesh reports no edge), and the row is
+	// omitted when the node reported none of them.
+	if on {
+		var parts []string
 		switch {
-		case n.Region != "" && n.NAT != "":
-			val = n.Region + " · " + n.NAT
-		case n.Region == "":
-			val = "nat: " + n.NAT
+		case n.Region != "":
+			parts = append(parts, n.Region)
+			if n.NAT != "" {
+				parts = append(parts, n.NAT)
+			}
+		case n.NAT != "":
+			parts = append(parts, "nat: "+n.NAT)
 		}
-		lines = append(lines, row("edge", t.Text.Render(val)))
+		if !n.Since.IsZero() {
+			parts = append(parts, "up "+upDur(m.now.Sub(n.Since)))
+		}
+		if len(parts) > 0 {
+			lines = append(lines, row("edge", t.Text.Render(strings.Join(parts, " · "))))
+		}
 	}
 	lines = append(lines, m.keyLine("key", mem.Key, W))
 	return strings.Join(lines, "\n")
@@ -494,9 +504,6 @@ func (m Model) keyLine(label, key string, W int) string {
 func (m Model) devicesView(W int) string {
 	t := m.theme
 	rows := m.rows()
-	if len(rows) == 0 && m.query != "" {
-		return m.noMatch()
-	}
 	cells := func(i int) ([]string, bool) {
 		mem := rows[i]
 		if mem.Device {
@@ -568,20 +575,19 @@ func ago(d time.Duration) string {
 	return fmt.Sprintf("%dd ago", int(d.Hours()/24))
 }
 
-// filterBar is the "/" filter's search line: the live input while typing, a
-// subtle indicator while a filter is active, and "" otherwise. It takes the
-// list pane's first line, so the body height never changes with a filter.
-func (m Model) filterBar(W int) string {
-	t := m.theme
-	if m.mode == modeFilter {
-		m.filterIn.SetWidth(max(W-lipgloss.Width(m.filterIn.Prompt)-1, 4))
-		return m.filterIn.View()
+// upDur renders a node's uptime tersely, matching `ssh tunn.sh info`'s net
+// cell: sub-minute as `<1m`, then whole minutes under an hour, whole hours
+// under two days, and whole days beyond that.
+func upDur(d time.Duration) string {
+	switch {
+	case d < time.Minute:
+		return "<1m"
+	case d < time.Hour:
+		return fmt.Sprintf("%dm", int(d.Minutes()))
+	case d < 48*time.Hour:
+		return fmt.Sprintf("%dh", int(d.Hours()))
 	}
-	if m.query == "" {
-		return ""
-	}
-	hint := "  (esc to clear)"
-	return t.Muted.Render("/"+truncate(m.query, max(W-lipgloss.Width(hint)-2, 4))) + t.Subtle.Render(hint)
+	return fmt.Sprintf("%dd", int(d.Hours()/24))
 }
 
 // noMatch is the empty state when a filter hides every row. / clears the line
@@ -808,6 +814,12 @@ func (m Model) footer(W int) string {
 		}
 	case modeAddDevice:
 		hints = []key.Binding{key.NewBinding(key.WithKeys("enter"), key.WithHelp("enter", "select")), k.Back}
+	case modeFilter:
+		hints = []key.Binding{
+			key.NewBinding(key.WithKeys("up", "down"), key.WithHelp("↑/↓", "select")),
+			key.NewBinding(key.WithKeys("enter"), key.WithHelp("enter", "keep")),
+			key.NewBinding(key.WithKeys("esc"), key.WithHelp("esc", "clear")),
+		}
 	default:
 		hints = []key.Binding{k.Filter, k.Add, k.Edit, k.Revoke, k.Help, k.Quit}
 		if m.tab == tabNodes && m.pairReg != nil {
@@ -840,12 +852,24 @@ func (m Model) footer(W int) string {
 		return rule + "\n" + st.Render(truncate(m.flash, W))
 	}
 	left := ""
-	if m.mode == modeNormal {
+	switch {
+	case m.mode == modeFilter:
+		maxIn := max(W-lipgloss.Width(right)-lipgloss.Width(m.filterIn.Prompt)-4, 8)
+		m.filterIn.SetWidth(maxIn)
+		left = m.filterIn.View()
+	case m.mode == modeNormal && m.query != "":
+		maxQ := max(W-lipgloss.Width(right)-4, 6)
+		left = t.Accent.Render("/") + t.Text.Render(truncate(m.query, maxQ))
+	case m.mode == modeNormal:
 		left = t.Muted.Render(fmt.Sprintf("%d/%d nodes online", len(m.online), len(m.nodes())))
 	}
 	line := justify(left, right, W)
 	if lipgloss.Width(line) > W {
-		line = right
+		if m.mode == modeFilter {
+			line = truncate(left, W)
+		} else {
+			line = right
+		}
 	}
 	return rule + "\n" + line
 }
