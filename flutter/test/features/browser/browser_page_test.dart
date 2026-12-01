@@ -2193,4 +2193,62 @@ void main() {
     expect(find.text('NODES'), findsOneWidget);
     expect(browserWorkspace.tabCount, 1);
   });
+
+  testWidgets(
+    'initialShowHome lands on an opaque Home surface with tabs kept offstage',
+    (tester) async {
+      final browserWorkspace = workspace();
+      await browserWorkspace.ensureProxy();
+      final roomController = await room(const [
+        RoomNode(name: 'laptop', online: true),
+      ]);
+      await browserWorkspace.openUrl('http://laptop.tunn:7317/');
+
+      await tester.pumpWidget(
+        MaterialApp(
+          theme: ThemeData.dark(),
+          home: BrowserPage(
+            workspace: browserWorkspace,
+            roomController: roomController,
+            palette: AppPalette.catppuccin,
+            initialShowHome: true,
+          ),
+        ),
+      );
+      await tester.pumpAndSettle();
+
+      // Home is showing over the live tab, painted on an opaque backdrop, and
+      // the tab IndexedStack is offstage so native WKWebViews cannot bleed
+      // through on iOS.
+      expect(find.text('NODES'), findsOneWidget);
+      final surface = tester.widget<ColoredBox>(
+        find.byKey(const ValueKey('browser-home-surface')),
+      );
+      expect(surface.color.a, 1.0);
+      final offstage = tester.widget<Offstage>(
+        find
+            .ancestor(
+              of: find.byType(IndexedStack, skipOffstage: false),
+              matching: find.byType(Offstage),
+            )
+            .first,
+      );
+      expect(offstage.offstage, isTrue);
+      expect(browserWorkspace.tabCount, 1);
+
+      // Tapping Home toggles back to the live tab and brings it onstage.
+      await tester.tap(find.byKey(const ValueKey('browser-home-button')));
+      await tester.pumpAndSettle();
+      expect(find.text('NODES'), findsNothing);
+      final onstage = tester.widget<Offstage>(
+        find
+            .ancestor(
+              of: find.byType(IndexedStack),
+              matching: find.byType(Offstage),
+            )
+            .first,
+      );
+      expect(onstage.offstage, isFalse);
+    },
+  );
 }

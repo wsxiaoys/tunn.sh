@@ -327,7 +327,7 @@ class _RoomShellState extends State<RoomShell> with WidgetsBindingObserver {
   /// Back returns straight to the terminal.
   void _openTerminalUrl(String url) {
     _browserWorkspace.newTab(url: url);
-    unawaited(_openBrowser());
+    unawaited(_openBrowser(showHome: false));
   }
 
   /// Opens the in-app demo: the ordinary terminal screen running the bundled,
@@ -351,7 +351,7 @@ class _RoomShellState extends State<RoomShell> with WidgetsBindingObserver {
   /// Opens the room-wide Browser, starting the room's SOCKS5 proxy lazily. The
   /// tabs belong to the shell, so popping the page keeps every tab (and its
   /// `WKWebView`) alive.
-  Future<void> _openBrowser() async {
+  Future<void> _openBrowser({bool showHome = true}) async {
     if (_browserPageOpen) return;
     _browserPageOpen = true;
     unawaited(_browserWorkspace.ensureProxy());
@@ -361,6 +361,7 @@ class _RoomShellState extends State<RoomShell> with WidgetsBindingObserver {
           workspace: _browserWorkspace,
           roomController: widget.roomController,
           palette: widget.themeController.palette,
+          initialShowHome: showHome,
         ),
       ),
     );

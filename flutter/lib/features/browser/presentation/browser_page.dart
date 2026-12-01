@@ -33,6 +33,7 @@ class BrowserPage extends StatefulWidget {
     required this.roomController,
     required this.palette,
     this.initialUrl,
+    this.initialShowHome = false,
     this.quickPorts = defaultBrowserPorts,
     super.key,
   });
@@ -50,6 +51,12 @@ class BrowserPage extends StatefulWidget {
   /// A URL to open as soon as the page appears, or null for the empty home
   /// state.
   final String? initialUrl;
+
+  /// Whether to land on the Home / Launcher overlay when entering the Browser
+  /// even if tabs are already open (used by the Room's Browser card so saved
+  /// Apps, Bookmarks, Nodes and Recent are immediately reachable; ignored when
+  /// [initialUrl] is provided).
+  final bool initialShowHome;
 
   /// The one-tap ports offered in the node launcher.
   final List<int> quickPorts;
@@ -128,7 +135,7 @@ class _BrowserPageState extends State<BrowserPage>
   /// and toggling back returns to the page the user was on. Opening any saved
   /// App, bookmark, node or recent from Home clears it, so the navigation lands
   /// straight on the page.
-  bool _homeVisible = false;
+  late bool _homeVisible = widget.initialShowHome && widget.initialUrl == null;
 
   /// Drops the ids of tabs that are no longer open.
   void _pruneMountedTabs(List<BrowserTab> tabs) {
@@ -1017,17 +1024,20 @@ class _BrowserPageState extends State<BrowserPage>
         }
         final children = <Widget>[
           Positioned.fill(
-            child: IndexedStack(
-              index: workspace.activeIndex,
-              children: [
-                for (final tab in tabs)
-                  KeyedSubtree(
-                    key: ValueKey(tab.id),
-                    child: _mountedTabIds.contains(tab.id)
-                        ? _tabView(tab, workspace.endpoint)
-                        : const SizedBox.shrink(),
-                  ),
-              ],
+            child: Offstage(
+              offstage: _homeShowing,
+              child: IndexedStack(
+                index: workspace.activeIndex,
+                children: [
+                  for (final tab in tabs)
+                    KeyedSubtree(
+                      key: ValueKey(tab.id),
+                      child: _mountedTabIds.contains(tab.id)
+                          ? _tabView(tab, workspace.endpoint)
+                          : const SizedBox.shrink(),
+                    ),
+                ],
+              ),
             ),
           ),
         ];
@@ -1109,8 +1119,11 @@ class _BrowserPageState extends State<BrowserPage>
     final apps = widget.workspace.apps;
     final bookmarks = widget.workspace.bookmarks;
     final recents = widget.workspace.recentUrls;
-    return ListView(
-      padding: const EdgeInsets.fromLTRB(18, 16, 18, 32),
+    return ColoredBox(
+      key: const ValueKey('browser-home-surface'),
+      color: theme.scaffoldBackgroundColor,
+      child: ListView(
+        padding: const EdgeInsets.fromLTRB(18, 16, 18, 32),
       children: [
         if (apps.isNotEmpty) ...[
           const TunnSectionLabel('Apps'),
@@ -1196,6 +1209,7 @@ class _BrowserPageState extends State<BrowserPage>
             const SizedBox(height: 8),
           ],
       ],
+      ),
     );
   }
 
