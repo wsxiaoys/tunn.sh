@@ -185,12 +185,12 @@ func TestBuildEnvAgentSock(t *testing.T) {
 	}
 
 	// No forwarding: the node's own value passes through untouched.
-	if n, v := value(buildEnv(nil, nil, "")); n != 1 || v != "/node/own/agent.sock" {
+	if n, v := value(buildEnv(nil, nil, "", nil)); n != 1 || v != "/node/own/agent.sock" {
 		t.Fatalf("without forwarding: %s x%d = %q; want the node's own once", authSock, n, v)
 	}
 
 	// Forwarding: exactly one, and it is the forwarded socket.
-	if n, v := value(buildEnv(nil, nil, "/forwarded/agent.sock")); n != 1 || v != "/forwarded/agent.sock" {
+	if n, v := value(buildEnv(nil, nil, "/forwarded/agent.sock", nil)); n != 1 || v != "/forwarded/agent.sock" {
 		t.Fatalf("with forwarding: %s x%d = %q; want the forwarded one once", authSock, n, v)
 	}
 }

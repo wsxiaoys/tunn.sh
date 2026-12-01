@@ -229,6 +229,110 @@ func TestPtySSHTTY(t *testing.T) {
 	}
 }
 
+// Every inner session exports the standard OpenSSH SSH_CLIENT and
+// SSH_CONNECTION from the connection's own endpoints — the interactive shell
+// (with a pty) and a non-interactive exec alike. A daemon started from an SSH
+// shell inherits its parent's values; those must be replaced, not leaked.
+func TestSSHClientEnv(t *testing.T) {
+	t.Setenv("SHELL", "/bin/sh")
+	t.Setenv("SSH_CLIENT", "203.0.113.9 1111 2222") // the node's own; must not leak
+	t.Setenv("SSH_CONNECTION", "203.0.113.9 1111 10.0.0.1 2222")
+
+	const printEnv = `printf 'C:%s\nCF:%s\nE\n' "$SSH_CLIENT" "$SSH_CONNECTION"`
+	srv := newInnerServer(hostKey(t), printEnv)
+	k := signer(t)
+	srv.setKeys([]string{string(ssh.MarshalAuthorizedKey(k.PublicKey()))})
+
+	// A listener of our own, so both real endpoints (the caller's and the
+	// node's) are known and can be compared verbatim.
+	l, err := net.Listen("tcp", "127.0.0.1:0")
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer l.Close()
+	server := l.Addr().String()
+	conns := make(chan net.Addr, 1)
+	go func() {
+		a, err := l.Accept()
+		if err != nil {
+			conns <- nil
+			return
+		}
+		conns <- a.RemoteAddr()
+		srv.serveConn(a)
+	}()
+	b, err := net.Dial("tcp", server)
+	if err != nil {
+		t.Fatal(err)
+	}
+	c, chans, reqs, err := ssh.NewClientConn(b, "test", &ssh.ClientConfig{
+		User:            "x",
+		Auth:            []ssh.AuthMethod{ssh.PublicKeys(k)},
+		HostKeyCallback: ssh.FixedHostKey(srv.hostKey.PublicKey()),
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	cl := ssh.NewClient(c, chans, reqs)
+	t.Cleanup(func() { cl.Close() })
+
+	client := <-conns
+	if client == nil {
+		t.Fatal("no accepted connection")
+	}
+	cHost, cPort, err := net.SplitHostPort(client.String())
+	if err != nil {
+		t.Fatalf("caller addr %q: %v", client, err)
+	}
+	sHost, sPort, err := net.SplitHostPort(server)
+	if err != nil {
+		t.Fatalf("node addr %q: %v", server, err)
+	}
+	wantClient := cHost + " " + cPort + " " + sPort
+	wantConn := cHost + " " + cPort + " " + sHost + " " + sPort
+
+	check := func(t *testing.T, out string) {
+		var sc, sq string
+		for _, line := range strings.Split(out, "\n") {
+			line = strings.TrimRight(line, "\r")
+			switch {
+			case strings.HasPrefix(line, "C:"):
+				sc = strings.TrimPrefix(line, "C:")
+			case strings.HasPrefix(line, "CF:"):
+				sq = strings.TrimPrefix(line, "CF:")
+			}
+		}
+		if sc != wantClient {
+			t.Errorf("SSH_CLIENT = %q, want %q", sc, wantClient)
+		}
+		if sq != wantConn {
+			t.Errorf("SSH_CONNECTION = %q, want %q", sq, wantConn)
+		}
+	}
+
+	// Interactive login with a pty.
+	s, _ := cl.NewSession()
+	var out bytes.Buffer
+	s.Stdout = &out
+	if err := s.RequestPty("xterm", 24, 80, ssh.TerminalModes{}); err != nil {
+		t.Fatal(err)
+	}
+	if err := s.Shell(); err != nil {
+		t.Fatal(err)
+	}
+	_ = s.Wait()
+	check(t, out.String())
+
+	// Non-interactive exec, no pty.
+	out.Reset()
+	s, _ = cl.NewSession()
+	s.Stdout = &out
+	if err := s.Run(printEnv); err != nil {
+		t.Fatal(err)
+	}
+	check(t, out.String())
+}
+
 // forwardTestServer is an inner server with one authorized caller.
 func forwardTestServer(t *testing.T) *ssh.Client {
 	t.Helper()
