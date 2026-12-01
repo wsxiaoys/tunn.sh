@@ -1,6 +1,7 @@
 import 'dart:async';
 
 import 'package:conduit/core/app_failure.dart';
+import 'package:conduit/core/demo_mode.dart';
 import 'package:conduit/core/presentation/theme_sheet.dart';
 import 'package:conduit/core/theme/theme_controller.dart';
 import 'package:conduit/features/app_lock/presentation/app_lock_controller.dart';
@@ -8,6 +9,7 @@ import 'package:conduit/features/browser/data/browser_storage_repository.dart';
 import 'package:conduit/features/browser/data/tunn_socks_proxy.dart';
 import 'package:conduit/features/browser/presentation/browser_page.dart';
 import 'package:conduit/features/browser/presentation/browser_workspace_controller.dart';
+import 'package:conduit/features/demo/presentation/demo_terminal_page.dart';
 import 'package:conduit/features/room/domain/room_identity.dart';
 import 'package:conduit/features/room/domain/room_info.dart';
 import 'package:conduit/features/room/presentation/onboarding_page.dart';
@@ -71,6 +73,7 @@ class RoomShell extends StatefulWidget {
 class _RoomShellState extends State<RoomShell> with WidgetsBindingObserver {
   bool _terminalPageOpen = false;
   bool _browserPageOpen = false;
+  bool _demoPageOpen = false;
   bool _showingHostKeyPrompt = false;
 
   /// The room-wide Browser tabs, owned here so they outlive any single Browser
@@ -258,6 +261,9 @@ class _RoomShellState extends State<RoomShell> with WidgetsBindingObserver {
             return OnboardingPage(
               controller: controller,
               palette: widget.themeController.palette,
+              onOpenDemo: tunnDemoEnabled
+                  ? () => unawaited(_openDemo())
+                  : null,
             );
           case RoomStatus.connecting:
             final room = controller.room;
@@ -313,6 +319,24 @@ class _RoomShellState extends State<RoomShell> with WidgetsBindingObserver {
   void _openTerminalUrl(String url) {
     _browserWorkspace.newTab(url: url);
     unawaited(_openBrowser());
+  }
+
+  /// Opens the in-app demo: the ordinary terminal screen running the bundled,
+  /// fully local session (and its bundled files tree). It shares nothing with
+  /// the room's live sessions or its store, so a reviewer can exercise the
+  /// client with no room, key or node.
+  Future<void> _openDemo() async {
+    if (_demoPageOpen) return;
+    _demoPageOpen = true;
+    await Navigator.of(context).push(
+      MaterialPageRoute<void>(
+        builder: (_) => DemoTerminalPage(
+          themeController: widget.themeController,
+          sshRepository: widget.terminalRepository,
+        ),
+      ),
+    );
+    _demoPageOpen = false;
   }
 
   /// Opens the room-wide Browser, starting the room's SOCKS5 proxy lazily. The
