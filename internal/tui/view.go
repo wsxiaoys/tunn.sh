@@ -44,15 +44,25 @@ const (
 	// whichever tab or row is selected, and keeps the list's row count
 	// constant as the selection moves.
 	detailH = 6
-
-	// listRows is the height of the scroll pane below the table header: the
-	// body minus the header, the blank separator and the detail block.
-	listRows = bodyH - 2 - detailH
 )
+
+// bodyHeight is the body's line budget: bodyH on a compact or uninitialized
+// terminal, growing with the terminal so a tall window lists more rows, and
+// capped so the frame stays balanced on a giant monitor (see mainView).
+func (m Model) bodyHeight() int {
+	if m.h <= 0 {
+		return bodyH
+	}
+	return max(bodyH, min(m.h-headerH-footerH-4, 30))
+}
+
+// listRows is the height of the scroll pane below the table header: the body
+// minus the header, the blank separator and the detail block.
+func (m Model) listRows() int { return m.bodyHeight() - 2 - detailH }
 
 // scrollStep is how many rows PageUp / PageDown move the selection: one pane
 // of list minus the row the hint line takes.
-const scrollStep = listRows - 1
+func (m Model) scrollStep() int { return max(m.listRows()-1, 1) }
 
 // View implements tea.Model.
 func (m Model) View() tea.View {
@@ -116,9 +126,9 @@ func (m Model) mainView() string {
 	// the frame and re-centers the whole screen as the selection moves.
 	// The pairing dialog is the exception: its QR code needs more room than
 	// bodyH, and pairView only shows the code when the terminal has it.
-	h := bodyH
+	h := m.bodyHeight()
 	if m.mode == modePair {
-		h = max(bodyH, lipgloss.Height(body))
+		h = max(h, lipgloss.Height(body))
 	}
 	body = clipHeight(body, h)
 	if m.h == 0 || m.h >= headerH+h+footerH+2 {
@@ -246,16 +256,24 @@ func (m Model) table(W int, heads []string, bases []int, n int,
 	// The list and the detail block each own a fixed slice of the body, so
 	// adding a row or moving the selection never shifts the detail block or
 	// changes how many rows are listed. A long ssh key is clipped and a
-	// short detail padded, so the body is always exactly bodyH lines.
+	// short detail padded, so the body is always exactly bodyHeight() lines.
+	// An active (or being typed) filter takes the pane's first line, so the
+	// list below it shrinks by one and the body height is unchanged.
+	budget := m.listRows()
+	var head []string
+	if fb := m.filterBar(W); fb != "" {
+		head = append(head, fb)
+		budget--
+	}
 	det := ""
 	if n > 0 {
 		det = detail(min(m.cursor, n-1))
 	}
 	det = padHeight(clipHeight(det, detailH), detailH)
-	start, rows := window(m.cursor, listRows, n)
+	start, rows := window(m.cursor, budget, n)
 	above, below := start, max(n-(start+rows), 0)
 
-	block := make([]string, 0, listRows)
+	block := make([]string, 0, budget)
 	if above > 0 {
 		block = append(block, t.Muted.Render(fmt.Sprintf("  … %d above", above)))
 	}
@@ -275,12 +293,12 @@ func (m Model) table(W int, heads []string, bases []int, n int,
 	}
 	// Pad the pane to its full height so the detail block keeps the same top
 	// line whether the list holds one row or twenty.
-	for len(block) < listRows {
+	for len(block) < budget {
 		block = append(block, "")
 	}
 
-	out := []string{padRight(line("  ", heads, t.TableHd), W-1) + " "}
-	bar := scrollbar(n, start, rows, listRows)
+	out := append(head, padRight(line("  ", heads, t.TableHd), W-1)+" ")
+	bar := scrollbar(n, start, rows, budget)
 	for i, l := range block {
 		g := " "
 		switch bar[i] {
@@ -387,8 +405,11 @@ const emptyHint = "Your keys reach every node. Peers reach shared nodes only."
 
 func (m Model) nodesView(W int) string {
 	t := m.theme
-	rows := m.nodes()
+	rows := m.rows()
 	if len(rows) == 0 {
+		if m.query != "" {
+			return m.noMatch()
+		}
 		// The invite and add dialogs show the commands, so the empty view
 		// only says which key opens them.
 		lines := []string{t.Bold.Render("No nodes yet."), ""}
@@ -444,6 +465,18 @@ func (m Model) nodeDetail(mem store.Member, W int) string {
 	if on && n.Shell != "" {
 		lines = append(lines, row("shell", t.Text.Render(truncate(n.Shell, W-10))))
 	}
+	// The edge that holds the tunnel and its NAT class; either may be empty on
+	// a local mesh, and the row is omitted when both are.
+	if on && (n.Region != "" || n.NAT != "") {
+		val := n.Region
+		switch {
+		case n.Region != "" && n.NAT != "":
+			val = n.Region + " · " + n.NAT
+		case n.Region == "":
+			val = "nat: " + n.NAT
+		}
+		lines = append(lines, row("edge", t.Text.Render(val)))
+	}
 	lines = append(lines, m.keyLine("key", mem.Key, W))
 	return strings.Join(lines, "\n")
 }
@@ -460,7 +493,10 @@ func (m Model) keyLine(label, key string, W int) string {
 // with a uniform presence status. The key is in the detail block below.
 func (m Model) devicesView(W int) string {
 	t := m.theme
-	rows := m.devices()
+	rows := m.rows()
+	if len(rows) == 0 && m.query != "" {
+		return m.noMatch()
+	}
 	cells := func(i int) ([]string, bool) {
 		mem := rows[i]
 		if mem.Device {
@@ -503,9 +539,14 @@ func (m Model) presence(connected bool) string {
 	return "○ offline"
 }
 
-// lastSeen describes when a paired browser was last online.
+// lastSeen describes when a device was last online: a paired browser's relay
+// socket, or an ssh key's last open connection.
 func (m Model) lastSeen(mem store.Member) string {
-	on, last := m.mesh.DeviceSeen(mem.Key)
+	seen := m.mesh.DeviceSeen
+	if !mem.Device {
+		seen = m.mesh.SSHSeen
+	}
+	on, last := seen(mem.Key)
 	switch {
 	case on:
 		return "now"
@@ -525,6 +566,28 @@ func ago(d time.Duration) string {
 		return fmt.Sprintf("%dh ago", int(d.Hours()))
 	}
 	return fmt.Sprintf("%dd ago", int(d.Hours()/24))
+}
+
+// filterBar is the "/" filter's search line: the live input while typing, a
+// subtle indicator while a filter is active, and "" otherwise. It takes the
+// list pane's first line, so the body height never changes with a filter.
+func (m Model) filterBar(W int) string {
+	t := m.theme
+	if m.mode == modeFilter {
+		m.filterIn.SetWidth(max(W-lipgloss.Width(m.filterIn.Prompt)-1, 4))
+		return m.filterIn.View()
+	}
+	if m.query == "" {
+		return ""
+	}
+	hint := "  (esc to clear)"
+	return t.Muted.Render("/"+truncate(m.query, max(W-lipgloss.Width(hint)-2, 4))) + t.Subtle.Render(hint)
+}
+
+// noMatch is the empty state when a filter hides every row. / clears the line
+// by esc, so the message says so.
+func (m Model) noMatch() string {
+	return m.theme.Bold.Render(fmt.Sprintf("No matches for %q", m.query)) + " " + m.theme.Muted.Render("(esc to clear)")
 }
 
 // noteDisplay renders the note as a single form row. The value is edited in
@@ -746,16 +809,22 @@ func (m Model) footer(W int) string {
 	case modeAddDevice:
 		hints = []key.Binding{key.NewBinding(key.WithKeys("enter"), key.WithHelp("enter", "select")), k.Back}
 	default:
-		hints = []key.Binding{k.Add, k.Edit, k.Revoke, k.Help, k.Quit}
+		hints = []key.Binding{k.Filter, k.Add, k.Edit, k.Revoke, k.Help, k.Quit}
 		if m.tab == tabNodes && m.pairReg != nil {
-			hints = []key.Binding{k.Invite, k.Add, k.Edit, k.Revoke, k.Help, k.Quit}
+			hints = []key.Binding{k.Filter, k.Invite, k.Add, k.Edit, k.Revoke, k.Help, k.Quit}
 		}
 		switch {
 		case len(m.rows()) == 0:
-			hints = []key.Binding{k.Add, k.Tab, k.Help, k.Quit}
-			if m.tab == tabNodes && m.pairReg != nil {
-				hints = []key.Binding{k.Invite, k.Add, k.Tab, k.Help, k.Quit}
+			if m.query != "" {
+				hints = []key.Binding{key.NewBinding(key.WithKeys("esc"), key.WithHelp("esc", "clear filter")), k.Tab, k.Help, k.Quit}
+				break
 			}
+			hints = []key.Binding{k.Filter, k.Add, k.Tab, k.Help, k.Quit}
+			if m.tab == tabNodes && m.pairReg != nil {
+				hints = []key.Binding{k.Filter, k.Invite, k.Add, k.Tab, k.Help, k.Quit}
+			}
+		case m.query != "":
+			hints = append(hints, key.NewBinding(key.WithKeys("esc"), key.WithHelp("esc", "clear filter")))
 		}
 	}
 	h := m.help
