@@ -4,6 +4,7 @@ import 'package:conduit/core/presentation/tunn_brand.dart';
 import 'package:conduit/core/theme/app_palette.dart';
 import 'package:conduit/features/browser/data/browser_storage_repository.dart';
 import 'package:conduit/features/browser/data/tunn_socks_proxy.dart';
+import 'package:conduit/features/browser/presentation/browser_address_suggestions.dart';
 import 'package:conduit/features/browser/presentation/browser_controller.dart';
 import 'package:conduit/features/browser/presentation/browser_workspace_controller.dart';
 import 'package:conduit/features/browser/presentation/native_browser_view.dart';
@@ -89,6 +90,7 @@ class _BrowserPageState extends State<BrowserPage> {
     widget.workspace.addListener(_onWorkspaceChanged);
     widget.roomController.addListener(_syncNodes);
     _addressFocus.addListener(_onAddressFocusChanged);
+    _addressController.addListener(_onAddressTextChanged);
     // Seed the node list after the first frame: notifying the workspace from
     // initState (which runs inside a build) would mark ancestors dirty while
     // they are still building.
@@ -103,6 +105,7 @@ class _BrowserPageState extends State<BrowserPage> {
     widget.workspace.removeListener(_onWorkspaceChanged);
     widget.roomController.removeListener(_syncNodes);
     _addressFocus.removeListener(_onAddressFocusChanged);
+    _addressController.removeListener(_onAddressTextChanged);
     _addressController.dispose();
     _addressFocus.dispose();
     _findController.dispose();
@@ -125,6 +128,19 @@ class _BrowserPageState extends State<BrowserPage> {
         baseOffset: 0,
         extentOffset: _addressController.text.length,
       );
+    }
+    // Focusing or leaving the bar shows / dismisses the autocomplete dropdown.
+    if (mounted) {
+      setState(() {});
+    }
+  }
+
+  /// Rebuilds for the autocomplete dropdown as the user types, but only while
+  /// the bar is focused: an unfocused programmatic text update (keeping the bar
+  /// in step with the active tab) must not trigger a rebuild.
+  void _onAddressTextChanged() {
+    if (_addressFocus.hasFocus && mounted) {
+      setState(() {});
     }
   }
 
@@ -201,6 +217,51 @@ class _BrowserPageState extends State<BrowserPage> {
       return;
     }
     await _launchNode(node);
+  }
+
+  /// Opens the [suggestion] the user tapped in the address bar's dropdown: a
+  /// node suggestion opens that node's port picker, while a bookmark or recent
+  /// navigates the active tab to its URL. Either way the bar is left unfocused,
+  /// which dismisses the dropdown.
+  void _selectSuggestion(BrowserAddressSuggestion suggestion) {
+    final node = suggestion.node;
+    if (suggestion.kind == BrowserSuggestionKind.node && node != null) {
+      _addressController.text = suggestion.url;
+      _addressFocus.unfocus();
+      unawaited(_launchNode(node));
+      return;
+    }
+    _submit(suggestion.url);
+  }
+
+  /// The autocomplete dropdown shown directly under the AppBar while the address
+  /// bar is focused. Empty (so the body gains no overlay) when nothing is
+  /// focused or no suggestion matches.
+  List<Widget> _suggestionOverlay() {
+    if (!_addressFocus.hasFocus) {
+      return const <Widget>[];
+    }
+    final suggestions = browserAddressSuggestions(
+      query: _addressController.text,
+      bookmarks: widget.workspace.bookmarks,
+      recents: widget.workspace.recentUrls,
+      nodes: widget.workspace.nodes,
+    );
+    if (suggestions.isEmpty) {
+      return const <Widget>[];
+    }
+    return <Widget>[
+      Positioned(
+        key: const ValueKey('address-suggestions'),
+        left: 0,
+        right: 0,
+        top: 0,
+        child: _AddressSuggestions(
+          suggestions: suggestions,
+          onSelect: _selectSuggestion,
+        ),
+      ),
+    ];
   }
 
   Future<void> _openTabSwitcher() async {
@@ -456,7 +517,12 @@ class _BrowserPageState extends State<BrowserPage> {
       case BrowserProxyStatus.ready:
         final tabs = workspace.tabs;
         if (tabs.isEmpty) {
-          return _home(context);
+          return Stack(
+            children: <Widget>[
+              Positioned.fill(child: _home(context)),
+              ..._suggestionOverlay(),
+            ],
+          );
         }
         final active = workspace.activeTab!;
         final children = <Widget>[
@@ -513,6 +579,9 @@ class _BrowserPageState extends State<BrowserPage> {
             ),
           );
         }
+        // The autocomplete dropdown sits above everything else in the body,
+        // so it is never hidden behind the web view or the find bar.
+        children.addAll(_suggestionOverlay());
         return Stack(children: children);
     }
   }
@@ -528,13 +597,15 @@ class _BrowserPageState extends State<BrowserPage> {
         if (bookmarks.isNotEmpty) ...[
           const TunnSectionLabel('Bookmarks'),
           const SizedBox(height: 10),
-          for (final bookmark in bookmarks)
+          for (final bookmark in bookmarks) ...[
             _BookmarkTile(
               bookmark: bookmark,
               onTap: () => unawaited(widget.workspace.openUrl(bookmark.url)),
               onRemove: () =>
                   unawaited(widget.workspace.removeBookmark(bookmark.url)),
             ),
+            const SizedBox(height: 8),
+          ],
           const SizedBox(height: 20),
         ],
         const TunnSectionLabel('Nodes'),
@@ -562,6 +633,15 @@ class _BrowserPageState extends State<BrowserPage> {
             if (recents.isNotEmpty)
               TextButton(
                 onPressed: () => unawaited(widget.workspace.clearRecents()),
+                // A compact button keeps the `Recent` header the same height as
+                // the `Bookmarks` / `Nodes` labels, so the section spacing
+                // above and below stays even.
+                style: TextButton.styleFrom(
+                  visualDensity: VisualDensity.compact,
+                  tapTargetSize: MaterialTapTargetSize.shrinkWrap,
+                  minimumSize: Size.zero,
+                  padding: const EdgeInsets.symmetric(horizontal: 8),
+                ),
                 child: const Text('Clear'),
               ),
           ],
@@ -575,12 +655,14 @@ class _BrowserPageState extends State<BrowserPage> {
             ),
           )
         else
-          for (final url in recents)
+          for (final url in recents) ...[
             _RecentTile(
               url: url,
               onTap: () => unawaited(widget.workspace.openUrl(url)),
               onRemove: () => unawaited(widget.workspace.removeRecent(url)),
             ),
+            const SizedBox(height: 8),
+          ],
       ],
     );
   }
@@ -924,9 +1006,10 @@ class TabSwitcherSheet extends StatelessWidget {
   }
 }
 
-/// The editable address bar. It shows a clear button while it has text and
-/// submits on Enter. Its leading icon says where the current URL points: the
-/// room tunnel (`*.tunn`), a secure public site (`https://`), or the open web.
+/// The editable address bar. It shows a clear button while it is focused and
+/// has text, and submits on Enter. Its leading icon says where the current URL
+/// points: the room tunnel (`*.tunn`), a secure public site (`https://`), or the
+/// open web.
 class _AddressBar extends StatelessWidget {
   const _AddressBar({
     required this.controller,
@@ -961,43 +1044,114 @@ class _AddressBar extends StatelessWidget {
   Widget build(BuildContext context) {
     return Padding(
       padding: const EdgeInsets.symmetric(vertical: 6),
-      child: TextField(
-        controller: controller,
-        focusNode: focusNode,
-        keyboardType: TextInputType.url,
-        textInputAction: TextInputAction.go,
-        autocorrect: false,
-        enableSuggestions: false,
-        onSubmitted: onSubmitted,
-        decoration: InputDecoration(
-          isDense: true,
-          hintText: 'laptop:8080',
-          prefixIcon: Icon(
-            _prefixIcon,
-            size: 18,
-            color: _isTunnel ? accent : null,
-          ),
-          prefixIconConstraints: const BoxConstraints(minWidth: 38),
-          border: OutlineInputBorder(
-            borderRadius: BorderRadius.circular(10),
-          ),
-          suffixIcon: ValueListenableBuilder<TextEditingValue>(
-            valueListenable: controller,
-            builder: (context, value, _) => value.text.isEmpty
-                ? const SizedBox.shrink()
-                : IconButton(
-                    tooltip: 'Clear',
-                    icon: const Icon(Icons.close_rounded, size: 18),
-                    onPressed: () {
-                      controller.clear();
-                      focusNode.requestFocus();
-                    },
+      // Rebuild when the focus or the text changes, so the suffix clear button
+      // can be dropped to `null` — a `SizedBox.shrink()` still reserves the
+      // suffix constraint's width, which would keep clipping the port.
+      child: ListenableBuilder(
+        listenable: Listenable.merge([focusNode, controller]),
+        builder: (context, _) {
+          final showClear = focusNode.hasFocus && controller.text.isNotEmpty;
+          return TextField(
+            controller: controller,
+            focusNode: focusNode,
+            keyboardType: TextInputType.url,
+            textInputAction: TextInputAction.go,
+            autocorrect: false,
+            enableSuggestions: false,
+            onSubmitted: onSubmitted,
+            decoration: InputDecoration(
+              isDense: true,
+              hintText: 'laptop:8080',
+              prefixIcon: Icon(
+                _prefixIcon,
+                size: 18,
+                color: _isTunnel ? accent : null,
+              ),
+              prefixIconConstraints: const BoxConstraints(minWidth: 38),
+              border: OutlineInputBorder(
+                borderRadius: BorderRadius.circular(10),
+              ),
+              suffixIcon: showClear
+                  ? IconButton(
+                      tooltip: 'Clear',
+                      icon: const Icon(Icons.close_rounded, size: 18),
+                      onPressed: () {
+                        controller.clear();
+                        focusNode.requestFocus();
+                      },
+                    )
+                  : null,
+              suffixIconConstraints: const BoxConstraints(minWidth: 38),
+            ),
+          );
+        },
+      ),
+    );
+  }
+}
+
+/// The address bar's autocomplete dropdown: the ranked suggestions, each a
+/// compact two-line row (an icon for its source, a primary line, a secondary
+/// line). Tapping a row calls [onSelect].
+class _AddressSuggestions extends StatelessWidget {
+  const _AddressSuggestions({
+    required this.suggestions,
+    required this.onSelect,
+  });
+
+  final List<BrowserAddressSuggestion> suggestions;
+  final ValueChanged<BrowserAddressSuggestion> onSelect;
+
+  @override
+  Widget build(BuildContext context) {
+    final theme = Theme.of(context);
+    return Material(
+      color: theme.colorScheme.surfaceContainerHigh,
+      elevation: 4,
+      child: ConstrainedBox(
+        constraints: const BoxConstraints(maxHeight: 320),
+        child: ListView(
+          shrinkWrap: true,
+          padding: EdgeInsets.zero,
+          children: [
+            for (final suggestion in suggestions)
+              ListTile(
+                key: ValueKey(
+                  'suggestion-${suggestion.kind.name}-${suggestion.url}',
+                ),
+                dense: true,
+                leading: Icon(_iconFor(suggestion.kind), size: 20),
+                title: Text(
+                  suggestion.title,
+                  maxLines: 1,
+                  overflow: TextOverflow.ellipsis,
+                  style: theme.textTheme.bodyMedium,
+                ),
+                subtitle: Text(
+                  suggestion.subtitle,
+                  maxLines: 1,
+                  overflow: TextOverflow.ellipsis,
+                  style: theme.textTheme.bodySmall?.copyWith(
+                    color: theme.colorScheme.onSurfaceVariant,
                   ),
-          ),
-          suffixIconConstraints: const BoxConstraints(minWidth: 38),
+                ),
+                onTap: () => onSelect(suggestion),
+              ),
+          ],
         ),
       ),
     );
+  }
+
+  static IconData _iconFor(BrowserSuggestionKind kind) {
+    switch (kind) {
+      case BrowserSuggestionKind.bookmark:
+        return Icons.star_rounded;
+      case BrowserSuggestionKind.recent:
+        return Icons.history_rounded;
+      case BrowserSuggestionKind.node:
+        return Icons.vpn_lock_rounded;
+    }
   }
 }
 

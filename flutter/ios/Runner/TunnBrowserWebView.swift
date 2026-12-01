@@ -86,6 +86,15 @@ final class TunnBrowserPlatformView: NSObject, FlutterPlatformView {
     webView.autoresizingMask = [.flexibleWidth, .flexibleHeight]
     // Edge-swipe back/forward, as in every other iOS browser.
     webView.allowsBackForwardNavigationGestures = true
+    // Pull-to-refresh: dragging the page down reloads it, the standard iOS
+    // gesture for reloading a dev server.
+    let refreshControl = UIRefreshControl()
+    refreshControl.addTarget(
+      self,
+      action: #selector(handleRefresh(_:)),
+      for: .valueChanged
+    )
+    webView.scrollView.refreshControl = refreshControl
     webView.navigationDelegate = self
     webView.uiDelegate = self
     observeNavigation()
@@ -179,6 +188,12 @@ final class TunnBrowserPlatformView: NSObject, FlutterPlatformView {
         "message": nsError.localizedDescription,
       ]
     )
+  }
+
+  /// Reloads the page when the pull-to-refresh control is dragged down. The
+  /// stop happens in the navigation delegate once the load finishes or fails.
+  @objc private func handleRefresh(_ sender: UIRefreshControl) {
+    webView.reload()
   }
 
   private func handle(_ call: FlutterMethodCall, result: @escaping FlutterResult) {
@@ -419,6 +434,7 @@ extension TunnBrowserPlatformView: WKNavigationDelegate {
   }
 
   func webView(_ webView: WKWebView, didFinish navigation: WKNavigation!) {
+    webView.scrollView.refreshControl?.endRefreshing()
     emitNavigationState()
   }
 
@@ -427,6 +443,7 @@ extension TunnBrowserPlatformView: WKNavigationDelegate {
     didFailProvisionalNavigation navigation: WKNavigation!,
     withError error: Error
   ) {
+    webView.scrollView.refreshControl?.endRefreshing()
     emitLoadError(url: webView.url?.absoluteString ?? "", error: error)
   }
 
@@ -435,6 +452,7 @@ extension TunnBrowserPlatformView: WKNavigationDelegate {
     didFail navigation: WKNavigation!,
     withError error: Error
   ) {
+    webView.scrollView.refreshControl?.endRefreshing()
     emitLoadError(url: webView.url?.absoluteString ?? "", error: error)
   }
 }

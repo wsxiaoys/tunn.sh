@@ -911,4 +911,101 @@ void main() {
     expect(findBar, findsNothing);
     expect(factory.drivers.first.findClears, 1);
   });
+
+  testWidgets('the address bar suggests bookmarks and nodes while focused',
+      (tester) async {
+    final storage = BrowserStorageRepository(MemoryKvStore());
+    await storage.saveBookmarks([
+      BrowserBookmark(
+        url: 'http://box.tunn:3000',
+        title: 'Box dev',
+        createdAt: DateTime.utc(2026),
+      ),
+    ]);
+    final browserWorkspace = workspace(storage: storage);
+    await browserWorkspace.loadPersisted();
+    await browserWorkspace.ensureProxy();
+    final roomController = await room(const [
+      RoomNode(name: 'laptop', online: true, platform: 'darwin/arm64'),
+    ]);
+
+    await tester.pumpWidget(wrap(browserWorkspace, roomController));
+    await tester.pumpAndSettle();
+
+    // Nothing is offered until the bar is focused.
+    expect(find.byKey(const ValueKey('address-suggestions')), findsNothing);
+
+    // Focusing on the home state offers the pinned bookmark and the online node.
+    await tester.tap(find.byType(TextField));
+    await tester.pumpAndSettle();
+    expect(find.byKey(const ValueKey('address-suggestions')), findsOneWidget);
+    expect(find.text('laptop.tunn'), findsOneWidget);
+
+    // Typing filters the dropdown to the matching bookmark.
+    await tester.enterText(find.byType(TextField), 'box');
+    await tester.pumpAndSettle();
+    expect(find.text('Box dev'), findsWidgets);
+    expect(find.text('laptop.tunn'), findsNothing);
+
+    // Tapping the suggestion navigates and dismisses the dropdown.
+    await tester.tap(
+      find.byKey(const ValueKey('suggestion-bookmark-http://box.tunn:3000')),
+    );
+    await tester.pumpAndSettle();
+
+    expect(factory.last.loads, ['http://box.tunn:3000']);
+    expect(find.byKey(const ValueKey('address-suggestions')), findsNothing);
+    expect(tester.widget<TextField>(find.byType(TextField)).focusNode!.hasFocus,
+        isFalse);
+  });
+
+  testWidgets('a node suggestion opens the port picker', (tester) async {
+    final browserWorkspace = workspace();
+    await browserWorkspace.ensureProxy();
+    final roomController = await room(const [
+      RoomNode(name: 'laptop', online: true),
+    ]);
+
+    await tester.pumpWidget(wrap(browserWorkspace, roomController));
+    await tester.pumpAndSettle();
+
+    await tester.tap(find.byType(TextField));
+    await tester.pumpAndSettle();
+
+    await tester.tap(
+      find.byKey(const ValueKey('suggestion-node-http://laptop.tunn')),
+    );
+    await tester.pumpAndSettle();
+
+    // The port picker is offered instead of a bare navigation.
+    expect(find.text('Custom port'), findsOneWidget);
+    expect(factory.drivers, isEmpty);
+  });
+
+  testWidgets('the address bar clear button shows only while focused with text',
+      (tester) async {
+    final browserWorkspace = workspace();
+    await browserWorkspace.ensureProxy();
+    final roomController = await room(const []);
+
+    await tester.pumpWidget(
+      wrap(browserWorkspace, roomController, initialUrl: 'laptop.tunn:8080'),
+    );
+    await tester.pumpAndSettle();
+
+    // Unfocused, with text: the clear button is collapsed so the port stays
+    // readable on a narrow screen.
+    expect(addressText(tester), 'http://laptop.tunn:8080');
+    expect(find.byTooltip('Clear'), findsNothing);
+
+    // Focused, with text: the clear button is offered.
+    tester.widget<TextField>(find.byType(TextField)).focusNode!.requestFocus();
+    await tester.pumpAndSettle();
+    expect(find.byTooltip('Clear'), findsOneWidget);
+
+    // Focused, empty: nothing left to clear.
+    await tester.enterText(find.byType(TextField), '');
+    await tester.pumpAndSettle();
+    expect(find.byTooltip('Clear'), findsNothing);
+  });
 }
