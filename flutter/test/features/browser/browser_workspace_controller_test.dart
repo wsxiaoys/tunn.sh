@@ -379,6 +379,52 @@ void main() {
       await controller.removeBookmark('http://nope.tunn');
       expect(controller.bookmarks, hasLength(1));
     });
+
+    test('renameBookmark renames in place, keeping order and createdAt',
+        () async {
+      final (controller, storage) = withStorage();
+      await storage.saveBookmarks([
+        BrowserBookmark(
+          url: 'http://a.tunn:3000',
+          title: 'A',
+          createdAt: DateTime.utc(2026),
+        ),
+        BrowserBookmark(
+          url: 'http://b.tunn:3000',
+          title: 'Vite App',
+          createdAt: DateTime.utc(2026, 2, 2),
+        ),
+      ]);
+      await controller.loadPersisted();
+
+      await controller.renameBookmark('http://b.tunn:3000', '  Laptop dev  ');
+
+      // Same order, same createdAt, new (trimmed) title.
+      expect(controller.bookmarks.map((b) => b.url), [
+        'http://a.tunn:3000',
+        'http://b.tunn:3000',
+      ]);
+      expect(controller.bookmarks[0].title, 'A');
+      expect(controller.bookmarks[1].title, 'Laptop dev');
+      expect(controller.bookmarks[1].createdAt, DateTime.utc(2026, 2, 2));
+
+      final stored = await storage.loadBookmarks();
+      expect(stored[1].title, 'Laptop dev');
+      expect(stored[1].createdAt, DateTime.utc(2026, 2, 2));
+    });
+
+    test('renameBookmark ignores a blank title or an unknown URL', () async {
+      final (controller, storage) = withStorage();
+      await controller.toggleBookmark(url: 'http://a.tunn:3000', title: 'A');
+
+      await controller.renameBookmark('http://a.tunn:3000', '   ');
+      expect(controller.bookmarks.single.title, 'A');
+
+      await controller.renameBookmark('http://nope.tunn', 'Nope');
+      expect(controller.bookmarks.single.title, 'A');
+
+      expect((await storage.loadBookmarks()).single.title, 'A');
+    });
   });
 
   group('recent edits', () {
@@ -786,6 +832,60 @@ void main() {
       controller.newTab(url: a);
 
       expect(controller.tabs.single.url, a);
+    });
+
+    test('reopenTab restores a closed tab at its index and persists', () async {
+      final storage = BrowserStorageRepository(MemoryKvStore());
+      final controller = build(storage: storage);
+      controller.newTab(url: a);
+      controller.newTab(url: b);
+      controller.newTab(url: c);
+      await pumpEventQueue();
+
+      // Close the middle tab, then undo it back into slot 1.
+      await controller.closeTab(controller.tabs[1].id);
+      await pumpEventQueue();
+      expect(controller.tabs.map((t) => t.url), [a, c]);
+
+      final reopened = controller.reopenTab(url: b, index: 1);
+
+      expect(reopened.url, b);
+      expect(controller.tabs.map((t) => t.url), [a, b, c]);
+      expect(controller.activeTab!.url, b);
+      expect(factory.last.loads, [b]);
+      await pumpEventQueue();
+      expect(
+        await storage.loadTabSession(),
+        const BrowserTabSession(urls: [a, b, c], activeIndex: 1),
+      );
+    });
+
+    test('reopenTab clamps the index and appends a blank URL without loading',
+        () async {
+      final storage = BrowserStorageRepository(MemoryKvStore());
+      final controller = build(storage: storage);
+      controller.newTab(url: a);
+      await pumpEventQueue();
+
+      // Past the end appends.
+      controller.reopenTab(url: b, index: 99);
+      expect(controller.tabs.map((t) => t.url), [a, b]);
+
+      // Before the start inserts at the front.
+      controller.reopenTab(url: c, index: -5);
+      expect(controller.tabs.map((t) => t.url), [c, a, b]);
+
+      // A blank URL makes a tab with nothing to load, and (like any blank tab)
+      // it is not persisted.
+      final blank = controller.reopenTab(url: '   ');
+      expect(blank.url, isEmpty);
+      expect(blank.hasPage, isFalse);
+      expect(factory.last.loads, isEmpty);
+      await pumpEventQueue();
+      expect(
+        await storage.loadTabSession(),
+        const BrowserTabSession(urls: [c, a, b]),
+      );
     });
   });
 }

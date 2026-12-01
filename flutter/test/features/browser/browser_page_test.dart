@@ -188,6 +188,83 @@ void main() {
     expect(find.textContaining('Nothing yet'), findsOneWidget);
   });
 
+  testWidgets('renaming a bookmark via the dialog updates the home tile',
+      (tester) async {
+    final storage = BrowserStorageRepository(MemoryKvStore());
+    await storage.saveBookmarks([
+      BrowserBookmark(
+        url: 'http://box.tunn:3000',
+        title: 'Vite App',
+        createdAt: DateTime.utc(2026),
+      ),
+    ]);
+    final browserWorkspace = workspace(storage: storage);
+    await browserWorkspace.loadPersisted();
+    await browserWorkspace.ensureProxy();
+    final roomController = await room(const []);
+
+    await tester.pumpWidget(wrap(browserWorkspace, roomController));
+    await tester.pumpAndSettle();
+
+    expect(find.text('Vite App'), findsOneWidget);
+
+    await tester.tap(find.byTooltip('Rename bookmark'));
+    await tester.pumpAndSettle();
+
+    // The dialog is pre-filled with the current title, whole-selected.
+    expect(find.text('Rename bookmark'), findsOneWidget);
+    final field = find.descendant(
+      of: find.byType(AlertDialog),
+      matching: find.byType(TextField),
+    );
+    final controller = tester.widget<TextField>(field).controller!;
+    expect(controller.text, 'Vite App');
+    expect(controller.selection.textInside(controller.text), 'Vite App');
+
+    await tester.enterText(field, 'Laptop dev');
+    await tester.tap(find.text('Save'));
+    await tester.pumpAndSettle();
+
+    expect(browserWorkspace.bookmarks.single.title, 'Laptop dev');
+    expect(find.text('Vite App'), findsNothing);
+    expect(find.text('Laptop dev'), findsOneWidget);
+    expect((await storage.loadBookmarks()).single.title, 'Laptop dev');
+  });
+
+  testWidgets('the rename dialog can be cancelled, leaving the title alone',
+      (tester) async {
+    final storage = BrowserStorageRepository(MemoryKvStore());
+    await storage.saveBookmarks([
+      BrowserBookmark(
+        url: 'http://box.tunn:3000',
+        title: 'Vite App',
+        createdAt: DateTime.utc(2026),
+      ),
+    ]);
+    final browserWorkspace = workspace(storage: storage);
+    await browserWorkspace.loadPersisted();
+    await browserWorkspace.ensureProxy();
+    final roomController = await room(const []);
+
+    await tester.pumpWidget(wrap(browserWorkspace, roomController));
+    await tester.pumpAndSettle();
+
+    await tester.tap(find.byTooltip('Rename bookmark'));
+    await tester.pumpAndSettle();
+    await tester.enterText(
+      find.descendant(
+        of: find.byType(AlertDialog),
+        matching: find.byType(TextField),
+      ),
+      'Changed',
+    );
+    await tester.tap(find.text('Cancel'));
+    await tester.pumpAndSettle();
+
+    expect(browserWorkspace.bookmarks.single.title, 'Vite App');
+    expect(find.text('Vite App'), findsOneWidget);
+  });
+
   testWidgets('swiping a recent tile left removes it', (tester) async {
     final storage = BrowserStorageRepository(MemoryKvStore());
     await storage.saveRecents(['http://grafana.tunn:8080']);
@@ -579,6 +656,135 @@ void main() {
     await tester.tap(find.byTooltip('Close tab').first);
     await tester.pumpAndSettle();
     expect(browserWorkspace.tabCount, 2);
+  });
+
+  testWidgets('swiping a tab left closes it and Undo restores it',
+      (tester) async {
+    final browserWorkspace = workspace();
+    await browserWorkspace.ensureProxy();
+    final roomController = await room(const []);
+
+    await tester.pumpWidget(wrap(browserWorkspace, roomController));
+    await tester.pumpAndSettle();
+
+    browserWorkspace.newTab(url: 'http://a.tunn:3000');
+    browserWorkspace.newTab(url: 'http://b.tunn:8080');
+    await tester.pump();
+
+    await tester.tap(find.byTooltip('Tabs'));
+    await tester.pumpAndSettle();
+
+    final second = browserWorkspace.tabs[1];
+    await tester.drag(
+      find.byKey(ValueKey('dismiss-${second.id}')),
+      const Offset(-500, 0),
+    );
+    await tester.pumpAndSettle();
+
+    // The switcher dismissed, one tab is left, and the Undo SnackBar is up.
+    expect(find.byType(TabSwitcherSheet), findsNothing);
+    expect(browserWorkspace.tabCount, 1);
+    expect(find.text('Closed b.tunn'), findsOneWidget);
+
+    await tester.tap(find.text('Undo'));
+    await tester.pumpAndSettle();
+
+    // The reopened tab lands back in its old slot.
+    expect(browserWorkspace.tabCount, 2);
+    expect(browserWorkspace.tabs.map((tab) => tab.url), [
+      'http://a.tunn:3000',
+      'http://b.tunn:8080',
+    ]);
+  });
+
+  testWidgets('the × close button also closes a tab and offers Undo',
+      (tester) async {
+    final browserWorkspace = workspace();
+    await browserWorkspace.ensureProxy();
+    final roomController = await room(const []);
+
+    await tester.pumpWidget(wrap(browserWorkspace, roomController));
+    await tester.pumpAndSettle();
+
+    browserWorkspace.newTab(url: 'http://a.tunn:3000');
+    browserWorkspace.newTab(url: 'http://b.tunn:8080');
+    await tester.pump();
+
+    await tester.tap(find.byTooltip('Tabs'));
+    await tester.pumpAndSettle();
+    expect(find.byTooltip('Close tab'), findsNWidgets(2));
+
+    await tester.tap(find.byTooltip('Close tab').first);
+    await tester.pumpAndSettle();
+
+    expect(browserWorkspace.tabCount, 1);
+    expect(find.text('Closed a.tunn'), findsOneWidget);
+
+    await tester.tap(find.text('Undo'));
+    await tester.pumpAndSettle();
+
+    expect(browserWorkspace.tabCount, 2);
+    expect(browserWorkspace.tabs.map((tab) => tab.url), [
+      'http://a.tunn:3000',
+      'http://b.tunn:8080',
+    ]);
+  });
+
+  testWidgets('Close all confirms with more than one tab and clears them',
+      (tester) async {
+    final browserWorkspace = workspace();
+    await browserWorkspace.ensureProxy();
+    final roomController = await room(const []);
+
+    await tester.pumpWidget(wrap(browserWorkspace, roomController));
+    await tester.pumpAndSettle();
+
+    browserWorkspace.newTab(url: 'http://a.tunn:3000');
+    browserWorkspace.newTab(url: 'http://b.tunn:8080');
+    await tester.pump();
+
+    await tester.tap(find.byTooltip('Tabs'));
+    await tester.pumpAndSettle();
+    expect(find.text('Close all'), findsOneWidget);
+
+    // Cancel leaves every tab open and the switcher up.
+    await tester.tap(find.byKey(const ValueKey('close-all-tabs')));
+    await tester.pumpAndSettle();
+    expect(find.text('Close 2 tabs?'), findsOneWidget);
+    await tester.tap(find.text('Cancel'));
+    await tester.pumpAndSettle();
+    expect(browserWorkspace.tabCount, 2);
+    expect(find.byType(TabSwitcherSheet), findsOneWidget);
+
+    // Confirming clears every tab and dismisses the switcher.
+    await tester.tap(find.byKey(const ValueKey('close-all-tabs')));
+    await tester.pumpAndSettle();
+    await tester.tap(find.widgetWithText(FilledButton, 'Close all'));
+    await tester.pumpAndSettle();
+
+    expect(browserWorkspace.tabCount, 0);
+    expect(find.byType(TabSwitcherSheet), findsNothing);
+  });
+
+  testWidgets('Close all closes a single tab without a dialog', (tester) async {
+    final browserWorkspace = workspace();
+    await browserWorkspace.ensureProxy();
+    final roomController = await room(const []);
+
+    await tester.pumpWidget(wrap(browserWorkspace, roomController));
+    await tester.pumpAndSettle();
+
+    browserWorkspace.newTab(url: 'http://a.tunn:3000');
+    await tester.pump();
+
+    await tester.tap(find.byTooltip('Tabs'));
+    await tester.pumpAndSettle();
+    await tester.tap(find.byKey(const ValueKey('close-all-tabs')));
+    await tester.pumpAndSettle();
+
+    expect(find.byType(AlertDialog), findsNothing);
+    expect(browserWorkspace.tabCount, 0);
+    expect(find.byType(TabSwitcherSheet), findsNothing);
   });
 
   testWidgets('the Nodes picker lists the online nodes', (tester) async {
