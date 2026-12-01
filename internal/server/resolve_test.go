@@ -170,7 +170,7 @@ func TestCmdResolveOffline(t *testing.T) {
 	if code := s.cmdResolve(sess, []string{"nope"}); code == 0 {
 		t.Fatal("resolve of an unknown node succeeded")
 	}
-	if !strings.Contains(sess.err.String(), mesh.ErrBadTarget.Error()) {
+	if !strings.Contains(sess.err.String(), mesh.ErrUnknownNode.Error()) {
 		t.Fatalf("unknown stderr = %q", sess.err.String())
 	}
 }

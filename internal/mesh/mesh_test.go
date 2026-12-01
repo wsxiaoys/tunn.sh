@@ -7,6 +7,7 @@ import (
 	"io"
 	"net"
 	"slices"
+	"strings"
 	"testing"
 	"time"
 
@@ -263,9 +264,9 @@ func TestResolvePermissions(t *testing.T) {
 		// only a name ValidName rejects is refused.
 		{f.admin, "mac", nil},
 		{f.admin, "GPU", nil}, // case-insensitive
-		{f.admin, "nope", ErrBadTarget},
-		{f.admin, "tunn.sh+nope", ErrBadTarget},
-		{f.admin, "node+nope", ErrBadTarget},
+		{f.admin, "nope", ErrUnknownNode},
+		{f.admin, "tunn.sh+nope", ErrUnknownNode},
+		{f.admin, "node+nope", ErrUnknownNode},
 		{f.admin, "agent+mac", ErrBadTarget},
 		{f.admin, "box+gpu", ErrBadTarget},
 		{f.admin, "example.com", ErrBadTarget},
@@ -273,6 +274,57 @@ func TestResolvePermissions(t *testing.T) {
 		_, err := f.m.Resolve(c.caller, c.target)
 		if (c.want == nil) != (err == nil) || (c.want != nil && !errors.Is(err, c.want)) {
 			t.Errorf("Resolve(%s): %v, want %v", c.target, err, c.want)
+		}
+	}
+}
+
+// An admin who mistypes a node name gets an actionable unknown-node error, with
+// a fuzzy suggestion when one node is a plausible typo, and a hint to list nodes
+// otherwise. Malformed syntax stays ErrBadTarget.
+func TestResolveUnknownNode(t *testing.T) {
+	f := newFixture(t)
+	for _, c := range []struct {
+		target string
+		want   string // substring the error must contain
+		absent string // substring the error must NOT contain
+	}{
+		{"gpux", `did you mean "gpu"?`, ""},         // one edit away
+		{"ma", `did you mean "mac"?`, ""},           // unambiguous prefix
+		{"tunn.sh+macc", `did you mean "mac"?`, ""}, // through the short form
+		{"zzzzzz", "run 'ssh tunn.sh info' to list nodes", "did you mean"},
+	} {
+		_, err := f.m.Resolve(f.admin, c.target)
+		if !errors.Is(err, ErrUnknownNode) {
+			t.Errorf("Resolve(%q) = %v, want ErrUnknownNode", c.target, err)
+			continue
+		}
+		if !strings.Contains(err.Error(), c.want) {
+			t.Errorf("Resolve(%q) = %q, want substring %q", c.target, err, c.want)
+		}
+		if c.absent != "" && strings.Contains(err.Error(), c.absent) {
+			t.Errorf("Resolve(%q) = %q, must not contain %q", c.target, err, c.absent)
+		}
+	}
+
+	// Malformed target syntax is not an unknown node.
+	if _, err := f.m.Resolve(f.admin, "bad name!"); !errors.Is(err, ErrBadTarget) {
+		t.Errorf("Resolve(bad name!) = %v, want ErrBadTarget", err)
+	}
+}
+
+// A non-admin node probing names is denied, and the error must not leak any room
+// node name — not even as a fuzzy suggestion.
+func TestResolveUnknownNodeNoLeak(t *testing.T) {
+	f := newFixture(t)
+	for _, target := range []string{"gpux", "ma", "zzzzzz", "nope"} {
+		_, err := f.m.Resolve(f.mac, target)
+		if !errors.Is(err, ErrDenied) {
+			t.Fatalf("Resolve(%q) = %v, want ErrDenied", target, err)
+		}
+		for _, name := range []string{"mac", "gpu", "cpu", "did you mean"} {
+			if strings.Contains(err.Error(), name) {
+				t.Errorf("Resolve(%q) leaked %q in %q", target, name, err)
+			}
 		}
 	}
 }
