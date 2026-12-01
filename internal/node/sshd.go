@@ -395,7 +395,7 @@ func (s *innerServer) serveConn(c net.Conn) {
 			if err != nil {
 				continue
 			}
-			go newSession(s, ch, cs).serve(creqs)
+			go newSession(s, sc, ch, cs).serve(creqs)
 		case "direct-tcpip":
 			go s.forward(nc, cs)
 		default:

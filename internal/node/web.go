@@ -178,7 +178,7 @@ func (w *webStream) run(size webproto.Size) {
 	if w.srv.shell != "" {
 		cmd = customShell(w.srv.shell)
 	}
-	cmd.Env = append(buildEnv(nil, &ptyRequest{Term: "xterm-256color"}), "COLORTERM=truecolor")
+	cmd.Env = append(buildEnv(nil, &ptyRequest{Term: "xterm-256color"}, ""), "COLORTERM=truecolor")
 	if home, err := os.UserHomeDir(); err == nil {
 		cmd.Dir = home
 	}
@@ -401,7 +401,7 @@ func (w *webStream) execMux() {
 // startExec starts one browser command with one pipe for stdout and stderr.
 func startExec(cmdline string) (*exec.Cmd, *os.File, *os.File, error) {
 	cmd := shellCommand(cmdline)
-	cmd.Env = buildEnv(nil, nil)
+	cmd.Env = buildEnv(nil, nil, "")
 	// Its own process group, so a cancel or a dropped stream can take down the
 	// command and anything it spawned (`kill(-pid)`).
 	cmd.SysProcAttr = &syscall.SysProcAttr{Setpgid: true}
