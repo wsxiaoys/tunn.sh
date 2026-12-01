@@ -12,7 +12,7 @@ import 'package:flutter/gestures.dart';
 import 'package:flutter/material.dart';
 import 'package:flutter/services.dart';
 
-class TerminalKeyboardBar extends StatelessWidget {
+class TerminalKeyboardBar extends StatefulWidget {
   const TerminalKeyboardBar({
     required this.controller,
     required this.focusNode,
@@ -61,8 +61,61 @@ class TerminalKeyboardBar extends StatelessWidget {
   final bool muxerScrollMode;
 
   @override
+  State<TerminalKeyboardBar> createState() => _TerminalKeyboardBarState();
+}
+
+class _TerminalKeyboardBarState extends State<TerminalKeyboardBar> {
+  /// The Ovis-style drawer opens collapsed: one row of keys keeps the terminal
+  /// viewport tall, and the chevron reveals the symbol row and arrow pad.
+  bool _expanded = false;
+
+  TerminalSessionController get controller => widget.controller;
+  FocusNode get focusNode => widget.focusNode;
+  AppPalette get palette => widget.palette;
+  Brightness get brightness => widget.brightness;
+  List<TerminalKeyboardRow> get rows => widget.rows;
+  List<TerminalSnippet> get globalSnippets => widget.globalSnippets;
+  bool get fullscreen => widget.fullscreen;
+  VoidCallback get onToggleFullscreen => widget.onToggleFullscreen;
+  bool get inputLineActive => widget.inputLineActive;
+  bool get composeActive => widget.composeActive;
+  VoidCallback? get onToggleCompose => widget.onToggleCompose;
+  VoidCallback? get onUpload => widget.onUpload;
+  VoidCallback get onEnterMuxerScrollMode => widget.onEnterMuxerScrollMode;
+  VoidCallback get onExitMuxerScrollMode => widget.onExitMuxerScrollMode;
+  TerminalMuxer? get muxer => widget.muxer;
+  MuxerPrefixKey? get muxerPrefixKey => widget.muxerPrefixKey;
+  bool get muxerScrollMode => widget.muxerScrollMode;
+
+  @override
   Widget build(BuildContext context) {
     final safePadding = MediaQuery.paddingOf(context);
+    final rowHeight = rows.isEmpty
+        ? terminalKeyboardRowHeightDefault
+        : rows.first.height;
+    // The configured rows stay the source of the key set, but the bar now owns
+    // the whole layout: the arrows move into a pinned inverted-T pad and the
+    // shell symbols into a second row, so neither crowds the scrolling strip
+    // (which is what hard-clipped `/` on a 390pt-wide phone).
+    final items = _mergedItems();
+    final arrows = [
+      for (final item in items)
+        if (_isArrow(item)) item,
+    ];
+    final collapsed = [
+      for (final item in items)
+        if (!_isArrow(item) && !_isSymbol(item)) item,
+    ];
+    final topRow = [
+      for (final item in items)
+        if (_isQuick(item)) item,
+      ..._symbolItems(items),
+    ];
+    final bottomRow = [
+      for (final item in items)
+        if (!_isArrow(item) && !_isSymbol(item) && !_isQuick(item)) item,
+    ];
+
     return ListenableBuilder(
       listenable: controller.keyboard,
       builder: (context, _) {
@@ -80,32 +133,38 @@ class TerminalKeyboardBar extends StatelessWidget {
             child: Row(
               children: [
                 Expanded(
-                  child: Column(
-                    mainAxisSize: MainAxisSize.min,
-                    children: [
-                      for (final (index, row) in rows.indexed)
-                        SizedBox(
-                          height:
-                              row.height -
-                              (index == 0 ? 0 : 5) -
-                              (index == rows.length - 1 ? 0 : 5),
-                          child: ListView(
-                            scrollDirection: Axis.horizontal,
-                            padding: EdgeInsets.fromLTRB(
-                              safePadding.left + 8,
-                              index == 0 ? 7 : 2,
-                              safePadding.right + 8,
-                              index == rows.length - 1 ? 7 : 2,
+                  child: AnimatedSize(
+                    duration: const Duration(milliseconds: 140),
+                    curve: Curves.easeOutCubic,
+                    alignment: Alignment.topCenter,
+                    child: Column(
+                      mainAxisSize: MainAxisSize.min,
+                      children: [
+                        if (_expanded)
+                          KeyedSubtree(
+                            key: keyboardBarSymbolsKey,
+                            child: _buildStrip(
+                              context,
+                              items: topRow,
+                              safePadding: safePadding,
+                              height: rowHeight - 5,
+                              isFirst: true,
+                              isLast: false,
                             ),
-                            children: [
-                              for (final item in row.items)
-                                _buildItem(context, item),
-                            ],
                           ),
+                        _buildStrip(
+                          context,
+                          items: _expanded ? bottomRow : collapsed,
+                          safePadding: safePadding,
+                          height: _expanded ? rowHeight - 5 : rowHeight,
+                          isFirst: !_expanded,
+                          isLast: true,
                         ),
-                    ],
+                      ],
+                    ),
                   ),
                 ),
+                _buildDrawerControls(context, safePadding, arrows),
                 // One-tap keyboard dismissal, shown only while the soft keyboard
                 // is up so it never competes for space otherwise. Read the raw
                 // view insets: the surrounding Scaffold strips bottom viewInsets
@@ -129,6 +188,189 @@ class TerminalKeyboardBar extends StatelessWidget {
         );
       },
     );
+  }
+
+  /// One horizontally scrolling key strip behind a right-edge fade mask, so
+  /// overflowing keys fade out instead of being hard-clipped mid-glyph.
+  Widget _buildStrip(
+    BuildContext context, {
+    required List<TerminalKeyboardItem> items,
+    required EdgeInsets safePadding,
+    required double height,
+    required bool isFirst,
+    required bool isLast,
+  }) {
+    return SizedBox(
+      height: height,
+      child: ShaderMask(
+        blendMode: BlendMode.dstIn,
+        shaderCallback: (rect) => const LinearGradient(
+          colors: [Colors.white, Colors.white, Color(0x00FFFFFF)],
+          stops: [0.0, 0.88, 1.0],
+        ).createShader(rect),
+        child: ListView(
+          scrollDirection: Axis.horizontal,
+          padding: EdgeInsets.fromLTRB(
+            safePadding.left + 8,
+            isFirst ? 7 : 2,
+            safePadding.right + 8,
+            isLast ? 7 : 2,
+          ),
+          children: [for (final item in items) _buildItem(context, item)],
+        ),
+      ),
+    );
+  }
+
+  /// The pinned right-hand cluster: the inverted-T arrow pad (expanded only)
+  /// and the drawer toggle chevron itself.
+  Widget _buildDrawerControls(
+    BuildContext context,
+    EdgeInsets safePadding,
+    List<TerminalKeyboardItem> arrows,
+  ) {
+    final expanded = _expanded;
+    return Padding(
+      padding: EdgeInsets.only(right: safePadding.right + 4),
+      child: Row(
+        mainAxisSize: MainAxisSize.min,
+        children: [
+          if (expanded && arrows.isNotEmpty)
+            Padding(
+              padding: const EdgeInsets.symmetric(horizontal: 2),
+              child: SizedBox(
+                key: keyboardBarArrowsKey,
+                width: _arrowSlotWidth * 3,
+                child: Column(
+                  mainAxisSize: MainAxisSize.min,
+                  children: [
+                    SizedBox(
+                      height: _keyHeight,
+                      // A Row (not a Center) so the key keeps its intrinsic
+                      // width: a bounded width would stretch the key surface to
+                      // the whole pad and break the inverted-T shape.
+                      child: Row(
+                        mainAxisAlignment: MainAxisAlignment.center,
+                        children: [
+                          _buildArrow(
+                            arrows,
+                            TerminalKeyboardAction.arrowUp,
+                          ),
+                        ],
+                      ),
+                    ),
+                    Row(
+                      mainAxisSize: MainAxisSize.min,
+                      children: [
+                        _buildArrow(arrows, TerminalKeyboardAction.arrowLeft),
+                        _buildArrow(arrows, TerminalKeyboardAction.arrowDown),
+                        _buildArrow(arrows, TerminalKeyboardAction.arrowRight),
+                      ],
+                    ),
+                  ],
+                ),
+              ),
+            ),
+          KeyedSubtree(
+            key: keyboardBarToggleKey,
+            child: _Key(
+              icon: expanded
+                  ? Icons.keyboard_arrow_down_rounded
+                  : Icons.keyboard_arrow_up_rounded,
+              tooltip: expanded ? 'Collapse keys' : 'Expand keys',
+              palette: palette,
+              brightness: brightness,
+              onPressed: () => setState(() => _expanded = !_expanded),
+            ),
+          ),
+        ],
+      ),
+    );
+  }
+
+  /// One arrow of the pinned pad. A configured-out arrow renders an empty slot
+  /// so the inverted-T alignment (Up directly above Down) never shifts.
+  Widget _buildArrow(
+    List<TerminalKeyboardItem> arrows,
+    TerminalKeyboardAction action,
+  ) {
+    if (!arrows.any((item) => item.action == action)) {
+      return const SizedBox(width: _arrowSlotWidth, height: _keyHeight);
+    }
+    final (icon, key) = switch (action) {
+      TerminalKeyboardAction.arrowUp => (
+        Icons.keyboard_arrow_up_rounded,
+        TerminalKey.arrowUp,
+      ),
+      TerminalKeyboardAction.arrowDown => (
+        Icons.keyboard_arrow_down_rounded,
+        TerminalKey.arrowDown,
+      ),
+      TerminalKeyboardAction.arrowLeft => (
+        Icons.keyboard_arrow_left_rounded,
+        TerminalKey.arrowLeft,
+      ),
+      _ => (Icons.keyboard_arrow_right_rounded, TerminalKey.arrowRight),
+    };
+    return _Key(
+      icon: icon,
+      repeat: true,
+      palette: palette,
+      brightness: brightness,
+      onPressed: () => _sendKey(key),
+    );
+  }
+
+  /// Merges the configured rows into one ordered key set. A built-in action
+  /// that appears more than once collapses to its first occurrence now that the
+  /// bar owns the whole layout — the same key in two rows is one key on screen.
+  List<TerminalKeyboardItem> _mergedItems() {
+    final seen = <TerminalKeyboardAction>{};
+    final items = <TerminalKeyboardItem>[];
+    for (final row in rows) {
+      for (final item in row.items) {
+        final action = item.action;
+        if (item.kind == TerminalKeyboardItemKind.builtIn &&
+            action != null &&
+            !seen.add(action)) {
+          continue;
+        }
+        items.add(item);
+      }
+    }
+    return items;
+  }
+
+  /// The shell symbols for the drawer's top row, in a fixed reading order, plus
+  /// `~` (which has no built-in action and rides the custom-text path).
+  List<TerminalKeyboardItem> _symbolItems(List<TerminalKeyboardItem> items) {
+    final byAction = <TerminalKeyboardAction, TerminalKeyboardItem>{
+      for (final item in items)
+        if (item.action != null && _symbolActions.contains(item.action))
+          item.action!: item,
+    };
+    final symbols = <TerminalKeyboardItem>[
+      for (final action in _symbolRowOrder)
+        if (byAction.containsKey(action)) byAction[action]!,
+    ];
+    symbols.insert(symbols.isEmpty ? 0 : 1, _tildeItem);
+    return symbols;
+  }
+
+  bool _isArrow(TerminalKeyboardItem item) => _hasAction(item, _arrowActions);
+
+  bool _isSymbol(TerminalKeyboardItem item) => _hasAction(item, _symbolActions);
+
+  bool _isQuick(TerminalKeyboardItem item) => _hasAction(item, _quickActions);
+
+  bool _hasAction(
+    TerminalKeyboardItem item,
+    Set<TerminalKeyboardAction> actions,
+  ) {
+    final action = item.action;
+    return item.kind == TerminalKeyboardItemKind.builtIn &&
+        action != null &&
+        actions.contains(action);
   }
 
   Widget _buildItem(BuildContext context, TerminalKeyboardItem item) {
@@ -543,6 +785,58 @@ const _iconKeyMinWidth = 44.0;
 const _textKeyMinWidth = 46.0;
 const _textKeyHorizontalPadding = 10.0;
 
+/// The pinned arrow pad's column width: one icon key plus the two-point gap
+/// [_KeySurface] adds on each side, so Up lands exactly above Down.
+const _arrowSlotWidth = _iconKeyMinWidth + 4;
+
+/// Identifies the collapsible drawer's toggle chevron.
+const keyboardBarToggleKey = Key('keyboardBarToggle');
+
+/// Identifies the pinned inverted-T arrow pad shown while the drawer is open.
+const keyboardBarArrowsKey = Key('keyboardBarArrows');
+
+/// Identifies the drawer's shell-symbol row.
+const keyboardBarSymbolsKey = Key('keyboardBarSymbols');
+
+/// The shell symbols that live on the drawer's top row instead of the
+/// scrolling strip.
+const _symbolActions = {
+  TerminalKeyboardAction.colon,
+  TerminalKeyboardAction.slash,
+  TerminalKeyboardAction.pipe,
+  TerminalKeyboardAction.dash,
+};
+
+/// The order the symbols read in on the drawer's top row.
+const _symbolRowOrder = [
+  TerminalKeyboardAction.pipe,
+  TerminalKeyboardAction.slash,
+  TerminalKeyboardAction.dash,
+  TerminalKeyboardAction.colon,
+];
+
+/// `~` has no built-in action of its own, so it rides the custom-text path.
+const _tildeItem = TerminalKeyboardItem(
+  id: 'symbols:tilde',
+  kind: TerminalKeyboardItemKind.customText,
+  label: '~',
+  text: '~',
+);
+
+/// The quick keys that head both the collapsed strip and the drawer's top row.
+const _quickActions = {
+  TerminalKeyboardAction.escape,
+  TerminalKeyboardAction.tab,
+};
+
+/// The arrows pulled out of the strip into the pinned inverted-T pad.
+const _arrowActions = {
+  TerminalKeyboardAction.arrowUp,
+  TerminalKeyboardAction.arrowDown,
+  TerminalKeyboardAction.arrowLeft,
+  TerminalKeyboardAction.arrowRight,
+};
+
 TerminalKey? _controlKeyFor(String? key) {
   return switch (key) {
     'A' => TerminalKey.keyA,
@@ -584,6 +878,7 @@ class _Key extends StatelessWidget {
     this.icon,
     this.repeat = false,
     this.selected = false,
+    this.tooltip,
   });
 
   final AppPalette palette;
@@ -593,6 +888,9 @@ class _Key extends StatelessWidget {
   final VoidCallback? onPressed;
   final bool repeat;
   final bool selected;
+
+  /// An accessibility/tooltip label, used by the drawer toggle chevron.
+  final String? tooltip;
 
   @override
   Widget build(BuildContext context) {
@@ -612,7 +910,7 @@ class _Key extends StatelessWidget {
             palette.keyActiveFor(brightness),
           )
         : palette.keyBackgroundFor(brightness);
-    return _KeySurface(
+    final surface = _KeySurface(
       color: background,
       onPressed: onPressed,
       repeat: repeat,
@@ -652,6 +950,8 @@ class _Key extends StatelessWidget {
             : Icon(icon, color: foreground, size: 20),
       ),
     );
+    final tip = tooltip;
+    return tip == null ? surface : Tooltip(message: tip, child: surface);
   }
 }
 

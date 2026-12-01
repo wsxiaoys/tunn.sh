@@ -154,7 +154,14 @@ void main() {
         ),
       );
 
-      final key = find.byIcon(Icons.keyboard_arrow_down_rounded);
+      final key = find.descendant(
+        of: find.byKey(keyboardBarArrowsKey),
+        matching: find.byIcon(Icons.keyboard_arrow_down_rounded),
+      );
+      // The arrows sit in the drawer's pinned pad, revealed by the chevron.
+      await tester.tap(find.byKey(keyboardBarToggleKey));
+      await tester.pumpAndSettle();
+
       final gesture = await tester.press(key);
 
       expect(controller.sentKeys, isEmpty);
