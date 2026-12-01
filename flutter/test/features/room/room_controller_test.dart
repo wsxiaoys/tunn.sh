@@ -129,13 +129,19 @@ void main() {
           name: 'gpu',
           online: true,
           uploads: '/srv/data/tunn.sh/uploads',
+          shell: 'tmux new -A -s tunn',
         ),
       );
 
       expect(host.nodeUploadDirectory, '/srv/data/tunn.sh/uploads');
+      expect(host.shell, 'tmux new -A -s tunn');
       expect(
         controller.hostFor(const RoomNode(name: 'gpu', online: true))
             .nodeUploadDirectory,
+        '',
+      );
+      expect(
+        controller.hostFor(const RoomNode(name: 'gpu', online: true)).shell,
         '',
       );
     });

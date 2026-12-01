@@ -646,7 +646,6 @@ class _KeyboardActionsEditorState extends State<_KeyboardActionsEditor> {
                     style: theme.textTheme.titleLarge,
                   ),
                   const Spacer(),
-                  TextButton(onPressed: _addTmux, child: const Text('Tmux')),
                   IconButton(
                     tooltip: 'Close',
                     onPressed: () => Navigator.of(context).pop(),
@@ -735,19 +734,6 @@ class _KeyboardActionsEditorState extends State<_KeyboardActionsEditor> {
       _selected = next;
     });
     widget.onChanged(next);
-  }
-
-  void _addTmux() {
-    final selectedActions = _selected
-        .map((item) => item.action)
-        .whereType<TerminalKeyboardAction>()
-        .toSet();
-    _setSelected([
-      ..._selected,
-      ...tmuxTerminalKeyboardItems.where(
-        (item) => !selectedActions.contains(item.action),
-      ),
-    ]);
   }
 
   void _addBuiltIn(TerminalKeyboardAction action) {
@@ -987,9 +973,7 @@ IconData _keyboardActionIcon(TerminalKeyboardAction action) {
     TerminalKeyboardAction.dash => Icons.text_fields_rounded,
     TerminalKeyboardAction.paste => Icons.content_paste_rounded,
     TerminalKeyboardAction.functionKeys => Icons.keyboard_rounded,
-    TerminalKeyboardAction.tmuxPrefix => Icons.keyboard_command_key_rounded,
-    TerminalKeyboardAction.tmuxScrollback => Icons.swap_vert_rounded,
-    TerminalKeyboardAction.tmuxMenu => Icons.view_quilt_rounded,
+    TerminalKeyboardAction.muxer => Icons.terminal_rounded,
     TerminalKeyboardAction.snippets => Icons.snippet_folder_rounded,
     TerminalKeyboardAction.compose => Icons.edit_note_rounded,
     TerminalKeyboardAction.upload => Icons.upload_file_rounded,

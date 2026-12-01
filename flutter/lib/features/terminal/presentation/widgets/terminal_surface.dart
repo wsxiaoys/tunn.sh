@@ -13,8 +13,8 @@ class TerminalSurface extends StatefulWidget {
     required this.onFontSizeChanged,
     required this.terminalMouseInput,
     required this.focusNode,
-    required this.tmuxScrollMode,
-    required this.onExitTmuxScrollMode,
+    required this.muxerScrollMode,
+    required this.onExitMuxerScrollMode,
     this.readOnly = false,
     this.onTapTerminal,
     super.key,
@@ -28,8 +28,8 @@ class TerminalSurface extends StatefulWidget {
   final ValueChanged<double> onFontSizeChanged;
   final bool terminalMouseInput;
   final FocusNode? focusNode;
-  final bool tmuxScrollMode;
-  final VoidCallback onExitTmuxScrollMode;
+  final bool muxerScrollMode;
+  final VoidCallback onExitMuxerScrollMode;
 
   /// Input line mode: the terminal takes no soft-keyboard input, so a tap or
   /// scroll never pops the keyboard up.
@@ -47,7 +47,7 @@ class _TerminalSurfaceState extends State<TerminalSurface> {
   final _pinchPointers = <int, Offset>{};
   double? _pinchStartDistance;
   double? _pinchStartFontSize;
-  double _tmuxScrollDelta = 0;
+  double _muxerScrollDelta = 0;
   late final TerminalController _terminalController;
 
   static PointerInputs _pointerInputsFor(bool terminalMouseInput) {
@@ -90,7 +90,7 @@ class _TerminalSurfaceState extends State<TerminalSurface> {
   }
 
   void _handlePointerDown(PointerDownEvent event) {
-    if (widget.tmuxScrollMode) {
+    if (widget.muxerScrollMode) {
       return;
     }
     _pinchPointers[event.pointer] = event.localPosition;
@@ -101,7 +101,7 @@ class _TerminalSurfaceState extends State<TerminalSurface> {
   }
 
   void _handlePointerMove(PointerMoveEvent event) {
-    if (widget.tmuxScrollMode) {
+    if (widget.muxerScrollMode) {
       return;
     }
     if (!_pinchPointers.containsKey(event.pointer)) {
@@ -120,7 +120,7 @@ class _TerminalSurfaceState extends State<TerminalSurface> {
   }
 
   void _handlePointerEnd(PointerEvent event) {
-    if (widget.tmuxScrollMode) {
+    if (widget.muxerScrollMode) {
       return;
     }
     _pinchPointers.remove(event.pointer);
@@ -130,22 +130,22 @@ class _TerminalSurfaceState extends State<TerminalSurface> {
     }
   }
 
-  void _handleTmuxScrollDrag(DragUpdateDetails details) {
-    _tmuxScrollDelta += details.primaryDelta ?? 0;
+  void _handleMuxerScrollDrag(DragUpdateDetails details) {
+    _muxerScrollDelta += details.primaryDelta ?? 0;
     const step = 12.0;
-    while (_tmuxScrollDelta.abs() >= step) {
-      if (_tmuxScrollDelta > 0) {
+    while (_muxerScrollDelta.abs() >= step) {
+      if (_muxerScrollDelta > 0) {
         widget.session.sendKey(TerminalKey.arrowUp);
-        _tmuxScrollDelta -= step;
+        _muxerScrollDelta -= step;
       } else {
         widget.session.sendKey(TerminalKey.arrowDown);
-        _tmuxScrollDelta += step;
+        _muxerScrollDelta += step;
       }
     }
   }
 
-  void _handleTmuxScrollEnd(DragEndDetails details) {
-    _tmuxScrollDelta = 0;
+  void _handleMuxerScrollEnd(DragEndDetails details) {
+    _muxerScrollDelta = 0;
   }
 
   double get _pinchDistance {
@@ -191,14 +191,14 @@ class _TerminalSurfaceState extends State<TerminalSurface> {
               ),
               padding: const EdgeInsets.fromLTRB(0, 6, 0, 4),
               alwaysShowCursor: true,
-              simulateScroll: !widget.tmuxScrollMode,
+              simulateScroll: !widget.muxerScrollMode,
             ),
-            if (widget.tmuxScrollMode)
+            if (widget.muxerScrollMode)
               Positioned.fill(
                 child: GestureDetector(
                   behavior: HitTestBehavior.translucent,
-                  onVerticalDragUpdate: _handleTmuxScrollDrag,
-                  onVerticalDragEnd: _handleTmuxScrollEnd,
+                  onVerticalDragUpdate: _handleMuxerScrollDrag,
+                  onVerticalDragEnd: _handleMuxerScrollEnd,
                   child: const SizedBox.expand(),
                 ),
               ),

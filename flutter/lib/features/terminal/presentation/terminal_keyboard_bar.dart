@@ -4,6 +4,7 @@ import 'package:conduit/core/theme/app_palette.dart';
 import 'package:conduit/core/theme/terminal_appearance.dart';
 import 'package:conduit/features/room/domain/room_target.dart';
 import 'package:conduit/features/snippets/domain/terminal_snippet.dart';
+import 'package:conduit/features/terminal/domain/terminal_muxer.dart';
 import 'package:conduit/features/terminal/presentation/terminal_session_controller.dart';
 import 'package:conduit_vt/conduit_vt.dart';
 import 'package:flutter/gestures.dart';
@@ -24,10 +25,11 @@ class TerminalKeyboardBar extends StatelessWidget {
     this.composeActive = false,
     this.onToggleCompose,
     this.onUpload,
-    required this.onEnterTmuxScrollMode,
-    required this.onExitTmuxScrollMode,
-    required this.tmuxPrefixKey,
-    required this.tmuxScrollMode,
+    required this.onEnterMuxerScrollMode,
+    required this.onExitMuxerScrollMode,
+    required this.muxer,
+    required this.muxerPrefixKey,
+    required this.muxerScrollMode,
     super.key,
   });
 
@@ -48,10 +50,14 @@ class TerminalKeyboardBar extends StatelessWidget {
 
   /// Starts the phone-file upload flow for the active session.
   final VoidCallback? onUpload;
-  final VoidCallback onEnterTmuxScrollMode;
-  final VoidCallback onExitTmuxScrollMode;
-  final TmuxPrefixKey tmuxPrefixKey;
-  final bool tmuxScrollMode;
+  final VoidCallback onEnterMuxerScrollMode;
+  final VoidCallback onExitMuxerScrollMode;
+
+  /// The multiplexer the active node advertises, or null for a plain shell.
+  /// When null the muxer key is not rendered at all, so it takes no space.
+  final TerminalMuxer? muxer;
+  final MuxerPrefixKey? muxerPrefixKey;
+  final bool muxerScrollMode;
 
   @override
   Widget build(BuildContext context) {
@@ -221,39 +227,7 @@ class TerminalKeyboardBar extends StatelessWidget {
             PopupMenuItem(value: item.key, child: Text(item.label)),
         ],
       ),
-      TerminalKeyboardAction.tmuxPrefix => _Key(
-        label: action.label,
-        palette: palette,
-        brightness: brightness,
-        onPressed: _sendTmuxPrefix,
-      ),
-      TerminalKeyboardAction.tmuxScrollback => _Key(
-        label: action.label,
-        palette: palette,
-        brightness: brightness,
-        selected: tmuxScrollMode,
-        onPressed: _toggleTmuxScrollMode,
-      ),
-      TerminalKeyboardAction.tmuxMenu => _MenuKey<_TmuxAction>(
-        label: 'Tmux+',
-        tooltip: 'Tmux actions',
-        palette: palette,
-        brightness: brightness,
-        onSelected: _triggerTmuxAction,
-        items: [
-          for (final action in _TmuxAction.values)
-            PopupMenuItem(
-              value: action,
-              child: Row(
-                children: [
-                  Icon(action.icon, size: 18),
-                  const SizedBox(width: 10),
-                  Text(action.label),
-                ],
-              ),
-            ),
-        ],
-      ),
+      TerminalKeyboardAction.muxer => _buildMuxerKey(),
       TerminalKeyboardAction.snippets => _MenuKey<_SnippetMenuItem>(
         label: action.label,
         tooltip: 'Snippets',
@@ -317,9 +291,7 @@ class TerminalKeyboardBar extends StatelessWidget {
       case TerminalKeyboardAction.arrowRight:
       case TerminalKeyboardAction.paste:
       case TerminalKeyboardAction.functionKeys:
-      case TerminalKeyboardAction.tmuxPrefix:
-      case TerminalKeyboardAction.tmuxScrollback:
-      case TerminalKeyboardAction.tmuxMenu:
+      case TerminalKeyboardAction.muxer:
       case TerminalKeyboardAction.snippets:
       case TerminalKeyboardAction.compose:
       case TerminalKeyboardAction.upload:
@@ -358,28 +330,97 @@ class TerminalKeyboardBar extends StatelessWidget {
     }
   }
 
-  void _triggerTmuxAction(_TmuxAction action) {
-    _sendTmuxPrefix();
-    final key = action.key;
-    if (key != null) {
-      controller.sendKey(key);
-    } else if (action.text != null) {
-      controller.sendText(action.text!);
+  /// Renders the context-aware muxer key, or nothing at all when the node
+  /// advertises no multiplexer, so a plain shell wastes no space on it.
+  Widget _buildMuxerKey() {
+    final muxer = this.muxer;
+    if (muxer == null) {
+      return const SizedBox.shrink();
     }
-    if (action.entersScrollMode) {
-      onEnterTmuxScrollMode();
+    if (muxerScrollMode) {
+      return _Key(
+        label: muxer.label,
+        palette: palette,
+        brightness: brightness,
+        selected: true,
+        onPressed: () {
+          _sendMuxerSequence(muxer.scrollExitSteps);
+          onExitMuxerScrollMode();
+        },
+      );
     }
-    _focusTerminal();
+    return _MuxerMenuKey(
+      label: muxer.label,
+      tooltip: '${muxer.label} actions',
+      palette: palette,
+      brightness: brightness,
+      onSelected: _triggerMuxerAction,
+      // A prefix-based muxer sends its prefix on a long press; zellij has no
+      // single prefix, so its long press is a harmless no-op.
+      onLongPress: muxer.isPrefixBased ? _sendMuxerPrefix : null,
+      items: [
+        for (final action in muxer.actions)
+          PopupMenuItem(
+            value: action,
+            child: Row(
+              children: [
+                Icon(action.icon, size: 18),
+                const SizedBox(width: 10),
+                Flexible(
+                  child: Text(
+                    action.label,
+                    maxLines: 1,
+                    overflow: TextOverflow.ellipsis,
+                  ),
+                ),
+              ],
+            ),
+          ),
+      ],
+    );
   }
 
-  void _toggleTmuxScrollMode() {
-    if (tmuxScrollMode) {
-      controller.sendText('q');
-      onExitTmuxScrollMode();
+  void _triggerMuxerAction(MuxerAction action) {
+    final muxer = this.muxer;
+    if (muxer == null) {
+      return;
+    }
+    _sendMuxerSequence(muxer.actionSequence(action, _prefixFor(muxer)));
+    if (action.entersScrollMode) {
+      onEnterMuxerScrollMode();
+    }
+  }
+
+  void _sendMuxerPrefix() {
+    final muxer = this.muxer;
+    if (muxer == null || !muxer.isPrefixBased) {
       _focusTerminal();
       return;
     }
-    _triggerTmuxAction(_TmuxAction.copyMode);
+    _sendMuxerSequence([MuxerControlShot(prefixKeyKey(_prefixFor(muxer)))]);
+  }
+
+  /// The prefix chord a prefix-based muxer listens for: the target's pinned key
+  /// when set, else the muxer's own default (Ctrl+B for tmux/herdr, Ctrl+A for
+  /// screen).
+  MuxerPrefixKey _prefixFor(TerminalMuxer muxer) =>
+      muxerPrefixKey ?? muxer.defaultPrefixKey ?? defaultMuxerPrefixKey;
+
+  /// Runs one action's key sequence: a control chord goes through
+  /// [TerminalSessionController.sendControl], a named key through `sendKey`,
+  /// and literal text through `sendText`.
+  void _sendMuxerSequence(List<MuxerKeyStep> steps) {
+    for (final step in steps) {
+      switch (step) {
+        case MuxerControlShot(:final key):
+          controller.sendControl(key);
+        case MuxerKeyStroke(:final key):
+          controller.sendKey(key);
+        case MuxerTextStep(:final text):
+          controller.sendText(text);
+      }
+    }
+    _focusTerminal();
   }
 
   void _triggerCustomItem(TerminalKeyboardItem item) {
@@ -413,14 +454,6 @@ class TerminalKeyboardBar extends StatelessWidget {
 
   void _sendControl(TerminalKey key) {
     controller.sendControl(key);
-    _focusTerminal();
-  }
-
-  void _sendTmuxPrefix() {
-    controller.sendControl(switch (tmuxPrefixKey) {
-      TmuxPrefixKey.controlB => TerminalKey.keyB,
-      TmuxPrefixKey.controlA => TerminalKey.keyA,
-    });
     _focusTerminal();
   }
 
@@ -490,66 +523,6 @@ class _SnippetMenuRow extends StatelessWidget {
       ],
     );
   }
-}
-
-enum _TmuxAction {
-  newWindow('New window', Icons.add_box_rounded, text: 'c'),
-  previousWindow('Previous window', Icons.skip_previous_rounded, text: 'p'),
-  nextWindow('Next window', Icons.skip_next_rounded, text: 'n'),
-  windowList('Window list', Icons.view_list_rounded, text: 'w'),
-  lastWindow('Last window', Icons.history_rounded, text: 'l'),
-  renameWindow(
-    'Rename window',
-    Icons.drive_file_rename_outline_rounded,
-    text: ',',
-  ),
-  splitHorizontal('Split horizontal', Icons.splitscreen_rounded, text: '"'),
-  splitVertical('Split vertical', Icons.vertical_split_rounded, text: '%'),
-  paneLeft(
-    'Pane left',
-    Icons.keyboard_arrow_left_rounded,
-    key: TerminalKey.arrowLeft,
-  ),
-  paneRight(
-    'Pane right',
-    Icons.keyboard_arrow_right_rounded,
-    key: TerminalKey.arrowRight,
-  ),
-  paneUp('Pane up', Icons.keyboard_arrow_up_rounded, key: TerminalKey.arrowUp),
-  paneDown(
-    'Pane down',
-    Icons.keyboard_arrow_down_rounded,
-    key: TerminalKey.arrowDown,
-  ),
-  zoomPane('Zoom pane', Icons.zoom_out_map_rounded, text: 'z'),
-  commandPrompt(
-    'Command prompt',
-    Icons.keyboard_command_key_rounded,
-    text: ':',
-  ),
-  copyMode(
-    'Scrollback',
-    Icons.swap_vert_rounded,
-    text: '[',
-    entersScrollMode: true,
-  ),
-  closePane('Close pane', Icons.close_fullscreen_rounded, text: 'x'),
-  closeWindow('Close window', Icons.disabled_by_default_rounded, text: '&'),
-  detach('Detach', Icons.logout_rounded, text: 'd');
-
-  const _TmuxAction(
-    this.label,
-    this.icon, {
-    this.text,
-    this.key,
-    this.entersScrollMode = false,
-  });
-
-  final String label;
-  final IconData icon;
-  final String? text;
-  final TerminalKey? key;
-  final bool entersScrollMode;
 }
 
 const _functionKeys = [
@@ -942,5 +915,74 @@ class _MenuKey<T> extends StatelessWidget {
         ),
       ),
     );
+  }
+}
+
+/// The muxer key: like [_MenuKey], but a long press sends the muxer's prefix
+/// without opening the menu. A prefix-based muxer passes an [onLongPress]; a
+/// modal muxer (zellij) leaves it null and only opens the menu on tap.
+class _MuxerMenuKey extends StatelessWidget {
+  const _MuxerMenuKey({
+    required this.label,
+    required this.tooltip,
+    required this.items,
+    required this.onSelected,
+    required this.palette,
+    required this.brightness,
+    this.onLongPress,
+  });
+
+  final String label;
+  final String tooltip;
+  final List<PopupMenuEntry<MuxerAction>> items;
+  final ValueChanged<MuxerAction> onSelected;
+  final AppPalette palette;
+  final Brightness brightness;
+  final VoidCallback? onLongPress;
+
+  @override
+  Widget build(BuildContext context) {
+    final key = Padding(
+      padding: const EdgeInsets.symmetric(horizontal: 2),
+      child: PopupMenuButton<MuxerAction>(
+        tooltip: tooltip,
+        onSelected: onSelected,
+        itemBuilder: (context) => items,
+        // The GestureDetector sits inside the button so its long press is the
+        // innermost recognizer and wins over the button's own tooltip long
+        // press (which otherwise swallows it); a tap still opens the menu.
+        child: GestureDetector(
+          behavior: HitTestBehavior.opaque,
+          onLongPress: onLongPress,
+          child: Container(
+            height: 36,
+            constraints: const BoxConstraints(minWidth: 44),
+            padding: const EdgeInsets.symmetric(horizontal: 10),
+            alignment: Alignment.center,
+            decoration: BoxDecoration(
+              color: palette.keyBackgroundFor(brightness),
+              borderRadius: BorderRadius.circular(9),
+              border: Border.all(color: palette.hairlineFor(brightness)),
+              boxShadow: [
+                BoxShadow(
+                  color: palette.keyEdgeFor(brightness),
+                  offset: const Offset(0, 1),
+                  blurRadius: 0,
+                ),
+              ],
+            ),
+            child: Text(
+              label,
+              style: TextStyle(
+                color: palette.foregroundFor(brightness),
+                fontSize: 12.5,
+                fontWeight: FontWeight.w800,
+              ),
+            ),
+          ),
+        ),
+      ),
+    );
+    return key;
   }
 }

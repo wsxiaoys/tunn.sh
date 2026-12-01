@@ -210,7 +210,7 @@ func TestWriteInfoJSON(t *testing.T) {
 	tinybox := store.Member{Name: "tinybox", Key: "t", Access: store.Access{Node: true}}
 	mac := store.Member{Name: "mac", Key: "m", Access: store.Access{Node: true, Reachable: true}, Note: "laptop: light work"}
 	room := store.Room{ID: "hazy-gecko-59", Members: []store.Member{admin, tinybox, mac}}
-	online := []mesh.NodeInfo{{Name: "tinybox", Key: "t", Platform: "linux/amd64", HostKey: "ssh-ed25519 KEY", NAT: "symmetric", Uploads: "/home/u/.local/share/tunn.sh/uploads"}}
+	online := []mesh.NodeInfo{{Name: "tinybox", Key: "t", Platform: "linux/amd64", HostKey: "ssh-ed25519 KEY", NAT: "symmetric", Uploads: "/home/u/.local/share/tunn.sh/uploads", Shell: "tmux new -A -s tunn"}}
 
 	var b bytes.Buffer
 	if code := s.writeInfoJSON(&b, room, admin, online); code != 0 {
@@ -230,7 +230,7 @@ func TestWriteInfoJSON(t *testing.T) {
 	if m := out.Nodes[0]; m.Online || m.Platform != "" || m.HostKey != "" || !m.Reachable || m.Note != "laptop: light work" {
 		t.Fatalf("mac = %+v", m)
 	}
-	if tb := out.Nodes[1]; !tb.Online || tb.Platform != "linux/amd64" || tb.HostKey != "ssh-ed25519 KEY" || tb.Reachable || tb.NAT != "symmetric" || tb.Uploads != "/home/u/.local/share/tunn.sh/uploads" {
+	if tb := out.Nodes[1]; !tb.Online || tb.Platform != "linux/amd64" || tb.HostKey != "ssh-ed25519 KEY" || tb.Reachable || tb.NAT != "symmetric" || tb.Uploads != "/home/u/.local/share/tunn.sh/uploads" || tb.Shell != "tmux new -A -s tunn" {
 		t.Fatalf("tinybox = %+v", tb)
 	}
 
@@ -277,6 +277,24 @@ func TestWriteInfoJSONOmitsEmptyUploads(t *testing.T) {
 	}
 	if strings.Contains(b.String(), "uploads") {
 		t.Errorf("empty uploads must be omitted:\n%s", b.String())
+	}
+}
+
+// A node that advertised no shell omits the field entirely, so a plain shell
+// carries no multiplexer key and no stray JSON key.
+func TestWriteInfoJSONOmitsEmptyShell(t *testing.T) {
+	s := &Server{Public: ParsePublic("tunn.sh")}
+	admin := store.Member{Name: "admin", Key: "a", Access: store.Access{Admin: true}}
+	tiny := store.Member{Name: "tinybox", Key: "t", Access: store.Access{Node: true, Reachable: true}}
+	room := store.Room{ID: "hazy-gecko-59", Members: []store.Member{admin, tiny}}
+	online := []mesh.NodeInfo{{Name: "tinybox", Key: "t", Platform: "linux/amd64"}}
+
+	var b bytes.Buffer
+	if code := s.writeInfoJSON(&b, room, admin, online); code != 0 {
+		t.Fatalf("writeInfoJSON = %d", code)
+	}
+	if strings.Contains(b.String(), "shell") {
+		t.Errorf("empty shell must be omitted:\n%s", b.String())
 	}
 }
 

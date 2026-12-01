@@ -8,6 +8,7 @@ import 'package:conduit/features/sftp/domain/sftp_repository.dart';
 import 'package:conduit/features/sftp/domain/sftp_upload_file.dart'
     show SftpUploadFile;
 import 'package:conduit/features/sftp/domain/upload_manifest.dart';
+import 'package:conduit/features/terminal/domain/terminal_muxer.dart';
 import 'package:conduit/features/terminal/presentation/terminal_keyboard_bar.dart';
 import 'package:conduit/features/terminal/presentation/terminal_session_controller.dart';
 import 'package:conduit/features/terminal/presentation/terminal_upload_controller.dart';
@@ -52,7 +53,7 @@ class _TerminalPageState extends State<TerminalPage> {
   final _focusNode = FocusNode();
   TerminalSessionController? _focusedSession;
   bool _fullscreen = false;
-  bool _tmuxScrollMode = false;
+  bool _muxerScrollMode = false;
   // Input line mode (Web mobile's "Input line"): the soft keyboard stays hidden
   // while reading/scrolling, and a dedicated field composes lines. ON by default
   // so opening a terminal never pops the keyboard; the Compose key and the
@@ -86,8 +87,8 @@ class _TerminalPageState extends State<TerminalPage> {
     final active = widget.workspace.activeSession;
     if (active == null || active == _focusedSession) return;
     _focusedSession = active;
-    if (_tmuxScrollMode) {
-      setState(() => _tmuxScrollMode = false);
+    if (_muxerScrollMode) {
+      setState(() => _muxerScrollMode = false);
     }
     WidgetsBinding.instance.addPostFrameCallback((_) {
       if (mounted) _focusTerminalIfDirect();
@@ -226,6 +227,9 @@ class _TerminalPageState extends State<TerminalPage> {
             builder: (context, _) {
               final activeSession = widget.workspace.activeSession;
               final brightness = Theme.of(context).brightness;
+              final muxer = activeSession == null
+                  ? null
+                  : parseTerminalMuxer(activeSession.host.shell);
               if (activeSession == null) {
                 return TunnBackdrop(
                   palette: palette,
@@ -283,13 +287,13 @@ class _TerminalPageState extends State<TerminalPage> {
                           terminalMouseInput:
                               widget.themeController.terminalMouseInput,
                           focusNode: _focusNode,
-                          tmuxScrollMode: _tmuxScrollMode,
+                          muxerScrollMode: _muxerScrollMode,
                           readOnly: _inputLineMode,
                           onTapTerminal: _inputLineMode
                               ? _dismissKeyboard
                               : null,
-                          onExitTmuxScrollMode: () {
-                            setState(() => _tmuxScrollMode = false);
+                          onExitMuxerScrollMode: () {
+                            setState(() => _muxerScrollMode = false);
                             _focusTerminalIfDirect();
                           },
                         ),
@@ -358,14 +362,15 @@ class _TerminalPageState extends State<TerminalPage> {
                       onToggleCompose: _toggleInputLineMode,
                       onUpload: () =>
                           unawaited(_openUploadFlow(activeSession)),
-                      tmuxPrefixKey: activeSession.host.tmuxPrefixKey,
-                      tmuxScrollMode: _tmuxScrollMode,
-                      onEnterTmuxScrollMode: () {
-                        setState(() => _tmuxScrollMode = true);
+                      muxer: muxer,
+                      muxerPrefixKey: activeSession.host.muxerPrefixKey,
+                      muxerScrollMode: _muxerScrollMode,
+                      onEnterMuxerScrollMode: () {
+                        setState(() => _muxerScrollMode = true);
                         _focusTerminalIfDirect();
                       },
-                      onExitTmuxScrollMode: () {
-                        setState(() => _tmuxScrollMode = false);
+                      onExitMuxerScrollMode: () {
+                        setState(() => _muxerScrollMode = false);
                         _focusTerminalIfDirect();
                       },
                     ),

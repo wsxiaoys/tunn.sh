@@ -87,6 +87,7 @@ class RoomNode {
     this.hostKey = '',
     this.reachable = true,
     this.uploads = '',
+    this.shell = '',
   });
 
   final String name;
@@ -105,6 +106,11 @@ class RoomNode {
   /// so the client falls back to the XDG data default.
   final String uploads;
 
+  /// The node's advertised `--shell` command line (e.g. `herdr`,
+  /// `tmux new -A -s tunn`). The terminal reads it to decide which multiplexer
+  /// key to offer. Empty when the node advertised none (an old node).
+  final String shell;
+
   factory RoomNode.fromJson(Map<String, Object?> json) {
     return RoomNode(
       name: json['name'] as String? ?? '',
@@ -114,6 +120,7 @@ class RoomNode {
       hostKey: json['host_key'] as String? ?? '',
       reachable: json['reachable'] as bool? ?? true,
       uploads: json['uploads'] as String? ?? '',
+      shell: json['shell'] as String? ?? '',
     );
   }
 }

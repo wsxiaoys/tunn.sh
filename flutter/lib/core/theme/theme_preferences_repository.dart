@@ -309,11 +309,26 @@ class ThemePreferencesRepository {
       return rows;
     }
     final first = rows.first;
+    final items = [...first.items];
+    // `muxer` is deliberately treated as unseen for existing users so it
+    // migrates in, but it belongs beside Esc, not at the end of the bar, so
+    // insert it right after the escape item (or at the front when there is no
+    // escape). Every other unseen built-in keeps the append-at-end behaviour.
+    final pending = [...unseen];
+    if (pending.remove(TerminalKeyboardAction.muxer)) {
+      final escapeIndex = items.indexWhere(
+        (item) => item.action == TerminalKeyboardAction.escape,
+      );
+      items.insert(
+        escapeIndex >= 0 ? escapeIndex + 1 : 0,
+        const TerminalKeyboardItem.builtIn(TerminalKeyboardAction.muxer),
+      );
+    }
     return [
       first.copyWith(
         items: [
-          ...first.items,
-          for (final action in unseen) TerminalKeyboardItem.builtIn(action),
+          ...items,
+          for (final action in pending) TerminalKeyboardItem.builtIn(action),
         ],
       ),
       ...rows.skip(1),

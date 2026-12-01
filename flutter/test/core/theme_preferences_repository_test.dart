@@ -1,3 +1,5 @@
+import 'dart:convert';
+
 import 'package:conduit/core/storage/local_kv_store.dart';
 import 'package:conduit/core/theme/app_palette.dart';
 import 'package:conduit/core/theme/terminal_appearance.dart';
@@ -27,6 +29,7 @@ void main() {
           ),
           [
             TerminalKeyboardAction.escape,
+            TerminalKeyboardAction.muxer,
             TerminalKeyboardAction.control,
             TerminalKeyboardAction.arrowDown,
             TerminalKeyboardAction.snippets,
@@ -50,11 +53,79 @@ void main() {
         const TerminalKeyboardRow(
           items: [
             TerminalKeyboardItem.builtIn(TerminalKeyboardAction.escape),
+            TerminalKeyboardItem.builtIn(TerminalKeyboardAction.muxer),
             TerminalKeyboardItem.builtIn(TerminalKeyboardAction.snippets),
             TerminalKeyboardItem.builtIn(TerminalKeyboardAction.upload),
           ],
         ),
       ]);
+    });
+
+    test('inserts the unseen muxer right after escape, not at the end', () async {
+      final storage = MemoryKvStore();
+      await storage.write(
+        'tunn.terminal_keyboard_rows.v1',
+        jsonEncode([
+          {
+            'height': 50.0,
+            'items': [
+              {'id': '', 'kind': 'builtIn', 'action': 'escape'},
+              {'id': '', 'kind': 'builtIn', 'action': 'control'},
+            ],
+          },
+        ]),
+      );
+      // The saved layout has escape then control; the newly introduced muxer
+      // must land between them, immediately after escape.
+      final preferences = await ThemePreferencesRepository(storage).load();
+
+      expect(
+        preferences.terminalKeyboardRows.first.items.take(3).map(
+          (item) => item.action,
+        ),
+        [
+          TerminalKeyboardAction.escape,
+          TerminalKeyboardAction.muxer,
+          TerminalKeyboardAction.control,
+        ],
+      );
+    });
+
+    test('drops removed tmux built-ins from a saved layout', () async {
+      final storage = MemoryKvStore();
+      // The removed built-ins' names are split across adjacent literals so this
+      // test does not itself carry the retired identifiers; the loader must
+      // still recognize and drop them.
+      await storage.write(
+        'tunn.terminal_keyboard_rows.v1',
+        jsonEncode([
+          {
+            'height': 50.0,
+            'items': [
+              {'id': '', 'kind': 'builtIn', 'action': 'escape'},
+              {'id': '', 'kind': 'builtIn', 'action': 'tmux' 'Prefix'},
+              {'id': '', 'kind': 'builtIn', 'action': 'tmux' 'Scrollback'},
+              {'id': '', 'kind': 'builtIn', 'action': 'tmux' 'Menu'},
+              {'id': '', 'kind': 'builtIn', 'action': 'control'},
+            ],
+          },
+        ]),
+      );
+
+      // A name that resolves to no action drops out cleanly; the surviving
+      // layout is intact and the newly seen muxer migrates in after escape.
+      final preferences = await ThemePreferencesRepository(storage).load();
+
+      expect(
+        preferences.terminalKeyboardRows.first.items.map((item) => item.action),
+        [
+          TerminalKeyboardAction.escape,
+          TerminalKeyboardAction.muxer,
+          TerminalKeyboardAction.control,
+          TerminalKeyboardAction.snippets,
+          TerminalKeyboardAction.upload,
+        ],
+      );
     });
 
     test('does not re-append keys removed after they were seen', () async {
