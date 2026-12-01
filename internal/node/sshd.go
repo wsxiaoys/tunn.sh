@@ -40,6 +40,11 @@ type innerServer struct {
 	// UDP/QUIC), set in Run. A StreamPunch header is handed to it.
 	direct *directLink
 
+	// status is the runtime status writer backing $state/status.json, set in
+	// Run once the daemon lock is held (nil in a bare unit-test server, so
+	// handshake simply records nothing).
+	status *statusWriter
+
 	noise noise.DHKey // host key in X25519 form: Noise responder static (web terminals)
 
 	mu    sync.RWMutex
