@@ -352,7 +352,7 @@ func (s *session) run(cmd *exec.Cmd) {
 	s.mu.Lock()
 	p := s.pty
 	agentSock := s.agentSock
-	cmd.Env = buildEnv(s.env, p, agentSock)
+	cmd.Env = buildEnv(s.env, p, agentSock, s.sc)
 	s.mu.Unlock()
 	if home, err := os.UserHomeDir(); err == nil {
 		cmd.Dir = home
@@ -566,20 +566,68 @@ func allowedEnv(name string) bool {
 		name == "COLORTERM" || strings.HasPrefix(name, "TERM_PROGRAM")
 }
 
-// buildEnv starts from the node's environment (minus our own and nesting
-// markers) and applies the caller's accepted variables and terminal type,
-// resolving an unknown type to one the node can drive (resolveTerm). When
-// agentSock is non-empty the session forwards the caller's SSH agent: the
-// node's own SSH_AUTH_SOCK is dropped so the forwarded socket wins
-// unambiguously, and agentSock is exported as SSH_AUTH_SOCK.
-func buildEnv(extra []string, p *ptyRequest, agentSock string) []string {
+// addrConn is the address information buildEnv needs from a session's owning
+// connection: the caller's endpoint (RemoteAddr) and the node's (LocalAddr).
+// A closed *ssh.ServerConn and the TCP/UDP/yamux net.Addr carriers all satisfy
+// it.
+type addrConn interface {
+	RemoteAddr() net.Addr
+	LocalAddr() net.Addr
+}
+
+// sshEnv returns the standard OpenSSH SSH_CLIENT and SSH_CONNECTION variables
+// for a session's owning connection. Both are exported on every session —
+// interactive shell and non-interactive exec alike — so remote-aware tools
+// (shell prompts, editors, clipboards) recognize the session. The values come
+// from the connection's own endpoints; when they are not a routable IP:port
+// (a relayed yamux stream carries no host:port, an in-memory pipe none at
+// all), a valid OpenSSH-format sentinel stands in, so the variables are still
+// set and non-empty wherever `if [ -n "$SSH_CONNECTION" ]` is the check. A nil
+// conn (no SSH session, e.g. a browser terminal) exports neither.
+func sshEnv(conn addrConn) []string {
+	if conn == nil {
+		return nil
+	}
+	clientIP, clientPort := sshEndpoint(conn.RemoteAddr(), "127.0.0.1", "0")
+	serverIP, serverPort := sshEndpoint(conn.LocalAddr(), "127.0.0.1", "22")
+	return []string{
+		"SSH_CLIENT=" + clientIP + " " + clientPort + " " + serverPort,
+		"SSH_CONNECTION=" + clientIP + " " + clientPort + " " + serverIP + " " + serverPort,
+	}
+}
+
+// sshEndpoint returns the IP and port of a net.Addr, unmapping a v4-in-v6
+// address, or (defIP, defPort) when the address is absent or is not an IP:port
+// (a yamux stream, an in-memory pipe).
+func sshEndpoint(a net.Addr, defIP, defPort string) (string, string) {
+	if a != nil {
+		if host, port, err := net.SplitHostPort(a.String()); err == nil {
+			if ip := net.ParseIP(host); ip != nil {
+				return ip.String(), port
+			}
+		}
+	}
+	return defIP, defPort
+}
+
+// buildEnv starts from the node's environment (minus our own, nesting, and
+// session-scoped SSH markers) and applies the caller's accepted variables and
+// terminal type, resolving an unknown type to one the node can drive
+// (resolveTerm). When agentSock is non-empty the session forwards the caller's
+// SSH agent: the node's own SSH_AUTH_SOCK is dropped so the forwarded socket
+// wins unambiguously, and agentSock is exported as SSH_AUTH_SOCK. conn is the
+// session's owning connection, from which SSH_CLIENT and SSH_CONNECTION are
+// derived (nil for a non-SSH session such as a browser terminal).
+func buildEnv(extra []string, p *ptyRequest, agentSock string, conn addrConn) []string {
 	var env []string
 	for _, kv := range os.Environ() {
 		k, _, _ := strings.Cut(kv, "=")
 		// SSH_TTY is set per-session: startPty adds it when a PTY is
 		// allocated, and a non-PTY exec must not inherit the node's own
-		// (as with OpenSSH).
-		if k == "SSH_TTY" || nestingEnv(k) {
+		// (as with OpenSSH). SSH_CLIENT/SSH_CONNECTION are likewise
+		// re-derived below: a daemon started from an SSH shell must never
+		// leak its own parent's endpoints into a child session.
+		if k == "SSH_TTY" || k == "SSH_CLIENT" || k == "SSH_CONNECTION" || nestingEnv(k) {
 			continue
 		}
 		// ssh -A: the forwarded socket must be the only SSH_AUTH_SOCK the
@@ -596,6 +644,7 @@ func buildEnv(extra []string, p *ptyRequest, agentSock string) []string {
 	if p != nil && p.Term != "" {
 		env = append(env, "TERM="+resolveTerm(p.Term))
 	}
+	env = append(env, sshEnv(conn)...)
 	return env
 }
 
