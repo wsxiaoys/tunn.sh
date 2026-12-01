@@ -334,10 +334,22 @@ func waitForSignal(sock string) error {
 type SignalProxyConfig struct {
 	Relay string        // relay ssh host (or host:port)
 	Sock  string        // Unix socket path ("" = signalSocketPath(Relay))
-	Idle  time.Duration // idle timeout before the proxy exits (0 = SignalIdleDefault)
+	Idle  time.Duration // idle timeout before the proxy exits (0 = SignalIdleDefault; negative = never idle out)
 	SSH   []string      // ssh command prefix (default $TUNN_SSH or ["ssh"])
 	Log   io.Writer     // diagnostics ("" = discard)
 }
+
+// PersistentSignalIdle is the Idle value a long-lived supervisor (the `tunn
+// _web` daemon) passes: the proxy never idles out, so it stays bound until the
+// process exits or its context is cancelled. A plain `tunn _signal` keeps
+// SignalIdleDefault.
+const PersistentSignalIdle = time.Duration(-1)
+
+// signalReconnectDelay is the backoff between upstream reconnect attempts of a
+// persistent proxy. It is deliberately unhurried: a persistent upstream that
+// cannot authenticate would otherwise respawn ssh in a tight loop. A var so a
+// test does not have to sit through the real delay.
+var signalReconnectDelay = 5 * time.Second
 
 // ErrSignalIdle is the reason RunSignalProxy returns when its idle timer fires:
 // a clean shutdown, not an error.
@@ -363,7 +375,7 @@ func RunSignalProxy(ctx context.Context, cfg SignalProxyConfig) error {
 		// without adding an identity frame to the wire.
 		return fmt.Errorf("signal: sock %q is not this identity's socket (%q)", cfg.Sock, want)
 	}
-	if cfg.Idle <= 0 {
+	if cfg.Idle == 0 {
 		cfg.Idle = SignalIdleDefault
 	}
 	if _, err := ensureRuntimeDir(); err != nil {
@@ -389,6 +401,33 @@ func RunSignalProxy(ctx context.Context, cfg SignalProxyConfig) error {
 	// still running) so the proxy process exits promptly.
 	go func() { _ = cmd.Wait() }()
 	return err
+}
+
+// RunSignalProxyPersistent runs RunSignalProxy for the process lifetime,
+// reconnecting the upstream `ssh <relay> signal` stream after each failure
+// until ctx is done. It is what the long-lived `tunn _web` caller daemon hosts:
+// the socket stays bound across upstream reconnects, so `tunn dial` keeps
+// finding a warm `_signal` without the on-demand respawn a plain `tunn _signal`
+// relies on. It never returns a nil error except when ctx is cancelled (the
+// socket is then removed by RunSignalProxy's defer).
+func RunSignalProxyPersistent(ctx context.Context, cfg SignalProxyConfig) error {
+	if cfg.Idle == 0 {
+		cfg.Idle = PersistentSignalIdle
+	}
+	for {
+		err := RunSignalProxy(ctx, cfg)
+		if ctx.Err() != nil {
+			return ctx.Err()
+		}
+		if cfg.Log != nil {
+			fmt.Fprintf(cfg.Log, "signal: upstream ended (%v); reconnecting in %s\n", err, signalReconnectDelay)
+		}
+		select {
+		case <-ctx.Done():
+			return ctx.Err()
+		case <-time.After(signalReconnectDelay):
+		}
+	}
 }
 
 // signalUpstream is the read/write half of the persistent `ssh <relay> signal`
@@ -520,7 +559,7 @@ type signalMux struct {
 // onto up, until the upstream ends, ctx is done, or the idle timer fires. It
 // does not remove any socket file.
 func serveSignalMux(ctx context.Context, ln net.Listener, up signalUpstream, idle time.Duration) error {
-	if idle <= 0 {
+	if idle == 0 {
 		idle = SignalIdleDefault
 	}
 	p := &signalMux{
@@ -531,7 +570,9 @@ func serveSignalMux(ctx context.Context, ln net.Listener, up signalUpstream, idl
 		pending: map[uint64]pendingSignal{},
 		done:    make(chan struct{}),
 	}
-	p.armIdle()
+	if idle > 0 {
+		p.armIdle()
+	}
 	go p.readLoop()
 	go p.acceptLoop()
 	select {

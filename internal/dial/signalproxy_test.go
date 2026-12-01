@@ -5,6 +5,7 @@ import (
 	"context"
 	"encoding/json"
 	"errors"
+	"io"
 	"net"
 	"os"
 	"path/filepath"
@@ -396,5 +397,92 @@ func TestSignalDisabled(t *testing.T) {
 	tr := newSSHCLI(Config{Relay: "tunn.sh", Target: "tunn.sh+gpu", SSH: []string{"ssh"}}, "22")
 	if tr.signalOK {
 		t.Fatal("sshCLI.signalOK must be false with TUNN_SIGNAL=0")
+	}
+}
+
+// TestServeSignalMuxNoIdleTimeout proves a negative idle disables the timer (the
+// `tunn _web` case): the mux survives well past what a short positive timeout
+// would allow, and still stops on upstream close.
+func TestServeSignalMuxNoIdleTimeout(t *testing.T) {
+	sock := unixTestSock(t)
+	ln, err := net.Listen("unix", sock)
+	if err != nil {
+		t.Fatal(err)
+	}
+	upLocal, upRemote := net.Pipe()
+	t.Cleanup(func() { upRemote.Close() })
+	done := make(chan error, 1)
+	go func() { done <- serveSignalMux(context.Background(), ln, upLocal, PersistentSignalIdle) }()
+
+	select {
+	case err := <-done:
+		t.Fatalf("mux stopped with a disabled idle timer: %v", err)
+	case <-time.After(300 * time.Millisecond):
+	}
+	if !signalDialable(sock) {
+		t.Fatal("mux socket not serving with the idle timer disabled")
+	}
+	upRemote.Close()
+	select {
+	case <-done:
+	case <-time.After(2 * time.Second):
+		t.Fatal("mux did not stop after upstream close")
+	}
+}
+
+// TestRunSignalProxyPersistentReconnects proves the persistent supervisor keeps
+// the socket available across upstream failures instead of exiting: an upstream
+// that dies is rebuilt for as long as its context lives.
+func TestRunSignalProxyPersistentReconnects(t *testing.T) {
+	shortRuntimeDir(t)
+	t.Setenv("TUNN_RUNTIME", "")
+	t.Setenv("TUNN_SSH_443", "off")
+
+	// A stand-in ssh that lives briefly, then dies: each cycle forces the
+	// supervisor to rebuild the upstream stream.
+	script := filepath.Join(t.TempDir(), "ssh")
+	if err := os.WriteFile(script, []byte("#!/bin/sh\nsleep 0.06\n"), 0o755); err != nil {
+		t.Fatal(err)
+	}
+	t.Setenv("TUNN_SSH", script)
+
+	old := signalReconnectDelay
+	signalReconnectDelay = 20 * time.Millisecond
+	t.Cleanup(func() { signalReconnectDelay = old })
+
+	relay := "127.0.0.1:9"
+	sock := signalSocketPath(relay)
+	ctx, cancel := context.WithCancel(context.Background())
+	defer cancel()
+	done := make(chan error, 1)
+	go func() { done <- RunSignalProxyPersistent(ctx, SignalProxyConfig{Relay: relay, Log: io.Discard}) }()
+
+	// Count distinct dialable appearances: >= 2 means it came up again after an
+	// upstream death, i.e. it reconnected rather than exiting.
+	up, was := 0, false
+	deadline := time.Now().Add(3 * time.Second)
+	for time.Now().Before(deadline) && up < 2 {
+		d := signalDialable(sock)
+		if d && !was {
+			up++
+		}
+		was = d
+		time.Sleep(3 * time.Millisecond)
+	}
+	if up < 2 {
+		t.Fatalf("socket became dialable %d times, want >= 2 (no reconnect)", up)
+	}
+
+	cancel()
+	select {
+	case err := <-done:
+		if !errors.Is(err, context.Canceled) {
+			t.Fatalf("RunSignalProxyPersistent returned %v, want context.Canceled", err)
+		}
+	case <-time.After(5 * time.Second):
+		t.Fatal("persistent supervisor did not stop after cancel")
+	}
+	if signalDialable(sock) {
+		t.Error("socket still dialable after cancel")
 	}
 }
