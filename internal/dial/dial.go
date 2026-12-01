@@ -174,6 +174,15 @@ type Config struct {
 	// must not block (it runs on the race/upgrade goroutine).
 	OnRoute func(Route)
 
+	// OnLink is called with the resume transport's link state: true once the
+	// session is ready on a live transport, false while it is detached and
+	// redialing, and true again when it reattaches. It is level-triggered, so
+	// only transitions are reported — the session survives the whole time and
+	// the caller (the GUI bridge) renders "reconnecting", not "lost". It must
+	// not block; nil disables it. It is never called for a session that does
+	// not run on the resume engine.
+	OnLink func(up bool)
+
 	// Test seams. Nil in production, where Run wires the real implementations.
 	newSocket    func() (net.PacketConn, error)
 	learnPeer    func(ctx context.Context) (peer, error)
@@ -1474,6 +1483,12 @@ func (r *runner) pipeResume(ctx context.Context, w *winner) error {
 	// DeadTimeout.
 	go r.probeOnNetworkChange(rctx, cl)
 
+	// Report the link state to the caller for the life of the session. It is
+	// started only now, after Ready(): before that the session is still being
+	// established and the caller shows its own "connecting" state, so a
+	// not-yet-up transport must not be reported as a drop.
+	go r.watchLink(rctx, cl)
+
 	// Always run the background path upgrade: a session that lands on direct
 	// stays idle, one on peer-relay upgrades to direct when it appears, and a
 	// later fall back to the relay re-arms the probe (redial kicks it). Record
@@ -1515,6 +1530,40 @@ func (r *runner) probeOnNetworkChange(ctx context.Context, cl *resume.Client) {
 			return
 		case <-w.Changes():
 			cl.ProbeNow()
+		}
+	}
+}
+
+// linkPollInterval is how often watchLink samples the resume transport's state.
+// It is the UI's notification cadence, not a protocol timer: the resume engine
+// owns the ping/dead/grace timing, and this only turns a state change into a
+// callback within half a second.
+const linkPollInterval = 500 * time.Millisecond
+
+// watchLink reports the resume transport's link state through Config.OnLink.
+// The first report is always up — it runs after Ready(), so a caller never sees
+// a spurious "down" while the session is still being established — and after
+// that only transitions are delivered, so a caller can drive a level-triggered
+// indicator (the GUI's "reconnecting" notice) without debouncing.
+func (r *runner) watchLink(ctx context.Context, cl *resume.Client) {
+	onLink := r.cfg.OnLink
+	if onLink == nil {
+		return
+	}
+	up := true
+	onLink(up)
+	t := time.NewTicker(linkPollInterval)
+	defer t.Stop()
+	for {
+		select {
+		case <-ctx.Done():
+			return
+		case <-t.C:
+			next := cl.Connected()
+			if next != up {
+				up = next
+				onLink(up)
+			}
 		}
 	}
 }

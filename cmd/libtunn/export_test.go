@@ -7,8 +7,11 @@ import (
 	"encoding/pem"
 	"strings"
 	"testing"
+	"time"
 
 	"golang.org/x/crypto/ssh"
+
+	"tunn.sh/internal/dial"
 )
 
 // These tests pin the JSON contract the Swift and Dart sides bind to. They call
@@ -87,6 +90,76 @@ func TestSocksStartReplyShape(t *testing.T) {
 	if got := decodeReply(t, socksUpdateNodes(addr, "[]")); got["error"] == nil {
 		t.Fatalf("update_nodes after stop = %v, want an error", got)
 	}
+}
+
+// TestDialStatusJSON: the tunn_dial_status contract carries the resume link
+// state alongside the route, and adding it leaves state/route/rtt_ms untouched,
+// so a client that knows only those three keys keeps working.
+func TestDialStatusJSON(t *testing.T) {
+	rt := dial.Route{Kind: "direct", RTT: 12 * time.Millisecond}
+
+	up := decodeReply(t, dialStatusJSON(rt, true, true, true))
+	down := decodeReply(t, dialStatusJSON(rt, true, false, true))
+	if up["link"] != "up" {
+		t.Fatalf(`link up reply = %v, want "up"`, up)
+	}
+	if down["link"] != "down" {
+		t.Fatalf(`link down reply = %v, want "down"`, down)
+	}
+	// The three pre-existing keys must be identical in both states: a client
+	// that ignores "link" (the header badge) sees no change on a link flip.
+	for _, key := range []string{"state", "route", "rtt_ms"} {
+		if up[key] != down[key] {
+			t.Fatalf("%s differs across a link flip: %v vs %v", key, up[key], down[key])
+		}
+	}
+	if up["state"] != "ready" || up["route"] != "direct" || up["rtt_ms"] != float64(12) {
+		t.Fatalf("ready reply = %v, want state/route/rtt_ms = ready/direct/12", up)
+	}
+
+	cases := map[string]map[string]any{
+		// Proxy up, no winner yet: the link rides along with "pending".
+		"pending with a live link": {
+			"state": "pending", "link": "up",
+		},
+		// No session has reported: the field is omitted, never guessed as "down".
+		"route known, link unknown": {
+			"state": "ready", "route": "relay", "rtt_ms": float64(0),
+		},
+	}
+	got := decodeReply(t, dialStatusJSON(dial.Route{}, false, true, true))
+	if !sameReply(got, cases["pending with a live link"]) {
+		t.Fatalf("pending reply = %v, want %v", got, cases["pending with a live link"])
+	}
+	got = decodeReply(t, dialStatusJSON(dial.Route{Kind: "relay"}, true, false, false))
+	if !sameReply(got, cases["route known, link unknown"]) {
+		t.Fatalf("unknown-link reply = %v, want %v", got, cases["route known, link unknown"])
+	}
+}
+
+// TestDialStatusUnknownProxy: an address no live proxy owns is reported with
+// the frozen error text and no link field.
+func TestDialStatusUnknownProxy(t *testing.T) {
+	got := decodeReply(t, dialStatus("127.0.0.1:1"))
+	if got["error"] != "unknown proxy" {
+		t.Fatalf("dialStatus(unknown) = %v, want the frozen \"unknown proxy\"", got)
+	}
+	if len(got) != 1 {
+		t.Fatalf("dialStatus(unknown) = %v, want exactly one key", got)
+	}
+}
+
+// sameReply reports whether got and want carry the same keys and values.
+func sameReply(got, want map[string]any) bool {
+	if len(got) != len(want) {
+		return false
+	}
+	for k, v := range want {
+		if got[k] != v {
+			return false
+		}
+	}
+	return true
 }
 
 // TestSocksStartRejectsBadInput: every failure is a JSON {"error":...}, never a

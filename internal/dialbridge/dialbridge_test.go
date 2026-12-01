@@ -132,6 +132,63 @@ func TestProxyCloseStopsListener(t *testing.T) {
 	}
 }
 
+// TestProxyLinkReportsState: the dial engine reports the resume transport's
+// state through Config.OnLink; the proxy caches it and forwards it. The seam is
+// driven directly (no real network drop), which is exactly the transition a
+// detached-and-redialing transport produces.
+func TestProxyLinkReportsState(t *testing.T) {
+	ft := &fakeTransport{echoAddr: startEcho(t)}
+	old := newTransport
+	newTransport = func(Config) dial.RelayTransport { return ft }
+	defer func() { newTransport = old }()
+
+	var reported []bool
+	p, err := Start(Config{
+		Relay: "127.0.0.1:2222", Target: "tunn.sh+gpu", Port: "22",
+		OnLink: func(up bool) { reported = append(reported, up) },
+	})
+	if err != nil {
+		t.Fatalf("Start: %v", err)
+	}
+	defer func() { _ = p.Close() }()
+
+	// Nothing has reported yet: the state is unknown, not down — a client must
+	// omit it rather than claim the link is gone before a session exists.
+	if up, known := p.Link(); known || up {
+		t.Fatalf("Link before any report = (%v,%v), want a false \"unknown\"", up, known)
+	}
+
+	p.cfg.OnLink(true)
+	if up, known := p.Link(); !known || !up {
+		t.Fatalf("Link after up = (%v,%v), want (true,true)", up, known)
+	}
+
+	// The transport drops and the session redials: down, while the route stays
+	// untouched (the session is intact, only its transport is gone).
+	p.cfg.OnLink(false)
+	if up, known := p.Link(); !known || up {
+		t.Fatalf("Link after down = (%v,%v), want (false,true)", up, known)
+	}
+	if _, ok := p.Route(); ok {
+		t.Fatal("a link change must not fabricate a route")
+	}
+
+	p.cfg.OnLink(true)
+	if up, known := p.Link(); !known || !up {
+		t.Fatalf("Link after reattach = (%v,%v), want (true,true)", up, known)
+	}
+
+	want := []bool{true, false, true}
+	if len(reported) != len(want) {
+		t.Fatalf("forwarded reports = %v, want %v", reported, want)
+	}
+	for i := range want {
+		if reported[i] != want[i] {
+			t.Fatalf("forwarded reports = %v, want %v", reported, want)
+		}
+	}
+}
+
 // TestProxyRouteReportsRelay: Route reports "no route yet" before a session has
 // settled, then the live session's kind once the race has picked a winner (the
 // fake transport only ever wins through the relay, so the kind is "relay").

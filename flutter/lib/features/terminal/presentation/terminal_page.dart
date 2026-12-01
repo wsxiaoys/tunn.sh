@@ -16,6 +16,7 @@ import 'package:conduit/features/terminal/presentation/widgets/empty_terminal_st
 import 'package:conduit/features/terminal/presentation/widgets/terminal_disconnected_overlay.dart';
 import 'package:conduit/features/terminal/presentation/widgets/terminal_files_panel.dart';
 import 'package:conduit/features/terminal/presentation/widgets/terminal_header.dart';
+import 'package:conduit/features/terminal/presentation/widgets/terminal_reconnecting_notice.dart';
 import 'package:conduit/features/terminal/presentation/widgets/terminal_surface.dart';
 import 'package:conduit/features/terminal/presentation/widgets/terminal_upload_sheet.dart';
 import 'package:conduit_vt/conduit_vt.dart';
@@ -294,6 +295,23 @@ class _TerminalPageState extends State<TerminalPage> {
                           },
                         ),
                           ),
+                          // The resume link is detached but the session is
+                          // intact: a banner, not a takeover — the engine is
+                          // redialing, the shell keeps running, and the compose
+                          // input below stays usable (buffered keystrokes replay
+                          // on reattach), so it must not intercept pointers.
+                          if (activeSession.linkReconnecting)
+                            Positioned(
+                              top: 0,
+                              left: 0,
+                              right: 0,
+                              child: IgnorePointer(
+                                child: TerminalReconnectingNotice(
+                                  palette: palette,
+                                  brightness: brightness,
+                                ),
+                              ),
+                            ),
                           if (activeSession.status ==
                                   TerminalConnectionStatus.disconnected ||
                               activeSession.status ==

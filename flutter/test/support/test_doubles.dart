@@ -190,13 +190,21 @@ class FakeTerminalSession implements SshTerminalSession {
 }
 
 class TrackableTerminalSession implements SshTerminalSession {
-  TrackableTerminalSession({this.completeAfterSends, this.tunnelRoute});
+  TrackableTerminalSession({
+    this.completeAfterSends,
+    this.tunnelRoute,
+    this.closeGate,
+  });
 
   final int? completeAfterSends;
   final Completer<void> _done = Completer<void>();
   final List<List<int>> sent = <List<int>>[];
   int closeCount = 0;
   bool alive = true;
+
+  /// When set, `close()` waits for it before completing, so a test can observe
+  /// the controller while a teardown is still in flight.
+  final Future<void>? closeGate;
 
   @override
   final ValueListenable<TunnelRoute?>? tunnelRoute;
@@ -216,6 +224,10 @@ class TrackableTerminalSession implements SshTerminalSession {
   @override
   Future<void> close() async {
     closeCount += 1;
+    final gate = closeGate;
+    if (gate != null) {
+      await gate;
+    }
     if (!_done.isCompleted) {
       _done.complete();
     }
