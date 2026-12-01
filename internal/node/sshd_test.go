@@ -4,10 +4,14 @@ import (
 	"bytes"
 	"crypto/ed25519"
 	"crypto/rand"
+	"fmt"
+	"io"
 	"net"
 	"regexp"
+	"strconv"
 	"strings"
 	"testing"
+	"time"
 
 	"golang.org/x/crypto/ssh"
 )
@@ -192,5 +196,139 @@ func TestPtySSHTTY(t *testing.T) {
 	}
 	if got := out.String(); !strings.Contains(got, "TTY::END") {
 		t.Fatalf("non-pty SSH_TTY leaked or mangled: %q", got)
+	}
+}
+
+// forwardTestServer is an inner server with one authorized caller.
+func forwardTestServer(t *testing.T) *ssh.Client {
+	t.Helper()
+	srv := newInnerServer(hostKey(t), "")
+	k := signer(t)
+	srv.setKeys([]string{string(ssh.MarshalAuthorizedKey(k.PublicKey()))})
+	cl, err := dial(t, srv, k)
+	if err != nil {
+		t.Fatal(err)
+	}
+	return cl
+}
+
+// serveLoop writes tag to every accepted connection until the listener closes,
+// so one listener can back several `ssh -L` requests.
+func serveLoop(l net.Listener, tag string) {
+	go func() {
+		for {
+			c, err := l.Accept()
+			if err != nil {
+				return
+			}
+			go func(c net.Conn) {
+				_, _ = c.Write([]byte(tag))
+				_ = c.Close()
+			}(c)
+		}
+	}()
+}
+
+// forwardTag opens a direct-tcpip channel (what `ssh -L` sends) the way the
+// ssh client parses a forward target, and returns what the target wrote.
+func forwardTag(t *testing.T, cl *ssh.Client, host string, port int) (string, error) {
+	t.Helper()
+	c, err := cl.Dial("tcp", net.JoinHostPort(host, strconv.Itoa(port)))
+	if err != nil {
+		return "", err
+	}
+	defer c.Close()
+	_ = c.SetReadDeadline(time.Now().Add(10 * time.Second))
+	b, err := io.ReadAll(c)
+	return string(b), err
+}
+
+// forwardHost sends a direct-tcpip channel naming host verbatim, so the server
+// sees exactly what a caller who wrote `-L 3000:[::1]:3000` puts on the wire
+// (the client's own address parser normalizes the bracketed form away).
+func forwardHost(t *testing.T, cl *ssh.Client, host string, port int) (string, error) {
+	t.Helper()
+	payload := ssh.Marshal(&directTCPIP{Host: host, Port: uint32(port), OrigHost: "127.0.0.1"})
+	ch, _, err := cl.OpenChannel("direct-tcpip", payload)
+	if err != nil {
+		return "", err
+	}
+	defer ch.Close()
+	type readResult struct {
+		s   string
+		err error
+	}
+	done := make(chan readResult, 1)
+	go func() {
+		b, err := io.ReadAll(ch)
+		done <- readResult{string(b), err}
+	}()
+	select {
+	case r := <-done:
+		return r.s, r.err
+	case <-time.After(10 * time.Second):
+		return "", fmt.Errorf("forward to %s:%d timed out", host, port)
+	}
+}
+
+// `ssh -L` must reach whatever the dev server actually bound. A server on an
+// IPv6-only ::1 was previously dialed at a hardcoded 127.0.0.1 and came back
+// "connection refused" however the caller spelled the target.
+func TestForwardLoopbackDualStack(t *testing.T) {
+	cl := forwardTestServer(t)
+
+	l6, err := net.Listen("tcp", "[::1]:0")
+	if err != nil {
+		t.Skipf("no IPv6 loopback here: %v", err)
+	}
+	t.Cleanup(func() { l6.Close() })
+	serveLoop(l6, "v6")
+	p6 := l6.Addr().(*net.TCPAddr).Port
+
+	// An explicit v6 literal, bracketed or not, and bare localhost all reach
+	// the IPv6-only listener.
+	for _, host := range []string{"::1", "[::1]"} {
+		got, err := forwardHost(t, cl, host, p6)
+		if err != nil || got != "v6" {
+			t.Fatalf("forward to %q (IPv6-only listener) = %q, %v; want \"v6\"", host, got, err)
+		}
+	}
+	if got, err := forwardTag(t, cl, "localhost", p6); err != nil || got != "v6" {
+		t.Fatalf("forward to localhost (IPv6-only listener) = %q, %v; want \"v6\"", got, err)
+	}
+
+	l4, err := net.Listen("tcp", "127.0.0.1:0")
+	if err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(func() { l4.Close() })
+	serveLoop(l4, "v4")
+	p4 := l4.Addr().(*net.TCPAddr).Port
+
+	// localhost prefers IPv4, so an IPv4-only listener still works.
+	for _, host := range []string{"127.0.0.1"} {
+		got, err := forwardHost(t, cl, host, p4)
+		if err != nil || got != "v4" {
+			t.Fatalf("forward to %q (IPv4 listener) = %q, %v; want \"v4\"", host, got, err)
+		}
+	}
+	if got, err := forwardTag(t, cl, "localhost", p4); err != nil || got != "v4" {
+		t.Fatalf("forward to localhost (IPv4 listener) = %q, %v; want \"v4\"", got, err)
+	}
+}
+
+// A loopback-only forward must still refuse every non-loopback target without
+// dialing it: this is the security boundary the dual-stack dial sits behind.
+func TestForwardRejectsNonLoopback(t *testing.T) {
+	cl := forwardTestServer(t)
+	for _, host := range []string{"192.168.1.1", "10.0.0.1", "203.0.113.7", "example.com", "0.0.0.0"} {
+		ch, _, err := cl.OpenChannel("direct-tcpip", ssh.Marshal(&directTCPIP{Host: host, Port: 80}))
+		if err == nil {
+			ch.Close()
+			t.Fatalf("forward to %q was accepted; want prohibited", host)
+		}
+		if !strings.Contains(err.Error(), "administratively prohibited") {
+			t.Fatalf("forward to %q error = %v; want administratively prohibited", host, err)
+		}
 	}
 }

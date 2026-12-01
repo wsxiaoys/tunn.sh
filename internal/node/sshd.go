@@ -432,11 +432,11 @@ func (s *innerServer) forward(nc ssh.NewChannel, cs *connState) {
 		return
 	}
 	if !isLoopback(d.Host) {
-		_ = nc.Reject(ssh.Prohibited, "tunn: forwarding is limited to 127.0.0.1 on the node")
+		_ = nc.Reject(ssh.Prohibited, "tunn: forwarding is limited to loopback (127.0.0.1 / ::1 / localhost) on the node")
 		return
 	}
 	port := int(d.Port)
-	c, err := net.DialTimeout("tcp", net.JoinHostPort("127.0.0.1", strconv.Itoa(port)), 5*time.Second)
+	c, err := dialLoopback(d.Host, port)
 	if err != nil {
 		_ = nc.Reject(ssh.ConnectionFailed, "tunn: "+err.Error())
 		return
@@ -468,6 +468,36 @@ func isLoopback(host string) bool {
 	}
 	ip := net.ParseIP(strings.Trim(host, "[]"))
 	return ip != nil && ip.IsLoopback()
+}
+
+// loopbackDialTimeout bounds ONE dial attempt. "localhost" may dial twice
+// (v4 then v6), keeping the worst case at 2x this; a refused port fails
+// immediately, so the common case pays nothing.
+const loopbackDialTimeout = 2500 * time.Millisecond
+
+// dialLoopback connects to the loopback target of an `ssh -L` request. Modern
+// dev servers frequently bind only ::1 (Node 18+ prefers IPv6), so an explicit
+// IP literal is dialed as-is and "localhost" probes IPv4 then IPv6 rather than
+// hardcoding 127.0.0.1. isLoopback has already vetted the host.
+func dialLoopback(host string, port int) (net.Conn, error) {
+	p := strconv.Itoa(port)
+	if host == "localhost" {
+		c, err4 := net.DialTimeout("tcp", net.JoinHostPort("127.0.0.1", p), loopbackDialTimeout)
+		if err4 == nil {
+			return c, nil
+		}
+		c, err6 := net.DialTimeout("tcp", net.JoinHostPort("::1", p), loopbackDialTimeout)
+		if err6 == nil {
+			return c, nil
+		}
+		return nil, fmt.Errorf("localhost:%d: 127.0.0.1: %v; [::1]: %v", port, err4, err6)
+	}
+	ip := net.ParseIP(strings.Trim(host, "[]"))
+	if ip == nil || !ip.IsLoopback() {
+		// Unreachable: forward rejects a non-loopback host first.
+		return nil, fmt.Errorf("not a loopback address: %q", host)
+	}
+	return net.DialTimeout("tcp", net.JoinHostPort(ip.String(), p), loopbackDialTimeout)
 }
 
 // loadOrCreateHostKey keeps a persistent ed25519 host key in the state dir so

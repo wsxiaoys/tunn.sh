@@ -581,3 +581,66 @@ func TestDaemonRefusesSecondInstance(t *testing.T) {
 		t.Fatalf("pid file = %d, want the first daemon %d", p, pid)
 	}
 }
+
+// shellUnitCases pairs each generated-unit flavor with its install path.
+var shellUnitCases = []struct {
+	goos string
+	path func(*daemonHarness) string
+}{
+	{"linux", (*daemonHarness).systemdPath},
+	{"darwin", (*daemonHarness).launchdPath},
+}
+
+// SHELL must survive into the generated unit. The service manager starts
+// `tunn daemon` with a bare environment, so without SHELL the node's
+// userShell() silently falls back to /bin/sh: interactive logins skip
+// ~/.zshrc / ~/.bashrc and `--shell` PATH resolution lands on the wrong shell.
+func TestInstallDaemonPreservesShell(t *testing.T) {
+	for _, tc := range shellUnitCases {
+		t.Run(tc.goos, func(t *testing.T) {
+			h := newDaemonHarness(t, tc.goos)
+			if tc.goos == "linux" {
+				h.systemd = true
+			} else {
+				h.launchd = true
+			}
+			t.Setenv("SHELL", "/bin/zsh")
+			if _, err := InstallDaemon(Config{Server: "tunn.sh"}, "/cache/tunn"); err != nil {
+				t.Fatalf("InstallDaemon: %v", err)
+			}
+			b, err := os.ReadFile(tc.path(h))
+			if err != nil {
+				t.Fatalf("read unit: %v", err)
+			}
+			if !strings.Contains(string(b), "/bin/zsh") {
+				t.Fatalf("unit does not carry SHELL:\n%s", b)
+			}
+		})
+	}
+}
+
+// An install made with no SHELL in the environment omits the entry entirely, so
+// the unit stays byte-identical to the pre-SHELL output.
+func TestInstallDaemonOmitsUnsetShell(t *testing.T) {
+	for _, tc := range shellUnitCases {
+		t.Run(tc.goos, func(t *testing.T) {
+			h := newDaemonHarness(t, tc.goos)
+			if tc.goos == "linux" {
+				h.systemd = true
+			} else {
+				h.launchd = true
+			}
+			t.Setenv("SHELL", "")
+			if _, err := InstallDaemon(Config{Server: "tunn.sh"}, "/cache/tunn"); err != nil {
+				t.Fatalf("InstallDaemon: %v", err)
+			}
+			b, err := os.ReadFile(tc.path(h))
+			if err != nil {
+				t.Fatalf("read unit: %v", err)
+			}
+			if strings.Contains(string(b), "SHELL") {
+				t.Fatalf("unit carries SHELL with none set:\n%s", b)
+			}
+		})
+	}
+}
