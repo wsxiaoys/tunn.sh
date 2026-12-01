@@ -58,6 +58,10 @@ type Relay struct {
 	RTTMs  int64  `json:"rtt_ms,omitempty"`
 	Region string `json:"region,omitempty"`
 	Error  string `json:"error,omitempty"`
+	// Fallback443 reports whether the relay's :443 /healthz answered over
+	// HTTPS, i.e. whether the WebSocket fallback works when TCP :22 is
+	// blocked. Set only when the :22 probe failed.
+	Fallback443 bool `json:"fallback_443,omitempty"`
 }
 
 // Result is one complete check. NAT is always present ("" when the check could
@@ -90,6 +94,13 @@ func Run(ctx context.Context, cfg Config) Result {
 	}
 	relayHost, _ := splitRelay(relay)
 
+	// The relay probe and the STUN classification are independent, so run
+	// the relay probe concurrently with the (slower) dual-STUN check. The
+	// result arrives over a channel, which also gives the goroutine's writes
+	// a happens-before edge on the main goroutine — no shared Result fields.
+	relayCh := make(chan Relay, 1)
+	go func() { relayCh <- probeRelay(ctx, relay, relayHost) }()
+
 	var r Result
 	primary := resolveSTUN(cfg.StunPrimary, stun.EnvPrimary, relayHost)
 	secondary := resolveSTUN(cfg.StunSecondary, stun.EnvSecondary, relayHost)
@@ -111,7 +122,7 @@ func Run(ctx context.Context, cfg Config) Result {
 		}
 	}
 
-	r.Relay = probeRelay(ctx, relay, relayHost)
+	r.Relay = <-relayCh
 	return r
 }
 
@@ -172,34 +183,45 @@ func probeRelay(ctx context.Context, relay, host string) Relay {
 	conn, err := d.DialContext(ctx, "tcp", addr)
 	if err != nil {
 		out.Error = err.Error()
+		// TCP :22 is blocked or the edge is down. Still probe /healthz over
+		// :443 — the WebSocket fallback path `tunn dial` takes — so a user
+		// behind a corporate/hotel firewall learns whether :443 works.
+		out.Region, out.Fallback443 = healthz(ctx, host)
 		return out
 	}
 	out.RTTMs = time.Since(start).Milliseconds()
 	_ = conn.Close()
 
-	out.Region = regionOf(ctx, host)
+	out.Region, _ = healthz(ctx, host)
 	return out
 }
 
-// regionOf asks the relay's edge which region it served from, over the same
+// healthzBase builds the fallback probe's base URL from the relay host. It is
+// a package var so unit tests can point the :443 probe at a local server
+// instead of the real relay. Production always uses https://<host>.
+var healthzBase = func(host string) string { return "https://" + host }
+
+// healthz asks the relay's edge which region it served from, over the same
 // anycast path a caller takes: GET /healthz and read webproto.RegionHeader,
-// which the edge sets from --edge-region. "" when the relay does not answer
+// which the edge sets from --edge-region. It also reports whether the edge
+// answered HTTP at all (a valid response, whatever its status) — the evidence
+// the :443 fallback is reachable. region is "" when the relay does not answer
 // HTTP or has no region.
-func regionOf(ctx context.Context, host string) string {
+func healthz(ctx context.Context, host string) (region string, reachable bool) {
 	reqCtx, cancel := context.WithTimeout(ctx, 3*time.Second)
 	defer cancel()
-	req, err := http.NewRequestWithContext(reqCtx, http.MethodGet, "https://"+host+"/healthz", nil)
+	req, err := http.NewRequestWithContext(reqCtx, http.MethodGet, healthzBase(host)+"/healthz", nil)
 	if err != nil {
-		return ""
+		return "", false
 	}
 	client := &http.Client{Timeout: 3 * time.Second}
 	resp, err := client.Do(req)
 	if err != nil {
-		return ""
+		return "", false
 	}
 	defer resp.Body.Close()
 	_, _ = io.Copy(io.Discard, resp.Body)
-	return regionFromHeader(resp.Header)
+	return regionFromHeader(resp.Header), true
 }
 
 // regionFromHeader extracts the landing region from a relay /healthz
@@ -270,6 +292,11 @@ func (r Result) WriteHuman(w io.Writer) {
 	}
 	relay := r.Relay.Host
 	switch {
+	case r.Relay.Error != "" && r.Relay.Fallback443:
+		relay += " · :22 blocked, :443 ok"
+		if r.Relay.Region != "" {
+			relay += " · region " + r.Relay.Region
+		}
 	case r.Relay.Error != "":
 		relay += " · unreachable (" + r.Relay.Error + ")"
 	default:
