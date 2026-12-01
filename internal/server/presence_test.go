@@ -13,8 +13,8 @@ import (
 
 // Cross-edge presence through two server instances: a node held by edge A is
 // online in `info` and in the browser's room snapshot on edge B, host key
-// included, exactly as it would be on A. info's format is
-// unchanged.
+// included, exactly as it would be on A. The header's online count and the
+// node's uptime cell render identically on both edges.
 func TestCrossEdgePresenceInInfoAndSnapshot(t *testing.T) {
 	mr := miniredis.RunT(t)
 	a, b := newRedisServer(t, mr, freeEdgeAddr(t)), newRedisServer(t, mr, freeEdgeAddr(t))
@@ -36,7 +36,7 @@ func TestCrossEdgePresenceInInfoAndSnapshot(t *testing.T) {
 	for name, s := range map[string]*Server{"A": a, "B": b} {
 		var out bytes.Buffer
 		s.writeInfo(&out, room, me, s.Mesh.Online(room.ID))
-		want := "room " + room.ID + " · you are " + me.Name + "\n\ngpu   linux/amd64      ssh tunn.sh+gpu\n"
+		want := "room " + room.ID + " · you are " + me.Name + " (1/1 online)\n\ngpu   linux/amd64   up <1m      ssh tunn.sh+gpu\n"
 		if out.String() != want {
 			t.Errorf("info on %s:\n%s\nwant:\n%s", name, out.String(), want)
 		}
@@ -48,11 +48,12 @@ func TestCrossEdgePresenceInInfoAndSnapshot(t *testing.T) {
 	}
 }
 
-// `info` names only the node — it carries no relay identity, whether the
-// node is held on the caller's own edge or another edge (from the lease).
-// The browser snapshot likewise carries no relay identity: no region, no
-// edge id.
-func TestCrossEdgeInfoAndSnapshotHideRelayIdentity(t *testing.T) {
+// `info` surfaces the lease region for a node held on another edge, exactly
+// as it does for one on the caller's own edge; a node whose edge reports no
+// region renders without one. The browser snapshot still carries no relay
+// identity — no region, no edge id — so the web view cannot be used to count
+// nodes per relay.
+func TestCrossEdgeInfoShowsRegionAndSnapshotHidesRelayIdentity(t *testing.T) {
 	mr := miniredis.RunT(t)
 	a := newRedisServerIn(t, mr, freeEdgeAddr(t), "sjc")
 	b := newRedisServerIn(t, mr, freeEdgeAddr(t), "")
@@ -78,9 +79,9 @@ func TestCrossEdgeInfoAndSnapshotHideRelayIdentity(t *testing.T) {
 	for name, s := range map[string]*Server{"A": a, "B": b} {
 		var out bytes.Buffer
 		s.writeInfo(&out, room, me, s.Mesh.Online(room.ID))
-		want := "room " + room.ID + " · you are " + me.Name + "\n\n" +
-			"gpu   linux/amd64      ssh tunn.sh+gpu\n\n" +
-			"mac   linux/amd64      ssh tunn.sh+mac\n"
+		want := "room " + room.ID + " · you are " + me.Name + " (2/2 online)\n\n" +
+			"gpu   linux/amd64   sjc · up <1m      ssh tunn.sh+gpu\n\n" +
+			"mac   linux/amd64   up <1m            ssh tunn.sh+mac\n"
 		if out.String() != want {
 			t.Errorf("info on %s:\n%s\nwant:\n%s", name, out.String(), want)
 		}

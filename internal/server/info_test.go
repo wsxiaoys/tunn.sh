@@ -7,6 +7,7 @@ import (
 	"os/exec"
 	"strings"
 	"testing"
+	"time"
 
 	"charm.land/ssh"
 
@@ -25,7 +26,7 @@ func TestWriteInfo(t *testing.T) {
 
 	var b bytes.Buffer
 	s.writeInfo(&b, room, admin, online)
-	want := `room hazy-gecko-59 · you are admin
+	want := `room hazy-gecko-59 · you are admin (1/2 online)
 
 mac       offline
 
@@ -35,10 +36,11 @@ tinybox   linux/amd64      ssh tunn.sh+tinybox
 		t.Errorf("admin info:\n%s\nwant:\n%s", b.String(), want)
 	}
 
-	// A node sees only what it can reach.
+	// A node sees only what it can reach; the header still counts that
+	// reachable set (mac is offline, so 0 of 1 online).
 	b.Reset()
 	s.writeInfo(&b, room, tinybox, online)
-	want = `room hazy-gecko-59 · you are tinybox · nodes you can reach
+	want = `room hazy-gecko-59 · you are tinybox · nodes you can reach (0/1 online)
 
 mac   offline
 `
@@ -46,6 +48,7 @@ mac   offline
 		t.Errorf("node info:\n%q\nwant:\n%q", b.String(), want)
 	}
 
+	// No reachable node: the header keeps its old shape, with no (0/0 online).
 	b.Reset()
 	s.writeInfo(&b, room, mac, online)
 	want = "room hazy-gecko-59 · you are mac · nodes you can reach\n\n" +
@@ -67,7 +70,7 @@ func TestWriteInfoNotes(t *testing.T) {
 
 	var b bytes.Buffer
 	s.writeInfo(&b, room, admin, online)
-	want := `room hazy-gecko-59 · you are admin
+	want := `room hazy-gecko-59 · you are admin (1/2 online)
 
 gpu-1   linux/amd64   gpu: training   ssh tunn.sh+gpu-1
 
@@ -90,7 +93,7 @@ func TestWriteInfoLongNoteWraps(t *testing.T) {
 
 	var b bytes.Buffer
 	s.writeInfo(&b, room, admin, online)
-	want := `room hazy-gecko-59 · you are admin
+	want := `room hazy-gecko-59 · you are admin (1/1 online)
 
 tinybox   linux/amd64   ssh tunn.sh+tinybox
   this is a remote computer california mostly used as a test box
@@ -370,5 +373,131 @@ func TestCmdInfoFlags(t *testing.T) {
 	}
 	if code := s.cmdInfo(sess, []string{"--json", "extra"}); code != 2 {
 		t.Fatalf("extra argument = %d, want 2", code)
+	}
+}
+
+// The `net` column joins an online node's edge region, NAT class and uptime
+// with " · ", so `info` is a one-shot view of where each node runs and how
+// long it has been up. An offline node leaves its cell blank so the note
+// column stays aligned with the online rows.
+func TestWriteInfoNetColumn(t *testing.T) {
+	s := &Server{Public: ParsePublic("tunn.sh")}
+	admin := store.Member{Name: "admin", Key: "a", Access: store.Access{Admin: true}}
+	gpu := store.Member{Name: "gpu-1", Key: "g", Access: store.Access{Node: true, Reachable: true}, Note: "training box"}
+	macbook := store.Member{Name: "macbook", Key: "m", Access: store.Access{Node: true, Reachable: true}}
+	mini := store.Member{Name: "mini", Key: "x", Access: store.Access{Node: true, Reachable: true}, Note: "home server"}
+	room := store.Room{ID: "amber-fox-42", Members: []store.Member{admin, gpu, macbook, mini}}
+	online := []mesh.NodeInfo{
+		{Name: "gpu-1", Key: "g", Platform: "linux/amd64", Region: "sjc", NAT: "cone", Since: time.Now().Add(-73 * time.Hour)},
+		{Name: "macbook", Key: "m", Platform: "darwin/arm64", Region: "sin", NAT: "symmetric", Since: time.Now().Add(-4*time.Hour - 30*time.Minute)},
+	}
+
+	var b bytes.Buffer
+	s.writeInfo(&b, room, admin, online)
+	want := `room amber-fox-42 · you are admin (2/3 online)
+
+gpu-1     linux/amd64    sjc · cone · up 3d        training box   ssh tunn.sh+gpu-1
+
+macbook   darwin/arm64   sin · symmetric · up 4h                  ssh tunn.sh+macbook
+
+mini      offline                                  home server
+`
+	if b.String() != want {
+		t.Errorf("net info:\n%s\nwant:\n%s", b.String(), want)
+	}
+}
+
+// A node on a local single-edge server reports no region, so its net cell is
+// just `nat · up`; and when no online node reports any of region/NAT/uptime,
+// the column is omitted so no stray blank gap appears.
+func TestWriteInfoNetColumnOmitted(t *testing.T) {
+	s := &Server{Public: ParsePublic("tunn.sh")}
+	admin := store.Member{Name: "admin", Key: "a", Access: store.Access{Admin: true}}
+	box := store.Member{Name: "box", Key: "b", Access: store.Access{Node: true, Reachable: true}}
+	room := store.Room{ID: "amber-fox-42", Members: []store.Member{admin, box}}
+
+	var b bytes.Buffer
+	// Local mesh: empty region, NAT and uptime present -> "cone · up 3d".
+	s.writeInfo(&b, room, admin, []mesh.NodeInfo{{Name: "box", Key: "b", Platform: "linux/amd64", NAT: "cone", Since: time.Now().Add(-72 * time.Hour)}})
+	want := `room amber-fox-42 · you are admin (1/1 online)
+
+box   linux/amd64   cone · up 3d      ssh tunn.sh+box
+`
+	if b.String() != want {
+		t.Errorf("no-region info:\n%q\nwant:\n%q", b.String(), want)
+	}
+
+	// A legacy node reports none of the three: no net column at all.
+	b.Reset()
+	s.writeInfo(&b, room, admin, []mesh.NodeInfo{{Name: "box", Key: "b", Platform: "linux/amd64"}})
+	want = `room amber-fox-42 · you are admin (1/1 online)
+
+box   linux/amd64      ssh tunn.sh+box
+`
+	if b.String() != want {
+		t.Errorf("no-metadata info:\n%q\nwant:\n%q", b.String(), want)
+	}
+}
+
+// formatUptime renders the coarse, human-sized durations the net column shows.
+func TestFormatUptime(t *testing.T) {
+	for _, tc := range []struct {
+		d    time.Duration
+		want string
+	}{
+		{0, "<1m"},
+		{30 * time.Second, "<1m"},
+		{12 * time.Minute, "12m"},
+		{59 * time.Minute, "59m"},
+		{time.Hour, "1h"},
+		{4*time.Hour + 30*time.Minute, "4h"},
+		{47*time.Hour + 59*time.Minute, "47h"},
+		{48 * time.Hour, "2d"},
+		{73 * time.Hour, "3d"},
+	} {
+		if got := formatUptime(tc.d); got != tc.want {
+			t.Errorf("formatUptime(%s) = %q, want %q", tc.d, got, tc.want)
+		}
+	}
+}
+
+// info --json carries the lease region and uptime anchor on online nodes and
+// omits both on offline nodes, so a programmatic caller can render edge and
+// uptime without a second lookup.
+func TestWriteInfoJSONRegionAndSince(t *testing.T) {
+	s := &Server{Public: ParsePublic("tunn.sh")}
+	admin := store.Member{Name: "admin", Key: "a", Access: store.Access{Admin: true}}
+	tiny := store.Member{Name: "tinybox", Key: "t", Access: store.Access{Node: true, Reachable: true}}
+	mac := store.Member{Name: "mac", Key: "m", Access: store.Access{Node: true, Reachable: true}}
+	room := store.Room{ID: "hazy-gecko-59", Members: []store.Member{admin, tiny, mac}}
+	since := time.Date(2026, 1, 2, 3, 4, 5, 0, time.UTC)
+	online := []mesh.NodeInfo{{Name: "tinybox", Key: "t", Platform: "linux/amd64", Region: "sjc", Since: since}}
+
+	var b bytes.Buffer
+	if code := s.writeInfoJSON(&b, room, admin, online); code != 0 {
+		t.Fatalf("writeInfoJSON = %d", code)
+	}
+	var out infoOutput
+	if err := json.Unmarshal(b.Bytes(), &out); err != nil {
+		t.Fatalf("not JSON: %v\n%s", err, b.String())
+	}
+	// mac sorts before tinybox.
+	if len(out.Nodes) != 2 || out.Nodes[0].Name != "mac" || out.Nodes[1].Name != "tinybox" {
+		t.Fatalf("nodes = %+v", out.Nodes)
+	}
+	if got := out.Nodes[0]; got.Online || got.Region != "" || got.Since != nil {
+		t.Errorf("offline mac = %+v; want no region or since", got)
+	}
+	if got := out.Nodes[1]; !got.Online || got.Region != "sjc" || got.Since == nil || !got.Since.Equal(since) {
+		t.Errorf("online tinybox = %+v; want region sjc and since %s", got, since)
+	}
+	raw := b.String()
+	for _, want := range []string{`"region":"sjc"`, `"since":"2026-01-02T03:04:05Z"`} {
+		if !strings.Contains(raw, want) {
+			t.Errorf("JSON missing %s:\n%s", want, raw)
+		}
+	}
+	if strings.Contains(raw, `"region":""`) || strings.Contains(raw, `"since":null`) {
+		t.Errorf("offline node must omit region/since:\n%s", raw)
 	}
 }

@@ -5,6 +5,7 @@ import (
 	"fmt"
 	"io"
 	"strings"
+	"time"
 	"unicode/utf8"
 
 	"charm.land/ssh"
@@ -94,6 +95,14 @@ type infoNode struct {
 	// multiplexer key. Omitted when the node reported none (an old node) or is
 	// offline, so a plain-shell node carries no extra field.
 	Shell string `json:"shell,omitempty"`
+	// Region is the Fly edge region the node's lease is held on (e.g. "sjc"),
+	// replicated across edges. Omitted when the node reported none (an old
+	// node, or a local single-edge server).
+	Region string `json:"region,omitempty"`
+	// Since is when the node's current lease began, i.e. its uptime anchor.
+	// Omitted when the node reported none (an old node or offline), so a
+	// legacy node's info line is unchanged.
+	Since *time.Time `json:"since,omitempty"`
 }
 
 // writeInfoJSON prints the reachable nodes as one JSON object on stdout, the
@@ -115,6 +124,11 @@ func (s *Server) writeInfoJSON(w io.Writer, room store.Room, me store.Member, on
 			n.NAT = node.NAT
 			n.Uploads = node.Uploads
 			n.Shell = node.Shell
+			n.Region = node.Region
+			if !node.Since.IsZero() {
+				since := node.Since
+				n.Since = &since
+			}
 		}
 		out.Nodes = append(out.Nodes, n)
 	}
@@ -139,28 +153,39 @@ func (s *Server) writeInfo(w io.Writer, room store.Room, me store.Member, online
 	jump := s.Public.Jump()
 	relay := s.Public.Host
 	nodes := mesh.Reachable(room, me)
-	if me.Admin {
-		fmt.Fprintf(w, "room %s · you are %s\n\n", room.ID, me.Name)
-	} else {
-		fmt.Fprintf(w, "room %s · you are %s · nodes you can reach\n\n", room.ID, me.Name)
+	onCount := 0
+	for _, m := range nodes {
+		if _, ok := on[m.Key]; ok {
+			onCount++
+		}
 	}
 	if len(nodes) == 0 {
 		if me.Admin {
+			fmt.Fprintf(w, "room %s · you are %s\n\n", room.ID, me.Name)
 			fmt.Fprintln(w, "no nodes yet: press i in `ssh "+jump+"` for an invite code, or add a key there,")
 			fmt.Fprintln(w, "then run `ssh "+jump+" connect | sh` on the machine")
 		} else {
+			fmt.Fprintf(w, "room %s · you are %s · nodes you can reach\n\n", room.ID, me.Name)
 			fmt.Fprintln(w, "none: an admin can make nodes reachable by other nodes")
 		}
 		return
 	}
-	nameW, statusW := 0, 0
+	// The online/total count makes the header a one-glance health summary of
+	// the whole room; it is omitted only when there is no node to count.
+	if me.Admin {
+		fmt.Fprintf(w, "room %s · you are %s (%d/%d online)\n\n", room.ID, me.Name, onCount, len(nodes))
+	} else {
+		fmt.Fprintf(w, "room %s · you are %s · nodes you can reach (%d/%d online)\n\n", room.ID, me.Name, onCount, len(nodes))
+	}
+	nameW, statusW, netW := 0, 0, 0
 	maxNote := 0
-	type row struct{ name, status, note, cmd string }
+	type row struct{ name, status, net, note, cmd string }
 	rows := make([]row, 0, len(nodes))
 	for _, m := range nodes {
 		r := row{name: m.Name, note: store.NormalizeNote(m.Note)}
 		if node, ok := on[m.Key]; ok {
 			r.status = orDash(node.Platform)
+			r.net = netLabel(node)
 			r.cmd = mesh.JumpCmd(relay, m.Name)
 		} else {
 			r.status = "offline"
@@ -168,6 +193,7 @@ func (s *Server) writeInfo(w io.Writer, room store.Room, me store.Member, online
 		rows = append(rows, r)
 		nameW = max(nameW, utf8.RuneCountInString(r.name))
 		statusW = max(statusW, utf8.RuneCountInString(r.status))
+		netW = max(netW, utf8.RuneCountInString(r.net))
 		maxNote = max(maxNote, utf8.RuneCountInString(r.note))
 	}
 	// Short notes stay as an inline column (dense and scannable); a long note
@@ -181,6 +207,9 @@ func (s *Server) writeInfo(w io.Writer, room store.Room, me store.Member, online
 			}
 		}
 		indent := nameW + 3 + statusW + 3
+		if netW > 0 {
+			indent += netW + 3
+		}
 		for i, r := range rows {
 			if i > 0 {
 				fmt.Fprintln(w)
@@ -190,6 +219,9 @@ func (s *Server) writeInfo(w io.Writer, room store.Room, me store.Member, online
 				segs = []string{""}
 			}
 			line := padRight(r.name, nameW) + "   " + padRight(r.status, statusW) + "   "
+			if netW > 0 {
+				line += padRight(r.net, netW) + "   "
+			}
 			if r.cmd != "" {
 				line += padRight(segs[0], noteW) + "   " + r.cmd
 			} else {
@@ -207,6 +239,9 @@ func (s *Server) writeInfo(w io.Writer, room store.Room, me store.Member, online
 			fmt.Fprintln(w)
 		}
 		line := padRight(r.name, nameW) + "   " + padRight(r.status, statusW)
+		if netW > 0 {
+			line += "   " + padRight(r.net, netW)
+		}
 		if r.cmd != "" {
 			line += "   " + r.cmd
 		}
@@ -214,6 +249,41 @@ func (s *Server) writeInfo(w io.Writer, room store.Room, me store.Member, online
 		for _, seg := range wrapWords(r.note, noteBlockW) {
 			fmt.Fprintln(w, "  "+seg)
 		}
+	}
+}
+
+// netLabel is the compact `region · nat · up <dur>` cell written for an online
+// node, joining only the parts the node actually reported. Region and NAT come
+// from the node's lease; the uptime is measured from Since. It returns "" when
+// the node reported none of them (an old node), so a room full of legacy nodes
+// renders no `net` column at all.
+func netLabel(n mesh.NodeInfo) string {
+	parts := make([]string, 0, 3)
+	if n.Region != "" {
+		parts = append(parts, n.Region)
+	}
+	if n.NAT != "" {
+		parts = append(parts, n.NAT)
+	}
+	if !n.Since.IsZero() {
+		parts = append(parts, "up "+formatUptime(time.Since(n.Since)))
+	}
+	return strings.Join(parts, " · ")
+}
+
+// formatUptime renders a duration tersely for the net column: sub-minute as
+// `<1m`, then whole minutes under an hour, whole hours under two days, and
+// whole days beyond that.
+func formatUptime(d time.Duration) string {
+	switch {
+	case d < time.Minute:
+		return "<1m"
+	case d < time.Hour:
+		return fmt.Sprintf("%dm", int(d.Minutes()))
+	case d < 48*time.Hour:
+		return fmt.Sprintf("%dh", int(d.Hours()))
+	default:
+		return fmt.Sprintf("%dd", int(d.Hours()/24))
 	}
 }
 
