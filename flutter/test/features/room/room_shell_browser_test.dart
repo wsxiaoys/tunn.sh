@@ -117,14 +117,15 @@ void main() {
   }
 
   Future<void> openBrowser(WidgetTester tester) async {
-    await tester.tap(
-      find.descendant(
-        of: find.byType(AppBar),
-        matching: find.byTooltip('Browser'),
-      ),
-    );
+    await tester.tap(find.byKey(const ValueKey('room-browser-entry')));
     await settle(tester);
   }
+
+  /// The tab-count badge in the Browser's bottom bar.
+  Finder tabBadge(String count) => find.descendant(
+    of: find.byTooltip('Tabs'),
+    matching: find.text(count),
+  );
 
   Future<void> sendLifecycle(WidgetTester tester, String state) async {
     await tester.binding.defaultBinaryMessenger.handlePlatformMessage(
@@ -228,5 +229,33 @@ void main() {
 
     expect(backend.stops, ['127.0.0.1:54321']);
     expect(proxy.isRunning, isFalse);
+  });
+
+  testWidgets('open tabs survive leaving and re-opening the Browser',
+      (tester) async {
+    final controller = await readyController();
+
+    await tester.pumpWidget(shell(controller));
+    await settle(tester);
+    await openBrowser(tester);
+
+    // No tabs yet — the home state is showing.
+    expect(tabBadge('0'), findsOneWidget);
+
+    // Open a tab from the tab switcher.
+    await tester.tap(find.byTooltip('Tabs'));
+    await settle(tester);
+    await tester.tap(find.text('New tab'));
+    await settle(tester);
+    expect(tabBadge('1'), findsOneWidget);
+
+    // Leave the Browser: the room-level entry reports the live tab count.
+    await tester.tap(find.byTooltip('Room'));
+    await settle(tester);
+    expect(find.text('1 tab open'), findsOneWidget);
+
+    // Re-open: the tab is still there (the workspace lives on the shell).
+    await openBrowser(tester);
+    expect(tabBadge('1'), findsOneWidget);
   });
 }

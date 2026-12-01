@@ -242,8 +242,10 @@ extension TunnBrowserPlatformView: WKNavigationDelegate {
 }
 
 extension TunnBrowserPlatformView: WKUIDelegate {
-  /// Loads a `target="_blank"` request in this same web view instead of letting
-  /// it go nowhere (the returned new web view would have no UI).
+  /// Routes a `target="_blank"` request to the Dart side as an `onOpenNewTab`
+  /// event, so the workspace can open (and activate) a real new tab backed by
+  /// its own `WKWebView`. A request carrying no URL falls back to loading in
+  /// place, since there is nothing to open.
   func webView(
     _ webView: WKWebView,
     createWebViewWith configuration: WKWebViewConfiguration,
@@ -251,7 +253,11 @@ extension TunnBrowserPlatformView: WKUIDelegate {
     windowFeatures: WKWindowFeatures
   ) -> WKWebView? {
     if navigationAction.targetFrame == nil {
-      webView.load(navigationAction.request)
+      if let url = navigationAction.request.url {
+        channel.invokeMethod("onOpenNewTab", arguments: ["url": url.absoluteString])
+      } else {
+        webView.load(navigationAction.request)
+      }
     }
     return nil
   }

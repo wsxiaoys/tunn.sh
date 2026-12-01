@@ -4,36 +4,41 @@ import 'package:conduit/core/presentation/tunn_brand.dart';
 import 'package:conduit/core/theme/app_palette.dart';
 import 'package:conduit/features/browser/data/tunn_socks_proxy.dart';
 import 'package:conduit/features/browser/presentation/browser_controller.dart';
+import 'package:conduit/features/browser/presentation/browser_workspace_controller.dart';
 import 'package:conduit/features/browser/presentation/native_browser_view.dart';
 import 'package:conduit/features/room/domain/room_info.dart';
+import 'package:conduit/features/room/presentation/room_controller.dart';
 import 'package:flutter/material.dart';
 
 /// The ports offered as one-tap chips when launching a node's dev server.
 const List<int> defaultBrowserPorts = <int>[3000, 5173, 8000, 8080];
 
-/// The standalone Browser: a back-to-room button, an editable address bar with
-/// submit-on-Enter, a thin progress line, back/forward/reload controls, a
-/// room-node `.tunn` quick launcher, an empty home state with online nodes and
-/// recent URLs, an error overlay with Retry, and the native `WKWebView` routed
-/// through the room's SOCKS5 proxy.
+/// The room-wide Browser: a back-to-room button, an editable address bar with
+/// submit-on-Enter, a thin progress line, back/forward controls, a tab switcher,
+/// a room-node `.tunn` quick launcher, an empty home state with online nodes and
+/// recent URLs, an error overlay with Retry, and one native `WKWebView` per open
+/// tab, each routed through the room's SOCKS5 proxy.
+///
+/// Every tab's view stays mounted (in an [IndexedStack]) so switching tabs — or
+/// leaving the page and coming back — never recreates the `WKWebView`s. The
+/// tabs themselves live in the [BrowserWorkspaceController] owned by the room
+/// shell, so they survive this page being popped.
 class BrowserPage extends StatefulWidget {
   const BrowserPage({
-    required this.controller,
-    required this.nodes,
+    required this.workspace,
+    required this.roomController,
     required this.palette,
     this.initialUrl,
-    this.presetNode,
     this.quickPorts = defaultBrowserPorts,
     super.key,
   });
 
-  /// The page's state and behavior: URL, navigation state, recents, and the
-  /// proxy lifecycle.
-  final BrowserController controller;
+  /// The tabs, recents, and proxy lifecycle, owned by the room shell.
+  final BrowserWorkspaceController workspace;
 
-  /// The room's nodes, for the home state and the node quick launcher. Only the
-  /// online nodes are offered.
-  final List<RoomNode> nodes;
+  /// The room, read live so the home state and the address bar's node
+  /// auto-qualification stay in step with node refreshes.
+  final RoomController roomController;
 
   /// The active palette, so the backdrop matches the rest of the app.
   final AppPalette palette;
@@ -41,10 +46,6 @@ class BrowserPage extends StatefulWidget {
   /// A URL to open as soon as the page appears, or null for the empty home
   /// state.
   final String? initialUrl;
-
-  /// A node whose port picker opens on first paint, or null. Used by the
-  /// per-node Browser action; ignored when [initialUrl] is set.
-  final RoomNode? presetNode;
 
   /// The one-tap ports offered in the node launcher.
   final List<int> quickPorts;
@@ -61,38 +62,64 @@ class _BrowserPageState extends State<BrowserPage> {
   /// platform view (which would recreate the native web view), so only a
   /// status change — which swaps the body between spinner / placeholder /
   /// web view — triggers a setState here.
-  late BrowserProxyStatus _status = widget.controller.status;
+  late BrowserProxyStatus _status = widget.workspace.status;
 
-  /// The memoized web view widget, so a body rebuild reuses the same element
-  /// (and its live platform view) instead of recreating it.
-  Widget? _webView;
+  bool _initialHandled = false;
 
   @override
   void initState() {
     super.initState();
-    widget.controller.addListener(_onControllerChanged);
-    WidgetsBinding.instance.addPostFrameCallback((_) => _openInitialTarget());
+    widget.workspace.addListener(_onWorkspaceChanged);
+    widget.roomController.addListener(_syncNodes);
+    _addressFocus.addListener(_onAddressFocusChanged);
+    // Seed the node list after the first frame: notifying the workspace from
+    // initState (which runs inside a build) would mark ancestors dirty while
+    // they are still building.
+    WidgetsBinding.instance.addPostFrameCallback((_) {
+      _syncNodes();
+      _openInitialTarget();
+    });
   }
 
   @override
   void dispose() {
-    widget.controller.removeListener(_onControllerChanged);
+    widget.workspace.removeListener(_onWorkspaceChanged);
+    widget.roomController.removeListener(_syncNodes);
+    _addressFocus.removeListener(_onAddressFocusChanged);
     _addressController.dispose();
     _addressFocus.dispose();
     super.dispose();
   }
 
-  void _onControllerChanged() {
-    // Keep the address bar in step with the web view, unless the user is
+  /// Pushes the room's live node list into the workspace, so the home state and
+  /// the address bar's node auto-qualification are never stale.
+  void _syncNodes() {
+    widget.workspace.updateNodes(
+      widget.roomController.room?.nodes ?? const <RoomNode>[],
+    );
+  }
+
+  void _onAddressFocusChanged() {
+    // Selecting the whole URL on focus means typing immediately replaces it.
+    if (_addressFocus.hasFocus) {
+      _addressController.selection = TextSelection(
+        baseOffset: 0,
+        extentOffset: _addressController.text.length,
+      );
+    }
+  }
+
+  void _onWorkspaceChanged() {
+    // Keep the address bar in step with the active tab, unless the user is
     // editing it right now.
     if (!_addressFocus.hasFocus) {
-      final url = widget.controller.url;
+      final url = widget.workspace.url;
       if (url.isNotEmpty && _addressController.text != url) {
         _addressController.text = url;
       }
     }
-    if (widget.controller.status != _status) {
-      _status = widget.controller.status;
+    if (widget.workspace.status != _status) {
+      _status = widget.workspace.status;
       if (mounted) {
         setState(() {});
       }
@@ -100,32 +127,30 @@ class _BrowserPageState extends State<BrowserPage> {
   }
 
   void _openInitialTarget() {
-    if (!mounted) {
+    if (!mounted || _initialHandled) {
       return;
     }
+    _initialHandled = true;
     final initial = widget.initialUrl;
     if (initial != null && initial.trim().isNotEmpty) {
-      _addressController.text = normalizeBrowserUrl(initial);
-      unawaited(widget.controller.load(initial));
-      return;
-    }
-    final preset = widget.presetNode;
-    if (preset != null) {
-      unawaited(_launchNode(preset));
+      unawaited(widget.workspace.openUrl(initial));
     }
   }
 
   List<RoomNode> get _onlineNodes =>
-      [for (final node in widget.nodes) if (node.online) node];
+      [for (final node in widget.workspace.nodes) if (node.online) node];
 
   void _submit(String value) {
-    final url = normalizeBrowserUrl(value);
+    final url = normalizeBrowserUrl(
+      value,
+      knownNodes: [for (final node in widget.workspace.nodes) node.name],
+    );
     if (url.isEmpty) {
       return;
     }
     _addressController.text = url;
     _addressFocus.unfocus();
-    unawaited(widget.controller.load(url));
+    unawaited(widget.workspace.openUrl(url));
   }
 
   Future<void> _launchNode(RoomNode node) async {
@@ -137,7 +162,7 @@ class _BrowserPageState extends State<BrowserPage> {
     if (port == null) {
       return;
     }
-    await widget.controller.load('${node.name}.tunn:$port');
+    await widget.workspace.openUrl('${node.name}.tunn:$port');
   }
 
   Future<void> _openNodePicker() async {
@@ -152,9 +177,18 @@ class _BrowserPageState extends State<BrowserPage> {
     await _launchNode(node);
   }
 
+  Future<void> _openTabSwitcher() async {
+    await showModalBottomSheet<void>(
+      context: context,
+      showDragHandle: true,
+      isScrollControlled: true,
+      builder: (context) => TabSwitcherSheet(workspace: widget.workspace),
+    );
+  }
+
   @override
   Widget build(BuildContext context) {
-    final controller = widget.controller;
+    final workspace = widget.workspace;
     return Scaffold(
       appBar: AppBar(
         leading: IconButton(
@@ -163,25 +197,30 @@ class _BrowserPageState extends State<BrowserPage> {
           onPressed: () => Navigator.of(context).maybePop(),
         ),
         titleSpacing: 0,
-        title: _AddressBar(
-          controller: _addressController,
-          focusNode: _addressFocus,
-          onSubmitted: _submit,
+        title: ListenableBuilder(
+          listenable: workspace,
+          builder: (context, _) => _AddressBar(
+            controller: _addressController,
+            focusNode: _addressFocus,
+            url: workspace.url,
+            accent: widget.palette.accentFor(Theme.of(context).brightness),
+            onSubmitted: _submit,
+          ),
         ),
         actions: [
           ListenableBuilder(
-            listenable: controller,
+            listenable: workspace,
             builder: (context, _) => IconButton(
-              tooltip: controller.isLoading ? 'Stop loading' : 'Reload page',
+              tooltip: workspace.isLoading ? 'Stop loading' : 'Reload page',
               icon: Icon(
-                controller.isLoading
+                workspace.isLoading
                     ? Icons.close_rounded
                     : Icons.refresh_rounded,
               ),
-              onPressed: !controller.hasPage
+              onPressed: !workspace.hasPage
                   ? null
                   : () => unawaited(
-                      controller.isLoading ? controller.stop() : controller.reload(),
+                      workspace.isLoading ? _stopActive() : _reloadActive(),
                     ),
             ),
           ),
@@ -189,14 +228,14 @@ class _BrowserPageState extends State<BrowserPage> {
         bottom: PreferredSize(
           preferredSize: const Size.fromHeight(2),
           child: ListenableBuilder(
-            listenable: controller,
+            listenable: workspace,
             builder: (context, _) => SizedBox(
               height: 2,
-              child: controller.isLoading
+              child: workspace.isLoading
                   ? LinearProgressIndicator(
                       minHeight: 2,
-                      value: controller.progress > 0 && controller.progress < 1
-                          ? controller.progress
+                      value: workspace.progress > 0 && workspace.progress < 1
+                          ? workspace.progress
                           : null,
                     )
                   : null,
@@ -208,41 +247,91 @@ class _BrowserPageState extends State<BrowserPage> {
         palette: widget.palette,
         child: SafeArea(
           child: ListenableBuilder(
-            listenable: controller,
+            listenable: workspace,
             builder: (context, _) => _buildBody(context),
           ),
         ),
       ),
       bottomNavigationBar: ListenableBuilder(
-        listenable: controller,
+        listenable: workspace,
         builder: (context, _) => _toolbar(context),
       ),
     );
   }
 
+  Future<void> _reloadActive() async {
+    final tab = widget.workspace.activeTab;
+    if (tab != null) {
+      await tab.reload();
+    }
+  }
+
+  Future<void> _stopActive() async {
+    final tab = widget.workspace.activeTab;
+    if (tab != null) {
+      await tab.stop();
+    }
+  }
+
   Widget _buildBody(BuildContext context) {
-    final controller = widget.controller;
-    switch (controller.status) {
+    final workspace = widget.workspace;
+    switch (workspace.status) {
       case BrowserProxyStatus.idle:
       case BrowserProxyStatus.starting:
         return const Center(child: CircularProgressIndicator());
       case BrowserProxyStatus.unavailable:
         return _UnavailableState(
-          message: controller.unavailableMessage,
-          onRetry: () => unawaited(controller.ensureProxy()),
+          message: workspace.unavailableMessage,
+          onRetry: () => unawaited(workspace.ensureProxy()),
         );
       case BrowserProxyStatus.ready:
-        if (!controller.hasPage) {
+        final tabs = workspace.tabs;
+        if (tabs.isEmpty) {
           return _home(context);
         }
-        return _page(context);
+        final active = workspace.activeTab!;
+        final children = <Widget>[
+          Positioned.fill(
+            child: IndexedStack(
+              index: workspace.activeIndex,
+              children: [
+                for (final tab in tabs)
+                  KeyedSubtree(
+                    key: ValueKey(tab.id),
+                    child: _tabView(tab, workspace.endpoint),
+                  ),
+              ],
+            ),
+          ),
+        ];
+        if (!active.hasPage) {
+          // A blank new tab shows the home state over its empty web view.
+          children.add(Positioned.fill(child: _home(context)));
+        }
+        final error = active.lastError;
+        if (error != null) {
+          children.add(
+            Positioned(
+              key: const ValueKey('browser-error'),
+              left: 0,
+              right: 0,
+              top: 0,
+              child: _ErrorBanner(
+                error: error,
+                hint: browserLoadErrorHint(error, workspace.nodes),
+                onRetry: () => unawaited(active.retry()),
+              ),
+            ),
+          );
+        }
+        return Stack(children: children);
     }
   }
 
   Widget _home(BuildContext context) {
     final theme = Theme.of(context);
     final nodes = _onlineNodes;
-    final recents = widget.controller.recentUrls;
+    final recents = widget.workspace.recentUrls;
     return ListView(
       padding: const EdgeInsets.fromLTRB(18, 16, 18, 32),
       children: [
@@ -275,54 +364,31 @@ class _BrowserPageState extends State<BrowserPage> {
           )
         else
           for (final url in recents)
-            _RecentTile(url: url, onTap: () => unawaited(widget.controller.load(url))),
+            _RecentTile(
+              url: url,
+              onTap: () => unawaited(widget.workspace.openUrl(url)),
+            ),
       ],
     );
   }
 
-  Widget _page(BuildContext context) {
-    final endpoint = widget.controller.endpoint;
-    final error = widget.controller.lastError;
-    final children = <Widget>[];
-    if (endpoint != null) {
-      children.add(Positioned.fill(child: _buildWebView(endpoint)));
-    }
-    if (error != null) {
-      children.add(
-        Positioned(
-          key: const ValueKey('browser-error'),
-          left: 0,
-          right: 0,
-          top: 0,
-          child: _ErrorBanner(
-            error: error,
-            hint: browserLoadErrorHint(error, widget.nodes),
-            onRetry: () => unawaited(widget.controller.retry()),
-          ),
-        ),
-      );
-    }
-    return Stack(children: children);
-  }
-
-  Widget _buildWebView(TunnSocksEndpoint endpoint) {
-    final native = widget.controller.nativeController;
-    if (native == null) {
+  Widget _tabView(BrowserTab tab, TunnSocksEndpoint? endpoint) {
+    final native = tab.nativeController;
+    if (native == null || endpoint == null) {
       return const _UnsupportedBrowserBody();
     }
-    return _webView ??= NativeBrowserView(
-      key: const ValueKey('browser-webview'),
+    return NativeBrowserView(
       controller: native,
       proxyHost: endpoint.host,
       proxyPort: endpoint.port,
       proxyUser: endpoint.user,
       proxyPass: endpoint.password,
-      initialUrl: widget.controller.url.isEmpty ? null : widget.controller.url,
+      initialUrl: tab.url.isEmpty ? null : tab.url,
     );
   }
 
   Widget _toolbar(BuildContext context) {
-    final controller = widget.controller;
+    final workspace = widget.workspace;
     return BottomAppBar(
       height: 56,
       padding: EdgeInsets.zero,
@@ -332,21 +398,20 @@ class _BrowserPageState extends State<BrowserPage> {
           IconButton(
             tooltip: 'Back',
             icon: const Icon(Icons.arrow_back_ios_new_rounded),
-            onPressed:
-                controller.canGoBack ? () => unawaited(controller.goBack()) : null,
+            onPressed: workspace.canGoBack
+                ? () => unawaited(workspace.activeTab!.goBack())
+                : null,
           ),
           IconButton(
             tooltip: 'Forward',
             icon: const Icon(Icons.arrow_forward_ios_rounded),
-            onPressed: controller.canGoForward
-                ? () => unawaited(controller.goForward())
+            onPressed: workspace.canGoForward
+                ? () => unawaited(workspace.activeTab!.goForward())
                 : null,
           ),
-          IconButton(
-            tooltip: 'Reload',
-            icon: const Icon(Icons.refresh_rounded),
-            onPressed:
-                controller.hasPage ? () => unawaited(controller.reload()) : null,
+          _TabCountButton(
+            count: workspace.tabCount,
+            onPressed: () => unawaited(_openTabSwitcher()),
           ),
           const Spacer(),
           TextButton.icon(
@@ -361,18 +426,162 @@ class _BrowserPageState extends State<BrowserPage> {
   }
 }
 
+/// The bottom-bar tab count: a rounded square showing how many tabs are open.
+/// Tapping it opens the [TabSwitcherSheet].
+class _TabCountButton extends StatelessWidget {
+  const _TabCountButton({required this.count, required this.onPressed});
+
+  final int count;
+  final VoidCallback onPressed;
+
+  @override
+  Widget build(BuildContext context) {
+    final theme = Theme.of(context);
+    return Padding(
+      padding: const EdgeInsets.symmetric(horizontal: 4),
+      child: Tooltip(
+        message: 'Tabs',
+        child: InkWell(
+          onTap: onPressed,
+          borderRadius: BorderRadius.circular(10),
+          child: Container(
+            width: 34,
+            height: 30,
+            alignment: Alignment.center,
+            decoration: BoxDecoration(
+              border: Border.all(color: theme.colorScheme.outline),
+              borderRadius: BorderRadius.circular(10),
+            ),
+            child: Text(
+              '$count',
+              style: theme.textTheme.labelLarge?.copyWith(
+                fontWeight: FontWeight.w700,
+              ),
+            ),
+          ),
+        ),
+      ),
+    );
+  }
+}
+
+/// The mobile tab switcher: every open tab (title + host/URL, active tab
+/// highlighted, a close button each) and a `New tab` action.
+class TabSwitcherSheet extends StatelessWidget {
+  const TabSwitcherSheet({required this.workspace, super.key});
+
+  final BrowserWorkspaceController workspace;
+
+  @override
+  Widget build(BuildContext context) {
+    final theme = Theme.of(context);
+    return ListenableBuilder(
+      listenable: workspace,
+      builder: (context, _) {
+        final tabs = workspace.tabs;
+        final activeId = workspace.activeTab?.id;
+        return SafeArea(
+          child: Column(
+            mainAxisSize: MainAxisSize.min,
+            crossAxisAlignment: CrossAxisAlignment.stretch,
+            children: [
+              const Padding(
+                padding: EdgeInsets.fromLTRB(18, 4, 18, 10),
+                child: TunnSectionLabel('Tabs'),
+              ),
+              if (tabs.isEmpty)
+                const Padding(
+                  padding: EdgeInsets.fromLTRB(18, 0, 18, 12),
+                  child: Text('No open tabs.'),
+                )
+              else
+                for (final tab in tabs)
+                  ListTile(
+                    key: ValueKey('tab-row-${tab.id}'),
+                    selected: tab.id == activeId,
+                    leading: Icon(
+                      tab.id == activeId
+                          ? Icons.check_circle_rounded
+                          : Icons.public_rounded,
+                      color: tab.id == activeId ? theme.colorScheme.primary : null,
+                    ),
+                    title: Text(
+                      _tabTitle(tab),
+                      maxLines: 1,
+                      overflow: TextOverflow.ellipsis,
+                    ),
+                    subtitle: Text(
+                      tab.url.isEmpty ? 'about:blank' : tab.url,
+                      maxLines: 1,
+                      overflow: TextOverflow.ellipsis,
+                    ),
+                    onTap: () {
+                      workspace.switchTab(tab.id);
+                      Navigator.of(context).pop();
+                    },
+                    trailing: IconButton(
+                      tooltip: 'Close tab',
+                      icon: const Icon(Icons.close_rounded),
+                      onPressed: () => unawaited(workspace.closeTab(tab.id)),
+                    ),
+                  ),
+              ListTile(
+                leading: const Icon(Icons.add_rounded),
+                title: const Text('New tab'),
+                onTap: () {
+                  workspace.newTab();
+                  Navigator.of(context).pop();
+                },
+              ),
+              const SizedBox(height: 8),
+            ],
+          ),
+        );
+      },
+    );
+  }
+
+  static String _tabTitle(BrowserTab tab) {
+    if (tab.title.isNotEmpty) {
+      return tab.title;
+    }
+    final host = browserHostOf(tab.url);
+    return host ?? 'New tab';
+  }
+}
+
 /// The editable address bar. It shows a clear button while it has text and
-/// submits on Enter.
+/// submits on Enter. Its leading icon says where the current URL points: the
+/// room tunnel (`*.tunn`), a secure public site (`https://`), or the open web.
 class _AddressBar extends StatelessWidget {
   const _AddressBar({
     required this.controller,
     required this.focusNode,
+    required this.url,
+    required this.accent,
     required this.onSubmitted,
   });
 
   final TextEditingController controller;
   final FocusNode focusNode;
+  final String url;
+  final Color accent;
   final ValueChanged<String> onSubmitted;
+
+  bool get _isTunnel {
+    final host = browserHostOf(url);
+    return host != null && host.endsWith('.tunn');
+  }
+
+  IconData get _prefixIcon {
+    if (_isTunnel) {
+      return Icons.vpn_lock_rounded;
+    }
+    if (url.toLowerCase().startsWith('https://')) {
+      return Icons.lock_outline_rounded;
+    }
+    return Icons.language_rounded;
+  }
 
   @override
   Widget build(BuildContext context) {
@@ -388,8 +597,12 @@ class _AddressBar extends StatelessWidget {
         onSubmitted: onSubmitted,
         decoration: InputDecoration(
           isDense: true,
-          hintText: 'laptop.tunn:8080',
-          prefixIcon: const Icon(Icons.language_rounded, size: 18),
+          hintText: 'laptop:8080',
+          prefixIcon: Icon(
+            _prefixIcon,
+            size: 18,
+            color: _isTunnel ? accent : null,
+          ),
           prefixIconConstraints: const BoxConstraints(minWidth: 38),
           border: OutlineInputBorder(
             borderRadius: BorderRadius.circular(10),
