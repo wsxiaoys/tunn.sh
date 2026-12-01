@@ -12,6 +12,7 @@ import (
 	"errors"
 	"fmt"
 	"io"
+	"math/rand/v2"
 	"os"
 	"os/exec"
 	"path/filepath"
@@ -24,6 +25,7 @@ import (
 	"github.com/hashicorp/yamux"
 
 	"tunn.sh/internal/env"
+	"tunn.sh/internal/netmon"
 	"tunn.sh/internal/netwin"
 	"tunn.sh/internal/proto"
 	"tunn.sh/internal/stun"
@@ -148,6 +150,18 @@ func Run(ctx context.Context, cfg Config) error {
 		go direct.serve(ctx)
 	}
 
+	// Watch local network changes and host sleep/wake for the whole process, so
+	// a laptop that wakes or switches Wi-Fi recovers at once: the backoff sleeps
+	// below wake on an event, and a live tunnel is probed for liveness instead
+	// of waiting out OpenSSH's ServerAlive (up to 45s). A nil watcher (a test
+	// that disables the seam) leaves both paths at their plain ctx/timeout.
+	watch := newNodeNetWatch()
+	if watch != nil {
+		watch.Start(ctx)
+		defer watch.Stop()
+	}
+	srv.watch = watch
+
 	connected := false
 	backoff := initialBackoff
 	// useFallback starts set when the policy forces :443; in auto mode the
@@ -195,9 +209,15 @@ func Run(ctx context.Context, cfg Config) error {
 			select {
 			case <-ctx.Done():
 				return nil
-			case <-time.After(backoff):
+			case ch := <-watchChanges(watch):
+				// The network came back (a wake from sleep, a Wi-Fi
+				// switch): retry at once with a fresh backoff rather
+				// than waiting out the rest of the timer.
+				fmt.Fprintf(cfg.Log, "tunn.sh: network changed (%s); reconnecting now\n", ch.Reason)
+				backoff = initialBackoff
+			case <-time.After(jitterBackoff(backoff)):
+				backoff = min(backoff*2, 30*time.Second)
 			}
-			backoff = min(backoff*2, 30*time.Second)
 			// In auto mode re-arm the :22 → :443 probe on every retry, so both
 			// endpoints get a chance once the network comes back (the :443
 			// choice sticks for a live connection, not for the whole loop).
@@ -220,9 +240,12 @@ func Run(ctx context.Context, cfg Config) error {
 		select {
 		case <-ctx.Done():
 			return nil
-		case <-time.After(backoff):
+		case ch := <-watchChanges(watch):
+			fmt.Fprintf(cfg.Log, "tunn.sh: network changed (%s); reconnecting now\n", ch.Reason)
+			backoff = initialBackoff
+		case <-time.After(jitterBackoff(backoff)):
+			backoff = min(backoff*2, 30*time.Second)
 		}
-		backoff = min(backoff*2, 30*time.Second)
 	}
 }
 
@@ -242,6 +265,80 @@ var initialBackoff = time.Second
 // it (production: runOnce). A variable so a test can drive the retry loop
 // without a live relay.
 var connectOnce = runOnce
+
+// newNodeNetWatch builds this process's network watcher (internal/netmon),
+// which reports a local interface change (a Wi-Fi↔5G roam, a link coming up) or
+// a host wake from sleep within one ~2s poll. A variable so a test can
+// substitute a controllable source of events — or nil, which keeps the plain
+// ctx/timeout behaviour.
+var newNodeNetWatch = func() netWatch { return netmon.New(netmon.Config{}) }
+
+// netmonPingTimeout bounds the liveness probe a network change triggers on the
+// live relay tunnel. A package var so tests can shrink it.
+var netmonPingTimeout = 2 * time.Second
+
+// jitterBackoff applies ±20% random jitter to a reconnect delay, so the many
+// nodes that lost an edge at the same instant (its restart) do not reconnect in
+// lockstep and stampede it as it comes back.
+func jitterBackoff(d time.Duration) time.Duration {
+	if d <= 0 {
+		return d
+	}
+	return time.Duration(float64(d) * (0.8 + 0.4*rand.Float64()))
+}
+
+// watchChanges is the watcher's change channel, or a nil channel — which blocks
+// forever in a select — when there is no watcher, so a test that disables the
+// seam keeps the plain ctx/timeout select.
+func watchChanges(w netWatch) <-chan netmon.Change {
+	if w == nil {
+		return nil
+	}
+	return w.Changes()
+}
+
+// probeSession reports whether the yamux session answers a Ping within
+// netmonPingTimeout. A half-open SSH pipe — a laptop that slept, or a Wi-Fi
+// switch the relay leg did not ride out — never answers, which is exactly the
+// dead link OpenSSH's ServerAlive would otherwise take up to 45s to notice.
+func probeSession(sess *yamux.Session) bool {
+	done := make(chan error, 1)
+	go func() { _, err := sess.Ping(); done <- err }()
+	select {
+	case err := <-done:
+		return err == nil
+	case <-time.After(netmonPingTimeout):
+		return false
+	}
+}
+
+// watchTunnel supervises a live relay session against local network changes. On
+// each netmon event it pings the session: a tunnel that answers is left
+// undisturbed (a roam the relay leg already rode out), one that does not is
+// torn down via teardown, so runOnce returns at once and Run reconnects
+// immediately instead of waiting out ServerAlive. done ends the watcher when
+// runOnce returns for any other reason.
+func watchTunnel(ctx context.Context, sess *yamux.Session, w netWatch, log io.Writer, teardown func(), done <-chan struct{}) {
+	changes := watchChanges(w)
+	if changes == nil {
+		return
+	}
+	for {
+		select {
+		case <-ctx.Done():
+			return
+		case <-done:
+			return
+		case ch := <-changes:
+			if probeSession(sess) {
+				continue
+			}
+			fmt.Fprintf(log, "tunn.sh: relay tunnel unresponsive after network change (%s); reconnecting\n", ch.Reason)
+			teardown()
+			return
+		}
+	}
+}
 
 // sshArgs builds the stock ssh invocation opening the node subsystem. When
 // fallback is set, ssh reaches the relay through the :443 WebSocket bridge
@@ -345,6 +442,18 @@ func runOnce(ctx context.Context, cfg Config, srv *innerServer, direct *directLi
 		return err
 	}
 	defer sess.Close()
+
+	// Probe the live tunnel on every local network change: a session that
+	// stops answering is torn down at once — the yamux session closed and the
+	// ssh child killed — so this function returns and Run reconnects
+	// immediately, instead of the node serving nothing on a half-open socket
+	// until OpenSSH's ServerAlive fires 45s later.
+	tunnelDone := make(chan struct{})
+	defer close(tunnelDone)
+	go watchTunnel(ctx, sess, srv.watch, cfg.Log, func() {
+		_ = conn.Close()
+		_ = sess.Close()
+	}, tunnelDone)
 
 	result := make(chan error, 1)
 	go func() {
