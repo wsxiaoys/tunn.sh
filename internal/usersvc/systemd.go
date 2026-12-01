@@ -1,0 +1,127 @@
+package usersvc
+
+import (
+	"fmt"
+	"os"
+	"path/filepath"
+	"strings"
+)
+
+// RenderSystemd renders spec's systemd user unit. Environment keys are emitted
+// in sorted order so two installs from the same inputs produce a byte-identical
+// unit — the install compares raw bytes to decide whether a running service has
+// to be restarted.
+func RenderSystemd(spec Spec) string {
+	var b strings.Builder
+	fmt.Fprintf(&b, "[Unit]\nDescription=%s\nAfter=network-online.target\n\n[Service]\n", spec.Description)
+	for _, k := range sortedKeys(spec.Env) {
+		fmt.Fprintf(&b, "Environment=%s\n", systemdQuote(k+"="+spec.Env[k]))
+	}
+	q := make([]string, len(spec.Argv))
+	for i, a := range spec.Argv {
+		q[i] = systemdQuote(a)
+	}
+	// Restart=on-failure is the whole "keep the service up" policy: a daemon
+	// that dies comes back, while a clean exit is left alone because the
+	// service decided there was nothing left to do. No
+	// RestartPreventExitStatus is needed for that, and launchd has no
+	// equivalent of it: KeepAlive{SuccessfulExit: false} reads the same way.
+	restart := "on-failure"
+	if spec.AlwaysKeepAlive {
+		restart = "always"
+	}
+	fmt.Fprintf(&b, "ExecStart=%s\nRestart=%s\nRestartSec=5\n", strings.Join(q, " "), restart)
+	b.WriteString("\n[Install]\nWantedBy=default.target\n")
+	return b.String()
+}
+
+// systemdQuote double-quotes s for a unit file, escaping systemd's own
+// specifiers ("%") and variable expansion ("$") so values such as a --shell
+// command reach the process verbatim.
+func systemdQuote(s string) string {
+	q := fmt.Sprintf("%q", s)
+	q = strings.ReplaceAll(q, "%", "%%")
+	return strings.ReplaceAll(q, "$", "$$")
+}
+
+// InstallSystemd writes spec's unit to UnitPath(home, spec.UnitName) and brings
+// it up, returning the path it wrote.
+//
+// A first install — no unit on disk — is loaded synchronously with
+// `daemon-reload` + `enable --now`: nothing is running yet, so it cannot take
+// the installing session with it. An existing unit whose bytes differ is
+// rewritten; how the change reaches the running service then depends on
+// Options: with a Detach hook the service manager's own restart verb is
+// scheduled in a detached child (Warn is called first), otherwise it is
+// reloaded like a first install. An existing, byte-identical unit is left
+// entirely alone — no write, no verb — when KeepUnchanged is set.
+func InstallSystemd(home string, spec Spec, opt Options) (string, error) {
+	path := UnitPath(home, spec.UnitName)
+	if err := os.MkdirAll(filepath.Dir(path), 0o755); err != nil {
+		return "", err
+	}
+	want := RenderSystemd(spec)
+	prev, rerr := os.ReadFile(path)
+	existed := rerr == nil
+	changed := !existed || string(prev) != want
+	if opt.KeepUnchanged && !changed {
+		fmt.Fprintln(opt.log(), "tunn.sh: unit unchanged; not restarting")
+		return path, nil
+	}
+	if err := os.WriteFile(path, []byte(want), 0o644); err != nil {
+		return "", err
+	}
+	if err := verb(opt.Run, "systemctl", "--user", "daemon-reload"); err != nil {
+		return path, err
+	}
+	if existed && changed && opt.Detach != nil {
+		if opt.Warn != nil {
+			opt.Warn()
+		}
+		return path, opt.Detach(restartSystemdScript(spec.UnitName, opt.RestartDelay))
+	}
+	return path, verb(opt.Run, "systemctl", "--user", "enable", "--now", spec.UnitName)
+}
+
+// restartSystemdScript is the detached shell line that restarts a changed unit
+// after the delay: the service manager's own restart verb, never a raw kill —
+// systemd reads a kill as a clean exit and, with Restart=on-failure, would
+// refuse to revive the service.
+func restartSystemdScript(unitName string, delaySeconds int) string {
+	words := []string{"systemctl", "--user", "restart", unitName}
+	q := make([]string, len(words))
+	for i, w := range words {
+		q[i] = shQuote(w)
+	}
+	return fmt.Sprintf("sleep %d; %s", delaySeconds, strings.Join(q, " "))
+}
+
+// UninstallSystemd disables, stops and removes unitName's unit, returning the
+// actions it took for the caller to report. It is idempotent: with no unit on
+// disk it returns no actions and a nil error. A unit present on a host where
+// `systemctl --user` is unreachable — the container/sandbox case — is only
+// removed: there is no user manager to disable it in.
+func UninstallSystemd(home, unitName string, run Runner) ([]string, error) {
+	path := UnitPath(home, unitName)
+	if !FileExists(path) {
+		return nil, nil
+	}
+	var actions []string
+	if SystemdReachable(run) {
+		if err := verb(run, "systemctl", "--user", "disable", "--now", unitName); err != nil {
+			return actions, err
+		}
+		actions = append(actions, "stopped and disabled "+unitName+".service")
+	}
+	if err := os.Remove(path); err != nil && !os.IsNotExist(err) {
+		return actions, err
+	}
+	actions = append(actions, "removed "+path)
+	if SystemdReachable(run) {
+		if err := verb(run, "systemctl", "--user", "daemon-reload"); err != nil {
+			return actions, err
+		}
+		actions = append(actions, "reloaded the systemd user manager")
+	}
+	return actions, nil
+}
