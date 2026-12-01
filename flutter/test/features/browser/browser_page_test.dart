@@ -836,11 +836,23 @@ void main() {
     await tester.pumpWidget(wrap(browserWorkspace, roomController));
     await tester.pumpAndSettle();
 
-    await tester.tap(find.text('Nodes'));
+    // The bottom bar's `Nodes` button is now the unified `Home` button (the
+    // room nodes live on the Home launcher), so the node picker is reached from
+    // the load-error view's `Nodes` escape.
+    browserWorkspace.newTab(url: 'http://example.com:9999');
+    await tester.pump();
+    factory.last.error.value = const BrowserLoadError(
+      url: 'http://example.com:9999',
+      code: browserCannotConnectToHostErrorCode,
+      message: 'Could not connect to the server.',
+    );
+    await tester.pump();
+
+    await tester.tap(find.byKey(const ValueKey('load-error-nodes')));
     await tester.pumpAndSettle();
 
-    // The node appears once on the home list and once in the picker.
-    expect(find.text('laptop'), findsNWidgets(2));
+    // Only the online node is offered by the picker.
+    expect(find.text('laptop'), findsOneWidget);
     expect(find.text('gpu'), findsNothing);
   });
 
@@ -2004,5 +2016,181 @@ void main() {
           .color,
       scheme.onSurfaceVariant,
     );
+  });
+
+  testWidgets(
+      'the Home button toggles the launcher over a page without touching tabs',
+      (tester) async {
+    final browserWorkspace = workspace();
+    await browserWorkspace.ensureProxy();
+    final roomController = await room(const [
+      RoomNode(name: 'laptop', online: true),
+    ]);
+    await pumpLoadedPage(tester, browserWorkspace, roomController);
+
+    expect(browserWorkspace.tabCount, 1);
+    // The loaded page is on screen, not Home.
+    expect(find.text('NODES'), findsNothing);
+
+    await tester.tap(find.byKey(const ValueKey('browser-home-button')));
+    await tester.pumpAndSettle();
+
+    // Home is showing, and no tab was added, closed, or switched.
+    expect(find.text('NODES'), findsOneWidget);
+    expect(browserWorkspace.tabCount, 1);
+    expect(browserWorkspace.activeTab!.url, 'http://box.tunn:3000');
+    expect(factory.last.loads, ['http://box.tunn:3000']);
+
+    await tester.tap(find.byKey(const ValueKey('browser-home-button')));
+    await tester.pumpAndSettle();
+
+    // Toggling back returns to the same page, again with no extra tab.
+    expect(find.text('NODES'), findsNothing);
+    expect(browserWorkspace.tabCount, 1);
+    expect(browserWorkspace.activeTab!.url, 'http://box.tunn:3000');
+  });
+
+  testWidgets('the home shows an APPS grid and opens a saved App',
+      (tester) async {
+    final storage = BrowserStorageRepository(MemoryKvStore());
+    await storage.saveApps([
+      WebAppEntry(
+        id: 'ovis',
+        name: 'Ovis',
+        startUrl: 'http://laptop.tunn:7317',
+        standalone: true,
+        createdAt: DateTime.utc(2026),
+      ),
+    ]);
+    final browserWorkspace = workspace(storage: storage);
+    await browserWorkspace.loadPersisted();
+    await browserWorkspace.ensureProxy();
+    final roomController = await room(const []);
+
+    await tester.pumpWidget(wrap(browserWorkspace, roomController));
+    await tester.pumpAndSettle();
+
+    expect(find.text('APPS'), findsOneWidget);
+    expect(find.byKey(const ValueKey('home-apps-grid')), findsOneWidget);
+    expect(find.byKey(const ValueKey('app-tile-ovis')), findsOneWidget);
+    expect(find.text('Ovis'), findsOneWidget);
+
+    // Tapping the App navigates to its start URL and launches standalone.
+    await tester.tap(find.byKey(const ValueKey('app-tile-ovis')));
+    await tester.pumpAndSettle();
+
+    expect(factory.last.loads, ['http://laptop.tunn:7317']);
+    expect(browserWorkspace.activeStandalone, isTrue);
+    expect(find.byKey(const ValueKey('standalone-pill')), findsOneWidget);
+  });
+
+  testWidgets('the page-actions Add App sheet is prefilled from the manifest',
+      (tester) async {
+    final browserWorkspace = workspace();
+    await browserWorkspace.ensureProxy();
+    final roomController = await room(const []);
+    await pumpLoadedPage(tester, browserWorkspace, roomController);
+
+    factory.last.emitDetectedManifest(
+      const DetectedWebAppManifest(
+        name: 'Ovis Dashboard',
+        shortName: 'Ovis',
+        startUrl: 'http://box.tunn:3000/ovis',
+        display: 'standalone',
+        themeColor: '#0f766e',
+      ),
+    );
+    await tester.pump();
+
+    await tester.tap(find.byTooltip('More'));
+    await tester.pumpAndSettle();
+
+    // The row is badged with the detected manifest's short name.
+    expect(find.text('Add App'), findsOneWidget);
+    expect(find.text('Detected: Ovis'), findsOneWidget);
+
+    await tester.tap(find.text('Add App'));
+    await tester.pumpAndSettle();
+
+    // The sheet is prefilled with the manifest's values.
+    String fieldText(String key) => tester
+        .widget<TextField>(find.byKey(ValueKey(key)))
+        .controller!
+        .text;
+    expect(fieldText('add-app-name'), 'Ovis');
+    expect(fieldText('add-app-url'), 'http://box.tunn:3000/ovis');
+    expect(
+      tester
+          .widget<SwitchListTile>(
+            find.byKey(const ValueKey('add-app-standalone')),
+          )
+          .value,
+      isTrue,
+    );
+
+    await tester.tap(find.byKey(const ValueKey('add-app-save')));
+    await tester.pumpAndSettle();
+
+    expect(browserWorkspace.apps, hasLength(1));
+    expect(browserWorkspace.apps.single.name, 'Ovis');
+    expect(browserWorkspace.apps.single.startUrl, 'http://box.tunn:3000/ovis');
+    expect(browserWorkspace.apps.single.standalone, isTrue);
+
+    // The current page now belongs to a saved App, so the row reads `App saved`.
+    await tester.tap(find.byTooltip('More'));
+    await tester.pumpAndSettle();
+    expect(find.text('App saved'), findsOneWidget);
+    expect(find.text('Add App'), findsNothing);
+  });
+
+  testWidgets('Standalone mode hides the chrome and keeps the exit pill',
+      (tester) async {
+    final browserWorkspace = workspace();
+    await browserWorkspace.ensureProxy();
+    final roomController = await room(const []);
+    await pumpLoadedPage(tester, browserWorkspace, roomController);
+
+    browserWorkspace.setStandalone(true);
+    await tester.pumpAndSettle();
+
+    // The whole browser chrome is gone; only the compact pill remains.
+    expect(find.byKey(const ValueKey('browser-top-chrome')), findsNothing);
+    expect(find.byKey(const ValueKey('browser-bottom-chrome')), findsNothing);
+    expect(find.byKey(const ValueKey('address-display')), findsNothing);
+    final pill = find.byKey(const ValueKey('standalone-pill'));
+    expect(pill, findsOneWidget);
+
+    // Reload works from the pill.
+    await tester.tap(find.byKey(const ValueKey('standalone-reload')));
+    await tester.pump();
+    expect(factory.last.reloads, 1);
+
+    // `Show browser bar` restores the chrome and drops the pill.
+    await tester.tap(find.byKey(const ValueKey('standalone-show-bars')));
+    await tester.pumpAndSettle();
+    expect(find.byKey(const ValueKey('standalone-pill')), findsNothing);
+    expect(find.byKey(const ValueKey('browser-top-chrome')), findsOneWidget);
+    expect(find.byKey(const ValueKey('browser-bottom-chrome')), findsOneWidget);
+  });
+
+  testWidgets('the standalone pill can return to Home', (tester) async {
+    final browserWorkspace = workspace();
+    await browserWorkspace.ensureProxy();
+    final roomController = await room(const [
+      RoomNode(name: 'laptop', online: true),
+    ]);
+    await pumpLoadedPage(tester, browserWorkspace, roomController);
+
+    browserWorkspace.setStandalone(true);
+    await tester.pumpAndSettle();
+    expect(find.byKey(const ValueKey('standalone-pill')), findsOneWidget);
+
+    await tester.tap(find.byKey(const ValueKey('standalone-home')));
+    await tester.pumpAndSettle();
+
+    expect(find.byKey(const ValueKey('standalone-pill')), findsNothing);
+    expect(browserWorkspace.activeStandalone, isFalse);
+    expect(find.text('NODES'), findsOneWidget);
+    expect(browserWorkspace.tabCount, 1);
   });
 }
