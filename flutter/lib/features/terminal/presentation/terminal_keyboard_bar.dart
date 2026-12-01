@@ -97,10 +97,11 @@ class _TerminalKeyboardBarState extends State<TerminalKeyboardBar> {
     // are a fixed height, centred with this inset above and below.
     final inset = ((rowHeight - _keyHeight) / 2).clamp(4.0, 16.0);
     // The configured rows stay the source of the key set, but the bar owns the
-    // layout. The main row is the same in both states — so expanding never
-    // moves a key the thumb already knows — and the drawer only adds the shell
-    // symbols on a row above it plus the arrows as one inverted-T pad in the
-    // right-hand dock.
+    // layout. Collapsed, one row holds every non-arrow, non-symbol key in the
+    // configured order. Expanded, the drawer splits that set across two rows:
+    // the primary keys (Esc, Tab) lift onto the top row beside the shell
+    // symbols, the rest stay on the bottom row, and the arrows form one
+    // inverted-T pad in the right-hand dock.
     final items = _mergedItems();
     final arrows = [
       for (final item in items)
@@ -109,6 +110,14 @@ class _TerminalKeyboardBarState extends State<TerminalKeyboardBar> {
     final main = [
       for (final item in items)
         if (!_isArrow(item) && !_isSymbol(item)) item,
+    ];
+    final upper = [
+      for (final item in main)
+        if (_isUpperRowKey(item)) item,
+    ];
+    final lower = [
+      for (final item in main)
+        if (!_isUpperRowKey(item)) item,
     ];
     final symbols = _symbolItems(items);
 
@@ -142,30 +151,32 @@ class _TerminalKeyboardBarState extends State<TerminalKeyboardBar> {
                     crossAxisAlignment: CrossAxisAlignment.stretch,
                     children: [
                       Expanded(
-                        child: Column(
-                          mainAxisSize: MainAxisSize.min,
-                          children: [
-                            if (_expanded) ...[
-                              KeyedSubtree(
-                                key: keyboardBarSymbolsKey,
-                                child: _buildStrip(
-                                  context,
-                                  items: symbols,
-                                  safePadding: safePadding,
-                                ),
+                        child: _expanded
+                            ? _buildDrawer(
+                                context,
+                                upper: upper,
+                                symbols: symbols,
+                                lower: lower,
+                                arrows: arrows,
+                                safePadding: safePadding,
+                              )
+                            : Row(
+                                children: [
+                                  Expanded(
+                                    child: _buildStrip(
+                                      context,
+                                      children: [
+                                        for (final item in main)
+                                          _buildItem(context, item),
+                                      ],
+                                      safePadding: safePadding,
+                                    ),
+                                  ),
+                                  const SizedBox(width: _dockGap),
+                                  _buildDrawerToggle(expanded: false),
+                                ],
                               ),
-                              const SizedBox(height: _rowGap),
-                            ],
-                            _buildStrip(
-                              context,
-                              items: main,
-                              safePadding: safePadding,
-                            ),
-                          ],
-                        ),
                       ),
-                      _buildDockDivider(),
-                      _buildDock(arrows),
                       // One-tap keyboard dismissal, shown only while the soft
                       // keyboard is up so it never competes for space otherwise.
                       // Read the raw view insets: the surrounding Scaffold strips
@@ -193,47 +204,109 @@ class _TerminalKeyboardBarState extends State<TerminalKeyboardBar> {
     );
   }
 
-  /// One horizontally scrolling row of keys. It clips hard at its own edge,
-  /// right against the dock's divider, so a key that does not fit is visibly
-  /// cut by a deliberate boundary (inviting a swipe) and nothing ever fades or
-  /// sits on top of a keycap.
-  Widget _buildStrip(
+  /// The open drawer: two scrolling rows with the dock pinned over their right
+  /// end. The top row reaches in under the dock's empty top-left slot, so it
+  /// ends beside Up; the bottom row ends beside Left.
+  Widget _buildDrawer(
     BuildContext context, {
-    required List<TerminalKeyboardItem> items,
+    required List<TerminalKeyboardItem> upper,
+    required List<TerminalKeyboardItem> symbols,
+    required List<TerminalKeyboardItem> lower,
+    required List<TerminalKeyboardItem> arrows,
     required EdgeInsets safePadding,
   }) {
+    return Stack(
+      children: [
+        Column(
+          children: [
+            Padding(
+              padding: const EdgeInsets.only(
+                right: _arrowSlotWidth * 2 + _dockGap,
+              ),
+              child: _buildStrip(
+                context,
+                children: [
+                  for (final item in upper) _buildItem(context, item),
+                  KeyedSubtree(
+                    key: keyboardBarSymbolsKey,
+                    child: Row(
+                      mainAxisSize: MainAxisSize.min,
+                      children: [
+                        for (final item in symbols) _buildItem(context, item),
+                      ],
+                    ),
+                  ),
+                ],
+                safePadding: safePadding,
+              ),
+            ),
+            const SizedBox(height: _rowGap),
+            Padding(
+              padding: const EdgeInsets.only(
+                right: _arrowSlotWidth * 3 + _dockGap,
+              ),
+              child: _buildStrip(
+                context,
+                children: [for (final item in lower) _buildItem(context, item)],
+                safePadding: safePadding,
+              ),
+            ),
+          ],
+        ),
+        Positioned(top: 0, right: 0, bottom: 0, child: _buildDock(arrows)),
+      ],
+    );
+  }
+
+  /// One horizontally scrolling row of keys. Its right end softens into the
+  /// dock through a short scrim confined to a key-free gutter: the strip's
+  /// trailing padding equals the scrim's width, so the last key, once scrolled
+  /// to, sits fully clear of it, and only a key still sliding past the edge
+  /// (inviting a swipe) is faded.
+  Widget _buildStrip(
+    BuildContext context, {
+    required List<Widget> children,
+    required EdgeInsets safePadding,
+  }) {
+    final canvas = palette.canvasFor(brightness);
     return SizedBox(
       height: _keyHeight,
-      child: ListView(
-        scrollDirection: Axis.horizontal,
-        padding: EdgeInsets.only(left: safePadding.left + 6, right: 4),
-        children: [for (final item in items) _buildItem(context, item)],
+      child: Stack(
+        children: [
+          ListView(
+            scrollDirection: Axis.horizontal,
+            padding: EdgeInsets.only(
+              left: safePadding.left + 6,
+              right: _edgeFadeWidth,
+            ),
+            children: children,
+          ),
+          Positioned(
+            top: 0,
+            right: 0,
+            bottom: 0,
+            width: _edgeFadeWidth,
+            child: IgnorePointer(
+              child: DecoratedBox(
+                key: keyboardBarEdgeFadeKey,
+                decoration: BoxDecoration(
+                  gradient: LinearGradient(
+                    colors: [canvas.withValues(alpha: 0), canvas],
+                  ),
+                ),
+              ),
+            ),
+          ),
+        ],
       ),
     );
   }
 
-  /// The hairline between the scrolling strips and the fixed dock.
-  Widget _buildDockDivider() {
-    return Padding(
-      padding: const EdgeInsets.symmetric(horizontal: 2, vertical: 6),
-      child: SizedBox(
-        width: 1,
-        child: ColoredBox(color: palette.hairlineFor(brightness)),
-      ),
-    );
-  }
-
-  /// The fixed right-hand dock. Collapsed it holds only the drawer toggle.
-  /// Expanded it is a 3×2 grid: the toggle stays in the top-right corner (the
-  /// same column, riding the drawer's top edge) and the arrows form the
-  /// inverted-T beneath and beside it — Up directly above Down.
+  /// The fixed right-hand dock of the open drawer: a 3×2 grid with the toggle
+  /// in the top-right corner (the same column it holds while collapsed) and
+  /// the arrows as an inverted-T beneath and beside it — Up directly above
+  /// Down. Its top-left slot is empty and lets the top row pass under it.
   Widget _buildDock(List<TerminalKeyboardItem> arrows) {
-    if (!_expanded) {
-      return Align(
-        alignment: Alignment.bottomCenter,
-        child: _buildDrawerToggle(expanded: false),
-      );
-    }
     return Column(
       key: arrows.isNotEmpty ? keyboardBarArrowsKey : null,
       mainAxisSize: MainAxisSize.min,
@@ -265,16 +338,16 @@ class _TerminalKeyboardBarState extends State<TerminalKeyboardBar> {
     );
   }
 
-  /// The drawer toggle: chrome, not a keycap — a borderless muted double
-  /// chevron in an arrow-wide slot, so it never reads as a terminal key.
+  /// The drawer toggle: chrome, not a keycap — a borderless, muted disclosure
+  /// chevron, smaller than the arrow keys' glyphs and with no keycap behind
+  /// it, so it never reads as a cursor key beside the pad.
   Widget _buildDrawerToggle({required bool expanded}) {
     return KeyedSubtree(
       key: keyboardBarToggleKey,
       child: _ChromeButton(
         tooltip: expanded ? 'Collapse keys' : 'Expand keys',
-        icon: expanded
-            ? Icons.keyboard_double_arrow_down_rounded
-            : Icons.keyboard_double_arrow_up_rounded,
+        icon: expanded ? Icons.expand_more_rounded : Icons.expand_less_rounded,
+        iconSize: _toggleIconSize,
         color: palette.mutedForegroundFor(brightness),
         onPressed: () => setState(() => _expanded = !_expanded),
       ),
@@ -357,6 +430,9 @@ class _TerminalKeyboardBarState extends State<TerminalKeyboardBar> {
   bool _isArrow(TerminalKeyboardItem item) => _hasAction(item, _arrowActions);
 
   bool _isSymbol(TerminalKeyboardItem item) => _hasAction(item, _symbolActions);
+
+  bool _isUpperRowKey(TerminalKeyboardItem item) =>
+      _hasAction(item, _upperRowActions);
 
   bool _hasAction(
     TerminalKeyboardItem item,
@@ -781,12 +857,24 @@ const _iconKeyMinWidth = 44.0;
 const _textKeyMinWidth = 44.0;
 
 /// A single-glyph key (`|`, `~`, `/`) is narrower than a word key, so the
-/// whole symbol row fits beside the arrow pad on a 390pt phone.
-const _glyphKeyMinWidth = 40.0;
+/// drawer's top row shows Esc, Tab and the symbols up to `-` beside the arrow
+/// pad on a 390pt phone, with `:` at its scroll edge.
+const _glyphKeyMinWidth = 36.0;
 const _textKeyHorizontalPadding = 10.0;
 
 /// The gap between the drawer's two rows of keys.
 const _rowGap = 6.0;
+
+/// The gap between a scrolling row's right edge and the dock beside it.
+const _dockGap = 4.0;
+
+/// The width of the scrim that softens a scrolling row into the dock. Kept
+/// short and backed by an equal trailing gutter so it never washes over a key
+/// that has been scrolled fully into view.
+const _edgeFadeWidth = 14.0;
+
+/// The drawer toggle's chevron, a step smaller than an arrow key's glyph.
+const _toggleIconSize = 22.0;
 
 /// An arrow keycap's width, and its column in the pad (the keycap plus the
 /// two-point gap [_KeySurface] adds on each side), so Up lands exactly above
@@ -800,11 +888,21 @@ const keyboardBarToggleKey = Key('keyboardBarToggle');
 /// Identifies the dock's inverted-T arrow pad shown while the drawer is open.
 const keyboardBarArrowsKey = Key('keyboardBarArrows');
 
-/// Identifies the drawer's shell-symbol row.
+/// Identifies the shell-symbol group on the drawer's top row.
 const keyboardBarSymbolsKey = Key('keyboardBarSymbols');
 
+/// Identifies the scrim that softens each scrolling row into the dock.
+const keyboardBarEdgeFadeKey = Key('keyboardBarEdgeFade');
+
+/// The primary keys the open drawer lifts from the bottom row onto the top
+/// row, ahead of the shell symbols, so its two rows carry a balanced load.
+const _upperRowActions = {
+  TerminalKeyboardAction.escape,
+  TerminalKeyboardAction.tab,
+};
+
 /// The shell symbols that live on the drawer's top row instead of the
-/// scrolling strip.
+/// collapsed row.
 const _symbolActions = {
   TerminalKeyboardAction.colon,
   TerminalKeyboardAction.slash,
@@ -928,12 +1026,14 @@ class _ChromeButton extends StatelessWidget {
     required this.icon,
     required this.color,
     required this.onPressed,
+    this.iconSize = 20,
   });
 
   final String tooltip;
   final IconData icon;
   final Color color;
   final VoidCallback onPressed;
+  final double iconSize;
 
   @override
   Widget build(BuildContext context) {
@@ -945,7 +1045,7 @@ class _ChromeButton extends StatelessWidget {
         child: SizedBox(
           width: _arrowSlotWidth,
           height: _keyHeight,
-          child: Icon(icon, size: 20, color: color),
+          child: Icon(icon, size: iconSize, color: color),
         ),
       ),
     );
