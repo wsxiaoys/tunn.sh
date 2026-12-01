@@ -13,6 +13,7 @@ import (
 	"github.com/quic-go/quic-go"
 	"tunn.sh/internal/env"
 	"tunn.sh/internal/proto"
+	"tunn.sh/internal/stun"
 )
 
 // This file implements `tunn ping`: an active, non-short-circuiting diagnostic
@@ -172,8 +173,8 @@ type pinger struct {
 
 	pc     net.PacketConn
 	tr     *quic.Transport
-	stunPC *stunConn
-	stunCh chan datagram
+	stunPC *stun.ChanConn
+	stunCh chan stun.Datagram
 	// waiter signals a route's goroutine when the node's direct PunchPing
 	// arrives on the shared socket, before the relay's PunchResp returns.
 	waiter punchWaiter
@@ -198,8 +199,8 @@ func (p *pinger) run(ctx context.Context, res PingResult) (PingResult, error) {
 		_ = p.tr.Close()
 		_ = pc.Close()
 	}()
-	p.stunCh = make(chan datagram, 32)
-	p.stunPC = &stunConn{tr: p.tr, ch: p.stunCh, closed: p.closed}
+	p.stunCh = make(chan stun.Datagram, 32)
+	p.stunPC = stun.NewChanConn(p.tr.WriteTo, p.tr.Conn.LocalAddr, p.stunCh, p.closed)
 	go p.readNonQUIC(ctx)
 
 	class := ""

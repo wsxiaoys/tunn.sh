@@ -12,6 +12,7 @@ import (
 	"github.com/quic-go/quic-go"
 
 	"tunn.sh/internal/proto"
+	"tunn.sh/internal/stun"
 )
 
 // prTransport is a scripted RelayTransport for the peer-relay race tests: it
@@ -60,8 +61,8 @@ func newPeerRelayRunner(t *testing.T, cfg Config, tr RelayTransport) *runner {
 	r := &runner{cfg: cfg, transport: tr, port: "22", pc: pc, count: newCounter(), upgradeKick: make(chan struct{}, 1)}
 	r.tr = &quic.Transport{Conn: pc}
 	ctx, cancel := context.WithCancel(context.Background())
-	r.stunCh = make(chan datagram, 32)
-	r.stunPC = &stunConn{tr: r.tr, ch: r.stunCh, closed: make(chan struct{})}
+	r.stunCh = make(chan stun.Datagram, 32)
+	r.stunPC = stun.NewChanConn(r.tr.WriteTo, r.tr.Conn.LocalAddr, r.stunCh, make(chan struct{}))
 	go r.readNonQUIC(ctx)
 	t.Cleanup(func() {
 		cancel()

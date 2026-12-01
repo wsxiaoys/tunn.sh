@@ -131,8 +131,8 @@ func newTestPinger(t *testing.T, tr RelayTransport) *pinger {
 		_ = p.tr.Close()
 		_ = pc.Close()
 	})
-	p.stunCh = make(chan datagram, 8)
-	p.stunPC = &stunConn{tr: p.tr, ch: p.stunCh, closed: p.closed}
+	p.stunCh = make(chan stun.Datagram, 8)
+	p.stunPC = stun.NewChanConn(p.tr.WriteTo, p.tr.Conn.LocalAddr, p.stunCh, p.closed)
 	return p
 }
 

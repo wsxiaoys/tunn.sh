@@ -5,12 +5,9 @@ import (
 	"fmt"
 	"net"
 	"net/netip"
-	"os"
 	"strconv"
 	"sync"
 	"time"
-
-	"github.com/quic-go/quic-go"
 
 	"tunn.sh/internal/proto"
 	"tunn.sh/internal/stun"
@@ -237,59 +234,5 @@ func usableCandidates(in []proto.Candidate) []proto.Candidate {
 	}
 	return out
 }
-
-// ── demux views ─────────────────────────────────────────────────────────────
-
-// stunConn is the STUN client's view of the shared UDP socket. The raw socket
-// now belongs to quic.Transport, so reads come from the non-QUIC channel that
-// readNonQUIC fills and writes go through the transport (tr.WriteTo); this lets
-// the STUN client gather on the same NAT mapping QUIC uses without either
-// reading the other's datagrams. It satisfies stun.PacketConn.
-type stunConn struct {
-	tr     *quic.Transport
-	ch     chan directPacket
-	closed <-chan struct{}
-
-	mu       sync.Mutex
-	deadline time.Time
-}
-
-func (c *stunConn) ReadFrom(p []byte) (int, net.Addr, error) {
-	c.mu.Lock()
-	dl := c.deadline
-	c.mu.Unlock()
-	var timeout <-chan time.Time
-	if !dl.IsZero() {
-		t := time.NewTimer(time.Until(dl))
-		defer t.Stop()
-		timeout = t.C
-	}
-	select {
-	case pk := <-c.ch:
-		n := copy(p, pk.data)
-		return n, pk.addr, nil
-	case <-timeout:
-		return 0, nil, os.ErrDeadlineExceeded
-	case <-c.closed:
-		return 0, nil, net.ErrClosed
-	}
-}
-
-func (c *stunConn) WriteTo(p []byte, addr net.Addr) (int, error) { return c.tr.WriteTo(p, addr) }
-
-func (c *stunConn) Close() error { return nil } // the shared socket is closed by directLink
-
-func (c *stunConn) LocalAddr() net.Addr { return c.tr.Conn.LocalAddr() }
-
-func (c *stunConn) SetDeadline(t time.Time) error { return c.SetReadDeadline(t) }
-
-func (c *stunConn) SetReadDeadline(t time.Time) error {
-	c.mu.Lock()
-	c.deadline = t
-	c.mu.Unlock()
-	return nil
-}
-
-func (c *stunConn) SetWriteDeadline(time.Time) error { return nil }
 
 // ── in-room peer relay (rung 3) ─────────────────────────────────────────────

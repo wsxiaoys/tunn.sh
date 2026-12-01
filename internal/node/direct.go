@@ -63,12 +63,6 @@ type StunConfig struct {
 // disabled reports whether WAN STUN is turned off.
 func (c StunConfig) disabled() bool { return c.Primary == "" || c.Primary == "off" }
 
-// directPacket is one datagram the demux routed to a consumer.
-type directPacket struct {
-	data []byte
-	addr net.Addr
-}
-
 // tokenTable records the short-lived punch tokens handed to callers over the
 // relay (StreamPunch) that admit a UDP probe or a QUIC direct session. It is
 // bounded and prunes expired entries on every access, so a flood of punch
@@ -161,9 +155,9 @@ type directLink struct {
 
 	pc     net.PacketConn // the unified UDP socket
 	port   int
-	stunPC *stunConn // demultiplexed STUN view (reads non-QUIC packets; writes via quicTr)
+	stunPC *stun.ChanConn // demultiplexed STUN view (reads non-QUIC packets; writes via quicTr)
 
-	stunCh chan directPacket
+	stunCh chan stun.Datagram
 
 	quicTr *quic.Transport
 	quicLn *quic.EarlyListener
@@ -214,7 +208,7 @@ func listenDirect(srv *innerServer, log io.Writer, sc StunConfig) *directLink {
 		log:            log,
 		pc:             pc,
 		port:           port,
-		stunCh:         make(chan directPacket, 32),
+		stunCh:         make(chan stun.Datagram, 32),
 		tokens:         newTokenTable(punchTokenTTL, punchTokenMax),
 		relays:         newRelayTable(relaySlotTTL, relayMaxPairs),
 		relayIdle:      relayIdleTimeout,
@@ -231,7 +225,7 @@ func listenDirect(srv *innerServer, log io.Writer, sc StunConfig) *directLink {
 	if sc.disabled() {
 		d.nat = stun.NATDisabled
 	}
-	d.stunPC = &stunConn{tr: d.quicTr, ch: d.stunCh, closed: d.closed}
+	d.stunPC = stun.NewChanConn(d.quicTr.WriteTo, d.quicTr.Conn.LocalAddr, d.stunCh, d.closed)
 	return d
 }
 
@@ -384,7 +378,7 @@ func (d *directLink) readNonQUIC(ctx context.Context) {
 		copy(b, buf[:n])
 		switch classifyNonQUIC(b) {
 		case packetSTUN:
-			d.enqueue(d.stunCh, directPacket{data: b, addr: addr})
+			d.enqueue(d.stunCh, stun.Datagram{Data: b, Addr: addr})
 		case packetPunch:
 			d.handleProbe(b, addr)
 		}
@@ -415,7 +409,7 @@ func classifyNonQUIC(b []byte) packetClass {
 }
 
 // enqueue never blocks: a full queue drops the datagram (fine for UDP).
-func (d *directLink) enqueue(ch chan directPacket, p directPacket) {
+func (d *directLink) enqueue(ch chan stun.Datagram, p stun.Datagram) {
 	select {
 	case ch <- p:
 	default:

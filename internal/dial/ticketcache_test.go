@@ -17,6 +17,7 @@ import (
 
 	"tunn.sh/internal/diag"
 	"tunn.sh/internal/proto"
+	"tunn.sh/internal/stun"
 )
 
 // ── a rung-3 stand-in node with 0-RTT ────────────────────────────────────────
@@ -355,7 +356,7 @@ func TestPingDialCandidateUses0RTT(t *testing.T) {
 
 	cachePath := filepath.Join(t.TempDir(), "ticket.json")
 	pc := newDelayPC(mustLoopback(t), d)
-	p := &pinger{cfg: PingConfig{Log: io.Discard, TicketCachePath: cachePath}, closed: make(chan struct{}), stunCh: make(chan datagram, 8), pc: pc}
+	p := &pinger{cfg: PingConfig{Log: io.Discard, TicketCachePath: cachePath}, closed: make(chan struct{}), stunCh: make(chan stun.Datagram, 8), pc: pc}
 	p.tr = &quic.Transport{Conn: pc}
 	t.Cleanup(func() {
 		_ = p.tr.Close()
@@ -407,7 +408,7 @@ func TestUnverifiedCandidateWithCachedTicketDoesNotFalseWin0RTT(t *testing.T) {
 
 	cachePath := filepath.Join(t.TempDir(), "ticket.json")
 	pc := mustLoopback(t)
-	p := &pinger{cfg: PingConfig{Log: io.Discard, TicketCachePath: cachePath}, closed: make(chan struct{}), stunCh: make(chan datagram, 8), pc: pc}
+	p := &pinger{cfg: PingConfig{Log: io.Discard, TicketCachePath: cachePath}, closed: make(chan struct{}), stunCh: make(chan stun.Datagram, 8), pc: pc}
 	p.tr = &quic.Transport{Conn: pc}
 	t.Cleanup(func() {
 		_ = p.tr.Close()
@@ -452,7 +453,7 @@ func TestPingConsecutive0RTT(t *testing.T) {
 
 	cachePath := filepath.Join(t.TempDir(), "ticket.json")
 	pc := newDelayPC(mustLoopback(t), d)
-	p := &pinger{cfg: PingConfig{Log: io.Discard, TicketCachePath: cachePath}, closed: make(chan struct{}), stunCh: make(chan datagram, 8), pc: pc}
+	p := &pinger{cfg: PingConfig{Log: io.Discard, TicketCachePath: cachePath}, closed: make(chan struct{}), stunCh: make(chan stun.Datagram, 8), pc: pc}
 	p.tr = &quic.Transport{Conn: pc}
 	t.Cleanup(func() {
 		_ = p.tr.Close()
