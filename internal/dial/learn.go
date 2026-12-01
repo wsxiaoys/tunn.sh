@@ -5,6 +5,7 @@ import (
 	"errors"
 	"fmt"
 	"net"
+	"strings"
 	"sync"
 	"time"
 
@@ -49,8 +50,13 @@ func (r *runner) run(ctx context.Context) error {
 		// The punch succeeded, so the relay master is warm: refresh the
 		// caller's client, ssh config and skill in the background.
 		r.spawnSync()
-	}
-	if perr != nil {
+	} else if definitiveRefusal(perr) {
+		// The server refused the target outright (unknown/offline/denied): the
+		// relay fallback (`ssh -W` to the same relay) would reject it
+		// identically, so surface the server's own message at once instead of
+		// spending a second relay round trip on a path that cannot work.
+		return perr
+	} else {
 		r.dbg("punch: %v (using the relay)", perr)
 	}
 	// Resume mode is opt-in per node (its punch names the capability) and per
@@ -94,6 +100,38 @@ func (r *runner) learn(ctx context.Context) (peer, error) {
 		return r.cfg.learnPeer(ctx)
 	}
 	return r.learnPeer(ctx)
+}
+
+// definitiveRefusals are the server messages that mean the target is refused no
+// matter which path the caller takes, so `ssh -W` to the same relay would only
+// repeat them. Each is a substring of the relay's own stderr line (the full
+// message is `tunn.sh: <text>`).
+var definitiveRefusals = []string{
+	"no node ",          // unknown node, with the fuzzy "did you mean ...?"
+	"unknown node",      // the same target, as the server words it today
+	"is offline",        // node is offline / <host>: node is offline
+	"permission denied", // not in a room, or not allowed to reach the node
+	"not in a room",
+	"browser device", // a browser-device key only works in the web app
+	"unknown target", // the target is not a node name at all
+}
+
+// definitiveRefusal reports whether err is a server refusal the relay fallback
+// (`ssh -W` to the same relay) would reject identically, so the dial can surface
+// it at once instead of spending a second relay round trip. A transport
+// failure, a timeout, a canceled context, or an old server without `punch` is
+// NOT a refusal: those still fall back to the relay.
+func definitiveRefusal(err error) bool {
+	if err == nil {
+		return false
+	}
+	msg := err.Error()
+	for _, s := range definitiveRefusals {
+		if strings.Contains(msg, s) {
+			return true
+		}
+	}
+	return false
 }
 
 // bind returns the caller's local UDP socket: the shared transport for STUN,

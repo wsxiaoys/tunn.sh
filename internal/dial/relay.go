@@ -379,8 +379,8 @@ func (t *sshCLI) DialRelay(ctx context.Context) (duplex, error) {
 		return nil, err
 	}
 	cmd.Stdout = pw
-	var errb bytes.Buffer
-	cmd.Stderr = &errb
+	errb := &syncBuffer{}
+	cmd.Stderr = errb
 	if err := cmd.Start(); err != nil {
 		_ = pr.Close()
 		_ = pw.Close()
@@ -390,8 +390,12 @@ func (t *sshCLI) DialRelay(ctx context.Context) (duplex, error) {
 	// exits (the child holds its own dup of the descriptor).
 	_ = pw.Close()
 	// Always reap the child so a killed loser does not linger as a zombie for
-	// the lifetime of a long-lived direct session.
-	go func() { _ = cmd.Wait() }()
+	// the lifetime of a long-lived direct session. waited is closed once the
+	// reaper returns, i.e. once the child's stderr has been fully copied: the
+	// readiness failure below waits on it so the server's refusal line is
+	// flushed into errb before we read it.
+	waited := make(chan struct{})
+	go func() { _ = cmd.Wait(); close(waited) }()
 	p := &process{cmd: cmd}
 	br := bufio.NewReader(pr)
 	if !t.resumeFallback {
@@ -399,6 +403,17 @@ func (t *sshCLI) DialRelay(ctx context.Context) (duplex, error) {
 		if _, err := br.Peek(1); err != nil {
 			p.Kill()
 			_ = pr.Close()
+			// The path never became ready: `ssh -W` (or the relay behind it)
+			// refused. Reap the child so its stderr is fully copied, then
+			// surface that server/ssh message instead of a bare io.EOF — the
+			// relay already said exactly why (unknown/offline/denied target).
+			select {
+			case <-waited:
+			case <-time.After(relayStderrGrace):
+			}
+			if msg := strings.TrimSpace(errb.String()); msg != "" {
+				return nil, errors.New(msg)
+			}
 			return nil, err
 		}
 		_ = pr.SetReadDeadline(time.Time{})

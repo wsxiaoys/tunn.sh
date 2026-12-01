@@ -24,6 +24,20 @@ func exitFakeSSH(t *testing.T, payload string) string {
 	return ssh
 }
 
+// stderrFakeSSH writes a stand-in ssh that prints msg to stderr and exits 1 with
+// no stdout — the shape of a refused `ssh -W` (an unknown/offline/denied target),
+// whose only useful output is the server's own line.
+func stderrFakeSSH(t *testing.T, msg string) string {
+	t.Helper()
+	dir := t.TempDir()
+	ssh := filepath.Join(dir, "ssh")
+	body := "#!/bin/sh\nprintf '%s\\n' " + shQuote(msg) + " >&2\nexit 1\n"
+	if err := os.WriteFile(ssh, []byte(body), 0o755); err != nil {
+		t.Fatal(err)
+	}
+	return ssh
+}
+
 // drain bounds the read so a hang (a stream that never reaches EOF) fails the
 // test instead of blocking the whole package run.
 func drain(t *testing.T, r io.Reader, d time.Duration) (string, error) {
@@ -106,5 +120,30 @@ func TestDialDiagSurvivesEarlyChildExit(t *testing.T) {
 	}
 	if got != payload {
 		t.Fatalf("read %q, want %q", got, payload)
+	}
+}
+
+// TestDialRelaySurfacesStderrOnReadinessEOF pins that a refused `ssh -W` — the
+// child writes the relay's message to stderr and exits before its stdout ever
+// speaks — surfaces that message instead of a bare io.EOF, race-free against the
+// background reaper that copies stderr.
+func TestDialRelaySurfacesStderrOnReadinessEOF(t *testing.T) {
+	msg := `tunn.sh: unknown node "gpu2" (did you mean "gpu-2"?)`
+	ssh := stderrFakeSSH(t, msg)
+	cli := &sshCLI{sshCmd: []string{ssh}, relay: "relay", target: "tunn.sh+gpu2", port: "22"}
+
+	ctx, cancel := context.WithTimeout(context.Background(), 10*time.Second)
+	defer cancel()
+
+	rw, err := cli.DialRelay(ctx)
+	if err == nil {
+		_ = rw.Close()
+		t.Fatal("DialRelay returned nil error; want the relay's stderr message")
+	}
+	if err.Error() != msg {
+		t.Fatalf("DialRelay error = %q, want the relay's stderr %q", err.Error(), msg)
+	}
+	if rw != nil {
+		t.Fatal("DialRelay returned a stream alongside an error")
 	}
 }
