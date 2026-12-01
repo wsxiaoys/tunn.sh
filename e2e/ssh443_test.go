@@ -91,9 +91,13 @@ func TestNodeFallsBackToSSH443(t *testing.T) {
 	}
 }
 
-// TestNodeDefaultPolicyFallsBackToSSH443 is the mutation guard for the test
-// above: the success is the :443 fallback, not the harness. With the fallback
-// disabled the same node fails to reach the dead :22 and exits.
+// TestNodeNoFallbackWhenOff is the mutation guard for the test above: the
+// success is the :443 fallback, not the harness. With the fallback disabled the
+// same node cannot reach the dead :22. It must NOT come online — and, because a
+// transient failure before the first handshake is now retried (in detached
+// mode there is no supervisor to restart the node), it must also NOT exit: it
+// stays up logging its retry line. A node that came online here would mean the
+// fallback test above passed for the wrong reason.
 func TestNodeNoFallbackWhenOff(t *testing.T) {
 	m := newMesh(t)
 	dead := freePort(t)
@@ -110,20 +114,36 @@ func TestNodeNoFallbackWhenOff(t *testing.T) {
 	cmd.Stdout, cmd.Stderr = log, log
 	cmd.SysProcAttr = &syscall.SysProcAttr{Setpgid: true}
 	cmd.WaitDelay = waitGrace
-	done := make(chan error, 1)
 	if err := cmd.Start(); err != nil {
 		t.Fatal(err)
 	}
-	go func() { done <- cmd.Wait() }()
-	select {
-	case err := <-done:
-		if err == nil {
-			t.Fatalf("node connected with the fallback off (dead :22):\n%s", log.String())
-		}
-	case <-time.After(30 * time.Second):
+	exited := make(chan struct{})
+	var waitErr error
+	go func() { waitErr = cmd.Wait(); close(exited) }()
+	t.Cleanup(func() {
 		_ = syscall.Kill(-cmd.Process.Pid, syscall.SIGTERM)
-		<-done
-		t.Fatalf("node neither connected nor failed with the fallback off:\n%s", log.String())
+		select {
+		case <-exited:
+		case <-time.After(10 * time.Second):
+		}
+		if t.Failed() {
+			t.Logf("mac log:\n%s", log.String())
+		}
+	})
+
+	// It must reach the retry path (the dead :22 attempt failed and the node
+	// kept going rather than exiting) and stay alive there.
+	deadline := time.Now().Add(20 * time.Second)
+	for !strings.Contains(log.String(), "retrying in") {
+		select {
+		case <-exited:
+			t.Fatalf("node exited instead of retrying the transient initial failure (err %v):\n%s", waitErr, log.String())
+		default:
+		}
+		if time.Now().After(deadline) {
+			t.Fatalf("node never logged its initial-retry line:\n%s", log.String())
+		}
+		time.Sleep(50 * time.Millisecond)
 	}
 	if strings.Contains(log.String(), "✔") {
 		t.Fatalf("node came online with the fallback off (dead :22):\n%s", log.String())
