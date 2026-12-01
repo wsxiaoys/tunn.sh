@@ -15,15 +15,17 @@
 #   * force-load the matching slice's libtunn.a and root every symbol with
 #     -Wl,-u,<sym>, so the linker neither drops the archive nor dead-strips the
 #     functions, and *export* them (-Wl,-exported_symbols_list,
-#     ios/Runner/tunn-exports.txt) so the main executable's export trie carries
-#     them. DynamicLibrary.process() is dlsym against that trie, and -Wl,-u only
-#     keeps a symbol — for a main executable ld64 does not export it by default;
+#     ios/Runner/tunn-exports.txt) so the main executable's export trie states
+#     the set it carries. DynamicLibrary.process() is dlsym against that trie,
+#     and -Wl,-u only *roots* a symbol — the list is what pins the contract;
 #   * keep the archive's Install step from wiping them again: Xcode's Release
 #     strip style is `all`, and on a main executable that is a full `strip`
 #     after linking which empties the symbol table and the export trie. The
-#     Runner target therefore sets STRIP_STYLE = non-global. This is why only
-#     the shipped build was broken: `flutter build ios --release` never strips,
-#     so a device or simulator run resolved the engine fine.
+#     Runner target therefore sets STRIP_STYLE = non-global — measured, that is
+#     the part that fixes the archive (an unstripped device build exports the
+#     symbols even without the explicit list). This is why only the shipped
+#     build was broken: `flutter build ios --release` never strips, so a device
+#     or simulator run resolved the engine fine.
 set -eu
 
 script_dir="$(cd "$(dirname "$0")" && pwd)"
