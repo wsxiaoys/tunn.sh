@@ -5,6 +5,55 @@ import 'package:conduit/core/storage/local_kv_store.dart';
 /// How many recent URLs the Browser keeps.
 const int defaultBrowserMaxRecent = 20;
 
+/// How many open Browser tabs the workspace restores on the next launch.
+const int defaultBrowserMaxPersistedTabs = 10;
+
+/// The open Browser tabs — the tab URLs in order plus the index of the tab
+/// that was active — kept across app restarts.
+///
+/// It is a value: two sessions with the same URLs and active index compare
+/// equal, so the workspace can tell whether anything actually changed before
+/// rewriting the store.
+class BrowserTabSession {
+  const BrowserTabSession({
+    this.urls = const <String>[],
+    this.activeIndex = 0,
+  });
+
+  /// A session with no tabs open and index 0.
+  static const BrowserTabSession empty = BrowserTabSession();
+
+  /// The tab URLs, in tab order.
+  final List<String> urls;
+
+  /// The index of the active tab into [urls].
+  final int activeIndex;
+
+  /// Whether no tab is open.
+  bool get isEmpty => urls.isEmpty;
+
+  @override
+  bool operator ==(Object other) {
+    if (other is! BrowserTabSession ||
+        other.activeIndex != activeIndex ||
+        other.urls.length != urls.length) {
+      return false;
+    }
+    for (var i = 0; i < urls.length; i++) {
+      if (other.urls[i] != urls[i]) {
+        return false;
+      }
+    }
+    return true;
+  }
+
+  @override
+  int get hashCode => Object.hash(Object.hashAll(urls), activeIndex);
+
+  @override
+  String toString() => 'BrowserTabSession($urls, active: $activeIndex)';
+}
+
 /// A pinned Browser URL, kept across app restarts.
 class BrowserBookmark {
   const BrowserBookmark({
@@ -80,15 +129,20 @@ class BrowserStorageRepository {
   const BrowserStorageRepository(
     this._storage, {
     this.maxRecent = defaultBrowserMaxRecent,
+    this.maxPersistedTabs = defaultBrowserMaxPersistedTabs,
   });
 
   static const String bookmarksKey = 'tunn.browser_bookmarks.v1';
   static const String recentsKey = 'tunn.browser_recents.v1';
+  static const String tabsKey = 'tunn.browser_tabs.v1';
 
   final KvStore _storage;
 
   /// The most recent URLs kept; older entries are dropped.
   final int maxRecent;
+
+  /// The most open tabs kept; later tabs are dropped.
+  final int maxPersistedTabs;
 
   /// The stored bookmarks, newest first, de-duplicated by URL.
   Future<List<BrowserBookmark>> loadBookmarks() async {
@@ -131,6 +185,70 @@ class BrowserStorageRepository {
     recentsKey,
     jsonEncode(recents.take(maxRecent).toList()),
   );
+
+  /// The open tabs saved for the next launch: their URLs (blank and non-string
+  /// entries dropped, capped at [maxPersistedTabs]) and the active index,
+  /// clamped into range. A missing or unreadable value loads as an empty
+  /// session rather than throwing.
+  Future<BrowserTabSession> loadTabSession() async {
+    final decoded = _decodeObject(await _storage.read(tabsKey));
+    if (decoded == null) {
+      return BrowserTabSession.empty;
+    }
+    final urls = _cleanUrls(decoded['urls']);
+    final index = decoded['activeIndex'];
+    return BrowserTabSession(
+      urls: urls,
+      activeIndex: _clampIndex(index is int ? index : 0, urls.length),
+    );
+  }
+
+  /// Saves the open [session], filtered and capped the same way the load is.
+  Future<void> saveTabSession(BrowserTabSession session) {
+    final urls = _cleanUrls(session.urls);
+    return _storage.write(
+      tabsKey,
+      jsonEncode(<String, Object?>{
+        'urls': urls,
+        'activeIndex': _clampIndex(session.activeIndex, urls.length),
+      }),
+    );
+  }
+
+  /// The non-blank string URLs in [raw], capped at [maxPersistedTabs].
+  List<String> _cleanUrls(Object? raw) {
+    final urls = <String>[];
+    if (raw is List) {
+      for (final entry in raw) {
+        if (entry is! String || entry.trim().isEmpty) {
+          continue;
+        }
+        urls.add(entry);
+        if (urls.length == maxPersistedTabs) {
+          break;
+        }
+      }
+    }
+    return urls;
+  }
+
+  /// [index] clamped into `0..length - 1`, or 0 when there are no entries.
+  static int _clampIndex(int index, int length) =>
+      length == 0 ? 0 : index.clamp(0, length - 1);
+
+  /// The decoded JSON object behind [raw], or null when it is missing, blank,
+  /// unparseable, or not an object.
+  static Map<Object?, Object?>? _decodeObject(String? raw) {
+    if (raw == null || raw.trim().isEmpty) {
+      return null;
+    }
+    try {
+      final decoded = jsonDecode(raw);
+      return decoded is Map ? decoded : null;
+    } catch (_) {
+      return null;
+    }
+  }
 
   static List<Object?> _decodeList(String? raw) {
     if (raw == null || raw.trim().isEmpty) {

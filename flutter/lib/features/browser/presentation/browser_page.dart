@@ -84,6 +84,18 @@ class _BrowserPageState extends State<BrowserPage> {
   final FocusNode _findFocus = FocusNode();
   BrowserFindResult _findResult = BrowserFindResult.none;
 
+  /// The tabs whose `NativeBrowserView` has been mounted. A restored tab's view
+  /// is built only once the tab is actually shown, so background tabs do not
+  /// spin up an idle `WKWebView`. Once mounted, a tab stays mounted across
+  /// switches (the M1 keep-alive behavior).
+  final Set<String> _mountedTabIds = <String>{};
+
+  /// Drops the ids of tabs that are no longer open.
+  void _pruneMountedTabs(List<BrowserTab> tabs) {
+    final open = <String>{for (final tab in tabs) tab.id};
+    _mountedTabIds.removeWhere((id) => !open.contains(id));
+  }
+
   @override
   void initState() {
     super.initState();
@@ -525,6 +537,13 @@ class _BrowserPageState extends State<BrowserPage> {
           );
         }
         final active = workspace.activeTab!;
+        // Mount a tab's web view only once the tab is actually shown: a restored
+        // background tab is a zero-cost placeholder until the user switches to
+        // it, so no `WKWebView` is created for it at startup.
+        _pruneMountedTabs(tabs);
+        if (active.hasPage) {
+          _mountedTabIds.add(active.id);
+        }
         final children = <Widget>[
           Positioned.fill(
             child: IndexedStack(
@@ -533,7 +552,9 @@ class _BrowserPageState extends State<BrowserPage> {
                 for (final tab in tabs)
                   KeyedSubtree(
                     key: ValueKey(tab.id),
-                    child: _tabView(tab, workspace.endpoint),
+                    child: _mountedTabIds.contains(tab.id)
+                        ? _tabView(tab, workspace.endpoint)
+                        : const SizedBox.shrink(),
                   ),
               ],
             ),
