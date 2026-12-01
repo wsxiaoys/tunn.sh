@@ -15,7 +15,7 @@ import (
 )
 
 const (
-	frameMaxW = 76
+	frameMaxW = 104
 	frameMinW = 30
 	bodyH     = 14 // fixed so header/footer don't jump between views
 	headerH   = 3
@@ -48,12 +48,14 @@ const (
 
 // bodyHeight is the body's line budget: bodyH on a compact or uninitialized
 // terminal, growing with the terminal so a tall window lists more rows, and
-// capped so the frame stays balanced on a giant monitor (see mainView).
+// capped so the frame stays balanced on a giant monitor (see mainView). The
+// cap keeps the TUI in a landscape shape on a desktop terminal — a handful of
+// list rows over the detail block — instead of a tall empty column.
 func (m Model) bodyHeight() int {
 	if m.h <= 0 {
 		return bodyH
 	}
-	return max(bodyH, min(m.h-headerH-footerH-4, 30))
+	return max(bodyH, min(m.h-headerH-footerH-4, 20))
 }
 
 // listRows is the height of the scroll pane below the table header: the body
@@ -130,10 +132,13 @@ func (m Model) mainView() string {
 	if m.mode == modePair {
 		h = max(h, lipgloss.Height(body))
 	}
-	body = clipHeight(body, h)
-	if m.h == 0 || m.h >= headerH+h+footerH+2 {
-		body = lipgloss.Place(W, h, lipgloss.Left, lipgloss.Top, body)
-	}
+	// Every view renders exactly h body lines — a short one (a zero-match
+	// filter, an empty room) is padded with blanks — so the frame height is
+	// identical whatever the mode or the filter state, and the footer never
+	// jumps. Otherwise long content (e.g. a wrapped ssh key) grows the frame
+	// and re-centers the whole screen as the selection moves.
+	body = padHeight(clipHeight(body, h), h)
+	body = lipgloss.Place(W, h, lipgloss.Left, lipgloss.Top, body)
 	body = lipgloss.NewStyle().MaxWidth(W).Render(body)
 
 	frame := lipgloss.JoinVertical(lipgloss.Left,
@@ -274,7 +279,12 @@ func (m Model) table(W int, heads []string, bases []int, n int,
 	above, below := start, max(n-(start+rows), 0)
 
 	block := make([]string, 0, budget)
-	if above > 0 {
+	switch {
+	case n == 0 && m.query != "":
+		// A filter that hides every row explains itself inside the list
+		// pane, so the body keeps its height and the footer never jumps.
+		block = append(block, lipgloss.PlaceHorizontal(W-1, lipgloss.Center, m.noMatch()))
+	case above > 0:
 		block = append(block, t.Muted.Render(fmt.Sprintf("  … %d above", above)))
 	}
 	for i := start; i < min(start+rows, n); i++ {
@@ -406,10 +416,7 @@ const emptyHint = "Your keys reach every node. Peers reach shared nodes only."
 func (m Model) nodesView(W int) string {
 	t := m.theme
 	rows := m.rows()
-	if len(rows) == 0 {
-		if m.query != "" {
-			return m.noMatch()
-		}
+	if len(rows) == 0 && m.query == "" {
 		// The invite and add dialogs show the commands, so the empty view
 		// only says which key opens them.
 		lines := []string{t.Bold.Render("No nodes yet."), ""}
@@ -465,17 +472,27 @@ func (m Model) nodeDetail(mem store.Member, W int) string {
 	if on && n.Shell != "" {
 		lines = append(lines, row("shell", t.Text.Render(truncate(n.Shell, W-10))))
 	}
-	// The edge that holds the tunnel and its NAT class; either may be empty on
-	// a local mesh, and the row is omitted when both are.
-	if on && (n.Region != "" || n.NAT != "") {
-		val := n.Region
+	// The edge that holds the tunnel, its NAT class and how long the node has
+	// been up — matching `ssh tunn.sh info`'s `region · nat · up <dur>` cell.
+	// Each part is optional (a local mesh reports no edge), and the row is
+	// omitted when the node reported none of them.
+	if on {
+		var parts []string
 		switch {
-		case n.Region != "" && n.NAT != "":
-			val = n.Region + " · " + n.NAT
-		case n.Region == "":
-			val = "nat: " + n.NAT
+		case n.Region != "":
+			parts = append(parts, n.Region)
+			if n.NAT != "" {
+				parts = append(parts, n.NAT)
+			}
+		case n.NAT != "":
+			parts = append(parts, "nat: "+n.NAT)
 		}
-		lines = append(lines, row("edge", t.Text.Render(val)))
+		if !n.Since.IsZero() {
+			parts = append(parts, "up "+upDur(m.now.Sub(n.Since)))
+		}
+		if len(parts) > 0 {
+			lines = append(lines, row("edge", t.Text.Render(strings.Join(parts, " · "))))
+		}
 	}
 	lines = append(lines, m.keyLine("key", mem.Key, W))
 	return strings.Join(lines, "\n")
@@ -494,9 +511,6 @@ func (m Model) keyLine(label, key string, W int) string {
 func (m Model) devicesView(W int) string {
 	t := m.theme
 	rows := m.rows()
-	if len(rows) == 0 && m.query != "" {
-		return m.noMatch()
-	}
 	cells := func(i int) ([]string, bool) {
 		mem := rows[i]
 		if mem.Device {
@@ -566,6 +580,21 @@ func ago(d time.Duration) string {
 		return fmt.Sprintf("%dh ago", int(d.Hours()))
 	}
 	return fmt.Sprintf("%dd ago", int(d.Hours()/24))
+}
+
+// upDur renders a node's uptime tersely, matching `ssh tunn.sh info`'s net
+// cell: sub-minute as `<1m`, then whole minutes under an hour, whole hours
+// under two days, and whole days beyond that.
+func upDur(d time.Duration) string {
+	switch {
+	case d < time.Minute:
+		return "<1m"
+	case d < time.Hour:
+		return fmt.Sprintf("%dm", int(d.Minutes()))
+	case d < 48*time.Hour:
+		return fmt.Sprintf("%dh", int(d.Hours()))
+	}
+	return fmt.Sprintf("%dd", int(d.Hours()/24))
 }
 
 // filterBar is the "/" filter's search line: the live input while typing, a
