@@ -30,9 +30,10 @@ import (
 // Two halves live here:
 //
 //   - the caller half (signalRequest), used by sshCLI.Resolve / StartPunch /
-//     Relay: it dials $runtimeDir/signal-<hash>.sock and, when no proxy is warm,
-//     spawns a detached `tunn _signal` under $runtimeDir/signal-<hash>.lock, then
-//     issues one NDJSON SignalReq and reads its SignalResp.
+//     Relay: it dials $runtimeDir/signal-<identity-hash>.sock and, when no proxy
+//     is warm, spawns a detached `tunn _signal` under
+//     $runtimeDir/signal-<identity-hash>.lock, then issues one NDJSON SignalReq
+//     and reads its SignalResp.
 //   - the proxy half (RunSignalProxy, serveSignalMux), run as `tunn _signal`: it
 //     listens on the Unix socket immediately, keeps one `ssh -T <relay> signal`
 //     child open, and multiplexes every local caller's requests onto that one
@@ -40,6 +41,19 @@ import (
 //     id. On upstream EOF, per-request failure or an idle timeout it fails
 //     in-flight requests with proto.SignalUnavailable, removes the socket and
 //     exits, so the next call transparently respawns a fresh stream.
+//
+// The hash is the *identity key* (signalKey): the relay plus the ssh command
+// prefix, $HOME and the agent socket — the inputs that decide which principal
+// the upstream `ssh <relay> signal` authenticates as. One authenticated stream
+// must never be shared by two identities of the same uid, so the socket and its
+// lock are named by that key, not by the relay alone.
+//
+// Upgrade note: a client of this build computes a name that includes the
+// identity, so it never dials the legacy relay-only socket a still-running proxy
+// from an older build is listening on; that proxy is simply unreferenced, and it
+// idles out (SignalIdleDefault) or exits on upstream EOF. Nothing unlinks the
+// legacy name on purpose — it may still be serving an older client, and once
+// unreferenced it is harmless.
 
 const (
 	// SignalIdleDefault is how long an idle signal proxy stays up before it
@@ -59,20 +73,67 @@ const (
 
 // ── paths ───────────────────────────────────────────────────────────────────
 
-// signalKey is the stable 16-hex-character key of a relay string, used to name
-// its socket and lock file.
+// signalSSHCmd is the ssh command prefix the upstream `ssh <relay> signal` runs
+// with: $TUNN_SSH when set, else ["ssh"]. The caller passes it and `tunn
+// _signal` re-derives it from the same environment, so both halves key on the
+// same argv.
+func signalSSHCmd() []string {
+	if f := strings.Fields(os.Getenv("TUNN_SSH")); len(f) > 0 {
+		return f
+	}
+	return []string{"ssh"}
+}
+
+// signalIdentity is the canonical descriptor of the authenticated principal the
+// upstream `ssh <relay> signal` will run as: the relay, the ssh command prefix
+// (which carries an explicit -i / -F / -o), $HOME (which anchors ~/.ssh/config
+// and the default identity files) and the ssh-agent socket. A warm proxy is an
+// *authenticated* stream — every op funnelled onto it is performed as the
+// principal it was spawned with — so the socket must be keyed on all of these,
+// not on the relay alone. $HOME is what makes the resolved IdentityFiles part of
+// the key without shelling out to `ssh -G` (itself ambient, and a subprocess per
+// op): OpenSSH resolves its config and default keys relative to $HOME, and any
+// explicit identity override rides in the argv prefix.
+func signalIdentity(relay string, sshCmd []string) string {
+	var b strings.Builder
+	b.WriteString("relay\x00")
+	b.WriteString(relay)
+	b.WriteString("\nssh")
+	for _, a := range sshCmd {
+		b.WriteString("\x00")
+		b.WriteString(a)
+	}
+	b.WriteString("\nhome\x00")
+	b.WriteString(os.Getenv("HOME"))
+	b.WriteString("\nagent\x00")
+	b.WriteString(os.Getenv("SSH_AUTH_SOCK"))
+	return b.String()
+}
+
+// signalKey is the stable 16-hex-character key of the authenticated principal a
+// relay's warm signal proxy serves, used to name its socket and lock file. Two
+// clients of one uid that differ in ssh identity — a second $HOME, a second key
+// via TUNN_SSH, a different agent — therefore get different sockets and never
+// share one authenticated upstream; the same identity across processes gets the
+// same key, so the warm proxy is still reused. (Before this the key was
+// hex(sha256(relay)[:8]): the relay alone, so any other identity of the uid
+// silently borrowed the first client's authenticated stream.)
 func signalKey(relay string) string {
-	sum := sha256.Sum256([]byte(relay))
+	sum := sha256.Sum256([]byte(signalIdentity(relay, signalSSHCmd())))
 	return hex.EncodeToString(sum[:8])
 }
 
-// signalSocketPath is the Unix socket a relay's signal proxy listens on, inside
-// runtimeDir().
+// signalSocketPath is the Unix socket a relay's signal proxy listens on for one
+// authenticated principal, inside runtimeDir(). The name changes with the key,
+// so a client never dials a proxy keyed to a different identity — including a
+// proxy left over from an older binary under the old (relay-only) name.
 func signalSocketPath(relay string) string {
 	return filepath.Join(runtimeDir(), "signal-"+signalKey(relay)+".sock")
 }
 
-// signalLockPath is the spawn lock guarding one relay's signal proxy.
+// signalLockPath is the spawn lock guarding one authenticated principal's signal
+// proxy (keyed exactly as the socket, so two identities never serialize on one
+// lock).
 func signalLockPath(relay string) string {
 	return filepath.Join(runtimeDir(), "signal-"+signalKey(relay)+".lock")
 }
@@ -293,6 +354,14 @@ func RunSignalProxy(ctx context.Context, cfg SignalProxyConfig) error {
 	}
 	if cfg.Sock == "" {
 		cfg.Sock = signalSocketPath(cfg.Relay)
+	} else if want := signalSocketPath(cfg.Relay); cfg.Sock != want {
+		// The socket name must encode the identity this proxy acts as; a name
+		// that does not would key one principal's authenticated stream to
+		// another's name. The caller always passes the name it computed from its
+		// own identity, so this only trips on a mismatched --sock. It is the
+		// connect-time guard that lets naming be the only line of defence
+		// without adding an identity frame to the wire.
+		return fmt.Errorf("signal: sock %q is not this identity's socket (%q)", cfg.Sock, want)
 	}
 	if cfg.Idle <= 0 {
 		cfg.Idle = SignalIdleDefault

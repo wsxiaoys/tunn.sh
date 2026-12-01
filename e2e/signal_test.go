@@ -7,8 +7,6 @@ package e2e
 import (
 	"bytes"
 	"context"
-	"crypto/sha256"
-	"encoding/hex"
 	"fmt"
 	"os"
 	"path/filepath"
@@ -19,11 +17,21 @@ import (
 	"tunn.sh/internal/server"
 )
 
-// signalSock is the socket path the real client uses for relay inside an
-// XDG_RUNTIME_DIR, mirroring internal/dial's naming.
-func signalSock(rt, relay string) string {
-	sum := sha256.Sum256([]byte(relay))
-	return filepath.Join(rt, "tunn.sh", "signal-"+hex.EncodeToString(sum[:8])+".sock")
+// signalSock finds the warm signal proxy's socket a client left in its runtime
+// dir rt. The socket is named signal-<identity-key>.sock, where the key is the
+// relay plus the caller's ssh identity ($HOME, ssh command prefix, agent). The
+// harness must NOT re-derive that key — it locates the socket the client
+// actually made, so it does not encode an assumption about the naming.
+func signalSock(t *testing.T, rt string) string {
+	t.Helper()
+	matches, err := filepath.Glob(filepath.Join(rt, "tunn.sh", "signal-*.sock"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	if len(matches) != 1 {
+		t.Fatalf("want exactly one warm signal socket under %s/tunn.sh, found %v", rt, matches)
+	}
+	return matches[0]
 }
 
 // runClientEnv runs the client binary (or ssh) with a caller HOME, an isolated
@@ -71,7 +79,7 @@ func TestSignalStreamReuse(t *testing.T) {
 	if first := runPing(); first.code != 0 || !strings.Contains(first.stdout, `"target"`) {
 		t.Fatalf("first tunn ping: %+v", first)
 	}
-	pingSock := signalSock(rt, pingRelay)
+	pingSock := signalSock(t, rt)
 	fi1, err := os.Stat(pingSock)
 	if err != nil {
 		t.Fatalf("warm signal socket %s missing after the first ping: %v", pingSock, err)
@@ -89,18 +97,31 @@ func TestSignalStreamReuse(t *testing.T) {
 
 	// ── two consecutive dial-ProxyCommand ssh calls ────────────────────────
 	sshBin := filepath.Join(home, "bin", "ssh")
-	dialSock := signalSock(rt, "tunn.sh")
+	// A separate runtime dir for the dial half, so it holds exactly one warm
+	// socket (the ping half's proxy is still alive in rt).
+	rtDial, err := os.MkdirTemp("", "sigrt")
+	if err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(func() { os.RemoveAll(rtDial) })
 	var firstDial, fiDial os.FileInfo
+	var dialSock string
 	for i := 0; i < 2; i++ {
 		ctx, cancel := context.WithTimeout(context.Background(), 60*time.Second)
-		res := m.runClientEnv(ctx, rt, home, sshBin, "tunn.sh+gpu", "echo signal-dial-ok")
+		res := m.runClientEnv(ctx, rtDial, home, sshBin, "tunn.sh+gpu", "echo signal-dial-ok")
 		cancel()
 		if res.code != 0 || !strings.Contains(res.stdout, "signal-dial-ok") {
 			t.Fatalf("dial ssh (round %d): %+v", i, res)
 		}
-		fiDial, err = os.Stat(dialSock)
+		sock := signalSock(t, rtDial)
+		if i == 0 {
+			dialSock = sock
+		} else if sock != dialSock {
+			t.Fatalf("the dial signal socket changed between rounds: %s -> %s", dialSock, sock)
+		}
+		fiDial, err = os.Stat(sock)
 		if err != nil {
-			t.Fatalf("dial signal socket %s missing (round %d): %v", dialSock, i, err)
+			t.Fatalf("dial signal socket %s missing (round %d): %v", sock, i, err)
 		}
 		if i == 0 {
 			firstDial = fiDial
