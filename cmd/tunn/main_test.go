@@ -6,6 +6,7 @@ import (
 	"path/filepath"
 	"strings"
 	"testing"
+	"time"
 
 	"tunn.sh/internal/node"
 )
@@ -122,12 +123,12 @@ func TestStatusStopped(t *testing.T) {
 		t.Fatalf("status exit = %d, want %d (stderr %q)", code, exitErr, errb.String())
 	}
 	got := out.String()
-	for _, want := range []string{"stopped", "mode:   none", filepath.Join(state, "daemon.log")} {
+	for _, want := range []string{"stopped", "mode:    none", filepath.Join(state, "daemon.log")} {
 		if !strings.Contains(got, want) {
 			t.Errorf("status output missing %q:\n%s", want, got)
 		}
 	}
-	if !strings.Contains(got, "binary: "+filepath.Join(filepath.Dir(state), "cache", "tunn")) {
+	if !strings.Contains(got, "binary:  "+filepath.Join(filepath.Dir(state), "cache", "tunn")) {
 		t.Errorf("status output missing the binary path:\n%s", got)
 	}
 	// Zero side effects: the state dir must not have been created.
@@ -158,8 +159,10 @@ func TestStatusJSON(t *testing.T) {
 	}
 }
 
-// The human render of a running node names the pid, mode, unit, log and binary.
-func TestWriteStatusRunning(t *testing.T) {
+// The human render of a running node with no readable status.json (an older
+// daemon or one still connecting) names the pid, mode (with its unit path), log
+// and binary.
+func TestWriteStatusRunningFallback(t *testing.T) {
 	var b strings.Builder
 	writeStatus(&b, node.DaemonStatus{
 		Running:  true,
@@ -171,14 +174,157 @@ func TestWriteStatusRunning(t *testing.T) {
 	})
 	got := b.String()
 	for _, want := range []string{
-		"running (pid 4242)",
-		"mode:   systemd",
-		"unit:   /home/u/.config/systemd/user/tunn.service",
-		"log:    /home/u/.local/state/tunn.sh/daemon.log",
-		"binary: /home/u/.cache/tunn.sh/tunn",
+		"tunn node: running (pid 4242)",
+		"mode:    systemd (/home/u/.config/systemd/user/tunn.service)",
+		"log:     /home/u/.local/state/tunn.sh/daemon.log",
+		"binary:  /home/u/.cache/tunn.sh/tunn",
 	} {
 		if !strings.Contains(got, want) {
 			t.Errorf("status output missing %q:\n%s", want, got)
+		}
+	}
+}
+
+// A connected node renders the live identity, relay, direct path, shell, mode
+// (with unit path) and uptime.
+func TestWriteStatusConnected(t *testing.T) {
+	reach := true
+	since := time.Now().Add(-(3*24*time.Hour + 4*time.Hour))
+	var b strings.Builder
+	writeStatus(&b, node.DaemonStatus{
+		Running:    true,
+		PID:        48210,
+		State:      "connected",
+		Room:       "amber-fox-42",
+		Node:       "macbook",
+		Reachable:  &reach,
+		Relay:      "tunn.sh",
+		Transport:  ":22",
+		NAT:        "cone",
+		DirectPort: 54321,
+		Candidates: 3,
+		Shell:      "herdr",
+		Since:      &since,
+		Mode:       "launchd",
+		UnitPath:   "/Users/mzh/Library/LaunchAgents/sh.tunn.client.plist",
+		LogPath:    "/Users/mzh/.local/state/tunn.sh/daemon.log",
+		Binary:     "/Users/mzh/.cache/tunn.sh/tunn",
+	})
+	got := b.String()
+	for _, want := range []string{
+		"tunn node: connected (pid 48210 · up 3d 4h)",
+		"node:    macbook · room amber-fox-42 · shared",
+		"relay:   tunn.sh (:22)",
+		"direct:  cone · udp :54321 (3 candidates)",
+		"shell:   herdr",
+		"mode:    launchd (/Users/mzh/Library/LaunchAgents/sh.tunn.client.plist)",
+	} {
+		if !strings.Contains(got, want) {
+			t.Errorf("status output missing %q:\n%s", want, got)
+		}
+	}
+}
+
+// An isolated node (Reachable false) reads "isolated", and an empty shell omits
+// the shell line entirely.
+func TestWriteStatusConnectedIsolatedNoShell(t *testing.T) {
+	reach := false
+	var b strings.Builder
+	writeStatus(&b, node.DaemonStatus{
+		Running:   true,
+		PID:       7,
+		State:     "connected",
+		Room:      "quiet-owl-1",
+		Node:      "workstation-a",
+		Reachable: &reach,
+		Relay:     "tunn.sh",
+		Transport: ":443 fallback",
+		Mode:      "detached",
+	})
+	got := b.String()
+	if !strings.Contains(got, "node:    workstation-a · room quiet-owl-1 · isolated") {
+		t.Errorf("isolated node line missing:\n%s", got)
+	}
+	if strings.Contains(got, "shell:") {
+		t.Errorf("empty shell must be omitted:\n%s", got)
+	}
+	// No NAT and no direct port: the direct line is omitted.
+	if strings.Contains(got, "direct:") {
+		t.Errorf("direct line must be omitted when NAT and port are empty:\n%s", got)
+	}
+}
+
+// A reconnecting node renders the last error, the transport it is retrying and
+// the retry delay.
+func TestWriteStatusReconnecting(t *testing.T) {
+	var b strings.Builder
+	writeStatus(&b, node.DaemonStatus{
+		Running:   true,
+		PID:       48210,
+		State:     "reconnecting",
+		Relay:     "tunn.sh",
+		Transport: ":443 fallback",
+		LastError: "ssh: exit status 255 (connection timed out)",
+		RetryIn:   "8s",
+		Mode:      "detached",
+		LogPath:   "/opt/data/.local/state/tunn.sh/daemon.log",
+		Binary:    "/opt/data/.cache/tunn.sh/tunn",
+	})
+	got := b.String()
+	for _, want := range []string{
+		"tunn node: reconnecting (pid 48210 · retrying in 8s)",
+		"error:   ssh: exit status 255 (connection timed out)",
+		"relay:   tunn.sh (:443 fallback)",
+		"mode:    detached",
+	} {
+		if !strings.Contains(got, want) {
+			t.Errorf("status output missing %q:\n%s", want, got)
+		}
+	}
+}
+
+// A stopped node reads "stopped".
+func TestWriteStatusStopped(t *testing.T) {
+	var b strings.Builder
+	writeStatus(&b, node.DaemonStatus{Running: false, Mode: "none"})
+	if got := b.String(); !strings.Contains(got, "tunn node: stopped") {
+		t.Errorf("stopped render = %q", got)
+	}
+}
+
+// --json encodes the live fields when connected, and omits them when stopped.
+func TestStatusJSONLiveFields(t *testing.T) {
+	reach := true
+	since := time.Now()
+	b, err := json.Marshal(node.DaemonStatus{
+		Running:   true,
+		PID:       48210,
+		State:     "connected",
+		Room:      "amber-fox-42",
+		Node:      "macbook",
+		Reachable: &reach,
+		Relay:     "tunn.sh",
+		Transport: ":22",
+		Since:     &since,
+	})
+	if err != nil {
+		t.Fatalf("marshal: %v", err)
+	}
+	for _, want := range []string{`"state":"connected"`, `"room":"amber-fox-42"`, `"reachable":true`, `"since":`} {
+		if !strings.Contains(string(b), want) {
+			t.Errorf("live JSON missing %q: %s", want, b)
+		}
+	}
+
+	// A stopped/not-running status omits the live fields entirely, including
+	// the pointer-backed reachable/since.
+	b, err = json.Marshal(node.DaemonStatus{Running: false, Mode: "none"})
+	if err != nil {
+		t.Fatalf("marshal: %v", err)
+	}
+	for _, absent := range []string{`"state"`, `"reachable"`, `"since"`} {
+		if strings.Contains(string(b), absent) {
+			t.Errorf("stopped JSON should omit %q: %s", absent, b)
 		}
 	}
 }

@@ -836,6 +836,97 @@ func TestDisconnectIdempotent(t *testing.T) {
 	}
 }
 
+// A live daemon (a real flock held on the pid file) plus a status.json it
+// published reads back with the full live connection state.
+func TestStatusReadsLiveState(t *testing.T) {
+	h := newDaemonHarness(t, "linux")
+	h.holdLock(t, 4242)
+	since := time.Now().Add(-time.Hour)
+	newStatusWriter(h.state).connected(liveStatus{
+		Room:       "amber-fox-42",
+		Node:       "macbook",
+		Reachable:  true,
+		Relay:      "tunn.sh",
+		Transport:  ":22",
+		NAT:        "cone",
+		DirectPort: 54321,
+		Candidates: 3,
+		Shell:      "herdr",
+		Since:      since,
+	})
+
+	st := Status(Config{CacheDir: h.cache, StateDir: h.state})
+	if !st.Running {
+		t.Fatal("running = false with a held daemon lock")
+	}
+	if st.State != "connected" {
+		t.Errorf("state = %q, want \"connected\"", st.State)
+	}
+	if st.Node != "macbook" || st.Room != "amber-fox-42" {
+		t.Errorf("identity = %q / %q", st.Node, st.Room)
+	}
+	if st.Reachable == nil || !*st.Reachable {
+		t.Errorf("reachable = %v, want true", st.Reachable)
+	}
+	if st.Relay != "tunn.sh" || st.Transport != ":22" {
+		t.Errorf("relay = %q / %q", st.Relay, st.Transport)
+	}
+	if st.NAT != "cone" || st.DirectPort != 54321 || st.Candidates != 3 {
+		t.Errorf("direct = %+v", st)
+	}
+	if st.Shell != "herdr" {
+		t.Errorf("shell = %q", st.Shell)
+	}
+	if st.Since == nil || !st.Since.Equal(since) {
+		t.Errorf("since = %v, want %v", st.Since, since)
+	}
+}
+
+// A stale status.json left by a crashed daemon must NOT be reported as live: it
+// is read only while the flock is held. Here the file exists but no lock is.
+func TestStatusIgnoresStaleLiveState(t *testing.T) {
+	h := newDaemonHarness(t, "linux")
+	if err := os.MkdirAll(h.state, 0o755); err != nil {
+		t.Fatal(err)
+	}
+	newStatusWriter(h.state).connected(liveStatus{
+		Room:      "amber-fox-42",
+		Node:      "macbook",
+		Reachable: true,
+		Relay:     "tunn.sh",
+		Transport: ":22",
+	})
+
+	st := Status(Config{CacheDir: h.cache, StateDir: h.state})
+	if st.Running {
+		t.Fatal("running = true with a stale status.json and no held lock")
+	}
+	if st.State != "" || st.Node != "" || st.Room != "" || st.Reachable != nil {
+		t.Errorf("stale live fields reported: %+v", st)
+	}
+}
+
+// Status on an existing-but-fresh state dir creates nothing: no daemon.pid and
+// no status.json.
+func TestStatusCreatesNoFiles(t *testing.T) {
+	h := newDaemonHarness(t, "linux")
+	if err := os.MkdirAll(h.state, 0o755); err != nil {
+		t.Fatal(err)
+	}
+	Status(Config{CacheDir: h.cache, StateDir: h.state})
+	entries, err := os.ReadDir(h.state)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if len(entries) != 0 {
+		names := make([]string, len(entries))
+		for i, e := range entries {
+			names[i] = e.Name()
+		}
+		t.Fatalf("Status created files in a fresh state dir: %v", names)
+	}
+}
+
 // shellUnitCases pairs each generated-unit flavor with its install path.
 var shellUnitCases = []struct {
 	goos string

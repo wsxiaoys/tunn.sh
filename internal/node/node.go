@@ -97,12 +97,18 @@ func Run(ctx context.Context, cfg Config) error {
 		return err
 	}
 	defer lock.release()
+	// Live runtime state: once we hold the lock we own $state/status.json and
+	// remove it on a clean exit, so a stopped daemon leaves no stale file for
+	// Status to misread (it reads the file only while the flock is held).
+	status := newStatusWriter(cfg.StateDir)
+	defer status.remove()
 	hostKey, err := loadOrCreateHostKey(cfg.StateDir)
 	if err != nil {
 		return fmt.Errorf("host key: %w", err)
 	}
 	srv := newInnerServer(hostKey, cfg.Shell)
 	srv.log = cfg.Log
+	srv.status = status
 
 	// Session resume lives for the whole process (not one relay connection), so
 	// a resumed session survives a relay reconnect. Start it before dialing.
@@ -116,6 +122,7 @@ func Run(ctx context.Context, cfg Config) error {
 	// direct candidates (relay still works).
 	direct := listenDirect(srv, cfg.Log, stunConfigFor(cfg))
 	if direct != nil {
+		direct.status = status
 		srv.direct = direct
 		defer direct.Close()
 		go direct.serve(ctx)
@@ -159,6 +166,12 @@ func Run(ctx context.Context, cfg Config) error {
 			// instead (a genuine refusal already returned above).
 			fmt.Fprintf(cfg.Log, "tunn.sh: could not connect to %s (%v); retrying in %s\n",
 				cfg.Server, err, backoff)
+			status.reconnecting(liveStatus{
+				Relay:     cfg.Server,
+				Transport: transportLabel(useFallback),
+				LastError: err.Error(),
+				RetryIn:   backoff.String(),
+			})
 			select {
 			case <-ctx.Done():
 				return nil
@@ -178,6 +191,12 @@ func Run(ctx context.Context, cfg Config) error {
 			backoff = initialBackoff
 		}
 		fmt.Fprintf(cfg.Log, "tunn.sh: disconnected (%v); reconnecting in %s\n", errOr(err, "closed"), backoff)
+		status.reconnecting(liveStatus{
+			Relay:     cfg.Server,
+			Transport: transportLabel(useFallback),
+			LastError: errOr(err, "closed"),
+			RetryIn:   backoff.String(),
+		})
 		select {
 		case <-ctx.Done():
 			return nil
@@ -332,7 +351,7 @@ func runOnce(ctx context.Context, cfg Config, srv *innerServer, direct *directLi
 
 	result := make(chan error, 1)
 	go func() {
-		result <- handshake(sess, cfg, srv, direct, connected)
+		result <- handshake(sess, cfg, srv, direct, connected, fallback)
 	}()
 
 	select {
@@ -372,7 +391,7 @@ func uploadsRoot(cfg Config) string {
 }
 
 // handshake runs the control stream and the accept loop.
-func handshake(sess *yamux.Session, cfg Config, srv *innerServer, direct *directLink, connected *bool) error {
+func handshake(sess *yamux.Session, cfg Config, srv *innerServer, direct *directLink, connected *bool, fallback bool) error {
 	st, err := sess.OpenStream()
 	if err != nil {
 		return err
@@ -407,6 +426,30 @@ func handshake(sess *yamux.Session, cfg Config, srv *innerServer, direct *direct
 	direct.setControl(ctrl)
 	defer direct.setControl(nil)
 	srv.setKeys(w.AuthorizedKeys)
+
+	// Record the live connection for `tunn status` (best-effort; the writer
+	// drops any error). The direct fields are re-refreshed later by the STUN
+	// keepalive via statusWriter.updateDirect, so a not-yet-complete first
+	// gather here just shows the port with no NAT class yet.
+	if srv.status != nil {
+		nat, port, cands := "", 0, 0
+		if direct != nil {
+			nat, port = direct.natClass(), direct.port
+			cands = len(direct.candidates())
+		}
+		srv.status.connected(liveStatus{
+			Room:       w.Room,
+			Node:       w.Name,
+			Reachable:  w.Reachable,
+			Relay:      cfg.Server,
+			Transport:  transportLabel(fallback),
+			NAT:        nat,
+			DirectPort: port,
+			Candidates: cands,
+			Shell:      cfg.Shell,
+			Since:      time.Now(),
+		})
+	}
 	// The agent skill comes from the server in the welcome and is refreshed
 	// on every connect, so it always matches the room (M12).
 	if err := installSkill(w.Skill); err != nil {

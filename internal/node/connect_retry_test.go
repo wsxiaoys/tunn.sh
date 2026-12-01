@@ -2,8 +2,10 @@ package node
 
 import (
 	"context"
+	"encoding/json"
 	"errors"
 	"io"
+	"os"
 	"strings"
 	"sync/atomic"
 	"testing"
@@ -139,5 +141,63 @@ func TestRunCancelDuringInitialBackoff(t *testing.T) {
 		}
 	case <-time.After(3 * time.Second):
 		t.Fatal("cancel during the initial-retry backoff did not return promptly (the sleep is not bounded by ctx)")
+	}
+}
+
+// TestRunPublishesLiveStatus: while Run is retrying a failed connect it publishes
+// $state/status.json as "reconnecting" (carrying the error and the retry delay),
+// and removes it on a clean exit.
+func TestRunPublishesLiveStatus(t *testing.T) {
+	t.Setenv(ssh443Env, "off")
+	swapRetrySeams(t, time.Hour, func(context.Context, Config, *innerServer, *directLink, *bool, bool) error {
+		return errors.New("dial tcp 203.0.113.7:22: connection refused")
+	})
+	dir := t.TempDir()
+	cfg := Config{
+		Server:        "tunn.sh",
+		StateDir:      dir,
+		CacheDir:      t.TempDir(),
+		StunPrimary:   "off",
+		StunSecondary: "off",
+		Log:           &lockedBuf{},
+	}
+	ctx, cancel := context.WithCancel(context.Background())
+	defer cancel()
+	done := make(chan error, 1)
+	go func() { done <- Run(ctx, cfg) }()
+
+	path := statusFilePath(dir)
+	var ls liveStatus
+	deadline := time.Now().Add(5 * time.Second)
+	for {
+		b, err := os.ReadFile(path)
+		if err == nil {
+			if jerr := json.Unmarshal(b, &ls); jerr == nil && ls.State == stateReconnecting {
+				break
+			}
+		}
+		if time.Now().After(deadline) {
+			t.Fatalf("Run never published a reconnecting status (read err %v)", err)
+		}
+		time.Sleep(2 * time.Millisecond)
+	}
+	if ls.LastError == "" || ls.RetryIn == "" {
+		t.Fatalf("reconnecting status missing error/retry: %+v", ls)
+	}
+	if ls.Relay != "tunn.sh" || ls.Transport != ":22" {
+		t.Fatalf("reconnecting relay/transport = %q / %q", ls.Relay, ls.Transport)
+	}
+
+	cancel()
+	select {
+	case err := <-done:
+		if err != nil {
+			t.Fatalf("Run returned %v after cancel, want nil", err)
+		}
+	case <-time.After(5 * time.Second):
+		t.Fatal("Run did not return after cancel")
+	}
+	if _, err := os.Stat(path); !os.IsNotExist(err) {
+		t.Fatalf("status.json not removed on a clean exit (stat err = %v)", err)
 	}
 }

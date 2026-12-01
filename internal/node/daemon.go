@@ -356,6 +356,11 @@ func daemonRunning(state string) bool {
 // its pid, which supervisor (if any) manages it, and the paths an operator
 // needs to inspect it. Mode is one of "systemd", "launchd", "detached" or
 // "none".
+//
+// When the daemon is running AND has published its live state ($state/status.json),
+// the connection fields below are filled in: State is "connected" or
+// "reconnecting", and the identity / relay / direct / error fields describe the
+// live connection. They are omitted (empty) when nothing is running.
 type DaemonStatus struct {
 	Running  bool   `json:"running"`
 	PID      int    `json:"pid"`
@@ -364,6 +369,23 @@ type DaemonStatus struct {
 	StateDir string `json:"state_dir"`
 	LogPath  string `json:"log_path"`
 	Binary   string `json:"binary"`
+
+	// Live connection state, present only while Running and status.json is
+	// readable. Reachable and Since are pointers so a false/zero value is
+	// omitted from the JSON when the daemon is not running.
+	State      string     `json:"state,omitempty"`
+	Room       string     `json:"room,omitempty"`
+	Node       string     `json:"node,omitempty"`
+	Reachable  *bool      `json:"reachable,omitempty"`
+	Relay      string     `json:"relay,omitempty"`
+	Transport  string     `json:"transport,omitempty"`
+	NAT        string     `json:"nat,omitempty"`
+	DirectPort int        `json:"direct_port,omitempty"`
+	Candidates int        `json:"candidates,omitempty"`
+	Shell      string     `json:"shell,omitempty"`
+	Since      *time.Time `json:"since,omitempty"`
+	LastError  string     `json:"last_error,omitempty"`
+	RetryIn    string     `json:"retry_in,omitempty"`
 }
 
 // Status inspects the local node installation: whether the daemon is running
@@ -391,6 +413,30 @@ func Status(cfg Config) DaemonStatus {
 	st.Running = daemonRunning(cfg.StateDir)
 	if st.Running {
 		st.PID = readPID(pidFilePath(cfg.StateDir))
+		// The live connection state is read only while the daemon actually
+		// holds the lock, so a crashed daemon's stale status.json is never
+		// reported as a live connection. A missing/unreadable file (an older
+		// daemon, or one still connecting) leaves the live fields empty and
+		// the caller falls back to the plain running summary.
+		if ls, ok := readLiveStatus(cfg.StateDir); ok {
+			st.State = ls.State
+			st.Room = ls.Room
+			st.Node = ls.Node
+			reach := ls.Reachable
+			st.Reachable = &reach
+			st.Relay = ls.Relay
+			st.Transport = ls.Transport
+			st.NAT = ls.NAT
+			st.DirectPort = ls.DirectPort
+			st.Candidates = ls.Candidates
+			st.Shell = ls.Shell
+			if !ls.Since.IsZero() {
+				since := ls.Since
+				st.Since = &since
+			}
+			st.LastError = ls.LastError
+			st.RetryIn = ls.RetryIn
+		}
 	}
 	if st.Mode == "" {
 		if st.Running || readPID(pidFilePath(cfg.StateDir)) > 0 {

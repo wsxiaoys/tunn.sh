@@ -197,6 +197,11 @@ type directLink struct {
 	prefaceTimeout time.Duration
 	stun           StunConfig
 
+	// status mirrors this listener's NAT class / UDP port / candidate count
+	// into $state/status.json so `tunn status` reflects the live direct path.
+	// nil in a bare unit-test listener.
+	status *statusWriter
+
 	// newWatch builds the netmon watcher for this listener; nil means a real
 	// netmon.Watcher. Tests inject a controllable one.
 	newWatch func() netWatch
@@ -325,6 +330,16 @@ func (d *directLink) natClass() string {
 	d.mu.Lock()
 	defer d.mu.Unlock()
 	return d.nat
+}
+
+// refreshStatus mirrors the listener's current NAT class, UDP port and
+// candidate count into $state/status.json (a no-op while no live connection is
+// recorded, or when nothing changed). Nil-safe.
+func (d *directLink) refreshStatus() {
+	if d == nil || d.status == nil {
+		return
+	}
+	d.status.updateDirect(d.natClass(), d.port, len(d.candidates()))
 }
 
 // setNAT records the NAT classification and reports whether it changed.
@@ -813,6 +828,7 @@ func (d *directLink) networkChanged(ctx context.Context) {
 		d.refreshStun(ctx, false)
 	}
 	d.publish()
+	d.refreshStatus()
 }
 
 // resolveStunPair resolves the node's primary and secondary STUN UDP addresses
@@ -864,6 +880,7 @@ func (d *directLink) refreshStun(ctx context.Context, initial bool) {
 	if changed {
 		d.publish()
 	}
+	d.refreshStatus()
 }
 
 // srflxCandidate is the server-reflexive candidate for a STUN mapping, or nil
