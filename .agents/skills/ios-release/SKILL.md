@@ -112,6 +112,40 @@ already installed under that UUID is verified against the name instead of being
 resolved by name. Both variables are operator values — unset by default, never
 committed.
 
+**No login, but the keychain still asks.** Removing the Apple-ID login does not
+remove macOS's per-key authorization, and an operator *will* be prompted unless it
+is handled once: the signing identities live in the login keychain, and the first
+time a non-interactive process uses one, macOS shows *"codesign wants to use the
+key …"* — the archive pass and the export both sign, so an attempted unattended run
+can stop on a dialog per key (observed: several prompts for a single release).
+Once, with the account that owns the keychain:
+
+```sh
+security set-key-partition-list -S apple-tool:,apple: -s ~/Library/Keychains/login.keychain-db
+```
+
+`man security` is explicit that `apple:` must be in the partition list "if you'd
+like to run /usr/bin/codesign with the key"; `-s` selects the keys that can sign.
+The alternative is Keychain Access → the key → Get Info → **Access Control** →
+**Always Allow** for `codesign`. Both widen access to those private keys — any
+process can then use them without asking — so make that trade deliberately and
+prefer it only on a dedicated release Mac.
+
+**Check that it took, from a non-interactive session** — the failure mode is a
+dialog, so a run started over `ssh` hangs instead of erroring. Sign a throwaway
+file with each identity the release uses (list them with
+`security find-identity -v -p codesigning`: one development identity for the
+archive, one distribution identity for the export):
+
+```sh
+printf 'x' > /tmp/probe
+for id in "<Apple Development: …>" "<Apple Distribution: …>"; do
+  codesign -f -s "$id" /tmp/probe && echo "no prompt: $id"
+done
+```
+
+Both lines printing means a release can run without anyone at the keyboard.
+
 ## 2. Releasing
 
 Run it on macOS with Xcode:
