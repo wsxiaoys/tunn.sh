@@ -214,7 +214,7 @@ func TestDirectQUIC0RTTSavesOneRTT(t *testing.T) {
 	tk[0] = 1
 	sim := startEarlySim(t, key, tk, true, d, echoBackend)
 
-	cachePath := filepath.Join(t.TempDir(), "tlstickets.json")
+	cachePath := filepath.Join(t.TempDir(), "ticket.json")
 	r := earlyRunner(t, d, cachePath)
 	cache := r.ticketCacheFor(pub)
 	if cache == nil {
@@ -264,7 +264,7 @@ func TestDirect0RTTDefersRouteRTT(t *testing.T) {
 	tk[0] = 3
 	sim := startEarlySim(t, key, tk, true, d, echoBackend)
 
-	cachePath := filepath.Join(t.TempDir(), "tlstickets.json")
+	cachePath := filepath.Join(t.TempDir(), "ticket.json")
 	r := earlyRunner(t, d, cachePath)
 	cache := r.ticketCacheFor(pub)
 	cand := proto.Candidate{Type: "srflx", Host: "127.0.0.1", Port: sim.port}
@@ -317,7 +317,7 @@ func TestDirectQUIC0RTTRejectedFallsBack(t *testing.T) {
 	tk2[0] = 2
 
 	simA := startEarlySim(t, key, tk1, true, d, echoBackend)
-	cachePath := filepath.Join(t.TempDir(), "tlstickets.json")
+	cachePath := filepath.Join(t.TempDir(), "ticket.json")
 	r := earlyRunner(t, d, cachePath)
 	cache := r.ticketCacheFor(pub)
 
@@ -353,7 +353,7 @@ func TestPingDialCandidateUses0RTT(t *testing.T) {
 	tk[0] = 3
 	sim := startEarlySim(t, key, tk, true, d, func(c net.Conn) { _ = diag.Serve(c) })
 
-	cachePath := filepath.Join(t.TempDir(), "tlstickets.json")
+	cachePath := filepath.Join(t.TempDir(), "ticket.json")
 	pc := newDelayPC(mustLoopback(t), d)
 	p := &pinger{cfg: PingConfig{Log: io.Discard, TicketCachePath: cachePath}, closed: make(chan struct{}), stunCh: make(chan datagram, 8), pc: pc}
 	p.tr = &quic.Transport{Conn: pc}
@@ -405,7 +405,7 @@ func TestUnverifiedCandidateWithCachedTicketDoesNotFalseWin0RTT(t *testing.T) {
 	tk[0] = 4
 	sim := startEarlySim(t, key, tk, true, 0, func(c net.Conn) { _ = diag.Serve(c) })
 
-	cachePath := filepath.Join(t.TempDir(), "tlstickets.json")
+	cachePath := filepath.Join(t.TempDir(), "ticket.json")
 	pc := mustLoopback(t)
 	p := &pinger{cfg: PingConfig{Log: io.Discard, TicketCachePath: cachePath}, closed: make(chan struct{}), stunCh: make(chan datagram, 8), pc: pc}
 	p.tr = &quic.Transport{Conn: pc}
@@ -450,7 +450,7 @@ func TestPingConsecutive0RTT(t *testing.T) {
 	tk[0] = 5
 	sim := startEarlySim(t, key, tk, true, d, func(c net.Conn) { _ = diag.Serve(c) })
 
-	cachePath := filepath.Join(t.TempDir(), "tlstickets.json")
+	cachePath := filepath.Join(t.TempDir(), "ticket.json")
 	pc := newDelayPC(mustLoopback(t), d)
 	p := &pinger{cfg: PingConfig{Log: io.Discard, TicketCachePath: cachePath}, closed: make(chan struct{}), stunCh: make(chan datagram, 8), pc: pc}
 	p.tr = &quic.Transport{Conn: pc}
@@ -570,7 +570,7 @@ func TestTicketCacheRoundTripIgnoresSessionKey(t *testing.T) {
 		t.Fatalf("ResumptionState: %v", err)
 	}
 
-	path := filepath.Join(t.TempDir(), "tlstickets.json")
+	path := filepath.Join(t.TempDir(), "ticket.json")
 	c := &ticketCache{path: path, key: ticketCacheKey(pub)}
 	c.Put("sni-a.tunn", cs)
 
@@ -619,7 +619,7 @@ func TestTicketCachePutNilPreservesTicket(t *testing.T) {
 	key := testHostKey(t)
 	pub := key.Public().(ed25519.PublicKey)
 	cs := captureSessionState(t, key, pub)
-	path := filepath.Join(t.TempDir(), "tlstickets.json")
+	path := filepath.Join(t.TempDir(), "ticket.json")
 	c := &ticketCache{path: path, key: ticketCacheKey(pub)}
 	c.Put("k", cs)
 	if _, ok := c.Get("k"); !ok {
@@ -632,7 +632,7 @@ func TestTicketCachePutNilPreservesTicket(t *testing.T) {
 }
 
 func TestTicketCacheCorruptFileDegrades(t *testing.T) {
-	path := filepath.Join(t.TempDir(), "tlstickets.json")
+	path := filepath.Join(t.TempDir(), "ticket.json")
 	if err := os.WriteFile(path, []byte("{not json"), 0o600); err != nil {
 		t.Fatal(err)
 	}
@@ -655,7 +655,7 @@ func TestTicketCacheDisabled(t *testing.T) {
 	if got == nil {
 		t.Fatal("a production-style runner must enable the cache")
 	}
-	if want := filepath.Join(dir, "tlstickets.json"); got.path != want {
+	if want := filepath.Join(dir, "ticket.json"); got.path != want {
 		t.Fatalf("cache path = %q; want %q", got.path, want)
 	}
 

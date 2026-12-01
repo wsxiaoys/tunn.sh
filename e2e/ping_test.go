@@ -297,7 +297,7 @@ func TestPingTicketPersistsAcrossConsecutiveRuns(t *testing.T) {
 	m.startNode()
 
 	home := m.callerHome("")
-	ticketPath := filepath.Join(home, ".cache", "tunn.sh", "tlstickets.json")
+	ticketPath := filepath.Join(home, ".cache", "tunn.sh", "ticket.json")
 
 	readCount := func(run int) int {
 		b, err := os.ReadFile(ticketPath)

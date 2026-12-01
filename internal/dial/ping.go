@@ -90,7 +90,7 @@ type PingConfig struct {
 	Bw            bool     // also measure bounded upload/download throughput
 	Log           io.Writer
 	// TicketCachePath overrides the TLS session-ticket cache file ("" =
-	// $TUNN_CACHE/tlstickets.json, falling back to $XDG_CACHE_HOME/tunn.sh or
+	// $TUNN_CACHE/ticket.json, falling back to $XDG_CACHE_HOME/tunn.sh or
 	// ~/.cache/tunn.sh), shared with `tunn dial` so a ping warms the tickets a
 	// later dial resumes. Tests set it to keep the cache isolated; production
 	// leaves it empty. See ticketcache.go.
