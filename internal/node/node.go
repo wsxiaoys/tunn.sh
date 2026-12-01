@@ -577,11 +577,8 @@ func handshake(sess *yamux.Session, cfg Config, srv *innerServer, direct *direct
 	}
 	fmt.Fprintf(cfg.Log, "✔ %s %s as %s  %s  %s\n", verb, w.Room, w.Name, reach, detail)
 
-	if upgradeAvailable(cfg, w.Build) && srv.idle() {
-		fmt.Fprintf(cfg.Log, "tunn.sh: the server serves a newer client (%s…); upgrading\n", sumPrefix(w.Build))
-		if err := selfUpgrade(cfg, w.Build); err != nil {
-			fmt.Fprintf(cfg.Log, "tunn.sh: upgrade: %v; will retry on the next connect\n", err)
-		}
+	if upgradeAvailable(cfg, w.Build) {
+		srv.upgradeOnWelcome(cfg, w.Build)
 	}
 
 	fatal := make(chan error, 1)
@@ -672,6 +669,35 @@ func upgradeAvailable(cfg Config, build string) bool {
 	return build != "" && build != selfBuild() && eligible(cfg.CacheDir)
 }
 
+// upgradeOnWelcome acts on a welcome advertising a newer client build. When the
+// node is idle it installs the build at once, as before; when it is busy — a
+// live inner SSH session, a web terminal, or a resumable one — it remembers the
+// build and installs it the moment the last session ends (upgradeIfIdle). The
+// remembered build is what makes an upgrade skipped at welcome happen at the end
+// of that session instead of waiting for the next relay disconnect, which may be
+// weeks away.
+//
+// The build is armed BEFORE the idle check, so a session that opens between the
+// check and the re-exec still leaves it pending for that session's own teardown
+// (the abort inside upgrade() skips the re-exec rather than dropping a live
+// session mid-flight).
+func (s *innerServer) upgradeOnWelcome(cfg Config, build string) {
+	s.mu.Lock()
+	s.pendingBuild, s.pendingCfg = build, cfg
+	s.mu.Unlock()
+
+	if !s.idle() {
+		s.logf("newer client (%s…) available; will upgrade once active sessions end", sumPrefix(build))
+		return
+	}
+	s.logf("the server serves a newer client (%s…); upgrading", sumPrefix(build))
+	if err := upgrade(cfg, build, func() bool { return !s.idle() }); err != nil {
+		s.logf("upgrade: %v; will retry on the next connect", err)
+	}
+	// Reaching here means the exec did not replace this process: the build is
+	// still armed, so the next session teardown or connect retries it.
+}
+
 // downloadClient fetches the served client and atomically replaces $cache/tunn,
 // verifying its sha256 against want. A seam for tests.
 var downloadClient = downloadSelf
@@ -744,6 +770,13 @@ func reapChildren(timeout time.Duration) {
 	}
 }
 
+// errUpgradeAborted reports that an upgrade was cancelled after the download
+// because the node stopped being idle — a session opened while the download was
+// in flight — so the re-exec was skipped and the live session is not replaced
+// mid-flight. $cache/tunn has already been updated by then; only the running
+// process keeps its old image.
+var errUpgradeAborted = errors.New("upgrade aborted: node became busy")
+
 // selfUpgrade downloads the client the server serves, verifies and atomically
 // replaces $cache/tunn, then re-execs the new binary in place (same PID). Unlike
 // a service-manager restart, syscall.Exec works under systemd, launchd, a
@@ -751,8 +784,22 @@ func reapChildren(timeout time.Duration) {
 // returns; any return is a failure to replace, and the node keeps running on the
 // old build until its next connect.
 func selfUpgrade(cfg Config, build string) error {
+	return upgrade(cfg, build, nil)
+}
+
+// upgrade downloads the client the server serves, verifies and atomically
+// replaces $cache/tunn, then re-execs the new binary in place (same PID). It is
+// selfUpgrade with an optional abort check: when abort is non-nil and reports
+// true after the download and right before the re-exec, upgrade returns
+// errUpgradeAborted instead of replacing the process image, so a session that
+// opened during the download is not dropped. The download is not repeated — only
+// the re-exec is skipped.
+func upgrade(cfg Config, build string, abort func() bool) error {
 	if err := downloadClient(context.Background(), cfg, build); err != nil {
 		return err
+	}
+	if abort != nil && abort() {
+		return errUpgradeAborted
 	}
 	// Reap the daemon's children before replacing the image: none of them
 	// survives the exec (it closes their descriptors), and a child the new image
