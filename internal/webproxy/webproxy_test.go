@@ -2,6 +2,8 @@ package webproxy
 
 import (
 	"bufio"
+	"bytes"
+	"context"
 	"errors"
 	"fmt"
 	"io"
@@ -14,6 +16,8 @@ import (
 	"sync"
 	"testing"
 	"time"
+
+	"tunn.sh/internal/netmon"
 )
 
 // --- fake backend seam ------------------------------------------------------
@@ -610,7 +614,7 @@ func TestBadGatewayPortRefused(t *testing.T) {
 	closedPort := l.Addr().(*net.TCPAddr).Port
 	l.Close()
 
-	s, _ := newTestServer(t, fakeOpts{}, time.Minute)
+	s, fs := newTestServer(t, fakeOpts{}, time.Minute)
 	resp, err := proxyClient(s).Get(fmt.Sprintf("http://laptop.tunn:%d/", closedPort))
 	if err != nil {
 		t.Fatalf("GET: %v", err)
@@ -626,6 +630,14 @@ func TestBadGatewayPortRefused(t *testing.T) {
 	}
 	if !strings.Contains(got, strconv.Itoa(closedPort)) {
 		t.Errorf("page missing port %d: %s", closedPort, got)
+	}
+	// A connection refusal is definitive: the target port is not listening, so
+	// the backend must not be evicted and the request must not be retried.
+	if n := fs.count(); n != 1 {
+		t.Errorf("connection refused spawned %d backends, want 1 (no retry)", n)
+	}
+	if p := fs.first(); p != nil && p.Killed() {
+		t.Error("connection refused evicted the backend, want it kept (no retry)")
 	}
 }
 
@@ -682,4 +694,309 @@ func startEcho(t *testing.T) string {
 		}
 	}()
 	return l.Addr().String()
+}
+
+// --- SOCKS5 target encoding -------------------------------------------------
+
+// captureSocks5Request plays the proxy side of a handshake and returns the
+// CONNECT target it was asked for, plus a success reply.
+func captureSocks5Request(c net.Conn) (atyp byte, rawAddr []byte, port int, err error) {
+	defer c.Close()
+	var greet [3]byte
+	if _, err = io.ReadFull(c, greet[:]); err != nil {
+		return
+	}
+	if _, err = c.Write([]byte{5, 0}); err != nil {
+		return
+	}
+	var req [4]byte
+	if _, err = io.ReadFull(c, req[:]); err != nil {
+		return
+	}
+	atyp = req[3]
+	switch atyp {
+	case 1:
+		rawAddr = make([]byte, 4)
+		if _, err = io.ReadFull(c, rawAddr); err != nil {
+			return
+		}
+	case 4:
+		rawAddr = make([]byte, 16)
+		if _, err = io.ReadFull(c, rawAddr); err != nil {
+			return
+		}
+	case 3:
+		var l [1]byte
+		if _, err = io.ReadFull(c, l[:]); err != nil {
+			return
+		}
+		host := make([]byte, int(l[0]))
+		if _, err = io.ReadFull(c, host); err != nil {
+			return
+		}
+		rawAddr = append([]byte{l[0]}, host...)
+	default:
+		err = fmt.Errorf("unexpected atyp %#x", atyp)
+		return
+	}
+	var pb [2]byte
+	if _, err = io.ReadFull(c, pb[:]); err != nil {
+		return
+	}
+	port = int(pb[0])<<8 | int(pb[1])
+	_, err = c.Write([]byte{5, 0, 0, 1, 0, 0, 0, 0, 0, 0})
+	return
+}
+
+func TestSocks5HandshakeTargetEncoding(t *testing.T) {
+	cases := []struct {
+		host     string
+		wantAtyp byte
+		wantAddr []byte
+	}{
+		{"localhost", 0x03, append([]byte{9}, "localhost"...)},
+		{"127.0.0.1", 0x01, []byte{127, 0, 0, 1}},
+		{"::1", 0x04, net.ParseIP("::1").To16()},
+	}
+	for _, tc := range cases {
+		t.Run(tc.host, func(t *testing.T) {
+			client, server := net.Pipe()
+			defer client.Close()
+			type res struct {
+				atyp byte
+				addr []byte
+				port int
+				err  error
+			}
+			ch := make(chan res, 1)
+			go func() {
+				a, ad, p, e := captureSocks5Request(server)
+				ch <- res{a, ad, p, e}
+			}()
+			if err := socks5Handshake(client, tc.host, 3000); err != nil {
+				t.Fatalf("socks5Handshake(%q): %v", tc.host, err)
+			}
+			r := <-ch
+			if r.err != nil {
+				t.Fatalf("proxy side: %v", r.err)
+			}
+			if r.atyp != tc.wantAtyp {
+				t.Errorf("atyp = %#x, want %#x", r.atyp, tc.wantAtyp)
+			}
+			if !bytes.Equal(r.addr, tc.wantAddr) {
+				t.Errorf("addr = %v, want %v", r.addr, tc.wantAddr)
+			}
+			if r.port != 3000 {
+				t.Errorf("port = %d, want 3000", r.port)
+			}
+		})
+	}
+}
+
+func TestSocks5DialHonorsHandshakeDeadline(t *testing.T) {
+	ln, err := net.Listen("tcp", "127.0.0.1:0")
+	if err != nil {
+		t.Fatalf("listen: %v", err)
+	}
+	defer ln.Close()
+	go func() {
+		c, err := ln.Accept()
+		if err != nil {
+			return
+		}
+		defer c.Close()
+		// Read but never answer: a half-open `ssh -N -D` child that accepts the
+		// TCP connection yet never completes the SOCKS5 negotiation.
+		_, _ = io.Copy(io.Discard, c)
+	}()
+
+	ctx, cancel := context.WithTimeout(context.Background(), 100*time.Millisecond)
+	defer cancel()
+	start := time.Now()
+	if _, err := socks5Dial(ctx, ln.Addr().String(), "localhost", 80); err == nil {
+		t.Fatal("socks5Dial returned nil error, want a handshake failure")
+	}
+	if elapsed := time.Since(start); elapsed > 2*time.Second {
+		t.Fatalf("socks5Dial took %v; it did not honor the handshake deadline", elapsed)
+	}
+}
+
+// --- netmon idle-backend flush + dead-backend retry -------------------------
+
+// fakeWatch is a controllable netWatch: the test pushes change events.
+type fakeWatch struct{ ch chan netmon.Change }
+
+func (f *fakeWatch) Start(context.Context)         {}
+func (f *fakeWatch) Stop()                         {}
+func (f *fakeWatch) Changes() <-chan netmon.Change { return f.ch }
+
+func withWebWatch(t *testing.T, fw *fakeWatch) {
+	t.Helper()
+	prev := newWebNetWatch
+	newWebNetWatch = func() netWatch { return fw }
+	t.Cleanup(func() { newWebNetWatch = prev })
+}
+
+func backendOf(s *Server, node string) *nodeBackend {
+	s.pool.mu.Lock()
+	defer s.pool.mu.Unlock()
+	return s.pool.nodes[node]
+}
+
+func backendProc(s *Server, node string) *fakeProcess {
+	b := backendOf(s, node)
+	if b == nil {
+		return nil
+	}
+	b.mu.Lock()
+	defer b.mu.Unlock()
+	fp, _ := b.proc.(*fakeProcess)
+	return fp
+}
+
+func TestNetmonFlushEvictsIdleBackendsOnly(t *testing.T) {
+	fw := &fakeWatch{ch: make(chan netmon.Change, 1)}
+	withWebWatch(t, fw)
+
+	backend := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		io.WriteString(w, "ok")
+	}))
+	defer backend.Close()
+	httpPort := portOf(t, backend.URL)
+
+	echo := startEcho(t)
+	echoPort := portOf(t, "http://"+echo)
+
+	s, _ := newTestServer(t, fakeOpts{}, time.Minute)
+
+	// One idle backend for "laptop", left idle by a plain HTTP request.
+	resp, err := proxyClient(s).Get(fmt.Sprintf("http://laptop.tunn:%d/", httpPort))
+	if err != nil {
+		t.Fatalf("GET: %v", err)
+	}
+	_, _ = io.Copy(io.Discard, resp.Body)
+	resp.Body.Close()
+
+	// One active backend for "desktop", held open by a CONNECT tunnel.
+	c, err := net.Dial("tcp", s.Addr())
+	if err != nil {
+		t.Fatalf("dial proxy: %v", err)
+	}
+	defer c.Close()
+	fmt.Fprintf(c, "CONNECT desktop.tunn:%d HTTP/1.1\r\nHost: desktop.tunn:%d\r\n\r\n", echoPort, echoPort)
+	_ = c.SetDeadline(time.Now().Add(5 * time.Second))
+	br := bufio.NewReader(c)
+	if line, err := br.ReadString('\n'); err != nil || !strings.Contains(line, "200") {
+		t.Fatalf("CONNECT status = %q err=%v, want 200", strings.TrimSpace(line), err)
+	}
+	if _, err := br.ReadString('\n'); err != nil {
+		t.Fatalf("read blank line: %v", err)
+	}
+
+	waitFor(t, 5*time.Second, func() bool { return s.poolNodeCount() == 2 })
+	laptopProc := backendProc(s, "laptop")
+	desktopProc := backendProc(s, "desktop")
+	if laptopProc == nil || desktopProc == nil {
+		t.Fatal("expected both backends pooled before the network change")
+	}
+
+	fw.ch <- netmon.Change{Reason: netmon.ReasonIface}
+
+	// The idle backend is evicted and its child killed.
+	waitFor(t, 5*time.Second, func() bool { return laptopProc.Killed() && backendOf(s, "laptop") == nil })
+	// The active backend is left untouched.
+	if desktopProc.Killed() {
+		t.Error("active backend's child was killed by a network change, want it left alone")
+	}
+	if backendOf(s, "desktop") == nil {
+		t.Error("active backend was evicted from the pool, want it left alone")
+	}
+}
+
+// deadFirstSpawner accepts connections on its first child but never speaks
+// SOCKS5 (a dead/half-open backend); later children serve properly.
+type deadFirstSpawner struct {
+	mu     sync.Mutex
+	spawns int
+	procs  []*fakeProcess
+}
+
+func (f *deadFirstSpawner) spawn(node string, socksPort int) (process, error) {
+	f.mu.Lock()
+	f.spawns++
+	n := f.spawns
+	f.mu.Unlock()
+
+	p := &fakeProcess{exit: make(chan struct{})}
+	ln, err := net.Listen("tcp", net.JoinHostPort("127.0.0.1", strconv.Itoa(socksPort)))
+	if err != nil {
+		return nil, err
+	}
+	p.ln = ln
+	handler := serveSocksConn
+	if n == 1 {
+		handler = func(c net.Conn) { _ = c.Close() }
+	}
+	go func() {
+		for {
+			c, err := ln.Accept()
+			if err != nil {
+				return
+			}
+			go handler(c)
+		}
+	}()
+	f.mu.Lock()
+	f.procs = append(f.procs, p)
+	f.mu.Unlock()
+	return p, nil
+}
+
+func (f *deadFirstSpawner) count() int {
+	f.mu.Lock()
+	defer f.mu.Unlock()
+	return f.spawns
+}
+
+func (f *deadFirstSpawner) first() *fakeProcess {
+	f.mu.Lock()
+	defer f.mu.Unlock()
+	if len(f.procs) == 0 {
+		return nil
+	}
+	return f.procs[0]
+}
+
+func TestDialEvictsDeadBackendAndRetriesOnce(t *testing.T) {
+	backend := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		io.WriteString(w, "ok")
+	}))
+	defer backend.Close()
+	port := portOf(t, backend.URL)
+
+	sp := &deadFirstSpawner{}
+	s, err := Start(Config{
+		Addr:        "127.0.0.1:0",
+		Relay:       "tunn.sh",
+		IdleTimeout: time.Minute,
+		spawn:       sp.spawn,
+	})
+	if err != nil {
+		t.Fatalf("Start: %v", err)
+	}
+	t.Cleanup(func() { _ = s.Close() })
+
+	resp, err := proxyClient(s).Get(fmt.Sprintf("http://laptop.tunn:%d/", port))
+	if err != nil {
+		t.Fatalf("GET: %v", err)
+	}
+	defer resp.Body.Close()
+	if resp.StatusCode != http.StatusOK {
+		body, _ := io.ReadAll(resp.Body)
+		t.Fatalf("status = %d, want 200 (transparent retry); body=%s", resp.StatusCode, body)
+	}
+	if n := sp.count(); n != 2 {
+		t.Errorf("spawns = %d, want 2 (dead backend evicted, retried once)", n)
+	}
+	waitFor(t, 5*time.Second, func() bool { return sp.first().Killed() })
 }
