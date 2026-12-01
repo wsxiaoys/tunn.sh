@@ -132,6 +132,58 @@ class BrowserLoadError {
   String toString() => 'BrowserLoadError($url, $code: $message)';
 }
 
+/// The result of a find-in-page request: the 1-based index of the match the web
+/// view scrolled to, and how many matches the query found in total. A query
+/// with no matches reports `0/0`.
+@immutable
+class BrowserFindResult {
+  const BrowserFindResult({
+    required this.activeMatch,
+    required this.totalMatches,
+  });
+
+  /// The 1-based index of the active match, or 0 when nothing matched.
+  final int activeMatch;
+
+  /// How many matches the query found, or 0 when nothing matched.
+  final int totalMatches;
+
+  /// The query matched nothing (or no query was run).
+  static const BrowserFindResult none = BrowserFindResult(
+    activeMatch: 0,
+    totalMatches: 0,
+  );
+
+  /// The `active/total` counter the find bar shows, e.g. `2/5`.
+  String get label => '$activeMatch/$totalMatches';
+
+  /// Reads a result out of a `findInPage` reply, or null when the reply is not
+  /// one (so a malformed native answer reads as "no matches", not a crash).
+  static BrowserFindResult? tryParse(Object? value) {
+    if (value is! Map) {
+      return null;
+    }
+    final active = value['activeMatch'];
+    final total = value['totalMatches'];
+    if (active is! int || total is! int) {
+      return null;
+    }
+    return BrowserFindResult(activeMatch: active, totalMatches: total);
+  }
+
+  @override
+  bool operator ==(Object other) =>
+      other is BrowserFindResult &&
+      other.activeMatch == activeMatch &&
+      other.totalMatches == totalMatches;
+
+  @override
+  int get hashCode => Object.hash(activeMatch, totalMatches);
+
+  @override
+  String toString() => 'BrowserFindResult($label)';
+}
+
 /// The web-view commands the Browser workspace issues and the navigation state
 /// it observes. [NativeBrowserController] is the production implementation; a
 /// widget or unit test substitutes a fake so the workspace can be exercised
@@ -165,6 +217,22 @@ abstract interface class BrowserWebViewDriver {
 
   /// Clears the last load failure, so a Retry starts from a clean slate.
   void clearError();
+
+  /// Highlights every occurrence of [query] in the page, scrolls the active
+  /// match into view, and reports it — advancing to the next match when
+  /// [forward] is true, or the previous one when false. A blank query clears
+  /// the highlights and reports [BrowserFindResult.none].
+  Future<BrowserFindResult> findInPage(String query, {bool forward = true});
+
+  /// Removes the find-in-page highlights and selection.
+  Future<void> clearFindInPage();
+
+  /// Switches the web view between the desktop and mobile content mode, and
+  /// reloads the current page so the site lays itself out again.
+  Future<void> setDesktopMode(bool enabled);
+
+  /// Clears every site's cookies, cache, and local storage.
+  Future<void> clearSiteData();
 }
 
 /// Drives one native `WKWebView` platform view and observes its navigation
@@ -247,6 +315,36 @@ class NativeBrowserController implements BrowserWebViewDriver {
   /// Clears the last load failure.
   @override
   void clearError() => error.value = null;
+
+  /// Highlights every [query] match, scrolls the active one into view, and
+  /// reports it. A no-op returning [BrowserFindResult.none] before [attach].
+  @override
+  Future<BrowserFindResult> findInPage(String query, {bool forward = true}) async {
+    final channel = _channel;
+    if (channel == null) {
+      return BrowserFindResult.none;
+    }
+    final reply = await channel.invokeMethod<Object?>('findInPage', {
+      'query': query,
+      'forward': forward,
+    });
+    return BrowserFindResult.tryParse(reply) ?? BrowserFindResult.none;
+  }
+
+  /// Removes the find-in-page highlights. A no-op before [attach].
+  @override
+  Future<void> clearFindInPage() => _invoke('clearFindInPage');
+
+  /// Switches the desktop/mobile content mode and reloads the page. A no-op
+  /// before [attach].
+  @override
+  Future<void> setDesktopMode(bool enabled) =>
+      _invoke('setDesktopMode', {'enabled': enabled});
+
+  /// Clears every site's cookies, cache, and local storage. A no-op before
+  /// [attach].
+  @override
+  Future<void> clearSiteData() => _invoke('clearSiteData');
 
   /// Releases the channel, the notifiers, and the new-tab event stream.
   void dispose() {

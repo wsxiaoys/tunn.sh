@@ -234,6 +234,107 @@ void main() {
     });
   });
 
+  group('NativeBrowserController page actions', () {
+    late NativeBrowserController controller;
+    late List<MethodCall> calls;
+    Object? findReply;
+
+    setUp(() {
+      controller = NativeBrowserController();
+      calls = <MethodCall>[];
+      findReply = null;
+    });
+
+    tearDown(() {
+      controller.dispose();
+      messenger.setMockMethodCallHandler(
+        MethodChannel(nativeBrowserChannelName(7)),
+        null,
+      );
+    });
+
+    void attachWithRecorder() {
+      messenger.setMockMethodCallHandler(
+        MethodChannel(nativeBrowserChannelName(7)),
+        (call) async {
+          calls.add(call);
+          return call.method == 'findInPage' ? findReply : null;
+        },
+      );
+      controller.attach(7);
+    }
+
+    test('findInPage sends the query and parses the native counters', () async {
+      findReply = {'activeMatch': 2, 'totalMatches': 5};
+      attachWithRecorder();
+
+      final result = await controller.findInPage('log', forward: false);
+
+      expect(calls.single.method, 'findInPage');
+      expect(calls.single.arguments, {'query': 'log', 'forward': false});
+      expect(result, const BrowserFindResult(activeMatch: 2, totalMatches: 5));
+      expect(result.label, '2/5');
+    });
+
+    test('findInPage defaults to forward and reports 0/0 for a bad reply',
+        () async {
+      findReply = 'not-a-map';
+      attachWithRecorder();
+
+      final result = await controller.findInPage('log');
+
+      expect(calls.single.arguments, {'query': 'log', 'forward': true});
+      expect(result, BrowserFindResult.none);
+    });
+
+    test('clearFindInPage, setDesktopMode and clearSiteData reach the channel',
+        () async {
+      attachWithRecorder();
+
+      await controller.clearFindInPage();
+      await controller.setDesktopMode(true);
+      await controller.clearSiteData();
+
+      expect(calls.map((call) => call.method), [
+        'clearFindInPage',
+        'setDesktopMode',
+        'clearSiteData',
+      ]);
+      expect(calls[0].arguments, isNull);
+      expect(calls[1].arguments, {'enabled': true});
+      expect(calls[2].arguments, isNull);
+    });
+
+    test('the page-action commands are inert before attach', () async {
+      expect(await controller.findInPage('log'), BrowserFindResult.none);
+      await controller.clearFindInPage();
+      await controller.setDesktopMode(true);
+      await controller.clearSiteData();
+
+      expect(calls, isEmpty);
+    });
+  });
+
+  group('BrowserFindResult parsing', () {
+    test('reads a well-formed reply', () {
+      final result = BrowserFindResult.tryParse({
+        'activeMatch': 1,
+        'totalMatches': 3,
+      });
+      expect(result, const BrowserFindResult(activeMatch: 1, totalMatches: 3));
+    });
+
+    test('rejects a malformed reply', () {
+      expect(BrowserFindResult.tryParse(null), isNull);
+      expect(BrowserFindResult.tryParse('nope'), isNull);
+      expect(BrowserFindResult.tryParse({'activeMatch': 1}), isNull);
+      expect(
+        BrowserFindResult.tryParse({'activeMatch': '1', 'totalMatches': 3}),
+        isNull,
+      );
+    });
+  });
+
   group('BrowserNavigationState/BrowserLoadError parsing', () {
     test('reads a well-formed navigation payload', () {
       final state = BrowserNavigationState.tryParse({

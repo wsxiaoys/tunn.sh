@@ -104,6 +104,11 @@ final class TunnBrowserPlatformView: NSView {
   private let channel: FlutterMethodChannel
   private var observations: [NSKeyValueObservation] = []
 
+  /// Whether this view asks sites for their desktop layout. Flips the
+  /// `preferredContentMode` of every navigation from `handle(_:)`'s
+  /// `setDesktopMode`.
+  private var desktopMode = false
+
   /// Builds the SOCKS5 `ProxyConfiguration` from the creation params, or nil
   /// when no proxy was supplied (the view then dials directly).
   private static func socksProxy(from params: [String: Any]) -> ProxyConfiguration? {
@@ -204,13 +209,205 @@ final class TunnBrowserPlatformView: NSView {
     case "stopLoading":
       webView.stopLoading()
       result(nil)
+    case "findInPage":
+      guard let args = call.arguments as? [String: Any],
+        let query = args["query"] as? String
+      else {
+        result(
+          FlutterError(
+            code: "bad-query",
+            message: "findInPage needs a {\"query\": String} argument.",
+            details: nil
+          )
+        )
+        return
+      }
+      findInPage(query: query, forward: args["forward"] as? Bool ?? true, result: result)
+    case "clearFindInPage":
+      webView.evaluateJavaScript(Self.findClearCall) { _, _ in result(nil) }
+    case "setDesktopMode":
+      desktopMode = (call.arguments as? [String: Any])?["enabled"] as? Bool ?? false
+      // Reload so the site re-renders in the new content mode.
+      if let url = webView.url {
+        webView.load(URLRequest(url: url))
+      }
+      result(nil)
+    case "clearSiteData":
+      WKWebsiteDataStore.default().removeData(
+        ofTypes: WKWebsiteDataStore.allWebsiteDataTypes(),
+        modifiedSince: .distantPast
+      ) {
+        result(nil)
+      }
     default:
       result(FlutterMethodNotImplemented)
     }
   }
+
+  /// Runs the find helper against [query], stepping [forward] or back, and
+  /// resolves `result` with `{"activeMatch": Int, "totalMatches": Int}`.
+  private func findInPage(
+    query: String,
+    forward: Bool,
+    result: @escaping FlutterResult
+  ) {
+    guard
+      let data = try? JSONSerialization.data(withJSONObject: [query, forward]),
+      let arguments = String(data: data, encoding: .utf8)
+    else {
+      result(["activeMatch": 0, "totalMatches": 0])
+      return
+    }
+    let script = "\(Self.findHelperScript)\nwindow.__tunnFind.search.apply(null, \(arguments));"
+    webView.evaluateJavaScript(script) { value, error in
+      if let error = error {
+        result(
+          FlutterError(
+            code: "find-failed",
+            message: error.localizedDescription,
+            details: nil
+          )
+        )
+        return
+      }
+      let reply = value as? [String: Any]
+      result([
+        "activeMatch": (reply?["activeMatch"] as? NSNumber)?.intValue ?? 0,
+        "totalMatches": (reply?["totalMatches"] as? NSNumber)?.intValue ?? 0,
+      ])
+    }
+  }
+
+  /// The self-contained find-in-page helper. It is idempotent: the first call
+  /// installs `window.__tunnFind` and later calls reuse it, so the match set
+  /// (and the active index) survives between the field's keystrokes. Matches are
+  /// wrapped in a highlighted `<mark>`; the active one is a warmer colour and is
+  /// scrolled into view.
+  private static let findHelperScript = """
+    (function () {
+      if (window.__tunnFind) { return; }
+      var state = { query: null, index: 0, marks: [] };
+      function paint(mark, active) {
+        mark.style.backgroundColor = active ? '#f28b44' : '#f2c744';
+        mark.style.color = '#000000';
+      }
+      function clearMarks() {
+        for (var i = 0; i < state.marks.length; i++) {
+          var mark = state.marks[i];
+          var parent = mark.parentNode;
+          if (!parent) { continue; }
+          parent.replaceChild(document.createTextNode(mark.textContent), mark);
+          parent.normalize();
+        }
+        state.marks = [];
+      }
+      function collect(query) {
+        clearMarks();
+        if (!query || !document.body) { return; }
+        var walker = document.createTreeWalker(document.body, NodeFilter.SHOW_TEXT, {
+          acceptNode: function (node) {
+            if (!node.nodeValue) { return NodeFilter.FILTER_REJECT; }
+            var name = node.parentNode ? node.parentNode.nodeName : '';
+            if (name === 'SCRIPT' || name === 'STYLE' || name === 'NOSCRIPT') {
+              return NodeFilter.FILTER_REJECT;
+            }
+            return NodeFilter.FILTER_ACCEPT;
+          }
+        });
+        var nodes = [];
+        while (walker.nextNode()) { nodes.push(walker.currentNode); }
+        var needle = query.toLowerCase();
+        for (var n = 0; n < nodes.length; n++) {
+          var node = nodes[n];
+          var text = node.nodeValue;
+          var lower = text.toLowerCase();
+          if (lower.indexOf(needle) === -1) { continue; }
+          var fragment = document.createDocumentFragment();
+          var cursor = 0;
+          while (cursor < text.length) {
+            var at = lower.indexOf(needle, cursor);
+            if (at === -1) { break; }
+            if (at > cursor) {
+              fragment.appendChild(document.createTextNode(text.slice(cursor, at)));
+            }
+            var mark = document.createElement('mark');
+            mark.className = 'tunn-find';
+            paint(mark, false);
+            mark.textContent = text.slice(at, at + needle.length);
+            fragment.appendChild(mark);
+            state.marks.push(mark);
+            cursor = at + needle.length;
+          }
+          if (cursor < text.length) {
+            fragment.appendChild(document.createTextNode(text.slice(cursor)));
+          }
+          node.parentNode.replaceChild(fragment, node);
+        }
+      }
+      function show(index) {
+        for (var i = 0; i < state.marks.length; i++) {
+          var active = i === index;
+          paint(state.marks[i], active);
+          if (active && state.marks[i].scrollIntoView) {
+            state.marks[i].scrollIntoView({ block: 'center', inline: 'nearest' });
+          }
+        }
+      }
+      window.__tunnFind = {
+        search: function (query, forward) {
+          if (state.query !== query) {
+            collect(query);
+            state.query = query;
+            state.index = 0;
+          } else if (state.marks.length === 0) {
+            collect(query);
+            state.index = 0;
+          } else {
+            state.index += forward ? 1 : -1;
+            if (state.index < 0) { state.index = state.marks.length - 1; }
+            if (state.index >= state.marks.length) { state.index = 0; }
+          }
+          var total = state.marks.length;
+          if (total === 0) {
+            state.index = 0;
+            return { activeMatch: 0, totalMatches: 0 };
+          }
+          show(state.index);
+          return { activeMatch: state.index + 1, totalMatches: total };
+        },
+        clear: function () {
+          clearMarks();
+          state.query = null;
+          state.index = 0;
+        }
+      };
+    })();
+    """
+
+  /// The call that unwraps the highlights `findHelperScript` wrapped.
+  private static let findClearCall = """
+    (function () {
+      if (window.__tunnFind) {
+        window.__tunnFind.clear();
+      }
+    })();
+    """
 }
 
 extension TunnBrowserPlatformView: WKNavigationDelegate {
+  /// Applies the tab's desktop/mobile content mode to every navigation, so a
+  /// site lays itself out for the mode the user picked. Other policies are left
+  /// to the default (allow).
+  func webView(
+    _ webView: WKWebView,
+    decidePolicyFor navigationAction: WKNavigationAction,
+    preferences: WKWebpagePreferences,
+    decisionHandler: @escaping (WKNavigationActionPolicy, WKWebpagePreferences) -> Void
+  ) {
+    preferences.preferredContentMode = desktopMode ? .desktop : .mobile
+    decisionHandler(.allow, preferences)
+  }
+
   func webView(_ webView: WKWebView, didStartProvisionalNavigation navigation: WKNavigation!) {
     emitNavigationState()
   }

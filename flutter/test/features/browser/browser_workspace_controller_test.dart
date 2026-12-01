@@ -464,4 +464,73 @@ void main() {
       expect(factory.drivers.single.stops, 1);
     });
   });
+
+  group('page actions', () {
+    test('desktop mode is per-tab: flipping one leaves the other alone',
+        () async {
+      final controller = build();
+      final first = controller.newTab(url: 'http://a.tunn:3000');
+      final second = controller.newTab(url: 'http://b.tunn:3000');
+
+      expect(first.desktopMode, isFalse);
+      expect(second.desktopMode, isFalse);
+      // The second tab is active, so the workspace reads its mode.
+      expect(controller.desktopMode, isFalse);
+
+      await first.toggleDesktopMode();
+
+      expect(first.desktopMode, isTrue);
+      expect(second.desktopMode, isFalse);
+      expect(controller.desktopMode, isFalse);
+      expect(factory.drivers[0].desktopModes, [true]);
+      expect(factory.drivers[1].desktopModes, isEmpty);
+
+      // Flipping it back reaches the first tab's driver again.
+      await first.toggleDesktopMode();
+      expect(first.desktopMode, isFalse);
+      expect(factory.drivers[0].desktopModes, [true, false]);
+    });
+
+    test('setDesktopMode only tells the driver when the mode changes', () async {
+      final controller = build();
+      final tab = controller.newTab();
+
+      await tab.setDesktopMode(false);
+      expect(factory.drivers.single.desktopModes, isEmpty);
+
+      await tab.setDesktopMode(true);
+      expect(factory.drivers.single.desktopModes, [true]);
+      expect(factory.drivers.single.desktopModes.length, 1);
+    });
+
+    test('find, clear-find and clear-site-data reach the active tab', () async {
+      final controller = build();
+      controller.newTab(url: 'http://a.tunn:3000');
+      factory.drivers.single.findResult = const BrowserFindResult(
+        activeMatch: 3,
+        totalMatches: 4,
+      );
+
+      final result = await controller.findInPage('log', forward: false);
+      await controller.clearFindInPage();
+      await controller.clearSiteData();
+
+      expect(factory.drivers.single.finds, [('log', false)]);
+      expect(result, const BrowserFindResult(activeMatch: 3, totalMatches: 4));
+      expect(factory.drivers.single.findClears, 1);
+      expect(factory.drivers.single.siteDataClears, 1);
+    });
+
+    test('the page actions are inert with no tab open', () async {
+      final controller = build();
+
+      expect(await controller.findInPage('log'), BrowserFindResult.none);
+      await controller.clearFindInPage();
+      await controller.setDesktopMode(true);
+      await controller.toggleDesktopMode();
+      await controller.clearSiteData();
+
+      expect(controller.desktopMode, isFalse);
+    });
+  });
 }

@@ -10,6 +10,7 @@ import 'package:conduit/features/browser/presentation/native_browser_view.dart';
 import 'package:conduit/features/room/domain/room_info.dart';
 import 'package:conduit/features/room/presentation/room_controller.dart';
 import 'package:flutter/material.dart';
+import 'package:flutter/services.dart';
 import 'package:flutter_test/flutter_test.dart';
 
 import '../../support/test_doubles.dart';
@@ -660,5 +661,254 @@ void main() {
     final field = tester.getRect(find.byType(TextField));
     expect(field.bottom, lessThanOrEqualTo(keyboardTop));
     expect(find.text('Custom port'), findsOneWidget);
+  });
+
+  /// Pumps the page with one loaded tab, so the page-action menu has something
+  /// to act on (`workspace.hasPage` is true and its URL is non-empty).
+  Future<void> pumpLoadedPage(
+    WidgetTester tester,
+    BrowserWorkspaceController browserWorkspace,
+    RoomController roomController,
+  ) async {
+    await tester.pumpWidget(wrap(browserWorkspace, roomController));
+    await tester.pumpAndSettle();
+    browserWorkspace.newTab(url: 'http://box.tunn:3000');
+    await tester.pump();
+    factory.last.navigation.value = navigationState(url: 'http://box.tunn:3000');
+    await tester.pump();
+  }
+
+  /// The text in the find bar's `active/total` counter.
+  String findCounter(WidgetTester tester) => tester
+      .widget<Text>(find.byKey(const ValueKey('find-in-page-counter')))
+      .data!;
+
+  final findBar = find.byKey(const ValueKey('find-in-page-bar'));
+
+  testWidgets('the overflow menu lists the four page actions', (tester) async {
+    final browserWorkspace = workspace();
+    await browserWorkspace.ensureProxy();
+    final roomController = await room(const []);
+
+    await pumpLoadedPage(tester, browserWorkspace, roomController);
+
+    expect(find.byTooltip('More'), findsOneWidget);
+    await tester.tap(find.byTooltip('More'));
+    await tester.pumpAndSettle();
+
+    expect(find.text('Copy URL'), findsOneWidget);
+    expect(find.text('Find in page'), findsOneWidget);
+    expect(find.text('Desktop site'), findsOneWidget);
+    expect(find.text('Clear site data'), findsOneWidget);
+  });
+
+  testWidgets('the page actions are disabled without a page', (tester) async {
+    final browserWorkspace = workspace();
+    await browserWorkspace.ensureProxy();
+    final roomController = await room(const []);
+
+    await tester.pumpWidget(wrap(browserWorkspace, roomController));
+    await tester.pumpAndSettle();
+
+    await tester.tap(find.byTooltip('More'));
+    await tester.pumpAndSettle();
+
+    bool enabled(String label) => tester
+        .widget<ListTile>(
+          find.ancestor(
+            of: find.text(label),
+            matching: find.byType(ListTile),
+          ),
+        )
+        .enabled;
+
+    expect(enabled('Copy URL'), isFalse);
+    expect(enabled('Find in page'), isFalse);
+    expect(enabled('Desktop site'), isFalse);
+    // Clearing site data needs no page of its own.
+    expect(enabled('Clear site data'), isTrue);
+  });
+
+  testWidgets('Copy URL puts the page URL on the clipboard', (tester) async {
+    String? copied;
+    tester.binding.defaultBinaryMessenger.setMockMethodCallHandler(
+      SystemChannels.platform,
+      (call) async {
+        if (call.method == 'Clipboard.setData') {
+          copied = (call.arguments as Map)['text'] as String?;
+        }
+        return null;
+      },
+    );
+    addTearDown(
+      () => tester.binding.defaultBinaryMessenger.setMockMethodCallHandler(
+        SystemChannels.platform,
+        null,
+      ),
+    );
+
+    final browserWorkspace = workspace();
+    await browserWorkspace.ensureProxy();
+    final roomController = await room(const []);
+    await pumpLoadedPage(tester, browserWorkspace, roomController);
+
+    await tester.tap(find.byTooltip('More'));
+    await tester.pumpAndSettle();
+    await tester.tap(find.text('Copy URL'));
+    await tester.pumpAndSettle();
+
+    expect(copied, 'http://box.tunn:3000');
+    expect(find.text('URL copied'), findsOneWidget);
+  });
+
+  testWidgets('Find in page opens the inline bar and steps the matches',
+      (tester) async {
+    final browserWorkspace = workspace();
+    await browserWorkspace.ensureProxy();
+    final roomController = await room(const []);
+    await pumpLoadedPage(tester, browserWorkspace, roomController);
+
+    expect(findBar, findsNothing);
+
+    factory.last.findResult = const BrowserFindResult(
+      activeMatch: 2,
+      totalMatches: 5,
+    );
+    await tester.tap(find.byTooltip('More'));
+    await tester.pumpAndSettle();
+    await tester.tap(find.text('Find in page'));
+    await tester.pumpAndSettle();
+
+    expect(findBar, findsOneWidget);
+    final field = find.byKey(const ValueKey('find-in-page-field'));
+    expect(field, findsOneWidget);
+
+    await tester.enterText(field, 'log');
+    await tester.pump();
+    expect(factory.last.finds, [('log', true)]);
+    expect(findCounter(tester), '2/5');
+
+    await tester.tap(find.byTooltip('Next match'));
+    await tester.pump();
+    expect(factory.last.finds.last, ('log', true));
+
+    await tester.tap(find.byTooltip('Previous match'));
+    await tester.pump();
+    expect(factory.last.finds.last, ('log', false));
+
+    await tester.tap(find.byTooltip('Close find'));
+    await tester.pumpAndSettle();
+    expect(findBar, findsNothing);
+    expect(factory.last.findClears, 1);
+  });
+
+  testWidgets('the find bar reports 0/0 and clears for an empty query',
+      (tester) async {
+    final browserWorkspace = workspace();
+    await browserWorkspace.ensureProxy();
+    final roomController = await room(const []);
+    await pumpLoadedPage(tester, browserWorkspace, roomController);
+
+    await tester.tap(find.byTooltip('More'));
+    await tester.pumpAndSettle();
+    await tester.tap(find.text('Find in page'));
+    await tester.pumpAndSettle();
+
+    expect(findCounter(tester), '0/0');
+
+    // A query that matches nothing reports 0/0 without panicking.
+    await tester.enterText(
+      find.byKey(const ValueKey('find-in-page-field')),
+      'nothing',
+    );
+    await tester.pump();
+    expect(findCounter(tester), '0/0');
+
+    // Clearing the field drops the highlights again.
+    await tester.enterText(find.byKey(const ValueKey('find-in-page-field')), '');
+    await tester.pump();
+    expect(factory.last.findClears, 1);
+  });
+
+  testWidgets('Desktop site toggles the active tab and shows its state',
+      (tester) async {
+    final browserWorkspace = workspace();
+    await browserWorkspace.ensureProxy();
+    final roomController = await room(const []);
+    await pumpLoadedPage(tester, browserWorkspace, roomController);
+
+    expect(browserWorkspace.desktopMode, isFalse);
+
+    await tester.tap(find.byTooltip('More'));
+    await tester.pumpAndSettle();
+    expect(find.text('Off'), findsOneWidget);
+
+    await tester.tap(find.text('Desktop site'));
+    await tester.pumpAndSettle();
+    expect(browserWorkspace.desktopMode, isTrue);
+    expect(factory.last.desktopModes, [true]);
+
+    // Re-opening the menu reflects the new per-tab state.
+    await tester.tap(find.byTooltip('More'));
+    await tester.pumpAndSettle();
+    expect(find.text('On'), findsOneWidget);
+
+    await tester.tap(find.text('Desktop site'));
+    await tester.pumpAndSettle();
+    expect(browserWorkspace.desktopMode, isFalse);
+    expect(factory.last.desktopModes, [true, false]);
+  });
+
+  testWidgets('Clear site data asks for confirmation first', (tester) async {
+    final browserWorkspace = workspace();
+    await browserWorkspace.ensureProxy();
+    final roomController = await room(const []);
+    await pumpLoadedPage(tester, browserWorkspace, roomController);
+
+    await tester.tap(find.byTooltip('More'));
+    await tester.pumpAndSettle();
+    await tester.tap(find.text('Clear site data'));
+    await tester.pumpAndSettle();
+
+    expect(
+      find.text('Clear cookies, cache, and site storage for all sites?'),
+      findsOneWidget,
+    );
+
+    // Cancelling leaves the site data alone.
+    await tester.tap(find.text('Cancel'));
+    await tester.pumpAndSettle();
+    expect(factory.last.siteDataClears, 0);
+
+    await tester.tap(find.byTooltip('More'));
+    await tester.pumpAndSettle();
+    await tester.tap(find.text('Clear site data'));
+    await tester.pumpAndSettle();
+    await tester.tap(find.text('Clear'));
+    await tester.pumpAndSettle();
+
+    expect(factory.last.siteDataClears, 1);
+    expect(find.text('Site data cleared'), findsOneWidget);
+  });
+
+  testWidgets('switching tabs closes the find bar and clears its highlights',
+      (tester) async {
+    final browserWorkspace = workspace();
+    await browserWorkspace.ensureProxy();
+    final roomController = await room(const []);
+    await pumpLoadedPage(tester, browserWorkspace, roomController);
+
+    await tester.tap(find.byTooltip('More'));
+    await tester.pumpAndSettle();
+    await tester.tap(find.text('Find in page'));
+    await tester.pumpAndSettle();
+    expect(findBar, findsOneWidget);
+
+    final other = browserWorkspace.newTab(url: 'http://gpu.tunn:3000');
+    await tester.pumpAndSettle();
+
+    expect(browserWorkspace.activeTab!.id, other.id);
+    expect(findBar, findsNothing);
+    expect(factory.drivers.first.findClears, 1);
   });
 }
