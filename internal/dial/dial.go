@@ -783,37 +783,16 @@ func cacheClass(cache *natCache, key, class string, hit bool, cached natCacheEnt
 	}
 }
 
-// stunServer resolves a STUN server: the explicit value, else the environment,
-// else (primary) the relay host at :3478 — or "off" for a loopback relay, where
-// no public STUN can exist — and (secondary) a public fallback.
+// stunServer resolves one STUN server: the explicit value, else the environment
+// variable env, else the derived default — a relay-host default for the primary,
+// a public fallback for the secondary. It delegates to internal/stun, the one
+// derivation the node and `tunn netcheck` also use, so their NAT views agree.
 func (r *runner) stunServer(explicit, env string) string {
-	if explicit != "" {
-		return explicit
-	}
-	if v := os.Getenv(env); v != "" {
-		return v
-	}
-	if env == "TUNN_STUN_SECONDARY" {
-		return "stun.cloudflare.com:3478"
-	}
 	host, _ := splitRelay(r.cfg.Relay)
-	if host != "" && !isLoopbackHost(host) {
-		return net.JoinHostPort(host, "3478")
-	}
-	return "off"
+	return stun.Server(explicit, env, host)
 }
 
 func disabledStun(s string) bool { return s == "" || s == "off" }
-
-func isLoopbackHost(host string) bool {
-	if host == "localhost" {
-		return true
-	}
-	if ip, err := netip.ParseAddr(host); err == nil {
-		return ip.IsLoopback()
-	}
-	return false
-}
 
 // callerCandidates is the set of candidates the caller sends the node so it can
 // spray its probes back: the caller's srflx (when known) and its host

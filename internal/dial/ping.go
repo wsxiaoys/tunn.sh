@@ -26,7 +26,6 @@ import (
 	"fmt"
 	"io"
 	"net"
-	"os"
 	"slices"
 	"strconv"
 	"strings"
@@ -425,25 +424,13 @@ func (p *pinger) gatherNAT(ctx context.Context) (string, *proto.Candidate) {
 	return nat.Class, srflx
 }
 
-// stunServer resolves a STUN server: the explicit value, else the environment,
-// else (primary) the relay host at :3478 — or "off" for a loopback relay — and
-// (secondary) a public fallback. It mirrors the node's and `tunn dial`'s
-// derivation so the ping shares their NAT view.
+// stunServer resolves one STUN server: the explicit value, else the environment
+// variable env, else the derived default — a relay-host default for the primary,
+// a public fallback for the secondary. It delegates to internal/stun so the ping
+// shares the node's and `tunn dial`'s derivation.
 func (p *pinger) stunServer(explicit, env string) string {
-	if explicit != "" {
-		return explicit
-	}
-	if v := os.Getenv(env); v != "" {
-		return v
-	}
-	if env == "TUNN_STUN_SECONDARY" {
-		return "stun.cloudflare.com:3478"
-	}
 	host, _ := splitRelay(p.cfg.Relay)
-	if host != "" && !isLoopbackHost(host) {
-		return net.JoinHostPort(host, "3478")
-	}
-	return "off"
+	return stun.Server(explicit, env, host)
 }
 
 // callerCandidates is the set the caller offers the node and the relay: its
