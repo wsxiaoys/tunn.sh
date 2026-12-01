@@ -1,0 +1,433 @@
+package dial
+
+import (
+	"context"
+	"errors"
+	"fmt"
+	"net"
+	"sync"
+	"time"
+
+	"github.com/quic-go/quic-go"
+
+	"tunn.sh/internal/env"
+	"tunn.sh/internal/netiface"
+	"tunn.sh/internal/netwin"
+	"tunn.sh/internal/proto"
+	"tunn.sh/internal/stun"
+)
+
+func (r *runner) run(ctx context.Context) error {
+	pc, err := r.bind()
+	if err != nil {
+		// No local UDP socket: the relay is the only path.
+		_, rerr := r.race(ctx, peer{})
+		return rerr
+	}
+	r.pc = pc
+	// The raw UDP socket goes straight to quic.Transport, so the transport owns
+	// every read: it decodes QUIC packets natively and hands the rest back
+	// through ReadNonQUICPacket (readNonQUIC feeds the STUN client). On exit,
+	// close the transport first (unblocking its reader) and then the socket.
+	r.tr = &quic.Transport{Conn: pc}
+	closed := make(chan struct{})
+	defer func() {
+		close(closed)
+		_ = r.tr.Close()
+		_ = pc.Close()
+	}()
+
+	r.stunCh = make(chan datagram, 32)
+	r.stunPC = &stunConn{tr: r.tr, ch: r.stunCh, closed: closed}
+	go r.readNonQUIC(ctx)
+
+	r.token = newToken()
+
+	p, perr := r.learn(ctx)
+	if perr == nil {
+		r.lastPeer = p
+		// The punch succeeded, so the relay master is warm: refresh the
+		// caller's client, ssh config and skill in the background.
+		r.spawnSync()
+	}
+	if perr != nil {
+		r.dbg("punch: %v (using the relay)", perr)
+	}
+	// Resume mode is opt-in per node (its punch names the capability) and per
+	// run (TUNN_RESUME=false forces the legacy raw pipe). A punch failure is not a
+	// resume-capable peer, so it keeps the exact previous behavior.
+	r.resumeMode = p.resume && env.Bool("TUNN_RESUME", true)
+	if p.hostPub != nil {
+		// The direct dial carries the token and the hello flags in the QUIC
+		// handshake (rung 3) when the node supports it, so the TLS config must
+		// know the resume flag: build it after resumeMode.
+		r.tlsx = r.directTLS(p.hostPub, r.token, r.directFlags())
+	}
+
+	// A peer-cache hit may have established the direct link already, from the
+	// node's PunchPing rather than the relay's PunchResp; use it and skip the
+	// race entirely.
+	if w := r.takeEarlyWinner(); w != nil {
+		r.dbg("%s link (early punch)", w.kind)
+		r.reportRoute(w)
+		if r.resumeMode {
+			return r.pipeResume(ctx, w)
+		}
+		return r.pipe(w)
+	}
+
+	w, err := r.race(ctx, p)
+	if err != nil {
+		return err
+	}
+	r.dbg("%s link", w.kind)
+	if r.resumeMode {
+		return r.pipeResume(ctx, w)
+	}
+	return r.pipe(w)
+}
+
+// learn resolves the peer for one transport acquisition, honoring the test
+// seam. It is called on the first dial and on every resume reconnect.
+func (r *runner) learn(ctx context.Context) (peer, error) {
+	if r.cfg.learnPeer != nil {
+		return r.cfg.learnPeer(ctx)
+	}
+	return r.learnPeer(ctx)
+}
+
+// bind returns the caller's local UDP socket: the shared transport for STUN,
+// punch probes and QUIC, so LAN and WAN see the same NAT mapping.
+func (r *runner) bind() (net.PacketConn, error) {
+	if r.cfg.newSocket != nil {
+		return r.cfg.newSocket()
+	}
+	pc, err := net.ListenUDP("udp", &net.UDPAddr{})
+	if err != nil {
+		return nil, err
+	}
+	netwin.TuneUDPBuffers(pc)
+	return pc, nil
+}
+
+// readNonQUIC drains the datagrams quic.Transport classifies as non-QUIC (both
+// leading bits of the first byte clear), forwarding STUN replies to the STUN
+// client view. A punch probe is the node's direct-path proof: it wakes the
+// watcher registered for that token (so a route can dial without waiting for the
+// relay's PunchResp) and, for a Ping, answers with a Pong so the node stops
+// spraying early. An unregistered token is ignored — a probe the caller never
+// asked for must not draw a reply.
+func (r *runner) readNonQUIC(ctx context.Context) {
+	buf := make([]byte, 65535)
+	for {
+		n, addr, err := r.tr.ReadNonQUICPacket(ctx, buf)
+		if err != nil {
+			return
+		}
+		b := buf[:n]
+		if proto.IsPunchProbe(b) {
+			tok := proto.PunchToken(b)
+			if tok == "" || !r.waiter.signalPunch(tok) {
+				continue
+			}
+			if proto.PunchKind(b) == proto.PunchKindPing {
+				_, _ = r.tr.WriteTo(proto.EncodePunchProbe(proto.PunchKindPong, tok), addr)
+			}
+			continue
+		}
+		if !stun.IsPacket(b) {
+			continue
+		}
+		cb := make([]byte, n)
+		copy(cb, b)
+		select {
+		case r.stunCh <- datagram{data: cb, addr: addr}:
+		default:
+		}
+	}
+}
+
+// ── peer discovery (punch) ──────────────────────────────────────────────────
+
+// learnPeer runs the punch signaling over the relay and gathers the caller's
+// own srflx in parallel, returning the node's endpoint. Any failure means "no
+// direct link" and the race falls back to the relay.
+//
+// On a local peer-cache hit it additionally sprays the cached srflx candidates
+// and races them as soon as the node's direct PunchPing arrives — before the
+// relay's PunchResp returns — handing that winner to run() through r.earlyW. The
+// PunchResp is still read (in the background once an early winner lands) to
+// refresh the cache, and a stale cached candidate or rotated host key degrades
+// harmlessly to the fresh PunchResp.
+func (r *runner) learnPeer(ctx context.Context) (peer, error) {
+	// Start ssh (ControlMaster + punch stream) first so its handshake overlaps
+	// the local STUN gather.
+	pch, err := r.transport.StartPunch(ctx)
+	if err != nil {
+		return peer{}, err
+	}
+	srflx, symmetric := r.gatherStun(ctx)
+	r.srflx = srflx
+
+	cache := r.peerCache()
+	key := r.peerCacheKey()
+	var cached peer
+	hit := false
+	// A cached hint is only usable when the caller itself has a non-symmetric
+	// srflx (WAN punching is meaningful) and the entry names a srflx candidate
+	// with a parseable host key.
+	if cache != nil && !symmetric && srflx != nil {
+		if e, ok := cache.get(key, time.Now()); ok && usablePeerCacheEntry(e) {
+			if pub, err := parseHostKey(e.HostKey); err == nil {
+				cached = peer{cands: candidatesOfType(e.Candidates, "srflx"), hostPub: pub, wan: true, resume: e.Resume}
+				hit = true
+			}
+		}
+	}
+
+	earlyCtx, earlyCancel := context.WithCancel(ctx)
+	defer earlyCancel()
+	var earlyCh chan *winner
+	if hit {
+		seen := r.watchPunch(r.token)
+		defer r.unwatchPunch(r.token)
+		r.launchSpray(ctx, cached.cands, r.token, r.wanWindow())
+		// Resume mode is initialized from the cached hint so the early dial's TLS
+		// carries the right flags; a fresh PunchResp refreshes it below.
+		r.resumeMode = cached.resume && env.Bool("TUNN_RESUME", true)
+		earlyCh = make(chan *winner, 1)
+		go func() { earlyCh <- r.earlyDirectRace(earlyCtx, cached.cands, cached.hostPub, r.token, seen) }()
+	}
+
+	// The punch exchange runs in its own goroutine so a cached-candidate win can
+	// pre-empt the relay round trip.
+	ech := make(chan punchResult, 1)
+	go func() {
+		resp, err := pch.Exchange(proto.PunchReq{Token: r.token, Candidates: r.callerCandidates(srflx)})
+		ech <- punchResult{resp: resp, err: err}
+	}()
+
+	var res punchResult
+	if hit {
+		select {
+		case w := <-earlyCh:
+			if w != nil {
+				// The direct path was proven before the relay answered: hand the
+				// winner to run() and let the punch finish in the background to
+				// refresh the cache.
+				r.earlyW = w
+				go func() {
+					if r := <-ech; r.err == nil && r.resp.OK && cache != nil {
+						cache.put(key, peerCacheEntry{Candidates: r.resp.Candidates, HostKey: r.resp.HostKey, Resume: r.resp.Resume})
+					}
+					_ = pch.Close()
+				}()
+				return cached, nil
+			}
+			res = <-ech
+		case res = <-ech:
+			// If earlyCh already completed at the same instant, take its winner
+			// (it already consumed r.token on the node) rather than leaking it.
+			select {
+			case w := <-earlyCh:
+				if w != nil {
+					if res.err == nil && res.resp.OK {
+						if cache != nil {
+							cache.put(key, peerCacheEntry{Candidates: res.resp.Candidates, HostKey: res.resp.HostKey, Resume: res.resp.Resume})
+						}
+						r.earlyW = w
+						_ = pch.Close()
+						return cached, nil
+					}
+					_ = w.rw.Close()
+				}
+			default:
+				earlyCancel()
+				go func() {
+					if w := <-earlyCh; w != nil {
+						_ = w.rw.Close()
+					}
+				}()
+			}
+		}
+	} else {
+		res = <-ech
+	}
+	_ = pch.Close()
+	if res.err != nil {
+		r.warnPunchDenied(res.err)
+		return peer{}, res.err
+	}
+	if !res.resp.OK {
+		msg := res.resp.Error
+		if msg == "" {
+			msg = "punch refused"
+		}
+		r.warnPunchDenied(errors.New(msg))
+		return peer{}, errors.New(msg)
+	}
+	pub, err := parseHostKey(res.resp.HostKey)
+	if err != nil {
+		return peer{}, fmt.Errorf("punch host key: %w", err)
+	}
+	p := peer{cands: res.resp.Candidates, hostPub: pub, resume: res.resp.Resume}
+	p.wan = !symmetric && srflx != nil && hasCandidateType(res.resp.Candidates, "srflx")
+	if cache != nil {
+		cache.put(key, peerCacheEntry{Candidates: res.resp.Candidates, HostKey: res.resp.HostKey, Resume: res.resp.Resume})
+	}
+	return p, nil
+}
+
+// punchResult is one PunchResp (or its transport error), delivered on a channel
+// so the exchange can overlap the early dial.
+type punchResult struct {
+	resp proto.PunchResp
+	err  error
+}
+
+// resolveUDPPair resolves the primary and secondary STUN UDP addresses
+// concurrently, so a slow lookup for one does not serialize the other. primary
+// must resolve; the returned secondary is nil when secondary is disabled
+// ("off"/empty) or fails to resolve — an absent second server must not block
+// the gather.
+func resolveUDPPair(primary, secondary string) (paddr, saddr *net.UDPAddr, err error) {
+	var wg sync.WaitGroup
+	wg.Add(1)
+	go func() {
+		defer wg.Done()
+		paddr, err = net.ResolveUDPAddr("udp", primary)
+	}()
+	if !disabledStun(secondary) {
+		wg.Add(1)
+		go func() {
+			defer wg.Done()
+			saddr, _ = net.ResolveUDPAddr("udp", secondary)
+		}()
+	}
+	wg.Wait()
+	if err != nil {
+		return nil, nil, err
+	}
+	return paddr, saddr, nil
+}
+
+// gatherStun learns the caller's server-reflexive mapping and whether its NAT
+// is symmetric. A disabled or failing STUN returns (nil, false): the caller
+// still punches for a LAN link, it just offers no WAN candidate.
+//
+// It consults the interface-fingerprinted short-TTL NAT cache first (see
+// natcache.go): a repeat dial on the same network skips the dual-STUN wait that
+// a blocked or throttled secondary server would otherwise cost every time.
+func (r *runner) gatherStun(ctx context.Context) (*proto.Candidate, bool) {
+	primary := r.stunServer(r.cfg.StunPrimary, "TUNN_STUN")
+	if disabledStun(primary) {
+		return nil, false
+	}
+	secondary := r.stunServer(r.cfg.StunSecondary, "TUNN_STUN_SECONDARY")
+	paddr, saddr, err := resolveUDPPair(primary, secondary)
+	if err != nil {
+		return nil, false
+	}
+
+	// Consult the cache. The key mixes the local interface fingerprint with the
+	// server pair, so a network switch (or a different STUN pair) misses it.
+	cache := r.natCache()
+	var key string
+	var cached natCacheEntry
+	var hit bool
+	if cache != nil {
+		sec := ""
+		if saddr != nil {
+			sec = saddr.String()
+		}
+		key = natCacheKey(ifaceFingerprint(), paddr.String(), sec)
+		cached, hit = cache.get(key, time.Now())
+	}
+	if hit {
+		switch cached.Class {
+		case natCacheSymmetric:
+			return nil, true
+		case natCacheBlocked:
+			return nil, false
+		case natCacheCone, natCachePrimaryOnly:
+			// Drop the secondary: query the primary only, which still yields the
+			// new socket's fresh srflx port, while the blackholed secondary is
+			// skipped instead of stalling the gather.
+			saddr = nil
+		}
+	}
+	sctx, cancel := context.WithTimeout(ctx, stunGatherTimeout)
+	defer cancel()
+	res, err := stun.DetectNAT(sctx, r.stunPC, paddr, saddr)
+	if err != nil {
+		// Only a canceled or expired context reaches here: no verdict to cache.
+		return nil, false
+	}
+	if cache != nil {
+		cacheClass(cache, key, res.Class, hit, cached)
+	}
+	return natCandidate(res), res.Class == stun.NATSymmetric
+}
+
+// natCandidate turns a NAT verdict into the srflx candidate the caller offers
+// the node, or nil when no usable mapping was learned (a symmetric NAT, or a
+// blocked/silent primary).
+func natCandidate(res stun.NATResult) *proto.Candidate {
+	if !res.Mapped.IsValid() || res.Class == stun.NATSymmetric {
+		return nil
+	}
+	return &proto.Candidate{Type: "srflx", Host: res.Mapped.Addr().String(), Port: int(res.Mapped.Port())}
+}
+
+// cacheClass records the classification of a fresh dual-STUN probe under key.
+// It never overwrites a "cone" entry with the weaker "primary_only" one while
+// the primary is still answering: a primary-only hit re-probes with the same
+// single-server shape and comes back NATUnknown, which must not erase the fact
+// that the mapping was proven endpoint-independent.
+func cacheClass(cache *natCache, key, class string, hit bool, cached natCacheEntry) {
+	switch class {
+	case stun.NATCone:
+		cache.put(key, natCacheCone)
+	case stun.NATSymmetric:
+		cache.put(key, natCacheSymmetric)
+	case stun.NATUDPBlocked, stun.NATStunTimeout:
+		cache.put(key, natCacheBlocked)
+	case stun.NATUnknown:
+		if hit && cached.Class == natCacheCone {
+			cache.put(key, natCacheCone)
+			return
+		}
+		cache.put(key, natCachePrimaryOnly)
+	}
+}
+
+// stunServer resolves one STUN server: the explicit value, else the environment
+// variable env, else the derived default — a relay-host default for the primary,
+// a public fallback for the secondary. It delegates to internal/stun, the one
+// derivation the node and `tunn netcheck` also use, so their NAT views agree.
+func (r *runner) stunServer(explicit, env string) string {
+	host, _ := splitRelay(r.cfg.Relay)
+	return stun.Server(explicit, env, host)
+}
+
+func disabledStun(s string) bool { return s == "" || s == "off" }
+
+// callerCandidates is the set of candidates the caller sends the node so it can
+// spray its probes back: the caller's srflx (when known) and its host
+// addresses, all on the shared socket's port.
+func (r *runner) callerCandidates(srflx *proto.Candidate) []proto.Candidate {
+	port := 0
+	if ua, ok := r.pc.LocalAddr().(*net.UDPAddr); ok {
+		port = ua.Port
+	}
+	var out []proto.Candidate
+	if srflx != nil {
+		out = append(out, *srflx)
+	}
+	for _, a := range netiface.List() {
+		out = append(out, proto.Candidate{Type: "host", Host: a.IP.String(), Port: port})
+	}
+	return out
+}
+
+// ── race ────────────────────────────────────────────────────────────────────
