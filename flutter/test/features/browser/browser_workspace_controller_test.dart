@@ -533,4 +533,159 @@ void main() {
       expect(controller.desktopMode, isFalse);
     });
   });
+
+  group('tab session persistence', () {
+    const a = 'http://a.tunn:3000';
+    const b = 'http://b.tunn:8080';
+    const c = 'http://c.tunn:9090';
+
+    test('restores the saved tabs and active index across a restart', () async {
+      final storage = BrowserStorageRepository(MemoryKvStore());
+      final first = build(storage: storage);
+      await first.openUrl(a);
+      first.newTab(url: b);
+      first.newTab(url: c);
+      await pumpEventQueue();
+      expect(first.activeIndex, 2);
+      first.dispose();
+
+      final driversBefore = factory.drivers.length;
+      final second = build(storage: storage);
+      await second.loadPersisted();
+
+      expect(second.tabs.map((tab) => tab.url), [a, b, c]);
+      expect(second.activeIndex, 2);
+      expect(second.activeTab!.url, c);
+      // The restored tabs were seeded, not loaded: no web view was told to load
+      // a URL before it is mounted.
+      final restored = factory.drivers.skip(driversBefore);
+      expect(restored, hasLength(3));
+      expect(restored.every((driver) => driver.loads.isEmpty), isTrue);
+    });
+
+    test('a blank saved session leaves no tabs open', () async {
+      final storage = BrowserStorageRepository(MemoryKvStore());
+      await storage.saveTabSession(BrowserTabSession.empty);
+      final controller = build(storage: storage);
+
+      await controller.loadPersisted();
+
+      expect(controller.hasTabs, isFalse);
+      expect(controller.activeTab, isNull);
+    });
+
+    test('persists on open, switch, close and closeAllTabs', () async {
+      final storage = BrowserStorageRepository(MemoryKvStore());
+      final controller = build(storage: storage);
+
+      final first = controller.newTab(url: a);
+      controller.newTab(url: b);
+      await pumpEventQueue();
+      expect(
+        await storage.loadTabSession(),
+        const BrowserTabSession(urls: [a, b], activeIndex: 1),
+      );
+
+      controller.switchTab(first.id);
+      await pumpEventQueue();
+      expect(
+        await storage.loadTabSession(),
+        const BrowserTabSession(urls: [a, b]),
+      );
+
+      await controller.closeTab(first.id);
+      await pumpEventQueue();
+      expect(
+        await storage.loadTabSession(),
+        const BrowserTabSession(urls: [b]),
+      );
+
+      await controller.closeAllTabs();
+      await pumpEventQueue();
+      expect(await storage.loadTabSession(), BrowserTabSession.empty);
+    });
+
+    test('persists when a tab reports a new URL', () async {
+      final storage = BrowserStorageRepository(MemoryKvStore());
+      final controller = build(storage: storage);
+      final tab = controller.newTab(url: a);
+      await pumpEventQueue();
+
+      factory.last.navigation.value = navigationState(url: '$a/login');
+      await pumpEventQueue();
+
+      expect(tab.url, '$a/login');
+      expect(
+        await storage.loadTabSession(),
+        const BrowserTabSession(urls: ['$a/login']),
+      );
+    });
+
+    test('does not rewrite storage on progress ticks with an unchanged URL',
+        () async {
+      final store = CountingKvStore();
+      final controller = build(storage: BrowserStorageRepository(store));
+      controller.newTab(url: a);
+      await pumpEventQueue();
+      final writes = store.writesFor(BrowserStorageRepository.tabsKey);
+      expect(writes, greaterThan(0));
+
+      // Loading progress ticks do not change the URL, so nothing is rewritten.
+      factory.last.navigation.value = navigationState(
+        url: a,
+        isLoading: true,
+        progress: 0.2,
+      );
+      await pumpEventQueue();
+      factory.last.navigation.value = navigationState(
+        url: a,
+        isLoading: true,
+        progress: 0.8,
+      );
+      await pumpEventQueue();
+
+      expect(store.writesFor(BrowserStorageRepository.tabsKey), writes);
+    });
+
+    test('persists only the tabs with a URL, adjusting the active index',
+        () async {
+      final storage = BrowserStorageRepository(MemoryKvStore());
+      final controller = build(storage: storage);
+
+      controller.newTab(url: a);
+      controller.newTab(); // a blank new tab, never persisted
+      controller.newTab(url: c);
+      await pumpEventQueue();
+
+      expect(
+        await storage.loadTabSession(),
+        const BrowserTabSession(urls: [a, c], activeIndex: 1),
+      );
+    });
+
+    test('caps the persisted tabs at the storage budget', () async {
+      final storage = BrowserStorageRepository(
+        MemoryKvStore(),
+        maxPersistedTabs: 2,
+      );
+      final controller = build(storage: storage);
+
+      controller.newTab(url: a);
+      controller.newTab(url: b);
+      controller.newTab(url: c);
+      await pumpEventQueue();
+
+      expect(
+        await storage.loadTabSession(),
+        const BrowserTabSession(urls: [a, b], activeIndex: 1),
+      );
+    });
+
+    test('without a storage the tabs stay in memory', () async {
+      final controller = build();
+      controller.newTab(url: a);
+
+      expect(controller.tabs.single.url, a);
+    });
+  });
 }

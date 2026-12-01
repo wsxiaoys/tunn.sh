@@ -1008,4 +1008,79 @@ void main() {
     await tester.pumpAndSettle();
     expect(find.byTooltip('Clear'), findsNothing);
   });
+
+  /// The tab ids whose view is mounted: the [IndexedStack] children that are not
+  /// the zero-cost `SizedBox.shrink()` placeholder, in tab order.
+  List<String> mountedTabIds(WidgetTester tester) {
+    final stack = tester.widget<IndexedStack>(find.byType(IndexedStack));
+    final ids = <String>[];
+    for (final child in stack.children) {
+      final keyed = child as KeyedSubtree;
+      if (keyed.child is! SizedBox) {
+        ids.add((keyed.key! as ValueKey<String>).value);
+      }
+    }
+    return ids;
+  }
+
+  testWidgets('restores the tabs and mounts only the active tab view',
+      (tester) async {
+    final storage = BrowserStorageRepository(MemoryKvStore());
+    // A previous session: three tabs, the middle one active.
+    await storage.saveTabSession(
+      const BrowserTabSession(
+        urls: ['http://a.tunn:3000', 'http://b.tunn:8080', 'http://c.tunn:9090'],
+        activeIndex: 1,
+      ),
+    );
+    final browserWorkspace = workspace(storage: storage);
+    await browserWorkspace.loadPersisted();
+    await browserWorkspace.ensureProxy();
+    final roomController = await room(const []);
+
+    await tester.pumpWidget(wrap(browserWorkspace, roomController));
+    await tester.pumpAndSettle();
+
+    final tabs = browserWorkspace.tabs;
+    expect(tabs.map((tab) => tab.url), [
+      'http://a.tunn:3000',
+      'http://b.tunn:8080',
+      'http://c.tunn:9090',
+    ]);
+    expect(browserWorkspace.activeIndex, 1);
+
+    // Only the active tab has a view; the two background tabs are placeholders,
+    // so no `WKWebView` is created for them at startup.
+    expect(mountedTabIds(tester), [tabs[1].id]);
+    // And no view was told to load before it is mounted.
+    expect(factory.drivers.every((driver) => driver.loads.isEmpty), isTrue);
+
+    // Switching to the first tab mounts it and keeps the second mounted.
+    browserWorkspace.switchTab(tabs[0].id);
+    await tester.pumpAndSettle();
+    expect(mountedTabIds(tester), [tabs[0].id, tabs[1].id]);
+
+    // The tab switcher lists every restored tab with the active one selected.
+    await tester.tap(find.byTooltip('Tabs'));
+    await tester.pumpAndSettle();
+    final sheet = find.byType(TabSwitcherSheet);
+    expect(
+      find.descendant(of: sheet, matching: find.text('http://a.tunn:3000')),
+      findsOneWidget,
+    );
+    expect(
+      find.descendant(of: sheet, matching: find.text('http://b.tunn:8080')),
+      findsOneWidget,
+    );
+    expect(
+      find.descendant(of: sheet, matching: find.text('http://c.tunn:9090')),
+      findsOneWidget,
+    );
+    expect(
+      tester
+          .widget<ListTile>(find.byKey(ValueKey('tab-row-${tabs[0].id}')))
+          .selected,
+      isTrue,
+    );
+  });
 }

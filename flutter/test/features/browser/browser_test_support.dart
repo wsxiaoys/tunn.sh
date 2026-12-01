@@ -1,8 +1,31 @@
 import 'dart:async';
 
+import 'package:conduit/core/storage/local_kv_store.dart';
 import 'package:conduit/features/browser/data/tunn_socks_proxy.dart';
 import 'package:conduit/features/browser/presentation/native_browser_view.dart';
 import 'package:flutter/foundation.dart';
+
+/// A [KvStore] that delegates to a [MemoryKvStore] and counts the writes per
+/// key, so a test can assert the workspace does not rewrite unchanged state.
+class CountingKvStore implements KvStore {
+  final MemoryKvStore _inner = MemoryKvStore();
+  final Map<String, int> _writes = <String, int>{};
+
+  /// How many times [key] has been written.
+  int writesFor(String key) => _writes[key] ?? 0;
+
+  @override
+  Future<String?> read(String key) => _inner.read(key);
+
+  @override
+  Future<void> write(String key, String value) {
+    _writes[key] = (_writes[key] ?? 0) + 1;
+    return _inner.write(key, value);
+  }
+
+  @override
+  Future<void> delete(String key) => _inner.delete(key);
+}
 
 /// The loopback endpoint a fake proxy hand back in the browser tests.
 const TunnSocksEndpoint testSocksEndpoint = TunnSocksEndpoint(

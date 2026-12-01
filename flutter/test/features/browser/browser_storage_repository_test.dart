@@ -144,6 +144,179 @@ void main() {
     });
   });
 
+  group('tab session', () {
+    test('round-trip preserves the URLs, order and active index', () async {
+      final repository = BrowserStorageRepository(store);
+      const session = BrowserTabSession(
+        urls: ['http://box.tunn:3000', 'http://grafana.tunn:8080'],
+        activeIndex: 1,
+      );
+
+      await repository.saveTabSession(session);
+      final loaded = await BrowserStorageRepository(store).loadTabSession();
+
+      expect(loaded, session);
+      expect(loaded.urls, ['http://box.tunn:3000', 'http://grafana.tunn:8080']);
+      expect(loaded.activeIndex, 1);
+    });
+
+    test('an empty session round-trips', () async {
+      final repository = BrowserStorageRepository(store);
+      await repository.saveTabSession(BrowserTabSession.empty);
+
+      final loaded = await BrowserStorageRepository(store).loadTabSession();
+
+      expect(loaded, BrowserTabSession.empty);
+      expect(loaded.isEmpty, isTrue);
+      expect(loaded.activeIndex, 0);
+    });
+
+    test('missing key loads an empty session', () async {
+      expect(
+        await BrowserStorageRepository(store).loadTabSession(),
+        BrowserTabSession.empty,
+      );
+    });
+
+    test('filters blank and non-string URLs', () async {
+      await store.write(
+        BrowserStorageRepository.tabsKey,
+        jsonEncode({
+          'urls': ['http://a.tunn', '  ', 42, {'url': 'x'}, 'http://b.tunn'],
+          'activeIndex': 1,
+        }),
+      );
+
+      final loaded = await BrowserStorageRepository(store).loadTabSession();
+
+      expect(loaded.urls, ['http://a.tunn', 'http://b.tunn']);
+      expect(loaded.activeIndex, 1);
+    });
+
+    test('clamps the active index into the URL range', () async {
+      await store.write(
+        BrowserStorageRepository.tabsKey,
+        jsonEncode({
+          'urls': ['http://a.tunn', 'http://b.tunn'],
+          'activeIndex': 9,
+        }),
+      );
+
+      expect(
+        (await BrowserStorageRepository(store).loadTabSession()).activeIndex,
+        1,
+      );
+
+      await store.write(
+        BrowserStorageRepository.tabsKey,
+        jsonEncode({
+          'urls': ['http://a.tunn', 'http://b.tunn'],
+          'activeIndex': -3,
+        }),
+      );
+
+      expect(
+        (await BrowserStorageRepository(store).loadTabSession()).activeIndex,
+        0,
+      );
+    });
+
+    test('a non-integer active index loads as 0', () async {
+      await store.write(
+        BrowserStorageRepository.tabsKey,
+        jsonEncode({
+          'urls': ['http://a.tunn', 'http://b.tunn'],
+          'activeIndex': 'one',
+        }),
+      );
+
+      expect(
+        (await BrowserStorageRepository(store).loadTabSession()).activeIndex,
+        0,
+      );
+    });
+
+    test('caps the URLs at maxPersistedTabs on load', () async {
+      await store.write(
+        BrowserStorageRepository.tabsKey,
+        jsonEncode({
+          'urls': [
+            'http://a.tunn',
+            'http://b.tunn',
+            'http://c.tunn',
+            'http://d.tunn',
+          ],
+          'activeIndex': 2,
+        }),
+      );
+
+      final loaded = await BrowserStorageRepository(
+        store,
+        maxPersistedTabs: 3,
+      ).loadTabSession();
+
+      expect(loaded.urls, [
+        'http://a.tunn',
+        'http://b.tunn',
+        'http://c.tunn',
+      ]);
+      expect(loaded.activeIndex, 2);
+    });
+
+    test('save caps and filters, and clamps the index', () async {
+      final repository = BrowserStorageRepository(store, maxPersistedTabs: 2);
+
+      await repository.saveTabSession(
+        const BrowserTabSession(
+          urls: ['http://a.tunn', ' ', 'http://b.tunn', 'http://c.tunn'],
+          activeIndex: 5,
+        ),
+      );
+
+      final raw = await store.read(BrowserStorageRepository.tabsKey);
+      expect(jsonDecode(raw!), {
+        'urls': ['http://a.tunn', 'http://b.tunn'],
+        'activeIndex': 1,
+      });
+    });
+
+    test('unreadable or wrong-shaped JSON loads an empty session', () async {
+      final repository = BrowserStorageRepository(store);
+      for (final raw in ['{"urls":', 'not json at all', '"plain"', '[1, 2]']) {
+        await store.write(BrowserStorageRepository.tabsKey, raw);
+        expect(
+          await repository.loadTabSession(),
+          BrowserTabSession.empty,
+          reason: 'raw: $raw',
+        );
+      }
+    });
+
+    test('an empty stored string loads an empty session', () async {
+      await store.write(BrowserStorageRepository.tabsKey, '  ');
+      expect(
+        await BrowserStorageRepository(store).loadTabSession(),
+        BrowserTabSession.empty,
+      );
+    });
+
+    test('value equality compares the URLs and the active index', () {
+      const a = BrowserTabSession(urls: ['http://a.tunn']);
+      const b = BrowserTabSession(urls: ['http://a.tunn']);
+      const otherIndex =
+          BrowserTabSession(urls: ['http://a.tunn'], activeIndex: 1);
+      const otherUrls = BrowserTabSession(urls: ['http://b.tunn']);
+      const longer =
+          BrowserTabSession(urls: ['http://a.tunn', 'http://b.tunn']);
+
+      expect(a, b);
+      expect(a.hashCode, b.hashCode);
+      expect(a, isNot(otherIndex));
+      expect(a, isNot(otherUrls));
+      expect(a, isNot(longer));
+    });
+  });
+
   group('corrupt storage', () {
     test('unreadable JSON loads as empty lists', () async {
       final repository = BrowserStorageRepository(store);

@@ -15,7 +15,11 @@ import 'package:flutter/foundation.dart';
 /// background tab's navigation state changes; the driver stays the source of
 /// truth for everything the platform reports.
 class BrowserTab extends ChangeNotifier {
-  BrowserTab({required this.id, required this.driver}) {
+  BrowserTab({
+    required this.id,
+    required this.driver,
+    String initialUrl = '',
+  }) : _address = initialUrl {
     driver.navigation.addListener(_onDriverChanged);
     driver.error.addListener(_onDriverChanged);
     _newTabSubscription = driver.openNewTab.listen(_onOpenNewTab);
@@ -34,9 +38,10 @@ class BrowserTab extends ChangeNotifier {
   /// in a new tab. Set by the owning workspace.
   void Function(String url)? onOpenNewTab;
 
-  /// The last URL the user submitted (or a load error we retried). It backs the
-  /// address bar before the web view reports its first navigation.
-  String _address = '';
+  /// The last URL the user submitted (or a load error we retried), or the
+  /// address a restored tab was seeded with. It backs the address bar before
+  /// the web view reports its first navigation.
+  String _address;
 
   BrowserNavigationState? get _navigation => driver.navigation.value;
 
@@ -195,6 +200,10 @@ class BrowserWorkspaceController extends ChangeNotifier {
   bool _storageLoaded = false;
   bool _disposed = false;
 
+  /// The tab session last written (or read) from the storage, so an unchanged
+  /// session is not rewritten on every navigation progress tick.
+  BrowserTabSession? _persistedTabs;
+
   final List<BrowserTab> _tabs = <BrowserTab>[];
   int _activeIndex = 0;
   int _tabSeq = 0;
@@ -261,8 +270,8 @@ class BrowserWorkspaceController extends ChangeNotifier {
   /// The recent URLs, most recent first.
   List<String> get recentUrls => List<String>.unmodifiable(_recent);
 
-  /// Reads the persisted bookmarks and recents, once, so they survive an app
-  /// restart. A no-op without a storage, or on a second call.
+  /// Reads the persisted bookmarks, recents and open tabs, once, so they
+  /// survive an app restart. A no-op without a storage, or on a second call.
   Future<void> loadPersisted() async {
     final storage = _storage;
     if (storage == null || _storageLoaded) {
@@ -271,6 +280,7 @@ class BrowserWorkspaceController extends ChangeNotifier {
     _storageLoaded = true;
     final bookmarks = await storage.loadBookmarks();
     final recents = await storage.loadRecents();
+    final tabs = await storage.loadTabSession();
     if (_disposed) {
       return;
     }
@@ -280,7 +290,26 @@ class BrowserWorkspaceController extends ChangeNotifier {
     _recent
       ..clear()
       ..addAll(_capacity(recents, _maxRecent));
+    // Restore the saved tabs only when none are open yet, so a tab the user
+    // already opened is never overwritten by the stored session.
+    if (_tabs.isEmpty) {
+      _restoreTabs(tabs);
+    }
+    _persistedTabs = tabs;
     notifyListeners();
+  }
+
+  /// Recreates a tab per saved URL, seeding each tab's address without loading
+  /// it: a restored tab's web view is mounted lazily and loads the URL itself,
+  /// so a background restore spins up no idle `WKWebView`.
+  void _restoreTabs(BrowserTabSession session) {
+    for (final url in session.urls) {
+      _tabs.add(_createTab(initialUrl: url));
+    }
+    if (_tabs.isEmpty) {
+      return;
+    }
+    _activeIndex = session.activeIndex.clamp(0, _tabs.length - 1);
   }
 
   /// Pins [url] (with [title] as its label, falling back to the URL), or
@@ -433,9 +462,7 @@ class BrowserWorkspaceController extends ChangeNotifier {
   /// The new tab becomes active unless [activate] is false, in which case it
   /// only stays active if it is the first tab.
   BrowserTab newTab({String? url, bool activate = true}) {
-    final tab = BrowserTab(id: 'tab-${_tabSeq++}', driver: _createDriver());
-    tab.addListener(_onTabChanged);
-    tab.onOpenNewTab = _openInNewTab;
+    final tab = _createTab();
     _tabs.add(tab);
     if (activate || _tabs.length == 1) {
       _activeIndex = _tabs.length - 1;
@@ -448,6 +475,21 @@ class BrowserWorkspaceController extends ChangeNotifier {
       );
     }
     notifyListeners();
+    _persistTabsIfChanged();
+    return tab;
+  }
+
+  /// Builds a tab wired to this workspace (its change listener, its
+  /// `target="_blank"` hook), seeding [initialUrl] as the tab's address without
+  /// loading it — a restored tab's web view loads its own URL when mounted.
+  BrowserTab _createTab({String initialUrl = ''}) {
+    final tab = BrowserTab(
+      id: 'tab-${_tabSeq++}',
+      driver: _createDriver(),
+      initialUrl: initialUrl,
+    );
+    tab.addListener(_onTabChanged);
+    tab.onOpenNewTab = _openInNewTab;
     return tab;
   }
 
@@ -460,6 +502,7 @@ class BrowserWorkspaceController extends ChangeNotifier {
     }
     _activeIndex = index;
     notifyListeners();
+    _persistTabsIfChanged();
   }
 
   /// Closes the tab with [id]. Closing the active tab falls back to the next
@@ -480,6 +523,7 @@ class BrowserWorkspaceController extends ChangeNotifier {
       _activeIndex = index < _tabs.length ? index : _tabs.length - 1;
     }
     notifyListeners();
+    _persistTabsIfChanged();
     tab.dispose();
   }
 
@@ -490,6 +534,7 @@ class BrowserWorkspaceController extends ChangeNotifier {
     _tabs.clear();
     _activeIndex = 0;
     notifyListeners();
+    _persistTabsIfChanged();
     for (final tab in tabs) {
       tab.removeListener(_onTabChanged);
       tab.dispose();
@@ -499,14 +544,15 @@ class BrowserWorkspaceController extends ChangeNotifier {
   /// Normalizes [input] (auto-qualifying a bare room node name), navigates the
   /// active tab to it — creating a tab when none is open — and remembers the
   /// resolved URL. A blank input is ignored.
-  Future<void> openUrl(String input) {
+  Future<void> openUrl(String input) async {
     final resolved = normalizeBrowserUrl(input, knownNodes: _knownNodeNames);
     if (resolved.isEmpty) {
-      return Future<void>.value();
+      return;
     }
     final tab = activeTab ?? newTab();
     _remember(resolved);
-    return tab.navigate(resolved);
+    await tab.navigate(resolved);
+    _persistTabsIfChanged();
   }
 
   /// Opens (and activates) a new tab for a `target="_blank"` request.
@@ -517,7 +563,46 @@ class BrowserWorkspaceController extends ChangeNotifier {
     newTab(url: url);
   }
 
-  void _onTabChanged() => notifyListeners();
+  void _onTabChanged() {
+    notifyListeners();
+    _persistTabsIfChanged();
+  }
+
+  /// The tabs as they are persisted: only the tabs with a non-empty URL, in
+  /// order, with [activeIndex] adjusted to the active tab's new slot.
+  BrowserTabSession _tabSession() {
+    final urls = <String>[];
+    var activeIndex = 0;
+    for (var i = 0; i < _tabs.length; i++) {
+      final url = _tabs[i].url;
+      if (url.isEmpty) {
+        continue;
+      }
+      if (i == _activeIndex) {
+        activeIndex = urls.length;
+      }
+      urls.add(url);
+    }
+    return BrowserTabSession(
+      urls: urls,
+      activeIndex: urls.isEmpty ? 0 : activeIndex.clamp(0, urls.length - 1),
+    );
+  }
+
+  /// Persists the tab session when it changed. A navigation progress tick with
+  /// an unchanged URL yields the same session, so it does not rewrite the store.
+  void _persistTabsIfChanged() {
+    final storage = _storage;
+    if (storage == null) {
+      return;
+    }
+    final session = _tabSession();
+    if (session == _persistedTabs) {
+      return;
+    }
+    _persistedTabs = session;
+    unawaited(storage.saveTabSession(session));
+  }
 
   /// Remembers [url] as the most recent, de-duplicating and capping the list,
   /// then persists it.
