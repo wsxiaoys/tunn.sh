@@ -146,7 +146,36 @@ done
 
 Both lines printing means a release can run without anyone at the keyboard.
 
-## 2. Releasing
+## 2. Where the gate runs, and where the Mac's checks belong
+
+The PR/merge gate for iOS work does not depend on the Mac. What gates a change is
+what this Linux host runs: `flutter analyze` (0 errors, 0 warnings) and
+`flutter test`; a change that also touches Go adds `go test ./... -count=1`, which
+runs the `e2e` suite natively here. Both CI jobs run on `ubuntu-latest`, so the
+repo's own gate needs no macOS either.
+
+The Mac is for artifacts, not for the gate — `make dial-lib-ios`, `flutter build
+ipa`, the export and the upload. The checks that ride with them belong to the
+release run, not to every PR that happens to touch the client: the export count of
+the **archived** binary (`xcrun dyld_info -exports`) and the `App Icon and Launch
+Image Assets Validation` block. *Releasing* below is where that machinery runs.
+
+**The transport is not a verdict.** `ssh tunn.sh+laptop` fails for
+seconds-to-minutes while the node re-registers on the relay
+(`no path to tunn.sh+laptop`), and a failed *dial* never says anything about the
+tree. A step that must reach the Mac retries the transport; it does not report a
+failed gate.
+
+**What the Linux gate cannot see, so the release must.** `flutter analyze` and
+`flutter test` read the iOS sources, not the archived artifact, so two classes
+pass them and still ship broken: the archive-time strip empties the export trie
+after linking, whatever the linker was told, and only `xcrun dyld_info -exports`
+on the archive sees it; and the launch-image validation exists only inside
+`flutter build ipa`. Anything that needs the real iOS runtime is the same shape.
+None of it is visible to the merge gate — it is covered by a release run against
+the artifact (see *Troubleshooting*).
+
+## 3. Releasing
 
 Run it on macOS with Xcode:
 
@@ -182,7 +211,7 @@ in to the team, while the API key authenticates the **upload**. With
 `TUNN_IOS_PROFILE_NAME` set the export half is driven by the manual plist and
 the installed profile, so the login is not needed at all.
 
-## 3. TestFlight
+## 4. TestFlight
 
 - The build shows as **Processing** before it is testable.
 - **Internal group first** — up to 100 App Store Connect users, no review; the
@@ -196,7 +225,7 @@ the installed profile, so the login is not needed at all.
   `ITSAppUsesNonExemptEncryption=false` in `flutter/ios/Runner/Info.plist`
   answers it up front and keeps builds out of that state.
 
-## 4. Review notes for external testing
+## 5. Review notes for external testing
 
 The reviewer cannot SSH to any machine, so a submission cannot rest on "log into
 your own box": it needs a testing path that works with no operator present.
@@ -209,7 +238,7 @@ Explain the transport in the notes: the browser tab loads
 plain-HTTP load, not a remote cleartext fetch — which is why
 `NSAllowsArbitraryLoadsInWebContent` is set in `Info.plist`.
 
-## 5. Troubleshooting
+## 6. Troubleshooting
 
 - **The Browser says "Browsing is unavailable" on a release build.** The engine
   is linked but not **exported from the artifact that ships**. iOS resolves
