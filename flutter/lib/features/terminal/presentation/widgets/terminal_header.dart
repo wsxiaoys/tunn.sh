@@ -13,7 +13,8 @@ class TerminalHeader extends StatelessWidget {
     required this.onBack,
     this.onOpenFiles,
     this.inputLineActive = false,
-    this.onToggleInputLine,
+    this.keyboardUp = false,
+    this.onToggleKeyboardCompose,
     super.key,
   });
 
@@ -27,11 +28,16 @@ class TerminalHeader extends StatelessWidget {
   final VoidCallback? onOpenFiles;
 
   /// Whether the Input line (soft-keyboard-free compose field) is active; the
-  /// toggle icon is tinted with the accent while it is.
+  /// button is tinted with the accent while it is.
   final bool inputLineActive;
 
-  /// Toggles the Input line mode; null hides the button.
-  final VoidCallback? onToggleInputLine;
+  /// Whether the soft keyboard is up, so the button shows the "hide keyboard"
+  /// glyph instead of the input-line glyph.
+  final bool keyboardUp;
+
+  /// The contextual keyboard/input-line action: hide the soft keyboard when it
+  /// is up, otherwise hide or show the input line. Null hides the button.
+  final VoidCallback? onToggleKeyboardCompose;
 
   @override
   Widget build(BuildContext context) {
@@ -90,14 +96,18 @@ class TerminalHeader extends StatelessWidget {
                     ],
                   ),
                 ),
-                if (onToggleInputLine != null)
+                if (onToggleKeyboardCompose != null)
                   _HeaderButton(
-                    tooltip: 'Input line',
-                    icon: Icons.edit_note_rounded,
-                    color: inputLineActive
+                    tooltip: keyboardUp
+                        ? 'Hide keyboard'
+                        : (inputLineActive ? 'Hide input line' : 'Input line'),
+                    icon: keyboardUp
+                        ? Icons.keyboard_hide_rounded
+                        : Icons.edit_note_rounded,
+                    color: !keyboardUp && inputLineActive
                         ? palette.accentFor(brightness)
                         : foreground,
-                    onPressed: onToggleInputLine,
+                    onPressed: onToggleKeyboardCompose,
                   ),
                 if (onOpenFiles != null)
                   _HeaderButton(
@@ -203,7 +213,8 @@ class TerminalMetaRow extends StatelessWidget {
                   children: [
                     if (cwd != null)
                       _CwdLabel(cwd: cwd, color: muted, textStyle: textStyle),
-                    if (cwd != null && branch != null) const SizedBox(width: 10),
+                    if (cwd != null && branch != null)
+                      const SizedBox(width: 10),
                     if (branch != null)
                       Flexible(
                         child: _StatusItem(

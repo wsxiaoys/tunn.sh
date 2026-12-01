@@ -23,8 +23,8 @@ class TerminalKeyboardBar extends StatefulWidget {
     required this.fullscreen,
     required this.onToggleFullscreen,
     this.inputLineActive = false,
-    this.composeActive = false,
-    this.onToggleCompose,
+    this.keyboardUp = false,
+    this.onToggleKeyboardCompose,
     this.onUpload,
     required this.onEnterMuxerScrollMode,
     required this.onExitMuxerScrollMode,
@@ -46,8 +46,15 @@ class TerminalKeyboardBar extends StatefulWidget {
   /// Input line mode: key taps must NOT pull up the soft keyboard (the user is
   /// reading/scrolling and typing goes through the separate input field).
   final bool inputLineActive;
-  final bool composeActive;
-  final VoidCallback? onToggleCompose;
+
+  /// Whether the soft keyboard is currently up, so the fullscreen bar's
+  /// contextual keyboard/input-line control shows the right glyph.
+  final bool keyboardUp;
+
+  /// The contextual keyboard/input-line control: hide the soft keyboard when it
+  /// is up, otherwise hide or show the input line. Shown in the bar's leading
+  /// slot only in fullscreen (the header is hidden then).
+  final VoidCallback? onToggleKeyboardCompose;
 
   /// Starts the phone-file upload flow for the active session.
   final VoidCallback? onUpload;
@@ -78,8 +85,8 @@ class _TerminalKeyboardBarState extends State<TerminalKeyboardBar> {
   bool get fullscreen => widget.fullscreen;
   VoidCallback get onToggleFullscreen => widget.onToggleFullscreen;
   bool get inputLineActive => widget.inputLineActive;
-  bool get composeActive => widget.composeActive;
-  VoidCallback? get onToggleCompose => widget.onToggleCompose;
+  bool get keyboardUp => widget.keyboardUp;
+  VoidCallback? get onToggleKeyboardCompose => widget.onToggleKeyboardCompose;
   VoidCallback? get onUpload => widget.onUpload;
   VoidCallback get onEnterMuxerScrollMode => widget.onEnterMuxerScrollMode;
   VoidCallback get onExitMuxerScrollMode => widget.onExitMuxerScrollMode;
@@ -150,6 +157,14 @@ class _TerminalKeyboardBarState extends State<TerminalKeyboardBar> {
                   child: Row(
                     crossAxisAlignment: CrossAxisAlignment.stretch,
                     children: [
+                      // In fullscreen the header is hidden, so the bar carries
+                      // the same contextual keyboard/input-line control in its
+                      // leading, non-scrolling slot.
+                      if (fullscreen)
+                        Padding(
+                          padding: EdgeInsets.only(left: safePadding.left),
+                          child: _buildKeyboardComposeButton(),
+                        ),
                       Expanded(
                         child: _expanded
                             ? _buildDrawer(
@@ -177,22 +192,6 @@ class _TerminalKeyboardBarState extends State<TerminalKeyboardBar> {
                                 ],
                               ),
                       ),
-                      // One-tap keyboard dismissal, shown only while the soft
-                      // keyboard is up so it never competes for space otherwise.
-                      // Read the raw view insets: the surrounding Scaffold strips
-                      // bottom viewInsets from the body's MediaQuery, so
-                      // viewInsetsOf would read 0 here.
-                      if (View.of(context).viewInsets.bottom > 0)
-                        Align(
-                          alignment: Alignment.bottomCenter,
-                          child: _ChromeButton(
-                            tooltip: 'Hide keyboard',
-                            icon: Icons.keyboard_hide_rounded,
-                            color: palette.mutedForegroundFor(brightness),
-                            onPressed: () =>
-                                FocusManager.instance.primaryFocus?.unfocus(),
-                          ),
-                        ),
                     ],
                   ),
                 ),
@@ -338,6 +337,25 @@ class _TerminalKeyboardBarState extends State<TerminalKeyboardBar> {
     );
   }
 
+  /// The fullscreen bar's leading contextual control, the same action as the
+  /// header button: tap hides the soft keyboard when it is up, otherwise it
+  /// hides or shows the input line. Chrome, not a keycap, pinned outside the
+  /// scrolling strip.
+  Widget _buildKeyboardComposeButton() {
+    return _ChromeButton(
+      key: keyboardBarKeyboardComposeKey,
+      tooltip: keyboardUp
+          ? 'Hide keyboard'
+          : (inputLineActive ? 'Hide input line' : 'Input line'),
+      icon: keyboardUp ? Icons.keyboard_hide_rounded : Icons.edit_note_rounded,
+      iconSize: _toggleIconSize,
+      color: !keyboardUp && inputLineActive
+          ? palette.accentFor(brightness)
+          : palette.mutedForegroundFor(brightness),
+      onPressed: onToggleKeyboardCompose ?? () {},
+    );
+  }
+
   /// The drawer toggle: chrome, not a keycap — a borderless, muted disclosure
   /// chevron, smaller than the arrow keys' glyphs and with no keycap behind
   /// it, so it never reads as a cursor key beside the pad.
@@ -479,13 +497,6 @@ class _TerminalKeyboardBarState extends State<TerminalKeyboardBar> {
           _focusTerminal();
         },
       ),
-      TerminalKeyboardAction.compose => _ToggleKey(
-        label: action.label,
-        palette: palette,
-        brightness: brightness,
-        selected: composeActive,
-        onPressed: () => onToggleCompose?.call(),
-      ),
       TerminalKeyboardAction.fullscreen => _Key(
         icon: fullscreen
             ? Icons.fullscreen_exit_rounded
@@ -608,7 +619,6 @@ class _TerminalKeyboardBarState extends State<TerminalKeyboardBar> {
       case TerminalKeyboardAction.functionKeys:
       case TerminalKeyboardAction.muxer:
       case TerminalKeyboardAction.snippets:
-      case TerminalKeyboardAction.compose:
       case TerminalKeyboardAction.upload:
         break;
     }
@@ -894,6 +904,9 @@ const keyboardBarSymbolsKey = Key('keyboardBarSymbols');
 /// Identifies the scrim that softens each scrolling row into the dock.
 const keyboardBarEdgeFadeKey = Key('keyboardBarEdgeFade');
 
+/// Identifies the fullscreen bar's leading keyboard/input-line button.
+const keyboardBarKeyboardComposeKey = Key('keyboardBarKeyboardCompose');
+
 /// The primary keys the open drawer lifts from the bottom row onto the top
 /// row, ahead of the shell symbols, so its two rows carry a balanced load.
 const _upperRowActions = {
@@ -1027,6 +1040,7 @@ class _ChromeButton extends StatelessWidget {
     required this.color,
     required this.onPressed,
     this.iconSize = 20,
+    super.key,
   });
 
   final String tooltip;

@@ -76,7 +76,6 @@ enum TerminalKeyboardAction {
   paste,
   functionKeys,
   snippets,
-  compose,
   upload,
 }
 
@@ -221,7 +220,6 @@ const preTrackingTerminalKeyboardActionNames = <String>{
   'dash',
   'paste',
   'functionKeys',
-  'compose',
 };
 
 const defaultTerminalKeyboardItems = [
@@ -366,7 +364,6 @@ extension TerminalKeyboardActionDetails on TerminalKeyboardAction {
     TerminalKeyboardAction.functionKeys => 'Fn',
     TerminalKeyboardAction.muxer => 'Muxer',
     TerminalKeyboardAction.snippets => 'Snip',
-    TerminalKeyboardAction.compose => 'Compose',
     TerminalKeyboardAction.upload => 'Upload',
   };
 }
