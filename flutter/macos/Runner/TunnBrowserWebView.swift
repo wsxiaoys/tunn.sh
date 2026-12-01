@@ -104,11 +104,6 @@ final class TunnBrowserPlatformView: NSView {
   private let channel: FlutterMethodChannel
   private var observations: [NSKeyValueObservation] = []
 
-  /// Whether this view asks sites for their desktop layout. Flips the
-  /// `preferredContentMode` of every navigation from `handle(_:)`'s
-  /// `setDesktopMode`.
-  private var desktopMode = false
-
   /// Builds the SOCKS5 `ProxyConfiguration` from the creation params, or nil
   /// when no proxy was supplied (the view then dials directly).
   private static func socksProxy(from params: [String: Any]) -> ProxyConfiguration? {
@@ -225,12 +220,9 @@ final class TunnBrowserPlatformView: NSView {
       findInPage(query: query, forward: args["forward"] as? Bool ?? true, result: result)
     case "clearFindInPage":
       webView.evaluateJavaScript(Self.findClearCall) { _, _ in result(nil) }
-    case "setDesktopMode":
-      desktopMode = (call.arguments as? [String: Any])?["enabled"] as? Bool ?? false
-      // Reload so the site re-renders in the new content mode.
-      if let url = webView.url {
-        webView.load(URLRequest(url: url))
-      }
+    case "setPageZoom":
+      let zoom = (call.arguments as? [String: Any])?["zoom"] as? Double ?? 1.0
+      webView.pageZoom = CGFloat(zoom)
       result(nil)
     case "clearSiteData":
       WKWebsiteDataStore.default().removeData(
@@ -395,19 +387,6 @@ final class TunnBrowserPlatformView: NSView {
 }
 
 extension TunnBrowserPlatformView: WKNavigationDelegate {
-  /// Applies the tab's desktop/mobile content mode to every navigation, so a
-  /// site lays itself out for the mode the user picked. Other policies are left
-  /// to the default (allow).
-  func webView(
-    _ webView: WKWebView,
-    decidePolicyFor navigationAction: WKNavigationAction,
-    preferences: WKWebpagePreferences,
-    decisionHandler: @escaping (WKNavigationActionPolicy, WKWebpagePreferences) -> Void
-  ) {
-    preferences.preferredContentMode = desktopMode ? .desktop : .mobile
-    decisionHandler(.allow, preferences)
-  }
-
   func webView(_ webView: WKWebView, didStartProvisionalNavigation navigation: WKNavigation!) {
     emitNavigationState()
   }

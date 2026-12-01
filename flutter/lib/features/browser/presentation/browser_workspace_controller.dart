@@ -23,7 +23,31 @@ class BrowserTab extends ChangeNotifier {
     driver.navigation.addListener(_onDriverChanged);
     driver.error.addListener(_onDriverChanged);
     _newTabSubscription = driver.openNewTab.listen(_onOpenNewTab);
+    _chromeSubscription = driver.chromeCollapsed.listen(_onChromeCollapsed);
   }
+
+  /// The discrete page-zoom factors the `A-` / `A+` controls step through, from
+  /// 50% to 200%.
+  static const List<double> zoomSteps = <double>[
+    0.5,
+    0.75,
+    0.9,
+    1.0,
+    1.15,
+    1.25,
+    1.5,
+    1.75,
+    2.0,
+  ];
+
+  /// The smallest page zoom the tab allows.
+  static const double minPageZoom = 0.5;
+
+  /// The largest page zoom the tab allows.
+  static const double maxPageZoom = 2.0;
+
+  /// The zoom a reset returns to (the site's natural size).
+  static const double defaultPageZoom = 1.0;
 
   /// A stable id, used as the tab's widget key (so its platform view survives
   /// switches) and by [BrowserWorkspaceController.switchTab] / [closeTab].
@@ -33,6 +57,7 @@ class BrowserTab extends ChangeNotifier {
   final BrowserWebViewDriver driver;
 
   StreamSubscription<String>? _newTabSubscription;
+  StreamSubscription<bool>? _chromeSubscription;
 
   /// Called with each `target="_blank"` URL this tab's web view asked to open
   /// in a new tab. Set by the owning workspace.
@@ -102,12 +127,34 @@ class BrowserTab extends ChangeNotifier {
 
   Future<void> stop() => driver.stopLoading();
 
-  bool _desktopMode = false;
+  bool _chromeCollapsed = false;
 
-  /// Whether this tab asks the web view for the desktop content mode. Starts
-  /// false (mobile) and is per-tab, so flipping it on one tab leaves the others
-  /// alone.
-  bool get desktopMode => _desktopMode;
+  /// Whether this tab's web view reports the browser chrome should collapse
+  /// (the user scrolled down in the page). Always false until the native view
+  /// says otherwise; the page forces it back to false on a tab switch.
+  bool get chromeCollapsed => _chromeCollapsed;
+
+  /// Expands this tab's chrome again (used when the page forces the bars back,
+  /// e.g. on a tab switch).
+  void expandChrome() {
+    if (!_chromeCollapsed) {
+      return;
+    }
+    _chromeCollapsed = false;
+    notifyListeners();
+  }
+
+  double _pageZoom = defaultPageZoom;
+
+  /// This tab's page-zoom factor (1.0 is the site's natural size). Per-tab, so
+  /// zooming one tab leaves the others alone.
+  double get pageZoom => _pageZoom;
+
+  /// Whether the tab can zoom in further.
+  bool get canZoomIn => _pageZoom < maxPageZoom;
+
+  /// Whether the tab can zoom out further.
+  bool get canZoomOut => _pageZoom > minPageZoom;
 
   /// Highlights [query] in this tab's page and reports the active match and the
   /// total. See [BrowserWebViewDriver.findInPage].
@@ -117,20 +164,41 @@ class BrowserTab extends ChangeNotifier {
   /// Removes this tab's find-in-page highlights.
   Future<void> clearFindInPage() => driver.clearFindInPage();
 
-  /// Sets this tab's desktop/mobile mode. Flips the flag (and notifies, so the
-  /// menu reflects it at once) before the web view reloads the page. A no-op
-  /// when the mode already matches.
-  Future<void> setDesktopMode(bool enabled) {
-    if (_desktopMode == enabled) {
+  /// Sets this tab's page zoom, clamping to [minPageZoom]..[maxPageZoom]. Flips
+  /// the value (and notifies, so the menu reflects it at once) before the web
+  /// view applies it. A no-op when the clamped zoom already matches.
+  Future<void> setPageZoom(double zoom) {
+    final clamped = zoom.clamp(minPageZoom, maxPageZoom);
+    if (_pageZoom == clamped) {
       return Future<void>.value();
     }
-    _desktopMode = enabled;
+    _pageZoom = clamped;
     notifyListeners();
-    return driver.setDesktopMode(enabled);
+    return driver.setPageZoom(clamped);
   }
 
-  /// Flips this tab between the desktop and mobile content mode.
-  Future<void> toggleDesktopMode() => setDesktopMode(!_desktopMode);
+  /// Steps this tab's zoom up to the next factor. A no-op at the maximum.
+  Future<void> zoomIn() {
+    for (final step in zoomSteps) {
+      if (step > _pageZoom) {
+        return setPageZoom(step);
+      }
+    }
+    return Future<void>.value();
+  }
+
+  /// Steps this tab's zoom down to the previous factor. A no-op at the minimum.
+  Future<void> zoomOut() {
+    for (final step in zoomSteps.reversed) {
+      if (step < _pageZoom) {
+        return setPageZoom(step);
+      }
+    }
+    return Future<void>.value();
+  }
+
+  /// Returns this tab to the site's natural zoom (100%).
+  Future<void> resetZoom() => setPageZoom(defaultPageZoom);
 
   /// Clears every site's cookies, cache, and local storage.
   Future<void> clearSiteData() => driver.clearSiteData();
@@ -156,9 +224,18 @@ class BrowserTab extends ChangeNotifier {
 
   void _onOpenNewTab(String url) => onOpenNewTab?.call(url);
 
+  void _onChromeCollapsed(bool collapsed) {
+    if (_chromeCollapsed == collapsed) {
+      return;
+    }
+    _chromeCollapsed = collapsed;
+    notifyListeners();
+  }
+
   @override
   void dispose() {
     _newTabSubscription?.cancel();
+    _chromeSubscription?.cancel();
     driver.navigation.removeListener(_onDriverChanged);
     driver.error.removeListener(_onDriverChanged);
     nativeController?.dispose();
@@ -407,18 +484,36 @@ class BrowserWorkspaceController extends ChangeNotifier {
   /// The active tab's native controller, when it has one.
   NativeBrowserController? get nativeController => activeTab?.nativeController;
 
-  /// Whether the active tab asks for the desktop content mode, or false when no
-  /// tab is open. Backs the page-actions menu's toggle.
-  bool get desktopMode => activeTab?.desktopMode ?? false;
+  /// Whether the active tab's web view reports the browser chrome should
+  /// collapse (the user scrolled down). False when no tab is open.
+  bool get chromeCollapsed => activeTab?.chromeCollapsed ?? false;
 
-  /// Sets the active tab's desktop/mobile mode. A no-op with no tab open.
-  Future<void> setDesktopMode(bool enabled) =>
-      activeTab?.setDesktopMode(enabled) ?? Future<void>.value();
+  /// Expands the active tab's chrome again, e.g. when the page forces the bars
+  /// back on a tab switch or a tap on the reveal strip.
+  void expandChrome() => activeTab?.expandChrome();
 
-  /// Flips the active tab between the desktop and mobile content mode. A no-op
-  /// with no tab open.
-  Future<void> toggleDesktopMode() =>
-      activeTab?.toggleDesktopMode() ?? Future<void>.value();
+  /// The active tab's page-zoom factor, or 1.0 when no tab is open. Backs the
+  /// page-actions menu's `A- / 100% / A+` controls.
+  double get pageZoom => activeTab?.pageZoom ?? BrowserTab.defaultPageZoom;
+
+  /// Whether the active tab can zoom in further. False with no tab open.
+  bool get canZoomIn => activeTab?.canZoomIn ?? false;
+
+  /// Whether the active tab can zoom out further. False with no tab open.
+  bool get canZoomOut => activeTab?.canZoomOut ?? false;
+
+  /// Sets the active tab's page zoom. A no-op with no tab open.
+  Future<void> setPageZoom(double zoom) =>
+      activeTab?.setPageZoom(zoom) ?? Future<void>.value();
+
+  /// Steps the active tab's zoom up. A no-op with no tab open.
+  Future<void> zoomIn() => activeTab?.zoomIn() ?? Future<void>.value();
+
+  /// Steps the active tab's zoom down. A no-op with no tab open.
+  Future<void> zoomOut() => activeTab?.zoomOut() ?? Future<void>.value();
+
+  /// Returns the active tab to 100% zoom. A no-op with no tab open.
+  Future<void> resetZoom() => activeTab?.resetZoom() ?? Future<void>.value();
 
   /// Finds [query] in the active tab's page. A no-op returning
   /// [BrowserFindResult.none] with no tab open.

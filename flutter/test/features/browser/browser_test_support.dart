@@ -54,6 +54,15 @@ class FakeBrowserWebViewDriver implements BrowserWebViewDriver {
   /// Emits a `target="_blank"` request, as the native view would.
   void emitOpenNewTab(String url) => _openNewTab.add(url);
 
+  final StreamController<bool> _chromeCollapsed =
+      StreamController<bool>.broadcast();
+
+  @override
+  Stream<bool> get chromeCollapsed => _chromeCollapsed.stream;
+
+  /// Emits a scroll-to-collapse state change, as the native view would.
+  void emitChromeCollapsed(bool collapsed) => _chromeCollapsed.add(collapsed);
+
   final List<String> loads = <String>[];
   int backs = 0;
   int forwards = 0;
@@ -70,8 +79,8 @@ class FakeBrowserWebViewDriver implements BrowserWebViewDriver {
 
   int findClears = 0;
 
-  /// Each `setDesktopMode` call, in order.
-  final List<bool> desktopModes = <bool>[];
+  /// Each `setPageZoom` call, in order.
+  final List<double> pageZooms = <double>[];
 
   int siteDataClears = 0;
 
@@ -92,8 +101,8 @@ class FakeBrowserWebViewDriver implements BrowserWebViewDriver {
   }
 
   @override
-  Future<void> setDesktopMode(bool enabled) async {
-    desktopModes.add(enabled);
+  Future<void> setPageZoom(double zoom) async {
+    pageZooms.add(zoom);
   }
 
   @override
@@ -129,6 +138,7 @@ class FakeBrowserWebViewDriver implements BrowserWebViewDriver {
 
   void dispose() {
     _openNewTab.close();
+    _chromeCollapsed.close();
     navigation.dispose();
     error.dispose();
   }

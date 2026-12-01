@@ -444,5 +444,38 @@ void main() {
       expect(find.text('Open in Browser'), findsNothing);
       expect(opened, isEmpty);
     });
+
+    testWidgets('the sheet keeps Open in Browser on one line at a phone width', (
+      tester,
+    ) async {
+      // A 390pt-wide phone: the row must not split `Open in Browser` across two
+      // lines under an equal-width `Copy`.
+      tester.view.physicalSize = const Size(390 * 3, 844 * 3);
+      tester.view.devicePixelRatio = 3;
+      addTearDown(tester.view.reset);
+      final opened = <String>[];
+      await pumpUrlTerminal(
+        tester,
+        'VITE ready at http://localhost:5173\r\n',
+        opened,
+      );
+
+      await tapCell(tester, const CellOffset(20, 0));
+
+      final label = find.text('Open in Browser');
+      expect(label, findsOneWidget);
+      // One text line, not the cramped two-line wrap.
+      expect(tester.getSize(label).height, lessThan(30));
+
+      // `Copy` is sized to its content, so the primary action takes the rest of
+      // the row instead of an even 50/50 split.
+      final copyWidth = tester
+          .getSize(find.widgetWithText(OutlinedButton, 'Copy'))
+          .width;
+      final openWidth = tester
+          .getSize(find.widgetWithText(FilledButton, 'Open in Browser'))
+          .width;
+      expect(openWidth, greaterThan(copyWidth + 40));
+    });
   });
 }

@@ -128,6 +128,7 @@ class _TerminalPageState extends State<TerminalPage> {
     final resolvedUrl = rewriteLoopbackForNode(rawUrl, nodeName);
     final action = await showModalBottomSheet<_TerminalUrlAction>(
       context: context,
+      showDragHandle: true,
       builder: (context) => _TerminalUrlSheet(
         url: resolvedUrl,
         rewrittenFrom: resolvedUrl == rawUrl ? null : rawUrl,
@@ -464,7 +465,7 @@ class _TerminalUrlSheet extends StatelessWidget {
     final theme = Theme.of(context);
     return SafeArea(
       child: Padding(
-        padding: const EdgeInsets.fromLTRB(20, 16, 20, 12),
+        padding: const EdgeInsets.fromLTRB(20, 8, 20, 20),
         child: Column(
           mainAxisSize: MainAxisSize.min,
           crossAxisAlignment: CrossAxisAlignment.stretch,
@@ -489,13 +490,14 @@ class _TerminalUrlSheet extends StatelessWidget {
             const SizedBox(height: 16),
             Row(
               children: [
-                Expanded(
-                  child: OutlinedButton.icon(
-                    onPressed: () =>
-                        Navigator.of(context).pop(_TerminalUrlAction.copy),
-                    icon: const Icon(Icons.copy_outlined),
-                    label: const Text('Copy'),
-                  ),
+                // `Copy` is sized to its own content, so the primary
+                // `Open in Browser` action keeps the rest of the row and stays
+                // on one line at a phone width.
+                OutlinedButton.icon(
+                  onPressed: () =>
+                      Navigator.of(context).pop(_TerminalUrlAction.copy),
+                  icon: const Icon(Icons.copy_outlined),
+                  label: const Text('Copy'),
                 ),
                 const SizedBox(width: 12),
                 Expanded(
@@ -503,7 +505,12 @@ class _TerminalUrlSheet extends StatelessWidget {
                     onPressed: () =>
                         Navigator.of(context).pop(_TerminalUrlAction.open),
                     icon: const Icon(Icons.open_in_new),
-                    label: const Text('Open in Browser'),
+                    label: const Text(
+                      'Open in Browser',
+                      maxLines: 1,
+                      softWrap: false,
+                      overflow: TextOverflow.ellipsis,
+                    ),
                   ),
                 ),
               ],

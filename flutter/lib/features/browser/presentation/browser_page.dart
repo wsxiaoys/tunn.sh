@@ -58,7 +58,8 @@ class BrowserPage extends StatefulWidget {
   State<BrowserPage> createState() => _BrowserPageState();
 }
 
-class _BrowserPageState extends State<BrowserPage> {
+class _BrowserPageState extends State<BrowserPage>
+    with SingleTickerProviderStateMixin {
   // Seeded from the active tab's address so re-opening the Browser with a tab
   // already loaded shows its URL before the web view reports a navigation.
   late final TextEditingController _addressController = TextEditingController(
@@ -89,6 +90,22 @@ class _BrowserPageState extends State<BrowserPage> {
   /// spin up an idle `WKWebView`. Once mounted, a tab stays mounted across
   /// switches (the M1 keep-alive behavior).
   final Set<String> _mountedTabIds = <String>{};
+
+  /// Drives the Safari-style collapse of the top AppBar and the bottom toolbar,
+  /// from 1.0 (fully expanded) to 0.0 (fully collapsed).
+  late final AnimationController _chromeController = AnimationController(
+    vsync: this,
+    duration: const Duration(milliseconds: 180),
+    value: 1.0,
+  );
+
+  /// Whether the chrome is currently collapsed, so the body can show the
+  /// tap-to-expand strip. Mirrors the animation's target, not its exact value.
+  bool _chromeCollapsed = false;
+
+  /// The tab the last collapse decision was made for, so a tab switch can force
+  /// the chrome back open.
+  BrowserTab? _chromeTab;
 
   /// Drops the ids of tabs that are no longer open.
   void _pruneMountedTabs(List<BrowserTab> tabs) {
@@ -122,6 +139,7 @@ class _BrowserPageState extends State<BrowserPage> {
     _addressFocus.dispose();
     _findController.dispose();
     _findFocus.dispose();
+    _chromeController.dispose();
     super.dispose();
   }
 
@@ -141,10 +159,12 @@ class _BrowserPageState extends State<BrowserPage> {
         extentOffset: _addressController.text.length,
       );
     }
-    // Focusing or leaving the bar shows / dismisses the autocomplete dropdown.
+    // Focusing or leaving the bar shows / dismisses the autocomplete dropdown,
+    // and always brings the chrome back (the whole bar must be visible to type).
     if (mounted) {
       setState(() {});
     }
+    _syncChrome();
   }
 
   /// Rebuilds for the autocomplete dropdown as the user types, but only while
@@ -178,6 +198,49 @@ class _BrowserPageState extends State<BrowserPage> {
         setState(() {});
       }
     }
+    _syncChrome();
+  }
+
+  /// The chrome-collapse state the page wants right now: the active tab's web
+  /// view asked for it, and nothing overrides that. The bars stay expanded
+  /// while there is no page, while the address bar is focused or the find bar
+  /// is open, and until the proxy is ready.
+  bool get _chromeShouldCollapse {
+    final workspace = widget.workspace;
+    return workspace.chromeCollapsed &&
+        workspace.hasPage &&
+        !_addressFocus.hasFocus &&
+        !_findVisible &&
+        workspace.status == BrowserProxyStatus.ready;
+  }
+
+  /// Settles the chrome animation and the reveal-strip visibility. Any tab
+  /// switch force-expands the chrome, so a page the user has not scrolled in
+  /// this session never opens already collapsed.
+  void _syncChrome() {
+    if (!mounted) {
+      return;
+    }
+    final active = widget.workspace.activeTab;
+    if (active != _chromeTab) {
+      _chromeTab = active;
+      active?.expandChrome();
+    }
+    final collapsed = _chromeShouldCollapse;
+    if (collapsed != _chromeCollapsed) {
+      setState(() => _chromeCollapsed = collapsed);
+    }
+    if (collapsed) {
+      _chromeController.reverse();
+    } else {
+      _chromeController.forward();
+    }
+  }
+
+  /// Brings the chrome back from the collapsed state (the reveal strip's tap).
+  void _expandChrome() {
+    widget.workspace.expandChrome();
+    _syncChrome();
   }
 
   void _openInitialTarget() {
@@ -294,7 +357,9 @@ class _BrowserPageState extends State<BrowserPage> {
       builder: (context) => _PageActionsSheet(
         canCopyUrl: workspace.hasPage && workspace.url.isNotEmpty,
         canUsePage: workspace.hasPage,
-        desktopMode: workspace.desktopMode,
+        pageZoom: workspace.pageZoom,
+        canZoomIn: workspace.hasPage && workspace.canZoomIn,
+        canZoomOut: workspace.hasPage && workspace.canZoomOut,
       ),
     );
     if (!mounted || action == null) {
@@ -306,8 +371,12 @@ class _BrowserPageState extends State<BrowserPage> {
         _showSnackBar('URL copied');
       case _PageAction.findInPage:
         _openFindBar();
-      case _PageAction.toggleDesktopSite:
-        await workspace.toggleDesktopMode();
+      case _PageAction.zoomIn:
+        await workspace.zoomIn();
+      case _PageAction.zoomOut:
+        await workspace.zoomOut();
+      case _PageAction.resetZoom:
+        await workspace.resetZoom();
       case _PageAction.clearSiteData:
         await _confirmClearSiteData();
     }
@@ -364,6 +433,7 @@ class _BrowserPageState extends State<BrowserPage> {
       _findResult = BrowserFindResult.none;
       _findController.clear();
     });
+    _syncChrome();
     _findFocus.requestFocus();
   }
 
@@ -402,13 +472,100 @@ class _BrowserPageState extends State<BrowserPage> {
     if (clearHighlights && tab != null) {
       unawaited(tab.clearFindInPage());
     }
+    _syncChrome();
   }
 
   @override
   Widget build(BuildContext context) {
     final workspace = widget.workspace;
-    return Scaffold(
-      appBar: AppBar(
+    // Rebuild on every tick of the collapse animation so the reserved height of
+    // the AppBar (and the bottom bar) follows the bars' visible portion.
+    return ListenableBuilder(
+      listenable: _chromeController,
+      builder: (context, _) {
+        final size = _chromeController.value;
+        return Scaffold(
+          appBar: _chromeTopBar(context, workspace, size),
+          body: TunnBackdrop(
+            palette: widget.palette,
+            child: SafeArea(
+              child: Stack(
+                children: [
+                  Positioned.fill(
+                    child: ListenableBuilder(
+                      listenable: workspace,
+                      builder: (context, _) => _buildBody(context),
+                    ),
+                  ),
+                  // A collapsed page can be non-scrollable (or the scroll
+                  // position can be restored), so the bars are also restorable
+                  // with a tap on this strip.
+                  if (_chromeCollapsed)
+                    Positioned(
+                      top: 0,
+                      left: 0,
+                      right: 0,
+                      child: Center(
+                        child: _ChromeRevealStrip(onTap: _expandChrome),
+                      ),
+                    ),
+                ],
+              ),
+            ),
+          ),
+          bottomNavigationBar: _chromeBottomBar(
+            ListenableBuilder(
+              listenable: workspace,
+              builder: (context, _) => _toolbar(context),
+            ),
+            size,
+          ),
+        );
+      },
+    );
+  }
+
+  /// The top chrome, clipped to [size] (1.0 expanded, 0.0 hidden) so scrolling
+  /// down slides the AppBar up out of the way while the body takes the space.
+  PreferredSizeWidget _chromeTopBar(
+    BuildContext context,
+    BrowserWorkspaceController workspace,
+    double size,
+  ) {
+    final full = kToolbarHeight + MediaQuery.paddingOf(context).top + 2;
+    return PreferredSize(
+      key: const ValueKey('browser-top-chrome'),
+      preferredSize: Size.fromHeight(full * size),
+      child: ClipRect(
+        child: Align(
+          alignment: Alignment.bottomCenter,
+          heightFactor: size,
+          child: SizedBox(
+            height: full,
+            width: double.infinity,
+            child: _appBar(context, workspace),
+          ),
+        ),
+      ),
+    );
+  }
+
+  /// The bottom toolbar, clipped to [size] so scrolling down slides it down out
+  /// of the way. The bar keeps its natural height (including any safe-area
+  /// inset), so only the visible fraction is reserved.
+  Widget _chromeBottomBar(Widget child, double size) {
+    return ClipRect(
+      key: const ValueKey('browser-bottom-chrome'),
+      child: Align(
+        alignment: Alignment.topCenter,
+        heightFactor: size,
+        child: child,
+      ),
+    );
+  }
+
+  Widget _appBar(BuildContext context, BrowserWorkspaceController workspace) {
+    return AppBar(
         leading: IconButton(
           tooltip: 'Room',
           icon: const Icon(Icons.arrow_back_rounded),
@@ -484,21 +641,7 @@ class _BrowserPageState extends State<BrowserPage> {
             ),
           ),
         ),
-      ),
-      body: TunnBackdrop(
-        palette: widget.palette,
-        child: SafeArea(
-          child: ListenableBuilder(
-            listenable: workspace,
-            builder: (context, _) => _buildBody(context),
-          ),
-        ),
-      ),
-      bottomNavigationBar: ListenableBuilder(
-        listenable: workspace,
-        builder: (context, _) => _toolbar(context),
-      ),
-    );
+      );
   }
 
   Future<void> _reloadActive() async {
@@ -748,26 +891,36 @@ class _BrowserPageState extends State<BrowserPage> {
 }
 
 /// The actions the page-actions (`⋮`) sheet can pop.
-enum _PageAction { copyUrl, findInPage, toggleDesktopSite, clearSiteData }
+enum _PageAction { copyUrl, findInPage, zoomIn, zoomOut, resetZoom, clearSiteData }
 
-/// The compact `⋮` page-actions sheet: copy the current URL, find in page, flip
-/// the desktop/mobile content mode, or clear the site data. Each tile pops its
-/// [_PageAction] (or is disabled when the page has nothing to act on).
+/// The compact `⋮` page-actions sheet: copy the current URL, find in page,
+/// step the page zoom up / down / back to 100%, or clear the site data. Each
+/// tile pops its [_PageAction] (or is disabled when the page has nothing to act
+/// on).
 class _PageActionsSheet extends StatelessWidget {
   const _PageActionsSheet({
     required this.canCopyUrl,
     required this.canUsePage,
-    required this.desktopMode,
+    required this.pageZoom,
+    required this.canZoomIn,
+    required this.canZoomOut,
   });
 
   /// Whether there is a non-empty URL to copy.
   final bool canCopyUrl;
 
-  /// Whether the active tab has a page (find / desktop mode need one).
+  /// Whether the active tab has a page (find / zoom need one).
   final bool canUsePage;
 
-  /// The active tab's current desktop/mobile mode.
-  final bool desktopMode;
+  /// The active tab's current page zoom (1.0 is 100%).
+  final double pageZoom;
+
+  /// Whether zooming in / out is still possible.
+  final bool canZoomIn;
+  final bool canZoomOut;
+
+  /// The zoom rendered as a whole percent, e.g. `100%`.
+  String get _zoomLabel => '${(pageZoom * 100).round()}%';
 
   @override
   Widget build(BuildContext context) {
@@ -798,19 +951,45 @@ class _PageActionsSheet extends StatelessWidget {
           ),
           ListTile(
             enabled: canUsePage,
-            leading: const Icon(Icons.desktop_windows_rounded),
-            title: const Text('Desktop site'),
-            subtitle: Text(desktopMode ? 'On' : 'Off'),
-            trailing: Switch(
-              value: desktopMode,
-              onChanged: canUsePage
-                  ? (_) => Navigator.of(context).pop(
-                      _PageAction.toggleDesktopSite,
-                    )
-                  : null,
+            leading: const Icon(Icons.text_fields_rounded),
+            title: const Text('Page zoom'),
+            trailing: Row(
+              mainAxisSize: MainAxisSize.min,
+              children: [
+                IconButton(
+                  tooltip: 'Zoom out',
+                  icon: const Icon(Icons.text_decrease_rounded),
+                  onPressed: canUsePage && canZoomOut
+                      ? () => Navigator.of(context).pop(_PageAction.zoomOut)
+                      : null,
+                ),
+                TextButton(
+                  key: const ValueKey('page-zoom-reset'),
+                  onPressed: canUsePage
+                      ? () => Navigator.of(context).pop(_PageAction.resetZoom)
+                      : null,
+                  style: TextButton.styleFrom(
+                    visualDensity: VisualDensity.compact,
+                    tapTargetSize: MaterialTapTargetSize.shrinkWrap,
+                    minimumSize: Size.zero,
+                    padding: const EdgeInsets.symmetric(horizontal: 8),
+                  ),
+                  child: Text(
+                    _zoomLabel,
+                    key: const ValueKey('page-zoom-label'),
+                  ),
+                ),
+                IconButton(
+                  tooltip: 'Zoom in',
+                  icon: const Icon(Icons.text_increase_rounded),
+                  onPressed: canUsePage && canZoomIn
+                      ? () => Navigator.of(context).pop(_PageAction.zoomIn)
+                      : null,
+                ),
+              ],
             ),
             onTap: canUsePage
-                ? () => Navigator.of(context).pop(_PageAction.toggleDesktopSite)
+                ? () => Navigator.of(context).pop(_PageAction.resetZoom)
                 : null,
           ),
           ListTile(
@@ -897,6 +1076,48 @@ class _FindInPageBar extends StatelessWidget {
               onPressed: onClose,
             ),
           ],
+        ),
+      ),
+    );
+  }
+}
+
+/// The subtle strip shown at the top of the page while the chrome is collapsed.
+/// Tapping it brings the AppBar and the bottom toolbar back, so the chrome is
+/// always restorable — even on a page that cannot scroll.
+class _ChromeRevealStrip extends StatelessWidget {
+  const _ChromeRevealStrip({required this.onTap});
+
+  final VoidCallback onTap;
+
+  @override
+  Widget build(BuildContext context) {
+    final theme = Theme.of(context);
+    return Padding(
+      padding: const EdgeInsets.only(top: 6),
+      child: Tooltip(
+        message: 'Show browser controls',
+        child: InkWell(
+          key: const ValueKey('chrome-reveal-strip'),
+          onTap: onTap,
+          borderRadius: BorderRadius.circular(12),
+          child: Container(
+            width: 46,
+            height: 22,
+            alignment: Alignment.center,
+            decoration: BoxDecoration(
+              color: theme.colorScheme.surfaceContainerHighest.withValues(
+                alpha: 0.85,
+              ),
+              borderRadius: BorderRadius.circular(12),
+              border: Border.all(color: theme.colorScheme.outlineVariant),
+            ),
+            child: Icon(
+              Icons.keyboard_arrow_down_rounded,
+              size: 18,
+              color: theme.colorScheme.onSurfaceVariant,
+            ),
+          ),
         ),
       ),
     );
