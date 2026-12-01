@@ -579,6 +579,49 @@ else
 	echo "release-ios: exported $ipa"
 fi
 
+# --- engine export gate -----------------------------------------------------
+
+# iOS resolves the embedded dial engine through DynamicLibrary.process(), i.e.
+# dlsym against the *process image*'s export trie — never a dlopen'd library.
+# Two separate things have to hold for that trie to carry the symbols:
+#
+#   * the linker must be told to export them (-Wl,-exported_symbols_list,
+#     …/Runner/tunn-exports.txt); `-Wl,-u,<sym>` only roots a symbol so it is
+#     kept, and for a main executable ld64 does not export it by default;
+#   * the archive's Install step must not strip them away again — Xcode's
+#     Release strip style is `all`, a full `strip` that empties the main
+#     executable's symbol table after linking, so the Runner target sets
+#     `STRIP_STYLE = non-global`.
+#
+# `flutter build ios --release` never strips, so a device/simulator run looks
+# fine while the uploaded build resolves nothing: every browse shows "Browsing
+# is unavailable" and the Terminal silently falls back to the relay bastion.
+# Refuse to upload such a binary.
+engine_bin=$flutter_dir/build/ios/archive/Runner.xcarchive/Products/Applications/Runner.app/Runner
+exported_symbols="tunn_dial_start tunn_dial_stop tunn_dial_status tunn_dial_free tunn_netcheck tunn_socks_start tunn_socks_update_nodes tunn_socks_reset tunn_socks_stop"
+dyld_info_cmd="$xcrun dyld_info -exports $engine_bin"
+
+if [ "$dry_run" = 1 ]; then
+	echo "release-ios: DRY_RUN: $dyld_info_cmd"
+else
+	engine_exports=$("$xcrun" dyld_info -exports "$engine_bin") || {
+		echo "release-ios: $dyld_info_cmd: failed" >&2
+		exit 1
+	}
+	engine_missing=
+	for sym in $exported_symbols; do
+		printf '%s\n' "$engine_exports" | grep -qE "[[:space:]]_${sym}$" ||
+			engine_missing="$engine_missing $sym"
+	done
+	if [ -n "$engine_missing" ]; then
+		echo "release-ios: the embedded dial engine is not exported from $engine_bin; missing:$engine_missing" >&2
+		echo "release-ios: the archive must export the symbols the engine is resolved by, not merely link them (see ios/Runner/tunn-exports.txt and the Runner target's STRIP_STYLE)." >&2
+		echo "release-ios: inspect with: $dyld_info_cmd" >&2
+		exit 1
+	fi
+	echo "release-ios: the embedded dial engine is exported from $engine_bin"
+fi
+
 # --- upload -----------------------------------------------------------------
 
 # Both uploaders look the .p8 up *by file name* in search paths that include

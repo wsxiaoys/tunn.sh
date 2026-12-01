@@ -1,0 +1,37 @@
+# Linker symbols the iOS Runner binary must EXPORT — not merely link — so the
+# embedded dial engine resolves at runtime.
+#
+# iOS loads the engine through DynamicLibrary.process(): dlsym against the
+# *process image*'s export trie, never a dlopen'd library (macOS side-loads
+# libtunn.dylib instead). Two separate things are needed for that to work in the
+# artifact that actually ships, and both are easy to get wrong:
+#
+#   * the symbols must be in the export trie. `-force_load` (see the Runner
+#     target's OTHER_LDFLAGS) pulls the archive in and `-Wl,-u,<sym>` roots each
+#     function so the linker keeps it, but for a main executable ld64 exports a
+#     symbol only when asked to. This file is that ask:
+#     `-Wl,-exported_symbols_list,$(PROJECT_DIR)/Runner/tunn-exports.txt`.
+#   * the ARCHIVE must not strip them away again. Xcode's Release strip style is
+#     `all`, and the archive/Install step runs a full `strip` on the main
+#     executable *after* linking, which empties its symbol table and its export
+#     trie no matter what the linker was told. `flutter build ios --release`
+#     never strips (only archive/install does), which is why a device or
+#     simulator run looks fine while the TestFlight build cannot resolve the
+#     engine and the Browser shows "Browsing is unavailable". The Runner target
+#     therefore sets `STRIP_STYLE = non-global` (strips local symbols, keeps the
+#     exported globals).
+#
+# One symbol per line, in ld64's `-exported_symbols_list` format (the linker
+# name carries a leading underscore). Keep in sync with cmd/libtunn/export.go;
+# scripts/release-ios.sh fails the upload when the finished binary is missing
+# any of them, and flutter/tool/build_tunn_dial_ios.sh checks the archive
+# defines them.
+_tunn_dial_start
+_tunn_dial_stop
+_tunn_dial_status
+_tunn_dial_free
+_tunn_netcheck
+_tunn_socks_start
+_tunn_socks_update_nodes
+_tunn_socks_reset
+_tunn_socks_stop

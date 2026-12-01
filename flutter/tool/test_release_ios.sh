@@ -140,6 +140,7 @@ fi
 want "--apiKey $keyid" "upload passes --apiKey"
 want "--apiIssuer $issuer" "upload passes --apiIssuer"
 want "appstoreconnect.apple.com/apps/$test_app_id/testflight/ios" "prints the TestFlight URL for TUNN_IOS_APP_ID"
+want "dyld_info -exports" "DRY_RUN prints the engine export check"
 if grep -q "appstoreconnect/private_keys" "$log"; then
 	bad "staged a key copy even though the key was already in a search path"
 else
@@ -267,6 +268,41 @@ else
 fi
 rm -f "$manual_plist"
 
+# --- 4f. the Runner target's engine exports and strip style -----------------
+
+# The uploaded binary is the ARCHIVED one, and the archive/Install step runs
+# `strip` on the main executable: Xcode's Release default (STRIP_STYLE = all) is
+# a full strip that empties the symbol table and the export trie *after* the
+# link, taking the engine's exports with it. So assert both halves in the tree
+# the release will build: the export list that puts the nine symbols in the trie
+# and a strip style that keeps exported globals.
+pbxproj=$repo/flutter/ios/Runner.xcodeproj/project.pbxproj
+exports_list=$repo/flutter/ios/Runner/tunn-exports.txt
+# shellcheck disable=SC2016 # $(PROJECT_DIR) is the Xcode build-setting reference, not shell
+n_engine_configs=$(grep -cF 'exported_symbols_list,$(PROJECT_DIR)/Runner/tunn-exports.txt' "$pbxproj" || true)
+if [ "$n_engine_configs" = 6 ]; then
+	ok "all six Runner SDK/configuration link blocks (3 configs x 2 SDKs) export the engine"
+else
+	bad "expected 6 exported_symbols_list entries in the Runner target, found $n_engine_configs"
+fi
+n_strip=$(grep -c 'STRIP_STYLE = non-global;' "$pbxproj" || true)
+if [ "$n_strip" = 3 ]; then
+	ok "the three Runner configurations strip non-globals only"
+else
+	bad "expected 3 STRIP_STYLE = non-global entries in the Runner target, found $n_strip"
+fi
+if grep -q 'STRIP_STYLE = all;' "$pbxproj"; then
+	bad "the Runner target still sets STRIP_STYLE = all (the archive would strip the engine away)"
+else
+	ok "no STRIP_STYLE = all in the Runner project"
+fi
+n_symbols=$(grep -c '^_tunn_' "$exports_list" || true)
+if [ "$n_symbols" = 9 ]; then
+	ok "tunn-exports.txt lists the nine engine symbols"
+else
+	bad "tunn-exports.txt lists $n_symbols tunn_ symbols, expected 9"
+fi
+
 # --- 5. the macOS-only guard ------------------------------------------------
 
 host=$(uname -s)
@@ -277,6 +313,115 @@ if [ "$host" != Darwin ]; then
 	else
 		ok "the macOS guard exits 1 on $host"
 	fi
+fi
+
+# --- 6. the engine export gate ----------------------------------------------
+
+# iOS resolves the engine through DynamicLibrary.process(), so the upload must
+# be refused when the finished binary does not EXPORT the tunn_* symbols. That
+# check only runs on a real (non-DRY_RUN) release, so drive it against a COPY of
+# the script in a synthetic root: a stub `flutter` writes the .ipa, a stub
+# `xcrun` answers `dyld_info -exports`, and a stub `uname` reports Darwin so the
+# macOS guard passes on this host. Nothing here touches the real tree.
+
+gate=$work/gate
+gatebin=$work/gatebin
+mkdir -p "$gate/scripts" "$gate/flutter/ios" "$gatebin"
+cp "$script" "$gate/scripts/release-ios.sh"
+cp "$repo/flutter/ios/ExportOptions.plist" "$gate/flutter/ios/ExportOptions.plist"
+printf 'version: 1.4.14+424\n' > "$gate/flutter/pubspec.yaml"
+
+cat > "$gatebin/uname" <<'EOF'
+#!/bin/sh
+printf 'Darwin\n'
+EOF
+cat > "$gatebin/make" <<'EOF'
+#!/bin/sh
+printf '%s\n' "$0 $*" >> "$TUNN_TEST_LOG"
+EOF
+cat > "$gatebin/git" <<'EOF'
+#!/bin/sh
+case "$*" in
+*rev-list*) echo 42 ;;
+esac
+EOF
+# `flutter build ipa` runs with cwd = <root>/flutter; stand in for the export.
+cat > "$gatebin/flutter" <<'EOF'
+#!/bin/sh
+printf '%s\n' "$0 $*" >> "$TUNN_TEST_LOG"
+mkdir -p build/ios/ipa
+: > build/ios/ipa/Runner.ipa
+EOF
+# `xcrun dyld_info -exports <bin>` answers from $TUNN_TEST_EXPORTS; every other
+# xcrun verb (altool, and the strip/codesign steps) succeeds silently.
+cat > "$gatebin/xcrun" <<'EOF'
+#!/bin/sh
+printf '%s\n' "$0 $*" >> "$TUNN_TEST_LOG"
+case "$1" in
+dyld_info) cat "$TUNN_TEST_EXPORTS" ;;
+esac
+EOF
+chmod +x "$gatebin"/*
+
+exports_all=$work/exports-all.txt
+exports_short=$work/exports-short.txt
+: > "$exports_all"
+for s in tunn_dial_start tunn_dial_stop tunn_dial_status tunn_dial_free tunn_netcheck \
+	tunn_socks_start tunn_socks_update_nodes tunn_socks_reset tunn_socks_stop; do
+	printf '0x100004000  _%s\n' "$s" >> "$exports_all"
+done
+# The shape of the bug: the binary exports no tunn_* symbol but one, so the
+# release must refuse it and name what is missing.
+printf '0x100004000  __mh_execute_header\n' > "$exports_short"
+printf '0x100004000  _tunn_dial_start\n' >> "$exports_short"
+
+run_gate() {
+	TUNN_TEST_LOG=$log TUNN_TEST_EXPORTS=$1 HOME=$home \
+		TUNN_ASC_KEY_FILE=$keyfile TUNN_ASC_KEY_ID=$keyid TUNN_ASC_KEY_ISSUER=$issuer \
+		TUNN_IOS_SKIP_DIAL=1 PATH=$gatebin:$PATH \
+		sh "$gate/scripts/release-ios.sh"
+}
+
+if run_gate "$exports_all" > "$work/gate-ok.out" 2>&1; then
+	ok "a release whose binary exports the engine exits 0"
+else
+	bad "a release whose binary exports the engine exited non-zero"
+fi
+if [ -f "$gate/flutter/build/ios/ipa/Runner.ipa" ]; then
+	ok "the gate case really ran the archive/export path"
+else
+	bad "the gate case did not run the archive/export path"
+fi
+if grep -q "the embedded dial engine is exported from" "$work/gate-ok.out"; then
+	ok "the passing release reports the engine export check"
+else
+	bad "the passing release did not report the engine export check"
+fi
+if grep -q "uploaded 1.4.14 (42) to App Store Connect" "$work/gate-ok.out"; then
+	ok "the passing release reaches the upload"
+else
+	bad "the passing release did not reach the upload"
+fi
+
+if run_gate "$exports_short" > "$work/gate-bad.out" 2>&1; then
+	bad "a release whose binary does not export the engine exited 0"
+else
+	ok "a release whose binary does not export the engine exits non-zero"
+fi
+if grep -q "missing: tunn_dial_stop" "$work/gate-bad.out"; then
+	ok "the engine failure names the missing symbol(s)"
+else
+	bad "the engine failure did not name the missing symbol(s)"
+fi
+if grep -q "dyld_info -exports" "$work/gate-bad.out"; then
+	ok "the engine failure prints the dyld_info command"
+else
+	bad "the engine failure did not print the dyld_info command"
+fi
+if grep -q "uploaded" "$work/gate-bad.out"; then
+	bad "the release uploaded anyway without the engine"
+else
+	ok "the release does not upload without the engine"
 fi
 
 # --- result -----------------------------------------------------------------

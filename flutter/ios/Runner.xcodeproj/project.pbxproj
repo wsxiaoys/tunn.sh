@@ -389,6 +389,7 @@
 				INFOPLIST_FILE = Runner/Info.plist;
 				"OTHER_LDFLAGS[sdk=iphoneos*]" = (
 					"$(inherited)",
+					"-Wl,-exported_symbols_list,$(PROJECT_DIR)/Runner/tunn-exports.txt",
 					"-force_load",
 					"$(PROJECT_DIR)/Frameworks/TunnDial.xcframework/ios-arm64/libtunn.a",
 					"-Wl,-u,_tunn_dial_start",
@@ -403,6 +404,7 @@
 				);
 				"OTHER_LDFLAGS[sdk=iphonesimulator*]" = (
 					"$(inherited)",
+					"-Wl,-exported_symbols_list,$(PROJECT_DIR)/Runner/tunn-exports.txt",
 					"-force_load",
 					"$(PROJECT_DIR)/Frameworks/TunnDial.xcframework/ios-arm64_x86_64-simulator/libtunn.a",
 					"-Wl,-u,_tunn_dial_start",
@@ -415,6 +417,7 @@
 					"-Wl,-u,_tunn_socks_stop",
 					"-Wl,-u,_tunn_dial_free",
 				);
+				STRIP_STYLE = non-global;
 				LD_RUNPATH_SEARCH_PATHS = (
 					"$(inherited)",
 					"@executable_path/Frameworks",
@@ -598,6 +601,7 @@
 				INFOPLIST_FILE = Runner/Info.plist;
 				"OTHER_LDFLAGS[sdk=iphoneos*]" = (
 					"$(inherited)",
+					"-Wl,-exported_symbols_list,$(PROJECT_DIR)/Runner/tunn-exports.txt",
 					"-force_load",
 					"$(PROJECT_DIR)/Frameworks/TunnDial.xcframework/ios-arm64/libtunn.a",
 					"-Wl,-u,_tunn_dial_start",
@@ -612,6 +616,7 @@
 				);
 				"OTHER_LDFLAGS[sdk=iphonesimulator*]" = (
 					"$(inherited)",
+					"-Wl,-exported_symbols_list,$(PROJECT_DIR)/Runner/tunn-exports.txt",
 					"-force_load",
 					"$(PROJECT_DIR)/Frameworks/TunnDial.xcframework/ios-arm64_x86_64-simulator/libtunn.a",
 					"-Wl,-u,_tunn_dial_start",
@@ -624,6 +629,7 @@
 					"-Wl,-u,_tunn_socks_stop",
 					"-Wl,-u,_tunn_dial_free",
 				);
+				STRIP_STYLE = non-global;
 				LD_RUNPATH_SEARCH_PATHS = (
 					"$(inherited)",
 					"@executable_path/Frameworks",
@@ -650,6 +656,7 @@
 				INFOPLIST_FILE = Runner/Info.plist;
 				"OTHER_LDFLAGS[sdk=iphoneos*]" = (
 					"$(inherited)",
+					"-Wl,-exported_symbols_list,$(PROJECT_DIR)/Runner/tunn-exports.txt",
 					"-force_load",
 					"$(PROJECT_DIR)/Frameworks/TunnDial.xcframework/ios-arm64/libtunn.a",
 					"-Wl,-u,_tunn_dial_start",
@@ -664,6 +671,7 @@
 				);
 				"OTHER_LDFLAGS[sdk=iphonesimulator*]" = (
 					"$(inherited)",
+					"-Wl,-exported_symbols_list,$(PROJECT_DIR)/Runner/tunn-exports.txt",
 					"-force_load",
 					"$(PROJECT_DIR)/Frameworks/TunnDial.xcframework/ios-arm64_x86_64-simulator/libtunn.a",
 					"-Wl,-u,_tunn_dial_start",
@@ -676,6 +684,7 @@
 					"-Wl,-u,_tunn_socks_stop",
 					"-Wl,-u,_tunn_dial_free",
 				);
+				STRIP_STYLE = non-global;
 				LD_RUNPATH_SEARCH_PATHS = (
 					"$(inherited)",
 					"@executable_path/Frameworks",

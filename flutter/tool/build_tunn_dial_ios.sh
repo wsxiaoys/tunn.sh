@@ -7,10 +7,23 @@
 # Unlike macOS (which loads a side-loaded libtunn.dylib at runtime), iOS links
 # the engine statically into Runner.app and resolves the exported C symbols
 # (tunn_dial_start / tunn_dial_stop / tunn_dial_status / tunn_netcheck /
-# tunn_dial_free) at runtime through DynamicLibrary.process() — see
-# lib/features/terminal/data/tunn_dial_library.dart. Runner.xcodeproj
-# force-loads the matching slice's libtunn.a and roots all five symbols, so the
-# linker neither drops the archive nor dead-strips them in Release builds.
+# tunn_dial_free / tunn_socks_*) at runtime through DynamicLibrary.process() —
+# see lib/features/terminal/data/tunn_dial_library.dart. Runner.xcodeproj is
+# what makes that work, in two parts (the second is the one that is easy to
+# miss):
+#
+#   * force-load the matching slice's libtunn.a and root every symbol with
+#     -Wl,-u,<sym>, so the linker neither drops the archive nor dead-strips the
+#     functions, and *export* them (-Wl,-exported_symbols_list,
+#     ios/Runner/tunn-exports.txt) so the main executable's export trie carries
+#     them. DynamicLibrary.process() is dlsym against that trie, and -Wl,-u only
+#     keeps a symbol — for a main executable ld64 does not export it by default;
+#   * keep the archive's Install step from wiping them again: Xcode's Release
+#     strip style is `all`, and on a main executable that is a full `strip`
+#     after linking which empties the symbol table and the export trie. The
+#     Runner target therefore sets STRIP_STYLE = non-global. This is why only
+#     the shipped build was broken: `flutter build ios --release` never strips,
+#     so a device or simulator run resolved the engine fine.
 set -eu
 
 script_dir="$(cd "$(dirname "$0")" && pwd)"
@@ -49,6 +62,23 @@ build_slice() {
 slices=""
 build_slice iphoneos "-mios-version-min=17.0" arm64 arm64 "$work/device"
 slices="$slices -library $work/device/libtunn.a -headers $work/device-headers"
+
+# The archive only *defines* the symbols; the export list in Runner.xcodeproj
+# (ios/Runner/tunn-exports.txt) is what makes the Release binary *export* them —
+# see the header comment. Check the definitions here, where the archive is still
+# at hand: a weaker check than scripts/release-ios.sh's on the finished binary,
+# which is the gate that refuses an upload.
+want_symbols="tunn_dial_start tunn_dial_stop tunn_dial_status tunn_dial_free tunn_netcheck tunn_socks_start tunn_socks_update_nodes tunn_socks_reset tunn_socks_stop"
+defined=$(nm -gU "$work/device/libtunn.a")
+missing=""
+for sym in $want_symbols; do
+	printf '%s\n' "$defined" | grep -qE "[[:space:]]_${sym}$" || missing="$missing $sym"
+done
+if [ -n "$missing" ]; then
+	echo "build_tunn_dial_ios: $work/device/libtunn.a does not define:$missing" >&2
+	exit 1
+fi
+echo "checked: $work/device/libtunn.a defines all nine tunn_* symbols"
 
 # The simulator slice is best-effort: it needs the iPhoneSimulator SDK, which a
 # device-only Xcode install may lack. It is fat (arm64 + x86_64) because
