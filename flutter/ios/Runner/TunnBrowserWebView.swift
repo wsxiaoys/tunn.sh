@@ -84,6 +84,8 @@ final class TunnBrowserPlatformView: NSObject, FlutterPlatformView {
     super.init()
 
     webView.autoresizingMask = [.flexibleWidth, .flexibleHeight]
+    // Edge-swipe back/forward, as in every other iOS browser.
+    webView.allowsBackForwardNavigationGestures = true
     webView.navigationDelegate = self
     webView.uiDelegate = self
     observeNavigation()
@@ -254,5 +256,123 @@ extension TunnBrowserPlatformView: WKUIDelegate {
       webView.load(navigationAction.request)
     }
     return nil
+  }
+
+  /// Shows `window.alert(message)` as a native alert. Without this WebKit
+  /// silently dismisses the dialog and `alert()` returns immediately.
+  func webView(
+    _ webView: WKWebView,
+    runJavaScriptAlertPanelWithMessage message: String,
+    initiatedByFrame frame: WKFrameInfo,
+    completionHandler: @escaping () -> Void
+  ) {
+    let completion = JavaScriptDialogCompletion<Void> { _ in completionHandler() }
+    let alert = UIAlertController(
+      title: Self.dialogTitle(for: frame),
+      message: message,
+      preferredStyle: .alert
+    )
+    alert.addAction(UIAlertAction(title: "OK", style: .default) { _ in
+      completion.resolve(())
+    })
+    present(alert, orResolve: { completion.resolve(()) })
+  }
+
+  /// Shows `window.confirm(message)` as a native alert with Cancel/OK, so a
+  /// destructive button guarded by `confirm()` no longer gets a silent `false`.
+  func webView(
+    _ webView: WKWebView,
+    runJavaScriptConfirmPanelWithMessage message: String,
+    initiatedByFrame frame: WKFrameInfo,
+    completionHandler: @escaping (Bool) -> Void
+  ) {
+    let completion = JavaScriptDialogCompletion(completionHandler)
+    let alert = UIAlertController(
+      title: Self.dialogTitle(for: frame),
+      message: message,
+      preferredStyle: .alert
+    )
+    alert.addAction(UIAlertAction(title: "Cancel", style: .cancel) { _ in
+      completion.resolve(false)
+    })
+    alert.addAction(UIAlertAction(title: "OK", style: .default) { _ in
+      completion.resolve(true)
+    })
+    present(alert, orResolve: { completion.resolve(false) })
+  }
+
+  /// Shows `window.prompt(prompt, defaultText)` as a native alert with a text
+  /// field, so interactive admin panels that ask for a value keep working.
+  func webView(
+    _ webView: WKWebView,
+    runJavaScriptTextInputPanelWithPrompt prompt: String,
+    defaultText: String?,
+    initiatedByFrame frame: WKFrameInfo,
+    completionHandler: @escaping (String?) -> Void
+  ) {
+    let completion = JavaScriptDialogCompletion(completionHandler)
+    let alert = UIAlertController(
+      title: Self.dialogTitle(for: frame),
+      message: prompt,
+      preferredStyle: .alert
+    )
+    alert.addTextField { textField in
+      textField.text = defaultText
+    }
+    alert.addAction(UIAlertAction(title: "Cancel", style: .cancel) { _ in
+      completion.resolve(nil)
+    })
+    alert.addAction(UIAlertAction(title: "OK", style: .default) { [weak alert] _ in
+      completion.resolve(alert?.textFields?.first?.text)
+    })
+    present(alert, orResolve: { completion.resolve(nil) })
+  }
+
+  /// The origin to show as the dialog title: the frame's host, or a generic
+  /// label when the frame has no URL yet (e.g. `about:blank`).
+  private static func dialogTitle(for frame: WKFrameInfo) -> String {
+    frame.request.url?.host ?? "Page"
+  }
+
+  /// Presents `alert`, resolving the JS dialog completion with its safe default
+  /// when no controller can present it.
+  ///
+  /// WebKit raises an uncatchable `NSInternalInconsistencyException` if a JS
+  /// dialog's completion handler is never called, so every path — including
+  /// "the web view is not in a window" — must resolve it exactly once.
+  private func present(_ alert: UIAlertController, orResolve fallback: () -> Void) {
+    guard let presenter = topmostViewController() else {
+      fallback()
+      return
+    }
+    presenter.present(alert, animated: true)
+  }
+
+  /// The topmost controller that can present an alert, walking any controllers
+  /// already presented on the web view's window.
+  private func topmostViewController() -> UIViewController? {
+    var controller = webView.window?.rootViewController
+    while let presented = controller?.presentedViewController {
+      controller = presented
+    }
+    return controller
+  }
+}
+
+/// Wraps a WebKit JavaScript-dialog completion handler so it can be invoked at
+/// most once: WebKit throws an uncatchable `NSInternalInconsistencyException`
+/// when a handler is called twice, and equally when it is never called.
+private final class JavaScriptDialogCompletion<Value> {
+  private var handler: ((Value) -> Void)?
+
+  init(_ handler: @escaping (Value) -> Void) {
+    self.handler = handler
+  }
+
+  /// Runs the wrapped handler, ignoring any later call.
+  func resolve(_ value: Value) {
+    guard let handler = handler else { return }
+    self.handler = nil
+    handler(value)
   }
 }
