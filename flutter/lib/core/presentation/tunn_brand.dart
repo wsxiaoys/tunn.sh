@@ -218,3 +218,280 @@ class TunnSectionLabel extends StatelessWidget {
     );
   }
 }
+
+/// The spacing steps the mobile surfaces share. Layouts pick from these
+/// instead of ad-hoc values, so rows, sheets and states keep one rhythm.
+abstract final class TunnSpace {
+  static const double xs = 4;
+  static const double sm = 8;
+  static const double md = 12;
+  static const double lg = 16;
+  static const double xl = 24;
+  static const double xxl = 32;
+}
+
+/// The corner radii the mobile surfaces share: controls and cards, the small
+/// leading-icon wells, launcher icons, and fully rounded pills.
+abstract final class TunnRadius {
+  static const double well = 8;
+  static const double control = 10;
+  static const double tile = 14;
+  static const double pill = 999;
+}
+
+/// The fixed square a [TunnListRow]'s trailing actions each occupy, so every
+/// row's trailing column lines up regardless of which actions it carries.
+const double tunnRowActionExtent = 40;
+
+/// The minimum height every [TunnListRow] keeps, with or without a subtitle,
+/// so stacked rows of different kinds still read as one list.
+const double tunnRowMinHeight = 60;
+
+/// The 36pt rounded well that holds a row's leading icon (or a small app
+/// icon). Tonal by default; [tint] switches it to the accent's soft fill for a
+/// selected row.
+class TunnIconWell extends StatelessWidget {
+  const TunnIconWell({
+    required this.child,
+    this.tint,
+    this.size = 36,
+    super.key,
+  });
+
+  /// Convenience for the common case of a single glyph.
+  TunnIconWell.icon(
+    IconData icon, {
+    Color? tint,
+    double size = 36,
+    Key? key,
+  }) : this(
+         key: key,
+         tint: tint,
+         size: size,
+         child: _WellGlyph(icon: icon, tint: tint),
+       );
+
+  final Widget child;
+
+  /// The accent the well is tinted with, or null for the neutral tonal well.
+  final Color? tint;
+  final double size;
+
+  @override
+  Widget build(BuildContext context) {
+    final scheme = Theme.of(context).colorScheme;
+    final tint = this.tint;
+    return Container(
+      width: size,
+      height: size,
+      alignment: Alignment.center,
+      decoration: BoxDecoration(
+        color: tint != null
+            ? tint.withValues(alpha: 0.14)
+            : scheme.onSurface.withValues(alpha: 0.06),
+        borderRadius: BorderRadius.circular(TunnRadius.well),
+      ),
+      child: child,
+    );
+  }
+}
+
+class _WellGlyph extends StatelessWidget {
+  const _WellGlyph({required this.icon, this.tint});
+
+  final IconData icon;
+  final Color? tint;
+
+  @override
+  Widget build(BuildContext context) {
+    return Icon(
+      icon,
+      size: 20,
+      color: tint ?? Theme.of(context).colorScheme.onSurfaceVariant,
+    );
+  }
+}
+
+/// The one list-row component the mobile surfaces share (Browser Home's
+/// Bookmarks / Nodes / Recent, the Room's Browser entry and node cards): a
+/// hairline card holding a leading [TunnIconWell], a title over an optional
+/// muted subtitle, and a trailing slot of [tunnRowActionExtent]-square
+/// actions. Same height, same paddings, same type everywhere.
+class TunnListRow extends StatelessWidget {
+  const TunnListRow({
+    required this.leading,
+    required this.title,
+    this.subtitle,
+    this.subtitleMaxLines = 1,
+    this.trailing = const <Widget>[],
+    this.accessory,
+    this.onTap,
+    this.onLongPress,
+    this.titleStyle,
+    super.key,
+  });
+
+  final Widget leading;
+  final String title;
+  final String? subtitle;
+  final int subtitleMaxLines;
+
+  /// The trailing actions, each laid out in its own
+  /// [tunnRowActionExtent]-square slot, right-aligned.
+  final List<Widget> trailing;
+
+  /// A compact status widget (e.g. a count pill) shown between the text and
+  /// the trailing actions, or null.
+  final Widget? accessory;
+
+  final VoidCallback? onTap;
+  final VoidCallback? onLongPress;
+
+  /// Overrides the title style (e.g. a monospace URL); defaults to the shared
+  /// row title.
+  final TextStyle? titleStyle;
+
+  /// The shared row title style, so callers that measure or compare titles
+  /// stay in step with the row.
+  static TextStyle? titleStyleOf(BuildContext context) => Theme.of(
+    context,
+  ).textTheme.titleSmall?.copyWith(fontSize: 15, fontWeight: FontWeight.w600);
+
+  @override
+  Widget build(BuildContext context) {
+    final theme = Theme.of(context);
+    final scheme = theme.colorScheme;
+    final subtitle = this.subtitle;
+    return Card(
+      elevation: 0,
+      color: scheme.surfaceContainerHighest,
+      clipBehavior: Clip.antiAlias,
+      child: InkWell(
+        onTap: onTap,
+        onLongPress: onLongPress,
+        child: ConstrainedBox(
+          constraints: const BoxConstraints(minHeight: tunnRowMinHeight),
+          child: Padding(
+            padding: EdgeInsets.fromLTRB(
+              TunnSpace.md,
+              TunnSpace.sm,
+              trailing.isEmpty ? TunnSpace.lg : TunnSpace.xs,
+              TunnSpace.sm,
+            ),
+            child: Row(
+              children: [
+                leading,
+                const SizedBox(width: TunnSpace.md),
+                Expanded(
+                  child: Column(
+                    mainAxisSize: MainAxisSize.min,
+                    crossAxisAlignment: CrossAxisAlignment.start,
+                    children: [
+                      Text(
+                        title,
+                        maxLines: 1,
+                        overflow: TextOverflow.ellipsis,
+                        style: titleStyle ?? titleStyleOf(context),
+                      ),
+                      if (subtitle != null && subtitle.isNotEmpty) ...[
+                        const SizedBox(height: 2),
+                        Text(
+                          subtitle,
+                          maxLines: subtitleMaxLines,
+                          overflow: TextOverflow.ellipsis,
+                          style: theme.textTheme.bodySmall?.copyWith(
+                            color: scheme.onSurfaceVariant,
+                          ),
+                        ),
+                      ],
+                    ],
+                  ),
+                ),
+                if (accessory != null) ...[
+                  const SizedBox(width: TunnSpace.sm),
+                  accessory!,
+                ],
+                if (trailing.isNotEmpty) ...[
+                  const SizedBox(width: TunnSpace.xs),
+                  for (final action in trailing)
+                    SizedBox.square(
+                      dimension: tunnRowActionExtent,
+                      child: Center(child: action),
+                    ),
+                ],
+              ],
+            ),
+          ),
+        ),
+      ),
+    );
+  }
+}
+
+/// A trailing row action: a muted icon button that fills its
+/// [tunnRowActionExtent] slot exactly, so its tap target and glyph land in the
+/// shared trailing column.
+class TunnRowAction extends StatelessWidget {
+  const TunnRowAction({
+    required this.icon,
+    required this.tooltip,
+    required this.onPressed,
+    this.color,
+    super.key,
+  });
+
+  final IconData icon;
+  final String tooltip;
+  final VoidCallback? onPressed;
+
+  /// The glyph colour; defaults to the muted foreground.
+  final Color? color;
+
+  @override
+  Widget build(BuildContext context) {
+    return IconButton(
+      tooltip: tooltip,
+      icon: Icon(
+        icon,
+        size: 20,
+        color: color ?? Theme.of(context).colorScheme.onSurfaceVariant,
+      ),
+      onPressed: onPressed,
+      style: IconButton.styleFrom(
+        fixedSize: const Size.square(tunnRowActionExtent),
+        minimumSize: const Size.square(tunnRowActionExtent),
+        padding: EdgeInsets.zero,
+        tapTargetSize: MaterialTapTargetSize.shrinkWrap,
+      ),
+    );
+  }
+}
+
+/// The section header pattern: the shared [TunnSectionLabel]-style caption on
+/// the left and an optional compact, muted action on the right, at one fixed
+/// height so sections with and without an action space identically.
+class TunnSectionHeader extends StatelessWidget {
+  const TunnSectionHeader({
+    required this.label,
+    this.action,
+    super.key,
+  });
+
+  final Widget label;
+
+  /// A compact trailing action (e.g. `Clear`), or null.
+  final Widget? action;
+
+  @override
+  Widget build(BuildContext context) {
+    return SizedBox(
+      height: 24,
+      child: Row(
+        children: [
+          Expanded(child: label),
+          ?action,
+        ],
+      ),
+    );
+  }
+}
