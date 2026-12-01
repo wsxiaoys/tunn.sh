@@ -85,6 +85,71 @@ void main() {
     });
   });
 
+  group('formatBrowserDisplayUrl', () {
+    test('strips the http:// and https:// scheme', () {
+      expect(
+        formatBrowserDisplayUrl('http://grafana.tunn:3000'),
+        'grafana.tunn:3000',
+      );
+      expect(
+        formatBrowserDisplayUrl('https://example.com/x'),
+        'example.com/x',
+      );
+    });
+
+    test('strips a lone trailing slash after the authority', () {
+      expect(
+        formatBrowserDisplayUrl('http://grafana.tunn:3000/'),
+        'grafana.tunn:3000',
+      );
+      expect(formatBrowserDisplayUrl('https://example.com/'), 'example.com');
+    });
+
+    test('keeps a trailing slash that closes a real path', () {
+      expect(
+        formatBrowserDisplayUrl('http://grafana.tunn:3000/dashboards/'),
+        'grafana.tunn:3000/dashboards/',
+      );
+    });
+
+    test('preserves ports, paths, queries and fragments', () {
+      expect(
+        formatBrowserDisplayUrl('http://grafana.tunn:3000/dashboards'),
+        'grafana.tunn:3000/dashboards',
+      );
+      expect(
+        formatBrowserDisplayUrl('http://laptop.tunn:3000/app?q=1'),
+        'laptop.tunn:3000/app?q=1',
+      );
+      expect(
+        formatBrowserDisplayUrl('https://example.com/a#frag'),
+        'example.com/a#frag',
+      );
+      expect(
+        formatBrowserDisplayUrl('http://host:8080/?q=1'),
+        'host:8080/?q=1',
+      );
+    });
+
+    test('is case-insensitive about the scheme', () {
+      expect(
+        formatBrowserDisplayUrl('HTTPS://Example.com/Path'),
+        'Example.com/Path',
+      );
+    });
+
+    test('returns empty for blank input', () {
+      expect(formatBrowserDisplayUrl(''), '');
+      expect(formatBrowserDisplayUrl('   '), '');
+    });
+
+    test('leaves a non-HTTP input untouched', () {
+      expect(formatBrowserDisplayUrl('laptop:8080'), 'laptop:8080');
+      expect(formatBrowserDisplayUrl('ftp://host/x'), 'ftp://host/x');
+      expect(formatBrowserDisplayUrl('about:blank'), 'about:blank');
+    });
+  });
+
   group('browserLoadErrorHint', () {
     const offline = [
       RoomNode(name: 'gpu', online: false),

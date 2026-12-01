@@ -31,6 +31,43 @@ String normalizeBrowserUrl(
   return 'http://${_qualifyRoomNode(trimmed, knownNodes)}';
 }
 
+/// The clean, host-first form an *unfocused* address bar shows for [url]:
+/// the `http://` / `https://` scheme prefix (case-insensitive) is dropped, and
+/// a lone trailing `/` after the authority goes with it, so a narrow phone
+/// screen fits `grafana.tunn:3000/dashboards` instead of the clipped
+/// `http://grafana.tunn:3000/dash…`.
+///
+/// The leading address-bar icon already says whether the target is a room
+/// tunnel, a secure site, or the open web, so the scheme is redundant when the
+/// user is only reading the address. A URL that carries a path, query, or
+/// fragment keeps its punctuation untouched; a blank input yields `""`; and any
+/// non-HTTP input (a bare `laptop:8080`, an `ftp://` URL) is returned unchanged.
+String formatBrowserDisplayUrl(String url) {
+  final trimmed = url.trim();
+  if (trimmed.isEmpty) {
+    return '';
+  }
+  final lower = trimmed.toLowerCase();
+  final String rest;
+  if (lower.startsWith('http://')) {
+    rest = trimmed.substring('http://'.length);
+  } else if (lower.startsWith('https://')) {
+    rest = trimmed.substring('https://'.length);
+  } else {
+    return trimmed;
+  }
+  if (rest.endsWith('/')) {
+    final withoutSlash = rest.substring(0, rest.length - 1);
+    final hasTail = withoutSlash.contains('/') ||
+        withoutSlash.contains('?') ||
+        withoutSlash.contains('#');
+    if (!hasTail) {
+      return withoutSlash;
+    }
+  }
+  return rest;
+}
+
 /// Rewrites a bare `laptop[:port][/path]` into `laptop.tunn[:port][/path]` when
 /// `laptop` is one of [knownNodes]. Anything already carrying a dot, or whose
 /// host is not a known node, is returned unchanged.

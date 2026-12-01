@@ -161,6 +161,36 @@ void main() {
       expect(controller.hasTabs, isFalse);
       expect(controller.activeTab, isNull);
     });
+
+    test('switchAdjacentTab steps and clamps at the boundaries', () {
+      final controller = build();
+      // Fewer than two tabs: a no-op.
+      expect(controller.switchAdjacentTab(1), isFalse);
+      controller.newTab();
+      expect(controller.switchAdjacentTab(1), isFalse);
+
+      controller.newTab();
+      controller.newTab();
+      expect(controller.activeIndex, 2);
+
+      // At the last tab, forward is a no-op.
+      expect(controller.switchAdjacentTab(1), isFalse);
+      expect(controller.activeIndex, 2);
+
+      // Backwards steps one tab at a time and reports the move.
+      expect(controller.switchAdjacentTab(-1), isTrue);
+      expect(controller.activeIndex, 1);
+      expect(controller.switchAdjacentTab(-1), isTrue);
+      expect(controller.activeIndex, 0);
+
+      // At the first tab, backwards is a no-op.
+      expect(controller.switchAdjacentTab(-1), isFalse);
+      expect(controller.activeIndex, 0);
+
+      // Forward returns.
+      expect(controller.switchAdjacentTab(1), isTrue);
+      expect(controller.activeIndex, 1);
+    });
   });
 
   group('openUrl', () {

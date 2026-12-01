@@ -600,6 +600,26 @@ class BrowserWorkspaceController extends ChangeNotifier {
     _persistTabsIfChanged();
   }
 
+  /// Moves the active tab [delta] positions (e.g. `1` for the next tab, `-1`
+  /// for the previous one), clamped to the open range. A no-op — returning
+  /// `false` — when fewer than two tabs are open or the active tab is already
+  /// at the requested boundary; the return value backs the bottom-bar swipe's
+  /// haptic feedback, which only fires when a switch actually happened.
+  bool switchAdjacentTab(int delta) {
+    if (_tabs.length < 2) {
+      return false;
+    }
+    final target = _activeIndex + delta;
+    final clamped = target.clamp(0, _tabs.length - 1);
+    if (clamped == _activeIndex) {
+      return false;
+    }
+    _activeIndex = clamped;
+    notifyListeners();
+    _persistTabsIfChanged();
+    return true;
+  }
+
   /// Closes the tab with [id]. Closing the active tab falls back to the next
   /// one (or the previous, at the end); closing the last tab leaves the
   /// workspace with no tabs, which the page renders as the home state.

@@ -257,7 +257,8 @@ void main() {
       url: 'http://box.tunn:3000',
     );
     await tester.pump();
-    expect(addressText(tester), 'http://box.tunn:3000');
+    // Unfocused, the bar shows the clean host form (no scheme).
+    expect(addressText(tester), 'box.tunn:3000');
 
     // A blank new tab (Home) clears the previous address.
     browserWorkspace.newTab();
@@ -268,7 +269,7 @@ void main() {
     // …and closing the last tab clears it again from the loaded tab's URL.
     browserWorkspace.switchTab(tab.id);
     await tester.pumpAndSettle();
-    expect(addressText(tester), 'http://box.tunn:3000');
+    expect(addressText(tester), 'box.tunn:3000');
 
     await browserWorkspace.closeTab(tab.id);
     await tester.pumpAndSettle();
@@ -299,10 +300,10 @@ void main() {
     });
 
     await tester.pumpWidget(wrap(browserWorkspace, roomController));
-    expect(firstFrame, 'http://box.tunn:3000');
+    expect(firstFrame, 'box.tunn:3000');
 
     await tester.pump();
-    expect(addressText(tester), 'http://box.tunn:3000');
+    expect(addressText(tester), 'box.tunn:3000');
   });
 
   testWidgets('shows the starting spinner while the proxy starts',
@@ -354,7 +355,7 @@ void main() {
     await tester.pumpAndSettle();
 
     expect(factory.last.loads, ['http://laptop.tunn:8080']);
-    expect(find.text('http://laptop.tunn:8080'), findsOneWidget);
+    expect(find.text('laptop.tunn:8080'), findsOneWidget);
   });
 
   testWidgets('an initial URL loads without typing', (tester) async {
@@ -1121,19 +1122,150 @@ void main() {
     await tester.pumpAndSettle();
 
     // Unfocused, with text: the clear button is collapsed so the port stays
-    // readable on a narrow screen.
-    expect(addressText(tester), 'http://laptop.tunn:8080');
+    // readable on a narrow screen, and the bar shows the clean host form.
+    expect(addressText(tester), 'laptop.tunn:8080');
     expect(find.byTooltip('Clear'), findsNothing);
 
-    // Focused, with text: the clear button is offered.
+    // Focused, with text: the full URL is restored and the clear button offered.
     tester.widget<TextField>(find.byType(TextField)).focusNode!.requestFocus();
     await tester.pumpAndSettle();
+    expect(addressText(tester), 'http://laptop.tunn:8080');
     expect(find.byTooltip('Clear'), findsOneWidget);
 
     // Focused, empty: nothing left to clear.
     await tester.enterText(find.byType(TextField), '');
     await tester.pumpAndSettle();
     expect(find.byTooltip('Clear'), findsNothing);
+  });
+
+  testWidgets(
+      'focusing the address bar on an active page lists bookmarks and nodes',
+      (tester) async {
+    final storage = BrowserStorageRepository(MemoryKvStore());
+    await storage.saveBookmarks([
+      BrowserBookmark(
+        url: 'http://box.tunn:3000',
+        title: 'Box dev',
+        createdAt: DateTime.utc(2026),
+      ),
+    ]);
+    final browserWorkspace = workspace(storage: storage);
+    await browserWorkspace.loadPersisted();
+    await browserWorkspace.ensureProxy();
+    final roomController = await room(const [
+      RoomNode(name: 'laptop', online: true, platform: 'darwin/arm64'),
+    ]);
+
+    await tester.pumpWidget(wrap(browserWorkspace, roomController));
+    await tester.pumpAndSettle();
+    browserWorkspace.newTab(url: 'http://grafana.tunn:3000/dashboards');
+    await tester.pump();
+    factory.last.navigation.value =
+        navigationState(url: 'http://grafana.tunn:3000/dashboards');
+    await tester.pump();
+
+    // Unfocused: the clean host form fits a narrow phone screen.
+    expect(addressText(tester), 'grafana.tunn:3000/dashboards');
+    expect(find.byKey(const ValueKey('address-suggestions')), findsNothing);
+
+    // Focusing restores the full URL and selects it all.
+    tester.widget<TextField>(find.byType(TextField)).focusNode!.requestFocus();
+    await tester.pumpAndSettle();
+    expect(addressText(tester), 'http://grafana.tunn:3000/dashboards');
+    final editable = tester.widget<EditableText>(
+      find.byType(EditableText).first,
+    );
+    expect(editable.controller.selection.baseOffset, 0);
+    expect(
+      editable.controller.selection.extentOffset,
+      editable.controller.text.length,
+    );
+
+    // …and the top Bookmarks and Online Nodes appear at once, without the user
+    // having to clear the field first.
+    expect(find.byKey(const ValueKey('address-suggestions')), findsOneWidget);
+    expect(find.text('Box dev'), findsOneWidget);
+    expect(find.text('laptop.tunn'), findsOneWidget);
+
+    // Typing filters the list down to the matching bookmark.
+    await tester.enterText(find.byType(TextField), 'box');
+    await tester.pumpAndSettle();
+    expect(find.text('Box dev'), findsOneWidget);
+    expect(find.text('laptop.tunn'), findsNothing);
+  });
+
+  testWidgets('tapping the scrim dismisses the overlay and restores the host',
+      (tester) async {
+    final storage = BrowserStorageRepository(MemoryKvStore());
+    await storage.saveBookmarks([
+      BrowserBookmark(
+        url: 'http://box.tunn:3000',
+        title: 'Box dev',
+        createdAt: DateTime.utc(2026),
+      ),
+    ]);
+    final browserWorkspace = workspace(storage: storage);
+    await browserWorkspace.loadPersisted();
+    await browserWorkspace.ensureProxy();
+    final roomController = await room(const [
+      RoomNode(name: 'laptop', online: true),
+    ]);
+
+    await tester.pumpWidget(wrap(browserWorkspace, roomController));
+    await tester.pumpAndSettle();
+    browserWorkspace.newTab(url: 'http://grafana.tunn:3000/dashboards');
+    await tester.pump();
+    factory.last.navigation.value =
+        navigationState(url: 'http://grafana.tunn:3000/dashboards');
+    await tester.pump();
+
+    tester.widget<TextField>(find.byType(TextField)).focusNode!.requestFocus();
+    await tester.pumpAndSettle();
+    final scrim = find.byKey(const ValueKey('address-suggestions-scrim'));
+    expect(scrim, findsOneWidget);
+    expect(find.byKey(const ValueKey('address-suggestions')), findsOneWidget);
+
+    // Tap low on the scrim, below the dropdown, to blur the bar.
+    final rect = tester.getRect(scrim);
+    await tester.tapAt(Offset(rect.center.dx, rect.bottom - 20));
+    await tester.pumpAndSettle();
+
+    expect(find.byKey(const ValueKey('address-suggestions')), findsNothing);
+    expect(
+      tester.widget<TextField>(find.byType(TextField)).focusNode!.hasFocus,
+      isFalse,
+    );
+    // The unfocused bar is back to the clean host form.
+    expect(addressText(tester), 'grafana.tunn:3000/dashboards');
+  });
+
+  testWidgets('a horizontal swipe on the bottom toolbar switches tabs',
+      (tester) async {
+    final browserWorkspace = workspace();
+    await browserWorkspace.ensureProxy();
+    final roomController = await room(const []);
+
+    await tester.pumpWidget(wrap(browserWorkspace, roomController));
+    await tester.pumpAndSettle();
+    browserWorkspace.newTab(url: 'http://a.tunn:3000');
+    browserWorkspace.newTab(url: 'http://b.tunn:8080');
+    await tester.pumpAndSettle();
+    expect(browserWorkspace.activeIndex, 1);
+
+    // A leftward swipe from the last tab has nowhere to go: it is a no-op.
+    await tester.fling(find.byTooltip('Tabs'), const Offset(-300, 0), 1000);
+    await tester.pumpAndSettle();
+    expect(browserWorkspace.activeIndex, 1);
+
+    // A rightward swipe steps back to the previous tab.
+    await tester.fling(find.byTooltip('Tabs'), const Offset(300, 0), 1000);
+    await tester.pumpAndSettle();
+    expect(browserWorkspace.activeIndex, 0);
+
+    // …and a leftward swipe steps forward again.
+    await tester.fling(find.byTooltip('Tabs'), const Offset(-300, 0), 1000);
+    await tester.pumpAndSettle();
+    expect(browserWorkspace.activeIndex, 1);
   });
 
   /// The tab ids whose view is mounted: the [IndexedStack] children that are not
