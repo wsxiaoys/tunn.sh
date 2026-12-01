@@ -190,20 +190,20 @@ func TestRegionFromHeader(t *testing.T) {
 
 // TestResolveSTUN pins the server derivation shared with the node and dial.
 func TestResolveSTUN(t *testing.T) {
-	if got := resolveSTUN("", "TUNN_STUN", "tunn.sh", false); got != "tunn.sh:3478" {
+	if got := resolveSTUN("", "TUNN_STUN", "tunn.sh"); got != "tunn.sh:3478" {
 		t.Errorf("derived primary = %q, want tunn.sh:3478", got)
 	}
-	if got := resolveSTUN("", "TUNN_STUN_SECONDARY", "tunn.sh", true); got != "stun.cloudflare.com:3478" {
+	if got := resolveSTUN("", "TUNN_STUN_SECONDARY", "tunn.sh"); got != "stun.cloudflare.com:3478" {
 		t.Errorf("derived secondary = %q, want stun.cloudflare.com:3478", got)
 	}
-	if got := resolveSTUN("", "TUNN_STUN", "localhost", false); got != "off" {
+	if got := resolveSTUN("", "TUNN_STUN", "localhost"); got != "off" {
 		t.Errorf("loopback primary = %q, want off", got)
 	}
-	if got := resolveSTUN("1.2.3.4:3478", "TUNN_STUN", "tunn.sh", false); got != "1.2.3.4:3478" {
+	if got := resolveSTUN("1.2.3.4:3478", "TUNN_STUN", "tunn.sh"); got != "1.2.3.4:3478" {
 		t.Errorf("explicit primary = %q, want 1.2.3.4:3478", got)
 	}
 	t.Setenv("TUNN_STUN", "9.9.9.9:3478")
-	if got := resolveSTUN("", "TUNN_STUN", "tunn.sh", false); got != "9.9.9.9:3478" {
+	if got := resolveSTUN("", "TUNN_STUN", "tunn.sh"); got != "9.9.9.9:3478" {
 		t.Errorf("env primary = %q, want 9.9.9.9:3478", got)
 	}
 }

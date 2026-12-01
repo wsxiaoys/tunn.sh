@@ -17,7 +17,6 @@ import (
 	"io"
 	"net"
 	"net/http"
-	"os"
 	"strings"
 	"time"
 
@@ -92,8 +91,8 @@ func Run(ctx context.Context, cfg Config) Result {
 	relayHost, _ := splitRelay(relay)
 
 	var r Result
-	primary := resolveSTUN(cfg.StunPrimary, "TUNN_STUN", relayHost, false)
-	secondary := resolveSTUN(cfg.StunSecondary, "TUNN_STUN_SECONDARY", relayHost, true)
+	primary := resolveSTUN(cfg.StunPrimary, stun.EnvPrimary, relayHost)
+	secondary := resolveSTUN(cfg.StunSecondary, stun.EnvSecondary, relayHost)
 	r.STUNServer = primary
 	if secondary != "" && secondary != "off" {
 		r.STUNSecondary = secondary
@@ -210,23 +209,13 @@ func regionFromHeader(h http.Header) string {
 	return strings.TrimSpace(h.Get(webproto.RegionHeader))
 }
 
-// resolveSTUN mirrors the node/dial derivation: an explicit value, else the
-// environment, else the relay host at :3478 (primary) or a public secondary.
-// A loopback or empty relay disables the derived primary ("off").
-func resolveSTUN(explicit, env, relayHost string, secondary bool) string {
-	if explicit != "" {
-		return explicit
-	}
-	if v := os.Getenv(env); v != "" {
-		return v
-	}
-	if secondary {
-		return "stun.cloudflare.com:3478"
-	}
-	if relayHost != "" && !isLoopbackHost(relayHost) {
-		return net.JoinHostPort(relayHost, "3478")
-	}
-	return "off"
+// resolveSTUN resolves one of the STUN server pair for the check: an explicit
+// value, else the environment variable env, else the derived default (the relay
+// host at :3478 for the primary, a public fallback for the secondary). It
+// delegates to internal/stun so netcheck, the node and `tunn dial` report the
+// same pair.
+func resolveSTUN(explicit, env, relayHost string) string {
+	return stun.Server(explicit, env, relayHost)
 }
 
 // disabled reports whether a STUN server name turns STUN off.
@@ -239,16 +228,6 @@ func splitRelay(relay string) (host, port string) {
 		return h, p
 	}
 	return strings.TrimSuffix(strings.TrimPrefix(relay, "["), "]"), ""
-}
-
-func isLoopbackHost(host string) bool {
-	if host == "localhost" {
-		return true
-	}
-	if ip := net.ParseIP(host); ip != nil {
-		return ip.IsLoopback()
-	}
-	return false
 }
 
 // WriteJSON prints the result as one JSON object on w.

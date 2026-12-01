@@ -12,7 +12,6 @@ import (
 	"errors"
 	"fmt"
 	"io"
-	"net/netip"
 	"os"
 	"os/exec"
 	"path/filepath"
@@ -27,6 +26,7 @@ import (
 	"tunn.sh/internal/env"
 	"tunn.sh/internal/netwin"
 	"tunn.sh/internal/proto"
+	"tunn.sh/internal/stun"
 )
 
 // Config configures a node.
@@ -265,39 +265,16 @@ func splitServer(server string) (host, port string) {
 }
 
 // stunConfigFor derives the node's STUN configuration from Config and the
-// environment. A loopback relay (a test or a local run) disables WAN STUN: the
-// relay host is not a STUN server and no public mapping exists.
+// environment via internal/stun, the one derivation the node, `tunn dial` and
+// `tunn netcheck` share. A loopback relay (a test or a local run) disables WAN
+// STUN: the relay host is not a STUN server and no public mapping exists.
 func stunConfigFor(cfg Config) StunConfig {
-	primary := cfg.StunPrimary
-	if primary == "" {
-		primary = os.Getenv("TUNN_STUN")
-	}
-	secondary := cfg.StunSecondary
-	if secondary == "" {
-		secondary = os.Getenv("TUNN_STUN_SECONDARY")
-	}
-	if primary == "" {
-		if host := RelayHost(cfg.Server); host != "" && !isLoopbackHost(host) {
-			primary = host + ":3478"
-		} else {
-			primary = "off"
-		}
-	}
-	if secondary == "" {
-		secondary = "stun.cloudflare.com:3478"
-	}
+	primary, secondary := stun.ResolvePair(stun.PairConfig{
+		Primary:   cfg.StunPrimary,
+		Secondary: cfg.StunSecondary,
+		RelayHost: RelayHost(cfg.Server),
+	})
 	return StunConfig{Primary: primary, Secondary: secondary}
-}
-
-// isLoopbackHost reports whether host names the local machine.
-func isLoopbackHost(host string) bool {
-	if host == "localhost" {
-		return true
-	}
-	if ip, err := netip.ParseAddr(host); err == nil {
-		return ip.IsLoopback()
-	}
-	return false
 }
 
 // pipeConn joins an ssh subprocess's stdout/stdin into one stream.
