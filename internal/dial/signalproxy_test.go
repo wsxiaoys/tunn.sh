@@ -15,6 +15,7 @@ import (
 	"testing"
 	"time"
 
+	"tunn.sh/internal/netmon"
 	"tunn.sh/internal/proto"
 )
 
@@ -41,6 +42,29 @@ func unixTestSock(t *testing.T) string {
 	t.Cleanup(func() { os.RemoveAll(dir) })
 	return filepath.Join(dir, "s.sock")
 }
+
+// fakeSignalNetWatch is a controllable signalNetWatch for tests: Start is a
+// no-op and the test fires changes by hand, so the teardown is driven
+// deterministically instead of waiting on a real netmon poll.
+type fakeSignalNetWatch struct {
+	changes  chan netmon.Change
+	stopOnce sync.Once
+	stopped  chan struct{}
+}
+
+func newFakeSignalNetWatch() *fakeSignalNetWatch {
+	return &fakeSignalNetWatch{
+		changes: make(chan netmon.Change, 1),
+		stopped: make(chan struct{}),
+	}
+}
+
+func (f *fakeSignalNetWatch) Changes() <-chan netmon.Change { return f.changes }
+func (f *fakeSignalNetWatch) Start(ctx context.Context)     {}
+func (f *fakeSignalNetWatch) Stop()                         { f.stopOnce.Do(func() { close(f.stopped) }) }
+
+// fire delivers one change to the proxy's select loop.
+func (f *fakeSignalNetWatch) fire(reason netmon.Reason) { f.changes <- netmon.Change{Reason: reason} }
 
 // TestRuntimeDir pins the runtime-directory rule: TUNN_RUNTIME wins verbatim,
 // then $XDG_RUNTIME_DIR/tunn.sh when it is non-empty and absolute, else
@@ -100,7 +124,7 @@ func TestServeSignalMuxConcurrent(t *testing.T) {
 	ctx, cancel := context.WithCancel(context.Background())
 	defer cancel()
 	done := make(chan error, 1)
-	go func() { done <- serveSignalMux(ctx, ln, upLocal, time.Minute) }()
+	go func() { done <- serveSignalMux(ctx, ln, upLocal, time.Minute, nil) }()
 
 	const delay = 200 * time.Millisecond
 	go func() {
@@ -185,7 +209,7 @@ func TestServeSignalMuxIdleTimeout(t *testing.T) {
 	upLocal, upRemote := net.Pipe()
 	t.Cleanup(func() { upRemote.Close() })
 	done := make(chan error, 1)
-	go func() { done <- serveSignalMux(context.Background(), ln, upLocal, 200*time.Millisecond) }()
+	go func() { done <- serveSignalMux(context.Background(), ln, upLocal, 200*time.Millisecond, nil) }()
 
 	// A request at ~150ms must reset the 200ms deadline.
 	time.Sleep(150 * time.Millisecond)
@@ -236,7 +260,7 @@ func TestServeSignalMuxUpstreamDeath(t *testing.T) {
 	}
 	upLocal, upRemote := net.Pipe()
 	done := make(chan error, 1)
-	go func() { done <- serveSignalMux(context.Background(), ln, upLocal, time.Minute) }()
+	go func() { done <- serveSignalMux(context.Background(), ln, upLocal, time.Minute, nil) }()
 
 	// The upstream reads one request, then dies without answering.
 	got := make(chan struct{})
@@ -272,6 +296,161 @@ func TestServeSignalMuxUpstreamDeath(t *testing.T) {
 	}
 }
 
+// TestServeSignalMuxNetChange proves a netmon event tears the mux down at once,
+// for both a host wake and an interface switch: an in-flight request fails
+// promptly with the SignalUnavailable marker instead of waiting out the caller's
+// signalRequestTimeout, the mux returns ErrSignalNetChanged, and the watcher is
+// stopped.
+func TestServeSignalMuxNetChange(t *testing.T) {
+	for _, reason := range []netmon.Reason{netmon.ReasonWake, netmon.ReasonIface} {
+		t.Run(string(reason), func(t *testing.T) {
+			sock := unixTestSock(t)
+			ln, err := net.Listen("unix", sock)
+			if err != nil {
+				t.Fatal(err)
+			}
+			upLocal, upRemote := net.Pipe()
+			t.Cleanup(func() { upRemote.Close() })
+
+			fw := newFakeSignalNetWatch()
+			done := make(chan error, 1)
+			go func() { done <- serveSignalMux(context.Background(), ln, upLocal, time.Minute, fw) }()
+
+			// The upstream answers the first request it sees (the warm-up) and
+			// deliberately leaves the second in-flight; `echo` reports each
+			// request the upstream saw.
+			echo := make(chan struct{}, 2)
+			go func() {
+				br := bufio.NewReader(upRemote)
+				n := 0
+				for {
+					var r proto.SignalReq
+					if err := proto.ReadSignalReq(br, &r); err != nil {
+						return
+					}
+					n++
+					if n == 1 {
+						_ = proto.WriteSignalResp(upRemote, proto.SignalResp{ID: r.ID, OK: true})
+						continue
+					}
+					echo <- struct{}{}
+				}
+			}()
+
+			c, err := net.Dial("unix", sock)
+			if err != nil {
+				t.Fatal(err)
+			}
+			defer c.Close()
+			_ = c.SetDeadline(time.Now().Add(5 * time.Second))
+
+			// A normal request round-trips first: the mux is known healthy.
+			if err := proto.WriteSignalReq(c, proto.SignalReq{ID: 1, Op: proto.SignalOpResolve}); err != nil {
+				t.Fatal(err)
+			}
+			var resp proto.SignalResp
+			if err := proto.ReadSignalResp(c, &resp); err != nil || !resp.OK {
+				t.Fatalf("warm request = %+v, %v", resp, err)
+			}
+
+			// A second request the upstream never answers stays in-flight;
+			// seeing it on echo proves the mux registered it as pending (its
+			// rewritten id reaches the upstream only after the pending entry is
+			// recorded), so the teardown below has something to fail.
+			if err := proto.WriteSignalReq(c, proto.SignalReq{ID: 2, Op: proto.SignalOpResolve}); err != nil {
+				t.Fatal(err)
+			}
+			select {
+			case <-echo:
+			case <-time.After(2 * time.Second):
+				t.Fatal("upstream never saw the second request")
+			}
+
+			// Fire the wake/iface event: the in-flight request must fail with
+			// SignalUnavailable well under the production request timeout.
+			start := time.Now()
+			fw.fire(reason)
+			if err := proto.ReadSignalResp(c, &resp); err != nil {
+				t.Fatalf("in-flight read after %s: %v", time.Since(start), err)
+			}
+			if resp.ID != 2 || resp.Error != proto.SignalUnavailable {
+				t.Fatalf("in-flight response = %+v, want id 2 with SignalUnavailable", resp)
+			}
+			if d := time.Since(start); d > 2*time.Second {
+				t.Fatalf("teardown took %v, want prompt", d)
+			}
+
+			select {
+			case err := <-done:
+				if !errors.Is(err, ErrSignalNetChanged) {
+					t.Fatalf("serveSignalMux returned %v, want ErrSignalNetChanged", err)
+				}
+			case <-time.After(2 * time.Second):
+				t.Fatal("serveSignalMux did not stop after net change")
+			}
+			select {
+			case <-fw.stopped:
+			case <-time.After(time.Second):
+				t.Fatal("watcher was not stopped")
+			}
+		})
+	}
+}
+
+// TestRunSignalProxyNetChangeCleanExit proves RunSignalProxy wires the watcher
+// in: a netmon event makes it exit cleanly (ErrSignalNetChanged, which the CLI
+// maps to exit 0) and unlink its Unix socket, so the next call respawns a fresh
+// proxy instead of dialing a stale one.
+func TestRunSignalProxyNetChangeCleanExit(t *testing.T) {
+	shortRuntimeDir(t)
+	t.Setenv("TUNN_RUNTIME", "")
+	t.Setenv("TUNN_SSH_443", "off")
+
+	// A stand-in ssh that outlives the test: the proxy holds its upstream open
+	// until the netmon event tears it down.
+	script := filepath.Join(t.TempDir(), "ssh")
+	if err := os.WriteFile(script, []byte("#!/bin/sh\nsleep 30\n"), 0o755); err != nil {
+		t.Fatal(err)
+	}
+
+	fw := newFakeSignalNetWatch()
+	old := newSignalNetWatch
+	newSignalNetWatch = func() signalNetWatch { return fw }
+	t.Cleanup(func() { newSignalNetWatch = old })
+
+	relay := "tunn.sh+netchange"
+	sock := signalSocketPath(relay)
+	ctx, cancel := context.WithCancel(context.Background())
+	defer cancel()
+	done := make(chan error, 1)
+	go func() {
+		done <- RunSignalProxy(ctx, SignalProxyConfig{Relay: relay, SSH: []string{script}})
+	}()
+
+	if err := waitForSignal(sock); err != nil {
+		t.Fatalf("proxy never came up: %v", err)
+	}
+
+	fw.fire(netmon.ReasonWake)
+
+	select {
+	case err := <-done:
+		if !errors.Is(err, ErrSignalNetChanged) {
+			t.Fatalf("RunSignalProxy returned %v, want ErrSignalNetChanged", err)
+		}
+	case <-time.After(3 * time.Second):
+		t.Fatal("RunSignalProxy did not exit after net change")
+	}
+	if _, err := os.Stat(sock); !os.IsNotExist(err) {
+		t.Fatalf("socket %s still present after teardown: %v", sock, err)
+	}
+	select {
+	case <-fw.stopped:
+	case <-time.After(time.Second):
+		t.Fatal("watcher was not stopped")
+	}
+}
+
 // TestSignalRequestRespawns proves the caller half: after the upstream dies and
 // the proxy is gone, the next request transparently respawns a fresh proxy and
 // succeeds.
@@ -299,7 +478,7 @@ func TestSignalRequestRespawns(t *testing.T) {
 		spawn++
 		kills = append(kills, func() { upRemote.Close() })
 		mu.Unlock()
-		go serveSignalMux(context.Background(), ln, upLocal, time.Minute)
+		go serveSignalMux(context.Background(), ln, upLocal, time.Minute, nil)
 		go func() {
 			br := bufio.NewReader(upRemote)
 			for {
@@ -412,7 +591,7 @@ func TestServeSignalMuxNoIdleTimeout(t *testing.T) {
 	upLocal, upRemote := net.Pipe()
 	t.Cleanup(func() { upRemote.Close() })
 	done := make(chan error, 1)
-	go func() { done <- serveSignalMux(context.Background(), ln, upLocal, PersistentSignalIdle) }()
+	go func() { done <- serveSignalMux(context.Background(), ln, upLocal, PersistentSignalIdle, nil) }()
 
 	select {
 	case err := <-done:
