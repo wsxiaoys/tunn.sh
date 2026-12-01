@@ -115,6 +115,6 @@ if [ -n "$sum" ]; then
 ` + clientLink + `fi
 # Warm the persistent signal stream (best effort, non-blocking) so the first
 # caller resolve/punch is fast; a failure here is ignored.
-if [ -x "$cache/tunn" ]; then "$cache/tunn" _signal --relay ` + shq(pub.Host) + ` --warm >/dev/null 2>&1 || true; fi
+if [ -x "$cache/tunn" ]; then TUNN_SSH=$ssh_cmd TUNN_CACHE=$cache "$cache/tunn" _signal --relay ` + shq(pub.Jump()) + ` --warm >/dev/null 2>&1 || true; fi
 ` + sshconfig.BlockInstaller(pub.Host, sshconfig.DialBlock(pub.Host, pub.Port, ""))
 }

@@ -392,7 +392,7 @@ func (s *innerServer) serveConn(c net.Conn) {
 	// fingerprint, so setKeys can revoke it — active or detached — when the
 	// key is removed. A bare (non-resume) conn has no VirtualConn to bind.
 	s.bindSSHResumeOwner(c, sc)
-	go ssh.DiscardRequests(reqs) // no global requests (no -R forwarding)
+	go handleGlobalRequests(reqs)
 	for nc := range chans {
 		switch nc.ChannelType() {
 		case "session":
@@ -406,6 +406,21 @@ func (s *innerServer) serveConn(c net.Conn) {
 		default:
 			_ = nc.Reject(ssh.Prohibited, "tunn: unsupported channel type")
 		}
+	}
+}
+
+// handleGlobalRequests answers the connection's global requests. OpenSSH
+// success-replies to "keepalive@openssh.com"; strict clients that probe it
+// (x/crypto/ssh SendRequest, VS Code Remote-SSH, paramiko) treat a failure
+// reply as "unsupported", where ssh.DiscardRequests answered false to
+// everything. This node serves no -R forwarding, so every other request is
+// refused as before.
+func handleGlobalRequests(reqs <-chan *ssh.Request) {
+	for req := range reqs {
+		if !req.WantReply {
+			continue
+		}
+		_ = req.Reply(req.Type == "keepalive@openssh.com", nil)
 	}
 }
 

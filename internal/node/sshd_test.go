@@ -86,6 +86,36 @@ func TestInnerAuth(t *testing.T) {
 	}
 }
 
+// Global requests: the node acknowledges OpenSSH's "keepalive@openssh.com"
+// probe, so a strict client (x/crypto/ssh SendRequest, VS Code Remote-SSH,
+// paramiko) does not read the reply as "unsupported"; every other global
+// request is still refused (the node serves no -R forwarding).
+func TestGlobalRequests(t *testing.T) {
+	srv := newInnerServer(hostKey(t), "")
+	k := signer(t)
+	srv.setKeys([]string{string(ssh.MarshalAuthorizedKey(k.PublicKey()))})
+	cl, err := dial(t, srv, k)
+	if err != nil {
+		t.Fatal(err)
+	}
+
+	ok, _, err := cl.SendRequest("keepalive@openssh.com", true, nil)
+	if err != nil {
+		t.Fatalf("keepalive@openssh.com: %v", err)
+	}
+	if !ok {
+		t.Fatal("keepalive@openssh.com refused; strict clients read that as unsupported")
+	}
+
+	ok, _, err = cl.SendRequest("tcpip-forward", true, nil)
+	if err != nil {
+		t.Fatalf("tcpip-forward: %v", err)
+	}
+	if ok {
+		t.Fatal("tcpip-forward accepted; the node serves no -R forwarding")
+	}
+}
+
 // --shell replaces only plain interactive logins: exec, sftp and logins
 // without a terminal are unaffected.
 func TestCustomShell(t *testing.T) {

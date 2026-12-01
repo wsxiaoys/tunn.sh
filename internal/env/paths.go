@@ -8,7 +8,7 @@ import (
 )
 
 // CacheDir is the regenerable cache directory (the client binary fetched by
-// `tunn sync`, plus nat.json, peers.json and tlstickets.json). TUNN_CACHE wins
+// `tunn sync`, plus nat.json, peers.json and ticket.json). TUNN_CACHE wins
 // verbatim, then $XDG_CACHE_HOME/tunn.sh, then ~/.cache/tunn.sh. When the home
 // directory cannot be resolved it falls back to a relative ".tunn.sh-cache".
 func CacheDir() string {

@@ -244,6 +244,58 @@ func TestPoolRedialsDroppedPeer(t *testing.T) {
 	}
 }
 
+// A peer whose session is gone and which has been idle past peerIdleTTL is
+// dropped from the pool, so a rolling redeploy — a new peer address each time
+// — does not grow the map forever. A live session is kept regardless of how
+// long ago it was last used.
+func TestPoolPrunesStalePeers(t *testing.T) {
+	live := listen(t, "b")
+	p := NewPool("a")
+	defer p.Close()
+	liveAddr := live.Addr().String()
+	if _, err := p.Session(liveAddr); err != nil {
+		t.Fatal(err)
+	}
+
+	deadAddr := freeAddr(t)
+	dl, err := Listen(deadAddr, "c", nil)
+	if err != nil {
+		t.Fatal(err)
+	}
+	dsess, err := p.Session(deadAddr)
+	if err != nil {
+		t.Fatal(err)
+	}
+	dropPeer(dl) // the peer goes away, its session with it
+	waitFor(t, "dead peer session closed", dsess.IsClosed)
+
+	// Backdate both entries well past the TTL: the dead one must be pruned,
+	// the live one kept (it has a session, not merely recent use).
+	p.mu.Lock()
+	old := time.Now().Add(-2 * peerIdleTTL)
+	for _, addr := range []string{liveAddr, deadAddr} {
+		p.peers[addr].mu.Lock()
+		p.peers[addr].lastUsed = old
+		p.peers[addr].mu.Unlock()
+	}
+	p.mu.Unlock()
+
+	if _, err := p.Session(liveAddr); err != nil { // any Session call prunes
+		t.Fatal(err)
+	}
+	p.mu.Lock()
+	_, deadThere := p.peers[deadAddr]
+	_, liveThere := p.peers[liveAddr]
+	n := len(p.peers)
+	p.mu.Unlock()
+	if deadThere {
+		t.Errorf("stale peer %s not pruned (peers=%d)", deadAddr, n)
+	}
+	if !liveThere {
+		t.Errorf("live peer %s was pruned", liveAddr)
+	}
+}
+
 // A peer that cannot be dialed is backed off: the next use fails at once
 // without dialing, and the pause grows per failure up to a ceiling.
 func TestPoolBacksOffFailedPeer(t *testing.T) {
