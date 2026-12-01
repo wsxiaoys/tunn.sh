@@ -68,7 +68,8 @@ else
 	bad "release-ios.sh --help exits non-zero"
 fi
 for v in TUNN_ASC_KEY_FILE TUNN_ASC_KEY_ID TUNN_ASC_KEY_ISSUER TUNN_IOS_UPLOADER \
-	TUNN_IOS_BUILD_NAME TUNN_IOS_BUILD_NUMBER TUNN_IOS_SKIP_DIAL DRY_RUN altool itms; do
+	TUNN_IOS_BUILD_NAME TUNN_IOS_BUILD_NUMBER TUNN_IOS_SKIP_DIAL TUNN_IOS_APP_ID \
+	DRY_RUN altool itms; do
 	if grep -q "$v" "$work/help.out"; then ok "help documents $v"; else bad "help omits $v"; fi
 done
 
@@ -124,6 +125,14 @@ want "--export-options-plist=/" "export options plist is absolute"
 want "ExportOptions.plist" "export options is the ios plist"
 want "--apiKey $keyid" "upload passes --apiKey"
 want "--apiIssuer $issuer" "upload passes --apiIssuer"
+want "appstoreconnect.apple.com/apps/6841248594/testflight/ios" "prints the app record TestFlight URL"
+# The bundle-id resource id is a different object from the app record id; the
+# TestFlight URL only works with the latter (a regression guard).
+if grep -q "CFMXF226G2" "$log"; then
+	bad "printed the bundle-id resource id where the app record id belongs"
+else
+	ok "does not confuse the bundle-id resource id with the app record id"
+fi
 if grep -q "appstoreconnect/private_keys" "$log"; then
 	bad "staged a key copy even though the key was already in a search path"
 else
@@ -153,6 +162,32 @@ if [ -e "$home/.appstoreconnect/private_keys/AuthKey_$keyid2.p8" ]; then
 	bad "DRY_RUN actually wrote the staged key"
 else
 	ok "DRY_RUN writes nothing"
+fi
+
+# --- 4c. the export options the archive is pinned to ------------------------
+
+# The plist decides what Xcode does with the version/build number the script just
+# printed, so assert its CONTENTS, not only the path handed to flutter:
+# manageAppVersionAndBuildNumber=false is what keeps the printed number the
+# number that lands in App Store Connect.
+if python3 - "$repo/flutter/ios/ExportOptions.plist" <<'PY'
+import plistlib, sys
+want = {
+    "method": "app-store-connect",
+    "signingStyle": "automatic",
+    "uploadSymbols": True,
+    "manageAppVersionAndBuildNumber": False,
+    "destination": "export",
+}
+got = plistlib.load(open(sys.argv[1], "rb"))
+if got != want:
+    print("got %r" % (got,), file=sys.stderr)
+    raise SystemExit(1)
+PY
+then
+	ok "ExportOptions.plist pins the five export-option keys"
+else
+	bad "ExportOptions.plist deviates from the pinned export options"
 fi
 
 # --- 5. the macOS-only guard ------------------------------------------------

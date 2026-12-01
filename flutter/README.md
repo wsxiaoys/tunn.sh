@@ -106,7 +106,7 @@ API key only authenticates the *upload*.
 
 ## Signing
 
-No team id or bundle id is committed. `ios/Flutter/Signing.xcconfig` is untracked
+No team id or bundle id override is committed. `ios/Flutter/Signing.xcconfig` is untracked
 (gitignored) and included by the checked-in `Debug.xcconfig` / `Release.xcconfig`
 *after* the defaults, so whatever it sets wins:
 

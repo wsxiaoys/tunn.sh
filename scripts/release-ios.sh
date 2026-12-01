@@ -39,6 +39,9 @@
 #   TUNN_IOS_BUILD_NUMBER overrides the build number (default: the output of
 #                         `git rev-list --count HEAD`, monotonic per upload).
 #   TUNN_IOS_SKIP_DIAL=1  do not run `make dial-lib-ios`.
+#   TUNN_IOS_APP_ID       the App Store Connect *app record* id used in the
+#                         TestFlight URL printed at the end (default 6841248594,
+#                         the tunn.sh app record). Not the bundle-id resource id.
 #   DRY_RUN=1             print every command, run nothing.
 #
 #   FLUTTER, XCRUN, MAKE, GIT, UNAME  override the tools taken from PATH.
@@ -59,7 +62,8 @@ This is an operator-local step: the App Store Connect key is only ever a *path*
 in the environment, never committed to the tree.
 
 It must run on macOS with Xcode (the archive needs it); on any other host it
-exits 1 before doing anything.
+exits 1 before doing anything — unless DRY_RUN=1, which only prints and is
+therefore allowed anywhere.
 
 Environment:
   TUNN_ASC_KEY_FILE      path to the App Store Connect API private key
@@ -78,6 +82,11 @@ Environment:
                          HEAD`). Must be numeric and unique per upload.
   TUNN_IOS_SKIP_DIAL=1   skip `make dial-lib-ios` (use an already-built
                          flutter/ios/Frameworks/TunnDial.xcframework).
+  TUNN_IOS_APP_ID        App Store Connect app *record* id for the TestFlight URL
+                         printed at the end (default: 6841248594). This is not
+                         the bundle-id resource id (CFMXF226G2, the registered
+                         identifier's own object) — the web UI addresses apps by
+                         the app record id.
   DRY_RUN=1              print every command without running it.
 
   FLUTTER, XCRUN, MAKE, GIT, UNAME  override the tools taken from PATH.
@@ -98,6 +107,12 @@ esac
 root=$(cd "$(dirname "$0")/.." && pwd)
 flutter_dir=$root/flutter
 plist=$flutter_dir/ios/ExportOptions.plist
+
+# The App Store Connect *app record* id for sh.tunn.ios-app, used only for the
+# TestFlight URL printed at the end. It is NOT the bundle-id resource id
+# (CFMXF226G2, which belongs to the registered identifier and is a different
+# object) — the web UI addresses apps by the app record id.
+app_id=${TUNN_IOS_APP_ID:-6841248594}
 
 flutter=${FLUTTER:-flutter}
 xcrun=${XCRUN:-xcrun}
@@ -302,4 +317,4 @@ esac
 # --- done -------------------------------------------------------------------
 
 echo "release-ios: uploaded $name ($number) to App Store Connect; it shows as *Processing* in TestFlight first."
-echo "release-ios: https://appstoreconnect.apple.com/apps/CFMXF226G2/testflight/ios"
+echo "release-ios: https://appstoreconnect.apple.com/apps/$app_id/testflight/ios"
