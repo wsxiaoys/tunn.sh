@@ -132,6 +132,22 @@ final class TunnBrowserPlatformView: NSObject, FlutterPlatformView {
   private var lastScrollOffset: CGFloat = 0
   private var scrollAccumulator: CGFloat = 0
 
+  /// Crash-loop guard for the WebContent process-termination recovery below. A
+  /// backgrounded app gets its WebContent process reclaimed by iOS, and the
+  /// view keeps the dead process's blank snapshot; reloading restores the page.
+  /// [lastProcessTerminationReload] is the timestamp of the last automatic
+  /// reload, and [consecutiveTerminationReloads] counts how many have fired
+  /// without an intervening successful load (reset in `didFinish`), so a page
+  /// that crash-loops is left for a manual reload instead of being retried
+  /// forever.
+  private var lastProcessTerminationReload: Date?
+  private var consecutiveTerminationReloads = 0
+
+  /// Consecutive terminations closer together than this are treated as a
+  /// crash-loop; keep at most this many automatic reloads in that window.
+  private static let processTerminationReloadWindow: TimeInterval = 10
+  private static let maxConsecutiveTerminationReloads = 2
+
   /// How far the page must scroll down before the chrome collapses, and up
   /// before it expands again. Asymmetric, so a small upward nudge restores the
   /// bars (as Safari does).
@@ -491,6 +507,42 @@ final class TunnBrowserPlatformView: NSObject, FlutterPlatformView {
 }
 
 extension TunnBrowserPlatformView: WKNavigationDelegate {
+  /// Schemes this view renders itself; anything else is an external app or
+  /// handler (`mailto:`, `tel:`, `sms:`, a custom scheme) that WebKit cannot
+  /// load and that should be handed to the system instead.
+  private static let webSchemes: Set<String> = [
+    "http", "https", "about", "data", "blob", "javascript",
+  ]
+
+  /// Lets WebKit load web content, and hands off any other scheme to the
+  /// system so `mailto:`/`tel:`/`sms:` links open Mail/Phone rather than
+  /// failing the navigation with `NSURLErrorUnsupportedURL` (-1002) and
+  /// flashing the red error banner.
+  func webView(
+    _ webView: WKWebView,
+    decidePolicyFor navigationAction: WKNavigationAction,
+    decisionHandler: @escaping (WKNavigationActionPolicy) -> Void
+  ) {
+    guard let url = navigationAction.request.url,
+      let scheme = url.scheme?.lowercased()
+    else {
+      // No URL or no scheme: nothing to hand off, let WebKit decide.
+      decisionHandler(.allow)
+      return
+    }
+    guard !Self.webSchemes.contains(scheme) else {
+      decisionHandler(.allow)
+      return
+    }
+    // Cancel first, then open externally on the main thread. `open` needs no
+    // `LSApplicationQueriesSchemes` entries (unlike `canOpenURL`), so this
+    // works for `mailto:`/`tel:`/`sms:` without an Info.plist allowlist.
+    decisionHandler(.cancel)
+    DispatchQueue.main.async {
+      UIApplication.shared.open(url, options: [:], completionHandler: nil)
+    }
+  }
+
   func webView(_ webView: WKWebView, didStartProvisionalNavigation navigation: WKNavigation!) {
     emitNavigationState()
   }
@@ -501,6 +553,9 @@ extension TunnBrowserPlatformView: WKNavigationDelegate {
 
   func webView(_ webView: WKWebView, didFinish navigation: WKNavigation!) {
     webView.scrollView.refreshControl?.endRefreshing()
+    // A page that finished loading is no longer crash-looping, so the next
+    // WebContent termination gets a fresh automatic reload.
+    consecutiveTerminationReloads = 0
     emitNavigationState()
   }
 
@@ -520,6 +575,28 @@ extension TunnBrowserPlatformView: WKNavigationDelegate {
   ) {
     webView.scrollView.refreshControl?.endRefreshing()
     emitLoadError(url: webView.url?.absoluteString ?? "", error: error)
+  }
+
+  /// iOS reclaims the WebContent process under memory pressure, most often
+  /// while the app is backgrounded, leaving the view with the dead process's
+  /// (blank) snapshot. Reload the page the user was on so returning to the
+  /// browser does not show a permanently blank screen — but not forever: once
+  /// the same page has terminated [`maxConsecutiveTerminationReloads`] times
+  /// inside [`processTerminationReloadWindow`], leave it to a manual reload.
+  func webViewWebContentProcessDidTerminate(_ webView: WKWebView) {
+    guard webView.url != nil else { return }
+
+    let now = Date()
+    let cooledDown =
+      lastProcessTerminationReload == nil
+      || now.timeIntervalSince(lastProcessTerminationReload!) > Self.processTerminationReloadWindow
+    guard cooledDown || consecutiveTerminationReloads < Self.maxConsecutiveTerminationReloads else {
+      return
+    }
+
+    consecutiveTerminationReloads += 1
+    lastProcessTerminationReload = now
+    webView.reload()
   }
 }
 
