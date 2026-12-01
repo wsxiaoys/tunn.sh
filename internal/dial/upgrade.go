@@ -40,6 +40,19 @@ const (
 	// itself, since the token rides the handshake — and on a rung-2 fallback it
 	// is the post-handshake preface round trip.
 	DirectRTTMargin = 50 * time.Millisecond
+
+	// PeerRelayLateralMinGain and PeerRelayLateralMinRatio gate a lateral
+	// peer-relay → peer-relay swap: the session only moves sideways when the
+	// candidate is materially faster, so a marginal win can never make two
+	// nearby relays trade the session back and forth. Both must hold — the
+	// candidate must be at least PeerRelayLateralMinGain faster AND at least
+	// PeerRelayLateralMinRatio (20%) faster than the live path's RTT sample.
+	// Without this a session that first-finisher racing pinned to a slow or
+	// cross-region peer relay stayed there for its whole lifetime (the
+	// tailscale#22321 failure mode); the dual gate mirrors NetBird v0.84's
+	// HA latency routing.
+	PeerRelayLateralMinGain  = 20 * time.Millisecond
+	PeerRelayLateralMinRatio = 0.20
 )
 
 // DefaultUpgradeBackoff is the retry schedule after a failed or rejected
@@ -151,6 +164,35 @@ func acceptUpgrade(kind string, candRTT, curRTT time.Duration, haveCur bool) boo
 	}
 }
 
+// acceptUpgradeForTier is acceptUpgrade extended with lateral peer-relay moves.
+// A session already riding a peer relay may only swap to another peer relay
+// when the candidate is materially faster (peerRelayLateralWins) and there is a
+// live RTT sample to compare against — never blind, so a sideways swap can
+// never fire on a stale or missing measurement. Direct upgrades (from the relay
+// or a peer relay) and peer-relay upgrades from the central relay keep
+// acceptUpgrade's policy unchanged.
+func acceptUpgradeForTier(curTier pathTier, kind string, candRTT, curRTT time.Duration, haveCur bool) bool {
+	if curTier == pathPeerRelay && kind == "peer-relay" {
+		if !haveCur {
+			return false
+		}
+		return peerRelayLateralWins(candRTT, curRTT)
+	}
+	return acceptUpgrade(kind, candRTT, curRTT, haveCur)
+}
+
+// peerRelayLateralWins reports whether swapping an existing peer relay for a
+// candidate measured at candRTT is a material improvement over curRTT. The gain
+// must clear BOTH gates: at least PeerRelayLateralMinGain absolute, and at
+// least PeerRelayLateralMinRatio relative. The ratio is checked in integer math
+// (candRTT*5 <= curRTT*4 is ≥20% faster) to avoid a float divide.
+func peerRelayLateralWins(candRTT, curRTT time.Duration) bool {
+	if curRTT-candRTT < PeerRelayLateralMinGain {
+		return false
+	}
+	return candRTT*5 <= curRTT*4
+}
+
 // startUpgrade launches the background path-upgrade loop for a resumed session.
 // It runs unconditionally — the loop decides what to do from the live path tier
 // — and TUNN_UPGRADE=false disables it.
@@ -195,9 +237,12 @@ func (r *runner) upgradeLoop(ctx context.Context, cl *resume.Client) {
 			delay = r.upgradeCooldown()
 			continue
 		}
-		// On the relay, race direct + peer-relay; on a peer relay, race only
-		// direct (a peer relay never upgrades sideways to another peer relay).
-		w, err := r.probeUpgrade(ctx, tier == pathRelay)
+		// On the relay, race direct + peer-relay; on a peer relay, race direct
+		// + peer-relay too — a laterally faster peer relay (mostly, e.g., a
+		// nearer room relay than the one first-finisher racing picked) can now
+		// take over, gated by the hysteresis margin in acceptUpgradeForTier so
+		// two comparable relays never trade the session back and forth.
+		w, err := r.probeUpgrade(ctx, tier == pathRelay || tier == pathPeerRelay)
 		if err != nil || w == nil {
 			backoff++
 			delay = r.upgradeBackoff(backoff - 1)
@@ -212,7 +257,7 @@ func (r *runner) upgradeLoop(ctx context.Context, cl *resume.Client) {
 			curRTT, ok = cl.SampleRTT(sctx)
 			cancel()
 		}
-		if !acceptUpgrade(w.kind, w.rtt, curRTT, ok) {
+		if !acceptUpgradeForTier(tier, w.kind, w.rtt, curRTT, ok) {
 			r.dbg("upgrade: rejected %s (cand=%s vs current=%s)", w.kind, w.rtt, curRTT)
 			_ = w.rw.Close()
 			backoff++
@@ -227,7 +272,9 @@ func (r *runner) upgradeLoop(ctx context.Context, cl *resume.Client) {
 		}
 		// The swap has landed, so the live path really is w.kind now: record
 		// its tier so the next iteration idles (direct) or keeps probing
-		// upward (peer-relay).
+		// upward (peer-relay). The cooldown below also holds a lateral
+		// peer-relay → peer-relay swap still: no probe fires for
+		// upgradeCooldown (30s default), so two relays cannot oscillate.
 		r.setPathTier(tierForKind(w.kind))
 		r.dbg("upgraded %s → %s (cand=%s vs current=%s)", tier, w.kind, w.rtt, curRTT)
 		r.reportRoute(w)

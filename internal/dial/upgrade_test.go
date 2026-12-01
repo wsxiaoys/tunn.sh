@@ -395,20 +395,21 @@ func TestUpgradeLoopReArmsAfterRelayFallback(t *testing.T) {
 }
 
 // TestUpgradeLoopPeerRelayToDirect: a session riding an in-room peer relay must
-// upgrade to direct when a direct path appears, racing only direct (never
-// sideways to another peer relay), and then idle — no further probes.
+// upgrade to direct when a direct path appears and then idle — no further
+// probes. The peer-relay stage now also runs for a peer-relay-riding session
+// (the lateral-upgrade change), so the offer here is unreachable: the stage
+// fires but can never win, and direct is the path that lands.
 func TestUpgradeLoopPeerRelayToDirect(t *testing.T) {
 	key := testHostKey(t)
 	cl, mgr := loopbackResumeClient(t)
 	node := startTestNode(t, key, "", func(c net.Conn) { _ = mgr.Serve(c) })
 
-	// A live peer-relay offer the loop must NOT touch on a peer-relay-riding
-	// session: the signaling call count pins that the stage is skipped.
-	relay := startTestNode(t, testHostKey(t), "tok", echoBackend)
+	// A peer-relay offer with no reachable candidate: the stage runs but cannot
+	// win, so the direct path is what lands.
 	off := proto.RelayOffer{
 		Name:       "r1",
-		HostKey:    relay.hostKeyLine,
-		Candidates: []proto.Candidate{{Type: "host", Host: "127.0.0.1", Port: relay.port}},
+		HostKey:    authKeyLine(t, testHostKey(t)),
+		Candidates: []proto.Candidate{{Type: "host", Host: "192.0.2.1", Port: 9}},
 		Token:      "tok",
 	}
 	tr := &prTransport{resp: proto.RelayResp{OK: true, Relays: []proto.RelayOffer{off}}}
@@ -442,9 +443,6 @@ func TestUpgradeLoopPeerRelayToDirect(t *testing.T) {
 			if rt.Kind != "direct" || rt.RTT <= 0 {
 				continue
 			}
-			if n := tr.calls.Load(); n != 0 {
-				t.Fatalf("peer-relay stage ran on a peer-relay-riding session (%d signaling calls)", n)
-			}
 			if got := r.currentTier(); got != pathDirect {
 				t.Fatalf("tier = %v, want direct", got)
 			}
@@ -459,4 +457,179 @@ func TestUpgradeLoopPeerRelayToDirect(t *testing.T) {
 			t.Fatal("upgradeLoop never upgraded peer-relay → direct")
 		}
 	}
+}
+
+// TestPeerRelayLateralHysteresis pins the lateral peer-relay gate: a session
+// already riding a peer relay swaps sideways only for a candidate that is BOTH
+// at least PeerRelayLateralMinGain (20ms) AND at least
+// PeerRelayLateralMinRatio (20%) faster than the live path, and never without a
+// live RTT sample. Direct upgrades from a peer relay keep the old policy.
+func TestPeerRelayLateralHysteresis(t *testing.T) {
+	ms := func(n int) time.Duration { return time.Duration(n) * time.Millisecond }
+	cases := []struct {
+		name    string
+		cand    time.Duration
+		cur     time.Duration
+		haveCur bool
+		want    bool
+	}{
+		{"100to75 clears both gates", ms(75), ms(100), true, true},
+		{"100to80 exactly at both gates", ms(80), ms(100), true, true},
+		{"100to85 gain short (15ms)", ms(85), ms(100), true, false},
+		{"40to25 ratio clear but gain short (15ms)", ms(25), ms(40), true, false},
+		{"300to270 gain clear but ratio short (10%)", ms(270), ms(300), true, false},
+		{"100to10 no live sample", ms(10), ms(100), false, false},
+	}
+	for _, tc := range cases {
+		if got := acceptUpgradeForTier(pathPeerRelay, "peer-relay", tc.cand, tc.cur, tc.haveCur); got != tc.want {
+			t.Errorf("%s: acceptUpgradeForTier(peerRelay, peer-relay, %s, %s, %v) = %v, want %v",
+				tc.name, tc.cand, tc.cur, tc.haveCur, got, tc.want)
+		}
+	}
+	// A direct candidate is still accepted from a peer relay without a live
+	// sample: only the lateral peer-relay move needs the measurement.
+	if !acceptUpgradeForTier(pathPeerRelay, "direct", ms(5), 0, false) {
+		t.Error("direct upgrade from a peer relay without a sample should be accepted")
+	}
+	// A peer-relay candidate from the central relay keeps acceptUpgrade's
+	// policy (within PeerRelayRTTMargin of the current RTT wins), with no
+	// lateral margin applied.
+	if !acceptUpgradeForTier(pathRelay, "peer-relay", ms(100), ms(90), true) {
+		t.Error("peer-relay upgrade from the relay within margin should be accepted")
+	}
+}
+
+// slowConn delays every read and write by d, inflating the resume PING/PONG
+// round trip the client measures over it — a stand-in for a session stuck on a
+// slow peer relay. Delaying the write too makes the added latency deterministic
+// (the round trip always includes d for the PONG write), so the live RTT sample
+// is reliably large rather than a random fraction of a read sleep.
+type slowConn struct {
+	net.Conn
+	d time.Duration
+}
+
+func (c *slowConn) Read(b []byte) (int, error) {
+	time.Sleep(c.d)
+	return c.Conn.Read(b)
+}
+
+func (c *slowConn) Write(b []byte) (int, error) {
+	time.Sleep(c.d)
+	return c.Conn.Write(b)
+}
+
+// loopbackResumeClientDelayed is loopbackResumeClient with an injected per-read
+// delay on the server side of the loopback "relay", so the resume client's RTT
+// sample comes back large (a slow live path). The wiring is otherwise identical,
+// so a SwapTransport REATTACH over a faster transport lands on the same session.
+func loopbackResumeClientDelayed(t *testing.T, delay time.Duration) (*resume.Client, *resume.Manager) {
+	t.Helper()
+	mgr := resume.NewManager(resume.ServerDefaults())
+	t.Cleanup(func() { _ = mgr.Close() })
+	echoAndOwn(mgr, "")
+
+	ln, err := net.Listen("tcp", "127.0.0.1:0")
+	if err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(func() { _ = ln.Close() })
+	go func() {
+		for {
+			c, err := ln.Accept()
+			if err != nil {
+				return
+			}
+			go func(c net.Conn) { _ = mgr.Serve(&slowConn{Conn: c, d: delay}) }(c)
+		}
+	}()
+
+	cl, err := resume.NewClient(
+		func() (net.Conn, error) { return net.Dial("tcp", ln.Addr().String()) },
+		resume.ClientDefaults(),
+	)
+	if err != nil {
+		t.Fatal(err)
+	}
+	ctx, cancel := context.WithCancel(context.Background())
+	t.Cleanup(cancel)
+	go func() { _ = cl.Run(ctx) }()
+	select {
+	case <-cl.Ready():
+	case <-time.After(5 * time.Second):
+		t.Fatal("the resume client never became ready on the delayed loopback relay")
+	}
+	return cl, mgr
+}
+
+// TestUpgradeLoopPeerRelayLateral is the tailscale#22321 regression: a session
+// pinned on a slow peer relay must be able to move sideways to a materially
+// faster peer relay (via SwapTransport), but must stay put when the candidate
+// fails the hysteresis margin. The live path's RTT is shaped by a per-read delay
+// on the loopback relay; the candidate is a real node on loopback, so the swap
+// only fires when the live path really is slower by the required margin.
+func TestUpgradeLoopPeerRelayLateral(t *testing.T) {
+	run := func(t *testing.T, liveDelay time.Duration, wantSwap bool) {
+		t.Helper()
+		cl, mgr := loopbackResumeClientDelayed(t, liveDelay)
+		// The candidate peer relay serves the SAME session manager, so the
+		// swap's REATTACH lands on the live session.
+		prNode := startTestNode(t, testHostKey(t), "tok", func(c net.Conn) { _ = mgr.Serve(c) })
+		off := proto.RelayOffer{
+			Name:       "r2",
+			HostKey:    prNode.hostKeyLine,
+			Candidates: []proto.Candidate{{Type: "host", Host: "127.0.0.1", Port: prNode.port}},
+			Token:      "tok",
+		}
+		tr := &prTransport{resp: proto.RelayResp{OK: true, Relays: []proto.RelayOffer{off}}}
+
+		routes := make(chan Route, 8)
+		r := newPeerRelayRunner(t, Config{
+			Target: "x", HeadStart: 20 * time.Millisecond, PeerRelayWindow: 2 * time.Second,
+			UpgradeDelay: 10 * time.Millisecond, UpgradeWindow: 2 * time.Second,
+			UpgradeCooldown: 20 * time.Millisecond,
+			UpgradeBackoff:  []time.Duration{20 * time.Millisecond},
+			OnRoute:         func(rt Route) { routes <- rt },
+		}, tr)
+		r.cfg.learnPeer = func(context.Context) (peer, error) { return peer{}, nil }
+		r.setPathTier(pathPeerRelay)
+
+		ctx, cancel := context.WithCancel(context.Background())
+		defer cancel()
+		go r.upgradeLoop(ctx, cl)
+
+		deadline := time.After(6 * time.Second)
+		for {
+			select {
+			case rt := <-routes:
+				if rt.Kind != "peer-relay" {
+					continue
+				}
+				if !wantSwap {
+					t.Fatalf("a lateral swap fired though the candidate failed the hysteresis margin: %+v", rt)
+				}
+				if rt.RTT <= 0 {
+					t.Fatalf("lateral swap route RTT = %s, want a positive measurement", rt.RTT)
+				}
+				if got := r.currentTier(); got != pathPeerRelay {
+					t.Fatalf("tier after the lateral swap = %v, want peer-relay", got)
+				}
+				return
+			case <-deadline:
+				if wantSwap {
+					t.Fatalf("no lateral peer-relay swap: the session stayed pinned (signaling calls=%d)", tr.calls.Load())
+				}
+				// The peer-relay stage must have actually run and been
+				// rejected, not skipped — otherwise the negative case proves
+				// nothing.
+				if tr.calls.Load() == 0 {
+					t.Fatal("the peer-relay stage never ran; the negative case proved nothing")
+				}
+				return
+			}
+		}
+	}
+
+	t.Run("materially-faster-swaps", func(t *testing.T) { run(t, 50*time.Millisecond, true) })
+	t.Run("within-margin-stays", func(t *testing.T) { run(t, 0, false) })
 }
