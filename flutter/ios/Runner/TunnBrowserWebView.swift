@@ -143,6 +143,11 @@ final class TunnBrowserPlatformView: NSObject, FlutterPlatformView {
   /// the URL that failed.
   private var lastRequestedURL = ""
 
+  /// Bumped on every new navigation, so a Web App Manifest probe that resolves
+  /// against a page the view has since navigated away from is dropped instead
+  /// of reporting a stale manifest.
+  private var navigationGeneration = 0
+
   /// Emits `onChromeCollapsed` when the page's scroll direction commits. Watches
   /// the web view's own scroll view by KVO — WebKit owns
   /// `webView.scrollView.delegate`, so taking it over would break scrolling.
@@ -328,6 +333,70 @@ final class TunnBrowserPlatformView: NSObject, FlutterPlatformView {
         "message": nsError.localizedDescription,
       ]
     )
+  }
+
+  /// Pushes the detected Web App Manifest up to Dart as `onWebAppManifest`, or
+  /// null (`nil` arguments) when the page is not an installable web app.
+  private func emitWebAppManifest(_ manifest: [String: Any]?) {
+    channel.invokeMethod("onWebAppManifest", arguments: manifest)
+  }
+
+  /// Probes the freshly loaded page for a Web App Manifest and pushes the
+  /// result up as `onWebAppManifest`. Best effort only: running the probe in the
+  /// page means its `fetch` inherits the room's SOCKS5 proxy and cookies, and
+  /// any failure (no manifest, a fetch error, an oversized icon) simply reports
+  /// `null` — the page load and its navigation are never affected. A probe that
+  /// resolves after the view has navigated again is dropped.
+  private func probeWebAppManifest() {
+    let generation = navigationGeneration
+    webView.callAsyncJavaScript(
+      Self.manifestProbeScript,
+      arguments: [:],
+      in: nil,
+      in: .page
+    ) { [weak self] result in
+      guard let self = self, generation == self.navigationGeneration else {
+        return
+      }
+      switch result {
+      case .success(let value):
+        self.emitWebAppManifest(Self.manifestPayload(value))
+      case .failure:
+        self.emitWebAppManifest(nil)
+      }
+    }
+  }
+
+  /// Sanitizes the probe's JavaScript result into the `onWebAppManifest`
+  /// payload, dropping every field that is not a non-empty string (so an `NSNull`
+  /// from a JS `null` never reaches the standard message codec). Returns nil —
+  /// "not an app" — when the result carries no `startUrl`.
+  private static func manifestPayload(_ value: Any) -> [String: Any]? {
+    guard let dict = value as? [String: Any],
+      let startUrl = nonEmptyString(dict["startUrl"])
+    else {
+      return nil
+    }
+    var payload: [String: Any] = ["startUrl": startUrl]
+    if let name = nonEmptyString(dict["name"]) { payload["name"] = name }
+    if let shortName = nonEmptyString(dict["shortName"]) {
+      payload["shortName"] = shortName
+    }
+    if let display = nonEmptyString(dict["display"]) { payload["display"] = display }
+    if let themeColor = nonEmptyString(dict["themeColor"]) {
+      payload["themeColor"] = themeColor
+    }
+    if let iconDataUrl = nonEmptyString(dict["iconDataUrl"]) {
+      payload["iconDataUrl"] = iconDataUrl
+    }
+    return payload
+  }
+
+  private static func nonEmptyString(_ value: Any?) -> String? {
+    guard let value = value as? String, !value.isEmpty else {
+      return nil
+    }
+    return value
   }
 
   /// Reloads the page when the pull-to-refresh control is dragged down. The
@@ -566,6 +635,128 @@ final class TunnBrowserPlatformView: NSObject, FlutterPlatformView {
       }
     })();
     """
+
+  /// The Web App Manifest probe, run as an async function body against the
+  /// freshly loaded page. It reads `<link rel="manifest">`, fetches and parses
+  /// the manifest (with `credentials: include`, so the room proxy and session
+  /// cookies apply), resolves `start_url` (and icon URLs) against the manifest
+  /// URL, and falls back to the Apple web-app meta/icon tags. The chosen icon is
+  /// inlined as a `data:` URI when it is at most 128 KB. It resolves to `null`
+  /// when the page is not an installable web app, and never rejects — every
+  /// fetch/parse/icon failure degrades to a missing field.
+  private static let manifestProbeScript = #"""
+    return await (async function () {
+      function resolve(url, base) {
+        try { return new URL(url, base).href; } catch (e) { return null; }
+      }
+      function meta(name) {
+        var el = document.querySelector('meta[name="' + name + '"]');
+        return el && el.content ? el.content : null;
+      }
+      function pickIcon(icons, base) {
+        if (!icons || !icons.length) { return null; }
+        var best = null;
+        var bestScore = -1;
+        for (var i = 0; i < icons.length; i++) {
+          var icon = icons[i];
+          if (!icon || !icon.src) { continue; }
+          var href = resolve(String(icon.src), base);
+          if (!href) { continue; }
+          var type = (icon.type || '').toLowerCase();
+          var size = 0;
+          var sizes = String(icon.sizes || '').split(/[\s,]+/);
+          for (var s = 0; s < sizes.length; s++) {
+            var m = /^(\d+)x(\d+)$/.exec(sizes[s]);
+            if (m) {
+              var v = Math.min(parseInt(m[1], 10), parseInt(m[2], 10));
+              if (v > size) { size = v; }
+            }
+          }
+          var score = 0;
+          if (type.indexOf('png') !== -1 || type.indexOf('webp') !== -1) {
+            score += 100;
+          } else if (type.indexOf('svg') !== -1) {
+            score += 40;
+          }
+          if (size >= 128 && size <= 192) { score += 80; }
+          else if (size > 192) { score += 50; }
+          else if (size > 0) { score += 20; }
+          if (score > bestScore) { bestScore = score; best = href; }
+        }
+        return best;
+      }
+      function dataUrl(url) {
+        return fetch(url, { credentials: 'include' }).then(function (response) {
+          if (!response.ok) { throw new Error('status'); }
+          return response.blob();
+        }).then(function (blob) {
+          // Do not inline a large asset: the manifest is persisted with the
+          // saved app, so keep it small.
+          if (blob.size > 131072) { return null; }
+          return new Promise(function (done) {
+            var reader = new FileReader();
+            reader.onload = function () {
+              done(typeof reader.result === 'string' ? reader.result : null);
+            };
+            reader.onerror = function () { done(null); };
+            reader.readAsDataURL(blob);
+          });
+        }).catch(function () { return null; });
+      }
+      var link = document.querySelector('link[rel="manifest"]');
+      var manifestUrl = link && link.href ? link.href : null;
+      var manifest = null;
+      if (manifestUrl) {
+        try {
+          var response = await fetch(manifestUrl, { credentials: 'include' });
+          if (response.ok) {
+            var body = await response.json();
+            if (body && typeof body === 'object' && !Array.isArray(body)) {
+              manifest = body;
+            }
+          }
+        } catch (e) { manifest = null; }
+      }
+      var appleCapable =
+        String(meta('apple-mobile-web-app-capable') || '').toLowerCase() === 'yes';
+      if (!manifest && !appleCapable) { return null; }
+      var base = manifestUrl || location.href;
+      var rawName = manifest && (manifest.name || manifest.short_name);
+      var shortName =
+        manifest && manifest.short_name ? String(manifest.short_name) : null;
+      var name = rawName
+        ? String(rawName)
+        : (meta('apple-mobile-web-app-title') || document.title || null);
+      var startUrl =
+        manifest && manifest.start_url
+          ? resolve(String(manifest.start_url), base)
+          : null;
+      if (!startUrl) { startUrl = location.href; }
+      var display = manifest && manifest.display
+        ? String(manifest.display)
+        : (appleCapable ? 'standalone' : null);
+      var themeColor =
+        manifest && manifest.theme_color ? String(manifest.theme_color) : null;
+      var iconUrl = manifest ? pickIcon(manifest.icons, base) : null;
+      if (!iconUrl) {
+        var touch = document.querySelector('link[rel="apple-touch-icon"]');
+        if (touch && touch.href) { iconUrl = touch.href; }
+      }
+      if (!iconUrl) {
+        var favicon = document.querySelector('link[rel="icon"]');
+        if (favicon && favicon.href) { iconUrl = favicon.href; }
+      }
+      var icon = iconUrl ? await dataUrl(iconUrl) : null;
+      return {
+        name: name || startUrl,
+        shortName: shortName,
+        startUrl: startUrl,
+        display: display,
+        themeColor: themeColor,
+        iconDataUrl: icon
+      };
+    })();
+    """#
 }
 
 extension TunnBrowserPlatformView: WKNavigationDelegate {
@@ -606,6 +797,10 @@ extension TunnBrowserPlatformView: WKNavigationDelegate {
   }
 
   func webView(_ webView: WKWebView, didStartProvisionalNavigation navigation: WKNavigation!) {
+    // A new navigation invalidates the previous page's manifest (and any probe
+    // still in flight for it).
+    navigationGeneration += 1
+    emitWebAppManifest(nil)
     emitNavigationState()
   }
 
@@ -619,6 +814,8 @@ extension TunnBrowserPlatformView: WKNavigationDelegate {
     // WebContent termination gets a fresh automatic reload.
     consecutiveTerminationReloads = 0
     emitNavigationState()
+    // The document is ready: probe it for a Web App Manifest.
+    probeWebAppManifest()
   }
 
   func webView(
