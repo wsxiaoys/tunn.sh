@@ -250,9 +250,9 @@ func nodeConfig(relay, shell string, noRelay bool) node.Config {
 	return node.Config{
 		Server:   relay,
 		SSH:      sshCmd,
-		CacheDir: cacheDir(),
-		StateDir: stateDir(),
-		DataDir:  dataDir(),
+		CacheDir: env.CacheDir(),
+		StateDir: env.StateDir(),
+		DataDir:  env.DataDir(),
 		Shell:    strings.TrimSpace(shell),
 		NoRelay:  noRelay,
 		Log:      os.Stderr,
@@ -285,8 +285,8 @@ func runDial(args []string) {
 		Target:   target,
 		Port:     port,
 		SSH:      sshCmd,
-		CacheDir: cacheDir(),
-		StateDir: stateDir(),
+		CacheDir: env.CacheDir(),
+		StateDir: env.StateDir(),
 		Log:      os.Stderr,
 		Stdin:    os.Stdin,
 		Stdout:   os.Stdout,
@@ -503,9 +503,9 @@ func disconnectCmd(args []string, stderr io.Writer) int {
 // cache and state dirs. The relay and ssh fields are unused by them.
 func statusConfig() node.Config {
 	return node.Config{
-		CacheDir: cacheDir(),
-		StateDir: stateDir(),
-		DataDir:  dataDir(),
+		CacheDir: env.CacheDir(),
+		StateDir: env.StateDir(),
+		DataDir:  env.DataDir(),
 		Log:      os.Stderr,
 	}
 }
@@ -719,8 +719,8 @@ func followLog(ctx context.Context, path string, off int64, w io.Writer) error {
 func runSync(args []string) {
 	fs := flag.NewFlagSet("_sync", flag.ExitOnError)
 	relay := fs.String("relay", "tunn.sh", "tunn.sh relay address (host or host:port)")
-	cache := fs.String("cache", cacheDir(), "cache directory")
-	state := fs.String("state", stateDir(), "state directory")
+	cache := fs.String("cache", env.CacheDir(), "cache directory")
+	state := fs.String("state", env.StateDir(), "state directory")
 	_ = fs.Parse(args)
 	if err := dial.RunSync(context.Background(), dial.SyncConfig{
 		Relay:    *relay,
@@ -804,7 +804,7 @@ func runPing(args []string) {
 		Relay:    *relay,
 		Target:   rest[0],
 		SSH:      sshCmd,
-		CacheDir: cacheDir(),
+		CacheDir: env.CacheDir(),
 		Count:    *count,
 		Bw:       *bw,
 		Log:      os.Stderr,
@@ -906,54 +906,4 @@ func (r *repeatedFlag) String() string { return strings.Join(*r, ",") }
 func (r *repeatedFlag) Set(v string) error {
 	*r = append(*r, v)
 	return nil
-}
-
-func cacheDir() string {
-	if d := os.Getenv("TUNN_CACHE"); d != "" {
-		return d
-	}
-	if d := os.Getenv("XDG_CACHE_HOME"); d != "" {
-		return filepath.Join(d, "tunn.sh")
-	}
-	home, err := os.UserHomeDir()
-	if err != nil {
-		return ".tunn.sh-cache"
-	}
-	return filepath.Join(home, ".cache", "tunn.sh")
-}
-
-// stateDir resolves the durable state directory — the node's SSH host key, its
-// daemon pid/lock/log and the sync lock/stamp — which must not be deleted with
-// the regenerable cache. TUNN_STATE, then $XDG_STATE_HOME/tunn.sh, then
-// ~/.local/state/tunn.sh (one XDG-shaped tree on Linux and macOS).
-func stateDir() string {
-	if d := os.Getenv("TUNN_STATE"); d != "" {
-		return d
-	}
-	if d := os.Getenv("XDG_STATE_HOME"); d != "" {
-		return filepath.Join(d, "tunn.sh")
-	}
-	home, err := os.UserHomeDir()
-	if err != nil {
-		return ".tunn.sh-state"
-	}
-	return filepath.Join(home, ".local", "state", "tunn.sh")
-}
-
-// dataDir resolves the user-data directory, which holds uploads (under
-// <dataDir>/uploads). TUNN_DATA, then $XDG_DATA_HOME/tunn.sh, then
-// ~/.local/share/tunn.sh. It returns "" when the home directory cannot be
-// resolved, so a node advertises no uploads root rather than a relative one.
-func dataDir() string {
-	if d := os.Getenv("TUNN_DATA"); d != "" {
-		return d
-	}
-	if d := os.Getenv("XDG_DATA_HOME"); d != "" {
-		return filepath.Join(d, "tunn.sh")
-	}
-	home, err := os.UserHomeDir()
-	if err != nil {
-		return ""
-	}
-	return filepath.Join(home, ".local", "share", "tunn.sh")
 }

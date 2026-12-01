@@ -46,7 +46,6 @@ import (
 	"os"
 	"os/exec"
 	"path/filepath"
-	"runtime"
 	"sort"
 	"strconv"
 	"strings"
@@ -1703,23 +1702,13 @@ func (r *runner) spawnSync() {
 }
 
 // runtimeDir is the per-user runtime directory for ephemeral sockets and locks
-// (the ControlMaster socket and the signal proxy's Unix socket). It follows the
-// XDG runtime convention: $XDG_RUNTIME_DIR/tunn.sh when that variable is
-// non-empty and absolute (Linux systemd: /run/user/<uid>/tunn.sh), otherwise
-// /tmp/tunn-<uid> (or <os.TempDir()>/tunn on Windows). It is not created here;
-// ensureRuntimeDir does that, 0700.
+// (the ControlMaster socket and the signal proxy's Unix socket). It delegates
+// to env.RuntimeDir: TUNN_RUNTIME, then $XDG_RUNTIME_DIR/tunn.sh when that
+// variable is non-empty and absolute, otherwise /tmp/tunn-<uid> (or
+// <os.TempDir()>/tunn on Windows). It is not created here; ensureRuntimeDir
+// does that, 0700.
 func runtimeDir() string {
-	if d := os.Getenv("XDG_RUNTIME_DIR"); d != "" && filepath.IsAbs(d) {
-		return filepath.Join(d, "tunn.sh")
-	}
-	if runtime.GOOS == "windows" {
-		return filepath.Join(os.TempDir(), "tunn")
-	}
-	base := os.TempDir()
-	if info, err := os.Stat("/tmp"); err == nil && info.IsDir() {
-		base = "/tmp"
-	}
-	return filepath.Join(base, "tunn-"+strconv.Itoa(os.Getuid()))
+	return env.RuntimeDir()
 }
 
 // ensureRuntimeDir creates runtimeDir() 0700 and returns it. A per-user 0700

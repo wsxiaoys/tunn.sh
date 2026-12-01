@@ -52,7 +52,7 @@ type peerCache struct {
 // test) without an explicit Config.PeerCachePath — so the existing unit tests
 // never touch the user's real cache, while production and explicitly-configured
 // tests do. Without an override the file lands under Config.CacheDir (else
-// defaultCacheDir()), so every client artifact shares one cache directory.
+// env.CacheDir()), so every client artifact shares one cache directory.
 func (r *runner) peerCache() *peerCache {
 	if !env.Bool("TUNN_PEER_CACHE", true) {
 		return nil
@@ -67,7 +67,7 @@ func (r *runner) peerCache() *peerCache {
 		}
 		dir := r.cfg.CacheDir
 		if dir == "" {
-			dir = defaultCacheDir()
+			dir = env.CacheDir()
 		}
 		path = filepath.Join(dir, "peers.json")
 	}

@@ -9,9 +9,8 @@
 #   TUNN_ROOMS    directory of room-<id>.json files (default /data/rooms)
 #   TUNN_REDIS_URL keep the rooms in this Redis instead (redis[s]://…); when
 #                 set, TUNN_ROOMS is ignored
-#   TUNN_KEY      SSH host private key file (default /data/host_ed25519)
 #   TUNN_HOST_KEY SSH host private key as inline OpenSSH/PEM text; when set,
-#                 no key file and no volume is needed (TUNN_KEY is ignored)
+#                 no key file and no volume is needed
 #   TUNN_CLIENTS  directory of tunn-<os>-<arch> clients (default: image path)
 #   TUNN_EDGE_ADDR this machine's private inter-edge HOST:PORT, bound and
 #                 advertised verbatim, or "auto": the host's single ULA IPv6
@@ -60,7 +59,7 @@ if { $store_local || $key_on_disk; } &&
 	command -v mountpoint >/dev/null 2>&1 && ! mountpoint -q /data; then
 	on_disk=""
 	$store_local && on_disk="$rooms_dir"
-	$key_on_disk && on_disk="${on_disk:+$on_disk and }${TUNN_KEY:-/data/host_ed25519}"
+	$key_on_disk && on_disk="${on_disk:+$on_disk and }/data/host_ed25519"
 	echo "tunn.sh: WARNING: /data is not a mount point; $on_disk will not survive a redeploy" >&2
 fi
 
@@ -93,7 +92,7 @@ esac
 # --key (which would be a second, conflicting source) must not be passed.
 # Likewise the server reads TUNN_REDIS_URL itself (its password stays out of
 # argv), and --rooms must not be passed alongside it.
-[ -z "${TUNN_HOST_KEY:-}" ] && set -- --key "${TUNN_KEY:-/data/host_ed25519}" "$@"
+[ -z "${TUNN_HOST_KEY:-}" ] && set -- --key /data/host_ed25519 "$@"
 [ -z "${TUNN_REDIS_URL:-}" ] && set -- --rooms "${TUNN_ROOMS:-/data/rooms}" "$@"
 
 exec /usr/local/bin/tunn.sh \

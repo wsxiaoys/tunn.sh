@@ -61,11 +61,11 @@ func RunSync(ctx context.Context, cfg SyncConfig) error {
 	}
 	dir := cfg.CacheDir
 	if dir == "" {
-		dir = defaultCacheDir()
+		dir = env.CacheDir()
 	}
 	state := cfg.StateDir
 	if state == "" {
-		state = defaultStateDir()
+		state = env.StateDir()
 	}
 	if err := os.MkdirAll(dir, 0o755); err != nil {
 		return err
@@ -371,37 +371,4 @@ func fileSHA256(path string) (string, error) {
 		return "", err
 	}
 	return hex.EncodeToString(h.Sum(nil)), nil
-}
-
-// defaultCacheDir mirrors cmd/tunn's cacheDir() (TUNN_CACHE, then
-// XDG_CACHE_HOME/tunn.sh, then ~/.cache/tunn.sh).
-func defaultCacheDir() string {
-	if d := os.Getenv("TUNN_CACHE"); d != "" {
-		return d
-	}
-	if d := os.Getenv("XDG_CACHE_HOME"); d != "" {
-		return filepath.Join(d, "tunn.sh")
-	}
-	home, err := os.UserHomeDir()
-	if err != nil {
-		return ".tunn.sh-cache"
-	}
-	return filepath.Join(home, ".cache", "tunn.sh")
-}
-
-// defaultStateDir mirrors cmd/tunn's stateDir() (TUNN_STATE, then
-// XDG_STATE_HOME/tunn.sh, then ~/.local/state/tunn.sh): where the sync lock
-// and stamp live, apart from the regenerable cache.
-func defaultStateDir() string {
-	if d := os.Getenv("TUNN_STATE"); d != "" {
-		return d
-	}
-	if d := os.Getenv("XDG_STATE_HOME"); d != "" {
-		return filepath.Join(d, "tunn.sh")
-	}
-	home, err := os.UserHomeDir()
-	if err != nil {
-		return ".tunn.sh-state"
-	}
-	return filepath.Join(home, ".local", "state", "tunn.sh")
 }
