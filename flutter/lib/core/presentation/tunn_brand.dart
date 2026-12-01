@@ -10,6 +10,10 @@ class TunnBrandMark {
   static const Color glyph = Color(0xFF7DD3A8);
 }
 
+/// The tunn.sh wordmark: the product name as text alone, no glyph. `size` is
+/// the rendered point size of the text, shared with the iOS launch label
+/// (`<fontDescription ... pointSize="34"/>` in `LaunchScreen.storyboard`), so
+/// both surfaces read the same on a cold start and on the lock page.
 class TunnWordmark extends StatelessWidget {
   const TunnWordmark({
     super.key,
@@ -25,38 +29,34 @@ class TunnWordmark extends StatelessWidget {
   @override
   Widget build(BuildContext context) {
     final theme = Theme.of(context);
-    return Row(
+    return Column(
       mainAxisSize: MainAxisSize.min,
+      crossAxisAlignment: CrossAxisAlignment.start,
       children: [
-        TunnGlyph(size: size * 0.95),
-        SizedBox(width: size * 0.4),
-        Column(
-          mainAxisSize: MainAxisSize.min,
-          crossAxisAlignment: CrossAxisAlignment.start,
-          children: [
-            Text(
-              'tunn.sh',
-              style: theme.textTheme.headlineSmall?.copyWith(
-                fontSize: size * 0.78,
-                height: 1,
-                fontWeight: FontWeight.w700,
-                letterSpacing: -0.4,
-              ),
-            ),
-            if (showSubtitle) ...[
-              SizedBox(height: size * 0.18),
-              Text(
-                subtitle,
-                style: theme.textTheme.labelMedium?.copyWith(
-                  fontSize: size * 0.4,
-                  color: theme.colorScheme.onSurfaceVariant,
-                  letterSpacing: 0.6,
-                  fontWeight: FontWeight.w600,
-                ),
-              ),
-            ],
-          ],
+        Text(
+          'tunn.sh',
+          style: theme.textTheme.headlineSmall?.copyWith(
+            fontSize: size,
+            height: 1,
+            fontWeight: FontWeight.w700,
+            // 0 matches the launch label: a plain UILabel carries no added
+            // tracking, so the two surfaces agree instead of silently
+            // diverging (the old -0.4 was tuned for the glyph lockup).
+            letterSpacing: 0,
+          ),
         ),
+        if (showSubtitle) ...[
+          SizedBox(height: size * 0.22),
+          Text(
+            subtitle,
+            style: theme.textTheme.labelMedium?.copyWith(
+              fontSize: size * 0.5,
+              color: theme.colorScheme.onSurfaceVariant,
+              letterSpacing: 0.6,
+              fontWeight: FontWeight.w600,
+            ),
+          ),
+        ],
       ],
     );
   }
