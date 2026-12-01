@@ -67,6 +67,14 @@ var (
 	resubscribePolicy = redisretry.Policy{Min: time.Second, Max: 30 * time.Second, Window: time.Minute}
 )
 
+// presenceResyncInterval is how often the periodic presence resync rebuilds
+// this edge's view of the nodes other edges hold from the live leases. An
+// edge that dies without publishing node.offline leaves its nodes in the
+// other edges' views until then; a timer resync drops the phantoms once the
+// leases expire, without a heartbeat or a TTL on the view. It is a test seam:
+// captured when a directory is built.
+var presenceResyncInterval = 60 * time.Second
+
 func redisNodeKey(key string) string     { return redisNodePrefix + key }
 func redisEdgeKey(id string) string      { return redisEdgePrefix + id }
 func redisEdgeNodesKey(id string) string { return redisEdgePrefix + id + ":nodes" }
@@ -211,6 +219,10 @@ type redisDirectory struct {
 	c                        *redis.Client
 	edgeID, edgeAddr, region string
 
+	// resyncInterval is how often runPresenceResync rebuilds the presence
+	// view from the live leases (presenceResyncInterval at construction).
+	resyncInterval time.Duration
+
 	mu       sync.Mutex
 	local    *localDirectory
 	held     map[string]heldNode  // node key → the node this edge holds
@@ -227,7 +239,8 @@ type redisDirectory struct {
 
 func newRedisDirectory(c *redis.Client, edgeID, edgeAddr, region string) *redisDirectory {
 	return &redisDirectory{c: c, edgeID: edgeID, edgeAddr: edgeAddr, region: region,
-		local: newLocalDirectory(), held: map[string]heldNode{}, presence: map[string]nodeLease{}}
+		resyncInterval: presenceResyncInterval,
+		local:          newLocalDirectory(), held: map[string]heldNode{}, presence: map[string]nodeLease{}}
 }
 
 func (d *redisDirectory) lease(n *Node, e epoch) nodeLease {
@@ -414,7 +427,9 @@ func (d *redisDirectory) kickOlder(key string, olderThan epoch) {
 // replaces the entry), the next resync, or a splice to them is answered
 // offline (forget). That phantom is accepted: presence is soft display state
 // and every grant re-reads the lease, so a click on it is told
-// offline. There is deliberately no heartbeat or TTL on the view.
+// offline. There is deliberately no heartbeat or TTL on the view; a timer
+// rebuilds it from the leases (presenceResyncInterval), so a dead edge's
+// nodes stop being shown once their leases expire.
 
 // elsewhere lists the nodes of roomID that other edges hold, as this edge
 // last heard of them, unnamed (Online names them from the room).
@@ -518,14 +533,54 @@ func (d *redisDirectory) resyncPresence() {
 	}
 	view, err := d.readPresence()
 	if err != nil {
+		// The subscribe-time resync fails closed: from a lost subscription
+		// until a rebuild succeeds, the other edges' nodes read offline here.
 		log.Printf("mesh: redis: presence resync: %v (other edges' nodes read offline until the next resync)", err)
 		d.clearPresence()
 		return
 	}
+	d.applyPresence(view)
+	log.Printf("mesh: presence: %d node(s) held by other edges", len(view))
+}
+
+// runPresenceResync refreshes the presence view from the live leases every
+// resyncInterval until ctx is done, so an edge that crashed without
+// publishing node.offline stops being shown as online on its siblings once
+// its leases expire. Presence is soft display state, so a failed read keeps
+// the current view (logged, retried on the next tick) rather than clearing
+// it as the subscribe-time resync does.
+func (d *redisDirectory) runPresenceResync(ctx context.Context) {
+	t := time.NewTicker(d.resyncInterval)
+	defer t.Stop()
+	for {
+		select {
+		case <-ctx.Done():
+			return
+		case <-t.C:
+			d.periodicResyncPresence()
+		}
+	}
+}
+
+// periodicResyncPresence is the timer's resync: rebuild the view from the
+// leases, keeping the current view when Redis cannot be read.
+func (d *redisDirectory) periodicResyncPresence() {
+	if d.edgeAddr == "" {
+		return
+	}
+	view, err := d.readPresence()
+	if err != nil {
+		log.Printf("mesh: redis: presence resync: %v (keeping the current view until the next resync)", err)
+		return
+	}
+	d.applyPresence(view)
+}
+
+// applyPresence replaces the view with view.
+func (d *redisDirectory) applyPresence(view map[string]nodeLease) {
 	d.mu.Lock()
 	d.presence = view
 	d.mu.Unlock()
-	log.Printf("mesh: presence: %d node(s) held by other edges", len(view))
 }
 
 // presenceScanCount is the SCAN batch hint of resyncPresence.
@@ -847,6 +902,7 @@ func NewRedis(ctx context.Context, st *store.Cache, c *redis.Client, edgeID, edg
 		context.AfterFunc(ctx, m.peers.Close)
 	}
 	go dir.run(ctx)
+	go dir.runPresenceResync(ctx)
 	go bus.run(ctx)
 	return m
 }
