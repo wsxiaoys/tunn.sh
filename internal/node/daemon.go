@@ -357,7 +357,7 @@ func daemonRunning(state string) bool {
 // needs to inspect it. Mode is one of "systemd", "launchd", "detached" or
 // "none".
 //
-// When the daemon is running AND has published its live state ($state/status.json),
+// When the daemon is running AND has published its live state ($state/daemon.json),
 // the connection fields below are filled in: State is "connected" or
 // "reconnecting", and the identity / relay / direct / error fields describe the
 // live connection. They are omitted (empty) when nothing is running.
@@ -370,7 +370,7 @@ type DaemonStatus struct {
 	LogPath  string `json:"log_path"`
 	Binary   string `json:"binary"`
 
-	// Live connection state, present only while Running and status.json is
+	// Live connection state, present only while Running and daemon.json is
 	// readable. Reachable and Since are pointers so a false/zero value is
 	// omitted from the JSON when the daemon is not running.
 	State      string     `json:"state,omitempty"`
@@ -414,7 +414,7 @@ func Status(cfg Config) DaemonStatus {
 	if st.Running {
 		st.PID = readPID(pidFilePath(cfg.StateDir))
 		// The live connection state is read only while the daemon actually
-		// holds the lock, so a crashed daemon's stale status.json is never
+		// holds the lock, so a crashed daemon's stale daemon.json is never
 		// reported as a live connection. A missing/unreadable file (an older
 		// daemon, or one still connecting) leaves the live fields empty and
 		// the caller falls back to the plain running summary.
@@ -462,8 +462,8 @@ func Status(cfg Config) DaemonStatus {
 //
 // It is idempotent: with nothing installed or running it does nothing and
 // returns an empty action list with a nil error. It deliberately does NOT touch
-// the host key or the managed ssh-config block, so a later `connect` preserves
-// the node's identity and caller access.
+// the host key ($data/host_ed25519) or the managed ssh-config block, so a later
+// `connect` preserves the node's identity and caller access.
 func Disconnect(cfg Config) ([]string, error) {
 	var actions []string
 	home, _ := userHomeDir()

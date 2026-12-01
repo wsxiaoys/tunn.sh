@@ -6,6 +6,7 @@ import (
 	"errors"
 	"io"
 	"os"
+	"path/filepath"
 	"strings"
 	"sync/atomic"
 	"testing"
@@ -29,6 +30,7 @@ func retryConfig(t *testing.T, log io.Writer) Config {
 	return Config{
 		Server:        "tunn.sh",
 		StateDir:      t.TempDir(),
+		DataDir:       t.TempDir(),
 		CacheDir:      t.TempDir(),
 		StunPrimary:   "off",
 		StunSecondary: "off",
@@ -145,7 +147,7 @@ func TestRunCancelDuringInitialBackoff(t *testing.T) {
 }
 
 // TestRunPublishesLiveStatus: while Run is retrying a failed connect it publishes
-// $state/status.json as "reconnecting" (carrying the error and the retry delay),
+// $state/daemon.json as "reconnecting" (carrying the error and the retry delay),
 // and removes it on a clean exit.
 func TestRunPublishesLiveStatus(t *testing.T) {
 	t.Setenv(ssh443Env, "off")
@@ -156,6 +158,7 @@ func TestRunPublishesLiveStatus(t *testing.T) {
 	cfg := Config{
 		Server:        "tunn.sh",
 		StateDir:      dir,
+		DataDir:       t.TempDir(),
 		CacheDir:      t.TempDir(),
 		StunPrimary:   "off",
 		StunSecondary: "off",
@@ -198,6 +201,81 @@ func TestRunPublishesLiveStatus(t *testing.T) {
 		t.Fatal("Run did not return after cancel")
 	}
 	if _, err := os.Stat(path); !os.IsNotExist(err) {
-		t.Fatalf("status.json not removed on a clean exit (stat err = %v)", err)
+		t.Fatalf("daemon.json not removed on a clean exit (stat err = %v)", err)
+	}
+}
+
+// Run mints the node's persistent SSH identity in $data (the durable dir),
+// never in $state: wiping $state — logs, pid, live status — must not destroy
+// the key callers pin in their known_hosts. The data dir is created 0700 and
+// the key 0600.
+func TestRunKeepsHostKeyInDataDir(t *testing.T) {
+	t.Setenv(ssh443Env, "off")
+	swapRetrySeams(t, time.Hour, func(context.Context, Config, *innerServer, *directLink, *bool, bool) error {
+		return errors.New("dial tcp 203.0.113.7:22: connection refused")
+	})
+	base := t.TempDir()
+	state := filepath.Join(base, "state")
+	data := filepath.Join(base, "data") // must be created by Run
+	cfg := Config{
+		Server:        "tunn.sh",
+		StateDir:      state,
+		DataDir:       data,
+		CacheDir:      filepath.Join(base, "cache"),
+		StunPrimary:   "off",
+		StunSecondary: "off",
+		Log:           &lockedBuf{},
+	}
+	ctx, cancel := context.WithCancel(context.Background())
+	done := make(chan error, 1)
+	go func() { done <- Run(ctx, cfg) }()
+	// Run mints the host key before it dials anything, so a cancel straight
+	// away still leaves the key on disk when Run returns.
+	cancel()
+	select {
+	case err := <-done:
+		if err != nil {
+			t.Fatalf("Run returned %v after cancel, want nil", err)
+		}
+	case <-time.After(5 * time.Second):
+		t.Fatal("Run did not return after cancel")
+	}
+
+	keyPath := filepath.Join(data, "host_ed25519")
+	info, err := os.Stat(keyPath)
+	if err != nil {
+		t.Fatalf("host key not written to the data dir: %v", err)
+	}
+	if perm := info.Mode().Perm(); perm != 0o600 {
+		t.Errorf("host key mode = %o, want 600", perm)
+	}
+	di, err := os.Stat(data)
+	if err != nil {
+		t.Fatalf("data dir not created: %v", err)
+	}
+	if perm := di.Mode().Perm(); perm != 0o700 {
+		t.Errorf("data dir mode = %o, want 700", perm)
+	}
+	if _, err := os.Stat(filepath.Join(state, "host_ed25519")); !os.IsNotExist(err) {
+		t.Errorf("host key present in the state dir (stat err = %v), want it only in $data", err)
+	}
+}
+
+// Run refuses to start without a resolvable data dir rather than falling back
+// to $state (or a relative path): the identity has exactly one home.
+func TestRunRefusesWithoutDataDir(t *testing.T) {
+	state := t.TempDir()
+	err := Run(context.Background(), Config{
+		Server:        "tunn.sh",
+		StateDir:      state,
+		StunPrimary:   "off",
+		StunSecondary: "off",
+		Log:           &lockedBuf{},
+	})
+	if err == nil || !strings.Contains(err.Error(), "data dir") {
+		t.Fatalf("Run with no DataDir = %v, want a \"data dir\" error", err)
+	}
+	if _, serr := os.Stat(filepath.Join(state, "host_ed25519")); !os.IsNotExist(serr) {
+		t.Errorf("host key written into the state dir (stat err = %v)", serr)
 	}
 }

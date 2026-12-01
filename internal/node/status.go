@@ -8,14 +8,14 @@ import (
 	"time"
 )
 
-// Live-daemon connection states recorded in $state/status.json.
+// Live-daemon connection states recorded in $state/daemon.json.
 const (
 	stateConnected    = "connected"
 	stateReconnecting = "reconnecting"
 )
 
 // liveStatus is the daemon's live runtime state, persisted to
-// $state/status.json so `tunn status` can report real connection state instead
+// $state/daemon.json so `tunn status` can report real connection state instead
 // of only pid and paths. It is written by the daemon and read only when the
 // daemon's flock is held (see Status), so a crashed daemon's stale file is
 // never reported as a live connection.
@@ -37,11 +37,11 @@ type liveStatus struct {
 
 // statusFilePath is the runtime status file the daemon writes into its state
 // dir, beside daemon.pid and daemon.log.
-func statusFilePath(state string) string { return filepath.Join(state, "status.json") }
+func statusFilePath(state string) string { return filepath.Join(state, "daemon.json") }
 
-// statusWriter owns $state/status.json: it serializes writers (the Run loop and
+// statusWriter owns $state/daemon.json: it serializes writers (the Run loop and
 // the directLink's NAT/candidate refresh goroutine), and every write is
-// atomic — a temp file in the state dir renamed over status.json — so a reader
+// atomic — a temp file in the state dir renamed over daemon.json — so a reader
 // never observes a half-written file. Every write is best-effort: a failure
 // (e.g. a read-only state dir) is dropped, never propagated, so the status file
 // can never fail or disrupt the daemon loop.
@@ -98,14 +98,14 @@ func (w *statusWriter) set(ls liveStatus) {
 	w.writeLocked()
 }
 
-// writeLocked marshals the current state and atomically replaces status.json.
+// writeLocked marshals the current state and atomically replaces daemon.json.
 // Callers hold w.mu.
 func (w *statusWriter) writeLocked() {
 	b, err := json.Marshal(&w.st)
 	if err != nil {
 		return
 	}
-	f, err := os.CreateTemp(w.dir, "status.json.tmp.*")
+	f, err := os.CreateTemp(w.dir, "daemon.json.tmp.*")
 	if err != nil {
 		return
 	}
@@ -125,7 +125,7 @@ func (w *statusWriter) writeLocked() {
 	}
 }
 
-// remove deletes status.json, so a cleanly stopped daemon leaves no stale file
+// remove deletes daemon.json, so a cleanly stopped daemon leaves no stale file
 // behind. Best-effort.
 func (w *statusWriter) remove() {
 	if w == nil {
@@ -134,7 +134,7 @@ func (w *statusWriter) remove() {
 	_ = os.Remove(statusFilePath(w.dir))
 }
 
-// readLiveStatus reads and decodes $state/status.json. ok is false when the
+// readLiveStatus reads and decodes $state/daemon.json. ok is false when the
 // file is absent or unreadable/malformed (an older daemon or a just-started
 // one), so the caller falls back to the plain running summary.
 func readLiveStatus(state string) (liveStatus, bool) {

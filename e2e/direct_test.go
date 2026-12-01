@@ -176,6 +176,7 @@ func (m *directMesh) startNode() {
 			SSH:      []string{"ssh", "-F", m.nodeCfg},
 			CacheDir: m.nodeCache,
 			StateDir: filepath.Join(m.dir, "state-node"),
+			DataDir:  filepath.Join(m.dir, "data-node"),
 			Log:      os.Stderr,
 		})
 		close(m.nodeDone)

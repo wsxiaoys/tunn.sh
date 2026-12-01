@@ -12,8 +12,9 @@
 // debug and CI run the node loop directly (no daemon install, no prompt).
 // `tunn status` reports whether that daemon is running and how it was installed;
 // `tunn logs` tails its recent output wherever `status` says it is logged;
-// `tunn disconnect` stops and removes the installation (the host key and the
-// managed ssh block are kept, so a later `connect` preserves the identity).
+// `tunn disconnect` stops and removes the installation (the host key in $data
+// and the managed ssh block are kept, so a later `connect` preserves the
+// identity).
 //
 //	ssh tunn.sh ssh-config | sh      # writes the ProxyCommand (dial) block
 //	<tunn> dial [--relay tunn.sh] <target> [port]

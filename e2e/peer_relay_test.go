@@ -71,6 +71,7 @@ func (m *directMesh) startRoomNode(t *testing.T, rn *roomNode) {
 			SSH:      []string{"ssh", "-F", rn.cfg},
 			CacheDir: rn.cache,
 			StateDir: filepath.Join(m.dir, "state-"+rn.name),
+			DataDir:  filepath.Join(m.dir, "data-"+rn.name),
 			Log:      os.Stderr,
 		})
 		close(rn.done)

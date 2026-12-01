@@ -62,7 +62,7 @@ func writeStatus(w io.Writer, st node.DaemonStatus) {
 			fmt.Fprintf(w, "  relay:   %s\n", relayLine(st))
 		}
 	default:
-		// Running, but no readable status.json (an older daemon or one that has
+		// Running, but no readable daemon.json (an older daemon or one that has
 		// not finished connecting): the plain running summary.
 		fmt.Fprintf(w, "tunn node: running (pid %d)\n", st.PID)
 	}

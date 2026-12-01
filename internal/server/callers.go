@@ -32,11 +32,20 @@ type callerSession struct {
 // end closes the session granted in room, once: a second end (the event path
 // and the sweep racing) neither closes nor logs again.
 func (s *callerSession) end(room string) {
+	if s.log(room) {
+		s.close()
+	}
+}
+
+// log records the revocation, once, and reports whether this call recorded
+// it. It is separate from end so a path that did not close the session can
+// still record that it was revoked (callerSessions.closed).
+func (s *callerSession) log(room string) bool {
 	if !s.ended.CompareAndSwap(false, true) {
-		return
+		return false
 	}
 	log.Printf("ssh -J: revoked caller %s in room %s: closing session", s.fingerprint, room)
-	s.close()
+	return true
 }
 
 // callerSessions is the registry of the live caller sessions this edge
@@ -144,6 +153,30 @@ func (c *callerSessions) recheck(roomID string) {
 	if unread != nil {
 		log.Printf("ssh -J: re-check: %v: keeping %d session(s)", unread, kept)
 	}
+}
+
+// closed is called when a session's own stream has closed, with the room it
+// was granted in. If the session already ended (the re-check, the sweep) this
+// is a no-op. Otherwise the session ended without this edge ending it: that
+// happens when the node closed it first — the node enforces the caller keys
+// too, and its close tears the caller's splice down — so the re-check, which
+// sees only the registry, finds nothing to end and would log nothing. Record
+// the revocation here if the caller is no longer admitted, so a revoked
+// session is never silently lost from the edge's log. A session that ended for
+// any other reason (the caller disconnected, the node went away) leaves the
+// caller admitted and is not logged.
+func (c *callerSessions) closed(room string, s *callerSession) {
+	if s.ended.Load() {
+		return // the re-check or the sweep recorded it
+	}
+	r, mem, ok, err := c.st.Lookup(s.caller)
+	if err != nil {
+		return // an outage is no answer about the caller
+	}
+	if admits(r, mem, ok, room, s.node) {
+		return // not a revocation
+	}
+	s.log(room)
 }
 
 // admits is the predicate handleDirectTCPIP's grant applied (the device

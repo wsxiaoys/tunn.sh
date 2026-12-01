@@ -3,20 +3,52 @@ package node
 import (
 	"encoding/json"
 	"os"
+	"path/filepath"
+	"sort"
 	"testing"
 	"time"
 )
 
-// readStatusFile decodes $state/status.json for assertions.
+// The daemon's state-dir file set shares one prefix — daemon.pid, daemon.log,
+// daemon.json — so the runtime status file is $state/daemon.json.
+func TestStatusFilePathName(t *testing.T) {
+	if got, want := statusFilePath("/state"), filepath.Join("/state", "daemon.json"); got != want {
+		t.Fatalf("statusFilePath = %q, want %q", got, want)
+	}
+}
+
+// A write lands on daemon.json itself, and nothing else is left in the state
+// dir beside it.
+func TestStatusWriterFileName(t *testing.T) {
+	dir := t.TempDir()
+	w := newStatusWriter(dir)
+	w.connected(liveStatus{Node: "n"})
+
+	entries, err := os.ReadDir(dir)
+	if err != nil {
+		t.Fatal(err)
+	}
+	names := make([]string, len(entries))
+	for i, e := range entries {
+		names[i] = e.Name()
+	}
+	sort.Strings(names)
+	if len(names) != 1 || names[0] != "daemon.json" {
+		t.Fatalf("state dir entries = %v, want [daemon.json]", names)
+	}
+	w.remove()
+}
+
+// readStatusFile decodes $state/daemon.json for assertions.
 func readStatusFile(t *testing.T, dir string) liveStatus {
 	t.Helper()
 	b, err := os.ReadFile(statusFilePath(dir))
 	if err != nil {
-		t.Fatalf("read status.json: %v", err)
+		t.Fatalf("read daemon.json: %v", err)
 	}
 	var ls liveStatus
 	if err := json.Unmarshal(b, &ls); err != nil {
-		t.Fatalf("status.json is not valid JSON: %v\n%s", err, b)
+		t.Fatalf("daemon.json is not valid JSON: %v\n%s", err, b)
 	}
 	return ls
 }

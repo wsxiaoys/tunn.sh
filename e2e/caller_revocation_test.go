@@ -90,6 +90,7 @@ func TestSpliceCallerRevocation(t *testing.T) {
 	watcher := h.startLiveSSHAs(h.watchCfg, "tunnsrv")
 	admin := h.startLiveSSH()
 	fp := fingerprintOf(t, h.peerKey)
+	revoked := "ssh -J: revoked caller " + fp
 
 	for _, c := range []struct{ session, tui string }{
 		{"tunnsrv", "tunnsrv-b"},
@@ -104,7 +105,7 @@ func TestSpliceCallerRevocation(t *testing.T) {
 		if c.session == "tunnsrv-b" {
 			granting = h.logs[edgeB]
 		}
-		logged := strings.Count(granting.String(), "ssh -J: revoked caller "+fp)
+		logged := strings.Count(granting.String(), revoked)
 
 		// Nodes tab, by name: gpu, peer, watcher.
 		at := h.openTUI(c.tui).confirm("jd", "Revoke peer?")
@@ -114,12 +115,16 @@ func TestSpliceCallerRevocation(t *testing.T) {
 		}
 		t.Logf("%s: session ended %v after the key press; the caller saw %q", what,
 			time.Since(at).Round(time.Millisecond), lastLine(strings.TrimSpace(peer.out.String()), ""))
-		// The edge logs before it closes the session, but the harness copies the
-		// process's output into the buffer from another goroutine, so the line can
-		// land a moment after the caller sees the close: wait for it before
-		// counting, and a missing line still fails.
-		waitLog(t, granting, "ssh -J: revoked caller "+fp, 5*time.Second)
-		if n := strings.Count(granting.String(), "ssh -J: revoked caller "+fp); n != logged+1 {
+		// The edge logs the close before it ends the session, and the session's
+		// end is the observable waited for just above; so by the time the caller
+		// sees the close the line is already on its way out of the granting
+		// edge's stdout, and only the harness copying that output into the
+		// buffer is left to wait for. Wait for the one more occurrence this
+		// iteration means — the revoked key is reused, so a line from an earlier
+		// iteration must not satisfy the wait — and a line that never arrives
+		// still fails.
+		waitLogCount(t, granting, revoked, logged+1, spliceTeardownBound)
+		if n := strings.Count(granting.String(), revoked); n != logged+1 {
 			t.Errorf("%s: the granting edge logged the close %d times; want 1", what, n-logged)
 		}
 

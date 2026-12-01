@@ -133,13 +133,25 @@ func (m *mesh) join(id, code string) *syncBuf {
 // waitLog blocks until log contains sub.
 func waitLog(t *testing.T, log *syncBuf, sub string, d time.Duration) {
 	t.Helper()
+	waitLogCount(t, log, sub, 1, d)
+}
+
+// waitLogCount blocks until log contains sub at least n times. It is the
+// occurrence-aware form of waitLog, for an assertion that *one more* line
+// appeared in a log the caller has already counted: waitLog's "contains" is
+// satisfied by any earlier occurrence, so when a line is reused — the same
+// revoked caller key, revoked in turn on each edge — that wait returns at
+// once and the count then races whatever copies the log in (for an edge, the
+// harness's reader of the process's stdout, on its own goroutine).
+func waitLogCount(t *testing.T, log *syncBuf, sub string, n int, d time.Duration) {
+	t.Helper()
 	deadline := time.Now().Add(d)
 	for {
-		if strings.Contains(log.String(), sub) {
+		if strings.Count(log.String(), sub) >= n {
 			return
 		}
 		if time.Now().After(deadline) {
-			t.Fatalf("log never showed %q:\n%s", sub, log)
+			t.Fatalf("log never showed %q %d time(s):\n%s", sub, n, log)
 		}
 		time.Sleep(50 * time.Millisecond)
 	}

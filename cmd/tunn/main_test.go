@@ -89,7 +89,7 @@ func TestStatusJSON(t *testing.T) {
 	}
 }
 
-// The human render of a running node with no readable status.json (an older
+// The human render of a running node with no readable daemon.json (an older
 // daemon or one still connecting) names the pid, mode (with its unit path), log
 // and binary.
 func TestWriteStatusRunningFallback(t *testing.T) {

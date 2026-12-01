@@ -40,7 +40,7 @@ type innerServer struct {
 	// UDP/QUIC), set in Run. A StreamPunch header is handed to it.
 	direct *directLink
 
-	// status is the runtime status writer backing $state/status.json, set in
+	// status is the runtime status writer backing $state/daemon.json, set in
 	// Run once the daemon lock is held (nil in a bare unit-test server, so
 	// handshake simply records nothing).
 	status *statusWriter
@@ -505,9 +505,10 @@ func dialLoopback(host string, port int) (net.Conn, error) {
 	return net.DialTimeout("tcp", net.JoinHostPort(ip.String(), p), loopbackDialTimeout)
 }
 
-// loadOrCreateHostKey keeps a persistent ed25519 host key in the state dir so
-// callers' known_hosts (and browsers' pinned keys) stay valid across
-// reconnects.
+// loadOrCreateHostKey keeps a persistent ed25519 host key in the node's data
+// dir ($data, e.g. ~/.local/share/tunn.sh/host_ed25519) so callers'
+// known_hosts (and browsers' pinned keys) stay valid across reconnects — and
+// survive clearing the state dir, which holds only runtime state.
 func loadOrCreateHostKey(dir string) (ed25519.PrivateKey, error) {
 	path := filepath.Join(dir, "host_ed25519")
 	if b, err := os.ReadFile(path); err == nil {
