@@ -18,7 +18,6 @@ import (
 	"flag"
 	"fmt"
 	"log"
-	"net"
 	"os"
 	"os/signal"
 	"path/filepath"
@@ -27,6 +26,7 @@ import (
 
 	gossh "golang.org/x/crypto/ssh"
 
+	"tunn.sh/e2e/internal/port"
 	"tunn.sh/internal/node"
 	"tunn.sh/internal/pair"
 	"tunn.sh/internal/server"
@@ -136,10 +136,9 @@ func newKey(dir, name string) (pub, file string) {
 }
 
 func freePort() int {
-	l, err := net.Listen("tcp", "127.0.0.1:0")
+	p, err := port.Get()
 	if err != nil {
 		log.Fatal(err)
 	}
-	defer l.Close()
-	return l.Addr().(*net.TCPAddr).Port
+	return p
 }

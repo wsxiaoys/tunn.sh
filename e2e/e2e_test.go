@@ -24,6 +24,8 @@ import (
 	"syscall"
 	"testing"
 	"time"
+
+	"tunn.sh/e2e/internal/port"
 )
 
 var serverBin, clientBin string
@@ -86,44 +88,40 @@ func (s *syncBuf) String() string {
 
 const host = "tunnsrv" // resolved via the per-identity ssh config
 
-// freePortsHandedOut holds every port freePort has returned in this process:
-// a closed :0 listener's port is free again, and Linux may hand it out to the
-// very next bind, so freePort redraws rather than return it twice.
-var freePortsHandedOut = struct {
-	sync.Mutex
-	ports map[int]bool
-}{ports: map[int]bool{}}
-
-// freePort returns a loopback port that is free now and that it has not
-// returned before in this process.
+// freePort returns a loopback port no concurrent test process can be drawing
+// and that is free right now, and releases it back to the block when the test
+// that owns it ends. The port comes from a per-process block below the kernel's
+// ephemeral range rather than a `net.Listen(":0")` draw: the server that binds
+// it is a separate process, so a drawn-and-closed ephemeral number is up for
+// grabs by any other `go test` (the release run, a dispatcher worker's own
+// worktree) until that server binds it — the TOCTOU behind the "relay: bind:
+// address already in use" / "server did not start" flakes. See e2e/internal/port.
 func freePort(t *testing.T) int {
-	freePortsHandedOut.Lock()
-	defer freePortsHandedOut.Unlock()
-	for {
-		l, err := net.Listen("tcp", "127.0.0.1:0")
-		if err != nil {
-			t.Fatal(err)
-		}
-		port := l.Addr().(*net.TCPAddr).Port
-		l.Close()
-		if !freePortsHandedOut.ports[port] {
-			freePortsHandedOut.ports[port] = true
-			return port
-		}
+	t.Helper()
+	p, err := port.Get()
+	if err != nil {
+		t.Fatal(err)
 	}
+	t.Cleanup(func() { port.Release(p) })
+	return p
 }
 
-// Linux picks a random ephemeral port for each bind to :0, so a harness that
-// draws several ports could be handed one twice (two listeners of one server,
-// say --edge-addr and --web-addr, on one port: "address already in use").
+// freePort must never hand one process the same port twice: two listeners of
+// one server (--addr and --web-addr) on one port is "address already in use".
+// (The exhaustive draw-the-whole-block check is TestGetUniqueWithinBlock in
+// e2e/internal/port; this one runs inside a full suite, where earlier tests may
+// still hold a few ports.)
 func TestFreePortNeverRepeats(t *testing.T) {
-	seen := map[int]int{}
-	for i := range 1000 {
+	if n := port.InUse(); n > 0 {
+		t.Logf("%d port(s) still held by earlier tests", n)
+	}
+	seen := map[int]bool{}
+	for i := 0; i < 100; i++ {
 		p := freePort(t)
-		if j, ok := seen[p]; ok {
-			t.Fatalf("freePort handed out port %d twice (draws %d and %d)", p, j, i)
+		if seen[p] {
+			t.Fatalf("freePort handed out port %d twice (%d draws)", p, i+1)
 		}
-		seen[p] = i
+		seen[p] = true
 	}
 }
 
