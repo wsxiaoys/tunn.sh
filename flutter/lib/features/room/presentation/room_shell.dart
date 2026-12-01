@@ -300,10 +300,19 @@ class _RoomShellState extends State<RoomShell> with WidgetsBindingObserver {
           themeController: widget.themeController,
           sftpRepository: widget.sftpRepository,
           uploadManifestRepository: widget.uploadManifestRepository,
+          onOpenBrowserUrl: _openTerminalUrl,
         ),
       ),
     );
     _terminalPageOpen = false;
+  }
+
+  /// Opens [url] in the room Browser from a tap on a terminal-printed link:
+  /// activate a tab for it, then push [BrowserPage] on top of the Terminal so
+  /// Back returns straight to the terminal.
+  void _openTerminalUrl(String url) {
+    _browserWorkspace.newTab(url: url);
+    unawaited(_openBrowser());
   }
 
   /// Opens the room-wide Browser, starting the room's SOCKS5 proxy lazily. The

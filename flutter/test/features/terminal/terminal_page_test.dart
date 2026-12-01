@@ -2,10 +2,13 @@ import 'package:conduit/core/theme/terminal_appearance.dart';
 import 'package:conduit/core/theme/theme_controller.dart';
 import 'package:conduit/features/terminal/presentation/terminal_keyboard_bar.dart';
 import 'package:conduit/features/terminal/presentation/terminal_page.dart';
+import 'package:conduit/features/terminal/presentation/terminal_session_controller.dart';
 import 'package:conduit/features/terminal/presentation/terminal_workspace_controller.dart';
 import 'package:conduit/features/terminal/presentation/widgets/terminal_surface.dart';
 import 'package:conduit_vt/conduit_vt.dart';
+import 'package:flutter/gestures.dart';
 import 'package:flutter/material.dart';
+import 'package:flutter/services.dart';
 import 'package:flutter_test/flutter_test.dart';
 
 import '../../support/test_doubles.dart';
@@ -286,5 +289,160 @@ void main() {
 
     await themeController.setTerminalFontSize(terminalFontSizeMax + 1);
     expect(themeController.terminalFontSize, terminalFontSizeMax);
+  });
+
+  group('terminal URL tap', () {
+    /// Pumps a [TerminalPage] for a node named `box`, writes [output] to the
+    /// session's terminal, and records every URL handed to `onOpenBrowserUrl`.
+    Future<TerminalSessionController> pumpUrlTerminal(
+      WidgetTester tester,
+      String output,
+      List<String> opened,
+    ) async {
+      final themeController = ThemeController(InMemoryThemePreferences());
+      await themeController.load();
+      final workspace = TerminalWorkspaceController(
+        ImmediateTerminalRepository(TrackableTerminalSession()),
+      );
+      addTearDown(workspace.dispose);
+      final controller = workspace.open(buildHost('box').copyWith(name: 'box'));
+
+      await tester.pumpWidget(
+        MaterialApp(
+          home: TerminalPage(
+            workspace: workspace,
+            themeController: themeController,
+            sftpRepository: NoNetworkSftpRepository(),
+            uploadManifestRepository: InMemoryUploadManifest(),
+            onOpenBrowserUrl: opened.add,
+          ),
+        ),
+      );
+      await tester.pump();
+      await tester.pump(const Duration(milliseconds: 300));
+      controller.terminal.write(output);
+      await tester.pump();
+      return controller;
+    }
+
+    /// Drives the terminal's own tap handler at [cell], which normally comes
+    /// from a real tap's pixel position.
+    Future<void> tapCell(WidgetTester tester, CellOffset cell) async {
+      final view = tester.widget<TerminalView>(find.byType(TerminalView));
+      view.onTapUp!(
+        TapUpDetails(kind: PointerDeviceKind.touch),
+        cell,
+      );
+      await tester.pumpAndSettle();
+    }
+
+    testWidgets('a tap on a printed URL opens the confirmation sheet with the '
+        'rewritten URL', (tester) async {
+      final opened = <String>[];
+      await pumpUrlTerminal(
+        tester,
+        'VITE ready at http://localhost:5173\r\n',
+        opened,
+      );
+
+      await tapCell(tester, const CellOffset(20, 0));
+
+      expect(find.text('Open in Browser'), findsOneWidget);
+      expect(find.text('Copy'), findsOneWidget);
+      expect(find.text('http://box.tunn:5173'), findsOneWidget);
+      expect(
+        find.text('Rewritten from http://localhost:5173'),
+        findsOneWidget,
+      );
+      expect(opened, isEmpty);
+    });
+
+    testWidgets('Copy puts the rewritten URL on the clipboard', (tester) async {
+      final opened = <String>[];
+      final clipboard = <String>[];
+      tester.binding.defaultBinaryMessenger.setMockMethodCallHandler(
+        SystemChannels.platform,
+        (call) async {
+          if (call.method == 'Clipboard.setData') {
+            clipboard.add((call.arguments as Map)['text'] as String);
+          }
+          return null;
+        },
+      );
+      addTearDown(
+        () => tester.binding.defaultBinaryMessenger.setMockMethodCallHandler(
+          SystemChannels.platform,
+          null,
+        ),
+      );
+
+      await pumpUrlTerminal(
+        tester,
+        'VITE ready at http://localhost:5173\r\n',
+        opened,
+      );
+      await tapCell(tester, const CellOffset(20, 0));
+
+      await tester.tap(find.text('Copy'));
+      await tester.pumpAndSettle();
+
+      expect(clipboard, ['http://box.tunn:5173']);
+      expect(find.text('URL copied'), findsOneWidget);
+      expect(opened, isEmpty);
+    });
+
+    testWidgets('Open in Browser hands the rewritten URL to the shell', (
+      tester,
+    ) async {
+      final opened = <String>[];
+      await pumpUrlTerminal(
+        tester,
+        'VITE ready at http://localhost:5173\r\n',
+        opened,
+      );
+      await tapCell(tester, const CellOffset(20, 0));
+
+      await tester.tap(find.text('Open in Browser'));
+      await tester.pumpAndSettle();
+
+      expect(opened, ['http://box.tunn:5173']);
+    });
+
+    testWidgets('a public URL opens verbatim with no rewrite note', (
+      tester,
+    ) async {
+      final opened = <String>[];
+      await pumpUrlTerminal(
+        tester,
+        'docs at https://example.com/guide\r\n',
+        opened,
+      );
+
+      await tapCell(tester, const CellOffset(12, 0));
+
+      expect(find.text('https://example.com/guide'), findsOneWidget);
+      expect(find.textContaining('Rewritten from'), findsNothing);
+
+      await tester.tap(find.text('Open in Browser'));
+      await tester.pumpAndSettle();
+
+      expect(opened, ['https://example.com/guide']);
+    });
+
+    testWidgets('a tap away from a URL does not open the sheet', (
+      tester,
+    ) async {
+      final opened = <String>[];
+      await pumpUrlTerminal(
+        tester,
+        'VITE ready at http://localhost:5173\r\n',
+        opened,
+      );
+
+      await tapCell(tester, const CellOffset(0, 0));
+
+      expect(find.text('Open in Browser'), findsNothing);
+      expect(opened, isEmpty);
+    });
   });
 }

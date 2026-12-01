@@ -9,6 +9,7 @@ import 'package:conduit/features/sftp/domain/sftp_upload_file.dart'
     show SftpUploadFile;
 import 'package:conduit/features/sftp/domain/upload_manifest.dart';
 import 'package:conduit/features/terminal/domain/terminal_muxer.dart';
+import 'package:conduit/features/terminal/domain/terminal_url_extractor.dart';
 import 'package:conduit/features/terminal/presentation/terminal_keyboard_bar.dart';
 import 'package:conduit/features/terminal/presentation/terminal_session_controller.dart';
 import 'package:conduit/features/terminal/presentation/terminal_upload_controller.dart';
@@ -37,6 +38,7 @@ class TerminalPage extends StatefulWidget {
     required this.sftpRepository,
     required this.uploadManifestRepository,
     this.uploadFilePicker,
+    this.onOpenBrowserUrl,
     super.key,
   });
 
@@ -45,6 +47,10 @@ class TerminalPage extends StatefulWidget {
   final SftpRepository sftpRepository;
   final UploadManifestRepository uploadManifestRepository;
   final TerminalUploadFilePicker? uploadFilePicker;
+
+  /// Opens [url] in the room Browser. Null disables the tap-to-open flow, so a
+  /// tap on a printed URL does nothing.
+  final ValueChanged<String>? onOpenBrowserUrl;
 
   @override
   State<TerminalPage> createState() => _TerminalPageState();
@@ -107,6 +113,40 @@ class _TerminalPageState extends State<TerminalPage> {
   /// Hides the soft keyboard without touching the terminal's read-only focus.
   void _dismissKeyboard() {
     FocusManager.instance.primaryFocus?.unfocus();
+  }
+
+  /// A tap landed on an `http://` / `https://` URL printed in the terminal.
+  /// Rewrite a loopback host to the node's room name, then confirm before
+  /// leaving the terminal — a tap in Input line mode is usually meant to
+  /// dismiss the keyboard, not to navigate.
+  Future<void> _handleTerminalUrlTap(String rawUrl) async {
+    final onOpenBrowserUrl = widget.onOpenBrowserUrl;
+    if (onOpenBrowserUrl == null) {
+      return;
+    }
+    final nodeName = widget.workspace.activeSession?.host.name ?? '';
+    final resolvedUrl = rewriteLoopbackForNode(rawUrl, nodeName);
+    final action = await showModalBottomSheet<_TerminalUrlAction>(
+      context: context,
+      builder: (context) => _TerminalUrlSheet(
+        url: resolvedUrl,
+        rewrittenFrom: resolvedUrl == rawUrl ? null : rawUrl,
+      ),
+    );
+    if (!mounted || action == null) {
+      return;
+    }
+    if (action == _TerminalUrlAction.open) {
+      onOpenBrowserUrl(resolvedUrl);
+      return;
+    }
+    await Clipboard.setData(ClipboardData(text: resolvedUrl));
+    if (!mounted) {
+      return;
+    }
+    ScaffoldMessenger.of(
+      context,
+    ).showSnackBar(const SnackBar(content: Text('URL copied')));
   }
 
   void _toggleInputLineMode() {
@@ -293,6 +333,9 @@ class _TerminalPageState extends State<TerminalPage> {
                           onTapTerminal: _inputLineMode
                               ? _dismissKeyboard
                               : null,
+                          onTapUrl: widget.onOpenBrowserUrl == null
+                              ? null
+                              : _handleTerminalUrlTap,
                           onExitMuxerScrollMode: () {
                             setState(() => _muxerScrollMode = false);
                             _focusTerminalIfDirect();
@@ -399,6 +442,75 @@ class _TerminalPageState extends State<TerminalPage> {
           ),
         );
       },
+    );
+  }
+}
+
+/// What the user chose in [_TerminalUrlSheet].
+enum _TerminalUrlAction { open, copy }
+
+/// Compact confirmation shown when a terminal tap lands on a URL.
+class _TerminalUrlSheet extends StatelessWidget {
+  const _TerminalUrlSheet({required this.url, this.rewrittenFrom});
+
+  final String url;
+
+  /// The URL as printed in the terminal, when it differed — a loopback host
+  /// rewritten to the node's room name. Null when no rewrite happened.
+  final String? rewrittenFrom;
+
+  @override
+  Widget build(BuildContext context) {
+    final theme = Theme.of(context);
+    return SafeArea(
+      child: Padding(
+        padding: const EdgeInsets.fromLTRB(20, 16, 20, 12),
+        child: Column(
+          mainAxisSize: MainAxisSize.min,
+          crossAxisAlignment: CrossAxisAlignment.stretch,
+          children: [
+            Text('Open link', style: theme.textTheme.titleMedium),
+            const SizedBox(height: 8),
+            Text(
+              url,
+              style: theme.textTheme.bodyMedium,
+              maxLines: 3,
+              overflow: TextOverflow.ellipsis,
+            ),
+            if (rewrittenFrom != null) ...[
+              const SizedBox(height: 4),
+              Text(
+                'Rewritten from $rewrittenFrom',
+                style: theme.textTheme.bodySmall?.copyWith(
+                  color: theme.hintColor,
+                ),
+              ),
+            ],
+            const SizedBox(height: 16),
+            Row(
+              children: [
+                Expanded(
+                  child: OutlinedButton.icon(
+                    onPressed: () =>
+                        Navigator.of(context).pop(_TerminalUrlAction.copy),
+                    icon: const Icon(Icons.copy_outlined),
+                    label: const Text('Copy'),
+                  ),
+                ),
+                const SizedBox(width: 12),
+                Expanded(
+                  child: FilledButton.icon(
+                    onPressed: () =>
+                        Navigator.of(context).pop(_TerminalUrlAction.open),
+                    icon: const Icon(Icons.open_in_new),
+                    label: const Text('Open in Browser'),
+                  ),
+                ),
+              ],
+            ),
+          ],
+        ),
+      ),
     );
   }
 }

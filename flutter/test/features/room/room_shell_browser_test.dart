@@ -4,10 +4,12 @@ import 'package:conduit/features/app_lock/presentation/app_lock_controller.dart'
 import 'package:conduit/features/browser/data/browser_storage_repository.dart';
 import 'package:conduit/features/browser/data/tunn_socks_library.dart';
 import 'package:conduit/features/browser/data/tunn_socks_proxy.dart';
+import 'package:conduit/features/browser/presentation/browser_page.dart';
 import 'package:conduit/features/room/domain/room_info.dart';
 import 'package:conduit/features/room/presentation/room_controller.dart';
 import 'package:conduit/features/room/presentation/room_shell.dart';
 import 'package:conduit/features/terminal/presentation/host_key_prompt_coordinator.dart';
+import 'package:conduit/features/terminal/presentation/terminal_page.dart';
 import 'package:conduit/features/terminal/presentation/terminal_workspace_controller.dart';
 import 'package:flutter/material.dart';
 import 'package:flutter/services.dart';
@@ -286,5 +288,29 @@ void main() {
     // Re-open: the tab is still there (the workspace lives on the shell).
     await openBrowser(tester);
     expect(tabBadge('1'), findsOneWidget);
+  });
+
+  testWidgets('opening a link from the terminal opens the Browser on a new tab',
+      (tester) async {
+    final controller = await readyController();
+
+    await tester.pumpWidget(shell(controller));
+    await settle(tester);
+
+    // Open the node's terminal from the room.
+    await tester.tap(find.text('laptop'));
+    await settle(tester);
+    expect(find.byType(TerminalPage), findsOneWidget);
+
+    // A link tap in the terminal hands the URL to the shell.
+    final page = tester.widget<TerminalPage>(find.byType(TerminalPage));
+    page.onOpenBrowserUrl!('http://box.tunn:5173');
+    await settle(tester);
+
+    expect(find.byType(BrowserPage), findsOneWidget);
+    final browser = tester.widget<BrowserPage>(find.byType(BrowserPage));
+    expect(browser.workspace.activeTab?.url, 'http://box.tunn:5173');
+    // The Browser's SOCKS5 proxy comes up for the room.
+    expect(backend.starts, hasLength(1));
   });
 }
