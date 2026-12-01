@@ -4,9 +4,11 @@ import (
 	"context"
 	"crypto/ed25519"
 	"crypto/rand"
+	"errors"
 	"io"
 	"net"
 	"strings"
+	"sync"
 	"sync/atomic"
 	"testing"
 	"time"
@@ -29,6 +31,12 @@ type fakeRelay struct {
 	direct  func(net.Conn)
 	opened  atomic.Int32
 	session atomic.Int32
+
+	// refuseDirect, when set, makes the relay reject a direct-tcpip channel
+	// with an *ssh.OpenChannelError — a relay-level refusal on a healthy
+	// connection (an offline or denied node), the case that must NOT drop the
+	// shared connection.
+	refuseDirect atomic.Bool
 }
 
 func startFakeRelay(t *testing.T, punch proto.PunchResp, direct func(net.Conn)) *fakeRelay {
@@ -79,6 +87,10 @@ func (f *fakeRelay) serve(c net.Conn, cfg *ssh.ServerConfig) {
 			}
 			go f.serveSession(ch, sreqs)
 		case "direct-tcpip":
+			if f.refuseDirect.Load() {
+				_ = nc.Reject(ssh.Prohibited, "node offline")
+				continue
+			}
 			ch, dreqs, err := nc.Accept()
 			if err != nil {
 				continue
@@ -289,5 +301,166 @@ func TestRunInProcessRelayFallback(t *testing.T) {
 	}
 	if fr.opened.Load() < 1 {
 		t.Error("the relay fallback did not open a channel")
+	}
+}
+
+// ── connection-rebuild tests (the network-change recovery the GUI needs) ─────
+
+// killableProxy is a TCP forwarder in front of the fake relay whose every live
+// connection can be severed at once, standing in for an interface change /
+// airplane-mode window that kills the caller's established relay TCP.
+type killableProxy struct {
+	ln    net.Listener
+	addr  string
+	mu    sync.Mutex
+	conns map[net.Conn]struct{}
+	total int
+}
+
+func startKillableProxy(t *testing.T, upstream string) *killableProxy {
+	t.Helper()
+	ln, err := net.Listen("tcp", "127.0.0.1:0")
+	if err != nil {
+		t.Fatal(err)
+	}
+	p := &killableProxy{ln: ln, addr: ln.Addr().String(), conns: map[net.Conn]struct{}{}}
+	t.Cleanup(func() {
+		_ = ln.Close()
+		p.killAll()
+	})
+	go func() {
+		for {
+			c, err := ln.Accept()
+			if err != nil {
+				return
+			}
+			u, err := net.Dial("tcp", upstream)
+			if err != nil {
+				_ = c.Close()
+				continue
+			}
+			p.mu.Lock()
+			p.conns[c] = struct{}{}
+			p.conns[u] = struct{}{}
+			p.total++
+			p.mu.Unlock()
+			go func() { _, _ = io.Copy(u, c); _ = u.Close() }()
+			go func() { _, _ = io.Copy(c, u); _ = c.Close() }()
+		}
+	}()
+	return p
+}
+
+func (p *killableProxy) killAll() {
+	p.mu.Lock()
+	defer p.mu.Unlock()
+	for c := range p.conns {
+		_ = c.Close()
+		delete(p.conns, c)
+	}
+}
+
+func (p *killableProxy) connTotal() int {
+	p.mu.Lock()
+	defer p.mu.Unlock()
+	return p.total
+}
+
+// TestRelayClientRebuildsDeadConn: a network blip kills the cached relay
+// connection, and the next StartPunch must drop the dead client, re-dial and
+// succeed — the recovery a detached resume session needs to reattach. Without
+// the rebuild this reds with "EOF" and exactly one relay connection opened, the
+// embedded GUI transport reusing a dead client forever.
+func TestRelayClientRebuildsDeadConn(t *testing.T) {
+	want := proto.PunchResp{OK: true, HostKey: "ssh-ed25519 AAAA test"}
+	fr := startFakeRelay(t, want, func(net.Conn) {})
+	proxy := startKillableProxy(t, fr.addr)
+
+	c := NewRelayClient(RelayClientConfig{
+		Relay: proxy.addr, Target: "tunn.sh+gpu", Port: "22",
+		Signer: testSigner(t), HostKey: ssh.FixedHostKey(fr.pub),
+	})
+
+	p1, err := c.StartPunch(context.Background())
+	if err != nil {
+		t.Fatalf("first StartPunch: %v", err)
+	}
+	if _, err := p1.Exchange(proto.PunchReq{Token: "t1"}); err != nil {
+		t.Fatalf("first Exchange: %v", err)
+	}
+	_ = p1.Close()
+	if got := proxy.connTotal(); got != 1 {
+		t.Fatalf("relay connections after the first punch = %d, want 1", got)
+	}
+
+	// The network blipped: every live connection to the relay is gone.
+	proxy.killAll()
+	time.Sleep(150 * time.Millisecond) // let the cached ssh client observe it
+
+	done := make(chan error, 1)
+	go func() {
+		p2, err := c.StartPunch(context.Background())
+		if err == nil {
+			_, err = p2.Exchange(proto.PunchReq{Token: "t2"})
+			if p2 != nil {
+				_ = p2.Close()
+			}
+		}
+		done <- err
+	}()
+	select {
+	case err := <-done:
+		if err != nil {
+			t.Fatalf("StartPunch after the relay connection died: %v (the transport never re-dials; relay connections opened = %d)", err, proxy.connTotal())
+		}
+	case <-time.After(10 * time.Second):
+		t.Fatalf("StartPunch after the relay connection died: hung (relay connections opened = %d)", proxy.connTotal())
+	}
+	if got := proxy.connTotal(); got < 2 {
+		t.Fatalf("relay connections opened = %d, want a fresh re-dial", got)
+	}
+}
+
+// TestRelayClientRefusalKeepsConn is the other half of the guard: a relay-level
+// refusal (*ssh.OpenChannelError — an offline or denied node) is not a dead
+// connection, so it must leave the shared connection in place. Invalidating
+// here would turn one refused node into a re-dial storm, one SSH handshake per
+// attempt.
+func TestRelayClientRefusalKeepsConn(t *testing.T) {
+	fr := startFakeRelay(t, proto.PunchResp{OK: true}, func(net.Conn) {})
+	fr.refuseDirect.Store(true)
+	proxy := startKillableProxy(t, fr.addr)
+
+	c := NewRelayClient(RelayClientConfig{
+		Relay: proxy.addr, Target: "tunn.sh+gpu", Port: "22",
+		Signer: testSigner(t), HostKey: ssh.FixedHostKey(fr.pub),
+	})
+
+	// Establish the shared connection with a punch so the refusal below lands
+	// on an already-cached client, not on a first dial.
+	p, err := c.StartPunch(context.Background())
+	if err != nil {
+		t.Fatalf("StartPunch: %v", err)
+	}
+	if _, err := p.Exchange(proto.PunchReq{Token: "t1"}); err != nil {
+		t.Fatalf("Exchange: %v", err)
+	}
+	_ = p.Close()
+	if got := proxy.connTotal(); got != 1 {
+		t.Fatalf("relay connections after the punch = %d, want 1", got)
+	}
+
+	for i := 0; i < 3; i++ {
+		_, err := c.DialRelay(context.Background())
+		if err == nil {
+			t.Fatal("DialRelay accepted a channel the relay refused")
+		}
+		var oce *ssh.OpenChannelError
+		if !errors.As(err, &oce) {
+			t.Fatalf("DialRelay error = %v (%T), want *ssh.OpenChannelError", err, err)
+		}
+	}
+	if got := proxy.connTotal(); got != 1 {
+		t.Fatalf("relay connections opened = %d, want 1 (a relay-level refusal must not invalidate)", got)
 	}
 }
