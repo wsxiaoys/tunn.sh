@@ -80,8 +80,8 @@ func (e *DaemonRunningError) Error() string {
 }
 
 // Run connects to tunn.sh and serves until ctx is cancelled or the server
-// refuses the node. Disconnects are retried with backoff once the node has
-// connected successfully at least once.
+// refuses the node. Disconnects — and a transient failure before the first
+// successful handshake — are retried with backoff.
 //
 // It first takes the single-instance lock on $state/daemon.pid (lockDaemon) and
 // holds it for the whole process lifetime, so a supervised or detached node is
@@ -122,7 +122,7 @@ func Run(ctx context.Context, cfg Config) error {
 	}
 
 	connected := false
-	backoff := time.Second
+	backoff := initialBackoff
 	// useFallback starts set when the policy forces :443; in auto mode the
 	// first direct :22 failure flips it on and the node retries over :443.
 	// Once chosen it stays on across reconnects, so a blocked :22 is not
@@ -131,7 +131,7 @@ func Run(ctx context.Context, cfg Config) error {
 	triedFallback := useFallback
 	for {
 		start := time.Now()
-		err := runOnce(ctx, cfg, srv, direct, &connected, useFallback)
+		err := connectOnce(ctx, cfg, srv, direct, &connected, useFallback)
 		if ctx.Err() != nil {
 			return nil
 		}
@@ -140,6 +140,8 @@ func Run(ctx context.Context, cfg Config) error {
 			return err
 		}
 		if !connected {
+			// First direct :22 failure in auto mode: retry over :443 at
+			// once, without sleeping.
 			if mode := ssh443Mode(); mode == "auto" && !triedFallback && ssh443Applies(cfg) {
 				triedFallback = true
 				useFallback = true
@@ -150,10 +152,30 @@ func Run(ctx context.Context, cfg Config) error {
 			if err == nil {
 				err = errors.New("connection closed")
 			}
-			return fmt.Errorf("could not connect to %s: %w", cfg.Server, err)
+			// A transient failure before the first successful handshake is
+			// not fatal: in detached/container mode there is no supervisor to
+			// restart us, so a startup DNS/network blip would otherwise kill
+			// the node until a human re-runs `connect`. Retry with backoff
+			// instead (a genuine refusal already returned above).
+			fmt.Fprintf(cfg.Log, "tunn.sh: could not connect to %s (%v); retrying in %s\n",
+				cfg.Server, err, backoff)
+			select {
+			case <-ctx.Done():
+				return nil
+			case <-time.After(backoff):
+			}
+			backoff = min(backoff*2, 30*time.Second)
+			// In auto mode re-arm the :22 → :443 probe on every retry, so both
+			// endpoints get a chance once the network comes back (the :443
+			// choice sticks for a live connection, not for the whole loop).
+			if ssh443Mode() == "auto" && ssh443Applies(cfg) {
+				triedFallback = false
+				useFallback = false
+			}
+			continue
 		}
 		if time.Since(start) > time.Minute {
-			backoff = time.Second
+			backoff = initialBackoff
 		}
 		fmt.Fprintf(cfg.Log, "tunn.sh: disconnected (%v); reconnecting in %s\n", errOr(err, "closed"), backoff)
 		select {
@@ -171,6 +193,16 @@ func errOr(err error, s string) string {
 	}
 	return err.Error()
 }
+
+// initialBackoff is the delay before the first retry, doubled on each
+// consecutive failure up to 30s. A variable so tests can shrink it — or grow
+// it to prove cancellation interrupts the sleep — without real seconds.
+var initialBackoff = time.Second
+
+// connectOnce makes one connection attempt against the relay; Run's loop calls
+// it (production: runOnce). A variable so a test can drive the retry loop
+// without a live relay.
+var connectOnce = runOnce
 
 // sshArgs builds the stock ssh invocation opening the node subsystem. When
 // fallback is set, ssh reaches the relay through the :443 WebSocket bridge
