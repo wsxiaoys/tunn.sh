@@ -56,7 +56,7 @@ type ticketFile struct {
 // (else defaultCacheDir(): TUNN_CACHE, then $XDG_CACHE_HOME/tunn.sh, then
 // ~/.cache/tunn.sh), so every client artifact shares one cache directory.
 //
-// file is "tlstickets.json": the same name in both the runner and the pinger
+// file is "ticket.json": the same name in both the runner and the pinger
 // accessors, so a machine's two entry points share one ticket store.
 func (r *runner) ticketCacheFor(hostPub ed25519.PublicKey) *ticketCache {
 	return newTicketCache(hostPub,
@@ -89,7 +89,7 @@ func newTicketCache(hostPub ed25519.PublicKey, disabled bool, override string, i
 		if dir == "" {
 			dir = defaultCacheDir()
 		}
-		path = filepath.Join(dir, "tlstickets.json")
+		path = filepath.Join(dir, "ticket.json")
 	}
 	return &ticketCache{path: path, key: ticketCacheKey(hostPub)}
 }
@@ -198,7 +198,7 @@ func (c *ticketCache) save(f ticketFile) {
 	if err != nil || os.MkdirAll(filepath.Dir(c.path), 0o700) != nil {
 		return
 	}
-	tmp, err := os.CreateTemp(filepath.Dir(c.path), "tlstickets-*.tmp")
+	tmp, err := os.CreateTemp(filepath.Dir(c.path), "ticket-*.tmp")
 	if err != nil {
 		return
 	}

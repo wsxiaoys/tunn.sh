@@ -139,7 +139,7 @@ type Config struct {
 	// leaves it empty. See peercache.go.
 	PeerCachePath string
 	// TicketCachePath overrides the TLS session-ticket cache file ("" =
-	// $TUNN_CACHE/tlstickets.json, falling back to $XDG_CACHE_HOME/tunn.sh or
+	// $TUNN_CACHE/ticket.json, falling back to $XDG_CACHE_HOME/tunn.sh or
 	// ~/.cache/tunn.sh). Tests set it to keep the cache isolated; production
 	// leaves it empty. See ticketcache.go.
 	TicketCachePath string
