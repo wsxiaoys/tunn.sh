@@ -12,6 +12,7 @@ import (
 
 	"tunn.sh/internal/env"
 	"tunn.sh/internal/node"
+	"tunn.sh/internal/usersvc"
 )
 
 // statusReport is the `tunn status --json` payload: the node daemon fields
@@ -75,10 +76,10 @@ func webStatusReport() webStatus {
 	ws := webStatus{Mode: "none", PACState: "not-installed"}
 	if home, err := webUserHome(); err == nil && home != "" {
 		switch {
-		case fileExists(webUnitPath(home)):
-			ws.Installed, ws.Mode, ws.UnitPath = true, "systemd", webUnitPath(home)
-		case fileExists(webPlistPath(home)):
-			ws.Installed, ws.Mode, ws.UnitPath = true, "launchd", webPlistPath(home)
+		case usersvc.FileExists(usersvc.UnitPath(home, webUnitName)):
+			ws.Installed, ws.Mode, ws.UnitPath = true, "systemd", usersvc.UnitPath(home, webUnitName)
+		case usersvc.FileExists(usersvc.PlistPath(home, webLaunchLabel)):
+			ws.Installed, ws.Mode, ws.UnitPath = true, "launchd", usersvc.PlistPath(home, webLaunchLabel)
 		}
 	}
 	if st, ok, err := webLoadState(webPACStatePath()); err == nil && ok {

@@ -13,6 +13,8 @@ import (
 	"syscall"
 	"testing"
 	"time"
+
+	"tunn.sh/internal/usersvc"
 )
 
 func TestDaemonArgs(t *testing.T) {
@@ -30,19 +32,6 @@ func TestDaemonArgs(t *testing.T) {
 	wantNoRelay := []string{"/cache/tunn", "daemon", "--relay", "tunn.sh", "--peer-relay=false"}
 	if !slices.Equal(gotNoRelay, wantNoRelay) {
 		t.Fatalf("daemonArgs with peer-relay=false = %v, want %v", gotNoRelay, wantNoRelay)
-	}
-}
-
-func TestSystemdQuote(t *testing.T) {
-	for in, want := range map[string]string{
-		"herdr":                 `"herdr"`,
-		`herdr --session "a b"`: `"herdr --session \"a b\""`,
-		"echo $HOME 100%":       `"echo $$HOME 100%%"`,
-		"PATH=/usr/bin:/bin":    `"PATH=/usr/bin:/bin"`,
-	} {
-		if got := systemdQuote(in); got != want {
-			t.Errorf("systemdQuote(%q) = %s, want %s", in, got, want)
-		}
 	}
 }
 
@@ -68,26 +57,40 @@ func newDaemonHarness(t *testing.T, wantGOOS string) *daemonHarness {
 	h := &daemonHarness{goos: wantGOOS, home: home, cache: filepath.Join(home, "cache"), state: filepath.Join(home, "state"), alive: map[int]bool{}}
 	prevGOOS, prevHome := goos, userHomeDir
 	prevRun, prevStart := runService, startDetached
-	prevSystemd, prevLaunchd, prevAlive := systemdReachable, launchdReachable, pidAlive
+	prevAlive := pidAlive
 	prevKill := killPID
 	t.Cleanup(func() {
 		goos, userHomeDir = prevGOOS, prevHome
 		runService, startDetached = prevRun, prevStart
-		systemdReachable, launchdReachable, pidAlive = prevSystemd, prevLaunchd, prevAlive
+		pidAlive = prevAlive
 		killPID = prevKill
 	})
 	goos = wantGOOS
 	userHomeDir = func() (string, error) { return h.home, nil }
+	// The reachability probes (usersvc.SystemdReachable / LaunchdReachable) run
+	// through this runner too, so the fake answers them the way a host with no
+	// user bus / no GUI launchd domain answers, and records only the verbs an
+	// install or uninstall actually ran — a probe is a host-state query.
 	runService = func(name string, args ...string) ([]byte, error) {
-		h.calls = append(h.calls, strings.Join(append([]string{name}, args...), " "))
+		call := strings.Join(append([]string{name}, args...), " ")
+		switch call {
+		case "systemctl --user show-environment":
+			if !h.systemd {
+				return nil, errors.New("Failed to connect to bus: No such file or directory")
+			}
+		case "launchctl print " + usersvc.LaunchdDomain():
+			if !h.launchd {
+				return nil, errors.New("Could not find domain for gui")
+			}
+		default:
+			h.calls = append(h.calls, call)
+		}
 		return nil, nil
 	}
 	startDetached = func(line string) error {
 		h.detached = append(h.detached, line)
 		return nil
 	}
-	systemdReachable = func() bool { return h.systemd }
-	launchdReachable = func() bool { return h.launchd }
 	pidAlive = func(pid int) bool { return h.alive[pid] }
 	// killPID records the pid and marks the process dead, so Disconnect's
 	// wait loop cannot spin and no real signal is sent.
@@ -134,33 +137,24 @@ func (h *daemonHarness) launchdPath() string {
 
 func (h *daemonHarness) logString() string { return h.log.String() }
 
-// unitBytes is the rendered unit an install with the given args/env would write.
-func (h *daemonHarness) unitBytes(args []string, env map[string]string, cache string) string {
-	if h.goos == "darwin" {
-		return launchdPlist(args, env, cache)
-	}
-	return systemdUnit(args, env)
-}
-
-func testEnv() map[string]string {
-	return map[string]string{
-		"TUNN_SSH":   "ssh",
-		"TUNN_CACHE": "/cache/tunn.sh",
-		"PATH":       "/usr/bin:/bin",
-	}
+// spec is the user service a node install from cfg would write, for a test that
+// seeds the on-disk artifact with exactly what the install regenerates.
+func (h *daemonHarness) spec(server string) usersvc.Spec {
+	return daemonSpec(Config{Server: server, CacheDir: h.cache, StateDir: h.state, Log: &h.log}, "/cache/tunn")
 }
 
 // A first install writes the unit and starts it synchronously: nothing is
 // running yet, so `enable --now` / launchd bootstrap cannot kill our session.
 func TestInstallDaemonFirstInstallSystemd(t *testing.T) {
 	h := newDaemonHarness(t, "linux")
-	args := daemonArgs(Config{Server: "tunn.sh"}, "/cache/tunn")
-	path, err := installSystemd(args, testEnv(), h.home, "tunn.sh", &h.log)
+	h.systemd = true
+	cfg := Config{Server: "tunn.sh", CacheDir: h.cache, StateDir: h.state, Log: &h.log}
+	res, err := InstallDaemon(cfg, "/cache/tunn")
 	if err != nil {
-		t.Fatalf("installSystemd: %v", err)
+		t.Fatalf("InstallDaemon: %v", err)
 	}
-	if path != h.systemdPath() {
-		t.Fatalf("path = %q, want %q", path, h.systemdPath())
+	if res.Path != h.systemdPath() {
+		t.Fatalf("path = %q, want %q", res.Path, h.systemdPath())
 	}
 	want := []string{
 		"systemctl --user daemon-reload",
@@ -175,7 +169,7 @@ func TestInstallDaemonFirstInstallSystemd(t *testing.T) {
 	if strings.Contains(h.logString(), "about to restart") {
 		t.Fatalf("first install must not warn about a restart: %s", h.logString())
 	}
-	got, err := os.ReadFile(path)
+	got, err := os.ReadFile(res.Path)
 	if err != nil {
 		t.Fatalf("read unit: %v", err)
 	}
@@ -197,17 +191,17 @@ func TestInstallDaemonFirstInstallSystemd(t *testing.T) {
 // all — no service verb, no detached restart.
 func TestInstallDaemonUnchangedUnit(t *testing.T) {
 	h := newDaemonHarness(t, "linux")
-	args := daemonArgs(Config{Server: "tunn.sh"}, "/cache/tunn")
-	env := testEnv()
+	h.systemd = true
+	cfg := Config{Server: "tunn.sh", CacheDir: h.cache, StateDir: h.state, Log: &h.log}
 	if err := os.MkdirAll(filepath.Dir(h.systemdPath()), 0o755); err != nil {
 		t.Fatal(err)
 	}
 	// Seed the on-disk unit with exactly what the install would generate.
-	if err := os.WriteFile(h.systemdPath(), []byte(systemdUnit(args, env)), 0o644); err != nil {
+	if err := os.WriteFile(h.systemdPath(), []byte(usersvc.RenderSystemd(h.spec("tunn.sh"))), 0o644); err != nil {
 		t.Fatal(err)
 	}
-	if _, err := installSystemd(args, env, h.home, "tunn.sh", &h.log); err != nil {
-		t.Fatalf("installSystemd: %v", err)
+	if _, err := InstallDaemon(cfg, "/cache/tunn"); err != nil {
+		t.Fatalf("InstallDaemon: %v", err)
 	}
 	if len(h.calls) != 0 {
 		t.Fatalf("unchanged unit must run no service verb, got %v", h.calls)
@@ -300,16 +294,16 @@ func TestStartDetachedSurvivesParentExit(t *testing.T) {
 // never a raw kill.
 func TestInstallDaemonChangedUnitSystemd(t *testing.T) {
 	h := newDaemonHarness(t, "linux")
-	args := daemonArgs(Config{Server: "tunn.sh"}, "/cache/tunn")
-	env := testEnv()
+	h.systemd = true
+	cfg := Config{Server: "tunn.sh", CacheDir: h.cache, StateDir: h.state, Log: &h.log}
 	if err := os.MkdirAll(filepath.Dir(h.systemdPath()), 0o755); err != nil {
 		t.Fatal(err)
 	}
 	if err := os.WriteFile(h.systemdPath(), []byte("old unit"), 0o644); err != nil {
 		t.Fatal(err)
 	}
-	if _, err := installSystemd(args, env, h.home, "tunn.sh", &h.log); err != nil {
-		t.Fatalf("installSystemd: %v", err)
+	if _, err := InstallDaemon(cfg, "/cache/tunn"); err != nil {
+		t.Fatalf("InstallDaemon: %v", err)
 	}
 	if want := []string{"systemctl --user daemon-reload"}; !slices.Equal(h.calls, want) {
 		t.Fatalf("service calls = %v, want %v (no synchronous restart/enable)", h.calls, want)
@@ -334,7 +328,7 @@ func TestInstallDaemonChangedUnitSystemd(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	if string(got) != systemdUnit(args, env) {
+	if string(got) != usersvc.RenderSystemd(h.spec("tunn.sh")) {
 		t.Fatalf("unit on disk is not the regenerated unit:\n%s", got)
 	}
 }
@@ -342,13 +336,14 @@ func TestInstallDaemonChangedUnitSystemd(t *testing.T) {
 // macOS first install: bootstrap synchronously, no detached restart.
 func TestInstallDaemonFirstInstallLaunchd(t *testing.T) {
 	h := newDaemonHarness(t, "darwin")
-	args := daemonArgs(Config{Server: "tunn.sh"}, "/cache/tunn")
-	path, err := installLaunchd(args, testEnv(), h.home, "/cache/tunn.sh", "tunn.sh", &h.log)
+	h.launchd = true
+	cfg := Config{Server: "tunn.sh", CacheDir: h.cache, StateDir: h.state, Log: &h.log}
+	res, err := InstallDaemon(cfg, "/cache/tunn")
 	if err != nil {
-		t.Fatalf("installLaunchd: %v", err)
+		t.Fatalf("InstallDaemon: %v", err)
 	}
-	if path != h.launchdPath() {
-		t.Fatalf("path = %q, want %q", path, h.launchdPath())
+	if res.Path != h.launchdPath() {
+		t.Fatalf("path = %q, want %q", res.Path, h.launchdPath())
 	}
 	joined := strings.Join(h.calls, "\n")
 	if !strings.Contains(joined, "launchctl bootstrap") {
@@ -366,16 +361,16 @@ func TestInstallDaemonFirstInstallLaunchd(t *testing.T) {
 // including the kill, must run in the detached child after the delay.
 func TestInstallDaemonChangedUnitLaunchd(t *testing.T) {
 	h := newDaemonHarness(t, "darwin")
-	args := daemonArgs(Config{Server: "tunn.sh"}, "/cache/tunn")
-	cache := "/cache/tunn.sh"
+	h.launchd = true
+	cfg := Config{Server: "tunn.sh", CacheDir: h.cache, StateDir: h.state, Log: &h.log}
 	if err := os.MkdirAll(filepath.Dir(h.launchdPath()), 0o755); err != nil {
 		t.Fatal(err)
 	}
 	if err := os.WriteFile(h.launchdPath(), []byte("<old plist/>"), 0o644); err != nil {
 		t.Fatal(err)
 	}
-	if _, err := installLaunchd(args, testEnv(), h.home, cache, "tunn.sh", &h.log); err != nil {
-		t.Fatalf("installLaunchd: %v", err)
+	if _, err := InstallDaemon(cfg, "/cache/tunn"); err != nil {
+		t.Fatalf("InstallDaemon: %v", err)
 	}
 	if len(h.calls) != 0 {
 		t.Fatalf("changed unit must run no service verb inline, got %v", h.calls)
@@ -401,7 +396,7 @@ func TestInstallDaemonChangedUnitLaunchd(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	if string(got) != launchdPlist(args, testEnv(), cache) {
+	if string(got) != usersvc.RenderLaunchd(h.spec("tunn.sh")) {
 		t.Fatalf("plist on disk is not the regenerated one:\n%s", got)
 	}
 }

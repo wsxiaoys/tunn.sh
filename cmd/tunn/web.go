@@ -13,7 +13,6 @@ import (
 	"os/signal"
 	"path/filepath"
 	"runtime"
-	"sort"
 	"strconv"
 	"strings"
 	"syscall"
@@ -22,6 +21,7 @@ import (
 	"tunn.sh/internal/dial"
 	"tunn.sh/internal/env"
 	"tunn.sh/internal/sysproxy"
+	"tunn.sh/internal/usersvc"
 	"tunn.sh/internal/webproxy"
 )
 
@@ -71,20 +71,12 @@ var (
 		return exec.Command(name, args...).CombinedOutput()
 	}
 
-	// webSystemdReachable probes whether `systemctl --user` can talk to a user
-	// manager. show-environment is a side-effect-free query; it fails ("Failed
-	// to connect to bus") where there is no user bus.
-	webSystemdReachable = func() bool {
-		_, err := webRunService("systemctl", "--user", "show-environment")
-		return err == nil
-	}
-
-	// webLaunchdReachable probes whether this user's launchd GUI domain is
-	// reachable (a plain SSH session without a GUI domain has none).
-	webLaunchdReachable = func() bool {
-		_, err := webRunService("launchctl", "print", fmt.Sprintf("gui/%d", os.Getuid()))
-		return err == nil
-	}
+	// webSystemdReachable / webLaunchdReachable probe whether the platform's
+	// user service manager is reachable at all (internal/usersvc runs the
+	// query). Unlike the node, `tunn web` has no detached fallback: with no user
+	// service manager it cannot keep the proxy alive, and says so.
+	webSystemdReachable = func() bool { return usersvc.SystemdReachable(webRunService) }
+	webLaunchdReachable = func() bool { return usersvc.LaunchdReachable(webRunService) }
 
 	// webApplyPAC / webRestorePAC / webLoadState wrap internal/sysproxy so a
 	// test never touches the host's network configuration.
@@ -125,17 +117,6 @@ type webDaemonConfig struct {
 // webPACStatePath is the file sysproxy records its changes in, so `off` and
 // `status` find what `on` applied.
 func webPACStatePath() string { return filepath.Join(env.StateDir(), "web-pac.json") }
-
-// webUnitPath / webPlistPath name the installed service artifact for the
-// current platform's conventions (both are checked by status regardless of the
-// running OS, so a status read on a foreign platform is still sensible).
-func webUnitPath(home string) string {
-	return filepath.Join(home, ".config", "systemd", "user", webUnitName+".service")
-}
-
-func webPlistPath(home string) string {
-	return filepath.Join(home, "Library", "LaunchAgents", webLaunchLabel+".plist")
-}
 
 // runWeb implements the public `tunn web` verb: `on` enables the caller proxy
 // and wires the system PAC, `off` reverses both.
@@ -347,49 +328,38 @@ func serveWeb(ctx context.Context, cfg webDaemonConfig, stderr io.Writer) int {
 // the supervisor mode ("systemd" / "launchd"). It does NOT inject SSH_AUTH_SOCK
 // into the unit: the daemon relies on the standard user environment and
 // ~/.ssh/config, exactly as the node daemon does.
+//
+// Unlike the node's install there is no detached-restart policy and no
+// unchanged-unit shortcut: re-running `tunn web on` is meant to rewrite the
+// unit and re-assert the service state (internal/usersvc.Options).
 func installWebService(exe string, port int, relay string, log io.Writer) (path, mode string, err error) {
 	home, herr := webUserHome()
 	if herr != nil || home == "" {
 		return "", "", fmt.Errorf("cannot resolve the home directory: %v", herr)
 	}
-	args := []string{exe, "_web", "--port", strconv.Itoa(port), "--relay", relay}
-	envMap := webServiceEnv()
-	logPath := filepath.Join(env.StateDir(), "web.log")
+	spec := usersvc.Spec{
+		Description: "tunn web (caller browser proxy)",
+		UnitName:    webUnitName,
+		LaunchLabel: webLaunchLabel,
+		Argv:        []string{exe, "_web", "--port", strconv.Itoa(port), "--relay", relay},
+		Env:         webServiceEnv(),
+		LogPath:     filepath.Join(env.StateDir(), "web.log"),
+	}
+	opt := usersvc.Options{Run: webRunService, Log: log}
 
 	switch webGOOS {
 	case "linux":
 		if !webSystemdReachable() {
 			return "", "", errors.New("systemd --user is not reachable here; tunn web needs a user service manager")
 		}
-		p := webUnitPath(home)
-		if err := os.MkdirAll(filepath.Dir(p), 0o755); err != nil {
-			return "", "", err
-		}
-		if err := os.WriteFile(p, []byte(systemdWebUnit(args, envMap)), 0o644); err != nil {
-			return "", "", err
-		}
-		if err := webService("systemctl", "--user", "daemon-reload"); err != nil {
-			return p, "systemd", err
-		}
-		if err := webService("systemctl", "--user", "enable", "--now", webUnitName); err != nil {
-			return p, "systemd", err
-		}
-		return p, "systemd", nil
+		p, err := usersvc.InstallSystemd(home, spec, opt)
+		return p, "systemd", err
 	case "darwin":
 		if !webLaunchdReachable() {
 			return "", "", errors.New("the launchd GUI domain is not reachable here; tunn web needs a logged-in desktop session")
 		}
-		p := webPlistPath(home)
-		if err := os.MkdirAll(filepath.Dir(p), 0o755); err != nil {
-			return "", "", err
-		}
-		if err := os.WriteFile(p, []byte(launchdWebPlist(args, envMap, logPath)), 0o644); err != nil {
-			return "", "", err
-		}
-		if err := launchdWebLoad(fmt.Sprintf("gui/%d", os.Getuid()), p); err != nil {
-			return p, "launchd", err
-		}
-		return p, "launchd", nil
+		p, err := usersvc.InstallLaunchd(home, spec, opt)
+		return p, "launchd", err
 	default:
 		return "", "", fmt.Errorf("tunn web is not supported on %s", webGOOS)
 	}
@@ -403,42 +373,13 @@ func uninstallWebService() ([]string, error) {
 	if err != nil || home == "" {
 		return nil, nil
 	}
-	var actions []string
 	switch webGOOS {
 	case "linux":
-		p := webUnitPath(home)
-		if fileExists(p) {
-			if webSystemdReachable() {
-				if err := webService("systemctl", "--user", "disable", "--now", webUnitName); err != nil {
-					return actions, err
-				}
-				actions = append(actions, "stopped and disabled "+webUnitName+".service")
-			}
-			if err := os.Remove(p); err != nil && !os.IsNotExist(err) {
-				return actions, err
-			}
-			actions = append(actions, "removed "+p)
-			if webSystemdReachable() {
-				if err := webService("systemctl", "--user", "daemon-reload"); err != nil {
-					return actions, err
-				}
-				actions = append(actions, "reloaded the systemd user manager")
-			}
-		}
+		return usersvc.UninstallSystemd(home, webUnitName, webRunService)
 	case "darwin":
-		p := webPlistPath(home)
-		if fileExists(p) {
-			if webLaunchdReachable() {
-				_, _ = webRunService("launchctl", "bootout", fmt.Sprintf("gui/%d", os.Getuid())+"/"+webLaunchLabel)
-				actions = append(actions, "booted out "+webLaunchLabel)
-			}
-			if err := os.Remove(p); err != nil && !os.IsNotExist(err) {
-				return actions, err
-			}
-			actions = append(actions, "removed "+p)
-		}
+		return usersvc.UninstallLaunchd(home, webLaunchLabel, webRunService)
 	}
-	return actions, nil
+	return nil, nil
 }
 
 // webServiceEnv is the environment carried into the unit. It deliberately does
@@ -458,67 +399,6 @@ func webServiceEnv() map[string]string {
 		m["PATH"] = p
 	}
 	return m
-}
-
-// systemdWebUnit renders the Linux user unit. Environment keys are emitted in
-// sorted order so two installs with the same inputs are byte-identical.
-func systemdWebUnit(args []string, envMap map[string]string) string {
-	var b strings.Builder
-	b.WriteString("[Unit]\nDescription=tunn web (caller browser proxy)\nAfter=network-online.target\n\n[Service]\n")
-	for _, k := range sortedKeys(envMap) {
-		fmt.Fprintf(&b, "Environment=%s\n", systemdQuote(k+"="+envMap[k]))
-	}
-	q := make([]string, len(args))
-	for i, a := range args {
-		q[i] = systemdQuote(a)
-	}
-	fmt.Fprintf(&b, "ExecStart=%s\nRestart=on-failure\nRestartSec=5\n", strings.Join(q, " "))
-	b.WriteString("\n[Install]\nWantedBy=default.target\n")
-	return b.String()
-}
-
-// launchdWebPlist renders the macOS LaunchAgent. Environment keys are emitted
-// in sorted order so an unchanged install reproduces the file byte for byte.
-func launchdWebPlist(args []string, envMap map[string]string, logPath string) string {
-	x := htmlEscape
-	var b strings.Builder
-	b.WriteString(`<?xml version="1.0" encoding="UTF-8"?>` + "\n" +
-		`<!DOCTYPE plist PUBLIC "-//Apple//DTD PLIST 1.0//EN" "http://www.apple.com/DTDs/PropertyList-1.0.dtd">` + "\n" +
-		"<plist version=\"1.0\"><dict>\n" +
-		"  <key>Label</key><string>" + webLaunchLabel + "</string>\n" +
-		"  <key>ProgramArguments</key><array>\n")
-	for _, a := range args {
-		b.WriteString("    <string>" + x(a) + "</string>\n")
-	}
-	b.WriteString("  </array>\n  <key>EnvironmentVariables</key><dict>\n")
-	for _, k := range sortedKeys(envMap) {
-		b.WriteString("    <key>" + x(k) + "</key><string>" + x(envMap[k]) + "</string>\n")
-	}
-	b.WriteString("  </dict>\n" +
-		"  <key>RunAtLoad</key><true/>\n" +
-		"  <key>KeepAlive</key><dict><key>SuccessfulExit</key><false/></dict>\n" +
-		"  <key>ThrottleInterval</key><integer>10</integer>\n" +
-		"  <key>StandardOutPath</key><string>" + x(logPath) + "</string>\n" +
-		"  <key>StandardErrorPath</key><string>" + x(logPath) + "</string>\n" +
-		"</dict></plist>\n")
-	return b.String()
-}
-
-// launchdWebLoad (re)loads the agent: bootout the old job (stopping any running
-// daemon, ignoring "not found"), then bootstrap the new plist, retrying while
-// launchd reports the old job is still going away.
-func launchdWebLoad(domain, path string) error {
-	_, _ = webRunService("launchctl", "bootout", domain+"/"+webLaunchLabel)
-	for try := 0; ; try++ {
-		out, err := webRunService("launchctl", "bootstrap", domain, path)
-		if err == nil {
-			return nil
-		}
-		if try >= 20 {
-			return fmt.Errorf("launchctl bootstrap: %v: %s", err, out)
-		}
-		time.Sleep(250 * time.Millisecond)
-	}
 }
 
 // ── probing ─────────────────────────────────────────────────────────────────
@@ -558,46 +438,4 @@ func webListenFromPAC(pacURL string) string {
 		return ""
 	}
 	return u.Host
-}
-
-// ── small helpers ───────────────────────────────────────────────────────────
-
-// webService runs a service-manager verb and wraps a failure with the command
-// and its output.
-func webService(name string, args ...string) error {
-	out, err := webRunService(name, args...)
-	if err != nil {
-		return fmt.Errorf("%s: %v: %s", strings.Join(append([]string{name}, args...), " "), err, out)
-	}
-	return nil
-}
-
-// systemdQuote double-quotes s for a unit file, escaping systemd's own
-// specifiers ("%") and variable expansion ("$").
-func systemdQuote(s string) string {
-	q := fmt.Sprintf("%q", s)
-	q = strings.ReplaceAll(q, "%", "%%")
-	return strings.ReplaceAll(q, "$", "$$")
-}
-
-// sortedKeys returns a map's keys in sorted order.
-func sortedKeys(m map[string]string) []string {
-	keys := make([]string, 0, len(m))
-	for k := range m {
-		keys = append(keys, k)
-	}
-	sort.Strings(keys)
-	return keys
-}
-
-// fileExists reports whether path names an existing file (or a symlink to one).
-func fileExists(path string) bool {
-	_, err := os.Stat(path)
-	return err == nil
-}
-
-// htmlEscape escapes the plist's XML metacharacters.
-func htmlEscape(s string) string {
-	r := strings.NewReplacer("&", "&amp;", "<", "&lt;", ">", "&gt;", `"`, "&#34;", "'", "&#39;")
-	return r.Replace(s)
 }

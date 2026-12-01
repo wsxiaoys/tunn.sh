@@ -11,6 +11,7 @@ import (
 	"time"
 
 	"tunn.sh/internal/sysproxy"
+	"tunn.sh/internal/usersvc"
 	"tunn.sh/internal/webproxy"
 )
 
@@ -127,10 +128,20 @@ func TestWebInternalDispatchUsage(t *testing.T) {
 // SSH_AUTH_SOCK override, even when the installing shell has one.
 func TestSystemdWebUnitNoSSHAuthSock(t *testing.T) {
 	t.Setenv("SSH_AUTH_SOCK", "/run/agent/deadbeef.sock")
-	unit := systemdWebUnit(
-		[]string{"/opt/tunn", "_web", "--port", "22879", "--relay", "tunn.sh"},
-		map[string]string{"TUNN_STATE": "/s", "PATH": "/usr/bin"},
-	)
+	// The env the install actually carries must not pick a socket up either.
+	for k, v := range webServiceEnv() {
+		if strings.Contains(k, "SSH_AUTH_SOCK") || strings.Contains(v, "deadbeef") {
+			t.Fatalf("webServiceEnv leaked SSH_AUTH_SOCK: %s=%s", k, v)
+		}
+	}
+	unit := usersvc.RenderSystemd(usersvc.Spec{
+		Description: "tunn web (caller browser proxy)",
+		UnitName:    webUnitName,
+		LaunchLabel: webLaunchLabel,
+		Argv:        []string{"/opt/tunn", "_web", "--port", "22879", "--relay", "tunn.sh"},
+		Env:         map[string]string{"TUNN_STATE": "/s", "PATH": "/usr/bin"},
+		LogPath:     "/s/web.log",
+	})
 	if strings.Contains(unit, "SSH_AUTH_SOCK") || strings.Contains(unit, "deadbeef") {
 		t.Fatalf("systemd unit leaked SSH_AUTH_SOCK:\n%s", unit)
 	}
@@ -151,11 +162,19 @@ func TestSystemdWebUnitNoSSHAuthSock(t *testing.T) {
 // no SSH_AUTH_SOCK override.
 func TestLaunchdWebPlistNoSSHAuthSock(t *testing.T) {
 	t.Setenv("SSH_AUTH_SOCK", "/run/agent/deadbeef.sock")
-	plist := launchdWebPlist(
-		[]string{"/opt/tunn", "_web", "--port", "22879", "--relay", "tunn.sh"},
-		map[string]string{"TUNN_STATE": "/s"},
-		"/s/web.log",
-	)
+	for k, v := range webServiceEnv() {
+		if strings.Contains(k, "SSH_AUTH_SOCK") || strings.Contains(v, "deadbeef") {
+			t.Fatalf("webServiceEnv leaked SSH_AUTH_SOCK: %s=%s", k, v)
+		}
+	}
+	plist := usersvc.RenderLaunchd(usersvc.Spec{
+		Description: "tunn web (caller browser proxy)",
+		UnitName:    webUnitName,
+		LaunchLabel: webLaunchLabel,
+		Argv:        []string{"/opt/tunn", "_web", "--port", "22879", "--relay", "tunn.sh"},
+		Env:         map[string]string{"TUNN_STATE": "/s"},
+		LogPath:     "/s/web.log",
+	})
 	if strings.Contains(plist, "SSH_AUTH_SOCK") || strings.Contains(plist, "deadbeef") {
 		t.Fatalf("plist leaked SSH_AUTH_SOCK:\n%s", plist)
 	}
@@ -248,7 +267,7 @@ func TestWebOnUnsupportedDesktopPrintsRules(t *testing.T) {
 func TestWebOffRestoresAndUninstalls(t *testing.T) {
 	home, _ := statusEnv(t)
 	calls := stubWebLinux(t)
-	unit := webUnitPath(home)
+	unit := usersvc.UnitPath(home, webUnitName)
 	if err := os.MkdirAll(filepath.Dir(unit), 0o755); err != nil {
 		t.Fatal(err)
 	}
@@ -272,7 +291,7 @@ func TestWebOffRestoresAndUninstalls(t *testing.T) {
 			t.Errorf("web off output missing %q:\n%s", want, got)
 		}
 	}
-	if fileExists(unit) {
+	if usersvc.FileExists(unit) {
 		t.Errorf("unit file still present after web off")
 	}
 	if !hasCall(*calls, "systemctl", "--user", "disable", "--now", webUnitName) {
@@ -299,7 +318,7 @@ func TestWebOffIdempotent(t *testing.T) {
 func TestWebStatusReport(t *testing.T) {
 	home, state := statusEnv(t)
 	saveWebSeams(t)
-	unit := webUnitPath(home)
+	unit := usersvc.UnitPath(home, webUnitName)
 	if err := os.MkdirAll(filepath.Dir(unit), 0o755); err != nil {
 		t.Fatal(err)
 	}

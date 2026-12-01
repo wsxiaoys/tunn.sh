@@ -3,17 +3,17 @@ package node
 import (
 	"errors"
 	"fmt"
-	"html"
 	"io"
 	"os"
 	"os/exec"
 	"path/filepath"
 	"runtime"
-	"sort"
 	"strconv"
 	"strings"
 	"syscall"
 	"time"
+
+	"tunn.sh/internal/usersvc"
 )
 
 const (
@@ -47,23 +47,6 @@ var (
 		cmd := exec.Command("/bin/sh", "-c", line)
 		cmd.SysProcAttr = &syscall.SysProcAttr{Setsid: true}
 		return cmd.Start()
-	}
-
-	// systemdReachable probes whether `systemctl --user` can actually talk to a
-	// user manager. `show-environment` is a side-effect-free query: it fails
-	// ("Failed to connect to bus") when there is no user bus — the unprivileged
-	// container / sandbox case — so the unit file is never written there.
-	systemdReachable = func() bool {
-		_, err := runService("systemctl", "--user", "show-environment")
-		return err == nil
-	}
-
-	// launchdReachable probes whether this user's launchd GUI domain is
-	// reachable. Over a plain SSH session with no GUI domain `launchctl print
-	// gui/<uid>` fails, and the node falls through to the detached path.
-	launchdReachable = func() bool {
-		_, err := runService("launchctl", "print", fmt.Sprintf("gui/%d", os.Getuid()))
-		return err == nil
 	}
 
 	// pidAlive reports whether pid names a live process (signal 0). A seam so
@@ -124,31 +107,16 @@ func InstallDaemon(cfg Config, bin string) (InstallResult, error) {
 	if log == nil {
 		log = os.Stderr
 	}
-	env := map[string]string{
-		"TUNN_SSH":   strings.Join(cfg.SSH, " "),
-		"TUNN_CACHE": cfg.CacheDir,
-		"TUNN_STATE": cfg.StateDir,
-		"TUNN_DATA":  cfg.DataDir,
-		"PATH":       os.Getenv("PATH"),
-	}
-	// The service manager starts `tunn daemon` with a bare environment, so
-	// without SHELL the node's userShell() falls back to /bin/sh: interactive
-	// logins lose ~/.zshrc / ~/.bashrc and `--shell` PATH resolution. Carry the
-	// installing user's SHELL through; omit it when unset so an install is
-	// byte-identical to before on hosts (and tests) with no SHELL.
-	if sh := os.Getenv("SHELL"); sh != "" {
-		env["SHELL"] = sh
-	}
-	args := daemonArgs(cfg, bin)
 	home, err := userHomeDir()
 	if err != nil {
 		return InstallResult{}, err
 	}
-	reconnect := RelayHost(cfg.Server)
+	spec := daemonSpec(cfg, bin)
+	opt := daemonInstallOptions(log, RelayHost(cfg.Server))
 	switch goos {
 	case "linux":
-		if systemdReachable() {
-			if path, err := installSystemd(args, env, home, reconnect, log); err == nil {
+		if usersvc.SystemdReachable(runService) {
+			if path, err := usersvc.InstallSystemd(home, spec, opt); err == nil {
 				return InstallResult{Path: path}, nil
 			} else {
 				fmt.Fprintf(log, "tunn.sh: systemd --user install failed (%v); using a background node\n", err)
@@ -157,8 +125,8 @@ func InstallDaemon(cfg Config, bin string) (InstallResult, error) {
 			fmt.Fprintln(log, "tunn.sh: systemd --user is not reachable here; using a background node")
 		}
 	case "darwin":
-		if launchdReachable() {
-			if path, err := installLaunchd(args, env, home, cfg.StateDir, reconnect, log); err == nil {
+		if usersvc.LaunchdReachable(runService) {
+			if path, err := usersvc.InstallLaunchd(home, spec, opt); err == nil {
 				return InstallResult{Path: path}, nil
 			} else {
 				fmt.Fprintf(log, "tunn.sh: launchd install failed (%v); using a background node\n", err)
@@ -170,6 +138,52 @@ func InstallDaemon(cfg Config, bin string) (InstallResult, error) {
 		fmt.Fprintf(log, "tunn.sh: no user service manager on %s; using a background node\n", goos)
 	}
 	return installDetached(cfg, bin, log)
+}
+
+// daemonSpec is the user service `tunn connect` installs: `tunn daemon --relay
+// … [--shell …]` with the installing user's TUNN_SSH / TUNN_CACHE / TUNN_STATE /
+// TUNN_DATA / PATH.
+//
+// The service manager starts it with a bare environment, so without SHELL the
+// node's userShell() falls back to /bin/sh: interactive logins lose ~/.zshrc /
+// ~/.bashrc and `--shell` PATH resolution. Carry the installing user's SHELL
+// through; omit it when unset so an install is byte-identical to before on
+// hosts (and tests) with no SHELL.
+func daemonSpec(cfg Config, bin string) usersvc.Spec {
+	env := map[string]string{
+		"TUNN_SSH":   strings.Join(cfg.SSH, " "),
+		"TUNN_CACHE": cfg.CacheDir,
+		"TUNN_STATE": cfg.StateDir,
+		"TUNN_DATA":  cfg.DataDir,
+		"PATH":       os.Getenv("PATH"),
+	}
+	if sh := os.Getenv("SHELL"); sh != "" {
+		env["SHELL"] = sh
+	}
+	return usersvc.Spec{
+		Description: "tunn (tunn.sh node)",
+		UnitName:    unitName,
+		LaunchLabel: launchLabel,
+		Argv:        daemonArgs(cfg, bin),
+		Env:         env,
+		LogPath:     daemonLogPath(cfg.StateDir),
+	}
+}
+
+// daemonInstallOptions is the install policy both platforms share: an unchanged
+// unit is left alone (the advertised re-install must not cycle a running node),
+// and a changed one is restarted by a detached child after restartDelaySeconds
+// — warned about first, since that child outlives the session `connect` runs in,
+// which is the session the node it restarts serves.
+func daemonInstallOptions(log io.Writer, reconnect string) usersvc.Options {
+	return usersvc.Options{
+		Run:           runService,
+		Log:           log,
+		KeepUnchanged: true,
+		Detach:        startDetached,
+		RestartDelay:  restartDelaySeconds,
+		Warn:          func() { warnRestart(log, reconnect) },
+	}
 }
 
 // installDetached is the fallback when no user service manager is available:
@@ -326,12 +340,6 @@ func readPID(path string) int {
 	return pid
 }
 
-// fileExists reports whether path names an existing file (or a symlink to one).
-func fileExists(path string) bool {
-	_, err := os.Stat(path)
-	return err == nil
-}
-
 // daemonRunning reports whether a node daemon currently holds the single
 // instance lock on pidFilePath(state). It probes with a non-blocking LOCK_EX:
 // the daemon's own lockDaemon holds the flock for its whole life, so a failed
@@ -343,7 +351,7 @@ func fileExists(path string) bool {
 // installed — it never creates daemon.pid, nor the state dir.
 func daemonRunning(state string) bool {
 	path := pidFilePath(state)
-	if !fileExists(path) {
+	if !usersvc.FileExists(path) {
 		return false
 	}
 	f, err := os.Open(path)
@@ -412,9 +420,9 @@ func Status(cfg Config) DaemonStatus {
 		Binary:   filepath.Join(cfg.CacheDir, "tunn"),
 	}
 	if home, err := userHomeDir(); err == nil && home != "" {
-		if p := filepath.Join(home, ".config", "systemd", "user", unitName+".service"); fileExists(p) {
+		if p := usersvc.UnitPath(home, unitName); usersvc.FileExists(p) {
 			st.Mode, st.UnitPath = "systemd", p
-		} else if p := filepath.Join(home, "Library", "LaunchAgents", launchLabel+".plist"); fileExists(p) {
+		} else if p := usersvc.PlistPath(home, launchLabel); usersvc.FileExists(p) {
 			st.Mode, st.UnitPath = "launchd", p
 		}
 	}
@@ -477,40 +485,19 @@ func Disconnect(cfg Config) ([]string, error) {
 	home, _ := userHomeDir()
 
 	if home != "" {
-		unitPath := filepath.Join(home, ".config", "systemd", "user", unitName+".service")
-		if fileExists(unitPath) {
-			if systemdReachable() {
-				if err := service("systemctl", "--user", "disable", "--now", unitName); err != nil {
-					return actions, err
-				}
-				actions = append(actions, "stopped and disabled "+unitName+".service")
-			}
-			if err := os.Remove(unitPath); err != nil && !os.IsNotExist(err) {
-				return actions, err
-			}
-			actions = append(actions, "removed "+unitPath)
-			if systemdReachable() {
-				if err := service("systemctl", "--user", "daemon-reload"); err != nil {
-					return actions, err
-				}
-				actions = append(actions, "reloaded the systemd user manager")
-			}
+		// Both supervisors are handled regardless of GOOS: an installation made
+		// on the other platform still has its artifact removed. internal/usersvc
+		// returns the actions it took, and none when nothing is installed.
+		got, err := usersvc.UninstallSystemd(home, unitName, runService)
+		if err != nil {
+			return append(actions, got...), err
 		}
-
-		plistPath := filepath.Join(home, "Library", "LaunchAgents", launchLabel+".plist")
-		if fileExists(plistPath) {
-			if launchdReachable() {
-				domain := fmt.Sprintf("gui/%d", os.Getuid())
-				if err := service("launchctl", "bootout", domain+"/"+launchLabel); err != nil {
-					return actions, err
-				}
-				actions = append(actions, "booted out "+domain+"/"+launchLabel)
-			}
-			if err := os.Remove(plistPath); err != nil && !os.IsNotExist(err) {
-				return actions, err
-			}
-			actions = append(actions, "removed "+plistPath)
+		actions = append(actions, got...)
+		got, err = usersvc.UninstallLaunchd(home, launchLabel, runService)
+		if err != nil {
+			return append(actions, got...), err
 		}
+		actions = append(actions, got...)
 	}
 
 	// Detached / still-running daemon: it holds no unit, so stop it directly.
@@ -555,199 +542,9 @@ func daemonArgs(cfg Config, bin string) []string {
 	return args
 }
 
-func installSystemd(args []string, env map[string]string, home, reconnect string, log io.Writer) (string, error) {
-	dir := filepath.Join(home, ".config", "systemd", "user")
-	if err := os.MkdirAll(dir, 0o755); err != nil {
-		return "", err
-	}
-	path := filepath.Join(dir, unitName+".service")
-	want := systemdUnit(args, env)
-	prev, rerr := os.ReadFile(path)
-	existed := rerr == nil
-	if existed && string(prev) == want {
-		fmt.Fprintln(log, "tunn.sh: unit unchanged; not restarting")
-		return path, nil
-	}
-	if err := os.WriteFile(path, []byte(want), 0o644); err != nil {
-		return "", err
-	}
-	if err := service("systemctl", "--user", "daemon-reload"); err != nil {
-		return path, err
-	}
-	if !existed {
-		// First install: nothing is running yet, so a synchronous start is safe.
-		return path, service("systemctl", "--user", "enable", "--now", unitName)
-	}
-	// The unit changed under a running node. Restarting it synchronously would
-	// stop the node that carries our own session before `connect` can return,
-	// so hand the restart to a detached child that outlives us.
-	warnRestart(log, reconnect)
-	return path, restartDetached("systemctl", "--user", "restart", unitName)
-}
-
-// systemdUnit renders the unit file. Environment keys are emitted in sorted
-// order so two installs with the same inputs produce a byte-identical unit —
-// the idempotency check compares raw bytes.
-func systemdUnit(args []string, env map[string]string) string {
-	var b strings.Builder
-	b.WriteString("[Unit]\nDescription=tunn (tunn.sh node)\nAfter=network-online.target\n\n[Service]\n")
-	for _, k := range sortedKeys(env) {
-		fmt.Fprintf(&b, "Environment=%s\n", systemdQuote(k+"="+env[k]))
-	}
-	q := make([]string, len(args))
-	for i, a := range args {
-		q[i] = systemdQuote(a)
-	}
-	// Restart=on-failure is the whole "keep the node up" policy: a tunnel that
-	// dies comes back, while a refusal (exit 0 — see cmd/tunn.runDaemon) does
-	// not, because there is nothing left to try. No RestartPreventExitStatus is
-	// needed, and launchd has no equivalent of it: KeepAlive{SuccessfulExit:
-	// false} reads the same way.
-	fmt.Fprintf(&b, "ExecStart=%s\nRestart=on-failure\nRestartSec=5\n", strings.Join(q, " "))
-	b.WriteString("\n[Install]\nWantedBy=default.target\n")
-	return b.String()
-}
-
-// systemdQuote double-quotes s for a unit file, escaping systemd's own
-// specifiers ("%") and variable expansion ("$") so values such as a --shell
-// command reach the process verbatim.
-func systemdQuote(s string) string {
-	q := fmt.Sprintf("%q", s)
-	q = strings.ReplaceAll(q, "%", "%%")
-	return strings.ReplaceAll(q, "$", "$$")
-}
-
-func installLaunchd(args []string, env map[string]string, home, state, reconnect string, log io.Writer) (string, error) {
-	dir := filepath.Join(home, "Library", "LaunchAgents")
-	if err := os.MkdirAll(dir, 0o755); err != nil {
-		return "", err
-	}
-	path := filepath.Join(dir, launchLabel+".plist")
-	want := launchdPlist(args, env, state)
-	prev, rerr := os.ReadFile(path)
-	existed := rerr == nil
-	if existed && string(prev) == want {
-		fmt.Fprintln(log, "tunn.sh: unit unchanged; not restarting")
-		return path, nil
-	}
-	if err := os.WriteFile(path, []byte(want), 0o644); err != nil {
-		return "", err
-	}
-	domain := fmt.Sprintf("gui/%d", os.Getuid())
-	if !existed {
-		// First install: nothing is loaded yet, so this synchronous
-		// bootout+bootstrap is safe.
-		return path, launchdBootstrap(domain, path)
-	}
-	// Changed while a node is running: bootout (which stops it, taking our own
-	// session with it), the bootstrap retry and the kickstart all have to
-	// happen in the detached child, not here.
-	warnRestart(log, reconnect)
-	return path, startDetached(launchdRestartScript(domain, path))
-}
-
-// launchdBootstrap loads the agent synchronously and waits until it is loaded.
-// It is only used for a first install, where no old instance exists to kill.
-func launchdBootstrap(domain, path string) error {
-	// bootout legitimately fails with "not found" on a first install, and the
-	// bootstrap below recreates the job regardless, so its error is not fatal.
-	_, _ = runService("launchctl", "bootout", domain+"/"+launchLabel)
-	// bootout returns before the old agent is gone; bootstrapping meanwhile
-	// fails with error 5 (and leaves no agent at all). Retry for a while.
-	var err error
-	for try := 0; ; try++ {
-		if err = service("launchctl", "bootstrap", domain, path); err == nil {
-			return nil
-		}
-		if try == 20 {
-			return err
-		}
-		time.Sleep(250 * time.Millisecond)
-	}
-}
-
-// launchdRestartScript is the detached shell line that reloads a changed plist
-// and restarts the agent: bootout unloads the old job (stopping the running
-// node), bootstrap re-registers the new plist, and kickstart -k brings the
-// agent back on it. Running it after restartDelaySeconds lets `connect` return
-// first.
-func launchdRestartScript(domain, path string) string {
-	label := shQuote(domain + "/" + launchLabel)
-	return fmt.Sprintf(`sleep %d
-launchctl bootout %s 2>/dev/null || true
-n=0
-while ! launchctl bootstrap %s %s; do
-  n=$((n + 1))
-  [ "$n" -ge 20 ] && break
-  sleep 0.25
-done
-launchctl kickstart -k %s
-`, restartDelaySeconds, label, shQuote(domain), shQuote(path), label)
-}
-
-// launchdPlist renders the agent plist. Environment keys are emitted in sorted
-// order so an unchanged install reproduces the file byte for byte.
-func launchdPlist(args []string, env map[string]string, state string) string {
-	x := html.EscapeString
-	var b strings.Builder
-	b.WriteString(`<?xml version="1.0" encoding="UTF-8"?>
-<!DOCTYPE plist PUBLIC "-//Apple//DTD PLIST 1.0//EN" "http://www.apple.com/DTDs/PropertyList-1.0.dtd">
-<plist version="1.0"><dict>
-  <key>Label</key><string>` + launchLabel + `</string>
-  <key>ProgramArguments</key><array>
-`)
-	for _, a := range args {
-		b.WriteString("    <string>" + x(a) + "</string>\n")
-	}
-	b.WriteString("  </array>\n  <key>EnvironmentVariables</key><dict>\n")
-	for _, k := range sortedKeys(env) {
-		b.WriteString("    <key>" + x(k) + "</key><string>" + x(env[k]) + "</string>\n")
-	}
-	logPath := filepath.Join(state, "daemon.log")
-	b.WriteString(`  </dict>
-  <key>RunAtLoad</key><true/>
-  <key>KeepAlive</key><dict><key>SuccessfulExit</key><false/></dict>
-  <key>ThrottleInterval</key><integer>10</integer>
-  <key>StandardOutPath</key><string>` + x(logPath) + `</string>
-  <key>StandardErrorPath</key><string>` + x(logPath) + `</string>
-</dict></plist>
-`)
-	return b.String()
-}
-
-// restartDetached schedules the service manager's own restart verb — not a raw
-// kill, which systemd would treat as a clean exit and refuse to revive
-// (Restart=on-failure) — after restartDelaySeconds, in its own session.
-func restartDetached(verb ...string) error {
-	quoted := make([]string, len(verb))
-	for i, w := range verb {
-		quoted[i] = shQuote(w)
-	}
-	return startDetached(fmt.Sprintf("sleep %d; %s", restartDelaySeconds, strings.Join(quoted, " ")))
-}
-
 // warnRestart tells a `| sh` user that the node serving their session is about
 // to go away and how to get back.
 func warnRestart(log io.Writer, reconnect string) {
 	fmt.Fprintf(log, "tunn.sh: this session is served by the node I'm about to restart.\n"+
 		"         it will drop in ~%ds — reconnect:  ssh %s+<node>\n", restartDelaySeconds, reconnect)
-}
-
-// service runs a service-manager verb and wraps a failure with the command and
-// its output.
-func service(name string, args ...string) error {
-	out, err := runService(name, args...)
-	if err != nil {
-		return fmt.Errorf("%s: %v: %s", strings.Join(append([]string{name}, args...), " "), err, out)
-	}
-	return nil
-}
-
-func sortedKeys(m map[string]string) []string {
-	keys := make([]string, 0, len(m))
-	for k := range m {
-		keys = append(keys, k)
-	}
-	sort.Strings(keys)
-	return keys
 }
