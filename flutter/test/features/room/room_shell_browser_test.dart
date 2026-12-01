@@ -311,8 +311,10 @@ void main() {
     await settle(tester);
     expect(tabBadge('1'), findsOneWidget);
 
-    // Leave the Browser: the room-level entry reports the live tab count.
-    await tester.tap(find.byTooltip('Room'));
+    // Leave the Browser with the system back (the header has no back button;
+    // on iOS this is the edge swipe): the room-level entry reports the live
+    // tab count.
+    await tester.binding.handlePopRoute();
     await settle(tester);
     expect(find.text('1 tab open'), findsOneWidget);
 

@@ -84,6 +84,81 @@ void main() {
       // An unparseable timestamp does not drop the bookmark.
       expect(loaded.last.createdAt.year, 1970);
     });
+
+    test('round-trip preserves the fullscreen flag and the icon', () async {
+      final repository = BrowserStorageRepository(store);
+      final saved = [
+        BrowserBookmark(
+          url: 'http://box.tunn:3000',
+          title: 'Box dev',
+          createdAt: DateTime.utc(2026, 1, 2),
+          standalone: true,
+          iconDataUrl: 'data:image/png;base64,AAAA',
+        ),
+        bookmark('http://grafana.tunn:8080', title: 'Grafana'),
+      ];
+
+      await repository.saveBookmarks(saved);
+      final loaded = await BrowserStorageRepository(store).loadBookmarks();
+
+      expect(loaded, saved);
+      expect(loaded.first.standalone, isTrue);
+      expect(loaded.first.iconDataUrl, 'data:image/png;base64,AAAA');
+      expect(loaded.last.standalone, isFalse);
+      expect(loaded.last.iconDataUrl, isNull);
+    });
+
+    test('an older bookmark without the newer fields loads unchanged', () async {
+      await store.write(
+        BrowserStorageRepository.bookmarksKey,
+        jsonEncode([
+          {
+            'url': 'http://a.tunn:3000',
+            'title': 'A',
+            'createdAt': '2026-01-02T00:00:00.000Z',
+          },
+          {
+            'url': 'http://b.tunn:3000',
+            'title': 'B',
+            'standalone': 'yes',
+            'iconDataUrl': 'https://b.tunn/favicon.ico',
+          },
+        ]),
+      );
+
+      final loaded = await BrowserStorageRepository(store).loadBookmarks();
+
+      expect(loaded.first.standalone, isFalse);
+      expect(loaded.first.iconDataUrl, isNull);
+      // Only a literal `true` is fullscreen, and only a `data:image/` icon is
+      // kept.
+      expect(loaded.last.standalone, isFalse);
+      expect(loaded.last.iconDataUrl, isNull);
+    });
+
+    test('copyWith replaces fields and keeps createdAt and the icon', () {
+      final original = BrowserBookmark(
+        url: 'http://a.tunn:3000',
+        title: 'A',
+        createdAt: DateTime.utc(2026, 1, 2),
+        iconDataUrl: 'data:image/png;base64,AAAA',
+      );
+
+      final edited = original.copyWith(
+        url: 'http://b.tunn:3000',
+        title: 'B',
+        standalone: true,
+      );
+
+      expect(edited.url, 'http://b.tunn:3000');
+      expect(edited.title, 'B');
+      expect(edited.standalone, isTrue);
+      expect(edited.createdAt, original.createdAt);
+      expect(edited.iconDataUrl, original.iconDataUrl);
+      expect(edited == original, isFalse);
+      expect(original.copyWith(), original);
+      expect(original.copyWith().hashCode, original.hashCode);
+    });
   });
 
   group('recents', () {
@@ -317,185 +392,23 @@ void main() {
     });
   });
 
-  group('apps', () {
-    WebAppEntry app(
-      String id, {
-      String? name,
-      String? startUrl,
-      String? iconDataUrl,
-      String? themeColor,
-      bool standalone = false,
-      DateTime? createdAt,
-    }) {
-      return WebAppEntry(
-        id: id,
-        name: name ?? id,
-        startUrl: startUrl ?? 'http://$id.tunn:3000',
-        iconDataUrl: iconDataUrl,
-        themeColor: themeColor,
-        standalone: standalone,
-        createdAt: createdAt ?? DateTime.utc(2026, 3, 4, 5, 6, 7),
-      );
-    }
-
-    test('round-trip preserves order, id and metadata', () async {
-      final repository = BrowserStorageRepository(store);
-      final saved = [
-        app(
-          'ovis',
-          name: 'Ovis',
-          startUrl: 'http://laptop.tunn:7317',
-          iconDataUrl: 'data:image/png;base64,AAAA',
-          themeColor: '#101014',
-          standalone: true,
-        ),
-        app('grafana', name: 'Grafana'),
-      ];
-
-      await repository.saveApps(saved);
-      final loaded = await BrowserStorageRepository(store).loadApps();
-
-      expect(loaded, saved);
-      expect(loaded.first.name, 'Ovis');
-      expect(loaded.first.themeColor, '#101014');
-      expect(loaded.first.standalone, isTrue);
-      expect(loaded.first.createdAt, DateTime.utc(2026, 3, 4, 5, 6, 7));
-    });
-
-    test('missing key loads an empty list', () async {
-      expect(await BrowserStorageRepository(store).loadApps(), isEmpty);
-    });
-
-    test('de-duplicates by id, keeping the first occurrence', () async {
-      await store.write(
-        BrowserStorageRepository.appsKey,
-        jsonEncode([
-          app('ovis', name: 'first').toJson(),
-          app('grafana').toJson(),
-          app('ovis', name: 'second').toJson(),
-        ]),
-      );
-
-      final loaded = await BrowserStorageRepository(store).loadApps();
-
-      expect(loaded.map((entry) => entry.id), ['ovis', 'grafana']);
-      expect(loaded.first.name, 'first');
-    });
-
-    test('skips malformed entries and defaults the missing fields', () async {
-      await store.write(
-        BrowserStorageRepository.appsKey,
-        jsonEncode([
-          {'id': 'no-url'},
-          {'startUrl': 'http://a.tunn:3000'},
-          'not a map',
-          {'id': 42, 'startUrl': 'http://a.tunn:3000'},
-          {
-            'id': 'grafana',
-            'startUrl': 'http://grafana.tunn:8080',
-            'createdAt': 'not-a-date',
-          },
-        ]),
-      );
-
-      final loaded = await BrowserStorageRepository(store).loadApps();
-
-      expect(loaded.map((entry) => entry.id), ['grafana']);
-      // An unnamed app labels itself with its start URL.
-      expect(loaded.single.name, 'http://grafana.tunn:8080');
-      expect(loaded.single.standalone, isFalse);
-      // An unparseable timestamp does not drop the app.
-      expect(loaded.single.createdAt.year, 1970);
-    });
-  });
-
-  group('DetectedWebAppManifest', () {
-    test('reads a well-formed payload', () {
-      final manifest = DetectedWebAppManifest.tryParse({
-        'name': 'Ovis',
-        'shortName': 'Ovis',
-        'startUrl': 'http://laptop.tunn:7317/',
-        'display': 'standalone',
-        'themeColor': '#101014',
-        'iconDataUrl': 'data:image/png;base64,AAAA',
-      });
-
-      expect(manifest, isNotNull);
-      expect(manifest!.name, 'Ovis');
-      expect(manifest.shortName, 'Ovis');
-      expect(manifest.startUrl, 'http://laptop.tunn:7317/');
-      expect(manifest.display, 'standalone');
-      expect(manifest.themeColor, '#101014');
-      expect(manifest.iconDataUrl, 'data:image/png;base64,AAAA');
-      expect(manifest.isStandalone, isTrue);
-    });
-
-    test('falls back through name, shortName and startUrl', () {
-      final shortNameOnly = DetectedWebAppManifest.tryParse({
-        'shortName': 'Grafana',
-        'startUrl': 'http://grafana.tunn:8080',
-      });
-      expect(shortNameOnly!.name, 'Grafana');
-
-      final bare = DetectedWebAppManifest.tryParse({
-        'startUrl': 'http://box.tunn:3000',
-      });
-      expect(bare!.name, 'http://box.tunn:3000');
-      expect(bare.shortName, isNull);
-      expect(bare.display, isNull);
-      expect(bare.iconDataUrl, isNull);
-      expect(bare.isStandalone, isFalse);
-    });
-
-    test('rejects a payload without a start URL or of the wrong shape', () {
-      expect(DetectedWebAppManifest.tryParse(null), isNull);
-      expect(DetectedWebAppManifest.tryParse('nope'), isNull);
-      expect(DetectedWebAppManifest.tryParse({'name': 'Ovis'}), isNull);
-      expect(DetectedWebAppManifest.tryParse({'startUrl': '  '}), isNull);
-      expect(DetectedWebAppManifest.tryParse({'startUrl': 42}), isNull);
-    });
-
-    test('value equality compares every field', () {
-      const a = DetectedWebAppManifest(
-        name: 'Ovis',
-        startUrl: 'http://laptop.tunn:7317',
-      );
-      const b = DetectedWebAppManifest(
-        name: 'Ovis',
-        startUrl: 'http://laptop.tunn:7317',
-      );
-      const other = DetectedWebAppManifest(
-        name: 'Ovis',
-        startUrl: 'http://laptop.tunn:7318',
-      );
-
-      expect(a, b);
-      expect(a.hashCode, b.hashCode);
-      expect(a, isNot(other));
-    });
-  });
-
   group('corrupt storage', () {
     test('unreadable JSON loads as empty lists', () async {
       final repository = BrowserStorageRepository(store);
       await store.write(BrowserStorageRepository.bookmarksKey, '{"oops":');
       await store.write(BrowserStorageRepository.recentsKey, 'not json at all');
-      await store.write(BrowserStorageRepository.appsKey, '{"oops":');
 
       expect(await repository.loadBookmarks(), isEmpty);
       expect(await repository.loadRecents(), isEmpty);
-      expect(await repository.loadApps(), isEmpty);
     });
 
     test('a JSON value of the wrong shape loads as empty', () async {
       final repository = BrowserStorageRepository(store);
       await store.write(BrowserStorageRepository.bookmarksKey, '{"a": 1}');
       await store.write(BrowserStorageRepository.recentsKey, '"plain"');
-      await store.write(BrowserStorageRepository.appsKey, '{"a": 1}');
 
       expect(await repository.loadBookmarks(), isEmpty);
       expect(await repository.loadRecents(), isEmpty);
-      expect(await repository.loadApps(), isEmpty);
     });
 
     test('an empty stored string loads as empty', () async {

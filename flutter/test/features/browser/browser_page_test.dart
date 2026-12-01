@@ -217,7 +217,7 @@ void main() {
     expect(find.textContaining('Nothing yet'), findsOneWidget);
   });
 
-  testWidgets('renaming a bookmark via the dialog updates the home tile',
+  testWidgets('the bookmark edit sheet edits name, URL and fullscreen',
       (tester) async {
     final storage = BrowserStorageRepository(MemoryKvStore());
     await storage.saveBookmarks([
@@ -235,33 +235,59 @@ void main() {
     await tester.pumpWidget(wrap(browserWorkspace, roomController));
     await tester.pumpAndSettle();
 
+    // The row shows the name over the display URL, with a tonal monogram (no
+    // icon was captured) and no fullscreen mark yet.
     expect(find.text('Vite App'), findsOneWidget);
-
-    await tester.tap(find.byTooltip('Rename bookmark'));
-    await tester.pumpAndSettle();
-
-    // The dialog is pre-filled with the current title, whole-selected.
-    expect(find.text('Rename bookmark'), findsOneWidget);
-    final field = find.descendant(
-      of: find.byType(AlertDialog),
-      matching: find.byType(TextField),
+    expect(find.text('box.tunn:3000'), findsOneWidget);
+    expect(find.byKey(const ValueKey('bookmark-monogram')), findsOneWidget);
+    expect(
+      find.byKey(const ValueKey('bookmark-fullscreen-http://box.tunn:3000')),
+      findsNothing,
     );
-    final controller = tester.widget<TextField>(field).controller!;
-    expect(controller.text, 'Vite App');
-    expect(controller.selection.textInside(controller.text), 'Vite App');
 
-    await tester.enterText(field, 'Laptop dev');
-    await tester.tap(find.text('Save'));
+    await tester.tap(find.byTooltip('Edit bookmark'));
     await tester.pumpAndSettle();
 
-    expect(browserWorkspace.bookmarks.single.title, 'Laptop dev');
+    // The sheet is prefilled with the bookmark's current values.
+    expect(find.text('Edit bookmark'), findsOneWidget);
+    String fieldText(String key) =>
+        tester.widget<TextField>(find.byKey(ValueKey(key))).controller!.text;
+    expect(fieldText('bookmark-edit-name'), 'Vite App');
+    expect(fieldText('bookmark-edit-url'), 'http://box.tunn:3000');
+    final fullscreen = find.byKey(const ValueKey('bookmark-edit-fullscreen'));
+    expect(tester.widget<SwitchListTile>(fullscreen).value, isFalse);
+    expect(find.text('Fullscreen'), findsOneWidget);
+
+    await tester.enterText(
+      find.byKey(const ValueKey('bookmark-edit-name')),
+      'Laptop dev',
+    );
+    await tester.enterText(
+      find.byKey(const ValueKey('bookmark-edit-url')),
+      'laptop.tunn:5173',
+    );
+    await tester.tap(fullscreen);
+    await tester.pumpAndSettle();
+    await tester.tap(find.byKey(const ValueKey('bookmark-edit-save')));
+    await tester.pumpAndSettle();
+
+    final edited = browserWorkspace.bookmarks.single;
+    expect(edited.title, 'Laptop dev');
+    expect(edited.url, 'http://laptop.tunn:5173');
+    expect(edited.standalone, isTrue);
     expect(find.text('Vite App'), findsNothing);
     expect(find.text('Laptop dev'), findsOneWidget);
-    expect((await storage.loadBookmarks()).single.title, 'Laptop dev');
+    expect(find.text('laptop.tunn:5173'), findsOneWidget);
+    // The row now carries the quiet fullscreen mark.
+    expect(
+      find.byKey(const ValueKey('bookmark-fullscreen-http://laptop.tunn:5173')),
+      findsOneWidget,
+    );
+    expect(find.byTooltip('Opens fullscreen'), findsOneWidget);
+    expect((await storage.loadBookmarks()).single, edited);
   });
 
-  testWidgets('the rename dialog can be cancelled, leaving the title alone',
-      (tester) async {
+  testWidgets('the bookmark edit sheet can be cancelled', (tester) async {
     final storage = BrowserStorageRepository(MemoryKvStore());
     await storage.saveBookmarks([
       BrowserBookmark(
@@ -278,13 +304,10 @@ void main() {
     await tester.pumpWidget(wrap(browserWorkspace, roomController));
     await tester.pumpAndSettle();
 
-    await tester.tap(find.byTooltip('Rename bookmark'));
+    await tester.tap(find.byTooltip('Edit bookmark'));
     await tester.pumpAndSettle();
     await tester.enterText(
-      find.descendant(
-        of: find.byType(AlertDialog),
-        matching: find.byType(TextField),
-      ),
+      find.byKey(const ValueKey('bookmark-edit-name')),
       'Changed',
     );
     await tester.tap(find.text('Cancel'));
@@ -1854,32 +1877,62 @@ void main() {
     );
     await tester.pumpAndSettle();
 
-    // Blurred: the room button, the star and the reload control are all up,
-    // squeezing the bar into the middle of the top bar.
-    expect(find.byTooltip('Room'), findsOneWidget);
+    // Blurred: the star and the reload control are up next to the bar, and
+    // there is no leading back button (leaving is the edge swipe).
+    expect(find.byTooltip('Room'), findsNothing);
     expect(find.byTooltip('Bookmark'), findsOneWidget);
     expect(find.byTooltip('Reload page'), findsOneWidget);
     expect(find.byKey(const ValueKey('address-cancel')), findsNothing);
-    final blurredWidth = tester.getSize(addressDisplay).width;
+    final blurredLeft = tester.getTopLeft(addressDisplay).dx;
 
     await focusAddress(tester);
 
-    // Focused: the peripheral chrome steps aside, Cancel takes the right edge,
-    // and the field gains the width the three controls used to occupy.
+    // Focused: the peripheral chrome steps aside and Cancel takes the right
+    // edge; the field keeps the bar's left inset and runs up to Cancel.
     expect(addressField, findsOneWidget);
     expect(find.byTooltip('Room'), findsNothing);
     expect(find.byTooltip('Bookmark'), findsNothing);
     expect(find.byTooltip('Reload page'), findsNothing);
-    expect(find.byKey(const ValueKey('address-cancel')), findsOneWidget);
-    expect(tester.getSize(addressField).width, greaterThan(blurredWidth));
+    final cancel = find.byKey(const ValueKey('address-cancel'));
+    expect(cancel, findsOneWidget);
+    expect(tester.getTopLeft(addressField).dx, blurredLeft);
+    expect(
+      tester.getTopLeft(cancel).dx - tester.getTopRight(addressField).dx,
+      lessThan(24),
+    );
 
     // Cancel blurs the bar and restores the full chrome.
     await tester.tap(find.byKey(const ValueKey('address-cancel')));
     await tester.pumpAndSettle();
     expect(addressField, findsNothing);
     expect(addressDisplay, findsOneWidget);
-    expect(find.byTooltip('Room'), findsOneWidget);
+    expect(find.byTooltip('Room'), findsNothing);
     expect(find.byTooltip('Bookmark'), findsOneWidget);
+  });
+
+  testWidgets('the header has no back button and the bar starts at the inset',
+      (tester) async {
+    final browserWorkspace = workspace();
+    await browserWorkspace.ensureProxy();
+    final roomController = await room(const []);
+
+    await tester.pumpWidget(
+      wrap(browserWorkspace, roomController, initialUrl: 'laptop.tunn:8080'),
+    );
+    await tester.pumpAndSettle();
+
+    final appBar = tester.widget<AppBar>(find.byType(AppBar));
+    expect(appBar.leading, isNull);
+    expect(appBar.automaticallyImplyLeading, isFalse);
+    expect(find.byIcon(Icons.arrow_back_rounded), findsNothing);
+    expect(find.byTooltip('Room'), findsNothing);
+    // The address bar takes the page's edge inset rather than the screen edge
+    // or a leading slot.
+    expect(tester.getTopLeft(addressDisplay).dx, greaterThanOrEqualTo(12));
+    expect(tester.getTopLeft(addressDisplay).dx, lessThan(40));
+    // The star and reload stay in the header.
+    expect(find.byTooltip('Bookmark'), findsOneWidget);
+    expect(find.byTooltip('Reload page'), findsOneWidget);
   });
 
   testWidgets('the tab switcher shows Start page, never about:blank',
@@ -2078,16 +2131,15 @@ void main() {
     expect(browserWorkspace.activeTab!.url, 'http://box.tunn:3000');
   });
 
-  testWidgets('the home shows an APPS grid and opens a saved App',
+  testWidgets('the home has no APPS and opens a bookmark with its fullscreen',
       (tester) async {
     final storage = BrowserStorageRepository(MemoryKvStore());
-    await storage.saveApps([
-      WebAppEntry(
-        id: 'ovis',
-        name: 'Ovis',
-        startUrl: 'http://laptop.tunn:7317',
-        standalone: true,
+    await storage.saveBookmarks([
+      BrowserBookmark(
+        url: 'http://laptop.tunn:7317',
+        title: 'Chat',
         createdAt: DateTime.utc(2026),
+        standalone: true,
       ),
     ]);
     final browserWorkspace = workspace(storage: storage);
@@ -2098,110 +2150,98 @@ void main() {
     await tester.pumpWidget(wrap(browserWorkspace, roomController));
     await tester.pumpAndSettle();
 
-    expect(find.text('APPS'), findsOneWidget);
-    expect(find.byKey(const ValueKey('home-apps-grid')), findsOneWidget);
-    expect(find.byKey(const ValueKey('app-tile-ovis')), findsOneWidget);
-    expect(find.text('Ovis'), findsOneWidget);
+    expect(find.text('APPS'), findsNothing);
+    expect(find.text('BOOKMARKS'), findsOneWidget);
+    expect(find.text('Chat'), findsOneWidget);
 
-    // Tapping the App navigates to its start URL and launches standalone.
-    await tester.tap(find.byKey(const ValueKey('app-tile-ovis')));
+    await tester.tap(find.text('Chat'));
+    await tester.pumpAndSettle();
+    factory.last.navigation.value =
+        navigationState(url: 'http://laptop.tunn:7317');
     await tester.pumpAndSettle();
 
     expect(factory.last.loads, ['http://laptop.tunn:7317']);
     expect(browserWorkspace.activeStandalone, isTrue);
-    expect(find.byKey(const ValueKey('standalone-pill')), findsOneWidget);
-  });
-
-  testWidgets('the page-actions Add App sheet is prefilled from the manifest',
-      (tester) async {
-    final browserWorkspace = workspace();
-    await browserWorkspace.ensureProxy();
-    final roomController = await room(const []);
-    await pumpLoadedPage(tester, browserWorkspace, roomController);
-
-    factory.last.emitDetectedManifest(
-      const DetectedWebAppManifest(
-        name: 'Ovis Dashboard',
-        shortName: 'Ovis',
-        startUrl: 'http://box.tunn:3000/ovis',
-        display: 'standalone',
-        themeColor: '#0f766e',
-      ),
-    );
-    await tester.pump();
-
-    await tester.tap(find.byTooltip('More'));
-    await tester.pumpAndSettle();
-
-    // The row is badged with the detected manifest's short name.
-    expect(find.text('Add App'), findsOneWidget);
-    expect(find.text('Detected: Ovis'), findsOneWidget);
-
-    await tester.tap(find.text('Add App'));
-    await tester.pumpAndSettle();
-
-    // The sheet is prefilled with the manifest's values.
-    String fieldText(String key) => tester
-        .widget<TextField>(find.byKey(ValueKey(key)))
-        .controller!
-        .text;
-    expect(fieldText('add-app-name'), 'Ovis');
-    expect(fieldText('add-app-url'), 'http://box.tunn:3000/ovis');
-    expect(
-      tester
-          .widget<SwitchListTile>(
-            find.byKey(const ValueKey('add-app-standalone')),
-          )
-          .value,
-      isTrue,
-    );
-
-    await tester.tap(find.byKey(const ValueKey('add-app-save')));
-    await tester.pumpAndSettle();
-
-    expect(browserWorkspace.apps, hasLength(1));
-    expect(browserWorkspace.apps.single.name, 'Ovis');
-    expect(browserWorkspace.apps.single.startUrl, 'http://box.tunn:3000/ovis');
-    expect(browserWorkspace.apps.single.standalone, isTrue);
-
-    // The current page now belongs to a saved App, so the row reads `App saved`.
-    await tester.tap(find.byTooltip('More'));
-    await tester.pumpAndSettle();
-    expect(find.text('App saved'), findsOneWidget);
-    expect(find.text('Add App'), findsNothing);
-  });
-
-  testWidgets('Standalone mode hides the chrome and keeps the exit pill',
-      (tester) async {
-    final browserWorkspace = workspace();
-    await browserWorkspace.ensureProxy();
-    final roomController = await room(const []);
-    await pumpLoadedPage(tester, browserWorkspace, roomController);
-
-    browserWorkspace.setStandalone(true);
-    await tester.pumpAndSettle();
-
-    // The whole browser chrome is gone; only the compact pill remains.
+    // Fullscreen hides only the header; the bottom toolbar stays.
     expect(find.byKey(const ValueKey('browser-top-chrome')), findsNothing);
-    expect(find.byKey(const ValueKey('browser-bottom-chrome')), findsNothing);
-    expect(find.byKey(const ValueKey('address-display')), findsNothing);
-    final pill = find.byKey(const ValueKey('standalone-pill'));
-    expect(pill, findsOneWidget);
-
-    // Reload works from the pill.
-    await tester.tap(find.byKey(const ValueKey('standalone-reload')));
-    await tester.pump();
-    expect(factory.last.reloads, 1);
-
-    // `Show browser bar` restores the chrome and drops the pill.
-    await tester.tap(find.byKey(const ValueKey('standalone-show-bars')));
-    await tester.pumpAndSettle();
-    expect(find.byKey(const ValueKey('standalone-pill')), findsNothing);
-    expect(find.byKey(const ValueKey('browser-top-chrome')), findsOneWidget);
     expect(find.byKey(const ValueKey('browser-bottom-chrome')), findsOneWidget);
+    expect(find.byKey(const ValueKey('standalone-pill')), findsNothing);
   });
 
-  testWidgets('the standalone pill can return to Home', (tester) async {
+  testWidgets('pinning captures the page favicon and the home row shows it',
+      (tester) async {
+    final storage = BrowserStorageRepository(MemoryKvStore());
+    final browserWorkspace = workspace(storage: storage);
+    await browserWorkspace.ensureProxy();
+    final roomController = await room(const []);
+    await pumpLoadedPage(tester, browserWorkspace, roomController);
+
+    factory.last.emitFavicon(_onePixelPng);
+    await tester.tap(find.byTooltip('Bookmark'));
+    await tester.pumpAndSettle();
+
+    final pinned = browserWorkspace.bookmarks.single;
+    expect(pinned.iconDataUrl, _onePixelPng);
+    expect(pinned.standalone, isFalse);
+    expect((await storage.loadBookmarks()).single.iconDataUrl, _onePixelPng);
+
+    await tester.tap(find.byKey(const ValueKey('browser-home-button')));
+    await tester.pumpAndSettle();
+    expect(find.byKey(const ValueKey('bookmark-favicon')), findsOneWidget);
+    expect(find.byKey(const ValueKey('bookmark-monogram')), findsNothing);
+  });
+
+  testWidgets('Fullscreen hides only the header; the bottom toolbar stays',
+      (tester) async {
+    final browserWorkspace = workspace();
+    await browserWorkspace.ensureProxy();
+    final roomController = await room(const []);
+    await pumpLoadedPage(tester, browserWorkspace, roomController);
+
+    final expandedBottom = tester
+        .getSize(find.byKey(const ValueKey('browser-bottom-chrome')))
+        .height;
+
+    // Entered from the More sheet's `Fullscreen` row.
+    await tester.tap(find.byTooltip('More'));
+    await tester.pumpAndSettle();
+    await tester.tap(find.text('Fullscreen'));
+    await tester.pumpAndSettle();
+
+    expect(browserWorkspace.activeStandalone, isTrue);
+    expect(find.byKey(const ValueKey('browser-top-chrome')), findsNothing);
+    expect(find.byKey(const ValueKey('address-display')), findsNothing);
+    expect(find.byKey(const ValueKey('standalone-pill')), findsNothing);
+    // All five toolbar slots stay, at full height.
+    expect(
+      tester.getSize(find.byKey(const ValueKey('browser-bottom-chrome'))).height,
+      expandedBottom,
+    );
+    expect(find.byTooltip('Back'), findsOneWidget);
+    expect(find.byTooltip('Forward'), findsOneWidget);
+    expect(find.byKey(const ValueKey('browser-home-button')), findsOneWidget);
+    expect(find.byTooltip('More'), findsOneWidget);
+
+    // Scrolling the page does not slide the toolbar away in this mode.
+    factory.last.emitChromeCollapsed(true);
+    await tester.pumpAndSettle();
+    expect(
+      tester.getSize(find.byKey(const ValueKey('browser-bottom-chrome'))).height,
+      expandedBottom,
+    );
+    expect(find.byKey(const ValueKey('chrome-reveal-strip')), findsNothing);
+
+    // `Exit fullscreen` in the same sheet brings the header back.
+    await tester.tap(find.byTooltip('More'));
+    await tester.pumpAndSettle();
+    await tester.tap(find.text('Exit fullscreen'));
+    await tester.pumpAndSettle();
+    expect(browserWorkspace.activeStandalone, isFalse);
+    expect(find.byKey(const ValueKey('browser-top-chrome')), findsOneWidget);
+  });
+
+  testWidgets('Home over a fullscreen tab shows the header again',
+      (tester) async {
     final browserWorkspace = workspace();
     await browserWorkspace.ensureProxy();
     final roomController = await room(const [
@@ -2211,19 +2251,18 @@ void main() {
 
     browserWorkspace.setStandalone(true);
     await tester.pumpAndSettle();
-    expect(find.byKey(const ValueKey('standalone-pill')), findsOneWidget);
+    expect(find.byKey(const ValueKey('browser-top-chrome')), findsNothing);
 
-    await tester.tap(find.byKey(const ValueKey('standalone-home')));
+    await tester.tap(find.byKey(const ValueKey('browser-home-button')));
     await tester.pumpAndSettle();
 
-    expect(find.byKey(const ValueKey('standalone-pill')), findsNothing);
-    expect(browserWorkspace.activeStandalone, isFalse);
     expect(find.text('NODES'), findsOneWidget);
+    expect(find.byKey(const ValueKey('browser-top-chrome')), findsOneWidget);
     expect(browserWorkspace.tabCount, 1);
   });
 
   testWidgets(
-    'initialShowHome lands on an opaque Home surface with tabs kept offstage',
+    'opens on the active tab; Home is an opaque surface over offstage tabs',
     (tester) async {
       final browserWorkspace = workspace();
       await browserWorkspace.ensureProxy();
@@ -2239,21 +2278,12 @@ void main() {
             workspace: browserWorkspace,
             roomController: roomController,
             palette: AppPalette.catppuccin,
-            initialShowHome: true,
           ),
         ),
       );
       await tester.pumpAndSettle();
 
-      // Home is showing over the live tab, painted on an opaque backdrop, and
-      // the tab IndexedStack is offstage so native WKWebViews cannot bleed
-      // through on iOS.
-      expect(find.text('NODES'), findsOneWidget);
-      final surface = tester.widget<ColoredBox>(
-        find.byKey(const ValueKey('browser-home-surface')),
-      );
-      expect(surface.color.a, 1.0);
-      final offstage = tester.widget<Offstage>(
+      Offstage tabsOffstage() => tester.widget<Offstage>(
         find
             .ancestor(
               of: find.byType(IndexedStack, skipOffstage: false),
@@ -2261,22 +2291,39 @@ void main() {
             )
             .first,
       );
-      expect(offstage.offstage, isTrue);
+
+      // Entering the Browser with a tab open lands straight on that tab.
+      expect(find.text('NODES'), findsNothing);
+      expect(
+        find.byKey(const ValueKey('browser-home-surface')),
+        findsNothing,
+      );
+      expect(tabsOffstage().offstage, isFalse);
       expect(browserWorkspace.tabCount, 1);
 
-      // Tapping Home toggles back to the live tab and brings it onstage.
+      // The bottom Home button reaches Home: painted on an opaque backdrop,
+      // with the tab IndexedStack offstage so native WKWebViews cannot bleed
+      // through on iOS.
+      await tester.tap(find.byKey(const ValueKey('browser-home-button')));
+      await tester.pumpAndSettle();
+      expect(find.text('NODES'), findsOneWidget);
+      final surface = tester.widget<ColoredBox>(
+        find.byKey(const ValueKey('browser-home-surface')),
+      );
+      expect(surface.color.a, 1.0);
+      expect(tabsOffstage().offstage, isTrue);
+      expect(browserWorkspace.tabCount, 1);
+
+      // Tapping Home again toggles back to the live tab.
       await tester.tap(find.byKey(const ValueKey('browser-home-button')));
       await tester.pumpAndSettle();
       expect(find.text('NODES'), findsNothing);
-      final onstage = tester.widget<Offstage>(
-        find
-            .ancestor(
-              of: find.byType(IndexedStack),
-              matching: find.byType(Offstage),
-            )
-            .first,
-      );
-      expect(onstage.offstage, isFalse);
+      expect(tabsOffstage().offstage, isFalse);
     },
   );
 }
+
+/// A valid 1×1 PNG as a `data:` URI, standing in for a captured favicon.
+const String _onePixelPng =
+    'data:image/png;base64,iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAYAAAAfFcSJAAAADUlE'
+    'QVR42mNk+M9QDwADhgGAWjR9awAAAABJRU5ErkJggg==';

@@ -17,12 +17,13 @@ import 'package:flutter/services.dart';
 /// The ports offered as one-tap chips when launching a node's dev server.
 const List<int> defaultBrowserPorts = <int>[3000, 5173, 8000, 8080];
 
-/// The room-wide Browser: a back-to-room button, an editable address bar with
-/// submit-on-Enter, a thin progress line, back/forward controls, a bookmark
-/// star, a tab switcher, a room-node `.tunn` quick launcher, an empty home
-/// state with the pinned bookmarks, the online nodes and the recent URLs (each
-/// removable), an error overlay with Retry, and one native `WKWebView` per open
-/// tab, each routed through the room's SOCKS5 proxy.
+/// The room-wide Browser: an editable address bar with submit-on-Enter, a thin
+/// progress line, back/forward controls, a bookmark star, a tab switcher, a
+/// room-node `.tunn` quick launcher, an empty home state with the pinned
+/// bookmarks, the online nodes and the recent URLs (each removable), an error
+/// overlay with Retry, and one native `WKWebView` per open tab, each routed
+/// through the room's SOCKS5 proxy. Leaving for the Room is the system
+/// back gesture (the iOS edge swipe); the header has no back button.
 ///
 /// Every tab's view stays mounted (in an [IndexedStack]) so switching tabs — or
 /// leaving the page and coming back — never recreates the `WKWebView`s. The
@@ -34,7 +35,6 @@ class BrowserPage extends StatefulWidget {
     required this.roomController,
     required this.palette,
     this.initialUrl,
-    this.initialShowHome = false,
     this.quickPorts = defaultBrowserPorts,
     super.key,
   });
@@ -52,12 +52,6 @@ class BrowserPage extends StatefulWidget {
   /// A URL to open as soon as the page appears, or null for the empty home
   /// state.
   final String? initialUrl;
-
-  /// Whether to land on the Home / Launcher overlay when entering the Browser
-  /// even if tabs are already open (used by the Room's Browser card so saved
-  /// Apps, Bookmarks, Nodes and Recent are immediately reachable; ignored when
-  /// [initialUrl] is provided).
-  final bool initialShowHome;
 
   /// The one-tap ports offered in the node launcher.
   final List<int> quickPorts;
@@ -132,11 +126,14 @@ class _BrowserPageState extends State<BrowserPage>
 
   /// Whether the Browser Home / Launcher is showing over the active tab. The
   /// bottom bar's `Home` button toggles it — it never touches the tabs, so
-  /// reaching Home (Apps / Bookmarks / Nodes / Recent) costs no extra blank tab
-  /// and toggling back returns to the page the user was on. Opening any saved
-  /// App, bookmark, node or recent from Home clears it, so the navigation lands
-  /// straight on the page.
-  late bool _homeVisible = widget.initialShowHome && widget.initialUrl == null;
+  /// reaching Home (Bookmarks / Nodes / Recent) costs no extra blank tab and
+  /// toggling back returns to the page the user was on. Opening any bookmark,
+  /// node or recent from Home clears it, so the navigation lands straight on
+  /// the page.
+  ///
+  /// The Browser always opens on the active tab's page; with no tab open the
+  /// Home surface shows on its own (see [_homeShowing]).
+  bool _homeVisible = false;
 
   /// Drops the ids of tabs that are no longer open.
   void _pruneMountedTabs(List<BrowserTab> tabs) {
@@ -313,6 +310,7 @@ class _BrowserPageState extends State<BrowserPage>
         !_homeShowing &&
         !_addressEditing &&
         !_findVisible &&
+        !_standaloneActive &&
         workspace.status == BrowserProxyStatus.ready;
   }
 
@@ -368,7 +366,7 @@ class _BrowserPageState extends State<BrowserPage>
     _syncChrome();
   }
 
-  /// Leaves the Home overlay (opening an App, bookmark, node or recent, or
+  /// Leaves the Home overlay (opening a bookmark, node or recent, or
   /// submitting an address), so the navigation is visible at once. A no-op when
   /// Home is not showing.
   void _exitHome() {
@@ -379,9 +377,10 @@ class _BrowserPageState extends State<BrowserPage>
     _syncChrome();
   }
 
-  /// Whether the active tab is a Standalone full-screen app right now, so the
-  /// chrome is hidden and only the compact control pill shows. Never while Home
-  /// is on screen or an overlay (find / address edit) is up.
+  /// Whether the active tab is in fullscreen (standalone) mode right now, so
+  /// the browser header is hidden while the bottom toolbar stays put (it never
+  /// collapses in this mode). Never while Home is on screen or an overlay
+  /// (find / address edit) is up.
   bool get _standaloneActive {
     final workspace = widget.workspace;
     return workspace.activeStandalone &&
@@ -446,7 +445,8 @@ class _BrowserPageState extends State<BrowserPage>
 
   /// Opens the [suggestion] the user tapped in the address bar's dropdown: a
   /// node suggestion opens that node's port picker, while a bookmark or recent
-  /// navigates the active tab to its URL. Either way the bar is left unfocused,
+  /// navigates the active tab to its URL (a bookmark with its fullscreen
+  /// setting). Either way the bar is left unfocused,
   /// which dismisses the dropdown.
   void _selectSuggestion(BrowserAddressSuggestion suggestion) {
     final node = suggestion.node;
@@ -455,6 +455,16 @@ class _BrowserPageState extends State<BrowserPage>
       _addressFocus.unfocus();
       unawaited(_launchNode(node));
       return;
+    }
+    if (suggestion.kind == BrowserSuggestionKind.bookmark) {
+      final bookmark = _bookmarkFor(suggestion.url);
+      if (bookmark != null) {
+        // A bookmark opens with its fullscreen setting, wherever it is picked.
+        _addressController.text = suggestion.url;
+        _addressFocus.unfocus();
+        _openBookmark(bookmark);
+        return;
+      }
     }
     _submit(suggestion.url);
   }
@@ -531,8 +541,6 @@ class _BrowserPageState extends State<BrowserPage>
         pageZoom: workspace.pageZoom,
         canZoomIn: workspace.hasPage && workspace.canZoomIn,
         canZoomOut: workspace.hasPage && workspace.canZoomOut,
-        detectedManifest: workspace.detectedManifest,
-        savedApp: workspace.findAppForUrl(workspace.url),
         standalone: workspace.activeStandalone,
         pageTitle: workspace.hasPage ? workspace.title : '',
         pageUrl: workspace.hasPage ? workspace.url : '',
@@ -542,8 +550,6 @@ class _BrowserPageState extends State<BrowserPage>
       return;
     }
     switch (action) {
-      case _PageAction.addApp:
-        await _addOrEditApp(workspace);
       case _PageAction.toggleStandalone:
         workspace.setStandalone(!workspace.activeStandalone);
         _syncChrome();
@@ -561,66 +567,6 @@ class _BrowserPageState extends State<BrowserPage>
       case _PageAction.clearSiteData:
         await _confirmClearSiteData();
     }
-  }
-
-  /// Opens the `Add App` / `Edit App` sheet and saves the result.
-  ///
-  /// The sheet is prefilled from the already-saved app when the current URL
-  /// belongs to one; otherwise from the page's detected Web App Manifest (its
-  /// `short_name`/`name`, `start_url`, icon and display mode), falling back to
-  /// the page title and URL for a plain webpage. Saving adds the new App — or
-  /// updates the saved one in place — and confirms it with a SnackBar.
-  Future<void> _addOrEditApp(BrowserWorkspaceController workspace) async {
-    final existing = workspace.findAppForUrl(workspace.url);
-    final manifest = workspace.detectedManifest;
-    final fallbackName = workspace.title.isNotEmpty
-        ? workspace.title
-        : formatBrowserDisplayUrl(workspace.url);
-    final draft = await showModalBottomSheet<_AppDraft>(
-      context: context,
-      showDragHandle: true,
-      isScrollControlled: true,
-      builder: (context) => Padding(
-        padding: EdgeInsets.only(
-          bottom: MediaQuery.viewInsetsOf(context).bottom,
-        ),
-        child: _AddAppSheet(
-          editing: existing != null,
-          initialName:
-              existing?.name ??
-              manifest?.shortName ??
-              manifest?.name ??
-              fallbackName,
-          initialUrl:
-              existing?.startUrl ?? manifest?.startUrl ?? workspace.url,
-          initialStandalone:
-              existing?.standalone ?? manifest?.isStandalone ?? true,
-          iconDataUrl: existing?.iconDataUrl ?? manifest?.iconDataUrl,
-          themeColor: existing?.themeColor ?? manifest?.themeColor,
-        ),
-      ),
-    );
-    if (!mounted || draft == null) {
-      return;
-    }
-    final app = WebAppEntry(
-      id: existing?.id ?? 'app-${DateTime.now().microsecondsSinceEpoch}',
-      name: draft.name,
-      startUrl: draft.startUrl,
-      iconDataUrl: existing?.iconDataUrl ?? manifest?.iconDataUrl,
-      themeColor: existing?.themeColor ?? manifest?.themeColor,
-      standalone: draft.standalone,
-      createdAt: existing?.createdAt ?? DateTime.now(),
-    );
-    if (existing != null) {
-      await workspace.updateApp(app);
-    } else {
-      await workspace.addApp(app);
-    }
-    if (!mounted) {
-      return;
-    }
-    _showSnackBar(existing != null ? 'App updated' : 'App added');
   }
 
   void _showSnackBar(String message) {
@@ -662,19 +608,30 @@ class _BrowserPageState extends State<BrowserPage>
     _showSnackBar('Site data cleared');
   }
 
-  /// Opens the Rename bookmark dialog for [bookmark] and, when the user saves a
-  /// new title, renames the bookmark in place. A cancelled dialog (or one that
-  /// returns no title) leaves the bookmark alone.
-  Future<void> _renameBookmark(BrowserBookmark bookmark) async {
-    final newTitle = await showDialog<String>(
+  /// Opens the bookmark edit sheet for [bookmark] (name, URL, fullscreen) and
+  /// writes the edited values back in place. A cancelled sheet leaves the
+  /// bookmark alone.
+  Future<void> _editBookmark(BrowserBookmark bookmark) async {
+    final draft = await showModalBottomSheet<_BookmarkDraft>(
       context: context,
-      builder: (context) =>
-          _RenameBookmarkDialog(initialTitle: bookmark.title),
+      showDragHandle: true,
+      isScrollControlled: true,
+      builder: (context) => Padding(
+        padding: EdgeInsets.only(
+          bottom: MediaQuery.viewInsetsOf(context).bottom,
+        ),
+        child: _BookmarkEditSheet(bookmark: bookmark),
+      ),
     );
-    if (!mounted || newTitle == null) {
+    if (!mounted || draft == null) {
       return;
     }
-    await widget.workspace.renameBookmark(bookmark.url, newTitle);
+    await widget.workspace.updateBookmark(
+      bookmark.url,
+      title: draft.name,
+      newUrl: draft.url,
+      standalone: draft.standalone,
+    );
   }
 
   /// Reveals the inline find bar over the active page and focuses its field.
@@ -743,9 +700,8 @@ class _BrowserPageState extends State<BrowserPage>
         return ListenableBuilder(
           listenable: workspace,
           builder: (context, _) {
-            // A Standalone web app drops the whole browser chrome so the view
-            // fills the safe-area viewport; a compact floating pill keeps the
-            // app escapable.
+            // A fullscreen (standalone) tab drops only the browser header; the
+            // bottom toolbar stays fully shown so the tab is never a dead end.
             final standalone = _standaloneActive;
             return Scaffold(
               appBar: standalone
@@ -774,52 +730,22 @@ class _BrowserPageState extends State<BrowserPage>
                             child: _ChromeRevealStrip(onTap: _expandChrome),
                           ),
                         ),
-                      if (standalone)
-                        Positioned(
-                          left: 0,
-                          right: 0,
-                          bottom: 0,
-                          child: Center(
-                            child: _StandalonePill(
-                              onHome: _standaloneHome,
-                              onReload: () => unawaited(_reloadActive()),
-                              onShowBars: _showBrowserBars,
-                            ),
-                          ),
-                        ),
                     ],
                   ),
                 ),
               ),
-              bottomNavigationBar: standalone
-                  ? null
-                  : _chromeBottomBar(
-                      ListenableBuilder(
-                        listenable: workspace,
-                        builder: (context, _) => _toolbar(context),
-                      ),
-                      size,
-                    ),
+              bottomNavigationBar: _chromeBottomBar(
+                ListenableBuilder(
+                  listenable: workspace,
+                  builder: (context, _) => _toolbar(context),
+                ),
+                standalone ? 1.0 : size,
+              ),
             );
           },
         );
       },
     );
-  }
-
-  /// Leaves Standalone mode and brings the Browser Home / Launcher back, the
-  /// pill's `Home` action.
-  void _standaloneHome() {
-    widget.workspace.setStandalone(false);
-    setState(() => _homeVisible = true);
-    _syncChrome();
-  }
-
-  /// Leaves Standalone mode but keeps the current page, restoring the browser
-  /// bars, the pill's `Show browser bar` action.
-  void _showBrowserBars() {
-    widget.workspace.setStandalone(false);
-    _syncChrome();
   }
 
   /// The top chrome, clipped to [size] (1.0 expanded, 0.0 hidden) so scrolling
@@ -863,23 +789,16 @@ class _BrowserPageState extends State<BrowserPage>
 
   Widget _appBar(BuildContext context, BrowserWorkspaceController workspace) {
     // While the address bar is focused the surrounding chrome collapses: the
-    // room button, the bookmark star and the reload control all step aside so
+    // bookmark star and the reload control step aside so
     // the URL field can span the whole top bar, with a compact `Cancel` on the
     // right (the iOS editing layout). This also stops the field from being
     // squeezed into a handful of points while the selection handles are up.
     final editing = _addressEditing;
     return AppBar(
+        // No leading button: leaving for the Room is the iOS edge swipe, so
+        // the address bar starts at the page's edge inset.
         automaticallyImplyLeading: false,
-        leading: editing
-            ? null
-            : IconButton(
-                tooltip: 'Room',
-                icon: const Icon(Icons.arrow_back_rounded),
-                onPressed: () => Navigator.of(context).maybePop(),
-              ),
-        // Editing drops the leading Room button, so the field takes the
-        // page's edge inset instead of running into the screen edge.
-        titleSpacing: editing ? TunnSpace.md : 0,
+        titleSpacing: TunnSpace.md,
         title: ListenableBuilder(
           listenable: workspace,
           builder: (context, _) => _AddressBar(
@@ -936,6 +855,7 @@ class _BrowserPageState extends State<BrowserPage>
                               workspace.toggleBookmark(
                                 url: url,
                                 title: workspace.title,
+                                iconDataUrl: workspace.activeTab?.favicon,
                               ),
                             )
                           : null,
@@ -1129,7 +1049,6 @@ class _BrowserPageState extends State<BrowserPage>
   Widget _home(BuildContext context) {
     final theme = Theme.of(context);
     final nodes = _onlineNodes;
-    final apps = widget.workspace.apps;
     final bookmarks = widget.workspace.bookmarks;
     final recents = widget.workspace.recentUrls;
     final muted = theme.colorScheme.onSurfaceVariant;
@@ -1166,17 +1085,6 @@ class _BrowserPageState extends State<BrowserPage>
           TunnSpace.xxl,
         ),
         children: [
-          if (apps.isNotEmpty)
-            ...section(
-              label: 'Apps',
-              rows: [
-                _AppsGrid(
-                  apps: apps,
-                  onOpen: _openAppFromHome,
-                  onLongPress: (app) => unawaited(_showAppActions(app)),
-                ),
-              ],
-            ),
           if (bookmarks.isNotEmpty)
             ...section(
               label: 'Bookmarks',
@@ -1184,8 +1092,8 @@ class _BrowserPageState extends State<BrowserPage>
                 for (final bookmark in bookmarks)
                   _BookmarkTile(
                     bookmark: bookmark,
-                    onTap: () => _openUrlFromHome(bookmark.url),
-                    onRename: () => unawaited(_renameBookmark(bookmark)),
+                    onTap: () => _openBookmark(bookmark),
+                    onEdit: () => unawaited(_editBookmark(bookmark)),
                     onRemove: () => unawaited(
                       widget.workspace.removeBookmark(bookmark.url),
                     ),
@@ -1251,72 +1159,22 @@ class _BrowserPageState extends State<BrowserPage>
     unawaited(widget.workspace.openUrl(url));
   }
 
-  /// Opens the saved [app] from the Home overlay, honouring its Standalone
-  /// flag, and leaves Home so the app lands full-screen when it asked for it.
-  void _openAppFromHome(WebAppEntry app) {
+  /// Opens [bookmark] — from Home or the address-bar suggestions — with its
+  /// fullscreen setting applied to the tab, leaving Home first so the
+  /// navigation is visible at once.
+  void _openBookmark(BrowserBookmark bookmark) {
     _exitHome();
-    unawaited(widget.workspace.openApp(app));
+    unawaited(widget.workspace.openBookmark(bookmark));
   }
 
-  /// The long-press actions for a saved App tile: `Open`, `Edit` (the Add App
-  /// sheet, prefilled) and `Remove`.
-  Future<void> _showAppActions(WebAppEntry app) async {
-    final action = await showModalBottomSheet<_AppAction>(
-      context: context,
-      showDragHandle: true,
-      builder: (context) => _AppActionsSheet(app: app),
-    );
-    if (!mounted || action == null) {
-      return;
+  /// The pinned bookmark for [url], or null.
+  BrowserBookmark? _bookmarkFor(String url) {
+    for (final bookmark in widget.workspace.bookmarks) {
+      if (bookmark.url == url) {
+        return bookmark;
+      }
     }
-    switch (action) {
-      case _AppAction.open:
-        _openAppFromHome(app);
-      case _AppAction.edit:
-        await _editApp(app);
-      case _AppAction.remove:
-        await widget.workspace.removeApp(app.id);
-        if (mounted) {
-          _showSnackBar('${app.name} removed');
-        }
-    }
-  }
-
-  /// Opens the Add App sheet prefilled from the saved [app] and writes the
-  /// edited values back, keeping its id and slot.
-  Future<void> _editApp(WebAppEntry app) async {
-    final draft = await showModalBottomSheet<_AppDraft>(
-      context: context,
-      showDragHandle: true,
-      isScrollControlled: true,
-      builder: (context) => Padding(
-        padding: EdgeInsets.only(
-          bottom: MediaQuery.viewInsetsOf(context).bottom,
-        ),
-        child: _AddAppSheet(
-          editing: true,
-          initialName: app.name,
-          initialUrl: app.startUrl,
-          initialStandalone: app.standalone,
-          iconDataUrl: app.iconDataUrl,
-          themeColor: app.themeColor,
-        ),
-      ),
-    );
-    if (!mounted || draft == null) {
-      return;
-    }
-    await widget.workspace.updateApp(
-      WebAppEntry(
-        id: app.id,
-        name: draft.name,
-        startUrl: draft.startUrl,
-        iconDataUrl: app.iconDataUrl,
-        themeColor: app.themeColor,
-        standalone: draft.standalone,
-        createdAt: app.createdAt,
-      ),
-    );
+    return null;
   }
 
   Widget _tabView(BrowserTab tab, TunnSocksEndpoint? endpoint) {
@@ -1400,7 +1258,6 @@ class _BrowserPageState extends State<BrowserPage>
 
 /// The actions the page-actions (`⋮`) sheet can pop.
 enum _PageAction {
-  addApp,
   toggleStandalone,
   copyUrl,
   findInPage,
@@ -1410,9 +1267,9 @@ enum _PageAction {
   clearSiteData,
 }
 
-/// The compact `⋮` page-actions sheet: add / edit the page's saved App, toggle
-/// Standalone full-screen mode, copy the current URL, find in page, step the
-/// page zoom up / down / back to 100%, or clear the site data. Each tile pops
+/// The compact `⋮` page-actions sheet: copy the current URL, find in page,
+/// step the page zoom up / down / back to 100%, enter or leave fullscreen, or
+/// clear the site data. Each tile pops
 /// its [_PageAction] (or is disabled when the page has nothing to act on).
 class _PageActionsSheet extends StatelessWidget {
   const _PageActionsSheet({
@@ -1421,8 +1278,6 @@ class _PageActionsSheet extends StatelessWidget {
     required this.pageZoom,
     required this.canZoomIn,
     required this.canZoomOut,
-    required this.detectedManifest,
-    required this.savedApp,
     required this.standalone,
     required this.pageTitle,
     required this.pageUrl,
@@ -1446,30 +1301,14 @@ class _PageActionsSheet extends StatelessWidget {
   final bool canZoomIn;
   final bool canZoomOut;
 
-  /// The manifest the current page declared, or null — badges the `Add App`
-  /// row and prefills the save sheet.
-  final DetectedWebAppManifest? detectedManifest;
-
-  /// The saved App the current URL already belongs to, or null — swaps the
-  /// `Add App` row for `App saved`.
-  final WebAppEntry? savedApp;
-
-  /// Whether the active tab is already in Standalone full-screen mode.
+  /// Whether the active tab is already in fullscreen (standalone) mode.
   final bool standalone;
-
-  /// The label the detected manifest offers for the `Add App` row, preferring
-  /// its `short_name`.
-  String get _manifestLabel =>
-      detectedManifest?.shortName ?? detectedManifest?.name ?? '';
 
   /// The zoom rendered as a whole percent, e.g. `100%`.
   String get _zoomLabel => '${(pageZoom * 100).round()}%';
 
   @override
   Widget build(BuildContext context) {
-    final theme = Theme.of(context);
-    final accent = theme.colorScheme.primary;
-    final saved = savedApp;
     final pageLabel = pageTitle.isNotEmpty
         ? pageTitle
         : (browserHostOf(pageUrl) ?? 'No page open');
@@ -1481,35 +1320,6 @@ class _PageActionsSheet extends StatelessWidget {
           title: pageLabel,
           subtitle: pageUrl.isEmpty ? null : formatBrowserDisplayUrl(pageUrl),
         ),
-        // The `Add App` / `App saved` row leads the sheet: a page that declared
-        // a manifest is badged with its name, so it is the obvious one-tap
-        // action.
-        _SheetActionTile(
-          key: const ValueKey('page-action-add-app'),
-          enabled: canUsePage,
-          icon: saved != null
-              ? Icons.check_circle_rounded
-              : Icons.add_to_home_screen_rounded,
-          iconColor: saved != null ? accent : null,
-          label: saved != null ? 'App saved' : 'Add App',
-          subtitle: saved != null
-              ? Text(saved.name, maxLines: 1, overflow: TextOverflow.ellipsis)
-              : detectedManifest != null
-              ? Text(
-                  'Detected: $_manifestLabel',
-                  maxLines: 1,
-                  overflow: TextOverflow.ellipsis,
-                  style: theme.textTheme.bodySmall?.copyWith(color: accent),
-                )
-              : null,
-          trailing: detectedManifest != null && saved == null
-              ? Icon(Icons.auto_awesome_rounded, size: 18, color: accent)
-              : null,
-          onTap: canUsePage
-              ? () => Navigator.of(context).pop(_PageAction.addApp)
-              : null,
-        ),
-        const _SheetDivider(key: ValueKey('page-actions-app-divider')),
         _SheetActionTile(
           enabled: canUsePage,
           icon: Icons.link_rounded,
@@ -1549,7 +1359,7 @@ class _PageActionsSheet extends StatelessWidget {
           icon: standalone
               ? Icons.fullscreen_exit_rounded
               : Icons.fullscreen_rounded,
-          label: standalone ? 'Exit standalone mode' : 'Standalone full-screen',
+          label: standalone ? 'Exit fullscreen' : 'Fullscreen',
           onTap: canUsePage
               ? () => Navigator.of(context).pop(_PageAction.toggleStandalone)
               : null,
@@ -1749,8 +1559,8 @@ class _SheetHeader extends StatelessWidget {
   }
 }
 
-/// One action row in a browser sheet: a muted 22pt glyph, a 15pt label, an
-/// optional subtitle and trailing widget, at one row height. [destructive]
+/// One action row in a browser sheet: a muted 22pt glyph, a 15pt label and an
+/// optional trailing widget, at one row height. [destructive]
 /// tints the glyph and label with the danger colour.
 class _SheetActionTile extends StatelessWidget {
   const _SheetActionTile({
@@ -1758,8 +1568,6 @@ class _SheetActionTile extends StatelessWidget {
     required this.label,
     required this.onTap,
     this.enabled = true,
-    this.iconColor,
-    this.subtitle,
     this.trailing,
     this.destructive = false,
     this.labelKey,
@@ -1770,8 +1578,6 @@ class _SheetActionTile extends StatelessWidget {
   final String label;
   final VoidCallback? onTap;
   final bool enabled;
-  final Color? iconColor;
-  final Widget? subtitle;
   final Widget? trailing;
   final bool destructive;
   final Key? labelKey;
@@ -1790,7 +1596,7 @@ class _SheetActionTile extends StatelessWidget {
       leading: Icon(
         icon,
         size: 22,
-        color: destructive ? danger : (iconColor ?? scheme.onSurfaceVariant),
+        color: destructive ? danger : scheme.onSurfaceVariant,
       ),
       title: Text(
         label,
@@ -1800,14 +1606,6 @@ class _SheetActionTile extends StatelessWidget {
           color: destructive ? danger : null,
         ),
       ),
-      subtitle: subtitle == null
-          ? null
-          : DefaultTextStyle.merge(
-              style: theme.textTheme.bodySmall?.copyWith(
-                color: scheme.onSurfaceVariant,
-              ),
-              child: subtitle!,
-            ),
       trailing: trailing,
       onTap: onTap,
     );
@@ -2615,24 +2413,27 @@ class _NodeLaunchTile extends StatelessWidget {
   }
 }
 
-/// One pinned bookmark in the home state: its title and host, tap to open,
-/// swipe left or tap the filled star (the same star as the AppBar's) to unpin.
+/// One pinned bookmark in the home state: its icon (the captured favicon or a
+/// tonal monogram), its name over the display URL, and a quiet fullscreen mark
+/// when it opens fullscreen. Tap to open, the pencil to edit (name / URL /
+/// fullscreen), swipe left or tap the filled star (the same star as the
+/// header's) to unpin.
 class _BookmarkTile extends StatelessWidget {
   const _BookmarkTile({
     required this.bookmark,
     required this.onTap,
-    required this.onRename,
+    required this.onEdit,
     required this.onRemove,
   });
 
   final BrowserBookmark bookmark;
   final VoidCallback onTap;
-  final VoidCallback onRename;
+  final VoidCallback onEdit;
   final VoidCallback onRemove;
 
   @override
   Widget build(BuildContext context) {
-    final accent = Theme.of(context).colorScheme.primary;
+    final scheme = Theme.of(context).colorScheme;
     return Dismissible(
       key: ValueKey('bookmark-${bookmark.url}'),
       direction: DismissDirection.endToStart,
@@ -2640,19 +2441,35 @@ class _BookmarkTile extends StatelessWidget {
       background: const _RemoveBackground(alignment: Alignment.centerRight),
       child: TunnListRow(
         onTap: onTap,
-        leading: TunnIconWell.icon(Icons.bookmark_outline_rounded),
+        leading: _BookmarkIcon(
+          name: bookmark.title,
+          url: bookmark.url,
+          iconDataUrl: bookmark.iconDataUrl,
+          size: 36,
+        ),
         title: bookmark.title,
-        subtitle: browserHostOf(bookmark.url) ?? bookmark.url,
+        subtitle: formatBrowserDisplayUrl(bookmark.url),
+        accessory: bookmark.standalone
+            ? Tooltip(
+                message: 'Opens fullscreen',
+                child: Icon(
+                  Icons.fullscreen_rounded,
+                  key: ValueKey('bookmark-fullscreen-${bookmark.url}'),
+                  size: 18,
+                  color: scheme.onSurfaceVariant,
+                ),
+              )
+            : null,
         trailing: [
           TunnRowAction(
-            tooltip: 'Rename bookmark',
+            tooltip: 'Edit bookmark',
             icon: Icons.edit_outlined,
-            onPressed: onRename,
+            onPressed: onEdit,
           ),
           TunnRowAction(
             tooltip: 'Remove bookmark',
             icon: Icons.star_rounded,
-            color: accent,
+            color: scheme.primary,
             onPressed: onRemove,
           ),
         ],
@@ -2661,61 +2478,264 @@ class _BookmarkTile extends StatelessWidget {
   }
 }
 
-/// The Rename bookmark dialog: a title field pre-filled with the bookmark's
-/// current title, selected so a keystroke replaces it, plus `Cancel` / `Save`.
-/// Pops the trimmed title on save, or null when cancelled.
-class _RenameBookmarkDialog extends StatefulWidget {
-  const _RenameBookmarkDialog({required this.initialTitle});
+/// A bookmark's icon: the favicon captured when it was pinned, else a quiet
+/// tonal monogram. The monogram borrows only a hue derived from the bookmark's
+/// host — a soft wash on the panel under a light, desaturated first letter of
+/// its name — so a list of bookmarks reads as part of the dark UI rather than
+/// a strip of saturated badges. Both variants share the well radius and a
+/// hairline edge.
+class _BookmarkIcon extends StatelessWidget {
+  const _BookmarkIcon({
+    required this.name,
+    required this.url,
+    required this.size,
+    this.iconDataUrl,
+  });
 
-  final String initialTitle;
+  final String name;
+  final String url;
+  final double size;
+  final String? iconDataUrl;
 
   @override
-  State<_RenameBookmarkDialog> createState() => _RenameBookmarkDialogState();
+  Widget build(BuildContext context) {
+    final radius = BorderRadius.circular(TunnRadius.well);
+    final edge = Theme.of(context).colorScheme.outlineVariant;
+    final bytes = _decodeDataUrl(iconDataUrl);
+    final Widget face = bytes != null
+        ? ColoredBox(
+            color: Theme.of(context).colorScheme.surfaceContainerHighest,
+            child: Padding(
+              // A favicon is drawn to its edges; a little inset keeps it from
+              // touching the hairline frame.
+              padding: EdgeInsets.all(size * 0.14),
+              child: Image.memory(
+                bytes,
+                key: const ValueKey('bookmark-favicon'),
+                fit: BoxFit.contain,
+                gaplessPlayback: true,
+                errorBuilder: (context, _, _) => _monogram(context),
+              ),
+            ),
+          )
+        : _monogram(context);
+    return Container(
+      width: size,
+      height: size,
+      foregroundDecoration: BoxDecoration(
+        borderRadius: radius,
+        border: Border.all(color: edge),
+      ),
+      child: ClipRRect(borderRadius: radius, child: face),
+    );
+  }
+
+  Widget _monogram(BuildContext context) {
+    final theme = Theme.of(context);
+    final dark = theme.brightness == Brightness.dark;
+    final hue = HSLColor.fromColor(
+      _monogramAccent(browserHostOf(url) ?? url, theme.brightness),
+    );
+    final background = Color.alphaBlend(
+      hue.toColor().withValues(alpha: dark ? 0.18 : 0.12),
+      theme.colorScheme.surfaceContainerHighest,
+    );
+    final foreground = hue
+        .withSaturation(math.min(hue.saturation, 0.5))
+        .withLightness(dark ? 0.78 : 0.36)
+        .toColor();
+    final trimmed = name.trim();
+    final label = trimmed.isEmpty
+        ? '?'
+        : String.fromCharCodes(trimmed.runes.take(1)).toUpperCase();
+    return Container(
+      key: const ValueKey('bookmark-monogram'),
+      width: size,
+      height: size,
+      alignment: Alignment.center,
+      color: background,
+      child: Text(
+        label,
+        style: TextStyle(
+          color: foreground,
+          fontSize: size * 0.42,
+          fontWeight: FontWeight.w600,
+          height: 1,
+        ),
+      ),
+    );
+  }
 }
 
-class _RenameBookmarkDialogState extends State<_RenameBookmarkDialog> {
-  late final TextEditingController _controller = TextEditingController(
-    text: widget.initialTitle,
-  );
+/// What the bookmark edit sheet pops: the edited name, URL and fullscreen
+/// setting.
+class _BookmarkDraft {
+  const _BookmarkDraft({
+    required this.name,
+    required this.url,
+    required this.standalone,
+  });
+
+  final String name;
+  final String url;
+  final bool standalone;
+}
+
+/// The bookmark edit sheet: an icon preview, the `Name` and `URL` fields, and
+/// the `Fullscreen` switch. Pops a [_BookmarkDraft] on save, or null when
+/// cancelled.
+class _BookmarkEditSheet extends StatefulWidget {
+  const _BookmarkEditSheet({required this.bookmark});
+
+  final BrowserBookmark bookmark;
 
   @override
-  void initState() {
-    super.initState();
-    // Pre-select the whole title so the user can type over it at once.
-    _controller.selection = TextSelection(
-      baseOffset: 0,
-      extentOffset: widget.initialTitle.length,
+  State<_BookmarkEditSheet> createState() => _BookmarkEditSheetState();
+}
+
+class _BookmarkEditSheetState extends State<_BookmarkEditSheet> {
+  late final TextEditingController _name = TextEditingController(
+    text: widget.bookmark.title,
+  );
+  late final TextEditingController _url = TextEditingController(
+    text: widget.bookmark.url,
+  );
+  late bool _standalone = widget.bookmark.standalone;
+
+  @override
+  void dispose() {
+    _name.dispose();
+    _url.dispose();
+    super.dispose();
+  }
+
+  bool get _canSave => _url.text.trim().isNotEmpty;
+
+  void _save() {
+    if (!_canSave) {
+      return;
+    }
+    Navigator.of(context).pop(
+      _BookmarkDraft(
+        name: _name.text.trim(),
+        url: _url.text.trim(),
+        standalone: _standalone,
+      ),
     );
   }
 
   @override
-  void dispose() {
-    _controller.dispose();
-    super.dispose();
-  }
-
-  void _save() => Navigator.of(context).pop(_controller.text);
-
-  @override
   Widget build(BuildContext context) {
-    return AlertDialog(
-      title: const Text('Rename bookmark'),
-      content: TextField(
-        controller: _controller,
-        autofocus: true,
-        textInputAction: TextInputAction.done,
-        autocorrect: false,
-        onSubmitted: (_) => _save(),
-        decoration: const InputDecoration(labelText: 'Title'),
-      ),
-      actions: [
-        TextButton(
-          onPressed: () => Navigator.of(context).pop(),
-          child: const Text('Cancel'),
+    final theme = Theme.of(context);
+    final scheme = theme.colorScheme;
+    final labelStyle = theme.textTheme.labelMedium?.copyWith(
+      color: scheme.onSurfaceVariant,
+    );
+    final url = _url.text.trim();
+    return _SheetBody(
+      scrollable: true,
+      children: [
+        // The header previews the row: the monogram follows the name as it is
+        // typed, next to the address it will open.
+        _SheetHeader(
+          leading: _BookmarkIcon(
+            name: _name.text,
+            url: url,
+            iconDataUrl: widget.bookmark.iconDataUrl,
+            size: 44,
+          ),
+          title: 'Edit bookmark',
+          subtitle: url.isEmpty ? null : formatBrowserDisplayUrl(url),
         ),
-        FilledButton(
-          onPressed: _save,
-          child: const Text('Save'),
+        Padding(
+          padding: const EdgeInsets.symmetric(horizontal: TunnSpace.lg),
+          child: Column(
+            crossAxisAlignment: CrossAxisAlignment.stretch,
+            children: [
+              Text('Name', style: labelStyle),
+              const SizedBox(height: TunnSpace.sm),
+              TextField(
+                key: const ValueKey('bookmark-edit-name'),
+                controller: _name,
+                textInputAction: TextInputAction.next,
+                autocorrect: false,
+                onChanged: (_) => setState(() {}),
+                decoration: const InputDecoration(hintText: 'Bookmark name'),
+              ),
+              const SizedBox(height: TunnSpace.lg),
+              Text('URL', style: labelStyle),
+              const SizedBox(height: TunnSpace.sm),
+              TextField(
+                key: const ValueKey('bookmark-edit-url'),
+                controller: _url,
+                keyboardType: TextInputType.url,
+                textInputAction: TextInputAction.done,
+                autocorrect: false,
+                enableSuggestions: false,
+                onChanged: (_) => setState(() {}),
+                onSubmitted: (_) => _save(),
+                decoration: const InputDecoration(
+                  hintText: 'http://laptop.tunn:3000',
+                ),
+              ),
+              const SizedBox(height: TunnSpace.lg),
+              // The switch lives in the same bordered surface as the fields,
+              // so the form reads as one group of settings.
+              Material(
+                color: theme.inputDecorationTheme.fillColor,
+                shape: RoundedRectangleBorder(
+                  borderRadius: BorderRadius.circular(TunnRadius.control),
+                  side: BorderSide(color: scheme.outlineVariant),
+                ),
+                clipBehavior: Clip.antiAlias,
+                child: SwitchListTile(
+                  key: const ValueKey('bookmark-edit-fullscreen'),
+                  contentPadding: const EdgeInsets.only(
+                    left: TunnSpace.md + 2,
+                    right: TunnSpace.sm,
+                  ),
+                  shape: RoundedRectangleBorder(
+                    borderRadius: BorderRadius.circular(TunnRadius.control),
+                  ),
+                  value: _standalone,
+                  onChanged: (value) => setState(() => _standalone = value),
+                  title: Text(
+                    'Fullscreen',
+                    style: theme.textTheme.bodyLarge?.copyWith(fontSize: 15),
+                  ),
+                  subtitle: Text(
+                    'Open without the address bar; the toolbar stays',
+                    style: theme.textTheme.bodySmall?.copyWith(
+                      color: scheme.onSurfaceVariant,
+                    ),
+                  ),
+                ),
+              ),
+              const SizedBox(height: TunnSpace.xl),
+              Row(
+                children: [
+                  Expanded(
+                    child: OutlinedButton(
+                      onPressed: () => Navigator.of(context).pop(),
+                      child: const Text('Cancel'),
+                    ),
+                  ),
+                  const SizedBox(width: TunnSpace.md),
+                  Expanded(
+                    child: FilledButton(
+                      key: const ValueKey('bookmark-edit-save'),
+                      onPressed: _canSave ? _save : null,
+                      style: FilledButton.styleFrom(
+                        minimumSize: const Size.fromHeight(48),
+                      ),
+                      child: const Text('Save'),
+                    ),
+                  ),
+                ],
+              ),
+              const SizedBox(height: TunnSpace.sm),
+            ],
+          ),
         ),
       ],
     );
@@ -3243,497 +3263,11 @@ class _HomeButton extends StatelessWidget {
   }
 }
 
-/// The Home launcher's `APPS` grid: a fixed 4-column grid of [_AppTile]s, each
-/// a fixed height, sized for a 390–428 pt phone. Long-press opens the tile's
-/// edit / remove actions.
-class _AppsGrid extends StatelessWidget {
-  const _AppsGrid({
-    required this.apps,
-    required this.onOpen,
-    required this.onLongPress,
-  });
-
-  final List<WebAppEntry> apps;
-  final ValueChanged<WebAppEntry> onOpen;
-  final ValueChanged<WebAppEntry> onLongPress;
-
-  @override
-  Widget build(BuildContext context) {
-    return GridView.builder(
-      key: const ValueKey('home-apps-grid'),
-      shrinkWrap: true,
-      physics: const NeverScrollableScrollPhysics(),
-      padding: EdgeInsets.zero,
-      gridDelegate: const SliverGridDelegateWithFixedCrossAxisCount(
-        crossAxisCount: 4,
-        mainAxisSpacing: TunnSpace.md,
-        crossAxisSpacing: TunnSpace.sm,
-        mainAxisExtent: _appTileIconSize + TunnSpace.sm + 20,
-      ),
-      itemCount: apps.length,
-      itemBuilder: (context, index) {
-        final app = apps[index];
-        return _AppTile(
-          app: app,
-          onTap: () => onOpen(app),
-          onLongPress: () => onLongPress(app),
-        );
-      },
-    );
-  }
-}
-
-/// The launcher icon size on Browser Home.
-const double _appTileIconSize = 52;
-
-/// One launcher tile: the app's icon (a real decoded icon or a quiet tonal
-/// monogram) over its single-line name. Tap launches, long-press opens the
-/// actions.
-class _AppTile extends StatelessWidget {
-  const _AppTile({
-    required this.app,
-    required this.onTap,
-    required this.onLongPress,
-  });
-
-  final WebAppEntry app;
-  final VoidCallback onTap;
-  final VoidCallback onLongPress;
-
-  @override
-  Widget build(BuildContext context) {
-    final theme = Theme.of(context);
-    return InkWell(
-      key: ValueKey('app-tile-${app.id}'),
-      onTap: onTap,
-      onLongPress: onLongPress,
-      borderRadius: BorderRadius.circular(TunnRadius.control),
-      child: Column(
-        children: [
-          _AppIcon(
-            name: app.name,
-            iconDataUrl: app.iconDataUrl,
-            themeColor: app.themeColor,
-            size: _appTileIconSize,
-          ),
-          const SizedBox(height: TunnSpace.sm),
-          Text(
-            app.name,
-            maxLines: 1,
-            textAlign: TextAlign.center,
-            overflow: TextOverflow.ellipsis,
-            style: theme.textTheme.bodySmall?.copyWith(
-              color: theme.colorScheme.onSurface,
-            ),
-          ),
-        ],
-      ),
-    );
-  }
-}
-
-/// A saved App's launcher icon: the decoded manifest icon when there is one,
-/// else a quiet tonal monogram. The monogram only borrows the hue of the app's
-/// theme colour (or a stable hue derived from its name): a soft wash on the
-/// panel with a light, desaturated letter, so a row of apps reads as part of
-/// the dark UI rather than a strip of saturated badges. Every variant shares
-/// one radius and a hairline edge.
-class _AppIcon extends StatelessWidget {
-  const _AppIcon({
-    required this.name,
-    required this.size,
-    this.iconDataUrl,
-    this.themeColor,
-  });
-
-  final String name;
-  final double size;
-  final String? iconDataUrl;
-  final String? themeColor;
-
-  @override
-  Widget build(BuildContext context) {
-    final radius = BorderRadius.circular(size * 0.27);
-    final edge = Theme.of(context).colorScheme.outlineVariant;
-    final bytes = _decodeDataUrl(iconDataUrl);
-    final Widget face = bytes != null
-        ? Image.memory(
-            bytes,
-            width: size,
-            height: size,
-            fit: BoxFit.cover,
-            gaplessPlayback: true,
-            errorBuilder: (context, _, _) => _monogram(context),
-          )
-        : _monogram(context);
-    return Container(
-      width: size,
-      height: size,
-      foregroundDecoration: BoxDecoration(
-        borderRadius: radius,
-        border: Border.all(color: edge),
-      ),
-      child: ClipRRect(borderRadius: radius, child: face),
-    );
-  }
-
-  Widget _monogram(BuildContext context) {
-    final theme = Theme.of(context);
-    final dark = theme.brightness == Brightness.dark;
-    final hue = HSLColor.fromColor(
-      _parseCssColor(themeColor) ?? _fallbackAccent(name, theme.brightness),
-    );
-    final background = Color.alphaBlend(
-      hue.toColor().withValues(alpha: dark ? 0.18 : 0.12),
-      theme.colorScheme.surfaceContainerHighest,
-    );
-    final foreground = hue
-        .withSaturation(math.min(hue.saturation, 0.5))
-        .withLightness(dark ? 0.78 : 0.36)
-        .toColor();
-    final label = name.trim().isEmpty
-        ? '?'
-        : name.trim().substring(0, 1).toUpperCase();
-    return Container(
-      width: size,
-      height: size,
-      alignment: Alignment.center,
-      color: background,
-      child: Text(
-        label,
-        style: TextStyle(
-          color: foreground,
-          fontSize: size * 0.4,
-          fontWeight: FontWeight.w600,
-          height: 1,
-        ),
-      ),
-    );
-  }
-}
-
-/// The draft the Add App sheet pops: the edited name, start URL and Standalone
-/// preference.
-class _AppDraft {
-  const _AppDraft({
-    required this.name,
-    required this.startUrl,
-    required this.standalone,
-  });
-
-  final String name;
-  final String startUrl;
-  final bool standalone;
-}
-
-/// The compact dark `Add App` / `Edit App` sheet: an icon preview, the name and
-/// start URL fields, and the `Standalone full-screen` switch. Pops an
-/// [_AppDraft] on save, or null when cancelled.
-class _AddAppSheet extends StatefulWidget {
-  const _AddAppSheet({
-    required this.editing,
-    required this.initialName,
-    required this.initialUrl,
-    required this.initialStandalone,
-    this.iconDataUrl,
-    this.themeColor,
-  });
-
-  /// Whether an existing App is being edited (vs. a new one added).
-  final bool editing;
-
-  final String initialName;
-  final String initialUrl;
-  final bool initialStandalone;
-  final String? iconDataUrl;
-  final String? themeColor;
-
-  @override
-  State<_AddAppSheet> createState() => _AddAppSheetState();
-}
-
-class _AddAppSheetState extends State<_AddAppSheet> {
-  late final TextEditingController _name = TextEditingController(
-    text: widget.initialName,
-  );
-  late final TextEditingController _url = TextEditingController(
-    text: widget.initialUrl,
-  );
-  late bool _standalone = widget.initialStandalone;
-
-  @override
-  void dispose() {
-    _name.dispose();
-    _url.dispose();
-    super.dispose();
-  }
-
-  bool get _canSave =>
-      _name.text.trim().isNotEmpty && _url.text.trim().isNotEmpty;
-
-  void _save() {
-    if (!_canSave) {
-      return;
-    }
-    Navigator.of(context).pop(
-      _AppDraft(
-        name: _name.text.trim(),
-        startUrl: _url.text.trim(),
-        standalone: _standalone,
-      ),
-    );
-  }
-
-  @override
-  Widget build(BuildContext context) {
-    final theme = Theme.of(context);
-    final scheme = theme.colorScheme;
-    final labelStyle = theme.textTheme.labelMedium?.copyWith(
-      color: scheme.onSurfaceVariant,
-    );
-    final host = browserHostOf(_url.text.trim());
-    return _SheetBody(
-      scrollable: true,
-      children: [
-        // The header previews the launcher tile: the icon updates as the name
-        // is typed, next to the title and the host it will open.
-        _SheetHeader(
-          leading: _AppIcon(
-            name: _name.text,
-            iconDataUrl: widget.iconDataUrl,
-            themeColor: widget.themeColor,
-            size: 44,
-          ),
-          title: widget.editing ? 'Edit App' : 'Add App',
-          subtitle: host ?? 'Saved to Browser Home',
-        ),
-        Padding(
-          padding: const EdgeInsets.symmetric(horizontal: TunnSpace.lg),
-          child: Column(
-            crossAxisAlignment: CrossAxisAlignment.stretch,
-            children: [
-              Text('Name', style: labelStyle),
-              const SizedBox(height: TunnSpace.sm),
-              TextField(
-                key: const ValueKey('add-app-name'),
-                controller: _name,
-                textInputAction: TextInputAction.next,
-                autocorrect: false,
-                onChanged: (_) => setState(() {}),
-                decoration: const InputDecoration(hintText: 'App name'),
-              ),
-              const SizedBox(height: TunnSpace.lg),
-              Text('Start URL', style: labelStyle),
-              const SizedBox(height: TunnSpace.sm),
-              TextField(
-                key: const ValueKey('add-app-url'),
-                controller: _url,
-                keyboardType: TextInputType.url,
-                autocorrect: false,
-                enableSuggestions: false,
-                onChanged: (_) => setState(() {}),
-                decoration: const InputDecoration(
-                  hintText: 'http://laptop.tunn:3000',
-                ),
-              ),
-              const SizedBox(height: TunnSpace.lg),
-              // The switch lives in the same bordered surface as the fields,
-              // so the form reads as one group of settings.
-              Material(
-                color: theme.inputDecorationTheme.fillColor,
-                shape: RoundedRectangleBorder(
-                  borderRadius: BorderRadius.circular(TunnRadius.control),
-                  side: BorderSide(color: scheme.outlineVariant),
-                ),
-                clipBehavior: Clip.antiAlias,
-                child: SwitchListTile(
-                  key: const ValueKey('add-app-standalone'),
-                  contentPadding: const EdgeInsets.only(
-                    left: TunnSpace.md + 2,
-                    right: TunnSpace.sm,
-                  ),
-                  shape: RoundedRectangleBorder(
-                    borderRadius: BorderRadius.circular(TunnRadius.control),
-                  ),
-                  value: _standalone,
-                  onChanged: (value) => setState(() => _standalone = value),
-                  title: Text(
-                    'Standalone full-screen',
-                    style: theme.textTheme.bodyLarge?.copyWith(fontSize: 15),
-                  ),
-                  subtitle: Text(
-                    'Hide the browser bars so the app fills the screen',
-                    style: theme.textTheme.bodySmall?.copyWith(
-                      color: scheme.onSurfaceVariant,
-                    ),
-                  ),
-                ),
-              ),
-              const SizedBox(height: TunnSpace.xl),
-              Row(
-                children: [
-                  Expanded(
-                    child: OutlinedButton(
-                      onPressed: () => Navigator.of(context).pop(),
-                      child: const Text('Cancel'),
-                    ),
-                  ),
-                  const SizedBox(width: TunnSpace.md),
-                  Expanded(
-                    child: FilledButton(
-                      key: const ValueKey('add-app-save'),
-                      onPressed: _canSave ? _save : null,
-                      style: FilledButton.styleFrom(
-                        minimumSize: const Size.fromHeight(48),
-                      ),
-                      child: Text(widget.editing ? 'Save' : 'Add'),
-                    ),
-                  ),
-                ],
-              ),
-              const SizedBox(height: TunnSpace.sm),
-            ],
-          ),
-        ),
-      ],
-    );
-  }
-}
-
-/// The actions a saved App tile's long-press offers.
-enum _AppAction { open, edit, remove }
-
-/// The long-press actions for a saved App: `Open`, `Edit`, and the
-/// destructive `Remove` set apart below a divider.
-class _AppActionsSheet extends StatelessWidget {
-  const _AppActionsSheet({required this.app});
-
-  final WebAppEntry app;
-
-  @override
-  Widget build(BuildContext context) {
-    return _SheetBody(
-      children: [
-        _SheetHeader(
-          leading: _AppIcon(
-            name: app.name,
-            iconDataUrl: app.iconDataUrl,
-            themeColor: app.themeColor,
-            size: 44,
-          ),
-          title: app.name,
-          subtitle:
-              browserHostOf(app.startUrl) ??
-              formatBrowserDisplayUrl(app.startUrl),
-        ),
-        _SheetActionTile(
-          icon: Icons.open_in_new_rounded,
-          label: 'Open',
-          onTap: () => Navigator.of(context).pop(_AppAction.open),
-        ),
-        _SheetActionTile(
-          icon: Icons.edit_outlined,
-          label: 'Edit',
-          onTap: () => Navigator.of(context).pop(_AppAction.edit),
-        ),
-        const _SheetDivider(),
-        _SheetActionTile(
-          icon: Icons.delete_outline_rounded,
-          label: 'Remove',
-          destructive: true,
-          onTap: () => Navigator.of(context).pop(_AppAction.remove),
-        ),
-      ],
-    );
-  }
-}
-
-/// The floating control shown in Standalone full-screen app mode: `Return to
-/// Home`, `Reload`, and `Show browser bar`, so a chromeless app is never a dead
-/// end. It is the panel-and-hairline language in a translucent capsule (the
-/// page stays faintly visible through it), with a soft lift off the content.
-class _StandalonePill extends StatelessWidget {
-  const _StandalonePill({
-    required this.onHome,
-    required this.onReload,
-    required this.onShowBars,
-  });
-
-  final VoidCallback onHome;
-  final VoidCallback onReload;
-  final VoidCallback onShowBars;
-
-  @override
-  Widget build(BuildContext context) {
-    final scheme = Theme.of(context).colorScheme;
-    Widget button(Key key, String tooltip, IconData icon, VoidCallback onTap) =>
-        IconButton(
-          key: key,
-          tooltip: tooltip,
-          icon: Icon(icon, size: 20),
-          onPressed: onTap,
-          style: IconButton.styleFrom(
-            foregroundColor: scheme.onSurface,
-            fixedSize: const Size.square(40),
-            shape: const CircleBorder(),
-          ),
-        );
-    Widget separator() => Container(
-      width: 1,
-      height: 18,
-      color: scheme.outlineVariant,
-    );
-    return Padding(
-      padding: const EdgeInsets.only(bottom: TunnSpace.md),
-      child: DecoratedBox(
-        decoration: BoxDecoration(
-          borderRadius: BorderRadius.circular(TunnRadius.pill),
-          boxShadow: [
-            BoxShadow(
-              color: Colors.black.withValues(alpha: 0.28),
-              blurRadius: 16,
-              offset: const Offset(0, 4),
-            ),
-          ],
-        ),
-        child: Material(
-          key: const ValueKey('standalone-pill'),
-          color: scheme.surfaceContainerHighest.withValues(alpha: 0.9),
-          shape: StadiumBorder(side: BorderSide(color: scheme.outlineVariant)),
-          clipBehavior: Clip.antiAlias,
-          child: Padding(
-            padding: const EdgeInsets.all(2),
-            child: Row(
-              mainAxisSize: MainAxisSize.min,
-              children: [
-                button(
-                  const ValueKey('standalone-home'),
-                  'Return to Home',
-                  Icons.home_outlined,
-                  onHome,
-                ),
-                separator(),
-                button(
-                  const ValueKey('standalone-reload'),
-                  'Reload',
-                  Icons.refresh_rounded,
-                  onReload,
-                ),
-                separator(),
-                button(
-                  const ValueKey('standalone-show-bars'),
-                  'Show browser bar',
-                  Icons.fullscreen_exit_rounded,
-                  onShowBars,
-                ),
-              ],
-            ),
-          ),
-        ),
-      ),
-    );
-  }
-}
+/// The decoded bytes per bookmark icon `data:` URI, so a rebuilt row hands
+/// [Image.memory] the same buffer and hits the image cache instead of decoding
+/// the icon again. Bounded: cleared once it outgrows [_decodedIconCacheSize].
+final Map<String, Uint8List?> _decodedIcons = <String, Uint8List?>{};
+const int _decodedIconCacheSize = 64;
 
 /// The bytes behind a `data:` URI icon, or null when it is missing, blank, or
 /// not a decodable data URI.
@@ -3741,64 +3275,27 @@ Uint8List? _decodeDataUrl(String? dataUrl) {
   if (dataUrl == null || dataUrl.trim().isEmpty) {
     return null;
   }
+  if (_decodedIcons.containsKey(dataUrl)) {
+    return _decodedIcons[dataUrl];
+  }
+  Uint8List? bytes;
   try {
-    final bytes = Uri.tryParse(dataUrl)?.data?.contentAsBytes();
-    if (bytes == null || bytes.isEmpty) {
-      return null;
-    }
-    return bytes;
+    final decoded = Uri.tryParse(dataUrl)?.data?.contentAsBytes();
+    bytes = decoded == null || decoded.isEmpty ? null : decoded;
   } catch (_) {
-    return null;
+    bytes = null;
   }
+  if (_decodedIcons.length >= _decodedIconCacheSize) {
+    _decodedIcons.clear();
+  }
+  return _decodedIcons[dataUrl] = bytes;
 }
 
-/// Parses a CSS colour string (`#rgb`, `#rrggbb`, `#rrggbbaa`, `rgb()` /
-/// `rgba()`) into a [Color], or null when it is not one. A manifest's
-/// `theme_color` is a CSS string, so a monogram badge can honour it.
-Color? _parseCssColor(String? css) {
-  if (css == null) {
-    return null;
-  }
-  final value = css.trim().toLowerCase();
-  if (value.startsWith('#')) {
-    var hex = value.substring(1);
-    if (hex.length == 3) {
-      hex = '${hex[0]}${hex[0]}${hex[1]}${hex[1]}${hex[2]}${hex[2]}';
-    }
-    if (hex.length == 6) {
-      hex = 'ff$hex';
-    }
-    if (hex.length != 8) {
-      return null;
-    }
-    final parsed = int.tryParse(hex, radix: 16);
-    return parsed == null ? null : Color(parsed);
-  }
-  final match = RegExp(r'^rgba?\(([^)]+)\)$').firstMatch(value);
-  if (match == null) {
-    return null;
-  }
-  final parts = match.group(1)!.split(',').map((part) => part.trim()).toList();
-  if (parts.length < 3) {
-    return null;
-  }
-  final r = int.tryParse(parts[0]);
-  final g = int.tryParse(parts[1]);
-  final b = int.tryParse(parts[2]);
-  if (r == null || g == null || b == null) {
-    return null;
-  }
-  final a = parts.length >= 4 ? double.tryParse(parts[3]) ?? 1.0 : 1.0;
-  return Color.fromRGBO(r, g, b, a);
-}
-
-/// A stable accent for a monogram badge when the app declared no usable theme
-/// colour: a hue derived from the name, tuned for the active brightness.
-Color _fallbackAccent(String name, Brightness brightness) {
-  final seed = name.isEmpty
-      ? 0
-      : name.codeUnits.fold<int>(0, (acc, unit) => acc + unit);
-  final hue = (seed * 37) % 360;
+/// A stable hue for a bookmark's monogram, derived from [seed] (its host, so a
+/// rename keeps the colour) and tuned for the active brightness.
+Color _monogramAccent(String seed, Brightness brightness) {
+  final sum = seed.codeUnits.fold<int>(0, (acc, unit) => acc + unit);
+  final hue = (sum * 37) % 360;
   return HSLColor.fromAHSL(
     1,
     hue.toDouble(),

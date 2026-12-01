@@ -22,7 +22,6 @@ class BrowserTab extends ChangeNotifier {
   }) : _address = initialUrl {
     driver.navigation.addListener(_onDriverChanged);
     driver.error.addListener(_onDriverChanged);
-    driver.detectedManifest.addListener(_onDriverChanged);
     _newTabSubscription = driver.openNewTab.listen(_onOpenNewTab);
     _chromeSubscription = driver.chromeCollapsed.listen(_onChromeCollapsed);
   }
@@ -102,11 +101,9 @@ class BrowserTab extends ChangeNotifier {
   /// The last load failure, or null when the last navigation did not fail.
   BrowserLoadError? get lastError => driver.error.value;
 
-  /// The Web App Manifest the current page declared (via
-  /// [BrowserWebViewDriver.detectedManifest]), or null when the page is not an
-  /// installable web app. Reset when a new navigation starts.
-  DetectedWebAppManifest? get detectedManifest =>
-      driver.detectedManifest.value;
+  /// The current page's favicon (a `data:image/` URI), or null. Read when the
+  /// page is pinned, so the bookmark carries the icon.
+  String? get favicon => driver.favicon.value;
 
   /// Whether this tab has a page to show (a submitted URL or a navigation the
   /// web view reported), as opposed to its empty new-tab state.
@@ -183,14 +180,14 @@ class BrowserTab extends ChangeNotifier {
 
   bool _standalone = false;
 
-  /// Whether this tab is in Standalone full-screen app mode: the page's chrome
-  /// (the address bar and the bottom toolbar) is hidden so the web view fills
-  /// the viewport, as an installed web app would. Set when a saved App with
-  /// `standalone: true` opens, or by the page's own toggle. Per-tab, so leaving
-  /// one app full-screen does not affect the other tabs.
+  /// Whether this tab is in fullscreen (standalone) mode: the browser header
+  /// (the address bar) is hidden so the page gets the height, while the bottom
+  /// toolbar stays. Set when a bookmark with `standalone: true` opens, or by
+  /// the page-actions `Fullscreen` toggle. Per-tab, so one fullscreen tab does
+  /// not affect the others.
   bool get standalone => _standalone;
 
-  /// Enters or leaves this tab's Standalone full-screen mode. A no-op (and no
+  /// Enters or leaves this tab's fullscreen (standalone) mode. A no-op (and no
   /// notify) when [value] already matches, so a repeated toggle is cheap.
   void setStandalone(bool value) {
     if (_standalone == value) {
@@ -313,7 +310,6 @@ class BrowserTab extends ChangeNotifier {
     _chromeSubscription?.cancel();
     driver.navigation.removeListener(_onDriverChanged);
     driver.error.removeListener(_onDriverChanged);
-    driver.detectedManifest.removeListener(_onDriverChanged);
     nativeController?.dispose();
     super.dispose();
   }
@@ -350,7 +346,6 @@ class BrowserWorkspaceController extends ChangeNotifier {
   final int _maxRecent;
   final List<String> _recent = <String>[];
   final List<BrowserBookmark> _bookmarks = <BrowserBookmark>[];
-  final List<WebAppEntry> _apps = <WebAppEntry>[];
   bool _storageLoaded = false;
   bool _disposed = false;
 
@@ -424,13 +419,6 @@ class BrowserWorkspaceController extends ChangeNotifier {
   /// The recent URLs, most recent first.
   List<String> get recentUrls => List<String>.unmodifiable(_recent);
 
-  /// The saved Web Apps, newest first. Backs the Home launcher's Apps grid.
-  List<WebAppEntry> get apps => List<WebAppEntry>.unmodifiable(_apps);
-
-  /// The active tab's detected Web App Manifest, or null when no tab is open
-  /// or the page is not an installable web app.
-  DetectedWebAppManifest? get detectedManifest => activeTab?.detectedManifest;
-
   /// Reads the persisted bookmarks, recents and open tabs, once, so they
   /// survive an app restart. A no-op without a storage, or on a second call.
   Future<void> loadPersisted() async {
@@ -442,7 +430,6 @@ class BrowserWorkspaceController extends ChangeNotifier {
     final bookmarks = await storage.loadBookmarks();
     final recents = await storage.loadRecents();
     final tabs = await storage.loadTabSession();
-    final apps = await storage.loadApps();
     if (_disposed) {
       return;
     }
@@ -452,9 +439,6 @@ class BrowserWorkspaceController extends ChangeNotifier {
     _recent
       ..clear()
       ..addAll(_capacity(recents, _maxRecent));
-    _apps
-      ..clear()
-      ..addAll(apps);
     // Restore the saved tabs only when none are open yet, so a tab the user
     // already opened is never overwritten by the stored session.
     if (_tabs.isEmpty) {
@@ -477,10 +461,15 @@ class BrowserWorkspaceController extends ChangeNotifier {
     _activeIndex = session.activeIndex.clamp(0, _tabs.length - 1);
   }
 
-  /// Pins [url] (with [title] as its label, falling back to the URL), or
-  /// unpins it when it is already pinned. The in-memory list updates first so
-  /// the star flips immediately; the write follows.
-  Future<void> toggleBookmark({required String url, String? title}) async {
+  /// Pins [url] (with [title] as its name, falling back to the URL, and
+  /// [iconDataUrl] as its icon), or unpins it when it is already pinned. A new
+  /// bookmark does not open fullscreen. The in-memory list updates first so the
+  /// star flips immediately; the write follows.
+  Future<void> toggleBookmark({
+    required String url,
+    String? title,
+    String? iconDataUrl,
+  }) async {
     final trimmed = url.trim();
     if (trimmed.isEmpty) {
       return;
@@ -496,6 +485,7 @@ class BrowserWorkspaceController extends ChangeNotifier {
         url: trimmed,
         title: label.isEmpty ? trimmed : label,
         createdAt: DateTime.now(),
+        iconDataUrl: iconDataUrl,
       ),
     );
     notifyListeners();
@@ -513,30 +503,63 @@ class BrowserWorkspaceController extends ChangeNotifier {
     await _persistBookmarks();
   }
 
-  /// Renames the bookmark for [url] to [newTitle], in place: the entry keeps
-  /// its slot in the list and its original `createdAt`, only its title changes.
-  /// [newTitle] is trimmed; a blank title or an unknown [url] is a no-op, and so
-  /// is a title that already matches, so the store is not rewritten needlessly.
-  Future<void> renameBookmark(String url, String newTitle) async {
-    final trimmed = newTitle.trim();
-    if (trimmed.isEmpty) {
-      return;
-    }
+  /// Edits the bookmark for [url] in place: its name becomes [title], it opens
+  /// [newUrl] (normalized like the address bar), and [standalone] sets whether
+  /// it opens fullscreen. The entry keeps its slot, `createdAt` and icon.
+  /// [title] falls back to the new URL when blank. An unknown [url] or a blank
+  /// [newUrl] is a no-op, and so is an edit that changes nothing, so the store
+  /// is not rewritten needlessly. When [newUrl] is already another bookmark's
+  /// URL, that duplicate is dropped so URLs stay unique.
+  Future<void> updateBookmark(
+    String url, {
+    required String title,
+    required String newUrl,
+    required bool standalone,
+  }) async {
     final index = _bookmarks.indexWhere((bookmark) => bookmark.url == url);
     if (index == -1) {
       return;
     }
-    final current = _bookmarks[index];
-    if (current.title == trimmed) {
+    final resolvedUrl = normalizeBrowserUrl(newUrl, knownNodes: _knownNodeNames);
+    if (resolvedUrl.isEmpty) {
       return;
     }
-    _bookmarks[index] = BrowserBookmark(
-      url: current.url,
-      title: trimmed,
-      createdAt: current.createdAt,
+    final name = title.trim();
+    final current = _bookmarks[index];
+    final updated = current.copyWith(
+      url: resolvedUrl,
+      title: name.isEmpty ? resolvedUrl : name,
+      standalone: standalone,
     );
+    if (updated == current) {
+      return;
+    }
+    _bookmarks[index] = updated;
+    for (var i = _bookmarks.length - 1; i >= 0; i--) {
+      if (i != index && _bookmarks[i].url == resolvedUrl) {
+        _bookmarks.removeAt(i);
+      }
+    }
     notifyListeners();
     await _persistBookmarks();
+  }
+
+  /// Opens [bookmark] in the active tab (creating one when none is open),
+  /// applies its [BrowserBookmark.standalone] flag to that tab, and remembers
+  /// the URL. The page exits the Home overlay once it navigates.
+  Future<void> openBookmark(BrowserBookmark bookmark) async {
+    final resolved = normalizeBrowserUrl(
+      bookmark.url,
+      knownNodes: _knownNodeNames,
+    );
+    if (resolved.isEmpty) {
+      return;
+    }
+    final tab = activeTab ?? newTab();
+    tab.setStandalone(bookmark.standalone);
+    _remember(resolved);
+    await tab.navigate(resolved);
+    _persistTabsIfChanged();
   }
 
   /// Drops [url] from the recents. An unknown URL is a no-op.
@@ -574,105 +597,13 @@ class BrowserWorkspaceController extends ChangeNotifier {
     await storage.saveRecents(List<String>.of(_recent));
   }
 
-  /// Saves the app [app] to the launcher, newest first. An app with the same id
-  /// is replaced, so re-adding one updates it rather than duplicating it.
-  Future<void> addApp(WebAppEntry app) async {
-    _apps.removeWhere((entry) => entry.id == app.id);
-    _apps.insert(0, app);
-    notifyListeners();
-    await _persistApps();
-  }
-
-  /// Replaces the saved app with the same id, keeping its slot in the list.
-  /// An unknown id is added instead, so an update never silently drops the app.
-  Future<void> updateApp(WebAppEntry app) async {
-    final index = _apps.indexWhere((entry) => entry.id == app.id);
-    if (index == -1) {
-      await addApp(app);
-      return;
-    }
-    _apps[index] = app;
-    notifyListeners();
-    await _persistApps();
-  }
-
-  /// Removes the saved app with [id]. An unknown id is a no-op.
-  Future<void> removeApp(String id) async {
-    final before = _apps.length;
-    _apps.removeWhere((entry) => entry.id == id);
-    if (_apps.length == before) {
-      return;
-    }
-    notifyListeners();
-    await _persistApps();
-  }
-
-  /// The saved app that [url] belongs to, or null. An exact `startUrl` match
-  /// wins; failing that, an app on the same origin covers a deeper page of the
-  /// app (e.g. `laptop.tunn:7317/#/chat` under a saved `laptop.tunn:7317`).
-  WebAppEntry? findAppForUrl(String url) {
-    final trimmed = url.trim();
-    if (trimmed.isEmpty) {
-      return null;
-    }
-    for (final app in _apps) {
-      if (app.startUrl == trimmed) {
-        return app;
-      }
-    }
-    final origin = _originOf(trimmed);
-    if (origin == null) {
-      return null;
-    }
-    for (final app in _apps) {
-      if (_originOf(app.startUrl) == origin) {
-        return app;
-      }
-    }
-    return null;
-  }
-
-  /// The `scheme://host[:port]` origin of [url], or null when it is not a URL
-  /// with a host.
-  static String? _originOf(String url) {
-    final uri = Uri.tryParse(url);
-    if (uri == null || uri.host.isEmpty) {
-      return null;
-    }
-    final port = uri.hasPort ? ':${uri.port}' : '';
-    return '${uri.scheme}://${uri.host}$port';
-  }
-
-  /// Whether the active tab is in Standalone full-screen app mode. False when
-  /// no tab is open. Backs the page hiding the address bar and the bottom
-  /// toolbar so the web view fills the viewport.
+  /// Whether the active tab is in fullscreen (standalone) mode. False when no
+  /// tab is open. Backs the page hiding the browser header.
   bool get activeStandalone => activeTab?.standalone ?? false;
 
-  /// Enters or leaves the active tab's Standalone full-screen mode. A no-op
+  /// Enters or leaves the active tab's fullscreen (standalone) mode. A no-op
   /// with no tab open.
   void setStandalone(bool value) => activeTab?.setStandalone(value);
-
-  /// Opens the saved [app] in the active tab (creating one when none is open),
-  /// honours its [WebAppEntry.standalone] flag, and remembers the start URL.
-  /// The page exits the Home overlay once it navigates, so launching a saved
-  /// App lands straight on the app.
-  Future<void> openApp(WebAppEntry app) async {
-    final tab = activeTab ?? newTab();
-    tab.setStandalone(app.standalone);
-    _remember(app.startUrl);
-    await tab.navigate(
-      normalizeBrowserUrl(app.startUrl, knownNodes: _knownNodeNames),
-    );
-    _persistTabsIfChanged();
-  }
-
-  Future<void> _persistApps() async {
-    final storage = _storage;
-    if (storage == null) {
-      return;
-    }
-    await storage.saveApps(List<WebAppEntry>.of(_apps));
-  }
 
   /// The active tab's URL, or `""` when no tab is open.
   String get url => activeTab?.url ?? '';

@@ -1,7 +1,6 @@
 import 'dart:async';
 
 import 'package:conduit/core/storage/local_kv_store.dart';
-import 'package:conduit/features/browser/data/browser_storage_repository.dart';
 import 'package:conduit/features/browser/data/tunn_socks_proxy.dart';
 import 'package:conduit/features/browser/presentation/native_browser_view.dart';
 import 'package:flutter/foundation.dart';
@@ -47,13 +46,11 @@ class FakeBrowserWebViewDriver implements BrowserWebViewDriver {
       ValueNotifier<BrowserLoadError?>(null);
 
   @override
-  final ValueNotifier<DetectedWebAppManifest?> detectedManifest =
-      ValueNotifier<DetectedWebAppManifest?>(null);
+  final ValueNotifier<String?> favicon = ValueNotifier<String?>(null);
 
-  /// Reports a detected Web App Manifest (or null to clear it), as the native
-  /// view would after a page finishes loading.
-  void emitDetectedManifest(DetectedWebAppManifest? manifest) =>
-      detectedManifest.value = manifest;
+  /// Reports the page's favicon (or null to clear it), as the native view
+  /// would after a page finishes loading.
+  void emitFavicon(String? iconDataUrl) => favicon.value = iconDataUrl;
 
   final StreamController<String> _openNewTab =
       StreamController<String>.broadcast();
@@ -165,7 +162,7 @@ class FakeBrowserWebViewDriver implements BrowserWebViewDriver {
     _chromeCollapsed.close();
     navigation.dispose();
     error.dispose();
-    detectedManifest.dispose();
+    favicon.dispose();
   }
 }
 

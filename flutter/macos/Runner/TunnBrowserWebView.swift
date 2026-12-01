@@ -111,9 +111,9 @@ final class TunnBrowserPlatformView: NSView {
   private let dataStore: WKWebsiteDataStore
   private var observations: [NSKeyValueObservation] = []
 
-  /// Bumped on every new navigation, so a Web App Manifest probe that resolves
-  /// against a page the view has since navigated away from is dropped instead
-  /// of reporting a stale manifest.
+  /// Bumped on every new navigation, so a favicon probe that resolves against a
+  /// page the view has since navigated away from is dropped instead of
+  /// reporting a stale icon.
   private var navigationGeneration = 0
 
   /// Builds the SOCKS5 `ProxyConfiguration` from the creation params, or nil
@@ -186,22 +186,26 @@ final class TunnBrowserPlatformView: NSView {
     )
   }
 
-  /// Pushes the detected Web App Manifest up to Dart as `onWebAppManifest`, or
-  /// null (`nil` arguments) when the page is not an installable web app.
-  private func emitWebAppManifest(_ manifest: [String: Any]?) {
-    channel.invokeMethod("onWebAppManifest", arguments: manifest)
+  /// Pushes the current page's favicon up to Dart as `onFavicon`
+  /// (`{"iconDataUrl": String}`), or null (`nil` arguments) when the page has
+  /// no usable icon.
+  private func emitFavicon(_ iconDataUrl: String?) {
+    channel.invokeMethod(
+      "onFavicon",
+      arguments: iconDataUrl.map { ["iconDataUrl": $0] }
+    )
   }
 
-  /// Probes the freshly loaded page for a Web App Manifest and pushes the
-  /// result up as `onWebAppManifest`. Best effort only: running the probe in the
-  /// page means its `fetch` inherits the room's SOCKS5 proxy and cookies, and
-  /// any failure (no manifest, a fetch error, an oversized icon) simply reports
-  /// `null` — the page load and its navigation are never affected. A probe that
-  /// resolves after the view has navigated again is dropped.
-  private func probeWebAppManifest() {
+  /// Probes the freshly loaded page for its favicon and pushes it up as
+  /// `onFavicon`. Best effort only: running the probe in the page means its
+  /// `fetch` inherits the room's SOCKS5 proxy and cookies, and any failure (no
+  /// icon, a fetch error, an oversized icon) simply reports `null` — the page
+  /// load and its navigation are never affected. A probe that resolves after the
+  /// view has navigated again is dropped.
+  private func probeFavicon() {
     let generation = navigationGeneration
     webView.callAsyncJavaScript(
-      Self.manifestProbeScript,
+      Self.faviconProbeScript,
       arguments: [:],
       in: nil,
       in: .page
@@ -211,40 +215,17 @@ final class TunnBrowserPlatformView: NSView {
       }
       switch result {
       case .success(let value):
-        self.emitWebAppManifest(Self.manifestPayload(value))
+        self.emitFavicon(Self.faviconDataUrl(value))
       case .failure:
-        self.emitWebAppManifest(nil)
+        self.emitFavicon(nil)
       }
     }
   }
 
-  /// Sanitizes the probe's JavaScript result into the `onWebAppManifest`
-  /// payload, dropping every field that is not a non-empty string (so an `NSNull`
-  /// from a JS `null` never reaches the standard message codec). Returns nil —
-  /// "not an app" — when the result carries no `startUrl`.
-  private static func manifestPayload(_ value: Any) -> [String: Any]? {
-    guard let dict = value as? [String: Any],
-      let startUrl = nonEmptyString(dict["startUrl"])
-    else {
-      return nil
-    }
-    var payload: [String: Any] = ["startUrl": startUrl]
-    if let name = nonEmptyString(dict["name"]) { payload["name"] = name }
-    if let shortName = nonEmptyString(dict["shortName"]) {
-      payload["shortName"] = shortName
-    }
-    if let display = nonEmptyString(dict["display"]) { payload["display"] = display }
-    if let themeColor = nonEmptyString(dict["themeColor"]) {
-      payload["themeColor"] = themeColor
-    }
-    if let iconDataUrl = nonEmptyString(dict["iconDataUrl"]) {
-      payload["iconDataUrl"] = iconDataUrl
-    }
-    return payload
-  }
-
-  private static func nonEmptyString(_ value: Any?) -> String? {
-    guard let value = value as? String, !value.isEmpty else {
+  /// The probe's result when it is an inlined `data:image/` URI, else nil (so an
+  /// `NSNull` from a JS `null` never reaches the standard message codec).
+  private static func faviconDataUrl(_ value: Any?) -> String? {
+    guard let value = value as? String, value.hasPrefix("data:image/") else {
       return nil
     }
     return value
@@ -480,135 +461,93 @@ final class TunnBrowserPlatformView: NSView {
     })();
     """
 
-  /// The Web App Manifest probe, run as an async function body against the
-  /// freshly loaded page. It reads `<link rel="manifest">`, fetches and parses
-  /// the manifest (with `credentials: include`, so the room proxy and session
-  /// cookies apply), resolves `start_url` (and icon URLs) against the manifest
-  /// URL, and falls back to the Apple web-app meta/icon tags. The chosen icon is
-  /// inlined as a `data:` URI when it is at most 128 KB. It resolves to `null`
-  /// when the page is not an installable web app, and never rejects — every
-  /// fetch/parse/icon failure degrades to a missing field.
-  private static let manifestProbeScript = #"""
+  /// The favicon probe, run as an async function body against the freshly
+  /// loaded page. It picks the best of the page's `<link rel="icon">`,
+  /// `shortcut icon` and `apple-touch-icon` tags (a PNG/WebP near 64–192 px
+  /// first), falling back to `/favicon.ico`, and inlines it as a `data:` URI
+  /// when it is at most 128 KB. It resolves to `null` when the page has no
+  /// usable icon, and never rejects — every fetch/read failure degrades to
+  /// `null`.
+  private static let faviconProbeScript = #"""
     return await (async function () {
       function resolve(url, base) {
         try { return new URL(url, base).href; } catch (e) { return null; }
       }
-      function meta(name) {
-        var el = document.querySelector('meta[name="' + name + '"]');
-        return el && el.content ? el.content : null;
-      }
-      function pickIcon(icons, base) {
-        if (!icons || !icons.length) { return null; }
-        var best = null;
-        var bestScore = -1;
-        for (var i = 0; i < icons.length; i++) {
-          var icon = icons[i];
-          if (!icon || !icon.src) { continue; }
-          var href = resolve(String(icon.src), base);
-          if (!href) { continue; }
-          var type = (icon.type || '').toLowerCase();
-          var size = 0;
-          var sizes = String(icon.sizes || '').split(/[\s,]+/);
-          for (var s = 0; s < sizes.length; s++) {
-            var m = /^(\d+)x(\d+)$/.exec(sizes[s]);
-            if (m) {
-              var v = Math.min(parseInt(m[1], 10), parseInt(m[2], 10));
-              if (v > size) { size = v; }
-            }
+      function score(link) {
+        var rel = (link.rel || '').toLowerCase();
+        var type = (link.type || '').toLowerCase();
+        var href = (link.getAttribute('href') || '').toLowerCase();
+        var size = 0;
+        var sizes = String(link.getAttribute('sizes') || '').split(/[\s,]+/);
+        for (var s = 0; s < sizes.length; s++) {
+          var m = /^(\d+)x(\d+)$/.exec(sizes[s]);
+          if (m) {
+            var v = Math.min(parseInt(m[1], 10), parseInt(m[2], 10));
+            if (v > size) { size = v; }
           }
-          var score = 0;
-          if (type.indexOf('png') !== -1 || type.indexOf('webp') !== -1) {
-            score += 100;
-          } else if (type.indexOf('svg') !== -1) {
-            score += 40;
-          }
-          if (size >= 128 && size <= 192) { score += 80; }
-          else if (size > 192) { score += 50; }
-          else if (size > 0) { score += 20; }
-          if (score > bestScore) { bestScore = score; best = href; }
         }
-        return best;
+        var value = 0;
+        if (type.indexOf('svg') !== -1 || /\.svg(\?|#|$)/.test(href)) {
+          value -= 50;
+        } else if (type.indexOf('png') !== -1 || type.indexOf('webp') !== -1 ||
+                   /\.(png|webp)(\?|#|$)/.test(href)) {
+          value += 40;
+        }
+        if (rel.indexOf('apple-touch-icon') !== -1) { value += 30; }
+        if (size >= 64 && size <= 192) { value += 60; }
+        else if (size > 192) { value += 40; }
+        else if (size > 0) { value += 20; }
+        return value;
       }
       function dataUrl(url) {
         return fetch(url, { credentials: 'include' }).then(function (response) {
           if (!response.ok) { throw new Error('status'); }
           return response.blob();
         }).then(function (blob) {
-          // Do not inline a large asset: the manifest is persisted with the
-          // saved app, so keep it small.
-          if (blob.size > 131072) { return null; }
+          // Do not inline a large asset: the icon is persisted with the
+          // bookmark, so keep it small.
+          if (blob.size === 0 || blob.size > 131072) { return null; }
+          // Flutter cannot decode SVG, so a vector-only icon reads as none.
+          if ((blob.type || '').indexOf('svg') !== -1) { return null; }
           return new Promise(function (done) {
             var reader = new FileReader();
             reader.onload = function () {
-              done(typeof reader.result === 'string' ? reader.result : null);
+              var result = reader.result;
+              done(typeof result === 'string' &&
+                   result.indexOf('data:image/') === 0 ? result : null);
             };
             reader.onerror = function () { done(null); };
             reader.readAsDataURL(blob);
           });
         }).catch(function () { return null; });
       }
-      var link = document.querySelector('link[rel="manifest"]');
-      var manifestUrl = link && link.href ? link.href : null;
-      var manifest = null;
-      if (manifestUrl) {
-        try {
-          var response = await fetch(manifestUrl, { credentials: 'include' });
-          if (response.ok) {
-            var body = await response.json();
-            if (body && typeof body === 'object' && !Array.isArray(body)) {
-              manifest = body;
-            }
-          }
-        } catch (e) { manifest = null; }
+      var links = document.querySelectorAll(
+        'link[rel~="icon"], link[rel="shortcut icon"], ' +
+        'link[rel="apple-touch-icon"], link[rel="apple-touch-icon-precomposed"]'
+      );
+      var candidates = [];
+      for (var i = 0; i < links.length; i++) {
+        var href = links[i].href ? resolve(links[i].href, location.href) : null;
+        if (href) { candidates.push({ href: href, score: score(links[i]) }); }
       }
-      var appleCapable =
-        String(meta('apple-mobile-web-app-capable') || '').toLowerCase() === 'yes';
-      if (!manifest && !appleCapable) { return null; }
-      var base = manifestUrl || location.href;
-      var rawName = manifest && (manifest.name || manifest.short_name);
-      var shortName =
-        manifest && manifest.short_name ? String(manifest.short_name) : null;
-      var name = rawName
-        ? String(rawName)
-        : (meta('apple-mobile-web-app-title') || document.title || null);
-      var startUrl =
-        manifest && manifest.start_url
-          ? resolve(String(manifest.start_url), base)
-          : null;
-      if (!startUrl) { startUrl = location.href; }
-      var display = manifest && manifest.display
-        ? String(manifest.display)
-        : (appleCapable ? 'standalone' : null);
-      var themeColor =
-        manifest && manifest.theme_color ? String(manifest.theme_color) : null;
-      var iconUrl = manifest ? pickIcon(manifest.icons, base) : null;
-      if (!iconUrl) {
-        var touch = document.querySelector('link[rel="apple-touch-icon"]');
-        if (touch && touch.href) { iconUrl = touch.href; }
+      candidates.sort(function (a, b) { return b.score - a.score; });
+      var fallback = resolve('/favicon.ico', location.href);
+      if (fallback) { candidates.push({ href: fallback, score: -100 }); }
+      for (var c = 0; c < candidates.length && c < 3; c++) {
+        var icon = await dataUrl(candidates[c].href);
+        if (icon) { return icon; }
       }
-      if (!iconUrl) {
-        var favicon = document.querySelector('link[rel="icon"]');
-        if (favicon && favicon.href) { iconUrl = favicon.href; }
-      }
-      var icon = iconUrl ? await dataUrl(iconUrl) : null;
-      return {
-        name: name || startUrl,
-        shortName: shortName,
-        startUrl: startUrl,
-        display: display,
-        themeColor: themeColor,
-        iconDataUrl: icon
-      };
+      return null;
     })();
     """#
 }
 
 extension TunnBrowserPlatformView: WKNavigationDelegate {
   func webView(_ webView: WKWebView, didStartProvisionalNavigation navigation: WKNavigation!) {
-    // A new navigation invalidates the previous page's manifest (and any probe
+    // A new navigation invalidates the previous page's favicon (and any probe
     // still in flight for it).
     navigationGeneration += 1
-    emitWebAppManifest(nil)
+    emitFavicon(nil)
     emitNavigationState()
   }
 
@@ -618,8 +557,8 @@ extension TunnBrowserPlatformView: WKNavigationDelegate {
 
   func webView(_ webView: WKWebView, didFinish navigation: WKNavigation!) {
     emitNavigationState()
-    // The document is ready: probe it for a Web App Manifest.
-    probeWebAppManifest()
+    // The document is ready: probe it for its favicon.
+    probeFavicon()
   }
 
   func webView(

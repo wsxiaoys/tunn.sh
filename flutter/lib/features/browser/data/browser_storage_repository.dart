@@ -54,27 +54,55 @@ class BrowserTabSession {
   String toString() => 'BrowserTabSession($urls, active: $activeIndex)';
 }
 
-/// A pinned Browser URL, kept across app restarts.
+/// A pinned Browser URL, kept across app restarts: a name, the URL it opens,
+/// whether it opens fullscreen, and the page icon captured when it was pinned.
 class BrowserBookmark {
   const BrowserBookmark({
     required this.url,
     required this.title,
     required this.createdAt,
+    this.standalone = false,
+    this.iconDataUrl,
   });
 
   /// The resolved URL this bookmark opens.
   final String url;
 
-  /// The page title captured when it was pinned, falling back to [url] when the
-  /// tab had no title yet.
+  /// The bookmark's name: the page title captured when it was pinned (falling
+  /// back to [url] when the tab had no title yet), or the name the user gave it.
   final String title;
 
   /// When it was pinned.
   final DateTime createdAt;
 
+  /// Whether opening this bookmark puts its tab in fullscreen (standalone)
+  /// mode, hiding the browser header.
+  final bool standalone;
+
+  /// The page's favicon as an inlined `data:image/` URI, captured when the
+  /// page was pinned, or null (the row then shows a monogram).
+  final String? iconDataUrl;
+
+  /// Returns a copy with the given fields replaced. [iconDataUrl] is kept
+  /// unless a new one is given.
+  BrowserBookmark copyWith({
+    String? url,
+    String? title,
+    bool? standalone,
+    String? iconDataUrl,
+  }) => BrowserBookmark(
+    url: url ?? this.url,
+    title: title ?? this.title,
+    createdAt: createdAt,
+    standalone: standalone ?? this.standalone,
+    iconDataUrl: iconDataUrl ?? this.iconDataUrl,
+  );
+
   /// Reads a bookmark from decoded JSON, or null when the entry is not a
   /// well-formed bookmark (a wrong type, a missing URL). A missing or
-  /// unparseable timestamp falls back to the epoch, so the entry still loads.
+  /// unparseable timestamp falls back to the epoch, so the entry still loads; a
+  /// missing `standalone` reads as false and a missing or non-image icon as
+  /// null, so bookmarks saved before those fields existed load unchanged.
   static BrowserBookmark? tryParse(Object? json) {
     if (json is! Map) {
       return null;
@@ -85,12 +113,17 @@ class BrowserBookmark {
     }
     final title = json['title'];
     final createdAt = json['createdAt'];
+    final icon = json['iconDataUrl'];
     return BrowserBookmark(
       url: url,
       title: title is String && title.trim().isNotEmpty ? title : url,
       createdAt: createdAt is String
           ? DateTime.tryParse(createdAt) ?? _epoch
           : _epoch,
+      standalone: json['standalone'] == true,
+      iconDataUrl: icon is String && icon.startsWith('data:image/')
+          ? icon
+          : null,
     );
   }
 
@@ -103,6 +136,8 @@ class BrowserBookmark {
     'url': url,
     'title': title,
     'createdAt': createdAt.toIso8601String(),
+    'standalone': standalone,
+    if (iconDataUrl != null) 'iconDataUrl': iconDataUrl,
   };
 
   @override
@@ -110,228 +145,17 @@ class BrowserBookmark {
       other is BrowserBookmark &&
       other.url == url &&
       other.title == title &&
-      other.createdAt == createdAt;
-
-  @override
-  int get hashCode => Object.hash(url, title, createdAt);
-
-  @override
-  String toString() => 'BrowserBookmark($url)';
-}
-
-/// A Web App Manifest detected inside a page's `WKWebView`: the values the
-/// "Add App" flow prefills from, plus the icon the page captured as a `data:`
-/// URI.
-///
-/// It is a value: a manifest equal field-for-field compares equal, so the
-/// workspace can skip a redundant notify when a page reports the same manifest
-/// again.
-class DetectedWebAppManifest {
-  const DetectedWebAppManifest({
-    required this.name,
-    required this.startUrl,
-    this.shortName,
-    this.display,
-    this.themeColor,
-    this.iconDataUrl,
-  });
-
-  /// The app's name: the manifest `name`, else its `short_name` (or the page's
-  /// title) when no name is given.
-  final String name;
-
-  /// The manifest `short_name`, or null when it did not declare one. The
-  /// launcher prefers it for a shorter label.
-  final String? shortName;
-
-  /// The absolute URL the app starts at: the manifest `start_url` resolved
-  /// against the manifest URL, falling back to the page URL.
-  final String startUrl;
-
-  /// The manifest `display` mode (`standalone`, `fullscreen`, `minimal-ui`,
-  /// `browser`), or null.
-  final String? display;
-
-  /// The manifest `theme_color` (a CSS colour string), or null.
-  final String? themeColor;
-
-  /// The chosen icon, converted to a `data:` URI inside the web view, or null
-  /// when the page had no usable icon or it was too large to inline.
-  final String? iconDataUrl;
-
-  /// Whether the manifest asks for a chromeless app window (`standalone` or
-  /// `fullscreen`), so a saved App defaults to Standalone mode.
-  bool get isStandalone => display == 'standalone' || display == 'fullscreen';
-
-  /// Reads a manifest out of an `onWebAppManifest` payload, or null when the
-  /// payload is not one (so a malformed — or empty — event reads as "this page
-  /// is not an app" rather than a crash).
-  static DetectedWebAppManifest? tryParse(Object? json) {
-    if (json is! Map) {
-      return null;
-    }
-    final startUrl = json['startUrl'];
-    if (startUrl is! String || startUrl.trim().isEmpty) {
-      return null;
-    }
-    final name = _nonBlank(json['name']);
-    final shortName = _nonBlank(json['shortName']);
-    return DetectedWebAppManifest(
-      name: name ?? shortName ?? startUrl,
-      startUrl: startUrl,
-      shortName: shortName,
-      display: _nonBlank(json['display']),
-      themeColor: _nonBlank(json['themeColor']),
-      iconDataUrl: _nonBlank(json['iconDataUrl']),
-    );
-  }
-
-  @override
-  bool operator ==(Object other) =>
-      other is DetectedWebAppManifest &&
-      other.name == name &&
-      other.shortName == shortName &&
-      other.startUrl == startUrl &&
-      other.display == display &&
-      other.themeColor == themeColor &&
+      other.createdAt == createdAt &&
+      other.standalone == standalone &&
       other.iconDataUrl == iconDataUrl;
 
   @override
   int get hashCode =>
-      Object.hash(name, shortName, startUrl, display, themeColor, iconDataUrl);
+      Object.hash(url, title, createdAt, standalone, iconDataUrl);
 
   @override
-  String toString() => 'DetectedWebAppManifest($name, $startUrl)';
+  String toString() => 'BrowserBookmark($url)';
 }
-
-/// A saved intranet Web App: a page the user pinned onto the Browser Home
-/// launcher, with the icon and metadata the "Add App" flow captured.
-class WebAppEntry {
-  const WebAppEntry({
-    required this.id,
-    required this.name,
-    required this.startUrl,
-    required this.createdAt,
-    this.iconDataUrl,
-    this.themeColor,
-    this.standalone = false,
-  });
-
-  /// A stable id (the caller mints one when the app is added), used by
-  /// [BrowserWorkspaceController.updateApp] / `removeApp` and as the launcher
-  /// tile's key.
-  final String id;
-
-  /// The launcher label.
-  final String name;
-
-  /// The URL the app opens at.
-  final String startUrl;
-
-  /// A `data:` URI icon, or null for a monogram/theme-colour tile.
-  final String? iconDataUrl;
-
-  /// The app's theme colour (a CSS colour string), or null.
-  final String? themeColor;
-
-  /// Whether the app opens in Standalone full-screen mode.
-  final bool standalone;
-
-  /// When the app was added.
-  final DateTime createdAt;
-
-  /// Returns a copy of this app with the given fields replaced.
-  WebAppEntry copyWith({
-    String? name,
-    String? startUrl,
-    String? iconDataUrl,
-    String? themeColor,
-    bool? standalone,
-  }) => WebAppEntry(
-    id: id,
-    name: name ?? this.name,
-    startUrl: startUrl ?? this.startUrl,
-    iconDataUrl: iconDataUrl ?? this.iconDataUrl,
-    themeColor: themeColor ?? this.themeColor,
-    standalone: standalone ?? this.standalone,
-    createdAt: createdAt,
-  );
-
-  /// Reads an app from decoded JSON, or null when the entry is not a
-  /// well-formed app (a wrong type, a missing id or start URL). A missing or
-  /// unparseable timestamp falls back to the epoch, so the entry still loads.
-  static WebAppEntry? tryParse(Object? json) {
-    if (json is! Map) {
-      return null;
-    }
-    final id = json['id'];
-    final startUrl = json['startUrl'];
-    if (id is! String ||
-        id.trim().isEmpty ||
-        startUrl is! String ||
-        startUrl.trim().isEmpty) {
-      return null;
-    }
-    final createdAt = json['createdAt'];
-    return WebAppEntry(
-      id: id,
-      name: _nonBlank(json['name']) ?? startUrl,
-      startUrl: startUrl,
-      iconDataUrl: _nonBlank(json['iconDataUrl']),
-      themeColor: _nonBlank(json['themeColor']),
-      standalone: json['standalone'] == true,
-      createdAt: createdAt is String
-          ? DateTime.tryParse(createdAt) ?? _epochTimestamp
-          : _epochTimestamp,
-    );
-  }
-
-  Map<String, Object?> toJson() => <String, Object?>{
-    'id': id,
-    'name': name,
-    'startUrl': startUrl,
-    if (iconDataUrl != null) 'iconDataUrl': iconDataUrl,
-    if (themeColor != null) 'themeColor': themeColor,
-    'standalone': standalone,
-    'createdAt': createdAt.toIso8601String(),
-  };
-
-  @override
-  bool operator ==(Object other) =>
-      other is WebAppEntry &&
-      other.id == id &&
-      other.name == name &&
-      other.startUrl == startUrl &&
-      other.iconDataUrl == iconDataUrl &&
-      other.themeColor == themeColor &&
-      other.standalone == standalone &&
-      other.createdAt == createdAt;
-
-  @override
-  int get hashCode => Object.hash(
-    id,
-    name,
-    startUrl,
-    iconDataUrl,
-    themeColor,
-    standalone,
-    createdAt,
-  );
-
-  @override
-  String toString() => 'WebAppEntry($name, $startUrl)';
-}
-
-/// The epoch a malformed stored timestamp falls back to, so an entry still
-/// loads.
-final DateTime _epochTimestamp = DateTime.fromMillisecondsSinceEpoch(
-  0,
-  isUtc: true,
-);
-
-/// [value] when it is a non-blank string, else null.
-String? _nonBlank(Object? value) =>
-    value is String && value.trim().isNotEmpty ? value : null;
 
 /// Persists the Browser's bookmarks and recent URLs in a [KvStore].
 ///
@@ -349,7 +173,6 @@ class BrowserStorageRepository {
   static const String bookmarksKey = 'tunn.browser_bookmarks.v1';
   static const String recentsKey = 'tunn.browser_recents.v1';
   static const String tabsKey = 'tunn.browser_tabs.v1';
-  static const String appsKey = 'tunn.browser_apps.v1';
 
   final KvStore _storage;
 
@@ -429,26 +252,6 @@ class BrowserStorageRepository {
       }),
     );
   }
-
-  /// The saved Web Apps, newest first, de-duplicated by id. Missing or
-  /// unreadable data loads as an empty list.
-  Future<List<WebAppEntry>> loadApps() async {
-    final seen = <String>{};
-    final apps = <WebAppEntry>[];
-    for (final entry in _decodeList(await _storage.read(appsKey))) {
-      final app = WebAppEntry.tryParse(entry);
-      if (app == null || !seen.add(app.id)) {
-        continue;
-      }
-      apps.add(app);
-    }
-    return apps;
-  }
-
-  Future<void> saveApps(List<WebAppEntry> apps) => _storage.write(
-    appsKey,
-    jsonEncode([for (final app in apps) app.toJson()]),
-  );
 
   /// The non-blank string URLs in [raw], capped at [maxPersistedTabs].
   List<String> _cleanUrls(Object? raw) {
