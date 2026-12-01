@@ -75,6 +75,13 @@ class _BrowserPageState extends State<BrowserPage>
   /// rather than filtering against the page's own URL.
   bool _addressEditedSinceFocus = false;
 
+  /// Whether the address bar is in its editable form. The blurred bar is a
+  /// read-only display (a `TextField` in an app bar would clip the URL mid-glyph
+  /// and cannot ellipsize), so the editable field is swapped in only while this
+  /// is true — which the page drives, because the field's `FocusNode` is not
+  /// attached while the display is showing.
+  bool _addressEditing = false;
+
   /// The status we last rebuilt for. Navigation events must not rebuild the
   /// platform view (which would recreate the native web view), so only a
   /// status change — which swaps the body between spinner / placeholder /
@@ -159,11 +166,51 @@ class _BrowserPageState extends State<BrowserPage>
     );
   }
 
+  /// Enters the address bar's editable form: shows the full URL (the blurred bar
+  /// hides the scheme), selects it all so typing replaces it and copying keeps
+  /// the scheme, and swaps the read-only display for the autofocusing field.
+  void _beginAddressEditing() {
+    if (_addressEditing || !mounted) {
+      return;
+    }
+    _addressEditedSinceFocus = false;
+    final full = widget.workspace.url;
+    if (_addressController.text != full) {
+      _addressController.text = full;
+    }
+    _addressController.selection = TextSelection(
+      baseOffset: 0,
+      extentOffset: _addressController.text.length,
+    );
+    setState(() => _addressEditing = true);
+    _syncChrome();
+  }
+
+  /// Leaves the editable form: blurs the field (hiding the keyboard) and puts
+  /// the read-only display back. Works whether or not the field ever took
+  /// focus, so `Cancel` is never a no-op.
+  void _endAddressEditing() {
+    if (_addressFocus.hasFocus) {
+      _addressFocus.unfocus();
+      return;
+    }
+    if (!_addressEditing) {
+      return;
+    }
+    _addressEditedSinceFocus = false;
+    final display = formatBrowserDisplayUrl(widget.workspace.url);
+    if (_addressController.text != display) {
+      _addressController.text = display;
+    }
+    setState(() => _addressEditing = false);
+    _syncChrome();
+  }
+
   void _onAddressFocusChanged() {
     if (_addressFocus.hasFocus) {
-      // Show the full URL (the unfocused bar hides the scheme) and select it
-      // all, so typing immediately replaces it and copying keeps the scheme.
-      // An untouched selection is not an edit: the suggestions still list the
+      // The field autofocuses when it is swapped in: keep the full URL selected
+      // so typing immediately replaces it and copying keeps the scheme. An
+      // untouched selection is not an edit, so the suggestions still list the
       // top Bookmarks and Online Nodes until the user actually types.
       _addressEditedSinceFocus = false;
       final full = widget.workspace.url;
@@ -175,12 +222,14 @@ class _BrowserPageState extends State<BrowserPage>
         extentOffset: _addressController.text.length,
       );
     } else {
-      // Back to the clean host display when the bar loses focus.
+      // Back to the clean host display when the bar loses focus, and out of the
+      // editable form (the field is removed from the tree).
       _addressEditedSinceFocus = false;
       final display = formatBrowserDisplayUrl(widget.workspace.url);
       if (_addressController.text != display) {
         _addressController.text = display;
       }
+      _addressEditing = false;
     }
     // Focusing or leaving the bar shows / dismisses the autocomplete dropdown,
     // and always brings the chrome back (the whole bar must be visible to type).
@@ -194,7 +243,7 @@ class _BrowserPageState extends State<BrowserPage>
   /// the bar is focused: an unfocused programmatic text update (keeping the bar
   /// in step with the active tab) must not trigger a rebuild.
   void _onAddressTextChanged() {
-    if (_addressFocus.hasFocus && mounted) {
+    if (_addressEditing && mounted) {
       setState(() {});
     }
   }
@@ -216,7 +265,7 @@ class _BrowserPageState extends State<BrowserPage>
     // editing it right now. An empty URL is applied too, so switching to a
     // blank new tab (or closing the last one) clears the previous address. The
     // shown text is the clean host form; the full URL is restored on focus.
-    if (!_addressFocus.hasFocus) {
+    if (!_addressEditing) {
       final display = formatBrowserDisplayUrl(widget.workspace.url);
       if (_addressController.text != display) {
         _addressController.text = display;
@@ -245,7 +294,7 @@ class _BrowserPageState extends State<BrowserPage>
     final workspace = widget.workspace;
     return workspace.chromeCollapsed &&
         workspace.hasPage &&
-        !_addressFocus.hasFocus &&
+        !_addressEditing &&
         !_findVisible &&
         workspace.status == BrowserProxyStatus.ready;
   }
@@ -356,7 +405,7 @@ class _BrowserPageState extends State<BrowserPage>
   /// visually slices the cards underneath; tapping the scrim blurs the bar and
   /// dismisses the overlay.
   List<Widget> _suggestionOverlay() {
-    if (!_addressFocus.hasFocus) {
+    if (!_addressEditing) {
       return const <Widget>[];
     }
     final suggestions = browserAddressSuggestions(
@@ -373,7 +422,7 @@ class _BrowserPageState extends State<BrowserPage>
         key: const ValueKey('address-suggestions-scrim'),
         child: GestureDetector(
           behavior: HitTestBehavior.opaque,
-          onTap: _addressFocus.unfocus,
+          onTap: _endAddressEditing,
           child: ColoredBox(
             color: Colors.black.withValues(alpha: 0.45),
           ),
@@ -633,12 +682,21 @@ class _BrowserPageState extends State<BrowserPage>
   }
 
   Widget _appBar(BuildContext context, BrowserWorkspaceController workspace) {
+    // While the address bar is focused the surrounding chrome collapses: the
+    // room button, the bookmark star and the reload control all step aside so
+    // the URL field can span the whole top bar, with a compact `Cancel` on the
+    // right (the iOS editing layout). This also stops the field from being
+    // squeezed into a handful of points while the selection handles are up.
+    final editing = _addressEditing;
     return AppBar(
-        leading: IconButton(
-          tooltip: 'Room',
-          icon: const Icon(Icons.arrow_back_rounded),
-          onPressed: () => Navigator.of(context).maybePop(),
-        ),
+        automaticallyImplyLeading: false,
+        leading: editing
+            ? null
+            : IconButton(
+                tooltip: 'Room',
+                icon: const Icon(Icons.arrow_back_rounded),
+                onPressed: () => Navigator.of(context).maybePop(),
+              ),
         titleSpacing: 0,
         title: ListenableBuilder(
           listenable: workspace,
@@ -647,52 +705,83 @@ class _BrowserPageState extends State<BrowserPage>
             focusNode: _addressFocus,
             url: workspace.url,
             accent: widget.palette.accentFor(Theme.of(context).brightness),
+            editing: editing,
+            onTap: _beginAddressEditing,
             onSubmitted: _submit,
             onChanged: _onAddressEdited,
           ),
         ),
-        actions: [
-          ListenableBuilder(
-            listenable: workspace,
-            builder: (context, _) {
-              final url = workspace.url;
-              final bookmarked = workspace.isBookmarked(url);
-              return IconButton(
-                tooltip: bookmarked ? 'Remove bookmark' : 'Bookmark',
-                icon: Icon(
-                  bookmarked ? Icons.star_rounded : Icons.star_border_rounded,
-                  color: bookmarked
-                      ? widget.palette.accentFor(Theme.of(context).brightness)
-                      : null,
-                ),
-                onPressed: workspace.hasPage && url.isNotEmpty
-                    ? () => unawaited(
-                        workspace.toggleBookmark(
-                          url: url,
-                          title: workspace.title,
-                        ),
-                      )
-                    : null,
-              );
-            },
-          ),
-          ListenableBuilder(
-            listenable: workspace,
-            builder: (context, _) => IconButton(
-              tooltip: workspace.isLoading ? 'Stop loading' : 'Reload page',
-              icon: Icon(
-                workspace.isLoading
-                    ? Icons.close_rounded
-                    : Icons.refresh_rounded,
-              ),
-              onPressed: !workspace.hasPage
-                  ? null
-                  : () => unawaited(
-                      workspace.isLoading ? _stopActive() : _reloadActive(),
+        actions: editing
+            ? [
+                // The compact `Cancel` that leaves the editing layout and
+                // restores the full chrome.
+                Padding(
+                  padding: const EdgeInsets.only(right: 6),
+                  child: TextButton(
+                    key: const ValueKey('address-cancel'),
+                    onPressed: _endAddressEditing,
+                    style: TextButton.styleFrom(
+                      minimumSize: Size.zero,
+                      padding: const EdgeInsets.symmetric(horizontal: 10),
+                      tapTargetSize: MaterialTapTargetSize.shrinkWrap,
+                      visualDensity: VisualDensity.compact,
                     ),
-            ),
-          ),
-        ],
+                    child: const Text('Cancel'),
+                  ),
+                ),
+              ]
+            : [
+                ListenableBuilder(
+                  listenable: workspace,
+                  builder: (context, _) {
+                    final url = workspace.url;
+                    final bookmarked = workspace.isBookmarked(url);
+                    return IconButton(
+                      tooltip: bookmarked ? 'Remove bookmark' : 'Bookmark',
+                      visualDensity: VisualDensity.compact,
+                      icon: Icon(
+                        bookmarked
+                            ? Icons.star_rounded
+                            : Icons.star_border_rounded,
+                        color: bookmarked
+                            ? widget.palette.accentFor(
+                                Theme.of(context).brightness,
+                              )
+                            : null,
+                      ),
+                      onPressed: workspace.hasPage && url.isNotEmpty
+                          ? () => unawaited(
+                              workspace.toggleBookmark(
+                                url: url,
+                                title: workspace.title,
+                              ),
+                            )
+                          : null,
+                    );
+                  },
+                ),
+                ListenableBuilder(
+                  listenable: workspace,
+                  builder: (context, _) => IconButton(
+                    tooltip: workspace.isLoading
+                        ? 'Stop loading'
+                        : 'Reload page',
+                    visualDensity: VisualDensity.compact,
+                    icon: Icon(
+                      workspace.isLoading
+                          ? Icons.close_rounded
+                          : Icons.refresh_rounded,
+                    ),
+                    onPressed: !workspace.hasPage
+                        ? null
+                        : () => unawaited(
+                            workspace.isLoading
+                                ? _stopActive()
+                                : _reloadActive(),
+                          ),
+                  ),
+                ),
+              ],
         bottom: PreferredSize(
           preferredSize: const Size.fromHeight(2),
           child: ListenableBuilder(
@@ -893,8 +982,11 @@ class _BrowserPageState extends State<BrowserPage>
                 onPressed: () => unawaited(widget.workspace.clearRecents()),
                 // A compact button keeps the `Recent` header the same height as
                 // the `Bookmarks` / `Nodes` labels, so the section spacing
-                // above and below stays even.
+                // above and below stays even. Clearing the history is a
+                // secondary, destructive action, so it is muted rather than
+                // accented.
                 style: TextButton.styleFrom(
+                  foregroundColor: theme.colorScheme.onSurfaceVariant,
                   visualDensity: VisualDensity.compact,
                   tapTargetSize: MaterialTapTargetSize.shrinkWrap,
                   minimumSize: Size.zero,
@@ -1049,15 +1141,16 @@ class _PageActionsSheet extends StatelessWidget {
 
   @override
   Widget build(BuildContext context) {
+    final theme = Theme.of(context);
+    final danger = theme.colorScheme.error;
     return SafeArea(
       child: Column(
         mainAxisSize: MainAxisSize.min,
         crossAxisAlignment: CrossAxisAlignment.stretch,
         children: [
-          const Padding(
-            padding: EdgeInsets.fromLTRB(18, 4, 18, 10),
-            child: TunnSectionLabel('Page'),
-          ),
+          // The sheet has a single section, so the redundant `PAGE` header is
+          // dropped and the first row follows the grabber directly.
+          const SizedBox(height: 4),
           ListTile(
             enabled: canCopyUrl,
             leading: const Icon(Icons.link_rounded),
@@ -1078,52 +1171,133 @@ class _PageActionsSheet extends StatelessWidget {
             enabled: canUsePage,
             leading: const Icon(Icons.text_fields_rounded),
             title: const Text('Page zoom'),
-            trailing: Row(
-              mainAxisSize: MainAxisSize.min,
-              children: [
-                IconButton(
-                  tooltip: 'Zoom out',
-                  icon: const Icon(Icons.text_decrease_rounded),
-                  onPressed: canUsePage && canZoomOut
-                      ? () => Navigator.of(context).pop(_PageAction.zoomOut)
-                      : null,
-                ),
-                TextButton(
-                  key: const ValueKey('page-zoom-reset'),
-                  onPressed: canUsePage
-                      ? () => Navigator.of(context).pop(_PageAction.resetZoom)
-                      : null,
-                  style: TextButton.styleFrom(
-                    visualDensity: VisualDensity.compact,
-                    tapTargetSize: MaterialTapTargetSize.shrinkWrap,
-                    minimumSize: Size.zero,
-                    padding: const EdgeInsets.symmetric(horizontal: 8),
-                  ),
-                  child: Text(
-                    _zoomLabel,
-                    key: const ValueKey('page-zoom-label'),
-                  ),
-                ),
-                IconButton(
-                  tooltip: 'Zoom in',
-                  icon: const Icon(Icons.text_increase_rounded),
-                  onPressed: canUsePage && canZoomIn
-                      ? () => Navigator.of(context).pop(_PageAction.zoomIn)
-                      : null,
-                ),
-              ],
+            trailing: _ZoomStepper(
+              label: _zoomLabel,
+              canReset: canUsePage,
+              canZoomIn: canUsePage && canZoomIn,
+              canZoomOut: canUsePage && canZoomOut,
+              onZoomOut: () => Navigator.of(context).pop(_PageAction.zoomOut),
+              onReset: () => Navigator.of(context).pop(_PageAction.resetZoom),
+              onZoomIn: () => Navigator.of(context).pop(_PageAction.zoomIn),
             ),
             onTap: canUsePage
                 ? () => Navigator.of(context).pop(_PageAction.resetZoom)
                 : null,
           ),
+          const Divider(
+            key: ValueKey('page-actions-divider'),
+            height: 1,
+            indent: 16,
+            endIndent: 16,
+          ),
           ListTile(
-            leading: const Icon(Icons.delete_outline_rounded),
-            title: const Text('Clear site data'),
+            leading: Icon(Icons.delete_outline_rounded, color: danger),
+            title: Text(
+              'Clear site data',
+              key: const ValueKey('clear-site-data-label'),
+              style: TextStyle(color: danger),
+            ),
             onTap: () => Navigator.of(context).pop(_PageAction.clearSiteData),
           ),
           const SizedBox(height: 8),
         ],
+      ),
+    );
+  }
+}
+
+/// The `A− / 100% / A+` page-zoom stepper: a bounded, bordered pill of two
+/// round 40×40 controls around a compact percentage, so the zoom controls read
+/// as buttons with comfortable touch targets rather than unbounded floating
+/// text. The percentage stays legible without competing with the buttons.
+class _ZoomStepper extends StatelessWidget {
+  const _ZoomStepper({
+    required this.label,
+    required this.canReset,
+    required this.canZoomIn,
+    required this.canZoomOut,
+    required this.onZoomOut,
+    required this.onReset,
+    required this.onZoomIn,
+  });
+
+  /// The zoom rendered as a whole percent, e.g. `100%`.
+  final String label;
+  final bool canReset;
+  final bool canZoomIn;
+  final bool canZoomOut;
+  final VoidCallback onZoomOut;
+  final VoidCallback onReset;
+  final VoidCallback onZoomIn;
+
+  @override
+  Widget build(BuildContext context) {
+    final theme = Theme.of(context);
+    final scheme = theme.colorScheme;
+    return Container(
+      key: const ValueKey('page-zoom-stepper'),
+      padding: const EdgeInsets.all(2),
+      decoration: BoxDecoration(
+        color: scheme.surfaceContainerHighest,
+        borderRadius: BorderRadius.circular(999),
+        border: Border.all(color: scheme.outlineVariant),
+      ),
+      child: Row(
+        mainAxisSize: MainAxisSize.min,
+        children: [
+          _ZoomStepButton(
+            tooltip: 'Zoom out',
+            icon: Icons.text_decrease_rounded,
+            onPressed: canZoomOut ? onZoomOut : null,
+          ),
+          TextButton(
+            key: const ValueKey('page-zoom-reset'),
+            onPressed: canReset ? onReset : null,
+            style: TextButton.styleFrom(
+              minimumSize: const Size(48, 40),
+              padding: const EdgeInsets.symmetric(horizontal: 8),
+              tapTargetSize: MaterialTapTargetSize.shrinkWrap,
+              visualDensity: VisualDensity.compact,
+            ),
+            child: Text(
+              label,
+              key: const ValueKey('page-zoom-label'),
+              style: theme.textTheme.labelLarge,
+            ),
+          ),
+          _ZoomStepButton(
+            tooltip: 'Zoom in',
+            icon: Icons.text_increase_rounded,
+            onPressed: canZoomIn ? onZoomIn : null,
+          ),
+        ],
+      ),
+    );
+  }
+}
+
+/// One 40×40 control of the [_ZoomStepper]'s bounded pill.
+class _ZoomStepButton extends StatelessWidget {
+  const _ZoomStepButton({
+    required this.tooltip,
+    required this.icon,
+    required this.onPressed,
+  });
+
+  final String tooltip;
+  final IconData icon;
+  final VoidCallback? onPressed;
+
+  @override
+  Widget build(BuildContext context) {
+    return IconButton(
+      tooltip: tooltip,
+      icon: Icon(icon, size: 20),
+      onPressed: onPressed,
+      style: IconButton.styleFrom(
+        minimumSize: const Size(40, 40),
+        padding: EdgeInsets.zero,
+        tapTargetSize: MaterialTapTargetSize.shrinkWrap,
       ),
     );
   }
@@ -1311,18 +1485,24 @@ class TabSwitcherSheet extends StatelessWidget {
             crossAxisAlignment: CrossAxisAlignment.stretch,
             children: [
               Padding(
-                padding: const EdgeInsets.fromLTRB(18, 4, 18, 10),
+                padding: const EdgeInsets.fromLTRB(18, 4, 8, 10),
                 child: Row(
                   children: [
                     const TunnSectionLabel('Tabs'),
                     const Spacer(),
-                    if (workspace.tabCount > 0)
+                    // `Close all` is only meaningful with more than one tab
+                    // open — with a single tab the row's own `×` says the same
+                    // thing — and it is the destructive bulk action, so it is
+                    // tinted with the danger colour rather than the accent.
+                    if (workspace.tabCount > 1)
                       TextButton(
                         key: const ValueKey('close-all-tabs'),
                         onPressed: () => unawaited(_closeAll(context)),
-                        // Compact, matching the home `Recent` section's `Clear`,
-                        // so the header keeps the label's own height.
+                        // Compact, so the header keeps the label's own height;
+                        // the right inset lines the text up with the rows'
+                        // trailing `×`.
                         style: TextButton.styleFrom(
+                          foregroundColor: theme.colorScheme.error,
                           visualDensity: VisualDensity.compact,
                           tapTargetSize: MaterialTapTargetSize.shrinkWrap,
                           minimumSize: Size.zero,
@@ -1349,6 +1529,9 @@ class TabSwitcherSheet extends StatelessWidget {
                     ),
                     child: ListTile(
                       key: ValueKey('tab-row-${tab.id}'),
+                      // The right inset matches the header's, so every row's
+                      // trailing `×` sits in the same column as `Close all`.
+                      contentPadding: const EdgeInsets.only(left: 16, right: 8),
                       selected: tab.id == activeId,
                       leading: Icon(
                         tab.id == activeId
@@ -1361,19 +1544,28 @@ class TabSwitcherSheet extends StatelessWidget {
                         _tabTitle(tab),
                         maxLines: 1,
                         overflow: TextOverflow.ellipsis,
+                        style: tab.id == activeId
+                            ? theme.textTheme.bodyLarge?.copyWith(
+                                color: theme.colorScheme.primary,
+                                fontWeight: FontWeight.w600,
+                              )
+                            : null,
                       ),
+                      // The URL is secondary information: always muted, even on
+                      // the accented active row, and stripped of its scheme.
                       subtitle: Text(
-                        tab.url.isEmpty ? 'about:blank' : tab.url,
+                        _tabSubtitle(tab),
                         maxLines: 1,
                         overflow: TextOverflow.ellipsis,
+                        style: theme.textTheme.bodySmall?.copyWith(
+                          color: theme.colorScheme.onSurfaceVariant,
+                        ),
                       ),
                       onTap: () {
                         workspace.switchTab(tab.id);
                         Navigator.of(context).pop();
                       },
-                      trailing: IconButton(
-                        tooltip: 'Close tab',
-                        icon: const Icon(Icons.close_rounded),
+                      trailing: _TabCloseButton(
                         onPressed: () => unawaited(_closeTab(context, tab)),
                       ),
                     ),
@@ -1461,18 +1653,64 @@ class TabSwitcherSheet extends StatelessWidget {
     final host = browserHostOf(tab.url);
     return host ?? 'New tab';
   }
+
+  /// The muted second line for [tab]: the clean, scheme-stripped URL, or
+  /// `Start page` for a blank tab — never the raw `about:blank`.
+  static String _tabSubtitle(BrowserTab tab) {
+    final url = tab.url;
+    if (url.isEmpty) {
+      return 'Start page';
+    }
+    return formatBrowserDisplayUrl(url);
+  }
 }
 
-/// The editable address bar. It shows a clear button while it is focused and
-/// has text, and submits on Enter. Its leading icon says where the current URL
-/// points: the room tunnel (`*.tunn`), a secure public site (`https://`), or the
-/// open web.
+/// The tab switcher's trailing close control: a 40×40 tap target whose glyph
+/// sits in the same right-edge column as the header's `Close all`.
+class _TabCloseButton extends StatelessWidget {
+  const _TabCloseButton({required this.onPressed});
+
+  final VoidCallback onPressed;
+
+  @override
+  Widget build(BuildContext context) {
+    final theme = Theme.of(context);
+    return SizedBox(
+      width: 40,
+      height: 40,
+      child: IconButton(
+        tooltip: 'Close tab',
+        icon: const Icon(Icons.close_rounded),
+        onPressed: onPressed,
+        style: IconButton.styleFrom(
+          foregroundColor: theme.colorScheme.onSurfaceVariant,
+          padding: EdgeInsets.zero,
+          tapTargetSize: MaterialTapTargetSize.shrinkWrap,
+        ),
+      ),
+    );
+  }
+}
+
+/// The editable address bar.
+///
+/// While it is blurred it renders as a read-only, input-styled display of the
+/// current address in its clean host form ([formatBrowserDisplayUrl]) that
+/// ellipsizes at the right edge instead of hard-clipping mid-character; tapping
+/// it focuses the bar. While it is focused it becomes the editable field
+/// showing the full URL, with a clear button, so the whole bar is available for
+/// typing.
+///
+/// Its leading icon says where the current URL points: the room tunnel
+/// (`*.tunn`), a secure public site (`https://`), or the open web.
 class _AddressBar extends StatelessWidget {
   const _AddressBar({
     required this.controller,
     required this.focusNode,
     required this.url,
     required this.accent,
+    required this.editing,
+    required this.onTap,
     required this.onSubmitted,
     required this.onChanged,
   });
@@ -1481,6 +1719,13 @@ class _AddressBar extends StatelessWidget {
   final FocusNode focusNode;
   final String url;
   final Color accent;
+
+  /// Whether the bar is in its editable form (the page drives this, because the
+  /// field's focus node is not attached while the read-only display shows).
+  final bool editing;
+
+  /// Enters the editable form (tapping the read-only display).
+  final VoidCallback onTap;
   final ValueChanged<String> onSubmitted;
 
   /// Called when the user edits the field (never for a programmatic swap), so
@@ -1504,50 +1749,123 @@ class _AddressBar extends StatelessWidget {
 
   @override
   Widget build(BuildContext context) {
-    return Padding(
-      padding: const EdgeInsets.symmetric(vertical: 6),
-      // Rebuild when the focus or the text changes, so the suffix clear button
-      // can be dropped to `null` — a `SizedBox.shrink()` still reserves the
-      // suffix constraint's width, which would keep clipping the port.
-      child: ListenableBuilder(
-        listenable: Listenable.merge([focusNode, controller]),
-        builder: (context, _) {
-          final showClear = focusNode.hasFocus && controller.text.isNotEmpty;
-          return TextField(
-            controller: controller,
-            focusNode: focusNode,
-            keyboardType: TextInputType.url,
-            textInputAction: TextInputAction.go,
-            autocorrect: false,
-            enableSuggestions: false,
-            onChanged: onChanged,
-            onSubmitted: onSubmitted,
-            decoration: InputDecoration(
-              isDense: true,
-              hintText: 'laptop:8080',
-              prefixIcon: Icon(
+    // Rebuild on the text change, so the read-only display keeps in step with
+    // the active tab (and the clear button appears only while there is
+    // something to clear — a `SizedBox.shrink()` would still reserve the suffix
+    // constraint's width, which would keep clipping the port).
+    return ListenableBuilder(
+      listenable: controller,
+      builder: (context, _) {
+        return Padding(
+          padding: const EdgeInsets.symmetric(vertical: 4),
+          child: editing ? _editableField(context) : _displayField(context),
+        );
+      },
+    );
+  }
+
+  /// The editing form: the full URL in a bordered field with a clear button,
+  /// tall enough that the iOS selection handles stay clear of the focus border.
+  Widget _editableField(BuildContext context) {
+    return TextField(
+      key: const ValueKey('address-field'),
+      controller: controller,
+      focusNode: focusNode,
+      // The field is only built once the user asks to edit, so it takes focus
+      // itself; the page's focus listener then selects the whole URL.
+      autofocus: true,
+      keyboardType: TextInputType.url,
+      textInputAction: TextInputAction.go,
+      autocorrect: false,
+      enableSuggestions: false,
+      onChanged: onChanged,
+      onSubmitted: onSubmitted,
+      decoration: InputDecoration(
+        isDense: true,
+        // Roomy vertical padding keeps the caret's iOS selection handles off
+        // the focused border.
+        contentPadding: const EdgeInsets.symmetric(
+          horizontal: 12,
+          vertical: 10,
+        ),
+        hintText: 'laptop:8080',
+        prefixIcon: Icon(
+          _prefixIcon,
+          size: 18,
+          color: _isTunnel ? accent : null,
+        ),
+        prefixIconConstraints: const BoxConstraints(minWidth: 38),
+        border: OutlineInputBorder(
+          borderRadius: BorderRadius.circular(10),
+        ),
+        suffixIcon: controller.text.isEmpty
+            ? null
+            : IconButton(
+                tooltip: 'Clear',
+                icon: const Icon(Icons.close_rounded, size: 18),
+                onPressed: () {
+                  controller.clear();
+                  focusNode.requestFocus();
+                },
+              ),
+        suffixIconConstraints: const BoxConstraints(minWidth: 38),
+      ),
+    );
+  }
+
+  /// The read-only form: the address on a single line, styled like the input it
+  /// stands in for. The line ellipsizes so `host.tunn:port` never reads as a
+  /// clipped half-glyph on a narrow phone. Tapping it opens the editor.
+  Widget _displayField(BuildContext context) {
+    final theme = Theme.of(context);
+    final scheme = theme.colorScheme;
+    final fill =
+        theme.inputDecorationTheme.fillColor ?? scheme.surfaceContainerHighest;
+    final text = controller.text;
+    return Material(
+      key: const ValueKey('address-display'),
+      color: fill,
+      borderRadius: BorderRadius.circular(10),
+      clipBehavior: Clip.antiAlias,
+      child: InkWell(
+        onTap: onTap,
+        child: Container(
+          height: 44,
+          padding: const EdgeInsets.symmetric(horizontal: 12),
+          decoration: BoxDecoration(
+            borderRadius: BorderRadius.circular(10),
+            border: Border.all(color: scheme.outlineVariant),
+          ),
+          child: Row(
+            children: [
+              Icon(
                 _prefixIcon,
                 size: 18,
-                color: _isTunnel ? accent : null,
+                color: _isTunnel ? accent : scheme.onSurfaceVariant,
               ),
-              prefixIconConstraints: const BoxConstraints(minWidth: 38),
-              border: OutlineInputBorder(
-                borderRadius: BorderRadius.circular(10),
+              const SizedBox(width: 8),
+              Expanded(
+                child: text.isEmpty
+                    ? Text(
+                        'laptop:8080',
+                        key: const ValueKey('address-display-hint'),
+                        maxLines: 1,
+                        overflow: TextOverflow.ellipsis,
+                        style: theme.textTheme.bodyLarge?.copyWith(
+                          color: scheme.onSurfaceVariant,
+                        ),
+                      )
+                    : Text(
+                        text,
+                        key: const ValueKey('address-display-text'),
+                        maxLines: 1,
+                        overflow: TextOverflow.ellipsis,
+                        style: theme.textTheme.bodyLarge,
+                      ),
               ),
-              suffixIcon: showClear
-                  ? IconButton(
-                      tooltip: 'Clear',
-                      icon: const Icon(Icons.close_rounded, size: 18),
-                      onPressed: () {
-                        controller.clear();
-                        focusNode.requestFocus();
-                      },
-                    )
-                  : null,
-              suffixIconConstraints: const BoxConstraints(minWidth: 38),
-            ),
-          );
-        },
+            ],
+          ),
+        ),
       ),
     );
   }
@@ -1637,7 +1955,7 @@ class _NodeLaunchTile extends StatelessWidget {
         title: Text(
           node.name,
           style: theme.textTheme.titleMedium?.copyWith(
-            fontWeight: FontWeight.w700,
+            fontWeight: FontWeight.w600,
           ),
         ),
         subtitle: Text(
@@ -1645,7 +1963,10 @@ class _NodeLaunchTile extends StatelessWidget {
           maxLines: 1,
           overflow: TextOverflow.ellipsis,
         ),
-        trailing: const Icon(Icons.public_rounded),
+        trailing: _TileTrailingSlot(
+          key: ValueKey('node-trailing-${node.name}'),
+          child: const Icon(Icons.public_rounded, size: 24),
+        ),
       ),
     );
   }
@@ -1687,7 +2008,11 @@ class _BookmarkTile extends StatelessWidget {
             bookmark.title,
             maxLines: 1,
             overflow: TextOverflow.ellipsis,
-            style: theme.textTheme.bodyMedium,
+            // Matches the Nodes card's title weight, so the two sections read
+            // with one type hierarchy.
+            style: theme.textTheme.titleMedium?.copyWith(
+              fontWeight: FontWeight.w600,
+            ),
           ),
           subtitle: Text(
             browserHostOf(bookmark.url) ?? bookmark.url,
@@ -1807,18 +2132,48 @@ class _RecentTile extends StatelessWidget {
           onTap: onTap,
           leading: const Icon(Icons.history_rounded),
           title: Text(
-            url,
+            // The clean host form, so the list is not cluttered with schemes.
+            formatBrowserDisplayUrl(url),
             maxLines: 1,
             overflow: TextOverflow.ellipsis,
             style: theme.textTheme.bodyMedium?.copyWith(fontFamily: 'monospace'),
           ),
-          trailing: IconButton(
-            tooltip: 'Remove recent',
-            icon: const Icon(Icons.close_rounded),
-            onPressed: onRemove,
+          trailing: _TileTrailingSlot(
+            child: IconButton(
+              tooltip: 'Remove recent',
+              // A dimmed, secondary grey — the tile's tap opens the URL, this
+              // only drops it.
+              icon: Icon(
+                Icons.close_rounded,
+                size: 24,
+                color: theme.colorScheme.onSurfaceVariant,
+              ),
+              onPressed: onRemove,
+              style: IconButton.styleFrom(
+                padding: EdgeInsets.zero,
+                tapTargetSize: MaterialTapTargetSize.shrinkWrap,
+              ),
+            ),
           ),
         ),
       ),
+    );
+  }
+}
+
+/// A fixed 40×40 trailing slot shared by the home cards, so every card's
+/// trailing icon lands in the same right-edge column.
+class _TileTrailingSlot extends StatelessWidget {
+  const _TileTrailingSlot({required this.child, super.key});
+
+  final Widget child;
+
+  @override
+  Widget build(BuildContext context) {
+    return SizedBox(
+      width: 40,
+      height: 40,
+      child: Center(child: child),
     );
   }
 }

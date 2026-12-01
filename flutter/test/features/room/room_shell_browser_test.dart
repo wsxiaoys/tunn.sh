@@ -259,7 +259,8 @@ void main() {
 
     expect(find.text('BOOKMARKS'), findsOneWidget);
     expect(find.text('Box dev'), findsOneWidget);
-    expect(find.text('http://grafana.tunn:8080'), findsOneWidget);
+    // The Recent list shows the clean host form, without the scheme.
+    expect(find.text('grafana.tunn:8080'), findsOneWidget);
   });
 
   testWidgets('open tabs survive leaving and re-opening the Browser',
