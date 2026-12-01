@@ -75,7 +75,7 @@ class _LockPageState extends State<LockPage> {
                               unavailable: unavailable,
                             ),
                             const SizedBox(height: 32),
-                            const TunnWordmark(size: 36),
+                            const TunnWordmark(size: 34),
                             const SizedBox(height: 14),
                             Text(
                               widget.controller.message ??
