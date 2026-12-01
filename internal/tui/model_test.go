@@ -993,8 +993,8 @@ func TestFilterNodes(t *testing.T) {
 	if m.query != "gpu" {
 		t.Fatalf("enter should keep the query, got %q", m.query)
 	}
-	if v := plain(m); !strings.Contains(v, "/gpu") || !strings.Contains(v, "esc to clear") {
-		t.Errorf("an active filter should show its indicator:\n%s", v)
+	if v := plain(m); !strings.Contains(v, "/gpu") || !strings.Contains(v, "esc clear filter") {
+		t.Errorf("an active filter should show its indicator in the footer:\n%s", v)
 	}
 	before := m.cursor
 	m = send(m, keyPress("j"))
@@ -1010,7 +1010,7 @@ func TestFilterNodes(t *testing.T) {
 	if got := m.rowCount(); got != all {
 		t.Fatalf("restored rows = %d, want %d", got, all)
 	}
-	if strings.Contains(plain(m), "esc to clear") {
+	if strings.Contains(plain(m), "esc clear filter") {
 		t.Errorf("the indicator should be gone after esc:\n%s", plain(m))
 	}
 
@@ -1128,6 +1128,24 @@ func TestFilterKeepsLayoutStable(t *testing.T) {
 			cleared := send(entered, keyPress("esc"))
 			if got := count(cleared); got != base {
 				t.Errorf("%v nodes=%d: esc changed the height %d -> %d", sz, nodes, base, got)
+			}
+			// With the filter in the footer (vim-style), the table header
+			// itself stays on the exact same line across every filter state.
+			if nodes > 0 {
+				hdrLine := func(mod Model) int {
+					for i, l := range strings.Split(plain(mod), "\n") {
+						if strings.Contains(l, "NAME") && strings.Contains(l, "STATUS") {
+							return i
+						}
+					}
+					return -1
+				}
+				baseHdr := hdrLine(m)
+				for label, st := range map[string]Model{"typing": typed, "zero": zero, "entered": entered, "cleared": cleared} {
+					if got := hdrLine(st); got != baseHdr {
+						t.Errorf("%v nodes=%d: %s shifted table header line %d -> %d", sz, nodes, label, baseHdr, got)
+					}
+				}
 			}
 		}
 	}

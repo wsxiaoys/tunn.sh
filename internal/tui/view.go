@@ -262,14 +262,7 @@ func (m Model) table(W int, heads []string, bases []int, n int,
 	// adding a row or moving the selection never shifts the detail block or
 	// changes how many rows are listed. A long ssh key is clipped and a
 	// short detail padded, so the body is always exactly bodyHeight() lines.
-	// An active (or being typed) filter takes the pane's first line, so the
-	// list below it shrinks by one and the body height is unchanged.
 	budget := m.listRows()
-	var head []string
-	if fb := m.filterBar(W); fb != "" {
-		head = append(head, fb)
-		budget--
-	}
 	det := ""
 	if n > 0 {
 		det = detail(min(m.cursor, n-1))
@@ -307,7 +300,7 @@ func (m Model) table(W int, heads []string, bases []int, n int,
 		block = append(block, "")
 	}
 
-	out := append(head, padRight(line("  ", heads, t.TableHd), W-1)+" ")
+	out := []string{padRight(line("  ", heads, t.TableHd), W-1) + " "}
 	bar := scrollbar(n, start, rows, budget)
 	for i, l := range block {
 		g := " "
@@ -597,22 +590,6 @@ func upDur(d time.Duration) string {
 	return fmt.Sprintf("%dd", int(d.Hours()/24))
 }
 
-// filterBar is the "/" filter's search line: the live input while typing, a
-// subtle indicator while a filter is active, and "" otherwise. It takes the
-// list pane's first line, so the body height never changes with a filter.
-func (m Model) filterBar(W int) string {
-	t := m.theme
-	if m.mode == modeFilter {
-		m.filterIn.SetWidth(max(W-lipgloss.Width(m.filterIn.Prompt)-1, 4))
-		return m.filterIn.View()
-	}
-	if m.query == "" {
-		return ""
-	}
-	hint := "  (esc to clear)"
-	return t.Muted.Render("/"+truncate(m.query, max(W-lipgloss.Width(hint)-2, 4))) + t.Subtle.Render(hint)
-}
-
 // noMatch is the empty state when a filter hides every row. / clears the line
 // by esc, so the message says so.
 func (m Model) noMatch() string {
@@ -837,6 +814,12 @@ func (m Model) footer(W int) string {
 		}
 	case modeAddDevice:
 		hints = []key.Binding{key.NewBinding(key.WithKeys("enter"), key.WithHelp("enter", "select")), k.Back}
+	case modeFilter:
+		hints = []key.Binding{
+			key.NewBinding(key.WithKeys("up", "down"), key.WithHelp("↑/↓", "select")),
+			key.NewBinding(key.WithKeys("enter"), key.WithHelp("enter", "keep")),
+			key.NewBinding(key.WithKeys("esc"), key.WithHelp("esc", "clear")),
+		}
 	default:
 		hints = []key.Binding{k.Filter, k.Add, k.Edit, k.Revoke, k.Help, k.Quit}
 		if m.tab == tabNodes && m.pairReg != nil {
@@ -869,12 +852,24 @@ func (m Model) footer(W int) string {
 		return rule + "\n" + st.Render(truncate(m.flash, W))
 	}
 	left := ""
-	if m.mode == modeNormal {
+	switch {
+	case m.mode == modeFilter:
+		maxIn := max(W-lipgloss.Width(right)-lipgloss.Width(m.filterIn.Prompt)-4, 8)
+		m.filterIn.SetWidth(maxIn)
+		left = m.filterIn.View()
+	case m.mode == modeNormal && m.query != "":
+		maxQ := max(W-lipgloss.Width(right)-4, 6)
+		left = t.Accent.Render("/") + t.Text.Render(truncate(m.query, maxQ))
+	case m.mode == modeNormal:
 		left = t.Muted.Render(fmt.Sprintf("%d/%d nodes online", len(m.online), len(m.nodes())))
 	}
 	line := justify(left, right, W)
 	if lipgloss.Width(line) > W {
-		line = right
+		if m.mode == modeFilter {
+			line = truncate(left, W)
+		} else {
+			line = right
+		}
 	}
 	return rule + "\n" + line
 }
