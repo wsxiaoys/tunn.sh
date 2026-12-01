@@ -71,8 +71,14 @@ class BrowserTab extends ChangeNotifier {
   BrowserNavigationState? get _navigation => driver.navigation.value;
 
   /// The current page URL: the web view's reported URL once it has one, else the
-  /// last address the user submitted.
+  /// last address the user submitted. While the last navigation failed, the
+  /// attempted URL is kept — a provisional failure leaves the web view reporting
+  /// the *previous* page, and the address bar must not silently revert to it.
   String get url {
+    final failure = lastError;
+    if (failure != null && failure.url.isNotEmpty) {
+      return failure.url;
+    }
     final navigation = _navigation;
     if (navigation != null && navigation.url.isNotEmpty) {
       return navigation.url;
@@ -99,6 +105,30 @@ class BrowserTab extends ChangeNotifier {
   /// web view reported), as opposed to its empty new-tab state.
   bool get hasPage =>
       _address.isNotEmpty || (_navigation?.url.isNotEmpty ?? false);
+
+  /// The `estimatedProgress` below which a still-loading document has not
+  /// painted its content yet. The page shows the subtle connecting state while
+  /// a fresh load is under this mark, so a cold tab never looks frozen.
+  static const double connectingProgress = 0.15;
+
+  /// Whether this tab has ever finished loading a page (a navigation state that
+  /// reported a URL with `isLoading == false`). Once true, a new load paints
+  /// over the page already on screen, so the connecting state is not needed.
+  bool _hasRenderedContent = false;
+
+  /// Whether the tab is waiting on a fresh document that has not painted yet:
+  /// it is loading, has no failure, has never rendered a page, and its progress
+  /// is still early. The page covers the otherwise blank (black) viewport with
+  /// a minimal connecting state while this is true.
+  bool get isConnecting {
+    if (!isLoading || lastError != null || _hasRenderedContent) {
+      return false;
+    }
+    final navigation = _navigation;
+    return navigation != null &&
+        navigation.url.isNotEmpty &&
+        progress < connectingProgress;
+  }
 
   /// The native web-view controller, when the driver is a real
   /// [NativeBrowserController] (i.e. not a test fake). Null means the page
@@ -220,7 +250,16 @@ class BrowserTab extends ChangeNotifier {
     return driver.loadUrl(target);
   }
 
-  void _onDriverChanged() => notifyListeners();
+  void _onDriverChanged() {
+    final navigation = _navigation;
+    if (navigation != null &&
+        !navigation.isLoading &&
+        navigation.url.isNotEmpty) {
+      // The document finished: keep the connecting state off from now on.
+      _hasRenderedContent = true;
+    }
+    notifyListeners();
+  }
 
   void _onOpenNewTab(String url) => onOpenNewTab?.call(url);
 

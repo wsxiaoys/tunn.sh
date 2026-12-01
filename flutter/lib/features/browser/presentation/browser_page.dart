@@ -776,18 +776,42 @@ class _BrowserPageState extends State<BrowserPage>
           // A blank new tab shows the home state over its empty web view.
           children.add(Positioned.fill(child: _home(context)));
         }
+        if (active.isConnecting) {
+          // A fresh load that has not painted yet: a minimal connecting state
+          // on the dark canvas, so the viewport never looks dead/frozen.
+          children.add(
+            Positioned.fill(
+              key: const ValueKey('browser-connecting'),
+              child: _ConnectingOverlay(host: _connectingHost(active)),
+            ),
+          );
+        }
         final error = active.lastError;
         if (error != null) {
+          // A provisional failure often arrives with an empty URL (the web
+          // view's `url` is still nil), so fall back to the address the tab is
+          // on — host extraction must never see "".
+          final failingUrl = error.url.isNotEmpty ? error.url : active.url;
+          final offlineNode =
+              browserOfflineNodeName(failingUrl, workspace.nodes);
           children.add(
-            Positioned(
+            Positioned.fill(
               key: const ValueKey('browser-error'),
-              left: 0,
-              right: 0,
-              top: 0,
-              child: _ErrorBanner(
-                error: error,
-                hint: browserLoadErrorHint(error, workspace.nodes),
+              child: _LoadErrorView(
+                title: browserLoadErrorTitle(
+                  error,
+                  workspace.nodes,
+                  fallbackUrl: active.url,
+                ),
+                hint: browserLoadErrorHint(
+                  error,
+                  workspace.nodes,
+                  fallbackUrl: active.url,
+                ),
+                message: error.message,
+                offline: offlineNode != null,
                 onRetry: () => unawaited(active.retry()),
+                onNodes: () => unawaited(_openNodePicker()),
               ),
             ),
           );
@@ -914,6 +938,13 @@ class _BrowserPageState extends State<BrowserPage>
       proxyPass: endpoint.password,
       initialUrl: tab.url.isEmpty ? null : tab.url,
     );
+  }
+
+  /// The `<displayHost>` the connecting state names for [tab]: the host it is
+  /// dialing, or its clean display form when the URL has no parseable host.
+  String _connectingHost(BrowserTab tab) {
+    final url = tab.url;
+    return browserHostOf(url) ?? formatBrowserDisplayUrl(url);
   }
 
   /// Steps the active tab [delta] places on a bottom-bar swipe, with a light
@@ -1972,54 +2003,135 @@ Future<int?> showBrowserPortSheet(
   );
 }
 
-/// The load-failure overlay: the message, an optional hint, and Retry.
-class _ErrorBanner extends StatelessWidget {
-  const _ErrorBanner({
-    required this.error,
+/// The full-page load-failure state shown over the web view: a subtle centred
+/// icon, a concise headline, an actionable hint, `Retry` plus a `Nodes` escape,
+/// and the muted technical detail. It uses the theme's surface colour, so a
+/// failed navigation is a clean dark page rather than a blinding white
+/// `WKWebView` under a crimson strip.
+class _LoadErrorView extends StatelessWidget {
+  const _LoadErrorView({
+    required this.title,
     required this.hint,
+    required this.message,
+    required this.offline,
     required this.onRetry,
+    required this.onNodes,
   });
 
-  final BrowserLoadError error;
+  /// The concise headline, e.g. `Can't reach gpu.tunn` or `gpu is offline`.
+  final String title;
+
+  /// The actionable advice for the failure, or null when there is none.
   final String? hint;
+
+  /// The technical error detail, shown muted beneath the actions.
+  final String message;
+
+  /// Whether the failing host is a room node the room reports as offline, which
+  /// swaps the icon from a generic unreachable page to a severed connection.
+  final bool offline;
+
   final VoidCallback onRetry;
+  final VoidCallback onNodes;
 
   @override
   Widget build(BuildContext context) {
     final theme = Theme.of(context);
-    final danger = theme.colorScheme.error;
-    return Material(
-      color: theme.colorScheme.errorContainer,
-      child: Padding(
-        padding: const EdgeInsets.fromLTRB(14, 10, 8, 10),
-        child: Row(
-          crossAxisAlignment: CrossAxisAlignment.start,
+    final muted = theme.colorScheme.onSurfaceVariant;
+    return ColoredBox(
+      color: theme.colorScheme.surface,
+      child: Center(
+        child: SingleChildScrollView(
+          padding: const EdgeInsets.symmetric(horizontal: 28, vertical: 24),
+          child: Column(
+            mainAxisSize: MainAxisSize.min,
+            children: [
+              Icon(
+                offline ? Icons.wifi_off_rounded : Icons.cloud_off_rounded,
+                size: 44,
+                color: muted,
+              ),
+              const SizedBox(height: 16),
+              Text(
+                title,
+                key: const ValueKey('load-error-title'),
+                textAlign: TextAlign.center,
+                style: theme.textTheme.titleMedium?.copyWith(
+                  fontWeight: FontWeight.w600,
+                ),
+              ),
+              if (hint != null && hint!.isNotEmpty) ...[
+                const SizedBox(height: 8),
+                Text(
+                  hint!,
+                  key: const ValueKey('load-error-hint'),
+                  textAlign: TextAlign.center,
+                  style: theme.textTheme.bodyMedium?.copyWith(color: muted),
+                ),
+              ],
+              const SizedBox(height: 20),
+              FilledButton.icon(
+                key: const ValueKey('load-error-retry'),
+                onPressed: onRetry,
+                icon: const Icon(Icons.refresh_rounded, size: 18),
+                label: const Text('Retry'),
+              ),
+              const SizedBox(height: 4),
+              TextButton.icon(
+                key: const ValueKey('load-error-nodes'),
+                onPressed: onNodes,
+                icon: const Icon(Icons.public_rounded, size: 18),
+                label: const Text('Nodes'),
+              ),
+              const SizedBox(height: 18),
+              Text(
+                message,
+                key: const ValueKey('load-error-detail'),
+                textAlign: TextAlign.center,
+                maxLines: 3,
+                overflow: TextOverflow.ellipsis,
+                style: theme.textTheme.bodySmall?.copyWith(color: muted),
+              ),
+            ],
+          ),
+        ),
+      ),
+    );
+  }
+}
+
+/// The minimal connecting state shown on a fresh load before the page has
+/// painted anything: a small spinner and `Connecting to <host>…` on the dark
+/// canvas, so the viewport never looks like a frozen black screen.
+class _ConnectingOverlay extends StatelessWidget {
+  const _ConnectingOverlay({required this.host});
+
+  /// The host being dialed, or `""` when the tab has no host yet.
+  final String host;
+
+  @override
+  Widget build(BuildContext context) {
+    final theme = Theme.of(context);
+    return ColoredBox(
+      color: theme.colorScheme.surface,
+      child: Center(
+        child: Column(
+          mainAxisSize: MainAxisSize.min,
           children: [
-            Icon(Icons.error_outline_rounded, color: danger),
-            const SizedBox(width: 10),
-            Expanded(
-              child: Column(
-                crossAxisAlignment: CrossAxisAlignment.start,
-                children: [
-                  Text(
-                    'Could not load ${error.url}',
-                    style: theme.textTheme.bodyMedium?.copyWith(
-                      fontWeight: FontWeight.w700,
-                    ),
-                  ),
-                  const SizedBox(height: 2),
-                  Text(error.message, style: theme.textTheme.bodySmall),
-                  if (hint != null) ...[
-                    const SizedBox(height: 4),
-                    Text(
-                      hint!,
-                      style: theme.textTheme.bodySmall?.copyWith(color: danger),
-                    ),
-                  ],
-                ],
+            const SizedBox(
+              width: 26,
+              height: 26,
+              child: CircularProgressIndicator(strokeWidth: 2.5),
+            ),
+            const SizedBox(height: 14),
+            Text(
+              host.isEmpty ? 'Connecting…' : 'Connecting to $host…',
+              key: const ValueKey('connecting-label'),
+              textAlign: TextAlign.center,
+              style: theme.textTheme.bodyMedium?.copyWith(
+                color: theme.colorScheme.onSurfaceVariant,
               ),
             ),
-            TextButton(onPressed: onRetry, child: const Text('Retry')),
           ],
         ),
       ),
