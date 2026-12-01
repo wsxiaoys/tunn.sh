@@ -25,6 +25,10 @@ class _FakeSocksBackend implements TunnSocksBackend {
   final List<String> resets = <String>[];
   final List<String> stops = <String>[];
 
+  /// The reply `reset` returns; a test sets it to a new `addr` to drive a
+  /// re-bind on a foreground resume.
+  String resetReply = '{"ok":true}';
+
   @override
   String start({
     required String relay,
@@ -52,7 +56,7 @@ class _FakeSocksBackend implements TunnSocksBackend {
   @override
   String reset(String addr) {
     resets.add(addr);
-    return '{"ok":true}';
+    return resetReply;
   }
 
   @override
@@ -208,6 +212,32 @@ void main() {
     expect(backend.resets, ['127.0.0.1:54321']);
     // The listener the web view is bound to is untouched.
     expect(proxy.endpoint!.addr, '127.0.0.1:54321');
+  });
+
+  testWidgets('a resume that re-bound a new port re-points the workspace',
+      (tester) async {
+    final controller = await readyController();
+
+    await tester.pumpWidget(shell(controller));
+    await settle(tester);
+    await openBrowser(tester);
+    expect(proxy.isRunning, isTrue);
+
+    // A live tab, so the re-bind has a web view to re-point.
+    await tester.tap(find.byTooltip('Tabs'));
+    await settle(tester);
+    await tester.tap(find.text('New tab'));
+    await settle(tester);
+
+    // iOS reclaimed the loopback socket and the engine could not rebind the old
+    // port, so the reset reports a fresh one.
+    backend.resetReply = '{"ok":true,"addr":"127.0.0.1:60000"}';
+    await resume(tester);
+
+    expect(backend.resets, ['127.0.0.1:54321']);
+    expect(proxy.endpoint!.addr, '127.0.0.1:60000');
+    final page = tester.widget<BrowserPage>(find.byType(BrowserPage));
+    expect(page.workspace.endpoint!.addr, '127.0.0.1:60000');
   });
 
   testWidgets('re-enrolling stops the proxy', (tester) async {

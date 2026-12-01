@@ -9,8 +9,9 @@
 // in-process engine (internal/dial), so a browser request gets the same LAN
 // direct / WAN QUIC punching / peer-relay / relay fallback path the CLI has.
 // A pooled connection that has gone stale is evicted and redialed
-// transparently, and the 127.0.0.1 listener stays up across it — which is what
-// lets a mobile app resume a browser session after being backgrounded.
+// transparently, and the 127.0.0.1 listener is re-established on a foreground
+// resume — which is what lets a mobile app resume a browser session after
+// being backgrounded (iOS reclaims a suspended process's listening sockets).
 //
 // The listener is loopback-only and every session must complete RFC 1929 auth
 // with a per-start random username and password, so another local process
@@ -75,6 +76,10 @@ const (
 	directDialTimeout = 15 * time.Second
 )
 
+// errClosed is returned by Reset after Close: the server is gone, so there is
+// nothing left to re-listen for.
+var errClosed = errors.New("socks: server is closed")
+
 // NodeEntry names one room node and pins its inner SSH host key (an
 // authorized_keys line). HostKey is required: a node without a pinned key is
 // not routed, since the relay's answer alone must not decide who the node is.
@@ -109,11 +114,16 @@ type Config struct {
 	Dialer Dialer
 }
 
-// Server is a running SOCKS5 proxy. Start listens on 127.0.0.1:0 and never
-// changes that address for the life of the server, so the caller can hand the
-// address to a browser once and keep it across a Reset.
+// Server is a running SOCKS5 proxy. Start listens on 127.0.0.1:0. The address
+// is stable across a Reset when the old port is free, and Reset returns the new
+// address when it is not, so the caller can hand the address to a browser and
+// re-point it after a foreground resume.
 type Server struct {
-	ln     net.Listener
+	// lnMu guards ln: Reset swaps the listener (a suspended app's socket is
+	// reclaimed), while Addr and Close read it.
+	lnMu sync.Mutex
+	ln   net.Listener
+
 	user   string
 	pass   string
 	dialer Dialer
@@ -174,13 +184,17 @@ func Start(cfg Config) (*Server, error) {
 	}
 	s.UpdateNodes(cfg.Nodes)
 	s.wg.Add(1)
-	go s.serve()
+	go s.serve(ln)
 	return s, nil
 }
 
 // Addr is the loopback address ("127.0.0.1:<port>") the browser is configured
-// with.
-func (s *Server) Addr() string { return s.ln.Addr().String() }
+// with. It changes only when a Reset could not reuse the previous port.
+func (s *Server) Addr() string {
+	s.lnMu.Lock()
+	defer s.lnMu.Unlock()
+	return s.ln.Addr().String()
+}
 
 // Username is this run's random SOCKS5 username.
 func (s *Server) Username() string { return s.user }
@@ -216,26 +230,66 @@ func (s *Server) UpdateNodes(nodes []NodeEntry) {
 	}
 }
 
-// Reset drops every pooled SSH client while keeping the 127.0.0.1 listener
-// serving. A mobile app calls it on foreground resume: the browser keeps its
-// configured proxy address, and the next request redials the node.
-func (s *Server) Reset() {
+// Reset drops every pooled SSH client and every active loopback connection, then
+// re-binds the 127.0.0.1 listener. A mobile app calls it on foreground resume:
+// iOS reclaims a suspended process's listening sockets, so the listener has to
+// be re-established or the browser keeps dialing a dead loopback port.
+//
+// The previous port is reused when it is free, so the browser's configured proxy
+// address keeps working; when it cannot be rebound (EADDRINUSE), a fresh
+// ephemeral port is bound. Reset returns the address in effect afterwards, which
+// the caller re-points the web view at when it changed. It is a no-op returning
+// an error after Close, so it never leaks a listener nothing would close.
+func (s *Server) Reset() (string, error) {
 	s.mu.Lock()
 	states := make([]*nodeState, 0, len(s.nodes))
 	for _, ns := range s.nodes {
 		states = append(states, ns)
 	}
+	conns := make([]net.Conn, 0, len(s.conns))
+	for c := range s.conns {
+		conns = append(conns, c)
+	}
 	s.mu.Unlock()
 	for _, ns := range states {
 		ns.close()
 	}
+	for _, c := range conns {
+		_ = c.Close()
+	}
+
+	s.lnMu.Lock()
+	defer s.lnMu.Unlock()
+	// Racing Close already cancelled the server; re-listening here would leave a
+	// listener serving a context that is gone.
+	if s.ctx.Err() != nil {
+		return "", errClosed
+	}
+	prev := s.ln.Addr().String()
+	// Closing the old listener makes any stalled serve() exit on its Accept
+	// error instead of spinning on the defunct socket.
+	_ = s.ln.Close()
+	ln, err := net.Listen("tcp", prev)
+	if err != nil {
+		ln, err = net.Listen("tcp", "127.0.0.1:0")
+		if err != nil {
+			return "", err
+		}
+	}
+	s.ln = ln
+	s.wg.Add(1)
+	go s.serve(ln)
+	return ln.Addr().String(), nil
 }
 
 // Close cancels the context, closes the listener, and closes every pooled SSH
 // client and active connection.
 func (s *Server) Close() error {
 	s.cancel()
-	err := s.ln.Close()
+	s.lnMu.Lock()
+	ln := s.ln
+	s.lnMu.Unlock()
+	err := ln.Close()
 	s.mu.Lock()
 	states := make([]*nodeState, 0, len(s.nodes))
 	for _, ns := range s.nodes {
@@ -265,10 +319,13 @@ func (s *Server) logf(format string, args ...any) {
 	fmt.Fprintf(s.log, "tunn.sh: socks: "+format+"\n", args...)
 }
 
-func (s *Server) serve() {
+// serve accepts loopback connections on ln until it is closed. Each call owns
+// exactly one listener, so a Reset that swaps the listener leaves the old
+// goroutine exiting cleanly instead of racing to accept on the new one.
+func (s *Server) serve(ln net.Listener) {
 	defer s.wg.Done()
 	for {
-		c, err := s.ln.Accept()
+		c, err := ln.Accept()
 		if err != nil {
 			return
 		}

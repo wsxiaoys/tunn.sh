@@ -240,6 +240,16 @@ abstract interface class BrowserWebViewDriver {
 
   /// Clears every site's cookies, cache, and local storage.
   Future<void> clearSiteData();
+
+  /// Re-points the web view at a new proxy endpoint: the room's SOCKS5 engine
+  /// re-bound its loopback listener on a foreground resume, so the port the view
+  /// was configured with may have changed. A no-op before [attach].
+  Future<void> updateProxy({
+    required String host,
+    required int port,
+    required String user,
+    required String password,
+  });
 }
 
 /// Drives one native `WKWebView` platform view and observes its navigation
@@ -358,6 +368,21 @@ class NativeBrowserController implements BrowserWebViewDriver {
   /// [attach].
   @override
   Future<void> clearSiteData() => _invoke('clearSiteData');
+
+  /// Re-points the view's data store at a new loopback proxy endpoint (the port
+  /// changed on a foreground resume). A no-op before [attach].
+  @override
+  Future<void> updateProxy({
+    required String host,
+    required int port,
+    required String user,
+    required String password,
+  }) => _invoke('updateProxy', {
+    'proxyHost': host,
+    'proxyPort': port,
+    'proxyUser': user,
+    'proxyPass': password,
+  });
 
   /// Releases the channel, the notifiers, and the new-tab event stream.
   void dispose() {

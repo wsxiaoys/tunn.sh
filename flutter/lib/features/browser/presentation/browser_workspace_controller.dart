@@ -233,6 +233,16 @@ class BrowserTab extends ChangeNotifier {
   /// Clears every site's cookies, cache, and local storage.
   Future<void> clearSiteData() => driver.clearSiteData();
 
+  /// Re-points this tab's web view at [endpoint], after a foreground resume
+  /// re-bound the room proxy's loopback listener on a new port. The credentials
+  /// are unchanged (the engine mints them once per start).
+  Future<void> updateProxy(TunnSocksEndpoint endpoint) => driver.updateProxy(
+    host: endpoint.host,
+    port: endpoint.port,
+    user: endpoint.user,
+    password: endpoint.password,
+  );
+
   /// Clears the last load error and re-navigates to the failed URL (or the
   /// current one), so the Retry button recovers a transient failure.
   Future<void> retry() {
@@ -615,6 +625,26 @@ class BrowserWorkspaceController extends ChangeNotifier {
       _status = BrowserProxyStatus.unavailable;
     }
     notifyListeners();
+  }
+
+  /// Re-points the running proxy's endpoint after a foreground resume re-bound
+  /// its loopback listener on a new port: every live tab re-configures its web
+  /// view, and a tab opened later picks the new address up from [endpoint]. A
+  /// tab whose view cannot re-point keeps its old configuration (the address is
+  /// applied when the tab is recreated).
+  Future<void> updateProxyEndpoint(TunnSocksEndpoint endpoint) async {
+    if (_endpoint == endpoint) {
+      return;
+    }
+    _endpoint = endpoint;
+    notifyListeners();
+    for (final tab in _tabs) {
+      try {
+        await tab.updateProxy(endpoint);
+      } catch (_) {
+        // The tab keeps dialing the old address; nothing else to do.
+      }
+    }
   }
 
   /// Opens a new tab. When [url] is given it is normalized (bare room node

@@ -123,18 +123,27 @@ class _RoomShellState extends State<RoomShell> with WidgetsBindingObserver {
     }
   }
 
-  /// Drops the proxy's pooled node connections on a foreground resume. A no-op
-  /// when the proxy is not running; a bridge error is ignored (the next request
-  /// re-dials anyway).
+  /// Re-establishes the proxy on a foreground resume: drops its pooled node
+  /// connections and stale loopback connections, and re-binds its listener (iOS
+  /// reclaimed a suspended process's listening socket). When the engine could
+  /// not reuse the loopback port, every live tab is re-pointed at the new one;
+  /// when the proxy is not running this is a no-op, and a bridge error is ignored
+  /// (the next request re-dials anyway).
   void _resetSocksPool() {
     final proxy = widget.socksProxy;
     if (proxy == null || !proxy.isRunning) {
       return;
     }
+    final before = proxy.endpoint!.addr;
+    final TunnSocksEndpoint endpoint;
     try {
-      proxy.reset();
+      endpoint = proxy.reset();
     } catch (_) {
       // Not fatal: the pooled sockets will be replaced on the next request.
+      return;
+    }
+    if (endpoint.addr != before) {
+      unawaited(_browserWorkspace.updateProxyEndpoint(endpoint));
     }
   }
 

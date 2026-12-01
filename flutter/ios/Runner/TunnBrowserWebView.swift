@@ -79,6 +79,7 @@ final class TunnBrowserPlatformView: NSObject, FlutterPlatformView {
     configuration.allowsInlineMediaPlayback = true
 
     webView = WKWebView(frame: frame, configuration: configuration)
+    dataStore = store
     channel = FlutterMethodChannel(
       name: "sh.tunn/browser_webview_\(viewId)",
       binaryMessenger: messenger
@@ -128,6 +129,12 @@ final class TunnBrowserPlatformView: NSObject, FlutterPlatformView {
 
   private let webView: WKWebView
   private let channel: FlutterMethodChannel
+
+  /// The data store the web view was built with. WebKit reads
+  /// `proxyConfigurations` from it when a load starts, so re-pointing it here
+  /// (rather than on `webView.configuration`, which is a copy) is what makes a
+  /// changed loopback port take effect on the next navigation.
+  private let dataStore: WKWebsiteDataStore
   private var observations: [NSKeyValueObservation] = []
 
   /// The last URL this view was asked to load. A provisional failure frequently
@@ -387,6 +394,25 @@ final class TunnBrowserPlatformView: NSObject, FlutterPlatformView {
       ) {
         result(nil)
       }
+    case "updateProxy":
+      // The room's SOCKS5 engine re-bound its loopback listener on a foreground
+      // resume and the port may have changed; re-point this view at the new
+      // endpoint. WebKit reads the proxy when a load starts, so the new port
+      // takes effect on the next navigation (or reload).
+      guard let args = call.arguments as? [String: Any],
+        let proxy = Self.socksProxy(from: args)
+      else {
+        result(
+          FlutterError(
+            code: "bad-proxy",
+            message: "updateProxy needs {proxyHost: String, proxyPort: Int}.",
+            details: nil
+          )
+        )
+        return
+      }
+      dataStore.proxyConfigurations = [proxy]
+      result(nil)
     default:
       result(FlutterMethodNotImplemented)
     }

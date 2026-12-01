@@ -84,6 +84,20 @@ class FakeBrowserWebViewDriver implements BrowserWebViewDriver {
 
   int siteDataClears = 0;
 
+  /// Each `updateProxy` call, as `(host, port, user, password)`.
+  final List<(String, int, String, String)> proxyUpdates =
+      <(String, int, String, String)>[];
+
+  @override
+  Future<void> updateProxy({
+    required String host,
+    required int port,
+    required String user,
+    required String password,
+  }) async {
+    proxyUpdates.add((host, port, user, password));
+  }
+
   @override
   Future<void> loadUrl(String url) async {
     loads.add(url);

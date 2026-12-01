@@ -70,6 +70,40 @@ void main() {
       expect(controller.endpoint, isNull);
       expect(controller.unavailableMessage, contains('engine is missing'));
     });
+
+    test('re-points every live tab when a resume re-bound a new port', () async {
+      final controller = build();
+      await controller.ensureProxy();
+      final first = controller.newTab();
+      final second = controller.newTab();
+
+      const rebound = TunnSocksEndpoint(
+        addr: '127.0.0.1:60000',
+        user: 'abcd',
+        password: 'ef01',
+      );
+      await controller.updateProxyEndpoint(rebound);
+
+      expect(controller.endpoint, rebound);
+      expect(factory.drivers[0].proxyUpdates, [
+        ('127.0.0.1', 60000, 'abcd', 'ef01'),
+      ]);
+      expect(factory.drivers[1].proxyUpdates, [
+        ('127.0.0.1', 60000, 'abcd', 'ef01'),
+      ]);
+      // The tabs themselves are untouched.
+      expect(controller.tabs, containsAll(<BrowserTab>[first, second]));
+    });
+
+    test('an unchanged endpoint re-points nothing', () async {
+      final controller = build();
+      await controller.ensureProxy();
+      controller.newTab();
+
+      await controller.updateProxyEndpoint(testSocksEndpoint);
+
+      expect(factory.drivers.single.proxyUpdates, isEmpty);
+    });
   });
 
   group('tabs', () {
