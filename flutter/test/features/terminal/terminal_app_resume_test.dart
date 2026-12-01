@@ -1,8 +1,58 @@
+import 'dart:async';
+
+import 'package:conduit/features/terminal/domain/ssh_terminal_session.dart';
+import 'package:conduit/features/terminal/domain/tunn_dial.dart';
 import 'package:conduit/features/terminal/presentation/terminal_session_controller.dart';
 import 'package:conduit_vt/conduit_vt.dart';
+import 'package:flutter/foundation.dart';
 import 'package:flutter_test/flutter_test.dart';
 
 import '../../support/test_doubles.dart';
+
+/// A session whose teardown fails: its stdout subscription refuses to cancel
+/// (a transport that throws on the way out) and `close()` throws as well. Both
+/// are awaited inside the controller's teardown, so a missing guard there would
+/// escape with `_disconnecting` still latched — after which connect() and
+/// disconnect() both early-return and the session is wedged for good.
+class ThrowingTeardownSession implements SshTerminalSession {
+  ThrowingTeardownSession() {
+    _stdout = StreamController<List<int>>(
+      onCancel: () async => throw StateError('cancel failed'),
+    );
+  }
+
+  late final StreamController<List<int>> _stdout;
+  final Completer<void> _done = Completer<void>();
+  bool alive = true;
+  int closeCount = 0;
+
+  @override
+  ValueListenable<TunnelRoute?>? get tunnelRoute => null;
+
+  @override
+  Future<void> get done => _done.future;
+
+  @override
+  bool get isAlive => alive && !_done.isCompleted;
+
+  @override
+  Stream<List<int>> get stdout => _stdout.stream;
+
+  @override
+  Stream<List<int>> get stderr => const Stream.empty();
+
+  @override
+  Future<void> close() async {
+    closeCount += 1;
+    throw StateError('close failed');
+  }
+
+  @override
+  void resize(int columns, int rows, int pixelWidth, int pixelHeight) {}
+
+  @override
+  Future<void> send(List<int> data) async {}
+}
 
 void main() {
   group('TerminalSessionController foreground resume', () {
@@ -164,6 +214,65 @@ void main() {
       expect(attempts, 3);
       expect(controller.status, TerminalConnectionStatus.failed);
       expect(_terminalText(controller.terminal), contains('Connection closed.'));
+    });
+
+    test('a slow teardown stops reporting a live session first', () async {
+      final release = Completer<void>();
+      final session = TrackableTerminalSession(closeGate: release.future);
+      final repository = CountingTerminalRepository((_) => session);
+      final controller = TerminalSessionController(
+        host: buildHost('slow-close'),
+        repository: repository,
+      );
+      addTearDown(controller.dispose);
+
+      await controller.connect();
+      expect(controller.status, TerminalConnectionStatus.connected);
+
+      final closing = controller.disconnect();
+      await Future<void>.delayed(Duration.zero);
+
+      // The close is still in flight. Reporting "connected" here would be a
+      // controller advertising a session it has already dropped, with every
+      // keystroke then vanishing into a null _session.
+      expect(controller.status, isNot(TerminalConnectionStatus.connected));
+      expect(session.closeCount, 1);
+
+      release.complete();
+      await closing;
+      expect(controller.status, TerminalConnectionStatus.disconnected);
+    });
+
+    test('a teardown that throws leaves the controller recoverable', () async {
+      final throwing = ThrowingTeardownSession();
+      var attempts = 0;
+      final repository = CountingTerminalRepository((_) {
+        attempts += 1;
+        return attempts == 1 ? throwing : TrackableTerminalSession();
+      });
+      final controller = TerminalSessionController(
+        host: buildHost('teardown-throws'),
+        repository: repository,
+      );
+      addTearDown(controller.dispose);
+
+      await controller.connect();
+      expect(controller.status, TerminalConnectionStatus.connected);
+      expect(attempts, 1);
+
+      // The OS killed the sockets while the app was backgrounded, and the
+      // teardown on the way back throws.
+      throwing.alive = false;
+      await controller.handleAppResumed();
+
+      expect(attempts, 2);
+      expect(controller.status, TerminalConnectionStatus.connected);
+
+      // The wedge is gone: a manual Retry reaches a connected session instead of
+      // early-returning on a stuck _disconnecting.
+      await controller.reconnect();
+      expect(attempts, 3);
+      expect(controller.status, TerminalConnectionStatus.connected);
     });
 
     test('isReconnecting is true while an automatic retry is pending', () async {

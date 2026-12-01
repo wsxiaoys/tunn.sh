@@ -177,6 +177,64 @@ void main() {
       expect(parseTunnDialStatus('not json'), isNull);
       expect(parseTunnDialStatus('{"state":"ready"}'), isNull);
     });
+
+    test('reads the resume link state alongside the route', () {
+      final up = parseTunnDialStatus(
+        '{"state":"ready","route":"direct","rtt_ms":12,"link":"up"}',
+      );
+      expect(up, isNotNull);
+      expect(up!.link, TunnelLink.up);
+      expect(up.linkDown, isFalse);
+
+      final down = parseTunnDialStatus(
+        '{"state":"ready","route":"direct","rtt_ms":12,"link":"down"}',
+      );
+      expect(down, isNotNull);
+      expect(down!.link, TunnelLink.down);
+      expect(down.linkDown, isTrue);
+      // Only the transport is detached: the route the session rides is the same,
+      // so the header badge has nothing new to show.
+      expect(down.kind, up.kind);
+      expect(down.rtt, up.rtt);
+    });
+
+    test('a missing or unrecognized link is unknown, never an error', () {
+      final missing = parseTunnDialStatus(
+        '{"state":"ready","route":"direct","rtt_ms":12}',
+      );
+      final garbage = parseTunnDialStatus(
+        '{"state":"ready","route":"direct","rtt_ms":12,"link":"sideways"}',
+      );
+      final wrongType = parseTunnDialStatus(
+        '{"state":"ready","route":"direct","rtt_ms":12,"link":7}',
+      );
+      expect(missing!.link, TunnelLink.unknown);
+      expect(garbage!.link, TunnelLink.unknown);
+      expect(wrongType!.link, TunnelLink.unknown);
+    });
+
+    test('a pending reply is still null, link or not', () {
+      // The poll then leaves the last published route (and its link) in place.
+      expect(parseTunnDialStatus('{"state":"pending","link":"up"}'), isNull);
+      expect(parseTunnDialStatus('{"state":"pending","link":"down"}'), isNull);
+    });
+
+    test('a link-only change is a different value', () {
+      const up = TunnelRoute(
+        kind: TunnelRouteKind.direct,
+        rtt: Duration(milliseconds: 12),
+        link: TunnelLink.up,
+      );
+      const down = TunnelRoute(
+        kind: TunnelRouteKind.direct,
+        rtt: Duration(milliseconds: 12),
+        link: TunnelLink.down,
+      );
+      // Without the link in the value's identity the ValueNotifier would not
+      // fire and the reconnecting notice would never appear.
+      expect(up == down, isFalse);
+      expect(up.hashCode, isNot(down.hashCode));
+    });
   });
 
   group('NativeTunnDial', () {
@@ -251,6 +309,51 @@ void main() {
       final polls = backend.statuses.length;
       await Future<void>.delayed(const Duration(milliseconds: 40));
       expect(backend.statuses.length, polls);
+    });
+
+    test('notifies on a link-only change with the same route and RTT',
+        () async {
+      final server = await _echoServer();
+      addTearDown(server.close);
+      final backend = FakeTunnDialBackend(
+        '{"addr":"127.0.0.1:${server.port}"}',
+        statusReply: '{"state":"ready","route":"relay","rtt_ms":7,"link":"up"}',
+      );
+      final dial = NativeTunnDial(
+        backend,
+        routePollInterval: const Duration(milliseconds: 10),
+      );
+
+      final socket = await dial.connect(
+        const TunnDialTarget(
+          relay: 'tunn.sh',
+          relayPort: 22,
+          target: 'tunn.sh+gpu',
+        ),
+        keyPem: 'KEY',
+        timeout: const Duration(seconds: 5),
+      );
+      final dialSocket = socket as TunnDialSocket;
+      final before = dialSocket.route.value;
+      expect(before, isNotNull);
+      expect(before!.linkDown, isFalse);
+
+      var notifications = 0;
+      dialSocket.route.addListener(() => notifications += 1);
+
+      // The transport drops: same route, same RTT, only the link flips. The
+      // poll must still publish it, or the reconnecting notice never appears.
+      backend.statusReply =
+          '{"state":"ready","route":"relay","rtt_ms":7,"link":"down"}';
+      await Future<void>.delayed(const Duration(milliseconds: 40));
+
+      expect(notifications, greaterThan(0));
+      final after = dialSocket.route.value;
+      expect(after!.linkDown, isTrue);
+      expect(after.kind, before.kind);
+      expect(after.rtt, before.rtt);
+
+      await socket.close();
     });
 
     test('rejects an empty identity key before starting the bridge', () {

@@ -101,6 +101,9 @@ class TerminalSessionController extends ChangeNotifier {
   bool _userDisconnected = false;
   bool _silentReconnect = false;
   bool _disposed = false;
+  // Latches the one-shot "input had nowhere to go" notice, so a keystroke
+  // typed with no live session is reported once instead of spamming the buffer.
+  bool _warnedNoLiveSession = false;
   Timer? _reconnectTimer;
   int _reconnectAttempt = 0;
   TerminalEnterSequence _enterSequence = TerminalEnterSequence.cr;
@@ -131,6 +134,17 @@ class TerminalSessionController extends ChangeNotifier {
   /// winner. It updates in place on a background path upgrade.
   TunnelRoute? get tunnelRoute => _tunnelRoute;
   bool get isConnected => _status == TerminalConnectionStatus.connected;
+
+  /// Whether the embedded dial bridge reports the resume link detached and
+  /// redialing while the session itself is still up. The SSH socket over the
+  /// loopback bridge never errors on a transport drop — the resume engine holds
+  /// the session, buffers the app's bytes and replays them on reattach — so
+  /// this is a "reconnecting" state, not a disconnect: the shell is intact and
+  /// only the engine can recover it. The UI shows a non-destructive notice and
+  /// must not tear the session down.
+  bool get linkReconnecting =>
+      _status == TerminalConnectionStatus.connected &&
+      (_tunnelRoute?.linkDown ?? false);
 
   /// Whether an automatic or foreground-resume reconnect is in flight or
   /// pending. The disconnect overlay uses it to decide between "Reconnecting…"
@@ -222,6 +236,7 @@ class TerminalSessionController extends ChangeNotifier {
         return;
       }
       _session = session;
+      _warnedNoLiveSession = false;
       _tunnelRouteListenable?.removeListener(_handleTunnelRouteChanged);
       _tunnelRouteListenable = session.tunnelRoute;
       _tunnelRoute = _tunnelRouteListenable?.value;
@@ -324,18 +339,33 @@ class TerminalSessionController extends ChangeNotifier {
   /// Cancels every session subscription and tears down the live session,
   /// leaving the controller ready for a fresh [connect]. Shared by
   /// [disconnect] and the silent foreground-resume reconnect.
+  ///
+  /// It is exception-safe and reports the teardown first: a slow or throwing
+  /// close must neither leave the controller advertising a live session (a
+  /// `connected` status with a null `_session` silently swallows input) nor
+  /// abort half-way and strand its caller.
   Future<void> _closeSession() async {
     _connectionGeneration += 1;
 
+    // Stop reporting a live session before the awaited work, so no listener can
+    // observe "connected" with the session already gone.
+    _status = TerminalConnectionStatus.disconnected;
+    _notifyStatus();
+
     _stopStatusPolling();
     _clearNodeStatus();
-    await _resetFilesCache();
+    try {
+      await _resetFilesCache();
+    } on Object {
+      // The cache is being discarded; failing to release it must not abort the
+      // teardown.
+    }
     _resizeTimer?.cancel();
     _resizeTimer = null;
-    await _stdoutSubscription?.cancel();
-    await _stderrSubscription?.cancel();
-    await _doneSubscription?.cancel();
-    await _connectivitySubscription?.cancel();
+    await _cancelQuietly(() => _stdoutSubscription?.cancel());
+    await _cancelQuietly(() => _stderrSubscription?.cancel());
+    await _cancelQuietly(() => _doneSubscription?.cancel());
+    await _cancelQuietly(() => _connectivitySubscription?.cancel());
     _stdoutSubscription = null;
     _stderrSubscription = null;
     _doneSubscription = null;
@@ -352,6 +382,16 @@ class TerminalSessionController extends ChangeNotifier {
     } on Object {
       // A close failure must not block teardown; the transport is already
       // being discarded.
+    }
+  }
+
+  /// Awaits one teardown step, swallowing a failure: a subscription that
+  /// refuses to cancel must not leave the session half-closed.
+  Future<void> _cancelQuietly(Future<void>? Function() cancel) async {
+    try {
+      await cancel();
+    } on Object {
+      // Best-effort: the session is being discarded either way.
     }
   }
 
@@ -425,8 +465,18 @@ class TerminalSessionController extends ChangeNotifier {
     _silentReconnect = true;
     try {
       _disconnecting = true;
-      await _closeSession();
-      _disconnecting = false;
+      try {
+        await _closeSession();
+      } finally {
+        // Unconditional: a throw from the teardown must not leave
+        // _disconnecting latched. connect() and disconnect() both early-return
+        // on it, so a stuck flag wedges the session permanently — the Reconnect
+        // button could never clear it and only "end session" would escape.
+        _disconnecting = false;
+      }
+      if (_disposed) {
+        return;
+      }
       _status = TerminalConnectionStatus.disconnected;
       notifyListeners();
       await connect();
@@ -496,6 +546,16 @@ class TerminalSessionController extends ChangeNotifier {
 
     final session = _session;
     if (session == null) {
+      // No live session to carry the keystroke. Say so once instead of dropping
+      // it in silence: a terminal that accepts input and does nothing with it is
+      // exactly the "frozen" feel this controller must never produce. A session
+      // that is merely reconnecting still holds its live SSH socket (the bridge
+      // buffers and replays), so input never lands here while the link is down.
+      if (!_warnedNoLiveSession) {
+        _warnedNoLiveSession = true;
+        terminal.write('\r\n[no live session: input was not sent]\r\n');
+        _notifyStatus();
+      }
       return;
     }
 

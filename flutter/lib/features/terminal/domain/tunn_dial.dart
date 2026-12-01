@@ -20,32 +20,70 @@ abstract final class TunnelRouteKind {
   static const String relay = 'relay';
 }
 
+/// The resume transport's link state for an embedded dial session, as the Go
+/// bridge reports it (`tunn_dial_status`'s `link`).
+///
+/// The link is not the session: the bridge holds the session in its resume
+/// engine, so while the link is [down] the shell keeps running, the keystrokes
+/// are buffered and replayed on reattach, and only the transport needs to come
+/// back. It is therefore a "reconnecting" state, never a disconnect.
+enum TunnelLink {
+  /// The transport is live.
+  up,
+
+  /// The transport is detached and the engine is redialing.
+  down,
+
+  /// The bridge has not reported a state (an older bridge, or no session yet),
+  /// or reported a value this client does not know.
+  unknown,
+}
+
 /// The live path one embedded-dial session is riding, as the Go bridge reports
 /// it. [rtt] is the candidate path's measured latency; it is zero when the route
 /// carries no measurement (the central relay).
 class TunnelRoute {
-  const TunnelRoute({required this.kind, required this.rtt});
+  const TunnelRoute({
+    required this.kind,
+    required this.rtt,
+    this.link = TunnelLink.unknown,
+  });
 
   final String kind;
   final Duration rtt;
 
-  @override
-  bool operator ==(Object other) =>
-      other is TunnelRoute && other.kind == kind && other.rtt == rtt;
+  /// The resume transport's link state. It is part of this value's identity so
+  /// a link-only change (same kind, same RTT) still notifies the listener.
+  final TunnelLink link;
+
+  /// Whether the engine has detached the transport and is redialing. The
+  /// session is intact while this is true, so the UI shows "reconnecting"
+  /// rather than a disconnect.
+  bool get linkDown => link == TunnelLink.down;
 
   @override
-  int get hashCode => Object.hash(kind, rtt);
+  bool operator ==(Object other) =>
+      other is TunnelRoute &&
+      other.kind == kind &&
+      other.rtt == rtt &&
+      other.link == link;
+
+  @override
+  int get hashCode => Object.hash(kind, rtt, link);
 }
 
 /// Parses the JSON `tunn_dial_status` returns:
 ///
-///   `{"state":"ready","route":"direct","rtt_ms":12}` a route is known
-///   `{"state":"pending"}`                             proxy up, no route yet
-///   `{"error":"unknown proxy"}`                       the address is unregistered
+///   `{"state":"ready","route":"direct","rtt_ms":12,"link":"up"}` a route is known
+///   `{"state":"pending"}`                                        proxy up, no route yet
+///   `{"error":"unknown proxy"}`                                  the address is unregistered
 ///
 /// Returns the route when ready, or null while pending, on an error, or on a
-/// malformed reply (the badge simply does not show). It never throws, so a poll
-/// against a proxy that is starting up or gone is not an error.
+/// malformed reply (the badge simply does not show, and the last published
+/// route stays in place). A missing or unrecognized `link` is [TunnelLink.unknown],
+/// never an exception, so a reply from a bridge that does not report it parses
+/// exactly as before. It never throws, so a poll against a proxy that is
+/// starting up or gone is not an error.
 TunnelRoute? parseTunnDialStatus(String json) {
   final Object? decoded;
   try {
@@ -67,6 +105,11 @@ TunnelRoute? parseTunnDialStatus(String json) {
   return TunnelRoute(
     kind: kind,
     rtt: Duration(milliseconds: ms is num ? ms.round() : 0),
+    link: switch (decoded['link']) {
+      'up' => TunnelLink.up,
+      'down' => TunnelLink.down,
+      _ => TunnelLink.unknown,
+    },
   );
 }
 

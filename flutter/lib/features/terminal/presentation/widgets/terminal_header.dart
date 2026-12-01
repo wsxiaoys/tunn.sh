@@ -166,7 +166,12 @@ class TerminalMetaRow extends StatelessWidget {
     }
     final cwd = session.cwd;
     final branch = session.gitBranch;
-    final stats = session.nodeStats;
+    // While the resume link is detached the cwd/stats polls time out and are
+    // swallowed by design, so the last sample is frozen, not live: dim the row
+    // and show the stats as unknown ("—") rather than presenting stale numbers
+    // as current.
+    final stale = session.linkReconnecting;
+    final stats = stale ? null : session.nodeStats;
 
     final muted = palette.mutedForegroundFor(brightness);
     final textStyle = TextStyle(
@@ -176,49 +181,54 @@ class TerminalMetaRow extends StatelessWidget {
       fontFeatures: const [FontFeature.tabularFigures()],
     );
 
-    return Padding(
-      // Web's `.termmeta` indents the meta text past the primary row's actions;
-      // the bottom padding is the resting space beneath the info text.
-      padding: const EdgeInsets.only(left: 8, right: 8, bottom: 5),
-      child: SizedBox(
-        // The info row's box is exactly its content height, so it rides at the
-        // top of the row and the Padding's bottom is the space below it.
-        height: 13,
-        child: Row(
-          // The stats are pushed to the right edge and may scale down when the
-          // row is tight; the left side ellipsizes, so the row never overflows.
-          mainAxisAlignment: MainAxisAlignment.spaceBetween,
-          children: [
-            Expanded(
-              child: Row(
-                children: [
-                  if (cwd != null)
-                    _CwdLabel(cwd: cwd, color: muted, textStyle: textStyle),
-                  if (cwd != null && branch != null) const SizedBox(width: 10),
-                  if (branch != null)
-                    Flexible(
-                      child: _StatusItem(
-                        icon: Icons.call_split_rounded,
-                        label: branch,
-                        color: muted,
-                        textStyle: textStyle,
+    return Opacity(
+      // A detached link leaves the last sample frozen; dimming the row marks it
+      // as stale without hiding where the shell was.
+      opacity: stale ? 0.45 : 1,
+      child: Padding(
+        // Web's `.termmeta` indents the meta text past the primary row's
+        // actions; the bottom padding is the resting space beneath the info text.
+        padding: const EdgeInsets.only(left: 8, right: 8, bottom: 5),
+        child: SizedBox(
+          // The info row's box is exactly its content height, so it rides at the
+          // top of the row and the Padding's bottom is the space below it.
+          height: 13,
+          child: Row(
+            // The stats are pushed to the right edge and may scale down when the
+            // row is tight; the left side ellipsizes, so the row never overflows.
+            mainAxisAlignment: MainAxisAlignment.spaceBetween,
+            children: [
+              Expanded(
+                child: Row(
+                  children: [
+                    if (cwd != null)
+                      _CwdLabel(cwd: cwd, color: muted, textStyle: textStyle),
+                    if (cwd != null && branch != null) const SizedBox(width: 10),
+                    if (branch != null)
+                      Flexible(
+                        child: _StatusItem(
+                          icon: Icons.call_split_rounded,
+                          label: branch,
+                          color: muted,
+                          textStyle: textStyle,
+                        ),
                       ),
-                    ),
-                ],
-              ),
-            ),
-            Flexible(
-              child: FittedBox(
-                fit: BoxFit.scaleDown,
-                child: _StatsRow(
-                  stats: stats,
-                  palette: palette,
-                  brightness: brightness,
-                  textStyle: textStyle,
+                  ],
                 ),
               ),
-            ),
-          ],
+              Flexible(
+                child: FittedBox(
+                  fit: BoxFit.scaleDown,
+                  child: _StatsRow(
+                    stats: stats,
+                    palette: palette,
+                    brightness: brightness,
+                    textStyle: textStyle,
+                  ),
+                ),
+              ),
+            ],
+          ),
         ),
       ),
     );

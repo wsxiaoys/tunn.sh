@@ -38,6 +38,14 @@ type Config struct {
 	// set or changes (initial race, resume reattach, background upgrade). It must
 	// not block; the Proxy records the latest route before forwarding.
 	OnRoute func(dial.Route)
+
+	// OnLink, when set, is called with the resume transport's link state each
+	// time it changes: false while it is detached and redialing, true again on
+	// reattach. The session survives a detached link (the engine buffers the
+	// app's bytes and replays them), so a GUI renders this as "reconnecting",
+	// not "lost". It must not block; the Proxy records the latest state before
+	// forwarding.
+	OnLink func(up bool)
 }
 
 // newTransport builds the relay transport. It is a seam so a test can inject a
@@ -63,6 +71,14 @@ type Proxy struct {
 	// route chosen yet" (a session still racing) from a zero Route.
 	route    dial.Route
 	hasRoute bool
+	// linkUp is the resume transport's latest state for the live session;
+	// hasLink distinguishes "no session has reported yet" (unknown, so the
+	// status reply omits it) from a detached link.
+	linkUp  bool
+	hasLink bool
+	// onLink is the caller's Config.OnLink, forwarded to after the state is
+	// cached. Nil when the caller does not want it.
+	onLink func(up bool)
 }
 
 // Start listens on 127.0.0.1:0 and returns the running proxy. Call Close to
@@ -89,6 +105,7 @@ func Start(cfg Config) (*Proxy, error) {
 		conns:  map[net.Conn]struct{}{},
 	}
 	onRoute := cfg.OnRoute
+	p.onLink = cfg.OnLink
 	p.cfg = dial.Config{
 		Relay: cfg.Relay, Target: cfg.Target, Port: cfg.Port, Log: logw,
 		RelayTransport: newTransport(cfg),
@@ -101,6 +118,7 @@ func Start(cfg Config) (*Proxy, error) {
 				onRoute(rt)
 			}
 		},
+		OnLink: p.recordLink,
 	}
 	p.wg.Add(1)
 	go p.serve()
@@ -114,6 +132,30 @@ func (p *Proxy) Route() (dial.Route, bool) {
 	p.mu.Lock()
 	defer p.mu.Unlock()
 	return p.route, p.hasRoute
+}
+
+// Link returns the resume transport's latest state for the proxy's live session
+// and whether the engine has reported one yet. The second result is false until
+// a session has come up and reported its state, so a caller omits the field
+// rather than guessing ("unknown" is not "down": before the first report the
+// session may simply not have started).
+func (p *Proxy) Link() (up bool, known bool) {
+	p.mu.Lock()
+	defer p.mu.Unlock()
+	return p.linkUp, p.hasLink
+}
+
+// recordLink caches a link-state report from the dial engine and forwards it to
+// the caller's Config.OnLink, if any. It is the Proxy's Config.OnLink.
+func (p *Proxy) recordLink(up bool) {
+	p.mu.Lock()
+	p.linkUp = up
+	p.hasLink = true
+	onLink := p.onLink
+	p.mu.Unlock()
+	if onLink != nil {
+		onLink(up)
+	}
 }
 
 // Addr is the loopback address ("127.0.0.1:<port>") the app connects to.

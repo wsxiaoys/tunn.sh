@@ -10,21 +10,10 @@ import "C"
 import (
 	"context"
 	"encoding/json"
-	"sync"
 	"time"
 	"unsafe"
 
-	"golang.org/x/crypto/ssh"
-
-	"tunn.sh/internal/dialbridge"
 	"tunn.sh/internal/netcheck"
-)
-
-// proxies maps a live dial proxy's loopback address back to it, so tunn_dial_stop
-// can find and close it. It is keyed by the address handed to the caller.
-var (
-	mu      sync.Mutex
-	proxies = map[string]*dialbridge.Proxy{}
 )
 
 // tunn_dial_start starts a loopback dial proxy for one tunn.sh target and
@@ -40,36 +29,10 @@ var (
 //
 //export tunn_dial_start
 func tunn_dial_start(cRelay, cTarget, cPort, cUser, cKey, cHostKey *C.char) *C.char {
-	logf := func(err error) *C.char { return result("", err) }
-
-	signer, err := ssh.ParsePrivateKey([]byte(C.GoString(cKey)))
-	if err != nil {
-		return logf(err)
-	}
-	var hostKey ssh.HostKeyCallback
-	if hk := C.GoString(cHostKey); hk != "" {
-		pub, _, _, _, err := ssh.ParseAuthorizedKey([]byte(hk))
-		if err != nil {
-			return logf(err)
-		}
-		hostKey = ssh.FixedHostKey(pub)
-	}
-	p, err := dialbridge.Start(dialbridge.Config{
-		Relay:   C.GoString(cRelay),
-		User:    C.GoString(cUser),
-		Target:  C.GoString(cTarget),
-		Port:    C.GoString(cPort),
-		Signer:  signer,
-		HostKey: hostKey,
-	})
-	if err != nil {
-		return logf(err)
-	}
-	addr := p.Addr()
-	mu.Lock()
-	proxies[addr] = p
-	mu.Unlock()
-	return result(addr, nil)
+	return C.CString(dialStart(
+		C.GoString(cRelay), C.GoString(cTarget), C.GoString(cPort),
+		C.GoString(cUser), C.GoString(cKey), C.GoString(cHostKey),
+	))
 }
 
 // tunn_dial_stop closes the proxy whose address tunn_dial_start returned and
@@ -77,46 +40,25 @@ func tunn_dial_start(cRelay, cTarget, cPort, cUser, cKey, cHostKey *C.char) *C.c
 //
 //export tunn_dial_stop
 func tunn_dial_stop(cAddr *C.char) {
-	addr := C.GoString(cAddr)
-	mu.Lock()
-	p := proxies[addr]
-	delete(proxies, addr)
-	mu.Unlock()
-	if p != nil {
-		_ = p.Close()
-	}
+	dialStop(C.GoString(cAddr))
 }
 
-// tunn_dial_status returns the live route of the proxy whose loopback address
-// tunn_dial_start returned, as a JSON object:
+// tunn_dial_status returns the live route and resume-link state of the proxy
+// whose loopback address tunn_dial_start returned, as a JSON object:
 //
-//	{"state":"ready","route":"direct","rtt_ms":12}   a route is known
-//	{"state":"pending"}                                 proxy up, no route yet
-//	{"error":"unknown proxy"}                            the address is not registered
+//	{"state":"ready","route":"direct","rtt_ms":12,"link":"up"}   route known, link up
+//	{"state":"ready","route":"direct","rtt_ms":12,"link":"down"} route known,
+//	                                                             resume detached
+//	{"state":"pending","link":"up"}                              proxy up, no route yet
+//	{"error":"unknown proxy"}                                    the address is not registered
 //
-// It never blocks: the route is read from the proxy's in-process state, so the
-// caller can poll it on a short timer. The caller owns the returned string and
-// frees it with tunn_dial_free.
+// `link` is omitted while the state is unknown. It never blocks: the state is
+// read from the proxy's in-process cache, so the caller can poll it on a short
+// timer. The caller owns the returned string and frees it with tunn_dial_free.
 //
 //export tunn_dial_status
 func tunn_dial_status(cAddr *C.char) *C.char {
-	addr := C.GoString(cAddr)
-	mu.Lock()
-	p := proxies[addr]
-	mu.Unlock()
-	if p == nil {
-		return C.CString(`{"error":"unknown proxy"}`)
-	}
-	rt, ok := p.Route()
-	if !ok {
-		return C.CString(`{"state":"pending"}`)
-	}
-	b, _ := json.Marshal(map[string]any{
-		"state":  "ready",
-		"route":  rt.Kind,
-		"rtt_ms": rt.RTT.Milliseconds(),
-	})
-	return C.CString(string(b))
+	return C.CString(dialStatus(C.GoString(cAddr)))
 }
 
 // tunn_netcheck runs `tunn netcheck` for the given relay ("" => tunn.sh) and
