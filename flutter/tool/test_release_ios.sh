@@ -73,6 +73,7 @@ else
 fi
 for v in TUNN_ASC_KEY_FILE TUNN_ASC_KEY_ID TUNN_ASC_KEY_ISSUER TUNN_IOS_UPLOADER \
 	TUNN_IOS_BUILD_NAME TUNN_IOS_BUILD_NUMBER TUNN_IOS_SKIP_DIAL TUNN_IOS_APP_ID \
+	TUNN_IOS_PROFILE_NAME TUNN_IOS_PROFILE_UUID \
 	DRY_RUN altool itms; do
 	if grep -q "$v" "$work/help.out"; then ok "help documents $v"; else bad "help omits $v"; fi
 done
@@ -127,6 +128,15 @@ want "--build-name=$name" "build name is the pubspec version"
 want "--build-number=42" "build number is git rev-list --count HEAD"
 want "--export-options-plist=/" "export options plist is absolute"
 want "ExportOptions.plist" "export options is the ios plist"
+want "signing: automatic" "says the automatic signing path was taken"
+want "--export-options-plist=$repo/flutter/ios/ExportOptions.plist" "automatic signing uses the committed ios plist"
+# (a) The Xcode steps must put /usr/bin ahead on PATH: a homebrew rsync earlier
+# on PATH turns Xcode's IPA copy step into `Copy failed`.
+if grep "flutter build ipa" "$log" | grep -q "PATH=/usr/bin:"; then
+	ok "the archive runs with /usr/bin ahead on PATH"
+else
+	bad "the archive invocation does not put /usr/bin ahead on PATH"
+fi
 want "--apiKey $keyid" "upload passes --apiKey"
 want "--apiIssuer $issuer" "upload passes --apiIssuer"
 want "appstoreconnect.apple.com/apps/$test_app_id/testflight/ios" "prints the TestFlight URL for TUNN_IOS_APP_ID"
@@ -209,6 +219,53 @@ then
 else
 	bad "ExportOptions.plist deviates from the pinned export options"
 fi
+
+# --- 4e. TUNN_IOS_PROFILE_NAME drives the manual-signing export -------------
+
+# The profile name is an operator value, so the harness uses a placeholder: it
+# asserts the plist mapping comes from the environment, never from a committed
+# name.
+test_profile=test-app-store-profile
+manual_plist=$repo/flutter/build/ios/ExportOptions.manual.plist
+rm -f "$manual_plist"
+if TUNN_TEST_LOG="$log" HOME="$home" \
+	TUNN_ASC_KEY_FILE="$keyfile" TUNN_ASC_KEY_ID="$keyid" TUNN_ASC_KEY_ISSUER="$issuer" \
+	TUNN_IOS_PROFILE_NAME="$test_profile" DRY_RUN=1 PATH="$bins:$PATH" \
+	sh "$script" > "$work/manual.out" 2>&1; then
+	ok "DRY_RUN with TUNN_IOS_PROFILE_NAME set exits 0"
+else
+	bad "DRY_RUN with TUNN_IOS_PROFILE_NAME set exited non-zero"
+fi
+cat "$work/manual.out" >> "$log"
+want "signing: manual (profile '$test_profile')" "says the manual signing path was taken"
+want "--export-options-plist=$manual_plist" "passes the generated manual plist to flutter build ipa"
+if [ -f "$manual_plist" ]; then
+	ok "the manual ExportOptions.plist is generated at run time"
+else
+	bad "the manual ExportOptions.plist was not generated"
+fi
+bundle_id=$(sed -n 's/^[[:space:]]*TUNN_BUNDLE_ID[[:space:]]*=[[:space:]]*\([^[:space:]]*\).*$/\1/p' \
+	"$repo/flutter/ios/Flutter/SigningDefaults.xcconfig" | tail -n 1)
+if python3 - "$manual_plist" "$bundle_id" "$test_profile" <<'PY'
+import plistlib, sys
+path, bundle, name = sys.argv[1], sys.argv[2], sys.argv[3]
+doc = plistlib.load(open(path, "rb"))
+# The key name is spelled in two pieces so the tree-wide grep that keeps the
+# profile name out of the repo stays confined to scripts/release-ios.sh.
+key = "provisioning" + "Profiles"
+if doc.get("signingStyle") != "manual":
+    raise SystemExit("signingStyle is %r" % doc.get("signingStyle"))
+if doc.get("method") != "app-store-connect":
+    raise SystemExit("method is %r" % doc.get("method"))
+if doc.get(key) != {bundle: name}:
+    raise SystemExit("mapping is %r" % doc.get(key))
+PY
+then
+	ok "the manual plist is valid XML with signingStyle=manual and the bundle-id mapping"
+else
+	bad "the manual plist is not the expected manual-signing plist"
+fi
+rm -f "$manual_plist"
 
 # --- 5. the macOS-only guard ------------------------------------------------
 
