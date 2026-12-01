@@ -111,8 +111,10 @@ Set these in `Signing.xcconfig`:
   `PRODUCT_BUNDLE_IDENTIFIER` from this variable). Use a reverse-DNS id you
   control. Automatic signing registers it under your team on first build.
 
-Signing uses Xcode's automatic signing (`CODE_SIGN_STYLE = Automatic`); the app
-entitlement it needs (NFC reader session) is in `ios/Runner/Runner.entitlements`.
+Signing uses Xcode's automatic signing (`CODE_SIGN_STYLE = Automatic`). The app
+requests no special entitlements, so `ios/Runner/Runner.entitlements` is an
+empty `<dict/>` — it is still referenced by `CODE_SIGN_ENTITLEMENTS`, which is
+why the file exists.
 
 If you prefer the Xcode UI instead of an xcconfig, open
 `ios/Runner.xcworkspace`, select the **Runner** target → **Signing &
