@@ -1,4 +1,5 @@
 import 'package:conduit/core/theme/app_palette.dart';
+import 'package:conduit/features/terminal/domain/terminal_url_extractor.dart';
 import 'package:conduit/features/terminal/presentation/terminal_session_controller.dart';
 import 'package:conduit_vt/conduit_vt.dart';
 import 'package:flutter/material.dart';
@@ -17,6 +18,7 @@ class TerminalSurface extends StatefulWidget {
     required this.onExitMuxerScrollMode,
     this.readOnly = false,
     this.onTapTerminal,
+    this.onTapUrl,
     super.key,
   });
 
@@ -38,6 +40,10 @@ class TerminalSurface extends StatefulWidget {
   /// Invoked on a terminal tap; used to dismiss the soft keyboard in Input line
   /// mode.
   final VoidCallback? onTapTerminal;
+
+  /// Invoked with an `http://` / `https://` URL printed under the tapped cell,
+  /// when a tap lands on one. Null disables link detection.
+  final ValueChanged<String>? onTapUrl;
 
   @override
   State<TerminalSurface> createState() => _TerminalSurfaceState();
@@ -156,6 +162,18 @@ class _TerminalSurfaceState extends State<TerminalSurface> {
     return (points[0] - points[1]).distance;
   }
 
+  void _handleTapUp(TapUpDetails details, CellOffset cellOffset) {
+    // A tap always keeps its existing job (e.g. dismissing the soft keyboard in
+    // Input line mode); link detection is additive.
+    widget.onTapTerminal?.call();
+    if (widget.onTapUrl != null && !widget.muxerScrollMode) {
+      final url = extractTerminalUrlAt(widget.session.terminal, cellOffset);
+      if (url != null) {
+        widget.onTapUrl!(url);
+      }
+    }
+  }
+
   @override
   Widget build(BuildContext context) {
     final terminalTheme = widget.palette.terminalThemeFor(widget.brightness);
@@ -179,9 +197,10 @@ class _TerminalSurfaceState extends State<TerminalSurface> {
               focusNode: widget.focusNode,
               autofocus: !widget.readOnly && widget.focusNode != null,
               readOnly: widget.readOnly,
-              onTapUp: widget.onTapTerminal == null
+              onTapUp:
+                  (widget.onTapTerminal == null && widget.onTapUrl == null)
                   ? null
-                  : (_, _) => widget.onTapTerminal!(),
+                  : _handleTapUp,
               deleteDetection: true,
               keyboardType: TextInputType.visiblePassword,
               theme: terminalTheme,
