@@ -156,7 +156,12 @@ class RoomPage extends StatelessWidget {
       color: colorScheme.primary,
       onRefresh: controller.refresh,
       child: ListView(
-        padding: const EdgeInsets.fromLTRB(18, 12, 18, 40),
+        padding: const EdgeInsets.fromLTRB(
+          TunnSpace.lg,
+          TunnSpace.md,
+          TunnSpace.lg,
+          TunnSpace.xxl,
+        ),
         children: [
           _RoomHeader(
             room: room,
@@ -167,7 +172,7 @@ class RoomPage extends StatelessWidget {
           const SizedBox(height: 12),
           if (browser != null && onOpenBrowser != null) ...[
             _BrowserEntry(browser: browser!, onTap: onOpenBrowser!),
-            const SizedBox(height: 16),
+            const SizedBox(height: TunnSpace.xl),
           ],
           Row(
             children: [
@@ -181,7 +186,7 @@ class RoomPage extends StatelessWidget {
                 ),
             ],
           ),
-          const SizedBox(height: 10),
+          const SizedBox(height: TunnSpace.md),
           if (room.nodes.isEmpty)
             _EmptyNodes(isAdmin: room.admin)
           else
@@ -501,40 +506,27 @@ class _BrowserEntry extends StatelessWidget {
       listenable: browser,
       builder: (context, _) {
         final count = browser.tabCount;
-        return Card(
-          elevation: 0,
-          color: theme.colorScheme.surfaceContainerHighest,
-          child: ListTile(
-            key: const ValueKey('room-browser-entry'),
-            onTap: onTap,
-            leading: Icon(
-              Icons.public_rounded,
-              color: theme.colorScheme.primary,
-            ),
-            title: Text(
-              'Browser',
-              style: theme.textTheme.titleMedium?.copyWith(
-                fontWeight: FontWeight.w700,
-              ),
-            ),
-            subtitle: Text(
-              _subtitle(),
-              maxLines: 1,
-              overflow: TextOverflow.ellipsis,
-            ),
-            trailing: Row(
-              mainAxisSize: MainAxisSize.min,
-              children: [
-                if (count > 0)
-                  TunnStatusPill(
-                    label: '$count tab${count == 1 ? '' : 's'} open',
-                    color: theme.colorScheme.primary,
-                  ),
-                const SizedBox(width: 6),
-                const Icon(Icons.chevron_right_rounded),
-              ],
-            ),
+        return TunnListRow(
+          key: const ValueKey('room-browser-entry'),
+          onTap: onTap,
+          leading: TunnIconWell.icon(
+            Icons.public_rounded,
+            tint: theme.colorScheme.primary,
           ),
+          title: 'Browser',
+          subtitle: _subtitle(),
+          accessory: count > 0
+              ? TunnStatusPill(
+                  label: '$count tab${count == 1 ? '' : 's'} open',
+                  color: theme.colorScheme.primary,
+                )
+              : null,
+          trailing: [
+            Icon(
+              Icons.chevron_right_rounded,
+              color: theme.colorScheme.onSurfaceVariant,
+            ),
+          ],
         );
       },
     );
@@ -587,56 +579,47 @@ class _NodeCard extends StatelessWidget {
 
   @override
   Widget build(BuildContext context) {
-    final theme = Theme.of(context);
-    final colorScheme = theme.colorScheme;
     final online = node.online;
     return Opacity(
       opacity: online ? 1.0 : 0.55,
-      child: Card(
-        elevation: 0,
-        color: colorScheme.surfaceContainerHighest,
-        child: ListTile(
-          onTap: online ? onOpenTerminal : null,
-          onLongPress: sessionLive
-              ? () => unawaited(_confirmEndSession(context))
-              : null,
-          leading: _NodeStatusIndicator(
-            online: online,
-            sessionLive: sessionLive,
-          ),
-          title: Text(
-            node.name,
-            style: theme.textTheme.titleMedium?.copyWith(
-              fontWeight: FontWeight.w700,
-            ),
-          ),
-          subtitle: Text(
-            [
-              online
-                  ? (node.platform.isEmpty ? 'online' : node.platform)
-                  : 'offline',
-              if (node.note.isNotEmpty) node.note,
-              // The long-press end affordance is otherwise invisible; name the
-              // live state so a user learns there is something to end.
-              if (sessionLive) 'session live — long-press to end',
-            ].join(' · '),
-            maxLines: 2,
-            overflow: TextOverflow.ellipsis,
-          ),
-          // A tappable node reads as a disclosure row, matching the Browser
-          // card above; an offline node opens nothing, so it gets no chevron.
-          trailing: online
-              ? const Icon(Icons.chevron_right_rounded)
-              : null,
+      child: TunnListRow(
+        onTap: online ? onOpenTerminal : null,
+        onLongPress: sessionLive
+            ? () => unawaited(_confirmEndSession(context))
+            : null,
+        leading: _NodeStatusIndicator(
+          online: online,
+          sessionLive: sessionLive,
         ),
+        title: node.name,
+        subtitle: [
+          online
+              ? (node.platform.isEmpty ? 'online' : node.platform)
+              : 'offline',
+          if (node.note.isNotEmpty) node.note,
+          // The long-press end affordance is otherwise invisible; name the
+          // live state so a user learns there is something to end.
+          if (sessionLive) 'session live — long-press to end',
+        ].join(' · '),
+        subtitleMaxLines: 2,
+        // A tappable node reads as a disclosure row, matching the Browser
+        // entry above; an offline node opens nothing, so it gets no chevron.
+        trailing: [
+          if (online)
+            Icon(
+              Icons.chevron_right_rounded,
+              color: Theme.of(context).colorScheme.onSurfaceVariant,
+            ),
+        ],
       ),
     );
   }
 }
 
-/// The node card's leading status indicator. Offline is a gray dot; online is a
-/// green dot; online with a live session adds a terminal badge so the room list
-/// distinguishes "reachable" from "reachable and already open".
+/// The node card's leading well: the same machine glyph as Browser Home's
+/// node rows, with a status dot at its corner — gray offline, green online —
+/// and, for a node with a live session, the glyph switches to a terminal so
+/// the room list distinguishes "reachable" from "reachable and already open".
 class _NodeStatusIndicator extends StatelessWidget {
   const _NodeStatusIndicator({
     required this.online,
@@ -651,40 +634,40 @@ class _NodeStatusIndicator extends StatelessWidget {
   @override
   Widget build(BuildContext context) {
     final colorScheme = Theme.of(context).colorScheme;
-    return SizedBox(
-      width: 22,
-      height: 22,
+    return SizedBox.square(
+      dimension: 36,
       child: Stack(
         clipBehavior: Clip.none,
-        alignment: Alignment.center,
         children: [
-          Container(
-            key: const ValueKey('node-status-dot'),
-            width: 10,
-            height: 10,
-            decoration: BoxDecoration(
-              shape: BoxShape.circle,
-              color: online ? _online : colorScheme.outline,
-            ),
-          ),
           if (sessionLive)
-            Positioned(
-              right: -2,
-              bottom: -2,
-              child: Container(
-                key: const ValueKey('node-session-badge'),
-                padding: const EdgeInsets.all(1),
-                decoration: BoxDecoration(
-                  shape: BoxShape.circle,
+            TunnIconWell(
+              key: const ValueKey('node-session-badge'),
+              tint: _online,
+              child: const Icon(
+                Icons.terminal_rounded,
+                size: 20,
+                color: _online,
+              ),
+            )
+          else
+            TunnIconWell.icon(Icons.computer_rounded),
+          Positioned(
+            right: -3,
+            bottom: -3,
+            child: Container(
+              key: const ValueKey('node-status-dot'),
+              width: 12,
+              height: 12,
+              decoration: BoxDecoration(
+                shape: BoxShape.circle,
+                color: online ? _online : colorScheme.outline,
+                border: Border.all(
                   color: colorScheme.surfaceContainerHighest,
-                ),
-                child: const Icon(
-                  Icons.terminal_rounded,
-                  size: 12,
-                  color: _online,
+                  width: 2,
                 ),
               ),
             ),
+          ),
         ],
       ),
     );
