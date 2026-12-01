@@ -9,20 +9,35 @@
 # leaves the build number to whatever Xcode happens to pick — but TestFlight
 # needs the build number to be unique per upload.
 #
-# Signing vs. upload: the *signing* half of `flutter build ipa` (its internal
-# `xcodebuild archive` / `-exportArchive` pass `-allowProvisioningUpdates` but
-# no `-authenticationKey*` flags) relies on this Mac's Xcode being signed in to
-# the Apple Developer team recorded in the gitignored
-# ios/Flutter/Signing.xcconfig. The App Store Connect
-# API key set here authenticates the *upload*, not the archive. A fully headless
-# archive that also passes -authenticationKeyPath / -authenticationKeyID /
-# -authenticationKeyIssuerID to xcodebuild is a separate change, not this one.
+# Signing has two paths, chosen by TUNN_IOS_PROFILE_NAME:
+#   * unset — `flutter build ipa` signs through this Mac's Xcode account
+#     (automatic signing, team from the gitignored
+#     ios/Flutter/Signing.xcconfig). Correct when Xcode is signed in to the team.
+#   * set   — the named App Store profile is resolved-or-created through the App
+#     Store Connect API key and installed into
+#     ~/Library/MobileDevice/Provisioning Profiles/, and the export is driven by
+#     a generated signingStyle=manual plist. This needs **no Xcode Apple-ID
+#     login**: the API key alone is enough, and an App Manager key can create
+#     profiles — it only cannot use *cloud-managed* distribution certificates,
+#     which is exactly what breaks the automatic path on a Mac whose Xcode has no
+#     signed-in account.
+#
+# Two traps this works around, both of which bit the first TestFlight upload
+# (1.4.14 / build 424):
+#   * a homebrew `rsync` earlier on PATH makes Xcode's IPA copy step fail
+#     `Copy failed` / `rsync error: syntax or usage error (code 1) ... [server=3.5.2]`
+#     — so every Xcode step runs with /usr/bin ahead on PATH;
+#   * the automatic export fails `No Accounts` / `No profiles for '…' were found`
+#     on a Mac whose Xcode has no signed-in account — hence the manual path above.
 #
 # Usage:
 #   TUNN_ASC_KEY_FILE=/path/AuthKey_ABCDEFGHIJ.p8 \
 #   TUNN_ASC_KEY_ID=ABCDEFGHIJ \
 #   TUNN_ASC_KEY_ISSUER=00000000-0000-0000-0000-000000000000 \
 #     scripts/release-ios.sh
+#
+#   TUNN_ASC_KEY_FILE=... TUNN_ASC_KEY_ID=... TUNN_ASC_KEY_ISSUER=... \
+#   TUNN_IOS_PROFILE_NAME='My App Store' scripts/release-ios.sh
 #
 #   scripts/release-ios.sh --help
 #
@@ -33,6 +48,13 @@
 #                         that exits 0.
 #   TUNN_ASC_KEY_ID       the API key id (the <KEY_ID> in the file name).
 #   TUNN_ASC_KEY_ISSUER   the API issuer UUID.
+#   TUNN_IOS_PROFILE_NAME the App Store provisioning profile to sign with. When
+#                         set, the manual-signing path above is taken and the
+#                         profile is resolved-or-created with the API key. An
+#                         operator value: unset by default, never committed.
+#   TUNN_IOS_PROFILE_UUID optional; when set, the profile installed under that
+#                         UUID is verified against TUNN_IOS_PROFILE_NAME instead
+#                         of resolving the profile by name.
 #   TUNN_IOS_UPLOADER     altool (default) or itms. See --help.
 #   TUNN_IOS_BUILD_NAME   overrides the build name (default: the part of
 #                         flutter/pubspec.yaml's `version:` before '+').
@@ -45,7 +67,7 @@
 #                         the bundle-id resource id — a different object.
 #   DRY_RUN=1             print every command, run nothing.
 #
-#   FLUTTER, XCRUN, MAKE, GIT, UNAME  override the tools taken from PATH.
+#   FLUTTER, XCRUN, MAKE, GIT, UNAME, PYTHON  override the tools taken from PATH.
 set -eu
 
 usage() {
@@ -55,6 +77,7 @@ Build the Flutter iOS app, export an App Store .ipa and upload it to TestFlight.
 Usage:
   TUNN_ASC_KEY_FILE=... TUNN_ASC_KEY_ID=... TUNN_ASC_KEY_ISSUER=... \
     scripts/release-ios.sh
+  TUNN_IOS_PROFILE_NAME='My App Store' scripts/release-ios.sh
   scripts/release-ios.sh --help
 
 With any of TUNN_ASC_KEY_FILE / TUNN_ASC_KEY_ID / TUNN_ASC_KEY_ISSUER unset the
@@ -64,13 +87,26 @@ in the environment, never committed to the tree.
 
 It must run on macOS with Xcode (the archive needs it); on any other host it
 exits 1 before doing anything — unless DRY_RUN=1, which only prints and is
-therefore allowed anywhere.
+therefore allowed anywhere. The release needs **no Xcode Apple-ID login**: with
+TUNN_IOS_PROFILE_NAME set the signing profile comes from the App Store Connect
+API key, not from a signed-in account.
 
 Environment:
   TUNN_ASC_KEY_FILE      path to the App Store Connect API private key
                          (AuthKey_<KEY_ID>.p8). Required; never its contents.
   TUNN_ASC_KEY_ID        the API key id. Required.
   TUNN_ASC_KEY_ISSUER    the API issuer UUID. Required.
+  TUNN_IOS_PROFILE_NAME  the App Store provisioning profile to sign with. When
+                         set, the profile is resolved-or-created with the API
+                         key (POST /v1/profiles) and installed into
+                         ~/Library/MobileDevice/Provisioning Profiles/, and the
+                         export runs with signingStyle=manual. An operator
+                         value; unset by default, never committed. When unset,
+                         `flutter build ipa` signs automatically through this
+                         Mac's Xcode account, as before.
+  TUNN_IOS_PROFILE_UUID  optional; when set, the profile already installed under
+                         this UUID is verified against TUNN_IOS_PROFILE_NAME
+                         instead of resolving the profile by name.
   TUNN_IOS_UPLOADER      uploader to use, one of:
                            altool  (default) xcrun altool --upload-app, the
                                    command Flutter's own `build ipa` output
@@ -89,11 +125,13 @@ Environment:
                          bundle-id resource id — that is a different object.
   DRY_RUN=1              print every command without running it.
 
-  FLUTTER, XCRUN, MAKE, GIT, UNAME  override the tools taken from PATH.
+  FLUTTER, XCRUN, MAKE, GIT, UNAME, PYTHON  override the tools taken from PATH.
 
-Signing: the signing half of `flutter build ipa` relies on this Mac's Xcode
-being signed in to the Apple Developer team in ios/Flutter/Signing.xcconfig;
-the API key authenticates the upload.
+Signing: with TUNN_IOS_PROFILE_NAME unset the signing half of `flutter build
+ipa` relies on this Mac's Xcode being signed in to the Apple Developer team in
+ios/Flutter/Signing.xcconfig; set TUNN_IOS_PROFILE_NAME to sign through the App
+Store Connect API key instead and need no Xcode login. Either way the key
+authenticates the upload.
 EOF
 }
 
@@ -106,6 +144,7 @@ esac
 
 root=$(cd "$(dirname "$0")/.." && pwd)
 flutter_dir=$root/flutter
+xcconfig=$flutter_dir/ios/Flutter
 plist=$flutter_dir/ios/ExportOptions.plist
 
 # The App Store Connect *app record* id, used only to print a direct TestFlight
@@ -114,11 +153,20 @@ plist=$flutter_dir/ios/ExportOptions.plist
 # and is a different object; the web UI addresses apps by the app record id.
 app_id=${TUNN_IOS_APP_ID:-}
 
+# The App Store profile to sign with. Unset takes the automatic Xcode path; when
+# set, both are operator values and stay out of the tree.
+profile_name=${TUNN_IOS_PROFILE_NAME:-}
+profile_uuid=${TUNN_IOS_PROFILE_UUID:-}
+
+# Where Xcode looks for installed provisioning profiles.
+profile_dir="${HOME:-/tmp}/Library/MobileDevice/Provisioning Profiles"
+
 flutter=${FLUTTER:-flutter}
 xcrun=${XCRUN:-xcrun}
 make=${MAKE:-make}
 git=${GIT:-git}
 uname=${UNAME:-uname}
+python=${PYTHON:-python3}
 
 dry_run=${DRY_RUN:-}
 
@@ -206,12 +254,17 @@ echo "release-ios: releasing $name ($number)"
 tmp=$(mktemp -d "${TMPDIR:-/tmp}/release-ios.XXXXXX")
 trap 'rm -rf "$tmp"' EXIT
 
+# /usr/bin must lead PATH for every Xcode step: a homebrew rsync ahead of it
+# (/opt/homebrew/bin/rsync, 3.5.x) turns Xcode's IPA copy step into
+# `Copy failed` / `rsync error: syntax or usage error (code 1) ... [server=3.5.2]`.
+# Prefix rather than replace, so `flutter` (often outside /usr/bin) still
+# resolves. This is scoped to the command, not the caller's environment.
 run() {
 	if [ "$dry_run" = 1 ]; then
-		echo "release-ios: DRY_RUN: $*"
+		echo "release-ios: DRY_RUN: PATH=/usr/bin:\$PATH $*"
 		return 0
 	fi
-	"$@"
+	PATH="/usr/bin:$PATH" "$@"
 }
 
 # (cd <dir> && <cmd...>): the Make/Flutter steps must run from their own cwd.
@@ -219,11 +272,269 @@ run_in() {
 	dir=$1
 	shift
 	if [ "$dry_run" = 1 ]; then
-		echo "release-ios: DRY_RUN: (cd $dir && $*)"
+		echo "release-ios: DRY_RUN: (cd $dir && PATH=/usr/bin:\$PATH $*)"
 		return 0
 	fi
-	(cd "$dir" && "$@")
+	(cd "$dir" && PATH="/usr/bin:$PATH" "$@")
 }
+
+# --- signing ----------------------------------------------------------------
+
+# The app bundle id: SigningDefaults.xcconfig's default, overridden by the
+# gitignored Signing.xcconfig when it sets one (the #include order in
+# Debug/Release.xcconfig makes the latter win). The bundle id is not an operator
+# value — it is committed — but it must match what the archive is built with.
+read_bundle_id() {
+	{
+		for f in "$xcconfig/SigningDefaults.xcconfig" "$xcconfig/Signing.xcconfig"; do
+			[ -f "$f" ] || continue
+			sed -n 's/^[[:space:]]*TUNN_BUNDLE_ID[[:space:]]*=[[:space:]]*\([^[:space:]]*\).*$/\1/p' "$f"
+		done
+	} | tail -n 1
+}
+
+# Write the signingStyle=manual export plist to $1, mapping bundle id $2 to the
+# profile named $3. Generated at run time into flutter/build/ios/ (gitignored)
+# because the profile name is an operator value that must not be committed;
+# flutter/ios/ExportOptions.plist stays the automatic variant.
+write_manual_plist() {
+	parent=$(dirname "$1")
+	mkdir -p "$parent"
+	cat > "$1" <<EOF
+<?xml version="1.0" encoding="UTF-8"?>
+<!DOCTYPE plist PUBLIC "-//Apple//DTD PLIST 1.0//EN" "http://www.apple.com/DTDs/PropertyList-1.0.dtd">
+<plist version="1.0">
+<dict>
+	<key>method</key>
+	<string>app-store-connect</string>
+	<key>signingStyle</key>
+	<string>manual</string>
+	<key>provisioningProfiles</key>
+	<dict>
+		<key>$2</key>
+		<string>$3</string>
+	</dict>
+	<key>uploadSymbols</key>
+	<true/>
+	<key>manageAppVersionAndBuildNumber</key>
+	<false/>
+	<key>destination</key>
+	<string>export</string>
+</dict>
+</plist>
+EOF
+}
+
+# Resolve-or-create the App Store profile with the App Store Connect API key
+# and write its content to $1; print the profile UUID on success. App Manager
+# scope can create profiles (POST /v1/profiles) — it only cannot use
+# cloud-managed distribution certificates, which is why this path exists. The
+# key is only ever a path in the environment; the program below never prints it.
+fetch_profile() {
+	"$python" - "$1" "$profile_name" "$bundle" "$profile_uuid" <<'PY'
+import base64, json, os, subprocess, sys, time, urllib.error, urllib.request
+from urllib.parse import urlencode
+
+out, name, bundle_id, uuid_hint = sys.argv[1:5]
+api = "https://api.appstoreconnect.apple.com/v1"
+key_id = os.environ["TUNN_ASC_KEY_ID"]
+issuer = os.environ["TUNN_ASC_KEY_ISSUER"]
+key_file = os.environ["TUNN_ASC_KEY_FILE"]
+
+
+def die(message):
+    sys.stderr.write("release-ios: " + message + "\n")
+    raise SystemExit(1)
+
+
+def b64url(data):
+    return base64.urlsafe_b64encode(data).rstrip(b"=")
+
+
+def read_len(data, i):
+    size = data[i]
+    i += 1
+    if size < 0x80:
+        return size, i
+    count = size & 0x7F
+    return int.from_bytes(data[i:i + count], "big"), i + count
+
+
+def read_int(data, i):
+    if data[i] != 0x02:
+        die("openssl returned a signature that is not DER ECDSA")
+    i += 1
+    size, i = read_len(data, i)
+    return data[i:i + size].lstrip(b"\x00").rjust(32, b"\x00"), i + size
+
+
+def der_to_raw(der):
+    # openssl emits a DER ECDSA signature; JWT ES256 wants raw r||s.
+    if not der or der[0] != 0x30:
+        die("openssl returned a signature that is not DER ECDSA")
+    i = 1
+    _, i = read_len(der, i)
+    r, i = read_int(der, i)
+    s, i = read_int(der, i)
+    return r + s
+
+
+def api_token():
+    now = int(time.time())
+    header = b64url(json.dumps({"alg": "ES256", "kid": key_id, "typ": "JWT"}, separators=(",", ":")).encode())
+    claims = b64url(json.dumps({"iss": issuer, "iat": now, "exp": now + 900, "aud": "appstoreconnect-v1"}, separators=(",", ":")).encode())
+    signed = header + b"." + claims
+    proc = subprocess.run(["openssl", "dgst", "-sha256", "-sign", key_file],
+                          input=signed, stdout=subprocess.PIPE, stderr=subprocess.PIPE)
+    if proc.returncode != 0:
+        die("openssl could not sign the API token: " + proc.stderr.decode(errors="replace").strip())
+    return (signed + b"." + b64url(der_to_raw(proc.stdout))).decode()
+
+
+token = api_token()
+
+
+def call(method, path, params=None, body=None):
+    url = api + path
+    if params:
+        url += "?" + urlencode(params, doseq=True)
+    data = json.dumps(body).encode() if body is not None else None
+    request = urllib.request.Request(url, data=data, method=method)
+    request.add_header("Authorization", "Bearer " + token)
+    if data is not None:
+        request.add_header("Content-Type", "application/json")
+    try:
+        with urllib.request.urlopen(request, timeout=60) as response:
+            return json.loads(response.read().decode())
+    except urllib.error.HTTPError as error:
+        detail = error.read().decode(errors="replace").strip()[:600]
+        die("App Store Connect API %s %s -> %s: %s" % (method, path, error.code, detail))
+
+
+bundle = call("GET", "/bundleIds", {"filter[identifier]": bundle_id, "limit": 200})
+ids = [b["id"] for b in bundle.get("data", []) if b["attributes"].get("identifier") == bundle_id]
+if not ids:
+    die("no bundle id '%s' is registered to this App Store Connect team" % bundle_id)
+bundle_resource = ids[0]
+
+profile = None
+listed = call("GET", "/profiles", {"filter[name]": name, "include": "bundleId", "limit": 200})
+for item in listed.get("data", []):
+    if item["attributes"].get("profileType") != "IOS_APP_STORE":
+        continue
+    related = item.get("relationships", {}).get("bundleId", {}).get("data") or {}
+    if related.get("id") not in (None, bundle_resource):
+        continue
+    profile = item
+    break
+
+if profile is None:
+    certs = call("GET", "/certificates", {"filter[certificateType]": "DISTRIBUTION", "limit": 200}).get("data", [])
+    if not certs:
+        die("no Apple Distribution certificate on this team to sign '%s'" % name)
+    cert = max(certs, key=lambda c: c["attributes"].get("expirationDate") or "")
+    profile = call("POST", "/profiles", body={"data": {
+        "type": "profiles",
+        "attributes": {"name": name, "profileType": "IOS_APP_STORE"},
+        "relationships": {
+            "bundleId": {"data": {"type": "bundleIds", "id": bundle_resource}},
+            "certificates": {"data": [{"type": "certificates", "id": cert["id"]}]},
+        },
+    }})["data"]
+
+attributes = profile["attributes"]
+uuid = attributes.get("uuid") or ""
+if uuid_hint and uuid and uuid != uuid_hint:
+    die("profile '%s' has UUID %s, not TUNN_IOS_PROFILE_UUID=%s" % (name, uuid, uuid_hint))
+content = attributes.get("profileContent")
+if not content:
+    die("profile '%s' (%s) carries no content" % (name, profile["id"]))
+with open(out, "wb") as handle:
+    handle.write(base64.b64decode(content))
+sys.stderr.write("release-ios: resolved profile '%s' %s (%s)\n" % (name, profile["id"], uuid))
+print(uuid)
+PY
+}
+
+# Resolve-or-create the profile and install it where Xcode looks for it.
+install_profile() {
+	if [ "$dry_run" = 1 ]; then
+		echo "release-ios: DRY_RUN: resolve-or-create the App Store profile '$profile_name' with the API key and install it into '$profile_dir'"
+		return 0
+	fi
+	if ! command -v "$python" >/dev/null 2>&1; then
+		echo "release-ios: $python not found on PATH (needed to reach App Store Connect)" >&2
+		exit 1
+	fi
+	raw=$tmp/profile.mobileprovision
+	if ! uuid=$(fetch_profile "$raw"); then
+		echo "release-ios: could not resolve or create the provisioning profile '$profile_name'" >&2
+		exit 1
+	fi
+	if [ -z "$uuid" ]; then
+		echo "release-ios: the profile API returned no UUID for '$profile_name'" >&2
+		exit 1
+	fi
+	mkdir -p "$profile_dir"
+	cp "$raw" "$profile_dir/$uuid.mobileprovision"
+	echo "release-ios: installed profile '$profile_name' ($uuid) into $profile_dir"
+}
+
+# TUNN_IOS_PROFILE_UUID pins the profile instead of resolving it by name: verify
+# the installed one really is the named profile.
+use_installed_profile() {
+	installed=$profile_dir/$profile_uuid.mobileprovision
+	if [ "$dry_run" = 1 ]; then
+		echo "release-ios: DRY_RUN: verify the profile installed at '$installed' is '$profile_name'"
+		return 0
+	fi
+	if [ ! -f "$installed" ]; then
+		echo "release-ios: TUNN_IOS_PROFILE_UUID=$profile_uuid: nothing installed at '$installed'" >&2
+		echo "release-ios: unset TUNN_IOS_PROFILE_UUID to resolve-or-create '$profile_name' with the API key" >&2
+		exit 1
+	fi
+	security cms -D -i "$installed" > "$tmp/profile.plist" 2>/dev/null || true
+	installed_name=$(plutil -extract Name raw "$tmp/profile.plist" 2>/dev/null || true)
+	if [ "$installed_name" != "$profile_name" ]; then
+		echo "release-ios: the profile installed at '$installed' is '$installed_name', not '$profile_name'" >&2
+		exit 1
+	fi
+	echo "release-ios: using the installed profile '$profile_name' ($profile_uuid)"
+}
+
+# Xcode writes its own distribution log; flutter's summary ("No Accounts",
+# "Copy failed") does not name the cause. Print the newest one's tail.
+explain_export_failure() {
+	for base in "${TMPDIR:-/tmp}" "${HOME:-/tmp}/Library/Developer/Xcode/DerivedData" "$flutter_dir/build"; do
+		[ -d "$base" ] || continue
+		dir=$(find "$base" -type d -name 'Runner_*.xcdistributionlogs' -exec stat -f '%m %N' {} + 2>/dev/null | sort -rn | head -n 1 | cut -d' ' -f2-)
+		[ -n "$dir" ] || continue
+		log=$(find "$dir" -type f -name 'IDEDistribution*.log' -exec stat -f '%m %N' {} + 2>/dev/null | sort -rn | head -n 1 | cut -d' ' -f2-)
+		[ -n "$log" ] || continue
+		echo "release-ios: tail of $log:" >&2
+		tail -n 40 "$log" >&2
+		return 0
+	done
+	echo "release-ios: no IDEDistribution log found to explain the export failure" >&2
+}
+
+if [ -n "$profile_name" ]; then
+	echo "release-ios: signing: manual (profile '$profile_name')"
+	bundle=$(read_bundle_id)
+	if [ -z "$bundle" ]; then
+		echo "release-ios: could not read TUNN_BUNDLE_ID (bundle id) from $xcconfig/SigningDefaults.xcconfig" >&2
+		exit 1
+	fi
+	if [ -n "$profile_uuid" ]; then
+		use_installed_profile
+	else
+		install_profile
+	fi
+	plist=$flutter_dir/build/ios/ExportOptions.manual.plist
+	write_manual_plist "$plist" "$bundle" "$profile_name"
+else
+	echo "release-ios: signing: automatic ($plist; set TUNN_IOS_PROFILE_NAME to sign through the API key instead)"
+fi
 
 # --- embedded dial engine ---------------------------------------------------
 
@@ -244,6 +555,7 @@ if ! run_in "$flutter_dir" "$flutter" build ipa --release \
 	--export-options-plist="$plist" >"$build_log" 2>&1; then
 	echo "release-ios: flutter build ipa failed; tail of its output:" >&2
 	tail -n 40 "$build_log" >&2
+	explain_export_failure
 	exit 1
 fi
 if [ "$dry_run" = 1 ]; then

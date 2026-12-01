@@ -52,7 +52,9 @@ Also needed:
 - **A team** whose `DEVELOPMENT_TEAM` is set in the gitignored
   `flutter/ios/Flutter/Signing.xcconfig`. The archive pass signs with Xcode's
   automatic signing and that team's **Apple Distribution** certificate; the
-  **App Store provisioning profile** is created on the first archive.
+  **App Store provisioning profile** is created on the first archive — or, when
+  `TUNN_IOS_PROFILE_NAME` is set (see §1), resolved-or-created through the API
+  key instead.
 - **Not** the macOS client's **Developer ID Application** certificate — the one
   `make sign-clients` uses, with its p12. That certificate signs a Mac app
   distributed outside the App Store and **cannot** sign an iOS App Store build;
@@ -90,6 +92,19 @@ one of the uploader's search paths. `TUNN_IOS_APP_ID` (the app record id) only
 adds a direct TestFlight link to the output; the release works without it.
 `TUNN_IOS_UPLOADER` picks the uploader: `altool` (default) or `itms`.
 
+**Signing, and needing no Xcode login.** With `TUNN_IOS_PROFILE_NAME` unset,
+`flutter build ipa` signs through this Mac's Xcode account — Xcode has to be
+signed in to the team. Set it to an App Store provisioning profile name instead
+and no Xcode login is needed: the script resolves that profile through the API
+key (creating it with an Apple Distribution certificate if it does not exist),
+installs it into `~/Library/MobileDevice/Provisioning Profiles/`, and exports
+with a generated `signingStyle=manual` plist. The manual plist is written at run
+time into `flutter/build/ios/`; `flutter/ios/ExportOptions.plist` (automatic) is
+left untouched. `TUNN_IOS_PROFILE_UUID` is optional: when set, the profile
+already installed under that UUID is verified against the name instead of being
+resolved by name. Both variables are operator values — unset by default, never
+committed.
+
 ## 2. Releasing
 
 Run it on macOS with Xcode:
@@ -121,8 +136,10 @@ archive) and `ipa/*.ipa` (the file the script uploads).
 
 Note the split inside `flutter build ipa`: its internal `xcodebuild archive` /
 `-exportArchive` pass `-allowProvisioningUpdates` but no `-authenticationKey*`
-flags, so **signing** relies on the Mac's Xcode being signed in to the team,
-while the API key authenticates the **upload**.
+flags, so on the default path **signing** relies on the Mac's Xcode being signed
+in to the team, while the API key authenticates the **upload**. With
+`TUNN_IOS_PROFILE_NAME` set the export half is driven by the manual plist and
+the installed profile, so the login is not needed at all.
 
 ## 3. TestFlight
 
@@ -169,3 +186,21 @@ plain-HTTP load, not a remote cleartext fetch — which is why
 - **Build number already used.** TestFlight rejects a reused build number. The
   default is monotonic, so this bites only when `TUNN_IOS_BUILD_NUMBER` is
   pinned or a build is re-uploaded; bump it.
+- **The export fails — `No Accounts`, `No profiles for '…' were found` or
+  `Copy failed`.** Two environment traps, both handled by setting
+  `TUNN_IOS_PROFILE_NAME`:
+  - `No Accounts` / `No profiles …` / `Cloud signing permission error: You
+    haven't been given access to cloud-managed distribution certificates` — the
+    Mac's Xcode has no signed-in Apple ID, so automatic signing has nothing to
+    fall back on, and cloud-managed signing needs an **Admin**-scoped key (the
+    release key is App Manager). Sign manually instead: `TUNN_IOS_PROFILE_NAME`
+    names an App Store profile that the API key resolves-or-creates and installs.
+  - `Copy failed`, explained further down as `rsync error: syntax or usage error
+    (code 1) … [server=3.5.2]` in the newest
+    `Runner_*.xcdistributionlogs/IDEDistribution*.log` — a homebrew `rsync`
+    (3.5.x) earlier on `PATH` shadows the `/usr/bin/rsync` Xcode's IPA copy step
+    expects. The script runs every Xcode step with `/usr/bin` ahead on `PATH`;
+    when driving `xcodebuild` by hand, do the same.
+
+  On failure the script prints the tail of that newest `IDEDistribution*.log`
+  next to `flutter`'s own output, so these lines are not buried.
