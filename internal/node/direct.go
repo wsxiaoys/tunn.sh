@@ -195,10 +195,6 @@ type directLink struct {
 	// nil in a bare unit-test listener.
 	status *statusWriter
 
-	// newWatch builds the netmon watcher for this listener; nil means a real
-	// netmon.Watcher. Tests inject a controllable one.
-	newWatch func() netWatch
-
 	closed    chan struct{}
 	closeOnce sync.Once
 }

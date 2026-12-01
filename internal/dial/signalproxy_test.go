@@ -43,28 +43,40 @@ func unixTestSock(t *testing.T) string {
 	return filepath.Join(dir, "s.sock")
 }
 
-// fakeSignalNetWatch is a controllable signalNetWatch for tests: Start is a
-// no-op and the test fires changes by hand, so the teardown is driven
-// deterministically instead of waiting on a real netmon poll.
-type fakeSignalNetWatch struct {
+// fakeNetWatch is a controllable netmon change source for tests: serveSignalMux
+// watches changes directly, fire pushes one change by hand, and subscribe is the
+// process-wide seam override RunSignalProxy calls (its returned release closes
+// stopped, so a test can assert the shared subscription was released).
+type fakeNetWatch struct {
 	changes  chan netmon.Change
 	stopOnce sync.Once
 	stopped  chan struct{}
 }
 
-func newFakeSignalNetWatch() *fakeSignalNetWatch {
-	return &fakeSignalNetWatch{
+func newFakeSignalNetWatch() *fakeNetWatch {
+	return &fakeNetWatch{
 		changes: make(chan netmon.Change, 1),
 		stopped: make(chan struct{}),
 	}
 }
 
-func (f *fakeSignalNetWatch) Changes() <-chan netmon.Change { return f.changes }
-func (f *fakeSignalNetWatch) Start(ctx context.Context)     {}
-func (f *fakeSignalNetWatch) Stop()                         { f.stopOnce.Do(func() { close(f.stopped) }) }
+func (f *fakeNetWatch) subscribe(context.Context) (<-chan netmon.Change, func()) {
+	return f.changes, f.stop
+}
+
+func (f *fakeNetWatch) stop() { f.stopOnce.Do(func() { close(f.stopped) }) }
 
 // fire delivers one change to the proxy's select loop.
-func (f *fakeSignalNetWatch) fire(reason netmon.Reason) { f.changes <- netmon.Change{Reason: reason} }
+func (f *fakeNetWatch) fire(reason netmon.Reason) { f.changes <- netmon.Change{Reason: reason} }
+
+// swapSignalSubscribe installs a controllable netmon subscription seam for one
+// test, restoring it on cleanup. Not safe under t.Parallel (it swaps a package
+// var), and no test in this file is parallel.
+func swapSignalSubscribe(fn func(context.Context) (<-chan netmon.Change, func())) func() {
+	prev := subscribeNetmon
+	subscribeNetmon = fn
+	return func() { subscribeNetmon = prev }
+}
 
 // TestRuntimeDir pins the runtime-directory rule: TUNN_RUNTIME wins verbatim,
 // then $XDG_RUNTIME_DIR/tunn.sh when it is non-empty and absolute, else
@@ -314,7 +326,7 @@ func TestServeSignalMuxNetChange(t *testing.T) {
 
 			fw := newFakeSignalNetWatch()
 			done := make(chan error, 1)
-			go func() { done <- serveSignalMux(context.Background(), ln, upLocal, time.Minute, fw) }()
+			go func() { done <- serveSignalMux(context.Background(), ln, upLocal, time.Minute, fw.changes) }()
 
 			// The upstream answers the first request it sees (the warm-up) and
 			// deliberately leaves the second in-flight; `echo` reports each
@@ -388,11 +400,6 @@ func TestServeSignalMuxNetChange(t *testing.T) {
 			case <-time.After(2 * time.Second):
 				t.Fatal("serveSignalMux did not stop after net change")
 			}
-			select {
-			case <-fw.stopped:
-			case <-time.After(time.Second):
-				t.Fatal("watcher was not stopped")
-			}
 		})
 	}
 }
@@ -414,9 +421,8 @@ func TestRunSignalProxyNetChangeCleanExit(t *testing.T) {
 	}
 
 	fw := newFakeSignalNetWatch()
-	old := newSignalNetWatch
-	newSignalNetWatch = func() signalNetWatch { return fw }
-	t.Cleanup(func() { newSignalNetWatch = old })
+	restore := swapSignalSubscribe(fw.subscribe)
+	defer restore()
 
 	relay := "tunn.sh+netchange"
 	sock := signalSocketPath(relay)
@@ -732,9 +738,8 @@ func TestRunSignalProxyPersistentRebuildsNowOnNetChange(t *testing.T) {
 	t.Cleanup(func() { signalReconnectDelay = oldDelay })
 
 	fw := newFakeSignalNetWatch()
-	oldWatch := newSignalNetWatch
-	newSignalNetWatch = func() signalNetWatch { return fw }
-	t.Cleanup(func() { newSignalNetWatch = oldWatch })
+	restore := swapSignalSubscribe(fw.subscribe)
+	defer restore()
 
 	// An upstream that stays alive until the netmon teardown kills it.
 	script := signalStub(t, "30")

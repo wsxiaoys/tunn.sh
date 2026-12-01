@@ -12,7 +12,6 @@ import (
 
 	"github.com/quic-go/quic-go"
 
-	"tunn.sh/internal/netmon"
 	"tunn.sh/internal/proto"
 	"tunn.sh/internal/stun"
 )
@@ -98,34 +97,20 @@ func (d *directLink) spray(token string, cands []proto.Candidate) {
 
 // ── STUN keepalive ──────────────────────────────────────────────────────────
 
-// netWatch is the slice of netmon.Watcher a directLink drives, so a test can
-// substitute a controllable source of change events.
-type netWatch interface {
-	Changes() <-chan netmon.Change
-	Start(ctx context.Context)
-	Stop()
-}
-
-// watch returns the change watcher for this listener: the injected one in
-// tests, otherwise a real netmon watcher.
-func (d *directLink) watch() netWatch {
-	if d.newWatch != nil {
-		return d.newWatch()
-	}
-	return netmon.New(netmon.Config{})
-}
-
 // keepaliveLoop maintains the node's advertised candidates for the life of the
 // listener: the initial STUN gather, the periodic srflx keepalive, and an
 // immediate re-gather + publish whenever a userspace network change or wake is
 // detected. It always runs, even with WAN STUN disabled, because a LAN switch
 // still changes the host candidates the node advertises to callers, and it is
 // the single goroutine that owns a STUN gather so the shared STUN socket never
-// sees two overlapping transactions.
+// sees two overlapping transactions. The change stream comes from the
+// process-wide netmon.Subscribe, so this listener shares one poll loop with
+// every other consumer in the process.
 func (d *directLink) keepaliveLoop(ctx context.Context) {
-	w := d.watch()
-	w.Start(ctx)
-	defer w.Stop()
+	changes, unsub := subscribeNetmon(ctx)
+	if unsub != nil {
+		defer unsub()
+	}
 
 	if !d.stun.disabled() {
 		d.refreshStun(ctx, true)
@@ -138,7 +123,7 @@ func (d *directLink) keepaliveLoop(ctx context.Context) {
 			return
 		case <-t.C:
 			d.refreshStun(ctx, false)
-		case <-w.Changes():
+		case <-changes:
 			d.networkChanged(ctx)
 		}
 	}

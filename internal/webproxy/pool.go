@@ -59,17 +59,10 @@ func (e *DialError) Error() string {
 
 func (e *DialError) Unwrap() error { return e.Err }
 
-// netWatch is the slice of netmon.Watcher the pool drives, so a test can
-// substitute a controllable source of change events.
-type netWatch interface {
-	Start(ctx context.Context)
-	Stop()
-	Changes() <-chan netmon.Change
-}
-
-// newWebNetWatch builds the network watcher for a pool. Tests replace it to
-// inject a fake.
-var newWebNetWatch = func() netWatch { return netmon.New(netmon.Config{}) }
+// subscribeNetmon returns the process-wide shared netmon change stream: the web
+// pool shares one poll loop with every other consumer in the process. A var so a
+// test can inject a controllable source of change events.
+var subscribeNetmon = netmon.Subscribe
 
 // pool keeps one `ssh -N -D` backend per node, spawning lazily, deduplicating
 // concurrent cold starts, reaping idle children, and respawning after a crash.
@@ -81,8 +74,9 @@ type pool struct {
 	// watch reports userspace network changes (a Wi-Fi switch, a wake from
 	// sleep); each event flushes idle backends so the next request spawns a
 	// fresh `ssh -N -D` on the new network instead of reusing a half-open one.
-	watch     netWatch
-	watchStop context.CancelFunc
+	// watchStop releases the shared netmon subscription when the pool closes.
+	watch     <-chan netmon.Change
+	watchStop func()
 
 	mu      sync.Mutex
 	nodes   map[string]*nodeBackend
@@ -332,16 +326,15 @@ func (p *pool) monitor(b *nodeBackend, exit <-chan error) {
 // startNetWatch begins delivering network-change events to the pool. Each event
 // flushes the idle backends so the next request respawns on the new network.
 func (p *pool) startNetWatch() {
-	p.watch = newWebNetWatch()
-	ctx, cancel := context.WithCancel(context.Background())
-	p.watchStop = cancel
-	p.watch.Start(ctx)
+	changes, unsub := subscribeNetmon(context.Background())
+	p.watch = changes
+	p.watchStop = unsub
 	go func() {
 		for {
 			select {
-			case <-ctx.Done():
+			case <-p.stop:
 				return
-			case <-p.watch.Changes():
+			case <-p.watch:
 				p.flushIdleBackends()
 			}
 		}
@@ -462,9 +455,6 @@ func (p *pool) close() {
 
 	if p.watchStop != nil {
 		p.watchStop()
-	}
-	if p.watch != nil {
-		p.watch.Stop()
 	}
 	for _, pr := range procs {
 		_ = pr.Kill()

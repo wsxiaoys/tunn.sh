@@ -823,18 +823,42 @@ func TestSocks5DialHonorsHandshakeDeadline(t *testing.T) {
 
 // --- netmon idle-backend flush + dead-backend retry -------------------------
 
-// fakeWatch is a controllable netWatch: the test pushes change events.
-type fakeWatch struct{ ch chan netmon.Change }
+// fakeWatch is a controllable netmon change source: subscribe is the
+// process-wide seam the pool calls and fire pushes one change to every current
+// subscriber.
+type fakeWatch struct {
+	mu   sync.Mutex
+	subs []chan netmon.Change
+}
 
-func (f *fakeWatch) Start(context.Context)         {}
-func (f *fakeWatch) Stop()                         {}
-func (f *fakeWatch) Changes() <-chan netmon.Change { return f.ch }
+func newFakeWatch() *fakeWatch { return &fakeWatch{} }
 
-func withWebWatch(t *testing.T, fw *fakeWatch) {
+func (f *fakeWatch) subscribe(context.Context) (<-chan netmon.Change, func()) {
+	ch := make(chan netmon.Change, 1)
+	f.mu.Lock()
+	f.subs = append(f.subs, ch)
+	f.mu.Unlock()
+	return ch, func() {}
+}
+
+func (f *fakeWatch) fire(r netmon.Reason) {
+	f.mu.Lock()
+	defer f.mu.Unlock()
+	for _, ch := range f.subs {
+		select {
+		case ch <- netmon.Change{Reason: r}:
+		default:
+		}
+	}
+}
+
+func withWebWatch(t *testing.T) *fakeWatch {
 	t.Helper()
-	prev := newWebNetWatch
-	newWebNetWatch = func() netWatch { return fw }
-	t.Cleanup(func() { newWebNetWatch = prev })
+	prev := subscribeNetmon
+	fw := newFakeWatch()
+	subscribeNetmon = fw.subscribe
+	t.Cleanup(func() { subscribeNetmon = prev })
+	return fw
 }
 
 func backendOf(s *Server, node string) *nodeBackend {
@@ -855,8 +879,7 @@ func backendProc(s *Server, node string) *fakeProcess {
 }
 
 func TestNetmonFlushEvictsIdleBackendsOnly(t *testing.T) {
-	fw := &fakeWatch{ch: make(chan netmon.Change, 1)}
-	withWebWatch(t, fw)
+	fw := withWebWatch(t)
 
 	backend := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		io.WriteString(w, "ok")
@@ -900,7 +923,7 @@ func TestNetmonFlushEvictsIdleBackendsOnly(t *testing.T) {
 		t.Fatal("expected both backends pooled before the network change")
 	}
 
-	fw.ch <- netmon.Change{Reason: netmon.ReasonIface}
+	fw.fire(netmon.ReasonIface)
 
 	// The idle backend is evicted and its child killed.
 	waitFor(t, 5*time.Second, func() bool { return laptopProc.Killed() && backendOf(s, "laptop") == nil })

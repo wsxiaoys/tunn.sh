@@ -76,6 +76,11 @@ type Watcher struct {
 	stopCh  chan struct{}
 	done    chan struct{}
 
+	// subs holds the extra coalescing streams handed out by Subscribe, so the
+	// single poll loop fans an event out to every subscriber.
+	subsMu sync.Mutex
+	subs   map[chan Change]struct{}
+
 	start     time.Time
 	startOnce sync.Once
 	stopOnce  sync.Once
@@ -97,6 +102,7 @@ func New(cfg Config) *Watcher {
 		changes:       make(chan Change, 1),
 		stopCh:        make(chan struct{}),
 		done:          make(chan struct{}),
+		subs:          map[chan Change]struct{}{},
 		start:         time.Now(),
 	}
 }
@@ -118,6 +124,97 @@ func newWatcher(cfg Config, nowFn func() (wall, mono int64), snapFn func() strin
 // poll loop never blocks; a receiver that only needs to know "something
 // changed" loses nothing.
 func (w *Watcher) Changes() <-chan Change { return w.changes }
+
+// Subscribe registers an independent, coalescing change stream: every event the
+// watcher emits is delivered to the returned buffered (size 1) channel, and a
+// slow subscriber never blocks the poll loop (a further event is dropped while
+// one is still pending). unsub removes the subscriber cleanly and is safe to
+// call more than once. Changes stays the original single channel for callers
+// that predate Subscribe; Subscribe is what the process-wide fan-out builds on.
+func (w *Watcher) Subscribe() (<-chan Change, func()) {
+	ch := make(chan Change, 1)
+	w.subsMu.Lock()
+	if w.subs == nil {
+		w.subs = map[chan Change]struct{}{}
+	}
+	w.subs[ch] = struct{}{}
+	w.subsMu.Unlock()
+	var once sync.Once
+	unsub := func() {
+		once.Do(func() {
+			w.subsMu.Lock()
+			delete(w.subs, ch)
+			w.subsMu.Unlock()
+		})
+	}
+	return ch, unsub
+}
+
+// sharedNew builds the process-wide shared watcher. A package var so a test can
+// inject a watcher with an injectable clock.
+var sharedNew = func() *Watcher { return New(Config{}) }
+
+var (
+	sharedMu      sync.Mutex
+	sharedWatcher *Watcher
+	sharedStop    context.CancelFunc
+	sharedRefs    int
+)
+
+// Subscribe returns a change stream shared by every caller in the process: the
+// first subscriber starts a single shared *Watcher, every later subscriber
+// shares its one polling goroutine, and the watcher is stopped once the last
+// subscriber releases (calls the returned func) or its ctx is cancelled. The
+// returned release is idempotent, so calling it after a ctx cancellation is
+// safe. This is how `tunn daemon` and `tunn _web` each run one netmon poll
+// instead of one per consumer.
+func Subscribe(ctx context.Context) (<-chan Change, func()) {
+	if ctx == nil {
+		ctx = context.Background()
+	}
+	sharedMu.Lock()
+	if sharedWatcher == nil {
+		w := sharedNew()
+		sctx, cancel := context.WithCancel(context.Background())
+		sharedWatcher, sharedStop = w, cancel
+		w.Start(sctx)
+	}
+	w := sharedWatcher
+	sharedRefs++
+	sharedMu.Unlock()
+
+	ch, unsub := w.Subscribe()
+	done := make(chan struct{})
+	var once sync.Once
+	release := func() {
+		once.Do(func() {
+			close(done)
+			unsub()
+			sharedMu.Lock()
+			sharedRefs--
+			if sharedRefs <= 0 {
+				sharedRefs = 0
+				if sharedStop != nil {
+					sharedStop()
+					sharedStop = nil
+				}
+				if sharedWatcher != nil {
+					sharedWatcher.Stop()
+					sharedWatcher = nil
+				}
+			}
+			sharedMu.Unlock()
+		})
+	}
+	go func() {
+		select {
+		case <-ctx.Done():
+			release()
+		case <-done:
+		}
+	}()
+	return ch, release
+}
 
 // Start begins polling until ctx is cancelled or Stop is called. It is a no-op
 // after the first call.
@@ -186,12 +283,21 @@ func (w *Watcher) loop(ctx context.Context) {
 	}
 }
 
-// emit delivers c without ever blocking the poll loop.
+// emit delivers c to the original Changes channel and every Subscribe stream
+// without ever blocking the poll loop.
 func (w *Watcher) emit(c Change) {
 	select {
 	case w.changes <- c:
 	default:
 	}
+	w.subsMu.Lock()
+	for ch := range w.subs {
+		select {
+		case ch <- c:
+		default:
+		}
+	}
+	w.subsMu.Unlock()
 }
 
 // fingerprint is a canonical, order-stable string for a set of local addresses:

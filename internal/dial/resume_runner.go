@@ -20,14 +20,15 @@ import (
 // instead of waiting out the full resume DeadTimeout. A probe on a healthy
 // transport costs one round trip and changes nothing.
 func (r *runner) probeOnNetworkChange(ctx context.Context, cl *resume.Client) {
-	w := netmon.New(netmon.Config{})
-	w.Start(ctx)
-	defer w.Stop()
+	changes, unsub := netmon.Subscribe(ctx)
+	if unsub != nil {
+		defer unsub()
+	}
 	for {
 		select {
 		case <-ctx.Done():
 			return
-		case <-w.Changes():
+		case <-changes:
 			cl.ProbeNow()
 		}
 	}

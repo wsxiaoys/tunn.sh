@@ -3,6 +3,7 @@ package netmon
 import (
 	"context"
 	"net/netip"
+	"sync"
 	"sync/atomic"
 	"testing"
 	"time"
@@ -205,5 +206,149 @@ func TestFingerprint(t *testing.T) {
 	}}
 	if fingerprint(a) == fingerprint(b) {
 		t.Fatal("prefix-length change must change the fingerprint")
+	}
+}
+
+// ── shared Subscribe fan-out ────────────────────────────────────────────────
+
+// swapSharedNew replaces the process-wide shared-watcher constructor for one
+// test, restoring it on cleanup, so a test drives the fan-out with an injectable
+// clock and fingerprint instead of a real 2s poll.
+func swapSharedNew(t *testing.T, build func() *Watcher) {
+	t.Helper()
+	prev := sharedNew
+	sharedNew = build
+	t.Cleanup(func() { sharedNew = prev })
+}
+
+// TestSubscribeFanOut: the first subscriber starts ONE shared watcher, every
+// concurrent subscriber on the process-wide Subscribe receives each emitted
+// change, and the last release stops the watcher and zeroes the refcount (so no
+// poll goroutine leaks).
+func TestSubscribeFanOut(t *testing.T) {
+	clk := &stepClock{step: int64(10 * time.Millisecond)}
+	var snap atomic.Value
+	snap.Store("a")
+	swapSharedNew(t, func() *Watcher {
+		return newWatcher(Config{Interval: 10 * time.Millisecond}, clk.now,
+			func() string { return snap.Load().(string) })
+	})
+
+	ctx, cancel := context.WithCancel(context.Background())
+	defer cancel()
+
+	// One change fans out to every subscriber.
+	const n = 3
+	chans := make([]<-chan Change, n)
+	unsubs := make([]func(), n)
+	for i := 0; i < n; i++ {
+		chans[i], unsubs[i] = Subscribe(ctx)
+	}
+
+	sharedMu.Lock()
+	w, refs := sharedWatcher, sharedRefs
+	sharedMu.Unlock()
+	if w == nil || refs != n {
+		t.Fatalf("shared watcher = %v, refs = %d, want a watcher with %d refs", w, refs, n)
+	}
+
+	// Let the shared poll loop take its baseline fingerprint before moving it,
+	// so the flip below reads as a change.
+	time.Sleep(50 * time.Millisecond)
+	snap.Store("b")
+	for i, ch := range chans {
+		select {
+		case c := <-ch:
+			if c.Reason != ReasonIface {
+				t.Fatalf("subscriber %d got reason %q, want %q", i, c.Reason, ReasonIface)
+			}
+		case <-time.After(2 * time.Second):
+			t.Fatalf("subscriber %d received no change", i)
+		}
+	}
+	// Releasing every subscriber stops the shared watcher and clears the state.
+	done := w.done
+	for _, u := range unsubs {
+		u()
+	}
+	sharedMu.Lock()
+	left, refs := sharedWatcher, sharedRefs
+	sharedMu.Unlock()
+	if left != nil || refs != 0 {
+		t.Fatalf("after the last release: shared watcher = %v, refs = %d, want nil/0", left, refs)
+	}
+	select {
+	case <-done:
+	case <-time.After(2 * time.Second):
+		t.Fatal("shared watcher loop did not stop after the last release")
+	}
+
+	// A later subscribe starts a fresh shared watcher that still delivers.
+	ch, unsub := Subscribe(ctx)
+	defer unsub()
+	// Let the new poll loop take its baseline fingerprint before moving it,
+	// so the flip below reads as a change.
+	time.Sleep(50 * time.Millisecond)
+	snap.Store("c")
+	select {
+	case <-ch:
+	case <-time.After(2 * time.Second):
+		t.Fatal("the restarted shared watcher delivered no change")
+	}
+}
+
+// TestSubscribeReleasesOnCtxCancel: a subscriber whose ctx is cancelled releases
+// itself, stopping the shared watcher when it was the last one.
+func TestSubscribeReleasesOnCtxCancel(t *testing.T) {
+	swapSharedNew(t, func() *Watcher { return New(Config{Interval: time.Hour}) })
+
+	ctx, cancel := context.WithCancel(context.Background())
+	_, unsub := Subscribe(ctx)
+	_ = unsub // release must also happen through the ctx, not only this func
+
+	sharedMu.Lock()
+	w := sharedWatcher
+	sharedMu.Unlock()
+	if w == nil {
+		t.Fatal("no shared watcher after Subscribe")
+	}
+
+	cancel()
+	select {
+	case <-w.done:
+	case <-time.After(2 * time.Second):
+		t.Fatal("shared watcher did not stop after the subscriber's ctx was cancelled")
+	}
+	sharedMu.Lock()
+	left, refs := sharedWatcher, sharedRefs
+	sharedMu.Unlock()
+	if left != nil || refs != 0 {
+		t.Fatalf("after ctx cancel: shared watcher = %v, refs = %d, want nil/0", left, refs)
+	}
+}
+
+// TestSubscribeConcurrent: concurrent Subscribe/release is safe under -race and
+// leaves no shared watcher or refcount behind.
+func TestSubscribeConcurrent(t *testing.T) {
+	swapSharedNew(t, func() *Watcher { return New(Config{Interval: 10 * time.Millisecond}) })
+
+	var wg sync.WaitGroup
+	for i := 0; i < 16; i++ {
+		wg.Add(1)
+		go func() {
+			defer wg.Done()
+			ctx, cancel := context.WithCancel(context.Background())
+			defer cancel()
+			_, unsub := Subscribe(ctx)
+			unsub()
+		}()
+	}
+	wg.Wait()
+
+	sharedMu.Lock()
+	left, refs := sharedWatcher, sharedRefs
+	sharedMu.Unlock()
+	if left != nil || refs != 0 {
+		t.Fatalf("after concurrent release: shared watcher = %v, refs = %d, want nil/0", left, refs)
 	}
 }
