@@ -225,32 +225,36 @@ const preTrackingTerminalKeyboardActionNames = <String>{
 };
 
 const defaultTerminalKeyboardItems = [
+  // Order matters: the collapsed one-row bar shows whatever fits first, so the
+  // keys reached most often on a phone lead.
   TerminalKeyboardItem.builtIn(TerminalKeyboardAction.escape),
-  TerminalKeyboardItem.builtIn(TerminalKeyboardAction.muxer),
+  TerminalKeyboardItem.builtIn(TerminalKeyboardAction.tab),
+  TerminalKeyboardItem.builtIn(TerminalKeyboardAction.controlC),
   TerminalKeyboardItem.builtIn(TerminalKeyboardAction.control),
   TerminalKeyboardItem.builtIn(TerminalKeyboardAction.alt),
-  TerminalKeyboardItem.builtIn(TerminalKeyboardAction.tab),
-  TerminalKeyboardItem.builtIn(TerminalKeyboardAction.arrowUp),
-  TerminalKeyboardItem.builtIn(TerminalKeyboardAction.arrowDown),
-  TerminalKeyboardItem.builtIn(TerminalKeyboardAction.arrowLeft),
-  TerminalKeyboardItem.builtIn(TerminalKeyboardAction.arrowRight),
-  TerminalKeyboardItem.builtIn(TerminalKeyboardAction.slash),
-  TerminalKeyboardItem.builtIn(TerminalKeyboardAction.dash),
-  TerminalKeyboardItem.builtIn(TerminalKeyboardAction.pipe),
+  TerminalKeyboardItem.builtIn(TerminalKeyboardAction.muxer),
   TerminalKeyboardItem.builtIn(TerminalKeyboardAction.paste),
-  TerminalKeyboardItem.builtIn(TerminalKeyboardAction.controlC),
   TerminalKeyboardItem.builtIn(TerminalKeyboardAction.controlD),
   TerminalKeyboardItem.builtIn(TerminalKeyboardAction.controlZ),
   TerminalKeyboardItem.builtIn(TerminalKeyboardAction.controlL),
-  TerminalKeyboardItem.builtIn(TerminalKeyboardAction.colon),
   TerminalKeyboardItem.builtIn(TerminalKeyboardAction.home),
   TerminalKeyboardItem.builtIn(TerminalKeyboardAction.end),
   TerminalKeyboardItem.builtIn(TerminalKeyboardAction.pageUp),
   TerminalKeyboardItem.builtIn(TerminalKeyboardAction.pageDown),
-  TerminalKeyboardItem.builtIn(TerminalKeyboardAction.functionKeys),
   TerminalKeyboardItem.builtIn(TerminalKeyboardAction.snippets),
+  TerminalKeyboardItem.builtIn(TerminalKeyboardAction.functionKeys),
   TerminalKeyboardItem.builtIn(TerminalKeyboardAction.upload),
   TerminalKeyboardItem.builtIn(TerminalKeyboardAction.fullscreen),
+  // The expanded drawer lifts these onto its top row…
+  TerminalKeyboardItem.builtIn(TerminalKeyboardAction.pipe),
+  TerminalKeyboardItem.builtIn(TerminalKeyboardAction.slash),
+  TerminalKeyboardItem.builtIn(TerminalKeyboardAction.dash),
+  TerminalKeyboardItem.builtIn(TerminalKeyboardAction.colon),
+  // …and these into the pinned inverted-T arrow pad.
+  TerminalKeyboardItem.builtIn(TerminalKeyboardAction.arrowUp),
+  TerminalKeyboardItem.builtIn(TerminalKeyboardAction.arrowDown),
+  TerminalKeyboardItem.builtIn(TerminalKeyboardAction.arrowLeft),
+  TerminalKeyboardItem.builtIn(TerminalKeyboardAction.arrowRight),
 ];
 
 const terminalKeyboardRowHeightDefault = 50.0;
