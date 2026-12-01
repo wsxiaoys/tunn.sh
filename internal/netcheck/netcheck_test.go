@@ -5,9 +5,11 @@ import (
 	"encoding/json"
 	"net"
 	"net/http"
+	"net/http/httptest"
 	"net/netip"
 	"strings"
 	"testing"
+	"time"
 
 	"tunn.sh/internal/stun"
 	"tunn.sh/internal/webproto"
@@ -205,5 +207,188 @@ func TestResolveSTUN(t *testing.T) {
 	t.Setenv("TUNN_STUN", "9.9.9.9:3478")
 	if got := resolveSTUN("", "TUNN_STUN", "tunn.sh"); got != "9.9.9.9:3478" {
 		t.Errorf("env primary = %q, want 9.9.9.9:3478", got)
+	}
+}
+
+// delayedStunResponder is stunResponder with a fixed delay before each reply,
+// so a test can tell a concurrent probe from a sequential one. The delay must
+// stay under stun.defaultBindTimeout so the first attempt still succeeds.
+func delayedStunResponder(t *testing.T, mapped netip.AddrPort, delay time.Duration) *net.UDPAddr {
+	t.Helper()
+	pc, err := net.ListenPacket("udp", "127.0.0.1:0")
+	if err != nil {
+		t.Fatalf("listen: %v", err)
+	}
+	t.Cleanup(func() { _ = pc.Close() })
+	go func() {
+		buf := make([]byte, 1500)
+		for {
+			n, from, err := pc.ReadFrom(buf)
+			if err != nil {
+				return
+			}
+			msg, err := stun.Decode(buf[:n])
+			if err != nil || msg.Type != stun.BindingRequest {
+				continue
+			}
+			time.Sleep(delay)
+			_, _ = pc.WriteTo(stun.EncodeBindingResponse(msg.TransactionID, mapped), from)
+		}
+	}()
+	return pc.LocalAddr().(*net.UDPAddr)
+}
+
+// stubHealthz points the :443 fallback probe at base for the test's duration,
+// so a unit test never reaches the real relay.
+func stubHealthz(t *testing.T, base string) {
+	t.Helper()
+	prev := healthzBase
+	healthzBase = func(string) string { return base }
+	t.Cleanup(func() { healthzBase = prev })
+}
+
+// TestRunRelay22Blocked443OK: TCP :22 to the relay is refused, but the edge's
+// /healthz over :443 answers, so the report marks the :443 fallback reachable
+// and names the region instead of a bleak "unreachable".
+func TestRunRelay22Blocked443OK(t *testing.T) {
+	primary := stunResponder(t, netip.MustParseAddrPort("203.0.113.7:40000"))
+	secondary := stunResponder(t, netip.MustParseAddrPort("203.0.113.7:40000"))
+
+	edge := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		if r.URL.Path != "/healthz" {
+			http.NotFound(w, r)
+			return
+		}
+		w.Header().Set(webproto.RegionHeader, "sjc")
+	}))
+	t.Cleanup(edge.Close)
+	stubHealthz(t, edge.URL)
+
+	// 127.0.0.1:1 is closed, so the :22 probe fails.
+	res := Run(context.Background(), Config{
+		Relay:         "127.0.0.1:1",
+		StunPrimary:   primary.String(),
+		StunSecondary: secondary.String(),
+	})
+	if res.Relay.Error == "" {
+		t.Fatalf("relay error empty, want a :22 failure")
+	}
+	if !res.Relay.Fallback443 {
+		t.Fatalf("Fallback443 = false, want true (:443 /healthz answered)")
+	}
+	if res.Relay.Region != "sjc" {
+		t.Errorf("region = %q, want sjc", res.Relay.Region)
+	}
+
+	var h strings.Builder
+	res.WriteHuman(&h)
+	if !strings.Contains(h.String(), ":22 blocked, :443 ok") {
+		t.Errorf("human output missing :443 fallback:\\n%s", h.String())
+	}
+	if !strings.Contains(h.String(), "region sjc") {
+		t.Errorf("human output missing region:\\n%s", h.String())
+	}
+	if strings.Contains(h.String(), "unreachable") {
+		t.Errorf("human output still says unreachable:\\n%s", h.String())
+	}
+
+	// JSON carries the fallback flag under a stable key.
+	var b strings.Builder
+	if err := res.WriteJSON(&b); err != nil {
+		t.Fatalf("WriteJSON: %v", err)
+	}
+	if !strings.Contains(b.String(), `"fallback_443":true`) {
+		t.Errorf("json missing fallback_443:true: %s", b.String())
+	}
+}
+
+// TestRunRelayBothBlocked: :22 is refused and /healthz over :443 is
+// unreachable too, so the report keeps "unreachable" and claims no fallback.
+func TestRunRelayBothBlocked(t *testing.T) {
+	primary := stunResponder(t, netip.MustParseAddrPort("203.0.113.7:40000"))
+	secondary := stunResponder(t, netip.MustParseAddrPort("203.0.113.7:40000"))
+	// A closed port stands in for an unreachable :443.
+	stubHealthz(t, "http://127.0.0.1:1")
+
+	res := Run(context.Background(), Config{
+		Relay:         "127.0.0.1:1",
+		StunPrimary:   primary.String(),
+		StunSecondary: secondary.String(),
+	})
+	if res.Relay.Error == "" {
+		t.Fatalf("relay error empty, want a :22 failure")
+	}
+	if res.Relay.Fallback443 {
+		t.Fatalf("Fallback443 = true, want false with an unreachable :443")
+	}
+	var h strings.Builder
+	res.WriteHuman(&h)
+	if !strings.Contains(h.String(), "unreachable") {
+		t.Errorf("human output missing unreachable:\\n%s", h.String())
+	}
+	if strings.Contains(h.String(), ":443 ok") {
+		t.Errorf("human output claims a :443 fallback that failed:\\n%s", h.String())
+	}
+}
+
+// TestRunParallel: the relay probe runs concurrently with the dual-STUN
+// classification, not after it. The STUN servers are delayed, so if /healthz
+// were probed only after STUN finished it would be entered at ~delay; a
+// concurrent Run enters it within a few ms. The whole run also exercises the
+// parallel path under -race.
+func TestRunParallel(t *testing.T) {
+	delay := 400 * time.Millisecond // under stun's 500ms per-attempt timeout
+	mapped := netip.MustParseAddrPort("203.0.113.7:40000")
+	primary := delayedStunResponder(t, mapped, delay)
+	secondary := delayedStunResponder(t, mapped, delay)
+
+	relayLn, err := net.Listen("tcp", "127.0.0.1:0")
+	if err != nil {
+		t.Fatalf("listen: %v", err)
+	}
+	t.Cleanup(func() { _ = relayLn.Close() })
+	go func() {
+		for {
+			c, err := relayLn.Accept()
+			if err != nil {
+				return
+			}
+			_ = c.Close()
+		}
+	}()
+
+	started := time.Now()
+	healthzAt := make(chan time.Duration, 1)
+	edge := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		select {
+		case healthzAt <- time.Since(started):
+		default:
+		}
+		w.Header().Set(webproto.RegionHeader, "sjc")
+	}))
+	t.Cleanup(edge.Close)
+	stubHealthz(t, edge.URL)
+
+	res := Run(context.Background(), Config{
+		Relay:         relayLn.Addr().String(),
+		StunPrimary:   primary.String(),
+		StunSecondary: secondary.String(),
+		Timeout:       10 * time.Second,
+	})
+
+	if res.NAT != stun.NATCone {
+		t.Fatalf("nat = %q, want %q (notes %v)", res.NAT, stun.NATCone, res.Notes)
+	}
+	if res.Relay.Error != "" || res.Relay.Region != "sjc" {
+		t.Fatalf("relay = %+v, want region sjc and no error", res.Relay)
+	}
+
+	select {
+	case d := <-healthzAt:
+		if d >= delay/2 {
+			t.Errorf("/healthz entered %v after start; the relay probe appears to wait for STUN (each delayed %v)", d, delay)
+		}
+	default:
+		t.Fatal("/healthz was never probed")
 	}
 }
