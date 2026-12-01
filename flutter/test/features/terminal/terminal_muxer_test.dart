@@ -6,7 +6,8 @@ import 'package:flutter_test/flutter_test.dart';
 /// The curated, mobile-first action list per muxer: each entry is the tile label
 /// and the exact steps that follow the muxer's prefix (the whole modal chord
 /// sequence for zellij). Desktop-only split/pane-navigation/sidebar/kill/
-/// rename/command-prompt actions and `Detach` are deliberately absent.
+/// rename/command-prompt actions and `Detach` are deliberately absent, and so
+/// are the low-value mobile `Zoom` / `Scrollback` actions.
 const _curatedActions = <TerminalMuxer, List<(String, List<MuxerKeyStep>)>>{
   TerminalMuxer.herdr: [
     ('Prev tab', [MuxerTextStep('p')]),
@@ -14,35 +15,30 @@ const _curatedActions = <TerminalMuxer, List<(String, List<MuxerKeyStep>)>>{
     ('New tab', [MuxerTextStep('c')]),
     ('Workspaces', [MuxerTextStep('w')]),
     ('Goto', [MuxerTextStep('g')]),
-    ('Zoom', [MuxerTextStep('z')]),
-    ('Scrollback', [MuxerTextStep('[')]),
   ],
   TerminalMuxer.tmux: [
     ('Prev', [MuxerTextStep('p')]),
     ('Next', [MuxerTextStep('n')]),
     ('New', [MuxerTextStep('c')]),
     ('Windows', [MuxerTextStep('w')]),
-    ('Zoom', [MuxerTextStep('z')]),
-    ('Scrollback', [MuxerTextStep('[')]),
   ],
   TerminalMuxer.zellij: [
     ('Prev tab', [MuxerControlShot(TerminalKey.keyT), MuxerTextStep('h')]),
     ('Next tab', [MuxerControlShot(TerminalKey.keyT), MuxerTextStep('l')]),
     ('New tab', [MuxerControlShot(TerminalKey.keyT), MuxerTextStep('n')]),
     ('Fullscreen', [MuxerControlShot(TerminalKey.keyP), MuxerTextStep('f')]),
-    ('Scrollback', [MuxerControlShot(TerminalKey.keyS)]),
   ],
   TerminalMuxer.screen: [
     ('Prev', [MuxerTextStep('p')]),
     ('Next', [MuxerTextStep('n')]),
     ('New', [MuxerTextStep('c')]),
     ('Windows', [MuxerTextStep('"')]),
-    ('Scrollback', [MuxerTextStep('[')]),
   ],
 };
 
-/// Labels no longer offered anywhere: desktop pane/split/sidebar management and
-/// `Detach`, plus the old `Send prefix` grid entry (it is now the header pill).
+/// Labels no longer offered anywhere: desktop pane/split/sidebar management,
+/// `Detach`, the old `Send prefix` grid entry (it is now the header pill), and
+/// the low-value mobile `Zoom` / `Scrollback` actions.
 const _droppedActions = <String>{
   'Detach',
   'New window',
@@ -61,6 +57,8 @@ const _droppedActions = <String>{
   'Pane down',
   'Next region',
   'Zoom pane',
+  'Zoom',
+  'Scrollback',
   'Command prompt',
   'Toggle sidebar',
   'Toggle fullscreen',
@@ -170,10 +168,10 @@ void main() {
     });
 
     test('the curated lists have the expected sizes', () {
-      expect(TerminalMuxer.herdr.actions, hasLength(7));
-      expect(TerminalMuxer.tmux.actions, hasLength(6));
-      expect(TerminalMuxer.zellij.actions, hasLength(5));
-      expect(TerminalMuxer.screen.actions, hasLength(5));
+      expect(TerminalMuxer.herdr.actions, hasLength(5));
+      expect(TerminalMuxer.tmux.actions, hasLength(4));
+      expect(TerminalMuxer.zellij.actions, hasLength(4));
+      expect(TerminalMuxer.screen.actions, hasLength(4));
     });
 
     test('no muxer offers Detach or a desktop-only pane action', () {
@@ -184,20 +182,6 @@ void main() {
             isNot(contains(action.label)),
             reason: '${muxer.name} still offers ${action.label}',
           );
-        }
-      }
-    });
-
-    test('the scrollback action is the one that enters scroll mode', () {
-      for (final muxer in TerminalMuxer.values) {
-        final scrollback = muxer.actions.firstWhere(
-          (action) => action.label == 'Scrollback',
-        );
-        expect(scrollback.entersScrollMode, isTrue, reason: muxer.name);
-        for (final action in muxer.actions) {
-          if (action.label != 'Scrollback') {
-            expect(action.entersScrollMode, isFalse, reason: muxer.name);
-          }
         }
       }
     });

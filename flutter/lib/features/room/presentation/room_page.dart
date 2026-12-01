@@ -623,6 +623,11 @@ class _NodeCard extends StatelessWidget {
             maxLines: 2,
             overflow: TextOverflow.ellipsis,
           ),
+          // A tappable node reads as a disclosure row, matching the Browser
+          // card above; an offline node opens nothing, so it gets no chevron.
+          trailing: online
+              ? const Icon(Icons.chevron_right_rounded)
+              : null,
         ),
       ),
     );
