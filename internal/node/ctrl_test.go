@@ -199,6 +199,91 @@ func TestCtrlNonZeroPortRejected(t *testing.T) {
 	}
 }
 
+// tunn.ctrl:0 carries a plain shell's OSC 7501 agent status: the contract's
+// worked example, end to end on a real PTY, and clear dropping it again.
+func TestCtrlStateAgentStatus(t *testing.T) {
+	t.Setenv("SHELL", "/bin/sh")
+	cl := newCtrlServer(t)
+
+	sess, err := cl.NewSession()
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer sess.Close()
+	pw, err := sess.StdinPipe()
+	if err != nil {
+		t.Fatal(err)
+	}
+	out, err := sess.StdoutPipe()
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := sess.RequestPty("xterm", 24, 80, ssh.TerminalModes{}); err != nil {
+		t.Fatal(err)
+	}
+	if err := sess.Shell(); err != nil {
+		t.Fatal(err)
+	}
+
+	cc := openCtrl(t, cl)
+	type state struct {
+		Status *AgentStatus `json:"status"`
+		Muxer  string       `json:"muxer"`
+		Tabs   []any        `json:"tabs"`
+	}
+	query := func() state {
+		t.Helper()
+		var got state
+		if err := json.Unmarshal([]byte(cc.send(t, `{"op":"state"}`)), &got); err != nil {
+			t.Fatalf("state reply not JSON: %v", err)
+		}
+		return got
+	}
+
+	// Before any report, there is no status at all.
+	if got := query(); got.Status != nil {
+		t.Fatalf("fresh shell status = %+v, want none", got.Status)
+	}
+
+	// The shell prints the escape the PRD pins. The marker is spelled so its
+	// own echoed command line cannot satisfy the wait: the pty echoes input as
+	// it arrives, so a literal marker would match before the escape's output
+	// was ever produced.
+	if _, err := io.WriteString(pw, "printf '\\033]7501;state=blocked:kind=permission:msg=QWxsb3cgZ2l0IHB1c2g/\\033\\\\'\n"); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := io.WriteString(pw, "printf '%s%s\\n' REP ORTED\n"); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := readCtrlUntil(out, "REPORTED", 10*time.Second); err != nil {
+		t.Fatalf("shell never printed the report: %v", err)
+	}
+	got := query()
+	if got.Muxer != "" || len(got.Tabs) != 0 {
+		t.Fatalf("plain shell state = %+v, want no muxer or tabs", got)
+	}
+	if got.Status == nil {
+		t.Fatal("state had no status after an OSC 7501 report")
+	}
+	if *got.Status != (AgentStatus{State: "blocked", Kind: "permission", Msg: "Allow git push?"}) {
+		t.Fatalf("status = %+v", got.Status)
+	}
+
+	// state=clear takes it back to no status.
+	if _, err := io.WriteString(pw, "printf '\\033]7501;state=clear\\033\\\\'\n"); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := io.WriteString(pw, "printf '%s%s\\n' CL EARED\n"); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := readCtrlUntil(out, "CLEARED", 10*time.Second); err != nil {
+		t.Fatalf("shell never printed the clear: %v", err)
+	}
+	if got := query(); got.Status != nil {
+		t.Fatalf("status after clear = %+v, want none", got.Status)
+	}
+}
+
 // readCtrlUntil reads r line by line until a line contains marker, returning the
 // output read so far; it fails the wait after timeout so a stuck shell cannot
 // hang the test.

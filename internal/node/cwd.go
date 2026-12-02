@@ -12,12 +12,14 @@ import (
 )
 
 // term is what a cwd reader may look at: the PTY a web terminal runs on, the
-// process the node started there (a shell, or a muxer it runs), and the
-// --shell command that started it ("" for the login shell).
+// process the node started there (a shell, or a muxer it runs), the --shell
+// command that started it ("" for the login shell), and the OSC 7501 sniffer
+// tapping the terminal's output (nil when nothing taps it).
 type term struct {
-	ptmx  *os.File
-	pid   int
-	shell string
+	ptmx   *os.File
+	pid    int
+	shell  string
+	status *oscSniffer
 }
 
 // procTermCwd is the folder a terminal's own process is in, without asking a

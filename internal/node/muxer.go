@@ -385,29 +385,91 @@ func herdrPaneCwd(out []byte) string {
 	return dir(got.Result.Pane.Cwd)
 }
 
+// rawStatus is one record's OSC 7501 status as a muxer prints it, in any of
+// the shapes seen in the wild: a nested "status" object (state / kind / msg),
+// flat fields of the same names, or a single "agent_status" state string. It
+// is embedded in each muxer's tab and pane records, so one decoder reads them
+// all. A record that names no state we know reports nothing.
+type rawStatus struct {
+	Status      *rawStatusDetail `json:"status"`
+	State       string           `json:"state"`
+	Kind        string           `json:"kind"`
+	Msg         string           `json:"msg"`
+	AgentStatus string           `json:"agent_status"`
+}
+
+type rawStatusDetail struct {
+	State string `json:"state"`
+	Kind  string `json:"kind"`
+	Msg   string `json:"msg"`
+}
+
+// status reads the record's status, tolerating each shape (nested object
+// first, then the flat fields, then agent_status). nil when none is present.
+func (r rawStatus) status() *AgentStatus {
+	if r.Status != nil {
+		if st, ok := newAgentStatus(r.Status.State, r.Status.Kind, r.Status.Msg); ok {
+			return &st
+		}
+	}
+	if st, ok := newAgentStatus(r.State, r.Kind, r.Msg); ok {
+		return &st
+	}
+	if r.AgentStatus != "" {
+		if st, ok := newAgentStatus(r.AgentStatus, "", ""); ok {
+			return &st
+		}
+	}
+	return nil
+}
+
+// herdrTab is one entry of `herdr tab list`: the tab's opaque id, its
+// workspace, its label, whether it is focused, its own status, and whatever
+// per-pane records the listing carries.
+type herdrTab struct {
+	ID        string `json:"tab_id"`
+	Workspace string `json:"workspace_id"`
+	Label     string `json:"label"`
+	Focused   bool   `json:"focused"`
+	rawStatus
+	Panes []rawPaneStatus `json:"panes"`
+}
+
+// rawPaneStatus is one pane record, from either `herdr tab list` (nested in
+// its tab) or `herdr pane list` (where tab_id names the owning tab).
+type rawPaneStatus struct {
+	PaneID string `json:"pane_id"`
+	TabID  string `json:"tab_id"`
+	rawStatus
+}
+
 // herdrTabs lists herdr's tabs and the focused pane's folder. The folder
 // comes from `pane current`, which names the focused pane's live folder
-// rather than the tab's launch folder.
+// rather than the tab's launch folder. Each tab carries its rolled-up OSC
+// 7501 status, reading `herdr pane list` too when the tab listing reports
+// status only per pane.
 func herdrTabs(ctx context.Context, t term) ([]Tab, string) {
 	cwd := herdrCwd(ctx, t)
 	out, err := runContext(ctx, "herdr", "tab", "list")
 	if err != nil {
 		return nil, cwd
 	}
-	return herdrTabsParse(out), cwd
+	tabs := herdrTabsParse(out)
+	if len(tabs) > 0 {
+		if pout, perr := runContext(ctx, "herdr", "pane", "list"); perr == nil {
+			herdrMergePanes(tabs, herdrPanesParse(pout))
+		}
+	}
+	return tabs, cwd
 }
 
 // herdrTabsParse reads `herdr tab list`: result.tabs, each with the tab's
-// opaque id, its workspace, its label, and whether it is focused.
+// opaque id, its workspace, its label, whether it is focused, and its OSC 7501
+// status — its own, folded together with any pane status it carries.
 func herdrTabsParse(out []byte) []Tab {
 	var got struct {
 		Result struct {
-			Tabs []struct {
-				ID        string `json:"tab_id"`
-				Workspace string `json:"workspace_id"`
-				Label     string `json:"label"`
-				Focused   bool   `json:"focused"`
-			} `json:"tabs"`
+			Tabs []herdrTab `json:"tabs"`
 		} `json:"result"`
 	}
 	if json.Unmarshal(out, &got) != nil {
@@ -415,9 +477,44 @@ func herdrTabsParse(out []byte) []Tab {
 	}
 	var tabs []Tab
 	for _, tb := range got.Result.Tabs {
-		tabs = append(tabs, Tab{ID: tb.ID, Title: tb.Label, Workspace: tb.Workspace, Active: tb.Focused})
+		tab := Tab{ID: tb.ID, Title: tb.Label, Workspace: tb.Workspace, Active: tb.Focused}
+		stat := tb.status()
+		for _, p := range tb.Panes {
+			stat = higherStatus(stat, p.status())
+		}
+		tab.Status = stat
+		tabs = append(tabs, tab)
 	}
 	return tabs
+}
+
+// herdrPanesParse reads `herdr pane list`: result.panes, each naming the tab
+// it belongs to and its OSC 7501 status.
+func herdrPanesParse(out []byte) []rawPaneStatus {
+	var got struct {
+		Result struct {
+			Panes []rawPaneStatus `json:"panes"`
+		} `json:"result"`
+	}
+	if json.Unmarshal(out, &got) != nil {
+		return nil
+	}
+	return got.Result.Panes
+}
+
+// herdrMergePanes folds per-pane status into the tabs the panes belong to.
+func herdrMergePanes(tabs []Tab, panes []rawPaneStatus) {
+	at := make(map[string]int, len(tabs))
+	for i := range tabs {
+		at[tabs[i].ID] = i
+	}
+	for _, p := range panes {
+		i, ok := at[p.TabID]
+		if !ok {
+			continue
+		}
+		tabs[i].Status = higherStatus(tabs[i].Status, p.status())
+	}
 }
 
 func herdrSelectTab(ctx context.Context, _ term, id string) error {
@@ -470,6 +567,7 @@ type zellijPane struct {
 	Focused bool   `json:"is_focused"`
 	Cwd     string `json:"pane_cwd"`
 	CwdAlt  string `json:"cwd"`
+	rawStatus
 }
 
 // zellijPanes reads `zellij action list-panes --json`. Recent zellij prints a
@@ -499,6 +597,11 @@ func zellijTabs(ctx context.Context, _ term) ([]Tab, string) {
 	return zellijTabsParse(zellijPanes(out))
 }
 
+// zellijTabsParse folds zellij's panes into tabs — one per tab_id, in
+// first-seen order — with each tab's OSC 7501 status rolled up from its panes
+// (blocked > error > working > done > idle), and returns the focused pane's
+// folder. Zellij tabs have no workspace, so that field stays empty. A zellij
+// version that reports no status leaves every tab's status nil, never guessed.
 func zellijTabsParse(panes []zellijPane) ([]Tab, string) {
 	var tabs []Tab
 	at := map[int]int{}
@@ -509,6 +612,9 @@ func zellijTabsParse(panes []zellijPane) ([]Tab, string) {
 			tabs = append(tabs, Tab{ID: strconv.Itoa(p.TabID), Title: p.TabName})
 			i = len(tabs) - 1
 			at[p.TabID] = i
+		}
+		if st := p.status(); st != nil {
+			tabs[i].Status = higherStatus(tabs[i].Status, st)
 		}
 		if !p.Focused {
 			continue
