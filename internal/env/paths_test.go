@@ -64,6 +64,22 @@ func TestDirPrecedence(t *testing.T) {
 	}
 }
 
+// TestCacheDirIOS pins the iOS sandbox cache location: $HOME/Library/Caches/tunn.sh
+// instead of $HOME/.cache/tunn.sh (which fails with EPERM in the iOS container root),
+// while still honoring TUNN_CACHE and XDG_CACHE_HOME overrides.
+func TestCacheDirIOS(t *testing.T) {
+	clearPathEnv(t)
+	home := t.TempDir()
+	t.Setenv("HOME", home)
+	if got, want := cacheDirFor("ios"), filepath.Join(home, "Library", "Caches", "tunn.sh"); got != want {
+		t.Fatalf("cacheDirFor(ios) = %q, want %q", got, want)
+	}
+	t.Setenv("TUNN_CACHE", "/custom/ios-cache")
+	if got := cacheDirFor("ios"); got != "/custom/ios-cache" {
+		t.Fatalf("cacheDirFor(ios) with TUNN_CACHE = %q, want /custom/ios-cache", got)
+	}
+}
+
 // TestDataDirNoHome pins DataDir's empty-home contract: it returns "" rather
 // than a relative uploads root when the home directory cannot be resolved.
 func TestDataDirNoHome(t *testing.T) {
