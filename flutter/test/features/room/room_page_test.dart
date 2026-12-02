@@ -34,7 +34,7 @@ void main() {
     RoomController controller, {
     ValueChanged<RoomNode>? onTerminal,
     VoidCallback? onAppearance,
-    VoidCallback? onDiagnose,
+    VoidCallback? onRoomInfo,
     VoidCallback? onBrowser,
     VoidCallback? onDisconnect,
     BrowserWorkspaceController? browser,
@@ -52,7 +52,7 @@ void main() {
         onOpenTerminal: onTerminal ?? (_) {},
         onOpenAppearance: onAppearance ?? () {},
         onOpenTrustedKeys: () {},
-        onOpenDiagnose: onDiagnose ?? () {},
+        onOpenRoomInfo: onRoomInfo ?? () {},
         onLock: () {},
         onDisconnect: onDisconnect ?? () {},
         browser: browser ?? browserWorkspace(),
@@ -244,7 +244,8 @@ void main() {
 
     expect(find.text('Appearance'), findsOneWidget);
     expect(find.text('Trusted host keys'), findsOneWidget);
-    expect(find.text('Diagnose'), findsOneWidget);
+    expect(find.text('Diagnose'), findsNothing);
+    expect(find.text('Room info'), findsNothing);
     expect(find.text('Lock'), findsOneWidget);
     expect(find.text('Disconnect'), findsOneWidget);
     expect(find.text('Saved machines'), findsNothing);
@@ -255,30 +256,56 @@ void main() {
     expect(appearanceOpened, 1);
   });
 
-  testWidgets('the room header shows only the room and your identity', (
+  testWidgets('the room header shows the room, your identity and node counts', (
     tester,
   ) async {
     final controller = await readyController(const [
       RoomNode(name: 'laptop', online: true),
+      RoomNode(name: 'nas', online: true),
+      RoomNode(name: 'gpu', online: false),
     ]);
 
     await tester.pumpWidget(wrap(controller));
     // No probe runs on mount, so nothing animates and the tree settles.
     await tester.pumpAndSettle();
 
-    final header = find.ancestor(
-      of: find.text('ab12'),
-      matching: find.byType(Card),
+    final header = find.byKey(const ValueKey('room-header'));
+    expect(
+      find.descendant(of: header, matching: find.text('ab12')),
+      findsOneWidget,
     );
     expect(
       find.descendant(of: header, matching: find.textContaining('you are meng')),
       findsOneWidget,
     );
-    // The netcheck reading moved to the Diagnose page: no NAT / Relay /
-    // External row, no loading caption, no spinner, no refresh glyph.
-    for (final gone in ['NAT ', 'Relay ', 'External ', 'Checking NAT']) {
+    expect(
+      find.descendant(of: header, matching: find.text('3 nodes · 2 online')),
+      findsOneWidget,
+    );
+    // The netcheck reading lives on the Room info page: no NAT / Relay /
+    // External / RTT text, no loading caption, no spinner, no refresh glyph.
+    for (final gone in [
+      'NAT',
+      'Relay',
+      'relay',
+      'External',
+      'ms',
+      'Checking NAT',
+    ]) {
       expect(
         find.descendant(of: header, matching: find.textContaining(gone)),
+        findsNothing,
+      );
+    }
+    // Icon-less on the right: no chevron, no info icon.
+    for (final icon in [
+      Icons.chevron_right_rounded,
+      Icons.info_outline_rounded,
+      Icons.info_outline,
+      Icons.info_rounded,
+    ]) {
+      expect(
+        find.descendant(of: header, matching: find.byIcon(icon)),
         findsNothing,
       );
     }
@@ -286,27 +313,42 @@ void main() {
     expect(find.byIcon(Icons.travel_explore_rounded), findsNothing);
   });
 
-  testWidgets('the Diagnose menu item opens the diagnose page', (
+  testWidgets('the summary line is singular for a one-node room', (
     tester,
   ) async {
-    var diagnoseOpened = 0;
+    final controller = await readyController(const [
+      RoomNode(name: 'laptop', online: false),
+    ]);
+
+    await tester.pumpWidget(wrap(controller));
+    await tester.pumpAndSettle();
+
+    expect(find.byKey(const ValueKey('room-header-summary')), findsOneWidget);
+    expect(find.text('1 node · 0 online'), findsOneWidget);
+  });
+
+  testWidgets('tapping the room header opens Room info', (tester) async {
+    var roomInfoOpened = 0;
     final controller = await readyController(const [
       RoomNode(name: 'laptop', online: true),
     ]);
 
     await tester.pumpWidget(
-      wrap(controller, onDiagnose: () => diagnoseOpened += 1),
+      wrap(controller, onRoomInfo: () => roomInfoOpened += 1),
     );
     await tester.pumpAndSettle();
 
-    await tester.tap(
-      find.byWidgetPredicate((widget) => widget is PopupMenuButton),
-    );
+    await tester.tap(find.byKey(const ValueKey('room-header-summary')));
     await tester.pumpAndSettle();
-    await tester.tap(find.text('Diagnose'));
-    await tester.pumpAndSettle();
+    expect(roomInfoOpened, 1);
 
-    expect(diagnoseOpened, 1);
+    await tester.tap(find.text('ab12'));
+    await tester.pumpAndSettle();
+    expect(roomInfoOpened, 2);
+
+    // No other entry point: no app-bar info icon.
+    expect(find.byTooltip('Room info'), findsNothing);
+    expect(find.byIcon(Icons.info_outline_rounded), findsNothing);
   });
 
   testWidgets('the room menu disconnects immediately when idle', (tester) async {
@@ -416,7 +458,7 @@ void main() {
     await tester.pumpAndSettle();
 
     // Neither the header nor a node card carries a NAT/edge affordance (it
-    // lives on the Diagnose page); the Browser lives at the room level.
+    // lives on the Room info page); the Browser lives at the room level.
     expect(find.byIcon(Icons.travel_explore_rounded), findsNothing);
     expect(find.byIcon(Icons.folder_outlined), findsNothing);
     expect(find.byTooltip('Browser'), findsNothing);

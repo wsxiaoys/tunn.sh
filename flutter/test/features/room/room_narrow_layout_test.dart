@@ -47,7 +47,7 @@ void main() {
         onOpenTerminal: (_) {},
         onOpenAppearance: () {},
         onOpenTrustedKeys: () {},
-        onOpenDiagnose: () {},
+        onOpenRoomInfo: () {},
         onLock: () {},
         onDisconnect: () {},
       ),
