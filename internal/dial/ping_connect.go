@@ -51,7 +51,7 @@ func (p *pinger) readNonQUIC(ctx context.Context) {
 		b := buf[:n]
 		if proto.IsPunchProbe(b) {
 			tok := proto.PunchToken(b)
-			if tok == "" || !p.waiter.signalPunch(tok) {
+			if tok == "" || !p.waiter.signalPunch(tok, addr) {
 				continue
 			}
 			if proto.PunchKind(b) == proto.PunchKindPing {

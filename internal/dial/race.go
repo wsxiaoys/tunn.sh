@@ -7,6 +7,7 @@ import (
 	"errors"
 	"fmt"
 	"net"
+	"net/netip"
 	"strconv"
 	"time"
 
@@ -689,38 +690,51 @@ func (r *runner) ticketDirectRace(ctx context.Context, cands []proto.Candidate, 
 	return first
 }
 
-// earlyDirectRace races the cached WAN candidates for one punch token, gated on
+// earlyDirectRace races the cached candidates for one punch token, gated on
 // seen (the node's direct PunchPing, proof both pinholes are open) so the dial
-// starts with no QUIC Initial PTO loss. It returns the first winner, closing the
-// losers; losers and losing candidates are torn down on return. It is isolated
-// from the runner's main race state (chosen/attempts/count) because it may
-// complete before run() decides whether to race at all.
-func (r *runner) earlyDirectRace(ctx context.Context, cands []proto.Candidate, pub ed25519.PublicKey, tok string, seen <-chan struct{}) *winner {
+// starts with no QUIC Initial PTO loss. Only the candidate matching the
+// PunchPing's source address (or that source address itself when the cached
+// port drifted) is eligible for 0-RTT DialEarly: DialEarly returns before any
+// peer packet arrives, so enabling it on unverified candidates (such as a
+// remote node's unreachable private LAN IPs) would let a blackhole false-win
+// and cancel the live WAN dial. Unverified candidates still race in 1-RTT.
+// It returns the first winner, closing the losers; losers and losing
+// candidates are torn down on return. It is isolated from the runner's main
+// race state (chosen/attempts/count) because it may complete before run()
+// decides whether to race at all.
+func (r *runner) earlyDirectRace(ctx context.Context, cands []proto.Candidate, pub ed25519.PublicKey, tok string, seen <-chan net.Addr) *winner {
+	return r.earlyDirectRaceFlags(ctx, cands, pub, tok, r.directFlags(), seen)
+}
+
+func (r *runner) earlyDirectRaceFlags(ctx context.Context, cands []proto.Candidate, pub ed25519.PublicKey, tok string, flags byte, seen <-chan net.Addr) *winner {
+	var from net.Addr
 	select {
-	case <-seen:
+	case from = <-seen:
 	case <-ctx.Done():
 		return nil
 	}
-	if len(cands) == 0 {
+	allow0RTT := !r.no0RTT.Load()
+	targets := earlyDirectTargets(cands, from, allow0RTT)
+	if len(targets) == 0 {
 		return nil
 	}
-	tlsx := r.directTLS(pub, tok, r.directFlags())
+	r.dbg("early punch from %v -> %d target(s) (0rtt=%v)", from, len(targets), allow0RTT)
+	tlsx := r.directTLS(pub, tok, flags)
 	rctx, cancel := context.WithCancel(ctx)
 	defer cancel()
-	ch := make(chan *winner, len(cands))
-	allow0RTT := !r.no0RTT.Load()
-	for _, c := range cands {
-		go func(c proto.Candidate) {
-			w, err := r.dialWinner(rctx, c, "direct-wan", tok, tlsx, nil, allow0RTT)
+	ch := make(chan *winner, len(targets))
+	for _, tg := range targets {
+		go func(tg earlyTarget) {
+			w, err := r.dialWinner(rctx, tg.cand, tg.kind, tok, tlsx, nil, tg.allow0RTT)
 			if err != nil {
 				ch <- nil
 				return
 			}
 			ch <- w
-		}(c)
+		}(tg)
 	}
 	var first *winner
-	for i := 0; i < len(cands); i++ {
+	for i := 0; i < len(targets); i++ {
 		w := <-ch
 		if w == nil {
 			continue
@@ -733,6 +747,85 @@ func (r *runner) earlyDirectRace(ctx context.Context, cands []proto.Candidate, p
 		_ = w.rw.Close()
 	}
 	return first
+}
+
+type earlyTarget struct {
+	cand      proto.Candidate
+	kind      string
+	allow0RTT bool
+}
+
+func directKindFor(c proto.Candidate) string {
+	if c.Type == "host" {
+		return "direct"
+	}
+	return "direct-wan"
+}
+
+func udpAddrPort(a net.Addr) (netip.AddrPort, bool) {
+	ua, ok := a.(*net.UDPAddr)
+	if !ok || ua == nil || ua.Port <= 0 {
+		return netip.AddrPort{}, false
+	}
+	ip, ok := netip.AddrFromSlice(ua.IP)
+	if !ok {
+		return netip.AddrPort{}, false
+	}
+	return netip.AddrPortFrom(ip.Unmap(), uint16(ua.Port)), true
+}
+
+func candidateAddrPort(c proto.Candidate) (netip.AddrPort, bool) {
+	if c.Port <= 0 || c.Port > 65535 {
+		return netip.AddrPort{}, false
+	}
+	ip, err := netip.ParseAddr(c.Host)
+	if err != nil {
+		return netip.AddrPort{}, false
+	}
+	return netip.AddrPortFrom(ip.Unmap(), uint16(c.Port)), true
+}
+
+// earlyDirectTargets turns the cached candidates and the observed PunchPing
+// source address into dial targets. Only the proven source address is allowed
+// to use 0-RTT DialEarly; any other cached candidate stays on 1-RTT so an
+// unreachable private LAN IP can never false-win over a live WAN srflx path.
+func earlyDirectTargets(cands []proto.Candidate, from net.Addr, allow0RTT bool) []earlyTarget {
+	ap, hasFrom := udpAddrPort(from)
+	if !hasFrom {
+		// Synthetic unit tests may signal nil; allow 0-RTT only when a single
+		// candidate is present (no multi-candidate Happy-Eyeballs trap).
+		use0RTT := allow0RTT && len(cands) == 1
+		out := make([]earlyTarget, 0, len(cands))
+		for _, c := range cands {
+			out = append(out, earlyTarget{cand: c, kind: directKindFor(c), allow0RTT: use0RTT})
+		}
+		return out
+	}
+	var out []earlyTarget
+	matched := false
+	for _, c := range cands {
+		cap, ok := candidateAddrPort(c)
+		isProven := ok && cap == ap
+		if isProven {
+			matched = true
+		}
+		out = append(out, earlyTarget{
+			cand:      c,
+			kind:      directKindFor(c),
+			allow0RTT: allow0RTT && isProven,
+		})
+	}
+	if !matched {
+		// The node's PunchPing came from a live address/port not in the peer
+		// cache (e.g. its NAT mapping rotated): dial that proven source in
+		// 0-RTT alongside the cached 1-RTT candidates.
+		proven := proto.Candidate{Type: "srflx", Host: ap.Addr().String(), Port: int(ap.Port())}
+		if isLocalCandidate(netiface.List(), proven) {
+			proven.Type = "host"
+		}
+		out = append(out, earlyTarget{cand: proven, kind: directKindFor(proven), allow0RTT: allow0RTT})
+	}
+	return out
 }
 
 // drainEarlyWinner reads one still-pending early-race result (see learnPeer)
@@ -749,19 +842,24 @@ func drainEarlyWinner(ch <-chan *winner) {
 	}
 }
 
+func (r *runner) early0RTTTimeout() time.Duration {
+	return 2 * r.wanWindow()
+}
+
 // guardEarly0RTT bounds how long an unsettled 0-RTT early winner may remain
 // unconfirmed while the caller is already using it (resume mode, where the
 // resume OPEN frame rides 0-RTT Flight 1). If neither the QUIC handshake nor
-// earlyLink's 1-RTT rejection recovery completes within wanWindow (e.g. a
+// earlyLink's 1-RTT rejection recovery completes within 2*wanWindow (enough for
+// one PTO retransmit on a ~250ms transpacific link, while still catching a
 // VPN/MTU blackhole that passes small PunchPings but drops QUIC handshake
 // datagrams), it closes w.rw and disables 0-RTT for subsequent dials in this
-// runner so resume redials cleanly to the relay instead of hanging for the
-// full HandshakeTimeout / directPrefaceTimeout.
+// runner so resume redials cleanly instead of hanging for the full
+// HandshakeTimeout / directPrefaceTimeout.
 func (r *runner) guardEarly0RTT(ctx context.Context, w *winner) {
 	if w == nil || w.handshakeDone == nil {
 		return
 	}
-	win := r.wanWindow()
+	win := r.early0RTTTimeout()
 	go func() {
 		t := time.NewTimer(win)
 		defer t.Stop()
@@ -777,7 +875,7 @@ func (r *runner) guardEarly0RTT(ctx context.Context, w *winner) {
 	}()
 }
 
-// awaitEarly0RTT waits up to wanWindow for an unsettled 0-RTT early winner to
+// awaitEarly0RTT waits up to 2*wanWindow for an unsettled 0-RTT early winner to
 // complete its QUIC handshake (or recover via 1-RTT) before handing it to a
 // non-resume raw pipe, which cannot redial once OpenSSH starts reading/writing.
 // On timeout it closes the dead link, disables 0-RTT for this runner, clears
@@ -786,7 +884,7 @@ func (r *runner) awaitEarly0RTT(ctx context.Context, w *winner) bool {
 	if w == nil || w.handshakeDone == nil {
 		return true
 	}
-	win := r.wanWindow()
+	win := r.early0RTTTimeout()
 	t := time.NewTimer(win)
 	defer t.Stop()
 	select {

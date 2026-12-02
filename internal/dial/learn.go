@@ -186,7 +186,7 @@ func (r *runner) readNonQUIC(ctx context.Context) {
 		b := buf[:n]
 		if proto.IsPunchProbe(b) {
 			tok := proto.PunchToken(b)
-			if tok == "" || !r.waiter.signalPunch(tok) {
+			if tok == "" || !r.waiter.signalPunch(tok, addr) {
 				continue
 			}
 			if proto.PunchKind(b) == proto.PunchKindPing {
@@ -246,6 +246,7 @@ func (r *runner) learnPeer(ctx context.Context) (peer, error) {
 	// rotated) falls through to the cold start below.
 	var warmCh chan *winner
 	var warmPeer peer
+	warmLocal := false
 	if cache != nil {
 		if e, ok := cache.get(key, time.Now()); ok && usablePeerCacheEntry(e) {
 			if pub, err := parseHostKey(e.HostKey); err == nil {
@@ -254,6 +255,7 @@ func (r *runner) learnPeer(ctx context.Context) (peer, error) {
 						r.resumeMode = e.Resume && env.Bool("TUNN_RESUME", true)
 						tlsx := pinTLSTicketCached(pub, r.directFlags(), tc)
 						warmPeer = peer{cands: host, hostPub: pub, resume: e.Resume}
+						warmLocal = hasLocalLan(netiface.List(), host)
 						warmCh = make(chan *winner, 1)
 						wctx, wcancel := context.WithCancel(ctx)
 						defer wcancel()
@@ -263,13 +265,12 @@ func (r *runner) learnPeer(ctx context.Context) (peer, error) {
 			}
 		}
 	}
-	if warmCh != nil {
-		// Give the warm dial only a short head start before the relay punch
-		// begins: an on-LAN warm hit lands in ~10–20ms, but an off-LAN caller
-		// whose cached host candidates are now unreachable (cellular / another
-		// Wi-Fi) must not stall for the full lanDialTimeout before the cold
-		// start even starts. If it has not settled by then it keeps racing
-		// alongside the relay punch (see the select below).
+	if warmCh != nil && warmLocal {
+		// Give the warm dial a short head start before the relay punch only
+		// when a cached host candidate shares a local subnet (or loopback):
+		// an on-LAN warm hit lands in ~10–20ms, while an off-LAN caller whose
+		// cached host candidates belong to another network skips the wait and
+		// starts the relay punch immediately (warmCh still races alongside).
 		t := time.NewTimer(warmHeadStart)
 		select {
 		case w := <-warmCh:
@@ -332,7 +333,8 @@ func (r *runner) learnPeer(ctx context.Context) (peer, error) {
 		earlyCh = make(chan *winner, 1)
 		ectx, ecancel := context.WithCancel(ctx)
 		defer ecancel()
-		go func() { earlyCh <- r.earlyDirectRace(ectx, cached.cands, cached.hostPub, r.token, seen) }()
+		earlyFlags := r.directFlags()
+		go func() { earlyCh <- r.earlyDirectRaceFlags(ectx, cached.cands, cached.hostPub, r.token, earlyFlags, seen) }()
 	}
 
 	// The punch exchange runs in its own goroutine so a cached-candidate win can
