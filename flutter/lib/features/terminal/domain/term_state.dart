@@ -1,5 +1,92 @@
 import 'package:conduit/features/terminal/domain/node_status.dart';
 
+/// The coarse state an agent reports through OSC 7501.
+enum AgentState {
+  idle,
+  working,
+  blocked,
+  done,
+  error;
+
+  /// The state named [value] on the wire, or null for anything else, so a
+  /// state a future node adds never breaks this client.
+  static AgentState? fromWire(Object? value) {
+    for (final state in values) {
+      if (state.name == value) {
+        return state;
+      }
+    }
+    return null;
+  }
+}
+
+/// Why an [AgentState.blocked] agent is waiting on the user.
+enum AgentBlockedKind {
+  permission,
+  question,
+  auth;
+
+  /// The kind named [value] on the wire, or null for anything else.
+  static AgentBlockedKind? fromWire(Object? value) {
+    for (final kind in values) {
+      if (kind.name == value) {
+        return kind;
+      }
+    }
+    return null;
+  }
+}
+
+/// An agent's self-reported status (OSC 7501): its [state], why it is blocked
+/// ([kind], only kept while blocked) and a short status line ([msg]).
+class AgentStatus {
+  const AgentStatus({required this.state, this.kind, this.msg = ''});
+
+  final AgentState state;
+
+  /// Why the agent is blocked; null when not blocked or unspecified.
+  final AgentBlockedKind? kind;
+
+  /// A short status line; empty when the agent sent none.
+  final String msg;
+
+  bool get isBlocked => state == AgentState.blocked;
+
+  /// Parses a `status` object, or null when it is absent, malformed or names
+  /// a state this client does not know.
+  static AgentStatus? fromJson(Object? json) {
+    if (json is! Map) {
+      return null;
+    }
+    final state = AgentState.fromWire(json['state']);
+    if (state == null) {
+      return null;
+    }
+    final msg = json['msg'];
+    return AgentStatus(
+      state: state,
+      kind: state == AgentState.blocked
+          ? AgentBlockedKind.fromWire(json['kind'])
+          : null,
+      msg: msg is String ? msg.trim() : '',
+    );
+  }
+
+  @override
+  bool operator ==(Object other) =>
+      other is AgentStatus &&
+      other.state == state &&
+      other.kind == kind &&
+      other.msg == msg;
+
+  @override
+  int get hashCode => Object.hash(state, kind, msg);
+
+  @override
+  String toString() =>
+      'AgentStatus(state: ${state.name}, kind: ${kind?.name}, msg: $msg)';
+}
+
 /// One tab of the multiplexer the active shell is attached to (a tmux window,
 /// a herdr or zellij tab). Tabs only: panes inside a tab are not modelled.
 class TerminalTab {
@@ -8,6 +95,7 @@ class TerminalTab {
     required this.title,
     this.workspace = '',
     this.active = false,
+    this.status,
   });
 
   /// The muxer-native, opaque id that `select` / `close` address.
@@ -21,6 +109,10 @@ class TerminalTab {
 
   /// Whether this is the focused tab.
   final bool active;
+
+  /// The tab's agent status (herdr / zellij, via OSC 7501); null when the tab
+  /// reports none (always on tmux).
+  final AgentStatus? status;
 
   /// Parses one entry of the node's `tabs` list, or null when it carries no
   /// usable id.
@@ -39,6 +131,7 @@ class TerminalTab {
       title: title is String ? title : '',
       workspace: workspace is String ? workspace : '',
       active: json['active'] == true,
+      status: AgentStatus.fromJson(json['status']),
     );
   }
 
@@ -47,6 +140,7 @@ class TerminalTab {
     title: title,
     workspace: workspace,
     active: active ?? this.active,
+    status: status,
   );
 
   @override
@@ -55,15 +149,16 @@ class TerminalTab {
       other.id == id &&
       other.title == title &&
       other.workspace == workspace &&
-      other.active == active;
+      other.active == active &&
+      other.status == status;
 
   @override
-  int get hashCode => Object.hash(id, title, workspace, active);
+  int get hashCode => Object.hash(id, title, workspace, active, status);
 
   @override
   String toString() =>
       'TerminalTab(id: $id, title: $title, workspace: $workspace, '
-      'active: $active)';
+      'active: $active, status: $status)';
 }
 
 /// One snapshot of the active terminal as the node reports it over
@@ -75,6 +170,7 @@ class TermState {
     this.stats,
     this.muxer = '',
     this.tabs = const [],
+    this.status,
   });
 
   /// The active working directory; empty when unknown.
@@ -90,6 +186,10 @@ class TermState {
   /// The tabs of the attached session, in the muxer's order.
   final List<TerminalTab> tabs;
 
+  /// The plain shell's agent status (OSC 7501); null when a muxer is attached
+  /// (statuses then ride on [tabs]) or none is reported.
+  final AgentStatus? status;
+
   factory TermState.fromJson(Map<String, dynamic> json) {
     final cwd = json['cwd'];
     final stats = json['stats'];
@@ -102,6 +202,7 @@ class TermState {
       tabs: tabs is List
           ? List.unmodifiable(tabs.map(TerminalTab.fromJson).nonNulls)
           : const [],
+      status: AgentStatus.fromJson(json['status']),
     );
   }
 
@@ -111,6 +212,7 @@ class TermState {
         other.cwd != cwd ||
         other.stats != stats ||
         other.muxer != muxer ||
+        other.status != status ||
         other.tabs.length != tabs.length) {
       return false;
     }
@@ -123,11 +225,13 @@ class TermState {
   }
 
   @override
-  int get hashCode => Object.hash(cwd, stats, muxer, Object.hashAll(tabs));
+  int get hashCode =>
+      Object.hash(cwd, stats, muxer, status, Object.hashAll(tabs));
 
   @override
   String toString() =>
-      'TermState(cwd: $cwd, stats: $stats, muxer: $muxer, tabs: $tabs)';
+      'TermState(cwd: $cwd, stats: $stats, muxer: $muxer, status: $status, '
+      'tabs: $tabs)';
 }
 
 /// A tab mutation the node runs on the attached muxer.
