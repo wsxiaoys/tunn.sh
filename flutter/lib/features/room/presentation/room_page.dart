@@ -42,8 +42,8 @@ class RoomPage extends StatelessWidget {
   final VoidCallback onOpenTrustedKeys;
   final VoidCallback onLock;
 
-  /// The room-wide Browser workspace, so the room-level entry can show the live
-  /// tab count. Null hides the entry.
+  /// The room-wide Browser workspace, so the room-level entry can name the
+  /// active tab. Null hides the entry.
   final BrowserWorkspaceController? browser;
 
   /// Opens the room-wide Browser (online nodes and recent URLs as its home
@@ -188,7 +188,7 @@ class RoomPage extends StatelessWidget {
           ),
           const SizedBox(height: TunnSpace.md),
           if (room.nodes.isEmpty)
-            _EmptyNodes(isAdmin: room.admin)
+            const _EmptyNodes()
           else
             for (final node in room.nodes) ...[
               _nodeCard(controller, node),
@@ -305,11 +305,6 @@ class _RoomHeaderState extends State<_RoomHeader> {
                     ),
                   ),
                 ),
-                if (room.admin)
-                  const TunnStatusPill(
-                    label: 'admin',
-                    color: Color(0xFF3B82F6),
-                  ),
               ],
             ),
             const SizedBox(height: 6),
@@ -476,8 +471,8 @@ class _RoomHeaderState extends State<_RoomHeader> {
 /// The room-level Browser entry, shown directly under the room header.
 ///
 /// It is the single Browser affordance for the room: the browser spans every
-/// node (`*.tunn`), so node cards stay terminal-only, and the entry shows the
-/// live tab count once tabs are open.
+/// node (`*.tunn`), so node cards stay terminal-only, and the entry names the
+/// page open in the active tab.
 class _BrowserEntry extends StatelessWidget {
   const _BrowserEntry({required this.browser, required this.onTap});
 
@@ -505,7 +500,6 @@ class _BrowserEntry extends StatelessWidget {
     return ListenableBuilder(
       listenable: browser,
       builder: (context, _) {
-        final count = browser.tabCount;
         return TunnListRow(
           key: const ValueKey('room-browser-entry'),
           onTap: onTap,
@@ -515,12 +509,6 @@ class _BrowserEntry extends StatelessWidget {
           ),
           title: 'Browser',
           subtitle: _subtitle(),
-          accessory: count > 0
-              ? TunnStatusPill(
-                  label: '$count tab${count == 1 ? '' : 's'} open',
-                  color: theme.colorScheme.primary,
-                )
-              : null,
           trailing: [
             Icon(
               Icons.chevron_right_rounded,
@@ -675,9 +663,7 @@ class _NodeStatusIndicator extends StatelessWidget {
 }
 
 class _EmptyNodes extends StatelessWidget {
-  const _EmptyNodes({required this.isAdmin});
-
-  final bool isAdmin;
+  const _EmptyNodes();
 
   @override
   Widget build(BuildContext context) {
@@ -688,11 +674,8 @@ class _EmptyNodes extends StatelessWidget {
       child: Padding(
         padding: const EdgeInsets.all(16),
         child: Text(
-          isAdmin
-              ? 'No nodes yet. On the machine you want to reach, run '
-                    '`ssh tunn.sh connect | sh`.'
-              : 'No nodes are reachable with your key yet. Ask an admin to '
-                    'make nodes reachable.',
+          'No nodes yet. On the machine you want to reach, run '
+          '`ssh tunn.sh connect | sh`.',
           style: theme.textTheme.bodyMedium?.copyWith(height: 1.35),
         ),
       ),

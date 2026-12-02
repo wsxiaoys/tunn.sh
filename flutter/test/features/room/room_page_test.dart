@@ -436,25 +436,6 @@ void main() {
     expect(opened, 1);
   });
 
-  testWidgets('the room-level Browser entry shows the live tab count',
-      (tester) async {
-    final controller = await readyController(const [
-      RoomNode(name: 'laptop', online: true),
-    ]);
-    final browser = browserWorkspace();
-
-    await tester.pumpWidget(wrap(controller, browser: browser));
-    await tester.pumpAndSettle();
-
-    expect(find.textContaining('tabs open'), findsNothing);
-
-    browser.newTab();
-    browser.newTab();
-    await tester.pump();
-
-    expect(find.text('2 tabs open'), findsOneWidget);
-  });
-
   testWidgets('the reading shows a loading state while the probe runs',
       (tester) async {
     final probe = _ControllableNetcheckProbe();
