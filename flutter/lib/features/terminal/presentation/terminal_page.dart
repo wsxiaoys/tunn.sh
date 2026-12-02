@@ -18,6 +18,7 @@ import 'package:conduit/features/terminal/presentation/widgets/terminal_conversa
 import 'package:conduit/features/terminal/presentation/widgets/terminal_disconnected_overlay.dart';
 import 'package:conduit/features/terminal/presentation/widgets/terminal_files_panel.dart';
 import 'package:conduit/features/terminal/presentation/widgets/terminal_header.dart';
+import 'package:conduit/features/terminal/presentation/widgets/terminal_opening_view.dart';
 import 'package:conduit/features/terminal/presentation/widgets/terminal_reconnecting_notice.dart';
 import 'package:conduit/features/terminal/presentation/widgets/terminal_surface.dart';
 import 'package:conduit/features/terminal/presentation/widgets/terminal_tab_selector.dart';
@@ -74,6 +75,10 @@ class _TerminalPageState extends State<TerminalPage> {
     super.initState();
     unawaited(WakelockPlus.enable());
     widget.workspace.addListener(_handleWorkspaceChanged);
+    // A session decides which view it opens in from this preference, so the
+    // workspace has to carry the current one before the first connect lands.
+    widget.themeController.addListener(_syncDefaultView);
+    _syncDefaultView();
     WidgetsBinding.instance.addPostFrameCallback((_) {
       _focusedSession = widget.workspace.activeSession;
       _focusTerminalIfDirect();
@@ -83,9 +88,17 @@ class _TerminalPageState extends State<TerminalPage> {
   @override
   void dispose() {
     unawaited(WakelockPlus.disable());
+    widget.themeController.removeListener(_syncDefaultView);
     widget.workspace.removeListener(_handleWorkspaceChanged);
     _focusNode.dispose();
     super.dispose();
+  }
+
+  /// Keeps the workspace's Default view preference in step with the Appearance
+  /// setting, so a terminal that opens — or one still waiting on its first
+  /// state poll — lands where the user asked.
+  void _syncDefaultView() {
+    widget.workspace.setDefaultView(widget.themeController.defaultView);
   }
 
   void _handleWorkspaceChanged() {
@@ -315,6 +328,18 @@ class _TerminalPageState extends State<TerminalPage> {
                     : _handleTerminalUrlTap,
               ),
             ),
+            // The opening view is not decided yet, so the surface is covered:
+            // the user sees the spinner and the host, never a blank terminal
+            // (and never a flash of the terminal before the Chat view opens).
+            if (activeSession.isOpeningViewPending)
+              Positioned.fill(
+                child: TerminalOpeningView(
+                  key: terminalOpeningViewKey,
+                  hostName: activeSession.host.name,
+                  palette: palette,
+                  brightness: brightness,
+                ),
+              ),
             // The resume link is detached but the session is
             // intact: a banner, not a takeover — the engine is
             // redialing, the shell keeps running, and the compose

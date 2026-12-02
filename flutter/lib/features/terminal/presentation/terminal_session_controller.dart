@@ -40,6 +40,8 @@ class TerminalSessionController extends ChangeNotifier {
     this.reconnectInitialDelay = const Duration(seconds: 1),
     this.reconnectMaxDelay = const Duration(seconds: 15),
     this.maxAutoReconnectAttempts = 6,
+    this.openingViewTimeout = const Duration(milliseconds: 400),
+    this.defaultView = DefaultView.chat,
     TerminalEnterSequence enterSequence = TerminalEnterSequence.cr,
   }) : keyboard = TerminalKeyboardController(defaultInputHandler),
        terminal = Terminal(maxLines: 10000) {
@@ -75,6 +77,16 @@ class TerminalSessionController extends ChangeNotifier {
 
   /// Maximum consecutive automatic reconnect attempts after an unexpected drop.
   final int maxAutoReconnectAttempts;
+
+  /// How long the opening view may stay undecided while waiting for the first
+  /// state poll — the loading state the terminal shows meanwhile.
+  final Duration openingViewTimeout;
+
+  /// Which view this session opens in, from the Appearance sheet's "Default
+  /// view". The workspace keeps it in step with the theme controller; a change
+  /// made while the view is still undecided is honoured, because the decision
+  /// is taken when the first state arrives.
+  DefaultView defaultView;
 
   /// The session's files cache and prefetch coordinator. Created on first use
   /// so it can bind the (overridable) [openSftp] and [exec] of this instance.
@@ -129,6 +141,13 @@ class TerminalSessionController extends ChangeNotifier {
   // Bumped whenever polling stops, so an in-flight poll that resolves after a
   // disconnect cannot repopulate the cleared status.
   int _statusEpoch = 0;
+
+  // ── Opening view ──
+  /// Whether the opening view is still undecided. The terminal renders the
+  /// loading state instead of a blank pane until the first state poll, or
+  /// [openingViewTimeout], settles it.
+  bool _openingViewPending = true;
+  Timer? _openingViewTimer;
 
   // ── Chat view ──
   bool _chatView = false;
@@ -229,6 +248,10 @@ class TerminalSessionController extends ChangeNotifier {
   /// Whether the Chat view is showing instead of the terminal.
   bool get isChatView => _chatView;
 
+  /// Whether this session's opening view is still undecided, so the terminal
+  /// shows the loading state (a spinner and the host) rather than a blank pane.
+  bool get isOpeningViewPending => _openingViewPending;
+
   /// The latest conversation reply (harness, model, status), or null until the
   /// first one lands.
   ConversationSnapshot? get conversation => _conversation;
@@ -270,6 +293,36 @@ class TerminalSessionController extends ChangeNotifier {
     }
     _chatView = false;
     _resetConversation();
+    _notifyStatus();
+  }
+
+  /// Arms the opening-view timeout, so a node that never answers a state poll
+  /// still lands on the terminal rather than holding the loading state.
+  void _startOpeningViewTimeout() {
+    if (!_openingViewPending) {
+      return;
+    }
+    _openingViewTimer?.cancel();
+    _openingViewTimer = Timer(openingViewTimeout, _resolveOpeningView);
+  }
+
+  /// Decides, once, which view this session opens in: the Chat view when the
+  /// Appearance preference asks for it and the focused tab (or the plain shell)
+  /// runs a coding agent, and the terminal otherwise — a tmux target, a plain
+  /// shell, or a node that reports no harness always lands on the terminal.
+  /// It runs a single time per session, so a switch made by hand afterwards
+  /// wins for the rest of the session.
+  void _resolveOpeningView() {
+    _openingViewTimer?.cancel();
+    _openingViewTimer = null;
+    if (!_openingViewPending) {
+      return;
+    }
+    _openingViewPending = false;
+    if (defaultView == DefaultView.chat && activeHarness.isNotEmpty) {
+      openChatView();
+      return;
+    }
     _notifyStatus();
   }
 
@@ -481,6 +534,10 @@ class TerminalSessionController extends ChangeNotifier {
     final generation = ++_connectionGeneration;
     _outputFilter.reset();
     _status = TerminalConnectionStatus.connecting;
+    // The opening view stays undecided through the connect: the terminal shows
+    // its loading state until the first state poll says whether the focused tab
+    // runs an agent (or this timeout runs out).
+    _startOpeningViewTimeout();
     if (!_silentReconnect) {
       terminal.write('Connecting to ${host.endpoint}...\r\n');
     }
@@ -554,6 +611,11 @@ class TerminalSessionController extends ChangeNotifier {
       _cancelAutoReconnect();
       notifyListeners();
       _startStatusPolling();
+      if (_aux == null) {
+        // The session cannot report state, so no harness will ever arrive:
+        // waiting for one would only hold the loading state for nothing.
+        _resolveOpeningView();
+      }
     } on AppFailure catch (failure) {
       if (_disposed || generation != _connectionGeneration) {
         return;
@@ -1041,6 +1103,9 @@ class TerminalSessionController extends ChangeNotifier {
       _harness = state.harness;
       changed = true;
     }
+    // The first snapshot after a connect also settles the opening view: the
+    // harness it carries is what the Chat-first decision reads.
+    _resolveOpeningView();
     if (changed) {
       _syncConversationTarget();
       _notifyStatus();
@@ -1191,6 +1256,9 @@ class TerminalSessionController extends ChangeNotifier {
     if (!_silentReconnect) {
       terminal.write('\r\n$message\r\n');
     }
+    // A failed connect has no harness to wait for: land on the terminal, where
+    // the disconnect overlay and its Retry live.
+    _resolveOpeningView();
     notifyListeners();
   }
 
@@ -1206,6 +1274,8 @@ class TerminalSessionController extends ChangeNotifier {
     _tunnelRouteListenable?.removeListener(_handleTunnelRouteChanged);
     _tunnelRouteListenable = null;
     _resizeTimer?.cancel();
+    _openingViewTimer?.cancel();
+    _openingViewTimer = null;
     unawaited(_stdoutSubscription?.cancel());
     unawaited(_stderrSubscription?.cancel());
     unawaited(_doneSubscription?.cancel());

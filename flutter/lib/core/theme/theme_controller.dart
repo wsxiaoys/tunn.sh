@@ -15,6 +15,7 @@ class ThemeController extends ChangeNotifier {
   List<TerminalKeyboardRow> _terminalKeyboardRows = defaultTerminalKeyboardRows;
   bool _terminalMouseInput = true;
   TerminalEnterSequence _terminalEnterSequence = TerminalEnterSequence.cr;
+  DefaultView _defaultView = DefaultView.chat;
 
   ThemeMode get themeMode => _themeMode;
   AppPalette get palette => _palette;
@@ -25,6 +26,10 @@ class ThemeController extends ChangeNotifier {
   bool get terminalMouseInput => _terminalMouseInput;
   TerminalEnterSequence get terminalEnterSequence => _terminalEnterSequence;
 
+  /// Which view a terminal opens in: the Chat view when the focused tab runs a
+  /// coding agent, or the terminal. Read by the terminal as it opens.
+  DefaultView get defaultView => _defaultView;
+
   Future<void> load() async {
     final preferences = await _repository.load();
     _themeMode = preferences.themeMode;
@@ -34,6 +39,7 @@ class ThemeController extends ChangeNotifier {
     _terminalKeyboardRows = List.of(preferences.terminalKeyboardRows);
     _terminalMouseInput = preferences.terminalMouseInput;
     _terminalEnterSequence = preferences.terminalEnterSequence;
+    _defaultView = preferences.defaultView;
     notifyListeners();
   }
 
@@ -130,6 +136,15 @@ class ThemeController extends ChangeNotifier {
     await _save();
   }
 
+  Future<void> setDefaultView(DefaultView view) async {
+    if (_defaultView == view) {
+      return;
+    }
+    _defaultView = view;
+    notifyListeners();
+    await _save();
+  }
+
   Future<void> _save() {
     return _repository.save(
       ThemePreferences(
@@ -140,6 +155,7 @@ class ThemeController extends ChangeNotifier {
         terminalKeyboardRows: _terminalKeyboardRows,
         terminalMouseInput: _terminalMouseInput,
         terminalEnterSequence: _terminalEnterSequence,
+        defaultView: _defaultView,
       ),
     );
   }

@@ -14,6 +14,7 @@ class ThemePreferences {
     this.terminalKeyboardRows = defaultTerminalKeyboardRows,
     this.terminalMouseInput = true,
     this.terminalEnterSequence = TerminalEnterSequence.cr,
+    this.defaultView = DefaultView.chat,
   });
 
   final ThemeMode themeMode;
@@ -23,6 +24,10 @@ class ThemePreferences {
   final List<TerminalKeyboardRow> terminalKeyboardRows;
   final bool terminalMouseInput;
   final TerminalEnterSequence terminalEnterSequence;
+
+  /// Which view a terminal opens in; [DefaultView.chat] by default, falling
+  /// back to the terminal for a shell that runs no coding agent.
+  final DefaultView defaultView;
 }
 
 class ThemePreferencesRepository {
@@ -39,6 +44,7 @@ class ThemePreferencesRepository {
       'tunn.terminal_keyboard_seen_actions.v1';
   static const _terminalMouseInputKey = 'tunn.terminal_mouse_input.v1';
   static const _terminalEnterSequenceKey = 'tunn.terminal_enter_sequence.v1';
+  static const _defaultViewKey = 'tunn.default_view.v1';
 
   final KvStore _storage;
 
@@ -60,6 +66,7 @@ class ThemePreferencesRepository {
     final rawTerminalEnterSequence = await _storage.read(
       _terminalEnterSequenceKey,
     );
+    final rawDefaultView = await _storage.read(_defaultViewKey);
     final terminalFontSize = double.tryParse(rawTerminalFontSize ?? '');
     final terminalKeyboardRows = _appendUnseenBuiltIns(
       _parseTerminalKeyboardRows(
@@ -92,6 +99,10 @@ class ThemePreferencesRepository {
       terminalEnterSequence: TerminalEnterSequence.values.firstWhere(
         (sequence) => sequence.name == rawTerminalEnterSequence,
         orElse: () => TerminalEnterSequence.cr,
+      ),
+      defaultView: DefaultView.values.firstWhere(
+        (view) => view.name == rawDefaultView,
+        orElse: () => DefaultView.chat,
       ),
     );
   }
@@ -126,6 +137,7 @@ class ThemePreferencesRepository {
       _terminalEnterSequenceKey,
       preferences.terminalEnterSequence.name,
     );
+    await _storage.write(_defaultViewKey, preferences.defaultView.name);
   }
 
   List<TerminalKeyboardRow> _parseTerminalKeyboardRows(
