@@ -347,6 +347,10 @@ func (r *runner) dialWinner(ctx context.Context, c proto.Candidate, kind, token 
 			// caller's first byte went out in 0-RTT — so report the route's real
 			// RTT once the handshake settles instead of an instantaneous 0.
 			w.rttPending = true
+			w.handshakeDone = qconn.HandshakeComplete()
+			if pipe.early != nil {
+				w.earlySettled = pipe.early.settledCh()
+			}
 			go func() {
 				tctx, cancel := context.WithTimeout(context.WithoutCancel(ctx), rttReportTimeout)
 				defer cancel()
@@ -456,9 +460,10 @@ func (r *runner) earlyDirectRace(ctx context.Context, cands []proto.Candidate, p
 	rctx, cancel := context.WithCancel(ctx)
 	defer cancel()
 	ch := make(chan *winner, len(cands))
+	allow0RTT := !r.no0RTT.Load()
 	for _, c := range cands {
 		go func(c proto.Candidate) {
-			w, err := r.dialWinner(rctx, c, "direct-wan", tok, tlsx, nil, true)
+			w, err := r.dialWinner(rctx, c, "direct-wan", tok, tlsx, nil, allow0RTT)
 			if err != nil {
 				ch <- nil
 				return
@@ -480,6 +485,64 @@ func (r *runner) earlyDirectRace(ctx context.Context, cands []proto.Candidate, p
 		_ = w.rw.Close()
 	}
 	return first
+}
+
+// guardEarly0RTT bounds how long an unsettled 0-RTT early winner may remain
+// unconfirmed while the caller is already using it (resume mode, where the
+// resume OPEN frame rides 0-RTT Flight 1). If neither the QUIC handshake nor
+// earlyLink's 1-RTT rejection recovery completes within wanWindow (e.g. a
+// VPN/MTU blackhole that passes small PunchPings but drops QUIC handshake
+// datagrams), it closes w.rw and disables 0-RTT for subsequent dials in this
+// runner so resume redials cleanly to the relay instead of hanging for the
+// full HandshakeTimeout / directPrefaceTimeout.
+func (r *runner) guardEarly0RTT(ctx context.Context, w *winner) {
+	if w == nil || w.handshakeDone == nil {
+		return
+	}
+	win := r.wanWindow()
+	go func() {
+		t := time.NewTimer(win)
+		defer t.Stop()
+		select {
+		case <-w.handshakeDone:
+		case <-w.earlySettled:
+		case <-ctx.Done():
+		case <-t.C:
+			r.no0RTT.Store(true)
+			r.dbg("%s 0-RTT handshake did not settle within %s; falling back", w.kind, win)
+			_ = w.rw.Close()
+		}
+	}()
+}
+
+// awaitEarly0RTT waits up to wanWindow for an unsettled 0-RTT early winner to
+// complete its QUIC handshake (or recover via 1-RTT) before handing it to a
+// non-resume raw pipe, which cannot redial once OpenSSH starts reading/writing.
+// On timeout it closes the dead link, disables 0-RTT for this runner, clears
+// chosen, and returns false so run() falls straight through to race().
+func (r *runner) awaitEarly0RTT(ctx context.Context, w *winner) bool {
+	if w == nil || w.handshakeDone == nil {
+		return true
+	}
+	win := r.wanWindow()
+	t := time.NewTimer(win)
+	defer t.Stop()
+	select {
+	case <-w.handshakeDone:
+		return true
+	case <-w.earlySettled:
+		return true
+	case <-ctx.Done():
+		_ = w.rw.Close()
+		r.chosen.Store(nil)
+		return false
+	case <-t.C:
+		r.no0RTT.Store(true)
+		r.dbg("%s 0-RTT handshake did not settle within %s; falling back", w.kind, win)
+		_ = w.rw.Close()
+		r.chosen.Store(nil)
+		return false
+	}
 }
 
 // launchSpray sends punch probes at cands for dur, so the caller's own NAT

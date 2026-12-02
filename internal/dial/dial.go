@@ -282,6 +282,12 @@ type runner struct {
 	// node's direct PunchPing proved the path open before the relay's PunchResp
 	// returned. run() takes it and skips the race; nil otherwise.
 	earlyW *winner
+	// no0RTT disables 0-RTT DialEarly for subsequent dials in this runner once
+	// an unsettled 0-RTT winner failed to complete its handshake within
+	// wanWindow (e.g. a VPN/MTU blackhole that passes small PunchPing packets
+	// but drops QUIC handshake datagrams), so redial does not repeat the false
+	// win.
+	no0RTT atomic.Bool
 	// srflx is the caller's own server-reflexive mapping (nil when absent or
 	// symmetric), learned with the punch, so the peer-relay signaling can offer
 	// it to the server for ranking and to R for its punch spray.
@@ -370,6 +376,12 @@ type winner struct {
 	// 0-RTT flight — so reportRoute defers the route report until the handshake
 	// finishes and the real value is known (see dialWinner).
 	rttPending bool
+	// handshakeDone and earlySettled are set on an unsettled 0-RTT winner so a
+	// caller can bound how long it waits for the peer's QUIC handshake (or a
+	// 0-RTT-rejected 1-RTT recovery) before closing the dead link and falling
+	// back to the relay. Both are nil once the handshake is already complete.
+	handshakeDone <-chan struct{}
+	earlySettled  <-chan struct{}
 }
 
 type attempt struct {

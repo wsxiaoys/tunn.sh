@@ -101,6 +101,7 @@ func (r *runner) redial(ctx context.Context) (net.Conn, error) {
 		r.dbg("resume: reattached over %s (early punch)", w.kind)
 		r.setPathTier(tierForKind(w.kind))
 		r.kickUpgrade()
+		r.guardEarly0RTT(ctx, w)
 		return newTransportConn(w.rw), nil
 	}
 	w, err := r.race(ctx, p)
