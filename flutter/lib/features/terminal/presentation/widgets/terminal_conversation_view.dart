@@ -30,9 +30,12 @@ const conversationComposerNoteKey = Key('conversationComposerNote');
 /// One message's bubble.
 Key conversationMessageKey(String id) => Key('conversationMessage:$id');
 
-/// One assistant message's `Thought` disclosure toggle.
+/// One assistant message's `Thinking` disclosure toggle.
 Key conversationThinkingToggleKey(String id) =>
     Key('conversationThinkingToggle:$id');
+
+/// One assistant message's tool row (`Read ×2 · Bash ×1`).
+Key conversationToolRowKey(String id) => Key('conversationToolRow:$id');
 
 /// One assistant message's expanded thinking text.
 Key conversationThinkingBodyKey(String id) =>
@@ -465,6 +468,7 @@ class _AssistantMessage extends StatelessWidget {
   Widget build(BuildContext context) {
     final muted = palette.mutedForegroundFor(brightness);
     final thinking = message.thinking;
+    final toolSummary = message.toolSummary;
     return Column(
       crossAxisAlignment: CrossAxisAlignment.stretch,
       children: [
@@ -488,7 +492,7 @@ class _AssistantMessage extends StatelessWidget {
                   ),
                   const SizedBox(width: 2),
                   Text(
-                    'Thought',
+                    'Thinking',
                     style: TextStyle(
                       color: muted,
                       fontSize: 12.5,
@@ -531,16 +535,37 @@ class _AssistantMessage extends StatelessWidget {
           ),
           const SizedBox(height: 2),
         ],
-        GestureDetector(
-          key: conversationMessageKey(message.id),
-          onLongPress: onCopy,
-          child: ConversationProse(
-            text: message.text,
-            palette: palette,
-            brightness: brightness,
-            codeFontFamily: codeFontFamily,
+        if (toolSummary.isNotEmpty)
+          Padding(
+            key: conversationToolRowKey(message.id),
+            padding: EdgeInsets.only(
+              top: thinking.isEmpty ? 2 : 0,
+              bottom: message.text.isEmpty ? 0 : 6,
+            ),
+            child: Text(
+              toolSummary,
+              maxLines: 2,
+              overflow: TextOverflow.ellipsis,
+              style: TextStyle(
+                color: muted,
+                fontSize: 11.5,
+                height: 1.3,
+                fontFamily: codeFontFamily ?? 'monospace',
+                fontFamilyFallback: const ['Menlo', 'Courier', 'monospace'],
+              ),
+            ),
           ),
-        ),
+        if (message.text.isNotEmpty)
+          GestureDetector(
+            key: conversationMessageKey(message.id),
+            onLongPress: onCopy,
+            child: ConversationProse(
+              text: message.text,
+              palette: palette,
+              brightness: brightness,
+              codeFontFamily: codeFontFamily,
+            ),
+          ),
       ],
     );
   }

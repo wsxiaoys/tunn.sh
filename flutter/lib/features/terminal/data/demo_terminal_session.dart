@@ -71,9 +71,18 @@ const List<ConversationMessage> demoConversation = [
     id: 'demo-2',
     role: ConversationRole.assistant,
     thinking:
-        'The test feeds "90s" and expects 1m30s. parseDuration splits on the '
-        'unit suffix but only handles "m" and "h", so "s" falls through to '
-        'the error branch.',
+        'The test feeds "90s" and expects 1m30s. Start with the parser and '
+        'the failing test.',
+    text: 'Let me look at `parseDuration` and the failing test.',
+    tools: ['Read', 'Read'],
+    ts: 1733100004,
+  ),
+  ConversationMessage(
+    id: 'demo-2b',
+    role: ConversationRole.assistant,
+    thinking:
+        'parseDuration splits on the unit suffix but only handles "m" and '
+        '"h", so "s" falls through to the error branch.',
     text:
         'Found it: `parseDuration` only knew minutes and hours, so a seconds '
         'suffix fell through to the error branch.\n\n'
@@ -83,6 +92,7 @@ const List<ConversationMessage> demoConversation = [
         '    unit = time.Second\n'
         '```\n\n'
         '`go test ./...` passes now.',
+    tools: ['Edit', 'Bash'],
     ts: 1733100012,
   ),
   ConversationMessage(
@@ -98,6 +108,7 @@ const List<ConversationMessage> demoConversation = [
     text:
         'Added `TestParseDurationCompound` with "1h30m" and "2m5s". Both pass '
         'after making the parser loop over each number-unit group.',
+    tools: ['Edit', 'Edit', 'Bash'],
     ts: 1733100071,
   ),
 ];

@@ -107,9 +107,10 @@ const claudeFixture = `{"type":"user","uuid":"u1","timestamp":"2025-01-02T03:04:
 {"type":"summary","summary":"a summary line"}
 `
 
-// TestParseClaude pins the Claude Code reader: tool-call-only turns and meta
-// messages vanish, wrappers are stripped, and a turn's fragments around the
-// dropped tool calls read as one assistant message.
+// TestParseClaude pins the Claude Code reader: meta messages vanish, wrappers
+// are stripped, and a turn splits at its steps — text, tool calls, text read as
+// two assistant messages, the tool-call-only record folding forward into the
+// step it led to and naming its tool there.
 func TestParseClaude(t *testing.T) {
 	msgs, model := parseTranscript(harnessClaude, []byte(claudeFixture))
 	if model != "claude-opus-4-6" {
@@ -118,16 +119,80 @@ func TestParseClaude(t *testing.T) {
 	want := []convMessage{
 		{ID: "u1", Role: "user", Text: "Fix the test", TS: 1735787045},
 		{ID: "u3", Role: "user", Text: "Run the suite too"},
-		{ID: "a1", Role: "assistant", Text: "Fixed in foo_test.go.\n\nThen re-ran the suite.", Thinking: "Checked line 42...", TS: 1735787052},
+		{ID: "a1", Role: "assistant", Text: "Fixed in foo_test.go.", Thinking: "Checked line 42...", Tools: []string{"Edit"}, TS: 1735787052},
+		{ID: "a2", Role: "assistant", Text: "Then re-ran the suite.", Tools: []string{"Bash"}},
 	}
-	if len(msgs) != len(want) {
-		t.Fatalf("messages = %+v, want %d", msgs, len(want))
+	assertMessages(t, msgs, want)
+}
+
+// assertMessages compares the client-visible fields of two message lists.
+func assertMessages(t *testing.T, got, want []convMessage) {
+	t.Helper()
+	if len(got) != len(want) {
+		t.Fatalf("messages = %+v, want %d", got, len(want))
 	}
 	for i := range want {
-		if msgs[i] != want[i] {
-			t.Errorf("message %d = %+v, want %+v", i, msgs[i], want[i])
+		g, w := got[i], want[i]
+		if g.ID != w.ID || g.Role != w.Role || g.Text != w.Text || g.Thinking != w.Thinking || g.TS != w.TS ||
+			strings.Join(g.Tools, ",") != strings.Join(w.Tools, ",") {
+			t.Errorf("message %d = %+v, want %+v", i, g, w)
 		}
 	}
+}
+
+// TestCoalesceSplitsAtToolBoundaries is the card's repro: "Let me check…",
+// a tool call, then "Found it" is two messages, not one wall of text. The
+// tool calls land on the step they led to, in call order, each call counted
+// once however often the transcript writes it.
+func TestCoalesceSplitsAtToolBoundaries(t *testing.T) {
+	fixture := `{"type":"user","uuid":"u1","message":{"role":"user","content":"Why does the parser loop?"}}
+{"type":"assistant","uuid":"a1","message":{"role":"assistant","content":[{"type":"text","text":"Let me check the parser."},{"type":"tool_use","id":"t1","name":"Read","input":{"file_path":"/secret/path.go"}}]}}
+{"type":"user","uuid":"r1","message":{"role":"user","content":[{"type":"tool_result","tool_use_id":"t1","content":"package main // result body"}]}}
+{"type":"assistant","uuid":"a2","message":{"role":"assistant","content":[{"type":"tool_use","id":"t2","name":"Read","input":{}},{"type":"tool_use","id":"t3","name":"Bash","input":{"command":"go test"}}]}}
+{"type":"assistant","uuid":"a2b","message":{"role":"assistant","content":[{"type":"tool_use","id":"t3","name":"Bash","input":{}}]}}
+{"type":"user","uuid":"r2","message":{"role":"user","content":[{"type":"tool_result","tool_use_id":"t2","content":"ok"}]}}
+{"type":"assistant","uuid":"a3","message":{"role":"assistant","content":[{"type":"tool_use","id":"t4","name":"Read","input":{}},{"type":"text","text":"Found it: the cursor never rewinds."}]}}
+`
+	msgs, _ := parseTranscript(harnessClaude, []byte(fixture))
+	assertMessages(t, msgs, []convMessage{
+		{ID: "u1", Role: "user", Text: "Why does the parser loop?"},
+		{ID: "a1", Role: "assistant", Text: "Let me check the parser.", Tools: []string{"Read"}},
+		{ID: "a2", Role: "assistant", Text: "Found it: the cursor never rewinds.", Tools: []string{"Read", "Bash", "Read"}},
+	})
+	// Tool detail never reaches the wire: only names.
+	b, err := json.Marshal(msgs)
+	if err != nil {
+		t.Fatal(err)
+	}
+	for _, leak := range []string{"secret", "result body", "go test", "t1", "toolIDs"} {
+		if strings.Contains(string(b), leak) {
+			t.Errorf("wire carries %q: %s", leak, b)
+		}
+	}
+	if !strings.Contains(string(b), `"tools":["Read"]`) {
+		t.Errorf("wire = %s, want a tools array", b)
+	}
+}
+
+// TestCoalesceBothTextSidesStaySeparate: two adjacent text-bearing fragments
+// are two messages; a text-less run with nothing after it stands alone (the
+// agent's tools are still running), and a user turn ends a pending run.
+func TestCoalesceBothTextSidesStaySeparate(t *testing.T) {
+	got := coalesce([]convMessage{
+		{ID: "a", Role: "assistant", Text: "one"},
+		{ID: "b", Role: "assistant", Text: "two"},
+		{ID: "c", Role: "assistant", Thinking: "hmm", Tools: []string{"Grep"}},
+		{ID: "u", Role: "user", Text: "stop"},
+		{ID: "d", Role: "assistant", Tools: []string{"Read"}, toolIDs: []string{"x"}},
+		{ID: "e", Role: "assistant", Tools: []string{"Read"}, toolIDs: []string{"x"}},
+	})
+	assertMessages(t, got, []convMessage{
+		{ID: "a", Role: "assistant", Text: "one"},
+		{ID: "b", Role: "assistant", Text: "two"},
+		{ID: "c", Role: "assistant", Thinking: "hmm", Tools: []string{"Grep"}},
+		{ID: "u", Role: "user", Text: "stop"},
+		{ID: "d", Role: "assistant", Tools: []string{"Read"}},
+	})
 }
 
 // ── Codex CLI ──────────────────────────────────────────────────────────────
@@ -159,9 +224,39 @@ func TestParseCodex(t *testing.T) {
 		}
 	}
 	// The reasoning fragment coalesced into the assistant message, which
-	// carries the earlier of the two timestamps.
+	// carries the earlier of the two timestamps and the tool call between.
 	if msgs[1].TS != 1735787047 {
 		t.Errorf("coalesced ts = %d, want the first fragment's", msgs[1].TS)
+	}
+	if strings.Join(msgs[1].Tools, ",") != "shell" {
+		t.Errorf("tools = %v, want [shell]", msgs[1].Tools)
+	}
+}
+
+// TestParseCodexStepsSplit: a codex turn with text, a tool call, then more
+// text is two messages; each reasoning record merges into the message it
+// precedes and never becomes an empty bubble of its own.
+func TestParseCodexStepsSplit(t *testing.T) {
+	fixture := `{"timestamp":"2025-01-02T03:04:06Z","type":"response_item","payload":{"type":"message","role":"user","content":[{"type":"input_text","text":"Why does it loop?"}]}}
+{"timestamp":"2025-01-02T03:04:07Z","type":"response_item","payload":{"type":"reasoning","summary":[{"type":"summary_text","text":"Look at the parser"}]}}
+{"timestamp":"2025-01-02T03:04:08Z","type":"response_item","payload":{"type":"message","role":"assistant","content":[{"type":"output_text","text":"Let me check the parser."}]}}
+{"timestamp":"2025-01-02T03:04:09Z","type":"response_item","payload":{"type":"function_call","name":"shell","arguments":"{\"cmd\":\"rg cursor\"}","call_id":"c1"}}
+{"timestamp":"2025-01-02T03:04:10Z","type":"response_item","payload":{"type":"function_call_output","call_id":"c1","output":"parser.go:12"}}
+{"timestamp":"2025-01-02T03:04:11Z","type":"response_item","payload":{"type":"custom_tool_call","name":"apply_patch","call_id":"c2","input":"*** Begin Patch"}}
+{"timestamp":"2025-01-02T03:04:12Z","type":"response_item","payload":{"type":"reasoning","summary":[{"type":"summary_text","text":"Found the rewind bug"}]}}
+{"timestamp":"2025-01-02T03:04:13Z","type":"response_item","payload":{"type":"message","role":"assistant","content":[{"type":"output_text","text":"Found it: the cursor never rewinds."}]}}
+`
+	msgs, _ := parseTranscript(harnessCodex, []byte(fixture))
+	lines := strings.Split(fixture, "\n")
+	assertMessages(t, msgs, []convMessage{
+		{ID: hashID(lines[0]), Role: "user", Text: "Why does it loop?", TS: 1735787046},
+		{ID: hashID(lines[1]), Role: "assistant", Text: "Let me check the parser.", Thinking: "Look at the parser", TS: 1735787047},
+		{ID: hashID(lines[3]), Role: "assistant", Text: "Found it: the cursor never rewinds.", Thinking: "Found the rewind bug", Tools: []string{"shell", "apply_patch"}, TS: 1735787049},
+	})
+	for _, m := range msgs {
+		if m.Text == "" {
+			t.Errorf("empty bubble: %+v", m)
+		}
 	}
 }
 
@@ -419,6 +514,39 @@ func TestParsePi(t *testing.T) {
 	}
 }
 
+// TestParsePiToolCallMergesForward: pi writes a step's thinking and tool calls
+// as a record with no text; it merges forward into the next text-bearing
+// message, and a toolResult record (its own role) never surfaces.
+func TestParsePiToolCallMergesForward(t *testing.T) {
+	fixture := `{"type":"message","timestamp":"2026-12-02T04:28:05Z","message":{"role":"user","content":[{"type":"text","text":"Why does it loop?"}]}}
+{"type":"message","timestamp":"2026-12-02T04:28:06Z","message":{"role":"assistant","content":[{"type":"text","text":"Let me check the parser."},{"type":"toolCall","id":"call_1","name":"read","arguments":{"path":"parser.go"}}]}}
+{"type":"message","timestamp":"2026-12-02T04:28:07Z","message":{"role":"toolResult","toolCallId":"call_1","content":[{"type":"text","text":"package parser"}]}}
+{"type":"message","timestamp":"2026-12-02T04:28:08Z","message":{"role":"assistant","content":[{"type":"thinking","thinking":"the cursor"},{"type":"toolCall","id":"call_2","name":"bash","arguments":{"command":"go test"}},{"type":"toolCall","id":"call_3","name":"read","arguments":{}}]}}
+{"type":"message","timestamp":"2026-12-02T04:28:09Z","message":{"role":"toolResult","toolCallId":"call_2","content":[{"type":"text","text":"FAIL"}]}}
+{"type":"message","timestamp":"2026-12-02T04:28:10Z","message":{"role":"assistant","content":[{"type":"text","text":"Found it."}]}}
+`
+	msgs, _ := parseTranscript(harnessPi, []byte(fixture))
+	lines := strings.Split(fixture, "\n")
+	assertMessages(t, msgs, []convMessage{
+		{ID: hashID(lines[0]), Role: "user", Text: "Why does it loop?", TS: 1796185685},
+		{ID: hashID(lines[1]), Role: "assistant", Text: "Let me check the parser.", Tools: []string{"read"}, TS: 1796185686},
+		{ID: hashID(lines[3]), Role: "assistant", Text: "Found it.", Thinking: "the cursor", Tools: []string{"bash", "read"}, TS: 1796185688},
+	})
+}
+
+// TestOpencodeToolParts: an OpenCode assistant row's tool parts name their
+// tool, and a tool-only row folds into the next text-bearing row.
+func TestOpencodeToolParts(t *testing.T) {
+	rows := []byte(`[{"id":"m1","role":"user","content":"Fix it","time_created":1735787045000},` +
+		`{"id":"m2","role":"assistant","content":[{"type":"tool","tool":"read","callID":"c1","state":{"input":{"path":"x"}}}],"time_created":1735787046000},` +
+		`{"id":"m3","role":"assistant","content":[{"type":"text","text":"Done."}],"time_created":1735787047000}]`)
+	msgs, _ := opencodeRows(rows)
+	assertMessages(t, msgs, []convMessage{
+		{ID: "m1", Role: "user", Text: "Fix it", TS: 1735787045},
+		{ID: "m2", Role: "assistant", Text: "Done.", Tools: []string{"read"}, TS: 1735787046},
+	})
+}
+
 // ── harness classification & subtree walk ──────────────────────────────────
 
 func TestClassifyProc(t *testing.T) {
@@ -560,14 +688,18 @@ func TestConvFetchContract(t *testing.T) {
 		Status:    &AgentStatus{State: "idle"},
 		Cursor:    "18432",
 		Reset:     true,
-		Messages:  []convMessage{{ID: "m1", Role: "user", Text: "Fix the test", TS: 1733100000}},
+		Messages: []convMessage{
+			{ID: "m1", Role: "user", Text: "Fix the test", TS: 1733100000},
+			{ID: "m2", Role: "assistant", Text: "Found it.", Tools: []string{"Read", "Bash"}, toolIDs: []string{"t1", "t2"}},
+		},
 	})
 	if err != nil {
 		t.Fatal(err)
 	}
 	want := `{"available":true,"tab_id":"w1:t1","harness":"claude","session_id":"sid",` +
 		`"model":"claude-opus-4-6","status":{"state":"idle"},"cursor":"18432","reset":true,` +
-		`"messages":[{"id":"m1","role":"user","text":"Fix the test","ts":1733100000}]}`
+		`"messages":[{"id":"m1","role":"user","text":"Fix the test","ts":1733100000},` +
+		`{"id":"m2","role":"assistant","text":"Found it.","tools":["Read","Bash"]}]}`
 	if string(b) != want {
 		t.Errorf("fetch = %s\nwant %s", b, want)
 	}
