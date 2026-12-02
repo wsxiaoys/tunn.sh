@@ -37,11 +37,17 @@ class CachedGitStatus {
   final DateTime fetchedAt;
 }
 
-/// A docs scan kept for [TerminalFilesCache.docsTtl].
+/// A docs scan kept for [TerminalFilesCache.docsTtl]. [partial] records that a
+/// limit stopped the scan before the folder ran out of documents.
 class CachedDocs {
-  const CachedDocs({required this.docs, required this.fetchedAt});
+  const CachedDocs({
+    required this.docs,
+    required this.partial,
+    required this.fetchedAt,
+  });
 
   final List<TerminalDoc> docs;
+  final bool partial;
   final DateTime fetchedAt;
 }
 
@@ -55,8 +61,34 @@ class TerminalDoc {
   final String dir;
 }
 
-/// How many documents a scan returns, matching the panel's old inline scan.
-const int _docsLimit = 500;
+/// One scan's answer: the documents it found, and whether a limit cut it short.
+typedef DocsScan = ({List<TerminalDoc> docs, bool partial});
+
+/// The limits a scan keeps, as the web client does: a count, a depth and a
+/// clock, so a big tree answers with its first slice, marked partial.
+const int _docsLimit = 500; // documents a scan returns
+const int _docsEntriesLimit = 5000; // folders and documents a walk counts
+const int _docsPerFolderLimit = 1000; // documents taken from one folder
+const int _docsDepth = 6;
+const Duration _docsBudget = Duration(seconds: 8);
+
+/// Not worth descending into: dependencies, build output, OS folders.
+const Set<String> _docsSkip = {
+  'node_modules',
+  'vendor',
+  'dist',
+  'build',
+  'out',
+  'target',
+  'coverage',
+  '__pycache__',
+  'venv',
+  'Library',
+  'Applications',
+  'Pictures',
+  'Movies',
+  'Music',
+};
 
 /// Session-level cache and prefetch coordinator for the in-terminal files
 /// panel, owned by `TerminalSessionController`.
@@ -66,7 +98,8 @@ const int _docsLimit = 500;
 /// TTL caches for folder listings, git status, and the docs scan. The terminal
 /// calls [prefetch] as its folder moves and [reset] on disconnect / reconnect /
 /// dispose. Ported from the web client's `prefetchRepo`
-/// (`web/app/src/views/Files.tsx`).
+/// (`web/app/src/views/Files.tsx`), which answers a repository with git and
+/// anything else with a bounded walk.
 class TerminalFilesCache {
   TerminalFilesCache({
     required Future<SftpSession> Function() openSftp,
@@ -303,48 +336,18 @@ class TerminalFilesCache {
     return future;
   }
 
+  /// A repository answers from git: one `ls-files` names every file git does
+  /// not ignore, so the panel lists the whole repository wherever its folder
+  /// sits inside it. Any other folder falls back to a bounded walk. Either
+  /// answer is marked partial when a limit cut it short.
   Future<CachedDocs> _fetchDocs(String cwd) async {
     try {
-      final sftp = await sharedSftp();
-      final docs = <TerminalDoc>[];
-      final seen = <String>{};
-      await _collectDocs(sftp, cwd, docs, seen);
-      await _collectDocs(sftp, joinPath(cwd, 'docs'), docs, seen);
-      if (docs.length < _docsLimit) {
-        try {
-          final result = await _exec(
-            gitCmd(
-              cwd,
-              'ls-files -z --cached --others --exclude-standard -- '
-              "'*.md' '*.mdx' '*.txt' '*.rst' '*.adoc'",
-            ),
-          );
-          if (result.exitCode == 0) {
-            for (final rel in result.stdout.split('\u0000')) {
-              if (rel.isEmpty) {
-                continue;
-              }
-              final path = joinPath(cwd, rel);
-              if (seen.add(path)) {
-                docs.add(
-                  TerminalDoc(
-                    path: path,
-                    name: baseName(path),
-                    dir: dirName(path),
-                  ),
-                );
-              }
-              if (docs.length >= _docsLimit) {
-                break;
-              }
-            }
-          }
-        } catch (_) {
-          // No git on the node: the SFTP scan above already answered.
-        }
-      }
-      docs.sort((a, b) => a.path.toLowerCase().compareTo(b.path.toLowerCase()));
-      final cached = CachedDocs(docs: docs, fetchedAt: DateTime.now());
+      final scan = await _gitDocs(cwd) ?? await _walkDocs(cwd);
+      final cached = CachedDocs(
+        docs: scan.docs,
+        partial: scan.partial,
+        fetchedAt: DateTime.now(),
+      );
       _docs[cwd] = cached;
       return cached;
     } finally {
@@ -352,35 +355,112 @@ class TerminalFilesCache {
     }
   }
 
-  Future<void> _collectDocs(
-    SftpSession sftp,
-    String dir,
-    List<TerminalDoc> docs,
-    Set<String> seen,
-  ) async {
-    if (docs.length >= _docsLimit) {
-      return;
+  /// The repository answer, rooted at the repository's top level so a panel
+  /// opened in a subfolder still lists the whole repository. Null when the
+  /// folder is no repository (or the node has no git), so the walk runs.
+  ///
+  /// No pathspec is passed: [gitCmd] adds `--literal-pathspecs`, which makes a
+  /// `'*.md'` pathspec a literal name nothing matches — the document filter
+  /// belongs here, not in git.
+  Future<DocsScan?> _gitDocs(String cwd) async {
+    final status = await loadGitStatus(cwd);
+    final root = status.repo;
+    if (!status.isRepo || root.isEmpty) {
+      return null;
     }
-    List<SftpEntry> entries;
+    ExecOutput result;
     try {
-      entries = await sftp.list(dir);
+      result = await _exec(gitCmd(root, 'ls-files -z -co --exclude-standard'));
     } catch (_) {
-      return;
+      return null;
     }
-    for (final entry in entries) {
-      if (entry.isDirectory || !_isDocName(entry.name)) {
+    if (result.exitCode != 0) {
+      return null;
+    }
+    final docs = <TerminalDoc>[];
+    var partial = false;
+    for (final rel in result.stdout.split('\u0000')) {
+      if (rel.isEmpty || !_isDocName(baseName(rel))) {
         continue;
       }
-      if (seen.add(entry.path)) {
-        docs.add(
-          TerminalDoc(path: entry.path, name: entry.name, dir: dirName(entry.path)),
-        );
-      }
       if (docs.length >= _docsLimit) {
-        return;
+        partial = true;
+        break;
       }
+      docs.add(_docAt(joinPath(root, rel)));
     }
+    docs.sort(_compareDocs);
+    return (docs: docs, partial: partial);
   }
+
+  /// Breadth first under the limits above, for a folder git does not answer
+  /// for. Only documents count toward the budget, so a folder of other files
+  /// cannot crowd them out.
+  Future<DocsScan> _walkDocs(String cwd) async {
+    final sftp = await sharedSftp();
+    final docs = <TerminalDoc>[];
+    final deadline = DateTime.now().add(_docsBudget);
+    var entries = 0;
+    var partial = false;
+    var level = <String>[cwd];
+    for (var depth = 0; depth <= _docsDepth && level.isNotEmpty; depth++) {
+      final next = <String>[];
+      for (final dir in level) {
+        if (_spent(entries, deadline)) {
+          partial = true;
+          break;
+        }
+        entries += 1;
+        List<SftpEntry> listed;
+        try {
+          listed = await sftp.list(dir);
+        } catch (_) {
+          continue;
+        }
+        var taken = 0;
+        for (final entry in listed) {
+          if (_spent(entries, deadline)) {
+            partial = true;
+            break;
+          }
+          if (entry.name.startsWith('.')) {
+            continue;
+          }
+          if (entry.isDirectory) {
+            if (!_docsSkip.contains(entry.name)) {
+              next.add(entry.path);
+            }
+            continue;
+          }
+          if (!_isDocName(entry.name)) {
+            continue;
+          }
+          if (taken >= _docsPerFolderLimit || docs.length >= _docsLimit) {
+            partial = true;
+            continue;
+          }
+          entries += 1;
+          taken += 1;
+          docs.add(_docAt(entry.path));
+        }
+      }
+      level = next;
+    }
+    if (level.isNotEmpty) {
+      partial = true;
+    }
+    docs.sort(_compareDocs);
+    return (docs: docs, partial: partial);
+  }
+
+  static bool _spent(int entries, DateTime deadline) =>
+      entries >= _docsEntriesLimit || DateTime.now().isAfter(deadline);
+
+  static TerminalDoc _docAt(String path) =>
+      TerminalDoc(path: path, name: baseName(path), dir: dirName(path));
+
+  static int _compareDocs(TerminalDoc a, TerminalDoc b) =>
+      a.path.toLowerCase().compareTo(b.path.toLowerCase());
 
   // ── Prefetch ───────────────────────────────────────────────────────────────
 
@@ -450,12 +530,13 @@ class TerminalFilesCache {
     return a.name.toLowerCase().compareTo(b.name.toLowerCase());
   }
 
+  /// Whether [name] is a document: Markdown, as the web client counts them.
   static bool _isDocName(String name) {
     final dot = name.lastIndexOf('.');
     if (dot <= 0) {
       return false;
     }
-    return const {'md', 'mdx', 'txt', 'rst', 'adoc'}.contains(
+    return const {'md', 'markdown'}.contains(
       name.substring(dot + 1).toLowerCase(),
     );
   }

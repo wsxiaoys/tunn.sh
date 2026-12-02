@@ -314,7 +314,10 @@ void main() {
       final sftp = _FakeSftp(
         home: cwd,
         tree: {
-          cwd: [_file('$cwd/README.md', 'README.md')],
+          cwd: [
+            _file('$cwd/README.md', 'README.md'),
+            _dir('$cwd/docs', 'docs'),
+          ],
           '$cwd/docs': [_file('$cwd/docs/guide.md', 'guide.md')],
         },
       );
@@ -555,6 +558,7 @@ void main() {
           cwd: [
             _file('/home/u/README.md', 'README.md'),
             _file('/home/u/notes.txt', 'notes.txt'),
+            _dir('/home/u/docs', 'docs'),
           ],
           '/home/u/docs': [_file('/home/u/docs/guide.md', 'guide.md')],
         },
@@ -575,8 +579,9 @@ void main() {
       await _pumpPanel(tester, session: session, tab: TerminalFilesTab.docs);
 
       expect(find.text('README.md'), findsOneWidget);
-      expect(find.text('notes.txt'), findsOneWidget);
       expect(find.text('guide.md'), findsOneWidget);
+      // Only Markdown is a document: a note in the same folder is not.
+      expect(find.text('notes.txt'), findsNothing);
 
       await tester.tap(find.text('README.md'));
       await tester.pumpAndSettle();
@@ -594,6 +599,33 @@ void main() {
       await tester.pumpAndSettle();
       expect(find.byType(TunnMarkdown), findsNothing);
       expect(find.textContaining('# Title'), findsOneWidget);
+    });
+
+    testWidgets('says so when the scan stopped early', (tester) async {
+      const cwd = '/home/u/project';
+      final sftp = _FakeSftp(home: '/home/u', tree: {cwd: []});
+      final session = _FakeFilesSession(
+        sftp: sftp,
+        cwdValue: cwd,
+        execResults: {
+          statusCmd(cwd): const ExecOutput(
+            stdout: '/home/u/project\u0000## main\u0000',
+            stderr: '',
+            exitCode: 0,
+          ),
+          gitCmd(cwd, 'ls-files -z -co --exclude-standard'): ExecOutput(
+            stdout: List.generate(600, (i) => 'doc$i.md').join('\u0000'),
+            stderr: '',
+            exitCode: 0,
+          ),
+        },
+      );
+      addTearDown(session.dispose);
+
+      await _pumpPanel(tester, session: session, tab: TerminalFilesTab.docs);
+
+      expect(find.text('doc0.md'), findsOneWidget);
+      expect(find.textContaining('Stopped early'), findsOneWidget);
     });
   });
 
