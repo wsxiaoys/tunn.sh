@@ -3,19 +3,22 @@
 Use tunn.sh to SSH into a machine, container, or sandbox. There's no account or
 sign-up: your SSH key is your identity.
 
-Start here if you can already open a terminal on both machines and want to join
-your first node as a room admin:
-
-- **Caller:** the computer you connect from. You need OpenSSH and an SSH key;
-  you don't need to install `tunn` for your first connection.
-- **Node:** the machine you want to reach. The join command needs OpenSSH, an
-  SSH key, and `sh` on Linux (x86-64 or ARM64) or an Apple silicon Mac. It
-  installs `tunn` for the user who runs it; no root needed.
-
-Both machines need to be able to make an outbound SSH connection to `tunn.sh`.
-If your node is already online, skip to [Connect to the node](#connect-to-the-node).
+- [Invite a node](#invite-a-node): add a machine, container, or sandbox running
+  Linux (x86-64 or ARM64) or macOS on Apple silicon to your room.
+- [Connect to the node](#connect-to-the-node): install the dialer on the same
+  supported platforms for the full experience, or use OpenSSH alone via the relay.
+- [Run commands and transfer files](#run-commands-and-transfer-files) with your
+  usual SSH tools, or [forward a loopback port](#reach-one-port-without-changing-proxy-settings).
+- [Open node web apps](#open-node-web-apps-with-tunn-web) in your desktop browser
+  with `tunn web`, or [access your room from a browser or iPhone](#access-your-room-from-a-browser-or-iphone).
 
 ## Invite a node
+
+The **caller** (the computer you connect from) and the **node** (the machine you
+want to reach) each need OpenSSH, an SSH key, and outbound SSH access to
+`tunn.sh`. The node also needs `sh` and a supported OS and architecture (see
+above). The join command installs `tunn` for the user who runs it; no root needed.
+If your node is already online, skip to [Connect to the node](#connect-to-the-node).
 
 1. **On the caller**, run `ssh tunn.sh` in a terminal. If your key is new to
    tunn.sh, this creates a room and makes that key its admin. In the **nodes**
@@ -33,36 +36,46 @@ If your node is already online, skip to [Connect to the node](#connect-to-the-no
 
 ## Connect to the node
 
-On the caller, in a shell outside the room interface, run:
-
-```sh
-ssh -J tunn.sh aws-cpu-4
-```
-
-Replace `aws-cpu-4` with the room's **NAME** for the node (for example, `laptop`),
-not necessarily its hostname. If the room interface isn't open, run
-`ssh tunn.sh info` to find the name. Use the same caller key you used to open the
-room. Verify the node's SSH host key before accepting it. When you get the
-node's shell, you're connected; type `exit` to return to the caller.
-
-This connection always goes through the relay, with nothing to install on the
-caller. Once it works, you can [install the direct dialer](#install-the-direct-dialer-optional),
-[forward a single port](#reach-one-port-without-changing-proxy-settings), or
-[open node web apps](#open-node-web-apps-with-tunn-web).
-
-### Install the direct dialer (optional)
-
-On a caller running Linux (x86-64 or ARM64) or macOS on Apple silicon, run the
-installer once to set up `tunn` and its managed SSH config, then use the
-`tunn.sh+` target:
+**Recommended: install the dialer on the caller.** The installer needs OpenSSH,
+your room's SSH key, outbound SSH access to `tunn.sh`, and `sh` on Linux (x86-64
+or ARM64) or macOS on Apple silicon. In a shell outside the room interface, run
+this once:
 
 ```sh
 ssh tunn.sh ssh-config | sh
+```
+
+Look for `tunn.sh: installed the ssh config block`, then open a remote shell:
+
+```sh
 ssh tunn.sh+aws-cpu-4
 ```
 
-The dialer can connect directly over QUIC and use a relay when needed. Verify
-the node's SSH host key before accepting it here, too.
+Replace `aws-cpu-4` throughout this guide with the room's **NAME** for your
+node, not necessarily its hostname. Run `ssh tunn.sh info` to find it. Use the
+same caller key you used to open the room. Verify the node's SSH host key before
+accepting it. When you get the node's shell, you're connected; type `exit` to
+return to the caller.
+
+The dialer automatically selects a connection path: direct QUIC over LAN or WAN
+when the network allows it, an eligible in-room peer relay, or the central relay
+as a fallback. If the installer can't fetch the dialer, the `tunn.sh+` target
+can still work through the central relay.
+
+**Nothing to install:** If your caller OS can't run the dialer or you'd rather
+skip installation, use `ssh -J tunn.sh aws-cpu-4` with OpenSSH and the same key.
+This connection always uses the central relay.
+
+## Run commands and transfer files
+
+Use the same `tunn.sh+` target with ordinary SSH tools. For `rsync`, install it
+on both the caller and the node.
+
+```sh
+ssh tunn.sh+aws-cpu-4 'pwd'
+scp ./file.txt tunn.sh+aws-cpu-4:~/
+rsync -az -e ssh ./project/ tunn.sh+aws-cpu-4:~/project/
+```
 
 ## Check why a node is offline
 
@@ -77,7 +90,7 @@ If an app listens on the node's `127.0.0.1:8000`, run this on the caller (with
 local port 8000 free):
 
 ```sh
-ssh -N -L 127.0.0.1:8000:127.0.0.1:8000 -J tunn.sh aws-cpu-4
+ssh -N -L 127.0.0.1:8000:127.0.0.1:8000 tunn.sh+aws-cpu-4
 ```
 
 For an HTTP app, open `http://127.0.0.1:8000/` on the caller. Stop the forward
@@ -90,7 +103,7 @@ client at [app.tunn.sh](https://app.tunn.sh). It needs macOS with a logged-in
 desktop session or Linux with a working `systemd --user` session. It isn't
 supported on Windows.
 
-On the caller, [install the direct dialer](#connect-to-the-node) and check that
+On the caller, [install the dialer](#connect-to-the-node) and check that
 `ssh tunn.sh+aws-cpu-4` works, then exit the SSH session. If `tunn` isn't found,
 check that the installer linked it at `~/.local/bin/tunn` and that
 `~/.local/bin` is on your `PATH`. The proxy service needs SSH access without
@@ -118,3 +131,17 @@ Run `tunn web off` to remove the proxy service and undo recorded PAC settings
 that still point to tunn. Resetting the KDE setting can also clear the
 GSettings mirror. Remove any browser PAC URL or proxy rules you added
 manually. Your SSH config stays in place.
+
+## Access your room from a browser or iPhone
+
+These are room clients for opening a terminal, not the `tunn web` proxy for
+node web apps. Neither requires the caller-side dialer setup above.
+
+- **Browser terminal:** In `ssh tunn.sh`, open the **devices** tab, press `a`,
+  and choose **browser**. Open the pairing link (or scan the QR code) to pair at
+  [app.tunn.sh](https://app.tunn.sh). Check that the key fingerprint on the
+  page matches the request, then press `y` in the room interface to approve it.
+  Select a node in the browser to open its terminal.
+- **iPhone:** In the [iPhone client](../flutter/README.md#physical-iphone), copy
+  the public key shown under **Join your room**, have a room admin add it in the
+  **devices** tab of `ssh tunn.sh`, then tap **Connect** in the app.
