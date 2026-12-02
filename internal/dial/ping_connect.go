@@ -214,6 +214,10 @@ type dialTarget struct {
 	detail    string
 	timeout   time.Duration
 	allow0RTT bool
+	// relay marks an in-room peer-relay leg (A → R): after a rung-3 stream
+	// opens, R writes the partner B's DirectAck once both legs pair, and the
+	// caller must read it before the diagnostic exchange.
+	relay bool
 }
 
 // raceResult is one raced dial's outcome.
@@ -240,7 +244,7 @@ func (p *pinger) raceCandidates(ctx context.Context, targets []dialTarget) (*liv
 	ch := make(chan raceResult, len(targets))
 	for _, tg := range targets {
 		go func(tg dialTarget) {
-			live, err := p.dialCandidate(ctx, tg.cand, tg.token, tg.tlsx, tg.timeout, tg.allow0RTT)
+			live, err := p.dialCandidate(ctx, tg.cand, tg.token, tg.tlsx, tg.timeout, tg.allow0RTT, tg.relay)
 			ch <- raceResult{live: live, detail: tg.detail, err: err}
 		}(tg)
 	}
@@ -299,7 +303,7 @@ func (p *pinger) directTLS(hostPub ed25519.PublicKey, token string, flags byte) 
 // dialCandidate opens one QUIC connection to a candidate, pins the node's host
 // key, exchanges the rung-3 preface (which carries the token and DirectFlagDiag)
 // and returns the diagnostic session.
-func (p *pinger) dialCandidate(ctx context.Context, c proto.Candidate, token string, tlsx *tls.Config, timeout time.Duration, allow0RTT bool) (*liveDiag, error) {
+func (p *pinger) dialCandidate(ctx context.Context, c proto.Candidate, token string, tlsx *tls.Config, timeout time.Duration, allow0RTT, relay bool) (*liveDiag, error) {
 	if p.tr == nil || tlsx == nil {
 		return nil, errors.New("no direct transport")
 	}
@@ -332,6 +336,31 @@ func (p *pinger) dialCandidate(ctx context.Context, c proto.Candidate, token str
 		}
 		stopCancel()
 		stopPipe := context.AfterFunc(ctx, func() { _ = pipe.Close() })
+		if relay {
+			// A rung-3 peer-relay leg: write the one-byte leg-open marker so R
+			// accepts the stream, then read the partner B's DirectAck, which R
+			// writes once both legs attach to the slot. Reading it proves the
+			// pairing end-to-end and clears it off the session stream. The ack
+			// carries B's flags, so a clear diag bit means B does not serve
+			// diagnostics.
+			_ = pipe.SetDeadline(time.Now().Add(prefaceTimeout))
+			if err := proto.WriteRelayLegOpen(pipe); err != nil {
+				stopPipe()
+				_ = pipe.Close()
+				return nil, err
+			}
+			flags, err := proto.ReadDirectAck(pipe)
+			if err != nil {
+				stopPipe()
+				_ = pipe.Close()
+				return nil, err
+			}
+			if flags&proto.DirectFlagDiag == 0 {
+				stopPipe()
+				_ = pipe.Close()
+				return nil, fmt.Errorf("%w: the node does not serve diagnostics", errUnsupported)
+			}
+		}
 		// QUIC OpenStreamSync is local: no STREAM frame goes on the wire until
 		// the first write. Send a zero-byte diag ping now so the node's
 		// AcceptStream(directPrefaceTimeout) completes and enters diag.Serve

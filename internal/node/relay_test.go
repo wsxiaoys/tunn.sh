@@ -1,7 +1,6 @@
 package node
 
 import (
-	"context"
 	"net"
 	"slices"
 	"testing"
@@ -63,7 +62,7 @@ func TestRelaySpliceEndToEnd(t *testing.T) {
 
 	// A dials R, presents its token, and completes the inner SSH handshake with
 	// B's host key — over the splice R forwards blindly.
-	cl, err := quicSSH(t, quicDial(t, dlR, r.hostPriv), "spliceA", b.hostKey.PublicKey(), good)
+	cl, err := quicSSH3(t, dlR, "spliceA", 0, b.hostKey.PublicKey(), good)
 	if err != nil {
 		t.Fatalf("relayed inner ssh: %v", err)
 	}
@@ -88,28 +87,13 @@ func TestRelaySpliceFlagsPassthrough(t *testing.T) {
 		t.Fatal("install relay slot")
 	}
 
-	aConn := quicDial(t, dlR, r.hostPriv)
-	aCtx, acancel := context.WithTimeout(context.Background(), 3*time.Second)
-	defer acancel()
-	aSt, err := aConn.OpenStreamSync(aCtx)
-	if err != nil {
-		t.Fatal(err)
-	}
 	aFlags := byte(proto.DirectFlagResume | proto.DirectFlagDiag)
-	if err := proto.WriteDirectHello(aSt, "resFlagA", aFlags); err != nil {
-		t.Fatal(err)
-	}
-
-	bConn := quicDial(t, dlR, r.hostPriv)
-	bCtx, bcancel := context.WithTimeout(context.Background(), 3*time.Second)
-	defer bcancel()
-	bSt, err := bConn.OpenStreamSync(bCtx)
-	if err != nil {
-		t.Fatal(err)
-	}
-	if err := proto.WriteDirectHello(bSt, "resFlagB", 0); err != nil {
-		t.Fatal(err)
-	}
+	// Both legs are rung 3 (token + flags in the SNI). Open both streams first
+	// so the pair attaches before either ack is read.
+	aConn := quicDial3(t, dlR, r.hostPriv, "resFlagA", aFlags)
+	aSt := openLeg(t, aConn)
+	bConn := quicDial3(t, dlR, r.hostPriv, "resFlagB", 0)
+	bSt := openLeg(t, bConn)
 
 	// Each ack carries the OTHER leg's flags.
 	_ = aSt.SetReadDeadline(time.Now().Add(3 * time.Second))
@@ -137,7 +121,7 @@ func TestRelaySpliceUnauthorizedKeyRefused(t *testing.T) {
 	}
 	relayTarget(dlB, r, dlR, "badKeyB")
 
-	if _, err := quicSSH(t, quicDial(t, dlR, r.hostPriv), "badKeyA", b.hostKey.PublicKey(), signer(t)); err == nil {
+	if _, err := quicSSH3(t, dlR, "badKeyA", 0, b.hostKey.PublicKey(), signer(t)); err == nil {
 		t.Fatal("unauthorized key completed a relayed SSH session")
 	}
 }
@@ -157,7 +141,7 @@ func TestRelaySpliceRevocation(t *testing.T) {
 	}
 	relayTarget(dlB, r, dlR, "revB")
 
-	cl, err := quicSSH(t, quicDial(t, dlR, r.hostPriv), "revA", b.hostKey.PublicKey(), good)
+	cl, err := quicSSH3(t, dlR, "revA", 0, b.hostKey.PublicKey(), good)
 	if err != nil {
 		t.Fatalf("relayed inner ssh: %v", err)
 	}
@@ -175,11 +159,12 @@ func TestRelaySpliceRevocation(t *testing.T) {
 	}
 }
 
-// A relay leg carrying a token R never armed is refused at the preface.
+// A relay leg carrying a token R never armed is refused during the TLS
+// handshake (GetConfigForClient): no slot matches.
 func TestRelayRejectsUnknownToken(t *testing.T) {
 	r := newInnerServer(hostKey(t), "")
 	dlR := startDirect2(t, r, StunConfig{Primary: "off"})
-	if _, err := quicSSH(t, quicDial(t, dlR, r.hostPriv), "never-armed", r.hostKey.PublicKey(), signer(t)); err == nil {
+	if err := dialErr(t, dlR, r.hostPriv, "never-armed", 0); err == nil {
 		t.Fatal("unknown relay token was accepted")
 	}
 }
@@ -197,16 +182,8 @@ func TestRelaySlotExpiry(t *testing.T) {
 		t.Fatalf("active slots = %d, want 1", got)
 	}
 
-	conn := quicDial(t, dlR, r.hostPriv)
-	ctx, cancel := context.WithTimeout(context.Background(), 3*time.Second)
-	defer cancel()
-	st, err := conn.OpenStreamSync(ctx)
-	if err != nil {
-		t.Fatalf("open stream: %v", err)
-	}
-	if err := proto.WriteDirectHello(st, "expA", 0); err != nil {
-		t.Fatal(err)
-	}
+	conn := quicDial3(t, dlR, r.hostPriv, "expA", 0)
+	st := openLeg(t, conn)
 	_ = st.SetDeadline(time.Now().Add(3 * time.Second))
 	if _, err := proto.ReadDirectAck(st); err == nil {
 		t.Fatal("a lone leg got an ack with no partner")

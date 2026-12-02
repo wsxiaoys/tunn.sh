@@ -177,7 +177,7 @@ func (p *pinger) routeDirectReady(ctx context.Context, r RouteResult, candType s
 		for _, c := range orderCandidates(cands) {
 			inflight++
 			go func(c proto.Candidate) {
-				live, err := p.dialCandidate(ctx, c, tok, tlsx, dialTimeout, allow0RTT)
+				live, err := p.dialCandidate(ctx, c, tok, tlsx, dialTimeout, allow0RTT, false)
 				ch <- wanDial{live: live, detail: net.JoinHostPort(c.Host, strconv.Itoa(c.Port)), err: err}
 			}(c)
 		}
@@ -298,12 +298,19 @@ func (p *pinger) routePeer(ctx context.Context, srflx *proto.Candidate) routeAtt
 		if err != nil || off.Token == "" {
 			continue
 		}
-		tlsx := pinTLS(pub)
+		cache := p.ticketCacheFor(pub)
+		tlsx := pinTLSDirectCached(pub, off.Token, proto.DirectFlagDiag, cache)
 		p.spray(ctx, candidatesOfType(off.Candidates, "srflx"), off.Token, wanSprayWindow)
 		for _, c := range orderCandidates(off.Candidates) {
+			timeout, ok := peerRelayTargetTimeout(srflx, off.Candidates, c)
+			if !ok {
+				p.dbg("peer-relay %s: skipping unreachable %s candidate %s", off.Name, c.Type, c.Host)
+				continue
+			}
 			targets = append(targets, dialTarget{
 				cand: c, token: off.Token, tlsx: tlsx,
-				detail: "via " + off.Name, timeout: candidateDialTimeout,
+				detail: "via " + off.Name, timeout: timeout,
+				relay: true, allow0RTT: cache.hasTicket(),
 			})
 		}
 	}

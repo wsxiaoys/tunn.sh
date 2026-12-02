@@ -28,6 +28,13 @@ const (
 	// or a stray service cannot pin a goroutine.
 	directPrefaceTimeout = 5 * time.Second
 
+	// directRelayArmGrace is how long a rung-3 ClientHello carrying a token
+	// that is not (yet) a direct punch token waits for a matching peer-relay
+	// pairing slot to appear. The server signals a relay R and its target B in
+	// parallel, so B's leg can reach R a few milliseconds before armRelaySlot
+	// installs the slot's tokens.
+	directRelayArmGrace = 500 * time.Millisecond
+
 	// punchTokenTTL is how long a recorded punch token admits a probe or a
 	// QUIC session. Short: it is spent within the race window, and a stale
 	// token must not reopen a path.
@@ -180,6 +187,13 @@ type directLink struct {
 	// them. relayIdle bounds a spliced pair that has gone quiet.
 	relays    *relayTable
 	relayIdle time.Duration
+
+	// relayTicketMu guards relayTickets: one in-memory TLS session-ticket cache
+	// per relay host key R that this node dialed as a target B, so a repeat
+	// pairing to the same R resumes its peer-relay leg in 0-RTT (rung 3).
+	// Keyed by R's ed25519 public key.
+	relayTicketMu sync.Mutex
+	relayTickets  map[string]*relaySessionCache
 
 	mu    sync.Mutex
 	srflx *proto.Candidate // nil when absent or symmetric NAT
@@ -481,6 +495,45 @@ func directClientTLS(hostPub ed25519.PublicKey) *tls.Config {
 			return nil
 		},
 	}
+}
+
+// directClientTLS3 builds the QUIC client TLS config for a rung-3 leg: it pins
+// the peer's host key exactly like directClientTLS and carries the one-time
+// token and the leg's flags in the TLS 1.3 ServerName (proto.EncodeDirectSNI)
+// while offering tunn-direct/3. cache, when non-nil, enables 0-RTT resumption.
+// When the token does not fit the ServerName it returns a rung-2 config (no
+// SNI) so the caller falls back to the stream preface.
+func directClientTLS3(hostPub ed25519.PublicKey, token string, flags byte, cache tls.ClientSessionCache) *tls.Config {
+	c := directClientTLS(hostPub)
+	sni := proto.EncodeDirectSNI(token, flags)
+	if sni == "" {
+		return c
+	}
+	c.ServerName = sni
+	c.NextProtos = []string{proto.DirectALPN3, proto.DirectALPN}
+	if cache != nil {
+		c.ClientSessionCache = cache
+	}
+	return c
+}
+
+// relayTicketCache returns the in-memory session-ticket cache this node uses
+// when dialing relay R (hostPub) as a target B, creating it on first use. One
+// cache per R, so 0-RTT resumption works across repeat pairings through the
+// same relay.
+func (d *directLink) relayTicketCache(hostPub ed25519.PublicKey) *relaySessionCache {
+	key := string(hostPub)
+	d.relayTicketMu.Lock()
+	defer d.relayTicketMu.Unlock()
+	if d.relayTickets == nil {
+		d.relayTickets = map[string]*relaySessionCache{}
+	}
+	c := d.relayTickets[key]
+	if c == nil {
+		c = &relaySessionCache{}
+		d.relayTickets[key] = c
+	}
+	return c
 }
 
 // parseEd25519HostKey parses an authorized_keys line into its ed25519 public key.

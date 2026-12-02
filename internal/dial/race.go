@@ -61,8 +61,21 @@ func (r *runner) raceMode(ctx context.Context, p peer, allowRelay, allowPeerRela
 	// when the stage can run; a direct win never touches the relay for it.
 	var prCands []proto.Candidate
 	peerRelay := allowPeerRelay && r.peerRelayEnabled()
+	wan := candidatesOfType(p.cands, "srflx")
+	wanUsable := p.wan && len(wan) > 0
 	if peerRelay {
 		prCands = r.callerCandidates(r.srflx)
+	}
+
+	// Fire the peer-relay signaling NOW, before the LAN head start and the WAN
+	// window, so its round trip overlaps them instead of adding to the path's
+	// critical time: when the direct stages lose, the signaling answer is
+	// already in hand (PRD #351 P3). The response channel is buffered so the
+	// signaling goroutine never blocks even if the race ends first.
+	var prCh chan peerRelayResp
+	if peerRelay {
+		prCh = make(chan peerRelayResp, 1)
+		go r.signalPeerRelay(ctx, prCh, prCands)
 	}
 
 	go func() {
@@ -79,8 +92,7 @@ func (r *runner) raceMode(ctx context.Context, p peer, allowRelay, allowPeerRela
 				return
 			}
 		}
-		wan := candidatesOfType(p.cands, "srflx")
-		if p.wan && len(wan) > 0 {
+		if wanUsable {
 			r.launchSpray(ctx, wan, token, r.wanWindow())
 			for _, c := range orderCandidates(wan) {
 				r.launchProbe(ctx, c, "direct-wan", ch, token, tlsx)
@@ -93,11 +105,9 @@ func (r *runner) raceMode(ctx context.Context, p peer, allowRelay, allowPeerRela
 			}
 		}
 		if peerRelay {
-			// Fire the signaling only now (a direct/WAN win never reaches the
-			// relay for a peer relay); the window below covers its round trip
-			// and the relays' legs together.
-			prCh := make(chan peerRelayResp, 1)
-			go r.signalPeerRelay(ctx, prCh, prCands)
+			// The signaling was fired above; hold the stage open for the rest
+			// of the window so a peer relay gets its chance before the central
+			// relay starts.
 			r.peerRelayStage(ctx, prCh, ch)
 			if r.chosen.Load() != nil {
 				return
@@ -271,9 +281,13 @@ func (r *runner) holdPeerRelay(ctx context.Context, deadline time.Time) {
 }
 
 // launchPeerRelay dials one in-room relay R in parallel: it sprays punch probes
-// at R's srflx candidates (so R's NAT opens toward the caller) and dials every
-// one of R's candidates over QUIC pinned to R's host key, presenting the
-// one-time token. The first candidate whose leg completes the preface wins.
+// at R's srflx candidates (so R's NAT opens toward the caller) and dials R's
+// candidates over rung-3 QUIC pinned to R's host key, presenting the one-time
+// token and the caller's flags in the TLS handshake (no stream preface, 0-RTT
+// when a cached ticket exists). The first candidate whose leg pairs (R answers
+// the DirectAck) wins. A host candidate is bounded by lanDialTimeout, and a
+// blind srflx dial that cannot plausibly land is skipped (see
+// peerRelayTargetTimeout) so an unreachable relay fails fast.
 func (r *runner) launchPeerRelay(ctx context.Context, off proto.RelayOffer, ch chan<- *winner) {
 	pub, err := parseHostKey(off.HostKey)
 	if err != nil || off.Token == "" {
@@ -281,18 +295,76 @@ func (r *runner) launchPeerRelay(ctx context.Context, off proto.RelayOffer, ch c
 		return
 	}
 	r.dbg("peer-relay: dialing %s (%d candidate(s))", off.Name, len(off.Candidates))
-	tlsx := pinTLS(pub)
+	cache := r.ticketCacheFor(pub)
+	tlsx := pinTLSDirectCached(pub, off.Token, r.directFlags(), cache)
+	// Only attempt 0-RTT when a cached ticket actually exists: DialEarly with an
+	// empty cache still returns before the handshake completes, so a cold leg
+	// would report an unsettled latency sample and pay an extra RTT recovering
+	// the un-resumable stream. A warm leg resumes in 0-RTT.
+	allow0RTT := cache.hasTicket()
 	r.launchSpray(ctx, candidatesOfType(off.Candidates, "srflx"), off.Token, r.peerRelayWindow())
 	for _, c := range orderCandidates(off.Candidates) {
-		r.launchProbe(ctx, c, "peer-relay", ch, off.Token, tlsx)
+		timeout, ok := peerRelayTargetTimeout(r.srflx, off.Candidates, c)
+		if !ok {
+			r.dbg("peer-relay %s: skipping unreachable %s candidate %s", off.Name, c.Type, c.Host)
+			continue
+		}
+		r.launchProbeOpts(ctx, c, "peer-relay", ch, off.Token, tlsx, timeout, allow0RTT)
 	}
 }
 
+// peerRelayTargetTimeout bounds one peer-relay (R) candidate dial and reports
+// whether it is worth attempting at all. A host candidate uses the short LAN
+// timeout: a same-LAN R answers in milliseconds, so waiting the full 4s WAN
+// timeout per candidate only stalls the route. A blind srflx dial is skipped
+// (ok=false) when it cannot plausibly land: the caller has no srflx of its own,
+// is not on R's subnet, and R advertises no public IP (its host IP is not one of
+// its srflx IPs) — an unreachable cone-NAT relay then fails fast instead of
+// stalling ~4.4s. Everything else keeps the standard candidate timeout.
+func peerRelayTargetTimeout(callerSrflx *proto.Candidate, offerCands []proto.Candidate, c proto.Candidate) (time.Duration, bool) {
+	switch c.Type {
+	case "host":
+		return lanDialTimeout, true
+	case "srflx":
+		if callerSrflx == nil && !isLocalCandidate(netiface.List(), c) && !relayHasPublicIP(offerCands) {
+			return 0, false
+		}
+	}
+	return candidateDialTimeout, true
+}
+
+// relayHasPublicIP reports whether R advertises a public mapping: a srflx
+// candidate whose IP also appears as one of R's host candidates, so R sits on a
+// public address rather than behind a NAT and a blind srflx dial toward it can
+// still land.
+func relayHasPublicIP(cands []proto.Candidate) bool {
+	hosts := map[string]bool{}
+	for _, h := range cands {
+		if h.Type == "host" {
+			hosts[h.Host] = true
+		}
+	}
+	for _, s := range cands {
+		if s.Type == "srflx" && hosts[s.Host] {
+			return true
+		}
+	}
+	return false
+}
+
 func (r *runner) launchProbe(ctx context.Context, c proto.Candidate, kind string, ch chan<- *winner, token string, tlsx *tls.Config) {
-	actx, acancel := context.WithTimeout(ctx, candidateDialTimeout)
+	r.launchProbeOpts(ctx, c, kind, ch, token, tlsx, candidateDialTimeout, false)
+}
+
+// launchProbeOpts is launchProbe with an explicit per-candidate dial timeout and
+// 0-RTT policy. A peer-relay host candidate uses lanDialTimeout (a same-LAN R
+// answers in milliseconds); a peer-relay leg may use allow0RTT so a cached
+// session ticket resumes.
+func (r *runner) launchProbeOpts(ctx context.Context, c proto.Candidate, kind string, ch chan<- *winner, token string, tlsx *tls.Config, timeout time.Duration, allow0RTT bool) {
+	actx, acancel := context.WithTimeout(ctx, timeout)
 	a := r.register(acancel)
 	r.count.launch()
-	go r.probeQUIC(actx, a, c, kind, ch, token, tlsx)
+	go r.probeQUIC(actx, a, c, kind, ch, token, tlsx, allow0RTT)
 }
 
 // dialQUIC opens a QUIC connection to one candidate, using the runner's
@@ -316,9 +388,9 @@ func (r *runner) dialQUIC(ctx context.Context, addr net.Addr, tlsx *tls.Config, 
 // probeQUIC opens a QUIC connection to one candidate, pins the node's host key,
 // exchanges the rung-2 preface (which carries the punch token), and offers the
 // stream as a winner.
-func (r *runner) probeQUIC(ctx context.Context, a *attempt, c proto.Candidate, kind string, ch chan<- *winner, token string, tlsx *tls.Config) {
+func (r *runner) probeQUIC(ctx context.Context, a *attempt, c proto.Candidate, kind string, ch chan<- *winner, token string, tlsx *tls.Config, allow0RTT bool) {
 	defer r.count.finish()
-	w, err := r.dialWinner(ctx, c, kind, token, tlsx, func(qc *quic.Conn) { a.quic.Store(qc) }, false)
+	w, err := r.dialWinner(ctx, c, kind, token, tlsx, func(qc *quic.Conn) { a.quic.Store(qc) }, allow0RTT)
 	if err != nil {
 		r.dbg("probe %s: %v", c.Host, err)
 		return
@@ -372,6 +444,26 @@ func (r *runner) dialWinner(ctx context.Context, c proto.Candidate, kind, token 
 		if err != nil {
 			_ = qconn.CloseWithError(0, "")
 			return nil, err
+		}
+		if kind == "peer-relay" {
+			// A rung-3 peer-relay leg: write the one-byte leg-open marker so R
+			// accepts the stream (QUIC sends nothing for an opened-but-unwritten
+			// stream), then read the partner's DirectAck, which R writes once
+			// both legs attach to the pairing slot. Reading the ack proves the
+			// pairing end-to-end and clears it off the session stream; its round
+			// trip includes the rendezvous, so it is this path's real latency
+			// sample.
+			_ = pipe.SetDeadline(time.Now().Add(prefaceTimeout))
+			if err := proto.WriteRelayLegOpen(pipe); err != nil {
+				_ = pipe.Close()
+				return nil, err
+			}
+			if _, err := proto.ReadDirectAck(pipe); err != nil {
+				_ = pipe.Close()
+				return nil, err
+			}
+			_ = pipe.SetDeadline(time.Time{})
+			return &winner{kind: kind, rw: pipe, rtt: time.Since(dialStart)}, nil
 		}
 		w := &winner{kind: kind, rw: pipe, rtt: rtt}
 		if !qconn.ConnectionState().TLS.HandshakeComplete {

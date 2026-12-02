@@ -130,7 +130,11 @@ func (f *fakeRelay) handle(ctx context.Context, conn *quic.Conn) {
 	if err != nil {
 		return
 	}
-	if _, _, err := proto.ReadDirectHello(st); err != nil {
+	// A rung-3 relay leg carries its token and flags in the TLS handshake and
+	// writes only the one-byte leg-open marker: consume it and treat the stream
+	// as greeted.
+	_ = st.SetReadDeadline(time.Now().Add(5 * time.Second))
+	if err := proto.ReadRelayLegOpen(st); err != nil {
 		return
 	}
 	f.greetedOnce.Do(func() { close(f.greeted) })

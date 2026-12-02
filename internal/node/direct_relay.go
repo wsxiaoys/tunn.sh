@@ -2,6 +2,8 @@ package node
 
 import (
 	"context"
+	"crypto/tls"
+	"errors"
 	"io"
 	"net"
 	"strconv"
@@ -178,6 +180,27 @@ func (t *relayTable) valid(tok string) bool {
 	return ok
 }
 
+// await reports whether tok belongs to an armed slot, or becomes one within
+// grace. It lets a relay leg whose ClientHello races armRelaySlot finish its
+// TLS handshake (see direct_quic.go GetConfigForClient) instead of being
+// refused and forced to redial.
+func (t *relayTable) await(tok string, grace time.Duration) bool {
+	if tok == "" {
+		return false
+	}
+	if t.valid(tok) {
+		return true
+	}
+	deadline := time.Now().Add(grace)
+	for time.Now().Before(deadline) {
+		time.Sleep(5 * time.Millisecond)
+		if t.valid(tok) {
+			return true
+		}
+	}
+	return false
+}
+
 // activeCount is the number of armed slots (a test aid).
 func (t *relayTable) activeCount() int {
 	t.mu.Lock()
@@ -229,6 +252,14 @@ func (t *relayTable) expire(s *relaySlot) {
 // expiry); the second writes both acks and runs the splice. R never inspects the
 // bytes, so the inner session stays end to end between the two peers.
 func (d *directLink) serveRelayLeg(slot *relaySlot, side relaySide, st *quic.Stream, conn *quic.Conn, flags byte) {
+	// Consume the leg-open marker: it is what put the stream on the wire (QUIC
+	// sends nothing for an opened-but-unwritten stream), and it must not reach
+	// the spliced session.
+	_ = st.SetDeadline(time.Now().Add(d.prefaceTimeout))
+	if err := proto.ReadRelayLegOpen(st); err != nil {
+		_ = st.Close()
+		return
+	}
 	_ = st.SetDeadline(time.Time{})
 	leg := &relayLeg{c: &quicStreamConn{Stream: st, conn: conn}, conn: conn, flags: flags}
 	partner, second, ok := slot.attach(side, leg)
@@ -329,10 +360,13 @@ func (d *directLink) spliceRelay(x, y *relayLeg) {
 
 // dialRelay runs the target node's side of a relayed pairing (B): it races R's
 // candidates (host and srflx, so a co-located sandbox or VM reaches R over host
-// routing even behind a symmetric NAT) with a QUIC dial pinned to R's host key,
-// presents the pairing token, and hands the first leg that completes the preface
-// to the inner SSH server — so a relayed session inherits ET resume and setKeys
-// revocation. Losing dials are cancelled and closed.
+// routing even behind a symmetric NAT) with a rung-3 QUIC dial pinned to R's
+// host key, presenting the pairing token and B's flags in the TLS handshake
+// (no stream preface), and hands the winning leg to the inner SSH server after
+// reading R's DirectAck (which carries the caller's flags) — so a relayed
+// session inherits ET resume and setKeys revocation. A per-R session-ticket
+// cache resumes a repeat pairing in 0-RTT; losing dials are cancelled and
+// closed.
 func (d *directLink) dialRelay(ctrl proto.RelayControl) {
 	hostPub, err := parseEd25519HostKey(ctrl.RelayHostKey)
 	if err != nil || ctrl.Token == "" {
@@ -362,6 +396,12 @@ func (d *directLink) dialRelay(ctrl proto.RelayControl) {
 	// splice at the QUIC idle timeout.
 	qconf := quicConfig()
 
+	// B's leg is rung 3 (tunn-direct/3): the token and B's direct flags ride the
+	// TLS handshake, so there is no WriteDirectHello. A per-R session-ticket
+	// cache lets a repeat pairing resume in 0-RTT.
+	tlsx := directClientTLS3(hostPub, ctrl.Token, proto.DirectFlagDiag, d.relayTicketCache(hostPub))
+	early := tlsx.ClientSessionCache != nil
+
 	// Spray the token at R's srflx candidates so R's NAT pinhole opens toward
 	// this node; best effort and bounded.
 	if srflx := filterSrflx(cands); len(srflx) > 0 {
@@ -369,7 +409,7 @@ func (d *directLink) dialRelay(ctrl proto.RelayControl) {
 	}
 
 	type winner struct {
-		c     *quicStreamConn
+		st    *quic.Stream
 		conn  *quic.Conn
 		flags byte
 	}
@@ -381,34 +421,37 @@ func (d *directLink) dialRelay(ctrl proto.RelayControl) {
 			if err != nil {
 				return
 			}
-			conn, err := d.quicTr.Dial(ctx, addr, directClientTLS(hostPub), qconf)
+			conn, err := d.dialRelayQUIC(ctx, addr, tlsx, qconf, early)
 			if err != nil {
 				return
 			}
 			// If another candidate wins and cancels ctx (or the node shuts
-			// down) while this one is blocked in the preface
-			// (OpenStreamSync / WriteDirectHello / ReadDirectAck), close conn
-			// immediately so a loser is not leaked for relayDialTimeout.
+			// down) while this one is blocked opening the stream or reading
+			// R's ack, close conn immediately so a loser is not leaked for
+			// relayDialTimeout.
 			stopCancel := context.AfterFunc(ctx, func() { _ = conn.CloseWithError(0, "") })
-			st, err := conn.OpenStreamSync(ctx)
+			st, conn, err := d.openRelayLeg(ctx, conn)
 			if err != nil {
 				stopCancel()
 				_ = conn.CloseWithError(0, "")
 				return
 			}
 			_ = st.SetDeadline(time.Now().Add(relayDialTimeout))
-			// B declares to R that it serves the diagnostic protocol (its own
-			// hello flags are copied into A's ack by R, so the caller learns
-			// the path supports diagnostics); it requests nothing itself, and
-			// learns the caller's intent from R's ack.
-			if err := proto.WriteDirectHello(st, ctrl.Token, proto.DirectFlagDiag); err != nil {
+			// Write the one-byte leg-open marker so R accepts the stream, then
+			// read R's DirectAck, which carries the OTHER leg's flags once both
+			// legs attach: B learns how the caller will speak the inner stream
+			// (resume magic or a diagnostic session) and routes it with no
+			// sniff.
+			if err := proto.WriteRelayLegOpen(st); err != nil {
 				stopCancel()
+				_ = st.Close()
 				_ = conn.CloseWithError(0, "")
 				return
 			}
 			peerFlags, err := proto.ReadDirectAck(st)
 			if err != nil {
 				stopCancel()
+				_ = st.Close()
 				_ = conn.CloseWithError(0, "")
 				return
 			}
@@ -423,9 +466,10 @@ func (d *directLink) dialRelay(ctrl proto.RelayControl) {
 					return
 				}
 				won = true
-				win <- winner{c: &quicStreamConn{Stream: st, conn: conn}, conn: conn, flags: peerFlags}
+				win <- winner{st: st, conn: conn, flags: peerFlags}
 			})
 			if !won {
+				_ = st.Close()
 				_ = conn.CloseWithError(0, "")
 			}
 		}(cand)
@@ -438,17 +482,82 @@ func (d *directLink) dialRelay(ctrl proto.RelayControl) {
 		return
 	}
 	cancel() // abort the losing dials (their AfterFunc closes each conn)
-	// The relay ack carried the caller's flags (R copies them from the
-	// caller's leg), so route straight to the right handler without a sniff: a
-	// diagnostic session to the diagnostic handler, a resumed session to the
-	// resume engine, else the raw inner sshd.
+	// The relay ack carried the caller's flags (R copies them from the caller's
+	// leg), so route straight to the right handler without a sniff: a diagnostic
+	// session to the diagnostic handler, a resumed session to the resume engine,
+	// else the raw inner sshd.
+	qc := &quicStreamConn{Stream: w.st, conn: w.conn}
 	switch {
 	case w.flags&proto.DirectFlagDiag != 0:
-		d.srv.serveDiag(w.c)
+		d.srv.serveDiag(qc)
 	case w.flags&proto.DirectFlagResume != 0:
-		d.srv.serveResume(w.c, d.srv.resume)
+		d.srv.serveResume(qc, d.srv.resume)
 	default:
-		d.srv.serveConn(w.c)
+		d.srv.serveConn(qc)
 	}
 	_ = w.conn.CloseWithError(0, "")
+}
+
+// dialRelayQUIC opens one QUIC connection from B to R. When early is true (a
+// session-ticket cache is attached) it uses DialEarly so a cached ticket
+// resumes in 0-RTT; otherwise a plain 1-RTT dial.
+func (d *directLink) dialRelayQUIC(ctx context.Context, addr net.Addr, tlsx *tls.Config, qconf *quic.Config, early bool) (*quic.Conn, error) {
+	if early {
+		return d.quicTr.DialEarly(ctx, addr, tlsx, qconf)
+	}
+	return d.quicTr.Dial(ctx, addr, tlsx, qconf)
+}
+
+// openRelayLeg opens B's first bidirectional stream on a rung-3 peer-relay
+// connection. A 0-RTT dial returns before the handshake settles; if R rejected
+// the 0-RTT data (quic.Err0RTTRejected, a rotated/expired ticket) it falls back
+// to the connection's 1-RTT side via quic.Conn.NextConnection and opens the
+// stream there, so a stale ticket costs one extra RTT and never a failed
+// pairing.
+func (d *directLink) openRelayLeg(ctx context.Context, conn *quic.Conn) (*quic.Stream, *quic.Conn, error) {
+	open := func(c *quic.Conn) (*quic.Stream, error) {
+		sctx, cancel := context.WithTimeout(ctx, d.prefaceTimeout)
+		defer cancel()
+		return c.OpenStreamSync(sctx)
+	}
+	st, err := open(conn)
+	if errors.Is(err, quic.Err0RTTRejected) {
+		nc, nerr := conn.NextConnection(ctx)
+		if nerr != nil {
+			return nil, conn, nerr
+		}
+		conn = nc
+		st, err = open(conn)
+	}
+	if err != nil {
+		return nil, conn, err
+	}
+	return st, conn, nil
+}
+
+// relaySessionCache is a tls.ClientSessionCache bound to one relay R: it keeps
+// a single ClientSessionState and ignores the session key. The stdlib derives
+// that key from the ServerName, which carries a fresh one-time token every
+// pairing, so a stock keyed cache would never resume; binding the cache to R
+// (one per host key, see relayTicketCache) lets a repeat peer-relay leg resume
+// in 0-RTT. Put(nil) is ignored so a racing losing candidate cannot wipe the
+// ticket.
+type relaySessionCache struct {
+	mu sync.Mutex
+	cs *tls.ClientSessionState
+}
+
+func (c *relaySessionCache) Get(string) (*tls.ClientSessionState, bool) {
+	c.mu.Lock()
+	defer c.mu.Unlock()
+	return c.cs, c.cs != nil
+}
+
+func (c *relaySessionCache) Put(_ string, cs *tls.ClientSessionState) {
+	if cs == nil {
+		return
+	}
+	c.mu.Lock()
+	c.cs = cs
+	c.mu.Unlock()
 }
