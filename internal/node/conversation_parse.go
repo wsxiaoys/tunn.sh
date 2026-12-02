@@ -10,14 +10,23 @@ import (
 // ── conversation wire model ────────────────────────────────────────────────
 
 // convMessage is one conversation message as a client reads it: a clean text
-// body with every tool call already dropped. Thinking carries the harness's
-// optional reasoning text, kept apart so the UI can collapse it by default.
+// body with every tool call's detail already dropped. Thinking carries the
+// harness's optional reasoning text, kept apart so the UI can collapse it by
+// default. Tools names the tool calls that led to this step, one entry per
+// call in call order (a call the transcript writes twice counts once; a tool
+// called twice is listed twice), so the client can render a quiet
+// "Read ×2 · Bash ×1" row. Arguments and results never leave the node.
 type convMessage struct {
-	ID       string `json:"id"`
-	Role     string `json:"role"`
-	Text     string `json:"text"`
-	Thinking string `json:"thinking,omitempty"`
-	TS       int64  `json:"ts,omitempty"`
+	ID       string   `json:"id"`
+	Role     string   `json:"role"`
+	Text     string   `json:"text"`
+	Thinking string   `json:"thinking,omitempty"`
+	Tools    []string `json:"tools,omitempty"`
+	TS       int64    `json:"ts,omitempty"`
+
+	// toolIDs parallels Tools with each call's own id ("" when the harness
+	// names none); it is how a repeated call is recognised.
+	toolIDs []string
 }
 
 // convMessageLimit bounds one reset fetch: the most recent messages only.
@@ -175,7 +184,7 @@ func parseTranscript(harness string, data []byte) ([]convMessage, string) {
 		if m.Role == "user" && m.Text == "" {
 			continue // a tool_result-only or wrapper-only user turn
 		}
-		if m.Text == "" && m.Thinking == "" {
+		if m.Text == "" && m.Thinking == "" && len(m.Tools) == 0 {
 			continue
 		}
 		msgs = append(msgs, m)
@@ -183,23 +192,82 @@ func parseTranscript(harness string, data []byte) ([]convMessage, string) {
 	return coalesce(msgs), model
 }
 
-// coalesce folds consecutive assistant fragments into one message: a turn's
-// text is emitted either side of the tool calls that were dropped, and the
-// client should read it as a single reply.
+// coalesce splits a turn's assistant output at its steps. Every fragment that
+// carries body text is a message of its own, so "let me look", the tool calls,
+// and the answer that follows read as two bubbles — the way the harness's own
+// TUI shows them. A fragment with no body text (a codex reasoning record, a
+// pi thinking + toolCall record, a Claude tool_use record) is not a step by
+// itself: it folds forward into the next text-bearing fragment, whose
+// reasoning and tool calls it was, and that message keeps the first
+// fragment's id and timestamp. A text-less run with no text after it (the
+// read ends while the agent's tools are still running) stands alone.
 func coalesce(msgs []convMessage) []convMessage {
 	out := msgs[:0]
+	var pending *convMessage
 	for _, m := range msgs {
-		if n := len(out); n > 0 && out[n-1].Role == "assistant" && m.Role == "assistant" {
-			out[n-1].Text = joinText(out[n-1].Text, m.Text)
-			out[n-1].Thinking = joinText(out[n-1].Thinking, m.Thinking)
-			if out[n-1].TS == 0 {
-				out[n-1].TS = m.TS
+		switch {
+		case m.Role != "assistant":
+			if pending != nil {
+				out = append(out, *pending)
+				pending = nil
+			}
+		case m.Text == "":
+			if pending == nil {
+				p := m
+				pending = &p
+			} else {
+				*pending = mergeMessage(*pending, m)
 			}
 			continue
+		case pending != nil:
+			m = mergeMessage(*pending, m)
+			pending = nil
 		}
 		out = append(out, m)
 	}
+	if pending != nil {
+		out = append(out, *pending)
+	}
 	return out
+}
+
+// mergeMessage folds fragment b into a: text and thinking join, tool calls
+// append in order (a call whose id a already lists is not counted again), and
+// a keeps its id and, when it has one, its timestamp.
+func mergeMessage(a, b convMessage) convMessage {
+	a.Text = joinText(a.Text, b.Text)
+	a.Thinking = joinText(a.Thinking, b.Thinking)
+	if a.TS == 0 {
+		a.TS = b.TS
+	}
+	tools := append([]string(nil), a.Tools...)
+	ids := append([]string(nil), a.toolIDs...)
+	for i, name := range b.Tools {
+		id := ""
+		if i < len(b.toolIDs) {
+			id = b.toolIDs[i]
+		}
+		tools, ids = addTool(tools, ids, name, id)
+	}
+	a.Tools, a.toolIDs = tools, ids
+	return a
+}
+
+// addTool appends one tool call's name unless the call's (non-empty) id is
+// already listed: a call is counted once however often it is written.
+func addTool(tools, ids []string, name, id string) ([]string, []string) {
+	name = strings.TrimSpace(name)
+	if name == "" {
+		return tools, ids
+	}
+	if id != "" {
+		for _, have := range ids {
+			if have == id {
+				return tools, ids
+			}
+		}
+	}
+	return append(tools, name), append(ids, id)
 }
 
 func joinText(a, b string) string {
@@ -215,12 +283,18 @@ func joinText(a, b string) string {
 // ── content blocks ─────────────────────────────────────────────────────────
 
 // contentBlock is one entry of a rich content array. Every harness spells the
-// text and thinking fields the same way; tool calls carry neither and are
-// dropped by construction.
+// text and thinking fields the same way; a tool call contributes only its
+// name (and its id, so it counts once), never its arguments or result.
 type contentBlock struct {
 	Type     string `json:"type"`
 	Text     string `json:"text"`
 	Thinking string `json:"thinking"`
+	// A tool call: Claude's tool_use and Pi's toolCall name it name / id,
+	// OpenCode's tool part tool / callID.
+	Name   string `json:"name"`
+	ID     string `json:"id"`
+	Tool   string `json:"tool"`
+	CallID string `json:"callID"`
 	// Codex names the reasoning list "summary", each entry a summary_text.
 	Summary []struct {
 		Text string `json:"text"`
@@ -228,23 +302,28 @@ type contentBlock struct {
 }
 
 // contentText folds a message body — a bare string, or an array of blocks —
-// into its text and thinking parts. tool_use / tool_result blocks contribute
-// nothing, which is how tool calls disappear from the conversation.
-func contentText(raw json.RawMessage) (text, thinking string) {
+// into its text and thinking parts, plus the names (and ids) of the tool calls
+// it makes, in call order. A tool_result block and every call's arguments
+// contribute nothing, which is how tool detail stays out of the conversation.
+func contentText(raw json.RawMessage) (text, thinking string, tools, toolIDs []string) {
 	if len(raw) == 0 {
-		return "", ""
+		return "", "", nil, nil
 	}
 	var s string
 	if json.Unmarshal(raw, &s) == nil {
-		return strings.TrimSpace(s), ""
+		return strings.TrimSpace(s), "", nil, nil
 	}
 	var blocks []contentBlock
 	if json.Unmarshal(raw, &blocks) != nil {
-		return "", ""
+		return "", "", nil, nil
 	}
 	var t, th []string
 	for _, b := range blocks {
 		switch b.Type {
+		case "tool_use", "toolCall", "tool_call", "function_call":
+			tools, toolIDs = addTool(tools, toolIDs, b.Name, b.ID)
+		case "tool":
+			tools, toolIDs = addTool(tools, toolIDs, firstNonEmpty(b.Tool, b.Name), firstNonEmpty(b.CallID, b.ID))
 		case "text", "input_text", "output_text":
 			if v := strings.TrimSpace(b.Text); v != "" {
 				t = append(t, v)
@@ -271,7 +350,16 @@ func contentText(raw json.RawMessage) (text, thinking string) {
 			}
 		}
 	}
-	return strings.Join(t, "\n\n"), strings.Join(th, "\n\n")
+	return strings.Join(t, "\n\n"), strings.Join(th, "\n\n"), tools, toolIDs
+}
+
+// assistantTools keeps a record's tool calls only on an assistant message: a
+// user turn's body never names a call the agent made.
+func assistantTools(role string, tools, ids []string) ([]string, []string) {
+	if role != "assistant" {
+		return nil, nil
+	}
+	return tools, ids
 }
 
 // ── per-harness line parsers ───────────────────────────────────────────────
@@ -306,13 +394,16 @@ func parseClaudeLine(line string) (convMessage, string, bool) {
 	if role != "user" && role != "assistant" {
 		return convMessage{}, "", false
 	}
-	text, thinking := contentText(l.Message.Content)
+	text, thinking, tools, ids := contentText(l.Message.Content)
+	tools, ids = assistantTools(role, tools, ids)
 	return convMessage{
 		ID:       firstNonEmpty(l.UUID, hashID(line)),
 		Role:     role,
 		Text:     text,
 		Thinking: thinking,
+		Tools:    tools,
 		TS:       parseTS(l.Timestamp),
+		toolIDs:  ids,
 	}, l.Message.Model, true
 }
 
@@ -330,6 +421,9 @@ type codexLine struct {
 		Model   string            `json:"model"`
 		ID      string            `json:"id"`
 		Meta    map[string]string `json:"-"`
+		// A function_call / custom_tool_call's tool name and call id.
+		Name   string `json:"name"`
+		CallID string `json:"call_id"`
 	} `json:"payload"`
 }
 
@@ -350,7 +444,7 @@ func parseCodexLine(line string) (convMessage, string, bool) {
 		if p.Role != "user" && p.Role != "assistant" {
 			return convMessage{}, "", false
 		}
-		text, thinking := contentText(p.Content)
+		text, thinking, _, _ := contentText(p.Content)
 		return convMessage{
 			ID:       firstNonEmpty(p.ID, hashID(line)),
 			Role:     p.Role,
@@ -358,8 +452,26 @@ func parseCodexLine(line string) (convMessage, string, bool) {
 			Thinking: thinking,
 			TS:       parseTS(l.Timestamp),
 		}, "", true
+	case "function_call", "custom_tool_call", "local_shell_call":
+		// Codex writes each tool call as a record of its own: only its name
+		// reaches the client, and coalesce folds it into the step it led to.
+		name := p.Name
+		if name == "" && pt == "local_shell_call" {
+			name = "shell"
+		}
+		tools, ids := addTool(nil, nil, name, firstNonEmpty(p.CallID, p.ID))
+		if len(tools) == 0 {
+			return convMessage{}, "", false
+		}
+		return convMessage{
+			ID:      firstNonEmpty(p.ID, hashID(line)),
+			Role:    "assistant",
+			Tools:   tools,
+			TS:      parseTS(l.Timestamp),
+			toolIDs: ids,
+		}, "", true
 	case "reasoning":
-		_, thinking := contentText(p.Summary)
+		_, thinking, _, _ := contentText(p.Summary)
 		if thinking == "" {
 			return convMessage{}, "", false
 		}
@@ -413,13 +525,16 @@ func parsePiLine(line string) (convMessage, string, bool) {
 	if role != "user" && role != "assistant" {
 		return convMessage{}, "", false
 	}
-	text, thinking := contentText(body)
+	text, thinking, tools, ids := contentText(body)
+	tools, ids = assistantTools(role, tools, ids)
 	return convMessage{
 		ID:       hashID(line),
 		Role:     role,
 		Text:     text,
 		Thinking: thinking,
+		Tools:    tools,
 		TS:       parseTS(l.Timestamp),
+		toolIDs:  ids,
 	}, model, true
 }
 
@@ -438,18 +553,21 @@ func opencodeRows(data []byte) ([]convMessage, string) {
 			continue
 		}
 		body := firstRaw(row, "content", "text", "body", "parts")
-		text, thinking := contentText(body)
+		text, thinking, tools, ids := contentText(body)
+		tools, ids = assistantTools(role, tools, ids)
 		m := convMessage{
 			ID:       firstNonEmpty(rawString(row, "id"), hashID(string(body))),
 			Role:     role,
 			Text:     text,
 			Thinking: thinking,
+			Tools:    tools,
 			TS:       rawTS(row, "time_created", "ts", "time", "created"),
+			toolIDs:  ids,
 		}
 		if s := rawString(row, "model"); s != "" {
 			model = s
 		}
-		if m.Text == "" && m.Thinking == "" {
+		if m.Text == "" && m.Thinking == "" && len(m.Tools) == 0 {
 			continue
 		}
 		msgs = append(msgs, m)

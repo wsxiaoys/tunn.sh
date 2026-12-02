@@ -1,4 +1,5 @@
 import 'dart:async';
+import 'dart:io';
 
 import 'package:conduit/core/theme/app_palette.dart';
 import 'package:conduit/core/theme/terminal_appearance.dart';
@@ -53,6 +54,26 @@ const _m3 = ConversationMessage(
   role: ConversationRole.assistant,
   text: 'All green.',
 );
+
+/// One multi-step turn as the node now sends it: a step per text-bearing
+/// fragment, each carrying the tool calls that led to it.
+const _step1 = ConversationMessage(
+  id: 's1',
+  role: ConversationRole.assistant,
+  text: 'Let me check the parser.',
+  tools: ['Read'],
+);
+const _step2 = ConversationMessage(
+  id: 's2',
+  role: ConversationRole.assistant,
+  text: 'Found it: the cursor never rewinds.',
+  thinking: 'The loop re-reads the same offset.',
+  tools: ['Read', 'Bash', 'Read'],
+);
+
+/// Goldens are rendered on Linux (the host the gate runs on); other hosts
+/// rasterise text differently, so they skip the pixel comparison.
+final bool _goldenHost = Platform.isLinux;
 
 const _blocked = AgentStatus(
   state: AgentState.blocked,
@@ -248,7 +269,7 @@ void main() {
   });
 
   group('conversation view', () {
-    testWidgets('renders user / assistant prose, collapsed thought', (
+    testWidgets('renders user / assistant prose, collapsed thinking', (
       tester,
     ) async {
       final session = _ChatSession()
@@ -281,7 +302,8 @@ void main() {
 
       // Thinking is collapsed to a one-line toggle.
       expect(find.byKey(conversationThinkingToggleKey('m2')), findsOneWidget);
-      expect(find.text('Thought'), findsOneWidget);
+      expect(find.text('Thinking'), findsOneWidget);
+      expect(find.text('Thought'), findsNothing);
       expect(find.byKey(conversationThinkingBodyKey('m2')), findsNothing);
       expect(find.text('Checked line 42...'), findsNothing);
 
@@ -295,6 +317,100 @@ void main() {
       expect(tester.takeException(), isNull);
       await finish(tester, workspace);
     });
+
+    testWidgets('a multi-step turn: one bubble per step, a quiet tool row', (
+      tester,
+    ) async {
+      final session = _ChatSession()
+        ..harness = 'claude'
+        ..conversation = [_m1, _step1, _step2, _m3];
+      final (workspace, _) = await pumpPage(tester, session);
+      await openChat(tester);
+
+      // Each step is its own bubble, in order.
+      final first = tester.getRect(find.byKey(conversationMessageKey('s1')));
+      final second = tester.getRect(find.byKey(conversationMessageKey('s2')));
+      expect(second.top, greaterThan(first.bottom));
+
+      // The tool row reads by count, sits above its step's prose, and is
+      // muted monospace at a small size.
+      expect(find.text('Read ×1'), findsOneWidget);
+      expect(find.text('Read ×2 · Bash ×1'), findsOneWidget);
+      final row = find.byKey(conversationToolRowKey('s2'));
+      expect(tester.getRect(row).bottom, lessThanOrEqualTo(second.top));
+      final rowText = tester.widget<Text>(
+        find.descendant(of: row, matching: find.byType(Text)),
+      );
+      expect(rowText.style!.fontSize, lessThan(13));
+      expect(rowText.style!.fontFamily, isNotNull);
+      final brightness = Theme.of(tester.element(row)).brightness;
+      expect(
+        rowText.style!.color,
+        AppPalette.catppuccin.mutedForegroundFor(brightness),
+      );
+
+      // A step with no tools has no row at all, and neither does a user
+      // prompt.
+      expect(find.byKey(conversationToolRowKey('m3')), findsNothing);
+      expect(find.byKey(conversationToolRowKey('m1')), findsNothing);
+
+      // Only the step that carries reasoning has a Thinking toggle.
+      expect(find.text('Thinking'), findsOneWidget);
+      expect(find.byKey(conversationThinkingToggleKey('s2')), findsOneWidget);
+      expect(tester.takeException(), isNull);
+      await finish(tester, workspace);
+    });
+
+    testWidgets('a step whose tools are still running shows the row alone', (
+      tester,
+    ) async {
+      final session = _ChatSession()
+        ..harness = 'claude'
+        ..conversation = [
+          _m1,
+          const ConversationMessage(
+            id: 'r1',
+            role: ConversationRole.assistant,
+            text: '',
+            tools: ['Bash'],
+          ),
+        ];
+      final (workspace, _) = await pumpPage(tester, session);
+      await openChat(tester);
+      expect(find.byKey(conversationToolRowKey('r1')), findsOneWidget);
+      expect(find.text('Bash ×1'), findsOneWidget);
+      // No empty prose bubble under it.
+      expect(find.byKey(conversationMessageKey('r1')), findsNothing);
+      expect(tester.takeException(), isNull);
+      await finish(tester, workspace);
+    });
+
+    testWidgets('golden: split steps with tool rows and the Thinking label', (
+      tester,
+    ) async {
+      final session = _ChatSession()
+        ..harness = 'claude'
+        ..conversation = [_m1, _step1, _step2];
+      final (workspace, _) = await pumpPage(tester, session);
+      await openChat(tester);
+      await expectLater(
+        find.byKey(terminalConversationViewKey),
+        matchesGoldenFile('goldens/conversation_steps.png'),
+      );
+      // Expanded, the reasoning sits under the label.
+      await tester.tap(find.byKey(conversationThinkingToggleKey('s2')));
+      await tester.pump(const Duration(milliseconds: 300));
+      await tester.pump(const Duration(milliseconds: 300));
+      expect(
+        tester.getSize(find.byKey(conversationThinkingBodyKey('s2'))).height,
+        greaterThan(10),
+      );
+      await expectLater(
+        find.byKey(terminalConversationViewKey),
+        matchesGoldenFile('goldens/conversation_steps_thinking_open.png'),
+      );
+      await finish(tester, workspace);
+    }, skip: !_goldenHost);
 
     testWidgets('polls incrementally with the cursor and merges by id', (
       tester,
@@ -332,10 +448,7 @@ void main() {
       expect(find.byKey(conversationWorkingKey), findsOneWidget);
       // It lives in the composer's note row, above the field.
       expect(
-        find.descendant(
-          of: note,
-          matching: find.byKey(conversationWorkingKey),
-        ),
+        find.descendant(of: note, matching: find.byKey(conversationWorkingKey)),
         findsOneWidget,
       );
       final working = tester.getRect(find.byKey(conversationWorkingKey));
@@ -546,10 +659,7 @@ void main() {
       // It leads the key bar; the header no longer carries it or a
       // keyboard-hide glyph.
       expect(
-        find.descendant(
-          of: find.byType(TerminalHeader),
-          matching: button,
-        ),
+        find.descendant(of: find.byType(TerminalHeader), matching: button),
         findsNothing,
       );
       expect(find.byIcon(Icons.keyboard_hide_rounded), findsNothing);
@@ -566,7 +676,12 @@ void main() {
       final session = _ChatSession()
         ..muxer = 'herdr'
         ..tabs = const [
-          TerminalTab(id: 'a', title: 'agents', active: true, harness: 'claude'),
+          TerminalTab(
+            id: 'a',
+            title: 'agents',
+            active: true,
+            harness: 'claude',
+          ),
           TerminalTab(id: 'b', title: 'shell'),
         ]
         ..conversation = [_m1];
@@ -582,7 +697,9 @@ void main() {
       expect(composerButton, findsOneWidget);
       // To the left of the message field, with a comfortable gap.
       final buttonRect = tester.getRect(composerButton);
-      final fieldRect = tester.getRect(find.byKey(conversationComposerFieldKey));
+      final fieldRect = tester.getRect(
+        find.byKey(conversationComposerFieldKey),
+      );
       expect(buttonRect.right, lessThanOrEqualTo(fieldRect.left));
       expect(fieldRect.left - buttonRect.right, greaterThanOrEqualTo(6));
       // A 36pt keycap, centred on the one-line field rather than hugging the

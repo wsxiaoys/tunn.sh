@@ -105,6 +105,33 @@ void main() {
       );
     });
 
+    test('reads a step\'s tool names and summarises them by count', () {
+      final message = ConversationMessage.fromJson(
+        jsonDecode(
+          '{"id":"a","role":"assistant","text":"Found it.",'
+          '"tools":["Read","Bash","Read"," ",7,"Edit"]}',
+        ),
+      )!;
+      expect(message.tools, ['Read', 'Bash', 'Read', 'Edit']);
+      expect(message.toolSummary, 'Read ×2 · Bash ×1 · Edit ×1');
+      // Absent or malformed: no tools, and no summary.
+      final bare = ConversationMessage.fromJson(
+        jsonDecode('{"id":"b","role":"assistant","text":"x","tools":"Read"}'),
+      )!;
+      expect(bare.tools, isEmpty);
+      expect(bare.toolSummary, isEmpty);
+      // Tools take part in equality, so a poll that adds one re-renders.
+      expect(
+        message ==
+            const ConversationMessage(
+              id: 'a',
+              role: ConversationRole.assistant,
+              text: 'Found it.',
+            ),
+        isFalse,
+      );
+    });
+
     test('available:false (or absent) is unavailable', () {
       expect(
         ConversationSnapshot.fromJson(const {'available': false}),
