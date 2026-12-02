@@ -19,18 +19,21 @@ class FakeTunnDialBackend implements TunnDialBackend {
     this.reply, {
     this.statusReply = '{"state":"pending"}',
     this.netcheckReply = '{}',
+    this.pingReply = '{}',
     this.roomInfoReply = '{"output":"{\\"room\\":\\"r\\"}"}',
   });
 
   final String reply;
   String statusReply;
   final String netcheckReply;
+  String pingReply;
   String roomInfoReply;
   final starts = <Map<String, String>>[];
   final stops = <String>[];
   final statuses = <String>[];
   final netchecks = <String>[];
   final roomInfos = <Map<String, String>>[];
+  final pings = <Map<String, String>>[];
   final resets = <int>[];
 
   @override
@@ -82,6 +85,24 @@ class FakeTunnDialBackend implements TunnDialBackend {
       'relayHostKey': relayHostKey,
     });
     return roomInfoReply;
+  }
+
+  @override
+  String ping({
+    required String relay,
+    required String target,
+    required String user,
+    required String keyPem,
+    required String relayHostKey,
+  }) {
+    pings.add({
+      'relay': relay,
+      'target': target,
+      'user': user,
+      'keyPem': keyPem,
+      'relayHostKey': relayHostKey,
+    });
+    return pingReply;
   }
 
   @override
@@ -476,6 +497,31 @@ void main() {
       );
 
       expect(await factory.tunnDialForTesting(node), isNull);
+    });
+  });
+
+  group('TunnDialBackend ping', () {
+    test('forwards the five arguments and returns the engine reply', () {
+      final backend = FakeTunnDialBackend(
+        '{"addr":"127.0.0.1:1"}',
+        pingReply:
+            '{"target":"tunn.sh+gpu","routes":[],"verdict":"all routes ok"}',
+      );
+      final reply = backend.ping(
+        relay: 'tunn.sh',
+        target: 'tunn.sh+gpu',
+        user: 'tunn.sh',
+        keyPem: 'KEY',
+        relayHostKey: 'ssh-ed25519 AAAA',
+      );
+      expect(reply, contains('"verdict":"all routes ok"'));
+      expect(backend.pings.single, {
+        'relay': 'tunn.sh',
+        'target': 'tunn.sh+gpu',
+        'user': 'tunn.sh',
+        'keyPem': 'KEY',
+        'relayHostKey': 'ssh-ed25519 AAAA',
+      });
     });
   });
 

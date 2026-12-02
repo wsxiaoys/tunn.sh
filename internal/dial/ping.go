@@ -86,9 +86,10 @@ type PingConfig struct {
 	// leaves it empty. See ticketcache.go.
 	TicketCachePath string
 
-	// transport overrides the relay-side transport (a test seam). Nil selects
+	// Transport overrides the relay-side transport (a test seam, and how the
+	// embedded libtunn C API injects its in-process RelayClient). Nil selects
 	// the desktop stock-ssh transport.
-	transport RelayTransport
+	Transport RelayTransport
 	// newSocket overrides the caller's UDP socket (a test seam).
 	newSocket func() (net.PacketConn, error)
 }
@@ -143,7 +144,7 @@ func Ping(ctx context.Context, cfg PingConfig) (PingResult, error) {
 		cfg.Count = 5
 	}
 	res := PingResult{Target: cfg.Target}
-	tr := cfg.transport
+	tr := cfg.Transport
 	if tr == nil {
 		cli := &sshCLI{sshCmd: cfg.sshCmd(), relay: cfg.Relay, target: cfg.Target, port: "22"}
 		// The ping diagnostics reuse the persistent signal stream exactly as

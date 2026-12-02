@@ -70,7 +70,7 @@ slices="$slices -library $work/device/libtunn.a -headers $work/device-headers"
 # see the header comment. Check the definitions here, where the archive is still
 # at hand: a weaker check than scripts/release-ios.sh's on the finished binary,
 # which is the gate that refuses an upload.
-want_symbols="tunn_dial_start tunn_dial_stop tunn_dial_status tunn_dial_free tunn_netcheck tunn_room_info tunn_relay_reset tunn_socks_start tunn_socks_update_nodes tunn_socks_reset tunn_socks_stop"
+want_symbols="tunn_dial_start tunn_dial_stop tunn_dial_status tunn_dial_free tunn_netcheck tunn_ping tunn_room_info tunn_relay_reset tunn_socks_start tunn_socks_update_nodes tunn_socks_reset tunn_socks_stop"
 defined=$(nm -gU "$work/device/libtunn.a")
 missing=""
 for sym in $want_symbols; do
@@ -80,7 +80,7 @@ if [ -n "$missing" ]; then
 	echo "build_tunn_dial_ios: $work/device/libtunn.a does not define:$missing" >&2
 	exit 1
 fi
-echo "checked: $work/device/libtunn.a defines all eleven tunn_* symbols"
+echo "checked: $work/device/libtunn.a defines all twelve tunn_* symbols"
 
 # The simulator slice is best-effort: it needs the iPhoneSimulator SDK, which a
 # device-only Xcode install may lack. It is fat (arm64 + x86_64) because

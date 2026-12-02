@@ -178,6 +178,27 @@ func TestRoomInfoFailures(t *testing.T) {
 	}
 }
 
+// TestPingFailures: ping returns a JSON {"error":...} for an empty target, a
+// bad key, a bad host key and an unreachable relay, never a nil string and
+// never a panic.
+func TestPingFailures(t *testing.T) {
+	// RTT-only diagnostics do not need a STUN mapping: keep the run off the
+	// network so an unreachable-relay case fails on the dial alone.
+	t.Setenv("TUNN_STUN", "off")
+	key, _ := testKeyPEM(t)
+	cases := map[string]string{
+		"empty target": pingNode("127.0.0.1:2222", "", "tunn", key, ""),
+		"bad key":      pingNode("127.0.0.1:2222", "gpu", "tunn", "not a key", ""),
+		"bad host key": pingNode("127.0.0.1:2222", "gpu", "tunn", key, "not a host key"),
+		"unreachable":  pingNode("127.0.0.1:1", "gpu", "tunn", key, ""),
+	}
+	for name, out := range cases {
+		if decodeReply(t, out)["error"] == nil {
+			t.Fatalf("%s = %s, want an error", name, out)
+		}
+	}
+}
+
 // TestRelayResetReply: dropping the pool always answers {"ok":true}, whether or
 // not anything was pooled.
 func TestRelayResetReply(t *testing.T) {

@@ -80,6 +80,30 @@ func tunn_netcheck(cRelay *C.char) *C.char {
 	return C.CString(string(b))
 }
 
+// tunn_ping runs `tunn ping` — the four-route RTT diagnostic (LAN direct, WAN
+// hole punch, in-room Peer Relay, and the relay) — over the embedded in-process
+// relay transport and returns the PingResult as JSON:
+//
+//	{"target":"tunn.sh+gpu","routes":[...],"verdict":"..."}   on success
+//	{"error":"..."}                                           on failure
+//
+// Unlike the desktop `tunn ping`, it does not exec ssh: it drives the shared
+// in-process dial.RelayClient over the relay connection pool, so it works in the
+// iOS sandbox where no ssh binary exists. It is BLOCKING (up to ~25s), so the
+// caller must run it off its UI thread (a background isolate on the Dart side).
+// keyPEM is the caller's OpenSSH/PEM Ed25519 private key; relayHostKey is the
+// relay's public key in authorized_keys form (the pin), or "" to accept any
+// (not for production). The caller owns the returned string and frees it with
+// tunn_dial_free.
+//
+//export tunn_ping
+func tunn_ping(cRelay, cTarget, cUser, cKey, cHostKey *C.char) *C.char {
+	return C.CString(pingNode(
+		C.GoString(cRelay), C.GoString(cTarget), C.GoString(cUser),
+		C.GoString(cKey), C.GoString(cHostKey),
+	))
+}
+
 // tunn_socks_start starts an in-process SOCKS5 proxy for one room and returns
 // its loopback address together with the per-start credentials the browser must
 // present (RFC 1929):
@@ -142,8 +166,8 @@ func tunn_socks_stop(cAddr *C.char) {
 	socksStop(C.GoString(cAddr))
 }
 
-// tunn_dial_free releases a string returned by tunn_dial_start, tunn_netcheck
-// or any tunn_socks_* call.
+// tunn_dial_free releases a string returned by tunn_dial_start, tunn_netcheck,
+// tunn_ping or any tunn_socks_* call.
 //
 //export tunn_dial_free
 func tunn_dial_free(c *C.char) {
