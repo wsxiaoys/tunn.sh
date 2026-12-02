@@ -1,6 +1,7 @@
 package mesh
 
 import (
+	"bytes"
 	"context"
 	"encoding/json"
 	"log"
@@ -77,23 +78,37 @@ func (d *redisDirectory) peers(roomID string) []relayPeer {
 	return out
 }
 
-// nodeOnline records another edge's registration of node key, unless the
-// view or this edge already has a newer one (an event still in flight when
-// the node reconnected here); it reports whether the view changed.
+// nodeOnline records another edge's registration (or refresh) of node key,
+// unless the view or this edge already has a strictly newer one (an event
+// still in flight when the node reconnected here); it reports whether the
+// view changed. The same epoch is a refresh of the registration — a live
+// candidates update, which the holding edge republishes — and updates the
+// entry in place.
 func (d *redisDirectory) nodeOnline(key string, l nodeLease) bool {
 	if !d.shows(l) {
 		return false
 	}
 	d.mu.Lock()
 	defer d.mu.Unlock()
-	if cur, ok := d.presence[key]; ok && cur.Epoch >= l.Epoch {
+	if cur, ok := d.presence[key]; ok && cur.Epoch > l.Epoch {
 		return false
 	}
-	if h, ok := d.held[key]; ok && h.epoch >= l.Epoch {
+	if h, ok := d.held[key]; ok && h.epoch > l.Epoch {
+		return false
+	}
+	if cur, ok := d.presence[key]; ok && cur.Epoch == l.Epoch && leasesEqual(cur, l) {
 		return false
 	}
 	d.presence[key] = l
 	return true
+}
+
+// leasesEqual reports whether a and b describe the same registration state,
+// so a re-delivered refresh does not count as a view change.
+func leasesEqual(a, b nodeLease) bool {
+	x, _ := json.Marshal(a)
+	y, _ := json.Marshal(b)
+	return bytes.Equal(x, y)
 }
 
 // forget drops node key from the view if its entry is the registration upTo
@@ -110,11 +125,13 @@ func (d *redisDirectory) forget(key string, upTo epoch) bool {
 	return false
 }
 
-// clearPresence empties the view: from a lost subscription until the next
-// resync, the other edges' nodes read offline here.
+// clearPresence empties the view and takes it out of service: from a lost
+// subscription until the next resync, the other edges' nodes read offline
+// here, and holder falls back to Redis rather than serving a stale entry.
 func (d *redisDirectory) clearPresence() {
 	d.mu.Lock()
 	d.presence = map[string]nodeLease{}
+	d.live = false
 	d.mu.Unlock()
 }
 
@@ -135,7 +152,7 @@ func (d *redisDirectory) resyncPresence() {
 		d.clearPresence()
 		return
 	}
-	d.applyPresence(view)
+	d.applyPresence(view, true)
 	log.Printf("mesh: presence: %d node(s) held by other edges", len(view))
 }
 
@@ -169,13 +186,19 @@ func (d *redisDirectory) periodicResyncPresence() {
 		log.Printf("mesh: redis: presence resync: %v (keeping the current view until the next resync)", err)
 		return
 	}
-	d.applyPresence(view)
+	d.applyPresence(view, false)
 }
 
-// applyPresence replaces the view with view.
-func (d *redisDirectory) applyPresence(view map[string]nodeLease) {
+// applyPresence replaces the view with view. live marks the view usable for
+// holder's RAM shortcut — a subscribe-time resync sets it; a periodic rebuild
+// leaves the shortcut as it is, so a timer tick while unsubscribed cannot
+// quietly put a stale view back in service.
+func (d *redisDirectory) applyPresence(view map[string]nodeLease, live bool) {
 	d.mu.Lock()
 	d.presence = view
+	if live {
+		d.live = true
+	}
 	d.mu.Unlock()
 }
 

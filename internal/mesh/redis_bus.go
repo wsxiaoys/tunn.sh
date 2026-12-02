@@ -3,10 +3,13 @@ package mesh
 import (
 	"context"
 	"encoding/json"
+	"fmt"
 	"log"
 	"time"
 
 	"github.com/redis/go-redis/v9"
+
+	"tunn.sh/internal/redisretry"
 )
 
 // ── event bus ──────────────────────────────────────────────────────────────
@@ -21,6 +24,16 @@ type redisBus struct {
 	c      *redis.Client
 	edgeID string
 
+	// pingInterval is how often, while subscribed, the bus sends a pubsub
+	// PING, and pingTimeout how long it waits for the PONG; a PING not
+	// answered in time (or a failed read) means the subscription is gone.
+	// Both are captured from the package defaults (pubsubPingInterval /
+	// pubsubPingTimeout) when the bus is built; a zero interval disables the
+	// watchdog. It is what bounds the detection of a silently blackholed
+	// Redis to seconds, rather than the ~45 s the TCP keepalive would take.
+	pingInterval time.Duration
+	pingTimeout  time.Duration
+
 	// Reactions to other edges' messages, set before run.
 	onRoomChanged func(roomID string, rev uint64, closed bool)
 	onKick        func(key string, olderThan epoch)
@@ -34,8 +47,15 @@ type redisBus struct {
 	onUnsubscribed func()
 }
 
+// The pubsub watchdog's defaults. It is a test seam: captured when a bus is
+// built (newRedisBus).
+var (
+	pubsubPingInterval = 3 * time.Second
+	pubsubPingTimeout  = 2 * time.Second
+)
+
 func newRedisBus(c *redis.Client, edgeID string) *redisBus {
-	return &redisBus{c: c, edgeID: edgeID}
+	return &redisBus{c: c, edgeID: edgeID, pingInterval: pubsubPingInterval, pingTimeout: pubsubPingTimeout}
 }
 
 // handle reacts to one message from tunn:events.
@@ -72,36 +92,21 @@ func (b *redisBus) handle(payload string) {
 }
 
 // run subscribes to tunn:events and handles its messages until ctx is done.
-// A failed subscription is logged and retried with exponential backoff and
-// full jitter (resubscribePolicy), so a Redis outage does not have every edge
-// resubscribe on the same schedule; a run that lasts the policy's whole window
-// is logged as the edge being off the mesh. Every (re)subscribe resyncs.
+// A failed subscription (a read error, or a watchdog PING that went
+// unanswered) is logged and retried with exponential backoff and full jitter
+// (resubscribePolicy), so a Redis outage does not have every edge resubscribe
+// on the same schedule; a run that lasts the policy's whole window is logged
+// as the edge being off the mesh. Every (re)subscribe resyncs.
 func (b *redisBus) run(ctx context.Context) {
 	bo := resubscribePolicy.New()
 	for ctx.Err() == nil {
 		ps := b.c.Subscribe(ctx, redisEvents)
-		for {
-			msg, err := ps.Receive(ctx)
-			if err != nil {
-				if b.onUnsubscribed != nil {
-					b.onUnsubscribed()
-				}
-				if ctx.Err() == nil {
-					log.Printf("mesh: redis: events: %v", err)
-				}
-				break
+		if err := b.consume(ctx, ps, bo); err != nil {
+			if b.onUnsubscribed != nil {
+				b.onUnsubscribed()
 			}
-			switch msg := msg.(type) {
-			case *redis.Subscription:
-				if msg.Kind == "subscribe" {
-					bo.Reset()
-					if b.onResync != nil {
-						b.onResync()
-					}
-					b.publish()
-				}
-			case *redis.Message:
-				b.handle(msg.Payload)
+			if ctx.Err() == nil {
+				log.Printf("mesh: redis: events: %v", err)
 			}
 		}
 		_ = ps.Close()
@@ -114,6 +119,67 @@ func (b *redisBus) run(ctx context.Context) {
 		select {
 		case <-ctx.Done():
 		case <-time.After(wait):
+		}
+	}
+}
+
+// consume reads messages from ps until ctx is done or the subscription fails,
+// returning the failure (nil when ctx ended). While subscribed it owes the
+// connection a pubsub PING every pingInterval and requires the PONG back
+// within pingTimeout: a PING that goes unanswered — like any read error —
+// ends the subscription, so a silently blackholed Redis is noticed in seconds
+// instead of waiting out the TCP keepalive.
+func (b *redisBus) consume(ctx context.Context, ps *redis.PubSub, bo *redisretry.Backoff) error {
+	nextPing := time.Now().Add(b.pingInterval)
+	var pongDeadline time.Time
+	awaitingPong := false
+	for {
+		timeout := time.Duration(0) // 0 = block until a message (watchdog off)
+		if b.pingInterval > 0 {
+			deadline := nextPing
+			if awaitingPong {
+				deadline = pongDeadline
+			}
+			if timeout = time.Until(deadline); timeout <= 0 {
+				// The wait elapsed: owe the connection a PING, or, with one
+				// already owed, fail the subscription closed.
+				if awaitingPong {
+					return fmt.Errorf("pubsub ping: no PONG within %v", b.pingTimeout)
+				}
+				if err := ps.Ping(ctx); err != nil {
+					return fmt.Errorf("pubsub ping: %w", err)
+				}
+				awaitingPong = true
+				pongDeadline = time.Now().Add(b.pingTimeout)
+				continue
+			}
+		}
+		msg, err := ps.ReceiveTimeout(ctx, timeout)
+		if err != nil {
+			if timeout > 0 && ctx.Err() == nil {
+				// The read timed out (or the connection broke) mid-wait:
+				// expire the deadline so the next turn either PINGs or fails
+				// closed, rather than blocking on the same read again.
+				nextPing = time.Time{}
+				pongDeadline = time.Time{}
+				continue
+			}
+			return err
+		}
+		switch msg := msg.(type) {
+		case *redis.Subscription:
+			if msg.Kind == "subscribe" {
+				bo.Reset()
+				if b.onResync != nil {
+					b.onResync()
+				}
+				b.publish()
+			}
+		case *redis.Pong:
+			awaitingPong = false
+			nextPing = time.Now().Add(b.pingInterval)
+		case *redis.Message:
+			b.handle(msg.Payload)
 		}
 	}
 }

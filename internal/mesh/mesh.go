@@ -183,6 +183,11 @@ type Mesh struct {
 	// roomChanged is the hook OnRoomChanged registers; nil until then.
 	roomChanged atomic.Pointer[func(roomID string)]
 
+	// reconcile dispatches a peer's room.changed (reconcileRoom +
+	// notifyRoomChanged) off the event subscription's read goroutine; nil on
+	// a local (single-edge) mesh, which has no cross-edge events to apply.
+	reconcile *roomReconciler
+
 	mu      sync.Mutex
 	devices map[string]map[*deviceConn]bool // device key → open relay sockets
 	ssh     map[string]int                  // member key → open SSH connections

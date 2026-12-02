@@ -302,9 +302,10 @@ func TestSpliceStaleLease(t *testing.T) {
 	}
 }
 
-// B's re-check revalidates the room's revision: a caller
-// removed behind B's cache, with no event delivered, is denied by B although
-// B's RAM copy of the room still lists it.
+// B's re-check authorizes a splice from its live cache, which is served from
+// RAM: a caller removed on another edge is denied once the removal's
+// room.changed is applied on B — the eventual-consistency contract of a
+// RAM-served cache — rather than synchronously at the splice.
 func TestSpliceRecheckRevalidatesRevision(t *testing.T) {
 	f := newRedisFleet(t)
 	a, b := f.spliceEdge(t, "a"), f.spliceEdge(t, "b")
@@ -320,7 +321,7 @@ func TestSpliceRecheckRevalidatesRevision(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	st, err := a.m.Open(tg, proto.StreamSSH) // warms b's cache with ops
+	st, err := a.m.Open(tg, proto.StreamSSH) // warms both caches with ops
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -347,8 +348,24 @@ func TestSpliceRecheckRevalidatesRevision(t *testing.T) {
 	if cached, _, _ := b.m.Store.Room(f.room); !hasMember(cached, ops) {
 		t.Fatal("b's RAM copy already lost ops; the test needs it stale")
 	}
+	// b's live cache still lists the caller, so the splice is granted: the
+	// re-check reads its own RAM, with no Redis round trip.
+	st, err = a.m.Open(tg, proto.StreamSSH)
+	if err != nil {
+		t.Fatalf("splice before the revocation event reached b: %v; want it granted from b's RAM cache", err)
+	}
+	st.Close()
+
+	// Deliver the removal's room.changed: b's re-check now finds the caller
+	// gone and denies.
+	ev, _ := json.Marshal(meshEvent{Type: eventRoomChanged, Edge: "elsewhere", Room: f.room, Rev: room.Rev})
+	f.mr.Publish(redisEvents, string(ev))
+	waitFor(t, "b applies the revocation", func() bool {
+		cached, _, _ := b.m.Store.Room(f.room)
+		return !hasMember(cached, ops)
+	})
 	if _, err := a.m.Open(tg, proto.StreamSSH); !errors.Is(err, ErrDenied) {
-		t.Fatalf("splice for a removed caller: %v; want ErrDenied from b's re-check", err)
+		t.Fatalf("splice for a removed caller after its revocation event: %v; want ErrDenied from b's re-check", err)
 	}
 }
 
