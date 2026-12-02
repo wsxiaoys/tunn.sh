@@ -269,6 +269,17 @@ void main() {
       expect(terminal.linkAt(const CellOffset(0, 9999)), isNull);
       expect(terminal.linkAt(const CellOffset(9999, 0)), isNull);
     });
+
+    test('DECSC/DECRC carries an open hyperlink across a close', () {
+      // A shell that saves the cursor inside a link (`ESC 7`), closes it, and
+      // restores (`ESC 8`) keeps writing link cells: the hyperlink is part of
+      // the saved style, like the SGR attributes `saveCursor` already copies.
+      terminal.write('\x1b]8;;$pr\x1b\\\x1b7');
+      terminal.write('\x1b]8;;\x1b\\');
+      terminal.write('\x1b8#376\r\n');
+
+      expect(extractTerminalUrlAt(terminal, const CellOffset(2, 0)), pr);
+    });
   });
 
   group('isLoopbackUrl', () {
