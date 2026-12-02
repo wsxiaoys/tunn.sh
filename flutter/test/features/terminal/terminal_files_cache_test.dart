@@ -6,6 +6,7 @@ import 'package:conduit/features/terminal/domain/git_changes.dart';
 import 'package:conduit/features/terminal/domain/node_status.dart';
 import 'package:conduit/features/terminal/domain/ssh_session_aux.dart';
 import 'package:conduit/features/terminal/domain/ssh_terminal_session.dart';
+import 'package:conduit/features/terminal/domain/term_state.dart';
 import 'package:conduit/features/terminal/domain/tunn_dial.dart';
 import 'package:conduit/features/terminal/presentation/terminal_files_cache.dart';
 import 'package:conduit/features/terminal/presentation/terminal_session_controller.dart';
@@ -58,10 +59,14 @@ class _FakeAuxSession implements SshTerminalSession, SshSessionAux {
   }
 
   @override
-  Future<NodeStats?> fetchStats() async => null;
+  Future<TermState?> fetchState() async => TermState(cwd: cwdValue ?? '');
 
   @override
-  Future<String?> fetchCwd() async => cwdValue;
+  Future<TermState?> tabAction(
+    TerminalTabAction action, {
+    String? id,
+    String? workspace,
+  }) async => null;
 
   @override
   Future<ExecOutput> exec(
@@ -482,8 +487,7 @@ TerminalSessionController _controllerFor(
   return TerminalSessionController(
     host: buildHost('files'),
     repository: ImmediateTerminalRepository(session),
-    statsPollInterval: const Duration(seconds: 30),
-    cwdPollInterval: const Duration(milliseconds: 10),
+    statePollInterval: const Duration(milliseconds: 10),
     cpuWarmupDelay: const Duration(seconds: 30),
     prefetchDebounce: debounce,
   );

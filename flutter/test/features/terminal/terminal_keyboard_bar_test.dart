@@ -1,7 +1,5 @@
 import 'package:conduit/core/theme/app_palette.dart';
 import 'package:conduit/core/theme/terminal_appearance.dart';
-import 'package:conduit/features/room/domain/room_target.dart';
-import 'package:conduit/features/terminal/domain/terminal_muxer.dart';
 import 'package:conduit/features/terminal/presentation/terminal_keyboard_bar.dart';
 import 'package:conduit/features/terminal/presentation/terminal_session_controller.dart';
 import 'package:flutter/material.dart';
@@ -12,7 +10,7 @@ import '../../support/test_doubles.dart';
 
 void main() {
   /// Builds the bar the terminal page builds: the shipped default key set, at
-  /// phone width, with a herdr node so the muxer key is rendered too.
+  /// phone width.
   Widget buildBar(
     TerminalSessionController controller,
     FocusNode focusNode, {
@@ -26,14 +24,7 @@ void main() {
           palette: AppPalette.catppuccin,
           brightness: Brightness.dark,
           rows: rows,
-          globalSnippets: const [],
           fullscreen: false,
-          onToggleFullscreen: () {},
-          onEnterMuxerScrollMode: () {},
-          onExitMuxerScrollMode: () {},
-          muxer: TerminalMuxer.herdr,
-          muxerPrefixKey: MuxerPrefixKey.controlB,
-          muxerScrollMode: false,
         ),
       ),
     );
@@ -51,7 +42,7 @@ void main() {
   );
 
   testWidgets(
-    'the drawer opens as a single row that hides symbols and arrows',
+    'collapsed, the default bar is one edge-to-edge row of pure terminal keys',
     (tester) async {
       usePhoneViewport(tester);
       final session = TrackableTerminalSession();
@@ -65,25 +56,53 @@ void main() {
 
       await tester.pumpWidget(buildBar(controller, focusNode));
 
-      // A tap-and-scroll strip, one row tall.
+      // One row tall.
       final collapsedHeight = tester
           .getSize(find.byType(TerminalKeyboardBar))
           .height;
       expect(collapsedHeight, lessThan(terminalKeyboardRowHeightDefault + 10));
 
-      // The common keys are all reachable without opening the drawer.
-      for (final label in const ['Esc', 'Tab', '^C', 'Ctrl', 'Alt', 'Herdr']) {
-        expect(find.text(label), findsOneWidget, reason: label);
-      }
-
-      // Paste rides further along the collapsed strip: on a narrow phone it is
-      // cut by the dock's divider until the strip is scrolled.
-      await tester.scrollUntilVisible(
+      // Esc, Tab, ^C, Ctrl, Alt, Paste, Up, Down — in that order, laid out edge
+      // to edge on a 390pt phone with no scrolling.
+      final row = find.byKey(keyboardBarPrimaryRowKey);
+      expect(row, findsOneWidget);
+      expect(find.byType(Scrollable), findsNothing);
+      final order = [
+        find.text('Esc'),
+        find.text('Tab'),
+        find.text('^C'),
+        find.text('Ctrl'),
+        find.text('Alt'),
         find.byIcon(Icons.content_paste_rounded),
-        120,
-        scrollable: find.byType(Scrollable),
-      );
-      expect(find.byIcon(Icons.content_paste_rounded), findsOneWidget);
+        find.byIcon(Icons.keyboard_arrow_up_rounded),
+        find.byIcon(Icons.keyboard_arrow_down_rounded),
+      ];
+      var previousX = double.negativeInfinity;
+      for (final key in order) {
+        final inRow = find.descendant(of: row, matching: key);
+        expect(inRow, findsOneWidget, reason: '$key');
+        final x = tester.getCenter(inRow).dx;
+        expect(x, greaterThan(previousX), reason: '$key');
+        previousX = x;
+      }
+      final rowRect = tester.getRect(row);
+      final toggleRect = tester.getRect(find.byKey(keyboardBarToggleKey));
+      expect(rowRect.right, lessThanOrEqualTo(toggleRect.left));
+      expect(toggleRect.right, lessThanOrEqualTo(390));
+
+      // No app tools, no muxer chords, no ^D / ^Z / ^L in the strip.
+      for (final label in const ['^D', '^Z', '^L', 'Fn', 'Home', 'PgUp']) {
+        expect(find.text(label), findsNothing, reason: label);
+      }
+      for (final icon in const [
+        Icons.upload_file_rounded,
+        Icons.fullscreen_rounded,
+        Icons.snippet_folder_rounded,
+        Icons.keyboard_arrow_left_rounded,
+        Icons.keyboard_arrow_right_rounded,
+      ]) {
+        expect(find.byIcon(icon), findsNothing, reason: '$icon');
+      }
 
       // The shell symbols and the arrow pad stay behind the toggle.
       expect(find.byKey(keyboardBarSymbolsKey), findsNothing);
@@ -91,31 +110,9 @@ void main() {
       for (final label in const ['|', '~', '/', '-']) {
         expect(find.text(label), findsNothing, reason: label);
       }
-      expect(arrowIcon(Icons.keyboard_arrow_up_rounded), findsNothing);
-
-      // The strip is never masked as a whole; it softens into the dock through
-      // one short scrim confined to its trailing gutter, and the far-right
-      // toggle lives beside the strip rather than on top of it.
-      expect(find.byType(ShaderMask), findsNothing);
-      final stripRect = tester.getRect(find.byType(Scrollable));
-      final toggleRect = tester.getRect(find.byKey(keyboardBarToggleKey));
-      expect(toggleRect.left, greaterThanOrEqualTo(stripRect.right));
-      final fade = find.byKey(keyboardBarEdgeFadeKey);
-      expect(fade, findsOneWidget);
-      final fadeRect = tester.getRect(fade);
-      expect(fadeRect.right, stripRect.right);
-      expect(fadeRect.width, lessThanOrEqualTo(16));
-
-      // Once the strip is scrolled to its end, the last key sits fully clear of
-      // the scrim rather than washed out under it.
-      await tester.drag(find.byType(Scrollable), const Offset(-2000, 0));
-      await tester.pumpAndSettle();
-      final lastKey = tester.getRect(find.byIcon(Icons.fullscreen_rounded));
-      expect(lastKey.right, lessThanOrEqualTo(fadeRect.left));
 
       // The toggle is a plain, borderless up chevron, not a keycap and not the
       // cursor-arrow glyph.
-      expect(find.byKey(keyboardBarToggleKey), findsOneWidget);
       expect(find.byTooltip('Expand keys'), findsOneWidget);
       final toggleIcon = find.descendant(
         of: find.byKey(keyboardBarToggleKey),
@@ -132,6 +129,71 @@ void main() {
       );
     },
   );
+
+  testWidgets('a long custom layout falls back to the scrolling strip', (
+    tester,
+  ) async {
+    usePhoneViewport(tester);
+    final controller = TerminalSessionController(
+      host: buildHost('ovis-long'),
+      repository: ImmediateTerminalRepository(TrackableTerminalSession()),
+    );
+    addTearDown(controller.dispose);
+    final focusNode = FocusNode();
+    addTearDown(focusNode.dispose);
+
+    await tester.pumpWidget(
+      buildBar(
+        controller,
+        focusNode,
+        rows: [
+          TerminalKeyboardRow(
+            items: [
+              for (var i = 0; i < 14; i++)
+                TerminalKeyboardItem(
+                  id: 'custom:$i',
+                  kind: TerminalKeyboardItemKind.customText,
+                  label: 'k$i',
+                  text: 'k$i',
+                ),
+            ],
+          ),
+        ],
+      ),
+    );
+
+    expect(find.byKey(keyboardBarPrimaryRowKey), findsNothing);
+    expect(find.byType(Scrollable), findsOneWidget);
+    final stripRect = tester.getRect(find.byType(Scrollable));
+    final fade = find.byKey(keyboardBarEdgeFadeKey);
+    expect(fade, findsOneWidget);
+    expect(tester.getRect(fade).right, stripRect.right);
+    expect(tester.getRect(fade).width, lessThanOrEqualTo(16));
+  });
+
+  testWidgets('Tab sends a tab; a long press sends Shift+Tab', (tester) async {
+    usePhoneViewport(tester);
+    final session = TrackableTerminalSession();
+    final controller = TerminalSessionController(
+      host: buildHost('ovis-tab'),
+      repository: ImmediateTerminalRepository(session),
+    );
+    addTearDown(controller.dispose);
+    final focusNode = FocusNode();
+    addTearDown(focusNode.dispose);
+    await tester.runAsync(controller.connect);
+
+    await tester.pumpWidget(buildBar(controller, focusNode));
+
+    await tester.tap(find.byKey(keyboardBarTabKey));
+    await tester.pump();
+    expect(session.sent.map(String.fromCharCodes), ['\t']);
+
+    await tester.longPress(find.byKey(keyboardBarTabKey));
+    await tester.pump();
+    // The release after a long press sends nothing more.
+    expect(session.sent.map(String.fromCharCodes), ['\t', '\x1b[Z']);
+  });
 
   testWidgets(
     'expanding splits the keys into two balanced rows beside the arrow pad',
@@ -203,23 +265,25 @@ void main() {
         expect(symbol, findsOneWidget, reason: label);
       }
 
-      // The bottom row keeps the rest of the collapsed row, in order, with
-      // nothing dropped: one-tap chords, modifiers, the muxer and the utilities.
-      for (final label in const ['^C', 'Ctrl', 'Alt', 'Herdr']) {
+      // The bottom row keeps the rest of the collapsed row plus the drawer-only
+      // navigation and function keys.
+      for (final label in const ['^C', 'Ctrl', 'Alt']) {
         expect(
           find.descendant(of: bottomRow, matching: find.text(label)),
           findsOneWidget,
           reason: label,
         );
       }
-      for (final icon in const [
-        Icons.content_paste_rounded,
-        Icons.upload_file_rounded,
-        Icons.fullscreen_rounded,
-      ]) {
-        final key = find.descendant(of: bottomRow, matching: find.byIcon(icon));
+      final paste = find.descendant(
+        of: bottomRow,
+        matching: find.byIcon(Icons.content_paste_rounded),
+      );
+      await tester.scrollUntilVisible(paste, 120, scrollable: bottomRow);
+      expect(paste, findsOneWidget);
+      for (final label in const ['Home', 'End', 'PgUp', 'PgDn', 'Fn']) {
+        final key = find.descendant(of: bottomRow, matching: find.text(label));
         await tester.scrollUntilVisible(key, 120, scrollable: bottomRow);
-        expect(key, findsOneWidget, reason: '$icon');
+        expect(key, findsOneWidget, reason: label);
       }
       expect(
         find.descendant(of: bottomRow, matching: find.text('Esc')),
@@ -372,13 +436,6 @@ void main() {
     await tester.pumpWidget(buildBar(controller, focusNode));
 
     final pasteKey = find.byIcon(Icons.content_paste_rounded);
-    await tester.scrollUntilVisible(
-      pasteKey,
-      120,
-      scrollable: find.byType(Scrollable),
-    );
-    await tester.ensureVisible(pasteKey);
-    await tester.pumpAndSettle();
     await tester.tap(pasteKey);
     await tester.pumpAndSettle();
 

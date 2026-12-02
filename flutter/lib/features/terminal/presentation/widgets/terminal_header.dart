@@ -2,6 +2,7 @@ import 'package:conduit/core/theme/app_palette.dart';
 import 'package:conduit/features/terminal/domain/node_status.dart';
 import 'package:conduit/features/terminal/domain/tunn_dial.dart';
 import 'package:conduit/features/terminal/presentation/terminal_session_controller.dart';
+import 'package:conduit/features/terminal/presentation/widgets/terminal_tab_selector.dart';
 import 'package:flutter/material.dart';
 import 'package:flutter/services.dart';
 
@@ -12,6 +13,8 @@ class TerminalHeader extends StatelessWidget {
     required this.brightness,
     required this.onBack,
     this.onOpenFiles,
+    this.onOpenTabs,
+    this.tools,
     this.inputLineActive = false,
     this.keyboardUp = false,
     this.onToggleKeyboardCompose,
@@ -26,6 +29,14 @@ class TerminalHeader extends StatelessWidget {
   /// Opens the in-terminal files panel; null hides the button (an older node
   /// without the files capability).
   final VoidCallback? onOpenFiles;
+
+  /// Opens the tab selector. The `[N]` button shows only while the session's
+  /// muxer reports tabs; a horizontal swipe on the header then switches to
+  /// the previous / next tab. Null disables both.
+  final VoidCallback? onOpenTabs;
+
+  /// The app-level tools menu (snippets, upload, fullscreen), shown last.
+  final Widget? tools;
 
   /// Whether the Input line (soft-keyboard-free compose field) is active; the
   /// button is tinted with the accent while it is.
@@ -43,7 +54,8 @@ class TerminalHeader extends StatelessWidget {
   Widget build(BuildContext context) {
     final foreground = palette.foregroundFor(brightness);
     final route = session.tunnelRoute;
-    return Container(
+    final onOpenTabs = this.onOpenTabs;
+    final header = Container(
       // Web parity: no vertical padding — the 48px primary row and the 24px
       // meta row carry their own breathing room, so the header stays 72px tall.
       padding: const EdgeInsets.fromLTRB(4, 0, 6, 0),
@@ -109,6 +121,13 @@ class TerminalHeader extends StatelessWidget {
                         : foreground,
                     onPressed: onToggleKeyboardCompose,
                   ),
+                if (onOpenTabs != null)
+                  TerminalTabCountButton(
+                    session: session,
+                    palette: palette,
+                    brightness: brightness,
+                    onPressed: onOpenTabs,
+                  ),
                 if (onOpenFiles != null)
                   _HeaderButton(
                     tooltip: 'Files',
@@ -116,6 +135,7 @@ class TerminalHeader extends StatelessWidget {
                     color: foreground,
                     onPressed: onOpenFiles,
                   ),
+                ?tools,
               ],
             ),
           ),
@@ -130,6 +150,10 @@ class TerminalHeader extends StatelessWidget {
         ],
       ),
     );
+    if (onOpenTabs == null) {
+      return header;
+    }
+    return TerminalTabSwipeDetector(session: session, child: header);
   }
 }
 

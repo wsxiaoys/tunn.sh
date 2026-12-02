@@ -1,7 +1,6 @@
 import 'dart:convert';
 import 'dart:typed_data';
 
-import 'package:conduit/core/theme/terminal_appearance.dart';
 import 'package:conduit/core/theme/theme_controller.dart';
 import 'package:conduit/features/room/domain/room_target.dart';
 import 'package:conduit/features/sftp/domain/sftp_entry.dart';
@@ -11,6 +10,7 @@ import 'package:conduit/features/sftp/domain/upload_manifest.dart';
 import 'package:conduit/features/terminal/presentation/terminal_page.dart';
 import 'package:conduit/features/terminal/presentation/terminal_upload_controller.dart';
 import 'package:conduit/features/terminal/presentation/terminal_workspace_controller.dart';
+import 'package:conduit/features/terminal/presentation/widgets/terminal_tools_menu.dart';
 import 'package:conduit/features/terminal/presentation/widgets/terminal_upload_sheet.dart';
 import 'package:flutter/material.dart';
 import 'package:flutter_test/flutter_test.dart';
@@ -393,12 +393,8 @@ void main() {
         ),
       );
       await tester.pump();
-      await themeController.setTerminalKeyboardRows(const [
-        TerminalKeyboardRow(
-          items: [TerminalKeyboardItem.builtIn(TerminalKeyboardAction.upload)],
-        ),
-      ]);
-      await tester.pump();
+      await tester.tap(find.byKey(terminalToolsMenuKey));
+      await tester.pumpAndSettle();
 
       await tester.tap(find.byIcon(Icons.upload_file_rounded));
       await tester.pump();
@@ -458,12 +454,8 @@ void main() {
         ),
       );
       await tester.pump();
-      await themeController.setTerminalKeyboardRows(const [
-        TerminalKeyboardRow(
-          items: [TerminalKeyboardItem.builtIn(TerminalKeyboardAction.upload)],
-        ),
-      ]);
-      await tester.pump();
+      await tester.tap(find.byKey(terminalToolsMenuKey));
+      await tester.pumpAndSettle();
 
       await tester.tap(find.byIcon(Icons.upload_file_rounded));
       await tester.pump();

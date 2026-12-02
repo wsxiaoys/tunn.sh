@@ -52,11 +52,9 @@ extension TerminalEnterSequenceDetails on TerminalEnterSequence {
 
 enum TerminalKeyboardAction {
   escape,
-  muxer,
   control,
   alt,
   tab,
-  fullscreen,
   arrowUp,
   arrowDown,
   arrowLeft,
@@ -75,8 +73,6 @@ enum TerminalKeyboardAction {
   dash,
   paste,
   functionKeys,
-  snippets,
-  upload,
 }
 
 enum TerminalKeyboardItemKind { builtIn, customText, customControl }
@@ -143,31 +139,24 @@ class TerminalKeyboardItem {
 
 const defaultTerminalKeyboardActions = [
   TerminalKeyboardAction.escape,
-  TerminalKeyboardAction.muxer,
+  TerminalKeyboardAction.tab,
+  TerminalKeyboardAction.controlC,
   TerminalKeyboardAction.control,
   TerminalKeyboardAction.alt,
-  TerminalKeyboardAction.tab,
-  TerminalKeyboardAction.arrowUp,
-  TerminalKeyboardAction.arrowDown,
-  TerminalKeyboardAction.arrowLeft,
-  TerminalKeyboardAction.arrowRight,
-  TerminalKeyboardAction.slash,
-  TerminalKeyboardAction.dash,
-  TerminalKeyboardAction.pipe,
   TerminalKeyboardAction.paste,
-  TerminalKeyboardAction.controlC,
-  TerminalKeyboardAction.controlD,
-  TerminalKeyboardAction.controlZ,
-  TerminalKeyboardAction.controlL,
-  TerminalKeyboardAction.colon,
   TerminalKeyboardAction.home,
   TerminalKeyboardAction.end,
   TerminalKeyboardAction.pageUp,
   TerminalKeyboardAction.pageDown,
   TerminalKeyboardAction.functionKeys,
-  TerminalKeyboardAction.snippets,
-  TerminalKeyboardAction.upload,
-  TerminalKeyboardAction.fullscreen,
+  TerminalKeyboardAction.pipe,
+  TerminalKeyboardAction.slash,
+  TerminalKeyboardAction.dash,
+  TerminalKeyboardAction.colon,
+  TerminalKeyboardAction.arrowUp,
+  TerminalKeyboardAction.arrowDown,
+  TerminalKeyboardAction.arrowLeft,
+  TerminalKeyboardAction.arrowRight,
 ];
 
 const legacyDefaultTerminalKeyboardActions = [
@@ -175,7 +164,6 @@ const legacyDefaultTerminalKeyboardActions = [
   TerminalKeyboardAction.control,
   TerminalKeyboardAction.alt,
   TerminalKeyboardAction.tab,
-  TerminalKeyboardAction.fullscreen,
   TerminalKeyboardAction.arrowUp,
   TerminalKeyboardAction.arrowDown,
   TerminalKeyboardAction.arrowLeft,
@@ -194,6 +182,40 @@ const legacyDefaultTerminalKeyboardActions = [
   TerminalKeyboardAction.dash,
   TerminalKeyboardAction.paste,
   TerminalKeyboardAction.functionKeys,
+];
+
+/// The previous shipped default key set, by action name, in its saved order —
+/// including the app-level tools (`muxer`, `snippets`, `upload`, `fullscreen`)
+/// that are no longer keyboard keys. A saved layout that is exactly this list
+/// was never customised, so it loads as the current default instead of
+/// keeping the old 26-key strip.
+const previousDefaultTerminalKeyboardActionNames = [
+  'escape',
+  'tab',
+  'controlC',
+  'control',
+  'alt',
+  'muxer',
+  'paste',
+  'controlD',
+  'controlZ',
+  'controlL',
+  'home',
+  'end',
+  'pageUp',
+  'pageDown',
+  'snippets',
+  'functionKeys',
+  'upload',
+  'fullscreen',
+  'pipe',
+  'slash',
+  'dash',
+  'colon',
+  'arrowUp',
+  'arrowDown',
+  'arrowLeft',
+  'arrowRight',
 ];
 
 const preTrackingTerminalKeyboardActionNames = <String>{
@@ -223,32 +245,28 @@ const preTrackingTerminalKeyboardActionNames = <String>{
 };
 
 const defaultTerminalKeyboardItems = [
-  // Order matters: the collapsed one-row bar shows whatever fits first, so the
-  // keys reached most often on a phone lead.
+  // Order matters: the collapsed strip shows these primary keys, in this
+  // order, and must fit a phone without scrolling: Esc, Tab, ^C, Ctrl, Alt,
+  // Paste, then Up / Down.
   TerminalKeyboardItem.builtIn(TerminalKeyboardAction.escape),
   TerminalKeyboardItem.builtIn(TerminalKeyboardAction.tab),
   TerminalKeyboardItem.builtIn(TerminalKeyboardAction.controlC),
   TerminalKeyboardItem.builtIn(TerminalKeyboardAction.control),
   TerminalKeyboardItem.builtIn(TerminalKeyboardAction.alt),
-  TerminalKeyboardItem.builtIn(TerminalKeyboardAction.muxer),
   TerminalKeyboardItem.builtIn(TerminalKeyboardAction.paste),
-  TerminalKeyboardItem.builtIn(TerminalKeyboardAction.controlD),
-  TerminalKeyboardItem.builtIn(TerminalKeyboardAction.controlZ),
-  TerminalKeyboardItem.builtIn(TerminalKeyboardAction.controlL),
+  // Navigation and function keys live in the expanded drawer only…
   TerminalKeyboardItem.builtIn(TerminalKeyboardAction.home),
   TerminalKeyboardItem.builtIn(TerminalKeyboardAction.end),
   TerminalKeyboardItem.builtIn(TerminalKeyboardAction.pageUp),
   TerminalKeyboardItem.builtIn(TerminalKeyboardAction.pageDown),
-  TerminalKeyboardItem.builtIn(TerminalKeyboardAction.snippets),
   TerminalKeyboardItem.builtIn(TerminalKeyboardAction.functionKeys),
-  TerminalKeyboardItem.builtIn(TerminalKeyboardAction.upload),
-  TerminalKeyboardItem.builtIn(TerminalKeyboardAction.fullscreen),
-  // The expanded drawer lifts these onto its top row…
+  // …with the shell symbols on its top row…
   TerminalKeyboardItem.builtIn(TerminalKeyboardAction.pipe),
   TerminalKeyboardItem.builtIn(TerminalKeyboardAction.slash),
   TerminalKeyboardItem.builtIn(TerminalKeyboardAction.dash),
   TerminalKeyboardItem.builtIn(TerminalKeyboardAction.colon),
-  // …and these into the pinned inverted-T arrow pad.
+  // …and the arrows: Up / Down close the collapsed strip, and the drawer
+  // shows all four as the pinned inverted-T pad.
   TerminalKeyboardItem.builtIn(TerminalKeyboardAction.arrowUp),
   TerminalKeyboardItem.builtIn(TerminalKeyboardAction.arrowDown),
   TerminalKeyboardItem.builtIn(TerminalKeyboardAction.arrowLeft),
@@ -343,7 +361,6 @@ extension TerminalKeyboardActionDetails on TerminalKeyboardAction {
     TerminalKeyboardAction.control => 'Ctrl',
     TerminalKeyboardAction.alt => 'Alt',
     TerminalKeyboardAction.tab => 'Tab',
-    TerminalKeyboardAction.fullscreen => 'Full',
     TerminalKeyboardAction.arrowUp => 'Up',
     TerminalKeyboardAction.arrowDown => 'Down',
     TerminalKeyboardAction.arrowLeft => 'Left',
@@ -362,8 +379,5 @@ extension TerminalKeyboardActionDetails on TerminalKeyboardAction {
     TerminalKeyboardAction.dash => '-',
     TerminalKeyboardAction.paste => 'Paste',
     TerminalKeyboardAction.functionKeys => 'Fn',
-    TerminalKeyboardAction.muxer => 'Muxer',
-    TerminalKeyboardAction.snippets => 'Snip',
-    TerminalKeyboardAction.upload => 'Upload',
   };
 }

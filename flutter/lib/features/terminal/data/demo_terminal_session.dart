@@ -6,6 +6,7 @@ import 'package:conduit/features/sftp/domain/sftp_session.dart';
 import 'package:conduit/features/terminal/domain/node_status.dart';
 import 'package:conduit/features/terminal/domain/ssh_session_aux.dart';
 import 'package:conduit/features/terminal/domain/ssh_terminal_session.dart';
+import 'package:conduit/features/terminal/domain/term_state.dart';
 import 'package:conduit/features/terminal/domain/tunn_dial.dart';
 import 'package:flutter/foundation.dart';
 
@@ -142,13 +143,18 @@ class DemoTerminalSession implements SshTerminalSession, SshSessionAux {
   // ── SshSessionAux: the demo's auxiliary capabilities ───────────────────────
 
   @override
-  Future<NodeStats?> fetchStats() async =>
+  Future<TermState?> fetchState() async =>
       // Canned, like every other demo answer, so the demo's status bar is not
-      // an empty row of dashes. Nothing is measured here.
-      const NodeStats(cpu: 7, mem: 42, disk: 61);
+      // an empty row of dashes. Nothing is measured here, and the demo is a
+      // plain shell: no muxer, so no tabs.
+      const TermState(cwd: '/', stats: NodeStats(cpu: 7, mem: 42, disk: 61));
 
   @override
-  Future<String?> fetchCwd() async => '/';
+  Future<TermState?> tabAction(
+    TerminalTabAction action, {
+    String? id,
+    String? workspace,
+  }) async => null;
 
   @override
   Future<ExecOutput> exec(

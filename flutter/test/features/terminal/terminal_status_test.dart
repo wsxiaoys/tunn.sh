@@ -6,6 +6,7 @@ import 'package:conduit/features/sftp/domain/sftp_session.dart';
 import 'package:conduit/features/terminal/domain/node_status.dart';
 import 'package:conduit/features/terminal/domain/ssh_session_aux.dart';
 import 'package:conduit/features/terminal/domain/ssh_terminal_session.dart';
+import 'package:conduit/features/terminal/domain/term_state.dart';
 import 'package:conduit/features/terminal/domain/tunn_dial.dart';
 import 'package:conduit/features/terminal/presentation/terminal_session_controller.dart';
 import 'package:conduit/features/terminal/presentation/widgets/terminal_header.dart';
@@ -76,7 +77,7 @@ void main() {
       await _settle();
 
       expect(controller.nodeStats, const NodeStats(cpu: 20, mem: 55, disk: 70));
-      expect(session.statsCalls, greaterThanOrEqualTo(1));
+      expect(session.stateCalls, greaterThanOrEqualTo(1));
     });
 
     test('polls stats again on the interval', () async {
@@ -84,14 +85,14 @@ void main() {
         ..statsValue = const NodeStats(cpu: 5, mem: 5, disk: 5);
       final controller = _controllerFor(
         session,
-        statsPollInterval: const Duration(milliseconds: 25),
+        statePollInterval: const Duration(milliseconds: 25),
       );
       addTearDown(controller.dispose);
 
       await controller.connect();
       await Future<void>.delayed(const Duration(milliseconds: 120));
 
-      expect(session.statsCalls, greaterThanOrEqualTo(2));
+      expect(session.stateCalls, greaterThanOrEqualTo(2));
     });
 
     test('refetches stats once after connect when cpu is unknown', () async {
@@ -99,8 +100,7 @@ void main() {
         ..statsValue = const NodeStats(cpu: -1, mem: 30, disk: 40);
       final controller = _controllerFor(
         session,
-        statsPollInterval: const Duration(seconds: 30),
-        cwdPollInterval: const Duration(seconds: 30),
+        statePollInterval: const Duration(seconds: 30),
         cpuWarmupDelay: const Duration(milliseconds: 30),
       );
       addTearDown(controller.dispose);
@@ -108,7 +108,7 @@ void main() {
       await controller.connect();
       await Future<void>.delayed(const Duration(milliseconds: 90));
 
-      expect(session.statsCalls, greaterThanOrEqualTo(2));
+      expect(session.stateCalls, greaterThanOrEqualTo(2));
     });
 
     test('clears status and stops polling on disconnect', () async {
@@ -117,8 +117,7 @@ void main() {
         ..statsValue = const NodeStats(cpu: 10, mem: 20, disk: 30);
       final controller = _controllerFor(
         session,
-        statsPollInterval: const Duration(milliseconds: 20),
-        cwdPollInterval: const Duration(milliseconds: 20),
+        statePollInterval: const Duration(milliseconds: 20),
       );
       addTearDown(controller.dispose);
 
@@ -131,17 +130,16 @@ void main() {
       expect(controller.gitBranch, isNull);
       expect(controller.nodeStats, isNull);
 
-      final statsCalls = session.statsCalls;
+      final stateCalls = session.stateCalls;
       await Future<void>.delayed(const Duration(milliseconds: 80));
-      expect(session.statsCalls, statsCalls);
+      expect(session.stateCalls, stateCalls);
     });
 
     test('a session without aux capabilities polls nothing', () async {
       final controller = TerminalSessionController(
         host: buildHost('plain'),
         repository: ImmediateTerminalRepository(TrackableTerminalSession()),
-        statsPollInterval: const Duration(milliseconds: 20),
-        cwdPollInterval: const Duration(milliseconds: 20),
+        statePollInterval: const Duration(milliseconds: 20),
       );
       addTearDown(controller.dispose);
 
@@ -150,6 +148,107 @@ void main() {
 
       expect(controller.cwd, isNull);
       expect(controller.nodeStats, isNull);
+    });
+
+    test('exposes the muxer and its tabs from the state poll', () async {
+      final session = _FakeAuxSession()
+        ..muxer = 'tmux'
+        ..tabs = const [
+          TerminalTab(id: '@1', title: 'vim', active: true),
+          TerminalTab(id: '@2', title: 'zsh'),
+        ];
+      final controller = _controllerFor(session);
+      addTearDown(controller.dispose);
+
+      await controller.connect();
+      await _settle();
+
+      expect(controller.muxer, 'tmux');
+      expect(controller.hasTabs, isTrue);
+      expect(controller.tabs.map((tab) => tab.id), ['@1', '@2']);
+      expect(controller.activeTab?.id, '@1');
+    });
+
+    test('a plain shell has no tabs', () async {
+      final session = _FakeAuxSession()..cwdValue = '/home/u';
+      final controller = _controllerFor(session);
+      addTearDown(controller.dispose);
+
+      await controller.connect();
+      await _settle();
+
+      expect(controller.muxer, isEmpty);
+      expect(controller.hasTabs, isFalse);
+    });
+
+    test('selectTab / newTab / closeTab apply the returned state', () async {
+      final session = _FakeAuxSession()
+        ..muxer = 'herdr'
+        ..tabs = const [
+          TerminalTab(id: '1', title: 'agents', workspace: 'web', active: true),
+          TerminalTab(id: '2', title: 'logs', workspace: 'web'),
+        ];
+      final controller = _controllerFor(
+        session,
+        statePollInterval: const Duration(seconds: 30),
+      );
+      addTearDown(controller.dispose);
+      await controller.connect();
+      await _settle();
+
+      expect(await controller.selectTab('2'), isTrue);
+      expect(controller.activeTab?.id, '2');
+
+      expect(await controller.newTab(workspace: 'web'), isTrue);
+      expect(session.tabCalls.last, (TerminalTabAction.newTab, null, 'web'));
+      expect(controller.tabs.length, 3);
+      expect(controller.activeTab?.id, '3');
+
+      expect(await controller.closeTab('1'), isTrue);
+      expect(controller.tabs.map((tab) => tab.id), ['2', '3']);
+    });
+
+    test('selectAdjacentTab moves one step and stops at the ends', () async {
+      final session = _FakeAuxSession()
+        ..muxer = 'zellij'
+        ..tabs = const [
+          TerminalTab(id: '0', title: 'a', active: true),
+          TerminalTab(id: '1', title: 'b'),
+        ];
+      final controller = _controllerFor(
+        session,
+        statePollInterval: const Duration(seconds: 30),
+      );
+      addTearDown(controller.dispose);
+      await controller.connect();
+      await _settle();
+
+      expect(await controller.selectAdjacentTab(-1), isFalse);
+      expect(await controller.selectAdjacentTab(1), isTrue);
+      expect(controller.activeTab?.id, '1');
+      expect(await controller.selectAdjacentTab(1), isFalse);
+      expect(session.tabCalls, [(TerminalTabAction.select, '1', null)]);
+    });
+
+    test('a refused select snaps the optimistic highlight back', () async {
+      final session = _FakeAuxSession()
+        ..muxer = 'tmux'
+        ..refuseTabs = true
+        ..tabs = const [
+          TerminalTab(id: '@1', title: 'a', active: true),
+          TerminalTab(id: '@2', title: 'b'),
+        ];
+      final controller = _controllerFor(
+        session,
+        statePollInterval: const Duration(seconds: 30),
+      );
+      addTearDown(controller.dispose);
+      await controller.connect();
+      await _settle();
+
+      expect(await controller.selectTab('@2'), isFalse);
+      await _settle();
+      expect(controller.activeTab?.id, '@1');
     });
 
     test('exec and openSftp throw when not connected', () {
@@ -320,15 +419,13 @@ void main() {
 
 TerminalSessionController _controllerFor(
   _FakeAuxSession session, {
-  Duration statsPollInterval = const Duration(seconds: 5),
-  Duration cwdPollInterval = const Duration(seconds: 3),
+  Duration statePollInterval = const Duration(seconds: 3),
   Duration cpuWarmupDelay = const Duration(milliseconds: 1200),
 }) {
   return TerminalSessionController(
     host: buildHost('status'),
     repository: ImmediateTerminalRepository(session),
-    statsPollInterval: statsPollInterval,
-    cwdPollInterval: cwdPollInterval,
+    statePollInterval: statePollInterval,
     cpuWarmupDelay: cpuWarmupDelay,
   );
 }
@@ -339,10 +436,22 @@ Future<void> _settle() =>
 class _FakeAuxSession implements SshTerminalSession, SshSessionAux {
   String? cwdValue;
   NodeStats? statsValue;
+  String muxer = '';
+  List<TerminalTab> tabs = const [];
+
+  /// Whether the node refuses every tab action (`{"error":...}`).
+  bool refuseTabs = false;
+  final List<(TerminalTabAction, String?, String?)> tabCalls = [];
   final Map<String, ExecOutput> execResults = <String, ExecOutput>{};
   final List<String> commands = <String>[];
-  int cwdCalls = 0;
-  int statsCalls = 0;
+  int stateCalls = 0;
+
+  TermState get _state => TermState(
+    cwd: cwdValue ?? '',
+    stats: statsValue,
+    muxer: muxer,
+    tabs: tabs,
+  );
   final Completer<void> _done = Completer<void>();
 
   @override
@@ -374,15 +483,42 @@ class _FakeAuxSession implements SshTerminalSession, SshSessionAux {
   }
 
   @override
-  Future<NodeStats?> fetchStats() async {
-    statsCalls += 1;
-    return statsValue;
+  Future<TermState?> fetchState() async {
+    stateCalls += 1;
+    return _state;
   }
 
   @override
-  Future<String?> fetchCwd() async {
-    cwdCalls += 1;
-    return cwdValue;
+  Future<TermState?> tabAction(
+    TerminalTabAction action, {
+    String? id,
+    String? workspace,
+  }) async {
+    tabCalls.add((action, id, workspace));
+    if (refuseTabs) {
+      return null;
+    }
+    switch (action) {
+      case TerminalTabAction.select:
+        tabs = [for (final tab in tabs) tab.copyWith(active: tab.id == id)];
+      case TerminalTabAction.newTab:
+        final next = '${tabs.length + 1}';
+        tabs = [
+          for (final tab in tabs) tab.copyWith(active: false),
+          TerminalTab(
+            id: next,
+            title: 'new',
+            workspace: workspace ?? '',
+            active: true,
+          ),
+        ];
+      case TerminalTabAction.close:
+        tabs = [
+          for (final tab in tabs)
+            if (tab.id != id) tab,
+        ];
+    }
+    return _state;
   }
 
   @override

@@ -14,8 +14,6 @@ class TerminalSurface extends StatefulWidget {
     required this.onFontSizeChanged,
     required this.terminalMouseInput,
     required this.focusNode,
-    required this.muxerScrollMode,
-    required this.onExitMuxerScrollMode,
     this.readOnly = false,
     this.onTapTerminal,
     this.onTapUrl,
@@ -30,8 +28,6 @@ class TerminalSurface extends StatefulWidget {
   final ValueChanged<double> onFontSizeChanged;
   final bool terminalMouseInput;
   final FocusNode? focusNode;
-  final bool muxerScrollMode;
-  final VoidCallback onExitMuxerScrollMode;
 
   /// Input line mode: the terminal takes no soft-keyboard input, so a tap or
   /// scroll never pops the keyboard up.
@@ -53,7 +49,6 @@ class _TerminalSurfaceState extends State<TerminalSurface> {
   final _pinchPointers = <int, Offset>{};
   double? _pinchStartDistance;
   double? _pinchStartFontSize;
-  double _muxerScrollDelta = 0;
   late final TerminalController _terminalController;
 
   static PointerInputs _pointerInputsFor(bool terminalMouseInput) {
@@ -96,9 +91,6 @@ class _TerminalSurfaceState extends State<TerminalSurface> {
   }
 
   void _handlePointerDown(PointerDownEvent event) {
-    if (widget.muxerScrollMode) {
-      return;
-    }
     _pinchPointers[event.pointer] = event.localPosition;
     if (_pinchPointers.length == 2) {
       _pinchStartDistance = _pinchDistance;
@@ -107,9 +99,6 @@ class _TerminalSurfaceState extends State<TerminalSurface> {
   }
 
   void _handlePointerMove(PointerMoveEvent event) {
-    if (widget.muxerScrollMode) {
-      return;
-    }
     if (!_pinchPointers.containsKey(event.pointer)) {
       return;
     }
@@ -126,32 +115,11 @@ class _TerminalSurfaceState extends State<TerminalSurface> {
   }
 
   void _handlePointerEnd(PointerEvent event) {
-    if (widget.muxerScrollMode) {
-      return;
-    }
     _pinchPointers.remove(event.pointer);
     if (_pinchPointers.length < 2) {
       _pinchStartDistance = null;
       _pinchStartFontSize = null;
     }
-  }
-
-  void _handleMuxerScrollDrag(DragUpdateDetails details) {
-    _muxerScrollDelta += details.primaryDelta ?? 0;
-    const step = 12.0;
-    while (_muxerScrollDelta.abs() >= step) {
-      if (_muxerScrollDelta > 0) {
-        widget.session.sendKey(TerminalKey.arrowUp);
-        _muxerScrollDelta -= step;
-      } else {
-        widget.session.sendKey(TerminalKey.arrowDown);
-        _muxerScrollDelta += step;
-      }
-    }
-  }
-
-  void _handleMuxerScrollEnd(DragEndDetails details) {
-    _muxerScrollDelta = 0;
   }
 
   double get _pinchDistance {
@@ -166,7 +134,7 @@ class _TerminalSurfaceState extends State<TerminalSurface> {
     // A tap always keeps its existing job (e.g. dismissing the soft keyboard in
     // Input line mode); link detection is additive.
     widget.onTapTerminal?.call();
-    if (widget.onTapUrl != null && !widget.muxerScrollMode) {
+    if (widget.onTapUrl != null) {
       final url = extractTerminalUrlAt(widget.session.terminal, cellOffset);
       if (url != null) {
         widget.onTapUrl!(url);
@@ -189,9 +157,7 @@ class _TerminalSurfaceState extends State<TerminalSurface> {
         onPointerMove: _handlePointerMove,
         onPointerUp: _handlePointerEnd,
         onPointerCancel: _handlePointerEnd,
-        child: Stack(
-          children: [
-            TerminalView(
+        child: TerminalView(
               widget.session.terminal,
               controller: _terminalController,
               focusNode: widget.focusNode,
@@ -210,19 +176,7 @@ class _TerminalSurfaceState extends State<TerminalSurface> {
               ),
               padding: const EdgeInsets.fromLTRB(0, 6, 0, 4),
               alwaysShowCursor: true,
-              simulateScroll: !widget.muxerScrollMode,
             ),
-            if (widget.muxerScrollMode)
-              Positioned.fill(
-                child: GestureDetector(
-                  behavior: HitTestBehavior.translucent,
-                  onVerticalDragUpdate: _handleMuxerScrollDrag,
-                  onVerticalDragEnd: _handleMuxerScrollEnd,
-                  child: const SizedBox.expand(),
-                ),
-              ),
-          ],
-        ),
       ),
     );
   }

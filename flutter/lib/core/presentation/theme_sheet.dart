@@ -954,7 +954,6 @@ IconData _keyboardActionIcon(TerminalKeyboardAction action) {
     TerminalKeyboardAction.control => Icons.keyboard_control_key_rounded,
     TerminalKeyboardAction.alt => Icons.keyboard_option_key_rounded,
     TerminalKeyboardAction.tab => Icons.keyboard_tab_rounded,
-    TerminalKeyboardAction.fullscreen => Icons.fullscreen_rounded,
     TerminalKeyboardAction.arrowUp => Icons.keyboard_arrow_up_rounded,
     TerminalKeyboardAction.arrowDown => Icons.keyboard_arrow_down_rounded,
     TerminalKeyboardAction.arrowLeft => Icons.keyboard_arrow_left_rounded,
@@ -973,9 +972,6 @@ IconData _keyboardActionIcon(TerminalKeyboardAction action) {
     TerminalKeyboardAction.dash => Icons.text_fields_rounded,
     TerminalKeyboardAction.paste => Icons.content_paste_rounded,
     TerminalKeyboardAction.functionKeys => Icons.keyboard_rounded,
-    TerminalKeyboardAction.muxer => Icons.terminal_rounded,
-    TerminalKeyboardAction.snippets => Icons.snippet_folder_rounded,
-    TerminalKeyboardAction.upload => Icons.upload_file_rounded,
   };
 }
 
