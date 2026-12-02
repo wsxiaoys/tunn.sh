@@ -348,20 +348,29 @@ void main() {
       ),
     );
 
-    testWidgets('reserves the meta row and shows a skeleton while not connected', (
-      tester,
-    ) async {
+    testWidgets('reserves the meta row and shows the stat labels while not '
+        'connected', (tester) async {
       final controller = _StubStatusController(connected: false);
       addTearDown(controller.dispose);
 
       await tester.pumpWidget(wrap(controller));
 
-      // The slot is reserved (18px) and carries the skeleton, not live values.
+      // The slot is reserved (18px) and shows the stat labels with unknown
+      // values, not live numbers and not a skeleton.
       expect(tester.getSize(find.byType(TerminalMetaRow)).height, 18);
-      expect(find.byKey(terminalMetaSkeletonKey), findsOneWidget);
-      // The skeleton is bars only — no cwd/branch/stats text.
-      expect(find.textContaining('cpu', findRichText: true), findsNothing);
+      expect(find.textContaining('cpu —', findRichText: true), findsOneWidget);
+      expect(find.textContaining('mem —', findRichText: true), findsOneWidget);
+      expect(find.textContaining('disk —', findRichText: true), findsOneWidget);
+      // Nothing on the left: the cwd and branch are unknown while connecting.
       expect(find.byIcon(Icons.folder_outlined), findsNothing);
+      expect(find.byIcon(Icons.call_split_rounded), findsNothing);
+      // No skeleton of any kind exists in the tree.
+      expect(
+        find.byWidgetPredicate(
+          (widget) => widget.runtimeType.toString().contains('Skeleton'),
+        ),
+        findsNothing,
+      );
     });
 
     testWidgets('stays compact: a 40px primary row plus an 18px meta row', (
@@ -387,8 +396,14 @@ void main() {
 
       // The regression guard for the connecting -> connected jump: identical.
       expect(disconnectedHeight, connectedHeight);
-      // The skeleton is replaced by the live row on connect.
-      expect(find.byKey(terminalMetaSkeletonKey), findsNothing);
+      // The connecting labels are replaced by the live row on connect; no
+      // skeleton exists in either state.
+      expect(
+        find.byWidgetPredicate(
+          (widget) => widget.runtimeType.toString().contains('Skeleton'),
+        ),
+        findsNothing,
+      );
     });
 
     testWidgets('shows stat placeholders once connected before samples arrive', (
