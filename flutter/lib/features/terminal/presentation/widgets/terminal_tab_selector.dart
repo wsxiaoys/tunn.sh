@@ -109,6 +109,77 @@ class AgentStatusDot extends StatelessWidget {
   }
 }
 
+/// The `[N]` badge itself: the muxer's tab count in a rounded square, plus the
+/// coral corner dot when a background tab's agent is blocked. Shared by the
+/// header / composer chrome button and the key bar's keycap-styled `[N]`, which
+/// differ only in the surface the dot's cutout [ring] is keyed to.
+class TerminalTabBadge extends StatelessWidget {
+  const TerminalTabBadge({
+    required this.session,
+    required this.palette,
+    required this.brightness,
+    required this.foreground,
+    required this.ring,
+    super.key,
+  });
+
+  final TerminalSessionController session;
+  final AppPalette palette;
+  final Brightness brightness;
+
+  /// The badge's border and count colour.
+  final Color foreground;
+
+  /// The surface the badge sits on, used to cut the alert dot out cleanly.
+  final Color ring;
+
+  @override
+  Widget build(BuildContext context) {
+    final count = session.tabs.length;
+    final badge = Container(
+      constraints: const BoxConstraints(minWidth: 20),
+      height: 20,
+      padding: const EdgeInsets.symmetric(horizontal: 4),
+      alignment: Alignment.center,
+      decoration: BoxDecoration(
+        borderRadius: BorderRadius.circular(5),
+        border: Border.all(color: foreground, width: 1.6),
+      ),
+      child: Text(
+        count > 99 ? '99+' : '$count',
+        style: TextStyle(
+          color: foreground,
+          fontSize: 11,
+          height: 1,
+          fontWeight: FontWeight.w800,
+          fontFeatures: const [FontFeature.tabularFigures()],
+        ),
+      ),
+    );
+    if (!session.hasBackgroundBlockedTab) {
+      return badge;
+    }
+    return Stack(
+      clipBehavior: Clip.none,
+      children: [
+        badge,
+        Positioned(
+          top: -3.5,
+          right: -3.5,
+          child: AgentStatusDot(
+            key: terminalTabAlertDotKey,
+            color: agentStatusColor(AgentState.blocked, palette, brightness)!,
+            size: 9,
+            // A ring in the surface's colour cuts the dot cleanly out of the
+            // badge's border.
+            ring: ring,
+          ),
+        ),
+      ],
+    );
+  }
+}
+
 /// A mobile-browser-style tab counter: the muxer's tab count in a rounded
 /// square. Renders nothing for a plain shell or a muxer with no tabs, so it
 /// never costs a pixel when there is nothing to switch to.
@@ -143,26 +214,6 @@ class TerminalTabCountButton extends StatelessWidget {
     final count = session.tabs.length;
     final foreground = color ?? palette.foregroundFor(brightness);
     final alert = session.hasBackgroundBlockedTab;
-    final badge = Container(
-      constraints: const BoxConstraints(minWidth: 20),
-      height: 20,
-      padding: const EdgeInsets.symmetric(horizontal: 4),
-      alignment: Alignment.center,
-      decoration: BoxDecoration(
-        borderRadius: BorderRadius.circular(5),
-        border: Border.all(color: foreground, width: 1.6),
-      ),
-      child: Text(
-        count > 99 ? '99+' : '$count',
-        style: TextStyle(
-          color: foreground,
-          fontSize: 11,
-          height: 1,
-          fontWeight: FontWeight.w800,
-          fontFeatures: const [FontFeature.tabularFigures()],
-        ),
-      ),
-    );
     final tabsLabel = '$count ${count == 1 ? 'tab' : 'tabs'}';
     return Tooltip(
       message: alert ? '$tabsLabel · a tab needs input' : tabsLabel,
@@ -179,30 +230,13 @@ class TerminalTabCountButton extends StatelessWidget {
             width: 40,
             height: 40,
             child: Center(
-              child: alert
-                  ? Stack(
-                      clipBehavior: Clip.none,
-                      children: [
-                        badge,
-                        Positioned(
-                          top: -3.5,
-                          right: -3.5,
-                          child: AgentStatusDot(
-                            key: terminalTabAlertDotKey,
-                            color: agentStatusColor(
-                              AgentState.blocked,
-                              palette,
-                              brightness,
-                            )!,
-                            size: 9,
-                            // A ring in the bar's colour cuts the dot cleanly
-                            // out of the badge's border.
-                            ring: background ?? palette.canvasFor(brightness),
-                          ),
-                        ),
-                      ],
-                    )
-                  : badge,
+              child: TerminalTabBadge(
+                session: session,
+                palette: palette,
+                brightness: brightness,
+                foreground: foreground,
+                ring: background ?? palette.canvasFor(brightness),
+              ),
             ),
           ),
         ),

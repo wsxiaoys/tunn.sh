@@ -714,6 +714,96 @@ void main() {
       );
     });
 
+    testWidgets('is a standard keycap, flush with ^C in the drawer', (
+      tester,
+    ) async {
+      usePhoneViewport(tester);
+      final controller = _TabbedController(
+        tabs: const [
+          TerminalTab(id: '1', title: 'a', active: true),
+          TerminalTab(id: '2', title: 'b', status: AgentStatus(
+            state: AgentState.blocked,
+          )),
+        ],
+      );
+      addTearDown(controller.dispose);
+      final focusNode = FocusNode();
+      addTearDown(focusNode.dispose);
+      var opened = 0;
+
+      await tester.pumpWidget(
+        buildBar(
+          controller,
+          focusNode,
+          keyboardUp: true,
+          onDismissKeyboard: () {},
+          onOpenTabs: () => opened++,
+        ),
+      );
+
+      // The keycap Container directly wrapping a key's label.
+      Finder keycapOf(String label) => find
+          .ancestor(of: find.text(label), matching: find.byType(Container))
+          .first;
+
+      final button = find.byKey(terminalTabCountButtonKey);
+      final esc = keycapOf('Esc');
+
+      // Same keycap geometry and surface as Esc beside it.
+      final buttonRect = tester.getRect(button);
+      final escRect = tester.getRect(esc);
+      expect(buttonRect.height, 36);
+      expect(buttonRect.height, escRect.height);
+      expect(buttonRect.width, greaterThanOrEqualTo(44));
+      expect((buttonRect.top - escRect.top).abs(), lessThan(0.5));
+      expect(
+        tester.widget<Container>(button).decoration,
+        tester.widget<Container>(esc).decoration,
+      );
+
+      // The alert dot's cutout ring is the keycap fill, not the bar canvas.
+      final keycapFill = tester
+          .widget<Material>(
+            find.ancestor(of: button, matching: find.byType(Material)).first,
+          )
+          .color;
+      expect(keycapFill, isNotNull);
+      final dot = tester.widget<AgentStatusDot>(
+        find.byKey(terminalTabAlertDotKey),
+      );
+      expect(dot.ring, keycapFill);
+      expect(
+        find.descendant(of: button, matching: find.byKey(terminalTabAlertDotKey)),
+        findsOneWidget,
+      );
+
+      // Tapping it opens the tab selector.
+      await tester.tap(button);
+      await tester.pump();
+      expect(opened, 1);
+
+      // Expanded, its left edge lines up with ^C directly underneath.
+      await tester.tap(find.byKey(keyboardBarToggleKey));
+      await tester.pumpAndSettle();
+      final ctrlC = tester.getRect(keycapOf('^C'));
+      final expanded = tester.getRect(button);
+      expect((expanded.left - ctrlC.left).abs(), lessThan(0.5));
+      expect(expanded.height, ctrlC.height);
+
+      // A TermState update still redraws the keycap's count live.
+      controller.setTabs(const [
+        TerminalTab(id: '1', title: 'a', active: true),
+        TerminalTab(id: '2', title: 'b'),
+        TerminalTab(id: '3', title: 'c'),
+      ]);
+      await tester.pump();
+      expect(
+        find.descendant(of: button, matching: find.text('3')),
+        findsOneWidget,
+      );
+      expect(find.byKey(terminalTabAlertDotKey), findsNothing);
+    });
+
     testWidgets('renders nothing on a plain shell or an empty muxer', (
       tester,
     ) async {
