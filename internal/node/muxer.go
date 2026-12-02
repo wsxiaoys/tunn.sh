@@ -435,15 +435,68 @@ type herdrTab struct {
 	Panes []rawPaneStatus `json:"panes"`
 }
 
+// herdrAgentSession is the read-only native session reference herdr reports
+// on `pane list` when an integration has recorded the pane's transcript path
+// (e.g. {"agent":"pi","kind":"path","value":"/Users/.../.jsonl"}).
+type herdrAgentSession struct {
+	Agent string `json:"agent"`
+	Kind  string `json:"kind"`
+	Value string `json:"value"`
+}
+
 // rawPaneStatus is one pane record, from either `herdr tab list` (nested in
 // its tab) or `herdr pane list` (where tab_id names the owning tab). It also
-// carries the pane's process id, which the tab harness detection walks.
+// carries the pane's process id, herdr's detected agent name, and any native
+// agent_session reference.
 type rawPaneStatus struct {
-	PaneID  string `json:"pane_id"`
-	TabID   string `json:"tab_id"`
-	PID     int    `json:"pid"`
-	PanePID int    `json:"pane_pid"`
+	PaneID        string             `json:"pane_id"`
+	TabID         string             `json:"tab_id"`
+	Focused       bool               `json:"focused"`
+	PID           int                `json:"pid"`
+	PanePID       int                `json:"pane_pid"`
+	Agent         string             `json:"agent"`
+	AgentSession  *herdrAgentSession `json:"agent_session"`
+	ForegroundCwd string             `json:"foreground_cwd"`
+	Cwd           string             `json:"cwd"`
 	rawStatus
+}
+
+// normalizeHarness maps a muxer-reported agent label to our canonical harness
+// vocabulary ("claude", "codex", "opencode", "pi"), or "" when unknown.
+func normalizeHarness(name string) string {
+	switch strings.ToLower(strings.TrimSpace(name)) {
+	case "claude", "claude-code", "claudecode":
+		return harnessClaude
+	case "codex", "codex-cli":
+		return harnessCodex
+	case "opencode", "open-code":
+		return harnessOpencode
+	case "pi", "pi-coding-agent":
+		return harnessPi
+	default:
+		return ""
+	}
+}
+
+// herdrPaneHarness returns the canonical harness name herdr reported on this
+// pane (from `agent` or `agent_session.agent`), or "" when none.
+func (p rawPaneStatus) herdrPaneHarness() string {
+	if h := normalizeHarness(p.Agent); h != "" {
+		return h
+	}
+	if p.AgentSession != nil {
+		return normalizeHarness(p.AgentSession.Agent)
+	}
+	return ""
+}
+
+// herdrSessionPath returns the direct transcript file path when herdr's
+// `agent_session` carries one (kind == "path").
+func (p rawPaneStatus) herdrSessionPath() string {
+	if p.AgentSession != nil && p.AgentSession.Kind == "path" && p.AgentSession.Value != "" {
+		return p.AgentSession.Value
+	}
+	return ""
 }
 
 // procID is the pane's process id, in whichever field the listing names it.
@@ -514,8 +567,8 @@ func herdrPanesParse(out []byte) []rawPaneStatus {
 	return got.Result.Panes
 }
 
-// herdrMergePanes folds per-pane status and process ids into the tabs the
-// panes belong to.
+// herdrMergePanes folds per-pane status, process ids, and herdr's native
+// agent / agent_session metadata into the tabs the panes belong to.
 func herdrMergePanes(tabs []Tab, panes []rawPaneStatus) {
 	at := make(map[string]int, len(tabs))
 	for i := range tabs {
@@ -528,7 +581,65 @@ func herdrMergePanes(tabs []Tab, panes []rawPaneStatus) {
 		}
 		tabs[i].Status = higherStatus(tabs[i].Status, p.status())
 		tabs[i].panes = appendPanePID(tabs[i].panes, p.procID())
+		if p.Focused || tabs[i].paneID == "" {
+			if p.PaneID != "" {
+				tabs[i].paneID = p.PaneID
+			}
+			if d := dir(p.ForegroundCwd); d != "" {
+				tabs[i].paneCwd = d
+			} else if d := dir(p.Cwd); d != "" {
+				tabs[i].paneCwd = d
+			}
+		}
+		if h := p.herdrPaneHarness(); h != "" {
+			if p.Focused || tabs[i].Harness == "" {
+				tabs[i].Harness = h
+			}
+		}
+		if sp := p.herdrSessionPath(); sp != "" {
+			if p.Focused || tabs[i].sessionPath == "" {
+				tabs[i].sessionPath = sp
+			}
+		}
 	}
+}
+
+// herdrPaneProcessInfo queries `herdr pane process-info --pane <id>` for a
+// pane's shell pid and foreground processes when herdr did not already attach
+// a direct agent_session path.
+func herdrPaneProcessInfo(ctx context.Context, paneID string) (shellPID int, fg []procInfo) {
+	if paneID == "" {
+		return 0, nil
+	}
+	out, err := runContext(ctx, "herdr", "pane", "process-info", "--pane", paneID)
+	if err != nil {
+		return 0, nil
+	}
+	var got struct {
+		Result struct {
+			ProcessInfo struct {
+				ShellPID            int `json:"shell_pid"`
+				ForegroundProcesses []struct {
+					PID   int    `json:"pid"`
+					Name  string `json:"name"`
+					Argv0 string `json:"argv0"`
+					Cwd   string `json:"cwd"`
+				} `json:"foreground_processes"`
+			} `json:"process_info"`
+		} `json:"result"`
+	}
+	if json.Unmarshal(out, &got) != nil {
+		return 0, nil
+	}
+	pi := got.Result.ProcessInfo
+	for _, fp := range pi.ForegroundProcesses {
+		var argv []string
+		if fp.Argv0 != "" {
+			argv = append(argv, fp.Argv0)
+		}
+		fg = append(fg, procInfo{PID: fp.PID, Exe: fp.Name, Argv: argv, Cwd: fp.Cwd})
+	}
+	return pi.ShellPID, fg
 }
 
 // appendPanePID records a pane's process id once, skipping the unknown ones a

@@ -43,6 +43,16 @@ type Tab struct {
 	// panes holds the tab's pane PIDs as the muxer reported them. It never
 	// reaches a client: it only feeds harness detection.
 	panes []int
+	// sessionPath is a direct transcript file path reported by the muxer
+	// (herdr's agent_session with kind="path"). Unexported; bypasses process
+	// tree / cwd guessing when set.
+	sessionPath string
+	// paneID is the tab's focused pane id (herdr), used as a fallback to query
+	// `herdr pane process-info` when agent_session is absent.
+	paneID string
+	// paneCwd is the tab's focused pane cwd (herdr), used as a fallback when
+	// resolving a session on non-Linux hosts.
+	paneCwd string
 }
 
 // TermState is one terminal's snapshot, shared verbatim by both control
@@ -111,7 +121,7 @@ func termState(ctx context.Context, t term) TermState {
 func detectTabHarness(ctx context.Context, tabs []Tab) {
 	need := false
 	for i := range tabs {
-		if len(tabs[i].panes) > 0 {
+		if tabs[i].Harness == "" && len(tabs[i].panes) > 0 {
 			need = true
 			break
 		}
@@ -121,7 +131,7 @@ func detectTabHarness(ctx context.Context, tabs []Tab) {
 	}
 	snap := procSnapshot(ctx)
 	for i := range tabs {
-		if len(tabs[i].panes) == 0 {
+		if tabs[i].Harness != "" || len(tabs[i].panes) == 0 {
 			continue
 		}
 		tabs[i].Harness = detectHarness(snap, tabs[i].panes...)

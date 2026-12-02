@@ -181,6 +181,8 @@ func classifyProc(exe string, argv []string) string {
 			return harnessCodex
 		case strings.Contains(l, "opencode-ai"), strings.Contains(l, "/opencode/"):
 			return harnessOpencode
+		case strings.Contains(l, "pi-coding-agent"):
+			return harnessPi
 		}
 	}
 	return ""
@@ -210,6 +212,11 @@ func resolveSession(ctx context.Context, h string, p paneProc) (transcript, bool
 	home, err := convHome()
 	if err != nil || home == "" {
 		return transcript{}, false
+	}
+	// On non-Linux hosts `ps` omits each process's working directory; resolve
+	// it lazily for the single matched agent PID via lsof when still empty.
+	if !isLinux && p.cwd == "" && p.pid > 0 {
+		p.cwd = procCwd(ctx, p.pid)
 	}
 	switch h {
 	case harnessClaude:

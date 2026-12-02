@@ -46,10 +46,11 @@ const convPastePause = 30 * time.Millisecond
 // ("" for a plain shell), the process roots its agent is detected under, the
 // harness found there, and the OSC 7501 status the client sees.
 type convTarget struct {
-	tabID   string
-	harness string
-	agent   paneProc
-	status  *AgentStatus
+	tabID       string
+	harness     string
+	sessionPath string
+	agent       paneProc
+	status      *AgentStatus
 }
 
 // convTargetOf resolves the requested tab — or the active one, or the plain
@@ -94,14 +95,51 @@ func convTargetOf(ctx context.Context, t term, want string) (convTarget, bool) {
 		}
 		chosen = &tabs[0] // no tab is focused: the first is the visible one
 	}
+	// When the muxer already proved both the harness and a direct transcript
+	// file path (herdr's agent_session with kind="path"), trust it directly:
+	// it stays unambiguous even when multiple instances share a directory.
+	if chosen.Harness != "" && chosen.sessionPath != "" {
+		return convTarget{
+			tabID:       chosen.ID,
+			harness:     chosen.Harness,
+			sessionPath: chosen.sessionPath,
+			status:      chosen.Status,
+		}, true
+	}
 	roots := chosen.panes
+	if len(roots) == 0 && m.name == "herdr" && chosen.paneID != "" {
+		// Herdr's `pane list` carries no PIDs; `pane process-info` reports
+		// the shell PID and foreground processes (including argv0 + cwd).
+		shellPID, fg := herdrPaneProcessInfo(ctx, chosen.paneID)
+		for _, fp := range fg {
+			if h := classifyProc(fp.Exe, fp.Argv); h != "" {
+				cwd := fp.Cwd
+				if cwd == "" {
+					cwd = chosen.paneCwd
+				}
+				return convTarget{
+					tabID:   chosen.ID,
+					harness: h,
+					agent:   paneProc{pid: fp.PID, argv: fp.Argv, cwd: cwd},
+					status:  chosen.Status,
+				}, true
+			}
+		}
+		if shellPID > 0 {
+			roots = []int{shellPID}
+		}
+	}
 	if len(roots) == 0 && t.pid > 0 {
 		// A muxer that names no pane process id (some zellij builds): the
 		// terminal's own subtree still proves an agent, provided exactly one
 		// is found there.
 		roots = []int{t.pid}
 	}
-	return convTargetOfRoots(ctx, chosen.ID, chosen.Status, roots...)
+	tgt, ok := convTargetOfRoots(ctx, chosen.ID, chosen.Status, roots...)
+	if ok && tgt.agent.cwd == "" && chosen.paneCwd != "" {
+		tgt.agent.cwd = chosen.paneCwd
+	}
+	return tgt, ok
 }
 
 // convTargetOfRoots finds the single agent under roots and reports it.
@@ -135,9 +173,18 @@ func (s *session) fetchConversation(ctx context.Context, req convReq) convFetch 
 	if !ok {
 		return convFetch{}
 	}
-	tr, ok := resolveSession(ctx, tgt.harness, tgt.agent)
-	if !ok {
-		return convFetch{}
+	var tr transcript
+	if tgt.sessionPath != "" {
+		tr = transcript{
+			harness:   tgt.harness,
+			path:      tgt.sessionPath,
+			sessionID: sessionIDFromPath(tgt.sessionPath),
+		}
+	} else {
+		tr, ok = resolveSession(ctx, tgt.harness, tgt.agent)
+		if !ok {
+			return convFetch{}
+		}
 	}
 	msgs, model, cursor, reset, ok := readTranscript(ctx, tr, req.Cursor, req.SessionID)
 	if !ok {
