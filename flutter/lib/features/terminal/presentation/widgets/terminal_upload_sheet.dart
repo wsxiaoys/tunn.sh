@@ -54,45 +54,50 @@ class TerminalUploadSheet extends StatelessWidget {
     return ListenableBuilder(
       listenable: controller,
       builder: (context, _) {
-        return Padding(
-          padding: const EdgeInsets.fromLTRB(16, 12, 16, 16),
-          child: Column(
-            mainAxisSize: MainAxisSize.min,
-            crossAxisAlignment: CrossAxisAlignment.stretch,
-            children: [
-              Text(_title, style: theme.textTheme.titleMedium),
-              const SizedBox(height: 8),
-              if (controller.destination != null) ...[
-                Text(
-                  controller.destination!,
-                  style: theme.textTheme.bodySmall?.copyWith(
-                    fontFamily: 'monospace',
+        return SafeArea(
+          // The modal sheet's surface bleeds behind the home indicator, so the
+          // content insets its own bottom to keep the action row clear of it.
+          top: false,
+          child: Padding(
+            padding: const EdgeInsets.fromLTRB(16, 12, 16, 16),
+            child: Column(
+              mainAxisSize: MainAxisSize.min,
+              crossAxisAlignment: CrossAxisAlignment.stretch,
+              children: [
+                Text(_title, style: theme.textTheme.titleMedium),
+                const SizedBox(height: 8),
+                if (controller.destination != null) ...[
+                  Text(
+                    controller.destination!,
+                    style: theme.textTheme.bodySmall?.copyWith(
+                      fontFamily: 'monospace',
+                    ),
+                  ),
+                  const SizedBox(height: 8),
+                ],
+                Flexible(
+                  child: ListView(
+                    shrinkWrap: true,
+                    children: [
+                      for (final item in controller.items)
+                        _UploadItemTile(item: item, phase: controller.phase),
+                    ],
                   ),
                 ),
-                const SizedBox(height: 8),
-              ],
-              Flexible(
-                child: ListView(
-                  shrinkWrap: true,
-                  children: [
-                    for (final item in controller.items)
-                      _UploadItemTile(item: item, phase: controller.phase),
-                  ],
-                ),
-              ),
-              if (controller.phase == TerminalUploadPhase.failed) ...[
-                const SizedBox(height: 8),
-                Text(
-                  'Upload failed. Nothing was inserted; already-uploaded '
-                  'files stay on the server.',
-                  style: theme.textTheme.bodySmall?.copyWith(
-                    color: theme.colorScheme.error,
+                if (controller.phase == TerminalUploadPhase.failed) ...[
+                  const SizedBox(height: 8),
+                  Text(
+                    'Upload failed. Nothing was inserted; already-uploaded '
+                    'files stay on the server.',
+                    style: theme.textTheme.bodySmall?.copyWith(
+                      color: theme.colorScheme.error,
+                    ),
                   ),
-                ),
+                ],
+                const SizedBox(height: 12),
+                _buildActions(context),
               ],
-              const SizedBox(height: 12),
-              _buildActions(context),
-            ],
+            ),
           ),
         );
       },

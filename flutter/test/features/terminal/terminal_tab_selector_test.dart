@@ -496,6 +496,82 @@ void main() {
     });
   });
 
+  group('bottom safe area (iOS home indicator)', () {
+    // A Face ID iPhone reserves a 34pt bottom inset for the home indicator.
+    // The test view is put at a 1:1 ratio so the physical padding is the
+    // logical 34 the widgets see through MediaQuery.paddingOf.
+    void iosBottomInset(WidgetTester tester, {double bottom = 34}) {
+      tester.view.devicePixelRatio = 1.0;
+      tester.view.physicalSize = const Size(800, 600);
+      tester.view.padding = FakeViewPadding(bottom: bottom);
+      addTearDown(tester.view.reset);
+    }
+
+    double viewportBottom(WidgetTester tester) =>
+        tester.view.physicalSize.height / tester.view.devicePixelRatio;
+
+    testWidgets('the grouped herdr last row clears the inset', (tester) async {
+      iosBottomInset(tester);
+      final session = _TabsController(muxer: 'herdr', tabs: _herdrTabs);
+      addTearDown(session.dispose);
+      await tester.pumpWidget(page(session));
+
+      await tester.tap(find.byKey(terminalTabCountButtonKey));
+      await tester.pumpAndSettle();
+
+      // The grouped list has no footer, so its last row (infra's deploy) and
+      // its close button must clear the 34pt strip with the list's 12pt
+      // clearance on top.
+      final row = tester.getRect(find.byKey(terminalTabRowKey('3')));
+      expect(
+        viewportBottom(tester) - row.bottom,
+        greaterThanOrEqualTo(34 + 12),
+      );
+      final close = tester.getRect(find.byKey(terminalTabCloseKey('3')));
+      expect(viewportBottom(tester) - close.bottom, greaterThanOrEqualTo(34));
+    });
+
+    testWidgets('the flat tmux footer clears the inset exactly once', (
+      tester,
+    ) async {
+      iosBottomInset(tester);
+      final session = _TabsController(muxer: 'tmux', tabs: _tmuxTabs);
+      addTearDown(session.dispose);
+      await tester.pumpWidget(page(session));
+
+      await tester.tap(find.byKey(terminalTabCountButtonKey));
+      await tester.pumpAndSettle();
+
+      final button = tester.getRect(find.byKey(terminalTabSelectorNewTabKey));
+      final gap = viewportBottom(tester) - button.bottom;
+      // Above the 34pt strip, with only the footer's own 6pt padding beyond
+      // it: the grouped list's extra inset must not double-apply here.
+      expect(gap, greaterThanOrEqualTo(34));
+      expect(gap, lessThan(34 + 12));
+    });
+
+    testWidgets('the harness picker clears the inset', (tester) async {
+      iosBottomInset(tester);
+      final session = _TabsController(muxer: 'herdr', tabs: _herdrTabs);
+      addTearDown(session.dispose);
+      await tester.pumpWidget(page(session));
+      await tester.tap(find.byKey(terminalTabCountButtonKey));
+      await tester.pumpAndSettle();
+
+      await tester.tap(
+        find.byKey(terminalTabSelectorGroupNewTabKey('webapp')),
+      );
+      await tester.pumpAndSettle();
+
+      // The last harness row clears the strip plus the picker's 12pt tail.
+      final pi = tester.getRect(find.byKey(terminalNewTabHarnessKey('pi')));
+      expect(
+        viewportBottom(tester) - pi.bottom,
+        greaterThanOrEqualTo(34 + 12),
+      );
+    });
+  });
+
   group('header swipe', () {
     testWidgets('swipes left / right to the next / previous tab', (
       tester,
