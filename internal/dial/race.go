@@ -445,9 +445,14 @@ func openDirectRung3(ctx context.Context, qconn *quic.Conn, early bool) (*quic.C
 // 0-RTT dial that resumes the cached TLS session. It fails — never falling back
 // to 1-RTT — when the node rejects the 0-RTT data (a stale or rotated ticket) or
 // the handshake did not resume, so a warm miss falls through to the cold start
-// instead of handing run() a dead stream. A successful 0-RTT stream is returned
-// as soon as it is opened; the short handshake wait afterwards only confirms the
-// resumption (the node serves a ticket-only dial only when TLS.DidResume).
+// instead of handing run() a dead stream.
+//
+// The handshake is allowed to settle before the stream is opened: a DialEarly
+// connection is returned as soon as early data *can* be sent — before the
+// handshake completes — and opening a stream then races quic-go's stream map
+// against the transport parameters it is still processing. Waiting for
+// HandshakeComplete keeps a warm LAN connect at one LAN RTT while removing that
+// race, and gives the DidResume check below a settled state to read.
 func (r *runner) dialTicketWinner(ctx context.Context, c proto.Candidate, tlsx *tls.Config, allow0RTT bool) (*winner, error) {
 	if r.tr == nil || tlsx == nil {
 		return nil, errors.New("no transport")
@@ -461,28 +466,22 @@ func (r *runner) dialTicketWinner(ctx context.Context, c proto.Candidate, tlsx *
 	if err != nil {
 		return nil, err
 	}
-	sctx, cancel := context.WithTimeout(ctx, prefaceTimeout)
-	st, err := qconn.OpenStreamSync(sctx)
-	cancel()
-	if errors.Is(err, quic.Err0RTTRejected) {
-		_ = qconn.CloseWithError(0, "")
-		return nil, errors.New("warm: 0-RTT rejected")
-	}
-	if err != nil {
-		_ = qconn.CloseWithError(0, "")
-		return nil, err
-	}
 	select {
 	case <-qconn.HandshakeComplete():
 	case <-ctx.Done():
-		_ = st.Close()
 		_ = qconn.CloseWithError(0, "")
 		return nil, ctx.Err()
 	}
 	if !qconn.ConnectionState().TLS.DidResume {
-		_ = st.Close()
 		_ = qconn.CloseWithError(0, "")
 		return nil, errors.New("warm: session did not resume")
+	}
+	sctx, cancel := context.WithTimeout(ctx, prefaceTimeout)
+	st, err := qconn.OpenStreamSync(sctx)
+	cancel()
+	if err != nil {
+		_ = qconn.CloseWithError(0, "")
+		return nil, err
 	}
 	_ = st.SetDeadline(time.Time{})
 	return &winner{kind: "direct", rw: &quicPipe{st: st, conn: qconn}, rtt: time.Since(dialStart)}, nil
@@ -573,6 +572,20 @@ func (r *runner) earlyDirectRace(ctx context.Context, cands []proto.Candidate, p
 		_ = w.rw.Close()
 	}
 	return first
+}
+
+// drainEarlyWinner reads one still-pending early-race result (see learnPeer)
+// after the relay has already answered, and closes the winner — it lost the
+// race and can no longer be used. It reads exactly one result: every early-race
+// goroutine sends its one outcome on a buffered channel, so this never blocks
+// past that send. A nil channel is a no-op.
+func drainEarlyWinner(ch <-chan *winner) {
+	if ch == nil {
+		return
+	}
+	if w := <-ch; w != nil {
+		_ = w.rw.Close()
+	}
 }
 
 // guardEarly0RTT bounds how long an unsettled 0-RTT early winner may remain

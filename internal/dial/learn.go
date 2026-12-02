@@ -264,7 +264,13 @@ func (r *runner) learnPeer(ctx context.Context) (peer, error) {
 		}
 	}
 	if warmCh != nil {
-		t := time.NewTimer(lanDialTimeout)
+		// Give the warm dial only a short head start before the relay punch
+		// begins: an on-LAN warm hit lands in ~10–20ms, but an off-LAN caller
+		// whose cached host candidates are now unreachable (cellular / another
+		// Wi-Fi) must not stall for the full lanDialTimeout before the cold
+		// start even starts. If it has not settled by then it keeps racing
+		// alongside the relay punch (see the select below).
+		t := time.NewTimer(warmHeadStart)
 		select {
 		case w := <-warmCh:
 			t.Stop()
@@ -272,13 +278,15 @@ func (r *runner) learnPeer(ctx context.Context) (peer, error) {
 				r.earlyW = w
 				return warmPeer, nil
 			}
-			// A miss: fall through to the cold start.
+			// A definitive miss: fall through to the cold start.
+			warmCh = nil
 		case <-t.C:
+			t.Stop()
+			// Still pending: keep it racing against the relay punch below.
 		case <-ctx.Done():
 			t.Stop()
 			return peer{}, ctx.Err()
 		}
-		t.Stop()
 	}
 
 	// Start ssh (ControlMaster + punch stream).
@@ -346,39 +354,68 @@ func (r *runner) learnPeer(ctx context.Context) (peer, error) {
 	}
 
 	var res punchResult
-	if hit {
-		select {
-		case w := <-earlyCh:
-			if w != nil {
-				// The direct path was proven before the relay answered: hand the
-				// winner to run() and let the punch finish in the background to
-				// refresh the cache.
+	// foldResp refreshes the peer cache from the relay's PunchResp once it is
+	// known (used when an early winner pre-empted the relay).
+	foldResp := func() {
+		if res.err == nil && res.resp.OK && cache != nil {
+			cache.put(key, peerCacheEntry{Candidates: res.resp.Candidates, HostKey: res.resp.HostKey, Resume: res.resp.Resume})
+		}
+	}
+	if hit || warmCh != nil {
+		// Race the relay's PunchResp against whichever early path is running:
+		// the cold early-punch (earlyCh, when a cached candidate is dialable)
+		// and/or the warm ticket-only dial (warmCh, when the head start above
+		// did not already settle it). A nil channel never fires in the select.
+	race:
+		for {
+			select {
+			case w := <-earlyCh:
+				earlyCh = nil
+				if w == nil {
+					continue
+				}
+				// The direct path was proven before the relay answered: hand
+				// the winner to run() and let the punch finish in the
+				// background to refresh the cache.
 				r.earlyW = w
 				go refresh()
 				return cached, nil
-			}
-			res = <-ech
-		case res = <-ech:
-			// If the early race already completed at the same instant, take its
-			// winner (it already consumed r.token on the node) rather than
-			// leaking it.
-			select {
-			case w := <-earlyCh:
-				if w != nil {
-					if res.err == nil && res.resp.OK && cache != nil {
-						cache.put(key, peerCacheEntry{Candidates: res.resp.Candidates, HostKey: res.resp.HostKey, Resume: res.resp.Resume})
-					}
-					r.earlyW = w
-					_ = pch.Close()
-					return cached, nil
+			case w := <-warmCh:
+				warmCh = nil
+				if w == nil {
+					continue
 				}
-				_ = w.rw.Close()
-			default:
-				go func() {
-					if w := <-earlyCh; w != nil {
-						_ = w.rw.Close()
+				// The warm ticket-only dial won before the relay answered.
+				r.earlyW = w
+				go refresh()
+				return warmPeer, nil
+			case res = <-ech:
+				// The relay answered. Prefer an early winner that landed at
+				// the same instant (it already consumed the node's token) over
+				// the relay result; otherwise drain the still-pending early
+				// paths in the background — neither can win any more.
+				select {
+				case w := <-earlyCh:
+					earlyCh = nil
+					if w != nil {
+						foldResp()
+						r.earlyW = w
+						_ = pch.Close()
+						return cached, nil
 					}
-				}()
+				case w := <-warmCh:
+					warmCh = nil
+					if w != nil {
+						foldResp()
+						r.earlyW = w
+						_ = pch.Close()
+						return warmPeer, nil
+					}
+				default:
+				}
+				go drainEarlyWinner(earlyCh)
+				go drainEarlyWinner(warmCh)
+				break race
 			}
 		}
 	} else {

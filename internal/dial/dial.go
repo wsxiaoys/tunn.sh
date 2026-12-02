@@ -77,6 +77,15 @@ const (
 	// answers in milliseconds, so a host candidate that does not is unreachable
 	// and waiting the full WAN timeout per candidate only stalls the route.
 	lanDialTimeout = 1 * time.Second
+	// warmHeadStart bounds how long the warm ticket-only LAN dial (learnPeer)
+	// runs ahead of the relay punch before the cold start begins: an on-LAN
+	// warm hit lands in ~10–20ms, while an off-LAN caller whose cached host
+	// candidates are now unreachable must not stall for lanDialTimeout first.
+	warmHeadStart = 150 * time.Millisecond
+	// warmLanTimeout bounds `tunn ping`'s warm ticket-only LAN dial (routeLAN):
+	// an unreachable cached host with a stale ticket then fails fast into the
+	// cold start instead of burning two lanDialTimeouts back to back.
+	warmLanTimeout = 300 * time.Millisecond
 	prefaceTimeout = 5 * time.Second // the direct-link preface exchange (rung 2)
 	// rttReportTimeout bounds how long a 0-RTT winner waits for its handshake
 	// to settle before the route's RTT is published (see dialWinner); past it

@@ -180,10 +180,19 @@ func TestDialLANEarlyPunchWithoutSrflx(t *testing.T) {
 type countPunchTransport struct {
 	*runnerWakeTransport
 	starts atomic.Int32
+	// startedAt, when non-nil, receives the wall time of each StartPunch call so
+	// a test can bound how long the warm head start delayed the relay punch.
+	startedAt chan time.Time
 }
 
 func (c *countPunchTransport) StartPunch(ctx context.Context) (RelayPunch, error) {
 	c.starts.Add(1)
+	if c.startedAt != nil {
+		select {
+		case c.startedAt <- time.Now():
+		default:
+		}
+	}
 	return c.runnerWakeTransport.StartPunch(ctx)
 }
 
@@ -295,5 +304,72 @@ func TestDialWarmLANFallsBackOnRotatedTicket(t *testing.T) {
 	}
 	if n := tr.starts.Load(); n == 0 {
 		t.Fatal("StartPunch was never called: a rotated ticket must fall through to the cold start, not win")
+	}
+}
+
+// TestDialWarmLANOffLanNoStall proves the warm head start is bounded: when the
+// caller holds a cached host candidate that is now unreachable (off-LAN) and a
+// warm ticket, learnPeer must not stall for lanDialTimeout before the cold start
+// — StartPunch has to fire within the short warmHeadStart window, and the dial
+// still establishes the session on the fresh candidates the relay returns.
+func TestDialWarmLANOffLanNoStall(t *testing.T) {
+	t.Setenv("TUNN_NAT_CACHE", "0")
+	t.Setenv("TUNN_PEER_CACHE", "1")
+	key := testHostKey(t)
+	pub := key.Public().(ed25519.PublicKey)
+	var tk [32]byte
+	tk[0] = 11
+	sim := startWarmSim(t, key, tk, echoBackend)
+
+	dir := t.TempDir()
+	ticketPath := filepath.Join(dir, "ticket.json")
+	peerPath := filepath.Join(dir, "peers.json")
+	warmTicketCache(t, sim, key, pub, ticketPath)
+
+	// A cached host candidate pointing at a silent local UDP socket (bound but
+	// never replying): the warm ticket-only dial sends its Initial and hangs
+	// until the context ends, so the head start must expire into the relay punch
+	// instead of blocking for lanDialTimeout.
+	silent, err := net.ListenUDP("udp", &net.UDPAddr{IP: net.IPv4(127, 0, 0, 1)})
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer silent.Close()
+	silentPort := silent.LocalAddr().(*net.UDPAddr).Port
+	seedPeerCache(t, peerPath, "relay", "tunn.sh+gpu", peerCacheEntry{
+		Candidates: []proto.Candidate{{Type: "host", Host: "127.0.0.1", Port: silentPort}},
+		HostKey:    authKeyLine(t, key),
+	})
+
+	tr := &countPunchTransport{
+		runnerWakeTransport: &runnerWakeTransport{
+			hostKey: authKeyLine(t, key),
+			cands:   []proto.Candidate{{Type: "host", Host: "127.0.0.1", Port: sim.port}},
+			nodeTr:  sim.tr,
+		},
+		startedAt: make(chan time.Time, 4),
+	}
+	var out strings.Builder
+	ctx, cancel := context.WithTimeout(context.Background(), 20*time.Second)
+	defer cancel()
+	cfg := dialConfigFor(t, tr, "off", peerPath, "offlan\n", &out)
+	cfg.TicketCachePath = ticketPath
+	begin := time.Now()
+	if err := Run(ctx, cfg); err != nil {
+		t.Fatalf("Run: %v", err)
+	}
+	if out.String() != "offlan\n" {
+		t.Fatalf("echo = %q; want %q (the fresh PunchResp candidate)", out.String(), "offlan\n")
+	}
+	select {
+	case first := <-tr.startedAt:
+		// The old code waited the full lanDialTimeout (1s) here; the fix caps the
+		// pre-punch warm head start at warmHeadStart (150ms). Allow generous
+		// slack for a loaded CI box while still failing loudly on a 1s stall.
+		if d := first.Sub(begin); d > 700*time.Millisecond {
+			t.Fatalf("cold start began %s after the dial: the warm head start stalled the relay punch", d)
+		}
+	default:
+		t.Fatal("StartPunch was never called: the off-LAN warm miss did not fall through to the cold start")
 	}
 }

@@ -50,7 +50,7 @@ func (p *pinger) routeLAN(ctx context.Context, info proto.ResolveInfo) routeAtte
 		// ticket-only in 0-RTT, no relay punch.
 		if cache := p.ticketCacheFor(pub); cache.hasTicket() {
 			p.dbg("direct-lan: warm ticket-only dial (cached session)")
-			if live, detail, err := p.openTicketDirect(ctx, knownHost, pinTLSTicketCached(pub, proto.DirectFlagDiag, cache), lanDialTimeout); err == nil {
+			if live, detail, err := p.openTicketDirect(ctx, knownHost, pinTLSTicketCached(pub, proto.DirectFlagDiag, cache), warmLanTimeout); err == nil {
 				return connectedAttempt(r, live, detail, start)
 			} else {
 				p.dbg("direct-lan: warm ticket dial failed: %v (cold start)", err)

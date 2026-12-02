@@ -160,7 +160,13 @@ func (r *runner) directTLS(hostPub ed25519.PublicKey, token string, flags byte) 
 func pinTLSTicket(hostPub ed25519.PublicKey, flags byte) *tls.Config {
 	c := pinTLS(hostPub)
 	c.ServerName = proto.EncodeDirectTicketSNI(flags)
-	c.NextProtos = []string{proto.DirectALPN3, proto.DirectALPN}
+	// Offer ONLY rung 3: a ticket-only name carries no punch token, so a node
+	// that cannot speak tunn-direct/3 can never admit it. Offering rung 2 as
+	// well would let an old node select it and then hang the caller in the
+	// rung-2 preface until prefaceTimeout; restricting to rung 3 makes such a
+	// node fail the TLS handshake in one RTT, so the warm miss falls through to
+	// the cold start immediately.
+	c.NextProtos = []string{proto.DirectALPN3}
 	return c
 }
 
