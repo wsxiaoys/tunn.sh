@@ -282,6 +282,10 @@ class _RoomInfoPageState extends State<RoomInfoPage> {
 
 /// The netcheck reading: NAT class, relay round-trip and region, and the
 /// mapped external endpoint, plus any notes about steps that did not complete.
+///
+/// Checking, failed and read all render the same three rows and one note line,
+/// so the card holds one height and the node list below it never moves as the
+/// first result lands.
 class _NetcheckCard extends StatelessWidget {
   const _NetcheckCard({
     required this.palette,
@@ -306,77 +310,103 @@ class _NetcheckCard extends StatelessWidget {
     );
     final result = this.result;
     final error = this.error;
+    final failed = !loading && error != null;
 
-    final Widget body;
-    if (!loading && error != null) {
-      body = Row(
-        children: [
-          Expanded(
-            child: Text(
-              'Network check failed: $error',
-              maxLines: 3,
-              overflow: TextOverflow.ellipsis,
-              style: theme.textTheme.bodySmall?.copyWith(
-                color: palette.dangerFor(theme.brightness),
-              ),
-            ),
-          ),
-          TextButton(onPressed: onRetry, child: const Text('Retry')),
-        ],
-      );
-    } else if (result == null) {
-      body = Row(
-        children: [
-          const SizedBox.square(
-            dimension: 13,
-            child: CircularProgressIndicator(strokeWidth: 2),
-          ),
-          const SizedBox(width: TunnSpace.sm),
-          Expanded(child: Text('Checking NAT & relay…', style: muted)),
-        ],
-      );
+    final relayParts = <String>[
+      if (result != null && result.relayRtt != null)
+        '${result.relayRtt!.inMilliseconds}ms',
+      if (result != null && result.relayRegion.isNotEmpty) result.relayRegion,
+    ];
+
+    // Every state renders the same three labelled rows plus one note line, and
+    // the NAT row's trailing slot is present at a fixed size even when it is
+    // empty. The card therefore keeps one height from "checking" through to the
+    // reading; without that the first result landing would grow the card and
+    // shove the whole node list down the page.
+    final String note;
+    final Color? noteColor;
+    if (loading) {
+      note = 'Checking NAT & relay…';
+      noteColor = null;
+    } else if (failed) {
+      note = 'Network check failed: $error';
+      noteColor = palette.dangerFor(theme.brightness);
     } else {
-      final relayParts = <String>[
-        if (result.relayRtt != null) '${result.relayRtt!.inMilliseconds}ms',
-        if (result.relayRegion.isNotEmpty) result.relayRegion,
-      ];
-      body = Column(
-        crossAxisAlignment: CrossAxisAlignment.start,
-        children: [
-          _LabeledValue(
-            label: 'NAT',
-            value: result.nat.isEmpty ? 'unknown' : result.nat,
-            valueColor: _natColor(theme.brightness, result.nat),
-            trailing: loading
-                ? const SizedBox.square(
-                    dimension: 13,
-                    child: CircularProgressIndicator(strokeWidth: 2),
-                  )
-                : null,
-          ),
-          const SizedBox(height: TunnSpace.xs),
-          _LabeledValue(
-            label: 'Relay',
-            value: relayParts.isEmpty ? 'unknown' : relayParts.join(' · '),
-          ),
-          const SizedBox(height: TunnSpace.xs),
-          _LabeledValue(
-            label: 'External',
-            value: result.external.isEmpty ? 'unknown' : result.external,
-          ),
-          for (final note in result.notes) ...[
-            const SizedBox(height: TunnSpace.xs),
-            Text(note, style: muted),
-          ],
-        ],
-      );
+      note = result == null ? '' : result.notes.join(' · ');
+      noteColor = null;
     }
 
     return Card(
       key: const ValueKey('room-info-netcheck'),
       elevation: 0,
       color: scheme.surfaceContainerHighest,
-      child: Padding(padding: const EdgeInsets.all(TunnSpace.lg), child: body),
+      child: Padding(
+        padding: const EdgeInsets.all(TunnSpace.lg),
+        child: Column(
+          crossAxisAlignment: CrossAxisAlignment.start,
+          children: [
+            _LabeledValue(
+              label: 'NAT',
+              value: result == null
+                  ? '—'
+                  : (result.nat.isEmpty ? 'unknown' : result.nat),
+              valueColor: result == null
+                  ? null
+                  : _natColor(theme.brightness, result.nat),
+              trailing: SizedBox.square(
+                dimension: 20,
+                child: loading
+                    ? const Center(
+                        child: SizedBox.square(
+                          dimension: 13,
+                          child: CircularProgressIndicator(strokeWidth: 2),
+                        ),
+                      )
+                    : null,
+              ),
+            ),
+            const SizedBox(height: TunnSpace.xs),
+            _LabeledValue(
+              label: 'Relay',
+              value: result == null
+                  ? '—'
+                  : (relayParts.isEmpty ? 'unknown' : relayParts.join(' · ')),
+            ),
+            const SizedBox(height: TunnSpace.xs),
+            _LabeledValue(
+              label: 'External',
+              value: result == null
+                  ? '—'
+                  : (result.external.isEmpty ? 'unknown' : result.external),
+            ),
+            const SizedBox(height: TunnSpace.xs),
+            Row(
+              children: [
+                Expanded(
+                  child: Text(
+                    note,
+                    maxLines: 1,
+                    overflow: TextOverflow.ellipsis,
+                    style: muted?.copyWith(color: noteColor),
+                  ),
+                ),
+                // Kept in the tree at all times so the row's height never
+                // depends on whether the check failed.
+                Visibility(
+                  visible: failed,
+                  maintainSize: true,
+                  maintainAnimation: true,
+                  maintainState: true,
+                  child: TextButton(
+                    onPressed: onRetry,
+                    child: const Text('Retry'),
+                  ),
+                ),
+              ],
+            ),
+          ],
+        ),
+      ),
     );
   }
 
@@ -433,7 +463,7 @@ class _LabeledValue extends StatelessWidget {
   }
 }
 
-/// One node's ping: before the user asks, an idle card with a Ping button;
+/// One node's ping: before the user asks, an idle card with a Ping icon action;
 /// then a compact summary (best route + average RTT, or the failure) with the
 /// verdict beneath, expanding into the four-route breakdown.
 class _NodePingCard extends StatelessWidget {
@@ -538,36 +568,31 @@ class _NodePingCard extends StatelessWidget {
                       ],
                     ),
                   ),
-                  if (idle)
-                    Padding(
-                      padding: const EdgeInsets.only(left: TunnSpace.xs),
-                      child: FilledButton.tonal(
-                        key: ValueKey('room-info-ping-${ping.node.name}'),
-                        onPressed: onPing,
-                        child: const Text('Ping'),
-                      ),
-                    )
-                  else
-                    SizedBox.square(
-                      dimension: tunnRowActionExtent,
-                      child: Center(
-                        child: busy
-                            ? const SizedBox.square(
-                                dimension: 16,
-                                child: CircularProgressIndicator(
-                                  strokeWidth: 2,
-                                ),
-                              )
-                            : IconButton(
-                                tooltip: 'Ping ${ping.node.name} again',
-                                onPressed: onPing,
-                                icon: const Icon(
-                                  Icons.refresh_rounded,
-                                  size: 20,
-                                ),
+                  SizedBox.square(
+                    dimension: tunnRowActionExtent,
+                    child: Center(
+                      child: busy
+                          ? const SizedBox.square(
+                              dimension: 16,
+                              child: CircularProgressIndicator(
+                                strokeWidth: 2,
                               ),
-                      ),
+                            )
+                          : IconButton(
+                              key: ValueKey(
+                                'room-info-ping-${ping.node.name}',
+                              ),
+                              tooltip: idle
+                                  ? 'Ping ${ping.node.name}'
+                                  : 'Ping ${ping.node.name} again',
+                              onPressed: onPing,
+                              icon: const Icon(
+                                Icons.refresh_rounded,
+                                size: 20,
+                              ),
+                            ),
                     ),
+                  ),
                   if (canExpand)
                     SizedBox.square(
                       dimension: tunnRowActionExtent,

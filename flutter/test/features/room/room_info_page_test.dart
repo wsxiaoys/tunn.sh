@@ -577,9 +577,12 @@ void main() {
     final controller = await readyController(const []);
     final netcheck = _NetcheckProbe();
     final ping = _PingProbe();
+    final card = find.byKey(const ValueKey('room-info-netcheck'));
 
     await tester.pumpWidget(page(controller, netcheck: netcheck, ping: ping));
     await tester.pump();
+    final loading = tester.getSize(card);
+
     netcheck.calls.single.completeError(StateError('no route to relay'));
     await tester.pumpAndSettle();
 
@@ -589,10 +592,7 @@ void main() {
     );
 
     await tester.tap(
-      find.descendant(
-        of: find.byKey(const ValueKey('room-info-netcheck')),
-        matching: find.text('Retry'),
-      ),
+      find.descendant(of: card, matching: find.text('Retry')),
     );
     await tester.pump();
     expect(netcheck.relays, hasLength(2));
@@ -600,6 +600,43 @@ void main() {
     await tester.pumpAndSettle();
     expect(find.textContaining('Network check failed'), findsNothing);
     expect(find.text('cone'), findsOneWidget);
+
+    // Every one of those states is the same shape, so the node list below
+    // never moves while the check runs, fails or recovers.
+    expect(tester.getSize(card), loading);
+  });
+
+  testWidgets('the netcheck card keeps one height from checking to the '
+      'reading', (tester) async {
+    final controller = await readyController(const []);
+    final netcheck = _NetcheckProbe();
+    final ping = _PingProbe();
+    final card = find.byKey(const ValueKey('room-info-netcheck'));
+
+    await tester.pumpWidget(page(controller, netcheck: netcheck, ping: ping));
+    await tester.pump();
+    final loading = tester.getSize(card);
+
+    netcheck.calls.single.complete(_netcheck);
+    await tester.pumpAndSettle();
+    expect(tester.getSize(card), loading);
+
+    // Re-running holds the height too, and so does a reading with more notes
+    // than the one line has room for.
+    await tester.tap(find.byTooltip('Run again'));
+    await tester.pump();
+    expect(tester.getSize(card), loading);
+    netcheck.calls.last.complete(
+      const NetcheckResult(
+        nat: 'symmetric',
+        external: '203.0.113.42:54321',
+        relayRtt: Duration(milliseconds: 18),
+        relayRegion: 'sjc',
+        notes: ['secondary STUN timed out', 'udp hole punch blocked'],
+      ),
+    );
+    await tester.pumpAndSettle();
+    expect(tester.getSize(card), loading);
   });
 
   testWidgets('a room with no online nodes shows an empty state', (
