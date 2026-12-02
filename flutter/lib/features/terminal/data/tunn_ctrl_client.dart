@@ -1,7 +1,7 @@
 import 'dart:async';
 import 'dart:convert';
 
-import 'package:conduit/features/terminal/domain/node_status.dart';
+import 'package:conduit/features/terminal/domain/term_state.dart';
 import 'package:dartssh2/dartssh2.dart';
 
 /// The byte channel a [TunnCtrlClient] speaks the JSON-lines protocol over: a
@@ -36,10 +36,10 @@ class SshForwardChannelTransport implements TunnCtrlTransport {
 }
 
 /// Speaks the node's JSON-lines control protocol: one request object per line
-/// (`{"op":"stats"}`), one response object per line. Requests are serialized
-/// one at a time so concurrent callers can never interleave responses; a
-/// malformed line, an `{"error":...}` reply, EOF, or a timeout resolves the
-/// pending request with null and never throws.
+/// (`{"op":"state"}`, `{"op":"tab",...}`), one response object per line.
+/// Requests are serialized one at a time so concurrent callers can never
+/// interleave responses; a malformed line, an `{"error":...}` reply, EOF, or a
+/// timeout resolves the pending request with null and never throws.
 class TunnCtrlClient {
   TunnCtrlClient(
     this._transport, {
@@ -60,30 +60,43 @@ class TunnCtrlClient {
   /// next request.
   int _pendingDrops = 0;
 
-  /// The node's latest resource sample, or null when unavailable.
-  Future<NodeStats?> fetchStats() async {
-    final response = await _request('stats');
+  /// The active terminal's state snapshot (`{"op":"state"}`): cwd, node stats,
+  /// the attached muxer and its tabs. Null when unavailable.
+  Future<TermState?> fetchState() async {
+    return _stateOf(await _request(const {'op': 'state'}));
+  }
+
+  /// Runs one tab [action] on the attached muxer (`{"op":"tab",...}`) and
+  /// returns the node's updated state, or null on an `{"error":...}` reply or
+  /// any other failure. [id] addresses `select` / `close`; [workspace] scopes
+  /// a herdr `new`.
+  Future<TermState?> tabAction(
+    TerminalTabAction action, {
+    String? id,
+    String? workspace,
+  }) async {
+    return _stateOf(
+      await _request({
+        'op': 'tab',
+        'action': action.wireName,
+        if (id != null && id.isNotEmpty) 'id': id,
+        if (workspace != null && workspace.isNotEmpty) 'workspace': workspace,
+      }),
+    );
+  }
+
+  TermState? _stateOf(Map<String, dynamic>? response) {
     if (response == null || response.containsKey('error')) {
       return null;
     }
-    return NodeStats.fromJson(response);
+    return TermState.fromJson(response);
   }
 
-  /// The active shell's working directory, or null when unavailable.
-  Future<String?> fetchCwd() async {
-    final response = await _request('cwd');
-    if (response == null || response.containsKey('error')) {
-      return null;
-    }
-    final cwd = response['cwd'];
-    return cwd is String && cwd.isNotEmpty ? cwd : null;
-  }
-
-  Future<Map<String, dynamic>?> _request(String op) {
+  Future<Map<String, dynamic>?> _request(Map<String, String> body) {
     if (_closed) {
       return Future<Map<String, dynamic>?>.value();
     }
-    final request = _PendingRequest(op);
+    final request = _PendingRequest(body);
     _queue.add(request);
     _ensureListening();
     _pump();
@@ -110,9 +123,7 @@ class TunnCtrlClient {
     final request = _queue.first;
     request.timer = Timer(requestTimeout, () => _onTimeout(request));
     try {
-      _transport.send(
-        utf8.encode('${jsonEncode(<String, String>{'op': request.op})}\n'),
-      );
+      _transport.send(utf8.encode('${jsonEncode(request.body)}\n'));
     } catch (_) {
       _settle(null);
     }
@@ -216,9 +227,9 @@ class TunnCtrlClient {
 }
 
 class _PendingRequest {
-  _PendingRequest(this.op);
+  _PendingRequest(this.body);
 
-  final String op;
+  final Map<String, String> body;
   final Completer<Map<String, dynamic>?> completer =
       Completer<Map<String, dynamic>?>();
   Timer? timer;

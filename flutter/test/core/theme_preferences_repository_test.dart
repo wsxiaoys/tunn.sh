@@ -29,17 +29,14 @@ void main() {
           ),
           [
             TerminalKeyboardAction.escape,
-            TerminalKeyboardAction.muxer,
             TerminalKeyboardAction.control,
             TerminalKeyboardAction.arrowDown,
-            TerminalKeyboardAction.snippets,
-            TerminalKeyboardAction.upload,
           ],
         );
       },
     );
 
-    test('appends built-in keys introduced after a layout was saved', () async {
+    test('a saved layout gains no new built-in keys', () async {
       final storage = MemoryKvStore();
       await storage.write(
         'tunn.terminal_keyboard_actions.v1',
@@ -53,15 +50,34 @@ void main() {
         const TerminalKeyboardRow(
           items: [
             TerminalKeyboardItem.builtIn(TerminalKeyboardAction.escape),
-            TerminalKeyboardItem.builtIn(TerminalKeyboardAction.muxer),
-            TerminalKeyboardItem.builtIn(TerminalKeyboardAction.snippets),
-            TerminalKeyboardItem.builtIn(TerminalKeyboardAction.upload),
           ],
         ),
       ]);
     });
 
-    test('inserts the unseen muxer right after escape, not at the end', () async {
+    test('an untouched previous default loads as the slim default', () async {
+      final storage = MemoryKvStore();
+      await storage.write(
+        'tunn.terminal_keyboard_rows.v1',
+        jsonEncode([
+          {
+            'height': 50.0,
+            'items': [
+              for (final name in previousDefaultTerminalKeyboardActionNames)
+                {'id': 'builtIn:$name', 'kind': 'builtIn', 'action': name},
+            ],
+          },
+        ]),
+      );
+
+      final preferences = await ThemePreferencesRepository(storage).load();
+
+      expect(preferences.terminalKeyboardRows, [
+        const TerminalKeyboardRow(items: defaultTerminalKeyboardItems),
+      ]);
+    });
+
+    test('drops the retired app-tool keys from a customised layout', () async {
       final storage = MemoryKvStore();
       await storage.write(
         'tunn.terminal_keyboard_rows.v1',
@@ -70,24 +86,19 @@ void main() {
             'height': 50.0,
             'items': [
               {'id': '', 'kind': 'builtIn', 'action': 'escape'},
-              {'id': '', 'kind': 'builtIn', 'action': 'control'},
+              for (final name in ['muxer', 'snippets', 'upload', 'fullscreen'])
+                {'id': '', 'kind': 'builtIn', 'action': name},
+              {'id': '', 'kind': 'builtIn', 'action': 'controlD'},
             ],
           },
         ]),
       );
-      // The saved layout has escape then control; the newly introduced muxer
-      // must land between them, immediately after escape.
+
       final preferences = await ThemePreferencesRepository(storage).load();
 
       expect(
-        preferences.terminalKeyboardRows.first.items.take(3).map(
-          (item) => item.action,
-        ),
-        [
-          TerminalKeyboardAction.escape,
-          TerminalKeyboardAction.muxer,
-          TerminalKeyboardAction.control,
-        ],
+        preferences.terminalKeyboardRows.first.items.map((item) => item.action),
+        [TerminalKeyboardAction.escape, TerminalKeyboardAction.controlD],
       );
     });
 
@@ -113,18 +124,12 @@ void main() {
       );
 
       // A name that resolves to no action drops out cleanly; the surviving
-      // layout is intact and the newly seen muxer migrates in after escape.
+      // layout is intact.
       final preferences = await ThemePreferencesRepository(storage).load();
 
       expect(
         preferences.terminalKeyboardRows.first.items.map((item) => item.action),
-        [
-          TerminalKeyboardAction.escape,
-          TerminalKeyboardAction.muxer,
-          TerminalKeyboardAction.control,
-          TerminalKeyboardAction.snippets,
-          TerminalKeyboardAction.upload,
-        ],
+        [TerminalKeyboardAction.escape, TerminalKeyboardAction.control],
       );
     });
 

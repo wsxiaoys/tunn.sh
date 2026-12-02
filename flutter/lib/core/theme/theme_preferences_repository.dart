@@ -183,6 +183,21 @@ class ThemePreferencesRepository {
         if (rawItems is! List) {
           continue;
         }
+        final rawHeight = rawRow['height'];
+        final height = rawHeight is num
+            ? clampTerminalKeyboardRowHeight(rawHeight.toDouble())
+            : terminalKeyboardRowHeightDefault;
+        // A single row saved as exactly the previous shipped default was never
+        // customised: load the current (slimmer) default instead of carrying
+        // the old strip forward minus the keys that no longer exist.
+        if (decoded.length == 1 && _isPreviousDefault(rawItems)) {
+          return [
+            TerminalKeyboardRow(
+              items: defaultTerminalKeyboardItems,
+              height: height,
+            ),
+          ];
+        }
         final seenBuiltIns = <TerminalKeyboardAction>{};
         final items = <TerminalKeyboardItem>[];
         for (final rawItem in rawItems) {
@@ -206,20 +221,29 @@ class ThemePreferencesRepository {
         if (items.isEmpty) {
           continue;
         }
-        final rawHeight = rawRow['height'];
-        rows.add(
-          TerminalKeyboardRow(
-            items: items,
-            height: rawHeight is num
-                ? clampTerminalKeyboardRowHeight(rawHeight.toDouble())
-                : terminalKeyboardRowHeightDefault,
-          ),
-        );
+        rows.add(TerminalKeyboardRow(items: items, height: height));
       }
       return rows.isEmpty ? defaultTerminalKeyboardRows : rows;
     } catch (_) {
       return defaultTerminalKeyboardRows;
     }
+  }
+
+  /// Whether [rawItems] is the previous shipped default layout, saved
+  /// untouched: every entry a built-in, in exactly that order.
+  bool _isPreviousDefault(List<Object?> rawItems) {
+    if (rawItems.length != previousDefaultTerminalKeyboardActionNames.length) {
+      return false;
+    }
+    for (var i = 0; i < rawItems.length; i++) {
+      final raw = rawItems[i];
+      if (raw is! Map ||
+          raw['kind'] != TerminalKeyboardItemKind.builtIn.name ||
+          raw['action'] != previousDefaultTerminalKeyboardActionNames[i]) {
+        return false;
+      }
+    }
+    return true;
   }
 
   List<TerminalKeyboardItem> _parseTerminalKeyboardItems(String? raw) {
@@ -309,26 +333,11 @@ class ThemePreferencesRepository {
       return rows;
     }
     final first = rows.first;
-    final items = [...first.items];
-    // `muxer` is deliberately treated as unseen for existing users so it
-    // migrates in, but it belongs beside Esc, not at the end of the bar, so
-    // insert it right after the escape item (or at the front when there is no
-    // escape). Every other unseen built-in keeps the append-at-end behaviour.
-    final pending = [...unseen];
-    if (pending.remove(TerminalKeyboardAction.muxer)) {
-      final escapeIndex = items.indexWhere(
-        (item) => item.action == TerminalKeyboardAction.escape,
-      );
-      items.insert(
-        escapeIndex >= 0 ? escapeIndex + 1 : 0,
-        const TerminalKeyboardItem.builtIn(TerminalKeyboardAction.muxer),
-      );
-    }
     return [
       first.copyWith(
         items: [
-          ...items,
-          for (final action in pending) TerminalKeyboardItem.builtIn(action),
+          ...first.items,
+          for (final action in unseen) TerminalKeyboardItem.builtIn(action),
         ],
       ),
       ...rows.skip(1),

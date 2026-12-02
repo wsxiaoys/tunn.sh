@@ -1,12 +1,3 @@
-/// The prefix key a prefix-based muxer (tmux/herdr/screen) listens for, when a
-/// target pins one. Null (the default) means the muxer's own default applies
-/// (Ctrl+B for tmux/herdr, Ctrl+A for screen), so a screen node is not driven
-/// with tmux's chord.
-enum MuxerPrefixKey { controlB, controlA }
-
-/// The fallback prefix when neither the target nor the muxer names one.
-const defaultMuxerPrefixKey = MuxerPrefixKey.controlB;
-
 /// An SSH connection target in the room: the relay itself or one of its nodes.
 ///
 /// Every target authenticates with the app's own Ed25519 [privateKey] — either
@@ -23,7 +14,6 @@ class RoomTarget {
     this.privateKey = '',
     this.passphrase = '',
     this.connectionTimeoutSeconds = 15,
-    this.muxerPrefixKey,
     this.bastionHostId = '',
     this.uploadDirectory = '',
     this.nodeUploadDirectory = '',
@@ -39,11 +29,6 @@ class RoomTarget {
   final String privateKey;
   final String passphrase;
   final int connectionTimeoutSeconds;
-
-  /// The prefix key a prefix-based muxer listens for, pinned on the target
-  /// because the user may move tmux off its default. Null (the default) lets the
-  /// muxer use its own default prefix; ignored by zellij, which has none.
-  final MuxerPrefixKey? muxerPrefixKey;
 
   /// The relay host id this target hops through when the embedded dial bridge
   /// is unavailable. Empty means a direct connection.
@@ -88,7 +73,6 @@ class RoomTarget {
     String? privateKey,
     String? passphrase,
     int? connectionTimeoutSeconds,
-    MuxerPrefixKey? muxerPrefixKey,
     String? bastionHostId,
     String? uploadDirectory,
     String? nodeUploadDirectory,
@@ -106,7 +90,6 @@ class RoomTarget {
       passphrase: passphrase ?? this.passphrase,
       connectionTimeoutSeconds:
           connectionTimeoutSeconds ?? this.connectionTimeoutSeconds,
-      muxerPrefixKey: muxerPrefixKey ?? this.muxerPrefixKey,
       bastionHostId: bastionHostId ?? this.bastionHostId,
       uploadDirectory: uploadDirectory ?? this.uploadDirectory,
       nodeUploadDirectory: nodeUploadDirectory ?? this.nodeUploadDirectory,

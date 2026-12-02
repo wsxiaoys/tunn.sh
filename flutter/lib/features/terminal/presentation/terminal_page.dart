@@ -8,7 +8,7 @@ import 'package:conduit/features/sftp/domain/sftp_repository.dart';
 import 'package:conduit/features/sftp/domain/sftp_upload_file.dart'
     show SftpUploadFile;
 import 'package:conduit/features/sftp/domain/upload_manifest.dart';
-import 'package:conduit/features/terminal/domain/terminal_muxer.dart';
+import 'package:conduit/features/snippets/domain/terminal_snippet.dart';
 import 'package:conduit/features/terminal/domain/terminal_url_extractor.dart';
 import 'package:conduit/features/terminal/presentation/terminal_keyboard_bar.dart';
 import 'package:conduit/features/terminal/presentation/terminal_session_controller.dart';
@@ -20,6 +20,8 @@ import 'package:conduit/features/terminal/presentation/widgets/terminal_files_pa
 import 'package:conduit/features/terminal/presentation/widgets/terminal_header.dart';
 import 'package:conduit/features/terminal/presentation/widgets/terminal_reconnecting_notice.dart';
 import 'package:conduit/features/terminal/presentation/widgets/terminal_surface.dart';
+import 'package:conduit/features/terminal/presentation/widgets/terminal_tab_selector.dart';
+import 'package:conduit/features/terminal/presentation/widgets/terminal_tools_menu.dart';
 import 'package:conduit/features/terminal/presentation/widgets/terminal_upload_sheet.dart';
 import 'package:conduit_vt/conduit_vt.dart';
 import 'package:file_picker/file_picker.dart';
@@ -60,7 +62,6 @@ class _TerminalPageState extends State<TerminalPage> {
   final _focusNode = FocusNode();
   TerminalSessionController? _focusedSession;
   bool _fullscreen = false;
-  bool _muxerScrollMode = false;
   // Input line mode (Web mobile's "Input line"): the soft keyboard stays hidden
   // while reading/scrolling, and a dedicated field composes lines. ON by default
   // so opening a terminal never pops the keyboard; the Compose key and the
@@ -94,9 +95,6 @@ class _TerminalPageState extends State<TerminalPage> {
     final active = widget.workspace.activeSession;
     if (active == null || active == _focusedSession) return;
     _focusedSession = active;
-    if (_muxerScrollMode) {
-      setState(() => _muxerScrollMode = false);
-    }
     WidgetsBinding.instance.addPostFrameCallback((_) {
       if (mounted) _focusTerminalIfDirect();
     });
@@ -246,6 +244,45 @@ class _TerminalPageState extends State<TerminalPage> {
     _focusTerminalIfDirect();
   }
 
+  Future<void> _openTabSelector(TerminalSessionController session) async {
+    await showTerminalTabSelector(
+      context: context,
+      session: session,
+      palette: widget.themeController.palette,
+      brightness: Theme.of(context).brightness,
+    );
+    _focusTerminalIfDirect();
+  }
+
+  void _sendSnippet(
+    TerminalSessionController session,
+    TerminalSnippet snippet,
+  ) {
+    final text = snippet.submit ? '${snippet.text}\r' : snippet.text;
+    if (text.isNotEmpty) {
+      session.sendText(text);
+    }
+    _focusTerminalIfDirect();
+  }
+
+  Widget _buildToolsMenu(
+    TerminalSessionController session,
+    AppPalette palette,
+    Brightness brightness, {
+    Color? color,
+  }) {
+    return TerminalToolsMenu(
+      palette: palette,
+      brightness: brightness,
+      color: color,
+      fullscreen: _fullscreen,
+      onToggleFullscreen: _toggleFullscreen,
+      snippets: widget.themeController.terminalSnippets,
+      onSendSnippet: (snippet) => _sendSnippet(session, snippet),
+      onUpload: () => unawaited(_openUploadFlow(session)),
+    );
+  }
+
   Future<void> _openFilesPanel(TerminalSessionController session) async {
     await showTerminalFilesPanel(
       context: context,
@@ -277,9 +314,6 @@ class _TerminalPageState extends State<TerminalPage> {
             builder: (context, _) {
               final activeSession = widget.workspace.activeSession;
               final brightness = Theme.of(context).brightness;
-              final muxer = activeSession == null
-                  ? null
-                  : parseTerminalMuxer(activeSession.host.shell);
               if (activeSession == null) {
                 return TunnBackdrop(
                   palette: palette,
@@ -305,6 +339,13 @@ class _TerminalPageState extends State<TerminalPage> {
                         onBack: () => Navigator.of(context).pop(),
                         onOpenFiles: () =>
                             unawaited(_openFilesPanel(activeSession)),
+                        onOpenTabs: () =>
+                            unawaited(_openTabSelector(activeSession)),
+                        tools: _buildToolsMenu(
+                          activeSession,
+                          palette,
+                          brightness,
+                        ),
                         inputLineActive: _inputLineMode,
                         keyboardUp: keyboardUp,
                         onToggleKeyboardCompose: _handleKeyboardComposeToggle,
@@ -338,7 +379,6 @@ class _TerminalPageState extends State<TerminalPage> {
                               terminalMouseInput:
                                   widget.themeController.terminalMouseInput,
                               focusNode: _focusNode,
-                              muxerScrollMode: _muxerScrollMode,
                               readOnly: _inputLineMode,
                               onTapTerminal: _inputLineMode
                                   ? _dismissKeyboard
@@ -346,10 +386,6 @@ class _TerminalPageState extends State<TerminalPage> {
                               onTapUrl: widget.onOpenBrowserUrl == null
                                   ? null
                                   : _handleTerminalUrlTap,
-                              onExitMuxerScrollMode: () {
-                                setState(() => _muxerScrollMode = false);
-                                _focusTerminalIfDirect();
-                              },
                             ),
                           ),
                           // The resume link is detached but the session is
@@ -426,24 +462,29 @@ class _TerminalPageState extends State<TerminalPage> {
                       palette: palette,
                       brightness: brightness,
                       rows: widget.themeController.terminalKeyboardRows,
-                      globalSnippets: widget.themeController.terminalSnippets,
                       fullscreen: _fullscreen,
-                      onToggleFullscreen: _toggleFullscreen,
                       inputLineActive: _inputLineMode,
                       keyboardUp: keyboardUp,
                       onToggleKeyboardCompose: _handleKeyboardComposeToggle,
-                      onUpload: () => unawaited(_openUploadFlow(activeSession)),
-                      muxer: muxer,
-                      muxerPrefixKey: activeSession.host.muxerPrefixKey,
-                      muxerScrollMode: _muxerScrollMode,
-                      onEnterMuxerScrollMode: () {
-                        setState(() => _muxerScrollMode = true);
-                        _focusTerminalIfDirect();
-                      },
-                      onExitMuxerScrollMode: () {
-                        setState(() => _muxerScrollMode = false);
-                        _focusTerminalIfDirect();
-                      },
+                      // The header is hidden in fullscreen, so the bar's
+                      // leading slot carries the `[N]` tabs button and the
+                      // tools menu (the way out of fullscreen).
+                      leadingActions: [
+                        TerminalTabCountButton(
+                          session: activeSession,
+                          palette: palette,
+                          brightness: brightness,
+                          color: palette.mutedForegroundFor(brightness),
+                          onPressed: () =>
+                              unawaited(_openTabSelector(activeSession)),
+                        ),
+                        _buildToolsMenu(
+                          activeSession,
+                          palette,
+                          brightness,
+                          color: palette.mutedForegroundFor(brightness),
+                        ),
+                      ],
                     ),
                   ],
                 ),

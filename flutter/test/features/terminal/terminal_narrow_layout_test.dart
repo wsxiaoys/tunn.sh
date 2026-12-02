@@ -1,7 +1,6 @@
 import 'package:conduit/core/theme/app_palette.dart';
 import 'package:conduit/core/theme/terminal_appearance.dart';
 import 'package:conduit/core/theme/theme_controller.dart';
-import 'package:conduit/features/room/domain/room_target.dart';
 import 'package:conduit/features/terminal/presentation/terminal_keyboard_bar.dart';
 import 'package:conduit/features/terminal/presentation/terminal_page.dart';
 import 'package:conduit/features/terminal/presentation/terminal_workspace_controller.dart';
@@ -77,14 +76,7 @@ void main() {
                       ],
                     ),
                   ],
-                  globalSnippets: const [],
                   fullscreen: false,
-                  onToggleFullscreen: () {},
-                  onEnterMuxerScrollMode: () {},
-                  onExitMuxerScrollMode: () {},
-                  muxer: null,
-                  muxerPrefixKey: MuxerPrefixKey.controlB,
-                  muxerScrollMode: false,
                 ),
               ],
             ),
@@ -103,8 +95,10 @@ void main() {
     expect(find.text('Esc'), findsOneWidget);
     expect(find.text('Tab'), findsOneWidget);
 
-    // Arrows are pinned inside the drawer, so they only appear once it opens.
+    // The full arrow pad is pinned inside the drawer, so it only appears once
+    // it opens (the collapsed strip carries just Up / Down).
     expect(find.byKey(keyboardBarArrowsKey), findsNothing);
+    expect(find.byIcon(Icons.keyboard_arrow_left_rounded), findsNothing);
     await tester.tap(find.byKey(keyboardBarToggleKey));
     await tester.pumpAndSettle();
 

@@ -11,6 +11,7 @@ import 'package:conduit/features/terminal/domain/roaming_terminal_session.dart';
 import 'package:conduit/features/terminal/domain/ssh_session_aux.dart';
 import 'package:conduit/features/terminal/domain/ssh_terminal_repository.dart';
 import 'package:conduit/features/terminal/domain/ssh_terminal_session.dart';
+import 'package:conduit/features/terminal/domain/term_state.dart';
 import 'package:conduit/features/terminal/domain/terminal_string_sequence_filter.dart';
 import 'package:conduit/features/terminal/domain/tunn_dial.dart';
 import 'package:conduit/features/terminal/presentation/terminal_files_cache.dart';
@@ -31,8 +32,7 @@ class TerminalSessionController extends ChangeNotifier {
     required this.host,
     required this.repository,
     this.connectivity,
-    this.statsPollInterval = const Duration(seconds: 5),
-    this.cwdPollInterval = const Duration(seconds: 3),
+    this.statePollInterval = const Duration(seconds: 3),
     this.cpuWarmupDelay = const Duration(milliseconds: 1200),
     this.prefetchDebounce = const Duration(milliseconds: 1200),
     this.reconnectInitialDelay = const Duration(seconds: 1),
@@ -49,13 +49,11 @@ class TerminalSessionController extends ChangeNotifier {
   final SshTerminalRepository repository;
   final NetworkConnectivity? connectivity;
 
-  /// How often the node's cpu/mem/disk sample is refreshed while connected.
-  final Duration statsPollInterval;
+  /// How often the terminal's state (cwd, node stats, muxer tabs) is refreshed
+  /// over `tunn.ctrl:0` while connected — one request carries all three.
+  final Duration statePollInterval;
 
-  /// How often the active shell's working directory is refreshed.
-  final Duration cwdPollInterval;
-
-  /// A second stats read this long after connect, because Linux `/proc/stat`
+  /// A second state read this long after connect, because Linux `/proc/stat`
   /// needs two samples to compute a CPU percentage.
   final Duration cpuWarmupDelay;
 
@@ -113,13 +111,13 @@ class TerminalSessionController extends ChangeNotifier {
   String? _cwd;
   String? _gitBranch;
   NodeStats? _nodeStats;
-  Timer? _statsTimer;
-  Timer? _cwdTimer;
+  String _muxer = '';
+  List<TerminalTab> _tabs = const [];
+  Timer? _stateTimer;
   Timer? _cpuWarmupTimer;
   Timer? _prefetchTimer;
-  bool _pollingCwd = false;
-  bool _pollingStats = false;
-  int _cwdPollCount = 0;
+  bool _pollingState = false;
+  int _statePollCount = 0;
   // Bumped whenever polling stops, so an in-flight poll that resolves after a
   // disconnect cannot repopulate the cleared status.
   int _statusEpoch = 0;
@@ -162,6 +160,27 @@ class TerminalSessionController extends ChangeNotifier {
 
   /// The node's latest cpu/mem/disk sample, or null when unavailable.
   NodeStats? get nodeStats => _nodeStats;
+
+  /// The multiplexer the active shell is attached to (`tmux`, `herdr`,
+  /// `zellij`), or empty for a plain shell / an unreachable node.
+  String get muxer => _muxer;
+
+  /// The tabs of the attached muxer session, in the muxer's order; empty for a
+  /// plain shell.
+  List<TerminalTab> get tabs => _tabs;
+
+  /// The focused tab, or null when there are no tabs (or none is active).
+  TerminalTab? get activeTab {
+    for (final tab in _tabs) {
+      if (tab.active) {
+        return tab;
+      }
+    }
+    return null;
+  }
+
+  /// Whether the tab selector has anything to offer: a muxer with tabs.
+  bool get hasTabs => _muxer.isNotEmpty && _tabs.isNotEmpty;
 
   /// The auxiliary capabilities of the active session, when it exposes any.
   SshSessionAux? get _aux {
@@ -485,8 +504,13 @@ class TerminalSessionController extends ChangeNotifier {
     }
   }
 
-  void sendKey(TerminalKey key) {
-    terminal.keyInput(key, ctrl: keyboard.ctrl, alt: keyboard.alt);
+  void sendKey(TerminalKey key, {bool shift = false}) {
+    terminal.keyInput(
+      key,
+      shift: shift,
+      ctrl: keyboard.ctrl,
+      alt: keyboard.alt,
+    );
     keyboard.clearModifiers();
   }
 
@@ -638,45 +662,42 @@ class TerminalSessionController extends ChangeNotifier {
     _scheduleAutoReconnect();
   }
 
-  /// Begins polling cwd and stats for a session that exposes [SshSessionAux].
-  /// A session without those capabilities polls nothing.
+  /// Begins polling the terminal state for a session that exposes
+  /// [SshSessionAux]. A session without those capabilities polls nothing.
   void _startStatusPolling() {
     _stopStatusPolling();
     if (_aux == null) {
       return;
     }
-    _cwdPollCount = 0;
-    unawaited(_pollCwd());
-    unawaited(_pollStats());
+    _statePollCount = 0;
+    unawaited(_pollState());
     _cpuWarmupTimer = Timer(cpuWarmupDelay, () {
       if (_nodeStats == null || _nodeStats!.cpu < 0) {
-        unawaited(_pollStats());
+        unawaited(_pollState());
       }
     });
-    _statsTimer = Timer.periodic(
-      statsPollInterval,
-      (_) => unawaited(_pollStats()),
+    _stateTimer = Timer.periodic(
+      statePollInterval,
+      (_) => unawaited(_pollState()),
     );
-    _cwdTimer = Timer.periodic(cwdPollInterval, (_) => unawaited(_pollCwd()));
   }
 
   void _stopStatusPolling() {
     _statusEpoch += 1;
-    _statsTimer?.cancel();
-    _cwdTimer?.cancel();
+    _stateTimer?.cancel();
     _cpuWarmupTimer?.cancel();
-    _statsTimer = null;
-    _cwdTimer = null;
+    _stateTimer = null;
     _cpuWarmupTimer = null;
-    _pollingCwd = false;
-    _pollingStats = false;
-    _cwdPollCount = 0;
+    _pollingState = false;
+    _statePollCount = 0;
   }
 
   void _clearNodeStatus() {
     _cwd = null;
     _gitBranch = null;
     _nodeStats = null;
+    _muxer = '';
+    _tabs = const [];
   }
 
   /// Debounces a files prefetch for a new [cwd], so a shell that walks through
@@ -700,46 +721,139 @@ class TerminalSessionController extends ChangeNotifier {
     await filesCache.reset();
   }
 
-  Future<void> _pollCwd() async {
-    if (_disposed || !isConnected || _pollingCwd) {
+  Future<void> _pollState() async {
+    if (_disposed || !isConnected || _pollingState) {
       return;
     }
     final aux = _aux;
     if (aux == null) {
       return;
     }
-    _pollingCwd = true;
+    _pollingState = true;
     final epoch = _statusEpoch;
     try {
-      final cwd = await aux.fetchCwd();
-      if (_disposed || !isConnected || epoch != _statusEpoch) {
+      final state = await aux.fetchState();
+      if (_disposed || !isConnected || epoch != _statusEpoch || state == null) {
+        // A failed poll keeps the last snapshot: status is best-effort.
         return;
       }
-      if (cwd != null && cwd.isNotEmpty) {
-        if (cwd != _cwd) {
-          _cwd = cwd;
-          _gitBranch = null;
-          _notifyStatus();
-          unawaited(_resolveBranch(cwd));
-          _schedulePrefetch(cwd);
-        }
-      } else if (_cwd != null) {
-        _cwd = null;
-        _gitBranch = null;
-        _notifyStatus();
-      }
-      _cwdPollCount += 1;
+      _applyState(state);
+      _statePollCount += 1;
       // `git checkout` does not move the folder, so refresh the branch every
-      // few cwd polls as well as on a folder change.
+      // few polls as well as on a folder change.
       final current = _cwd;
-      if (current != null && _cwdPollCount % 3 == 0) {
+      if (current != null && _statePollCount % 3 == 0) {
         unawaited(_resolveBranch(current));
       }
     } catch (_) {
       // A status probe must never surface an error.
     } finally {
-      _pollingCwd = false;
+      _pollingState = false;
     }
+  }
+
+  /// Folds one [TermState] snapshot (a poll, or a tab action's reply) into
+  /// the controller and notifies once if anything visible changed.
+  void _applyState(TermState state) {
+    var changed = false;
+    final cwd = state.cwd;
+    if (cwd.isNotEmpty) {
+      if (cwd != _cwd) {
+        _cwd = cwd;
+        _gitBranch = null;
+        changed = true;
+        unawaited(_resolveBranch(cwd));
+        _schedulePrefetch(cwd);
+      }
+    } else if (_cwd != null) {
+      _cwd = null;
+      _gitBranch = null;
+      changed = true;
+    }
+    // A snapshot without a stats sample keeps the last one rather than
+    // blanking the meta row.
+    final stats = state.stats;
+    if (stats != null && stats != _nodeStats) {
+      _nodeStats = stats;
+      changed = true;
+    }
+    if (state.muxer != _muxer) {
+      _muxer = state.muxer;
+      changed = true;
+    }
+    if (!listEquals(state.tabs, _tabs)) {
+      _tabs = state.tabs;
+      changed = true;
+    }
+    if (changed) {
+      _notifyStatus();
+    }
+  }
+
+  /// Focuses tab [id] on the attached muxer.
+  Future<bool> selectTab(String id) {
+    // Optimistically move the highlight so a swipe or tap feels instant; the
+    // node's reply (or the next poll) is the source of truth.
+    if (_tabs.any((tab) => tab.id == id)) {
+      _tabs = List.unmodifiable([
+        for (final tab in _tabs) tab.copyWith(active: tab.id == id),
+      ]);
+      _notifyStatus();
+    }
+    return _runTabAction(TerminalTabAction.select, id: id);
+  }
+
+  /// Opens a new tab; [workspace] scopes it to a herdr workspace.
+  Future<bool> newTab({String? workspace}) =>
+      _runTabAction(TerminalTabAction.newTab, workspace: workspace);
+
+  /// Closes tab [id] on the attached muxer.
+  Future<bool> closeTab(String id) =>
+      _runTabAction(TerminalTabAction.close, id: id);
+
+  /// Focuses the tab [offset] places from the active one (−1 previous, +1
+  /// next), clamped to the ends: a header swipe past the last tab is a no-op.
+  Future<bool> selectAdjacentTab(int offset) async {
+    if (_tabs.length < 2) {
+      return false;
+    }
+    final current = _tabs.indexWhere((tab) => tab.active);
+    final from = current < 0 ? 0 : current;
+    final target = (from + offset).clamp(0, _tabs.length - 1);
+    if (target == from) {
+      return false;
+    }
+    return selectTab(_tabs[target].id);
+  }
+
+  /// Runs one tab action and applies the node's updated state immediately.
+  /// Returns whether the node accepted it; a refusal re-polls so an
+  /// optimistic highlight snaps back.
+  Future<bool> _runTabAction(
+    TerminalTabAction action, {
+    String? id,
+    String? workspace,
+  }) async {
+    final aux = _aux;
+    if (aux == null || !isConnected) {
+      return false;
+    }
+    final epoch = _statusEpoch;
+    TermState? state;
+    try {
+      state = await aux.tabAction(action, id: id, workspace: workspace);
+    } catch (_) {
+      state = null;
+    }
+    if (_disposed || !isConnected || epoch != _statusEpoch) {
+      return false;
+    }
+    if (state == null) {
+      unawaited(_pollState());
+      return false;
+    }
+    _applyState(state);
+    return true;
   }
 
   Future<void> _resolveBranch(String cwd) async {
@@ -791,30 +905,6 @@ class TerminalSessionController extends ChangeNotifier {
     }
     _gitBranch = branch;
     _notifyStatus();
-  }
-
-  Future<void> _pollStats() async {
-    if (_disposed || !isConnected || _pollingStats) {
-      return;
-    }
-    final aux = _aux;
-    if (aux == null) {
-      return;
-    }
-    _pollingStats = true;
-    final epoch = _statusEpoch;
-    try {
-      final stats = await aux.fetchStats();
-      if (_disposed || !isConnected || epoch != _statusEpoch || stats == null) {
-        return;
-      }
-      _nodeStats = stats;
-      _notifyStatus();
-    } catch (_) {
-      // Stats are best-effort; keep the last sample on a failure.
-    } finally {
-      _pollingStats = false;
-    }
   }
 
   void _notifyStatus() {

@@ -15,6 +15,7 @@ import 'package:conduit/features/terminal/domain/node_status.dart';
 import 'package:conduit/features/terminal/domain/ssh_session_aux.dart';
 import 'package:conduit/features/terminal/domain/ssh_terminal_repository.dart';
 import 'package:conduit/features/terminal/domain/ssh_terminal_session.dart';
+import 'package:conduit/features/terminal/domain/term_state.dart';
 import 'package:conduit/features/terminal/domain/tunn_dial.dart';
 import 'package:dartssh2/dartssh2.dart';
 import 'package:flutter/foundation.dart';
@@ -123,10 +124,14 @@ class DartSshTerminalSession implements SshTerminalSession, SshSessionAux {
   }
 
   @override
-  Future<NodeStats?> fetchStats() async => (await _ctrl())?.fetchStats();
+  Future<TermState?> fetchState() async => (await _ctrl())?.fetchState();
 
   @override
-  Future<String?> fetchCwd() async => (await _ctrl())?.fetchCwd();
+  Future<TermState?> tabAction(
+    TerminalTabAction action, {
+    String? id,
+    String? workspace,
+  }) async => (await _ctrl())?.tabAction(action, id: id, workspace: workspace);
 
   @override
   Future<ExecOutput> exec(
