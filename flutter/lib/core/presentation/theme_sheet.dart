@@ -3,7 +3,6 @@ import 'package:conduit/core/theme/app_palette.dart';
 import 'package:conduit/core/theme/app_theme.dart';
 import 'package:conduit/core/theme/terminal_appearance.dart';
 import 'package:conduit/core/theme/theme_controller.dart';
-import 'package:conduit/features/snippets/presentation/snippet_editor.dart';
 import 'package:flutter/material.dart';
 import 'package:flutter/services.dart';
 
@@ -314,21 +313,6 @@ class _TerminalAppearanceControls extends StatelessWidget {
             ),
             value: controller.terminalMouseInput,
             onChanged: controller.setTerminalMouseInput,
-          ),
-        ),
-        const SizedBox(height: 14),
-        Container(
-          padding: const EdgeInsets.fromLTRB(14, 12, 14, 12),
-          decoration: BoxDecoration(
-            color: colorScheme.surface,
-            borderRadius: BorderRadius.circular(14),
-            border: Border.all(color: colorScheme.outlineVariant),
-          ),
-          child: SnippetListEditor(
-            title: 'Global snippets',
-            caption: 'Shown from the Snip key-row menu on every machine.',
-            snippets: controller.terminalSnippets,
-            onChanged: controller.setTerminalSnippets,
           ),
         ),
       ],

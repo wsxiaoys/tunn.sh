@@ -3,7 +3,6 @@ import 'dart:convert';
 import 'package:conduit/core/storage/local_kv_store.dart';
 import 'package:conduit/core/theme/app_palette.dart';
 import 'package:conduit/core/theme/terminal_appearance.dart';
-import 'package:conduit/features/snippets/domain/terminal_snippet.dart';
 import 'package:flutter/material.dart';
 
 class ThemePreferences {
@@ -13,7 +12,6 @@ class ThemePreferences {
     this.terminalFont = TerminalFontOption.atkynsonNerdFont,
     this.terminalFontSize = terminalFontSizeDefault,
     this.terminalKeyboardRows = defaultTerminalKeyboardRows,
-    this.terminalSnippets = const [],
     this.terminalMouseInput = true,
     this.terminalEnterSequence = TerminalEnterSequence.cr,
   });
@@ -23,7 +21,6 @@ class ThemePreferences {
   final TerminalFontOption terminalFont;
   final double terminalFontSize;
   final List<TerminalKeyboardRow> terminalKeyboardRows;
-  final List<TerminalSnippet> terminalSnippets;
   final bool terminalMouseInput;
   final TerminalEnterSequence terminalEnterSequence;
 }
@@ -40,7 +37,6 @@ class ThemePreferencesRepository {
   static const _terminalKeyboardRowsKey = 'tunn.terminal_keyboard_rows.v1';
   static const _terminalKeyboardSeenActionsKey =
       'tunn.terminal_keyboard_seen_actions.v1';
-  static const _terminalSnippetsKey = 'tunn.terminal_snippets.v1';
   static const _terminalMouseInputKey = 'tunn.terminal_mouse_input.v1';
   static const _terminalEnterSequenceKey = 'tunn.terminal_enter_sequence.v1';
 
@@ -60,7 +56,6 @@ class ThemePreferencesRepository {
     final rawTerminalKeyboardSeenActions = await _storage.read(
       _terminalKeyboardSeenActionsKey,
     );
-    final rawTerminalSnippets = await _storage.read(_terminalSnippetsKey);
     final rawTerminalMouseInput = await _storage.read(_terminalMouseInputKey);
     final rawTerminalEnterSequence = await _storage.read(
       _terminalEnterSequenceKey,
@@ -91,7 +86,6 @@ class ThemePreferencesRepository {
           ? terminalFontSizeDefault
           : clampTerminalFontSize(terminalFontSize),
       terminalKeyboardRows: terminalKeyboardRows,
-      terminalSnippets: _parseTerminalSnippets(rawTerminalSnippets),
       terminalMouseInput: rawTerminalMouseInput == null
           ? true
           : rawTerminalMouseInput == 'true',
@@ -125,14 +119,6 @@ class ThemePreferencesRepository {
       TerminalKeyboardAction.values.map((action) => action.name).join(','),
     );
     await _storage.write(
-      _terminalSnippetsKey,
-      jsonEncode(
-        preferences.terminalSnippets
-            .map((snippet) => snippet.toJson())
-            .toList(),
-      ),
-    );
-    await _storage.write(
       _terminalMouseInputKey,
       preferences.terminalMouseInput.toString(),
     );
@@ -140,24 +126,6 @@ class ThemePreferencesRepository {
       _terminalEnterSequenceKey,
       preferences.terminalEnterSequence.name,
     );
-  }
-
-  List<TerminalSnippet> _parseTerminalSnippets(String? raw) {
-    if (raw == null || raw.trim().isEmpty) {
-      return const [];
-    }
-    try {
-      final decoded = jsonDecode(raw);
-      if (decoded is! List) {
-        return const [];
-      }
-      return decoded
-          .map(TerminalSnippet.fromJson)
-          .whereType<TerminalSnippet>()
-          .toList(growable: false);
-    } catch (_) {
-      return const [];
-    }
   }
 
   List<TerminalKeyboardRow> _parseTerminalKeyboardRows(

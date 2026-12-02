@@ -1,5 +1,4 @@
 import 'package:conduit/core/theme/app_palette.dart';
-import 'package:conduit/features/snippets/domain/terminal_snippet.dart';
 import 'package:flutter/material.dart';
 
 /// The tools menu button.
@@ -7,27 +6,20 @@ const terminalToolsMenuKey = Key('terminalToolsMenu');
 
 /// The app-level tools that used to ride the keyboard strip as keys, gathered
 /// into one compact menu so the key bar holds terminal keys only.
-enum TerminalTool { snippets, upload }
+enum TerminalTool { upload }
 
-/// A `⋯` menu with the terminal's app-level tools: insert a snippet and upload
-/// a file. A tool whose callback is null is left out (no upload target, for
-/// instance).
+/// A `⋯` menu with the terminal's app-level tools: upload a file. A tool whose
+/// callback is null is left out (no upload target, for instance).
 class TerminalToolsMenu extends StatelessWidget {
   const TerminalToolsMenu({
     required this.palette,
     required this.brightness,
-    required this.snippets,
-    required this.onSendSnippet,
     this.onUpload,
     super.key,
   });
 
   final AppPalette palette;
   final Brightness brightness;
-
-  /// The saved snippets; the Snippets entry opens a picker over them.
-  final List<TerminalSnippet> snippets;
-  final ValueChanged<TerminalSnippet> onSendSnippet;
 
   /// Opens the upload sheet; null hides the entry.
   final VoidCallback? onUpload;
@@ -45,74 +37,17 @@ class TerminalToolsMenu extends StatelessWidget {
       constraints: const BoxConstraints(minWidth: 180),
       onSelected: (tool) {
         switch (tool) {
-          case TerminalTool.snippets:
-            _pickSnippet(context);
           case TerminalTool.upload:
             onUpload?.call();
         }
       },
       itemBuilder: (context) => [
-        const PopupMenuItem(
-          value: TerminalTool.snippets,
-          child: _ToolRow(icon: Icons.code_rounded, label: 'Snippets'),
-        ),
         if (onUpload != null)
           const PopupMenuItem(
             value: TerminalTool.upload,
             child: _ToolRow(icon: Icons.upload_file_rounded, label: 'Upload'),
           ),
       ],
-    );
-  }
-
-  void _pickSnippet(BuildContext context) {
-    final valid = snippets.where((snippet) => snippet.isValid).toList();
-    showModalBottomSheet<void>(
-      context: context,
-      useSafeArea: true,
-      showDragHandle: true,
-      backgroundColor: palette.panelFor(brightness),
-      builder: (context) {
-        if (valid.isEmpty) {
-          return const Padding(
-            padding: EdgeInsets.fromLTRB(20, 0, 20, 32),
-            child: Text('No snippets saved'),
-          );
-        }
-        return ListView(
-          shrinkWrap: true,
-          padding: const EdgeInsets.only(bottom: 16),
-          children: [
-            for (final snippet in valid)
-              ListTile(
-                leading: Icon(
-                  snippet.hidden
-                      ? Icons.visibility_off_rounded
-                      : Icons.code_rounded,
-                  size: 18,
-                ),
-                title: Text(
-                  snippet.label,
-                  maxLines: 1,
-                  overflow: TextOverflow.ellipsis,
-                ),
-                subtitle: !snippet.hidden && snippet.text.isNotEmpty
-                    ? Text(
-                        snippet.submit
-                            ? '${snippet.text} + Enter'
-                            : snippet.text,
-                        maxLines: 1,
-                        overflow: TextOverflow.ellipsis,
-                      )
-                    : null,
-                onTap: () {
-                  Navigator.of(context).pop();
-                  onSendSnippet(snippet);
-                },
-              ),
-          ],
-        );
-      },
     );
   }
 }

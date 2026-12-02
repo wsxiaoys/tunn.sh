@@ -4,7 +4,6 @@ import 'package:conduit/core/storage/local_kv_store.dart';
 import 'package:conduit/core/theme/app_palette.dart';
 import 'package:conduit/core/theme/terminal_appearance.dart';
 import 'package:conduit/core/theme/theme_preferences_repository.dart';
-import 'package:conduit/features/snippets/domain/terminal_snippet.dart';
 import 'package:flutter/material.dart';
 import 'package:flutter_test/flutter_test.dart';
 
@@ -264,29 +263,6 @@ void main() {
 
       final preferences = await repository.load();
       expect(preferences.terminalEnterSequence, TerminalEnterSequence.crlf);
-    });
-
-    test('persists and loads global snippets', () async {
-      final storage = MemoryKvStore();
-      final repository = ThemePreferencesRepository(storage);
-      const snippet = TerminalSnippet(
-        id: 'snippet:one',
-        label: 'Deploy',
-        text: 'deploy production',
-        hidden: true,
-      );
-
-      await repository.save(
-        const ThemePreferences(
-          themeMode: ThemeMode.dark,
-          palette: AppPalette.synthwave,
-          terminalSnippets: [snippet],
-        ),
-      );
-
-      final preferences = await repository.load();
-
-      expect(preferences.terminalSnippets, [snippet]);
     });
   });
 }

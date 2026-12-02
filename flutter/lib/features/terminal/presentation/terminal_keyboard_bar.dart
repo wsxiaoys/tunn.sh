@@ -8,9 +8,9 @@ import 'package:flutter/gestures.dart';
 import 'package:flutter/material.dart';
 import 'package:flutter/services.dart';
 
-/// The terminal's key bar: pure terminal keys. App-level tools (upload and
-/// snippets) live in the header's tools menu, and the muxer's tabs in the
-/// `[N]` tab selector, so nothing here blind-fires muxer chords.
+/// The terminal's key bar: pure terminal keys. App-level tools (upload) live
+/// in the header's tools menu, and the muxer's tabs in the `[N]` tab selector,
+/// so nothing here blind-fires muxer chords.
 class TerminalKeyboardBar extends StatefulWidget {
   const TerminalKeyboardBar({
     required this.controller,
