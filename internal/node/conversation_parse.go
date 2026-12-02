@@ -1,0 +1,586 @@
+package node
+
+import (
+	"encoding/json"
+	"strconv"
+	"strings"
+	"time"
+)
+
+// ── conversation wire model ────────────────────────────────────────────────
+
+// convMessage is one conversation message as a client reads it: a clean text
+// body with every tool call already dropped. Thinking carries the harness's
+// optional reasoning text, kept apart so the UI can collapse it by default.
+type convMessage struct {
+	ID       string `json:"id"`
+	Role     string `json:"role"`
+	Text     string `json:"text"`
+	Thinking string `json:"thinking,omitempty"`
+	TS       int64  `json:"ts,omitempty"`
+}
+
+// convMessageLimit bounds one reset fetch: the most recent messages only.
+const convMessageLimit = 100
+
+// convTextLimit bounds the total text one response carries, so a single JSON
+// line stays reasonable (the wire contract caps it at ~512 KiB).
+const convTextLimit = 256 << 10
+
+// convByteLimit bounds one reset fetch's transcript read: a long session is
+// tailed from its last bytes rather than loaded whole.
+const convByteLimit = 4 << 20
+
+// conversation harness names, as they appear on TermState / Tab and on the
+// conversation reply.
+const (
+	harnessClaude   = "claude"
+	harnessCodex    = "codex"
+	harnessOpencode = "opencode"
+	harnessPi       = "pi"
+)
+
+// ── XML magic blocks ───────────────────────────────────────────────────────
+
+// magicTags are harness-injected wrapper elements whose content is never
+// conversation: prompts, memories, environment notes and command echoes the
+// agent's own tooling splices around real user text. They are stripped before
+// a message reaches a client, so none of them can render as a fake bubble.
+var magicTags = []string{
+	"system-reminder",
+	"recalled-memory",
+	"memory_notice",
+	"local-command-caveat",
+	"command-name",
+	"command-message",
+	"task-notification",
+	"environment_context",
+	"INSTRUCTIONS",
+	"permissions instructions",
+	"conversation_history",
+	"peer_message",
+	"goal_stall_check",
+	"system-interrupt",
+	"ultrawork-mode",
+}
+
+// stripMagic removes every known harness-injected wrapper from s — opening /
+// closing pair and anything between them, plus a bare opening tag whose close
+// tag is missing (only the tag is dropped then, never the text after it).
+// A tag name must end at a boundary so "<command-name-x>" is left alone.
+func stripMagic(s string) string {
+	for _, tag := range magicTags {
+		s = stripTag(s, tag)
+	}
+	return collapseBlank(s)
+}
+
+// stripTag removes one tag's wrapper from s. A name that merely starts with
+// tag ("<command-name-x>") is not a match.
+func stripTag(s, tag string) string {
+	open := "<" + tag
+	elem := "</" + tag + ">"
+	var b strings.Builder
+	for {
+		i := strings.Index(s, open)
+		if i < 0 {
+			b.WriteString(s)
+			return b.String()
+		}
+		after := s[i+len(open):]
+		if after != "" && !isTagBound(after[0]) {
+			b.WriteString(s[:i+len(open)])
+			s = after
+			continue
+		}
+		b.WriteString(s[:i])
+		gt := strings.IndexByte(after, '>')
+		if gt < 0 { // an unterminated tag: nothing more can be safely cut
+			return b.String()
+		}
+		if gt > 0 && after[gt-1] == '/' { // self-closing: drop the tag alone
+			s = after[gt+1:]
+			continue
+		}
+		body := after[gt+1:]
+		if j := strings.Index(body, elem); j >= 0 {
+			s = body[j+len(elem):]
+			continue
+		}
+		s = body // no close tag: keep the body, the wrapper alone was noise
+	}
+}
+
+func isTagBound(b byte) bool {
+	return b == '>' || b == '/' || b == ' ' || b == '\t' || b == '\n' || b == '\r'
+}
+
+// collapseBlank trims s and folds runs of blank lines into one, so stripping
+// wrappers out of the middle of a message does not leave a hole behind.
+func collapseBlank(s string) string {
+	s = strings.TrimSpace(s)
+	if s == "" {
+		return ""
+	}
+	for strings.Contains(s, "\n\n\n") {
+		s = strings.ReplaceAll(s, "\n\n\n", "\n\n")
+	}
+	return s
+}
+
+// ── transcript reading ─────────────────────────────────────────────────────
+
+// transcript is one harness's session: the file to tail (path) or the SQLite
+// database to query (db), and the opaque session id used to detect a switch.
+// Exactly one of path and db is set.
+type transcript struct {
+	harness   string
+	path      string
+	db        string
+	sessionID string
+}
+
+// parseTranscript reads a harness's transcript bytes into clean messages and
+// the latest model it names. Unknown lines are skipped rather than failing the
+// whole read, so one new field upstream never blanks a conversation.
+func parseTranscript(harness string, data []byte) ([]convMessage, string) {
+	var msgs []convMessage
+	var model string
+	for _, line := range strings.Split(string(data), "\n") {
+		line = strings.TrimSpace(line)
+		if line == "" {
+			continue
+		}
+		var m convMessage
+		var ok bool
+		var lineModel string
+		switch harness {
+		case harnessClaude:
+			m, lineModel, ok = parseClaudeLine(line)
+		case harnessCodex:
+			m, lineModel, ok = parseCodexLine(line)
+		case harnessPi:
+			m, lineModel, ok = parsePiLine(line)
+		default:
+			m, lineModel, ok = parseClaudeLine(line)
+		}
+		if lineModel != "" {
+			model = lineModel
+		}
+		if !ok {
+			continue
+		}
+		m.Text = stripMagic(m.Text)
+		m.Thinking = stripMagic(m.Thinking)
+		if m.Role == "user" && m.Text == "" {
+			continue // a tool_result-only or wrapper-only user turn
+		}
+		if m.Text == "" && m.Thinking == "" {
+			continue
+		}
+		msgs = append(msgs, m)
+	}
+	return coalesce(msgs), model
+}
+
+// coalesce folds consecutive assistant fragments into one message: a turn's
+// text is emitted either side of the tool calls that were dropped, and the
+// client should read it as a single reply.
+func coalesce(msgs []convMessage) []convMessage {
+	out := msgs[:0]
+	for _, m := range msgs {
+		if n := len(out); n > 0 && out[n-1].Role == "assistant" && m.Role == "assistant" {
+			out[n-1].Text = joinText(out[n-1].Text, m.Text)
+			out[n-1].Thinking = joinText(out[n-1].Thinking, m.Thinking)
+			if out[n-1].TS == 0 {
+				out[n-1].TS = m.TS
+			}
+			continue
+		}
+		out = append(out, m)
+	}
+	return out
+}
+
+func joinText(a, b string) string {
+	switch {
+	case a == "":
+		return b
+	case b == "":
+		return a
+	}
+	return a + "\n\n" + b
+}
+
+// ── content blocks ─────────────────────────────────────────────────────────
+
+// contentBlock is one entry of a rich content array. Every harness spells the
+// text and thinking fields the same way; tool calls carry neither and are
+// dropped by construction.
+type contentBlock struct {
+	Type     string `json:"type"`
+	Text     string `json:"text"`
+	Thinking string `json:"thinking"`
+	// Codex names the reasoning list "summary", each entry a summary_text.
+	Summary []struct {
+		Text string `json:"text"`
+	} `json:"summary"`
+}
+
+// contentText folds a message body — a bare string, or an array of blocks —
+// into its text and thinking parts. tool_use / tool_result blocks contribute
+// nothing, which is how tool calls disappear from the conversation.
+func contentText(raw json.RawMessage) (text, thinking string) {
+	if len(raw) == 0 {
+		return "", ""
+	}
+	var s string
+	if json.Unmarshal(raw, &s) == nil {
+		return strings.TrimSpace(s), ""
+	}
+	var blocks []contentBlock
+	if json.Unmarshal(raw, &blocks) != nil {
+		return "", ""
+	}
+	var t, th []string
+	for _, b := range blocks {
+		switch b.Type {
+		case "text", "input_text", "output_text":
+			if v := strings.TrimSpace(b.Text); v != "" {
+				t = append(t, v)
+			}
+		case "thinking", "reasoning":
+			if v := strings.TrimSpace(b.Thinking); v != "" {
+				th = append(th, v)
+			}
+			for _, sp := range b.Summary {
+				if v := strings.TrimSpace(sp.Text); v != "" {
+					th = append(th, v)
+				}
+			}
+		case "summary_text", "summary":
+			// Codex writes reasoning as a summary list whose entries carry
+			// their text in the ordinary text field.
+			if v := strings.TrimSpace(firstNonEmpty(b.Thinking, b.Text)); v != "" {
+				th = append(th, v)
+			}
+			for _, sp := range b.Summary {
+				if v := strings.TrimSpace(sp.Text); v != "" {
+					th = append(th, v)
+				}
+			}
+		}
+	}
+	return strings.Join(t, "\n\n"), strings.Join(th, "\n\n")
+}
+
+// ── per-harness line parsers ───────────────────────────────────────────────
+
+// claudeLine is one Claude Code transcript record. The role and body live
+// under "message", everything else is metadata.
+type claudeLine struct {
+	Type      string `json:"type"`
+	UUID      string `json:"uuid"`
+	Timestamp string `json:"timestamp"`
+	IsMeta    bool   `json:"isMeta"`
+	SessionID string `json:"sessionId"`
+	Message   *struct {
+		Role    string          `json:"role"`
+		Model   string          `json:"model"`
+		Content json.RawMessage `json:"content"`
+	} `json:"message"`
+}
+
+func parseClaudeLine(line string) (convMessage, string, bool) {
+	var l claudeLine
+	if json.Unmarshal([]byte(line), &l) != nil || l.Message == nil {
+		return convMessage{}, "", false
+	}
+	if l.IsMeta {
+		return convMessage{}, "", false
+	}
+	role := l.Message.Role
+	if role == "" {
+		role = l.Type
+	}
+	if role != "user" && role != "assistant" {
+		return convMessage{}, "", false
+	}
+	text, thinking := contentText(l.Message.Content)
+	return convMessage{
+		ID:       firstNonEmpty(l.UUID, hashID(line)),
+		Role:     role,
+		Text:     text,
+		Thinking: thinking,
+		TS:       parseTS(l.Timestamp),
+	}, l.Message.Model, true
+}
+
+// codexLine is one Codex CLI rollout record: the interesting material is in
+// the payload, discriminated by its own "type".
+type codexLine struct {
+	Timestamp string `json:"timestamp"`
+	Type      string `json:"type"`
+	Payload   *struct {
+		Type string `json:"type"`
+		Role string `json:"role"`
+		// A message's body, and a reasoning turn's list of summaries.
+		Content json.RawMessage   `json:"content"`
+		Summary json.RawMessage   `json:"summary"`
+		Model   string            `json:"model"`
+		ID      string            `json:"id"`
+		Meta    map[string]string `json:"-"`
+	} `json:"payload"`
+}
+
+func parseCodexLine(line string) (convMessage, string, bool) {
+	var l codexLine
+	if json.Unmarshal([]byte(line), &l) != nil || l.Payload == nil {
+		return convMessage{}, "", false
+	}
+	p := l.Payload
+	// Some records put their discriminator on the payload, some on the
+	// record itself; read whichever names one.
+	pt := p.Type
+	if pt == "" {
+		pt = l.Type
+	}
+	switch pt {
+	case "message":
+		if p.Role != "user" && p.Role != "assistant" {
+			return convMessage{}, "", false
+		}
+		text, thinking := contentText(p.Content)
+		return convMessage{
+			ID:       firstNonEmpty(p.ID, hashID(line)),
+			Role:     p.Role,
+			Text:     text,
+			Thinking: thinking,
+			TS:       parseTS(l.Timestamp),
+		}, "", true
+	case "reasoning":
+		_, thinking := contentText(p.Summary)
+		if thinking == "" {
+			return convMessage{}, "", false
+		}
+		return convMessage{
+			ID:       firstNonEmpty(p.ID, hashID(line)),
+			Role:     "assistant",
+			Thinking: thinking,
+			TS:       parseTS(l.Timestamp),
+		}, "", true
+	case "turn_context":
+		return convMessage{}, p.Model, false
+	}
+	return convMessage{}, "", false
+}
+
+// piLine is one Pi session record. Pi writes a role-tagged object whose body
+// is either a bare string or the same block array the other harnesses use.
+type piLine struct {
+	Type      string          `json:"type"`
+	Role      string          `json:"role"`
+	Timestamp string          `json:"timestamp"`
+	Content   json.RawMessage `json:"content"`
+	Message   json.RawMessage `json:"message"`
+	Model     string          `json:"model"`
+}
+
+func parsePiLine(line string) (convMessage, string, bool) {
+	var l piLine
+	if json.Unmarshal([]byte(line), &l) != nil {
+		return convMessage{}, "", false
+	}
+	body := l.Content
+	role := l.Role
+	if len(l.Message) > 0 {
+		var inner struct {
+			Role    string          `json:"role"`
+			Content json.RawMessage `json:"content"`
+		}
+		if json.Unmarshal(l.Message, &inner) == nil {
+			body = inner.Content
+			if inner.Role != "" {
+				role = inner.Role
+			}
+		}
+	}
+	if role != "user" && role != "assistant" {
+		return convMessage{}, "", false
+	}
+	text, thinking := contentText(body)
+	return convMessage{
+		ID:       hashID(line),
+		Role:     role,
+		Text:     text,
+		Thinking: thinking,
+		TS:       parseTS(l.Timestamp),
+	}, l.Model, true
+}
+
+// opencodeRows reads the JSON array `sqlite3 -json` prints: one object per
+// message row, tolerant of the column spellings the harness's schema uses.
+func opencodeRows(data []byte) ([]convMessage, string) {
+	var rows []map[string]json.RawMessage
+	if json.Unmarshal(data, &rows) != nil {
+		return nil, ""
+	}
+	var msgs []convMessage
+	var model string
+	for _, row := range rows {
+		role := rawString(row, "role")
+		if role != "user" && role != "assistant" {
+			continue
+		}
+		body := firstRaw(row, "content", "text", "body", "parts")
+		text, thinking := contentText(body)
+		m := convMessage{
+			ID:       firstNonEmpty(rawString(row, "id"), hashID(string(body))),
+			Role:     role,
+			Text:     text,
+			Thinking: thinking,
+			TS:       rawTS(row, "time_created", "ts", "time", "created"),
+		}
+		if s := rawString(row, "model"); s != "" {
+			model = s
+		}
+		if m.Text == "" && m.Thinking == "" {
+			continue
+		}
+		msgs = append(msgs, m)
+	}
+	return coalesce(msgs), model
+}
+
+// ── small helpers ──────────────────────────────────────────────────────────
+
+func firstRaw(row map[string]json.RawMessage, keys ...string) json.RawMessage {
+	for _, k := range keys {
+		if v, ok := row[k]; ok && len(v) > 0 && string(v) != "null" {
+			return v
+		}
+	}
+	return nil
+}
+
+func rawString(row map[string]json.RawMessage, keys ...string) string {
+	for _, k := range keys {
+		if v, ok := row[k]; ok {
+			var s string
+			if json.Unmarshal(v, &s) == nil && s != "" {
+				return s
+			}
+		}
+	}
+	return ""
+}
+
+func rawTS(row map[string]json.RawMessage, keys ...string) int64 {
+	for _, k := range keys {
+		if v, ok := row[k]; ok {
+			if ts := parseTSJSON(v); ts != 0 {
+				return ts
+			}
+		}
+	}
+	return 0
+}
+
+// parseTS reads a transcript record's timestamp: an RFC3339 string, or a Unix
+// number (seconds, or milliseconds when it is plainly too large).
+func parseTS(v string) int64 {
+	v = strings.TrimSpace(v)
+	if v == "" {
+		return 0
+	}
+	if t, err := time.Parse(time.RFC3339Nano, v); err == nil {
+		return t.Unix()
+	}
+	if n, err := strconv.ParseInt(v, 10, 64); err == nil {
+		return normUnix(n)
+	}
+	return 0
+}
+
+func parseTSJSON(v json.RawMessage) int64 {
+	v = trimJSON(v)
+	if len(v) == 0 {
+		return 0
+	}
+	if v[0] == '"' {
+		var s string
+		if json.Unmarshal(v, &s) == nil {
+			return parseTS(s)
+		}
+		return 0
+	}
+	var n json.Number
+	if json.Unmarshal(v, &n) != nil {
+		return 0
+	}
+	i, err := n.Int64()
+	if err != nil {
+		return 0
+	}
+	return normUnix(i)
+}
+
+// normUnix resolves a Unix timestamp that may be seconds, milliseconds or
+// microseconds, by magnitude.
+func normUnix(n int64) int64 {
+	switch {
+	case n > 1e15:
+		return n / 1e6
+	case n > 1e12:
+		return n / 1e3
+	}
+	return n
+}
+
+func trimJSON(v json.RawMessage) json.RawMessage {
+	return json.RawMessage(strings.TrimSpace(string(v)))
+}
+
+func firstNonEmpty(vals ...string) string {
+	for _, v := range vals {
+		if v != "" {
+			return v
+		}
+	}
+	return ""
+}
+
+// hashID is a stable short identifier for a record that names none, derived
+// from its own bytes so a re-read of the same line yields the same id.
+func hashID(s string) string {
+	var h uint64 = 1469598103934665603
+	for i := 0; i < len(s); i++ {
+		h ^= uint64(s[i])
+		h *= 1099511628211
+	}
+	const hex = "0123456789abcdef"
+	var b [16]byte
+	for i := 0; i < 16; i++ {
+		b[15-i] = hex[h&0xf]
+		h >>= 4
+	}
+	return string(b[:])
+}
+
+// boundMessages trims a reset fetch's message list to the contract's size:
+// the most recent convMessageLimit messages, and no more total text than
+// convTextLimit (oldest first out).
+func boundMessages(msgs []convMessage) []convMessage {
+	if len(msgs) > convMessageLimit {
+		msgs = msgs[len(msgs)-convMessageLimit:]
+	}
+	total := 0
+	for _, m := range msgs {
+		total += len(m.Text) + len(m.Thinking)
+	}
+	for len(msgs) > 0 && total > convTextLimit {
+		total -= len(msgs[0].Text) + len(msgs[0].Thinking)
+		msgs = msgs[1:]
+	}
+	return msgs
+}

@@ -1,0 +1,202 @@
+package node
+
+import (
+	"context"
+	"io"
+	"strings"
+	"time"
+)
+
+// convReq is one conversation request, as tunn.ctrl:0 carries it.
+type convReq struct {
+	Action    string
+	TabID     string
+	Cursor    string
+	SessionID string
+	Text      string
+}
+
+// convFetch is the fetch reply, one JSON line on the wire. Everything past
+// Available is omitted when the conversation cannot be bound to exactly one
+// session, so the client cleanly stays in — or returns to — its terminal.
+type convFetch struct {
+	Available bool `json:"available"`
+
+	TabID     string        `json:"tab_id,omitempty"`
+	Harness   string        `json:"harness,omitempty"`
+	SessionID string        `json:"session_id,omitempty"`
+	Model     string        `json:"model,omitempty"`
+	Status    *AgentStatus  `json:"status,omitempty"`
+	Cursor    string        `json:"cursor,omitempty"`
+	Reset     bool          `json:"reset,omitempty"`
+	Messages  []convMessage `json:"messages,omitempty"`
+}
+
+// convSend is the send reply: {"ok":true}, or a short human reason.
+type convSend struct {
+	OK    bool   `json:"ok"`
+	Error string `json:"error,omitempty"`
+}
+
+// convPastePause is the beat between the pasted text and the carriage return
+// that submits it, so a TUI that reads the paste has consumed it first.
+const convPastePause = 30 * time.Millisecond
+
+// convTarget is the pane a conversation is read from: the tab it belongs to
+// ("" for a plain shell), the process roots its agent is detected under, the
+// harness found there, and the OSC 7501 status the client sees.
+type convTarget struct {
+	tabID   string
+	harness string
+	agent   paneProc
+	status  *AgentStatus
+}
+
+// convTargetOf resolves the requested tab — or the active one, or the plain
+// shell — to the pane its agent runs in. It fails when the terminal runs tmux
+// (excluded from the agent layer), when the named tab does not exist, or when
+// no coding agent is provably there.
+func convTargetOf(ctx context.Context, t term, want string) (convTarget, bool) {
+	m := activeMuxer(ctx, t)
+	if m == nil || m.tabs == nil {
+		// A plain shell (or a muxer with no structured tab query): the
+		// agent, if any, is a descendant of the terminal's own process.
+		if want != "" || t.pid <= 0 {
+			return convTarget{}, false
+		}
+		var st *AgentStatus
+		if t.status != nil {
+			st = t.status.Status()
+		}
+		return convTargetOfRoots(ctx, "", st, t.pid)
+	}
+	if m.name == "tmux" {
+		return convTarget{}, false // tmux has no agent layer
+	}
+	tabs, _ := m.tabs(ctx, t)
+	var chosen *Tab
+	for i := range tabs {
+		if want != "" {
+			if tabs[i].ID == want {
+				chosen = &tabs[i]
+				break
+			}
+			continue
+		}
+		if tabs[i].Active {
+			chosen = &tabs[i]
+			break
+		}
+	}
+	if chosen == nil {
+		if want != "" || len(tabs) == 0 {
+			return convTarget{}, false
+		}
+		chosen = &tabs[0] // no tab is focused: the first is the visible one
+	}
+	roots := chosen.panes
+	if len(roots) == 0 && t.pid > 0 {
+		// A muxer that names no pane process id (some zellij builds): the
+		// terminal's own subtree still proves an agent, provided exactly one
+		// is found there.
+		roots = []int{t.pid}
+	}
+	return convTargetOfRoots(ctx, chosen.ID, chosen.Status, roots...)
+}
+
+// convTargetOfRoots finds the single agent under roots and reports it.
+func convTargetOfRoots(ctx context.Context, tabID string, status *AgentStatus, roots ...int) (convTarget, bool) {
+	h, p, ok := findAgent(procSnapshot(ctx), roots...)
+	if !ok {
+		return convTarget{}, false
+	}
+	return convTarget{
+		tabID:   tabID,
+		harness: h,
+		agent:   paneProc{pid: p.PID, argv: p.Argv, cwd: p.Cwd, start: p.Start},
+		status:  status,
+	}, true
+}
+
+// conversation answers one conversation request against this session's
+// terminal: a fetch that reads the bound transcript from a cursor, or a send
+// that pastes a prompt into the live pty.
+func (s *session) conversation(ctx context.Context, req convReq) any {
+	if req.Action == "send" {
+		return s.sendPrompt(ctx, req)
+	}
+	return s.fetchConversation(ctx, req)
+}
+
+// fetchConversation reads the target pane's session transcript. Every step
+// that cannot be proven answers "unavailable" rather than a wrong session.
+func (s *session) fetchConversation(ctx context.Context, req convReq) convFetch {
+	tgt, ok := convTargetOf(ctx, s.term(), req.TabID)
+	if !ok {
+		return convFetch{}
+	}
+	tr, ok := resolveSession(ctx, tgt.harness, tgt.agent)
+	if !ok {
+		return convFetch{}
+	}
+	msgs, model, cursor, reset, ok := readTranscript(ctx, tr, req.Cursor, req.SessionID)
+	if !ok {
+		return convFetch{}
+	}
+	return convFetch{
+		Available: true,
+		TabID:     tgt.tabID,
+		Harness:   tgt.harness,
+		SessionID: tr.sessionID,
+		Model:     model,
+		Status:    tgt.status,
+		Cursor:    cursor,
+		Reset:     reset,
+		Messages:  msgs,
+	}
+}
+
+// sendPrompt pastes a prompt into the active pane's pty and submits it. It is
+// refused for anything but the active tab of a proven agent that is not
+// waiting on a human: a blocked agent needs the real terminal, and a shell
+// with no agent would only run the text as a command.
+func (s *session) sendPrompt(ctx context.Context, req convReq) convSend {
+	text := strings.TrimSpace(req.Text)
+	if text == "" {
+		return convSend{Error: "empty prompt"}
+	}
+	tgt, ok := convTargetOf(ctx, s.term(), "")
+	if !ok {
+		return convSend{Error: "no agent terminal"}
+	}
+	if req.TabID != "" && req.TabID != tgt.tabID {
+		return convSend{Error: "tab is not active"}
+	}
+	if tgt.status != nil && tgt.status.State == "blocked" {
+		return convSend{Error: "agent is waiting in terminal"}
+	}
+	s.ptmxMu.RLock()
+	defer s.ptmxMu.RUnlock()
+	s.mu.Lock()
+	ptmx := s.ptmx
+	s.mu.Unlock()
+	if ptmx == nil {
+		return convSend{Error: "no active terminal"}
+	}
+	// Strip embedded bracketed-paste markers so pasted logs cannot break out of
+	// the paste envelope early.
+	text = strings.ReplaceAll(text, "\x1b[200~", "")
+	text = strings.ReplaceAll(text, "\x1b[201~", "")
+	text = strings.TrimSpace(text)
+	if text == "" {
+		return convSend{Error: "empty prompt"}
+	}
+	if _, err := io.WriteString(ptmx, "\x1b[200~"+text+"\x1b[201~"); err != nil {
+		return convSend{Error: "terminal write failed"}
+	}
+	time.Sleep(convPastePause)
+	if _, err := io.WriteString(ptmx, "\r"); err != nil {
+		return convSend{Error: "terminal write failed"}
+	}
+	return convSend{OK: true}
+}
