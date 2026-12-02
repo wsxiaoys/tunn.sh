@@ -394,6 +394,95 @@ void main() {
     });
   });
 
+  group('TerminalFilesCache docs scan', () {
+    const repo = '/home/u/project';
+    final lsFiles = gitCmd(repo, 'ls-files -z -co --exclude-standard');
+
+    ExecOutput repoStatus(String root) =>
+        ExecOutput(stdout: '$root\u0000## main\u0000', stderr: '', exitCode: 0);
+
+    test('answers a repository from git, rooted at its top level', () async {
+      const sub = '/home/u/project/docs';
+      final h = _Harness(tree: {sub: [_file('$sub/local.md', 'local.md')]});
+      h.execResults[statusCmd(sub)] = repoStatus(repo);
+      h.execResults[lsFiles] = const ExecOutput(
+        // A repository answer carries every file git does not ignore, not just
+        // the ones under the folder the panel opened in.
+        stdout: 'README.md\u0000docs/guide.md\u0000notes.txt\u0000',
+        stderr: '',
+        exitCode: 0,
+      );
+
+      final docs = await h.cache.loadDocs(sub);
+
+      // Sorted by path, so the subfolder's document comes first.
+      expect(docs.docs.map((d) => d.path), [
+        '/home/u/project/docs/guide.md',
+        '/home/u/project/README.md',
+      ]);
+      // Markdown only: the same folder's note is not a document.
+      expect(docs.docs.map((d) => d.name), ['guide.md', 'README.md']);
+      expect(docs.partial, isFalse);
+      // git answered, so nothing was walked.
+      expect(h.sftp.listCalls[sub], isNull);
+    });
+
+    test('sends git no pathspec, which --literal-pathspecs would neutralise',
+        () async {
+      final h = _Harness(tree: {repo: []});
+      h.execResults[statusCmd(repo)] = repoStatus(repo);
+      h.execResults[lsFiles] = const ExecOutput(
+        stdout: 'README.md\u0000',
+        stderr: '',
+        exitCode: 0,
+      );
+
+      await h.cache.loadDocs(repo);
+
+      expect(h.callsFor(lsFiles), 1);
+      expect(h.execCalls.keys.where((c) => c.contains(' -- ')), isEmpty);
+    });
+
+    test('walks a folder git does not answer for, folder by folder', () async {
+      const root = '/home/u/notes';
+      final h = _Harness(
+        tree: {
+          root: [
+            _file('$root/a.md', 'a.md'),
+            _file('$root/b.txt', 'b.txt'),
+            const SftpEntry(
+              name: 'deep',
+              path: '$root/deep',
+              kind: SftpEntryKind.directory,
+            ),
+          ],
+          '$root/deep': [_file('$root/deep/c.markdown', 'c.markdown')],
+        },
+      );
+
+      final docs = await h.cache.loadDocs(root);
+
+      expect(docs.docs.map((d) => d.name), ['a.md', 'c.markdown']);
+      expect(docs.partial, isFalse);
+      expect(h.sftp.listCalls['$root/deep'], 1);
+    });
+
+    test('marks a scan partial when the document limit cuts it', () async {
+      final h = _Harness(tree: {repo: []});
+      h.execResults[statusCmd(repo)] = repoStatus(repo);
+      h.execResults[lsFiles] = ExecOutput(
+        stdout: List.generate(600, (i) => 'doc$i.md').join('\u0000'),
+        stderr: '',
+        exitCode: 0,
+      );
+
+      final docs = await h.cache.loadDocs(repo);
+
+      expect(docs.docs.length, 500);
+      expect(docs.partial, isTrue);
+    });
+  });
+
   group('TerminalSessionController prefetch', () {
     test('a cwd change triggers a debounced prefetch', () async {
       final sftp = _FakeSftp(home: '/home/u', tree: {'/repo': []});

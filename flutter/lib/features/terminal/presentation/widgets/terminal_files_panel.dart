@@ -133,6 +133,7 @@ class _TerminalFilesPanelState extends State<TerminalFilesPanel> {
 
   List<TerminalDoc> _docs = const [];
   bool _docsBusy = false;
+  bool _docsPartial = false;
 
   String? _viewing;
 
@@ -194,6 +195,7 @@ class _TerminalFilesPanelState extends State<TerminalFilesPanel> {
         final cached = _cache.peekDocs(cwd);
         if (cached != null) {
           _docs = cached.docs;
+          _docsPartial = cached.partial;
         } else {
           _docsBusy = true;
         }
@@ -393,6 +395,7 @@ class _TerminalFilesPanelState extends State<TerminalFilesPanel> {
     if (cached != null) {
       setState(() {
         _docs = cached.docs;
+        _docsPartial = cached.partial;
         _docsBusy = false;
       });
     } else {
@@ -405,6 +408,7 @@ class _TerminalFilesPanelState extends State<TerminalFilesPanel> {
       }
       setState(() {
         _docs = result.docs;
+        _docsPartial = result.partial;
         _docsBusy = false;
       });
     } catch (_) {
@@ -413,6 +417,7 @@ class _TerminalFilesPanelState extends State<TerminalFilesPanel> {
       }
       setState(() {
         _docs = const [];
+        _docsPartial = false;
         _docsBusy = false;
       });
     }
@@ -847,10 +852,34 @@ class _TerminalFilesPanelState extends State<TerminalFilesPanel> {
     if (_docs.isEmpty) {
       return _emptyState(Icons.description_outlined, 'No documents found');
     }
-    return ListView.builder(
-      controller: _scroll,
-      itemCount: _docs.length,
-      itemBuilder: (context, index) => _docRow(context, _docs[index]),
+    return Column(
+      children: [
+        if (_docsPartial) _docsNote(context),
+        Expanded(
+          child: ListView.builder(
+            controller: _scroll,
+            itemCount: _docs.length,
+            itemBuilder: (context, index) => _docRow(context, _docs[index]),
+          ),
+        ),
+      ],
+    );
+  }
+
+  /// The note a cut scan leaves: what the panel lists is its first slice.
+  Widget _docsNote(BuildContext context) {
+    final palette = widget.palette;
+    final brightness = widget.brightness;
+    return Padding(
+      padding: const EdgeInsets.fromLTRB(16, 10, 16, 4),
+      child: Text(
+        'Stopped early: these are the first documents of a big tree. '
+        'Browse into a project for all of it.',
+        style: TextStyle(
+          color: palette.mutedForegroundFor(brightness),
+          fontSize: 11,
+        ),
+      ),
     );
   }
 
