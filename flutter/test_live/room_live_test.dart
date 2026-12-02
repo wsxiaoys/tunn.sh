@@ -71,6 +71,12 @@ class _LiveRoomRepository implements RoomRepository {
 
   @override
   Future<void> savePaired(bool paired) async {}
+
+  @override
+  Future<RoomInfo?> loadCachedRoom() async => null;
+
+  @override
+  Future<void> saveCachedRoom(RoomInfo? room) async {}
 }
 
 class _UnusedClient implements RoomClient {

@@ -102,6 +102,10 @@ class RoomController extends ChangeNotifier {
       await _refresh(fallbackToOnboardingOnDenial: true);
       return;
     }
+    // Stale-while-revalidate: render the last-known room straight away (the
+    // room page shows its inline refresh spinner while connecting) and let
+    // the relay fetch below replace it.
+    _room = await _repository.loadCachedRoom();
     await _refresh();
   }
 
@@ -109,6 +113,7 @@ class RoomController extends ChangeNotifier {
   Future<void> regenerateIdentity() async {
     _identity = await _repository.createIdentity();
     await _repository.savePaired(false);
+    await _repository.saveCachedRoom(null);
     _room = null;
     _status = RoomStatus.needsSetup;
     notifyListeners();
@@ -124,6 +129,7 @@ class RoomController extends ChangeNotifier {
     _status = RoomStatus.needsSetup;
     notifyListeners();
     await _repository.savePaired(false);
+    await _repository.saveCachedRoom(null);
   }
 
   /// Returns to onboarding without discarding the identity, so the same public
@@ -154,6 +160,7 @@ class RoomController extends ChangeNotifier {
       _errorMessage = null;
       _status = RoomStatus.ready;
       await _repository.savePaired(true);
+      await _repository.saveCachedRoom(room);
       notifyListeners();
     } catch (_) {
       // Keep the current room on screen; a background refresh failure is
@@ -172,24 +179,36 @@ class RoomController extends ChangeNotifier {
     _errorMessage = null;
     notifyListeners();
     try {
-      _room = await _client.fetchRoom(relay: _relay, identity: identity);
+      final room = await _client.fetchRoom(relay: _relay, identity: identity);
+      _room = room;
       _status = RoomStatus.ready;
       await _repository.savePaired(true);
+      await _repository.saveCachedRoom(room);
     } on AppFailure catch (failure) {
       if (fallbackToOnboardingOnDenial) {
-        _status = RoomStatus.needsSetup;
+        await _fallBackToOnboarding();
       } else {
+        // A cached (or previously fetched) room stays on screen with the
+        // error line beneath it; only an empty room shows the error state.
         _errorMessage = failure.toString();
         _status = RoomStatus.error;
       }
     } catch (error) {
       if (fallbackToOnboardingOnDenial) {
-        _status = RoomStatus.needsSetup;
+        await _fallBackToOnboarding();
       } else {
         _errorMessage = error.toString();
         _status = RoomStatus.error;
       }
     }
     notifyListeners();
+  }
+
+  /// The reinstall probe was refused: show onboarding and drop any cached room
+  /// so re-enrolling never flashes a stale one.
+  Future<void> _fallBackToOnboarding() async {
+    _room = null;
+    _status = RoomStatus.needsSetup;
+    await _repository.saveCachedRoom(null);
   }
 }

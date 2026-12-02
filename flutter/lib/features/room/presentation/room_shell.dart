@@ -439,22 +439,26 @@ class _RoomShellState extends State<RoomShell> with WidgetsBindingObserver {
     _roomInfoPageOpen = false;
   }
 
-  Future<void> _lock() async {
-    await widget.workspaceController.closeAll();
+  /// Locks the app at once; the terminal sessions are torn down in the
+  /// background, so a stalled SSH close (a half-open socket after
+  /// backgrounding) never delays the lock screen.
+  void _lock() {
     widget.lockController.lock();
+    unawaited(widget.workspaceController.closeAll());
   }
 
-  /// Disconnects from the room: tears down every live terminal session and
-  /// browser tab, stops the room's SOCKS5 proxy, and returns to onboarding
-  /// (via [RoomController.disconnect], which persists the disconnected state).
+  /// Disconnects from the room: stops the room's SOCKS5 proxy and returns to
+  /// onboarding at once (via [RoomController.disconnect], which persists the
+  /// disconnected state), while every live terminal session and browser tab is
+  /// torn down in the background so a slow SSH close never freezes the UI.
   Future<void> _disconnect() async {
-    await widget.workspaceController.closeAll();
-    await _browserWorkspace.closeAllTabs();
     final proxy = widget.socksProxy;
     if (proxy != null && proxy.isRunning) {
       proxy.stop();
     }
     _socksNodesSynced = null;
+    unawaited(widget.workspaceController.closeAll());
+    unawaited(_browserWorkspace.closeAllTabs());
     await widget.roomController.disconnect();
   }
 }

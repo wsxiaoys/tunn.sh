@@ -2,6 +2,7 @@ import 'dart:convert';
 
 import 'package:conduit/core/storage/local_kv_store.dart';
 import 'package:conduit/features/room/domain/room_identity.dart';
+import 'package:conduit/features/room/domain/room_info.dart';
 import 'package:conduit/features/room/domain/room_repository.dart';
 import 'package:conduit/features/room/domain/ssh_key.dart';
 import 'package:flutter/foundation.dart';
@@ -19,6 +20,7 @@ class SecureRoomRepository implements RoomRepository {
   static const _identityKey = 'tunn.room.identity.v1';
   static const _relayKey = 'tunn.room.relay.v1';
   static const _pairedKey = 'tunn.room.paired.v1';
+  static const _roomCacheKey = 'tunn.room.cache.v1';
   static String get _comment => defaultTargetPlatform == TargetPlatform.iOS
       ? 'tunn-ios'
       : 'tunn-macos';
@@ -60,6 +62,7 @@ class SecureRoomRepository implements RoomRepository {
   Future<void> clearIdentity() async {
     await _secureStorage.delete(key: _identityKey);
     await _storage.write(_pairedKey, 'false');
+    await _storage.delete(_roomCacheKey);
   }
 
   @override
@@ -98,5 +101,33 @@ class SecureRoomRepository implements RoomRepository {
   @override
   Future<void> savePaired(bool paired) async {
     await _storage.write(_pairedKey, paired ? 'true' : 'false');
+  }
+
+  @override
+  Future<RoomInfo?> loadCachedRoom() async {
+    final raw = await _storage.read(_roomCacheKey);
+    if (raw == null || raw.isEmpty) {
+      return null;
+    }
+    try {
+      final decoded = jsonDecode(raw);
+      if (decoded is Map) {
+        return RoomInfo.fromJson(decoded.cast<String, Object?>());
+      }
+    } on FormatException {
+      // Corrupt cache: behave as if nothing was cached.
+    } catch (_) {
+      // A field of the wrong type (a cast error): same.
+    }
+    return null;
+  }
+
+  @override
+  Future<void> saveCachedRoom(RoomInfo? room) async {
+    if (room == null) {
+      await _storage.delete(_roomCacheKey);
+      return;
+    }
+    await _storage.write(_roomCacheKey, jsonEncode(room.toJson()));
   }
 }
