@@ -20,9 +20,16 @@ const terminalTabSelectorNewTabKey = Key('terminalTabSelectorNewTab');
 Key terminalTabSelectorGroupNewTabKey(String workspace) =>
     Key('terminalTabSelectorGroupNew:$workspace');
 
-/// One harness row of the new-tab picker.
+/// One row of the new-tab picker: `''` is the Plain shell row, any other value
+/// one entry of the Agent dropdown.
 Key terminalNewTabHarnessKey(String harness) =>
     Key('terminalNewTabHarness:$harness');
+
+/// The Agent row of the new-tab picker: opens a tab with the default agent.
+const terminalNewTabAgentKey = Key('terminalNewTabAgent');
+
+/// The Agent row's dropdown toggle: reveals the agent list.
+const terminalNewTabAgentMenuKey = Key('terminalNewTabAgentMenu');
 
 /// One tab's row in the sheet.
 Key terminalTabRowKey(String id) => Key('terminalTabRow:$id');
@@ -322,8 +329,8 @@ Future<void> showTerminalTabSelector({
   );
 }
 
-/// One choice of the new-tab picker: the wire [harness] value (`''` for a
-/// plain shell) and its menu [label].
+/// One choice of the new-tab picker's Agent dropdown: the wire [harness] value
+/// (`claude` / `codex` / `opencode` / `pi`) and its menu [label].
 class TerminalHarnessChoice {
   const TerminalHarnessChoice(this.harness, this.label);
 
@@ -331,21 +338,49 @@ class TerminalHarnessChoice {
   final String label;
 }
 
-/// The harnesses a new tab can start, in menu order; the wire values are the
-/// node's fixed launch list. Plain shell first: it is what a new tab did
-/// before the picker existed.
+/// The coding agents a new tab can start, alphabetical by label: the order the
+/// Agent dropdown falls back to when the node reports no agent in any tab. The
+/// wire values are the node's fixed launch list.
 const terminalNewTabHarnesses = <TerminalHarnessChoice>[
-  TerminalHarnessChoice('', 'Plain shell'),
   TerminalHarnessChoice('claude', 'Claude Code'),
   TerminalHarnessChoice('codex', 'Codex'),
   TerminalHarnessChoice('opencode', 'OpenCode'),
   TerminalHarnessChoice('pi', 'Pi'),
 ];
 
+/// The agent a new tab starts by default: the coding agent detected across the
+/// node's tabs — the focused tab first, then the rest in order, then the plain
+/// shell — or the alphabetically first agent when none is detected.
+TerminalHarnessChoice defaultNewTabHarness(TerminalSessionController session) {
+  final focused = session.activeTab?.harness ?? '';
+  if (focused.isNotEmpty) {
+    return _agentChoice(focused);
+  }
+  for (final tab in session.tabs) {
+    if (tab.harness.isNotEmpty) {
+      return _agentChoice(tab.harness);
+    }
+  }
+  final shell = session.harness;
+  if (shell.isNotEmpty) {
+    return _agentChoice(shell);
+  }
+  return terminalNewTabHarnesses.first;
+}
+
+/// The dropdown entry for [harness], or the first agent when the node reports
+/// an agent the client cannot launch.
+TerminalHarnessChoice _agentChoice(String harness) =>
+    terminalNewTabHarnesses.firstWhere(
+      (choice) => choice.harness == harness,
+      orElse: () => terminalNewTabHarnesses.first,
+    );
+
 /// Asks which harness to start in the new tab, returning its wire value (`''`
-/// for a plain shell) or null when the picker is dismissed.
+/// for a plain shell, else an agent) or null when the picker is dismissed.
 Future<String?> showTerminalNewTabHarnessPicker({
   required BuildContext context,
+  required TerminalSessionController session,
   required AppPalette palette,
   required Brightness brightness,
 }) {
@@ -355,25 +390,52 @@ Future<String?> showTerminalNewTabHarnessPicker({
     isScrollControlled: true,
     showDragHandle: true,
     backgroundColor: palette.panelFor(brightness),
-    builder: (context) =>
-        _HarnessPickerSheet(palette: palette, brightness: brightness),
+    builder: (context) => _HarnessPickerSheet(
+      session: session,
+      palette: palette,
+      brightness: brightness,
+    ),
   );
 }
 
-/// The new-tab harness menu: one row per [terminalNewTabHarnesses] entry, each
-/// resolving the sheet with its wire value.
-class _HarnessPickerSheet extends StatelessWidget {
-  const _HarnessPickerSheet({required this.palette, required this.brightness});
+/// The new-tab menu: a Plain shell row, then an Agent row that starts
+/// [defaultNewTabHarness] with a dropdown for the remaining agents.
+class _HarnessPickerSheet extends StatefulWidget {
+  const _HarnessPickerSheet({
+    required this.session,
+    required this.palette,
+    required this.brightness,
+  });
 
+  final TerminalSessionController session;
   final AppPalette palette;
   final Brightness brightness;
 
   @override
+  State<_HarnessPickerSheet> createState() => _HarnessPickerSheetState();
+}
+
+class _HarnessPickerSheetState extends State<_HarnessPickerSheet> {
+  bool _agentMenuOpen = false;
+
+  @override
   Widget build(BuildContext context) {
-    final foreground = palette.foregroundFor(brightness);
-    final muted = palette.mutedForegroundFor(brightness);
+    final foreground = widget.palette.foregroundFor(widget.brightness);
+    final muted = widget.palette.mutedForegroundFor(widget.brightness);
+    final defaultAgent = defaultNewTabHarness(widget.session);
+    // The default leads the dropdown; the rest stay alphabetical.
+    final agents = <TerminalHarnessChoice>[
+      defaultAgent,
+      for (final choice in terminalNewTabHarnesses)
+        if (choice.harness != defaultAgent.harness) choice,
+    ];
+    final rowStyle = TextStyle(
+      color: foreground,
+      fontSize: 14,
+      fontWeight: FontWeight.w600,
+    );
     // The modal sheet's surface bleeds behind the home indicator, so the
-    // content insets its own bottom to keep the last harness clear of it.
+    // content insets its own bottom to keep the last row clear of it.
     return SafeArea(
       top: false,
       child: SingleChildScrollView(
@@ -392,26 +454,55 @@ class _HarnessPickerSheet extends StatelessWidget {
                 ),
               ),
             ),
-            for (final choice in terminalNewTabHarnesses)
-              ListTile(
-                key: terminalNewTabHarnessKey(choice.harness),
-                leading: Icon(
-                  choice.harness.isEmpty
-                      ? Icons.terminal_rounded
-                      : Icons.smart_toy_outlined,
-                  size: 20,
-                  color: choice.harness.isEmpty ? muted : foreground,
-                ),
-                title: Text(
-                  choice.label,
-                  style: TextStyle(
-                    color: foreground,
-                    fontSize: 14,
-                    fontWeight: FontWeight.w600,
-                  ),
-                ),
-                onTap: () => Navigator.of(context).pop(choice.harness),
+            ListTile(
+              key: terminalNewTabHarnessKey(''),
+              leading: Icon(Icons.terminal_rounded, size: 20, color: muted),
+              title: Text('Plain shell', style: rowStyle),
+              onTap: () => Navigator.of(context).pop(''),
+            ),
+            ListTile(
+              key: terminalNewTabAgentKey,
+              leading: Icon(
+                Icons.smart_toy_outlined,
+                size: 20,
+                color: foreground,
               ),
+              title: Text('Agent', style: rowStyle),
+              trailing: Row(
+                mainAxisSize: MainAxisSize.min,
+                children: [
+                  Text(
+                    defaultAgent.label,
+                    style: TextStyle(color: muted, fontSize: 13),
+                  ),
+                  IconButton(
+                    key: terminalNewTabAgentMenuKey,
+                    icon: Icon(
+                      _agentMenuOpen
+                          ? Icons.expand_less_rounded
+                          : Icons.expand_more_rounded,
+                      size: 20,
+                      color: muted,
+                    ),
+                    tooltip: 'Choose agent',
+                    onPressed: () =>
+                        setState(() => _agentMenuOpen = !_agentMenuOpen),
+                  ),
+                ],
+              ),
+              onTap: () => Navigator.of(context).pop(defaultAgent.harness),
+            ),
+            if (_agentMenuOpen)
+              for (final choice in agents)
+                ListTile(
+                  key: terminalNewTabHarnessKey(choice.harness),
+                  contentPadding: const EdgeInsets.only(left: 56, right: 20),
+                  title: Text(choice.label, style: rowStyle),
+                  trailing: choice.harness == defaultAgent.harness
+                      ? Icon(Icons.check_rounded, size: 18, color: muted)
+                      : null,
+                  onTap: () => Navigator.of(context).pop(choice.harness),
+                ),
             const SizedBox(height: 12),
           ],
         ),
@@ -443,6 +534,7 @@ class TerminalTabSelectorSheet extends StatelessWidget {
   Future<void> _newTab(BuildContext context, {String? workspace}) async {
     final harness = await showTerminalNewTabHarnessPicker(
       context: context,
+      session: session,
       palette: palette,
       brightness: brightness,
     );
