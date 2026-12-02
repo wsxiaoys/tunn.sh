@@ -1,37 +1,60 @@
 # tunn.sh user guide
 
-Use tunn.sh to SSH into a machine, container, or sandbox in your room. Your SSH
-key is your identity. The **node** is the machine you want to reach; the
-**caller** is the computer you connect from. Use OpenSSH and an SSH key on
-both machines.
+Use tunn.sh to SSH into a machine, container, or sandbox. There's no account or
+sign-up: your SSH key is your identity.
+
+Start here if you can already open a terminal on both machines and want to join
+your first node as a room admin:
+
+- **Caller:** the computer you connect from. You need OpenSSH and an SSH key;
+  you don't need to install `tunn` for your first connection.
+- **Node:** the machine you want to reach. The join command needs OpenSSH, an
+  SSH key, and `sh` on Linux (x86-64 or ARM64) or an Apple silicon Mac. It
+  installs `tunn` for the user who runs it; no root needed.
+
+Both machines need to be able to make an outbound SSH connection to `tunn.sh`.
+If your node is already online, skip to [Connect to the node](#connect-to-the-node).
 
 ## Invite a node
 
-1. On the caller, run `ssh tunn.sh` in a terminal. If your key is new to
+1. **On the caller**, run `ssh tunn.sh` in a terminal. If your key is new to
    tunn.sh, this creates a room and makes that key its admin. In the **nodes**
-   tab, press `i` to open an invite.
-2. On the node, run the join command shown in the dialog (`c` copies it). It
-   includes a single-use code and installs `tunn` on the node once approved.
-3. Back in the dialog, press `y` to approve the join you started. Wait for the
-   node to show as **online** in the **nodes** tab.
-
-Use the name in the **NAME** column for SSH, even if it differs from the
-machine's hostname. To list the nodes your SSH key can reach without opening
-the interface, run `ssh tunn.sh info`.
+   tab, press `i` to open an invite. Leave the dialog open.
+2. **In the node's terminal**, paste and run the join command from the dialog
+   (`c` copies it on the caller). The command uses a single-use code and waits
+   for approval.
+3. **Back in the caller's invite dialog**, press `y` when the join request you
+   started appears. If the invite expired, press `r` in the dialog and rerun the
+   new command on the node.
+4. **On the node**, choose your login shell if the installer asks what an SSH
+   login should run. Look for `✔ installed`. **On the caller**, wait for the
+   node's row to show **online**. If it stays offline, [check the node's
+   status](#check-why-a-node-is-offline).
 
 ## Connect to the node
 
-The examples use `aws-cpu-4`. Replace it with the node name shown in your
-room, such as `laptop`.
-
-**Nothing to install.** This connection always goes through the relay:
+On the caller, in a shell outside the room interface, run:
 
 ```sh
 ssh -J tunn.sh aws-cpu-4
 ```
 
-**Install the direct dialer.** On the caller, run the installer once to set up
-`tunn` and its managed SSH config, then use the `tunn.sh+` target:
+Replace `aws-cpu-4` with the room's **NAME** for the node (for example, `laptop`),
+not necessarily its hostname. If the room interface isn't open, run
+`ssh tunn.sh info` to find the name. Use the same caller key you used to open the
+room. Verify the node's SSH host key before accepting it. When you get the
+node's shell, you're connected; type `exit` to return to the caller.
+
+This connection always goes through the relay, with nothing to install on the
+caller. Once it works, you can [install the direct dialer](#install-the-direct-dialer-optional),
+[forward a single port](#reach-one-port-without-changing-proxy-settings), or
+[open node web apps](#open-node-web-apps-with-tunn-web).
+
+### Install the direct dialer (optional)
+
+On a caller running Linux (x86-64 or ARM64) or macOS on Apple silicon, run the
+installer once to set up `tunn` and its managed SSH config, then use the
+`tunn.sh+` target:
 
 ```sh
 ssh tunn.sh ssh-config | sh
@@ -39,14 +62,14 @@ ssh tunn.sh+aws-cpu-4
 ```
 
 The dialer can connect directly over QUIC and use a relay when needed. Verify
-the node's SSH host key before accepting it with either method.
+the node's SSH host key before accepting it here, too.
 
 ## Check why a node is offline
 
 On the node, run `tunn status` to see whether the local service is running,
 connected, or trying to reconnect. Use `tunn logs` to see its recent logs.
-On the caller, check `ssh tunn.sh info` again to confirm the node is online and
-visible to your key.
+On the caller, run `ssh tunn.sh info` to check which nodes are online and
+visible to your key without opening the room interface.
 
 ## Reach one port without changing proxy settings
 
