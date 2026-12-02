@@ -339,8 +339,14 @@ func tmuxSelectTab(ctx context.Context, _ term, id string) error {
 	return runMuxer(ctx, "tmux", "select-window", "-t", id)
 }
 
-func tmuxNewTab(ctx context.Context, _ term, _ string) error {
-	return runMuxer(ctx, "tmux", "new-window")
+func tmuxNewTab(ctx context.Context, t term, _ string) error {
+	args := []string{"new-window"}
+	if tty := ttyOf(ctx, t.pid); tty != "" {
+		if sid := tmuxSessionID(ctx, tty); sid != "" {
+			args = append(args, "-t", sid)
+		}
+	}
+	return runMuxer(ctx, "tmux", args...)
 }
 
 func tmuxCloseTab(ctx context.Context, _ term, id string) error {
@@ -418,10 +424,10 @@ func herdrSelectTab(ctx context.Context, _ term, id string) error {
 	return runMuxer(ctx, "herdr", "tab", "focus", id)
 }
 
-// herdrNewTab creates a tab, in the given workspace when one is named (else
-// herdr's active workspace).
+// herdrNewTab creates a tab and focuses it, in the given workspace when one is
+// named (else herdr's active workspace).
 func herdrNewTab(ctx context.Context, _ term, workspace string) error {
-	args := []string{"tab", "create"}
+	args := []string{"tab", "create", "--focus"}
 	if workspace != "" {
 		args = append(args, "--workspace", workspace)
 	}

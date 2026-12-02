@@ -253,6 +253,25 @@ func TestTmuxTabActions(t *testing.T) {
 	if strings.Join(*calls, ", ") != strings.Join(want, ", ") {
 		t.Errorf("ran %q, want %q", *calls, want)
 	}
+
+	// When the client's tty resolves a session id, new-window targets it.
+	scoped := withRunLog(t, func(name string, args []string) ([]byte, error) {
+		switch name {
+		case "ps":
+			return []byte("pts/7\n"), nil
+		case "tmux":
+			if len(args) > 0 && args[0] == "display-message" {
+				return []byte("$3\n"), nil
+			}
+		}
+		return nil, nil
+	})
+	if err := muxerTabAction(ctx, term{pid: 42, shell: "tmux new -A -s tunn"}, "new", "", ""); err != nil {
+		t.Fatalf("scoped new: %v", err)
+	}
+	if got := (*scoped)[len(*scoped)-1]; got != "tmux new-window -t $3" {
+		t.Errorf("scoped new ran %q, want %q", got, "tmux new-window -t $3")
+	}
 }
 
 func TestHerdrTabsParse(t *testing.T) {
@@ -310,8 +329,8 @@ func TestHerdrTabActions(t *testing.T) {
 	}
 	want := []string{
 		"herdr tab focus w1:t2",
-		"herdr tab create --workspace w1",
-		"herdr tab create",
+		"herdr tab create --focus --workspace w1",
+		"herdr tab create --focus",
 		"herdr tab close w1:t1",
 	}
 	if strings.Join(*calls, ", ") != strings.Join(want, ", ") {
