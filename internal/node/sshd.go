@@ -366,16 +366,24 @@ func (s *innerServer) servePunch(c net.Conn) {
 		return
 	}
 	d.tokens.add(req.Token)
+	// Start the spray before answering: the first punch ping then races the
+	// caller's PunchResp read instead of trailing it, and startSpray registers
+	// the token's seen channel synchronously so a probe answered the moment it
+	// arrives is never lost. A failed answer write stops the spray.
+	var stop func()
+	if cands := usableCandidates(req.Candidates); len(cands) > 0 {
+		stop = d.startSpray(req.Token, cands)
+	}
 	if err := proto.WritePunchLine(c, proto.PunchResp{
 		OK:         true,
 		HostKey:    s.hostKeyString(),
 		Candidates: d.candidates(),
 		Resume:     s.resume != nil,
 	}); err != nil {
+		if stop != nil {
+			stop()
+		}
 		return
-	}
-	if cands := usableCandidates(req.Candidates); len(cands) > 0 {
-		go d.spray(req.Token, cands)
 	}
 }
 
@@ -426,8 +434,8 @@ func (s *innerServer) armRelaySlot(c net.Conn, d *directLink, ctrl proto.RelayCo
 		d.relays.complete(slot) // never leave an orphan slot behind
 		return
 	}
-	go d.spray(ctrl.TokenA, slot.peerACands)
-	go d.spray(ctrl.TokenB, slot.peerBCands)
+	d.startSpray(ctrl.TokenA, slot.peerACands)
+	d.startSpray(ctrl.TokenB, slot.peerBCands)
 }
 
 // dialRelayTarget answers the server and starts B's outbound dial to R. The

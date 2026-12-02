@@ -40,14 +40,29 @@ func (d *directLink) signalPunch(tok string) {
 	}
 }
 
-// spray sends punch pings to cands every punchSprayInterval for up to
-// punchSprayDuration, stopping early once a probe is answered or the QUIC
-// session lands. It runs in its own goroutine (bounded).
-func (d *directLink) spray(token string, cands []proto.Candidate) {
+// startSpray begins spraying punch probes at cands for token and returns a stop
+// function that ends the spray early (idempotent, safe to call after the spray
+// has already stopped). It registers the token's seen channel synchronously,
+// under punchMu, *before* the spray goroutine runs, so a probe answered — or a
+// stop() raced — immediately after startSpray never misses the channel. The
+// goroutine owns deregistration.
+func (d *directLink) startSpray(token string, cands []proto.Candidate) func() {
 	seen := make(chan struct{}, 1)
+	stop := make(chan struct{})
 	d.punchMu.Lock()
 	d.punchSeen[token] = seen
 	d.punchMu.Unlock()
+	go d.spray(token, cands, seen, stop)
+	var once sync.Once
+	return func() { once.Do(func() { close(stop) }) }
+}
+
+// spray sends punch pings to cands with a capped doubling backoff —
+// punchSprayInitial (25ms) → 50ms → punchSprayInterval (100ms) — for up to
+// punchSprayDuration, stopping early once a probe is answered, stop is closed,
+// or the QUIC session lands. It runs in its own goroutine (bounded). seen is
+// registered by startSpray; this goroutine only removes it on exit.
+func (d *directLink) spray(token string, cands []proto.Candidate, seen chan struct{}, stop <-chan struct{}) {
 	defer func() {
 		d.punchMu.Lock()
 		if d.punchSeen[token] == seen {
@@ -74,20 +89,28 @@ func (d *directLink) spray(token string, cands []proto.Candidate) {
 		}
 	}
 	fire()
-	ticker := time.NewTicker(punchSprayInterval)
-	defer ticker.Stop()
+	delay := punchSprayInitial
+	timer := time.NewTimer(delay)
+	defer timer.Stop()
 	deadline := time.NewTimer(punchSprayDuration)
 	defer deadline.Stop()
 	for {
 		select {
 		case <-seen:
 			return
+		case <-stop:
+			return
 		case <-deadline.C:
 			return
 		case <-d.closed:
 			return
-		case <-ticker.C:
+		case <-timer.C:
 			fire()
+			delay *= 2
+			if delay > punchSprayInterval {
+				delay = punchSprayInterval
+			}
+			timer.Reset(delay)
 		}
 	}
 }

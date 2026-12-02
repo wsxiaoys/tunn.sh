@@ -362,25 +362,29 @@ func (r *runner) gatherStun(ctx context.Context) (*proto.Candidate, bool) {
 		return nil, false
 	}
 	secondary := r.stunServer(r.cfg.StunSecondary, "TUNN_STUN_SECONDARY")
-	paddr, saddr, err := resolveUDPPair(primary, secondary)
-	if err != nil {
-		return nil, false
-	}
 
-	// Consult the cache. The key mixes the local interface fingerprint with the
-	// server pair, so a network switch (or a different STUN pair) misses it.
+	// Consult the cache *before* any DNS resolution, keyed on the normalized
+	// raw server strings. Keying on the resolved addresses (as this once did)
+	// forced a lookup for both servers on every dial and broke the hit on a
+	// round-robin/Anycast secondary whose resolved IP changes between dials.
+	// With the raw key, a warm cache decides the probe's shape — or skips it
+	// entirely — with zero resolver work, so a slow or poisoned secondary
+	// resolver never costs a dial.
+	normPrimary := strings.ToLower(strings.TrimSpace(primary))
+	normSecondary := ""
+	if !disabledStun(secondary) {
+		normSecondary = strings.ToLower(strings.TrimSpace(secondary))
+	}
 	cache := r.natCache()
 	var key string
 	var cached natCacheEntry
 	var hit bool
 	if cache != nil {
-		sec := ""
-		if saddr != nil {
-			sec = saddr.String()
-		}
-		key = natCacheKey(ifaceFingerprint(), paddr.String(), sec)
+		key = natCacheKey(ifaceFingerprint(), normPrimary, normSecondary)
 		cached, hit = cache.get(key, time.Now())
 	}
+
+	var paddr, saddr *net.UDPAddr
 	if hit {
 		switch cached.Class {
 		case natCacheSymmetric:
@@ -388,10 +392,25 @@ func (r *runner) gatherStun(ctx context.Context) (*proto.Candidate, bool) {
 		case natCacheBlocked:
 			return nil, false
 		case natCacheCone, natCachePrimaryOnly:
-			// Drop the secondary: query the primary only, which still yields the
-			// new socket's fresh srflx port, while the blackholed secondary is
-			// skipped instead of stalling the gather.
-			saddr = nil
+			// Query the primary only, which still yields the new socket's fresh
+			// srflx port, while the secondary — the one that stalled or timed
+			// out — is skipped instead of stalling the gather. Resolve only the
+			// primary: the secondary's DNS is never consulted.
+			var err error
+			paddr, err = net.ResolveUDPAddr("udp", primary)
+			if err != nil {
+				return nil, false
+			}
+		default:
+			// An unknown class (never served by get) is treated as a miss.
+			hit = false
+		}
+	}
+	if !hit {
+		var err error
+		paddr, saddr, err = resolveUDPPair(primary, secondary)
+		if err != nil {
+			return nil, false
 		}
 	}
 	sctx, cancel := context.WithTimeout(ctx, stunGatherTimeout)

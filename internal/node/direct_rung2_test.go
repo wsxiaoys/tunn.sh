@@ -274,6 +274,116 @@ func TestPunchReplyAndSpray(t *testing.T) {
 	}
 }
 
+// The seen channel is registered synchronously by startSpray, before the spray
+// goroutine runs, so a probe answered the instant after startSpray is honored
+// and the spray stops cleanly instead of living out its full window.
+func TestStartSprayEarlySignalStops(t *testing.T) {
+	srv := newInnerServer(hostKey(t), "")
+	dl := startDirect2(t, srv, StunConfig{Primary: "off"})
+
+	caller, err := net.ListenUDP("udp", &net.UDPAddr{IP: net.IPv4(127, 0, 0, 1)})
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer caller.Close()
+	cport := caller.LocalAddr().(*net.UDPAddr).Port
+
+	stop := dl.startSpray("early", []proto.Candidate{{Type: "host", Host: "127.0.0.1", Port: cport}})
+	if !sprayRegistered(dl, "early") {
+		t.Fatal("punchSeen was not registered synchronously by startSpray")
+	}
+	// Signal immediately: a buffered seen channel plus synchronous
+	// registration means the wake-up cannot be lost to goroutine scheduling.
+	dl.signalPunch("early")
+	waitSprayGone(t, dl, "early", time.Second)
+	stop() // idempotent: safe after the spray already stopped
+}
+
+// A WritePunchLine error (the caller hung up after sending its PunchReq)
+// cancels the spray that servePunch started before the answer: the token's seen
+// channel is deregistered far sooner than punchSprayDuration (1.5s), so no
+// spray goroutine lingers.
+func TestServePunchWriteErrorCancelsSpray(t *testing.T) {
+	srv := newInnerServer(hostKey(t), "")
+	dl := startDirect2(t, srv, StunConfig{Primary: "off"})
+
+	node, caller := net.Pipe()
+	done := make(chan struct{})
+	go func() {
+		defer close(done)
+		srv.servePunch(node)
+	}()
+	if err := proto.WritePunchLine(caller, proto.PunchReq{
+		Token:      "werr",
+		Candidates: []proto.Candidate{{Type: "host", Host: "127.0.0.1", Port: 9}},
+	}); err != nil {
+		t.Fatal(err)
+	}
+	// Never read the answer; close so the node's WritePunchLine fails.
+	_ = caller.Close()
+	<-done
+	waitSprayGone(t, dl, "werr", 750*time.Millisecond)
+}
+
+// The first spray retry follows at ~25ms rather than the old fixed 100ms: three
+// probes land well within 150ms, which the previous 100ms ticker could not do
+// (its third probe would not arrive until ~200ms).
+func TestSprayBackoffFirstRetryFasterThanInterval(t *testing.T) {
+	srv := newInnerServer(hostKey(t), "")
+	dl := startDirect2(t, srv, StunConfig{Primary: "off"})
+
+	caller, err := net.ListenUDP("udp", &net.UDPAddr{IP: net.IPv4(127, 0, 0, 1)})
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer caller.Close()
+	cport := caller.LocalAddr().(*net.UDPAddr).Port
+
+	stop := dl.startSpray("backoff", []proto.Candidate{{Type: "host", Host: "127.0.0.1", Port: cport}})
+	defer stop()
+
+	buf := make([]byte, 1024)
+	readProbe := func() time.Time {
+		if err := caller.SetReadDeadline(time.Now().Add(2 * time.Second)); err != nil {
+			t.Fatal(err)
+		}
+		if _, _, err := caller.ReadFromUDP(buf); err != nil {
+			t.Fatalf("expected a spray probe: %v", err)
+		}
+		return time.Now()
+	}
+	first := readProbe()
+	readProbe()
+	third := readProbe()
+	if elapsed := third.Sub(first); elapsed >= 150*time.Millisecond {
+		t.Fatalf("third probe arrived %v after the first; want < 150ms (25ms+50ms backoff)", elapsed)
+	}
+}
+
+// sprayRegistered reports whether a spray for token is currently registered.
+func sprayRegistered(d *directLink, token string) bool {
+	d.punchMu.Lock()
+	defer d.punchMu.Unlock()
+	_, ok := d.punchSeen[token]
+	return ok
+}
+
+// waitSprayGone polls until the token's spray has deregistered its seen
+// channel, failing if it is still registered after within.
+func waitSprayGone(t *testing.T, d *directLink, token string, within time.Duration) {
+	t.Helper()
+	deadline := time.Now().Add(within)
+	for {
+		if !sprayRegistered(d, token) {
+			return
+		}
+		if time.Now().After(deadline) {
+			t.Fatalf("spray for token %q still registered after %v", token, within)
+		}
+		time.Sleep(5 * time.Millisecond)
+	}
+}
+
 // An empty token gets an explicit refusal rather than a link.
 func TestPunchEmptyTokenRefused(t *testing.T) {
 	srv := newInnerServer(hostKey(t), "")
