@@ -132,7 +132,13 @@ class DartSshTerminalSession implements SshTerminalSession, SshSessionAux {
     TerminalTabAction action, {
     String? id,
     String? workspace,
-  }) async => (await _ctrl())?.tabAction(action, id: id, workspace: workspace);
+    String? harness,
+  }) async => (await _ctrl())?.tabAction(
+    action,
+    id: id,
+    workspace: workspace,
+    harness: harness,
+  );
 
   @override
   Future<ConversationSnapshot?> fetchConversation({

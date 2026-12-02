@@ -16,6 +16,14 @@ const terminalTabSelectorKey = Key('terminalTabSelector');
 /// The sheet's `+ New tab` footer action.
 const terminalTabSelectorNewTabKey = Key('terminalTabSelectorNewTab');
 
+/// One workspace group's `+` in the sheet: opens a tab in that workspace.
+Key terminalTabSelectorGroupNewTabKey(String workspace) =>
+    Key('terminalTabSelectorGroupNew:$workspace');
+
+/// One harness row of the new-tab picker.
+Key terminalNewTabHarnessKey(String harness) =>
+    Key('terminalNewTabHarness:$harness');
+
 /// One tab's row in the sheet.
 Key terminalTabRowKey(String id) => Key('terminalTabRow:$id');
 
@@ -314,10 +322,105 @@ Future<void> showTerminalTabSelector({
   );
 }
 
+/// One choice of the new-tab picker: the wire [harness] value (`''` for a
+/// plain shell) and its menu [label].
+class TerminalHarnessChoice {
+  const TerminalHarnessChoice(this.harness, this.label);
+
+  final String harness;
+  final String label;
+}
+
+/// The harnesses a new tab can start, in menu order; the wire values are the
+/// node's fixed launch list. Plain shell first: it is what a new tab did
+/// before the picker existed.
+const terminalNewTabHarnesses = <TerminalHarnessChoice>[
+  TerminalHarnessChoice('', 'Plain shell'),
+  TerminalHarnessChoice('claude', 'Claude Code'),
+  TerminalHarnessChoice('codex', 'Codex'),
+  TerminalHarnessChoice('opencode', 'OpenCode'),
+  TerminalHarnessChoice('pi', 'Pi'),
+];
+
+/// Asks which harness to start in the new tab, returning its wire value (`''`
+/// for a plain shell) or null when the picker is dismissed.
+Future<String?> showTerminalNewTabHarnessPicker({
+  required BuildContext context,
+  required AppPalette palette,
+  required Brightness brightness,
+}) {
+  return showModalBottomSheet<String>(
+    context: context,
+    useSafeArea: true,
+    isScrollControlled: true,
+    showDragHandle: true,
+    backgroundColor: palette.panelFor(brightness),
+    builder: (context) =>
+        _HarnessPickerSheet(palette: palette, brightness: brightness),
+  );
+}
+
+/// The new-tab harness menu: one row per [terminalNewTabHarnesses] entry, each
+/// resolving the sheet with its wire value.
+class _HarnessPickerSheet extends StatelessWidget {
+  const _HarnessPickerSheet({required this.palette, required this.brightness});
+
+  final AppPalette palette;
+  final Brightness brightness;
+
+  @override
+  Widget build(BuildContext context) {
+    final foreground = palette.foregroundFor(brightness);
+    final muted = palette.mutedForegroundFor(brightness);
+    return SingleChildScrollView(
+      child: Column(
+        mainAxisSize: MainAxisSize.min,
+        crossAxisAlignment: CrossAxisAlignment.stretch,
+        children: [
+          Padding(
+            padding: const EdgeInsets.fromLTRB(20, 0, 20, 4),
+            child: Text(
+              'New tab',
+              style: TextStyle(
+                color: foreground,
+                fontSize: 15,
+                fontWeight: FontWeight.w800,
+              ),
+            ),
+          ),
+          for (final choice in terminalNewTabHarnesses)
+            ListTile(
+              key: terminalNewTabHarnessKey(choice.harness),
+              leading: Icon(
+                choice.harness.isEmpty
+                    ? Icons.terminal_rounded
+                    : Icons.smart_toy_outlined,
+                size: 20,
+                color: choice.harness.isEmpty ? muted : foreground,
+              ),
+              title: Text(
+                choice.label,
+                style: TextStyle(
+                  color: foreground,
+                  fontSize: 14,
+                  fontWeight: FontWeight.w600,
+                ),
+              ),
+              onTap: () => Navigator.of(context).pop(choice.harness),
+            ),
+          const SizedBox(height: 8),
+        ],
+      ),
+    );
+  }
+}
+
 /// The tab selector's content: tabs only (no panes), grouped under compact
 /// workspace headers when the muxer has workspaces (herdr), otherwise a flat
 /// list. Tapping a tab selects it and closes the sheet; a tab closes from its
-/// trailing button or a swipe; the footer opens a new tab.
+/// trailing button or a swipe. The footer opens a new tab in the flat list;
+/// against workspaces each group header carries the `+` that opens one in
+/// that workspace. Both ask for a harness first.
 class TerminalTabSelectorSheet extends StatelessWidget {
   const TerminalTabSelectorSheet({
     required this.session,
@@ -329,6 +432,21 @@ class TerminalTabSelectorSheet extends StatelessWidget {
   final TerminalSessionController session;
   final AppPalette palette;
   final Brightness brightness;
+
+  /// Asks which harness to start, then opens the tab and closes the sheet.
+  /// Dismissing the picker leaves the sheet open and creates nothing.
+  Future<void> _newTab(BuildContext context, {String? workspace}) async {
+    final harness = await showTerminalNewTabHarnessPicker(
+      context: context,
+      palette: palette,
+      brightness: brightness,
+    );
+    if (harness == null || !context.mounted) {
+      return;
+    }
+    Navigator.of(context).pop();
+    unawaited(session.newTab(workspace: workspace, harness: harness));
+  }
 
   @override
   Widget build(BuildContext context) {
@@ -376,8 +494,12 @@ class TerminalTabSelectorSheet extends StatelessWidget {
                             if (grouped)
                               _WorkspaceHeader(
                                 workspace: group.workspace,
+                                label: group.label,
                                 palette: palette,
                                 brightness: brightness,
+                                onNewTab: () => unawaited(
+                                  _newTab(context, workspace: group.workspace),
+                                ),
                               ),
                             for (final tab in group.tabs)
                               _TabRow(
@@ -397,36 +519,34 @@ class TerminalTabSelectorSheet extends StatelessWidget {
                         ],
                       ),
               ),
-              Divider(height: 1, color: palette.hairlineFor(brightness)),
-              SafeArea(
-                top: false,
-                child: Padding(
-                  padding: const EdgeInsets.symmetric(
-                    horizontal: 12,
-                    vertical: 6,
-                  ),
-                  child: Align(
-                    alignment: Alignment.centerLeft,
-                    child: TextButton.icon(
-                      key: terminalTabSelectorNewTabKey,
-                      onPressed: () {
-                        Navigator.of(context).pop();
-                        // A herdr tab is opened in the active tab's workspace.
-                        unawaited(
-                          session.newTab(
-                            workspace: session.activeTab?.workspace,
-                          ),
-                        );
-                      },
-                      icon: const Icon(Icons.add_rounded, size: 20),
-                      label: const Text('New tab'),
-                      style: TextButton.styleFrom(
-                        foregroundColor: palette.accentFor(brightness),
+              // A grouped list opens tabs from each group's `+`; only the flat
+              // list (a muxer without workspaces) needs the footer.
+              if (!grouped) ...[
+                Divider(height: 1, color: palette.hairlineFor(brightness)),
+                SafeArea(
+                  top: false,
+                  child: Padding(
+                    padding: const EdgeInsets.symmetric(
+                      horizontal: 12,
+                      vertical: 6,
+                    ),
+                    child: Align(
+                      alignment: Alignment.centerLeft,
+                      child: TextButton.icon(
+                        key: terminalTabSelectorNewTabKey,
+                        onPressed: () => unawaited(
+                          _newTab(context, workspace: session.activeTab?.workspace),
+                        ),
+                        icon: const Icon(Icons.add_rounded, size: 20),
+                        label: const Text('New tab'),
+                        style: TextButton.styleFrom(
+                          foregroundColor: palette.accentFor(brightness),
+                        ),
                       ),
                     ),
                   ),
                 ),
-              ),
+              ],
             ],
           ),
         );
@@ -442,9 +562,15 @@ class TerminalTabSelectorSheet extends StatelessWidget {
 
 /// Tabs sharing one workspace, in first-seen order.
 class TerminalTabGroup {
-  const TerminalTabGroup(this.workspace, this.tabs);
+  const TerminalTabGroup(this.workspace, this.tabs, {this.label = ''});
 
+  /// The opaque herdr workspace id; empty in a flat list.
   final String workspace;
+
+  /// The workspace's human label, taken from the first tab that carries one;
+  /// empty when herdr reports none for the workspace.
+  final String label;
+
   final List<TerminalTab> tabs;
 }
 
@@ -454,11 +580,15 @@ class TerminalTabGroup {
 List<TerminalTabGroup> groupTerminalTabs(List<TerminalTab> tabs) {
   final order = <String>[];
   final byWorkspace = <String, List<TerminalTab>>{};
+  final labels = <String, String>{};
   for (final tab in tabs) {
     final list = byWorkspace.putIfAbsent(tab.workspace, () {
       order.add(tab.workspace);
       return [];
     });
+    if ((labels[tab.workspace] ?? '').isEmpty && tab.workspaceLabel.isNotEmpty) {
+      labels[tab.workspace] = tab.workspaceLabel;
+    }
     list.add(tab);
   }
   if (order.isEmpty) {
@@ -466,35 +596,68 @@ List<TerminalTabGroup> groupTerminalTabs(List<TerminalTab> tabs) {
   }
   return [
     for (final workspace in order)
-      TerminalTabGroup(workspace, byWorkspace[workspace]!),
+      TerminalTabGroup(
+        workspace,
+        byWorkspace[workspace]!,
+        label: labels[workspace] ?? '',
+      ),
   ];
 }
 
 class _WorkspaceHeader extends StatelessWidget {
   const _WorkspaceHeader({
     required this.workspace,
+    required this.label,
     required this.palette,
     required this.brightness,
+    required this.onNewTab,
   });
 
   final String workspace;
+
+  /// The workspace's human label; the opaque [workspace] id is the fallback,
+  /// and `Other` the last resort for a tab in no workspace at all.
+  final String label;
+
   final AppPalette palette;
   final Brightness brightness;
 
+  /// Opens a new tab in this workspace.
+  final VoidCallback onNewTab;
+
   @override
   Widget build(BuildContext context) {
+    final text = label.isNotEmpty
+        ? label
+        : (workspace.isEmpty ? 'Other' : workspace);
     return Padding(
-      padding: const EdgeInsets.fromLTRB(8, 10, 8, 4),
-      child: Text(
-        workspace.isEmpty ? 'Other' : workspace,
-        maxLines: 1,
-        overflow: TextOverflow.ellipsis,
-        style: TextStyle(
-          color: palette.mutedForegroundFor(brightness),
-          fontSize: 11,
-          fontWeight: FontWeight.w700,
-          letterSpacing: 0.4,
-        ),
+      padding: const EdgeInsets.fromLTRB(8, 10, 4, 4),
+      child: Row(
+        children: [
+          Expanded(
+            child: Text(
+              text,
+              maxLines: 1,
+              overflow: TextOverflow.ellipsis,
+              style: TextStyle(
+                color: palette.mutedForegroundFor(brightness),
+                fontSize: 11,
+                fontWeight: FontWeight.w700,
+                letterSpacing: 0.4,
+              ),
+            ),
+          ),
+          IconButton(
+            key: terminalTabSelectorGroupNewTabKey(workspace),
+            tooltip: 'New tab in $text',
+            onPressed: onNewTab,
+            iconSize: 18,
+            visualDensity: VisualDensity.compact,
+            padding: EdgeInsets.zero,
+            constraints: const BoxConstraints(minWidth: 32, minHeight: 32),
+            icon: Icon(Icons.add_rounded, color: palette.accentFor(brightness)),
+          ),
+        ],
       ),
     );
   }

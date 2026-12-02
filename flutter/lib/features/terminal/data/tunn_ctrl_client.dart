@@ -70,11 +70,14 @@ class TunnCtrlClient {
   /// Runs one tab [action] on the attached muxer (`{"op":"tab",...}`) and
   /// returns the node's updated state, or null on an `{"error":...}` reply or
   /// any other failure. [id] addresses `select` / `close`; [workspace] scopes
-  /// a herdr `new`.
+  /// a herdr `new`; [harness] starts a coding agent in it (`claude` / `codex`
+  /// / `opencode` / `pi`), empty for a plain shell. Both optional fields are
+  /// omitted when empty.
   Future<TermState?> tabAction(
     TerminalTabAction action, {
     String? id,
     String? workspace,
+    String? harness,
   }) async {
     return _stateOf(
       await _request({
@@ -82,6 +85,7 @@ class TunnCtrlClient {
         'action': action.wireName,
         if (id != null && id.isNotEmpty) 'id': id,
         if (workspace != null && workspace.isNotEmpty) 'workspace': workspace,
+        if (harness != null && harness.isNotEmpty) 'harness': harness,
       }),
     );
   }

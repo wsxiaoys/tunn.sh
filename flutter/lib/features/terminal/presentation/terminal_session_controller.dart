@@ -1061,9 +1061,15 @@ class TerminalSessionController extends ChangeNotifier {
     return _runTabAction(TerminalTabAction.select, id: id);
   }
 
-  /// Opens a new tab; [workspace] scopes it to a herdr workspace.
-  Future<bool> newTab({String? workspace}) =>
-      _runTabAction(TerminalTabAction.newTab, workspace: workspace);
+  /// Opens a new tab; [workspace] scopes it to a herdr workspace and
+  /// [harness] starts a coding agent in it (`claude` / `codex` / `opencode` /
+  /// `pi`), empty for a plain shell.
+  Future<bool> newTab({String? workspace, String? harness}) =>
+      _runTabAction(
+        TerminalTabAction.newTab,
+        workspace: workspace,
+        harness: harness,
+      );
 
   /// Closes tab [id] on the attached muxer.
   Future<bool> closeTab(String id) =>
@@ -1091,6 +1097,7 @@ class TerminalSessionController extends ChangeNotifier {
     TerminalTabAction action, {
     String? id,
     String? workspace,
+    String? harness,
   }) async {
     final aux = _aux;
     if (aux == null || !isConnected) {
@@ -1099,7 +1106,12 @@ class TerminalSessionController extends ChangeNotifier {
     final epoch = _statusEpoch;
     TermState? state;
     try {
-      state = await aux.tabAction(action, id: id, workspace: workspace);
+      state = await aux.tabAction(
+        action,
+        id: id,
+        workspace: workspace,
+        harness: harness,
+      );
     } catch (_) {
       state = null;
     }

@@ -94,6 +94,7 @@ class TerminalTab {
     required this.id,
     required this.title,
     this.workspace = '',
+    this.workspaceLabel = '',
     this.active = false,
     this.status,
     this.harness = '',
@@ -107,6 +108,11 @@ class TerminalTab {
 
   /// The herdr workspace the tab belongs to; empty for tmux and zellij.
   final String workspace;
+
+  /// The workspace's human label (herdr); empty when herdr reports none, or
+  /// for tmux and zellij, which have no workspaces. Display falls back to the
+  /// opaque [workspace] id.
+  final String workspaceLabel;
 
   /// Whether this is the focused tab.
   final bool active;
@@ -132,11 +138,13 @@ class TerminalTab {
     }
     final title = json['title'];
     final workspace = json['workspace'];
+    final workspaceLabel = json['workspace_label'];
     final harness = json['harness'];
     return TerminalTab(
       id: id,
       title: title is String ? title : '',
       workspace: workspace is String ? workspace : '',
+      workspaceLabel: workspaceLabel is String ? workspaceLabel : '',
       active: json['active'] == true,
       status: AgentStatus.fromJson(json['status']),
       harness: harness is String ? harness : '',
@@ -147,6 +155,7 @@ class TerminalTab {
     id: id,
     title: title,
     workspace: workspace,
+    workspaceLabel: workspaceLabel,
     active: active ?? this.active,
     status: status,
     harness: harness,
@@ -158,17 +167,26 @@ class TerminalTab {
       other.id == id &&
       other.title == title &&
       other.workspace == workspace &&
+      other.workspaceLabel == workspaceLabel &&
       other.active == active &&
       other.status == status &&
       other.harness == harness;
 
   @override
-  int get hashCode =>
-      Object.hash(id, title, workspace, active, status, harness);
+  int get hashCode => Object.hash(
+    id,
+    title,
+    workspace,
+    workspaceLabel,
+    active,
+    status,
+    harness,
+  );
 
   @override
   String toString() =>
       'TerminalTab(id: $id, title: $title, workspace: $workspace, '
+      'workspaceLabel: $workspaceLabel, '
       'active: $active, status: $status, harness: $harness)';
 }
 

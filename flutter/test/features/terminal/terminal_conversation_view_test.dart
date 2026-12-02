@@ -689,6 +689,7 @@ class _ChatSession implements SshTerminalSession, SshSessionAux {
     TerminalTabAction action, {
     String? id,
     String? workspace,
+    String? harness,
   }) async {
     if (action == TerminalTabAction.select) {
       tabs = [for (final tab in tabs) tab.copyWith(active: tab.id == id)];
