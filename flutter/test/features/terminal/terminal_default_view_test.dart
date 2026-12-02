@@ -1,0 +1,385 @@
+import 'dart:async';
+
+import 'package:conduit/core/storage/local_kv_store.dart';
+import 'package:conduit/core/theme/app_palette.dart';
+import 'package:conduit/core/theme/terminal_appearance.dart';
+import 'package:conduit/core/theme/theme_controller.dart';
+import 'package:conduit/core/theme/theme_preferences_repository.dart';
+import 'package:conduit/features/sftp/domain/sftp_session.dart';
+import 'package:conduit/features/terminal/domain/conversation.dart';
+import 'package:conduit/features/terminal/domain/node_status.dart';
+import 'package:conduit/features/terminal/domain/ssh_session_aux.dart';
+import 'package:conduit/features/terminal/domain/ssh_terminal_session.dart';
+import 'package:conduit/features/terminal/domain/term_state.dart';
+import 'package:conduit/features/terminal/domain/tunn_dial.dart';
+import 'package:conduit/features/terminal/presentation/terminal_page.dart';
+import 'package:conduit/features/terminal/presentation/terminal_session_controller.dart';
+import 'package:conduit/features/terminal/presentation/terminal_workspace_controller.dart';
+import 'package:conduit/features/terminal/presentation/widgets/terminal_conversation_view.dart';
+import 'package:conduit/features/terminal/presentation/widgets/terminal_opening_view.dart';
+import 'package:conduit/features/terminal/presentation/widgets/terminal_surface.dart';
+import 'package:flutter/foundation.dart';
+import 'package:flutter/material.dart';
+import 'package:flutter_test/flutter_test.dart';
+import 'package:wakelock_plus_platform_interface/wakelock_plus_platform_interface.dart';
+
+import '../../support/test_doubles.dart';
+
+class _NoopWakelock extends WakelockPlusPlatformInterface {
+  @override
+  Future<void> toggle({required bool enable}) async {}
+
+  @override
+  Future<bool> get enabled async => false;
+}
+
+void main() {
+  TestWidgetsFlutterBinding.ensureInitialized();
+  WakelockPlusPlatformInterface.instance = _NoopWakelock();
+
+  /// A session that reports whatever harness the test sets, and can hold its
+  /// state reply so the loading state can be observed.
+  TerminalSessionController controllerFor(
+    _HarnessSession session, {
+    DefaultView defaultView = DefaultView.chat,
+    Duration openingViewTimeout = const Duration(milliseconds: 400),
+    Duration statePollInterval = const Duration(seconds: 3),
+  }) {
+    return TerminalSessionController(
+      host: buildHost('open'),
+      repository: ImmediateTerminalRepository(session),
+      defaultView: defaultView,
+      openingViewTimeout: openingViewTimeout,
+      statePollInterval: statePollInterval,
+    );
+  }
+
+  Future<ThemeController> loadedTheme(DefaultView defaultView) async {
+    final controller = ThemeController(
+      InMemoryThemePreferences(
+        ThemePreferences(
+          themeMode: ThemeMode.system,
+          palette: AppPalette.catppuccin,
+          defaultView: defaultView,
+        ),
+      ),
+    );
+    await controller.load();
+    return controller;
+  }
+
+  Future<void> settle() =>
+      Future<void>.delayed(const Duration(milliseconds: 20));
+
+  group('default view', () {
+    test('defaults to Chat and persists across a reload', () async {
+      final storage = MemoryKvStore();
+      final repository = ThemePreferencesRepository(storage);
+      final controller = ThemeController(repository);
+      await controller.load();
+
+      expect(controller.defaultView, DefaultView.chat);
+
+      await controller.setDefaultView(DefaultView.terminal);
+
+      final reloaded = ThemeController(repository);
+      await reloaded.load();
+      expect(reloaded.defaultView, DefaultView.terminal);
+    });
+
+    test('a session whose shell runs an agent opens in Chat', () async {
+      final session = _HarnessSession()..harness = 'claude';
+      final controller = controllerFor(session);
+      addTearDown(controller.dispose);
+
+      await controller.connect();
+      await settle();
+
+      expect(controller.activeHarness, 'claude');
+      expect(controller.isOpeningViewPending, isFalse);
+      expect(controller.isChatView, isTrue);
+    });
+
+    test('a session whose focused tab runs an agent opens in Chat', () async {
+      final session = _HarnessSession()
+        ..muxer = 'herdr'
+        ..tabs = const [
+          TerminalTab(id: '1', title: 'api', harness: 'codex', active: true),
+          TerminalTab(id: '2', title: 'logs'),
+        ];
+      final controller = controllerFor(session);
+      addTearDown(controller.dispose);
+
+      await controller.connect();
+      await settle();
+
+      expect(controller.isChatView, isTrue);
+    });
+
+    test('a session without a harness opens in the terminal', () async {
+      final session = _HarnessSession();
+      final controller = controllerFor(session);
+      addTearDown(controller.dispose);
+
+      await controller.connect();
+      await settle();
+
+      expect(controller.isOpeningViewPending, isFalse);
+      expect(controller.isChatView, isFalse);
+    });
+
+    test('a tmux session opens in the terminal whatever the preference', () async {
+      // tmux never carries a harness, so there is never a Chat view to open.
+      final session = _HarnessSession()
+        ..muxer = 'tmux'
+        ..tabs = const [TerminalTab(id: '@1', title: 'zsh', active: true)];
+      final controller = controllerFor(session);
+      addTearDown(controller.dispose);
+
+      await controller.connect();
+      await settle();
+
+      expect(controller.isChatView, isFalse);
+    });
+
+    test('the Terminal preference opens in the terminal with an agent', () async {
+      final session = _HarnessSession()..harness = 'claude';
+      final controller = controllerFor(session, defaultView: DefaultView.terminal);
+      addTearDown(controller.dispose);
+
+      await controller.connect();
+      await settle();
+
+      expect(controller.activeHarness, 'claude');
+      expect(controller.isChatView, isFalse);
+    });
+
+    test('a manual switch after open is not overridden', () async {
+      final session = _HarnessSession()..harness = 'claude';
+      final controller = controllerFor(
+        session,
+        statePollInterval: const Duration(milliseconds: 20),
+      );
+      addTearDown(controller.dispose);
+
+      await controller.connect();
+      await settle();
+      expect(controller.isChatView, isTrue);
+
+      // The user goes back to the terminal; later polls still report the agent.
+      controller.closeChatView();
+      expect(controller.isChatView, isFalse);
+
+      await Future<void>.delayed(const Duration(milliseconds: 120));
+      expect(controller.isChatView, isFalse);
+    });
+
+    test('the loading state ends on its timeout when no state arrives', () async {
+      final session = _HarnessSession()..holdState = true;
+      final controller = controllerFor(
+        session,
+        openingViewTimeout: const Duration(milliseconds: 30),
+      );
+      addTearDown(controller.dispose);
+
+      await controller.connect();
+      expect(controller.isOpeningViewPending, isTrue);
+
+      await Future<void>.delayed(const Duration(milliseconds: 60));
+      expect(controller.isOpeningViewPending, isFalse);
+      expect(controller.isChatView, isFalse);
+    });
+  });
+
+  group('opening view in the terminal page', () {
+    Future<TerminalWorkspaceController> pumpPage(
+      WidgetTester tester,
+      _HarnessSession session,
+      ThemeController themeController,
+    ) async {
+      tester.view.physicalSize = const Size(390 * 3, 844 * 3);
+      tester.view.devicePixelRatio = 3.0;
+      addTearDown(tester.view.reset);
+      final workspace = TerminalWorkspaceController(
+        ImmediateTerminalRepository(session),
+      );
+      addTearDown(workspace.dispose);
+      workspace.open(buildHost('gate'));
+      await tester.pumpWidget(
+        MaterialApp(
+          home: TerminalPage(
+            workspace: workspace,
+            themeController: themeController,
+            sftpRepository: NoNetworkSftpRepository(),
+            uploadManifestRepository: InMemoryUploadManifest(),
+          ),
+        ),
+      );
+      await tester.pump();
+      return workspace;
+    }
+
+    testWidgets('the loading state covers the surface until the state arrives', (
+      tester,
+    ) async {
+      final session = _HarnessSession()
+        ..harness = 'claude'
+        ..holdState = true;
+      final themeController = await loadedTheme(DefaultView.chat);
+      await pumpPage(tester, session, themeController);
+      await tester.pump(const Duration(milliseconds: 100));
+
+      // Pending: a spinner over the palette's terminal surface, naming the
+      // host — never a blank terminal.
+      expect(find.byKey(terminalOpeningViewKey), findsOneWidget);
+      expect(find.byType(CircularProgressIndicator), findsOneWidget);
+      expect(find.text('Connecting…'), findsOneWidget);
+      expect(
+        find.descendant(
+          of: find.byKey(terminalOpeningViewKey),
+          matching: find.text('Host gate'),
+        ),
+        findsOneWidget,
+      );
+      expect(find.byType(TerminalConversationView), findsNothing);
+
+      // The first state lands: chat-first takes over.
+      session.releaseState();
+      await tester.pump();
+      await tester.pump(const Duration(milliseconds: 100));
+
+      expect(find.byKey(terminalOpeningViewKey), findsNothing);
+      expect(find.byType(TerminalConversationView), findsOneWidget);
+      expect(find.byType(TerminalSurface), findsOneWidget);
+    });
+
+    testWidgets('a chat-first session opens with no terminal flash', (
+      tester,
+    ) async {
+      final session = _HarnessSession()..harness = 'claude';
+      final themeController = await loadedTheme(DefaultView.chat);
+      await pumpPage(tester, session, themeController);
+      await tester.pump(const Duration(milliseconds: 100));
+
+      expect(find.byKey(terminalOpeningViewKey), findsNothing);
+      expect(find.byType(TerminalConversationView), findsOneWidget);
+    });
+
+    testWidgets('the same session opens in the terminal under Terminal', (
+      tester,
+    ) async {
+      final session = _HarnessSession()..harness = 'claude';
+      final themeController = await loadedTheme(DefaultView.terminal);
+      await pumpPage(tester, session, themeController);
+      await tester.pump(const Duration(milliseconds: 100));
+
+      expect(find.byKey(terminalOpeningViewKey), findsNothing);
+      expect(find.byType(TerminalConversationView), findsNothing);
+      expect(find.byType(TerminalSurface), findsOneWidget);
+    });
+  });
+}
+
+/// A connected session exposing [SshSessionAux] whose reported harness the test
+/// controls, and whose state reply can be held back so the loading state is
+/// observable.
+class _HarnessSession implements SshTerminalSession, SshSessionAux {
+  String harness = '';
+  String muxer = '';
+  List<TerminalTab> tabs = const [];
+
+  /// Parks every `fetchState` until [releaseState], so the opening view stays
+  /// undecided however long the test needs.
+  bool holdState = false;
+  final List<Completer<void>> _stateGates = [];
+  final Completer<void> _done = Completer<void>();
+
+  void releaseState() {
+    for (final gate in _stateGates) {
+      if (!gate.isCompleted) {
+        gate.complete();
+      }
+    }
+    _stateGates.clear();
+  }
+
+  @override
+  Stream<List<int>> get stdout => const Stream.empty();
+
+  @override
+  Stream<List<int>> get stderr => const Stream.empty();
+
+  @override
+  Future<void> get done => _done.future;
+
+  @override
+  bool get isAlive => !_done.isCompleted;
+
+  @override
+  ValueListenable<TunnelRoute?>? get tunnelRoute => null;
+
+  @override
+  Future<void> send(List<int> data) async {}
+
+  @override
+  void resize(int columns, int rows, int pixelWidth, int pixelHeight) {}
+
+  @override
+  Future<void> close() async {
+    if (!_done.isCompleted) {
+      _done.complete();
+    }
+    releaseState();
+  }
+
+  @override
+  Future<TermState?> fetchState() async {
+    if (holdState) {
+      final gate = Completer<void>();
+      _stateGates.add(gate);
+      await gate.future;
+    }
+    return TermState(
+      cwd: '/home/u/project',
+      muxer: muxer,
+      tabs: tabs,
+      harness: harness,
+    );
+  }
+
+  @override
+  Future<TermState?> tabAction(
+    TerminalTabAction action, {
+    String? id,
+    String? workspace,
+  }) async => null;
+
+  @override
+  Future<ConversationSnapshot?> fetchConversation({
+    String? tabId,
+    String? cursor,
+    String? sessionId,
+  }) async => ConversationSnapshot(
+    available: true,
+    tabId: tabId ?? '',
+    harness: harness,
+    sessionId: 'session',
+    model: 'model',
+    status: const AgentStatus(state: AgentState.idle),
+    cursor: '0',
+    reset: true,
+  );
+
+  @override
+  Future<ConversationSendResult> sendConversationPrompt(
+    String text, {
+    String? tabId,
+  }) async => const ConversationSendResult.refused('unsupported');
+
+  @override
+  Future<ExecOutput> exec(String command, {Duration? timeout}) async =>
+      const ExecOutput(stdout: '', stderr: '', exitCode: 1);
+
+  @override
+  Future<SftpSession> openSftp() async => throw UnimplementedError();
+}

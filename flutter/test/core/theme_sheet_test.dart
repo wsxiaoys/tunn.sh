@@ -90,6 +90,44 @@ void main() {
     expect(controller.terminalEnterSequence, TerminalEnterSequence.crlf);
   });
 
+  testWidgets('appearance sheet changes the default view', (tester) async {
+    final controller = ThemeController(InMemoryThemePreferences());
+    await controller.load();
+
+    await tester.pumpWidget(
+      MaterialApp(
+        home: Builder(
+          builder: (context) {
+            return Scaffold(
+              body: Center(
+                child: FilledButton(
+                  onPressed: () {
+                    showThemeSheet(context: context, controller: controller);
+                  },
+                  child: const Text('Appearance'),
+                ),
+              ),
+            );
+          },
+        ),
+      ),
+    );
+
+    await tester.tap(find.text('Appearance'));
+    await tester.pumpAndSettle();
+
+    expect(controller.defaultView, DefaultView.chat);
+    final selector = find.byType(SegmentedButton<DefaultView>);
+    expect(selector, findsOneWidget);
+
+    await tester.tap(
+      find.descendant(of: selector, matching: find.text('Terminal')),
+    );
+    await tester.pumpAndSettle();
+
+    expect(controller.defaultView, DefaultView.terminal);
+  });
+
   testWidgets('key row editor adds and saves a custom text key', (
     tester,
   ) async {

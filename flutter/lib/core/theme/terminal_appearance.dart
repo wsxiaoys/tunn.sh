@@ -2,6 +2,12 @@ enum TerminalFontOption { systemMonospace, atkynsonNerdFont }
 
 enum TerminalEnterSequence { cr, lf, crlf }
 
+/// Which view a terminal opens in when the Appearance sheet's "Default view"
+/// says so. The Chat view is only ever offered by a shell running a coding
+/// agent, so [chat] falls back to the terminal for everything else (a plain
+/// shell, a tmux target, a node with no harness).
+enum DefaultView { chat, terminal }
+
 const terminalFontSizeDefault = 13.5;
 const terminalFontSizeMin = 4.0;
 const terminalFontSizeMax = 30.0;
@@ -47,6 +53,20 @@ extension TerminalEnterSequenceDetails on TerminalEnterSequence {
     TerminalEnterSequence.cr => '\r',
     TerminalEnterSequence.lf => '\n',
     TerminalEnterSequence.crlf => '\r\n',
+  };
+}
+
+extension DefaultViewDetails on DefaultView {
+  String get label => switch (this) {
+    DefaultView.chat => 'Chat',
+    DefaultView.terminal => 'Terminal',
+  };
+
+  String get description => switch (this) {
+    DefaultView.chat =>
+      'A terminal opens in the Chat view when its focused tab runs a coding '
+          'agent, and in the terminal otherwise.',
+    DefaultView.terminal => 'A terminal always opens in the terminal.',
   };
 }
 

@@ -1,7 +1,9 @@
 import 'dart:async';
 
 import 'package:conduit/core/theme/app_palette.dart';
+import 'package:conduit/core/theme/terminal_appearance.dart';
 import 'package:conduit/core/theme/theme_controller.dart';
+import 'package:conduit/core/theme/theme_preferences_repository.dart';
 import 'package:conduit/features/sftp/domain/sftp_session.dart';
 import 'package:conduit/features/terminal/domain/conversation.dart';
 import 'package:conduit/features/terminal/domain/node_status.dart';
@@ -64,6 +66,9 @@ void main() {
 
   /// Pumps a [TerminalPage] over one [_ChatSession] at a phone size and
   /// returns its controller. The caller must [_finish] the test.
+  ///
+  /// The Appearance preference is pinned to the terminal: these tests drive the
+  /// Chat view through the header toggle, so the session must not open in it.
   Future<(TerminalWorkspaceController, TerminalSessionController)> pumpPage(
     WidgetTester tester,
     _ChatSession session,
@@ -71,7 +76,15 @@ void main() {
     tester.view.physicalSize = const Size(390 * 3, 844 * 3);
     tester.view.devicePixelRatio = 3.0;
     addTearDown(tester.view.reset);
-    final themeController = ThemeController(InMemoryThemePreferences());
+    final themeController = ThemeController(
+      InMemoryThemePreferences(
+        const ThemePreferences(
+          themeMode: ThemeMode.system,
+          palette: AppPalette.catppuccin,
+          defaultView: DefaultView.terminal,
+        ),
+      ),
+    );
     await themeController.load();
     final workspace = TerminalWorkspaceController(
       ImmediateTerminalRepository(session),

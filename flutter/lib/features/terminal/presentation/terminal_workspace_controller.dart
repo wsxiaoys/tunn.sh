@@ -8,7 +8,11 @@ import 'package:conduit/features/terminal/presentation/terminal_session_controll
 import 'package:flutter/foundation.dart';
 
 class TerminalWorkspaceController extends ChangeNotifier {
-  TerminalWorkspaceController(this._repository, [this._connectivity]);
+  TerminalWorkspaceController(
+    this._repository, [
+    this._connectivity,
+    DefaultView defaultView = DefaultView.chat,
+  ]) : _defaultView = defaultView;
 
   final SshTerminalRepository _repository;
   final NetworkConnectivity? _connectivity;
@@ -16,6 +20,11 @@ class TerminalWorkspaceController extends ChangeNotifier {
   final List<TerminalSessionController> _sessions = [];
   int _activeIndex = 0;
   TerminalEnterSequence _enterSequence = TerminalEnterSequence.cr;
+  DefaultView _defaultView;
+
+  /// Which view every session opened from here starts in; the terminal page
+  /// keeps it in step with the Appearance preference.
+  DefaultView get defaultView => _defaultView;
 
   List<TerminalSessionController> get sessions => List.unmodifiable(_sessions);
 
@@ -45,6 +54,19 @@ class TerminalWorkspaceController extends ChangeNotifier {
     }
   }
 
+  /// Applies the Appearance "Default view" preference to every open session.
+  /// A session whose view is still undecided opens accordingly; a session whose
+  /// view is already on screen keeps it.
+  void setDefaultView(DefaultView view) {
+    if (_defaultView == view) {
+      return;
+    }
+    _defaultView = view;
+    for (final session in _sessions) {
+      session.defaultView = view;
+    }
+  }
+
   /// Foreground-resume hook: ask every open session to verify/reconnect.
   Future<void> handleAppResumed() async {
     for (final session in List<TerminalSessionController>.of(_sessions)) {
@@ -66,6 +88,7 @@ class TerminalWorkspaceController extends ChangeNotifier {
       host: host,
       repository: _repository,
       connectivity: _connectivity,
+      defaultView: _defaultView,
       enterSequence: _enterSequence,
     );
     session.addListener(notifyListeners);
