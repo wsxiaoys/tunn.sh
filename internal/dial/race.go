@@ -214,6 +214,23 @@ func (r *runner) signalPeerRelay(ctx context.Context, out chan<- peerRelayResp, 
 // relay — an error, !OK, or no offers — returns at once, so the caller falls
 // straight back to the central relay with no extra wait.
 func (r *runner) peerRelayStage(ctx context.Context, prCh <-chan peerRelayResp, ch chan<- *winner) {
+	offers, deadline, ok := r.resolvePeerRelay(ctx, prCh)
+	if !ok {
+		return
+	}
+	r.dialPeerRelays(ctx, offers, ch)
+	r.holdPeerRelay(ctx, deadline)
+}
+
+// resolvePeerRelay waits (bounded by peerRelayWindow) for the in-room peer-relay
+// signaling answer and reports the offers to dial. ok=false means the room
+// offers no relay — an error, !OK, or no offers — or the answer did not arrive
+// in the window, so the caller falls back to the central relay at once.
+// deadline is when the peer relay's hold ends (the window measured from this
+// call), so a caller that launches other tracks between the answer and the dial
+// still holds the peer relay for the same total budget.
+func (r *runner) resolvePeerRelay(ctx context.Context, prCh <-chan peerRelayResp) (offers []proto.RelayOffer, deadline time.Time, ok bool) {
+	deadline = time.Now().Add(r.peerRelayWindow())
 	timer := time.NewTimer(r.peerRelayWindow())
 	defer timer.Stop()
 	select {
@@ -224,23 +241,39 @@ func (r *runner) peerRelayStage(ctx context.Context, prCh <-chan peerRelayResp, 
 			} else {
 				r.dbg("peer-relay: no relay offered (using the relay)")
 			}
-			return
+			return nil, deadline, false
 		}
-		offers := pr.resp.Relays
+		offers = pr.resp.Relays
 		if len(offers) > maxPeerRelays {
 			offers = offers[:maxPeerRelays]
 		}
-		for _, off := range offers {
-			r.launchPeerRelay(ctx, off, ch)
-		}
+		return offers, deadline, true
 	case <-timer.C:
 		r.dbg("peer-relay: no signaling answer within %s (using the relay)", r.peerRelayWindow())
-		return
+		return nil, deadline, false
 	case <-ctx.Done():
+		return nil, deadline, false
+	}
+}
+
+// dialPeerRelays dials every offered in-room relay in parallel (each on its own
+// leg), so the first one to answer wins the race.
+func (r *runner) dialPeerRelays(ctx context.Context, offers []proto.RelayOffer, ch chan<- *winner) {
+	for _, off := range offers {
+		r.launchPeerRelay(ctx, off, ch)
+	}
+}
+
+// holdPeerRelay keeps the peer-relay stage open until deadline (its window),
+// giving the relays the rest of the window to answer before the central relay
+// starts, so a working peer relay keeps the relay data-plane empty.
+func (r *runner) holdPeerRelay(ctx context.Context, deadline time.Time) {
+	wait := time.Until(deadline)
+	if wait <= 0 {
 		return
 	}
-	// Give the relays the rest of the window to answer before the central
-	// relay starts, so a working peer relay keeps the relay data-plane empty.
+	timer := time.NewTimer(wait)
+	defer timer.Stop()
 	select {
 	case <-timer.C:
 	case <-ctx.Done():
