@@ -791,9 +791,9 @@ func TestHerdrNativeAgentSession(t *testing.T) {
 	if !ok || tgt.harness != harnessPi || tgt.sessionPath != path1 {
 		t.Fatalf("convTargetOf(active) = %+v, ok=%v; want path=%s", tgt, ok, path1)
 	}
-	tgt2, ok := convTargetOf(context.Background(), term{shell: "herdr"}, "w1F:t3N")
+	tgt2, ok := convTargetOf(context.Background(), term{shell: "herdr"}, "w1F:p5E")
 	if !ok || tgt2.sessionPath != path2 {
-		t.Fatalf("convTargetOf(t3N) = %+v, ok=%v; want path=%s", tgt2, ok, path2)
+		t.Fatalf("convTargetOf(p5E) = %+v, ok=%v; want path=%s", tgt2, ok, path2)
 	}
 }
 
@@ -866,7 +866,7 @@ func TestFetchConversationEmptyAgentSession(t *testing.T) {
 	s := &session{srv: &innerServer{shell: "herdr"}, status: newOscSniffer()}
 
 	got := s.fetchConversation(context.Background(), convReq{})
-	if !got.Available || got.TabID != "w1:t1" || got.Harness != harnessPi || !got.Reset {
+	if !got.Available || got.TabID != "w1:p1" || got.Harness != harnessPi || !got.Reset {
 		t.Fatalf("empty fetch = %+v, want an available empty snapshot", got)
 	}
 	if len(got.Messages) != 0 || got.Cursor != "" {

@@ -1,0 +1,347 @@
+package node
+
+import (
+	"context"
+	"errors"
+	"io"
+	"os"
+	"os/exec"
+	"strings"
+	"sync"
+	"syscall"
+	"testing"
+	"time"
+)
+
+// TestHerdrAttachArgv pins the attach invocation: the terminal id, then the
+// --takeover flag after it (never before).
+func TestHerdrAttachArgv(t *testing.T) {
+	if got := strings.Join(herdrAttachArgv("term_1", false), " "); got != "terminal attach term_1" {
+		t.Errorf("argv = %q, want %q", got, "terminal attach term_1")
+	}
+	if got := strings.Join(herdrAttachArgv("term_1", true), " "); got != "terminal attach term_1 --takeover" {
+		t.Errorf("takeover argv = %q, want %q", got, "terminal attach term_1 --takeover")
+	}
+}
+
+// TestHerdrHasTerminalAttach: the probe answers yes only when herdr has the
+// `terminal attach` verb; an older herdr (whose `terminal` command does not
+// exist) fails it, so the session refuses rather than falling back to the TUI.
+func TestHerdrHasTerminalAttach(t *testing.T) {
+	withRun(t, func(_ context.Context, name string, args ...string) ([]byte, error) {
+		if name == "herdr" && len(args) == 3 && args[0] == "terminal" && args[1] == "attach" && args[2] == "--help" {
+			return []byte("Usage: herdr terminal attach <TERMINAL_ID> [--takeover]\n"), nil
+		}
+		return nil, errors.New("unexpected " + name)
+	})
+	if !herdrHasTerminalAttach(context.Background()) {
+		t.Error("probe reported no terminal attach for a herdr that has it")
+	}
+	withRun(t, func(_ context.Context, _ string, _ ...string) ([]byte, error) {
+		return nil, errors.New("error: unrecognized subcommand 'terminal'")
+	})
+	if herdrHasTerminalAttach(context.Background()) {
+		t.Error("probe reported terminal attach for a herdr that lacks it")
+	}
+}
+
+// TestHerdrUnitsBuild pins the flat unit model: one unit per pane, ordered by
+// (workspace, tab, pane), an id of the pane's terminal_id (falling back to the
+// pane id), and the title rule.
+func TestHerdrUnitsBuild(t *testing.T) {
+	tabs := []Tab{
+		{ID: "w1:t1", Title: "agents", Workspace: "w1", Active: true},
+		{ID: "w2:t1", Title: "logs", Workspace: "w2"},
+		{ID: "w2:t2", Title: "docs", Workspace: "w2"},
+	}
+	panes := []rawPaneStatus{
+		{PaneID: "w2:p1", TerminalID: "term_d", TabID: "w2:t1", Focused: true},
+		{PaneID: "w1:p1", TerminalID: "term_a", TabID: "w1:t1"},
+		{PaneID: "w1:p2", TerminalID: "term_b", TabID: "w1:t1"},
+		{PaneID: "w2:p2", TerminalID: "term_c", TabID: "w2:t2"},
+	}
+	units := herdrUnitsBuild(tabs, panes, "")
+	wantIDs := []string{"term_a", "term_b", "term_d", "term_c"}
+	if len(units) != len(wantIDs) {
+		t.Fatalf("units = %+v, want %d", units, len(wantIDs))
+	}
+	for i, id := range wantIDs {
+		if units[i].ID != id {
+			t.Errorf("unit %d id = %q, want %q", i, units[i].ID, id)
+		}
+	}
+	// w1 holds one tab with two panes: the panes are numbered and the lone
+	// tab's name is dropped. w2 holds two tabs, so each unit leads with the
+	// tab name.
+	wantTitles := []string{"1", "2", "logs", "docs"}
+	for i, want := range wantTitles {
+		if units[i].Title != want {
+			t.Errorf("unit %d title = %q, want %q", i, units[i].Title, want)
+		}
+	}
+	// No selection: the focused pane's unit is the active one.
+	if !units[2].Active {
+		t.Errorf("focused unit active = false, want true")
+	}
+	// A selection wins over the focused pane and marks exactly that unit.
+	for _, u := range herdrUnitsBuild(tabs, panes, "term_b") {
+		if got := u.ID == "term_b"; got != u.Active {
+			t.Errorf("unit %s active = %v with selection term_b", u.ID, u.Active)
+		}
+	}
+	// A pane herdr reports without a terminal_id falls back to its pane id.
+	oneTab := []Tab{{ID: "w1:t1", Title: "agents", Workspace: "w1"}}
+	fallback := herdrUnitsBuild(oneTab, []rawPaneStatus{{PaneID: "w1:p9", TabID: "w1:t1"}}, "")
+	if len(fallback) != 1 || fallback[0].ID != "w1:p9" {
+		t.Errorf("fallback units = %+v, want one unit with id w1:p9", fallback)
+	}
+	// A tab whose panes the listing omits still yields one unit.
+	tabOnly := herdrUnitsBuild(tabs, nil, "")
+	if len(tabOnly) != 3 || tabOnly[0].ID != "w1:t1" {
+		t.Errorf("tab-only units = %+v, want one unit per tab", tabOnly)
+	}
+}
+
+// ── herdr session attach ───────────────────────────────────────────────────
+
+// fakeBuffer is an io.ReadWriter the session tests collect output in.
+type fakeBuffer struct {
+	mu sync.Mutex
+	b  strings.Builder
+}
+
+func (f *fakeBuffer) Write(p []byte) (int, error) {
+	f.mu.Lock()
+	defer f.mu.Unlock()
+	return f.b.Write(p)
+}
+
+func (f *fakeBuffer) Read([]byte) (int, error) { return 0, os.ErrClosed }
+
+func (f *fakeBuffer) String() string {
+	f.mu.Lock()
+	defer f.mu.Unlock()
+	return f.b.String()
+}
+
+// fakeChannel stands in for the caller's ssh.Channel: writes are recorded,
+// reads block until the channel closes (so the pty copy loop parks).
+type fakeChannel struct {
+	out    fakeBuffer
+	err    fakeBuffer
+	closed chan struct{}
+	once   sync.Once
+}
+
+func newFakeChannel() *fakeChannel {
+	return &fakeChannel{closed: make(chan struct{})}
+}
+
+func (c *fakeChannel) Read([]byte) (int, error) { <-c.closed; return 0, os.ErrClosed }
+func (c *fakeChannel) Write(p []byte) (int, error) {
+	return c.out.Write(p)
+}
+func (c *fakeChannel) Close() error {
+	c.once.Do(func() { close(c.closed) })
+	return nil
+}
+func (c *fakeChannel) CloseWrite() error                              { return nil }
+func (c *fakeChannel) SendRequest(string, bool, []byte) (bool, error) { return true, nil }
+func (c *fakeChannel) Stderr() io.ReadWriter                          { return &c.err }
+
+func (c *fakeChannel) output() string { return c.out.String() }
+func (c *fakeChannel) stderr() string { return c.err.String() }
+
+// herdrTestSession is a *session wired to runHerdr against a fake channel.
+func herdrTestSession(ch *fakeChannel) *session {
+	return &session{
+		srv:    &innerServer{shell: "herdr"},
+		ch:     ch,
+		done:   make(chan struct{}),
+		status: newOscSniffer(),
+		att:    newHerdrAttach(),
+		pty:    &ptyRequest{Cols: 80, Rows: 24, Term: "xterm-256color"},
+	}
+}
+
+// herdrRunContext fakes herdr's CLI for a session test: the attach probe
+// answers yes, `pane list` names one pane per the given JSON, and every other
+// herdr call is a no-op.
+func herdrRunContext(t *testing.T, panes string) {
+	t.Helper()
+	withRun(t, func(_ context.Context, name string, args ...string) ([]byte, error) {
+		switch {
+		case name != "herdr":
+			return nil, errors.New("unexpected " + name)
+		case len(args) >= 1 && args[0] == "terminal":
+			return []byte("Usage: herdr terminal attach <TERMINAL_ID> [--takeover]\n"), nil
+		case len(args) >= 2 && args[0] == "pane" && args[1] == "list":
+			return []byte(panes), nil
+		}
+		return nil, nil
+	})
+}
+
+// TestHerdrSessionRefusesWithoutTerminalAttach: a herdr too old to have
+// `terminal attach` fails with a clear message to the client — it never falls
+// back to the TUI.
+func TestHerdrSessionRefusesWithoutTerminalAttach(t *testing.T) {
+	withRun(t, func(_ context.Context, _ string, _ ...string) ([]byte, error) {
+		return nil, errors.New("error: unrecognized subcommand 'terminal'")
+	})
+	ch := newFakeChannel()
+	herdrTestSession(ch).runHerdr()
+	if msg := ch.stderr(); !strings.Contains(msg, "terminal attach") {
+		t.Errorf("stderr = %q, want a clear terminal-attach message", msg)
+	}
+	if out := ch.output(); out != "" {
+		t.Errorf("a fallback ran on the pty: %q", out)
+	}
+}
+
+// TestHerdrAttachRetriesWithTakeover drives one attach cycle: the first child
+// reports herdr's "already has an attached client" diagnostic, so the loop
+// retries once with --takeover (the flag after the id) and exports
+// HERDR_SOCKET_PATH into the child's environment.
+func TestHerdrAttachRetriesWithTakeover(t *testing.T) {
+	t.Setenv("HERDR_SOCKET_PATH", "/tmp/herdr-test.sock")
+	herdrRunContext(t, `{"result":{"panes":[{"pane_id":"w1:p1","terminal_id":"term_1","tab_id":"w1:t1","focused":true}]}}`)
+
+	type spawned struct {
+		unit     string
+		takeover bool
+		env      []string
+	}
+	var mu sync.Mutex
+	var got []spawned
+	restore := herdrAttachSpawn
+	t.Cleanup(func() { herdrAttachSpawn = restore })
+	herdrAttachSpawn = func(unit string, takeover bool, tty *os.File, env []string, dir string) (*exec.Cmd, error) {
+		mu.Lock()
+		got = append(got, spawned{unit, takeover, env})
+		n := len(got)
+		mu.Unlock()
+		script := "echo attached"
+		if n == 1 {
+			script = "echo 'server shut down: terminal attach failed: terminal term_1 already has an attached client; retry with --takeover'"
+		}
+		cmd := exec.Command("sh", "-c", script)
+		cmd.Stdin, cmd.Stdout, cmd.Stderr = tty, tty, tty
+		cmd.SysProcAttr = &syscall.SysProcAttr{Setsid: true, Setctty: true}
+		return cmd, nil
+	}
+
+	ch := newFakeChannel()
+	herdrTestSession(ch).runHerdr()
+
+	mu.Lock()
+	defer mu.Unlock()
+	if len(got) != 2 {
+		t.Fatalf("spawns = %+v, want 2 (the takeover retry)", got)
+	}
+	if got[0].unit != "term_1" || got[0].takeover {
+		t.Errorf("first spawn = %+v, want term_1 without --takeover", got[0])
+	}
+	if got[1].unit != "term_1" || !got[1].takeover {
+		t.Errorf("retry spawn = %+v, want term_1 with --takeover", got[1])
+	}
+	if !envHas(got[0].env, "HERDR_SOCKET_PATH=/tmp/herdr-test.sock") {
+		t.Errorf("HERDR_SOCKET_PATH missing from the child env: %v", got[0].env)
+	}
+	if !envHasPrefix(got[0].env, "SSH_TTY=") {
+		t.Errorf("SSH_TTY missing from the child env: %v", got[0].env)
+	}
+}
+
+// TestHerdrSwitchKillsChildAndReattaches: a unit select focuses the unit's tab
+// and re-attaches the pty to the new unit, killing the previous child.
+func TestHerdrSwitchKillsChildAndReattaches(t *testing.T) {
+	herdrRunContext(t, `{"result":{"panes":[`+
+		`{"pane_id":"w1:p1","terminal_id":"term_1","tab_id":"w1:t1","focused":true},`+
+		`{"pane_id":"w1:p2","terminal_id":"term_2","tab_id":"w1:t2"}]}}`)
+
+	var mu sync.Mutex
+	var units []string
+	var cmds []*exec.Cmd
+	spawned := make(chan string, 8)
+	restore := herdrAttachSpawn
+	t.Cleanup(func() { herdrAttachSpawn = restore })
+	herdrAttachSpawn = func(unit string, _ bool, tty *os.File, _ []string, _ string) (*exec.Cmd, error) {
+		cmd := exec.Command("sleep", "30")
+		cmd.Stdin, cmd.Stdout, cmd.Stderr = tty, tty, tty
+		cmd.SysProcAttr = &syscall.SysProcAttr{Setsid: true, Setctty: true}
+		mu.Lock()
+		units = append(units, unit)
+		cmds = append(cmds, cmd)
+		mu.Unlock()
+		spawned <- unit
+		return cmd, nil
+	}
+
+	ch := newFakeChannel()
+	s := herdrTestSession(ch)
+	go s.runHerdr()
+
+	select {
+	case u := <-spawned:
+		if u != "term_1" {
+			t.Fatalf("first spawn = %q, want the focused unit term_1", u)
+		}
+	case <-time.After(5 * time.Second):
+		t.Fatal("no attach child was spawned")
+	}
+
+	if err := s.tabAction("select", "term_2", "", ""); err != nil {
+		t.Fatalf("select term_2: %v", err)
+	}
+	select {
+	case u := <-spawned:
+		if u != "term_2" {
+			t.Fatalf("re-attach spawned %q, want term_2", u)
+		}
+	case <-time.After(5 * time.Second):
+		t.Fatal("the session did not re-attach after a unit switch")
+	}
+
+	// The previous child was killed, not left running.
+	mu.Lock()
+	first := cmds[0]
+	mu.Unlock()
+	if err := syscall.Kill(first.Process.Pid, 0); err == nil {
+		t.Errorf("the previous attach child %d survived the switch", first.Process.Pid)
+	}
+
+	// End the session by hanging up the current child. Retry across the brief
+	// window where the loop is between spawning a child and recording it.
+	deadline := time.Now().Add(5 * time.Second)
+	for {
+		select {
+		case <-s.done:
+			return
+		default:
+		}
+		if time.Now().After(deadline) {
+			t.Fatal("the session did not end after its child was killed")
+		}
+		s.att.kill()
+		time.Sleep(20 * time.Millisecond)
+	}
+}
+
+func envHas(env []string, kv string) bool {
+	for _, e := range env {
+		if e == kv {
+			return true
+		}
+	}
+	return false
+}
+
+func envHasPrefix(env []string, prefix string) bool {
+	for _, e := range env {
+		if strings.HasPrefix(e, prefix) {
+			return true
+		}
+	}
+	return false
+}

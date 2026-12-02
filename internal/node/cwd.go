@@ -20,6 +20,11 @@ type term struct {
 	pid    int
 	shell  string
 	status *oscSniffer
+	// unit is the herdr attach unit (a pane's terminal_id) this terminal is
+	// bound to, "" for any other muxer. herdr's tab query reports it as the
+	// active unit, so ctrl / conversation target what the client selected
+	// rather than herdr's own focused pane.
+	unit string
 }
 
 // procTermCwd is the folder a terminal's own process is in, without asking a

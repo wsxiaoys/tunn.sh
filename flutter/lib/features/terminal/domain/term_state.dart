@@ -87,8 +87,10 @@ class AgentStatus {
       'AgentStatus(state: ${state.name}, kind: ${kind?.name}, msg: $msg)';
 }
 
-/// One tab of the multiplexer the active shell is attached to (a tmux window,
-/// a herdr or zellij tab). Tabs only: panes inside a tab are not modelled.
+/// One attach unit of the multiplexer the active shell is attached to: a tmux
+/// window, or a zellij tab, or one herdr pane. A herdr unit is a pane (the
+/// node attaches one terminal per unit, so a split tab is two units); tmux and
+/// zellij attach whole sessions, so their unit is the window / tab.
 class TerminalTab {
   const TerminalTab({
     required this.id,

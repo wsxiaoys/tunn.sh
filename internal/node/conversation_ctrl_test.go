@@ -95,8 +95,9 @@ func TestTermStateHarnessContract(t *testing.T) {
 	}
 }
 
-// TestTermStateHarnessAmbiguous: two different agents under one tab is not a
-// proof, so the tab stays unlabelled.
+// TestTermStateHarnessAmbiguous: two different agents under one pane is not a
+// proof, so the unit stays unlabelled. (A unit is one pane, so the ambiguity
+// lives in that pane's process subtree, not across a tab's panes.)
 func TestTermStateHarnessAmbiguous(t *testing.T) {
 	work := t.TempDir()
 	withRun(t, func(_ context.Context, name string, args ...string) ([]byte, error) {
@@ -106,19 +107,17 @@ func TestTermStateHarnessAmbiguous(t *testing.T) {
 		case name == "herdr" && args[0] == "tab":
 			return []byte(`{"result":{"tabs":[{"tab_id":"w1:t1","label":"agents","focused":true}]}}`), nil
 		case name == "herdr" && args[0] == "pane" && args[1] == "list":
-			return []byte(`{"result":{"panes":[` +
-				`{"pane_id":"w1:p1","tab_id":"w1:t1","pid":500},` +
-				`{"pane_id":"w1:p2","tab_id":"w1:t1","pid":501}]}}`), nil
+			return []byte(`{"result":{"panes":[{"pane_id":"w1:p1","terminal_id":"term_1","tab_id":"w1:t1","pid":500,"focused":true}]}}`), nil
 		}
 		return nil, fmt.Errorf("unexpected %s", name)
 	})
 	withProcs(t, []procInfo{
 		{PID: 500, PPID: 1, Exe: "/usr/local/bin/claude"},
-		{PID: 501, PPID: 1, Exe: "/usr/local/bin/codex"},
+		{PID: 501, PPID: 500, Exe: "/usr/local/bin/codex"},
 	})
 	st := termState(context.Background(), term{shell: "herdr"})
 	if len(st.Tabs) != 1 || st.Tabs[0].Harness != "" {
-		t.Fatalf("ambiguous tab = %+v, want no harness", st.Tabs)
+		t.Fatalf("ambiguous unit = %+v, want no harness", st.Tabs)
 	}
 }
 
@@ -160,15 +159,15 @@ func TestConvTargetHerdr(t *testing.T) {
 		{PID: 600, PPID: 1, Exe: "/usr/local/bin/codex", Cwd: "/home/dev/other"},
 	})
 	tgt, ok := convTargetOf(context.Background(), term{shell: "herdr"}, "")
-	if !ok || tgt.tabID != "w1:t1" || tgt.harness != harnessClaude {
+	if !ok || tgt.tabID != "w1:p1" || tgt.harness != harnessClaude {
 		t.Fatalf("active target = %+v ok=%v", tgt, ok)
 	}
-	tgt, ok = convTargetOf(context.Background(), term{shell: "herdr"}, "w1:t2")
-	if !ok || tgt.tabID != "w1:t2" || tgt.harness != harnessCodex || tgt.agent.cwd != "/home/dev/other" {
+	tgt, ok = convTargetOf(context.Background(), term{shell: "herdr"}, "w1:p2")
+	if !ok || tgt.tabID != "w1:p2" || tgt.harness != harnessCodex || tgt.agent.cwd != "/home/dev/other" {
 		t.Fatalf("named target = %+v ok=%v", tgt, ok)
 	}
 	if _, ok := convTargetOf(context.Background(), term{shell: "herdr"}, "w9:t9"); ok {
-		t.Fatal("an unknown tab resolved")
+		t.Fatal("an unknown unit resolved")
 	}
 }
 
