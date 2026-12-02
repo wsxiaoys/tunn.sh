@@ -3,7 +3,9 @@ import 'package:conduit/core/theme/terminal_appearance.dart';
 import 'package:conduit/features/terminal/domain/term_state.dart';
 import 'package:conduit/features/terminal/presentation/terminal_keyboard_bar.dart';
 import 'package:conduit/features/terminal/presentation/terminal_session_controller.dart';
+import 'package:conduit/features/terminal/presentation/widgets/terminal_keycap.dart';
 import 'package:conduit/features/terminal/presentation/widgets/terminal_tab_selector.dart';
+import 'package:flutter/gestures.dart';
 import 'package:flutter/material.dart';
 import 'package:flutter/services.dart';
 import 'package:flutter_test/flutter_test.dart';
@@ -760,6 +762,11 @@ void main() {
         tester.widget<Container>(button).decoration,
         tester.widget<Container>(esc).decoration,
       );
+      // The same shared keycap the Chat composer's [N] paints.
+      expect(
+        tester.widget<Container>(button).decoration,
+        terminalKeycapDecoration(AppPalette.catppuccin, Brightness.dark),
+      );
 
       // The alert dot's cutout ring is the keycap fill, not the bar canvas.
       final keycapFill = tester
@@ -823,6 +830,39 @@ void main() {
         );
         expect(find.byKey(terminalTabCountButtonKey), findsNothing);
       }
+    });
+
+    testWidgets('a horizontal drag over [N] scrolls without opening tabs', (
+      tester,
+    ) async {
+      usePhoneViewport(tester);
+      final controller = _TabbedController(
+        tabs: const [
+          TerminalTab(id: '1', title: 'a', active: true),
+          TerminalTab(id: '2', title: 'b'),
+        ],
+      );
+      addTearDown(controller.dispose);
+      final focusNode = FocusNode();
+      addTearDown(focusNode.dispose);
+      var opened = 0;
+      await tester.pumpWidget(
+        buildBar(controller, focusNode, onOpenTabs: () => opened++),
+      );
+
+      final button = find.byKey(terminalTabCountButtonKey);
+      // A plain tap opens the selector.
+      await tester.tap(button);
+      await tester.pump();
+      expect(opened, 1);
+
+      // Past kTouchSlop the key surface cancels the tap: the strip scrolls.
+      final gesture = await tester.startGesture(tester.getCenter(button));
+      await gesture.moveBy(const Offset(-(kTouchSlop + 4), 0));
+      await gesture.moveBy(const Offset(-40, 0));
+      await gesture.up();
+      await tester.pumpAndSettle();
+      expect(opened, 1);
     });
   });
 }

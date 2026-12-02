@@ -1,5 +1,6 @@
 import 'dart:async';
 
+import 'package:conduit/core/theme/app_palette.dart';
 import 'package:conduit/core/theme/theme_controller.dart';
 import 'package:conduit/features/sftp/domain/sftp_session.dart';
 import 'package:conduit/features/terminal/domain/conversation.dart';
@@ -14,6 +15,7 @@ import 'package:conduit/features/terminal/presentation/terminal_session_controll
 import 'package:conduit/features/terminal/presentation/terminal_workspace_controller.dart';
 import 'package:conduit/features/terminal/presentation/widgets/terminal_conversation_view.dart';
 import 'package:conduit/features/terminal/presentation/widgets/terminal_header.dart';
+import 'package:conduit/features/terminal/presentation/widgets/terminal_keycap.dart';
 import 'package:conduit/features/terminal/presentation/widgets/terminal_surface.dart';
 import 'package:conduit/features/terminal/presentation/widgets/terminal_tab_selector.dart';
 import 'package:flutter/foundation.dart';
@@ -522,12 +524,31 @@ void main() {
         matching: find.byKey(terminalTabCountButtonKey),
       );
       expect(composerButton, findsOneWidget);
-      // To the left of the message field.
+      // To the left of the message field, with a comfortable gap.
+      final buttonRect = tester.getRect(composerButton);
+      final fieldRect = tester.getRect(find.byKey(conversationComposerFieldKey));
+      expect(buttonRect.right, lessThanOrEqualTo(fieldRect.left));
+      expect(fieldRect.left - buttonRect.right, greaterThanOrEqualTo(6));
+      // A 36pt keycap, centred on the one-line field rather than hugging the
+      // row's bottom edge.
+      expect(buttonRect.height, terminalKeyHeight);
+      expect(buttonRect.width, greaterThanOrEqualTo(terminalKeyMinWidth));
+      expect((buttonRect.center.dy - fieldRect.center.dy).abs(), lessThan(1));
+      // The shared keycap surface the key bar's `[N]` and Esc also use.
+      final composerDecoration =
+          tester
+                  .widget<Ink>(
+                    find.descendant(
+                      of: composerButton,
+                      matching: find.byType(Ink),
+                    ),
+                  )
+                  .decoration!
+              as BoxDecoration;
+      final brightness = Theme.of(tester.element(composerButton)).brightness;
       expect(
-        tester.getRect(composerButton).right,
-        lessThanOrEqualTo(
-          tester.getRect(find.byKey(conversationComposerFieldKey)).left,
-        ),
+        composerDecoration,
+        terminalKeycapDecoration(AppPalette.catppuccin, brightness),
       );
 
       await tester.tap(composerButton);

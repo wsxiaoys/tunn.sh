@@ -4,6 +4,7 @@ import 'package:conduit/features/terminal/domain/term_state.dart';
 import 'package:conduit/features/terminal/presentation/terminal_keyboard_bar.dart';
 import 'package:conduit/features/terminal/presentation/terminal_session_controller.dart';
 import 'package:conduit/features/terminal/presentation/widgets/terminal_header.dart';
+import 'package:conduit/features/terminal/presentation/widgets/terminal_keycap.dart';
 import 'package:conduit/features/terminal/presentation/widgets/terminal_tab_selector.dart';
 import 'package:flutter/material.dart';
 import 'package:flutter_test/flutter_test.dart';
@@ -208,6 +209,74 @@ void main() {
       expect(dotRect.center.dx, greaterThan(button.center.dx));
       expect(dotRect.center.dy, lessThan(button.center.dy));
       expect(button.contains(dotRect.center), isTrue);
+    });
+  });
+
+  group('TerminalTabCountButton (Chat composer)', () {
+    Widget standalone(_TabsController session, VoidCallback onPressed) =>
+        MaterialApp(
+          home: Scaffold(
+            body: Center(
+              child: TerminalTabCountButton(
+                session: session,
+                palette: palette,
+                brightness: brightness,
+                onPressed: onPressed,
+              ),
+            ),
+          ),
+        );
+
+    testWidgets('is the same keycap as the key bar [N]', (tester) async {
+      final session = _TabsController(muxer: 'herdr', tabs: _agentTabs);
+      addTearDown(session.dispose);
+      var taps = 0;
+      await tester.pumpWidget(standalone(session, () => taps++));
+
+      final button = find.byKey(terminalTabCountButtonKey);
+      final size = tester.getSize(button);
+      expect(size.height, terminalKeyHeight);
+      expect(size.width, greaterThanOrEqualTo(terminalKeyMinWidth));
+
+      // Painted with the shared keycap decoration: key fill, hairline
+      // border, 1pt keyEdge lip, 8pt radius.
+      final ink = tester.widget<Ink>(
+        find.descendant(of: button, matching: find.byType(Ink)),
+      );
+      final decoration = ink.decoration! as BoxDecoration;
+      expect(decoration, terminalKeycapDecoration(palette, brightness));
+      expect(decoration.color, palette.keyBackgroundFor(brightness));
+      expect(
+        decoration.border,
+        Border.all(color: palette.hairlineFor(brightness)),
+      );
+      expect(decoration.boxShadow, [
+        BoxShadow(
+          color: palette.keyEdgeFor(brightness),
+          offset: const Offset(0, 1),
+        ),
+      ]);
+      expect(decoration.borderRadius, BorderRadius.circular(8));
+
+      // The dot's cutout ring is the keycap fill.
+      final dot = find.byKey(terminalTabAlertDotKey);
+      expect(find.descendant(of: button, matching: dot), findsOneWidget);
+      expect(
+        tester.widget<AgentStatusDot>(dot).ring,
+        palette.keyBackgroundFor(brightness),
+      );
+      expect(tester.getRect(button).contains(tester.getCenter(dot)), isTrue);
+
+      await tester.tap(button);
+      expect(taps, 1);
+    });
+
+    testWidgets('collapses on a plain shell', (tester) async {
+      final session = _TabsController(muxer: '', tabs: _tmuxTabs);
+      addTearDown(session.dispose);
+      await tester.pumpWidget(standalone(session, () {}));
+      expect(find.byKey(terminalTabCountButtonKey), findsNothing);
+      expect(find.byType(Ink), findsNothing);
     });
   });
 
