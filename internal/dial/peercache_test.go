@@ -133,20 +133,27 @@ func TestPeerCacheNeverStoresToken(t *testing.T) {
 	}
 }
 
-// usablePeerCacheEntry accepts only an entry with a srflx candidate and a
-// parseable host key.
+// usablePeerCacheEntry accepts an entry with a host OR srflx candidate and a
+// parseable host key; it rejects a candidate-less or key-less entry.
 func TestUsablePeerCacheEntry(t *testing.T) {
 	good := peerCacheEntry{
 		Candidates: []proto.Candidate{{Type: "srflx", Host: "203.0.113.7", Port: 4000}},
 		HostKey:    authKeyLine(t, testHostKey(t)),
 	}
 	if !usablePeerCacheEntry(good) {
-		t.Fatal("a valid entry was rejected")
+		t.Fatal("a valid srflx entry was rejected")
 	}
-	noSrflx := good
-	noSrflx.Candidates = []proto.Candidate{{Type: "host", Host: "10.0.0.1", Port: 1}}
-	if usablePeerCacheEntry(noSrflx) {
-		t.Fatal("an entry without a srflx candidate was accepted")
+	// A host-only entry (a LAN node, possibly behind a stun-timeout/symmetric
+	// NAT with no srflx) is now usable.
+	hostOnly := good
+	hostOnly.Candidates = []proto.Candidate{{Type: "host", Host: "10.0.0.1", Port: 1}}
+	if !usablePeerCacheEntry(hostOnly) {
+		t.Fatal("a host-only entry was rejected")
+	}
+	noCands := good
+	noCands.Candidates = nil
+	if usablePeerCacheEntry(noCands) {
+		t.Fatal("an entry without any candidate was accepted")
 	}
 	badKey := good
 	badKey.HostKey = "not-a-key"

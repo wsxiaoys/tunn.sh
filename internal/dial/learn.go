@@ -212,50 +212,127 @@ func (r *runner) readNonQUIC(ctx context.Context) {
 // own srflx in parallel, returning the node's endpoint. Any failure means "no
 // direct link" and the race falls back to the relay.
 //
-// On a local peer-cache hit it additionally sprays the cached srflx candidates
-// and races them as soon as the node's direct PunchPing arrives — before the
-// relay's PunchResp returns — handing that winner to run() through r.earlyW. The
-// PunchResp is still read (in the background once an early winner lands) to
-// refresh the cache, and a stale cached candidate or rotated host key degrades
-// harmlessly to the fresh PunchResp.
+// Two relay-free fast paths can win before the relay's PunchResp returns:
+//
+//   - warm (ticket-only): cached host candidates + a cached TLS session ticket
+//     let the caller dial ticket-only in 0-RTT with no relay punch at all;
+//   - cold (early punch): cached candidates dial the moment the node's direct
+//     PunchPing arrives (proof the path is live).
+//
+// A winner is handed to run() through r.earlyW. The PunchResp is still read (in
+// the background once an early winner lands) to refresh the cache, and a stale
+// cached candidate or rotated host key degrades harmlessly to the fresh
+// PunchResp.
 func (r *runner) learnPeer(ctx context.Context) (peer, error) {
-	// Start ssh (ControlMaster + punch stream) first so its handshake overlaps
-	// the local STUN gather.
+	cache := r.peerCache()
+	key := r.peerCacheKey()
+
+	// Gather the caller's own NAT mapping up front so it overlaps the warm race
+	// and the relay punch below.
+	type natRes struct {
+		srflx     *proto.Candidate
+		symmetric bool
+	}
+	natCh := make(chan natRes, 1)
+	go func() {
+		s, sym := r.gatherStun(ctx)
+		natCh <- natRes{srflx: s, symmetric: sym}
+	}()
+
+	// Warm LAN start (ticket-only): cached host candidates + a pinned host key +
+	// a cached TLS session ticket → dial ticket-only in 0-RTT with NO relay
+	// punch at all. It runs AHEAD of the punch: a hit returns without ever
+	// starting the relay, and a miss (node restarted, port changed, ticket
+	// rotated) falls through to the cold start below.
+	var warmCh chan *winner
+	var warmPeer peer
+	if cache != nil {
+		if e, ok := cache.get(key, time.Now()); ok && usablePeerCacheEntry(e) {
+			if pub, err := parseHostKey(e.HostKey); err == nil {
+				if host := candidatesOfType(e.Candidates, "host"); len(host) > 0 {
+					if tc := r.ticketCacheFor(pub); tc.hasTicket() {
+						r.resumeMode = e.Resume && env.Bool("TUNN_RESUME", true)
+						tlsx := pinTLSTicketCached(pub, r.directFlags(), tc)
+						warmPeer = peer{cands: host, hostPub: pub, resume: e.Resume}
+						warmCh = make(chan *winner, 1)
+						wctx, wcancel := context.WithCancel(ctx)
+						defer wcancel()
+						go func() { warmCh <- r.ticketDirectRace(wctx, host, tlsx) }()
+					}
+				}
+			}
+		}
+	}
+	if warmCh != nil {
+		// Give the warm dial only a short head start before the relay punch
+		// begins: an on-LAN warm hit lands in ~10–20ms, but an off-LAN caller
+		// whose cached host candidates are now unreachable (cellular / another
+		// Wi-Fi) must not stall for the full lanDialTimeout before the cold
+		// start even starts. If it has not settled by then it keeps racing
+		// alongside the relay punch (see the select below).
+		t := time.NewTimer(warmHeadStart)
+		select {
+		case w := <-warmCh:
+			t.Stop()
+			if w != nil {
+				r.earlyW = w
+				return warmPeer, nil
+			}
+			// A definitive miss: fall through to the cold start.
+			warmCh = nil
+		case <-t.C:
+			t.Stop()
+			// Still pending: keep it racing against the relay punch below.
+		case <-ctx.Done():
+			t.Stop()
+			return peer{}, ctx.Err()
+		}
+	}
+
+	// Start ssh (ControlMaster + punch stream).
 	pch, err := r.transport.StartPunch(ctx)
 	if err != nil {
 		return peer{}, err
 	}
-	srflx, symmetric := r.gatherStun(ctx)
+	nat := <-natCh
+	srflx, symmetric := nat.srflx, nat.symmetric
 	r.srflx = srflx
 
-	cache := r.peerCache()
-	key := r.peerCacheKey()
+	// Cold early-punch hint. Usable when it names candidates we can dial early:
+	// host candidates (reachable on our own link regardless of our own srflx) or,
+	// when the caller itself has a non-symmetric srflx, srflx candidates.
 	var cached peer
 	hit := false
-	// A cached hint is only usable when the caller itself has a non-symmetric
-	// srflx (WAN punching is meaningful) and the entry names a srflx candidate
-	// with a parseable host key.
-	if cache != nil && !symmetric && srflx != nil {
+	if cache != nil {
 		if e, ok := cache.get(key, time.Now()); ok && usablePeerCacheEntry(e) {
 			if pub, err := parseHostKey(e.HostKey); err == nil {
-				cached = peer{cands: candidatesOfType(e.Candidates, "srflx"), hostPub: pub, wan: true, resume: e.Resume}
-				hit = true
+				host := candidatesOfType(e.Candidates, "host")
+				var wan []proto.Candidate
+				wanUsable := !symmetric && srflx != nil
+				if wanUsable {
+					wan = candidatesOfType(e.Candidates, "srflx")
+				}
+				if len(host) > 0 || len(wan) > 0 {
+					cached = peer{cands: append(append([]proto.Candidate{}, host...), wan...), hostPub: pub, wan: wanUsable, resume: e.Resume}
+					hit = true
+				}
 			}
 		}
 	}
-
-	earlyCtx, earlyCancel := context.WithCancel(ctx)
-	defer earlyCancel()
 	var earlyCh chan *winner
 	if hit {
 		seen := r.watchPunch(r.token)
 		defer r.unwatchPunch(r.token)
-		r.launchSpray(ctx, cached.cands, r.token, r.wanWindow())
-		// Resume mode is initialized from the cached hint so the early dial's TLS
-		// carries the right flags; a fresh PunchResp refreshes it below.
-		r.resumeMode = cached.resume && env.Bool("TUNN_RESUME", true)
+		// Only WAN (srflx) candidates need a spray to open the caller's NAT
+		// pinhole; host candidates are reachable without one.
+		r.launchSpray(ctx, candidatesOfType(cached.cands, "srflx"), r.token, r.wanWindow())
+		if !r.resumeMode {
+			r.resumeMode = cached.resume && env.Bool("TUNN_RESUME", true)
+		}
 		earlyCh = make(chan *winner, 1)
-		go func() { earlyCh <- r.earlyDirectRace(earlyCtx, cached.cands, cached.hostPub, r.token, seen) }()
+		ectx, ecancel := context.WithCancel(ctx)
+		defer ecancel()
+		go func() { earlyCh <- r.earlyDirectRace(ectx, cached.cands, cached.hostPub, r.token, seen) }()
 	}
 
 	// The punch exchange runs in its own goroutine so a cached-candidate win can
@@ -266,47 +343,79 @@ func (r *runner) learnPeer(ctx context.Context) (peer, error) {
 		ech <- punchResult{resp: resp, err: err}
 	}()
 
+	// refresh consumes the relay's PunchResp in the background after an early
+	// winner already won, refreshing the peer cache and closing the punch.
+	refresh := func() {
+		res := <-ech
+		if res.err == nil && res.resp.OK && cache != nil {
+			cache.put(key, peerCacheEntry{Candidates: res.resp.Candidates, HostKey: res.resp.HostKey, Resume: res.resp.Resume})
+		}
+		_ = pch.Close()
+	}
+
 	var res punchResult
-	if hit {
-		select {
-		case w := <-earlyCh:
-			if w != nil {
-				// The direct path was proven before the relay answered: hand the
-				// winner to run() and let the punch finish in the background to
-				// refresh the cache.
-				r.earlyW = w
-				go func() {
-					if r := <-ech; r.err == nil && r.resp.OK && cache != nil {
-						cache.put(key, peerCacheEntry{Candidates: r.resp.Candidates, HostKey: r.resp.HostKey, Resume: r.resp.Resume})
-					}
-					_ = pch.Close()
-				}()
-				return cached, nil
-			}
-			res = <-ech
-		case res = <-ech:
-			// If earlyCh already completed at the same instant, take its winner
-			// (it already consumed r.token on the node) rather than leaking it.
+	// foldResp refreshes the peer cache from the relay's PunchResp once it is
+	// known (used when an early winner pre-empted the relay).
+	foldResp := func() {
+		if res.err == nil && res.resp.OK && cache != nil {
+			cache.put(key, peerCacheEntry{Candidates: res.resp.Candidates, HostKey: res.resp.HostKey, Resume: res.resp.Resume})
+		}
+	}
+	if hit || warmCh != nil {
+		// Race the relay's PunchResp against whichever early path is running:
+		// the cold early-punch (earlyCh, when a cached candidate is dialable)
+		// and/or the warm ticket-only dial (warmCh, when the head start above
+		// did not already settle it). A nil channel never fires in the select.
+	race:
+		for {
 			select {
 			case w := <-earlyCh:
-				if w != nil {
-					if res.err == nil && res.resp.OK {
-						if cache != nil {
-							cache.put(key, peerCacheEntry{Candidates: res.resp.Candidates, HostKey: res.resp.HostKey, Resume: res.resp.Resume})
-						}
+				earlyCh = nil
+				if w == nil {
+					continue
+				}
+				// The direct path was proven before the relay answered: hand
+				// the winner to run() and let the punch finish in the
+				// background to refresh the cache.
+				r.earlyW = w
+				go refresh()
+				return cached, nil
+			case w := <-warmCh:
+				warmCh = nil
+				if w == nil {
+					continue
+				}
+				// The warm ticket-only dial won before the relay answered.
+				r.earlyW = w
+				go refresh()
+				return warmPeer, nil
+			case res = <-ech:
+				// The relay answered. Prefer an early winner that landed at
+				// the same instant (it already consumed the node's token) over
+				// the relay result; otherwise drain the still-pending early
+				// paths in the background — neither can win any more.
+				select {
+				case w := <-earlyCh:
+					earlyCh = nil
+					if w != nil {
+						foldResp()
 						r.earlyW = w
 						_ = pch.Close()
 						return cached, nil
 					}
-					_ = w.rw.Close()
-				}
-			default:
-				earlyCancel()
-				go func() {
-					if w := <-earlyCh; w != nil {
-						_ = w.rw.Close()
+				case w := <-warmCh:
+					warmCh = nil
+					if w != nil {
+						foldResp()
+						r.earlyW = w
+						_ = pch.Close()
+						return warmPeer, nil
 					}
-				}()
+				default:
+				}
+				go drainEarlyWinner(earlyCh)
+				go drainEarlyWinner(warmCh)
+				break race
 			}
 		}
 	} else {

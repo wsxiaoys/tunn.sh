@@ -318,3 +318,50 @@ func TestDirectSNIBinaryTokenRoundTrip(t *testing.T) {
 		t.Fatalf("binary token round-trip = (%q, %d, %v); want (%q, %d, true)", gotTok, gotFlags, ok, tok, DirectFlagDiag)
 	}
 }
+
+// A ticket-only ServerName ("t.<hex(flags)>.tunn") round-trips its flags, and
+// the two SNI forms never collide: ParseDirectSNI rejects a ticket name and
+// ParseDirectTicketSNI rejects a token name (including a token whose hex is
+// literally "74", the encoding of the "t" label).
+func TestDirectTicketSNIRoundTripAndNonCollision(t *testing.T) {
+	flags := []byte{0, DirectFlagResume, DirectFlagDiag, DirectFlagResume | DirectFlagDiag, 0xff}
+	for _, f := range flags {
+		sni := EncodeDirectTicketSNI(f)
+		gotFlags, ok := ParseDirectTicketSNI(sni)
+		if !ok || gotFlags != f {
+			t.Fatalf("ParseDirectTicketSNI(%q) = (%d, %v); want (%d, true)", sni, gotFlags, ok, f)
+		}
+		// A ticket name is never a token name.
+		if tok, ff, ok := ParseDirectSNI(sni); ok {
+			t.Fatalf("ParseDirectSNI(%q) = (%q, %d, true); a ticket SNI must not parse as a token", sni, tok, ff)
+		}
+	}
+
+	// A token SNI is never a ticket name — even the "t" token, whose hex is 74.
+	for _, tok := range []string{"t", "0123456789abcdef0123456789abcdef"} {
+		sni := EncodeDirectSNI(tok, DirectFlagDiag)
+		if f, ok := ParseDirectTicketSNI(sni); ok {
+			t.Fatalf("ParseDirectTicketSNI(%q, from token %q) = (%d, true); want ok=false", sni, tok, f)
+		}
+	}
+
+	// Malformed ticket names are refused.
+	bad := []string{
+		"",
+		"t.tunn",
+		"t.0.tunn",
+		"t.000.tunn",
+		"t.zz.tunn",
+		"t.0g.tunn",
+		"T.00.tunn",
+		"tt.00.tunn",
+		"t.00.tunn.extra",
+		"t.00.nope",
+		"x.00.tunn",
+	}
+	for _, sni := range bad {
+		if f, ok := ParseDirectTicketSNI(sni); ok {
+			t.Errorf("ParseDirectTicketSNI(%q) = (%d, true); want ok=false", sni, f)
+		}
+	}
+}

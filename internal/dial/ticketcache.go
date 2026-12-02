@@ -101,6 +101,23 @@ func ticketCacheKey(hostPub ed25519.PublicKey) string {
 	return hex.EncodeToString(sum[:])
 }
 
+// hasTicket reports whether the cache currently holds a session ticket for this
+// node, without parsing the TLS resumption state. It is the warm-start gate: a
+// caller with a cached ticket may dial ticket-only (no punch) and resume in
+// 0-RTT, while a caller without one must cold-start. A stale ticket (the node
+// rotated its key) still reports true and fails at the node, which is the
+// expected fast-miss path.
+func (c *ticketCache) hasTicket() bool {
+	if c == nil {
+		return false
+	}
+	e, ok := c.load().Entries[c.key]
+	if !ok {
+		return false
+	}
+	return len(e.Ticket) > 0 && len(e.State) > 0
+}
+
 // Get implements tls.ClientSessionCache. It ignores sessionKey — the stdlib
 // derives it from the ServerName, which carries a fresh punch token every dial —
 // and returns this cache's single host-key-bound entry instead. The interface

@@ -151,6 +151,36 @@ func (r *runner) directTLS(hostPub ed25519.PublicKey, token string, flags byte) 
 	return pinTLSDirectCached(hostPub, token, flags, r.ticketCacheFor(hostPub))
 }
 
+// pinTLSTicket builds the QUIC client TLS config for a WARM (ticket-only) direct
+// dial: it pins the node's host key like pinTLSDirect, but carries no punch
+// token — the ServerName encodes only the hello flags (EncodeDirectTicketSNI).
+// The node admits such a name only when the TLS handshake resumes a prior
+// rung-3 session, so a caller must attach a session-ticket cache via
+// pinTLSTicketCached for the dial to succeed.
+func pinTLSTicket(hostPub ed25519.PublicKey, flags byte) *tls.Config {
+	c := pinTLS(hostPub)
+	c.ServerName = proto.EncodeDirectTicketSNI(flags)
+	// Offer ONLY rung 3: a ticket-only name carries no punch token, so a node
+	// that cannot speak tunn-direct/3 can never admit it. Offering rung 2 as
+	// well would let an old node select it and then hang the caller in the
+	// rung-2 preface until prefaceTimeout; restricting to rung 3 makes such a
+	// node fail the TLS handshake in one RTT, so the warm miss falls through to
+	// the cold start immediately.
+	c.NextProtos = []string{proto.DirectALPN3}
+	return c
+}
+
+// pinTLSTicketCached is pinTLSTicket with the host-key-bound session-ticket
+// cache attached, so the dial resumes in 0-RTT. A nil cache leaves it a
+// non-resuming config, which the node refuses (no resumed session).
+func pinTLSTicketCached(hostPub ed25519.PublicKey, flags byte, cache *ticketCache) *tls.Config {
+	c := pinTLSTicket(hostPub, flags)
+	if cache != nil {
+		c.ClientSessionCache = cache
+	}
+	return c
+}
+
 // newToken is a one-time punch token (16 random bytes, hex).
 func newToken() string {
 	var b [16]byte

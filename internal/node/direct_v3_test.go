@@ -665,3 +665,201 @@ func TestDirectV2IssuesNoSessionTickets(t *testing.T) {
 		t.Fatal("rung 2 issued a session ticket")
 	}
 }
+
+// ── ticket-only (warm LAN) resumption ────────────────────────────────────────
+
+// ticketClientTLS builds a caller TLS config for a ticket-only dial: the SNI is
+// proto.EncodeDirectTicketSNI(flags) (no punch token), the node's host key is
+// pinned, and both rung-3 and rung-2 ALPNs are offered.
+func ticketClientTLS(hostPriv ed25519.PrivateKey, flags byte) *tls.Config {
+	return &tls.Config{
+		InsecureSkipVerify: true,
+		NextProtos:         []string{proto.DirectALPN3, proto.DirectALPN},
+		MinVersion:         tls.VersionTLS13,
+		ServerName:         proto.EncodeDirectTicketSNI(flags),
+		VerifyPeerCertificate: func(raw [][]byte, _ [][]*x509.Certificate) error {
+			if len(raw) == 0 {
+				return errors.New("no certificate")
+			}
+			c, err := x509.ParseCertificate(raw[0])
+			if err != nil {
+				return err
+			}
+			pub, ok := c.PublicKey.(ed25519.PublicKey)
+			if !ok || !pub.Equal(hostPriv.Public()) {
+				return errors.New("node certificate does not match its host key")
+			}
+			return nil
+		},
+	}
+}
+
+// warmTicket mints a ticket-only-capable session on the node: it dials with a
+// fresh token SNI (so the node serves rung 3) and waits for the client cache to
+// receive the TLS session ticket.
+func warmTicket(t *testing.T, tr *quic.Transport, addr *net.UDPAddr, srv *innerServer, token string, cache tls.ClientSessionCache) {
+	t.Helper()
+	tlsWarm := pinClientTLS(srv.hostPriv, true, token, proto.DirectFlagDiag)
+	tlsWarm.ClientSessionCache = cache
+	ctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
+	defer cancel()
+	conn, err := tr.Dial(ctx, addr, tlsWarm, &quic.Config{})
+	if err != nil {
+		t.Fatalf("warm dial: %v", err)
+	}
+	st, err := conn.OpenStreamSync(ctx)
+	if err != nil {
+		t.Fatalf("warm open stream: %v", err)
+	}
+	if _, err := diag.NewConn(&quicStreamConn{Stream: st, conn: conn}).Ping([]byte("warm")); err != nil {
+		t.Fatalf("warm diag ping: %v", err)
+	}
+	// The ticket arrives just after the handshake.
+	sc, ok := cache.(*constSessionCache)
+	if !ok {
+		t.Fatal("warmTicket needs a *constSessionCache")
+	}
+	deadline := time.Now().Add(3 * time.Second)
+	for !sc.loaded() {
+		if time.Now().After(deadline) {
+			t.Fatal("the node never issued a session ticket")
+		}
+		time.Sleep(5 * time.Millisecond)
+	}
+	_ = conn.CloseWithError(0, "")
+}
+
+// servedDiag dials the node with tlsConf and reports whether a diagnostic
+// stream was actually served (a dial + ping both succeed).
+func servedDiag(t *testing.T, tr *quic.Transport, addr *net.UDPAddr, tlsConf *tls.Config, early bool) bool {
+	t.Helper()
+	ctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
+	defer cancel()
+	var (
+		conn *quic.Conn
+		err  error
+	)
+	if early {
+		conn, err = tr.DialEarly(ctx, addr, tlsConf, &quic.Config{Allow0RTT: true})
+	} else {
+		conn, err = tr.Dial(ctx, addr, tlsConf, &quic.Config{})
+	}
+	if err != nil {
+		return false
+	}
+	defer conn.CloseWithError(0, "")
+	st, err := conn.OpenStreamSync(ctx)
+	if err != nil {
+		return false
+	}
+	_ = st.SetDeadline(time.Now().Add(3 * time.Second))
+	if _, err := diag.NewConn(&quicStreamConn{Stream: st, conn: conn}).Ping([]byte("tix")); err != nil {
+		return false
+	}
+	return true
+}
+
+// TestDirectV3TicketOnlyResumption: a ticket-only SNI (no punch) is served when
+// the handshake resumes a prior rung-3 session, and refused (immediate close) on
+// the same connection without a cached ticket.
+func TestDirectV3TicketOnlyResumption(t *testing.T) {
+	srv := newInnerServer(hostKey(t), "")
+	dl := startDirectOn(t, srv, loopbackPacketConn(t))
+	if r := punch(t, srv, proto.PunchReq{Token: "tix-warm"}); !r.OK {
+		t.Fatalf("punch refused: %+v", r)
+	}
+
+	pc := loopbackPacketConn(t)
+	tr := &quic.Transport{Conn: pc}
+	t.Cleanup(func() { _ = tr.Close(); _ = pc.Close() })
+	addr := &net.UDPAddr{IP: net.IPv4(127, 0, 0, 1), Port: dl.port}
+
+	cache := &constSessionCache{}
+	warmTicket(t, tr, addr, srv, "tix-warm", cache)
+
+	// Warm resume: a cached ticket + a ticket-only SNI → DidResume → served.
+	hitTLS := ticketClientTLS(srv.hostPriv, proto.DirectFlagDiag)
+	hitTLS.ClientSessionCache = cache
+	if !servedDiag(t, tr, addr, hitTLS, false) {
+		t.Fatal("ticket-only dial with a cached session was not served")
+	}
+
+	// Warm resume in 0-RTT: the same cached ticket dialed with DialEarly is
+	// served too — the node's DidResume gate sees the resumption from the
+	// ClientHello onward, before the handshake completes.
+	earlyTLS := ticketClientTLS(srv.hostPriv, proto.DirectFlagDiag)
+	earlyTLS.ClientSessionCache = cache
+	if !servedDiag(t, tr, addr, earlyTLS, true) {
+		t.Fatal("0-RTT ticket-only dial with a cached session was not served")
+	}
+
+	// Cold miss: a ticket-only SNI with NO cached ticket → !DidResume → refused.
+	if servedDiag(t, tr, addr, ticketClientTLS(srv.hostPriv, proto.DirectFlagDiag), false) {
+		t.Fatal("ticket-only dial without a session ticket was served; want refusal")
+	}
+}
+
+// TestDirectV3TicketOnlyRefusedAfterKeyRotation: removing a previously
+// authorized caller key rotates the node's ticket key (setKeys), so a ticket
+// minted before the removal no longer resumes and the ticket-only dial is
+// refused at once.
+func TestDirectV3TicketOnlyRefusedAfterKeyRotation(t *testing.T) {
+	srv := newInnerServer(hostKey(t), "")
+	good := signer(t)
+	srv.setKeys([]string{string(ssh.MarshalAuthorizedKey(good.PublicKey()))})
+	dl := startDirectOn(t, srv, loopbackPacketConn(t))
+	if r := punch(t, srv, proto.PunchReq{Token: "tix-rot"}); !r.OK {
+		t.Fatalf("punch refused: %+v", r)
+	}
+
+	pc := loopbackPacketConn(t)
+	tr := &quic.Transport{Conn: pc}
+	t.Cleanup(func() { _ = tr.Close(); _ = pc.Close() })
+	addr := &net.UDPAddr{IP: net.IPv4(127, 0, 0, 1), Port: dl.port}
+
+	cache := &constSessionCache{}
+	warmTicket(t, tr, addr, srv, "tix-rot", cache)
+
+	// Sanity: the ticket resumes before rotation.
+	preTLS := ticketClientTLS(srv.hostPriv, proto.DirectFlagDiag)
+	preTLS.ClientSessionCache = cache
+	if !servedDiag(t, tr, addr, preTLS, false) {
+		t.Fatal("ticket-only dial was not served before rotation")
+	}
+
+	// Drop the authorized key (add an unrelated one): setKeys rotates the key.
+	other := signer(t)
+	srv.setKeys([]string{string(ssh.MarshalAuthorizedKey(other.PublicKey()))})
+
+	postTLS := ticketClientTLS(srv.hostPriv, proto.DirectFlagDiag)
+	postTLS.ClientSessionCache = cache
+	if servedDiag(t, tr, addr, postTLS, false) {
+		t.Fatal("a ticket minted before the key was revoked still resumes; want refusal")
+	}
+}
+
+// TestDirectV3TicketOnlyRefusedAfterRotateTicketKey exercises rotateTicketKey
+// directly: after it runs, a ticket minted before it no longer resumes.
+func TestDirectV3TicketOnlyRefusedAfterRotateTicketKey(t *testing.T) {
+	srv := newInnerServer(hostKey(t), "")
+	dl := startDirectOn(t, srv, loopbackPacketConn(t))
+	if r := punch(t, srv, proto.PunchReq{Token: "tix-dir"}); !r.OK {
+		t.Fatalf("punch refused: %+v", r)
+	}
+
+	pc := loopbackPacketConn(t)
+	tr := &quic.Transport{Conn: pc}
+	t.Cleanup(func() { _ = tr.Close(); _ = pc.Close() })
+	addr := &net.UDPAddr{IP: net.IPv4(127, 0, 0, 1), Port: dl.port}
+
+	cache := &constSessionCache{}
+	warmTicket(t, tr, addr, srv, "tix-dir", cache)
+
+	dl.rotateTicketKey()
+
+	tlsConf := ticketClientTLS(srv.hostPriv, proto.DirectFlagDiag)
+	tlsConf.ClientSessionCache = cache
+	if servedDiag(t, tr, addr, tlsConf, false) {
+		t.Fatal("a ticket minted before rotateTicketKey still resumes; want refusal")
+	}
+}

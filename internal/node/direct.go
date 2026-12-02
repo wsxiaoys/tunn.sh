@@ -166,6 +166,12 @@ type directLink struct {
 
 	quicTr *quic.Transport
 	quicLn *quic.EarlyListener
+	// ticketConf is the rung-3 (tunn-direct/3) TLS config, kept so
+	// rotateTicketKey can install a fresh session-ticket key when a caller key
+	// is revoked. Set in startQUIC before the listener serves; guarded by
+	// ticketMu (rotateTicketKey runs from setKeys, off the accept path).
+	ticketMu   sync.Mutex
+	ticketConf *tls.Config
 
 	tokens *tokenTable
 

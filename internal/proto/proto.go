@@ -638,6 +638,43 @@ func ParseDirectSNI(sni string) (token string, flags byte, ok bool) {
 	return string(raw), byte(fv), true
 }
 
+// directTicketLabel is the first label of a ticket-only direct-handshake
+// ServerName (see EncodeDirectTicketSNI). It is not a valid run of lowercase
+// hex digits, so a ticket-only name can never collide with the token name
+// EncodeDirectSNI builds (whose leading labels are always hex).
+const directTicketLabel = "t"
+
+// EncodeDirectTicketSNI encodes hello flags into a ticket-only direct-handshake
+// ServerName: "t.<hex(flags)>.tunn". A caller with a cached TLS 1.3 session
+// ticket but no fresh punch token (a warm LAN dial) uses it to negotiate
+// tunn-direct/3 and resume in 0-RTT without any relay round trip. The name is
+// recognized by ParseDirectTicketSNI; the node admits it only when the TLS
+// handshake actually resumed (see handleQUIC3).
+func EncodeDirectTicketSNI(flags byte) string {
+	return directTicketLabel + "." + hex.EncodeToString([]byte{flags}) + "." + directSNISuffix
+}
+
+// ParseDirectTicketSNI decodes a ServerName produced by EncodeDirectTicketSNI,
+// returning the hello flags. ok is false for any other ServerName: a token SNI
+// (whose first label is hex, never "t"), a missing "tunn" suffix, or a
+// malformed flags label. Because directTicketLabel ("t") is not valid
+// even-length lowercase hex, this never matches a name ParseDirectSNI accepts.
+func ParseDirectTicketSNI(sni string) (flags byte, ok bool) {
+	parts := strings.Split(sni, ".")
+	if len(parts) != 3 || parts[0] != directTicketLabel || parts[2] != directSNISuffix {
+		return 0, false
+	}
+	fb := parts[1]
+	if len(fb) != 2 || !isLowerHex(fb) {
+		return 0, false
+	}
+	fv, err := strconv.ParseUint(fb, 16, 8)
+	if err != nil {
+		return 0, false
+	}
+	return byte(fv), true
+}
+
 // isLowerHex reports whether s is a non-empty run of lowercase hex digits.
 func isLowerHex(s string) bool {
 	for i := 0; i < len(s); i++ {
