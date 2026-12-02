@@ -91,6 +91,9 @@ class _TerminalConversationViewState extends State<TerminalConversationView> {
   );
   final _composerFocus = FocusNode();
   final Set<String> _expandedThinking = <String>{};
+  // One key per shown message, so a scrolled-up reader's place can be read
+  // before a change and restored after it.
+  final Map<String, GlobalKey> _rowKeys = {};
   int _seenMessages = 0;
   String? _sendError;
 
@@ -137,6 +140,17 @@ class _TerminalConversationViewState extends State<TerminalConversationView> {
       return;
     }
     final count = widget.session.conversationMessages.length;
+    // The list is reversed, so offset 0 is the bottom: a reader there stays
+    // pinned to the newest message as rows are added or grow. A reader
+    // scrolled up is a different matter — a row added (or a reply growing) at
+    // the bottom pushes everything above it up — so remember where an older
+    // row sits now and put it back after the frame.
+    final anchor = _seenMessages > 0 && !_isNearBottom()
+        ? _historyAnchor()
+        : null;
+    if (anchor != null) {
+      WidgetsBinding.instance.addPostFrameCallback((_) => _restore(anchor));
+    }
     if (count == _seenMessages) {
       setState(() {});
       return;
@@ -144,7 +158,7 @@ class _TerminalConversationViewState extends State<TerminalConversationView> {
     // Decide before the new rows lay out: only a reader already at the bottom
     // (or the first load) follows new messages down.
     final follow =
-        _seenMessages == 0 || count < _seenMessages || _isNearBottom();
+        _seenMessages == 0 || count < _seenMessages || anchor == null;
     _seenMessages = count;
     if (count == 0) {
       _expandedThinking.clear();
@@ -155,38 +169,111 @@ class _TerminalConversationViewState extends State<TerminalConversationView> {
     }
   }
 
+  /// The topmost row on screen and its y, or null when none is laid out. It
+  /// is history, so a change at the bottom does not touch its content.
+  (GlobalKey, double)? _historyAnchor() {
+    final view = context.findRenderObject();
+    final top = view is RenderBox && view.hasSize
+        ? view.localToGlobal(Offset.zero).dy
+        : double.negativeInfinity;
+    (GlobalKey, double)? best;
+    for (final key in _rowKeys.values) {
+      final box = key.currentContext?.findRenderObject();
+      if (box is! RenderBox || !box.attached || !box.hasSize) {
+        continue;
+      }
+      final y = box.localToGlobal(Offset.zero).dy;
+      // Rows cached above the viewport may be dropped once the list shifts;
+      // anchor on one the reader can see.
+      if (y + box.size.height <= top) {
+        continue;
+      }
+      if (best == null || y < best.$2) {
+        best = (key, y);
+      }
+    }
+    return best;
+  }
+
+  /// Scrolls so [anchor]'s row is back where it was before the frame.
+  void _restore((GlobalKey, double) anchor) {
+    final box = anchor.$1.currentContext?.findRenderObject();
+    if (!mounted ||
+        !_scroll.hasClients ||
+        box is! RenderBox ||
+        !box.attached ||
+        !box.hasSize) {
+      return;
+    }
+    final drift = anchor.$2 - box.localToGlobal(Offset.zero).dy;
+    if (drift.abs() < 0.5) {
+      return;
+    }
+    // Reversed: a larger offset moves the content down.
+    final position = _scroll.position;
+    _scroll.jumpTo(
+      (position.pixels + drift).clamp(
+        position.minScrollExtent,
+        position.maxScrollExtent,
+      ),
+    );
+  }
+
+  GlobalKey _rowKey(String id) =>
+      _rowKeys.putIfAbsent(id, () => GlobalKey(debugLabel: id));
+
+  /// Drops the row keys of messages no longer in the list.
+  void _pruneRowKeys(List<ConversationMessage> messages) {
+    if (_rowKeys.length <= messages.length) {
+      return;
+    }
+    final ids = {for (final message in messages) message.id};
+    _rowKeys.removeWhere((id, _) => !ids.contains(id));
+  }
+
+  /// Whether the reader is at (or near) the newest message. The list is
+  /// reversed, so the bottom is offset 0.
   bool _isNearBottom() {
     if (!_scroll.hasClients) {
       return true;
     }
-    final position = _scroll.position;
-    return position.maxScrollExtent - position.pixels <= _stickToBottomSlop;
+    return _scroll.position.pixels <= _stickToBottomSlop;
   }
 
   void _jumpToBottom() {
-    if (!mounted || !_scroll.hasClients) {
+    if (!mounted || !_scroll.hasClients || _scroll.position.pixels == 0) {
       return;
     }
-    _scroll.jumpTo(_scroll.position.maxScrollExtent);
+    _scroll.jumpTo(0);
   }
 
+  /// Sends the draft optimistically: the composer clears and the prompt shows
+  /// as a bubble at once; a refusal brings the text back (unless something
+  /// new was typed meanwhile) with the reason in the note row.
   Future<void> _send() async {
     final text = _draft.text;
     if (text.trim().isEmpty || widget.session.sendingPrompt) {
       return;
     }
     setState(() => _sendError = null);
-    final result = await widget.session.sendPrompt(text);
+    final sending = widget.session.sendPrompt(text);
+    // [sendPrompt] has already cleared [TerminalSessionController.chatDraft]
+    // and appended the pending bubble when it accepted the prompt.
+    final accepted = widget.session.sendingPrompt;
+    if (accepted) {
+      _draft.clear();
+      _jumpToBottom();
+    }
+    final result = await sending;
     if (!mounted) {
       return;
     }
     if (result.ok) {
-      // Only clear what was sent: anything typed while it was in flight stays.
-      if (_draft.text == text) {
-        _draft.clear();
-      }
-      WidgetsBinding.instance.addPostFrameCallback((_) => _jumpToBottom());
       return;
+    }
+    if (accepted && _draft.text.isEmpty) {
+      _draft.text = text;
+      _draft.selection = TextSelection.collapsed(offset: text.length);
     }
     setState(() => _sendError = result.error);
   }
@@ -257,6 +344,7 @@ class _TerminalConversationViewState extends State<TerminalConversationView> {
     final session = widget.session;
     final muted = widget.palette.mutedForegroundFor(widget.brightness);
     final messages = session.conversationMessages;
+    _pruneRowKeys(messages);
     if (messages.isEmpty) {
       final String label;
       if (session.conversationFailed) {
@@ -290,33 +378,60 @@ class _TerminalConversationViewState extends State<TerminalConversationView> {
       // A tap on the reading area dismisses the soft keyboard.
       onTap: _composerFocus.unfocus,
       behavior: HitTestBehavior.translucent,
-      child: ListView.builder(
-        controller: _scroll,
-        padding: const EdgeInsets.fromLTRB(12, 12, 12, 16),
-        itemCount: messages.length,
-        itemBuilder: (context, index) {
-          final message = messages[index];
-          return Padding(
-            padding: EdgeInsets.only(top: index == 0 ? 0 : 14),
-            child: message.isUser
-                ? _UserBubble(
-                    message: message,
-                    palette: widget.palette,
-                    brightness: widget.brightness,
-                    codeFontFamily: widget.codeFontFamily,
-                    onCopy: () => _copy(message.text),
-                  )
-                : _AssistantMessage(
-                    message: message,
-                    expanded: _expandedThinking.contains(message.id),
-                    onToggleThinking: () => _toggleThinking(message.id),
-                    palette: widget.palette,
-                    brightness: widget.brightness,
-                    codeFontFamily: widget.codeFontFamily,
-                    onCopy: () => _copy(message.text),
-                  ),
-          );
-        },
+      // Reversed so the list is anchored at the newest message: it opens at
+      // the bottom on frame 0 (offset 0) with no jump down from the top, a
+      // shrinking viewport (the soft keyboard) keeps the bottom in view, and
+      // history above stays put as replies stream in. Index 0 is the newest.
+      // Shrink-wrapped under a top alignment, so a conversation shorter than
+      // the screen still starts at the top rather than hanging at the bottom.
+      child: Align(
+        alignment: Alignment.topCenter,
+        child: ListView.builder(
+          controller: _scroll,
+          reverse: true,
+          shrinkWrap: true,
+          // EdgeInsets stay visual under `reverse`: 16 below the newest one.
+          padding: const EdgeInsets.fromLTRB(12, 12, 12, 16),
+          itemCount: messages.length,
+          // Keyed by message id, so a message added at the bottom (index 0)
+          // moves the existing rows up an index without rebuilding them: their
+          // laid-out offsets hold and a reader scrolled up keeps their place.
+          findChildIndexCallback: (key) {
+            if (key is! ValueKey<String>) {
+              return null;
+            }
+            final position = messages.lastIndexWhere((m) => m.id == key.value);
+            return position < 0 ? null : messages.length - 1 - position;
+          },
+          itemBuilder: (context, index) {
+            final position = messages.length - 1 - index;
+            final message = messages[position];
+            return Padding(
+              key: ValueKey<String>(message.id),
+              padding: EdgeInsets.only(top: position == 0 ? 0 : 14),
+              child: KeyedSubtree(
+                key: _rowKey(message.id),
+                child: message.isUser
+                    ? _UserBubble(
+                        message: message,
+                        palette: widget.palette,
+                        brightness: widget.brightness,
+                        codeFontFamily: widget.codeFontFamily,
+                        onCopy: () => _copy(message.text),
+                      )
+                    : _AssistantMessage(
+                        message: message,
+                        expanded: _expandedThinking.contains(message.id),
+                        onToggleThinking: () => _toggleThinking(message.id),
+                        palette: widget.palette,
+                        brightness: widget.brightness,
+                        codeFontFamily: widget.codeFontFamily,
+                        onCopy: () => _copy(message.text),
+                      ),
+              ),
+            );
+          },
+        ),
       ),
     );
   }

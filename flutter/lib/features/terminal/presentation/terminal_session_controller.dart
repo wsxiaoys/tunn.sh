@@ -175,6 +175,14 @@ class TerminalSessionController extends ChangeNotifier {
   ConversationSnapshot? _conversation;
   List<ConversationMessage> _messages = const [];
   bool _conversationFailed = false;
+  // Prompts sent from the composer that the transcript does not show yet,
+  // rendered after [_messages] as user bubbles until a poll confirms them.
+  List<_PendingPrompt> _pending = const [];
+  int _pendingSerial = 0;
+  // The last conversation seen per tab ('' for the plain shell), so returning
+  // to a tab or reopening the Chat view paints at once while the poll catches
+  // up. Dropped with the connection.
+  final Map<String, _CachedConversation> _conversationCache = {};
   bool _sendingPrompt = false;
   Timer? _conversationTimer;
   bool _fetchingConversation = false;
@@ -275,8 +283,26 @@ class TerminalSessionController extends ChangeNotifier {
   /// first one lands.
   ConversationSnapshot? get conversation => _conversation;
 
-  /// The conversation's messages, oldest first.
-  List<ConversationMessage> get conversationMessages => _messages;
+  /// The conversation's messages, oldest first, followed by any prompt sent
+  /// from the composer that the transcript does not show yet.
+  List<ConversationMessage> get conversationMessages {
+    if (_pending.isEmpty) {
+      return _messages;
+    }
+    return List.unmodifiable([
+      ..._messages,
+      for (final pending in _pending) pending.message,
+    ]);
+  }
+
+  /// Whether [message] is a sent prompt the transcript does not show yet.
+  static bool isPendingMessage(ConversationMessage message) =>
+      message.id.startsWith(_pendingIdPrefix);
+
+  static const _pendingIdPrefix = 'pending:';
+
+  /// The tab the shown conversation belongs to ('' for the plain shell).
+  String get conversationTabId => _conversationTabId;
 
   /// Whether the last conversation fetch failed with nothing loaded yet (an
   /// older node without the op, or an unreachable one).
@@ -300,18 +326,19 @@ class TerminalSessionController extends ChangeNotifier {
       return;
     }
     _chatView = true;
-    _resetConversation();
+    _switchConversation();
     _notifyStatus();
   }
 
-  /// Returns to the terminal. The loaded conversation is dropped; the next
-  /// [openChatView] fetches afresh.
+  /// Returns to the terminal. The loaded conversation stays in the per-tab
+  /// cache, so the next [openChatView] paints it at once and polls on from
+  /// its cursor.
   void closeChatView() {
     if (!_chatView) {
       return;
     }
     _chatView = false;
-    _resetConversation();
+    _switchConversation();
     _notifyStatus();
   }
 
@@ -406,25 +433,101 @@ class TerminalSessionController extends ChangeNotifier {
       return;
     }
     if (!reply.available) {
+      // The tab no longer binds an agent: forget it rather than repaint a
+      // stale transcript next time.
+      _conversation = null;
+      _messages = const [];
+      _pending = const [];
+      _conversationCache.remove(_conversationTabId);
       closeChatView();
       return;
     }
     final messages = reply.mergeInto(_messages);
+    final pending = _confirmPending(_pending, messages, reset: reply.reset);
     final changed =
         reply != previous ||
         _conversationFailed ||
-        !identical(messages, _messages);
+        !identical(messages, _messages) ||
+        !identical(pending, _pending);
     _conversation = reply;
     _messages = messages;
+    _pending = pending;
     _conversationFailed = false;
     if (changed) {
       _notifyStatus();
     }
   }
 
+  /// Drops the sent prompts that [messages] now shows, so a pending bubble is
+  /// replaced by the transcript's own message rather than duplicated.
+  ///
+  /// A prompt is confirmed once the transcript holds more user messages with
+  /// its text than when it was sent — or, failing a text match (an agent may
+  /// rewrite what it records), more user messages at all. Each prompt's
+  /// baseline counts the prompts still in flight before it, so they confirm
+  /// oldest first, one transcript message each. A [reset] list (a `/clear`, a
+  /// resumed session) cannot be compared with the old counts: a prompt it
+  /// shows by text is confirmed and the rest re-based on it. A prompt the
+  /// transcript never records (a slash command) expires after
+  /// [_pendingMaxPolls] polls.
+  static List<_PendingPrompt> _confirmPending(
+    List<_PendingPrompt> pending,
+    List<ConversationMessage> messages, {
+    required bool reset,
+  }) {
+    if (pending.isEmpty) {
+      return pending;
+    }
+    final users = [
+      for (final message in messages)
+        if (message.isUser) _normalizePrompt(message.text),
+    ];
+    final left = <_PendingPrompt>[];
+    final confirmedByText = <String, int>{};
+    for (final prompt in pending) {
+      final text = prompt.normalized;
+      final sameText = users.where((user) => user == text).length;
+      final bool done;
+      if (reset) {
+        final taken = confirmedByText[text] ?? 0;
+        done = sameText > taken;
+        if (done) {
+          confirmedByText[text] = taken + 1;
+        }
+      } else {
+        done =
+            sameText > prompt.sameTextBefore ||
+            users.length > prompt.usersBefore;
+      }
+      if (done || prompt.polls + 1 >= _pendingMaxPolls) {
+        continue;
+      }
+      left.add(
+        prompt.aged(
+          usersBefore: reset ? users.length + left.length : null,
+          sameTextBefore: reset
+              ? sameText + left.where((p) => p.normalized == text).length
+              : null,
+        ),
+      );
+    }
+    return List.unmodifiable(left);
+  }
+
+  /// How many conversation polls a sent prompt may stay pending before it is
+  /// dropped (about a minute at the default interval).
+  static const _pendingMaxPolls = 30;
+
+  static String _normalizePrompt(String text) =>
+      text.trim().replaceAll(RegExp(r'\s+'), ' ');
+
   /// Sends [text] to the agent in the focused tab as one prompt. Refused
-  /// locally while the agent is blocked on the terminal; on success the
-  /// draft is cleared and the conversation refreshed at once.
+  /// locally while the agent is blocked on the terminal.
+  ///
+  /// The send is optimistic: [chatDraft] is cleared and the prompt shows as a
+  /// pending user bubble at once, before the node answers; a later poll swaps
+  /// it for the transcript's own message. A refusal removes the bubble and
+  /// puts [text] back in [chatDraft] unless something new was typed since.
   Future<ConversationSendResult> sendPrompt(String text) async {
     final prompt = text.trim();
     if (prompt.isEmpty) {
@@ -446,6 +549,8 @@ class TerminalSessionController extends ChangeNotifier {
       return const ConversationSendResult.refused('Already sending.');
     }
     _sendingPrompt = true;
+    final pendingId = _addPending(prompt);
+    chatDraft = '';
     _notifyStatus();
     ConversationSendResult result;
     try {
@@ -463,8 +568,11 @@ class TerminalSessionController extends ChangeNotifier {
     if (_disposed) {
       return result;
     }
-    if (result.ok) {
-      chatDraft = '';
+    if (!result.ok) {
+      _removePending(pendingId);
+      if (chatDraft.isEmpty) {
+        chatDraft = text;
+      }
     }
     _notifyStatus();
     if (result.ok) {
@@ -473,28 +581,120 @@ class TerminalSessionController extends ChangeNotifier {
     return result;
   }
 
-  /// Drops the loaded conversation and rebinds it to the focused tab.
-  void _resetConversation() {
+  /// Appends [prompt] to the shown conversation as a pending user message and
+  /// returns its id.
+  String _addPending(String prompt) {
+    final normalized = _normalizePrompt(prompt);
+    var users = 0;
+    var sameText = 0;
+    for (final message in _messages) {
+      if (message.isUser) {
+        users += 1;
+        if (_normalizePrompt(message.text) == normalized) {
+          sameText += 1;
+        }
+      }
+    }
+    // Earlier prompts still in flight count too, so each confirms on its own
+    // transcript message.
+    for (final pending in _pending) {
+      users += 1;
+      if (pending.normalized == normalized) {
+        sameText += 1;
+      }
+    }
+    _pendingSerial += 1;
+    final id = '$_pendingIdPrefix$_pendingSerial';
+    _pending = List.unmodifiable([
+      ..._pending,
+      _PendingPrompt(
+        message: ConversationMessage(
+          id: id,
+          role: ConversationRole.user,
+          text: prompt,
+        ),
+        normalized: normalized,
+        usersBefore: users,
+        sameTextBefore: sameText,
+      ),
+    ]);
+    return id;
+  }
+
+  /// Removes the pending prompt [id] wherever it now lives: the shown
+  /// conversation, or a tab's cache after a switch while it was in flight.
+  void _removePending(String id) {
+    List<_PendingPrompt> without(List<_PendingPrompt> list) =>
+        List.unmodifiable(list.where((pending) => pending.message.id != id));
+    bool holds(List<_PendingPrompt> list) =>
+        list.any((pending) => pending.message.id == id);
+    if (holds(_pending)) {
+      _pending = without(_pending);
+      return;
+    }
+    for (final MapEntry(:key, :value) in _conversationCache.entries) {
+      if (holds(value.pending)) {
+        _conversationCache[key] = value.withPending(without(value.pending));
+        return;
+      }
+    }
+  }
+
+  /// Parks the shown conversation in the per-tab cache and rebinds to the
+  /// focused tab. With the Chat view open, that tab's cached conversation is
+  /// restored synchronously, so the view paints it on its first frame while
+  /// the next poll revalidates from its cursor.
+  void _switchConversation() {
+    final shown = _conversation;
+    if (shown != null || _pending.isNotEmpty) {
+      _conversationCache[_conversationTabId] = _CachedConversation(
+        snapshot: shown,
+        messages: _messages,
+        pending: _pending,
+      );
+    }
     _conversationEpoch += 1;
     _conversationTabId = _conversationTarget;
-    _conversation = null;
-    _messages = const [];
+    final cached = _chatView ? _conversationCache[_conversationTabId] : null;
+    _conversation = cached?.snapshot;
+    _messages = cached?.messages ?? const [];
+    _pending = cached?.pending ?? const [];
     _conversationFailed = false;
     _fetchingConversation = false;
   }
 
-  /// Follows a tab switch while the Chat view is open: load the new tab's
-  /// conversation, or fall back to the terminal when it runs no agent.
+  /// Drops the shown conversation and every cached one: the connection they
+  /// belong to is gone.
+  void _clearConversations() {
+    _conversationCache.clear();
+    _conversationEpoch += 1;
+    _conversationTabId = _conversationTarget;
+    _conversation = null;
+    _messages = const [];
+    _pending = const [];
+    _conversationFailed = false;
+    _fetchingConversation = false;
+  }
+
+  /// Whether a conversation is cached for tab [tabId] ('' for the plain
+  /// shell).
+  @visibleForTesting
+  bool hasCachedConversation(String tabId) =>
+      _conversationCache.containsKey(tabId);
+
+  /// Follows a tab switch while the Chat view is open: show the new tab's
+  /// cached conversation (if any) and poll it, or fall back to the terminal
+  /// when it runs no agent.
   void _syncConversationTarget() {
     if (!_chatView || _conversationTarget == _conversationTabId) {
       return;
     }
     if (activeHarness.isEmpty) {
       _chatView = false;
-      _resetConversation();
+      _switchConversation();
       return;
     }
-    _resetConversation();
+    _switchConversation();
     if (_conversationTimer != null) {
       unawaited(refreshConversation());
     }
@@ -1046,7 +1246,7 @@ class TerminalSessionController extends ChangeNotifier {
     // A dropped session falls back to the terminal, where the disconnect
     // overlay and reconnect live.
     _chatView = false;
-    _resetConversation();
+    _clearConversations();
   }
 
   /// Debounces a files prefetch for a new [cwd], so a shell that walks through
@@ -1447,4 +1647,66 @@ class TerminalSessionController extends ChangeNotifier {
     keyboard.dispose();
     super.dispose();
   }
+}
+
+/// A prompt sent from the Chat composer that the transcript does not show
+/// yet, with the transcript's user-message counts when it was sent so a poll
+/// can tell when it lands.
+@immutable
+class _PendingPrompt {
+  const _PendingPrompt({
+    required this.message,
+    required this.normalized,
+    required this.usersBefore,
+    required this.sameTextBefore,
+    this.polls = 0,
+  });
+
+  /// The optimistic user message shown in the list.
+  final ConversationMessage message;
+
+  /// The prompt with whitespace collapsed, as compared with the transcript.
+  final String normalized;
+
+  /// User messages (shown or pending) ahead of this prompt when it was sent.
+  final int usersBefore;
+
+  /// Of those, the ones with the same [normalized] text.
+  final int sameTextBefore;
+
+  /// Polls that have come back without it.
+  final int polls;
+
+  /// This prompt after one more poll without it, optionally re-based.
+  _PendingPrompt aged({int? usersBefore, int? sameTextBefore}) =>
+      _PendingPrompt(
+        message: message,
+        normalized: normalized,
+        usersBefore: usersBefore ?? this.usersBefore,
+        sameTextBefore: sameTextBefore ?? this.sameTextBefore,
+        polls: polls + 1,
+      );
+}
+
+/// One tab's last-seen conversation, restored when the Chat view returns to
+/// it.
+@immutable
+class _CachedConversation {
+  const _CachedConversation({
+    required this.snapshot,
+    required this.messages,
+    required this.pending,
+  });
+
+  /// Null when only a pending prompt was shown (sent before the first reply).
+  final ConversationSnapshot? snapshot;
+  final List<ConversationMessage> messages;
+  final List<_PendingPrompt> pending;
+
+  _CachedConversation withPending(List<_PendingPrompt> pending) =>
+      _CachedConversation(
+        snapshot: snapshot,
+        messages: messages,
+        pending: pending,
+      );
 }

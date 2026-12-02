@@ -81,6 +81,23 @@ const _blocked = AgentStatus(
   msg: 'Allow git push?',
 );
 
+/// A conversation several screens tall: [count] alternating messages `c0`…
+List<ConversationMessage> _longConversation(int count) => [
+  for (var i = 0; i < count; i++)
+    ConversationMessage(
+      id: 'c$i',
+      role: i.isEven ? ConversationRole.user : ConversationRole.assistant,
+      text:
+          'Message $i: a few lines of prose so the list runs long enough to '
+          'scroll several screens on a phone.',
+    ),
+];
+
+String _composerText(WidgetTester tester) => tester
+    .widget<TextField>(find.byKey(conversationComposerFieldKey))
+    .controller!
+    .text;
+
 void main() {
   TestWidgetsFlutterBinding.ensureInitialized();
   WakelockPlusPlatformInterface.instance = _NoopWakelock();
@@ -731,6 +748,435 @@ void main() {
     });
   });
 
+  group('bottom-anchored list', () {
+    testWidgets('opens at the newest message with no jump from the top', (
+      tester,
+    ) async {
+      final session = _ChatSession()
+        ..harness = 'claude'
+        ..conversation = _longConversation(30)
+        ..fetchGate = Completer<void>();
+      final (workspace, controller) = await pumpPage(tester, session);
+      await openChat(tester);
+      expect(find.text('Loading conversation…'), findsOneWidget);
+
+      // The first reply lands: the very next frame already shows the newest
+      // message at the bottom, at scroll offset 0 — nothing laid out from the
+      // top first and no post-frame jump to a max extent.
+      session.fetchGate!.complete();
+      session.fetchGate = null;
+      await tester.pump();
+      final list = tester.widget<ListView>(
+        find.descendant(
+          of: find.byKey(terminalConversationViewKey),
+          matching: find.byType(ListView),
+        ),
+      );
+      expect(list.reverse, isTrue);
+      expect(list.controller!.offset, 0);
+      final view = tester.getRect(find.byKey(terminalConversationViewKey));
+      final composer = tester.getRect(find.byKey(conversationComposerFieldKey));
+      final newest = tester.getRect(find.byKey(conversationMessageKey('c29')));
+      expect(newest.bottom, lessThan(composer.top));
+      expect(newest.bottom, greaterThan(composer.top - 60));
+      // The oldest message is far above, not on screen.
+      expect(find.byKey(conversationMessageKey('c0')), findsNothing);
+      expect(view.top, lessThan(newest.top));
+
+      // A frame later nothing has moved: the open did not animate or jump.
+      await tester.pump(const Duration(milliseconds: 100));
+      expect(tester.getRect(find.byKey(conversationMessageKey('c29'))), newest);
+      expect(controller.conversationMessages, hasLength(30));
+      await finish(tester, workspace);
+    });
+
+    testWidgets('a new message follows at the bottom, scrolled-up stays put', (
+      tester,
+    ) async {
+      final session = _ChatSession()
+        ..harness = 'claude'
+        ..conversation = _longConversation(30);
+      final (workspace, _) = await pumpPage(tester, session);
+      await openChat(tester);
+
+      // At the bottom: a new reply shows at once, still at offset 0.
+      session.conversation = [
+        ..._longConversation(30),
+        const ConversationMessage(
+          id: 'c30',
+          role: ConversationRole.assistant,
+          text: 'Newest reply.',
+        ),
+      ];
+      await tester.pump(const Duration(seconds: 2));
+      await tester.pump();
+      final list = find.descendant(
+        of: find.byKey(terminalConversationViewKey),
+        matching: find.byType(ListView),
+      );
+      final scroll = tester.widget<ListView>(list).controller!;
+      expect(scroll.offset, 0);
+      expect(find.text('Newest reply.'), findsOneWidget);
+
+      // Scrolled up to read history: a new reply must not drag the reader.
+      await tester.drag(list, const Offset(0, 400));
+      await tester.pump();
+      expect(scroll.offset, greaterThan(96));
+      final reading = find.byKey(conversationMessageKey('c26'));
+      expect(reading, findsOneWidget);
+      final before = tester.getRect(reading);
+      final offsetBefore = scroll.offset;
+      session.conversation = [
+        ...session.conversation!,
+        const ConversationMessage(
+          id: 'c31',
+          role: ConversationRole.assistant,
+          text: 'Another reply.',
+        ),
+      ];
+      await tester.pump(const Duration(seconds: 2));
+      await tester.pump();
+      // The reply grew the list below the fold; the offset absorbed it so the
+      // row being read did not move.
+      expect(scroll.offset, greaterThan(offsetBefore));
+      expect(tester.getRect(reading), before);
+      await finish(tester, workspace);
+    });
+  });
+
+  group('optimistic send', () {
+    testWidgets('the bubble shows and the composer clears before the reply', (
+      tester,
+    ) async {
+      final session = _ChatSession()
+        ..harness = 'claude'
+        ..conversation = [_m1, _m2]
+        ..sendGate = Completer<void>();
+      final (workspace, controller) = await pumpPage(tester, session);
+      await openChat(tester);
+
+      await tester.enterText(
+        find.byKey(conversationComposerFieldKey),
+        'Run the tests too',
+      );
+      await tester.pump();
+      await tester.tap(find.byKey(conversationSendKey));
+      await tester.pump();
+
+      // The node has not answered yet...
+      expect(session.sent, [('Run the tests too', '')]);
+      expect(controller.sendingPrompt, isTrue);
+      // ...but the composer is empty and the prompt is already a bubble at
+      // the bottom of the list.
+      expect(_composerText(tester), isEmpty);
+      expect(controller.chatDraft, isEmpty);
+      final pending = controller.conversationMessages.last;
+      expect(TerminalSessionController.isPendingMessage(pending), isTrue);
+      expect(pending.isUser, isTrue);
+      expect(find.byKey(conversationMessageKey(pending.id)), findsOneWidget);
+      expect(find.text('Run the tests too'), findsOneWidget);
+      // A second send is held off while the first is in flight.
+      await tester.enterText(find.byKey(conversationComposerFieldKey), 'More');
+      await tester.pump();
+      expect(
+        tester.widget<IconButton>(find.byKey(conversationSendKey)).onPressed,
+        isNull,
+      );
+      await tester.enterText(find.byKey(conversationComposerFieldKey), '');
+      await tester.pump();
+
+      // The node accepts and the immediate refresh returns the transcript's
+      // own message: the pending bubble is replaced, never duplicated.
+      session.sendGate!.complete();
+      await tester.pump();
+      await tester.pump();
+      expect(controller.conversationMessages.map((m) => m.id), [
+        'm1',
+        'm2',
+        'u1',
+      ]);
+      expect(find.text('Run the tests too'), findsOneWidget);
+      expect(find.byKey(conversationMessageKey(pending.id)), findsNothing);
+
+      // Later polls keep it single.
+      await tester.pump(const Duration(seconds: 2));
+      await tester.pump();
+      expect(find.text('Run the tests too'), findsOneWidget);
+      await finish(tester, workspace);
+    });
+
+    testWidgets('a poll that lands before the reply keeps a single bubble', (
+      tester,
+    ) async {
+      final session = _ChatSession()
+        ..harness = 'claude'
+        ..conversation = [_m1, _m2]
+        ..sendGate = Completer<void>();
+      final (workspace, controller) = await pumpPage(tester, session);
+      await openChat(tester);
+
+      await tester.enterText(
+        find.byKey(conversationComposerFieldKey),
+        'Run the tests too',
+      );
+      await tester.pump();
+      await tester.tap(find.byKey(conversationSendKey));
+      await tester.pump();
+
+      // The agent records the prompt before the node's ack makes it back.
+      session.conversation = [
+        _m1,
+        _m2,
+        const ConversationMessage(
+          id: 'r1',
+          role: ConversationRole.user,
+          text: 'Run the tests too',
+        ),
+      ];
+      await tester.pump(const Duration(seconds: 2));
+      await tester.pump();
+      expect(controller.sendingPrompt, isTrue);
+      expect(controller.conversationMessages.map((m) => m.id), [
+        'm1',
+        'm2',
+        'r1',
+      ]);
+      expect(find.text('Run the tests too'), findsOneWidget);
+      session.refuseSend = null;
+      session.sendGate!.complete();
+      await tester.pump();
+      await tester.pump();
+      expect(controller.sendingPrompt, isFalse);
+      await finish(tester, workspace);
+    });
+
+    testWidgets('a reset reply carrying the prompt reconciles it', (
+      tester,
+    ) async {
+      final session = _ChatSession()
+        ..harness = 'claude'
+        ..conversation = [_m1, _m2];
+      final (workspace, controller) = await pumpPage(tester, session);
+      await openChat(tester);
+
+      // Hold the post-send refresh, then answer it from a new session (a
+      // `/clear` or resume): a `reset` list that carries the prompt.
+      session.fetchGate = Completer<void>();
+      await tester.enterText(
+        find.byKey(conversationComposerFieldKey),
+        'Run the tests too',
+      );
+      await tester.pump();
+      await tester.tap(find.byKey(conversationSendKey));
+      await tester.pump();
+      await tester.pump();
+      expect(
+        controller.conversationMessages.where(
+          TerminalSessionController.isPendingMessage,
+        ),
+        hasLength(1),
+      );
+      session.sessionId = 'sess-2';
+      session.conversation = [
+        const ConversationMessage(
+          id: 'n1',
+          role: ConversationRole.user,
+          text: 'Run the tests too',
+        ),
+      ];
+      session.fetchGate!.complete();
+      session.fetchGate = null;
+      await tester.pump();
+      await tester.pump();
+      expect(controller.conversationMessages.map((m) => m.id), ['n1']);
+      expect(find.text('Run the tests too'), findsOneWidget);
+      await finish(tester, workspace);
+    });
+
+    testWidgets('a refusal removes the bubble and restores the draft', (
+      tester,
+    ) async {
+      final session = _ChatSession()
+        ..harness = 'claude'
+        ..conversation = [_m1]
+        ..refuseSend = 'agent is busy'
+        ..sendGate = Completer<void>();
+      final (workspace, controller) = await pumpPage(tester, session);
+      await openChat(tester);
+
+      await tester.enterText(
+        find.byKey(conversationComposerFieldKey),
+        'Run the tests too',
+      );
+      await tester.pump();
+      await tester.tap(find.byKey(conversationSendKey));
+      await tester.pump();
+      expect(_composerText(tester), isEmpty);
+      expect(find.text('Run the tests too'), findsOneWidget);
+
+      session.sendGate!.complete();
+      await tester.pump();
+      await tester.pump();
+      // The bubble is gone, the text is back in the composer (once), and the
+      // reason shows in the note row.
+      expect(controller.conversationMessages.map((m) => m.id), ['m1']);
+      expect(_composerText(tester), 'Run the tests too');
+      expect(controller.chatDraft, 'Run the tests too');
+      expect(find.text('Run the tests too'), findsOneWidget);
+      expect(
+        find.descendant(
+          of: find.byKey(conversationComposerNoteKey),
+          matching: find.text('agent is busy'),
+        ),
+        findsOneWidget,
+      );
+      await finish(tester, workspace);
+    });
+
+    testWidgets('a refusal keeps text typed while the prompt was in flight', (
+      tester,
+    ) async {
+      final session = _ChatSession()
+        ..harness = 'claude'
+        ..conversation = [_m1]
+        ..refuseSend = 'agent is busy'
+        ..sendGate = Completer<void>();
+      final (workspace, controller) = await pumpPage(tester, session);
+      await openChat(tester);
+
+      await tester.enterText(
+        find.byKey(conversationComposerFieldKey),
+        'Run the tests too',
+      );
+      await tester.pump();
+      await tester.tap(find.byKey(conversationSendKey));
+      await tester.pump();
+      await tester.enterText(
+        find.byKey(conversationComposerFieldKey),
+        'Something new',
+      );
+      await tester.pump();
+
+      session.sendGate!.complete();
+      await tester.pump();
+      await tester.pump();
+      expect(controller.conversationMessages.map((m) => m.id), ['m1']);
+      expect(_composerText(tester), 'Something new');
+      expect(controller.chatDraft, 'Something new');
+      expect(find.text('agent is busy'), findsOneWidget);
+      await finish(tester, workspace);
+    });
+  });
+
+  group('conversation cache', () {
+    testWidgets('Chat → Terminal → Chat paints the cached messages at once', (
+      tester,
+    ) async {
+      final session = _ChatSession()
+        ..harness = 'claude'
+        ..conversation = [_m1, _m2];
+      final (workspace, controller) = await pumpPage(tester, session);
+      await openChat(tester);
+      expect(find.text('Fix the test'), findsOneWidget);
+
+      await tester.tap(find.byKey(terminalChatToggleKey));
+      await tester.pump();
+      expect(controller.isChatView, isFalse);
+      expect(controller.hasCachedConversation(''), isTrue);
+
+      // The node is slow to answer; the cached messages paint on the first
+      // frame anyway, with no loading placeholder.
+      session.fetchGate = Completer<void>();
+      session.conversation = [_m1, _m2, _m3];
+      await tester.tap(find.byKey(terminalChatToggleKey));
+      await tester.pump();
+      expect(controller.isChatView, isTrue);
+      expect(find.text('Loading conversation…'), findsNothing);
+      expect(find.text('Fix the test'), findsOneWidget);
+      expect(find.byKey(conversationMessageKey('m2')), findsOneWidget);
+      // ...and the revalidating poll is incremental, from the cached cursor.
+      expect(session.fetches.last, ('', '2', 'sess-1'));
+
+      session.fetchGate!.complete();
+      session.fetchGate = null;
+      await tester.pump();
+      await tester.pump();
+      expect(find.text('All green.'), findsOneWidget);
+      expect(controller.conversationMessages.map((m) => m.id), [
+        'm1',
+        'm2',
+        'm3',
+      ]);
+      await finish(tester, workspace);
+    });
+
+    testWidgets('Tab A → Tab B → Tab A paints A from the cache', (
+      tester,
+    ) async {
+      final session = _ChatSession()
+        ..muxer = 'herdr'
+        ..tabs = const [
+          TerminalTab(
+            id: 'a',
+            title: 'claude',
+            active: true,
+            harness: 'claude',
+          ),
+          TerminalTab(id: 'b', title: 'codex', harness: 'codex'),
+        ]
+        ..tabConversations = {
+          'a': [_m1, _m2],
+          'b': [_m3],
+        };
+      final (workspace, controller) = await pumpPage(tester, session);
+      await openChat(tester);
+      expect(find.text('Fix the test'), findsOneWidget);
+
+      await controller.selectTab('b');
+      await tester.pump();
+      await tester.pump();
+      expect(controller.conversationTabId, 'b');
+      expect(find.text('All green.'), findsOneWidget);
+      expect(find.text('Fix the test'), findsNothing);
+
+      session.fetchGate = Completer<void>();
+      unawaited(controller.selectTab('a'));
+      await tester.pump();
+      expect(controller.conversationTabId, 'a');
+      expect(find.text('Loading conversation…'), findsNothing);
+      expect(find.text('Fix the test'), findsOneWidget);
+      expect(find.text('All green.'), findsNothing);
+      expect(session.fetches.last, ('a', '2', 'sess-1'));
+      session.fetchGate!.complete();
+      session.fetchGate = null;
+      await tester.pump();
+      await tester.pump();
+      expect(find.text('Fix the test'), findsOneWidget);
+      await finish(tester, workspace);
+    });
+
+    testWidgets('disconnecting clears the cache', (tester) async {
+      final session = _ChatSession()
+        ..harness = 'claude'
+        ..conversation = [_m1, _m2];
+      final (workspace, controller) = await pumpPage(tester, session);
+      await openChat(tester);
+      await tester.tap(find.byKey(terminalChatToggleKey));
+      await tester.pump();
+      expect(controller.hasCachedConversation(''), isTrue);
+
+      // The teardown clears the conversation state synchronously, before its
+      // first await; the transport close it then awaits is not needed here.
+      unawaited(controller.disconnect());
+      await tester.pump();
+      expect(controller.isConnected, isFalse);
+      expect(controller.hasCachedConversation(''), isFalse);
+      expect(controller.conversation, isNull);
+      expect(controller.conversationMessages, isEmpty);
+      await finish(tester, workspace);
+    });
+  });
+
   group('splitConversationProse', () {
     test('splits fenced code and drops the language tag', () {
       expect(
@@ -761,10 +1207,24 @@ class _ChatSession implements SshTerminalSession, SshSessionAux {
 
   /// The transcript; null means the node cannot bind one (unavailable).
   List<ConversationMessage>? conversation;
+
+  /// Per-tab transcripts that override [conversation] for those tab ids.
+  Map<String, List<ConversationMessage>> tabConversations = {};
+
+  /// The transcript's session id; a change answers the next poll with a reset.
+  String sessionId = 'sess-1';
   AgentStatus? conversationStatus = const AgentStatus(state: AgentState.idle);
 
   /// When set, every send is refused with this reason.
   String? refuseSend;
+
+  /// When set, a send waits for it before answering (and then honours
+  /// [refuseSend]); lets a test look at the view while the prompt is in
+  /// flight.
+  Completer<void>? sendGate;
+
+  /// When set, a conversation fetch waits for it before answering.
+  Completer<void>? fetchGate;
 
   final List<(String, String, String)> fetches = [];
   final List<(String, String)> sent = [];
@@ -834,17 +1294,22 @@ class _ChatSession implements SshTerminalSession, SshSessionAux {
     String? sessionId,
   }) async {
     fetches.add((tabId ?? '', cursor ?? '', sessionId ?? ''));
-    final all = conversation;
+    final gate = fetchGate;
+    if (gate != null) {
+      await gate.future;
+    }
+    final all = tabConversations[tabId ?? ''] ?? conversation;
     if (all == null) {
       return ConversationSnapshot.unavailable;
     }
     final from = int.tryParse(cursor ?? '');
-    final reset = from == null || sessionId != 'sess-1' || from > all.length;
+    final reset =
+        from == null || sessionId != this.sessionId || from > all.length;
     return ConversationSnapshot(
       available: true,
       tabId: tabId ?? '',
       harness: 'claude',
-      sessionId: 'sess-1',
+      sessionId: this.sessionId,
       model: 'claude-opus-4-6',
       status: conversationStatus,
       cursor: '${all.length}',
@@ -859,6 +1324,10 @@ class _ChatSession implements SshTerminalSession, SshSessionAux {
     String? tabId,
   }) async {
     sent.add((text, tabId ?? ''));
+    final gate = sendGate;
+    if (gate != null) {
+      await gate.future;
+    }
     final refusal = refuseSend;
     if (refusal != null) {
       return ConversationSendResult.refused(refusal);
