@@ -348,15 +348,29 @@ void main() {
       ),
     );
 
-    testWidgets('adds no meta row while disconnected or connecting', (
-      tester,
-    ) async {
+    testWidgets('reserves the meta row and shows the stat labels while not '
+        'connected', (tester) async {
       final controller = _StubStatusController(connected: false);
       addTearDown(controller.dispose);
 
       await tester.pumpWidget(wrap(controller));
 
-      expect(tester.getSize(find.byType(TerminalMetaRow)).height, 0);
+      // The slot is reserved (18px) and shows the stat labels with unknown
+      // values, not live numbers and not a skeleton.
+      expect(tester.getSize(find.byType(TerminalMetaRow)).height, 18);
+      expect(find.textContaining('cpu —', findRichText: true), findsOneWidget);
+      expect(find.textContaining('mem —', findRichText: true), findsOneWidget);
+      expect(find.textContaining('disk —', findRichText: true), findsOneWidget);
+      // Nothing on the left: the cwd and branch are unknown while connecting.
+      expect(find.byIcon(Icons.folder_outlined), findsNothing);
+      expect(find.byIcon(Icons.call_split_rounded), findsNothing);
+      // No skeleton of any kind exists in the tree.
+      expect(
+        find.byWidgetPredicate(
+          (widget) => widget.runtimeType.toString().contains('Skeleton'),
+        ),
+        findsNothing,
+      );
     });
 
     testWidgets('stays compact: a 40px primary row plus an 18px meta row', (
@@ -364,16 +378,32 @@ void main() {
     ) async {
       // Web parity, tightened for the operator: 40px primary + 18px meta (13px
       // content + 5px resting space) + the 1px hairline. The old 8px container
-      // padding must not creep back up.
+      // padding must not creep back up. The meta slot is reserved in EVERY
+      // state, so the header height must not move on connect.
       final disconnected = _StubStatusController(connected: false);
       addTearDown(disconnected.dispose);
       await tester.pumpWidget(wrap(disconnected));
-      expect(tester.getSize(find.byType(TerminalHeader)).height, 41);
+      final disconnectedHeight = tester
+          .getSize(find.byType(TerminalHeader))
+          .height;
+      expect(disconnectedHeight, 59);
 
       final connected = _StubStatusController();
       addTearDown(connected.dispose);
       await tester.pumpWidget(wrap(connected));
-      expect(tester.getSize(find.byType(TerminalHeader)).height, 59);
+      final connectedHeight = tester.getSize(find.byType(TerminalHeader)).height;
+      expect(connectedHeight, 59);
+
+      // The regression guard for the connecting -> connected jump: identical.
+      expect(disconnectedHeight, connectedHeight);
+      // The connecting labels are replaced by the live row on connect; no
+      // skeleton exists in either state.
+      expect(
+        find.byWidgetPredicate(
+          (widget) => widget.runtimeType.toString().contains('Skeleton'),
+        ),
+        findsNothing,
+      );
     });
 
     testWidgets('shows stat placeholders once connected before samples arrive', (

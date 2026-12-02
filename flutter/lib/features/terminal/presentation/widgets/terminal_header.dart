@@ -190,9 +190,10 @@ String tunnelRouteLabel(TunnelRoute route) {
 const terminalAgentStatusKey = Key('terminalAgentStatus');
 
 /// The slim second row of [TerminalHeader]: the shell's folder and git branch on
-/// the left, the node's cpu/mem/disk sample on the right (web's `termmeta`). It
-/// renders nothing at all while the session is not connected, so a connecting or
-/// dropped session adds no height.
+/// the left, the node's cpu/mem/disk sample on the right (web's `termmeta`). Its
+/// 18px slot (13px content + 5px resting space) is reserved in EVERY state, so
+/// the header is a constant height; while the session is not connected the slot
+/// carries the stat labels (with unknown values) instead of live values.
 class TerminalMetaRow extends StatelessWidget {
   const TerminalMetaRow({
     required this.session,
@@ -207,8 +208,43 @@ class TerminalMetaRow extends StatelessWidget {
 
   @override
   Widget build(BuildContext context) {
+    // One muted style shared by both states, so the connecting labels and the
+    // live ones can never drift apart.
+    final muted = palette.mutedForegroundFor(brightness);
+    final textStyle = TextStyle(
+      color: muted,
+      fontSize: 11,
+      height: 1.1,
+      fontFeatures: const [FontFeature.tabularFigures()],
+    );
     if (!session.isConnected) {
-      return const SizedBox.shrink();
+      // The slot is reserved in every state so the header never resizes. The
+      // cwd and branch are unknown before the first state poll, so the left
+      // side stays empty and only the stat labels show — as unknown values
+      // ("—"), exactly the look the live row has before its first sample.
+      return Padding(
+        padding: const EdgeInsets.only(left: 8, right: 8, bottom: 5),
+        child: SizedBox(
+          height: 13,
+          child: Row(
+            mainAxisAlignment: MainAxisAlignment.spaceBetween,
+            children: [
+              const Spacer(),
+              Flexible(
+                child: FittedBox(
+                  fit: BoxFit.scaleDown,
+                  child: _StatsRow(
+                    stats: null,
+                    palette: palette,
+                    brightness: brightness,
+                    textStyle: textStyle,
+                  ),
+                ),
+              ),
+            ],
+          ),
+        ),
+      );
     }
     final cwd = session.cwd;
     // A plain shell's agent status (OSC 7501) rides in this row, so it never
@@ -227,14 +263,6 @@ class TerminalMetaRow extends StatelessWidget {
     // as current.
     final stale = session.linkReconnecting;
     final stats = stale ? null : session.nodeStats;
-
-    final muted = palette.mutedForegroundFor(brightness);
-    final textStyle = TextStyle(
-      color: muted,
-      fontSize: 11,
-      height: 1.1,
-      fontFeatures: const [FontFeature.tabularFigures()],
-    );
 
     return Opacity(
       // A detached link leaves the last sample frozen; dimming the row marks it
