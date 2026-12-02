@@ -9,10 +9,7 @@ import 'package:flutter/services.dart';
 /// The Chat view's root.
 const terminalConversationViewKey = Key('terminalConversationView');
 
-/// The read-only `harness · model` pill.
-const conversationModelPillKey = Key('conversationModelPill');
-
-/// The "agent is working" indicator beside the model pill.
+/// The "agent is working" indicator in the composer's note row.
 const conversationWorkingKey = Key('conversationWorking');
 
 /// The sticky banner shown while the agent is blocked on the terminal.
@@ -216,22 +213,12 @@ class _TerminalConversationViewState extends State<TerminalConversationView> {
     final snapshot = session.conversation;
     final status = session.conversationStatus;
     final blocked = status?.isBlocked ?? false;
-    final harness = (snapshot?.harness.isNotEmpty ?? false)
-        ? snapshot!.harness
-        : session.activeHarness;
 
     return Container(
       key: terminalConversationViewKey,
       color: palette.canvasFor(brightness),
       child: Column(
         children: [
-          _ConversationTopBar(
-            harness: harness,
-            model: snapshot?.model ?? '',
-            working: status?.state == AgentState.working,
-            palette: palette,
-            brightness: brightness,
-          ),
           if (blocked && status != null)
             _BlockedBanner(
               status: status,
@@ -244,7 +231,7 @@ class _TerminalConversationViewState extends State<TerminalConversationView> {
             controller: _draft,
             focusNode: _composerFocus,
             session: session,
-            harness: harness,
+            working: status?.state == AgentState.working,
             blocked: blocked,
             sending: session.sendingPrompt,
             error: _sendError,
@@ -323,98 +310,6 @@ class _TerminalConversationViewState extends State<TerminalConversationView> {
                   ),
           );
         },
-      ),
-    );
-  }
-}
-
-/// The compact row above the messages: the read-only `harness · model` pill
-/// and a quiet working indicator.
-class _ConversationTopBar extends StatelessWidget {
-  const _ConversationTopBar({
-    required this.harness,
-    required this.model,
-    required this.working,
-    required this.palette,
-    required this.brightness,
-  });
-
-  final String harness;
-  final String model;
-  final bool working;
-  final AppPalette palette;
-  final Brightness brightness;
-
-  @override
-  Widget build(BuildContext context) {
-    final muted = palette.mutedForegroundFor(brightness);
-    final accent = palette.accentFor(brightness);
-    final label = model.isEmpty ? harness : '$harness · $model';
-    final workingColor = agentStatusColor(
-      AgentState.working,
-      palette,
-      brightness,
-    )!;
-    return Container(
-      height: 34,
-      padding: const EdgeInsets.symmetric(horizontal: 12),
-      decoration: BoxDecoration(
-        border: Border(
-          bottom: BorderSide(color: palette.hairlineFor(brightness)),
-        ),
-      ),
-      child: Row(
-        children: [
-          Flexible(
-            child: Tooltip(
-              message: label,
-              child: Container(
-                key: conversationModelPillKey,
-                padding: const EdgeInsets.symmetric(horizontal: 8, vertical: 3),
-                decoration: BoxDecoration(
-                  color: accent.withValues(alpha: 0.12),
-                  borderRadius: BorderRadius.circular(999),
-                  border: Border.all(color: accent.withValues(alpha: 0.3)),
-                ),
-                child: Row(
-                  mainAxisSize: MainAxisSize.min,
-                  children: [
-                    Icon(Icons.smart_toy_outlined, size: 13, color: accent),
-                    const SizedBox(width: 5),
-                    Flexible(
-                      child: Text(
-                        label,
-                        maxLines: 1,
-                        overflow: TextOverflow.ellipsis,
-                        style: TextStyle(
-                          color: accent,
-                          fontSize: 11.5,
-                          fontWeight: FontWeight.w600,
-                          height: 1.1,
-                        ),
-                      ),
-                    ),
-                  ],
-                ),
-              ),
-            ),
-          ),
-          if (working) ...[
-            const SizedBox(width: 10),
-            Row(
-              key: conversationWorkingKey,
-              mainAxisSize: MainAxisSize.min,
-              children: [
-                AgentStatusDot(color: workingColor, size: 7),
-                const SizedBox(width: 5),
-                Text(
-                  'Working…',
-                  style: TextStyle(color: muted, fontSize: 11.5, height: 1.1),
-                ),
-              ],
-            ),
-          ],
-        ],
       ),
     );
   }
@@ -810,7 +705,7 @@ class _Composer extends StatelessWidget {
     required this.controller,
     required this.focusNode,
     required this.session,
-    required this.harness,
+    required this.working,
     required this.blocked,
     required this.sending,
     required this.error,
@@ -824,7 +719,7 @@ class _Composer extends StatelessWidget {
   final TextEditingController controller;
   final FocusNode focusNode;
   final TerminalSessionController session;
-  final String harness;
+  final bool working;
   final bool blocked;
   final bool sending;
   final String? error;
@@ -842,6 +737,14 @@ class _Composer extends StatelessWidget {
     final String? note =
         error ?? (blocked ? 'Waiting in terminal — tap Open Terminal' : null);
     final noteColor = error != null ? palette.dangerFor(brightness) : muted;
+    // The working indicator joins the note row, so it only shows when no
+    // error or blocked note is occupying it.
+    final showWorking = working && note == null;
+    final workingColor = agentStatusColor(
+      AgentState.working,
+      palette,
+      brightness,
+    )!;
     return Material(
       color: palette.panelFor(brightness),
       child: Container(
@@ -895,6 +798,23 @@ class _Composer extends StatelessWidget {
                   ],
                 ),
               ),
+            if (showWorking)
+              Padding(
+                key: conversationComposerNoteKey,
+                padding: const EdgeInsets.fromLTRB(4, 0, 4, 4),
+                child: Row(
+                  key: conversationWorkingKey,
+                  mainAxisSize: MainAxisSize.min,
+                  children: [
+                    AgentStatusDot(color: workingColor, size: 7),
+                    const SizedBox(width: 5),
+                    Text(
+                      'Working…',
+                      style: TextStyle(color: muted, fontSize: 12),
+                    ),
+                  ],
+                ),
+              ),
             Row(
               crossAxisAlignment: CrossAxisAlignment.end,
               children: [
@@ -927,9 +847,7 @@ class _Composer extends StatelessWidget {
                     ),
                     decoration: InputDecoration(
                       isDense: true,
-                      hintText: harness.isEmpty
-                          ? 'Message…'
-                          : 'Message $harness…',
+                      hintText: 'Message…',
                       border: OutlineInputBorder(
                         borderRadius: BorderRadius.circular(18),
                       ),

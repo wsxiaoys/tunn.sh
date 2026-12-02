@@ -190,7 +190,7 @@ void main() {
   });
 
   group('conversation view', () {
-    testWidgets('renders user / assistant prose, the pill, collapsed thought', (
+    testWidgets('renders user / assistant prose, collapsed thought', (
       tester,
     ) async {
       final session = _ChatSession()
@@ -202,8 +202,12 @@ void main() {
       // The first fetch is a fresh one: no cursor, no session.
       expect(session.fetches.first, ('', '', ''));
 
-      expect(find.text('claude · claude-opus-4-6'), findsOneWidget);
-      expect(find.byKey(conversationModelPillKey), findsOneWidget);
+      // No top bar: the first bubble starts at the very top of the Chat view.
+      final view = tester.getRect(find.byKey(terminalConversationViewKey));
+      final firstBubble = tester.getRect(
+        find.byKey(conversationMessageKey('m1')),
+      );
+      expect(firstBubble.top - view.top, lessThan(20));
       expect(find.text('Fix the test'), findsOneWidget);
       expect(
         find.textContaining('Fixed in', findRichText: true),
@@ -257,14 +261,28 @@ void main() {
       await finish(tester, workspace);
     });
 
-    testWidgets('a working agent shows the quiet indicator', (tester) async {
+    testWidgets('a working agent shows the quiet indicator in the note row', (
+      tester,
+    ) async {
       final session = _ChatSession()
         ..harness = 'claude'
         ..conversation = [_m1]
         ..conversationStatus = const AgentStatus(state: AgentState.working);
       final (workspace, _) = await pumpPage(tester, session);
       await openChat(tester);
+      final note = find.byKey(conversationComposerNoteKey);
       expect(find.byKey(conversationWorkingKey), findsOneWidget);
+      // It lives in the composer's note row, above the field.
+      expect(
+        find.descendant(
+          of: note,
+          matching: find.byKey(conversationWorkingKey),
+        ),
+        findsOneWidget,
+      );
+      final working = tester.getRect(find.byKey(conversationWorkingKey));
+      final field = tester.getRect(find.byKey(conversationComposerFieldKey));
+      expect(working.bottom, lessThan(field.top));
       expect(find.byKey(conversationBlockedBannerKey), findsNothing);
       await finish(tester, workspace);
     });
@@ -337,7 +355,8 @@ void main() {
       final (workspace, _) = await pumpPage(tester, session);
       await openChat(tester);
 
-      expect(find.text('Message claude…'), findsOneWidget);
+      expect(find.text('Message claude…'), findsNothing);
+      expect(find.text('Message…'), findsOneWidget);
       await tester.enterText(
         find.byKey(conversationComposerFieldKey),
         'Run the tests too',
