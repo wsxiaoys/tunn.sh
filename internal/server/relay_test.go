@@ -141,6 +141,14 @@ func readRelayResp(t *testing.T, f *relaySession) proto.RelayResp {
 	return resp
 }
 
+// coneCallerReq is a relay request from a cone-NAT caller: it advertises the
+// srflx candidate the caller gathered, as a real client does. A caller with no
+// srflx candidate of its own is symmetric and cannot punch an in-room relay's
+// NAT, so the fixtures that mean to exercise relay setup must present one.
+func coneCallerReq() proto.RelayReq {
+	return proto.RelayReq{Version: 1, Candidates: []proto.Candidate{{Type: "srflx", Host: "198.51.100.5", Port: 51000}}}
+}
+
 // An authorized caller relays to a same-edge target through a same-edge relay:
 // the server signals both R and B over StreamRelay and returns one offer whose
 // token is the one R armed for the caller.
@@ -216,7 +224,7 @@ func TestCmdRelayCrossEdge(t *testing.T) {
 	waitFor(t, "b sees the nodes", func() bool { return len(b.Mesh.Online(room.ID)) == 2 })
 
 	caller := &relaySession{pk: adminPK, addr: relayAddr("198.51.100.5:50000")}
-	if err := proto.WriteRelayLine(&caller.in, proto.RelayReq{Version: 1}); err != nil {
+	if err := proto.WriteRelayLine(&caller.in, coneCallerReq()); err != nil {
 		t.Fatal(err)
 	}
 	if code := b.cmdRelay(caller, []string{"gpu"}); code != 0 {
@@ -313,7 +321,7 @@ func TestCmdRelayTimeoutCleanup(t *testing.T) {
 	waitFor(t, "both nodes online", func() bool { return len(s.Mesh.Online(room)) == 2 })
 
 	caller := &relaySession{pk: adminPK, addr: relayAddr("198.51.100.5:50000")}
-	if err := proto.WriteRelayLine(&caller.in, proto.RelayReq{}); err != nil {
+	if err := proto.WriteRelayLine(&caller.in, coneCallerReq()); err != nil {
 		t.Fatal(err)
 	}
 	start := time.Now()
@@ -386,7 +394,7 @@ func TestRelaySignalsTargetConcurrently(t *testing.T) {
 	})
 
 	caller := &relaySession{pk: adminPK, addr: relayAddr("198.51.100.5:50000")}
-	if err := proto.WriteRelayLine(&caller.in, proto.RelayReq{Version: 1}); err != nil {
+	if err := proto.WriteRelayLine(&caller.in, coneCallerReq()); err != nil {
 		t.Fatal(err)
 	}
 	done := make(chan int, 1)
@@ -433,7 +441,7 @@ func TestRelayReturnsOfferBeforeTargetAck(t *testing.T) {
 	})
 
 	caller := &relaySession{pk: adminPK, addr: relayAddr("198.51.100.5:50000")}
-	if err := proto.WriteRelayLine(&caller.in, proto.RelayReq{Version: 1}); err != nil {
+	if err := proto.WriteRelayLine(&caller.in, coneCallerReq()); err != nil {
 		t.Fatal(err)
 	}
 	start := time.Now()
@@ -481,7 +489,7 @@ func TestSetupRelaysReturnsAfterFirstOffer(t *testing.T) {
 	})
 
 	caller := &relaySession{pk: adminPK, addr: relayAddr("198.51.100.5:50000")}
-	if err := proto.WriteRelayLine(&caller.in, proto.RelayReq{Version: 1}); err != nil {
+	if err := proto.WriteRelayLine(&caller.in, coneCallerReq()); err != nil {
 		t.Fatal(err)
 	}
 	start := time.Now()
@@ -534,7 +542,7 @@ func assertNoRelayLeak(t *testing.T, s *Server, adminPK ssh.PublicKey) {
 	t.Helper()
 	call := func() {
 		c := &relaySession{pk: adminPK, addr: relayAddr("198.51.100.5:50000")}
-		if err := proto.WriteRelayLine(&c.in, proto.RelayReq{}); err != nil {
+		if err := proto.WriteRelayLine(&c.in, coneCallerReq()); err != nil {
 			t.Fatal(err)
 		}
 		_ = s.cmdRelay(c, []string{"gpu"})
