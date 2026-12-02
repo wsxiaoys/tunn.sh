@@ -1,0 +1,562 @@
+package node
+
+import (
+	"context"
+	"encoding/json"
+	"os"
+	"path/filepath"
+	"strings"
+	"testing"
+	"time"
+)
+
+// ── seams ──────────────────────────────────────────────────────────────────
+
+// withProcs replaces the process snapshot for one test.
+func withProcs(t *testing.T, list []procInfo) {
+	t.Helper()
+	old := procSnapshot
+	procSnapshot = func(context.Context) []procInfo { return list }
+	t.Cleanup(func() { procSnapshot = old })
+}
+
+// withHome points the resolver at a temporary home for one test.
+func withHome(t *testing.T, home string) {
+	t.Helper()
+	old := convHome
+	convHome = func() (string, error) { return home, nil }
+	t.Cleanup(func() { convHome = old })
+}
+
+// withRunConv replaces the sqlite3 runner for one test.
+func withRunConv(t *testing.T, fn func(ctx context.Context, name string, args ...string) ([]byte, error)) {
+	t.Helper()
+	old := convRun
+	convRun = fn
+	t.Cleanup(func() { convRun = old })
+}
+
+// withNow pins the clock the rollout scan dates its directories by.
+func withNow(t *testing.T, at time.Time) {
+	t.Helper()
+	old := convNow
+	convNow = func() time.Time { return at }
+	t.Cleanup(func() { convNow = old })
+}
+
+func writeFile(t *testing.T, path, body string) string {
+	t.Helper()
+	if err := os.MkdirAll(filepath.Dir(path), 0o755); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(path, []byte(body), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	return path
+}
+
+// ── XML magic-block stripping ──────────────────────────────────────────────
+
+// TestStripMagicBlocks pins the whole magic-block list: every wrapper is
+// removed with its content, and a message that was nothing but wrappers ends
+// up empty so the caller can drop it.
+func TestStripMagicBlocks(t *testing.T) {
+	for _, tag := range magicTags {
+		in := "before <" + tag + ">secret prompt</" + tag + "> after"
+		if got := stripMagic(in); got != "before  after" && got != "before after" {
+			t.Errorf("strip %s = %q", tag, got)
+		}
+		if got := stripMagic("<" + tag + "/>"); got != "" {
+			t.Errorf("self-closing %s = %q, want empty", tag, got)
+		}
+	}
+}
+
+// TestStripMagicKeepsRealText: content around and between wrappers survives,
+// and a tag whose name merely starts with a known one is not touched.
+func TestStripMagicKeepsRealText(t *testing.T) {
+	in := "<system-reminder>noise</system-reminder>\n\nReal question?"
+	if got := stripMagic(in); got != "Real question?" {
+		t.Errorf("strip = %q, want the real question", got)
+	}
+	in = "keep <command-name-x>this</command-name-x>"
+	if got := stripMagic(in); got != in {
+		t.Errorf("strip = %q, want %q (a longer tag name is not a match)", got, in)
+	}
+	in = "<task-notification>a</task-notification>middle<permissions instructions>b</permissions instructions>"
+	if got := stripMagic(in); got != "middle" {
+		t.Errorf("strip = %q, want %q", got, "middle")
+	}
+	// A wrapper with attributes still reads.
+	if got := stripMagic(`<system-reminder priority="high">x</system-reminder>tail`); got != "tail" {
+		t.Errorf("strip with attributes = %q", got)
+	}
+}
+
+// ── Claude Code ────────────────────────────────────────────────────────────
+
+const claudeFixture = `{"type":"user","uuid":"u1","timestamp":"2025-01-02T03:04:05Z","message":{"role":"user","content":"Fix the test"}}
+{"type":"user","uuid":"u2","isMeta":true,"message":{"role":"user","content":"<system-reminder>meta noise</system-reminder>"}}
+{"type":"user","uuid":"u3","message":{"role":"user","content":"<system-reminder>noise</system-reminder>\n\nRun the suite too"}}
+{"type":"assistant","uuid":"a1","timestamp":"2025-01-02T03:04:12Z","message":{"role":"assistant","model":"claude-opus-4-6","content":[{"type":"thinking","thinking":"Checked line 42..."},{"type":"text","text":"Fixed in foo_test.go."},{"type":"tool_use","id":"t1","name":"Edit","input":{}}]}}
+{"type":"user","uuid":"u4","message":{"role":"user","content":[{"type":"tool_result","tool_use_id":"t1","content":"ok"}]}}
+{"type":"assistant","uuid":"a2","message":{"role":"assistant","content":[{"type":"tool_use","id":"t2","name":"Bash","input":{}}]}}
+{"type":"assistant","uuid":"a3","message":{"role":"assistant","content":[{"type":"text","text":"Then re-ran the suite."}]}}
+{"type":"summary","summary":"a summary line"}
+`
+
+// TestParseClaude pins the Claude Code reader: tool-call-only turns and meta
+// messages vanish, wrappers are stripped, and a turn's fragments around the
+// dropped tool calls read as one assistant message.
+func TestParseClaude(t *testing.T) {
+	msgs, model := parseTranscript(harnessClaude, []byte(claudeFixture))
+	if model != "claude-opus-4-6" {
+		t.Errorf("model = %q", model)
+	}
+	want := []convMessage{
+		{ID: "u1", Role: "user", Text: "Fix the test", TS: 1735787045},
+		{ID: "u3", Role: "user", Text: "Run the suite too"},
+		{ID: "a1", Role: "assistant", Text: "Fixed in foo_test.go.\n\nThen re-ran the suite.", Thinking: "Checked line 42...", TS: 1735787052},
+	}
+	if len(msgs) != len(want) {
+		t.Fatalf("messages = %+v, want %d", msgs, len(want))
+	}
+	for i := range want {
+		if msgs[i] != want[i] {
+			t.Errorf("message %d = %+v, want %+v", i, msgs[i], want[i])
+		}
+	}
+}
+
+// ── Codex CLI ──────────────────────────────────────────────────────────────
+
+const codexFixture = `{"timestamp":"2025-01-02T03:04:05Z","type":"session_meta","payload":{"id":"sess-1","cwd":"/home/dev/src","originator":"codex_cli_rs","source":"cli"}}
+{"timestamp":"2025-01-02T03:04:06Z","type":"response_item","payload":{"type":"message","role":"user","content":[{"type":"input_text","text":"Run the tests"}]}}
+{"timestamp":"2025-01-02T03:04:07Z","type":"response_item","payload":{"type":"reasoning","summary":[{"type":"summary_text","text":"Need to check the go.mod"}]}}
+{"timestamp":"2025-01-02T03:04:08Z","type":"response_item","payload":{"type":"function_call","name":"shell","arguments":"{}"}}
+{"timestamp":"2025-01-02T03:04:09Z","type":"response_item","payload":{"type":"function_call_output","call_id":"c1","output":"go test ok"}}
+{"timestamp":"2025-01-02T03:04:10Z","type":"response_item","payload":{"type":"message","role":"assistant","content":[{"type":"output_text","text":"All green."}]}}
+{"timestamp":"2025-01-02T03:04:11Z","type":"turn_context","payload":{"model":"gpt-5-codex"}}
+`
+
+func TestParseCodex(t *testing.T) {
+	msgs, model := parseTranscript(harnessCodex, []byte(codexFixture))
+	if model != "gpt-5-codex" {
+		t.Errorf("model = %q", model)
+	}
+	want := []convMessage{
+		{ID: hashID(strings.Split(codexFixture, "\n")[1]), Role: "user", Text: "Run the tests", TS: 1735787046},
+		{Role: "assistant", Text: "All green.", Thinking: "Need to check the go.mod", TS: 1735787047},
+	}
+	if len(msgs) != len(want) {
+		t.Fatalf("messages = %+v, want %d", msgs, len(want))
+	}
+	for i := range want {
+		if msgs[i].Role != want[i].Role || msgs[i].Text != want[i].Text || msgs[i].Thinking != want[i].Thinking || msgs[i].TS != want[i].TS {
+			t.Errorf("message %d = %+v, want %+v", i, msgs[i], want[i])
+		}
+	}
+	// The reasoning fragment coalesced into the assistant message, which
+	// carries the earlier of the two timestamps.
+	if msgs[1].TS != 1735787047 {
+		t.Errorf("coalesced ts = %d, want the first fragment's", msgs[1].TS)
+	}
+}
+
+// TestCodexSubagentFilter: a child rollout is never the pane's session, even
+// when it is the newest file in the cwd.
+func TestCodexSubagentFilter(t *testing.T) {
+	home := t.TempDir()
+	withHome(t, home)
+	at := time.Date(2025, 1, 2, 3, 4, 5, 0, time.UTC)
+	withNow(t, at)
+	day := filepath.Join(home, ".codex", "sessions", "2025", "01", "02")
+	head := func(id, cwd, extra string) string {
+		return `{"timestamp":"2025-01-02T03:04:00Z","type":"session_meta","payload":{"id":"` + id +
+			`","cwd":"` + cwd + `"` + extra + `}}` + "\n" +
+			`{"timestamp":"2025-01-02T03:04:01Z","type":"response_item","payload":{"type":"message","role":"user","content":[{"type":"input_text","text":"hi"}]}}` + "\n"
+	}
+	writeFile(t, filepath.Join(day, "rollout-2025-01-02T03-04-00-aaaa.jsonl"),
+		head("aaaa", "/home/dev/src", ""))
+	writeFile(t, filepath.Join(day, "rollout-2025-01-02T03-04-30-bbbb.jsonl"),
+		head("bbbb", "/home/dev/src", `,"thread_source":"subagent","parent_thread_id":"aaaa"`))
+	writeFile(t, filepath.Join(day, "rollout-2025-01-02T03-04-40-cccc.jsonl"),
+		head("cccc", "/home/dev/src", `,"agent_role":"explorer"`))
+	// A rollout from another folder is not this pane's either.
+	writeFile(t, filepath.Join(day, "rollout-2025-01-02T03-04-50-dddd.jsonl"),
+		head("dddd", "/home/dev/other", ""))
+
+	path, id := codexNewestRollout(filepath.Join(home, ".codex"), paneProc{pid: 7, cwd: "/home/dev/src", start: at.Add(-time.Minute).Unix()})
+	if id != "aaaa" {
+		t.Fatalf("chose %q (%s), want the interactive rollout", id, path)
+	}
+}
+
+// TestCodexResumeByID: `codex resume <id>` binds by proof, whatever the file's
+// position in the tree.
+func TestCodexResumeByID(t *testing.T) {
+	home := t.TempDir()
+	withHome(t, home)
+	withNow(t, time.Date(2025, 1, 2, 12, 0, 0, 0, time.UTC))
+	day := filepath.Join(home, ".codex", "sessions", "2025", "01", "02")
+	writeFile(t, filepath.Join(day, "rollout-2025-01-02T05-00-00-abc123.jsonl"),
+		`{"type":"session_meta","payload":{"id":"abc123","cwd":"/home/dev/src"}}`+"\n")
+
+	tr, ok := resolveCodex(home, paneProc{pid: 7, cwd: "/home/dev/src", argv: []string{"codex", "resume", "abc123"}})
+	if !ok || tr.sessionID != "abc123" || tr.harness != harnessCodex {
+		t.Fatalf("resolveCodex = %+v, ok %v", tr, ok)
+	}
+}
+
+// ── Claude resolver ────────────────────────────────────────────────────────
+
+// TestResolveClaudePIDRegistry: the harness's own PID registry is the proof,
+// and the transcript lives under the cwd's encoded project folder.
+func TestResolveClaudePIDRegistry(t *testing.T) {
+	home := t.TempDir()
+	withHome(t, home)
+	cwd := "/home/dev/src"
+	sid := "00000000-0000-4000-8000-000000000001"
+	writeFile(t, filepath.Join(home, ".claude", "sessions", "1234.json"), `{"sessionId":"`+sid+`"}`)
+	want := writeFile(t, filepath.Join(home, ".claude", "projects", "-home-dev-src", sid+".jsonl"), claudeFixture)
+
+	tr, ok := resolveClaude(home, paneProc{pid: 1234, cwd: cwd})
+	if !ok || tr.path != want || tr.sessionID != sid {
+		t.Fatalf("resolveClaude = %+v, ok %v", tr, ok)
+	}
+	// The registry names a session whose transcript is not there: unavailable
+	// rather than a guess.
+	empty := t.TempDir()
+	writeFile(t, filepath.Join(empty, ".claude", "sessions", "9.json"), `{"sessionId":"nope"}`)
+	if _, ok := resolveClaude(empty, paneProc{pid: 9, cwd: cwd}); ok {
+		t.Fatal("resolveClaude bound a session with no transcript")
+	}
+}
+
+// TestResolveClaudeResumeFlag: with no registry entry, a --resume id on the
+// command line names the session.
+func TestResolveClaudeResumeFlag(t *testing.T) {
+	home := t.TempDir()
+	withHome(t, home)
+	sid := "abcd-1234"
+	writeFile(t, filepath.Join(home, ".claude", "projects", "-home-dev-src", sid+".jsonl"), claudeFixture)
+	tr, ok := resolveClaude(home, paneProc{pid: 3, cwd: "/home/dev/src", argv: []string{"claude", "--resume", sid}})
+	if !ok || tr.sessionID != sid {
+		t.Fatalf("resolveClaude(--resume) = %+v, ok %v", tr, ok)
+	}
+	// A session whose transcript is nowhere under projects/ is not bound.
+	if _, ok := resolveClaude(home, paneProc{pid: 3, cwd: "/home/dev/src", argv: []string{"claude", "--resume", "missing"}}); ok {
+		t.Fatal("resolveClaude bound a --resume id with no transcript")
+	}
+}
+
+// ── Pi resolver ────────────────────────────────────────────────────────────
+
+// TestResolvePiUniqueAndAmbiguous: one matching session is the pane's; two
+// that match equally are ambiguity, and ambiguity is unavailable.
+func TestResolvePiUniqueAndAmbiguous(t *testing.T) {
+	home := t.TempDir()
+	withHome(t, home)
+	claimedSessions.m = map[string]claimedSession{}
+	slug := "-home-dev-src"
+	dir := filepath.Join(home, ".pi", "agent", "sessions", slug)
+	old := writeFile(t, filepath.Join(dir, "one.jsonl"), `{"role":"user","content":"hi"}`+"\n")
+
+	tr, ok := resolvePi(home, paneProc{pid: 11, cwd: "/home/dev/src", start: 0})
+	if !ok || tr.path != old || tr.sessionID != "one" {
+		t.Fatalf("resolvePi = %+v, ok %v", tr, ok)
+	}
+	// A second session that appeared at the same moment is ambiguity.
+	writeFile(t, filepath.Join(dir, "two.jsonl"), `{"role":"user","content":"hi"}`+"\n")
+	claimedSessions.m = map[string]claimedSession{}
+	if _, ok := resolvePi(home, paneProc{pid: 12, cwd: "/home/dev/src", start: 0}); ok {
+		t.Fatal("resolvePi guessed between two equally plausible sessions")
+	}
+}
+
+// ── OpenCode ───────────────────────────────────────────────────────────────
+
+// TestResolveOpencodeReadsSQLite: the sqlite3 CLI is the only dependency, and
+// a missing one makes the conversation unavailable rather than wrong.
+func TestResolveOpencodeReadsSQLite(t *testing.T) {
+	home := t.TempDir()
+	rows := `[{"id":"m1","session_id":"ses_1","role":"user","content":"Fix it","time_created":1735787045000}]`
+	var gotDB string
+	withRunConv(t, func(_ context.Context, name string, args ...string) ([]byte, error) {
+		if name != "sqlite3" {
+			t.Fatalf("ran %q", name)
+		}
+		gotDB = args[len(args)-2]
+		return []byte(rows), nil
+	})
+	tr, ok := resolveOpencode(context.Background(), home, paneProc{pid: 5})
+	if !ok || tr.sessionID != "ses_1" || tr.harness != harnessOpencode {
+		t.Fatalf("resolveOpencode = %+v, ok %v", tr, ok)
+	}
+	if want := filepath.Join(home, ".local", "share", "opencode", "opencode.db"); gotDB != want {
+		t.Errorf("db = %q, want %q", gotDB, want)
+	}
+
+	withRunConv(t, func(context.Context, string, ...string) ([]byte, error) {
+		return nil, os.ErrNotExist
+	})
+	if _, ok := resolveOpencode(context.Background(), home, paneProc{pid: 5}); ok {
+		t.Fatal("resolveOpencode succeeded without sqlite3")
+	}
+}
+
+// TestOpencodeRows: rows are read into messages without tool-call noise.
+func TestOpencodeRows(t *testing.T) {
+	rows := []byte(`[{"id":"m1","role":"user","content":"Fix it","time_created":1735787045000},` +
+		`{"id":"m2","role":"assistant","content":[{"type":"text","text":"Done."}],"model":"gpt-5","time_created":1735787046000},` +
+		`{"id":"m3","role":"tool","content":"x"}]`)
+	msgs, model := opencodeRows(rows)
+	if model != "gpt-5" {
+		t.Errorf("model = %q", model)
+	}
+	if len(msgs) != 2 || msgs[0].Role != "user" || msgs[0].Text != "Fix it" || msgs[0].TS != 1735787045 {
+		t.Fatalf("messages = %+v", msgs)
+	}
+	if msgs[1].Text != "Done." {
+		t.Errorf("assistant = %+v", msgs[1])
+	}
+}
+
+// TestReadOpencode pins the SQL row cursor: the first read resets and returns
+// the session's rows, and the next poll asks only for rows past the cursor.
+func TestReadOpencode(t *testing.T) {
+	first := `[{"id":"m1","session_id":"ses_1","role":"user","content":"Fix it","time_created":1735787045000}]`
+	var sql string
+	withRunConv(t, func(_ context.Context, _ string, args ...string) ([]byte, error) {
+		sql = args[len(args)-1]
+		if strings.Contains(sql, "time_created >") {
+			return []byte("[]"), nil
+		}
+		return []byte(first), nil
+	})
+	tr := transcript{harness: harnessOpencode, db: "/tmp/opencode.db", sessionID: "ses_1"}
+	msgs, _, cursor, reset, ok := readTranscript(context.Background(), tr, "", "")
+	if !ok || !reset || len(msgs) != 1 || msgs[0].Text != "Fix it" {
+		t.Fatalf("first read = %+v reset=%v ok=%v", msgs, reset, ok)
+	}
+	if cursor != "1735787045000" {
+		t.Fatalf("cursor = %q, want the row time in the database's own units", cursor)
+	}
+	if !strings.Contains(sql, "session_id = 'ses_1'") {
+		t.Errorf("first query = %q", sql)
+	}
+	msgs, _, _, reset, ok = readTranscript(context.Background(), tr, cursor, "ses_1")
+	if !ok || reset || len(msgs) != 0 {
+		t.Fatalf("poll = %+v reset=%v ok=%v", msgs, reset, ok)
+	}
+	if !strings.Contains(sql, "time_created > 1735787045000") {
+		t.Errorf("poll query = %q", sql)
+	}
+	// A different session id resets, and the query goes back to the start.
+	if _, _, _, reset, _ = readTranscript(context.Background(), tr, cursor, "other"); !reset {
+		t.Error("a session switch did not reset")
+	}
+	if strings.Contains(sql, "time_created >") {
+		t.Errorf("reset query = %q", sql)
+	}
+}
+
+// TestResolveOpencodeAmbiguous: rows spanning two sessions with no -s/--session
+// on the command line are ambiguity, and ambiguity is unavailable.
+func TestResolveOpencodeAmbiguous(t *testing.T) {
+	home := t.TempDir()
+	withRunConv(t, func(context.Context, string, ...string) ([]byte, error) {
+		return []byte(`[{"id":"m1","session_id":"a","role":"user","content":"x","time_created":1},` +
+			`{"id":"m2","session_id":"b","role":"user","content":"y","time_created":2}]`), nil
+	})
+	if _, ok := resolveOpencode(context.Background(), home, paneProc{pid: 5}); ok {
+		t.Fatal("resolveOpencode bound two sessions")
+	}
+	// An explicit -s settles it.
+	tr, ok := resolveOpencode(context.Background(), home, paneProc{pid: 5, argv: []string{"opencode", "-s", "b"}})
+	if !ok || tr.sessionID != "b" {
+		t.Fatalf("resolveOpencode(-s) = %+v ok=%v", tr, ok)
+	}
+}
+
+// ── Pi parser ──────────────────────────────────────────────────────────────
+
+func TestParsePi(t *testing.T) {
+	fixture := `{"type":"message","role":"user","timestamp":"2025-01-02T03:04:05Z","content":"Ship it"}
+{"type":"message","role":"assistant","timestamp":"2025-01-02T03:04:06Z","model":"pi-1","content":[{"type":"thinking","thinking":"weighing options"},{"type":"text","text":"Shipped."}]}
+`
+	msgs, model := parseTranscript(harnessPi, []byte(fixture))
+	if model != "pi-1" {
+		t.Errorf("model = %q", model)
+	}
+	if len(msgs) != 2 || msgs[0].Text != "Ship it" || msgs[1].Text != "Shipped." || msgs[1].Thinking != "weighing options" {
+		t.Fatalf("messages = %+v", msgs)
+	}
+}
+
+// ── harness classification & subtree walk ──────────────────────────────────
+
+func TestClassifyProc(t *testing.T) {
+	cases := []struct {
+		exe  string
+		argv []string
+		want string
+	}{
+		{"/usr/local/bin/claude", nil, harnessClaude},
+		{"codex", []string{"codex", "resume", "x"}, harnessCodex},
+		{"/opt/opencode", nil, harnessOpencode},
+		{"pi", nil, harnessPi},
+		// Node-wrapped installs: the package path names the harness.
+		{"node", []string{"node", "/usr/lib/node_modules/@anthropic-ai/claude-code/cli.js"}, harnessClaude},
+		{"node", []string{"node", "/usr/lib/node_modules/@openai/codex/bin/codex.js"}, harnessCodex},
+		{"bash", []string{"bash", "-l"}, ""},
+		{"vim", []string{"vim", "notes.txt"}, ""},
+		{"node", []string{"node", "server.js"}, ""},
+	}
+	for _, c := range cases {
+		if got := classifyProc(c.exe, c.argv); got != c.want {
+			t.Errorf("classifyProc(%q, %v) = %q, want %q", c.exe, c.argv, got, c.want)
+		}
+	}
+}
+
+func TestFindAgent(t *testing.T) {
+	list := []procInfo{
+		{PID: 10, PPID: 1, Exe: "/bin/bash"},
+		{PID: 20, PPID: 10, Exe: "/usr/local/bin/claude"},
+		{PID: 21, PPID: 20, Exe: "/bin/bash"},
+	}
+	if h, p, ok := findAgent(list, 10); !ok || h != harnessClaude || p.PID != 20 {
+		t.Fatalf("findAgent = %q %+v %v", h, p, ok)
+	}
+	// Nothing under a plain shell.
+	plain := []procInfo{{PID: 10, PPID: 1, Exe: "/bin/bash"}}
+	if _, _, ok := findAgent(plain, 10); ok {
+		t.Fatal("found an agent under a plain shell")
+	}
+	// Two distinct agents under one root is ambiguity: refuse to guess.
+	two := []procInfo{
+		{PID: 10, PPID: 1, Exe: "/bin/bash"},
+		{PID: 20, PPID: 10, Exe: "/usr/local/bin/claude"},
+		{PID: 30, PPID: 10, Exe: "/usr/local/bin/codex"},
+	}
+	if h, _, ok := findAgent(two, 10); ok {
+		t.Fatalf("findAgent chose %q among two agents", h)
+	}
+	// The same agent twice (a wrapper and its child) is not ambiguity.
+	same := []procInfo{
+		{PID: 10, PPID: 1, Exe: "/bin/bash"},
+		{PID: 20, PPID: 10, Exe: "node", Argv: []string{"node", "/usr/lib/@anthropic-ai/claude-code/cli.js"}},
+		{PID: 21, PPID: 20, Exe: "/usr/local/bin/claude"},
+	}
+	if h, _, ok := findAgent(same, 10); !ok || h != harnessClaude {
+		t.Fatalf("findAgent(same agent twice) = %q ok=%v", h, ok)
+	}
+}
+
+// ── cursor & reset ─────────────────────────────────────────────────────────
+
+func TestReadTranscriptIncrementalAndReset(t *testing.T) {
+	dir := t.TempDir()
+	path := filepath.Join(dir, "t.jsonl")
+	line := func(uuid, text string) string {
+		return `{"type":"user","uuid":"` + uuid + `","timestamp":"2025-01-02T03:04:05Z","message":{"role":"user","content":"` + text + `"}}` + "\n"
+	}
+	writeFile(t, path, line("u1", "one"))
+	tr := transcript{harness: harnessClaude, path: path, sessionID: "s1"}
+
+	msgs, _, cursor, reset, ok := readTranscript(context.Background(), tr, "", "")
+	if !ok || !reset || len(msgs) != 1 || msgs[0].Text != "one" {
+		t.Fatalf("initial read = %+v reset=%v ok=%v", msgs, reset, ok)
+	}
+	// Appending a line: the next read carries only the new message.
+	f, err := os.OpenFile(path, os.O_APPEND|os.O_WRONLY, 0o644)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if _, err := f.WriteString(line("u2", "two")); err != nil {
+		t.Fatal(err)
+	}
+	f.Close()
+	msgs, _, cursor2, reset, ok := readTranscript(context.Background(), tr, cursor, "s1")
+	if !ok || reset || len(msgs) != 1 || msgs[0].Text != "two" {
+		t.Fatalf("incremental read = %+v reset=%v ok=%v", msgs, reset, ok)
+	}
+	if cursor2 == cursor {
+		t.Fatal("cursor did not advance")
+	}
+	// A partial trailing line is left for the next read.
+	f, _ = os.OpenFile(path, os.O_APPEND|os.O_WRONLY, 0o644)
+	f.WriteString(`{"type":"user","uuid":"u3","mess`)
+	f.Close()
+	msgs, _, cursor3, reset, _ := readTranscript(context.Background(), tr, cursor2, "s1")
+	if reset || len(msgs) != 0 || cursor3 != cursor2 {
+		t.Fatalf("partial line: msgs=%+v reset=%v cursor moved %q->%q", msgs, reset, cursor2, cursor3)
+	}
+	// A truncated file resets the client's list.
+	writeFile(t, path, line("u9", "after truncation"))
+	msgs, _, _, reset, ok = readTranscript(context.Background(), tr, cursor3, "s1")
+	if !ok || !reset || len(msgs) != 1 || msgs[0].Text != "after truncation" {
+		t.Fatalf("after truncation = %+v reset=%v", msgs, reset)
+	}
+	// A different session id resets too, even at the same offset.
+	msgs, _, _, reset, _ = readTranscript(context.Background(), tr, "0", "other-session")
+	if !reset || len(msgs) == 0 {
+		t.Fatalf("session switch: reset=%v msgs=%+v", reset, msgs)
+	}
+}
+
+// TestBoundMessages pins the cap: the most recent messages survive, oldest
+// first out.
+func TestBoundMessages(t *testing.T) {
+	var msgs []convMessage
+	for i := 0; i < convMessageLimit+25; i++ {
+		msgs = append(msgs, convMessage{ID: string(rune('a' + i%26)), Role: "user", Text: "x"})
+	}
+	got := boundMessages(msgs)
+	if len(got) != convMessageLimit {
+		t.Fatalf("bound = %d messages, want %d", len(got), convMessageLimit)
+	}
+	if got[len(got)-1].Text != msgs[len(msgs)-1].Text {
+		t.Error("the newest message was dropped")
+	}
+}
+
+// ── wire contract ──────────────────────────────────────────────────────────
+
+// TestConvFetchContract pins the JSON the client reads, key by key.
+func TestConvFetchContract(t *testing.T) {
+	b, err := json.Marshal(convFetch{
+		Available: true,
+		TabID:     "w1:t1",
+		Harness:   harnessClaude,
+		SessionID: "sid",
+		Model:     "claude-opus-4-6",
+		Status:    &AgentStatus{State: "idle"},
+		Cursor:    "18432",
+		Reset:     true,
+		Messages:  []convMessage{{ID: "m1", Role: "user", Text: "Fix the test", TS: 1733100000}},
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	want := `{"available":true,"tab_id":"w1:t1","harness":"claude","session_id":"sid",` +
+		`"model":"claude-opus-4-6","status":{"state":"idle"},"cursor":"18432","reset":true,` +
+		`"messages":[{"id":"m1","role":"user","text":"Fix the test","ts":1733100000}]}`
+	if string(b) != want {
+		t.Errorf("fetch = %s\nwant %s", b, want)
+	}
+	// An unbound conversation is one key: available false.
+	b, _ = json.Marshal(convFetch{})
+	if string(b) != `{"available":false}` {
+		t.Errorf("unavailable = %s", b)
+	}
+	b, _ = json.Marshal(convSend{OK: true})
+	if string(b) != `{"ok":true}` {
+		t.Errorf("send ok = %s", b)
+	}
+	b, _ = json.Marshal(convSend{Error: "tab is not active"})
+	if string(b) != `{"ok":false,"error":"tab is not active"}` {
+		t.Errorf("send refused = %s", b)
+	}
+}

@@ -34,19 +34,31 @@ type Tab struct {
 	Workspace string       `json:"workspace,omitempty"`
 	Active    bool         `json:"active"`
 	Status    *AgentStatus `json:"status,omitempty"`
+	// Harness names the coding agent detected in this tab ("claude",
+	// "codex", "opencode", "pi"), or is omitted when none is proven. It is
+	// never set for tmux. Detection reads process metadata only — never a
+	// transcript file — so a state poll stays cheap.
+	Harness string `json:"harness,omitempty"`
+
+	// panes holds the tab's pane PIDs as the muxer reported them. It never
+	// reaches a client: it only feeds harness detection.
+	panes []int
 }
 
 // TermState is one terminal's snapshot, shared verbatim by both control
 // channels (the `tunn.ctrl:0` "state" request and webproto's FrameState): the
 // focused folder, the machine's status sample, the muxer's name, its agent
-// status, and its tabs. Cwd, Muxer, Status and Tabs are omitted when there is
-// nothing to say.
+// status, and its tabs. Cwd, Muxer, Harness, Status and Tabs are omitted when
+// there is nothing to say.
 type TermState struct {
 	Cwd    string       `json:"cwd,omitempty"`
 	Stats  sysStats     `json:"stats"`
 	Muxer  string       `json:"muxer,omitempty"`
 	Status *AgentStatus `json:"status,omitempty"`
-	Tabs   []Tab        `json:"tabs,omitempty"`
+	// Harness names the coding agent behind a plain shell (muxer == ""),
+	// the same values Tab.Harness carries. Omitted for a muxer's terminal.
+	Harness string `json:"harness,omitempty"`
+	Tabs    []Tab  `json:"tabs,omitempty"`
 }
 
 // tabRequest is one tab action as it arrives: over `tunn.ctrl:0` in the "tab"
@@ -63,6 +75,9 @@ type tabRequest struct {
 // what its tab query already answered. A plain shell's agent status comes from
 // the session's PTY sniffer; with a muxer running, the status lives on the
 // muxer's tabs instead.
+//
+// The harness is filled from process metadata alone (never a transcript
+// file), so a poll stays cheap and never touches the disk for a conversation.
 func termState(ctx context.Context, t term) TermState {
 	st := TermState{Stats: stats()}
 	if m := activeMuxer(ctx, t); m != nil {
@@ -72,6 +87,11 @@ func termState(ctx context.Context, t term) TermState {
 		} else if m.cwd != nil {
 			st.Cwd = m.cwd(ctx, t)
 		}
+		// tmux is excluded from the agent layer, so its tabs are never
+		// labelled with a harness.
+		if m.name != "tmux" && m.tabs != nil {
+			detectTabHarness(ctx, st.Tabs)
+		}
 	}
 	if st.Cwd == "" {
 		st.Cwd = procTermCwd(ctx, t)
@@ -79,5 +99,31 @@ func termState(ctx context.Context, t term) TermState {
 	if st.Muxer == "" && t.status != nil {
 		st.Status = t.status.Status()
 	}
+	if st.Muxer == "" && t.pid > 0 {
+		st.Harness = detectHarness(procSnapshot(ctx), t.pid)
+	}
 	return st
+}
+
+// detectTabHarness fills each tab's Harness from the process trees of the
+// panes the muxer named. A tab whose panes the muxer did not name stays
+// unlabelled: an unproven harness is omitted, never guessed.
+func detectTabHarness(ctx context.Context, tabs []Tab) {
+	need := false
+	for i := range tabs {
+		if len(tabs[i].panes) > 0 {
+			need = true
+			break
+		}
+	}
+	if !need {
+		return
+	}
+	snap := procSnapshot(ctx)
+	for i := range tabs {
+		if len(tabs[i].panes) == 0 {
+			continue
+		}
+		tabs[i].Harness = detectHarness(snap, tabs[i].panes...)
+	}
 }

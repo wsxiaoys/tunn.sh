@@ -62,6 +62,22 @@ func (c *connState) tabAction(action, id, workspace string) error {
 	return s.tabAction(action, id, workspace)
 }
 
+// conversation answers one conversation request against the active shell.
+// With no shell there is nothing to read or write, so a fetch reports the
+// conversation unavailable and a send is refused.
+func (c *connState) conversation(ctx context.Context, req convReq) any {
+	c.mu.Lock()
+	s := c.shell
+	c.mu.Unlock()
+	if s == nil {
+		if req.Action == "send" {
+			return convSend{Error: "no active shell"}
+		}
+		return convFetch{}
+	}
+	return s.conversation(ctx, req)
+}
+
 // ctrlMaxLine bounds one control request line (64 KiB).
 const ctrlMaxLine = 64 * 1024
 
@@ -83,6 +99,10 @@ func (c *connState) serveCtrl(ch ssh.Channel) {
 			Action    string `json:"action"`
 			ID        string `json:"id"`
 			Workspace string `json:"workspace"`
+			TabID     string `json:"tab_id"`
+			Cursor    string `json:"cursor"`
+			SessionID string `json:"session_id"`
+			Text      string `json:"text"`
 		}
 		if err := json.Unmarshal(line, &req); err != nil {
 			if !writeCtrl(ch, map[string]string{"error": "bad request"}) {
@@ -105,6 +125,19 @@ func (c *connState) serveCtrl(ch ssh.Channel) {
 				continue
 			}
 			if !writeCtrl(ch, c.state()) {
+				return
+			}
+		case "conversation":
+			ctx, cancel := context.WithTimeout(context.Background(), stateTimeout)
+			resp := c.conversation(ctx, convReq{
+				Action:    req.Action,
+				TabID:     req.TabID,
+				Cursor:    req.Cursor,
+				SessionID: req.SessionID,
+				Text:      req.Text,
+			})
+			cancel()
+			if !writeCtrl(ch, resp) {
 				return
 			}
 		default:

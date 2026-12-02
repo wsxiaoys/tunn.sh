@@ -132,6 +132,11 @@ export interface TermTab {
   active: boolean;
   /** OSC 7501 agent status; absent on tmux tabs or tabs reporting none. */
   status?: AgentStatus;
+  /**
+   * Coding agent detected in this tab ("claude" | "codex" | "opencode" |
+   * "pi"), absent when none is proven and always absent on tmux.
+   */
+  harness?: string;
 }
 
 /** A terminal's state, as FrameState carries it. */
@@ -144,6 +149,8 @@ export interface TermState {
   muxer?: string;
   /** OSC 7501 agent status of a plain shell; absent when a muxer is active or none is reported. */
   status?: AgentStatus;
+  /** Coding agent behind a plain shell (muxer == ""); same values as TermTab.harness. */
+  harness?: string;
   tabs?: TermTab[];
 }
 

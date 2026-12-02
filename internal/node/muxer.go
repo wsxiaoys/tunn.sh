@@ -436,11 +436,22 @@ type herdrTab struct {
 }
 
 // rawPaneStatus is one pane record, from either `herdr tab list` (nested in
-// its tab) or `herdr pane list` (where tab_id names the owning tab).
+// its tab) or `herdr pane list` (where tab_id names the owning tab). It also
+// carries the pane's process id, which the tab harness detection walks.
 type rawPaneStatus struct {
-	PaneID string `json:"pane_id"`
-	TabID  string `json:"tab_id"`
+	PaneID  string `json:"pane_id"`
+	TabID   string `json:"tab_id"`
+	PID     int    `json:"pid"`
+	PanePID int    `json:"pane_pid"`
 	rawStatus
+}
+
+// procID is the pane's process id, in whichever field the listing names it.
+func (p rawPaneStatus) procID() int {
+	if p.PID > 0 {
+		return p.PID
+	}
+	return p.PanePID
 }
 
 // herdrTabs lists herdr's tabs and the focused pane's folder. The folder
@@ -481,6 +492,7 @@ func herdrTabsParse(out []byte) []Tab {
 		stat := tb.status()
 		for _, p := range tb.Panes {
 			stat = higherStatus(stat, p.status())
+			tab.panes = appendPanePID(tab.panes, p.procID())
 		}
 		tab.Status = stat
 		tabs = append(tabs, tab)
@@ -502,7 +514,8 @@ func herdrPanesParse(out []byte) []rawPaneStatus {
 	return got.Result.Panes
 }
 
-// herdrMergePanes folds per-pane status into the tabs the panes belong to.
+// herdrMergePanes folds per-pane status and process ids into the tabs the
+// panes belong to.
 func herdrMergePanes(tabs []Tab, panes []rawPaneStatus) {
 	at := make(map[string]int, len(tabs))
 	for i := range tabs {
@@ -514,7 +527,22 @@ func herdrMergePanes(tabs []Tab, panes []rawPaneStatus) {
 			continue
 		}
 		tabs[i].Status = higherStatus(tabs[i].Status, p.status())
+		tabs[i].panes = appendPanePID(tabs[i].panes, p.procID())
 	}
+}
+
+// appendPanePID records a pane's process id once, skipping the unknown ones a
+// listing may carry.
+func appendPanePID(pids []int, pid int) []int {
+	if pid <= 0 {
+		return pids
+	}
+	for _, p := range pids {
+		if p == pid {
+			return pids
+		}
+	}
+	return append(pids, pid)
 }
 
 func herdrSelectTab(ctx context.Context, _ term, id string) error {
@@ -567,7 +595,17 @@ type zellijPane struct {
 	Focused bool   `json:"is_focused"`
 	Cwd     string `json:"pane_cwd"`
 	CwdAlt  string `json:"cwd"`
+	PID     int    `json:"pid"`
+	PanePID int    `json:"pane_pid"`
 	rawStatus
+}
+
+// procID is the pane's process id, in whichever field the listing names it.
+func (p zellijPane) procID() int {
+	if p.PID > 0 {
+		return p.PID
+	}
+	return p.PanePID
 }
 
 // zellijPanes reads `zellij action list-panes --json`. Recent zellij prints a
@@ -616,6 +654,7 @@ func zellijTabsParse(panes []zellijPane) ([]Tab, string) {
 		if st := p.status(); st != nil {
 			tabs[i].Status = higherStatus(tabs[i].Status, st)
 		}
+		tabs[i].panes = appendPanePID(tabs[i].panes, p.procID())
 		if !p.Focused {
 			continue
 		}

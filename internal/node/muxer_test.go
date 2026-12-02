@@ -9,6 +9,14 @@ import (
 	"testing"
 )
 
+// sameTab compares two tabs by their client-visible fields. Tab carries an
+// unexported pane process-id list that never reaches a client, so a Tab struct
+// literal is no longer comparable with ==.
+func sameTab(a, b Tab) bool {
+	return a.ID == b.ID && a.Title == b.Title && a.Workspace == b.Workspace &&
+		a.Active == b.Active && a.Harness == b.Harness && a.Status == b.Status
+}
+
 func TestNestingEnv(t *testing.T) {
 	drop := []string{"TUNN_SSH", "TUNN_CACHE", "TERM", "TMUX", "TMUX_PANE",
 		"HERDR_SOCKET_PATH", "HERDR_ANYTHING",
@@ -223,10 +231,10 @@ func TestTmuxTabs(t *testing.T) {
 	if len(tabs) != 2 {
 		t.Fatalf("tabs = %+v, want 2", tabs)
 	}
-	if tabs[0] != (Tab{ID: "@0", Title: "agents", Active: true}) {
+	if !sameTab(tabs[0], Tab{ID: "@0", Title: "agents", Active: true}) {
 		t.Errorf("tab 0 = %+v", tabs[0])
 	}
-	if tabs[1] != (Tab{ID: "@1", Title: "logs", Active: false}) {
+	if !sameTab(tabs[1], Tab{ID: "@1", Title: "logs", Active: false}) {
 		t.Errorf("tab 1 = %+v", tabs[1])
 	}
 	// The listing names the client's session, read off the client's tty.
@@ -282,10 +290,10 @@ func TestHerdrTabsParse(t *testing.T) {
 	if len(tabs) != 2 {
 		t.Fatalf("tabs = %+v, want 2", tabs)
 	}
-	if tabs[0] != (Tab{ID: "w1:t1", Title: "agents", Workspace: "w1", Active: true}) {
+	if !sameTab(tabs[0], Tab{ID: "w1:t1", Title: "agents", Workspace: "w1", Active: true}) {
 		t.Errorf("tab 0 = %+v", tabs[0])
 	}
-	if tabs[1] != (Tab{ID: "w1:t2", Title: "logs", Workspace: "w1", Active: false}) {
+	if !sameTab(tabs[1], Tab{ID: "w1:t2", Title: "logs", Workspace: "w1", Active: false}) {
 		t.Errorf("tab 1 = %+v", tabs[1])
 	}
 	if got := herdrTabsParse([]byte("not json")); got != nil {
@@ -353,10 +361,10 @@ func TestZellijTabsParse(t *testing.T) {
 	if len(tabs) != 2 {
 		t.Fatalf("tabs = %+v, want 2", tabs)
 	}
-	if tabs[0] != (Tab{ID: "0", Title: "Tab #1"}) {
+	if !sameTab(tabs[0], Tab{ID: "0", Title: "Tab #1"}) {
 		t.Errorf("tab 0 = %+v", tabs[0])
 	}
-	if tabs[1] != (Tab{ID: "1", Title: "editor", Active: true}) {
+	if !sameTab(tabs[1], Tab{ID: "1", Title: "editor", Active: true}) {
 		t.Errorf("tab 1 = %+v", tabs[1])
 	}
 	// Older zellij wraps the array in {"panes":[…]}; both read.
