@@ -166,7 +166,7 @@ class _TerminalGestureHandlerState extends State<TerminalGestureHandler> {
   }
 
   void onLongPressMoveUpdate(LongPressMoveUpdateDetails details) {
-    renderTerminal.selectWord(
+    renderTerminal.extendWordSelection(
       _lastLongPressStartDetails!.localPosition,
       details.localPosition,
     );

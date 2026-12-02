@@ -445,68 +445,88 @@ class RenderTerminal extends RenderBox with RelayoutWhenSystemFontsChangeMixin {
     return Rect.fromPoints(topLeft, bottomRight);
   }
 
-  List<BufferSegment>? _selectionSegments() {
-    final selection = _controller.selection;
-    if (selection == null) {
-      return null;
-    }
-    final lineCount = _terminal.buffer.lines.length;
-    final segments = selection.normalized
-        .toSegments()
-        .where((segment) => segment.line < lineCount)
-        .toList();
-    return segments.isEmpty ? null : segments;
-  }
-
   Offset? get selectionStartHandleOffset {
-    final segments = _selectionSegments();
-    if (segments == null) {
+    final base = _controller.selectionBaseOffset;
+    if (base == null) {
       return null;
     }
-    final segment = segments.first;
-    final local = getOffset(CellOffset(segment.start ?? 0, segment.line));
-    return localToGlobal(local.translate(0, _painter.cellSize.height));
+    return _handleOffsetFor(base);
   }
 
   Offset? get selectionEndHandleOffset {
-    final segments = _selectionSegments();
-    if (segments == null) {
+    final extent = _controller.selectionExtentOffset;
+    if (extent == null) {
       return null;
     }
-    final segment = segments.last;
-    final local = getOffset(
-      CellOffset(segment.end ?? _terminal.viewWidth, segment.line),
-    );
+    return _handleOffsetFor(extent);
+  }
+
+  /// The handle anchor sits just below the anchor cell's line, so it clears the
+  /// selection highlight.
+  Offset _handleOffsetFor(CellOffset cell) {
+    final line = cell.y.clamp(0, _terminal.buffer.lines.length - 1);
+    final column = cell.x.clamp(0, _terminal.viewWidth);
+    final local = getOffset(CellOffset(column, line));
     return localToGlobal(local.translate(0, _painter.cellSize.height));
   }
 
-  void updateSelectionStart(Offset globalPosition) {
-    final selection = _controller.selection?.normalized;
-    if (selection == null) {
+  /// Extends the long-press word pick at [from] to the cell under [to].
+  ///
+  /// The word at [from] stays one endpoint — word snapping only decides the
+  /// initial pick — while the opposite endpoint tracks the finger's cell at
+  /// character granularity, so the range always follows the finger. This is the
+  /// path a touch drag takes right after a long press selects a word.
+  void extendWordSelection(Offset from, Offset to) {
+    final boundary = _terminal.buffer.getWordBoundary(getCellOffset(from));
+    if (boundary == null) {
       return;
     }
-    final cell = getCellOffset(globalToLocal(globalPosition));
-    if (cell.isAfterOrSame(selection.end)) {
-      return;
+    final cell = getCellOffset(to);
+    final CellOffset base;
+    final CellOffset extent;
+    if (cell.isBefore(boundary.begin)) {
+      base = cell;
+      extent = boundary.end;
+    } else if (cell.isAfter(boundary.end)) {
+      base = boundary.begin;
+      extent = CellOffset(cell.x + 1, cell.y);
+    } else {
+      base = boundary.begin;
+      extent = boundary.end;
     }
     _controller.setSelection(
-      _terminal.buffer.createAnchorFromOffset(cell),
-      _terminal.buffer.createAnchorFromOffset(selection.end),
+      _terminal.buffer.createAnchorFromOffset(base),
+      _terminal.buffer.createAnchorFromOffset(extent),
     );
   }
 
+  /// Extends the selection's base endpoint to the cell under [globalPosition],
+  /// keeping the extent fixed. The drag is always honored — even when it moves
+  /// the endpoint past the opposite one — so the range tracks the finger.
+  void updateSelectionStart(Offset globalPosition) {
+    final extent = _controller.selectionExtentOffset;
+    if (extent == null) {
+      return;
+    }
+    final cell = getCellOffset(globalToLocal(globalPosition));
+    _controller.setSelection(
+      _terminal.buffer.createAnchorFromOffset(cell),
+      _terminal.buffer.createAnchorFromOffset(extent),
+    );
+  }
+
+  /// Extends the selection's extent endpoint to the cell under
+  /// [globalPosition], keeping the base fixed. The extent anchor is exclusive,
+  /// so the cell to its right is selected.
   void updateSelectionEnd(Offset globalPosition) {
-    final selection = _controller.selection?.normalized;
-    if (selection == null) {
+    final base = _controller.selectionBaseOffset;
+    if (base == null) {
       return;
     }
     final raw = getCellOffset(globalToLocal(globalPosition));
     final cell = CellOffset(raw.x + 1, raw.y);
-    if (cell.isBeforeOrSame(selection.begin)) {
-      return;
-    }
     _controller.setSelection(
-      _terminal.buffer.createAnchorFromOffset(selection.begin),
+      _terminal.buffer.createAnchorFromOffset(base),
       _terminal.buffer.createAnchorFromOffset(cell),
     );
   }
