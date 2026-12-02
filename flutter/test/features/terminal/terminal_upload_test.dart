@@ -490,4 +490,56 @@ void main() {
       await tester.pump(const Duration(milliseconds: 300));
     });
   });
+
+  group('TerminalUploadSheet bottom safe area', () {
+    testWidgets('the action row clears the home indicator', (tester) async {
+      // A Face ID iPhone reserves a 34pt bottom inset; at a 1:1 ratio the
+      // physical padding is the logical 34 the sheet sees.
+      tester.view.devicePixelRatio = 1.0;
+      tester.view.physicalSize = const Size(800, 600);
+      tester.view.padding = const FakeViewPadding(bottom: 34);
+      addTearDown(tester.view.reset);
+
+      final controller = TerminalUploadController(
+        host: buildHost('h1'),
+        repository: FakeSftpRepository(
+          FakeSftpSession(home: '/home/u', tree: {'/home/u': []}),
+        ),
+        manifest: InMemoryUploadManifest(),
+        now: () => fixedNow,
+      );
+      addTearDown(controller.dispose);
+      controller.prepare([_file('my shot.png', [1, 2])]);
+
+      await tester.pumpWidget(
+        MaterialApp(
+          home: Scaffold(
+            body: Builder(
+              builder: (context) => Center(
+                child: TextButton(
+                  onPressed: () => showTerminalUploadSheet(
+                    context: context,
+                    controller: controller,
+                    onInsert: (_) {},
+                  ),
+                  child: const Text('open'),
+                ),
+              ),
+            ),
+          ),
+        ),
+      );
+      await tester.tap(find.text('open'));
+      await tester.pumpAndSettle();
+
+      expect(find.byType(TerminalUploadSheet), findsOneWidget);
+      final upload = tester.getRect(
+        find.widgetWithText(FilledButton, 'Upload'),
+      );
+      final bottom =
+          tester.view.physicalSize.height / tester.view.devicePixelRatio;
+      // The 34pt strip plus the sheet's own 16pt padding.
+      expect(bottom - upload.bottom, greaterThanOrEqualTo(34 + 16));
+    });
+  });
 }

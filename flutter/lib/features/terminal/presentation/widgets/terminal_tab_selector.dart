@@ -372,44 +372,49 @@ class _HarnessPickerSheet extends StatelessWidget {
   Widget build(BuildContext context) {
     final foreground = palette.foregroundFor(brightness);
     final muted = palette.mutedForegroundFor(brightness);
-    return SingleChildScrollView(
-      child: Column(
-        mainAxisSize: MainAxisSize.min,
-        crossAxisAlignment: CrossAxisAlignment.stretch,
-        children: [
-          Padding(
-            padding: const EdgeInsets.fromLTRB(20, 0, 20, 4),
-            child: Text(
-              'New tab',
-              style: TextStyle(
-                color: foreground,
-                fontSize: 15,
-                fontWeight: FontWeight.w800,
-              ),
-            ),
-          ),
-          for (final choice in terminalNewTabHarnesses)
-            ListTile(
-              key: terminalNewTabHarnessKey(choice.harness),
-              leading: Icon(
-                choice.harness.isEmpty
-                    ? Icons.terminal_rounded
-                    : Icons.smart_toy_outlined,
-                size: 20,
-                color: choice.harness.isEmpty ? muted : foreground,
-              ),
-              title: Text(
-                choice.label,
+    // The modal sheet's surface bleeds behind the home indicator, so the
+    // content insets its own bottom to keep the last harness clear of it.
+    return SafeArea(
+      top: false,
+      child: SingleChildScrollView(
+        child: Column(
+          mainAxisSize: MainAxisSize.min,
+          crossAxisAlignment: CrossAxisAlignment.stretch,
+          children: [
+            Padding(
+              padding: const EdgeInsets.fromLTRB(20, 0, 20, 4),
+              child: Text(
+                'New tab',
                 style: TextStyle(
                   color: foreground,
-                  fontSize: 14,
-                  fontWeight: FontWeight.w600,
+                  fontSize: 15,
+                  fontWeight: FontWeight.w800,
                 ),
               ),
-              onTap: () => Navigator.of(context).pop(choice.harness),
             ),
-          const SizedBox(height: 8),
-        ],
+            for (final choice in terminalNewTabHarnesses)
+              ListTile(
+                key: terminalNewTabHarnessKey(choice.harness),
+                leading: Icon(
+                  choice.harness.isEmpty
+                      ? Icons.terminal_rounded
+                      : Icons.smart_toy_outlined,
+                  size: 20,
+                  color: choice.harness.isEmpty ? muted : foreground,
+                ),
+                title: Text(
+                  choice.label,
+                  style: TextStyle(
+                    color: foreground,
+                    fontSize: 14,
+                    fontWeight: FontWeight.w600,
+                  ),
+                ),
+                onTap: () => Navigator.of(context).pop(choice.harness),
+              ),
+            const SizedBox(height: 12),
+          ],
+        ),
       ),
     );
   }
@@ -488,7 +493,19 @@ class TerminalTabSelectorSheet extends StatelessWidget {
                       )
                     : ListView(
                         shrinkWrap: true,
-                        padding: const EdgeInsets.symmetric(horizontal: 12),
+                        // A grouped list has no footer, so its last row must
+                        // clear the home indicator itself; the flat list's
+                        // footer already carries that inset. An explicit
+                        // padding disables ListView's automatic
+                        // MediaQuery.padding bottom, so add it back here.
+                        padding: EdgeInsets.fromLTRB(
+                          12,
+                          0,
+                          12,
+                          grouped
+                              ? 12 + MediaQuery.paddingOf(context).bottom
+                              : 0,
+                        ),
                         children: [
                           for (final group in groups) ...[
                             if (grouped)
