@@ -35,15 +35,18 @@ type RelayPeer struct {
 }
 
 // relayAnchors is the proximity data a pick ranks a relay against: the
-// caller's and the target's addresses and observed public IPs, and both
+// caller's and the target's addresses and observed public IPs, whether either
+// side has a server-reflexive (cone NAT) candidate of its own, and both
 // sides' edge regions.
 type relayAnchors struct {
-	aAddrs  []netip.Addr // the caller's addresses (observed IP + candidates)
-	aPublic string       // the caller's observed public IP ("" = unknown)
-	aRegion string       // the caller's edge region ("" = none)
-	bAddrs  []netip.Addr // the target's addresses (observed IP + candidates)
-	bPublic string       // the target's observed public IP ("" = unknown)
-	bRegion string       // the target's edge region ("" = none)
+	aAddrs    []netip.Addr // the caller's addresses (observed IP + candidates)
+	aPublic   string       // the caller's observed public IP ("" = unknown)
+	aRegion   string       // the caller's edge region ("" = none)
+	aHasSrflx bool         // the caller has a server-reflexive (cone NAT) candidate
+	bAddrs    []netip.Addr // the target's addresses (observed IP + candidates)
+	bPublic   string       // the target's observed public IP ("" = unknown)
+	bRegion   string       // the target's edge region ("" = none)
+	bHasSrflx bool         // the target has a server-reflexive (cone NAT) candidate
 }
 
 // PickRelays returns up to max in-room nodes that can serve as a peer relay
@@ -64,12 +67,18 @@ func (m *Mesh) PickRelays(roomID, callerKey, targetKey, callerIP string, callerC
 		return nil
 	}
 	peers := m.nodes.peers(roomID)
-	an := relayAnchors{aPublic: cleanPublicIP(callerIP), aAddrs: hostAddrs(callerIP, callerCands), aRegion: m.region}
+	an := relayAnchors{
+		aPublic:   cleanPublicIP(callerIP),
+		aAddrs:    hostAddrs(callerIP, callerCands),
+		aRegion:   m.region,
+		aHasSrflx: hasSrflx(callerCands),
+	}
 	for i := range peers {
 		if peers[i].Key == targetKey {
 			an.bPublic = peers[i].PublicIP
 			an.bRegion = peers[i].Region
 			an.bAddrs = hostAddrs(peers[i].PublicIP, peers[i].Candidates)
+			an.bHasSrflx = hasSrflx(peers[i].Candidates)
 			break
 		}
 	}
@@ -88,10 +97,15 @@ func (m *Mesh) PickRelays(roomID, callerKey, targetKey, callerIP string, callerC
 // pickRelays filters and ranks the room's peers into a peer-relay pick. It is
 // pure (no I/O), so the policy is unit-tested directly.
 //
-// Filter: has the relay kind, is neither the caller nor the target, and is
-// reachable at all — it has an srflx candidate, or it shares a LAN subnet or
-// observed public IP with the caller or the target (a symmetric node that can
-// only be relayed to co-located peers).
+// Filter: has the relay kind, is neither the caller nor the target, and both
+// legs can reach it — the caller -> R leg and the target -> R leg each need R
+// reachable: R has an srflx candidate AND that leg has a srflx candidate of its
+// own (cone NAT punches through R's NAT), or R is co-located with that leg
+// (same observed public IP or private LAN subnet), or R sits on a direct public
+// IP. A symmetric-NAT leg (no srflx) cannot punch a cone-NAT relay, so a relay
+// either side cannot reach is never offered: the caller then reports "no peer
+// relay available" in one round trip instead of stalling on an unreachable
+// relay.
 //
 // Rank (priority tiers, not hard filters):
 //  1. co-located with the caller or target (same LAN subnet or public IP)
@@ -119,10 +133,14 @@ func pickRelays(peers []relayPeer, callerKey, targetKey string, an relayAnchors,
 			continue
 		}
 		addrs := hostAddrs(p.PublicIP, p.Candidates)
-		coLocated := (an.aPublic != "" && p.PublicIP == an.aPublic) ||
-			(an.bPublic != "" && p.PublicIP == an.bPublic) ||
-			lanAny(addrs, an.aAddrs) || lanAny(addrs, an.bAddrs)
-		if !hasSrflx(p.Candidates) && !coLocated {
+		coLocatedA := (an.aPublic != "" && p.PublicIP == an.aPublic) || lanAny(addrs, an.aAddrs)
+		coLocatedB := (an.bPublic != "" && p.PublicIP == an.bPublic) || lanAny(addrs, an.bAddrs)
+		coLocated := coLocatedA || coLocatedB
+		pub := directPublic(p)
+		rHasSrflx := hasSrflx(p.Candidates)
+		aReaches := coLocatedA || pub || (an.aHasSrflx && rHasSrflx)
+		bReaches := coLocatedB || pub || (an.bHasSrflx && rHasSrflx)
+		if !aReaches || !bReaches {
 			continue
 		}
 		var tier int

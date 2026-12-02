@@ -37,17 +37,21 @@ func samePick(got []relayPeer, want ...string) bool {
 // relay kind, and ranks the rest: co-located (LAN or shared public IP) first,
 // then a direct public IP node, then the target's region, then the rest; ties
 // break by platform (linux first) and by longer uptime. It returns at most max.
+// Both endpoints are cone-capable here (they each have an srflx candidate), so
+// every relay with an srflx candidate is reachable by both legs.
 func TestPickRelays(t *testing.T) {
 	relayKind := []string{proto.StreamSSH, proto.StreamRelay}
 	now := time.Date(2026, 1, 1, 0, 0, 0, 0, time.UTC)
 	t1, t2, t3 := now, now.Add(time.Minute), now.Add(2*time.Minute)
 
 	an := relayAnchors{
-		aPublic: "198.51.100.1",
-		aAddrs:  hostAddrs("198.51.100.1", []proto.Candidate{cand("host", "192.168.1.10", 1)}),
-		bPublic: "203.0.113.9",
-		bAddrs:  hostAddrs("203.0.113.9", []proto.Candidate{cand("host", "10.0.0.5", 1)}),
-		bRegion: "fra",
+		aPublic:   "198.51.100.1",
+		aAddrs:    hostAddrs("198.51.100.1", []proto.Candidate{cand("host", "192.168.1.10", 1)}),
+		aHasSrflx: true,
+		bPublic:   "203.0.113.9",
+		bAddrs:    hostAddrs("203.0.113.9", []proto.Candidate{cand("host", "10.0.0.5", 1)}),
+		bRegion:   "fra",
+		bHasSrflx: true,
 	}
 	peers := []relayPeer{
 		{Key: "a", Kinds: relayKind, Candidates: []proto.Candidate{cand("srflx", "192.0.2.1", 1)}},
@@ -160,8 +164,9 @@ func TestPickRelaysRegionAffinityTier3(t *testing.T) {
 	relayKind := []string{proto.StreamSSH, proto.StreamRelay}
 	now := time.Date(2026, 1, 1, 0, 0, 0, 0, time.UTC)
 	// The target's region differs from the caller's: the caller's own region
-	// must still be enough to lift a relay above the rest.
-	an := relayAnchors{aRegion: "nrt", bRegion: "sin"}
+	// must still be enough to lift a relay above the rest. Both endpoints are
+	// cone-capable, so a srflx-only relay is reachable by both legs.
+	an := relayAnchors{aRegion: "nrt", bRegion: "sin", aHasSrflx: true, bHasSrflx: true}
 	peers := []relayPeer{
 		// A linux node in a third region, older: it loses on neither platform
 		// rank nor uptime, only on region.
@@ -208,11 +213,137 @@ func TestMeshPickRelays(t *testing.T) {
 
 	waitOnline(t, f.m, f.room, 4)
 
-	got := f.m.PickRelays(f.room, f.cpu, f.gpu, "", nil, 2)
+	// The caller presents its own srflx candidate (cone NAT), so it can punch
+	// the cone-NAT relay and the relay is offered.
+	callerCands := []proto.Candidate{{Type: "srflx", Host: "198.51.100.1", Port: 40001}}
+	got := f.m.PickRelays(f.room, f.cpu, f.gpu, "198.51.100.1", callerCands, 2)
 	if len(got) != 1 || got[0].Key != relayKey || got[0].Name != "relay" {
 		t.Fatalf("PickRelays = %+v; want only the relay node", got)
 	}
 	if got[0].HostKey != "ssh-ed25519 AAAARelay" || len(got[0].Candidates) != 1 {
 		t.Fatalf("offer = %+v; want the relay's host key and candidates", got[0])
+	}
+
+	// A symmetric caller (no srflx of its own) cannot punch a cone-NAT relay:
+	// the pick must be empty so the caller reports "no peer relay available"
+	// instead of stalling on an unreachable relay.
+	if got := f.m.PickRelays(f.room, f.cpu, f.gpu, "198.51.100.1", nil, 2); len(got) != 0 {
+		t.Fatalf("a symmetric caller was offered a cone-NAT relay: %+v", got)
+	}
+}
+
+// TestPickRelaysLegReachability pins the both-legs reachability filter: a peer
+// relay R is offered only when BOTH the caller -> R and the target -> R legs
+// can reach it. A leg reaches R when R is co-located with it (same observed
+// public IP or private LAN subnet), R sits on a direct public IP, or both that
+// leg and R have an srflx candidate (the cone-to-cone hole punch). A leg
+// without srflx (symmetric NAT) therefore drops every cone-NAT R it is not
+// co-located with — the case that made the server signal an unreachable relay
+// and stall the caller for seconds.
+func TestPickRelaysLegReachability(t *testing.T) {
+	relayKind := []string{proto.StreamSSH, proto.StreamRelay}
+	now := time.Date(2026, 1, 1, 0, 0, 0, 0, time.UTC)
+	t1, t2, t3 := now, now.Add(time.Minute), now.Add(2*time.Minute)
+
+	// A cone-NAT relay: srflx only, no host candidate that matches it (so it is
+	// not a direct public IP node).
+	coneNat := relayPeer{Key: "coneNat", Kinds: relayKind, Platform: "linux/amd64", Since: t3,
+		Candidates: []proto.Candidate{cand("srflx", "192.0.2.10", 1)}}
+	// A direct public IP relay: one of its host candidates IS its srflx IP.
+	public := relayPeer{Key: "public", Kinds: relayKind, Platform: "linux/amd64", Since: t3,
+		Candidates: []proto.Candidate{cand("host", "203.0.113.77", 6), cand("srflx", "203.0.113.77", 6)}}
+	// Co-located with the caller by observed public IP, and cone-capable itself
+	// (srflx), so a cone target can punch it.
+	coA := relayPeer{Key: "coA", Kinds: relayKind, PublicIP: "198.51.100.1", Platform: "linux/amd64", Since: t1,
+		Candidates: []proto.Candidate{cand("host", "192.168.1.77", 7), cand("srflx", "198.51.100.1", 7)}}
+	// Co-located with the caller by LAN subnet, host candidate only.
+	lanA := relayPeer{Key: "lanA", Kinds: relayKind, Platform: "linux/amd64", Since: t1,
+		Candidates: []proto.Candidate{cand("host", "192.168.1.78", 8)}}
+	// Co-located with the target by observed public IP, cone-capable itself.
+	coB := relayPeer{Key: "coB", Kinds: relayKind, PublicIP: "203.0.113.9", Platform: "linux/amd64", Since: t1,
+		Candidates: []proto.Candidate{cand("host", "10.0.0.78", 9), cand("srflx", "203.0.113.9", 9)}}
+	// Co-located with the target by observed public IP but NOT cone-capable: a
+	// cone caller cannot punch it (its only addresses are R's private ones).
+	coBNoSrflx := relayPeer{Key: "coBNoSrflx", Kinds: relayKind, PublicIP: "203.0.113.9", Platform: "linux/amd64", Since: t2,
+		Candidates: []proto.Candidate{cand("host", "10.0.0.79", 10)}}
+	// Co-located with the target's LAN subnet only.
+	lanB := relayPeer{Key: "lanB", Kinds: relayKind, Platform: "linux/amd64", Since: t2,
+		Candidates: []proto.Candidate{cand("host", "10.0.0.80", 11)}}
+
+	// A symmetric caller: it has no srflx of its own. Its LAN and observed
+	// public IP anchors are still known.
+	anASymConeB := relayAnchors{
+		aPublic: "198.51.100.1", aAddrs: hostAddrs("198.51.100.1", []proto.Candidate{cand("host", "192.168.1.10", 1)}),
+		bPublic: "203.0.113.9", bAddrs: hostAddrs("203.0.113.9", []proto.Candidate{cand("host", "10.0.0.5", 1)}),
+		bHasSrflx: true,
+	}
+	// The mirror: a cone caller, a symmetric target.
+	anAConeBSym := relayAnchors{
+		aPublic: "198.51.100.1", aAddrs: hostAddrs("198.51.100.1", []proto.Candidate{cand("host", "192.168.1.10", 1)}),
+		aHasSrflx: true,
+		bPublic:   "203.0.113.9", bAddrs: hostAddrs("203.0.113.9", []proto.Candidate{cand("host", "10.0.0.5", 1)}),
+	}
+	// Both symmetric; the caller and the target are on different LAN subnets,
+	// so only a relay on BOTH subnets is co-located with both legs.
+	anBothSym := relayAnchors{
+		aPublic: "198.51.100.1", aAddrs: hostAddrs("198.51.100.1", []proto.Candidate{cand("host", "192.168.1.10", 1)}),
+		bPublic: "203.0.113.9", bAddrs: hostAddrs("203.0.113.9", []proto.Candidate{cand("host", "10.0.0.5", 1)}),
+	}
+	// Both cone-capable.
+	anBothCone := relayAnchors{
+		aPublic: "198.51.100.1", aAddrs: hostAddrs("198.51.100.1", []proto.Candidate{cand("host", "192.168.1.10", 1)}),
+		aHasSrflx: true,
+		bPublic:   "203.0.113.9", bAddrs: hostAddrs("203.0.113.9", []proto.Candidate{cand("host", "10.0.0.5", 1)}),
+		bHasSrflx: true,
+	}
+
+	cases := []struct {
+		name  string
+		an    relayAnchors
+		peers []relayPeer
+		want  []string
+	}{
+		{
+			// engineer-tunn-sh -> laptop/tinybox in prod: the caller cannot
+			// punch a cone-NAT relay, so only a relay it can reach survives.
+			name:  "symmetric caller, cone target",
+			an:    anASymConeB,
+			peers: []relayPeer{coneNat, public, coA, lanB, coBNoSrflx},
+			want:  []string{"coA", "public"},
+		},
+		{
+			// laptop/tinybox -> engineer-tunn-sh in prod: the cone caller can
+			// reach a cone relay, but the symmetric target cannot.
+			name:  "cone caller, symmetric target",
+			an:    anAConeBSym,
+			peers: []relayPeer{coneNat, public, coB, lanA, coBNoSrflx},
+			want:  []string{"coB", "public"},
+		},
+		{
+			// Both symmetric: only a direct public relay or one co-located with
+			// BOTH legs is reachable (lanAOnly shares just the caller's subnet,
+			// lanBOnly just the target's).
+			name: "both symmetric",
+			an:   anBothSym,
+			peers: []relayPeer{coneNat, public, lanA, lanB,
+				{Key: "lanBoth", Kinds: relayKind, Platform: "linux/amd64", Since: t2,
+					Candidates: []proto.Candidate{cand("host", "192.168.1.77", 12), cand("host", "10.0.0.77", 12)}}},
+			want: []string{"lanBoth", "public"},
+		},
+		{
+			// Both cone-capable: the existing ranking and filtering stand.
+			name:  "both cone",
+			an:    anBothCone,
+			peers: []relayPeer{coneNat, public, coA, lanB},
+			want:  []string{"coA", "public", "coneNat"},
+		},
+	}
+	for _, c := range cases {
+		t.Run(c.name, func(t *testing.T) {
+			got := pickRelays(c.peers, "", "", c.an, 10)
+			if !samePick(got, c.want...) {
+				t.Fatalf("pick = %v; want %v", pickKeys(got), c.want)
+			}
+		})
 	}
 }
