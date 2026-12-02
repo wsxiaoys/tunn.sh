@@ -1,7 +1,6 @@
 import 'package:conduit/core/theme/app_palette.dart';
 import 'package:conduit/core/theme/terminal_appearance.dart';
 import 'package:conduit/core/theme/theme_preferences_repository.dart';
-import 'package:conduit/features/snippets/domain/terminal_snippet.dart';
 import 'package:flutter/material.dart';
 
 class ThemeController extends ChangeNotifier {
@@ -14,7 +13,6 @@ class ThemeController extends ChangeNotifier {
   TerminalFontOption _terminalFont = TerminalFontOption.atkynsonNerdFont;
   double _terminalFontSize = terminalFontSizeDefault;
   List<TerminalKeyboardRow> _terminalKeyboardRows = defaultTerminalKeyboardRows;
-  List<TerminalSnippet> _terminalSnippets = const [];
   bool _terminalMouseInput = true;
   TerminalEnterSequence _terminalEnterSequence = TerminalEnterSequence.cr;
 
@@ -24,8 +22,6 @@ class ThemeController extends ChangeNotifier {
   double get terminalFontSize => _terminalFontSize;
   List<TerminalKeyboardRow> get terminalKeyboardRows =>
       List.unmodifiable(_terminalKeyboardRows);
-  List<TerminalSnippet> get terminalSnippets =>
-      List.unmodifiable(_terminalSnippets);
   bool get terminalMouseInput => _terminalMouseInput;
   TerminalEnterSequence get terminalEnterSequence => _terminalEnterSequence;
 
@@ -36,7 +32,6 @@ class ThemeController extends ChangeNotifier {
     _terminalFont = preferences.terminalFont;
     _terminalFontSize = preferences.terminalFontSize;
     _terminalKeyboardRows = List.of(preferences.terminalKeyboardRows);
-    _terminalSnippets = List.of(preferences.terminalSnippets);
     _terminalMouseInput = preferences.terminalMouseInput;
     _terminalEnterSequence = preferences.terminalEnterSequence;
     notifyListeners();
@@ -117,23 +112,6 @@ class ThemeController extends ChangeNotifier {
     return setTerminalKeyboardRows(defaultTerminalKeyboardRows);
   }
 
-  Future<void> setTerminalSnippets(List<TerminalSnippet> snippets) async {
-    final seen = <String>{};
-    final normalized = <TerminalSnippet>[];
-    for (final snippet in snippets) {
-      if (!snippet.isValid || !seen.add(snippet.id)) {
-        continue;
-      }
-      normalized.add(snippet);
-    }
-    if (_listEquals(_terminalSnippets, normalized)) {
-      return;
-    }
-    _terminalSnippets = List.of(normalized);
-    notifyListeners();
-    await _save();
-  }
-
   Future<void> setTerminalMouseInput(bool enabled) async {
     if (_terminalMouseInput == enabled) {
       return;
@@ -160,7 +138,6 @@ class ThemeController extends ChangeNotifier {
         terminalFont: _terminalFont,
         terminalFontSize: _terminalFontSize,
         terminalKeyboardRows: _terminalKeyboardRows,
-        terminalSnippets: _terminalSnippets,
         terminalMouseInput: _terminalMouseInput,
         terminalEnterSequence: _terminalEnterSequence,
       ),

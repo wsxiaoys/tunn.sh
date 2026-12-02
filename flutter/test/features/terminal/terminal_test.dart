@@ -5,7 +5,6 @@ import 'package:conduit/core/storage/local_kv_store.dart';
 import 'package:conduit/core/theme/app_palette.dart';
 import 'package:conduit/core/theme/terminal_appearance.dart';
 import 'package:conduit/features/room/domain/room_target.dart';
-import 'package:conduit/features/snippets/domain/terminal_snippet.dart';
 import 'package:conduit/features/terminal/data/secure_host_key_verifier.dart';
 import 'package:conduit/features/terminal/data/ssh_client_factory.dart';
 import 'package:conduit/features/terminal/domain/host_key_prompt.dart';
@@ -342,45 +341,6 @@ void main() {
       expect(controller.sentControlKeys, [TerminalKey.keyA]);
     });
 
-    testWidgets('the tools menu sends a global snippet', (tester) async {
-      final sent = <TerminalSnippet>[];
-
-      await tester.pumpWidget(
-        MaterialApp(
-          home: Scaffold(
-            appBar: AppBar(
-              actions: [
-                TerminalToolsMenu(
-                  palette: AppPalette.catppuccin,
-                  brightness: Brightness.dark,
-                  snippets: const [
-                    TerminalSnippet(
-                      id: 'global-snippet',
-                      label: 'Global ls',
-                      text: 'ls -la',
-                      submit: false,
-                    ),
-                  ],
-                  onSendSnippet: sent.add,
-                ),
-              ],
-            ),
-          ),
-        ),
-      );
-
-      await tester.tap(find.byKey(terminalToolsMenuKey));
-      await tester.pumpAndSettle();
-      // No upload callback: the entry is left out.
-      expect(find.text('Upload'), findsNothing);
-      expect(find.text('Fullscreen'), findsNothing);
-      await tester.tap(find.text('Snippets'));
-      await tester.pumpAndSettle();
-      await tester.tap(find.text('Global ls'));
-      await tester.pumpAndSettle();
-      expect(sent.map((snippet) => snippet.text), ['ls -la']);
-    });
-
     testWidgets('the tools menu shows Upload when an upload callback is set', (
       tester,
     ) async {
@@ -392,8 +352,6 @@ void main() {
                 TerminalToolsMenu(
                   palette: AppPalette.catppuccin,
                   brightness: Brightness.dark,
-                  snippets: const [],
-                  onSendSnippet: (_) {},
                   onUpload: () {},
                 ),
               ],

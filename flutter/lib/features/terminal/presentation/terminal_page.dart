@@ -8,7 +8,6 @@ import 'package:conduit/features/sftp/domain/sftp_repository.dart';
 import 'package:conduit/features/sftp/domain/sftp_upload_file.dart'
     show SftpUploadFile;
 import 'package:conduit/features/sftp/domain/upload_manifest.dart';
-import 'package:conduit/features/snippets/domain/terminal_snippet.dart';
 import 'package:conduit/features/terminal/domain/terminal_url_extractor.dart';
 import 'package:conduit/features/terminal/presentation/terminal_keyboard_bar.dart';
 import 'package:conduit/features/terminal/presentation/terminal_session_controller.dart';
@@ -248,17 +247,6 @@ class _TerminalPageState extends State<TerminalPage> {
     _focusTerminalIfDirect();
   }
 
-  void _sendSnippet(
-    TerminalSessionController session,
-    TerminalSnippet snippet,
-  ) {
-    final text = snippet.submit ? '${snippet.text}\r' : snippet.text;
-    if (text.isNotEmpty) {
-      session.sendText(text);
-    }
-    _focusTerminalIfDirect();
-  }
-
   Widget _buildToolsMenu(
     TerminalSessionController session,
     AppPalette palette,
@@ -267,8 +255,6 @@ class _TerminalPageState extends State<TerminalPage> {
     return TerminalToolsMenu(
       palette: palette,
       brightness: brightness,
-      snippets: widget.themeController.terminalSnippets,
-      onSendSnippet: (snippet) => _sendSnippet(session, snippet),
       onUpload: () => unawaited(_openUploadFlow(session)),
     );
   }
