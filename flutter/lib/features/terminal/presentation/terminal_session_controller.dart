@@ -40,7 +40,7 @@ class TerminalSessionController extends ChangeNotifier {
     this.reconnectInitialDelay = const Duration(seconds: 1),
     this.reconnectMaxDelay = const Duration(seconds: 15),
     this.maxAutoReconnectAttempts = 6,
-    this.openingViewTimeout = const Duration(milliseconds: 400),
+    this.openingViewTimeout = const Duration(seconds: 2),
     this.defaultView = DefaultView.chat,
     TerminalEnterSequence enterSequence = TerminalEnterSequence.cr,
   }) : keyboard = TerminalKeyboardController(defaultInputHandler),
@@ -78,8 +78,11 @@ class TerminalSessionController extends ChangeNotifier {
   /// Maximum consecutive automatic reconnect attempts after an unexpected drop.
   final int maxAutoReconnectAttempts;
 
-  /// How long the opening view may stay undecided while waiting for the first
-  /// state poll — the loading state the terminal shows meanwhile.
+  /// How long the opening view may stay undecided **after the session is
+  /// connected** while waiting for the first state poll — the loading state the
+  /// terminal shows meanwhile. It is armed once the SSH handshake is behind us,
+  /// so a slow connect (STUN/relay/`dartssh2` KEX) does not eat the window and
+  /// drop a chat-first session into the terminal.
   final Duration openingViewTimeout;
 
   /// Which view this session opens in, from the Appearance sheet's "Default
@@ -535,9 +538,9 @@ class TerminalSessionController extends ChangeNotifier {
     _outputFilter.reset();
     _status = TerminalConnectionStatus.connecting;
     // The opening view stays undecided through the connect: the terminal shows
-    // its loading state until the first state poll says whether the focused tab
-    // runs an agent (or this timeout runs out).
-    _startOpeningViewTimeout();
+    // its loading state until the session is up and the first state poll says
+    // whether the focused tab runs an agent. Its timeout is armed only once the
+    // handshake succeeds, so a slow connect cannot settle it early.
     if (!_silentReconnect) {
       terminal.write('Connecting to ${host.endpoint}...\r\n');
     }
@@ -611,10 +614,16 @@ class TerminalSessionController extends ChangeNotifier {
       _cancelAutoReconnect();
       notifyListeners();
       _startStatusPolling();
-      if (_aux == null) {
-        // The session cannot report state, so no harness will ever arrive:
-        // waiting for one would only hold the loading state for nothing.
+      if (_aux == null || defaultView == DefaultView.terminal) {
+        // Nothing to wait for: without [SshSessionAux] no harness will ever
+        // arrive, and the Terminal preference never opens the Chat view, so
+        // holding the loading state would only delay the terminal.
         _resolveOpeningView();
+      } else {
+        // A state source exists and the Chat preference may open the Chat view:
+        // wait for the first state poll (or the timeout), armed now that the
+        // connect is behind us.
+        _startOpeningViewTimeout();
       }
     } on AppFailure catch (failure) {
       if (_disposed || generation != _connectionGeneration) {
