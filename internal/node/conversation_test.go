@@ -4,6 +4,7 @@ import (
 	"context"
 	"encoding/json"
 	"os"
+	"os/exec"
 	"path/filepath"
 	"strconv"
 	"strings"
@@ -203,9 +204,9 @@ func TestCodexResumeByID(t *testing.T) {
 	writeFile(t, filepath.Join(day, "rollout-2025-01-02T05-00-00-abc123.jsonl"),
 		`{"type":"session_meta","payload":{"id":"abc123","cwd":"/home/dev/src"}}`+"\n")
 
-	tr, ok := resolveCodex(home, paneProc{pid: 7, cwd: "/home/dev/src", argv: []string{"codex", "resume", "abc123"}})
-	if !ok || tr.sessionID != "abc123" || tr.harness != harnessCodex {
-		t.Fatalf("resolveCodex = %+v, ok %v", tr, ok)
+	tr, out := resolveCodex(home, paneProc{pid: 7, cwd: "/home/dev/src", argv: []string{"codex", "resume", "abc123"}})
+	if out != resolveFound || tr.sessionID != "abc123" || tr.harness != harnessCodex {
+		t.Fatalf("resolveCodex = %+v, out %v", tr, out)
 	}
 }
 
@@ -221,16 +222,16 @@ func TestResolveClaudePIDRegistry(t *testing.T) {
 	writeFile(t, filepath.Join(home, ".claude", "sessions", "1234.json"), `{"sessionId":"`+sid+`"}`)
 	want := writeFile(t, filepath.Join(home, ".claude", "projects", "-home-dev-src", sid+".jsonl"), claudeFixture)
 
-	tr, ok := resolveClaude(home, paneProc{pid: 1234, cwd: cwd})
-	if !ok || tr.path != want || tr.sessionID != sid {
-		t.Fatalf("resolveClaude = %+v, ok %v", tr, ok)
+	tr, out := resolveClaude(home, paneProc{pid: 1234, cwd: cwd})
+	if out != resolveFound || tr.path != want || tr.sessionID != sid {
+		t.Fatalf("resolveClaude = %+v, out %v", tr, out)
 	}
-	// The registry names a session whose transcript is not there: unavailable
-	// rather than a guess.
+	// The registry names a session whose transcript is not there yet: pending
+	// (a fresh session before its first turn), never a guess.
 	empty := t.TempDir()
 	writeFile(t, filepath.Join(empty, ".claude", "sessions", "9.json"), `{"sessionId":"nope"}`)
-	if _, ok := resolveClaude(empty, paneProc{pid: 9, cwd: cwd}); ok {
-		t.Fatal("resolveClaude bound a session with no transcript")
+	if _, out := resolveClaude(empty, paneProc{pid: 9, cwd: cwd}); out != resolvePending {
+		t.Fatalf("resolveClaude = %v, want pending for a not-yet-written transcript", out)
 	}
 }
 
@@ -241,13 +242,14 @@ func TestResolveClaudeResumeFlag(t *testing.T) {
 	withHome(t, home)
 	sid := "abcd-1234"
 	writeFile(t, filepath.Join(home, ".claude", "projects", "-home-dev-src", sid+".jsonl"), claudeFixture)
-	tr, ok := resolveClaude(home, paneProc{pid: 3, cwd: "/home/dev/src", argv: []string{"claude", "--resume", sid}})
-	if !ok || tr.sessionID != sid {
-		t.Fatalf("resolveClaude(--resume) = %+v, ok %v", tr, ok)
+	tr, out := resolveClaude(home, paneProc{pid: 3, cwd: "/home/dev/src", argv: []string{"claude", "--resume", sid}})
+	if out != resolveFound || tr.sessionID != sid {
+		t.Fatalf("resolveClaude(--resume) = %+v, out %v", tr, out)
 	}
-	// A session whose transcript is nowhere under projects/ is not bound.
-	if _, ok := resolveClaude(home, paneProc{pid: 3, cwd: "/home/dev/src", argv: []string{"claude", "--resume", "missing"}}); ok {
-		t.Fatal("resolveClaude bound a --resume id with no transcript")
+	// A session whose transcript is nowhere under projects/ is pending, not
+	// bound to a wrong file.
+	if _, out := resolveClaude(home, paneProc{pid: 3, cwd: "/home/dev/src", argv: []string{"claude", "--resume", "missing"}}); out != resolvePending {
+		t.Fatalf("resolveClaude = %v, want pending for a --resume id with no transcript", out)
 	}
 }
 
@@ -263,15 +265,20 @@ func TestResolvePiUniqueAndAmbiguous(t *testing.T) {
 	dir := filepath.Join(home, ".pi", "agent", "sessions", slug)
 	old := writeFile(t, filepath.Join(dir, "one.jsonl"), `{"role":"user","content":"hi"}`+"\n")
 
-	tr, ok := resolvePi(home, paneProc{pid: 11, cwd: "/home/dev/src", start: 0})
-	if !ok || tr.path != old || tr.sessionID != "one" {
-		t.Fatalf("resolvePi = %+v, ok %v", tr, ok)
+	tr, out := resolvePi(home, paneProc{pid: 11, cwd: "/home/dev/src", start: 0})
+	if out != resolveFound || tr.path != old || tr.sessionID != "one" {
+		t.Fatalf("resolvePi = %+v, out %v", tr, out)
 	}
 	// A second session that appeared at the same moment is ambiguity.
 	writeFile(t, filepath.Join(dir, "two.jsonl"), `{"role":"user","content":"hi"}`+"\n")
 	claimedSessions.m = map[string]claimedSession{}
-	if _, ok := resolvePi(home, paneProc{pid: 12, cwd: "/home/dev/src", start: 0}); ok {
-		t.Fatal("resolvePi guessed between two equally plausible sessions")
+	if _, out := resolvePi(home, paneProc{pid: 12, cwd: "/home/dev/src", start: 0}); out != resolveAmbiguous {
+		t.Fatalf("resolvePi = %v, want ambiguous between two equally plausible sessions", out)
+	}
+	// A directory with no session file yet is pending, not ambiguous.
+	withHome(t, t.TempDir())
+	if _, out := resolvePi(t.TempDir(), paneProc{pid: 13, cwd: "/home/dev/src", start: 0}); out != resolvePending {
+		t.Fatalf("resolvePi = %v, want pending with no session file", out)
 	}
 }
 
@@ -290,9 +297,9 @@ func TestResolveOpencodeReadsSQLite(t *testing.T) {
 		gotDB = args[len(args)-2]
 		return []byte(rows), nil
 	})
-	tr, ok := resolveOpencode(context.Background(), home, paneProc{pid: 5})
-	if !ok || tr.sessionID != "ses_1" || tr.harness != harnessOpencode {
-		t.Fatalf("resolveOpencode = %+v, ok %v", tr, ok)
+	tr, out := resolveOpencode(context.Background(), home, paneProc{pid: 5})
+	if out != resolveFound || tr.sessionID != "ses_1" || tr.harness != harnessOpencode {
+		t.Fatalf("resolveOpencode = %+v, out %v", tr, out)
 	}
 	if want := filepath.Join(home, ".local", "share", "opencode", "opencode.db"); gotDB != want {
 		t.Errorf("db = %q, want %q", gotDB, want)
@@ -301,8 +308,25 @@ func TestResolveOpencodeReadsSQLite(t *testing.T) {
 	withRunConv(t, func(context.Context, string, ...string) ([]byte, error) {
 		return nil, os.ErrNotExist
 	})
-	if _, ok := resolveOpencode(context.Background(), home, paneProc{pid: 5}); ok {
-		t.Fatal("resolveOpencode succeeded without sqlite3")
+	if _, out := resolveOpencode(context.Background(), home, paneProc{pid: 5}); out != resolveAmbiguous {
+		t.Fatalf("resolveOpencode = %v without sqlite3, want ambiguous", out)
+	}
+}
+
+// TestResolveOpencodePending: a fresh OpenCode pane with no message rows (and
+// no -s flag) is pending, not ambiguous: the client may open an empty Chat
+// view. With an explicit -s the session id is the proof even before any row.
+func TestResolveOpencodePending(t *testing.T) {
+	home := t.TempDir()
+	withRunConv(t, func(context.Context, string, ...string) ([]byte, error) {
+		return []byte(""), nil // sqlite3 -json prints nothing for zero rows
+	})
+	if _, out := resolveOpencode(context.Background(), home, paneProc{pid: 5}); out != resolvePending {
+		t.Fatalf("resolveOpencode(no rows) = %v, want pending", out)
+	}
+	tr, out := resolveOpencode(context.Background(), home, paneProc{pid: 5, argv: []string{"opencode", "-s", "ses_new"}})
+	if out != resolveFound || tr.sessionID != "ses_new" {
+		t.Fatalf("resolveOpencode(-s, no rows) = %+v out=%v, want the named session", tr, out)
 	}
 }
 
@@ -370,13 +394,13 @@ func TestResolveOpencodeAmbiguous(t *testing.T) {
 		return []byte(`[{"id":"m1","session_id":"a","role":"user","content":"x","time_created":1},` +
 			`{"id":"m2","session_id":"b","role":"user","content":"y","time_created":2}]`), nil
 	})
-	if _, ok := resolveOpencode(context.Background(), home, paneProc{pid: 5}); ok {
-		t.Fatal("resolveOpencode bound two sessions")
+	if _, out := resolveOpencode(context.Background(), home, paneProc{pid: 5}); out != resolveAmbiguous {
+		t.Fatalf("resolveOpencode = %v for two sessions, want ambiguous", out)
 	}
 	// An explicit -s settles it.
-	tr, ok := resolveOpencode(context.Background(), home, paneProc{pid: 5, argv: []string{"opencode", "-s", "b"}})
-	if !ok || tr.sessionID != "b" {
-		t.Fatalf("resolveOpencode(-s) = %+v ok=%v", tr, ok)
+	tr, out := resolveOpencode(context.Background(), home, paneProc{pid: 5, argv: []string{"opencode", "-s", "b"}})
+	if out != resolveFound || tr.sessionID != "b" {
+		t.Fatalf("resolveOpencode(-s) = %+v out=%v", tr, out)
 	}
 }
 
@@ -630,5 +654,94 @@ func TestClassifyPiPackageAndModel(t *testing.T) {
 	msg, model, ok := parsePiLine(line)
 	if !ok || model != "deepseek-4.1-flash" || msg.Text != "done" || msg.Thinking != "plan" {
 		t.Errorf("parsePiLine = (%+v, %q, %v)", msg, model, ok)
+	}
+}
+
+// ── empty-session fetch ─────────────────────────────────────────────────────
+
+// fetchSession is a *session wired for a fetch test: cmd carries pid so term()
+// reports it, letting convTargetOf resolve the single agent under a shell-less
+// pane from the process snapshot.
+func fetchSession(pid int) *session {
+	return &session{
+		srv:    &innerServer{},
+		status: newOscSniffer(),
+		cmd:    &exec.Cmd{Process: &os.Process{Pid: pid}},
+	}
+}
+
+// TestFetchConversationEmptyAgentSession: a proven agent whose transcript has
+// not been written yet answers an available empty snapshot (so the client can
+// open Chat view and send the first prompt), and binds the transcript on a
+// later fetch once the file appears.
+func TestFetchConversationEmptyAgentSession(t *testing.T) {
+	work := t.TempDir()
+	path := filepath.Join(work, "2026-12-02T04-28-05-843Z_sess1.jsonl")
+	withRun(t, func(_ context.Context, name string, args ...string) ([]byte, error) {
+		switch {
+		case name == "herdr" && args[0] == "pane" && args[1] == "current":
+			return []byte(`{"result":{"pane":{"foreground_cwd":` + strconv.Quote(work) + `}}}`), nil
+		case name == "herdr" && args[0] == "tab":
+			return []byte(`{"result":{"tabs":[{"focused":true,"label":"1","tab_id":"w1:t1","workspace_id":"w1"}]}}`), nil
+		case name == "herdr" && args[0] == "pane" && args[1] == "list":
+			return []byte(`{"result":{"panes":[{"agent":"pi","agent_session":{"agent":"pi","kind":"path","value":` + strconv.Quote(path) +
+				`},"agent_status":"idle","focused":true,"foreground_cwd":` + strconv.Quote(work) + `,"pane_id":"w1:p1","tab_id":"w1:t1"}]}}`), nil
+		}
+		return nil, os.ErrNotExist
+	})
+	s := &session{srv: &innerServer{shell: "herdr"}, status: newOscSniffer()}
+
+	got := s.fetchConversation(context.Background(), convReq{})
+	if !got.Available || got.TabID != "w1:t1" || got.Harness != harnessPi || !got.Reset {
+		t.Fatalf("empty fetch = %+v, want an available empty snapshot", got)
+	}
+	if len(got.Messages) != 0 || got.Cursor != "" {
+		t.Fatalf("empty fetch carried messages/cursor: %+v", got)
+	}
+	if want := "2026-12-02T04-28-05-843Z_sess1"; got.SessionID != want {
+		t.Fatalf("empty fetch session id = %q, want %q", got.SessionID, want)
+	}
+
+	// The agent writes its first turn: the next fetch binds and returns it.
+	writeFile(t, path, `{"type":"message","role":"user","timestamp":"2025-01-02T03:04:05Z","content":"Ship it"}`+"\n")
+	got = s.fetchConversation(context.Background(), convReq{SessionID: got.SessionID})
+	if !got.Available || len(got.Messages) != 1 || got.Messages[0].Text != "Ship it" {
+		t.Fatalf("fetch after the transcript appeared = %+v", got)
+	}
+	if !got.Reset || got.Cursor == "" {
+		t.Fatalf("fetch after the transcript appeared = %+v, want a reset with a cursor", got)
+	}
+}
+
+// TestFetchConversationFreshAgentSession: a freshly started agent of any
+// harness — proven as the pane's single agent, but with no transcript written
+// yet — opens the conversation empty rather than unavailable.
+func TestFetchConversationFreshAgentSession(t *testing.T) {
+	for _, h := range []struct{ name, exe string }{
+		{harnessClaude, "/usr/local/bin/claude"},
+		{harnessCodex, "/usr/local/bin/codex"},
+		{harnessPi, "/usr/local/bin/pi"},
+		{harnessOpencode, "/usr/local/bin/opencode"},
+	} {
+		t.Run(h.name, func(t *testing.T) {
+			withHome(t, t.TempDir())
+			// The muxer probe (ps) never resolves a muxer here, so the pane
+			// falls through to its own process subtree.
+			withRun(t, func(context.Context, string, ...string) ([]byte, error) {
+				return nil, os.ErrNotExist
+			})
+			// OpenCode's transcript lives in the message table: no rows yet.
+			withRunConv(t, func(context.Context, string, ...string) ([]byte, error) {
+				return []byte("[]"), nil
+			})
+			withProcs(t, []procInfo{
+				{PID: 42, PPID: 1, Exe: "/bin/sh"},
+				{PID: 50, PPID: 42, Exe: h.exe, Cwd: t.TempDir()},
+			})
+			got := fetchSession(42).fetchConversation(context.Background(), convReq{})
+			if !got.Available || got.Harness != h.name || !got.Reset || len(got.Messages) != 0 {
+				t.Fatalf("fresh %s fetch = %+v, want an available empty snapshot", h.name, got)
+			}
+		})
 	}
 }

@@ -365,19 +365,42 @@ func TestCtrlConversationSend(t *testing.T) {
 	}
 }
 
-// TestCtrlConversationFetch: with no transcript to bind, a fetch stays
-// unavailable — even with a proven agent — and becomes a conversation once the
-// agent's own session proof exists.
+// TestCtrlConversationFetch: a proven agent with no transcript on disk yet
+// still opens an empty conversation (so the client can send the first prompt),
+// and the transcript binds on a later fetch once the agent writes it.
 func TestCtrlConversationFetch(t *testing.T) {
 	home := t.TempDir()
 	withHome(t, home)
+	sid := "00000000-0000-4000-8000-00000000000a"
 	_, cc, pw, _ := ctrlShell(t)
 
-	// A proven agent with no session proof: unavailable, never guessed.
-	startFakeAgent(t, pw)
+	startFakeAgent(t, pw, "--resume", sid)
 	waitCtrlState(t, cc, `"harness":"claude"`)
-	if got := cc.send(t, `{"op":"conversation","action":"fetch"}`); got != `{"available":false}` {
-		t.Fatalf("fetch without a session proof = %q", got)
+
+	reply := cc.send(t, `{"op":"conversation","action":"fetch"}`)
+	var got convFetch
+	if err := json.Unmarshal([]byte(reply), &got); err != nil {
+		t.Fatalf("fetch reply not JSON: %v (%s)", err, reply)
+	}
+	if !got.Available || got.Harness != harnessClaude || !got.Reset {
+		t.Fatalf("empty fetch = %+v, want an available empty snapshot", got)
+	}
+	if len(got.Messages) != 0 || got.Cursor != "" {
+		t.Fatalf("empty fetch = %+v, want no messages and no cursor", got)
+	}
+
+	// The agent writes its transcript: the next fetch binds it and returns it.
+	writeFile(t, filepath.Join(home, ".claude", "projects", "anywhere", sid+".jsonl"), claudeFixture)
+	reply = cc.send(t, `{"op":"conversation","action":"fetch"}`)
+	var next convFetch
+	if err := json.Unmarshal([]byte(reply), &next); err != nil {
+		t.Fatal(err)
+	}
+	if !next.Available || !next.Reset || next.SessionID != sid || len(next.Messages) == 0 {
+		t.Fatalf("fetch after the transcript appeared = %+v", next)
+	}
+	if next.Messages[0].Text != "Fix the test" {
+		t.Errorf("first message = %+v", next.Messages[0])
 	}
 }
 
