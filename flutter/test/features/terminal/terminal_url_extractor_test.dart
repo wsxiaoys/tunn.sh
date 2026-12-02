@@ -68,6 +68,25 @@ void main() {
       expect(extractTerminalUrlAt(terminal, const CellOffset(0, 9999)), isNull);
       expect(extractTerminalUrlAt(terminal, const CellOffset(9999, 0)), isNull);
     });
+
+    test('stops at a full-width character beside trailing CJK prose', () {
+      terminal.write(
+        'http://127.0.0.1:8080/（绑定 0.0.0.0, 局域网内可用本机 IP 访问）\r\n',
+      );
+
+      final url = extractTerminalUrlAt(terminal, const CellOffset(15, 0));
+      expect(url, 'http://127.0.0.1:8080/');
+      expect(rewriteLoopbackForNode(url!, 'laptop'), 'http://laptop.tunn:8080/');
+    });
+
+    test('keeps a percent-encoded path whole', () {
+      terminal.write('http://127.0.0.1:8080/a%20b\r\n');
+
+      expect(
+        extractTerminalUrlAt(terminal, const CellOffset(15, 0)),
+        'http://127.0.0.1:8080/a%20b',
+      );
+    });
   });
 
   group('rewriteLoopbackForNode', () {
