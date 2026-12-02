@@ -1,6 +1,5 @@
 import 'package:conduit/core/presentation/theme_sheet.dart';
 import 'package:conduit/core/presentation/tunn_brand.dart';
-import 'package:conduit/core/theme/app_palette.dart';
 import 'package:conduit/core/theme/theme_controller.dart';
 import 'package:conduit/features/app_lock/presentation/app_lock_controller.dart';
 import 'package:flutter/material.dart';
@@ -38,11 +37,13 @@ class _LockPageState extends State<LockPage> {
         final unavailable = status == AppLockStatus.unavailable;
         final theme = Theme.of(context);
         final colorScheme = theme.colorScheme;
-        final palette = widget.themeController.palette;
+        final tone = unavailable
+            ? colorScheme.error
+            : colorScheme.onSurfaceVariant;
 
         return Scaffold(
           body: TunnBackdrop(
-            palette: palette,
+            palette: widget.themeController.palette,
             child: SafeArea(
               child: Stack(
                 children: [
@@ -69,12 +70,6 @@ class _LockPageState extends State<LockPage> {
                         child: Column(
                           mainAxisSize: MainAxisSize.min,
                           children: [
-                            _UnlockHero(
-                              palette: palette,
-                              checking: checking,
-                              unavailable: unavailable,
-                            ),
-                            const SizedBox(height: 32),
                             const TunnWordmark(size: 34),
                             const SizedBox(height: 14),
                             Text(
@@ -82,29 +77,31 @@ class _LockPageState extends State<LockPage> {
                                   'Private SSH workspaces, protected locally.',
                               textAlign: TextAlign.center,
                               style: theme.textTheme.bodyMedium?.copyWith(
-                                color: unavailable
-                                    ? colorScheme.error
-                                    : colorScheme.onSurfaceVariant,
+                                color: tone,
                               ),
                             ),
-                            const SizedBox(height: 32),
-                            SizedBox(
-                              width: double.infinity,
-                              child: FilledButton.icon(
-                                onPressed: checking
-                                    ? null
-                                    : widget.controller.unlock,
-                                icon: checking
-                                    ? SizedBox.square(
-                                        dimension: 18,
-                                        child: CircularProgressIndicator(
-                                          strokeWidth: 2.4,
-                                          color: colorScheme.onPrimary,
-                                        ),
-                                      )
-                                    : const Icon(Icons.lock_open_rounded),
-                                label: Text(unavailable ? 'Retry' : 'Unlock'),
-                              ),
+                            const SizedBox(height: 20),
+                            // The wordmark is the whole hero, so the only mark
+                            // on the page is on the button. initState already
+                            // raises the system prompt, so this is a quiet
+                            // retry, not the primary action.
+                            TextButton.icon(
+                              onPressed: checking
+                                  ? null
+                                  : widget.controller.unlock,
+                              icon: checking
+                                  ? SizedBox.square(
+                                      dimension: 16,
+                                      child: CircularProgressIndicator(
+                                        strokeWidth: 2.2,
+                                        color: tone,
+                                      ),
+                                    )
+                                  : const Icon(
+                                      Icons.lock_open_rounded,
+                                      size: 18,
+                                    ),
+                              label: Text(unavailable ? 'Retry' : 'Unlock'),
                             ),
                             if (unavailable) ...[
                               const SizedBox(height: 10),
@@ -122,86 +119,12 @@ class _LockPageState extends State<LockPage> {
                       ),
                     ),
                   ),
-                  Align(
-                    alignment: Alignment.bottomCenter,
-                    child: Padding(
-                      padding: const EdgeInsets.only(bottom: 16),
-                      child: Text(
-                        'Encrypted SSH sessions • zero cloud sync',
-                        style: theme.textTheme.labelSmall?.copyWith(
-                          color: colorScheme.onSurfaceVariant,
-                        ),
-                      ),
-                    ),
-                  ),
                 ],
               ),
             ),
           ),
         );
       },
-    );
-  }
-}
-
-class _UnlockHero extends StatelessWidget {
-  const _UnlockHero({
-    required this.palette,
-    required this.checking,
-    required this.unavailable,
-  });
-
-  final AppPalette palette;
-  final bool checking;
-  final bool unavailable;
-
-  @override
-  Widget build(BuildContext context) {
-    final colorScheme = Theme.of(context).colorScheme;
-    final brightness = Theme.of(context).brightness;
-    final ring = unavailable ? colorScheme.error : palette.accent;
-
-    return SizedBox(
-      width: 140,
-      height: 140,
-      child: Stack(
-        alignment: Alignment.center,
-        children: [
-          Container(
-            width: 140,
-            height: 140,
-            decoration: BoxDecoration(
-              shape: BoxShape.circle,
-              gradient: SweepGradient(
-                colors: [
-                  ring.withValues(alpha: 0.0),
-                  ring.withValues(alpha: 0.7),
-                  ring.withValues(alpha: 0.0),
-                ],
-                stops: const [0.0, 0.5, 1.0],
-              ),
-            ),
-          ),
-          Container(
-            width: 124,
-            height: 124,
-            decoration: BoxDecoration(
-              shape: BoxShape.circle,
-              color: palette.panelFor(brightness),
-              border: Border.all(color: palette.hairlineFor(brightness)),
-            ),
-            child: Center(
-              child: Icon(
-                unavailable
-                    ? Icons.gpp_maybe_outlined
-                    : (checking ? Icons.hourglass_top : Icons.fingerprint),
-                size: 56,
-                color: ring,
-              ),
-            ),
-          ),
-        ],
-      ),
     );
   }
 }
