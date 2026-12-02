@@ -30,12 +30,14 @@ void main() {
             TerminalKeyboardAction.escape,
             TerminalKeyboardAction.control,
             TerminalKeyboardAction.arrowDown,
+            // Upload is newer than the tracking set, so it is appended.
+            TerminalKeyboardAction.upload,
           ],
         );
       },
     );
 
-    test('a saved layout gains no new built-in keys', () async {
+    test('a saved layout gains only the newly added Upload key', () async {
       final storage = MemoryKvStore();
       await storage.write(
         'tunn.terminal_keyboard_actions.v1',
@@ -49,6 +51,7 @@ void main() {
         const TerminalKeyboardRow(
           items: [
             TerminalKeyboardItem.builtIn(TerminalKeyboardAction.escape),
+            TerminalKeyboardItem.builtIn(TerminalKeyboardAction.upload),
           ],
         ),
       ]);
@@ -76,7 +79,7 @@ void main() {
       ]);
     });
 
-    test('drops the retired app-tool keys from a customised layout', () async {
+    test('drops the retired app-tool keys but keeps Upload', () async {
       final storage = MemoryKvStore();
       await storage.write(
         'tunn.terminal_keyboard_rows.v1',
@@ -95,9 +98,44 @@ void main() {
 
       final preferences = await ThemePreferencesRepository(storage).load();
 
+      // muxer / snippets / fullscreen no longer resolve and drop out; Upload is
+      // a live built-in again, so it survives in place.
       expect(
         preferences.terminalKeyboardRows.first.items.map((item) => item.action),
-        [TerminalKeyboardAction.escape, TerminalKeyboardAction.controlD],
+        [
+          TerminalKeyboardAction.escape,
+          TerminalKeyboardAction.upload,
+          TerminalKeyboardAction.controlD,
+        ],
+      );
+    });
+
+    test('an existing layout picks Upload up appended at the tail', () async {
+      final storage = MemoryKvStore();
+      await storage.write(
+        'tunn.terminal_keyboard_rows.v1',
+        jsonEncode([
+          {
+            'height': 50.0,
+            'items': [
+              {'id': '', 'kind': 'builtIn', 'action': 'escape'},
+              {'id': '', 'kind': 'builtIn', 'action': 'control'},
+            ],
+          },
+        ]),
+      );
+
+      // No seen-actions pref is written, so the loader falls back to the
+      // pre-tracking set — which predates Upload — and appends it to the tail.
+      final preferences = await ThemePreferencesRepository(storage).load();
+
+      expect(
+        preferences.terminalKeyboardRows.first.items.map((item) => item.action),
+        [
+          TerminalKeyboardAction.escape,
+          TerminalKeyboardAction.control,
+          TerminalKeyboardAction.upload,
+        ],
       );
     });
 
@@ -123,12 +161,16 @@ void main() {
       );
 
       // A name that resolves to no action drops out cleanly; the surviving
-      // layout is intact.
+      // layout is intact, and the newer Upload key is appended at the tail.
       final preferences = await ThemePreferencesRepository(storage).load();
 
       expect(
         preferences.terminalKeyboardRows.first.items.map((item) => item.action),
-        [TerminalKeyboardAction.escape, TerminalKeyboardAction.control],
+        [
+          TerminalKeyboardAction.escape,
+          TerminalKeyboardAction.control,
+          TerminalKeyboardAction.upload,
+        ],
       );
     });
 
