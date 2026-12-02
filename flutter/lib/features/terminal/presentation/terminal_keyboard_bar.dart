@@ -3,6 +3,7 @@ import 'dart:async';
 import 'package:conduit/core/theme/app_palette.dart';
 import 'package:conduit/core/theme/terminal_appearance.dart';
 import 'package:conduit/features/terminal/presentation/terminal_session_controller.dart';
+import 'package:conduit/features/terminal/presentation/widgets/terminal_tab_selector.dart';
 import 'package:conduit_vt/conduit_vt.dart';
 import 'package:flutter/gestures.dart';
 import 'package:flutter/material.dart';
@@ -19,6 +20,9 @@ class TerminalKeyboardBar extends StatefulWidget {
     required this.brightness,
     required this.rows,
     this.inputLineActive = false,
+    this.keyboardUp = false,
+    this.onOpenTabs,
+    this.onDismissKeyboard,
     super.key,
   });
 
@@ -31,6 +35,17 @@ class TerminalKeyboardBar extends StatefulWidget {
   /// Input line mode: key taps must NOT pull up the soft keyboard (the user is
   /// reading/scrolling and typing goes through the separate input field).
   final bool inputLineActive;
+
+  /// Whether the soft keyboard is up: the dismiss button shows only then, so
+  /// the drawer toggle stays anchored at the right edge while it is down.
+  final bool keyboardUp;
+
+  /// Opens the tab selector. The `[N]` button leads the scrolling strip while
+  /// the muxer reports tabs; null (or no tabs) renders nothing.
+  final VoidCallback? onOpenTabs;
+
+  /// Hides the soft keyboard; null hides the dismiss button.
+  final VoidCallback? onDismissKeyboard;
 
   @override
   State<TerminalKeyboardBar> createState() => _TerminalKeyboardBarState();
@@ -47,6 +62,13 @@ class _TerminalKeyboardBarState extends State<TerminalKeyboardBar> {
   Brightness get brightness => widget.brightness;
   List<TerminalKeyboardRow> get rows => widget.rows;
   bool get inputLineActive => widget.inputLineActive;
+  bool get keyboardUp => widget.keyboardUp;
+  VoidCallback? get onOpenTabs => widget.onOpenTabs;
+  VoidCallback? get onDismissKeyboard => widget.onDismissKeyboard;
+
+  /// The dismiss-soft-keyboard button shows only while the keyboard is up, so
+  /// the collapsed drawer toggle keeps its right-edge anchor when it is down.
+  bool get _showDismissKeyboard => keyboardUp && onDismissKeyboard != null;
 
   @override
   Widget build(BuildContext context) {
@@ -139,6 +161,10 @@ class _TerminalKeyboardBarState extends State<TerminalKeyboardBar> {
                                       safePadding: safePadding,
                                     ),
                                   ),
+                                  if (_showDismissKeyboard) ...[
+                                    const SizedBox(width: _dockGap),
+                                    _buildDismissKeyboard(),
+                                  ],
                                   const SizedBox(width: _dockGap),
                                   _buildDrawerToggle(expanded: false),
                                 ],
@@ -165,7 +191,10 @@ class _TerminalKeyboardBarState extends State<TerminalKeyboardBar> {
   }) {
     return _buildStrip(
       context,
-      children: [for (final item in items) _buildItem(context, item)],
+      children: [
+        ?_buildTabButton(),
+        for (final item in items) _buildItem(context, item),
+      ],
       safePadding: safePadding,
     );
   }
@@ -186,12 +215,17 @@ class _TerminalKeyboardBarState extends State<TerminalKeyboardBar> {
         Column(
           children: [
             Padding(
-              padding: const EdgeInsets.only(
-                right: _arrowSlotWidth * 2 + _dockGap,
+              padding: EdgeInsets.only(
+                // The dock's top-left slot is empty while the keyboard is down
+                // (two columns), and holds the dismiss button while it is up
+                // (three columns), so the row ends clear of the dock either way.
+                right:
+                    _arrowSlotWidth * (_showDismissKeyboard ? 3 : 2) + _dockGap,
               ),
               child: _buildStrip(
                 context,
                 children: [
+                  ?_buildTabButton(),
                   for (final item in upper) _buildItem(context, item),
                   KeyedSubtree(
                     key: keyboardBarSymbolsKey,
@@ -280,7 +314,10 @@ class _TerminalKeyboardBarState extends State<TerminalKeyboardBar> {
         Row(
           mainAxisSize: MainAxisSize.min,
           children: [
-            const SizedBox(width: _arrowSlotWidth, height: _keyHeight),
+            if (_showDismissKeyboard)
+              _buildDismissKeyboard()
+            else
+              const SizedBox(width: _arrowSlotWidth, height: _keyHeight),
             if (arrows.isNotEmpty)
               _buildArrow(arrows, TerminalKeyboardAction.arrowUp)
             else
@@ -316,6 +353,56 @@ class _TerminalKeyboardBarState extends State<TerminalKeyboardBar> {
         iconSize: _toggleIconSize,
         color: palette.mutedForegroundFor(brightness),
         onPressed: () => setState(() => _expanded = !_expanded),
+      ),
+    );
+  }
+
+  /// The `[N]` muxer tab selector that leads every scrolling strip, so it
+  /// scrolls with the keys rather than narrowing them. It listens to the
+  /// controller directly (not the key bar's keyboard listenable) so the tab
+  /// count and the background blocked-agent dot track TermState updates.
+  Widget? _buildTabButton() {
+    final onOpenTabs = this.onOpenTabs;
+    if (onOpenTabs == null) {
+      return null;
+    }
+    return ListenableBuilder(
+      listenable: controller,
+      builder: (context, _) {
+        // Nothing to switch to on a plain shell or an empty muxer: the button
+        // itself collapses, so the strip keeps its natural key widths.
+        if (!controller.hasTabs) {
+          return const SizedBox.shrink();
+        }
+        return Padding(
+          padding: const EdgeInsets.symmetric(horizontal: 2),
+          child: SizedBox(
+            height: _keyHeight,
+            child: TerminalTabCountButton(
+              session: controller,
+              palette: palette,
+              brightness: brightness,
+              onPressed: onOpenTabs,
+              color: palette.foregroundFor(brightness),
+              background: palette.canvasFor(brightness),
+            ),
+          ),
+        );
+      },
+    );
+  }
+
+  /// The soft-keyboard dismiss control: chrome, not a keycap. It fills the
+  /// dock's top-left slot while the drawer is open and sits beside the drawer
+  /// toggle while collapsed, both only while the keyboard is up.
+  Widget _buildDismissKeyboard() {
+    return KeyedSubtree(
+      key: keyboardBarDismissKey,
+      child: _ChromeButton(
+        tooltip: 'Hide keyboard',
+        icon: Icons.keyboard_hide_rounded,
+        color: palette.mutedForegroundFor(brightness),
+        onPressed: onDismissKeyboard!,
       ),
     );
   }
@@ -680,6 +767,9 @@ const keyboardBarToggleKey = Key('keyboardBarToggle');
 
 /// Identifies the dock's inverted-T arrow pad shown while the drawer is open.
 const keyboardBarArrowsKey = Key('keyboardBarArrows');
+
+/// Identifies the soft-keyboard dismiss button (shown only while it is up).
+const keyboardBarDismissKey = Key('keyboardBarDismiss');
 
 /// Identifies the shell-symbol group on the drawer's top row.
 const keyboardBarSymbolsKey = Key('keyboardBarSymbols');

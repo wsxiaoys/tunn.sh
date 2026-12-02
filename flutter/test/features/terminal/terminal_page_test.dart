@@ -4,6 +4,7 @@ import 'package:conduit/features/terminal/presentation/terminal_keyboard_bar.dar
 import 'package:conduit/features/terminal/presentation/terminal_page.dart';
 import 'package:conduit/features/terminal/presentation/terminal_session_controller.dart';
 import 'package:conduit/features/terminal/presentation/terminal_workspace_controller.dart';
+import 'package:conduit/features/terminal/presentation/widgets/terminal_header.dart';
 import 'package:conduit/features/terminal/presentation/widgets/terminal_surface.dart';
 import 'package:conduit_vt/conduit_vt.dart';
 import 'package:flutter/gestures.dart';
@@ -128,6 +129,39 @@ void main() {
     );
   });
 
+  testWidgets('the header keeps the Input line toggle while the keyboard is up', (
+    tester,
+  ) async {
+    tester.view.viewInsets = const FakeViewPadding(bottom: 300);
+    addTearDown(tester.view.resetViewInsets);
+
+    await pumpInputLineTerminal(tester);
+
+    // The header always renders the Input line glyph — never a keyboard-hide
+    // one — even with the soft keyboard up.
+    expect(
+      find.descendant(
+        of: find.byType(TerminalHeader),
+        matching: find.byIcon(Icons.keyboard_hide_rounded),
+      ),
+      findsNothing,
+    );
+    expect(
+      find.descendant(
+        of: find.byType(TerminalHeader),
+        matching: find.byIcon(Icons.edit_note_rounded),
+      ),
+      findsOneWidget,
+    );
+
+    // Tapping it toggles the Input line off (it does not merely dismiss the
+    // keyboard), while the bar's own dismiss control is still present.
+    await tester.tap(find.byTooltip('Hide input line'));
+    await tester.pump();
+    expect(find.byType(TextField), findsNothing);
+    expect(find.byKey(keyboardBarDismissKey), findsOneWidget);
+  });
+
   testWidgets('Hide keyboard and tapping the terminal dismiss focus', (
     tester,
   ) async {
@@ -144,6 +178,21 @@ void main() {
     expect(fieldNode.hasFocus, isTrue);
 
     expect(find.byTooltip('Hide keyboard'), findsOneWidget);
+    // The dismiss control lives in the bottom key bar, not the header.
+    expect(
+      find.descendant(
+        of: find.byType(TerminalKeyboardBar),
+        matching: find.byKey(keyboardBarDismissKey),
+      ),
+      findsOneWidget,
+    );
+    expect(
+      find.descendant(
+        of: find.byType(TerminalHeader),
+        matching: find.byKey(keyboardBarDismissKey),
+      ),
+      findsNothing,
+    );
     await tester.tap(find.byTooltip('Hide keyboard'));
     await tester.pump();
     expect(fieldNode.hasFocus, isFalse);

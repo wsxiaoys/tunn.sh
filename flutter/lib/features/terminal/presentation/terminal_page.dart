@@ -146,16 +146,12 @@ class _TerminalPageState extends State<TerminalPage> {
     ).showSnackBar(const SnackBar(content: Text('URL copied')));
   }
 
-  /// The contextual keyboard/input-line control: with the soft keyboard up it
-  /// hides the keyboard; otherwise it hides the input line when it is shown, or
-  /// shows it when it is not. Hiding the input line deliberately does not focus
-  /// the terminal, so the keyboard stays down until the user taps the terminal.
+  /// The header's input-line toggle: shows the Input line when it is hidden,
+  /// and hides it when it is shown. Turning it ON dismisses the soft keyboard
+  /// so the Input line's own field does not fight it; turning it OFF
+  /// deliberately does not focus the terminal, so the keyboard stays down until
+  /// the user taps the terminal.
   void _handleKeyboardComposeToggle() {
-    final keyboardUp = MediaQuery.viewInsetsOf(context).bottom > 0;
-    if (keyboardUp) {
-      _dismissKeyboard();
-      return;
-    }
     if (_inputLineMode) {
       setState(() => _inputLineMode = false);
     } else {
@@ -292,6 +288,7 @@ class _TerminalPageState extends State<TerminalPage> {
     TerminalSessionController activeSession,
     AppPalette palette,
     Brightness brightness,
+    bool keyboardUp,
   ) {
     return [
       Expanded(
@@ -406,6 +403,9 @@ class _TerminalPageState extends State<TerminalPage> {
         brightness: brightness,
         rows: widget.themeController.terminalKeyboardRows,
         inputLineActive: _inputLineMode,
+        keyboardUp: keyboardUp,
+        onOpenTabs: () => unawaited(_openTabSelector(activeSession)),
+        onDismissKeyboard: _dismissKeyboard,
       ),
     ];
   }
@@ -455,7 +455,6 @@ class _TerminalPageState extends State<TerminalPage> {
                         brightness,
                       ),
                       inputLineActive: _inputLineMode,
-                      keyboardUp: keyboardUp,
                       onToggleKeyboardCompose: chatView
                           ? null
                           : _handleKeyboardComposeToggle,
@@ -477,6 +476,7 @@ class _TerminalPageState extends State<TerminalPage> {
                                   activeSession,
                                   palette,
                                   brightness,
+                                  keyboardUp,
                                 ),
                               ),
                             ),
@@ -494,6 +494,8 @@ class _TerminalPageState extends State<TerminalPage> {
                                     .fontFamily,
                                 onOpenTerminal: () =>
                                     _openTerminalFromChat(activeSession),
+                                onOpenTabs: () =>
+                                    unawaited(_openTabSelector(activeSession)),
                               ),
                             ),
                         ],

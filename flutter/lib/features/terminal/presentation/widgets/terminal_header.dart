@@ -20,7 +20,6 @@ class TerminalHeader extends StatelessWidget {
     this.onOpenTabs,
     this.tools,
     this.inputLineActive = false,
-    this.keyboardUp = false,
     this.onToggleKeyboardCompose,
     this.onToggleChat,
     super.key,
@@ -35,9 +34,9 @@ class TerminalHeader extends StatelessWidget {
   /// without the files capability).
   final VoidCallback? onOpenFiles;
 
-  /// Opens the tab selector. The `[N]` button shows only while the session's
-  /// muxer reports tabs; a horizontal swipe on the header then switches to
-  /// the previous / next tab. Null disables both.
+  /// Opens the tab selector. The `[N]` button lives in the bottom key bar;
+  /// while a muxer reports tabs, a horizontal swipe on the header switches to
+  /// the previous / next tab. Null disables the swipe.
   final VoidCallback? onOpenTabs;
 
   /// The app-level tools menu (upload), shown last.
@@ -47,12 +46,8 @@ class TerminalHeader extends StatelessWidget {
   /// button is tinted with the accent while it is.
   final bool inputLineActive;
 
-  /// Whether the soft keyboard is up, so the button shows the "hide keyboard"
-  /// glyph instead of the input-line glyph.
-  final bool keyboardUp;
-
-  /// The contextual keyboard/input-line action: hide the soft keyboard when it
-  /// is up, otherwise hide or show the input line. Null hides the button.
+  /// The input-line toggle: shows or hides the Input line. Null hides the
+  /// button.
   final VoidCallback? onToggleKeyboardCompose;
 
   /// Switches between the terminal and the Chat view. The button shows only
@@ -125,13 +120,9 @@ class TerminalHeader extends StatelessWidget {
                 ),
                 if (onToggleKeyboardCompose != null)
                   _HeaderButton(
-                    tooltip: keyboardUp
-                        ? 'Hide keyboard'
-                        : (inputLineActive ? 'Hide input line' : 'Input line'),
-                    icon: keyboardUp
-                        ? Icons.keyboard_hide_rounded
-                        : Icons.edit_note_rounded,
-                    color: !keyboardUp && inputLineActive
+                    tooltip: inputLineActive ? 'Hide input line' : 'Input line',
+                    icon: Icons.edit_note_rounded,
+                    color: inputLineActive
                         ? palette.accentFor(brightness)
                         : foreground,
                     onPressed: onToggleKeyboardCompose,
@@ -145,13 +136,6 @@ class TerminalHeader extends StatelessWidget {
                         : Icons.chat_bubble_outline_rounded,
                     color: foreground,
                     onPressed: onToggleChat,
-                  ),
-                if (onOpenTabs != null)
-                  TerminalTabCountButton(
-                    session: session,
-                    palette: palette,
-                    brightness: brightness,
-                    onPressed: onOpenTabs,
                   ),
                 if (onOpenFiles != null)
                   _HeaderButton(
