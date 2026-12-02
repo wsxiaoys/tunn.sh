@@ -798,9 +798,12 @@ class _TabRow extends StatelessWidget {
         ? null
         : agentStatusColor(status.state, palette, brightness);
     final subtitle = agentStatusSubtitle(status);
+    // A placeholder for a tab the node has not created yet has no muxer id to
+    // close: it can be neither swiped away nor closed until the reply lands.
+    final pending = TerminalSessionController.isPendingTabId(tab.id);
     return Dismissible(
       key: ValueKey('dismiss:${tab.id}'),
-      direction: DismissDirection.endToStart,
+      direction: pending ? DismissDirection.none : DismissDirection.endToStart,
       onDismissed: (_) => onClose(),
       background: Container(
         alignment: Alignment.centerRight,
@@ -891,7 +894,7 @@ class _TabRow extends StatelessWidget {
                   IconButton(
                     key: terminalTabCloseKey(tab.id),
                     tooltip: 'Close tab',
-                    onPressed: onClose,
+                    onPressed: pending ? null : onClose,
                     icon: Icon(Icons.close_rounded, size: 18, color: muted),
                   ),
                 ],
