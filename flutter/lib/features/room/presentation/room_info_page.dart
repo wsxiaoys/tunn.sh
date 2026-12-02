@@ -21,13 +21,17 @@ const _relayUsername = 'tunn.sh';
 /// phone's Wi-Fi or NAT table (which would distort the very RTTs it measures).
 const defaultMaxConcurrentPings = 3;
 
-/// The room's diagnostics screen: the device-global `netcheck` reading (this
-/// device's NAT class, mapped endpoint, and relay round-trip) and a `tunn ping`
-/// four-route comparison for every online node. Both run automatically when the
-/// page opens; the app-bar refresh re-runs everything, and each node card can
-/// be re-pinged on its own.
-class DiagnosePage extends StatefulWidget {
-  const DiagnosePage({
+/// The Room info page, opened from the room header card: the device-global
+/// `netcheck` reading (this device's NAT class, mapped endpoint, and relay
+/// round-trip) and a `tunn ping` four-route comparison per online node.
+///
+/// Only the netcheck runs when the page opens. Each online node gets a card
+/// that waits for an explicit Ping: a ping holds a relay session and sprays
+/// UDP for up to ~25s, so opening the page must not fan one out to every node.
+/// The app-bar refresh re-runs the netcheck and resets the node cards without
+/// starting any ping.
+class RoomInfoPage extends StatefulWidget {
+  const RoomInfoPage({
     required this.roomController,
     required this.palette,
     this.netcheckProbe = const IsolateNetcheckProbe(),
@@ -55,10 +59,12 @@ class DiagnosePage extends StatefulWidget {
   final int maxConcurrentPings;
 
   @override
-  State<DiagnosePage> createState() => _DiagnosePageState();
+  State<RoomInfoPage> createState() => _RoomInfoPageState();
 }
 
-enum _PingPhase { queued, running, done, failed }
+/// [idle] is a card the user has not asked to ping yet; [queued] is a ping the
+/// user started that is waiting for a free slot under the concurrency cap.
+enum _PingPhase { idle, queued, running, done, failed }
 
 /// One node's ping state. [token] identifies the attempt that owns the card:
 /// a probe that settles with a stale token (an earlier run, or an attempt a
@@ -68,13 +74,13 @@ class _NodePing {
 
   final RoomNode node;
   int token;
-  _PingPhase phase = _PingPhase.queued;
+  _PingPhase phase = _PingPhase.idle;
   PingResult? result;
   Object? error;
   bool expanded = false;
 }
 
-class _DiagnosePageState extends State<DiagnosePage> {
+class _RoomInfoPageState extends State<RoomInfoPage> {
   // Netcheck.
   int _netcheckGeneration = 0;
   bool _netcheckLoading = false;
@@ -92,7 +98,7 @@ class _DiagnosePageState extends State<DiagnosePage> {
   @override
   void initState() {
     super.initState();
-    _runAll();
+    _refresh();
   }
 
   @override
@@ -106,10 +112,11 @@ class _DiagnosePageState extends State<DiagnosePage> {
 
   RoomController get _controller => widget.roomController;
 
-  /// Re-runs the netcheck and pings every online node again.
-  void _runAll() {
+  /// Runs the netcheck and resets every online node's card to idle. No node
+  /// ping starts here — each one waits for its own Ping tap.
+  void _refresh() {
     unawaited(_runNetcheck());
-    _pingAllOnline();
+    _resetNodes();
   }
 
   Future<void> _runNetcheck() async {
@@ -134,22 +141,20 @@ class _DiagnosePageState extends State<DiagnosePage> {
     }
   }
 
-  void _pingAllOnline() {
+  void _resetNodes() {
     final online = (_controller.room?.nodes ?? const <RoomNode>[])
         .where((node) => node.online)
         .toList(growable: false);
-    // A fresh run supersedes everything queued from the previous one; its
-    // in-flight probes still count against the cap (they hold real network
-    // load) but their results are dropped by token.
+    // A reset supersedes everything queued from before; in-flight probes
+    // still count against the cap (they hold real network load) but their
+    // results are dropped because their card is no longer current.
     _queue.clear();
     final pings = [for (final node in online) _NodePing(node, ++_tokens)];
     _setState(() => _pings = pings);
-    _queue.addAll(pings);
-    _pump();
   }
 
-  /// Re-pings one node without touching any other card.
-  void _retry(_NodePing ping) {
+  /// Pings one node (first run or a retry) without touching any other card.
+  void _ping(_NodePing ping) {
     if (_disposed) return;
     _queue.remove(ping);
     _setState(() {
@@ -221,11 +226,11 @@ class _DiagnosePageState extends State<DiagnosePage> {
   Widget build(BuildContext context) {
     return Scaffold(
       appBar: AppBar(
-        title: const Text('Diagnose'),
+        title: const Text('Room info'),
         actions: [
           IconButton(
             tooltip: 'Run again',
-            onPressed: _runAll,
+            onPressed: _refresh,
             icon: const Icon(Icons.refresh_rounded),
           ),
         ],
@@ -258,10 +263,10 @@ class _DiagnosePageState extends State<DiagnosePage> {
               else
                 for (final ping in _pings) ...[
                   _NodePingCard(
-                    key: ValueKey('diagnose-node-${ping.node.name}'),
+                    key: ValueKey('room-info-node-${ping.node.name}'),
                     palette: widget.palette,
                     ping: ping,
-                    onRetry: () => _retry(ping),
+                    onPing: () => _ping(ping),
                     onToggle: () =>
                         _setState(() => ping.expanded = !ping.expanded),
                   ),
@@ -368,7 +373,7 @@ class _NetcheckCard extends StatelessWidget {
     }
 
     return Card(
-      key: const ValueKey('diagnose-netcheck'),
+      key: const ValueKey('room-info-netcheck'),
       elevation: 0,
       color: scheme.surfaceContainerHighest,
       child: Padding(padding: const EdgeInsets.all(TunnSpace.lg), child: body),
@@ -428,20 +433,23 @@ class _LabeledValue extends StatelessWidget {
   }
 }
 
-/// One node's ping: a compact summary (best route + average RTT, or the
-/// failure) with the verdict beneath, expanding into the four-route breakdown.
+/// One node's ping: before the user asks, an idle card with a Ping button;
+/// then a compact summary (best route + average RTT, or the failure) with the
+/// verdict beneath, expanding into the four-route breakdown.
 class _NodePingCard extends StatelessWidget {
   const _NodePingCard({
     required this.palette,
     required this.ping,
-    required this.onRetry,
+    required this.onPing,
     required this.onToggle,
     super.key,
   });
 
   final AppPalette palette;
   final _NodePing ping;
-  final VoidCallback onRetry;
+
+  /// Starts (or re-runs) this node's ping — the card's only ping trigger.
+  final VoidCallback onPing;
   final VoidCallback onToggle;
 
   @override
@@ -453,13 +461,16 @@ class _NodePingCard extends StatelessWidget {
       color: scheme.onSurfaceVariant,
     );
     final result = ping.result;
+    final idle = ping.phase == _PingPhase.idle;
     final busy =
         ping.phase == _PingPhase.queued || ping.phase == _PingPhase.running;
-    final canExpand = result != null && !busy;
+    final canExpand = result != null && !busy && !idle;
 
     final String summary;
     Color? summaryColor;
     switch (ping.phase) {
+      case _PingPhase.idle:
+        summary = 'Not pinged yet';
       case _PingPhase.queued:
         summary = 'Queued…';
       case _PingPhase.running:
@@ -527,21 +538,36 @@ class _NodePingCard extends StatelessWidget {
                       ],
                     ),
                   ),
-                  SizedBox.square(
-                    dimension: tunnRowActionExtent,
-                    child: Center(
-                      child: busy
-                          ? const SizedBox.square(
-                              dimension: 16,
-                              child: CircularProgressIndicator(strokeWidth: 2),
-                            )
-                          : IconButton(
-                              tooltip: 'Ping ${ping.node.name} again',
-                              onPressed: onRetry,
-                              icon: const Icon(Icons.refresh_rounded, size: 20),
-                            ),
+                  if (idle)
+                    Padding(
+                      padding: const EdgeInsets.only(left: TunnSpace.xs),
+                      child: FilledButton.tonal(
+                        key: ValueKey('room-info-ping-${ping.node.name}'),
+                        onPressed: onPing,
+                        child: const Text('Ping'),
+                      ),
+                    )
+                  else
+                    SizedBox.square(
+                      dimension: tunnRowActionExtent,
+                      child: Center(
+                        child: busy
+                            ? const SizedBox.square(
+                                dimension: 16,
+                                child: CircularProgressIndicator(
+                                  strokeWidth: 2,
+                                ),
+                              )
+                            : IconButton(
+                                tooltip: 'Ping ${ping.node.name} again',
+                                onPressed: onPing,
+                                icon: const Icon(
+                                  Icons.refresh_rounded,
+                                  size: 20,
+                                ),
+                              ),
+                      ),
                     ),
-                  ),
                   if (canExpand)
                     SizedBox.square(
                       dimension: tunnRowActionExtent,
@@ -558,7 +584,7 @@ class _NodePingCard extends StatelessWidget {
                 Align(
                   alignment: Alignment.centerRight,
                   child: TextButton(
-                    onPressed: onRetry,
+                    onPressed: onPing,
                     child: const Text('Retry'),
                   ),
                 ),
@@ -654,7 +680,7 @@ class _RouteRow extends StatelessWidget {
     ];
 
     return Padding(
-      key: ValueKey('diagnose-route-$route'),
+      key: ValueKey('room-info-route-$route'),
       padding: const EdgeInsets.only(top: TunnSpace.sm, right: TunnSpace.md),
       child: Column(
         crossAxisAlignment: CrossAxisAlignment.start,
@@ -700,7 +726,7 @@ class _EmptyOnlineNodes extends StatelessWidget {
   Widget build(BuildContext context) {
     final theme = Theme.of(context);
     return Card(
-      key: const ValueKey('diagnose-no-online-nodes'),
+      key: const ValueKey('room-info-no-online-nodes'),
       elevation: 0,
       color: theme.colorScheme.surfaceContainerHighest,
       child: Padding(

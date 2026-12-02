@@ -12,8 +12,8 @@ import 'package:flutter/material.dart';
 
 /// The room home: the room's name, your identity in it, and the live list of
 /// nodes you can reach — the same shape `app.tunn.sh` renders. Tapping an
-/// online node opens a two-hop terminal; the Room menu's Diagnose entry opens
-/// the NAT/edge check and per-node route ping.
+/// online node opens a two-hop terminal; tapping the room header card opens
+/// the Room info page (the NAT/edge check and per-node route ping).
 class RoomPage extends StatelessWidget {
   const RoomPage({
     required this.controller,
@@ -22,7 +22,7 @@ class RoomPage extends StatelessWidget {
     required this.onOpenTerminal,
     required this.onOpenAppearance,
     required this.onOpenTrustedKeys,
-    required this.onOpenDiagnose,
+    required this.onOpenRoomInfo,
     required this.onLock,
     required this.onDisconnect,
     this.browser,
@@ -41,8 +41,9 @@ class RoomPage extends StatelessWidget {
   final VoidCallback onOpenAppearance;
   final VoidCallback onOpenTrustedKeys;
 
-  /// Opens the Diagnose page (netcheck + per-node ping).
-  final VoidCallback onOpenDiagnose;
+  /// Opens the Room info page (netcheck + per-node ping). The room header
+  /// card is its only entry.
+  final VoidCallback onOpenRoomInfo;
   final VoidCallback onLock;
 
   /// Disconnects from the room, returning to the pre-connection onboarding
@@ -78,10 +79,6 @@ class RoomPage extends StatelessWidget {
               PopupMenuItem(
                 value: _RoomMenuAction.trustedKeys,
                 child: Text('Trusted host keys'),
-              ),
-              PopupMenuItem(
-                value: _RoomMenuAction.diagnose,
-                child: Text('Diagnose'),
               ),
               PopupMenuItem(value: _RoomMenuAction.lock, child: Text('Lock')),
               PopupMenuItem(
@@ -141,8 +138,6 @@ class RoomPage extends StatelessWidget {
         onOpenAppearance();
       case _RoomMenuAction.trustedKeys:
         onOpenTrustedKeys();
-      case _RoomMenuAction.diagnose:
-        onOpenDiagnose();
       case _RoomMenuAction.lock:
         onLock();
       case _RoomMenuAction.disconnect:
@@ -211,7 +206,7 @@ class RoomPage extends StatelessWidget {
           TunnSpace.xxl,
         ),
         children: [
-          _RoomHeader(room: room),
+          _RoomHeader(room: room, onTap: onOpenRoomInfo),
           const SizedBox(height: 12),
           if (browser != null && onOpenBrowser != null) ...[
             _BrowserEntry(browser: browser!, onTap: onOpenBrowser!),
@@ -250,50 +245,74 @@ class RoomPage extends StatelessWidget {
   }
 }
 
-enum _RoomMenuAction { appearance, trustedKeys, diagnose, lock, disconnect }
+enum _RoomMenuAction { appearance, trustedKeys, lock, disconnect }
 
-/// The room's identity card: the room name and your identity in it. The
-/// device-global NAT/edge reading lives on the Diagnose page (Room menu), so
-/// mounting the room never runs a background STUN/relay probe.
+/// The room's identity card: the room name, your identity in it, and a node
+/// count summary. Tapping it opens the Room info page, which holds the
+/// device-global NAT/edge reading — so mounting the room never runs a
+/// background STUN/relay probe, and the summary carries only the node counts
+/// the room page already holds (no NAT / relay / RTT text). The card is
+/// deliberately icon-less on the right: the summary line is the tap hint.
 class _RoomHeader extends StatelessWidget {
-  const _RoomHeader({required this.room});
+  const _RoomHeader({required this.room, required this.onTap});
 
   final RoomInfo room;
+  final VoidCallback onTap;
+
+  /// `3 nodes · 2 online` (singular for one node).
+  static String _summary(RoomInfo room) {
+    final total = room.nodes.length;
+    final online = room.nodes.where((node) => node.online).length;
+    return '$total ${total == 1 ? 'node' : 'nodes'} · $online online';
+  }
 
   @override
   Widget build(BuildContext context) {
     final theme = Theme.of(context);
     final colorScheme = theme.colorScheme;
     return Card(
+      key: const ValueKey('room-header'),
       elevation: 0,
       color: colorScheme.surfaceContainerHighest,
-      child: Padding(
-        padding: const EdgeInsets.all(16),
-        child: Column(
-          crossAxisAlignment: CrossAxisAlignment.start,
-          children: [
-            Row(
-              children: [
-                Icon(Icons.groups_rounded, color: colorScheme.primary),
-                const SizedBox(width: 10),
-                Expanded(
-                  child: Text(
-                    room.room,
-                    style: theme.textTheme.titleLarge?.copyWith(
-                      fontWeight: FontWeight.w800,
+      clipBehavior: Clip.antiAlias,
+      child: InkWell(
+        onTap: onTap,
+        child: Padding(
+          padding: const EdgeInsets.all(16),
+          child: Column(
+            crossAxisAlignment: CrossAxisAlignment.start,
+            children: [
+              Row(
+                children: [
+                  Icon(Icons.groups_rounded, color: colorScheme.primary),
+                  const SizedBox(width: 10),
+                  Expanded(
+                    child: Text(
+                      room.room,
+                      style: theme.textTheme.titleLarge?.copyWith(
+                        fontWeight: FontWeight.w800,
+                      ),
                     ),
                   ),
-                ),
-              ],
-            ),
-            const SizedBox(height: 6),
-            Text(
-              'you are ${room.self.isEmpty ? 'unknown' : room.self}',
-              style: theme.textTheme.bodyMedium?.copyWith(
-                color: colorScheme.onSurfaceVariant,
+                ],
               ),
-            ),
-          ],
+              const SizedBox(height: 6),
+              Text(
+                'you are ${room.self.isEmpty ? 'unknown' : room.self}',
+                style: theme.textTheme.bodyMedium?.copyWith(
+                  color: colorScheme.onSurfaceVariant,
+                ),
+              ),
+              const SizedBox(height: 2),
+              Text(
+                _summary(room),
+                key: const ValueKey('room-header-summary'),
+                style: theme.textTheme.bodySmall?.copyWith(
+                  color: colorScheme.onSurfaceVariant,
+                ),
+              ),
+            ],
+          ),
         ),
       ),
     );

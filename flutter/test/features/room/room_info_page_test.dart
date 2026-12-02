@@ -6,8 +6,8 @@ import 'package:conduit/features/room/data/ping_probe.dart';
 import 'package:conduit/features/room/domain/netcheck_result.dart';
 import 'package:conduit/features/room/domain/ping_result.dart';
 import 'package:conduit/features/room/domain/room_info.dart';
-import 'package:conduit/features/room/presentation/diagnose_page.dart';
 import 'package:conduit/features/room/presentation/room_controller.dart';
+import 'package:conduit/features/room/presentation/room_info_page.dart';
 import 'package:flutter/material.dart';
 import 'package:flutter_test/flutter_test.dart';
 
@@ -140,7 +140,7 @@ void main() {
     String relayHostKey = '',
   }) {
     return MaterialApp(
-      home: DiagnosePage(
+      home: RoomInfoPage(
         roomController: controller,
         palette: AppPalette.catppuccin,
         netcheckProbe: netcheck,
@@ -150,126 +150,166 @@ void main() {
     );
   }
 
-  Finder nodeCard(String name) => find.byKey(ValueKey('diagnose-node-$name'));
+  Finder nodeCard(String name) => find.byKey(ValueKey('room-info-node-$name'));
 
   Finder inCard(String name, Finder matching) =>
       find.descendant(of: nodeCard(name), matching: matching);
 
-  testWidgets(
-    'auto-runs netcheck and pings every online node (and only those)',
-    (tester) async {
-      final controller = await readyController(const [
-        RoomNode(name: 'laptop', online: true),
-        RoomNode(name: 'gpu', online: false),
-        RoomNode(name: 'nas', online: true),
-      ]);
-      final netcheck = _NetcheckProbe();
-      final ping = _PingProbe();
+  /// Taps [name]'s Ping button (the idle card's only trigger) and pumps once.
+  Future<void> tapPing(WidgetTester tester, String name) async {
+    final button = find.byKey(ValueKey('room-info-ping-$name'));
+    await tester.ensureVisible(button);
+    await tester.tap(button);
+    await tester.pump();
+  }
 
-      await tester.pumpWidget(
-        page(
-          controller,
-          netcheck: netcheck,
-          ping: ping,
-          relayHostKey: 'ssh-ed25519 AAAArelay',
-        ),
-      );
-      await tester.pump();
+  testWidgets('opening runs the netcheck and starts zero node pings', (
+    tester,
+  ) async {
+    final controller = await readyController(const [
+      RoomNode(name: 'laptop', online: true),
+      RoomNode(name: 'gpu', online: false),
+      RoomNode(name: 'nas', online: true),
+    ]);
+    final netcheck = _NetcheckProbe();
+    final ping = _PingProbe();
 
-      expect(find.text('Diagnose'), findsOneWidget);
-      expect(netcheck.relays, [controller.relayHost.host]);
-      expect(find.text('Checking NAT & relay…'), findsOneWidget);
+    await tester.pumpWidget(
+      page(
+        controller,
+        netcheck: netcheck,
+        ping: ping,
+        relayHostKey: 'ssh-ed25519 AAAArelay',
+      ),
+    );
+    await tester.pump();
 
-      // Both online nodes start at once; the offline one is never pinged and
-      // gets no card.
-      expect(ping.targets, ['laptop', 'nas']);
-      expect(nodeCard('gpu'), findsNothing);
-      expect(inCard('laptop', find.text('Pinging…')), findsOneWidget);
-      expect(inCard('nas', find.text('Pinging…')), findsOneWidget);
+    expect(find.text('Room info'), findsOneWidget);
+    expect(find.text('Diagnose'), findsNothing);
+    expect(netcheck.relays, [controller.relayHost.host]);
+    expect(find.text('Checking NAT & relay…'), findsOneWidget);
 
-      // Every call carries the room's relay, identity, and the pinned key.
-      for (final call in ping.calls) {
-        expect(call.relay, controller.relay.endpoint);
-        expect(call.user, 'tunn.sh');
-        expect(call.keyPem, controller.identity!.privateKeyPem);
-        expect(call.hostKey, 'ssh-ed25519 AAAArelay');
-      }
+    // Every online node gets an idle card with its own Ping trigger; the
+    // offline one gets no card. Nothing is pinged.
+    expect(ping.calls, isEmpty);
+    expect(nodeCard('gpu'), findsNothing);
+    for (final n in ['laptop', 'nas']) {
+      expect(inCard(n, find.text('Not pinged yet')), findsOneWidget);
+      expect(find.byKey(ValueKey('room-info-ping-$n')), findsOneWidget);
+    }
 
-      netcheck.calls.single.complete(_netcheck);
-      await tester.pump();
+    netcheck.calls.single.complete(_netcheck);
+    await tester.pumpAndSettle();
 
-      expect(find.text('cone'), findsOneWidget);
-      expect(find.text('18ms · sjc'), findsOneWidget);
-      expect(find.text('203.0.113.42:54321'), findsOneWidget);
-      expect(find.text('secondary STUN timed out'), findsOneWidget);
+    expect(find.text('cone'), findsOneWidget);
+    expect(find.text('18ms · sjc'), findsOneWidget);
+    expect(find.text('203.0.113.42:54321'), findsOneWidget);
+    expect(find.text('secondary STUN timed out'), findsOneWidget);
+    // Still nothing pinged once the page has settled.
+    expect(ping.calls, isEmpty);
+  });
 
-      ping.call('laptop').completer.complete(_result('laptop'));
-      ping.call('nas').completer.complete(_result('nas', lanMs: 1.5));
-      await tester.pumpAndSettle();
+  testWidgets('a per-node Ping runs only that node\'s four-route ping', (
+    tester,
+  ) async {
+    final controller = await readyController(const [
+      RoomNode(name: 'laptop', online: true),
+      RoomNode(name: 'nas', online: true),
+    ]);
+    final netcheck = _NetcheckProbe();
+    final ping = _PingProbe();
 
-      expect(
-        inCard('laptop', find.text('direct-lan · 0.6ms avg')),
-        findsOneWidget,
-      );
-      expect(
-        inCard('laptop', find.textContaining('fastest: direct-lan')),
-        findsOneWidget,
-      );
-      expect(
-        inCard('nas', find.text('direct-lan · 1.7ms avg')),
-        findsOneWidget,
-      );
-    },
-  );
+    await tester.pumpWidget(
+      page(
+        controller,
+        netcheck: netcheck,
+        ping: ping,
+        relayHostKey: 'ssh-ed25519 AAAArelay',
+      ),
+    );
+    await tester.pump();
+    netcheck.calls.single.complete(_netcheck);
+    await tester.pumpAndSettle();
 
-  testWidgets(
-    'keeps at most three pings in flight when more nodes are online',
-    (tester) async {
-      final names = ['a', 'b', 'c', 'd', 'e', 'f'];
-      final controller = await readyController([
-        for (final n in names) RoomNode(name: n, online: true),
-      ]);
-      final netcheck = _NetcheckProbe();
-      final ping = _PingProbe();
+    await tapPing(tester, 'laptop');
 
-      await tester.pumpWidget(page(controller, netcheck: netcheck, ping: ping));
-      await tester.pump();
+    expect(ping.targets, ['laptop']);
+    expect(inCard('laptop', find.text('Pinging…')), findsOneWidget);
+    expect(inCard('nas', find.text('Not pinged yet')), findsOneWidget);
 
-      // Every card renders at once; only the first three are dialing.
-      expect(ping.targets, ['a', 'b', 'c']);
-      expect(ping.inFlight, 3);
-      for (final n in ['a', 'b', 'c']) {
-        expect(inCard(n, find.text('Pinging…')), findsOneWidget);
-      }
-      for (final n in ['d', 'e', 'f']) {
-        expect(inCard(n, find.text('Queued…')), findsOneWidget);
-      }
+    // The call carries the room's relay, identity, and the pinned key.
+    final call = ping.calls.single;
+    expect(call.relay, controller.relay.endpoint);
+    expect(call.user, 'tunn.sh');
+    expect(call.keyPem, controller.identity!.privateKeyPem);
+    expect(call.hostKey, 'ssh-ed25519 AAAArelay');
 
-      // A settled slot is refilled straight away from the queue, in order.
-      ping.call('b').completer.complete(_result('b'));
-      await tester.pump();
-      expect(ping.targets, ['a', 'b', 'c', 'd']);
-      expect(ping.inFlight, 3);
+    call.completer.complete(_result('laptop'));
+    await tester.pumpAndSettle();
 
-      // A failure frees its slot too.
-      ping.call('a').completer.completeError(StateError('boom'));
-      await tester.pump();
-      expect(ping.targets, ['a', 'b', 'c', 'd', 'e']);
+    expect(
+      inCard('laptop', find.text('direct-lan · 0.6ms avg')),
+      findsOneWidget,
+    );
+    expect(
+      inCard('laptop', find.textContaining('fastest: direct-lan')),
+      findsOneWidget,
+    );
+    expect(inCard('nas', find.text('Not pinged yet')), findsOneWidget);
+    expect(ping.targets, ['laptop']);
+    expect(netcheck.relays, hasLength(1));
+  });
 
-      ping.call('c').completer.complete(_result('c'));
-      ping.call('d').completer.complete(_result('d'));
-      await tester.pump();
-      expect(ping.targets, names);
+  testWidgets('keeps at most three user-started pings in flight', (
+    tester,
+  ) async {
+    final names = ['a', 'b', 'c', 'd', 'e', 'f'];
+    final controller = await readyController([
+      for (final n in names) RoomNode(name: n, online: true),
+    ]);
+    final netcheck = _NetcheckProbe();
+    final ping = _PingProbe();
 
-      ping.call('e').completer.complete(_result('e'));
-      ping.call('f').completer.complete(_result('f'));
-      netcheck.calls.single.complete(_netcheck);
-      await tester.pumpAndSettle();
+    await tester.pumpWidget(page(controller, netcheck: netcheck, ping: ping));
+    await tester.pump();
+    for (final n in names) {
+      await tapPing(tester, n);
+    }
 
-      expect(ping.maxInFlight, 3);
-      expect(ping.inFlight, 0);
-    },
-  );
+    // Every card was started; only the first three are dialing.
+    expect(ping.targets, ['a', 'b', 'c']);
+    expect(ping.inFlight, 3);
+    for (final n in ['a', 'b', 'c']) {
+      expect(inCard(n, find.text('Pinging…')), findsOneWidget);
+    }
+    for (final n in ['d', 'e', 'f']) {
+      expect(inCard(n, find.text('Queued…')), findsOneWidget);
+    }
+
+    // A settled slot is refilled straight away from the queue, in order.
+    ping.call('b').completer.complete(_result('b'));
+    await tester.pump();
+    expect(ping.targets, ['a', 'b', 'c', 'd']);
+    expect(ping.inFlight, 3);
+
+    // A failure frees its slot too.
+    ping.call('a').completer.completeError(StateError('boom'));
+    await tester.pump();
+    expect(ping.targets, ['a', 'b', 'c', 'd', 'e']);
+
+    ping.call('c').completer.complete(_result('c'));
+    ping.call('d').completer.complete(_result('d'));
+    await tester.pump();
+    expect(ping.targets, names);
+
+    ping.call('e').completer.complete(_result('e'));
+    ping.call('f').completer.complete(_result('f'));
+    netcheck.calls.single.complete(_netcheck);
+    await tester.pumpAndSettle();
+
+    expect(ping.maxInFlight, 3);
+    expect(ping.inFlight, 0);
+  });
 
   testWidgets(
     'updates each card as soon as its own ping settles, in any order',
@@ -284,6 +324,9 @@ void main() {
 
       await tester.pumpWidget(page(controller, netcheck: netcheck, ping: ping));
       await tester.pump();
+      for (final n in ['alpha', 'beta', 'gamma']) {
+        await tapPing(tester, n);
+      }
 
       // The last-started node answers first: only its card changes.
       ping.call('gamma').completer.complete(_result('gamma', lanMs: 2));
@@ -349,19 +392,28 @@ void main() {
     await tester.pumpWidget(page(controller, netcheck: netcheck, ping: ping));
     await tester.pump();
     netcheck.calls.single.complete(_netcheck);
+    await tester.pumpAndSettle();
+
+    // An idle card has nothing to expand.
+    await tester.tap(find.text('laptop'));
+    await tester.pumpAndSettle();
+    expect(find.byKey(const ValueKey('room-info-route-relay')), findsNothing);
+    expect(ping.calls, isEmpty);
+
+    await tapPing(tester, 'laptop');
     ping.call('laptop').completer.complete(_result('laptop'));
     await tester.pumpAndSettle();
 
-    expect(find.byKey(const ValueKey('diagnose-route-relay')), findsNothing);
+    expect(find.byKey(const ValueKey('room-info-route-relay')), findsNothing);
 
     await tester.tap(find.text('laptop'));
     await tester.pumpAndSettle();
 
     for (final route in pingRoutes) {
-      expect(find.byKey(ValueKey('diagnose-route-$route')), findsOneWidget);
+      expect(find.byKey(ValueKey('room-info-route-$route')), findsOneWidget);
     }
     Finder route(String name, Finder matching) => find.descendant(
-      of: find.byKey(ValueKey('diagnose-route-$name')),
+      of: find.byKey(ValueKey('room-info-route-$name')),
       matching: matching,
     );
     expect(route('direct-lan', find.text('ok')), findsOneWidget);
@@ -385,7 +437,7 @@ void main() {
 
     await tester.tap(find.text('laptop'));
     await tester.pumpAndSettle();
-    expect(find.byKey(const ValueKey('diagnose-route-relay')), findsNothing);
+    expect(find.byKey(const ValueKey('room-info-route-relay')), findsNothing);
   });
 
   testWidgets('retrying one node re-pings only that node', (tester) async {
@@ -398,6 +450,8 @@ void main() {
 
     await tester.pumpWidget(page(controller, netcheck: netcheck, ping: ping));
     await tester.pump();
+    await tapPing(tester, 'laptop');
+    await tapPing(tester, 'nas');
     netcheck.calls.single.complete(_netcheck);
     ping.call('laptop').completer.completeError(StateError('timeout'));
     ping.call('nas').completer.complete(_result('nas'));
@@ -432,6 +486,43 @@ void main() {
     await tester.pumpAndSettle();
   });
 
+  testWidgets(
+    'Run again re-runs the netcheck and resets cards without pinging',
+    (tester) async {
+      final controller = await readyController(const [
+        RoomNode(name: 'laptop', online: true),
+        RoomNode(name: 'nas', online: true),
+      ]);
+      final netcheck = _NetcheckProbe();
+      final ping = _PingProbe();
+
+      await tester.pumpWidget(page(controller, netcheck: netcheck, ping: ping));
+      await tester.pump();
+      await tapPing(tester, 'laptop');
+      netcheck.calls.single.complete(_netcheck);
+      ping.call('laptop').completer.complete(_result('laptop'));
+      await tester.pumpAndSettle();
+      expect(
+        inCard('laptop', find.text('direct-lan · 0.6ms avg')),
+        findsOneWidget,
+      );
+
+      await tester.tap(find.byTooltip('Run again'));
+      await tester.pump();
+
+      expect(netcheck.relays, hasLength(2));
+      // No ping was started by the refresh; both cards are idle again.
+      expect(ping.targets, ['laptop']);
+      for (final n in ['laptop', 'nas']) {
+        expect(inCard(n, find.text('Not pinged yet')), findsOneWidget);
+      }
+
+      netcheck.calls[1].complete(_netcheck);
+      await tester.pumpAndSettle();
+      expect(ping.targets, ['laptop']);
+    },
+  );
+
   testWidgets('a superseded attempt never overwrites the newer one', (
     tester,
   ) async {
@@ -443,11 +534,16 @@ void main() {
 
     await tester.pumpWidget(page(controller, netcheck: netcheck, ping: ping));
     await tester.pump();
+    await tapPing(tester, 'laptop');
 
-    // Refresh while the first run is still in flight.
+    // Refresh while the first ping is still in flight, then ping again.
     await tester.tap(find.byTooltip('Run again'));
     await tester.pump();
     expect(netcheck.relays, hasLength(2));
+    expect(ping.targets, ['laptop']);
+    expect(inCard('laptop', find.text('Not pinged yet')), findsOneWidget);
+
+    await tapPing(tester, 'laptop');
     expect(ping.targets, ['laptop', 'laptop']);
 
     final first = ping.calls[0];
@@ -494,7 +590,7 @@ void main() {
 
     await tester.tap(
       find.descendant(
-        of: find.byKey(const ValueKey('diagnose-netcheck')),
+        of: find.byKey(const ValueKey('room-info-netcheck')),
         matching: find.text('Retry'),
       ),
     );
@@ -523,7 +619,7 @@ void main() {
     expect(tester.takeException(), isNull);
     expect(ping.calls, isEmpty);
     expect(
-      find.byKey(const ValueKey('diagnose-no-online-nodes')),
+      find.byKey(const ValueKey('room-info-no-online-nodes')),
       findsOneWidget,
     );
     expect(find.textContaining('No online nodes'), findsOneWidget);
@@ -546,6 +642,9 @@ void main() {
 
     await tester.pumpWidget(page(controller, netcheck: netcheck, ping: ping));
     await tester.pump();
+    for (final n in names) {
+      await tapPing(tester, n);
+    }
     expect(ping.targets, ['a', 'b', 'c']);
 
     // Navigate away (the page is disposed) while everything is in flight.
@@ -580,6 +679,11 @@ void main() {
 
     await tester.pumpWidget(page(controller, netcheck: netcheck, ping: ping));
     await tester.pump();
+    // The idle cards (long name + Ping button) fit too.
+    expect(tester.takeException(), isNull);
+
+    await tapPing(tester, longName);
+    await tapPing(tester, 'nas');
     expect(tester.takeException(), isNull);
 
     netcheck.calls.single.complete(
@@ -605,6 +709,6 @@ void main() {
     await tester.pumpAndSettle();
 
     expect(tester.takeException(), isNull);
-    expect(find.byKey(const ValueKey('diagnose-route-relay')), findsOneWidget);
+    expect(find.byKey(const ValueKey('room-info-route-relay')), findsOneWidget);
   });
 }
