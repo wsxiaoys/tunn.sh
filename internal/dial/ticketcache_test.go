@@ -689,3 +689,144 @@ func TestTicketCacheDisabled(t *testing.T) {
 // fakePC is a net.PacketConn that is not a *net.UDPConn, standing in for a
 // synthetic test transport.
 type fakePC struct{ net.PacketConn }
+
+// TestGuardEarly0RTTClosesBlackholedAndDisables0RTT reproduces the VPN/MTU
+// blackhole case where small UDP PunchPing packets pass (so earlyDirectRace
+// fires with a cached ticket) but QUIC handshake datagrams drop: DialEarly
+// returns an unsettled 0-RTT winner immediately, and without a handshake guard
+// the caller would hang until HandshakeTimeout/directPrefaceTimeout. With
+// guardEarly0RTT, the dead link is closed at WanWindow and no0RTT is set so a
+// subsequent earlyDirectRace (resume redial) uses 1-RTT instead of repeating
+// the false win.
+func TestGuardEarly0RTTClosesBlackholedAndDisables0RTT(t *testing.T) {
+	key := testHostKey(t)
+	pub := key.Public().(ed25519.PublicKey)
+	var tk [32]byte
+	tk[0] = 9
+	sim := startEarlySim(t, key, tk, true, 0, echoBackend)
+
+	cachePath := filepath.Join(t.TempDir(), "ticket.json")
+	r := earlyRunner(t, 0, cachePath)
+	r.cfg.WanWindow = 120 * time.Millisecond
+	cache := r.ticketCacheFor(pub)
+
+	// Warm the session-ticket cache against the live sim.
+	wWarm, _, err := echoTrip(t, r, proto.Candidate{Type: "srflx", Host: "127.0.0.1", Port: sim.port}, "tok-warm", pinTLSDirectCached(pub, "tok-warm", 0, cache))
+	if err != nil {
+		t.Fatalf("warm dial: %v", err)
+	}
+	_ = sim.awaitUsed(t)
+	waitTicket(t, cache)
+	_ = wWarm.rw.Close()
+	sim.close()
+
+	// Bind a silent UDP socket standing in for a QUIC-blackholed WAN peer.
+	blackhole := mustLoopback(t)
+	defer blackhole.Close()
+	bhCand := proto.Candidate{Type: "srflx", Host: "127.0.0.1", Port: blackhole.LocalAddr().(*net.UDPAddr).Port}
+
+	seen := make(chan struct{}, 1)
+	seen <- struct{}{}
+	w := r.earlyDirectRace(ctx5(t), []proto.Candidate{bhCand}, pub, "tok-bh-1", seen)
+	if w == nil || w.handshakeDone == nil {
+		t.Fatalf("expected an unsettled 0-RTT winner from earlyDirectRace; got %+v", w)
+	}
+
+	start := time.Now()
+	r.guardEarly0RTT(ctx5(t), w)
+
+	// Writing + reading on the blackholed 0-RTT link must unblock when
+	// guardEarly0RTT closes w.rw at WanWindow (120ms), not wait seconds.
+	_, _ = w.rw.Write([]byte("hello"))
+	buf := make([]byte, 16)
+	_, rerr := w.rw.Read(buf)
+	elapsed := time.Since(start)
+	if rerr == nil {
+		t.Fatal("Read on blackholed 0-RTT link succeeded; want close error")
+	}
+	if elapsed >= time.Second {
+		t.Fatalf("blackholed 0-RTT link stayed open for %v; want close near WanWindow (%v)", elapsed, r.cfg.WanWindow)
+	}
+	if !r.no0RTT.Load() {
+		t.Fatal("no0RTT was not set after 0-RTT handshake failed to settle")
+	}
+
+	// A subsequent earlyDirectRace (e.g. resume redial) must not false-win
+	// 0-RTT now that no0RTT is set: it falls back to 1-RTT Dial and fails
+	// cleanly when its short context expires.
+	rctx, rcancel := context.WithTimeout(context.Background(), 150*time.Millisecond)
+	defer rcancel()
+	seen2 := make(chan struct{}, 1)
+	seen2 <- struct{}{}
+	if w2 := r.earlyDirectRace(rctx, []proto.Candidate{bhCand}, pub, "tok-bh-2", seen2); w2 != nil {
+		_ = w2.rw.Close()
+		t.Fatal("second earlyDirectRace returned a false 0-RTT winner after no0RTT was set")
+	}
+}
+
+// TestAwaitEarly0RTTFallsBackOnBlackholeAndPassesOnHealthy covers the
+// non-resume path: awaitEarly0RTT confirms a healthy 0-RTT link quickly, and
+// rejects a blackholed 0-RTT link at WanWindow (closing it, clearing chosen,
+// and setting no0RTT) so run() falls straight through to race().
+func TestAwaitEarly0RTTFallsBackOnBlackholeAndPassesOnHealthy(t *testing.T) {
+	key := testHostKey(t)
+	pub := key.Public().(ed25519.PublicKey)
+	var tk [32]byte
+	tk[0] = 10
+	sim := startEarlySim(t, key, tk, true, 0, echoBackend)
+
+	cachePath := filepath.Join(t.TempDir(), "ticket.json")
+	r := earlyRunner(t, 0, cachePath)
+	r.cfg.WanWindow = 120 * time.Millisecond
+	cache := r.ticketCacheFor(pub)
+
+	liveCand := proto.Candidate{Type: "srflx", Host: "127.0.0.1", Port: sim.port}
+	wWarm, _, err := echoTrip(t, r, liveCand, "tok-w", pinTLSDirectCached(pub, "tok-w", 0, cache))
+	if err != nil {
+		t.Fatalf("warm dial: %v", err)
+	}
+	_ = sim.awaitUsed(t)
+	waitTicket(t, cache)
+	_ = wWarm.rw.Close()
+
+	// Healthy 0-RTT winner settles well within WanWindow.
+	seen := make(chan struct{}, 1)
+	seen <- struct{}{}
+	wOK := r.earlyDirectRace(ctx5(t), []proto.Candidate{liveCand}, pub, "tok-ok", seen)
+	if wOK == nil {
+		t.Fatal("expected healthy 0-RTT winner")
+	}
+	if !r.awaitEarly0RTT(ctx5(t), wOK) {
+		t.Fatal("awaitEarly0RTT rejected a healthy 0-RTT winner")
+	}
+	if r.no0RTT.Load() {
+		t.Fatal("no0RTT must stay false after a healthy 0-RTT settle")
+	}
+	_ = wOK.rw.Close()
+	sim.close()
+
+	// Blackholed 0-RTT winner fails within WanWindow, clears chosen, and sets no0RTT.
+	blackhole := mustLoopback(t)
+	defer blackhole.Close()
+	bhCand := proto.Candidate{Type: "srflx", Host: "127.0.0.1", Port: blackhole.LocalAddr().(*net.UDPAddr).Port}
+	seen2 := make(chan struct{}, 1)
+	seen2 <- struct{}{}
+	wBH := r.earlyDirectRace(ctx5(t), []proto.Candidate{bhCand}, pub, "tok-bh", seen2)
+	if wBH == nil {
+		t.Fatal("expected unsettled 0-RTT winner against blackhole")
+	}
+	r.chosen.Store(wBH)
+	start := time.Now()
+	if r.awaitEarly0RTT(ctx5(t), wBH) {
+		t.Fatal("awaitEarly0RTT accepted a blackholed 0-RTT winner")
+	}
+	if elapsed := time.Since(start); elapsed >= time.Second {
+		t.Fatalf("awaitEarly0RTT waited %v; want ~WanWindow (%v)", elapsed, r.cfg.WanWindow)
+	}
+	if r.chosen.Load() != nil {
+		t.Fatal("awaitEarly0RTT must clear r.chosen on fallback so race() can claim a winner")
+	}
+	if !r.no0RTT.Load() {
+		t.Fatal("awaitEarly0RTT must set no0RTT on timeout")
+	}
+}

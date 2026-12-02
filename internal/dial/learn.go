@@ -72,14 +72,21 @@ func (r *runner) run(ctx context.Context) error {
 
 	// A peer-cache hit may have established the direct link already, from the
 	// node's PunchPing rather than the relay's PunchResp; use it and skip the
-	// race entirely.
+	// race entirely. On an unsettled 0-RTT winner, bound the handshake wait by
+	// wanWindow so a QUIC-blackholed path (where small PunchPings pass but
+	// handshake datagrams drop) falls back to the relay instead of hanging.
 	if w := r.takeEarlyWinner(); w != nil {
-		r.dbg("%s link (early punch)", w.kind)
-		r.reportRoute(w)
 		if r.resumeMode {
+			r.dbg("%s link (early punch)", w.kind)
+			r.reportRoute(w)
+			r.guardEarly0RTT(ctx, w)
 			return r.pipeResume(ctx, w)
 		}
-		return r.pipe(w)
+		if r.awaitEarly0RTT(ctx, w) {
+			r.dbg("%s link (early punch)", w.kind)
+			r.reportRoute(w)
+			return r.pipe(w)
+		}
 	}
 
 	w, err := r.race(ctx, p)

@@ -38,6 +38,11 @@ type earlyLink struct {
 	// done is set once no rejection can follow (a read succeeded, or the link
 	// already recovered): buffering and recovery are disabled from then on.
 	done bool
+	// settled is closed once done becomes true (first read succeeded or 1-RTT
+	// recovery completed), so a 0-RTT handshake watchdog knows the link is live
+	// even if 0-RTT was rejected and replaced via NextConnection.
+	settled    chan struct{}
+	settleOnce sync.Once
 	// deadline is the last stream deadline the caller set, re-applied to the
 	// recovered stream so a bounded read stays bounded across a rejection.
 	deadline time.Time
@@ -46,7 +51,15 @@ type earlyLink struct {
 // newEarlyLink wraps a freshly opened direct stream that may have carried 0-RTT
 // data.
 func newEarlyLink(st *quic.Stream, conn *quic.Conn) *earlyLink {
-	return &earlyLink{st: st, conn: conn}
+	return &earlyLink{st: st, conn: conn, settled: make(chan struct{})}
+}
+
+func (l *earlyLink) markSettled() {
+	l.settleOnce.Do(func() { close(l.settled) })
+}
+
+func (l *earlyLink) settledCh() <-chan struct{} {
+	return l.settled
 }
 
 // read returns the peer's bytes, recovering a rejected 0-RTT attempt
@@ -63,6 +76,7 @@ func (l *earlyLink) read(b []byte) (int, error) {
 			if l.st == st {
 				l.done = true
 				l.wbuf = nil
+				l.markSettled()
 			}
 			l.mu.Unlock()
 			return n, nil
@@ -151,6 +165,7 @@ func (l *earlyLink) recoverLocked() error {
 		_ = st.SetDeadline(l.deadline)
 	}
 	l.conn, l.st, l.wbuf, l.done = conn, st, nil, true
+	l.markSettled()
 	return nil
 }
 
