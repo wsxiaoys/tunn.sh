@@ -148,7 +148,7 @@ SSH client whose home screen is the room's nodes and their loopback ports.
 - App Store guideline 4.2: must carry real native value (key management, host
   pinning, terminal). The submitted iOS build ships an in-app demo that makes
   the terminal and the file browser reachable with no room, key or node; the
-  reviewer steps live in `docs/app-review-notes.md`.
+  reviewer steps live in `docs/dev/app-review-notes.md`.
 - Prior art: a mobile "SSH PC" mode (phone-side SSH client +
   `direct-tcpip` + WebView).
 - Open: first platform (iOS / Android), same repo or separate.
@@ -266,7 +266,7 @@ callers to a live but wrong edge; or ghost leases surfacing as user-visible
 phantoms beyond the display-only phantom already accepted. Not a task
 until one of those is observed.
 
-Related: `docs/loadtest.md`.
+Related: `docs/dev/loadtest.md`.
 
 ---
 
@@ -295,7 +295,7 @@ bulk copies through tunn.sh ever matter, the levers are the node ↔ edge and
 nested-SSH windows, not the inter-edge hop. Trigger: a user complaint about
 `scp`/`rsync` speed through a node.
 
-Related: `docs/loadtest.md`.
+Related: `docs/dev/loadtest.md`.
 
 ---
 
@@ -310,7 +310,7 @@ placement policy once there is a choice: prefer an edge that already holds the
 target, then the least loaded edge in the caller's region. Trigger: Phase 4,
 when there is more than one edge to choose between.
 
-Related: `docs/archive/M-edge-network.md` §4.
+Related: `docs/dev/archive/M-edge-network.md` §4.
 Source: LiveKit self-hosting — <https://docs.livekit.io/transport/self-hosting/>,
 distributed <https://docs.livekit.io/transport/self-hosting/distributed/>.
 
@@ -339,7 +339,7 @@ acts on check state. Trigger: a user-visible complaint about refused connects
 during deploys, or a deploy cadence that makes drains with live sessions
 common.
 
-Related: `docs/archive/M-edge-network.md` Phase 4 (graceful drain);
+Related: `docs/dev/archive/M-edge-network.md` Phase 4 (graceful drain);
 `internal/server/drain.go`.
 
 ---
@@ -348,8 +348,8 @@ Related: `docs/archive/M-edge-network.md` Phase 4 (graceful drain);
 
 Our ports are scattered: `:22` (raw SSH) and the relay's `:443`/`:8080` in the
 operator runbook, the SSH-over-443 path in
-`docs/archive/M-ssh-443.md`, and the inter-edge `:7443` only in
-`docs/archive/M-edge-network.md`. There is no single list, and the runbook
+`docs/dev/archive/M-ssh-443.md`, and the inter-edge `:7443` only in
+`docs/dev/archive/M-edge-network.md`. There is no single list, and the runbook
 says nothing about firewall rules. LiveKit keeps a dedicated page of required
 ports and suggested firewall rules. Worth one table once the inter-edge listener
 is real.

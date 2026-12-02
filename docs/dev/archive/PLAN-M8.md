@@ -191,7 +191,7 @@ in the `-J` form):
 | `internal/tui/view.go` | the `ssh_config clash` row |
 | `internal/node/SKILL.md` | all commands use `tunn.sh`; the "explicit form" paragraph gains the `-J` fallback |
 | `internal/mesh/mesh_test.go`, `internal/node/sshconfig_test.go`, `internal/server/…_test.go`, `e2e/e2e_test.go`, `e2e/skill_test.go` | prefix + config-block + `-J`-fallback + `ssh-config` cases |
-| `docs/BACKLOG.md` | the `Host node+*` → `ProxyCommand tunn dial` bullet targets the new wildcard |
+| `docs/dev/BACKLOG.md` | the `Host node+*` → `ProxyCommand tunn dial` bullet targets the new wildcard |
 
 **The block reaches every role.** A node gets it from `connect`; a room owner
 that is not a node gets it from the served installer (§3):

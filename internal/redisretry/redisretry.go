@@ -7,7 +7,7 @@
 // cadence lacked: LiveKit's min/max interval with exponentially growing
 // waits, a total retry window, and full jitter — so that the several edges
 // sharing one Redis do not fail and retry on the same schedule, the
-// fleet-wide retry storm of docs/BACKLOG.md ("Redis control-plane retry
+// fleet-wide retry storm of docs/dev/BACKLOG.md ("Redis control-plane retry
 // policy").
 package redisretry
 
