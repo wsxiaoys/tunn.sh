@@ -5,6 +5,7 @@ import 'package:flutter/rendering.dart';
 import 'package:flutter/widgets.dart';
 import 'package:conduit_vt/src/core/buffer/cell_offset.dart';
 import 'package:conduit_vt/src/core/buffer/range.dart';
+import 'package:conduit_vt/src/core/buffer/range_line.dart';
 import 'package:conduit_vt/src/core/buffer/segment.dart';
 import 'package:conduit_vt/src/core/mouse/button.dart';
 import 'package:conduit_vt/src/core/mouse/button_state.dart';
@@ -271,10 +272,13 @@ class RenderTerminal extends RenderBox with RelayoutWhenSystemFontsChangeMixin {
   }
 
   /// Selects entire words in the terminal that contains [from] and [to].
+  ///
+  /// A point outside any word (whitespace, a blank line, past the end of the
+  /// text) selects the single cell under it instead, so a long press always
+  /// starts a selection.
   void selectWord(Offset from, [Offset? to]) {
     final fromOffset = getCellOffset(from);
-    final fromBoundary = _terminal.buffer.getWordBoundary(fromOffset);
-    if (fromBoundary == null) return;
+    final fromBoundary = _wordOrCellAt(fromOffset);
     if (to == null) {
       _controller.setSelection(
         _terminal.buffer.createAnchorFromOffset(fromBoundary.begin),
@@ -283,8 +287,7 @@ class RenderTerminal extends RenderBox with RelayoutWhenSystemFontsChangeMixin {
       );
     } else {
       final toOffset = getCellOffset(to);
-      final toBoundary = _terminal.buffer.getWordBoundary(toOffset);
-      if (toBoundary == null) return;
+      final toBoundary = _wordOrCellAt(toOffset);
       final range = fromBoundary.merge(toBoundary);
       _controller.setSelection(
         _terminal.buffer.createAnchorFromOffset(range.begin),
@@ -292,6 +295,20 @@ class RenderTerminal extends RenderBox with RelayoutWhenSystemFontsChangeMixin {
         mode: SelectionMode.line,
       );
     }
+  }
+
+  /// The word containing [cell], or the single cell itself when [cell] is not
+  /// part of a word.
+  BufferRangeLine _wordOrCellAt(CellOffset cell) {
+    final word = _terminal.buffer.getWordBoundary(cell);
+    if (word != null) {
+      return word;
+    }
+    final x = cell.x.clamp(0, max(_terminal.viewWidth - 1, 0)).toInt();
+    return BufferRangeLine(
+      CellOffset(x, cell.y),
+      CellOffset(x + 1, cell.y),
+    );
   }
 
   /// Selects characters in the terminal that starts from [from] to [to]. At
@@ -475,12 +492,10 @@ class RenderTerminal extends RenderBox with RelayoutWhenSystemFontsChangeMixin {
   /// The word at [from] stays one endpoint — word snapping only decides the
   /// initial pick — while the opposite endpoint tracks the finger's cell at
   /// character granularity, so the range always follows the finger. This is the
-  /// path a touch drag takes right after a long press selects a word.
+  /// path a touch drag takes right after a long press selects a word. A press
+  /// outside any word anchors on the single cell under it.
   void extendWordSelection(Offset from, Offset to) {
-    final boundary = _terminal.buffer.getWordBoundary(getCellOffset(from));
-    if (boundary == null) {
-      return;
-    }
+    final boundary = _wordOrCellAt(getCellOffset(from));
     final cell = getCellOffset(to);
     final CellOffset base;
     final CellOffset extent;

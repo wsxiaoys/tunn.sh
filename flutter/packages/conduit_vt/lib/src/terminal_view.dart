@@ -1,7 +1,9 @@
 import 'dart:async';
 
+import 'package:flutter/gestures.dart';
 import 'package:flutter/material.dart';
 import 'package:flutter/rendering.dart';
+import 'package:flutter/scheduler.dart';
 import 'package:flutter/services.dart';
 import 'package:conduit_vt/src/core/buffer/cell_offset.dart';
 import 'package:conduit_vt/src/core/input/keys.dart';
@@ -189,6 +191,26 @@ class TerminalViewState extends State<TerminalView> {
   /// Which endpoint the in-flight handle drag owns.
   bool _handleDragIsStart = true;
 
+  /// Added to the finger position of the in-flight handle drag so the finger,
+  /// which grabs the handle circle below the selected line, maps onto the
+  /// center of the line the handle stands for instead of the line beneath it.
+  Offset _handleDragOffset = Offset.zero;
+
+  /// Diameter of the visible handle circle.
+  static const _handleVisualSize = 18.0;
+
+  /// Side of the square touch target around each handle.
+  static const _handleTouchSize = 72.0;
+
+  /// Size of the drag magnifier loupe.
+  static const _magnifierSize = Size(110, 56);
+
+  /// Gap between the magnified line and the bottom of the loupe.
+  static const _magnifierGap = 28.0;
+
+  /// Delay before the selection toolbar reappears after a change settles.
+  static const _toolbarDelay = Duration(milliseconds: 150);
+
   /// Drives edge auto-scroll while a handle is held near the viewport edge.
   Timer? _autoScrollTimer;
 
@@ -204,6 +226,7 @@ class TerminalViewState extends State<TerminalView> {
     _controller = widget.controller ?? TerminalController();
     _controller.addListener(_handleSelectionChanged);
     _scrollController = widget.scrollController ?? ScrollController();
+    _scrollController.addListener(_handleScrollChanged);
     _shortcutManager = ShortcutManager(
       shortcuts: widget.shortcuts ?? defaultTerminalShortcuts,
     );
@@ -227,10 +250,12 @@ class TerminalViewState extends State<TerminalView> {
       _controller.addListener(_handleSelectionChanged);
     }
     if (oldWidget.scrollController != widget.scrollController) {
+      _scrollController.removeListener(_handleScrollChanged);
       if (oldWidget.scrollController == null) {
         _scrollController.dispose();
       }
       _scrollController = widget.scrollController ?? ScrollController();
+      _scrollController.addListener(_handleScrollChanged);
     }
     _shortcutManager.shortcuts = widget.shortcuts ?? defaultTerminalShortcuts;
     super.didUpdateWidget(oldWidget);
@@ -243,6 +268,7 @@ class TerminalViewState extends State<TerminalView> {
     _hideSelectionToolbar();
     _selectionRevision.dispose();
     _controller.removeListener(_handleSelectionChanged);
+    _scrollController.removeListener(_handleScrollChanged);
     if (widget.focusNode == null) {
       _focusNode.dispose();
     }
@@ -414,6 +440,7 @@ class TerminalViewState extends State<TerminalView> {
       _hideSelectionToolbar();
       _draggingHandle = false;
       _handleDragPosition = null;
+      _handleDragOffset = Offset.zero;
       _stopHandleAutoScroll();
       _magnifierFocalPoint = null;
       if (_selectionHandlesController.isShowing) {
@@ -428,15 +455,52 @@ class TerminalViewState extends State<TerminalView> {
     }
     _bumpSelectionRevision();
     _hideSelectionToolbar();
+    _scheduleSelectionToolbar();
+  }
+
+  /// Keeps the handles glued to the scrolled text and hides the toolbar until
+  /// the scroll settles, since the toolbar is anchored at fixed coordinates.
+  void _handleScrollChanged() {
+    if (_controller.selection == null) {
+      return;
+    }
+    if (SchedulerBinding.instance.schedulerPhase ==
+        SchedulerPhase.persistentCallbacks) {
+      // A layout pass corrected the offset; react once the frame is done.
+      SchedulerBinding.instance.addPostFrameCallback((_) {
+        if (mounted) {
+          _handleScrollChanged();
+        }
+      });
+      return;
+    }
+    _bumpSelectionRevision();
+    if (_draggingHandle) {
+      return;
+    }
+    _hideSelectionToolbar();
+    _scheduleSelectionToolbar();
+  }
+
+  void _scheduleSelectionToolbar() {
     _selectionToolbarTimer?.cancel();
-    _selectionToolbarTimer = Timer(
-      const Duration(milliseconds: 150),
-      _showSelectionToolbar,
-    );
+    _selectionToolbarTimer = Timer(_toolbarDelay, _showSelectionToolbar);
   }
 
   void _bumpSelectionRevision() {
     _selectionRevision.value++;
+  }
+
+  /// The terminal's on-screen rect in global coordinates.
+  Rect _terminalGlobalRect(RenderBox render) {
+    return render.localToGlobal(Offset.zero) & render.size;
+  }
+
+  /// Whether the line a handle anchor belongs to is inside the terminal
+  /// viewport. Handle anchors sit on the bottom edge of their line.
+  bool _isHandleLineVisible(Offset anchor, Rect viewport, double lineHeight) {
+    final lineCenter = anchor.dy - lineHeight / 2;
+    return lineCenter >= viewport.top && lineCenter <= viewport.bottom;
   }
 
   Widget _buildSelectionHandles(BuildContext context) {
@@ -455,60 +519,154 @@ class TerminalViewState extends State<TerminalView> {
           return const SizedBox.shrink();
         }
 
+        final viewport = _terminalGlobalRect(render);
+        final lineHeight = render.lineHeight;
+        final draggingStart = _draggingHandle && _handleDragIsStart;
+        final draggingEnd = _draggingHandle && !_handleDragIsStart;
+        final showStart =
+            draggingStart || _isHandleLineVisible(start, viewport, lineHeight);
+        final showEnd =
+            draggingEnd || _isHandleLineVisible(end, viewport, lineHeight);
+
+        var startRect = _handleTouchRect(start);
+        var endRect = _handleTouchRect(end);
+        if (showStart && showEnd && startRect.overlaps(endRect)) {
+          (startRect, endRect) = _splitTouchRects(startRect, endRect);
+        }
+
         return Stack(
           children: [
-            _buildHandle(start, isStart: true),
-            _buildHandle(end, isStart: false),
+            if (showStart) _buildHandle(start, startRect, isStart: true),
+            if (showEnd) _buildHandle(end, endRect, isStart: false),
             if (_draggingHandle && _magnifierFocalPoint != null)
-              _buildMagnifier(_magnifierFocalPoint!),
+              _buildMagnifier(context, _magnifierFocalPoint!),
           ],
         );
       },
     );
   }
 
-  Widget _buildHandle(Offset corner, {required bool isStart}) {
-    const visual = 18.0;
-    const touch = 72.0;
-    final center = corner.translate(0, visual / 2 + 2);
-    return Positioned(
-      left: center.dx - touch / 2,
-      top: center.dy - touch / 2,
-      width: touch,
-      height: touch,
+  /// The center of the visible handle circle for a handle anchored at
+  /// [anchor], just below the anchor's line.
+  static Offset _handleCenter(Offset anchor) {
+    return anchor.translate(0, _handleVisualSize / 2 + 2);
+  }
+
+  static Rect _handleTouchRect(Offset anchor) {
+    return Rect.fromCenter(
+      center: _handleCenter(anchor),
+      width: _handleTouchSize,
+      height: _handleTouchSize,
+    );
+  }
+
+  /// Trims two overlapping handle touch targets at the midpoint between their
+  /// centers, along the axis the centers are furthest apart on, so a touch
+  /// always grabs the handle it is closer to.
+  static (Rect, Rect) _splitTouchRects(Rect a, Rect b) {
+    final delta = b.center - a.center;
+    if (delta.dx.abs() >= delta.dy.abs()) {
+      final mid = (a.center.dx + b.center.dx) / 2;
+      if (a.center.dx <= b.center.dx) {
+        return (
+          Rect.fromLTRB(a.left, a.top, mid, a.bottom),
+          Rect.fromLTRB(mid, b.top, b.right, b.bottom),
+        );
+      }
+      return (
+        Rect.fromLTRB(mid, a.top, a.right, a.bottom),
+        Rect.fromLTRB(b.left, b.top, mid, b.bottom),
+      );
+    }
+    final mid = (a.center.dy + b.center.dy) / 2;
+    if (a.center.dy <= b.center.dy) {
+      return (
+        Rect.fromLTRB(a.left, a.top, a.right, mid),
+        Rect.fromLTRB(b.left, mid, b.right, b.bottom),
+      );
+    }
+    return (
+      Rect.fromLTRB(a.left, mid, a.right, a.bottom),
+      Rect.fromLTRB(b.left, b.top, b.right, mid),
+    );
+  }
+
+  Widget _buildHandle(
+    Offset anchor,
+    Rect touchRect, {
+    required bool isStart,
+  }) {
+    // The circle stays at the handle's own spot even when its touch rect was
+    // trimmed against the other handle.
+    final circle = _handleCenter(anchor) - touchRect.topLeft;
+    return Positioned.fromRect(
+      // Keyed so the Stack keeps each handle's element (and its in-flight
+      // drag recognizer) when the other handle is hidden or shown.
+      key: ValueKey(
+        isStart ? 'selection-handle-start' : 'selection-handle-end',
+      ),
+      rect: touchRect,
       child: GestureDetector(
         behavior: HitTestBehavior.opaque,
-        onPanStart: (_) => _onHandlePanStart(corner),
+        dragStartBehavior: DragStartBehavior.down,
+        // Drag setup runs on pointer down so the loupe shows on touch; a touch
+        // that never becomes a drag (a tap, a lost arena) ends in onPanCancel,
+        // an interrupted drag in onPanEnd.
+        onPanDown: (details) =>
+            _onHandlePanStart(details.globalPosition, isStart: isStart),
         onPanUpdate: (details) =>
             _onHandlePanUpdate(details.globalPosition, isStart: isStart),
         onPanEnd: (_) => _onHandlePanEnd(),
-        child: Center(
-          child: Container(
-            width: visual,
-            height: visual,
-            decoration: BoxDecoration(
-              color: widget.theme.cursor,
-              shape: BoxShape.circle,
-              boxShadow: const [
-                BoxShadow(color: Color(0x55000000), blurRadius: 2),
-              ],
+        onPanCancel: _onHandlePanCancel,
+        child: Stack(
+          clipBehavior: Clip.none,
+          children: [
+            Positioned(
+              left: circle.dx - _handleVisualSize / 2,
+              top: circle.dy - _handleVisualSize / 2,
+              width: _handleVisualSize,
+              height: _handleVisualSize,
+              child: DecoratedBox(
+                decoration: BoxDecoration(
+                  color: widget.theme.cursor,
+                  shape: BoxShape.circle,
+                  boxShadow: const [
+                    BoxShadow(color: Color(0x55000000), blurRadius: 2),
+                  ],
+                ),
+              ),
             ),
-          ),
+          ],
         ),
       ),
     );
   }
 
-  Widget _buildMagnifier(Offset focalPoint) {
-    const size = Size(110, 56);
-    const gap = 28.0;
+  Widget _buildMagnifier(BuildContext context, Offset focalPoint) {
+    const size = _magnifierSize;
+    final screen = MediaQuery.sizeOf(context);
+    final safe = MediaQuery.paddingOf(context);
+    final minLeft = safe.left;
+    final maxLeft = screen.width - safe.right - size.width;
+    final minTop = safe.top;
+    final maxTop = screen.height - safe.bottom - size.height;
+    final left = (focalPoint.dx - size.width / 2)
+        .clamp(minLeft, maxLeft < minLeft ? minLeft : maxLeft)
+        .toDouble();
+    final top = (focalPoint.dy - size.height - _magnifierGap)
+        .clamp(minTop, maxTop < minTop ? minTop : maxTop)
+        .toDouble();
+    // Keep magnifying the focal point even when the loupe was clamped away
+    // from its natural spot above it.
+    final loupeCenter = Offset(left + size.width / 2, top + size.height / 2);
     return Positioned(
-      left: focalPoint.dx - size.width / 2,
-      top: focalPoint.dy - size.height - gap,
+      key: const ValueKey('selection-magnifier'),
+      left: left,
+      top: top,
       child: RawMagnifier(
         size: size,
         magnificationScale: 1.6,
-        focalPointOffset: Offset(0, size.height / 2 + gap),
+        focalPointOffset: focalPoint - loupeCenter,
         decoration: MagnifierDecoration(
           shape: RoundedRectangleBorder(
             borderRadius: BorderRadius.circular(8),
@@ -519,16 +677,33 @@ class TerminalViewState extends State<TerminalView> {
     );
   }
 
-  void _onHandlePanStart(Offset corner) {
+  void _onHandlePanStart(Offset globalPosition, {required bool isStart}) {
+    final render = renderTerminal;
+    final anchor = isStart
+        ? render.selectionStartHandleOffset
+        : render.selectionEndHandleOffset;
+    final cell = render.cellSize;
+    if (anchor != null) {
+      // The cell the handle stands for: the base cell for the start handle,
+      // the cell left of the exclusive extent for the end handle.
+      final target = anchor.translate(
+        isStart ? cell.width / 2 : -cell.width / 2,
+        -cell.height / 2,
+      );
+      _handleDragOffset = target - globalPosition;
+    } else {
+      _handleDragOffset = Offset.zero;
+    }
     _draggingHandle = true;
-    _magnifierFocalPoint = corner;
+    _handleDragIsStart = isStart;
+    _handleDragPosition = globalPosition;
+    _magnifierFocalPoint = _clampToTerminal(globalPosition + _handleDragOffset);
     _hideSelectionToolbar();
     _selectionToolbarTimer?.cancel();
     _bumpSelectionRevision();
   }
 
   void _onHandlePanUpdate(Offset globalPosition, {required bool isStart}) {
-    _magnifierFocalPoint = globalPosition;
     _handleDragPosition = globalPosition;
     _handleDragIsStart = isStart;
     _applyHandleDrag(globalPosition, isStart: isStart);
@@ -536,11 +711,28 @@ class TerminalViewState extends State<TerminalView> {
     _bumpSelectionRevision();
   }
 
-  void _applyHandleDrag(Offset globalPosition, {required bool isStart}) {
+  /// Clamps a global point vertically into the terminal viewport, so the drag
+  /// only ever targets visible text; edge auto-scroll reaches the rest.
+  Offset _clampToTerminal(Offset globalPosition) {
+    final rect = _terminalGlobalRect(renderTerminal);
+    if (rect.height <= 1) {
+      return globalPosition;
+    }
+    return Offset(
+      globalPosition.dx,
+      globalPosition.dy.clamp(rect.top, rect.bottom - 1).toDouble(),
+    );
+  }
+
+  /// Moves the dragged endpoint to the cell the handle points at, i.e. the
+  /// finger shifted by the offset recorded when the drag started.
+  void _applyHandleDrag(Offset finger, {required bool isStart}) {
+    final target = _clampToTerminal(finger + _handleDragOffset);
+    _magnifierFocalPoint = target;
     if (isStart) {
-      renderTerminal.updateSelectionStart(globalPosition);
+      renderTerminal.updateSelectionStart(target);
     } else {
-      renderTerminal.updateSelectionEnd(globalPosition);
+      renderTerminal.updateSelectionEnd(target);
     }
   }
 
@@ -584,8 +776,8 @@ class TerminalViewState extends State<TerminalView> {
     _bumpSelectionRevision();
   }
 
-  /// The scroll delta for the current finger position. Negative scrolls up,
-  /// positive scrolls down, zero means the finger is away from both edges.
+  /// The scroll delta for the current drag target. Negative scrolls up,
+  /// positive scrolls down, zero means the target is away from both edges.
   double _autoScrollStep() {
     final finger = _handleDragPosition;
     if (finger == null || _viewportKey.currentContext == null) {
@@ -597,7 +789,7 @@ class TerminalViewState extends State<TerminalView> {
     if (threshold <= 0 || height <= threshold) {
       return 0;
     }
-    final local = render.globalToLocal(finger);
+    final local = render.globalToLocal(finger + _handleDragOffset);
     if (local.dy < threshold) {
       final intensity = ((threshold - local.dy) / threshold).clamp(0.0, 1.0);
       return -render.lineHeight * (0.5 + 0.5 * intensity);
@@ -611,29 +803,47 @@ class TerminalViewState extends State<TerminalView> {
   }
 
   void _onHandlePanEnd() {
+    _resetHandleDrag();
+    _scheduleSelectionToolbar();
+  }
+
+  /// A handle drag interrupted by the system (a competing gesture, multi-touch
+  /// or a cancelled pointer) must not leave the drag state stuck on.
+  void _onHandlePanCancel() {
+    _resetHandleDrag();
+    if (_controller.selection != null) {
+      _scheduleSelectionToolbar();
+    }
+  }
+
+  void _resetHandleDrag() {
     _draggingHandle = false;
     _magnifierFocalPoint = null;
     _handleDragPosition = null;
+    _handleDragOffset = Offset.zero;
     _stopHandleAutoScroll();
     _bumpSelectionRevision();
-    _selectionToolbarTimer?.cancel();
-    _selectionToolbarTimer = Timer(
-      const Duration(milliseconds: 150),
-      _showSelectionToolbar,
-    );
   }
 
   void _showSelectionToolbar() {
     if (!mounted ||
+        _draggingHandle ||
         _controller.selection == null ||
         _viewportKey.currentContext == null) {
       return;
     }
 
-    final rect = renderTerminal.globalSelectionRect;
-    if (rect == null) {
+    final selectionRect = renderTerminal.globalSelectionRect;
+    if (selectionRect == null) {
       return;
     }
+    // Anchor to the visible part of the selection; skip it entirely when the
+    // selection has been scrolled out of view.
+    final viewport = _terminalGlobalRect(renderTerminal);
+    if (!selectionRect.overlaps(viewport)) {
+      return;
+    }
+    final rect = selectionRect.intersect(viewport);
 
     final anchors = TextSelectionToolbarAnchors(
       primaryAnchor: rect.topCenter,
