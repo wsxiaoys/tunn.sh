@@ -189,10 +189,15 @@ String tunnelRouteLabel(TunnelRoute route) {
 /// The plain shell's agent status item in [TerminalMetaRow].
 const terminalAgentStatusKey = Key('terminalAgentStatus');
 
+/// The skeleton shown in [TerminalMetaRow]'s reserved slot while the session
+/// is connecting or dropped; it is replaced by the live row on connect.
+const terminalMetaSkeletonKey = Key('terminalMetaSkeleton');
+
 /// The slim second row of [TerminalHeader]: the shell's folder and git branch on
-/// the left, the node's cpu/mem/disk sample on the right (web's `termmeta`). It
-/// renders nothing at all while the session is not connected, so a connecting or
-/// dropped session adds no height.
+/// the left, the node's cpu/mem/disk sample on the right (web's `termmeta`). Its
+/// 18px slot (13px content + 5px resting space) is reserved in EVERY state, so
+/// the header is a constant height; while the session is not connected the slot
+/// carries a [terminalMetaSkeletonKey] skeleton instead of live values.
 class TerminalMetaRow extends StatelessWidget {
   const TerminalMetaRow({
     required this.session,
@@ -208,7 +213,7 @@ class TerminalMetaRow extends StatelessWidget {
   @override
   Widget build(BuildContext context) {
     if (!session.isConnected) {
-      return const SizedBox.shrink();
+      return _MetaSkeleton(palette: palette, brightness: brightness);
     }
     final cwd = session.cwd;
     // A plain shell's agent status (OSC 7501) rides in this row, so it never
@@ -301,6 +306,73 @@ class TerminalMetaRow extends StatelessWidget {
             ],
           ),
         ),
+      ),
+    );
+  }
+}
+
+/// The reserved-slot placeholder for a connecting (or dropped) session. It
+/// occupies exactly the live row's 18px box (13px content + 5px bottom padding)
+/// so the header never resizes, and hints the live layout with two muted bars on
+/// the left (cwd, branch) and three on the right (cpu, mem, disk). Static and
+/// dependency-free; it carries no text.
+class _MetaSkeleton extends StatelessWidget {
+  const _MetaSkeleton({required this.palette, required this.brightness});
+
+  final AppPalette palette;
+  final Brightness brightness;
+
+  @override
+  Widget build(BuildContext context) {
+    final color = palette.hairlineFor(brightness);
+    return Padding(
+      padding: const EdgeInsets.only(left: 8, right: 8, bottom: 5),
+      child: SizedBox(
+        height: 13,
+        child: Row(
+          key: terminalMetaSkeletonKey,
+          mainAxisAlignment: MainAxisAlignment.spaceBetween,
+          children: [
+            Row(
+              mainAxisSize: MainAxisSize.min,
+              children: [
+                _SkeletonBar(width: 52, color: color),
+                const SizedBox(width: 6),
+                _SkeletonBar(width: 34, color: color),
+              ],
+            ),
+            Row(
+              mainAxisSize: MainAxisSize.min,
+              children: [
+                _SkeletonBar(width: 18, color: color),
+                const SizedBox(width: 10),
+                _SkeletonBar(width: 18, color: color),
+                const SizedBox(width: 10),
+                _SkeletonBar(width: 18, color: color),
+              ],
+            ),
+          ],
+        ),
+      ),
+    );
+  }
+}
+
+/// One rounded bar of a [_MetaSkeleton].
+class _SkeletonBar extends StatelessWidget {
+  const _SkeletonBar({required this.width, required this.color});
+
+  final double width;
+  final Color color;
+
+  @override
+  Widget build(BuildContext context) {
+    return Container(
+      width: width,
+      height: 8,
+      decoration: BoxDecoration(
+        color: color,
+        borderRadius: BorderRadius.circular(4),
       ),
     );
   }
