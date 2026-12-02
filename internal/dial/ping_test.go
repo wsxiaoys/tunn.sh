@@ -357,7 +357,7 @@ func TestStartupGatherAndResolveOverlap(t *testing.T) {
 	_, err := Ping(context.Background(), PingConfig{
 		Target:        "gpu",
 		Count:         1,
-		transport:     tr,
+		Transport:     tr,
 		StunPrimary:   stunAddr,
 		StunSecondary: "off",
 		newSocket:     func() (net.PacketConn, error) { return net.ListenUDP("udp", &net.UDPAddr{IP: net.IPv4(127, 0, 0, 1)}) },
@@ -534,7 +534,7 @@ func TestPingOldNodeAllRoutesUnsupported(t *testing.T) {
 	res, err := Ping(context.Background(), PingConfig{
 		Target:    "gpu",
 		Count:     1,
-		transport: tr,
+		Transport: tr,
 		newSocket: func() (net.PacketConn, error) { return net.ListenUDP("udp", &net.UDPAddr{IP: net.IPv4(127, 0, 0, 1)}) },
 	})
 	if err != nil {
@@ -558,7 +558,7 @@ func TestPingResolveError(t *testing.T) {
 	tr := &fakePingTransport{resolveErr: errors.New("gpu: no such node")}
 	_, err := Ping(context.Background(), PingConfig{
 		Target:    "gpu",
-		transport: tr,
+		Transport: tr,
 		newSocket: func() (net.PacketConn, error) { return net.ListenUDP("udp", &net.UDPAddr{IP: net.IPv4(127, 0, 0, 1)}) },
 	})
 	if err == nil || !strings.Contains(err.Error(), "no such node") {
@@ -567,7 +567,7 @@ func TestPingResolveError(t *testing.T) {
 }
 
 func TestPingNonDiagTransport(t *testing.T) {
-	_, err := Ping(context.Background(), PingConfig{Target: "gpu", transport: &plainTransport{}})
+	_, err := Ping(context.Background(), PingConfig{Target: "gpu", Transport: &plainTransport{}})
 	if err == nil || !strings.Contains(err.Error(), "not supported") {
 		t.Fatalf("Ping err = %v; want diagnostics-not-supported", err)
 	}

@@ -47,6 +47,25 @@ abstract interface class TunnDialBackend {
     required String relayHostKey,
   });
 
+  /// Runs `tunn ping` — the four-route RTT diagnostic (LAN direct, WAN hole
+  /// punch, in-room Peer Relay, and the relay) — over the embedded engine's
+  /// shared relay connection pool and returns its raw JSON reply:
+  ///
+  ///   the PingResult JSON on success
+  ///   `{"error":"..."}`        on failure
+  ///
+  /// It does not exec ssh: it drives the in-process relay client, so it works on
+  /// iOS. BLOCKING (up to ~25s), so the caller must run it off the UI thread (a
+  /// background isolate). [relayHostKey] is the relay's pinned authorized_keys
+  /// line, or `""` to accept any (matching [start]).
+  String ping({
+    required String relay,
+    required String target,
+    required String user,
+    required String keyPem,
+    required String relayHostKey,
+  });
+
   /// Drops every pooled relay connection, so an app returning from the iOS
   /// background or switching networks does not stall on a half-open socket. The
   /// next dial / room-info call dials fresh. Returns `{"ok":true}`.
@@ -93,13 +112,30 @@ typedef _RoomInfoDart =
     );
 typedef _ResetRelayNative = Pointer<Utf8> Function();
 typedef _ResetRelayDart = Pointer<Utf8> Function();
+typedef _PingNative =
+    Pointer<Utf8> Function(
+      Pointer<Utf8>,
+      Pointer<Utf8>,
+      Pointer<Utf8>,
+      Pointer<Utf8>,
+      Pointer<Utf8>,
+    );
+typedef _PingDart =
+    Pointer<Utf8> Function(
+      Pointer<Utf8>,
+      Pointer<Utf8>,
+      Pointer<Utf8>,
+      Pointer<Utf8>,
+      Pointer<Utf8>,
+    );
 typedef _FreeNative = Void Function(Pointer<Utf8>);
 typedef _FreeDart = void Function(Pointer<Utf8>);
 
 /// The embedded Go `tunn dial` engine, exposed to dart:ffi through its C API:
 /// `tunn_dial_start` (returns `127.0.0.1:<port>`), `tunn_dial_stop`,
 /// `tunn_dial_status` (the live route), `tunn_netcheck` (the local NAT/edge
-/// check), and `tunn_dial_free`.
+/// check), `tunn_ping` (the four-route RTT diagnostic over the in-process relay
+/// client), and `tunn_dial_free`.
 ///
 /// On macOS the engine ships as the `libtunn.dylib` built by `make dial-lib`
 /// and linked into the app bundle; it is loaded there with [DynamicLibrary.open].
@@ -114,6 +150,7 @@ class TunnDialLibrary implements TunnDialBackend {
     this._stop,
     this._status,
     this._netcheck,
+    this._ping,
     this._free,
     this._roomInfo,
     this._resetRelay,
@@ -123,6 +160,7 @@ class TunnDialLibrary implements TunnDialBackend {
   final _StopDart _stop;
   final _StatusDart _status;
   final _NetcheckDart _netcheck;
+  final _PingDart _ping;
   final _FreeDart _free;
 
   /// The room-info / relay-reset symbols. Release builds gate every exported
@@ -176,7 +214,7 @@ class TunnDialLibrary implements TunnDialBackend {
     return null;
   }
 
-  /// Resolves the seven C symbols from [open]; returns null (rather than
+  /// Resolves the eight C symbols from [open]; returns null (rather than
   /// throwing) when the library cannot be loaded or a symbol is missing, so one
   /// bad candidate does not abort the search.
   static TunnDialLibrary? _openLibrary(DynamicLibrary Function() open) {
@@ -187,6 +225,7 @@ class TunnDialLibrary implements TunnDialBackend {
         lib.lookupFunction<_StopNative, _StopDart>('tunn_dial_stop'),
         lib.lookupFunction<_StatusNative, _StatusDart>('tunn_dial_status'),
         lib.lookupFunction<_NetcheckNative, _NetcheckDart>('tunn_netcheck'),
+        lib.lookupFunction<_PingNative, _PingDart>('tunn_ping'),
         lib.lookupFunction<_FreeNative, _FreeDart>('tunn_dial_free'),
         lib.lookupFunction<_RoomInfoNative, _RoomInfoDart>('tunn_room_info'),
         lib.lookupFunction<_ResetRelayNative, _ResetRelayDart>('tunn_relay_reset'),
@@ -292,6 +331,39 @@ class TunnDialLibrary implements TunnDialBackend {
     } finally {
       malloc
         ..free(relayC)
+        ..free(userC)
+        ..free(keyC)
+        ..free(hostKeyC);
+    }
+  }
+
+  @override
+  String ping({
+    required String relay,
+    required String target,
+    required String user,
+    required String keyPem,
+    required String relayHostKey,
+  }) {
+    final relayC = relay.toNativeUtf8();
+    final targetC = target.toNativeUtf8();
+    final userC = user.toNativeUtf8();
+    final keyC = keyPem.toNativeUtf8();
+    final hostKeyC = relayHostKey.toNativeUtf8();
+    try {
+      final result = _ping(relayC, targetC, userC, keyC, hostKeyC);
+      if (result == nullptr) {
+        return '{"error":"the tunn dial bridge returned nothing"}';
+      }
+      try {
+        return result.toDartString();
+      } finally {
+        _free(result);
+      }
+    } finally {
+      malloc
+        ..free(relayC)
+        ..free(targetC)
         ..free(userC)
         ..free(keyC)
         ..free(hostKeyC);
