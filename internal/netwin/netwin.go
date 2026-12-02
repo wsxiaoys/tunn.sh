@@ -35,6 +35,15 @@ const (
 	QUICConnWindowInitial   = 4 << 20  // 4 MiB
 	QUICConnWindowMax       = 32 << 20 // 32 MiB
 
+	// QUICInitialPacketSize pins the initial UDP payload size to RFC 9000's
+	// minimum safe value (1200 B = 1228 B IPv4 / 1248 B IPv6). quic-go v0.66
+	// defaults to 1280 B UDP payload (1308 B IPv4), which exceeds standard
+	// 1280-MTU VPN/TUN/WireGuard/cellular tunnels (1252 B IPv4 UDP cap) and
+	// silently blackholes the handshake when the sender's local NIC has a
+	// 1500-byte MTU (no EMSGSIZE). Path MTU Discovery (RFC 8899) stays enabled
+	// and probes upward to the true path MTU once the handshake completes.
+	QUICInitialPacketSize uint16 = 1200
+
 	// QUICMaxIncomingStreams caps the streams a peer may open before the
 	// preface times out: each direct or peer-relay connection carries exactly
 	// one bidirectional stream, so a small cap denies an idle-stream flood.

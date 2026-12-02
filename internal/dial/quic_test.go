@@ -16,6 +16,12 @@ func TestQUICConfigWindows(t *testing.T) {
 	if c.KeepAlivePeriod != netwin.QUICKeepAlive {
 		t.Errorf("KeepAlivePeriod = %s, want %s", c.KeepAlivePeriod, netwin.QUICKeepAlive)
 	}
+	if c.InitialPacketSize != netwin.QUICInitialPacketSize {
+		t.Errorf("InitialPacketSize = %d, want %d", c.InitialPacketSize, netwin.QUICInitialPacketSize)
+	}
+	if c.DisablePathMTUDiscovery {
+		t.Error("DisablePathMTUDiscovery = true, want false (PMTUD must remain enabled)")
+	}
 	if c.InitialStreamReceiveWindow != netwin.QUICStreamWindowInitial {
 		t.Errorf("InitialStreamReceiveWindow = %d, want %d", c.InitialStreamReceiveWindow, netwin.QUICStreamWindowInitial)
 	}

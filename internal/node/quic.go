@@ -14,6 +14,7 @@ func quicConfig() *quic.Config {
 	return &quic.Config{
 		MaxIdleTimeout:                 netwin.QUICIdleTimeout,
 		KeepAlivePeriod:                netwin.QUICKeepAlive,
+		InitialPacketSize:              netwin.QUICInitialPacketSize,
 		InitialStreamReceiveWindow:     netwin.QUICStreamWindowInitial,
 		MaxStreamReceiveWindow:         netwin.QUICStreamWindowMax,
 		InitialConnectionReceiveWindow: netwin.QUICConnWindowInitial,
