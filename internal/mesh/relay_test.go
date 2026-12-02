@@ -234,12 +234,15 @@ func TestMeshPickRelays(t *testing.T) {
 
 // TestPickRelaysLegReachability pins the both-legs reachability filter: a peer
 // relay R is offered only when BOTH the caller -> R and the target -> R legs
-// can reach it. A leg reaches R when R is co-located with it (same observed
-// public IP or private LAN subnet), R sits on a direct public IP, or both that
-// leg and R have an srflx candidate (the cone-to-cone hole punch). A leg
-// without srflx (symmetric NAT) therefore drops every cone-NAT R it is not
-// co-located with — the case that made the server signal an unreachable relay
-// and stall the caller for seconds.
+// can reach it. A leg reaches R when R is on that leg's private LAN subnet (or
+// the same host via loopback), R sits on a direct public IP, or both that leg
+// and R have an srflx candidate (the cone-to-cone hole punch). A shared
+// observed public IP is NOT reachability: hosts behind one NAT (sandboxes,
+// CGNAT, cloud NAT gateways) share an egress IP without being mutually
+// reachable, so a leg without srflx (symmetric NAT) drops every cone-NAT R it
+// shares no LAN/loopback with — the false positive that made the server signal
+// an unreachable relay and stall the caller for seconds. Shared PublicIP still
+// ranks two reachable cone legs Tier 1.
 func TestPickRelaysLegReachability(t *testing.T) {
 	relayKind := []string{proto.StreamSSH, proto.StreamRelay}
 	now := time.Date(2026, 1, 1, 0, 0, 0, 0, time.UTC)
@@ -297,6 +300,41 @@ func TestPickRelaysLegReachability(t *testing.T) {
 		bHasSrflx: true,
 	}
 
+	// The prod repro: a symmetric leg (a microsandbox VM on 172.16.0.6) and a
+	// cone leg (a host on 192.168.4.24) share one egress public IP
+	// (98.35.218.108) but sit on different private subnets with no NAT
+	// hairpinning. Sharing the public IP must NOT make a cone-NAT relay
+	// reachable by the symmetric leg; only its LAN or a direct public IP may.
+	anSymEgress := relayAnchors{
+		aPublic: "98.35.218.108", aAddrs: hostAddrs("98.35.218.108", []proto.Candidate{cand("host", "172.16.0.6", 1)}),
+		bPublic: "16.5.200.33", bAddrs: hostAddrs("16.5.200.33", []proto.Candidate{cand("host", "192.168.4.24", 1)}),
+		bHasSrflx: true,
+	}
+	// Same shared egress, but now the caller leg is cone-capable too: the
+	// shared public IP is a Tier-1 ranking signal for two reachable cone legs.
+	anBothConeEgress := relayAnchors{
+		aPublic: "98.35.218.108", aAddrs: hostAddrs("98.35.218.108", []proto.Candidate{cand("host", "172.16.0.6", 1)}),
+		aHasSrflx: true,
+		bPublic:   "16.5.200.33", bAddrs: hostAddrs("16.5.200.33", []proto.Candidate{cand("host", "192.168.4.24", 1)}),
+		bHasSrflx: true,
+	}
+	// Both legs share only loopback (same host) and no public IP is known.
+	anLoopback := relayAnchors{
+		aAddrs: hostAddrs("", []proto.Candidate{cand("host", "127.0.0.1", 1)}),
+		bAddrs: hostAddrs("", []proto.Candidate{cand("host", "127.0.0.1", 2)}),
+	}
+	// A cone-NAT relay behind the shared egress IP (tinybox): a host on a
+	// different private subnet plus an srflx on the shared public IP.
+	egressCone := relayPeer{Key: "egressCone", Kinds: relayKind, PublicIP: "98.35.218.108", Platform: "linux/amd64", Since: t3,
+		Candidates: []proto.Candidate{cand("host", "192.168.4.24", 4), cand("srflx", "98.35.218.108", 4)}}
+	// A relay on the symmetric leg's own private subnet, cone-capable (srflx)
+	// so the other, cone leg can still punch it.
+	lanSym := relayPeer{Key: "lanSym", Kinds: relayKind, Platform: "linux/amd64", Since: t2,
+		Candidates: []proto.Candidate{cand("host", "172.16.0.7", 5), cand("srflx", "98.35.218.108", 5)}}
+	// A relay that shares only loopback with both legs (the same host).
+	loopback := relayPeer{Key: "loopback", Kinds: relayKind, Platform: "linux/amd64", Since: t1,
+		Candidates: []proto.Candidate{cand("host", "127.0.0.1", 3)}}
+
 	cases := []struct {
 		name  string
 		an    relayAnchors
@@ -336,6 +374,39 @@ func TestPickRelaysLegReachability(t *testing.T) {
 			an:    anBothCone,
 			peers: []relayPeer{coneNat, public, coA, lanB},
 			want:  []string{"coA", "public", "coneNat"},
+		},
+		{
+			// Prod repro: the symmetric leg shares only the egress PublicIP
+			// with a cone-NAT relay on a different private subnet, so the
+			// relay must be filtered out — the false positive that stalled the
+			// caller. The direct public node is still offered.
+			name:  "symmetric leg, cone relay sharing only the egress public IP",
+			an:    anSymEgress,
+			peers: []relayPeer{egressCone, public},
+			want:  []string{"public"},
+		},
+		{
+			// A relay on the symmetric leg's own private subnet is reachable
+			// (with srflx so the other, cone leg can punch it).
+			name:  "symmetric leg, relay on its LAN subnet",
+			an:    anSymEgress,
+			peers: []relayPeer{lanSym, egressCone},
+			want:  []string{"lanSym"},
+		},
+		{
+			// Both legs cone-capable: the shared egress PublicIP still ranks
+			// the relay Tier 1, ahead of a direct public node.
+			name:  "both cone, cone relay sharing the egress public IP ranked tier 1",
+			an:    anBothConeEgress,
+			peers: []relayPeer{public, egressCone},
+			want:  []string{"egressCone", "public"},
+		},
+		{
+			// Same host: loopback stays reachable even by symmetric legs.
+			name:  "loopback is reachable by symmetric legs",
+			an:    anLoopback,
+			peers: []relayPeer{loopback, coneNat},
+			want:  []string{"loopback"},
 		},
 	}
 	for _, c := range cases {
