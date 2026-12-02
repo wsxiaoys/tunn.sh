@@ -5,6 +5,7 @@ import 'package:conduit/core/app_failure.dart';
 import 'package:conduit/core/theme/terminal_appearance.dart';
 import 'package:conduit/features/room/domain/room_target.dart';
 import 'package:conduit/features/sftp/domain/sftp_session.dart';
+import 'package:conduit/features/terminal/domain/conversation.dart';
 import 'package:conduit/features/terminal/domain/network_connectivity.dart';
 import 'package:conduit/features/terminal/domain/node_status.dart';
 import 'package:conduit/features/terminal/domain/roaming_terminal_session.dart';
@@ -33,6 +34,7 @@ class TerminalSessionController extends ChangeNotifier {
     required this.repository,
     this.connectivity,
     this.statePollInterval = const Duration(seconds: 3),
+    this.conversationPollInterval = const Duration(seconds: 2),
     this.cpuWarmupDelay = const Duration(milliseconds: 1200),
     this.prefetchDebounce = const Duration(milliseconds: 1200),
     this.reconnectInitialDelay = const Duration(seconds: 1),
@@ -52,6 +54,10 @@ class TerminalSessionController extends ChangeNotifier {
   /// How often the terminal's state (cwd, node stats, muxer tabs) is refreshed
   /// over `tunn.ctrl:0` while connected — one request carries all three.
   final Duration statePollInterval;
+
+  /// How often the Chat view re-fetches the agent conversation. It polls only
+  /// while the view is mounted ([startConversationPolling]).
+  final Duration conversationPollInterval;
 
   /// A second state read this long after connect, because Linux `/proc/stat`
   /// needs two samples to compute a CPU percentage.
@@ -114,6 +120,7 @@ class TerminalSessionController extends ChangeNotifier {
   String _muxer = '';
   List<TerminalTab> _tabs = const [];
   AgentStatus? _agentStatus;
+  String _harness = '';
   Timer? _stateTimer;
   Timer? _cpuWarmupTimer;
   Timer? _prefetchTimer;
@@ -122,6 +129,20 @@ class TerminalSessionController extends ChangeNotifier {
   // Bumped whenever polling stops, so an in-flight poll that resolves after a
   // disconnect cannot repopulate the cleared status.
   int _statusEpoch = 0;
+
+  // ── Chat view ──
+  bool _chatView = false;
+  // The tab the loaded conversation belongs to ('' for the plain shell).
+  String _conversationTabId = '';
+  ConversationSnapshot? _conversation;
+  List<ConversationMessage> _messages = const [];
+  bool _conversationFailed = false;
+  bool _sendingPrompt = false;
+  Timer? _conversationTimer;
+  bool _fetchingConversation = false;
+  // Bumped whenever the loaded conversation is discarded (tab switch, view
+  // closed), so an in-flight fetch for the old target is dropped.
+  int _conversationEpoch = 0;
 
   static const _iosDuplicateEnterWindow = Duration(milliseconds: 80);
 
@@ -192,6 +213,216 @@ class TerminalSessionController extends ChangeNotifier {
   bool get hasBackgroundBlockedTab =>
       hasTabs &&
       tabs.any((tab) => !tab.active && (tab.status?.isBlocked ?? false));
+
+  /// The plain shell's coding agent; empty with a muxer attached.
+  String get harness => _harness;
+
+  /// The coding agent in the focused tab, or the plain shell's: `claude`,
+  /// `codex`, `opencode`, `pi`, or empty when there is none (always on tmux).
+  /// A non-empty harness offers the Chat view.
+  String get activeHarness => hasTabs ? (activeTab?.harness ?? '') : _harness;
+
+  /// The tab a conversation request addresses: the focused tab's id, or empty
+  /// for the plain shell.
+  String get _conversationTarget => hasTabs ? (activeTab?.id ?? '') : '';
+
+  /// Whether the Chat view is showing instead of the terminal.
+  bool get isChatView => _chatView;
+
+  /// The latest conversation reply (harness, model, status), or null until the
+  /// first one lands.
+  ConversationSnapshot? get conversation => _conversation;
+
+  /// The conversation's messages, oldest first.
+  List<ConversationMessage> get conversationMessages => _messages;
+
+  /// Whether the last conversation fetch failed with nothing loaded yet (an
+  /// older node without the op, or an unreachable one).
+  bool get conversationFailed => _conversationFailed;
+
+  /// Whether a prompt is on its way to the node.
+  bool get sendingPrompt => _sendingPrompt;
+
+  /// The Chat composer's unsent text, kept across view switches.
+  String chatDraft = '';
+
+  /// The agent's status for the Chat view: the conversation's own, else the
+  /// focused tab's (or the plain shell's) from the state poll.
+  AgentStatus? get conversationStatus =>
+      _conversation?.status ??
+      (hasTabs ? activeTab?.status : _agentStatus);
+
+  /// Shows the Chat view for the focused tab's agent. A no-op without one.
+  void openChatView() {
+    if (_chatView || activeHarness.isEmpty) {
+      return;
+    }
+    _chatView = true;
+    _resetConversation();
+    _notifyStatus();
+  }
+
+  /// Returns to the terminal. The loaded conversation is dropped; the next
+  /// [openChatView] fetches afresh.
+  void closeChatView() {
+    if (!_chatView) {
+      return;
+    }
+    _chatView = false;
+    _resetConversation();
+    _notifyStatus();
+  }
+
+  /// Toggles between the terminal and the Chat view.
+  void toggleChatView() => _chatView ? closeChatView() : openChatView();
+
+  /// Starts polling the conversation; the Chat view calls it on mount and
+  /// [stopConversationPolling] on unmount, so nothing polls while the
+  /// terminal is showing.
+  void startConversationPolling() {
+    _conversationTimer?.cancel();
+    unawaited(refreshConversation());
+    _conversationTimer = Timer.periodic(
+      conversationPollInterval,
+      (_) => unawaited(refreshConversation()),
+    );
+  }
+
+  void stopConversationPolling() {
+    _conversationTimer?.cancel();
+    _conversationTimer = null;
+  }
+
+  /// Whether the Chat view's conversation poll is running.
+  bool get isPollingConversation => _conversationTimer != null;
+
+  /// Fetches the conversation increment since the last cursor and folds it in.
+  /// An `available: false` reply returns to the terminal.
+  Future<void> refreshConversation() async {
+    if (_disposed || !_chatView || !isConnected || _fetchingConversation) {
+      return;
+    }
+    final aux = _aux;
+    if (aux == null) {
+      return;
+    }
+    _fetchingConversation = true;
+    final epoch = _conversationEpoch;
+    final previous = _conversation;
+    ConversationSnapshot? reply;
+    try {
+      reply = await aux.fetchConversation(
+        tabId: _conversationTabId,
+        cursor: previous?.cursor ?? '',
+        sessionId: previous?.sessionId ?? '',
+      );
+    } catch (_) {
+      reply = null;
+    } finally {
+      _fetchingConversation = false;
+    }
+    if (_disposed || !_chatView || epoch != _conversationEpoch) {
+      return;
+    }
+    if (reply == null) {
+      // A failed poll keeps what is shown; with nothing shown yet, say so.
+      if (previous == null && !_conversationFailed) {
+        _conversationFailed = true;
+        _notifyStatus();
+      }
+      return;
+    }
+    if (!reply.available) {
+      closeChatView();
+      return;
+    }
+    final messages = reply.mergeInto(_messages);
+    final changed =
+        reply != previous ||
+        _conversationFailed ||
+        !identical(messages, _messages);
+    _conversation = reply;
+    _messages = messages;
+    _conversationFailed = false;
+    if (changed) {
+      _notifyStatus();
+    }
+  }
+
+  /// Sends [text] to the agent in the focused tab as one prompt. Refused
+  /// locally while the agent is blocked on the terminal; on success the
+  /// draft is cleared and the conversation refreshed at once.
+  Future<ConversationSendResult> sendPrompt(String text) async {
+    final prompt = text.trim();
+    if (prompt.isEmpty) {
+      return const ConversationSendResult.refused('Nothing to send.');
+    }
+    if (conversationStatus?.isBlocked ?? false) {
+      return const ConversationSendResult.refused(
+        'The agent is waiting in the terminal.',
+      );
+    }
+    final aux = _aux;
+    if (aux == null || !isConnected) {
+      return const ConversationSendResult.refused('Not connected to a node.');
+    }
+    if (_sendingPrompt) {
+      return const ConversationSendResult.refused('Already sending.');
+    }
+    _sendingPrompt = true;
+    _notifyStatus();
+    ConversationSendResult result;
+    try {
+      result = await aux.sendConversationPrompt(
+        prompt,
+        tabId: _conversationTarget,
+      );
+    } catch (_) {
+      result = const ConversationSendResult.refused(
+        'The prompt could not be sent.',
+      );
+    } finally {
+      _sendingPrompt = false;
+    }
+    if (_disposed) {
+      return result;
+    }
+    if (result.ok) {
+      chatDraft = '';
+    }
+    _notifyStatus();
+    if (result.ok) {
+      unawaited(refreshConversation());
+    }
+    return result;
+  }
+
+  /// Drops the loaded conversation and rebinds it to the focused tab.
+  void _resetConversation() {
+    _conversationEpoch += 1;
+    _conversationTabId = _conversationTarget;
+    _conversation = null;
+    _messages = const [];
+    _conversationFailed = false;
+    _fetchingConversation = false;
+  }
+
+  /// Follows a tab switch while the Chat view is open: load the new tab's
+  /// conversation, or fall back to the terminal when it runs no agent.
+  void _syncConversationTarget() {
+    if (!_chatView || _conversationTarget == _conversationTabId) {
+      return;
+    }
+    if (activeHarness.isEmpty) {
+      _chatView = false;
+      _resetConversation();
+      return;
+    }
+    _resetConversation();
+    if (_conversationTimer != null) {
+      unawaited(refreshConversation());
+    }
+  }
 
   /// The auxiliary capabilities of the active session, when it exposes any.
   SshSessionAux? get _aux {
@@ -710,6 +941,11 @@ class TerminalSessionController extends ChangeNotifier {
     _muxer = '';
     _tabs = const [];
     _agentStatus = null;
+    _harness = '';
+    // A dropped session falls back to the terminal, where the disconnect
+    // overlay and reconnect live.
+    _chatView = false;
+    _resetConversation();
   }
 
   /// Debounces a files prefetch for a new [cwd], so a shell that walks through
@@ -801,7 +1037,12 @@ class TerminalSessionController extends ChangeNotifier {
       _agentStatus = state.status;
       changed = true;
     }
+    if (state.harness != _harness) {
+      _harness = state.harness;
+      changed = true;
+    }
     if (changed) {
+      _syncConversationTarget();
       _notifyStatus();
     }
   }
@@ -814,6 +1055,7 @@ class TerminalSessionController extends ChangeNotifier {
       _tabs = List.unmodifiable([
         for (final tab in _tabs) tab.copyWith(active: tab.id == id),
       ]);
+      _syncConversationTarget();
       _notifyStatus();
     }
     return _runTabAction(TerminalTabAction.select, id: id);
@@ -958,6 +1200,7 @@ class TerminalSessionController extends ChangeNotifier {
     _cancelAutoReconnect();
     _connectionGeneration += 1;
     _stopStatusPolling();
+    stopConversationPolling();
     _clearNodeStatus();
     unawaited(_resetFilesCache());
     _tunnelRouteListenable?.removeListener(_handleTunnelRouteChanged);

@@ -1,6 +1,7 @@
 import 'dart:async';
 import 'dart:convert';
 
+import 'package:conduit/features/terminal/domain/conversation.dart';
 import 'package:conduit/features/terminal/domain/term_state.dart';
 import 'package:dartssh2/dartssh2.dart';
 
@@ -81,6 +82,44 @@ class TunnCtrlClient {
         'action': action.wireName,
         if (id != null && id.isNotEmpty) 'id': id,
         if (workspace != null && workspace.isNotEmpty) 'workspace': workspace,
+      }),
+    );
+  }
+
+  /// Fetches the coding-agent conversation bound to tab [tabId] (empty: the
+  /// active tab or the plain shell) since [cursor], echoing the previous
+  /// reply's [sessionId] so the node can detect a session switch. Null on an
+  /// `{"error":...}` reply or any other failure; an unbound tab is
+  /// [ConversationSnapshot.unavailable].
+  Future<ConversationSnapshot?> fetchConversation({
+    String? tabId,
+    String? cursor,
+    String? sessionId,
+  }) async {
+    final response = await _request({
+      'op': 'conversation',
+      'action': 'fetch',
+      'tab_id': tabId ?? '',
+      'cursor': cursor ?? '',
+      'session_id': sessionId ?? '',
+    });
+    if (response == null || response.containsKey('error')) {
+      return null;
+    }
+    return ConversationSnapshot.fromJson(response);
+  }
+
+  /// Types [text] into the agent on tab [tabId] as one submitted prompt.
+  Future<ConversationSendResult> sendConversationPrompt(
+    String text, {
+    String? tabId,
+  }) async {
+    return ConversationSendResult.fromJson(
+      await _request({
+        'op': 'conversation',
+        'action': 'send',
+        'tab_id': tabId ?? '',
+        'text': text,
       }),
     );
   }

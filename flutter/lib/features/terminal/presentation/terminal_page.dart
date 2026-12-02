@@ -15,6 +15,7 @@ import 'package:conduit/features/terminal/presentation/terminal_session_controll
 import 'package:conduit/features/terminal/presentation/terminal_upload_controller.dart';
 import 'package:conduit/features/terminal/presentation/terminal_workspace_controller.dart';
 import 'package:conduit/features/terminal/presentation/widgets/empty_terminal_state.dart';
+import 'package:conduit/features/terminal/presentation/widgets/terminal_conversation_view.dart';
 import 'package:conduit/features/terminal/presentation/widgets/terminal_disconnected_overlay.dart';
 import 'package:conduit/features/terminal/presentation/widgets/terminal_files_panel.dart';
 import 'package:conduit/features/terminal/presentation/widgets/terminal_header.dart';
@@ -272,6 +273,23 @@ class _TerminalPageState extends State<TerminalPage> {
     );
   }
 
+  /// Switches between the terminal and the Chat view. The terminal stays
+  /// mounted underneath, so the session, its size and scrollback are
+  /// untouched by the switch.
+  void _toggleChatView(TerminalSessionController session) {
+    _dismissKeyboard();
+    session.toggleChatView();
+    if (!session.isChatView) {
+      _focusTerminalIfDirect();
+    }
+  }
+
+  void _openTerminalFromChat(TerminalSessionController session) {
+    _dismissKeyboard();
+    session.closeChatView();
+    _focusTerminalIfDirect();
+  }
+
   Future<void> _openFilesPanel(TerminalSessionController session) async {
     await showTerminalFilesPanel(
       context: context,
@@ -280,6 +298,130 @@ class _TerminalPageState extends State<TerminalPage> {
       brightness: Theme.of(context).brightness,
     );
     _focusTerminalIfDirect();
+  }
+
+  /// The live terminal: the surface with its overlays, the compose line and
+  /// the key bar.
+  List<Widget> _buildTerminalPane(
+    TerminalSessionController activeSession,
+    AppPalette palette,
+    Brightness brightness,
+  ) {
+    return [
+      Expanded(
+        child: Stack(
+          children: [
+            Container(
+              color: palette.terminalBackgroundFor(brightness),
+              // One terminal page = one node. Only the active session
+              // is mounted; the VT buffer lives on the session's
+              // Terminal, so re-attaching repaints the scrollback.
+              child: TerminalSurface(
+                key: ValueKey(activeSession.host.id),
+                session: activeSession,
+                palette: palette,
+                brightness: brightness,
+                fontFamily: widget
+                    .themeController
+                    .terminalFont
+                    .fontFamily,
+                fontSize: widget.themeController.terminalFontSize,
+                onFontSizeChanged: (fontSize) {
+                  unawaited(
+                    widget.themeController.setTerminalFontSize(
+                      fontSize,
+                    ),
+                  );
+                },
+                terminalMouseInput:
+                    widget.themeController.terminalMouseInput,
+                focusNode: _focusNode,
+                readOnly: _inputLineMode,
+                onTapTerminal: _inputLineMode
+                    ? _dismissKeyboard
+                    : null,
+                onTapUrl: widget.onOpenBrowserUrl == null
+                    ? null
+                    : _handleTerminalUrlTap,
+              ),
+            ),
+            // The resume link is detached but the session is
+            // intact: a banner, not a takeover — the engine is
+            // redialing, the shell keeps running, and the compose
+            // input below stays usable (buffered keystrokes replay
+            // on reattach), so it must not intercept pointers.
+            if (activeSession.linkReconnecting)
+              Positioned(
+                top: 0,
+                left: 0,
+                right: 0,
+                child: IgnorePointer(
+                  child: TerminalReconnectingNotice(
+                    palette: palette,
+                    brightness: brightness,
+                  ),
+                ),
+              ),
+            if (activeSession.status ==
+                    TerminalConnectionStatus.disconnected ||
+                activeSession.status ==
+                    TerminalConnectionStatus.failed)
+              Positioned.fill(
+                child: TerminalDisconnectedOverlay(
+                  isReconnecting: activeSession.isReconnecting,
+                  failed:
+                      activeSession.status ==
+                      TerminalConnectionStatus.failed,
+                  palette: palette,
+                  brightness: brightness,
+                  onReconnect: () =>
+                      unawaited(activeSession.reconnect()),
+                ),
+              ),
+          ],
+        ),
+      ),
+      if (_inputLineMode)
+        _ComposeInputBar(
+          palette: palette,
+          brightness: brightness,
+          initialText: _composeDraft,
+          onSend: (line) {
+            // Send the line, then deliver Enter as a SEPARATE write a
+            // short moment later. Some remote TUIs (e.g. Claude Code
+            // and other Ink/readline apps) classify a single terminal
+            // read that contains a long line ending in CR as a *paste*
+            // and insert the trailing CR as a literal newline instead
+            // of submitting — so a wrapping compose line silently fails
+            // to send. Delivering Enter in its own read makes it an
+            // isolated keypress that submits regardless of line length.
+            activeSession.sendText(line);
+            Future.delayed(const Duration(milliseconds: 120), () {
+              activeSession.sendKey(TerminalKey.enter);
+            });
+            setState(() {
+              _composeDraft = '';
+            });
+          },
+          // Insert without Enter: raw text, no trailing CR, so it can
+          // be completed before submitting (Web mobile's button).
+          onInsert: activeSession.sendText,
+          modifiersArmed: () =>
+              activeSession.keyboard.ctrl ||
+              activeSession.keyboard.alt,
+          onModifierChord: activeSession.sendModifierChord,
+          // Preserve the unsent draft across an Input line toggle.
+          onDraftChanged: (draft) => _composeDraft = draft,
+        ),
+      TerminalKeyboardBar(
+        controller: activeSession,
+        focusNode: _focusNode,
+        palette: palette,
+        brightness: brightness,
+        rows: widget.themeController.terminalKeyboardRows,
+        inputLineActive: _inputLineMode,
+      ),
+    ];
   }
 
   @override
@@ -297,6 +439,7 @@ class _TerminalPageState extends State<TerminalPage> {
             builder: (context, _) {
               final activeSession = widget.workspace.activeSession;
               final brightness = Theme.of(context).brightness;
+              final chatView = activeSession?.isChatView ?? false;
               if (activeSession == null) {
                 return TunnBackdrop(
                   palette: palette,
@@ -327,120 +470,48 @@ class _TerminalPageState extends State<TerminalPage> {
                       ),
                       inputLineActive: _inputLineMode,
                       keyboardUp: keyboardUp,
-                      onToggleKeyboardCompose: _handleKeyboardComposeToggle,
+                      onToggleKeyboardCompose: chatView
+                          ? null
+                          : _handleKeyboardComposeToggle,
+                      onToggleChat: () => _toggleChatView(activeSession),
                     ),
                     Expanded(
                       child: Stack(
                         children: [
-                          Container(
-                            color: palette.terminalBackgroundFor(brightness),
-                            // One terminal page = one node. Only the active session
-                            // is mounted; the VT buffer lives on the session's
-                            // Terminal, so re-attaching repaints the scrollback.
-                            child: TerminalSurface(
-                              key: ValueKey(activeSession.host.id),
-                              session: activeSession,
-                              palette: palette,
-                              brightness: brightness,
-                              fontFamily: widget
-                                  .themeController
-                                  .terminalFont
-                                  .fontFamily,
-                              fontSize: widget.themeController.terminalFontSize,
-                              onFontSizeChanged: (fontSize) {
-                                unawaited(
-                                  widget.themeController.setTerminalFontSize(
-                                    fontSize,
-                                  ),
-                                );
-                              },
-                              terminalMouseInput:
-                                  widget.themeController.terminalMouseInput,
-                              focusNode: _focusNode,
-                              readOnly: _inputLineMode,
-                              onTapTerminal: _inputLineMode
-                                  ? _dismissKeyboard
-                                  : null,
-                              onTapUrl: widget.onOpenBrowserUrl == null
-                                  ? null
-                                  : _handleTerminalUrlTap,
-                            ),
-                          ),
-                          // The resume link is detached but the session is
-                          // intact: a banner, not a takeover — the engine is
-                          // redialing, the shell keeps running, and the compose
-                          // input below stays usable (buffered keystrokes replay
-                          // on reattach), so it must not intercept pointers.
-                          if (activeSession.linkReconnecting)
-                            Positioned(
-                              top: 0,
-                              left: 0,
-                              right: 0,
-                              child: IgnorePointer(
-                                child: TerminalReconnectingNotice(
-                                  palette: palette,
-                                  brightness: brightness,
+                          // The terminal, its compose line and key bar stay
+                          // mounted and laid out under the Chat view, so
+                          // switching views never resizes the pty; they only
+                          // stop taking focus and pointers.
+                          ExcludeFocus(
+                            excluding: chatView,
+                            child: IgnorePointer(
+                              ignoring: chatView,
+                              child: Column(
+                                children: _buildTerminalPane(
+                                  activeSession,
+                                  palette,
+                                  brightness,
                                 ),
                               ),
                             ),
-                          if (activeSession.status ==
-                                  TerminalConnectionStatus.disconnected ||
-                              activeSession.status ==
-                                  TerminalConnectionStatus.failed)
+                          ),
+                          if (chatView)
                             Positioned.fill(
-                              child: TerminalDisconnectedOverlay(
-                                isReconnecting: activeSession.isReconnecting,
-                                failed:
-                                    activeSession.status ==
-                                    TerminalConnectionStatus.failed,
+                              child: TerminalConversationView(
+                                key: ValueKey('chat:${activeSession.host.id}'),
+                                session: activeSession,
                                 palette: palette,
                                 brightness: brightness,
-                                onReconnect: () =>
-                                    unawaited(activeSession.reconnect()),
+                                codeFontFamily: widget
+                                    .themeController
+                                    .terminalFont
+                                    .fontFamily,
+                                onOpenTerminal: () =>
+                                    _openTerminalFromChat(activeSession),
                               ),
                             ),
                         ],
                       ),
-                    ),
-                    if (_inputLineMode)
-                      _ComposeInputBar(
-                        palette: palette,
-                        brightness: brightness,
-                        initialText: _composeDraft,
-                        onSend: (line) {
-                          // Send the line, then deliver Enter as a SEPARATE write a
-                          // short moment later. Some remote TUIs (e.g. Claude Code
-                          // and other Ink/readline apps) classify a single terminal
-                          // read that contains a long line ending in CR as a *paste*
-                          // and insert the trailing CR as a literal newline instead
-                          // of submitting — so a wrapping compose line silently fails
-                          // to send. Delivering Enter in its own read makes it an
-                          // isolated keypress that submits regardless of line length.
-                          activeSession.sendText(line);
-                          Future.delayed(const Duration(milliseconds: 120), () {
-                            activeSession.sendKey(TerminalKey.enter);
-                          });
-                          setState(() {
-                            _composeDraft = '';
-                          });
-                        },
-                        // Insert without Enter: raw text, no trailing CR, so it can
-                        // be completed before submitting (Web mobile's button).
-                        onInsert: activeSession.sendText,
-                        modifiersArmed: () =>
-                            activeSession.keyboard.ctrl ||
-                            activeSession.keyboard.alt,
-                        onModifierChord: activeSession.sendModifierChord,
-                        // Preserve the unsent draft across an Input line toggle.
-                        onDraftChanged: (draft) => _composeDraft = draft,
-                      ),
-                    TerminalKeyboardBar(
-                      controller: activeSession,
-                      focusNode: _focusNode,
-                      palette: palette,
-                      brightness: brightness,
-                      rows: widget.themeController.terminalKeyboardRows,
-                      inputLineActive: _inputLineMode,
                     ),
                   ],
                 ),

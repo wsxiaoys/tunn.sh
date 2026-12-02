@@ -10,6 +10,7 @@ import 'package:conduit/features/terminal/data/native_tunn_dial.dart';
 import 'package:conduit/features/terminal/data/ssh_client_factory.dart';
 import 'package:conduit/features/terminal/data/ssh_error_formatter.dart';
 import 'package:conduit/features/terminal/data/tunn_ctrl_client.dart';
+import 'package:conduit/features/terminal/domain/conversation.dart';
 import 'package:conduit/features/terminal/domain/host_key_verifier.dart';
 import 'package:conduit/features/terminal/domain/node_status.dart';
 import 'package:conduit/features/terminal/domain/ssh_session_aux.dart';
@@ -132,6 +133,31 @@ class DartSshTerminalSession implements SshTerminalSession, SshSessionAux {
     String? id,
     String? workspace,
   }) async => (await _ctrl())?.tabAction(action, id: id, workspace: workspace);
+
+  @override
+  Future<ConversationSnapshot?> fetchConversation({
+    String? tabId,
+    String? cursor,
+    String? sessionId,
+  }) async => (await _ctrl())?.fetchConversation(
+    tabId: tabId,
+    cursor: cursor,
+    sessionId: sessionId,
+  );
+
+  @override
+  Future<ConversationSendResult> sendConversationPrompt(
+    String text, {
+    String? tabId,
+  }) async {
+    final ctrl = await _ctrl();
+    if (ctrl == null) {
+      return const ConversationSendResult.refused(
+        'This node does not support chat.',
+      );
+    }
+    return ctrl.sendConversationPrompt(text, tabId: tabId);
+  }
 
   @override
   Future<ExecOutput> exec(
