@@ -162,6 +162,33 @@ func sameReply(got, want map[string]any) bool {
 	return true
 }
 
+// TestRoomInfoFailures: room-info returns a JSON {"error":...} for a bad key
+// and for an unreachable relay, never a nil string and never a panic.
+func TestRoomInfoFailures(t *testing.T) {
+	key, _ := testKeyPEM(t)
+	cases := map[string]string{
+		"bad key":      roomInfo("127.0.0.1:2222", "tunn", "not a key", ""),
+		"bad host key": roomInfo("127.0.0.1:2222", "tunn", key, "not a host key"),
+		"unreachable":  roomInfo("127.0.0.1:1", "tunn", key, ""),
+	}
+	for name, out := range cases {
+		if decodeReply(t, out)["error"] == nil {
+			t.Fatalf("%s = %s, want an error", name, out)
+		}
+	}
+}
+
+// TestRelayResetReply: dropping the pool always answers {"ok":true}, whether or
+// not anything was pooled.
+func TestRelayResetReply(t *testing.T) {
+	for i := 0; i < 2; i++ {
+		got := decodeReply(t, relayReset())
+		if got["ok"] != true {
+			t.Fatalf("relayReset = %v, want ok", got)
+		}
+	}
+}
+
 // TestSocksStartRejectsBadInput: every failure is a JSON {"error":...}, never a
 // nil string and never a panic.
 func TestSocksStartRejectsBadInput(t *testing.T) {

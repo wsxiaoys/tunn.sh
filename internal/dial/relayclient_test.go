@@ -1,9 +1,11 @@
 package dial
 
 import (
+	"bufio"
 	"context"
 	"crypto/ed25519"
 	"crypto/rand"
+	"encoding/json"
 	"errors"
 	"io"
 	"net"
@@ -28,12 +30,23 @@ type fakeRelay struct {
 	addr    string
 	pub     ssh.PublicKey
 	punch   proto.PunchResp
+	resolve proto.ResolveInfo
 	direct  func(net.Conn)
 	opened  atomic.Int32
 	session atomic.Int32
 	// sessionClosed counts the signaling sessions this relay has seen end, so a
 	// test can wait for a session it abandoned to be gone from the relay's side.
 	sessionClosed atomic.Int32
+
+	// noSignal, when set, makes the relay reject the `signal` exec (reply
+	// false), standing in for a relay that does not serve the multiplexed
+	// stream: the client must fall back to the single-shot sessions.
+	noSignal atomic.Bool
+
+	// answerRelay, when set, makes the `signal` session answer a `relay` op
+	// (with an empty OK RelayResp) instead of leaving it in flight. The
+	// abandonment tests leave it off, so a relay op stays pending.
+	answerRelay atomic.Bool
 
 	// refuseDirect, when set, makes the relay reject a direct-tcpip channel
 	// with an *ssh.OpenChannelError — a relay-level refusal on a healthy
@@ -122,13 +135,71 @@ func (f *fakeRelay) serveSession(ch ssh.Channel, reqs <-chan *ssh.Request) {
 			}
 			continue
 		}
+		var p struct{ Command string }
+		_ = ssh.Unmarshal(req.Payload, &p)
+		// A relay that does not serve the multiplexed stream rejects the
+		// `signal` exec outright; the client must fall back to single-shot.
+		if p.Command == "signal" && f.noSignal.Load() {
+			if req.WantReply {
+				_ = req.Reply(false, nil)
+			}
+			continue
+		}
 		if req.WantReply {
 			_ = req.Reply(true, nil)
 		}
-		var p struct{ Command string }
-		_ = ssh.Unmarshal(req.Payload, &p)
-		if strings.HasPrefix(p.Command, "punch ") {
+		switch {
+		case p.Command == "signal":
+			f.serveSignal(ch)
+			return
+		case strings.HasPrefix(p.Command, "punch "):
 			_ = proto.WritePunchLine(ch, f.punch)
+		case strings.HasPrefix(p.Command, "resolve "):
+			b, _ := json.Marshal(f.resolve)
+			_, _ = ch.Write(append(b, '\n'))
+			// Report a clean exit, the way the real relay's sess.Exit(0)
+			// would: a bare channel close without an exit status makes the
+			// client's Wait() report a spurious error.
+			_, _ = ch.SendRequest("exit-status", false, ssh.Marshal(struct{ Status uint32 }{0}))
+			return
+		}
+	}
+}
+
+// serveSignal serves the multiplexed `signal` session the way internal/server's
+// cmdSignal does: read NDJSON SignalReq lines, answer punch and resolve, and —
+// like the real relay on a `relay` op with no eligible peer — leave a request
+// the test drives as in-flight unanswered.
+func (f *fakeRelay) serveSignal(ch ssh.Channel) {
+	br := bufio.NewReader(ch)
+	for {
+		var req proto.SignalReq
+		if err := proto.ReadSignalReq(br, &req); err != nil {
+			return
+		}
+		resp := proto.SignalResp{ID: req.ID}
+		switch req.Op {
+		case proto.SignalOpPunch:
+			b, _ := json.Marshal(f.punch)
+			resp.OK, resp.Payload = true, b
+		case proto.SignalOpResolve:
+			b, _ := json.Marshal(f.resolve)
+			resp.OK, resp.Payload = true, b
+		case proto.SignalOpRelay:
+			if !f.answerRelay.Load() {
+				// No eligible peer: leave the request in flight, the state the
+				// abandonment tests exercise.
+				continue
+			}
+			b, _ := json.Marshal(proto.RelayResp{OK: true})
+			resp.OK, resp.Payload = true, b
+		default:
+			// An unknown op: no answer, so the caller's request stays in
+			// flight.
+			continue
+		}
+		if err := proto.WriteSignalResp(ch, resp); err != nil {
+			return
 		}
 	}
 }
@@ -490,6 +561,10 @@ func TestRelayClientAbandonedSignalingKeepsSharedStream(t *testing.T) {
 // consequence as the read path's case above.
 func TestRelayClientWriteOnAbandonedSessionKeepsSharedStream(t *testing.T) {
 	fr := startFakeRelay(t, proto.PunchResp{}, relayBannerBackend)
+	// This test pins the SINGLE-SHOT relay path's interleaving (the
+	// watchdog closing the session under an un-written request), so the relay
+	// must reject `signal` and force the fallback.
+	fr.noSignal.Store(true)
 	c := NewRelayClient(RelayClientConfig{Relay: fr.addr, Target: "tunn.sh+gpu", Port: "22", Signer: testSigner(t), HostKey: ssh.FixedHostKey(fr.pub)})
 
 	rw, err := c.DialRelay(context.Background())
@@ -545,9 +620,10 @@ func TestRelayClientWriteOnAbandonedSessionKeepsSharedStream(t *testing.T) {
 // so it must survive — the setup bound expiring is the other case and still
 // drops (TestRelayClientRebuildsDeadConn covers the connection-level one).
 func TestSetupAbandonedStepKeepsSharedConnection(t *testing.T) {
+	pool := &RelayPool{}
 	fr := startFakeRelay(t, proto.PunchResp{}, relayBannerBackend)
-	c := NewRelayClient(RelayClientConfig{Relay: fr.addr, Target: "tunn.sh+gpu", Port: "22", Signer: testSigner(t), HostKey: ssh.FixedHostKey(fr.pub)})
-	cl, err := c.connect(context.Background())
+	c := NewRelayClient(RelayClientConfig{Relay: fr.addr, Target: "tunn.sh+gpu", Port: "22", Signer: testSigner(t), HostKey: ssh.FixedHostKey(fr.pub), Pool: pool})
+	rc, err := c.connect(context.Background())
 	if err != nil {
 		t.Fatalf("connect: %v", err)
 	}
@@ -560,7 +636,7 @@ func TestSetupAbandonedStepKeepsSharedConnection(t *testing.T) {
 		<-entered
 		cancel()
 	}()
-	_, err = setup(c, ctx, cl, func() (struct{}, error) {
+	_, err = setup(c, ctx, rc, func() (struct{}, error) {
 		close(entered)
 		<-release // in flight when the context ends
 		return struct{}{}, nil
@@ -569,7 +645,7 @@ func TestSetupAbandonedStepKeepsSharedConnection(t *testing.T) {
 	if !errors.Is(err, context.Canceled) {
 		t.Fatalf("setup on an abandoned step: err = %v, want context.Canceled", err)
 	}
-	if c.client == nil {
+	if pool.cached(c.key) != rc {
 		t.Fatal("an abandoned setup step dropped the shared connection")
 	}
 }

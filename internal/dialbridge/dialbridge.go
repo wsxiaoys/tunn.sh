@@ -49,7 +49,10 @@ type Config struct {
 }
 
 // newTransport builds the relay transport. It is a seam so a test can inject a
-// fake relay; production always uses the in-process client.
+// fake relay; production always uses the in-process client, which draws its
+// connection from the process-wide dial.DefaultRelayPool — so every Proxy (every
+// tunn_dial_start terminal open) for the same relay/identity/pin shares one warm
+// relay *ssh.Client instead of dialing a new TCP + SSH connection apiece.
 var newTransport = func(cfg Config) dial.RelayTransport {
 	return dial.NewRelayClient(dial.RelayClientConfig{
 		Relay: cfg.Relay, User: cfg.User, Target: cfg.Target, Port: cfg.Port,

@@ -41,25 +41,32 @@ type RelayClientConfig struct {
 	Port    string              // inner ssh port (default "22")
 	Signer  ssh.Signer          // the caller's key
 	HostKey ssh.HostKeyCallback // relay host-key check; nil means "accept any" (the caller must pin)
+
+	// Pool supplies the shared relay connections. Nil selects
+	// DefaultRelayPool(), so every RelayClient in the process with the same
+	// (relay, user, key, pin) shares one warm *ssh.Client. A private pool is
+	// for tests that need isolation.
+	Pool *RelayPool
 }
 
 // RelayClient is the embedded (in-process) RelayTransport. It speaks ssh to the
 // relay with golang.org/x/crypto/ssh, so it works where there is no stock ssh
-// to exec (a mobile/desktop app sandbox). It establishes one relay connection
-// lazily and reuses it for the punch channel and the fallback stream, the way
-// the desktop ControlMaster does.
+// to exec (a mobile/desktop app sandbox). Its connection comes from a
+// RelayPool, so concurrent clients for different targets — and the SOCKS dialer
+// and the room-info lookup — share one warm relay *ssh.Client instead of a full
+// TCP + SSH handshake apiece, and the signaling ops (punch/relay/resolve) ride
+// one multiplexed `signal` stream on it. This is the embedded equivalent of the
+// desktop ControlMaster plus persistent `_signal` proxy.
 //
 // The connection is rebuilt when it dies. A network change (interface switch,
 // airplane-mode window, relay restart) kills the cached TCP, and every later
 // operation on that dead client fails — so without a rebuild the resume loop
-// could never reattach. A connection-level failure drops the client (see
-// invalidate) and the operation is retried once on a fresh connection. A
-// healthy connection is kept, so one client still serves a whole session.
+// could never reattach. A connection-level failure drops the pooled client (see
+// invalidate) and the operation is retried once on a fresh connection. A healthy
+// connection is kept, so one client still serves a whole session.
 type RelayClient struct {
 	cfg RelayClientConfig
-
-	mu     sync.Mutex
-	client *ssh.Client
+	key string
 
 	// resumeFallback is set by the runner when the node supports resume, so
 	// DialRelay marks the target to open the resume stream kind.
@@ -72,7 +79,12 @@ func (c *RelayClient) SetResumeFallback(v bool) { c.resumeFallback = v }
 // NewRelayClient builds the in-process transport. A nil HostKey accepts any
 // relay host key: the embedded app must supply a pinned callback (it already
 // pins the relay as a trusted host) or this leg is unauthenticated.
-func NewRelayClient(cfg RelayClientConfig) *RelayClient { return &RelayClient{cfg: cfg} }
+func NewRelayClient(cfg RelayClientConfig) *RelayClient {
+	if cfg.Pool == nil {
+		cfg.Pool = DefaultRelayPool()
+	}
+	return &RelayClient{cfg: cfg, key: relayPoolKey(cfg)}
+}
 
 func (c *RelayClient) addr() string {
 	host, port := splitRelay(c.cfg.Relay)
@@ -96,20 +108,23 @@ func (c *RelayClient) innerPort() uint32 {
 	return 22
 }
 
-// connect returns the shared relay client, dialing it on first use so the
-// handshake overlaps the caller's STUN gather (StartPunch is called first).
-func (c *RelayClient) connect(ctx context.Context) (*ssh.Client, error) {
-	c.mu.Lock()
-	defer c.mu.Unlock()
-	if c.client != nil {
-		return c.client, nil
-	}
-	if c.cfg.Signer == nil {
+// connect returns the shared relay connection from the pool, dialing it on
+// first use so the handshake overlaps the caller's STUN gather (StartPunch is
+// called first).
+func (c *RelayClient) connect(ctx context.Context) (*relayConn, error) {
+	return c.cfg.Pool.get(ctx, c.cfg, c.key)
+}
+
+// dialRelayClient opens one relay *ssh.Client for cfg — the pool's dial path,
+// shared by every RelayClient keyed to the same (relay, user, key, pin).
+func dialRelayClient(ctx context.Context, cfg RelayClientConfig) (*ssh.Client, error) {
+	tmp := &RelayClient{cfg: cfg}
+	if cfg.Signer == nil {
 		return nil, errors.New("relay: no caller key")
 	}
 	dctx, cancel := context.WithTimeout(ctx, relaySetupTimeout)
 	defer cancel()
-	conn, err := c.dial(dctx)
+	conn, err := tmp.dial(dctx)
 	if err != nil {
 		return nil, err
 	}
@@ -119,21 +134,20 @@ func (c *RelayClient) connect(ctx context.Context) (*ssh.Client, error) {
 	// connection is not killed by it later.
 	_ = conn.SetDeadline(time.Now().Add(relaySetupTimeout))
 	auth := &ssh.ClientConfig{
-		User:            c.user(),
-		Auth:            []ssh.AuthMethod{ssh.PublicKeys(c.cfg.Signer)},
-		HostKeyCallback: c.cfg.HostKey,
+		User:            tmp.user(),
+		Auth:            []ssh.AuthMethod{ssh.PublicKeys(cfg.Signer)},
+		HostKeyCallback: cfg.HostKey,
 	}
 	if auth.HostKeyCallback == nil {
 		auth.HostKeyCallback = ssh.InsecureIgnoreHostKey()
 	}
-	sc, chans, reqs, err := ssh.NewClientConn(conn, c.addr(), auth)
+	sc, chans, reqs, err := ssh.NewClientConn(conn, tmp.addr(), auth)
 	if err != nil {
 		_ = conn.Close()
 		return nil, err
 	}
 	_ = conn.SetDeadline(time.Time{})
-	c.client = ssh.NewClient(sc, chans, reqs)
-	return c.client, nil
+	return ssh.NewClient(sc, chans, reqs), nil
 }
 
 // dial opens the transport to the relay: a direct TCP :22 connection normally,
@@ -164,32 +178,26 @@ func (c *RelayClient) dial(ctx context.Context) (net.Conn, error) {
 	return ssh443.DialURL(ctx, url, c.cfg.Signer)
 }
 
-// Close tears down the relay connection and every stream on it.
-func (c *RelayClient) Close() error {
-	c.mu.Lock()
-	defer c.mu.Unlock()
-	if c.client == nil {
-		return nil
-	}
-	err := c.client.Close()
-	c.client = nil
-	return err
-}
+// Close is a no-op: the relay connection is owned by the shared RelayPool and
+// serves every client keyed to the same relay/identity/pin, so one client may
+// not tear it down under the others. A foreground resume or network switch
+// calls RelayPool.Reset instead.
+func (c *RelayClient) Close() error { return nil }
 
 // errSessionAbandoned marks an operation cut short by our OWN teardown of its
 // session — the watchdog closing it because the caller's context ended or the
 // request's bound elapsed — as opposed to the relay connection dying. The two
 // are indistinguishable to the read that fails, but only the second is grounds
-// for dropping the cached client: the client is shared with the live fallback
+// for dropping the cached connection: the client is shared with the live fallback
 // stream (and the punch channel), so dropping it over an abandoned request
 // closes the caller's data stream out from under it.
 var errSessionAbandoned = errors.New("tunn.sh: relay session abandoned by the caller")
 
-// relayAfterArm is a test seam, nil in production: Relay calls it once the
-// request's session watchdog is armed and before the request line is written, so
-// a test can pin the interleaving in which the watchdog closes the session under
-// a request that has not written yet — the abandonment that must not drop the
-// shared connection.
+// relayAfterArm is a test seam, nil in production: the single-shot Relay calls
+// it once the request's session watchdog is armed and before the request line is
+// written, so a test can pin the interleaving in which the watchdog closes the
+// session under a request that has not written yet — the abandonment that must
+// not drop the shared connection.
 var relayAfterArm func()
 
 // relayConnDead reports whether err means the relay connection itself is gone —
@@ -226,25 +234,12 @@ func relayConnDead(err error) bool {
 		strings.Contains(msg, "connection reset by peer")
 }
 
-// drop closes the cached relay client if it is still cl, and clears it so the
-// next operation reaches dial() and connects again. The pointer check keeps a
-// concurrent operation that already dialed a fresh client from closing it out
-// from under the caller.
-func (c *RelayClient) drop(cl *ssh.Client) {
-	c.mu.Lock()
-	defer c.mu.Unlock()
-	if c.client == cl {
-		_ = cl.Close()
-		c.client = nil
-	}
-}
-
-// invalidate drops the cached connection when an operation failed with a
+// invalidate drops the pooled connection when an operation failed with a
 // connection-level error. A relay-level refusal (a healthy connection) is left
 // in place.
-func (c *RelayClient) invalidate(cl *ssh.Client, err error) {
-	if cl != nil && relayConnDead(err) {
-		c.drop(cl)
+func (c *RelayClient) invalidate(rc *relayConn, err error) {
+	if rc != nil && relayConnDead(err) {
+		c.cfg.Pool.drop(rc)
 	}
 }
 
@@ -260,7 +255,7 @@ func (c *RelayClient) invalidate(cl *ssh.Client, err error) {
 // up on a background probe), and the connection it is running on is shared with
 // the live fallback stream, so dropping it would close that stream out from
 // under the caller. Only the setup bound's own expiry drops.
-func setup[T any](c *RelayClient, ctx context.Context, cl *ssh.Client, fn func() (T, error)) (T, error) {
+func setup[T any](c *RelayClient, ctx context.Context, rc *relayConn, fn func() (T, error)) (T, error) {
 	// The caller already abandoned this request: do not start the step at all.
 	// Launching fn here would race it against ctx.Done and, losing that race,
 	// leak whatever fn opened (a session with a live watchdog goroutine) — the
@@ -284,7 +279,7 @@ func setup[T any](c *RelayClient, ctx context.Context, cl *ssh.Client, fn func()
 	select {
 	case o := <-ch:
 		if o.err != nil {
-			c.invalidate(cl, o.err)
+			c.invalidate(rc, o.err)
 		}
 		return o.v, o.err
 	case <-sctx.Done():
@@ -292,7 +287,7 @@ func setup[T any](c *RelayClient, ctx context.Context, cl *ssh.Client, fn func()
 		// that the connection stalled: keep the shared client (see this
 		// function's comment).
 		if ctx.Err() == nil {
-			c.drop(cl)
+			c.cfg.Pool.drop(rc)
 		}
 		var zero T
 		return zero, sctx.Err()
@@ -301,8 +296,8 @@ func setup[T any](c *RelayClient, ctx context.Context, cl *ssh.Client, fn func()
 
 // setupStep is setup for a connection-touching step that returns only an error
 // (sess.Start).
-func (c *RelayClient) setupStep(ctx context.Context, cl *ssh.Client, fn func() error) error {
-	_, err := setup(c, ctx, cl, func() (struct{}, error) { return struct{}{}, fn() })
+func (c *RelayClient) setupStep(ctx context.Context, rc *relayConn, fn func() error) error {
+	_, err := setup(c, ctx, rc, func() (struct{}, error) { return struct{}{}, fn() })
 	return err
 }
 
@@ -313,89 +308,91 @@ func (c *RelayClient) setupStep(ctx context.Context, cl *ssh.Client, fn func() e
 // GUI transport needs and the desktop ControlMaster gets for free. A
 // relay-level refusal is returned as-is, leaving the healthy connection in
 // place.
-func withRelay[T any](c *RelayClient, ctx context.Context, fn func(cl *ssh.Client) (T, error)) (T, error) {
-	cl, err := c.connect(ctx)
+func withRelay[T any](c *RelayClient, ctx context.Context, fn func(rc *relayConn) (T, error)) (T, error) {
+	rc, err := c.connect(ctx)
 	if err != nil {
 		var zero T
 		return zero, err
 	}
-	v, err := fn(cl)
+	v, err := fn(rc)
 	if err == nil || !relayConnDead(err) {
 		return v, err
 	}
-	c.drop(cl)
-	cl, err = c.connect(ctx)
+	c.cfg.Pool.drop(rc)
+	rc, err = c.connect(ctx)
 	if err != nil {
 		var zero T
 		return zero, err
 	}
-	return fn(cl)
+	return fn(rc)
 }
 
-// StartPunch begins the punch signaling channel: an ssh session on the relay
-// running `punch <target>`. The relay proxies its bytes to the node's
-// StreamPunch.
-//
-// It returns an async handle as soon as the session open is *launched*, without
-// waiting for the TCP dial, SSH handshake, NewSession or Start to finish, so
-// the caller can overlap that relay setup with its own local STUN gather (the
-// RelayTransport contract). Any setup failure — a dial error or a relay
-// refusal — surfaces verbatim from the handle's Exchange, preserving the
-// definitiveRefusal and relay-fallback semantics the caller relies on.
+// signalOp issues one signaling op over the connection's multiplexed `signal`
+// stream. It returns proto.ErrSignalUnsupported when the relay does not serve
+// `signal` — the exec is rejected, or the stream ends before any response — so
+// the caller transparently falls back to the single-shot session. The first op
+// on a fresh mux is bounded by signalProbeTimeout so a relay that accepts the
+// exec and then hangs cannot pin the caller.
+func (c *RelayClient) signalOp(rc *relayConn, ctx context.Context, op, target string, payload any) (proto.SignalResp, error) {
+	m, err := rc.ensureMux()
+	if err != nil {
+		return proto.SignalResp{}, err
+	}
+	sctx := ctx
+	if !m.confirmed() {
+		var cancel context.CancelFunc
+		sctx, cancel = context.WithTimeout(ctx, signalProbeTimeout)
+		defer cancel()
+	}
+	resp, err := m.do(sctx, ctx, op, target, payload)
+	if err != nil {
+		if errors.Is(err, errSessionAbandoned) {
+			return proto.SignalResp{}, err
+		}
+		if m.confirmed() {
+			// A live, confirmed mux failed this op: surface it (a connection-
+			// level error lets withRelay drop and retry).
+			return proto.SignalResp{}, err
+		}
+		rc.markNoSignal()
+		return proto.SignalResp{}, proto.ErrSignalUnsupported
+	}
+	return resp, nil
+}
+
+// ── punch ───────────────────────────────────────────────────────────────────
+
+// StartPunch begins the punch signaling channel. It launches the pooled relay
+// connection's setup in the background, so StartPunch returns before the TCP
+// dial and SSH handshake finish and the caller can overlap that relay setup
+// with its own local STUN gather (the RelayTransport contract); any setup
+// failure — a dial error or a relay refusal — surfaces verbatim from the
+// handle's Exchange. The exchange itself is issued over the connection's
+// multiplexed `signal` stream, falling back to a single-shot `punch <target>`
+// session on a relay that does not serve `signal`.
 func (c *RelayClient) StartPunch(ctx context.Context) (RelayPunch, error) {
 	sctx, cancel := context.WithCancel(ctx)
 	ap := &asyncPunch{cancel: cancel, ready: make(chan struct{})}
 	go func() {
-		p, err := withRelay(c, sctx, func(cl *ssh.Client) (RelayPunch, error) {
-			sess, err := setup(c, sctx, cl, cl.NewSession)
-			if err != nil {
-				return nil, err
-			}
-			stdin, err := setup(c, sctx, cl, sess.StdinPipe)
-			if err != nil {
-				_ = sess.Close()
-				return nil, err
-			}
-			stdout, err := setup(c, sctx, cl, sess.StdoutPipe)
-			if err != nil {
-				_ = sess.Close()
-				return nil, err
-			}
-			errb := &syncBuffer{}
-			sess.Stderr = errb
-			if err := c.setupStep(sctx, cl, func() error { return sess.Start("punch " + c.cfg.Target) }); err != nil {
-				_ = sess.Close()
-				return nil, err
-			}
-			p := &sessionPunch{sess: sess, stdin: stdin, stdout: stdout, errb: errb, done: make(chan struct{})}
-			// Bound the exchange: a node that never answers must not pin the session.
-			go func() {
-				t := time.NewTimer(punchTimeout)
-				defer t.Stop()
-				select {
-				case <-sctx.Done():
-					_ = sess.Close()
-				case <-t.C:
-					_ = sess.Close()
-				case <-p.done:
-				}
-			}()
-			return p, nil
-		})
+		_, err := c.connect(sctx)
+		var p RelayPunch
+		if err == nil {
+			p = &clientPunch{c: c, ctx: sctx}
+		}
 		ap.finish(p, err)
 	}()
 	return ap, nil
 }
 
 // errPunchClosed is returned by an asyncPunch handle used after it was closed:
-// the caller abandoned the punch before its relay session was ready.
+// the caller abandoned the punch before its relay connection was ready.
 var errPunchClosed = errors.New("tunn.sh: relay punch closed before use")
 
-// asyncPunch is a punch channel whose relay setup (dial, handshake, session
-// open) runs in the background, so StartPunch can return before that setup
-// finishes — the overlap the caller's STUN gather needs. Exchange waits for the
-// setup to conclude and then delegates to the opened session; Close abandons a
-// setup still in flight without dropping the shared *ssh.Client.
+// asyncPunch is a punch channel whose relay setup (dial, handshake) runs in the
+// background, so StartPunch can return before that setup finishes — the overlap
+// the caller's STUN gather needs. Exchange waits for the setup to conclude and
+// then delegates to the opened channel; Close abandons a setup still in flight
+// without dropping the shared *ssh.Client.
 type asyncPunch struct {
 	cancel context.CancelFunc
 
@@ -411,8 +408,8 @@ type asyncPunch struct {
 
 // finish records the background setup's outcome and releases any Exchange
 // waiting on it. When the handle was already closed while setup was still
-// running, the session it produced is closed here, so an abandoned StartPunch
-// leaks neither an SSH session nor its watchdog goroutine.
+// running, the channel it produced is closed here, so an abandoned StartPunch
+// leaks no session.
 func (a *asyncPunch) finish(p RelayPunch, err error) {
 	a.mu.Lock()
 	a.punch, a.err, a.finished = p, err, true
@@ -448,126 +445,180 @@ func (a *asyncPunch) Close() error {
 	p, finished := a.punch, a.finished
 	a.mu.Unlock()
 	if finished {
-		// The background setup already concluded: we own the session.
+		// The background setup already concluded: we own the channel.
 		if p != nil {
 			return p.Close()
 		}
 		return nil
 	}
-	// Still in flight: the background setup owns the session and finish closes
+	// Still in flight: the background setup owns the channel and finish closes
 	// it once its outcome is known.
 	return nil
 }
 
-// sessionPunch is one live punch session on the in-process relay client.
-type sessionPunch struct {
-	sess   *ssh.Session
-	stdin  io.WriteCloser
-	stdout io.Reader
-	errb   *syncBuffer
-	done   chan struct{}
-	closed sync.Once
+// clientPunch is a punch channel served by the shared relay connection. Its
+// Exchange is issued lazily over the multiplexed `signal` stream, so the
+// background setup only has to warm the connection.
+type clientPunch struct {
+	c   *RelayClient
+	ctx context.Context
 }
 
-func (p *sessionPunch) Exchange(req proto.PunchReq) (proto.PunchResp, error) {
-	if err := proto.WritePunchLine(p.stdin, req); err != nil {
+func (p *clientPunch) Exchange(req proto.PunchReq) (proto.PunchResp, error) {
+	return withRelay(p.c, p.ctx, func(rc *relayConn) (proto.PunchResp, error) {
+		if resp, err := p.c.signalOp(rc, p.ctx, proto.SignalOpPunch, p.c.cfg.Target, req); err == nil {
+			if !resp.OK {
+				return proto.PunchResp{}, errors.New(resp.Error)
+			}
+			var out proto.PunchResp
+			if err := json.Unmarshal(resp.Payload, &out); err != nil {
+				return out, err
+			}
+			return out, nil
+		} else if !errors.Is(err, proto.ErrSignalUnsupported) {
+			return proto.PunchResp{}, err
+		}
+		return p.c.punchSession(p.ctx, rc, req)
+	})
+}
+
+func (p *clientPunch) Close() error { return nil }
+
+// punchSession runs the single-shot `punch <target>` session: the relay proxies
+// its bytes to the node's StreamPunch. It is the fallback for a relay that does
+// not serve `signal`.
+func (c *RelayClient) punchSession(ctx context.Context, rc *relayConn, req proto.PunchReq) (proto.PunchResp, error) {
+	sess, err := setup(c, ctx, rc, rc.client.NewSession)
+	if err != nil {
 		return proto.PunchResp{}, err
 	}
-	_ = p.stdin.Close()
-	var resp proto.PunchResp
-	err := proto.ReadPunchLine(p.stdout, &resp)
+	defer sess.Close()
+	stdin, err := setup(c, ctx, rc, sess.StdinPipe)
 	if err != nil {
-		if msg := strings.TrimSpace(p.errb.String()); msg != "" {
+		return proto.PunchResp{}, err
+	}
+	stdout, err := setup(c, ctx, rc, sess.StdoutPipe)
+	if err != nil {
+		return proto.PunchResp{}, err
+	}
+	errb := &syncBuffer{}
+	sess.Stderr = errb
+	if err := c.setupStep(ctx, rc, func() error { return sess.Start("punch " + c.cfg.Target) }); err != nil {
+		return proto.PunchResp{}, err
+	}
+	if err := proto.WritePunchLine(stdin, req); err != nil {
+		return proto.PunchResp{}, err
+	}
+	_ = stdin.Close()
+	var resp proto.PunchResp
+	if err := proto.ReadPunchLine(stdout, &resp); err != nil {
+		if msg := strings.TrimSpace(errb.String()); msg != "" {
 			return resp, errors.New(msg)
 		}
+		return resp, err
+	}
+	return resp, nil
+}
+
+// ── peer-relay signaling ─────────────────────────────────────────────────────
+
+// Relay runs the in-room peer-relay signaling on the shared relay connection:
+// over the multiplexed `signal` stream when the relay serves it, else a
+// single-shot `relay <target>` session carrying one RelayReq and one RelayResp
+// line. Either way it reuses the connection StartPunch and DialRelay share, so
+// it costs no extra SSH handshake.
+func (c *RelayClient) Relay(ctx context.Context, req proto.RelayReq) (proto.RelayResp, error) {
+	return withRelay(c, ctx, func(rc *relayConn) (proto.RelayResp, error) {
+		if resp, err := c.signalOp(rc, ctx, proto.SignalOpRelay, c.cfg.Target, req); err == nil {
+			if !resp.OK {
+				return proto.RelayResp{}, errors.New(resp.Error)
+			}
+			var out proto.RelayResp
+			if err := json.Unmarshal(resp.Payload, &out); err != nil {
+				return proto.RelayResp{}, fmt.Errorf("relay: %w", err)
+			}
+			return out, nil
+		} else if !errors.Is(err, proto.ErrSignalUnsupported) {
+			return proto.RelayResp{}, err
+		}
+		return c.relaySession(ctx, rc, req)
+	})
+}
+
+// relaySession runs the single-shot `relay <target>` exchange on the shared
+// connection (the fallback for a relay that does not serve `signal`).
+func (c *RelayClient) relaySession(ctx context.Context, rc *relayConn, req proto.RelayReq) (proto.RelayResp, error) {
+	sess, err := setup(c, ctx, rc, rc.client.NewSession)
+	if err != nil {
+		return proto.RelayResp{}, err
+	}
+	defer sess.Close()
+	stdin, err := setup(c, ctx, rc, sess.StdinPipe)
+	if err != nil {
+		return proto.RelayResp{}, err
+	}
+	stdout, err := setup(c, ctx, rc, sess.StdoutPipe)
+	if err != nil {
+		return proto.RelayResp{}, err
+	}
+	errb := &syncBuffer{}
+	sess.Stderr = errb
+	if err := c.setupStep(ctx, rc, func() error { return sess.Start("relay " + c.cfg.Target) }); err != nil {
+		return proto.RelayResp{}, err
+	}
+	// Bound the exchange: a node that never answers must not pin the session.
+	done := make(chan struct{})
+	// abandoned records that the watchdog below is about to close the
+	// session itself (the caller's context ended — the race moved on to
+	// another path — or the bound elapsed). The read then fails on that
+	// local teardown, which is not evidence about the shared connection:
+	// dropping the client over it would kill the fallback stream the
+	// caller just won on the very same client.
+	var abandoned atomic.Bool
+	go func() {
+		t := time.NewTimer(relaySignalTimeout)
+		defer t.Stop()
+		select {
+		case <-ctx.Done():
+			abandoned.Store(true)
+			_ = sess.Close()
+		case <-t.C:
+			abandoned.Store(true)
+			_ = sess.Close()
+		case <-done:
+		}
+	}()
+	if relayAfterArm != nil {
+		relayAfterArm()
+	}
+	var resp proto.RelayResp
+	if werr := proto.WriteRelayLine(stdin, req); werr != nil {
+		close(done)
+		if abandoned.Load() {
+			// The watchdog closed this session under the write: our own
+			// teardown, not a dead relay connection — dropping the shared
+			// client here would close the fallback stream the caller won on
+			// (see errSessionAbandoned).
+			return resp, fmt.Errorf("%w: %v", errSessionAbandoned, werr)
+		}
+		c.invalidate(rc, werr)
+		return resp, werr
+	}
+	_ = stdin.Close()
+	err = proto.ReadRelayLine(stdout, &resp)
+	close(done)
+	if err != nil {
+		// A reason on stderr means the relay answered and refused on a
+		// healthy connection: surface it without dropping the connection.
+		if msg := strings.TrimSpace(errb.String()); msg != "" {
+			return resp, errors.New(msg)
+		}
+		if abandoned.Load() {
+			return resp, fmt.Errorf("%w: %v", errSessionAbandoned, err)
+		}
+		c.invalidate(rc, err)
 	}
 	return resp, err
-}
-
-func (p *sessionPunch) Close() error {
-	p.closed.Do(func() { close(p.done) })
-	_ = p.stdin.Close()
-	return p.sess.Close()
-}
-
-// Relay runs the in-room peer-relay signaling on the existing relay
-// connection: an ssh session running `relay <target>`, carrying one RelayReq
-// and one RelayResp line. It reuses the connection StartPunch and DialRelay
-// share, so it costs no extra SSH handshake.
-func (c *RelayClient) Relay(ctx context.Context, req proto.RelayReq) (proto.RelayResp, error) {
-	return withRelay(c, ctx, func(cl *ssh.Client) (proto.RelayResp, error) {
-		sess, err := setup(c, ctx, cl, cl.NewSession)
-		if err != nil {
-			return proto.RelayResp{}, err
-		}
-		defer sess.Close()
-		stdin, err := setup(c, ctx, cl, sess.StdinPipe)
-		if err != nil {
-			return proto.RelayResp{}, err
-		}
-		stdout, err := setup(c, ctx, cl, sess.StdoutPipe)
-		if err != nil {
-			return proto.RelayResp{}, err
-		}
-		errb := &syncBuffer{}
-		sess.Stderr = errb
-		if err := c.setupStep(ctx, cl, func() error { return sess.Start("relay " + c.cfg.Target) }); err != nil {
-			return proto.RelayResp{}, err
-		}
-		// Bound the exchange: a node that never answers must not pin the session.
-		done := make(chan struct{})
-		// abandoned records that the watchdog below is about to close the
-		// session itself (the caller's context ended — the race moved on to
-		// another path — or the bound elapsed). The read then fails on that
-		// local teardown, which is not evidence about the shared connection:
-		// dropping the client over it would kill the fallback stream the
-		// caller just won on the very same client.
-		var abandoned atomic.Bool
-		go func() {
-			t := time.NewTimer(relaySignalTimeout)
-			defer t.Stop()
-			select {
-			case <-ctx.Done():
-				abandoned.Store(true)
-				_ = sess.Close()
-			case <-t.C:
-				abandoned.Store(true)
-				_ = sess.Close()
-			case <-done:
-			}
-		}()
-		if relayAfterArm != nil {
-			relayAfterArm()
-		}
-		var resp proto.RelayResp
-		if werr := proto.WriteRelayLine(stdin, req); werr != nil {
-			close(done)
-			if abandoned.Load() {
-				// The watchdog closed this session under the write: our own
-				// teardown, not a dead relay connection — dropping the shared
-				// client here would close the fallback stream the caller won on
-				// (see errSessionAbandoned).
-				return resp, fmt.Errorf("%w: %v", errSessionAbandoned, werr)
-			}
-			c.invalidate(cl, werr)
-			return resp, werr
-		}
-		_ = stdin.Close()
-		err = proto.ReadRelayLine(stdout, &resp)
-		close(done)
-		if err != nil {
-			// A reason on stderr means the relay answered and refused on a
-			// healthy connection: surface it without dropping the connection.
-			if msg := strings.TrimSpace(errb.String()); msg != "" {
-				return resp, errors.New(msg)
-			}
-			if abandoned.Load() {
-				return resp, fmt.Errorf("%w: %v", errSessionAbandoned, err)
-			}
-			c.invalidate(cl, err)
-		}
-		return resp, err
-	})
 }
 
 // directTCPIP is the direct-tcpip channel payload the relay's handleDirectTCPIP
@@ -584,7 +635,7 @@ type directTCPIP struct {
 // the channel, which it does only after the node stream is open, so a returned
 // stream is a ready path.
 func (c *RelayClient) DialRelay(ctx context.Context) (duplex, error) {
-	return withRelay(c, ctx, func(cl *ssh.Client) (duplex, error) {
+	return withRelay(c, ctx, func(rc *relayConn) (duplex, error) {
 		dest := c.cfg.Target
 		if c.resumeFallback {
 			dest = proto.ResumeTargetPrefix + dest
@@ -598,8 +649,8 @@ func (c *RelayClient) DialRelay(ctx context.Context) (duplex, error) {
 			ch   ssh.Channel
 			reqs <-chan *ssh.Request
 		}
-		oc, err := setup(c, ctx, cl, func() (opened, error) {
-			ch, reqs, err := cl.OpenChannel("direct-tcpip", payload)
+		oc, err := setup(c, ctx, rc, func() (opened, error) {
+			ch, reqs, err := rc.client.OpenChannel("direct-tcpip", payload)
 			return opened{ch: ch, reqs: reqs}, err
 		})
 		if err != nil {
@@ -618,78 +669,98 @@ func (p *channelPipe) Write(b []byte) (int, error) { return p.ch.Write(b) }
 func (p *channelPipe) CloseWrite() error           { return p.ch.CloseWrite() }
 func (p *channelPipe) Close() error                { return p.ch.Close() }
 
-// Resolve runs `resolve <target>` on the shared relay connection and decodes
-// the one JSON line. A relay that exits with a reason on stderr (an unknown,
-// offline or denied target) surfaces that message as the error.
+// Resolve asks the relay for the target's metadata — over the multiplexed
+// `signal` stream when the relay serves it, else a single-shot `resolve
+// <target>` session decoding one JSON line. A relay that exits with a reason on
+// stderr (an unknown, offline or denied target) surfaces that message as the
+// error.
 func (c *RelayClient) Resolve(ctx context.Context) (proto.ResolveInfo, error) {
-	return withRelay(c, ctx, func(cl *ssh.Client) (proto.ResolveInfo, error) {
-		sess, err := setup(c, ctx, cl, cl.NewSession)
-		if err != nil {
+	return withRelay(c, ctx, func(rc *relayConn) (proto.ResolveInfo, error) {
+		if resp, err := c.signalOp(rc, ctx, proto.SignalOpResolve, c.cfg.Target, nil); err == nil {
+			if !resp.OK {
+				return proto.ResolveInfo{}, errors.New(resp.Error)
+			}
+			var info proto.ResolveInfo
+			if err := json.Unmarshal(resp.Payload, &info); err != nil {
+				return proto.ResolveInfo{}, err
+			}
+			return info, nil
+		} else if !errors.Is(err, proto.ErrSignalUnsupported) {
 			return proto.ResolveInfo{}, err
 		}
-		defer sess.Close()
-		errb := &syncBuffer{}
-		sess.Stderr = errb
-		// Bound the exchange: a relay that never answers must not pin the session.
-		done := make(chan struct{})
-		// See Relay: a session this watchdog closed is an abandoned request,
-		// not evidence that the shared connection died.
-		var abandoned atomic.Bool
-		go func() {
-			t := time.NewTimer(resolveTimeout)
-			defer t.Stop()
-			select {
-			case <-ctx.Done():
-				abandoned.Store(true)
-				_ = sess.Close()
-			case <-t.C:
-				abandoned.Store(true)
-				_ = sess.Close()
-			case <-done:
-			}
-		}()
-		out, err := sess.Output("resolve " + c.cfg.Target)
-		close(done)
-		if err != nil {
-			// A stderr reason is a relay-level refusal on a healthy connection.
-			if msg := strings.TrimSpace(errb.String()); msg != "" {
-				return proto.ResolveInfo{}, errors.New(msg)
-			}
-			if abandoned.Load() {
-				return proto.ResolveInfo{}, fmt.Errorf("%w: %v", errSessionAbandoned, err)
-			}
-			c.invalidate(cl, err)
-			return proto.ResolveInfo{}, err
-		}
-		var info proto.ResolveInfo
-		if err := json.Unmarshal(bytes.TrimSpace(out), &info); err != nil {
-			return proto.ResolveInfo{}, err
-		}
-		return info, nil
+		return c.resolveSession(ctx, rc)
 	})
+}
+
+// resolveSession runs the single-shot `resolve <target>` exchange on the shared
+// connection (the fallback for a relay that does not serve `signal`).
+func (c *RelayClient) resolveSession(ctx context.Context, rc *relayConn) (proto.ResolveInfo, error) {
+	sess, err := setup(c, ctx, rc, rc.client.NewSession)
+	if err != nil {
+		return proto.ResolveInfo{}, err
+	}
+	defer sess.Close()
+	errb := &syncBuffer{}
+	sess.Stderr = errb
+	// Bound the exchange: a relay that never answers must not pin the session.
+	done := make(chan struct{})
+	// See relaySession: a session this watchdog closed is an abandoned request,
+	// not evidence that the shared connection died.
+	var abandoned atomic.Bool
+	go func() {
+		t := time.NewTimer(resolveTimeout)
+		defer t.Stop()
+		select {
+		case <-ctx.Done():
+			abandoned.Store(true)
+			_ = sess.Close()
+		case <-t.C:
+			abandoned.Store(true)
+			_ = sess.Close()
+		case <-done:
+		}
+	}()
+	out, err := sess.Output("resolve " + c.cfg.Target)
+	close(done)
+	if err != nil {
+		// A stderr reason is a relay-level refusal on a healthy connection.
+		if msg := strings.TrimSpace(errb.String()); msg != "" {
+			return proto.ResolveInfo{}, errors.New(msg)
+		}
+		if abandoned.Load() {
+			return proto.ResolveInfo{}, fmt.Errorf("%w: %v", errSessionAbandoned, err)
+		}
+		c.invalidate(rc, err)
+		return proto.ResolveInfo{}, err
+	}
+	var info proto.ResolveInfo
+	if err := json.Unmarshal(bytes.TrimSpace(out), &info); err != nil {
+		return proto.ResolveInfo{}, err
+	}
+	return info, nil
 }
 
 // DialDiag opens the relay diagnostic session (`diag <target>`) on the shared
 // relay connection and returns its stdin/stdout as a duplex.
 func (c *RelayClient) DialDiag(ctx context.Context) (DiagStream, error) {
-	return withRelay(c, ctx, func(cl *ssh.Client) (DiagStream, error) {
-		sess, err := setup(c, ctx, cl, cl.NewSession)
+	return withRelay(c, ctx, func(rc *relayConn) (DiagStream, error) {
+		sess, err := setup(c, ctx, rc, rc.client.NewSession)
 		if err != nil {
 			return nil, err
 		}
-		stdin, err := setup(c, ctx, cl, sess.StdinPipe)
+		stdin, err := setup(c, ctx, rc, sess.StdinPipe)
 		if err != nil {
 			_ = sess.Close()
 			return nil, err
 		}
-		stdout, err := setup(c, ctx, cl, sess.StdoutPipe)
+		stdout, err := setup(c, ctx, rc, sess.StdoutPipe)
 		if err != nil {
 			_ = sess.Close()
 			return nil, err
 		}
 		errb := &syncBuffer{}
 		sess.Stderr = errb
-		if err := c.setupStep(ctx, cl, func() error { return sess.Start("diag " + c.cfg.Target) }); err != nil {
+		if err := c.setupStep(ctx, rc, func() error { return sess.Start("diag " + c.cfg.Target) }); err != nil {
 			_ = sess.Close()
 			return nil, err
 		}

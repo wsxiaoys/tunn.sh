@@ -19,15 +19,22 @@ class FakeTunnDialBackend implements TunnDialBackend {
     this.reply, {
     this.statusReply = '{"state":"pending"}',
     this.netcheckReply = '{}',
+    this.roomInfoReply = '{"output":"{\\"room\\":\\"r\\"}"}',
+    this.supportsRoomInfo = true,
   });
 
   final String reply;
   String statusReply;
   final String netcheckReply;
+  String roomInfoReply;
+  @override
+  bool supportsRoomInfo;
   final starts = <Map<String, String>>[];
   final stops = <String>[];
   final statuses = <String>[];
   final netchecks = <String>[];
+  final roomInfos = <Map<String, String>>[];
+  final resets = <int>[];
 
   @override
   String start({
@@ -62,6 +69,28 @@ class FakeTunnDialBackend implements TunnDialBackend {
   String netcheck(String relay) {
     netchecks.add(relay);
     return netcheckReply;
+  }
+
+  @override
+  String roomInfo({
+    required String relay,
+    required String user,
+    required String keyPem,
+    required String relayHostKey,
+  }) {
+    roomInfos.add({
+      'relay': relay,
+      'user': user,
+      'keyPem': keyPem,
+      'relayHostKey': relayHostKey,
+    });
+    return roomInfoReply;
+  }
+
+  @override
+  String resetRelay() {
+    resets.add(resets.length);
+    return '{"ok":true}';
   }
 }
 

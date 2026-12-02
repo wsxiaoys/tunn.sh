@@ -28,6 +28,33 @@ abstract interface class TunnDialBackend {
   /// Runs `tunn netcheck` for [relay] and returns its Result JSON. BLOCKING, up
   /// to ~10s; the caller must run it off the UI thread (a background isolate).
   String netcheck(String relay);
+
+  /// Runs `ssh <relay> info --json` over the embedded engine's shared relay
+  /// connection pool and returns its raw JSON reply:
+  ///
+  ///   `{"output":"<room json>"}` on success
+  ///   `{"error":"..."}`          on failure
+  ///
+  /// It warms the pool on the first call, so a later [start] (a terminal open)
+  /// and the next room refresh reuse one warm relay connection. BLOCKING (up to
+  /// ~20s), so the caller must run it off the UI thread (a background isolate).
+  /// [relayHostKey] is the relay's pinned authorized_keys line, or `""` to
+  /// accept any (matching [start]).
+  String roomInfo({
+    required String relay,
+    required String user,
+    required String keyPem,
+    required String relayHostKey,
+  });
+
+  /// Drops every pooled relay connection, so an app returning from the iOS
+  /// background or switching networks does not stall on a half-open socket. The
+  /// next dial / room-info call dials fresh. Returns `{"ok":true}`.
+  String resetRelay();
+
+  /// Whether [roomInfo] and [resetRelay] resolve. False for an older library
+  /// that predates them, so the caller falls back to its relay client.
+  bool get supportsRoomInfo;
 }
 
 typedef _StartNative =
@@ -54,6 +81,22 @@ typedef _StatusNative = Pointer<Utf8> Function(Pointer<Utf8>);
 typedef _StatusDart = Pointer<Utf8> Function(Pointer<Utf8>);
 typedef _NetcheckNative = Pointer<Utf8> Function(Pointer<Utf8>);
 typedef _NetcheckDart = Pointer<Utf8> Function(Pointer<Utf8>);
+typedef _RoomInfoNative =
+    Pointer<Utf8> Function(
+      Pointer<Utf8>,
+      Pointer<Utf8>,
+      Pointer<Utf8>,
+      Pointer<Utf8>,
+    );
+typedef _RoomInfoDart =
+    Pointer<Utf8> Function(
+      Pointer<Utf8>,
+      Pointer<Utf8>,
+      Pointer<Utf8>,
+      Pointer<Utf8>,
+    );
+typedef _ResetRelayNative = Pointer<Utf8> Function();
+typedef _ResetRelayDart = Pointer<Utf8> Function();
 typedef _FreeNative = Void Function(Pointer<Utf8>);
 typedef _FreeDart = void Function(Pointer<Utf8>);
 
@@ -70,13 +113,27 @@ typedef _FreeDart = void Function(Pointer<Utf8>);
 /// when the symbols cannot be found the loader returns null and the caller
 /// falls back to the relay bastion.
 class TunnDialLibrary implements TunnDialBackend {
-  TunnDialLibrary._(this._start, this._stop, this._status, this._netcheck, this._free);
+  TunnDialLibrary._(
+    this._start,
+    this._stop,
+    this._status,
+    this._netcheck,
+    this._free,
+    this._roomInfo,
+    this._resetRelay,
+  );
 
   final _StartDart _start;
   final _StopDart _stop;
   final _StatusDart _status;
   final _NetcheckDart _netcheck;
   final _FreeDart _free;
+
+  /// The room-info / relay-reset symbols, present only on a newer library. An
+  /// older dylib resolves the rest and reports [supportsRoomInfo] false, so the
+  /// caller falls back to its relay client instead of failing.
+  final _RoomInfoDart? _roomInfo;
+  final _ResetRelayDart? _resetRelay;
 
   /// Loads the bridge. An explicit [overridePath] (and `$TUNN_DIAL_LIB`) wins on
   /// every platform, so tests and dev runs can point at a specific library.
@@ -129,12 +186,30 @@ class TunnDialLibrary implements TunnDialBackend {
   static TunnDialLibrary? _openLibrary(DynamicLibrary Function() open) {
     try {
       final lib = open();
+      // The room-info / relay-reset symbols are newer than the rest: resolve
+      // them best-effort so an older library (which lacks them) still loads and
+      // the caller falls back, rather than the whole engine degrading.
+      _RoomInfoDart? roomInfo;
+      _ResetRelayDart? resetRelay;
+      try {
+        roomInfo = lib.lookupFunction<_RoomInfoNative, _RoomInfoDart>(
+          'tunn_room_info',
+        );
+        resetRelay = lib.lookupFunction<_ResetRelayNative, _ResetRelayDart>(
+          'tunn_relay_reset',
+        );
+      } catch (_) {
+        roomInfo = null;
+        resetRelay = null;
+      }
       return TunnDialLibrary._(
         lib.lookupFunction<_StartNative, _StartDart>('tunn_dial_start'),
         lib.lookupFunction<_StopNative, _StopDart>('tunn_dial_stop'),
         lib.lookupFunction<_StatusNative, _StatusDart>('tunn_dial_status'),
         lib.lookupFunction<_NetcheckNative, _NetcheckDart>('tunn_netcheck'),
         lib.lookupFunction<_FreeNative, _FreeDart>('tunn_dial_free'),
+        roomInfo,
+        resetRelay,
       );
     } catch (_) {
       return null;
@@ -212,6 +287,62 @@ class TunnDialLibrary implements TunnDialBackend {
 
   @override
   String netcheck(String relay) => _stringCall(_netcheck, relay);
+
+  @override
+  bool get supportsRoomInfo => _roomInfo != null;
+
+  @override
+  String roomInfo({
+    required String relay,
+    required String user,
+    required String keyPem,
+    required String relayHostKey,
+  }) {
+    final fn = _roomInfo;
+    if (fn == null) {
+      return '{"error":"the tunn dial bridge is too old for room info"}';
+    }
+    final relayC = relay.toNativeUtf8();
+    final userC = user.toNativeUtf8();
+    final keyC = keyPem.toNativeUtf8();
+    final hostKeyC = relayHostKey.toNativeUtf8();
+    try {
+      final result = fn(relayC, userC, keyC, hostKeyC);
+      if (result == nullptr) {
+        return '{"error":"the tunn dial bridge returned nothing"}';
+      }
+      try {
+        return result.toDartString();
+      } finally {
+        _free(result);
+      }
+    } finally {
+      malloc
+        ..free(relayC)
+        ..free(userC)
+        ..free(keyC)
+        ..free(hostKeyC);
+    }
+  }
+
+  @override
+  String resetRelay() {
+    final fn = _resetRelay;
+    if (fn == null) {
+      // An older library pools nothing this client controls; report success so
+      // the foreground-resume path stays unconditional.
+      return '{"ok":true}';
+    }
+    final result = fn();
+    if (result == nullptr) {
+      return '{"error":"the tunn dial bridge returned nothing"}';
+    }
+    try {
+      return result.toDartString();
+    } finally {
+      _free(result);
+    }
+  }
 
   /// Calls a `char* f(char*)` export, copying the returned string and freeing
   /// both it and the argument. A null return is surfaced as an error object so

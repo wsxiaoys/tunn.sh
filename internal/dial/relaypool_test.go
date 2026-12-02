@@ -1,0 +1,230 @@
+package dial
+
+import (
+	"context"
+	"net"
+	"sync"
+	"sync/atomic"
+	"testing"
+	"time"
+
+	"golang.org/x/crypto/ssh"
+
+	"tunn.sh/internal/proto"
+)
+
+// TestRelayPoolSharesOneConnection: two RelayClients for different targets that
+// key to the same (relay, user, caller key, host-key pin) share one pooled
+// *ssh.Client — the embedded equivalent of the desktop ControlMaster's warm
+// connection — so the second client opens no new TCP/SSH connection.
+func TestRelayPoolSharesOneConnection(t *testing.T) {
+	fr := startFakeRelay(t, proto.PunchResp{OK: true}, func(net.Conn) {})
+	proxy := startKillableProxy(t, fr.addr)
+	pool := &RelayPool{}
+	signer := testSigner(t)
+
+	mk := func(target string) *RelayClient {
+		return NewRelayClient(RelayClientConfig{
+			Relay: proxy.addr, User: "tunn", Target: target, Port: "22",
+			Signer: signer, HostKey: ssh.FixedHostKey(fr.pub), Pool: pool,
+		})
+	}
+	a, b := mk("tunn.sh+gpu"), mk("tunn.sh+cpu")
+
+	pa, err := a.StartPunch(context.Background())
+	if err != nil {
+		t.Fatalf("StartPunch a: %v", err)
+	}
+	if _, err := pa.Exchange(proto.PunchReq{Token: "a"}); err != nil {
+		t.Fatalf("Exchange a: %v", err)
+	}
+	pb, err := b.StartPunch(context.Background())
+	if err != nil {
+		t.Fatalf("StartPunch b: %v", err)
+	}
+	if _, err := pb.Exchange(proto.PunchReq{Token: "b"}); err != nil {
+		t.Fatalf("Exchange b: %v", err)
+	}
+
+	if got := proxy.connTotal(); got != 1 {
+		t.Fatalf("relay TCP connections = %d, want 1 (the pool must share one)", got)
+	}
+	if pool.cached(a.key) == nil || pool.cached(a.key) != pool.cached(b.key) {
+		t.Fatal("the two clients did not share one pooled connection")
+	}
+}
+
+// TestRelayPoolSignalMultiplex: concurrent punch/resolve ops ride ONE `signal`
+// session on the shared connection (the relay sees a single session), instead
+// of one session per op.
+func TestRelayPoolSignalMultiplex(t *testing.T) {
+	fr := startFakeRelay(t, proto.PunchResp{OK: true, HostKey: "ssh-ed25519 AAAA test"}, func(net.Conn) {})
+	fr.answerRelay.Store(true)
+	pool := &RelayPool{}
+	c := NewRelayClient(RelayClientConfig{
+		Relay: fr.addr, Target: "tunn.sh+gpu", Port: "22",
+		Signer: testSigner(t), HostKey: ssh.FixedHostKey(fr.pub), Pool: pool,
+	})
+
+	ctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
+	defer cancel()
+
+	var wg sync.WaitGroup
+	errs := make([]error, 0, 6)
+	var mu sync.Mutex
+	record := func(err error) {
+		mu.Lock()
+		errs = append(errs, err)
+		mu.Unlock()
+	}
+	for i := 0; i < 2; i++ {
+		wg.Add(3)
+		go func() {
+			defer wg.Done()
+			p, err := c.StartPunch(ctx)
+			if err == nil {
+				_, err = p.Exchange(proto.PunchReq{Token: "t"})
+			}
+			record(err)
+		}()
+		go func() {
+			defer wg.Done()
+			_, err := c.Resolve(ctx)
+			record(err)
+		}()
+		go func() {
+			defer wg.Done()
+			_, err := c.Relay(ctx, proto.RelayReq{Version: 1})
+			record(err)
+		}()
+	}
+	wg.Wait()
+	for i, err := range errs {
+		if err != nil {
+			t.Fatalf("op %d: %v", i, err)
+		}
+	}
+	if got := fr.session.Load(); got != 1 {
+		t.Fatalf("relay signal sessions = %d, want 1 (the ops must be multiplexed)", got)
+	}
+}
+
+// TestRelayPoolSignalFallback: a relay that rejects the `signal` exec is
+// remembered, and resolve/punch fall back to the single-shot sessions
+// transparently.
+func TestRelayPoolSignalFallback(t *testing.T) {
+	fr := startFakeRelay(t, proto.PunchResp{OK: true}, func(net.Conn) {})
+	fr.noSignal.Store(true)
+	pool := &RelayPool{}
+	c := NewRelayClient(RelayClientConfig{
+		Relay: fr.addr, Target: "tunn.sh+gpu", Port: "22",
+		Signer: testSigner(t), HostKey: ssh.FixedHostKey(fr.pub), Pool: pool,
+	})
+
+	ctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
+	defer cancel()
+	if _, err := c.Resolve(ctx); err != nil {
+		t.Fatalf("Resolve on a non-signal relay: %v", err)
+	}
+	p, err := c.StartPunch(ctx)
+	if err != nil {
+		t.Fatalf("StartPunch: %v", err)
+	}
+	if _, err := p.Exchange(proto.PunchReq{Token: "t"}); err != nil {
+		t.Fatalf("Exchange on a non-signal relay: %v", err)
+	}
+	// resolve + punch each opened a single-shot session (2 total).
+	if got := fr.session.Load(); got < 2 {
+		t.Fatalf("single-shot sessions = %d, want >= 2 (fallback did not run)", got)
+	}
+}
+
+// TestRelayPoolResetDropsConnections: Reset severs every pooled connection, so
+// the next operation dials fresh (the foreground-resume / network-switch path).
+func TestRelayPoolResetDropsConnections(t *testing.T) {
+	fr := startFakeRelay(t, proto.PunchResp{OK: true}, func(net.Conn) {})
+	proxy := startKillableProxy(t, fr.addr)
+	pool := &RelayPool{}
+	c := NewRelayClient(RelayClientConfig{
+		Relay: proxy.addr, Target: "tunn.sh+gpu", Port: "22",
+		Signer: testSigner(t), HostKey: ssh.FixedHostKey(fr.pub), Pool: pool,
+	})
+
+	p, err := c.StartPunch(context.Background())
+	if err != nil {
+		t.Fatalf("StartPunch: %v", err)
+	}
+	if _, err := p.Exchange(proto.PunchReq{Token: "1"}); err != nil {
+		t.Fatalf("Exchange: %v", err)
+	}
+	if got := proxy.connTotal(); got != 1 {
+		t.Fatalf("connections before Reset = %d, want 1", got)
+	}
+
+	pool.Reset()
+	if pool.cached(c.key) != nil {
+		t.Fatal("Reset left the connection cached")
+	}
+
+	p2, err := c.StartPunch(context.Background())
+	if err != nil {
+		t.Fatalf("StartPunch after Reset: %v", err)
+	}
+	if _, err := p2.Exchange(proto.PunchReq{Token: "2"}); err != nil {
+		t.Fatalf("Exchange after Reset: %v", err)
+	}
+	if got := proxy.connTotal(); got != 2 {
+		t.Fatalf("connections after Reset = %d, want 2 (a fresh dial)", got)
+	}
+}
+
+// TestRelayPoolKeyDiscriminatesIdentity: a different caller key (or relay) must
+// not share a pooled connection.
+func TestRelayPoolKeyDiscriminatesIdentity(t *testing.T) {
+	fr := startFakeRelay(t, proto.PunchResp{OK: true}, func(net.Conn) {})
+	pool := &RelayPool{}
+	mk := func(s ssh.Signer, relay string) *RelayClient {
+		return NewRelayClient(RelayClientConfig{
+			Relay: relay, Target: "tunn.sh+gpu", Port: "22",
+			Signer: s, HostKey: ssh.FixedHostKey(fr.pub), Pool: pool,
+		})
+	}
+	a := mk(testSigner(t), fr.addr)
+	b := mk(testSigner(t), fr.addr)
+	if a.key == b.key {
+		t.Fatal("two different caller keys shared a pool key")
+	}
+	c := mk(a.cfg.Signer, fr.addr+"x")
+	if a.key == c.key {
+		t.Fatal("two different relays shared a pool key")
+	}
+}
+
+// TestRelayPoolConcurrentGetIsSingleDial: many goroutines racing to connect the
+// same key still dial exactly one connection.
+func TestRelayPoolConcurrentGetIsSingleDial(t *testing.T) {
+	fr := startFakeRelay(t, proto.PunchResp{OK: true}, func(net.Conn) {})
+	proxy := startKillableProxy(t, fr.addr)
+	pool := &RelayPool{}
+	signer := testSigner(t)
+
+	var wg sync.WaitGroup
+	var dialed atomic.Int32
+	for i := 0; i < 8; i++ {
+		wg.Add(1)
+		go func() {
+			defer wg.Done()
+			c := NewRelayClient(RelayClientConfig{
+				Relay: proxy.addr, Target: "tunn.sh+gpu", Port: "22",
+				Signer: signer, HostKey: ssh.FixedHostKey(fr.pub), Pool: pool,
+			})
+			if _, err := c.connect(context.Background()); err == nil {
+				dialed.Add(1)
+			}
+		}()
+	}
+	wg.Wait()
+	if got := proxy.connTotal(); got != 1 {
+		t.Fatalf("concurrent connect dialed %d connections, want 1", got)
+	}
+}

@@ -1,0 +1,482 @@
+package dial
+
+import (
+	"bufio"
+	"context"
+	"crypto/sha256"
+	"encoding/hex"
+	"errors"
+	"fmt"
+	"io"
+	"reflect"
+	"strings"
+	"sync"
+	"time"
+
+	"golang.org/x/crypto/ssh"
+
+	"tunn.sh/internal/proto"
+)
+
+// This file adds the process-wide relay connection pool and the multiplexed
+// `signal` stream that rides it. The desktop `tunn dial` reuses a warm
+// ControlMaster (ControlPersist=300) plus one persistent `ssh <relay> signal`
+// stream; the embedded (Flutter) app has neither, so every terminal open, SOCKS
+// node dial and room-info refresh paid a full cold TCP + SSH KEX + pubkey auth
+// handshake — and every signaling call paid two extra RTTs (NewSession + exec).
+//
+// RelayPool shares one *ssh.Client per (relay, user, caller key, host-key pin)
+// across every RelayClient in the process, and each pooled connection carries a
+// single lazily-opened `signal` session that multiplexes resolve/punch/relay by
+// ID (the same NDJSON protocol internal/server/signal.go serves). A relay that
+// does not speak `signal` is remembered per connection and the caller
+// transparently falls back to the legacy single-shot sessions.
+
+// relayPoolIdle is how long a pooled connection may sit unused before the reaper
+// closes it. It matches the desktop ControlMaster's ControlPersist=300.
+const relayPoolIdle = 5 * time.Minute
+
+// relayPoolSweep is how often the reaper checks for idle connections.
+const relayPoolSweep = 30 * time.Second
+
+// signalProbeTimeout bounds the FIRST `signal` request on a connection: a relay
+// that accepts the exec but never answers (rather than rejecting the command or
+// closing the session) must not pin the caller. Once a response has arrived the
+// mux is known-good and requests take the op's own, longer bound.
+const signalProbeTimeout = 5 * time.Second
+
+// RelayPool shares warm relay SSH connections across RelayClient instances.
+//
+// The zero value is a usable, empty pool. The process-wide DefaultRelayPool is
+// what NewRelayClient uses unless a config names a private pool.
+type RelayPool struct {
+	mu      sync.Mutex
+	entries map[string]*relayConn
+
+	idleOnce sync.Once
+}
+
+// DefaultRelayPool returns the process-wide shared pool.
+func DefaultRelayPool() *RelayPool { return &defaultRelayPool }
+
+var defaultRelayPool RelayPool
+
+// relayPoolKey identifies a pooled connection. Two clients that would
+// authenticate to the same relay as the same principal and pin the same host key
+// share one connection; anything else (a second relay, a second caller key, a
+// different host-key callback) gets its own.
+func relayPoolKey(cfg RelayClientConfig) string {
+	return strings.Join([]string{
+		cfg.Relay,
+		cfg.User,
+		signerFingerprint(cfg.Signer),
+		hostKeyPinID(cfg.HostKey),
+	}, "\x00")
+}
+
+// signerFingerprint is a short stable digest of the caller's public key, so two
+// different callers never share one authenticated connection.
+func signerFingerprint(s ssh.Signer) string {
+	if s == nil {
+		return ""
+	}
+	sum := sha256.Sum256(s.PublicKey().Marshal())
+	return hex.EncodeToString(sum[:8])
+}
+
+// hostKeyPinID is a best-effort identity for a host-key callback. A nil callback
+// is "accept any" (the app must pin, so this is only the test/no-pin case). For
+// a custom callback we key on its code pointer, which distinguishes a
+// known-hosts verifier from ssh.FixedHostKey; ssh.FixedHostKey's own closures
+// all share one code pointer, so two pins of the same relay (which is the pin's
+// whole point — the relay's key) collide, which is intended: a given relay has
+// one pinned key.
+func hostKeyPinID(cb ssh.HostKeyCallback) string {
+	if cb == nil {
+		return "any"
+	}
+	return fmt.Sprintf("%x", reflect.ValueOf(cb).Pointer())
+}
+
+// relayConn is one pooled relay connection plus its lazily-opened signal mux.
+type relayConn struct {
+	pool   *RelayPool
+	key    string
+	client *ssh.Client
+
+	mu       sync.Mutex
+	mux      *relaySignalMux
+	noSignal bool
+	lastUsed time.Time
+}
+
+// touch marks the connection as recently used.
+func (rc *relayConn) touch() {
+	rc.mu.Lock()
+	rc.lastUsed = time.Now()
+	rc.mu.Unlock()
+}
+
+// ensureMux returns the connection's signal mux, opening it on first use. A
+// relay that rejects the `signal` exec marks the connection as non-signal so
+// every later call takes the single-shot fallback without re-probing.
+func (rc *relayConn) ensureMux() (*relaySignalMux, error) {
+	rc.mu.Lock()
+	defer rc.mu.Unlock()
+	if rc.noSignal {
+		return nil, proto.ErrSignalUnsupported
+	}
+	if rc.mux != nil {
+		return rc.mux, nil
+	}
+	m, err := newRelaySignalMux(rc.client)
+	if err != nil {
+		rc.noSignal = true
+		return nil, proto.ErrSignalUnsupported
+	}
+	rc.mux = m
+	return m, nil
+}
+
+// markNoSignal records that this connection's relay does not serve `signal`.
+func (rc *relayConn) markNoSignal() {
+	rc.mu.Lock()
+	rc.noSignal = true
+	rc.mu.Unlock()
+}
+
+// close tears down the connection and its mux.
+func (rc *relayConn) close() {
+	rc.mu.Lock()
+	m := rc.mux
+	rc.mux = nil
+	rc.mu.Unlock()
+	if m != nil {
+		m.close()
+	}
+	if rc.client != nil {
+		_ = rc.client.Close()
+	}
+}
+
+// conns lazily initializes the entry map. The caller holds p.mu.
+func (p *RelayPool) conns() map[string]*relayConn {
+	if p.entries == nil {
+		p.entries = map[string]*relayConn{}
+	}
+	return p.entries
+}
+
+// startReaper arms the idle reaper once.
+func (p *RelayPool) startReaper() {
+	p.idleOnce.Do(func() {
+		go func() {
+			t := time.NewTicker(relayPoolSweep)
+			defer t.Stop()
+			for range t.C {
+				p.sweep()
+			}
+		}()
+	})
+}
+
+// sweep closes every connection idle longer than relayPoolIdle.
+func (p *RelayPool) sweep() {
+	cutoff := time.Now().Add(-relayPoolIdle)
+	p.mu.Lock()
+	var dead []*relayConn
+	for key, rc := range p.entries {
+		rc.mu.Lock()
+		idle := rc.lastUsed.Before(cutoff)
+		rc.mu.Unlock()
+		if idle {
+			dead = append(dead, rc)
+			delete(p.entries, key)
+		}
+	}
+	p.mu.Unlock()
+	for _, rc := range dead {
+		rc.close()
+	}
+}
+
+// get returns the pooled connection for cfg, dialing it on first use. The
+// dial runs under the pool lock so two concurrent callers reach one connection
+// (the cardinality the pool exists to guarantee).
+func (p *RelayPool) get(ctx context.Context, cfg RelayClientConfig, key string) (*relayConn, error) {
+	p.startReaper()
+	p.mu.Lock()
+	defer p.mu.Unlock()
+	if rc := p.conns()[key]; rc != nil {
+		rc.touch()
+		return rc, nil
+	}
+	client, err := dialRelayClient(ctx, cfg)
+	if err != nil {
+		return nil, err
+	}
+	rc := &relayConn{pool: p, key: key, client: client, lastUsed: time.Now()}
+	p.entries[key] = rc
+	return rc, nil
+}
+
+// cached returns the pooled connection for key without dialing, or nil.
+func (p *RelayPool) cached(key string) *relayConn {
+	p.mu.Lock()
+	defer p.mu.Unlock()
+	return p.entries[key]
+}
+
+// drop closes rc and removes it from the pool if it is still the pooled
+// connection (a concurrent re-dial may already have replaced it).
+func (p *RelayPool) drop(rc *relayConn) {
+	if rc == nil {
+		return
+	}
+	p.mu.Lock()
+	if p.entries[rc.key] == rc {
+		delete(p.entries, rc.key)
+	}
+	p.mu.Unlock()
+	rc.close()
+}
+
+// Reset drops every pooled connection. An app calls it on foreground resume or
+// a network switch, when the cached sockets are likely half-open.
+func (p *RelayPool) Reset() {
+	p.mu.Lock()
+	conns := p.entries
+	p.entries = map[string]*relayConn{}
+	p.mu.Unlock()
+	for _, rc := range conns {
+		rc.close()
+	}
+}
+
+// ── room info over the shared relay pool ────────────────────────────────────
+
+// RoomInfo runs `info --json` on the pooled relay connection for cfg and
+// returns the relay's raw JSON output. It warms the shared pool on the first
+// call, so a later dial / terminal open — and the next room refresh — reuses the
+// same warm relay *ssh.Client instead of paying a fresh TCP + SSH handshake.
+// A connection-level failure drops the cached connection and retries once.
+func RoomInfo(ctx context.Context, cfg RelayClientConfig) ([]byte, error) {
+	if cfg.Pool == nil {
+		cfg.Pool = DefaultRelayPool()
+	}
+	if cfg.Signer == nil {
+		return nil, errors.New("relay: no caller key")
+	}
+	key := relayPoolKey(cfg)
+	run := func() ([]byte, error) {
+		rc, err := cfg.Pool.get(ctx, cfg, key)
+		if err != nil {
+			return nil, err
+		}
+		sess, err := rc.client.NewSession()
+		if err != nil {
+			return nil, err
+		}
+		defer sess.Close()
+		errb := &syncBuffer{}
+		sess.Stderr = errb
+		out, err := sess.Output("info --json")
+		if err != nil {
+			// A reason on stderr is the relay's own answer (e.g. an unknown
+			// room): surface it rather than the bare exit error.
+			if msg := strings.TrimSpace(errb.String()); msg != "" {
+				return nil, errors.New(msg)
+			}
+			return nil, err
+		}
+		return out, nil
+	}
+	out, err := run()
+	if err != nil && relayConnDead(err) {
+		if rc := cfg.Pool.cached(key); rc != nil {
+			cfg.Pool.drop(rc)
+		}
+		return run()
+	}
+	return out, err
+}
+
+// ── multiplexed signal stream on a pooled connection ────────────────────────
+
+// relaySignalMux is one live `signal` session on a pooled relay connection. It
+// writes SignalReq lines and routes the out-of-order SignalResp lines back to
+// their callers by ID.
+type relaySignalMux struct {
+	sess   *ssh.Session
+	stdin  io.WriteCloser
+	stdout *bufio.Reader
+	errb   *syncBuffer
+
+	mu      sync.Mutex
+	nextID  uint64
+	pending map[uint64]chan signalResult
+	dead    error
+	ok      bool // at least one response has arrived: `signal` is supported
+
+	writeMu  sync.Mutex
+	closeOne sync.Once
+}
+
+// signalResult is one response (or the mux's death) delivered to a caller.
+type signalResult struct {
+	resp proto.SignalResp
+	err  error
+}
+
+// newRelaySignalMux opens the `signal` session on cl. A relay that rejects the
+// exec (an ssh request failure) returns an error, which the caller records as
+// "this relay does not support signal".
+func newRelaySignalMux(cl *ssh.Client) (*relaySignalMux, error) {
+	sess, err := cl.NewSession()
+	if err != nil {
+		return nil, err
+	}
+	stdin, err := sess.StdinPipe()
+	if err != nil {
+		_ = sess.Close()
+		return nil, err
+	}
+	stdout, err := sess.StdoutPipe()
+	if err != nil {
+		_ = sess.Close()
+		return nil, err
+	}
+	errb := &syncBuffer{}
+	sess.Stderr = errb
+	if err := sess.Start("signal"); err != nil {
+		_ = sess.Close()
+		return nil, err
+	}
+	m := &relaySignalMux{
+		sess:    sess,
+		stdin:   stdin,
+		stdout:  bufio.NewReader(stdout),
+		errb:    errb,
+		pending: map[uint64]chan signalResult{},
+	}
+	go m.readLoop()
+	return m, nil
+}
+
+// confirmed reports whether the relay has answered at least one request, so a
+// later EOF is a connection failure rather than "signal unsupported".
+func (m *relaySignalMux) confirmed() bool {
+	m.mu.Lock()
+	defer m.mu.Unlock()
+	return m.ok
+}
+
+// do issues one signaling op over the mux and waits for its response. ctx is the
+// bound on this request (it may be a shorter probe deadline than parent); parent
+// is the caller's own context, so a request that ends because the CALLER
+// abandoned it — rather than because the probe bound elapsed — is reported as
+// errSessionAbandoned and removes its pending entry without touching the shared
+// session (the same no-drop guarantee the single-shot path gives the shared
+// connection).
+func (m *relaySignalMux) do(ctx, parent context.Context, op, target string, payload any) (proto.SignalResp, error) {
+	raw, err := signalPayload(payload)
+	if err != nil {
+		return proto.SignalResp{}, err
+	}
+	ch := make(chan signalResult, 1)
+	m.mu.Lock()
+	if m.dead != nil {
+		err := m.dead
+		m.mu.Unlock()
+		return proto.SignalResp{}, err
+	}
+	m.nextID++
+	id := m.nextID
+	m.pending[id] = ch
+	m.mu.Unlock()
+
+	req := proto.SignalReq{ID: id, Op: op, Target: target, Payload: raw}
+	m.writeMu.Lock()
+	err = proto.WriteSignalReq(m.stdin, req)
+	m.writeMu.Unlock()
+	if err != nil {
+		m.remove(id)
+		return proto.SignalResp{}, err
+	}
+
+	select {
+	case r := <-ch:
+		if r.err != nil {
+			return proto.SignalResp{}, r.err
+		}
+		if r.resp.Error == proto.SignalUnavailable {
+			return proto.SignalResp{}, proto.ErrSignalUnsupported
+		}
+		return r.resp, nil
+	case <-ctx.Done():
+		m.remove(id)
+		if parent.Err() != nil {
+			return proto.SignalResp{}, fmt.Errorf("%w: %v", errSessionAbandoned, parent.Err())
+		}
+		return proto.SignalResp{}, ctx.Err()
+	}
+}
+
+// remove forgets a pending request.
+func (m *relaySignalMux) remove(id uint64) {
+	m.mu.Lock()
+	delete(m.pending, id)
+	m.mu.Unlock()
+}
+
+// readLoop routes upstream responses to their callers until the stream ends.
+func (m *relaySignalMux) readLoop() {
+	for {
+		var resp proto.SignalResp
+		if err := proto.ReadSignalResp(m.stdout, &resp); err != nil {
+			m.fail(fmt.Errorf("signal: upstream ended: %w", err))
+			return
+		}
+		m.dispatch(resp)
+	}
+}
+
+// dispatch delivers one response to its caller and marks the mux confirmed.
+func (m *relaySignalMux) dispatch(resp proto.SignalResp) {
+	m.mu.Lock()
+	m.ok = true
+	ch, ok := m.pending[resp.ID]
+	if ok {
+		delete(m.pending, resp.ID)
+	}
+	m.mu.Unlock()
+	if ok {
+		ch <- signalResult{resp: resp}
+	}
+}
+
+// fail records the mux's death and fails every in-flight request.
+func (m *relaySignalMux) fail(err error) {
+	m.mu.Lock()
+	if m.dead == nil {
+		m.dead = err
+	}
+	pend := m.pending
+	m.pending = map[uint64]chan signalResult{}
+	m.mu.Unlock()
+	for _, ch := range pend {
+		ch <- signalResult{err: err}
+	}
+}
+
+// close tears down the session once.
+func (m *relaySignalMux) close() {
+	m.closeOne.Do(func() {
+		if m.stdin != nil {
+			_ = m.stdin.Close()
+		}
+		if m.sess != nil {
+			_ = m.sess.Close()
+		}
+	})
+}
