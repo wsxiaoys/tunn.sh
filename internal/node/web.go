@@ -266,7 +266,7 @@ func (w *webStream) run(size webproto.Size) {
 					}
 					ctx, cancel := context.WithTimeout(context.Background(), stateTimeout)
 					defer cancel()
-					if err := muxerTabAction(ctx, trm, act.Action, act.ID, act.Workspace); err != nil {
+					if err := muxerTabAction(ctx, trm, act.Action, act.ID, act.Workspace, act.Harness); err != nil {
 						w.srv.logf("web: tab %s: %v", act.Action, err)
 					}
 					if b, err := json.Marshal(termState(ctx, trm)); err == nil {

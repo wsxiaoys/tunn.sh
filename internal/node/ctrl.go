@@ -52,14 +52,14 @@ func (c *connState) state() TermState {
 
 // tabAction drives a tab action on the active shell's muxer; it fails when
 // there is no shell to act on.
-func (c *connState) tabAction(action, id, workspace string) error {
+func (c *connState) tabAction(action, id, workspace, harness string) error {
 	c.mu.Lock()
 	s := c.shell
 	c.mu.Unlock()
 	if s == nil {
 		return errors.New("no active shell")
 	}
-	return s.tabAction(action, id, workspace)
+	return s.tabAction(action, id, workspace, harness)
 }
 
 // conversation answers one conversation request against the active shell.
@@ -99,6 +99,7 @@ func (c *connState) serveCtrl(ch ssh.Channel) {
 			Action    string `json:"action"`
 			ID        string `json:"id"`
 			Workspace string `json:"workspace"`
+			Harness   string `json:"harness"`
 			TabID     string `json:"tab_id"`
 			Cursor    string `json:"cursor"`
 			SessionID string `json:"session_id"`
@@ -118,7 +119,7 @@ func (c *connState) serveCtrl(ch ssh.Channel) {
 		case "tab":
 			// A failed action answers with the error; a good one answers with
 			// the state the client can redraw from.
-			if err := c.tabAction(req.Action, req.ID, req.Workspace); err != nil {
+			if err := c.tabAction(req.Action, req.ID, req.Workspace, req.Harness); err != nil {
 				if !writeCtrl(ch, map[string]string{"error": err.Error()}) {
 					return
 				}
