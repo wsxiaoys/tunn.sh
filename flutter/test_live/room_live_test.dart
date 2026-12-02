@@ -1,7 +1,8 @@
 // Live end-to-end check of the room client against a real tunn.sh relay.
 //
 // It is NOT part of `flutter test` (which scans `test/` only): it needs a
-// network path to the relay and a key already enrolled in a room. Run it
+// network path to the relay, a key already enrolled in a room, and the built
+// embedded engine (`make dial-lib` on macOS, or set TUNN_DIAL_LIB). Run it
 // explicitly on a machine whose SSH key is in the room:
 //
 //   TUNN_E2E_NODE=tinybox flutter test test_live/room_live_test.dart
@@ -12,7 +13,7 @@ import 'dart:async';
 import 'dart:convert';
 import 'dart:io';
 
-import 'package:conduit/features/room/data/dartssh2_room_client.dart';
+import 'package:conduit/features/room/data/native_room_client.dart';
 import 'package:conduit/features/room/domain/room_client.dart';
 import 'package:conduit/features/room/domain/room_identity.dart';
 import 'package:conduit/features/room/domain/room_info.dart';
@@ -124,10 +125,11 @@ void main() {
     return null;
   }
 
-  test('info --json lists the room and its nodes', () async {
-    final info = await Dartssh2RoomClient(
-      verifier,
-    ).fetchRoom(relay: relay, identity: identity);
+  test('the embedded engine lists the room and its nodes', () async {
+    final info = await NativeRoomClient().fetchRoom(
+      relay: relay,
+      identity: identity,
+    );
 
     expect(info.room, isNotEmpty);
     expect(info.nodes, isNotEmpty);

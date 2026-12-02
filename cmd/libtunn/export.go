@@ -150,6 +150,38 @@ func tunn_dial_free(c *C.char) {
 	C.free(unsafe.Pointer(c))
 }
 
+// tunn_room_info runs `ssh <relay> info --json` over the shared relay
+// connection pool and returns the room as JSON:
+//
+//	{"output":"<raw room json>"}   on success
+//	{"error":"..."}                on failure
+//
+// It warms the pool on the first call, so a later tunn_dial_start (a terminal
+// open) and the next room refresh reuse the same warm relay connection instead
+// of a fresh TCP + SSH handshake. keyPEM is the caller's OpenSSH/PEM Ed25519
+// private key; relayHostKey is the relay's public key in authorized_keys form
+// (the pin), or "" to accept any (not for production). It is BLOCKING (up to
+// ~20s), so the caller must run it off its UI thread (a background isolate).
+// The caller owns the returned string and frees it with tunn_dial_free.
+//
+//export tunn_room_info
+func tunn_room_info(cRelay, cUser, cKey, cHostKey *C.char) *C.char {
+	return C.CString(roomInfo(
+		C.GoString(cRelay), C.GoString(cUser),
+		C.GoString(cKey), C.GoString(cHostKey),
+	))
+}
+
+// tunn_relay_reset drops every pooled relay connection, so an app returning
+// from the iOS background or switching networks does not stall on a half-open
+// socket; the next dial / room-info call dials fresh. It returns {"ok":true}.
+// The caller owns the returned string and frees it with tunn_dial_free.
+//
+//export tunn_relay_reset
+func tunn_relay_reset() *C.char {
+	return C.CString(relayReset())
+}
+
 // result renders the JSON reply the C API returns.
 func result(addr string, err error) *C.char {
 	var b []byte

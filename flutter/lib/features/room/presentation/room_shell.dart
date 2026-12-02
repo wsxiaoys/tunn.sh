@@ -17,6 +17,7 @@ import 'package:conduit/features/room/presentation/room_controller.dart';
 import 'package:conduit/features/room/presentation/room_page.dart';
 import 'package:conduit/features/sftp/domain/sftp_repository.dart';
 import 'package:conduit/features/sftp/domain/upload_manifest.dart';
+import 'package:conduit/features/terminal/data/tunn_dial_library.dart';
 import 'package:conduit/features/terminal/domain/host_key_prompt.dart';
 import 'package:conduit/features/terminal/domain/host_key_verifier.dart';
 import 'package:conduit/features/terminal/domain/ssh_terminal_repository.dart';
@@ -45,6 +46,7 @@ class RoomShell extends StatefulWidget {
     required this.uploadManifestRepository,
     required this.browserStorage,
     this.socksProxy,
+    this.dialLibrary,
     super.key,
   });
 
@@ -65,6 +67,11 @@ class RoomShell extends StatefulWidget {
   /// The room's in-process SOCKS5 proxy, or null when the embedded native
   /// engine is missing from this build (browsing then reports it unavailable).
   final TunnSocksProxy? socksProxy;
+
+  /// The embedded dial engine, or null when this build has no engine. A
+  /// foreground resume drops its pooled relay connections so a half-open socket
+  /// left by a suspend is not reused.
+  final TunnDialLibrary? dialLibrary;
 
   @override
   State<RoomShell> createState() => _RoomShellState();
@@ -120,6 +127,11 @@ class _RoomShellState extends State<RoomShell> with WidgetsBindingObserver {
     // so drop them (keeping the loopback listener the web view is bound to).
     if (state == AppLifecycleState.resumed) {
       _resetSocksPool();
+      // The relay connections the dial engine pooled while backgrounded are
+      // stale too: drop them so the next terminal open / room refresh dials on
+      // a fresh socket instead of stalling on a half-open one. A library that
+      // predates tunn_relay_reset is a no-op.
+      widget.dialLibrary?.resetRelay();
     }
   }
 

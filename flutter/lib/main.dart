@@ -10,8 +10,8 @@ import 'package:conduit/features/app_lock/presentation/lock_page.dart';
 import 'package:conduit/features/browser/data/browser_storage_repository.dart';
 import 'package:conduit/features/browser/data/tunn_socks_library.dart';
 import 'package:conduit/features/browser/data/tunn_socks_proxy.dart';
-import 'package:conduit/features/room/data/dartssh2_room_client.dart';
 import 'package:conduit/features/room/data/dartssh2_ssh_key_service.dart';
+import 'package:conduit/features/room/data/native_room_client.dart';
 import 'package:conduit/features/room/data/secure_room_repository.dart';
 import 'package:conduit/features/room/domain/room_target.dart';
 import 'package:conduit/features/room/presentation/room_controller.dart';
@@ -23,6 +23,7 @@ import 'package:conduit/features/sftp/domain/upload_manifest.dart';
 import 'package:conduit/features/terminal/data/connectivity_plus_network.dart';
 import 'package:conduit/features/terminal/data/dart_ssh_terminal_repository.dart';
 import 'package:conduit/features/terminal/data/secure_host_key_verifier.dart';
+import 'package:conduit/features/terminal/data/tunn_dial_library.dart';
 import 'package:conduit/features/terminal/domain/host_key_verifier.dart';
 import 'package:conduit/features/terminal/domain/ssh_terminal_repository.dart';
 import 'package:conduit/features/terminal/presentation/host_key_prompt_coordinator.dart';
@@ -59,7 +60,11 @@ void main() {
   // machinery drives both hops.
   final RoomController roomController = RoomController(
     SecureRoomRepository(secureStorage, kvStore, const Dartssh2SshKeyService()),
-    Dartssh2RoomClient(hostKeyVerifier),
+    // Runs `info --json` over the embedded engine's pooled relay connection,
+    // so a room refresh reuses the same warm relay connection a terminal open
+    // uses. The engine is the only production room client: a build without it
+    // fails loudly rather than falling back to a cold SSH handshake.
+    NativeRoomClient(),
   );
 
   RoomTarget? resolveBastionHost(String id) =>
@@ -91,6 +96,11 @@ void main() {
   final TunnSocksProxy? socksProxy =
       socksLibrary == null ? null : TunnSocksProxy(socksLibrary);
 
+  // The embedded dial engine, resolved once here so the foreground-resume path
+  // can drop its pooled relay connections (tunn_relay_reset) without loading the
+  // dylib again on the UI thread. Null when this build has no engine.
+  final dialLibrary = TunnDialLibrary.tryLoad();
+
   unawaited(themeController.load());
 
   runApp(
@@ -106,6 +116,7 @@ void main() {
       uploadManifestRepository: uploadManifestRepository,
       browserStorage: browserStorage,
       socksProxy: socksProxy,
+      dialLibrary: dialLibrary,
     ),
   );
 }
@@ -123,6 +134,7 @@ class TunnApp extends StatefulWidget {
     required this.uploadManifestRepository,
     required this.browserStorage,
     this.socksProxy,
+    this.dialLibrary,
     super.key,
   });
 
@@ -142,6 +154,10 @@ class TunnApp extends StatefulWidget {
   /// The room's SOCKS5 proxy for the standalone Browser, or null when the
   /// embedded engine is absent.
   final TunnSocksProxy? socksProxy;
+
+  /// The embedded dial engine, or null when this build has no engine. Used to
+  /// drop pooled relay connections on a foreground resume.
+  final TunnDialLibrary? dialLibrary;
 
   @override
   State<TunnApp> createState() => _TunnAppState();
@@ -243,6 +259,7 @@ class _TunnAppState extends State<TunnApp> with WidgetsBindingObserver {
                 uploadManifestRepository: widget.uploadManifestRepository,
                 browserStorage: widget.browserStorage,
                 socksProxy: widget.socksProxy,
+                dialLibrary: widget.dialLibrary,
               );
             },
           ),
