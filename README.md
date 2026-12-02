@@ -29,7 +29,7 @@ ssh tunn.sh+<node>
 
 ## Documentation
 
-- [Open a room node's web app](docs/web.md)
+- [User guide](docs/guide.md)
 
 ## How It Works
 
