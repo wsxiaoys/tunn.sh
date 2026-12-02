@@ -64,6 +64,15 @@ void main() {
 
       expect(find.byIcon(Icons.fingerprint), findsNothing);
       expect(find.byIcon(Icons.lock_open_rounded), findsOneWidget);
+      // Text-only hero: the one mark on the page sits on the button, not above
+      // the wordmark.
+      expect(
+        find.descendant(
+          of: find.byType(TextButton),
+          matching: find.byIcon(Icons.lock_open_rounded),
+        ),
+        findsOneWidget,
+      );
       expect(
         find.text('Encrypted SSH sessions • zero cloud sync'),
         findsNothing,

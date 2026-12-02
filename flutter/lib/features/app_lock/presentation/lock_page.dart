@@ -70,26 +70,6 @@ class _LockPageState extends State<LockPage> {
                         child: Column(
                           mainAxisSize: MainAxisSize.min,
                           children: [
-                            // One modality-neutral mark: the platform decides
-                            // whether unlocking means Face ID, Touch ID or a
-                            // passcode, so the page does not draw a biometric.
-                            SizedBox.square(
-                              dimension: 28,
-                              child: checking
-                                  ? Padding(
-                                      padding: const EdgeInsets.all(4),
-                                      child: CircularProgressIndicator(
-                                        strokeWidth: 2.4,
-                                        color: tone,
-                                      ),
-                                    )
-                                  : Icon(
-                                      Icons.lock_open_rounded,
-                                      size: 28,
-                                      color: tone,
-                                    ),
-                            ),
-                            const SizedBox(height: 20),
                             const TunnWordmark(size: 34),
                             const SizedBox(height: 14),
                             Text(
@@ -101,13 +81,27 @@ class _LockPageState extends State<LockPage> {
                               ),
                             ),
                             const SizedBox(height: 20),
-                            // initState already raises the system prompt, so
-                            // this is a quiet retry, not the primary action.
-                            TextButton(
+                            // The wordmark is the whole hero, so the only mark
+                            // on the page is on the button. initState already
+                            // raises the system prompt, so this is a quiet
+                            // retry, not the primary action.
+                            TextButton.icon(
                               onPressed: checking
                                   ? null
                                   : widget.controller.unlock,
-                              child: Text(unavailable ? 'Retry' : 'Unlock'),
+                              icon: checking
+                                  ? SizedBox.square(
+                                      dimension: 16,
+                                      child: CircularProgressIndicator(
+                                        strokeWidth: 2.2,
+                                        color: tone,
+                                      ),
+                                    )
+                                  : const Icon(
+                                      Icons.lock_open_rounded,
+                                      size: 18,
+                                    ),
+                              label: Text(unavailable ? 'Retry' : 'Unlock'),
                             ),
                             if (unavailable) ...[
                               const SizedBox(height: 10),
