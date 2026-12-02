@@ -364,7 +364,7 @@ func TestPingDialCandidateUses0RTT(t *testing.T) {
 	})
 	cand := proto.Candidate{Type: "srflx", Host: "127.0.0.1", Port: sim.port}
 
-	live1, err := p.dialCandidate(ctx5(t), cand, "tok-1", p.directTLS(pub, "tok-1", proto.DirectFlagDiag), 5*time.Second, false)
+	live1, err := p.dialCandidate(ctx5(t), cand, "tok-1", p.directTLS(pub, "tok-1", proto.DirectFlagDiag), 5*time.Second, false, false)
 	if err != nil {
 		t.Fatalf("warm dig: %v", err)
 	}
@@ -379,7 +379,7 @@ func TestPingDialCandidateUses0RTT(t *testing.T) {
 	waitTicket(t, p.ticketCacheFor(pub))
 	live1.close()
 
-	live2, err := p.dialCandidate(ctx5(t), cand, "tok-2", p.directTLS(pub, "tok-2", proto.DirectFlagDiag), 5*time.Second, true)
+	live2, err := p.dialCandidate(ctx5(t), cand, "tok-2", p.directTLS(pub, "tok-2", proto.DirectFlagDiag), 5*time.Second, true, false)
 	if err != nil {
 		t.Fatalf("0-RTT dig: %v", err)
 	}
@@ -415,7 +415,7 @@ func TestUnverifiedCandidateWithCachedTicketDoesNotFalseWin0RTT(t *testing.T) {
 		_ = pc.Close()
 	})
 	reachable := proto.Candidate{Type: "srflx", Host: "127.0.0.1", Port: sim.port}
-	live1, err := p.dialCandidate(ctx5(t), reachable, "tok-warm", p.directTLS(pub, "tok-warm", proto.DirectFlagDiag), 5*time.Second, false)
+	live1, err := p.dialCandidate(ctx5(t), reachable, "tok-warm", p.directTLS(pub, "tok-warm", proto.DirectFlagDiag), 5*time.Second, false, false)
 	if err != nil {
 		t.Fatalf("warm dialCandidate: %v", err)
 	}
@@ -433,7 +433,7 @@ func TestUnverifiedCandidateWithCachedTicketDoesNotFalseWin0RTT(t *testing.T) {
 	defer sink.Close()
 	blackhole := proto.Candidate{Type: "host", Host: "127.0.0.1", Port: sink.LocalAddr().(*net.UDPAddr).Port}
 
-	live2, err := p.dialCandidate(ctx5(t), blackhole, "tok-dead", p.directTLS(pub, "tok-dead", proto.DirectFlagDiag), 150*time.Millisecond, false)
+	live2, err := p.dialCandidate(ctx5(t), blackhole, "tok-dead", p.directTLS(pub, "tok-dead", proto.DirectFlagDiag), 150*time.Millisecond, false, false)
 	if err == nil {
 		live2.close()
 		t.Fatal("unverified dialCandidate unexpectedly succeeded against blackhole with cached ticket")
@@ -462,7 +462,7 @@ func TestPingConsecutive0RTT(t *testing.T) {
 	cand := proto.Candidate{Type: "srflx", Host: "127.0.0.1", Port: sim.port}
 
 	// Run 1: cold 1-RTT warms the ticket cache.
-	live1, err := p.dialCandidate(ctx5(t), cand, "tok-1", p.directTLS(pub, "tok-1", proto.DirectFlagDiag), 5*time.Second, false)
+	live1, err := p.dialCandidate(ctx5(t), cand, "tok-1", p.directTLS(pub, "tok-1", proto.DirectFlagDiag), 5*time.Second, false, false)
 	if err != nil {
 		t.Fatalf("warm: %v", err)
 	}
@@ -486,7 +486,7 @@ func TestPingConsecutive0RTT(t *testing.T) {
 	// Runs 2, 3, 4: every single one must use 0-RTT despite the racing blackhole.
 	for i := 2; i <= 4; i++ {
 		tok := "tok-" + string(rune('0'+i))
-		live, err := p.dialCandidate(ctx5(t), cand, tok, p.directTLS(pub, tok, proto.DirectFlagDiag), 5*time.Second, true)
+		live, err := p.dialCandidate(ctx5(t), cand, tok, p.directTLS(pub, tok, proto.DirectFlagDiag), 5*time.Second, true, false)
 		if err != nil {
 			t.Fatalf("dial %d: %v", i, err)
 		}
@@ -499,7 +499,7 @@ func TestPingConsecutive0RTT(t *testing.T) {
 			t.Fatalf("dial %d did NOT use 0-RTT", i)
 		}
 		live.close()
-		_, _ = p.dialCandidate(ctx5(t), blackhole, "tok-lan", p.directTLS(pub, "tok-lan", proto.DirectFlagDiag), 80*time.Millisecond, false)
+		_, _ = p.dialCandidate(ctx5(t), blackhole, "tok-lan", p.directTLS(pub, "tok-lan", proto.DirectFlagDiag), 80*time.Millisecond, false, false)
 	}
 }
 

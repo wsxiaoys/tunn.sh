@@ -450,6 +450,33 @@ const DirectFlagDiag = 1 << 1
 // are 16–32 random bytes; the cap is generous, but finite).
 const MaxDirectToken = 128
 
+// RelayLegOpen is the single byte a peer-relay leg (caller A or target B) writes
+// immediately after opening its QUIC stream, before reading R's DirectAck. QUIC
+// does not put an opened stream on the wire until its first write or FIN, so
+// without this marker R would never accept the leg's stream and could never pair
+// the two legs (nor write their acks). R reads and discards exactly this byte
+// before splicing, so it never reaches the spliced session; the token and the
+// leg's flags travel in the TLS handshake (EncodeDirectSNI), not here.
+const RelayLegOpen = 0x00
+
+// WriteRelayLegOpen writes the one-byte relay leg-open marker.
+func WriteRelayLegOpen(w io.Writer) error {
+	_, err := w.Write([]byte{RelayLegOpen})
+	return err
+}
+
+// ReadRelayLegOpen reads and validates the one-byte relay leg-open marker.
+func ReadRelayLegOpen(r io.Reader) error {
+	var b [1]byte
+	if _, err := io.ReadFull(r, b[:]); err != nil {
+		return err
+	}
+	if b[0] != RelayLegOpen {
+		return ErrDirectPreface
+	}
+	return nil
+}
+
 // WriteDirectHello writes the caller's direct-link preface: the magic, version
 // 3, the flags byte, and the token (length-prefixed so an empty token is
 // unambiguous). flags carries DirectFlagResume and/or DirectFlagDiag, the way

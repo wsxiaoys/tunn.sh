@@ -105,25 +105,10 @@ func TestPeerRelayDiag(t *testing.T) {
 	}
 	relayTarget(dlB, r, dlR, "diagB")
 
-	conn := quicDial(t, dlR, r.hostPriv)
-	ctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
-	defer cancel()
-	st, err := conn.OpenStreamSync(ctx)
-	if err != nil {
-		t.Fatalf("open stream: %v", err)
-	}
-	if err := proto.WriteDirectHello(st, "diagA", proto.DirectFlagDiag); err != nil {
-		t.Fatalf("hello: %v", err)
-	}
-	_ = st.SetReadDeadline(time.Now().Add(8 * time.Second))
-	flags, err := proto.ReadDirectAck(st)
-	if err != nil {
-		t.Fatalf("ack: %v", err)
-	}
+	conn, st, flags := attachRelayLeg(t, dlR, r.hostPriv, "diagA", proto.DirectFlagDiag)
 	if flags&proto.DirectFlagDiag == 0 {
 		t.Fatalf("R forwarded flags = %d; want DirectFlagDiag to reach B", flags)
 	}
-	_ = st.SetReadDeadline(time.Time{})
 
 	c := diag.NewConn(&quicStreamConn{Stream: st, conn: conn})
 	for i := 0; i < 3; i++ {

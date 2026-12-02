@@ -184,7 +184,7 @@ func probeOnce(t *testing.T, r *runner, cand proto.Candidate, kind, token string
 	a := r.register(cancel)
 	r.count.launch()
 	t0 := time.Now()
-	go r.probeQUIC(ctx, a, cand, kind, ch, token, tlsx)
+	go r.probeQUIC(ctx, a, cand, kind, ch, token, tlsx, false)
 	select {
 	case w := <-ch:
 		return w, time.Since(t0)
@@ -293,7 +293,7 @@ func TestProbeQUICRung3RejectsBadToken(t *testing.T) {
 	defer cancel()
 	a := r.register(cancel)
 	r.count.launch()
-	go r.probeQUIC(ctx, a, proto.Candidate{Type: "srflx", Host: "127.0.0.1", Port: sim.port}, "direct", ch, "wrong", pinTLSDirect(pub, "wrong", 0))
+	go r.probeQUIC(ctx, a, proto.Candidate{Type: "srflx", Host: "127.0.0.1", Port: sim.port}, "direct", ch, "wrong", pinTLSDirect(pub, "wrong", 0), false)
 	select {
 	case w := <-ch:
 		_ = w.rw.Close()
@@ -349,7 +349,7 @@ func TestDialCandidateRung3(t *testing.T) {
 			ctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
 			defer cancel()
 			cand := proto.Candidate{Type: "srflx", Host: "127.0.0.1", Port: sim.port}
-			live, err := p.dialCandidate(ctx, cand, tok, pinTLSDirect(pub, tok, proto.DirectFlagDiag), 5*time.Second, false)
+			live, err := p.dialCandidate(ctx, cand, tok, pinTLSDirect(pub, tok, proto.DirectFlagDiag), 5*time.Second, false, false)
 			if err != nil {
 				t.Fatalf("dialCandidate: %v", err)
 			}

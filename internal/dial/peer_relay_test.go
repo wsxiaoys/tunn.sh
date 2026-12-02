@@ -4,6 +4,7 @@ import (
 	"context"
 	"io"
 	"net"
+	"path/filepath"
 	"strings"
 	"sync/atomic"
 	"testing"
@@ -59,6 +60,13 @@ func newPeerRelayRunner(t *testing.T, cfg Config, tr RelayTransport) *runner {
 		t.Fatal(err)
 	}
 	r := &runner{cfg: cfg, transport: tr, port: "22", pc: pc, count: newCounter(), upgradeKick: make(chan struct{}, 1)}
+	// Hermetic session-ticket cache: a peer-relay probe may attach one (0-RTT),
+	// and without an override it would resolve to the user's real
+	// $TUNN_CACHE/ticket.json, letting one test's ticket affect another (and
+	// touching the operator's cache).
+	if r.cfg.TicketCachePath == "" {
+		r.cfg.TicketCachePath = filepath.Join(t.TempDir(), "ticket.json")
+	}
 	r.tr = &quic.Transport{Conn: pc}
 	ctx, cancel := context.WithCancel(context.Background())
 	r.stunCh = make(chan stun.Datagram, 32)
@@ -228,5 +236,87 @@ func TestRunPeerRelayTop2Racing(t *testing.T) {
 	}
 	if out.String() != "two\n" {
 		t.Fatalf("top-2 peer-relay echo = %q, want %q", out.String(), "two\n")
+	}
+}
+
+// TestRaceSignalsPeerRelayImmediately: the peer-relay signaling fires at once —
+// before the LAN head start and the WAN window — so its round trip overlaps the
+// direct stages instead of adding to the path's critical time (PRD #351 P3). A
+// peer with no LAN candidate and no srflx (the symmetric-NAT case) skips both
+// waits, but the signaling must already be in flight either way.
+func TestRaceSignalsPeerRelayImmediately(t *testing.T) {
+	tr := &prTransport{resp: proto.RelayResp{Error: "no peer relay available"}}
+	r := newPeerRelayRunner(t, Config{Target: "x", HeadStart: 2 * time.Second, WanWindow: 2 * time.Second}, tr)
+	r.cfg.startRelayFn = func(context.Context, chan<- *winner) {}
+
+	ctx, cancel := context.WithCancel(context.Background())
+	defer cancel()
+	start := time.Now()
+	go func() { _, _ = r.race(ctx, peer{}) }()
+
+	deadline := time.Now().Add(500 * time.Millisecond)
+	for tr.calls.Load() == 0 && time.Now().Before(deadline) {
+		time.Sleep(5 * time.Millisecond)
+	}
+	if tr.calls.Load() == 0 {
+		t.Fatal("the peer-relay signaling never fired")
+	}
+	if d := time.Since(start); d > 300*time.Millisecond {
+		t.Errorf("peer-relay signaling fired after %s; want it immediate, before the 2s head start/window", d)
+	}
+}
+
+// TestPeerRelayTargetTimeoutFastFail pins the per-candidate dial policy: a host
+// candidate gets the short LAN timeout, and a blind srflx dial is skipped when
+// it cannot plausibly land (the caller has no srflx, is not on R's subnet, and R
+// advertises no public IP) — so an unreachable cone-NAT relay fails fast rather
+// than stalling ~4.4s.
+func TestPeerRelayTargetTimeoutFastFail(t *testing.T) {
+	far := proto.Candidate{Type: "srflx", Host: "198.51.100.7", Port: 9}
+	coneR := []proto.Candidate{far} // R advertises no host candidate
+	callerSrflx := &proto.Candidate{Type: "srflx", Host: "203.0.113.1", Port: 1}
+	pubR := []proto.Candidate{far, {Type: "host", Host: "198.51.100.7", Port: 9}}
+
+	if d, ok := peerRelayTargetTimeout(nil, coneR, proto.Candidate{Type: "host", Host: "10.0.0.9", Port: 22}); !ok || d != lanDialTimeout {
+		t.Fatalf("host target timeout = %v ok=%v; want %v, true", d, ok, lanDialTimeout)
+	}
+	if _, ok := peerRelayTargetTimeout(nil, coneR, far); ok {
+		t.Fatal("a blind srflx dial to a non-public cone-NAT R was attempted; want it skipped")
+	}
+	if d, ok := peerRelayTargetTimeout(callerSrflx, coneR, far); !ok || d != candidateDialTimeout {
+		t.Fatalf("srflx target with a caller srflx = %v ok=%v; want %v, true", d, ok, candidateDialTimeout)
+	}
+	if d, ok := peerRelayTargetTimeout(nil, pubR, far); !ok || d != candidateDialTimeout {
+		t.Fatalf("srflx target to a R with a public IP = %v ok=%v; want %v, true", d, ok, candidateDialTimeout)
+	}
+	if !relayHasPublicIP(pubR) {
+		t.Fatal("relayHasPublicIP(pubR) = false; want true (a host IP equals the srflx IP)")
+	}
+	if relayHasPublicIP(coneR) {
+		t.Fatal("relayHasPublicIP(coneR) = true; want false (no host candidate)")
+	}
+}
+
+// TestRoutePeerFailsFastWithoutCallerSrflx: a caller with no srflx and a cone-NAT
+// R that advertises no public IP has no plausible path to the peer relay, so
+// routePeer gives up at once (the srflx dial is skipped) instead of stalling the
+// full candidate timeout.
+func TestRoutePeerFailsFastWithoutCallerSrflx(t *testing.T) {
+	tr := &fakePingTransport{relays: proto.RelayResp{OK: true, Relays: []proto.RelayOffer{{
+		Name:       "coneR",
+		HostKey:    testHostKeyLine(t),
+		Token:      "tok",
+		Candidates: []proto.Candidate{{Type: "srflx", Host: "198.51.100.7", Port: 9}},
+	}}}}
+	p := newTestPinger(t, tr)
+
+	start := time.Now()
+	a := p.routePeer(context.Background(), nil)
+	elapsed := time.Since(start)
+	if a.live != nil {
+		t.Fatal("routePeer connected to an unreachable relay")
+	}
+	if elapsed >= time.Second {
+		t.Fatalf("routePeer took %s; want a fast fail well under the 4.4s stall", elapsed)
 	}
 }

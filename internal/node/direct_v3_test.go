@@ -863,3 +863,149 @@ func TestDirectV3TicketOnlyRefusedAfterRotateTicketKey(t *testing.T) {
 		t.Fatal("a ticket minted before rotateTicketKey still resumes; want refusal")
 	}
 }
+
+// ── rung-3 peer-relay leg helpers ────────────────────────────────────────────
+
+// quicDial3 dials a node's QUIC listener with a rung-3 TLS config: the token and
+// the leg's flags ride the ServerName (proto.EncodeDirectSNI), so no stream
+// preface is needed. It fails the test on a dial error.
+func quicDial3(t *testing.T, dl *directLink, hostPriv ed25519.PrivateKey, token string, flags byte) *quic.Conn {
+	t.Helper()
+	pc := loopbackPacketConn(t)
+	tr := &quic.Transport{Conn: pc}
+	ctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
+	defer cancel()
+	conn, err := tr.Dial(ctx, &net.UDPAddr{IP: net.IPv4(127, 0, 0, 1), Port: dl.port}, clientTLS3(t, hostPriv, token, flags), &quic.Config{})
+	if err != nil {
+		_ = tr.Close()
+		_ = pc.Close()
+		t.Fatalf("rung-3 dial: %v", err)
+	}
+	t.Cleanup(func() {
+		_ = conn.CloseWithError(0, "")
+		_ = tr.Close()
+		_ = pc.Close()
+	})
+	return conn
+}
+
+// attachRelayLeg dials R over rung-3 (no preface) and opens the first stream,
+// returning the connection, stream and the DirectAck R wrote (the partner leg's
+// flags). It blocks until the pairing completes, so callers that need both legs
+// open first must open both streams before reading their acks (see openLeg).
+func attachRelayLeg(t *testing.T, dl *directLink, hostPriv ed25519.PrivateKey, token string, flags byte) (*quic.Conn, *quic.Stream, byte) {
+	t.Helper()
+	conn := quicDial3(t, dl, hostPriv, token, flags)
+	st := openLeg(t, conn)
+	_ = st.SetReadDeadline(time.Now().Add(8 * time.Second))
+	ack, err := proto.ReadDirectAck(st)
+	if err != nil {
+		t.Fatalf("relay ack: %v", err)
+	}
+	_ = st.SetReadDeadline(time.Time{})
+	return conn, st, ack
+}
+
+// openLeg opens the first bidirectional stream on a rung-3 relay connection and
+// writes the one-byte leg-open marker R consumes before pairing.
+func openLeg(t *testing.T, conn *quic.Conn) *quic.Stream {
+	t.Helper()
+	ctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
+	defer cancel()
+	st, err := conn.OpenStreamSync(ctx)
+	if err != nil {
+		t.Fatalf("open stream: %v", err)
+	}
+	if err := proto.WriteRelayLegOpen(st); err != nil {
+		t.Fatalf("leg-open marker: %v", err)
+	}
+	return st
+}
+
+// quicSSH3 dials R over rung-3 as the caller leg (token + flags in the SNI),
+// reads R's DirectAck (the target's flags), and completes the inner SSH
+// handshake with key.
+func quicSSH3(t *testing.T, dl *directLink, token string, flags byte, hostPub ssh.PublicKey, key ssh.Signer) (*ssh.Client, error) {
+	t.Helper()
+	conn, st, _ := attachRelayLeg(t, dl, dl.srv.hostPriv, token, flags)
+	sc, chans, reqs, err := ssh.NewClientConn(&quicStreamConn{Stream: st, conn: conn}, "tunn.sh", &ssh.ClientConfig{
+		User:            "x",
+		Auth:            []ssh.AuthMethod{ssh.PublicKeys(key)},
+		HostKeyCallback: ssh.FixedHostKey(hostPub),
+	})
+	if err != nil {
+		_ = st.Close()
+		return nil, err
+	}
+	cl := ssh.NewClient(sc, chans, reqs)
+	t.Cleanup(func() { cl.Close() })
+	return cl, nil
+}
+
+// TestRelayLeg0RTTResume proves a peer-relay leg (the token and flags in the TLS
+// SNI, no stream preface) resumes in 0-RTT: after one relay leg warms a session
+// ticket, a second leg with a fresh relay token (hence a new SNI) resumes from
+// that ticket and the node accepts the early data. It fails if the node serves
+// relay legs over a config that disables session tickets, or drops ListenEarly /
+// Allow0RTT for a relay-token ClientHello.
+func TestRelayLeg0RTTResume(t *testing.T) {
+	srv := newInnerServer(hostKey(t), "")
+	dl := startDirect2(t, srv, StunConfig{Primary: "off"})
+	for _, toks := range [][2]string{{"rl0warm", "rl0warm-b"}, {"rl0early", "rl0early-b"}} {
+		if _, ok := dl.relays.install(toks[0], toks[1], nil, nil); !ok {
+			t.Fatalf("install relay slot %v", toks)
+		}
+	}
+
+	pc := loopbackPacketConn(t)
+	tr := &quic.Transport{Conn: pc}
+	t.Cleanup(func() { _ = tr.Close(); _ = pc.Close() })
+	addr := &net.UDPAddr{IP: net.IPv4(127, 0, 0, 1), Port: dl.port}
+	cache := &constSessionCache{}
+
+	ctx, cancel := context.WithTimeout(context.Background(), 10*time.Second)
+	defer cancel()
+
+	// Warm: a plain 1-RTT rung-3 relay leg that receives the session ticket.
+	warmTLS := clientTLS3(t, srv.hostPriv, "rl0warm", proto.DirectFlagResume)
+	warmTLS.ClientSessionCache = cache
+	warm, err := tr.Dial(ctx, addr, warmTLS, &quic.Config{})
+	if err != nil {
+		t.Fatalf("warm relay leg: %v", err)
+	}
+	if got := warm.ConnectionState().TLS.NegotiatedProtocol; got != proto.DirectALPN3 {
+		t.Fatalf("warm relay leg negotiated %q; want tunn-direct/3", got)
+	}
+	if warm.ConnectionState().Used0RTT {
+		t.Fatal("the warm relay leg used 0-RTT (a ticket cannot exist yet)")
+	}
+	deadline := time.Now().Add(3 * time.Second)
+	for !cache.loaded() {
+		if time.Now().After(deadline) {
+			t.Fatal("the node never issued a session ticket on a relay leg")
+		}
+		time.Sleep(5 * time.Millisecond)
+	}
+	_ = warm.CloseWithError(0, "")
+
+	// 0-RTT: a NEW relay token (new SNI) resumed from the cached ticket.
+	earlyTLS := clientTLS3(t, srv.hostPriv, "rl0early", proto.DirectFlagDiag)
+	earlyTLS.ClientSessionCache = cache
+	conn, err := tr.DialEarly(ctx, addr, earlyTLS, &quic.Config{})
+	if err != nil {
+		t.Fatalf("0-RTT relay leg: %v", err)
+	}
+	defer conn.CloseWithError(0, "")
+	_ = openLeg(t, conn) // the marker rides the 0-RTT data
+	select {
+	case <-conn.HandshakeComplete():
+	case <-time.After(5 * time.Second):
+		t.Fatal("the 0-RTT relay-leg handshake never completed")
+	}
+	if !conn.ConnectionState().TLS.DidResume {
+		t.Fatal("the relay leg did not resume a cached session")
+	}
+	if !conn.ConnectionState().Used0RTT {
+		t.Fatal("the node did not accept 0-RTT early data on a relay leg")
+	}
+}

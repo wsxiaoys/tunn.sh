@@ -110,6 +110,19 @@ func (r *runner) relayFirstRace(ctx context.Context, p peer) (*winner, <-chan *w
 		r.launchProbe(raceCtx, c, "direct", ch, token, tlsx)
 	}
 
+	// Track C's signaling is fired immediately — before the LAN head start and
+	// without waiting out the WAN window — so the in-room peer relay's budget is
+	// the full peerRelayWindow (PRD #351 P3). Snapshot the caller's candidates
+	// here, on the race goroutine, so the signaling never reads runner state a
+	// later reconnect might mutate. The answer is consumed by the peer-relay
+	// stage below, which gates Track A.
+	peerRelay := r.peerRelayEnabled()
+	var prCh chan peerRelayResp
+	if peerRelay {
+		prCh = make(chan peerRelayResp, 1)
+		go r.signalPeerRelay(raceCtx, prCh, r.callerCandidates(r.srflx))
+	}
+
 	go func() {
 		// Give the LAN candidates a head start only when one is on the caller's
 		// own link; a LAN win here returns without ever touching the relay.
@@ -129,8 +142,6 @@ func (r *runner) relayFirstRace(ctx context.Context, p peer) (*winner, <-chan *w
 				return
 			}
 		}
-		// Track A: the central relay starts immediately.
-		r.startRelay(raceCtx, ch)
 		// Track B: WAN punch + direct-wan probes under directCtx.
 		if wantWan {
 			r.launchSpray(directCtx, wan, token, r.wanWindow())
@@ -140,6 +151,20 @@ func (r *runner) relayFirstRace(ctx context.Context, p peer) (*winner, <-chan *w
 				r.directTrack(directCtx, wan, token, tlsx, seq, ch, carry)
 			}()
 		}
+		// Track C: the in-room peer relay must get its window before the central
+		// relay starts, so a working peer relay wins the initial race
+		// deterministically instead of racing an already-connected central
+		// relay. A no-offer answer returns at once, keeping the instant-relay
+		// path.
+		if peerRelay {
+			r.peerRelayStage(raceCtx, prCh, ch)
+		}
+		// Track A: the central relay starts once Track C resolved — a peer win,
+		// the window elapsed, no offer, or the race already decided.
+		if raceCtx.Err() != nil || r.chosen.Load() != nil {
+			return
+		}
+		r.startRelay(raceCtx, ch)
 	}()
 
 	select {
@@ -147,8 +172,10 @@ func (r *runner) relayFirstRace(ctx context.Context, p peer) (*winner, <-chan *w
 		r.chosen.Store(w)
 		r.reportRoute(w)
 		r.abortLosers(w)
-		if w.kind == "relay" && wantWan {
-			// Keep the in-flight direct track alive for the carryover swap.
+		if (w.kind == "relay" || w.kind == "peer-relay") && wantWan {
+			// Keep the in-flight direct track alive for the carryover swap: a
+			// peer relay can be upgraded straight to a settled direct-wan path
+			// without waiting out the upgrade loop, exactly like the relay.
 			handoff = true
 			return w, carry, nil
 		}
@@ -162,7 +189,7 @@ func (r *runner) relayFirstRace(ctx context.Context, p peer) (*winner, <-chan *w
 			r.chosen.Store(w)
 			r.reportRoute(w)
 			r.abortLosers(w)
-			if w.kind == "relay" && wantWan {
+			if (w.kind == "relay" || w.kind == "peer-relay") && wantWan {
 				handoff = true
 				return w, carry, nil
 			}

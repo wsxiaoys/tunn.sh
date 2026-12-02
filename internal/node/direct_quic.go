@@ -25,10 +25,11 @@ func (d *directLink) startQUIC(pc net.PacketConn) error {
 		return err
 	}
 	// Two server configs, picked per ClientHello. Rung 2 (DirectALPN, the stream
-	// preface that carries the token) is the default, so an old caller or a
-	// peer-relay leg is served unchanged. Rung 3 (DirectALPN3) is selected only
-	// when the ClientHello offers it AND its SNI decodes to a token this node
-	// just minted: the handshake auth then replaces the preface, saving a RTT.
+	// preface that carries the token) serves an old caller's direct dial. Rung 3
+	// (DirectALPN3) is selected only when the ClientHello offers it AND its SNI
+	// decodes to a token this node just minted (a direct punch or a peer-relay
+	// leg) — or to the warm ticket-only name: the handshake auth then replaces
+	// the preface, saving a RTT.
 	v2 := &tls.Config{
 		Certificates: []tls.Certificate{cert},
 		NextProtos:   []string{proto.DirectALPN},
@@ -68,15 +69,27 @@ func (d *directLink) startQUIC(pc net.PacketConn) error {
 			if !offersProto(hello.SupportedProtos, proto.DirectALPN3) {
 				return v2, nil
 			}
-			// A token SNI (EncodeDirectSNI) authorizes a fresh punch; a
-			// ticket-only SNI (EncodeDirectTicketSNI) authorizes a warm
-			// resumption. Either selects rung 3. Validate WITHOUT consuming
-			// (valid, not use): an unauthenticated spoofed ClientHello must
-			// not burn a token before the handshake completes. handleQUIC3
-			// consumes a token once the handshake is done, and enforces
-			// DidResume for the ticket-only name.
-			if tok, _, ok := proto.ParseDirectSNI(hello.ServerName); ok && d.tokens.valid(tok) {
-				return v3, nil
+			// A token SNI (EncodeDirectSNI) authorizes a fresh punch — a
+			// caller's direct or peer-relay leg, or a target B's peer-relay
+			// leg — and a ticket-only SNI (EncodeDirectTicketSNI) authorizes
+			// a warm resumption. Either selects rung 3. Validate WITHOUT
+			// consuming (valid, not use): an unauthenticated spoofed
+			// ClientHello must not burn a token before the handshake
+			// completes. handleQUIC3 consumes a direct token once the
+			// handshake is done, matches a relay token to its pairing slot,
+			// and enforces DidResume for the ticket-only name.
+			if tok, _, ok := proto.ParseDirectSNI(hello.ServerName); ok {
+				if d.tokens.valid(tok) {
+					return v3, nil
+				}
+				// The server signals a relay R and its target B in parallel
+				// (P2), so B's ClientHello can reach R a few milliseconds
+				// before armRelaySlot installs the pairing tokens. Give a
+				// relay token a brief grace to appear instead of aborting B's
+				// handshake and making it redial.
+				if d.relays.await(tok, directRelayArmGrace) {
+					return v3, nil
+				}
 			}
 			if _, ok := proto.ParseDirectTicketSNI(hello.ServerName); ok {
 				return v3, nil
@@ -143,12 +156,8 @@ func (d *directLink) handleQUIC(ctx context.Context, conn *quic.Conn) {
 		return
 	}
 	if !d.tokens.use(tok) {
-		// Not a direct token for this node: it may be a peer-relay leg (a
-		// caller or a target dialing R for a rung-3 splice).
-		if slot, side, ok := d.relays.match(tok); ok {
-			d.serveRelayLeg(slot, side, st, conn, flags)
-			return
-		}
+		// Rung 2 no longer carries peer-relay legs (they moved to rung 3), so
+		// an unknown token is refused outright.
 		_ = st.Close()
 		return
 	}
@@ -218,11 +227,19 @@ func (d *directLink) handleQUIC3(ctx context.Context, conn *quic.Conn) {
 		return
 	}
 	if !ticketOnly {
-		if !d.tokens.use(tok) {
+		if d.tokens.use(tok) {
+			d.signalPunch(tok)
+		} else if slot, side, ok := d.relays.match(tok); ok {
+			// A peer-relay leg (the caller A, or the target B): the SNI
+			// carried its token and flags and there is no stream preface. R
+			// pairs the two legs and splices them, answering each with the
+			// partner's flags.
+			d.serveRelayLeg(slot, side, stream, conn, flags)
+			return
+		} else {
 			_ = stream.Close()
 			return
 		}
-		d.signalPunch(tok)
 	}
 	_ = stream.SetDeadline(time.Time{})
 	qc := &quicStreamConn{Stream: stream, conn: conn}
