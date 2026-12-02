@@ -1,9 +1,12 @@
+import 'dart:async';
 import 'dart:convert';
 import 'dart:typed_data';
 
 import 'package:conduit/core/theme/theme_controller.dart';
 import 'package:conduit/features/room/domain/room_target.dart';
 import 'package:conduit/features/sftp/domain/sftp_entry.dart';
+import 'package:conduit/features/sftp/domain/sftp_repository.dart';
+import 'package:conduit/features/sftp/domain/sftp_session.dart';
 import 'package:conduit/features/sftp/domain/sftp_upload_file.dart'
     show SftpUploadFile;
 import 'package:conduit/features/sftp/domain/upload_manifest.dart';
@@ -36,6 +39,41 @@ SftpUploadFile _file(String name, List<int> bytes) {
     name: name,
     size: bytes.length,
   );
+}
+
+/// Connects only once [session] resolves, so a test can hold the
+/// upload in its connecting phase.
+class _GatedSftpRepository implements SftpRepository {
+  _GatedSftpRepository(this.session);
+
+  final Future<SftpSession> session;
+
+  @override
+  Future<SftpSession> connect(RoomTarget host) => session;
+}
+
+/// An SFTP session whose write and close both wait on test-controlled gates:
+/// an in-flight transfer over a socket that is slow to tear down.
+class _StalledSftpSession extends FakeSftpSession {
+  _StalledSftpSession({required this.writeGate, required this.closeGate})
+    : super(home: '/home/u', tree: {'/home/u': []});
+
+  final Future<void> writeGate;
+  final Future<void> closeGate;
+
+  @override
+  Future<void> write(
+    String path,
+    Stream<Uint8List> data,
+    int length, {
+    void Function(int bytesSent)? onProgress,
+  }) => writeGate;
+
+  @override
+  Future<void> close() async {
+    closeCount += 1;
+    await closeGate;
+  }
 }
 
 void main() {
@@ -282,6 +320,88 @@ void main() {
         expect(controller.uploadedPaths, hasLength(1));
         expect(session.writtenFiles.keys, hasLength(1));
         expect(session.closeCount, greaterThanOrEqualTo(1));
+      },
+    );
+
+    test(
+      'cancel flips to cancelled at once while still connecting',
+      () async {
+        final connect = Completer<SftpSession>();
+        final controller = TerminalUploadController(
+          host: buildHost('h1'),
+          repository: _GatedSftpRepository(connect.future),
+          manifest: InMemoryUploadManifest(),
+          now: () => fixedNow,
+        );
+        controller.prepare([
+          _file('a.txt', [1]),
+        ]);
+        final upload = controller.uploadAll();
+        expect(controller.phase, TerminalUploadPhase.connecting);
+
+        final phases = <TerminalUploadPhase>[];
+        controller.addListener(() => phases.add(controller.phase));
+        unawaited(controller.cancel());
+
+        // Synchronously, before the connect (or any close) resolves.
+        expect(controller.phase, TerminalUploadPhase.cancelled);
+        expect(phases, [TerminalUploadPhase.cancelled]);
+
+        // The late connect is torn down and never steps the phase back.
+        final lateSession = FakeSftpSession(home: '/home/u', tree: {'/home/u': []});
+        connect.complete(lateSession);
+        await upload;
+        expect(controller.phase, TerminalUploadPhase.cancelled);
+        expect(phases.toSet(), {TerminalUploadPhase.cancelled});
+        expect(lateSession.closeCount, greaterThanOrEqualTo(1));
+        expect(lateSession.writtenFiles, isEmpty);
+      },
+    );
+
+    test(
+      'cancel flips to cancelled before a stalled session close resolves',
+      () async {
+        final writeGate = Completer<void>();
+        final closeGate = Completer<void>();
+        final session = _StalledSftpSession(
+          writeGate: writeGate.future,
+          closeGate: closeGate.future,
+        );
+        final controller = TerminalUploadController(
+          host: buildHost('h1'),
+          repository: _GatedSftpRepository(Future.value(session)),
+          manifest: InMemoryUploadManifest(),
+          now: () => fixedNow,
+        );
+        controller.prepare([
+          _file('a.txt', [1]),
+        ]);
+        final upload = controller.uploadAll();
+        await pumpEventQueue();
+        expect(controller.phase, TerminalUploadPhase.uploading);
+
+        var notified = 0;
+        controller.addListener(() => notified += 1);
+        final cancel = controller.cancel();
+
+        expect(controller.phase, TerminalUploadPhase.cancelled);
+        expect(notified, 1);
+        await pumpEventQueue();
+        expect(session.closeCount, 1);
+
+        // The close is still stuck; the sheet is already showing cancelled.
+        var cancelDone = false;
+        unawaited(cancel.then((_) => cancelDone = true));
+        await pumpEventQueue();
+        expect(cancelDone, isFalse);
+        expect(controller.phase, TerminalUploadPhase.cancelled);
+
+        closeGate.complete();
+        writeGate.completeError(StateError('channel closed'));
+        await upload;
+        expect(cancelDone, isTrue);
+        expect(controller.phase, TerminalUploadPhase.cancelled);
+        expect(controller.error, isNull);
       },
     );
 

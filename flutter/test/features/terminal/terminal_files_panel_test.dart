@@ -1,3 +1,4 @@
+import 'dart:async';
 import 'dart:convert';
 import 'dart:typed_data';
 
@@ -223,6 +224,35 @@ void main() {
   });
 
   group('warm cache', () {
+    testWidgets('navigating into a cached folder never flashes a spinner', (
+      tester,
+    ) async {
+      const cwd = '/home/u';
+      final sftp = _FakeSftp(
+        home: cwd,
+        tree: {
+          cwd: [_dir('$cwd/src', 'src')],
+          '$cwd/src': [_file('$cwd/src/main.dart', 'main.dart')],
+        },
+      );
+      final session = _FakeFilesSession(sftp: sftp, cwdValue: cwd);
+      addTearDown(session.dispose);
+
+      await _pumpPanel(tester, session: session);
+      await session.filesCache.loadEntries('$cwd/src');
+      final listed = sftp.listed.length;
+
+      await tester.tap(find.text('src'));
+      await tester.pump();
+
+      // The very next frame already shows the cached listing.
+      expect(find.byType(CircularProgressIndicator), findsNothing);
+      expect(find.text('main.dart'), findsOneWidget);
+      await tester.pumpAndSettle();
+      expect(find.text('main.dart'), findsOneWidget);
+      expect(sftp.listed.length, listed);
+    });
+
     testWidgets('renders Browse immediately from a prefetched cache', (
       tester,
     ) async {
@@ -371,6 +401,86 @@ void main() {
       expect(find.text('@@ -1 +1 @@'), findsOneWidget);
       expect(find.text('-old'), findsOneWidget);
       expect(find.text('+new'), findsOneWidget);
+    });
+
+    _FakeFilesSession slowDiffSession(
+      GitChange change,
+      Completer<ExecOutput> diff,
+    ) {
+      const cwd = '/repo';
+      return _FakeFilesSession(
+        sftp: _FakeSftp(home: cwd, tree: {cwd: []}),
+        cwdValue: cwd,
+        execResults: {
+          statusCmd(cwd): const ExecOutput(
+            stdout: '/repo\u0000## main\u0000 M src/a.txt\u0000',
+            stderr: '',
+            exitCode: 0,
+          ),
+        },
+        pendingExec: {diffCmd(cwd, change, staged: false): diff.future},
+      );
+    }
+
+    testWidgets('opens the diff view at once with a loader while git runs', (
+      tester,
+    ) async {
+      const change = GitChange(x: ' ', y: 'M', path: 'src/a.txt');
+      final diff = Completer<ExecOutput>();
+      final session = slowDiffSession(change, diff);
+      addTearDown(session.dispose);
+
+      await _pumpPanel(tester, session: session, tab: TerminalFilesTab.changes);
+      await tester.tap(find.text('a.txt'));
+      await tester.pump();
+
+      // Frame 0 after the tap: the diff view's header is up, with a loader,
+      // although `git diff` has not answered yet.
+      expect(find.byType(TerminalDiffView), findsOneWidget);
+      expect(find.byKey(const ValueKey('terminal-diff-loading')), findsOneWidget);
+      expect(find.byTooltip('Back'), findsOneWidget);
+      expect(find.text('a.txt'), findsOneWidget);
+
+      diff.complete(
+        const ExecOutput(
+          stdout: '@@ -1 +1 @@\n-old\n+new\n',
+          stderr: '',
+          exitCode: 0,
+        ),
+      );
+      await tester.pumpAndSettle();
+
+      expect(find.byKey(const ValueKey('terminal-diff-loading')), findsNothing);
+      expect(find.text('-old'), findsOneWidget);
+      expect(find.text('+new'), findsOneWidget);
+    });
+
+    testWidgets('a diff that lands after Back does not reopen the view', (
+      tester,
+    ) async {
+      const change = GitChange(x: ' ', y: 'M', path: 'src/a.txt');
+      final diff = Completer<ExecOutput>();
+      final session = slowDiffSession(change, diff);
+      addTearDown(session.dispose);
+
+      await _pumpPanel(tester, session: session, tab: TerminalFilesTab.changes);
+      await tester.tap(find.text('a.txt'));
+      await tester.pump();
+      expect(find.byType(TerminalDiffView), findsOneWidget);
+
+      await tester.tap(find.byTooltip('Back'));
+      await tester.pump();
+      expect(find.byType(TerminalDiffView), findsNothing);
+
+      diff.complete(
+        const ExecOutput(stdout: '+late\n', stderr: '', exitCode: 0),
+      );
+      await tester.pumpAndSettle();
+
+      // The stale reply is dropped: still on the Changes list.
+      expect(find.byType(TerminalDiffView), findsNothing);
+      expect(find.text('+late'), findsNothing);
+      expect(find.text('a.txt'), findsOneWidget);
     });
 
     testWidgets('shows a calm state when the folder is not a repository', (
@@ -593,6 +703,7 @@ class _FakeFilesSession extends TerminalSessionController {
     this.cwdValue,
     this.execResults = const {},
     this.execThrows = false,
+    this.pendingExec = const {},
   }) : super(
          host: buildHost('files'),
          repository: NoNetworkTerminalRepository(),
@@ -602,6 +713,9 @@ class _FakeFilesSession extends TerminalSessionController {
   final String? cwdValue;
   final Map<String, ExecOutput> execResults;
   final bool execThrows;
+
+  /// Commands whose reply the test releases itself (a slow `git diff`).
+  final Map<String, Future<ExecOutput>> pendingExec;
   final List<String> sent = <String>[];
   final List<String> execCalls = <String>[];
   int sftpOpens = 0;
@@ -626,6 +740,10 @@ class _FakeFilesSession extends TerminalSessionController {
     execCalls.add(command);
     if (execThrows) {
       throw StateError('exec unavailable');
+    }
+    final pending = pendingExec[command];
+    if (pending != null) {
+      return pending;
     }
     return execResults[command] ??
         const ExecOutput(stdout: '', stderr: '', exitCode: 1);

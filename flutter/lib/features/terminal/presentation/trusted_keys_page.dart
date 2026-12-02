@@ -1,3 +1,5 @@
+import 'dart:async';
+
 import 'package:conduit/core/presentation/tunn_brand.dart';
 import 'package:conduit/core/theme/theme_controller.dart';
 import 'package:conduit/features/terminal/domain/host_key_verifier.dart';
@@ -18,18 +20,27 @@ class TrustedKeysPage extends StatefulWidget {
 }
 
 class _TrustedKeysPageState extends State<TrustedKeysPage> {
-  Future<List<HostKeyRecord>>? _future;
+  /// The loaded records, sorted by host; null until the first load resolves.
+  /// A removal edits this list in place (optimistically) instead of
+  /// reloading, so the list never collapses into a spinner.
+  List<HostKeyRecord>? _records;
 
   @override
   void initState() {
     super.initState();
-    _refresh();
+    unawaited(_load());
   }
 
-  void _refresh() {
-    setState(() {
-      _future = widget.verifier.loadTrustedKeys();
-    });
+  Future<void> _load() async {
+    List<HostKeyRecord> records;
+    try {
+      records = List.of(await widget.verifier.loadTrustedKeys());
+    } catch (_) {
+      records = <HostKeyRecord>[];
+    }
+    records.sort((a, b) => a.host.compareTo(b.host));
+    if (!mounted) return;
+    setState(() => _records = records);
   }
 
   Future<void> _confirmRemove(HostKeyRecord record) async {
@@ -57,43 +68,65 @@ class _TrustedKeysPageState extends State<TrustedKeysPage> {
       ),
     );
     if (removed ?? false) {
+      await _remove(record);
+    }
+  }
+
+  /// Drops [record] from the list on this frame, then deletes it from storage;
+  /// a failed delete puts the tile back where it was and says so.
+  Future<void> _remove(HostKeyRecord record) async {
+    final records = _records;
+    if (records == null) return;
+    final index = records.indexOf(record);
+    if (index == -1) return;
+    setState(() => records.removeAt(index));
+    try {
       await widget.verifier.removeTrustedKey(record.host, record.port);
-      if (mounted) _refresh();
+    } catch (error) {
+      if (!mounted) return;
+      final current = _records;
+      if (current != null) {
+        setState(() => current.insert(index.clamp(0, current.length), record));
+      }
+      ScaffoldMessenger.maybeOf(context)?.showSnackBar(
+        SnackBar(
+          content: Text(
+            'Could not forget ${record.host}:${record.port}: $error',
+          ),
+        ),
+      );
     }
   }
 
   @override
   Widget build(BuildContext context) {
     final palette = widget.themeController?.palette;
+    final records = _records;
+    final Widget list;
+    if (records == null) {
+      list = const Center(child: CircularProgressIndicator());
+    } else if (records.isEmpty) {
+      list = const _EmptyState();
+    } else {
+      list = ListView.separated(
+        padding: const EdgeInsets.fromLTRB(18, 0, 18, 28),
+        itemCount: records.length,
+        separatorBuilder: (_, _) => const SizedBox(height: 10),
+        itemBuilder: (context, index) {
+          final record = records[index];
+          return _TrustedKeyTile(
+            key: ValueKey('trusted-key-${record.host}:${record.port}'),
+            record: record,
+            onRemove: () => _confirmRemove(record),
+          );
+        },
+      );
+    }
     final body = SafeArea(
       child: Column(
         children: [
           _Header(onBack: () => Navigator.of(context).pop()),
-          Expanded(
-            child: FutureBuilder<List<HostKeyRecord>>(
-              future: _future,
-              builder: (context, snapshot) {
-                if (snapshot.connectionState != ConnectionState.done) {
-                  return const Center(child: CircularProgressIndicator());
-                }
-                final records = snapshot.data ?? const [];
-                if (records.isEmpty) return const _EmptyState();
-                records.sort((a, b) => a.host.compareTo(b.host));
-                return ListView.separated(
-                  padding: const EdgeInsets.fromLTRB(18, 0, 18, 28),
-                  itemCount: records.length,
-                  separatorBuilder: (_, _) => const SizedBox(height: 10),
-                  itemBuilder: (context, index) {
-                    final record = records[index];
-                    return _TrustedKeyTile(
-                      record: record,
-                      onRemove: () => _confirmRemove(record),
-                    );
-                  },
-                );
-              },
-            ),
-          ),
+          Expanded(child: list),
         ],
       ),
     );
@@ -146,7 +179,11 @@ class _Header extends StatelessWidget {
 }
 
 class _TrustedKeyTile extends StatelessWidget {
-  const _TrustedKeyTile({required this.record, required this.onRemove});
+  const _TrustedKeyTile({
+    required this.record,
+    required this.onRemove,
+    super.key,
+  });
 
   final HostKeyRecord record;
   final VoidCallback onRemove;

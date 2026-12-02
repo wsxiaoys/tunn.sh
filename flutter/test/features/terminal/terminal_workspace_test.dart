@@ -1,3 +1,5 @@
+import 'dart:async';
+
 import 'package:conduit/features/room/domain/room_target.dart';
 import 'package:conduit/features/terminal/presentation/terminal_workspace_controller.dart';
 import 'package:flutter_test/flutter_test.dart';
@@ -51,5 +53,42 @@ void main() {
     await workspace.closeAll();
     expect(workspace.sessions, isEmpty);
     expect(workspace.liveSessionCount, 0);
+  });
+
+  test('closeAll tears every session down in parallel', () async {
+    final gates = [Completer<void>(), Completer<void>()];
+    final transports = [
+      for (final gate in gates)
+        TrackableTerminalSession(closeGate: gate.future),
+    ];
+    final workspace = TerminalWorkspaceController(
+      CountingTerminalRepository((count) => transports[count]),
+    );
+    addTearDown(workspace.dispose);
+    final first = workspace.open(buildHost('first'));
+    final second = workspace.open(buildHost('second'));
+    await first.connect();
+    await second.connect();
+    expect(workspace.liveSessionCount, 2);
+
+    var finished = false;
+    unawaited(workspace.closeAll().then((_) => finished = true));
+    await pumpEventQueue();
+
+    // The workspace empties at once, and BOTH transports are already closing
+    // while the first close is still stalled: a sequential teardown would
+    // never have reached the second one.
+    expect(workspace.sessions, isEmpty);
+    expect(transports[0].closeCount, 1);
+    expect(transports[1].closeCount, 1);
+    expect(finished, isFalse);
+
+    gates[1].complete();
+    await pumpEventQueue();
+    expect(finished, isFalse);
+
+    gates[0].complete();
+    await pumpEventQueue();
+    expect(finished, isTrue);
   });
 }

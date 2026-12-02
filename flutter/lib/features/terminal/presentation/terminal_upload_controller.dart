@@ -92,14 +92,18 @@ class TerminalUploadController extends ChangeNotifier {
     _notify();
   }
 
-  /// Requests cancellation of an in-flight batch. The session is closed so
-  /// the active transfer aborts promptly instead of draining.
+  /// Requests cancellation of an in-flight batch. The phase flips to
+  /// [TerminalUploadPhase.cancelled] and listeners are notified before
+  /// anything is awaited, so the sheet responds at once; the session is then
+  /// closed so the active transfer aborts promptly instead of draining.
   Future<void> cancel() async {
     if (_phase != TerminalUploadPhase.uploading &&
         _phase != TerminalUploadPhase.connecting) {
       return;
     }
     _cancelRequested = true;
+    _phase = TerminalUploadPhase.cancelled;
+    _notify();
     final session = _session;
     _session = null;
     if (session != null) {
@@ -146,6 +150,12 @@ class TerminalUploadController extends ChangeNotifier {
       final existing = <String>{
         for (final entry in await session.list(directory)) entry.name,
       };
+      if (_cancelRequested) {
+        // Cancel already flipped the phase; never step back to uploading.
+        _phase = TerminalUploadPhase.cancelled;
+        _notify();
+        return;
+      }
       _phase = TerminalUploadPhase.uploading;
       _notify();
 
@@ -183,7 +193,9 @@ class TerminalUploadController extends ChangeNotifier {
         // Cleanup of expired earlier uploads only runs after a fully
         // successful batch; a cancelled or failed batch never deletes.
         await _cleanUpExpired(session);
-        _phase = TerminalUploadPhase.success;
+        _phase = _cancelRequested
+            ? TerminalUploadPhase.cancelled
+            : TerminalUploadPhase.success;
       }
       _notify();
     } catch (error) {

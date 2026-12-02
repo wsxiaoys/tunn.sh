@@ -128,8 +128,12 @@ class _TerminalFilesPanelState extends State<TerminalFilesPanel> {
   bool _docsBusy = false;
 
   String? _viewing;
+
+  /// The file whose diff is open; non-null shows [TerminalDiffView]. The text
+  /// is null while `git diff` is still running (the view shows a loader).
   String? _diffPath;
   String? _diffText;
+  int _diffGeneration = 0;
 
   ScrollController? _ownScroll;
   ScrollController get _scroll =>
@@ -281,9 +285,13 @@ class _TerminalFilesPanelState extends State<TerminalFilesPanel> {
   }
 
   Future<void> _navigate(String path) async {
+    // A warm folder paints its cached listing on this very frame; only a cold
+    // one clears the list and shows the spinner while it loads.
+    final cached = _cache.peekEntries(path);
     setState(() {
       _cwd = path;
-      _entries = null;
+      _entries = cached?.entries;
+      _browseBusy = cached == null;
       _browseError = null;
     });
     await _loadBrowse();
@@ -339,26 +347,27 @@ class _TerminalFilesPanelState extends State<TerminalFilesPanel> {
     if (repo == null) {
       return;
     }
+    // Open the diff view on this frame (header + loading indicator) and fill
+    // it in when `git diff` returns. The generation drops a reply that lands
+    // after Back (or after another file was opened).
+    final generation = ++_diffGeneration;
+    setState(() {
+      _diffPath = joinPath(repo, change.path);
+      _diffText = null;
+    });
+    String text;
     try {
       final result = await widget.session.exec(
         diffCmd(repo, change, staged: staged),
       );
-      if (!mounted) {
-        return;
-      }
-      setState(() {
-        _diffPath = joinPath(repo, change.path);
-        _diffText = result.stdout.isEmpty ? '(no changes)' : result.stdout;
-      });
+      text = result.stdout.isEmpty ? '(no changes)' : result.stdout;
     } catch (error) {
-      if (!mounted) {
-        return;
-      }
-      setState(() {
-        _diffPath = joinPath(repo, change.path);
-        _diffText = '$error';
-      });
+      text = '$error';
     }
+    if (!mounted || generation != _diffGeneration || _diffPath == null) {
+      return;
+    }
+    setState(() => _diffText = text);
   }
 
   String? get _repo {
@@ -429,16 +438,17 @@ class _TerminalFilesPanelState extends State<TerminalFilesPanel> {
   Widget build(BuildContext context) {
     final palette = widget.palette;
     final brightness = widget.brightness;
-    if (_diffText != null) {
-      final path = _diffPath ?? '';
+    final diffPath = _diffPath;
+    if (diffPath != null) {
       return TerminalDiffView(
-        path: path,
-        name: baseName(path),
-        subtitle: _tilde(dirName(path)),
-        text: _diffText!,
+        path: diffPath,
+        name: baseName(diffPath),
+        subtitle: _tilde(dirName(diffPath)),
+        text: _diffText,
         palette: palette,
         brightness: brightness,
         onBack: () => setState(() {
+          _diffGeneration += 1;
           _diffText = null;
           _diffPath = null;
         }),

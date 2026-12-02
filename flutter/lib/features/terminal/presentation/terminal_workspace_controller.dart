@@ -128,15 +128,27 @@ class TerminalWorkspaceController extends ChangeNotifier {
     session.dispose();
   }
 
+  /// Drops every session from the workspace at once, then disconnects them in
+  /// parallel. A session whose disconnect throws is still disposed, and one
+  /// slow (or stalled) close never holds up the others.
   Future<void> closeAll() async {
     final sessions = List<TerminalSessionController>.from(_sessions);
     _sessions.clear();
     _activeIndex = 0;
     notifyListeners();
 
-    for (final session in sessions) {
-      session.removeListener(notifyListeners);
+    await Future.wait([
+      for (final session in sessions) _closeDetached(session),
+    ]);
+  }
+
+  Future<void> _closeDetached(TerminalSessionController session) async {
+    session.removeListener(notifyListeners);
+    try {
       await session.disconnect();
+    } catch (_) {
+      // Teardown is best-effort; the session is disposed regardless.
+    } finally {
       session.dispose();
     }
   }

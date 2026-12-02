@@ -408,7 +408,10 @@ class TerminalDiffView extends StatelessWidget {
   final String path;
   final String name;
   final String subtitle;
-  final String text;
+
+  /// The unified diff; null while `git diff` is still running, in which case
+  /// the header is shown with an inline loading indicator below it.
+  final String? text;
   final AppPalette palette;
   final Brightness brightness;
   final VoidCallback onBack;
@@ -417,7 +420,7 @@ class TerminalDiffView extends StatelessWidget {
   @override
   Widget build(BuildContext context) {
     final foreground = palette.foregroundFor(brightness);
-    final lines = text.split('\n');
+    final text = this.text;
     return Material(
       color: palette.panelFor(brightness),
       child: SafeArea(
@@ -477,33 +480,47 @@ class TerminalDiffView extends StatelessWidget {
               ),
             ),
             Expanded(
-              child: SingleChildScrollView(
-                child: SingleChildScrollView(
-                  scrollDirection: Axis.horizontal,
-                  child: IntrinsicWidth(
-                    child: Column(
-                      crossAxisAlignment: CrossAxisAlignment.stretch,
-                      children: [
-                        for (final line in lines)
-                          Container(
-                            color: _diffLineColor(line),
-                            padding: const EdgeInsets.symmetric(
-                              horizontal: 10,
-                              vertical: 1,
-                            ),
-                            child: Text(
-                              line.isEmpty ? ' ' : line,
-                              softWrap: false,
-                              style: _monoStyle(foreground, 12),
-                            ),
-                          ),
-                      ],
-                    ),
-                  ),
-                ),
-              ),
+              child: text == null
+                  ? const Padding(
+                      key: ValueKey('terminal-diff-loading'),
+                      padding: EdgeInsets.all(32),
+                      child: Align(
+                        alignment: Alignment.topCenter,
+                        child: CircularProgressIndicator(),
+                      ),
+                    )
+                  : _diffBody(text, foreground),
             ),
           ],
+        ),
+      ),
+    );
+  }
+
+  Widget _diffBody(String text, Color foreground) {
+    final lines = text.split('\n');
+    return SingleChildScrollView(
+      child: SingleChildScrollView(
+        scrollDirection: Axis.horizontal,
+        child: IntrinsicWidth(
+          child: Column(
+            crossAxisAlignment: CrossAxisAlignment.stretch,
+            children: [
+              for (final line in lines)
+                Container(
+                  color: _diffLineColor(line),
+                  padding: const EdgeInsets.symmetric(
+                    horizontal: 10,
+                    vertical: 1,
+                  ),
+                  child: Text(
+                    line.isEmpty ? ' ' : line,
+                    softWrap: false,
+                    style: _monoStyle(foreground, 12),
+                  ),
+                ),
+            ],
+          ),
         ),
       ),
     );

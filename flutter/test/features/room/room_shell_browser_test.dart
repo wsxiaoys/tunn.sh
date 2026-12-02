@@ -1,3 +1,5 @@
+import 'dart:async';
+
 import 'package:conduit/core/storage/local_kv_store.dart';
 import 'package:conduit/core/theme/theme_controller.dart';
 import 'package:conduit/features/app_lock/presentation/app_lock_controller.dart';
@@ -10,6 +12,7 @@ import 'package:conduit/features/room/presentation/room_controller.dart';
 import 'package:conduit/features/room/presentation/room_shell.dart';
 import 'package:conduit/features/terminal/presentation/host_key_prompt_coordinator.dart';
 import 'package:conduit/features/terminal/presentation/terminal_page.dart';
+import 'package:conduit/features/terminal/presentation/terminal_session_controller.dart';
 import 'package:conduit/features/terminal/presentation/terminal_workspace_controller.dart';
 import 'package:flutter/material.dart';
 import 'package:flutter/services.dart';
@@ -100,6 +103,7 @@ void main() {
     RoomController controller, {
     BrowserStorageRepository? browserStorage,
     TerminalWorkspaceController? workspaceController,
+    AppLockController? lockController,
   }) {
     return MaterialApp(
       home: RoomShell(
@@ -109,7 +113,8 @@ void main() {
             workspaceController ??
             TerminalWorkspaceController(NoNetworkTerminalRepository()),
         themeController: ThemeController(InMemoryThemePreferences()),
-        lockController: AppLockController(AlwaysAuthenticates()),
+        lockController:
+            lockController ?? AppLockController(AlwaysAuthenticates()),
         hostKeyVerifier: NoopVerifier(),
         promptCoordinator: HostKeyPromptCoordinator(),
         sftpRepository: NoNetworkSftpRepository(),
@@ -396,5 +401,94 @@ void main() {
     expect(proxy.isRunning, isFalse);
     expect(controller.status, RoomStatus.needsSetup);
     expect(find.text('Add this public key to your room'), findsOneWidget);
+  });
+
+  group('a stalled SSH close', () {
+    // A transport whose close() never returns: a half-open socket after the
+    // app was backgrounded.
+    late Completer<void> stalled;
+    late TrackableTerminalSession transport;
+    late TerminalWorkspaceController workspace;
+
+    setUp(() {
+      stalled = Completer<void>();
+      transport = TrackableTerminalSession(closeGate: stalled.future);
+      workspace = TerminalWorkspaceController(
+        ImmediateTerminalRepository(transport),
+      );
+    });
+
+    tearDown(() {
+      if (!stalled.isCompleted) stalled.complete();
+      workspace.dispose();
+    });
+
+    Future<void> openTerminalAndReturn(WidgetTester tester) async {
+      await tester.tap(find.text('laptop'));
+      await settle(tester);
+      expect(find.byType(TerminalPage), findsOneWidget);
+      expect(workspace.sessions, hasLength(1));
+      expect(
+        workspace.sessions.single.status,
+        TerminalConnectionStatus.connected,
+      );
+      await tester.binding.handlePopRoute();
+      await settle(tester);
+    }
+
+    Future<void> chooseMenu(WidgetTester tester, String item) async {
+      await tester.tap(
+        find.byWidgetPredicate((widget) => widget is PopupMenuButton),
+      );
+      await settle(tester);
+      await tester.tap(find.text(item));
+      await tester.pump();
+    }
+
+    testWidgets('does not delay Lock', (tester) async {
+      final controller = await readyController();
+      final lock = AppLockController(AlwaysAuthenticates());
+      await lock.unlock();
+      expect(lock.status, AppLockStatus.unlocked);
+
+      await tester.pumpWidget(
+        shell(controller, workspaceController: workspace, lockController: lock),
+      );
+      await settle(tester);
+      await openTerminalAndReturn(tester);
+      final session = workspace.sessions.single;
+
+      await chooseMenu(tester, 'Lock');
+
+      // Locked on the very frame of the tap, while the session's teardown is
+      // still in flight (its transport close never returns here). Awaiting
+      // the teardown first would leave the app unlocked indefinitely.
+      expect(lock.status, AppLockStatus.locked);
+      expect(workspace.sessions, isEmpty);
+      expect(session.status, TerminalConnectionStatus.disconnected);
+      expect(stalled.isCompleted, isFalse);
+    });
+
+    testWidgets('does not delay Disconnect', (tester) async {
+      final controller = await readyController();
+
+      await tester.pumpWidget(
+        shell(controller, workspaceController: workspace),
+      );
+      await settle(tester);
+      await openTerminalAndReturn(tester);
+
+      await chooseMenu(tester, 'Disconnect');
+      await settle(tester);
+      expect(find.text('Disconnect?'), findsOneWidget);
+      await tester.tap(find.widgetWithText(FilledButton, 'Disconnect'));
+      await settle(tester);
+
+      // Back on onboarding while the session teardown is still in flight.
+      expect(stalled.isCompleted, isFalse);
+      expect(workspace.sessions, isEmpty);
+      expect(controller.status, RoomStatus.needsSetup);
+      expect(find.text('Add this public key to your room'), findsOneWidget);
+    });
   });
 }
