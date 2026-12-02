@@ -261,6 +261,15 @@ func (c *RelayClient) invalidate(cl *ssh.Client, err error) {
 // the live fallback stream, so dropping it would close that stream out from
 // under the caller. Only the setup bound's own expiry drops.
 func setup[T any](c *RelayClient, ctx context.Context, cl *ssh.Client, fn func() (T, error)) (T, error) {
+	// The caller already abandoned this request: do not start the step at all.
+	// Launching fn here would race it against ctx.Done and, losing that race,
+	// leak whatever fn opened (a session with a live watchdog goroutine) — the
+	// abandoned StartPunch case. Checking first makes the abandonment
+	// deterministic: nothing is opened, so nothing is left to close.
+	if err := ctx.Err(); err != nil {
+		var zero T
+		return zero, err
+	}
 	sctx, cancel := context.WithTimeout(ctx, relaySetupTimeout)
 	defer cancel()
 	type outcome struct {
@@ -323,46 +332,131 @@ func withRelay[T any](c *RelayClient, ctx context.Context, fn func(cl *ssh.Clien
 	return fn(cl)
 }
 
-// StartPunch opens the punch signaling channel: an ssh session on the relay
+// StartPunch begins the punch signaling channel: an ssh session on the relay
 // running `punch <target>`. The relay proxies its bytes to the node's
 // StreamPunch.
+//
+// It returns an async handle as soon as the session open is *launched*, without
+// waiting for the TCP dial, SSH handshake, NewSession or Start to finish, so
+// the caller can overlap that relay setup with its own local STUN gather (the
+// RelayTransport contract). Any setup failure — a dial error or a relay
+// refusal — surfaces verbatim from the handle's Exchange, preserving the
+// definitiveRefusal and relay-fallback semantics the caller relies on.
 func (c *RelayClient) StartPunch(ctx context.Context) (RelayPunch, error) {
-	return withRelay(c, ctx, func(cl *ssh.Client) (RelayPunch, error) {
-		sess, err := setup(c, ctx, cl, cl.NewSession)
-		if err != nil {
-			return nil, err
-		}
-		stdin, err := setup(c, ctx, cl, sess.StdinPipe)
-		if err != nil {
-			_ = sess.Close()
-			return nil, err
-		}
-		stdout, err := setup(c, ctx, cl, sess.StdoutPipe)
-		if err != nil {
-			_ = sess.Close()
-			return nil, err
-		}
-		errb := &syncBuffer{}
-		sess.Stderr = errb
-		if err := c.setupStep(ctx, cl, func() error { return sess.Start("punch " + c.cfg.Target) }); err != nil {
-			_ = sess.Close()
-			return nil, err
-		}
-		p := &sessionPunch{sess: sess, stdin: stdin, stdout: stdout, errb: errb, done: make(chan struct{})}
-		// Bound the exchange: a node that never answers must not pin the session.
-		go func() {
-			t := time.NewTimer(punchTimeout)
-			defer t.Stop()
-			select {
-			case <-ctx.Done():
-				_ = sess.Close()
-			case <-t.C:
-				_ = sess.Close()
-			case <-p.done:
+	sctx, cancel := context.WithCancel(ctx)
+	ap := &asyncPunch{cancel: cancel, ready: make(chan struct{})}
+	go func() {
+		p, err := withRelay(c, sctx, func(cl *ssh.Client) (RelayPunch, error) {
+			sess, err := setup(c, sctx, cl, cl.NewSession)
+			if err != nil {
+				return nil, err
 			}
-		}()
-		return p, nil
-	})
+			stdin, err := setup(c, sctx, cl, sess.StdinPipe)
+			if err != nil {
+				_ = sess.Close()
+				return nil, err
+			}
+			stdout, err := setup(c, sctx, cl, sess.StdoutPipe)
+			if err != nil {
+				_ = sess.Close()
+				return nil, err
+			}
+			errb := &syncBuffer{}
+			sess.Stderr = errb
+			if err := c.setupStep(sctx, cl, func() error { return sess.Start("punch " + c.cfg.Target) }); err != nil {
+				_ = sess.Close()
+				return nil, err
+			}
+			p := &sessionPunch{sess: sess, stdin: stdin, stdout: stdout, errb: errb, done: make(chan struct{})}
+			// Bound the exchange: a node that never answers must not pin the session.
+			go func() {
+				t := time.NewTimer(punchTimeout)
+				defer t.Stop()
+				select {
+				case <-sctx.Done():
+					_ = sess.Close()
+				case <-t.C:
+					_ = sess.Close()
+				case <-p.done:
+				}
+			}()
+			return p, nil
+		})
+		ap.finish(p, err)
+	}()
+	return ap, nil
+}
+
+// errPunchClosed is returned by an asyncPunch handle used after it was closed:
+// the caller abandoned the punch before its relay session was ready.
+var errPunchClosed = errors.New("tunn.sh: relay punch closed before use")
+
+// asyncPunch is a punch channel whose relay setup (dial, handshake, session
+// open) runs in the background, so StartPunch can return before that setup
+// finishes — the overlap the caller's STUN gather needs. Exchange waits for the
+// setup to conclude and then delegates to the opened session; Close abandons a
+// setup still in flight without dropping the shared *ssh.Client.
+type asyncPunch struct {
+	cancel context.CancelFunc
+
+	// ready is closed once the background setup has concluded (punch/err set).
+	ready chan struct{}
+
+	mu       sync.Mutex
+	punch    RelayPunch
+	err      error
+	closed   bool
+	finished bool
+}
+
+// finish records the background setup's outcome and releases any Exchange
+// waiting on it. When the handle was already closed while setup was still
+// running, the session it produced is closed here, so an abandoned StartPunch
+// leaks neither an SSH session nor its watchdog goroutine.
+func (a *asyncPunch) finish(p RelayPunch, err error) {
+	a.mu.Lock()
+	a.punch, a.err, a.finished = p, err, true
+	closeIt := a.closed && p != nil
+	a.mu.Unlock()
+	if closeIt {
+		_ = p.Close()
+	}
+	close(a.ready)
+}
+
+func (a *asyncPunch) Exchange(req proto.PunchReq) (proto.PunchResp, error) {
+	<-a.ready
+	a.mu.Lock()
+	p, err, closed := a.punch, a.err, a.closed
+	a.mu.Unlock()
+	if err != nil {
+		return proto.PunchResp{}, err
+	}
+	if closed || p == nil {
+		return proto.PunchResp{}, errPunchClosed
+	}
+	return p.Exchange(req)
+}
+
+func (a *asyncPunch) Close() error {
+	// Cancel the child context so a setup still in flight stops promptly. The
+	// shared *ssh.Client is kept: setup treats a caller cancellation as an
+	// abandonment, not a dead connection (see errSessionAbandoned).
+	a.cancel()
+	a.mu.Lock()
+	a.closed = true
+	p, finished := a.punch, a.finished
+	a.mu.Unlock()
+	if finished {
+		// The background setup already concluded: we own the session.
+		if p != nil {
+			return p.Close()
+		}
+		return nil
+	}
+	// Still in flight: the background setup owns the session and finish closes
+	// it once its outcome is known.
+	return nil
 }
 
 // sessionPunch is one live punch session on the in-process relay client.

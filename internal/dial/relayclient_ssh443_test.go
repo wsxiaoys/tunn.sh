@@ -49,7 +49,12 @@ func TestRelayClientFallsBackToSSH443(t *testing.T) {
 	if err != nil {
 		t.Fatalf("StartPunch over :443: %v", err)
 	}
-	_ = p.Close()
+	defer p.Close()
+	// StartPunch is async, so the session opens in the background: drive the
+	// exchange (which waits for it) before checking the relay saw it.
+	if _, err := p.Exchange(proto.PunchReq{Token: "t"}); err != nil {
+		t.Fatalf("Exchange over :443: %v", err)
+	}
 	if fr.session.Load() == 0 {
 		t.Fatal("the relay saw no session: the punch did not run over :443")
 	}
