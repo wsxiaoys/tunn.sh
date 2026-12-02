@@ -226,7 +226,8 @@ func TestRelayClientDialRelay(t *testing.T) {
 }
 
 // TestRelayClientRejectsWrongHostKey: a relay whose host key does not match the
-// pinned callback is refused, so an impostor relay cannot serve the caller.
+// pinned callback is refused, so an impostor relay cannot serve the caller. The
+// handshake failure surfaces from Exchange (StartPunch returns before it).
 func TestRelayClientRejectsWrongHostKey(t *testing.T) {
 	fr := startFakeRelay(t, proto.PunchResp{OK: true}, func(net.Conn) {})
 	other := testHostKey(t)
@@ -235,8 +236,185 @@ func TestRelayClientRejectsWrongHostKey(t *testing.T) {
 		t.Fatal(err)
 	}
 	c := NewRelayClient(RelayClientConfig{Relay: fr.addr, Target: "tunn.sh+gpu", Port: "22", Signer: testSigner(t), HostKey: ssh.FixedHostKey(otherSigner.PublicKey())})
-	if _, err := c.StartPunch(context.Background()); err == nil {
-		t.Fatal("StartPunch accepted a relay with the wrong host key")
+	pch, err := c.StartPunch(context.Background())
+	if err != nil {
+		t.Fatalf("StartPunch must not wait for the handshake: %v", err)
+	}
+	defer pch.Close()
+	if _, err := pch.Exchange(proto.PunchReq{Token: "t"}); err == nil {
+		t.Fatal("Exchange accepted a relay with the wrong host key")
+	}
+}
+
+// ── async StartPunch (overlap the relay handshake with the STUN gather) ──────
+
+// delayedProxy is a TCP forwarder in front of the fake relay that sleeps delay
+// before opening each upstream connection, so the SSH handshake on a new
+// connection takes at least delay. It stands in for a relay whose handshake is
+// slow (a distant or loaded edge), letting a test see whether StartPunch
+// returns before or after that handshake.
+type delayedProxy struct {
+	ln       net.Listener
+	addr     string
+	upstream string
+	delay    time.Duration
+}
+
+func startDelayedProxy(t *testing.T, upstream string, delay time.Duration) *delayedProxy {
+	t.Helper()
+	ln, err := net.Listen("tcp", "127.0.0.1:0")
+	if err != nil {
+		t.Fatal(err)
+	}
+	p := &delayedProxy{ln: ln, addr: ln.Addr().String(), upstream: upstream, delay: delay}
+	t.Cleanup(func() { _ = ln.Close() })
+	go func() {
+		for {
+			c, err := ln.Accept()
+			if err != nil {
+				return
+			}
+			go p.serve(c)
+		}
+	}()
+	return p
+}
+
+func (p *delayedProxy) serve(c net.Conn) {
+	time.Sleep(p.delay)
+	u, err := net.Dial("tcp", p.upstream)
+	if err != nil {
+		_ = c.Close()
+		return
+	}
+	go func() { _, _ = io.Copy(u, c); _ = u.Close() }()
+	go func() { _, _ = io.Copy(c, u); _ = c.Close() }()
+}
+
+// TestRelayClientStartPunchAsyncOverlap: StartPunch must return before the relay
+// handshake finishes, so the caller's STUN gather runs in parallel with it. With
+// a 200ms handshake delay, StartPunch returns in well under that, and an
+// Exchange after a 200ms "gather" completes promptly because the handshake
+// already ran during it.
+func TestRelayClientStartPunchAsyncOverlap(t *testing.T) {
+	want := proto.PunchResp{OK: true, HostKey: "ssh-ed25519 AAAA test"}
+	fr := startFakeRelay(t, want, func(net.Conn) {})
+	const delay = 200 * time.Millisecond
+	proxy := startDelayedProxy(t, fr.addr, delay)
+
+	c := NewRelayClient(RelayClientConfig{Relay: proxy.addr, Target: "tunn.sh+gpu", Port: "22", Signer: testSigner(t), HostKey: ssh.FixedHostKey(fr.pub)})
+
+	start := time.Now()
+	pch, err := c.StartPunch(context.Background())
+	if err != nil {
+		t.Fatalf("StartPunch: %v", err)
+	}
+	defer pch.Close()
+	if d := time.Since(start); d > 50*time.Millisecond {
+		t.Fatalf("StartPunch blocked %v: it must return before the %v relay handshake", d, delay)
+	}
+
+	// Stand in for the caller's STUN gather: the handshake must complete during
+	// this window, so the exchange that follows does not wait for it.
+	time.Sleep(delay + 100*time.Millisecond)
+	exStart := time.Now()
+	got, err := pch.Exchange(proto.PunchReq{Token: "tok"})
+	if err != nil {
+		t.Fatalf("Exchange: %v", err)
+	}
+	if d := time.Since(exStart); d > delay {
+		t.Fatalf("Exchange took %v after the gather: the handshake did not overlap (want <%v)", d, delay)
+	}
+	if !got.OK || got.HostKey != want.HostKey {
+		t.Fatalf("punch resp = %+v, want %+v", got, want)
+	}
+}
+
+// TestRelayClientStartPunchAsyncErrorPropagation: a background setup failure
+// (here an unreachable relay: the dial is refused) surfaces from Exchange
+// without deadlocking, and Close on the failed handle is clean.
+func TestRelayClientStartPunchAsyncErrorPropagation(t *testing.T) {
+	// Reserve then release a port so nothing is listening on the dial.
+	ln, err := net.Listen("tcp", "127.0.0.1:0")
+	if err != nil {
+		t.Fatal(err)
+	}
+	addr := ln.Addr().String()
+	_ = ln.Close()
+
+	c := NewRelayClient(RelayClientConfig{Relay: addr, Target: "tunn.sh+gpu", Port: "22", Signer: testSigner(t)})
+	pch, err := c.StartPunch(context.Background())
+	if err != nil {
+		t.Fatalf("StartPunch must not wait for the dial: %v", err)
+	}
+	done := make(chan error, 1)
+	go func() {
+		_, err := pch.Exchange(proto.PunchReq{Token: "t"})
+		done <- err
+	}()
+	select {
+	case err := <-done:
+		if err == nil {
+			t.Fatal("Exchange succeeded against an unreachable relay")
+		}
+	case <-time.After(relaySetupTimeout + 3*time.Second):
+		t.Fatal("Exchange deadlocked on a failed setup")
+	}
+	if err := pch.Close(); err != nil {
+		t.Fatalf("Close after a failed setup: %v", err)
+	}
+}
+
+// TestRelayClientStartPunchEarlyClose: Close before the handshake completes
+// cancels the setup cleanly — no signaling session reaches the relay, nothing
+// is left running, and the shared *ssh.Client survives so the next punch works.
+func TestRelayClientStartPunchEarlyClose(t *testing.T) {
+	fr := startFakeRelay(t, proto.PunchResp{OK: true, HostKey: "ssh-ed25519 AAAA test"}, func(net.Conn) {})
+	const delay = 200 * time.Millisecond
+	proxy := startDelayedProxy(t, fr.addr, delay)
+	c := NewRelayClient(RelayClientConfig{Relay: proxy.addr, Target: "tunn.sh+gpu", Port: "22", Signer: testSigner(t), HostKey: ssh.FixedHostKey(fr.pub)})
+
+	pch, err := c.StartPunch(context.Background())
+	if err != nil {
+		t.Fatalf("StartPunch: %v", err)
+	}
+	// Abandon before the handshake finishes.
+	if err := pch.Close(); err != nil {
+		t.Fatalf("Close: %v", err)
+	}
+	// An Exchange on the abandoned handle must not hang and must report the
+	// abandonment rather than a session.
+	done := make(chan struct{})
+	go func() {
+		_, _ = pch.Exchange(proto.PunchReq{Token: "t"})
+		close(done)
+	}()
+	select {
+	case <-done:
+	case <-time.After(relaySetupTimeout + 3*time.Second):
+		t.Fatal("Exchange on an early-closed punch hung")
+	}
+
+	// Well past the handshake delay the canceled setup must have concluded
+	// without opening a session on the relay.
+	time.Sleep(delay + 200*time.Millisecond)
+	if n := fr.session.Load(); n != 0 {
+		t.Fatalf("an early-closed StartPunch opened %d relay session(s), want 0", n)
+	}
+
+	// The shared *ssh.Client must survive the abandonment: a fresh punch on the
+	// same client succeeds.
+	p2, err := c.StartPunch(context.Background())
+	if err != nil {
+		t.Fatalf("StartPunch after the abandoned one: %v", err)
+	}
+	defer p2.Close()
+	got, err := p2.Exchange(proto.PunchReq{Token: "t2"})
+	if err != nil {
+		t.Fatalf("Exchange after the abandoned punch: %v", err)
+	}
+	if !got.OK {
+		t.Fatalf("punch resp = %+v, want OK", got)
 	}
 }
 
