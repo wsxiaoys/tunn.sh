@@ -390,13 +390,18 @@ void main() {
       );
       await tester.pumpAndSettle();
 
-      // The picker offers the fixed harness list; nothing is created yet.
-      for (final choice in terminalNewTabHarnesses) {
-        expect(find.text(choice.label), findsOneWidget);
-      }
+      // The picker offers Plain shell and Agent; nothing is created yet. No
+      // tab reports an agent, so Agent defaults to Claude Code and the rest
+      // wait behind the dropdown.
+      expect(find.text('Plain shell'), findsOneWidget);
+      expect(find.text('Agent'), findsOneWidget);
+      expect(find.text('Claude Code'), findsOneWidget);
+      expect(find.text('Codex'), findsNothing);
       expect(session.calls, isEmpty);
 
-      await tester.tap(find.text('Claude Code'));
+      await tester.tap(find.byKey(terminalNewTabAgentMenuKey));
+      await tester.pumpAndSettle();
+      await tester.tap(find.byKey(terminalNewTabHarnessKey('claude')));
       await tester.pumpAndSettle();
 
       expect(session.calls, [(TerminalTabAction.newTab, null, 'webapp', 'claude')]);
@@ -419,7 +424,9 @@ void main() {
 
       await tester.tap(find.byKey(terminalTabSelectorNewTabKey));
       await tester.pumpAndSettle();
-      await tester.tap(find.text('Codex'));
+      await tester.tap(find.byKey(terminalNewTabAgentMenuKey));
+      await tester.pumpAndSettle();
+      await tester.tap(find.byKey(terminalNewTabHarnessKey('codex')));
       await tester.pumpAndSettle();
 
       expect(session.calls, [(TerminalTabAction.newTab, null, '', 'codex')]);
@@ -440,6 +447,112 @@ void main() {
 
       // A flat list has no workspace, so only the harness rides the frame.
       expect(session.calls, [(TerminalTabAction.newTab, null, '', '')]);
+    });
+
+    testWidgets('Agent starts its default agent on a tap', (tester) async {
+      final session = _TabsController(muxer: 'tmux', tabs: _tmuxTabs);
+      addTearDown(session.dispose);
+      await tester.pumpWidget(page(session));
+      await tester.tap(find.byKey(terminalTabCountButtonKey));
+      await tester.pumpAndSettle();
+
+      await tester.tap(find.byKey(terminalTabSelectorNewTabKey));
+      await tester.pumpAndSettle();
+
+      // No tab reports an agent, so the default is the first alphabetically.
+      await tester.tap(find.byKey(terminalNewTabAgentKey));
+      await tester.pumpAndSettle();
+
+      expect(session.calls, [(TerminalTabAction.newTab, null, '', 'claude')]);
+    });
+
+    testWidgets('Agent prefers the focused tab\'s detected agent', (
+      tester,
+    ) async {
+      final session = _TabsController(
+        muxer: 'tmux',
+        tabs: const [
+          TerminalTab(id: '@1', title: 'pi', harness: 'pi'),
+          TerminalTab(id: '@2', title: 'codex', active: true, harness: 'codex'),
+        ],
+      );
+      addTearDown(session.dispose);
+      await tester.pumpWidget(page(session));
+      await tester.tap(find.byKey(terminalTabCountButtonKey));
+      await tester.pumpAndSettle();
+
+      await tester.tap(find.byKey(terminalTabSelectorNewTabKey));
+      await tester.pumpAndSettle();
+
+      // The focused tab's agent is the default, ahead of the alphabetical one.
+      expect(find.text('Codex'), findsOneWidget);
+      await tester.tap(find.byKey(terminalNewTabAgentKey));
+      await tester.pumpAndSettle();
+
+      expect(session.calls, [(TerminalTabAction.newTab, null, '', 'codex')]);
+    });
+
+    testWidgets('the Agent dropdown leads with the default, then alphabetical', (
+      tester,
+    ) async {
+      final session = _TabsController(
+        muxer: 'tmux',
+        tabs: const [
+          TerminalTab(id: '@1', title: 'pi', active: true, harness: 'pi'),
+        ],
+      );
+      addTearDown(session.dispose);
+      await tester.pumpWidget(page(session));
+      await tester.tap(find.byKey(terminalTabCountButtonKey));
+      await tester.pumpAndSettle();
+
+      await tester.tap(find.byKey(terminalTabSelectorNewTabKey));
+      await tester.pumpAndSettle();
+      await tester.tap(find.byKey(terminalNewTabAgentMenuKey));
+      await tester.pumpAndSettle();
+
+      // The detected agent leads, the rest stay alphabetical, and the default
+      // carries the check.
+      double dy(String harness) =>
+          tester.getTopLeft(find.byKey(terminalNewTabHarnessKey(harness))).dy;
+      expect(dy('pi'), lessThan(dy('claude')));
+      expect(dy('claude'), lessThan(dy('codex')));
+      expect(dy('codex'), lessThan(dy('opencode')));
+      expect(
+        find.descendant(
+          of: find.byKey(terminalNewTabHarnessKey('pi')),
+          matching: find.byIcon(Icons.check_rounded),
+        ),
+        findsOneWidget,
+      );
+
+      // Picking another agent starts that one.
+      await tester.tap(find.byKey(terminalNewTabHarnessKey('opencode')));
+      await tester.pumpAndSettle();
+
+      expect(
+        session.calls,
+        [(TerminalTabAction.newTab, null, '', 'opencode')],
+      );
+    });
+
+    testWidgets('the Agent dropdown toggles closed again', (tester) async {
+      final session = _TabsController(muxer: 'tmux', tabs: _tmuxTabs);
+      addTearDown(session.dispose);
+      await tester.pumpWidget(page(session));
+      await tester.tap(find.byKey(terminalTabCountButtonKey));
+      await tester.pumpAndSettle();
+
+      await tester.tap(find.byKey(terminalTabSelectorNewTabKey));
+      await tester.pumpAndSettle();
+
+      expect(find.byKey(terminalNewTabHarnessKey('codex')), findsNothing);
+      await tester.tap(find.byKey(terminalNewTabAgentMenuKey));
+      await tester.pumpAndSettle();
+      expect(find.byKey(terminalNewTabHarnessKey('codex')), findsOneWidget);
+      await tester.tap(find.byKey(terminalNewTabAgentMenuKey));
+      await tester.pumpAndSettle();
+      expect(find.byKey(terminalNewTabHarnessKey('codex')), findsNothing);
     });
 
     testWidgets('dismissing the picker creates nothing and keeps the sheet', (
@@ -563,7 +676,10 @@ void main() {
       );
       await tester.pumpAndSettle();
 
-      // The last harness row clears the strip plus the picker's 12pt tail.
+      // The last agent row clears the strip plus the picker's 12pt tail; it
+      // only exists once the dropdown is open.
+      await tester.tap(find.byKey(terminalNewTabAgentMenuKey));
+      await tester.pumpAndSettle();
       final pi = tester.getRect(find.byKey(terminalNewTabHarnessKey('pi')));
       expect(
         viewportBottom(tester) - pi.bottom,
@@ -619,6 +735,54 @@ void main() {
       );
       await tester.pumpAndSettle();
       expect(session.calls, isEmpty);
+    });
+  });
+
+  group('defaultNewTabHarness', () {
+    test('prefers the focused tab, then any tab, then the plain shell', () {
+      final focused = _TabsController(
+        muxer: 'tmux',
+        tabs: const [
+          TerminalTab(id: '@1', title: 'pi', harness: 'pi'),
+          TerminalTab(id: '@2', title: 'codex', active: true, harness: 'codex'),
+        ],
+      );
+      addTearDown(focused.dispose);
+      expect(defaultNewTabHarness(focused).harness, 'codex');
+
+      final anyTab = _TabsController(
+        muxer: 'tmux',
+        tabs: const [
+          TerminalTab(id: '@1', title: 'shell'),
+          TerminalTab(id: '@2', title: 'opencode', harness: 'opencode'),
+        ],
+      );
+      addTearDown(anyTab.dispose);
+      expect(defaultNewTabHarness(anyTab).harness, 'opencode');
+
+      final shell = _TabsController(muxer: '', tabs: const [], harness: 'pi');
+      addTearDown(shell.dispose);
+      expect(defaultNewTabHarness(shell).harness, 'pi');
+
+      final none = _TabsController(muxer: 'tmux', tabs: _tmuxTabs);
+      addTearDown(none.dispose);
+      expect(defaultNewTabHarness(none).harness, 'claude');
+    });
+
+    test('ignores an agent the client cannot launch', () {
+      final session = _TabsController(
+        muxer: 'tmux',
+        tabs: const [
+          TerminalTab(
+            id: '@1',
+            title: 'gemini',
+            active: true,
+            harness: 'gemini',
+          ),
+        ],
+      );
+      addTearDown(session.dispose);
+      expect(defaultNewTabHarness(session).harness, 'claude');
     });
   });
 
@@ -845,13 +1009,18 @@ const _quietTabs = [
 /// A controller whose muxer state the test sets directly; tab actions are
 /// recorded and applied locally the way the node would.
 class _TabsController extends TerminalSessionController {
-  _TabsController({required String muxer, required List<TerminalTab> tabs})
-    : _muxerValue = muxer,
-      _tabsValue = tabs,
-      super(host: buildHost('tabs'), repository: NoNetworkTerminalRepository());
+  _TabsController({
+    required String muxer,
+    required List<TerminalTab> tabs,
+    String harness = '',
+  }) : _muxerValue = muxer,
+       _tabsValue = tabs,
+       _harnessValue = harness,
+       super(host: buildHost('tabs'), repository: NoNetworkTerminalRepository());
 
   final String _muxerValue;
   List<TerminalTab> _tabsValue;
+  final String _harnessValue;
   final List<(TerminalTabAction, String?, String?, String?)> calls = [];
 
   @override
@@ -862,6 +1031,9 @@ class _TabsController extends TerminalSessionController {
 
   @override
   List<TerminalTab> get tabs => _tabsValue;
+
+  @override
+  String get harness => _harnessValue;
 
   @override
   bool get hasTabs => _muxerValue.isNotEmpty && _tabsValue.isNotEmpty;
