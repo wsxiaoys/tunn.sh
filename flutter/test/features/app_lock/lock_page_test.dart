@@ -1,5 +1,8 @@
 import 'dart:async';
 
+import 'package:conduit/core/presentation/tunn_brand.dart';
+import 'package:conduit/core/theme/app_palette.dart';
+import 'package:conduit/core/theme/app_theme.dart';
 import 'package:conduit/core/theme/theme_controller.dart';
 import 'package:conduit/features/app_lock/domain/app_authenticator.dart';
 import 'package:conduit/features/app_lock/presentation/app_lock_controller.dart';
@@ -164,6 +167,51 @@ void main() {
       await tester.tap(find.text('Continue without auth'));
       await tester.pumpAndSettle();
       expect(controller.isUnlocked, isTrue);
+    });
+
+    testWidgets('keeps the block where the full-screen design puts it', (
+      tester,
+    ) async {
+      // iPhone 16 Pro Max: 440x956 pt, 62pt status bar, 34pt home indicator.
+      tester.view.physicalSize = const Size(1320, 2868);
+      tester.view.devicePixelRatio = 3.0;
+      tester.view.padding = const FakeViewPadding(top: 62 * 3, bottom: 34 * 3);
+      tester.view.viewPadding = const FakeViewPadding(top: 62 * 3, bottom: 34 * 3);
+      addTearDown(tester.view.reset);
+
+      Future<void> pump(AppAuthenticator authenticator) async {
+        final controller = AppLockController(authenticator);
+        await tester.pumpWidget(
+          MaterialApp(
+            theme: AppTheme.build(
+              brightness: Brightness.dark,
+              palette: AppPalette.tunn,
+            ),
+            home: LockPage(
+              key: UniqueKey(),
+              controller: controller,
+              themeController: ThemeController(InMemoryThemePreferences()),
+            ),
+          ),
+        );
+        await tester.pumpAndSettle();
+      }
+
+      // The wordmark is the hero, but the block must not drift: these are the
+      // boxes it had while a 140pt hero was still drawn above it. Without the
+      // reserved hero slot a centred column lifts it to LTRB(101, 413, 339,
+      // 447) and the status line and button move up with it.
+      await pump(ScriptedAuthenticator(AppAuthenticationResult.cancelled));
+      expect(
+        tester.getRect(find.byType(TunnWordmark)),
+        const Rect.fromLTRB(101, 492, 339, 526),
+      );
+
+      await pump(UnavailableAuthenticator());
+      expect(
+        tester.getRect(find.byType(TunnWordmark)),
+        const Rect.fromLTRB(101, 442, 339, 476),
+      );
     });
   });
 }

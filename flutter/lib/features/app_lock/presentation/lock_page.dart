@@ -4,6 +4,11 @@ import 'package:conduit/core/theme/theme_controller.dart';
 import 'package:conduit/features/app_lock/presentation/app_lock_controller.dart';
 import 'package:flutter/material.dart';
 
+/// Height of the empty hero slot above the wordmark. Detail, not a layout
+/// metric: it restores the position the block had while the lock page still
+/// drew a hero (see the comment at the call site).
+const double _heroSlotHeight = 158;
+
 class LockPage extends StatefulWidget {
   const LockPage({
     required this.controller,
@@ -70,6 +75,14 @@ class _LockPageState extends State<LockPage> {
                         child: Column(
                           mainAxisSize: MainAxisSize.min,
                           children: [
+                            // The wordmark is the hero; the hero slot above it
+                            // stays reserved (empty) so the block keeps the
+                            // vertical position it has in the full-screen
+                            // design. Dropping the old 140pt hero plus its 32pt
+                            // gap from a centred column lifts the whole block,
+                            // wordmark included, by ~79pt (509.0pt -> 430.0pt
+                            // down a 440x956 screen).
+                            const SizedBox(height: _heroSlotHeight),
                             const TunnWordmark(size: 34),
                             const SizedBox(height: 14),
                             Text(
