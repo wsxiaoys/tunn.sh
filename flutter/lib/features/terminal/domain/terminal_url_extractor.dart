@@ -5,7 +5,13 @@ import 'package:conduit_vt/conduit_vt.dart';
 /// treated as part of the link.
 const _trailingPunctuation = '.,;:!?)"\'>';
 
-final _urlPattern = RegExp(r'https?://[^\s]+');
+/// The URL body is restricted to characters that are legal in a URL, so the
+/// match ends at the first character outside that set. In particular a non-ASCII
+/// character — a full-width comma or bracket, a CJK character — terminates the
+/// match, so a URL printed immediately beside such prose (`http://x/（绑定`) is
+/// not swallowed together with the trailing text. The ASCII punctuation that
+/// commonly trails a link (`).`, `,`) stays in the match and is trimmed below.
+final _urlPattern = RegExp(r"https?://[A-Za-z0-9._~:/?#\[\]@!$&'()*+,;=%\-]+");
 
 /// Hosts that mean "this machine" to a program running on a node. A URL printed
 /// by a dev server on a node uses one of these, so a Browser on another device
