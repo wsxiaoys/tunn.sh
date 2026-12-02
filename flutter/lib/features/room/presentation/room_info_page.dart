@@ -253,7 +253,7 @@ class _RoomInfoPageState extends State<RoomInfoPage> {
                 loading: _netcheckLoading,
                 result: _netcheck,
                 error: _netcheckError,
-                onRetry: () => unawaited(_runNetcheck()),
+                onReload: () => unawaited(_runNetcheck()),
               ),
               const SizedBox(height: TunnSpace.xl),
               const TunnSectionLabel('Nodes'),
@@ -283,58 +283,59 @@ class _RoomInfoPageState extends State<RoomInfoPage> {
 /// The netcheck reading: NAT class, relay round-trip and region, and the
 /// mapped external endpoint, plus any notes about steps that did not complete.
 ///
-/// Checking, failed and read all render the same three rows and one note line,
-/// so the card holds one height and the node list below it never moves as the
-/// first result lands.
-class _NetcheckCard extends StatelessWidget {
+/// The three labelled rows are always present, so the card holds one height
+/// from "checking" through to the reading and the node list below it never
+/// moves as the first result lands. The NAT row's trailing slot is a fixed
+/// action area: a reload control in every state (the in-flight spinner stands
+/// in for the ↻ glyph while the check runs) and, only when the check failed or
+/// reported notes, a warning toggle that expands a footer with the details.
+class _NetcheckCard extends StatefulWidget {
   const _NetcheckCard({
     required this.palette,
     required this.loading,
     required this.result,
     required this.error,
-    required this.onRetry,
+    required this.onReload,
   });
 
   final AppPalette palette;
   final bool loading;
   final NetcheckResult? result;
   final Object? error;
-  final VoidCallback onRetry;
+
+  /// Re-runs the netcheck. The action area holds this at all times, so it is
+  /// also the retry after a failure — there is no separate Retry button.
+  final VoidCallback onReload;
+
+  @override
+  State<_NetcheckCard> createState() => _NetcheckCardState();
+}
+
+class _NetcheckCardState extends State<_NetcheckCard> {
+  /// Whether the warning footer is open. Only ever set while a warning shows;
+  /// a healthy card has nothing to expand.
+  bool _notesExpanded = false;
 
   @override
   Widget build(BuildContext context) {
     final theme = Theme.of(context);
     final scheme = theme.colorScheme;
+    final brightness = theme.brightness;
     final muted = theme.textTheme.bodySmall?.copyWith(
       color: scheme.onSurfaceVariant,
     );
-    final result = this.result;
-    final error = this.error;
-    final failed = !loading && error != null;
+    final result = widget.result;
+    final error = widget.error;
+    final failed = !widget.loading && error != null;
+    final notes = result?.notes ?? const <String>[];
+    // The warning is on demand: it exists only when there is something to say.
+    final warn = failed || notes.isNotEmpty;
 
     final relayParts = <String>[
       if (result != null && result.relayRtt != null)
         '${result.relayRtt!.inMilliseconds}ms',
       if (result != null && result.relayRegion.isNotEmpty) result.relayRegion,
     ];
-
-    // Every state renders the same three labelled rows plus one note line, and
-    // the NAT row's trailing slot is present at a fixed size even when it is
-    // empty. The card therefore keeps one height from "checking" through to the
-    // reading; without that the first result landing would grow the card and
-    // shove the whole node list down the page.
-    final String note;
-    final Color? noteColor;
-    if (loading) {
-      note = 'Checking NAT & relay…';
-      noteColor = null;
-    } else if (failed) {
-      note = 'Network check failed: $error';
-      noteColor = palette.dangerFor(theme.brightness);
-    } else {
-      note = result == null ? '' : result.notes.join(' · ');
-      noteColor = null;
-    }
 
     return Card(
       key: const ValueKey('room-info-netcheck'),
@@ -352,17 +353,54 @@ class _NetcheckCard extends StatelessWidget {
                   : (result.nat.isEmpty ? 'unknown' : result.nat),
               valueColor: result == null
                   ? null
-                  : _natColor(theme.brightness, result.nat),
-              trailing: SizedBox.square(
-                dimension: 20,
-                child: loading
-                    ? const Center(
-                        child: SizedBox.square(
-                          dimension: 13,
-                          child: CircularProgressIndicator(strokeWidth: 2),
+                  : _natColor(brightness, result.nat),
+              // A fixed action area: the warning toggle when there is a warning
+              // to show, then the reload control, present in every state — its
+              // slot shows the in-flight spinner instead of the ↻ glyph while
+              // the check runs. Both slots are the same size, so the row's
+              // height never depends on the state.
+              trailing: Row(
+                mainAxisSize: MainAxisSize.min,
+                children: [
+                  if (warn)
+                    SizedBox.square(
+                      dimension: tunnRowActionExtent,
+                      child: Center(
+                        child: IconButton(
+                          key: const ValueKey('room-info-netcheck-warning'),
+                          tooltip: _notesExpanded
+                              ? 'Hide network notes'
+                              : 'Show network notes',
+                          onPressed: () => setState(
+                            () => _notesExpanded = !_notesExpanded,
+                          ),
+                          icon: Icon(
+                            Icons.warning_amber_rounded,
+                            size: 20,
+                            color: widget.palette.warningFor(brightness),
+                          ),
                         ),
-                      )
-                    : null,
+                      ),
+                    ),
+                  SizedBox.square(
+                    dimension: tunnRowActionExtent,
+                    child: Center(
+                      child: IconButton(
+                        key: const ValueKey('room-info-netcheck-reload'),
+                        tooltip: 'Reload network check',
+                        onPressed: widget.onReload,
+                        icon: widget.loading
+                            ? const SizedBox.square(
+                                dimension: 16,
+                                child: CircularProgressIndicator(
+                                  strokeWidth: 2,
+                                ),
+                              )
+                            : const Icon(Icons.refresh_rounded, size: 20),
+                      ),
+                    ),
+                  ),
+                ],
               ),
             ),
             const SizedBox(height: TunnSpace.xs),
@@ -379,31 +417,28 @@ class _NetcheckCard extends StatelessWidget {
                   ? '—'
                   : (result.external.isEmpty ? 'unknown' : result.external),
             ),
-            const SizedBox(height: TunnSpace.xs),
-            Row(
-              children: [
-                Expanded(
-                  child: Text(
-                    note,
-                    maxLines: 1,
-                    overflow: TextOverflow.ellipsis,
-                    style: muted?.copyWith(color: noteColor),
-                  ),
-                ),
-                // Kept in the tree at all times so the row's height never
-                // depends on whether the check failed.
-                Visibility(
-                  visible: failed,
-                  maintainSize: true,
-                  maintainAnimation: true,
-                  maintainState: true,
-                  child: TextButton(
-                    onPressed: onRetry,
-                    child: const Text('Retry'),
-                  ),
-                ),
-              ],
-            ),
+            // The footer does not exist while collapsed, so a healthy card and
+            // a loading card are the same three rows.
+            if (warn && _notesExpanded) ...[
+              const SizedBox(height: TunnSpace.md),
+              Column(
+                key: const ValueKey('room-info-netcheck-notes'),
+                crossAxisAlignment: CrossAxisAlignment.start,
+                spacing: TunnSpace.xs,
+                children: [
+                  if (failed)
+                    Text('Network check failed: $error', style: muted),
+                  for (final note in notes)
+                    Row(
+                      crossAxisAlignment: CrossAxisAlignment.start,
+                      children: [
+                        Text('· ', style: muted),
+                        Expanded(child: Text(note, style: muted)),
+                      ],
+                    ),
+                ],
+              ),
+            ],
           ],
         ),
       ),
@@ -414,10 +449,10 @@ class _NetcheckCard extends StatelessWidget {
   /// symmetric mapping is the hole-punch caveat, and a blocked/timed-out UDP
   /// path is the failure.
   Color _natColor(Brightness brightness, String nat) => switch (nat) {
-    'cone' => palette.accentFor(brightness),
-    'symmetric' => palette.warningFor(brightness),
-    'udp-blocked' || 'stun-timeout' => palette.dangerFor(brightness),
-    _ => palette.mutedForegroundFor(brightness),
+    'cone' => widget.palette.accentFor(brightness),
+    'symmetric' => widget.palette.warningFor(brightness),
+    'udp-blocked' || 'stun-timeout' => widget.palette.dangerFor(brightness),
+    _ => widget.palette.mutedForegroundFor(brightness),
   };
 }
 

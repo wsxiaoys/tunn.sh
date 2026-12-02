@@ -283,15 +283,8 @@ void main() {
       findsOneWidget,
     );
     // The netcheck reading lives on the Room info page: no NAT / Relay /
-    // External / RTT text, no loading caption, no spinner, no refresh glyph.
-    for (final gone in [
-      'NAT',
-      'Relay',
-      'relay',
-      'External',
-      'ms',
-      'Checking NAT',
-    ]) {
+    // External / RTT text and no loading caption.
+    for (final gone in ['NAT', 'Relay', 'relay', 'External', 'ms']) {
       expect(
         find.descendant(of: header, matching: find.textContaining(gone)),
         findsNothing,

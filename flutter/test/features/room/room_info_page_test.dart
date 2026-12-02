@@ -187,7 +187,22 @@ void main() {
     expect(find.text('Room info'), findsOneWidget);
     expect(find.text('Diagnose'), findsNothing);
     expect(netcheck.relays, [controller.relayHost.host]);
-    expect(find.text('Checking NAT & relay…'), findsOneWidget);
+    // Loading is signalled by the reload slot's spinner, not a caption: there
+    // is no "Checking NAT & relay…" text anywhere.
+    final card = find.byKey(const ValueKey('room-info-netcheck'));
+    expect(
+      find.descendant(
+        of: card,
+        matching: find.byKey(const ValueKey('room-info-netcheck-reload')),
+      ),
+      findsOneWidget,
+    );
+    expect(find.textContaining('Checking NAT'), findsNothing);
+    // Nothing to warn about yet.
+    expect(
+      find.byKey(const ValueKey('room-info-netcheck-warning')),
+      findsNothing,
+    );
 
     // Every online node gets an idle card with its own Ping trigger; the
     // offline one gets no card. Nothing is pinged.
@@ -204,7 +219,20 @@ void main() {
     expect(find.text('cone'), findsOneWidget);
     expect(find.text('18ms · sjc'), findsOneWidget);
     expect(find.text('203.0.113.42:54321'), findsOneWidget);
-    expect(find.text('secondary STUN timed out'), findsOneWidget);
+    // The reading carries a note, so the warning appears — but the footer
+    // stays closed, and the ↻ glyph is back in the reload slot.
+    expect(
+      find.byKey(const ValueKey('room-info-netcheck-warning')),
+      findsOneWidget,
+    );
+    expect(find.text('secondary STUN timed out'), findsNothing);
+    expect(
+      find.descendant(
+        of: card,
+        matching: find.byIcon(Icons.refresh_rounded),
+      ),
+      findsOneWidget,
+    );
     // Still nothing pinged once the page has settled.
     expect(ping.calls, isEmpty);
   });
@@ -571,38 +599,54 @@ void main() {
     expect(find.text('cone'), findsOneWidget);
   });
 
-  testWidgets('a failed netcheck shows its error and can be retried', (
+  testWidgets('a failed netcheck warns, expands its error, and can be retried', (
     tester,
   ) async {
     final controller = await readyController(const []);
     final netcheck = _NetcheckProbe();
     final ping = _PingProbe();
     final card = find.byKey(const ValueKey('room-info-netcheck'));
+    final warning = find.byKey(const ValueKey('room-info-netcheck-warning'));
+    final reload = find.byKey(const ValueKey('room-info-netcheck-reload'));
 
     await tester.pumpWidget(page(controller, netcheck: netcheck, ping: ping));
     await tester.pump();
     final loading = tester.getSize(card);
 
+    // Nothing to warn about while the check runs.
+    expect(warning, findsNothing);
+
     netcheck.calls.single.completeError(StateError('no route to relay'));
     await tester.pumpAndSettle();
 
+    // The failure shows only as a warning until the footer is opened, and the
+    // collapsed card is the same height as the loading one.
+    expect(warning, findsOneWidget);
+    expect(find.textContaining('Network check failed'), findsNothing);
+    expect(tester.getSize(card), loading);
+
+    await tester.tap(warning);
+    await tester.pumpAndSettle();
     expect(
       find.textContaining('Network check failed: Bad state: no route'),
       findsOneWidget,
     );
 
-    await tester.tap(
-      find.descendant(of: card, matching: find.text('Retry')),
-    );
+    // The always-present reload control is the retry.
+    await tester.tap(reload);
     await tester.pump();
     expect(netcheck.relays, hasLength(2));
     netcheck.calls[1].complete(_netcheck);
     await tester.pumpAndSettle();
+    // The error clears; the new reading's note keeps the warning, but the
+    // failure line is gone.
     expect(find.textContaining('Network check failed'), findsNothing);
     expect(find.text('cone'), findsOneWidget);
 
-    // Every one of those states is the same shape, so the node list below
-    // never moves while the check runs, fails or recovers.
+    // Collapsing the footer returns the card to the settled three rows.
+    await tester.tap(warning);
+    await tester.pumpAndSettle();
+    expect(find.text('secondary STUN timed out'), findsNothing);
     expect(tester.getSize(card), loading);
   });
 
@@ -621,8 +665,8 @@ void main() {
     await tester.pumpAndSettle();
     expect(tester.getSize(card), loading);
 
-    // Re-running holds the height too, and so does a reading with more notes
-    // than the one line has room for.
+    // Re-running holds the height, and so does a settled reading whose notes
+    // stay behind the warning until it is tapped.
     await tester.tap(find.byTooltip('Run again'));
     await tester.pump();
     expect(tester.getSize(card), loading);
@@ -637,6 +681,78 @@ void main() {
     );
     await tester.pumpAndSettle();
     expect(tester.getSize(card), loading);
+  });
+
+  testWidgets('the netcheck card always holds the reload control and warns '
+      'only when there is a note or a failure', (tester) async {
+    final controller = await readyController(const []);
+    final netcheck = _NetcheckProbe();
+    final ping = _PingProbe();
+    final card = find.byKey(const ValueKey('room-info-netcheck'));
+    final reload = find.byKey(const ValueKey('room-info-netcheck-reload'));
+    final warning = find.byKey(const ValueKey('room-info-netcheck-warning'));
+    final footer = find.byKey(const ValueKey('room-info-netcheck-notes'));
+    Finder within(Finder matching) =>
+        find.descendant(of: card, matching: matching);
+
+    await tester.pumpWidget(page(controller, netcheck: netcheck, ping: ping));
+    await tester.pump();
+
+    // Loading: the reload control is present, its slot holds the spinner in
+    // place of the ↻ glyph, and there is nothing to warn about.
+    expect(reload, findsOneWidget);
+    expect(within(find.byIcon(Icons.refresh_rounded)), findsNothing);
+    expect(warning, findsNothing);
+    expect(footer, findsNothing);
+
+    // A clean reading: still no warning, and the card is exactly the three
+    // labelled rows.
+    netcheck.calls.single.complete(
+      const NetcheckResult(
+        nat: 'cone',
+        external: '203.0.113.42:54321',
+        relayRtt: Duration(milliseconds: 18),
+        relayRegion: 'sjc',
+      ),
+    );
+    await tester.pumpAndSettle();
+    expect(reload, findsOneWidget);
+    expect(within(find.byIcon(Icons.refresh_rounded)), findsOneWidget);
+    expect(warning, findsNothing);
+    expect(footer, findsNothing);
+    for (final label in ['NAT', 'Relay', 'External']) {
+      expect(within(find.text(label)), findsOneWidget);
+    }
+    expect(within(find.text('Retry')), findsNothing);
+
+    // A reading with notes warns, and the warning toggles one line per note.
+    await tester.tap(reload);
+    await tester.pump();
+    expect(netcheck.relays, hasLength(2));
+    netcheck.calls.last.complete(
+      const NetcheckResult(
+        nat: 'symmetric',
+        external: '203.0.113.42:54321',
+        relayRtt: Duration(milliseconds: 18),
+        relayRegion: 'sjc',
+        notes: ['stun primary: i/o timeout', 'udp socket: refused'],
+      ),
+    );
+    await tester.pumpAndSettle();
+    expect(warning, findsOneWidget);
+    expect(footer, findsNothing);
+
+    await tester.tap(warning);
+    await tester.pumpAndSettle();
+    expect(footer, findsOneWidget);
+    for (final note in ['stun primary: i/o timeout', 'udp socket: refused']) {
+      expect(within(find.text(note)), findsOneWidget);
+    }
+
+    await tester.tap(warning);
+    await tester.pumpAndSettle();
+    expect(footer, findsNothing);
+    expect(within(find.text('stun primary: i/o timeout')), findsNothing);
   });
 
   testWidgets('a room with no online nodes shows an empty state', (
