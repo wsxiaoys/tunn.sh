@@ -19,10 +19,10 @@ ssh tunn.sh connect --code <code> | sh
 ### Reach a node
 
 ```sh
-# zero install on the caller
+# nothing to install, relay-only: the session crosses the relay
 ssh -J tunn.sh <node>
 
-# or install the managed ssh config + direct QUIC dialer
+# or install the dialer (managed ssh config) to punch directly over QUIC
 ssh tunn.sh ssh-config | sh
 ssh tunn.sh+<node>
 ```
