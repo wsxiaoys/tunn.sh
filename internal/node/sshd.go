@@ -169,6 +169,16 @@ func (s *innerServer) setKeys(lines []string) {
 		}
 	}
 	s.mu.Unlock()
+	// Removing a previously authorized caller key invalidates every direct
+	// (rung-3) TLS session ticket minted while it was authorized: rotating the
+	// node's ticket key makes the next ticket-only dial fail to resume and be
+	// refused at once (see handleQUIC3), so a revoked key's warm 0-RTT LAN
+	// path stops working immediately rather than at ticket expiry.
+	if removedKey(prevFps, fps) {
+		if d := s.direct; d != nil {
+			d.rotateTicketKey()
+		}
+	}
 	// A revoked key's resumed sessions (SSH and web) must die whether they are
 	// active or detached, so they cannot reattach during the grace TTL.
 	s.revokeResume(prevFps, fps, prevXkeys, xkeys)
@@ -178,6 +188,17 @@ func (s *innerServer) setKeys(lines []string) {
 	for _, sc := range revoked {
 		_ = sc.Close()
 	}
+}
+
+// removedKey reports whether fps is missing a key that prevFps held: a caller
+// key was revoked by this setKeys.
+func removedKey(prevFps, fps map[string]bool) bool {
+	for fp := range prevFps {
+		if !fps[fp] {
+			return true
+		}
+	}
+	return false
 }
 
 // trackConn registers an active inner SSH connection with the server (keyed by

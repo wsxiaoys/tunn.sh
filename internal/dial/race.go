@@ -441,6 +441,94 @@ func openDirectRung3(ctx context.Context, qconn *quic.Conn, early bool) (*quic.C
 	return qconn, pipe, nil
 }
 
+// dialTicketWinner opens a warm (ticket-only) direct link to one candidate: a
+// 0-RTT dial that resumes the cached TLS session. It fails — never falling back
+// to 1-RTT — when the node rejects the 0-RTT data (a stale or rotated ticket) or
+// the handshake did not resume, so a warm miss falls through to the cold start
+// instead of handing run() a dead stream. A successful 0-RTT stream is returned
+// as soon as it is opened; the short handshake wait afterwards only confirms the
+// resumption (the node serves a ticket-only dial only when TLS.DidResume).
+func (r *runner) dialTicketWinner(ctx context.Context, c proto.Candidate, tlsx *tls.Config, allow0RTT bool) (*winner, error) {
+	if r.tr == nil || tlsx == nil {
+		return nil, errors.New("no transport")
+	}
+	addr, err := net.ResolveUDPAddr("udp", net.JoinHostPort(c.Host, strconv.Itoa(c.Port)))
+	if err != nil {
+		return nil, err
+	}
+	dialStart := time.Now()
+	qconn, err := r.dialQUIC(ctx, addr, tlsx, quicConfig(), allow0RTT)
+	if err != nil {
+		return nil, err
+	}
+	sctx, cancel := context.WithTimeout(ctx, prefaceTimeout)
+	st, err := qconn.OpenStreamSync(sctx)
+	cancel()
+	if errors.Is(err, quic.Err0RTTRejected) {
+		_ = qconn.CloseWithError(0, "")
+		return nil, errors.New("warm: 0-RTT rejected")
+	}
+	if err != nil {
+		_ = qconn.CloseWithError(0, "")
+		return nil, err
+	}
+	select {
+	case <-qconn.HandshakeComplete():
+	case <-ctx.Done():
+		_ = st.Close()
+		_ = qconn.CloseWithError(0, "")
+		return nil, ctx.Err()
+	}
+	if !qconn.ConnectionState().TLS.DidResume {
+		_ = st.Close()
+		_ = qconn.CloseWithError(0, "")
+		return nil, errors.New("warm: session did not resume")
+	}
+	_ = st.SetDeadline(time.Time{})
+	return &winner{kind: "direct", rw: &quicPipe{st: st, conn: qconn}, rtt: time.Since(dialStart)}, nil
+}
+
+// ticketDirectRace dials the given host candidates with a ticket-only SNI (no
+// punch token) and allow0RTT, resuming a cached TLS session in 0-RTT. It returns
+// the first winner, closing the losers, or nil when every candidate fails. It is
+// the warm LAN start for `tunn dial`: a hit beats the relay punch entirely, and
+// a miss (no ticket, rotated key, old node, moved port) returns nil so the caller
+// falls through to the cold start. It is isolated from the runner's main race
+// state because it may complete before run() decides whether to race at all.
+func (r *runner) ticketDirectRace(ctx context.Context, cands []proto.Candidate, tlsx *tls.Config) *winner {
+	if len(cands) == 0 {
+		return nil
+	}
+	rctx, cancel := context.WithCancel(ctx)
+	defer cancel()
+	ch := make(chan *winner, len(cands))
+	allow0RTT := !r.no0RTT.Load()
+	for _, c := range cands {
+		go func(c proto.Candidate) {
+			w, err := r.dialTicketWinner(rctx, c, tlsx, allow0RTT)
+			if err != nil {
+				ch <- nil
+				return
+			}
+			ch <- w
+		}(c)
+	}
+	var first *winner
+	for i := 0; i < len(cands); i++ {
+		w := <-ch
+		if w == nil {
+			continue
+		}
+		if first == nil {
+			first = w
+			cancel() // stop the remaining candidates once one wins
+			continue
+		}
+		_ = w.rw.Close()
+	}
+	return first
+}
+
 // earlyDirectRace races the cached WAN candidates for one punch token, gated on
 // seen (the node's direct PunchPing, proof both pinholes are open) so the dial
 // starts with no QUIC Initial PTO loss. It returns the first winner, closing the

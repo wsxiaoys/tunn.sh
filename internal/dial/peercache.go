@@ -153,12 +153,13 @@ func (c *peerCache) load() peerCacheFile {
 	return f
 }
 
-// usablePeerCacheEntry reports whether e is usable as an early-dial hint: it must
-// name at least one srflx candidate (the only candidate an early WAN spray and
-// dial can use) and its host key must parse into a pinnable ed25519 key. A
+// usablePeerCacheEntry reports whether e is usable as a dial hint: it must name
+// at least one candidate to dial — a host candidate (a LAN peer, reachable on
+// the caller's own link regardless of its own srflx) or a srflx candidate (the
+// WAN path) — and its host key must parse into a pinnable ed25519 key. A
 // candidate-only or key-less entry is ignored rather than half-applied.
 func usablePeerCacheEntry(e peerCacheEntry) bool {
-	if !hasCandidateType(e.Candidates, "srflx") {
+	if !hasCandidateType(e.Candidates, "host") && !hasCandidateType(e.Candidates, "srflx") {
 		return false
 	}
 	if _, err := parseHostKey(e.HostKey); err != nil {

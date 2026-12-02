@@ -183,15 +183,37 @@ func (p *pinger) openDirect(ctx context.Context, cands []proto.Candidate, token 
 	return live, err
 }
 
+// openTicketDirect races every candidate to the node over QUIC with a
+// ticket-only SNI (no punch token) and allow0RTT, resuming a cached TLS session
+// in 0-RTT. It is the warm LAN start: the node serves the diagnostic stream only
+// when a valid session ticket resumed (see handleQUIC3), so a miss — no ticket,
+// a rotated ticket key, an old node — fails fast and the caller falls back to
+// the cold path.
+func (p *pinger) openTicketDirect(ctx context.Context, cands []proto.Candidate, tlsx *tls.Config, timeout time.Duration) (*liveDiag, string, error) {
+	targets := make([]dialTarget, 0, len(cands))
+	for _, c := range cands {
+		targets = append(targets, dialTarget{
+			cand: c, tlsx: tlsx,
+			detail: net.JoinHostPort(c.Host, strconv.Itoa(c.Port)), timeout: timeout, allow0RTT: true,
+		})
+	}
+	return p.raceCandidates(ctx, targets)
+}
+
 // dialTarget is one candidate to race: where to dial, the one-time token and
 // pinned TLS config to present, the detail an ok session reports, and the
-// per-candidate dial timeout.
+// per-candidate dial timeout. allow0RTT uses QUIC DialEarly (a cached ticket
+// resumes and the caller's first byte rides 0-RTT); it must be true only for a
+// path whose liveness is already proven (a direct PunchPing, or a warm
+// ticket-only dial with a cached session), never for an unverified candidate
+// (DialEarly returns before any peer packet arrives).
 type dialTarget struct {
-	cand    proto.Candidate
-	token   string
-	tlsx    *tls.Config
-	detail  string
-	timeout time.Duration
+	cand      proto.Candidate
+	token     string
+	tlsx      *tls.Config
+	detail    string
+	timeout   time.Duration
+	allow0RTT bool
 }
 
 // raceResult is one raced dial's outcome.
@@ -218,7 +240,7 @@ func (p *pinger) raceCandidates(ctx context.Context, targets []dialTarget) (*liv
 	ch := make(chan raceResult, len(targets))
 	for _, tg := range targets {
 		go func(tg dialTarget) {
-			live, err := p.dialCandidate(ctx, tg.cand, tg.token, tg.tlsx, tg.timeout, false)
+			live, err := p.dialCandidate(ctx, tg.cand, tg.token, tg.tlsx, tg.timeout, tg.allow0RTT)
 			ch <- raceResult{live: live, detail: tg.detail, err: err}
 		}(tg)
 	}
