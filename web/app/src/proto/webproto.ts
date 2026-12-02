@@ -86,12 +86,8 @@ export const FramePong = 6;
 export const FrameError = 7;
 /** Sent first instead of FrameOpen: the stream carries SFTP (v3) in FrameData both ways. */
 export const FrameSFTP = 8;
-/** Ask a terminal where it is; the node answers with a UTF-8 folder (empty when unknown). Old nodes stay silent. */
-export const FrameCwd = 13;
 /** Sent first instead of FrameOpen: the payload is a command line; FrameData carries its output and FrameExit its code. */
 export const FrameExec = 14;
-/** Ask a terminal for a status sample; the node answers with JSON {cpu, mem, disk} (percent, -1 unknown). Old nodes stay silent. */
-export const FrameStats = 15;
 /** Sent first instead of FrameOpen: many commands share the stream, each named by a u32 id. Old nodes close it. */
 export const FrameExecMux = 16;
 /** Start one command on an exec mux: id u32, then the command line. */
@@ -104,6 +100,38 @@ export const FrameExecExit = 19;
 export const FrameExecCancel = 20;
 /** Sent first instead of FrameOpen: the stream carries a nested yamux session in FrameData both ways. Spike (proto/yamux-js). */
 export const FrameMux = 21;
+/**
+ * Ask a terminal for its whole state; the node answers with a UTF-8 TermState
+ * JSON object. Replaces the retired cwd (13) / stats (15) pair. Old nodes stay
+ * silent.
+ */
+export const FrameState = 22;
+/**
+ * Drive the terminal's muxer tabs: UTF-8 JSON {action: "select" | "new" | "close", id?, workspace?}.
+ * The node answers with one FrameState carrying the updated TermState.
+ */
+export const FrameTabAction = 23;
+
+/** One tab of the muxer a terminal runs (TermState.tabs). */
+export interface TermTab {
+  /** Opaque muxer-native identifier, the one select / close take back. */
+  id: string;
+  title: string;
+  /** Set by herdr only. */
+  workspace?: string;
+  active: boolean;
+}
+
+/** A terminal's state, as FrameState carries it. */
+export interface TermState {
+  /** The focused tab's folder, "" / absent when unknown. */
+  cwd?: string;
+  /** Percentages 0–100, -1 for unknown. */
+  stats?: { cpu: number; mem: number; disk: number };
+  /** "tmux", "herdr", "zellij", or absent for a plain shell. */
+  muxer?: string;
+  tabs?: TermTab[];
+}
 
 export interface Size {
   cols: number;

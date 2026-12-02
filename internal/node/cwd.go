@@ -7,7 +7,6 @@ import (
 	"os/exec"
 	"runtime"
 	"strings"
-	"time"
 
 	"golang.org/x/sys/unix"
 )
@@ -21,16 +20,11 @@ type term struct {
 	shell string
 }
 
-// termCwd is the folder a web terminal is "in", for the page's files. A
-// muxer answers for its focused pane (muxer.go); with none, it is that of
-// the terminal's foreground process (the shell, or what it runs), else of
-// the process the node started. "" when unknown.
-func termCwd(t term) string {
-	ctx, cancel := context.WithTimeout(context.Background(), 3*time.Second)
-	defer cancel()
-	if d := muxerCwd(ctx, t); d != "" {
-		return d
-	}
+// procTermCwd is the folder a terminal's own process is in, without asking a
+// muxer: that of the terminal's foreground process (the shell, or what it
+// runs), else of the process the node started. It is termState's fallback for
+// when the muxer cannot name the folder. "" when unknown.
+func procTermCwd(ctx context.Context, t term) string {
 	if t.ptmx != nil {
 		if pg, err := unix.IoctlGetInt(int(t.ptmx.Fd()), unix.TIOCGPGRP); err == nil && pg > 0 {
 			if d := procCwd(ctx, pg); d != "" {

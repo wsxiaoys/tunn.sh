@@ -14,7 +14,7 @@ export interface FilesProps {
   sftp: () => Promise<Sftp>;
   /** A folder to show at once, before the node is asked (the terminal's, or the last one here). */
   initialCwd?: string;
-  /** The terminal's folder, when it can say (frame 13); "" for an old node. */
+  /** The terminal's folder, when it can say (the state frame); "" for an old node. */
   terminalCwd?: () => Promise<string>;
   /** Runs one command on the node (frame 14); absent for an old node. */
   exec?: (cmd: string) => Promise<ExecResult>;

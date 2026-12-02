@@ -40,7 +40,6 @@ func press(t *testing.T, m chooseModel, keys ...string) (chooseModel, tea.Cmd) {
 func testChoices() []shellChoice {
 	return []shellChoice{
 		{label: "tmux", value: "tmux", note: "installed"},
-		{label: "screen", value: "screen", note: "not installed"},
 		{label: "herdr", value: "herdr", note: "not installed"},
 		{label: "zsh", note: "your login shell"},
 		{label: "other…", note: "type a command", custom: true},
@@ -56,19 +55,19 @@ func TestChooseModelStartsOnFirstInstalled(t *testing.T) {
 
 func TestChooseModelPreselectsConfiguredShell(t *testing.T) {
 	m := newChooseModel(testChoices(), "herdr")
-	if m.cursor != 2 {
-		t.Fatalf("cursor = %d, want 2 (preselected herdr)", m.cursor)
+	if m.cursor != 1 {
+		t.Fatalf("cursor = %d, want 1 (preselected herdr)", m.cursor)
 	}
 }
 
 func TestChooseModelNavigationWraps(t *testing.T) {
 	m, _ := press(t, newChooseModel(testChoices(), ""), "up")
-	if m.cursor != 4 {
-		t.Fatalf("up from 0 = %d, want wrap to 4", m.cursor)
+	if m.cursor != 3 {
+		t.Fatalf("up from 0 = %d, want wrap to 3", m.cursor)
 	}
 	m, _ = press(t, m, "down")
 	if m.cursor != 0 {
-		t.Fatalf("down from 4 = %d, want wrap to 0", m.cursor)
+		t.Fatalf("down from 3 = %d, want wrap to 0", m.cursor)
 	}
 }
 
@@ -92,9 +91,9 @@ func TestChooseModelCancelKeepsLoginShell(t *testing.T) {
 
 func TestChooseModelOtherCommand(t *testing.T) {
 	m := newChooseModel(testChoices(), "")
-	m, _ = press(t, m, "down", "down", "down", "down") // other…
-	if m.cursor != 4 {
-		t.Fatalf("cursor = %d, want 4 (other)", m.cursor)
+	m, _ = press(t, m, "down", "down", "down") // other…
+	if m.cursor != 3 {
+		t.Fatalf("cursor = %d, want 3 (other)", m.cursor)
 	}
 	m, cmd := press(t, m, "enter")
 	if cmd != nil || !m.other {

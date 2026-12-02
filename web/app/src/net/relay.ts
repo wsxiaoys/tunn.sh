@@ -13,7 +13,6 @@ import {
   encodeSize,
   type ErrorCode,
   FrameData,
-  FrameCwd,
   FrameError,
   FrameExec,
   FrameExecCancel,
@@ -25,11 +24,12 @@ import {
   FrameOpen,
   FrameResize,
   FrameSFTP,
-  FrameStats,
+  FrameState,
   MAX_DATA,
   type Msg,
   PATH_CONTROL,
   type Size,
+  type TermState,
 } from "../proto/webproto";
 
 export class RelayError extends Error {
@@ -168,9 +168,8 @@ export class TermSession {
       case FrameExecExit:
         this.h.onExecExit?.(p);
         break;
-      case FrameCwd:
-      case FrameStats:
-        this.answer(type, p);
+      case FrameState:
+        this.answer(FrameState, p);
         break;
     }
   }
@@ -220,21 +219,26 @@ export class TermSession {
     cur.resolve(payload);
   }
 
-  /** The folder the node says this terminal is in; "" when it cannot say (an old node stays silent). */
-  cwd(): Promise<string> {
-    return this.ask(FrameCwd, 3000).then((p) => (p ? new TextDecoder().decode(p) : ""));
-  }
-
-  /** A CPU/memory/disk sample for the status bar; null when the node is old or busy. */
-  stats(): Promise<SysStats | null> {
-    return this.ask(FrameStats, 8000).then((p) => {
+  /** The node's TermState snapshot (cwd + stats + muxer + tabs); null when the node is old or busy. */
+  state(): Promise<TermState | null> {
+    return this.ask(FrameState, 8000).then((p) => {
       if (!p || p.length === 0) return null;
       try {
-        return JSON.parse(new TextDecoder().decode(p)) as SysStats;
+        return JSON.parse(new TextDecoder().decode(p)) as TermState;
       } catch {
         return null;
       }
     });
+  }
+
+  /** The folder the node says this terminal is in; "" when it cannot say (an old node stays silent). */
+  cwd(): Promise<string> {
+    return this.state().then((s) => s?.cwd ?? "");
+  }
+
+  /** A CPU/memory/disk sample for the status bar; null when the node is old or busy. */
+  stats(): Promise<SysStats | null> {
+    return this.state().then((s) => s?.stats ?? null);
   }
 
   get ready(): boolean {

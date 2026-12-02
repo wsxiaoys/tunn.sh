@@ -3,7 +3,9 @@ package node
 import (
 	"bufio"
 	"bytes"
+	"context"
 	"encoding/json"
+	"errors"
 	"sync"
 
 	"golang.org/x/crypto/ssh"
@@ -11,8 +13,8 @@ import (
 
 // connState is one inner SSH connection's shared state. It names the
 // connection's active interactive shell so a control channel opened on the
-// same connection can report that shell's working directory. At most one
-// login is tracked: a second shell replaces the first.
+// same connection can report that shell's state and drive its muxer's tabs.
+// At most one login is tracked: a second shell replaces the first.
 type connState struct {
 	mu    sync.Mutex
 	shell *session
@@ -34,15 +36,30 @@ func (c *connState) clearShell(s *session) {
 	c.mu.Unlock()
 }
 
-// cwd is the active shell's working directory, "" when none is running.
-func (c *connState) cwd() string {
+// state is the active shell's TermState, or a bare status sample when no
+// shell is running.
+func (c *connState) state() TermState {
 	c.mu.Lock()
 	s := c.shell
 	c.mu.Unlock()
 	if s == nil {
-		return ""
+		ctx, cancel := context.WithTimeout(context.Background(), stateTimeout)
+		defer cancel()
+		return termState(ctx, term{})
 	}
-	return s.cwd()
+	return s.state()
+}
+
+// tabAction drives a tab action on the active shell's muxer; it fails when
+// there is no shell to act on.
+func (c *connState) tabAction(action, id, workspace string) error {
+	c.mu.Lock()
+	s := c.shell
+	c.mu.Unlock()
+	if s == nil {
+		return errors.New("no active shell")
+	}
+	return s.tabAction(action, id, workspace)
 }
 
 // ctrlMaxLine bounds one control request line (64 KiB).
@@ -62,7 +79,10 @@ func (c *connState) serveCtrl(ch ssh.Channel) {
 			continue
 		}
 		var req struct {
-			Op string `json:"op"`
+			Op        string `json:"op"`
+			Action    string `json:"action"`
+			ID        string `json:"id"`
+			Workspace string `json:"workspace"`
 		}
 		if err := json.Unmarshal(line, &req); err != nil {
 			if !writeCtrl(ch, map[string]string{"error": "bad request"}) {
@@ -71,12 +91,20 @@ func (c *connState) serveCtrl(ch ssh.Channel) {
 			continue
 		}
 		switch req.Op {
-		case "stats":
-			if !writeCtrl(ch, stats()) {
+		case "state":
+			if !writeCtrl(ch, c.state()) {
 				return
 			}
-		case "cwd":
-			if !writeCtrl(ch, map[string]string{"cwd": c.cwd()}) {
+		case "tab":
+			// A failed action answers with the error; a good one answers with
+			// the state the client can redraw from.
+			if err := c.tabAction(req.Action, req.ID, req.Workspace); err != nil {
+				if !writeCtrl(ch, map[string]string{"error": err.Error()}) {
+					return
+				}
+				continue
+			}
+			if !writeCtrl(ch, c.state()) {
 				return
 			}
 		default:

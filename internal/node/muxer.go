@@ -3,6 +3,7 @@ package node
 import (
 	"context"
 	"encoding/json"
+	"errors"
 	"fmt"
 	"net/url"
 	"os"
@@ -33,15 +34,26 @@ import (
 //     attach to the daemon's own session instead of starting its own. A
 //     trailing "*" matches any variable with that prefix.
 //   - cwd: ask it for the focused pane's folder, or nil when it cannot answer
-//     (the terminal's own process then answers; see termCwd).
+//     (the terminal's own process then answers; see procTermCwd).
+//   - tabs: list the session's tabs and the focused tab's folder, for a
+//     client's TermState poll; nil when the muxer has no structured tab query
+//     (rex).
+//   - selectTab / newTab / closeTab: drive the muxer's tabs from a client, or
+//     nil when it has no structured tab control. newTab takes a workspace:
+//     only herdr places a tab in a named workspace, the others ignore it.
 //
-// Add a muxer by adding one entry and, if it can be queried, a cwd function.
+// Add a muxer by adding one entry and, if it can be queried, a cwd / tabs
+// function.
 type muxer struct {
 	name       string
 	attach     string
 	attachable bool
 	env        []string
 	cwd        func(context.Context, term) string
+	tabs       func(context.Context, term) ([]Tab, string)
+	selectTab  func(context.Context, term, string) error
+	newTab     func(context.Context, term, string) error
+	closeTab   func(context.Context, term, string) error
 }
 
 var muxers = []muxer{
@@ -51,12 +63,10 @@ var muxers = []muxer{
 		attachable: true,
 		env:        []string{"TMUX", "TMUX_PANE"},
 		cwd:        tmuxCwd,
-	},
-	{
-		name:       "screen",
-		attach:     "screen -xRR -S tunn",
-		attachable: true,
-		env:        []string{"STY", "WINDOW", "WINDOWNAME"},
+		tabs:       tmuxTabs,
+		selectTab:  tmuxSelectTab,
+		newTab:     tmuxNewTab,
+		closeTab:   tmuxCloseTab,
 	},
 	{
 		name:       "herdr",
@@ -64,6 +74,10 @@ var muxers = []muxer{
 		attachable: true,
 		env:        []string{"HERDR_*"},
 		cwd:        herdrCwd,
+		tabs:       herdrTabs,
+		selectTab:  herdrSelectTab,
+		newTab:     herdrNewTab,
+		closeTab:   herdrCloseTab,
 	},
 	{
 		name:       "zellij",
@@ -71,10 +85,15 @@ var muxers = []muxer{
 		attachable: true,
 		env:        []string{"ZELLIJ*"},
 		cwd:        zellijCwd,
+		tabs:       zellijTabs,
+		selectTab:  zellijSelectTab,
+		newTab:     zellijNewTab,
+		closeTab:   zellijCloseTab,
 	},
 	{
 		// Attach is print-only (keys are not sent), so rex is not a picker
-		// choice; it stays here for nestingEnv / muxerCwd detection.
+		// choice; it stays here for nestingEnv / muxerCwd detection. It has
+		// no structured tab query, so it reports the folder only.
 		name: "rex",
 		env:  []string{"REX_*"},
 		cwd:  rexCwd,
@@ -117,15 +136,16 @@ var runContext = func(ctx context.Context, name string, args ...string) ([]byte,
 	return exec.CommandContext(ctx, name, args...).Output()
 }
 
-// muxerCwd asks the muxer this terminal runs, if any, for its focused pane.
-func muxerCwd(ctx context.Context, t term) string {
+// activeMuxer names the muxer this terminal runs: the program its --shell
+// command names, or — when the node ran that command through a login shell —
+// the program the node started, which may have exec'd into a muxer. nil for a
+// plain shell.
+func activeMuxer(ctx context.Context, t term) *muxer {
 	shell := programName(t.shell)
 	head := ""
 	haveHead := false
-	for _, m := range muxers {
-		if m.cwd == nil {
-			continue
-		}
+	for i := range muxers {
+		m := &muxers[i]
 		if shell != m.name {
 			if !haveHead {
 				head, haveHead = headName(ctx, t.pid), true
@@ -134,11 +154,58 @@ func muxerCwd(ctx context.Context, t term) string {
 				continue
 			}
 		}
-		if d := m.cwd(ctx, t); d != "" {
-			return d
-		}
+		return m
+	}
+	return nil
+}
+
+// muxerCwd asks the muxer this terminal runs, if any, for its focused pane.
+func muxerCwd(ctx context.Context, t term) string {
+	if m := activeMuxer(ctx, t); m != nil && m.cwd != nil {
+		return m.cwd(ctx, t)
 	}
 	return ""
+}
+
+// muxerTabAction runs one tab action ("select", "new", "close") on the muxer
+// this terminal runs. It fails when the terminal has no muxer, the muxer has
+// no structured tab control (rex), or the action needs an id that is missing.
+func muxerTabAction(ctx context.Context, t term, action, id, workspace string) error {
+	m := activeMuxer(ctx, t)
+	if m == nil {
+		return errors.New("no muxer")
+	}
+	switch action {
+	case "select":
+		if m.selectTab == nil {
+			return fmt.Errorf("%s: tab actions unsupported", m.name)
+		}
+		if id == "" {
+			return errors.New("tab id required")
+		}
+		return m.selectTab(ctx, t, id)
+	case "new":
+		if m.newTab == nil {
+			return fmt.Errorf("%s: tab actions unsupported", m.name)
+		}
+		return m.newTab(ctx, t, workspace)
+	case "close":
+		if m.closeTab == nil {
+			return fmt.Errorf("%s: tab actions unsupported", m.name)
+		}
+		if id == "" {
+			return errors.New("tab id required")
+		}
+		return m.closeTab(ctx, t, id)
+	}
+	return fmt.Errorf("unknown tab action %q", action)
+}
+
+// runMuxer runs one muxer action, discarding its output; the error reaches the
+// client, so a failed action is not silent.
+func runMuxer(ctx context.Context, name string, args ...string) error {
+	_, err := runContext(ctx, name, args...)
+	return err
 }
 
 // programName is a command line's program as run: its first word without its
@@ -201,6 +268,12 @@ func dir(path string) string {
 	return ""
 }
 
+// ── tmux ───────────────────────────────────────────────────────────────────
+
+// tmuxTabFormat is one window per line: its id, its name, whether it is the
+// active one, and its active pane's folder.
+const tmuxTabFormat = "#{window_id}\t#{window_name}\t#{window_active}\t#{pane_current_path}"
+
 // tmuxCwd asks tmux. Each client has its own active pane, so the query
 // names the client on this terminal's tty; without one, tmux's current
 // client answers.
@@ -215,6 +288,72 @@ func tmuxCwd(ctx context.Context, t term) string {
 	}
 	return dir(strings.TrimSpace(string(out)))
 }
+
+// tmuxTabs lists the windows of the session this terminal's client is
+// attached to, plus that session's active window folder. The session is named
+// through the client's tty when there is one, so a second tmux session on the
+// node does not answer instead.
+func tmuxTabs(ctx context.Context, t term) ([]Tab, string) {
+	args := []string{"list-windows", "-F", tmuxTabFormat}
+	if tty := ttyOf(ctx, t.pid); tty != "" {
+		if sid := tmuxSessionID(ctx, tty); sid != "" {
+			args = append(args, "-t", sid)
+		}
+	}
+	out, err := runContext(ctx, "tmux", args...)
+	if err != nil {
+		return nil, ""
+	}
+	return tmuxTabsParse(out)
+}
+
+// tmuxSessionID is the session a tmux client on tty is attached to.
+func tmuxSessionID(ctx context.Context, tty string) string {
+	out, err := runContext(ctx, "tmux", "display-message", "-p", "-c", tty, "#{session_id}")
+	if err != nil {
+		return ""
+	}
+	return strings.TrimSpace(string(out))
+}
+
+// tmuxTabsParse reads tmuxTabs's listing. A line without all four fields is
+// skipped; the active window's pane folder is the focused tab's folder.
+func tmuxTabsParse(out []byte) ([]Tab, string) {
+	var tabs []Tab
+	cwd := ""
+	for _, line := range strings.Split(strings.TrimRight(string(out), "\n"), "\n") {
+		f := strings.Split(line, "\t")
+		if len(f) < 4 {
+			continue
+		}
+		active := f[2] == "1"
+		tabs = append(tabs, Tab{ID: f[0], Title: f[1], Active: active})
+		if active {
+			cwd = dir(f[3])
+		}
+	}
+	return tabs, cwd
+}
+
+func tmuxSelectTab(ctx context.Context, _ term, id string) error {
+	return runMuxer(ctx, "tmux", "select-window", "-t", id)
+}
+
+func tmuxNewTab(ctx context.Context, t term, _ string) error {
+	args := []string{"new-window"}
+	if tty := ttyOf(ctx, t.pid); tty != "" {
+		if sid := tmuxSessionID(ctx, tty); sid != "" {
+			args = append(args, "-t", sid)
+		}
+	}
+	return runMuxer(ctx, "tmux", args...)
+}
+
+func tmuxCloseTab(ctx context.Context, _ term, id string) error {
+	return runMuxer(ctx, "tmux", "kill-window", "-t", id)
+}
+
+// ── herdr ──────────────────────────────────────────────────────────────────
 
 // herdrCwd asks herdr, whose `pane current` reports the focused pane's
 // live folder.
@@ -246,6 +385,61 @@ func herdrPaneCwd(out []byte) string {
 	return dir(got.Result.Pane.Cwd)
 }
 
+// herdrTabs lists herdr's tabs and the focused pane's folder. The folder
+// comes from `pane current`, which names the focused pane's live folder
+// rather than the tab's launch folder.
+func herdrTabs(ctx context.Context, t term) ([]Tab, string) {
+	cwd := herdrCwd(ctx, t)
+	out, err := runContext(ctx, "herdr", "tab", "list")
+	if err != nil {
+		return nil, cwd
+	}
+	return herdrTabsParse(out), cwd
+}
+
+// herdrTabsParse reads `herdr tab list`: result.tabs, each with the tab's
+// opaque id, its workspace, its label, and whether it is focused.
+func herdrTabsParse(out []byte) []Tab {
+	var got struct {
+		Result struct {
+			Tabs []struct {
+				ID        string `json:"tab_id"`
+				Workspace string `json:"workspace_id"`
+				Label     string `json:"label"`
+				Focused   bool   `json:"focused"`
+			} `json:"tabs"`
+		} `json:"result"`
+	}
+	if json.Unmarshal(out, &got) != nil {
+		return nil
+	}
+	var tabs []Tab
+	for _, tb := range got.Result.Tabs {
+		tabs = append(tabs, Tab{ID: tb.ID, Title: tb.Label, Workspace: tb.Workspace, Active: tb.Focused})
+	}
+	return tabs
+}
+
+func herdrSelectTab(ctx context.Context, _ term, id string) error {
+	return runMuxer(ctx, "herdr", "tab", "focus", id)
+}
+
+// herdrNewTab creates a tab and focuses it, in the given workspace when one is
+// named (else herdr's active workspace).
+func herdrNewTab(ctx context.Context, _ term, workspace string) error {
+	args := []string{"tab", "create", "--focus"}
+	if workspace != "" {
+		args = append(args, "--workspace", workspace)
+	}
+	return runMuxer(ctx, "herdr", args...)
+}
+
+func herdrCloseTab(ctx context.Context, _ term, id string) error {
+	return runMuxer(ctx, "herdr", "tab", "close", id)
+}
+
+// ── zellij ─────────────────────────────────────────────────────────────────
+
 // zellijCwd asks zellij. The pane fields differ by version, so both
 // spellings are read; anything else leaves the process to answer.
 func zellijCwd(ctx context.Context, _ term) string {
@@ -257,27 +451,91 @@ func zellijCwd(ctx context.Context, _ term) string {
 }
 
 func zellijPaneCwd(out []byte) string {
-	var listing struct {
-		Panes []struct {
-			Focused bool   `json:"is_focused"`
-			Cwd     string `json:"pane_cwd"`
-			Cwd2    string `json:"cwd"`
-		} `json:"panes"`
-	}
-	if json.Unmarshal(out, &listing) != nil {
-		return ""
-	}
-	for _, p := range listing.Panes {
+	for _, p := range zellijPanes(out) {
 		if !p.Focused {
 			continue
 		}
 		if d := dir(p.Cwd); d != "" {
 			return d
 		}
-		return dir(p.Cwd2)
+		return dir(p.CwdAlt)
 	}
 	return ""
 }
+
+// zellijPane is one entry of `zellij action list-panes --json`.
+type zellijPane struct {
+	TabID   int    `json:"tab_id"`
+	TabName string `json:"tab_name"`
+	Focused bool   `json:"is_focused"`
+	Cwd     string `json:"pane_cwd"`
+	CwdAlt  string `json:"cwd"`
+}
+
+// zellijPanes reads `zellij action list-panes --json`. Recent zellij prints a
+// bare array; older builds wrap it in {"panes":[…]}.
+func zellijPanes(out []byte) []zellijPane {
+	var arr []zellijPane
+	if err := json.Unmarshal(out, &arr); err == nil && len(arr) > 0 {
+		return arr
+	}
+	var wrapped struct {
+		Panes []zellijPane `json:"panes"`
+	}
+	if json.Unmarshal(out, &wrapped) == nil {
+		return wrapped.Panes
+	}
+	return nil
+}
+
+// zellijTabs lists zellij's tabs — one per tab_id, in first-seen order — and
+// the focused pane's folder. Zellij tabs have no workspace, so that field
+// stays empty.
+func zellijTabs(ctx context.Context, _ term) ([]Tab, string) {
+	out, err := runContext(ctx, "zellij", "action", "list-panes", "--json")
+	if err != nil {
+		return nil, ""
+	}
+	return zellijTabsParse(zellijPanes(out))
+}
+
+func zellijTabsParse(panes []zellijPane) ([]Tab, string) {
+	var tabs []Tab
+	at := map[int]int{}
+	cwd := ""
+	for _, p := range panes {
+		i, ok := at[p.TabID]
+		if !ok {
+			tabs = append(tabs, Tab{ID: strconv.Itoa(p.TabID), Title: p.TabName})
+			i = len(tabs) - 1
+			at[p.TabID] = i
+		}
+		if !p.Focused {
+			continue
+		}
+		tabs[i].Active = true
+		if d := dir(p.Cwd); d != "" {
+			cwd = d
+		} else if d := dir(p.CwdAlt); d != "" {
+			cwd = d
+		}
+	}
+	return tabs, cwd
+}
+
+func zellijSelectTab(ctx context.Context, _ term, id string) error {
+	return runMuxer(ctx, "zellij", "action", "go-to-tab-by-id", id)
+}
+
+func zellijNewTab(ctx context.Context, _ term, _ string) error {
+	return runMuxer(ctx, "zellij", "action", "new-tab")
+}
+
+func zellijCloseTab(ctx context.Context, _ term, id string) error {
+	return runMuxer(ctx, "zellij", "action", "close-tab-by-id", id)
+}
+
+// ── rex ────────────────────────────────────────────────────────────────────
 
 // rexCwd asks rex, whose `block call process` describes the terminal's child
 // and foreground processes. The foreground process's folder is the live one;

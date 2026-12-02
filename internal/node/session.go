@@ -1,6 +1,7 @@
 package node
 
 import (
+	"context"
 	"errors"
 	"fmt"
 	"io"
@@ -50,10 +51,10 @@ type session struct {
 	agentSock string
 	agentOnce sync.Once
 
-	// ptmxMu coordinates the pty's lifetime for cwd queries: a query holds the
-	// read lock across termCwd (which reads the pty's foreground pgid), and
-	// runPty holds the write lock while it clears and closes ptmx. Kept apart
-	// from mu, which must not be held across the 3s termCwd call.
+	// ptmxMu coordinates the pty's lifetime for state queries: a query holds
+	// the read lock across termState (which reads the pty's foreground pgid),
+	// and runPty holds the write lock while it clears and closes ptmx. Kept
+	// apart from mu, which must not be held across the stateTimeout call.
 	ptmxMu sync.RWMutex
 }
 
@@ -432,8 +433,9 @@ func (s *session) runPty(cmd *exec.Cmd, p *ptyRequest) error {
 	case <-out:
 	case <-time.After(300 * time.Millisecond):
 	}
-	// Clear ptmx under mu so no later cwd query touches a closed fd, and hold
-	// ptmxMu so a query already inside termCwd finishes before the close.
+	// Clear ptmx under mu so no later state query touches a closed fd, and
+	// hold ptmxMu so a query already inside termState finishes before the
+	// close.
 	s.ptmxMu.Lock()
 	s.mu.Lock()
 	s.ptmx = nil
@@ -443,24 +445,39 @@ func (s *session) runPty(cmd *exec.Cmd, p *ptyRequest) error {
 	return err
 }
 
-// cwd is the working directory of this session's process, for the control
-// channel's "cwd" request: "" before the process starts and after it exits.
-// termCwd may run for up to 3s, so ptmxMu (not mu) is held across it to keep
-// runPty from closing the pty fd underneath.
-func (s *session) cwd() string {
-	s.ptmxMu.RLock()
-	defer s.ptmxMu.RUnlock()
+// term is what this session's process is: its PTY, the process the node
+// started there, and the --shell command, read under mu.
+func (s *session) term() term {
 	s.mu.Lock()
-	ptmx := s.ptmx
+	defer s.mu.Unlock()
 	var pid int
 	if s.cmd != nil && s.cmd.Process != nil {
 		pid = s.cmd.Process.Pid
 	}
-	s.mu.Unlock()
-	if ptmx == nil && pid == 0 {
-		return ""
-	}
-	return termCwd(term{ptmx: ptmx, pid: pid, shell: s.srv.shell})
+	return term{ptmx: s.ptmx, pid: pid, shell: s.srv.shell}
+}
+
+// state is this session's TermState, for the control channel's "state"
+// request: the status sample, the working directory, and the muxer's tabs. A
+// fresh session that has not started yet reports just the sample. termState
+// may run for up to stateTimeout, so ptmxMu (not mu) is held across it to
+// keep runPty from closing the pty fd underneath.
+func (s *session) state() TermState {
+	s.ptmxMu.RLock()
+	defer s.ptmxMu.RUnlock()
+	ctx, cancel := context.WithTimeout(context.Background(), stateTimeout)
+	defer cancel()
+	return termState(ctx, s.term())
+}
+
+// tabAction drives the tab action on this session's muxer, or fails when
+// there is none. Like state, it holds ptmxMu across the muxer query.
+func (s *session) tabAction(action, id, workspace string) error {
+	s.ptmxMu.RLock()
+	defer s.ptmxMu.RUnlock()
+	ctx, cancel := context.WithTimeout(context.Background(), stateTimeout)
+	defer cancel()
+	return muxerTabAction(ctx, s.term(), action, id, workspace)
 }
 
 // startPty runs cmd on a fresh pseudo-terminal and returns the master. It
