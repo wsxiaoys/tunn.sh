@@ -305,10 +305,9 @@ void main() {
       );
       expect(firstBubble.top - view.top, lessThan(20));
       expect(find.text('Fix the test'), findsOneWidget);
-      expect(
-        find.textContaining('Fixed in', findRichText: true),
-        findsOneWidget,
-      );
+      // Markdown: the inline code span loses its backticks.
+      expect(find.text('Fixed in foo_test.go.'), findsOneWidget);
+      expect(find.textContaining('`'), findsNothing);
       // The user bubble sits right, the assistant reply spans the width.
       final user = tester.getRect(find.byKey(conversationMessageKey('m1')));
       final assistant = tester.getRect(
@@ -1174,26 +1173,6 @@ void main() {
       expect(controller.conversation, isNull);
       expect(controller.conversationMessages, isEmpty);
       await finish(tester, workspace);
-    });
-  });
-
-  group('splitConversationProse', () {
-    test('splits fenced code and drops the language tag', () {
-      expect(
-        splitConversationProse('Before\n```go\nx := 1\n```\nAfter'),
-        const [
-          ConversationProseSegment('Before'),
-          ConversationProseSegment('x := 1', code: true),
-          ConversationProseSegment('After'),
-        ],
-      );
-    });
-
-    test('an unclosed fence runs to the end', () {
-      expect(splitConversationProse('a\n```\nb\nc'), const [
-        ConversationProseSegment('a'),
-        ConversationProseSegment('b\nc', code: true),
-      ]);
     });
   });
 }

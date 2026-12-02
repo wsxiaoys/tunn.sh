@@ -32,6 +32,7 @@ import 'package:flutter/foundation.dart';
 import 'package:flutter/material.dart';
 import 'package:flutter/services.dart';
 import 'package:flutter_secure_storage/flutter_secure_storage.dart';
+import 'package:markdown_engine_flutter/markdown_engine_flutter.dart';
 
 void main() {
   WidgetsFlutterBinding.ensureInitialized();
@@ -93,8 +94,9 @@ void main() {
   // build without the engine) the loader returns null and the Browser reports
   // itself unavailable instead of crashing.
   final socksLibrary = TunnSocksLibrary.tryLoad();
-  final TunnSocksProxy? socksProxy =
-      socksLibrary == null ? null : TunnSocksProxy(socksLibrary);
+  final TunnSocksProxy? socksProxy = socksLibrary == null
+      ? null
+      : TunnSocksProxy(socksLibrary);
 
   // The embedded dial engine, resolved once here so the foreground-resume path
   // can drop its pooled relay connections (tunn_relay_reset) without loading the
@@ -102,6 +104,9 @@ void main() {
   final dialLibrary = TunnDialLibrary.tryLoad();
 
   unawaited(themeController.load());
+  // Load the TeX math font and prime the Mermaid registry off the UI thread,
+  // so the first reply with math or a diagram does not render cold.
+  unawaited(MarkdownBuiltInRenderers.warmUp());
 
   runApp(
     TunnApp(

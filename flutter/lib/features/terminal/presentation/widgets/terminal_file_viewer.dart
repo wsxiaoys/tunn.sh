@@ -1,5 +1,6 @@
 import 'dart:convert';
 
+import 'package:conduit/core/presentation/markdown/tunn_markdown.dart';
 import 'package:conduit/core/theme/app_palette.dart';
 import 'package:conduit/features/sftp/domain/sftp_session.dart';
 import 'package:flutter/material.dart';
@@ -68,6 +69,7 @@ class TerminalFileViewer extends StatefulWidget {
     required this.brightness,
     required this.onBack,
     required this.onInsert,
+    this.onOpenLink,
     super.key,
   });
 
@@ -84,6 +86,9 @@ class TerminalFileViewer extends StatefulWidget {
   final Brightness brightness;
   final VoidCallback onBack;
   final ValueChanged<String> onInsert;
+
+  /// Opens a link tapped in a rendered document; null leaves links inert.
+  final ValueChanged<String>? onOpenLink;
 
   @override
   State<TerminalFileViewer> createState() => _TerminalFileViewerState();
@@ -362,10 +367,14 @@ class _TerminalFileViewerState extends State<TerminalFileViewer> {
           crossAxisAlignment: CrossAxisAlignment.stretch,
           children: [
             if (rendered)
-              _MarkdownView(
-                text: text,
+              TunnMarkdown(
+                data: text,
                 palette: palette,
                 brightness: brightness,
+                fontSize: 14,
+                selectable: true,
+                onOpenLink: widget.onOpenLink,
+                padding: const EdgeInsets.fromLTRB(16, 12, 16, 24),
               )
             else
               _CodeView(
@@ -653,316 +662,6 @@ class _Notice extends StatelessWidget {
         ],
       ),
     );
-  }
-}
-
-// ── Markdown: a small built-in renderer ────────────────────────────────────
-
-/// One parsed Markdown block. The renderer only understands the shapes a
-/// README uses: headings, paragraphs, lists, fenced code and quotes.
-sealed class MarkdownBlock {
-  const MarkdownBlock();
-}
-
-class MarkdownHeading extends MarkdownBlock {
-  const MarkdownHeading(this.level, this.text);
-  final int level;
-  final String text;
-}
-
-class MarkdownParagraph extends MarkdownBlock {
-  const MarkdownParagraph(this.text);
-  final String text;
-}
-
-class MarkdownListItem extends MarkdownBlock {
-  const MarkdownListItem({required this.text, required this.marker});
-  final String text;
-  final String marker;
-}
-
-class MarkdownCodeBlock extends MarkdownBlock {
-  const MarkdownCodeBlock({required this.code, required this.language});
-  final String code;
-  final String language;
-}
-
-class MarkdownQuote extends MarkdownBlock {
-  const MarkdownQuote(this.text);
-  final String text;
-}
-
-final RegExp _headingPattern = RegExp(r'^(#{1,6})\s+(.*)$');
-final RegExp _bulletPattern = RegExp(r'^[-*+]\s+(.*)$');
-final RegExp _orderedPattern = RegExp(r'^(\d+)\.\s+(.*)$');
-final RegExp _inlinePattern = RegExp(r'`([^`]*)`|\*\*([^*]+)\*\*');
-
-/// Splits Markdown source into block shapes. Fenced code wins over everything
-/// inside it, so a `#` in a code block stays code.
-List<MarkdownBlock> parseMarkdownBlocks(String source) {
-  final blocks = <MarkdownBlock>[];
-  final paragraph = StringBuffer();
-  final fence = <String>[];
-  var inFence = false;
-  var language = '';
-
-  void flushParagraph() {
-    final text = paragraph.toString().trim();
-    if (text.isNotEmpty) {
-      blocks.add(MarkdownParagraph(text));
-    }
-    paragraph.clear();
-  }
-
-  for (final raw in source.split('\n')) {
-    final line = raw.trimRight();
-    if (inFence) {
-      if (line.startsWith('```')) {
-        blocks.add(MarkdownCodeBlock(code: fence.join('\n'), language: language));
-        fence.clear();
-        inFence = false;
-      } else {
-        fence.add(raw);
-      }
-      continue;
-    }
-    if (line.startsWith('```')) {
-      flushParagraph();
-      inFence = true;
-      language = line.substring(3).trim();
-      continue;
-    }
-    if (line.isEmpty) {
-      flushParagraph();
-      continue;
-    }
-    final heading = _headingPattern.firstMatch(line);
-    if (heading != null) {
-      flushParagraph();
-      blocks.add(
-        MarkdownHeading(heading.group(1)!.length, heading.group(2)!.trim()),
-      );
-      continue;
-    }
-    if (line.startsWith('> ')) {
-      flushParagraph();
-      blocks.add(MarkdownQuote(line.substring(2).trim()));
-      continue;
-    }
-    final bullet = _bulletPattern.firstMatch(line);
-    if (bullet != null) {
-      flushParagraph();
-      blocks.add(MarkdownListItem(text: bullet.group(1)!, marker: '•'));
-      continue;
-    }
-    final ordered = _orderedPattern.firstMatch(line);
-    if (ordered != null) {
-      flushParagraph();
-      blocks.add(
-        MarkdownListItem(
-          text: ordered.group(2)!,
-          marker: '${ordered.group(1)}.',
-        ),
-      );
-      continue;
-    }
-    paragraph.write(paragraph.isEmpty ? line : ' $line');
-  }
-  if (inFence) {
-    blocks.add(MarkdownCodeBlock(code: fence.join('\n'), language: language));
-  }
-  flushParagraph();
-  return blocks;
-}
-
-/// Inline `` `code` `` and `**bold**` as spans over [base].
-List<InlineSpan> markdownInlineSpans(
-  String text, {
-  required TextStyle base,
-  required TextStyle codeStyle,
-  required TextStyle boldStyle,
-}) {
-  final spans = <InlineSpan>[];
-  var index = 0;
-  for (final match in _inlinePattern.allMatches(text)) {
-    if (match.start > index) {
-      spans.add(TextSpan(text: text.substring(index, match.start)));
-    }
-    final code = match.group(1);
-    if (code != null) {
-      spans.add(TextSpan(text: code, style: codeStyle));
-    } else {
-      spans.add(TextSpan(text: match.group(2), style: boldStyle));
-    }
-    index = match.end;
-  }
-  if (index < text.length) {
-    spans.add(TextSpan(text: text.substring(index)));
-  }
-  if (spans.isEmpty) {
-    spans.add(TextSpan(text: text));
-  }
-  return spans;
-}
-
-class _MarkdownView extends StatelessWidget {
-  const _MarkdownView({
-    required this.text,
-    required this.palette,
-    required this.brightness,
-  });
-
-  final String text;
-  final AppPalette palette;
-  final Brightness brightness;
-
-  @override
-  Widget build(BuildContext context) {
-    final foreground = palette.foregroundFor(brightness);
-    final muted = palette.mutedForegroundFor(brightness);
-    final accent = palette.accentFor(brightness);
-    final base = TextStyle(color: foreground, fontSize: 14, height: 1.45);
-    final codeStyle = TextStyle(
-      color: accent,
-      fontFamily: 'monospace',
-      fontSize: 13,
-    );
-    final boldStyle = TextStyle(
-      color: foreground,
-      fontWeight: FontWeight.w700,
-    );
-    final blocks = parseMarkdownBlocks(text);
-    return Padding(
-      padding: const EdgeInsets.fromLTRB(16, 12, 16, 24),
-      child: Column(
-        crossAxisAlignment: CrossAxisAlignment.stretch,
-        children: [
-          for (final block in blocks)
-            Padding(
-              padding: const EdgeInsets.only(bottom: 10),
-              child: _block(
-                block,
-                base: base,
-                codeStyle: codeStyle,
-                boldStyle: boldStyle,
-                muted: muted,
-                accent: accent,
-              ),
-            ),
-        ],
-      ),
-    );
-  }
-
-  Widget _block(
-    MarkdownBlock block, {
-    required TextStyle base,
-    required TextStyle codeStyle,
-    required TextStyle boldStyle,
-    required Color muted,
-    required Color accent,
-  }) {
-    switch (block) {
-      case MarkdownHeading(:final level, :final text):
-        final size = switch (level) {
-          1 => 22.0,
-          2 => 18.0,
-          3 => 15.0,
-          _ => 13.5,
-        };
-        return Text(
-          text,
-          style: base.copyWith(
-            fontSize: size,
-            fontWeight: FontWeight.w800,
-            height: 1.25,
-          ),
-        );
-      case MarkdownParagraph(:final text):
-        return Text.rich(
-          TextSpan(
-            children: markdownInlineSpans(
-              text,
-              base: base,
-              codeStyle: codeStyle,
-              boldStyle: boldStyle,
-            ),
-          ),
-          style: base,
-        );
-      case MarkdownListItem(:final text, :final marker):
-        return Row(
-          crossAxisAlignment: CrossAxisAlignment.start,
-          children: [
-            SizedBox(
-              width: 22,
-              child: Text(marker, style: base.copyWith(color: muted)),
-            ),
-            Expanded(
-              child: Text.rich(
-                TextSpan(
-                  children: markdownInlineSpans(
-                    text,
-                    base: base,
-                    codeStyle: codeStyle,
-                    boldStyle: boldStyle,
-                  ),
-                ),
-                style: base,
-              ),
-            ),
-          ],
-        );
-      case MarkdownQuote(:final text):
-        return Container(
-          padding: const EdgeInsets.fromLTRB(10, 4, 10, 4),
-          decoration: BoxDecoration(
-            border: Border(left: BorderSide(color: accent, width: 3)),
-          ),
-          child: Text.rich(
-            TextSpan(
-              children: markdownInlineSpans(
-                text,
-                base: base,
-                codeStyle: codeStyle,
-                boldStyle: boldStyle,
-              ),
-            ),
-            style: base.copyWith(color: muted, fontStyle: FontStyle.italic),
-          ),
-        );
-      case MarkdownCodeBlock(:final code, :final language):
-        return Container(
-          width: double.infinity,
-          decoration: BoxDecoration(
-            color: palette.canvasFor(brightness),
-            borderRadius: BorderRadius.circular(6),
-            border: Border.all(color: palette.hairlineFor(brightness)),
-          ),
-          padding: const EdgeInsets.fromLTRB(10, 8, 10, 8),
-          child: Column(
-            crossAxisAlignment: CrossAxisAlignment.start,
-            children: [
-              if (language.isNotEmpty)
-                Padding(
-                  padding: const EdgeInsets.only(bottom: 6),
-                  child: Text(
-                    language,
-                    style: TextStyle(
-                      color: muted,
-                      fontSize: 10.5,
-                      fontFamily: 'monospace',
-                    ),
-                  ),
-                ),
-              SingleChildScrollView(
-                scrollDirection: Axis.horizontal,
-                child: Text(code, style: _monoStyle(base.color!, 12.5)),
-              ),
-            ],
-          ),
-        );
-    }
   }
 }
 

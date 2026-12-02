@@ -27,6 +27,7 @@ Future<void> showTerminalFilesPanel({
   required TerminalSessionController session,
   required AppPalette palette,
   required Brightness brightness,
+  ValueChanged<String>? onOpenLink,
 }) {
   final wide = MediaQuery.sizeOf(context).width >= filesPanelDrawerBreakpoint;
   if (wide) {
@@ -45,6 +46,7 @@ Future<void> showTerminalFilesPanel({
             session: session,
             palette: palette,
             brightness: brightness,
+            onOpenLink: onOpenLink,
           ),
         ),
       ),
@@ -72,6 +74,7 @@ Future<void> showTerminalFilesPanel({
         palette: palette,
         brightness: brightness,
         scrollController: scrollController,
+        onOpenLink: onOpenLink,
       ),
     ),
   );
@@ -91,6 +94,7 @@ class TerminalFilesPanel extends StatefulWidget {
     required this.brightness,
     this.initialTab = TerminalFilesTab.browse,
     this.scrollController,
+    this.onOpenLink,
     super.key,
   });
 
@@ -102,6 +106,9 @@ class TerminalFilesPanel extends StatefulWidget {
   /// The sheet's own controller, so dragging the list resizes a phone sheet;
   /// null (the wide drawer) uses an internal one.
   final ScrollController? scrollController;
+
+  /// Opens a link tapped in a rendered document; null leaves links inert.
+  final ValueChanged<String>? onOpenLink;
 
   @override
   State<TerminalFilesPanel> createState() => _TerminalFilesPanelState();
@@ -467,6 +474,7 @@ class _TerminalFilesPanelState extends State<TerminalFilesPanel> {
         brightness: brightness,
         onBack: () => setState(() => _viewing = null),
         onInsert: _insertPath,
+        onOpenLink: widget.onOpenLink,
       );
     }
     return Material(
