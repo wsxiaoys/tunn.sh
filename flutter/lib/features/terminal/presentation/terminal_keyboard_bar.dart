@@ -3,6 +3,7 @@ import 'dart:async';
 import 'package:conduit/core/theme/app_palette.dart';
 import 'package:conduit/core/theme/terminal_appearance.dart';
 import 'package:conduit/features/terminal/presentation/terminal_session_controller.dart';
+import 'package:conduit/features/terminal/presentation/widgets/terminal_keycap.dart';
 import 'package:conduit/features/terminal/presentation/widgets/terminal_tab_selector.dart';
 import 'package:conduit_vt/conduit_vt.dart';
 import 'package:flutter/gestures.dart';
@@ -380,7 +381,7 @@ class _TerminalKeyboardBarState extends State<TerminalKeyboardBar> {
         final alert = controller.hasBackgroundBlockedTab;
         final tabsLabel = '$count ${count == 1 ? 'tab' : 'tabs'}';
         return _KeySurface(
-          color: _keycapColor(palette, brightness),
+          color: terminalKeycapColor(palette, brightness),
           onPressed: onOpenTabs,
           child: Tooltip(
             message: alert ? '$tabsLabel · a tab needs input' : tabsLabel,
@@ -394,7 +395,7 @@ class _TerminalKeyboardBarState extends State<TerminalKeyboardBar> {
                 height: _keyHeight,
                 constraints: const BoxConstraints(minWidth: _iconKeyMinWidth),
                 alignment: Alignment.center,
-                decoration: _keycapDecoration(palette, brightness),
+                decoration: terminalKeycapDecoration(palette, brightness),
                 child: TerminalTabBadge(
                   session: controller,
                   palette: palette,
@@ -402,7 +403,7 @@ class _TerminalKeyboardBarState extends State<TerminalKeyboardBar> {
                   foreground: palette.foregroundFor(brightness),
                   // The ring matches the keycap, not the bar canvas, so the dot
                   // cuts cleanly out of the keycap it sits on.
-                  ring: _keycapColor(palette, brightness),
+                  ring: terminalKeycapColor(palette, brightness),
                 ),
               ),
             ),
@@ -751,10 +752,10 @@ const _repeatableActions = {
   TerminalKeyboardAction.pageUp,
   TerminalKeyboardAction.pageDown,
 };
-const _keyHeight = 36.0;
-const _keyRadius = 8.0;
-const _iconKeyMinWidth = 44.0;
-const _textKeyMinWidth = 44.0;
+const _keyHeight = terminalKeyHeight;
+const _keyRadius = terminalKeyRadius;
+const _iconKeyMinWidth = terminalKeyMinWidth;
+const _textKeyMinWidth = terminalKeyMinWidth;
 
 /// A single-glyph key (`|`, `~`, `/`) is narrower than a word key, so the
 /// drawer's top row shows Esc, Tab and the symbols up to `-` beside the arrow
@@ -889,41 +890,6 @@ TerminalKey? _controlKeyFor(String? key) {
   };
 }
 
-/// The one keycap look every key shares: the key surface with a hairline edge
-/// and a one-point bottom lip. An armed modifier (or the muxer key in scroll
-/// mode) swaps to an accent edge, lip and label over a soft accent wash.
-BoxDecoration _keycapDecoration(
-  AppPalette palette,
-  Brightness brightness, {
-  bool selected = false,
-}) {
-  final accent = palette.accentFor(brightness);
-  return BoxDecoration(
-    color: _keycapColor(palette, brightness, selected: selected),
-    borderRadius: BorderRadius.circular(_keyRadius),
-    border: Border.all(
-      color: selected ? accent : palette.hairlineFor(brightness),
-    ),
-    boxShadow: [
-      BoxShadow(
-        color: selected ? accent : palette.keyEdgeFor(brightness),
-        offset: const Offset(0, 1),
-      ),
-    ],
-  );
-}
-
-Color _keycapColor(
-  AppPalette palette,
-  Brightness brightness, {
-  bool selected = false,
-}) => selected
-    ? Color.alphaBlend(
-        palette.accentFor(brightness).withValues(alpha: 0.12),
-        palette.keyActiveFor(brightness),
-      )
-    : palette.keyBackgroundFor(brightness);
-
 /// The one keycap label style: 13pt semibold, accent when [selected].
 TextStyle _keycapLabelStyle(
   AppPalette palette,
@@ -1008,7 +974,7 @@ class _Key extends StatelessWidget {
     final label = this.label ?? '';
     final labelStyle = _keycapLabelStyle(palette, brightness, enabled: enabled);
     return _KeySurface(
-      color: _keycapColor(palette, brightness),
+      color: terminalKeycapColor(palette, brightness),
       onPressed: onPressed,
       onLongPress: onLongPress,
       repeat: repeat,
@@ -1026,7 +992,7 @@ class _Key extends StatelessWidget {
           horizontal: isIconKey ? 0 : _textKeyHorizontalPadding,
         ),
         alignment: Alignment.center,
-        decoration: _keycapDecoration(palette, brightness),
+        decoration: terminalKeycapDecoration(palette, brightness),
         child: icon == null
             ? Text(
                 label,
@@ -1214,7 +1180,7 @@ class _ToggleKey extends StatelessWidget {
   @override
   Widget build(BuildContext context) {
     return _KeySurface(
-      color: _keycapColor(palette, brightness, selected: selected),
+      color: terminalKeycapColor(palette, brightness, selected: selected),
       onPressed: onPressed,
       child: AnimatedContainer(
         duration: const Duration(milliseconds: 120),
@@ -1224,7 +1190,11 @@ class _ToggleKey extends StatelessWidget {
           horizontal: _textKeyHorizontalPadding,
         ),
         alignment: Alignment.center,
-        decoration: _keycapDecoration(palette, brightness, selected: selected),
+        decoration: terminalKeycapDecoration(
+          palette,
+          brightness,
+          selected: selected,
+        ),
         child: Text(
           label,
           maxLines: 1,
@@ -1269,7 +1239,7 @@ class _MenuKey<T> extends StatelessWidget {
             horizontal: _textKeyHorizontalPadding,
           ),
           alignment: Alignment.center,
-          decoration: _keycapDecoration(palette, brightness),
+          decoration: terminalKeycapDecoration(palette, brightness),
           child: Text(label, style: _keycapLabelStyle(palette, brightness)),
         ),
       ),

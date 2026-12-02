@@ -42,6 +42,10 @@ Key conversationThinkingBodyKey(String id) =>
 /// scroll it down; further up, the reader keeps their place.
 const double _stickToBottomSlop = 96;
 
+/// Lifts the composer's 36pt `[N]` keycap off the row's bottom edge so it sits
+/// centred beside a one-line message field.
+const double _composerKeycapInset = 3.5;
+
 /// A phone-first reading view of the coding agent in the focused tab: plain
 /// `user` / `assistant` prose, collapsed thinking, the model, a blocked banner
 /// that jumps back to the terminal, and a composer that sends a prompt.
@@ -821,16 +825,21 @@ class _Composer extends StatelessWidget {
                 if (onOpenTabs != null && session.hasTabs) ...[
                   // The `[N]` tab selector sits beside the field so switching
                   // tabs is a one-handed reach in Chat view too.
-                  TerminalTabCountButton(
-                    session: session,
-                    palette: palette,
-                    brightness: brightness,
-                    onPressed: onOpenTabs!,
-                    // The composer's own surface, so the alert dot's cutout
-                    // ring matches what the badge sits on.
-                    background: palette.panelFor(brightness),
+                  // A keycap like the key bar's `[N]`; the bottom padding
+                  // centres it on a one-line field (the row aligns to the
+                  // bottom so it stays put as the field grows).
+                  Padding(
+                    padding: const EdgeInsets.only(
+                      bottom: _composerKeycapInset,
+                    ),
+                    child: TerminalTabCountButton(
+                      session: session,
+                      palette: palette,
+                      brightness: brightness,
+                      onPressed: onOpenTabs!,
+                    ),
                   ),
-                  const SizedBox(width: 2),
+                  const SizedBox(width: 6),
                 ],
                 Expanded(
                   child: TextField(

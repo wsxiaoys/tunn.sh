@@ -3,6 +3,7 @@ import 'dart:async';
 import 'package:conduit/core/theme/app_palette.dart';
 import 'package:conduit/features/terminal/domain/term_state.dart';
 import 'package:conduit/features/terminal/presentation/terminal_session_controller.dart';
+import 'package:conduit/features/terminal/presentation/widgets/terminal_keycap.dart';
 import 'package:flutter/material.dart';
 import 'package:flutter/services.dart';
 
@@ -111,8 +112,7 @@ class AgentStatusDot extends StatelessWidget {
 
 /// The `[N]` badge itself: the muxer's tab count in a rounded square, plus the
 /// coral corner dot when a background tab's agent is blocked. Shared by the
-/// header / composer chrome button and the key bar's keycap-styled `[N]`, which
-/// differ only in the surface the dot's cutout [ring] is keyed to.
+/// key bar's `[N]` keycap and the Chat composer's [TerminalTabCountButton].
 class TerminalTabBadge extends StatelessWidget {
   const TerminalTabBadge({
     required this.session,
@@ -181,8 +181,11 @@ class TerminalTabBadge extends StatelessWidget {
 }
 
 /// A mobile-browser-style tab counter: the muxer's tab count in a rounded
-/// square. Renders nothing for a plain shell or a muxer with no tabs, so it
-/// never costs a pixel when there is nothing to switch to.
+/// square, on the same keycap surface as the key bar's `[N]` (fill, hairline
+/// border, bottom lip, 36pt high, 44pt min width), so the control looks the
+/// same in Chat view as in Terminal view. Renders nothing for a plain shell or
+/// a muxer with no tabs, so it never costs a pixel when there is nothing to
+/// switch to.
 class TerminalTabCountButton extends StatelessWidget {
   const TerminalTabCountButton({
     required this.session,
@@ -190,7 +193,6 @@ class TerminalTabCountButton extends StatelessWidget {
     required this.brightness,
     required this.onPressed,
     this.color,
-    this.background,
     super.key,
   });
 
@@ -202,10 +204,6 @@ class TerminalTabCountButton extends StatelessWidget {
   /// The glyph colour; defaults to the palette foreground.
   final Color? color;
 
-  /// The surface the button sits on, used to ring the alert dot; defaults to
-  /// the palette canvas.
-  final Color? background;
-
   @override
   Widget build(BuildContext context) {
     if (!session.hasTabs) {
@@ -215,6 +213,7 @@ class TerminalTabCountButton extends StatelessWidget {
     final foreground = color ?? palette.foregroundFor(brightness);
     final alert = session.hasBackgroundBlockedTab;
     final tabsLabel = '$count ${count == 1 ? 'tab' : 'tabs'}';
+    final radius = BorderRadius.circular(terminalKeyRadius);
     return Tooltip(
       message: alert ? '$tabsLabel · a tab needs input' : tabsLabel,
       child: Semantics(
@@ -222,20 +221,33 @@ class TerminalTabCountButton extends StatelessWidget {
         label: alert
             ? 'Tabs, $count open, a tab needs input'
             : 'Tabs, $count open',
-        child: InkResponse(
+        child: ConstrainedBox(
           key: terminalTabCountButtonKey,
-          onTap: onPressed,
-          radius: 20,
-          child: SizedBox(
-            width: 40,
-            height: 40,
-            child: Center(
-              child: TerminalTabBadge(
-                session: session,
-                palette: palette,
-                brightness: brightness,
-                foreground: foreground,
-                ring: background ?? palette.canvasFor(brightness),
+          constraints: const BoxConstraints(
+            minWidth: terminalKeyMinWidth,
+            minHeight: terminalKeyHeight,
+            maxHeight: terminalKeyHeight,
+          ),
+          child: Material(
+            type: MaterialType.transparency,
+            // The keycap is painted as ink so the tap splash shows over it.
+            child: Ink(
+              decoration: terminalKeycapDecoration(palette, brightness),
+              child: InkWell(
+                onTap: onPressed,
+                borderRadius: radius,
+                child: Center(
+                  widthFactor: 1,
+                  child: TerminalTabBadge(
+                    session: session,
+                    palette: palette,
+                    brightness: brightness,
+                    foreground: foreground,
+                    // The ring matches the keycap fill, so the dot cuts
+                    // cleanly out of the keycap it sits on.
+                    ring: terminalKeycapColor(palette, brightness),
+                  ),
+                ),
               ),
             ),
           ),
