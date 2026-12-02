@@ -41,7 +41,7 @@ void main() {
   );
 
   testWidgets(
-    'collapsed, the default bar is one edge-to-edge row of pure terminal keys',
+    'collapsed, the default bar is one scrolling row of natural-width keys',
     (tester) async {
       usePhoneViewport(tester);
       final session = TrackableTerminalSession();
@@ -61,12 +61,25 @@ void main() {
           .height;
       expect(collapsedHeight, lessThan(terminalKeyboardRowHeightDefault + 10));
 
-      // Esc, Tab, ^C, Ctrl, Alt, Paste, Up, Down — in that order, laid out edge
-      // to edge on a 390pt phone with no scrolling.
-      final row = find.byKey(keyboardBarPrimaryRowKey);
-      expect(row, findsOneWidget);
-      expect(find.byType(Scrollable), findsNothing);
-      final order = [
+      // The keys keep their natural widths and the row scrolls horizontally
+      // rather than compressing them into a shared slot.
+      final strip = find.byType(Scrollable);
+      expect(strip, findsOneWidget);
+      final position = tester.state<ScrollableState>(strip).position;
+      expect(position.maxScrollExtent, greaterThan(0));
+
+      // The scrim that softens the scrolling strip into the toggle is present,
+      // and the strip sits clear of the toggle.
+      final fade = find.byKey(keyboardBarEdgeFadeKey);
+      expect(fade, findsOneWidget);
+      final toggleRect = tester.getRect(find.byKey(keyboardBarToggleKey));
+      expect(tester.getRect(fade).right, lessThanOrEqualTo(toggleRect.left));
+      expect(toggleRect.right, lessThanOrEqualTo(390));
+
+      // Esc, Tab, ^C, Ctrl, Alt, Paste, Up, Down — in that order, each
+      // reachable by scrolling right, none narrowed below its natural minimum
+      // (the text and icon keys are 44pt wide).
+      final order = <Finder>[
         find.text('Esc'),
         find.text('Tab'),
         find.text('^C'),
@@ -76,18 +89,34 @@ void main() {
         find.byIcon(Icons.keyboard_arrow_up_rounded),
         find.byIcon(Icons.keyboard_arrow_down_rounded),
       ];
-      var previousX = double.negativeInfinity;
+      var previousOffset = 0.0;
       for (final key in order) {
-        final inRow = find.descendant(of: row, matching: key);
-        expect(inRow, findsOneWidget, reason: '$key');
-        final x = tester.getCenter(inRow).dx;
-        expect(x, greaterThan(previousX), reason: '$key');
-        previousX = x;
+        await tester.scrollUntilVisible(key, 60, scrollable: strip);
+        expect(key, findsOneWidget, reason: '$key');
+        // Later keys live further right, so revealing one never scrolls back.
+        expect(
+          position.pixels,
+          greaterThanOrEqualTo(previousOffset - 0.5),
+          reason: '$key',
+        );
+        previousOffset = position.pixels;
+        final keycap = find
+            .ancestor(of: key, matching: find.byType(Container))
+            .first;
+        expect(
+          tester.getSize(keycap).width,
+          greaterThanOrEqualTo(44.0),
+          reason: '$key',
+        );
       }
-      final rowRect = tester.getRect(row);
-      final toggleRect = tester.getRect(find.byKey(keyboardBarToggleKey));
-      expect(rowRect.right, lessThanOrEqualTo(toggleRect.left));
-      expect(toggleRect.right, lessThanOrEqualTo(390));
+
+      // After scrolling right the trailing keys sit inside the strip.
+      final stripRect = tester.getRect(strip);
+      final downRect = tester.getRect(
+        find.byIcon(Icons.keyboard_arrow_down_rounded),
+      );
+      expect(downRect.left, greaterThanOrEqualTo(stripRect.left));
+      expect(downRect.right, lessThanOrEqualTo(stripRect.right));
 
       // No app tools, no muxer chords, no ^D / ^Z / ^L in the strip.
       for (final label in const ['^D', '^Z', '^L', 'Fn', 'Home', 'PgUp']) {
@@ -129,7 +158,7 @@ void main() {
     },
   );
 
-  testWidgets('a long custom layout falls back to the scrolling strip', (
+  testWidgets('a longer custom layout scrolls in the collapsed strip', (
     tester,
   ) async {
     usePhoneViewport(tester);
@@ -161,13 +190,17 @@ void main() {
       ),
     );
 
-    expect(find.byKey(keyboardBarPrimaryRowKey), findsNothing);
     expect(find.byType(Scrollable), findsOneWidget);
     final stripRect = tester.getRect(find.byType(Scrollable));
     final fade = find.byKey(keyboardBarEdgeFadeKey);
     expect(fade, findsOneWidget);
     expect(tester.getRect(fade).right, stripRect.right);
     expect(tester.getRect(fade).width, lessThanOrEqualTo(16));
+
+    // The last key stays reachable by scrolling the strip.
+    final last = find.text('k13');
+    await tester.scrollUntilVisible(last, 60, scrollable: find.byType(Scrollable));
+    expect(last, findsOneWidget);
   });
 
   testWidgets('Tab sends a tab; a long press sends Shift+Tab', (tester) async {
@@ -435,6 +468,9 @@ void main() {
     await tester.pumpWidget(buildBar(controller, focusNode));
 
     final pasteKey = find.byIcon(Icons.content_paste_rounded);
+    // The collapsed strip scrolls, so scroll it to the end before tapping Paste.
+    await tester.drag(find.byType(Scrollable), const Offset(-400, 0));
+    await tester.pumpAndSettle();
     await tester.tap(pasteKey);
     await tester.pumpAndSettle();
 

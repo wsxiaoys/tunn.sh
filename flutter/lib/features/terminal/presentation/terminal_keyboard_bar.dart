@@ -155,42 +155,18 @@ class _TerminalKeyboardBarState extends State<TerminalKeyboardBar> {
     );
   }
 
-  /// The collapsed row. When every key fits at a comfortable width it lays
-  /// them out edge to edge with no scrolling — the shipped default on a phone;
-  /// a longer custom layout falls back to the scrolling strip.
+  /// The collapsed row: one horizontally scrolling strip of keys. Every key
+  /// keeps its natural minimum width and the row scrolls when they overflow,
+  /// rather than compressing the keycaps into a shared slot.
   Widget _buildCollapsedStrip(
     BuildContext context, {
     required List<TerminalKeyboardItem> items,
     required EdgeInsets safePadding,
   }) {
-    return LayoutBuilder(
-      builder: (context, constraints) {
-        final leftPad = safePadding.left + 6;
-        final available = constraints.maxWidth - leftPad;
-        final slot = items.isEmpty ? 0.0 : available / items.length;
-        // Edge to edge only where keys must share a tight (phone) width; a
-        // roomier bar keeps natural key widths, and a longer custom layout
-        // scrolls.
-        final fits =
-            slot >= _compactKeyMinSlotWidth && slot <= _compactKeyMaxSlotWidth;
-        if (!fits) {
-          return _buildStrip(
-            context,
-            children: [for (final item in items) _buildItem(context, item)],
-            safePadding: safePadding,
-          );
-        }
-        return Padding(
-          key: keyboardBarPrimaryRowKey,
-          padding: EdgeInsets.only(left: leftPad),
-          child: Row(
-            children: [
-              for (final item in items)
-                Expanded(child: _buildItem(context, item, compact: true)),
-            ],
-          ),
-        );
-      },
+    return _buildStrip(
+      context,
+      children: [for (final item in items) _buildItem(context, item)],
+      safePadding: safePadding,
     );
   }
 
@@ -423,36 +399,26 @@ class _TerminalKeyboardBarState extends State<TerminalKeyboardBar> {
         actions.contains(action);
   }
 
-  Widget _buildItem(
-    BuildContext context,
-    TerminalKeyboardItem item, {
-    bool compact = false,
-  }) {
+  Widget _buildItem(BuildContext context, TerminalKeyboardItem item) {
     final action = item.action;
     if (item.kind == TerminalKeyboardItemKind.builtIn && action != null) {
-      return _buildAction(context, action, compact: compact);
+      return _buildAction(context, action);
     }
     return _Key(
       label: item.displayLabel,
       palette: palette,
       brightness: brightness,
-      compact: compact,
       onPressed: () => _triggerCustomItem(item),
     );
   }
 
-  Widget _buildAction(
-    BuildContext context,
-    TerminalKeyboardAction action, {
-    bool compact = false,
-  }) {
+  Widget _buildAction(BuildContext context, TerminalKeyboardAction action) {
     switch (action) {
       case TerminalKeyboardAction.control:
         return _ToggleKey(
           label: action.label,
           palette: palette,
           brightness: brightness,
-          compact: compact,
           selected: controller.keyboard.ctrl,
           onPressed: () {
             controller.keyboard.ctrl = !controller.keyboard.ctrl;
@@ -464,7 +430,6 @@ class _TerminalKeyboardBarState extends State<TerminalKeyboardBar> {
           label: action.label,
           palette: palette,
           brightness: brightness,
-          compact: compact,
           selected: controller.keyboard.alt,
           onPressed: () {
             controller.keyboard.alt = !controller.keyboard.alt;
@@ -479,7 +444,6 @@ class _TerminalKeyboardBarState extends State<TerminalKeyboardBar> {
           label: action.label,
           palette: palette,
           brightness: brightness,
-          compact: compact,
           onPressed: () => _sendKey(TerminalKey.tab),
           onLongPress: () => _sendKey(TerminalKey.tab, shift: true),
         );
@@ -492,7 +456,6 @@ class _TerminalKeyboardBarState extends State<TerminalKeyboardBar> {
           icon: icon,
           palette: palette,
           brightness: brightness,
-          compact: compact,
           repeat: true,
           onPressed: () => _sendKey(key),
         );
@@ -501,7 +464,6 @@ class _TerminalKeyboardBarState extends State<TerminalKeyboardBar> {
           icon: Icons.content_paste_rounded,
           palette: palette,
           brightness: brightness,
-          compact: compact,
           onPressed: _paste,
         );
       case TerminalKeyboardAction.functionKeys:
@@ -533,7 +495,6 @@ class _TerminalKeyboardBarState extends State<TerminalKeyboardBar> {
           label: action.label,
           palette: palette,
           brightness: brightness,
-          compact: compact,
           repeat: _repeatableActions.contains(action),
           onPressed: () => _triggerAction(action),
         );
@@ -726,19 +687,8 @@ const keyboardBarSymbolsKey = Key('keyboardBarSymbols');
 /// Identifies the scrim that softens each scrolling row into the dock.
 const keyboardBarEdgeFadeKey = Key('keyboardBarEdgeFade');
 
-/// The collapsed strip when it lays out edge to edge (no scrolling).
-const keyboardBarPrimaryRowKey = Key('keyboardBarPrimaryRow');
-
 /// The Tab key (tap Tab, long-press Shift+Tab).
 const keyboardBarTabKey = Key('keyboardBarTab');
-
-/// The narrowest slot a key may get before the collapsed strip gives up on
-/// fitting edge to edge and scrolls instead.
-const _compactKeyMinSlotWidth = 34.0;
-
-/// The widest slot the edge-to-edge strip hands out; above it every key fits
-/// at its natural width, so the bar lays them out that way instead.
-const _compactKeyMaxSlotWidth = 56.0;
 
 /// Navigation and function keys: reachable in the open drawer only, so the
 /// collapsed strip stays one phone-width row.
@@ -924,7 +874,6 @@ class _Key extends StatelessWidget {
     this.label,
     this.icon,
     this.repeat = false,
-    this.compact = false,
     this.minWidth,
     super.key,
   });
@@ -938,10 +887,6 @@ class _Key extends StatelessWidget {
   /// A non-repeating key's long-press action (Tab → Shift+Tab).
   final VoidCallback? onLongPress;
   final bool repeat;
-
-  /// Fill the slot the edge-to-edge collapsed strip hands it, instead of
-  /// keeping a comfortable minimum width.
-  final bool compact;
 
   /// Overrides the keycap's minimum width (the arrow pad's fixed columns).
   final double? minWidth;
@@ -960,17 +905,15 @@ class _Key extends StatelessWidget {
       child: Container(
         height: _keyHeight,
         constraints: BoxConstraints(
-          minWidth: compact
-              ? 0
-              : minWidth ??
-                    (isIconKey
-                        ? _iconKeyMinWidth
-                        : label.characters.length == 1
-                        ? _glyphKeyMinWidth
-                        : _textKeyMinWidth),
+          minWidth: minWidth ??
+              (isIconKey
+                  ? _iconKeyMinWidth
+                  : label.characters.length == 1
+                  ? _glyphKeyMinWidth
+                  : _textKeyMinWidth),
         ),
         padding: EdgeInsets.symmetric(
-          horizontal: isIconKey || compact ? 0 : _textKeyHorizontalPadding,
+          horizontal: isIconKey ? 0 : _textKeyHorizontalPadding,
         ),
         alignment: Alignment.center,
         decoration: _keycapDecoration(palette, brightness),
@@ -1150,7 +1093,6 @@ class _ToggleKey extends StatelessWidget {
     required this.brightness,
     required this.selected,
     required this.onPressed,
-    this.compact = false,
   });
 
   final String label;
@@ -1158,7 +1100,6 @@ class _ToggleKey extends StatelessWidget {
   final Brightness brightness;
   final bool selected;
   final VoidCallback onPressed;
-  final bool compact;
 
   @override
   Widget build(BuildContext context) {
@@ -1168,9 +1109,9 @@ class _ToggleKey extends StatelessWidget {
       child: AnimatedContainer(
         duration: const Duration(milliseconds: 120),
         height: _keyHeight,
-        constraints: BoxConstraints(minWidth: compact ? 0 : _textKeyMinWidth),
-        padding: EdgeInsets.symmetric(
-          horizontal: compact ? 0 : _textKeyHorizontalPadding,
+        constraints: const BoxConstraints(minWidth: _textKeyMinWidth),
+        padding: const EdgeInsets.symmetric(
+          horizontal: _textKeyHorizontalPadding,
         ),
         alignment: Alignment.center,
         decoration: _keycapDecoration(palette, brightness, selected: selected),
