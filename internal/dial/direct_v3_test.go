@@ -30,6 +30,11 @@ type simV3 struct {
 	tr   *quic.Transport
 	ln   *quic.Listener
 	once func()
+	// acceptTimeout bounds how long an accepted connection may take to open its
+	// first stream before the sim closes it: the real node's handleQUIC3 waits
+	// only its directPrefaceTimeout for the first stream and then hangs up, so a
+	// rung-3 session that stays silent (its stream open is local) is torn down.
+	acceptTimeout time.Duration
 }
 
 func hasALPN3(protos []string) bool {
@@ -43,7 +48,9 @@ func hasALPN3(protos []string) bool {
 
 // startSimV3 starts the stand-in node over a socket that delays each outgoing
 // datagram by d (so a test link has RTT ≈ 2*d when the caller is wrapped too).
-func startSimV3(t *testing.T, key ed25519.PrivateKey, token string, enableV3 bool, d time.Duration, backend, diagBackend func(net.Conn)) *simV3 {
+// acceptTimeout is how long the sim waits for a connection's first stream
+// before closing it, mirroring the real node's directPrefaceTimeout.
+func startSimV3(t *testing.T, key ed25519.PrivateKey, token string, enableV3 bool, d, acceptTimeout time.Duration, backend, diagBackend func(net.Conn)) *simV3 {
 	t.Helper()
 	real, err := net.ListenUDP("udp", &net.UDPAddr{IP: net.IPv4(127, 0, 0, 1)})
 	if err != nil {
@@ -75,7 +82,7 @@ func startSimV3(t *testing.T, key ed25519.PrivateKey, token string, enableV3 boo
 	if err != nil {
 		t.Fatal(err)
 	}
-	s := &simV3{port: real.LocalAddr().(*net.UDPAddr).Port, pc: pc, tr: tr, ln: ln}
+	s := &simV3{port: real.LocalAddr().(*net.UDPAddr).Port, pc: pc, tr: tr, ln: ln, acceptTimeout: acceptTimeout}
 	var once bool
 	s.once = func() {
 		if once {
@@ -98,7 +105,11 @@ func (s *simV3) accept(token string, backend, diagBackend func(net.Conn)) {
 			return
 		}
 		go func(conn *quic.Conn) {
-			ctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
+			// Mirror the node: the connection is torn down when the handler
+			// returns, so a connection that never opens its first stream within
+			// acceptTimeout is closed with application error 0.
+			defer func() { _ = conn.CloseWithError(0, "") }()
+			ctx, cancel := context.WithTimeout(context.Background(), s.acceptTimeout)
 			defer cancel()
 			st, err := conn.AcceptStream(ctx)
 			if err != nil {
@@ -222,7 +233,7 @@ func TestProbeQUICRung3ConnectsInOneRTT(t *testing.T) {
 	cand := proto.Candidate{Type: "srflx", Host: "127.0.0.1"}
 
 	t.Run("rung3", func(t *testing.T) {
-		sim := startSimV3(t, key, "tok-v3", true, d, echoBackend, nil)
+		sim := startSimV3(t, key, "tok-v3", true, d, 5*time.Second, echoBackend, nil)
 		cand.Port = sim.port
 		r := newProbeRunner(t, d)
 		w, connect := probeOnce(t, r, cand, "direct", "tok-v3", pinTLSDirect(pub, "tok-v3", 0))
@@ -247,7 +258,7 @@ func TestProbeQUICRung3ConnectsInOneRTT(t *testing.T) {
 	})
 
 	t.Run("rung2fallback", func(t *testing.T) {
-		sim := startSimV3(t, key, "tok-v2", false, d, echoBackend, nil)
+		sim := startSimV3(t, key, "tok-v2", false, d, 5*time.Second, echoBackend, nil)
 		cand.Port = sim.port
 		r := newProbeRunner(t, d)
 		w, connect := probeOnce(t, r, cand, "direct", "tok-v2", pinTLSDirect(pub, "tok-v2", 0))
@@ -274,7 +285,7 @@ func TestProbeQUICRung3ConnectsInOneRTT(t *testing.T) {
 func TestProbeQUICRung3RejectsBadToken(t *testing.T) {
 	key := testHostKey(t)
 	pub := key.Public().(ed25519.PublicKey)
-	sim := startSimV3(t, key, "the-token", true, 0, echoBackend, nil)
+	sim := startSimV3(t, key, "the-token", true, 0, 5*time.Second, echoBackend, nil)
 	r := newProbeRunner(t, 0)
 
 	ch := make(chan *winner, 1)
@@ -333,7 +344,7 @@ func TestDialCandidateRung3(t *testing.T) {
 		{"rung2fallback", false},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
-			sim := startSimV3(t, key, tok, tc.enableV3, 0, echoBackend, diagBackend)
+			sim := startSimV3(t, key, tok, tc.enableV3, 0, 5*time.Second, echoBackend, diagBackend)
 			p := pingRunner(t)
 			ctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
 			defer cancel()
