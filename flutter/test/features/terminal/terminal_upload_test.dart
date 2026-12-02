@@ -7,10 +7,10 @@ import 'package:conduit/features/sftp/domain/sftp_entry.dart';
 import 'package:conduit/features/sftp/domain/sftp_upload_file.dart'
     show SftpUploadFile;
 import 'package:conduit/features/sftp/domain/upload_manifest.dart';
+import 'package:conduit/features/terminal/presentation/terminal_keyboard_bar.dart';
 import 'package:conduit/features/terminal/presentation/terminal_page.dart';
 import 'package:conduit/features/terminal/presentation/terminal_upload_controller.dart';
 import 'package:conduit/features/terminal/presentation/terminal_workspace_controller.dart';
-import 'package:conduit/features/terminal/presentation/widgets/terminal_tools_menu.dart';
 import 'package:conduit/features/terminal/presentation/widgets/terminal_upload_sheet.dart';
 import 'package:flutter/material.dart';
 import 'package:flutter_test/flutter_test.dart';
@@ -393,9 +393,17 @@ void main() {
         ),
       );
       await tester.pump();
-      await tester.tap(find.byKey(terminalToolsMenuKey));
-      await tester.pumpAndSettle();
-
+      // The Upload keycap sits in the scrolling key bar, beside Paste.
+      await tester.scrollUntilVisible(
+        find.byIcon(Icons.upload_file_rounded),
+        80,
+        scrollable: find
+            .descendant(
+              of: find.byType(TerminalKeyboardBar),
+              matching: find.byType(Scrollable),
+            )
+            .first,
+      );
       await tester.tap(find.byIcon(Icons.upload_file_rounded));
       await tester.pump();
       await tester.pump(const Duration(milliseconds: 350));
@@ -454,9 +462,16 @@ void main() {
         ),
       );
       await tester.pump();
-      await tester.tap(find.byKey(terminalToolsMenuKey));
-      await tester.pumpAndSettle();
-
+      await tester.scrollUntilVisible(
+        find.byIcon(Icons.upload_file_rounded),
+        80,
+        scrollable: find
+            .descendant(
+              of: find.byType(TerminalKeyboardBar),
+              matching: find.byType(Scrollable),
+            )
+            .first,
+      );
       await tester.tap(find.byIcon(Icons.upload_file_rounded));
       await tester.pump();
       await tester.pump(const Duration(milliseconds: 350));

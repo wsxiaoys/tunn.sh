@@ -139,6 +139,49 @@ void main() {
       await finish(tester, workspace);
     });
 
+    testWidgets('the chat-state icon is nudged down to sit optically centred', (
+      tester,
+    ) async {
+      final session = _ChatSession()
+        ..harness = 'claude'
+        ..conversation = [_m1, _m2];
+      final (workspace, _) = await pumpPage(tester, session);
+
+      final toggle = find.byKey(terminalChatToggleKey);
+      expect(find.byTooltip('Chat'), findsOneWidget);
+      final bubble = find.descendant(
+        of: toggle,
+        matching: find.byIcon(Icons.chat_bubble_outline_rounded),
+      );
+      expect(bubble, findsOneWidget);
+      // The bubble glyph is drawn ~2px below the button's centre, so its optical
+      // mass lines up with the box-shaped actions beside it (the terminal glyph
+      // is already centred).
+      expect(
+        tester.getRect(bubble).center.dy - tester.getRect(toggle).center.dy,
+        closeTo(2, 0.01),
+      );
+
+      // The header no longer spends one of its actions on a tools menu.
+      expect(find.byIcon(Icons.more_horiz_rounded), findsNothing);
+      expect(find.byTooltip('Tools'), findsNothing);
+
+      // Switching to the Chat view swaps in the terminal glyph, unoffset.
+      await openChat(tester);
+      final terminalGlyph = find.descendant(
+        of: toggle,
+        matching: find.byIcon(Icons.terminal_rounded),
+      );
+      expect(terminalGlyph, findsOneWidget);
+      expect(
+        tester.getRect(terminalGlyph).center.dy -
+            tester.getRect(toggle).center.dy,
+        closeTo(0, 0.01),
+      );
+
+      await finish(tester, workspace);
+    });
+
     testWidgets('follows the focused tab on a muxer', (tester) async {
       final session = _ChatSession()
         ..muxer = 'herdr'

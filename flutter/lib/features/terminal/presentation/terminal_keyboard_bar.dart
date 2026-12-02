@@ -10,9 +10,9 @@ import 'package:flutter/gestures.dart';
 import 'package:flutter/material.dart';
 import 'package:flutter/services.dart';
 
-/// The terminal's key bar: pure terminal keys. App-level tools (upload) live
-/// in the header's tools menu, and the muxer's tabs in the `[N]` tab selector,
-/// so nothing here blind-fires muxer chords.
+/// The terminal's key bar: the terminal's keys plus the app-level Upload key.
+/// The muxer's tabs live in the `[N]` tab selector, so nothing here
+/// blind-fires muxer chords.
 class TerminalKeyboardBar extends StatefulWidget {
   const TerminalKeyboardBar({
     required this.controller,
@@ -24,6 +24,7 @@ class TerminalKeyboardBar extends StatefulWidget {
     this.keyboardUp = false,
     this.onOpenTabs,
     this.onDismissKeyboard,
+    this.onUpload,
     super.key,
   });
 
@@ -48,6 +49,10 @@ class TerminalKeyboardBar extends StatefulWidget {
   /// Hides the soft keyboard; null hides the dismiss button.
   final VoidCallback? onDismissKeyboard;
 
+  /// Starts the phone-file upload flow for the active session; null hides the
+  /// Upload key.
+  final VoidCallback? onUpload;
+
   @override
   State<TerminalKeyboardBar> createState() => _TerminalKeyboardBarState();
 }
@@ -66,6 +71,7 @@ class _TerminalKeyboardBarState extends State<TerminalKeyboardBar> {
   bool get keyboardUp => widget.keyboardUp;
   VoidCallback? get onOpenTabs => widget.onOpenTabs;
   VoidCallback? get onDismissKeyboard => widget.onDismissKeyboard;
+  VoidCallback? get onUpload => widget.onUpload;
 
   /// The dismiss-soft-keyboard button shows only while the keyboard is up, so
   /// the collapsed drawer toggle keeps its right-edge anchor when it is down.
@@ -460,10 +466,15 @@ class _TerminalKeyboardBarState extends State<TerminalKeyboardBar> {
     for (final row in rows) {
       for (final item in row.items) {
         final action = item.action;
-        if (item.kind == TerminalKeyboardItemKind.builtIn &&
-            action != null &&
-            !seen.add(action)) {
-          continue;
+        if (item.kind == TerminalKeyboardItemKind.builtIn && action != null) {
+          // The Upload key drives an app-level action rather than a terminal
+          // key, so it renders only while the page supplies the callback.
+          if (action == TerminalKeyboardAction.upload && onUpload == null) {
+            continue;
+          }
+          if (!seen.add(action)) {
+            continue;
+          }
         }
         items.add(item);
       }
@@ -574,6 +585,13 @@ class _TerminalKeyboardBarState extends State<TerminalKeyboardBar> {
           brightness: brightness,
           onPressed: _paste,
         );
+      case TerminalKeyboardAction.upload:
+        return _Key(
+          icon: Icons.upload_file_rounded,
+          palette: palette,
+          brightness: brightness,
+          onPressed: onUpload == null ? null : () => onUpload!(),
+        );
       case TerminalKeyboardAction.functionKeys:
         return _MenuKey<TerminalKey>(
           label: 'Fn',
@@ -664,6 +682,7 @@ class _TerminalKeyboardBarState extends State<TerminalKeyboardBar> {
       case TerminalKeyboardAction.arrowLeft:
       case TerminalKeyboardAction.arrowRight:
       case TerminalKeyboardAction.paste:
+      case TerminalKeyboardAction.upload:
       case TerminalKeyboardAction.functionKeys:
         break;
     }

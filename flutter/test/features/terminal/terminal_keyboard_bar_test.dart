@@ -22,6 +22,7 @@ void main() {
     bool keyboardUp = false,
     VoidCallback? onDismissKeyboard,
     VoidCallback? onOpenTabs,
+    VoidCallback? onUpload,
   }) {
     return MaterialApp(
       home: Scaffold(
@@ -34,6 +35,7 @@ void main() {
           keyboardUp: keyboardUp,
           onDismissKeyboard: onDismissKeyboard,
           onOpenTabs: onOpenTabs,
+          onUpload: onUpload,
         ),
       ),
     );
@@ -63,7 +65,9 @@ void main() {
       final focusNode = FocusNode();
       addTearDown(focusNode.dispose);
 
-      await tester.pumpWidget(buildBar(controller, focusNode));
+      await tester.pumpWidget(
+        buildBar(controller, focusNode, onUpload: () {}),
+      );
 
       // One row tall.
       final collapsedHeight = tester
@@ -86,7 +90,7 @@ void main() {
       expect(tester.getRect(fade).right, lessThanOrEqualTo(toggleRect.left));
       expect(toggleRect.right, lessThanOrEqualTo(390));
 
-      // Esc, Tab, ^C, Ctrl, Alt, Paste, Up, Down — in that order, each
+      // Esc, Tab, ^C, Ctrl, Alt, Paste, Upload, Up, Down — in that order, each
       // reachable by scrolling right, none narrowed below its natural minimum
       // (the text and icon keys are 44pt wide).
       final order = <Finder>[
@@ -96,6 +100,7 @@ void main() {
         find.text('Ctrl'),
         find.text('Alt'),
         find.byIcon(Icons.content_paste_rounded),
+        find.byIcon(Icons.upload_file_rounded),
         find.byIcon(Icons.keyboard_arrow_up_rounded),
         find.byIcon(Icons.keyboard_arrow_down_rounded),
       ];
@@ -128,12 +133,12 @@ void main() {
       expect(downRect.left, greaterThanOrEqualTo(stripRect.left));
       expect(downRect.right, lessThanOrEqualTo(stripRect.right));
 
-      // No app tools, no muxer chords, no ^D / ^Z / ^L in the strip.
+      // No muxer chords and no ^D / ^Z / ^L in the strip, and none of the
+      // removed app tools (Upload is present, the rest are gone).
       for (final label in const ['^D', '^Z', '^L', 'Fn', 'Home', 'PgUp']) {
         expect(find.text(label), findsNothing, reason: label);
       }
       for (final icon in const [
-        Icons.upload_file_rounded,
         Icons.fullscreen_rounded,
         Icons.snippet_folder_rounded,
         Icons.keyboard_arrow_left_rounded,
@@ -167,6 +172,72 @@ void main() {
       );
     },
   );
+
+  testWidgets('Upload sits right of Paste and fires its callback', (
+    tester,
+  ) async {
+    usePhoneViewport(tester);
+    final controller = TerminalSessionController(
+      host: buildHost('ovis-upload'),
+      repository: ImmediateTerminalRepository(TrackableTerminalSession()),
+    );
+    addTearDown(controller.dispose);
+    final focusNode = FocusNode();
+    addTearDown(focusNode.dispose);
+    var uploads = 0;
+
+    await tester.pumpWidget(
+      buildBar(controller, focusNode, onUpload: () => uploads += 1),
+    );
+
+    // The strip scrolls, so bring the Paste / Upload pair fully into view.
+    await tester.drag(find.byType(Scrollable), const Offset(-160, 0));
+    await tester.pumpAndSettle();
+
+    final paste = find.byIcon(Icons.content_paste_rounded);
+    final upload = find.byIcon(Icons.upload_file_rounded);
+    expect(paste, findsOneWidget);
+    expect(upload, findsOneWidget);
+    // Upload is an icon key, so it keeps the 44pt icon-key minimum width and
+    // sits immediately to the right of Paste.
+    expect(
+      tester.getRect(upload).left,
+      greaterThanOrEqualTo(tester.getRect(paste).right),
+    );
+    final keycap = find
+        .ancestor(of: upload, matching: find.byType(Container))
+        .first;
+    expect(tester.getSize(keycap).width, greaterThanOrEqualTo(44.0));
+
+    await tester.tap(upload);
+    await tester.pump();
+    expect(uploads, 1);
+  });
+
+  testWidgets('no Upload keycap renders without an onUpload callback', (
+    tester,
+  ) async {
+    usePhoneViewport(tester);
+    final controller = TerminalSessionController(
+      host: buildHost('ovis-upload-none'),
+      repository: ImmediateTerminalRepository(TrackableTerminalSession()),
+    );
+    addTearDown(controller.dispose);
+    final focusNode = FocusNode();
+    addTearDown(focusNode.dispose);
+
+    await tester.pumpWidget(buildBar(controller, focusNode));
+
+    await tester.drag(find.byType(Scrollable), const Offset(-160, 0));
+    await tester.pumpAndSettle();
+
+    // The bar drops the Upload key entirely, and the strip still runs
+    // Paste → Up / Down.
+    expect(find.byIcon(Icons.upload_file_rounded), findsNothing);
+    expect(find.byIcon(Icons.content_paste_rounded), findsOneWidget);
+    expect(find.byIcon(Icons.keyboard_arrow_up_rounded), findsOneWidget);
+    expect(find.byIcon(Icons.keyboard_arrow_down_rounded), findsOneWidget);
+  });
 
   testWidgets('a longer custom layout scrolls in the collapsed strip', (
     tester,

@@ -197,10 +197,97 @@ func peerRelayLateralWins(candRTT, curRTT time.Duration) bool {
 // It runs unconditionally — the loop decides what to do from the live path tier
 // — and TUNN_UPGRADE=false disables it.
 func (r *runner) startUpgrade(ctx context.Context, cl *resume.Client) {
+	r.startUpgradeWithCarry(ctx, cl, nil)
+}
+
+func (r *runner) startUpgradeWithCarry(ctx context.Context, cl *resume.Client, carry <-chan *winner) {
 	if !env.Bool("TUNN_UPGRADE", true) {
+		if carry != nil {
+			go func() {
+				for dw := range carry {
+					if dw != nil {
+						_ = dw.rw.Close()
+					}
+				}
+			}()
+		}
 		return
 	}
-	go r.upgradeLoop(ctx, cl)
+	go func() {
+		if carry != nil {
+			r.carryoverSwap(ctx, cl, carry)
+		}
+		r.upgradeLoop(ctx, cl)
+	}()
+}
+
+// carryoverSwap promotes a Relay-First session from the relay to the settled
+// winner of the initial, still-in-flight direct-wan attempt (see relayfirst.go)
+// — no second punch and no wait for the upgrade loop's delay. carry yields at
+// most one winner; when the channel closes with none (the node could not be
+// punched, or the attempt lost), the normal upgrade loop takes over on its own
+// schedule. The session's live RTT is the relay's 1-RTT PING/PONG sample, the
+// same base the upgrade loop compares candidates against.
+func (r *runner) carryoverSwap(ctx context.Context, cl *resume.Client, carry <-chan *winner) {
+	// Wait until the resume session has finished its initial OPEN/OK handshake
+	// on the relay; before Ready() there is no live transport to swap.
+	select {
+	case <-cl.Ready():
+	case <-ctx.Done():
+		select {
+		case dw := <-carry:
+			if dw != nil {
+				_ = dw.rw.Close()
+			}
+		default:
+		}
+		return
+	}
+	// Let initial SSH key exchange and auth finish uninterrupted on the relay
+	// before swapping in the already-connected direct-wan transport. Capture
+	// the ready deadline once so a direct-wan winner that arrived early waits
+	// out the remaining window rather than freezing mid-SSH-auth.
+	swapAt := time.Now().Add(r.carryoverSwapDelay())
+	for {
+		select {
+		case <-ctx.Done():
+			return
+		case dw, ok := <-carry:
+			if !ok {
+				return
+			}
+			if dw == nil {
+				continue
+			}
+			if wait := time.Until(swapAt); wait > 0 {
+				t := time.NewTimer(wait)
+				select {
+				case <-t.C:
+				case <-ctx.Done():
+					t.Stop()
+					_ = dw.rw.Close()
+					return
+				}
+			}
+			// Compare against any live RTT sample already observed on the relay
+			// without issuing an extra blocking SampleRTT round-trip during
+			// startup; when !haveCur, acceptUpgrade prefers the direct path.
+			curRTT, haveCur := cl.LastRTT()
+			if !acceptUpgrade(dw.kind, dw.rtt, curRTT, haveCur) {
+				r.dbg("carryover: rejected %s (cand=%s vs current=%s)", dw.kind, dw.rtt, curRTT)
+				_ = dw.rw.Close()
+				continue
+			}
+			if err := cl.SwapTransport(ctx, newTransportConn(dw.rw)); err != nil {
+				r.dbg("carryover: swap to %s failed: %v", dw.kind, err)
+				continue
+			}
+			r.setPathTier(tierForKind(dw.kind))
+			r.dbg("resume: upgraded to direct-wan (carryover)")
+			r.reportRoute(dw)
+			return
+		}
+	}
 }
 
 // upgradeLoop keeps the session on the best reachable path. It probes upward

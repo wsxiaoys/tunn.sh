@@ -80,7 +80,7 @@ func (r *runner) run(ctx context.Context) error {
 			r.dbg("%s link (early punch)", w.kind)
 			r.reportRoute(w)
 			r.guardEarly0RTT(ctx, w)
-			return r.pipeResume(ctx, w)
+			return r.pipeResume(ctx, w, nil)
 		}
 		if r.awaitEarly0RTT(ctx, w) {
 			r.dbg("%s link (early punch)", w.kind)
@@ -89,13 +89,27 @@ func (r *runner) run(ctx context.Context) error {
 		}
 	}
 
-	w, err := r.race(ctx, p)
-	if err != nil {
-		return err
+	var (
+		w     *winner
+		carry <-chan *winner
+	)
+	if r.relayFirstEnabled() {
+		var err error
+		w, carry, err = r.relayFirstRace(ctx, p)
+		if err != nil {
+			return err
+		}
+		r.dbg("%s link (relay-first)", w.kind)
+	} else {
+		var err error
+		w, err = r.race(ctx, p)
+		if err != nil {
+			return err
+		}
+		r.dbg("%s link", w.kind)
 	}
-	r.dbg("%s link", w.kind)
 	if r.resumeMode {
-		return r.pipeResume(ctx, w)
+		return r.pipeResume(ctx, w, carry)
 	}
 	return r.pipe(w)
 }

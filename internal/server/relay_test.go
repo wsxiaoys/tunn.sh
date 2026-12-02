@@ -5,7 +5,9 @@ import (
 	"encoding/json"
 	"io"
 	"net"
+	"runtime"
 	"strings"
+	"sync"
 	"testing"
 	"time"
 
@@ -50,9 +52,31 @@ func relayHello(port int) proto.Msg {
 		Candidates: []proto.Candidate{{Type: "srflx", Host: "203.0.113.7", Port: port}}}
 }
 
+// relayNodeAck is what a fake relay node does after reading a RelayControl:
+// answer OK, refuse, or stay silent (so the server's relayTimeout must bound
+// the exchange).
+type relayNodeAck int
+
+const (
+	relayAckOK relayNodeAck = iota
+	relayAckRefuse
+	relayAckSilent
+)
+
 // serveRelayNode answers every StreamRelay with RelayControlResp{OK:true} and
 // reports each RelayControl it read on ctrls (dropped when nil).
 func serveRelayNode(sess *yamux.Session, ctrls chan<- proto.RelayControl) {
+	serveRelayNodeHook(sess, ctrls, nil)
+}
+
+// serveRelayNodeHook answers every StreamRelay on sess. For each control it
+// reports the control on ctrls (dropped when nil), calls hook (nil answers OK)
+// to decide the reply, then writes it — except relayAckSilent, which leaves the
+// stream unanswered so the server has to time it out. A hook may block, which
+// delays that stream's ack; tests use it to prove signaling concurrency, that
+// the offer does not wait on B, and that a ready relay is not stalled by a slow
+// one.
+func serveRelayNodeHook(sess *yamux.Session, ctrls chan<- proto.RelayControl, hook func(proto.RelayControl) relayNodeAck) {
 	go func() {
 		for {
 			st, err := sess.AcceptStream()
@@ -75,10 +99,36 @@ func serveRelayNode(sess *yamux.Session, ctrls chan<- proto.RelayControl) {
 				default:
 				}
 			}
-			_ = proto.WriteRelayLine(st, proto.RelayControlResp{OK: true})
-			st.Close()
+			// Answer on its own goroutine, so a delaying hook never stalls the
+			// accept loop while a test keeps one node's peer pending.
+			go func(st *yamux.Stream, c proto.RelayControl) {
+				ack := relayAckOK
+				if hook != nil {
+					ack = hook(c)
+				}
+				switch ack {
+				case relayAckRefuse:
+					_ = proto.WriteRelayLine(st, proto.RelayControlResp{OK: false, Error: "relay busy"})
+					st.Close()
+				case relayAckSilent:
+					// Leave the stream open; the server's relayTimeout must close it.
+				default:
+					_ = proto.WriteRelayLine(st, proto.RelayControlResp{OK: true})
+					st.Close()
+				}
+			}(st, c)
 		}
 	}()
+}
+
+// ackAfter answers a RelayControl OK after d, so the server's setup of that peer
+// stays pending for d — long enough for setupRelays to return early in a
+// fast-return test, yet bounded so the setup goroutine always finishes.
+func ackAfter(d time.Duration) func(proto.RelayControl) relayNodeAck {
+	return func(proto.RelayControl) relayNodeAck {
+		time.Sleep(d)
+		return relayAckOK
+	}
 }
 
 // readRelayResp decodes the one JSON line the caller captured.
@@ -281,4 +331,250 @@ func TestCmdRelayTimeoutCleanup(t *testing.T) {
 	case <-time.After(time.Second):
 		t.Fatal("the node's relay stream was not torn down on timeout")
 	}
+}
+
+// relayPairServer builds a local-mesh server with one "gpu" target node and one
+// relay node per name, all connected, and waits until they are online. It
+// returns the admin key, the target's yamux session, and the relay sessions by
+// name.
+func relayPairServer(t *testing.T, relayNames ...string) (s *Server, session *yamux.Session, adminPK ssh.PublicKey, relays map[string]*yamux.Session) {
+	t.Helper()
+	s, room, adminPK := punchServer(t)
+	targetKey := testKey(t)
+	if _, err := s.Mesh.AddMember(room, targetKey, "gpu", store.Access{Node: true}); err != nil {
+		t.Fatal(err)
+	}
+	target, _ := connectNodeTunnel(t, s, targetKey, relayHello(40001))
+	relays = make(map[string]*yamux.Session, len(relayNames))
+	port := 40002
+	for _, name := range relayNames {
+		key := testKey(t)
+		if _, err := s.Mesh.AddMember(room, key, name, store.Access{Node: true}); err != nil {
+			t.Fatal(err)
+		}
+		sess, _ := connectNodeTunnel(t, s, key, relayHello(port))
+		relays[name] = sess
+		port++
+	}
+	waitFor(t, "nodes online", func() bool { return len(s.Mesh.Online(room)) == 1+len(relayNames) })
+	return s, target, adminPK, relays
+}
+
+// TestRelaySignalsTargetConcurrently proves R and B are signaled at the same
+// time: B receives its RelayControl while R is still holding its ack, so serial
+// signaling (B only after R answers) could never deliver B's control here.
+func TestRelaySignalsTargetConcurrently(t *testing.T) {
+	s, sessB, adminPK, relays := relayPairServer(t, "relay")
+
+	rGot, bGot := make(chan struct{}, 1), make(chan struct{}, 1)
+	rRelease := make(chan struct{})
+	var once sync.Once
+	release := func() { once.Do(func() { close(rRelease) }) }
+	defer release()
+	serveRelayNodeHook(relays["relay"], nil, func(c proto.RelayControl) relayNodeAck {
+		if c.Role == "relay" {
+			rGot <- struct{}{}
+			<-rRelease
+		}
+		return relayAckOK
+	})
+	serveRelayNodeHook(sessB, nil, func(c proto.RelayControl) relayNodeAck {
+		if c.Role == "target" {
+			bGot <- struct{}{}
+		}
+		return relayAckOK
+	})
+
+	caller := &relaySession{pk: adminPK, addr: relayAddr("198.51.100.5:50000")}
+	if err := proto.WriteRelayLine(&caller.in, proto.RelayReq{Version: 1}); err != nil {
+		t.Fatal(err)
+	}
+	done := make(chan int, 1)
+	go func() { done <- s.cmdRelay(caller, []string{"gpu"}) }()
+
+	select {
+	case <-rGot:
+	case <-time.After(2 * time.Second):
+		t.Fatal("relay R was never signaled")
+	}
+	select {
+	case <-bGot:
+	case <-time.After(2 * time.Second):
+		t.Fatal("target B was not signaled until R answered: signaling is serial, not concurrent")
+	}
+	release()
+	select {
+	case code := <-done:
+		if code != 0 {
+			t.Fatalf("cmdRelay = %d, stderr %s", code, caller.err.String())
+		}
+	case <-time.After(2 * time.Second):
+		t.Fatal("cmdRelay did not return after R answered")
+	}
+}
+
+// TestRelayReturnsOfferBeforeTargetAck proves the offer does not wait on B: R
+// answers at once, B keeps its ack, and cmdRelay still returns the offer.
+func TestRelayReturnsOfferBeforeTargetAck(t *testing.T) {
+	s, sessB, adminPK, relays := relayPairServer(t, "relay")
+	serveRelayNode(relays["relay"], nil) // R answers at once
+
+	bGot := make(chan struct{}, 1)
+	bRelease := make(chan struct{})
+	var once sync.Once
+	release := func() { once.Do(func() { close(bRelease) }) }
+	defer release()
+	serveRelayNodeHook(sessB, nil, func(c proto.RelayControl) relayNodeAck {
+		if c.Role == "target" {
+			bGot <- struct{}{}
+			<-bRelease
+		}
+		return relayAckOK
+	})
+
+	caller := &relaySession{pk: adminPK, addr: relayAddr("198.51.100.5:50000")}
+	if err := proto.WriteRelayLine(&caller.in, proto.RelayReq{Version: 1}); err != nil {
+		t.Fatal(err)
+	}
+	start := time.Now()
+	if code := s.cmdRelay(caller, []string{"gpu"}); code != 0 {
+		t.Fatalf("cmdRelay = %d, stderr %s", code, caller.err.String())
+	}
+	elapsed := time.Since(start)
+	resp := readRelayResp(t, caller)
+	if !resp.OK || len(resp.Relays) != 1 || resp.Relays[0].Name != "relay" {
+		t.Fatalf("RelayResp = %+v", resp)
+	}
+	select {
+	case <-bGot:
+	case <-time.After(2 * time.Second):
+		t.Fatal("target B was never signaled")
+	}
+	// B is still holding its ack (bRelease is not closed), so the offer came
+	// back without it.
+	if elapsed > 500*time.Millisecond {
+		t.Fatalf("cmdRelay took %v; the offer waited on B's ack", elapsed)
+	}
+}
+
+// TestSetupRelaysReturnsAfterFirstOffer proves a ready relay is not stalled by
+// a silent second candidate: the response comes back near the merge window, not
+// after relayTimeout.
+func TestSetupRelaysReturnsAfterFirstOffer(t *testing.T) {
+	old := relayMergeWindow
+	relayMergeWindow = 40 * time.Millisecond
+	defer func() { relayMergeWindow = old }()
+
+	s, sessB, adminPK, relays := relayPairServer(t, "relay-fast", "relay-slow")
+	serveRelayNode(sessB, nil)
+	serveRelayNode(relays["relay-fast"], nil)
+
+	slowRelease := make(chan struct{})
+	var once sync.Once
+	release := func() { once.Do(func() { close(slowRelease) }) }
+	defer release()
+	serveRelayNodeHook(relays["relay-slow"], nil, func(c proto.RelayControl) relayNodeAck {
+		if c.Role == "relay" {
+			<-slowRelease
+		}
+		return relayAckOK
+	})
+
+	caller := &relaySession{pk: adminPK, addr: relayAddr("198.51.100.5:50000")}
+	if err := proto.WriteRelayLine(&caller.in, proto.RelayReq{Version: 1}); err != nil {
+		t.Fatal(err)
+	}
+	start := time.Now()
+	done := make(chan int, 1)
+	go func() { done <- s.cmdRelay(caller, []string{"gpu"}) }()
+	select {
+	case code := <-done:
+		if code != 0 {
+			t.Fatalf("cmdRelay = %d, stderr %s", code, caller.err.String())
+		}
+		if d := time.Since(start); d > time.Second {
+			t.Fatalf("cmdRelay took %v with a slow second relay; want it back near the merge window", d)
+		}
+	case <-time.After(time.Second):
+		t.Fatal("cmdRelay did not return while a second relay was still setting up: it waited for every relay")
+	}
+	resp := readRelayResp(t, caller)
+	if !resp.OK || len(resp.Relays) != 1 || resp.Relays[0].Name != "relay-fast" {
+		t.Fatalf("RelayResp = %+v; want just the fast relay", resp)
+	}
+}
+
+// relayLeakRounds is how many setupRelays rounds a leak test runs before it
+// checks that the goroutine count fell back.
+const relayLeakRounds = 30
+
+// settleGoroutines waits (bounded) until the goroutine count holds steady for
+// three samples, so a baseline is not taken mid-flight.
+func settleGoroutines() {
+	prev, stable := -1, 0
+	deadline := time.Now().Add(3 * time.Second)
+	for time.Now().Before(deadline) {
+		g := runtime.NumGoroutine()
+		if g == prev {
+			if stable++; stable >= 3 {
+				return
+			}
+		} else {
+			stable, prev = 0, g
+		}
+		time.Sleep(20 * time.Millisecond)
+	}
+}
+
+// assertNoRelayLeak runs a relay command relayLeakRounds times and fails if the
+// goroutine count does not fall back near base once the runs settle. Every
+// branch setupRelays abandons is bounded by relayTimeout, so a real leak — an
+// unbounded goroutine per round — shows as growth that never recedes.
+func assertNoRelayLeak(t *testing.T, s *Server, adminPK ssh.PublicKey) {
+	t.Helper()
+	call := func() {
+		c := &relaySession{pk: adminPK, addr: relayAddr("198.51.100.5:50000")}
+		if err := proto.WriteRelayLine(&c.in, proto.RelayReq{}); err != nil {
+			t.Fatal(err)
+		}
+		_ = s.cmdRelay(c, []string{"gpu"})
+	}
+	call()
+	settleGoroutines()
+	base := runtime.NumGoroutine()
+	for i := 0; i < relayLeakRounds; i++ {
+		call()
+	}
+	deadline := time.Now().Add(5 * time.Second)
+	for {
+		if g := runtime.NumGoroutine(); g <= base+3 {
+			return
+		} else if time.Now().After(deadline) {
+			t.Fatalf("goroutines grew from %d to %d over %d relay setups", base, g, relayLeakRounds)
+		}
+		time.Sleep(20 * time.Millisecond)
+	}
+}
+
+// TestSetupRelaysNoGoroutineLeakOnEarlyReturn: a ready relay is returned while a
+// second candidate is still setting up; the abandoned branch's goroutines must
+// finish once that peer answers, not pile up round after round. The slow peer's
+// ack is bounded (a delay, not the 5s relayTimeout), so no package var is
+// mutated and the test is race-free.
+func TestSetupRelaysNoGoroutineLeakOnEarlyReturn(t *testing.T) {
+	s, sessB, adminPK, relays := relayPairServer(t, "relay-fast", "relay-slow")
+	serveRelayNode(sessB, nil)
+	serveRelayNode(relays["relay-fast"], nil)
+	serveRelayNodeHook(relays["relay-slow"], nil, ackAfter(250*time.Millisecond))
+	assertNoRelayLeak(t, s, adminPK)
+}
+
+// TestSetupRelaysNoGoroutineLeakOnRelayFailure: R refuses at once while the
+// target B is still in flight, so setupRelay returns false immediately and B's
+// leg finishes on its own bound; repeated failures must not accumulate.
+func TestSetupRelaysNoGoroutineLeakOnRelayFailure(t *testing.T) {
+	s, sessB, adminPK, relays := relayPairServer(t, "relay-refuse")
+	serveRelayNodeHook(sessB, nil, ackAfter(250*time.Millisecond))
+	serveRelayNodeHook(relays["relay-refuse"], nil, func(proto.RelayControl) relayNodeAck { return relayAckRefuse })
+	assertNoRelayLeak(t, s, adminPK)
 }
