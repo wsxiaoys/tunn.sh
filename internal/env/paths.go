@@ -9,9 +9,15 @@ import (
 
 // CacheDir is the regenerable cache directory (the client binary fetched by
 // `tunn sync`, plus nat.json, peers.json and ticket.json). TUNN_CACHE wins
-// verbatim, then $XDG_CACHE_HOME/tunn.sh, then ~/.cache/tunn.sh. When the home
-// directory cannot be resolved it falls back to a relative ".tunn.sh-cache".
+// verbatim, then $XDG_CACHE_HOME/tunn.sh, then ~/.cache/tunn.sh (or
+// $HOME/Library/Caches/tunn.sh on iOS, where the app sandbox forbids creating
+// dotfiles in the container root). When the home directory cannot be resolved
+// it falls back to a relative ".tunn.sh-cache".
 func CacheDir() string {
+	return cacheDirFor(runtime.GOOS)
+}
+
+func cacheDirFor(goos string) string {
 	if d := os.Getenv("TUNN_CACHE"); d != "" {
 		return d
 	}
@@ -21,6 +27,12 @@ func CacheDir() string {
 	home, err := os.UserHomeDir()
 	if err != nil {
 		return ".tunn.sh-cache"
+	}
+	if goos == "ios" {
+		// The iOS app sandbox forbids creating directories like $HOME/.cache in
+		// the container root; $HOME/Library/Caches is the writable cache root
+		// (matching os.UserCacheDir on GOOS=ios).
+		return filepath.Join(home, "Library", "Caches", "tunn.sh")
 	}
 	return filepath.Join(home, ".cache", "tunn.sh")
 }
