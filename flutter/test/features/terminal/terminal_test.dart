@@ -15,7 +15,6 @@ import 'package:conduit/features/terminal/presentation/terminal_keyboard_bar.dar
 import 'package:conduit/features/terminal/presentation/terminal_keyboard_controller.dart';
 import 'package:conduit/features/terminal/presentation/terminal_session_controller.dart';
 import 'package:conduit/features/terminal/presentation/widgets/terminal_header.dart';
-import 'package:conduit/features/terminal/presentation/widgets/terminal_tools_menu.dart';
 import 'package:conduit_vt/conduit_vt.dart';
 import 'package:flutter/foundation.dart';
 import 'package:flutter/material.dart';
@@ -339,31 +338,6 @@ void main() {
 
       expect(controller.sentText, ['git status\r']);
       expect(controller.sentControlKeys, [TerminalKey.keyA]);
-    });
-
-    testWidgets('the tools menu shows Upload when an upload callback is set', (
-      tester,
-    ) async {
-      await tester.pumpWidget(
-        MaterialApp(
-          home: Scaffold(
-            appBar: AppBar(
-              actions: [
-                TerminalToolsMenu(
-                  palette: AppPalette.catppuccin,
-                  brightness: Brightness.dark,
-                  onUpload: () {},
-                ),
-              ],
-            ),
-          ),
-        ),
-      );
-
-      await tester.tap(find.byKey(terminalToolsMenuKey));
-      await tester.pumpAndSettle();
-      expect(find.text('Upload'), findsOneWidget);
-      expect(find.text('Fullscreen'), findsNothing);
     });
 
     test('keyboard input clears toggled row modifiers after one key', () {

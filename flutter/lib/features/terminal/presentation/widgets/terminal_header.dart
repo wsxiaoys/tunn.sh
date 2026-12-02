@@ -18,7 +18,6 @@ class TerminalHeader extends StatelessWidget {
     required this.onBack,
     this.onOpenFiles,
     this.onOpenTabs,
-    this.tools,
     this.inputLineActive = false,
     this.onToggleKeyboardCompose,
     this.onToggleChat,
@@ -38,9 +37,6 @@ class TerminalHeader extends StatelessWidget {
   /// while a muxer reports tabs, a horizontal swipe on the header switches to
   /// the previous / next tab. Null disables the swipe.
   final VoidCallback? onOpenTabs;
-
-  /// The app-level tools menu (upload), shown last.
-  final Widget? tools;
 
   /// Whether the Input line (soft-keyboard-free compose field) is active; the
   /// button is tinted with the accent while it is.
@@ -134,6 +130,11 @@ class TerminalHeader extends StatelessWidget {
                     icon: chatView
                         ? Icons.terminal_rounded
                         : Icons.chat_bubble_outline_rounded,
+                    // The bubble glyph's ink sits high in its em box, so beside
+                    // the box-shaped actions it reads as floating. Nudge the
+                    // chat-state icon down to line its mass up with them; the
+                    // terminal-state glyph is already centred and stays put.
+                    iconOffsetY: chatView ? 0 : 2,
                     color: foreground,
                     onPressed: onToggleChat,
                   ),
@@ -144,7 +145,6 @@ class TerminalHeader extends StatelessWidget {
                     color: foreground,
                     onPressed: onOpenFiles,
                   ),
-                ?tools,
               ],
             ),
           ),
@@ -533,6 +533,7 @@ class _HeaderButton extends StatelessWidget {
     required this.icon,
     required this.color,
     required this.onPressed,
+    this.iconOffsetY = 0,
     super.key,
   });
 
@@ -541,13 +542,21 @@ class _HeaderButton extends StatelessWidget {
   final Color color;
   final VoidCallback? onPressed;
 
+  /// Pushes the glyph down by this many pixels; for an icon whose optical mass
+  /// sits above its box centre (the chat bubble), so it can be nudged onto the
+  /// same line as the box-shaped header actions beside it.
+  final double iconOffsetY;
+
   @override
   Widget build(BuildContext context) {
     return IconButton(
       tooltip: tooltip,
       color: color,
       iconSize: 22,
-      icon: Icon(icon),
+      icon: Transform.translate(
+        offset: Offset(0, iconOffsetY),
+        child: Icon(icon),
+      ),
       onPressed: onPressed,
       style: IconButton.styleFrom(
         minimumSize: const Size(40, 40),

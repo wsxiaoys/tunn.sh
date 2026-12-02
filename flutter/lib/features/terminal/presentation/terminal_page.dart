@@ -21,7 +21,6 @@ import 'package:conduit/features/terminal/presentation/widgets/terminal_header.d
 import 'package:conduit/features/terminal/presentation/widgets/terminal_reconnecting_notice.dart';
 import 'package:conduit/features/terminal/presentation/widgets/terminal_surface.dart';
 import 'package:conduit/features/terminal/presentation/widgets/terminal_tab_selector.dart';
-import 'package:conduit/features/terminal/presentation/widgets/terminal_tools_menu.dart';
 import 'package:conduit/features/terminal/presentation/widgets/terminal_upload_sheet.dart';
 import 'package:conduit_vt/conduit_vt.dart';
 import 'package:file_picker/file_picker.dart';
@@ -243,18 +242,6 @@ class _TerminalPageState extends State<TerminalPage> {
     _focusTerminalIfDirect();
   }
 
-  Widget _buildToolsMenu(
-    TerminalSessionController session,
-    AppPalette palette,
-    Brightness brightness,
-  ) {
-    return TerminalToolsMenu(
-      palette: palette,
-      brightness: brightness,
-      onUpload: () => unawaited(_openUploadFlow(session)),
-    );
-  }
-
   /// Switches between the terminal and the Chat view. The terminal stays
   /// mounted underneath, so the session, its size and scrollback are
   /// untouched by the switch.
@@ -406,6 +393,7 @@ class _TerminalPageState extends State<TerminalPage> {
         keyboardUp: keyboardUp,
         onOpenTabs: () => unawaited(_openTabSelector(activeSession)),
         onDismissKeyboard: _dismissKeyboard,
+        onUpload: () => unawaited(_openUploadFlow(activeSession)),
       ),
     ];
   }
@@ -449,11 +437,6 @@ class _TerminalPageState extends State<TerminalPage> {
                           unawaited(_openFilesPanel(activeSession)),
                       onOpenTabs: () =>
                           unawaited(_openTabSelector(activeSession)),
-                      tools: _buildToolsMenu(
-                        activeSession,
-                        palette,
-                        brightness,
-                      ),
                       inputLineActive: _inputLineMode,
                       onToggleKeyboardCompose: chatView
                           ? null
