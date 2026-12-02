@@ -1,5 +1,6 @@
 import 'dart:async';
 
+import 'package:conduit/core/platform/external_url_opener.dart';
 import 'package:conduit/core/presentation/tunn_brand.dart';
 import 'package:conduit/core/theme/app_palette.dart';
 import 'package:conduit/core/theme/terminal_appearance.dart';
@@ -123,30 +124,48 @@ class _TerminalPageState extends State<TerminalPage> {
     FocusManager.instance.primaryFocus?.unfocus();
   }
 
-  /// A tap landed on an `http://` / `https://` URL printed in the terminal.
-  /// Rewrite a loopback host to the node's room name, then confirm before
-  /// leaving the terminal — a tap in Input line mode is usually meant to
-  /// dismiss the keyboard, not to navigate.
+  /// A tap landed on an `http://` / `https://` link in the terminal — a URL
+  /// printed as text, or an OSC 8 hyperlink whose label is just `#376`.
+  ///
+  /// Routing by target: a loopback host (`localhost`, `127.0.0.1`, …) is the
+  /// node's own dev server, so it is rewritten to the node's room name and
+  /// opened in the in-app Browser through the room. Every other link opens in
+  /// the system browser on this device. Either way the user confirms first —
+  /// a tap in Input line mode is usually meant to dismiss the keyboard, not to
+  /// navigate.
   Future<void> _handleTerminalUrlTap(String rawUrl) async {
     final onOpenBrowserUrl = widget.onOpenBrowserUrl;
     if (onOpenBrowserUrl == null) {
       return;
     }
+    final inApp = isLoopbackUrl(rawUrl);
     final nodeName = widget.workspace.activeSession?.host.name ?? '';
-    final resolvedUrl = rewriteLoopbackForNode(rawUrl, nodeName);
+    final resolvedUrl = inApp
+        ? rewriteLoopbackForNode(rawUrl, nodeName)
+        : rawUrl;
     final action = await showModalBottomSheet<_TerminalUrlAction>(
       context: context,
       showDragHandle: true,
       builder: (context) => _TerminalUrlSheet(
         url: resolvedUrl,
         rewrittenFrom: resolvedUrl == rawUrl ? null : rawUrl,
+        external: !inApp,
       ),
     );
     if (!mounted || action == null) {
       return;
     }
     if (action == _TerminalUrlAction.open) {
-      onOpenBrowserUrl(resolvedUrl);
+      if (inApp) {
+        onOpenBrowserUrl(resolvedUrl);
+        return;
+      }
+      final opened = await openExternalUrl(resolvedUrl);
+      if (!opened && mounted) {
+        ScaffoldMessenger.of(
+          context,
+        ).showSnackBar(const SnackBar(content: Text('Could not open link')));
+      }
       return;
     }
     await Clipboard.setData(ClipboardData(text: resolvedUrl));
@@ -525,9 +544,17 @@ enum _TerminalUrlAction { open, copy }
 
 /// Compact confirmation shown when a terminal tap lands on a URL.
 class _TerminalUrlSheet extends StatelessWidget {
-  const _TerminalUrlSheet({required this.url, this.rewrittenFrom});
+  const _TerminalUrlSheet({
+    required this.url,
+    this.rewrittenFrom,
+    this.external = false,
+  });
 
   final String url;
+
+  /// True when the primary action leaves the app for the system browser;
+  /// false when it opens the in-app Browser through the room.
+  final bool external;
 
   /// The URL as printed in the terminal, when it differed — a loopback host
   /// rewritten to the node's room name. Null when no rewrite happened.
@@ -577,9 +604,9 @@ class _TerminalUrlSheet extends StatelessWidget {
                   child: FilledButton.icon(
                     onPressed: () =>
                         Navigator.of(context).pop(_TerminalUrlAction.open),
-                    icon: const Icon(Icons.open_in_new),
-                    label: const Text(
-                      'Open in Browser',
+                    icon: Icon(external ? Icons.launch : Icons.open_in_new),
+                    label: Text(
+                      external ? 'Open in System Browser' : 'Open in Browser',
                       maxLines: 1,
                       softWrap: false,
                       overflow: TextOverflow.ellipsis,

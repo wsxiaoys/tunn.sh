@@ -1,0 +1,191 @@
+import 'dart:convert';
+
+import 'package:conduit/core/platform/external_url_opener.dart';
+import 'package:conduit/core/theme/theme_controller.dart';
+import 'package:conduit/features/terminal/presentation/terminal_page.dart';
+import 'package:conduit/features/terminal/presentation/terminal_session_controller.dart';
+import 'package:conduit/features/terminal/presentation/terminal_workspace_controller.dart';
+import 'package:conduit_vt/conduit_vt.dart';
+import 'package:flutter/material.dart';
+import 'package:flutter_test/flutter_test.dart';
+
+import '../../support/test_doubles.dart';
+
+/// Taps on OSC 8 hyperlinks driven through the real gesture path
+/// (`TerminalView` → `TerminalGestureHandler`), with the app's default
+/// `terminalMouseInput: true` so a tap is eligible to be forwarded to the pane.
+void main() {
+  const pr = 'https://github.com/wsxiaoys/tunn.sh/pull/376';
+  String osc8(String uri, String label) =>
+      '\x1b]8;;$uri\x1b\\$label\x1b]8;;\x1b\\';
+
+  /// SGR mouse reporting on, as herdr / a mouse-aware TUI enables it.
+  const enableMouseReporting = '\x1b[?1000h\x1b[?1006h';
+
+  late TrackableTerminalSession session;
+  late List<String> opened;
+  late List<String> external;
+
+  setUp(() {
+    session = TrackableTerminalSession();
+    opened = <String>[];
+    external = <String>[];
+  });
+
+  Future<TerminalSessionController> pumpTerminal(
+    WidgetTester tester,
+    String output,
+  ) async {
+    tester.binding.defaultBinaryMessenger.setMockMethodCallHandler(
+      externalUrlChannel,
+      (call) async {
+        external.add((call.arguments as Map)['url'] as String);
+        return true;
+      },
+    );
+    addTearDown(
+      () => tester.binding.defaultBinaryMessenger.setMockMethodCallHandler(
+        externalUrlChannel,
+        null,
+      ),
+    );
+    final themeController = ThemeController(InMemoryThemePreferences());
+    await themeController.load();
+    expect(themeController.terminalMouseInput, isTrue);
+    final workspace = TerminalWorkspaceController(
+      ImmediateTerminalRepository(session),
+    );
+    addTearDown(workspace.dispose);
+    final controller = workspace.open(buildHost('box').copyWith(name: 'box'));
+
+    await tester.pumpWidget(
+      MaterialApp(
+        home: TerminalPage(
+          workspace: workspace,
+          themeController: themeController,
+          sftpRepository: NoNetworkSftpRepository(),
+          uploadManifestRepository: InMemoryUploadManifest(),
+          onOpenBrowserUrl: opened.add,
+        ),
+      ),
+    );
+    await tester.pump();
+    await tester.pump(const Duration(milliseconds: 300));
+    controller.terminal.write(output);
+    await tester.pump();
+    return controller;
+  }
+
+  /// A real touch tap at the centre of [cell].
+  Future<void> tapCell(WidgetTester tester, CellOffset cell) async {
+    final render = tester
+        .state<TerminalViewState>(find.byType(TerminalView))
+        .renderTerminal;
+    final local =
+        render.getOffset(cell) +
+        Offset(render.cellSize.width / 2, render.cellSize.height / 2);
+    await tester.tapAt(render.localToGlobal(local));
+    await tester.pumpAndSettle();
+    // Let the double-tap window and any send timers expire.
+    await tester.pump(const Duration(seconds: 1));
+  }
+
+  /// The SGR mouse reports (`ESC [ < … M|m`) the session was sent.
+  List<String> mouseReports() => session.sent
+      .map(utf8.decode)
+      .where((data) => data.contains('\x1b[<'))
+      .toList();
+
+  testWidgets('a tap on an OSC 8 link cell writes no mouse report', (
+    tester,
+  ) async {
+    await pumpTerminal(
+      tester,
+      '$enableMouseReporting${osc8(pr, '#376')} plain text\r\n',
+    );
+
+    await tapCell(tester, const CellOffset(1, 0));
+
+    expect(mouseReports(), isEmpty);
+    // The app took the tap instead: the link sheet is up.
+    expect(find.text(pr), findsOneWidget);
+  });
+
+  testWidgets('with mouse reporting on, a tap on a non-link cell still '
+      'writes a mouse report', (tester) async {
+    await pumpTerminal(
+      tester,
+      '$enableMouseReporting${osc8(pr, '#376')} plain text\r\n',
+    );
+
+    await tapCell(tester, const CellOffset(8, 0));
+
+    final reports = mouseReports().join();
+    // Press and release, both at column 9 / row 1 (1-based).
+    expect(reports, contains('\x1b[<0;9;1M'));
+    expect(reports, contains('\x1b[<0;9;1m'));
+    expect(find.text(pr), findsNothing);
+  });
+
+  testWidgets('a tap on a plain-text URL is not forwarded either', (
+    tester,
+  ) async {
+    await pumpTerminal(
+      tester,
+      '${enableMouseReporting}go https://example.com/x\r\n',
+    );
+
+    await tapCell(tester, const CellOffset(6, 0));
+
+    expect(mouseReports(), isEmpty);
+    expect(find.text('https://example.com/x'), findsOneWidget);
+  });
+
+  testWidgets('a loopback OSC 8 target opens the in-app Browser at the '
+      'node name', (tester) async {
+    await pumpTerminal(
+      tester,
+      '${osc8('http://localhost:5173/app?a=1', 'dev server')}\r\n',
+    );
+
+    await tapCell(tester, const CellOffset(2, 0));
+
+    expect(find.text('http://box.tunn:5173/app?a=1'), findsOneWidget);
+    await tester.tap(find.text('Open in Browser'));
+    await tester.pumpAndSettle();
+
+    expect(opened, ['http://box.tunn:5173/app?a=1']);
+    expect(external, isEmpty);
+  });
+
+  testWidgets('a public OSC 8 target goes to the external opener channel', (
+    tester,
+  ) async {
+    await pumpTerminal(tester, '${osc8(pr, '#376')}\r\n');
+
+    await tapCell(tester, const CellOffset(0, 0));
+
+    expect(find.text(pr), findsOneWidget);
+    expect(find.text('Open in Browser'), findsNothing);
+    await tester.tap(find.text('Open in System Browser'));
+    await tester.pumpAndSettle();
+
+    expect(external, [pr]);
+    expect(opened, isEmpty);
+  });
+
+  testWidgets('a refused external open says so', (tester) async {
+    await pumpTerminal(tester, '${osc8(pr, '#376')}\r\n');
+    tester.binding.defaultBinaryMessenger.setMockMethodCallHandler(
+      externalUrlChannel,
+      (call) async => false,
+    );
+
+    await tapCell(tester, const CellOffset(0, 0));
+    await tester.tap(find.text('Open in System Browser'));
+    await tester.pumpAndSettle();
+
+    expect(find.text('Could not open link'), findsOneWidget);
+    expect(opened, isEmpty);
+  });
+}

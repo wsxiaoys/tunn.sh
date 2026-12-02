@@ -27,6 +27,12 @@ const _loopbackHosts = {'localhost', '127.0.0.1', '0.0.0.0', '::1'};
 /// offsets (an empty buffer, a tap past the last row) yield null rather than
 /// throwing.
 String? extractTerminalUrlAt(Terminal terminal, CellOffset offset) {
+  // An OSC 8 hyperlink wins: its visible label (`#376`) usually carries no
+  // URL at all, and when it does the program's own target is authoritative.
+  final hyperlink = terminal.linkAt(offset);
+  if (hyperlink != null) {
+    return hyperlink;
+  }
   final lines = terminal.buffer.lines;
   if (offset.y < 0 || offset.y >= lines.length) {
     return null;
@@ -71,6 +77,17 @@ String? extractTerminalUrlAt(Terminal terminal, CellOffset offset) {
     }
   }
   return null;
+}
+
+/// True when [url] is an `http://` / `https://` URL whose host is loopback —
+/// the one kind of tapped link the room can serve, by rewriting it to the
+/// node's `<node>.tunn` name in the in-app Browser. Every other link leaves
+/// the app for the system browser.
+bool isLoopbackUrl(String url) {
+  final uri = Uri.tryParse(url);
+  return uri != null &&
+      (uri.scheme == 'http' || uri.scheme == 'https') &&
+      _loopbackHosts.contains(uri.host.toLowerCase());
 }
 
 /// Rewrites a loopback URL to the node's room hostname.

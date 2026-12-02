@@ -1094,6 +1094,14 @@ class EscapeParser {
             return true;
           }
           break;
+        case '8':
+          // OSC 8 ; params ; URI ST. A URI may itself contain `;`, which
+          // _consumeOsc split on, so re-join everything after the params.
+          handler.setHyperlink(
+            pt,
+            _osc.length > 2 ? _osc.sublist(2).join(';') : '',
+          );
+          return true;
         case '11':
           // OSC 11 with a "?" is a background color query.
           if (pt == '?') {

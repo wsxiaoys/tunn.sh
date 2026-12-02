@@ -142,6 +142,13 @@ class _TerminalSurfaceState extends State<TerminalSurface> {
     }
   }
 
+  /// A tap on a link is the app's, not the pane's: it must not also reach a
+  /// mouse-reporting program as a click, or the program (herdr, a TUI) opens
+  /// the same link on the node's own host.
+  bool _reservesTap(CellOffset cellOffset) {
+    return extractTerminalUrlAt(widget.session.terminal, cellOffset) != null;
+  }
+
   @override
   Widget build(BuildContext context) {
     final terminalTheme = widget.palette.terminalThemeFor(widget.brightness);
@@ -167,6 +174,7 @@ class _TerminalSurfaceState extends State<TerminalSurface> {
                   (widget.onTapTerminal == null && widget.onTapUrl == null)
                   ? null
                   : _handleTapUp,
+              reservesTap: widget.onTapUrl == null ? null : _reservesTap,
               deleteDetection: true,
               keyboardType: TextInputType.visiblePassword,
               theme: terminalTheme,

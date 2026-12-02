@@ -39,6 +39,14 @@ abstract class CellAttr {
   static const inverse = 1 << 5;
   static const invisible = 1 << 6;
   static const strikethrough = 1 << 7;
+
+  /// The OSC 8 hyperlink a cell belongs to lives in the high bits of the
+  /// attribute word as an index into `Terminal.hyperlinks`; 0 means no link.
+  /// Keeping it in the attribute word (rather than a new per-cell field) keeps
+  /// the cell at four words and makes [CellData.getHash] cover it, so a cell
+  /// that gains or loses a link is repainted.
+  static const linkShift = 16;
+  static const linkMask = 0xFFF;
 }
 
 abstract class CellColor {

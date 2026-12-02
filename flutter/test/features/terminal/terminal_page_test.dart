@@ -1,3 +1,4 @@
+import 'package:conduit/core/platform/external_url_opener.dart';
 import 'package:conduit/core/theme/terminal_appearance.dart';
 import 'package:conduit/core/theme/theme_controller.dart';
 import 'package:conduit/features/terminal/presentation/terminal_keyboard_bar.dart';
@@ -455,10 +456,24 @@ void main() {
       expect(opened, ['http://box.tunn:5173']);
     });
 
-    testWidgets('a public URL opens verbatim with no rewrite note', (
+    testWidgets('a public URL opens verbatim in the system browser', (
       tester,
     ) async {
       final opened = <String>[];
+      final external = <String>[];
+      tester.binding.defaultBinaryMessenger.setMockMethodCallHandler(
+        externalUrlChannel,
+        (call) async {
+          external.add((call.arguments as Map)['url'] as String);
+          return true;
+        },
+      );
+      addTearDown(
+        () => tester.binding.defaultBinaryMessenger.setMockMethodCallHandler(
+          externalUrlChannel,
+          null,
+        ),
+      );
       await pumpUrlTerminal(
         tester,
         'docs at https://example.com/guide\r\n',
@@ -469,11 +484,13 @@ void main() {
 
       expect(find.text('https://example.com/guide'), findsOneWidget);
       expect(find.textContaining('Rewritten from'), findsNothing);
+      expect(find.text('Open in Browser'), findsNothing);
 
-      await tester.tap(find.text('Open in Browser'));
+      await tester.tap(find.text('Open in System Browser'));
       await tester.pumpAndSettle();
 
-      expect(opened, ['https://example.com/guide']);
+      expect(external, ['https://example.com/guide']);
+      expect(opened, isEmpty);
     });
 
     testWidgets('a tap away from a URL does not open the sheet', (

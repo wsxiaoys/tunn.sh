@@ -6,6 +6,7 @@ import 'package:conduit_vt/src/core/buffer/buffer.dart';
 import 'package:conduit_vt/src/core/buffer/cell_offset.dart';
 import 'package:conduit_vt/src/core/buffer/line.dart';
 import 'package:conduit_vt/src/core/cursor.dart';
+import 'package:conduit_vt/src/core/hyperlinks.dart';
 import 'package:conduit_vt/src/core/escape/emitter.dart';
 import 'package:conduit_vt/src/core/escape/handler.dart';
 import 'package:conduit_vt/src/core/escape/parser.dart';
@@ -127,6 +128,9 @@ class Terminal with Observable implements TerminalState, EscapeHandler {
   int _viewHeight = 24;
 
   final _cursorStyle = CursorStyle();
+
+  /// The OSC 8 hyperlink targets cells refer to by index (see [linkAt]).
+  final hyperlinks = TerminalHyperlinks();
 
   bool _insertMode = false;
 
@@ -939,6 +943,35 @@ class Terminal with Observable implements TerminalState, EscapeHandler {
       (argb >> 8) & 0xff,
       argb & 0xff,
     ));
+  }
+
+  @override
+  void setHyperlink(String params, String uri) {
+    _cursorStyle.link = uri.isEmpty ? 0 : hyperlinks.open(uri);
+  }
+
+  /// The absolute `http://` / `https://` URI of the OSC 8 hyperlink covering
+  /// the cell at [offset] in the active buffer, or null when the cell has no
+  /// hyperlink, its target is another scheme, or [offset] is out of range.
+  String? linkAt(CellOffset offset) {
+    final lines = _buffer.lines;
+    if (offset.y < 0 || offset.y >= lines.length) return null;
+    final line = lines[offset.y];
+    if (offset.x < 0 || offset.x >= line.length) return null;
+    var x = offset.x;
+    // The trailing half of a wide glyph carries no link of its own.
+    if (x > 0 && line.getCodePoint(x) == 0 && line.getWidth(x - 1) == 2) {
+      x--;
+    }
+    final uri = hyperlinks.uriOf(line.getLink(x));
+    if (uri == null) return null;
+    final parsed = Uri.tryParse(uri);
+    if (parsed == null ||
+        (parsed.scheme != 'http' && parsed.scheme != 'https') ||
+        parsed.host.isEmpty) {
+      return null;
+    }
+    return uri;
   }
 
   @override
