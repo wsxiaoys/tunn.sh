@@ -47,6 +47,12 @@ class BufferLine with IndexedItem {
     return _data[index * _cellSize + _cellAttributes];
   }
 
+  /// The OSC 8 hyperlink index of the cell at [index]; 0 when it has none.
+  int getLink(int index) {
+    return (_data[index * _cellSize + _cellAttributes] >> CellAttr.linkShift) &
+        CellAttr.linkMask;
+  }
+
   int getContent(int index) {
     return _data[index * _cellSize + _cellContent];
   }
@@ -102,7 +108,8 @@ class BufferLine with IndexedItem {
     final offset = index * _cellSize;
     _data[offset + _cellForeground] = style.foreground;
     _data[offset + _cellBackground] = style.background;
-    _data[offset + _cellAttributes] = style.attrs;
+    _data[offset + _cellAttributes] =
+        style.attrs | ((style.link & CellAttr.linkMask) << CellAttr.linkShift);
     _data[offset + _cellContent] = char | (witdh << CellContent.widthShift);
   }
 

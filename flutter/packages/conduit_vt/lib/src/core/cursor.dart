@@ -7,7 +7,17 @@ class CursorStyle {
 
   int attrs;
 
-  CursorStyle({this.foreground = 0, this.background = 0, this.attrs = 0});
+  CursorStyle({
+    this.foreground = 0,
+    this.background = 0,
+    this.attrs = 0,
+    this.link = 0,
+  });
+
+  /// The OSC 8 hyperlink index written cells record (see
+  /// [CellAttr.linkShift]); 0 when no hyperlink is open. SGR resets ([reset])
+  /// do not touch it: a hyperlink is closed only by an empty OSC 8.
+  int link;
 
   static final empty = CursorStyle();
 

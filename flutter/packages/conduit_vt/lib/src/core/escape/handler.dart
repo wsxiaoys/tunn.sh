@@ -219,5 +219,9 @@ abstract class EscapeHandler {
   /// color.
   void queryBackgroundColor();
 
+  /// OSC 8: open the hyperlink [uri] (with OSC 8 [params], e.g. `id=x`) for
+  /// the cells written next; an empty [uri] closes the open hyperlink.
+  void setHyperlink(String params, String uri);
+
   void unknownOSC(String code, List<String> args);
 }

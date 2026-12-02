@@ -1,5 +1,6 @@
 import 'package:flutter/gestures.dart';
 import 'package:flutter/widgets.dart';
+import 'package:conduit_vt/src/core/buffer/cell_offset.dart';
 import 'package:conduit_vt/src/core/mouse/button.dart';
 import 'package:conduit_vt/src/core/mouse/button_state.dart';
 import 'package:conduit_vt/src/terminal_view.dart';
@@ -22,6 +23,7 @@ class TerminalGestureHandler extends StatefulWidget {
     this.onTertiaryTapDown,
     this.onTertiaryTapUp,
     this.readOnly = false,
+    this.reservesTap,
   });
 
   final TerminalViewState terminalView;
@@ -46,6 +48,9 @@ class TerminalGestureHandler extends StatefulWidget {
 
   final bool readOnly;
 
+  /// See [TerminalView.reservesTap].
+  final bool Function(CellOffset cell)? reservesTap;
+
   @override
   State<TerminalGestureHandler> createState() => _TerminalGestureHandlerState();
 }
@@ -58,6 +63,9 @@ class _TerminalGestureHandlerState extends State<TerminalGestureHandler> {
   DragStartDetails? _lastDragStartDetails;
 
   LongPressStartDetails? _lastLongPressStartDetails;
+
+  /// The current primary tap was reserved for the app at its press.
+  bool _tapReserved = false;
 
   @override
   Widget build(BuildContext context) {
@@ -125,8 +133,18 @@ class _TerminalGestureHandlerState extends State<TerminalGestureHandler> {
   }
 
   void onTapDown(TapDownDetails details) {
+    // Decide once, at the press, whether this tap is the app's: a reserved
+    // tap sends neither its press nor its release to the remote, so a
+    // mouse-reporting program never sees a half click.
+    final reservesTap = widget.reservesTap;
+    _tapReserved = reservesTap != null &&
+        reservesTap(renderTerminal.getCellOffset(details.localPosition));
     // onTapDown is special, as it will always call the supplied callback.
     // The TerminalView depends on it to bring the terminal into focus.
+    if (_tapReserved) {
+      widget.onTapDown?.call(details);
+      return;
+    }
     _tapDown(
       widget.onTapDown,
       details,
@@ -136,6 +154,11 @@ class _TerminalGestureHandlerState extends State<TerminalGestureHandler> {
   }
 
   void onSingleTapUp(TapUpDetails details) {
+    if (_tapReserved) {
+      _tapReserved = false;
+      widget.onSingleTapUp?.call(details);
+      return;
+    }
     _tapUp(widget.onSingleTapUp, details, TerminalMouseButton.left,
         forceCallback: true);
   }

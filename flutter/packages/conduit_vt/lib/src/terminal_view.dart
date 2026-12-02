@@ -53,6 +53,7 @@ class TerminalView extends StatefulWidget {
     this.readOnly = false,
     this.hardwareKeyboardOnly = false,
     this.simulateScroll = true,
+    this.reservesTap,
   });
 
   /// The underlying terminal that this widget renders.
@@ -148,6 +149,13 @@ class TerminalView extends StatefulWidget {
   /// keys to the application. This is standard behavior for most terminal
   /// emulators. True by default.
   final bool simulateScroll;
+
+  /// Decides, at tap-down, whether a primary tap on [cell] belongs to the app
+  /// rather than the remote program (e.g. the cell is a hyperlink the app
+  /// opens itself). A reserved tap is never forwarded as a mouse report —
+  /// neither its press nor its release — even while the program has mouse
+  /// reporting on; [onTapUp] still runs. Null forwards every tap as before.
+  final bool Function(CellOffset cell)? reservesTap;
 
   @override
   State<TerminalView> createState() => TerminalViewState();
@@ -367,6 +375,7 @@ class TerminalViewState extends State<TerminalView> {
       terminalController: _controller,
       onSingleTapUp: _onTapUp,
       onTapDown: _onTapDown,
+      reservesTap: widget.reservesTap,
       onSecondaryTapDown:
           widget.onSecondaryTapDown != null ? _onSecondaryTapDown : null,
       onSecondaryTapUp:
