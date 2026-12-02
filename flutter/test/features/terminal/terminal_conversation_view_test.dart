@@ -1,0 +1,598 @@
+import 'dart:async';
+
+import 'package:conduit/core/theme/theme_controller.dart';
+import 'package:conduit/features/sftp/domain/sftp_session.dart';
+import 'package:conduit/features/terminal/domain/conversation.dart';
+import 'package:conduit/features/terminal/domain/node_status.dart';
+import 'package:conduit/features/terminal/domain/ssh_session_aux.dart';
+import 'package:conduit/features/terminal/domain/ssh_terminal_session.dart';
+import 'package:conduit/features/terminal/domain/term_state.dart';
+import 'package:conduit/features/terminal/domain/tunn_dial.dart';
+import 'package:conduit/features/terminal/presentation/terminal_keyboard_bar.dart';
+import 'package:conduit/features/terminal/presentation/terminal_page.dart';
+import 'package:conduit/features/terminal/presentation/terminal_session_controller.dart';
+import 'package:conduit/features/terminal/presentation/terminal_workspace_controller.dart';
+import 'package:conduit/features/terminal/presentation/widgets/terminal_conversation_view.dart';
+import 'package:conduit/features/terminal/presentation/widgets/terminal_header.dart';
+import 'package:conduit/features/terminal/presentation/widgets/terminal_surface.dart';
+import 'package:flutter/foundation.dart';
+import 'package:flutter/material.dart';
+import 'package:flutter_test/flutter_test.dart';
+import 'package:wakelock_plus_platform_interface/wakelock_plus_platform_interface.dart';
+
+import '../../support/test_doubles.dart';
+
+class _NoopWakelock extends WakelockPlusPlatformInterface {
+  @override
+  Future<void> toggle({required bool enable}) async {}
+
+  @override
+  Future<bool> get enabled async => false;
+}
+
+const _m1 = ConversationMessage(
+  id: 'm1',
+  role: ConversationRole.user,
+  text: 'Fix the test',
+  ts: 1733100000,
+);
+const _m2 = ConversationMessage(
+  id: 'm2',
+  role: ConversationRole.assistant,
+  text: 'Fixed in `foo_test.go`.',
+  thinking: 'Checked line 42...',
+  ts: 1733100012,
+);
+const _m3 = ConversationMessage(
+  id: 'm3',
+  role: ConversationRole.assistant,
+  text: 'All green.',
+);
+
+const _blocked = AgentStatus(
+  state: AgentState.blocked,
+  kind: AgentBlockedKind.permission,
+  msg: 'Allow git push?',
+);
+
+void main() {
+  TestWidgetsFlutterBinding.ensureInitialized();
+  WakelockPlusPlatformInterface.instance = _NoopWakelock();
+
+  /// Pumps a [TerminalPage] over one [_ChatSession] at a phone size and
+  /// returns its controller. The caller must [_finish] the test.
+  Future<(TerminalWorkspaceController, TerminalSessionController)> pumpPage(
+    WidgetTester tester,
+    _ChatSession session,
+  ) async {
+    tester.view.physicalSize = const Size(390 * 3, 844 * 3);
+    tester.view.devicePixelRatio = 3.0;
+    addTearDown(tester.view.reset);
+    final themeController = ThemeController(InMemoryThemePreferences());
+    await themeController.load();
+    final workspace = TerminalWorkspaceController(
+      ImmediateTerminalRepository(session),
+    );
+    final controller = workspace.open(buildHost('chat'));
+    await tester.pumpWidget(
+      MaterialApp(
+        home: TerminalPage(
+          workspace: workspace,
+          themeController: themeController,
+          sftpRepository: NoNetworkSftpRepository(),
+          uploadManifestRepository: InMemoryUploadManifest(),
+        ),
+      ),
+    );
+    // Build, connect after the first frame, then land the first state poll.
+    await tester.pump();
+    await tester.pump(const Duration(milliseconds: 50));
+    await tester.pump(const Duration(milliseconds: 50));
+    return (workspace, controller);
+  }
+
+  /// Unmounts the page and disposes the workspace so no poll timer outlives
+  /// the test.
+  Future<void> finish(
+    WidgetTester tester,
+    TerminalWorkspaceController workspace,
+  ) async {
+    await tester.pumpWidget(const SizedBox());
+    workspace.dispose();
+    await tester.pump();
+  }
+
+  Future<void> openChat(WidgetTester tester) async {
+    await tester.tap(find.byKey(terminalChatToggleKey));
+    await tester.pump();
+    await tester.pump(const Duration(milliseconds: 50));
+    await tester.pump(const Duration(milliseconds: 250));
+  }
+
+  group('header toggle', () {
+    testWidgets('hidden without a harness, shown with one, same height', (
+      tester,
+    ) async {
+      final session = _ChatSession();
+      final (workspace, controller) = await pumpPage(tester, session);
+      expect(controller.activeHarness, isEmpty);
+      expect(find.byKey(terminalChatToggleKey), findsNothing);
+      final before = tester.getSize(find.byType(TerminalHeader)).height;
+
+      session.harness = 'claude';
+      await tester.pump(const Duration(seconds: 3));
+      expect(controller.activeHarness, 'claude');
+      expect(find.byKey(terminalChatToggleKey), findsOneWidget);
+      expect(find.byTooltip('Chat'), findsOneWidget);
+      // Zero extra rows: the header keeps its height and the icon sits in the
+      // 40px action row beside Files.
+      expect(tester.getSize(find.byType(TerminalHeader)).height, before);
+      final toggle = tester.getRect(find.byKey(terminalChatToggleKey));
+      final files = tester.getRect(find.byTooltip('Files'));
+      expect(toggle.center.dy, files.center.dy);
+      expect(toggle.size, const Size(40, 40));
+      // Nothing polls the conversation while the terminal is showing.
+      expect(session.fetches, isEmpty);
+      await finish(tester, workspace);
+    });
+
+    testWidgets('follows the focused tab on a muxer', (tester) async {
+      final session = _ChatSession()
+        ..muxer = 'herdr'
+        ..tabs = const [
+          TerminalTab(id: 'a', title: 'agent', harness: 'codex'),
+          TerminalTab(id: 'b', title: 'shell', active: true),
+        ];
+      final (workspace, controller) = await pumpPage(tester, session);
+      expect(controller.activeHarness, isEmpty);
+      expect(find.byKey(terminalChatToggleKey), findsNothing);
+
+      await controller.selectTab('a');
+      await tester.pump();
+      expect(controller.activeHarness, 'codex');
+      expect(find.byKey(terminalChatToggleKey), findsOneWidget);
+      await finish(tester, workspace);
+    });
+
+    testWidgets('switches views without touching the session', (tester) async {
+      final session = _ChatSession()
+        ..harness = 'claude'
+        ..conversation = [_m1, _m2];
+      final (workspace, controller) = await pumpPage(tester, session);
+
+      await openChat(tester);
+      expect(controller.isChatView, isTrue);
+      expect(controller.isPollingConversation, isTrue);
+      expect(find.byKey(terminalConversationViewKey), findsOneWidget);
+      expect(find.byTooltip('Terminal'), findsOneWidget);
+      // The terminal stays mounted underneath: same surface, no reconnect,
+      // no resize.
+      expect(find.byType(TerminalSurface), findsOneWidget);
+      expect(find.byType(TerminalKeyboardBar), findsOneWidget);
+      expect(session.closed, isFalse);
+      final resizes = session.resizes;
+
+      await tester.tap(find.byKey(terminalChatToggleKey));
+      await tester.pump();
+      expect(controller.isChatView, isFalse);
+      expect(find.byKey(terminalConversationViewKey), findsNothing);
+      expect(controller.isConnected, isTrue);
+      expect(session.resizes, resizes);
+
+      // Polling stopped with the view.
+      expect(controller.isPollingConversation, isFalse);
+      final fetches = session.fetches.length;
+      await tester.pump(const Duration(seconds: 5));
+      expect(session.fetches.length, fetches);
+      await finish(tester, workspace);
+    });
+  });
+
+  group('conversation view', () {
+    testWidgets('renders user / assistant prose, the pill, collapsed thought', (
+      tester,
+    ) async {
+      final session = _ChatSession()
+        ..harness = 'claude'
+        ..conversation = [_m1, _m2];
+      final (workspace, _) = await pumpPage(tester, session);
+      await openChat(tester);
+
+      // The first fetch is a fresh one: no cursor, no session.
+      expect(session.fetches.first, ('', '', ''));
+
+      expect(find.text('claude · claude-opus-4-6'), findsOneWidget);
+      expect(find.byKey(conversationModelPillKey), findsOneWidget);
+      expect(find.text('Fix the test'), findsOneWidget);
+      expect(
+        find.textContaining('Fixed in', findRichText: true),
+        findsOneWidget,
+      );
+      // The user bubble sits right, the assistant reply spans the width.
+      final user = tester.getRect(find.byKey(conversationMessageKey('m1')));
+      final assistant = tester.getRect(
+        find.byKey(conversationMessageKey('m2')),
+      );
+      expect(user.right, greaterThan(assistant.center.dx));
+      expect(user.left, greaterThan(assistant.left));
+
+      // Thinking is collapsed to a one-line toggle.
+      expect(find.byKey(conversationThinkingToggleKey('m2')), findsOneWidget);
+      expect(find.text('Thought'), findsOneWidget);
+      expect(find.byKey(conversationThinkingBodyKey('m2')), findsNothing);
+      expect(find.text('Checked line 42...'), findsNothing);
+
+      await tester.tap(find.byKey(conversationThinkingToggleKey('m2')));
+      await tester.pump(const Duration(milliseconds: 300));
+      expect(find.text('Checked line 42...'), findsOneWidget);
+
+      await tester.tap(find.byKey(conversationThinkingToggleKey('m2')));
+      await tester.pump(const Duration(milliseconds: 300));
+      expect(find.text('Checked line 42...'), findsNothing);
+      expect(tester.takeException(), isNull);
+      await finish(tester, workspace);
+    });
+
+    testWidgets('polls incrementally with the cursor and merges by id', (
+      tester,
+    ) async {
+      final session = _ChatSession()
+        ..harness = 'claude'
+        ..conversation = [_m1, _m2];
+      final (workspace, controller) = await pumpPage(tester, session);
+      await openChat(tester);
+      expect(controller.conversationMessages.map((m) => m.id), ['m1', 'm2']);
+
+      session.conversation = [_m1, _m2, _m3];
+      await tester.pump(const Duration(seconds: 2));
+      await tester.pump();
+      expect(session.fetches.last, ('', '2', 'sess-1'));
+      expect(controller.conversationMessages.map((m) => m.id), [
+        'm1',
+        'm2',
+        'm3',
+      ]);
+      expect(find.text('All green.'), findsOneWidget);
+      await finish(tester, workspace);
+    });
+
+    testWidgets('a working agent shows the quiet indicator', (tester) async {
+      final session = _ChatSession()
+        ..harness = 'claude'
+        ..conversation = [_m1]
+        ..conversationStatus = const AgentStatus(state: AgentState.working);
+      final (workspace, _) = await pumpPage(tester, session);
+      await openChat(tester);
+      expect(find.byKey(conversationWorkingKey), findsOneWidget);
+      expect(find.byKey(conversationBlockedBannerKey), findsNothing);
+      await finish(tester, workspace);
+    });
+
+    testWidgets('blocked: banner, send disabled, Open Terminal jumps back', (
+      tester,
+    ) async {
+      final session = _ChatSession()
+        ..harness = 'claude'
+        ..conversation = [_m1, _m2]
+        ..conversationStatus = _blocked;
+      final (workspace, controller) = await pumpPage(tester, session);
+      await openChat(tester);
+
+      expect(find.byKey(conversationBlockedBannerKey), findsOneWidget);
+      expect(
+        find.descendant(
+          of: find.byKey(conversationBlockedBannerKey),
+          matching: find.text('Allow git push?'),
+        ),
+        findsOneWidget,
+      );
+      expect(
+        find.text('Waiting in terminal — tap Open Terminal'),
+        findsOneWidget,
+      );
+
+      await tester.enterText(
+        find.byKey(conversationComposerFieldKey),
+        'keep me',
+      );
+      await tester.pump();
+      final send = tester.widget<IconButton>(find.byKey(conversationSendKey));
+      expect(send.onPressed, isNull);
+
+      await tester.tap(find.byKey(conversationOpenTerminalKey));
+      await tester.pump();
+      expect(controller.isChatView, isFalse);
+      expect(find.byKey(terminalConversationViewKey), findsNothing);
+      expect(session.sent, isEmpty);
+
+      // The draft survives the round trip.
+      await openChat(tester);
+      expect(find.text('keep me'), findsOneWidget);
+      await finish(tester, workspace);
+    });
+
+    testWidgets('a blocked kind without a msg falls back to its label', (
+      tester,
+    ) async {
+      final session = _ChatSession()
+        ..harness = 'claude'
+        ..conversation = [_m1]
+        ..conversationStatus = const AgentStatus(
+          state: AgentState.blocked,
+          kind: AgentBlockedKind.permission,
+        );
+      final (workspace, _) = await pumpPage(tester, session);
+      await openChat(tester);
+      expect(find.text('Needs permission'), findsOneWidget);
+      await finish(tester, workspace);
+    });
+
+    testWidgets('send success clears the draft and refreshes at once', (
+      tester,
+    ) async {
+      final session = _ChatSession()
+        ..harness = 'claude'
+        ..conversation = [_m1, _m2];
+      final (workspace, _) = await pumpPage(tester, session);
+      await openChat(tester);
+
+      expect(find.text('Message claude…'), findsOneWidget);
+      await tester.enterText(
+        find.byKey(conversationComposerFieldKey),
+        'Run the tests too',
+      );
+      await tester.pump();
+      final fetchesBefore = session.fetches.length;
+      await tester.tap(find.byKey(conversationSendKey));
+      await tester.pump();
+      await tester.pump();
+
+      expect(session.sent, [('Run the tests too', '')]);
+      expect(
+        tester
+            .widget<TextField>(find.byKey(conversationComposerFieldKey))
+            .controller!
+            .text,
+        isEmpty,
+      );
+      // The refresh ran without waiting for the 2 s poll.
+      expect(session.fetches.length, greaterThan(fetchesBefore));
+      expect(find.text('Run the tests too'), findsOneWidget);
+      await finish(tester, workspace);
+    });
+
+    testWidgets('send failure keeps the draft and offers Open Terminal', (
+      tester,
+    ) async {
+      final session = _ChatSession()
+        ..harness = 'claude'
+        ..conversation = [_m1]
+        ..refuseSend = 'agent is waiting in terminal';
+      final (workspace, controller) = await pumpPage(tester, session);
+      await openChat(tester);
+
+      await tester.enterText(
+        find.byKey(conversationComposerFieldKey),
+        'Run the tests too',
+      );
+      await tester.pump();
+      await tester.tap(find.byKey(conversationSendKey));
+      await tester.pump();
+      await tester.pump();
+
+      expect(session.sent, hasLength(1));
+      expect(find.text('Run the tests too'), findsOneWidget);
+      final note = find.byKey(conversationComposerNoteKey);
+      expect(
+        find.descendant(
+          of: note,
+          matching: find.text('agent is waiting in terminal'),
+        ),
+        findsOneWidget,
+      );
+      await tester.tap(
+        find.descendant(of: note, matching: find.text('Open Terminal')),
+      );
+      await tester.pump();
+      expect(controller.isChatView, isFalse);
+      await finish(tester, workspace);
+    });
+
+    testWidgets('available:false falls back to the terminal', (tester) async {
+      final session = _ChatSession()..harness = 'claude';
+      // No conversation: the node cannot bind a transcript.
+      final (workspace, controller) = await pumpPage(tester, session);
+      await openChat(tester);
+      expect(controller.isChatView, isFalse);
+      expect(find.byKey(terminalConversationViewKey), findsNothing);
+      await finish(tester, workspace);
+    });
+
+    testWidgets('a tab switch reloads the new tab, or falls back', (
+      tester,
+    ) async {
+      final session = _ChatSession()
+        ..muxer = 'herdr'
+        ..tabs = const [
+          TerminalTab(
+            id: 'a',
+            title: 'claude',
+            active: true,
+            harness: 'claude',
+          ),
+          TerminalTab(id: 'b', title: 'codex', harness: 'codex'),
+          TerminalTab(id: 'c', title: 'shell'),
+        ]
+        ..conversation = [_m1, _m2];
+      final (workspace, controller) = await pumpPage(tester, session);
+      await openChat(tester);
+      expect(session.fetches.last, ('a', '', ''));
+
+      await controller.selectTab('b');
+      await tester.pump();
+      await tester.pump(const Duration(milliseconds: 50));
+      expect(controller.isChatView, isTrue);
+      // The cursor reset: a fresh fetch for the new tab.
+      expect(session.fetches.last, ('b', '', ''));
+      expect(controller.conversation?.tabId, 'b');
+
+      await controller.selectTab('c');
+      await tester.pump();
+      expect(controller.isChatView, isFalse);
+      expect(find.byKey(terminalConversationViewKey), findsNothing);
+      expect(find.byKey(terminalChatToggleKey), findsNothing);
+      await finish(tester, workspace);
+    });
+  });
+
+  group('splitConversationProse', () {
+    test('splits fenced code and drops the language tag', () {
+      expect(
+        splitConversationProse('Before\n```go\nx := 1\n```\nAfter'),
+        const [
+          ConversationProseSegment('Before'),
+          ConversationProseSegment('x := 1', code: true),
+          ConversationProseSegment('After'),
+        ],
+      );
+    });
+
+    test('an unclosed fence runs to the end', () {
+      expect(splitConversationProse('a\n```\nb\nc'), const [
+        ConversationProseSegment('a'),
+        ConversationProseSegment('b\nc', code: true),
+      ]);
+    });
+  });
+}
+
+/// A connected session exposing [SshSessionAux] whose state, conversation and
+/// send replies the test scripts.
+class _ChatSession implements SshTerminalSession, SshSessionAux {
+  String harness = '';
+  String muxer = '';
+  List<TerminalTab> tabs = const [];
+
+  /// The transcript; null means the node cannot bind one (unavailable).
+  List<ConversationMessage>? conversation;
+  AgentStatus? conversationStatus = const AgentStatus(state: AgentState.idle);
+
+  /// When set, every send is refused with this reason.
+  String? refuseSend;
+
+  final List<(String, String, String)> fetches = [];
+  final List<(String, String)> sent = [];
+  int resizes = 0;
+  bool closed = false;
+  final Completer<void> _done = Completer<void>();
+
+  @override
+  Stream<List<int>> get stdout => const Stream.empty();
+
+  @override
+  Stream<List<int>> get stderr => const Stream.empty();
+
+  @override
+  Future<void> get done => _done.future;
+
+  @override
+  bool get isAlive => !_done.isCompleted;
+
+  @override
+  ValueListenable<TunnelRoute?>? get tunnelRoute => null;
+
+  @override
+  Future<void> send(List<int> data) async {}
+
+  @override
+  void resize(int columns, int rows, int pixelWidth, int pixelHeight) {
+    resizes += 1;
+  }
+
+  @override
+  Future<void> close() async {
+    closed = true;
+    if (!_done.isCompleted) {
+      _done.complete();
+    }
+  }
+
+  TermState get _state => TermState(
+    cwd: '/repo',
+    stats: const NodeStats(cpu: 3, mem: 40, disk: 50),
+    muxer: muxer,
+    tabs: tabs,
+    harness: muxer.isEmpty ? harness : '',
+  );
+
+  @override
+  Future<TermState?> fetchState() async => _state;
+
+  @override
+  Future<TermState?> tabAction(
+    TerminalTabAction action, {
+    String? id,
+    String? workspace,
+  }) async {
+    if (action == TerminalTabAction.select) {
+      tabs = [for (final tab in tabs) tab.copyWith(active: tab.id == id)];
+    }
+    return _state;
+  }
+
+  @override
+  Future<ConversationSnapshot?> fetchConversation({
+    String? tabId,
+    String? cursor,
+    String? sessionId,
+  }) async {
+    fetches.add((tabId ?? '', cursor ?? '', sessionId ?? ''));
+    final all = conversation;
+    if (all == null) {
+      return ConversationSnapshot.unavailable;
+    }
+    final from = int.tryParse(cursor ?? '');
+    final reset = from == null || sessionId != 'sess-1' || from > all.length;
+    return ConversationSnapshot(
+      available: true,
+      tabId: tabId ?? '',
+      harness: 'claude',
+      sessionId: 'sess-1',
+      model: 'claude-opus-4-6',
+      status: conversationStatus,
+      cursor: '${all.length}',
+      reset: reset,
+      messages: reset ? all : all.sublist(from),
+    );
+  }
+
+  @override
+  Future<ConversationSendResult> sendConversationPrompt(
+    String text, {
+    String? tabId,
+  }) async {
+    sent.add((text, tabId ?? ''));
+    final refusal = refuseSend;
+    if (refusal != null) {
+      return ConversationSendResult.refused(refusal);
+    }
+    conversation = [
+      ...?conversation,
+      ConversationMessage(
+        id: 'u${sent.length}',
+        role: ConversationRole.user,
+        text: text,
+      ),
+    ];
+    return const ConversationSendResult.ok();
+  }
+
+  @override
+  Future<ExecOutput> exec(
+    String command, {
+    Duration timeout = const Duration(seconds: 8),
+  }) async => const ExecOutput(stdout: '', stderr: '', exitCode: 1);
+
+  @override
+  Future<SftpSession> openSftp() async => throw UnimplementedError();
+}

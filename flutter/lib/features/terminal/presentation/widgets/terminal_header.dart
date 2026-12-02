@@ -7,6 +7,9 @@ import 'package:conduit/features/terminal/presentation/widgets/terminal_tab_sele
 import 'package:flutter/material.dart';
 import 'package:flutter/services.dart';
 
+/// The header's Chat / Terminal view toggle.
+const terminalChatToggleKey = Key('terminalChatToggle');
+
 class TerminalHeader extends StatelessWidget {
   const TerminalHeader({
     required this.session,
@@ -19,6 +22,7 @@ class TerminalHeader extends StatelessWidget {
     this.inputLineActive = false,
     this.keyboardUp = false,
     this.onToggleKeyboardCompose,
+    this.onToggleChat,
     super.key,
   });
 
@@ -51,11 +55,21 @@ class TerminalHeader extends StatelessWidget {
   /// is up, otherwise hide or show the input line. Null hides the button.
   final VoidCallback? onToggleKeyboardCompose;
 
+  /// Switches between the terminal and the Chat view. The button shows only
+  /// while the focused tab (or the plain shell) runs a coding agent, or while
+  /// the Chat view is open; null hides it.
+  final VoidCallback? onToggleChat;
+
   @override
   Widget build(BuildContext context) {
     final foreground = palette.foregroundFor(brightness);
     final route = session.tunnelRoute;
     final onOpenTabs = this.onOpenTabs;
+    final onToggleChat = this.onToggleChat;
+    final chatView = session.isChatView;
+    final showChatToggle =
+        onToggleChat != null &&
+        (chatView || session.activeHarness.isNotEmpty);
     final header = Container(
       // Web parity: no vertical padding — the 48px primary row and the 24px
       // meta row carry their own breathing room, so the header stays 72px tall.
@@ -121,6 +135,16 @@ class TerminalHeader extends StatelessWidget {
                         ? palette.accentFor(brightness)
                         : foreground,
                     onPressed: onToggleKeyboardCompose,
+                  ),
+                if (showChatToggle)
+                  _HeaderButton(
+                    key: terminalChatToggleKey,
+                    tooltip: chatView ? 'Terminal' : 'Chat',
+                    icon: chatView
+                        ? Icons.terminal_rounded
+                        : Icons.chat_bubble_outline_rounded,
+                    color: foreground,
+                    onPressed: onToggleChat,
                   ),
                 if (onOpenTabs != null)
                   TerminalTabCountButton(
@@ -525,6 +549,7 @@ class _HeaderButton extends StatelessWidget {
     required this.icon,
     required this.color,
     required this.onPressed,
+    super.key,
   });
 
   final String tooltip;

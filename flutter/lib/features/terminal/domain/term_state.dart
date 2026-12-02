@@ -96,6 +96,7 @@ class TerminalTab {
     this.workspace = '',
     this.active = false,
     this.status,
+    this.harness = '',
   });
 
   /// The muxer-native, opaque id that `select` / `close` address.
@@ -114,6 +115,11 @@ class TerminalTab {
   /// reports none (always on tmux).
   final AgentStatus? status;
 
+  /// The coding agent running in the tab (`claude`, `codex`, `opencode`,
+  /// `pi`), or empty when none is detected (always on tmux). A non-empty
+  /// harness offers the Chat view.
+  final String harness;
+
   /// Parses one entry of the node's `tabs` list, or null when it carries no
   /// usable id.
   static TerminalTab? fromJson(Object? json) {
@@ -126,12 +132,14 @@ class TerminalTab {
     }
     final title = json['title'];
     final workspace = json['workspace'];
+    final harness = json['harness'];
     return TerminalTab(
       id: id,
       title: title is String ? title : '',
       workspace: workspace is String ? workspace : '',
       active: json['active'] == true,
       status: AgentStatus.fromJson(json['status']),
+      harness: harness is String ? harness : '',
     );
   }
 
@@ -141,6 +149,7 @@ class TerminalTab {
     workspace: workspace,
     active: active ?? this.active,
     status: status,
+    harness: harness,
   );
 
   @override
@@ -150,15 +159,17 @@ class TerminalTab {
       other.title == title &&
       other.workspace == workspace &&
       other.active == active &&
-      other.status == status;
+      other.status == status &&
+      other.harness == harness;
 
   @override
-  int get hashCode => Object.hash(id, title, workspace, active, status);
+  int get hashCode =>
+      Object.hash(id, title, workspace, active, status, harness);
 
   @override
   String toString() =>
       'TerminalTab(id: $id, title: $title, workspace: $workspace, '
-      'active: $active, status: $status)';
+      'active: $active, status: $status, harness: $harness)';
 }
 
 /// One snapshot of the active terminal as the node reports it over
@@ -171,6 +182,7 @@ class TermState {
     this.muxer = '',
     this.tabs = const [],
     this.status,
+    this.harness = '',
   });
 
   /// The active working directory; empty when unknown.
@@ -190,11 +202,17 @@ class TermState {
   /// (statuses then ride on [tabs]) or none is reported.
   final AgentStatus? status;
 
+  /// The plain shell's coding agent (`claude`, `codex`, `opencode`, `pi`), or
+  /// empty when none is detected or a muxer is attached (harnesses then ride
+  /// on [tabs]).
+  final String harness;
+
   factory TermState.fromJson(Map<String, dynamic> json) {
     final cwd = json['cwd'];
     final stats = json['stats'];
     final muxer = json['muxer'];
     final tabs = json['tabs'];
+    final harness = json['harness'];
     return TermState(
       cwd: cwd is String ? cwd : '',
       stats: stats is Map<String, dynamic> ? NodeStats.fromJson(stats) : null,
@@ -203,6 +221,7 @@ class TermState {
           ? List.unmodifiable(tabs.map(TerminalTab.fromJson).nonNulls)
           : const [],
       status: AgentStatus.fromJson(json['status']),
+      harness: harness is String ? harness : '',
     );
   }
 
@@ -213,6 +232,7 @@ class TermState {
         other.stats != stats ||
         other.muxer != muxer ||
         other.status != status ||
+        other.harness != harness ||
         other.tabs.length != tabs.length) {
       return false;
     }
@@ -226,12 +246,12 @@ class TermState {
 
   @override
   int get hashCode =>
-      Object.hash(cwd, stats, muxer, status, Object.hashAll(tabs));
+      Object.hash(cwd, stats, muxer, status, harness, Object.hashAll(tabs));
 
   @override
   String toString() =>
       'TermState(cwd: $cwd, stats: $stats, muxer: $muxer, status: $status, '
-      'tabs: $tabs)';
+      'harness: $harness, tabs: $tabs)';
 }
 
 /// A tab mutation the node runs on the attached muxer.

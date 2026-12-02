@@ -3,6 +3,7 @@ import 'dart:convert';
 
 import 'package:conduit/features/sftp/data/demo_sftp_session.dart';
 import 'package:conduit/features/sftp/domain/sftp_session.dart';
+import 'package:conduit/features/terminal/domain/conversation.dart';
 import 'package:conduit/features/terminal/domain/node_status.dart';
 import 'package:conduit/features/terminal/domain/ssh_session_aux.dart';
 import 'package:conduit/features/terminal/domain/ssh_terminal_session.dart';
@@ -48,6 +49,64 @@ const String demoTerminalUnsupported =
     'demo: unknown command.\r\n'
     'This local demo only supports the commands listed by `help`.';
 
+/// The coding agent the demo shell pretends to run, so the Chat view has
+/// something to show.
+const String demoHarness = 'claude';
+
+/// The model the demo conversation reports.
+const String demoModel = 'claude-opus-4-6';
+
+/// The demo conversation's session id.
+const String demoConversationSessionId = 'demo-session';
+
+/// The canned conversation the demo's Chat view opens on.
+const List<ConversationMessage> demoConversation = [
+  ConversationMessage(
+    id: 'demo-1',
+    role: ConversationRole.user,
+    text: 'The `parseDuration` test fails on "90s". Can you fix it?',
+    ts: 1733100000,
+  ),
+  ConversationMessage(
+    id: 'demo-2',
+    role: ConversationRole.assistant,
+    thinking:
+        'The test feeds "90s" and expects 1m30s. parseDuration splits on the '
+        'unit suffix but only handles "m" and "h", so "s" falls through to '
+        'the error branch.',
+    text:
+        'Found it: `parseDuration` only knew minutes and hours, so a seconds '
+        'suffix fell through to the error branch.\n\n'
+        'I added the `s` case in `duration.go`:\n\n'
+        '```go\n'
+        'case \'s\':\n'
+        '    unit = time.Second\n'
+        '```\n\n'
+        '`go test ./...` passes now.',
+    ts: 1733100012,
+  ),
+  ConversationMessage(
+    id: 'demo-3',
+    role: ConversationRole.user,
+    text: 'Great. Add a test for "1h30m" too.',
+    ts: 1733100040,
+  ),
+  ConversationMessage(
+    id: 'demo-4',
+    role: ConversationRole.assistant,
+    thinking: 'A compound value needs the parser to loop over unit groups.',
+    text:
+        'Added `TestParseDurationCompound` with "1h30m" and "2m5s". Both pass '
+        'after making the parser loop over each number-unit group.',
+    ts: 1733100071,
+  ),
+];
+
+/// The reply the demo agent gives to any prompt.
+const String demoConversationReply =
+    'This is the local demo, so no agent is running. On a real node this '
+    'prompt is typed into the coding agent in your terminal.';
+
 /// The banner the demo prints when the session opens.
 const String demoTerminalBanner =
     'tunn.sh demo client\r\n'
@@ -76,6 +135,7 @@ class DemoTerminalSession implements SshTerminalSession, SshSessionAux {
   final StringBuffer _line = StringBuffer();
   bool _closed = false;
   bool _pendingCarriageReturn = false;
+  final List<ConversationMessage> _conversation = List.of(demoConversation);
 
   @override
   Stream<List<int>> get stdout => _stdout.stream;
@@ -147,7 +207,12 @@ class DemoTerminalSession implements SshTerminalSession, SshSessionAux {
       // Canned, like every other demo answer, so the demo's status bar is not
       // an empty row of dashes. Nothing is measured here, and the demo is a
       // plain shell: no muxer, so no tabs.
-      const TermState(cwd: '/', stats: NodeStats(cpu: 7, mem: 42, disk: 61));
+      // The demo shell reports a coding agent so the Chat view can be tried.
+      const TermState(
+        cwd: '/',
+        stats: NodeStats(cpu: 7, mem: 42, disk: 61),
+        harness: demoHarness,
+      );
 
   @override
   Future<TermState?> tabAction(
@@ -155,6 +220,68 @@ class DemoTerminalSession implements SshTerminalSession, SshSessionAux {
     String? id,
     String? workspace,
   }) async => null;
+
+  @override
+  Future<ConversationSnapshot?> fetchConversation({
+    String? tabId,
+    String? cursor,
+    String? sessionId,
+  }) async {
+    if (_closed) {
+      return null;
+    }
+    // The cursor is the number of messages the client already holds; an empty
+    // or foreign cursor (or another session) starts over.
+    final from = int.tryParse(cursor ?? '');
+    final reset =
+        from == null ||
+        from > _conversation.length ||
+        sessionId != demoConversationSessionId;
+    return ConversationSnapshot(
+      available: true,
+      tabId: tabId ?? '',
+      harness: demoHarness,
+      sessionId: demoConversationSessionId,
+      model: demoModel,
+      status: const AgentStatus(state: AgentState.idle),
+      cursor: '${_conversation.length}',
+      reset: reset,
+      messages: List.unmodifiable(
+        reset ? _conversation : _conversation.sublist(from),
+      ),
+    );
+  }
+
+  @override
+  Future<ConversationSendResult> sendConversationPrompt(
+    String text, {
+    String? tabId,
+  }) async {
+    final prompt = text.trim();
+    if (_closed) {
+      return const ConversationSendResult.refused('The demo session ended.');
+    }
+    if (prompt.isEmpty) {
+      return const ConversationSendResult.refused('Nothing to send.');
+    }
+    final n = _conversation.length;
+    _conversation
+      ..add(
+        ConversationMessage(
+          id: 'demo-${n + 1}',
+          role: ConversationRole.user,
+          text: prompt,
+        ),
+      )
+      ..add(
+        ConversationMessage(
+          id: 'demo-${n + 2}',
+          role: ConversationRole.assistant,
+          text: demoConversationReply,
+        ),
+      );
+    return const ConversationSendResult.ok();
+  }
 
   @override
   Future<ExecOutput> exec(
