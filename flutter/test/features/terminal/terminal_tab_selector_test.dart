@@ -235,6 +235,160 @@ void main() {
     });
   });
 
+  group('agent status', () {
+    testWidgets('[N] shows a corner dot only for a blocked background tab', (
+      tester,
+    ) async {
+      final quiet = _TabsController(muxer: 'herdr', tabs: _quietTabs);
+      addTearDown(quiet.dispose);
+      await tester.pumpWidget(header(quiet));
+      expect(find.byKey(terminalTabCountButtonKey), findsOneWidget);
+      expect(find.byKey(terminalTabAlertDotKey), findsNothing);
+
+      // A blocked tab that is the focused one is already in view: no dot.
+      final activeBlocked = _TabsController(
+        muxer: 'herdr',
+        tabs: const [
+          TerminalTab(id: '1', title: 'a', active: true, status: _blocked),
+          TerminalTab(id: '2', title: 'b', status: _working),
+        ],
+      );
+      addTearDown(activeBlocked.dispose);
+      await tester.pumpWidget(header(activeBlocked));
+      expect(find.byKey(terminalTabAlertDotKey), findsNothing);
+
+      final alert = _TabsController(muxer: 'herdr', tabs: _agentTabs);
+      addTearDown(alert.dispose);
+      await tester.pumpWidget(header(alert));
+      final dot = find.byKey(terminalTabAlertDotKey);
+      expect(dot, findsOneWidget);
+      expect(
+        find.descendant(
+          of: find.byKey(terminalTabCountButtonKey),
+          matching: dot,
+        ),
+        findsOneWidget,
+      );
+      // The dot sits at the badge's top-right corner, inside the 40px button.
+      final button = tester.getRect(find.byKey(terminalTabCountButtonKey));
+      final dotRect = tester.getRect(dot);
+      expect(dotRect.center.dx, greaterThan(button.center.dx));
+      expect(dotRect.center.dy, lessThan(button.center.dy));
+      expect(button.contains(dotRect.center), isTrue);
+      expect(button.size, const Size(40, 40));
+    });
+
+    testWidgets('sheet rows: state dots, msg / kind subtitles, quiet idle', (
+      tester,
+    ) async {
+      final session = _TabsController(muxer: 'herdr', tabs: _agentTabs);
+      addTearDown(session.dispose);
+      await tester.pumpWidget(header(session));
+      await tester.tap(find.byKey(terminalTabCountButtonKey));
+      await tester.pumpAndSettle();
+
+      Color dotColor(String id) {
+        final dot = tester.widget<AgentStatusDot>(
+          find.byKey(terminalTabStatusDotKey(id)),
+        );
+        return dot.color;
+      }
+
+      const palette = AppPalette.catppuccin;
+      const b = Brightness.dark;
+      expect(dotColor('w'), agentStatusColor(AgentState.working, palette, b));
+      expect(dotColor('b'), agentStatusColor(AgentState.blocked, palette, b));
+      expect(dotColor('q'), agentStatusColor(AgentState.blocked, palette, b));
+      expect(dotColor('d'), agentStatusColor(AgentState.done, palette, b));
+      expect(dotColor('e'), agentStatusColor(AgentState.error, palette, b));
+      // Idle and status-less rows stay calm: no dot, no subtitle.
+      expect(find.byKey(terminalTabStatusDotKey('i')), findsNothing);
+      expect(find.byKey(terminalTabStatusDotKey('n')), findsNothing);
+      expect(find.text('napping'), findsNothing);
+
+      Finder inRow(String id, String text) => find.descendant(
+        of: find.byKey(terminalTabRowKey(id)),
+        matching: find.text(text),
+      );
+      expect(inRow('w', 'Running tests'), findsOneWidget);
+      expect(inRow('b', 'Allow git push?'), findsOneWidget);
+      expect(inRow('q', 'Needs answer'), findsOneWidget);
+      expect(inRow('e', 'Build failed'), findsOneWidget);
+      // done without a msg: a dot and no subtitle.
+      expect(
+        find.descendant(
+          of: find.byKey(terminalTabRowKey('d')),
+          matching: find.byType(Text),
+        ),
+        findsOneWidget,
+      );
+
+      // A plain row keeps its 48px height; a subtitle row grows only a little.
+      expect(tester.getSize(find.byKey(terminalTabRowKey('n'))).height, 48);
+      expect(tester.getSize(find.byKey(terminalTabRowKey('i'))).height, 48);
+      expect(
+        tester.getSize(find.byKey(terminalTabRowKey('b'))).height,
+        inInclusiveRange(48, 56),
+      );
+      expect(tester.takeException(), isNull);
+    });
+
+    testWidgets('tmux tabs without status render exactly as before', (
+      tester,
+    ) async {
+      final session = _TabsController(muxer: 'tmux', tabs: _tmuxTabs);
+      addTearDown(session.dispose);
+      await tester.pumpWidget(header(session));
+      expect(find.byKey(terminalTabAlertDotKey), findsNothing);
+      await tester.tap(find.byKey(terminalTabCountButtonKey));
+      await tester.pumpAndSettle();
+      expect(find.byType(AgentStatusDot), findsNothing);
+      for (final id in const ['@1', '@2', '@3']) {
+        expect(tester.getSize(find.byKey(terminalTabRowKey(id))).height, 48);
+      }
+    });
+
+    test('agentStatusSubtitle fallbacks by kind', () {
+      expect(agentStatusSubtitle(null), isNull);
+      expect(
+        agentStatusSubtitle(
+          const AgentStatus(state: AgentState.idle, msg: 'x'),
+        ),
+        isNull,
+      );
+      expect(
+        agentStatusSubtitle(const AgentStatus(state: AgentState.done)),
+        isNull,
+      );
+      expect(
+        agentStatusSubtitle(
+          const AgentStatus(
+            state: AgentState.blocked,
+            kind: AgentBlockedKind.permission,
+          ),
+        ),
+        'Needs permission',
+      );
+      expect(
+        agentStatusSubtitle(
+          const AgentStatus(
+            state: AgentState.blocked,
+            kind: AgentBlockedKind.auth,
+          ),
+        ),
+        'Needs sign-in',
+      );
+      expect(
+        agentStatusSubtitle(const AgentStatus(state: AgentState.blocked)),
+        'Needs input',
+      );
+      expect(
+        agentStatusColor(AgentState.idle, AppPalette.tunn, Brightness.dark),
+        isNull,
+      );
+    });
+  });
+
   test('groupTerminalTabs keeps first-seen workspace order', () {
     final groups = groupTerminalTabs(_herdrTabs);
     expect(groups.map((group) => group.workspace), ['webapp', 'infra']);
@@ -253,6 +407,55 @@ const _herdrTabs = [
   TerminalTab(id: '1', title: 'agents', workspace: 'webapp'),
   TerminalTab(id: '3', title: 'deploy', workspace: 'infra', active: true),
   TerminalTab(id: '2', title: 'shell', workspace: 'webapp'),
+];
+
+const _working = AgentStatus(state: AgentState.working, msg: 'Running tests');
+const _blocked = AgentStatus(
+  state: AgentState.blocked,
+  kind: AgentBlockedKind.permission,
+  msg: 'Allow git push?',
+);
+
+/// A herdr session with every agent state across its tabs; `b` is blocked in
+/// the background.
+const _agentTabs = [
+  TerminalTab(id: 'w', title: 'claude', active: true, status: _working),
+  TerminalTab(id: 'b', title: 'codex', status: _blocked),
+  TerminalTab(
+    id: 'q',
+    title: 'amp',
+    status: AgentStatus(
+      state: AgentState.blocked,
+      kind: AgentBlockedKind.question,
+    ),
+  ),
+  TerminalTab(
+    id: 'd',
+    title: 'docs',
+    status: AgentStatus(state: AgentState.done),
+  ),
+  TerminalTab(
+    id: 'e',
+    title: 'ci',
+    status: AgentStatus(state: AgentState.error, msg: 'Build failed'),
+  ),
+  TerminalTab(
+    id: 'i',
+    title: 'idle',
+    status: AgentStatus(state: AgentState.idle, msg: 'napping'),
+  ),
+  TerminalTab(id: 'n', title: 'shell'),
+];
+
+/// Working / done / idle only: nothing waits on the user.
+const _quietTabs = [
+  TerminalTab(id: '1', title: 'a', active: true),
+  TerminalTab(id: '2', title: 'b', status: _working),
+  TerminalTab(
+    id: '3',
+    title: 'c',
+    status: AgentStatus(state: AgentState.done),
+  ),
 ];
 
 /// A controller whose muxer state the test sets directly; tab actions are

@@ -205,6 +205,140 @@ void main() {
       expect(state.muxer, 'zellij');
       expect(state.tabs, const [TerminalTab(id: '0', title: '')]);
     });
+
+    test('parses the pinned PRD #333 wire contract', () {
+      final state = TermState.fromJson(
+        jsonDecode('''
+{
+  "cwd": "/repo/webapp",
+  "stats": { "cpu": 3, "mem": 41, "disk": 72 },
+  "muxer": "herdr",
+  "status": { "state": "blocked", "kind": "permission", "msg": "Allow git push?" },
+  "tabs": [
+    {
+      "id": "w1:t1",
+      "title": "agents",
+      "workspace": "webapp",
+      "active": true,
+      "status": { "state": "blocked", "kind": "permission", "msg": "Allow git push?" }
+    },
+    { "id": "w1:t2", "title": "shell", "workspace": "webapp" }
+  ]
+}
+''')
+            as Map<String, dynamic>,
+      );
+      const blocked = AgentStatus(
+        state: AgentState.blocked,
+        kind: AgentBlockedKind.permission,
+        msg: 'Allow git push?',
+      );
+      expect(state.status, blocked);
+      expect(state.tabs.first.status, blocked);
+      expect(state.tabs.last.status, isNull);
+      expect(
+        state,
+        const TermState(
+          cwd: '/repo/webapp',
+          stats: NodeStats(cpu: 3, mem: 41, disk: 72),
+          muxer: 'herdr',
+          status: blocked,
+          tabs: [
+            TerminalTab(
+              id: 'w1:t1',
+              title: 'agents',
+              workspace: 'webapp',
+              active: true,
+              status: blocked,
+            ),
+            TerminalTab(id: 'w1:t2', title: 'shell', workspace: 'webapp'),
+          ],
+        ),
+      );
+    });
+
+    test('an omitted or null status parses as null', () {
+      expect(TermState.fromJson(const {}).status, isNull);
+      expect(TermState.fromJson(const {'status': null}).status, isNull);
+      expect(
+        TerminalTab.fromJson(const {'id': '1', 'status': null})!.status,
+        isNull,
+      );
+    });
+
+    test('a status differing only in state breaks equality', () {
+      const working = TermState(status: AgentStatus(state: AgentState.working));
+      const done = TermState(status: AgentStatus(state: AgentState.done));
+      expect(working == done, isFalse);
+      expect(
+        working,
+        const TermState(status: AgentStatus(state: AgentState.working)),
+      );
+      expect(
+        const TerminalTab(id: '1', title: 'a').copyWith(active: true),
+        const TerminalTab(id: '1', title: 'a', active: true),
+      );
+      const tab = TerminalTab(
+        id: '1',
+        title: 'a',
+        status: AgentStatus(state: AgentState.done),
+      );
+      expect(tab.copyWith(active: true).status, tab.status);
+    });
+  });
+
+  group('AgentStatus.fromJson', () {
+    test('parses every known state', () {
+      for (final state in AgentState.values) {
+        expect(
+          AgentStatus.fromJson({'state': state.name}),
+          AgentStatus(state: state),
+        );
+      }
+    });
+
+    test('an unknown, missing or mistyped state is ignored', () {
+      expect(AgentStatus.fromJson(const {'state': 'thinking'}), isNull);
+      expect(AgentStatus.fromJson(const {'msg': 'hi'}), isNull);
+      expect(AgentStatus.fromJson(const {'state': 3}), isNull);
+      expect(AgentStatus.fromJson('blocked'), isNull);
+      expect(AgentStatus.fromJson(null), isNull);
+      // An unknown tab status never drops the tab itself.
+      final tab = TerminalTab.fromJson(const {
+        'id': '1',
+        'title': 'a',
+        'status': {'state': 'thinking'},
+      });
+      expect(tab, const TerminalTab(id: '1', title: 'a'));
+    });
+
+    test('reads each blocked kind; an unknown kind is null', () {
+      for (final kind in AgentBlockedKind.values) {
+        expect(
+          AgentStatus.fromJson({'state': 'blocked', 'kind': kind.name}),
+          AgentStatus(state: AgentState.blocked, kind: kind),
+        );
+      }
+      expect(
+        AgentStatus.fromJson(const {'state': 'blocked', 'kind': 'sudo'}),
+        const AgentStatus(state: AgentState.blocked),
+      );
+    });
+
+    test('keeps kind only while blocked and trims msg', () {
+      expect(
+        AgentStatus.fromJson(const {
+          'state': 'working',
+          'kind': 'permission',
+          'msg': '  Running tests  ',
+        }),
+        const AgentStatus(state: AgentState.working, msg: 'Running tests'),
+      );
+      expect(
+        AgentStatus.fromJson(const {'state': 'done', 'msg': 42}),
+        const AgentStatus(state: AgentState.done),
+      );
+    });
   });
 
   group('node status helpers', () {

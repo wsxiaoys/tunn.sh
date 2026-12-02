@@ -21,6 +21,94 @@ Key terminalTabRowKey(String id) => Key('terminalTabRow:$id');
 /// One tab's close button in the sheet.
 Key terminalTabCloseKey(String id) => Key('terminalTabClose:$id');
 
+/// The `[N]` button's corner dot: a background tab's agent is blocked.
+const terminalTabAlertDotKey = Key('terminalTabAlertDot');
+
+/// One tab's agent status dot in the sheet.
+Key terminalTabStatusDotKey(String id) => Key('terminalTabStatusDot:$id');
+
+/// The dot colour for an agent [state], or null for [AgentState.idle]: a
+/// resting agent draws nothing, so only states worth a glance carry colour.
+Color? agentStatusColor(
+  AgentState state,
+  AppPalette palette,
+  Brightness brightness,
+) => switch (state) {
+  AgentState.idle => null,
+  AgentState.working => palette.terminalThemeFor(brightness).cyan,
+  // Warm coral: urgent, but distinct from a hard error's red.
+  AgentState.blocked => Color.lerp(
+    palette.dangerFor(brightness),
+    palette.warningFor(brightness),
+    0.35,
+  )!,
+  AgentState.done => palette.success,
+  AgentState.error => palette.dangerFor(brightness),
+};
+
+/// The compact status line for [status]: its own message, or for a blocked
+/// agent without one a short reason from its kind. Null when there is nothing
+/// worth a line (no status, idle, or a non-blocked state with no message).
+String? agentStatusSubtitle(AgentStatus? status) {
+  if (status == null || status.state == AgentState.idle) {
+    return null;
+  }
+  if (status.msg.isNotEmpty) {
+    return status.msg;
+  }
+  if (!status.isBlocked) {
+    return null;
+  }
+  return switch (status.kind) {
+    AgentBlockedKind.permission => 'Needs permission',
+    AgentBlockedKind.question => 'Needs answer',
+    AgentBlockedKind.auth => 'Needs sign-in',
+    null => 'Needs input',
+  };
+}
+
+/// A short label for [status] that is never empty: [agentStatusSubtitle], or
+/// the state's own name.
+String agentStatusLabel(AgentStatus status) =>
+    agentStatusSubtitle(status) ??
+    switch (status.state) {
+      AgentState.idle => 'Idle',
+      AgentState.working => 'Working',
+      AgentState.blocked => 'Needs input',
+      AgentState.done => 'Done',
+      AgentState.error => 'Error',
+    };
+
+/// A small solid status dot.
+class AgentStatusDot extends StatelessWidget {
+  const AgentStatusDot({
+    required this.color,
+    this.size = 8,
+    this.ring,
+    super.key,
+  });
+
+  final Color color;
+  final double size;
+
+  /// An optional outline that separates the dot from what it overlaps.
+  final Color? ring;
+
+  @override
+  Widget build(BuildContext context) {
+    final ring = this.ring;
+    return Container(
+      width: size,
+      height: size,
+      decoration: BoxDecoration(
+        color: color,
+        shape: BoxShape.circle,
+        border: ring == null ? null : Border.all(color: ring, width: 1.5),
+      ),
+    );
+  }
+}
+
 /// A mobile-browser-style tab counter: the muxer's tab count in a rounded
 /// square. Renders nothing for a plain shell or a muxer with no tabs, so it
 /// never costs a pixel when there is nothing to switch to.
@@ -31,6 +119,7 @@ class TerminalTabCountButton extends StatelessWidget {
     required this.brightness,
     required this.onPressed,
     this.color,
+    this.background,
     super.key,
   });
 
@@ -42,6 +131,10 @@ class TerminalTabCountButton extends StatelessWidget {
   /// The glyph colour; defaults to the palette foreground.
   final Color? color;
 
+  /// The surface the button sits on, used to ring the alert dot; defaults to
+  /// the palette canvas.
+  final Color? background;
+
   @override
   Widget build(BuildContext context) {
     if (!session.hasTabs) {
@@ -49,11 +142,35 @@ class TerminalTabCountButton extends StatelessWidget {
     }
     final count = session.tabs.length;
     final foreground = color ?? palette.foregroundFor(brightness);
+    final alert = session.hasBackgroundBlockedTab;
+    final badge = Container(
+      constraints: const BoxConstraints(minWidth: 20),
+      height: 20,
+      padding: const EdgeInsets.symmetric(horizontal: 4),
+      alignment: Alignment.center,
+      decoration: BoxDecoration(
+        borderRadius: BorderRadius.circular(5),
+        border: Border.all(color: foreground, width: 1.6),
+      ),
+      child: Text(
+        count > 99 ? '99+' : '$count',
+        style: TextStyle(
+          color: foreground,
+          fontSize: 11,
+          height: 1,
+          fontWeight: FontWeight.w800,
+          fontFeatures: const [FontFeature.tabularFigures()],
+        ),
+      ),
+    );
+    final tabsLabel = '$count ${count == 1 ? 'tab' : 'tabs'}';
     return Tooltip(
-      message: '$count ${count == 1 ? 'tab' : 'tabs'}',
+      message: alert ? '$tabsLabel · a tab needs input' : tabsLabel,
       child: Semantics(
         button: true,
-        label: 'Tabs, $count open',
+        label: alert
+            ? 'Tabs, $count open, a tab needs input'
+            : 'Tabs, $count open',
         child: InkResponse(
           key: terminalTabCountButtonKey,
           onTap: onPressed,
@@ -62,26 +179,30 @@ class TerminalTabCountButton extends StatelessWidget {
             width: 40,
             height: 40,
             child: Center(
-              child: Container(
-                constraints: const BoxConstraints(minWidth: 20),
-                height: 20,
-                padding: const EdgeInsets.symmetric(horizontal: 4),
-                alignment: Alignment.center,
-                decoration: BoxDecoration(
-                  borderRadius: BorderRadius.circular(5),
-                  border: Border.all(color: foreground, width: 1.6),
-                ),
-                child: Text(
-                  count > 99 ? '99+' : '$count',
-                  style: TextStyle(
-                    color: foreground,
-                    fontSize: 11,
-                    height: 1,
-                    fontWeight: FontWeight.w800,
-                    fontFeatures: const [FontFeature.tabularFigures()],
-                  ),
-                ),
-              ),
+              child: alert
+                  ? Stack(
+                      clipBehavior: Clip.none,
+                      children: [
+                        badge,
+                        Positioned(
+                          top: -3.5,
+                          right: -3.5,
+                          child: AgentStatusDot(
+                            key: terminalTabAlertDotKey,
+                            color: agentStatusColor(
+                              AgentState.blocked,
+                              palette,
+                              brightness,
+                            )!,
+                            size: 9,
+                            // A ring in the bar's colour cuts the dot cleanly
+                            // out of the badge's border.
+                            ring: background ?? palette.canvasFor(brightness),
+                          ),
+                        ),
+                      ],
+                    )
+                  : badge,
             ),
           ),
         ),
@@ -352,7 +473,13 @@ class _TabRow extends StatelessWidget {
   Widget build(BuildContext context) {
     final accent = palette.accentFor(brightness);
     final foreground = palette.foregroundFor(brightness);
+    final muted = palette.mutedForegroundFor(brightness);
     final title = tab.title.isEmpty ? tab.id : tab.title;
+    final status = tab.status;
+    final dotColor = status == null
+        ? null
+        : agentStatusColor(status.state, palette, brightness);
+    final subtitle = agentStatusSubtitle(status);
     return Dismissible(
       key: ValueKey('dismiss:${tab.id}'),
       direction: DismissDirection.endToStart,
@@ -382,8 +509,8 @@ class _TabRow extends StatelessWidget {
           child: InkWell(
             key: terminalTabRowKey(tab.id),
             onTap: onSelect,
-            child: SizedBox(
-              height: 48,
+            child: ConstrainedBox(
+              constraints: const BoxConstraints(minHeight: 48),
               child: Row(
                 children: [
                   const SizedBox(width: 12),
@@ -392,34 +519,62 @@ class _TabRow extends StatelessWidget {
                         ? Icons.radio_button_checked_rounded
                         : Icons.tab_rounded,
                     size: 18,
-                    color: tab.active
-                        ? accent
-                        : palette.mutedForegroundFor(brightness),
+                    color: tab.active ? accent : muted,
                   ),
                   const SizedBox(width: 12),
                   Expanded(
-                    child: Text(
-                      title,
-                      maxLines: 1,
-                      overflow: TextOverflow.ellipsis,
-                      style: TextStyle(
-                        color: foreground,
-                        fontSize: 14,
-                        fontWeight: tab.active
-                            ? FontWeight.w700
-                            : FontWeight.w500,
+                    child: Padding(
+                      padding: EdgeInsets.symmetric(
+                        vertical: subtitle == null ? 0 : 6,
+                      ),
+                      child: Column(
+                        mainAxisSize: MainAxisSize.min,
+                        crossAxisAlignment: CrossAxisAlignment.start,
+                        children: [
+                          Text(
+                            title,
+                            maxLines: 1,
+                            overflow: TextOverflow.ellipsis,
+                            style: TextStyle(
+                              color: foreground,
+                              fontSize: 14,
+                              fontWeight: tab.active
+                                  ? FontWeight.w700
+                                  : FontWeight.w500,
+                            ),
+                          ),
+                          if (subtitle != null) ...[
+                            const SizedBox(height: 2),
+                            Text(
+                              subtitle,
+                              maxLines: 1,
+                              overflow: TextOverflow.ellipsis,
+                              style: TextStyle(
+                                color: status!.isBlocked ? dotColor : muted,
+                                fontSize: 12,
+                                height: 1.2,
+                              ),
+                            ),
+                          ],
+                        ],
                       ),
                     ),
                   ),
+                  if (dotColor != null) ...[
+                    const SizedBox(width: 8),
+                    Tooltip(
+                      message: agentStatusLabel(status!),
+                      child: AgentStatusDot(
+                        key: terminalTabStatusDotKey(tab.id),
+                        color: dotColor,
+                      ),
+                    ),
+                  ],
                   IconButton(
                     key: terminalTabCloseKey(tab.id),
                     tooltip: 'Close tab',
                     onPressed: onClose,
-                    icon: Icon(
-                      Icons.close_rounded,
-                      size: 18,
-                      color: palette.mutedForegroundFor(brightness),
-                    ),
+                    icon: Icon(Icons.close_rounded, size: 18, color: muted),
                   ),
                 ],
               ),

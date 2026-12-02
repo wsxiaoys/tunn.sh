@@ -113,6 +113,7 @@ class TerminalSessionController extends ChangeNotifier {
   NodeStats? _nodeStats;
   String _muxer = '';
   List<TerminalTab> _tabs = const [];
+  AgentStatus? _agentStatus;
   Timer? _stateTimer;
   Timer? _cpuWarmupTimer;
   Timer? _prefetchTimer;
@@ -181,6 +182,16 @@ class TerminalSessionController extends ChangeNotifier {
 
   /// Whether the tab selector has anything to offer: a muxer with tabs.
   bool get hasTabs => _muxer.isNotEmpty && _tabs.isNotEmpty;
+
+  /// The plain shell's agent status (OSC 7501), or null when none is reported
+  /// or a muxer is attached (per-tab statuses ride on [tabs] then).
+  AgentStatus? get agentStatus => _agentStatus;
+
+  /// Whether a tab other than the focused one has an agent blocked on the
+  /// user — the `[N]` button's alert dot.
+  bool get hasBackgroundBlockedTab =>
+      hasTabs &&
+      tabs.any((tab) => !tab.active && (tab.status?.isBlocked ?? false));
 
   /// The auxiliary capabilities of the active session, when it exposes any.
   SshSessionAux? get _aux {
@@ -698,6 +709,7 @@ class TerminalSessionController extends ChangeNotifier {
     _nodeStats = null;
     _muxer = '';
     _tabs = const [];
+    _agentStatus = null;
   }
 
   /// Debounces a files prefetch for a new [cwd], so a shell that walks through
@@ -783,6 +795,10 @@ class TerminalSessionController extends ChangeNotifier {
     }
     if (!listEquals(state.tabs, _tabs)) {
       _tabs = state.tabs;
+      changed = true;
+    }
+    if (state.status != _agentStatus) {
+      _agentStatus = state.status;
       changed = true;
     }
     if (changed) {
