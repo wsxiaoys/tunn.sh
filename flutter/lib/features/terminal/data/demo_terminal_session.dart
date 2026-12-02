@@ -74,7 +74,7 @@ const List<ConversationMessage> demoConversation = [
         'The test feeds "90s" and expects 1m30s. Start with the parser and '
         'the failing test.',
     text: 'Let me look at `parseDuration` and the failing test.',
-    tools: ['Read', 'Read'],
+    toolCalls: 2,
     ts: 1733100004,
   ),
   ConversationMessage(
@@ -92,7 +92,7 @@ const List<ConversationMessage> demoConversation = [
         '    unit = time.Second\n'
         '```\n\n'
         '`go test ./...` passes now.',
-    tools: ['Edit', 'Bash'],
+    toolCalls: 2,
     ts: 1733100012,
   ),
   ConversationMessage(
@@ -108,7 +108,7 @@ const List<ConversationMessage> demoConversation = [
     text:
         'Added `TestParseDurationCompound` with "1h30m" and "2m5s". Both pass '
         'after making the parser loop over each number-unit group.',
-    tools: ['Edit', 'Edit', 'Bash'],
+    toolCalls: 3,
     ts: 1733100071,
   ),
 ];

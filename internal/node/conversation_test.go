@@ -110,7 +110,7 @@ const claudeFixture = `{"type":"user","uuid":"u1","timestamp":"2025-01-02T03:04:
 // TestParseClaude pins the Claude Code reader: meta messages vanish, wrappers
 // are stripped, and a turn splits at its steps — text, tool calls, text read as
 // two assistant messages, the tool-call-only record folding forward into the
-// step it led to and naming its tool there.
+// step it led to and counting there.
 func TestParseClaude(t *testing.T) {
 	msgs, model := parseTranscript(harnessClaude, []byte(claudeFixture))
 	if model != "claude-opus-4-6" {
@@ -119,8 +119,8 @@ func TestParseClaude(t *testing.T) {
 	want := []convMessage{
 		{ID: "u1", Role: "user", Text: "Fix the test", TS: 1735787045},
 		{ID: "u3", Role: "user", Text: "Run the suite too"},
-		{ID: "a1", Role: "assistant", Text: "Fixed in foo_test.go.", Thinking: "Checked line 42...", Tools: []string{"Edit"}, TS: 1735787052},
-		{ID: "a2", Role: "assistant", Text: "Then re-ran the suite.", Tools: []string{"Bash"}},
+		{ID: "a1", Role: "assistant", Text: "Fixed in foo_test.go.", Thinking: "Checked line 42...", ToolCalls: 1, TS: 1735787052},
+		{ID: "a2", Role: "assistant", Text: "Then re-ran the suite.", ToolCalls: 1},
 	}
 	assertMessages(t, msgs, want)
 }
@@ -134,7 +134,7 @@ func assertMessages(t *testing.T, got, want []convMessage) {
 	for i := range want {
 		g, w := got[i], want[i]
 		if g.ID != w.ID || g.Role != w.Role || g.Text != w.Text || g.Thinking != w.Thinking || g.TS != w.TS ||
-			strings.Join(g.Tools, ",") != strings.Join(w.Tools, ",") {
+			g.ToolCalls != w.ToolCalls {
 			t.Errorf("message %d = %+v, want %+v", i, g, w)
 		}
 	}
@@ -142,8 +142,8 @@ func assertMessages(t *testing.T, got, want []convMessage) {
 
 // TestCoalesceSplitsAtToolBoundaries is the card's repro: "Let me check…",
 // a tool call, then "Found it" is two messages, not one wall of text. The
-// tool calls land on the step they led to, in call order, each call counted
-// once however often the transcript writes it.
+// tool calls count on the step they led to, each call once however often the
+// transcript writes it, and a tool_result-only user turn counts nothing.
 func TestCoalesceSplitsAtToolBoundaries(t *testing.T) {
 	fixture := `{"type":"user","uuid":"u1","message":{"role":"user","content":"Why does the parser loop?"}}
 {"type":"assistant","uuid":"a1","message":{"role":"assistant","content":[{"type":"text","text":"Let me check the parser."},{"type":"tool_use","id":"t1","name":"Read","input":{"file_path":"/secret/path.go"}}]}}
@@ -156,21 +156,21 @@ func TestCoalesceSplitsAtToolBoundaries(t *testing.T) {
 	msgs, _ := parseTranscript(harnessClaude, []byte(fixture))
 	assertMessages(t, msgs, []convMessage{
 		{ID: "u1", Role: "user", Text: "Why does the parser loop?"},
-		{ID: "a1", Role: "assistant", Text: "Let me check the parser.", Tools: []string{"Read"}},
-		{ID: "a2", Role: "assistant", Text: "Found it: the cursor never rewinds.", Tools: []string{"Read", "Bash", "Read"}},
+		{ID: "a1", Role: "assistant", Text: "Let me check the parser.", ToolCalls: 1},
+		{ID: "a2", Role: "assistant", Text: "Found it: the cursor never rewinds.", ToolCalls: 3},
 	})
-	// Tool detail never reaches the wire: only names.
+	// Tool detail never reaches the wire, names included: only a count.
 	b, err := json.Marshal(msgs)
 	if err != nil {
 		t.Fatal(err)
 	}
-	for _, leak := range []string{"secret", "result body", "go test", "t1", "toolIDs"} {
+	for _, leak := range []string{"secret", "result body", "go test", "t1", "toolIDs", "Read", "Bash", `"tools"`} {
 		if strings.Contains(string(b), leak) {
 			t.Errorf("wire carries %q: %s", leak, b)
 		}
 	}
-	if !strings.Contains(string(b), `"tools":["Read"]`) {
-		t.Errorf("wire = %s, want a tools array", b)
+	if !strings.Contains(string(b), `"toolCalls":1,`) || !strings.Contains(string(b), `"toolCalls":3`) {
+		t.Errorf("wire = %s, want toolCalls counts", b)
 	}
 }
 
@@ -181,17 +181,17 @@ func TestCoalesceBothTextSidesStaySeparate(t *testing.T) {
 	got := coalesce([]convMessage{
 		{ID: "a", Role: "assistant", Text: "one"},
 		{ID: "b", Role: "assistant", Text: "two"},
-		{ID: "c", Role: "assistant", Thinking: "hmm", Tools: []string{"Grep"}},
+		{ID: "c", Role: "assistant", Thinking: "hmm", ToolCalls: 1, toolIDs: []string{""}},
 		{ID: "u", Role: "user", Text: "stop"},
-		{ID: "d", Role: "assistant", Tools: []string{"Read"}, toolIDs: []string{"x"}},
-		{ID: "e", Role: "assistant", Tools: []string{"Read"}, toolIDs: []string{"x"}},
+		{ID: "d", Role: "assistant", ToolCalls: 1, toolIDs: []string{"x"}},
+		{ID: "e", Role: "assistant", ToolCalls: 1, toolIDs: []string{"x"}},
 	})
 	assertMessages(t, got, []convMessage{
 		{ID: "a", Role: "assistant", Text: "one"},
 		{ID: "b", Role: "assistant", Text: "two"},
-		{ID: "c", Role: "assistant", Thinking: "hmm", Tools: []string{"Grep"}},
+		{ID: "c", Role: "assistant", Thinking: "hmm", ToolCalls: 1},
 		{ID: "u", Role: "user", Text: "stop"},
-		{ID: "d", Role: "assistant", Tools: []string{"Read"}},
+		{ID: "d", Role: "assistant", ToolCalls: 1},
 	})
 }
 
@@ -228,8 +228,8 @@ func TestParseCodex(t *testing.T) {
 	if msgs[1].TS != 1735787047 {
 		t.Errorf("coalesced ts = %d, want the first fragment's", msgs[1].TS)
 	}
-	if strings.Join(msgs[1].Tools, ",") != "shell" {
-		t.Errorf("tools = %v, want [shell]", msgs[1].Tools)
+	if msgs[1].ToolCalls != 1 {
+		t.Errorf("toolCalls = %d, want 1", msgs[1].ToolCalls)
 	}
 }
 
@@ -251,13 +251,55 @@ func TestParseCodexStepsSplit(t *testing.T) {
 	assertMessages(t, msgs, []convMessage{
 		{ID: hashID(lines[0]), Role: "user", Text: "Why does it loop?", TS: 1735787046},
 		{ID: hashID(lines[1]), Role: "assistant", Text: "Let me check the parser.", Thinking: "Look at the parser", TS: 1735787047},
-		{ID: hashID(lines[3]), Role: "assistant", Text: "Found it: the cursor never rewinds.", Thinking: "Found the rewind bug", Tools: []string{"shell", "apply_patch"}, TS: 1735787049},
+		{ID: hashID(lines[3]), Role: "assistant", Text: "Found it: the cursor never rewinds.", Thinking: "Found the rewind bug", ToolCalls: 2, TS: 1735787049},
 	})
 	for _, m := range msgs {
 		if m.Text == "" {
 			t.Errorf("empty bubble: %+v", m)
 		}
 	}
+}
+
+// TestToolCallCount pins the count the tool row shows: a text / call / text
+// turn counts its one call on the step the call led to, the same call written
+// twice counts once, and a tool_result-only user turn contributes nothing.
+func TestToolCallCount(t *testing.T) {
+	fixture := `{"type":"user","uuid":"u1","message":{"role":"user","content":"Fix it"}}
+{"type":"assistant","uuid":"a1","message":{"role":"assistant","content":[{"type":"text","text":"Looking."}]}}
+{"type":"assistant","uuid":"a2","message":{"role":"assistant","content":[{"type":"tool_use","id":"t1","name":"Read","input":{}}]}}
+{"type":"assistant","uuid":"a2b","message":{"role":"assistant","content":[{"type":"tool_use","id":"t1","name":"Read","input":{}}]}}
+{"type":"user","uuid":"r1","message":{"role":"user","content":[{"type":"tool_result","tool_use_id":"t1","content":"ok"},{"type":"tool_use","id":"bogus","name":"Bash","input":{}}]}}
+{"type":"assistant","uuid":"a3","message":{"role":"assistant","content":[{"type":"text","text":"Fixed."}]}}
+`
+	msgs, _ := parseTranscript(harnessClaude, []byte(fixture))
+	assertMessages(t, msgs, []convMessage{
+		{ID: "u1", Role: "user", Text: "Fix it"},
+		{ID: "a1", Role: "assistant", Text: "Looking."},
+		{ID: "a2", Role: "assistant", Text: "Fixed.", ToolCalls: 1},
+	})
+	// A user turn's body never counts a call, even when it carries one.
+	if n, ids := assistantTools("user", 2, []string{"a", "b"}); n != 0 || ids != nil {
+		t.Errorf("assistantTools(user) = %d %v, want 0 nil", n, ids)
+	}
+}
+
+// TestCodexToolCallMergesForward: a codex function_call (and a local shell
+// call, which names no tool at all) is a call of its own that counts on the
+// step it led to; a repeated call id counts once.
+func TestCodexToolCallMergesForward(t *testing.T) {
+	fixture := `{"timestamp":"2025-01-02T03:04:06Z","type":"response_item","payload":{"type":"message","role":"user","content":[{"type":"input_text","text":"Run it"}]}}
+{"timestamp":"2025-01-02T03:04:07Z","type":"response_item","payload":{"type":"function_call","name":"shell","arguments":"{}","call_id":"c1"}}
+{"timestamp":"2025-01-02T03:04:08Z","type":"response_item","payload":{"type":"function_call","name":"shell","arguments":"{}","call_id":"c1"}}
+{"timestamp":"2025-01-02T03:04:09Z","type":"response_item","payload":{"type":"local_shell_call","call_id":"c2","action":{"command":["ls"]}}}
+{"timestamp":"2025-01-02T03:04:10Z","type":"response_item","payload":{"type":"function_call_output","call_id":"c1","output":"ok"}}
+{"timestamp":"2025-01-02T03:04:11Z","type":"response_item","payload":{"type":"message","role":"assistant","content":[{"type":"output_text","text":"Done."}]}}
+`
+	msgs, _ := parseTranscript(harnessCodex, []byte(fixture))
+	lines := strings.Split(fixture, "\n")
+	assertMessages(t, msgs, []convMessage{
+		{ID: hashID(lines[0]), Role: "user", Text: "Run it", TS: 1735787046},
+		{ID: hashID(lines[1]), Role: "assistant", Text: "Done.", ToolCalls: 2, TS: 1735787047},
+	})
 }
 
 // TestCodexSubagentFilter: a child rollout is never the pane's session, even
@@ -529,13 +571,13 @@ func TestParsePiToolCallMergesForward(t *testing.T) {
 	lines := strings.Split(fixture, "\n")
 	assertMessages(t, msgs, []convMessage{
 		{ID: hashID(lines[0]), Role: "user", Text: "Why does it loop?", TS: 1796185685},
-		{ID: hashID(lines[1]), Role: "assistant", Text: "Let me check the parser.", Tools: []string{"read"}, TS: 1796185686},
-		{ID: hashID(lines[3]), Role: "assistant", Text: "Found it.", Thinking: "the cursor", Tools: []string{"bash", "read"}, TS: 1796185688},
+		{ID: hashID(lines[1]), Role: "assistant", Text: "Let me check the parser.", ToolCalls: 1, TS: 1796185686},
+		{ID: hashID(lines[3]), Role: "assistant", Text: "Found it.", Thinking: "the cursor", ToolCalls: 2, TS: 1796185688},
 	})
 }
 
-// TestOpencodeToolParts: an OpenCode assistant row's tool parts name their
-// tool, and a tool-only row folds into the next text-bearing row.
+// TestOpencodeToolParts: an OpenCode assistant row's tool parts count as
+// calls, and a tool-only row folds into the next text-bearing row.
 func TestOpencodeToolParts(t *testing.T) {
 	rows := []byte(`[{"id":"m1","role":"user","content":"Fix it","time_created":1735787045000},` +
 		`{"id":"m2","role":"assistant","content":[{"type":"tool","tool":"read","callID":"c1","state":{"input":{"path":"x"}}}],"time_created":1735787046000},` +
@@ -543,7 +585,7 @@ func TestOpencodeToolParts(t *testing.T) {
 	msgs, _ := opencodeRows(rows)
 	assertMessages(t, msgs, []convMessage{
 		{ID: "m1", Role: "user", Text: "Fix it", TS: 1735787045},
-		{ID: "m2", Role: "assistant", Text: "Done.", Tools: []string{"read"}, TS: 1735787046},
+		{ID: "m2", Role: "assistant", Text: "Done.", ToolCalls: 1, TS: 1735787046},
 	})
 }
 
@@ -690,7 +732,7 @@ func TestConvFetchContract(t *testing.T) {
 		Reset:     true,
 		Messages: []convMessage{
 			{ID: "m1", Role: "user", Text: "Fix the test", TS: 1733100000},
-			{ID: "m2", Role: "assistant", Text: "Found it.", Tools: []string{"Read", "Bash"}, toolIDs: []string{"t1", "t2"}},
+			{ID: "m2", Role: "assistant", Text: "Found it.", ToolCalls: 2, toolIDs: []string{"t1", "t2"}},
 		},
 	})
 	if err != nil {
@@ -699,7 +741,7 @@ func TestConvFetchContract(t *testing.T) {
 	want := `{"available":true,"tab_id":"w1:t1","harness":"claude","session_id":"sid",` +
 		`"model":"claude-opus-4-6","status":{"state":"idle"},"cursor":"18432","reset":true,` +
 		`"messages":[{"id":"m1","role":"user","text":"Fix the test","ts":1733100000},` +
-		`{"id":"m2","role":"assistant","text":"Found it.","tools":["Read","Bash"]}]}`
+		`{"id":"m2","role":"assistant","text":"Found it.","toolCalls":2}]}`
 	if string(b) != want {
 		t.Errorf("fetch = %s\nwant %s", b, want)
 	}

@@ -676,7 +676,7 @@ class _AssistantMessage extends StatelessWidget {
             ),
             child: Text(
               toolSummary,
-              maxLines: 2,
+              maxLines: 1,
               overflow: TextOverflow.ellipsis,
               style: TextStyle(
                 color: muted,
