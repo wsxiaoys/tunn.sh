@@ -280,6 +280,13 @@ class _RoomInfoPageState extends State<RoomInfoPage> {
   }
 }
 
+/// The netcheck card's own row and trailing-action height. Deliberately NOT the
+/// shared [tunnRowActionExtent] (40, which sizes [TunnListRow] and the browser
+/// rows): all three of the card's rows are this tall, so the NAT row's trailing
+/// action slot no longer makes that row taller than the two below it and the
+/// [TunnSpace.xs] gaps between the rows read evenly.
+const double _netcheckRowHeight = 32;
+
 /// The netcheck reading: NAT class, relay round-trip and region, and the
 /// mapped external endpoint, plus any notes about steps that did not complete.
 ///
@@ -347,6 +354,7 @@ class _NetcheckCardState extends State<_NetcheckCard> {
           crossAxisAlignment: CrossAxisAlignment.start,
           children: [
             _LabeledValue(
+              key: const ValueKey('room-info-netcheck-row-nat'),
               label: 'NAT',
               value: result == null
                   ? '—'
@@ -364,7 +372,7 @@ class _NetcheckCardState extends State<_NetcheckCard> {
                 children: [
                   if (warn)
                     SizedBox.square(
-                      dimension: tunnRowActionExtent,
+                      dimension: _netcheckRowHeight,
                       child: Center(
                         child: IconButton(
                           key: const ValueKey('room-info-netcheck-warning'),
@@ -379,11 +387,17 @@ class _NetcheckCardState extends State<_NetcheckCard> {
                             size: 20,
                             color: widget.palette.warningFor(brightness),
                           ),
+                          style: IconButton.styleFrom(
+                            fixedSize: const Size.square(_netcheckRowHeight),
+                            minimumSize: const Size.square(_netcheckRowHeight),
+                            padding: EdgeInsets.zero,
+                            tapTargetSize: MaterialTapTargetSize.shrinkWrap,
+                          ),
                         ),
                       ),
                     ),
                   SizedBox.square(
-                    dimension: tunnRowActionExtent,
+                    dimension: _netcheckRowHeight,
                     child: Center(
                       child: IconButton(
                         key: const ValueKey('room-info-netcheck-reload'),
@@ -397,6 +411,12 @@ class _NetcheckCardState extends State<_NetcheckCard> {
                                 ),
                               )
                             : const Icon(Icons.refresh_rounded, size: 20),
+                        style: IconButton.styleFrom(
+                          fixedSize: const Size.square(_netcheckRowHeight),
+                          minimumSize: const Size.square(_netcheckRowHeight),
+                          padding: EdgeInsets.zero,
+                          tapTargetSize: MaterialTapTargetSize.shrinkWrap,
+                        ),
                       ),
                     ),
                   ),
@@ -405,6 +425,7 @@ class _NetcheckCardState extends State<_NetcheckCard> {
             ),
             const SizedBox(height: TunnSpace.xs),
             _LabeledValue(
+              key: const ValueKey('room-info-netcheck-row-relay'),
               label: 'Relay',
               value: result == null
                   ? '—'
@@ -412,6 +433,7 @@ class _NetcheckCardState extends State<_NetcheckCard> {
             ),
             const SizedBox(height: TunnSpace.xs),
             _LabeledValue(
+              key: const ValueKey('room-info-netcheck-row-external'),
               label: 'External',
               value: result == null
                   ? '—'
@@ -464,6 +486,7 @@ class _LabeledValue extends StatelessWidget {
     required this.value,
     this.valueColor,
     this.trailing,
+    super.key,
   });
 
   final String label;
@@ -475,25 +498,32 @@ class _LabeledValue extends StatelessWidget {
   Widget build(BuildContext context) {
     final theme = Theme.of(context);
     final base = theme.textTheme.bodyMedium;
-    return Row(
-      children: [
-        SizedBox(
-          width: 72,
-          child: Text(
-            label,
-            style: base?.copyWith(color: theme.colorScheme.onSurfaceVariant),
+    // Every row is _netcheckRowHeight tall, so a row carrying a trailing action
+    // slot is exactly as tall as its trailing-less neighbours and the
+    // [TunnSpace.xs] gaps between rows render evenly. The Row's default centre
+    // alignment keeps the label and value vertically centred in the box.
+    return SizedBox(
+      height: _netcheckRowHeight,
+      child: Row(
+        children: [
+          SizedBox(
+            width: 72,
+            child: Text(
+              label,
+              style: base?.copyWith(color: theme.colorScheme.onSurfaceVariant),
+            ),
           ),
-        ),
-        Expanded(
-          child: Text(
-            value,
-            maxLines: 1,
-            overflow: TextOverflow.ellipsis,
-            style: base?.copyWith(fontFamily: 'monospace', color: valueColor),
+          Expanded(
+            child: Text(
+              value,
+              maxLines: 1,
+              overflow: TextOverflow.ellipsis,
+              style: base?.copyWith(fontFamily: 'monospace', color: valueColor),
+            ),
           ),
-        ),
-        ?trailing,
-      ],
+          ?trailing,
+        ],
+      ),
     );
   }
 }

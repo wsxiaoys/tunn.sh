@@ -683,6 +683,78 @@ void main() {
     expect(tester.getSize(card), loading);
   });
 
+  testWidgets('the netcheck card draws its three rows at one height and one '
+      'spacing', (tester) async {
+    final controller = await readyController(const []);
+    final netcheck = _NetcheckProbe();
+    final ping = _PingProbe();
+    final nat = find.byKey(const ValueKey('room-info-netcheck-row-nat'));
+    final relay = find.byKey(const ValueKey('room-info-netcheck-row-relay'));
+    final external = find.byKey(
+      const ValueKey('room-info-netcheck-row-external'),
+    );
+
+    await tester.pumpWidget(page(controller, netcheck: netcheck, ping: ping));
+    await tester.pump();
+    // The worst case: the NAT row carries both its warning toggle and the
+    // always-present reload slot, so its trailing area is at its widest.
+    netcheck.calls.single.complete(_netcheck);
+    await tester.pumpAndSettle();
+
+    final natSize = tester.getSize(nat);
+    final relaySize = tester.getSize(relay);
+    final externalSize = tester.getSize(external);
+
+    // The trailing action slot no longer stretches the NAT row past the two
+    // rows that carry no actions.
+    expect(natSize.height, relaySize.height);
+    expect(relaySize.height, externalSize.height);
+
+    // The gaps between the rows read evenly, rather than the uneven split the
+    // taller NAT row produced.
+    final natTop = tester.getTopLeft(nat).dy;
+    final relayTop = tester.getTopLeft(relay).dy;
+    final externalTop = tester.getTopLeft(external).dy;
+    final firstGap = relayTop - (natTop + natSize.height);
+    final secondGap = externalTop - (relayTop + relaySize.height);
+    expect(firstGap, closeTo(secondGap, 0.01));
+  });
+
+  testWidgets('the netcheck card fits a 390pt phone with a long endpoint and '
+      'still taps its reload control', (tester) async {
+    tester.view.physicalSize = const Size(390, 844);
+    tester.view.devicePixelRatio = 1;
+    addTearDown(tester.view.resetPhysicalSize);
+    addTearDown(tester.view.resetDevicePixelRatio);
+
+    final controller = await readyController(const []);
+    final netcheck = _NetcheckProbe();
+    final ping = _PingProbe();
+    final reload = find.byKey(const ValueKey('room-info-netcheck-reload'));
+
+    await tester.pumpWidget(page(controller, netcheck: netcheck, ping: ping));
+    await tester.pump();
+    netcheck.calls.single.complete(
+      const NetcheckResult(
+        nat: 'symmetric',
+        external: '114.92.172.210:52839',
+        relayRtt: Duration(milliseconds: 18),
+        relayRegion: 'sjc',
+        notes: ['secondary STUN timed out'],
+      ),
+    );
+    await tester.pumpAndSettle();
+
+    // No RenderFlex / "overflowed by" error on a phone-width card.
+    expect(tester.takeException(), isNull);
+
+    // The 32pt action slots are still hit-testable.
+    await tester.ensureVisible(reload);
+    await tester.tap(reload);
+    await tester.pump();
+    expect(netcheck.relays, hasLength(2));
+  });
+
   testWidgets('the netcheck card always holds the reload control and warns '
       'only when there is a note or a failure', (tester) async {
     final controller = await readyController(const []);
