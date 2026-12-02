@@ -199,11 +199,19 @@ func (c *Client) setHandshakeDeadline(tr net.Conn) {
 }
 
 // open performs the first OPEN of the session: it writes the magic, presents
-// the session id and secret, and installs the transport.
+// the session id and secret, and installs the transport. On failure (when the
+// previous OPEN may have already been accepted by the server before the
+// transport dropped, e.g. a 0-RTT connection closed before frameOK arrived),
+// it rotates the session id so the next retry does not collide with the
+// server's orphaned session entry.
 func (c *Client) open(tr net.Conn) (*bufio.Reader, error) {
 	c.setHandshakeDeadline(tr)
 	fail := func(err error) (*bufio.Reader, error) {
 		tr.Close()
+		if id, rerr := newSID(); rerr == nil {
+			c.sid = id
+			c.s.sid = id
+		}
 		return nil, err
 	}
 	br := bufio.NewReader(tr)

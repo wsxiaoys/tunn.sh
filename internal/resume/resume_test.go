@@ -1134,3 +1134,83 @@ func TestSwapTransportIfGate(t *testing.T) {
 		t.Fatalf("read after accepted swap = %q, want after-swap", got)
 	}
 }
+
+// TestOpenRetryRotatesSIDAfterAmbiguousDrop proves that when the initial OPEN
+// reaches the server (registering c.sid) but the transport drops before the
+// client reads frameOK (e.g. a 0-RTT connection killed by the watchdog), the
+// client rotates its SID before retrying OPEN instead of looping on duplicate
+// SID rejections for the entire grace window.
+func TestOpenRetryRotatesSIDAfterAmbiguousDrop(t *testing.T) {
+	cfg := Config{
+		GraceTTL:         5 * time.Second,
+		PingInterval:     time.Second,
+		DeadTimeout:      3 * time.Second,
+		HandshakeTimeout: 2 * time.Second,
+		Backoff:          []time.Duration{10 * time.Millisecond},
+	}
+	m := NewManager(cfg)
+	defer m.Close()
+
+	// Drain accepted server sessions so serveOpen doesn't block on m.accept.
+	go func() {
+		for {
+			vc, err := m.Accept()
+			if err != nil {
+				return
+			}
+			go func(c net.Conn) {
+				defer c.Close()
+				_, _ = io.Copy(c, c)
+			}(vc)
+		}
+	}()
+
+	var attempt atomic.Int32
+	dial := func() (net.Conn, error) {
+		n := attempt.Add(1)
+		cConn, sConn := net.Pipe()
+		if n == 1 {
+			// Forward client's OPEN to the server, then drop the client side
+			// before frameOK can be read — leaving the first SID registered on
+			// the server while c.opened stays false.
+			var dropOnce sync.Once
+			dropClient := func() { dropOnce.Do(func() { _ = cConn.Close() }) }
+			go func() {
+				_ = m.Serve(&dropAfterReadConn{Conn: sConn, onWrite: dropClient})
+			}()
+			return cConn, nil
+		}
+		go func() { _ = m.Serve(sConn) }()
+		return cConn, nil
+	}
+
+	cl, err := NewClient(dial, cfg)
+	if err != nil {
+		t.Fatalf("NewClient: %v", err)
+	}
+	firstSID := cl.SID()
+	ctx, cancel := context.WithTimeout(context.Background(), 3*time.Second)
+	defer cancel()
+	go func() { _ = cl.Run(ctx) }()
+
+	select {
+	case <-cl.Ready():
+	case <-ctx.Done():
+		t.Fatal("client never became ready after ambiguous OPEN drop (stuck retrying duplicate SID?)")
+	}
+	if cl.SID() == firstSID {
+		t.Fatal("client kept the same SID after failed OPEN; want rotated SID")
+	}
+	_ = cl.Close()
+}
+
+type dropAfterReadConn struct {
+	net.Conn
+	onWrite func()
+}
+
+func (d *dropAfterReadConn) Write(p []byte) (int, error) {
+	// Server is about to write frameOK after registering the SID: drop client.
+	d.onWrite()
+	return d.Conn.Write(p)
+}

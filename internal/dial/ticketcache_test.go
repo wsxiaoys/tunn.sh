@@ -725,8 +725,8 @@ func TestGuardEarly0RTTClosesBlackholedAndDisables0RTT(t *testing.T) {
 	defer blackhole.Close()
 	bhCand := proto.Candidate{Type: "srflx", Host: "127.0.0.1", Port: blackhole.LocalAddr().(*net.UDPAddr).Port}
 
-	seen := make(chan struct{}, 1)
-	seen <- struct{}{}
+	seen := make(chan net.Addr, 1)
+	seen <- blackhole.LocalAddr()
 	w := r.earlyDirectRace(ctx5(t), []proto.Candidate{bhCand}, pub, "tok-bh-1", seen)
 	if w == nil || w.handshakeDone == nil {
 		t.Fatalf("expected an unsettled 0-RTT winner from earlyDirectRace; got %+v", w)
@@ -756,8 +756,8 @@ func TestGuardEarly0RTTClosesBlackholedAndDisables0RTT(t *testing.T) {
 	// cleanly when its short context expires.
 	rctx, rcancel := context.WithTimeout(context.Background(), 150*time.Millisecond)
 	defer rcancel()
-	seen2 := make(chan struct{}, 1)
-	seen2 <- struct{}{}
+	seen2 := make(chan net.Addr, 1)
+	seen2 <- blackhole.LocalAddr()
 	if w2 := r.earlyDirectRace(rctx, []proto.Candidate{bhCand}, pub, "tok-bh-2", seen2); w2 != nil {
 		_ = w2.rw.Close()
 		t.Fatal("second earlyDirectRace returned a false 0-RTT winner after no0RTT was set")
@@ -790,8 +790,8 @@ func TestAwaitEarly0RTTFallsBackOnBlackholeAndPassesOnHealthy(t *testing.T) {
 	_ = wWarm.rw.Close()
 
 	// Healthy 0-RTT winner settles well within WanWindow.
-	seen := make(chan struct{}, 1)
-	seen <- struct{}{}
+	seen := make(chan net.Addr, 1)
+	seen <- &net.UDPAddr{IP: net.IPv4(127, 0, 0, 1), Port: sim.port}
 	wOK := r.earlyDirectRace(ctx5(t), []proto.Candidate{liveCand}, pub, "tok-ok", seen)
 	if wOK == nil {
 		t.Fatal("expected healthy 0-RTT winner")
@@ -809,8 +809,8 @@ func TestAwaitEarly0RTTFallsBackOnBlackholeAndPassesOnHealthy(t *testing.T) {
 	blackhole := mustLoopback(t)
 	defer blackhole.Close()
 	bhCand := proto.Candidate{Type: "srflx", Host: "127.0.0.1", Port: blackhole.LocalAddr().(*net.UDPAddr).Port}
-	seen2 := make(chan struct{}, 1)
-	seen2 <- struct{}{}
+	seen2 := make(chan net.Addr, 1)
+	seen2 <- blackhole.LocalAddr()
 	wBH := r.earlyDirectRace(ctx5(t), []proto.Candidate{bhCand}, pub, "tok-bh", seen2)
 	if wBH == nil {
 		t.Fatal("expected unsettled 0-RTT winner against blackhole")
@@ -828,5 +828,61 @@ func TestAwaitEarly0RTTFallsBackOnBlackholeAndPassesOnHealthy(t *testing.T) {
 	}
 	if !r.no0RTT.Load() {
 		t.Fatal("awaitEarly0RTT must set no0RTT on timeout")
+	}
+}
+
+// TestEarlyDirectRace0RTTOnlyOnProvenPunchSource reproduces the remote-WAN +
+// cached-LAN Happy-Eyeballs trap: peer cache carries unreachable private host
+// candidates ahead of the live srflx candidate. When PunchPing arrives from the
+// live srflx address with a cached TLS ticket, earlyDirectRace must only allow
+// 0-RTT DialEarly on the proven srflx source so an unreachable host candidate
+// cannot false-win at 0ms and cancel the live WAN dial.
+func TestEarlyDirectRace0RTTOnlyOnProvenPunchSource(t *testing.T) {
+	key := testHostKey(t)
+	pub := key.Public().(ed25519.PublicKey)
+	var tk [32]byte
+	tk[0] = 12
+	sim := startEarlySim(t, key, tk, true, 0, echoBackend)
+	defer sim.close()
+
+	cachePath := filepath.Join(t.TempDir(), "ticket.json")
+	r := earlyRunner(t, 0, cachePath)
+	r.cfg.WanWindow = 300 * time.Millisecond
+	cache := r.ticketCacheFor(pub)
+
+	liveCand := proto.Candidate{Type: "srflx", Host: "127.0.0.1", Port: sim.port}
+	wWarm, _, err := echoTrip(t, r, liveCand, "tok-warm-mix", pinTLSDirectCached(pub, "tok-warm-mix", 0, cache))
+	if err != nil {
+		t.Fatalf("warm dial: %v", err)
+	}
+	_ = sim.awaitUsed(t)
+	waitTicket(t, cache)
+	_ = wWarm.rw.Close()
+
+	// Three silent sockets standing in for unreachable remote LAN host IPs,
+	// placed AHEAD of the live srflx candidate just as learnPeer builds cached.cands.
+	var cands []proto.Candidate
+	for i := 0; i < 3; i++ {
+		bh := mustLoopback(t)
+		defer bh.Close()
+		cands = append(cands, proto.Candidate{Type: "host", Host: "127.0.0.1", Port: bh.LocalAddr().(*net.UDPAddr).Port})
+	}
+	cands = append(cands, liveCand)
+
+	seen := make(chan net.Addr, 1)
+	seen <- &net.UDPAddr{IP: net.IPv4(127, 0, 0, 1), Port: sim.port}
+	w := r.earlyDirectRace(ctx5(t), cands, pub, "tok-live-mix", seen)
+	if w == nil {
+		t.Fatal("earlyDirectRace returned nil; want live srflx 0-RTT winner")
+	}
+	defer w.rw.Close()
+	if w.kind != "direct-wan" {
+		t.Fatalf("winner kind = %q; want direct-wan", w.kind)
+	}
+	if !r.awaitEarly0RTT(ctx5(t), w) {
+		t.Fatal("awaitEarly0RTT timed out: an unreachable host candidate false-won over the proven srflx source")
+	}
+	if r.no0RTT.Load() {
+		t.Fatal("no0RTT was set despite a healthy proven srflx path")
 	}
 }
