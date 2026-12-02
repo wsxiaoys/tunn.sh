@@ -268,14 +268,14 @@ const preTrackingTerminalKeyboardActionNames = <String>{
 const defaultTerminalKeyboardItems = [
   // Order matters: the collapsed strip shows these primary keys, in this
   // order, and must fit a phone without scrolling: Esc, Tab, ^C, Ctrl, Alt,
-  // Paste, Upload, then Up / Down.
+  // Upload, Paste, then Up / Down.
   TerminalKeyboardItem.builtIn(TerminalKeyboardAction.escape),
   TerminalKeyboardItem.builtIn(TerminalKeyboardAction.tab),
   TerminalKeyboardItem.builtIn(TerminalKeyboardAction.controlC),
   TerminalKeyboardItem.builtIn(TerminalKeyboardAction.control),
   TerminalKeyboardItem.builtIn(TerminalKeyboardAction.alt),
-  TerminalKeyboardItem.builtIn(TerminalKeyboardAction.paste),
   TerminalKeyboardItem.builtIn(TerminalKeyboardAction.upload),
+  TerminalKeyboardItem.builtIn(TerminalKeyboardAction.paste),
   // Navigation and function keys live in the expanded drawer only…
   TerminalKeyboardItem.builtIn(TerminalKeyboardAction.home),
   TerminalKeyboardItem.builtIn(TerminalKeyboardAction.end),
