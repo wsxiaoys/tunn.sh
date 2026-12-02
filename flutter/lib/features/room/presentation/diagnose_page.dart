@@ -1,0 +1,719 @@
+import 'dart:async';
+import 'dart:collection';
+
+import 'package:conduit/core/presentation/tunn_brand.dart';
+import 'package:conduit/core/theme/app_palette.dart';
+import 'package:conduit/features/room/data/netcheck_probe.dart';
+import 'package:conduit/features/room/data/ping_probe.dart';
+import 'package:conduit/features/room/domain/netcheck_result.dart';
+import 'package:conduit/features/room/domain/ping_result.dart';
+import 'package:conduit/features/room/domain/room_info.dart';
+import 'package:conduit/features/room/presentation/room_controller.dart';
+import 'package:flutter/material.dart';
+
+/// The relay's SSH username for the ping, matching the one the room refresh
+/// and terminal opens use so the ping rides the same pooled relay connection.
+const _relayUsername = 'tunn.sh';
+
+/// The default cap on concurrent node pings. Each ping holds a relay session
+/// and sprays UDP for its hole punch for up to ~25s; three in flight lets a
+/// small room run fully in parallel while a large one does not saturate a
+/// phone's Wi-Fi or NAT table (which would distort the very RTTs it measures).
+const defaultMaxConcurrentPings = 3;
+
+/// The room's diagnostics screen: the device-global `netcheck` reading (this
+/// device's NAT class, mapped endpoint, and relay round-trip) and a `tunn ping`
+/// four-route comparison for every online node. Both run automatically when the
+/// page opens; the app-bar refresh re-runs everything, and each node card can
+/// be re-pinged on its own.
+class DiagnosePage extends StatefulWidget {
+  const DiagnosePage({
+    required this.roomController,
+    required this.palette,
+    this.netcheckProbe = const IsolateNetcheckProbe(),
+    this.pingProbe = const IsolatePingProbe(),
+    this.relayHostKey = '',
+    this.maxConcurrentPings = defaultMaxConcurrentPings,
+    super.key,
+  }) : assert(maxConcurrentPings > 0, 'at least one ping must run');
+
+  final RoomController roomController;
+  final AppPalette palette;
+
+  /// The blocking local NAT/edge probe. Injectable so a test does not spawn
+  /// the isolate/FFI path.
+  final NetcheckProbe netcheckProbe;
+
+  /// The blocking per-node four-route probe. Injectable for tests.
+  final PingProbe pingProbe;
+
+  /// The relay's pinned `authorized_keys` line, or `""` to accept any —
+  /// matching the trust every other embedded-engine call makes.
+  final String relayHostKey;
+
+  /// How many node pings may be in flight at once.
+  final int maxConcurrentPings;
+
+  @override
+  State<DiagnosePage> createState() => _DiagnosePageState();
+}
+
+enum _PingPhase { queued, running, done, failed }
+
+/// One node's ping state. [token] identifies the attempt that owns the card:
+/// a probe that settles with a stale token (an earlier run, or an attempt a
+/// per-node retry superseded) is dropped instead of overwriting newer state.
+class _NodePing {
+  _NodePing(this.node, this.token);
+
+  final RoomNode node;
+  int token;
+  _PingPhase phase = _PingPhase.queued;
+  PingResult? result;
+  Object? error;
+  bool expanded = false;
+}
+
+class _DiagnosePageState extends State<DiagnosePage> {
+  // Netcheck.
+  int _netcheckGeneration = 0;
+  bool _netcheckLoading = false;
+  NetcheckResult? _netcheck;
+  Object? _netcheckError;
+
+  // Pings. [_tokens] is monotonic across every attempt of every node, so a
+  // token alone tells whether a settling probe is still the card's current one.
+  int _tokens = 0;
+  List<_NodePing> _pings = const [];
+  final Queue<_NodePing> _queue = Queue<_NodePing>();
+  int _inFlight = 0;
+  bool _disposed = false;
+
+  @override
+  void initState() {
+    super.initState();
+    _runAll();
+  }
+
+  @override
+  void dispose() {
+    // In-flight isolates cannot be cancelled; they settle into a disposed
+    // state and are dropped. Nothing still queued may start.
+    _disposed = true;
+    _queue.clear();
+    super.dispose();
+  }
+
+  RoomController get _controller => widget.roomController;
+
+  /// Re-runs the netcheck and pings every online node again.
+  void _runAll() {
+    unawaited(_runNetcheck());
+    _pingAllOnline();
+  }
+
+  Future<void> _runNetcheck() async {
+    final generation = ++_netcheckGeneration;
+    _setState(() {
+      _netcheckLoading = true;
+      _netcheckError = null;
+    });
+    try {
+      final result = await widget.netcheckProbe.run(_controller.relayHost.host);
+      if (generation != _netcheckGeneration) return;
+      _setState(() {
+        _netcheck = result;
+        _netcheckLoading = false;
+      });
+    } catch (error) {
+      if (generation != _netcheckGeneration) return;
+      _setState(() {
+        _netcheckError = error;
+        _netcheckLoading = false;
+      });
+    }
+  }
+
+  void _pingAllOnline() {
+    final online = (_controller.room?.nodes ?? const <RoomNode>[])
+        .where((node) => node.online)
+        .toList(growable: false);
+    // A fresh run supersedes everything queued from the previous one; its
+    // in-flight probes still count against the cap (they hold real network
+    // load) but their results are dropped by token.
+    _queue.clear();
+    final pings = [for (final node in online) _NodePing(node, ++_tokens)];
+    _setState(() => _pings = pings);
+    _queue.addAll(pings);
+    _pump();
+  }
+
+  /// Re-pings one node without touching any other card.
+  void _retry(_NodePing ping) {
+    if (_disposed) return;
+    _queue.remove(ping);
+    _setState(() {
+      ping
+        ..token = ++_tokens
+        ..phase = _PingPhase.queued
+        ..error = null;
+    });
+    _queue.add(ping);
+    _pump();
+  }
+
+  /// Starts queued pings while fewer than the cap are in flight.
+  void _pump() {
+    while (!_disposed &&
+        _inFlight < widget.maxConcurrentPings &&
+        _queue.isNotEmpty) {
+      unawaited(_start(_queue.removeFirst()));
+    }
+  }
+
+  Future<void> _start(_NodePing ping) async {
+    final token = ping.token;
+    _inFlight += 1;
+    _setState(() => ping.phase = _PingPhase.running);
+    final identity = _controller.identity;
+    try {
+      final result = await widget.pingProbe.run(
+        relay: _controller.relay.endpoint,
+        target: ping.node.name,
+        user: _relayUsername,
+        keyPem: identity?.privateKeyPem ?? '',
+        relayHostKey: widget.relayHostKey,
+      );
+      if (ping.token == token && _isCurrent(ping)) {
+        _setState(() {
+          ping
+            ..result = result
+            ..error = null
+            ..phase = _PingPhase.done;
+        });
+      }
+    } catch (error) {
+      if (ping.token == token && _isCurrent(ping)) {
+        _setState(() {
+          ping
+            ..error = error
+            ..phase = _PingPhase.failed;
+        });
+      }
+    } finally {
+      _inFlight -= 1;
+      _pump();
+    }
+  }
+
+  /// Whether [ping] still belongs to the latest run (a refresh replaces the
+  /// card objects, so an old card is no longer in the list).
+  bool _isCurrent(_NodePing ping) => _pings.contains(ping);
+
+  /// `setState` that is a no-op once the page is gone, so a probe that settles
+  /// after the user navigated back never touches a disposed element.
+  void _setState(VoidCallback fn) {
+    if (_disposed || !mounted) return;
+    setState(fn);
+  }
+
+  @override
+  Widget build(BuildContext context) {
+    return Scaffold(
+      appBar: AppBar(
+        title: const Text('Diagnose'),
+        actions: [
+          IconButton(
+            tooltip: 'Run again',
+            onPressed: _runAll,
+            icon: const Icon(Icons.refresh_rounded),
+          ),
+        ],
+      ),
+      body: TunnBackdrop(
+        palette: widget.palette,
+        child: SafeArea(
+          child: ListView(
+            padding: const EdgeInsets.fromLTRB(
+              TunnSpace.lg,
+              TunnSpace.md,
+              TunnSpace.lg,
+              TunnSpace.xxl,
+            ),
+            children: [
+              const TunnSectionLabel('Local network'),
+              const SizedBox(height: TunnSpace.md),
+              _NetcheckCard(
+                palette: widget.palette,
+                loading: _netcheckLoading,
+                result: _netcheck,
+                error: _netcheckError,
+                onRetry: () => unawaited(_runNetcheck()),
+              ),
+              const SizedBox(height: TunnSpace.xl),
+              const TunnSectionLabel('Nodes'),
+              const SizedBox(height: TunnSpace.md),
+              if (_pings.isEmpty)
+                const _EmptyOnlineNodes()
+              else
+                for (final ping in _pings) ...[
+                  _NodePingCard(
+                    key: ValueKey('diagnose-node-${ping.node.name}'),
+                    palette: widget.palette,
+                    ping: ping,
+                    onRetry: () => _retry(ping),
+                    onToggle: () =>
+                        _setState(() => ping.expanded = !ping.expanded),
+                  ),
+                  const SizedBox(height: TunnSpace.sm),
+                ],
+            ],
+          ),
+        ),
+      ),
+    );
+  }
+}
+
+/// The netcheck reading: NAT class, relay round-trip and region, and the
+/// mapped external endpoint, plus any notes about steps that did not complete.
+class _NetcheckCard extends StatelessWidget {
+  const _NetcheckCard({
+    required this.palette,
+    required this.loading,
+    required this.result,
+    required this.error,
+    required this.onRetry,
+  });
+
+  final AppPalette palette;
+  final bool loading;
+  final NetcheckResult? result;
+  final Object? error;
+  final VoidCallback onRetry;
+
+  @override
+  Widget build(BuildContext context) {
+    final theme = Theme.of(context);
+    final scheme = theme.colorScheme;
+    final muted = theme.textTheme.bodySmall?.copyWith(
+      color: scheme.onSurfaceVariant,
+    );
+    final result = this.result;
+    final error = this.error;
+
+    final Widget body;
+    if (!loading && error != null) {
+      body = Row(
+        children: [
+          Expanded(
+            child: Text(
+              'Network check failed: $error',
+              maxLines: 3,
+              overflow: TextOverflow.ellipsis,
+              style: theme.textTheme.bodySmall?.copyWith(
+                color: palette.dangerFor(theme.brightness),
+              ),
+            ),
+          ),
+          TextButton(onPressed: onRetry, child: const Text('Retry')),
+        ],
+      );
+    } else if (result == null) {
+      body = Row(
+        children: [
+          const SizedBox.square(
+            dimension: 13,
+            child: CircularProgressIndicator(strokeWidth: 2),
+          ),
+          const SizedBox(width: TunnSpace.sm),
+          Expanded(child: Text('Checking NAT & relay…', style: muted)),
+        ],
+      );
+    } else {
+      final relayParts = <String>[
+        if (result.relayRtt != null) '${result.relayRtt!.inMilliseconds}ms',
+        if (result.relayRegion.isNotEmpty) result.relayRegion,
+      ];
+      body = Column(
+        crossAxisAlignment: CrossAxisAlignment.start,
+        children: [
+          _LabeledValue(
+            label: 'NAT',
+            value: result.nat.isEmpty ? 'unknown' : result.nat,
+            valueColor: _natColor(theme.brightness, result.nat),
+            trailing: loading
+                ? const SizedBox.square(
+                    dimension: 13,
+                    child: CircularProgressIndicator(strokeWidth: 2),
+                  )
+                : null,
+          ),
+          const SizedBox(height: TunnSpace.xs),
+          _LabeledValue(
+            label: 'Relay',
+            value: relayParts.isEmpty ? 'unknown' : relayParts.join(' · '),
+          ),
+          const SizedBox(height: TunnSpace.xs),
+          _LabeledValue(
+            label: 'External',
+            value: result.external.isEmpty ? 'unknown' : result.external,
+          ),
+          for (final note in result.notes) ...[
+            const SizedBox(height: TunnSpace.xs),
+            Text(note, style: muted),
+          ],
+        ],
+      );
+    }
+
+    return Card(
+      key: const ValueKey('diagnose-netcheck'),
+      elevation: 0,
+      color: scheme.surfaceContainerHighest,
+      child: Padding(padding: const EdgeInsets.all(TunnSpace.lg), child: body),
+    );
+  }
+
+  /// The web app's NAT-class colouring: a full cone is the good case, a
+  /// symmetric mapping is the hole-punch caveat, and a blocked/timed-out UDP
+  /// path is the failure.
+  Color _natColor(Brightness brightness, String nat) => switch (nat) {
+    'cone' => palette.accentFor(brightness),
+    'symmetric' => palette.warningFor(brightness),
+    'udp-blocked' || 'stun-timeout' => palette.dangerFor(brightness),
+    _ => palette.mutedForegroundFor(brightness),
+  };
+}
+
+/// A fixed-width label column and a monospace value that ellipsizes, so a long
+/// IPv6 endpoint never pushes the row past a phone's width.
+class _LabeledValue extends StatelessWidget {
+  const _LabeledValue({
+    required this.label,
+    required this.value,
+    this.valueColor,
+    this.trailing,
+  });
+
+  final String label;
+  final String value;
+  final Color? valueColor;
+  final Widget? trailing;
+
+  @override
+  Widget build(BuildContext context) {
+    final theme = Theme.of(context);
+    final base = theme.textTheme.bodyMedium;
+    return Row(
+      children: [
+        SizedBox(
+          width: 72,
+          child: Text(
+            label,
+            style: base?.copyWith(color: theme.colorScheme.onSurfaceVariant),
+          ),
+        ),
+        Expanded(
+          child: Text(
+            value,
+            maxLines: 1,
+            overflow: TextOverflow.ellipsis,
+            style: base?.copyWith(fontFamily: 'monospace', color: valueColor),
+          ),
+        ),
+        ?trailing,
+      ],
+    );
+  }
+}
+
+/// One node's ping: a compact summary (best route + average RTT, or the
+/// failure) with the verdict beneath, expanding into the four-route breakdown.
+class _NodePingCard extends StatelessWidget {
+  const _NodePingCard({
+    required this.palette,
+    required this.ping,
+    required this.onRetry,
+    required this.onToggle,
+    super.key,
+  });
+
+  final AppPalette palette;
+  final _NodePing ping;
+  final VoidCallback onRetry;
+  final VoidCallback onToggle;
+
+  @override
+  Widget build(BuildContext context) {
+    final theme = Theme.of(context);
+    final scheme = theme.colorScheme;
+    final brightness = theme.brightness;
+    final muted = theme.textTheme.bodySmall?.copyWith(
+      color: scheme.onSurfaceVariant,
+    );
+    final result = ping.result;
+    final busy =
+        ping.phase == _PingPhase.queued || ping.phase == _PingPhase.running;
+    final canExpand = result != null && !busy;
+
+    final String summary;
+    Color? summaryColor;
+    switch (ping.phase) {
+      case _PingPhase.queued:
+        summary = 'Queued…';
+      case _PingPhase.running:
+        summary = 'Pinging…';
+      case _PingPhase.failed:
+        summary = 'Ping failed: ${ping.error}';
+        summaryColor = palette.dangerFor(brightness);
+      case _PingPhase.done:
+        final best = result!.best;
+        if (best != null) {
+          summary = '${best.route} · ${_ms(best.avgMs)} avg';
+          summaryColor = palette.accentFor(brightness);
+        } else if (_unsupported(result)) {
+          summary = 'unsupported (old node)';
+          summaryColor = palette.warningFor(brightness);
+        } else {
+          summary = 'no route';
+          summaryColor = palette.dangerFor(brightness);
+        }
+    }
+
+    return Card(
+      elevation: 0,
+      color: scheme.surfaceContainerHighest,
+      clipBehavior: Clip.antiAlias,
+      child: InkWell(
+        onTap: canExpand ? onToggle : null,
+        child: Padding(
+          padding: const EdgeInsets.fromLTRB(
+            TunnSpace.md,
+            TunnSpace.sm,
+            TunnSpace.xs,
+            TunnSpace.sm,
+          ),
+          child: Column(
+            crossAxisAlignment: CrossAxisAlignment.start,
+            children: [
+              Row(
+                children: [
+                  TunnIconWell.icon(Icons.computer_rounded),
+                  const SizedBox(width: TunnSpace.md),
+                  Expanded(
+                    child: Column(
+                      crossAxisAlignment: CrossAxisAlignment.start,
+                      mainAxisSize: MainAxisSize.min,
+                      children: [
+                        Text(
+                          ping.node.name,
+                          maxLines: 1,
+                          overflow: TextOverflow.ellipsis,
+                          style: TunnListRow.titleStyleOf(context),
+                        ),
+                        const SizedBox(height: 2),
+                        Text(
+                          summary,
+                          maxLines: 2,
+                          overflow: TextOverflow.ellipsis,
+                          style: theme.textTheme.bodySmall?.copyWith(
+                            color: summaryColor ?? scheme.onSurfaceVariant,
+                            fontFamily: ping.phase == _PingPhase.done
+                                ? 'monospace'
+                                : null,
+                          ),
+                        ),
+                      ],
+                    ),
+                  ),
+                  SizedBox.square(
+                    dimension: tunnRowActionExtent,
+                    child: Center(
+                      child: busy
+                          ? const SizedBox.square(
+                              dimension: 16,
+                              child: CircularProgressIndicator(strokeWidth: 2),
+                            )
+                          : IconButton(
+                              tooltip: 'Ping ${ping.node.name} again',
+                              onPressed: onRetry,
+                              icon: const Icon(Icons.refresh_rounded, size: 20),
+                            ),
+                    ),
+                  ),
+                  if (canExpand)
+                    SizedBox.square(
+                      dimension: tunnRowActionExtent,
+                      child: Icon(
+                        ping.expanded
+                            ? Icons.expand_less_rounded
+                            : Icons.expand_more_rounded,
+                        color: scheme.onSurfaceVariant,
+                      ),
+                    ),
+                ],
+              ),
+              if (ping.phase == _PingPhase.failed)
+                Align(
+                  alignment: Alignment.centerRight,
+                  child: TextButton(
+                    onPressed: onRetry,
+                    child: const Text('Retry'),
+                  ),
+                ),
+              if (result != null && ping.phase == _PingPhase.done) ...[
+                if (result.verdict.isNotEmpty) ...[
+                  const SizedBox(height: TunnSpace.xs),
+                  Padding(
+                    padding: const EdgeInsets.only(right: TunnSpace.md),
+                    child: Text(
+                      result.verdict,
+                      maxLines: 2,
+                      overflow: TextOverflow.ellipsis,
+                      style: muted,
+                    ),
+                  ),
+                ],
+                if (ping.expanded) ...[
+                  const SizedBox(height: TunnSpace.sm),
+                  if (result.callerNat.isNotEmpty || result.nodeNat.isNotEmpty)
+                    Padding(
+                      padding: const EdgeInsets.only(
+                        right: TunnSpace.md,
+                        bottom: TunnSpace.xs,
+                      ),
+                      child: Text(
+                        [
+                          if (result.callerNat.isNotEmpty)
+                            'you ${result.callerNat}',
+                          if (result.nodeNat.isNotEmpty)
+                            'node ${result.nodeNat}',
+                        ].join(' · '),
+                        style: muted,
+                      ),
+                    ),
+                  for (final route in pingRoutes)
+                    _RouteRow(
+                      palette: palette,
+                      route: route,
+                      result: result.routeNamed(route),
+                    ),
+                ],
+              ],
+            ],
+          ),
+        ),
+      ),
+    );
+  }
+
+  static bool _unsupported(PingResult result) =>
+      result.routes.isNotEmpty &&
+      result.routes.every((r) => r.detail.contains('unsupported'));
+}
+
+/// One route in the breakdown: name and status, the detail (endpoint,
+/// `via <R>`, or the skip/failure reason), and for an answering route its RTT
+/// spread, loss, and connect time.
+class _RouteRow extends StatelessWidget {
+  const _RouteRow({
+    required this.palette,
+    required this.route,
+    required this.result,
+  });
+
+  final AppPalette palette;
+  final String route;
+  final PingRouteResult? result;
+
+  @override
+  Widget build(BuildContext context) {
+    final theme = Theme.of(context);
+    final brightness = theme.brightness;
+    final muted = theme.textTheme.bodySmall?.copyWith(
+      color: theme.colorScheme.onSurfaceVariant,
+    );
+    final mono = theme.textTheme.bodySmall?.copyWith(fontFamily: 'monospace');
+    final result = this.result;
+    final status = result?.status ?? 'missing';
+    final statusColor = switch (status) {
+      PingRouteStatus.ok => palette.accentFor(brightness),
+      PingRouteStatus.failed => palette.dangerFor(brightness),
+      _ => palette.mutedForegroundFor(brightness),
+    };
+    final metrics = <String>[
+      if (result != null && result.isOk) ...[
+        'rtt ${result.minMs.toStringAsFixed(1)} / '
+            '${result.avgMs.toStringAsFixed(1)} / '
+            '${result.p95Ms.toStringAsFixed(1)} ms',
+        'loss ${result.lost}/${result.sent}',
+      ],
+      if (result != null && result.connectMs > 0)
+        'connect ${_ms(result.connectMs)}',
+    ];
+
+    return Padding(
+      key: ValueKey('diagnose-route-$route'),
+      padding: const EdgeInsets.only(top: TunnSpace.sm, right: TunnSpace.md),
+      child: Column(
+        crossAxisAlignment: CrossAxisAlignment.start,
+        children: [
+          Row(
+            children: [
+              Expanded(
+                child: Text(
+                  route,
+                  style: mono?.copyWith(fontWeight: FontWeight.w600),
+                ),
+              ),
+              TunnStatusPill(label: status, color: statusColor),
+            ],
+          ),
+          if (result != null && result.detail.isNotEmpty) ...[
+            const SizedBox(height: 2),
+            Text(
+              result.detail,
+              maxLines: 2,
+              overflow: TextOverflow.ellipsis,
+              style: muted,
+            ),
+          ],
+          if (metrics.isNotEmpty) ...[
+            const SizedBox(height: 2),
+            Wrap(
+              spacing: TunnSpace.md,
+              runSpacing: 2,
+              children: [for (final m in metrics) Text(m, style: mono)],
+            ),
+          ],
+        ],
+      ),
+    );
+  }
+}
+
+class _EmptyOnlineNodes extends StatelessWidget {
+  const _EmptyOnlineNodes();
+
+  @override
+  Widget build(BuildContext context) {
+    final theme = Theme.of(context);
+    return Card(
+      key: const ValueKey('diagnose-no-online-nodes'),
+      elevation: 0,
+      color: theme.colorScheme.surfaceContainerHighest,
+      child: Padding(
+        padding: const EdgeInsets.all(TunnSpace.lg),
+        child: Text(
+          'No online nodes to ping. Nodes appear here once they connect to '
+          'the room.',
+          style: theme.textTheme.bodyMedium?.copyWith(height: 1.35),
+        ),
+      ),
+    );
+  }
+}
+
+String _ms(double ms) =>
+    ms >= 100 ? '${ms.round()}ms' : '${ms.toStringAsFixed(1)}ms';

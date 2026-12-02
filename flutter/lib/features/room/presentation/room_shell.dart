@@ -10,8 +10,11 @@ import 'package:conduit/features/browser/data/tunn_socks_proxy.dart';
 import 'package:conduit/features/browser/presentation/browser_page.dart';
 import 'package:conduit/features/browser/presentation/browser_workspace_controller.dart';
 import 'package:conduit/features/demo/presentation/demo_terminal_page.dart';
+import 'package:conduit/features/room/data/netcheck_probe.dart';
+import 'package:conduit/features/room/data/ping_probe.dart';
 import 'package:conduit/features/room/domain/room_identity.dart';
 import 'package:conduit/features/room/domain/room_info.dart';
+import 'package:conduit/features/room/presentation/diagnose_page.dart';
 import 'package:conduit/features/room/presentation/onboarding_page.dart';
 import 'package:conduit/features/room/presentation/room_controller.dart';
 import 'package:conduit/features/room/presentation/room_page.dart';
@@ -47,6 +50,9 @@ class RoomShell extends StatefulWidget {
     required this.browserStorage,
     this.socksProxy,
     this.dialLibrary,
+    this.netcheckProbe = const IsolateNetcheckProbe(),
+    this.pingProbe = const IsolatePingProbe(),
+    this.relayHostKey = '',
     super.key,
   });
 
@@ -73,6 +79,18 @@ class RoomShell extends StatefulWidget {
   /// left by a suspend is not reused.
   final TunnDialLibrary? dialLibrary;
 
+  /// The local NAT/edge probe the Diagnose page runs. Injectable for tests.
+  final NetcheckProbe netcheckProbe;
+
+  /// The per-node four-route probe the Diagnose page runs. Injectable for
+  /// tests.
+  final PingProbe pingProbe;
+
+  /// The relay's pinned `authorized_keys` line passed to the embedded engine,
+  /// or `""` to accept any — the same trust the room refresh
+  /// (`NativeRoomClient`) and terminal dials use.
+  final String relayHostKey;
+
   @override
   State<RoomShell> createState() => _RoomShellState();
 }
@@ -81,6 +99,7 @@ class _RoomShellState extends State<RoomShell> with WidgetsBindingObserver {
   bool _terminalPageOpen = false;
   bool _browserPageOpen = false;
   bool _demoPageOpen = false;
+  bool _diagnosePageOpen = false;
   bool _showingHostKeyPrompt = false;
 
   /// The room-wide Browser tabs, owned here so they outlive any single Browser
@@ -312,6 +331,7 @@ class _RoomShellState extends State<RoomShell> with WidgetsBindingObserver {
       onOpenTerminal: _openTerminal,
       onOpenAppearance: _openAppearance,
       onOpenTrustedKeys: _openTrustedKeys,
+      onOpenDiagnose: () => unawaited(_openDiagnose()),
       onLock: _lock,
       onDisconnect: _disconnect,
       browser: _browserWorkspace,
@@ -398,6 +418,25 @@ class _RoomShellState extends State<RoomShell> with WidgetsBindingObserver {
         ),
       ),
     );
+  }
+
+  /// Opens the Diagnose page: the device-global netcheck and a four-route
+  /// ping of every online node, both started when the page opens.
+  Future<void> _openDiagnose() async {
+    if (_diagnosePageOpen) return;
+    _diagnosePageOpen = true;
+    await Navigator.of(context).push(
+      MaterialPageRoute<void>(
+        builder: (_) => DiagnosePage(
+          roomController: widget.roomController,
+          palette: widget.themeController.palette,
+          netcheckProbe: widget.netcheckProbe,
+          pingProbe: widget.pingProbe,
+          relayHostKey: widget.relayHostKey,
+        ),
+      ),
+    );
+    _diagnosePageOpen = false;
   }
 
   Future<void> _lock() async {

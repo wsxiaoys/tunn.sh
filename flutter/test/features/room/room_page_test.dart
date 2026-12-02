@@ -1,9 +1,5 @@
-import 'dart:async';
-
 import 'package:conduit/core/theme/app_palette.dart';
 import 'package:conduit/features/browser/presentation/browser_workspace_controller.dart';
-import 'package:conduit/features/room/data/netcheck_probe.dart';
-import 'package:conduit/features/room/domain/netcheck_result.dart';
 import 'package:conduit/features/room/domain/room_info.dart';
 import 'package:conduit/features/room/presentation/room_controller.dart';
 import 'package:conduit/features/room/presentation/room_page.dart';
@@ -12,43 +8,6 @@ import 'package:flutter/material.dart';
 import 'package:flutter_test/flutter_test.dart';
 
 import '../../support/test_doubles.dart';
-
-class _FakeNetcheckProbe implements NetcheckProbe {
-  _FakeNetcheckProbe(this.result);
-
-  final NetcheckResult result;
-  final relays = <String>[];
-
-  @override
-  Future<NetcheckResult> run(String relay) async {
-    relays.add(relay);
-    return result;
-  }
-}
-
-/// A probe held open until the test releases it, so the loading state can be
-/// observed between the tap and the reading.
-class _ControllableNetcheckProbe implements NetcheckProbe {
-  final completer = Completer<NetcheckResult>();
-  final relays = <String>[];
-
-  @override
-  Future<NetcheckResult> run(String relay) {
-    relays.add(relay);
-    return completer.future;
-  }
-}
-
-/// A probe that fails, so the error state can be observed.
-class _FailingNetcheckProbe implements NetcheckProbe {
-  final relays = <String>[];
-
-  @override
-  Future<NetcheckResult> run(String relay) async {
-    relays.add(relay);
-    throw StateError('no route to relay');
-  }
-}
 
 void main() {
   Future<RoomController> readyController(List<RoomNode> nodes) async {
@@ -75,10 +34,10 @@ void main() {
     RoomController controller, {
     ValueChanged<RoomNode>? onTerminal,
     VoidCallback? onAppearance,
+    VoidCallback? onDiagnose,
     VoidCallback? onBrowser,
     VoidCallback? onDisconnect,
     BrowserWorkspaceController? browser,
-    NetcheckProbe? netcheckProbe,
     TerminalWorkspaceController? workspace,
   }) {
     final ws =
@@ -93,19 +52,11 @@ void main() {
         onOpenTerminal: onTerminal ?? (_) {},
         onOpenAppearance: onAppearance ?? () {},
         onOpenTrustedKeys: () {},
+        onOpenDiagnose: onDiagnose ?? () {},
         onLock: () {},
         onDisconnect: onDisconnect ?? () {},
         browser: browser ?? browserWorkspace(),
         onOpenBrowser: onBrowser ?? () {},
-        netcheckProbe: netcheckProbe ??
-            _FakeNetcheckProbe(
-              const NetcheckResult(
-                nat: 'cone',
-                external: '1.2.3.4:5678',
-                relayRtt: null,
-                relayRegion: '',
-              ),
-            ),
       ),
     );
   }
@@ -274,45 +225,6 @@ void main() {
     expect(find.textContaining('No nodes yet'), findsOneWidget);
   });
 
-  testWidgets(
-      'the device-global NAT / edge reading lives in the room header and '
-      'probes the room relay automatically, then again on tap',
-      (tester) async {
-    final probe = _FakeNetcheckProbe(
-      const NetcheckResult(
-        nat: 'cone',
-        external: '1.2.3.4:5678',
-        relayRtt: Duration(milliseconds: 18),
-        relayRegion: 'sjc',
-      ),
-    );
-    final controller = await readyController(const [
-      RoomNode(name: 'laptop', online: true),
-      RoomNode(name: 'gpu', online: true),
-    ]);
-
-    await tester.pumpWidget(wrap(controller, netcheckProbe: probe));
-    await tester.pumpAndSettle();
-
-    // The reading is folded into the header identity row, as one unit: the
-    // node list does not probe, and it is shown once for the room, not
-    // repeated on each node card. It runs on open without a tap.
-    expect(probe.relays, ['tunn.sh']);
-    expect(find.textContaining('you are meng'), findsOneWidget);
-    expect(find.text('cone'), findsOneWidget);
-    expect(find.text('1.2.3.4:5678'), findsOneWidget);
-    expect(find.text('18ms · sjc'), findsOneWidget);
-    expect(find.byIcon(Icons.travel_explore_rounded), findsOneWidget);
-
-    // Tapping refreshes: one more probe against the room's relay.
-    await tester.tap(find.byIcon(Icons.travel_explore_rounded));
-    await tester.pumpAndSettle();
-
-    expect(probe.relays, ['tunn.sh', 'tunn.sh']);
-    expect(find.textContaining('you are meng'), findsOneWidget);
-    expect(find.text('cone'), findsOneWidget);
-  });
-
   testWidgets('the room menu offers Appearance, trusted keys, and lock',
       (tester) async {
     var appearanceOpened = 0;
@@ -332,6 +244,7 @@ void main() {
 
     expect(find.text('Appearance'), findsOneWidget);
     expect(find.text('Trusted host keys'), findsOneWidget);
+    expect(find.text('Diagnose'), findsOneWidget);
     expect(find.text('Lock'), findsOneWidget);
     expect(find.text('Disconnect'), findsOneWidget);
     expect(find.text('Saved machines'), findsNothing);
@@ -340,6 +253,60 @@ void main() {
     await tester.pumpAndSettle();
 
     expect(appearanceOpened, 1);
+  });
+
+  testWidgets('the room header shows only the room and your identity', (
+    tester,
+  ) async {
+    final controller = await readyController(const [
+      RoomNode(name: 'laptop', online: true),
+    ]);
+
+    await tester.pumpWidget(wrap(controller));
+    // No probe runs on mount, so nothing animates and the tree settles.
+    await tester.pumpAndSettle();
+
+    final header = find.ancestor(
+      of: find.text('ab12'),
+      matching: find.byType(Card),
+    );
+    expect(
+      find.descendant(of: header, matching: find.textContaining('you are meng')),
+      findsOneWidget,
+    );
+    // The netcheck reading moved to the Diagnose page: no NAT / Relay /
+    // External row, no loading caption, no spinner, no refresh glyph.
+    for (final gone in ['NAT ', 'Relay ', 'External ', 'Checking NAT']) {
+      expect(
+        find.descendant(of: header, matching: find.textContaining(gone)),
+        findsNothing,
+      );
+    }
+    expect(find.byType(CircularProgressIndicator), findsNothing);
+    expect(find.byIcon(Icons.travel_explore_rounded), findsNothing);
+  });
+
+  testWidgets('the Diagnose menu item opens the diagnose page', (
+    tester,
+  ) async {
+    var diagnoseOpened = 0;
+    final controller = await readyController(const [
+      RoomNode(name: 'laptop', online: true),
+    ]);
+
+    await tester.pumpWidget(
+      wrap(controller, onDiagnose: () => diagnoseOpened += 1),
+    );
+    await tester.pumpAndSettle();
+
+    await tester.tap(
+      find.byWidgetPredicate((widget) => widget is PopupMenuButton),
+    );
+    await tester.pumpAndSettle();
+    await tester.tap(find.text('Diagnose'));
+    await tester.pumpAndSettle();
+
+    expect(diagnoseOpened, 1);
   });
 
   testWidgets('the room menu disconnects immediately when idle', (tester) async {
@@ -448,9 +415,9 @@ void main() {
     await tester.pumpWidget(wrap(controller));
     await tester.pumpAndSettle();
 
-    // Only the global row owns the NAT/edge affordance; the node card carries
-    // no trailing NAT action — the Browser lives at the room level.
-    expect(find.byIcon(Icons.travel_explore_rounded), findsOneWidget);
+    // Neither the header nor a node card carries a NAT/edge affordance (it
+    // lives on the Diagnose page); the Browser lives at the room level.
+    expect(find.byIcon(Icons.travel_explore_rounded), findsNothing);
     expect(find.byIcon(Icons.folder_outlined), findsNothing);
     expect(find.byTooltip('Browser'), findsNothing);
     expect(find.byKey(const ValueKey('room-browser-entry')), findsOneWidget);
@@ -534,81 +501,5 @@ void main() {
     await tester.pump();
 
     expect(opened, 1);
-  });
-
-  testWidgets('the reading shows a loading state while the probe runs',
-      (tester) async {
-    final probe = _ControllableNetcheckProbe();
-    final controller = await readyController(const [
-      RoomNode(name: 'laptop', online: true),
-    ]);
-
-    await tester.pumpWidget(wrap(controller, netcheckProbe: probe));
-    await tester.pump();
-
-    // The probe starts on open, so the row already reads as loading before
-    // any tap.
-    expect(find.textContaining('Checking NAT & relay'), findsOneWidget);
-    expect(find.byType(CircularProgressIndicator), findsOneWidget);
-    expect(probe.relays, ['tunn.sh']);
-
-    probe.completer.complete(
-      const NetcheckResult(
-        nat: 'symmetric',
-        external: '9.9.9.9:1',
-        relayRtt: Duration(milliseconds: 42),
-        relayRegion: 'fra',
-      ),
-    );
-    await tester.pumpAndSettle();
-
-    expect(find.text('symmetric'), findsOneWidget);
-    expect(find.text('42ms · fra'), findsOneWidget);
-  });
-
-  testWidgets('the reading shows an error state when the probe fails',
-      (tester) async {
-    final probe = _FailingNetcheckProbe();
-    final controller = await readyController(const [
-      RoomNode(name: 'laptop', online: true),
-      RoomNode(name: 'gpu', online: true),
-    ]);
-
-    await tester.pumpWidget(wrap(controller, netcheckProbe: probe));
-    await tester.pumpAndSettle();
-
-    expect(find.textContaining('Network check failed'), findsOneWidget);
-    // Still exactly one probe, for the room, even on failure.
-    expect(probe.relays, ['tunn.sh']);
-  });
-
-  testWidgets('header card height stays stable across loading and result',
-      (tester) async {
-    tester.view.physicalSize = const Size(390, 844);
-    tester.view.devicePixelRatio = 1.0;
-    addTearDown(tester.view.reset);
-
-    final probe = _ControllableNetcheckProbe();
-    final controller = await readyController(const [
-      RoomNode(name: 'laptop', online: true),
-    ]);
-
-    await tester.pumpWidget(wrap(controller, netcheckProbe: probe));
-    await tester.pump();
-
-    final loadingHeight = tester.getSize(find.byType(Card).first).height;
-
-    probe.completer.complete(
-      const NetcheckResult(
-        nat: 'cone',
-        external: '203.0.113.42:54321',
-        relayRtt: Duration(milliseconds: 28),
-        relayRegion: 'lax',
-      ),
-    );
-    await tester.pumpAndSettle();
-
-    final loadedHeight = tester.getSize(find.byType(Card).first).height;
-    expect(loadedHeight, loadingHeight);
   });
 }
