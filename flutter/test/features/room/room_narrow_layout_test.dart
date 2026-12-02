@@ -1,6 +1,4 @@
 import 'package:conduit/core/theme/app_palette.dart';
-import 'package:conduit/features/room/data/netcheck_probe.dart';
-import 'package:conduit/features/room/domain/netcheck_result.dart';
 import 'package:conduit/features/room/domain/room_info.dart';
 import 'package:conduit/features/room/presentation/onboarding_page.dart';
 import 'package:conduit/features/room/presentation/room_controller.dart';
@@ -10,18 +8,6 @@ import 'package:flutter/material.dart';
 import 'package:flutter_test/flutter_test.dart';
 
 import '../../support/test_doubles.dart';
-
-/// A probe that resolves immediately, so the header's NAT reading does not
-/// leave a spinner animating forever (which would hang `pumpAndSettle`).
-class _FakeNetcheckProbe implements NetcheckProbe {
-  @override
-  Future<NetcheckResult> run(String relay) async => const NetcheckResult(
-    nat: 'cone',
-    external: '1.2.3.4:5678',
-    relayRtt: null,
-    relayRegion: '',
-  );
-}
 
 /// iPhone 13/14 portrait, in physical pixels (3x device pixel ratio).
 const _iphonePortraitPhysical = Size(390 * 3, 844 * 3);
@@ -61,9 +47,9 @@ void main() {
         onOpenTerminal: (_) {},
         onOpenAppearance: () {},
         onOpenTrustedKeys: () {},
+        onOpenDiagnose: () {},
         onLock: () {},
         onDisconnect: () {},
-        netcheckProbe: _FakeNetcheckProbe(),
       ),
     );
   }

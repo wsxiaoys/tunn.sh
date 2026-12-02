@@ -4,17 +4,16 @@ import 'package:conduit/core/presentation/tunn_brand.dart';
 import 'package:conduit/core/theme/app_palette.dart';
 import 'package:conduit/features/browser/presentation/browser_controller.dart';
 import 'package:conduit/features/browser/presentation/browser_workspace_controller.dart';
-import 'package:conduit/features/room/data/netcheck_probe.dart';
-import 'package:conduit/features/room/domain/netcheck_result.dart';
 import 'package:conduit/features/room/domain/room_info.dart';
 import 'package:conduit/features/room/presentation/room_controller.dart';
 import 'package:conduit/features/terminal/presentation/terminal_session_controller.dart';
 import 'package:conduit/features/terminal/presentation/terminal_workspace_controller.dart';
 import 'package:flutter/material.dart';
 
-/// The room home: the room's name, your identity in it, the device-global
-/// NAT/edge reading, and the live list of nodes you can reach — the same shape
-/// `app.tunn.sh` renders. Tapping an online node opens a two-hop terminal.
+/// The room home: the room's name, your identity in it, and the live list of
+/// nodes you can reach — the same shape `app.tunn.sh` renders. Tapping an
+/// online node opens a two-hop terminal; the Room menu's Diagnose entry opens
+/// the NAT/edge check and per-node route ping.
 class RoomPage extends StatelessWidget {
   const RoomPage({
     required this.controller,
@@ -23,11 +22,11 @@ class RoomPage extends StatelessWidget {
     required this.onOpenTerminal,
     required this.onOpenAppearance,
     required this.onOpenTrustedKeys,
+    required this.onOpenDiagnose,
     required this.onLock,
     required this.onDisconnect,
     this.browser,
     this.onOpenBrowser,
-    this.netcheckProbe = const IsolateNetcheckProbe(),
     super.key,
   });
 
@@ -41,6 +40,9 @@ class RoomPage extends StatelessWidget {
   final ValueChanged<RoomNode> onOpenTerminal;
   final VoidCallback onOpenAppearance;
   final VoidCallback onOpenTrustedKeys;
+
+  /// Opens the Diagnose page (netcheck + per-node ping).
+  final VoidCallback onOpenDiagnose;
   final VoidCallback onLock;
 
   /// Disconnects from the room, returning to the pre-connection onboarding
@@ -54,12 +56,6 @@ class RoomPage extends StatelessWidget {
   /// Opens the room-wide Browser (online nodes and recent URLs as its home
   /// state, plus any open tabs). Null hides the room-level entry.
   final VoidCallback? onOpenBrowser;
-
-  /// The blocking local NAT/edge probe behind the single device-global row.
-  /// `netcheck` measures *this device → relay*, not a per-node path, so it is
-  /// run once for the room. Injectable so a test does not spawn the
-  /// isolate/FFI path.
-  final NetcheckProbe netcheckProbe;
 
   @override
   Widget build(BuildContext context) {
@@ -82,6 +78,10 @@ class RoomPage extends StatelessWidget {
               PopupMenuItem(
                 value: _RoomMenuAction.trustedKeys,
                 child: Text('Trusted host keys'),
+              ),
+              PopupMenuItem(
+                value: _RoomMenuAction.diagnose,
+                child: Text('Diagnose'),
               ),
               PopupMenuItem(value: _RoomMenuAction.lock, child: Text('Lock')),
               PopupMenuItem(
@@ -141,6 +141,8 @@ class RoomPage extends StatelessWidget {
         onOpenAppearance();
       case _RoomMenuAction.trustedKeys:
         onOpenTrustedKeys();
+      case _RoomMenuAction.diagnose:
+        onOpenDiagnose();
       case _RoomMenuAction.lock:
         onLock();
       case _RoomMenuAction.disconnect:
@@ -209,12 +211,7 @@ class RoomPage extends StatelessWidget {
           TunnSpace.xxl,
         ),
         children: [
-          _RoomHeader(
-            room: room,
-            palette: palette,
-            netcheckProbe: netcheckProbe,
-            relay: controller.relayHost.host,
-          ),
+          _RoomHeader(room: room),
           const SizedBox(height: 12),
           if (browser != null && onOpenBrowser != null) ...[
             _BrowserEntry(browser: browser!, onTap: onOpenBrowser!),
@@ -253,84 +250,20 @@ class RoomPage extends StatelessWidget {
   }
 }
 
-enum _RoomMenuAction { appearance, trustedKeys, lock, disconnect }
+enum _RoomMenuAction { appearance, trustedKeys, diagnose, lock, disconnect }
 
-/// The room's identity card. It carries the room name, your identity in it, and
-/// — as one unit with that identity — the single device-global NAT/edge
-/// reading. `netcheck` probes *this device → relay* (local NAT class, mapped
-/// endpoint, relay RTT/region), so it is surfaced once here rather than
-/// repeated on every node card. The probe runs automatically as soon as the
-/// header appears (no tap needed), and tapping the identity row runs it again
-/// to refresh; either way it happens in a background isolate, so the node list
-/// never freezes.
-class _RoomHeader extends StatefulWidget {
-  const _RoomHeader({
-    required this.room,
-    required this.palette,
-    required this.netcheckProbe,
-    required this.relay,
-  });
+/// The room's identity card: the room name and your identity in it. The
+/// device-global NAT/edge reading lives on the Diagnose page (Room menu), so
+/// mounting the room never runs a background STUN/relay probe.
+class _RoomHeader extends StatelessWidget {
+  const _RoomHeader({required this.room});
 
   final RoomInfo room;
-  final AppPalette palette;
-  final NetcheckProbe netcheckProbe;
-
-  /// The relay `netcheck` probes (the room's relay host).
-  final String relay;
-
-  @override
-  State<_RoomHeader> createState() => _RoomHeaderState();
-}
-
-class _RoomHeaderState extends State<_RoomHeader> {
-  bool _loading = false;
-  NetcheckResult? _result;
-  Object? _error;
-
-  @override
-  void initState() {
-    super.initState();
-    // Run the probe on first paint so the reading is there without a tap.
-    _probe();
-  }
-
-  @override
-  void didUpdateWidget(_RoomHeader oldWidget) {
-    super.didUpdateWidget(oldWidget);
-    // Re-probe if the room's relay changed underneath us.
-    if (oldWidget.relay != widget.relay) {
-      _probe();
-    }
-  }
-
-  /// Runs the probe; the automatic first run and every tap share this path.
-  Future<void> _probe() async {
-    if (_loading) return;
-    setState(() {
-      _loading = true;
-      _error = null;
-    });
-    try {
-      final result = await widget.netcheckProbe.run(widget.relay);
-      if (!mounted) return;
-      setState(() {
-        _result = result;
-        _loading = false;
-      });
-    } catch (error) {
-      if (!mounted) return;
-      setState(() {
-        _error = error;
-        _loading = false;
-      });
-    }
-  }
 
   @override
   Widget build(BuildContext context) {
     final theme = Theme.of(context);
     final colorScheme = theme.colorScheme;
-    final room = widget.room;
     return Card(
       elevation: 0,
       color: colorScheme.surfaceContainerHighest,
@@ -354,53 +287,10 @@ class _RoomHeaderState extends State<_RoomHeader> {
               ],
             ),
             const SizedBox(height: 6),
-            InkWell(
-              onTap: _probe,
-              borderRadius: BorderRadius.circular(6),
-              child: Padding(
-                padding: const EdgeInsets.symmetric(vertical: 2),
-                child: Column(
-                  crossAxisAlignment: CrossAxisAlignment.start,
-                  children: [
-                    Row(
-                      children: [
-                        Flexible(
-                          child: Text(
-                            'you are '
-                            '${room.self.isEmpty ? 'unknown' : room.self}',
-                            style: theme.textTheme.bodyMedium?.copyWith(
-                              color: colorScheme.onSurfaceVariant,
-                            ),
-                          ),
-                        ),
-                        const SizedBox(width: 8),
-                        if (_loading)
-                          const SizedBox(
-                            width: 13,
-                            height: 13,
-                            child: CircularProgressIndicator(strokeWidth: 2),
-                          )
-                        else
-                          Icon(
-                            Icons.travel_explore_rounded,
-                            size: 15,
-                            color: widget.palette.accentFor(theme.brightness),
-                          ),
-                      ],
-                    ),
-                    const SizedBox(height: 3),
-                    ConstrainedBox(
-                      // Reserve two bodySmall lines so switching between
-                      // loading, wrapped NAT/External/Relay pairs, and errors
-                      // never bounces the node list below the header.
-                      constraints: const BoxConstraints(minHeight: 36),
-                      child: Align(
-                        alignment: Alignment.topLeft,
-                        child: _reading(theme),
-                      ),
-                    ),
-                  ],
-                ),
+            Text(
+              'you are ${room.self.isEmpty ? 'unknown' : room.self}',
+              style: theme.textTheme.bodyMedium?.copyWith(
+                color: colorScheme.onSurfaceVariant,
               ),
             ),
           ],
@@ -408,110 +298,6 @@ class _RoomHeaderState extends State<_RoomHeader> {
       ),
     );
   }
-
-  Widget _reading(ThemeData theme) {
-    final muted = theme.textTheme.bodySmall?.copyWith(
-      color: theme.colorScheme.onSurfaceVariant,
-    );
-    final result = _result;
-    // Keep the previous reading visible while a manual refresh runs (the
-    // spinner next to the identity row already indicates activity); only show
-    // the loading caption before the first sample arrives.
-    if (_loading && result == null) {
-      return Text('Checking NAT & relay…', style: muted);
-    }
-    if (!_loading && _error != null) {
-      return Text(
-        'Network check failed: ${_error!}',
-        maxLines: 2,
-        overflow: TextOverflow.ellipsis,
-        style: theme.textTheme.bodySmall?.copyWith(
-          color: widget.palette.dangerFor(theme.brightness),
-        ),
-      );
-    }
-    if (result == null) {
-      return Text(
-        "Checking this device's NAT class and the relay round-trip…",
-        style: muted,
-      );
-    }
-    final relayParts = <String>[
-      if (result.relayRtt != null) '${result.relayRtt!.inMilliseconds}ms',
-      if (result.relayRegion.isNotEmpty) result.relayRegion,
-    ];
-    // Fixed two-line layout so NAT + Relay sit on row 1 and External sits on
-    // row 2 (ellipsized if long, e.g. IPv6), keeping the card height constant.
-    return Column(
-      crossAxisAlignment: CrossAxisAlignment.start,
-      mainAxisSize: MainAxisSize.min,
-      children: [
-        Row(
-          children: [
-            Flexible(
-              child: _readingPair(
-                theme,
-                'NAT',
-                result.nat.isEmpty ? 'unknown' : result.nat,
-                valueColor: _natColor(theme.brightness, result.nat),
-              ),
-            ),
-            const SizedBox(width: 12),
-            Flexible(
-              child: _readingPair(
-                theme,
-                'Relay',
-                relayParts.isEmpty ? 'unknown' : relayParts.join(' · '),
-              ),
-            ),
-          ],
-        ),
-        const SizedBox(height: 2),
-        _readingPair(
-          theme,
-          'External',
-          result.external.isEmpty ? 'unknown' : result.external,
-        ),
-      ],
-    );
-  }
-
-  Widget _readingPair(
-    ThemeData theme,
-    String label,
-    String value, {
-    Color? valueColor,
-  }) {
-    final base = theme.textTheme.bodySmall;
-    return Row(
-      mainAxisSize: MainAxisSize.min,
-      children: [
-        Text(
-          '$label ',
-          style: base?.copyWith(color: theme.colorScheme.onSurfaceVariant),
-        ),
-        Flexible(
-          child: Text(
-            value,
-            maxLines: 1,
-            overflow: TextOverflow.ellipsis,
-            style: base?.copyWith(fontFamily: 'monospace', color: valueColor),
-          ),
-        ),
-      ],
-    );
-  }
-
-  /// The web app's NAT-class colouring: a full cone is the good case, a
-  /// symmetric mapping is the hole-punch caveat, and a blocked/timed-out UDP
-  /// path is the failure. Every tone comes from the palette's brightness-aware
-  /// tokens so dark and light mode stay legible.
-  Color _natColor(Brightness brightness, String nat) => switch (nat) {
-    'cone' => widget.palette.accentFor(brightness),
-    'symmetric' => widget.palette.warningFor(brightness),
-    'udp-blocked' || 'stun-timeout' => widget.palette.dangerFor(brightness),
-    _ => widget.palette.mutedForegroundFor(brightness),
-  };
 }
 
 /// The room-level Browser entry, shown directly under the room header.
