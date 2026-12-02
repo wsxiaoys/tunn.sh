@@ -259,12 +259,23 @@ void main() {
       expect(controller.activeTab?.id, '2');
 
       expect(await controller.newTab(workspace: 'web'), isTrue);
-      expect(session.tabCalls.last, (TerminalTabAction.newTab, null, 'web'));
+      expect(
+        session.tabCalls.last,
+        (TerminalTabAction.newTab, null, 'web', null),
+      );
       expect(controller.tabs.length, 3);
       expect(controller.activeTab?.id, '3');
 
+      // A harness rides the same request; the node starts it in the new tab.
+      expect(await controller.newTab(harness: 'claude'), isTrue);
+      expect(
+        session.tabCalls.last,
+        (TerminalTabAction.newTab, null, null, 'claude'),
+      );
+      expect(controller.tabs.last.harness, 'claude');
+
       expect(await controller.closeTab('1'), isTrue);
-      expect(controller.tabs.map((tab) => tab.id), ['2', '3']);
+      expect(controller.tabs.map((tab) => tab.id), ['2', '3', '4']);
     });
 
     test('selectAdjacentTab moves one step and stops at the ends', () async {
@@ -286,7 +297,7 @@ void main() {
       expect(await controller.selectAdjacentTab(1), isTrue);
       expect(controller.activeTab?.id, '1');
       expect(await controller.selectAdjacentTab(1), isFalse);
-      expect(session.tabCalls, [(TerminalTabAction.select, '1', null)]);
+      expect(session.tabCalls, [(TerminalTabAction.select, '1', null, null)]);
     });
 
     test('a refused select snaps the optimistic highlight back', () async {
@@ -617,7 +628,7 @@ class _FakeAuxSession implements SshTerminalSession, SshSessionAux {
 
   /// Whether the node refuses every tab action (`{"error":...}`).
   bool refuseTabs = false;
-  final List<(TerminalTabAction, String?, String?)> tabCalls = [];
+  final List<(TerminalTabAction, String?, String?, String?)> tabCalls = [];
   final Map<String, ExecOutput> execResults = <String, ExecOutput>{};
   final List<String> commands = <String>[];
   int stateCalls = 0;
@@ -670,8 +681,9 @@ class _FakeAuxSession implements SshTerminalSession, SshSessionAux {
     TerminalTabAction action, {
     String? id,
     String? workspace,
+    String? harness,
   }) async {
-    tabCalls.add((action, id, workspace));
+    tabCalls.add((action, id, workspace, harness));
     if (refuseTabs) {
       return null;
     }
@@ -687,6 +699,7 @@ class _FakeAuxSession implements SshTerminalSession, SshSessionAux {
             title: 'new',
             workspace: workspace ?? '',
             active: true,
+            harness: harness ?? '',
           ),
         ];
       case TerminalTabAction.close:

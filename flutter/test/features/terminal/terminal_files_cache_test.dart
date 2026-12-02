@@ -67,6 +67,7 @@ class _FakeAuxSession implements SshTerminalSession, SshSessionAux {
     TerminalTabAction action, {
     String? id,
     String? workspace,
+    String? harness,
   }) async => null;
 
   @override

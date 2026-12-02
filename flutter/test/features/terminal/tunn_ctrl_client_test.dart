@@ -102,6 +102,35 @@ void main() {
       expect(await future, const TermState(muxer: 'herdr'));
     });
 
+    test('tab new sends the harness when one is picked', () async {
+      final future = client.tabAction(
+        TerminalTabAction.newTab,
+        workspace: 'webapp',
+        harness: 'codex',
+      );
+      await pumpEventQueue();
+      expect(transport.sentLines, [
+        jsonEncode({
+          'op': 'tab',
+          'action': 'new',
+          'workspace': 'webapp',
+          'harness': 'codex',
+        }),
+      ]);
+      transport.respond('{"muxer":"herdr","tabs":[]}\n');
+      expect(await future, const TermState(muxer: 'herdr'));
+    });
+
+    test('an empty harness is omitted from the wire', () async {
+      final future = client.tabAction(TerminalTabAction.newTab, harness: '');
+      await pumpEventQueue();
+      expect(transport.sentLines, [
+        jsonEncode({'op': 'tab', 'action': 'new'}),
+      ]);
+      transport.respond('{"muxer":"herdr","tabs":[]}\n');
+      expect(await future, const TermState(muxer: 'herdr'));
+    });
+
     test('tab close sends the id; an error reply resolves with null', () async {
       final future = client.tabAction(TerminalTabAction.close, id: '7');
       await pumpEventQueue();
@@ -263,6 +292,30 @@ void main() {
       expect(
         TerminalTab.fromJson(const {'id': '1', 'status': null})!.status,
         isNull,
+      );
+    });
+
+    test('a workspace label parses, and is empty when absent or mistyped', () {
+      const labelled = {'id': '1', 'title': 'a', 'workspace_label': 'webapp'};
+      expect(TerminalTab.fromJson(labelled)!.workspaceLabel, 'webapp');
+      expect(
+        TerminalTab.fromJson(const {'id': '1', 'title': 'a'})!.workspaceLabel,
+        isEmpty,
+      );
+      expect(
+        TerminalTab.fromJson(const {
+          'id': '1',
+          'workspace_label': 7,
+        })!.workspaceLabel,
+        isEmpty,
+      );
+      expect(
+        const TerminalTab(id: '1', title: 'a').copyWith(active: true),
+        const TerminalTab(id: '1', title: 'a', active: true),
+      );
+      expect(
+        const TerminalTab(id: '1', title: 'a', workspaceLabel: 'webapp'),
+        isNot(const TerminalTab(id: '1', title: 'a')),
       );
     });
 

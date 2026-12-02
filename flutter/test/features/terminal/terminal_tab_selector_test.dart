@@ -329,7 +329,7 @@ void main() {
       await tester.tap(find.byKey(terminalTabRowKey('@3')));
       await tester.pumpAndSettle();
 
-      expect(session.calls, [(TerminalTabAction.select, '@3', null)]);
+      expect(session.calls, [(TerminalTabAction.select, '@3', null, null)]);
       expect(find.byKey(terminalTabSelectorKey), findsNothing);
     });
 
@@ -353,20 +353,112 @@ void main() {
       expect(infra.top, lessThan(deploy.top));
     });
 
-    testWidgets('New tab passes the active tab\'s herdr workspace', (
+    testWidgets('a workspace header shows the label, not the opaque id', (
+      tester,
+    ) async {
+      final session = _TabsController(muxer: 'herdr', tabs: _labelledHerdrTabs);
+      addTearDown(session.dispose);
+      await tester.pumpWidget(page(session));
+      await tester.tap(find.byKey(terminalTabCountButtonKey));
+      await tester.pumpAndSettle();
+
+      expect(find.text('Web App'), findsOneWidget);
+      expect(find.text('Infra'), findsOneWidget);
+      // The opaque ids never reach the header.
+      expect(find.text('w1F'), findsNothing);
+      expect(find.text('w2F'), findsNothing);
+      // A group whose tabs carry no label falls back to its id.
+      expect(find.text('w3F'), findsOneWidget);
+      expect(find.text('Other'), findsNothing);
+    });
+
+    testWidgets('a group\'s + opens a tab in that workspace, after a pick', (
       tester,
     ) async {
       final session = _TabsController(muxer: 'herdr', tabs: _herdrTabs);
       addTearDown(session.dispose);
       await tester.pumpWidget(page(session));
-
       await tester.tap(find.byKey(terminalTabCountButtonKey));
       await tester.pumpAndSettle();
-      await tester.tap(find.byKey(terminalTabSelectorNewTabKey));
+
+      // The grouped list opens tabs from the group headers, so the footer
+      // action is gone.
+      expect(find.byKey(terminalTabSelectorNewTabKey), findsNothing);
+
+      await tester.tap(
+        find.byKey(terminalTabSelectorGroupNewTabKey('webapp')),
+      );
       await tester.pumpAndSettle();
 
-      expect(session.calls, [(TerminalTabAction.newTab, null, 'infra')]);
+      // The picker offers the fixed harness list; nothing is created yet.
+      for (final choice in terminalNewTabHarnesses) {
+        expect(find.text(choice.label), findsOneWidget);
+      }
+      expect(session.calls, isEmpty);
+
+      await tester.tap(find.text('Claude Code'));
+      await tester.pumpAndSettle();
+
+      expect(session.calls, [(TerminalTabAction.newTab, null, 'webapp', 'claude')]);
       expect(find.byKey(terminalTabSelectorKey), findsNothing);
+    });
+
+    testWidgets('the footer New tab stays on a flat list, with its pick', (
+      tester,
+    ) async {
+      final session = _TabsController(muxer: 'tmux', tabs: _tmuxTabs);
+      addTearDown(session.dispose);
+      await tester.pumpWidget(page(session));
+      await tester.tap(find.byKey(terminalTabCountButtonKey));
+      await tester.pumpAndSettle();
+
+      // No workspaces: the flat list keeps the footer and shows no group +.
+      expect(find.byKey(terminalTabSelectorNewTabKey), findsOneWidget);
+      expect(find.byKey(terminalTabSelectorGroupNewTabKey('')), findsNothing);
+      expect(find.text('Other'), findsNothing);
+
+      await tester.tap(find.byKey(terminalTabSelectorNewTabKey));
+      await tester.pumpAndSettle();
+      await tester.tap(find.text('Codex'));
+      await tester.pumpAndSettle();
+
+      expect(session.calls, [(TerminalTabAction.newTab, null, '', 'codex')]);
+      expect(find.byKey(terminalTabSelectorKey), findsNothing);
+    });
+
+    testWidgets('Plain shell is the plain-wire new tab', (tester) async {
+      final session = _TabsController(muxer: 'tmux', tabs: _tmuxTabs);
+      addTearDown(session.dispose);
+      await tester.pumpWidget(page(session));
+      await tester.tap(find.byKey(terminalTabCountButtonKey));
+      await tester.pumpAndSettle();
+
+      await tester.tap(find.byKey(terminalTabSelectorNewTabKey));
+      await tester.pumpAndSettle();
+      await tester.tap(find.byKey(terminalNewTabHarnessKey('')));
+      await tester.pumpAndSettle();
+
+      // A flat list has no workspace, so only the harness rides the frame.
+      expect(session.calls, [(TerminalTabAction.newTab, null, '', '')]);
+    });
+
+    testWidgets('dismissing the picker creates nothing and keeps the sheet', (
+      tester,
+    ) async {
+      final session = _TabsController(muxer: 'tmux', tabs: _tmuxTabs);
+      addTearDown(session.dispose);
+      await tester.pumpWidget(page(session));
+      await tester.tap(find.byKey(terminalTabCountButtonKey));
+      await tester.pumpAndSettle();
+
+      await tester.tap(find.byKey(terminalTabSelectorNewTabKey));
+      await tester.pumpAndSettle();
+      // Tap the scrim above the sheet to dismiss the picker.
+      await tester.tapAt(const Offset(400, 10));
+      await tester.pumpAndSettle();
+
+      expect(session.calls, isEmpty);
+      expect(find.byKey(terminalTabSelectorKey), findsOneWidget);
     });
 
     testWidgets('the close button closes a tab and the sheet stays open', (
@@ -381,7 +473,7 @@ void main() {
       await tester.tap(find.byKey(terminalTabCloseKey('@1')));
       await tester.pumpAndSettle();
 
-      expect(session.calls, [(TerminalTabAction.close, '@1', null)]);
+      expect(session.calls, [(TerminalTabAction.close, '@1', null, null)]);
       expect(find.byKey(terminalTabSelectorKey), findsOneWidget);
       expect(find.byKey(terminalTabRowKey('@1')), findsNothing);
       expect(find.text('2 tabs · tmux'), findsOneWidget);
@@ -400,7 +492,7 @@ void main() {
       );
       await tester.pumpAndSettle();
 
-      expect(session.calls, [(TerminalTabAction.close, '@3', null)]);
+      expect(session.calls, [(TerminalTabAction.close, '@3', null, null)]);
     });
   });
 
@@ -418,7 +510,10 @@ void main() {
         1000,
       );
       await tester.pumpAndSettle();
-      expect(session.calls.last, (TerminalTabAction.select, '@3', null));
+      expect(
+        session.calls.last,
+        (TerminalTabAction.select, '@3', null, null),
+      );
 
       await tester.fling(
         find.byType(TerminalHeader),
@@ -426,7 +521,10 @@ void main() {
         1000,
       );
       await tester.pumpAndSettle();
-      expect(session.calls.last, (TerminalTabAction.select, '@2', null));
+      expect(
+        session.calls.last,
+        (TerminalTabAction.select, '@2', null, null),
+      );
     });
 
     testWidgets('does nothing with a single tab', (tester) async {
@@ -565,6 +663,26 @@ void main() {
     expect(groups.first.tabs.map((tab) => tab.id), ['1', '2']);
     expect(groupTerminalTabs(const []).single.tabs, isEmpty);
   });
+
+  test('groupTerminalTabs takes the workspace label from its tabs', () {
+    final groups = groupTerminalTabs(_labelledHerdrTabs);
+    expect(groups.map((group) => (group.workspace, group.label)), [
+      ('w1F', 'Web App'),
+      ('w2F', 'Infra'),
+      ('w3F', ''),
+    ]);
+    // The first tab that carries a label wins.
+    final mixed = groupTerminalTabs(const [
+      TerminalTab(id: '1', title: 'a', workspace: 'w1F'),
+      TerminalTab(
+        id: '2',
+        title: 'b',
+        workspace: 'w1F',
+        workspaceLabel: 'later',
+      ),
+    ]);
+    expect(mixed.single.label, 'later');
+  });
 }
 
 const _tmuxTabs = [
@@ -577,6 +695,26 @@ const _herdrTabs = [
   TerminalTab(id: '1', title: 'agents', workspace: 'webapp'),
   TerminalTab(id: '3', title: 'deploy', workspace: 'infra', active: true),
   TerminalTab(id: '2', title: 'shell', workspace: 'webapp'),
+];
+
+/// herdr tabs whose workspaces carry human labels; `w3F` carries none, so its
+/// header falls back to the opaque id.
+const _labelledHerdrTabs = [
+  TerminalTab(
+    id: 'w1:t1',
+    title: 'agents',
+    workspace: 'w1F',
+    workspaceLabel: 'Web App',
+    active: true,
+  ),
+  TerminalTab(
+    id: 'w2:t1',
+    title: 'deploy',
+    workspace: 'w2F',
+    workspaceLabel: 'Infra',
+  ),
+  TerminalTab(id: 'w1:t2', title: 'shell', workspace: 'w1F'),
+  TerminalTab(id: 'w3:t1', title: 'scratch', workspace: 'w3F'),
 ];
 
 const _working = AgentStatus(state: AgentState.working, msg: 'Running tests');
@@ -638,7 +776,7 @@ class _TabsController extends TerminalSessionController {
 
   final String _muxerValue;
   List<TerminalTab> _tabsValue;
-  final List<(TerminalTabAction, String?, String?)> calls = [];
+  final List<(TerminalTabAction, String?, String?, String?)> calls = [];
 
   @override
   bool get isConnected => true;
@@ -670,7 +808,7 @@ class _TabsController extends TerminalSessionController {
 
   @override
   Future<bool> selectTab(String id) async {
-    calls.add((TerminalTabAction.select, id, null));
+    calls.add((TerminalTabAction.select, id, null, null));
     _tabsValue = [
       for (final tab in _tabsValue) tab.copyWith(active: tab.id == id),
     ];
@@ -679,14 +817,14 @@ class _TabsController extends TerminalSessionController {
   }
 
   @override
-  Future<bool> newTab({String? workspace}) async {
-    calls.add((TerminalTabAction.newTab, null, workspace));
+  Future<bool> newTab({String? workspace, String? harness}) async {
+    calls.add((TerminalTabAction.newTab, null, workspace, harness));
     return true;
   }
 
   @override
   Future<bool> closeTab(String id) async {
-    calls.add((TerminalTabAction.close, id, null));
+    calls.add((TerminalTabAction.close, id, null, null));
     _tabsValue = [
       for (final tab in _tabsValue)
         if (tab.id != id) tab,
