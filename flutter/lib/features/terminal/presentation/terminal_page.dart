@@ -297,6 +297,9 @@ class _TerminalPageState extends State<TerminalPage> {
       session: session,
       palette: widget.themeController.palette,
       brightness: Theme.of(context).brightness,
+      onOpenLink: widget.onOpenBrowserUrl == null
+          ? null
+          : _handleTerminalUrlTap,
     );
     _focusTerminalIfDirect();
   }
@@ -523,6 +526,9 @@ class _TerminalPageState extends State<TerminalPage> {
                                     _openTerminalFromChat(activeSession),
                                 onOpenTabs: () =>
                                     unawaited(_openTabSelector(activeSession)),
+                                onOpenLink: widget.onOpenBrowserUrl == null
+                                    ? null
+                                    : _handleTerminalUrlTap,
                               ),
                             ),
                         ],

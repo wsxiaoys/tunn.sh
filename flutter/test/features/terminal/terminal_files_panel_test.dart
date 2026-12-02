@@ -2,6 +2,7 @@ import 'dart:async';
 import 'dart:convert';
 import 'dart:typed_data';
 
+import 'package:conduit/core/presentation/markdown/tunn_markdown.dart';
 import 'package:conduit/core/theme/app_palette.dart';
 import 'package:conduit/features/sftp/domain/sftp_entry.dart';
 import 'package:conduit/features/sftp/domain/sftp_session.dart';
@@ -559,7 +560,12 @@ void main() {
         },
         files: {
           '/home/u/README.md': Uint8List.fromList(
-            utf8.encode('# Title\n\nHello **world**\n'),
+            utf8.encode(
+              '# Title\n\nHello **world**\n\n'
+              '| hop | transport |\n| --- | --- |\n| relay | ssh -W |\n\n'
+              r'Area $\pi r^2$.'
+              '\n',
+            ),
           ),
         },
       );
@@ -574,10 +580,19 @@ void main() {
 
       await tester.tap(find.text('README.md'));
       await tester.pumpAndSettle();
+      // Rendered by the shared Markdown widget: a table, not pipes; TeX, not
+      // dollar signs.
+      expect(find.byType(TunnMarkdown), findsOneWidget);
       expect(find.text('Title'), findsOneWidget);
+      expect(find.text('transport'), findsOneWidget);
+      expect(find.text('ssh -W'), findsOneWidget);
+      expect(find.textContaining('|'), findsNothing);
+      expect(find.textContaining(r'$'), findsNothing);
+      expect(tester.takeException(), isNull);
 
       await tester.tap(find.byTooltip('Source'));
       await tester.pumpAndSettle();
+      expect(find.byType(TunnMarkdown), findsNothing);
       expect(find.textContaining('# Title'), findsOneWidget);
     });
   });

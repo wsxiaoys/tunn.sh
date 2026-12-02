@@ -1,3 +1,4 @@
+import 'package:conduit/core/presentation/markdown/tunn_markdown.dart';
 import 'package:conduit/core/theme/app_palette.dart';
 import 'package:conduit/features/terminal/domain/conversation.dart';
 import 'package:conduit/features/terminal/domain/term_state.dart';
@@ -62,6 +63,7 @@ class TerminalConversationView extends StatefulWidget {
     required this.onOpenTerminal,
     this.onOpenTabs,
     this.codeFontFamily,
+    this.onOpenLink,
     super.key,
   });
 
@@ -78,6 +80,10 @@ class TerminalConversationView extends StatefulWidget {
 
   /// The monospace family for code spans and blocks; the terminal's font.
   final String? codeFontFamily;
+
+  /// Opens a link tapped in a message (the same sheet a terminal URL tap
+  /// shows); null leaves links inert.
+  final ValueChanged<String>? onOpenLink;
 
   @override
   State<TerminalConversationView> createState() =>
@@ -417,6 +423,7 @@ class _TerminalConversationViewState extends State<TerminalConversationView> {
                         palette: widget.palette,
                         brightness: widget.brightness,
                         codeFontFamily: widget.codeFontFamily,
+                        onOpenLink: widget.onOpenLink,
                         onCopy: () => _copy(message.text),
                       )
                     : _AssistantMessage(
@@ -426,6 +433,7 @@ class _TerminalConversationViewState extends State<TerminalConversationView> {
                         palette: widget.palette,
                         brightness: widget.brightness,
                         codeFontFamily: widget.codeFontFamily,
+                        onOpenLink: widget.onOpenLink,
                         onCopy: () => _copy(message.text),
                       ),
               ),
@@ -511,6 +519,7 @@ class _UserBubble extends StatelessWidget {
     required this.brightness,
     required this.onCopy,
     this.codeFontFamily,
+    this.onOpenLink,
   });
 
   final ConversationMessage message;
@@ -518,6 +527,7 @@ class _UserBubble extends StatelessWidget {
   final Brightness brightness;
   final VoidCallback onCopy;
   final String? codeFontFamily;
+  final ValueChanged<String>? onOpenLink;
 
   @override
   Widget build(BuildContext context) {
@@ -544,11 +554,16 @@ class _UserBubble extends StatelessWidget {
                 ),
                 border: Border.all(color: accent.withValues(alpha: 0.28)),
               ),
-              child: ConversationProse(
-                text: message.text,
-                palette: palette,
-                brightness: brightness,
-                codeFontFamily: codeFontFamily,
+              // A short prompt hugs its text; the renderer alone would
+              // stretch to the bubble's maximum width.
+              child: IntrinsicWidth(
+                child: TunnMarkdown(
+                  data: message.text,
+                  palette: palette,
+                  brightness: brightness,
+                  codeFontFamily: codeFontFamily,
+                  onOpenLink: onOpenLink,
+                ),
               ),
             ),
           ),
@@ -569,6 +584,7 @@ class _AssistantMessage extends StatelessWidget {
     required this.brightness,
     required this.onCopy,
     this.codeFontFamily,
+    this.onOpenLink,
   });
 
   final ConversationMessage message;
@@ -578,6 +594,7 @@ class _AssistantMessage extends StatelessWidget {
   final Brightness brightness;
   final VoidCallback onCopy;
   final String? codeFontFamily;
+  final ValueChanged<String>? onOpenLink;
 
   @override
   Widget build(BuildContext context) {
@@ -674,171 +691,17 @@ class _AssistantMessage extends StatelessWidget {
           GestureDetector(
             key: conversationMessageKey(message.id),
             onLongPress: onCopy,
-            child: ConversationProse(
-              text: message.text,
+            child: TunnMarkdown(
+              data: message.text,
               palette: palette,
               brightness: brightness,
               codeFontFamily: codeFontFamily,
+              onOpenLink: onOpenLink,
             ),
           ),
       ],
     );
   }
-}
-
-/// Message text with light code styling: ``` fenced blocks become scrollable
-/// monospace panels and `inline` spans a tinted monospace run. Nothing else
-/// of Markdown is interpreted, so prose reads exactly as the agent wrote it.
-class ConversationProse extends StatelessWidget {
-  const ConversationProse({
-    required this.text,
-    required this.palette,
-    required this.brightness,
-    this.codeFontFamily,
-    super.key,
-  });
-
-  final String text;
-  final AppPalette palette;
-  final Brightness brightness;
-  final String? codeFontFamily;
-
-  @override
-  Widget build(BuildContext context) {
-    final foreground = palette.foregroundFor(brightness);
-    final codeBackground = palette.panelElevatedFor(brightness);
-    final body = TextStyle(color: foreground, fontSize: 15, height: 1.45);
-    final mono = TextStyle(
-      fontFamily: codeFontFamily ?? 'monospace',
-      fontFamilyFallback: const ['Menlo', 'Courier', 'monospace'],
-      fontSize: 13,
-    );
-    final children = <Widget>[];
-    for (final segment in splitConversationProse(text)) {
-      if (segment.code) {
-        children.add(
-          Container(
-            width: double.infinity,
-            margin: const EdgeInsets.symmetric(vertical: 4),
-            decoration: BoxDecoration(
-              color: codeBackground,
-              borderRadius: BorderRadius.circular(8),
-              border: Border.all(color: palette.hairlineFor(brightness)),
-            ),
-            child: SingleChildScrollView(
-              scrollDirection: Axis.horizontal,
-              padding: const EdgeInsets.symmetric(horizontal: 10, vertical: 8),
-              child: Text(
-                segment.text,
-                style: mono.copyWith(color: foreground, height: 1.35),
-              ),
-            ),
-          ),
-        );
-      } else if (segment.text.trim().isNotEmpty) {
-        children.add(
-          Text.rich(
-            TextSpan(
-              style: body,
-              children: _inlineSpans(
-                segment.text.trim(),
-                mono.copyWith(
-                  color: foreground,
-                  backgroundColor: codeBackground,
-                ),
-              ),
-            ),
-          ),
-        );
-      }
-    }
-    if (children.isEmpty) {
-      return const SizedBox.shrink();
-    }
-    if (children.length == 1) {
-      return children.single;
-    }
-    return Column(
-      crossAxisAlignment: CrossAxisAlignment.start,
-      children: [
-        for (var i = 0; i < children.length; i++) ...[
-          if (i > 0) const SizedBox(height: 6),
-          children[i],
-        ],
-      ],
-    );
-  }
-
-  List<InlineSpan> _inlineSpans(String text, TextStyle codeStyle) {
-    final spans = <InlineSpan>[];
-    final parts = text.split('`');
-    // An odd count of backticks leaves the last run unclosed: render it as
-    // prose rather than swallowing it into a code span.
-    final balanced = parts.length.isOdd;
-    for (var i = 0; i < parts.length; i++) {
-      final part = parts[i];
-      final isCode = i.isOdd && (balanced || i < parts.length - 1);
-      if (part.isEmpty) {
-        continue;
-      }
-      if (isCode) {
-        spans.add(TextSpan(text: '\u2009$part\u2009', style: codeStyle));
-      } else if (i.isOdd) {
-        spans.add(TextSpan(text: '`$part'));
-      } else {
-        spans.add(TextSpan(text: part));
-      }
-    }
-    return spans;
-  }
-}
-
-/// One run of a message: prose, or the body of a fenced code block.
-@immutable
-class ConversationProseSegment {
-  const ConversationProseSegment(this.text, {this.code = false});
-
-  final String text;
-  final bool code;
-
-  @override
-  bool operator ==(Object other) =>
-      other is ConversationProseSegment &&
-      other.text == text &&
-      other.code == code;
-
-  @override
-  int get hashCode => Object.hash(text, code);
-
-  @override
-  String toString() => 'ConversationProseSegment($text, code: $code)';
-}
-
-/// Splits [text] at ``` fences. A fence's language tag is dropped and an
-/// unclosed fence runs to the end (an agent still streaming its reply).
-List<ConversationProseSegment> splitConversationProse(String text) {
-  final segments = <ConversationProseSegment>[];
-  final lines = text.split('\n');
-  final buffer = <String>[];
-  var inCode = false;
-  void flush() {
-    if (buffer.isEmpty) {
-      return;
-    }
-    segments.add(ConversationProseSegment(buffer.join('\n'), code: inCode));
-    buffer.clear();
-  }
-
-  for (final line in lines) {
-    if (line.trimLeft().startsWith('```')) {
-      flush();
-      inCode = !inCode;
-      continue;
-    }
-    buffer.add(line);
-  }
-  flush();
-  return segments;
 }
 
 /// The bottom input: a multi-line field and a send button, disabled while the
