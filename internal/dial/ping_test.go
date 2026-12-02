@@ -434,6 +434,67 @@ func TestOrchestrateParallelConnectSerialMeasure(t *testing.T) {
 	}
 }
 
+// TestOrchestrateMeasuresFastRouteBeforeSlowConnectSettles reproduces the node's
+// first-stream timeout killing a healthy tunn-direct/3 route: a rung-3 session
+// writes nothing on the wire until its first probe, so the node closes it as
+// idle if the caller does not open+use its stream within directPrefaceTimeout.
+// When orchestrate deferred every measurement until all connects settled, a
+// fast direct route held behind an unrelated slow route (peer-relay routinely
+// takes >5s to time out) was torn down before its first probe and reported
+// failed APPLICATION_ERROR (remote).
+//
+// The stand-in node here closes a connection that does not open its first
+// stream within 150ms (the real node's directPrefaceTimeout is 5s); the slow
+// route's connect takes 400ms. The direct route must still report status=ok,
+// and its ConnectMs must be the connect phase alone — not the slow route's wait
+// or the measurement.
+func TestOrchestrateMeasuresFastRouteBeforeSlowConnectSettles(t *testing.T) {
+	const (
+		acceptTimeout = 150 * time.Millisecond
+		slowConnect   = 400 * time.Millisecond
+	)
+	key := testHostKey(t)
+	pub := key.Public().(ed25519.PublicKey)
+	sim := startSimV3(t, key, "fast-tok", true, 0, acceptTimeout, echoBackend, func(c net.Conn) { _ = diag.Serve(c) })
+
+	p := newTestPinger(t, &fakePingTransport{})
+
+	fast := func(ctx context.Context) routeAttempt {
+		start := time.Now()
+		tlsx := pinTLSDirectCached(pub, "fast-tok", proto.DirectFlagDiag, nil)
+		live, err := p.openDirect(ctx, []proto.Candidate{{Type: "host", Host: "127.0.0.1", Port: sim.port}}, "fast-tok", tlsx, 2*time.Second)
+		if err != nil {
+			return failedAttempt(RouteResult{Route: RouteWAN}, err.Error(), start)
+		}
+		return connectedAttempt(RouteResult{Route: RouteWAN}, live, "127.0.0.1", start)
+	}
+	slow := func(context.Context) routeAttempt {
+		start := time.Now()
+		time.Sleep(slowConnect)
+		return failedAttempt(RouteResult{Route: RoutePeer}, "peer-relay timeout", start)
+	}
+
+	start := time.Now()
+	out := orchestrate(context.Background(), []func(context.Context) routeAttempt{fast, slow}, p.measure)
+	elapsed := time.Since(start)
+
+	if out[0].Status != StatusOK {
+		t.Fatalf("direct route = %+v; want status=%s — a silent rung-3 session was measured after the node's first-stream timeout", out[0], StatusOK)
+	}
+	if out[0].Count != 1 {
+		t.Fatalf("direct route count = %d; want 1", out[0].Count)
+	}
+	if out[0].ConnectMs <= 0 || out[0].ConnectMs >= float64(slowConnect.Milliseconds()) {
+		t.Fatalf("direct ConnectMs = %vms; want >0 and <%d (the connect phase must not include the slow route's wait or the measurement)", out[0].ConnectMs, slowConnect.Milliseconds())
+	}
+	if out[1].Status != StatusFailed {
+		t.Fatalf("slow route = %+v; want failed", out[1])
+	}
+	if elapsed < slowConnect {
+		t.Fatalf("orchestrate returned in %s; want >= %s (the slow route's connect)", elapsed, slowConnect)
+	}
+}
+
 // ── the runner: old node and resolve failure ─────────────────────────────────
 
 func TestPingOldNodeAllRoutesUnsupported(t *testing.T) {

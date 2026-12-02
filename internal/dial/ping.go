@@ -269,40 +269,43 @@ func detailSuffix(detail string) string {
 	return " (" + detail + ")"
 }
 
-// orchestrate runs every route's connection attempt concurrently and waits for
-// all of them to settle, then runs measurement serially in route order.
-// Measurement is serial because the routes share the caller's single UDP socket
-// and concurrent echo/--bw traffic would contend. Every session still open when
-// orchestrate returns — a route left unmeasured after a ctx cancellation or an
-// early exit — is closed, so nothing leaks. It is a package function (not a
-// method) so a test can drive the connect/measure scheduling with its own
-// measure.
+// orchestrate runs every route's connection attempt concurrently and measures
+// each route the moment its connect settles, holding a single mutex so
+// measurement never overlaps: the routes share the caller's one UDP socket and
+// concurrent echo/--bw traffic would contend, so measurement stays serial.
+//
+// Measuring each route as soon as it connects — rather than waiting for every
+// connect to settle first — is what keeps an established tunn-direct/3
+// diagnostic session alive while an unrelated slow route is still connecting.
+// A rung-3 session writes nothing on the wire until its first probe, so a fast
+// direct route (tunn-direct/3) held idle behind a slow route (peer-relay
+// usually takes >5s to time out) sits silent past the node's
+// directPrefaceTimeout, and the node closes the healthy session as idle before
+// it is ever measured. Measuring immediately keeps that silent window beneath
+// the node's deadline.
+//
+// A route's ConnectMs is stamped inside its connect function (see
+// connectedAttempt), so it never includes measurement or mutex-wait time.
+// Results are returned in canonical route order (connects[i] -> out[i]).
+// Every session is closed before orchestrate returns: measure closes the
+// session it measured (it owns that), and a connect that produced no live
+// session carries none. It is a package function (not a method) so a test can
+// drive the connect/measure scheduling with its own measure.
 func orchestrate(ctx context.Context, connects []func(context.Context) routeAttempt, measure func(routeAttempt) RouteResult) []RouteResult {
-	attempts := make([]routeAttempt, len(connects))
+	out := make([]RouteResult, len(connects))
 	var wg sync.WaitGroup
+	var measureMu sync.Mutex
 	for i, c := range connects {
 		wg.Add(1)
 		go func(i int, c func(context.Context) routeAttempt) {
 			defer wg.Done()
-			attempts[i] = c(ctx)
+			a := c(ctx)
+			measureMu.Lock()
+			defer measureMu.Unlock()
+			out[i] = measure(a)
 		}(i, c)
 	}
 	wg.Wait()
-
-	defer func() {
-		for i := range attempts {
-			if attempts[i].live != nil {
-				_ = attempts[i].live.close()
-				attempts[i].live = nil
-			}
-		}
-	}()
-
-	out := make([]RouteResult, 0, len(attempts))
-	for i := range attempts {
-		out = append(out, measure(attempts[i]))
-		attempts[i].live = nil // measure closed the session
-	}
 	return out
 }
 
