@@ -27,7 +27,7 @@ class ConversationMessage {
     required this.role,
     required this.text,
     this.thinking = '',
-    this.tools = const [],
+    this.toolCalls = 0,
     this.ts = 0,
   });
 
@@ -42,25 +42,22 @@ class ConversationMessage {
   /// The assistant's reasoning, shown collapsed; empty when there is none.
   final String thinking;
 
-  /// The names of the tool calls that led to this step, one per call in call
-  /// order (`Read`, `Read`, `Bash`). Only names reach the client: arguments
-  /// and results stay on the node.
-  final List<String> tools;
+  /// How many tool calls led to this step. Only the count reaches the
+  /// client: names, arguments and results stay on the node.
+  final int toolCalls;
 
   /// Unix seconds, or 0 when the transcript carries no timestamp.
   final int ts;
 
   bool get isUser => role == ConversationRole.user;
 
-  /// [tools] grouped by name in first-seen order with a count each:
-  /// `Read ×2 · Bash ×1`. Empty when the step made no tool call.
-  String get toolSummary {
-    final counts = <String, int>{};
-    for (final name in tools) {
-      counts[name] = (counts[name] ?? 0) + 1;
-    }
-    return counts.entries.map((e) => '${e.key} ×${e.value}').join(' · ');
-  }
+  /// [toolCalls] as the tool row reads it: `1 tool call`, `3 tool calls`.
+  /// Empty when the step made no tool call.
+  String get toolSummary => switch (toolCalls) {
+    <= 0 => '',
+    1 => '1 tool call',
+    final n => '$n tool calls',
+  };
 
   /// Parses one `messages[]` entry, or null when it has no id or an unknown
   /// role.
@@ -75,21 +72,14 @@ class ConversationMessage {
     }
     final text = json['text'];
     final thinking = json['thinking'];
-    final tools = json['tools'];
+    final toolCalls = json['toolCalls'];
     final ts = json['ts'];
     return ConversationMessage(
       id: id,
       role: role,
       text: text is String ? text : '',
       thinking: thinking is String ? thinking.trim() : '',
-      tools: tools is List
-          ? List.unmodifiable(
-              tools
-                  .whereType<String>()
-                  .map((t) => t.trim())
-                  .where((t) => t.isNotEmpty),
-            )
-          : const [],
+      toolCalls: toolCalls is num && toolCalls > 0 ? toolCalls.toInt() : 0,
       ts: ts is num ? ts.toInt() : 0,
     );
   }
@@ -101,17 +91,16 @@ class ConversationMessage {
       other.role == role &&
       other.text == text &&
       other.thinking == thinking &&
-      listEquals(other.tools, tools) &&
+      other.toolCalls == toolCalls &&
       other.ts == ts;
 
   @override
-  int get hashCode =>
-      Object.hash(id, role, text, thinking, Object.hashAll(tools), ts);
+  int get hashCode => Object.hash(id, role, text, thinking, toolCalls, ts);
 
   @override
   String toString() =>
       'ConversationMessage(id: $id, role: ${role.name}, text: $text, '
-      'thinking: $thinking, tools: $tools, ts: $ts)';
+      'thinking: $thinking, toolCalls: $toolCalls, ts: $ts)';
 }
 
 /// One `conversation` fetch reply: the agent bound to a tab, its model and

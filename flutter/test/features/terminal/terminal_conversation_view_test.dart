@@ -61,14 +61,14 @@ const _step1 = ConversationMessage(
   id: 's1',
   role: ConversationRole.assistant,
   text: 'Let me check the parser.',
-  tools: ['Read'],
+  toolCalls: 1,
 );
 const _step2 = ConversationMessage(
   id: 's2',
   role: ConversationRole.assistant,
   text: 'Found it: the cursor never rewinds.',
   thinking: 'The loop re-reads the same offset.',
-  tools: ['Read', 'Bash', 'Read'],
+  toolCalls: 3,
 );
 
 /// Goldens are rendered on Linux (the host the gate runs on); other hosts
@@ -348,10 +348,10 @@ void main() {
       final second = tester.getRect(find.byKey(conversationMessageKey('s2')));
       expect(second.top, greaterThan(first.bottom));
 
-      // The tool row reads by count, sits above its step's prose, and is
-      // muted monospace at a small size.
-      expect(find.text('Read ×1'), findsOneWidget);
-      expect(find.text('Read ×2 · Bash ×1'), findsOneWidget);
+      // The tool row reads as a bare count (singular and plural), sits above
+      // its step's prose, and is muted monospace at a small size on one line.
+      expect(find.text('1 tool call'), findsOneWidget);
+      expect(find.text('3 tool calls'), findsOneWidget);
       final row = find.byKey(conversationToolRowKey('s2'));
       expect(tester.getRect(row).bottom, lessThanOrEqualTo(second.top));
       final rowText = tester.widget<Text>(
@@ -359,6 +359,7 @@ void main() {
       );
       expect(rowText.style!.fontSize, lessThan(13));
       expect(rowText.style!.fontFamily, isNotNull);
+      expect(rowText.maxLines, 1);
       final brightness = Theme.of(tester.element(row)).brightness;
       expect(
         rowText.style!.color,
@@ -388,13 +389,13 @@ void main() {
             id: 'r1',
             role: ConversationRole.assistant,
             text: '',
-            tools: ['Bash'],
+            toolCalls: 1,
           ),
         ];
       final (workspace, _) = await pumpPage(tester, session);
       await openChat(tester);
       expect(find.byKey(conversationToolRowKey('r1')), findsOneWidget);
-      expect(find.text('Bash ×1'), findsOneWidget);
+      expect(find.text('1 tool call'), findsOneWidget);
       // No empty prose bubble under it.
       expect(find.byKey(conversationMessageKey('r1')), findsNothing);
       expect(tester.takeException(), isNull);

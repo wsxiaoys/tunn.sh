@@ -105,22 +105,32 @@ void main() {
       );
     });
 
-    test('reads a step\'s tool names and summarises them by count', () {
-      final message = ConversationMessage.fromJson(
+    test('reads a step\'s tool-call count and labels it', () {
+      ConversationMessage parse(String calls) => ConversationMessage.fromJson(
         jsonDecode(
-          '{"id":"a","role":"assistant","text":"Found it.",'
-          '"tools":["Read","Bash","Read"," ",7,"Edit"]}',
+          '{"id":"a","role":"assistant","text":"Found it."$calls}',
         ),
       )!;
-      expect(message.tools, ['Read', 'Bash', 'Read', 'Edit']);
-      expect(message.toolSummary, 'Read ×2 · Bash ×1 · Edit ×1');
-      // Absent or malformed: no tools, and no summary.
-      final bare = ConversationMessage.fromJson(
-        jsonDecode('{"id":"b","role":"assistant","text":"x","tools":"Read"}'),
-      )!;
-      expect(bare.tools, isEmpty);
-      expect(bare.toolSummary, isEmpty);
-      // Tools take part in equality, so a poll that adds one re-renders.
+      final message = parse(',"toolCalls":3');
+      expect(message.toolCalls, 3);
+      expect(message.toolSummary, '3 tool calls');
+      final one = parse(',"toolCalls":1');
+      expect(one.toolSummary, '1 tool call');
+      // Absent, zero, negative or malformed: no calls, and no summary. The
+      // old wire's name list is not read at all.
+      for (final bad in [
+        '',
+        ',"toolCalls":0',
+        ',"toolCalls":-2',
+        ',"toolCalls":"3"',
+        ',"tools":["Read","Bash"]',
+      ]) {
+        final bare = parse(bad);
+        expect(bare.toolCalls, 0, reason: bad);
+        expect(bare.toolSummary, isEmpty, reason: bad);
+      }
+      // The count takes part in equality, so a poll that adds a call
+      // re-renders.
       expect(
         message ==
             const ConversationMessage(
