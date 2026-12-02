@@ -24,7 +24,7 @@ LABEL org.opencontainers.image.revision=$GIT_SHA \
       org.opencontainers.image.url="https://github.com/wsxiaoys/tunn.sh" \
       org.opencontainers.image.title="tunn.sh" \
       org.opencontainers.image.description="One agent that thinks, many boxes that execute — E2EE SSH mesh" \
-      org.opencontainers.image.licenses=""
+      org.opencontainers.image.licenses="Apache-2.0"
 
 RUN apk add --no-cache ca-certificates && \
     mkdir -p /usr/local/share/tunn/clients /data/rooms
