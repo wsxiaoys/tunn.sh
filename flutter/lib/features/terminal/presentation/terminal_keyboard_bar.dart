@@ -358,9 +358,11 @@ class _TerminalKeyboardBarState extends State<TerminalKeyboardBar> {
   }
 
   /// The `[N]` muxer tab selector that leads every scrolling strip, so it
-  /// scrolls with the keys rather than narrowing them. It listens to the
-  /// controller directly (not the key bar's keyboard listenable) so the tab
-  /// count and the background blocked-agent dot track TermState updates.
+  /// scrolls with the keys rather than narrowing them. It renders inside the
+  /// standard keycap surface so it matches Esc, Tab and the rest in height,
+  /// fill, border, lip and left edge. It listens to the controller directly
+  /// (not the key bar's keyboard listenable) so the tab count and the
+  /// background blocked-agent dot track TermState updates.
   Widget? _buildTabButton() {
     final onOpenTabs = this.onOpenTabs;
     if (onOpenTabs == null) {
@@ -374,17 +376,35 @@ class _TerminalKeyboardBarState extends State<TerminalKeyboardBar> {
         if (!controller.hasTabs) {
           return const SizedBox.shrink();
         }
-        return Padding(
-          padding: const EdgeInsets.symmetric(horizontal: 2),
-          child: SizedBox(
-            height: _keyHeight,
-            child: TerminalTabCountButton(
-              session: controller,
-              palette: palette,
-              brightness: brightness,
-              onPressed: onOpenTabs,
-              color: palette.foregroundFor(brightness),
-              background: palette.canvasFor(brightness),
+        final count = controller.tabs.length;
+        final alert = controller.hasBackgroundBlockedTab;
+        final tabsLabel = '$count ${count == 1 ? 'tab' : 'tabs'}';
+        return _KeySurface(
+          color: _keycapColor(palette, brightness),
+          onPressed: onOpenTabs,
+          child: Tooltip(
+            message: alert ? '$tabsLabel · a tab needs input' : tabsLabel,
+            child: Semantics(
+              button: true,
+              label: alert
+                  ? 'Tabs, $count open, a tab needs input'
+                  : 'Tabs, $count open',
+              child: Container(
+                key: terminalTabCountButtonKey,
+                height: _keyHeight,
+                constraints: const BoxConstraints(minWidth: _iconKeyMinWidth),
+                alignment: Alignment.center,
+                decoration: _keycapDecoration(palette, brightness),
+                child: TerminalTabBadge(
+                  session: controller,
+                  palette: palette,
+                  brightness: brightness,
+                  foreground: palette.foregroundFor(brightness),
+                  // The ring matches the keycap, not the bar canvas, so the dot
+                  // cuts cleanly out of the keycap it sits on.
+                  ring: _keycapColor(palette, brightness),
+                ),
+              ),
             ),
           ),
         );
