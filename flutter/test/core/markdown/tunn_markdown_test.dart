@@ -3,6 +3,8 @@ import 'dart:io';
 import 'package:conduit/core/presentation/markdown/tunn_code_highlight.dart';
 import 'package:conduit/core/presentation/markdown/tunn_markdown.dart';
 import 'package:conduit/core/theme/app_palette.dart';
+import 'package:flutter/foundation.dart'
+    show TargetPlatform, debugDefaultTargetPlatformOverride;
 import 'package:flutter/material.dart';
 import 'package:flutter_test/flutter_test.dart';
 import 'package:markdown_engine_flutter/markdown_engine_flutter.dart';
@@ -142,6 +144,42 @@ void main() {
       expect(tester.takeException(), isNull);
     });
 
+    testWidgets('a diagram on a phone carries the expand affordance', (
+      tester,
+    ) async {
+      debugDefaultTargetPlatformOverride = TargetPlatform.iOS;
+      addTearDown(() => debugDefaultTargetPlatformOverride = null);
+      await tester.pumpWidget(_host(_md(_flow)));
+      await tester.pump();
+
+      expect(_byType('BuiltInMermaidDiagram'), findsOneWidget);
+      // A graph wider than the bubble scrolls sideways, so say so: nothing
+      // else on a phone reveals that the diagram moves or opens full screen.
+      expect(find.byKey(tunnMarkdownDiagramHintKey), findsOneWidget);
+      expect(find.bySemanticsLabel('Expand diagram'), findsOneWidget);
+
+      // The affordance is a hint, not a button: the tap still reaches the
+      // diagram and opens the viewer.
+      await tester.tap(_byType('BuiltInMermaidDiagram'));
+      await tester.pumpAndSettle();
+      expect(find.byType(TunnMermaidViewer), findsOneWidget);
+      expect(tester.takeException(), isNull);
+    });
+
+    testWidgets('a desktop diagram keeps hover instead of the affordance', (
+      tester,
+    ) async {
+      debugDefaultTargetPlatformOverride = TargetPlatform.macOS;
+      addTearDown(() => debugDefaultTargetPlatformOverride = null);
+      await tester.pumpWidget(_host(_md(_flow)));
+      await tester.pump();
+
+      expect(_byType('BuiltInMermaidDiagram'), findsOneWidget);
+      // The package's own zoom control appears on hover here.
+      expect(find.byKey(tunnMarkdownDiagramHintKey), findsNothing);
+      expect(tester.takeException(), isNull);
+    });
+
     testWidgets('a growing message keeps its settled blocks', (tester) async {
       const head = '# Plan\n\n$_flow\n';
       await tester.pumpWidget(_host(_md(head)));
@@ -277,6 +315,22 @@ void main() {
       await tester.pump();
       expect(tester.takeException(), isNull);
     });
+
+    testWidgets('golden: a diagram at phone width with the affordance', (
+      tester,
+    ) async {
+      debugDefaultTargetPlatformOverride = TargetPlatform.iOS;
+      addTearDown(() => debugDefaultTargetPlatformOverride = null);
+      tester.view.physicalSize = const Size(390, 620);
+      tester.view.devicePixelRatio = 1;
+      addTearDown(tester.view.reset);
+      await tester.pumpWidget(_host(_md(_flow)));
+      await tester.pumpAndSettle();
+      await expectLater(
+        find.byKey(const ValueKey('md')),
+        matchesGoldenFile('goldens/tunn_markdown_diagram_phone.png'),
+      );
+    }, skip: !_goldenHost);
 
     testWidgets('golden: agent reply at phone width', (tester) async {
       tester.view.physicalSize = const Size(390, 1400);

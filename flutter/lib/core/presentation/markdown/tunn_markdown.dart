@@ -2,9 +2,16 @@ import 'dart:async';
 
 import 'package:conduit/core/presentation/markdown/tunn_code_highlight.dart';
 import 'package:conduit/core/theme/app_palette.dart';
+import 'package:flutter/foundation.dart' show defaultTargetPlatform;
 import 'package:flutter/material.dart';
 import 'package:flutter/services.dart';
 import 'package:markdown_engine_flutter/markdown_engine_flutter.dart';
+// The built-in diagram widget, to wrap it with the phone affordance below. The
+// package does not export it from its barrel, and both packages are pinned
+// exactly, so this path cannot move under us.
+// ignore: implementation_imports
+import 'package:markdown_engine_flutter/src/built_in_mermaid.dart'
+    show BuiltInMermaidDiagram;
 
 /// The one Markdown dialect every surface renders: GitHub-flavoured
 /// (tables, task lists, strikethrough, footnotes, autolinks) plus TeX math
@@ -29,6 +36,11 @@ const MarkdownOptions tunnMarkdownOptions = MarkdownOptions.gfm(
 /// The longest source rendered; past it the engine would throw, so the tail
 /// is cut. Matches the file viewer's 1 MiB preview cap.
 const int tunnMarkdownMaxLength = 1 << 20;
+
+/// The corner affordance on a diagram that a phone user can scroll sideways
+/// and open full screen; absent on desktop, where hover already shows the
+/// package's own zoom control.
+const Key tunnMarkdownDiagramHintKey = Key('tunnMarkdownDiagramHint');
 
 /// Maps an [AppPalette] onto the package's [MarkdownThemeData], so tables,
 /// alerts, math and Mermaid diagrams draw in the app's own colours.
@@ -145,6 +157,7 @@ class _TunnMarkdownState extends State<TunnMarkdown> {
   // The callbacks are tear-offs of this state, which read the current widget.
   late final MarkdownBuilderDelegates _delegates = MarkdownBuilderDelegates(
     codeBlockBuilder: _buildCodeBlock,
+    diagramBuilder: _buildDiagram,
     onTapLink: _onTapLink,
     onTapMermaid: _onTapMermaid,
   );
@@ -172,6 +185,11 @@ class _TunnMarkdownState extends State<TunnMarkdown> {
     fontSize: widget.fontSize,
     codeFontFamily: widget.codeFontFamily,
   );
+
+  /// Phones and tablets get the diagram affordance; a desktop keeps hover.
+  static bool get _isTouchPlatform =>
+      defaultTargetPlatform == TargetPlatform.iOS ||
+      defaultTargetPlatform == TargetPlatform.android;
 
   void _onTapLink(String destination, String? title) {
     final uri = Uri.tryParse(destination);
@@ -209,6 +227,56 @@ class _TunnMarkdownState extends State<TunnMarkdown> {
       theme: _theme,
       palette: widget.palette,
       brightness: widget.brightness,
+    );
+  }
+
+  /// A `mermaid` fence: the package's diagram, plus a corner affordance on
+  /// touch platforms. Anything else returns null, which hands the fence back
+  /// to the code renderer.
+  ///
+  /// A graph wider than the bubble goes into a horizontal scroll view — the
+  /// package scales down only to a 0.55 readability floor — and its zoom
+  /// button appears on mouse hover, so on a phone nothing else says the
+  /// diagram scrolls sideways and opens full screen on tap.
+  Widget? _buildDiagram(BuildContext context, CodeBlockNode node) {
+    if (node.language?.toLowerCase() != 'mermaid') {
+      return null;
+    }
+    return Stack(
+      children: <Widget>[
+        BuiltInMermaidDiagram(
+          node: node,
+          theme: _theme,
+          // `isStreamingIncomplete` is left at its `false` default: TunnMarkdown
+          // renders through plain `MarkdownView`, never its streaming
+          // constructor, so the package computes the same value today.
+          onTapMermaid: _onTapMermaid,
+        ),
+        if (_isTouchPlatform)
+          Positioned(
+            right: 8,
+            bottom: 8,
+            child: IgnorePointer(
+              child: Semantics(
+                label: 'Expand diagram',
+                child: Container(
+                  key: tunnMarkdownDiagramHintKey,
+                  padding: const EdgeInsets.all(3),
+                  decoration: BoxDecoration(
+                    color: _theme.codeBackground,
+                    borderRadius: BorderRadius.circular(6),
+                    border: Border.all(color: _theme.border),
+                  ),
+                  child: Icon(
+                    Icons.open_in_full,
+                    size: 12,
+                    color: _theme.muted,
+                  ),
+                ),
+              ),
+            ),
+          ),
+      ],
     );
   }
 
