@@ -10,7 +10,6 @@ import 'package:conduit/features/app_lock/presentation/lock_page.dart';
 import 'package:conduit/features/browser/data/browser_storage_repository.dart';
 import 'package:conduit/features/browser/data/tunn_socks_library.dart';
 import 'package:conduit/features/browser/data/tunn_socks_proxy.dart';
-import 'package:conduit/features/room/data/dartssh2_room_client.dart';
 import 'package:conduit/features/room/data/dartssh2_ssh_key_service.dart';
 import 'package:conduit/features/room/data/native_room_client.dart';
 import 'package:conduit/features/room/data/secure_room_repository.dart';
@@ -62,9 +61,10 @@ void main() {
   final RoomController roomController = RoomController(
     SecureRoomRepository(secureStorage, kvStore, const Dartssh2SshKeyService()),
     // Runs `info --json` over the embedded engine's pooled relay connection,
-    // falling back to the relay bastion client when the engine (or the symbol
-    // on an older dylib) is unavailable.
-    NativeRoomClient(fallback: Dartssh2RoomClient(hostKeyVerifier)),
+    // so a room refresh reuses the same warm relay connection a terminal open
+    // uses. The engine is the only production room client: a build without it
+    // fails loudly rather than falling back to a cold SSH handshake.
+    NativeRoomClient(),
   );
 
   RoomTarget? resolveBastionHost(String id) =>

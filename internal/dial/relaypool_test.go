@@ -200,6 +200,89 @@ func TestRelayPoolKeyDiscriminatesIdentity(t *testing.T) {
 	}
 }
 
+// TestRelayPoolKeyNormalizesDefaults: the pool key must canonicalize the relay
+// address (default port 22) and the username (default "tunn") exactly as
+// RelayClient dials and authenticates, so the production pair — a room-info call
+// naming the relay "host:22" and a terminal open naming it "host" — share one
+// pooled connection instead of missing the pool and paying a second cold
+// handshake.
+func TestRelayPoolKeyNormalizesDefaults(t *testing.T) {
+	signer := testSigner(t)
+	mk := func(relay, user string) string {
+		return relayPoolKey(RelayClientConfig{Relay: relay, User: user, Signer: signer})
+	}
+
+	bare := mk("relay.example", "tunn")
+	if got := mk("relay.example:22", "tunn"); got != bare {
+		t.Fatalf("relay \"host:22\" and \"host\" keyed differently:\n %q\n %q", got, bare)
+	}
+	if got := mk("relay.example", ""); got != bare {
+		t.Fatalf("user \"\" and \"tunn\" keyed differently:\n %q\n %q", got, bare)
+	}
+	// The production quartet — the two relay spellings crossed with the two user
+	// spellings — must all collapse to one key.
+	if got := mk("relay.example:22", ""); got != bare {
+		t.Fatalf("the default-port/default-user quartet did not collapse to one key: %q vs %q", got, bare)
+	}
+
+	// A non-default port or user must still be its own entry.
+	if mk("relay.example:2222", "tunn") == bare {
+		t.Fatal("a non-default port shared the default-port key")
+	}
+	if mk("relay.example", "alice") == bare {
+		t.Fatal("a non-default user shared the default-user key")
+	}
+}
+
+// TestRelayPoolNormalizedConfigsShareOneConnection: two clients whose relay/user
+// spellings differ but normalize to the same key (an empty vs explicit default
+// user; a bracketed vs bare host) actually share one pooled *ssh.Client, so the
+// second opens no new TCP/SSH connection.
+func TestRelayPoolNormalizedConfigsShareOneConnection(t *testing.T) {
+	fr := startFakeRelay(t, proto.PunchResp{OK: true}, func(net.Conn) {})
+	proxy := startKillableProxy(t, fr.addr)
+	pool := &RelayPool{}
+	signer := testSigner(t)
+	host, port, err := net.SplitHostPort(proxy.addr)
+	if err != nil {
+		t.Fatalf("split proxy addr %q: %v", proxy.addr, err)
+	}
+
+	mk := func(relay, user string) *RelayClient {
+		return NewRelayClient(RelayClientConfig{
+			Relay: relay, User: user, Target: "tunn.sh+gpu", Port: "22",
+			Signer: signer, HostKey: ssh.FixedHostKey(fr.pub), Pool: pool,
+		})
+	}
+	a := mk(proxy.addr, "")             // bare host:port, default user
+	b := mk("["+host+"]:"+port, "tunn") // bracketed host, explicit default user
+	if a.key != b.key {
+		t.Fatalf("differently-spelled but equivalent configs keyed apart:\n %q\n %q", a.key, b.key)
+	}
+
+	pa, err := a.StartPunch(context.Background())
+	if err != nil {
+		t.Fatalf("StartPunch a: %v", err)
+	}
+	if _, err := pa.Exchange(proto.PunchReq{Token: "a"}); err != nil {
+		t.Fatalf("Exchange a: %v", err)
+	}
+	pb, err := b.StartPunch(context.Background())
+	if err != nil {
+		t.Fatalf("StartPunch b: %v", err)
+	}
+	if _, err := pb.Exchange(proto.PunchReq{Token: "b"}); err != nil {
+		t.Fatalf("Exchange b: %v", err)
+	}
+
+	if got := proxy.connTotal(); got != 1 {
+		t.Fatalf("relay TCP connections = %d, want 1 (the pool must share one)", got)
+	}
+	if pool.cached(a.key) == nil || pool.cached(a.key) != pool.cached(b.key) {
+		t.Fatal("the two equivalent clients did not share one pooled connection")
+	}
+}
+
 // TestRelayPoolConcurrentGetIsSingleDial: many goroutines racing to connect the
 // same key still dial exactly one connection.
 func TestRelayPoolConcurrentGetIsSingleDial(t *testing.T) {

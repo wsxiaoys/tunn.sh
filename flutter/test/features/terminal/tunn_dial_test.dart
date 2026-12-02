@@ -20,15 +20,12 @@ class FakeTunnDialBackend implements TunnDialBackend {
     this.statusReply = '{"state":"pending"}',
     this.netcheckReply = '{}',
     this.roomInfoReply = '{"output":"{\\"room\\":\\"r\\"}"}',
-    this.supportsRoomInfo = true,
   });
 
   final String reply;
   String statusReply;
   final String netcheckReply;
   String roomInfoReply;
-  @override
-  bool supportsRoomInfo;
   final starts = <Map<String, String>>[];
   final stops = <String>[];
   final statuses = <String>[];

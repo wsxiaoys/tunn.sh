@@ -8,9 +8,10 @@ import 'package:conduit/features/room/domain/room_info.dart';
 import 'package:conduit/features/terminal/data/tunn_dial_library.dart';
 
 /// The relay's SSH username. tunn.sh authenticates callers by public key and
-/// ignores the username, but the client wants a non-empty one. It matches
-/// [Dartssh2RoomClient] so both paths authenticate as the same principal and
-/// share the engine's pooled relay connection.
+/// ignores the username, but the client wants a non-empty one. It matches the
+/// username [NativeTunnDial] passes to `tunn_dial_start`, so the room refresh and
+/// the terminal open authenticate as the same principal and share the engine's
+/// pooled relay connection.
 const _relayUsername = 'tunn.sh';
 
 /// Runs `tunn_room_info` and resolves its raw JSON reply, or null when the
@@ -29,25 +30,24 @@ typedef RoomInfoInvoker =
 /// relay connection pool (`tunn_room_info`), so a room refresh reuses the same
 /// warm relay connection a terminal open or node dial will use — bringing the
 /// hot-connect relay overhead in line with the desktop client (0 handshakes, 1
-/// RTT). When the engine (or the symbol on an older dylib) is unavailable it
-/// falls back to [fallback] (the relay bastion client), so the app still works.
+/// RTT).
+///
+/// It is the sole production [RoomClient]: release builds gate the embedded
+/// engine and all its exported symbols together, so there is no second
+/// (dartssh2) relay client to fall back to — a build without the engine fails
+/// loudly ([AppFailure]) instead of silently paying a cold SSH handshake on
+/// every refresh.
 ///
 /// Relay host-key verification: [relayHostKey] carries the relay's pinned
 /// `authorized_keys` line when the app has one; the embedded dial bridge the
 /// same app already uses passes `""` (accept any), so this path matches that
 /// existing trust and never *adds* a weaker decision than the one already made
-/// for every terminal/SOCKS connection. When there is no pin the [fallback]
-/// path still performs its own known-host (TOFU) verification.
+/// for every terminal/SOCKS connection.
 class NativeRoomClient implements RoomClient {
-  NativeRoomClient({
-    required RoomClient fallback,
-    RoomInfoInvoker? invoke,
-    String relayHostKey = '',
-  }) : _fallback = fallback,
-       _invoke = invoke ?? isolateRoomInfo,
-       _relayHostKey = relayHostKey;
+  NativeRoomClient({RoomInfoInvoker? invoke, String relayHostKey = ''})
+    : _invoke = invoke ?? isolateRoomInfo,
+      _relayHostKey = relayHostKey;
 
-  final RoomClient _fallback;
   final RoomInfoInvoker _invoke;
   final String _relayHostKey;
 
@@ -66,9 +66,11 @@ class NativeRoomClient implements RoomClient {
       relayHostKey: _relayHostKey,
     );
     if (raw == null) {
-      // The embedded engine, or these symbols on an older dylib, is
-      // unavailable: the relay bastion client is the fallback.
-      return _fallback.fetchRoom(relay: relay, identity: identity);
+      // The embedded engine is unavailable on this build. There is no fallback
+      // relay client; surface a clear failure.
+      throw const AppFailure(
+        'The embedded tunn dial engine is unavailable on this build.',
+      );
     }
     return parseTunnRoomInfo(raw);
   }
@@ -77,7 +79,7 @@ class NativeRoomClient implements RoomClient {
 /// Loads the embedded engine inside a background isolate and runs
 /// `tunn_room_info`, which blocks up to ~20s (it dials the relay and runs
 /// `info --json`), so the UI thread stays responsive. Returns null when the
-/// engine is absent or predates the symbol, so the caller falls back; a
+/// engine is absent, so the caller reports it as unavailable; a
 /// `{"error":...}` reply is a real failure and is surfaced, not swallowed.
 Future<String?> isolateRoomInfo({
   required String relay,
@@ -87,7 +89,7 @@ Future<String?> isolateRoomInfo({
 }) {
   return Isolate.run(() {
     final library = TunnDialLibrary.tryLoad();
-    if (library == null || !library.supportsRoomInfo) {
+    if (library == null) {
       return null;
     }
     return library.roomInfo(

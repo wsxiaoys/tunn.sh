@@ -53,6 +53,11 @@ type fakeRelay struct {
 	// connection (an offline or denied node), the case that must NOT drop the
 	// shared connection.
 	refuseDirect atomic.Bool
+
+	// hangPunch, when set, makes the relay leave a single-shot `punch <target>`
+	// unanswered, standing in for a silent or hung node: the client must bound
+	// the exchange with punchTimeout / ctx.Done rather than pin the caller.
+	hangPunch atomic.Bool
 }
 
 func startFakeRelay(t *testing.T, punch proto.PunchResp, direct func(net.Conn)) *fakeRelay {
@@ -153,6 +158,11 @@ func (f *fakeRelay) serveSession(ch ssh.Channel, reqs <-chan *ssh.Request) {
 			f.serveSignal(ch)
 			return
 		case strings.HasPrefix(p.Command, "punch "):
+			if f.hangPunch.Load() {
+				// A silent node: leave the punch unanswered, so the client's
+				// read blocks until its own watchdog closes the session.
+				continue
+			}
 			_ = proto.WritePunchLine(ch, f.punch)
 		case strings.HasPrefix(p.Command, "resolve "):
 			b, _ := json.Marshal(f.resolve)
@@ -647,6 +657,65 @@ func TestSetupAbandonedStepKeepsSharedConnection(t *testing.T) {
 	}
 	if pool.cached(c.key) != rc {
 		t.Fatal("an abandoned setup step dropped the shared connection")
+	}
+}
+
+// TestRelayClientAbandonedPunchKeepsSharedConnection: a single-shot punch (the
+// fallback for a relay that does not serve `signal`) whose caller cancels the
+// context while the read is blocked must unblock promptly and must NOT drop the
+// shared pooled connection. The watchdog closes the abandoned session, and the
+// client serves a live fallback stream on the same connection, so dropping it
+// would cut that stream out from under the caller (see errSessionAbandoned).
+func TestRelayClientAbandonedPunchKeepsSharedConnection(t *testing.T) {
+	fr := startFakeRelay(t, proto.PunchResp{OK: true}, relayBannerBackend)
+	// Force the single-shot punch path (no multiplexed `signal`) and a silent
+	// node, so the read blocks until our own teardown.
+	fr.noSignal.Store(true)
+	fr.hangPunch.Store(true)
+	pool := &RelayPool{}
+	c := NewRelayClient(RelayClientConfig{Relay: fr.addr, Target: "tunn.sh+gpu", Port: "22", Signer: testSigner(t), HostKey: ssh.FixedHostKey(fr.pub), Pool: pool})
+
+	// Warm and pin the shared connection.
+	rc, err := c.connect(context.Background())
+	if err != nil {
+		t.Fatalf("connect: %v", err)
+	}
+
+	ctx, cancel := context.WithCancel(context.Background())
+	defer cancel()
+	done := make(chan error, 1)
+	go func() {
+		p, err := c.StartPunch(ctx)
+		if err != nil {
+			done <- err
+			return
+		}
+		_, err = p.Exchange(proto.PunchReq{Token: "t"})
+		done <- err
+	}()
+
+	// Wait for the punch session to reach the relay, then let the read block on
+	// the unanswered node before abandoning it.
+	deadline := time.Now().Add(5 * time.Second)
+	for fr.session.Load() < 1 && time.Now().Before(deadline) {
+		time.Sleep(2 * time.Millisecond)
+	}
+	if fr.session.Load() < 1 {
+		t.Fatal("the punch session never opened")
+	}
+	time.Sleep(50 * time.Millisecond)
+	cancel()
+	select {
+	case err := <-done:
+		if !errors.Is(err, errSessionAbandoned) {
+			t.Fatalf("punch on an abandoned session: err = %v, want %v", err, errSessionAbandoned)
+		}
+	case <-time.After(5 * time.Second):
+		t.Fatal("a canceled punchSession did not unblock")
+	}
+
+	if pool.cached(c.key) != rc {
+		t.Fatal("an abandoned punch session dropped the shared connection")
 	}
 }
 

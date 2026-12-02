@@ -5,8 +5,6 @@ import 'package:conduit/features/room/data/native_room_client.dart';
 import 'package:conduit/features/room/domain/room_identity.dart';
 import 'package:flutter_test/flutter_test.dart';
 
-import '../../../support/test_doubles.dart';
-
 const _roomLine =
     '{"room":"ab12","self":"meng","admin":true,"nodes":['
     '{"name":"laptop","online":true,"host_key":"ssh-ed25519 AAAAC3 test"}]}';
@@ -24,7 +22,6 @@ void main() {
     test('parses the native room-info output and passes the identity', () async {
       final calls = <Map<String, String>>[];
       final client = NativeRoomClient(
-        fallback: FakeRoomClient(),
         invoke:
             ({
               required String relay,
@@ -52,10 +49,8 @@ void main() {
       expect(calls.single['keyPem'], 'KEY-PEM');
     });
 
-    test('surfaces a relay refusal without falling back', () async {
-      final fallback = FakeRoomClient();
+    test('surfaces a relay refusal', () async {
       final client = NativeRoomClient(
-        fallback: fallback,
         invoke:
             ({
               required String relay,
@@ -75,13 +70,11 @@ void main() {
           ),
         ),
       );
-      expect(fallback.fetchCount, 0);
     });
 
-    test('falls back to the relay client when the engine is unavailable', () async {
-      final fallback = FakeRoomClient();
+    test('throws when the embedded engine is unavailable', () async {
+      // No fallback relay client: a build without the engine fails loudly.
       final client = NativeRoomClient(
-        fallback: fallback,
         invoke:
             ({
               required String relay,
@@ -91,16 +84,21 @@ void main() {
             }) async => null,
       );
 
-      final info = await client.fetchRoom(relay: _relay, identity: _identity);
-
-      expect(info.room, 'r'); // the FakeRoomClient's canned room
-      expect(fallback.fetchCount, 1);
+      await expectLater(
+        client.fetchRoom(relay: _relay, identity: _identity),
+        throwsA(
+          isA<AppFailure>().having(
+            (e) => e.message,
+            'message',
+            contains('embedded tunn dial engine is unavailable'),
+          ),
+        ),
+      );
     });
 
     test('rejects an invalid relay before calling the engine', () async {
       var called = false;
       final client = NativeRoomClient(
-        fallback: FakeRoomClient(),
         invoke:
             ({
               required String relay,

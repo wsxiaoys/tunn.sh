@@ -8,6 +8,7 @@ import (
 	"errors"
 	"fmt"
 	"io"
+	"net"
 	"reflect"
 	"strings"
 	"sync"
@@ -65,10 +66,25 @@ var defaultRelayPool RelayPool
 // authenticate to the same relay as the same principal and pin the same host key
 // share one connection; anything else (a second relay, a second caller key, a
 // different host-key callback) gets its own.
+//
+// The relay address and username are normalized to the SAME form RelayClient
+// actually dials and authenticates with (see RelayClient.addr / user): a default
+// port is `22` and a default user is `tunn`. Without that, a room-info call that
+// names the relay as "host:22" and a terminal open that names it "host" (the
+// production pair on the default port) would key to two different entries and
+// miss the pool, paying a second cold handshake.
 func relayPoolKey(cfg RelayClientConfig) string {
+	host, port := splitRelay(cfg.Relay)
+	if port == "" {
+		port = "22"
+	}
+	user := cfg.User
+	if user == "" {
+		user = "tunn"
+	}
 	return strings.Join([]string{
-		cfg.Relay,
-		cfg.User,
+		net.JoinHostPort(host, port),
+		user,
 		signerFingerprint(cfg.Signer),
 		hostKeyPinID(cfg.HostKey),
 	}, "\x00")

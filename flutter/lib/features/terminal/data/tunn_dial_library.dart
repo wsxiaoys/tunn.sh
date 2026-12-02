@@ -51,10 +51,6 @@ abstract interface class TunnDialBackend {
   /// background or switching networks does not stall on a half-open socket. The
   /// next dial / room-info call dials fresh. Returns `{"ok":true}`.
   String resetRelay();
-
-  /// Whether [roomInfo] and [resetRelay] resolve. False for an older library
-  /// that predates them, so the caller falls back to its relay client.
-  bool get supportsRoomInfo;
 }
 
 typedef _StartNative =
@@ -111,7 +107,7 @@ typedef _FreeDart = void Function(Pointer<Utf8>);
 /// `make dial-lib-ios` into `TunnDial.xcframework`), so its symbols live in the
 /// process image and are resolved with [DynamicLibrary.process]. Either way,
 /// when the symbols cannot be found the loader returns null and the caller
-/// falls back to the relay bastion.
+/// reports the embedded engine as unavailable.
 class TunnDialLibrary implements TunnDialBackend {
   TunnDialLibrary._(
     this._start,
@@ -129,11 +125,12 @@ class TunnDialLibrary implements TunnDialBackend {
   final _NetcheckDart _netcheck;
   final _FreeDart _free;
 
-  /// The room-info / relay-reset symbols, present only on a newer library. An
-  /// older dylib resolves the rest and reports [supportsRoomInfo] false, so the
-  /// caller falls back to its relay client instead of failing.
-  final _RoomInfoDart? _roomInfo;
-  final _ResetRelayDart? _resetRelay;
+  /// The room-info / relay-reset symbols. Release builds gate every exported
+  /// symbol together, so a library without them is not one this client loads;
+  /// [tryLoad] returns null and the caller reports the engine as unavailable
+  /// rather than falling back to a second relay client.
+  final _RoomInfoDart _roomInfo;
+  final _ResetRelayDart _resetRelay;
 
   /// Loads the bridge. An explicit [overridePath] (and `$TUNN_DIAL_LIB`) wins on
   /// every platform, so tests and dev runs can point at a specific library.
@@ -179,37 +176,20 @@ class TunnDialLibrary implements TunnDialBackend {
     return null;
   }
 
-  /// Resolves the five C symbols from [open]; returns null (rather than
+  /// Resolves the seven C symbols from [open]; returns null (rather than
   /// throwing) when the library cannot be loaded or a symbol is missing, so one
-  /// bad candidate does not abort the search (and an older library without the
-  /// route/netcheck symbols falls back to the relay bastion).
+  /// bad candidate does not abort the search.
   static TunnDialLibrary? _openLibrary(DynamicLibrary Function() open) {
     try {
       final lib = open();
-      // The room-info / relay-reset symbols are newer than the rest: resolve
-      // them best-effort so an older library (which lacks them) still loads and
-      // the caller falls back, rather than the whole engine degrading.
-      _RoomInfoDart? roomInfo;
-      _ResetRelayDart? resetRelay;
-      try {
-        roomInfo = lib.lookupFunction<_RoomInfoNative, _RoomInfoDart>(
-          'tunn_room_info',
-        );
-        resetRelay = lib.lookupFunction<_ResetRelayNative, _ResetRelayDart>(
-          'tunn_relay_reset',
-        );
-      } catch (_) {
-        roomInfo = null;
-        resetRelay = null;
-      }
       return TunnDialLibrary._(
         lib.lookupFunction<_StartNative, _StartDart>('tunn_dial_start'),
         lib.lookupFunction<_StopNative, _StopDart>('tunn_dial_stop'),
         lib.lookupFunction<_StatusNative, _StatusDart>('tunn_dial_status'),
         lib.lookupFunction<_NetcheckNative, _NetcheckDart>('tunn_netcheck'),
         lib.lookupFunction<_FreeNative, _FreeDart>('tunn_dial_free'),
-        roomInfo,
-        resetRelay,
+        lib.lookupFunction<_RoomInfoNative, _RoomInfoDart>('tunn_room_info'),
+        lib.lookupFunction<_ResetRelayNative, _ResetRelayDart>('tunn_relay_reset'),
       );
     } catch (_) {
       return null;
@@ -289,25 +269,18 @@ class TunnDialLibrary implements TunnDialBackend {
   String netcheck(String relay) => _stringCall(_netcheck, relay);
 
   @override
-  bool get supportsRoomInfo => _roomInfo != null;
-
-  @override
   String roomInfo({
     required String relay,
     required String user,
     required String keyPem,
     required String relayHostKey,
   }) {
-    final fn = _roomInfo;
-    if (fn == null) {
-      return '{"error":"the tunn dial bridge is too old for room info"}';
-    }
     final relayC = relay.toNativeUtf8();
     final userC = user.toNativeUtf8();
     final keyC = keyPem.toNativeUtf8();
     final hostKeyC = relayHostKey.toNativeUtf8();
     try {
-      final result = fn(relayC, userC, keyC, hostKeyC);
+      final result = _roomInfo(relayC, userC, keyC, hostKeyC);
       if (result == nullptr) {
         return '{"error":"the tunn dial bridge returned nothing"}';
       }
@@ -327,13 +300,7 @@ class TunnDialLibrary implements TunnDialBackend {
 
   @override
   String resetRelay() {
-    final fn = _resetRelay;
-    if (fn == null) {
-      // An older library pools nothing this client controls; report success so
-      // the foreground-resume path stays unconditional.
-      return '{"ok":true}';
-    }
-    final result = fn();
+    final result = _resetRelay();
     if (result == nullptr) {
       return '{"error":"the tunn dial bridge returned nothing"}';
     }

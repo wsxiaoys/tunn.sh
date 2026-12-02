@@ -465,8 +465,15 @@ type clientPunch struct {
 }
 
 func (p *clientPunch) Exchange(req proto.PunchReq) (proto.PunchResp, error) {
+	// Bound the whole exchange: a relay that accepts the op and then never
+	// answers (a silent or hung node) must not pin the caller. The bound
+	// covers both the multiplexed signal op and the single-shot fallback, and
+	// derives from the punch's own context so an abandoned punch (Close, or
+	// the caller's context ending) cancels it too.
+	pctx, cancel := context.WithTimeout(p.ctx, punchTimeout)
+	defer cancel()
 	return withRelay(p.c, p.ctx, func(rc *relayConn) (proto.PunchResp, error) {
-		if resp, err := p.c.signalOp(rc, p.ctx, proto.SignalOpPunch, p.c.cfg.Target, req); err == nil {
+		if resp, err := p.c.signalOp(rc, pctx, proto.SignalOpPunch, p.c.cfg.Target, req); err == nil {
 			if !resp.OK {
 				return proto.PunchResp{}, errors.New(resp.Error)
 			}
@@ -478,7 +485,7 @@ func (p *clientPunch) Exchange(req proto.PunchReq) (proto.PunchResp, error) {
 		} else if !errors.Is(err, proto.ErrSignalUnsupported) {
 			return proto.PunchResp{}, err
 		}
-		return p.c.punchSession(p.ctx, rc, req)
+		return p.c.punchSession(pctx, rc, req)
 	})
 }
 
@@ -506,18 +513,48 @@ func (c *RelayClient) punchSession(ctx context.Context, rc *relayConn, req proto
 	if err := c.setupStep(ctx, rc, func() error { return sess.Start("punch " + c.cfg.Target) }); err != nil {
 		return proto.PunchResp{}, err
 	}
+	// Bound the exchange: a node that never answers must not pin the session.
+	// See relaySession: a session this watchdog closed is an abandoned request,
+	// not evidence that the shared connection died — the connection serves the
+	// live fallback stream too, so dropping it over our own teardown would cut
+	// that stream out from under the caller.
+	done := make(chan struct{})
+	var abandoned atomic.Bool
+	go func() {
+		t := time.NewTimer(punchTimeout)
+		defer t.Stop()
+		select {
+		case <-ctx.Done():
+			abandoned.Store(true)
+			_ = sess.Close()
+		case <-t.C:
+			abandoned.Store(true)
+			_ = sess.Close()
+		case <-done:
+		}
+	}()
 	if err := proto.WritePunchLine(stdin, req); err != nil {
+		close(done)
+		if abandoned.Load() {
+			return proto.PunchResp{}, fmt.Errorf("%w: %v", errSessionAbandoned, err)
+		}
+		c.invalidate(rc, err)
 		return proto.PunchResp{}, err
 	}
 	_ = stdin.Close()
 	var resp proto.PunchResp
-	if err := proto.ReadPunchLine(stdout, &resp); err != nil {
+	err = proto.ReadPunchLine(stdout, &resp)
+	close(done)
+	if err != nil {
 		if msg := strings.TrimSpace(errb.String()); msg != "" {
 			return resp, errors.New(msg)
 		}
-		return resp, err
+		if abandoned.Load() {
+			return resp, fmt.Errorf("%w: %v", errSessionAbandoned, err)
+		}
+		c.invalidate(rc, err)
 	}
-	return resp, nil
+	return resp, err
 }
 
 // ── peer-relay signaling ─────────────────────────────────────────────────────
