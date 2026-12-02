@@ -204,8 +204,10 @@ func (w *webStream) run(size webproto.Size) {
 		pid = cmd.Process.Pid
 	}
 	// The terminal's identity for a state query, read once: run() owns cmd
-	// from here on.
-	trm := term{ptmx: ptmx, pid: pid, shell: w.srv.shell}
+	// from here on. sniff taps the PTY output for a plain shell's OSC 7501
+	// agent status, without altering the bytes sent to the browser.
+	sniff := newOscSniffer()
+	trm := term{ptmx: ptmx, pid: pid, shell: w.srv.shell, status: sniff}
 
 	// PTY → browser.
 	out := make(chan struct{})
@@ -215,6 +217,7 @@ func (w *webStream) run(size webproto.Size) {
 		for {
 			n, err := ptmx.Read(buf)
 			if n > 0 {
+				sniff.Write(buf[:n])
 				if werr := w.fc.WriteFrame(webproto.FrameData, buf[:n]); werr != nil {
 					return
 				}

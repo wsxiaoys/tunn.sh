@@ -112,6 +112,16 @@ export const FrameState = 22;
  */
 export const FrameTabAction = 23;
 
+/** OSC 7501 agent status: what a coding agent in a tab is doing. */
+export interface AgentStatus {
+  /** One of "idle" | "working" | "blocked" | "done" | "error". */
+  state: "idle" | "working" | "blocked" | "done" | "error";
+  /** Set only when state is "blocked". */
+  kind?: "permission" | "question" | "auth";
+  /** Short one-line human status message, absent when none was reported. */
+  msg?: string;
+}
+
 /** One tab of the muxer a terminal runs (TermState.tabs). */
 export interface TermTab {
   /** Opaque muxer-native identifier, the one select / close take back. */
@@ -120,6 +130,8 @@ export interface TermTab {
   /** Set by herdr only. */
   workspace?: string;
   active: boolean;
+  /** OSC 7501 agent status; absent on tmux tabs or tabs reporting none. */
+  status?: AgentStatus;
 }
 
 /** A terminal's state, as FrameState carries it. */
@@ -130,6 +142,8 @@ export interface TermState {
   stats?: { cpu: number; mem: number; disk: number };
   /** "tmux", "herdr", "zellij", or absent for a plain shell. */
   muxer?: string;
+  /** OSC 7501 agent status of a plain shell; absent when a muxer is active or none is reported. */
+  status?: AgentStatus;
   tabs?: TermTab[];
 }
 

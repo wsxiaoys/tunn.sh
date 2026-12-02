@@ -493,3 +493,261 @@ func keys(m map[string]json.RawMessage) []string {
 	}
 	return out
 }
+
+// ── OSC 7501 agent status ──────────────────────────────────────────────────
+
+// TestHerdrTabStatusParse reads herdr's per-tab status in each shape it is
+// seen in: a nested status object, flat fields, a bare agent_status string,
+// and per-pane records nested in the tab (rolled up by priority).
+func TestHerdrTabStatusParse(t *testing.T) {
+	out := []byte(`{"result":{"tabs":[` +
+		// Nested status object on the tab.
+		`{"tab_id":"w1:t1","workspace_id":"w1","label":"agents","focused":true,` +
+		`"status":{"state":"blocked","kind":"permission","msg":"Allow git push?"}},` +
+		// Flat fields on the tab.
+		`{"tab_id":"w1:t2","workspace_id":"w1","label":"flat","state":"working"},` +
+		// A bare agent_status string, which carries no kind or message.
+		`{"tab_id":"w1:t3","workspace_id":"w1","label":"bare","agent_status":"done"},` +
+		// No status at all.
+		`{"tab_id":"w1:t4","workspace_id":"w1","label":"quiet"},` +
+		// Pane-level status nested in the tab.
+		`{"tab_id":"w1:t5","workspace_id":"w1","label":"panes","panes":[` +
+		`{"pane_id":"w1:p1","status":{"state":"done"}},` +
+		`{"pane_id":"w1:p2","status":{"state":"blocked","kind":"question","msg":"Which branch?"}}` +
+		`]}]}}`)
+	tabs := herdrTabsParse(out)
+	if len(tabs) != 5 {
+		t.Fatalf("tabs = %+v, want 5", tabs)
+	}
+	want := []*AgentStatus{
+		{State: "blocked", Kind: "permission", Msg: "Allow git push?"},
+		{State: "working"},
+		{State: "done"},
+		nil,
+		nil, // replaced by the pane rollup below
+	}
+	for i, w := range want {
+		if w == nil {
+			if tabs[i].Status != nil {
+				t.Errorf("tab %d status = %+v, want none", i, tabs[i].Status)
+			}
+			continue
+		}
+		if tabs[i].Status == nil || *tabs[i].Status != *w {
+			t.Errorf("tab %d status = %+v, want %+v", i, tabs[i].Status, w)
+		}
+	}
+	// The pane rollup picks blocked over done.
+	if got := tabs[4].Status; got == nil || got.State != "blocked" || got.Kind != "question" || got.Msg != "Which branch?" {
+		t.Errorf("rolled-up pane status = %+v", got)
+	}
+}
+
+// TestHerdrStatusTolerantShapes: an unknown state, or an unknown agent_status,
+// yields no status rather than a guessed one.
+func TestHerdrStatusTolerantShapes(t *testing.T) {
+	out := []byte(`{"result":{"tabs":[` +
+		`{"tab_id":"w1:t1","label":"unknown","agent_status":"unknown"},` +
+		`{"tab_id":"w1:t2","label":"bogus","status":{"state":"thinking"}},` +
+		`{"tab_id":"w1:t3","label":"pending","agent_status":"pending"}]}}`)
+	for _, tab := range herdrTabsParse(out) {
+		if tab.Status != nil {
+			t.Errorf("tab %s status = %+v, want none", tab.ID, tab.Status)
+		}
+	}
+}
+
+// TestHerdrPaneListStatus: when the tab listing carries no status, `herdr pane
+// list` supplies it, folded into the tab the pane belongs to.
+func TestHerdrPaneListStatus(t *testing.T) {
+	work := t.TempDir()
+	withRun(t, func(_ context.Context, name string, args ...string) ([]byte, error) {
+		switch {
+		case name == "herdr" && args[0] == "pane" && args[1] == "current":
+			return []byte(`{"result":{"pane":{"foreground_cwd":` + strconv.Quote(work) + `}}}`), nil
+		case name == "herdr" && args[0] == "tab":
+			return []byte(`{"result":{"tabs":[` +
+				`{"tab_id":"w1:t1","workspace_id":"w1","label":"agents","focused":true},` +
+				`{"tab_id":"w1:t2","workspace_id":"w1","label":"logs","focused":false}]}}`), nil
+		case name == "herdr" && args[0] == "pane" && args[1] == "list":
+			return []byte(`{"result":{"panes":[` +
+				`{"pane_id":"w1:p1","tab_id":"w1:t1","agent_status":"working"},` +
+				`{"pane_id":"w1:p2","tab_id":"w1:t1","status":{"state":"blocked","kind":"auth","msg":"Sign in"}},` +
+				`{"pane_id":"w1:p3","tab_id":"w1:t2","status":{"state":"done"}}]}}`), nil
+		}
+		return nil, errors.New("unexpected " + name)
+	})
+	tabs, cwd := herdrTabs(context.Background(), term{shell: "herdr"})
+	if cwd != work {
+		t.Fatalf("cwd = %q, want %q", cwd, work)
+	}
+	if len(tabs) != 2 {
+		t.Fatalf("tabs = %+v, want 2", tabs)
+	}
+	// blocked outranks working within the first tab; the second is done.
+	if got := tabs[0].Status; got == nil || got.State != "blocked" || got.Kind != "auth" || got.Msg != "Sign in" {
+		t.Errorf("tab 0 status = %+v", got)
+	}
+	if got := tabs[1].Status; got == nil || got.State != "done" {
+		t.Errorf("tab 1 status = %+v", got)
+	}
+}
+
+// TestZellijTabStatusParse rolls a tab's panes up by priority, and reports no
+// status when the zellij version exposes none.
+func TestZellijTabStatusParse(t *testing.T) {
+	work := t.TempDir()
+	out := []byte(`[` +
+		`{"tab_id":0,"tab_name":"Tab #1","is_focused":false,"pane_cwd":"/nope",` +
+		`"status":{"state":"done"}},` +
+		`{"tab_id":0,"tab_name":"Tab #1","is_focused":false,"pane_cwd":"/nope",` +
+		`"status":{"state":"error"}},` +
+		`{"tab_id":1,"tab_name":"editor","is_focused":true,"pane_cwd":` + strconv.Quote(work) + `,` +
+		`"agent_status":"working"},` +
+		`{"tab_id":1,"tab_name":"editor","is_focused":false,"pane_cwd":"/nope",` +
+		`"status":{"state":"blocked","kind":"question","msg":"Continue?"}}]`)
+	tabs, cwd := zellijTabsParse(zellijPanes(out))
+	if cwd != work {
+		t.Fatalf("cwd = %q, want %q", cwd, work)
+	}
+	if len(tabs) != 2 {
+		t.Fatalf("tabs = %+v, want 2", tabs)
+	}
+	if got := tabs[0].Status; got == nil || got.State != "error" {
+		t.Errorf("tab 0 status = %+v, want error over done", got)
+	}
+	if got := tabs[1].Status; got == nil || got.State != "blocked" || got.Kind != "question" || got.Msg != "Continue?" {
+		t.Errorf("tab 1 status = %+v, want the blocked pane", got)
+	}
+
+	// A version that reports no status leaves every tab's status nil.
+	quiet := []byte(`[{"tab_id":0,"tab_name":"shell","is_focused":true,"pane_cwd":"/nope"}]`)
+	qt, _ := zellijTabsParse(zellijPanes(quiet))
+	if len(qt) != 1 || qt[0].Status != nil {
+		t.Errorf("quiet zellij tabs = %+v, want one status-less tab", qt)
+	}
+}
+
+// TestTmuxTabsNeverStatus: tmux is excluded from the agent layer, so no tmux
+// tab ever carries a status, whatever the listing holds.
+func TestTmuxTabsNeverStatus(t *testing.T) {
+	work := t.TempDir()
+	withRun(t, func(_ context.Context, name string, args ...string) ([]byte, error) {
+		switch {
+		case name == "ps":
+			return []byte("ttys003\n"), nil
+		case name == "tmux" && args[0] == "display-message":
+			return []byte("$3\n"), nil
+		case name == "tmux" && args[0] == "list-windows":
+			return []byte("@0	agents	1	" + work + "\n@1	logs	0	/nope\n"), nil
+		}
+		return nil, errors.New("unexpected " + name)
+	})
+	tabs, _ := tmuxTabs(context.Background(), term{pid: 42, shell: "tmux new -A -s tunn"})
+	if len(tabs) != 2 {
+		t.Fatalf("tabs = %+v, want 2", tabs)
+	}
+	for _, tab := range tabs {
+		if tab.Status != nil {
+			t.Errorf("tmux tab %s status = %+v, want none", tab.ID, tab.Status)
+		}
+	}
+}
+
+// TestTermStateStatusContract pins where a status does and does not appear:
+// a plain shell carries it at the top level, a muxer carries it per tab, and
+// tmux carries it nowhere.
+func TestTermStateStatusContract(t *testing.T) {
+	work := t.TempDir()
+	blocked := esc + "state=blocked:kind=permission:msg=QWxsb3cgZ2l0IHB1c2g/" + st
+
+	// A plain shell: the sniffer's status is the terminal's status.
+	sniff := newOscSniffer()
+	sniff.Write([]byte(blocked))
+	b, err := json.Marshal(termState(context.Background(), term{status: sniff}))
+	if err != nil {
+		t.Fatal(err)
+	}
+	var plain map[string]json.RawMessage
+	if err := json.Unmarshal(b, &plain); err != nil {
+		t.Fatal(err)
+	}
+	if len(plain) != 2 {
+		t.Fatalf("plain-shell keys = %v, want stats and status", keys(plain))
+	}
+	if got := string(plain["status"]); got != `{"state":"blocked","kind":"permission","msg":"Allow git push?"}` {
+		t.Errorf("plain-shell status = %s", got)
+	}
+	if _, ok := plain["muxer"]; ok {
+		t.Errorf("plain shell carried a muxer: %s", b)
+	}
+
+	// herdr: the status lives on the tab, never at the top level.
+	withRun(t, func(_ context.Context, name string, args ...string) ([]byte, error) {
+		switch {
+		case name == "herdr" && args[0] == "pane" && args[1] == "current":
+			return []byte(`{"result":{"pane":{"foreground_cwd":` + strconv.Quote(work) + `}}}`), nil
+		case name == "herdr" && args[0] == "tab":
+			return []byte(`{"result":{"tabs":[{"tab_id":"w1:t1","workspace_id":"w1","label":"agents","focused":true,` +
+				`"status":{"state":"blocked","kind":"permission","msg":"Allow git push?"}}]}}`), nil
+		case name == "herdr" && args[0] == "pane" && args[1] == "list":
+			return []byte(`{"result":{"panes":[]}}`), nil
+		}
+		return nil, errors.New("unexpected " + name)
+	})
+	b, err = json.Marshal(termState(context.Background(), term{shell: "herdr", status: sniff}))
+	if err != nil {
+		t.Fatal(err)
+	}
+	var hd map[string]json.RawMessage
+	if err := json.Unmarshal(b, &hd); err != nil {
+		t.Fatal(err)
+	}
+	if _, ok := hd["status"]; ok {
+		t.Errorf("herdr state carried a top-level status: %s", b)
+	}
+	var hdTabs []map[string]json.RawMessage
+	if err := json.Unmarshal(hd["tabs"], &hdTabs); err != nil {
+		t.Fatal(err)
+	}
+	if len(hdTabs) != 1 {
+		t.Fatalf("herdr tabs = %s", hd["tabs"])
+	}
+	if got := string(hdTabs[0]["status"]); got != `{"state":"blocked","kind":"permission","msg":"Allow git push?"}` {
+		t.Errorf("herdr tab status = %s", got)
+	}
+
+	// tmux: nowhere, even with the sniffer reporting a status.
+	withRun(t, func(_ context.Context, name string, args ...string) ([]byte, error) {
+		switch {
+		case name == "ps":
+			return []byte("ttys003\n"), nil
+		case name == "tmux" && args[0] == "display-message":
+			return []byte("$0\n"), nil
+		case name == "tmux" && args[0] == "list-windows":
+			return []byte("@0	agents	1	" + work + "\n"), nil
+		}
+		return nil, errors.New("unexpected " + name)
+	})
+	b, err = json.Marshal(termState(context.Background(), term{pid: 42, shell: "tmux new -A -s tunn", status: sniff}))
+	if err != nil {
+		t.Fatal(err)
+	}
+	var tm map[string]json.RawMessage
+	if err := json.Unmarshal(b, &tm); err != nil {
+		t.Fatal(err)
+	}
+	if _, ok := tm["status"]; ok {
+		t.Errorf("tmux state carried a top-level status: %s", b)
+	}
+	var tmTabs []map[string]json.RawMessage
+	if err := json.Unmarshal(tm["tabs"], &tmTabs); err != nil {
+		t.Fatal(err)
+	}
+	if len(tmTabs) != 1 || len(tmTabs[0]) != 3 {
+		t.Fatalf("tmux tabs = %s, want one id/title/active tab", tm["tabs"])
+	}
+	if _, ok := tmTabs[0]["status"]; ok {
+		t.Errorf("tmux tab carried a status: %s", tm["tabs"])
+	}
+}
