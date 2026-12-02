@@ -373,3 +373,60 @@ func TestDialWarmLANOffLanNoStall(t *testing.T) {
 		t.Fatal("StartPunch was never called: the off-LAN warm miss did not fall through to the cold start")
 	}
 }
+
+// TestPingWarmLANBlackholeRespectsTimeout guards against dialCandidate
+// overriding warmLanTimeout (300ms) with prefaceTimeout (5s) when allow0RTT is
+// true: DialEarly returns immediately before any packet arrives from a silent
+// candidate, so the warmup diag.Ping must stay bounded by timeout.
+func TestPingWarmLANBlackholeRespectsTimeout(t *testing.T) {
+	t.Setenv("TUNN_0RTT", "1")
+	key := testHostKey(t)
+	pub := key.Public().(ed25519.PublicKey)
+	var tk [32]byte
+	tk[0] = 29
+	sim := startWarmSim(t, key, tk, echoBackend)
+
+	ticketPath := filepath.Join(t.TempDir(), "ticket.json")
+	warmTicketCache(t, sim, key, pub, ticketPath)
+
+	silent, err := net.ListenUDP("udp", &net.UDPAddr{IP: net.IPv4(127, 0, 0, 1)})
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer silent.Close()
+	silentPort := silent.LocalAddr().(*net.UDPAddr).Port
+
+	pc, err := net.ListenUDP("udp", &net.UDPAddr{IP: net.IPv4(127, 0, 0, 1)})
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer pc.Close()
+	p := &pinger{
+		cfg: PingConfig{
+			Target:          "gpu",
+			Count:           1,
+			TicketCachePath: ticketPath,
+		},
+		pc: pc,
+		tr: &quic.Transport{Conn: pc},
+	}
+	defer p.tr.Close()
+
+	cache := p.ticketCacheFor(pub)
+	if !cache.hasTicket() {
+		t.Fatal("expected cached ticket")
+	}
+	begin := time.Now()
+	_, _, err = p.openTicketDirect(
+		context.Background(),
+		[]proto.Candidate{{Type: "host", Host: "127.0.0.1", Port: silentPort}},
+		pinTLSTicketCached(pub, proto.DirectFlagDiag, cache),
+		warmLanTimeout,
+	)
+	if err == nil {
+		t.Fatal("expected error dialing silent UDP socket")
+	}
+	if d := time.Since(begin); d > 1500*time.Millisecond {
+		t.Fatalf("openTicketDirect took %s (want ~%s, not prefaceTimeout 5s)", d, warmLanTimeout)
+	}
+}
