@@ -127,6 +127,10 @@ func (r *runner) resetRace() {
 	r.chosen.Store(nil)
 	r.earlyW = nil
 	r.count.reset()
+	// Bump the race sequence so any Relay-First direct track still winding down
+	// from the previous race (it outlives a relay win) refuses to claim this
+	// race's r.chosen or publish a stale carryover winner.
+	r.raceSeq.Add(1)
 }
 
 // takeEarlyWinner returns and clears any winner learnPeer established from the

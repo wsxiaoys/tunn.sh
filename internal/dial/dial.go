@@ -136,6 +136,16 @@ type Config struct {
 	Stdout          io.Writer // default os.Stdout (set by cmd/tunn)
 	HeadStart       time.Duration
 	WanWindow       time.Duration
+	// CarryoverTimeout bounds how long the Relay-First race (see relayfirst.go)
+	// keeps the in-flight direct-wan attempt alive after the relay wins, so its
+	// settled winner can carry the live session over (0 =
+	// DefaultCarryoverTimeout).
+	CarryoverTimeout time.Duration
+	// CarryoverSwapDelay is how long carryoverSwap waits after cl.Ready()
+	// before swapping an in-flight direct-wan winner onto the live session, so
+	// initial SSH key exchange and auth finish on the relay without a mid-auth
+	// freeze (0 = DefaultCarryoverSwapDelay; negative disables the delay).
+	CarryoverSwapDelay time.Duration
 	// PeerRelayWindow is how long the in-room peer-relay stage gets before the
 	// central relay fallback starts (0 = DefaultPeerRelayWindow).
 	PeerRelayWindow time.Duration
@@ -253,6 +263,11 @@ type runner struct {
 	// raceMu serializes transport races (the resume reconnect and the
 	// background path upgrade) so they never share the one-shot race state.
 	raceMu sync.Mutex
+	// raceSeq is bumped every time the per-race state is reset (resetRace, on a
+	// reconnect). The Relay-First direct track deliberately outlives its race
+	// when the relay wins, so it captures its seq and refuses to claim r.chosen
+	// or publish a carryover winner once a later race has reset the state.
+	raceSeq atomic.Uint64
 	// logMu serializes writes to cfg.Log: several probe/relay goroutines call
 	// dbg concurrently, and cfg.Log may be a non-thread-safe writer (a test's
 	// *bytes.Buffer).
