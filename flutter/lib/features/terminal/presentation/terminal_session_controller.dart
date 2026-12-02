@@ -144,6 +144,22 @@ class TerminalSessionController extends ChangeNotifier {
   // Bumped whenever polling stops, so an in-flight poll that resolves after a
   // disconnect cannot repopulate the cleared status.
   int _statusEpoch = 0;
+  // Re-run the state poll once the in-flight one settles: a refused tab action
+  // asked for a reconcile while a (stale) poll was already on the wire.
+  bool _repollQueued = false;
+
+  // ── Optimistic tab mutations ──
+  // Bumped on every optimistic tab mutation (select / close / new), so a state
+  // poll that left before it cannot write the pre-mutation tab list back.
+  int _tabMutationEpoch = 0;
+  // Tab actions sent and not yet answered. While any is outstanding the tab
+  // list shown is the local optimistic one: neither a poll nor an earlier
+  // action's reply may overwrite it — only the last action's reply does.
+  int _inFlightTabActions = 0;
+  // Source of the local ids given to optimistic new tabs until the node's
+  // reply replaces them.
+  int _pendingTabSeq = 0;
+  static const _pendingTabIdPrefix = 'tunn-pending-tab:';
 
   // ── Opening view ──
   /// Whether the opening view is still undecided. The terminal renders the
@@ -359,7 +375,8 @@ class TerminalSessionController extends ChangeNotifier {
       return;
     }
     final aux = _aux;
-    if (aux == null) {
+    if (aux == null || isPendingTabId(_conversationTabId)) {
+      // A placeholder tab has no transcript to read until the node names it.
       return;
     }
     _fetchingConversation = true;
@@ -421,6 +438,9 @@ class TerminalSessionController extends ChangeNotifier {
     final aux = _aux;
     if (aux == null || !isConnected) {
       return const ConversationSendResult.refused('Not connected to a node.');
+    }
+    if (isPendingTabId(_conversationTarget)) {
+      return const ConversationSendResult.refused('The tab is still opening.');
     }
     if (_sendingPrompt) {
       return const ConversationSendResult.refused('Already sending.');
@@ -997,6 +1017,8 @@ class TerminalSessionController extends ChangeNotifier {
 
   void _stopStatusPolling() {
     _statusEpoch += 1;
+    _resetTabMutations();
+    _repollQueued = false;
     _stateTimer?.cancel();
     _cpuWarmupTimer?.cancel();
     _stateTimer = null;
@@ -1005,7 +1027,15 @@ class TerminalSessionController extends ChangeNotifier {
     _statePollCount = 0;
   }
 
+  /// Forgets every outstanding tab action, so a disconnect / reconnect starts
+  /// from the node's tab list rather than a stale optimistic one.
+  void _resetTabMutations() {
+    _tabMutationEpoch += 1;
+    _inFlightTabActions = 0;
+  }
+
   void _clearNodeStatus() {
+    _resetTabMutations();
     _cwd = null;
     _gitBranch = null;
     _nodeStats = null;
@@ -1050,13 +1080,20 @@ class TerminalSessionController extends ChangeNotifier {
     }
     _pollingState = true;
     final epoch = _statusEpoch;
+    final tabEpoch = _tabMutationEpoch;
     try {
       final state = await aux.fetchState();
       if (_disposed || !isConnected || epoch != _statusEpoch || state == null) {
         // A failed poll keeps the last snapshot: status is best-effort.
         return;
       }
-      _applyState(state);
+      // A snapshot taken before a tab mutation, or while a tab action is still
+      // unanswered, would put the old tab list back: keep the optimistic one
+      // and take everything else.
+      _applyState(
+        state,
+        applyTabs: _inFlightTabActions == 0 && tabEpoch == _tabMutationEpoch,
+      );
       _statePollCount += 1;
       // `git checkout` does not move the folder, so refresh the branch every
       // few polls as well as on a folder change.
@@ -1068,12 +1105,33 @@ class TerminalSessionController extends ChangeNotifier {
       // A status probe must never surface an error.
     } finally {
       _pollingState = false;
+      // A refused tab action asked for a reconcile while this (stale) poll was
+      // on the wire: read the node's tab list again now.
+      if (_repollQueued && epoch == _statusEpoch) {
+        _repollQueued = false;
+        unawaited(_pollState());
+      }
     }
+  }
+
+  /// Re-reads the node's state to roll a refused optimistic tab mutation back.
+  /// A poll already on the wire left before the mutation, so its tab list is
+  /// discarded; queue a fresh one behind it instead of dropping the request.
+  void _reconcileTabs() {
+    if (_pollingState) {
+      _repollQueued = true;
+      return;
+    }
+    unawaited(_pollState());
   }
 
   /// Folds one [TermState] snapshot (a poll, or a tab action's reply) into
   /// the controller and notifies once if anything visible changed.
-  void _applyState(TermState state) {
+  ///
+  /// With [applyTabs] false the snapshot's tab list is ignored and the current
+  /// (optimistic) one kept: a stale poll, or the reply to a tab action that a
+  /// later one has already superseded.
+  void _applyState(TermState state, {bool applyTabs = true}) {
     var changed = false;
     final cwd = state.cwd;
     if (cwd.isNotEmpty) {
@@ -1100,7 +1158,7 @@ class TerminalSessionController extends ChangeNotifier {
       _muxer = state.muxer;
       changed = true;
     }
-    if (!listEquals(state.tabs, _tabs)) {
+    if (applyTabs && !listEquals(state.tabs, _tabs)) {
       _tabs = state.tabs;
       changed = true;
     }
@@ -1121,16 +1179,34 @@ class TerminalSessionController extends ChangeNotifier {
     }
   }
 
+  /// Whether [id] is the local placeholder of a new tab the node has not
+  /// confirmed yet. It has no muxer id, so no tab action can address it.
+  static bool isPendingTabId(String id) => id.startsWith(_pendingTabIdPrefix);
+
+  /// Whether a tab action can be sent at all; an optimistic mutation without
+  /// one would never be reconciled.
+  bool get _canRunTabAction => _aux != null && isConnected;
+
+  /// Swaps in an optimistic tab list: shown at once, guarded from stale polls
+  /// until the tab action that motivated it is answered.
+  void _setOptimisticTabs(List<TerminalTab> tabs) {
+    _tabMutationEpoch += 1;
+    _tabs = List.unmodifiable(tabs);
+    _syncConversationTarget();
+    _notifyStatus();
+  }
+
   /// Focuses tab [id] on the attached muxer.
-  Future<bool> selectTab(String id) {
+  Future<bool> selectTab(String id) async {
+    if (!_canRunTabAction || isPendingTabId(id)) {
+      return false;
+    }
     // Optimistically move the highlight so a swipe or tap feels instant; the
     // node's reply (or the next poll) is the source of truth.
     if (_tabs.any((tab) => tab.id == id)) {
-      _tabs = List.unmodifiable([
+      _setOptimisticTabs([
         for (final tab in _tabs) tab.copyWith(active: tab.id == id),
       ]);
-      _syncConversationTarget();
-      _notifyStatus();
     }
     return _runTabAction(TerminalTabAction.select, id: id);
   }
@@ -1138,16 +1214,70 @@ class TerminalSessionController extends ChangeNotifier {
   /// Opens a new tab; [workspace] scopes it to a herdr workspace and
   /// [harness] starts a coding agent in it (`claude` / `codex` / `opencode` /
   /// `pi`), empty for a plain shell.
-  Future<bool> newTab({String? workspace, String? harness}) =>
-      _runTabAction(
-        TerminalTabAction.newTab,
-        workspace: workspace,
-        harness: harness,
+  ///
+  /// A focused placeholder tab appears at once (after the last tab of its
+  /// workspace) so the `[N]` count and the tab list move on the tap; the
+  /// node's reply replaces it with the real tab, a refusal re-polls it away.
+  Future<bool> newTab({String? workspace, String? harness}) async {
+    if (!_canRunTabAction) {
+      return false;
+    }
+    if (_muxer.isNotEmpty) {
+      final space = workspace ?? '';
+      final agent = harness ?? '';
+      var label = '';
+      var insertAt = _tabs.length;
+      if (space.isNotEmpty) {
+        final last = _tabs.lastIndexWhere((tab) => tab.workspace == space);
+        if (last >= 0) {
+          insertAt = last + 1;
+          label = _tabs[last].workspaceLabel;
+        }
+      }
+      _pendingTabSeq += 1;
+      final placeholder = TerminalTab(
+        id: '$_pendingTabIdPrefix$_pendingTabSeq',
+        title: agent.isEmpty ? 'New tab' : agent,
+        workspace: space,
+        workspaceLabel: label,
+        active: true,
+        harness: agent,
       );
+      final tabs = [for (final tab in _tabs) tab.copyWith(active: false)]
+        ..insert(insertAt, placeholder);
+      _setOptimisticTabs(tabs);
+    }
+    return _runTabAction(
+      TerminalTabAction.newTab,
+      workspace: workspace,
+      harness: harness,
+    );
+  }
 
   /// Closes tab [id] on the attached muxer.
-  Future<bool> closeTab(String id) =>
-      _runTabAction(TerminalTabAction.close, id: id);
+  ///
+  /// The row leaves the list at once — a swiped-away `Dismissible` must not
+  /// survive the next frame — and focus moves to its neighbour when it was the
+  /// focused tab; a refusal re-polls the tab back.
+  Future<bool> closeTab(String id) async {
+    if (!_canRunTabAction || isPendingTabId(id)) {
+      return false;
+    }
+    final index = _tabs.indexWhere((tab) => tab.id == id);
+    if (index >= 0) {
+      final closed = _tabs[index];
+      final remaining = [
+        for (final tab in _tabs)
+          if (tab.id != id) tab,
+      ];
+      if (closed.active && remaining.isNotEmpty) {
+        final next = index < remaining.length ? index : remaining.length - 1;
+        remaining[next] = remaining[next].copyWith(active: true);
+      }
+      _setOptimisticTabs(remaining);
+    }
+    return _runTabAction(TerminalTabAction.close, id: id);
+  }
 
   /// Focuses the tab [offset] places from the active one (−1 previous, +1
   /// next), clamped to the ends: a header swipe past the last tab is a no-op.
@@ -1178,6 +1308,7 @@ class TerminalSessionController extends ChangeNotifier {
       return false;
     }
     final epoch = _statusEpoch;
+    _inFlightTabActions += 1;
     TermState? state;
     try {
       state = await aux.tabAction(
@@ -1192,11 +1323,18 @@ class TerminalSessionController extends ChangeNotifier {
     if (_disposed || !isConnected || epoch != _statusEpoch) {
       return false;
     }
+    _inFlightTabActions -= 1;
+    // With more tab actions still unanswered, this reply predates their
+    // optimistic mutations: its tab list would flicker them back, so only the
+    // last reply to land carries the tabs.
+    final last = _inFlightTabActions == 0;
     if (state == null) {
-      unawaited(_pollState());
+      if (last) {
+        _reconcileTabs();
+      }
       return false;
     }
-    _applyState(state);
+    _applyState(state, applyTabs: last);
     return true;
   }
 
