@@ -206,12 +206,26 @@ type paneProc struct {
 	start int64
 }
 
-// resolveSession binds an agent process to exactly one transcript, or fails:
-// an unproven or ambiguous binding leaves the client in its terminal.
-func resolveSession(ctx context.Context, h string, p paneProc) (transcript, bool) {
+// resolveOutcome is how a pane's proven agent process maps to a transcript.
+// It keeps "transcript not written yet" apart from "genuinely ambiguous":
+// the former is a fresh session the client may open empty, the latter must
+// never be guessed at.
+type resolveOutcome int
+
+const (
+	resolveFound     resolveOutcome = iota // exactly one transcript is proven
+	resolvePending                         // exactly one agent, transcript not written yet
+	resolveAmbiguous                       // more than one candidate: refuse to guess
+)
+
+// resolveSession binds an agent process to exactly one transcript. resolveFound
+// carries it; resolvePending means the (single, proven) agent has not created
+// its transcript yet; resolveAmbiguous means the evidence does not name one
+// session and the client must stay in its terminal.
+func resolveSession(ctx context.Context, h string, p paneProc) (transcript, resolveOutcome) {
 	home, err := convHome()
 	if err != nil || home == "" {
-		return transcript{}, false
+		return transcript{}, resolveAmbiguous
 	}
 	// On non-Linux hosts `ps` omits each process's working directory; resolve
 	// it lazily for the single matched agent PID via lsof when still empty.
@@ -228,28 +242,30 @@ func resolveSession(ctx context.Context, h string, p paneProc) (transcript, bool
 	case harnessOpencode:
 		return resolveOpencode(ctx, home, p)
 	}
-	return transcript{}, false
+	return transcript{}, resolveAmbiguous
 }
 
 // ── Claude Code ────────────────────────────────────────────────────────────
 
 // resolveClaude reads Claude Code's own PID registry — the deterministic
-// proof — and falls back to a session id carried on the command line.
-func resolveClaude(home string, p paneProc) (transcript, bool) {
+// proof — and falls back to a session id carried on the command line. A
+// registry entry whose transcript file is not on disk yet is pending, never a
+// guess: the pane is a fresh session that has not written its first turn.
+func resolveClaude(home string, p paneProc) (transcript, resolveOutcome) {
 	root := filepath.Join(home, ".claude")
 	if b, err := convReadFile(filepath.Join(root, "sessions", fmt.Sprintf("%d.json", p.pid))); err == nil {
 		if sid := jsonStringAny(b, "sessionId", "session_id"); sid != "" {
 			if path := claudeTranscript(root, p.cwd, sid); path != "" {
-				return transcript{harness: harnessClaude, path: path, sessionID: sid}, true
+				return transcript{harness: harnessClaude, path: path, sessionID: sid}, resolveFound
 			}
 		}
 	}
 	if sid := argvValue(p.argv, "--resume", "-r", "--session-id"); sid != "" {
 		if path := claudeTranscript(root, p.cwd, sid); path != "" {
-			return transcript{harness: harnessClaude, path: path, sessionID: sid}, true
+			return transcript{harness: harnessClaude, path: path, sessionID: sid}, resolveFound
 		}
 	}
-	return transcript{}, false
+	return transcript{}, resolvePending
 }
 
 // claudeTranscript is the project transcript for a session id: the projects
@@ -286,20 +302,24 @@ func claudeTranscript(root, cwd, sid string) string {
 // are opened, so a deep sessions tree never turns a fetch into a crawl.
 const codexScanDays = 3
 
-func resolveCodex(home string, p paneProc) (transcript, bool) {
+// resolveCodex names a Codex pane's rollout by proof (a resume id, the
+// harness's own pid tag, or the newest interactive rollout for the cwd). A
+// pane with none of those yet is pending: a fresh session before its first
+// turn, not an ambiguity.
+func resolveCodex(home string, p paneProc) (transcript, resolveOutcome) {
 	base := filepath.Join(home, ".codex")
 	if id := codexResumeID(p.argv); id != "" {
 		if path := codexRolloutByID(base, id); path != "" {
-			return transcript{harness: harnessCodex, path: path, sessionID: id}, true
+			return transcript{harness: harnessCodex, path: path, sessionID: id}, resolveFound
 		}
 	}
 	if path, id := codexTagByPID(base, p.pid); path != "" {
-		return transcript{harness: harnessCodex, path: path, sessionID: id}, true
+		return transcript{harness: harnessCodex, path: path, sessionID: id}, resolveFound
 	}
 	if path, id := codexNewestRollout(base, p); path != "" {
-		return transcript{harness: harnessCodex, path: path, sessionID: id}, true
+		return transcript{harness: harnessCodex, path: path, sessionID: id}, resolveFound
 	}
-	return transcript{}, false
+	return transcript{}, resolvePending
 }
 
 // codexResumeID is `codex resume <id>` or a --resume/-r flag's value.
@@ -429,11 +449,12 @@ func codexRolloutHeader(path string) (id, cwd string, subagent bool, start int64
 
 // resolvePi binds a Pi pane to a session file under the cwd's own slug
 // directory, matching by start time. Two sessions that match equally are
-// ambiguity, and ambiguity is unavailable.
-func resolvePi(home string, p paneProc) (transcript, bool) {
+// ambiguity; a directory with none yet is pending (a fresh session before its
+// first turn).
+func resolvePi(home string, p paneProc) (transcript, resolveOutcome) {
 	if id := argvValue(p.argv, "--session", "-s"); id != "" {
 		if path := piSessionByID(home, p.cwd, id); path != "" {
-			return transcript{harness: harnessPi, path: path, sessionID: id}, true
+			return transcript{harness: harnessPi, path: path, sessionID: id}, resolveFound
 		}
 	}
 	dir := filepath.Join(home, ".pi", "agent", "sessions")
@@ -463,13 +484,13 @@ func resolvePi(home string, p paneProc) (transcript, bool) {
 	}
 	sort.Slice(cands, func(i, j int) bool { return modTime(cands[i]) > modTime(cands[j]) })
 	if len(cands) == 0 {
-		return transcript{}, false
+		return transcript{}, resolvePending
 	}
 	if len(cands) > 1 && modTime(cands[0])-modTime(cands[1]) <= 5 {
-		return transcript{}, false // two sessions match equally: refuse to guess
+		return transcript{}, resolveAmbiguous // two sessions match equally: refuse to guess
 	}
 	claim(cands[0], p.pid)
-	return transcript{harness: harnessPi, path: cands[0], sessionID: sessionIDFromPath(cands[0])}, true
+	return transcript{harness: harnessPi, path: cands[0], sessionID: sessionIDFromPath(cands[0])}, resolveFound
 }
 
 func piSessionByID(home, cwd, id string) string {
@@ -520,20 +541,24 @@ func sessionIDFromPath(path string) string {
 // ── OpenCode ───────────────────────────────────────────────────────────────
 
 // resolveOpencode binds an OpenCode pane to its session through the sqlite3
-// CLI: zero new Go dependencies and no CGO. When sqlite3 is absent, the
-// database is missing, or the rows span more than one session (an ambiguity
-// the request cannot settle), the conversation is unavailable rather than
-// wrong.
-func resolveOpencode(ctx context.Context, home string, p paneProc) (transcript, bool) {
+// CLI: zero new Go dependencies and no CGO. When an explicit session id is on
+// the command line it is the proof (even before the first row is written); with
+// no such flag, exactly one session id among the rows is the only proof, zero
+// rows is a fresh session not yet written (pending), and rows spanning more
+// than one session are ambiguity. When sqlite3 is absent or the query fails,
+// the conversation is unavailable rather than wrong.
+func resolveOpencode(ctx context.Context, home string, p paneProc) (transcript, resolveOutcome) {
 	db := opencodeDB(home)
 	sid := argvValue(p.argv, "-s", "--session")
 	out, err := convRun(ctx, "sqlite3", "-readonly", "-json", db, opencodeSQL(sid, ""))
 	if err != nil {
-		return transcript{}, false
+		return transcript{}, resolveAmbiguous
 	}
 	var rows []map[string]json.RawMessage
-	if json.Unmarshal(out, &rows) != nil || len(rows) == 0 {
-		return transcript{}, false
+	if s := strings.TrimSpace(string(out)); s != "" && s != "[]" {
+		if json.Unmarshal(out, &rows) != nil {
+			return transcript{}, resolveAmbiguous
+		}
 	}
 	if sid == "" {
 		// No command line names the session: exactly one session id among
@@ -544,14 +569,18 @@ func resolveOpencode(ctx context.Context, home string, p paneProc) (transcript, 
 				seen[s] = true
 			}
 		}
-		if len(seen) != 1 {
-			return transcript{}, false
-		}
-		for s := range seen {
-			sid = s
+		switch len(seen) {
+		case 0:
+			return transcript{}, resolvePending // a fresh session, no rows yet
+		case 1:
+			for s := range seen {
+				sid = s
+			}
+		default:
+			return transcript{}, resolveAmbiguous
 		}
 	}
-	return transcript{harness: harnessOpencode, db: db, sessionID: sid}, true
+	return transcript{harness: harnessOpencode, db: db, sessionID: sid}, resolveFound
 }
 
 // opencodeDB is the database the harness uses: the one it names in the

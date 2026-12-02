@@ -2,7 +2,9 @@ package node
 
 import (
 	"context"
+	"errors"
 	"io"
+	"os"
 	"strings"
 	"time"
 )
@@ -166,8 +168,12 @@ func (s *session) conversation(ctx context.Context, req convReq) any {
 	return s.fetchConversation(ctx, req)
 }
 
-// fetchConversation reads the target pane's session transcript. Every step
-// that cannot be proven answers "unavailable" rather than a wrong session.
+// fetchConversation reads the target pane's session transcript. A confirmed
+// single agent whose transcript is simply not on disk yet answers an available
+// empty snapshot (so the client can open Chat view and send the first prompt);
+// everything that cannot be proven — no agent, tmux, a missing tab, two agents
+// under one pane, or a genuinely ambiguous multi-session bind — answers
+// "unavailable" rather than a wrong session.
 func (s *session) fetchConversation(ctx context.Context, req convReq) convFetch {
 	tgt, ok := convTargetOf(ctx, s.term(), req.TabID)
 	if !ok {
@@ -181,13 +187,23 @@ func (s *session) fetchConversation(ctx context.Context, req convReq) convFetch 
 			sessionID: sessionIDFromPath(tgt.sessionPath),
 		}
 	} else {
-		tr, ok = resolveSession(ctx, tgt.harness, tgt.agent)
-		if !ok {
+		var out resolveOutcome
+		tr, out = resolveSession(ctx, tgt.harness, tgt.agent)
+		switch out {
+		case resolveFound:
+			// bound to exactly one transcript
+		case resolvePending:
+			// one agent, its transcript not written yet: stay in Chat view
+			return convEmpty(tgt, "")
+		default: // resolveAmbiguous: refuse to guess
 			return convFetch{}
 		}
 	}
 	msgs, model, cursor, reset, ok := readTranscript(ctx, tr, req.Cursor, req.SessionID)
 	if !ok {
+		if transcriptNotYetWritten(tr) {
+			return convEmpty(tgt, tr.sessionID)
+		}
 		return convFetch{}
 	}
 	return convFetch{
@@ -201,6 +217,32 @@ func (s *session) fetchConversation(ctx context.Context, req convReq) convFetch 
 		Reset:     reset,
 		Messages:  msgs,
 	}
+}
+
+// convEmpty is an available-but-empty snapshot: a proven single agent whose
+// transcript has not been created yet. Reset is set so the client starts (and
+// re-uses) a fresh list; when the transcript later appears, the next fetch
+// binds it and returns its messages.
+func convEmpty(tgt convTarget, sessionID string) convFetch {
+	return convFetch{
+		Available: true,
+		TabID:     tgt.tabID,
+		Harness:   tgt.harness,
+		SessionID: sessionID,
+		Status:    tgt.status,
+		Reset:     true,
+	}
+}
+
+// transcriptNotYetWritten reports whether a path transcript is merely absent
+// from disk — the "not created yet" case — as opposed to a read that failed
+// for another reason. OpenCode (db) transcripts are handled by their resolver.
+func transcriptNotYetWritten(tr transcript) bool {
+	if tr.db != "" || tr.path == "" {
+		return false
+	}
+	_, err := convStat(tr.path)
+	return errors.Is(err, os.ErrNotExist)
 }
 
 // sendPrompt pastes a prompt into the active pane's pty and submits it. It is
