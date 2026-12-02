@@ -195,6 +195,11 @@ type redisDirectory struct {
 	local    *localDirectory
 	held     map[string]heldNode  // node key → the node this edge holds
 	presence map[string]nodeLease // node key → its lease, held by another edge
+	// live marks the presence view usable for holder's RAM shortcut: set by
+	// a successful subscribe-time resync (resyncPresence), cleared by
+	// clearPresence on a lost subscription, so from then until the next
+	// resync every holder read falls back to Redis. Guarded by mu.
+	live bool
 
 	// refreshFails is how many lease refreshes have failed in a row, and
 	// refreshSince is when that run began (zero when the leases are healthy).
@@ -245,11 +250,8 @@ func NewRedis(ctx context.Context, st *store.Cache, c *redis.Client, edgeID, edg
 	m.edgeID, m.region = edgeID, region
 	dir := newRedisDirectory(c, edgeID, edgeAddr, region)
 	bus := newRedisBus(c, edgeID)
-	bus.onRoomChanged = func(roomID string, rev uint64, closed bool) {
-		st.ApplyRoomChanged(roomID, rev, closed)
-		m.reconcileRoom(roomID)
-		m.notifyRoomChanged(roomID)
-	}
+	m.reconcile = newRoomReconciler(ctx, m)
+	bus.onRoomChanged = func(roomID string, rev uint64, closed bool) { m.peerRoomChanged(st, roomID, rev, closed) }
 	bus.onKick = dir.kickOlder
 	bus.onNodeOnline = func(key string, l nodeLease) { dir.nodeOnline(key, l) }
 	bus.onNodeOffline = func(key string, e epoch) { dir.forget(key, e) }
@@ -281,6 +283,16 @@ func NewRedis(ctx context.Context, st *store.Cache, c *redis.Client, edgeID, edg
 // Peers is the pool dialing the other edges' inter-edge listeners, or nil
 // without an inter-edge address.
 func (m *Mesh) Peers() *interedge.Pool { return m.peers }
+
+// peerRoomChanged applies another edge's room.changed to the cache inline —
+// an in-memory lock, no I/O, so the cache is current before the next event is
+// read — and dispatches the reconciliation and the watcher notification to the
+// async reconciler, so a reconcile's Redis read (up to the operation timeout)
+// can never stall the invalidation of the rooms behind it.
+func (m *Mesh) peerRoomChanged(st *store.Cache, roomID string, rev uint64, closed bool) {
+	st.ApplyRoomChanged(roomID, rev, closed)
+	m.reconcile.schedule(roomID)
+}
 
 // reconcileRoom applies a change to roomID made on another edge to the live
 // sessions on this one: it drops the tunnels of nodes no longer allowed, the

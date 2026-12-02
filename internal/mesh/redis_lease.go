@@ -117,7 +117,9 @@ func (d *redisDirectory) all() []*Node { return d.local.all() }
 
 // updateLease rewrites n's lease with its current candidates under the same
 // epoch, renewing the TTL, so another edge reads the new set on its next lease
-// GET (Resolve) without waiting for the periodic refresh. A node whose lease a
+// GET (Resolve) without waiting for the periodic refresh, and republishes
+// node.online so the other edges' presence views — what their holder serves
+// from — pick the refresh up at once too. A node whose lease a
 // strictly newer registration took meanwhile is left alone (the refresh script
 // no-ops), and a node this edge no longer holds is not written at all.
 func (d *redisDirectory) updateLease(n *Node) bool {
@@ -137,7 +139,15 @@ func (d *redisDirectory) updateLease(n *Node) bool {
 		log.Printf("mesh: redis: refresh node lease: %v", err)
 		return false
 	}
-	return res == 1
+	if res == 0 {
+		return false
+	}
+	l := d.lease(n, h.epoch)
+	b, _ := json.Marshal(meshEvent{Type: eventNodeOnline, Edge: d.edgeID, Key: n.Key, Epoch: h.epoch, Lease: &l})
+	if err := d.c.Publish(ctx, redisEvents, b).Err(); err != nil {
+		log.Printf("mesh: redis: publish node refresh: %v", err)
+	}
+	return true
 }
 
 // leaseOf returns the lease of node key: the edge holding it, whichever edge
@@ -159,15 +169,38 @@ func (d *redisDirectory) leaseOf(key string) (l nodeLease, ok bool, err error) {
 }
 
 // holder reads node key's lease and returns it when it names another edge
-// with an inter-edge address: one GET per splice, the lease being the truth.
-// A lease naming this edge, whose node is not here, is offline;
+// with an inter-edge address: the cached presence entry while the view is
+// live (subscribed and resynced), so a warm edge pays no Redis round trip,
+// and a GET otherwise. A miss, or a view out of service (unsubscribed or
+// after a splice answered offline), falls back to the lease in Redis, which
+// is the truth. A lease naming this edge, whose node is not here, is offline;
 // a read error is logged and offline too.
 func (d *redisDirectory) holder(key string) (nodeLease, bool) {
+	if l, ok := d.presenceHolder(key); ok {
+		return l, true
+	}
 	l, ok, err := d.leaseOf(key)
 	if err != nil {
 		log.Printf("mesh: redis: read node lease: %v", err)
 		return nodeLease{}, false
 	}
+	if !ok || l.EdgeID == d.edgeID || l.EdgeAddr == "" {
+		return nodeLease{}, false
+	}
+	return l, true
+}
+
+// presenceHolder returns node key's lease from the live presence view, with
+// no Redis round trip, when it names another edge with an inter-edge
+// address. It reports false when the view is not live or does not hold the
+// key, so holder falls back to Redis.
+func (d *redisDirectory) presenceHolder(key string) (nodeLease, bool) {
+	d.mu.Lock()
+	defer d.mu.Unlock()
+	if !d.live {
+		return nodeLease{}, false
+	}
+	l, ok := d.presence[key]
 	if !ok || l.EdgeID == d.edgeID || l.EdgeAddr == "" {
 		return nodeLease{}, false
 	}

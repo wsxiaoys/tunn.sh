@@ -2,7 +2,6 @@ package store
 
 import (
 	"container/list"
-	"context"
 	"errors"
 	"strconv"
 	"sync"
@@ -21,14 +20,13 @@ const cacheMaxRooms = 1024
 // Mutations go straight to the Redis store; the room each one commits is
 // applied here at its new revision, so the edge reads its own writes.
 //
-// The two reads differ on purpose (§5.3):
+// Both reads serve from RAM while the cache is live:
 //
-//   - Room serves the cached room from RAM. It is what display and
+//   - Room serves the cached room. It is what display and
 //     reconciliation read.
 //   - Lookup is what every grant reads (Mesh.Resolve, the web sign-in, the
-//     SSH front door, the TUI and commands), so it revalidates: one
-//     HGET tunn:rooms <id> compared to the cached revision, and a read
-//     through on any mismatch. A key the cache does not index is
+//     SSH front door, the TUI and commands). A live hit is served from
+//     RAM with no Redis round trip; a key the cache does not index is
 //     always read through: there is no negative caching, so a device just
 //     approved on another edge is found at once.
 //
@@ -37,6 +35,16 @@ const cacheMaxRooms = 1024
 // nothing. Events are applied compare-and-apply on the revision
 // (ApplyRoomChanged), and a room's revision never goes back (see floor).
 // There is no TTL.
+//
+// Serving a hit from RAM makes the cache eventually consistent rather than
+// synchronously revalidated: a revocation, a downgrade or a close made on
+// another edge is seen once its room.changed is applied, which is bounded by
+// the pubsub delivery (~100 ms cross-region) — and any live session of the
+// affected key is torn down by the mesh's own reconcile, from the same
+// event. A silently blackholed Redis is what the subscription's PING
+// watchdog bounds: it takes the cache out of service (Unsubscribed) within
+// seconds, after which every read fails closed through Redis rather than
+// serving a stale room.
 type Cache struct {
 	*Redis
 
@@ -87,55 +95,29 @@ func (c *Cache) Room(id string) (Room, bool, error) {
 	return r, ok, err
 }
 
-// Lookup finds the room and member for key, revalidating a cached room
-// against tunn:rooms; see Cache.
+// Lookup finds the room and member for key from RAM while the cache is live,
+// with no Redis round trip; see Cache. A miss (a key the cache does not
+// index) or any call when the cache is not live reads through to Redis, so
+// it fails closed with store.ErrUnavailable while Redis is down.
 func (c *Cache) Lookup(key string) (Room, Member, bool, error) {
 	c.mu.Lock()
-	var cached Room
-	hit := false
 	if c.live {
 		if id, ok := c.keys[key]; ok {
-			cached, hit = c.get(id)
+			if cached, hit := c.get(id); hit {
+				if m, ok := cached.MemberByKey(key); ok {
+					c.mu.Unlock()
+					return cached, m, true, nil
+				}
+			}
 		}
 	}
 	seq := c.seq
 	c.mu.Unlock()
-	if hit {
-		if m, ok := cached.MemberByKey(key); ok {
-			rev, err := c.currentRev(cached.ID)
-			if err != nil {
-				return Room{}, Member{}, false, unavailable(err)
-			}
-			if rev == cached.Rev {
-				return cached, m, true, nil
-			}
-		}
-	}
 	r, m, ok, err := c.Redis.Lookup(key)
 	if ok {
 		c.warm(r, seq)
 	}
 	return r, m, ok, err
-}
-
-// currentRev reads room id's revision from tunn:rooms: 0 when the entry is
-// missing (a closed room), which no cached room matches.
-func (c *Cache) currentRev(id string) (uint64, error) {
-	ctx, cancel := redisCtx()
-	defer cancel()
-	var s string
-	err := readWithRetry(ctx, func(ctx context.Context) (err error) {
-		s, err = c.c.HGet(ctx, redisRoomsKey, id).Result()
-		return err
-	})
-	if errors.Is(err, redis.Nil) {
-		return 0, nil
-	}
-	if err != nil {
-		return 0, err
-	}
-	rev, _ := strconv.ParseUint(s, 10, 64)
-	return rev, nil
 }
 
 // ApplyRoomChanged applies room.changed{id, rev, closed} from another edge:

@@ -143,9 +143,8 @@ func wantCmds(t *testing.T, step string, got []string, want ...string) {
 	}
 }
 
-// A live cache serves Room from RAM — no Redis command at all, even with
-// the backing room corrupted behind its back — and a grant's Lookup costs
-// one HGET of the room's revision instead of two GETs. Out of service
+// A live cache serves Room and Lookup from RAM — no Redis command at all,
+// even with the backing room corrupted behind its back. Out of service
 // (unsubscribed), the same reads go to Redis.
 func TestCacheServesReadsFromRAM(t *testing.T) {
 	mr := miniredis.RunT(t)
@@ -171,7 +170,7 @@ func TestCacheServesReadsFromRAM(t *testing.T) {
 	if !ok || r.ID != room.ID || !m.Admin {
 		t.Fatalf("Lookup from cache = %+v %+v %v", r, m, ok)
 	}
-	wantCmds(t, "Lookup", e.rec.take(), "hget tunn:rooms")
+	wantCmds(t, "Lookup", e.rec.take())
 
 	e.Unsubscribed()
 	if _, ok, _ := e.Room(room.ID); ok {
@@ -229,8 +228,10 @@ func TestCacheTwoInstances(t *testing.T) {
 	}
 	wantCmds(t, "B warm", b.rec.take())
 
-	// Member revoked on A → B denies the next grant with the event not yet
-	// delivered: the grant revalidates the revision.
+	// Member revoked on A → B keeps granting the key until the room.changed
+	// is applied: with the cache live, Lookup serves from RAM, so a
+	// revocation is seen when its event arrives (the eventual-consistency
+	// contract), not synchronously.
 	if _, err := a.AddMember(room.ID, box, "gpu", nodeOnly); err != nil {
 		t.Fatal(err)
 	}
@@ -245,14 +246,16 @@ func TestCacheTwoInstances(t *testing.T) {
 		t.Fatalf("B's cached rev = %d, want the pre-revocation 2", b.cached(room.ID))
 	}
 	b.rec.take()
-	if _, _, ok, _ := b.Lookup(box); ok {
-		t.Fatal("B granted a key revoked on A before the event arrived")
+	if _, _, ok, _ := b.Lookup(box); !ok {
+		t.Fatal("B stopped granting a key removed on A before the event arrived: the cache is live")
 	}
-	wantCmds(t, "B revalidate", b.rec.take(),
-		"hget tunn:rooms", "get "+redisKeyKey(box))
+	wantCmds(t, "B serves the live cache from RAM", b.rec.take())
 	b.deliver(t)
 	if r, _, _ := b.Room(room.ID); r.Rev != 3 || b.cached(room.ID) != 3 {
 		t.Fatalf("after the event B holds rev %d (cached %d), want 3", r.Rev, b.cached(room.ID))
+	}
+	if _, _, ok, _ := b.Lookup(box); ok {
+		t.Fatal("B still grants the key after its revocation event was applied")
 	}
 
 	// Events delivered out of order (rev 5, then 4) leave rev 5.
@@ -354,8 +357,10 @@ func TestCacheTwoInstances(t *testing.T) {
 	}
 }
 
-// A closed room is caught by revalidation too: with its event lost, the
-// next grant on B finds tunn:rooms without the room and reads through.
+// A room closed on A is seen by B once the close event is applied: with the
+// cache live, Lookup serves the room from RAM, so a close is an event
+// (ApplyRoomChanged closed=true), not a synchronous revalidation. A close the
+// cache never hears of is caught by reading through while out of service.
 func TestCacheRevalidationSeesClose(t *testing.T) {
 	mr := miniredis.RunT(t)
 	a, b := newCacheEdge(t, mr, "a"), newCacheEdge(t, mr, "b")
@@ -367,11 +372,39 @@ func TestCacheRevalidationSeesClose(t *testing.T) {
 	if _, _, ok, _ := b.Lookup(admin); !ok {
 		t.Fatal("B lookup")
 	}
+	b.deliver(t) // the create event, before B's room is closed
+
+	// Live, B keeps serving the room until the close event arrives.
 	if _, err := a.CloseRoom(room.ID); err != nil {
 		t.Fatal(err)
 	}
+	if _, _, ok, _ := b.Lookup(admin); !ok {
+		t.Fatal("B stopped serving the room before the close event was applied")
+	}
+	ev := b.deliver(t)
+	if !ev.Closed {
+		t.Fatalf("close event = %+v", ev)
+	}
 	if _, _, ok, _ := b.Lookup(admin); ok {
-		t.Fatal("B granted a key of a room closed on A")
+		t.Fatal("B granted a key of a room closed on A after the close event")
+	}
+
+	// A close while B is out of service (its event is missed) is caught by
+	// the read through: the room is gone from Redis.
+	other, err := a.CreateRoom(newKey(t))
+	if err != nil {
+		t.Fatal(err)
+	}
+	otherKey := other.Members[0].Key
+	if _, _, ok, _ := b.Lookup(otherKey); !ok {
+		t.Fatal("B lookup of another room")
+	}
+	b.Unsubscribed()
+	if _, err := a.CloseRoom(other.ID); err != nil {
+		t.Fatal(err)
+	}
+	if _, _, ok, _ := b.Lookup(other.Members[0].Key); ok {
+		t.Fatal("out-of-service B granted a key of a room closed on A")
 	}
 }
 
@@ -464,9 +497,11 @@ func TestCacheBounds(t *testing.T) {
 	}
 }
 
-// Redis down: a live cache holding the room still reports Lookup as
-// unavailable (it cannot revalidate), never a hit or a miss, and
-// caches nothing of the failure: with Redis back the key is found.
+// Redis down: a live cache holding the room still serves Lookup from RAM —
+// that is the point of not revalidating synchronously — until the pubsub drop
+// (or the PING watchdog) takes it out of service. From then every Lookup
+// fails closed with ErrUnavailable, never a hit or a miss, and caches nothing
+// of the failure: with Redis back the key is found.
 func TestCacheUnavailable(t *testing.T) {
 	mr := miniredis.RunT(t)
 	e := newCacheEdge(t, mr, "a")
@@ -478,15 +513,20 @@ func TestCacheUnavailable(t *testing.T) {
 		t.Fatalf("Lookup: ok %v, %v", ok, err)
 	}
 	mr.Close()
+	if _, _, ok, err := e.Lookup(admin); !ok || err != nil {
+		t.Errorf("live Lookup with Redis down: ok %v, %v; want the cached room", ok, err)
+	}
+	e.Unsubscribed()
 	if _, _, ok, err := e.Lookup(admin); ok || !errors.Is(err, ErrUnavailable) {
-		t.Errorf("cached Lookup with Redis down: ok %v, %v; want %v", ok, err, ErrUnavailable)
+		t.Errorf("cached Lookup out of service with Redis down: ok %v, %v; want %v", ok, err, ErrUnavailable)
 	}
 	if _, _, ok, err := e.Lookup(newKey(t)); ok || !errors.Is(err, ErrUnavailable) {
-		t.Errorf("uncached Lookup with Redis down: ok %v, %v; want %v", ok, err, ErrUnavailable)
+		t.Errorf("uncached Lookup out of service with Redis down: ok %v, %v; want %v", ok, err, ErrUnavailable)
 	}
 	if err := mr.Restart(); err != nil {
 		t.Fatal(err)
 	}
+	e.Resync()
 	if _, _, ok, err := e.Lookup(admin); !ok || err != nil {
 		t.Errorf("Lookup with Redis back: ok %v, %v", ok, err)
 	}

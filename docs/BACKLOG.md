@@ -443,33 +443,41 @@ server config sample <https://github.com/livekit/livekit/blob/master/config-samp
 
 ---
 
-## One round trip for a remote splice's grant and lease (Phase 4)
+## One round trip for a remote splice's grant and lease (Phase 4) — resolved
 
-A remote splice reads Redis twice on the caller's edge, in sequence: the
-grant's `HGET tunn:rooms <id>` revalidation (inside
-`store.Cache.Lookup`), then `GET tunn:node:<key>` to find the holding edge
-They cannot share a pipeline today because the lease is keyed by
-the node's key, which is known only once the cached room has named the
-target. With Redis in the edges' region (≈1 ms) this is not
-measurable; it becomes one cross-region RTT per connection once Phase 4 puts
-an edge far from the primary. Collapsing them means the store learns about
-lease keys (or the mesh about the cache's revalidation), which blurs the
-`Room`/`Lookup` split settled — so it belongs with the Phase 4
-cross-region control-plane design, not bolted onto the splice. Trigger: the
-first edge in another region than the Redis primary.
+A remote splice used to read Redis twice on the caller's edge, in sequence: the
+grant's `HGET tunn:rooms <id>` revalidation (inside `store.Cache.Lookup`), then
+`GET tunn:node:<key>` to find the holding edge. Both are gone from the warm
+path: `Lookup` serves a hit from RAM while the cache is live, and
+`redisDirectory.holder` serves the holder from the live presence view, so a
+warm cross-region splice pays no grant or lease round trip at all and the
+pipelining question is moot.
 
-Related: `internal/store/cache.go`, `internal/mesh/redis.go`.
+What replaced the synchronous revalidation is a bounded pubsub
+eventual-consistency contract: a revocation, downgrade or close made on another
+edge is seen once its `room.changed` is applied (≈100 ms cross-region), and the
+live sessions of the affected key are torn down by the mesh's own reconcile,
+from the same event. A silently blackholed Redis is bounded by the
+subscription's PING watchdog (`pubsubPingInterval` / `pubsubPingTimeout`): the
+unanswered PING takes the cache out of service within seconds, after which
+every read goes through to Redis and fails closed.
+
+Related: `internal/store/cache.go`, `internal/mesh/redis.go`,
+`internal/mesh/redis_bus.go`, `internal/mesh/redis_lease.go`.
 
 ---
 
 ## Presence phantoms after an edge dies
 
-Every edge keeps a display-only presence view of the nodes the other edges
+Every edge keeps a presence view of the nodes the other edges
 hold, rebuilt from the leases on every
 (re)subscribe. An edge that dies without publishing `node.offline` leaves its
 nodes "online" in `info` and the browser snapshot on the other edges until
 they reconnect, the next resync, or a splice to them is answered `offline`
-The phantom is accepted: no grant reads the view. Each edge also rebuilds the
+The phantom is accepted: a grant reads the view for the holder
+(`redisDirectory.holder`) while it is live, so a phantom splice is attempted
+and answered `offline`, which forgets the entry and falls back to the lease.
+Each edge also rebuilds the
 view from the live leases on a timer (`presenceResyncInterval`, default 60 s),
 so a dead edge's nodes stop being shown once their leases expire — the timer,
 not a heartbeat.
