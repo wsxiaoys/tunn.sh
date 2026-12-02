@@ -80,10 +80,12 @@ func (r *runner) relayFirstRace(ctx context.Context, p peer) (*winner, <-chan *w
 
 	ch := make(chan *winner, 8)
 	carry := make(chan *winner, 1)
+	directDone := make(chan struct{})
 	if !wantWan {
 		// No WAN path is possible: there is nothing to carry over, so a closed
 		// carry tells pipeResume to use the upgrade loop's own schedule.
 		close(carry)
+		close(directDone)
 	}
 	seq := r.raceSeq.Load()
 
@@ -96,9 +98,17 @@ func (r *runner) relayFirstRace(ctx context.Context, p peer) (*winner, <-chan *w
 		// own link; a LAN win here returns without ever touching the relay.
 		if lanLocal {
 			if !sleepCtx(raceCtx, r.headStart()) {
+				if wantWan {
+					close(carry)
+					close(directDone)
+				}
 				return
 			}
 			if r.chosen.Load() != nil {
+				if wantWan {
+					close(carry)
+					close(directDone)
+				}
 				return
 			}
 		}
@@ -108,8 +118,9 @@ func (r *runner) relayFirstRace(ctx context.Context, p peer) (*winner, <-chan *w
 		if wantWan {
 			r.launchSpray(directCtx, wan, token, r.wanWindow())
 			go func() {
+				defer close(directDone)
+				defer close(carry)
 				r.directTrack(directCtx, wan, token, tlsx, seq, ch, carry)
-				close(carry)
 			}()
 		}
 	}()
@@ -126,8 +137,9 @@ func (r *runner) relayFirstRace(ctx context.Context, p peer) (*winner, <-chan *w
 		}
 		return w, nil, nil
 	case <-r.count.done:
-		// A winner may have claimed at the same instant every attempt finished;
-		// prefer it over reporting no path.
+		// All LAN + relay attempts finished without winning. If Track B
+		// (direct-wan) is still running, wait for it to either win on ch or
+		// finish on directDone before declaring no path.
 		select {
 		case w := <-ch:
 			r.chosen.Store(w)
@@ -138,7 +150,17 @@ func (r *runner) relayFirstRace(ctx context.Context, p peer) (*winner, <-chan *w
 				return w, carry, nil
 			}
 			return w, nil, nil
-		default:
+		case <-directDone:
+			select {
+			case w := <-ch:
+				r.chosen.Store(w)
+				r.reportRoute(w)
+				r.abortLosers(w)
+				return w, nil, nil
+			default:
+			}
+		case <-ctx.Done():
+			return nil, nil, ctx.Err()
 		}
 		if rerr := r.relayFailure(); rerr != nil {
 			return nil, nil, rerr
@@ -150,12 +172,16 @@ func (r *runner) relayFirstRace(ctx context.Context, p peer) (*winner, <-chan *w
 }
 
 // directTrack races the WAN punch probes against the node's srflx candidates.
-// The first candidate whose dial settles wins; the rest are canceled. When it
-// settles before any other path it claims the session race on ch (exactly like
-// a sequential-race direct win); otherwise — the relay already won — the winner
-// is published on carry for the carryover swap. A winner whose QUIC handshake
-// is not yet complete (a 0-RTT dial) is still published; carryoverSwap decides
-// whether to wait for the handshake before swapping.
+// The first candidate whose 1-RTT dial settles wins; the rest are canceled.
+// When it settles before any other path it claims the session race on ch
+// (exactly like a sequential-race direct win); otherwise — the relay already
+// won — the winner is published on carry for the carryover swap.
+//
+// Because Track A (the relay) already carries the session's first byte,
+// directTrack deliberately dials 1-RTT (allow0RTT=false): every winner has a
+// completed QUIC handshake and a real 1-RTT sample for acceptUpgrade, avoiding
+// 0-RTT false-win swaps and rejected-0-RTT stalls. It also never touches
+// r.count because it may outlive relayFirstRace after a relay win.
 func (r *runner) directTrack(ctx context.Context, cands []proto.Candidate, token string, tlsx *tls.Config, seq uint64, ch, carry chan<- *winner) {
 	if len(cands) == 0 {
 		return
@@ -163,16 +189,13 @@ func (r *runner) directTrack(ctx context.Context, cands []proto.Candidate, token
 	tctx, cancel := context.WithCancel(ctx)
 	defer cancel()
 	res := make(chan *winner, len(cands))
-	allow0RTT := !r.no0RTT.Load()
 	for _, c := range orderCandidates(cands) {
-		r.count.launch()
 		go func(c proto.Candidate) {
-			defer r.count.finish()
 			// tctx carries a per-attempt timeout, so one unreachable candidate
 			// cannot stall the track past its own dial budget.
 			actx, acancel := context.WithTimeout(tctx, candidateDialTimeout)
 			defer acancel()
-			w, err := r.dialWinner(actx, c, "direct-wan", token, tlsx, nil, allow0RTT)
+			w, err := r.dialWinner(actx, c, "direct-wan", token, tlsx, nil, false)
 			if err != nil {
 				r.dbg("probe direct-wan %s: %v", c.Host, err)
 				res <- nil

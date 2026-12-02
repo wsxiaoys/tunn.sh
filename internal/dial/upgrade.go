@@ -211,6 +211,21 @@ func (r *runner) startUpgrade(ctx context.Context, cl *resume.Client) {
 // schedule. The session's live RTT is the relay's 1-RTT PING/PONG sample, the
 // same base the upgrade loop compares candidates against.
 func (r *runner) carryoverSwap(ctx context.Context, cl *resume.Client, carry <-chan *winner) {
+	// Wait until the resume session has finished its initial OPEN/OK handshake
+	// on the relay; before Ready() there is no live transport to sample or swap.
+	select {
+	case <-cl.Ready():
+	case <-ctx.Done():
+		// Drain any buffered winner so its socket does not leak.
+		select {
+		case dw := <-carry:
+			if dw != nil {
+				_ = dw.rw.Close()
+			}
+		default:
+		}
+		return
+	}
 	for {
 		select {
 		case <-ctx.Done():
