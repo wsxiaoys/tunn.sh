@@ -393,6 +393,111 @@ func TestRelayFirstCarryoverOverWAN(t *testing.T) {
 	<-done
 }
 
+// TestRelayFirstPeerRelayWins: an in-room relay the signaling offers and that
+// answers the caller's leg wins the initial Relay-First race with kind
+// peer-relay, and the central relay is NEVER started — the peer relay must win
+// the initial race deterministically, not just the later background upgrade.
+func TestRelayFirstPeerRelayWins(t *testing.T) {
+	relay := startTestNode(t, testHostKey(t), "tokA", echoBackend)
+	off := proto.RelayOffer{
+		Name:       "r1",
+		HostKey:    relay.hostKeyLine,
+		Candidates: []proto.Candidate{{Type: "host", Host: "127.0.0.1", Port: relay.port}},
+		Token:      "tokA",
+	}
+	tr := &prTransport{resp: proto.RelayResp{OK: true, Relays: []proto.RelayOffer{off}}}
+	r := newPeerRelayRunner(t, Config{
+		Target: "x", HeadStart: 20 * time.Millisecond, PeerRelayWindow: 3 * time.Second,
+	}, tr)
+
+	var relayStarts atomic.Int32
+	r.cfg.startRelayFn = func(context.Context, chan<- *winner) { relayStarts.Add(1) }
+
+	// No WAN path: the peer relay is the only direct rung, so a win cannot be
+	// masked by the direct track and the carry is closed.
+	p := peer{cands: []proto.Candidate{{Type: "srflx", Host: "203.0.113.9", Port: 9}}}
+	ctx, cancel := context.WithTimeout(context.Background(), 8*time.Second)
+	defer cancel()
+
+	w, carry, err := r.relayFirstRace(ctx, p)
+	if err != nil {
+		t.Fatalf("relayFirstRace: %v", err)
+	}
+	if w == nil || w.kind != "peer-relay" {
+		t.Fatalf("winner = %+v, want the in-room peer relay", w)
+	}
+	if carry != nil {
+		t.Error("a peer-relay win handed back a carry channel with no WAN path")
+	}
+	if n := relayStarts.Load(); n != 0 {
+		t.Errorf("the central relay was started %d time(s) on a peer-relay win; want 0", n)
+	}
+	defer w.rw.Close()
+}
+
+// TestRelayFirstNoOfferStartsRelayImmediately: when the signaling answers "no
+// peer relay" the central relay starts at once — the peer-relay window must not
+// be spent (the instant-relay property behind TestRelayFirstInstantRelay).
+func TestRelayFirstNoOfferStartsRelayImmediately(t *testing.T) {
+	tr := &prTransport{resp: proto.RelayResp{Error: "no peer relay"}}
+	r := newPeerRelayRunner(t, Config{
+		Target: "x", HeadStart: 20 * time.Millisecond, PeerRelayWindow: 2 * time.Second,
+	}, tr)
+
+	relayCh := make(chan time.Duration, 1)
+	start := time.Now()
+	r.cfg.startRelayFn = func(context.Context, chan<- *winner) { relayCh <- time.Since(start) }
+
+	ctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
+	defer cancel()
+	go func() { _, _, _ = r.relayFirstRace(ctx, peer{}) }()
+
+	select {
+	case d := <-relayCh:
+		if d > 500*time.Millisecond {
+			t.Errorf("relay started after %s; a no-offer room must skip the peer-relay window", d)
+		}
+	case <-time.After(3 * time.Second):
+		t.Fatal("the relay was never started")
+	}
+	if tr.calls.Load() != 1 {
+		t.Errorf("peer-relay signaling calls = %d, want 1", tr.calls.Load())
+	}
+}
+
+// TestRelayFirstOfferedButDeadWaitsWindow: a relay the signaling offers whose
+// leg never answers (an unreachable candidate) still gets its full window; the
+// central relay starts only after it.
+func TestRelayFirstOfferedButDeadWaitsWindow(t *testing.T) {
+	off := proto.RelayOffer{
+		Name:       "r1",
+		HostKey:    authKeyLine(t, testHostKey(t)),
+		Candidates: []proto.Candidate{{Type: "host", Host: "192.0.2.1", Port: 9}},
+		Token:      "tok",
+	}
+	tr := &prTransport{resp: proto.RelayResp{OK: true, Relays: []proto.RelayOffer{off}}}
+	r := newPeerRelayRunner(t, Config{
+		Target: "x", HeadStart: 20 * time.Millisecond, PeerRelayWindow: 400 * time.Millisecond,
+	}, tr)
+
+	relayCh := make(chan time.Duration, 1)
+	start := time.Now()
+	r.cfg.startRelayFn = func(context.Context, chan<- *winner) { relayCh <- time.Since(start) }
+
+	ctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
+	defer cancel()
+	go func() { _, _, _ = r.relayFirstRace(ctx, peer{}) }()
+
+	select {
+	case d := <-relayCh:
+		if d < 350*time.Millisecond {
+			t.Errorf("relay started after %s; the peer-relay window (~400ms) should elapse first", d)
+		}
+	case <-time.After(3 * time.Second):
+		t.Fatal("the relay was never started")
+	}
+}
+
 // fixedPunch is a RelayPunch that answers every exchange with a fixed response.
 type fixedPunch struct{ resp proto.PunchResp }
 
