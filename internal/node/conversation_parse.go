@@ -393,15 +393,20 @@ func parsePiLine(line string) (convMessage, string, bool) {
 	}
 	body := l.Content
 	role := l.Role
+	model := l.Model
 	if len(l.Message) > 0 {
 		var inner struct {
 			Role    string          `json:"role"`
+			Model   string          `json:"model"`
 			Content json.RawMessage `json:"content"`
 		}
 		if json.Unmarshal(l.Message, &inner) == nil {
 			body = inner.Content
 			if inner.Role != "" {
 				role = inner.Role
+			}
+			if inner.Model != "" {
+				model = inner.Model
 			}
 		}
 	}
@@ -415,7 +420,7 @@ func parsePiLine(line string) (convMessage, string, bool) {
 		Text:     text,
 		Thinking: thinking,
 		TS:       parseTS(l.Timestamp),
-	}, l.Model, true
+	}, model, true
 }
 
 // opencodeRows reads the JSON array `sqlite3 -json` prints: one object per

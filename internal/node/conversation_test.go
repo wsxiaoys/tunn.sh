@@ -5,6 +5,7 @@ import (
 	"encoding/json"
 	"os"
 	"path/filepath"
+	"strconv"
 	"strings"
 	"testing"
 	"time"
@@ -555,8 +556,79 @@ func TestConvFetchContract(t *testing.T) {
 	if string(b) != `{"ok":true}` {
 		t.Errorf("send ok = %s", b)
 	}
-	b, _ = json.Marshal(convSend{Error: "tab is not active"})
-	if string(b) != `{"ok":false,"error":"tab is not active"}` {
-		t.Errorf("send refused = %s", b)
+	tb, _ := json.Marshal(convSend{Error: "tab is not active"})
+	if string(tb) != `{"ok":false,"error":"tab is not active"}` {
+		t.Errorf("send refused = %s", tb)
+	}
+}
+
+// TestHerdrNativeAgentSession verifies herdr's real `pane list` payload
+// (`agent` + `agent_session` with kind="path") populates Tab.Harness and binds
+// directly to the transcript path even when two Pi tabs share one directory.
+func TestHerdrNativeAgentSession(t *testing.T) {
+	work := t.TempDir()
+	path1 := filepath.Join(work, "2026-12-02T04-28-05-843Z_sess1.jsonl")
+	path2 := filepath.Join(work, "2026-12-01T23-56-46-125Z_sess2.jsonl")
+	withRun(t, func(_ context.Context, name string, args ...string) ([]byte, error) {
+		if name == "herdr" && len(args) >= 2 && args[0] == "pane" && args[1] == "current" {
+			return []byte(`{"result":{"pane":{"foreground_cwd":` + strconv.Quote(work) + `}}}`), nil
+		}
+		if name == "herdr" && len(args) >= 2 && args[0] == "tab" && args[1] == "list" {
+			return []byte(`{"result":{"tabs":[` +
+				`{"agent_status":"idle","focused":true,"label":"1","tab_id":"w1F:t39","workspace_id":"w1F"},` +
+				`{"agent_status":"idle","focused":false,"label":"2","tab_id":"w1F:t3N","workspace_id":"w1F"}]}}`), nil
+		}
+		if name == "herdr" && len(args) >= 2 && args[0] == "pane" && args[1] == "list" {
+			return []byte(`{"result":{"panes":[` +
+				`{"agent":"pi","agent_session":{"agent":"pi","kind":"path","value":` + strconv.Quote(path1) + `},"agent_status":"idle","focused":true,"foreground_cwd":` + strconv.Quote(work) + `,"pane_id":"w1F:p4N","tab_id":"w1F:t39"},` +
+				`{"agent":"pi","agent_session":{"agent":"pi","kind":"path","value":` + strconv.Quote(path2) + `},"agent_status":"idle","focused":false,"foreground_cwd":` + strconv.Quote(work) + `,"pane_id":"w1F:p5E","tab_id":"w1F:t3N"}]}}`), nil
+		}
+		return nil, os.ErrNotExist
+	})
+	st := termState(context.Background(), term{shell: "herdr"})
+	if len(st.Tabs) != 2 || st.Tabs[0].Harness != harnessPi || st.Tabs[1].Harness != harnessPi {
+		t.Fatalf("tabs = %+v, want both harness=pi", st.Tabs)
+	}
+	tgt, ok := convTargetOf(context.Background(), term{shell: "herdr"}, "")
+	if !ok || tgt.harness != harnessPi || tgt.sessionPath != path1 {
+		t.Fatalf("convTargetOf(active) = %+v, ok=%v; want path=%s", tgt, ok, path1)
+	}
+	tgt2, ok := convTargetOf(context.Background(), term{shell: "herdr"}, "w1F:t3N")
+	if !ok || tgt2.sessionPath != path2 {
+		t.Fatalf("convTargetOf(t3N) = %+v, ok=%v; want path=%s", tgt2, ok, path2)
+	}
+}
+
+func TestHerdrPaneProcessInfoFallback(t *testing.T) {
+	work := t.TempDir()
+	withRun(t, func(_ context.Context, name string, args ...string) ([]byte, error) {
+		if name == "herdr" && len(args) >= 2 && args[0] == "pane" && args[1] == "current" {
+			return []byte(`{"result":{"pane":{"foreground_cwd":` + strconv.Quote(work) + `}}}`), nil
+		}
+		if name == "herdr" && len(args) >= 2 && args[0] == "tab" && args[1] == "list" {
+			return []byte(`{"result":{"tabs":[{"focused":true,"label":"1","tab_id":"w1F:t39","workspace_id":"w1F"}]}}`), nil
+		}
+		if name == "herdr" && len(args) >= 2 && args[0] == "pane" && args[1] == "list" {
+			return []byte(`{"result":{"panes":[{"focused":true,"foreground_cwd":` + strconv.Quote(work) + `,"pane_id":"w1F:p4N","tab_id":"w1F:t39"}]}}`), nil
+		}
+		if name == "herdr" && len(args) >= 4 && args[0] == "pane" && args[1] == "process-info" && args[3] == "w1F:p4N" {
+			return []byte(`{"result":{"process_info":{"shell_pid":83762,"foreground_processes":[{"argv0":"pi","cwd":` + strconv.Quote(work) + `,"name":"node","pid":50325}]}}}`), nil
+		}
+		return nil, os.ErrNotExist
+	})
+	tgt, ok := convTargetOf(context.Background(), term{shell: "herdr"}, "")
+	if !ok || tgt.harness != harnessPi || tgt.agent.pid != 50325 || tgt.agent.cwd != work {
+		t.Fatalf("convTargetOf(fallback) = %+v, ok=%v", tgt, ok)
+	}
+}
+
+func TestClassifyPiPackageAndModel(t *testing.T) {
+	if got := classifyProc("node", []string{"node", "/opt/lib/node_modules/@mariozechner/pi-coding-agent/dist/cli.js"}); got != harnessPi {
+		t.Errorf("classifyProc(pi-coding-agent) = %q, want %q", got, harnessPi)
+	}
+	line := `{"type":"message","timestamp":"2026-12-02T04:28:10Z","message":{"role":"assistant","model":"deepseek-4.1-flash","content":[{"type":"thinking","thinking":"plan"},{"type":"text","text":"done"}]}}`
+	msg, model, ok := parsePiLine(line)
+	if !ok || model != "deepseek-4.1-flash" || msg.Text != "done" || msg.Thinking != "plan" {
+		t.Errorf("parsePiLine = (%+v, %q, %v)", msg, model, ok)
 	}
 }
