@@ -8,9 +8,9 @@ import 'package:flutter/gestures.dart';
 import 'package:flutter/material.dart';
 import 'package:flutter/services.dart';
 
-/// The terminal's key bar: pure terminal keys. App-level tools (upload,
-/// snippets, fullscreen) live in the header's tools menu, and the muxer's tabs
-/// in the `[N]` tab selector, so nothing here blind-fires muxer chords.
+/// The terminal's key bar: pure terminal keys. App-level tools (upload and
+/// snippets) live in the header's tools menu, and the muxer's tabs in the
+/// `[N]` tab selector, so nothing here blind-fires muxer chords.
 class TerminalKeyboardBar extends StatefulWidget {
   const TerminalKeyboardBar({
     required this.controller,
@@ -18,11 +18,7 @@ class TerminalKeyboardBar extends StatefulWidget {
     required this.palette,
     required this.brightness,
     required this.rows,
-    required this.fullscreen,
     this.inputLineActive = false,
-    this.keyboardUp = false,
-    this.onToggleKeyboardCompose,
-    this.leadingActions = const [],
     super.key,
   });
 
@@ -31,25 +27,10 @@ class TerminalKeyboardBar extends StatefulWidget {
   final AppPalette palette;
   final Brightness brightness;
   final List<TerminalKeyboardRow> rows;
-  final bool fullscreen;
 
   /// Input line mode: key taps must NOT pull up the soft keyboard (the user is
   /// reading/scrolling and typing goes through the separate input field).
   final bool inputLineActive;
-
-  /// Whether the soft keyboard is currently up, so the fullscreen bar's
-  /// contextual keyboard/input-line control shows the right glyph.
-  final bool keyboardUp;
-
-  /// The contextual keyboard/input-line control: hide the soft keyboard when it
-  /// is up, otherwise hide or show the input line. Shown in the bar's leading
-  /// slot only in fullscreen (the header is hidden then).
-  final VoidCallback? onToggleKeyboardCompose;
-
-  /// Extra chrome shown in the leading slot in fullscreen, after the
-  /// keyboard/input-line control — the `[N]` tab button and the tools menu,
-  /// which the hidden header would otherwise carry.
-  final List<Widget> leadingActions;
 
   @override
   State<TerminalKeyboardBar> createState() => _TerminalKeyboardBarState();
@@ -65,10 +46,7 @@ class _TerminalKeyboardBarState extends State<TerminalKeyboardBar> {
   AppPalette get palette => widget.palette;
   Brightness get brightness => widget.brightness;
   List<TerminalKeyboardRow> get rows => widget.rows;
-  bool get fullscreen => widget.fullscreen;
   bool get inputLineActive => widget.inputLineActive;
-  bool get keyboardUp => widget.keyboardUp;
-  VoidCallback? get onToggleKeyboardCompose => widget.onToggleKeyboardCompose;
 
   @override
   Widget build(BuildContext context) {
@@ -142,21 +120,6 @@ class _TerminalKeyboardBarState extends State<TerminalKeyboardBar> {
                   child: Row(
                     crossAxisAlignment: CrossAxisAlignment.stretch,
                     children: [
-                      // In fullscreen the header is hidden, so the bar carries
-                      // the same contextual keyboard/input-line control, the
-                      // `[N]` tab button and the tools menu in its leading,
-                      // non-scrolling slot.
-                      if (fullscreen)
-                        Padding(
-                          padding: EdgeInsets.only(left: safePadding.left),
-                          child: Row(
-                            mainAxisSize: MainAxisSize.min,
-                            children: [
-                              _buildKeyboardComposeButton(),
-                              ...widget.leadingActions,
-                            ],
-                          ),
-                        ),
                       Expanded(
                         child: _expanded
                             ? _buildDrawer(
@@ -202,7 +165,7 @@ class _TerminalKeyboardBarState extends State<TerminalKeyboardBar> {
   }) {
     return LayoutBuilder(
       builder: (context, constraints) {
-        final leftPad = fullscreen ? 2.0 : safePadding.left + 6;
+        final leftPad = safePadding.left + 6;
         final available = constraints.maxWidth - leftPad;
         final slot = items.isEmpty ? 0.0 : available / items.length;
         // Edge to edge only where keys must share a tight (phone) width; a
@@ -362,25 +325,6 @@ class _TerminalKeyboardBarState extends State<TerminalKeyboardBar> {
           ],
         ),
       ],
-    );
-  }
-
-  /// The fullscreen bar's leading contextual control, the same action as the
-  /// header button: tap hides the soft keyboard when it is up, otherwise it
-  /// hides or shows the input line. Chrome, not a keycap, pinned outside the
-  /// scrolling strip.
-  Widget _buildKeyboardComposeButton() {
-    return _ChromeButton(
-      key: keyboardBarKeyboardComposeKey,
-      tooltip: keyboardUp
-          ? 'Hide keyboard'
-          : (inputLineActive ? 'Hide input line' : 'Input line'),
-      icon: keyboardUp ? Icons.keyboard_hide_rounded : Icons.edit_note_rounded,
-      iconSize: _toggleIconSize,
-      color: !keyboardUp && inputLineActive
-          ? palette.accentFor(brightness)
-          : palette.mutedForegroundFor(brightness),
-      onPressed: onToggleKeyboardCompose ?? () {},
     );
   }
 
@@ -782,9 +726,6 @@ const keyboardBarSymbolsKey = Key('keyboardBarSymbols');
 /// Identifies the scrim that softens each scrolling row into the dock.
 const keyboardBarEdgeFadeKey = Key('keyboardBarEdgeFade');
 
-/// Identifies the fullscreen bar's leading keyboard/input-line button.
-const keyboardBarKeyboardComposeKey = Key('keyboardBarKeyboardCompose');
-
 /// The collapsed strip when it lays out edge to edge (no scrolling).
 const keyboardBarPrimaryRowKey = Key('keyboardBarPrimaryRow');
 
@@ -940,8 +881,8 @@ TextStyle _keycapLabelStyle(
   letterSpacing: 0.2,
 );
 
-/// A bar control that is chrome rather than a key (the drawer toggle, hide
-/// keyboard): borderless, a muted glyph in an arrow-column-wide slot.
+/// A bar control that is chrome rather than a key (the drawer toggle):
+/// borderless, a muted glyph in an arrow-column-wide slot.
 class _ChromeButton extends StatelessWidget {
   const _ChromeButton({
     required this.tooltip,
@@ -949,7 +890,6 @@ class _ChromeButton extends StatelessWidget {
     required this.color,
     required this.onPressed,
     this.iconSize = 20,
-    super.key,
   });
 
   final String tooltip;

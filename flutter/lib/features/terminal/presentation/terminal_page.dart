@@ -61,7 +61,6 @@ class TerminalPage extends StatefulWidget {
 class _TerminalPageState extends State<TerminalPage> {
   final _focusNode = FocusNode();
   TerminalSessionController? _focusedSession;
-  bool _fullscreen = false;
   // Input line mode (Web mobile's "Input line"): the soft keyboard stays hidden
   // while reading/scrolling, and a dedicated field composes lines. ON by default
   // so opening a terminal never pops the keyboard; the Compose key and the
@@ -85,7 +84,6 @@ class _TerminalPageState extends State<TerminalPage> {
   @override
   void dispose() {
     unawaited(WakelockPlus.disable());
-    _setSystemUiFullscreen(false);
     widget.workspace.removeListener(_handleWorkspaceChanged);
     _focusNode.dispose();
     super.dispose();
@@ -164,11 +162,6 @@ class _TerminalPageState extends State<TerminalPage> {
       setState(() => _inputLineMode = true);
       _dismissKeyboard();
     }
-  }
-
-  void _toggleFullscreen() {
-    setState(() => _fullscreen = !_fullscreen);
-    _setSystemUiFullscreen(_fullscreen);
   }
 
   Future<List<SftpUploadFile>?> _pickUploadFiles() async {
@@ -268,15 +261,11 @@ class _TerminalPageState extends State<TerminalPage> {
   Widget _buildToolsMenu(
     TerminalSessionController session,
     AppPalette palette,
-    Brightness brightness, {
-    Color? color,
-  }) {
+    Brightness brightness,
+  ) {
     return TerminalToolsMenu(
       palette: palette,
       brightness: brightness,
-      color: color,
-      fullscreen: _fullscreen,
-      onToggleFullscreen: _toggleFullscreen,
       snippets: widget.themeController.terminalSnippets,
       onSendSnippet: (snippet) => _sendSnippet(session, snippet),
       onUpload: () => unawaited(_openUploadFlow(session)),
@@ -291,12 +280,6 @@ class _TerminalPageState extends State<TerminalPage> {
       brightness: Theme.of(context).brightness,
     );
     _focusTerminalIfDirect();
-  }
-
-  void _setSystemUiFullscreen(bool fullscreen) {
-    SystemChrome.setEnabledSystemUIMode(
-      fullscreen ? SystemUiMode.immersiveSticky : SystemUiMode.edgeToEdge,
-    );
   }
 
   @override
@@ -326,31 +309,26 @@ class _TerminalPageState extends State<TerminalPage> {
               }
 
               return SafeArea(
-                top: !_fullscreen,
-                left: !_fullscreen,
-                right: !_fullscreen,
                 child: Column(
                   children: [
-                    if (!_fullscreen) ...[
-                      TerminalHeader(
-                        session: activeSession,
-                        palette: palette,
-                        brightness: brightness,
-                        onBack: () => Navigator.of(context).pop(),
-                        onOpenFiles: () =>
-                            unawaited(_openFilesPanel(activeSession)),
-                        onOpenTabs: () =>
-                            unawaited(_openTabSelector(activeSession)),
-                        tools: _buildToolsMenu(
-                          activeSession,
-                          palette,
-                          brightness,
-                        ),
-                        inputLineActive: _inputLineMode,
-                        keyboardUp: keyboardUp,
-                        onToggleKeyboardCompose: _handleKeyboardComposeToggle,
+                    TerminalHeader(
+                      session: activeSession,
+                      palette: palette,
+                      brightness: brightness,
+                      onBack: () => Navigator.of(context).pop(),
+                      onOpenFiles: () =>
+                          unawaited(_openFilesPanel(activeSession)),
+                      onOpenTabs: () =>
+                          unawaited(_openTabSelector(activeSession)),
+                      tools: _buildToolsMenu(
+                        activeSession,
+                        palette,
+                        brightness,
                       ),
-                    ],
+                      inputLineActive: _inputLineMode,
+                      keyboardUp: keyboardUp,
+                      onToggleKeyboardCompose: _handleKeyboardComposeToggle,
+                    ),
                     Expanded(
                       child: Stack(
                         children: [
@@ -462,29 +440,7 @@ class _TerminalPageState extends State<TerminalPage> {
                       palette: palette,
                       brightness: brightness,
                       rows: widget.themeController.terminalKeyboardRows,
-                      fullscreen: _fullscreen,
                       inputLineActive: _inputLineMode,
-                      keyboardUp: keyboardUp,
-                      onToggleKeyboardCompose: _handleKeyboardComposeToggle,
-                      // The header is hidden in fullscreen, so the bar's
-                      // leading slot carries the `[N]` tabs button and the
-                      // tools menu (the way out of fullscreen).
-                      leadingActions: [
-                        TerminalTabCountButton(
-                          session: activeSession,
-                          palette: palette,
-                          brightness: brightness,
-                          color: palette.mutedForegroundFor(brightness),
-                          onPressed: () =>
-                              unawaited(_openTabSelector(activeSession)),
-                        ),
-                        _buildToolsMenu(
-                          activeSession,
-                          palette,
-                          brightness,
-                          color: palette.mutedForegroundFor(brightness),
-                        ),
-                      ],
                     ),
                   ],
                 ),
