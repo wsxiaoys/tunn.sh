@@ -61,10 +61,17 @@ type session struct {
 	// and runPty holds the write lock while it clears and closes ptmx. Kept
 	// apart from mu, which must not be held across the stateTimeout call.
 	ptmxMu sync.RWMutex
+
+	// A herdr session does not run the herdr TUI: its pty runs `herdr terminal
+	// attach` for one unit (a pane), kept in herdrUnit and restarted on that
+	// same pty whenever the client picks another (see herdrAttach).
+	herdrUnit string
+	herdrTty  *os.File
+	att       *herdrAttach
 }
 
 func newSession(s *innerServer, sc *ssh.ServerConn, ch ssh.Channel, cs *connState) *session {
-	return &session{srv: s, sc: sc, ch: ch, cs: cs, done: make(chan struct{}), status: newOscSniffer()}
+	return &session{srv: s, sc: sc, ch: ch, cs: cs, done: make(chan struct{}), status: newOscSniffer(), att: newHerdrAttach()}
 }
 
 func (s *session) serve(reqs <-chan *ssh.Request) {
@@ -297,9 +304,15 @@ func (s *session) launch() {
 		if s.cs != nil {
 			s.cs.setShell(s) // this login answers the connection's cwd queries
 		}
-		if hasPty && s.srv.shell != "" {
+		switch {
+		case hasPty && programName(s.srv.shell) == "herdr":
+			// A herdr session attaches one pane directly instead of the TUI,
+			// so the pane's own bytes (OSC 8 hyperlinks included) reach the
+			// client; see runHerdr.
+			go s.runHerdr()
+		case hasPty && s.srv.shell != "":
 			go s.run(customShell(s.srv.shell))
-		} else {
+		default:
 			go s.run(loginShell()) // a mux needs a terminal
 		}
 	}
@@ -370,27 +383,34 @@ func (s *session) run(cmd *exec.Cmd) {
 	} else {
 		err = s.runPipes(cmd)
 	}
-	if err != nil {
-		var ee *exec.ExitError
-		if !errors.As(err, &ee) {
-			s.fail(fmt.Sprintf("tunn.sh: %v\n", err), 127)
-			return
-		}
-		if ws, ok := ee.Sys().(syscall.WaitStatus); ok && ws.Signaled() {
-			sig := strings.TrimPrefix(signalName(ws.Signal()), "SIG")
-			_, _ = s.ch.SendRequest("exit-signal", false, ssh.Marshal(struct {
-				Signal     string
-				CoreDumped bool
-				Error      string
-				Lang       string
-			}{sig, ws.CoreDump(), "", ""}))
-			_ = s.ch.Close()
-			return
-		}
-		s.exit(ee.ExitCode())
+	s.finish(err)
+}
+
+// finish reports a terminal command's outcome on the session channel: a clean
+// exit, a signaled one, or the command's own exit code (an error that is not
+// an exit is a launch failure). Shared by the run and herdr paths.
+func (s *session) finish(err error) {
+	if err == nil {
+		s.exit(0)
 		return
 	}
-	s.exit(0)
+	var ee *exec.ExitError
+	if !errors.As(err, &ee) {
+		s.fail(fmt.Sprintf("tunn.sh: %v\n", err), 127)
+		return
+	}
+	if ws, ok := ee.Sys().(syscall.WaitStatus); ok && ws.Signaled() {
+		sig := strings.TrimPrefix(signalName(ws.Signal()), "SIG")
+		_, _ = s.ch.SendRequest("exit-signal", false, ssh.Marshal(struct {
+			Signal     string
+			CoreDumped bool
+			Error      string
+			Lang       string
+		}{sig, ws.CoreDump(), "", ""}))
+		_ = s.ch.Close()
+		return
+	}
+	s.exit(ee.ExitCode())
 }
 
 func (s *session) runPipes(cmd *exec.Cmd) error {
@@ -461,7 +481,7 @@ func (s *session) term() term {
 	if s.cmd != nil && s.cmd.Process != nil {
 		pid = s.cmd.Process.Pid
 	}
-	return term{ptmx: s.ptmx, pid: pid, shell: s.srv.shell, status: s.status}
+	return term{ptmx: s.ptmx, pid: pid, shell: s.srv.shell, status: s.status, unit: s.herdrUnit}
 }
 
 // state is this session's TermState, for the control channel's "state"
@@ -478,12 +498,16 @@ func (s *session) state() TermState {
 }
 
 // tabAction drives the tab action on this session's muxer, or fails when
-// there is none. Like state, it holds ptmxMu across the muxer query.
+// there is none. Like state, it holds ptmxMu across the muxer query. A herdr
+// session drives units instead: select and new re-attach the pty child.
 func (s *session) tabAction(action, id, workspace, harness string) error {
 	s.ptmxMu.RLock()
 	defer s.ptmxMu.RUnlock()
 	ctx, cancel := context.WithTimeout(context.Background(), stateTimeout)
 	defer cancel()
+	if s.herdrSession() {
+		return s.herdrTabAction(ctx, action, id, workspace, harness)
+	}
 	return muxerTabAction(ctx, s.term(), action, id, workspace, harness)
 }
 

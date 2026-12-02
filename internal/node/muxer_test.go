@@ -306,12 +306,14 @@ func TestHerdrTabs(t *testing.T) {
 	work := t.TempDir()
 	withRun(t, func(_ context.Context, name string, args ...string) ([]byte, error) {
 		switch {
-		case name == "herdr" && args[0] == "pane":
+		case name == "herdr" && args[0] == "pane" && args[1] == "current":
 			return []byte(`{"result":{"pane":{"foreground_cwd":` + strconv.Quote(work) + `}}}`), nil
 		case name == "herdr" && args[0] == "tab":
 			return []byte(`{"result":{"tabs":[{"tab_id":"w1:t1","workspace_id":"w1","label":"agents","focused":true}]}}`), nil
 		case name == "herdr" && args[0] == "workspace":
 			return []byte(`{"result":{"workspaces":[{"workspace_id":"w1","label":"backend"},{"workspace_id":"w2","label":"docs"}]}}`), nil
+		case name == "herdr" && args[0] == "pane" && args[1] == "list":
+			return []byte(`{"result":{"panes":[{"pane_id":"w1:p1","terminal_id":"term_1","tab_id":"w1:t1","focused":true}]}}`), nil
 		}
 		return nil, errors.New("unexpected " + name)
 	})
@@ -319,7 +321,7 @@ func TestHerdrTabs(t *testing.T) {
 	if cwd != work {
 		t.Fatalf("cwd = %q, want %q", cwd, work)
 	}
-	if len(tabs) != 1 || tabs[0].ID != "w1:t1" || tabs[0].Workspace != "w1" || !tabs[0].Active {
+	if len(tabs) != 1 || tabs[0].ID != "term_1" || tabs[0].Workspace != "w1" || !tabs[0].Active {
 		t.Fatalf("tabs = %+v", tabs)
 	}
 	// The tab's workspace id resolves to herdr's human label.
@@ -363,24 +365,35 @@ func TestHerdrWorkspaceLabels(t *testing.T) {
 }
 
 func TestHerdrTabActions(t *testing.T) {
-	calls := withRunLog(t, func(string, []string) ([]byte, error) { return nil, nil })
+	calls := withRunLog(t, func(name string, args []string) ([]byte, error) {
+		// The unit → tab / pane lookups read `herdr pane list`.
+		if name == "herdr" && len(args) >= 2 && args[0] == "pane" && args[1] == "list" {
+			return []byte(`{"result":{"panes":[` +
+				`{"pane_id":"w1:p1","terminal_id":"term_1","tab_id":"w1:t1"},` +
+				`{"pane_id":"w1:p2","terminal_id":"term_2","tab_id":"w1:t2"}]}}`), nil
+		}
+		return nil, nil
+	})
 	ctx := context.Background()
 	hd := term{shell: "herdr"}
 	for _, tc := range []struct{ action, id, ws string }{
-		{"select", "w1:t2", ""},
+		{"select", "term_2", ""},
 		{"new", "", "w1"},
 		{"new", "", ""},
-		{"close", "w1:t1", ""},
+		{"close", "term_1", ""},
 	} {
 		if err := muxerTabAction(ctx, hd, tc.action, tc.id, tc.ws, ""); err != nil {
 			t.Fatalf("%s %s: %v", tc.action, tc.id, err)
 		}
 	}
+	// A unit id is resolved to its tab (focus) or pane (close) first.
 	want := []string{
+		"herdr pane list",
 		"herdr tab focus w1:t2",
 		"herdr tab create --focus --workspace w1",
 		"herdr tab create --focus",
-		"herdr tab close w1:t1",
+		"herdr pane list",
+		"herdr pane close w1:p1",
 	}
 	if strings.Join(*calls, ", ") != strings.Join(want, ", ") {
 		t.Errorf("ran %q, want %q", *calls, want)
@@ -668,8 +681,7 @@ func TestHerdrTabStatusParse(t *testing.T) {
 		{State: "blocked", Kind: "permission", Msg: "Allow git push?"},
 		{State: "working"},
 		{State: "done"},
-		nil,
-		nil, // replaced by the pane rollup below
+		nil, // w1:t4 reports no status (w1:t5 is checked below)
 	}
 	for i, w := range want {
 		if w == nil {
@@ -702,8 +714,9 @@ func TestHerdrStatusTolerantShapes(t *testing.T) {
 	}
 }
 
-// TestHerdrPaneListStatus: when the tab listing carries no status, `herdr pane
-// list` supplies it, folded into the tab the pane belongs to.
+// TestHerdrPaneListStatus: `herdr pane list` supplies each unit's status, id
+// and focus; a split tab becomes one unit per pane, labelled with the tab name
+// when its workspace holds more than one tab.
 func TestHerdrPaneListStatus(t *testing.T) {
 	work := t.TempDir()
 	withRun(t, func(_ context.Context, name string, args ...string) ([]byte, error) {
@@ -716,9 +729,9 @@ func TestHerdrPaneListStatus(t *testing.T) {
 				`{"tab_id":"w1:t2","workspace_id":"w1","label":"logs","focused":false}]}}`), nil
 		case name == "herdr" && args[0] == "pane" && args[1] == "list":
 			return []byte(`{"result":{"panes":[` +
-				`{"pane_id":"w1:p1","tab_id":"w1:t1","agent_status":"working"},` +
-				`{"pane_id":"w1:p2","tab_id":"w1:t1","status":{"state":"blocked","kind":"auth","msg":"Sign in"}},` +
-				`{"pane_id":"w1:p3","tab_id":"w1:t2","status":{"state":"done"}}]}}`), nil
+				`{"pane_id":"w1:p1","terminal_id":"term_1","tab_id":"w1:t1","focused":true,"agent_status":"working"},` +
+				`{"pane_id":"w1:p2","terminal_id":"term_2","tab_id":"w1:t1","status":{"state":"blocked","kind":"auth","msg":"Sign in"}},` +
+				`{"pane_id":"w1:p3","terminal_id":"term_3","tab_id":"w1:t2","status":{"state":"done"}}]}}`), nil
 		}
 		return nil, errors.New("unexpected " + name)
 	})
@@ -726,15 +739,34 @@ func TestHerdrPaneListStatus(t *testing.T) {
 	if cwd != work {
 		t.Fatalf("cwd = %q, want %q", cwd, work)
 	}
-	if len(tabs) != 2 {
-		t.Fatalf("tabs = %+v, want 2", tabs)
+	// One unit per pane, ordered by (workspace, tab, pane).
+	if len(tabs) != 3 {
+		t.Fatalf("tabs = %+v, want 3", tabs)
 	}
-	// blocked outranks working within the first tab; the second is done.
-	if got := tabs[0].Status; got == nil || got.State != "blocked" || got.Kind != "auth" || got.Msg != "Sign in" {
+	wantIDs := []string{"term_1", "term_2", "term_3"}
+	for i, id := range wantIDs {
+		if tabs[i].ID != id {
+			t.Errorf("tab %d id = %q, want %q", i, tabs[i].ID, id)
+		}
+	}
+	// The tab name is shown (its workspace has two tabs) and the pane index
+	// disambiguates the split tab.
+	if tabs[0].Title != "agents 1" || tabs[1].Title != "agents 2" || tabs[2].Title != "logs" {
+		t.Errorf("titles = %q/%q/%q, want agents 1/agents 2/logs",
+			tabs[0].Title, tabs[1].Title, tabs[2].Title)
+	}
+	if got := tabs[0].Status; got == nil || got.State != "working" {
 		t.Errorf("tab 0 status = %+v", got)
 	}
-	if got := tabs[1].Status; got == nil || got.State != "done" {
+	if got := tabs[1].Status; got == nil || got.State != "blocked" || got.Kind != "auth" || got.Msg != "Sign in" {
 		t.Errorf("tab 1 status = %+v", got)
+	}
+	if got := tabs[2].Status; got == nil || got.State != "done" {
+		t.Errorf("tab 2 status = %+v", got)
+	}
+	// No pane is selected yet: the focused pane's unit is the active one.
+	if !tabs[0].Active || tabs[1].Active || tabs[2].Active {
+		t.Errorf("active = %v/%v/%v, want the focused pane", tabs[0].Active, tabs[1].Active, tabs[2].Active)
 	}
 }
 

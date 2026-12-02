@@ -491,7 +491,9 @@ type herdrAgentSession struct {
 // agent_session reference.
 type rawPaneStatus struct {
 	PaneID        string             `json:"pane_id"`
+	TerminalID    string             `json:"terminal_id"`
 	TabID         string             `json:"tab_id"`
+	WorkspaceID   string             `json:"workspace_id"`
 	Focused       bool               `json:"focused"`
 	PID           int                `json:"pid"`
 	PanePID       int                `json:"pane_pid"`
@@ -548,12 +550,13 @@ func (p rawPaneStatus) procID() int {
 	return p.PanePID
 }
 
-// herdrTabs lists herdr's tabs and the focused pane's folder. The folder
-// comes from `pane current`, which names the focused pane's live folder
-// rather than the tab's launch folder. Each tab carries its workspace's human
-// label (from `herdr workspace list`) and its rolled-up OSC 7501 status,
-// reading `herdr pane list` too when the tab listing reports status only per
-// pane.
+// herdrTabs lists herdr's attach units — one per pane — and the folder the
+// selected unit is in. A herdr unit is a pane, not a tab: `herdr terminal
+// attach` binds one terminal, so a split tab is two units. herdr's tabs
+// label the units (their workspace's human label comes from `herdr workspace
+// list`); `herdr pane list` names the panes, their terminal ids, focus, folder
+// and agent. The folder of the selected (or focused) unit wins over `pane
+// current`, which names herdr's own focus rather than the attached unit.
 func herdrTabs(ctx context.Context, t term) ([]Tab, string) {
 	cwd := herdrCwd(ctx, t)
 	out, err := runContext(ctx, "herdr", "tab", "list")
@@ -561,15 +564,153 @@ func herdrTabs(ctx context.Context, t term) ([]Tab, string) {
 		return nil, cwd
 	}
 	tabs := herdrTabsParse(out)
-	if len(tabs) > 0 {
-		if wout, werr := runContext(ctx, "herdr", "workspace", "list"); werr == nil {
-			herdrMergeWorkspaceLabels(tabs, herdrWorkspacesParse(wout))
+	if len(tabs) == 0 {
+		return nil, cwd
+	}
+	if wout, werr := runContext(ctx, "herdr", "workspace", "list"); werr == nil {
+		herdrMergeWorkspaceLabels(tabs, herdrWorkspacesParse(wout))
+	}
+	var panes []rawPaneStatus
+	if pout, perr := runContext(ctx, "herdr", "pane", "list"); perr == nil {
+		panes = herdrPanesParse(pout)
+	}
+	units := herdrUnitsBuild(tabs, panes, t.unit)
+	if c := activeUnitCwd(units); c != "" {
+		cwd = c
+	}
+	return units, cwd
+}
+
+// herdrUnitsBuild flattens herdr's tabs and panes into attach units, one per
+// pane, ordered by (workspace, tab, pane). A unit's id is the pane's
+// terminal_id — the handle `herdr terminal attach` takes — falling back to the
+// pane id, then the tab id. A tab the pane listing omits contributes one unit
+// derived from the tab itself, so a partial listing still yields a unit.
+func herdrUnitsBuild(tabs []Tab, panes []rawPaneStatus, selected string) []Tab {
+	byTab := make(map[string][]rawPaneStatus, len(tabs))
+	for _, p := range panes {
+		byTab[p.TabID] = append(byTab[p.TabID], p)
+	}
+	tabsPerWS := make(map[string]int, len(tabs))
+	for _, tb := range tabs {
+		tabsPerWS[tb.Workspace]++
+	}
+	// Workspaces in order of first appearance; tabs keep their listing order.
+	var wsOrder []string
+	seenWS := map[string]bool{}
+	tabsByWS := map[string][]Tab{}
+	for _, tb := range tabs {
+		if !seenWS[tb.Workspace] {
+			seenWS[tb.Workspace] = true
+			wsOrder = append(wsOrder, tb.Workspace)
 		}
-		if pout, perr := runContext(ctx, "herdr", "pane", "list"); perr == nil {
-			herdrMergePanes(tabs, herdrPanesParse(pout))
+		tabsByWS[tb.Workspace] = append(tabsByWS[tb.Workspace], tb)
+	}
+
+	var units []Tab
+	emitted := make(map[string]bool, len(tabs))
+	addTab := func(tb Tab) {
+		emitted[tb.ID] = true
+		nTabs := tabsPerWS[tb.Workspace]
+		ps := byTab[tb.ID]
+		if len(ps) == 0 {
+			units = append(units, herdrUnitFromTab(tb, nTabs, selected))
+			return
+		}
+		for i, p := range ps {
+			units = append(units, herdrUnitFromPane(tb, p, i, len(ps), nTabs, selected))
 		}
 	}
-	return tabs, cwd
+	for _, ws := range wsOrder {
+		for _, tb := range tabsByWS[ws] {
+			addTab(tb)
+		}
+	}
+	// Panes whose tab the tab listing omitted: keep the pane listing's order.
+	for _, p := range panes {
+		if emitted[p.TabID] {
+			continue
+		}
+		emitted[p.TabID] = true
+		ps := byTab[p.TabID]
+		for i := range ps {
+			units = append(units, herdrUnitFromPane(Tab{ID: p.TabID}, ps[i], i, len(ps), 1, selected))
+		}
+	}
+	return units
+}
+
+// herdrUnitFromTab is the unit a tab contributes when the pane listing names
+// none of its panes.
+func herdrUnitFromTab(tb Tab, nTabs int, selected string) Tab {
+	u := tb
+	u.Title = herdrUnitTitle(tb.Title, 0, 1, nTabs)
+	u.Active = herdrUnitActive(tb.ID, tb.Active, selected)
+	return u
+}
+
+// herdrUnitFromPane is the attach unit one pane contributes: the tab's label
+// and workspace identify it, the pane supplies the id, folder, status and
+// agent.
+func herdrUnitFromPane(tb Tab, p rawPaneStatus, idx, nPanes, nTabs int, selected string) Tab {
+	id := firstNonEmpty(p.TerminalID, p.PaneID, tb.ID)
+	u := Tab{
+		ID:             id,
+		Title:          herdrUnitTitle(tb.Title, idx, nPanes, nTabs),
+		Workspace:      tb.Workspace,
+		WorkspaceLabel: tb.WorkspaceLabel,
+		Active:         herdrUnitActive(id, p.Focused, selected),
+		Status:         p.status(),
+		Harness:        p.herdrPaneHarness(),
+		sessionPath:    p.herdrSessionPath(),
+		paneID:         p.PaneID,
+		paneCwd:        paneFolder(p),
+	}
+	u.panes = appendPanePID(u.panes, p.procID())
+	return u
+}
+
+// herdrUnitTitle names one pane unit. The tab's label is used only when its
+// workspace holds more than one tab (a lone tab repeats the workspace header
+// the client already draws, so it is left unnamed and the client falls back to
+// the id); a tab holding more than one pane appends the pane's 1-based index.
+func herdrUnitTitle(label string, idx, nPanes, nTabs int) string {
+	var parts []string
+	if nTabs > 1 && label != "" {
+		parts = append(parts, label)
+	}
+	if nPanes > 1 {
+		parts = append(parts, strconv.Itoa(idx+1))
+	}
+	return strings.Join(parts, " ")
+}
+
+// herdrUnitActive marks the unit the client selected, or — before any
+// selection — the pane herdr has focused.
+func herdrUnitActive(id string, focused bool, selected string) bool {
+	if selected != "" {
+		return id == selected
+	}
+	return focused
+}
+
+// paneFolder is a pane record's folder: its live (foreground) folder, else
+// where its shell started.
+func paneFolder(p rawPaneStatus) string {
+	if d := dir(p.ForegroundCwd); d != "" {
+		return d
+	}
+	return dir(p.Cwd)
+}
+
+// activeUnitCwd is the folder of the active unit, "" when none is marked.
+func activeUnitCwd(units []Tab) string {
+	for i := range units {
+		if units[i].Active {
+			return units[i].paneCwd
+		}
+	}
+	return ""
 }
 
 // herdrTabsParse reads `herdr tab list`: result.tabs, each with the tab's
@@ -610,43 +751,6 @@ func herdrPanesParse(out []byte) []rawPaneStatus {
 		return nil
 	}
 	return got.Result.Panes
-}
-
-// herdrMergePanes folds per-pane status, process ids, and herdr's native
-// agent / agent_session metadata into the tabs the panes belong to.
-func herdrMergePanes(tabs []Tab, panes []rawPaneStatus) {
-	at := make(map[string]int, len(tabs))
-	for i := range tabs {
-		at[tabs[i].ID] = i
-	}
-	for _, p := range panes {
-		i, ok := at[p.TabID]
-		if !ok {
-			continue
-		}
-		tabs[i].Status = higherStatus(tabs[i].Status, p.status())
-		tabs[i].panes = appendPanePID(tabs[i].panes, p.procID())
-		if p.Focused || tabs[i].paneID == "" {
-			if p.PaneID != "" {
-				tabs[i].paneID = p.PaneID
-			}
-			if d := dir(p.ForegroundCwd); d != "" {
-				tabs[i].paneCwd = d
-			} else if d := dir(p.Cwd); d != "" {
-				tabs[i].paneCwd = d
-			}
-		}
-		if h := p.herdrPaneHarness(); h != "" {
-			if p.Focused || tabs[i].Harness == "" {
-				tabs[i].Harness = h
-			}
-		}
-		if sp := p.herdrSessionPath(); sp != "" {
-			if p.Focused || tabs[i].sessionPath == "" {
-				tabs[i].sessionPath = sp
-			}
-		}
-	}
 }
 
 // herdrWorkspacesParse reads `herdr workspace list`: result.workspaces, each
@@ -736,16 +840,30 @@ func appendPanePID(pids []int, pid int) []int {
 }
 
 func herdrSelectTab(ctx context.Context, _ term, id string) error {
-	return runMuxer(ctx, "herdr", "tab", "focus", id)
+	// The client sends a unit id (a pane's terminal_id). herdr's CLI focuses a
+	// tab, so the unit's owning tab is resolved first; a bare tab id (the web
+	// terminal still shows tabs through the muxer action path) is used as is.
+	tab := herdrUnitTab(ctx, id)
+	if tab == "" {
+		tab = id
+	}
+	return runMuxer(ctx, "herdr", "tab", "focus", tab)
 }
 
 // herdrNewTab creates a tab and focuses it, in the given workspace when one is
 // named (else herdr's active workspace). A non-empty harness runs that coding
 // agent in the new tab's root pane.
 func herdrNewTab(ctx context.Context, _ term, workspace, harness string) error {
+	_, err := herdrCreateTab(ctx, workspace, harness)
+	return err
+}
+
+// herdrCreateTab creates a focused herdr tab and returns the terminal id (the
+// attach unit) of its root pane. A non-empty harness is launched in that pane.
+func herdrCreateTab(ctx context.Context, workspace, harness string) (string, error) {
 	cmd, err := harnessCommand(harness)
 	if err != nil {
-		return err
+		return "", err
 	}
 	args := []string{"tab", "create", "--focus"}
 	if workspace != "" {
@@ -753,36 +871,132 @@ func herdrNewTab(ctx context.Context, _ term, workspace, harness string) error {
 	}
 	out, err := runContext(ctx, "herdr", args...)
 	if err != nil {
-		return err
+		return "", err
 	}
-	if cmd == "" {
-		return nil
+	paneID, terminalID := herdrTabRootPane(out)
+	if cmd != "" {
+		if paneID == "" {
+			return "", errors.New("herdr: tab create reported no pane id")
+		}
+		if err := runMuxer(ctx, "herdr", "pane", "run", paneID, cmd); err != nil {
+			return "", err
+		}
 	}
-	pane := herdrTabPaneID(out)
-	if pane == "" {
-		return errors.New("herdr: tab create reported no pane id")
+	if terminalID == "" {
+		terminalID = paneID
 	}
-	return runMuxer(ctx, "herdr", "pane", "run", pane, cmd)
+	return terminalID, nil
 }
 
-// herdrTabPaneID is the root pane id a `herdr tab create` reply names
-// (result.root_pane.pane_id), or "" when the reply carries none.
-func herdrTabPaneID(out []byte) string {
+// herdrTabRootPane is the root pane a `herdr tab create` reply names: its pane
+// id (for `pane run`) and its terminal id (the attach unit, when reported).
+func herdrTabRootPane(out []byte) (paneID, terminalID string) {
 	var got struct {
 		Result struct {
 			RootPane struct {
-				PaneID string `json:"pane_id"`
+				PaneID     string `json:"pane_id"`
+				TerminalID string `json:"terminal_id"`
 			} `json:"root_pane"`
 		} `json:"result"`
 	}
 	if json.Unmarshal(out, &got) != nil {
-		return ""
+		return "", ""
 	}
-	return got.Result.RootPane.PaneID
+	return got.Result.RootPane.PaneID, got.Result.RootPane.TerminalID
 }
 
 func herdrCloseTab(ctx context.Context, _ term, id string) error {
+	// A unit id names a pane: herdr closes the tab itself when its last pane
+	// goes. A bare tab id falls back to the tab-close verb.
+	if pane := herdrUnitPaneID(ctx, id); pane != "" {
+		return runMuxer(ctx, "herdr", "pane", "close", pane)
+	}
 	return runMuxer(ctx, "herdr", "tab", "close", id)
+}
+
+// ── herdr units: attach handles ─────────────────────────────────────────────
+
+// herdrTerminalAttachDiagnostic is the sentence herdr prints (to the attached
+// terminal, with a non-zero exit) when a terminal is already claimed.
+const herdrTerminalAttachDiagnostic = "already has an attached client"
+
+// herdrAttachArgv is `herdr terminal attach`'s argv: the terminal id, then
+// --takeover when the attach is forced (the flag goes after the id).
+func herdrAttachArgv(unit string, takeover bool) []string {
+	args := []string{"terminal", "attach", unit}
+	if takeover {
+		args = append(args, "--takeover")
+	}
+	return args
+}
+
+// herdrHasTerminalAttach reports whether the installed herdr has the
+// `terminal attach` verb. An older herdr has no `terminal` command at all, so
+// the probe fails and the session refuses rather than falling back to the TUI.
+func herdrHasTerminalAttach(ctx context.Context) bool {
+	out, err := runContext(ctx, "herdr", "terminal", "attach", "--help")
+	if err != nil {
+		return false
+	}
+	return strings.Contains(strings.ToLower(string(out)), "attach")
+}
+
+// herdrPanes lists herdr's panes once, for the unit lookups below.
+func herdrPanes(ctx context.Context) []rawPaneStatus {
+	out, err := runContext(ctx, "herdr", "pane", "list")
+	if err != nil {
+		return nil
+	}
+	return herdrPanesParse(out)
+}
+
+// herdrUnitID is the attach handle of one pane record: its terminal id, else
+// its pane id.
+func herdrUnitID(p rawPaneStatus) string {
+	return firstNonEmpty(p.TerminalID, p.PaneID)
+}
+
+// herdrFocusedUnit is the terminal id of herdr's focused pane, "" when none.
+func herdrFocusedUnit(ctx context.Context) string {
+	for _, p := range herdrPanes(ctx) {
+		if p.Focused {
+			if id := herdrUnitID(p); id != "" {
+				return id
+			}
+		}
+	}
+	return ""
+}
+
+// herdrUnitTab is the tab a unit belongs to, "" when the unit is unknown.
+func herdrUnitTab(ctx context.Context, unit string) string {
+	for _, p := range herdrPanes(ctx) {
+		if herdrUnitID(p) == unit {
+			return p.TabID
+		}
+	}
+	return ""
+}
+
+// herdrUnitPaneID is the herdr pane id a unit names, "" when unknown.
+func herdrUnitPaneID(ctx context.Context, unit string) string {
+	for _, p := range herdrPanes(ctx) {
+		if herdrUnitID(p) == unit {
+			return p.PaneID
+		}
+	}
+	return ""
+}
+
+// herdrFirstUnit is any attachable unit — herdr's first pane — "" when there
+// is none. It is the fallback after the attached unit is closed.
+func herdrFirstUnit(ctx context.Context) string {
+	for _, p := range herdrPanes(ctx) {
+		if id := herdrUnitID(p); id != "" {
+			return id
+		}
+	}
+	return ""
 }
 
 // ── zellij ─────────────────────────────────────────────────────────────────
