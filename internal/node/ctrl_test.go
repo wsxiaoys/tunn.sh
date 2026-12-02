@@ -57,45 +57,41 @@ func newCtrlServer(t *testing.T) *ssh.Client {
 	return cl
 }
 
-// tunn.ctrl:0 opens and answers {"op":"stats"} with cpu/mem/disk percentages.
-func TestCtrlStats(t *testing.T) {
+// tunn.ctrl:0 opens and answers {"op":"state"} with the TermState object:
+// the status sample always, and no folder / muxer / tabs until a shell is
+// running.
+func TestCtrlStateNoShell(t *testing.T) {
 	cc := openCtrl(t, newCtrlServer(t))
+	reply := cc.send(t, `{"op":"state"}`)
 	var st struct {
-		CPU  *int `json:"cpu"`
-		Mem  *int `json:"mem"`
-		Disk *int `json:"disk"`
+		Cwd   string `json:"cwd"`
+		Stats *struct {
+			CPU  *int `json:"cpu"`
+			Mem  *int `json:"mem"`
+			Disk *int `json:"disk"`
+		} `json:"stats"`
+		Muxer string `json:"muxer"`
+		Tabs  []any  `json:"tabs"`
 	}
-	reply := cc.send(t, `{"op":"stats"}`)
 	if err := json.Unmarshal([]byte(reply), &st); err != nil {
-		t.Fatalf("stats reply not JSON: %q: %v", reply, err)
+		t.Fatalf("state reply not JSON: %q: %v", reply, err)
 	}
-	if st.CPU == nil || st.Mem == nil || st.Disk == nil {
-		t.Fatalf("stats reply missing fields: %q", reply)
+	if st.Stats == nil || st.Stats.CPU == nil || st.Stats.Mem == nil || st.Stats.Disk == nil {
+		t.Fatalf("state reply missing stats: %q", reply)
 	}
-	for name, v := range map[string]int{"cpu": *st.CPU, "mem": *st.Mem, "disk": *st.Disk} {
+	for name, v := range map[string]int{"cpu": *st.Stats.CPU, "mem": *st.Stats.Mem, "disk": *st.Stats.Disk} {
 		if v < -1 || v > 100 {
 			t.Errorf("%s = %d, want -1..100", name, v)
 		}
 	}
-}
-
-// With no shell on the connection, {"op":"cwd"} reports an empty path.
-func TestCtrlCwdNoShell(t *testing.T) {
-	cc := openCtrl(t, newCtrlServer(t))
-	var got struct {
-		Cwd string `json:"cwd"`
-	}
-	if err := json.Unmarshal([]byte(cc.send(t, `{"op":"cwd"}`)), &got); err != nil {
-		t.Fatalf("cwd reply not JSON: %v", err)
-	}
-	if got.Cwd != "" {
-		t.Fatalf("cwd with no shell = %q, want empty", got.Cwd)
+	if st.Cwd != "" || st.Muxer != "" || len(st.Tabs) != 0 {
+		t.Fatalf("state with no shell = %q, want no cwd, muxer or tabs", reply)
 	}
 }
 
-// With an interactive PTY shell open on the same SSH connection, {"op":"cwd"}
+// With an interactive PTY shell open on the same SSH connection, {"op":"state"}
 // tracks it: the temp dir after the shell cds there.
-func TestCtrlCwdShell(t *testing.T) {
+func TestCtrlStateShell(t *testing.T) {
 	t.Setenv("SHELL", "/bin/sh")
 	cl := newCtrlServer(t)
 
@@ -141,14 +137,29 @@ func TestCtrlCwdShell(t *testing.T) {
 	var got struct {
 		Cwd string `json:"cwd"`
 	}
-	if err := json.Unmarshal([]byte(cc.send(t, `{"op":"cwd"}`)), &got); err != nil {
-		t.Fatalf("cwd reply not JSON: %v", err)
+	if err := json.Unmarshal([]byte(cc.send(t, `{"op":"state"}`)), &got); err != nil {
+		t.Fatalf("state reply not JSON: %v", err)
 	}
 	if got.Cwd == "" {
-		t.Fatal("cwd with an open shell was empty")
+		t.Fatal("state with an open shell had no cwd")
 	}
 	if got.Cwd != want {
 		t.Fatalf("cwd = %q, want %q", got.Cwd, want)
+	}
+}
+
+// A tab action with no shell to act on is refused, and the stream keeps
+// working.
+func TestCtrlTabNoShell(t *testing.T) {
+	cc := openCtrl(t, newCtrlServer(t))
+	var got struct {
+		Error string `json:"error"`
+	}
+	if err := json.Unmarshal([]byte(cc.send(t, `{"op":"tab","action":"new"}`)), &got); err != nil {
+		t.Fatalf("tab reply not JSON: %v", err)
+	}
+	if got.Error == "" {
+		t.Fatal("a tab action with no shell was accepted")
 	}
 }
 
@@ -167,13 +178,15 @@ func TestCtrlBadRequests(t *testing.T) {
 		t.Fatal(err)
 	}
 	var st struct {
-		CPU *int `json:"cpu"`
+		Stats *struct {
+			CPU *int `json:"cpu"`
+		} `json:"stats"`
 	}
-	if err := json.Unmarshal([]byte(cc.send(t, `{"op":"stats"}`)), &st); err != nil {
-		t.Fatalf("stats after errors: %v", err)
+	if err := json.Unmarshal([]byte(cc.send(t, `{"op":"state"}`)), &st); err != nil {
+		t.Fatalf("state after errors: %v", err)
 	}
-	if st.CPU == nil {
-		t.Fatal("stats after errors missing cpu")
+	if st.Stats == nil || st.Stats.CPU == nil {
+		t.Fatal("state after errors missing cpu")
 	}
 }
 

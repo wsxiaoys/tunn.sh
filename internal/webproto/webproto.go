@@ -149,26 +149,14 @@ const (
 	// session: FrameData then carries SFTP (v3) both ways, served like
 	// `sftp -J tunn.sh <node>` (home directory, the node user's rights). A
 	// node from before it closes the stream. (9–12 were an upload protocol
-	// for a day; don't reuse them.)
+	// for a day; 13 and 15 were a cwd / stats poll pair. Don't reuse them.)
 	FrameSFTP = 8 // browser → node: empty
-
-	// FrameCwd asks a terminal where it is (browser → node, empty); the
-	// answer has the folder (node → browser, UTF-8; empty when unknown): a
-	// muxer's focused pane, else the foreground process's. Nodes from before
-	// it don't answer.
-	FrameCwd = 13
 
 	// FrameExec, sent first instead of FrameOpen, runs one command: the
 	// payload is the command line; FrameData then carries its stdout and
 	// stderr, and FrameExit its exit code. A node from before it closes the
 	// stream. It is what `ssh <node> <command>` runs, without a PTY.
 	FrameExec = 14 // browser → node: command line
-
-	// FrameStats asks for the status bar's sample (browser → node, empty);
-	// the answer is a small JSON object (node → browser, UTF-8) like
-	// {"cpu":3,"mem":41,"disk":72}, each a 0–100 percentage with -1 for
-	// unknown. A node from before it stays silent.
-	FrameStats = 15
 
 	// FrameExecMux, sent first instead of FrameOpen, makes the stream a
 	// multiplexed exec session: many commands share it, each named by a u32
@@ -197,6 +185,18 @@ const (
 	// FrameExecMux. It is the only way in: a node that predates it drops the
 	// session, and a client that omits it is dropped.
 	FrameMux = 21 // browser → node: empty
+
+	// FrameState asks a terminal for its whole state (browser → node, empty);
+	// the answer is a UTF-8 TermState JSON object (node → browser):
+	// {"cwd":…,"stats":{…},"muxer":…,"tabs":[…]}. It replaces the retired
+	// cwd / stats poll pair (frame IDs 13 and 15). A node from before it stays
+	// silent.
+	FrameState = 22 // browser → node: empty; node → browser: TermState JSON
+
+	// FrameTabAction drives the terminal's muxer tabs (browser → node, UTF-8
+	// JSON): {"action":"select"|"new"|"close","id":…,"workspace":…}. The node
+	// runs it and answers with one FrameState carrying the updated TermState.
+	FrameTabAction = 23 // browser → node: tab action JSON
 )
 
 // FrameConn is a frame codec: the Noise session that carries the yamux

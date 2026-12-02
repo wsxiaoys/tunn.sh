@@ -1,6 +1,7 @@
 package node
 
 import (
+	"context"
 	"encoding/json"
 	"errors"
 	"io"
@@ -198,6 +199,13 @@ func (w *webStream) run(size webproto.Size) {
 	w.mu.Lock()
 	w.cmd = cmd
 	w.mu.Unlock()
+	pid := 0
+	if cmd.Process != nil {
+		pid = cmd.Process.Pid
+	}
+	// The terminal's identity for a state query, read once: run() owns cmd
+	// from here on.
+	trm := term{ptmx: ptmx, pid: pid, shell: w.srv.shell}
 
 	// PTY → browser.
 	out := make(chan struct{})
@@ -236,22 +244,32 @@ func (w *webStream) run(size webproto.Size) {
 				}
 			case webproto.FramePing:
 				_ = w.fc.WriteFrame(webproto.FramePong, nil)
-			case webproto.FrameCwd:
+			case webproto.FrameState:
 				go func() {
-					pid := 0
-					if cmd.Process != nil {
-						pid = cmd.Process.Pid
-					}
-					t := term{ptmx: ptmx, pid: pid, shell: w.srv.shell}
-					_ = w.fc.WriteFrame(webproto.FrameCwd, []byte(termCwd(t)))
-				}()
-			case webproto.FrameStats:
-				go func() {
-					b, err := json.Marshal(stats())
-					if err == nil {
-						_ = w.fc.WriteFrame(webproto.FrameStats, b)
+					ctx, cancel := context.WithTimeout(context.Background(), stateTimeout)
+					defer cancel()
+					if b, err := json.Marshal(termState(ctx, trm)); err == nil {
+						_ = w.fc.WriteFrame(webproto.FrameState, b)
 					}
 				}()
+			case webproto.FrameTabAction:
+				// The action's own outcome goes to the node log; the client
+				// always gets a FrameState back, so it redraws from the state
+				// that actually holds after the attempt.
+				go func(p []byte) {
+					var act tabRequest
+					if json.Unmarshal(p, &act) != nil {
+						return
+					}
+					ctx, cancel := context.WithTimeout(context.Background(), stateTimeout)
+					defer cancel()
+					if err := muxerTabAction(ctx, trm, act.Action, act.ID, act.Workspace); err != nil {
+						w.srv.logf("web: tab %s: %v", act.Action, err)
+					}
+					if b, err := json.Marshal(termState(ctx, trm)); err == nil {
+						_ = w.fc.WriteFrame(webproto.FrameState, b)
+					}
+				}(p)
 			}
 		}
 	}()

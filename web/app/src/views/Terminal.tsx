@@ -202,7 +202,7 @@ export function Terminal(p: { name: string; room: Msg; device: Device; relay: st
         if (at) scheduleWarm(at);
         else void sess.current?.cwd().then(
           (c) => {
-            dbg("cwd", "frame13", c);
+            dbg("cwd", "state", c);
             if (c) {
               setWhere(c);
               scheduleWarm(c);
