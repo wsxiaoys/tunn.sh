@@ -239,6 +239,34 @@ const previousDefaultTerminalKeyboardActionNames = [
   'arrowRight',
 ];
 
+/// The current shipped default strip as it stood *before* the Upload / Paste
+/// swap, by action name, in its saved order — the same 20 built-ins with Paste
+/// ahead of Upload. A saved single row that is exactly this list was never
+/// customised either, so it loads as the new default (Upload, then Paste)
+/// instead of carrying the old order forward.
+const preSwapDefaultTerminalKeyboardActionNames = [
+  'escape',
+  'tab',
+  'controlC',
+  'control',
+  'alt',
+  'paste',
+  'upload',
+  'home',
+  'end',
+  'pageUp',
+  'pageDown',
+  'functionKeys',
+  'pipe',
+  'slash',
+  'dash',
+  'colon',
+  'arrowUp',
+  'arrowDown',
+  'arrowLeft',
+  'arrowRight',
+];
+
 const preTrackingTerminalKeyboardActionNames = <String>{
   'escape',
   'control',
@@ -268,14 +296,14 @@ const preTrackingTerminalKeyboardActionNames = <String>{
 const defaultTerminalKeyboardItems = [
   // Order matters: the collapsed strip shows these primary keys, in this
   // order, and must fit a phone without scrolling: Esc, Tab, ^C, Ctrl, Alt,
-  // Paste, Upload, then Up / Down.
+  // Upload, Paste, then Up / Down.
   TerminalKeyboardItem.builtIn(TerminalKeyboardAction.escape),
   TerminalKeyboardItem.builtIn(TerminalKeyboardAction.tab),
   TerminalKeyboardItem.builtIn(TerminalKeyboardAction.controlC),
   TerminalKeyboardItem.builtIn(TerminalKeyboardAction.control),
   TerminalKeyboardItem.builtIn(TerminalKeyboardAction.alt),
-  TerminalKeyboardItem.builtIn(TerminalKeyboardAction.paste),
   TerminalKeyboardItem.builtIn(TerminalKeyboardAction.upload),
+  TerminalKeyboardItem.builtIn(TerminalKeyboardAction.paste),
   // Navigation and function keys live in the expanded drawer only…
   TerminalKeyboardItem.builtIn(TerminalKeyboardAction.home),
   TerminalKeyboardItem.builtIn(TerminalKeyboardAction.end),

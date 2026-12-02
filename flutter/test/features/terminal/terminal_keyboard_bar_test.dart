@@ -90,7 +90,7 @@ void main() {
       expect(tester.getRect(fade).right, lessThanOrEqualTo(toggleRect.left));
       expect(toggleRect.right, lessThanOrEqualTo(390));
 
-      // Esc, Tab, ^C, Ctrl, Alt, Paste, Upload, Up, Down — in that order, each
+      // Esc, Tab, ^C, Ctrl, Alt, Upload, Paste, Up, Down — in that order, each
       // reachable by scrolling right, none narrowed below its natural minimum
       // (the text and icon keys are 44pt wide).
       final order = <Finder>[
@@ -99,8 +99,8 @@ void main() {
         find.text('^C'),
         find.text('Ctrl'),
         find.text('Alt'),
-        find.byIcon(Icons.content_paste_rounded),
         find.byIcon(Icons.upload_file_rounded),
+        find.byIcon(Icons.content_paste_rounded),
         find.byIcon(Icons.keyboard_arrow_up_rounded),
         find.byIcon(Icons.keyboard_arrow_down_rounded),
       ];
@@ -173,7 +173,7 @@ void main() {
     },
   );
 
-  testWidgets('Upload sits right of Paste and fires its callback', (
+  testWidgets('Paste sits right of Upload, and Upload fires its callback', (
     tester,
   ) async {
     usePhoneViewport(tester);
@@ -190,7 +190,7 @@ void main() {
       buildBar(controller, focusNode, onUpload: () => uploads += 1),
     );
 
-    // The strip scrolls, so bring the Paste / Upload pair fully into view.
+    // The strip scrolls, so bring the Upload / Paste pair fully into view.
     await tester.drag(find.byType(Scrollable), const Offset(-160, 0));
     await tester.pumpAndSettle();
 
@@ -199,10 +199,10 @@ void main() {
     expect(paste, findsOneWidget);
     expect(upload, findsOneWidget);
     // Upload is an icon key, so it keeps the 44pt icon-key minimum width and
-    // sits immediately to the right of Paste.
+    // sits immediately to the left of Paste.
     expect(
-      tester.getRect(upload).left,
-      greaterThanOrEqualTo(tester.getRect(paste).right),
+      tester.getRect(paste).left,
+      greaterThanOrEqualTo(tester.getRect(upload).right),
     );
     final keycap = find
         .ancestor(of: upload, matching: find.byType(Container))

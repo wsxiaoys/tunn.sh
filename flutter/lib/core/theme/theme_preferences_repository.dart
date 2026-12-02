@@ -167,10 +167,20 @@ class ThemePreferencesRepository {
         final height = rawHeight is num
             ? clampTerminalKeyboardRowHeight(rawHeight.toDouble())
             : terminalKeyboardRowHeightDefault;
-        // A single row saved as exactly the previous shipped default was never
-        // customised: load the current (slimmer) default instead of carrying
-        // the old strip forward minus the keys that no longer exist.
-        if (decoded.length == 1 && _isPreviousDefault(rawItems)) {
+        // A single row saved as exactly a shipped default was never
+        // customised: load the current (slimmer, Upload-before-Paste) default
+        // instead of carrying the old strip forward minus the keys that no
+        // longer exist. Both the retired 26-key strip and the current strip in
+        // its pre-swap order count as "never customised".
+        if (decoded.length == 1 &&
+            (_isShippedDefault(
+                  rawItems,
+                  previousDefaultTerminalKeyboardActionNames,
+                ) ||
+                _isShippedDefault(
+                  rawItems,
+                  preSwapDefaultTerminalKeyboardActionNames,
+                ))) {
           return [
             TerminalKeyboardRow(
               items: defaultTerminalKeyboardItems,
@@ -209,17 +219,17 @@ class ThemePreferencesRepository {
     }
   }
 
-  /// Whether [rawItems] is the previous shipped default layout, saved
-  /// untouched: every entry a built-in, in exactly that order.
-  bool _isPreviousDefault(List<Object?> rawItems) {
-    if (rawItems.length != previousDefaultTerminalKeyboardActionNames.length) {
+  /// Whether [rawItems] is a shipped default layout, saved untouched: every
+  /// entry a built-in, in exactly the order of [names].
+  bool _isShippedDefault(List<Object?> rawItems, List<String> names) {
+    if (rawItems.length != names.length) {
       return false;
     }
     for (var i = 0; i < rawItems.length; i++) {
       final raw = rawItems[i];
       if (raw is! Map ||
           raw['kind'] != TerminalKeyboardItemKind.builtIn.name ||
-          raw['action'] != previousDefaultTerminalKeyboardActionNames[i]) {
+          raw['action'] != names[i]) {
         return false;
       }
     }
