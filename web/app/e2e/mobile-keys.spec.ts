@@ -1,9 +1,9 @@
-import { type ChildProcess, execFileSync, spawn } from "node:child_process";
+import { type ChildProcess, execFileSync } from "node:child_process";
 import { mkdirSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
-import { createInterface } from "node:readline";
 import { devices, expect, type Page, test } from "@playwright/test";
+import { startHarness } from "./harness";
 
 // iOS: install before pairing. Touch screens: the header, key bar, sticky modifiers, input line and
 // swipe-to-wheel, on an emulated phone against a real relay and node.
@@ -45,16 +45,7 @@ writeFileSync(join(home, "proj/notes.txt"), "scratch\n"); // untracked
 test.use({ ...devices["iPhone 13"], browserName: "chromium" });
 
 test.beforeAll(async () => {
-  harness = spawn("go", ["run", "./e2e/webharness", "--app-url", "http://localhost:5173"], {
-    cwd: new URL("../../..", import.meta.url).pathname,
-    stdio: ["ignore", "pipe", "inherit"],
-    env: { ...process.env, HOME: home, XDG_CACHE_HOME: join(home, ".cache") },
-  });
-  const lines = createInterface({ input: harness.stdout! });
-  info = await new Promise((resolve, reject) => {
-    lines.once("line", (l) => resolve(JSON.parse(l)));
-    harness.once("exit", (c) => reject(new Error(`webharness exited ${c}`)));
-  });
+  ({ harness, info } = await startHarness({ ...process.env, HOME: home, XDG_CACHE_HOME: join(home, ".cache") }));
 });
 
 test.afterAll(() => {

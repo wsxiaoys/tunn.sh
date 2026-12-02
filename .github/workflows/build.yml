@@ -54,8 +54,25 @@ jobs:
       - run: npm ci
       - run: npm run build
       - run: npx vitest run
-      - run: npx playwright install --with-deps chromium
+      # Build the e2e harness once, on the warm Go cache, so the specs' beforeAll
+      # spawns a ready binary (WEBHARNESS_BIN) instead of compiling Go on a cold
+      # cache inside a 90 s hook.
+      - name: build e2e webharness
+        working-directory: ${{ github.workspace }}
+        run: go build -o /tmp/webharness ./e2e/webharness
+      # A transient apt/CDN timeout must not fail the job.
+      - name: install chromium
+        run: |
+          ok=
+          for i in 1 2 3; do
+            if npx playwright install --with-deps chromium; then ok=1; break; fi
+            echo "playwright install attempt $i failed; retrying in 15s" >&2
+            sleep 15
+          done
+          [ -n "$ok" ]
       - run: npx playwright test
+        env:
+          WEBHARNESS_BIN: /tmp/webharness
       - name: yamux interop (browser lib ↔ hashicorp/yamux)
         working-directory: e2e/yamuxconformance
         run: npm ci && node run.mjs
