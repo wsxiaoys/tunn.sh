@@ -27,6 +27,10 @@ ssh tunn.sh ssh-config | sh
 ssh tunn.sh+<node>
 ```
 
+## Documentation
+
+- [Open a room node's web app](docs/web.md)
+
 ## How It Works
 
 `tunn dial` runs as the `ProxyCommand` behind a managed `ssh` config block. On
