@@ -79,44 +79,6 @@ void main() {
       ]);
     });
 
-    test(
-      'an untouched pre-swap default loads with Upload left of Paste',
-      () async {
-        final storage = MemoryKvStore();
-        await storage.write(
-          'tunn.terminal_keyboard_rows.v1',
-          jsonEncode([
-            {
-              'height': 58.0,
-              'items': [
-                for (final name in preSwapDefaultTerminalKeyboardActionNames)
-                  {'id': 'builtIn:$name', 'kind': 'builtIn', 'action': name},
-              ],
-            },
-          ]),
-        );
-
-        final preferences = await ThemePreferencesRepository(storage).load();
-
-        // The pre-swap default was the current strip with the two app keys
-        // swapped, so it is "never customised" too: it loads as the new default
-        // (with the saved row height preserved), not in its own saved order.
-        expect(preferences.terminalKeyboardRows, [
-          const TerminalKeyboardRow(
-            items: defaultTerminalKeyboardItems,
-            height: 58.0,
-          ),
-        ]);
-        final actions = preferences.terminalKeyboardRows.first.items
-            .map((item) => item.action)
-            .toList();
-        expect(
-          actions.indexOf(TerminalKeyboardAction.upload),
-          lessThan(actions.indexOf(TerminalKeyboardAction.paste)),
-        );
-      },
-    );
-
     test('drops the retired app-tool keys but keeps Upload', () async {
       final storage = MemoryKvStore();
       await storage.write(

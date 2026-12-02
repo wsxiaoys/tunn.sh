@@ -239,34 +239,6 @@ const previousDefaultTerminalKeyboardActionNames = [
   'arrowRight',
 ];
 
-/// The current shipped default strip as it stood *before* the Upload / Paste
-/// swap, by action name, in its saved order — the same 20 built-ins with Paste
-/// ahead of Upload. A saved single row that is exactly this list was never
-/// customised either, so it loads as the new default (Upload, then Paste)
-/// instead of carrying the old order forward.
-const preSwapDefaultTerminalKeyboardActionNames = [
-  'escape',
-  'tab',
-  'controlC',
-  'control',
-  'alt',
-  'paste',
-  'upload',
-  'home',
-  'end',
-  'pageUp',
-  'pageDown',
-  'functionKeys',
-  'pipe',
-  'slash',
-  'dash',
-  'colon',
-  'arrowUp',
-  'arrowDown',
-  'arrowLeft',
-  'arrowRight',
-];
-
 const preTrackingTerminalKeyboardActionNames = <String>{
   'escape',
   'control',
