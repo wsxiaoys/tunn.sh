@@ -495,6 +495,37 @@ func TestOrchestrateMeasuresFastRouteBeforeSlowConnectSettles(t *testing.T) {
 	}
 }
 
+// TestPingRung3SurvivesLongMeasureWaitBehindOtherRoute reproduces `--count 32`
+// (or `--bw`) where relay grabs measureMu first and holds it longer than the
+// node's directPrefaceTimeout (5s). Because dialCandidate sends a zero-byte
+// diag warmup ping on Rung-3 connect, the node's AcceptStream completes and
+// hands the stream to diag.Serve immediately, so waiting on measureMu no longer
+// kills direct-wan with Application error 0x0.
+func TestPingRung3SurvivesLongMeasureWaitBehindOtherRoute(t *testing.T) {
+	const (
+		acceptTimeout = 150 * time.Millisecond
+		measureWait   = 350 * time.Millisecond
+	)
+	key := testHostKey(t)
+	pub := key.Public().(ed25519.PublicKey)
+	sim := startSimV3(t, key, "warmup-tok", true, 0, acceptTimeout, echoBackend, func(c net.Conn) { _ = diag.Serve(c) })
+
+	p := newTestPinger(t, &fakePingTransport{})
+	tlsx := pinTLSDirectCached(pub, "warmup-tok", proto.DirectFlagDiag, nil)
+	start := time.Now()
+	live, err := p.openDirect(context.Background(), []proto.Candidate{{Type: "host", Host: "127.0.0.1", Port: sim.port}}, "warmup-tok", tlsx, 2*time.Second)
+	if err != nil {
+		t.Fatalf("openDirect: %v", err)
+	}
+	// Simulate another route (e.g. relay with --count 32) holding measureMu
+	// longer than the node's AcceptStream timeout before direct-wan is measured.
+	time.Sleep(measureWait)
+	res := p.measure(connectedAttempt(RouteResult{Route: RouteWAN}, live, "127.0.0.1", start))
+	if res.Status != StatusOK || res.Count != 1 {
+		t.Fatalf("direct-wan after %s wait = %+v; want status=%s count=1", measureWait, res, StatusOK)
+	}
+}
+
 // ── the runner: old node and resolve failure ─────────────────────────────────
 
 func TestPingOldNodeAllRoutesUnsupported(t *testing.T) {

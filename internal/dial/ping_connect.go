@@ -299,8 +299,8 @@ func (p *pinger) dialCandidate(ctx context.Context, c proto.Candidate, token str
 	if directRung3(qconn, tlsx) {
 		// Rung 3: the TLS handshake carried the token and DirectFlagDiag, so
 		// the node already routed the stream to its diagnostic handler; open it
-		// and hand it back with no preface and no ack. A rejected 0-RTT attempt
-		// falls back to the 1-RTT connection (see openDirectRung3).
+		// with no preface. A rejected 0-RTT attempt falls back to the 1-RTT
+		// connection (see openDirectRung3).
 		var pipe *quicPipe
 		qconn, pipe, err = openDirectRung3(ctx, qconn, allow0RTT && tlsx.ClientSessionCache != nil)
 		if err != nil {
@@ -308,11 +308,28 @@ func (p *pinger) dialCandidate(ctx context.Context, c proto.Candidate, token str
 			_ = qconn.CloseWithError(0, "")
 			return nil, err
 		}
-		if !stopCancel() {
+		stopCancel()
+		stopPipe := context.AfterFunc(ctx, func() { _ = pipe.Close() })
+		// QUIC OpenStreamSync is local: no STREAM frame goes on the wire until
+		// the first write. Send a zero-byte diag ping now so the node's
+		// AcceptStream(directPrefaceTimeout) completes and enters diag.Serve
+		// immediately — otherwise waiting on measureMu behind a long relay run
+		// (e.g. --count 32 or --bw) lets AcceptStream time out with
+		// Application error 0x0. The round-trip also verifies a 0-RTT
+		// candidate is actually reachable before reporting connect_ms.
+		dc := diag.NewConn(pipe)
+		_ = pipe.SetDeadline(time.Now().Add(prefaceTimeout))
+		if _, err := dc.Ping(nil); err != nil {
+			stopPipe()
+			_ = pipe.Close()
+			return nil, err
+		}
+		_ = pipe.SetDeadline(time.Time{})
+		if !stopPipe() {
 			_ = pipe.Close()
 			return nil, ctx.Err()
 		}
-		return &liveDiag{c: diag.NewConn(pipe), cand: host, close: pipe.Close, deadline: pipe.SetDeadline}, nil
+		return &liveDiag{c: dc, cand: host, close: pipe.Close, deadline: pipe.SetDeadline}, nil
 	}
 	st, err := qconn.OpenStreamSync(ctx)
 	if err != nil {
