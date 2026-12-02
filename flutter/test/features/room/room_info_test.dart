@@ -1,3 +1,5 @@
+import 'dart:convert';
+
 import 'package:conduit/features/room/domain/room_info.dart';
 import 'package:flutter_test/flutter_test.dart';
 
@@ -67,6 +69,85 @@ void main() {
         () => RoomInfo.fromJson(const {'self': 'me'}),
         throwsA(isA<FormatException>()),
       );
+    });
+  });
+
+  group('RoomInfo.toJson', () {
+    test('round-trips every RoomInfo and RoomNode field', () {
+      const original = RoomInfo(
+        room: 'ab12',
+        self: 'meng',
+        admin: true,
+        nodes: [
+          RoomNode(
+            name: 'laptop',
+            online: true,
+            platform: 'darwin/arm64',
+            note: 'my laptop',
+            hostKey: 'ssh-ed25519 AAAAC3 test',
+            reachable: false,
+            uploads: '/Users/meng/.local/share/tunn.sh/uploads',
+            shell: 'tmux new -A -s tunn',
+          ),
+          RoomNode(name: 'gpu', online: false),
+        ],
+      );
+
+      // Through a real JSON string, as the cache stores it.
+      final decoded =
+          jsonDecode(jsonEncode(original.toJson())) as Map<String, Object?>;
+      final copy = RoomInfo.fromJson(decoded);
+
+      expect(copy.room, 'ab12');
+      expect(copy.self, 'meng');
+      expect(copy.admin, isTrue);
+      expect(copy.nodes, hasLength(2));
+      final laptop = copy.nodes.first;
+      expect(laptop.name, 'laptop');
+      expect(laptop.online, isTrue);
+      expect(laptop.platform, 'darwin/arm64');
+      expect(laptop.note, 'my laptop');
+      expect(laptop.hostKey, 'ssh-ed25519 AAAAC3 test');
+      expect(laptop.reachable, isFalse);
+      expect(laptop.uploads, '/Users/meng/.local/share/tunn.sh/uploads');
+      expect(laptop.shell, 'tmux new -A -s tunn');
+      final gpu = copy.nodes.last;
+      expect(gpu.name, 'gpu');
+      expect(gpu.online, isFalse);
+      expect(gpu.reachable, isTrue);
+      expect(gpu.platform, isEmpty);
+    });
+
+    test('uses the relay wire keys', () {
+      final room = RoomInfo.tryParse(_roomLine)!;
+
+      expect(room.toJson(), {
+        'room': 'ab12',
+        'self': 'meng',
+        'admin': true,
+        'nodes': [
+          {
+            'name': 'laptop',
+            'online': true,
+            'platform': 'darwin/arm64',
+            'note': 'my laptop',
+            'host_key': 'ssh-ed25519 AAAAC3 test',
+            'reachable': true,
+            'uploads': '/Users/meng/.local/share/tunn.sh/uploads',
+            'shell': 'herdr',
+          },
+          {
+            'name': 'gpu',
+            'online': false,
+            'platform': '',
+            'note': 'build box',
+            'host_key': '',
+            'reachable': true,
+            'uploads': '',
+            'shell': '',
+          },
+        ],
+      });
     });
   });
 }

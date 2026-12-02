@@ -1,4 +1,5 @@
 import 'package:conduit/features/room/domain/room_identity.dart';
+import 'package:conduit/features/room/domain/room_info.dart';
 
 /// Persistence for the room client's identity and relay address, both held in
 /// the device's secure storage.
@@ -28,4 +29,12 @@ abstract interface class RoomRepository {
   Future<bool?> loadPaired();
 
   Future<void> savePaired(bool paired);
+
+  /// The last room the relay reported, cached so a cold launch can render the
+  /// room immediately while it is re-fetched. Null when nothing is cached (or
+  /// the cache is unreadable).
+  Future<RoomInfo?> loadCachedRoom();
+
+  /// Caches [room] as the last-known room; null clears the cache.
+  Future<void> saveCachedRoom(RoomInfo? room);
 }

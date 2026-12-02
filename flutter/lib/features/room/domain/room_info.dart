@@ -63,6 +63,15 @@ class RoomInfo {
     );
   }
 
+  /// The inverse of [RoomInfo.fromJson], using the relay's own keys, so the
+  /// last-known room can be cached locally and re-read on the next launch.
+  Map<String, Object?> toJson() => {
+    'room': room,
+    'self': self,
+    'admin': admin,
+    'nodes': [for (final node in nodes) node.toJson()],
+  };
+
   static Map<String, Object?>? _tryDecodeObject(String line) {
     try {
       final decoded = jsonDecode(line);
@@ -123,4 +132,16 @@ class RoomNode {
       shell: json['shell'] as String? ?? '',
     );
   }
+
+  /// The inverse of [RoomNode.fromJson], using the relay's own keys.
+  Map<String, Object?> toJson() => {
+    'name': name,
+    'online': online,
+    'platform': platform,
+    'note': note,
+    'host_key': hostKey,
+    'reachable': reachable,
+    'uploads': uploads,
+    'shell': shell,
+  };
 }
