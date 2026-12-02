@@ -34,9 +34,14 @@ const (
 	punchTokenTTL = 15 * time.Second
 	// punchTokenMax bounds a recorded token and a token presented on the wire.
 	punchTokenMax = proto.MaxPunchToken
-	// punchSprayInterval and punchSprayDuration pace the node's probe spray at
-	// the caller's candidates: every 100ms for ~1.5s, stopping early once a
-	// probe is answered or the QUIC session lands.
+	// punchSprayInitial and punchSprayInterval pace the node's probe spray at
+	// the caller's candidates: the first retry follows after punchSprayInitial
+	// (25ms), then the interval doubles (50ms), then it caps at
+	// punchSprayInterval (100ms) for the rest of the ~1.5s window, stopping
+	// early once a probe is answered or the QUIC session lands. The short first
+	// retry recovers a first-packet NAT race in 25ms instead of paying a full
+	// 100ms.
+	punchSprayInitial  = 25 * time.Millisecond
 	punchSprayInterval = 100 * time.Millisecond
 	punchSprayDuration = 1500 * time.Millisecond
 	// punchProbeMax bounds a received probe datagram (magic + version + kind +

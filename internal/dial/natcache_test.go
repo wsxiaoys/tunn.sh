@@ -7,6 +7,8 @@ import (
 	"net/netip"
 	"os"
 	"path/filepath"
+	"strconv"
+	"strings"
 	"sync/atomic"
 	"testing"
 	"time"
@@ -81,22 +83,18 @@ func newCountingStun(t *testing.T, port int, silent bool) *countingStun {
 
 // natKey computes the cache key gatherStun uses for a (primary, secondary) STUN
 // pair on the current host, so a test can seed the cache exactly where
-// gatherStun will look. secondary may be "" or "off" for "no secondary".
+// gatherStun will look. It keys on the normalized *raw* server strings (no DNS
+// resolution), exactly as gatherStun does; secondary may be "" or "off" for
+// "no secondary".
 func natKey(t *testing.T, primary, secondary string) string {
 	t.Helper()
-	p, err := net.ResolveUDPAddr("udp", primary)
-	if err != nil {
-		t.Fatal(err)
-	}
-	sec := ""
-	if secondary != "" && secondary != "off" {
-		s, err := net.ResolveUDPAddr("udp", secondary)
-		if err != nil {
-			t.Fatal(err)
+	norm := func(s string) string {
+		if s == "" || s == "off" {
+			return ""
 		}
-		sec = s.String()
+		return strings.ToLower(strings.TrimSpace(s))
 	}
-	return natCacheKey(ifaceFingerprint(), p.String(), sec)
+	return natCacheKey(ifaceFingerprint(), norm(primary), norm(secondary))
 }
 
 // seedNatCache writes entries to the cache file at path.
@@ -246,6 +244,61 @@ func TestNATCachePrimaryOnlySkipsBlackholedSecondary(t *testing.T) {
 	}
 	if n := blackhole.reqs.Load(); n != 0 {
 		t.Fatalf("blackholed secondary STUN requests = %d; want 0 (primary_only hit skips it)", n)
+	}
+}
+
+// A cached cone hit keys on the *raw hostname* of the secondary: gatherStun
+// never resolves (or contacts) that secondary and still returns the primary's
+// fresh srflx. The old behaviour resolved both servers before the cache lookup
+// and keyed on the resolved address, so a hostname/Anycast secondary whose
+// resolved IP differs from the raw string would miss the cache and stall on the
+// secondary's DNS — here the seeded key uses the hostname form, which only
+// matches if the normalized raw string is the key.
+func TestNATCacheConeHitHostnameSecondaryNotResolved(t *testing.T) {
+	t.Setenv("TUNN_NAT_CACHE", "1")
+	path := filepath.Join(t.TempDir(), "nat.json")
+	primary := startCountingStun(t, 0)
+	secondary := startCountingStun(t, 0)
+	// A hostname (not a literal IP) that resolves to the counting server via
+	// the hosts file: were the secondary resolved and contacted, its request
+	// counter would prove it.
+	secHost := net.JoinHostPort("localhost", strconv.Itoa(secondary.addr.Port))
+	seedNatCache(t, path, map[string]natCacheEntry{
+		natKey(t, primary.addr.String(), secHost): {Class: natCacheCone, UpdatedAt: time.Now().UnixNano()},
+	})
+	r := newCacheRunner(t, path, primary.addr.String(), secHost)
+
+	srflx, symmetric := gatherNow(t, r)
+	if symmetric || srflx == nil || srflx.Type != "srflx" {
+		t.Fatalf("gatherStun = (%+v, %v); want a fresh srflx from the primary", srflx, symmetric)
+	}
+	if primary.reqs.Load() == 0 {
+		t.Fatal("primary was not queried; a cone hit must still fetch the fresh mapping")
+	}
+	if n := secondary.reqs.Load(); n != 0 {
+		t.Fatalf("secondary STUN requests = %d; want 0 (cone hit never resolves or contacts it)", n)
+	}
+}
+
+// A cone hit with an unresolvable secondary hostname still yields the primary's
+// srflx: the secondary's DNS is never on the critical path, so a poisoned or
+// NXDOMAIN secondary cannot fail the gather.
+func TestNATCacheConeHitUnresolvableSecondary(t *testing.T) {
+	t.Setenv("TUNN_NAT_CACHE", "1")
+	path := filepath.Join(t.TempDir(), "nat.json")
+	primary := startCountingStun(t, 0)
+	const sec = "stun-secondary.invalid:3478"
+	seedNatCache(t, path, map[string]natCacheEntry{
+		natKey(t, primary.addr.String(), sec): {Class: natCacheCone, UpdatedAt: time.Now().UnixNano()},
+	})
+	r := newCacheRunner(t, path, primary.addr.String(), sec)
+
+	srflx, symmetric := gatherNow(t, r)
+	if symmetric || srflx == nil {
+		t.Fatalf("gatherStun = (%+v, %v); want a srflx despite the unresolvable secondary", srflx, symmetric)
+	}
+	if n := primary.reqs.Load(); n == 0 {
+		t.Fatal("primary was not queried")
 	}
 }
 

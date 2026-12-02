@@ -365,7 +365,7 @@ func (d *directLink) dialRelay(ctrl proto.RelayControl) {
 	// Spray the token at R's srflx candidates so R's NAT pinhole opens toward
 	// this node; best effort and bounded.
 	if srflx := filterSrflx(cands); len(srflx) > 0 {
-		go d.spray(ctrl.Token, srflx)
+		d.startSpray(ctrl.Token, srflx)
 	}
 
 	type winner struct {
