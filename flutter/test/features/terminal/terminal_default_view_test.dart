@@ -5,10 +5,12 @@ import 'package:conduit/core/theme/app_palette.dart';
 import 'package:conduit/core/theme/terminal_appearance.dart';
 import 'package:conduit/core/theme/theme_controller.dart';
 import 'package:conduit/core/theme/theme_preferences_repository.dart';
+import 'package:conduit/features/room/domain/room_target.dart';
 import 'package:conduit/features/sftp/domain/sftp_session.dart';
 import 'package:conduit/features/terminal/domain/conversation.dart';
 import 'package:conduit/features/terminal/domain/node_status.dart';
 import 'package:conduit/features/terminal/domain/ssh_session_aux.dart';
+import 'package:conduit/features/terminal/domain/ssh_terminal_repository.dart';
 import 'package:conduit/features/terminal/domain/ssh_terminal_session.dart';
 import 'package:conduit/features/terminal/domain/term_state.dart';
 import 'package:conduit/features/terminal/domain/tunn_dial.dart';
@@ -44,10 +46,11 @@ void main() {
     DefaultView defaultView = DefaultView.chat,
     Duration openingViewTimeout = const Duration(milliseconds: 400),
     Duration statePollInterval = const Duration(seconds: 3),
+    Duration connectDelay = Duration.zero,
   }) {
     return TerminalSessionController(
       host: buildHost('open'),
-      repository: ImmediateTerminalRepository(session),
+      repository: _DelayedTerminalRepository(session, connectDelay),
       defaultView: defaultView,
       openingViewTimeout: openingViewTimeout,
       statePollInterval: statePollInterval,
@@ -189,19 +192,63 @@ void main() {
       expect(controller.isOpeningViewPending, isFalse);
       expect(controller.isChatView, isFalse);
     });
+
+    test('a connect slower than the timeout still opens in Chat', () async {
+      final session = _HarnessSession()..harness = 'pi';
+      final controller = controllerFor(
+        session,
+        openingViewTimeout: const Duration(milliseconds: 30),
+        connectDelay: const Duration(milliseconds: 80),
+      );
+      addTearDown(controller.dispose);
+
+      final connecting = controller.connect();
+      // The handshake outlasts the (previously pre-armed) timeout: the opening
+      // view must stay undecided, because the timeout is now armed only once
+      // the connect succeeds — an early fire would settle on the terminal with
+      // no harness yet known.
+      await Future<void>.delayed(const Duration(milliseconds: 60));
+      expect(controller.isOpeningViewPending, isTrue);
+
+      await connecting;
+      await settle();
+      expect(controller.activeHarness, 'pi');
+      expect(controller.isOpeningViewPending, isFalse);
+      expect(controller.isChatView, isTrue);
+    });
+
+    test('the Terminal preference settles on connect, not on the timeout', () async {
+      final session = _HarnessSession()
+        ..harness = 'claude'
+        ..holdState = true;
+      final controller = controllerFor(
+        session,
+        defaultView: DefaultView.terminal,
+        openingViewTimeout: const Duration(seconds: 30),
+      );
+      addTearDown(controller.dispose);
+
+      await controller.connect();
+      // No harness check is needed to open in Terminal, so the loading state
+      // clears the moment the connect lands even though the held state never
+      // arrives and the timeout is still far away.
+      expect(controller.isOpeningViewPending, isFalse);
+      expect(controller.isChatView, isFalse);
+    });
   });
 
   group('opening view in the terminal page', () {
     Future<TerminalWorkspaceController> pumpPage(
       WidgetTester tester,
       _HarnessSession session,
-      ThemeController themeController,
-    ) async {
+      ThemeController themeController, {
+      Duration connectDelay = Duration.zero,
+    }) async {
       tester.view.physicalSize = const Size(390 * 3, 844 * 3);
       tester.view.devicePixelRatio = 3.0;
       addTearDown(tester.view.reset);
       final workspace = TerminalWorkspaceController(
-        ImmediateTerminalRepository(session),
+        _DelayedTerminalRepository(session, connectDelay),
       );
       addTearDown(workspace.dispose);
       workspace.open(buildHost('gate'));
@@ -277,7 +324,55 @@ void main() {
       expect(find.byType(TerminalConversationView), findsNothing);
       expect(find.byType(TerminalSurface), findsOneWidget);
     });
+
+    testWidgets('the loading state covers a slow connect with no flash', (
+      tester,
+    ) async {
+      final session = _HarnessSession()..harness = 'pi';
+      final themeController = await loadedTheme(DefaultView.chat);
+      await pumpPage(
+        tester,
+        session,
+        themeController,
+        connectDelay: const Duration(milliseconds: 600),
+      );
+      await tester.pump(const Duration(milliseconds: 500));
+
+      // The SSH handshake is still in flight and already past the old 400 ms
+      // pre-connect window: the spinner covers the surface, never a blank
+      // terminal.
+      expect(find.byKey(terminalOpeningViewKey), findsOneWidget);
+      expect(find.byType(TerminalConversationView), findsNothing);
+
+      // Once the connect lands and the first state arrives, chat-first takes
+      // over without ever flashing the terminal.
+      await tester.pump(const Duration(milliseconds: 300));
+      await tester.pump();
+      expect(find.byKey(terminalOpeningViewKey), findsNothing);
+      expect(find.byType(TerminalConversationView), findsOneWidget);
+    });
   });
+}
+
+/// A repository that hands back [session] only after [delay], so a test can
+/// make the SSH handshake outlast the opening-view timeout.
+class _DelayedTerminalRepository implements SshTerminalRepository {
+  _DelayedTerminalRepository(this.session, this.delay);
+
+  final SshTerminalSession session;
+  final Duration delay;
+
+  @override
+  Future<SshTerminalSession> connect(
+    RoomTarget host, {
+    required int columns,
+    required int rows,
+  }) async {
+    if (delay > Duration.zero) {
+      await Future<void>.delayed(delay);
+    }
+    return session;
+  }
 }
 
 /// A connected session exposing [SshSessionAux] whose reported harness the test
