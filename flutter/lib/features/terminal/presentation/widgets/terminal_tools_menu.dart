@@ -7,28 +7,23 @@ const terminalToolsMenuKey = Key('terminalToolsMenu');
 
 /// The app-level tools that used to ride the keyboard strip as keys, gathered
 /// into one compact menu so the key bar holds terminal keys only.
-enum TerminalTool { snippets, upload, fullscreen }
+enum TerminalTool { snippets, upload }
 
-/// A `⋯` menu with the terminal's app-level tools: insert a snippet, upload a
-/// file, and enter / leave fullscreen. A tool whose callback is null is left
-/// out (no upload target, for instance).
+/// A `⋯` menu with the terminal's app-level tools: insert a snippet and upload
+/// a file. A tool whose callback is null is left out (no upload target, for
+/// instance).
 class TerminalToolsMenu extends StatelessWidget {
   const TerminalToolsMenu({
     required this.palette,
     required this.brightness,
-    required this.fullscreen,
-    required this.onToggleFullscreen,
     required this.snippets,
     required this.onSendSnippet,
     this.onUpload,
-    this.color,
     super.key,
   });
 
   final AppPalette palette;
   final Brightness brightness;
-  final bool fullscreen;
-  final VoidCallback onToggleFullscreen;
 
   /// The saved snippets; the Snippets entry opens a picker over them.
   final List<TerminalSnippet> snippets;
@@ -37,9 +32,6 @@ class TerminalToolsMenu extends StatelessWidget {
   /// Opens the upload sheet; null hides the entry.
   final VoidCallback? onUpload;
 
-  /// The glyph colour; defaults to the palette foreground.
-  final Color? color;
-
   @override
   Widget build(BuildContext context) {
     return PopupMenuButton<TerminalTool>(
@@ -47,7 +39,7 @@ class TerminalToolsMenu extends StatelessWidget {
       tooltip: 'Tools',
       icon: Icon(
         Icons.more_horiz_rounded,
-        color: color ?? palette.foregroundFor(brightness),
+        color: palette.foregroundFor(brightness),
       ),
       padding: EdgeInsets.zero,
       constraints: const BoxConstraints(minWidth: 180),
@@ -57,8 +49,6 @@ class TerminalToolsMenu extends StatelessWidget {
             _pickSnippet(context);
           case TerminalTool.upload:
             onUpload?.call();
-          case TerminalTool.fullscreen:
-            onToggleFullscreen();
         }
       },
       itemBuilder: (context) => [
@@ -71,15 +61,6 @@ class TerminalToolsMenu extends StatelessWidget {
             value: TerminalTool.upload,
             child: _ToolRow(icon: Icons.upload_file_rounded, label: 'Upload'),
           ),
-        PopupMenuItem(
-          value: TerminalTool.fullscreen,
-          child: _ToolRow(
-            icon: fullscreen
-                ? Icons.fullscreen_exit_rounded
-                : Icons.fullscreen_rounded,
-            label: fullscreen ? 'Exit fullscreen' : 'Fullscreen',
-          ),
-        ),
       ],
     );
   }

@@ -24,7 +24,6 @@ void main() {
           palette: AppPalette.catppuccin,
           brightness: Brightness.dark,
           rows: rows,
-          fullscreen: false,
         ),
       ),
     );

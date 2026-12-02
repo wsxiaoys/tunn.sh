@@ -35,7 +35,7 @@ class TerminalHeader extends StatelessWidget {
   /// the previous / next tab. Null disables both.
   final VoidCallback? onOpenTabs;
 
-  /// The app-level tools menu (snippets, upload, fullscreen), shown last.
+  /// The app-level tools menu (snippets, upload), shown last.
   final Widget? tools;
 
   /// Whether the Input line (soft-keyboard-free compose field) is active; the

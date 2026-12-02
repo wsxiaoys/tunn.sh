@@ -140,7 +140,6 @@ void main() {
                   ],
                 ),
               ],
-              fullscreen: false,
             ),
           ),
         ),
@@ -218,7 +217,6 @@ void main() {
                   ],
                 ),
               ],
-              fullscreen: false,
             ),
           ),
         ),
@@ -276,7 +274,6 @@ void main() {
                   ],
                 ),
               ],
-              fullscreen: false,
             ),
           ),
         ),
@@ -333,7 +330,6 @@ void main() {
                   ],
                 ),
               ],
-              fullscreen: false,
             ),
           ),
         ),
@@ -357,8 +353,6 @@ void main() {
                 TerminalToolsMenu(
                   palette: AppPalette.catppuccin,
                   brightness: Brightness.dark,
-                  fullscreen: false,
-                  onToggleFullscreen: () {},
                   snippets: const [
                     TerminalSnippet(
                       id: 'global-snippet',
@@ -379,7 +373,7 @@ void main() {
       await tester.pumpAndSettle();
       // No upload callback: the entry is left out.
       expect(find.text('Upload'), findsNothing);
-      expect(find.text('Fullscreen'), findsOneWidget);
+      expect(find.text('Fullscreen'), findsNothing);
       await tester.tap(find.text('Snippets'));
       await tester.pumpAndSettle();
       await tester.tap(find.text('Global ls'));
@@ -387,8 +381,9 @@ void main() {
       expect(sent.map((snippet) => snippet.text), ['ls -la']);
     });
 
-    testWidgets('the tools menu toggles fullscreen', (tester) async {
-      var toggled = 0;
+    testWidgets('the tools menu shows Upload when an upload callback is set', (
+      tester,
+    ) async {
       await tester.pumpWidget(
         MaterialApp(
           home: Scaffold(
@@ -397,8 +392,6 @@ void main() {
                 TerminalToolsMenu(
                   palette: AppPalette.catppuccin,
                   brightness: Brightness.dark,
-                  fullscreen: true,
-                  onToggleFullscreen: () => toggled += 1,
                   snippets: const [],
                   onSendSnippet: (_) {},
                   onUpload: () {},
@@ -412,9 +405,7 @@ void main() {
       await tester.tap(find.byKey(terminalToolsMenuKey));
       await tester.pumpAndSettle();
       expect(find.text('Upload'), findsOneWidget);
-      await tester.tap(find.text('Exit fullscreen'));
-      await tester.pumpAndSettle();
-      expect(toggled, 1);
+      expect(find.text('Fullscreen'), findsNothing);
     });
 
     test('keyboard input clears toggled row modifiers after one key', () {
