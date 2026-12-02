@@ -325,6 +325,10 @@ class Buffer {
     _savedCursorStyle.foreground = terminal.cursor.foreground;
     _savedCursorStyle.background = terminal.cursor.background;
     _savedCursorStyle.attrs = terminal.cursor.attrs;
+    // The OSC 8 hyperlink is part of the current style too, so a program that
+    // saves inside a link and restores after closing it keeps writing link
+    // cells (see CellAttr.linkShift).
+    _savedCursorStyle.link = terminal.cursor.link;
     charset.save();
   }
 
@@ -335,6 +339,7 @@ class Buffer {
     terminal.cursor.foreground = _savedCursorStyle.foreground;
     terminal.cursor.background = _savedCursorStyle.background;
     terminal.cursor.attrs = _savedCursorStyle.attrs;
+    terminal.cursor.link = _savedCursorStyle.link;
     charset.restore();
   }
 
