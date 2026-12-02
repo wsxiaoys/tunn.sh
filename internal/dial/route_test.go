@@ -3,6 +3,7 @@ package dial
 import (
 	"context"
 	"crypto/ed25519"
+	"io"
 	"net"
 	"testing"
 	"time"
@@ -162,4 +163,77 @@ func TestOnRouteFlipsOnBackgroundUpgrade(t *testing.T) {
 			t.Fatal("OnRoute never reported the upgraded direct route")
 		}
 	}
+}
+
+// TestOnRoutePeerRelayInitialZeroAndLiveRTT proves that a peer-relay race
+// winner does NOT report the caller ↔ R DirectAck time as Route.RTT (it emits
+// 0 initially, like central relay), and that once pipeResume runs OPEN → OK
+// against the target, OnRoute receives the true end-to-end RTT including the
+// R ↔ target hop.
+func TestOnRoutePeerRelayInitialZeroAndLiveRTT(t *testing.T) {
+	mgr := resume.NewManager(resume.ServerDefaults())
+	defer mgr.Close()
+	echoAndOwn(mgr, "")
+
+	const targetHopDelay = 45 * time.Millisecond
+	prNode := startTestNode(t, testHostKey(t), "tok", func(c net.Conn) {
+		_ = mgr.Serve(&slowConn{Conn: c, d: targetHopDelay})
+	})
+	off := proto.RelayOffer{
+		Name:       "near-r",
+		HostKey:    prNode.hostKeyLine,
+		Candidates: []proto.Candidate{{Type: "host", Host: "127.0.0.1", Port: prNode.port}},
+		Token:      "tok",
+	}
+	tr := &prTransport{resp: proto.RelayResp{OK: true, Relays: []proto.RelayOffer{off}}}
+
+	routes := make(chan Route, 8)
+	stdinR, stdinW := io.Pipe()
+	defer stdinW.Close()
+	r := newPeerRelayRunner(t, Config{
+		Target: "x", HeadStart: 20 * time.Millisecond, PeerRelayWindow: 2 * time.Second,
+		Stdin:   stdinR,
+		Stdout:  io.Discard,
+		OnRoute: func(rt Route) { routes <- rt },
+	}, tr)
+	r.cfg.startRelayFn = func(context.Context, chan<- *winner) {}
+	t.Setenv("TUNN_UPGRADE", "false")
+
+	ctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
+	defer cancel()
+	w, err := r.race(ctx, peer{})
+	if err != nil {
+		t.Fatalf("race: %v", err)
+	}
+	// Initial race report for peer-relay must have RTT == 0 (never caller ↔ R).
+	select {
+	case rt := <-routes:
+		if rt.Kind != "peer-relay" {
+			t.Fatalf("initial OnRoute kind = %q, want peer-relay", rt.Kind)
+		}
+		if rt.RTT != 0 {
+			t.Fatalf("initial peer-relay OnRoute RTT = %s, want 0 (must not report caller↔R)", rt.RTT)
+		}
+	case <-time.After(2 * time.Second):
+		t.Fatal("OnRoute never reported initial peer-relay winner")
+	}
+
+	// Running pipeResume performs OPEN → OK end-to-end and must publish the
+	// real end-to-end RTT (>= targetHopDelay) via OnRoute.
+	pipeDone := make(chan error, 1)
+	go func() { pipeDone <- r.pipeResume(ctx, w, nil) }()
+
+	select {
+	case rt := <-routes:
+		if rt.Kind != "peer-relay" {
+			t.Fatalf("live OnRoute kind = %q, want peer-relay", rt.Kind)
+		}
+		if rt.RTT < targetHopDelay {
+			t.Fatalf("live peer-relay OnRoute RTT = %s; want >= %s (end-to-end)", rt.RTT, targetHopDelay)
+		}
+	case <-time.After(3 * time.Second):
+		t.Fatal("OnRoute never reported live end-to-end RTT after OPEN")
+	}
+	cancel()
+	<-pipeDone
 }

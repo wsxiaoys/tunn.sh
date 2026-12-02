@@ -2,6 +2,7 @@ package dial
 
 import (
 	"context"
+	"errors"
 	"time"
 
 	"tunn.sh/internal/env"
@@ -282,6 +283,9 @@ func (r *runner) carryoverSwap(ctx context.Context, cl *resume.Client, carry <-c
 				r.dbg("carryover: swap to %s failed: %v", dw.kind, err)
 				continue
 			}
+			if rtt, ok := cl.LastRTT(); ok && rtt > 0 {
+				dw.rtt = rtt
+			}
 			r.setPathTier(tierForKind(dw.kind))
 			r.dbg("resume: upgraded to direct-wan (carryover)")
 			r.reportRoute(dw)
@@ -335,7 +339,7 @@ func (r *runner) upgradeLoop(ctx context.Context, cl *resume.Client) {
 			delay = r.upgradeBackoff(backoff - 1)
 			continue
 		}
-		// The live path's RTT is the current transport's PING/PONG sample,
+		// The live path's RTT is the current transport's end-to-end sample,
 		// whatever tier it rides, so a candidate is always compared against
 		// the path the session actually has now.
 		curRTT, ok := cl.LastRTT()
@@ -344,19 +348,44 @@ func (r *runner) upgradeLoop(ctx context.Context, cl *resume.Client) {
 			curRTT, ok = cl.SampleRTT(sctx)
 			cancel()
 		}
-		if !acceptUpgradeForTier(tier, w.kind, w.rtt, curRTT, ok) {
-			r.dbg("upgrade: rejected %s (cand=%s vs current=%s)", w.kind, w.rtt, curRTT)
-			_ = w.rw.Close()
+		var (
+			candRTT time.Duration
+			swapErr error
+		)
+		if w.kind == "peer-relay" {
+			// A peer-relay DirectAck only proves caller ↔ R pairing (when the
+			// target attached first, it never traverses R ↔ target). Judge the
+			// candidate on the true 1-RTT end-to-end REATTACH → CHALLENGE round
+			// trip to the target before committing frameAuth.
+			candRTT, swapErr = cl.SwapTransportIf(ctx, newTransportConn(w.rw), func(rtt time.Duration) bool {
+				return acceptUpgradeForTier(tier, w.kind, rtt, curRTT, ok)
+			})
+			if errors.Is(swapErr, resume.ErrSwapRejected) {
+				r.dbg("upgrade: rejected %s (cand=%s vs current=%s)", w.kind, candRTT, curRTT)
+				backoff++
+				delay = r.upgradeBackoff(backoff - 1)
+				continue
+			}
+		} else {
+			if !acceptUpgradeForTier(tier, w.kind, w.rtt, curRTT, ok) {
+				r.dbg("upgrade: rejected %s (cand=%s vs current=%s)", w.kind, w.rtt, curRTT)
+				_ = w.rw.Close()
+				backoff++
+				delay = r.upgradeBackoff(backoff - 1)
+				continue
+			}
+			candRTT, swapErr = cl.SwapTransportIf(ctx, newTransportConn(w.rw), nil)
+			if candRTT <= 0 {
+				candRTT = w.rtt
+			}
+		}
+		if swapErr != nil {
+			r.dbg("upgrade: swap to %s failed: %v", w.kind, swapErr)
 			backoff++
 			delay = r.upgradeBackoff(backoff - 1)
 			continue
 		}
-		if err := cl.SwapTransport(ctx, newTransportConn(w.rw)); err != nil {
-			r.dbg("upgrade: swap to %s failed: %v", w.kind, err)
-			backoff++
-			delay = r.upgradeBackoff(backoff - 1)
-			continue
-		}
+		w.rtt = candRTT
 		// The swap has landed, so the live path really is w.kind now: record
 		// its tier so the next iteration idles (direct) or keeps probing
 		// upward (peer-relay). The cooldown below also holds a lateral

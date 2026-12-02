@@ -1024,3 +1024,113 @@ func TestInbufReleasesOversizedBackingArray(t *testing.T) {
 		t.Fatalf("consumed prefix not reclaimed: cap=%d len=%d", cap(b.buf), len(b.buf))
 	}
 }
+
+// TestOnRTTReportsOpenAndPing proves Config.OnRTT fires immediately on the
+// initial OPEN → OK round trip (before any keepalive ping) and again on each
+// periodic PING → PONG.
+func TestOnRTTReportsOpenAndPing(t *testing.T) {
+	samples := make(chan time.Duration, 16)
+	ccfg := ClientDefaults()
+	ccfg.PingInterval = 25 * time.Millisecond
+	ccfg.OnRTT = func(d time.Duration) {
+		select {
+		case samples <- d:
+		default:
+		}
+	}
+	_, cl, _, _ := connect(t, ServerDefaults(), ccfg)
+
+	if d, ok := cl.LastRTT(); !ok || d <= 0 {
+		t.Fatalf("LastRTT after OPEN = %v,%v; want a positive sample", d, ok)
+	}
+	// Expect at least two samples: initial OPEN → OK and a subsequent PING → PONG.
+	for i := 0; i < 2; i++ {
+		select {
+		case d := <-samples:
+			if d <= 0 {
+				t.Fatalf("OnRTT sample %d = %v; want > 0", i, d)
+			}
+		case <-time.After(2 * time.Second):
+			t.Fatalf("timed out waiting for OnRTT sample %d", i)
+		}
+	}
+}
+
+// TestSwapTransportIfGate proves SwapTransportIf measures the end-to-end
+// REATTACH → CHALLENGE round trip before committing frameAuth: a rejected
+// candidate closes cleanly without bumping the transport generation or
+// disturbing the live session, while an accepted candidate installs the new
+// transport and updates LastRTT without firing OnRTT.
+func TestSwapTransportIfGate(t *testing.T) {
+	rttCh := make(chan time.Duration, 8)
+	ccfg := ClientDefaults()
+	ccfg.PingInterval = time.Hour // isolate handshake samples from periodic pings
+	ccfg.OnRTT = func(d time.Duration) { rttCh <- d }
+	h, cl, sc, _ := connect(t, ServerDefaults(), ccfg)
+	// Drain the initial OPEN sample.
+	select {
+	case <-rttCh:
+	case <-time.After(2 * time.Second):
+		t.Fatal("missing initial OPEN OnRTT sample")
+	}
+
+	gen0 := cl.s.genOf()
+
+	// Reject a candidate: must return ErrSwapRejected with a positive RTT,
+	// leave the generation unchanged, and keep the live session working.
+	c1, s1 := net.Pipe()
+	go func() { _ = h.m.Serve(s1) }()
+	ctx, cancel := context.WithTimeout(context.Background(), 3*time.Second)
+	defer cancel()
+	var sawRTT time.Duration
+	gotRTT, err := cl.SwapTransportIf(ctx, c1, func(rtt time.Duration) bool {
+		sawRTT = rtt
+		return false
+	})
+	if !errors.Is(err, ErrSwapRejected) {
+		t.Fatalf("SwapTransportIf(reject) err = %v, want ErrSwapRejected", err)
+	}
+	if sawRTT <= 0 || gotRTT != sawRTT {
+		t.Fatalf("SwapTransportIf(reject) rtt = %v (predicate saw %v), want > 0", gotRTT, sawRTT)
+	}
+	if g := cl.s.genOf(); g != gen0 {
+		t.Fatalf("generation bumped on rejected swap: %d -> %d", gen0, g)
+	}
+	// Live session still passes bytes.
+	if _, err := cl.Conn().Write([]byte("still-alive")); err != nil {
+		t.Fatalf("write after rejected swap: %v", err)
+	}
+	if got := string(readN(t, sc, len("still-alive"))); got != "still-alive" {
+		t.Fatalf("read after rejected swap = %q, want still-alive", got)
+	}
+
+	// Accept a candidate: bumps generation, updates LastRTT, does not fire OnRTT.
+	c2, s2 := net.Pipe()
+	go func() { _ = h.m.Serve(s2) }()
+	swapRTT, err := cl.SwapTransportIf(ctx, c2, func(rtt time.Duration) bool {
+		return rtt > 0
+	})
+	if err != nil {
+		t.Fatalf("SwapTransportIf(accept): %v", err)
+	}
+	if swapRTT <= 0 {
+		t.Fatalf("SwapTransportIf(accept) rtt = %v, want > 0", swapRTT)
+	}
+	if g := cl.s.genOf(); g != gen0+1 {
+		t.Fatalf("generation after accepted swap = %d, want %d", g, gen0+1)
+	}
+	if last, ok := cl.LastRTT(); !ok || last != swapRTT {
+		t.Fatalf("LastRTT after swap = %v,%v; want %v,true", last, ok, swapRTT)
+	}
+	select {
+	case d := <-rttCh:
+		t.Fatalf("SwapTransportIf unexpectedly fired OnRTT(%v)", d)
+	default:
+	}
+	if _, err := cl.Conn().Write([]byte("after-swap")); err != nil {
+		t.Fatalf("write after accepted swap: %v", err)
+	}
+	if got := string(readN(t, sc, len("after-swap"))); got != "after-swap" {
+		t.Fatalf("read after accepted swap = %q, want after-swap", got)
+	}
+}
