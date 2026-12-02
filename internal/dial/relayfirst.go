@@ -19,6 +19,23 @@ import (
 // winner the background upgrade loop takes over on its own schedule.
 const DefaultCarryoverTimeout = 2 * time.Second
 
+// DefaultCarryoverSwapDelay is how long carryoverSwap waits after the relay
+// session is Ready() before calling SwapTransport. Waiting 1.5s lets the
+// initial SSH key exchange and auth finish uninterrupted on the relay (instead
+// of freezing mid-auth), while staying well under the node's 5s
+// directPrefaceTimeout and ahead of upgradeLoop's 2s DefaultUpgradeDelay.
+const DefaultCarryoverSwapDelay = 1500 * time.Millisecond
+
+func (r *runner) carryoverSwapDelay() time.Duration {
+	if r.cfg.CarryoverSwapDelay < 0 {
+		return 0
+	}
+	if r.cfg.CarryoverSwapDelay > 0 {
+		return r.cfg.CarryoverSwapDelay
+	}
+	return DefaultCarryoverSwapDelay
+}
+
 // relayFirstEnabled reports whether the Relay-First race replaces the sequential
 // LAN → WAN → peer-relay → relay escalation. It needs the resume engine (a
 // session that can be handed to a later direct path with SwapTransport) and is

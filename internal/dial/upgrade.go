@@ -197,10 +197,28 @@ func peerRelayLateralWins(candRTT, curRTT time.Duration) bool {
 // It runs unconditionally — the loop decides what to do from the live path tier
 // — and TUNN_UPGRADE=false disables it.
 func (r *runner) startUpgrade(ctx context.Context, cl *resume.Client) {
+	r.startUpgradeWithCarry(ctx, cl, nil)
+}
+
+func (r *runner) startUpgradeWithCarry(ctx context.Context, cl *resume.Client, carry <-chan *winner) {
 	if !env.Bool("TUNN_UPGRADE", true) {
+		if carry != nil {
+			go func() {
+				for dw := range carry {
+					if dw != nil {
+						_ = dw.rw.Close()
+					}
+				}
+			}()
+		}
 		return
 	}
-	go r.upgradeLoop(ctx, cl)
+	go func() {
+		if carry != nil {
+			r.carryoverSwap(ctx, cl, carry)
+		}
+		r.upgradeLoop(ctx, cl)
+	}()
 }
 
 // carryoverSwap promotes a Relay-First session from the relay to the settled
@@ -212,11 +230,10 @@ func (r *runner) startUpgrade(ctx context.Context, cl *resume.Client) {
 // same base the upgrade loop compares candidates against.
 func (r *runner) carryoverSwap(ctx context.Context, cl *resume.Client, carry <-chan *winner) {
 	// Wait until the resume session has finished its initial OPEN/OK handshake
-	// on the relay; before Ready() there is no live transport to sample or swap.
+	// on the relay; before Ready() there is no live transport to swap.
 	select {
 	case <-cl.Ready():
 	case <-ctx.Done():
-		// Drain any buffered winner so its socket does not leak.
 		select {
 		case dw := <-carry:
 			if dw != nil {
@@ -226,6 +243,11 @@ func (r *runner) carryoverSwap(ctx context.Context, cl *resume.Client, carry <-c
 		}
 		return
 	}
+	// Let initial SSH key exchange and auth finish uninterrupted on the relay
+	// before swapping in the already-connected direct-wan transport. Capture
+	// the ready deadline once so a direct-wan winner that arrived early waits
+	// out the remaining window rather than freezing mid-SSH-auth.
+	swapAt := time.Now().Add(r.carryoverSwapDelay())
 	for {
 		select {
 		case <-ctx.Done():
@@ -237,35 +259,20 @@ func (r *runner) carryoverSwap(ctx context.Context, cl *resume.Client, carry <-c
 			if dw == nil {
 				continue
 			}
-			// A background direct winner must have a settled QUIC handshake: a
-			// 0-RTT dial returns before the handshake completes, and swapping an
-			// unsettled early connection could hand the session to a path the
-			// node never confirmed. Wait for the handshake (or the 1-RTT
-			// recovery) within the carryover budget.
-			if dw.handshakeDone != nil {
-				t := time.NewTimer(r.carryoverTimeout())
+			if wait := time.Until(swapAt); wait > 0 {
+				t := time.NewTimer(wait)
 				select {
-				case <-dw.handshakeDone:
-					t.Stop()
-				case <-dw.earlySettled:
-					t.Stop()
+				case <-t.C:
 				case <-ctx.Done():
 					t.Stop()
 					_ = dw.rw.Close()
 					return
-				case <-t.C:
-					r.no0RTT.Store(true)
-					r.dbg("carryover: 0-RTT handshake did not settle; keeping the relay")
-					_ = dw.rw.Close()
-					return
 				}
 			}
+			// Compare against any live RTT sample already observed on the relay
+			// without issuing an extra blocking SampleRTT round-trip during
+			// startup; when !haveCur, acceptUpgrade prefers the direct path.
 			curRTT, haveCur := cl.LastRTT()
-			if !haveCur {
-				sctx, cancel := context.WithTimeout(ctx, r.upgradeWindow())
-				curRTT, haveCur = cl.SampleRTT(sctx)
-				cancel()
-			}
 			if !acceptUpgrade(dw.kind, dw.rtt, curRTT, haveCur) {
 				r.dbg("carryover: rejected %s (cand=%s vs current=%s)", dw.kind, dw.rtt, curRTT)
 				_ = dw.rw.Close()

@@ -141,6 +141,11 @@ type Config struct {
 	// settled winner can carry the live session over (0 =
 	// DefaultCarryoverTimeout).
 	CarryoverTimeout time.Duration
+	// CarryoverSwapDelay is how long carryoverSwap waits after cl.Ready()
+	// before swapping an in-flight direct-wan winner onto the live session, so
+	// initial SSH key exchange and auth finish on the relay without a mid-auth
+	// freeze (0 = DefaultCarryoverSwapDelay; negative disables the delay).
+	CarryoverSwapDelay time.Duration
 	// PeerRelayWindow is how long the in-room peer-relay stage gets before the
 	// central relay fallback starts (0 = DefaultPeerRelayWindow).
 	PeerRelayWindow time.Duration

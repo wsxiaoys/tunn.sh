@@ -98,14 +98,7 @@ func (r *runner) pipeResume(ctx context.Context, w *winner, carry <-chan *winner
 	// later fall back to the relay re-arms the probe (redial kicks it). Record
 	// the tier the session actually landed on first.
 	r.setPathTier(tierForKind(w.kind))
-	r.startUpgrade(rctx, cl)
-
-	// Relay-First carryover: a direct-wan attempt was still in flight when the
-	// relay won. Promote the live session to its settled winner as soon as it
-	// lands, without waiting for the upgrade loop's delay or a second punch.
-	if carry != nil {
-		go r.carryoverSwap(rctx, cl, carry)
-	}
+	r.startUpgradeWithCarry(rctx, cl, carry)
 
 	// End the session if the caller's context is cancelled, so the byte pipe
 	// and Run unblock instead of lingering on an idle-but-live transport.

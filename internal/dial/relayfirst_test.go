@@ -151,8 +151,9 @@ func TestRelayFirstCarryover(t *testing.T) {
 			HeadStart: 50 * time.Millisecond,
 			// No background upgrade within the test: a single learn proves the
 			// carryover swap ran without a second punch cycle.
-			UpgradeDelay:     60 * time.Second,
-			CarryoverTimeout: 5 * time.Second,
+			UpgradeDelay:       60 * time.Second,
+			CarryoverTimeout:   5 * time.Second,
+			CarryoverSwapDelay: -1,
 			OnRoute:          func(rt Route) { routes <- rt },
 			learnPeer: func(context.Context) (peer, error) {
 				learns.Add(1)
@@ -337,8 +338,9 @@ func TestRelayFirstCarryoverOverWAN(t *testing.T) {
 			CacheDir: t.TempDir(), StunPrimary: "off",
 			Stdin: pr, Stdout: out, Log: io.Discard,
 			HeadStart:        20 * time.Millisecond,
-			UpgradeDelay:     60 * time.Second,
-			CarryoverTimeout: 5 * time.Second,
+			UpgradeDelay:       60 * time.Second,
+			CarryoverTimeout:   5 * time.Second,
+			CarryoverSwapDelay: -1,
 			OnRoute:          func(rt Route) { routes <- rt },
 			newSocket:        func() (net.PacketConn, error) { return callerEP, nil },
 			learnPeer: func(context.Context) (peer, error) {
@@ -462,8 +464,9 @@ func TestRelayFirstCarryoverSinglePunch(t *testing.T) {
 			CacheDir: t.TempDir(), StunPrimary: primary, StunSecondary: secondary,
 			Stdin: pr, Stdout: out, Log: io.Discard,
 			HeadStart: 20 * time.Millisecond, WanWindow: 3 * time.Second,
-			UpgradeDelay:     60 * time.Second,
-			CarryoverTimeout: 5 * time.Second,
+			UpgradeDelay:       60 * time.Second,
+			CarryoverTimeout:   5 * time.Second,
+			CarryoverSwapDelay: -1,
 			OnRoute:          func(rt Route) { routes <- rt },
 			RelayTransport:   tr,
 			newSocket:        func() (net.PacketConn, error) { return callerEP, nil },
