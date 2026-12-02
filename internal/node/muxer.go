@@ -39,8 +39,10 @@ import (
 //     client's TermState poll; nil when the muxer has no structured tab query
 //     (rex).
 //   - selectTab / newTab / closeTab: drive the muxer's tabs from a client, or
-//     nil when it has no structured tab control. newTab takes a workspace:
-//     only herdr places a tab in a named workspace, the others ignore it.
+//     nil when it has no structured tab control. newTab takes a workspace and
+//     a harness: only herdr places a tab in a named workspace (the others
+//     ignore it), and the harness names the coding agent to launch in the new
+//     tab ("" leaves a plain shell).
 //
 // Add a muxer by adding one entry and, if it can be queried, a cwd / tabs
 // function.
@@ -52,7 +54,7 @@ type muxer struct {
 	cwd        func(context.Context, term) string
 	tabs       func(context.Context, term) ([]Tab, string)
 	selectTab  func(context.Context, term, string) error
-	newTab     func(context.Context, term, string) error
+	newTab     func(context.Context, term, string, string) error
 	closeTab   func(context.Context, term, string) error
 }
 
@@ -169,8 +171,9 @@ func muxerCwd(ctx context.Context, t term) string {
 
 // muxerTabAction runs one tab action ("select", "new", "close") on the muxer
 // this terminal runs. It fails when the terminal has no muxer, the muxer has
-// no structured tab control (rex), or the action needs an id that is missing.
-func muxerTabAction(ctx context.Context, t term, action, id, workspace string) error {
+// no structured tab control (rex), the action needs an id that is missing, or
+// a "new" action names an unknown harness.
+func muxerTabAction(ctx context.Context, t term, action, id, workspace, harness string) error {
 	m := activeMuxer(ctx, t)
 	if m == nil {
 		return errors.New("no muxer")
@@ -188,7 +191,12 @@ func muxerTabAction(ctx context.Context, t term, action, id, workspace string) e
 		if m.newTab == nil {
 			return fmt.Errorf("%s: tab actions unsupported", m.name)
 		}
-		return m.newTab(ctx, t, workspace)
+		// Fail before any tab is created: an unknown harness must not
+		// leave a dead tab behind.
+		if _, err := harnessCommand(harness); err != nil {
+			return err
+		}
+		return m.newTab(ctx, t, workspace, harness)
 	case "close":
 		if m.closeTab == nil {
 			return fmt.Errorf("%s: tab actions unsupported", m.name)
@@ -199,6 +207,18 @@ func muxerTabAction(ctx context.Context, t term, action, id, workspace string) e
 		return m.closeTab(ctx, t, id)
 	}
 	return fmt.Errorf("unknown tab action %q", action)
+}
+
+// harnessCommand is the shell command a harness name launches in a new tab.
+// The list is fixed — "claude", "codex", "opencode", "pi" each run the
+// program of that name — and an empty harness launches nothing (a plain
+// shell). Any other name is an error, so a tab is never left silently dead.
+func harnessCommand(harness string) (string, error) {
+	switch harness {
+	case "", harnessClaude, harnessCodex, harnessOpencode, harnessPi:
+		return harness, nil
+	}
+	return "", fmt.Errorf("unknown harness %q", harness)
 }
 
 // runMuxer runs one muxer action, discarding its output; the error reaches the
@@ -339,14 +359,35 @@ func tmuxSelectTab(ctx context.Context, _ term, id string) error {
 	return runMuxer(ctx, "tmux", "select-window", "-t", id)
 }
 
-func tmuxNewTab(ctx context.Context, t term, _ string) error {
+func tmuxNewTab(ctx context.Context, t term, _, harness string) error {
 	args := []string{"new-window"}
+	scope := ""
 	if tty := ttyOf(ctx, t.pid); tty != "" {
 		if sid := tmuxSessionID(ctx, tty); sid != "" {
-			args = append(args, "-t", sid)
+			scope = sid
 		}
 	}
-	return runMuxer(ctx, "tmux", args...)
+	if scope != "" {
+		args = append(args, "-t", scope)
+	}
+	if err := runMuxer(ctx, "tmux", args...); err != nil {
+		return err
+	}
+	return harnessRunTmux(ctx, scope, harness)
+}
+
+// harnessRunTmux sends a harness command, plus Enter, into the tmux window
+// the client's session just opened. Empty harness sends nothing.
+func harnessRunTmux(ctx context.Context, scope, harness string) error {
+	cmd, err := harnessCommand(harness)
+	if err != nil || cmd == "" {
+		return err
+	}
+	args := []string{"send-keys"}
+	if scope != "" {
+		args = append(args, "-t", scope)
+	}
+	return runMuxer(ctx, "tmux", append(args, cmd, "Enter")...)
 }
 
 func tmuxCloseTab(ctx context.Context, _ term, id string) error {
@@ -509,9 +550,10 @@ func (p rawPaneStatus) procID() int {
 
 // herdrTabs lists herdr's tabs and the focused pane's folder. The folder
 // comes from `pane current`, which names the focused pane's live folder
-// rather than the tab's launch folder. Each tab carries its rolled-up OSC
-// 7501 status, reading `herdr pane list` too when the tab listing reports
-// status only per pane.
+// rather than the tab's launch folder. Each tab carries its workspace's human
+// label (from `herdr workspace list`) and its rolled-up OSC 7501 status,
+// reading `herdr pane list` too when the tab listing reports status only per
+// pane.
 func herdrTabs(ctx context.Context, t term) ([]Tab, string) {
 	cwd := herdrCwd(ctx, t)
 	out, err := runContext(ctx, "herdr", "tab", "list")
@@ -520,6 +562,9 @@ func herdrTabs(ctx context.Context, t term) ([]Tab, string) {
 	}
 	tabs := herdrTabsParse(out)
 	if len(tabs) > 0 {
+		if wout, werr := runContext(ctx, "herdr", "workspace", "list"); werr == nil {
+			herdrMergeWorkspaceLabels(tabs, herdrWorkspacesParse(wout))
+		}
 		if pout, perr := runContext(ctx, "herdr", "pane", "list"); perr == nil {
 			herdrMergePanes(tabs, herdrPanesParse(pout))
 		}
@@ -604,6 +649,40 @@ func herdrMergePanes(tabs []Tab, panes []rawPaneStatus) {
 	}
 }
 
+// herdrWorkspacesParse reads `herdr workspace list`: result.workspaces, each
+// with its opaque id and its human label. It returns the id → label map,
+// skipping entries herdr reports without a label.
+func herdrWorkspacesParse(out []byte) map[string]string {
+	var got struct {
+		Result struct {
+			Workspaces []struct {
+				ID    string `json:"workspace_id"`
+				Label string `json:"label"`
+			} `json:"workspaces"`
+		} `json:"result"`
+	}
+	if json.Unmarshal(out, &got) != nil {
+		return nil
+	}
+	labels := make(map[string]string, len(got.Result.Workspaces))
+	for _, w := range got.Result.Workspaces {
+		if w.ID != "" && w.Label != "" {
+			labels[w.ID] = w.Label
+		}
+	}
+	return labels
+}
+
+// herdrMergeWorkspaceLabels stamps each tab with its workspace's human label.
+// A tab whose workspace the map does not name keeps an empty label.
+func herdrMergeWorkspaceLabels(tabs []Tab, labels map[string]string) {
+	for i := range tabs {
+		if l := labels[tabs[i].Workspace]; l != "" {
+			tabs[i].WorkspaceLabel = l
+		}
+	}
+}
+
 // herdrPaneProcessInfo queries `herdr pane process-info --pane <id>` for a
 // pane's shell pid and foreground processes when herdr did not already attach
 // a direct agent_session path.
@@ -661,13 +740,45 @@ func herdrSelectTab(ctx context.Context, _ term, id string) error {
 }
 
 // herdrNewTab creates a tab and focuses it, in the given workspace when one is
-// named (else herdr's active workspace).
-func herdrNewTab(ctx context.Context, _ term, workspace string) error {
+// named (else herdr's active workspace). A non-empty harness runs that coding
+// agent in the new tab's root pane.
+func herdrNewTab(ctx context.Context, _ term, workspace, harness string) error {
+	cmd, err := harnessCommand(harness)
+	if err != nil {
+		return err
+	}
 	args := []string{"tab", "create", "--focus"}
 	if workspace != "" {
 		args = append(args, "--workspace", workspace)
 	}
-	return runMuxer(ctx, "herdr", args...)
+	out, err := runContext(ctx, "herdr", args...)
+	if err != nil {
+		return err
+	}
+	if cmd == "" {
+		return nil
+	}
+	pane := herdrTabPaneID(out)
+	if pane == "" {
+		return errors.New("herdr: tab create reported no pane id")
+	}
+	return runMuxer(ctx, "herdr", "pane", "run", pane, cmd)
+}
+
+// herdrTabPaneID is the root pane id a `herdr tab create` reply names
+// (result.root_pane.pane_id), or "" when the reply carries none.
+func herdrTabPaneID(out []byte) string {
+	var got struct {
+		Result struct {
+			RootPane struct {
+				PaneID string `json:"pane_id"`
+			} `json:"root_pane"`
+		} `json:"result"`
+	}
+	if json.Unmarshal(out, &got) != nil {
+		return ""
+	}
+	return got.Result.RootPane.PaneID
 }
 
 func herdrCloseTab(ctx context.Context, _ term, id string) error {
@@ -783,8 +894,16 @@ func zellijSelectTab(ctx context.Context, _ term, id string) error {
 	return runMuxer(ctx, "zellij", "action", "go-to-tab-by-id", id)
 }
 
-func zellijNewTab(ctx context.Context, _ term, _ string) error {
-	return runMuxer(ctx, "zellij", "action", "new-tab")
+func zellijNewTab(ctx context.Context, _ term, _, harness string) error {
+	cmd, err := harnessCommand(harness)
+	if err != nil {
+		return err
+	}
+	args := []string{"action", "new-tab"}
+	if cmd != "" {
+		args = append(args, "--", cmd)
+	}
+	return runMuxer(ctx, "zellij", args...)
 }
 
 func zellijCloseTab(ctx context.Context, _ term, id string) error {

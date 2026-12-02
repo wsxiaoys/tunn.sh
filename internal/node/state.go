@@ -25,15 +25,19 @@ type AgentStatus struct {
 
 // Tab is one tab of the muxer a terminal runs. ID is the muxer's own opaque
 // identifier, the one select / close take back; Workspace is set by herdr
-// only (tmux and zellij tabs have none). Status is the tab's rolled-up OSC
+// only (tmux and zellij tabs have none). WorkspaceLabel is that workspace's
+// human label, resolved from `herdr workspace list`; it stays empty for
+// tmux / zellij and for a herdr workspace herdr reports no label for, so a
+// client can fall back to the opaque id. Status is the tab's rolled-up OSC
 // 7501 agent status, and is always nil for tmux (excluded from the agent
 // layer).
 type Tab struct {
-	ID        string       `json:"id"`
-	Title     string       `json:"title"`
-	Workspace string       `json:"workspace,omitempty"`
-	Active    bool         `json:"active"`
-	Status    *AgentStatus `json:"status,omitempty"`
+	ID             string       `json:"id"`
+	Title          string       `json:"title"`
+	Workspace      string       `json:"workspace,omitempty"`
+	WorkspaceLabel string       `json:"workspace_label,omitempty"`
+	Active         bool         `json:"active"`
+	Status         *AgentStatus `json:"status,omitempty"`
 	// Harness names the coding agent detected in this tab ("claude",
 	// "codex", "opencode", "pi"), or is omitted when none is proven. It is
 	// never set for tmux. Detection reads process metadata only — never a
@@ -73,10 +77,16 @@ type TermState struct {
 
 // tabRequest is one tab action as it arrives: over `tunn.ctrl:0` in the "tab"
 // request, and over webproto in a FrameTabAction payload.
+//
+// Harness names the coding agent a "new" tab should launch ("claude",
+// "codex", "opencode", "pi"); empty means a plain shell, today's behaviour.
+// It is honoured only for "new", and an unknown name is an error rather than
+// a silently dead tab.
 type tabRequest struct {
 	Action    string `json:"action"`
 	ID        string `json:"id"`
 	Workspace string `json:"workspace"`
+	Harness   string `json:"harness,omitempty"`
 }
 
 // termState samples one terminal for a client's poll. The folder comes from

@@ -14,6 +14,7 @@ import (
 // literal is no longer comparable with ==.
 func sameTab(a, b Tab) bool {
 	return a.ID == b.ID && a.Title == b.Title && a.Workspace == b.Workspace &&
+		a.WorkspaceLabel == b.WorkspaceLabel &&
 		a.Active == b.Active && a.Harness == b.Harness && a.Status == b.Status
 }
 
@@ -253,7 +254,7 @@ func TestTmuxTabActions(t *testing.T) {
 		{"new", "", ""},
 		{"close", "@2", ""},
 	} {
-		if err := muxerTabAction(ctx, tm, tc.action, tc.id, tc.ws); err != nil {
+		if err := muxerTabAction(ctx, tm, tc.action, tc.id, tc.ws, ""); err != nil {
 			t.Fatalf("%s: %v", tc.action, err)
 		}
 	}
@@ -274,7 +275,7 @@ func TestTmuxTabActions(t *testing.T) {
 		}
 		return nil, nil
 	})
-	if err := muxerTabAction(ctx, term{pid: 42, shell: "tmux new -A -s tunn"}, "new", "", ""); err != nil {
+	if err := muxerTabAction(ctx, term{pid: 42, shell: "tmux new -A -s tunn"}, "new", "", "", ""); err != nil {
 		t.Fatalf("scoped new: %v", err)
 	}
 	if got := (*scoped)[len(*scoped)-1]; got != "tmux new-window -t $3" {
@@ -309,6 +310,8 @@ func TestHerdrTabs(t *testing.T) {
 			return []byte(`{"result":{"pane":{"foreground_cwd":` + strconv.Quote(work) + `}}}`), nil
 		case name == "herdr" && args[0] == "tab":
 			return []byte(`{"result":{"tabs":[{"tab_id":"w1:t1","workspace_id":"w1","label":"agents","focused":true}]}}`), nil
+		case name == "herdr" && args[0] == "workspace":
+			return []byte(`{"result":{"workspaces":[{"workspace_id":"w1","label":"backend"},{"workspace_id":"w2","label":"docs"}]}}`), nil
 		}
 		return nil, errors.New("unexpected " + name)
 	})
@@ -318,6 +321,44 @@ func TestHerdrTabs(t *testing.T) {
 	}
 	if len(tabs) != 1 || tabs[0].ID != "w1:t1" || tabs[0].Workspace != "w1" || !tabs[0].Active {
 		t.Fatalf("tabs = %+v", tabs)
+	}
+	// The tab's workspace id resolves to herdr's human label.
+	if tabs[0].WorkspaceLabel != "backend" {
+		t.Errorf("workspace label = %q, want %q", tabs[0].WorkspaceLabel, "backend")
+	}
+}
+
+// TestHerdrWorkspaceLabels pins the label merge: the id → label map comes from
+// `herdr workspace list`, a workspace herdr reports without a label leaves
+// the tab's label empty, and an unparseable listing is not an error.
+func TestHerdrWorkspaceLabels(t *testing.T) {
+	labels := herdrWorkspacesParse([]byte(`{"result":{"workspaces":[` +
+		`{"workspace_id":"w1","label":"backend"},` +
+		`{"workspace_id":"w2","label":""},` +
+		`{"workspace_id":"","label":"orphan"}]}}`))
+	if labels["w1"] != "backend" {
+		t.Errorf("labels[w1] = %q, want backend", labels["w1"])
+	}
+	if _, ok := labels["w2"]; ok {
+		t.Errorf("a workspace with no label was recorded: %v", labels)
+	}
+	if _, ok := labels[""]; ok {
+		t.Errorf("an unnamed workspace was recorded: %v", labels)
+	}
+	if got := herdrWorkspacesParse([]byte("not json")); got != nil {
+		t.Errorf("herdrWorkspacesParse(bad) = %+v, want none", got)
+	}
+
+	tabs := []Tab{
+		{ID: "w1:t1", Workspace: "w1"},
+		{ID: "w3:t1", Workspace: "w3"},
+	}
+	herdrMergeWorkspaceLabels(tabs, labels)
+	if tabs[0].WorkspaceLabel != "backend" {
+		t.Errorf("tab w1 label = %q, want backend", tabs[0].WorkspaceLabel)
+	}
+	if tabs[1].WorkspaceLabel != "" {
+		t.Errorf("tab w3 label = %q, want empty", tabs[1].WorkspaceLabel)
 	}
 }
 
@@ -331,7 +372,7 @@ func TestHerdrTabActions(t *testing.T) {
 		{"new", "", ""},
 		{"close", "w1:t1", ""},
 	} {
-		if err := muxerTabAction(ctx, hd, tc.action, tc.id, tc.ws); err != nil {
+		if err := muxerTabAction(ctx, hd, tc.action, tc.id, tc.ws, ""); err != nil {
 			t.Fatalf("%s %s: %v", tc.action, tc.id, err)
 		}
 	}
@@ -343,6 +384,58 @@ func TestHerdrTabActions(t *testing.T) {
 	}
 	if strings.Join(*calls, ", ") != strings.Join(want, ", ") {
 		t.Errorf("ran %q, want %q", *calls, want)
+	}
+}
+
+// TestNewTabHarness drives {"action":"new","workspace":"w1F","harness":<h>}
+// through every muxer and pins the argv each one issues: herdr creates the
+// tab and runs the command in its root pane, tmux sends it into the new
+// window, zellij passes it to new-tab. An empty harness issues exactly the
+// plain new-tab command each muxer issued before.
+func TestNewTabHarness(t *testing.T) {
+	// herdr answers tab create with the new tab's root pane id.
+	herdrReply := func(string, []string) ([]byte, error) {
+		return []byte(`{"result":{"root_pane":{"pane_id":"w1F:p9"}}}`), nil
+	}
+	tmuxShell := "tmux new -A -s tunn"
+	zellijShell := "zellij attach -c tunn"
+	cases := []struct {
+		name    string
+		shell   string
+		fn      func(string, []string) ([]byte, error)
+		harness string
+		want    []string
+	}{
+		{"tmux plain", tmuxShell, nil, "", []string{"tmux new-window"}},
+		{"tmux claude", tmuxShell, nil, "claude", []string{"tmux new-window", "tmux send-keys claude Enter"}},
+		{"tmux codex", tmuxShell, nil, "codex", []string{"tmux new-window", "tmux send-keys codex Enter"}},
+		{"tmux opencode", tmuxShell, nil, "opencode", []string{"tmux new-window", "tmux send-keys opencode Enter"}},
+		{"tmux pi", tmuxShell, nil, "pi", []string{"tmux new-window", "tmux send-keys pi Enter"}},
+		{"herdr plain", "herdr", herdrReply, "", []string{"herdr tab create --focus --workspace w1F"}},
+		{"herdr claude", "herdr", herdrReply, "claude", []string{"herdr tab create --focus --workspace w1F", "herdr pane run w1F:p9 claude"}},
+		{"herdr codex", "herdr", herdrReply, "codex", []string{"herdr tab create --focus --workspace w1F", "herdr pane run w1F:p9 codex"}},
+		{"herdr opencode", "herdr", herdrReply, "opencode", []string{"herdr tab create --focus --workspace w1F", "herdr pane run w1F:p9 opencode"}},
+		{"herdr pi", "herdr", herdrReply, "pi", []string{"herdr tab create --focus --workspace w1F", "herdr pane run w1F:p9 pi"}},
+		{"zellij plain", zellijShell, nil, "", []string{"zellij action new-tab"}},
+		{"zellij claude", zellijShell, nil, "claude", []string{"zellij action new-tab -- claude"}},
+		{"zellij codex", zellijShell, nil, "codex", []string{"zellij action new-tab -- codex"}},
+		{"zellij opencode", zellijShell, nil, "opencode", []string{"zellij action new-tab -- opencode"}},
+		{"zellij pi", zellijShell, nil, "pi", []string{"zellij action new-tab -- pi"}},
+	}
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			fn := tc.fn
+			if fn == nil {
+				fn = func(string, []string) ([]byte, error) { return nil, nil }
+			}
+			calls := withRunLog(t, fn)
+			if err := muxerTabAction(context.Background(), term{shell: tc.shell}, "new", "", "w1F", tc.harness); err != nil {
+				t.Fatalf("new: %v", err)
+			}
+			if strings.Join(*calls, ", ") != strings.Join(tc.want, ", ") {
+				t.Errorf("ran %q, want %q", *calls, tc.want)
+			}
+		})
 	}
 }
 
@@ -386,7 +479,7 @@ func TestZellijTabActions(t *testing.T) {
 		{"new", ""},
 		{"close", "2"},
 	} {
-		if err := muxerTabAction(ctx, zl, tc.action, tc.id, ""); err != nil {
+		if err := muxerTabAction(ctx, zl, tc.action, tc.id, "", ""); err != nil {
 			t.Fatalf("%s: %v", tc.action, err)
 		}
 	}
@@ -406,17 +499,24 @@ func TestMuxerTabActionErrors(t *testing.T) {
 		return nil, nil
 	})
 	ctx := context.Background()
-	if err := muxerTabAction(ctx, term{shell: "bash -l"}, "select", "@0", ""); err == nil {
+	if err := muxerTabAction(ctx, term{shell: "bash -l"}, "select", "@0", "", ""); err == nil {
 		t.Error("a plain shell accepted a tab action")
 	}
-	if err := muxerTabAction(ctx, term{shell: "rex"}, "select", "1", ""); err == nil {
+	if err := muxerTabAction(ctx, term{shell: "rex"}, "select", "1", "", ""); err == nil {
 		t.Error("rex accepted a tab action")
 	}
-	if err := muxerTabAction(ctx, term{shell: "tmux"}, "select", "", ""); err == nil {
+	if err := muxerTabAction(ctx, term{shell: "tmux"}, "select", "", "", ""); err == nil {
 		t.Error("select without an id was accepted")
 	}
-	if err := muxerTabAction(ctx, term{shell: "tmux"}, "nope", "@0", ""); err == nil {
+	if err := muxerTabAction(ctx, term{shell: "tmux"}, "nope", "@0", "", ""); err == nil {
 		t.Error("an unknown action was accepted")
+	}
+	// An unknown harness must fail before any tab is created, whatever the
+	// muxer, so a mistyped name never leaves a dead tab behind.
+	for _, shell := range []string{"tmux new -A -s tunn", "herdr", "zellij attach -c tunn"} {
+		if err := muxerTabAction(ctx, term{shell: shell}, "new", "", "w1F", "gpt"); err == nil {
+			t.Errorf("%s accepted an unknown harness", shell)
+		}
 	}
 }
 
@@ -491,6 +591,43 @@ func TestTermStatePlainShell(t *testing.T) {
 	}
 	if _, ok := got["stats"]; !ok {
 		t.Fatalf("state = %s, want stats", b)
+	}
+}
+
+// TestTabWireFields pins the wire names shared with the Flutter tab selector:
+// a herdr tab carries its workspace_label, an unlabelled tab omits it, and a
+// tab action request reads harness off both control channels.
+func TestTabWireFields(t *testing.T) {
+	b, err := json.Marshal(Tab{ID: "w1F:t1", Title: "agents", Workspace: "w1F", WorkspaceLabel: "backend", Active: true})
+	if err != nil {
+		t.Fatal(err)
+	}
+	var got map[string]json.RawMessage
+	if err := json.Unmarshal(b, &got); err != nil {
+		t.Fatal(err)
+	}
+	if string(got["workspace_label"]) != `"backend"` {
+		t.Errorf("workspace_label = %s, want \"backend\"", got["workspace_label"])
+	}
+	// A tab with no label omits the key (tmux / zellij).
+	b, err = json.Marshal(Tab{ID: "@0", Title: "agents"})
+	if err != nil {
+		t.Fatal(err)
+	}
+	var bare map[string]json.RawMessage
+	if err := json.Unmarshal(b, &bare); err != nil {
+		t.Fatal(err)
+	}
+	if _, ok := bare["workspace_label"]; ok {
+		t.Errorf("an unlabelled tab carried workspace_label: %s", b)
+	}
+	// The tab action request reads harness off both control channels.
+	var req tabRequest
+	if err := json.Unmarshal([]byte(`{"action":"new","workspace":"w1F","harness":"claude"}`), &req); err != nil {
+		t.Fatal(err)
+	}
+	if req.Harness != "claude" || req.Workspace != "w1F" {
+		t.Errorf("tabRequest = %+v", req)
 	}
 }
 

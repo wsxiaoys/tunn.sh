@@ -479,12 +479,12 @@ func (s *session) state() TermState {
 
 // tabAction drives the tab action on this session's muxer, or fails when
 // there is none. Like state, it holds ptmxMu across the muxer query.
-func (s *session) tabAction(action, id, workspace string) error {
+func (s *session) tabAction(action, id, workspace, harness string) error {
 	s.ptmxMu.RLock()
 	defer s.ptmxMu.RUnlock()
 	ctx, cancel := context.WithTimeout(context.Background(), stateTimeout)
 	defer cancel()
-	return muxerTabAction(ctx, s.term(), action, id, workspace)
+	return muxerTabAction(ctx, s.term(), action, id, workspace, harness)
 }
 
 // startPty runs cmd on a fresh pseudo-terminal and returns the master. It
