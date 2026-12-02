@@ -21,12 +21,13 @@ the interface, run `ssh tunn.sh info`.
 
 ## Connect to the node
 
-Replace `demo-node` with the room name you found above.
+The examples use `aws-cpu-4`. Replace it with the node name shown in your
+room, such as `laptop`.
 
 **Nothing to install.** This connection always goes through the relay:
 
 ```sh
-ssh -J tunn.sh demo-node
+ssh -J tunn.sh aws-cpu-4
 ```
 
 **Install the direct dialer.** On the caller, run the installer once to set up
@@ -34,7 +35,7 @@ ssh -J tunn.sh demo-node
 
 ```sh
 ssh tunn.sh ssh-config | sh
-ssh tunn.sh+demo-node
+ssh tunn.sh+aws-cpu-4
 ```
 
 The dialer can connect directly over QUIC and use a relay when needed. Verify
@@ -53,7 +54,7 @@ If an app listens on the node's `127.0.0.1:8000`, run this on the caller (with
 local port 8000 free):
 
 ```sh
-ssh -N -L 127.0.0.1:8000:127.0.0.1:8000 -J tunn.sh demo-node
+ssh -N -L 127.0.0.1:8000:127.0.0.1:8000 -J tunn.sh aws-cpu-4
 ```
 
 For an HTTP app, open `http://127.0.0.1:8000/` on the caller. Stop the forward
@@ -67,7 +68,7 @@ desktop session or Linux with a working `systemd --user` session. It isn't
 supported on Windows.
 
 On the caller, [install the direct dialer](#connect-to-the-node) and check that
-`ssh tunn.sh+demo-node` works, then exit the SSH session. If `tunn` isn't found,
+`ssh tunn.sh+aws-cpu-4` works, then exit the SSH session. If `tunn` isn't found,
 check that the installer linked it at `~/.local/bin/tunn` and that
 `~/.local/bin` is on your `PATH`. The proxy service needs SSH access without
 prompts; it doesn't copy your terminal's `SSH_AUTH_SOCK`.
@@ -83,7 +84,7 @@ If your browser isn't using the PAC, use the printed PAC URL in a browser that
 supports it, or add the rules printed when tunn detects a conflict or an
 unsupported desktop to your proxy tool.
 
-Open `http://demo-node.tunn:8000/` for an app listening on the node's loopback
+Open `http://aws-cpu-4.tunn:8000/` for an app listening on the node's loopback
 port 8000. Use the app's port, not the proxy's. The URL isn't public and still
 requires SSH access. For HTTPS, the app must serve TLS; the proxy doesn't
 provide a certificate.
