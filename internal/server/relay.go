@@ -8,7 +8,6 @@ import (
 	"fmt"
 	"net"
 	"net/netip"
-	"sync"
 	"time"
 
 	"charm.land/ssh"
@@ -25,6 +24,12 @@ const maxRelays = 2
 // or a target that never answers must not pin a node stream. It is a variable
 // so a test can shorten it.
 var relayTimeout = 5 * time.Second
+
+// relayMergeWindow is how long setupRelays keeps collecting offers after the
+// first relay confirms, so another relay that is nearly ready is folded in
+// without ever making the caller wait on a slow one. It is a variable so a
+// test can shorten it.
+var relayMergeWindow = 80 * time.Millisecond
 
 // clientIP is the observed TCP source IP of a connection, as a bare unmapped
 // IP string ("" when unknown). It is the node's PublicIP at this edge and the
@@ -128,34 +133,80 @@ func (s *Server) relayOffers(caller, ip string, t *mesh.Target, req proto.RelayR
 }
 
 // setupRelays arms each picked relay in parallel and returns the offers that
-// succeeded (both R and B confirmed). It blocks until every setup is done or
-// its own relayTimeout fires.
+// succeeded. It does not wait for every relay: once the first offer is in, it
+// keeps collecting for relayMergeWindow (to fold in another nearly-ready
+// relay) and then returns, so a slow or timing-out relay never stalls a ready
+// one for relayTimeout. A relay that is still working when setupRelays returns
+// finishes in its own bounded goroutine, so it neither leaks nor blocks the
+// caller. Offers are returned in the picker's best-first order regardless of
+// arrival order.
 func (s *Server) setupRelays(caller string, tB *mesh.Target, peers []mesh.RelayPeer, aCands []proto.Candidate) []proto.RelayOffer {
-	var (
-		mu     sync.Mutex
-		wg     sync.WaitGroup
-		offers []proto.RelayOffer
-	)
-	for _, p := range peers {
-		wg.Add(1)
-		go func(p mesh.RelayPeer) {
-			defer wg.Done()
-			offer, ok := s.setupRelay(caller, tB, p, aCands)
-			if !ok {
-				return
-			}
-			mu.Lock()
-			offers = append(offers, offer)
-			mu.Unlock()
-		}(p)
+	n := len(peers)
+	if n == 0 {
+		return nil
 	}
-	wg.Wait()
+	type result struct {
+		idx   int
+		offer proto.RelayOffer
+		ok    bool
+	}
+	// A buffered channel sized to the peer count means a setup goroutine that
+	// finishes after setupRelays has returned never blocks on its send.
+	ch := make(chan result, n)
+	for i, p := range peers {
+		go func(i int, p mesh.RelayPeer) {
+			offer, ok := s.setupRelay(caller, tB, p, aCands)
+			ch <- result{idx: i, offer: offer, ok: ok}
+		}(i, p)
+	}
+
+	var (
+		got       = make([]bool, n)
+		at        = make([]proto.RelayOffer, n)
+		count     int
+		remaining = n
+		window    <-chan time.Time
+		timer     *time.Timer
+	)
+	for remaining > 0 {
+		select {
+		case r := <-ch:
+			remaining--
+			if r.ok && !got[r.idx] {
+				got[r.idx] = true
+				at[r.idx] = r.offer
+				count++
+			}
+			// The first confirmation opens a short merge window; if every
+			// relay has already answered, the loop simply ends.
+			if count > 0 && remaining > 0 && timer == nil {
+				timer = time.NewTimer(relayMergeWindow)
+				window = timer.C
+			}
+		case <-window:
+			remaining = 0
+		}
+	}
+	if timer != nil {
+		timer.Stop()
+	}
+	if count == 0 {
+		return nil
+	}
+	offers := make([]proto.RelayOffer, 0, count)
+	for i := 0; i < n; i++ {
+		if got[i] {
+			offers = append(offers, at[i])
+		}
+	}
 	return offers
 }
 
 // setupRelay arms one relay R for a caller ↔ target B pairing: it mints the
-// two tokens, tells R to open the pairing slot, then tells B to dial R. It
-// returns the offer for R when both confirmed.
+// two tokens and signals R (open the pairing slot) and B (dial R) concurrently.
+// R's confirmation gates the offer — it is the relay the caller's own leg dials
+// and pins — so the caller never waits on B's round trip; B's leg is under way
+// in its own bounded goroutine by then.
 func (s *Server) setupRelay(caller string, tB *mesh.Target, p mesh.RelayPeer, aCands []proto.Candidate) (proto.RelayOffer, bool) {
 	// The relay node is reached as the caller reaches any other node (the
 	// same Allowed check): a node caller can only relay through a node it may
@@ -168,20 +219,34 @@ func (s *Server) setupRelay(caller string, tB *mesh.Target, p mesh.RelayPeer, aC
 	if tokA == "" || tokB == "" {
 		return proto.RelayOffer{}, false
 	}
+	// Read the bound once, here in setupRelay's own goroutine: a test that
+	// shortens relayTimeout joins this goroutine, so the read cannot race the
+	// restore, and the B goroutine below carries the value instead of reading
+	// the var itself.
+	timeout := relayTimeout
+
+	// Signal B in parallel with R. The goroutine is bounded by timeout
+	// (openRelay closes the stream on its timer) and closes its own stream, so
+	// it never leaks whether or not R confirms; a B that fails or is torn down
+	// leaves R's slot unused and the caller simply never uses that token.
+	go func() {
+		stB, err := s.openRelay(tB, proto.RelayControl{Role: "target",
+			RelayHostKey: tR.HostKey(), RelayCands: tR.Candidates(), Token: tokB}, timeout)
+		if err == nil {
+			stB.Close()
+		}
+	}()
 
 	stR, err := s.openRelay(tR, proto.RelayControl{Role: "relay", TokenA: tokA, TokenB: tokB,
-		PeerACands: aCands, PeerBCands: tB.Candidates()})
+		PeerACands: aCands, PeerBCands: tB.Candidates()}, timeout)
 	if err != nil {
+		// R is the pairing authority, so without it the B leg is moot; B's
+		// goroutine terminates on its own bound and closes its stream.
 		return proto.RelayOffer{}, false
 	}
-	defer stR.Close()
-
-	stB, err := s.openRelay(tB, proto.RelayControl{Role: "target",
-		RelayHostKey: tR.HostKey(), RelayCands: tR.Candidates(), Token: tokB})
-	if err != nil {
-		return proto.RelayOffer{}, false
-	}
-	defer stB.Close()
+	// The relay control stream carries only the arm/ack; the pairing lives on
+	// R's slot table, so the stream is closed here, not held for B.
+	stR.Close()
 
 	// B dials R with tok_b; the caller dials R with tok_a and pins R's host key.
 	return proto.RelayOffer{Name: p.Name, HostKey: tR.HostKey(), Candidates: tR.Candidates(), Token: tokA}, true
@@ -190,9 +255,9 @@ func (s *Server) setupRelay(caller string, tB *mesh.Target, p mesh.RelayPeer, aC
 // openRelay opens a StreamRelay to t with its one RelayControl line pipelined
 // behind the open (Mesh.OpenWithPayload), so a cross-edge stream pays one
 // inter-edge round trip, not two, and awaits the node's confirmation. The wait
-// is bounded by relayTimeout: on the timer it closes the stream, which unblocks
-// the read.
-func (s *Server) openRelay(t *mesh.Target, ctrl proto.RelayControl) (*mesh.Stream, error) {
+// is bounded by timeout: on the timer it closes the stream, which unblocks the
+// read.
+func (s *Server) openRelay(t *mesh.Target, ctrl proto.RelayControl, timeout time.Duration) (*mesh.Stream, error) {
 	var buf bytes.Buffer
 	if err := proto.WriteRelayLine(&buf, ctrl); err != nil {
 		return nil, err
@@ -201,7 +266,7 @@ func (s *Server) openRelay(t *mesh.Target, ctrl proto.RelayControl) (*mesh.Strea
 	if err != nil {
 		return nil, err
 	}
-	timer := time.AfterFunc(relayTimeout, st.Close)
+	timer := time.AfterFunc(timeout, st.Close)
 	defer timer.Stop()
 	var resp proto.RelayControlResp
 	if err := proto.ReadRelayLine(st, &resp); err != nil {
