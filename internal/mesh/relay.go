@@ -100,12 +100,15 @@ func (m *Mesh) PickRelays(roomID, callerKey, targetKey, callerIP string, callerC
 // Filter: has the relay kind, is neither the caller nor the target, and both
 // legs can reach it — the caller -> R leg and the target -> R leg each need R
 // reachable: R has an srflx candidate AND that leg has a srflx candidate of its
-// own (cone NAT punches through R's NAT), or R is co-located with that leg
-// (same observed public IP or private LAN subnet), or R sits on a direct public
-// IP. A symmetric-NAT leg (no srflx) cannot punch a cone-NAT relay, so a relay
-// either side cannot reach is never offered: the caller then reports "no peer
-// relay available" in one round trip instead of stalling on an unreachable
-// relay.
+// own (cone NAT punches through R's NAT), or R is on that leg's private LAN
+// subnet (or the same host via loopback), or R sits on a direct public IP. A
+// shared observed public IP is NOT enough: hosts behind one NAT (sandboxes,
+// CGNAT, cloud NAT gateways) share an egress IP without being mutually
+// reachable or hairpinning, so a symmetric-NAT leg (no srflx) can only reach R
+// over the LAN/loopback or at a direct public IP — never on bare PublicIP
+// equality, which is a Tier-1 ranking signal only. A relay either side cannot
+// reach is never offered: the caller then reports "no peer relay available" in
+// one round trip instead of stalling on an unreachable relay.
 //
 // Rank (priority tiers, not hard filters):
 //  1. co-located with the caller or target (same LAN subnet or public IP)
@@ -133,13 +136,15 @@ func pickRelays(peers []relayPeer, callerKey, targetKey string, an relayAnchors,
 			continue
 		}
 		addrs := hostAddrs(p.PublicIP, p.Candidates)
-		coLocatedA := (an.aPublic != "" && p.PublicIP == an.aPublic) || lanAny(addrs, an.aAddrs)
-		coLocatedB := (an.bPublic != "" && p.PublicIP == an.bPublic) || lanAny(addrs, an.bAddrs)
-		coLocated := coLocatedA || coLocatedB
+		samePubA := an.aPublic != "" && p.PublicIP == an.aPublic
+		samePubB := an.bPublic != "" && p.PublicIP == an.bPublic
+		lanA := lanAny(addrs, an.aAddrs)
+		lanB := lanAny(addrs, an.bAddrs)
+		coLocated := lanA || lanB || samePubA || samePubB
 		pub := directPublic(p)
 		rHasSrflx := hasSrflx(p.Candidates)
-		aReaches := coLocatedA || pub || (an.aHasSrflx && rHasSrflx)
-		bReaches := coLocatedB || pub || (an.bHasSrflx && rHasSrflx)
+		aReaches := lanA || pub || (an.aHasSrflx && rHasSrflx)
+		bReaches := lanB || pub || (an.bHasSrflx && rHasSrflx)
 		if !aReaches || !bReaches {
 			continue
 		}
@@ -248,12 +253,19 @@ func lanAny(addrs, others []netip.Addr) bool {
 	return false
 }
 
-// lanMatch reports whether two addresses are the same private LAN: both
+// lanMatch reports whether two addresses are on the same reachable local
+// segment: both loopback (the same host's stack, e.g. 127.0.0.1 / ::1), or both
 // private, the same family, and equal under a /24 (IPv4) or /64 (IPv6) mask.
 // PrefixFrom keeps the interface address (Masked derives the subnet), so it
 // never collapses a host onto a masked network.
 func lanMatch(a, b netip.Addr) bool {
-	if !a.IsValid() || !b.IsValid() || !a.IsPrivate() || !b.IsPrivate() || a.Is4() != b.Is4() {
+	if !a.IsValid() || !b.IsValid() || a.Is4() != b.Is4() {
+		return false
+	}
+	if a.IsLoopback() && b.IsLoopback() {
+		return true // same host: loopback is not "private" but is reachable
+	}
+	if !a.IsPrivate() || !b.IsPrivate() {
 		return false
 	}
 	bits := 64
