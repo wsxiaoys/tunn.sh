@@ -4,23 +4,15 @@
 // node (e2e/webharness), counts the sockets, and severs the transport to check
 // the ET-style resume client reattaches underneath: the SAME session — the PTY
 // and its shell state — survives the gap, so the terminal never drops.
-import { type ChildProcess, spawn } from "node:child_process";
-import { createInterface } from "node:readline";
+import { type ChildProcess } from "node:child_process";
 import { expect, test, type Page, type WebSocket as PWWebSocket } from "@playwright/test";
+import { startHarness } from "./harness";
 
 let harness: ChildProcess;
 let info: { link: string; relay: string; room: string; node: string };
 
 test.beforeAll(async () => {
-  harness = spawn("go", ["run", "./e2e/webharness", "--app-url", "http://localhost:5173"], {
-    cwd: new URL("../../..", import.meta.url).pathname,
-    stdio: ["ignore", "pipe", "inherit"],
-  });
-  const lines = createInterface({ input: harness.stdout! });
-  info = await new Promise((resolve, reject) => {
-    lines.once("line", (l) => resolve(JSON.parse(l)));
-    harness.once("exit", (c) => reject(new Error(`webharness exited ${c}`)));
-  });
+  ({ harness, info } = await startHarness());
 });
 
 test.afterAll(() => {
