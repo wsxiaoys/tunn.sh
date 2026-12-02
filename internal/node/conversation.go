@@ -183,6 +183,14 @@ func (s *session) sendPrompt(ctx context.Context, req convReq) convSend {
 	if ptmx == nil {
 		return convSend{Error: "no active terminal"}
 	}
+	// Strip embedded bracketed-paste markers so pasted logs cannot break out of
+	// the paste envelope early.
+	text = strings.ReplaceAll(text, "\x1b[200~", "")
+	text = strings.ReplaceAll(text, "\x1b[201~", "")
+	text = strings.TrimSpace(text)
+	if text == "" {
+		return convSend{Error: "empty prompt"}
+	}
 	if _, err := io.WriteString(ptmx, "\x1b[200~"+text+"\x1b[201~"); err != nil {
 		return convSend{Error: "terminal write failed"}
 	}
