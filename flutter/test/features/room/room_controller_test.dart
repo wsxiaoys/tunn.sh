@@ -1,3 +1,5 @@
+import 'dart:async';
+
 import 'package:conduit/core/app_failure.dart';
 import 'package:conduit/features/room/domain/room_identity.dart';
 import 'package:conduit/features/room/domain/room_info.dart';
@@ -261,5 +263,168 @@ void main() {
       expect(controller.room!.nodes.single.name, 'laptop');
       expect(controller.errorMessage, isNull);
     });
+
+    test('caches the refreshed room', () async {
+      final repository = InMemoryRoomRepository(paired: true);
+      final client = FakeRoomClient(info: _cachedRoom);
+      final controller = build(repository, client);
+      await controller.init();
+
+      client.info = _freshRoom;
+      await controller.refreshSilently();
+
+      expect(repository.cachedRoom!.nodes.map((node) => node.name), [
+        'gpu',
+        'laptop',
+      ]);
+    });
+  });
+
+  group('stale-while-revalidate cold start', () {
+    test(
+      'shows the cached room while connecting, then the fresh one',
+      () async {
+        final repository = InMemoryRoomRepository(
+          paired: true,
+          cachedRoom: _cachedRoom,
+        );
+        await repository.createIdentity();
+        final client = FakeRoomClient(info: _freshRoom)
+          ..gate = Completer<void>();
+        final controller = build(repository, client);
+
+        final initDone = controller.init();
+        await pumpEventQueue();
+
+        // The relay fetch is still in flight: the cached room is on screen.
+        expect(client.fetchCount, 1);
+        expect(controller.status, RoomStatus.connecting);
+        expect(controller.room, isNotNull);
+        expect(controller.room!.nodes.single.name, 'laptop');
+
+        client.gate!.complete();
+        await initDone;
+
+        expect(controller.status, RoomStatus.ready);
+        expect(controller.room!.nodes.map((node) => node.name), [
+          'gpu',
+          'laptop',
+        ]);
+        expect(controller.errorMessage, isNull);
+        expect(repository.cachedRoom!.nodes.map((node) => node.name), [
+          'gpu',
+          'laptop',
+        ]);
+      },
+    );
+
+    test(
+      'keeps the cached room and reports the error when the fetch fails',
+      () async {
+        final repository = InMemoryRoomRepository(
+          paired: true,
+          cachedRoom: _cachedRoom,
+        );
+        await repository.createIdentity();
+        final client = FakeRoomClient(
+          error: const AppFailure('relay unreachable'),
+        );
+        final controller = build(repository, client);
+
+        await controller.init();
+
+        expect(controller.status, RoomStatus.error);
+        expect(controller.room, isNotNull);
+        expect(controller.room!.nodes.single.name, 'laptop');
+        expect(controller.errorMessage, contains('relay unreachable'));
+        // A failed refresh does not throw away the last-known room.
+        expect(repository.cachedRoom, isNotNull);
+      },
+    );
+
+    test(
+      'a successful connect persists the room for the next launch',
+      () async {
+        final repository = InMemoryRoomRepository(paired: true);
+        final controller = build(repository, FakeRoomClient(info: _cachedRoom));
+
+        await controller.init();
+
+        expect(repository.cachedRoom!.room, 'ab12');
+      },
+    );
+
+    test('an explicit disconnect never reads the cache on relaunch', () async {
+      final repository = InMemoryRoomRepository(
+        paired: false,
+        cachedRoom: _cachedRoom,
+      );
+      await repository.createIdentity();
+      final controller = build(repository, FakeRoomClient());
+
+      await controller.init();
+
+      expect(controller.status, RoomStatus.needsSetup);
+      expect(controller.room, isNull);
+    });
+
+    test('disconnect clears the cached room', () async {
+      final repository = InMemoryRoomRepository(paired: true);
+      final controller = build(repository, FakeRoomClient(info: _cachedRoom));
+      await controller.init();
+      expect(repository.cachedRoom, isNotNull);
+
+      await controller.disconnect();
+
+      expect(repository.cachedRoom, isNull);
+      expect(controller.room, isNull);
+    });
+
+    test('regenerateIdentity clears the cached room', () async {
+      final repository = InMemoryRoomRepository(paired: true);
+      final controller = build(repository, FakeRoomClient(info: _cachedRoom));
+      await controller.init();
+      expect(repository.cachedRoom, isNotNull);
+
+      await controller.regenerateIdentity();
+
+      expect(repository.cachedRoom, isNull);
+      expect(controller.room, isNull);
+      expect(controller.status, RoomStatus.needsSetup);
+    });
+
+    test('a refused reinstall probe falls back to onboarding and clears the '
+        'cache', () async {
+      // Paired flag unset (storage wiped) but a stale cache somehow survived.
+      final repository = InMemoryRoomRepository(cachedRoom: _cachedRoom);
+      await repository.createIdentity();
+      final client = FakeRoomClient(
+        error: const AppFailure('permission denied'),
+      );
+      final controller = build(repository, client);
+
+      await controller.init();
+
+      expect(controller.status, RoomStatus.needsSetup);
+      expect(controller.room, isNull);
+      expect(repository.cachedRoom, isNull);
+    });
   });
 }
+
+const _cachedRoom = RoomInfo(
+  room: 'ab12',
+  self: 'meng',
+  admin: true,
+  nodes: [RoomNode(name: 'laptop', online: true)],
+);
+
+const _freshRoom = RoomInfo(
+  room: 'ab12',
+  self: 'meng',
+  admin: true,
+  nodes: [
+    RoomNode(name: 'gpu', online: true),
+    RoomNode(name: 'laptop', online: false),
+  ],
+);

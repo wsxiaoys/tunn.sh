@@ -2,6 +2,7 @@ import 'package:conduit/core/storage/local_kv_store.dart';
 import 'package:conduit/features/room/data/dartssh2_ssh_key_service.dart';
 import 'package:conduit/features/room/data/secure_room_repository.dart';
 import 'package:conduit/features/room/domain/room_identity.dart';
+import 'package:conduit/features/room/domain/room_info.dart';
 import 'package:flutter_test/flutter_test.dart';
 
 import '../../support/test_doubles.dart';
@@ -89,6 +90,80 @@ void main() {
       expect(secureStorage.keys, {'tunn.room.identity.v1'});
       expect(await kvStore.read('tunn.room.relay.v1'), isNotNull);
       expect(await kvStore.read('tunn.room.paired.v1'), 'true');
+    });
+
+    group('cached room', () {
+      const room = RoomInfo(
+        room: 'ab12',
+        self: 'meng',
+        admin: true,
+        nodes: [
+          RoomNode(
+            name: 'laptop',
+            online: true,
+            hostKey: 'ssh-ed25519 LAPTOP',
+            shell: 'herdr',
+          ),
+        ],
+      );
+
+      test('is null before anything is cached', () async {
+        expect(await repository.loadCachedRoom(), isNull);
+      });
+
+      test(
+        'persists to local storage, not the Keychain, and reloads',
+        () async {
+          await repository.saveCachedRoom(room);
+
+          expect(await kvStore.read('tunn.room.cache.v1'), isNotNull);
+          expect(secureStorage.keys, isNot(contains('tunn.room.cache.v1')));
+
+          // A fresh repository over the same store reads it back.
+          final reloaded = await SecureRoomRepository(
+            secureStorage,
+            kvStore,
+            const Dartssh2SshKeyService(),
+          ).loadCachedRoom();
+          expect(reloaded, isNotNull);
+          expect(reloaded!.room, 'ab12');
+          expect(reloaded.self, 'meng');
+          expect(reloaded.admin, isTrue);
+          expect(reloaded.nodes.single.name, 'laptop');
+          expect(reloaded.nodes.single.hostKey, 'ssh-ed25519 LAPTOP');
+          expect(reloaded.nodes.single.shell, 'herdr');
+        },
+      );
+
+      test('saving null clears it', () async {
+        await repository.saveCachedRoom(room);
+        await repository.saveCachedRoom(null);
+
+        expect(await repository.loadCachedRoom(), isNull);
+        expect(await kvStore.read('tunn.room.cache.v1'), isNull);
+      });
+
+      test('tolerates corrupt JSON', () async {
+        for (final raw in [
+          '{not json',
+          '[1,2,3]',
+          '{"self":"meng"}',
+          '{"room":"ab12","nodes":"oops"}',
+          '{"room":"ab12","admin":"yes"}',
+        ]) {
+          await kvStore.write('tunn.room.cache.v1', raw);
+          expect(await repository.loadCachedRoom(), isNull, reason: raw);
+        }
+      });
+
+      test('clearIdentity clears it', () async {
+        await repository.createIdentity();
+        await repository.saveCachedRoom(room);
+
+        await repository.clearIdentity();
+
+        expect(await repository.loadCachedRoom(), isNull);
+      });
     });
   });
 }

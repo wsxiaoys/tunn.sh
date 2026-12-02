@@ -561,6 +561,7 @@ class InMemoryRoomRepository implements RoomRepository {
     this.identity,
     this.relay = const RelayConfig(),
     this.paired,
+    this.cachedRoom,
   });
 
   RoomIdentity? identity;
@@ -591,6 +592,7 @@ class InMemoryRoomRepository implements RoomRepository {
   Future<void> clearIdentity() async {
     identity = null;
     paired = false;
+    cachedRoom = null;
   }
 
   @override
@@ -604,6 +606,18 @@ class InMemoryRoomRepository implements RoomRepository {
 
   @override
   Future<void> savePaired(bool isPaired) async => paired = isPaired;
+
+  RoomInfo? cachedRoom;
+  int saveCachedRoomCount = 0;
+
+  @override
+  Future<RoomInfo?> loadCachedRoom() async => cachedRoom;
+
+  @override
+  Future<void> saveCachedRoom(RoomInfo? room) async {
+    saveCachedRoomCount += 1;
+    cachedRoom = room;
+  }
 }
 
 /// A [RoomClient] that returns a canned room (or throws it).
@@ -615,6 +629,10 @@ class FakeRoomClient implements RoomClient {
   int fetchCount = 0;
   RelayConfig? lastRelay;
 
+  /// When set, every fetch waits on it before answering, so a test can observe
+  /// the controller while the relay round-trip is still in flight.
+  Completer<void>? gate;
+
   @override
   Future<RoomInfo> fetchRoom({
     required RelayConfig relay,
@@ -622,6 +640,10 @@ class FakeRoomClient implements RoomClient {
   }) async {
     fetchCount += 1;
     lastRelay = relay;
+    final pending = gate;
+    if (pending != null) {
+      await pending.future;
+    }
     final failure = error;
     if (failure != null) {
       throw failure;
