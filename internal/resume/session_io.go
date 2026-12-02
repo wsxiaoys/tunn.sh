@@ -55,8 +55,11 @@ func (s *session) readLoop(tr net.Conn, br *bufio.Reader, gen uint64) {
 			s.queueLocked(frame{typ: framePong})
 			s.mu.Unlock()
 		case framePong:
-			s.notePongLocked()
+			d, ok := s.notePongLocked()
 			s.mu.Unlock()
+			if ok && s.cfg.OnRTT != nil {
+				s.cfg.OnRTT(d)
+			}
 		case frameClose:
 			s.mu.Unlock()
 			s.terminate(io.EOF)
@@ -142,10 +145,12 @@ func (s *session) unfreeze() {
 }
 
 // notePongLocked records the round-trip of the outstanding PING (mu must be
-// held) and fans the sample out to any SampleRTT waiter.
-func (s *session) notePongLocked() {
+// held) and fans the sample out to any SampleRTT waiter. It returns the sample
+// and true when an outstanding PING was matched, so the caller can invoke
+// Config.OnRTT after releasing mu.
+func (s *session) notePongLocked() (time.Duration, bool) {
 	if s.lastPingSent.IsZero() {
-		return
+		return 0, false
 	}
 	d := time.Since(s.lastPingSent)
 	s.lastPingSent = time.Time{}
@@ -155,6 +160,7 @@ func (s *session) notePongLocked() {
 	case s.rttCh <- d:
 	default:
 	}
+	return d, true
 }
 
 // writeLoop drains queued control frames and the outgoing replay buffer to one

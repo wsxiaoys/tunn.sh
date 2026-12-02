@@ -66,6 +66,12 @@ type Config struct {
 	ReapInterval time.Duration
 	// Backoff is the client's reconnect schedule; the last entry repeats.
 	Backoff []time.Duration
+	// OnRTT, when set, is called with each fresh end-to-end RTT sample
+	// measured to the peer (initial OPEN/OK, reconnect REATTACH/CHALLENGE,
+	// and periodic keepalive PING/PONG). It is not called for SwapTransport
+	// handoffs, which return the measured RTT directly so the caller can
+	// publish the new route kind alongside it. It must not block.
+	OnRTT func(time.Duration)
 }
 
 // Default caps, matching EternalTerminal's asymmetric dual-buffer model.
@@ -382,6 +388,7 @@ func (s *session) setReattach(tr net.Conn, replayStart uint64) (uint64, bool) {
 	s.sentOffset = replayStart
 	s.trimLocked()
 	s.lastRecv = time.Now()
+	s.lastPingSent = time.Time{}
 	s.detachedAt = time.Time{}
 	s.broadcastLocked()
 	if old != nil {
@@ -399,9 +406,27 @@ func (s *session) setOpen(tr net.Conn) uint64 {
 	s.connected = true
 	s.sentOffset = s.sendOffset
 	s.lastRecv = time.Now()
+	s.lastPingSent = time.Time{}
 	s.broadcastLocked()
 	s.mu.Unlock()
 	return gen
+}
+
+// setRTT records an end-to-end RTT sample measured on the current transport
+// (e.g. OPEN → OK or REATTACH → CHALLENGE), fans it out to any SampleRTT
+// waiter, and — when notify is true — invokes Config.OnRTT outside s.mu.
+func (s *session) setRTT(d time.Duration, notify bool) {
+	s.mu.Lock()
+	s.rtt = d
+	s.haveRTT = true
+	select {
+	case s.rttCh <- d:
+	default:
+	}
+	s.mu.Unlock()
+	if notify && s.cfg.OnRTT != nil {
+		s.cfg.OnRTT(d)
+	}
 }
 
 // genOf returns the current transport generation.

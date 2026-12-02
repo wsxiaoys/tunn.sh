@@ -65,7 +65,10 @@ func (r *runner) pipeResume(ctx context.Context, w *winner, carry <-chan *winner
 		return r.redial(rctx)
 	}
 
-	cl, err := resume.NewClient(dial, resume.ClientDefaults())
+	r.setRouteKind(w.kind)
+	rcfg := resume.ClientDefaults()
+	rcfg.OnRTT = r.reportLiveRTT
+	cl, err := resume.NewClient(dial, rcfg)
 	if err != nil {
 		_ = w.rw.Close()
 		return err

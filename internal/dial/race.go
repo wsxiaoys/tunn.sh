@@ -164,10 +164,38 @@ func (r *runner) headStart() time.Duration {
 // is only a candidate until SwapTransport succeeds, so surfacing it would show
 // a route the session is not actually riding yet.
 func (r *runner) reportRoute(w *winner) {
+	r.setRouteKind(w.kind)
 	if r.cfg.OnRoute == nil || w.rttPending {
 		return
 	}
 	r.cfg.OnRoute(Route{Kind: w.kind, RTT: w.rtt})
+}
+
+func (r *runner) setRouteKind(kind string) {
+	r.routeMu.Lock()
+	r.routeKind = kind
+	r.routeMu.Unlock()
+}
+
+func (r *runner) currentRouteKind() string {
+	r.routeMu.Lock()
+	kind := r.routeKind
+	r.routeMu.Unlock()
+	return kind
+}
+
+// reportLiveRTT forwards a fresh end-to-end RTT sample from the resume engine
+// (OPEN/OK, reconnect REATTACH/CHALLENGE, or keepalive PING/PONG) through
+// Config.OnRoute alongside the live session's current route kind.
+func (r *runner) reportLiveRTT(d time.Duration) {
+	if r.cfg.OnRoute == nil || d <= 0 {
+		return
+	}
+	kind := r.currentRouteKind()
+	if kind == "" {
+		return
+	}
+	r.cfg.OnRoute(Route{Kind: kind, RTT: d})
 }
 
 func (r *runner) wanWindow() time.Duration {
@@ -450,9 +478,13 @@ func (r *runner) dialWinner(ctx context.Context, c proto.Candidate, kind, token 
 			// accepts the stream (QUIC sends nothing for an opened-but-unwritten
 			// stream), then read the partner's DirectAck, which R writes once
 			// both legs attach to the pairing slot. Reading the ack proves the
-			// pairing end-to-end and clears it off the session stream; its round
-			// trip includes the rendezvous, so it is this path's real latency
-			// sample.
+			// pairing end-to-end and clears it off the session stream, but its
+			// timing is NOT an end-to-end RTT sample: when the target attached
+			// to R first, DirectAck only traverses caller ↔ R and omits the
+			// R ↔ target hop completely. Leave rtt at 0 so neither the UI nor
+			// upgrade selection mistakes caller ↔ R latency for end-to-end RTT;
+			// the resume engine measures true end-to-end RTT on OPEN/OK,
+			// REATTACH/CHALLENGE, and keepalive PING/PONG.
 			_ = pipe.SetDeadline(time.Now().Add(prefaceTimeout))
 			if err := proto.WriteRelayLegOpen(pipe); err != nil {
 				_ = pipe.Close()
@@ -463,7 +495,7 @@ func (r *runner) dialWinner(ctx context.Context, c proto.Candidate, kind, token 
 				return nil, err
 			}
 			_ = pipe.SetDeadline(time.Time{})
-			return &winner{kind: kind, rw: pipe, rtt: time.Since(dialStart)}, nil
+			return &winner{kind: kind, rw: pipe}, nil
 		}
 		w := &winner{kind: kind, rw: pipe, rtt: rtt}
 		if !qconn.ConnectionState().TLS.HandshakeComplete {
@@ -515,7 +547,11 @@ func (r *runner) dialWinner(ctx context.Context, c proto.Candidate, kind, token 
 		return nil, err
 	}
 	_ = st.SetDeadline(time.Time{})
-	return &winner{kind: kind, rw: &quicPipe{st: st, conn: qconn}, rtt: time.Since(start)}, nil
+	var rtt time.Duration
+	if kind != "peer-relay" {
+		rtt = time.Since(start)
+	}
+	return &winner{kind: kind, rw: &quicPipe{st: st, conn: qconn}, rtt: rtt}, nil
 }
 
 // directRung3 reports whether a freshly dialed QUIC connection must be served

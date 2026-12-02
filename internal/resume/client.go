@@ -14,6 +14,11 @@ import (
 // session or handshake limit); the client retries after a backoff.
 var errBusyServer = errors.New("resume: server busy")
 
+// ErrSwapRejected is returned by SwapTransportIf when its accept predicate
+// rejects the candidate transport after measuring the end-to-end
+// REATTACH → CHALLENGE round trip. The live transport is untouched.
+var ErrSwapRejected = errors.New("resume: swap rejected")
+
 // DialFunc opens one candidate transport to the peer's resume listener.
 type DialFunc func() (net.Conn, error)
 
@@ -208,6 +213,7 @@ func (c *Client) open(tr net.Conn) (*bufio.Reader, error) {
 	payload := make([]byte, 0, SidLen+SecretLen)
 	payload = append(payload, c.sid[:]...)
 	payload = append(payload, c.secret...)
+	start := time.Now()
 	if err := writeFrame(tr, frameOpen, payload); err != nil {
 		return fail(err)
 	}
@@ -215,6 +221,7 @@ func (c *Client) open(tr net.Conn) (*bufio.Reader, error) {
 	if err != nil {
 		return fail(err)
 	}
+	rtt := time.Since(start)
 	if typ == frameInvalid {
 		return fail(invalidFrom(pl))
 	}
@@ -224,6 +231,7 @@ func (c *Client) open(tr net.Conn) (*bufio.Reader, error) {
 	c.opened = true
 	_ = tr.SetDeadline(time.Time{})
 	c.s.setOpen(tr)
+	c.s.setRTT(rtt, true)
 	return br, nil
 }
 
@@ -231,17 +239,28 @@ func (c *Client) open(tr net.Conn) (*bufio.Reader, error) {
 // success, installs tr as the session's transport (bumping the generation and
 // scheduling the previous transport's close). It never disturbs the currently
 // active transport until the peer has authenticated us: every failure closes
-// only tr. It is used both by the reconnect loop and by SwapTransport's live
-// transport handoff.
+// only tr. It is used by the reconnect loop.
 func (c *Client) reattach(tr net.Conn) (*bufio.Reader, error) {
+	br, _, err := c.reattachWithGate(tr, nil, true)
+	return br, err
+}
+
+// reattachWithGate performs the tunnres! REATTACH challenge-response on tr,
+// measuring the 1-RTT end-to-end REATTACH → CHALLENGE round trip to the peer.
+// When accept is non-nil and returns false for that RTT, tr is closed BEFORE
+// frameAuth is sent — so the peer never switches its transport — and
+// ErrSwapRejected is returned alongside the measured RTT. On success it
+// installs tr, updates the session's RTT (firing Config.OnRTT only when
+// notifyRTT is true), and returns the buffered reader and measured RTT.
+func (c *Client) reattachWithGate(tr net.Conn, accept func(time.Duration) bool, notifyRTT bool) (*bufio.Reader, time.Duration, error) {
 	c.setHandshakeDeadline(tr)
-	fail := func(err error) (*bufio.Reader, error) {
+	fail := func(rtt time.Duration, err error) (*bufio.Reader, time.Duration, error) {
 		tr.Close()
-		return nil, err
+		return nil, rtt, err
 	}
 	br := bufio.NewReader(tr)
 	if err := writeMagic(tr); err != nil {
-		return fail(err)
+		return fail(0, err)
 	}
 	_, _, recv := c.s.offsets()
 	payload := make([]byte, 0, SidLen+8)
@@ -249,39 +268,45 @@ func (c *Client) reattach(tr net.Conn) (*bufio.Reader, error) {
 	var ob [8]byte
 	binary.BigEndian.PutUint64(ob[:], recv)
 	payload = append(payload, ob[:]...)
+	start := time.Now()
 	if err := writeFrame(tr, frameReattach, payload); err != nil {
-		return fail(err)
+		return fail(0, err)
 	}
 	typ, pl, err := readFrame(br)
 	if err != nil {
-		return fail(err)
+		return fail(0, err)
 	}
+	rtt := time.Since(start)
 	if typ == frameInvalid {
-		return fail(invalidFrom(pl))
+		return fail(rtt, invalidFrom(pl))
 	}
 	if typ != frameChallenge || len(pl) != NonceLen {
-		return fail(errBadFrame)
+		return fail(rtt, errBadFrame)
+	}
+	if accept != nil && !accept(rtt) {
+		return fail(rtt, ErrSwapRejected)
 	}
 	tag := authMAC(c.secret, pl, c.sid[:], recv)
 	if err := writeFrame(tr, frameAuth, tag); err != nil {
-		return fail(err)
+		return fail(rtt, err)
 	}
 	typ, pl, err = readFrame(br)
 	if err != nil {
-		return fail(err)
+		return fail(rtt, err)
 	}
 	if typ == frameInvalid {
-		return fail(invalidFrom(pl))
+		return fail(rtt, invalidFrom(pl))
 	}
 	if typ != frameOK || len(pl) != 8 {
-		return fail(errBadFrame)
+		return fail(rtt, errBadFrame)
 	}
 	serverRecv := binary.BigEndian.Uint64(pl)
 	if _, ok := c.s.setReattach(tr, serverRecv); !ok {
-		return fail(ErrInvalidSession)
+		return fail(rtt, ErrInvalidSession)
 	}
 	_ = tr.SetDeadline(time.Time{})
-	return br, nil
+	c.s.setRTT(rtt, notifyRTT)
+	return br, rtt, nil
 }
 
 // serveTransport serves tr and any transports swapped in for it, until the
@@ -403,33 +428,45 @@ func (c *Client) ProbeNow() {
 // failed handshake or a detached session closes newTr and leaves the live
 // transport untouched.
 func (c *Client) SwapTransport(ctx context.Context, newTr net.Conn) error {
+	_, err := c.SwapTransportIf(ctx, newTr, nil)
+	return err
+}
+
+// SwapTransportIf is SwapTransport with an RTT gate: it measures the end-to-end
+// 1-RTT REATTACH → CHALLENGE round trip to the peer on newTr and passes it to
+// accept (when non-nil) BEFORE sending frameAuth. If accept returns false,
+// newTr is closed, the live transport is unfrozen untouched, and
+// (rtt, ErrSwapRejected) is returned. On success it installs newTr, records
+// rtt as the session's current RTT (without firing Config.OnRTT, so the caller
+// can publish the new route kind alongside rtt), and returns (rtt, nil).
+func (c *Client) SwapTransportIf(ctx context.Context, newTr net.Conn, accept func(time.Duration) bool) (time.Duration, error) {
 	c.swapMu.Lock()
 	defer c.swapMu.Unlock()
 	if ctx != nil && ctx.Err() != nil {
 		_ = newTr.Close()
-		return ctx.Err()
+		return 0, ctx.Err()
 	}
 	if c.s.isClosed() {
 		_ = newTr.Close()
-		return ErrClosed
+		return 0, ErrClosed
 	}
 	if !c.s.freeze(c.s.genOf()) {
 		// No live transport to hand off from (already detached or superseded):
 		// let the reconnect loop own recovery instead of swapping.
 		_ = newTr.Close()
-		return errors.New("resume: no live transport to swap")
+		return 0, errors.New("resume: no live transport to swap")
 	}
-	br, err := c.reattach(newTr)
+	br, rtt, err := c.reattachWithGate(newTr, accept, false)
 	if err != nil {
 		c.s.unfreeze()
-		return err
+		return rtt, err
 	}
 	// reattach installed newTr and scheduled the old transport's close. Wake the
 	// frozen read loop (it returns because its generation is now stale); the Run
 	// loop starts serving the new transport.
 	c.s.unfreeze()
 	c.swapCh <- &swapConn{tr: newTr, br: br}
-	return nil
+	return rtt, nil
 }
 
 // invalidFrom maps a frameInvalid reason to an error. Busy/limit rejections are

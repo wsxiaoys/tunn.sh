@@ -633,3 +633,100 @@ func TestUpgradeLoopPeerRelayLateral(t *testing.T) {
 	t.Run("materially-faster-swaps", func(t *testing.T) { run(t, 50*time.Millisecond, true) })
 	t.Run("within-margin-stays", func(t *testing.T) { run(t, 0, false) })
 }
+
+// TestPeerRelayUpgradeMeasuresEndToEndRTT pins the regression where a peer
+// relay R that sits near the caller (fast DirectAck on caller ↔ R) but far
+// from the target (slow R ↔ target) previously reported caller ↔ R latency:
+//   - when the live central relay is faster than caller ↔ R ↔ target, the
+//     upgrade MUST reject the peer relay (not swap on the fast DirectAck);
+//   - when the peer relay is still faster end-to-end than the live relay,
+//     the swap MUST report the real end-to-end RTT (including R ↔ target),
+//     not the ~1ms caller ↔ R DirectAck time.
+func TestPeerRelayUpgradeMeasuresEndToEndRTT(t *testing.T) {
+	t.Run("rejects-near-relay-with-slow-target-hop", func(t *testing.T) {
+		// Fast live relay (~1ms); peer relay answers DirectAck immediately on
+		// loopback, but its R ↔ target leg adds 60ms per read/write (~120ms RTT).
+		cl, mgr := loopbackResumeClientDelayed(t, 0)
+		prNode := startTestNode(t, testHostKey(t), "tok", func(c net.Conn) {
+			_ = mgr.Serve(&slowConn{Conn: c, d: 60 * time.Millisecond})
+		})
+		off := proto.RelayOffer{
+			Name:       "near-r-slow-b",
+			HostKey:    prNode.hostKeyLine,
+			Candidates: []proto.Candidate{{Type: "host", Host: "127.0.0.1", Port: prNode.port}},
+			Token:      "tok",
+		}
+		tr := &prTransport{resp: proto.RelayResp{OK: true, Relays: []proto.RelayOffer{off}}}
+		routes := make(chan Route, 8)
+		r := newPeerRelayRunner(t, Config{
+			Target: "x", HeadStart: 20 * time.Millisecond, PeerRelayWindow: 2 * time.Second,
+			UpgradeDelay: 10 * time.Millisecond, UpgradeWindow: 2 * time.Second,
+			UpgradeCooldown: 20 * time.Millisecond,
+			UpgradeBackoff:  []time.Duration{20 * time.Millisecond},
+			OnRoute:         func(rt Route) { routes <- rt },
+		}, tr)
+		r.cfg.learnPeer = func(context.Context) (peer, error) { return peer{}, nil }
+		r.setPathTier(pathRelay)
+
+		ctx, cancel := context.WithCancel(context.Background())
+		defer cancel()
+		go r.upgradeLoop(ctx, cl)
+
+		select {
+		case rt := <-routes:
+			t.Fatalf("upgraded to a near peer relay with a slow target hop: %+v", rt)
+		case <-time.After(600 * time.Millisecond):
+		}
+		if tr.calls.Load() == 0 {
+			t.Fatal("the peer-relay stage never ran; the negative case proved nothing")
+		}
+		if got := r.currentTier(); got != pathRelay {
+			t.Fatalf("tier = %v, want relay", got)
+		}
+	})
+
+	t.Run("reports-end-to-end-rtt-including-target-hop", func(t *testing.T) {
+		// Slow live relay (~240ms RTT); peer relay answers DirectAck immediately
+		// on loopback, and its R ↔ target leg adds 40ms per read/write (~80ms RTT).
+		cl, mgr := loopbackResumeClientDelayed(t, 120*time.Millisecond)
+		const targetHopDelay = 40 * time.Millisecond
+		prNode := startTestNode(t, testHostKey(t), "tok", func(c net.Conn) {
+			_ = mgr.Serve(&slowConn{Conn: c, d: targetHopDelay})
+		})
+		off := proto.RelayOffer{
+			Name:       "near-r-mid-b",
+			HostKey:    prNode.hostKeyLine,
+			Candidates: []proto.Candidate{{Type: "host", Host: "127.0.0.1", Port: prNode.port}},
+			Token:      "tok",
+		}
+		tr := &prTransport{resp: proto.RelayResp{OK: true, Relays: []proto.RelayOffer{off}}}
+		routes := make(chan Route, 8)
+		r := newPeerRelayRunner(t, Config{
+			Target: "x", HeadStart: 20 * time.Millisecond, PeerRelayWindow: 2 * time.Second,
+			UpgradeDelay: 10 * time.Millisecond, UpgradeWindow: 2 * time.Second,
+			UpgradeCooldown: 20 * time.Millisecond,
+			UpgradeBackoff:  []time.Duration{20 * time.Millisecond},
+			OnRoute:         func(rt Route) { routes <- rt },
+		}, tr)
+		r.cfg.learnPeer = func(context.Context) (peer, error) { return peer{}, nil }
+		r.setPathTier(pathRelay)
+
+		ctx, cancel := context.WithCancel(context.Background())
+		defer cancel()
+		go r.upgradeLoop(ctx, cl)
+
+		select {
+		case rt := <-routes:
+			if rt.Kind != "peer-relay" {
+				t.Fatalf("upgraded route kind = %q, want peer-relay", rt.Kind)
+			}
+			// DirectAck on loopback took ~1ms; end-to-end RTT must include the
+			// R ↔ target hop (at least targetHopDelay).
+			if rt.RTT < targetHopDelay {
+				t.Fatalf("peer-relay route RTT = %s; want >= %s (end-to-end, not caller↔R)", rt.RTT, targetHopDelay)
+			}
+		case <-time.After(6 * time.Second):
+			t.Fatal("upgradeLoop never upgraded to the faster peer relay")
+		}
+	})
+}

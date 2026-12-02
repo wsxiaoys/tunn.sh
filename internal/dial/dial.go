@@ -287,6 +287,12 @@ type runner struct {
 	// redial and every successful swap update it. It replaces the old
 	// upgraded bool: a fall back to a slower tier is what re-arms the probe.
 	pathTier atomic.Int32
+	// routeMu guards routeKind: the kind of the live session's active route
+	// ("direct", "direct-wan", "peer-relay", "relay"), used by reportLiveRTT
+	// to publish updated end-to-end RTT samples from the resume engine alongside
+	// the current route kind.
+	routeMu   sync.Mutex
+	routeKind string
 	// upgradeKick wakes the background upgrade loop immediately (buffered 1)
 	// when the live path falls back to a slower tier, so the re-probe does not
 	// wait out the loop's current backoff or cooldown. Nil when no loop is
