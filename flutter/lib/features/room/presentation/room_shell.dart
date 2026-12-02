@@ -150,14 +150,16 @@ class _RoomShellState extends State<RoomShell> with WidgetsBindingObserver {
   /// Keeps the running proxy's node list in step with the room, and stops it
   /// when the room is re-enrolled (a new identity invalidates the key it holds).
   void _syncSocksProxy() {
-    final proxy = widget.socksProxy;
-    if (proxy == null) {
-      return;
-    }
     if (widget.roomController.status == RoomStatus.needsSetup) {
-      proxy.stop();
+      // Disconnected or re-enrolled: tear the proxy down and drop every tab,
+      // even when this build has no embedded engine (socksProxy == null).
+      widget.socksProxy?.stop();
       _socksNodesSynced = null;
       unawaited(_browserWorkspace.closeAllTabs());
+      return;
+    }
+    final proxy = widget.socksProxy;
+    if (proxy == null) {
       return;
     }
     if (!proxy.isRunning) {
@@ -299,6 +301,7 @@ class _RoomShellState extends State<RoomShell> with WidgetsBindingObserver {
       onOpenAppearance: _openAppearance,
       onOpenTrustedKeys: _openTrustedKeys,
       onLock: _lock,
+      onDisconnect: _disconnect,
       browser: _browserWorkspace,
       onOpenBrowser: () => unawaited(_openBrowser()),
     );
@@ -388,5 +391,19 @@ class _RoomShellState extends State<RoomShell> with WidgetsBindingObserver {
   Future<void> _lock() async {
     await widget.workspaceController.closeAll();
     widget.lockController.lock();
+  }
+
+  /// Disconnects from the room: tears down every live terminal session and
+  /// browser tab, stops the room's SOCKS5 proxy, and returns to onboarding
+  /// (via [RoomController.disconnect], which persists the disconnected state).
+  Future<void> _disconnect() async {
+    await widget.workspaceController.closeAll();
+    await _browserWorkspace.closeAllTabs();
+    final proxy = widget.socksProxy;
+    if (proxy != null && proxy.isRunning) {
+      proxy.stop();
+    }
+    _socksNodesSynced = null;
+    await widget.roomController.disconnect();
   }
 }

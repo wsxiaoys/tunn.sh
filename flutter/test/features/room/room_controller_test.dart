@@ -45,7 +45,8 @@ void main() {
   });
 
   test('a reinstall with an existing Keychain identity auto-connects', () async {
-    final repository = InMemoryRoomRepository(paired: false);
+    // Storage wiped (unset paired flag) but the Keychain identity survived.
+    final repository = InMemoryRoomRepository();
     await repository.createIdentity();
     final client = FakeRoomClient(
       info: const RoomInfo(
@@ -62,6 +63,45 @@ void main() {
     expect(controller.status, RoomStatus.ready);
     expect(await repository.loadPaired(), isTrue);
     expect(client.fetchCount, 1);
+  });
+
+  test('an explicit disconnect keeps onboarding across a relaunch', () async {
+    final repository = InMemoryRoomRepository(paired: true);
+    final client = FakeRoomClient(
+      info: const RoomInfo(room: 'ab12', self: 'meng', admin: true, nodes: []),
+    );
+    final controller = build(repository, client);
+    await controller.init();
+    expect(controller.status, RoomStatus.ready);
+    expect(client.fetchCount, 1);
+
+    await controller.disconnect();
+
+    expect(controller.status, RoomStatus.needsSetup);
+    expect(controller.room, isNull);
+    expect(await repository.loadPaired(), isFalse);
+
+    // Relaunch: a fresh controller over the same repository must NOT probe the
+    // relay, or it would silently reconnect straight back into the room.
+    final relaunched = build(repository, client);
+    await relaunched.init();
+
+    expect(relaunched.status, RoomStatus.needsSetup);
+    expect(relaunched.room, isNull);
+    expect(client.fetchCount, 1);
+  });
+
+  test('disconnect keeps the identity so the same key can be re-enrolled', () async {
+    final repository = InMemoryRoomRepository(paired: true);
+    final controller = build(repository, FakeRoomClient());
+    await controller.init();
+    final publicKey = controller.identity!.publicKeyOpenSsh;
+    expect(repository.createCount, 1);
+
+    await controller.disconnect();
+
+    expect(controller.identity!.publicKeyOpenSsh, publicKey);
+    expect(repository.createCount, 1);
   });
 
   test('connecting after onboarding stores the paired flag', () async {

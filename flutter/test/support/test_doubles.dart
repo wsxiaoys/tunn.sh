@@ -553,17 +553,19 @@ class InMemorySecureStorage extends FlutterSecureStorage {
   }
 }
 
-/// An in-memory [RoomRepository] for room tests.
+/// An in-memory [RoomRepository] for room tests. [paired] mirrors the
+/// tri-state persisted flag: null (unset), true (paired) or false (explicitly
+/// disconnected).
 class InMemoryRoomRepository implements RoomRepository {
   InMemoryRoomRepository({
     this.identity,
     this.relay = const RelayConfig(),
-    this.paired = false,
+    this.paired,
   });
 
   RoomIdentity? identity;
   RelayConfig relay;
-  bool paired;
+  bool? paired;
   int createCount = 0;
 
   @override
@@ -598,7 +600,7 @@ class InMemoryRoomRepository implements RoomRepository {
   Future<void> saveRelay(RelayConfig config) async => relay = config;
 
   @override
-  Future<bool> loadPaired() async => paired;
+  Future<bool?> loadPaired() async => paired;
 
   @override
   Future<void> savePaired(bool isPaired) async => paired = isPaired;

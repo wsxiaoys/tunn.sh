@@ -66,7 +66,7 @@ class _LiveRoomRepository implements RoomRepository {
   Future<void> saveRelay(RelayConfig config) async {}
 
   @override
-  Future<bool> loadPaired() async => false;
+  Future<bool?> loadPaired() async => null;
 
   @override
   Future<void> savePaired(bool paired) async {}

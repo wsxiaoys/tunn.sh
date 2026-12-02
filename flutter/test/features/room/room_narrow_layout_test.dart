@@ -62,6 +62,7 @@ void main() {
         onOpenAppearance: () {},
         onOpenTrustedKeys: () {},
         onLock: () {},
+        onDisconnect: () {},
         netcheckProbe: _FakeNetcheckProbe(),
       ),
     );

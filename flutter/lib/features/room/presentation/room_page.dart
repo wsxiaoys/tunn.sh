@@ -24,6 +24,7 @@ class RoomPage extends StatelessWidget {
     required this.onOpenAppearance,
     required this.onOpenTrustedKeys,
     required this.onLock,
+    required this.onDisconnect,
     this.browser,
     this.onOpenBrowser,
     this.netcheckProbe = const IsolateNetcheckProbe(),
@@ -41,6 +42,10 @@ class RoomPage extends StatelessWidget {
   final VoidCallback onOpenAppearance;
   final VoidCallback onOpenTrustedKeys;
   final VoidCallback onLock;
+
+  /// Disconnects from the room, returning to the pre-connection onboarding
+  /// screen. The shell tears down live sessions and browser tabs first.
+  final VoidCallback onDisconnect;
 
   /// The room-wide Browser workspace, so the room-level entry can name the
   /// active tab. Null hides the entry.
@@ -79,6 +84,10 @@ class RoomPage extends StatelessWidget {
                 child: Text('Trusted host keys'),
               ),
               PopupMenuItem(value: _RoomMenuAction.lock, child: Text('Lock')),
+              PopupMenuItem(
+                value: _RoomMenuAction.disconnect,
+                child: Text('Disconnect'),
+              ),
             ],
           ),
         ],
@@ -134,7 +143,44 @@ class RoomPage extends StatelessWidget {
         onOpenTrustedKeys();
       case _RoomMenuAction.lock:
         onLock();
+      case _RoomMenuAction.disconnect:
+        unawaited(_handleDisconnect(context));
     }
+  }
+
+  /// Disconnects, but only after confirming when there is work to lose: an
+  /// open terminal session or browser tab means the dialog explains that both
+  /// will be closed. With nothing open the disconnect is immediate.
+  Future<void> _handleDisconnect(BuildContext context) async {
+    final hasOpenWork =
+        workspace.sessions.isNotEmpty || (browser?.tabCount ?? 0) > 0;
+    if (hasOpenWork) {
+      final confirmed = await showDialog<bool>(
+        context: context,
+        builder: (context) => AlertDialog(
+          title: const Text('Disconnect?'),
+          content: const Text(
+            'This closes your open terminal sessions and browser tabs and '
+            'returns to the connection screen.',
+          ),
+          actions: [
+            TextButton(
+              onPressed: () => Navigator.of(context).pop(false),
+              child: const Text('Cancel'),
+            ),
+            FilledButton(
+              onPressed: () => Navigator.of(context).pop(true),
+              child: const Text('Disconnect'),
+            ),
+          ],
+        ),
+      );
+      if (confirmed ?? false) {
+        onDisconnect();
+      }
+      return;
+    }
+    onDisconnect();
   }
 
   Widget _buildBody(BuildContext context) {
@@ -207,7 +253,7 @@ class RoomPage extends StatelessWidget {
   }
 }
 
-enum _RoomMenuAction { appearance, trustedKeys, lock }
+enum _RoomMenuAction { appearance, trustedKeys, lock, disconnect }
 
 /// The room's identity card. It carries the room name, your identity in it, and
 /// — as one unit with that identity — the single device-global NAT/edge

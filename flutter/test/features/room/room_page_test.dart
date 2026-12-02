@@ -76,6 +76,7 @@ void main() {
     ValueChanged<RoomNode>? onTerminal,
     VoidCallback? onAppearance,
     VoidCallback? onBrowser,
+    VoidCallback? onDisconnect,
     BrowserWorkspaceController? browser,
     NetcheckProbe? netcheckProbe,
     TerminalWorkspaceController? workspace,
@@ -93,6 +94,7 @@ void main() {
         onOpenAppearance: onAppearance ?? () {},
         onOpenTrustedKeys: () {},
         onLock: () {},
+        onDisconnect: onDisconnect ?? () {},
         browser: browser ?? browserWorkspace(),
         onOpenBrowser: onBrowser ?? () {},
         netcheckProbe: netcheckProbe ??
@@ -331,12 +333,110 @@ void main() {
     expect(find.text('Appearance'), findsOneWidget);
     expect(find.text('Trusted host keys'), findsOneWidget);
     expect(find.text('Lock'), findsOneWidget);
+    expect(find.text('Disconnect'), findsOneWidget);
     expect(find.text('Saved machines'), findsNothing);
 
     await tester.tap(find.text('Appearance'));
     await tester.pumpAndSettle();
 
     expect(appearanceOpened, 1);
+  });
+
+  testWidgets('the room menu disconnects immediately when idle', (tester) async {
+    var disconnects = 0;
+    final controller = await readyController(const [
+      RoomNode(name: 'laptop', online: true),
+    ]);
+
+    await tester.pumpWidget(
+      wrap(controller, onDisconnect: () => disconnects += 1),
+    );
+    await tester.pumpAndSettle();
+
+    await tester.tap(
+      find.byWidgetPredicate((widget) => widget is PopupMenuButton),
+    );
+    await tester.pumpAndSettle();
+    await tester.tap(find.text('Disconnect'));
+    await tester.pumpAndSettle();
+
+    // Nothing to lose, so no confirmation dialog.
+    expect(find.text('Disconnect?'), findsNothing);
+    expect(disconnects, 1);
+  });
+
+  testWidgets('disconnecting with a live session confirms first', (
+    tester,
+  ) async {
+    const node = RoomNode(name: 'laptop', online: true);
+    final controller = await readyController(const [node]);
+    final workspace = TerminalWorkspaceController(NoNetworkTerminalRepository());
+    workspace.open(controller.hostFor(node));
+    var disconnects = 0;
+
+    await tester.pumpWidget(
+      wrap(
+        controller,
+        workspace: workspace,
+        onDisconnect: () => disconnects += 1,
+      ),
+    );
+    await tester.pumpAndSettle();
+
+    Future<void> openDisconnectMenu() async {
+      await tester.tap(
+        find.byWidgetPredicate((widget) => widget is PopupMenuButton),
+      );
+      await tester.pumpAndSettle();
+      await tester.tap(find.text('Disconnect'));
+      await tester.pumpAndSettle();
+    }
+
+    await openDisconnectMenu();
+
+    // A live session means the dialog warns before tearing it down.
+    expect(find.text('Disconnect?'), findsOneWidget);
+    expect(disconnects, 0);
+
+    await tester.tap(find.text('Cancel'));
+    await tester.pumpAndSettle();
+    expect(disconnects, 0);
+    expect(workspace.sessions, hasLength(1));
+
+    await openDisconnectMenu();
+    await tester.tap(find.widgetWithText(FilledButton, 'Disconnect'));
+    await tester.pumpAndSettle();
+
+    expect(disconnects, 1);
+  });
+
+  testWidgets('disconnecting with an open browser tab confirms first', (
+    tester,
+  ) async {
+    final controller = await readyController(const [
+      RoomNode(name: 'laptop', online: true),
+    ]);
+    final browser = BrowserWorkspaceController(
+      startProxy: () async => throw StateError('no proxy in this test'),
+    );
+    addTearDown(browser.dispose);
+    browser.newTab(url: 'http://box.tunn');
+    var disconnects = 0;
+
+    await tester.pumpWidget(
+      wrap(controller, browser: browser, onDisconnect: () => disconnects += 1),
+    );
+    await tester.pumpAndSettle();
+
+    await tester.tap(
+      find.byWidgetPredicate((widget) => widget is PopupMenuButton),
+    );
+    await tester.pumpAndSettle();
+    await tester.tap(find.text('Disconnect'));
+    await tester.pumpAndSettle();
+
+    expect(find.text('Disconnect?'), findsOneWidget);
+    expect(disconnects, 0);
   });
 
   testWidgets('a node card carries no per-node NAT / edge toggle',

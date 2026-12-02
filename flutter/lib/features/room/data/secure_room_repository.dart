@@ -85,8 +85,14 @@ class SecureRoomRepository implements RoomRepository {
   }
 
   @override
-  Future<bool> loadPaired() async {
-    return await _storage.read(_pairedKey) == 'true';
+  Future<bool?> loadPaired() async {
+    final raw = await _storage.read(_pairedKey);
+    if (raw == null || raw.isEmpty) {
+      // Never set: a fresh install, or an iOS reinstall that wiped local
+      // storage. Distinct from an explicit `false`.
+      return null;
+    }
+    return raw == 'true';
   }
 
   @override
