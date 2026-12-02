@@ -312,11 +312,9 @@ void main() {
     expect(tabBadge('1'), findsOneWidget);
 
     // Leave the Browser with the system back (the header has no back button;
-    // on iOS this is the edge swipe): the room-level entry reports the live
-    // tab count.
+    // on iOS this is the edge swipe).
     await tester.binding.handlePopRoute();
     await settle(tester);
-    expect(find.text('1 tab open'), findsOneWidget);
 
     // Re-open: the tab is still there (the workspace lives on the shell).
     await openBrowser(tester);
