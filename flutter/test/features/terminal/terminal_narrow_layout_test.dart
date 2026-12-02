@@ -49,6 +49,9 @@ void main() {
                   focusNode: focusNode,
                   palette: AppPalette.catppuccin,
                   brightness: Brightness.dark,
+                  keyboardUp: keyboardInset > 0,
+                  onDismissKeyboard: () {},
+                  onOpenTabs: () {},
                   rows: const [
                     TerminalKeyboardRow(
                       items: [
@@ -127,6 +130,14 @@ void main() {
     expect(find.text('Ctrl'), findsOneWidget);
     expect(find.text('Esc'), findsOneWidget);
     expect(find.text('Tab'), findsOneWidget);
+    // With the keyboard up the dismiss control joins the bar, left of the
+    // toggle, and the bar still fits the phone width.
+    final dismiss = find.byKey(keyboardBarDismissKey);
+    expect(dismiss, findsOneWidget);
+    expect(
+      tester.getRect(dismiss).right,
+      lessThanOrEqualTo(tester.getRect(find.byKey(keyboardBarToggleKey)).left),
+    );
   });
 
   testWidgets('Input line page fits an iPhone portrait with the keyboard up', (

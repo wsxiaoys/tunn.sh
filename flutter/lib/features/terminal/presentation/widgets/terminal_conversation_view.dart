@@ -56,6 +56,7 @@ class TerminalConversationView extends StatefulWidget {
     required this.palette,
     required this.brightness,
     required this.onOpenTerminal,
+    this.onOpenTabs,
     this.codeFontFamily,
     super.key,
   });
@@ -66,6 +67,10 @@ class TerminalConversationView extends StatefulWidget {
 
   /// Switches back to the live terminal (approvals, questions, `/model`).
   final VoidCallback onOpenTerminal;
+
+  /// Opens the tab selector. Shows the `[N]` button beside the composer while
+  /// the muxer reports tabs; null renders nothing.
+  final VoidCallback? onOpenTabs;
 
   /// The monospace family for code spans and blocks; the terminal's font.
   final String? codeFontFamily;
@@ -238,6 +243,7 @@ class _TerminalConversationViewState extends State<TerminalConversationView> {
           _Composer(
             controller: _draft,
             focusNode: _composerFocus,
+            session: session,
             harness: harness,
             blocked: blocked,
             sending: session.sendingPrompt,
@@ -246,6 +252,7 @@ class _TerminalConversationViewState extends State<TerminalConversationView> {
             brightness: brightness,
             onSend: _send,
             onOpenTerminal: widget.onOpenTerminal,
+            onOpenTabs: widget.onOpenTabs,
           ),
         ],
       ),
@@ -802,6 +809,7 @@ class _Composer extends StatelessWidget {
   const _Composer({
     required this.controller,
     required this.focusNode,
+    required this.session,
     required this.harness,
     required this.blocked,
     required this.sending,
@@ -810,10 +818,12 @@ class _Composer extends StatelessWidget {
     required this.brightness,
     required this.onSend,
     required this.onOpenTerminal,
+    this.onOpenTabs,
   });
 
   final TextEditingController controller;
   final FocusNode focusNode;
+  final TerminalSessionController session;
   final String harness;
   final bool blocked;
   final bool sending;
@@ -822,6 +832,7 @@ class _Composer extends StatelessWidget {
   final Brightness brightness;
   final VoidCallback onSend;
   final VoidCallback onOpenTerminal;
+  final VoidCallback? onOpenTabs;
 
   @override
   Widget build(BuildContext context) {
@@ -887,6 +898,20 @@ class _Composer extends StatelessWidget {
             Row(
               crossAxisAlignment: CrossAxisAlignment.end,
               children: [
+                if (onOpenTabs != null && session.hasTabs) ...[
+                  // The `[N]` tab selector sits beside the field so switching
+                  // tabs is a one-handed reach in Chat view too.
+                  TerminalTabCountButton(
+                    session: session,
+                    palette: palette,
+                    brightness: brightness,
+                    onPressed: onOpenTabs!,
+                    // The composer's own surface, so the alert dot's cutout
+                    // ring matches what the badge sits on.
+                    background: palette.panelFor(brightness),
+                  ),
+                  const SizedBox(width: 2),
+                ],
                 Expanded(
                   child: TextField(
                     key: conversationComposerFieldKey,

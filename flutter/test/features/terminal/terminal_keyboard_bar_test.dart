@@ -1,7 +1,9 @@
 import 'package:conduit/core/theme/app_palette.dart';
 import 'package:conduit/core/theme/terminal_appearance.dart';
+import 'package:conduit/features/terminal/domain/term_state.dart';
 import 'package:conduit/features/terminal/presentation/terminal_keyboard_bar.dart';
 import 'package:conduit/features/terminal/presentation/terminal_session_controller.dart';
+import 'package:conduit/features/terminal/presentation/widgets/terminal_tab_selector.dart';
 import 'package:flutter/material.dart';
 import 'package:flutter/services.dart';
 import 'package:flutter_test/flutter_test.dart';
@@ -15,6 +17,9 @@ void main() {
     TerminalSessionController controller,
     FocusNode focusNode, {
     List<TerminalKeyboardRow> rows = defaultTerminalKeyboardRows,
+    bool keyboardUp = false,
+    VoidCallback? onDismissKeyboard,
+    VoidCallback? onOpenTabs,
   }) {
     return MaterialApp(
       home: Scaffold(
@@ -24,6 +29,9 @@ void main() {
           palette: AppPalette.catppuccin,
           brightness: Brightness.dark,
           rows: rows,
+          keyboardUp: keyboardUp,
+          onDismissKeyboard: onDismissKeyboard,
+          onOpenTabs: onOpenTabs,
         ),
       ),
     );
@@ -523,4 +531,242 @@ void main() {
     await tester.pump();
     expect(controller.keyboard.ctrl, isTrue);
   });
+
+  group('dismiss keyboard', () {
+    testWidgets(
+      'collapsed, it shows only while the keyboard is up, left of the toggle',
+      (tester) async {
+        usePhoneViewport(tester);
+        final session = TrackableTerminalSession();
+        final controller = TerminalSessionController(
+          host: buildHost('ovis-dismiss'),
+          repository: ImmediateTerminalRepository(session),
+        );
+        addTearDown(controller.dispose);
+        final focusNode = FocusNode();
+        addTearDown(focusNode.dispose);
+        var dismissed = 0;
+
+        // Keyboard down: no dismiss button, and the toggle is at the right edge.
+        await tester.pumpWidget(
+          buildBar(
+            controller,
+            focusNode,
+            onDismissKeyboard: () => dismissed += 1,
+          ),
+        );
+        expect(find.byKey(keyboardBarDismissKey), findsNothing);
+        expect(find.byIcon(Icons.keyboard_hide_rounded), findsNothing);
+        final anchoredToggle = tester.getRect(
+          find.byKey(keyboardBarToggleKey),
+        );
+        expect(anchoredToggle.right, lessThanOrEqualTo(390));
+
+        // Keyboard up: the dismiss sits immediately left of the toggle, and
+        // the toggle keeps its right-edge anchor (no horizontal jump).
+        await tester.pumpWidget(
+          buildBar(
+            controller,
+            focusNode,
+            keyboardUp: true,
+            onDismissKeyboard: () => dismissed += 1,
+          ),
+        );
+        await tester.pumpAndSettle();
+        final dismiss = find.byKey(keyboardBarDismissKey);
+        expect(dismiss, findsOneWidget);
+        expect(
+          find.descendant(
+            of: dismiss,
+            matching: find.byIcon(Icons.keyboard_hide_rounded),
+          ),
+          findsOneWidget,
+        );
+        expect(find.byTooltip('Hide keyboard'), findsOneWidget);
+        final toggle = tester.getRect(find.byKey(keyboardBarToggleKey));
+        expect(toggle.right, anchoredToggle.right);
+        expect(tester.getRect(dismiss).right, lessThanOrEqualTo(toggle.left));
+
+        await tester.tap(dismiss);
+        await tester.pump();
+        expect(dismissed, 1);
+      },
+    );
+
+    testWidgets('is absent without an onDismissKeyboard callback', (
+      tester,
+    ) async {
+      usePhoneViewport(tester);
+      final controller = TerminalSessionController(
+        host: buildHost('ovis-dismiss-none'),
+        repository: ImmediateTerminalRepository(TrackableTerminalSession()),
+      );
+      addTearDown(controller.dispose);
+      final focusNode = FocusNode();
+      addTearDown(focusNode.dispose);
+
+      await tester.pumpWidget(buildBar(controller, focusNode, keyboardUp: true));
+      expect(find.byKey(keyboardBarDismissKey), findsNothing);
+    });
+
+    testWidgets(
+      'expanded, it fills the dock top-left slot and the strip clears it',
+      (tester) async {
+        usePhoneViewport(tester);
+        final controller = TerminalSessionController(
+          host: buildHost('ovis-dismiss-drawer'),
+          repository: ImmediateTerminalRepository(TrackableTerminalSession()),
+        );
+        addTearDown(controller.dispose);
+        final focusNode = FocusNode();
+        addTearDown(focusNode.dispose);
+
+        await tester.pumpWidget(
+          buildBar(
+            controller,
+            focusNode,
+            keyboardUp: true,
+            onDismissKeyboard: () {},
+          ),
+        );
+        await tester.tap(find.byKey(keyboardBarToggleKey));
+        await tester.pumpAndSettle();
+
+        final dismiss = find.byKey(keyboardBarDismissKey);
+        expect(dismiss, findsOneWidget);
+        final dock = tester.getRect(find.byKey(keyboardBarArrowsKey));
+        final dismissRect = tester.getRect(dismiss);
+        final up = tester.getRect(arrowIcon(Icons.keyboard_arrow_up_rounded));
+        // The dock's top-left slot, level with Up and left of it.
+        expect(dismissRect.left, greaterThanOrEqualTo(dock.left - 0.5));
+        expect(dismissRect.right, lessThanOrEqualTo(up.left + 0.5));
+        expect((dismissRect.center.dy - up.center.dy).abs(), lessThan(0.5));
+
+        // The upper strip ends clear of the dock, so no key slides under the
+        // dismiss button; the toggle stays in the dock's top-right corner.
+        final topRow = find.byType(Scrollable).first;
+        expect(tester.getRect(topRow).right, lessThanOrEqualTo(dock.left + 0.5));
+        final toggle = tester.getRect(find.byKey(keyboardBarToggleKey));
+        expect(toggle.left, greaterThan(up.center.dx));
+      },
+    );
+  });
+
+  group('[N] tab selector in the strip', () {
+    testWidgets('leads the collapsed strip and the expanded upper row', (
+      tester,
+    ) async {
+      usePhoneViewport(tester);
+      final controller = _TabbedController(
+        tabs: const [
+          TerminalTab(id: '1', title: 'a', active: true),
+          TerminalTab(id: '2', title: 'b'),
+          TerminalTab(id: '3', title: 'c', status: AgentStatus(
+            state: AgentState.blocked,
+          )),
+        ],
+      );
+      addTearDown(controller.dispose);
+      final focusNode = FocusNode();
+      addTearDown(focusNode.dispose);
+
+      await tester.pumpWidget(
+        buildBar(controller, focusNode, onOpenTabs: () {}),
+      );
+
+      final button = find.byKey(terminalTabCountButtonKey);
+      expect(button, findsOneWidget);
+      expect(
+        find.descendant(of: button, matching: find.text('3')),
+        findsOneWidget,
+      );
+      // Leads the strip, left of Esc, inside the scrolling row.
+      expect(
+        tester.getRect(button).right,
+        lessThanOrEqualTo(tester.getRect(find.text('Esc')).left),
+      );
+      // A background tab is blocked: the coral corner dot shows.
+      expect(find.byKey(terminalTabAlertDotKey), findsOneWidget);
+
+      // A TermState update (a tab closes) redraws the count live.
+      controller.setTabs(const [
+        TerminalTab(id: '1', title: 'a', active: true),
+        TerminalTab(id: '2', title: 'b'),
+      ]);
+      await tester.pump();
+      expect(
+        find.descendant(of: button, matching: find.text('2')),
+        findsOneWidget,
+      );
+      expect(find.byKey(terminalTabAlertDotKey), findsNothing);
+
+      // Expanded, it leads the upper row.
+      await tester.tap(find.byKey(keyboardBarToggleKey));
+      await tester.pumpAndSettle();
+      final topRow = find.byType(Scrollable).first;
+      expect(
+        find.descendant(of: topRow, matching: button),
+        findsOneWidget,
+      );
+      expect(
+        tester.getRect(button).right,
+        lessThanOrEqualTo(tester.getRect(find.text('Esc')).left),
+      );
+    });
+
+    testWidgets('renders nothing on a plain shell or an empty muxer', (
+      tester,
+    ) async {
+      usePhoneViewport(tester);
+      final focusNode = FocusNode();
+      addTearDown(focusNode.dispose);
+
+      for (final controller in [
+        _TabbedController(muxerValue: '', tabs: const [
+          TerminalTab(id: '1', title: 'a', active: true),
+        ]),
+        _TabbedController(),
+      ]) {
+        addTearDown(controller.dispose);
+        await tester.pumpWidget(
+          buildBar(controller, focusNode, onOpenTabs: () {}),
+        );
+        expect(find.byKey(terminalTabCountButtonKey), findsNothing);
+      }
+    });
+  });
+}
+
+/// A controller whose muxer state the test sets directly, so the bar can be
+/// exercised with tabs without a live node.
+class _TabbedController extends TerminalSessionController {
+  _TabbedController({
+    this.muxerValue = 'tmux',
+    List<TerminalTab> tabs = const [],
+  }) : _tabsValue = tabs,
+       super(
+         host: buildHost('tabbed'),
+         repository: NoNetworkTerminalRepository(),
+       );
+
+  final String muxerValue;
+  List<TerminalTab> _tabsValue;
+
+  /// Replaces the tab list the way a `TermState` update would, then notifies.
+  void setTabs(List<TerminalTab> tabs) {
+    _tabsValue = tabs;
+    notifyListeners();
+  }
+
+  @override
+  bool get isConnected => true;
+
+  @override
+  String get muxer => muxerValue;
+
+  @override
+  List<TerminalTab> get tabs => _tabsValue;
+
+  @override
+  bool get hasTabs => muxerValue.isNotEmpty && _tabsValue.isNotEmpty;
 }

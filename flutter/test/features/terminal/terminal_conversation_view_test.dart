@@ -15,6 +15,7 @@ import 'package:conduit/features/terminal/presentation/terminal_workspace_contro
 import 'package:conduit/features/terminal/presentation/widgets/terminal_conversation_view.dart';
 import 'package:conduit/features/terminal/presentation/widgets/terminal_header.dart';
 import 'package:conduit/features/terminal/presentation/widgets/terminal_surface.dart';
+import 'package:conduit/features/terminal/presentation/widgets/terminal_tab_selector.dart';
 import 'package:flutter/foundation.dart';
 import 'package:flutter/material.dart';
 import 'package:flutter_test/flutter_test.dart';
@@ -441,6 +442,78 @@ void main() {
       expect(controller.isChatView, isFalse);
       expect(find.byKey(terminalConversationViewKey), findsNothing);
       expect(find.byKey(terminalChatToggleKey), findsNothing);
+      await finish(tester, workspace);
+    });
+  });
+
+  group('bottom-bar tab selector', () {
+    testWidgets('the key bar carries [N] and opens the tab selector', (
+      tester,
+    ) async {
+      final session = _ChatSession()
+        ..muxer = 'herdr'
+        ..tabs = const [
+          TerminalTab(id: 'a', title: 'agents', active: true),
+          TerminalTab(id: 'b', title: 'shell'),
+        ];
+      final (workspace, _) = await pumpPage(tester, session);
+      // Let the state poll so the controller learns the muxer's tabs.
+      await tester.pump(const Duration(seconds: 3));
+
+      final button = find.byKey(terminalTabCountButtonKey);
+      expect(button, findsOneWidget);
+      expect(
+        find.descendant(of: button, matching: find.text('2')),
+        findsOneWidget,
+      );
+      // It leads the key bar; the header no longer carries it or a
+      // keyboard-hide glyph.
+      expect(
+        find.descendant(
+          of: find.byType(TerminalHeader),
+          matching: button,
+        ),
+        findsNothing,
+      );
+      expect(find.byIcon(Icons.keyboard_hide_rounded), findsNothing);
+
+      await tester.tap(button);
+      await tester.pumpAndSettle();
+      expect(find.byKey(terminalTabSelectorKey), findsOneWidget);
+      await finish(tester, workspace);
+    });
+
+    testWidgets('the Chat composer carries [N] beside the message field', (
+      tester,
+    ) async {
+      final session = _ChatSession()
+        ..muxer = 'herdr'
+        ..tabs = const [
+          TerminalTab(id: 'a', title: 'agents', active: true, harness: 'claude'),
+          TerminalTab(id: 'b', title: 'shell'),
+        ]
+        ..conversation = [_m1];
+      final (workspace, _) = await pumpPage(tester, session);
+      await openChat(tester);
+
+      // The Chat view sits over the still-mounted terminal, so scope to the
+      // composer's own copy of the button.
+      final composerButton = find.descendant(
+        of: find.byKey(terminalConversationViewKey),
+        matching: find.byKey(terminalTabCountButtonKey),
+      );
+      expect(composerButton, findsOneWidget);
+      // To the left of the message field.
+      expect(
+        tester.getRect(composerButton).right,
+        lessThanOrEqualTo(
+          tester.getRect(find.byKey(conversationComposerFieldKey)).left,
+        ),
+      );
+
+      await tester.tap(composerButton);
+      await tester.pumpAndSettle();
+      expect(find.byKey(terminalTabSelectorKey), findsOneWidget);
       await finish(tester, workspace);
     });
   });

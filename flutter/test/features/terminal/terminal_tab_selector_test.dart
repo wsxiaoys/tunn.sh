@@ -1,5 +1,7 @@
 import 'package:conduit/core/theme/app_palette.dart';
+import 'package:conduit/core/theme/terminal_appearance.dart';
 import 'package:conduit/features/terminal/domain/term_state.dart';
+import 'package:conduit/features/terminal/presentation/terminal_keyboard_bar.dart';
 import 'package:conduit/features/terminal/presentation/terminal_session_controller.dart';
 import 'package:conduit/features/terminal/presentation/widgets/terminal_header.dart';
 import 'package:conduit/features/terminal/presentation/widgets/terminal_tab_selector.dart';
@@ -9,6 +11,60 @@ import 'package:flutter_test/flutter_test.dart';
 import '../../support/test_doubles.dart';
 
 void main() {
+  const palette = AppPalette.catppuccin;
+  const brightness = Brightness.dark;
+
+  /// The `[N]` button now lives in the bottom key bar, so the harness stacks the
+  /// header above it: the header keeps its swipe, the bar carries the button.
+  Widget page(
+    _TabsController session, {
+    VoidCallback? onOpenTabs,
+    VoidCallback? onToggleKeyboardCompose,
+    bool tabsInBar = true,
+  }) {
+    final focusNode = FocusNode();
+    addTearDown(focusNode.dispose);
+    return MaterialApp(
+      home: Scaffold(
+        body: Builder(
+          builder: (context) {
+            final open =
+                onOpenTabs ??
+                () => showTerminalTabSelector(
+                  context: context,
+                  session: session,
+                  palette: palette,
+                  brightness: brightness,
+                );
+            return Column(
+              children: [
+                TerminalHeader(
+                  session: session,
+                  palette: palette,
+                  brightness: brightness,
+                  onBack: () {},
+                  onOpenFiles: () {},
+                  onOpenTabs: open,
+                  onToggleKeyboardCompose: onToggleKeyboardCompose,
+                ),
+                const Spacer(),
+                TerminalKeyboardBar(
+                  controller: session,
+                  focusNode: focusNode,
+                  palette: palette,
+                  brightness: brightness,
+                  rows: defaultTerminalKeyboardRows,
+                  onOpenTabs: tabsInBar ? open : null,
+                ),
+              ],
+            );
+          },
+        ),
+      ),
+    );
+  }
+
+  /// The header on its own, for the swipe and "no longer carries it" tests.
   Widget header(_TabsController session, {VoidCallback? onOpenTabs}) =>
       MaterialApp(
         home: Scaffold(
@@ -16,31 +72,25 @@ void main() {
             listenable: session,
             builder: (context, _) => TerminalHeader(
               session: session,
-              palette: AppPalette.catppuccin,
-              brightness: Brightness.dark,
+              palette: palette,
+              brightness: brightness,
               onBack: () {},
               onOpenFiles: () {},
-              onOpenTabs:
-                  onOpenTabs ??
-                  () => showTerminalTabSelector(
-                    context: context,
-                    session: session,
-                    palette: AppPalette.catppuccin,
-                    brightness: Brightness.dark,
-                  ),
+              onToggleKeyboardCompose: () {},
+              onOpenTabs: onOpenTabs,
             ),
           ),
         ),
       );
 
-  group('[N] tab button', () {
-    testWidgets('shows the tab count when the muxer reports tabs', (
+  group('[N] tab button in the key bar', () {
+    testWidgets('leads the scrolling strip, immediately left of Esc', (
       tester,
     ) async {
       final session = _TabsController(muxer: 'tmux', tabs: _tmuxTabs);
       addTearDown(session.dispose);
 
-      await tester.pumpWidget(header(session));
+      await tester.pumpWidget(page(session));
 
       final button = find.byKey(terminalTabCountButtonKey);
       expect(button, findsOneWidget);
@@ -48,9 +98,21 @@ void main() {
         find.descendant(of: button, matching: find.text('3')),
         findsOneWidget,
       );
-      // It sits in the header's 40px action row, beside Files: no extra row.
-      final files = tester.getRect(find.byTooltip('Files'));
-      expect((tester.getCenter(button).dy - files.center.dy).abs(), 0);
+      // Inside the key bar, and immediately left of Esc — it scrolls with the
+      // strip rather than shrinking the keycaps.
+      expect(
+        find.ancestor(
+          of: button,
+          matching: find.byType(TerminalKeyboardBar),
+        ),
+        findsOneWidget,
+      );
+      expect(
+        tester.getRect(button).right,
+        lessThanOrEqualTo(tester.getRect(find.text('Esc')).left),
+      );
+      // Sized to the keycap height (36px) so it aligns with the keys.
+      expect(tester.getSize(button).height, lessThanOrEqualTo(36));
     });
 
     testWidgets('is hidden on a plain shell and on a muxer with no tabs', (
@@ -58,27 +120,109 @@ void main() {
     ) async {
       final plain = _TabsController(muxer: '', tabs: _tmuxTabs);
       addTearDown(plain.dispose);
-      await tester.pumpWidget(header(plain));
+      await tester.pumpWidget(page(plain));
       expect(find.byKey(terminalTabCountButtonKey), findsNothing);
 
       final empty = _TabsController(muxer: 'zellij', tabs: const []);
       addTearDown(empty.dispose);
-      await tester.pumpWidget(header(empty));
+      await tester.pumpWidget(page(empty));
+      expect(find.byKey(terminalTabCountButtonKey), findsNothing);
+
+      // No `onOpenTabs` at all: the bar renders nothing even with tabs.
+      final unbounded = _TabsController(muxer: 'tmux', tabs: _tmuxTabs);
+      addTearDown(unbounded.dispose);
+      await tester.pumpWidget(page(unbounded, tabsInBar: false));
       expect(find.byKey(terminalTabCountButtonKey), findsNothing);
     });
 
-    testWidgets('the header is no taller with tabs than without', (
+    testWidgets('updates live as the muxer reports new tab counts', (
       tester,
     ) async {
-      final plain = _TabsController(muxer: '', tabs: const []);
-      addTearDown(plain.dispose);
-      await tester.pumpWidget(header(plain));
-      final plainHeight = tester.getSize(find.byType(TerminalHeader)).height;
+      final session = _TabsController(muxer: 'tmux', tabs: _tmuxTabs);
+      addTearDown(session.dispose);
 
-      final tabbed = _TabsController(muxer: 'tmux', tabs: _tmuxTabs);
-      addTearDown(tabbed.dispose);
-      await tester.pumpWidget(header(tabbed));
-      expect(tester.getSize(find.byType(TerminalHeader)).height, plainHeight);
+      await tester.pumpWidget(page(session));
+      expect(
+        find.descendant(
+          of: find.byKey(terminalTabCountButtonKey),
+          matching: find.text('3'),
+        ),
+        findsOneWidget,
+      );
+
+      await session.closeTab('@3');
+      await tester.pump();
+
+      final button = find.byKey(terminalTabCountButtonKey);
+      expect(find.descendant(of: button, matching: find.text('2')), findsOneWidget);
+      expect(find.descendant(of: button, matching: find.text('3')), findsNothing);
+
+      await session.newTab();
+      session.setTabs([
+        ...session.tabs,
+        const TerminalTab(id: '@9', title: 'fresh'),
+      ]);
+      await tester.pump();
+      expect(
+        find.descendant(
+          of: find.byKey(terminalTabCountButtonKey),
+          matching: find.text('3'),
+        ),
+        findsOneWidget,
+      );
+    });
+
+    testWidgets('shows a corner dot only for a blocked background tab', (
+      tester,
+    ) async {
+      final quiet = _TabsController(muxer: 'herdr', tabs: _quietTabs);
+      addTearDown(quiet.dispose);
+      await tester.pumpWidget(page(quiet));
+      expect(find.byKey(terminalTabCountButtonKey), findsOneWidget);
+      expect(find.byKey(terminalTabAlertDotKey), findsNothing);
+
+      // A blocked tab that is the focused one is already in view: no dot.
+      final activeBlocked = _TabsController(
+        muxer: 'herdr',
+        tabs: const [
+          TerminalTab(id: '1', title: 'a', active: true, status: _blocked),
+          TerminalTab(id: '2', title: 'b', status: _working),
+        ],
+      );
+      addTearDown(activeBlocked.dispose);
+      await tester.pumpWidget(page(activeBlocked));
+      expect(find.byKey(terminalTabAlertDotKey), findsNothing);
+
+      final alert = _TabsController(muxer: 'herdr', tabs: _agentTabs);
+      addTearDown(alert.dispose);
+      await tester.pumpWidget(page(alert));
+      final dot = find.byKey(terminalTabAlertDotKey);
+      expect(dot, findsOneWidget);
+      expect(
+        find.descendant(of: find.byKey(terminalTabCountButtonKey), matching: dot),
+        findsOneWidget,
+      );
+      // The dot sits at the badge's top-right corner, inside the button.
+      final button = tester.getRect(find.byKey(terminalTabCountButtonKey));
+      final dotRect = tester.getRect(dot);
+      expect(dotRect.center.dx, greaterThan(button.center.dx));
+      expect(dotRect.center.dy, lessThan(button.center.dy));
+      expect(button.contains(dotRect.center), isTrue);
+    });
+  });
+
+  group('header', () {
+    testWidgets('no longer carries [N] or a keyboard-hide glyph', (
+      tester,
+    ) async {
+      final session = _TabsController(muxer: 'tmux', tabs: _tmuxTabs);
+      addTearDown(session.dispose);
+      await tester.pumpWidget(header(session, onOpenTabs: () {}));
+
+      expect(find.byKey(terminalTabCountButtonKey), findsNothing);
+      expect(find.byIcon(Icons.keyboard_hide_rounded), findsNothing);
+      // The Input line toggle stays in the header.
+      expect(find.byIcon(Icons.edit_note_rounded), findsOneWidget);
     });
   });
 
@@ -88,7 +232,7 @@ void main() {
     ) async {
       final session = _TabsController(muxer: 'tmux', tabs: _tmuxTabs);
       addTearDown(session.dispose);
-      await tester.pumpWidget(header(session));
+      await tester.pumpWidget(page(session));
 
       await tester.tap(find.byKey(terminalTabCountButtonKey));
       await tester.pumpAndSettle();
@@ -123,7 +267,7 @@ void main() {
     testWidgets('herdr tabs group under workspace headers', (tester) async {
       final session = _TabsController(muxer: 'herdr', tabs: _herdrTabs);
       addTearDown(session.dispose);
-      await tester.pumpWidget(header(session));
+      await tester.pumpWidget(page(session));
 
       await tester.tap(find.byKey(terminalTabCountButtonKey));
       await tester.pumpAndSettle();
@@ -145,7 +289,7 @@ void main() {
     ) async {
       final session = _TabsController(muxer: 'herdr', tabs: _herdrTabs);
       addTearDown(session.dispose);
-      await tester.pumpWidget(header(session));
+      await tester.pumpWidget(page(session));
 
       await tester.tap(find.byKey(terminalTabCountButtonKey));
       await tester.pumpAndSettle();
@@ -161,7 +305,7 @@ void main() {
     ) async {
       final session = _TabsController(muxer: 'tmux', tabs: _tmuxTabs);
       addTearDown(session.dispose);
-      await tester.pumpWidget(header(session));
+      await tester.pumpWidget(page(session));
       await tester.tap(find.byKey(terminalTabCountButtonKey));
       await tester.pumpAndSettle();
 
@@ -177,7 +321,7 @@ void main() {
     testWidgets('swiping a tab away closes it', (tester) async {
       final session = _TabsController(muxer: 'tmux', tabs: _tmuxTabs);
       addTearDown(session.dispose);
-      await tester.pumpWidget(header(session));
+      await tester.pumpWidget(page(session));
       await tester.tap(find.byKey(terminalTabCountButtonKey));
       await tester.pumpAndSettle();
 
@@ -236,54 +380,12 @@ void main() {
   });
 
   group('agent status', () {
-    testWidgets('[N] shows a corner dot only for a blocked background tab', (
-      tester,
-    ) async {
-      final quiet = _TabsController(muxer: 'herdr', tabs: _quietTabs);
-      addTearDown(quiet.dispose);
-      await tester.pumpWidget(header(quiet));
-      expect(find.byKey(terminalTabCountButtonKey), findsOneWidget);
-      expect(find.byKey(terminalTabAlertDotKey), findsNothing);
-
-      // A blocked tab that is the focused one is already in view: no dot.
-      final activeBlocked = _TabsController(
-        muxer: 'herdr',
-        tabs: const [
-          TerminalTab(id: '1', title: 'a', active: true, status: _blocked),
-          TerminalTab(id: '2', title: 'b', status: _working),
-        ],
-      );
-      addTearDown(activeBlocked.dispose);
-      await tester.pumpWidget(header(activeBlocked));
-      expect(find.byKey(terminalTabAlertDotKey), findsNothing);
-
-      final alert = _TabsController(muxer: 'herdr', tabs: _agentTabs);
-      addTearDown(alert.dispose);
-      await tester.pumpWidget(header(alert));
-      final dot = find.byKey(terminalTabAlertDotKey);
-      expect(dot, findsOneWidget);
-      expect(
-        find.descendant(
-          of: find.byKey(terminalTabCountButtonKey),
-          matching: dot,
-        ),
-        findsOneWidget,
-      );
-      // The dot sits at the badge's top-right corner, inside the 40px button.
-      final button = tester.getRect(find.byKey(terminalTabCountButtonKey));
-      final dotRect = tester.getRect(dot);
-      expect(dotRect.center.dx, greaterThan(button.center.dx));
-      expect(dotRect.center.dy, lessThan(button.center.dy));
-      expect(button.contains(dotRect.center), isTrue);
-      expect(button.size, const Size(40, 40));
-    });
-
     testWidgets('sheet rows: state dots, msg / kind subtitles, quiet idle', (
       tester,
     ) async {
       final session = _TabsController(muxer: 'herdr', tabs: _agentTabs);
       addTearDown(session.dispose);
-      await tester.pumpWidget(header(session));
+      await tester.pumpWidget(page(session));
       await tester.tap(find.byKey(terminalTabCountButtonKey));
       await tester.pumpAndSettle();
 
@@ -294,7 +396,6 @@ void main() {
         return dot.color;
       }
 
-      const palette = AppPalette.catppuccin;
       const b = Brightness.dark;
       expect(dotColor('w'), agentStatusColor(AgentState.working, palette, b));
       expect(dotColor('b'), agentStatusColor(AgentState.blocked, palette, b));
@@ -338,7 +439,7 @@ void main() {
     ) async {
       final session = _TabsController(muxer: 'tmux', tabs: _tmuxTabs);
       addTearDown(session.dispose);
-      await tester.pumpWidget(header(session));
+      await tester.pumpWidget(page(session));
       expect(find.byKey(terminalTabAlertDotKey), findsNothing);
       await tester.tap(find.byKey(terminalTabCountButtonKey));
       await tester.pumpAndSettle();
@@ -490,6 +591,12 @@ class _TabsController extends TerminalSessionController {
       }
     }
     return null;
+  }
+
+  /// Replaces the tab list the way a `TermState` update would, then notifies.
+  void setTabs(List<TerminalTab> tabs) {
+    _tabsValue = tabs;
+    notifyListeners();
   }
 
   @override
