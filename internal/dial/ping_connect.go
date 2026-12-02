@@ -318,24 +318,32 @@ func (p *pinger) dialCandidate(ctx context.Context, c proto.Candidate, token str
 	if err != nil {
 		return nil, err
 	}
-	// If another candidate wins and cancels ctx while this one is blocked in
+	// Bound the stream setup + warmup ping by dctx (not only the parent ctx):
+	// DialEarly (allow0RTT) returns before any packet arrives from the peer, so
+	// a blackholed 0-RTT candidate would otherwise hang for the full
+	// prefaceTimeout (5s) instead of honoring timeout (e.g. warmLanTimeout 300ms).
+	dialDeadline := time.Now().Add(prefaceTimeout)
+	if dl, ok := dctx.Deadline(); ok && dl.Before(dialDeadline) {
+		dialDeadline = dl
+	}
+	// If another candidate wins or timeout elapses while this one is blocked in
 	// the preface (WriteDirectHello / ReadDirectAck), close qconn immediately
 	// so drainRaces does not wait out prefaceTimeout.
-	stopCancel := context.AfterFunc(ctx, func() { _ = qconn.CloseWithError(0, "") })
+	stopCancel := context.AfterFunc(dctx, func() { _ = qconn.CloseWithError(0, "") })
 	if directRung3(qconn, tlsx) {
 		// Rung 3: the TLS handshake carried the token and DirectFlagDiag, so
 		// the node already routed the stream to its diagnostic handler; open it
 		// with no preface. A rejected 0-RTT attempt falls back to the 1-RTT
 		// connection (see openDirectRung3).
 		var pipe *quicPipe
-		qconn, pipe, err = openDirectRung3(ctx, qconn, allow0RTT && tlsx.ClientSessionCache != nil)
+		qconn, pipe, err = openDirectRung3(dctx, qconn, allow0RTT && tlsx.ClientSessionCache != nil)
 		if err != nil {
 			stopCancel()
 			_ = qconn.CloseWithError(0, "")
 			return nil, err
 		}
 		stopCancel()
-		stopPipe := context.AfterFunc(ctx, func() { _ = pipe.Close() })
+		stopPipe := context.AfterFunc(dctx, func() { _ = pipe.Close() })
 		if relay {
 			// A rung-3 peer-relay leg: write the one-byte leg-open marker so R
 			// accepts the stream, then read the partner B's DirectAck, which R
@@ -343,7 +351,7 @@ func (p *pinger) dialCandidate(ctx context.Context, c proto.Candidate, token str
 			// pairing end-to-end and clears it off the session stream. The ack
 			// carries B's flags, so a clear diag bit means B does not serve
 			// diagnostics.
-			_ = pipe.SetDeadline(time.Now().Add(prefaceTimeout))
+			_ = pipe.SetDeadline(dialDeadline)
 			if err := proto.WriteRelayLegOpen(pipe); err != nil {
 				stopPipe()
 				_ = pipe.Close()
@@ -369,7 +377,7 @@ func (p *pinger) dialCandidate(ctx context.Context, c proto.Candidate, token str
 		// Application error 0x0. The round-trip also verifies a 0-RTT
 		// candidate is actually reachable before reporting connect_ms.
 		dc := diag.NewConn(pipe)
-		_ = pipe.SetDeadline(time.Now().Add(prefaceTimeout))
+		_ = pipe.SetDeadline(dialDeadline)
 		if _, err := dc.Ping(nil); err != nil {
 			stopPipe()
 			_ = pipe.Close()
@@ -378,17 +386,17 @@ func (p *pinger) dialCandidate(ctx context.Context, c proto.Candidate, token str
 		_ = pipe.SetDeadline(time.Time{})
 		if !stopPipe() {
 			_ = pipe.Close()
-			return nil, ctx.Err()
+			return nil, dctx.Err()
 		}
 		return &liveDiag{c: dc, cand: host, close: pipe.Close, deadline: pipe.SetDeadline}, nil
 	}
-	st, err := qconn.OpenStreamSync(ctx)
+	st, err := qconn.OpenStreamSync(dctx)
 	if err != nil {
 		stopCancel()
 		_ = qconn.CloseWithError(0, "")
 		return nil, err
 	}
-	_ = st.SetDeadline(time.Now().Add(prefaceTimeout))
+	_ = st.SetDeadline(dialDeadline)
 	if err := proto.WriteDirectHello(st, token, proto.DirectFlagDiag); err != nil {
 		stopCancel()
 		_ = st.Close()
