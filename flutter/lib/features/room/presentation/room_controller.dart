@@ -1,3 +1,5 @@
+import 'dart:async';
+
 import 'package:conduit/core/app_failure.dart';
 import 'package:conduit/features/room/domain/room_client.dart';
 import 'package:conduit/features/room/domain/room_identity.dart';
@@ -78,13 +80,21 @@ class RoomController extends ChangeNotifier {
     final existing = await _repository.loadIdentity();
     _identity = existing ?? await _repository.createIdentity();
     final paired = await _repository.loadPaired();
-    if (!paired) {
+    if (paired == false) {
+      // The user explicitly disconnected (or regenerated the key). Stay on
+      // onboarding without probing the relay, so killing and relaunching the
+      // app does not auto-reconnect straight back into the room.
+      _status = RoomStatus.needsSetup;
+      notifyListeners();
+      return;
+    }
+    if (paired == null && existing == null) {
       // A brand-new key cannot be enrolled yet; go straight to onboarding.
-      if (existing == null) {
-        _status = RoomStatus.needsSetup;
-        notifyListeners();
-        return;
-      }
+      _status = RoomStatus.needsSetup;
+      notifyListeners();
+      return;
+    }
+    if (paired == null) {
       // On iOS, reinstalling the app wipes Application Support (prefs.json)
       // while the Keychain retains the enrolled identity. Probe the relay
       // once before falling back to onboarding so an already-enrolled device
@@ -104,13 +114,23 @@ class RoomController extends ChangeNotifier {
     notifyListeners();
   }
 
-  /// Returns to onboarding without discarding the identity, so the same public
-  /// key can be re-enrolled.
-  void showOnboarding() {
+  /// Disconnects from the current room and returns to onboarding, keeping the
+  /// identity so the same public key can be re-enrolled. The disconnected
+  /// state is persisted, so a relaunch stays on onboarding instead of probing
+  /// the relay and reconnecting.
+  Future<void> disconnect() async {
     _room = null;
     _errorMessage = null;
     _status = RoomStatus.needsSetup;
     notifyListeners();
+    await _repository.savePaired(false);
+  }
+
+  /// Returns to onboarding without discarding the identity, so the same public
+  /// key can be re-enrolled. Kept for the error-state "Re-enroll" action;
+  /// delegates to [disconnect] so the state is persisted too.
+  void showOnboarding() {
+    unawaited(disconnect());
   }
 
   Future<void> setRelay(RelayConfig config) async {

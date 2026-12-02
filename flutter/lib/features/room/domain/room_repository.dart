@@ -17,9 +17,15 @@ abstract interface class RoomRepository {
 
   Future<void> saveRelay(RelayConfig config);
 
-  /// Whether the identity has ever connected to a room. Drives whether the app
-  /// opens on the onboarding screen or goes straight to the room.
-  Future<bool> loadPaired();
+  /// The persisted pairing state, or null when it has never been set:
+  ///
+  /// - `true` — the identity has connected to a room; open straight into it.
+  /// - `false` — the user explicitly disconnected (or regenerated the key);
+  ///   stay on onboarding and never probe the relay until they reconnect.
+  /// - `null` — never set: a fresh install, or an iOS reinstall that wiped
+  ///   local storage while the Keychain identity survived. Both fall through
+  ///   to [RoomController.init]'s reinstall probe.
+  Future<bool?> loadPaired();
 
   Future<void> savePaired(bool paired);
 }

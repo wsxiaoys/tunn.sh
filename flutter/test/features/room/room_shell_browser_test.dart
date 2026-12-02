@@ -99,14 +99,15 @@ void main() {
   Widget shell(
     RoomController controller, {
     BrowserStorageRepository? browserStorage,
+    TerminalWorkspaceController? workspaceController,
   }) {
     return MaterialApp(
       home: RoomShell(
         roomController: controller,
         terminalRepository: NoNetworkTerminalRepository(),
-        workspaceController: TerminalWorkspaceController(
-          NoNetworkTerminalRepository(),
-        ),
+        workspaceController:
+            workspaceController ??
+            TerminalWorkspaceController(NoNetworkTerminalRepository()),
         themeController: ThemeController(InMemoryThemePreferences()),
         lockController: AppLockController(AlwaysAuthenticates()),
         hostKeyVerifier: NoopVerifier(),
@@ -343,5 +344,57 @@ void main() {
     expect(browser.workspace.activeTab?.url, 'http://box.tunn:5173');
     // The Browser's SOCKS5 proxy comes up for the room.
     expect(backend.starts, hasLength(1));
+  });
+
+  testWidgets('the room Disconnect menu tears sessions, tabs and proxy down', (
+    tester,
+  ) async {
+    final controller = await readyController();
+    final workspace = TerminalWorkspaceController(NoNetworkTerminalRepository());
+    addTearDown(workspace.dispose);
+
+    await tester.pumpWidget(shell(controller, workspaceController: workspace));
+    await settle(tester);
+
+    // A live terminal session for the node.
+    await tester.tap(find.text('laptop'));
+    await settle(tester);
+    expect(find.byType(TerminalPage), findsOneWidget);
+    expect(workspace.sessions, hasLength(1));
+
+    // Back to the room, then open a Browser tab so the proxy comes up.
+    await tester.binding.handlePopRoute();
+    await settle(tester);
+    await openBrowser(tester);
+    await tester.tap(find.byTooltip('Tabs'));
+    await settle(tester);
+    await tester.tap(find.text('New tab'));
+    await settle(tester);
+    expect(backend.starts, hasLength(1));
+    expect(proxy.isRunning, isTrue);
+
+    await tester.binding.handlePopRoute();
+    await settle(tester);
+
+    // Disconnect from the room menu. Sessions and tabs are open, so it confirms
+    // first.
+    await tester.tap(
+      find.byWidgetPredicate((widget) => widget is PopupMenuButton),
+    );
+    await settle(tester);
+    await tester.tap(find.text('Disconnect'));
+    await settle(tester);
+    expect(find.text('Disconnect?'), findsOneWidget);
+
+    await tester.tap(find.widgetWithText(FilledButton, 'Disconnect'));
+    await settle(tester);
+
+    // Sessions and tabs are gone, the proxy is stopped, and the shell is back
+    // on onboarding.
+    expect(workspace.sessions, isEmpty);
+    expect(backend.stops, ['127.0.0.1:54321']);
+    expect(proxy.isRunning, isFalse);
+    expect(controller.status, RoomStatus.needsSetup);
+    expect(find.text('Add this public key to your room'), findsOneWidget);
   });
 }

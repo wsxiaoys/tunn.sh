@@ -122,7 +122,7 @@ void main() {
     expect(controller.identity, identity);
     expect(repository.identity, identity);
     expect(repository.createCount, 1);
-    expect(repository.paired, isFalse);
+    expect(repository.paired, isNull);
     expect(repository.relay, const RelayConfig());
 
     Navigator.of(tester.element(find.byType(DemoTerminalPage))).pop();
@@ -132,7 +132,7 @@ void main() {
     expect(find.text('Try the demo'), findsOneWidget);
     expect(repository.identity, identity);
     expect(repository.createCount, 1);
-    expect(repository.paired, isFalse);
+    expect(repository.paired, isNull);
     expect(controller.identity, identity);
   });
 }

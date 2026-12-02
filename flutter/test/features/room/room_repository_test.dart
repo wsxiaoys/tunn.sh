@@ -67,10 +67,16 @@ void main() {
       expect(relay.port, 2222);
     });
 
-    test('round-trips the paired flag', () async {
-      expect(await repository.loadPaired(), isFalse);
+    test('distinguishes unset, paired and explicitly disconnected', () async {
+      // Never written: null, so init() can treat it as a fresh install or an
+      // iOS reinstall (Keychain kept, local storage wiped).
+      expect(await repository.loadPaired(), isNull);
+
       await repository.savePaired(true);
       expect(await repository.loadPaired(), isTrue);
+
+      await repository.savePaired(false);
+      expect(await repository.loadPaired(), isFalse);
     });
 
     test('keeps only the identity key in the Keychain', () async {
