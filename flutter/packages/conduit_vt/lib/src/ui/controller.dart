@@ -50,6 +50,28 @@ class TerminalController with ChangeNotifier {
     return _createRange(base.offset, extent.offset);
   }
 
+  /// The offset of the selection's base anchor — the endpoint moved by the
+  /// start handle. Null when there is no attached selection. Unlike
+  /// [selection], this is not normalized, so a handle drag always knows which
+  /// endpoint it owns.
+  CellOffset? get selectionBaseOffset {
+    final base = _selectionBase;
+    if (base == null || !base.attached) {
+      return null;
+    }
+    return base.offset;
+  }
+
+  /// The offset of the selection's extent anchor — the endpoint moved by the
+  /// end handle. Null when there is no attached selection.
+  CellOffset? get selectionExtentOffset {
+    final extent = _selectionExtent;
+    if (extent == null || !extent.attached) {
+      return null;
+    }
+    return extent.offset;
+  }
+
   /// Set selection on the terminal from [base] to [extent]. This method takes
   /// the ownership of [base] and [extent] and will dispose them when the
   /// selection is cleared or changed.

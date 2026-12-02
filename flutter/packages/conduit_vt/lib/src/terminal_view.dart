@@ -182,6 +182,19 @@ class TerminalViewState extends State<TerminalView> {
 
   Offset? _magnifierFocalPoint;
 
+  /// The finger position of the in-flight handle drag, used to keep extending
+  /// the selection while edge auto-scroll runs.
+  Offset? _handleDragPosition;
+
+  /// Which endpoint the in-flight handle drag owns.
+  bool _handleDragIsStart = true;
+
+  /// Drives edge auto-scroll while a handle is held near the viewport edge.
+  Timer? _autoScrollTimer;
+
+  /// Interval between edge auto-scroll steps.
+  static const _autoScrollInterval = Duration(milliseconds: 16);
+
   RenderTerminal get renderTerminal =>
       _viewportKey.currentContext!.findRenderObject() as RenderTerminal;
 
@@ -226,6 +239,7 @@ class TerminalViewState extends State<TerminalView> {
   @override
   void dispose() {
     _selectionToolbarTimer?.cancel();
+    _stopHandleAutoScroll();
     _hideSelectionToolbar();
     _selectionRevision.dispose();
     _controller.removeListener(_handleSelectionChanged);
@@ -399,6 +413,8 @@ class TerminalViewState extends State<TerminalView> {
       _selectionToolbarTimer?.cancel();
       _hideSelectionToolbar();
       _draggingHandle = false;
+      _handleDragPosition = null;
+      _stopHandleAutoScroll();
       _magnifierFocalPoint = null;
       if (_selectionHandlesController.isShowing) {
         _selectionHandlesController.hide();
@@ -513,17 +529,92 @@ class TerminalViewState extends State<TerminalView> {
 
   void _onHandlePanUpdate(Offset globalPosition, {required bool isStart}) {
     _magnifierFocalPoint = globalPosition;
+    _handleDragPosition = globalPosition;
+    _handleDragIsStart = isStart;
+    _applyHandleDrag(globalPosition, isStart: isStart);
+    _updateHandleAutoScroll();
+    _bumpSelectionRevision();
+  }
+
+  void _applyHandleDrag(Offset globalPosition, {required bool isStart}) {
     if (isStart) {
       renderTerminal.updateSelectionStart(globalPosition);
     } else {
       renderTerminal.updateSelectionEnd(globalPosition);
     }
+  }
+
+  /// Starts or stops edge auto-scroll based on where the finger currently is.
+  void _updateHandleAutoScroll() {
+    if (_autoScrollStep() == 0) {
+      _stopHandleAutoScroll();
+      return;
+    }
+    _autoScrollTimer ??= Timer.periodic(
+      _autoScrollInterval,
+      (_) => _onHandleAutoScrollTick(),
+    );
+  }
+
+  void _stopHandleAutoScroll() {
+    _autoScrollTimer?.cancel();
+    _autoScrollTimer = null;
+  }
+
+  /// Scrolls the viewport by one step and re-extends the selection to the
+  /// finger, so a drag can cross more than one screen.
+  void _onHandleAutoScrollTick() {
+    final position = _scrollableKey.currentState?.position;
+    final finger = _handleDragPosition;
+    final step = _autoScrollStep();
+    if (position == null || finger == null || step == 0) {
+      _stopHandleAutoScroll();
+      return;
+    }
+    final target = (position.pixels + step).clamp(
+      position.minScrollExtent,
+      position.maxScrollExtent,
+    );
+    if (target == position.pixels) {
+      _stopHandleAutoScroll();
+      return;
+    }
+    position.jumpTo(target);
+    _applyHandleDrag(finger, isStart: _handleDragIsStart);
     _bumpSelectionRevision();
+  }
+
+  /// The scroll delta for the current finger position. Negative scrolls up,
+  /// positive scrolls down, zero means the finger is away from both edges.
+  double _autoScrollStep() {
+    final finger = _handleDragPosition;
+    if (finger == null || _viewportKey.currentContext == null) {
+      return 0;
+    }
+    final render = renderTerminal;
+    final threshold = render.lineHeight * 2;
+    final height = render.size.height;
+    if (threshold <= 0 || height <= threshold) {
+      return 0;
+    }
+    final local = render.globalToLocal(finger);
+    if (local.dy < threshold) {
+      final intensity = ((threshold - local.dy) / threshold).clamp(0.0, 1.0);
+      return -render.lineHeight * (0.5 + 0.5 * intensity);
+    }
+    if (local.dy > height - threshold) {
+      final intensity =
+          ((local.dy - (height - threshold)) / threshold).clamp(0.0, 1.0);
+      return render.lineHeight * (0.5 + 0.5 * intensity);
+    }
+    return 0;
   }
 
   void _onHandlePanEnd() {
     _draggingHandle = false;
     _magnifierFocalPoint = null;
+    _handleDragPosition = null;
+    _stopHandleAutoScroll();
     _bumpSelectionRevision();
     _selectionToolbarTimer?.cancel();
     _selectionToolbarTimer = Timer(
