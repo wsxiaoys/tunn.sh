@@ -42,7 +42,13 @@ func (r *runner) pipe(w *winner) error {
 // can migrate across transports (LAN QUIC ↔ WAN QUIC ↔ relay) without the
 // OpenSSH on the far end noticing. The session id, buffers and reattach HMAC
 // live in the client/node resume engines; the relay stays a blind forwarder.
-func (r *runner) pipeResume(ctx context.Context, w *winner) error {
+//
+// carry is the Relay-First carryover channel (see relayfirst.go): when the race
+// landed on the relay with a direct-wan attempt still in flight, a non-nil carry
+// is drained after Ready() and its settled winner is swapped in with zero
+// interruption. A nil carry (the sequential race, or a non-punchable node)
+// leaves the background upgrade loop to find a better path on its own schedule.
+func (r *runner) pipeResume(ctx context.Context, w *winner, carry <-chan *winner) error {
 	rctx, cancel := context.WithCancel(ctx)
 	defer cancel()
 
@@ -93,6 +99,13 @@ func (r *runner) pipeResume(ctx context.Context, w *winner) error {
 	// the tier the session actually landed on first.
 	r.setPathTier(tierForKind(w.kind))
 	r.startUpgrade(rctx, cl)
+
+	// Relay-First carryover: a direct-wan attempt was still in flight when the
+	// relay won. Promote the live session to its settled winner as soon as it
+	// lands, without waiting for the upgrade loop's delay or a second punch.
+	if carry != nil {
+		go r.carryoverSwap(rctx, cl, carry)
+	}
 
 	// End the session if the caller's context is cancelled, so the byte pipe
 	// and Run unblock instead of lingering on an idle-but-live transport.

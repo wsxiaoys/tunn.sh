@@ -203,6 +203,71 @@ func (r *runner) startUpgrade(ctx context.Context, cl *resume.Client) {
 	go r.upgradeLoop(ctx, cl)
 }
 
+// carryoverSwap promotes a Relay-First session from the relay to the settled
+// winner of the initial, still-in-flight direct-wan attempt (see relayfirst.go)
+// — no second punch and no wait for the upgrade loop's delay. carry yields at
+// most one winner; when the channel closes with none (the node could not be
+// punched, or the attempt lost), the normal upgrade loop takes over on its own
+// schedule. The session's live RTT is the relay's 1-RTT PING/PONG sample, the
+// same base the upgrade loop compares candidates against.
+func (r *runner) carryoverSwap(ctx context.Context, cl *resume.Client, carry <-chan *winner) {
+	for {
+		select {
+		case <-ctx.Done():
+			return
+		case dw, ok := <-carry:
+			if !ok {
+				return
+			}
+			if dw == nil {
+				continue
+			}
+			// A background direct winner must have a settled QUIC handshake: a
+			// 0-RTT dial returns before the handshake completes, and swapping an
+			// unsettled early connection could hand the session to a path the
+			// node never confirmed. Wait for the handshake (or the 1-RTT
+			// recovery) within the carryover budget.
+			if dw.handshakeDone != nil {
+				t := time.NewTimer(r.carryoverTimeout())
+				select {
+				case <-dw.handshakeDone:
+					t.Stop()
+				case <-dw.earlySettled:
+					t.Stop()
+				case <-ctx.Done():
+					t.Stop()
+					_ = dw.rw.Close()
+					return
+				case <-t.C:
+					r.no0RTT.Store(true)
+					r.dbg("carryover: 0-RTT handshake did not settle; keeping the relay")
+					_ = dw.rw.Close()
+					return
+				}
+			}
+			curRTT, haveCur := cl.LastRTT()
+			if !haveCur {
+				sctx, cancel := context.WithTimeout(ctx, r.upgradeWindow())
+				curRTT, haveCur = cl.SampleRTT(sctx)
+				cancel()
+			}
+			if !acceptUpgrade(dw.kind, dw.rtt, curRTT, haveCur) {
+				r.dbg("carryover: rejected %s (cand=%s vs current=%s)", dw.kind, dw.rtt, curRTT)
+				_ = dw.rw.Close()
+				continue
+			}
+			if err := cl.SwapTransport(ctx, newTransportConn(dw.rw)); err != nil {
+				r.dbg("carryover: swap to %s failed: %v", dw.kind, err)
+				continue
+			}
+			r.setPathTier(tierForKind(dw.kind))
+			r.dbg("resume: upgraded to direct-wan (carryover)")
+			r.reportRoute(dw)
+			return
+		}
+	}
+}
+
 // upgradeLoop keeps the session on the best reachable path. It probes upward
 // from the current tier — relay → peer-relay/direct, peer-relay → direct — and
 // hands the live session to a faster path with a seamless transport swap. It
