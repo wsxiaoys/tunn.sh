@@ -21,7 +21,7 @@ import (
 )
 
 // deviceServer is a real server on a loopback SSH listener, with room
-// (admin-created), node gpu (connected through a fake tunnel that echoes every
+// (created by a device), node gpu (connected through a fake tunnel that echoes every
 // ssh stream) and a paired device whose ssh signer is device.
 type deviceServer struct {
 	s      *Server
