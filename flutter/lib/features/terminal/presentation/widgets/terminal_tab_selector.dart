@@ -14,7 +14,7 @@ const terminalTabCountButtonKey = Key('terminalTabCountButton');
 /// height instead of floating inside a cap.
 const double _composerTabBadgeHeight = 24;
 const double _composerTabBadgeMinWidth = 24;
-const double _composerTabBadgeRadius = 3;
+const double _composerTabBadgeRadius = 5;
 const double _composerTabBadgeFontSize = 14;
 
 /// The tab selector bottom sheet.
