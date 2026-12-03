@@ -13,6 +13,8 @@ import (
 	"syscall"
 	"testing"
 	"time"
+
+	"github.com/creack/pty"
 )
 
 // TestHerdrAttachArgv pins the attach invocation: the terminal id, then the
@@ -741,6 +743,109 @@ func TestHerdrAttachSpawnFailureParksAndReattaches(t *testing.T) {
 	waitUntil(t, 5*time.Second, func() bool {
 		return strings.Contains(ch.output(), "attached")
 	})
+
+	_ = ch.Close()
+	select {
+	case <-s.done:
+	case <-time.After(2 * time.Second):
+		t.Fatal("the session did not end after the caller went away")
+	}
+}
+
+// TestHerdrSwitchUsesFreshPtyAndKeepsSize pins per-child pty allocation across
+// unit switches: each attach child gets a fresh slave tty (on macOS, XNU
+// revokes a controlling tty when its Setsid+Setctty session leader exits, so
+// reusing one slave tty across children makes the next child's TIOCSCTTY fail
+// with ENOENT and EOFs the master), carries matching SSH_TTY, and inherits the
+// latest resized window dimensions.
+func TestHerdrSwitchUsesFreshPtyAndKeepsSize(t *testing.T) {
+	herdrRunContext(t, `{"result":{"panes":[`+
+		`{"pane_id":"w1:p1","terminal_id":"term_1","tab_id":"w1:t1","focused":true},`+
+		`{"pane_id":"w1:p2","terminal_id":"term_2","tab_id":"w1:t2"}]}}`)
+
+	type spawnRec struct {
+		unit   string
+		tty    *os.File
+		sshTty string
+		rows   int
+		cols   int
+	}
+	var mu sync.Mutex
+	var spawns []spawnRec
+	restore := herdrAttachSpawn
+	t.Cleanup(func() { herdrAttachSpawn = restore })
+	herdrAttachSpawn = func(unit string, _ bool, tty *os.File, env []string, _ string) (*exec.Cmd, error) {
+		rows, cols, err := pty.Getsize(tty)
+		if err != nil {
+			return nil, err
+		}
+		var sshTty string
+		for _, kv := range env {
+			if v, ok := strings.CutPrefix(kv, "SSH_TTY="); ok {
+				sshTty = v
+			}
+		}
+		mu.Lock()
+		spawns = append(spawns, spawnRec{
+			unit:   unit,
+			tty:    tty,
+			sshTty: sshTty,
+			rows:   rows,
+			cols:   cols,
+		})
+		mu.Unlock()
+		cmd := exec.Command("sh", "-c", "printf 'attached:%s\\n' \"$1\"; sleep 30", "_", unit)
+		cmd.Stdin, cmd.Stdout, cmd.Stderr = tty, tty, tty
+		cmd.SysProcAttr = &syscall.SysProcAttr{Setsid: true, Setctty: true}
+		return cmd, nil
+	}
+
+	ch := newFakeChannel()
+	s := herdrTestSession(ch)
+	go s.runHerdr()
+
+	waitUntil(t, 5*time.Second, func() bool {
+		return strings.Contains(ch.output(), "attached:term_1")
+	})
+
+	// Resize while pane 1 is attached; the next pane's fresh pty must inherit it.
+	s.resize(132, 43)
+	s.switchUnit("w1:p2")
+	waitUntil(t, 5*time.Second, func() bool {
+		return strings.Contains(ch.output(), "attached:term_2")
+	})
+
+	// Switch back to pane 1 to verify repeated switches stay on the same session.
+	s.switchUnit("w1:p1")
+	waitUntil(t, 5*time.Second, func() bool {
+		mu.Lock()
+		defer mu.Unlock()
+		return len(spawns) >= 3
+	})
+
+	select {
+	case <-s.done:
+		t.Fatal("session ended across unit switches; channel must stay open")
+	default:
+	}
+
+	mu.Lock()
+	got := append([]spawnRec(nil), spawns...)
+	mu.Unlock()
+	if len(got) < 3 {
+		t.Fatalf("got %d spawns, want >= 3", len(got))
+	}
+	if got[0].tty == got[1].tty || got[1].tty == got[2].tty {
+		t.Errorf("consecutive attach children reused the same *os.File tty: %p, %p, %p", got[0].tty, got[1].tty, got[2].tty)
+	}
+	for i, r := range got[:3] {
+		if r.sshTty == "" {
+			t.Errorf("spawn[%d] missing SSH_TTY env", i)
+		}
+	}
+	if got[1].cols != 132 || got[1].rows != 43 {
+		t.Errorf("spawn[1] pty size = %dx%d, want 132x43 (resized during spawn[0])", got[1].cols, got[1].rows)
+	}
 
 	_ = ch.Close()
 	select {

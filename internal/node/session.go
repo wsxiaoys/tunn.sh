@@ -68,11 +68,10 @@ type session struct {
 	// apart from mu, which must not be held across the stateTimeout call.
 	ptmxMu sync.RWMutex
 
-	// A herdr session does not run the herdr TUI: its pty runs `herdr terminal
-	// attach` for one unit (a pane), kept in herdrUnit and restarted on that
-	// same pty whenever the client picks another (see herdrAttach).
+	// A herdr session does not run the herdr TUI: its attach loop runs `herdr
+	// terminal attach` for one unit (a pane), kept in herdrUnit and restarted
+	// on a fresh pty whenever the client picks another (see herdrAttach).
 	herdrUnit string
-	herdrTty  *os.File
 	att       *herdrAttach
 	// herdrBusy counts the tab actions resolving for this session. The attach
 	// loop waits for the replacement unit a close will set while one is in
@@ -566,10 +565,11 @@ func (s *session) resize(cols, rows uint32) {
 	if cols == 0 || rows == 0 {
 		return
 	}
+	if s.pty != nil {
+		s.pty.Cols, s.pty.Rows = cols, rows
+	}
 	if s.ptmx != nil {
 		_ = pty.Setsize(s.ptmx, &pty.Winsize{Cols: uint16(cols), Rows: uint16(rows)})
-	} else if s.pty != nil {
-		s.pty.Cols, s.pty.Rows = cols, rows
 	}
 }
 
