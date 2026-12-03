@@ -709,8 +709,16 @@ class TerminalSessionController extends ChangeNotifier {
   /// Opens a files session sharing the active terminal's SSH connection.
   Future<SftpSession> openSftp() {
     final aux = _aux;
-    if (aux == null || !isConnected) {
+    if (!isConnected) {
       throw const AppFailure('Not connected to a node.');
+    }
+    if (aux == null) {
+      // Connected, but this session carries no `SshSessionAux`: an older node,
+      // or a control channel that never opened. Say that instead of blaming a
+      // disconnect the user is not in.
+      throw const AppFailure(
+        'This node does not expose files over this session.',
+      );
     }
     return aux.openSftp();
   }

@@ -120,6 +120,12 @@ class _TerminalFilesPanelState extends State<TerminalFilesPanel> {
   String? _cwd;
   String? _fatalError;
   bool _ready = false;
+  // Guards against overlapping `_init()` runs: a reconnect notification or a
+  // rapid Refresh must not stack two inits.
+  bool _initializing = false;
+  // The connection state last seen from the session, so a false → true edge
+  // (the session came back) re-runs `_init()`.
+  bool _wasConnected = false;
 
   late TerminalFilesTab _tab = widget.initialTab;
   bool _showHidden = false;
@@ -158,15 +164,37 @@ class _TerminalFilesPanelState extends State<TerminalFilesPanel> {
       _ready = true;
       _seedFromCache();
     }
+    _wasConnected = widget.session.isConnected;
+    widget.session.addListener(_onSessionChanged);
     unawaited(_init());
   }
 
   @override
   void dispose() {
+    widget.session.removeListener(_onSessionChanged);
     // The shared SFTP session is owned by the session cache and stays open for
     // the next panel; the panel never closes it.
     _ownScroll?.dispose();
     super.dispose();
+  }
+
+  /// Re-runs `_init()` when the session comes back, so a panel opened during a
+  /// reconnect (or a relay flap) heals itself instead of staying fatal until
+  /// the user closes and reopens the sheet.
+  void _onSessionChanged() {
+    final connected = widget.session.isConnected;
+    final reconnected = connected && !_wasConnected;
+    _wasConnected = connected;
+    if (!reconnected) {
+      return;
+    }
+    // The session came back: the cache was reset on the drop, so re-resolve the
+    // shared SFTP and reload. Clear a latched fatal so the panel heals with no
+    // user action.
+    if (_fatalError != null) {
+      setState(() => _fatalError = null);
+    }
+    unawaited(_init());
   }
 
   /// Paints the active tab from a warm cache before the async init resolves, so
@@ -203,6 +231,10 @@ class _TerminalFilesPanelState extends State<TerminalFilesPanel> {
   }
 
   Future<void> _init() async {
+    if (_initializing) {
+      return;
+    }
+    _initializing = true;
     try {
       final home = await _cache.resolveHome();
       final sftp = await _cache.sharedSftp();
@@ -236,7 +268,24 @@ class _TerminalFilesPanelState extends State<TerminalFilesPanel> {
         return;
       }
       setState(() => _fatalError = '$error');
+    } finally {
+      _initializing = false;
     }
+  }
+
+  /// Clears a latched fatal state and re-runs [_init], so Refresh and a tab
+  /// switch retry a failed open instead of being dead on the one screen that
+  /// needs them. Returns true when a retry was started (the caller then skips
+  /// its ordinary reload).
+  bool _retryInit() {
+    if (_fatalError == null && _ready) {
+      return false;
+    }
+    if (_fatalError != null) {
+      setState(() => _fatalError = null);
+    }
+    unawaited(_init());
+    return true;
   }
 
   Future<void> _reload({bool force = false}) async {
@@ -430,10 +479,16 @@ class _TerminalFilesPanelState extends State<TerminalFilesPanel> {
       return;
     }
     setState(() => _tab = tab);
+    if (_retryInit()) {
+      return;
+    }
     unawaited(_reload());
   }
 
   void _refresh() {
+    if (_retryInit()) {
+      return;
+    }
     unawaited(_reload(force: true));
   }
 
