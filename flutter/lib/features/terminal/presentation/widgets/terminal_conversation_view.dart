@@ -50,7 +50,7 @@ const double _stickToBottomSlop = 96;
 
 /// Lifts the composer's 36pt `[N]` control off the row's bottom edge so it sits
 /// centred beside a one-line message field.
-const double _composerTabControlInset = 3.5;
+const double _composerTabControlInset = 5.5;
 
 /// How long a `Thinking` disclosure takes to open or shut. The body's height
 /// and the list's scroll share this one clock, so the label the reader tapped

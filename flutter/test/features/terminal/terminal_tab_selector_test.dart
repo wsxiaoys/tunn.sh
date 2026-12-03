@@ -242,8 +242,8 @@ void main() {
 
       final button = find.byKey(terminalTabCountButtonKey);
       final size = tester.getSize(button);
-      expect(size.height, 36);
-      expect(size.width, greaterThanOrEqualTo(36));
+      expect(size.height, 32);
+      expect(size.width, greaterThanOrEqualTo(32));
 
       // No keycap surface at all: the composer's [N] is the count's own
       // badge, at the control's full height.
