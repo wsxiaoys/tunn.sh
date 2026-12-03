@@ -289,7 +289,7 @@ func (m *Manager) serveReattach(tr net.Conn, br *bufio.Reader, payload []byte) e
 	var b [8]byte
 	binary.BigEndian.PutUint64(b[:], recv)
 	if err := writeFrame(tr, frameOK, b[:]); err != nil {
-		sess.detach(gen)
+		sess.detachWhy(gen, "ok frame write error: "+err.Error())
 		return err
 	}
 	_ = tr.SetDeadline(time.Time{})

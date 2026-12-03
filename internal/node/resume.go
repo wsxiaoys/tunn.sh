@@ -2,8 +2,10 @@ package node
 
 import (
 	"encoding/hex"
+	"fmt"
 	"io"
 	"net"
+	"os"
 	"sync"
 	"time"
 
@@ -200,9 +202,11 @@ func (t *transportState) set(up bool) {
 	}
 	t.up = up
 	if up {
+		fmt.Fprintf(os.Stderr, "[probe] transport: up\n")
 		close(t.upCh)
 		t.upCh = make(chan struct{})
 	} else {
+		fmt.Fprintf(os.Stderr, "[probe] transport: DOWN\n")
 		close(t.downCh)
 		t.downCh = make(chan struct{})
 	}

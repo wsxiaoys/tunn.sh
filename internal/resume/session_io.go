@@ -28,7 +28,7 @@ func (s *session) sendFrame(tr net.Conn, gen uint64, typ byte, payload []byte) e
 // frame boundary, holding the frame it has read unprocessed so the receive
 // offset the swap reports is exactly the offset the read loop will resume from.
 func (s *session) readLoop(tr net.Conn, br *bufio.Reader, gen uint64) {
-	defer s.detach(gen)
+	defer s.detachWhy(gen, "read loop ended")
 	for {
 		typ, payload, err := readFrame(br)
 		if err != nil {
@@ -194,7 +194,7 @@ func (s *session) writeLoop(tr net.Conn, gen uint64) {
 				return
 			}
 			if err != nil {
-				s.detach(gen)
+				s.detachWhy(gen, "ctl write error: "+err.Error())
 				return
 			}
 			continue
@@ -209,7 +209,7 @@ func (s *session) writeLoop(tr net.Conn, gen uint64) {
 		s.mu.Unlock()
 
 		if err := s.sendFrame(tr, gen, frameData, chunk); err != nil {
-			s.detach(gen)
+			s.detachWhy(gen, "data write error: "+err.Error())
 			return
 		}
 

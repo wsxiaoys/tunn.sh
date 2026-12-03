@@ -299,6 +299,7 @@ func (s *session) terminate(err error) {
 		s.mu.Unlock()
 		return
 	}
+	probeLog("terminate: %v", err)
 	s.closed = true
 	s.closeErr = err
 	s.connected = false
@@ -343,12 +344,16 @@ func (s *session) closeGraceful() {
 // no-op if the generation is stale or the session already terminated. If a
 // graceful CLOSE was already requested before the transport dropped, terminate
 // immediately so Close() does not linger until GraceTTL.
-func (s *session) detach(gen uint64) {
+func (s *session) detach(gen uint64) { s.detachWhy(gen, "unspecified") }
+
+// detachWhy is detach with a reason for the temporary probe log.
+func (s *session) detachWhy(gen uint64, why string) {
 	s.mu.Lock()
 	if s.gen != gen || s.closed || !s.connected {
 		s.mu.Unlock()
 		return
 	}
+	probeLog("detach (%s) gen=%d", why, gen)
 	closing := s.closeSent
 	s.connected = false
 	s.detachedAt = time.Now()
@@ -411,6 +416,7 @@ func (s *session) setReattach(tr net.Conn, replayStart uint64) (uint64, bool) {
 	if old != nil {
 		go old.Close()
 	}
+	probeLog("reattach gen=%d", gen)
 	if cb != nil {
 		cb(true)
 	}
@@ -430,6 +436,7 @@ func (s *session) setOpen(tr net.Conn) uint64 {
 	s.broadcastLocked()
 	cb := s.onConn
 	s.mu.Unlock()
+	probeLog("open gen=%d", gen)
 	if cb != nil {
 		cb(true)
 	}
@@ -520,7 +527,7 @@ func (s *session) receivedSince(t time.Time) bool {
 // so the reconnect loop replaces it. It is a no-op once the generation has been
 // superseded or the session has ended.
 func (s *session) severTransport(gen uint64) {
-	s.detach(gen)
+	s.detachWhy(gen, "severed")
 }
 
 // isDetached reports whether the session is alive but has no transport.

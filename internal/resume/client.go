@@ -423,6 +423,7 @@ func (c *Client) ProbeNow() {
 		// Nothing arrived in the probe window: the transport is stale (the
 		// link moved or the host woke onto a dead path). Sever it so Run
 		// immediately enters redial rather than serving a black hole.
+		probeLog("client probe timeout -> sever gen=%d", gen)
 		c.s.severTransport(gen)
 	}()
 }

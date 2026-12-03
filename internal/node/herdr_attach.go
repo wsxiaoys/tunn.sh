@@ -332,6 +332,7 @@ func (s *session) herdrActionEnd() {
 // yet the unit is simply recorded, and the loop's own pre-spawn check picks it
 // up.
 func (s *session) switchUnit(unit string) {
+	fmt.Fprintf(os.Stderr, "[probe] switchUnit -> %q\n", unit)
 	s.mu.Lock()
 	s.herdrUnit = unit
 	att := s.att
@@ -463,6 +464,7 @@ func (s *session) herdrAttachLoop(ptmx, tty *os.File, env []string, dir, unit st
 		// the caller is gone for good, in which case there is nothing left to
 		// attach.
 		if !s.ts.waitUp(clientGone, drained) {
+			fmt.Fprintf(os.Stderr, "[probe] loop: waitUp false -> returning nil\n")
 			return nil
 		}
 		diag.reset()
@@ -498,6 +500,7 @@ func (s *session) herdrAttachLoop(ptmx, tty *os.File, env []string, dir, unit st
 			continue
 		}
 		trackChild(cmd)
+		fmt.Fprintf(os.Stderr, "[probe] attach child started unit=%q pid=%d takeover=%v\n", unit, cmd.Process.Pid, takeover)
 		s.att.set(cmd)
 		s.mu.Lock()
 		s.cmd = cmd
@@ -526,6 +529,7 @@ func (s *session) herdrAttachLoop(ptmx, tty *os.File, env []string, dir, unit st
 		// Wait returns.
 		stopWatch := watchAttach(diag, cmd, clientGone, down, !takeover)
 		werr := cmd.Wait()
+		fmt.Fprintf(os.Stderr, "[probe] attach child exited unit=%q err=%v diagRefusal=%v tsUp=%v takeover=%v\n", unit, werr, diag.contains(herdrTerminalAttachDiagnostic), s.ts.isUp(), takeover)
 		stopWatch()
 		untrackChild(cmd)
 		s.att.set(nil)
@@ -555,6 +559,7 @@ func (s *session) herdrAttachLoop(ptmx, tty *os.File, env []string, dir, unit st
 			continue
 		}
 		if !takeover && diag.contains(herdrTerminalAttachDiagnostic) {
+			fmt.Fprintf(os.Stderr, "[probe] loop: arming --takeover retry\n")
 			takeover = true
 			continue
 		}
@@ -573,6 +578,7 @@ func (s *session) herdrAttachLoop(ptmx, tty *os.File, env []string, dir, unit st
 				continue
 			}
 		}
+		fmt.Fprintf(os.Stderr, "[probe] loop: returning -> session ends (err=%v)\n", werr)
 		return werr
 	}
 }

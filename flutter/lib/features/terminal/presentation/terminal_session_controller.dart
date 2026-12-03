@@ -820,6 +820,7 @@ class TerminalSessionController extends ChangeNotifier {
           .transform(const Utf8Decoder(allowMalformed: true))
           .listen(_writeTerminalOutput, onError: _handleStreamError);
       _doneSubscription = session.done.asStream().listen((_) {
+        debugPrint('TUNNPROBE session.done status=$_status userDisconnected=$_userDisconnected');
         if (_status == TerminalConnectionStatus.connected &&
             !_userDisconnected &&
             !_disconnecting) {
@@ -1525,6 +1526,7 @@ class TerminalSessionController extends ChangeNotifier {
         workspace: workspace,
         harness: harness,
       );
+      debugPrint('TUNNPROBE tabAction $action id=$id ok=${state != null}');
     } catch (_) {
       state = null;
     }
@@ -1612,6 +1614,7 @@ class TerminalSessionController extends ChangeNotifier {
       return;
     }
     _tunnelRoute = next;
+    debugPrint('TUNNPROBE route link=${next?.link} down=${next?.linkDown}');
     notifyListeners();
   }
 
