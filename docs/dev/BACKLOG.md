@@ -138,7 +138,14 @@ https branch: card `t_5f961d7f` (blocked; do not start).
   machine"), and there we neither gain nor lose against Tailscale. **Investment
   level: maintenance only.** The one structural edge is the one Tailscale cannot
   have — we own the terminal, so "the dev server printed a URL, one tap in our
-  browser" is ours to build. `ssh -L` stays the universal fallback: we are
+  browser" — and that edge **already ships**: the terminal extracts a printed URL,
+  rewrites a loopback host to the node's name (`http://localhost:5173` ->
+  `http://box.tunn:5173`) and offers open-in-room-Browser / external / copy
+  (`flutter/lib/features/terminal/domain/terminal_url_extractor.dart` + the tap
+  handler in `terminal_page.dart`; OSC 8 links win, wrapped rows are rejoined,
+  trailing punctuation is trimmed). One gap: an `https://localhost:*` URL is
+  rewritten to `https://<node>.tunn:*`, which has no server today (the name is
+  http-only — see the https branch below). `ssh -L` stays the universal fallback: we are
   "`ssh -L` automated".
 - **Measured 2026-12-03** (evidence, not guesswork): iOS `WKWebView` has no
   service workers at all (Apple, 2025-02: no supported way to enable them);
