@@ -12,7 +12,7 @@ import 'package:flutter/services.dart';
 /// The Chat view's root.
 const terminalConversationViewKey = Key('terminalConversationView');
 
-/// The "agent is working" indicator in the composer's note row.
+/// The "agent is working" indicator in the composer's input row.
 const conversationWorkingKey = Key('conversationWorking');
 
 /// The sticky banner shown while the agent is blocked on the terminal.
@@ -51,6 +51,15 @@ const double _stickToBottomSlop = 96;
 /// Lifts the composer's 36pt `[N]` keycap off the row's bottom edge so it sits
 /// centred beside a one-line message field.
 const double _composerKeycapInset = 3.5;
+
+/// The width of the input row's trailing status slot, constant whether or not
+/// the working dot is drawn, so the field's right edge never moves.
+const double _composerStatusSlotWidth = 12;
+
+/// Lifts the 7pt working dot off the row's bottom edge to sit centred on the
+/// send button's box (its 48pt height half minus the dot's radius), the way
+/// [_composerKeycapInset] centres the `[N]` keycap on the one-line field.
+const double _composerWorkingDotInset = 20.5;
 
 /// How long a `Thinking` disclosure takes to open or shut. The body's height
 /// and the list's scroll share this one clock, so the label the reader tapped
@@ -441,7 +450,7 @@ class _TerminalConversationViewState extends State<TerminalConversationView>
             controller: _draft,
             focusNode: _composerFocus,
             session: session,
-            working: status?.state == AgentState.working,
+            status: status,
             blocked: blocked,
             sending: session.sendingPrompt,
             error: _sendError,
@@ -838,7 +847,7 @@ class _Composer extends StatelessWidget {
     required this.controller,
     required this.focusNode,
     required this.session,
-    required this.working,
+    required this.status,
     required this.blocked,
     required this.sending,
     required this.error,
@@ -852,7 +861,7 @@ class _Composer extends StatelessWidget {
   final TextEditingController controller;
   final FocusNode focusNode;
   final TerminalSessionController session;
-  final bool working;
+  final AgentStatus? status;
   final bool blocked;
   final bool sending;
   final String? error;
@@ -870,14 +879,9 @@ class _Composer extends StatelessWidget {
     final String? note =
         error ?? (blocked ? 'Waiting in terminal — tap Open Terminal' : null);
     final noteColor = error != null ? palette.dangerFor(brightness) : muted;
-    // The working indicator joins the note row, so it only shows when no
-    // error or blocked note is occupying it.
-    final showWorking = working && note == null;
-    final workingColor = agentStatusColor(
-      AgentState.working,
-      palette,
-      brightness,
-    )!;
+    // The working dot rides the input row's leading slot, so the composer's
+    // height is the same whether the agent is working or idle.
+    final working = status?.state == AgentState.working;
     return Material(
       color: palette.panelFor(brightness),
       child: Container(
@@ -931,23 +935,6 @@ class _Composer extends StatelessWidget {
                   ],
                 ),
               ),
-            if (showWorking)
-              Padding(
-                key: conversationComposerNoteKey,
-                padding: const EdgeInsets.fromLTRB(4, 0, 4, 4),
-                child: Row(
-                  key: conversationWorkingKey,
-                  mainAxisSize: MainAxisSize.min,
-                  children: [
-                    AgentStatusDot(color: workingColor, size: 7),
-                    const SizedBox(width: 5),
-                    Text(
-                      'Working…',
-                      style: TextStyle(color: muted, fontSize: 12),
-                    ),
-                  ],
-                ),
-              ),
             Row(
               crossAxisAlignment: CrossAxisAlignment.end,
               children: [
@@ -993,6 +980,35 @@ class _Composer extends StatelessWidget {
                         horizontal: 14,
                         vertical: 10,
                       ),
+                    ),
+                  ),
+                ),
+                // The working dot rides the input row between the field and the
+                // send button: the slot reserves its width in both states, so
+                // neither the row height nor the field's right edge changes
+                // when the agent starts or stops working.
+                Padding(
+                  padding: const EdgeInsets.only(
+                    bottom: _composerWorkingDotInset,
+                  ),
+                  child: SizedBox(
+                    width: _composerStatusSlotWidth,
+                    height: 7,
+                    child: Align(
+                      child: working
+                          ? Tooltip(
+                              message: agentStatusLabel(status!),
+                              child: AgentStatusDot(
+                                key: conversationWorkingKey,
+                                color: agentStatusColor(
+                                  AgentState.working,
+                                  palette,
+                                  brightness,
+                                )!,
+                                size: 7,
+                              ),
+                            )
+                          : null,
                     ),
                   ),
                 ),
