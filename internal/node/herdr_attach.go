@@ -185,15 +185,84 @@ func (a *herdrAttach) pending() (string, bool) {
 	}
 }
 
+// waitSwitch blocks until the client asks to switch unit, or the session ends
+// (clientGone or drained fires). It reports the pending unit and true, or ""
+// and false when there is nothing left to attach. A parked loop uses it after a
+// failed attach spawn so the pane stays claimed by the session, not by a dead
+// child, until the client asks for another unit.
+func (a *herdrAttach) waitSwitch(clientGone, drained <-chan struct{}) (string, bool) {
+	select {
+	case u := <-a.switches:
+		return u, true
+	case <-clientGone:
+		return "", false
+	case <-drained:
+		return "", false
+	}
+}
+
 // herdrAttachSpawn starts one attach child on tty. A test replaces it to record
 // the argv and control the child.
+//
+// It resolves the two paths a later Start can fail on before it runs anything:
+// Go renders every fork failure as `fork/exec <argv[0]>: <errno>`, naming the
+// binary even when the child's working directory is what is missing, so an
+// unresolvable binary and a bad directory would arrive indistinguishable. It
+// reports which of the two failed and with which path, and stat's the resolved
+// directory so a stale cwd is refused by name rather than by a misleading
+// fork errno.
 var herdrAttachSpawn = func(unit string, takeover bool, tty *os.File, env []string, dir string) (*exec.Cmd, error) {
-	cmd := exec.Command("herdr", herdrAttachArgv(unit, takeover)...)
+	if dir != "" {
+		if _, err := os.Stat(dir); err != nil {
+			return nil, fmt.Errorf("herdr: working directory %s: %v", dir, err)
+		}
+	}
+	bin, err := exec.LookPath("herdr")
+	if err != nil {
+		return nil, fmt.Errorf("herdr: %v", err)
+	}
+	cmd := exec.Command(bin, herdrAttachArgv(unit, takeover)...)
 	cmd.Env = env
 	cmd.Dir = dir
 	cmd.Stdin, cmd.Stdout, cmd.Stderr = tty, tty, tty
 	cmd.SysProcAttr = &syscall.SysProcAttr{Setsid: true, Setctty: true}
 	return cmd, nil
+}
+
+// herdrWorkDir is an attach child's starting directory: the user's home when it
+// resolves to a directory that exists, else "/". The home directory is only a
+// starting cwd, so a missing or unreadable one must not stop an attach — and a
+// blank dir would let Start report its failure against argv[0], the wrong
+// object.
+func herdrWorkDir() string {
+	home, err := os.UserHomeDir()
+	if err != nil || home == "" {
+		return "/"
+	}
+	if st, err := os.Stat(home); err != nil || !st.IsDir() {
+		return "/"
+	}
+	return home
+}
+
+// herdrAttachSpawnError names the path component an attach child's Start
+// actually failed on. Go's own message points at the binary (`fork/exec
+// <argv[0]>`) whatever the real cause, so re-check the two paths the child is
+// built from and say which one is absent; only then fall back to the errno.
+func herdrAttachSpawnError(cmd *exec.Cmd, err error) error {
+	if _, statErr := os.Stat(cmd.Path); statErr != nil {
+		return fmt.Errorf("herdr: attach binary %s: %v", cmd.Path, statErr)
+	}
+	if cmd.Dir != "" {
+		if _, statErr := os.Stat(cmd.Dir); statErr != nil {
+			return fmt.Errorf("herdr: attach working directory %s: %v", cmd.Dir, statErr)
+		}
+	}
+	var errno syscall.Errno
+	if errors.As(err, &errno) {
+		return fmt.Errorf("herdr: attach spawn: %v", errno.Error())
+	}
+	return fmt.Errorf("herdr: attach spawn: %v", err)
 }
 
 // herdrSession reports whether this session's --shell runs the herdr muxer.
@@ -266,10 +335,10 @@ func (s *session) runHerdr() {
 	if sock := os.Getenv("HERDR_SOCKET_PATH"); sock != "" {
 		env = append(env, "HERDR_SOCKET_PATH="+sock)
 	}
-	dir := ""
-	if home, err := os.UserHomeDir(); err == nil {
-		dir = home
-	}
+	// The home directory is only a starting cwd; a missing one falls back to
+	// "/" rather than leaving dir blank (which makes Start report its failure
+	// against the binary).
+	dir := herdrWorkDir()
 
 	ptmx, tty, err := pty.Open()
 	if err != nil {
@@ -295,6 +364,17 @@ func (s *session) runHerdr() {
 	s.ptmxMu.Unlock()
 
 	s.finish(err)
+}
+
+// herdrAttachFailed reports one attach-child failure on the client's terminal
+// and parks the loop until the client asks for another unit or goes away. A
+// failed attach spawn is a pane-level diagnostic, not the end of the session —
+// the pty is kept, exactly as the loop keeps it across a transport drop, so a
+// later (successful) switch still attaches. It returns the unit the switch
+// asked for, or ok=false when the caller is gone for good.
+func (s *session) herdrAttachFailed(err error, clientGone, drained <-chan struct{}) (string, bool) {
+	_, _ = fmt.Fprintf(s.ch.Stderr(), "tunn.sh: %v\n", err)
+	return s.att.waitSwitch(clientGone, drained)
 }
 
 // herdrAttachLoop runs the attach children for one pty: it spawns the child for
@@ -343,10 +423,29 @@ func (s *session) herdrAttachLoop(ptmx, tty *os.File, env []string, dir, unit st
 		down := s.ts.down()
 		cmd, err := herdrAttachSpawn(herdrAttachTargetFor(unit), takeover, tty, env, dir)
 		if err != nil {
-			return err
+			// A failed attach spawn is a pane-level failure, not the end of
+			// the session: report it and park on the pty until the client
+			// asks for another unit. Returning here is what turns a pane
+			// switch into the client's "Reconnecting…" — a switch is not a
+			// reconnect.
+			next, ok := s.herdrAttachFailed(err, clientGone, drained)
+			if !ok {
+				return nil
+			}
+			unit, takeover = next, false
+			continue
 		}
 		if err := cmd.Start(); err != nil {
-			return err
+			// Same handling: name the failing path component (Go's own
+			// `fork/exec <argv[0]>` points at the binary whatever the cause),
+			// report it as a pane-level diagnostic, and park rather than end
+			// the session.
+			next, ok := s.herdrAttachFailed(herdrAttachSpawnError(cmd, err), clientGone, drained)
+			if !ok {
+				return nil
+			}
+			unit, takeover = next, false
+			continue
 		}
 		trackChild(cmd)
 		s.att.set(cmd)
