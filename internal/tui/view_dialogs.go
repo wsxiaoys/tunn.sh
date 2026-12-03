@@ -85,7 +85,7 @@ func (m Model) formView(W int) string {
 	return strings.Join(lines, "\n")
 }
 
-// addDeviceView asks which kind of device to authorize. Reaching browser
+// addDeviceView asks which kind of device to authorize. Reaching device
 // pairing through `a` keeps the devices footer the same as the nodes footer.
 
 func (m Model) addDeviceView(W int) string {
@@ -101,7 +101,7 @@ func (m Model) addDeviceView(W int) string {
 		t.Bold.Render("Add a device"),
 		"",
 		option(0, "[1]", "ssh key", "opens this TUI and can reach every node"),
-		option(1, "[2]", "browser", "pairs the web app, no ssh"),
+		option(1, "[2]", "paired", "the web or mobile app (link or QR)"),
 		"",
 		t.Muted.Render("Enter selects, esc cancels."),
 	}, "\n")
@@ -166,7 +166,7 @@ func (m Model) helpView(W int) string {
 		row("connect a node", cmd(m.connectCmd())),
 		row("visibility", t.Key.Render("e")+t.Muted.Render("  edit a node, then toggle Access")),
 		row("room info", cmd(m.sshCmd+" info")),
-		row("pair a browser", t.Key.Render("a")+t.Muted.Render("  on the devices tab, choose browser")),
+		row("pair a device", t.Key.Render("a")+t.Muted.Render("  on the devices tab, choose paired")),
 		row("close room", t.Key.Render("x")+t.Muted.Render("  revokes every key")),
 		t.Muted.Render("Node traffic is end-to-end encrypted: tunn.sh relays"),
 		t.Muted.Render("ciphertext and never sees your terminal or files."),

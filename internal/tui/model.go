@@ -6,8 +6,9 @@
 //     one's reachable switch and end-to-end encrypted `ssh tunn.sh+<name>`
 //     command (copied via OSC 52).
 //   - [2] devices:  what may use this room — ssh keys (which open this TUI
-//     and reach every node) and paired browsers, added with `p`.
-//     A device's type is `ssh` or `browser`.
+//     and reach every node) and paired devices (the web or mobile app,
+//     enrolled by a pairing link or QR code), added with `a`.
+//     A device's type is `ssh` or `paired`.
 //
 // Being a node and having ssh access are independent; one key may appear in
 // both tabs (your laptop as a node and as an ssh key). Each tab only changes
@@ -52,8 +53,8 @@ const (
 	modeConfirmRevoke
 	modeConfirmClose
 	modeClosed
-	modePair      // dialog: pair a browser or invite a machine (approve)
-	modeAddDevice // dialog: choose ssh key or browser to add
+	modePair      // dialog: pair a device or invite a machine (approve)
+	modeAddDevice // dialog: choose ssh key or paired device to add
 	modeFilter    // "/" live filter: type to narrow the list, enter keeps it
 )
 
@@ -119,7 +120,7 @@ type Model struct {
 	tab       tab
 	cursor    int // selected row of the current tab
 	mode      mode
-	addChoice int    // devices add dialog: 0 ssh key, 1 browser
+	addChoice int    // devices add dialog: 0 ssh key, 1 paired device
 	closed    string // reason shown in modeClosed
 
 	// "/" live filter: query is the applied substring; filterIn is the input
@@ -142,7 +143,7 @@ type Model struct {
 	flash   string
 	flashAt time.Time
 
-	// The pairing/invite registry (WithPairing) and whether browser pairing
+	// The pairing/invite registry (WithPairing) and whether device pairing
 	// is available (WithBrowser: the web relay, --web-addr). Node invites
 	// never need the relay.
 	pairReg  *pair.Registry

@@ -13,24 +13,25 @@ import (
 	"tunn.sh/internal/pair"
 )
 
-// WithPairing enables node invites and browser pairing:
+// WithPairing enables node invites and device pairing:
 // the registry serves both and does not depend on the relay. Device links
 // are formatted by link (the page URL with the secret in its #fragment);
-// the invite dialog formats the join command itself. Browser pairing is
+// the invite dialog formats the join command itself. Device pairing is
 // switched on separately with WithBrowser.
 func (m Model) WithPairing(reg *pair.Registry, link func(secret string) string) Model {
 	m.pairReg, m.pairLink = reg, link
 	return m
 }
 
-// WithBrowser marks whether browser pairing is available (the relay is on,
+// WithBrowser marks whether device pairing is available (the relay is on,
 // i.e. --web-addr). Node invites do not need it.
 func (m Model) WithBrowser(on bool) Model {
 	m.browser = on
 	return m
 }
 
-// openAddDevice asks which kind of device to add: an ssh key or a browser.
+// openAddDevice asks which kind of device to add: an ssh key or a paired
+// device (the web or mobile app).
 func (m Model) openAddDevice() (tea.Model, tea.Cmd) {
 	m.mode, m.addChoice = modeAddDevice, 0
 	return m, nil
@@ -64,7 +65,7 @@ func (m Model) addDeviceKey(msg tea.KeyPressMsg) (tea.Model, tea.Cmd) {
 // openPair creates a fresh pairing link and shows the dialog.
 func (m Model) openPair() (tea.Model, tea.Cmd) {
 	if !m.browser || m.pairReg == nil {
-		m.setFlash("error: browser pairing is off on this server (no --web-addr)")
+		m.setFlash("error: device pairing is off on this server (no --web-addr)")
 		return m, nil
 	}
 	if m.link != nil {
@@ -94,7 +95,7 @@ func (m Model) inviteCmd() string {
 	return m.sshCmd + " connect --code " + pair.GroupCode(m.link.Secret) + " | sh"
 }
 
-// closePair cancels the link; a waiting browser or machine is told.
+// closePair cancels the link; a waiting device or machine is told.
 func (m Model) closePair() Model {
 	if m.link != nil {
 		m.link.Cancel()
@@ -160,7 +161,7 @@ func (m Model) pairKey(msg tea.KeyPressMsg) (tea.Model, tea.Cmd) {
 				m.cursor = i
 			}
 		}
-		what := "paired browser "
+		what := "paired device "
 		if node {
 			what = "authorized node "
 		}
@@ -172,7 +173,7 @@ func (m Model) pairKey(msg tea.KeyPressMsg) (tea.Model, tea.Cmd) {
 			if node {
 				m.setFlash("denied the node " + claim.Fingerprint)
 			} else {
-				m.setFlash("denied the browser " + claim.Label)
+				m.setFlash("denied the device " + claim.Label)
 			}
 		}
 	}
@@ -195,29 +196,29 @@ func (m Model) pairView(W int) string {
 	left := time.Until(l.Expires).Round(time.Second)
 	claim, pending := l.Pending()
 
-	title := t.Bold.Render("Pair a browser") + t.Muted.Render(" · room "+m.roomID)
+	title := t.Bold.Render("Pair a device") + t.Muted.Render(" · room "+m.roomID)
 	var status []string
 	switch {
 	case pending:
 		status = []string{
-			t.Accent.Render("A browser wants to join:"),
+			t.Accent.Render("A device wants to join:"),
 			"",
 			t.Muted.Render(padRight("name", 8)) + t.Text.Render(claim.Label),
 			t.Muted.Render(padRight("key", 8)) + t.Text.Render(claim.Fingerprint),
 			"",
-			t.Muted.Render("Check the page shows the same key."),
+			t.Muted.Render("Check the device shows the same key."),
 			t.Key.Render("y") + t.Muted.Render(" approve   ") + t.Key.Render("n") + t.Muted.Render(" deny"),
 		}
 	case l.Done():
 		status = []string{t.Bad.Render("This link expired."), "", t.Key.Render("r") + t.Muted.Render(" new link   ") + t.Key.Render("esc") + t.Muted.Render(" close")}
 	default:
 		status = []string{
-			t.Muted.Render("Open this link in the browser,"),
-			t.Muted.Render("or scan the code with a phone."),
+			t.Muted.Render("Open this link in a browser,"),
+			t.Muted.Render("or scan the code with the app."),
 			"",
 			t.Muted.Render(fmt.Sprintf("Single use · expires in %d:%02d", int(left.Minutes()), int(left.Seconds())%60)),
 			"",
-			t.Muted.Render("Waiting for a browser…"),
+			t.Muted.Render("Waiting for a device…"),
 		}
 	}
 

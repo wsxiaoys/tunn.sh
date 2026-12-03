@@ -179,11 +179,11 @@ func (c *callerSessions) closed(room string, s *callerSession) {
 	s.log(room)
 }
 
-// admits is the predicate handleDirectTCPIP's grant applied (the device
-// refusal, then Mesh.Resolve), on the caller's Lookup: the caller is still a
-// non-device member of room, and Allowed still holds for it on the node.
+// admits is the predicate handleDirectTCPIP's grant applied (Mesh.Resolve),
+// on the caller's Lookup: the caller is still a member of room (a paired
+// device included), and Allowed still holds for it on the node.
 func admits(r store.Room, caller store.Member, ok bool, room, nodeKey string) bool {
-	if !ok || r.ID != room || caller.Device {
+	if !ok || r.ID != room {
 		return false
 	}
 	node, ok := r.MemberByKey(nodeKey)
