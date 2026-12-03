@@ -18,9 +18,10 @@ not set up yourself.
 ## No accounts, no sign-in
 
 The app has no account system and no sign-in. It generates an Ed25519 keypair on
-the device on first launch and shows the public key so you can authorise the
-device on your own machine. Nothing is registered anywhere; there is no server
-account and no email address is collected.
+the device on first launch and pairs with a room you host: run `ssh tunn.sh` on a
+machine you own and pair the app from the devices tab, scanning the QR code it
+shows or pasting its pairing link. Nothing is registered anywhere; there is no
+server account and no email address is collected.
 
 Because the real product requires a room and a machine you own, the client
 cannot be exercised end-to-end from a review device. The app therefore ships an

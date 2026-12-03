@@ -212,9 +212,7 @@ void main() {
   });
 
   group('OnboardingPage', () {
-    testWidgets('scan and paste are the primary actions; manual is folded', (
-      tester,
-    ) async {
+    testWidgets('scan and paste are the primary actions', (tester) async {
       final h = await _Harness.create();
       await tester.pumpWidget(_page(h.controller, scanQr: (_) async => null));
       await tester.pumpAndSettle();
@@ -225,10 +223,6 @@ void main() {
         find.widgetWithText(OutlinedButton, 'Paste pairing link'),
         findsOneWidget,
       );
-      expect(find.text('Add key manually'), findsOneWidget);
-      // The copy-key card and relay fields stay folded away.
-      expect(find.text('Copy key'), findsNothing);
-      expect(find.text('Host'), findsNothing);
     });
 
     testWidgets('without a camera, paste is the one primary action', (
@@ -347,46 +341,6 @@ void main() {
       await tester.pump();
       expect(find.text('Pairing link expired or already used'), findsOneWidget);
       expect(find.textContaining('not a tunn.sh pairing link'), findsNothing);
-    });
-
-    testWidgets('the manual fallback copies the key and connects', (
-      tester,
-    ) async {
-      final h = await _Harness.create();
-      String? copied;
-      tester.binding.defaultBinaryMessenger.setMockMethodCallHandler(
-        SystemChannels.platform,
-        (call) async {
-          if (call.method == 'Clipboard.setData') {
-            copied = ((call.arguments as Map)['text']) as String?;
-          }
-          return null;
-        },
-      );
-      addTearDown(
-        () => tester.binding.defaultBinaryMessenger.setMockMethodCallHandler(
-          SystemChannels.platform,
-          null,
-        ),
-      );
-      await tester.pumpWidget(_page(h.controller, scanQr: (_) async => null));
-      await tester.pumpAndSettle();
-
-      await tester.tap(find.text('Add key manually'));
-      await tester.pumpAndSettle();
-      final identity = h.controller.identity!;
-      expect(find.text(identity.publicKeyOpenSsh), findsOneWidget);
-
-      await tester.ensureVisible(find.text('Copy key'));
-      await tester.tap(find.text('Copy key'));
-      await tester.pump();
-      expect(copied, identity.publicKeyOpenSsh);
-
-      await tester.ensureVisible(find.text('Connect'));
-      await tester.tap(find.text('Connect'));
-      await tester.pumpAndSettle();
-      expect(h.client.fetchCount, 1);
-      expect(h.controller.status, RoomStatus.ready);
     });
   });
 
