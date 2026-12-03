@@ -135,16 +135,65 @@ func watchAttach(diag *diagScanner, cmd *exec.Cmd, clientGone, transportDown <-c
 }
 
 // herdrAttach is a herdr session's live pane attach: the child currently
-// running on the session's pty (if any) and a one-slot channel carrying the
-// unit a client asked to switch to.
+// running on the session's pty (if any), a one-slot channel carrying the unit
+// a client asked to switch to, and coordination channels for delay-takeover
+// while observing a pane owned by another client.
 type herdrAttach struct {
-	mu       sync.Mutex
-	cmd      *exec.Cmd
-	switches chan string
+	mu           sync.Mutex
+	cmd          *exec.Cmd
+	observing    bool
+	attachedCh   chan struct{}
+	switches     chan string
+	observeInput chan []byte
+	takeoverReq  chan struct{}
 }
 
 func newHerdrAttach() *herdrAttach {
-	return &herdrAttach{switches: make(chan string, 1)}
+	return &herdrAttach{
+		switches:     make(chan string, 1),
+		observeInput: make(chan []byte, 16),
+		takeoverReq:  make(chan struct{}, 1),
+	}
+}
+
+func (a *herdrAttach) setObserving(v bool) {
+	a.mu.Lock()
+	a.observing = v
+	a.mu.Unlock()
+}
+
+func (a *herdrAttach) isObserving() bool {
+	a.mu.Lock()
+	defer a.mu.Unlock()
+	return a.observing
+}
+
+// notifyAttached wakes any caller waiting in requestHerdrTakeover for a live
+// writable pty.
+func (a *herdrAttach) notifyAttached() {
+	a.mu.Lock()
+	ch := a.attachedCh
+	a.attachedCh = nil
+	a.mu.Unlock()
+	if ch != nil {
+		close(ch)
+	}
+}
+
+// requestTakeover asks an observing attach loop to upgrade to --takeover and
+// returns a channel that closes once the writable pty is live.
+func (a *herdrAttach) requestTakeover() <-chan struct{} {
+	a.mu.Lock()
+	if a.attachedCh == nil {
+		a.attachedCh = make(chan struct{})
+	}
+	ch := a.attachedCh
+	a.mu.Unlock()
+	select {
+	case a.takeoverReq <- struct{}{}:
+	default:
+	}
+	return ch
 }
 
 // set records the running child (nil when none), so a switch can hang it up.
@@ -290,7 +339,23 @@ func herdrAttachSpawnError(cmd *exec.Cmd, err error) error {
 	return fmt.Errorf("herdr: attach spawn: %v", err)
 }
 
-// herdrSession reports whether this session's --shell runs the herdr muxer.
+// requestHerdrTakeover upgrades an observing herdr session to a writable
+// --takeover attach (delay takeover) and waits for the writable pty to come up.
+// Returns true if the session now has a live pty.
+func (s *session) requestHerdrTakeover(ctx context.Context) bool {
+	if s.att == nil || !s.att.isObserving() {
+		return false
+	}
+	ready := s.att.requestTakeover()
+	select {
+	case <-ready:
+		return true
+	case <-s.done:
+		return false
+	case <-ctx.Done():
+		return false
+	}
+}
 func (s *session) herdrSession() bool {
 	return programName(s.srv.shell) == "herdr"
 }
@@ -434,6 +499,12 @@ func (s *session) herdrAttachLoop(baseEnv []string, dir, unit string) error {
 				s.mu.Unlock()
 				if ptmx != nil {
 					_, _ = ptmx.Write(buf[:n])
+				} else if s.att.isObserving() {
+					cp := append([]byte(nil), buf[:n]...)
+					select {
+					case s.att.observeInput <- cp:
+					default:
+					}
 				}
 			}
 			if err != nil {
@@ -465,10 +536,11 @@ func (s *session) herdrAttachLoop(baseEnv []string, dir, unit string) error {
 	}
 
 	takeover := false
+	var pendingInput []byte
 	for {
 		// A switch that arrived while no child was running.
 		if next, ok := s.att.pending(); ok {
-			unit, takeover = next, false
+			unit, takeover, pendingInput = next, false, nil
 		}
 		// A detached session has no viewer, so it must not keep holding the
 		// pane's exclusive terminal (a later client's attach would be refused
@@ -543,6 +615,11 @@ func (s *session) herdrAttachLoop(baseEnv []string, dir, unit string) error {
 		s.mu.Lock()
 		s.cmd = cmd
 		s.mu.Unlock()
+		s.att.notifyAttached()
+		if len(pendingInput) > 0 {
+			_, _ = ptmx.Write(pendingInput)
+			pendingInput = nil
+		}
 
 		// A switch that arrived during spawn/start (before the child was
 		// recorded): hang the fresh child up already.
@@ -592,8 +669,27 @@ func (s *session) herdrAttachLoop(baseEnv []string, dir, unit string) error {
 		default:
 		}
 		if !takeover && diag.contains(herdrTerminalAttachDiagnostic) {
-			takeover = true
-			continue
+			// Delay takeover: another client owns this pane's writable slot.
+			// Watch read-only via `herdr terminal session observe` until the
+			// user sends input or a Chat prompt, then upgrade to --takeover.
+			outcome, nextUnit, input := s.runObserve(unit, baseEnv, dir, clientGone, down)
+			switch outcome {
+			case observeUnavailable:
+				takeover = true
+				continue
+			case observeTakeover:
+				takeover = true
+				pendingInput = input
+				continue
+			case observeSwitch:
+				unit, takeover, pendingInput = nextUnit, false, nil
+				continue
+			case observeStreamClosed, observeTransportDown:
+				takeover, pendingInput = false, nil
+				continue
+			case observeGone:
+				return werr
+			}
 		}
 		// A detach while draining must park too, not end the session:
 		// the pane survives a flaky link.
