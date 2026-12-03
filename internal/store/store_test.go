@@ -37,17 +37,17 @@ func TestRoomLifecycle(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	admin, box := newKey(t), newKey(t)
+	owner, box := newKey(t), newKey(t)
 
-	room, err := s.CreateRoom(admin + " dev@Workstation-A.local")
+	room, err := s.CreateRoom(owner + " dev@Workstation-A.local")
 	if err != nil {
 		t.Fatal(err)
 	}
-	r, m, _, _ := s.Lookup(admin)
+	r, m, _, _ := s.Lookup(owner)
 	if r.ID != room.ID || m.Kind != KindSSH || m.Node || m.Name != "workstation-a" {
 		t.Fatalf("creator: %+v", m)
 	}
-	if _, err := s.CreateRoom(admin); !errors.Is(err, ErrRoomCreated) {
+	if _, err := s.CreateRoom(owner); !errors.Is(err, ErrRoomCreated) {
 		t.Fatalf("second CreateRoom: %v", err)
 	}
 	if _, err := s.AddMember(room.ID, box+" me@box-1", "box-1", reachable); err != nil {
@@ -102,10 +102,10 @@ func TestRoomLifecycle(t *testing.T) {
 	if _, err := os.Stat(filepath.Join(dir, RoomFile(room.ID))); !os.IsNotExist(err) {
 		t.Fatalf("closed room's file still exists: %v", err)
 	}
-	if _, _, ok, _ := s2.Lookup(admin); ok {
+	if _, _, ok, _ := s2.Lookup(owner); ok {
 		t.Fatal("closed room's key still found")
 	}
-	if _, err := s2.CreateRoom(admin); err != nil { // a freed key can start over
+	if _, err := s2.CreateRoom(owner); err != nil { // a freed key can start over
 		t.Fatal(err)
 	}
 }
@@ -168,8 +168,8 @@ func memStore(t *testing.T) Store {
 func TestNodes(t *testing.T) { testNodes(t, memStore(t)) }
 
 func testNodes(t *testing.T, s Store) {
-	admin, a, b := newKey(t), newKey(t), newKey(t)
-	room, _ := s.CreateRoom(admin)
+	owner, a, b := newKey(t), newKey(t), newKey(t)
+	room, _ := s.CreateRoom(owner)
 	s.AddMember(room.ID, b, "zeta", nodeOnly)
 	s.AddMember(room.ID, a, "alpha", Access{Kind: KindSSH, Node: true})
 	room, _, _ = s.Room(room.ID)
@@ -185,13 +185,13 @@ func testNodes(t *testing.T, s Store) {
 func TestUpdateMember(t *testing.T) { testUpdateMember(t, memStore(t)) }
 
 func testUpdateMember(t *testing.T, s Store) {
-	admin, box := newKey(t), newKey(t)
-	room, _ := s.CreateRoom(admin)
+	owner, box := newKey(t), newKey(t)
+	room, _ := s.CreateRoom(owner)
 	self := room.Members[0].Name
 	s.AddMember(room.ID, box, "gpu", nodeOnly)
 
 	m, err := s.UpdateMember(room.ID, self, "laptop", Access{Kind: KindSSH, Node: true})
-	if err != nil || m.Name != "laptop" || !m.Node || m.Kind != KindSSH || m.Key != admin {
+	if err != nil || m.Name != "laptop" || !m.Node || m.Kind != KindSSH || m.Key != owner {
 		t.Fatalf("update: %+v %v", m, err)
 	}
 	if _, err := s.UpdateMember(room.ID, "laptop", "laptop", nodeOnly); !errors.Is(err, ErrLastDevice) {
@@ -210,7 +210,7 @@ func testUpdateMember(t *testing.T, s Store) {
 	if m, _ := s.UpdateMember(room.ID, "laptop", "laptop", Access{Reachable: true, Kind: KindSSH}); m.Reachable {
 		t.Fatalf("reachable non-node: %+v", m)
 	}
-	if _, _, ok, _ := s.Lookup(admin); !ok {
+	if _, _, ok, _ := s.Lookup(owner); !ok {
 		t.Fatal("key index lost after update")
 	}
 }
@@ -242,10 +242,10 @@ func TestNormalizeName(t *testing.T) {
 func TestDerivedNames(t *testing.T) { testDerivedNames(t, memStore(t)) }
 
 func testDerivedNames(t *testing.T, s Store) {
-	admin := newKey(t)
-	room, _ := s.CreateRoom(admin) // no comment: fallback
-	if n := room.Members[0].Name; !strings.HasPrefix(n, "admin-") || len(n) != len("admin-")+4 {
-		t.Fatalf("fallback admin name %q", n)
+	owner := newKey(t)
+	room, _ := s.CreateRoom(owner) // no comment: fallback
+	if n := room.Members[0].Name; !strings.HasPrefix(n, "device-") || len(n) != len("device-")+4 {
+		t.Fatalf("fallback device name %q", n)
 	}
 	k1, k2, k3, k4 := newKey(t), newKey(t), newKey(t), newKey(t)
 	for i, c := range []struct{ key, want string }{
@@ -282,7 +282,7 @@ func TestInvalidMembersWarn(t *testing.T) {
 	dir := t.TempDir()
 	k1, k2 := newKey(t), newKey(t)
 	os.WriteFile(filepath.Join(dir, RoomFile("old-room-01")), []byte(`{"id":"old-room-01","members":[
-		{"name":"admin","key":"`+k1+`","role":"agent"},
+		{"name":"box","key":"`+k1+`","role":"agent"},
 		{"name":"gpu","key":"`+k2+`","node":true}]}`), 0o600)
 	s, err := Open(dir)
 	if err != nil {
@@ -294,7 +294,7 @@ func TestInvalidMembersWarn(t *testing.T) {
 	if _, m, ok, _ := s.Lookup(k2); !ok || !m.Node {
 		t.Errorf("valid member: %+v", m)
 	}
-	if len(s.Warnings()) != 2 || !strings.Contains(s.Warnings()[0], `"admin"`) || !strings.Contains(s.Warnings()[1], "no device") {
+	if len(s.Warnings()) != 2 || !strings.Contains(s.Warnings()[0], `"box"`) || !strings.Contains(s.Warnings()[1], "no device") {
 		t.Errorf("warnings = %q", s.Warnings())
 	}
 }

@@ -203,7 +203,7 @@ func TestRefusals(t *testing.T) {
 		t.Fatalf("stranger: %+v", n.w)
 	}
 	if n := connectNode(t, f.m, f.admin); n.w.Type != proto.TypeError {
-		t.Fatalf("admin-only key as node: %+v", n.w)
+		t.Fatalf("device key as node: %+v", n.w)
 	}
 }
 
