@@ -30,7 +30,7 @@
 	<key>NSPhotoLibraryUsageDescription</key>
 	<string>tunn.sh lets you choose files and photos to upload to remote machines over SFTP.</string>
 	<key>NSCameraUsageDescription</key>
-	<string>tunn.sh lets you capture files or photos to upload to remote machines over SFTP.</string>
+	<string>tunn.sh uses the camera to scan the QR code that pairs this app with your room, and to capture files or photos to upload to remote machines over SFTP.</string>
 	<key>NSLocationWhenInUseUsageDescription</key>
 	<string>tunn.sh does not use your location, but file selection providers may require this permission.</string>
 	<key>CFBundlePackageType</key>

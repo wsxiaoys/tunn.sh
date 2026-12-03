@@ -1,6 +1,8 @@
 import 'dart:async';
 
 import 'package:conduit/core/app_failure.dart';
+import 'package:conduit/features/room/data/pairing_client.dart';
+import 'package:conduit/features/room/data/pairing_link.dart';
 import 'package:conduit/features/room/domain/room_client.dart';
 import 'package:conduit/features/room/domain/room_identity.dart';
 import 'package:conduit/features/room/domain/room_info.dart';
@@ -19,23 +21,50 @@ String roomNodeHostId(String nodeName) => 'tunn.room.node.$nodeName';
 
 enum RoomStatus { loading, needsSetup, connecting, ready, error }
 
+/// Where a pairing-link onboarding stands.
+enum PairingPhase {
+  /// No pairing in flight.
+  idle,
+
+  /// Reaching the relay and signing in.
+  connecting,
+
+  /// The relay is waiting for the admin's approval in `ssh tunn.sh`; the
+  /// fingerprint is in [RoomController.pairingFingerprint].
+  pending,
+}
+
 /// Owns the room-first app state: the enrolled identity, the relay address, and
 /// the live node list. It is the single source of truth the onboarding screen
 /// and the room screen render from, and it turns a [RoomNode] into the
 /// [RoomTarget] the terminal opens.
 class RoomController extends ChangeNotifier {
-  RoomController(this._repository, this._client);
+  RoomController(this._repository, this._client, {PairingClient? pairingClient})
+    : _pairingClient = pairingClient ?? PairingClient();
 
   final RoomRepository _repository;
   final RoomClient _client;
+  final PairingClient _pairingClient;
 
   RelayConfig _relay = const RelayConfig();
   RoomIdentity? _identity;
   RoomInfo? _room;
   RoomStatus _status = RoomStatus.loading;
   String? _errorMessage;
+  PairingPhase _pairingPhase = PairingPhase.idle;
+  String? _pairingFingerprint;
+  String? _pairingError;
+  PairingSession? _pairing;
 
   RelayConfig get relay => _relay;
+  PairingPhase get pairingPhase => _pairingPhase;
+
+  /// The `SHA256:…` fingerprint the relay reported while the admin decides,
+  /// so the user can match it against the prompt in `ssh tunn.sh`.
+  String? get pairingFingerprint => _pairingFingerprint;
+
+  /// Why the last pairing attempt failed, for the onboarding screen.
+  String? get pairingError => _pairingError;
   RoomIdentity? get identity => _identity;
   RoomInfo? get room => _room;
   RoomStatus get status => _status;
@@ -111,6 +140,7 @@ class RoomController extends ChangeNotifier {
 
   /// Regenerates the identity (a fresh key the caller re-enrolls).
   Future<void> regenerateIdentity() async {
+    cancelPairing();
     _identity = await _repository.createIdentity();
     await _repository.savePaired(false);
     await _repository.saveCachedRoom(null);
@@ -146,6 +176,92 @@ class RoomController extends ChangeNotifier {
   }
 
   Future<void> connect() => _refresh();
+
+  /// Pairs this app's key with a room from a pairing link (scanned from the
+  /// TUI's QR code or pasted), over the relay's `/v1/control` WebSocket, then
+  /// connects to the room. Returns once pairing settles; a failure is left in
+  /// [pairingError], a cancel leaves no error.
+  Future<void> pairWithLink(String raw) async {
+    final identity = _identity;
+    if (identity == null || _pairingPhase != PairingPhase.idle) return;
+    final PairingLink link;
+    try {
+      link = PairingLink.parse(raw);
+    } on PairingLinkException catch (error) {
+      _pairingError = error.message;
+      notifyListeners();
+      return;
+    }
+    _pairingPhase = PairingPhase.connecting;
+    _pairingFingerprint = null;
+    _pairingError = null;
+    _errorMessage = null;
+    notifyListeners();
+    late final PairingSession session;
+    session = _pairingClient.start(
+      link: link,
+      identity: identity,
+      onPending: (fingerprint) {
+        if (!identical(_pairing, session)) return;
+        _pairingPhase = PairingPhase.pending;
+        _pairingFingerprint = fingerprint;
+        notifyListeners();
+      },
+    );
+    _pairing = session;
+    final PairingWelcome welcome;
+    try {
+      welcome = await session.result;
+    } on PairingFailure catch (failure) {
+      if (identical(_pairing, session)) {
+        _endPairing(failure.cancelled ? null : failure.message);
+      }
+      return;
+    } on Object catch (error) {
+      if (identical(_pairing, session)) _endPairing(error.toString());
+      return;
+    }
+    if (!identical(_pairing, session)) return;
+    _endPairing(null);
+    // A self-hosted relay names its SSH address in the welcome snapshot; the
+    // room is then fetched there.
+    final jump = parseJumpAddress(welcome.jump);
+    if (jump != null && jump != _relay) {
+      await setRelay(jump);
+    }
+    await connect();
+  }
+
+  /// Abandons the pairing in flight: the socket closes at once, so the relay
+  /// drops its claim and the admin's TUI prompt clears.
+  void cancelPairing() {
+    final session = _pairing;
+    if (session == null) return;
+    _endPairing(null);
+    session.cancel();
+  }
+
+  /// Clears the last pairing error (the user is editing a new link).
+  void clearPairingError() {
+    if (_pairingError == null) return;
+    _pairingError = null;
+    notifyListeners();
+  }
+
+  void _endPairing(String? error) {
+    _pairing = null;
+    _pairingPhase = PairingPhase.idle;
+    _pairingFingerprint = null;
+    _pairingError = error;
+    notifyListeners();
+  }
+
+  @override
+  void dispose() {
+    _pairing?.cancel();
+    _pairing = null;
+    super.dispose();
+  }
 
   Future<void> refresh() => _refresh();
 
@@ -211,4 +327,18 @@ class RoomController extends ChangeNotifier {
     _status = RoomStatus.needsSetup;
     await _repository.saveCachedRoom(null);
   }
+}
+
+/// The relay's SSH address from a room snapshot's `jump` (`tunn.sh`,
+/// `host:port`, `[v6]:port`), or null when absent or unparsable.
+RelayConfig? parseJumpAddress(String? jump) {
+  final value = jump?.trim() ?? '';
+  if (value.isEmpty) return null;
+  final uri = Uri.tryParse('ssh://$value');
+  if (uri == null || uri.host.isEmpty) return null;
+  final config = RelayConfig(
+    host: uri.host,
+    port: uri.hasPort ? uri.port : RelayConfig.defaultPort,
+  );
+  return config.isValid ? config : null;
 }
