@@ -72,10 +72,27 @@ func (m Model) View() tea.View {
 	v := tea.NewView(m.render())
 	v.AltScreen = true
 	// CellMotion (not AllMotion) so the wheel scrolls the list without
-	// flooding us with motion events.
-	v.MouseMode = tea.MouseModeCellMotion
+	// flooding us with motion events, and only while the list is what is on
+	// screen: with mouse reporting on the terminal hands us every drag, so
+	// text cannot be selected — and the one thing an admin must select is the
+	// pairing link. A dialog has nothing to scroll, so it gives the mouse
+	// back.
+	v.MouseMode = tea.MouseModeNone
+	if m.listVisible() {
+		v.MouseMode = tea.MouseModeCellMotion
+	}
 	v.WindowTitle = "tunn.sh · " + m.roomID
 	return v
+}
+
+// listVisible reports whether the list is the screen's content, i.e. whether
+// the mouse has something to scroll.
+func (m Model) listVisible() bool {
+	switch m.mode {
+	case modeNormal, modeFilter:
+		return true
+	}
+	return false
 }
 
 // render draws the full screen with bare "\n" line breaks.
