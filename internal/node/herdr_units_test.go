@@ -207,12 +207,13 @@ func TestHerdrSessionRefusesWithoutTerminalAttach(t *testing.T) {
 	}
 }
 
-// TestHerdrAttachHoldsOnRefusal drives one attach cycle: the first child
-// reports herdr's "already has an attached client" diagnostic, so the loop must
-// hold — hang the refused child up, park, and re-attach the same pane without
-// --takeover (two clients that each auto-takeover kick each other in a loop) —
-// and it exports HERDR_SOCKET_PATH into the child's environment.
-func TestHerdrAttachHoldsOnRefusal(t *testing.T) {
+// TestHerdrAttachFallsBackToObserveOnRefusal drives one attach cycle: the first
+// child reports herdr's "already has an attached client" diagnostic, so the loop
+// must hang the refused child up, fall back to herdr's read-only observer (no
+// --takeover: two clients that each auto-takeover kick each other in a loop),
+// and re-attach once the observer's stream ends. It also exports
+// HERDR_SOCKET_PATH into the child's environment.
+func TestHerdrAttachFallsBackToObserveOnRefusal(t *testing.T) {
 	t.Setenv("HERDR_SOCKET_PATH", "/tmp/herdr-test.sock")
 	herdrRunContext(t, `{"result":{"panes":[{"pane_id":"w1:p1","terminal_id":"term_1","tab_id":"w1:t1","focused":true}]}}`)
 
@@ -240,13 +241,30 @@ func TestHerdrAttachHoldsOnRefusal(t *testing.T) {
 		return cmd, nil
 	}
 
+	observes := make(chan string, 4)
+	restoreObs := herdrObserveSpawn
+	t.Cleanup(func() { herdrObserveSpawn = restoreObs })
+	herdrObserveSpawn = func(_ string, _ int, _ int, _ []string, _ string) (*exec.Cmd, io.ReadCloser, error) {
+		observes <- "obs"
+		cmd := exec.Command("sh", "-c", "true") // the observer's stream ends at once
+		cmd.SysProcAttr = &syscall.SysProcAttr{Setsid: true}
+		out, err := cmd.StdoutPipe()
+		if err != nil {
+			return nil, nil, err
+		}
+		return cmd, out, nil
+	}
+
 	ch := newFakeChannel()
 	herdrTestSession(ch).runHerdr()
 
+	if len(observes) != 1 {
+		t.Errorf("observer spawns = %d, want 1 (a refusal must fall back to observe)", len(observes))
+	}
 	mu.Lock()
 	defer mu.Unlock()
 	if len(got) != 2 {
-		t.Fatalf("spawns = %+v, want 2 (the refused attach and the hold re-attach)", got)
+		t.Fatalf("spawns = %+v, want 2 (the refused attach and the re-attach after the observer)", got)
 	}
 	for i, sp := range got {
 		if sp.takeover {
@@ -293,6 +311,20 @@ func TestHerdrAttachRefusalWhileChildRunsHoldsPane(t *testing.T) {
 		cmd.SysProcAttr = &syscall.SysProcAttr{Setsid: true, Setctty: true}
 		spawns <- spawn{takeover, cmd}
 		return cmd, nil
+	}
+
+	observes := make(chan string, 4)
+	restoreObs := herdrObserveSpawn
+	t.Cleanup(func() { herdrObserveSpawn = restoreObs })
+	herdrObserveSpawn = func(_ string, _ int, _ int, _ []string, _ string) (*exec.Cmd, io.ReadCloser, error) {
+		observes <- "obs"
+		cmd := exec.Command("sh", "-c", "true") // the observer's stream ends at once
+		cmd.SysProcAttr = &syscall.SysProcAttr{Setsid: true}
+		out, err := cmd.StdoutPipe()
+		if err != nil {
+			return nil, nil, err
+		}
+		return cmd, out, nil
 	}
 
 	ch := newFakeChannel()

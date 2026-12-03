@@ -6,9 +6,12 @@ import (
 	"encoding/json"
 	"fmt"
 	"io"
+	"os"
 	"os/exec"
 	"strconv"
 	"syscall"
+
+	"github.com/creack/pty"
 )
 
 // herdrObserveArgv is the read-only observer argv. herdr's own docs pin the
@@ -79,5 +82,61 @@ func copyObserveFrames(w io.Writer, r io.Reader) {
 		if _, err := w.Write(b); err != nil {
 			return
 		}
+	}
+}
+
+// observeViewport is the size to ask the observer to render at: the session's
+// own viewport when it can be read (so the pane is not re-wrapped for the
+// client), else a common default.
+func observeViewport(tty *os.File) (int, int) {
+	rows, cols, err := pty.Getsize(tty)
+	if err == nil && rows > 0 && cols > 0 {
+		return int(cols), int(rows)
+	}
+	return 100, 30
+}
+
+// runObserve shows the pane read-only until the client switches away, the
+// session ends, or herdr closes the observer's stream (the owner released the
+// terminal). It reports the pending unit and true when the client switched, or
+// "" and false when there is nothing left to attach.
+func (s *session) runObserve(unit string, tty *os.File, env []string, dir string, clientGone, drained <-chan struct{}) (string, bool) {
+	cols, rows := observeViewport(tty)
+	cmd, out, err := herdrObserveSpawn(unit, cols, rows, env, dir)
+	if err != nil {
+		fmt.Fprintf(os.Stderr, "[probe] observe: %v\n", err)
+		return "", false
+	}
+	if err := cmd.Start(); err != nil {
+		fmt.Fprintf(os.Stderr, "[probe] observe: start: %v\n", err)
+		return "", false
+	}
+	trackChild(cmd)
+	defer untrackChild(cmd)
+	done := make(chan struct{})
+	go func() {
+		copyObserveFrames(tty, out)
+		close(done)
+	}()
+	defer func() {
+		killAttach(cmd)
+		_ = cmd.Wait()
+	}()
+	type observeExit struct {
+		unit string
+		ok   bool
+	}
+	switched := make(chan observeExit, 1)
+	go func() {
+		u, ok := s.att.waitSwitch(clientGone, drained)
+		switched <- observeExit{u, ok}
+	}()
+	select {
+	case r := <-switched:
+		fmt.Fprintf(os.Stderr, "[probe] observe: leaving (%q, %v)\n", r.unit, r.ok)
+		return r.unit, r.ok
+	case <-done:
+		fmt.Fprintf(os.Stderr, "[probe] observe: stream closed\n")
+		return "", true
 	}
 }

@@ -596,20 +596,22 @@ func (s *session) herdrAttachLoop(ptmx, tty *os.File, env []string, dir, unit st
 		// transport is usually already down — so handle it before the transport
 		// check, or the loop respawns into the same refusal and the client
 		// redials forever.
-		// herdr refuses an attach while another client holds the pane, and
-		// preempting it here (--takeover) makes two clients kick each other in a
-		// loop: B takes over, A is displaced and redials, A takes over, B is
-		// displaced. Hold instead: leave the session (and the pane) up and come
-		// back for the terminal in a moment. Only a human's explicit takeover
-		// preempts.
+		// herdr gives a terminal's writable owner slot to one client only, so a
+		// refusal means another client owns the pane. Do NOT preempt it: that
+		// makes two clients kick each other in a loop (B takes over, A is
+		// displaced and redials, A takes over, B is displaced). Fall back to
+		// herdr's read-only observer instead — any number of observers may watch
+		// a pane without taking the slot — so this client still shows the pane
+		// and the session survives, and try to take the slot back when the
+		// observer's stream ends. Only a human's explicit takeover preempts.
 		if diag.contains(herdrTerminalAttachDiagnostic) {
-			fmt.Fprintf(os.Stderr, "[probe] loop: pane held by another client, parking %s\n", unit)
-			select {
-			case <-time.After(herdrAttachHeldRetry):
-			case <-clientGone:
+			fmt.Fprintf(os.Stderr, "[probe] loop: pane held by another client, observing %s\n", unit)
+			next, ok := s.runObserve(unit, tty, env, dir, clientGone, drained)
+			if !ok {
 				return nil
-			case <-drained:
-				return nil
+			}
+			if next != "" {
+				unit = next
 			}
 			continue
 		}
