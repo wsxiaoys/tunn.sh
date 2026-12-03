@@ -343,8 +343,11 @@ func (s *session) switchUnit(unit string) {
 
 // runHerdr runs a herdr session. It resolves the unit to attach (the client's
 // selection, else herdr's focused pane), refuses when herdr has no `terminal
-// attach` verb, opens the pty once and keeps it for the session, then loops the
-// attach child across unit switches.
+// attach` verb, then loops attach children across unit switches. Each attach
+// child gets its own fresh pty pair: on macOS (XNU), when a Setsid+Setctty
+// session leader exits, the kernel revokes its controlling slave tty even while
+// the parent still holds the slave fd open, causing reads on the master to hit
+// EOF and any subsequent child's TIOCSCTTY on that tty to fail with ENOENT.
 func (s *session) runHerdr() {
 	defer close(s.done)
 	defer s.closeAgent()
@@ -390,65 +393,76 @@ func (s *session) runHerdr() {
 	// against the binary).
 	dir := herdrWorkDir()
 
-	ptmx, tty, err := pty.Open()
-	if err != nil {
-		s.fail(fmt.Sprintf("tunn.sh: %v\n", err), 127)
-		return
-	}
-	if p != nil && p.Cols != 0 && p.Rows != 0 {
-		_ = pty.Setsize(ptmx, &pty.Winsize{Cols: uint16(p.Cols), Rows: uint16(p.Rows)})
-	}
-	env = append(env, "SSH_TTY="+tty.Name())
 	s.mu.Lock()
-	s.ptmx, s.herdrTty, s.herdrUnit = ptmx, tty, unit
+	s.herdrUnit = unit
 	s.mu.Unlock()
 
-	err = s.herdrAttachLoop(ptmx, tty, env, dir, unit)
-
-	s.ptmxMu.Lock()
-	s.mu.Lock()
-	s.ptmx, s.herdrTty = nil, nil
-	s.mu.Unlock()
-	_ = tty.Close()
-	_ = ptmx.Close()
-	s.ptmxMu.Unlock()
-
+	err := s.herdrAttachLoop(env, dir, unit)
 	s.finish(err)
 }
 
 // herdrAttachFailed reports one attach-child failure on the client's terminal
 // and parks the loop until the client asks for another unit or goes away. A
-// failed attach spawn is a pane-level diagnostic, not the end of the session —
-// the pty is kept, exactly as the loop keeps it across a transport drop, so a
-// later (successful) switch still attaches. It returns the unit the switch
+// failed attach spawn is a pane-level diagnostic, not the end of the session,
+// so a later (successful) switch still attaches. It returns the unit the switch
 // asked for, or ok=false when the caller is gone for good.
-func (s *session) herdrAttachFailed(err error, clientGone, drained <-chan struct{}) (string, bool) {
+func (s *session) herdrAttachFailed(err error, clientGone <-chan struct{}) (string, bool) {
 	_, _ = fmt.Fprintf(s.ch.Stderr(), "tunn.sh: %v\n", err)
-	return s.att.waitSwitch(clientGone, drained)
+	return s.att.waitSwitch(clientGone, nil)
 }
 
-// herdrAttachLoop runs the attach children for one pty: it spawns the child for
-// unit, retries once with --takeover when herdr reports the terminal is already
-// claimed, and restarts whenever a switch is pending. A refused attach prints
-// its diagnostic and then stays alive, so the loop watches the running child's
-// output and hangs it up itself (see watchAttach). It returns the last child's
-// wait error.
-func (s *session) herdrAttachLoop(ptmx, tty *os.File, env []string, dir, unit string) error {
-	diag := &diagScanner{}
-	drained := make(chan struct{})
-	go func() {
-		// pty -> client, tapping the bytes for the attach diagnostic.
-		_, _ = io.Copy(s.ch, io.TeeReader(tapReader{r: ptmx, s: s.status}, diag))
-		close(drained)
-	}()
-	// clientGone closes when the caller's channel ends. An attach child that
+// herdrAttachLoop runs the attach children for a herdr session, opening a fresh
+// pty pair for each child. It spawns the child for unit, retries once with
+// --takeover when herdr reports the terminal is already claimed, and restarts
+// whenever a switch is pending. A refused attach prints its diagnostic and then
+// stays alive, so the loop watches the running child's output and hangs it up
+// itself (see watchAttach). It returns the last child's wait error.
+func (s *session) herdrAttachLoop(baseEnv []string, dir, unit string) error {
+	// clientGone closes when the caller's channel ends. Keystrokes are routed
+	// to whichever child pty is currently attached; an attach child that
 	// outlives its session keeps holding the terminal for every later client,
 	// so the loop reaps it (below) rather than letting it linger.
 	clientGone := make(chan struct{})
 	go func() {
-		_, _ = io.Copy(ptmx, s.ch) // client keys -> pty
-		close(clientGone)
+		defer close(clientGone)
+		buf := make([]byte, 32<<10)
+		for {
+			n, err := s.ch.Read(buf)
+			if n > 0 {
+				s.mu.Lock()
+				ptmx := s.ptmx
+				s.mu.Unlock()
+				if ptmx != nil {
+					_, _ = ptmx.Write(buf[:n])
+				}
+			}
+			if err != nil {
+				return
+			}
+		}
 	}()
+
+	closeChildPty := func(ptmx, tty *os.File, childDrained <-chan struct{}) {
+		_ = tty.Close()
+		if childDrained != nil {
+			select {
+			case <-childDrained:
+			case <-clientGone:
+			case <-time.After(herdrAttachSettle):
+			}
+		}
+		s.ptmxMu.Lock()
+		s.mu.Lock()
+		if s.ptmx == ptmx {
+			s.ptmx = nil
+		}
+		s.mu.Unlock()
+		_ = ptmx.Close()
+		s.ptmxMu.Unlock()
+		if childDrained != nil {
+			<-childDrained
+		}
+	}
 
 	takeover := false
 	for {
@@ -459,13 +473,39 @@ func (s *session) herdrAttachLoop(ptmx, tty *os.File, env []string, dir, unit st
 		// A detached session has no viewer, so it must not keep holding the
 		// pane's exclusive terminal (a later client's attach would be refused
 		// for the whole reattach grace window). Park here until the transport
-		// is back, then attach again on the same pty. waitUp reports false when
+		// is back, then attach again on a fresh pty. waitUp reports false when
 		// the caller is gone for good, in which case there is nothing left to
 		// attach.
-		if !s.ts.waitUp(clientGone, drained) {
+		if !s.ts.waitUp(clientGone, nil) {
 			return nil
 		}
-		diag.reset()
+
+		ptmx, tty, err := pty.Open()
+		if err != nil {
+			next, ok := s.herdrAttachFailed(err, clientGone)
+			if !ok {
+				return nil
+			}
+			unit, takeover = next, false
+			continue
+		}
+		s.mu.Lock()
+		if s.pty != nil && s.pty.Cols != 0 && s.pty.Rows != 0 {
+			_ = pty.Setsize(ptmx, &pty.Winsize{Cols: uint16(s.pty.Cols), Rows: uint16(s.pty.Rows)})
+		}
+		s.ptmx = ptmx
+		s.herdrUnit = unit
+		s.mu.Unlock()
+
+		diag := &diagScanner{}
+		childDrained := make(chan struct{})
+		go func() {
+			// pty -> client, tapping the bytes for the attach diagnostic.
+			_, _ = io.Copy(s.ch, io.TeeReader(tapReader{r: ptmx, s: s.status}, diag))
+			close(childDrained)
+		}()
+
+		env := append(append([]string(nil), baseEnv...), "SSH_TTY="+tty.Name())
 		// The client's unit id is a pane id; `herdr terminal attach` takes the
 		// terminal id, so resolve it here (and again on every switch).
 		// down fires if the transport drops while this child is running, so the
@@ -473,12 +513,12 @@ func (s *session) herdrAttachLoop(ptmx, tty *os.File, env []string, dir, unit st
 		down := s.ts.down()
 		cmd, err := herdrAttachSpawn(herdrAttachTargetFor(unit), takeover, tty, env, dir)
 		if err != nil {
+			closeChildPty(ptmx, tty, childDrained)
 			// A failed attach spawn is a pane-level failure, not the end of
-			// the session: report it and park on the pty until the client
-			// asks for another unit. Returning here is what turns a pane
-			// switch into the client's "Reconnecting…" — a switch is not a
-			// reconnect.
-			next, ok := s.herdrAttachFailed(err, clientGone, drained)
+			// the session: report it and park until the client asks for
+			// another unit. Returning here is what turns a pane switch into
+			// the client's "Reconnecting…" — a switch is not a reconnect.
+			next, ok := s.herdrAttachFailed(err, clientGone)
 			if !ok {
 				return nil
 			}
@@ -486,11 +526,12 @@ func (s *session) herdrAttachLoop(ptmx, tty *os.File, env []string, dir, unit st
 			continue
 		}
 		if err := cmd.Start(); err != nil {
+			closeChildPty(ptmx, tty, childDrained)
 			// Same handling: name the failing path component (Go's own
 			// `fork/exec <argv[0]>` points at the binary whatever the cause),
 			// report it as a pane-level diagnostic, and park rather than end
 			// the session.
-			next, ok := s.herdrAttachFailed(herdrAttachSpawnError(cmd, err), clientGone, drained)
+			next, ok := s.herdrAttachFailed(herdrAttachSpawnError(cmd, err), clientGone)
 			if !ok {
 				return nil
 			}
@@ -513,6 +554,7 @@ func (s *session) herdrAttachLoop(ptmx, tty *os.File, env []string, dir, unit st
 			s.mu.Lock()
 			s.cmd = nil
 			s.mu.Unlock()
+			closeChildPty(ptmx, tty, childDrained)
 			unit, takeover = next, false
 			continue
 		}
@@ -532,10 +574,11 @@ func (s *session) herdrAttachLoop(ptmx, tty *os.File, env []string, dir, unit st
 		s.mu.Lock()
 		s.cmd = nil
 		s.mu.Unlock()
+		closeChildPty(ptmx, tty, childDrained)
 
 		// The transport detached while the child ran (or the child exited just
-		// as it did): park at the top, keeping the pty, and re-attach the same
-		// unit once the client is back — the pane outlives a flaky link.
+		// as it did): park at the top and re-attach the same unit on a fresh
+		// pty once the client is back — the pane outlives a flaky link.
 		if !s.ts.isUp() {
 			continue
 		}
@@ -543,32 +586,26 @@ func (s *session) herdrAttachLoop(ptmx, tty *os.File, env []string, dir, unit st
 			unit, takeover = next, false
 			continue
 		}
-		select { // let the reader drain the child's last bytes
+		select {
 		case <-clientGone:
 			return werr // the caller went away: nothing left to attach
-		case <-drained:
-			return werr // the pty closed under us: nothing left to attach
-		case <-time.After(herdrAttachSettle):
-		}
-		if next, ok := s.att.pending(); ok {
-			unit, takeover = next, false
-			continue
+		default:
 		}
 		if !takeover && diag.contains(herdrTerminalAttachDiagnostic) {
 			takeover = true
 			continue
 		}
-		// A detach during the settle window must park too, not end the session:
+		// A detach while draining must park too, not end the session:
 		// the pane survives a flaky link.
 		if !s.ts.isUp() {
 			continue
 		}
 		// A tab action of this session (a close) resolves its replacement unit
-		// with further herdr CLI round trips, which can outlast the settle
-		// window above. While one is in flight, wait for the switch it will set
-		// rather than ending the session: the pane is being replaced, not gone.
+		// with further herdr CLI round trips, which can outlast the child's
+		// exit. While one is in flight, wait for the switch it will set rather
+		// than ending the session: the pane is being replaced, not gone.
 		if s.herdrActionInFlight() {
-			if next, ok := s.att.waitSwitchFor(clientGone, drained, herdrActionWindow); ok {
+			if next, ok := s.att.waitSwitchFor(clientGone, nil, herdrActionWindow); ok {
 				unit, takeover = next, false
 				continue
 			}
