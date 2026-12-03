@@ -321,7 +321,7 @@ func TestHerdrTabs(t *testing.T) {
 	if cwd != work {
 		t.Fatalf("cwd = %q, want %q", cwd, work)
 	}
-	if len(tabs) != 1 || tabs[0].ID != "term_1" || tabs[0].Workspace != "w1" || !tabs[0].Active {
+	if len(tabs) != 1 || tabs[0].ID != "w1:p1" || tabs[0].Workspace != "w1" || !tabs[0].Active {
 		t.Fatalf("tabs = %+v", tabs)
 	}
 	// The tab's workspace id resolves to herdr's human label.
@@ -377,10 +377,10 @@ func TestHerdrTabActions(t *testing.T) {
 	ctx := context.Background()
 	hd := term{shell: "herdr"}
 	for _, tc := range []struct{ action, id, ws string }{
-		{"select", "term_2", ""},
+		{"select", "w1:p2", ""},
 		{"new", "", "w1"},
 		{"new", "", ""},
-		{"close", "term_1", ""},
+		{"close", "w1:p1", ""},
 	} {
 		if err := muxerTabAction(ctx, hd, tc.action, tc.id, tc.ws, ""); err != nil {
 			t.Fatalf("%s %s: %v", tc.action, tc.id, err)
@@ -715,8 +715,8 @@ func TestHerdrStatusTolerantShapes(t *testing.T) {
 }
 
 // TestHerdrPaneListStatus: `herdr pane list` supplies each unit's status, id
-// and focus; a split tab becomes one unit per pane, labelled with the tab name
-// when its workspace holds more than one tab.
+// and focus; a split tab becomes one unit per pane, each named from the pane's
+// label chain.
 func TestHerdrPaneListStatus(t *testing.T) {
 	work := t.TempDir()
 	withRun(t, func(_ context.Context, name string, args ...string) ([]byte, error) {
@@ -743,16 +743,15 @@ func TestHerdrPaneListStatus(t *testing.T) {
 	if len(tabs) != 3 {
 		t.Fatalf("tabs = %+v, want 3", tabs)
 	}
-	wantIDs := []string{"term_1", "term_2", "term_3"}
+	wantIDs := []string{"w1:p1", "w1:p2", "w1:p3"}
 	for i, id := range wantIDs {
 		if tabs[i].ID != id {
 			t.Errorf("tab %d id = %q, want %q", i, tabs[i].ID, id)
 		}
 	}
-	// The tab name is shown (its workspace has two tabs) and the pane index
-	// disambiguates the split tab.
-	if tabs[0].Title != "agents 1" || tabs[1].Title != "agents 2" || tabs[2].Title != "logs" {
-		t.Errorf("titles = %q/%q/%q, want agents 1/agents 2/logs",
+	// The tab name is shown and the pane index disambiguates the split tab.
+	if tabs[0].Title != "agents · 1" || tabs[1].Title != "agents · 2" || tabs[2].Title != "logs" {
+		t.Errorf("titles = %q/%q/%q, want agents · 1/agents · 2/logs",
 			tabs[0].Title, tabs[1].Title, tabs[2].Title)
 	}
 	if got := tabs[0].Status; got == nil || got.State != "working" {

@@ -256,7 +256,9 @@ func (s *session) herdrAttachLoop(ptmx, tty *os.File, env []string, dir, unit st
 			unit, takeover = next, false
 		}
 		diag.reset()
-		cmd, err := herdrAttachSpawn(unit, takeover, tty, env, dir)
+		// The client's unit id is a pane id; `herdr terminal attach` takes the
+		// terminal id, so resolve it here (and again on every switch).
+		cmd, err := herdrAttachSpawn(herdrAttachTargetFor(unit), takeover, tty, env, dir)
 		if err != nil {
 			return err
 		}
