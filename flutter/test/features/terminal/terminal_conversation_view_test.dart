@@ -171,6 +171,71 @@ void main() {
     await tester.pump(const Duration(milliseconds: 200));
   }
 
+  testWidgets('a working agent shows the dot inside the message field', (
+    tester,
+  ) async {
+    final session = _ChatSession()
+      ..harness = 'claude'
+      ..conversation = [_m1]
+      ..conversationStatus = const AgentStatus(state: AgentState.working);
+    final (workspace, _) = await pumpPage(tester, session);
+    await openChat(tester);
+
+    final dot = find.byKey(conversationWorkingKey);
+    expect(dot, findsOneWidget);
+    // The indicator is the dot alone: no dedicated working row and no label.
+    expect(find.byKey(conversationComposerNoteKey), findsNothing);
+    expect(find.text('Working…'), findsNothing);
+    final fieldRect = tester.getRect(find.byKey(conversationComposerFieldKey));
+    final dotRect = tester.getRect(dot);
+    // Inside the field's own box, hugging its trailing edge and centred on
+    // the one-line text.
+    expect(dotRect.left, greaterThan(fieldRect.left));
+    expect(dotRect.right, lessThan(fieldRect.right));
+    expect(fieldRect.right - dotRect.right, lessThan(20));
+    expect((dotRect.center.dy - fieldRect.center.dy).abs(), lessThan(2));
+    await finish(tester, workspace);
+  });
+
+  testWidgets('working keeps the composer height and the reading position', (
+    tester,
+  ) async {
+    final session = _ChatSession()
+      ..harness = 'claude'
+      ..conversation = _longConversation(30)
+      ..conversationStatus = const AgentStatus(state: AgentState.idle);
+    final (workspace, _) = await pumpPage(tester, session);
+    await openChat(tester);
+
+    final field = find.byKey(conversationComposerFieldKey);
+    final newest = find.byKey(conversationMessageKey('c29'));
+    final idleField = tester.getRect(field);
+    final idleNewest = tester.getRect(newest);
+    expect(
+      find.descendant(
+        of: find.byKey(terminalConversationViewKey),
+        matching: find.byType(AgentStatusDot),
+      ),
+      findsNothing,
+    );
+
+    session.conversationStatus = const AgentStatus(state: AgentState.working);
+    await tester.pump(const Duration(seconds: 2));
+    await tester.pump();
+
+    expect(find.byKey(conversationWorkingKey), findsOneWidget);
+    expect(tester.getRect(field), idleField);
+    expect(tester.getRect(newest), idleNewest);
+
+    session.conversationStatus = const AgentStatus(state: AgentState.idle);
+    await tester.pump(const Duration(seconds: 2));
+    await tester.pump();
+    expect(find.byKey(conversationWorkingKey), findsNothing);
+    expect(tester.getRect(field), idleField);
+    expect(tester.getRect(newest), idleNewest);
+    await finish(tester, workspace);
+  });
+
   group('header toggle', () {
     testWidgets('hidden without a harness, shown with one, same height', (
       tester,
@@ -400,8 +465,10 @@ void main() {
       }
       // Open: the text sits under the label, and the reply it pushed down moved
       // by exactly the height the body added.
-      expect(find.text('The loop re-reads the same offset on every pass.'),
-          findsOneWidget);
+      expect(
+        find.text('The loop re-reads the same offset on every pass.'),
+        findsOneWidget,
+      );
       final revealed = tester.getSize(body).height;
       expect(revealed, greaterThan(10));
       expect(tester.getRect(body).top, closeTo(label.bottom, 1));
@@ -545,51 +612,6 @@ void main() {
       await finish(tester, workspace);
     });
 
-    testWidgets('a working agent shows the dot on the input row', (
-      tester,
-    ) async {
-      final session = _ChatSession()
-        ..muxer = 'herdr'
-        ..tabs = const [
-          TerminalTab(
-            id: 'a',
-            title: 'agents',
-            active: true,
-            harness: 'claude',
-          ),
-          TerminalTab(id: 'b', title: 'shell'),
-        ]
-        ..conversation = [_m1]
-        ..conversationStatus = const AgentStatus(state: AgentState.working);
-      final (workspace, _) = await pumpPage(tester, session);
-      await openChat(tester);
-
-      final dot = find.byKey(conversationWorkingKey);
-      expect(dot, findsOneWidget);
-      // Exactly one dot, and it is the composer's own (no header status here).
-      final composerDots = find.descendant(
-        of: find.byKey(terminalConversationViewKey),
-        matching: find.byType(AgentStatusDot),
-      );
-      expect(composerDots, findsOneWidget);
-      // The indicator is the dot alone, on the input row: no dedicated working
-      // row appeared and the `Working…` label is gone.
-      expect(find.byKey(conversationComposerNoteKey), findsNothing);
-      expect(find.text('Working…'), findsNothing);
-      expect(find.byKey(conversationBlockedBannerKey), findsNothing);
-      // It sits on the input row between the message field and the send
-      // button.
-      final fieldRect = tester.getRect(
-        find.byKey(conversationComposerFieldKey),
-      );
-      final sendRect = tester.getRect(find.byKey(conversationSendKey));
-      final dotRect = tester.getRect(dot);
-      expect(dotRect.left, greaterThanOrEqualTo(fieldRect.right));
-      expect(dotRect.right, lessThanOrEqualTo(sendRect.left));
-      // Centred on the send button's box, not parked above the row.
-      expect(dotRect.center.dy, closeTo(sendRect.center.dy, 1));
-      await finish(tester, workspace);
-    });
 
     testWidgets('blocked: banner, send disabled, Open Terminal jumps back', (
       tester,
@@ -835,29 +857,27 @@ void main() {
       );
       expect(buttonRect.right, lessThanOrEqualTo(fieldRect.left));
       expect(fieldRect.left - buttonRect.right, greaterThanOrEqualTo(6));
-      // A plain control, not a keycap: the tab glyph and the plain count,
-      // with no keycap fill or border.
-      expect(
-        find.descendant(
-          of: composerButton,
-          matching: find.byIcon(Icons.tab_rounded),
-        ),
-        findsOneWidget,
-      );
-      expect(
-        find.descendant(of: composerButton, matching: find.text('2')),
-        findsOneWidget,
-      );
-      expect(
-        find.descendant(of: composerButton, matching: find.byType(Ink)),
-        findsNothing,
-      );
-      // Its own size, not the 36pt cap, with a >=44x44 tap target. The control
-      // is 44 tall, so it centres on the field like a keycap would.
-      expect(buttonRect.height, isNot(terminalKeyHeight));
-      expect(buttonRect.height, greaterThanOrEqualTo(44));
-      expect(buttonRect.width, greaterThanOrEqualTo(44));
+      // A 36pt keycap, centred on the one-line field rather than hugging the
+      // row's bottom edge.
+      expect(buttonRect.height, terminalKeyHeight);
+      expect(buttonRect.width, greaterThanOrEqualTo(terminalKeyMinWidth));
       expect((buttonRect.center.dy - fieldRect.center.dy).abs(), lessThan(1));
+      // The shared keycap surface the key bar's `[N]` and Esc also use.
+      final composerDecoration =
+          tester
+                  .widget<Ink>(
+                    find.descendant(
+                      of: composerButton,
+                      matching: find.byType(Ink),
+                    ),
+                  )
+                  .decoration!
+              as BoxDecoration;
+      final brightness = Theme.of(tester.element(composerButton)).brightness;
+      expect(
+        composerDecoration,
+        terminalKeycapDecoration(AppPalette.catppuccin, brightness),
+      );
 
       await tester.tap(composerButton);
       await tester.pumpAndSettle();
@@ -905,56 +925,6 @@ void main() {
       await tester.pump(const Duration(milliseconds: 100));
       expect(tester.getRect(find.byKey(conversationMessageKey('c29'))), newest);
       expect(controller.conversationMessages, hasLength(30));
-      await finish(tester, workspace);
-    });
-
-    testWidgets('working keeps the composer height and the reading position', (
-      tester,
-    ) async {
-      final session = _ChatSession()
-        ..harness = 'claude'
-        ..conversation = _longConversation(30)
-        ..conversationStatus = const AgentStatus(state: AgentState.idle);
-      final (workspace, _) = await pumpPage(tester, session);
-      await openChat(tester);
-
-      final field = find.byKey(conversationComposerFieldKey);
-      final newest = find.byKey(conversationMessageKey('c29'));
-      final idleField = tester.getRect(field);
-      final idleNewest = tester.getRect(newest);
-      // Idle draws no dot in the composer.
-      expect(
-        find.descendant(
-          of: find.byKey(terminalConversationViewKey),
-          matching: find.byType(AgentStatusDot),
-        ),
-        findsNothing,
-      );
-
-      // The agent starts working: the dot appears in the input row's leading
-      // slot, which is always there, so the bar keeps its height and the list
-      // above it does not shift the reader.
-      session.conversationStatus = const AgentStatus(state: AgentState.working);
-      await tester.pump(const Duration(seconds: 2));
-      await tester.pump();
-
-      expect(find.byKey(conversationWorkingKey), findsOneWidget);
-      expect(
-        find.descendant(
-          of: find.byKey(terminalConversationViewKey),
-          matching: find.byType(AgentStatusDot),
-        ),
-        findsOneWidget,
-      );
-      expect(tester.getRect(field), idleField);
-      expect(tester.getRect(newest), idleNewest);
-      // The same again going back to idle.
-      session.conversationStatus = const AgentStatus(state: AgentState.idle);
-      await tester.pump(const Duration(seconds: 2));
-      await tester.pump();
-      expect(find.byKey(conversationWorkingKey), findsNothing);
-      expect(tester.getRect(field), idleField);
-      expect(tester.getRect(newest), idleNewest);
       await finish(tester, workspace);
     });
 

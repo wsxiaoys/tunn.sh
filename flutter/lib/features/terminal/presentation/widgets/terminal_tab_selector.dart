@@ -3,15 +3,12 @@ import 'dart:async';
 import 'package:conduit/core/theme/app_palette.dart';
 import 'package:conduit/features/terminal/domain/term_state.dart';
 import 'package:conduit/features/terminal/presentation/terminal_session_controller.dart';
+import 'package:conduit/features/terminal/presentation/widgets/terminal_keycap.dart';
 import 'package:flutter/material.dart';
 import 'package:flutter/services.dart';
 
 /// The `[N]` tab button.
 const terminalTabCountButtonKey = Key('terminalTabCountButton');
-
-/// The composer `[N]` control's minimum tap target (its own size, not the
-/// keycap's 36pt height).
-const double _tabControlTapTarget = 44;
 
 /// The tab selector bottom sheet.
 const terminalTabSelectorKey = Key('terminalTabSelector');
@@ -198,11 +195,12 @@ class TerminalTabBadge extends StatelessWidget {
   }
 }
 
-/// The Chat composer's `[N]` tab control: a plain tab glyph and the tab count
-/// at their own size, no keycap fill or border — an input row wants an icon,
-/// not a button surface. The tap target stays 44x44 (the control's own height,
-/// not the 36pt keycap). Renders nothing for a plain shell or a muxer with no
-/// tabs, so it never costs a pixel when there is nothing to switch to.
+/// A mobile-browser-style tab counter: the muxer's tab count in a rounded
+/// square, on the same keycap surface as the key bar's `[N]` (fill, hairline
+/// border, bottom lip, 36pt high, 44pt min width), so the control looks the
+/// same in Chat view as in Terminal view. Renders nothing for a plain shell or
+/// a muxer with no tabs, so it never costs a pixel when there is nothing to
+/// switch to.
 class TerminalTabCountButton extends StatelessWidget {
   const TerminalTabCountButton({
     required this.session,
@@ -227,11 +225,10 @@ class TerminalTabCountButton extends StatelessWidget {
       return const SizedBox.shrink();
     }
     final count = session.tabs.length;
-    final foreground = color ?? palette.accentFor(brightness);
+    final foreground = color ?? palette.foregroundFor(brightness);
     final alert = session.hasBackgroundBlockedTab;
     final tabsLabel = '$count ${count == 1 ? 'tab' : 'tabs'}';
-    final radius = BorderRadius.circular(8);
-    final glyph = Icon(Icons.tab_rounded, size: 20, color: foreground);
+    final radius = BorderRadius.circular(terminalKeyRadius);
     return Tooltip(
       message: alert ? '$tabsLabel · a tab needs input' : tabsLabel,
       child: Semantics(
@@ -239,60 +236,33 @@ class TerminalTabCountButton extends StatelessWidget {
         label: alert
             ? 'Tabs, $count open, a tab needs input'
             : 'Tabs, $count open',
-        child: InkWell(
+        child: ConstrainedBox(
           key: terminalTabCountButtonKey,
-          onTap: onPressed,
-          borderRadius: radius,
-          child: ConstrainedBox(
-            // A plain control, not a keycap: the glyph and the count, with no
-            // fill or border. The tap target stays 44x44.
-            constraints: const BoxConstraints(
-              minWidth: _tabControlTapTarget,
-              minHeight: _tabControlTapTarget,
-            ),
-            child: Center(
-              widthFactor: 1,
-              heightFactor: 1,
-              child: Row(
-                mainAxisSize: MainAxisSize.min,
-                children: [
-                  if (alert)
-                    Stack(
-                      clipBehavior: Clip.none,
-                      children: [
-                        glyph,
-                        Positioned(
-                          top: -3.5,
-                          right: -3.5,
-                          child: AgentStatusDot(
-                            key: terminalTabAlertDotKey,
-                            color: agentStatusColor(
-                              AgentState.blocked,
-                              palette,
-                              brightness,
-                            )!,
-                            size: 9,
-                            // The ring matches the composer surface the dot
-                            // now sits on, not a keycap fill.
-                            ring: palette.panelFor(brightness),
-                          ),
-                        ),
-                      ],
-                    )
-                  else
-                    glyph,
-                  const SizedBox(width: 4),
-                  Text(
-                    count > 99 ? '99+' : '$count',
-                    style: TextStyle(
-                      color: foreground,
-                      fontSize: 13,
-                      height: 1,
-                      fontWeight: FontWeight.w600,
-                      fontFeatures: const [FontFeature.tabularFigures()],
-                    ),
+          constraints: const BoxConstraints(
+            minWidth: terminalKeyMinWidth,
+            minHeight: terminalKeyHeight,
+            maxHeight: terminalKeyHeight,
+          ),
+          child: Material(
+            type: MaterialType.transparency,
+            // The keycap is painted as ink so the tap splash shows over it.
+            child: Ink(
+              decoration: terminalKeycapDecoration(palette, brightness),
+              child: InkWell(
+                onTap: onPressed,
+                borderRadius: radius,
+                child: Center(
+                  widthFactor: 1,
+                  child: TerminalTabBadge(
+                    session: session,
+                    palette: palette,
+                    brightness: brightness,
+                    foreground: foreground,
+                    // The ring matches the keycap fill, so the dot cuts
+                    // cleanly out of the keycap it sits on.
+                    ring: terminalKeycapColor(palette, brightness),
                   ),
-                ],
+                ),
               ),
             ),
           ),

@@ -227,46 +227,43 @@ void main() {
           ),
         );
 
-    testWidgets('is a plain icon + count, not a keycap', (tester) async {
+    testWidgets('is the same keycap as the key bar [N]', (tester) async {
       final session = _TabsController(muxer: 'herdr', tabs: _agentTabs);
       addTearDown(session.dispose);
       var taps = 0;
       await tester.pumpWidget(standalone(session, () => taps++));
 
       final button = find.byKey(terminalTabCountButtonKey);
-      // No keycap surface: no Ink fill or border, and its own (44pt) height,
-      // not the 36pt cap.
-      expect(
-        find.descendant(of: button, matching: find.byType(Ink)),
-        findsNothing,
-      );
       final size = tester.getSize(button);
-      expect(size.height, isNot(terminalKeyHeight));
-      expect(size.height, greaterThanOrEqualTo(44));
-      expect(size.width, greaterThanOrEqualTo(44));
-      // The tab glyph and the plain, unboxed count beside it.
-      expect(
-        find.descendant(
-          of: button,
-          matching: find.byIcon(Icons.tab_rounded),
-        ),
-        findsOneWidget,
-      );
-      expect(
-        find.descendant(
-          of: button,
-          matching: find.text('${_agentTabs.length}'),
-        ),
-        findsOneWidget,
-      );
+      expect(size.height, terminalKeyHeight);
+      expect(size.width, greaterThanOrEqualTo(terminalKeyMinWidth));
 
-      // The alert dot rides the glyph's corner, ringed in the composer surface
-      // it sits on now, not a keycap fill.
+      // Painted with the shared keycap decoration: key fill, hairline
+      // border, 1pt keyEdge lip, 8pt radius.
+      final ink = tester.widget<Ink>(
+        find.descendant(of: button, matching: find.byType(Ink)),
+      );
+      final decoration = ink.decoration! as BoxDecoration;
+      expect(decoration, terminalKeycapDecoration(palette, brightness));
+      expect(decoration.color, palette.keyBackgroundFor(brightness));
+      expect(
+        decoration.border,
+        Border.all(color: palette.hairlineFor(brightness)),
+      );
+      expect(decoration.boxShadow, [
+        BoxShadow(
+          color: palette.keyEdgeFor(brightness),
+          offset: const Offset(0, 1),
+        ),
+      ]);
+      expect(decoration.borderRadius, BorderRadius.circular(8));
+
+      // The dot's cutout ring is the keycap fill.
       final dot = find.byKey(terminalTabAlertDotKey);
       expect(find.descendant(of: button, matching: dot), findsOneWidget);
       expect(
         tester.widget<AgentStatusDot>(dot).ring,
-        palette.panelFor(brightness),
+        palette.keyBackgroundFor(brightness),
       );
       expect(tester.getRect(button).contains(tester.getCenter(dot)), isTrue);
 

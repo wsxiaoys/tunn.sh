@@ -12,7 +12,7 @@ import 'package:flutter/services.dart';
 /// The Chat view's root.
 const terminalConversationViewKey = Key('terminalConversationView');
 
-/// The "agent is working" indicator in the composer's input row.
+/// The "agent is working" indicator in the composer's note row.
 const conversationWorkingKey = Key('conversationWorking');
 
 /// The sticky banner shown while the agent is blocked on the terminal.
@@ -48,13 +48,9 @@ Key conversationThinkingBodyKey(String id) =>
 /// scroll it down; further up, the reader keeps their place.
 const double _stickToBottomSlop = 96;
 
-/// The width of the input row's trailing status slot, constant whether or not
-/// the working dot is drawn, so the field's right edge never moves.
-const double _composerStatusSlotWidth = 12;
-
-/// Lifts the 7pt working dot off the row's bottom edge to sit centred on the
-/// send button's box (its 48pt height half minus the dot's radius).
-const double _composerWorkingDotInset = 20.5;
+/// Lifts the composer's 36pt `[N]` keycap off the row's bottom edge so it sits
+/// centred beside a one-line message field.
+const double _composerKeycapInset = 3.5;
 
 /// How long a `Thinking` disclosure takes to open or shut. The body's height
 /// and the list's scroll share this one clock, so the label the reader tapped
@@ -378,7 +374,8 @@ class _TerminalConversationViewState extends State<TerminalConversationView>
     if (reveal == null) {
       return;
     }
-    final shown = reveal.from +
+    final shown =
+        reveal.from +
         (reveal.to - reveal.from) * Curves.easeOut.transform(_revealCtrl.value);
     _shiftContent((shown - reveal.shown) * _bodyHeight(reveal.id));
     reveal.shown = shown;
@@ -403,7 +400,9 @@ class _TerminalConversationViewState extends State<TerminalConversationView>
   /// The laid-out height of [id]'s reasoning body, or 0 when it is not built.
   double _bodyHeight(String id) {
     final box = _bodyKeys[id]?.currentContext?.findRenderObject();
-    return box is RenderBox && box.attached && box.hasSize ? box.size.height : 0;
+    return box is RenderBox && box.attached && box.hasSize
+        ? box.size.height
+        : 0;
   }
 
   Future<void> _copy(String text) async {
@@ -874,8 +873,9 @@ class _Composer extends StatelessWidget {
     final String? note =
         error ?? (blocked ? 'Waiting in terminal — tap Open Terminal' : null);
     final noteColor = error != null ? palette.dangerFor(brightness) : muted;
-    // The working dot rides the input row's leading slot, so the composer's
-    // height is the same whether the agent is working or idle.
+    // The working dot rides the message field's own trailing edge, so the
+    // field's box, the composer's height and every rect in the row are the
+    // same whether the agent is working or idle.
     final working = status?.state == AgentState.working;
     return Material(
       color: palette.panelFor(brightness),
@@ -936,11 +936,19 @@ class _Composer extends StatelessWidget {
                 if (onOpenTabs != null && session.hasTabs) ...[
                   // The `[N]` tab selector sits beside the field so switching
                   // tabs is a one-handed reach in Chat view too.
-                  TerminalTabCountButton(
-                    session: session,
-                    palette: palette,
-                    brightness: brightness,
-                    onPressed: onOpenTabs!,
+                  // A keycap like the key bar's `[N]`; the bottom padding
+                  // centres it on a one-line field (the row aligns to the
+                  // bottom so it stays put as the field grows).
+                  Padding(
+                    padding: const EdgeInsets.only(
+                      bottom: _composerKeycapInset,
+                    ),
+                    child: TerminalTabCountButton(
+                      session: session,
+                      palette: palette,
+                      brightness: brightness,
+                      onPressed: onOpenTabs!,
+                    ),
                   ),
                   const SizedBox(width: 6),
                 ],
@@ -960,42 +968,38 @@ class _Composer extends StatelessWidget {
                     decoration: InputDecoration(
                       isDense: true,
                       hintText: 'Message…',
+                      // The dot sits inside the field at its trailing
+                      // edge; its slot is reserved in both states, so the
+                      // field never resizes and a long draft never
+                      // reflows when the agent starts or stops working.
+                      suffixIcon: SizedBox(
+                        width: 14,
+                        height: 20,
+                        child: Center(
+                          child: working
+                              ? Tooltip(
+                                  message: agentStatusLabel(status!),
+                                  child: AgentStatusDot(
+                                    key: conversationWorkingKey,
+                                    color: agentStatusColor(
+                                      AgentState.working,
+                                      palette,
+                                      brightness,
+                                    )!,
+                                    size: 7,
+                                  ),
+                                )
+                              : null,
+                        ),
+                      ),
+                      suffixIconConstraints: const BoxConstraints(
+                        minWidth: 0,
+                        minHeight: 0,
+                      ),
                       border: OutlineInputBorder(
                         borderRadius: BorderRadius.circular(18),
                       ),
-                      contentPadding: const EdgeInsets.symmetric(
-                        horizontal: 14,
-                        vertical: 10,
-                      ),
-                    ),
-                  ),
-                ),
-                // The working dot rides the input row between the field and the
-                // send button: the slot reserves its width in both states, so
-                // neither the row height nor the field's right edge changes
-                // when the agent starts or stops working.
-                Padding(
-                  padding: const EdgeInsets.only(
-                    bottom: _composerWorkingDotInset,
-                  ),
-                  child: SizedBox(
-                    width: _composerStatusSlotWidth,
-                    height: 7,
-                    child: Align(
-                      child: working
-                          ? Tooltip(
-                              message: agentStatusLabel(status!),
-                              child: AgentStatusDot(
-                                key: conversationWorkingKey,
-                                color: agentStatusColor(
-                                  AgentState.working,
-                                  palette,
-                                  brightness,
-                                )!,
-                                size: 7,
-                              ),
-                            )
-                          : null,
+                      contentPadding: const EdgeInsets.fromLTRB(14, 10, 8, 10),
                     ),
                   ),
                 ),
