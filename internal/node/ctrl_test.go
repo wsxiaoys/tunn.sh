@@ -126,7 +126,12 @@ func TestCtrlStateShell(t *testing.T) {
 	if _, err := fmt.Fprintf(pw, "cd '%s'\n", dir); err != nil {
 		t.Fatal(err)
 	}
-	if _, err := io.WriteString(pw, "printf 'MARKER:%s\\n' \"$PWD\"\n"); err != nil {
+	// Spell the marker so its ECHOED command line cannot match: the tty echoes
+	// input before the shell runs it, and the literal "MARKER:" in the command
+	// would satisfy readCtrlUntil before cd had even taken effect. The echoed
+	// form shows the split words / format string, the output the joined
+	// "MARKER:<pwd>".
+	if _, err := io.WriteString(pw, "printf 'MARK%s:%s\\n' ER \"$PWD\"\n"); err != nil {
 		t.Fatal(err)
 	}
 	if _, err := readCtrlUntil(out, "MARKER:", 10*time.Second); err != nil {
