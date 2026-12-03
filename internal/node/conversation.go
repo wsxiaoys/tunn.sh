@@ -265,10 +265,23 @@ func (s *session) sendPrompt(ctx context.Context, req convReq) convSend {
 		return convSend{Error: "agent is waiting in terminal"}
 	}
 	s.ptmxMu.RLock()
-	defer s.ptmxMu.RUnlock()
 	s.mu.Lock()
 	ptmx := s.ptmx
 	s.mu.Unlock()
+	if ptmx == nil && s.herdrSession() {
+		// In delay-takeover mode the session is observing read-only until the
+		// user interacts. Sending a prompt from Chat counts as interaction:
+		// upgrade to --takeover and wait for the writable pty before writing.
+		s.ptmxMu.RUnlock()
+		takeoverCtx, cancel := context.WithTimeout(ctx, 3*time.Second)
+		_ = s.requestHerdrTakeover(takeoverCtx)
+		cancel()
+		s.ptmxMu.RLock()
+		s.mu.Lock()
+		ptmx = s.ptmx
+		s.mu.Unlock()
+	}
+	defer s.ptmxMu.RUnlock()
 	if ptmx == nil {
 		return convSend{Error: "no active terminal"}
 	}
