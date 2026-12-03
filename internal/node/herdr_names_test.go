@@ -42,6 +42,17 @@ func TestHerdrUnitTitleCleansTerminalTitle(t *testing.T) {
 	}
 }
 
+// TestHerdrUnitTitleStripsCodexThreadFolder: Codex titles its terminal
+// "<thread> | <folder>"; the folder is dropped and the thread kept, so the row
+// does not repeat where the pane is.
+func TestHerdrUnitTitleStripsCodexThreadFolder(t *testing.T) {
+	got := unitTitles(Tab{ID: "w1:t1", Title: "1", tabNumber: 1},
+		rawPaneStatus{PaneID: "w1:p1", TabID: "w1:t1", Agent: "codex", TerminalTitleStripped: "Respond to greeting | tunn.sh", Cwd: "/Users/x/tunn.sh"})
+	if len(got) != 1 || got[0] != "Respond to greeting" {
+		t.Errorf("titles = %q, want [Respond to greeting]", got)
+	}
+}
+
 // TestHerdrUnitTitleRejectsFolderAndHome: a title that only restates where the
 // pane is — its folder, a path to it, or home — is not a name, so the unnamed
 // tab's place names the unit instead.

@@ -839,7 +839,22 @@ func stripPaneChrome(title, agent string) string {
 	if agent == "" {
 		return s
 	}
-	return agentChromeRE.ReplaceAllString(s, "")
+	s = agentChromeRE.ReplaceAllString(s, "")
+	if agent == "codex" {
+		return codexThreadTitle(s)
+	}
+	return s
+}
+
+// codexThreadTitle drops the folder Codex appends after its thread title
+// ("Respond to greeting | api"): the row already says where the pane is, in
+// full, so only the thread stays. A title that is only the place is left alone.
+func codexThreadTitle(title string) string {
+	at := strings.LastIndex(title, " | ")
+	if at > 0 && strings.TrimSpace(title[:at]) != "" {
+		return title[:at]
+	}
+	return title
 }
 
 // shortPathTitle shows a path title as its last folder ("/work/api" is "api");
