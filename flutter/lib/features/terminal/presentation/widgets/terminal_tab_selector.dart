@@ -9,13 +9,18 @@ import 'package:flutter/services.dart';
 /// The `[N]` tab button.
 const terminalTabCountButtonKey = Key('terminalTabCountButton');
 
-/// The Chat composer's `[N]` badge metrics: a 36pt square — the count's own
-/// badge with its border, no keycap around it — so it reads at the row's
-/// height instead of floating inside a cap.
-const double _composerTabBadgeHeight = 24;
-const double _composerTabBadgeMinWidth = 24;
-const double _composerTabBadgeRadius = 5;
-const double _composerTabBadgeFontSize = 14;
+/// The Chat composer's `[N]` chip: a pill sized like the capsule it leads
+/// (30pt inside the 44pt capsule, a 7pt inset all round so its rounded end is
+/// concentric with the capsule's), holding a stacked-tabs glyph and the count.
+/// One fixed width for every count, so the field beside it never moves.
+const double _composerTabChipHeight = 30;
+const double _composerTabChipWidth = 54;
+const double _composerTabChipInset = 7;
+
+/// The chip's hit slot: the capsule's full height, chip plus a small gap.
+const double _composerTabSlotHeight = 44;
+const double _composerTabSlotWidth =
+    _composerTabChipInset + _composerTabChipWidth + 4;
 
 /// The tab selector bottom sheet.
 const terminalTabSelectorKey = Key('terminalTabSelector');
@@ -133,8 +138,9 @@ class AgentStatusDot extends StatelessWidget {
 }
 
 /// The `[N]` badge itself: the muxer's tab count in a rounded square, plus the
-/// coral corner dot when a background tab's agent is blocked. Shared by the
-/// key bar's `[N]` keycap and the Chat composer's [TerminalTabCountButton].
+/// coral corner dot when a background tab's agent is blocked. The key bar's
+/// `[N]` keycap; the Chat composer draws its own chip
+/// ([TerminalTabCountButton]).
 class TerminalTabBadge extends StatelessWidget {
   const TerminalTabBadge({
     required this.session,
@@ -217,18 +223,18 @@ class TerminalTabBadge extends StatelessWidget {
   }
 }
 
-/// The Chat composer's `[N]`: the tab count in its own badge, with no keycap
-/// surface around it — an input row wants the count itself, scaled to the
-/// control's height rather than a small badge floating in a 36pt cap. Renders
-/// nothing for a plain shell or a muxer with no tabs, so it never costs a pixel
-/// when there is nothing to switch to.
+/// The Chat composer's `[N]`: a tinted pill leading the composer capsule — a
+/// stacked-tabs glyph and the tab count — so it reads as a sibling of the field
+/// it sits in and says what it opens.
+/// Renders nothing for a plain shell or a muxer with no tabs, so it never costs
+/// a pixel when there is nothing to switch to.
 class TerminalTabCountButton extends StatelessWidget {
   const TerminalTabCountButton({
     required this.session,
     required this.palette,
     required this.brightness,
     required this.onPressed,
-    this.color,
+    required this.surface,
     super.key,
   });
 
@@ -237,18 +243,62 @@ class TerminalTabCountButton extends StatelessWidget {
   final Brightness brightness;
   final VoidCallback onPressed;
 
-  /// The badge's border and count colour; defaults to the palette foreground.
-  final Color? color;
+  /// The surface the chip sits on (the composer capsule's fill). The chip's
+  /// own tint is drawn over it, and the alert dot's ring matches it so the dot
+  /// cuts cleanly out of the chip's corner.
+  final Color surface;
 
   @override
   Widget build(BuildContext context) {
     if (!session.hasTabs) {
       return const SizedBox.shrink();
     }
-    final foreground = color ?? palette.foregroundFor(brightness);
+    final foreground = palette.foregroundFor(brightness);
     final alert = session.hasBackgroundBlockedTab;
     final count = session.tabs.length;
     final tabsLabel = '$count ${count == 1 ? 'tab' : 'tabs'}';
+    final chip = Container(
+      width: _composerTabChipWidth,
+      height: _composerTabChipHeight,
+      padding: const EdgeInsets.symmetric(horizontal: 9),
+      decoration: BoxDecoration(
+        color: Color.alphaBlend(foreground.withValues(alpha: 0.09), surface),
+        borderRadius: BorderRadius.circular(_composerTabChipHeight / 2),
+      ),
+      child: Row(
+        // Centred in the fixed-width chip, so one digit sits balanced and
+        // `99+` still fits.
+        mainAxisAlignment: MainAxisAlignment.center,
+        children: [
+          // Stacked windows: the chip is a tab switcher, not a stepper.
+          Icon(
+            Icons.filter_none_rounded,
+            size: 13,
+            color: foreground.withValues(alpha: 0.7),
+          ),
+          const SizedBox(width: 6),
+          Flexible(
+            child: FittedBox(
+              // `99+` is the widest count; it shrinks rather than widening
+              // the chip, so every count leaves the field where it is.
+              fit: BoxFit.scaleDown,
+              alignment: Alignment.centerLeft,
+              child: Text(
+                count > 99 ? '99+' : '$count',
+                maxLines: 1,
+                style: TextStyle(
+                  color: foreground,
+                  fontSize: 14,
+                  height: 1,
+                  fontWeight: FontWeight.w600,
+                  fontFeatures: const [FontFeature.tabularFigures()],
+                ),
+              ),
+            ),
+          ),
+        ],
+      ),
+    );
     return Tooltip(
       message: alert ? '$tabsLabel · a tab needs input' : tabsLabel,
       child: Semantics(
@@ -261,28 +311,42 @@ class TerminalTabCountButton extends StatelessWidget {
           child: InkWell(
             key: terminalTabCountButtonKey,
             onTap: onPressed,
-            borderRadius: BorderRadius.circular(_composerTabBadgeRadius),
-            child: ConstrainedBox(
-              // The badge's own box, with no keycap around it: the count fills
-              // the control's height instead of sitting in a 20pt badge inside
-              // a 36pt cap.
-              constraints: const BoxConstraints(
-                minWidth: _composerTabBadgeMinWidth,
-                minHeight: _composerTabBadgeHeight,
-                maxHeight: _composerTabBadgeHeight,
-              ),
-              child: TerminalTabBadge(
-                session: session,
-                palette: palette,
-                brightness: brightness,
-                foreground: foreground,
-                // The ring matches the composer surface, so the alert dot cuts
-                // cleanly out of the badge it sits on.
-                ring: palette.panelFor(brightness),
-                height: _composerTabBadgeHeight,
-                minWidth: _composerTabBadgeMinWidth,
-                radius: _composerTabBadgeRadius,
-                fontSize: _composerTabBadgeFontSize,
+            customBorder: const StadiumBorder(),
+            // The whole capsule-height slot is the hit target; the chip sits
+            // in it concentric with the capsule's rounded end.
+            child: SizedBox(
+              width: _composerTabSlotWidth,
+              height: _composerTabSlotHeight,
+              child: Padding(
+                // Concentric with the capsule's rounded end: the capsule is
+                // 44pt tall and the chip 30pt, so a 7pt inset on all sides.
+                padding: const EdgeInsets.only(left: _composerTabChipInset),
+                child: Align(
+                  alignment: Alignment.centerLeft,
+                  child: Stack(
+                    clipBehavior: Clip.none,
+                    children: [
+                      chip,
+                      if (alert)
+                        Positioned(
+                          // Centred on the chip's rounded end at 45°, so the
+                          // dot bites the chip it annotates.
+                          top: -1,
+                          right: -1,
+                          child: AgentStatusDot(
+                            key: terminalTabAlertDotKey,
+                            color: agentStatusColor(
+                              AgentState.blocked,
+                              palette,
+                              brightness,
+                            )!,
+                            size: 10,
+                            ring: surface,
+                          ),
+                        ),
+                    ],
+                  ),
+                ),
               ),
             ),
           ),
