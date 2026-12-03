@@ -682,17 +682,26 @@ class TerminalSessionController extends ChangeNotifier {
   bool hasCachedConversation(String tabId) =>
       _conversationCache.containsKey(tabId);
 
-  /// Follows a tab switch while the Chat view is open: show the new tab's
-  /// cached conversation (if any) and poll it, or fall back to the terminal
-  /// when it runs no agent.
+  /// Follows a tab switch: show the new tab's Chat view when [defaultView] is
+  /// [DefaultView.chat] and the tab runs an agent, keep Chat open if it
+  /// already was, or fall back to the terminal when the tab runs no agent.
   void _syncConversationTarget() {
-    if (!_chatView || _conversationTarget == _conversationTabId) {
+    if (_conversationTarget == _conversationTabId) {
       return;
     }
     if (activeHarness.isEmpty) {
-      _chatView = false;
+      if (_chatView) {
+        _chatView = false;
+      }
       _switchConversation();
       return;
+    }
+    if (!_chatView) {
+      if (defaultView != DefaultView.chat || _openingViewPending) {
+        _conversationTabId = _conversationTarget;
+        return;
+      }
+      _chatView = true;
     }
     _switchConversation();
     if (_conversationTimer != null) {

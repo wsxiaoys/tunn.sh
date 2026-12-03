@@ -235,6 +235,62 @@ void main() {
       expect(controller.isOpeningViewPending, isFalse);
       expect(controller.isChatView, isFalse);
     });
+
+    test('switching from a shell tab to an agent tab opens Chat when default is Chat', () async {
+      final session = _HarnessSession()
+        ..muxer = 'herdr'
+        ..tabs = const [
+          TerminalTab(id: 'shell', title: 'zsh', active: true),
+          TerminalTab(id: 'agent1', title: 'claude', harness: 'claude'),
+          TerminalTab(id: 'agent2', title: 'codex', harness: 'codex'),
+        ];
+      final controller = controllerFor(session);
+      addTearDown(controller.dispose);
+
+      await controller.connect();
+      await settle();
+      expect(controller.isChatView, isFalse);
+
+      // Switching to an agent tab opens Chat by default.
+      await controller.selectTab('agent1');
+      expect(controller.isChatView, isTrue);
+
+      // Switching back to the shell tab falls back to Terminal.
+      await controller.selectTab('shell');
+      expect(controller.isChatView, isFalse);
+
+      // Switching to an agent tab again reopens Chat by default.
+      await controller.selectTab('agent1');
+      expect(controller.isChatView, isTrue);
+
+      // Manually closing Chat stays on Terminal for the same tab, but
+      // switching to another agent tab opens Chat by default again.
+      controller.closeChatView();
+      expect(controller.isChatView, isFalse);
+      await controller.selectTab('agent2');
+      expect(controller.isChatView, isTrue);
+    });
+
+    test('switching from a shell tab to an agent tab stays in Terminal when default is Terminal', () async {
+      final session = _HarnessSession()
+        ..muxer = 'herdr'
+        ..tabs = const [
+          TerminalTab(id: 'shell', title: 'zsh', active: true),
+          TerminalTab(id: 'agent1', title: 'claude', harness: 'claude'),
+        ];
+      final controller = controllerFor(
+        session,
+        defaultView: DefaultView.terminal,
+      );
+      addTearDown(controller.dispose);
+
+      await controller.connect();
+      await settle();
+      expect(controller.isChatView, isFalse);
+
+      await controller.selectTab('agent1');
+      expect(controller.isChatView, isFalse);
+    });
   });
 
   group('opening view in the terminal page', () {
@@ -448,7 +504,18 @@ class _HarnessSession implements SshTerminalSession, SshSessionAux {
     String? id,
     String? workspace,
     String? harness,
-  }) async => null;
+  }) async {
+    if (action == TerminalTabAction.select && id != null) {
+      tabs = [for (final t in tabs) t.copyWith(active: t.id == id)];
+      return TermState(
+        cwd: '/home/u/project',
+        muxer: muxer,
+        tabs: tabs,
+        harness: this.harness,
+      );
+    }
+    return null;
+  }
 
   @override
   Future<ConversationSnapshot?> fetchConversation({
