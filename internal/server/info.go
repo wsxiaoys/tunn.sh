@@ -64,10 +64,9 @@ func (s *Server) cmdInfo(sess ssh.Session, args []string) int {
 // caller with no reachable node prints an empty list — so the caller always
 // parses an array.
 type infoOutput struct {
-	Room   string     `json:"room"`
-	Self   string     `json:"self"`
-	Manage bool       `json:"manage"`
-	Nodes  []infoNode `json:"nodes"`
+	Room  string     `json:"room"`
+	Self  string     `json:"self"`
+	Nodes []infoNode `json:"nodes"`
 }
 
 // infoNode is one reachable node: its name and note always; its platform and
@@ -114,7 +113,7 @@ func (s *Server) writeInfoJSON(w io.Writer, room store.Room, me store.Member, on
 		on[n.Key] = n
 	}
 	nodes := mesh.Reachable(room, me)
-	out := infoOutput{Room: room.ID, Self: me.Name, Manage: me.Kind != "", Nodes: make([]infoNode, 0, len(nodes))}
+	out := infoOutput{Room: room.ID, Self: me.Name, Nodes: make([]infoNode, 0, len(nodes))}
 	for _, m := range nodes {
 		n := infoNode{Name: m.Name, Note: store.NormalizeNote(m.Note), Reachable: m.Reachable}
 		if node, ok := on[m.Key]; ok {

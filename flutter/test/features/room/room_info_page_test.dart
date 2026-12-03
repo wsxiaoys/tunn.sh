@@ -126,7 +126,7 @@ void main() {
   Future<RoomController> readyController(List<RoomNode> nodes) async {
     final repository = InMemoryRoomRepository(paired: true);
     final client = FakeRoomClient(
-      info: RoomInfo(room: 'ab12', self: 'meng', manage: true, nodes: nodes),
+      info: RoomInfo(room: 'ab12', self: 'meng', nodes: nodes),
     );
     final controller = RoomController(repository, client);
     await controller.init();

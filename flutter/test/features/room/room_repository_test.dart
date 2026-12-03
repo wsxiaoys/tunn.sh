@@ -96,7 +96,6 @@ void main() {
       const room = RoomInfo(
         room: 'ab12',
         self: 'meng',
-        manage: true,
         nodes: [
           RoomNode(
             name: 'laptop',
@@ -128,7 +127,6 @@ void main() {
           expect(reloaded, isNotNull);
           expect(reloaded!.room, 'ab12');
           expect(reloaded.self, 'meng');
-          expect(reloaded.manage, isTrue);
           expect(reloaded.nodes.single.name, 'laptop');
           expect(reloaded.nodes.single.hostKey, 'ssh-ed25519 LAPTOP');
           expect(reloaded.nodes.single.shell, 'herdr');
@@ -149,7 +147,6 @@ void main() {
           '[1,2,3]',
           '{"self":"meng"}',
           '{"room":"ab12","nodes":"oops"}',
-          '{"room":"ab12","manage":"yes"}',
         ]) {
           await kvStore.write('tunn.room.cache.v1', raw);
           expect(await repository.loadCachedRoom(), isNull, reason: raw);

@@ -223,7 +223,7 @@ func TestWriteInfoJSON(t *testing.T) {
 	if err := json.Unmarshal(b.Bytes(), &out); err != nil {
 		t.Fatalf("not JSON: %v\n%s", err, b.String())
 	}
-	if out.Room != "hazy-gecko-59" || out.Self != "admin" || !out.Manage {
+	if out.Room != "hazy-gecko-59" || out.Self != "admin" {
 		t.Fatalf("header = %+v", out)
 	}
 	// mac sorts before tinybox; admin reaches every node.
@@ -242,7 +242,7 @@ func TestWriteInfoJSON(t *testing.T) {
 	if code := s.writeInfoJSON(&b, room, mac, online); code != 0 {
 		t.Fatalf("writeInfoJSON = %d", code)
 	}
-	if got := strings.TrimSpace(b.String()); got != `{"room":"hazy-gecko-59","self":"mac","manage":false,"nodes":[]}` {
+	if got := strings.TrimSpace(b.String()); got != `{"room":"hazy-gecko-59","self":"mac","nodes":[]}` {
 		t.Fatalf("empty list = %s", got)
 	}
 }
@@ -354,7 +354,7 @@ func TestCmdInfoFlags(t *testing.T) {
 	if err := json.Unmarshal([]byte(strings.TrimSpace(sess.out.String())), &out); err != nil {
 		t.Fatalf("cmdInfo --json not JSON: %v\n%s", err, sess.out.String())
 	}
-	if out.Room != room.ID || out.Self == "" || !out.Manage || len(out.Nodes) != 1 {
+	if out.Room != room.ID || out.Self == "" || len(out.Nodes) != 1 {
 		t.Fatalf("info --json = %+v", out)
 	}
 	n := out.Nodes[0]
