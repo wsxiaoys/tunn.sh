@@ -9,12 +9,12 @@ import 'package:flutter/services.dart';
 /// The `[N]` tab button.
 const terminalTabCountButtonKey = Key('terminalTabCountButton');
 
-/// The Chat composer's `[N]` badge metrics: the same footprint the keycap had
-/// (36pt high, 44pt min width), drawn as the count alone so it matches the
-/// row's height instead of floating inside a cap.
+/// The Chat composer's `[N]` badge metrics: a 36pt square — the count's own
+/// badge with its border, no keycap around it — so it reads at the row's
+/// height instead of floating inside a cap.
 const double _composerTabBadgeHeight = 36;
-const double _composerTabBadgeMinWidth = 44;
-const double _composerTabBadgeRadius = 8;
+const double _composerTabBadgeMinWidth = 36;
+const double _composerTabBadgeRadius = 5;
 const double _composerTabBadgeFontSize = 17;
 
 /// The tab selector bottom sheet.
