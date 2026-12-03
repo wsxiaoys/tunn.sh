@@ -151,7 +151,7 @@ func TestBrowser(t *testing.T) {
 		t.Fatalf("device ssh -J: %+v", r)
 	}
 	for _, cmd := range []string{"connect", "skill", "ssh-config"} {
-		if r := m.run("browser", "ssh", "", host, cmd); r.code == 0 || !strings.Contains(r.stderr, "paired device") {
+		if r := m.run("browser", "ssh", "", host, cmd); r.code == 0 || !strings.Contains(r.stderr, "this key is an app") {
 			t.Fatalf("device %s: %+v", cmd, r)
 		}
 	}

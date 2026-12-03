@@ -107,7 +107,7 @@ export function App() {
         onError: (e: RelayError) => {
           switch (errorAction(e.code, !!token)) {
             case "revoked":
-              setPhase({ k: "revoked", msg: "This browser was removed from the room." });
+              setPhase({ k: "revoked", msg: "This app was removed from the room." });
               break;
             case "unpaired":
               setPhase({ k: "unpaired" });
@@ -124,7 +124,7 @@ export function App() {
         onClose: (failed) => {
           if (failed) return;
           if (token && !live.current) {
-            setPhase({ k: "failed", msg: "The connection closed before the admin approved this browser." });
+            setPhase({ k: "failed", msg: "The connection closed before the admin approved this app." });
             return;
           }
           // Dropped: reconnect with backoff (never resends anything).
@@ -232,14 +232,14 @@ function Gate({
       );
     case "unpaired":
       return (
-        <Card title="Pair this browser">
-          <p>This browser isn't part of a room yet.</p>
+        <Card title="Pair this app">
+          <p>This app isn't part of a room yet.</p>
           <ol>
             <li>
               Open the admin TUI: <code>ssh tunn.sh</code>
             </li>
             <li>
-              Press <kbd>2</kbd> (devices), then <kbd>a</kbd> and pick <em>browser</em>.
+              Press <kbd>2</kbd> (devices), then <kbd>a</kbd> and pick <em>app</em>.
             </li>
             <li>Open the link it shows in this browser, or scan the QR code with a phone.</li>
           </ol>
@@ -250,13 +250,13 @@ function Gate({
       return <Install onPairInBrowser={onPairInBrowser} />;
     case "pairing":
       return (
-        <Card title="Pair this browser">
+        <Card title="Pair this app">
           <p>
             Relay <code>{relayHost}</code>
           </p>
           {phase.fingerprint ? (
             <>
-              <p>Waiting for the admin to approve this browser in the TUI.</p>
+              <p>Waiting for the admin to approve this app in the TUI.</p>
               <p>
                 Check the TUI shows the same key:
                 <br />
@@ -265,7 +265,7 @@ function Gate({
             </>
           ) : (
             <p>
-              Sending this browser's key <code class="fp">{device?.fingerprint}</code>…
+              Sending this app's key <code class="fp">{device?.fingerprint}</code>…
             </p>
           )}
         </Card>
@@ -278,7 +278,7 @@ function Gate({
             type="button"
             onClick={() => void forgetDevice().then(() => location.assign("/"))}
           >
-            Forget this browser's key
+            Forget this app's key
           </button>
         </Card>
       );

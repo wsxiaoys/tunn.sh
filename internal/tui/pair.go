@@ -161,7 +161,7 @@ func (m Model) pairKey(msg tea.KeyPressMsg) (tea.Model, tea.Cmd) {
 				m.cursor = i
 			}
 		}
-		what := "paired device "
+		what := "paired app "
 		if node {
 			what = "authorized node "
 		}
@@ -173,7 +173,7 @@ func (m Model) pairKey(msg tea.KeyPressMsg) (tea.Model, tea.Cmd) {
 			if node {
 				m.setFlash("denied the node " + claim.Fingerprint)
 			} else {
-				m.setFlash("denied the device " + claim.Label)
+				m.setFlash("denied the app " + claim.Label)
 			}
 		}
 	}
@@ -196,17 +196,17 @@ func (m Model) pairView(W int) string {
 	left := time.Until(l.Expires).Round(time.Second)
 	claim, pending := l.Pending()
 
-	title := t.Bold.Render("Pair a device") + t.Muted.Render(" · room "+m.roomID)
+	title := t.Bold.Render("Pair an app") + t.Muted.Render(" · room "+m.roomID)
 	var status []string
 	switch {
 	case pending:
 		status = []string{
-			t.Accent.Render("A device wants to join:"),
+			t.Accent.Render("An app wants to join:"),
 			"",
 			t.Muted.Render(padRight("name", 8)) + t.Text.Render(claim.Label),
 			t.Muted.Render(padRight("key", 8)) + t.Text.Render(claim.Fingerprint),
 			"",
-			t.Muted.Render("Check the device shows the same key."),
+			t.Muted.Render("Check the app shows the same key."),
 			t.Key.Render("y") + t.Muted.Render(" approve   ") + t.Key.Render("n") + t.Muted.Render(" deny"),
 		}
 	case l.Done():
@@ -218,7 +218,7 @@ func (m Model) pairView(W int) string {
 			"",
 			t.Muted.Render(fmt.Sprintf("Single use · expires in %d:%02d", int(left.Minutes()), int(left.Seconds())%60)),
 			"",
-			t.Muted.Render("Waiting for a device…"),
+			t.Muted.Render("Waiting for an app…"),
 		}
 	}
 

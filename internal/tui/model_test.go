@@ -165,7 +165,7 @@ func TestHelpShowsSSHConfigFirst(t *testing.T) {
 					"copy files scp file tunn.sh+<name>:~/",
 					"connect a node ssh tunn.sh connect | sh",
 					"visibility e edit a node, then toggle Access", "room info ssh tunn.sh info",
-					"pair a device a on the devices tab, choose paired", "close room x revokes every key",
+					"pair an app a on the devices tab, choose app", "close room x revokes every key",
 					"Node traffic is end-to-end encrypted: tunn.sh relays",
 					"ciphertext and never sees your terminal or files.",
 					"room " + m.roomID, "you " + m.self,
@@ -710,7 +710,7 @@ func TestPairBrowser(t *testing.T) {
 	if m.mode != modeAddDevice {
 		t.Fatal("a on the devices tab should ask ssh key or browser")
 	}
-	if v := plain(m); !strings.Contains(v, "Add a device") || !strings.Contains(v, "ssh key") || !strings.Contains(v, "paired") {
+	if v := plain(m); !strings.Contains(v, "Add a device") || !strings.Contains(v, "ssh key") || !strings.Contains(v, "[2] app") {
 		t.Fatalf("add dialog:\n%s", v)
 	}
 	m = send(m, keyPress("2"))
@@ -718,7 +718,8 @@ func TestPairBrowser(t *testing.T) {
 		t.Fatal("pair dialog not open")
 	}
 	v := plain(m)
-	if !strings.Contains(v, "https://app.example/pair#t="+m.link.Secret) || !strings.Contains(v, "Pair a device") || !strings.Contains(v, "Waiting for a device") ||
+	if !strings.Contains(v, "https://app.example/pair#t="+m.link.Secret) ||
+		!strings.Contains(v, "Pair an app") || !strings.Contains(v, "Waiting for an app") ||
 		!strings.Contains(v, "c copy link") {
 		t.Fatalf("pair view:\n%s", v)
 	}
@@ -739,7 +740,7 @@ func TestPairBrowser(t *testing.T) {
 		}
 		time.Sleep(time.Millisecond)
 	}
-	if v := plain(m); !strings.Contains(v, "A device wants to join:") || !strings.Contains(v, "SHA256:abc") || !strings.Contains(v, "chrome-macos") {
+	if v := plain(m); !strings.Contains(v, "An app wants to join:") || !strings.Contains(v, "SHA256:abc") || !strings.Contains(v, "chrome-macos") {
 		t.Fatalf("claim view:\n%s", v)
 	}
 	m = send(m, keyPress("y"))
@@ -749,7 +750,9 @@ func TestPairBrowser(t *testing.T) {
 	if mem := member(t, ms, m.roomID, "chrome-macos"); !mem.Device {
 		t.Fatalf("device = %+v", mem)
 	}
-	if v := plain(m); m.mode != modeNormal || !strings.Contains(v, "chrome-macos") || !strings.Contains(v, "paired") {
+	mv := m
+	mv.flash = "" // the approve flash also names the app; assert the TYPE cell on its own
+	if v := plain(mv); mv.mode != modeNormal || !strings.Contains(v, "chrome-macos") || !strings.Contains(v, "app") {
 		t.Fatalf("devices tab:\n%s", v)
 	}
 

@@ -73,7 +73,7 @@ export async function loadOrCreateDevice(): Promise<Device> {
   return fromSeed(seed);
 }
 
-/** Forget this browser's identity (after being removed from the room). */
+/** Forget this app's identity (after being removed from the room). */
 export async function forgetDevice(): Promise<void> {
   await del("device-seed");
 }

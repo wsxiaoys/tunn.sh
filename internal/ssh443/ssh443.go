@@ -51,7 +51,7 @@ var errUnauthorized = errors.New("ssh443: relay rejected the credential")
 // Dial opens the tunn.sh SSH-over-:443 endpoint at addr (host[:port]) over TLS
 // (wss://) and returns the spliced SSH byte stream as a net.Conn. The signer
 // authenticates the upgrade: it must be an SSH key that belongs to a room the
-// relay knows and is not a paired browser device.
+// relay knows and is not an app.
 func Dial(ctx context.Context, addr string, signer ssh.Signer) (net.Conn, error) {
 	return dial(ctx, "wss", addr, signer, nil)
 }

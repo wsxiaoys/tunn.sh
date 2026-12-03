@@ -171,11 +171,11 @@ func TestDeviceCommands(t *testing.T) {
 	// kind is refused by the handler (exit 1), not by the device gate, and a
 	// usage error is the handler's own exit 2.
 	for _, cmd := range []string{"punch gpu", "relay gpu", "diag gpu"} {
-		if _, stderr, _ := d.run(t, c, cmd); strings.Contains(stderr, "paired device") {
+		if _, stderr, _ := d.run(t, c, cmd); strings.Contains(stderr, "this key is an app") {
 			t.Errorf("%s refused at the device gate: %q", cmd, stderr)
 		}
 	}
-	if _, stderr, code := d.run(t, c, "punch"); code != 2 || strings.Contains(stderr, "paired device") {
+	if _, stderr, code := d.run(t, c, "punch"); code != 2 || strings.Contains(stderr, "this key is an app") {
 		t.Errorf("punch with no args = %d, %q; want the handler's usage error", code, stderr)
 	}
 	// signal reads requests until EOF: closing stdin ends it with 0.
@@ -185,7 +185,7 @@ func TestDeviceCommands(t *testing.T) {
 
 	for _, cmd := range []string{"", "connect", "download linux/amd64", "ssh-config", "skill", "sync linux/amd64"} {
 		out, stderr, code := d.run(t, c, cmd)
-		if code != 1 || out != "" || !strings.Contains(stderr, "this key is paired device app-ios; it may not run") {
+		if code != 1 || out != "" || !strings.Contains(stderr, "this key is an app (app-ios); it may not run") {
 			t.Errorf("%q = %d, stdout %q, stderr %q; want refused", cmd, code, out, stderr)
 		}
 	}

@@ -278,7 +278,7 @@ func (m Model) devicesView(W int) string {
 	cells := func(i int) ([]string, bool) {
 		mem := rows[i]
 		if mem.Device {
-			return []string{mem.Name, "paired", m.deviceStatus(mem)}, true
+			return []string{mem.Name, "app", m.deviceStatus(mem)}, true
 		}
 		return []string{m.you(mem), "ssh", m.sshStatus(mem)}, true
 	}
