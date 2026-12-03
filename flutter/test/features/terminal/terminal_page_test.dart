@@ -485,8 +485,9 @@ void main() {
       expect(find.text('https://example.com/guide'), findsOneWidget);
       expect(find.textContaining('Rewritten from'), findsNothing);
       expect(find.text('Open in Browser'), findsNothing);
+      expect(find.text('Open'), findsOneWidget);
 
-      await tester.tap(find.text('Open in System Browser'));
+      await tester.tap(find.text('Open'));
       await tester.pumpAndSettle();
 
       expect(external, ['https://example.com/guide']);

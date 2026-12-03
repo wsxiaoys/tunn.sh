@@ -167,7 +167,8 @@ void main() {
 
     expect(find.text(pr), findsOneWidget);
     expect(find.text('Open in Browser'), findsNothing);
-    await tester.tap(find.text('Open in System Browser'));
+    expect(find.text('Open'), findsOneWidget);
+    await tester.tap(find.text('Open'));
     await tester.pumpAndSettle();
 
     expect(external, [pr]);
@@ -182,7 +183,7 @@ void main() {
     );
 
     await tapCell(tester, const CellOffset(0, 0));
-    await tester.tap(find.text('Open in System Browser'));
+    await tester.tap(find.text('Open'));
     await tester.pumpAndSettle();
 
     expect(find.text('Could not open link'), findsOneWidget);
