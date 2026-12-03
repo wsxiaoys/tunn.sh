@@ -612,7 +612,7 @@ class _TerminalUrlSheet extends StatelessWidget {
                         Navigator.of(context).pop(_TerminalUrlAction.open),
                     icon: Icon(external ? Icons.launch : Icons.open_in_new),
                     label: Text(
-                      external ? 'Open in System Browser' : 'Open in Browser',
+                      external ? 'Open' : 'Open in Browser',
                       maxLines: 1,
                       softWrap: false,
                       overflow: TextOverflow.ellipsis,
