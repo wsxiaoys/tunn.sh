@@ -40,7 +40,7 @@ void main() {
     final controller = RoomController(
       InMemoryRoomRepository(paired: true),
       FakeRoomClient(
-        info: RoomInfo(room: 'ab12', self: 'meng', admin: true, nodes: nodes),
+        info: RoomInfo(room: 'ab12', self: 'meng', manage: true, nodes: nodes),
       ),
     );
     await controller.init();

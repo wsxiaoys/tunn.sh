@@ -78,7 +78,7 @@ void main() {
       info: const RoomInfo(
         room: 'ab12',
         self: 'meng',
-        admin: true,
+        manage: true,
         nodes: [
           RoomNode(
             name: 'laptop',
@@ -192,7 +192,7 @@ void main() {
     client.info = const RoomInfo(
       room: 'ab12',
       self: 'meng',
-      admin: true,
+      manage: true,
       nodes: [
         RoomNode(name: 'laptop', online: true, hostKey: 'ssh-ed25519 LAPTOP'),
         RoomNode(name: 'gpu', online: true, hostKey: 'ssh-ed25519 GPU'),
