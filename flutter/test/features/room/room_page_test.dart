@@ -51,7 +51,6 @@ void main() {
         palette: AppPalette.catppuccin,
         onOpenTerminal: onTerminal ?? (_) {},
         onOpenAppearance: onAppearance ?? () {},
-        onOpenTrustedKeys: () {},
         onOpenRoomInfo: onRoomInfo ?? () {},
         onLock: () {},
         onDisconnect: onDisconnect ?? () {},
@@ -243,7 +242,7 @@ void main() {
     await tester.pumpAndSettle();
 
     expect(find.text('Appearance'), findsOneWidget);
-    expect(find.text('Trusted host keys'), findsOneWidget);
+    expect(find.text('Trusted host keys'), findsNothing);
     expect(find.text('Diagnose'), findsNothing);
     expect(find.text('Room info'), findsNothing);
     expect(find.text('Lock'), findsOneWidget);

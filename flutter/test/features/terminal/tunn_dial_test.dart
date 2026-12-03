@@ -441,7 +441,6 @@ void main() {
         () async {
       final dial = FakeTunnDial();
       final factory = SshClientFactory(
-        NoopVerifier(),
         resolveBastionHost: (id) => id == 'tunn.room.relay' ? relay : null,
         tunnDial: dial,
       );
@@ -459,7 +458,6 @@ void main() {
     test('does not dial a non-tunn host', () async {
       final dial = FakeTunnDial();
       final factory = SshClientFactory(
-        NoopVerifier(),
         resolveBastionHost: (id) => id == 'tunn.room.relay' ? relay : null,
         tunnDial: dial,
       );
@@ -471,7 +469,6 @@ void main() {
     test('does not dial a tunn node without a private key', () async {
       final dial = FakeTunnDial();
       final factory = SshClientFactory(
-        NoopVerifier(),
         resolveBastionHost: (id) => id == 'tunn.room.relay' ? relay : null,
         tunnDial: dial,
       );
@@ -491,7 +488,6 @@ void main() {
     test('degrades to null when the bridge fails', () async {
       final dial = FakeTunnDial(fail: true);
       final factory = SshClientFactory(
-        NoopVerifier(),
         resolveBastionHost: (id) => id == 'tunn.room.relay' ? relay : null,
         tunnDial: dial,
       );

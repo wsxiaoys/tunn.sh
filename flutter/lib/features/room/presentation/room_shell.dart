@@ -21,19 +21,12 @@ import 'package:conduit/features/room/presentation/room_page.dart';
 import 'package:conduit/features/sftp/domain/sftp_repository.dart';
 import 'package:conduit/features/sftp/domain/upload_manifest.dart';
 import 'package:conduit/features/terminal/data/tunn_dial_library.dart';
-import 'package:conduit/features/terminal/domain/host_key_prompt.dart';
-import 'package:conduit/features/terminal/domain/host_key_verifier.dart';
 import 'package:conduit/features/terminal/domain/ssh_terminal_repository.dart';
-import 'package:conduit/features/terminal/presentation/host_key_prompt_coordinator.dart';
-import 'package:conduit/features/terminal/presentation/host_key_prompt_dialog.dart';
 import 'package:conduit/features/terminal/presentation/terminal_page.dart';
 import 'package:conduit/features/terminal/presentation/terminal_workspace_controller.dart';
-import 'package:conduit/features/terminal/presentation/trusted_keys_page.dart';
 import 'package:flutter/material.dart';
 
-/// The room-first home. It routes between onboarding and the room, owns the
-/// global host-key prompt loop (so a key prompt raised while connecting to a
-/// node is shown even when the room screen is not the top route), opens the
+/// The room-first home. It routes between onboarding and the room, opens the
 /// two-hop terminal for a tapped node, and coordinates the room's SOCKS5 proxy
 /// that backs the standalone Browser.
 class RoomShell extends StatefulWidget {
@@ -43,8 +36,6 @@ class RoomShell extends StatefulWidget {
     required this.workspaceController,
     required this.themeController,
     required this.lockController,
-    required this.hostKeyVerifier,
-    required this.promptCoordinator,
     required this.sftpRepository,
     required this.uploadManifestRepository,
     required this.browserStorage,
@@ -61,8 +52,6 @@ class RoomShell extends StatefulWidget {
   final TerminalWorkspaceController workspaceController;
   final ThemeController themeController;
   final AppLockController lockController;
-  final HostKeyVerifier hostKeyVerifier;
-  final HostKeyPromptCoordinator promptCoordinator;
   final SftpRepository sftpRepository;
   final UploadManifestRepository uploadManifestRepository;
 
@@ -100,7 +89,6 @@ class _RoomShellState extends State<RoomShell> with WidgetsBindingObserver {
   bool _browserPageOpen = false;
   bool _demoPageOpen = false;
   bool _roomInfoPageOpen = false;
-  bool _showingHostKeyPrompt = false;
 
   /// The room-wide Browser tabs, owned here so they outlive any single Browser
   /// page: navigating back to Room or Terminal keeps every tab alive, and they
@@ -122,17 +110,13 @@ class _RoomShellState extends State<RoomShell> with WidgetsBindingObserver {
     WidgetsBinding.instance.addObserver(this);
     WidgetsBinding.instance.addPostFrameCallback((_) {
       unawaited(widget.roomController.init());
-      _handlePromptChanged();
     });
-    widget.promptCoordinator.addListener(_handlePromptChanged);
     widget.roomController.addListener(_syncSocksProxy);
   }
 
   @override
   void dispose() {
     WidgetsBinding.instance.removeObserver(this);
-    widget.promptCoordinator.removeListener(_handlePromptChanged);
-    widget.promptCoordinator.rejectAll();
     widget.roomController.removeListener(_syncSocksProxy);
     widget.socksProxy?.stop();
     _browserWorkspace.dispose();
@@ -262,32 +246,6 @@ class _RoomShellState extends State<RoomShell> with WidgetsBindingObserver {
     return '$host:${relay.port}';
   }
 
-  void _handlePromptChanged() {
-    if (_showingHostKeyPrompt || !mounted) return;
-    if (widget.promptCoordinator.current == null) return;
-    _showingHostKeyPrompt = true;
-    Future<void>.microtask(() async {
-      try {
-        while (true) {
-          final next = widget.promptCoordinator.current;
-          if (next == null) break;
-          final decision = await _requestHostKeyDecision(next);
-          widget.promptCoordinator.resolve(next, decision);
-        }
-      } finally {
-        _showingHostKeyPrompt = false;
-      }
-    });
-  }
-
-  Future<HostKeyDecision> _requestHostKeyDecision(
-    HostKeyPromptRequest request,
-  ) async {
-    if (!mounted) return HostKeyDecision.reject;
-    return await showHostKeyPromptDialog(context: context, request: request) ??
-        HostKeyDecision.reject;
-  }
-
   @override
   Widget build(BuildContext context) {
     return ListenableBuilder(
@@ -330,7 +288,6 @@ class _RoomShellState extends State<RoomShell> with WidgetsBindingObserver {
       palette: widget.themeController.palette,
       onOpenTerminal: _openTerminal,
       onOpenAppearance: _openAppearance,
-      onOpenTrustedKeys: _openTrustedKeys,
       onOpenRoomInfo: () => unawaited(_openRoomInfo()),
       onLock: _lock,
       onDisconnect: _disconnect,
@@ -406,17 +363,6 @@ class _RoomShellState extends State<RoomShell> with WidgetsBindingObserver {
     await showThemeSheet(
       context: context,
       controller: widget.themeController,
-    );
-  }
-
-  Future<void> _openTrustedKeys() async {
-    await Navigator.of(context).push(
-      MaterialPageRoute<void>(
-        builder: (_) => TrustedKeysPage(
-          verifier: widget.hostKeyVerifier,
-          themeController: widget.themeController,
-        ),
-      ),
     );
   }
 

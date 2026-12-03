@@ -21,7 +21,6 @@ class RoomPage extends StatelessWidget {
     required this.palette,
     required this.onOpenTerminal,
     required this.onOpenAppearance,
-    required this.onOpenTrustedKeys,
     required this.onOpenRoomInfo,
     required this.onLock,
     required this.onDisconnect,
@@ -39,7 +38,6 @@ class RoomPage extends StatelessWidget {
   final AppPalette palette;
   final ValueChanged<RoomNode> onOpenTerminal;
   final VoidCallback onOpenAppearance;
-  final VoidCallback onOpenTrustedKeys;
 
   /// Opens the Room info page (netcheck + per-node ping). The room header
   /// card is its only entry.
@@ -75,10 +73,6 @@ class RoomPage extends StatelessWidget {
               PopupMenuItem(
                 value: _RoomMenuAction.appearance,
                 child: Text('Appearance'),
-              ),
-              PopupMenuItem(
-                value: _RoomMenuAction.trustedKeys,
-                child: Text('Trusted host keys'),
               ),
               PopupMenuItem(value: _RoomMenuAction.lock, child: Text('Lock')),
               PopupMenuItem(
@@ -136,8 +130,6 @@ class RoomPage extends StatelessWidget {
     switch (action) {
       case _RoomMenuAction.appearance:
         onOpenAppearance();
-      case _RoomMenuAction.trustedKeys:
-        onOpenTrustedKeys();
       case _RoomMenuAction.lock:
         onLock();
       case _RoomMenuAction.disconnect:
@@ -245,7 +237,7 @@ class RoomPage extends StatelessWidget {
   }
 }
 
-enum _RoomMenuAction { appearance, trustedKeys, lock, disconnect }
+enum _RoomMenuAction { appearance, lock, disconnect }
 
 /// The room's identity card: the room name, your identity in it, and a node
 /// count summary. Tapping it opens the Room info page, which holds the

@@ -4,25 +4,21 @@ import 'package:conduit/core/app_failure.dart';
 import 'package:conduit/features/room/domain/room_target.dart';
 import 'package:conduit/features/terminal/data/bastion_ssh_socket.dart';
 import 'package:conduit/features/terminal/data/native_tunn_dial.dart';
-import 'package:conduit/features/terminal/data/ssh_fingerprint.dart';
 import 'package:conduit/features/terminal/data/tcp_ssh_socket.dart';
 import 'package:conduit/features/terminal/data/tunn_dial_library.dart';
-import 'package:conduit/features/terminal/domain/host_key_verifier.dart';
 import 'package:conduit/features/terminal/domain/tunn_dial.dart';
 import 'package:dartssh2/dartssh2.dart';
-import 'package:flutter/foundation.dart' show Uint8List, visibleForTesting;
+import 'package:flutter/foundation.dart' show visibleForTesting;
 
 /// Resolves the relay target a node hops through, by id.
 typedef BastionHostResolver = RoomTarget? Function(String id);
 
 class SshClientFactory {
-  SshClientFactory(
-    this._hostKeyVerifier, {
+  SshClientFactory({
     this.resolveBastionHost,
     TunnDial? tunnDial,
   }) : _tunnDial = tunnDial ?? defaultTunnDial();
 
-  final HostKeyVerifier _hostKeyVerifier;
   final BastionHostResolver? resolveBastionHost;
   final TunnDial? _tunnDial;
 
@@ -34,14 +30,11 @@ class SshClientFactory {
         socket,
         username: host.username.trim(),
         identities: _identitiesFor(host),
-        onVerifyHostKey: (type, fingerprint) {
-          return _hostKeyVerifier.verify(
-            host: host.host.trim(),
-            port: host.port,
-            type: type,
-            fingerprint: _formatFingerprint(fingerprint),
-          );
-        },
+        // The transport is the authentication boundary: the node key is pinned
+        // out of band (the relay/SOCKS path against the room directory, the
+        // direct dial bridge against the resolved node key), so the inner-SSH
+        // host key is accepted as presented rather than re-verified here.
+        onVerifyHostKey: (_, _) async => true,
       );
     } catch (_) {
       socket?.destroy();
@@ -178,12 +171,6 @@ class SshClientFactory {
       throw AppFailure('Private key could not be loaded.', error);
     }
   }
-
-  @visibleForTesting
-  String formatFingerprintForTesting(Uint8List bytes) =>
-      _formatFingerprint(bytes);
-
-  String _formatFingerprint(Uint8List bytes) => formatSshFingerprint(bytes);
 }
 
 TunnDial? _cachedDefaultTunnDial;

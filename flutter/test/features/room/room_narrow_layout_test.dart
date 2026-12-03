@@ -46,7 +46,6 @@ void main() {
         palette: AppPalette.catppuccin,
         onOpenTerminal: (_) {},
         onOpenAppearance: () {},
-        onOpenTrustedKeys: () {},
         onOpenRoomInfo: () {},
         onLock: () {},
         onDisconnect: () {},

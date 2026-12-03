@@ -22,27 +22,7 @@ import 'package:conduit/features/room/domain/room_target.dart';
 import 'package:conduit/features/room/presentation/room_controller.dart';
 import 'package:conduit/features/sftp/data/dart_ssh_sftp_repository.dart';
 import 'package:conduit/features/terminal/data/dart_ssh_terminal_repository.dart';
-import 'package:conduit/features/terminal/domain/host_key_verifier.dart';
 import 'package:flutter_test/flutter_test.dart';
-
-class _TrustAll implements HostKeyVerifier {
-  @override
-  Future<bool> verify({
-    required String host,
-    required int port,
-    required String type,
-    required String fingerprint,
-  }) async => true;
-
-  @override
-  Future<List<HostKeyRecord>> loadTrustedKeys() async => const [];
-
-  @override
-  Future<void> saveTrustedKeys(List<HostKeyRecord> records) async {}
-
-  @override
-  Future<void> removeTrustedKey(String host, int port) async {}
-}
 
 class _LiveRoomRepository implements RoomRepository {
   _LiveRoomRepository(this.identity);
@@ -114,7 +94,6 @@ void main() {
     return;
   }
 
-  final verifier = _TrustAll();
   late RoomController controller;
   late RoomTarget nodeHost;
 
@@ -153,7 +132,6 @@ void main() {
 
   test('opens a two-hop terminal session and runs a command', () async {
     final repository = DartSshTerminalRepository(
-      verifier,
       resolveBastionHost: resolve,
     );
     final marker = 'TUNN_E2E_OK_${DateTime.now().millisecondsSinceEpoch}';
@@ -179,7 +157,6 @@ void main() {
 
   test('opens an SFTP session and lists the home directory', () async {
     final repository = DartSshSftpRepository(
-      verifier,
       resolveBastionHost: resolve,
     );
     final session = await repository.connect(nodeHost);
