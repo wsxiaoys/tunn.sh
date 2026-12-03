@@ -3,6 +3,7 @@ package node
 import (
 	"bytes"
 	"context"
+	"errors"
 	"fmt"
 	"net"
 	"os"
@@ -456,5 +457,100 @@ func TestUpgradeAtWelcomeWhenIdle(t *testing.T) {
 	}
 	if got := p.downloaded(); !slices.Equal(got, []string{"bbbb"}) {
 		t.Errorf("downloaded %v, want [bbbb]", got)
+	}
+}
+
+// eligibleCache returns a $cache/tunn the update path accepts, plus that cache
+// dir, with selfBuild pinned to a fixed running build.
+func eligibleCache(t *testing.T) (cache, bin string) {
+	t.Helper()
+	cache = t.TempDir()
+	if resolved, err := filepath.EvalSymlinks(cache); err == nil {
+		cache = resolved
+	}
+	bin = filepath.Join(cache, "tunn")
+	if err := os.WriteFile(bin, []byte("x"), 0o755); err != nil {
+		t.Fatal(err)
+	}
+	return cache, bin
+}
+
+// A node must not go back to the build it just left. With only shas and no
+// version order, a fleet that advertises two builds at once — a rolling deploy
+// running under the node, or a node bouncing between edges on different images
+// — would otherwise make it re-exec on every connect, dropping the relay and
+// every live session each time.
+func TestUpgradeNeverReturnsToTheBuildItLeft(t *testing.T) {
+	savedBuild, savedExec := selfBuild, execPath
+	t.Cleanup(func() { selfBuild, execPath = savedBuild, savedExec })
+	t.Setenv("TUNN_SYNC", "")
+	// The node is running "bbbb", which it adopted from "aaaa".
+	selfBuild = func() string { return "bbbb" }
+
+	cache, bin := eligibleCache(t)
+	execPath = func() (string, error) { return bin, nil }
+	cfg := Config{CacheDir: cache, StateDir: t.TempDir()}
+
+	// An unrelated build is adoptable...
+	if !upgradeAvailable(cfg, "cccc") {
+		t.Fatal("a build the node has not left must be adoptable")
+	}
+	// ...but after leaving "aaaa", an advert for "aaaa" is refused.
+	recordUpgradeLeft(cfg.StateDir, "aaaa")
+	if upgradeAvailable(cfg, "aaaa") {
+		t.Error("the node must not upgrade back to the build it just left")
+	}
+	if !isUpgradeLeft(cfg, "aaaa") {
+		t.Error("isUpgradeLeft should report the left build")
+	}
+	// A different build is still adoptable after the guard.
+	if !upgradeAvailable(cfg, "cccc") {
+		t.Error("an unrelated build must stay adoptable after the guard")
+	}
+	if isUpgradeLeft(cfg, "cccc") {
+		t.Error("isUpgradeLeft must not fire for a build the node did not leave")
+	}
+	// No state dir (a test surrogate, or a cleared one) keeps the old behaviour.
+	if !upgradeAvailable(Config{CacheDir: cache, StateDir: ""}, "aaaa") {
+		t.Error("without a state dir the guard must not fire")
+	}
+}
+
+// upgrade records the build it leaves, before the exec, so the guard holds in
+// the re-exec'd image — a fresh process has no memory of the build it replaced.
+func TestUpgradeRecordsTheBuildItLeaves(t *testing.T) {
+	savedBuild, savedDl, savedExec := selfBuild, downloadClient, execSelf
+	t.Cleanup(func() { selfBuild, downloadClient, execSelf = savedBuild, savedDl, savedExec })
+	selfBuild = func() string { return "aaaa" }
+	downloadClient = func(context.Context, Config, string) error { return nil }
+	execSelf = func(string, []string, []string) error { return nil }
+
+	state := t.TempDir()
+	cfg := Config{CacheDir: t.TempDir(), StateDir: state, Server: "tunn.sh"}
+	if err := upgrade(cfg, "bbbb", nil); err != nil {
+		t.Fatalf("upgrade: %v", err)
+	}
+	if got := upgradeLeft(state); got != "aaaa" {
+		t.Errorf("recorded left build = %q, want %q", got, "aaaa")
+	}
+}
+
+// An aborted upgrade (the node became busy during the download) must not record
+// the build as left: the node is still running it, so the guard must not later
+// refuse a legitimate advert for a different build. Nothing is left behind.
+func TestAbortedUpgradeDoesNotRecordLeft(t *testing.T) {
+	savedBuild, savedDl := selfBuild, downloadClient
+	t.Cleanup(func() { selfBuild, downloadClient = savedBuild, savedDl })
+	selfBuild = func() string { return "aaaa" }
+	downloadClient = func(context.Context, Config, string) error { return nil }
+
+	state := t.TempDir()
+	err := upgrade(Config{CacheDir: t.TempDir(), StateDir: state, Server: "tunn.sh"}, "bbbb",
+		func() bool { return true })
+	if !errors.Is(err, errUpgradeAborted) {
+		t.Fatalf("upgrade err = %v, want errUpgradeAborted", err)
+	}
+	if got := upgradeLeft(state); got != "" {
+		t.Errorf("aborted upgrade recorded %q as left, want nothing", got)
 	}
 }

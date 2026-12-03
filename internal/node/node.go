@@ -602,6 +602,8 @@ func handshake(sess *yamux.Session, cfg Config, srv *innerServer, direct *direct
 
 	if upgradeAvailable(cfg, w.Build) {
 		srv.upgradeOnWelcome(cfg, w.Build)
+	} else if isUpgradeLeft(cfg, w.Build) {
+		fmt.Fprintf(cfg.Log, "tunn.sh: server advertises (%s…), the build this node just left; keeping the current build\n", sumPrefix(w.Build))
 	}
 
 	fatal := make(chan error, 1)
@@ -687,9 +689,56 @@ func eligible(cache string) bool {
 // client the server serves: only when we are the update-managed $cache/tunn
 // binary — so any official install (systemd, launchd, the detached fallback,
 // Docker CMD, --foreground) upgrades uniformly, while dev/test/package binaries
-// are left alone — and only when the server names a different build.
+// are left alone — only when the server names a different build, and never when
+// it names the build this node just left (isUpgradeLeft).
 func upgradeAvailable(cfg Config, build string) bool {
-	return build != "" && build != selfBuild() && eligible(cfg.CacheDir)
+	return build != "" && build != selfBuild() && eligible(cfg.CacheDir) && !isUpgradeLeft(cfg, build)
+}
+
+// upgradeLeftPath records the build this node last upgraded away from, so it
+// can refuse an advert that names it again. It lives in the state dir, not in
+// memory: the record has to outlive the exec it describes, because the new
+// process image has no memory of the build it just left.
+func upgradeLeftPath(state string) string { return filepath.Join(state, "upgrade.left") }
+
+// recordUpgradeLeft records build as the build this node is leaving. Best
+// effort: a failed write only costs the guard on the next connect, never the
+// upgrade itself.
+func recordUpgradeLeft(state, build string) {
+	if state == "" || build == "" {
+		return
+	}
+	tmp := upgradeLeftPath(state) + ".tmp"
+	if err := os.WriteFile(tmp, []byte(build+"\n"), 0o600); err != nil {
+		return
+	}
+	_ = os.Rename(tmp, upgradeLeftPath(state))
+}
+
+// upgradeLeft returns the build this node last left, or "" when none is
+// recorded (a fresh install, or a state dir that was cleared).
+func upgradeLeft(state string) string {
+	if state == "" {
+		return ""
+	}
+	b, err := os.ReadFile(upgradeLeftPath(state))
+	if err != nil {
+		return ""
+	}
+	return strings.TrimSpace(string(b))
+}
+
+// isUpgradeLeft reports whether build is the build this node just left. With
+// only shas and no version order, a fleet that advertises two builds at once —
+// a rolling deploy running under the node, or a node bouncing between edges on
+// different images — would otherwise make it re-exec on every connect, dropping
+// the relay and every live session each time. Refusing the build it just left
+// ends that ping-pong: the node settles on the newer build instead of following
+// the fleet back to the older one. A deliberate roll-back therefore needs an
+// explicit `connect` re-run (or clearing $state/upgrade.left); that is the cost
+// of not letting an advert drop the relay in a loop.
+func isUpgradeLeft(cfg Config, build string) bool {
+	return build != "" && build != selfBuild() && upgradeLeft(cfg.StateDir) == build
 }
 
 // upgradeOnWelcome acts on a welcome advertising a newer client build. When the
@@ -824,6 +873,9 @@ func upgrade(cfg Config, build string, abort func() bool) error {
 	if abort != nil && abort() {
 		return errUpgradeAborted
 	}
+	// Record the build being left before the exec: the new image cannot know
+	// it, and upgradeAvailable uses it to refuse a return to it.
+	recordUpgradeLeft(cfg.StateDir, selfBuild())
 	// Reap the daemon's children before replacing the image: none of them
 	// survives the exec (it closes their descriptors), and a child the new image
 	// has no *exec.Cmd for would stay an unreaped zombie of this pid forever.
