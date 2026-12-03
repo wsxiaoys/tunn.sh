@@ -574,3 +574,178 @@ func waitProcessGone(t *testing.T, pid int, d time.Duration) {
 	}
 	t.Fatalf("process %d is still alive after %v", pid, d)
 }
+
+// waitUntil fails unless cond reports true within d.
+func waitUntil(t *testing.T, d time.Duration, cond func() bool) {
+	t.Helper()
+	deadline := time.Now().Add(d)
+	for {
+		if cond() {
+			return
+		}
+		if time.Now().After(deadline) {
+			t.Fatalf("condition not met within %v", d)
+		}
+		time.Sleep(10 * time.Millisecond)
+	}
+}
+
+// TestHerdrAttachSpawnRejectsBadDir: a working directory that no longer exists
+// is refused by name before anything runs — never as Go's `fork/exec <argv[0]>`
+// string, which names the binary whatever the real cause.
+func TestHerdrAttachSpawnRejectsBadDir(t *testing.T) {
+	missing := filepath.Join(t.TempDir(), "gone")
+	cmd, err := herdrAttachSpawn("term_1", false, nil, nil, missing)
+	if err == nil {
+		t.Fatalf("spawn with a missing dir = %v, want an error", cmd)
+	}
+	if !strings.Contains(err.Error(), missing) {
+		t.Errorf("error = %q, want it to name the missing directory %q", err, missing)
+	}
+	if strings.Contains(err.Error(), "fork/exec") {
+		t.Errorf("error = %q, want no bare fork/exec string", err)
+	}
+}
+
+// TestHerdrAttachSpawnErrorNamesComponent pins the diagnostic for a Start that
+// failed with ENOENT: it names the path component that is actually absent, and
+// never carries Go's `fork/exec <argv[0]>` framing (which blames the binary).
+func TestHerdrAttachSpawnErrorNamesComponent(t *testing.T) {
+	binary := filepath.Join(t.TempDir(), "no-such-herdr")
+	cmd := exec.Command(binary, "terminal", "attach", "term_1")
+	startErr := cmd.Start()
+	if startErr == nil {
+		_ = cmd.Wait()
+		t.Fatal("Start() with a missing binary = nil, want an error")
+	}
+	got := herdrAttachSpawnError(cmd, startErr)
+	if !strings.Contains(got.Error(), binary) {
+		t.Errorf("diagnostic = %q, want it to name the missing binary %q", got, binary)
+	}
+	if strings.Contains(got.Error(), "fork/exec") {
+		t.Errorf("diagnostic = %q, want no bare fork/exec string", got)
+	}
+
+	// A missing working directory is named too, even though the binary exists.
+	dir := filepath.Join(t.TempDir(), "gone")
+	cmd = exec.Command("/bin/sh", "-c", "true")
+	cmd.Dir = dir
+	startErr = cmd.Start()
+	if startErr == nil {
+		_ = cmd.Wait()
+		t.Fatal("Start() with a missing dir = nil, want an error")
+	}
+	got = herdrAttachSpawnError(cmd, startErr)
+	if !strings.Contains(got.Error(), dir) {
+		t.Errorf("diagnostic = %q, want it to name the missing directory %q", got, dir)
+	}
+	if strings.Contains(got.Error(), "fork/exec") {
+		t.Errorf("diagnostic = %q, want no bare fork/exec string", got)
+	}
+}
+
+// TestHerdrWorkDirFallsBack: the home directory is only a starting cwd, so a
+// home that does not exist (or is not a directory) falls back to "/" rather
+// than being handed to a child that then cannot start.
+func TestHerdrWorkDirFallsBack(t *testing.T) {
+	t.Setenv("HOME", filepath.Join(t.TempDir(), "gone"))
+	if got := herdrWorkDir(); got != "/" {
+		t.Errorf("herdrWorkDir() = %q with a missing HOME, want %q", got, "/")
+	}
+	home := t.TempDir()
+	t.Setenv("HOME", home)
+	if got := herdrWorkDir(); got != home {
+		t.Errorf("herdrWorkDir() = %q with an existing HOME, want %q", got, home)
+	}
+}
+
+// TestHerdrAttachBadHomeFallsBack: with HOME naming a path that does not exist,
+// a herdr session still starts its attach child (against "/") rather than
+// failing the spawn on a dead working directory. It drives the production spawn
+// against a stand-in `herdr` on PATH, so it is the real resolution path.
+func TestHerdrAttachBadHomeFallsBack(t *testing.T) {
+	herdrRunContext(t, `{"result":{"panes":[{"pane_id":"w1:p1","terminal_id":"term_1","tab_id":"w1:t1","focused":true}]}}`)
+
+	bin := t.TempDir()
+	if err := os.WriteFile(filepath.Join(bin, "herdr"), []byte("#!/bin/sh\necho attached\n"), 0o755); err != nil {
+		t.Fatalf("write stand-in herdr: %v", err)
+	}
+	t.Setenv("PATH", bin+string(os.PathListSeparator)+os.Getenv("PATH"))
+	t.Setenv("HOME", filepath.Join(t.TempDir(), "gone"))
+
+	ch := newFakeChannel()
+	s := herdrTestSession(ch)
+	go s.runHerdr()
+
+	waitUntil(t, 5*time.Second, func() bool {
+		return strings.Contains(ch.output(), "attached")
+	})
+	_ = ch.Close()
+	select {
+	case <-s.done:
+	case <-time.After(2 * time.Second):
+		t.Fatal("the session did not end after the caller went away")
+	}
+}
+
+// TestHerdrAttachSpawnFailureParksAndReattaches: an attach child whose Start()
+// fails is reported as a pane-level diagnostic naming the path component that
+// failed (never Go's bare `fork/exec <argv[0]>`), and the session parks — its
+// channel stays open — so a later switch still attaches. Ending the session
+// here is what the client renders as "Reconnecting…" on a pane switch.
+func TestHerdrAttachSpawnFailureParksAndReattaches(t *testing.T) {
+	herdrRunContext(t, `{"result":{"panes":[`+
+		`{"pane_id":"w1:p1","terminal_id":"term_1","tab_id":"w1:t1","focused":true},`+
+		`{"pane_id":"w1:p2","terminal_id":"term_2","tab_id":"w1:t2"}]}}`)
+
+	missing := filepath.Join(t.TempDir(), "no-such-herdr")
+	var mu sync.Mutex
+	calls := 0
+	restore := herdrAttachSpawn
+	t.Cleanup(func() { herdrAttachSpawn = restore })
+	herdrAttachSpawn = func(_ string, _ bool, tty *os.File, _ []string, _ string) (*exec.Cmd, error) {
+		mu.Lock()
+		calls++
+		n := calls
+		mu.Unlock()
+		var cmd *exec.Cmd
+		if n == 1 {
+			cmd = exec.Command(missing, "terminal", "attach", "term_1")
+		} else {
+			cmd = exec.Command("sh", "-c", "echo attached")
+		}
+		cmd.Stdin, cmd.Stdout, cmd.Stderr = tty, tty, tty
+		cmd.SysProcAttr = &syscall.SysProcAttr{Setsid: true, Setctty: true}
+		return cmd, nil
+	}
+
+	ch := newFakeChannel()
+	s := herdrTestSession(ch)
+	go s.runHerdr()
+
+	// The failed spawn is reported by name and does not end the session.
+	waitUntil(t, 5*time.Second, func() bool {
+		return strings.Contains(ch.stderr(), missing)
+	})
+	if msg := ch.stderr(); strings.Contains(msg, "fork/exec") {
+		t.Errorf("stderr = %q, want no bare fork/exec string", msg)
+	}
+	select {
+	case <-s.done:
+		t.Fatal("the session ended on a failed attach spawn; it must park and keep the pty")
+	default:
+	}
+
+	// A later switch wakes the loop and it attaches again.
+	s.switchUnit("w1:p2")
+	waitUntil(t, 5*time.Second, func() bool {
+		return strings.Contains(ch.output(), "attached")
+	})
+
+	_ = ch.Close()
+	select {
+	case <-s.done:
+	case <-time.After(2 * time.Second):
+		t.Fatal("the session did not end after the caller went away")
+	}
+}

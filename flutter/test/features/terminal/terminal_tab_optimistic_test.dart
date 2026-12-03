@@ -191,6 +191,37 @@ void main() {
     });
   });
 
+  group('a pane switch is not a reconnect', () {
+    test('a failed selectTab leaves the session connected and the link up', () async {
+      final route = ValueNotifier<TunnelRoute?>(
+        const TunnelRoute(
+          kind: TunnelRouteKind.peerRelay,
+          rtt: Duration(milliseconds: 7),
+          link: TunnelLink.up,
+        ),
+      );
+      addTearDown(route.dispose);
+      final session = _GatedAuxSession(
+        muxer: 'herdr',
+        tabs: _threeTabs(),
+        route: route,
+      );
+      final controller = await _connected(session);
+      expect(controller.linkReconnecting, isFalse);
+
+      // The node drops the select: the pane switch fails but must not read as
+      // a reconnect — that banner is for a detached link or a redial only.
+      session.failTabs = true;
+      final ok = await controller.selectTab('@2');
+
+      expect(ok, isFalse);
+      expect(controller.isConnected, isTrue);
+      expect(controller.status, TerminalConnectionStatus.connected);
+      expect(controller.linkReconnecting, isFalse);
+      expect(controller.isReconnecting, isFalse);
+    });
+  });
+
   group('stale state polls', () {
     // Each case parks a state poll that left before the tab mutation, lets it
     // resolve while the tab action is still unanswered, and checks the
@@ -408,11 +439,22 @@ Future<void> _settle() =>
 /// snapshot taken when it was asked (what the node saw then); a parked tab
 /// action is applied to the node's tabs when it is released.
 class _GatedAuxSession implements SshTerminalSession, SshSessionAux {
-  _GatedAuxSession({required this.muxer, required List<TerminalTab> tabs})
-    : tabs = List.of(tabs);
+  _GatedAuxSession({
+    required this.muxer,
+    required List<TerminalTab> tabs,
+    this.route,
+  }) : tabs = List.of(tabs);
 
   String muxer;
   List<TerminalTab> tabs;
+
+  /// The resume-link route the session reports, when a test cares about the
+  /// link state (a pane switch must never touch it).
+  final ValueListenable<TunnelRoute?>? route;
+
+  /// When set, every tab action throws instead of answering: the node dropped
+  /// the request. A pane switch failing this way must not read as a reconnect.
+  bool failTabs = false;
   bool holdState = false;
   bool holdTabs = false;
   int stateCalls = 0;
@@ -509,6 +551,9 @@ class _GatedAuxSession implements SshTerminalSession, SshSessionAux {
     String? workspace,
     String? harness,
   }) {
+    if (failTabs) {
+      throw StateError('the node dropped the tab action');
+    }
     if (!holdTabs) {
       _apply(action, id, workspace, harness);
       return Future.value(_state);
@@ -533,7 +578,7 @@ class _GatedAuxSession implements SshTerminalSession, SshSessionAux {
   bool get isAlive => !_done.isCompleted;
 
   @override
-  ValueListenable<TunnelRoute?>? get tunnelRoute => null;
+  ValueListenable<TunnelRoute?>? get tunnelRoute => route;
 
   @override
   Future<void> send(List<int> data) async {}
