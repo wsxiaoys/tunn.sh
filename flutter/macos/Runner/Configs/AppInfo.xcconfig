@@ -11,4 +11,4 @@ PRODUCT_NAME = tunn.sh
 PRODUCT_BUNDLE_IDENTIFIER = sh.tunn.macos-app
 
 // The copyright displayed in application information
-PRODUCT_COPYRIGHT = Copyright © 2026 sh.tunn. All rights reserved.
+PRODUCT_COPYRIGHT = Copyright © 2026 TabbyML, Inc. All rights reserved.
