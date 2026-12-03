@@ -28,6 +28,13 @@ import (
 // diagnostic arrives there.
 const herdrAttachSettle = 250 * time.Millisecond
 
+// herdrActionWindow is how long the attach loop waits for the replacement unit
+// a tab action in flight will set, after the attach child herdr ended. A close
+// resolves its replacement with further CLI round trips, which can outlast
+// herdrAttachSettle; the session must survive that window (the pane is being
+// replaced, not gone).
+const herdrActionWindow = 5 * time.Second
+
 // diagScanner keeps the tail of a byte stream so a short line (herdr's attach
 // diagnostic) can be found in it without buffering the whole session.
 type diagScanner struct {
@@ -201,6 +208,24 @@ func (a *herdrAttach) waitSwitch(clientGone, drained <-chan struct{}) (string, b
 	}
 }
 
+// waitSwitchFor is waitSwitch with a deadline: it blocks until a switch is
+// pending, the session ends, or d elapses. It reports the pending unit and
+// true, or "" and false when none arrived in time.
+func (a *herdrAttach) waitSwitchFor(clientGone, drained <-chan struct{}, d time.Duration) (string, bool) {
+	t := time.NewTimer(d)
+	defer t.Stop()
+	select {
+	case u := <-a.switches:
+		return u, true
+	case <-clientGone:
+		return "", false
+	case <-drained:
+		return "", false
+	case <-t.C:
+		return "", false
+	}
+}
+
 // herdrAttachSpawn starts one attach child on tty. A test replaces it to record
 // the argv and control the child.
 //
@@ -275,6 +300,31 @@ func (s *session) herdrAttachedUnit() string {
 	s.mu.Lock()
 	defer s.mu.Unlock()
 	return s.herdrUnit
+}
+
+// herdrActionInFlight reports whether a tab action is currently resolving for
+// this session (the attach loop waits for its replacement unit rather than
+// ending the session).
+func (s *session) herdrActionInFlight() bool {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	return s.herdrBusy > 0
+}
+
+// herdrActionStart and herdrActionEnd bracket a tab action, so the attach loop
+// can tell a pane being replaced from a session that is really done.
+func (s *session) herdrActionStart() {
+	s.mu.Lock()
+	s.herdrBusy++
+	s.mu.Unlock()
+}
+
+func (s *session) herdrActionEnd() {
+	s.mu.Lock()
+	if s.herdrBusy > 0 {
+		s.herdrBusy--
+	}
+	s.mu.Unlock()
 }
 
 // switchUnit re-attaches the session's pty to another herdr unit: the running
@@ -513,6 +563,16 @@ func (s *session) herdrAttachLoop(ptmx, tty *os.File, env []string, dir, unit st
 		if !s.ts.isUp() {
 			continue
 		}
+		// A tab action of this session (a close) resolves its replacement unit
+		// with further herdr CLI round trips, which can outlast the settle
+		// window above. While one is in flight, wait for the switch it will set
+		// rather than ending the session: the pane is being replaced, not gone.
+		if s.herdrActionInFlight() {
+			if next, ok := s.att.waitSwitchFor(clientGone, drained, herdrActionWindow); ok {
+				unit, takeover = next, false
+				continue
+			}
+		}
 		return werr
 	}
 }
@@ -522,6 +582,8 @@ func (s *session) herdrAttachLoop(ptmx, tty *os.File, env []string, dir, unit st
 // is attached directly on this session's pty: select and new re-attach the pty
 // child to the chosen unit, and closing the attached unit moves to another.
 func (s *session) herdrTabAction(ctx context.Context, action, id, workspace, harness string) error {
+	s.herdrActionStart()
+	defer s.herdrActionEnd()
 	switch action {
 	case "select":
 		if id == "" {
@@ -558,7 +620,15 @@ func (s *session) herdrTabAction(ctx context.Context, action, id, workspace, har
 			return err
 		}
 		if s.herdrAttachedUnit() == id {
-			if next := herdrFirstUnit(ctx); next != "" {
+			next := herdrFirstUnit(ctx)
+			if next == "" {
+				// A listing that names nothing for a moment after the close
+				// must not read as "no unit left": fall back to herdr's focused
+				// pane so the loop still gets a switch instead of ending the
+				// session.
+				next = herdrFocusedUnit(ctx)
+			}
+			if next != "" {
 				s.switchUnit(next)
 			}
 		}
