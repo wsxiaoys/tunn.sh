@@ -61,6 +61,64 @@ func (d *diagScanner) contains(s string) bool {
 	return strings.Contains(string(d.buf), s)
 }
 
+// herdrAttachPoll is how often the attach loop checks a running child's output
+// for herdr's refusal diagnostic. A refused attach prints the line and then
+// stays alive, so the loop cannot wait for the child to exit; ~50ms bounds how
+// long the refusal sits before the --takeover retry fires.
+const herdrAttachPoll = 50 * time.Millisecond
+
+// killAttach hangs up an attach child and its process group. The child leads
+// its own group (Setsid), so the negative pid reaches it and anything it
+// spawned.
+func killAttach(cmd *exec.Cmd) {
+	if cmd != nil && cmd.Process != nil {
+		_ = syscall.Kill(-cmd.Process.Pid, syscall.SIGKILL)
+	}
+}
+
+// watchAttach hangs cmd up the moment either herdr's refusal diagnostic appears
+// in diag or the caller goes away (clientGone closes), and returns a stop that
+// ends the watch once Wait has returned for any reason.
+//
+// The two events mean the running child can no longer do useful work: the
+// refused client prints the line and then stays alive, so Wait alone would
+// never return and the --takeover retry would be unreachable; and an attach
+// child that outlives its session keeps holding the terminal for every later
+// client, so it must be reaped. Either one kills the child so the loop's Wait
+// returns promptly.
+//
+// refusal is checked only while a --takeover retry is still available: the
+// diagnostic is a substring, and once takeover has been tried a stray match in
+// the pane's own output must not fail a working session. The caller-gone kill
+// is armed unconditionally.
+func watchAttach(diag *diagScanner, cmd *exec.Cmd, clientGone <-chan struct{}, watchRefusal bool) (stop func()) {
+	stopc := make(chan struct{})
+	stopped := make(chan struct{})
+	go func() {
+		defer close(stopped)
+		t := time.NewTicker(herdrAttachPoll)
+		defer t.Stop()
+		for {
+			select {
+			case <-stopc:
+				return
+			case <-clientGone:
+				killAttach(cmd)
+				return
+			case <-t.C:
+				if watchRefusal && diag.contains(herdrTerminalAttachDiagnostic) {
+					killAttach(cmd)
+					return
+				}
+			}
+		}
+	}()
+	return func() {
+		close(stopc)
+		<-stopped
+	}
+}
+
 // herdrAttach is a herdr session's live pane attach: the child currently
 // running on the session's pty (if any) and a one-slot channel carrying the
 // unit a client asked to switch to.
@@ -87,11 +145,7 @@ func (a *herdrAttach) kill() {
 	a.mu.Lock()
 	cmd := a.cmd
 	a.mu.Unlock()
-	if cmd != nil && cmd.Process != nil {
-		// The child leads its own process group (Setsid), so the negative pid
-		// reaches it and anything it spawned.
-		_ = syscall.Kill(-cmd.Process.Pid, syscall.SIGKILL)
-	}
+	killAttach(cmd)
 }
 
 // switchTo records a pending unit switch, replacing any earlier one, and wakes
@@ -237,8 +291,10 @@ func (s *session) runHerdr() {
 
 // herdrAttachLoop runs the attach children for one pty: it spawns the child for
 // unit, retries once with --takeover when herdr reports the terminal is already
-// claimed, and restarts whenever a switch is pending. It returns the last
-// child's wait error.
+// claimed, and restarts whenever a switch is pending. A refused attach prints
+// its diagnostic and then stays alive, so the loop watches the running child's
+// output and hangs it up itself (see watchAttach). It returns the last child's
+// wait error.
 func (s *session) herdrAttachLoop(ptmx, tty *os.File, env []string, dir, unit string) error {
 	diag := &diagScanner{}
 	drained := make(chan struct{})
@@ -247,7 +303,14 @@ func (s *session) herdrAttachLoop(ptmx, tty *os.File, env []string, dir, unit st
 		_, _ = io.Copy(s.ch, io.TeeReader(tapReader{r: ptmx, s: s.status}, diag))
 		close(drained)
 	}()
-	go func() { _, _ = io.Copy(ptmx, s.ch) }() // client keys -> pty
+	// clientGone closes when the caller's channel ends. An attach child that
+	// outlives its session keeps holding the terminal for every later client,
+	// so the loop reaps it (below) rather than letting it linger.
+	clientGone := make(chan struct{})
+	go func() {
+		_, _ = io.Copy(ptmx, s.ch) // client keys -> pty
+		close(clientGone)
+	}()
 
 	takeover := false
 	for {
@@ -272,7 +335,7 @@ func (s *session) herdrAttachLoop(ptmx, tty *os.File, env []string, dir, unit st
 		// A switch that arrived during spawn/start (before the child was
 		// recorded): hang the fresh child up already.
 		if next, ok := s.att.pending(); ok {
-			_ = syscall.Kill(-cmd.Process.Pid, syscall.SIGKILL)
+			killAttach(cmd)
 			_ = cmd.Wait()
 			untrackChild(cmd)
 			s.att.set(nil)
@@ -283,7 +346,15 @@ func (s *session) herdrAttachLoop(ptmx, tty *os.File, env []string, dir, unit st
 			continue
 		}
 
+		// While the child runs, watch for the two ways it can stop being
+		// useful without exiting on its own. A refused attach prints herdr's
+		// diagnostic and then stays alive, so Wait alone would never return
+		// and the --takeover retry below would be unreachable; a child whose
+		// caller went away must be hung up or it outlives the session and
+		// holds the terminal. Either one kills the child so Wait returns.
+		stopWatch := watchAttach(diag, cmd, clientGone, !takeover)
 		werr := cmd.Wait()
+		stopWatch()
 		untrackChild(cmd)
 		s.att.set(nil)
 		s.mu.Lock()
@@ -295,6 +366,8 @@ func (s *session) herdrAttachLoop(ptmx, tty *os.File, env []string, dir, unit st
 			continue
 		}
 		select { // let the reader drain the child's last bytes
+		case <-clientGone:
+			return werr // the caller went away: nothing left to attach
 		case <-drained:
 			return werr // the pty closed under us: nothing left to attach
 		case <-time.After(herdrAttachSettle):

@@ -253,6 +253,126 @@ func TestHerdrAttachRetriesWithTakeover(t *testing.T) {
 	}
 }
 
+// TestHerdrAttachRefusalWhileChildRunsRetriesWithTakeover pins the device bug:
+// herdr's refused attach prints its diagnostic and then STAYS ALIVE, so the loop
+// must notice the line while the child is still running and hang it up itself —
+// otherwise Wait never returns and the --takeover retry (which hangs off Wait)
+// is unreachable, and the session sits on the refusal forever. The fake child
+// here sleeps after printing the line, unlike the child in
+// TestHerdrAttachRetriesWithTakeover, whose own exit is what hid the bug.
+func TestHerdrAttachRefusalWhileChildRunsRetriesWithTakeover(t *testing.T) {
+	herdrRunContext(t, `{"result":{"panes":[{"pane_id":"w1:p1","terminal_id":"term_1","tab_id":"w1:t1","focused":true}]}}`)
+
+	type spawn struct {
+		takeover bool
+		cmd      *exec.Cmd
+	}
+	spawns := make(chan spawn, 8)
+	restore := herdrAttachSpawn
+	t.Cleanup(func() { herdrAttachSpawn = restore })
+	herdrAttachSpawn = func(_ string, takeover bool, tty *os.File, _ []string, _ string) (*exec.Cmd, error) {
+		// The refused attach prints herdr's line and then lingers: Wait never
+		// returns on its own, so only the loop hanging it up moves things on.
+		script := "sleep 30"
+		if !takeover {
+			script = "printf '%s\\n' 'server shut down: terminal attach failed: terminal term_1 already has an attached client; retry with --takeover'; sleep 30"
+		}
+		cmd := exec.Command("sh", "-c", script)
+		cmd.Stdin, cmd.Stdout, cmd.Stderr = tty, tty, tty
+		cmd.SysProcAttr = &syscall.SysProcAttr{Setsid: true, Setctty: true}
+		spawns <- spawn{takeover, cmd}
+		return cmd, nil
+	}
+
+	ch := newFakeChannel()
+	s := herdrTestSession(ch)
+	go s.runHerdr()
+
+	var first *exec.Cmd
+	select {
+	case sp := <-spawns:
+		if sp.takeover {
+			t.Fatalf("first spawn used --takeover: %+v", sp)
+		}
+		first = sp.cmd
+	case <-time.After(5 * time.Second):
+		t.Fatal("no attach child was spawned")
+	}
+
+	// The retry must fire while the refused child is still running — well
+	// inside the child's own 30s sleep, not after it.
+	select {
+	case sp := <-spawns:
+		if !sp.takeover {
+			t.Fatalf("the second spawn did not use --takeover: %+v", sp)
+		}
+	case <-time.After(time.Second):
+		t.Fatal("the refused attach child was not hung up, so the --takeover retry never fired")
+	}
+
+	// The refused child was hung up, not left sleeping and holding the pane.
+	if err := syscall.Kill(first.Process.Pid, 0); err == nil {
+		t.Errorf("the refused attach child %d survived (want it hung up)", first.Process.Pid)
+	}
+
+	// End the session by hanging up the current child, as the switch test does.
+	deadline := time.Now().Add(5 * time.Second)
+	for {
+		select {
+		case <-s.done:
+			return
+		default:
+		}
+		if time.Now().After(deadline) {
+			t.Fatal("the session did not end after its child was killed")
+		}
+		s.att.kill()
+		time.Sleep(20 * time.Millisecond)
+	}
+}
+
+// TestHerdrAttachChildReapedWhenCallerGoesAway: when the caller's channel ends
+// while an attach child is running, the loop hangs the child up itself (not
+// merely a SIGHUP it may ignore) and the session ends. An attach child that
+// outlives its session keeps holding the terminal for every later client.
+func TestHerdrAttachChildReapedWhenCallerGoesAway(t *testing.T) {
+	herdrRunContext(t, `{"result":{"panes":[{"pane_id":"w1:p1","terminal_id":"term_1","tab_id":"w1:t1","focused":true}]}}`)
+
+	spawned := make(chan *exec.Cmd, 4)
+	restore := herdrAttachSpawn
+	t.Cleanup(func() { herdrAttachSpawn = restore })
+	herdrAttachSpawn = func(_ string, _ bool, tty *os.File, _ []string, _ string) (*exec.Cmd, error) {
+		cmd := exec.Command("sleep", "30")
+		cmd.Stdin, cmd.Stdout, cmd.Stderr = tty, tty, tty
+		cmd.SysProcAttr = &syscall.SysProcAttr{Setsid: true, Setctty: true}
+		spawned <- cmd
+		return cmd, nil
+	}
+
+	ch := newFakeChannel()
+	s := herdrTestSession(ch)
+	go s.runHerdr()
+
+	var child *exec.Cmd
+	select {
+	case child = <-spawned:
+	case <-time.After(5 * time.Second):
+		t.Fatal("no attach child was spawned")
+	}
+
+	// The caller goes away while the child is still running.
+	_ = ch.Close()
+
+	select {
+	case <-s.done:
+	case <-time.After(2 * time.Second):
+		t.Fatal("the session did not end after the caller went away")
+	}
+	if err := syscall.Kill(child.Process.Pid, 0); err == nil {
+		t.Errorf("the attach child %d outlived its session", child.Process.Pid)
+	}
+}
+
 // TestHerdrSwitchKillsChildAndReattaches: a unit select focuses the unit's tab
 // and re-attaches the pty to the new unit, killing the previous child.
 func TestHerdrSwitchKillsChildAndReattaches(t *testing.T) {
