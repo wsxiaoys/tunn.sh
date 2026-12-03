@@ -169,7 +169,9 @@ func TestCoalesceSplitsAtToolBoundaries(t *testing.T) {
 			t.Errorf("wire carries %q: %s", leak, b)
 		}
 	}
-	if !strings.Contains(string(b), `"toolCalls":1,`) || !strings.Contains(string(b), `"toolCalls":3`) {
+	// toolCalls is the last field of each message on the wire, so it is
+	// followed by the object's "}", never a ",".
+	if !strings.Contains(string(b), `"toolCalls":1`) || !strings.Contains(string(b), `"toolCalls":3`) {
 		t.Errorf("wire = %s, want toolCalls counts", b)
 	}
 }

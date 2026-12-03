@@ -139,10 +139,14 @@ func procState(pid string) (string, error) {
 // selfUpgrade must therefore reap the daemon's children before it execs.
 //
 // The check has to run in the NEW image: only there can an unreaped child of
-// this pid be observed. So drive the REAL re-exec through a stand-in
-// $cache/tunn that re-runs this test binary, and assert on the child table of
-// the re-exec'd process. On the pre-fix build the stand-in relay child outlives
-// the exec and shows up as a zombie of the same pid here.
+// this pid be observed. And it must not run in the process the Go harness
+// watches — selfUpgrade really execs, so that process would vanish mid-run and
+// the harness would read `ok` off the fresh image that ran this one test,
+// masking any failure the package had already reported. So the real re-exec is
+// driven in a SUBPROCESS: this test spawns the test binary as a helper, the
+// helper runs the real selfUpgrade on itself, and this test asserts the
+// helper's exit status — where the post-exec zombie check below fails if the
+// reap was skipped.
 func TestSelfUpgradeReapsChildrenBeforeExec(t *testing.T) {
 	if os.Getenv("TUNN_REAP_PHASE") == "2" {
 		// The post-exec image: same pid, and the child started by the previous
@@ -166,6 +170,31 @@ func TestSelfUpgradeReapsChildrenBeforeExec(t *testing.T) {
 		}
 	}
 
+	// Not the post-exec image. Either the helper branch (runs the real
+	// selfUpgrade on itself) or the outer test (watches the helper's exit).
+	if os.Getenv("TUNN_REAP_HELPER") == "1" {
+		reapHelper(t)
+		return
+	}
+	// The outer test, in the process the Go harness watches. selfUpgrade really
+	// execs, so running it here would replace THIS process mid-run and the
+	// harness would read its exit status off a fresh image that ran one test,
+	// dropping any failure the package had already reported. Run it in a
+	// subprocess instead and assert on that subprocess's exit status.
+	cmd := exec.Command(os.Args[0], "-test.run=TestSelfUpgradeReapsChildrenBeforeExec")
+	cmd.Env = append(os.Environ(), "TUNN_REAP_HELPER=1")
+	if out, err := cmd.CombinedOutput(); err != nil {
+		t.Fatalf("reap helper failed: %v\n%s", err, out)
+	}
+}
+
+// reapHelper is the subprocess branch of TestSelfUpgradeReapsChildrenBeforeExec.
+// It arms a stand-in $cache/tunn that re-runs the test binary in the post-exec
+// phase, starts a child that must be reaped, and calls the real selfUpgrade on
+// itself — which replaces the helper's image with that stand-in. It never
+// returns on success; any return is a failure the outer test reports through
+// the helper's exit status.
+func reapHelper(t *testing.T) {
 	dir := t.TempDir()
 	// The re-exec target: a stand-in $cache/tunn that runs this test again in
 	// the post-exec phase. selfUpgrade calls the real syscall.Exec on it.
@@ -195,7 +224,7 @@ func TestSelfUpgradeReapsChildrenBeforeExec(t *testing.T) {
 	t.Setenv("TUNN_REAP_CHILD_PID", strconv.Itoa(child.Process.Pid))
 
 	// This replaces the process image — it does not return on success — so the
-	// assertion above runs in the re-exec'd image.
+	// phase-2 assertion runs in the re-exec'd image.
 	if err := selfUpgrade(Config{CacheDir: dir, Server: "tunn.sh"}, "bbbb"); err != nil {
 		t.Fatalf("selfUpgrade: %v", err)
 	}
