@@ -401,7 +401,7 @@ func refusedDevice(sess ssh.Session, mem store.Member, args []string) bool {
 	if len(args) > 0 {
 		what = fmt.Sprintf("%q", args[0])
 	}
-	fmt.Fprintf(sess.Stderr(), "tunn.sh: this key is an app (%s); it may not run %s (an app may run info, resolve, punch, relay, signal, diag, and ssh -J to a node)\n", mem.Name, what)
+	fmt.Fprintf(sess.Stderr(), "tunn.sh: this key is a device (%s); it may not run %s (a device may run info, resolve, punch, relay, signal, diag, and ssh -J to a node)\n", mem.Name, what)
 	_ = sess.Exit(1)
 	return true
 }

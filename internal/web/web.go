@@ -228,7 +228,7 @@ func (s *Server) signIn1(pctx *context.Context, c *websocket.Conn, r *http.Reque
 	}
 	if ok {
 		if !mem.Device {
-			return store.Room{}, store.Member{}, denied("this key is not an app in this room")
+			return store.Room{}, store.Member{}, denied("this key is not a device in this room")
 		}
 		return room, mem, nil
 	}
@@ -418,7 +418,7 @@ func sshAuthMessage(r *http.Request, ts string) string {
 }
 
 // verifyUpgradeAuth checks the signed upgrade header: a fresh signature by a
-// key the relay already knows for a room and that is not an app. It runs
+// key the relay already knows for a room and that is not a device. It runs
 // before websocket.Accept(), so an unauthenticated request never starts SSH.
 // upgradeToken is the root upgrade's credential: the X-Tunn-Auth header, or —
 // since a browser cannot set arbitrary headers on a WebSocket, only offer
