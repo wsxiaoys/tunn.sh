@@ -169,7 +169,7 @@ class _OnboardingPageState extends State<OnboardingPage> {
               ),
               const SizedBox(height: 6),
               Text(
-                'Run `ssh tunn.sh` on any machine and pair a device from the '
+                'Run `ssh tunn.sh` on any machine and pair an app from the '
                 'devices tab. Then scan the QR code it shows, or copy the '
                 'pairing link and paste it here.',
                 style: theme.textTheme.bodyMedium?.copyWith(

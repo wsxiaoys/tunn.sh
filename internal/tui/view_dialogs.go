@@ -101,7 +101,7 @@ func (m Model) addDeviceView(W int) string {
 		t.Bold.Render("Add a device"),
 		"",
 		option(0, "[1]", "ssh key", "opens this TUI and can reach every node"),
-		option(1, "[2]", "paired", "the web or mobile app (link or QR)"),
+		option(1, "[2]", "app", "the web or mobile app (link or QR)"),
 		"",
 		t.Muted.Render("Enter selects, esc cancels."),
 	}, "\n")
@@ -166,7 +166,7 @@ func (m Model) helpView(W int) string {
 		row("connect a node", cmd(m.connectCmd())),
 		row("visibility", t.Key.Render("e")+t.Muted.Render("  edit a node, then toggle Access")),
 		row("room info", cmd(m.sshCmd+" info")),
-		row("pair a device", t.Key.Render("a")+t.Muted.Render("  on the devices tab, choose paired")),
+		row("pair an app", t.Key.Render("a")+t.Muted.Render("  on the devices tab, choose app")),
 		row("close room", t.Key.Render("x")+t.Muted.Render("  revokes every key")),
 		t.Muted.Render("Node traffic is end-to-end encrypted: tunn.sh relays"),
 		t.Muted.Render("ciphertext and never sees your terminal or files."),

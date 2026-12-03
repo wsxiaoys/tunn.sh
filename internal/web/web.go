@@ -228,12 +228,12 @@ func (s *Server) signIn1(pctx *context.Context, c *websocket.Conn, r *http.Reque
 	}
 	if ok {
 		if !mem.Device {
-			return store.Room{}, store.Member{}, denied("this key is not a paired browser")
+			return store.Room{}, store.Member{}, denied("this key is not a device in this room")
 		}
 		return room, mem, nil
 	}
 	if hello.Token == "" || !allowPair {
-		return store.Room{}, store.Member{}, denied("this browser is not paired with a room; open a pairing link from the TUI")
+		return store.Room{}, store.Member{}, denied("this app is not paired with a room; open a pairing link from the TUI")
 	}
 
 	// Pairing: wait for the admin.
@@ -255,7 +255,7 @@ func (s *Server) signIn1(pctx *context.Context, c *websocket.Conn, r *http.Reque
 	if !ok || room.ID != roomID || !mem.Device {
 		return store.Room{}, store.Member{}, &errSignIn{webproto.CodePairing, errors.New("pairing failed")}
 	}
-	s.cfg.Log.Printf("web: room %s paired browser %s (%s)", room.ID, mem.Name, fp)
+	s.cfg.Log.Printf("web: room %s paired app %s (%s)", room.ID, mem.Name, fp)
 	return room, mem, nil
 }
 
@@ -418,9 +418,8 @@ func sshAuthMessage(r *http.Request, ts string) string {
 }
 
 // verifyUpgradeAuth checks the signed upgrade header: a fresh signature by a
-// key the relay already knows for a room and that is not a paired browser
-// device. It runs before websocket.Accept(), so an unauthenticated request
-// never starts SSH.
+// key the relay already knows for a room and that is not a device. It runs
+// before websocket.Accept(), so an unauthenticated request never starts SSH.
 // upgradeToken is the root upgrade's credential: the X-Tunn-Auth header, or —
 // since a browser cannot set arbitrary headers on a WebSocket, only offer
 // subprotocols — the first Sec-WebSocket-Protocol token.

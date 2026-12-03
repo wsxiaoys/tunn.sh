@@ -103,7 +103,7 @@ func (m Model) matches(mem store.Member) bool {
 	case tabDevices:
 		typ := "ssh"
 		if mem.Device {
-			typ = "paired"
+			typ = "app"
 		}
 		return strings.Contains(typ, q)
 	}
