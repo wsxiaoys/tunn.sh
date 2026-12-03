@@ -116,7 +116,7 @@ func TestRedisTwoServers(t *testing.T) {
 	}
 	run(t, "ssh-keygen", "-t", "ed25519", "-N", "", "-q", "-f", filepath.Join(dir, "other"))
 	other, _ := os.ReadFile(filepath.Join(dir, "other.pub"))
-	if _, err := st.AddMember(roomID, string(other), "other", store.Access{Admin: true}); err != nil {
+	if _, err := st.AddMember(roomID, string(other), "other", store.Access{Kind: store.KindSSH}); err != nil {
 		t.Fatal(err)
 	}
 	if _, err := st.RemoveMember(roomID, me.Name); err != nil {

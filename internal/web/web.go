@@ -181,7 +181,7 @@ func (e *errSignIn) Error() string { return e.err.Error() }
 
 // signIn runs the challenge: the browser signs
 // SignInMessage(nonce, origin) with its device key. With a pairing token and
-// pairing (the control socket), an unknown key waits for the admin's
+// pairing (the control socket), an unknown key waits for the room's
 // approval in the TUI; the socket then reads nothing more, and the returned
 // ctx ends when the browser goes away.
 func (s *Server) signIn(ctx context.Context, c *websocket.Conn, r *http.Request, origin string, pairing bool) (context.Context, store.Room, store.Member, error) {
@@ -227,8 +227,8 @@ func (s *Server) signIn1(pctx *context.Context, c *websocket.Conn, r *http.Reque
 		return store.Room{}, store.Member{}, s.unavailable(err)
 	}
 	if ok {
-		if !mem.Device {
-			return store.Room{}, store.Member{}, denied("this key is not a device in this room")
+		if mem.Kind != store.KindApp {
+			return store.Room{}, store.Member{}, denied("this key is not an app in this room")
 		}
 		return room, mem, nil
 	}
@@ -236,7 +236,7 @@ func (s *Server) signIn1(pctx *context.Context, c *websocket.Conn, r *http.Reque
 		return store.Room{}, store.Member{}, denied("this app is not paired with a room; open a pairing link from the TUI")
 	}
 
-	// Pairing: wait for the admin.
+	// Pairing: wait for the TUI.
 	if !s.limiter.allow(s.clientIP(r)) {
 		return store.Room{}, store.Member{}, &errSignIn{webproto.CodeLimited, errors.New("too many pairing attempts; try again in a minute")}
 	}
@@ -252,7 +252,7 @@ func (s *Server) signIn1(pctx *context.Context, c *websocket.Conn, r *http.Reque
 	if err != nil {
 		return store.Room{}, store.Member{}, s.unavailable(err)
 	}
-	if !ok || room.ID != roomID || !mem.Device {
+	if !ok || room.ID != roomID || mem.Kind != store.KindApp {
 		return store.Room{}, store.Member{}, &errSignIn{webproto.CodePairing, errors.New("pairing failed")}
 	}
 	s.cfg.Log.Printf("web: room %s paired app %s (%s)", room.ID, mem.Name, fp)
@@ -342,7 +342,7 @@ func (s *Server) control(w http.ResponseWriter, r *http.Request) {
 			fail(context.Background(), c, webproto.CodeUnavailable, store.ErrUnavailable)
 			return
 		}
-		if !ok || !cur.Device {
+		if !ok || cur.Kind != store.KindApp {
 			fail(context.Background(), c, webproto.CodeRevoked, errors.New("this browser was removed from the room"))
 			return
 		}
@@ -418,7 +418,7 @@ func sshAuthMessage(r *http.Request, ts string) string {
 }
 
 // verifyUpgradeAuth checks the signed upgrade header: a fresh signature by a
-// key the relay already knows for a room and that is not a device. It runs
+// key the relay already knows for a room and that is not a paired app. It runs
 // before websocket.Accept(), so an unauthenticated request never starts SSH.
 // upgradeToken is the root upgrade's credential: the X-Tunn-Auth header, or —
 // since a browser cannot set arbitrary headers on a WebSocket, only offer
@@ -466,7 +466,7 @@ func (s *Server) verifyUpgradeAuth(r *http.Request) bool {
 		return false
 	}
 	_, mem, ok, err := s.cfg.Mesh.Store.Lookup(store.KeyString(pub))
-	return err == nil && ok && !mem.Device
+	return err == nil && ok && mem.Kind != store.KindApp
 }
 
 // isWebSocketUpgrade reports whether r is the HTTP/1.1 WebSocket upgrade that

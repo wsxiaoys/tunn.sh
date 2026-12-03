@@ -313,7 +313,7 @@ func TestSpliceRecheckRevalidatesRevision(t *testing.T) {
 	if _, err := b.m.AddMember(f.room, key, "gpu", store.Access{Node: true}); err != nil {
 		t.Fatal(err)
 	}
-	if _, err := b.m.AddMember(f.room, ops, "ops", store.Access{Admin: true}); err != nil {
+	if _, err := b.m.AddMember(f.room, ops, "ops", store.Access{Kind: store.KindSSH}); err != nil {
 		t.Fatal(err)
 	}
 	connectLeased(t, b.m, key)

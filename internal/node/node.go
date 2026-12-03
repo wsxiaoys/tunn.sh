@@ -590,7 +590,7 @@ func handshake(sess *yamux.Session, cfg Config, srv *innerServer, direct *direct
 		verb = "reconnected to"
 	}
 	*connected = true
-	reach := "(admins only)"
+	reach := "(isolated)"
 	if w.Reachable {
 		reach = "(reachable)"
 	}

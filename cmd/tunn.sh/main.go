@@ -1,5 +1,5 @@
 // Command tunn.sh is the central SSH service of the tunn.sh mesh: machines
-// dial out to it, admins manage rooms in its Wish TUI, and `ssh -J` traffic
+// dial out to it, rooms are managed in its Wish TUI, and `ssh -J` traffic
 // to nodes is relayed end-to-end encrypted.
 package main
 
@@ -149,7 +149,7 @@ func main() {
 		log.Printf("  rooms: %s   key: %s   client: %s", roomsDesc, hostKeyDesc, *client)
 	}
 	log.Printf("  store, mesh, pairing: %s", srv.Live)
-	log.Printf("  admin: %s", srv.Public.SSH())
+	log.Printf("  tui: %s", srv.Public.SSH())
 	if srv.InterEdge != nil {
 		log.Printf("  inter-edge: %s", srv.EdgeAddr)
 	} else {

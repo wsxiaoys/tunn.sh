@@ -222,7 +222,7 @@ func TestInviteApprove(t *testing.T) {
 // denial script, which told the user to run the very same command again. The
 // room admin's key is already in the room, so an invite code must upgrade it
 // in place: it joins as a node and stays an admin.
-func TestInviteExistingAdminBecomesNode(t *testing.T) {
+func TestInviteExistingDeviceBecomesNode(t *testing.T) {
 	m := newMesh(t)
 	tui := m.openTUI("admin")
 	code := tui.invite()
@@ -233,8 +233,8 @@ func TestInviteExistingAdminBecomesNode(t *testing.T) {
 	waitLog(t, joinLog, "✔", 30*time.Second)
 
 	node := m.roomNode(t, m.pub["admin"])
-	if !node.Node || !node.Admin {
-		t.Fatalf("the admin key must become a node and stay an admin: %+v", node)
+	if !node.Node || node.Kind == "" {
+		t.Fatalf("the device key must become a node and stay a device: %+v", node)
 	}
 	if !node.Reachable {
 		t.Fatalf("a joined node must be shared with peer nodes by default: %+v", node)
@@ -302,11 +302,11 @@ func TestInviteUnknownCode(t *testing.T) {
 	}
 }
 
-// Only an admin reaches the TUI, so only an admin can mint a code.
-func TestInviteNonAdmin(t *testing.T) {
+// Only a device reaches the TUI, so only a device can mint a code.
+func TestInviteNonDevice(t *testing.T) {
 	m := newMesh(t)
 	r := m.run("gpu", "ssh", "", "-tt", host)
-	if r.code == 0 || !strings.Contains(r.stderr, "not an admin") {
+	if r.code == 0 || !strings.Contains(r.stderr, "not a device") {
 		t.Fatalf("a node must not reach the invite dialog: %+v", r)
 	}
 }

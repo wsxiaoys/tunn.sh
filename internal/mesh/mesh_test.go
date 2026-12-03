@@ -120,15 +120,17 @@ func sameKeys(got []string, want ...string) bool {
 }
 
 func TestAllowed(t *testing.T) {
-	admin := store.Member{Key: "a", Access: store.Access{Admin: true}}
+	dev := store.Member{Key: "a", Access: store.Access{Kind: store.KindSSH}}
 	node := store.Member{Key: "n", Access: store.Access{Node: true}}
 	reach := store.Member{Key: "r", Access: store.Access{Node: true, Reachable: true}}
-	both := store.Member{Key: "b", Access: store.Access{Node: true, Admin: true}}
+	both := store.Member{Key: "b", Access: store.Access{Kind: store.KindSSH, Node: true}}
+	app := store.Member{Key: "p", Access: store.Access{Kind: store.KindApp}}
 	for _, c := range []struct {
 		caller, target store.Member
 		want           bool
 	}{
-		{admin, node, true}, {admin, reach, true}, {both, node, true}, {both, both, true},
+		{dev, node, true}, {dev, reach, true}, {app, node, true}, {app, reach, true},
+		{both, node, true}, {both, both, true},
 		{node, reach, true}, {reach, reach, false}, // not itself
 		{node, node, false}, {reach, node, false}, {node, both, false},
 	} {
@@ -165,7 +167,7 @@ func TestWelcomeAndCallerKeys(t *testing.T) {
 	if gpu.w.Type != proto.TypeWelcome || gpu.w.Name != "gpu" || !gpu.w.Reachable {
 		t.Fatalf("welcome: %+v", gpu.w)
 	}
-	if !sameKeys(gpu.w.AuthorizedKeys, f.admin, f.mac, f.cpu) { // admin + other nodes
+	if !sameKeys(gpu.w.AuthorizedKeys, f.admin, f.mac, f.cpu) { // device + other nodes
 		t.Fatalf("reachable caller keys: %v", gpu.w.AuthorizedKeys)
 	}
 	mac := connectNode(t, f.m, f.mac)
@@ -177,8 +179,8 @@ func TestWelcomeAndCallerKeys(t *testing.T) {
 		t.Fatalf("online: %+v", on)
 	}
 
-	// A new admin key is pushed to online nodes.
-	f.m.AddMember(f.room, newKey(t), "phone", store.Access{Admin: true})
+	// A new device key is pushed to online nodes.
+	f.m.AddMember(f.room, newKey(t), "phone", store.Access{Kind: store.KindSSH})
 	msg, err := mac.ctrl.Recv()
 	if err != nil || msg.Type != proto.TypeKeys || len(msg.AuthorizedKeys) != 2 {
 		t.Fatalf("keys push: %+v %v", msg, err)
@@ -190,7 +192,7 @@ func TestWelcomeAndCallerKeys(t *testing.T) {
 		t.Fatal(err)
 	}
 	msg, err = mac.ctrl.Recv()
-	if err != nil || msg.Type != proto.TypeKeys || len(msg.AuthorizedKeys) != 4 { // 2 admins + gpu + cpu
+	if err != nil || msg.Type != proto.TypeKeys || len(msg.AuthorizedKeys) != 4 { // 2 devices + gpu + cpu
 		t.Fatalf("reachable push: %+v %v", msg, err)
 	}
 }
@@ -369,13 +371,13 @@ func TestRelayCountsBytes(t *testing.T) {
 	}
 }
 
-// Granting a node key admin or renaming it keeps its tunnel; dropping the
+// Granting a node key device access or renaming it keeps its tunnel; dropping the
 // node side asks it to leave.
 func TestUpdateMember(t *testing.T) {
 	f := newFixture(t)
 	n := connectNode(t, f.m, f.cpu)
 	waitOnline(t, f.m, f.room, 1)
-	if _, err := f.m.UpdateMember(f.room, "cpu", "cpu-1", store.Access{Node: true, Admin: true}); err != nil {
+	if _, err := f.m.UpdateMember(f.room, "cpu", "cpu-1", store.Access{Kind: store.KindSSH, Node: true}); err != nil {
 		t.Fatal(err)
 	}
 	msg, err := n.ctrl.Recv()
@@ -388,7 +390,7 @@ func TestUpdateMember(t *testing.T) {
 	if _, err := f.m.Resolve(f.admin, "tunn.sh+cpu-1"); err != nil {
 		t.Fatalf("resolve renamed: %v", err)
 	}
-	if _, err := f.m.UpdateMember(f.room, "cpu-1", "cpu-1", store.Access{Admin: true}); err != nil {
+	if _, err := f.m.UpdateMember(f.room, "cpu-1", "cpu-1", store.Access{Kind: store.KindSSH}); err != nil {
 		t.Fatal(err)
 	}
 	for {
@@ -402,9 +404,9 @@ func TestUpdateMember(t *testing.T) {
 	}
 }
 
-// A key already in the room — the admin's own key, typically — is upgraded to
+// A key already in the room — a device key, typically — is upgraded to
 // a node in place: same member, same name, admin kept.
-func TestEnrollExistingAdminBecomesNode(t *testing.T) {
+func TestEnrollExistingDeviceBecomesNode(t *testing.T) {
 	f := newFixture(t)
 	room, _, _ := f.m.Store.Room(f.room)
 	before, ok := room.MemberByKey(f.admin)
@@ -416,7 +418,7 @@ func TestEnrollExistingAdminBecomesNode(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	if !mem.Node || !mem.Admin || !mem.Reachable {
+	if !mem.Node || mem.Kind != store.KindSSH || !mem.Reachable {
 		t.Fatalf("enrolled admin: %+v", mem)
 	}
 	if mem.Name != before.Name || mem.Key != f.admin {
@@ -426,7 +428,7 @@ func TestEnrollExistingAdminBecomesNode(t *testing.T) {
 	if len(room.Members) != 4 {
 		t.Fatalf("enroll must not add a member: %+v", room.Members)
 	}
-	if r, m, ok, _ := f.m.Store.Lookup(f.admin); !ok || r.ID != f.room || !m.Node || !m.Admin {
+	if r, m, ok, _ := f.m.Store.Lookup(f.admin); !ok || r.ID != f.room || !m.Node || m.Kind != store.KindSSH {
 		t.Fatalf("stored member: room %s member %+v ok %v", r.ID, m, ok)
 	}
 }
@@ -450,7 +452,7 @@ func TestEnrollFreshKeyIsNodeOnly(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	if !mem.Node || !mem.Reachable || mem.Admin || mem.Device {
+	if !mem.Node || !mem.Reachable || mem.Kind != "" {
 		t.Fatalf("fresh enroll: %+v", mem)
 	}
 }

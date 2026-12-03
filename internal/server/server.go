@@ -1,12 +1,12 @@
-// Package server is the tunn.sh SSH service: the Wish admin TUI, the
+// Package server is the tunn.sh SSH service: the Wish room TUI, the
 // `connect` / `info` / `download` commands, the node subsystem, and the
 // `ssh -J` (direct-tcpip) blind relay. It also builds the relay.tunn.sh HTTP
 // server (internal/web) sharing the same mesh.
 //
-// Device keys (paired browsers and apps) may use the client surface of this
-// SSH front door — `info`, `resolve`, `punch`, `relay`, `signal`, `diag` and
-// `ssh -J` (direct-tcpip) — but not the admin TUI or the node and admin
-// commands.
+// Device keys may use the client surface of this SSH front door — the TUI,
+// `info`, `resolve`, `punch`, `relay`, `signal`, `diag` and `ssh -J`
+// (direct-tcpip) — but not the node and onboarding commands (connect,
+// download, ssh-config, skill, sync).
 package server
 
 import (
@@ -382,26 +382,24 @@ func (s *Server) refusedAtDoor(sess ssh.Session) (mem store.Member, ok, refused 
 	return mem, ok, false
 }
 
-// deviceCommands are the commands a paired device (a browser or an app) may
-// run: the client discovery and dial surface, plus help. The admin TUI and
-// the node and admin commands (connect, download, ssh-config, skill, sync)
-// are refused; `ssh -J` to a node is handleDirectTCPIP's.
-var deviceCommands = map[string]bool{
+// appCommands are the commands a paired app (the pairing link's client) may
+// run besides the TUI: the client discovery and dial surface, plus help. The
+// node and onboarding commands (connect, download, ssh-config, skill, sync)
+// are refused; an app may also open the TUI, and `ssh -J` to a node is
+// handleDirectTCPIP's. An ssh device (a key added from the TUI, kind "ssh") is
+// not limited here: it is the room owner's key, and it may also be a node.
+var appCommands = map[string]bool{
 	"info": true, "resolve": true, "punch": true, "relay": true, "signal": true, "diag": true,
 	"help": true, "--help": true, "-h": true,
 }
 
-// refusedDevice refuses a paired device's session that is not one of
-// deviceCommands, with exit code 1.
-func refusedDevice(sess ssh.Session, mem store.Member, args []string) bool {
-	if len(args) > 0 && deviceCommands[args[0]] {
+// refusedApp refuses a paired app's session that is not one of appCommands,
+// with exit code 1.
+func refusedApp(sess ssh.Session, mem store.Member, args []string) bool {
+	if len(args) == 0 || appCommands[args[0]] {
 		return false
 	}
-	what := "the admin TUI"
-	if len(args) > 0 {
-		what = fmt.Sprintf("%q", args[0])
-	}
-	fmt.Fprintf(sess.Stderr(), "tunn.sh: this key is a device (%s); it may not run %s (a device may run info, resolve, punch, relay, signal, diag, and ssh -J to a node)\n", mem.Name, what)
+	fmt.Fprintf(sess.Stderr(), "tunn.sh: this key is a paired app (%s); it may not run %q (an app may open the TUI, run info, resolve, punch, relay, signal, diag, and ssh -J to a node)\n", mem.Name, args[0])
 	_ = sess.Exit(1)
 	return true
 }
@@ -412,7 +410,7 @@ func (s *Server) handleSession(sess ssh.Session) {
 		return
 	}
 	args := sess.Command()
-	if ok && mem.Device && refusedDevice(sess, mem, args) {
+	if ok && mem.Kind == store.KindApp && refusedApp(sess, mem, args) {
 		return
 	}
 	if len(args) == 0 {
@@ -453,7 +451,7 @@ func (s *Server) handleSession(sess ssh.Session) {
 	_ = sess.Exit(code)
 }
 
-// shell opens the admin TUI, creating a room for a new key.
+// shell opens the room TUI, creating a room for a new key.
 func (s *Server) shell(sess ssh.Session) {
 	key := sessionKey(sess)
 	_, _, isPty := sess.Pty()
@@ -478,12 +476,12 @@ func (s *Server) shell(sess ssh.Session) {
 		log.Printf("room %s created by %s", room.ID, fingerprint(sess.PublicKey()))
 		mem = room.Members[0]
 	}
-	if !mem.Admin {
+	if mem.Kind == "" {
 		nl := "\n"
 		if isPty {
 			nl = "\r\n"
 		}
-		fmt.Fprintf(sess.Stderr(), "tunn.sh: this key is node %s, not an admin. Try: %s connect | sh  or  %s info%s",
+		fmt.Fprintf(sess.Stderr(), "tunn.sh: this key is node %s, not a device; only a device key manages the room. Try: %s connect | sh  or  %s info%s",
 			mem.Name, s.Public.SSH(), s.Public.SSH(), nl)
 		_ = sess.Exit(1)
 		return
@@ -502,9 +500,9 @@ func (s *Server) writeHelp(w io.Writer) {
 	fmt.Fprintln(w)
 	tw := tabwriter.NewWriter(w, 0, 0, 3, ' ', 0)
 	for _, l := range [][2]string{
-		{c, "admin TUI (creates a room for a new key)"},
+		{c, "the room TUI (creates a room for a new key)"},
 		{c + " connect [--foreground] [--shell '<cmd>'] | sh", "connect this machine as its authorized node"},
-		{c + " connect --code <code> | sh", "join with an invite code an admin minted in the TUI ([1] nodes → i)"},
+		{c + " connect --code <code> | sh", "join with an invite code minted in the TUI ([1] nodes → i)"},
 		{c + " ssh-config | sh", "install the ssh config block on this machine (once)"},
 		{c + " skill | sh", "install the agent skill for coding agents (once)"},
 		{c + " info [--json]", "the nodes you can reach: OS and commands to use"},
@@ -520,7 +518,7 @@ func (s *Server) writeHelp(w io.Writer) {
 	fmt.Fprintln(w, "`"+c+" ssh-config | sh` (`connect` installs it on a node). Coding agents read")
 	fmt.Fprintln(w, "the room's agent skill, installed with `"+c+" skill | sh` (`connect` too).")
 	fmt.Fprintln(w, "An agent reaches the room as the key of the machine it runs on, so its reach")
-	fmt.Fprintln(w, "is that member's access; enrol a node with a node-only key (not admin) to bound it.")
+	fmt.Fprintln(w, "is that member's access; enrol a node with a node-only key to bound it.")
 }
 
 // connectOpts are the flags of `ssh tunn.sh connect …`.
@@ -619,17 +617,17 @@ func (s *Server) cmdConnect(sess ssh.Session) int {
 		return 0
 	case opts.code != "":
 		// A code may be redeemed by an unknown key, or by a key already in
-		// the room as an admin (this grants it node access too). Enroll
+		// the room as a device (this grants it node access too). Enroll
 		// decides.
 		return s.cmdInvite(sess, key, opts)
 	}
-	// An unknown key without a code, or a key that is not a node (an
-	// admin-only key; devices are refused earlier): the plain denial.
+	// An unknown key without a code, or a key that is not a node (a
+	// device-only key; devices are refused earlier): the plain denial.
 	fmt.Fprint(sess, deniedScript(s.Public, key))
 	return 0
 }
 
-// cmdInvite waits for an admin to approve an invite code, then prints the
+// cmdInvite waits for the TUI to approve an invite code, then prints the
 // bootstrapper. The approving dialog enrolls the key (Mesh.Enroll), exactly
 // as the pairing dialog adds a device; here we only confirm it happened. The
 // wait is tied to the SSH session, so hanging up cancels the join.
@@ -658,13 +656,13 @@ func inviteReason(err error) string {
 	case errors.Is(err, pair.ErrInvalid):
 		return "this invite code is invalid, expired or already used"
 	case errors.Is(err, pair.ErrDenied):
-		return "the admin denied this machine"
+		return "the invite was denied"
 	case errors.Is(err, pair.ErrCanceled):
-		return "the admin closed the invite dialog"
+		return "the invite dialog was closed"
 	case errors.Is(err, store.ErrKeyTaken):
 		return "this machine's key already belongs to another room"
 	case errors.Is(err, context.Canceled):
-		return "the connection ended before the admin decided"
+		return "the connection ended before the invite was decided"
 	}
 	return err.Error()
 }

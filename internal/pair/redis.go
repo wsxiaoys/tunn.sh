@@ -14,7 +14,7 @@ import (
 	"tunn.sh/internal/store"
 )
 
-// redisLinks keeps links in a Redis shared by every edge, so the admin TUI
+// redisLinks keeps links in a Redis shared by every edge, so the TUI
 // that mints a link and the browser or machine that claims it may be on
 // different edges:
 //

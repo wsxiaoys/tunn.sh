@@ -18,7 +18,7 @@ import (
 
 func TestWriteInfo(t *testing.T) {
 	s := &Server{Public: ParsePublic("tunn.sh")}
-	admin := store.Member{Name: "admin", Key: "a", Access: store.Access{Admin: true}}
+	admin := store.Member{Name: "admin", Key: "a", Access: store.Access{Kind: store.KindSSH}}
 	tinybox := store.Member{Name: "tinybox", Key: "t", Access: store.Access{Node: true}}
 	mac := store.Member{Name: "mac", Key: "m", Access: store.Access{Node: true, Reachable: true}}
 	room := store.Room{ID: "hazy-gecko-59", Members: []store.Member{admin, tinybox, mac}}
@@ -52,7 +52,7 @@ mac   offline
 	b.Reset()
 	s.writeInfo(&b, room, mac, online)
 	want = "room hazy-gecko-59 · you are mac · nodes you can reach\n\n" +
-		"none: an admin can make nodes reachable by other nodes\n"
+		"none: a device in the room can make nodes reachable by other nodes\n"
 	if b.String() != want {
 		t.Errorf("unreachable info:\n%q", b.String())
 	}
@@ -62,7 +62,7 @@ mac   offline
 // + command, offline rows show offline + note.
 func TestWriteInfoNotes(t *testing.T) {
 	s := &Server{Public: ParsePublic("tunn.sh")}
-	admin := store.Member{Name: "admin", Key: "a", Access: store.Access{Admin: true}}
+	admin := store.Member{Name: "admin", Key: "a", Access: store.Access{Kind: store.KindSSH}}
 	gpu := store.Member{Name: "gpu-1", Key: "g", Access: store.Access{Node: true, Reachable: true}, Note: "gpu: training"}
 	mac := store.Member{Name: "mac", Key: "m", Access: store.Access{Node: true, Reachable: true}, Note: "laptop: light work"}
 	room := store.Room{ID: "hazy-gecko-59", Members: []store.Member{admin, gpu, mac}}
@@ -85,7 +85,7 @@ mac     offline       laptop: light work
 // the ssh command keeps its place on the node's line.
 func TestWriteInfoLongNoteWraps(t *testing.T) {
 	s := &Server{Public: ParsePublic("tunn.sh")}
-	admin := store.Member{Name: "admin", Key: "a", Access: store.Access{Admin: true}}
+	admin := store.Member{Name: "admin", Key: "a", Access: store.Access{Kind: store.KindSSH}}
 	tiny := store.Member{Name: "tinybox", Key: "t", Access: store.Access{Node: true, Reachable: true},
 		Note: "this is a remote computer california mostly used as a test box"}
 	room := store.Room{ID: "hazy-gecko-59", Members: []store.Member{admin, tiny}}
@@ -106,7 +106,7 @@ tinybox   linux/amd64   ssh tunn.sh+tinybox
 // A note up to store.MaxNote (240) is shown in full, wrapped under its node.
 func TestWriteInfoMaxLengthNote(t *testing.T) {
 	s := &Server{Public: ParsePublic("tunn.sh")}
-	admin := store.Member{Name: "admin", Key: "a", Access: store.Access{Admin: true}}
+	admin := store.Member{Name: "admin", Key: "a", Access: store.Access{Kind: store.KindSSH}}
 	note := strings.Repeat("x", store.MaxNote)
 	tiny := store.Member{Name: "tinybox", Key: "t", Access: store.Access{Node: true, Reachable: true}, Note: note}
 	room := store.Room{ID: "hazy-gecko-59", Members: []store.Member{admin, tiny}}
@@ -209,7 +209,7 @@ func TestCmdSSHConfig(t *testing.T) {
 // prints an empty list, never null.
 func TestWriteInfoJSON(t *testing.T) {
 	s := &Server{Public: ParsePublic("tunn.sh")}
-	admin := store.Member{Name: "admin", Key: "a", Access: store.Access{Admin: true}}
+	admin := store.Member{Name: "admin", Key: "a", Access: store.Access{Kind: store.KindSSH}}
 	tinybox := store.Member{Name: "tinybox", Key: "t", Access: store.Access{Node: true}}
 	mac := store.Member{Name: "mac", Key: "m", Access: store.Access{Node: true, Reachable: true}, Note: "laptop: light work"}
 	room := store.Room{ID: "hazy-gecko-59", Members: []store.Member{admin, tinybox, mac}}
@@ -223,7 +223,7 @@ func TestWriteInfoJSON(t *testing.T) {
 	if err := json.Unmarshal(b.Bytes(), &out); err != nil {
 		t.Fatalf("not JSON: %v\n%s", err, b.String())
 	}
-	if out.Room != "hazy-gecko-59" || out.Self != "admin" || !out.Admin {
+	if out.Room != "hazy-gecko-59" || out.Self != "admin" || !out.Manage {
 		t.Fatalf("header = %+v", out)
 	}
 	// mac sorts before tinybox; admin reaches every node.
@@ -242,7 +242,7 @@ func TestWriteInfoJSON(t *testing.T) {
 	if code := s.writeInfoJSON(&b, room, mac, online); code != 0 {
 		t.Fatalf("writeInfoJSON = %d", code)
 	}
-	if got := strings.TrimSpace(b.String()); got != `{"room":"hazy-gecko-59","self":"mac","admin":false,"nodes":[]}` {
+	if got := strings.TrimSpace(b.String()); got != `{"room":"hazy-gecko-59","self":"mac","manage":false,"nodes":[]}` {
 		t.Fatalf("empty list = %s", got)
 	}
 }
@@ -251,7 +251,7 @@ func TestWriteInfoJSON(t *testing.T) {
 // older node's info line is unchanged.
 func TestWriteInfoJSONOmitsEmptyNAT(t *testing.T) {
 	s := &Server{Public: ParsePublic("tunn.sh")}
-	admin := store.Member{Name: "admin", Key: "a", Access: store.Access{Admin: true}}
+	admin := store.Member{Name: "admin", Key: "a", Access: store.Access{Kind: store.KindSSH}}
 	tiny := store.Member{Name: "tinybox", Key: "t", Access: store.Access{Node: true, Reachable: true}}
 	room := store.Room{ID: "hazy-gecko-59", Members: []store.Member{admin, tiny}}
 	online := []mesh.NodeInfo{{Name: "tinybox", Key: "t", Platform: "linux/amd64"}}
@@ -269,7 +269,7 @@ func TestWriteInfoJSONOmitsEmptyNAT(t *testing.T) {
 // node's info line is unchanged and the caller falls back to its own default.
 func TestWriteInfoJSONOmitsEmptyUploads(t *testing.T) {
 	s := &Server{Public: ParsePublic("tunn.sh")}
-	admin := store.Member{Name: "admin", Key: "a", Access: store.Access{Admin: true}}
+	admin := store.Member{Name: "admin", Key: "a", Access: store.Access{Kind: store.KindSSH}}
 	tiny := store.Member{Name: "tinybox", Key: "t", Access: store.Access{Node: true, Reachable: true}}
 	room := store.Room{ID: "hazy-gecko-59", Members: []store.Member{admin, tiny}}
 	online := []mesh.NodeInfo{{Name: "tinybox", Key: "t", Platform: "linux/amd64"}}
@@ -287,7 +287,7 @@ func TestWriteInfoJSONOmitsEmptyUploads(t *testing.T) {
 // carries no multiplexer key and no stray JSON key.
 func TestWriteInfoJSONOmitsEmptyShell(t *testing.T) {
 	s := &Server{Public: ParsePublic("tunn.sh")}
-	admin := store.Member{Name: "admin", Key: "a", Access: store.Access{Admin: true}}
+	admin := store.Member{Name: "admin", Key: "a", Access: store.Access{Kind: store.KindSSH}}
 	tiny := store.Member{Name: "tinybox", Key: "t", Access: store.Access{Node: true, Reachable: true}}
 	room := store.Room{ID: "hazy-gecko-59", Members: []store.Member{admin, tiny}}
 	online := []mesh.NodeInfo{{Name: "tinybox", Key: "t", Platform: "linux/amd64"}}
@@ -305,7 +305,7 @@ func TestWriteInfoJSONOmitsEmptyShell(t *testing.T) {
 // it, the JSON never truncates it.
 func TestWriteInfoJSONFullNote(t *testing.T) {
 	s := &Server{Public: ParsePublic("tunn.sh")}
-	admin := store.Member{Name: "admin", Key: "a", Access: store.Access{Admin: true}}
+	admin := store.Member{Name: "admin", Key: "a", Access: store.Access{Kind: store.KindSSH}}
 	note := strings.Repeat("x", store.MaxNote)
 	tiny := store.Member{Name: "tinybox", Key: "t", Access: store.Access{Node: true, Reachable: true}, Note: note}
 	room := store.Room{ID: "hazy-gecko-59", Members: []store.Member{admin, tiny}}
@@ -354,7 +354,7 @@ func TestCmdInfoFlags(t *testing.T) {
 	if err := json.Unmarshal([]byte(strings.TrimSpace(sess.out.String())), &out); err != nil {
 		t.Fatalf("cmdInfo --json not JSON: %v\n%s", err, sess.out.String())
 	}
-	if out.Room != room.ID || out.Self == "" || !out.Admin || len(out.Nodes) != 1 {
+	if out.Room != room.ID || out.Self == "" || !out.Manage || len(out.Nodes) != 1 {
 		t.Fatalf("info --json = %+v", out)
 	}
 	n := out.Nodes[0]
@@ -382,7 +382,7 @@ func TestCmdInfoFlags(t *testing.T) {
 // column stays aligned with the online rows.
 func TestWriteInfoNetColumn(t *testing.T) {
 	s := &Server{Public: ParsePublic("tunn.sh")}
-	admin := store.Member{Name: "admin", Key: "a", Access: store.Access{Admin: true}}
+	admin := store.Member{Name: "admin", Key: "a", Access: store.Access{Kind: store.KindSSH}}
 	gpu := store.Member{Name: "gpu-1", Key: "g", Access: store.Access{Node: true, Reachable: true}, Note: "training box"}
 	macbook := store.Member{Name: "macbook", Key: "m", Access: store.Access{Node: true, Reachable: true}}
 	mini := store.Member{Name: "mini", Key: "x", Access: store.Access{Node: true, Reachable: true}, Note: "home server"}
@@ -412,7 +412,7 @@ mini      offline                                  home server
 // the column is omitted so no stray blank gap appears.
 func TestWriteInfoNetColumnOmitted(t *testing.T) {
 	s := &Server{Public: ParsePublic("tunn.sh")}
-	admin := store.Member{Name: "admin", Key: "a", Access: store.Access{Admin: true}}
+	admin := store.Member{Name: "admin", Key: "a", Access: store.Access{Kind: store.KindSSH}}
 	box := store.Member{Name: "box", Key: "b", Access: store.Access{Node: true, Reachable: true}}
 	room := store.Room{ID: "amber-fox-42", Members: []store.Member{admin, box}}
 
@@ -466,7 +466,7 @@ func TestFormatUptime(t *testing.T) {
 // uptime without a second lookup.
 func TestWriteInfoJSONRegionAndSince(t *testing.T) {
 	s := &Server{Public: ParsePublic("tunn.sh")}
-	admin := store.Member{Name: "admin", Key: "a", Access: store.Access{Admin: true}}
+	admin := store.Member{Name: "admin", Key: "a", Access: store.Access{Kind: store.KindSSH}}
 	tiny := store.Member{Name: "tinybox", Key: "t", Access: store.Access{Node: true, Reachable: true}}
 	mac := store.Member{Name: "mac", Key: "m", Access: store.Access{Node: true, Reachable: true}}
 	room := store.Room{ID: "hazy-gecko-59", Members: []store.Member{admin, tiny, mac}}

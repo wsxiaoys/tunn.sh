@@ -27,7 +27,7 @@ import (
 
 // innerServer is the embedded SSH server terminating callers' end-to-end
 // encrypted sessions. Only keys pushed by tunn.sh for this node may
-// authenticate (admins, plus the other nodes if this one is reachable).
+// authenticate (devices, plus the other nodes if this one is reachable).
 type innerServer struct {
 	hostKey ssh.Signer
 	// hostPriv is the raw ed25519 host key the signer wraps, kept so the

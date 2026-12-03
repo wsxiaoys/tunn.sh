@@ -334,7 +334,7 @@ func (m *Mesh) kickRevokedDevices() {
 	}
 	m.mu.Unlock()
 	for _, key := range keys {
-		if _, mem, ok, err := m.Store.Lookup(key); err == nil && (!ok || !mem.Device) {
+		if _, mem, ok, err := m.Store.Lookup(key); err == nil && (!ok || mem.Kind != store.KindApp) {
 			m.kickDevice(key)
 		}
 	}

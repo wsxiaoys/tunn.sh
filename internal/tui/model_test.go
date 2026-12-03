@@ -31,7 +31,7 @@ func newKey(t *testing.T, comment string) string {
 var (
 	nodeOnly  = store.Access{Node: true}
 	reachable = store.Access{Node: true, Reachable: true}
-	adminOnly = store.Access{Admin: true}
+	sshDevice = store.Access{Kind: store.KindSSH}
 )
 
 // newTestModel starts a room whose admin is called "admin".
@@ -182,7 +182,7 @@ func TestHelpShowsSSHConfigFirst(t *testing.T) {
 func TestTabsSeparateNodesAndDevices(t *testing.T) {
 	m, ms := newTestModel(t, 100, 30)
 	ms.AddMember(m.roomID, newKey(t, ""), "gpu", nodeOnly)
-	ms.AddMember(m.roomID, newKey(t, ""), "phone", adminOnly)
+	ms.AddMember(m.roomID, newKey(t, ""), "phone", sshDevice)
 	m.refresh()
 	nodes := plain(send(m, keyPress("1")))
 	if !strings.Contains(nodes, "gpu") || strings.Contains(nodes, "phone") || strings.Contains(nodes, "admin (you)") {
@@ -224,7 +224,7 @@ func TestAuthorizeNodeKey(t *testing.T) {
 		t.Fatalf("form still open: %q", m.formErr)
 	}
 	mem := member(t, ms, m.roomID, "box-1")
-	if !mem.Node || !mem.Reachable || mem.Admin {
+	if !mem.Node || !mem.Reachable || mem.Kind != "" {
 		t.Fatalf("box-1 = %+v", mem)
 	}
 	if v := plain(m); !strings.Contains(v, "authorized box-1 (node, reachable)") {
@@ -255,7 +255,7 @@ func TestAuthorizeSSHKey(t *testing.T) {
 		t.Fatalf("ssh-key form:\n%s", v)
 	}
 	m = send(m, tea.PasteMsg{Content: newKey(t, "me@phone")}, keyPress("tab"), keyPress("enter"))
-	if mem := member(t, ms, m.roomID, "phone"); !mem.Admin || mem.Node {
+	if mem := member(t, ms, m.roomID, "phone"); mem.Kind != store.KindSSH || mem.Node {
 		t.Fatalf("phone = %+v", mem)
 	}
 }
@@ -273,7 +273,7 @@ func TestOwnKeyAsNode(t *testing.T) {
 	if m.mode != modeNormal {
 		t.Fatalf("form error: %q", m.formErr)
 	}
-	if mem := member(t, ms, m.roomID, "admin"); !mem.Node || !mem.Admin {
+	if mem := member(t, ms, m.roomID, "admin"); !mem.Node || mem.Kind != store.KindSSH {
 		t.Fatalf("merged = %+v", mem)
 	}
 	if v := plain(m); !strings.Contains(v, "admin (you)") {
@@ -429,7 +429,7 @@ func TestRenameSelf(t *testing.T) {
 // Revoking in one tab only removes that side of a key used for both.
 func TestRevokeIsPerTab(t *testing.T) {
 	m, ms := newTestModel(t, 100, 30)
-	ms.AddMember(m.roomID, newKey(t, ""), "both", store.Access{Node: true, Admin: true})
+	ms.AddMember(m.roomID, newKey(t, ""), "both", store.Access{Kind: store.KindSSH, Node: true})
 	ms.AddMember(m.roomID, newKey(t, ""), "gpu", nodeOnly)
 	m.refresh()
 
@@ -438,7 +438,7 @@ func TestRevokeIsPerTab(t *testing.T) {
 		t.Fatalf("confirm:\n%s", v)
 	}
 	m = send(m, keyPress("y"))
-	if mem := member(t, ms, m.roomID, "both"); mem.Node || !mem.Admin {
+	if mem := member(t, ms, m.roomID, "both"); mem.Node || mem.Kind != store.KindSSH {
 		t.Fatalf("both after node revoke = %+v", mem)
 	}
 	m = send(m, keyPress("d"), keyPress("n")) // cancel on gpu
@@ -457,9 +457,9 @@ func TestRevokeIsPerTab(t *testing.T) {
 	if _, ok := room.Member("both"); ok {
 		t.Fatalf("both should be gone: %+v", room.Members)
 	}
-	// The last admin can't be revoked.
+	// The last device can't be revoked.
 	m = send(m, keyPress("d"), keyPress("y"))
-	if !strings.Contains(m.flash, "last admin") {
+	if !strings.Contains(m.flash, "last device") {
 		t.Errorf("flash = %q", m.flash)
 	}
 }
@@ -607,13 +607,13 @@ func TestDetailBlockStaysPut(t *testing.T) {
 // body and re-centering the whole frame when it is selected.
 func TestLongKeyKeepsLayoutStable(t *testing.T) {
 	m, ms := newTestModel(t, 100, 30)
-	ms.AddMember(m.roomID, newKey(t, ""), "short", adminOnly)
+	ms.AddMember(m.roomID, newKey(t, ""), "short", sshDevice)
 	rsaKey, err := rsa.GenerateKey(rand.Reader, 4096)
 	if err != nil {
 		t.Fatal(err)
 	}
 	pk, _ := gossh.NewPublicKey(&rsaKey.PublicKey)
-	ms.AddMember(m.roomID, store.KeyString(pk)+" me@rsa", "long-key", adminOnly)
+	ms.AddMember(m.roomID, store.KeyString(pk)+" me@rsa", "long-key", sshDevice)
 	m.refresh()
 	m = send(m, keyPress("2"))
 
@@ -681,7 +681,7 @@ func TestPreview(t *testing.T) {
 	fmt.Println(empty.render())
 	ms.AddMember(m.roomID, newKey(t, ""), "macbook", nodeOnly)
 	ms.AddMember(m.roomID, newKey(t, ""), "gpu-1", reachable)
-	ms.AddMember(m.roomID, newKey(t, ""), "phone", adminOnly)
+	ms.AddMember(m.roomID, newKey(t, ""), "phone", sshDevice)
 	m.refresh()
 	ms.AddDevice(m.roomID, newKey(t, ""), "chrome-macos")
 	m.refresh()
@@ -747,7 +747,7 @@ func TestPairBrowser(t *testing.T) {
 	if got := <-result; got != "chrome-macos" {
 		t.Fatalf("browser got %q", got)
 	}
-	if mem := member(t, ms, m.roomID, "chrome-macos"); !mem.Device {
+	if mem := member(t, ms, m.roomID, "chrome-macos"); mem.Kind != store.KindApp {
 		t.Fatalf("device = %+v", mem)
 	}
 	mv := m
@@ -845,7 +845,7 @@ func TestInviteNode(t *testing.T) {
 	if name == "" || strings.HasPrefix(name, "this ") {
 		t.Fatalf("machine got %q", name)
 	}
-	if mem := member(t, ms, m.roomID, name); !mem.Node || !mem.Reachable || mem.Admin || mem.Device {
+	if mem := member(t, ms, m.roomID, name); !mem.Node || !mem.Reachable || mem.Kind != "" {
 		t.Fatalf("enrolled = %+v", mem)
 	}
 	if m.tab != tabNodes || m.mode != modeNormal {
@@ -899,7 +899,7 @@ func TestInviteWithoutWeb(t *testing.T) {
 // time — never "never" (the bug this fixes).
 func TestLastSeenSSHKey(t *testing.T) {
 	m, ms := newTestModel(t, 100, 40)
-	ms.AddMember(m.roomID, newKey(t, ""), "phone", adminOnly)
+	ms.AddMember(m.roomID, newKey(t, ""), "phone", sshDevice)
 	m.refresh()
 	phone := member(t, ms, m.roomID, "phone")
 

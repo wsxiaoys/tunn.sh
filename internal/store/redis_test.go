@@ -56,7 +56,7 @@ func TestRedisRoomLifecycle(t *testing.T) {
 		t.Fatal(err)
 	}
 	r, m, _, _ := s.Lookup(admin)
-	if r.ID != room.ID || !m.Admin || m.Node || m.Name != "workstation-a" {
+	if r.ID != room.ID || m.Kind != KindSSH || m.Node || m.Name != "workstation-a" {
 		t.Fatalf("creator: %+v", m)
 	}
 	if _, err := s.CreateRoom(admin); !errors.Is(err, ErrRoomCreated) {
@@ -101,12 +101,12 @@ func TestRedisRoomLifecycle(t *testing.T) {
 
 	s2 := openRedis(t, mr)
 	r, m, ok, _ := s2.Lookup(box)
-	if !ok || r.ID != room.ID || m.Name != "box-1" || !m.Node || !m.Reachable || m.Admin {
+	if !ok || r.ID != room.ID || m.Name != "box-1" || !m.Node || !m.Reachable || m.Kind != "" {
 		t.Fatalf("reload lookup: %v %+v %+v", ok, r, m)
 	}
 
-	if _, err := s2.RemoveMember(room.ID, "workstation-a"); !errors.Is(err, ErrLastAdmin) {
-		t.Fatalf("removing last admin: %v", err)
+	if _, err := s2.RemoveMember(room.ID, "workstation-a"); !errors.Is(err, ErrLastDevice) {
+		t.Fatalf("removing last device: %v", err)
 	}
 	if _, err := s2.RemoveMember(room.ID, "nope"); !errors.Is(err, ErrNoMember) {
 		t.Fatalf("removing missing member: %v", err)
@@ -172,7 +172,7 @@ func TestRedisDevices(t *testing.T) {
 	room, _ := s.CreateRoom(newKey(t))
 	dk := newKey(t)
 	m, err := s.AddDevice(room.ID, dk, "Chrome macOS")
-	if err != nil || m.Name != "chrome-macos" || !m.Device || m.Node || m.Admin || m.Label() != "device" {
+	if err != nil || m.Name != "chrome-macos" || m.Kind != KindApp || m.Node || m.Label() != "app" {
 		t.Fatalf("add device: %+v %v", m, err)
 	}
 	if again, err := s.AddDevice(room.ID, dk, "x"); err != nil || again.Name != "chrome-macos" {
@@ -190,20 +190,20 @@ func TestRedisDevices(t *testing.T) {
 		t.Fatalf("device of another room: %v", err)
 	}
 	if _, err := s.AddDevice(room.ID, room.Members[0].Key, "x"); !errors.Is(err, ErrKeyTaken) {
-		t.Fatalf("admin as device: %v", err)
+		t.Fatalf("a non-app key as a device: %v", err)
 	}
-	if m, _ := s.UpdateMember(room.ID, "chrome-macos", "laptop-chrome", Access{Device: true, Admin: true, Node: true}); m.Admin || m.Node || !m.Device {
+	if m, _ := s.UpdateMember(room.ID, "chrome-macos", "laptop-chrome", Access{Kind: KindApp, Node: true}); m.Kind != KindApp || m.Node {
 		t.Fatalf("update: %+v", m)
 	}
 	r, _, _ := s.Room(room.ID)
-	if len(r.Devices()) != 3 || len(r.Nodes()) != 0 || len(r.AdminKeys()) != 1 {
+	if len(r.Devices()) != 4 || len(r.Nodes()) != 0 || len(r.DeviceKeys()) != 4 {
 		t.Fatalf("room: %+v", r)
 	}
 	s2 := openRedis(t, mr)
 	if len(s2.Warnings()) != 0 {
 		t.Fatalf("warnings: %v", s2.Warnings())
 	}
-	if _, m, ok, _ := s2.Lookup(dk); !ok || !m.Device || m.Name != "laptop-chrome" {
+	if _, m, ok, _ := s2.Lookup(dk); !ok || m.Kind != KindApp || m.Name != "laptop-chrome" {
 		t.Fatalf("reloaded: %+v", m)
 	}
 }

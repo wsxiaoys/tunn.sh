@@ -58,8 +58,10 @@ func KeyComment(line string) string {
 }
 
 // DeriveName picks a name from the key comment, else "node-<hex>" /
-// "admin-<hex>" from the key. It is called once when the key is added; the
-// name never changes on its own afterwards.
+// "admin-<hex>" from the key. The prefix is only a name, not a privilege: the
+// "admin-" branch fires for any key that is not a node (a device). It is
+// called once when the key is added; the name never changes on its own
+// afterwards.
 func DeriveName(keyComment, key string, node bool) string {
 	if n := NormalizeName(keyComment); n != "" {
 		return n

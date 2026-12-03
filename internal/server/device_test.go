@@ -74,7 +74,7 @@ func (d *deviceServer) pair(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	if !mem.Device || mem.Admin || mem.Node {
+	if mem.Kind != store.KindApp || mem.Node {
 		t.Fatalf("paired member = %+v; want a device", mem)
 	}
 }
@@ -143,9 +143,8 @@ func (d *deviceServer) run(t *testing.T, c *gossh.Client, cmd string) (string, s
 	return out.String(), errb.String(), code
 }
 
-// A paired device (a browser or an app) may use the client surface of the SSH
-// front door — the discovery and dial commands — but not the admin TUI or the
-// node and admin commands.
+// A paired app may use the client surface of the SSH front door — the TUI and
+// the discovery and dial commands — but not the node and onboarding commands.
 func TestDeviceCommands(t *testing.T) {
 	d := newDeviceServer(t)
 	c := d.client(t)
@@ -158,7 +157,7 @@ func TestDeviceCommands(t *testing.T) {
 	if err := json.Unmarshal([]byte(strings.TrimSpace(out)), &info); err != nil {
 		t.Fatalf("info --json not JSON: %v\n%s", err, out)
 	}
-	if info.Room != d.room || info.Admin || len(info.Nodes) != 1 || info.Nodes[0].Name != "gpu" || !info.Nodes[0].Online {
+	if info.Room != d.room || !info.Manage || len(info.Nodes) != 1 || info.Nodes[0].Name != "gpu" || !info.Nodes[0].Online {
 		t.Fatalf("info --json = %+v", info)
 	}
 	if out, stderr, code := d.run(t, c, "resolve gpu"); code != 0 || !strings.Contains(out, `"gpu"`) {
@@ -183,9 +182,13 @@ func TestDeviceCommands(t *testing.T) {
 		t.Errorf("signal = %d, %q", code, stderr)
 	}
 
-	for _, cmd := range []string{"", "connect", "download linux/amd64", "ssh-config", "skill", "sync linux/amd64"} {
+	// A device may open the TUI: over a non-pty shell it prints the help.
+	if out, stderr, code := d.run(t, c, ""); code != 0 || !strings.Contains(out, "tunn.sh") {
+		t.Errorf("device TUI = %d, %q, stderr %q; want the TUI (help over a non-pty shell)", code, out, stderr)
+	}
+	for _, cmd := range []string{"connect", "download linux/amd64", "ssh-config", "skill", "sync linux/amd64"} {
 		out, stderr, code := d.run(t, c, cmd)
-		if code != 1 || out != "" || !strings.Contains(stderr, "this key is a device (app-ios); it may not run") {
+		if code != 1 || out != "" || !strings.Contains(stderr, "this key is a paired app (app-ios); it may not run") {
 			t.Errorf("%q = %d, stdout %q, stderr %q; want refused", cmd, code, out, stderr)
 		}
 	}

@@ -51,7 +51,7 @@ func TestCallerSessionsRecheckOnRoomChange(t *testing.T) {
 		{"gpu", gpu, store.Access{Node: true, Reachable: true}},
 		{"peer", peer, store.Access{Node: true}},
 		{"watcher", watcher, store.Access{Node: true}},
-		{"ops", ops, store.Access{Admin: true}},
+		{"ops", ops, store.Access{Kind: store.KindSSH}},
 	} {
 		if _, err := st.AddMember(room.ID, mem.key, mem.name, mem.a); err != nil {
 			t.Fatal(err)

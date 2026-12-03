@@ -362,7 +362,7 @@ func (s *Redis) Room(id string) (Room, bool, error) {
 // errRoomIDTaken asks CreateRoom to pick another random id.
 var errRoomIDTaken = errors.New("room id taken")
 
-// CreateRoom creates a new room with keyLine as its first admin, named
+// CreateRoom creates a new room with keyLine as its first device, named
 // after the key comment if there is one.
 func (s *Redis) CreateRoom(keyLine string) (Room, error) {
 	key, err := NormalizeKey(keyLine)
@@ -388,7 +388,7 @@ func (s *Redis) CreateRoom(keyLine string) (Room, error) {
 			}
 			now := time.Now().UTC()
 			r = &Room{ID: id, Created: now, Members: []Member{{
-				Name: name, Key: key, Access: Access{Admin: true}, Added: now,
+				Name: name, Key: key, Access: Access{Kind: KindSSH}, Added: now,
 			}}}
 			return s.commitRoom(ctx, tx, r, []string{key}, nil)
 		}, redisKeyKey(key), redisRoomKey(id))
@@ -446,9 +446,9 @@ func (s *Redis) AddMember(roomID, keyLine, name string, a Access) (Member, error
 	return m, nil
 }
 
-// AddDevice authorizes a paired browser's key as a device, named after label
-// (e.g. "chrome-macos"), made unique in the room. A key that is already a
-// device of this room is returned as is.
+// AddDevice authorizes a paired app's key as an app device, named after
+// label (e.g. "chrome-macos"), made unique in the room. A key that is already
+// an app of this room is returned as is.
 func (s *Redis) AddDevice(roomID, keyLine, label string) (Member, error) {
 	key, err := NormalizeKey(keyLine)
 	if err != nil {
@@ -469,13 +469,13 @@ func (s *Redis) AddDevice(roomID, keyLine, label string) (Member, error) {
 		if owner, err := keyRoom(ctx, tx, key); err != nil {
 			return err
 		} else if owner != "" {
-			if old, ok := r.MemberByKey(key); ok && owner == roomID && old.Device {
+			if old, ok := r.MemberByKey(key); ok && owner == roomID && old.Kind == KindApp {
 				m = old
 				return nil
 			}
 			return ErrKeyTaken
 		}
-		m = Member{Name: uniqueName(*r, base, ""), Key: key, Access: Access{Device: true}, Added: time.Now().UTC()}
+		m = Member{Name: uniqueName(*r, base, ""), Key: key, Access: Access{Kind: KindApp}, Added: time.Now().UTC()}
 		r.Members = append(r.Members, m)
 		return s.commitRoom(ctx, tx, r, []string{key}, nil)
 	}, redisRoomKey(roomID), redisKeyKey(key))
@@ -485,9 +485,9 @@ func (s *Redis) AddDevice(roomID, keyLine, label string) (Member, error) {
 	return m, nil
 }
 
-// UpdateMember renames a member and sets its access. A member with neither
-// node nor admin is refused (use RemoveMember); the room must keep at least
-// one admin. A changed name is no longer automatic.
+// UpdateMember renames a member and sets its access. A member that is neither
+// a node nor a device is refused (use RemoveMember); the room must keep at
+// least one device. A changed name is no longer automatic.
 func (s *Redis) UpdateMember(roomID, name, newName string, a Access) (Member, error) {
 	if !ValidName(newName) {
 		return Member{}, ErrBadName
@@ -504,23 +504,23 @@ func (s *Redis) UpdateMember(roomID, name, newName string, a Access) (Member, er
 		if err != nil {
 			return err
 		}
-		idx, admins := -1, 0
+		idx, devices := -1, 0
 		for i, m := range r.Members {
 			if m.Name == name {
 				idx = i
 			} else if m.Name == newName {
 				return ErrNameTaken
 			}
-			if m.Admin {
-				admins++
+			if m.Kind != "" {
+				devices++
 			}
 		}
 		if idx < 0 {
 			return ErrNoMember
 		}
 		old := r.Members[idx]
-		if old.Admin && !a.Admin && admins == 1 {
-			return ErrLastAdmin
+		if old.Kind != "" && a.Kind == "" && devices == 1 {
+			return ErrLastDevice
 		}
 		m = old
 		if newName != old.Name {
@@ -562,7 +562,7 @@ func (s *Redis) SetNote(roomID, name, note string) (Member, error) {
 	return m, nil
 }
 
-// RemoveMember revokes the member called name. The last admin cannot be
+// RemoveMember revokes the member called name. The last device cannot be
 // removed (close the room instead).
 func (s *Redis) RemoveMember(roomID, name string) (Member, error) {
 	ctx, cancel := redisCtx()
@@ -573,21 +573,21 @@ func (s *Redis) RemoveMember(roomID, name string) (Member, error) {
 		if err != nil {
 			return err
 		}
-		idx, admins := -1, 0
+		idx, devices := -1, 0
 		for i, m := range r.Members {
 			if m.Name == name {
 				idx = i
 			}
-			if m.Admin {
-				admins++
+			if m.Kind != "" {
+				devices++
 			}
 		}
 		if idx < 0 {
 			return ErrNoMember
 		}
 		m = r.Members[idx]
-		if m.Admin && admins == 1 {
-			return ErrLastAdmin
+		if m.Kind != "" && devices == 1 {
+			return ErrLastDevice
 		}
 		r.Members = slices.Delete(r.Members, idx, idx+1)
 		return s.commitRoom(ctx, tx, r, nil, []string{m.Key})

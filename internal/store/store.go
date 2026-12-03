@@ -1,9 +1,11 @@
 // Package store persists rooms and their authorized public keys.
 //
 // Invariants: one public key belongs to at most one room. Within a room a key
-// may be a node (a machine running `connect`, optionally reachable by other
-// nodes) and, independently, an admin; or it is a device (a paired browser),
-// which is neither. Member names are unique within a room and are the nodes'
+// is a device (kind "ssh", a key added from the TUI, or "app", a paired app
+// — the pairing link's client), which manages the room and reaches every
+// node; or a node (a machine running `connect`, optionally reachable by other
+// nodes), which reaches only the nodes marked reachable; or both. Member
+// names are unique within a room and are the nodes'
 // addresses (`ssh -J tunn.sh <name>`).
 package store
 
@@ -32,8 +34,8 @@ var (
 	ErrKeyTaken    = errors.New("key already belongs to a room")
 	ErrNameTaken   = errors.New("name already used in this room")
 	ErrBadName     = errors.New("name must be 1-32 chars of a-z 0-9 -, not starting or ending with -")
-	ErrNoAccess    = errors.New("a key must be a node, an admin, both, or a device")
-	ErrLastAdmin   = errors.New("cannot remove the room's last admin key")
+	ErrNoAccess    = errors.New("a key must be a node, a device (ssh or app), or both")
+	ErrLastDevice  = errors.New("cannot remove the room's last device key")
 	ErrRoomCreated = errors.New("key already has a room")
 	// ErrUnavailable is what Lookup and Room wrap when the store could not
 	// be read (Redis down): not an answer about the key or the room. Its
@@ -41,28 +43,40 @@ var (
 	ErrUnavailable = errors.New("the room directory is unavailable; try again shortly")
 )
 
-// Access is what a key may do in its room. Node and Admin are independent;
-// Reachable only means something for nodes. Device excludes the other three:
-// a paired device (a browser or an app, enrolled by the pairing QR code or
-// link) reaches every node — through relay.tunn.sh, or through the SSH front
-// door's client commands and ssh -J — but can't manage the room or run as a
-// node.
+// Device kinds: Kind names the device a key is. KindSSH is a key added from
+// the TUI; KindApp is a paired app (the pairing link's client, e.g. the web
+// client). A node-only key has none.
+const (
+	KindSSH = "ssh"
+	KindApp = "app"
+)
+
+// Access is what a key may do in its room. Kind names the device ("ssh" or
+// "app"); a node-only key has none. A device manages the room and reaches
+// every node — through relay.tunn.sh, or through the SSH front door's client
+// commands and ssh -J. Node and Reachable only mean something for a key that
+// runs `connect`; an app is not a machine, so it is never a node nor
+// reachable.
 type Access struct {
-	Node      bool `json:"node,omitempty"`      // runs `connect`
-	Reachable bool `json:"reachable,omitempty"` // other nodes may ssh -J into it
-	Admin     bool `json:"admin,omitempty"`     // manages the room, reaches every node
-	Device    bool `json:"device,omitempty"`    // a paired device (browser or app)
+	Kind      string `json:"kind,omitempty"`      // "ssh" (a TUI ssh key) or "app" (a paired app); "" for a node-only key
+	Node      bool   `json:"node,omitempty"`      // runs `connect`
+	Reachable bool   `json:"reachable,omitempty"` // other nodes may ssh -J into it
 }
 
-// valid normalizes a and reports whether it grants anything.
+// valid normalizes a and reports whether it grants anything. An app is never a
+// node nor reachable; an unknown kind grants nothing.
 func (a Access) valid() (Access, bool) {
-	if a.Device {
-		return Access{Device: true}, true
+	switch a.Kind {
+	case KindApp:
+		return Access{Kind: KindApp}, true
+	case KindSSH, "":
+	default:
+		return Access{}, false
 	}
 	if !a.Node {
 		a.Reachable = false
 	}
-	return a, a.Node || a.Admin
+	return a, a.Kind != "" || a.Node
 }
 
 // MaxNote is the longest node note, in runes.
@@ -94,20 +108,18 @@ func NormalizeNote(s string) string {
 	return s
 }
 
-// Label describes the member's access, e.g. "node", "node, reachable, admin".
+// Label describes the member's access, e.g. "node", "node, reachable", or
+// "ssh, node" for a key that is both a device and a node.
 func (m Member) Label() string {
-	if m.Device {
-		return "device"
-	}
 	var parts []string
+	if m.Kind != "" {
+		parts = append(parts, m.Kind)
+	}
 	if m.Node {
 		parts = append(parts, "node")
 		if m.Reachable {
 			parts = append(parts, "reachable")
 		}
-	}
-	if m.Admin {
-		parts = append(parts, "admin")
 	}
 	return strings.Join(parts, ", ")
 }
@@ -151,22 +163,23 @@ func (r Room) MemberByKey(key string) (Member, bool) {
 	return Member{}, false
 }
 
-// AdminKeys returns the keys of the room's admins.
-func (r Room) AdminKeys() []string {
+// DeviceKeys returns the keys of the room's devices: the members that may
+// manage it.
+func (r Room) DeviceKeys() []string {
 	var out []string
 	for _, m := range r.Members {
-		if m.Admin {
+		if m.Kind != "" {
 			out = append(out, m.Key)
 		}
 	}
 	return out
 }
 
-// Devices returns the room's paired browsers, sorted by name.
+// Devices returns the room's devices, sorted by name.
 func (r Room) Devices() []Member {
 	var out []Member
 	for _, m := range r.Members {
-		if m.Device {
+		if m.Kind != "" {
 			out = append(out, m)
 		}
 	}
@@ -207,7 +220,7 @@ type Store interface {
 	SetNote(roomID, name, note string) (Member, error)
 	RemoveMember(roomID, name string) (Member, error)
 	CloseRoom(roomID string) (Room, error)
-	// Warnings found while loading (skipped members, admin-less rooms).
+	// Warnings found while loading (skipped members, device-less rooms).
 	Warnings() []string
 }
 
@@ -260,7 +273,7 @@ func Open(dir string) (Store, error) {
 			a, ok := m.Access.valid()
 			if !ok {
 				s.warnings = append(s.warnings, fmt.Sprintf(
-					"%s: skipping member %q: neither node nor admin (old format?); re-authorize its key in the TUI",
+					"%s: skipping member %q: neither node nor device (old format?); re-authorize its key in the TUI",
 					filepath.Base(path), m.Name))
 				continue
 			}
@@ -276,9 +289,9 @@ func Open(dir string) (Store, error) {
 			members = append(members, m)
 		}
 		r.Members = members
-		if len(r.AdminKeys()) == 0 {
+		if len(r.DeviceKeys()) == 0 {
 			s.warnings = append(s.warnings, fmt.Sprintf(
-				"%s: room has no admin; nobody can manage it (delete the file to free its keys)", filepath.Base(path)))
+				"%s: room has no device; nobody can manage it (delete the file to free its keys)", filepath.Base(path)))
 		}
 		s.rooms[r.ID] = &r
 	}
@@ -331,7 +344,7 @@ func (s *Local) Room(id string) (Room, bool, error) {
 	return r.clone(), true, nil
 }
 
-// CreateRoom creates a new room with keyLine as its first admin, named
+// CreateRoom creates a new room with keyLine as its first device, named
 // after the key comment if there is one.
 func (s *Local) CreateRoom(keyLine string) (Room, error) {
 	key, err := NormalizeKey(keyLine)
@@ -353,7 +366,7 @@ func (s *Local) CreateRoom(keyLine string) (Room, error) {
 	now := time.Now().UTC()
 	name := DeriveName(KeyComment(keyLine), key, false)
 	r := &Room{ID: id, Created: now, Members: []Member{{
-		Name: name, Key: key, Access: Access{Admin: true}, Added: now,
+		Name: name, Key: key, Access: Access{Kind: KindSSH}, Added: now,
 	}}}
 	s.rooms[id] = r
 	s.byKey[key] = id
@@ -406,9 +419,9 @@ func (s *Local) AddMember(roomID, keyLine, name string, a Access) (Member, error
 	return m, nil
 }
 
-// AddDevice authorizes a paired browser's key as a device, named after label
-// (e.g. "chrome-macos"), made unique in the room. A key that is already a
-// device of this room is returned as is.
+// AddDevice authorizes a paired app's key as an app device, named after
+// label (e.g. "chrome-macos"), made unique in the room. A key that is already
+// an app of this room is returned as is.
 func (s *Local) AddDevice(roomID, keyLine, label string) (Member, error) {
 	key, err := NormalizeKey(keyLine)
 	if err != nil {
@@ -426,12 +439,12 @@ func (s *Local) AddDevice(roomID, keyLine, label string) (Member, error) {
 		return Member{}, ErrNoRoom
 	}
 	if id, taken := s.byKey[key]; taken {
-		if m, ok := r.MemberByKey(key); ok && id == roomID && m.Device {
+		if m, ok := r.MemberByKey(key); ok && id == roomID && m.Kind == KindApp {
 			return m, nil
 		}
 		return Member{}, ErrKeyTaken
 	}
-	m := Member{Name: uniqueName(*r, base, ""), Key: key, Access: Access{Device: true}, Added: time.Now().UTC()}
+	m := Member{Name: uniqueName(*r, base, ""), Key: key, Access: Access{Kind: KindApp}, Added: time.Now().UTC()}
 	r.Members = append(r.Members, m)
 	s.byKey[key] = roomID
 	if err := s.saveLocked(r); err != nil {
@@ -442,9 +455,9 @@ func (s *Local) AddDevice(roomID, keyLine, label string) (Member, error) {
 	return m, nil
 }
 
-// UpdateMember renames a member and sets its access. A member with neither
-// node nor admin is refused (use RemoveMember); the room must keep at least
-// one admin. A changed name is no longer automatic.
+// UpdateMember renames a member and sets its access. A member that is neither
+// a node nor a device is refused (use RemoveMember); the room must keep at
+// least one device. A changed name is no longer automatic.
 func (s *Local) UpdateMember(roomID, name, newName string, a Access) (Member, error) {
 	if !ValidName(newName) {
 		return Member{}, ErrBadName
@@ -460,23 +473,23 @@ func (s *Local) UpdateMember(roomID, name, newName string, a Access) (Member, er
 	if !ok {
 		return Member{}, ErrNoRoom
 	}
-	idx, admins := -1, 0
+	idx, devices := -1, 0
 	for i, m := range r.Members {
 		if m.Name == name {
 			idx = i
 		} else if m.Name == newName {
 			return Member{}, ErrNameTaken
 		}
-		if m.Admin {
-			admins++
+		if m.Kind != "" {
+			devices++
 		}
 	}
 	if idx < 0 {
 		return Member{}, ErrNoMember
 	}
 	old := r.Members[idx]
-	if old.Admin && !a.Admin && admins == 1 {
-		return Member{}, ErrLastAdmin
+	if old.Kind != "" && a.Kind == "" && devices == 1 {
+		return Member{}, ErrLastDevice
 	}
 	m := old
 	if newName != old.Name {
@@ -515,7 +528,7 @@ func (s *Local) SetNote(roomID, name, note string) (Member, error) {
 	return m, nil
 }
 
-// RemoveMember revokes the member called name. The last admin cannot be
+// RemoveMember revokes the member called name. The last device cannot be
 // removed (close the room instead).
 func (s *Local) RemoveMember(roomID, name string) (Member, error) {
 	s.mu.Lock()
@@ -524,21 +537,21 @@ func (s *Local) RemoveMember(roomID, name string) (Member, error) {
 	if !ok {
 		return Member{}, ErrNoRoom
 	}
-	idx, admins := -1, 0
+	idx, devices := -1, 0
 	for i, m := range r.Members {
 		if m.Name == name {
 			idx = i
 		}
-		if m.Admin {
-			admins++
+		if m.Kind != "" {
+			devices++
 		}
 	}
 	if idx < 0 {
 		return Member{}, ErrNoMember
 	}
 	m := r.Members[idx]
-	if m.Admin && admins == 1 {
-		return Member{}, ErrLastAdmin
+	if m.Kind != "" && devices == 1 {
+		return Member{}, ErrLastDevice
 	}
 	old := r.Members
 	r.Members = slices.Delete(slices.Clone(old), idx, idx+1)

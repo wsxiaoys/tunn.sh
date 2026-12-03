@@ -24,7 +24,7 @@ const noteColW = 30
 const noteBlockW = 74
 
 // cmdInfo prints room info: the nodes the caller can reach (every node for
-// admins), their status and labels. With --json it prints the same data as one
+// devices), their status and labels. With --json it prints the same data as one
 // JSON object on stdout instead of the aligned plain-text table, for the
 // Flutter client and other programmatic callers.
 func (s *Server) cmdInfo(sess ssh.Session, args []string) int {
@@ -64,10 +64,10 @@ func (s *Server) cmdInfo(sess ssh.Session, args []string) int {
 // caller with no reachable node prints an empty list — so the caller always
 // parses an array.
 type infoOutput struct {
-	Room  string     `json:"room"`
-	Self  string     `json:"self"`
-	Admin bool       `json:"admin"`
-	Nodes []infoNode `json:"nodes"`
+	Room   string     `json:"room"`
+	Self   string     `json:"self"`
+	Manage bool       `json:"manage"`
+	Nodes  []infoNode `json:"nodes"`
 }
 
 // infoNode is one reachable node: its name and note always; its platform and
@@ -114,7 +114,7 @@ func (s *Server) writeInfoJSON(w io.Writer, room store.Room, me store.Member, on
 		on[n.Key] = n
 	}
 	nodes := mesh.Reachable(room, me)
-	out := infoOutput{Room: room.ID, Self: me.Name, Admin: me.Admin, Nodes: make([]infoNode, 0, len(nodes))}
+	out := infoOutput{Room: room.ID, Self: me.Name, Manage: me.Kind != "", Nodes: make([]infoNode, 0, len(nodes))}
 	for _, m := range nodes {
 		n := infoNode{Name: m.Name, Note: store.NormalizeNote(m.Note), Reachable: m.Reachable}
 		if node, ok := on[m.Key]; ok {
@@ -160,19 +160,19 @@ func (s *Server) writeInfo(w io.Writer, room store.Room, me store.Member, online
 		}
 	}
 	if len(nodes) == 0 {
-		if me.Admin {
+		if me.Kind != "" {
 			fmt.Fprintf(w, "room %s · you are %s\n\n", room.ID, me.Name)
 			fmt.Fprintln(w, "no nodes yet: press i in `ssh "+jump+"` for an invite code, or add a key there,")
 			fmt.Fprintln(w, "then run `ssh "+jump+" connect | sh` on the machine")
 		} else {
 			fmt.Fprintf(w, "room %s · you are %s · nodes you can reach\n\n", room.ID, me.Name)
-			fmt.Fprintln(w, "none: an admin can make nodes reachable by other nodes")
+			fmt.Fprintln(w, "none: a device in the room can make nodes reachable by other nodes")
 		}
 		return
 	}
 	// The online/total count makes the header a one-glance health summary of
 	// the whole room; it is omitted only when there is no node to count.
-	if me.Admin {
+	if me.Kind != "" {
 		fmt.Fprintf(w, "room %s · you are %s (%d/%d online)\n\n", room.ID, me.Name, onCount, len(nodes))
 	} else {
 		fmt.Fprintf(w, "room %s · you are %s · nodes you can reach (%d/%d online)\n\n", room.ID, me.Name, onCount, len(nodes))

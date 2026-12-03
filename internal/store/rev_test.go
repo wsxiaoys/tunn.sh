@@ -106,7 +106,7 @@ func TestRevPersistedAndMissingReadsZero(t *testing.T) {
 
 	admin := newKey(t)
 	os.WriteFile(filepath.Join(dir, RoomFile("old-room-02")), []byte(`{"id":"old-room-02","members":[
-		{"name":"admin","key":"`+admin+`","admin":true}]}`), 0o600)
+		{"name":"admin","key":"`+admin+`","kind":"ssh"}]}`), 0o600)
 	s, err = Open(dir)
 	if err != nil {
 		t.Fatal(err)
@@ -126,7 +126,7 @@ func TestRedisRoomWithoutRevReadsZero(t *testing.T) {
 	mr, s := newRedis(t)
 	admin := newKey(t)
 	mr.Set(redisRoomKey("old-room-02"), `{"id":"old-room-02","members":[
-		{"name":"admin","key":"`+admin+`","admin":true}]}`)
+		{"name":"admin","key":"`+admin+`","kind":"ssh"}]}`)
 	mr.Set(redisKeyKey(admin), "old-room-02")
 	if r, ok, _ := s.Room("old-room-02"); !ok || r.Rev != 0 {
 		t.Fatalf("room without rev: %v rev %d", ok, r.Rev)

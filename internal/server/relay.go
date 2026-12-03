@@ -210,7 +210,7 @@ func (s *Server) setupRelays(caller string, tB *mesh.Target, peers []mesh.RelayP
 func (s *Server) setupRelay(caller string, tB *mesh.Target, p mesh.RelayPeer, aCands []proto.Candidate) (proto.RelayOffer, bool) {
 	// The relay node is reached as the caller reaches any other node (the
 	// same Allowed check): a node caller can only relay through a node it may
-	// reach, an admin through any.
+	// reach, a device through any.
 	tR, err := s.Mesh.Resolve(caller, mesh.ShortPrefix+p.Name)
 	if err != nil {
 		return proto.RelayOffer{}, false
