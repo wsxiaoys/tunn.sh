@@ -144,7 +144,7 @@ void main() {
     await tester.pump();
 
     // The onboarding body is a fill-and-scroll column, not a ListView; the demo
-    // block is anchored at its bottom.
+    // row sits under the pairing panel.
     await tester.drag(find.byType(SingleChildScrollView), const Offset(0, -800));
     await tester.pump();
     expect(find.text('Try the demo'), findsOneWidget);

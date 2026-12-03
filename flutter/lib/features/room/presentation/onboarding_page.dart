@@ -92,13 +92,35 @@ class _OnboardingPageState extends State<OnboardingPage> {
   @override
   Widget build(BuildContext context) {
     final controller = widget.controller;
-    final theme = Theme.of(context);
-    final colorScheme = theme.colorScheme;
     final pairing = controller.pairingPhase != PairingPhase.idle;
     final connecting = controller.status == RoomStatus.connecting;
-    final scanner = _scanner;
+    final errors = [
+      ?controller.pairingError,
+      ?controller.errorMessage,
+    ];
+    final showDemo = tunnDemoEnabled && widget.onOpenDemo != null;
+    final Widget actions;
+    if (pairing) {
+      actions = _PairingStatus(
+        phase: controller.pairingPhase,
+        fingerprint: controller.pairingFingerprint,
+        onCancel: controller.cancelPairing,
+      );
+    } else if (connecting) {
+      actions = const _ConnectingStatus();
+    } else {
+      actions = _PairingButtons(
+        scanner: _scanner,
+        onScan: _scan,
+        onPaste: _paste,
+      );
+    }
     return Scaffold(
       appBar: AppBar(
+        titleSpacing: _gutter,
+        // The refresh glyph sits ~12pt inside its 48pt button, so this puts
+        // its right edge on the same 20pt gutter as the panels.
+        actionsPadding: const EdgeInsets.only(right: _gutter - 12),
         title: const Text('Join your room'),
         actions: [
           IconButton(
@@ -111,104 +133,35 @@ class _OnboardingPageState extends State<OnboardingPage> {
       body: TunnBackdrop(
         palette: widget.palette,
         child: SafeArea(
-          // Fill the viewport: the header sits at the top, the pairing actions
-          // take the middle, the demo block anchors at the bottom, and the whole
-          // column scrolls only when the screen (or a keyboard inset) is short.
+          // One composition, not three islands: the header sits over a single
+          // panel that pairs the steps with the actions that finish them, and
+          // the demo follows as a quieter row. The block rests a little above
+          // the optical centre (2:3 free space above:below); the column
+          // scrolls only when the screen (or a keyboard inset) is short.
           child: LayoutBuilder(
             builder: (context, constraints) => SingleChildScrollView(
               child: ConstrainedBox(
                 constraints: BoxConstraints(minHeight: constraints.maxHeight),
                 child: IntrinsicHeight(
                   child: Padding(
-                    padding: const EdgeInsets.fromLTRB(20, 16, 20, 24),
+                    padding: const EdgeInsets.fromLTRB(
+                      _gutter,
+                      TunnSpace.lg,
+                      _gutter,
+                      TunnSpace.xl,
+                    ),
                     child: Column(
                       crossAxisAlignment: CrossAxisAlignment.stretch,
                       children: [
-                        Text(
-                          'Pair with your room',
-                          style: theme.textTheme.titleLarge?.copyWith(
-                            fontWeight: FontWeight.w800,
-                          ),
-                        ),
-                        const SizedBox(height: 6),
-                        Text(
-                          'Run `ssh tunn.sh` on any machine and pair an app from '
-                          'the devices tab. Then scan the QR code it shows, or '
-                          'copy the pairing link and paste it here.',
-                          style: theme.textTheme.bodyMedium?.copyWith(
-                            color: colorScheme.onSurfaceVariant,
-                            height: 1.35,
-                          ),
-                        ),
-                        const Spacer(),
-                        if (pairing)
-                          _PairingStatusCard(
-                            phase: controller.pairingPhase,
-                            fingerprint: controller.pairingFingerprint,
-                            onCancel: controller.cancelPairing,
-                          )
-                        else if (connecting)
-                          const Center(child: CircularProgressIndicator())
-                        else ...[
-                          if (scanner != null) ...[
-                            FilledButton.icon(
-                              onPressed: () => unawaited(_scan()),
-                              icon: const Icon(Icons.qr_code_scanner_rounded),
-                              label: const Text('Scan QR code'),
-                            ),
-                            const SizedBox(height: 10),
-                            OutlinedButton.icon(
-                              onPressed: () => unawaited(_paste()),
-                              icon: const Icon(Icons.content_paste_rounded),
-                              label: const Text('Paste pairing link'),
-                            ),
-                          ] else
-                            FilledButton.icon(
-                              onPressed: () => unawaited(_paste()),
-                              icon: const Icon(Icons.content_paste_rounded),
-                              label: const Text('Paste pairing link'),
-                            ),
+                        const Spacer(flex: 2),
+                        const _Header(),
+                        const SizedBox(height: TunnSpace.xxl),
+                        _PairingPanel(errors: errors, actions: actions),
+                        if (showDemo) ...[
+                          const SizedBox(height: TunnSpace.md),
+                          _DemoEntry(onOpenDemo: widget.onOpenDemo!),
                         ],
-                        if (controller.pairingError != null) ...[
-                          const SizedBox(height: 14),
-                          Text(
-                            controller.pairingError!,
-                            style: TextStyle(color: colorScheme.error),
-                          ),
-                        ],
-                        if (controller.errorMessage != null) ...[
-                          const SizedBox(height: 14),
-                          Text(
-                            controller.errorMessage!,
-                            style: TextStyle(color: colorScheme.error),
-                          ),
-                        ],
-                        const Spacer(),
-                        if (tunnDemoEnabled && widget.onOpenDemo != null) ...[
-                          const Divider(),
-                          const SizedBox(height: 12),
-                          Text(
-                            'No room yet?',
-                            style: theme.textTheme.titleSmall?.copyWith(
-                              fontWeight: FontWeight.w700,
-                            ),
-                          ),
-                          const SizedBox(height: 4),
-                          Text(
-                            'Try the demo to exercise the terminal and the file '
-                            'browser with no account, no key and no network.',
-                            style: theme.textTheme.bodySmall?.copyWith(
-                              color: colorScheme.onSurfaceVariant,
-                              height: 1.35,
-                            ),
-                          ),
-                          const SizedBox(height: 12),
-                          OutlinedButton.icon(
-                            onPressed: widget.onOpenDemo,
-                            icon: const Icon(Icons.play_circle_outline_rounded),
-                            label: const Text('Try the demo'),
-                          ),
-                        ],
+                        const Spacer(flex: 3),
                       ],
                     ),
                   ),
@@ -248,10 +201,350 @@ class _OnboardingPageState extends State<OnboardingPage> {
   }
 }
 
+/// The horizontal gutter of the page's column, shared with the app-bar title
+/// so the title, the header and the panels hang off one left edge.
+const double _gutter = 20;
+
+/// The inner padding of the pairing panel and the demo row, so the step
+/// discs, the buttons and the demo's icon share one inner edge.
+const double _panelPadding = TunnSpace.lg;
+
+/// The outlined secondary action: as tall as the filled primary (50pt) so the
+/// stacked pair reads as one control, with an edge strong enough to read on
+/// the panel fill.
+ButtonStyle _secondaryStyle(BuildContext context) => OutlinedButton.styleFrom(
+  minimumSize: const Size(64, 50),
+  side: BorderSide(
+    color: Theme.of(context).colorScheme.onSurface.withValues(alpha: 0.16),
+  ),
+);
+
+/// The brand mark over the title and the one-line promise under it, centred
+/// over the panel.
+class _Header extends StatelessWidget {
+  const _Header();
+
+  @override
+  Widget build(BuildContext context) {
+    final theme = Theme.of(context);
+    final colorScheme = theme.colorScheme;
+    return Column(
+      key: const ValueKey('onboarding-header'),
+      children: [
+        // The glyph's plate is the canvas colour; the ring gives it an edge.
+        DecoratedBox(
+          position: DecorationPosition.foreground,
+          decoration: BoxDecoration(
+            borderRadius: BorderRadius.circular(56 * 12 / 64),
+            border: Border.all(
+              color: colorScheme.onSurface.withValues(alpha: 0.14),
+            ),
+          ),
+          child: const TunnGlyph(size: 56),
+        ),
+        const SizedBox(height: TunnSpace.xl),
+        Text(
+          'Pair with your room',
+          textAlign: TextAlign.center,
+          style: theme.textTheme.headlineMedium?.copyWith(
+            fontWeight: FontWeight.w700,
+          ),
+        ),
+        const SizedBox(height: TunnSpace.sm),
+        Text(
+          'Reach the machines in your tunn.sh room\nfrom this phone.',
+          textAlign: TextAlign.center,
+          style: theme.textTheme.bodyMedium?.copyWith(
+            color: colorScheme.onSurfaceVariant,
+          ),
+        ),
+      ],
+    );
+  }
+}
+
+/// The one panel that holds the whole pairing flow: the steps in
+/// `ssh tunn.sh` on top, a hairline, then whatever finishes them — the scan and
+/// paste actions, or the pairing in flight — with any error just below.
+class _PairingPanel extends StatelessWidget {
+  const _PairingPanel({required this.errors, required this.actions});
+
+  final List<String> errors;
+  final Widget actions;
+
+  @override
+  Widget build(BuildContext context) {
+    return Card(
+      key: const ValueKey('onboarding-panel'),
+      child: Column(
+        crossAxisAlignment: CrossAxisAlignment.stretch,
+        children: [
+          const Padding(
+            padding: EdgeInsets.fromLTRB(
+              _panelPadding,
+              TunnSpace.md,
+              _panelPadding,
+              TunnSpace.md,
+            ),
+            child: _PairingSteps(),
+          ),
+          const Divider(height: 1),
+          Padding(
+            padding: const EdgeInsets.all(_panelPadding),
+            child: Column(
+              crossAxisAlignment: CrossAxisAlignment.stretch,
+              children: [
+                KeyedSubtree(
+                  key: const ValueKey('onboarding-actions'),
+                  child: actions,
+                ),
+                // Under the actions, so an error never moves the button the
+                // user just tapped.
+                for (final error in errors) ...[
+                  const SizedBox(height: TunnSpace.md),
+                  _ErrorBanner(message: error),
+                ],
+              ],
+            ),
+          ),
+        ],
+      ),
+    );
+  }
+}
+
+/// How to get a pairing link out of `ssh tunn.sh`, as three numbered steps.
+class _PairingSteps extends StatelessWidget {
+  const _PairingSteps();
+
+  @override
+  Widget build(BuildContext context) {
+    return const Column(
+      crossAxisAlignment: CrossAxisAlignment.stretch,
+      children: [
+        _Step(
+          number: 1,
+          parts: ['Run ', _Code('ssh tunn.sh'), ' on any machine.'],
+        ),
+        _Step(
+          number: 2,
+          parts: ['Press ', _Code('a'), ' on the devices tab and choose app.'],
+        ),
+        _Step(
+          number: 3,
+          parts: ['Scan the QR code it shows, or paste its pairing link.'],
+        ),
+      ],
+    );
+  }
+}
+
+/// One numbered step. [parts] are plain strings and inline [_Code] chips.
+class _Step extends StatelessWidget {
+  const _Step({required this.number, required this.parts});
+
+  final int number;
+  final List<Object> parts;
+
+  @override
+  Widget build(BuildContext context) {
+    final theme = Theme.of(context);
+    final colorScheme = theme.colorScheme;
+    return Padding(
+      padding: const EdgeInsets.symmetric(vertical: TunnSpace.sm),
+      child: Row(
+        crossAxisAlignment: CrossAxisAlignment.start,
+        children: [
+          Container(
+            width: 22,
+            height: 22,
+            alignment: Alignment.center,
+            decoration: BoxDecoration(
+              shape: BoxShape.circle,
+              border: Border.all(
+                color: colorScheme.primary.withValues(alpha: 0.6),
+                width: 1.5,
+              ),
+            ),
+            child: Text(
+              '$number',
+              style: theme.textTheme.labelSmall?.copyWith(
+                color: colorScheme.primary,
+                fontWeight: FontWeight.w700,
+                letterSpacing: 0,
+              ),
+            ),
+          ),
+          const SizedBox(width: TunnSpace.md),
+          Expanded(
+            child: Text.rich(
+              TextSpan(
+                style: theme.textTheme.bodyMedium?.copyWith(height: 1.45),
+                children: [
+                  for (final part in parts)
+                    if (part is _Code)
+                      WidgetSpan(
+                        alignment: PlaceholderAlignment.middle,
+                        child: part,
+                      )
+                    else
+                      TextSpan(text: '$part'),
+                ],
+              ),
+            ),
+          ),
+        ],
+      ),
+    );
+  }
+}
+
+/// An inline monospace chip for a command or a key the user types.
+class _Code extends StatelessWidget {
+  const _Code(this.text);
+
+  final String text;
+
+  @override
+  Widget build(BuildContext context) {
+    final colorScheme = Theme.of(context).colorScheme;
+    return Container(
+      padding: const EdgeInsets.symmetric(horizontal: 6, vertical: 1),
+      decoration: BoxDecoration(
+        color: colorScheme.onSurface.withValues(alpha: 0.09),
+        borderRadius: BorderRadius.circular(5),
+      ),
+      child: Text(
+        text,
+        style: TextStyle(
+          fontFamily: 'monospace',
+          fontSize: 13.5,
+          color: colorScheme.primary,
+        ),
+      ),
+    );
+  }
+}
+
+/// Scan (where there is a camera) over paste; with no camera, paste is the
+/// one filled action.
+class _PairingButtons extends StatelessWidget {
+  const _PairingButtons({
+    required this.scanner,
+    required this.onScan,
+    required this.onPaste,
+  });
+
+  final PairingQrScanner? scanner;
+  final Future<void> Function() onScan;
+  final Future<void> Function() onPaste;
+
+  @override
+  Widget build(BuildContext context) {
+    if (scanner == null) {
+      return FilledButton.icon(
+        onPressed: () => unawaited(onPaste()),
+        icon: const Icon(Icons.content_paste_rounded),
+        label: const Text('Paste pairing link'),
+      );
+    }
+    return Column(
+      crossAxisAlignment: CrossAxisAlignment.stretch,
+      children: [
+        FilledButton.icon(
+          onPressed: () => unawaited(onScan()),
+          icon: const Icon(Icons.qr_code_scanner_rounded),
+          label: const Text('Scan QR code'),
+        ),
+        const SizedBox(height: TunnSpace.sm),
+        OutlinedButton.icon(
+          style: _secondaryStyle(context),
+          onPressed: () => unawaited(onPaste()),
+          icon: const Icon(Icons.content_paste_rounded),
+          label: const Text('Paste pairing link'),
+        ),
+      ],
+    );
+  }
+}
+
+/// A pairing or room error, set off under the actions it blocked.
+class _ErrorBanner extends StatelessWidget {
+  const _ErrorBanner({required this.message});
+
+  final String message;
+
+  @override
+  Widget build(BuildContext context) {
+    final theme = Theme.of(context);
+    final error = theme.colorScheme.error;
+    return Container(
+      padding: const EdgeInsets.all(TunnSpace.md),
+      decoration: BoxDecoration(
+        color: error.withValues(alpha: 0.10),
+        borderRadius: BorderRadius.circular(TunnRadius.control),
+      ),
+      child: Row(
+        crossAxisAlignment: CrossAxisAlignment.start,
+        children: [
+          Icon(Icons.error_outline_rounded, size: 18, color: error),
+          const SizedBox(width: TunnSpace.sm),
+          Expanded(
+            child: Text(
+              message,
+              style: theme.textTheme.bodyMedium?.copyWith(
+                color: error,
+                height: 1.35,
+              ),
+            ),
+          ),
+        ],
+      ),
+    );
+  }
+}
+
+/// A spinner and one line, in the slot the buttons occupy.
+class _StatusLine extends StatelessWidget {
+  const _StatusLine(this.label);
+
+  final String label;
+
+  @override
+  Widget build(BuildContext context) {
+    return Row(
+      children: [
+        const SizedBox.square(
+          dimension: 18,
+          child: CircularProgressIndicator(strokeWidth: 2),
+        ),
+        const SizedBox(width: TunnSpace.md),
+        Expanded(
+          child: Text(label, style: Theme.of(context).textTheme.titleSmall),
+        ),
+      ],
+    );
+  }
+}
+
+/// The room fetch that follows a pairing.
+class _ConnectingStatus extends StatelessWidget {
+  const _ConnectingStatus();
+
+  @override
+  Widget build(BuildContext context) {
+    return const SizedBox(
+      key: ValueKey('onboarding-connecting'),
+      height: 50,
+      child: _StatusLine('Connecting to your room…'),
+    );
+  }
+}
+
 /// The pairing in flight: reaching the relay, then waiting for the admin's
 /// approval with the fingerprint to compare against the TUI prompt.
-class _PairingStatusCard extends StatelessWidget {
-  const _PairingStatusCard({
+class _PairingStatus extends StatelessWidget {
+  const _PairingStatus({
     required this.phase,
     required this.fingerprint,
     required this.onCancel,
@@ -267,57 +560,103 @@ class _PairingStatusCard extends StatelessWidget {
     final colorScheme = theme.colorScheme;
     final pending = phase == PairingPhase.pending;
     final fp = fingerprint ?? '';
-    return Card(
+    return Column(
       key: const ValueKey('onboarding-pairing'),
-      elevation: 0,
-      color: colorScheme.surfaceContainerHighest,
-      child: Padding(
-        padding: const EdgeInsets.all(16),
-        child: Column(
-          crossAxisAlignment: CrossAxisAlignment.start,
-          children: [
-            Row(
-              children: [
-                const SizedBox.square(
-                  dimension: 18,
-                  child: CircularProgressIndicator(strokeWidth: 2),
-                ),
-                const SizedBox(width: 12),
-                Expanded(
-                  child: Text(
-                    pending
-                        ? 'Waiting for approval in ssh tunn.sh…'
-                        : 'Connecting to the relay…',
-                    style: theme.textTheme.titleSmall?.copyWith(
-                      fontWeight: FontWeight.w700,
-                    ),
-                  ),
-                ),
-              ],
+      crossAxisAlignment: CrossAxisAlignment.stretch,
+      children: [
+        _StatusLine(
+          pending
+              ? 'Waiting for approval in ssh tunn.sh…'
+              : 'Connecting to the relay…',
+        ),
+        if (pending && fp.isNotEmpty) ...[
+          const SizedBox(height: TunnSpace.lg),
+          Text(
+            'Approve only if ssh tunn.sh shows this fingerprint:',
+            style: theme.textTheme.bodySmall,
+          ),
+          const SizedBox(height: TunnSpace.sm),
+          Container(
+            padding: const EdgeInsets.symmetric(
+              horizontal: TunnSpace.md,
+              vertical: TunnSpace.sm + 2,
             ),
-            if (pending && fp.isNotEmpty) ...[
-              const SizedBox(height: 12),
-              Text(
-                'Approve only if ssh tunn.sh shows this fingerprint:',
-                style: theme.textTheme.bodySmall?.copyWith(
-                  color: colorScheme.onSurfaceVariant,
+            decoration: BoxDecoration(
+              color: colorScheme.onSurface.withValues(alpha: 0.06),
+              borderRadius: BorderRadius.circular(TunnRadius.well),
+            ),
+            child: SelectableText(
+              fp,
+              style: TextStyle(
+                fontFamily: 'monospace',
+                fontSize: 12.5,
+                height: 1.4,
+                color: colorScheme.onSurface,
+              ),
+            ),
+          ),
+        ],
+        const SizedBox(height: TunnSpace.lg),
+        OutlinedButton(
+          style: _secondaryStyle(context),
+          onPressed: onCancel,
+          child: const Text('Cancel'),
+        ),
+      ],
+    );
+  }
+}
+
+/// The way in for someone with no room yet: a tappable row under the panel,
+/// on the panel's inner edge and quieter than the pairing actions.
+class _DemoEntry extends StatelessWidget {
+  const _DemoEntry({required this.onOpenDemo});
+
+  final VoidCallback onOpenDemo;
+
+  @override
+  Widget build(BuildContext context) {
+    final theme = Theme.of(context);
+    final colorScheme = theme.colorScheme;
+    return Card(
+      key: const ValueKey('onboarding-demo'),
+      clipBehavior: Clip.antiAlias,
+      child: InkWell(
+        onTap: onOpenDemo,
+        child: Padding(
+          padding: const EdgeInsets.fromLTRB(
+            _panelPadding,
+            TunnSpace.md,
+            TunnSpace.md,
+            TunnSpace.md,
+          ),
+          child: Row(
+            children: [
+              TunnIconWell.icon(
+                Icons.play_arrow_rounded,
+                tint: colorScheme.primary,
+              ),
+              const SizedBox(width: TunnSpace.md),
+              Expanded(
+                child: Column(
+                  crossAxisAlignment: CrossAxisAlignment.start,
+                  children: [
+                    Text('Try the demo', style: theme.textTheme.titleSmall),
+                    const SizedBox(height: 2),
+                    Text(
+                      'No room yet? A local terminal and files, offline.',
+                      style: theme.textTheme.bodySmall,
+                    ),
+                  ],
                 ),
               ),
-              const SizedBox(height: 6),
-              SelectableText(
-                fp,
-                style: const TextStyle(fontFamily: 'monospace', fontSize: 12),
+              const SizedBox(width: TunnSpace.sm),
+              Icon(
+                Icons.chevron_right_rounded,
+                color: colorScheme.onSurfaceVariant,
               ),
             ],
-            const SizedBox(height: 12),
-            Align(
-              alignment: Alignment.centerRight,
-              child: OutlinedButton(
-                onPressed: onCancel,
-                child: const Text('Cancel'),
-              ),
-            ),
-          ],
+          ),
         ),
       ),
     );
