@@ -48,9 +48,9 @@ Key conversationThinkingBodyKey(String id) =>
 /// scroll it down; further up, the reader keeps their place.
 const double _stickToBottomSlop = 96;
 
-/// Lifts the composer's 36pt `[N]` keycap off the row's bottom edge so it sits
+/// Lifts the composer's 36pt `[N]` control off the row's bottom edge so it sits
 /// centred beside a one-line message field.
-const double _composerKeycapInset = 3.5;
+const double _composerTabControlInset = 3.5;
 
 /// How long a `Thinking` disclosure takes to open or shut. The body's height
 /// and the list's scroll share this one clock, so the label the reader tapped
@@ -941,7 +941,7 @@ class _Composer extends StatelessWidget {
                   // bottom so it stays put as the field grows).
                   Padding(
                     padding: const EdgeInsets.only(
-                      bottom: _composerKeycapInset,
+                      bottom: _composerTabControlInset,
                     ),
                     child: TerminalTabCountButton(
                       session: session,
@@ -973,9 +973,10 @@ class _Composer extends StatelessWidget {
                       // field never resizes and a long draft never
                       // reflows when the agent starts or stops working.
                       suffixIcon: SizedBox(
-                        width: 14,
+                        width: 22,
                         height: 20,
-                        child: Center(
+                        child: Align(
+                          alignment: Alignment.centerLeft,
                           child: working
                               ? Tooltip(
                                   message: agentStatusLabel(status!),
@@ -999,7 +1000,10 @@ class _Composer extends StatelessWidget {
                       border: OutlineInputBorder(
                         borderRadius: BorderRadius.circular(18),
                       ),
-                      contentPadding: const EdgeInsets.fromLTRB(14, 10, 8, 10),
+                      contentPadding: const EdgeInsets.symmetric(
+                        horizontal: 14,
+                        vertical: 10,
+                      ),
                     ),
                   ),
                 ),

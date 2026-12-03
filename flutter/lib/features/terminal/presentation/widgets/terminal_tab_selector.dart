@@ -3,12 +3,19 @@ import 'dart:async';
 import 'package:conduit/core/theme/app_palette.dart';
 import 'package:conduit/features/terminal/domain/term_state.dart';
 import 'package:conduit/features/terminal/presentation/terminal_session_controller.dart';
-import 'package:conduit/features/terminal/presentation/widgets/terminal_keycap.dart';
 import 'package:flutter/material.dart';
 import 'package:flutter/services.dart';
 
 /// The `[N]` tab button.
 const terminalTabCountButtonKey = Key('terminalTabCountButton');
+
+/// The Chat composer's `[N]` badge metrics: the same footprint the keycap had
+/// (36pt high, 44pt min width), drawn as the count alone so it matches the
+/// row's height instead of floating inside a cap.
+const double _composerTabBadgeHeight = 36;
+const double _composerTabBadgeMinWidth = 44;
+const double _composerTabBadgeRadius = 8;
+const double _composerTabBadgeFontSize = 17;
 
 /// The tab selector bottom sheet.
 const terminalTabSelectorKey = Key('terminalTabSelector');
@@ -135,6 +142,11 @@ class TerminalTabBadge extends StatelessWidget {
     required this.brightness,
     required this.foreground,
     required this.ring,
+    this.height = 20,
+    this.minWidth = 20,
+    this.radius = 5,
+    this.fontSize = 11,
+    this.padding = 4,
     super.key,
   });
 
@@ -148,23 +160,33 @@ class TerminalTabBadge extends StatelessWidget {
   /// The surface the badge sits on, used to cut the alert dot out cleanly.
   final Color ring;
 
+  /// The badge's box metrics. The key bar's `[N]` keeps the small defaults; the
+  /// Chat composer scales them up so the count matches its row.
+  final double height;
+  final double minWidth;
+  final double radius;
+  final double fontSize;
+
+  /// The horizontal padding inside the badge's border.
+  final double padding;
+
   @override
   Widget build(BuildContext context) {
     final count = session.tabs.length;
     final badge = Container(
-      constraints: const BoxConstraints(minWidth: 20),
-      height: 20,
-      padding: const EdgeInsets.symmetric(horizontal: 4),
+      constraints: BoxConstraints(minWidth: minWidth),
+      height: height,
+      padding: EdgeInsets.symmetric(horizontal: padding),
       alignment: Alignment.center,
       decoration: BoxDecoration(
-        borderRadius: BorderRadius.circular(5),
+        borderRadius: BorderRadius.circular(radius),
         border: Border.all(color: foreground, width: 1.6),
       ),
       child: Text(
         count > 99 ? '99+' : '$count',
         style: TextStyle(
           color: foreground,
-          fontSize: 11,
+          fontSize: fontSize,
           height: 1,
           fontWeight: FontWeight.w800,
           fontFeatures: const [FontFeature.tabularFigures()],
@@ -195,12 +217,11 @@ class TerminalTabBadge extends StatelessWidget {
   }
 }
 
-/// A mobile-browser-style tab counter: the muxer's tab count in a rounded
-/// square, on the same keycap surface as the key bar's `[N]` (fill, hairline
-/// border, bottom lip, 36pt high, 44pt min width), so the control looks the
-/// same in Chat view as in Terminal view. Renders nothing for a plain shell or
-/// a muxer with no tabs, so it never costs a pixel when there is nothing to
-/// switch to.
+/// The Chat composer's `[N]`: the tab count in its own badge, with no keycap
+/// surface around it — an input row wants the count itself, scaled to the
+/// control's height rather than a small badge floating in a 36pt cap. Renders
+/// nothing for a plain shell or a muxer with no tabs, so it never costs a pixel
+/// when there is nothing to switch to.
 class TerminalTabCountButton extends StatelessWidget {
   const TerminalTabCountButton({
     required this.session,
@@ -216,7 +237,7 @@ class TerminalTabCountButton extends StatelessWidget {
   final Brightness brightness;
   final VoidCallback onPressed;
 
-  /// The glyph colour; defaults to the palette foreground.
+  /// The badge's border and count colour; defaults to the palette foreground.
   final Color? color;
 
   @override
@@ -224,11 +245,10 @@ class TerminalTabCountButton extends StatelessWidget {
     if (!session.hasTabs) {
       return const SizedBox.shrink();
     }
-    final count = session.tabs.length;
     final foreground = color ?? palette.foregroundFor(brightness);
     final alert = session.hasBackgroundBlockedTab;
+    final count = session.tabs.length;
     final tabsLabel = '$count ${count == 1 ? 'tab' : 'tabs'}';
-    final radius = BorderRadius.circular(terminalKeyRadius);
     return Tooltip(
       message: alert ? '$tabsLabel · a tab needs input' : tabsLabel,
       child: Semantics(
@@ -236,33 +256,33 @@ class TerminalTabCountButton extends StatelessWidget {
         label: alert
             ? 'Tabs, $count open, a tab needs input'
             : 'Tabs, $count open',
-        child: ConstrainedBox(
-          key: terminalTabCountButtonKey,
-          constraints: const BoxConstraints(
-            minWidth: terminalKeyMinWidth,
-            minHeight: terminalKeyHeight,
-            maxHeight: terminalKeyHeight,
-          ),
-          child: Material(
-            type: MaterialType.transparency,
-            // The keycap is painted as ink so the tap splash shows over it.
-            child: Ink(
-              decoration: terminalKeycapDecoration(palette, brightness),
-              child: InkWell(
-                onTap: onPressed,
-                borderRadius: radius,
-                child: Center(
-                  widthFactor: 1,
-                  child: TerminalTabBadge(
-                    session: session,
-                    palette: palette,
-                    brightness: brightness,
-                    foreground: foreground,
-                    // The ring matches the keycap fill, so the dot cuts
-                    // cleanly out of the keycap it sits on.
-                    ring: terminalKeycapColor(palette, brightness),
-                  ),
-                ),
+        child: Material(
+          type: MaterialType.transparency,
+          child: InkWell(
+            key: terminalTabCountButtonKey,
+            onTap: onPressed,
+            borderRadius: BorderRadius.circular(_composerTabBadgeRadius),
+            child: ConstrainedBox(
+              // The badge's own box, with no keycap around it: the count fills
+              // the control's height instead of sitting in a 20pt badge inside
+              // a 36pt cap.
+              constraints: const BoxConstraints(
+                minWidth: _composerTabBadgeMinWidth,
+                minHeight: _composerTabBadgeHeight,
+                maxHeight: _composerTabBadgeHeight,
+              ),
+              child: TerminalTabBadge(
+                session: session,
+                palette: palette,
+                brightness: brightness,
+                foreground: foreground,
+                // The ring matches the composer surface, so the alert dot cuts
+                // cleanly out of the badge it sits on.
+                ring: palette.panelFor(brightness),
+                height: _composerTabBadgeHeight,
+                minWidth: _composerTabBadgeMinWidth,
+                radius: _composerTabBadgeRadius,
+                fontSize: _composerTabBadgeFontSize,
               ),
             ),
           ),
@@ -644,7 +664,10 @@ class TerminalTabSelectorSheet extends StatelessWidget {
                       child: TextButton.icon(
                         key: terminalTabSelectorNewTabKey,
                         onPressed: () => unawaited(
-                          _newTab(context, workspace: session.activeTab?.workspace),
+                          _newTab(
+                            context,
+                            workspace: session.activeTab?.workspace,
+                          ),
                         ),
                         icon: const Icon(Icons.add_rounded, size: 20),
                         label: const Text('New tab'),
@@ -695,7 +718,8 @@ List<TerminalTabGroup> groupTerminalTabs(List<TerminalTab> tabs) {
       order.add(tab.workspace);
       return [];
     });
-    if ((labels[tab.workspace] ?? '').isEmpty && tab.workspaceLabel.isNotEmpty) {
+    if ((labels[tab.workspace] ?? '').isEmpty &&
+        tab.workspaceLabel.isNotEmpty) {
       labels[tab.workspace] = tab.workspaceLabel;
     }
     list.add(tab);
