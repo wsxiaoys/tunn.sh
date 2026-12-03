@@ -47,6 +47,14 @@ func TestParseIostatCPU(t *testing.T) {
 	if got := parseIostatCPU(out); got != 20 {
 		t.Errorf("parseIostatCPU = %d, want 20 (100-80)", got)
 	}
+	// Two disks shift the CPU group to the right; idle is not column 6 here.
+	multi := "              disk0               disk4       cpu    load average\n" +
+		"    KB/t  tps  MB/s     KB/t  tps  MB/s  us sy id   1m   5m   15m\n" +
+		"    8.17 2412 19.25    36.57    0  0.00   9  6 85  3.23 2.46 2.04\n" +
+		"    7.63 8019 59.77     0.00    0  0.00  13  6 81  3.23 2.46 2.04\n"
+	if got := parseIostatCPU(multi); got != 19 {
+		t.Errorf("parseIostatCPU(multi-disk) = %d, want 19 (100-81)", got)
+	}
 	if got := parseIostatCPU("no samples here"); got != -1 {
 		t.Errorf("parseIostatCPU(garbage) = %d, want -1", got)
 	}
