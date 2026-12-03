@@ -28,7 +28,7 @@ func newKey(t *testing.T) string {
 var (
 	nodeOnly  = Access{Node: true}
 	reachable = Access{Node: true, Reachable: true}
-	adminOnly = Access{Admin: true}
+	sshDevice = Access{Kind: KindSSH}
 )
 
 func TestRoomLifecycle(t *testing.T) {
@@ -44,7 +44,7 @@ func TestRoomLifecycle(t *testing.T) {
 		t.Fatal(err)
 	}
 	r, m, _, _ := s.Lookup(admin)
-	if r.ID != room.ID || !m.Admin || m.Node || m.Name != "workstation-a" {
+	if r.ID != room.ID || m.Kind != KindSSH || m.Node || m.Name != "workstation-a" {
 		t.Fatalf("creator: %+v", m)
 	}
 	if _, err := s.CreateRoom(admin); !errors.Is(err, ErrRoomCreated) {
@@ -83,12 +83,12 @@ func TestRoomLifecycle(t *testing.T) {
 		t.Fatal(err)
 	}
 	r, m, ok, _ := s2.Lookup(box)
-	if !ok || r.ID != room.ID || m.Name != "box-1" || !m.Node || !m.Reachable || m.Admin {
+	if !ok || r.ID != room.ID || m.Name != "box-1" || !m.Node || !m.Reachable || m.Kind != "" {
 		t.Fatalf("reload lookup: %v %+v %+v", ok, r, m)
 	}
 
-	if _, err := s2.RemoveMember(room.ID, "workstation-a"); !errors.Is(err, ErrLastAdmin) {
-		t.Fatalf("removing last admin: %v", err)
+	if _, err := s2.RemoveMember(room.ID, "workstation-a"); !errors.Is(err, ErrLastDevice) {
+		t.Fatalf("removing last device: %v", err)
 	}
 	if _, err := s2.RemoveMember(room.ID, "box-1"); err != nil {
 		t.Fatal(err)
@@ -171,17 +171,17 @@ func testNodes(t *testing.T, s Store) {
 	admin, a, b := newKey(t), newKey(t), newKey(t)
 	room, _ := s.CreateRoom(admin)
 	s.AddMember(room.ID, b, "zeta", nodeOnly)
-	s.AddMember(room.ID, a, "alpha", Access{Node: true, Admin: true})
+	s.AddMember(room.ID, a, "alpha", Access{Kind: KindSSH, Node: true})
 	room, _, _ = s.Room(room.ID)
-	if got := room.AdminKeys(); len(got) != 2 {
-		t.Fatalf("AdminKeys = %v", got)
+	if got := room.DeviceKeys(); len(got) != 2 {
+		t.Fatalf("DeviceKeys = %v", got)
 	}
 	if n := room.Nodes(); len(n) != 2 || n[0].Name != "alpha" || n[1].Name != "zeta" {
 		t.Fatalf("Nodes = %+v", n)
 	}
 }
 
-// Node and admin are independent: either can change without the other.
+// Node and device are independent: either can change without the other.
 func TestUpdateMember(t *testing.T) { testUpdateMember(t, memStore(t)) }
 
 func testUpdateMember(t *testing.T, s Store) {
@@ -190,24 +190,24 @@ func testUpdateMember(t *testing.T, s Store) {
 	self := room.Members[0].Name
 	s.AddMember(room.ID, box, "gpu", nodeOnly)
 
-	m, err := s.UpdateMember(room.ID, self, "laptop", Access{Node: true, Admin: true})
-	if err != nil || m.Name != "laptop" || !m.Node || !m.Admin || m.Key != admin {
+	m, err := s.UpdateMember(room.ID, self, "laptop", Access{Kind: KindSSH, Node: true})
+	if err != nil || m.Name != "laptop" || !m.Node || m.Kind != KindSSH || m.Key != admin {
 		t.Fatalf("update: %+v %v", m, err)
 	}
-	if _, err := s.UpdateMember(room.ID, "laptop", "laptop", nodeOnly); !errors.Is(err, ErrLastAdmin) {
-		t.Fatalf("dropping last admin: %v", err)
+	if _, err := s.UpdateMember(room.ID, "laptop", "laptop", nodeOnly); !errors.Is(err, ErrLastDevice) {
+		t.Fatalf("dropping last device: %v", err)
 	}
 	if _, err := s.UpdateMember(room.ID, "laptop", "laptop", Access{}); !errors.Is(err, ErrNoAccess) {
 		t.Fatalf("no access at all: %v", err)
 	}
-	if _, err := s.UpdateMember(room.ID, "laptop", "gpu", Access{Node: true, Admin: true}); !errors.Is(err, ErrNameTaken) {
+	if _, err := s.UpdateMember(room.ID, "laptop", "gpu", Access{Kind: KindSSH, Node: true}); !errors.Is(err, ErrNameTaken) {
 		t.Fatalf("rename onto taken name: %v", err)
 	}
 	if _, err := s.UpdateMember(room.ID, "nope", "x", nodeOnly); !errors.Is(err, ErrNoMember) {
 		t.Fatalf("missing member: %v", err)
 	}
 	// Reachable is meaningless without node.
-	if m, _ := s.UpdateMember(room.ID, "laptop", "laptop", Access{Reachable: true, Admin: true}); m.Reachable {
+	if m, _ := s.UpdateMember(room.ID, "laptop", "laptop", Access{Reachable: true, Kind: KindSSH}); m.Reachable {
 		t.Fatalf("reachable non-node: %+v", m)
 	}
 	if _, _, ok, _ := s.Lookup(admin); !ok {
@@ -276,8 +276,8 @@ func testDerivedNames(t *testing.T, s Store) {
 	}
 }
 
-// Members with neither node nor admin (e.g. the legacy {"role": "box"} format)
-// are skipped with a warning rather than migrated.
+// Members with neither node nor device (e.g. the legacy {"role": "box"}
+// format) are skipped with a warning rather than migrated.
 func TestInvalidMembersWarn(t *testing.T) {
 	dir := t.TempDir()
 	k1, k2 := newKey(t), newKey(t)
@@ -294,12 +294,12 @@ func TestInvalidMembersWarn(t *testing.T) {
 	if _, m, ok, _ := s.Lookup(k2); !ok || !m.Node {
 		t.Errorf("valid member: %+v", m)
 	}
-	if len(s.Warnings()) != 2 || !strings.Contains(s.Warnings()[0], `"admin"`) || !strings.Contains(s.Warnings()[1], "no admin") {
+	if len(s.Warnings()) != 2 || !strings.Contains(s.Warnings()[0], `"admin"`) || !strings.Contains(s.Warnings()[1], "no device") {
 		t.Errorf("warnings = %q", s.Warnings())
 	}
 }
 
-// A device (paired browser) is neither node nor admin, persists, and is
+// A device (a paired app) is neither node nor reachable, persists, and is
 // named after its label.
 func TestDevices(t *testing.T) {
 	dir := t.TempDir()
@@ -307,7 +307,7 @@ func TestDevices(t *testing.T) {
 	room, _ := s.CreateRoom(newKey(t))
 	dk := newKey(t)
 	m, err := s.AddDevice(room.ID, dk, "Chrome macOS")
-	if err != nil || m.Name != "chrome-macos" || !m.Device || m.Node || m.Admin || m.Label() != "device" {
+	if err != nil || m.Name != "chrome-macos" || m.Kind != KindApp || m.Node || m.Label() != "app" {
 		t.Fatalf("add device: %+v %v", m, err)
 	}
 	// Same key again is a no-op; another browser with the same label is renamed.
@@ -317,19 +317,19 @@ func TestDevices(t *testing.T) {
 	if m2, _ := s.AddDevice(room.ID, newKey(t), "chrome-macos"); m2.Name != "chrome-macos-1" {
 		t.Fatalf("second device: %+v", m2)
 	}
-	// Device access excludes the other flags.
-	if m, _ := s.UpdateMember(room.ID, "chrome-macos", "laptop-chrome", Access{Device: true, Admin: true, Node: true}); m.Admin || m.Node || !m.Device {
+	// An app excludes the other flags.
+	if m, _ := s.UpdateMember(room.ID, "chrome-macos", "laptop-chrome", Access{Kind: KindApp, Node: true}); m.Kind != KindApp || m.Node {
 		t.Fatalf("update: %+v", m)
 	}
 	r, _, _ := s.Room(room.ID)
-	if len(r.Devices()) != 2 || len(r.Nodes()) != 0 || len(r.AdminKeys()) != 1 {
+	if len(r.Devices()) != 3 || len(r.Nodes()) != 0 || len(r.DeviceKeys()) != 3 {
 		t.Fatalf("room: %+v", r)
 	}
 	s2, err := Open(dir)
 	if err != nil || len(s2.Warnings()) != 0 {
 		t.Fatalf("reopen: %v %v", err, s2.Warnings())
 	}
-	if _, m, ok, _ := s2.Lookup(dk); !ok || !m.Device || m.Name != "laptop-chrome" {
+	if _, m, ok, _ := s2.Lookup(dk); !ok || m.Kind != KindApp || m.Name != "laptop-chrome" {
 		t.Fatalf("reloaded: %+v", m)
 	}
 }

@@ -19,7 +19,7 @@ func TestRedisTwoInstances(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	if r, m, ok, _ := b.Lookup(admin); !ok || r.ID != room.ID || !m.Admin {
+	if r, m, ok, _ := b.Lookup(admin); !ok || r.ID != room.ID || m.Kind == "" {
 		t.Fatalf("B lookup of A's room: %v %+v %+v", ok, r, m)
 	}
 	if _, err := b.CreateRoom(admin); !errors.Is(err, ErrRoomCreated) {

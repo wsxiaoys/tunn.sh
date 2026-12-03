@@ -11,8 +11,8 @@ import (
 // terminal for devices) on target.
 func Allowed(caller, target store.Member) bool {
 	switch {
-	case caller.Admin, caller.Device:
-		return true // admins and paired browsers reach every node
+	case caller.Kind != "":
+		return true // a device manages the room and reaches every node
 	case caller.Node && target.Reachable && caller.Key != target.Key:
 		return true // nodes reach reachable nodes
 	}
@@ -141,7 +141,7 @@ func (m *Mesh) Resolve(callerKey, host string) (*Target, error) {
 	}
 	target, ok := room.Member(name)
 	if !ok || !target.Node {
-		if caller.Admin {
+		if caller.Kind != "" {
 			if cand, ok := nodeSuggestion(name, room.Nodes()); ok {
 				return nil, fmt.Errorf("%w %q (did you mean %q?)", ErrUnknownNode, name, cand)
 			}

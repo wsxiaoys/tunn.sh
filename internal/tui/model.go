@@ -258,8 +258,8 @@ func (m *Model) refresh() {
 		m.mode, m.closed = modeClosed, "Your key was revoked from this room."
 		return
 	}
-	if !me.Admin {
-		m.mode, m.closed = modeClosed, "Your key no longer has access to this room."
+	if me.Kind == "" {
+		m.mode, m.closed = modeClosed, "Your key no longer manages this room."
 		return
 	}
 	m.self = me.Name

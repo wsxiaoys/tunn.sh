@@ -53,7 +53,7 @@ const NonceSize = 32
 const (
 	TypeChallenge = "challenge" // relay → browser, first message: {nonce}
 	TypeHello     = "hello"     // browser → relay: {key, sig, [token, label]}
-	TypePending   = "pending"   // relay → browser: pairing waits for the admin {fingerprint}
+	TypePending   = "pending"   // relay → browser: pairing waits for the room {fingerprint}
 	TypeWelcome   = "welcome"   // relay → browser: signed in {room, name}
 	TypeRoom      = "room"      // relay → browser (control): full room snapshot
 	TypeOpen      = "open"      // browser → relay (stream): {node}
@@ -65,7 +65,7 @@ const (
 const (
 	CodeDenied      = "denied"      // unknown key / not a device / bad signature
 	CodeRevoked     = "revoked"     // device removed while connected
-	CodePairing     = "pairing"     // bad, expired or used pairing link, or the admin said no
+	CodePairing     = "pairing"     // bad, expired or used pairing link, or the room said no
 	CodeOffline     = "offline"     // node offline
 	CodeOutdated    = "outdated"    // node's tunn client can't serve web terminals
 	CodeBad         = "bad"         // malformed request

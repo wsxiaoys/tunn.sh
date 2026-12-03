@@ -46,7 +46,7 @@ func TestTwoServersShareRedis(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	if r, m, ok, _ := b.Mesh.Store.Lookup(admin); !ok || r.ID != room.ID || !m.Admin {
+	if r, m, ok, _ := b.Mesh.Store.Lookup(admin); !ok || r.ID != room.ID || m.Kind == "" {
 		t.Fatalf("B lookup: %v %+v %+v", ok, r, m)
 	}
 	box := testKey(t)

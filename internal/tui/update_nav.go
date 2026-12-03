@@ -41,13 +41,12 @@ func memberByKey(r store.Room, key string) (store.Member, bool) {
 
 func (m Model) nodes() []store.Member { return m.room.Nodes() }
 
-// devices lists what may use this room: ssh keys (yours first), then paired
-// devices.
+// devices lists the room's devices (yours first): the keys that manage it.
 
 func (m Model) devices() []store.Member {
 	var out []store.Member
 	for _, mem := range m.room.Members {
-		if mem.Admin {
+		if mem.Kind != "" {
 			out = append(out, mem)
 		}
 	}
@@ -57,7 +56,7 @@ func (m Model) devices() []store.Member {
 		}
 		return out[i].Name < out[j].Name
 	})
-	return append(out, m.room.Devices()...)
+	return out
 }
 
 // rowCount is the length of the current tab's list.
@@ -101,11 +100,7 @@ func (m Model) matches(mem store.Member) bool {
 			return strings.Contains(strings.ToLower(n.Platform), q)
 		}
 	case tabDevices:
-		typ := "ssh"
-		if mem.Device {
-			typ = "app"
-		}
-		return strings.Contains(typ, q)
+		return strings.Contains(mem.Kind, q)
 	}
 	return false
 }

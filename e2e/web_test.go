@@ -141,18 +141,21 @@ func TestBrowser(t *testing.T) {
 		t.Fatal("terminal opened with a wrong pinned host key")
 	}
 
-	// The same device key uses the SSH front door's client surface, as a
-	// paired app does: info, and ssh -J to a node (the node authorizes the
-	// device's key). The admin TUI and the node/admin commands are refused.
+	// The paired app uses the SSH front door's client surface: the TUI, info,
+	// and ssh -J to a node (the node authorizes the app's key). The node and
+	// onboarding commands are refused.
 	if r := m.run("browser", "ssh", "", host, "info", "--json"); r.code != 0 || !strings.Contains(r.stdout, `"gpu"`) {
 		t.Fatalf("device info --json: %+v", r)
 	}
 	if r := m.run("browser", "ssh", "", "-J", host, "node+gpu", "echo device-$((40+2))"); r.code != 0 || r.stdout != "device-42\n" {
 		t.Fatalf("device ssh -J: %+v", r)
 	}
+	if r := m.run("browser", "ssh", "", host); r.code != 0 || !strings.Contains(r.stdout, "tunn.sh") {
+		t.Fatalf("app TUI: %+v", r)
+	}
 	for _, cmd := range []string{"connect", "skill", "ssh-config"} {
-		if r := m.run("browser", "ssh", "", host, cmd); r.code == 0 || !strings.Contains(r.stderr, "this key is a device") {
-			t.Fatalf("device %s: %+v", cmd, r)
+		if r := m.run("browser", "ssh", "", host, cmd); r.code == 0 || !strings.Contains(r.stderr, "this key is a paired app") {
+			t.Fatalf("app %s: %+v", cmd, r)
 		}
 	}
 

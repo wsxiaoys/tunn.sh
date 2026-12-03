@@ -277,10 +277,7 @@ func (m Model) devicesView(W int) string {
 	rows := m.rows()
 	cells := func(i int) ([]string, bool) {
 		mem := rows[i]
-		if mem.Device {
-			return []string{mem.Name, "app", m.deviceStatus(mem)}, true
-		}
-		return []string{m.you(mem), "ssh", m.sshStatus(mem)}, true
+		return []string{m.you(mem), mem.Kind, m.deviceStatus(mem)}, true
 	}
 	return m.table(W, []string{"NAME", "TYPE", "STATUS"}, []int{listNameW, listInfoW, listStatusW},
 		len(rows), cells, func(i int) string {
@@ -296,20 +293,20 @@ func (m Model) devicesView(W int) string {
 		})
 }
 
-// deviceStatus is a paired device's presence: it is online while its relay
-// socket is open, and offline after it closes.
+// deviceStatus is a device's presence: a device is online while it has an open
+// relay socket (the web client) or an open SSH connection (the app after
+// pairing, or a TUI session).
 
 func (m Model) deviceStatus(mem store.Member) string {
-	on, _ := m.mesh.DeviceSeen(mem.Key)
-	return m.presence(on)
+	return m.presence(m.deviceOnline(mem.Key))
 }
 
-// sshStatus is an ssh key's presence: it is online while it has an open SSH
-// connection (the TUI, a command, `ssh tunn.sh+<name>`, or a node's tunnel).
+// deviceOnline reports whether key is online as a device.
 
-func (m Model) sshStatus(mem store.Member) string {
-	on, _ := m.mesh.SSHSeen(mem.Key)
-	return m.presence(on)
+func (m Model) deviceOnline(key string) bool {
+	dOn, _ := m.mesh.DeviceSeen(key)
+	sOn, _ := m.mesh.SSHSeen(key)
+	return dOn || sOn
 }
 
 func (m Model) presence(connected bool) string {
@@ -319,17 +316,18 @@ func (m Model) presence(connected bool) string {
 	return "○ offline"
 }
 
-// lastSeen describes when a device was last online: a paired device's relay
-// socket, or an ssh key's last open connection.
+// lastSeen describes when a device was last online: its relay socket (the web
+// client) or an ssh connection (the app after pairing).
 
 func (m Model) lastSeen(mem store.Member) string {
-	seen := m.mesh.DeviceSeen
-	if !mem.Device {
-		seen = m.mesh.SSHSeen
+	_, dLast := m.mesh.DeviceSeen(mem.Key)
+	_, sLast := m.mesh.SSHSeen(mem.Key)
+	last := dLast
+	if sLast.After(last) {
+		last = sLast
 	}
-	on, last := seen(mem.Key)
 	switch {
-	case on:
+	case m.deviceOnline(mem.Key):
 		return "now"
 	case last.IsZero():
 		return "never"

@@ -230,7 +230,7 @@ func (m Model) submit() (tea.Model, tea.Cmd) {
 			case nodeTab && existing.Node:
 				m.formErr = "this key is already node " + existing.Name + " (e to edit)"
 				return m, nil
-			case !nodeTab && existing.Admin:
+			case !nodeTab && existing.Kind != "":
 				m.formErr = "this key already has ssh access: " + existing.Name
 				return m, nil
 			}
@@ -241,14 +241,14 @@ func (m Model) submit() (tea.Model, tea.Cmd) {
 			if nodeTab {
 				a.Node, a.Reachable = true, m.reach
 			} else {
-				a.Admin = true
+				a.Kind = store.KindSSH
 			}
 			mem, err = m.mesh.UpdateMember(m.roomID, existing.Name, name, a)
 		} else {
 			if name == m.suggested {
 				name = "" // keep it automatic: the first connect may refine it
 			}
-			a := store.Access{Admin: true}
+			a := store.Access{Kind: store.KindSSH}
 			if nodeTab {
 				a = store.Access{Node: true, Reachable: m.reach}
 			}
@@ -295,8 +295,8 @@ func (m Model) submit() (tea.Model, tea.Cmd) {
 
 func (m Model) revoke(mem store.Member) (string, error) {
 	switch {
-	case m.tab == tabNodes && mem.Admin:
-		_, err := m.mesh.UpdateMember(m.roomID, mem.Name, mem.Name, store.Access{Admin: true})
+	case m.tab == tabNodes && mem.Kind != "":
+		_, err := m.mesh.UpdateMember(m.roomID, mem.Name, mem.Name, store.Access{Kind: mem.Kind})
 		return "removed node " + mem.Name + " (keeps ssh access)", err
 	case m.tab == tabDevices && mem.Node:
 		_, err := m.mesh.UpdateMember(m.roomID, mem.Name, mem.Name, store.Access{Node: true, Reachable: mem.Reachable})

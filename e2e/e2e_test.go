@@ -189,12 +189,11 @@ type member struct {
 	Note      string `json:"note,omitempty"`
 	Node      bool   `json:"node,omitempty"`
 	Reachable bool   `json:"reachable,omitempty"`
-	Admin     bool   `json:"admin,omitempty"`
-	Device    bool   `json:"device,omitempty"`
+	Kind      string `json:"kind,omitempty"`
 }
 
 // newMesh starts a server with one room: admin "admin", node "mac"
-// (reachable by admins only), node "gpu" (reachable by other nodes).
+// (isolated), node "gpu" (reachable by other nodes).
 func newMesh(t *testing.T) *mesh {
 	return newMeshWith(t, func(ms []member) []member { return ms })
 }
@@ -271,11 +270,11 @@ Host *
 	room := map[string]any{
 		"id": "test-room-01",
 		"members": edit([]member{
-			{Name: "admin", Key: strip(m.pub["admin"]), Admin: true},
+			{Name: "admin", Key: strip(m.pub["admin"]), Kind: "ssh"},
 			{Name: "mac", Key: strip(m.pub["mac"]), Node: true},
 			{Name: "gpu", Key: strip(m.pub["gpu"]), Node: true, Reachable: true, Note: "gpu: training"},
 			{Name: "node-auto", Key: strip(m.pub["auto"]), Node: true},
-			{Name: "chrome-e2e", Key: strip(m.pub["browser"]), Device: true},
+			{Name: "chrome-e2e", Key: strip(m.pub["browser"]), Kind: "app"},
 		}),
 	}
 	b, _ := json.Marshal(room)
@@ -367,10 +366,10 @@ type result struct {
 // infoJSON is the shape `ssh tunn.sh info --json` prints, for the harness to
 // decode.
 type infoJSON struct {
-	Room  string         `json:"room"`
-	Self  string         `json:"self"`
-	Admin bool           `json:"admin"`
-	Nodes []infoNodeJSON `json:"nodes"`
+	Room   string         `json:"room"`
+	Self   string         `json:"self"`
+	Manage bool           `json:"manage"`
+	Nodes  []infoNodeJSON `json:"nodes"`
 }
 
 type infoNodeJSON struct {
@@ -462,7 +461,7 @@ func TestMesh(t *testing.T) {
 	m.connect("gpu")
 	m.connect("mac")
 	if !strings.Contains(m.logs["gpu"].String(), "as gpu  (reachable)") ||
-		!strings.Contains(m.logs["mac"].String(), "as mac  (admins only)") {
+		!strings.Contains(m.logs["mac"].String(), "as mac  (isolated)") {
 		t.Fatalf("connect lines:\n%s\n%s", m.logs["gpu"], m.logs["mac"])
 	}
 
@@ -480,7 +479,7 @@ func TestMesh(t *testing.T) {
 			t.Fatalf("mac info: %+v", r)
 		}
 		r = m.run("gpu", "ssh", "", host, "info")
-		if r.code != 0 || strings.Contains(r.stdout, "ssh tunn.sh+") || !strings.Contains(r.stdout, "none: an admin") {
+		if r.code != 0 || strings.Contains(r.stdout, "ssh tunn.sh+") || !strings.Contains(r.stdout, "none: a device in the room") {
 			t.Fatalf("gpu info: %+v", r)
 		}
 		if r := m.run("stranger", "ssh", "", host, "info"); r.code == 0 {
@@ -495,7 +494,7 @@ func TestMesh(t *testing.T) {
 		} else if err := json.Unmarshal([]byte(r.stdout), &out); err != nil {
 			t.Fatalf("info --json is not one JSON object: %v\n%s", err, r.stdout)
 		}
-		if out.Room != "test-room-01" || out.Self != "admin" || !out.Admin {
+		if out.Room != "test-room-01" || out.Self != "admin" || !out.Manage {
 			t.Fatalf("info --json header: %+v", out)
 		}
 		byName := map[string]infoNodeJSON{}
@@ -852,15 +851,15 @@ func TestConnectKeepsName(t *testing.T) {
 	}
 }
 
-// One key, node + admin: the admin's own laptop is also a node. It connects
+// One key, device + node: the room's ssh device is also a node. It connects
 // and the same key then logs into it.
-func TestAdminKeyIsNode(t *testing.T) {
+func TestDeviceKeyIsNode(t *testing.T) {
 	m := newMeshWith(t, func(ms []member) []member {
 		ms[0].Node = true
 		return ms
 	})
 	m.connect("admin")
-	if !strings.Contains(m.logs["admin"].String(), "as admin  (admins only)") {
+	if !strings.Contains(m.logs["admin"].String(), "as admin  (isolated)") {
 		t.Fatalf("connect log:\n%s", m.logs["admin"])
 	}
 	r := m.run("admin", "ssh", "echo SELF$((20+1))\nexit\n", "-tt", "-J", host, "node+admin")

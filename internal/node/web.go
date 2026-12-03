@@ -57,7 +57,7 @@ func (s *innerServer) endWeb(w *webSession) {
 }
 
 // serveWeb runs one web terminal on a relayed stream. Only keys tunn.sh
-// pushed for this node (paired browsers, admins) complete the handshake;
+// pushed for this node (devices) complete the handshake;
 // tunn.sh itself only ever sees ciphertext.
 func (s *innerServer) serveWeb(c net.Conn) {
 	defer c.Close()

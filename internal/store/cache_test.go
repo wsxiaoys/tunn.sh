@@ -167,7 +167,7 @@ func TestCacheServesReadsFromRAM(t *testing.T) {
 	wantCmds(t, "Room", e.rec.take())
 
 	r, m, ok, _ := e.Lookup(admin)
-	if !ok || r.ID != room.ID || !m.Admin {
+	if !ok || r.ID != room.ID || m.Kind == "" {
 		t.Fatalf("Lookup from cache = %+v %+v %v", r, m, ok)
 	}
 	wantCmds(t, "Lookup", e.rec.take())
@@ -219,7 +219,7 @@ func TestCacheTwoInstances(t *testing.T) {
 		t.Fatal(err)
 	}
 	b.deliver(t) // B caches nothing of it yet: ignored
-	if r, m, ok, _ := b.Lookup(admin); !ok || r.ID != room.ID || !m.Admin {
+	if r, m, ok, _ := b.Lookup(admin); !ok || r.ID != room.ID || m.Kind == "" {
 		t.Fatalf("B lookup of A's room: %+v %+v %v", r, m, ok)
 	}
 	wantCmds(t, "B miss", b.rec.take(), "get "+redisKeyKey(admin), "get "+redisRoomKey(room.ID))
@@ -291,7 +291,7 @@ func TestCacheTwoInstances(t *testing.T) {
 	if b.cached(room.ID) != 5 {
 		t.Fatalf("B's cached rev = %d, want the pre-approval 5", b.cached(room.ID))
 	}
-	if r, m, ok, _ := b.Lookup(browser); !ok || r.ID != room.ID || !m.Device {
+	if r, m, ok, _ := b.Lookup(browser); !ok || r.ID != room.ID || m.Kind != KindApp {
 		t.Fatalf("B claim lookup of the approved device: %+v %+v %v", r, m, ok)
 	}
 	b.deliver(t)
@@ -439,7 +439,7 @@ func TestCacheReadThroughRacingEventDoesNotWarm(t *testing.T) {
 func TestCacheRevisionNeverGoesBack(t *testing.T) {
 	c := NewCache(NewRedis(nil, "a"))
 	at := func(rev uint64) Room {
-		return Room{ID: "r", Rev: rev, Members: []Member{{Name: "admin", Key: "k", Access: Access{Admin: true}}}}
+		return Room{ID: "r", Rev: rev, Members: []Member{{Name: "admin", Key: "k", Access: Access{Kind: KindSSH}}}}
 	}
 	c.put(at(7))                      // the room as this edge last served it
 	c.ApplyRoomChanged("r", 9, false) // a newer revision on another edge evicts it
@@ -457,7 +457,7 @@ func TestCacheRevisionNeverGoesBack(t *testing.T) {
 // it: the close raises the floor past every revision that may still arrive.
 func TestCacheCloseBlocksStaleWarm(t *testing.T) {
 	c := NewCache(NewRedis(nil, "a"))
-	stale := Room{ID: "r", Rev: 3, Members: []Member{{Name: "admin", Key: "k", Access: Access{Admin: true}}}}
+	stale := Room{ID: "r", Rev: 3, Members: []Member{{Name: "admin", Key: "k", Access: Access{Kind: KindSSH}}}}
 	c.ApplyRoomChanged("r", 4, true) // the room is gone
 	c.put(stale)
 	if _, ok := c.rooms["r"]; ok {

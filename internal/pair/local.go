@@ -7,7 +7,7 @@ import (
 )
 
 // localLinks keeps links in this process: a map by secret, and a channel the
-// claimer waits on, so the admin and the claimer must share the process.
+// claimer waits on, so the TUI and the claimer must share the process.
 type localLinks struct {
 	mu    sync.Mutex
 	links map[string]*Link // secret → link

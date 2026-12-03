@@ -5,7 +5,7 @@ import (
 	"tunn.sh/internal/store"
 )
 
-// ── room operations (used by the admin TUI) ────────────────────────────────
+// ── room operations (used by the TUI) ──────────────────────────────────────
 
 // AddMember authorizes a key and pushes the new caller-key sets to the
 // room's nodes. An empty name is derived (§1.4).
@@ -30,7 +30,7 @@ func (m *Mesh) UpdateMember(roomID, name, newName string, a store.Access) (store
 	if n := m.node(roomID, mem.Key); n != nil && !mem.Node {
 		n.kick(ErrNoLongerNode.Error())
 	}
-	if !mem.Device {
+	if mem.Kind == "" {
 		m.kickDevice(mem.Key)
 	}
 	m.syncKeys(roomID)
@@ -53,8 +53,8 @@ func (m *Mesh) AddDevice(roomID, key, label string) (store.Member, error) {
 // Enroll authorizes key as a node: the invite flow's approve step. An
 // unknown key becomes a node-only member whose empty name is derived and
 // refined from the node's hostname on its first tunnel, like any node added in
-// the TUI. A key already in the same room — the admin's own key, typically —
-// gains node access and keeps its name and its other access.
+// the TUI. A key already in the same room — a device key, typically — gains
+// node access and keeps its name and its other access.
 func (m *Mesh) Enroll(roomID, key string) (store.Member, error) {
 	room, mem, ok, err := m.Store.Lookup(key)
 	if err != nil {
@@ -64,9 +64,9 @@ func (m *Mesh) Enroll(roomID, key string) (store.Member, error) {
 		if room.ID != roomID {
 			return store.Member{}, store.ErrKeyTaken
 		}
-		// An existing same-room member (an admin, typically) gains node
-		// access while keeping its other access. A device key cannot become
-		// a node: Access.valid drops Node when Device is set, so the caller's
+		// An existing same-room member (a device, typically) gains node
+		// access while keeping its other access. An app cannot become a
+		// node: Access.valid drops Node when Kind is "app", so the caller's
 		// post-check in cmdInvite still fails cleanly.
 		a := mem.Access
 		a.Node, a.Reachable = true, true

@@ -382,11 +382,11 @@ func deniedScript(pub Public, key string) string {
 	return `#!/bin/sh
 cat >&2 <<'EOF'
 tunn.sh: this machine's SSH key is not authorized as a node.
-Ask a room admin to authorize it in "` + pub.SSH() + `" ([1] nodes → a):
+Authorize it from the room's TUI (a device key, ` + pub.SSH() + `, [1] nodes → a):
 
   ` + key + `
 
-Or join with an invite code the admin minted there ([1] nodes → i):
+Or join with an invite code minted there ([1] nodes → i):
 
   ` + pub.SSH() + ` connect --code <code> | sh
 
@@ -401,7 +401,7 @@ func inviteErrorScript(pub Public, reason string) string {
 	return `#!/bin/sh
 cat >&2 <<'EOF'
 tunn.sh: ` + reason + `
-Ask a room admin to mint an invite code in "` + pub.SSH() + `" ([1] nodes → i), then run:
+Mint an invite code in the room's TUI (a device key, ` + pub.SSH() + `, [1] nodes → i), then run:
 
   ` + pub.SSH() + ` connect --code <code> | sh
 

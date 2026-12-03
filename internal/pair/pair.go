@@ -1,6 +1,6 @@
-// Package pair holds the one-time secrets an admin creates in the TUI: browser
+// Package pair holds the one-time secrets a room device creates in the TUI: browser
 // pairing links and node invite codes. A browser or a
-// machine claims one, waits, and the admin then approves or denies it in the
+// machine claims one, waits, and the room then approves or denies it in the
 // TUI.
 //
 // It is shared by internal/tui (creates, approves), internal/web (claims
@@ -87,9 +87,9 @@ func GroupCode(code string) string {
 
 // Errors returned to a claiming browser or machine.
 var (
-	ErrInvalid  = errors.New("this pairing link is invalid, expired or already used; ask an admin for a new one")
-	ErrDenied   = errors.New("the admin did not approve this browser")
-	ErrCanceled = errors.New("the admin closed the pairing dialog")
+	ErrInvalid  = errors.New("this pairing link is invalid, expired or already used; ask for a new one")
+	ErrDenied   = errors.New("this browser was not approved")
+	ErrCanceled = errors.New("the pairing dialog was closed")
 )
 
 // Registry is the set of live pairing links and invite codes. Where they
@@ -124,7 +124,7 @@ func New() *Registry {
 	return r
 }
 
-// Claim is a browser or machine waiting for the admin's decision.
+// Claim is a browser or machine waiting for the room's decision.
 type Claim struct {
 	Kind        Kind   `json:"kind"`
 	Key         string `json:"key"` // public key, authorized_keys form
@@ -132,13 +132,13 @@ type Claim struct {
 	Label       string `json:"label"` // suggested name, e.g. "chrome-macos"
 }
 
-// Result is the admin's decision for a claim.
+// Result is the room's decision for a claim.
 type Result struct {
 	Name string // the member's name when approved
 	Err  error
 }
 
-// Link is one pairing link or invite code, owned by the admin TUI session
+// Link is one pairing link or invite code, owned by the TUI session
 // that created it.
 type Link struct {
 	reg     *Registry
@@ -171,7 +171,7 @@ func (r *Registry) Create(room string, kind Kind) *Link {
 	return l
 }
 
-// Claim registers a claimer on the link with secret and waits for the admin
+// Claim registers a claimer on the link with secret and waits for the room
 // (or ctx, or expiry). The link is single use: a second claim fails. It
 // returns the room id and the member name once approved. A node code is
 // normalized before lookup, so typing is forgiving. The claim's Kind must

@@ -128,7 +128,7 @@ func (m Model) confirmView(W int) string {
 	}
 	title, what := "Revoke "+mem.Name+"?", "Its tunnel and access close immediately."
 	switch {
-	case m.tab == tabNodes && mem.Admin:
+	case m.tab == tabNodes && mem.Kind != "":
 		title, what = "Remove node "+mem.Name+"?", "The key keeps ssh access; only its tunnel closes."
 	case m.tab == tabDevices && mem.Node:
 		title, what = "Remove ssh access from "+mem.Name+"?", "The key stays node "+mem.Name+"."
