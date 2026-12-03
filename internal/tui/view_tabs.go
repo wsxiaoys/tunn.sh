@@ -269,7 +269,7 @@ func (m Model) keyLine(label, key string, W int) string {
 	return t.Muted.Render(padRight(label, detailLabelW)) + t.Text.Render(truncate(key, max(W-detailLabelW, 10)))
 }
 
-// devicesView lists what may use the room — ssh keys and paired browsers —
+// devicesView lists what may use the room — ssh keys and paired devices —
 // with a uniform presence status. The key is in the detail block below.
 
 func (m Model) devicesView(W int) string {
@@ -278,7 +278,7 @@ func (m Model) devicesView(W int) string {
 	cells := func(i int) ([]string, bool) {
 		mem := rows[i]
 		if mem.Device {
-			return []string{mem.Name, "browser", m.deviceStatus(mem)}, true
+			return []string{mem.Name, "paired", m.deviceStatus(mem)}, true
 		}
 		return []string{m.you(mem), "ssh", m.sshStatus(mem)}, true
 	}
@@ -296,7 +296,7 @@ func (m Model) devicesView(W int) string {
 		})
 }
 
-// deviceStatus is a paired browser's presence: it is online while its relay
+// deviceStatus is a paired device's presence: it is online while its relay
 // socket is open, and offline after it closes.
 
 func (m Model) deviceStatus(mem store.Member) string {
@@ -319,7 +319,7 @@ func (m Model) presence(connected bool) string {
 	return "○ offline"
 }
 
-// lastSeen describes when a device was last online: a paired browser's relay
+// lastSeen describes when a device was last online: a paired device's relay
 // socket, or an ssh key's last open connection.
 
 func (m Model) lastSeen(mem store.Member) string {

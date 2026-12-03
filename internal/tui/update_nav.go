@@ -42,7 +42,7 @@ func memberByKey(r store.Room, key string) (store.Member, bool) {
 func (m Model) nodes() []store.Member { return m.room.Nodes() }
 
 // devices lists what may use this room: ssh keys (yours first), then paired
-// browsers.
+// devices.
 
 func (m Model) devices() []store.Member {
 	var out []store.Member
@@ -103,7 +103,7 @@ func (m Model) matches(mem store.Member) bool {
 	case tabDevices:
 		typ := "ssh"
 		if mem.Device {
-			typ = "browser"
+			typ = "paired"
 		}
 		return strings.Contains(typ, q)
 	}

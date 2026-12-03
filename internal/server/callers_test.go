@@ -26,8 +26,9 @@ func testCallerSession(c *callerSessions, room, caller, node string) *atomic.Boo
 
 // A room change re-runs the admitting predicate for the room's caller
 // sessions and closes exactly those it no longer admits: the
-// caller revoked, the caller downgraded, the node no longer reachable to
-// it, the room closed.
+// caller revoked (a paired device included), the caller downgraded, the node
+// no longer reachable to it, the room closed. A paired device reaches every
+// node, so only its own revocation or the room's close ends its session.
 func TestCallerSessionsRecheckOnRoomChange(t *testing.T) {
 	st, err := store.Open("")
 	if err != nil {
@@ -38,6 +39,7 @@ func TestCallerSessionsRecheckOnRoomChange(t *testing.T) {
 	m.OnRoomChanged(c.recheck)
 
 	admin, ops, gpu, peer, watcher, other := testKey(t), testKey(t), testKey(t), testKey(t), testKey(t), testKey(t)
+	phone, tablet := testKey(t), testKey(t)
 	room, err := st.CreateRoom(admin)
 	if err != nil {
 		t.Fatal(err)
@@ -55,6 +57,11 @@ func TestCallerSessionsRecheckOnRoomChange(t *testing.T) {
 			t.Fatal(err)
 		}
 	}
+	for name, key := range map[string]string{"phone": phone, "tablet": tablet} {
+		if _, err := m.AddDevice(room.ID, key, name); err != nil {
+			t.Fatal(err)
+		}
+	}
 	otherRoom, err := st.CreateRoom(other)
 	if err != nil {
 		t.Fatal(err)
@@ -65,6 +72,8 @@ func TestCallerSessionsRecheckOnRoomChange(t *testing.T) {
 		"peer":    testCallerSession(c, room.ID, peer, gpu),
 		"watcher": testCallerSession(c, room.ID, watcher, gpu),
 		"other":   testCallerSession(c, otherRoom.ID, other, gpu),
+		"phone":   testCallerSession(c, room.ID, phone, gpu),
+		"tablet":  testCallerSession(c, room.ID, tablet, gpu),
 	}
 	want := func(step string, closed ...string) {
 		t.Helper()
@@ -83,18 +92,22 @@ func TestCallerSessionsRecheckOnRoomChange(t *testing.T) {
 		t.Fatal(err)
 	}
 	want("caller revoked", "peer")
+	if err := m.RemoveMember(room.ID, "phone"); err != nil {
+		t.Fatal(err)
+	}
+	want("device revoked", "peer", "phone")
 	if _, err := m.SetReachable(room.ID, "gpu", false); err != nil {
 		t.Fatal(err)
 	}
-	want("node no longer reachable", "peer", "watcher")
+	want("node no longer reachable", "peer", "phone", "watcher")
 	if _, err := m.UpdateMember(room.ID, "ops", "ops", store.Access{Node: true}); err != nil {
 		t.Fatal(err)
 	}
-	want("caller downgraded", "peer", "watcher", "ops")
+	want("caller downgraded", "peer", "phone", "watcher", "ops")
 	if err := m.CloseRoom(room.ID); err != nil {
 		t.Fatal(err)
 	}
-	want("room closed", "peer", "watcher", "ops", "admin")
+	want("room closed", "peer", "phone", "watcher", "ops", "admin", "tablet")
 }
 
 // unavailableStore is a store whose reads all fail, as Redis down.

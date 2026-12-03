@@ -3,8 +3,10 @@
 // `ssh -J` (direct-tcpip) blind relay. It also builds the relay.tunn.sh HTTP
 // server (internal/web) sharing the same mesh.
 //
-// Device keys (paired browsers) are refused at this SSH front door:
-// they only work through the relay.
+// Device keys (paired browsers and apps) may use the client surface of this
+// SSH front door — `info`, `resolve`, `punch`, `relay`, `signal`, `diag` and
+// `ssh -J` (direct-tcpip) — but not the admin TUI or the node and admin
+// commands.
 package server
 
 import (
@@ -365,30 +367,54 @@ func (s *Server) PairLink(secret string) string {
 	return s.AppURL + "/pair#" + frag.Encode()
 }
 
-// refusedAtDoor refuses a session at the SSH front door: a paired browser's
-// key, or any key while the rooms cannot be read (an outage is no answer
-// about the key, so it is not told it has no room).
-func (s *Server) refusedAtDoor(sess ssh.Session) bool {
+// refusedAtDoor refuses any session at the SSH front door while the rooms
+// cannot be read (an outage is no answer about the key, so it is not told it
+// has no room). Otherwise it returns the key's membership, ok=false for a key
+// in no room.
+func (s *Server) refusedAtDoor(sess ssh.Session) (mem store.Member, ok, refused bool) {
 	_, mem, ok, err := s.Mesh.Store.Lookup(sessionKey(sess))
 	if err != nil {
 		log.Printf("ssh %s: %v", fingerprint(sess.PublicKey()), err)
 		fmt.Fprintf(sess.Stderr(), "tunn.sh: %v\n", store.ErrUnavailable)
 		_ = sess.Exit(1)
-		return true
+		return store.Member{}, false, true
 	}
-	if ok && mem.Device {
-		fmt.Fprintf(sess.Stderr(), "tunn.sh: this key is browser device %s; it only works in %s\n", mem.Name, s.AppURL)
-		_ = sess.Exit(1)
-		return true
+	return mem, ok, false
+}
+
+// deviceCommands are the commands a paired device (a browser or an app) may
+// run: the client discovery and dial surface, plus help. The admin TUI and
+// the node and admin commands (connect, download, ssh-config, skill, sync)
+// are refused; `ssh -J` to a node is handleDirectTCPIP's.
+var deviceCommands = map[string]bool{
+	"info": true, "resolve": true, "punch": true, "relay": true, "signal": true, "diag": true,
+	"help": true, "--help": true, "-h": true,
+}
+
+// refusedDevice refuses a paired device's session that is not one of
+// deviceCommands, with exit code 1.
+func refusedDevice(sess ssh.Session, mem store.Member, args []string) bool {
+	if len(args) > 0 && deviceCommands[args[0]] {
+		return false
 	}
-	return false
+	what := "the admin TUI"
+	if len(args) > 0 {
+		what = fmt.Sprintf("%q", args[0])
+	}
+	fmt.Fprintf(sess.Stderr(), "tunn.sh: this key is paired device %s; it may not run %s (a device may run info, resolve, punch, relay, signal, diag, and ssh -J to a node)\n", mem.Name, what)
+	_ = sess.Exit(1)
+	return true
 }
 
 func (s *Server) handleSession(sess ssh.Session) {
-	if s.refusedAtDoor(sess) {
+	mem, ok, refused := s.refusedAtDoor(sess)
+	if refused {
 		return
 	}
 	args := sess.Command()
+	if ok && mem.Device && refusedDevice(sess, mem, args) {
+		return
+	}
 	if len(args) == 0 {
 		s.shell(sess)
 		return
@@ -674,7 +700,7 @@ func (s *Server) cmdDownload(sess ssh.Session, args []string) int {
 
 // handleNode serves the outbound tunnel of a node.
 func (s *Server) handleNode(sess ssh.Session) {
-	if s.refusedAtDoor(sess) {
+	if _, _, refused := s.refusedAtDoor(sess); refused {
 		return
 	}
 	key := sessionKey(sess)
@@ -703,16 +729,13 @@ func (s *Server) handleDirectTCPIP(_ *ssh.Server, _ *gossh.ServerConn, nc gossh.
 		return
 	}
 	key := contextKey(ctx)
-	_, mem, ok, err := s.Mesh.Store.Lookup(key)
-	if err != nil {
+	if _, _, _, err := s.Mesh.Store.Lookup(key); err != nil {
 		log.Printf("ssh -J: %v", err)
 		_ = nc.Reject(gossh.ConnectionFailed, store.ErrUnavailable.Error())
 		return
 	}
-	if ok && mem.Device {
-		_ = nc.Reject(gossh.Prohibited, "browser device keys only work through "+s.AppURL)
-		return
-	}
+	// A paired device reaches every node of its room, as through the relay:
+	// openTarget's Mesh.Resolve applies mesh.Allowed.
 	// Resolve, then open and confirm the stream before accepting the
 	// channel: a node held by another edge is reached
 	// through the splice, and every failure is a reject with the same

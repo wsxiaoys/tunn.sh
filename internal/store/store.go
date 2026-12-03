@@ -43,13 +43,15 @@ var (
 
 // Access is what a key may do in its room. Node and Admin are independent;
 // Reachable only means something for nodes. Device excludes the other three:
-// a paired browser reaches every node through relay.tunn.sh but
-// can't manage the room or use the SSH front door.
+// a paired device (a browser or an app, enrolled by the pairing QR code or
+// link) reaches every node — through relay.tunn.sh, or through the SSH front
+// door's client commands and ssh -J — but can't manage the room or run as a
+// node.
 type Access struct {
 	Node      bool `json:"node,omitempty"`      // runs `connect`
 	Reachable bool `json:"reachable,omitempty"` // other nodes may ssh -J into it
 	Admin     bool `json:"admin,omitempty"`     // manages the room, reaches every node
-	Device    bool `json:"device,omitempty"`    // a paired browser (relay only)
+	Device    bool `json:"device,omitempty"`    // a paired device (browser or app)
 }
 
 // valid normalizes a and reports whether it grants anything.
