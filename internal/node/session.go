@@ -67,26 +67,10 @@ type session struct {
 	// and runPty holds the write lock while it clears and closes ptmx. Kept
 	// apart from mu, which must not be held across the stateTimeout call.
 	ptmxMu sync.RWMutex
-
-	// A herdr session does not run the herdr TUI: its attach loop runs `herdr
-	// terminal attach` for one unit (a pane), kept in herdrUnit and restarted
-	// on a fresh pty whenever the client picks another (see herdrAttach).
-	herdrUnit string
-	att       *herdrAttach
-	// herdrBusy counts the tab actions resolving for this session. The attach
-	// loop waits for the replacement unit a close will set while one is in
-	// flight, so a pane-level close cannot end the session (see herdrAttach).
-	herdrBusy int
-
-	// ts tracks the owning connection's resume transport, so the herdr attach
-	// loop releases the pane's exclusive terminal while the session is detached
-	// (no viewer) and re-attaches once it is back. Nil for a non-resume
-	// connection, which never detaches.
-	ts *transportState
 }
 
-func newSession(s *innerServer, sc *ssh.ServerConn, ch ssh.Channel, cs *connState, ts *transportState) *session {
-	return &session{srv: s, sc: sc, ch: ch, cs: cs, ts: ts, done: make(chan struct{}), status: newOscSniffer(), att: newHerdrAttach()}
+func newSession(s *innerServer, sc *ssh.ServerConn, ch ssh.Channel, cs *connState) *session {
+	return &session{srv: s, sc: sc, ch: ch, cs: cs, done: make(chan struct{}), status: newOscSniffer()}
 }
 
 func (s *session) serve(reqs <-chan *ssh.Request) {
@@ -320,11 +304,6 @@ func (s *session) launch() {
 			s.cs.setShell(s) // this login answers the connection's cwd queries
 		}
 		switch {
-		case hasPty && programName(s.srv.shell) == "herdr":
-			// A herdr session attaches one pane directly instead of the TUI,
-			// so the pane's own bytes (OSC 8 hyperlinks included) reach the
-			// client; see runHerdr.
-			go s.runHerdr()
 		case hasPty && s.srv.shell != "":
 			go s.run(customShell(s.srv.shell))
 		default:
@@ -388,6 +367,11 @@ func (s *session) run(cmd *exec.Cmd) {
 	agentSock := s.agentSock
 	cmd.Env = buildEnv(s.env, p, agentSock, s.sc)
 	s.mu.Unlock()
+	// A herdr session runs the herdr TUI, and gets a config file of its
+	// own so that TUI passes explicit hyperlinks through to the client.
+	if programName(s.srv.shell) == "herdr" {
+		cmd.Env = append(cmd.Env, herdrTUIEnv()...)
+	}
 	if home, err := os.UserHomeDir(); err == nil {
 		cmd.Dir = home
 	}
@@ -492,7 +476,7 @@ func (s *session) term() term {
 	if s.cmd != nil && s.cmd.Process != nil {
 		pid = s.cmd.Process.Pid
 	}
-	return term{ptmx: s.ptmx, pid: pid, shell: s.srv.shell, status: s.status, unit: s.herdrUnit}
+	return term{ptmx: s.ptmx, pid: pid, shell: s.srv.shell, status: s.status}
 }
 
 // state is this session's TermState, for the control channel's "state"
@@ -509,16 +493,12 @@ func (s *session) state() TermState {
 }
 
 // tabAction drives the tab action on this session's muxer, or fails when
-// there is none. Like state, it holds ptmxMu across the muxer query. A herdr
-// session drives units instead: select and new re-attach the pty child.
+// there is none. Like state, it holds ptmxMu across the muxer query.
 func (s *session) tabAction(action, id, workspace, harness string) error {
 	s.ptmxMu.RLock()
 	defer s.ptmxMu.RUnlock()
 	ctx, cancel := context.WithTimeout(context.Background(), stateTimeout)
 	defer cancel()
-	if s.herdrSession() {
-		return s.herdrTabAction(ctx, action, id, workspace, harness)
-	}
 	return muxerTabAction(ctx, s.term(), action, id, workspace, harness)
 }
 

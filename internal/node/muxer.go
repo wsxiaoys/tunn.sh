@@ -582,17 +582,16 @@ func herdrTabs(ctx context.Context, t term) ([]Tab, string) {
 	if pout, perr := runContext(ctx, "herdr", "pane", "list"); perr == nil {
 		panes = herdrPanesParse(pout)
 	}
-	units := herdrUnitsBuild(tabs, panes, t.unit)
+	units := herdrUnitsBuild(tabs, panes, "")
 	if c := activeUnitCwd(units); c != "" {
 		cwd = c
 	}
 	return units, cwd
 }
 
-// herdrUnitsBuild flattens herdr's tabs and panes into attach units, one per
+// herdrUnitsBuild flattens herdr's tabs and panes into units, one per
 // pane, ordered by (workspace, tab, pane). A unit's id is the pane's pane_id —
-// the handle a client echoes back; the node resolves it to the terminal_id
-// `herdr terminal attach` takes (herdrAttachTarget). A tab the pane listing
+// the handle a client echoes back. A tab the pane listing
 // omits contributes one unit derived from the tab itself, so a partial listing
 // still yields a unit.
 func herdrUnitsBuild(tabs []Tab, panes []rawPaneStatus, selected string) []Tab {
@@ -1193,31 +1192,6 @@ func herdrCloseTab(ctx context.Context, _ term, id string) error {
 
 // ── herdr units: attach handles ─────────────────────────────────────────────
 
-// herdrTerminalAttachDiagnostic is the sentence herdr prints (to the attached
-// terminal, with a non-zero exit) when a terminal is already claimed.
-const herdrTerminalAttachDiagnostic = "already has an attached client"
-
-// herdrAttachArgv is `herdr terminal attach`'s argv: the terminal id, then
-// --takeover when the attach is forced (the flag goes after the id).
-func herdrAttachArgv(unit string, takeover bool) []string {
-	args := []string{"terminal", "attach", unit}
-	if takeover {
-		args = append(args, "--takeover")
-	}
-	return args
-}
-
-// herdrHasTerminalAttach reports whether the installed herdr has the
-// `terminal attach` verb. An older herdr has no `terminal` command at all, so
-// the probe fails and the session refuses rather than falling back to the TUI.
-func herdrHasTerminalAttach(ctx context.Context) bool {
-	out, err := runContext(ctx, "herdr", "terminal", "attach", "--help")
-	if err != nil {
-		return false
-	}
-	return strings.Contains(strings.ToLower(string(out)), "attach")
-}
-
 // herdrPanes lists herdr's panes once, for the unit lookups below.
 func herdrPanes(ctx context.Context) []rawPaneStatus {
 	out, err := runContext(ctx, "herdr", "pane", "list")
@@ -1232,49 +1206,6 @@ func herdrPanes(ctx context.Context) []rawPaneStatus {
 // terminal id `herdr terminal attach` takes (herdrUnitAttachTarget).
 func herdrUnitID(p rawPaneStatus) string {
 	return firstNonEmpty(p.PaneID, p.TerminalID)
-}
-
-// herdrUnitAttachTarget is the terminal id `herdr terminal attach` takes for
-// one pane record: its terminal id, else its pane id.
-func herdrUnitAttachTarget(p rawPaneStatus) string {
-	return firstNonEmpty(p.TerminalID, p.PaneID)
-}
-
-// herdrAttachTarget is the terminal id to attach for a client-visible unit id
-// (a pane id), "" when the unit is unknown.
-func herdrAttachTarget(ctx context.Context, unit string) string {
-	for _, p := range herdrPanes(ctx) {
-		if herdrUnitID(p) == unit {
-			return herdrUnitAttachTarget(p)
-		}
-	}
-	return ""
-}
-
-// herdrAttachTargetFor resolves the terminal id to attach for a client-visible
-// unit id, bounded so a wedged herdr cannot hang the attach loop. An id herdr
-// no longer lists is passed through as-is, so a stale selection still fails
-// visibly rather than attaching elsewhere.
-func herdrAttachTargetFor(unit string) string {
-	ctx, cancel := context.WithTimeout(context.Background(), stateTimeout)
-	defer cancel()
-	if target := herdrAttachTarget(ctx, unit); target != "" {
-		return target
-	}
-	return unit
-}
-
-// herdrFocusedUnit is the client-visible id (a pane id) of herdr's focused
-// pane, "" when none.
-func herdrFocusedUnit(ctx context.Context) string {
-	for _, p := range herdrPanes(ctx) {
-		if p.Focused {
-			if id := herdrUnitID(p); id != "" {
-				return id
-			}
-		}
-	}
-	return ""
 }
 
 // herdrUnitTab is the tab a unit belongs to, "" when the unit is unknown.

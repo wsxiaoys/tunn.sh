@@ -52,7 +52,7 @@ type directMesh struct {
 	nodeDone   chan struct{}
 	nodeCache  string
 	// nodeShell is the node's --shell command ("" = login shell). A herdr
-	// switch test sets it to a stand-in herdr so the node runs runHerdr.
+	// test sets it to a stand-in herdr so the node runs that as the shell.
 	nodeShell string
 
 	// rt is the caller's isolated XDG_RUNTIME_DIR (see runtimeDir).

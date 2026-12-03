@@ -4,7 +4,6 @@ import (
 	"encoding/hex"
 	"io"
 	"net"
-	"sync"
 	"time"
 
 	"tunn.sh/internal/resume"
@@ -163,94 +162,4 @@ func (s *innerServer) bindWebResumeOwner(c net.Conn, peer [32]byte) {
 		return
 	}
 	s.webResume.AttachOwner(vc.SID(), webResumeOwner(peer))
-}
-
-// transportState tracks whether the resume transport of one inner SSH
-// connection is currently up. A resumed session deliberately outlives a client
-// detach for the reattach grace window, but while it is detached it has no
-// viewer: anything it holds exclusively for its viewer — above all a herdr
-// pane's `terminal attach` child, which claims the terminal exclusively — must
-// be released, or the next client's attach is refused for the whole window.
-// The herdr loop parks on this state and re-attaches once the transport is
-// back (see herdrAttachLoop).
-//
-// A nil *transportState (a non-resume connection, or a test session) is always
-// up, so nothing is ever suspended for it.
-type transportState struct {
-	mu     sync.Mutex
-	up     bool
-	upCh   chan struct{} // closed and replaced each time the transport comes up
-	downCh chan struct{} // closed and replaced each time it goes down
-}
-
-func newTransportState() *transportState {
-	return &transportState{up: true, upCh: make(chan struct{}), downCh: make(chan struct{})}
-}
-
-// set records a transport state change; a repeated value is a no-op. It is the
-// callback registered with resume.VirtualConn.OnTransport.
-func (t *transportState) set(up bool) {
-	if t == nil {
-		return
-	}
-	t.mu.Lock()
-	defer t.mu.Unlock()
-	if t.up == up {
-		return
-	}
-	t.up = up
-	if up {
-		close(t.upCh)
-		t.upCh = make(chan struct{})
-	} else {
-		close(t.downCh)
-		t.downCh = make(chan struct{})
-	}
-}
-
-// isUp reports whether the transport is currently up.
-func (t *transportState) isUp() bool {
-	if t == nil {
-		return true
-	}
-	t.mu.Lock()
-	defer t.mu.Unlock()
-	return t.up
-}
-
-// down returns a channel that closes when the transport next goes down. It is
-// nil (a channel that never fires) when the state is nil.
-func (t *transportState) down() <-chan struct{} {
-	if t == nil {
-		return nil
-	}
-	t.mu.Lock()
-	defer t.mu.Unlock()
-	return t.downCh
-}
-
-// waitUp blocks while the transport is detached, returning true once it is up
-// again. It returns false when clientGone or drained fires first, i.e. the
-// owning session ended while detached. A transport that is already up (or a nil
-// state) returns true at once.
-func (t *transportState) waitUp(clientGone, drained <-chan struct{}) bool {
-	if t == nil {
-		return true
-	}
-	for {
-		t.mu.Lock()
-		if t.up {
-			t.mu.Unlock()
-			return true
-		}
-		wait := t.upCh
-		t.mu.Unlock()
-		select {
-		case <-wait:
-		case <-clientGone:
-			return false
-		case <-drained:
-			return false
-		}
-	}
 }

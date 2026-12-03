@@ -1,8 +1,6 @@
 package node
 
 import (
-	"context"
-	"errors"
 	"strings"
 	"testing"
 	"unicode"
@@ -161,36 +159,6 @@ func TestHerdrUnitTitleNeverEmpty(t *testing.T) {
 		if strings.TrimSpace(u.Title) == "" {
 			t.Errorf("unit %s has an empty title", u.ID)
 		}
-	}
-}
-
-// TestHerdrUnitIDRoundTrip: the client-visible id is the pane id, and every
-// lookup the ctrl ops use resolves it — the tab, the pane, and the terminal id
-// `herdr terminal attach` takes.
-func TestHerdrUnitIDRoundTrip(t *testing.T) {
-	withRun(t, func(_ context.Context, name string, args ...string) ([]byte, error) {
-		if name == "herdr" && len(args) >= 2 && args[0] == "pane" && args[1] == "list" {
-			return []byte(`{"result":{"panes":[` +
-				`{"pane_id":"w1F:p4N","terminal_id":"term_661ad92ebd2a51","tab_id":"w1F:t7","focused":true}]}}`), nil
-		}
-		return nil, errors.New("unexpected " + name)
-	})
-	ctx := context.Background()
-	if got := herdrUnitID(rawPaneStatus{PaneID: "w1F:p4N", TerminalID: "term_661ad92ebd2a51"}); got != "w1F:p4N" {
-		t.Errorf("herdrUnitID = %q, want the pane id w1F:p4N", got)
-	}
-	if got := herdrUnitTab(ctx, "w1F:p4N"); got != "w1F:t7" {
-		t.Errorf("herdrUnitTab = %q, want w1F:t7", got)
-	}
-	if got := herdrUnitPaneID(ctx, "w1F:p4N"); got != "w1F:p4N" {
-		t.Errorf("herdrUnitPaneID = %q, want w1F:p4N", got)
-	}
-	if got := herdrFocusedUnit(ctx); got != "w1F:p4N" {
-		t.Errorf("herdrFocusedUnit = %q, want the pane id w1F:p4N", got)
-	}
-	// The attach target is the terminal id, not the client-visible pane id.
-	if got := herdrAttachTarget(ctx, "w1F:p4N"); got != "term_661ad92ebd2a51" {
-		t.Errorf("herdrAttachTarget = %q, want term_661ad92ebd2a51", got)
 	}
 }
 
