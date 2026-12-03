@@ -22,6 +22,17 @@ func newVirtualConn(s *session) *VirtualConn { return &VirtualConn{s: s} }
 // SID returns the session id, for logging and owner tagging.
 func (v *VirtualConn) SID() SID { return v.s.sid }
 
+// OnTransport registers f to observe the logical session's transport coming and
+// going: f(true) as soon as a transport is installed (immediately, if one is
+// already up when f is registered, and again after every reattach) and f(false)
+// when the transport detaches or the session ends. The session itself survives
+// both, so a consumer uses this to drop anything it only needs while a viewer is
+// present — e.g. a node hanging up an exclusive terminal its detached session
+// would otherwise keep claimed for the whole reattach grace window. f runs on
+// the session's own goroutines and must not block or call back into the session;
+// a nil f clears any previous registration.
+func (v *VirtualConn) OnTransport(f func(up bool)) { v.s.setConnCallback(f) }
+
 // Read implements net.Conn.
 func (v *VirtualConn) Read(p []byte) (int, error) { return v.s.read(p) }
 

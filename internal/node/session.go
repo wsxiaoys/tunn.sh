@@ -68,10 +68,16 @@ type session struct {
 	herdrUnit string
 	herdrTty  *os.File
 	att       *herdrAttach
+
+	// ts tracks the owning connection's resume transport, so the herdr attach
+	// loop releases the pane's exclusive terminal while the session is detached
+	// (no viewer) and re-attaches once it is back. Nil for a non-resume
+	// connection, which never detaches.
+	ts *transportState
 }
 
-func newSession(s *innerServer, sc *ssh.ServerConn, ch ssh.Channel, cs *connState) *session {
-	return &session{srv: s, sc: sc, ch: ch, cs: cs, done: make(chan struct{}), status: newOscSniffer(), att: newHerdrAttach()}
+func newSession(s *innerServer, sc *ssh.ServerConn, ch ssh.Channel, cs *connState, ts *transportState) *session {
+	return &session{srv: s, sc: sc, ch: ch, cs: cs, ts: ts, done: make(chan struct{}), status: newOscSniffer(), att: newHerdrAttach()}
 }
 
 func (s *session) serve(reqs <-chan *ssh.Request) {

@@ -6,6 +6,8 @@ import (
 	"io"
 	"os"
 	"os/exec"
+	"path/filepath"
+	"strconv"
 	"strings"
 	"sync"
 	"syscall"
@@ -471,4 +473,104 @@ func envHasPrefix(env []string, prefix string) bool {
 		}
 	}
 	return false
+}
+
+// TestHerdrAttachReleasedWhenTransportDetaches pins the device bug: while a
+// resumed session's transport is detached (waiting out the reattach grace
+// window) the session has no viewer, so its attach child must be hung up — a
+// child left holding the pane's exclusive terminal refuses every later client
+// for the whole window. The session itself must survive (park), and the child
+// must come back when the transport does, so the pane paints again.
+func TestHerdrAttachReleasedWhenTransportDetaches(t *testing.T) {
+	herdrRunContext(t, `{"result":{"panes":[{"pane_id":"w1:p1","terminal_id":"term_1","tab_id":"w1:t1","focused":true}]}}`)
+
+	// The fake child records its own pid (as its process-group leader) so the
+	// test never races the loop's Start() by reading cmd.Process.
+	pidFile := filepath.Join(t.TempDir(), "child.pid")
+	spawned := make(chan struct{}, 8)
+	restore := herdrAttachSpawn
+	t.Cleanup(func() { herdrAttachSpawn = restore })
+	herdrAttachSpawn = func(_ string, _ bool, tty *os.File, _ []string, _ string) (*exec.Cmd, error) {
+		// Linger like a real attached client (the pty owner).
+		cmd := exec.Command("sh", "-c", "echo $$ > "+pidFile+"; exec sleep 30")
+		cmd.Stdin, cmd.Stdout, cmd.Stderr = tty, tty, tty
+		cmd.SysProcAttr = &syscall.SysProcAttr{Setsid: true, Setctty: true}
+		spawned <- struct{}{}
+		return cmd, nil
+	}
+
+	ch := newFakeChannel()
+	s := herdrTestSession(ch)
+	ts := newTransportState()
+	s.ts = ts
+	go s.runHerdr()
+
+	select {
+	case <-spawned:
+	case <-time.After(5 * time.Second):
+		t.Fatal("no attach child was spawned")
+	}
+	pid := readChildPid(t, pidFile)
+
+	// Detach: the child must be hung up, and the session must NOT end.
+	ts.set(false)
+	waitProcessGone(t, pid, 5*time.Second)
+	select {
+	case <-s.done:
+		t.Fatal("the session ended on detach; it must park and keep the pty")
+	default:
+	}
+
+	// No child is spawned while detached: nothing may claim the terminal.
+	select {
+	case <-spawned:
+		t.Fatal("a child was spawned while the transport was detached")
+	case <-time.After(300 * time.Millisecond):
+	}
+
+	// Reattach: the pane is attached again on the same pty.
+	ts.set(true)
+	select {
+	case <-spawned:
+	case <-time.After(5 * time.Second):
+		t.Fatal("no re-attach after the transport returned; the pane stays dead")
+	}
+
+	// End the session by hanging up the caller, as the other tests do.
+	_ = ch.Close()
+	select {
+	case <-s.done:
+	case <-time.After(2 * time.Second):
+		t.Fatal("the session did not end after the caller went away")
+	}
+}
+
+// readChildPid waits for the fake attach child to write its pid file.
+func readChildPid(t *testing.T, path string) int {
+	t.Helper()
+	deadline := time.Now().Add(5 * time.Second)
+	for {
+		if b, err := os.ReadFile(path); err == nil {
+			if p, err := strconv.Atoi(strings.TrimSpace(string(b))); err == nil && p > 0 {
+				return p
+			}
+		}
+		if time.Now().After(deadline) {
+			t.Fatalf("the attach child never wrote its pid to %s", path)
+		}
+		time.Sleep(5 * time.Millisecond)
+	}
+}
+
+// waitProcessGone fails unless pid has exited within d.
+func waitProcessGone(t *testing.T, pid int, d time.Duration) {
+	t.Helper()
+	deadline := time.Now().Add(d)
+	for time.Now().Before(deadline) {
+		if err := syscall.Kill(pid, 0); err != nil {
+			return
+		}
+		time.Sleep(10 * time.Millisecond)
+	}
+	t.Fatalf("process %d is still alive after %v", pid, d)
 }

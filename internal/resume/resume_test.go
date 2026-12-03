@@ -1214,3 +1214,39 @@ func (d *dropAfterReadConn) Write(p []byte) (int, error) {
 	d.onWrite()
 	return d.Conn.Write(p)
 }
+
+// TestVirtualConnOnTransport pins the transport observer a node uses to release
+// an exclusive resource (a herdr pane's terminal attach child) when a session
+// detaches: registration on a live transport reports "up" at once, a detach
+// reports "down", and the reattach reports "up" again.
+func TestVirtualConnOnTransport(t *testing.T) {
+	h, _, vc, _ := connect(t, ServerDefaults(), ClientDefaults())
+
+	events := make(chan bool, 16)
+	vc.OnTransport(func(up bool) { events <- up })
+
+	if got := nextTransportEvent(t, events); !got {
+		t.Fatalf("registration event = %v, want true (a live transport is reported at once)", got)
+	}
+
+	h.cut()
+	if got := nextTransportEvent(t, events); got {
+		t.Fatalf("event after cut = %v, want false (detached)", got)
+	}
+	if got := nextTransportEvent(t, events); !got {
+		t.Fatalf("event after reattach = %v, want true (back up)", got)
+	}
+}
+
+// nextTransportEvent returns the next transport up/down event, or fails if none
+// arrives.
+func nextTransportEvent(t *testing.T, events <-chan bool) bool {
+	t.Helper()
+	select {
+	case got := <-events:
+		return got
+	case <-time.After(5 * time.Second):
+		t.Fatal("no transport event arrived")
+		return false
+	}
+}
