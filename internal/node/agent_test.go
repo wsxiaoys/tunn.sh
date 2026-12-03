@@ -156,13 +156,13 @@ func TestAgentForwardingRejectedAfterStart(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	// The session must still be running when the request is refused. Block on
-	// stdin, not `sleep 30`: a client that closes the channel while the command
-	// is still being launched can slip past hangup (s.cmd is not set yet), and
-	// an `sh -c sleep 30` would then linger, tracked, for its full 30s — which
-	// a later test's self-upgrade reapChildren blocks on. A stdin read ends the
-	// moment the channel closes.
-	if err := sess.Start("read x"); err != nil {
+	// The session must still be running when the request is refused, so use a
+	// long stand-in. This is safe even though the test closes the channel
+	// immediately after Start: a close during launch still reaches the
+	// command's group (see recordCmd in session.go), so `sleep 30` is hung up
+	// with the caller instead of lingering, tracked, for its full 30s and
+	// stalling a later test's self-upgrade reapChildren.
+	if err := sess.Start("sleep 30"); err != nil {
 		t.Fatal(err)
 	}
 	if ok, _ := sess.SendRequest("auth-agent-req@openssh.com", true, nil); ok {
