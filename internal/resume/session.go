@@ -240,6 +240,13 @@ type session struct {
 	done chan struct{}
 
 	onClose func(*session)
+	// onConn, when non-nil, observes transport up/down transitions: it is
+	// called with true whenever a transport is installed (OPEN or REATTACH)
+	// and false when the session detaches or terminates. It runs without mu
+	// held and must not call back into the session. A consumer uses it to
+	// release a resource the session holds only while a viewer is present
+	// (e.g. an exclusive terminal a detached session should not keep).
+	onConn func(up bool)
 }
 
 func newSession(id SID, secret []byte, cfg Config, r role) *session {
@@ -298,11 +305,15 @@ func (s *session) terminate(err error) {
 	tr := s.tr
 	s.tr = nil
 	s.broadcastLocked()
+	cb := s.onConn
 	s.mu.Unlock()
 
 	close(s.done)
 	if tr != nil {
 		tr.Close()
+	}
+	if cb != nil {
+		cb(false)
 	}
 	if s.onClose != nil {
 		s.onClose(s)
@@ -344,9 +355,13 @@ func (s *session) detach(gen uint64) {
 	tr := s.tr
 	s.tr = nil
 	s.broadcastLocked()
+	cb := s.onConn
 	s.mu.Unlock()
 	if tr != nil {
 		tr.Close()
+	}
+	if cb != nil {
+		cb(false)
 	}
 	if closing {
 		s.terminate(net.ErrClosed)
@@ -376,8 +391,8 @@ func (s *session) trimLocked() {
 // replayStart is recoverable from the retained window.
 func (s *session) setReattach(tr net.Conn, replayStart uint64) (uint64, bool) {
 	s.mu.Lock()
-	defer s.mu.Unlock()
 	if s.closed || replayStart < s.out.start || replayStart > s.sendOffset {
+		s.mu.Unlock()
 		return 0, false
 	}
 	old := s.tr
@@ -391,8 +406,13 @@ func (s *session) setReattach(tr net.Conn, replayStart uint64) (uint64, bool) {
 	s.lastPingSent = time.Time{}
 	s.detachedAt = time.Time{}
 	s.broadcastLocked()
+	cb := s.onConn
+	s.mu.Unlock()
 	if old != nil {
 		go old.Close()
+	}
+	if cb != nil {
+		cb(true)
 	}
 	return gen, true
 }
@@ -408,7 +428,11 @@ func (s *session) setOpen(tr net.Conn) uint64 {
 	s.lastRecv = time.Now()
 	s.lastPingSent = time.Time{}
 	s.broadcastLocked()
+	cb := s.onConn
 	s.mu.Unlock()
+	if cb != nil {
+		cb(true)
+	}
 	return gen
 }
 
@@ -520,6 +544,20 @@ func (s *session) setOwner(owner string) {
 	s.mu.Lock()
 	s.owner = owner
 	s.mu.Unlock()
+}
+
+// setConnCallback registers f to observe transport up/down transitions. When
+// the session already has a live transport at registration f is called with
+// true at once, so a consumer that registers after OPEN does not miss the
+// initial "up". f runs without s.mu held.
+func (s *session) setConnCallback(f func(up bool)) {
+	s.mu.Lock()
+	s.onConn = f
+	up := f != nil && s.connected && !s.closed
+	s.mu.Unlock()
+	if up {
+		f(true)
+	}
 }
 
 // ownerOf returns the owner tag.

@@ -76,22 +76,27 @@ func killAttach(cmd *exec.Cmd) {
 	}
 }
 
-// watchAttach hangs cmd up the moment either herdr's refusal diagnostic appears
-// in diag or the caller goes away (clientGone closes), and returns a stop that
-// ends the watch once Wait has returned for any reason.
+// watchAttach hangs cmd up the moment any of three things happens: herdr's
+// refusal diagnostic appears in diag, the caller goes away (clientGone closes),
+// or the resume transport detaches (transportDown closes), and returns a stop
+// that ends the watch once Wait has returned for any reason.
 //
-// The two events mean the running child can no longer do useful work: the
-// refused client prints the line and then stays alive, so Wait alone would
-// never return and the --takeover retry would be unreachable; and an attach
-// child that outlives its session keeps holding the terminal for every later
-// client, so it must be reaped. Either one kills the child so the loop's Wait
-// returns promptly.
+// Each event means the running child can no longer do useful work: the refused
+// client prints the line and then stays alive, so Wait alone would never return
+// and the --takeover retry would be unreachable; an attach child that outlives
+// its session keeps holding the terminal for every later client; and a detached
+// session has no viewer, so its child must release the pane's exclusive terminal
+// rather than keeping it claimed for the whole reattach grace window. Any of the
+// three kills the child so the loop's Wait returns promptly.
+//
+// transportDown may be nil (no resume transport, or a test): a nil channel never
+// fires.
 //
 // refusal is checked only while a --takeover retry is still available: the
 // diagnostic is a substring, and once takeover has been tried a stray match in
-// the pane's own output must not fail a working session. The caller-gone kill
-// is armed unconditionally.
-func watchAttach(diag *diagScanner, cmd *exec.Cmd, clientGone <-chan struct{}, watchRefusal bool) (stop func()) {
+// the pane's own output must not fail a working session. The caller-gone and
+// transport-down kills are armed unconditionally.
+func watchAttach(diag *diagScanner, cmd *exec.Cmd, clientGone, transportDown <-chan struct{}, watchRefusal bool) (stop func()) {
 	stopc := make(chan struct{})
 	stopped := make(chan struct{})
 	go func() {
@@ -103,6 +108,9 @@ func watchAttach(diag *diagScanner, cmd *exec.Cmd, clientGone <-chan struct{}, w
 			case <-stopc:
 				return
 			case <-clientGone:
+				killAttach(cmd)
+				return
+			case <-transportDown:
 				killAttach(cmd)
 				return
 			case <-t.C:
@@ -318,9 +326,21 @@ func (s *session) herdrAttachLoop(ptmx, tty *os.File, env []string, dir, unit st
 		if next, ok := s.att.pending(); ok {
 			unit, takeover = next, false
 		}
+		// A detached session has no viewer, so it must not keep holding the
+		// pane's exclusive terminal (a later client's attach would be refused
+		// for the whole reattach grace window). Park here until the transport
+		// is back, then attach again on the same pty. waitUp reports false when
+		// the caller is gone for good, in which case there is nothing left to
+		// attach.
+		if !s.ts.waitUp(clientGone, drained) {
+			return nil
+		}
 		diag.reset()
 		// The client's unit id is a pane id; `herdr terminal attach` takes the
 		// terminal id, so resolve it here (and again on every switch).
+		// down fires if the transport drops while this child is running, so the
+		// watch below can hang the child up and release the terminal.
+		down := s.ts.down()
 		cmd, err := herdrAttachSpawn(herdrAttachTargetFor(unit), takeover, tty, env, dir)
 		if err != nil {
 			return err
@@ -348,13 +368,14 @@ func (s *session) herdrAttachLoop(ptmx, tty *os.File, env []string, dir, unit st
 			continue
 		}
 
-		// While the child runs, watch for the two ways it can stop being
-		// useful without exiting on its own. A refused attach prints herdr's
-		// diagnostic and then stays alive, so Wait alone would never return
-		// and the --takeover retry below would be unreachable; a child whose
-		// caller went away must be hung up or it outlives the session and
-		// holds the terminal. Either one kills the child so Wait returns.
-		stopWatch := watchAttach(diag, cmd, clientGone, !takeover)
+		// While the child runs, watch for the ways it can stop being useful
+		// without exiting on its own: herdr's refusal diagnostic (a refused
+		// attach prints the line and then stays alive, so Wait alone would
+		// never return and the --takeover retry below would be unreachable), a
+		// caller that went away, and a resume transport that detached while the
+		// session waits out its reattach grace window. Each kills the child so
+		// Wait returns.
+		stopWatch := watchAttach(diag, cmd, clientGone, down, !takeover)
 		werr := cmd.Wait()
 		stopWatch()
 		untrackChild(cmd)
@@ -363,6 +384,12 @@ func (s *session) herdrAttachLoop(ptmx, tty *os.File, env []string, dir, unit st
 		s.cmd = nil
 		s.mu.Unlock()
 
+		// The transport detached while the child ran (or the child exited just
+		// as it did): park at the top, keeping the pty, and re-attach the same
+		// unit once the client is back — the pane outlives a flaky link.
+		if !s.ts.isUp() {
+			continue
+		}
 		if next, ok := s.att.pending(); ok {
 			unit, takeover = next, false
 			continue
@@ -380,6 +407,11 @@ func (s *session) herdrAttachLoop(ptmx, tty *os.File, env []string, dir, unit st
 		}
 		if !takeover && diag.contains(herdrTerminalAttachDiagnostic) {
 			takeover = true
+			continue
+		}
+		// A detach during the settle window must park too, not end the session:
+		// the pane survives a flaky link.
+		if !s.ts.isUp() {
 			continue
 		}
 		return werr

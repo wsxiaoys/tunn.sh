@@ -7,10 +7,15 @@ import (
 	"crypto/ed25519"
 	"crypto/rand"
 	"errors"
+	"fmt"
 	"io"
 	"net"
+	"os"
+	"os/exec"
+	"path/filepath"
 	"strings"
 	"sync"
+	"syscall"
 	"testing"
 	"time"
 
@@ -359,6 +364,175 @@ func TestResumeWebOverStreamWeb(t *testing.T) {
 	if out, _, _ := readUntil(t, term, st, "after"); !strings.Contains(out, "after") {
 		t.Fatalf("post-reattach output = %q", out)
 	}
+}
+
+// TestHerdrPaneReleasedWhileResumeDetached proves the fix end to end on the real
+// node: a herdr session over a resume transport releases its pane's attach child
+// the moment the transport detaches — freeing the terminal for the next client
+// instead of holding it for the whole reattach grace window — and re-attaches
+// when the client returns, the pane painting again.
+func TestHerdrPaneReleasedWhileResumeDetached(t *testing.T) {
+	t.Setenv("SHELL", "/bin/sh")
+	srv := newInnerServer(hostKey(t), "herdr")
+	srv.enableResume()
+	defer srv.closeResume()
+	k := signer(t)
+	srv.setKeys([]string{string(ssh.MarshalAuthorizedKey(k.PublicKey()))})
+	herdrRunContext(t, `{"result":{"panes":[{"pane_id":"w1:p1","terminal_id":"term_1","tab_id":"w1:t1","focused":true}]}}`)
+
+	pidDir := t.TempDir()
+	var mu sync.Mutex
+	n := 0
+	restore := herdrAttachSpawn
+	t.Cleanup(func() { herdrAttachSpawn = restore })
+	herdrAttachSpawn = func(_ string, _ bool, tty *os.File, _ []string, _ string) (*exec.Cmd, error) {
+		mu.Lock()
+		n++
+		idx := n
+		mu.Unlock()
+		pidPath := filepath.Join(pidDir, fmt.Sprintf("child%d.pid", idx))
+		// Write a pane marker (the "paint") and our own pid, then linger like a
+		// real attached client: only a kill (or the session ending) stops it.
+		script := fmt.Sprintf("echo $$ > %s; printf 'PANE-%d\\n'; exec sleep 30", pidPath, idx)
+		cmd := exec.Command("sh", "-c", script)
+		cmd.Stdin, cmd.Stdout, cmd.Stderr = tty, tty, tty
+		cmd.SysProcAttr = &syscall.SysProcAttr{Setsid: true, Setctty: true}
+		return cmd, nil
+	}
+
+	d := &resumeEntry{t: t, srv: srv, kind: proto.StreamSSHResume}
+	cl, _ := runResumeClient(t, d)
+	client := sshOverResume(t, cl, srv, k)
+
+	sess, err := client.NewSession()
+	if err != nil {
+		t.Fatalf("new session: %v", err)
+	}
+	t.Cleanup(func() { _ = sess.Close() })
+	if err := sess.RequestPty("xterm-256color", 24, 80, ssh.TerminalModes{ssh.ECHO: 0}); err != nil {
+		t.Fatalf("request pty: %v", err)
+	}
+	stdout, err := sess.StdoutPipe()
+	if err != nil {
+		t.Fatalf("stdout pipe: %v", err)
+	}
+	// Keep the client's stdin open: with no Stdin, x/crypto/ssh half-closes the
+	// channel at once, which the node reads as the caller going away (and would
+	// hang our attach child up). A real client holds it open.
+	stdinR, stdinW, err := os.Pipe()
+	if err != nil {
+		t.Fatalf("stdin pipe: %v", err)
+	}
+	t.Cleanup(func() { _ = stdinW.Close(); _ = stdinR.Close() })
+	sess.Stdin = stdinR
+	if err := sess.Shell(); err != nil {
+		t.Fatalf("shell: %v", err)
+	}
+	var out paneBuf
+	go func() { _, _ = io.Copy(&out, stdout) }()
+
+	// The pane paints on the first attach.
+	waitPaneMarker(t, &out, "PANE-1", 10*time.Second)
+	pid1 := readChildPid(t, filepath.Join(pidDir, "child1.pid"))
+
+	// The client quits: the transport detaches. The session survives for the
+	// grace window, but it must not keep the pane's terminal claimed.
+	d.cut()
+	waitProcessGone(t, pid1, 10*time.Second)
+
+	// The client reattaches and the pane paints again (a fresh attach child).
+	waitPaneMarker(t, &out, "PANE-2", 15*time.Second)
+	pid2 := readChildPid(t, filepath.Join(pidDir, "child2.pid"))
+	if pid2 == pid1 {
+		t.Fatalf("the reattach reused attach child %d; want a fresh one", pid1)
+	}
+
+	// Tear the session down and let the node's own attach loop finish before the
+	// test returns: the loop reads the herdrAttachSpawn / runContext test globals
+	// when it spawns, so restoring them while it is still running is a race.
+	// closeResume terminates the resume session (the defer repeats it as a
+	// no-op), which ends the inner SSH connection and the session with it.
+	srv.closeResume()
+	_ = client.Close()
+	_ = cl.Close()
+	waitProcessGone(t, pid2, 5*time.Second)
+	// Observe the loop's child table empty under the node's own lock: that
+	// release/acquire pair is what orders the loop's last global read before
+	// t.Cleanup writes those globals back (a temporal gap alone is not enough
+	// for the race detector).
+	waitChildrenReaped(t)
+	waitConnGone(t, srv)
+}
+
+// waitChildrenReaped fails unless the node's started-child table empties within
+// 5s, i.e. the attach loop has reaped its last child.
+func waitChildrenReaped(t *testing.T) {
+	t.Helper()
+	deadline := time.Now().Add(5 * time.Second)
+	for time.Now().Before(deadline) {
+		children.mu.Lock()
+		n := len(children.list)
+		children.mu.Unlock()
+		if n == 0 {
+			return
+		}
+		time.Sleep(5 * time.Millisecond)
+	}
+	t.Fatal("the node never reaped its attach child")
+}
+
+// waitConnGone fails unless the node has dropped every inner SSH connection
+// within 5s, i.e. the session's own goroutines have finished.
+func waitConnGone(t *testing.T, srv *innerServer) {
+	t.Helper()
+	deadline := time.Now().Add(5 * time.Second)
+	for time.Now().Before(deadline) {
+		srv.mu.RLock()
+		n := len(srv.sshConns)
+		srv.mu.RUnlock()
+		if n == 0 {
+			return
+		}
+		time.Sleep(10 * time.Millisecond)
+	}
+	t.Fatal("the node never dropped the inner SSH connection")
+}
+
+// paneBuf is a goroutine-safe byte sink for a session's pty output.
+type paneBuf struct {
+	mu sync.Mutex
+	b  bytes.Buffer
+}
+
+func (p *paneBuf) Write(b []byte) (int, error) {
+	p.mu.Lock()
+	defer p.mu.Unlock()
+	return p.b.Write(b)
+}
+
+func (p *paneBuf) contains(sub string) bool {
+	p.mu.Lock()
+	defer p.mu.Unlock()
+	return strings.Contains(p.b.String(), sub)
+}
+
+// waitPaneMarker fails unless the accumulated pane output contains sub within d.
+func waitPaneMarker(t *testing.T, p *paneBuf, sub string, d time.Duration) {
+	t.Helper()
+	deadline := time.Now().Add(d)
+	for time.Now().Before(deadline) {
+		if p.contains(sub) {
+			return
+		}
+		time.Sleep(10 * time.Millisecond)
+	}
+	t.Fatalf("the pane never showed %q (got %q)", sub, p.String())
+}
+
+func (p *paneBuf) String() string {
+	p.mu.Lock()
+	defer p.mu.Unlock()
+	return p.b.String()
 }
 
 // TestRevokeDetachedResumeSession proves setKeys terminates a *detached* resumed
