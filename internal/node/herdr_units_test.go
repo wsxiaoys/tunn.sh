@@ -46,8 +46,8 @@ func TestHerdrHasTerminalAttach(t *testing.T) {
 }
 
 // TestHerdrUnitsBuild pins the flat unit model: one unit per pane, ordered by
-// (workspace, tab, pane), an id of the pane's terminal_id (falling back to the
-// pane id), and the title rule.
+// (workspace, tab, pane), an id of the pane's pane id (falling back to its
+// terminal id), and the label chain.
 func TestHerdrUnitsBuild(t *testing.T) {
 	tabs := []Tab{
 		{ID: "w1:t1", Title: "agents", Workspace: "w1", Active: true},
@@ -61,7 +61,9 @@ func TestHerdrUnitsBuild(t *testing.T) {
 		{PaneID: "w2:p2", TerminalID: "term_c", TabID: "w2:t2"},
 	}
 	units := herdrUnitsBuild(tabs, panes, "")
-	wantIDs := []string{"term_a", "term_b", "term_d", "term_c"}
+	// The client-visible id is the pane id; the terminal id stays the node's
+	// attach target.
+	wantIDs := []string{"w1:p1", "w1:p2", "w2:p1", "w2:p2"}
 	if len(units) != len(wantIDs) {
 		t.Fatalf("units = %+v, want %d", units, len(wantIDs))
 	}
@@ -70,10 +72,9 @@ func TestHerdrUnitsBuild(t *testing.T) {
 			t.Errorf("unit %d id = %q, want %q", i, units[i].ID, id)
 		}
 	}
-	// w1 holds one tab with two panes: the panes are numbered and the lone
-	// tab's name is dropped. w2 holds two tabs, so each unit leads with the
-	// tab name.
-	wantTitles := []string{"1", "2", "logs", "docs"}
+	// The tab's custom label names each unit, and the split tab suffixes the
+	// pane's 1-based index.
+	wantTitles := []string{"agents · 1", "agents · 2", "logs", "docs"}
 	for i, want := range wantTitles {
 		if units[i].Title != want {
 			t.Errorf("unit %d title = %q, want %q", i, units[i].Title, want)
@@ -84,21 +85,26 @@ func TestHerdrUnitsBuild(t *testing.T) {
 		t.Errorf("focused unit active = false, want true")
 	}
 	// A selection wins over the focused pane and marks exactly that unit.
-	for _, u := range herdrUnitsBuild(tabs, panes, "term_b") {
-		if got := u.ID == "term_b"; got != u.Active {
-			t.Errorf("unit %s active = %v with selection term_b", u.ID, u.Active)
+	for _, u := range herdrUnitsBuild(tabs, panes, "w1:p2") {
+		if got := u.ID == "w1:p2"; got != u.Active {
+			t.Errorf("unit %s active = %v with selection w1:p2", u.ID, u.Active)
 		}
 	}
-	// A pane herdr reports without a terminal_id falls back to its pane id.
+	// A pane herdr reports without a pane id falls back to its terminal id.
 	oneTab := []Tab{{ID: "w1:t1", Title: "agents", Workspace: "w1"}}
-	fallback := herdrUnitsBuild(oneTab, []rawPaneStatus{{PaneID: "w1:p9", TabID: "w1:t1"}}, "")
-	if len(fallback) != 1 || fallback[0].ID != "w1:p9" {
-		t.Errorf("fallback units = %+v, want one unit with id w1:p9", fallback)
+	fallback := herdrUnitsBuild(oneTab, []rawPaneStatus{{TerminalID: "term_z", TabID: "w1:t1"}}, "")
+	if len(fallback) != 1 || fallback[0].ID != "term_z" {
+		t.Errorf("fallback units = %+v, want one unit with id term_z", fallback)
 	}
 	// A tab whose panes the listing omits still yields one unit.
 	tabOnly := herdrUnitsBuild(tabs, nil, "")
 	if len(tabOnly) != 3 || tabOnly[0].ID != "w1:t1" {
 		t.Errorf("tab-only units = %+v, want one unit per tab", tabOnly)
+	}
+	// A unit nothing names still has a title: "Tab <place>".
+	bare := herdrUnitsBuild([]Tab{{ID: "w9:t9", Workspace: "w9"}}, []rawPaneStatus{{PaneID: "w9:p1", TabID: "w9:t9"}}, "")
+	if len(bare) != 1 || bare[0].Title != "Tab 1" {
+		t.Errorf("bare unit = %+v, want title Tab 1", bare)
 	}
 }
 
@@ -374,7 +380,8 @@ func TestHerdrAttachChildReapedWhenCallerGoesAway(t *testing.T) {
 }
 
 // TestHerdrSwitchKillsChildAndReattaches: a unit select focuses the unit's tab
-// and re-attaches the pty to the new unit, killing the previous child.
+// and re-attaches the pty to the new unit, killing the previous child. The
+// client's unit id is a pane id, resolved to the terminal id attach takes.
 func TestHerdrSwitchKillsChildAndReattaches(t *testing.T) {
 	herdrRunContext(t, `{"result":{"panes":[`+
 		`{"pane_id":"w1:p1","terminal_id":"term_1","tab_id":"w1:t1","focused":true},`+
@@ -411,13 +418,13 @@ func TestHerdrSwitchKillsChildAndReattaches(t *testing.T) {
 		t.Fatal("no attach child was spawned")
 	}
 
-	if err := s.tabAction("select", "term_2", "", ""); err != nil {
-		t.Fatalf("select term_2: %v", err)
+	if err := s.tabAction("select", "w1:p2", "", ""); err != nil {
+		t.Fatalf("select w1:p2: %v", err)
 	}
 	select {
 	case u := <-spawned:
 		if u != "term_2" {
-			t.Fatalf("re-attach spawned %q, want term_2", u)
+			t.Fatalf("re-attach spawned %q, want the terminal id term_2", u)
 		}
 	case <-time.After(5 * time.Second):
 		t.Fatal("the session did not re-attach after a unit switch")

@@ -57,6 +57,10 @@ type Tab struct {
 	// paneCwd is the tab's focused pane cwd (herdr), used as a fallback when
 	// resolving a session on non-Linux hosts.
 	paneCwd string
+	// tabNumber is herdr's own place for the tab (herdr numbers unnamed tabs,
+	// so a tab's label equal to it is not a name). Unexported: it only feeds
+	// herdr unit titles.
+	tabNumber int
 }
 
 // TermState is one terminal's snapshot, shared verbatim by both control
