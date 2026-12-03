@@ -582,7 +582,7 @@ func herdrTabs(ctx context.Context, t term) ([]Tab, string) {
 	if pout, perr := runContext(ctx, "herdr", "pane", "list"); perr == nil {
 		panes = herdrPanesParse(pout)
 	}
-	units := herdrUnitsBuild(tabs, panes, "")
+	units := herdrUnitsBuild(tabs, panes, t.unit)
 	if c := activeUnitCwd(units); c != "" {
 		cwd = c
 	}

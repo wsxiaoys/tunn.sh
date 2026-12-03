@@ -20,6 +20,11 @@ type term struct {
 	pid    int
 	shell  string
 	status *oscSniffer
+	// unit is the unit a client picked (a pane id) for a herdr session: the
+	// state marks THAT unit active instead of herdr's own focused pane, so the
+	// app's tab strip — and the Chat view that follows it — move with the pick.
+	// "" means no pick yet, and herdr's own focused pane leads.
+	unit string
 }
 
 // procTermCwd is the folder a terminal's own process is in, without asking a

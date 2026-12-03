@@ -67,6 +67,13 @@ type session struct {
 	// and runPty holds the write lock while it clears and closes ptmx. Kept
 	// apart from mu, which must not be held across the stateTimeout call.
 	ptmxMu sync.RWMutex
+
+	// herdrUnit is the unit a client picked (a pane id) for a herdr session.
+	// The state reports it as the active unit instead of herdr's own focused
+	// pane, so the app's tab strip — and the Chat view that follows it — move
+	// with the pick rather than snapping back to whichever pane herdr itself
+	// has focused. Empty means no pick yet. Guarded by mu.
+	herdrUnit string
 }
 
 func newSession(s *innerServer, sc *ssh.ServerConn, ch ssh.Channel, cs *connState) *session {
@@ -476,7 +483,7 @@ func (s *session) term() term {
 	if s.cmd != nil && s.cmd.Process != nil {
 		pid = s.cmd.Process.Pid
 	}
-	return term{ptmx: s.ptmx, pid: pid, shell: s.srv.shell, status: s.status}
+	return term{ptmx: s.ptmx, pid: pid, shell: s.srv.shell, status: s.status, unit: s.herdrUnit}
 }
 
 // state is this session's TermState, for the control channel's "state"
@@ -499,6 +506,23 @@ func (s *session) tabAction(action, id, workspace, harness string) error {
 	defer s.ptmxMu.RUnlock()
 	ctx, cancel := context.WithTimeout(context.Background(), stateTimeout)
 	defer cancel()
+	// A herdr session runs the TUI, which exposes no per-pane focus verb: the
+	// client's pick is remembered here and reported as the active unit, so the
+	// app's tabs (and the Chat view keyed to them) move with the pick instead
+	// of following herdr's own focus. A new or closed pane drops the pick and
+	// lets herdr's focus lead again.
+	if programName(s.srv.shell) == "herdr" {
+		switch {
+		case action == "select" && id != "" && herdrUnitTab(ctx, id) != "":
+			s.mu.Lock()
+			s.herdrUnit = id
+			s.mu.Unlock()
+		case action == "new" || action == "close":
+			s.mu.Lock()
+			s.herdrUnit = ""
+			s.mu.Unlock()
+		}
+	}
 	return muxerTabAction(ctx, s.term(), action, id, workspace, harness)
 }
 
