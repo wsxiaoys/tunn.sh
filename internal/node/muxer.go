@@ -558,6 +558,36 @@ func (p rawPaneStatus) procID() int {
 	return p.PanePID
 }
 
+// herdrPickInFocus keeps a client's remembered pick honest. The client can only
+// move herdr's tab focus, so a pick is trusted while it names a pane of the tab
+// herdr itself has focused — the pick then disambiguates which pane of that tab
+// leads. Once herdr's own focus moves to another tab (the person driving the TUI
+// with its own keys), the remembered pick is stale and herdr's focus leads.
+func herdrPickInFocus(panes []rawPaneStatus, pick string) string {
+	if pick == "" {
+		return ""
+	}
+	focusedTab := ""
+	for _, p := range panes {
+		if p.Focused {
+			focusedTab = p.TabID
+			break
+		}
+	}
+	if focusedTab == "" {
+		return ""
+	}
+	for _, p := range panes {
+		if firstNonEmpty(p.PaneID, p.TerminalID) == pick {
+			if p.TabID == focusedTab {
+				return pick
+			}
+			return ""
+		}
+	}
+	return ""
+}
+
 // herdrTabs lists herdr's attach units — one per pane — and the folder the
 // selected unit is in. A herdr unit is a pane, not a tab: `herdr terminal
 // attach` binds one terminal, so a split tab is two units. herdr's tabs
@@ -582,7 +612,7 @@ func herdrTabs(ctx context.Context, t term) ([]Tab, string) {
 	if pout, perr := runContext(ctx, "herdr", "pane", "list"); perr == nil {
 		panes = herdrPanesParse(pout)
 	}
-	units := herdrUnitsBuild(tabs, panes, t.unit)
+	units := herdrUnitsBuild(tabs, panes, herdrPickInFocus(panes, t.unit))
 	if c := activeUnitCwd(units); c != "" {
 		cwd = c
 	}

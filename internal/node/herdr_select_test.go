@@ -10,8 +10,15 @@ import (
 // herdrSelectPanes is what the stand-in `herdr pane list` reports: two panes in
 // one tab; herdr itself has pane A focused, and only A runs an agent.
 const herdrSelectPanes = `{"result":{"panes":[` +
-	`{"pane_id":"w1F:pA","terminal_id":"term_a","tab_id":"w1F:t1","workspace_id":"w1F","focused":true,"agent":"pi"},` +
-	`{"pane_id":"w1F:pB","terminal_id":"term_b","tab_id":"w1F:t1","workspace_id":"w1F","focused":false}` +
+	`{"pane_id":"w1F:pA","termal_id":"term_a","tab_id":"w1F:t1","workspace_id":"w1F","focused":true,"agent":"pi"},` +
+	`{"pane_id":"w1F:pB","termal_id":"term_b","tab_id":"w1F:t1","workspace_id":"w1F","focused":false}` +
+	`]}}`
+
+// herdrSelectPanesMoved is the same listing after herdr's own focus lands on the
+// other tab (the person driving the TUI with its own keys).
+const herdrSelectPanesMoved = `{"result":{"panes":[` +
+	`{"pane_id":"w1F:pA","termal_id":"term_a","tab_id":"w1F:t1","workspace_id":"w1F","focused":false},` +
+	`{"pane_id":"w1F:pB","termal_id":"term_b","tab_id":"w1F:t2","workspace_id":"w1F","focused":true}` +
 	`]}}`
 
 const herdrSelectTabs = `{"result":{"tabs":[{"tab_id":"w1F:t1","workspace_id":"w1F","label":"1","number":1,"focused":true}]}}`
@@ -71,5 +78,22 @@ func TestHerdrStateFollowsTheClientPick(t *testing.T) {
 	}
 	if got := activeUnitOf(ctx, s); got != "w1F:pA" {
 		t.Error(fmt.Sprintf("after a close: active unit = %q, want herdr's focus again", got))
+	}
+}
+
+// TestHerdrPickDropsWhenHerdrMovesTabs: the remembered pick only counts while it
+// names a pane of the tab herdr itself has focused; once herdr's own focus lands
+// on another tab, herdr leads again.
+func TestHerdrPickDropsWhenHerdrMovesTabs(t *testing.T) {
+	panes := herdrPanesParse([]byte(herdrSelectPanes))
+	if got := herdrPickInFocus(panes, "w1F:pB"); got != "w1F:pB" {
+		t.Error(fmt.Sprintf("pick in the focused tab: got %q, want w1F:pB", got))
+	}
+	moved := herdrPanesParse([]byte(herdrSelectPanesMoved))
+	if got := herdrPickInFocus(moved, "w1F:pA"); got != "" {
+		t.Error(fmt.Sprintf("stale pick from another tab: got %q, want empty", got))
+	}
+	if got := herdrPickInFocus(panes, "w1F:pZ"); got != "" {
+		t.Error(fmt.Sprintf("a pane nobody listed: got %q, want empty", got))
 	}
 }
