@@ -120,6 +120,45 @@ listener must bind both, since Happy Eyeballs picks either.
 Related: the section above, "Mobile access", `internal/node/daemon.go`;
 loopback resolution measured 2026-11-28.
 
+**Update 2026-12-03 — named access vs Tailscale; https only if forced.** Re-derived
+and widened in the `laptop.tunn`-vs-Tailscale discussion. Design of record for the
+https branch: card `t_5f961d7f` (blocked; do not start).
+
+- **Named access is equivalent to Tailscale's named access** on every axis that
+  matters here: a stable name per node; the port in the name is the service's own
+  port (no mapping); plain http by default; end-to-end encryption with the relay
+  seeing metadata only; automatic reconnect. **Three structural differences:**
+  (a) the *scope* of the name — Tailscale's resolves OS-wide (any app, Safari,
+  curl), ours only inside our own client and proxy; (b) reach — it is L3 (any
+  protocol, subnet routes, exit nodes), we are loopback plus an allow-list;
+  (c) it has an https switch (`serve` plus certs, which publishes machine names to
+  Certificate Transparency), and we have none.
+- **So local web apps are a wash, not an opportunity.** The only case with real
+  volume is the **dev server** ("see it from my phone while I work on that
+  machine"), and there we neither gain nor lose against Tailscale. **Investment
+  level: maintenance only.** The one structural edge is the one Tailscale cannot
+  have — we own the terminal, so "the dev server printed a URL, one tap in our
+  browser" is ours to build. `ssh -L` stays the universal fallback: we are
+  "`ssh -L` automated".
+- **Measured 2026-12-03** (evidence, not guesswork): iOS `WKWebView` has no
+  service workers at all (Apple, 2025-02: no supported way to enable them);
+  `app.ovis.sh/sw.js` is a real service worker (network-first navigation,
+  cache-first content-addressed assets, so losing it costs offline, not
+  correctness); `app.t3.codes/sw.js` serves `index.html` (no service worker), and
+  its bundle branches on `window.isSecureContext` before using the Clipboard API,
+  falling back to a "press Ctrl+C" hint. So the secure-context loss is graceful in
+  both. The one hard friction is the **host check** in modern dev servers (Vite
+  `server.allowedHosts`, Next `allowedDevOrigins`), which bites the same way under
+  Tailscale.
+- **https stays "only if forced"**, now with the price spelled out: our own CA, a
+  node-generated key pair and CSR, a short-lived leaf pushed over the existing
+  control channel, TLS terminated inside the node daemon on a channel it already
+  accepts (no new listener, no new port), a dumb client that only forwards bytes,
+  and a web view whose trust is limited to `*.tunn` and our CA. It buys a real
+  secure context and host normalization for free; it buys **no** reach, **no**
+  third-party OAuth and **no** passkeys. Excluded: wildcard private keys,
+  termination at the edge, system-wide trust.
+
 ---
 
 ## Mobile access
