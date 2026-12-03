@@ -111,95 +111,110 @@ class _OnboardingPageState extends State<OnboardingPage> {
       body: TunnBackdrop(
         palette: widget.palette,
         child: SafeArea(
-          child: ListView(
-            padding: const EdgeInsets.fromLTRB(20, 16, 20, 32),
-            children: [
-              Text(
-                'Pair with your room',
-                style: theme.textTheme.titleLarge?.copyWith(
-                  fontWeight: FontWeight.w800,
+          // Fill the viewport: the header sits at the top, the pairing actions
+          // take the middle, the demo block anchors at the bottom, and the whole
+          // column scrolls only when the screen (or a keyboard inset) is short.
+          child: LayoutBuilder(
+            builder: (context, constraints) => SingleChildScrollView(
+              child: ConstrainedBox(
+                constraints: BoxConstraints(minHeight: constraints.maxHeight),
+                child: IntrinsicHeight(
+                  child: Padding(
+                    padding: const EdgeInsets.fromLTRB(20, 16, 20, 24),
+                    child: Column(
+                      crossAxisAlignment: CrossAxisAlignment.stretch,
+                      children: [
+                        Text(
+                          'Pair with your room',
+                          style: theme.textTheme.titleLarge?.copyWith(
+                            fontWeight: FontWeight.w800,
+                          ),
+                        ),
+                        const SizedBox(height: 6),
+                        Text(
+                          'Run `ssh tunn.sh` on any machine and pair an app from '
+                          'the devices tab. Then scan the QR code it shows, or '
+                          'copy the pairing link and paste it here.',
+                          style: theme.textTheme.bodyMedium?.copyWith(
+                            color: colorScheme.onSurfaceVariant,
+                            height: 1.35,
+                          ),
+                        ),
+                        const Spacer(),
+                        if (pairing)
+                          _PairingStatusCard(
+                            phase: controller.pairingPhase,
+                            fingerprint: controller.pairingFingerprint,
+                            onCancel: controller.cancelPairing,
+                          )
+                        else if (connecting)
+                          const Center(child: CircularProgressIndicator())
+                        else ...[
+                          if (scanner != null) ...[
+                            FilledButton.icon(
+                              onPressed: () => unawaited(_scan()),
+                              icon: const Icon(Icons.qr_code_scanner_rounded),
+                              label: const Text('Scan QR code'),
+                            ),
+                            const SizedBox(height: 10),
+                            OutlinedButton.icon(
+                              onPressed: () => unawaited(_paste()),
+                              icon: const Icon(Icons.content_paste_rounded),
+                              label: const Text('Paste pairing link'),
+                            ),
+                          ] else
+                            FilledButton.icon(
+                              onPressed: () => unawaited(_paste()),
+                              icon: const Icon(Icons.content_paste_rounded),
+                              label: const Text('Paste pairing link'),
+                            ),
+                        ],
+                        if (controller.pairingError != null) ...[
+                          const SizedBox(height: 14),
+                          Text(
+                            controller.pairingError!,
+                            style: TextStyle(color: colorScheme.error),
+                          ),
+                        ],
+                        if (controller.errorMessage != null) ...[
+                          const SizedBox(height: 14),
+                          Text(
+                            controller.errorMessage!,
+                            style: TextStyle(color: colorScheme.error),
+                          ),
+                        ],
+                        const Spacer(),
+                        if (tunnDemoEnabled && widget.onOpenDemo != null) ...[
+                          const Divider(),
+                          const SizedBox(height: 12),
+                          Text(
+                            'No room yet?',
+                            style: theme.textTheme.titleSmall?.copyWith(
+                              fontWeight: FontWeight.w700,
+                            ),
+                          ),
+                          const SizedBox(height: 4),
+                          Text(
+                            'Try the demo to exercise the terminal and the file '
+                            'browser with no account, no key and no network.',
+                            style: theme.textTheme.bodySmall?.copyWith(
+                              color: colorScheme.onSurfaceVariant,
+                              height: 1.35,
+                            ),
+                          ),
+                          const SizedBox(height: 12),
+                          OutlinedButton.icon(
+                            onPressed: widget.onOpenDemo,
+                            icon: const Icon(Icons.play_circle_outline_rounded),
+                            label: const Text('Try the demo'),
+                          ),
+                        ],
+                      ],
+                    ),
+                  ),
                 ),
               ),
-              const SizedBox(height: 6),
-              Text(
-                'Run `ssh tunn.sh` on any machine and pair an app from the '
-                'devices tab. Then scan the QR code it shows, or copy the '
-                'pairing link and paste it here.',
-                style: theme.textTheme.bodyMedium?.copyWith(
-                  color: colorScheme.onSurfaceVariant,
-                  height: 1.35,
-                ),
-              ),
-              const SizedBox(height: 20),
-              if (pairing)
-                _PairingStatusCard(
-                  phase: controller.pairingPhase,
-                  fingerprint: controller.pairingFingerprint,
-                  onCancel: controller.cancelPairing,
-                )
-              else if (connecting)
-                const Center(child: CircularProgressIndicator())
-              else ...[
-                if (scanner != null) ...[
-                  FilledButton.icon(
-                    onPressed: () => unawaited(_scan()),
-                    icon: const Icon(Icons.qr_code_scanner_rounded),
-                    label: const Text('Scan QR code'),
-                  ),
-                  const SizedBox(height: 10),
-                  OutlinedButton.icon(
-                    onPressed: () => unawaited(_paste()),
-                    icon: const Icon(Icons.content_paste_rounded),
-                    label: const Text('Paste pairing link'),
-                  ),
-                ] else
-                  FilledButton.icon(
-                    onPressed: () => unawaited(_paste()),
-                    icon: const Icon(Icons.content_paste_rounded),
-                    label: const Text('Paste pairing link'),
-                  ),
-              ],
-              if (controller.pairingError != null) ...[
-                const SizedBox(height: 14),
-                Text(
-                  controller.pairingError!,
-                  style: TextStyle(color: colorScheme.error),
-                ),
-              ],
-              if (controller.errorMessage != null) ...[
-                const SizedBox(height: 14),
-                Text(
-                  controller.errorMessage!,
-                  style: TextStyle(color: colorScheme.error),
-                ),
-              ],
-              if (tunnDemoEnabled && widget.onOpenDemo != null) ...[
-                const SizedBox(height: 16),
-                const Divider(),
-                const SizedBox(height: 12),
-                Text(
-                  'No room yet?',
-                  style: theme.textTheme.titleSmall?.copyWith(
-                    fontWeight: FontWeight.w700,
-                  ),
-                ),
-                const SizedBox(height: 4),
-                Text(
-                  'Try the demo to exercise the terminal and the file browser '
-                  'with no account, no key and no network.',
-                  style: theme.textTheme.bodySmall?.copyWith(
-                    color: colorScheme.onSurfaceVariant,
-                    height: 1.35,
-                  ),
-                ),
-                const SizedBox(height: 12),
-                OutlinedButton.icon(
-                  onPressed: widget.onOpenDemo,
-                  icon: const Icon(Icons.play_circle_outline_rounded),
-                  label: const Text('Try the demo'),
-                ),
-              ],
-            ],
+            ),
           ),
         ),
       ),

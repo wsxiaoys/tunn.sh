@@ -114,4 +114,38 @@ void main() {
     expect(tester.takeException(), isNull);
     expect(find.text('laptop'), findsOneWidget);
   });
+
+  testWidgets('onboarding fills the screen: actions centred, demo anchored', (
+    tester,
+  ) async {
+    _setIphonePortrait(tester);
+    final repository = InMemoryRoomRepository();
+    final controller = RoomController(repository, FakeRoomClient());
+    await controller.init();
+
+    await tester.pumpWidget(
+      MaterialApp(
+        home: OnboardingPage(
+          controller: controller,
+          palette: AppPalette.catppuccin,
+          onOpenDemo: () {},
+        ),
+      ),
+    );
+    await tester.pumpAndSettle();
+
+    expect(tester.takeException(), isNull);
+    final screen = tester.getSize(find.byType(OnboardingPage));
+    final scan = tester.getCenter(find.text('Scan QR code'));
+    final demo = tester.getBottomRight(
+      find.widgetWithText(OutlinedButton, 'Try the demo'),
+    );
+    // The pairing action takes the middle of the screen instead of bunching at
+    // the top with the lower half left empty.
+    expect(scan.dy, greaterThan(screen.height * 0.35));
+    expect(scan.dy, lessThan(screen.height * 0.7));
+    // The demo block is anchored to the bottom edge, closing the empty band the
+    // old top-aligned ListView left below it (632 of 844 before, 786 after).
+    expect(demo.dy, greaterThan(screen.height - 70));
+  });
 }
