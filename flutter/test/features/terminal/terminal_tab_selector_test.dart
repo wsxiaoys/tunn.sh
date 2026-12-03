@@ -4,7 +4,6 @@ import 'package:conduit/features/terminal/domain/term_state.dart';
 import 'package:conduit/features/terminal/presentation/terminal_keyboard_bar.dart';
 import 'package:conduit/features/terminal/presentation/terminal_session_controller.dart';
 import 'package:conduit/features/terminal/presentation/widgets/terminal_header.dart';
-import 'package:conduit/features/terminal/presentation/widgets/terminal_keycap.dart';
 import 'package:conduit/features/terminal/presentation/widgets/terminal_tab_selector.dart';
 import 'package:flutter/material.dart';
 import 'package:flutter_test/flutter_test.dart';
@@ -102,10 +101,7 @@ void main() {
       // Inside the key bar, and immediately left of Esc — it scrolls with the
       // strip rather than shrinking the keycaps.
       expect(
-        find.ancestor(
-          of: button,
-          matching: find.byType(TerminalKeyboardBar),
-        ),
+        find.ancestor(of: button, matching: find.byType(TerminalKeyboardBar)),
         findsOneWidget,
       );
       expect(
@@ -155,8 +151,14 @@ void main() {
       await tester.pump();
 
       final button = find.byKey(terminalTabCountButtonKey);
-      expect(find.descendant(of: button, matching: find.text('2')), findsOneWidget);
-      expect(find.descendant(of: button, matching: find.text('3')), findsNothing);
+      expect(
+        find.descendant(of: button, matching: find.text('2')),
+        findsOneWidget,
+      );
+      expect(
+        find.descendant(of: button, matching: find.text('3')),
+        findsNothing,
+      );
 
       await session.newTab();
       session.setTabs([
@@ -200,7 +202,10 @@ void main() {
       final dot = find.byKey(terminalTabAlertDotKey);
       expect(dot, findsOneWidget);
       expect(
-        find.descendant(of: find.byKey(terminalTabCountButtonKey), matching: dot),
+        find.descendant(
+          of: find.byKey(terminalTabCountButtonKey),
+          matching: dot,
+        ),
         findsOneWidget,
       );
       // The dot sits at the badge's top-right corner, inside the button.
@@ -227,7 +232,9 @@ void main() {
           ),
         );
 
-    testWidgets('is the same keycap as the key bar [N]', (tester) async {
+    testWidgets('renders the count alone, with no keycap surface [N]', (
+      tester,
+    ) async {
       final session = _TabsController(muxer: 'herdr', tabs: _agentTabs);
       addTearDown(session.dispose);
       var taps = 0;
@@ -235,35 +242,27 @@ void main() {
 
       final button = find.byKey(terminalTabCountButtonKey);
       final size = tester.getSize(button);
-      expect(size.height, terminalKeyHeight);
-      expect(size.width, greaterThanOrEqualTo(terminalKeyMinWidth));
+      expect(size.height, 24);
+      expect(size.width, greaterThanOrEqualTo(24));
 
-      // Painted with the shared keycap decoration: key fill, hairline
-      // border, 1pt keyEdge lip, 8pt radius.
-      final ink = tester.widget<Ink>(
-        find.descendant(of: button, matching: find.byType(Ink)),
-      );
-      final decoration = ink.decoration! as BoxDecoration;
-      expect(decoration, terminalKeycapDecoration(palette, brightness));
-      expect(decoration.color, palette.keyBackgroundFor(brightness));
+      // No keycap surface at all: the composer's [N] is the count's own
+      // badge, at the control's full height.
       expect(
-        decoration.border,
-        Border.all(color: palette.hairlineFor(brightness)),
+        find.descendant(of: button, matching: find.byType(Ink)),
+        findsNothing,
       );
-      expect(decoration.boxShadow, [
-        BoxShadow(
-          color: palette.keyEdgeFor(brightness),
-          offset: const Offset(0, 1),
-        ),
-      ]);
-      expect(decoration.borderRadius, BorderRadius.circular(8));
+      final count = session.tabs.length;
+      expect(
+        find.descendant(of: button, matching: find.text('$count')),
+        findsOneWidget,
+      );
 
       // The dot's cutout ring is the keycap fill.
       final dot = find.byKey(terminalTabAlertDotKey);
       expect(find.descendant(of: button, matching: dot), findsOneWidget);
       expect(
         tester.widget<AgentStatusDot>(dot).ring,
-        palette.keyBackgroundFor(brightness),
+        palette.panelFor(brightness),
       );
       expect(tester.getRect(button).contains(tester.getCenter(dot)), isTrue);
 
@@ -385,9 +384,7 @@ void main() {
       // action is gone.
       expect(find.byKey(terminalTabSelectorNewTabKey), findsNothing);
 
-      await tester.tap(
-        find.byKey(terminalTabSelectorGroupNewTabKey('webapp')),
-      );
+      await tester.tap(find.byKey(terminalTabSelectorGroupNewTabKey('webapp')));
       await tester.pumpAndSettle();
 
       // The picker offers Plain shell and Agent; nothing is created yet. No
@@ -404,7 +401,9 @@ void main() {
       await tester.tap(find.byKey(terminalNewTabHarnessKey('claude')));
       await tester.pumpAndSettle();
 
-      expect(session.calls, [(TerminalTabAction.newTab, null, 'webapp', 'claude')]);
+      expect(session.calls, [
+        (TerminalTabAction.newTab, null, 'webapp', 'claude'),
+      ]);
       expect(find.byKey(terminalTabSelectorKey), findsNothing);
     });
 
@@ -492,49 +491,49 @@ void main() {
       expect(session.calls, [(TerminalTabAction.newTab, null, '', 'codex')]);
     });
 
-    testWidgets('the Agent dropdown leads with the default, then alphabetical', (
-      tester,
-    ) async {
-      final session = _TabsController(
-        muxer: 'tmux',
-        tabs: const [
-          TerminalTab(id: '@1', title: 'pi', active: true, harness: 'pi'),
-        ],
-      );
-      addTearDown(session.dispose);
-      await tester.pumpWidget(page(session));
-      await tester.tap(find.byKey(terminalTabCountButtonKey));
-      await tester.pumpAndSettle();
+    testWidgets(
+      'the Agent dropdown leads with the default, then alphabetical',
+      (tester) async {
+        final session = _TabsController(
+          muxer: 'tmux',
+          tabs: const [
+            TerminalTab(id: '@1', title: 'pi', active: true, harness: 'pi'),
+          ],
+        );
+        addTearDown(session.dispose);
+        await tester.pumpWidget(page(session));
+        await tester.tap(find.byKey(terminalTabCountButtonKey));
+        await tester.pumpAndSettle();
 
-      await tester.tap(find.byKey(terminalTabSelectorNewTabKey));
-      await tester.pumpAndSettle();
-      await tester.tap(find.byKey(terminalNewTabAgentMenuKey));
-      await tester.pumpAndSettle();
+        await tester.tap(find.byKey(terminalTabSelectorNewTabKey));
+        await tester.pumpAndSettle();
+        await tester.tap(find.byKey(terminalNewTabAgentMenuKey));
+        await tester.pumpAndSettle();
 
-      // The detected agent leads, the rest stay alphabetical, and the default
-      // carries the check.
-      double dy(String harness) =>
-          tester.getTopLeft(find.byKey(terminalNewTabHarnessKey(harness))).dy;
-      expect(dy('pi'), lessThan(dy('claude')));
-      expect(dy('claude'), lessThan(dy('codex')));
-      expect(dy('codex'), lessThan(dy('opencode')));
-      expect(
-        find.descendant(
-          of: find.byKey(terminalNewTabHarnessKey('pi')),
-          matching: find.byIcon(Icons.check_rounded),
-        ),
-        findsOneWidget,
-      );
+        // The detected agent leads, the rest stay alphabetical, and the default
+        // carries the check.
+        double dy(String harness) =>
+            tester.getTopLeft(find.byKey(terminalNewTabHarnessKey(harness))).dy;
+        expect(dy('pi'), lessThan(dy('claude')));
+        expect(dy('claude'), lessThan(dy('codex')));
+        expect(dy('codex'), lessThan(dy('opencode')));
+        expect(
+          find.descendant(
+            of: find.byKey(terminalNewTabHarnessKey('pi')),
+            matching: find.byIcon(Icons.check_rounded),
+          ),
+          findsOneWidget,
+        );
 
-      // Picking another agent starts that one.
-      await tester.tap(find.byKey(terminalNewTabHarnessKey('opencode')));
-      await tester.pumpAndSettle();
+        // Picking another agent starts that one.
+        await tester.tap(find.byKey(terminalNewTabHarnessKey('opencode')));
+        await tester.pumpAndSettle();
 
-      expect(
-        session.calls,
-        [(TerminalTabAction.newTab, null, '', 'opencode')],
-      );
-    });
+        expect(session.calls, [
+          (TerminalTabAction.newTab, null, '', 'opencode'),
+        ]);
+      },
+    );
 
     testWidgets('the Agent dropdown toggles closed again', (tester) async {
       final session = _TabsController(muxer: 'tmux', tabs: _tmuxTabs);
@@ -671,9 +670,7 @@ void main() {
       await tester.tap(find.byKey(terminalTabCountButtonKey));
       await tester.pumpAndSettle();
 
-      await tester.tap(
-        find.byKey(terminalTabSelectorGroupNewTabKey('webapp')),
-      );
+      await tester.tap(find.byKey(terminalTabSelectorGroupNewTabKey('webapp')));
       await tester.pumpAndSettle();
 
       // The last agent row clears the strip plus the picker's 12pt tail; it
@@ -681,10 +678,7 @@ void main() {
       await tester.tap(find.byKey(terminalNewTabAgentMenuKey));
       await tester.pumpAndSettle();
       final pi = tester.getRect(find.byKey(terminalNewTabHarnessKey('pi')));
-      expect(
-        viewportBottom(tester) - pi.bottom,
-        greaterThanOrEqualTo(34 + 12),
-      );
+      expect(viewportBottom(tester) - pi.bottom, greaterThanOrEqualTo(34 + 12));
     });
   });
 
@@ -702,10 +696,7 @@ void main() {
         1000,
       );
       await tester.pumpAndSettle();
-      expect(
-        session.calls.last,
-        (TerminalTabAction.select, '@3', null, null),
-      );
+      expect(session.calls.last, (TerminalTabAction.select, '@3', null, null));
 
       await tester.fling(
         find.byType(TerminalHeader),
@@ -713,10 +704,7 @@ void main() {
         1000,
       );
       await tester.pumpAndSettle();
-      expect(
-        session.calls.last,
-        (TerminalTabAction.select, '@2', null, null),
-      );
+      expect(session.calls.last, (TerminalTabAction.select, '@2', null, null));
     });
 
     testWidgets('does nothing with a single tab', (tester) async {
@@ -1016,7 +1004,10 @@ class _TabsController extends TerminalSessionController {
   }) : _muxerValue = muxer,
        _tabsValue = tabs,
        _harnessValue = harness,
-       super(host: buildHost('tabs'), repository: NoNetworkTerminalRepository());
+       super(
+         host: buildHost('tabs'),
+         repository: NoNetworkTerminalRepository(),
+       );
 
   final String _muxerValue;
   List<TerminalTab> _tabsValue;

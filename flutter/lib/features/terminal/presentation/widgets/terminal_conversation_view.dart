@@ -48,9 +48,9 @@ Key conversationThinkingBodyKey(String id) =>
 /// scroll it down; further up, the reader keeps their place.
 const double _stickToBottomSlop = 96;
 
-/// Lifts the composer's 36pt `[N]` keycap off the row's bottom edge so it sits
+/// Lifts the composer's 36pt `[N]` control off the row's bottom edge so it sits
 /// centred beside a one-line message field.
-const double _composerKeycapInset = 3.5;
+const double _composerTabControlInset = 9.5;
 
 /// How long a `Thinking` disclosure takes to open or shut. The body's height
 /// and the list's scroll share this one clock, so the label the reader tapped
@@ -374,7 +374,8 @@ class _TerminalConversationViewState extends State<TerminalConversationView>
     if (reveal == null) {
       return;
     }
-    final shown = reveal.from +
+    final shown =
+        reveal.from +
         (reveal.to - reveal.from) * Curves.easeOut.transform(_revealCtrl.value);
     _shiftContent((shown - reveal.shown) * _bodyHeight(reveal.id));
     reveal.shown = shown;
@@ -399,7 +400,9 @@ class _TerminalConversationViewState extends State<TerminalConversationView>
   /// The laid-out height of [id]'s reasoning body, or 0 when it is not built.
   double _bodyHeight(String id) {
     final box = _bodyKeys[id]?.currentContext?.findRenderObject();
-    return box is RenderBox && box.attached && box.hasSize ? box.size.height : 0;
+    return box is RenderBox && box.attached && box.hasSize
+        ? box.size.height
+        : 0;
   }
 
   Future<void> _copy(String text) async {
@@ -441,7 +444,7 @@ class _TerminalConversationViewState extends State<TerminalConversationView>
             controller: _draft,
             focusNode: _composerFocus,
             session: session,
-            working: status?.state == AgentState.working,
+            status: status,
             blocked: blocked,
             sending: session.sendingPrompt,
             error: _sendError,
@@ -838,7 +841,7 @@ class _Composer extends StatelessWidget {
     required this.controller,
     required this.focusNode,
     required this.session,
-    required this.working,
+    required this.status,
     required this.blocked,
     required this.sending,
     required this.error,
@@ -852,7 +855,7 @@ class _Composer extends StatelessWidget {
   final TextEditingController controller;
   final FocusNode focusNode;
   final TerminalSessionController session;
-  final bool working;
+  final AgentStatus? status;
   final bool blocked;
   final bool sending;
   final String? error;
@@ -870,14 +873,10 @@ class _Composer extends StatelessWidget {
     final String? note =
         error ?? (blocked ? 'Waiting in terminal — tap Open Terminal' : null);
     final noteColor = error != null ? palette.dangerFor(brightness) : muted;
-    // The working indicator joins the note row, so it only shows when no
-    // error or blocked note is occupying it.
-    final showWorking = working && note == null;
-    final workingColor = agentStatusColor(
-      AgentState.working,
-      palette,
-      brightness,
-    )!;
+    // The working dot rides the message field's own trailing edge, so the
+    // field's box, the composer's height and every rect in the row are the
+    // same whether the agent is working or idle.
+    final working = status?.state == AgentState.working;
     return Material(
       color: palette.panelFor(brightness),
       child: Container(
@@ -931,23 +930,6 @@ class _Composer extends StatelessWidget {
                   ],
                 ),
               ),
-            if (showWorking)
-              Padding(
-                key: conversationComposerNoteKey,
-                padding: const EdgeInsets.fromLTRB(4, 0, 4, 4),
-                child: Row(
-                  key: conversationWorkingKey,
-                  mainAxisSize: MainAxisSize.min,
-                  children: [
-                    AgentStatusDot(color: workingColor, size: 7),
-                    const SizedBox(width: 5),
-                    Text(
-                      'Working…',
-                      style: TextStyle(color: muted, fontSize: 12),
-                    ),
-                  ],
-                ),
-              ),
             Row(
               crossAxisAlignment: CrossAxisAlignment.end,
               children: [
@@ -959,7 +941,7 @@ class _Composer extends StatelessWidget {
                   // bottom so it stays put as the field grows).
                   Padding(
                     padding: const EdgeInsets.only(
-                      bottom: _composerKeycapInset,
+                      bottom: _composerTabControlInset,
                     ),
                     child: TerminalTabCountButton(
                       session: session,
@@ -986,6 +968,35 @@ class _Composer extends StatelessWidget {
                     decoration: InputDecoration(
                       isDense: true,
                       hintText: 'Message…',
+                      // The dot sits inside the field at its trailing
+                      // edge; its slot is reserved in both states, so the
+                      // field never resizes and a long draft never
+                      // reflows when the agent starts or stops working.
+                      suffixIcon: SizedBox(
+                        width: 22,
+                        height: 20,
+                        child: Align(
+                          alignment: Alignment.centerLeft,
+                          child: working
+                              ? Tooltip(
+                                  message: agentStatusLabel(status!),
+                                  child: AgentStatusDot(
+                                    key: conversationWorkingKey,
+                                    color: agentStatusColor(
+                                      AgentState.working,
+                                      palette,
+                                      brightness,
+                                    )!,
+                                    size: 7,
+                                  ),
+                                )
+                              : null,
+                        ),
+                      ),
+                      suffixIconConstraints: const BoxConstraints(
+                        minWidth: 0,
+                        minHeight: 0,
+                      ),
                       border: OutlineInputBorder(
                         borderRadius: BorderRadius.circular(18),
                       ),

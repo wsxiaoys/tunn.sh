@@ -18,7 +18,6 @@ import 'package:conduit/features/terminal/presentation/terminal_session_controll
 import 'package:conduit/features/terminal/presentation/terminal_workspace_controller.dart';
 import 'package:conduit/features/terminal/presentation/widgets/terminal_conversation_view.dart';
 import 'package:conduit/features/terminal/presentation/widgets/terminal_header.dart';
-import 'package:conduit/features/terminal/presentation/widgets/terminal_keycap.dart';
 import 'package:conduit/features/terminal/presentation/widgets/terminal_surface.dart';
 import 'package:conduit/features/terminal/presentation/widgets/terminal_tab_selector.dart';
 import 'package:flutter/foundation.dart';
@@ -170,6 +169,71 @@ void main() {
     await tester.pump(const Duration(milliseconds: 200));
     await tester.pump(const Duration(milliseconds: 200));
   }
+
+  testWidgets('a working agent shows the dot inside the message field', (
+    tester,
+  ) async {
+    final session = _ChatSession()
+      ..harness = 'claude'
+      ..conversation = [_m1]
+      ..conversationStatus = const AgentStatus(state: AgentState.working);
+    final (workspace, _) = await pumpPage(tester, session);
+    await openChat(tester);
+
+    final dot = find.byKey(conversationWorkingKey);
+    expect(dot, findsOneWidget);
+    // The indicator is the dot alone: no dedicated working row and no label.
+    expect(find.byKey(conversationComposerNoteKey), findsNothing);
+    expect(find.text('Working…'), findsNothing);
+    final fieldRect = tester.getRect(find.byKey(conversationComposerFieldKey));
+    final dotRect = tester.getRect(dot);
+    // Inside the field's own box, hugging its trailing edge and centred on
+    // the one-line text.
+    expect(dotRect.left, greaterThan(fieldRect.left));
+    expect(dotRect.right, lessThan(fieldRect.right));
+    expect(fieldRect.right - dotRect.right, lessThan(20));
+    expect((dotRect.center.dy - fieldRect.center.dy).abs(), lessThan(2));
+    await finish(tester, workspace);
+  });
+
+  testWidgets('working keeps the composer height and the reading position', (
+    tester,
+  ) async {
+    final session = _ChatSession()
+      ..harness = 'claude'
+      ..conversation = _longConversation(30)
+      ..conversationStatus = const AgentStatus(state: AgentState.idle);
+    final (workspace, _) = await pumpPage(tester, session);
+    await openChat(tester);
+
+    final field = find.byKey(conversationComposerFieldKey);
+    final newest = find.byKey(conversationMessageKey('c29'));
+    final idleField = tester.getRect(field);
+    final idleNewest = tester.getRect(newest);
+    expect(
+      find.descendant(
+        of: find.byKey(terminalConversationViewKey),
+        matching: find.byType(AgentStatusDot),
+      ),
+      findsNothing,
+    );
+
+    session.conversationStatus = const AgentStatus(state: AgentState.working);
+    await tester.pump(const Duration(seconds: 2));
+    await tester.pump();
+
+    expect(find.byKey(conversationWorkingKey), findsOneWidget);
+    expect(tester.getRect(field), idleField);
+    expect(tester.getRect(newest), idleNewest);
+
+    session.conversationStatus = const AgentStatus(state: AgentState.idle);
+    await tester.pump(const Duration(seconds: 2));
+    await tester.pump();
+    expect(find.byKey(conversationWorkingKey), findsNothing);
+    expect(tester.getRect(field), idleField);
+    expect(tester.getRect(newest), idleNewest);
+    await finish(tester, workspace);
+  });
 
   group('header toggle', () {
     testWidgets('hidden without a harness, shown with one, same height', (
@@ -400,8 +464,10 @@ void main() {
       }
       // Open: the text sits under the label, and the reply it pushed down moved
       // by exactly the height the body added.
-      expect(find.text('The loop re-reads the same offset on every pass.'),
-          findsOneWidget);
+      expect(
+        find.text('The loop re-reads the same offset on every pass.'),
+        findsOneWidget,
+      );
       final revealed = tester.getSize(body).height;
       expect(revealed, greaterThan(10));
       expect(tester.getRect(body).top, closeTo(label.bottom, 1));
@@ -542,29 +608,6 @@ void main() {
         'm3',
       ]);
       expect(find.text('All green.'), findsOneWidget);
-      await finish(tester, workspace);
-    });
-
-    testWidgets('a working agent shows the quiet indicator in the note row', (
-      tester,
-    ) async {
-      final session = _ChatSession()
-        ..harness = 'claude'
-        ..conversation = [_m1]
-        ..conversationStatus = const AgentStatus(state: AgentState.working);
-      final (workspace, _) = await pumpPage(tester, session);
-      await openChat(tester);
-      final note = find.byKey(conversationComposerNoteKey);
-      expect(find.byKey(conversationWorkingKey), findsOneWidget);
-      // It lives in the composer's note row, above the field.
-      expect(
-        find.descendant(of: note, matching: find.byKey(conversationWorkingKey)),
-        findsOneWidget,
-      );
-      final working = tester.getRect(find.byKey(conversationWorkingKey));
-      final field = tester.getRect(find.byKey(conversationComposerFieldKey));
-      expect(working.bottom, lessThan(field.top));
-      expect(find.byKey(conversationBlockedBannerKey), findsNothing);
       await finish(tester, workspace);
     });
 
@@ -812,26 +855,20 @@ void main() {
       );
       expect(buttonRect.right, lessThanOrEqualTo(fieldRect.left));
       expect(fieldRect.left - buttonRect.right, greaterThanOrEqualTo(6));
-      // A 36pt keycap, centred on the one-line field rather than hugging the
-      // row's bottom edge.
-      expect(buttonRect.height, terminalKeyHeight);
-      expect(buttonRect.width, greaterThanOrEqualTo(terminalKeyMinWidth));
+      // A 36pt control, centred on the one-line field rather than hugging the
+      // row's bottom edge: the same footprint the keycap had, but drawn as the
+      // count alone.
+      expect(buttonRect.height, 24);
+      expect(buttonRect.width, greaterThanOrEqualTo(24));
       expect((buttonRect.center.dy - fieldRect.center.dy).abs(), lessThan(1));
-      // The shared keycap surface the key bar's `[N]` and Esc also use.
-      final composerDecoration =
-          tester
-                  .widget<Ink>(
-                    find.descendant(
-                      of: composerButton,
-                      matching: find.byType(Ink),
-                    ),
-                  )
-                  .decoration!
-              as BoxDecoration;
-      final brightness = Theme.of(tester.element(composerButton)).brightness;
+      // No keycap surface: the count is the control.
       expect(
-        composerDecoration,
-        terminalKeycapDecoration(AppPalette.catppuccin, brightness),
+        find.descendant(of: composerButton, matching: find.byType(Ink)),
+        findsNothing,
+      );
+      expect(
+        find.descendant(of: composerButton, matching: find.text('2')),
+        findsOneWidget,
       );
 
       await tester.tap(composerButton);
