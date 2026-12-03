@@ -12,10 +12,10 @@ const terminalTabCountButtonKey = Key('terminalTabCountButton');
 /// The Chat composer's `[N]` badge metrics: a 36pt square — the count's own
 /// badge with its border, no keycap around it — so it reads at the row's
 /// height instead of floating inside a cap.
-const double _composerTabBadgeHeight = 28;
-const double _composerTabBadgeMinWidth = 28;
-const double _composerTabBadgeRadius = 4;
-const double _composerTabBadgeFontSize = 15;
+const double _composerTabBadgeHeight = 24;
+const double _composerTabBadgeMinWidth = 24;
+const double _composerTabBadgeRadius = 3;
+const double _composerTabBadgeFontSize = 14;
 
 /// The tab selector bottom sheet.
 const terminalTabSelectorKey = Key('terminalTabSelector');
