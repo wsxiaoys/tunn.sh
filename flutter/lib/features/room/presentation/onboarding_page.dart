@@ -3,7 +3,6 @@ import 'dart:async';
 import 'package:conduit/core/demo_mode.dart';
 import 'package:conduit/core/presentation/tunn_brand.dart';
 import 'package:conduit/core/theme/app_palette.dart';
-import 'package:conduit/features/room/domain/room_identity.dart';
 import 'package:conduit/features/room/presentation/pairing_scanner_page.dart';
 import 'package:conduit/features/room/presentation/room_controller.dart';
 import 'package:flutter/foundation.dart';
@@ -29,12 +28,12 @@ PairingQrScanner? defaultPairingQrScanner() {
   }
 }
 
-/// First-run enrollment. The primary path pairs from the room TUI's pairing
-/// link — scanned as its QR code or pasted — over the relay's `/v1/control`
-/// WebSocket, the same handshake the web app runs: the admin approves the
-/// request in `ssh tunn.sh`, and the app connects on its own. The fallback
-/// (for a relay without web pairing) is the original copy/paste enrolment of
-/// the app's public key, plus a custom relay address.
+/// First-run enrollment. Pairing is the only enrolment path: the user pairs
+/// this app from the room TUI's devices tab in `ssh tunn.sh`, scanning the QR
+/// code it shows or pasting its pairing link. The handshake runs over the
+/// relay's `/v1/control` WebSocket — the same one the web app runs — the admin
+/// approves the request, and the app connects on its own; a self-hosted relay's
+/// SSH address arrives in that handshake.
 class OnboardingPage extends StatefulWidget {
   const OnboardingPage({
     required this.controller,
@@ -62,52 +61,7 @@ class OnboardingPage extends StatefulWidget {
 }
 
 class _OnboardingPageState extends State<OnboardingPage> {
-  late final TextEditingController _hostController;
-  late final TextEditingController _portController;
-  bool _copied = false;
-
   PairingQrScanner? get _scanner => widget.scanQr ?? defaultPairingQrScanner();
-
-  @override
-  void initState() {
-    super.initState();
-    _hostController = TextEditingController(text: widget.controller.relay.host);
-    _portController = TextEditingController(
-      text: '${widget.controller.relay.port}',
-    );
-  }
-
-  @override
-  void dispose() {
-    _hostController.dispose();
-    _portController.dispose();
-    super.dispose();
-  }
-
-  Future<void> _copyKey(String publicKey) async {
-    await Clipboard.setData(ClipboardData(text: publicKey));
-    if (!mounted) return;
-    setState(() => _copied = true);
-    ScaffoldMessenger.of(
-      context,
-    ).showSnackBar(const SnackBar(content: Text('Public key copied')));
-  }
-
-  Future<void> _connect() async {
-    final port = int.tryParse(_portController.text.trim());
-    final config = RelayConfig(
-      host: _hostController.text.trim(),
-      port: port ?? RelayConfig.defaultPort,
-    );
-    if (!config.isValid) {
-      ScaffoldMessenger.of(context).showSnackBar(
-        const SnackBar(content: Text('Enter a valid relay host and port.')),
-      );
-      return;
-    }
-    await widget.controller.setRelay(config);
-    await widget.controller.connect();
-  }
 
   Future<void> _scan() async {
     final scanner = _scanner;
@@ -138,7 +92,6 @@ class _OnboardingPageState extends State<OnboardingPage> {
   @override
   Widget build(BuildContext context) {
     final controller = widget.controller;
-    final identity = controller.identity;
     final theme = Theme.of(context);
     final colorScheme = theme.colorScheme;
     final pairing = controller.pairingPhase != PairingPhase.idle;
@@ -220,95 +173,6 @@ class _OnboardingPageState extends State<OnboardingPage> {
                   style: TextStyle(color: colorScheme.error),
                 ),
               ],
-              const SizedBox(height: 24),
-              Theme(
-                data: theme.copyWith(dividerColor: Colors.transparent),
-                // Its own transparent Material, so the tile's ink sits above
-                // the backdrop's gradient rather than under it.
-                child: Material(
-                  type: MaterialType.transparency,
-                  child: ExpansionTile(
-                    key: const ValueKey('onboarding-manual'),
-                    tilePadding: EdgeInsets.zero,
-                    childrenPadding: EdgeInsets.zero,
-                    expandedCrossAxisAlignment: CrossAxisAlignment.stretch,
-                    leading: Icon(
-                      Icons.key_rounded,
-                      color: colorScheme.onSurfaceVariant,
-                    ),
-                    title: Text(
-                      'Add key manually',
-                      style: theme.textTheme.titleSmall?.copyWith(
-                        fontWeight: FontWeight.w700,
-                      ),
-                    ),
-                    subtitle: Text(
-                      'For a relay without web pairing',
-                      style: theme.textTheme.bodySmall?.copyWith(
-                        color: colorScheme.onSurfaceVariant,
-                      ),
-                    ),
-                    children: [
-                      Text(
-                        'Add the public key below in the room TUI of '
-                        '`ssh tunn.sh`, then tap Connect.',
-                        style: theme.textTheme.bodyMedium?.copyWith(
-                          color: colorScheme.onSurfaceVariant,
-                          height: 1.35,
-                        ),
-                      ),
-                      const SizedBox(height: 12),
-                      _PublicKeyCard(
-                        identity: identity,
-                        copied: _copied,
-                        onCopy: identity == null
-                            ? null
-                            : () => _copyKey(identity.publicKeyOpenSsh),
-                      ),
-                      const SizedBox(height: 18),
-                      Text(
-                        'Relay',
-                        style: theme.textTheme.titleMedium?.copyWith(
-                          fontWeight: FontWeight.w700,
-                        ),
-                      ),
-                      const SizedBox(height: 10),
-                      Row(
-                        children: [
-                          Expanded(
-                            flex: 3,
-                            child: TextField(
-                              controller: _hostController,
-                              autocorrect: false,
-                              decoration: const InputDecoration(
-                                labelText: 'Host',
-                                hintText: RelayConfig.defaultHost,
-                              ),
-                            ),
-                          ),
-                          const SizedBox(width: 10),
-                          Expanded(
-                            child: TextField(
-                              controller: _portController,
-                              keyboardType: TextInputType.number,
-                              decoration: const InputDecoration(
-                                labelText: 'Port',
-                              ),
-                            ),
-                          ),
-                        ],
-                      ),
-                      const SizedBox(height: 16),
-                      OutlinedButton.icon(
-                        onPressed: pairing || connecting ? null : _connect,
-                        icon: const Icon(Icons.link_rounded),
-                        label: const Text('Connect'),
-                      ),
-                      const SizedBox(height: 8),
-                    ],
-                  ),
-                ),
-              ),
               if (tunnDemoEnabled && widget.onOpenDemo != null) ...[
                 const SizedBox(height: 16),
                 const Divider(),
@@ -436,71 +300,6 @@ class _PairingStatusCard extends StatelessWidget {
               child: OutlinedButton(
                 onPressed: onCancel,
                 child: const Text('Cancel'),
-              ),
-            ),
-          ],
-        ),
-      ),
-    );
-  }
-}
-
-class _PublicKeyCard extends StatelessWidget {
-  const _PublicKeyCard({
-    required this.identity,
-    required this.copied,
-    required this.onCopy,
-  });
-
-  final RoomIdentity? identity;
-  final bool copied;
-  final VoidCallback? onCopy;
-
-  @override
-  Widget build(BuildContext context) {
-    final theme = Theme.of(context);
-    final colorScheme = theme.colorScheme;
-    return Card(
-      elevation: 0,
-      color: colorScheme.surfaceContainerHighest,
-      child: Padding(
-        padding: const EdgeInsets.all(16),
-        child: Column(
-          crossAxisAlignment: CrossAxisAlignment.start,
-          children: [
-            Row(
-              children: [
-                Icon(Icons.key_rounded, size: 18, color: colorScheme.primary),
-                const SizedBox(width: 8),
-                Text(
-                  'Your public key',
-                  style: theme.textTheme.titleSmall?.copyWith(
-                    fontWeight: FontWeight.w700,
-                  ),
-                ),
-              ],
-            ),
-            const SizedBox(height: 10),
-            SelectableText(
-              identity?.publicKeyOpenSsh ?? 'Generating key…',
-              style: const TextStyle(fontFamily: 'monospace', fontSize: 12),
-            ),
-            if (identity != null && identity!.fingerprintSha256.isNotEmpty) ...[
-              const SizedBox(height: 8),
-              Text(
-                identity!.fingerprintSha256,
-                style: theme.textTheme.bodySmall?.copyWith(
-                  color: colorScheme.onSurfaceVariant,
-                ),
-              ),
-            ],
-            const SizedBox(height: 10),
-            Align(
-              alignment: Alignment.centerRight,
-              child: TextButton.icon(
-                onPressed: onCopy,
-                icon: Icon(copied ? Icons.check_rounded : Icons.copy_rounded),
-                label: Text(copied ? 'Copied' : 'Copy key'),
               ),
             ),
           ],

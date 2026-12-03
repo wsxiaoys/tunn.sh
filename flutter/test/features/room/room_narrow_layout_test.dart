@@ -75,15 +75,6 @@ void main() {
     expect(tester.takeException(), isNull);
     expect(find.text('Pair with your room'), findsOneWidget);
     expect(find.text('Paste pairing link'), findsOneWidget);
-    expect(find.text('Add key manually'), findsOneWidget);
-
-    // The manual fallback still fits once expanded.
-    await tester.tap(find.text('Add key manually'));
-    await tester.pumpAndSettle();
-    expect(tester.takeException(), isNull);
-    expect(find.text('Connect'), findsOneWidget);
-    expect(find.text('Host'), findsOneWidget);
-    expect(find.text('Port'), findsOneWidget);
   });
 
   testWidgets('room list with a long node name fits an iPhone portrait', (
