@@ -11,7 +11,6 @@ import 'package:conduit/features/terminal/data/ssh_client_factory.dart';
 import 'package:conduit/features/terminal/data/ssh_error_formatter.dart';
 import 'package:conduit/features/terminal/data/tunn_ctrl_client.dart';
 import 'package:conduit/features/terminal/domain/conversation.dart';
-import 'package:conduit/features/terminal/domain/host_key_verifier.dart';
 import 'package:conduit/features/terminal/domain/node_status.dart';
 import 'package:conduit/features/terminal/domain/ssh_session_aux.dart';
 import 'package:conduit/features/terminal/domain/ssh_terminal_repository.dart';
@@ -22,19 +21,12 @@ import 'package:dartssh2/dartssh2.dart';
 import 'package:flutter/foundation.dart';
 
 class DartSshTerminalRepository implements SshTerminalRepository {
-  const DartSshTerminalRepository(
-    this._hostKeyVerifier, {
-    this.resolveBastionHost,
-  });
+  const DartSshTerminalRepository({this.resolveBastionHost});
 
-  final HostKeyVerifier _hostKeyVerifier;
   final BastionHostResolver? resolveBastionHost;
   SshClientFactory get _clientFactory => SshClientFactory(
-    _hostKeyVerifier,
     resolveBastionHost: resolveBastionHost,
   );
-
-  HostKeyVerifier get hostKeyVerifier => _hostKeyVerifier;
 
   @override
   Future<SshTerminalSession> connect(

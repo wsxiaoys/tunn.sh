@@ -1,16 +1,10 @@
-import 'dart:convert';
 
 import 'package:conduit/core/app_failure.dart';
-import 'package:conduit/core/storage/local_kv_store.dart';
 import 'package:conduit/core/theme/app_palette.dart';
 import 'package:conduit/core/theme/terminal_appearance.dart';
 import 'package:conduit/features/room/domain/room_target.dart';
-import 'package:conduit/features/terminal/data/secure_host_key_verifier.dart';
 import 'package:conduit/features/terminal/data/ssh_client_factory.dart';
-import 'package:conduit/features/terminal/domain/host_key_prompt.dart';
-import 'package:conduit/features/terminal/domain/host_key_verifier.dart';
 import 'package:conduit/features/terminal/domain/tunn_dial.dart';
-import 'package:conduit/features/terminal/presentation/host_key_prompt_coordinator.dart';
 import 'package:conduit/features/terminal/presentation/terminal_keyboard_bar.dart';
 import 'package:conduit/features/terminal/presentation/terminal_keyboard_controller.dart';
 import 'package:conduit/features/terminal/presentation/terminal_session_controller.dart';
@@ -446,7 +440,6 @@ void main() {
 
     test('resolves a referenced machine and clears its own bastion', () {
       final factory = SshClientFactory(
-        NoopVerifier(),
         resolveBastionHost: (id) => id == 'jump' ? jump : null,
       );
       final target = buildHost('target').copyWith(bastionHostId: 'jump');
@@ -461,7 +454,7 @@ void main() {
     });
 
     test('throws when the referenced machine is missing', () {
-      final factory = SshClientFactory(NoopVerifier());
+      final factory = SshClientFactory();
       final target = buildHost('target').copyWith(bastionHostId: 'missing');
 
       expect(
@@ -478,7 +471,6 @@ void main() {
 
     test('rejects self references', () {
       final selfFactory = SshClientFactory(
-        NoopVerifier(),
         resolveBastionHost: (id) => id == 'target' ? buildHost('target') : null,
       );
 
@@ -491,254 +483,13 @@ void main() {
     });
 
     test('returns null when no bastion machine is referenced', () {
-      final factory = SshClientFactory(NoopVerifier());
+      final factory = SshClientFactory();
 
       expect(
         factory.referencedBastionProfileForTesting(buildHost('target')),
         isNull,
       );
     });
-  });
-
-  group('SshClientFactory host key fingerprints', () {
-    test('formats raw MD5 digest bytes as OpenSSH MD5 text', () {
-      final factory = SshClientFactory(NoopVerifier());
-
-      final fingerprint = factory.formatFingerprintForTesting(
-        Uint8List.fromList([0x37, 0x9e, 0x7b, 0x91]),
-      );
-
-      expect(fingerprint, 'MD5:37:9e:7b:91');
-    });
-
-    test('passes through textual SHA256 fingerprints without hex encoding', () {
-      final factory = SshClientFactory(NoopVerifier());
-
-      final fingerprint = factory.formatFingerprintForTesting(
-        Uint8List.fromList(utf8.encode('SHA256:abc')),
-      );
-
-      expect(fingerprint, 'SHA256:abc');
-    });
-  });
-
-  group('SecureHostKeyVerifier', () {
-    test('first connection prompts and trusts on accept', () async {
-      final storage = MemoryKvStore();
-      final prompt = StubPrompt(decision: HostKeyDecision.trust);
-      final verifier = SecureHostKeyVerifier(storage, prompt);
-
-      final ok = await verifier.verify(
-        host: 'a',
-        port: 22,
-        type: 'ssh-rsa',
-        fingerprint: 'MD5:aa',
-      );
-
-      expect(ok, isTrue);
-      expect(prompt.calls, 1);
-      expect(await verifier.loadTrustedKeys(), hasLength(1));
-    });
-
-    test('first connection rejected does not persist', () async {
-      final storage = MemoryKvStore();
-      final prompt = StubPrompt(decision: HostKeyDecision.reject);
-      final verifier = SecureHostKeyVerifier(storage, prompt);
-
-      final ok = await verifier.verify(
-        host: 'a',
-        port: 22,
-        type: 'ssh-rsa',
-        fingerprint: 'MD5:aa',
-      );
-
-      expect(ok, isFalse);
-      expect(await verifier.loadTrustedKeys(), isEmpty);
-    });
-
-    test('matching key returns true without prompting', () async {
-      final storage = MemoryKvStore();
-      final prompt = StubPrompt(decision: HostKeyDecision.trust);
-      final verifier = SecureHostKeyVerifier(storage, prompt);
-      await verifier.verify(
-        host: 'a',
-        port: 22,
-        type: 'ssh-rsa',
-        fingerprint: 'MD5:aa',
-      );
-      prompt.calls = 0;
-
-      final ok = await verifier.verify(
-        host: 'a',
-        port: 22,
-        type: 'ssh-rsa',
-        fingerprint: 'MD5:aa',
-      );
-
-      expect(ok, isTrue);
-      expect(prompt.calls, 0);
-    });
-
-    test('mismatch prompts; reject leaves prior key intact', () async {
-      final storage = MemoryKvStore();
-      final accept = StubPrompt(decision: HostKeyDecision.trust);
-      final verifier1 = SecureHostKeyVerifier(storage, accept);
-      await verifier1.verify(
-        host: 'a',
-        port: 22,
-        type: 'ssh-rsa',
-        fingerprint: 'MD5:aa',
-      );
-
-      final reject = StubPrompt(decision: HostKeyDecision.reject);
-      final verifier2 = SecureHostKeyVerifier(storage, reject);
-      final ok = await verifier2.verify(
-        host: 'a',
-        port: 22,
-        type: 'ssh-rsa',
-        fingerprint: 'MD5:bb',
-      );
-
-      expect(ok, isFalse);
-      expect(reject.calls, 1);
-      final stored = await verifier2.loadTrustedKeys();
-      expect(stored.single.fingerprint, 'MD5:aa');
-    });
-
-    test('mismatch accept replaces the stored fingerprint', () async {
-      final storage = MemoryKvStore();
-      final accept = StubPrompt(decision: HostKeyDecision.trust);
-      final verifier = SecureHostKeyVerifier(storage, accept);
-      await verifier.verify(
-        host: 'a',
-        port: 22,
-        type: 'ssh-rsa',
-        fingerprint: 'MD5:aa',
-      );
-
-      final ok = await verifier.verify(
-        host: 'a',
-        port: 22,
-        type: 'ssh-rsa',
-        fingerprint: 'MD5:bb',
-      );
-
-      expect(ok, isTrue);
-      final stored = await verifier.loadTrustedKeys();
-      expect(stored, hasLength(1));
-      expect(stored.single.fingerprint, 'MD5:bb');
-    });
-
-    test(
-      'loadTrustedKeys repairs fingerprints polluted by SHA256 text bytes',
-      () async {
-        final storage = MemoryKvStore();
-        final verifier = SecureHostKeyVerifier(
-          storage,
-          StubPrompt(decision: HostKeyDecision.trust),
-        );
-        await storage.write(
-          'tunn.trusted_host_keys.v1',
-          jsonEncode([
-            HostKeyRecord(
-              host: 'bad',
-              port: 22,
-              type: 'ssh-ed25519',
-              fingerprint: 'MD5:53:48:41:32:35:36:3a:61:62:63',
-              trustedAt: DateTime.fromMillisecondsSinceEpoch(0),
-            ).toJson(),
-            HostKeyRecord(
-              host: 'good',
-              port: 22,
-              type: 'ssh-ed25519',
-              fingerprint: 'MD5:37:9e:7b:91',
-              trustedAt: DateTime.fromMillisecondsSinceEpoch(0),
-            ).toJson(),
-          ]),
-        );
-
-        final records = await verifier.loadTrustedKeys();
-
-        expect(records, hasLength(1));
-        expect(records.single.host, 'good');
-        final persisted =
-            jsonDecode((await storage.read('tunn.trusted_host_keys.v1'))!)
-                as List<Object?>;
-        expect(persisted, hasLength(1));
-      },
-    );
-
-    test(
-      'polluted stored fingerprint reconnect prompts as first trust',
-      () async {
-        final storage = MemoryKvStore();
-        await storage.write(
-          'tunn.trusted_host_keys.v1',
-          jsonEncode([
-            HostKeyRecord(
-              host: 'a',
-              port: 22,
-              type: 'ssh-ed25519',
-              fingerprint: 'MD5:53:48:41:32:35:36:3a:61:62:63',
-              trustedAt: DateTime.fromMillisecondsSinceEpoch(0),
-            ).toJson(),
-          ]),
-        );
-        final prompt = CapturingPrompt(decision: HostKeyDecision.reject);
-        final verifier = SecureHostKeyVerifier(storage, prompt);
-
-        final ok = await verifier.verify(
-          host: 'a',
-          port: 22,
-          type: 'ssh-ed25519',
-          fingerprint: 'MD5:37:9e:7b:91',
-        );
-
-        expect(ok, isFalse);
-        expect(prompt.requests.single.kind, HostKeyPromptKind.firstTrust);
-        expect(prompt.requests.single.existing, isNull);
-      },
-    );
-  });
-
-  group('HostKeyPromptCoordinator', () {
-    test('queues requests and resolves them in order', () async {
-      final coordinator = HostKeyPromptCoordinator();
-      final r1 = request('a');
-      final r2 = request('b');
-      final f1 = coordinator.request(r1);
-      final f2 = coordinator.request(r2);
-
-      expect(coordinator.current, same(r1));
-      coordinator.resolve(r1, HostKeyDecision.trust);
-      expect(await f1, HostKeyDecision.trust);
-      expect(coordinator.current, same(r2));
-      coordinator.resolve(r2, HostKeyDecision.reject);
-      expect(await f2, HostKeyDecision.reject);
-      expect(coordinator.current, isNull);
-    });
-
-    test('dispose rejects pending prompts', () async {
-      final coordinator = HostKeyPromptCoordinator();
-      final pending = coordinator.request(request('x'));
-      coordinator.dispose();
-      expect(await pending, HostKeyDecision.reject);
-    });
-
-    test(
-      'rejectAll rejects queued prompts and clears current prompt',
-      () async {
-        final coordinator = HostKeyPromptCoordinator();
-        final first = coordinator.request(request('x'));
-        final second = coordinator.request(request('y'));
-
-        coordinator.rejectAll();
-
-        expect(await first, HostKeyDecision.reject);
-        expect(await second, HostKeyDecision.reject);
-        expect(coordinator.current, isNull);
-      },
-    );
   });
 
   group('live tunnel route', () {

@@ -8,7 +8,6 @@ import 'package:conduit/features/room/domain/room_info.dart';
 import 'package:conduit/features/room/presentation/room_controller.dart';
 import 'package:conduit/features/room/presentation/room_page.dart';
 import 'package:conduit/features/room/presentation/room_shell.dart';
-import 'package:conduit/features/terminal/presentation/host_key_prompt_coordinator.dart';
 import 'package:conduit/features/terminal/presentation/terminal_workspace_controller.dart';
 import 'package:flutter/material.dart';
 import 'package:flutter_test/flutter_test.dart';
@@ -26,8 +25,6 @@ void main() {
         ),
         themeController: ThemeController(InMemoryThemePreferences()),
         lockController: AppLockController(AlwaysAuthenticates()),
-        hostKeyVerifier: NoopVerifier(),
-        promptCoordinator: HostKeyPromptCoordinator(),
         sftpRepository: NoNetworkSftpRepository(),
         uploadManifestRepository: InMemoryUploadManifest(),
         browserStorage: BrowserStorageRepository(MemoryKvStore()),

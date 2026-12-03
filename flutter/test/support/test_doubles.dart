@@ -13,8 +13,6 @@ import 'package:conduit/features/sftp/domain/sftp_entry.dart';
 import 'package:conduit/features/sftp/domain/sftp_repository.dart';
 import 'package:conduit/features/sftp/domain/sftp_session.dart';
 import 'package:conduit/features/sftp/domain/upload_manifest.dart';
-import 'package:conduit/features/terminal/domain/host_key_prompt.dart';
-import 'package:conduit/features/terminal/domain/host_key_verifier.dart';
 import 'package:conduit/features/terminal/domain/network_connectivity.dart';
 import 'package:conduit/features/terminal/domain/roaming_terminal_session.dart';
 import 'package:conduit/features/terminal/domain/ssh_terminal_repository.dart';
@@ -35,16 +33,6 @@ RoomTarget buildHost(String id, {String username = 'user'}) {
     port: 22,
     username: username,
     privateKey: 'test-key',
-  );
-}
-
-HostKeyPromptRequest request(String host) {
-  return HostKeyPromptRequest(
-    host: host,
-    port: 22,
-    type: 'ssh-rsa',
-    fingerprint: 'MD5:aa',
-    kind: HostKeyPromptKind.firstTrust,
   );
 }
 
@@ -329,51 +317,6 @@ class FakeNetworkConnectivity implements NetworkConnectivity {
 
   @override
   Stream<void> get onNetworkChanged => _controller.stream;
-}
-
-class StubPrompt implements HostKeyPrompt {
-  StubPrompt({required this.decision});
-
-  final HostKeyDecision decision;
-  int calls = 0;
-
-  @override
-  Future<HostKeyDecision> request(HostKeyPromptRequest request) async {
-    calls += 1;
-    return decision;
-  }
-}
-
-class CapturingPrompt implements HostKeyPrompt {
-  CapturingPrompt({required this.decision});
-
-  final HostKeyDecision decision;
-  final List<HostKeyPromptRequest> requests = [];
-
-  @override
-  Future<HostKeyDecision> request(HostKeyPromptRequest request) async {
-    requests.add(request);
-    return decision;
-  }
-}
-
-class NoopVerifier implements HostKeyVerifier {
-  @override
-  Future<List<HostKeyRecord>> loadTrustedKeys() async => const [];
-
-  @override
-  Future<void> saveTrustedKeys(List<HostKeyRecord> records) async {}
-
-  @override
-  Future<void> removeTrustedKey(String host, int port) async {}
-
-  @override
-  Future<bool> verify({
-    required String host,
-    required int port,
-    required String type,
-    required String fingerprint,
-  }) async => false;
 }
 
 class InMemoryUploadManifest implements UploadManifestRepository {

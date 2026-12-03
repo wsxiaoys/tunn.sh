@@ -22,11 +22,8 @@ import 'package:conduit/features/sftp/domain/sftp_repository.dart';
 import 'package:conduit/features/sftp/domain/upload_manifest.dart';
 import 'package:conduit/features/terminal/data/connectivity_plus_network.dart';
 import 'package:conduit/features/terminal/data/dart_ssh_terminal_repository.dart';
-import 'package:conduit/features/terminal/data/secure_host_key_verifier.dart';
 import 'package:conduit/features/terminal/data/tunn_dial_library.dart';
-import 'package:conduit/features/terminal/domain/host_key_verifier.dart';
 import 'package:conduit/features/terminal/domain/ssh_terminal_repository.dart';
-import 'package:conduit/features/terminal/presentation/host_key_prompt_coordinator.dart';
 import 'package:conduit/features/terminal/presentation/terminal_workspace_controller.dart';
 import 'package:flutter/foundation.dart';
 import 'package:flutter/material.dart';
@@ -52,9 +49,6 @@ void main() {
   final themeController = ThemeController(ThemePreferencesRepository(kvStore));
   final lockController = AppLockController(LocalAppAuthenticator());
 
-  final promptCoordinator = HostKeyPromptCoordinator();
-  final hostKeyVerifier = SecureHostKeyVerifier(kvStore, promptCoordinator);
-
   // The room-first client: an app-generated key in the Keychain, a live node
   // list from `ssh tunn.sh info --json`, and a two-hop terminal for each
   // node. The relay is addressed as a bastion, so the existing bastion
@@ -72,7 +66,6 @@ void main() {
       roomController.isRelayHost(id) ? roomController.relayHost : null;
 
   final terminalRepository = DartSshTerminalRepository(
-    hostKeyVerifier,
     resolveBastionHost: resolveBastionHost,
   );
   final workspaceController = TerminalWorkspaceController(
@@ -80,7 +73,6 @@ void main() {
     ConnectivityPlusNetwork(),
   );
   final sftpRepository = DartSshSftpRepository(
-    hostKeyVerifier,
     resolveBastionHost: resolveBastionHost,
   );
   final uploadManifestRepository = SecureUploadManifestRepository(kvStore);
@@ -115,8 +107,6 @@ void main() {
       roomController: roomController,
       terminalRepository: terminalRepository,
       workspaceController: workspaceController,
-      hostKeyVerifier: hostKeyVerifier,
-      promptCoordinator: promptCoordinator,
       sftpRepository: sftpRepository,
       uploadManifestRepository: uploadManifestRepository,
       browserStorage: browserStorage,
@@ -133,8 +123,6 @@ class TunnApp extends StatefulWidget {
     required this.roomController,
     required this.terminalRepository,
     required this.workspaceController,
-    required this.hostKeyVerifier,
-    required this.promptCoordinator,
     required this.sftpRepository,
     required this.uploadManifestRepository,
     required this.browserStorage,
@@ -148,8 +136,6 @@ class TunnApp extends StatefulWidget {
   final RoomController roomController;
   final SshTerminalRepository terminalRepository;
   final TerminalWorkspaceController workspaceController;
-  final HostKeyVerifier hostKeyVerifier;
-  final HostKeyPromptCoordinator promptCoordinator;
   final SftpRepository sftpRepository;
   final UploadManifestRepository uploadManifestRepository;
 
@@ -258,8 +244,6 @@ class _TunnAppState extends State<TunnApp> with WidgetsBindingObserver {
                 workspaceController: widget.workspaceController,
                 themeController: widget.themeController,
                 lockController: widget.lockController,
-                hostKeyVerifier: widget.hostKeyVerifier,
-                promptCoordinator: widget.promptCoordinator,
                 sftpRepository: widget.sftpRepository,
                 uploadManifestRepository: widget.uploadManifestRepository,
                 browserStorage: widget.browserStorage,
