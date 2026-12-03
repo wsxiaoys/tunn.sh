@@ -48,17 +48,12 @@ Key conversationThinkingBodyKey(String id) =>
 /// scroll it down; further up, the reader keeps their place.
 const double _stickToBottomSlop = 96;
 
-/// Lifts the composer's 36pt `[N]` keycap off the row's bottom edge so it sits
-/// centred beside a one-line message field.
-const double _composerKeycapInset = 3.5;
-
 /// The width of the input row's trailing status slot, constant whether or not
 /// the working dot is drawn, so the field's right edge never moves.
 const double _composerStatusSlotWidth = 12;
 
 /// Lifts the 7pt working dot off the row's bottom edge to sit centred on the
-/// send button's box (its 48pt height half minus the dot's radius), the way
-/// [_composerKeycapInset] centres the `[N]` keycap on the one-line field.
+/// send button's box (its 48pt height half minus the dot's radius).
 const double _composerWorkingDotInset = 20.5;
 
 /// How long a `Thinking` disclosure takes to open or shut. The body's height
@@ -941,19 +936,11 @@ class _Composer extends StatelessWidget {
                 if (onOpenTabs != null && session.hasTabs) ...[
                   // The `[N]` tab selector sits beside the field so switching
                   // tabs is a one-handed reach in Chat view too.
-                  // A keycap like the key bar's `[N]`; the bottom padding
-                  // centres it on a one-line field (the row aligns to the
-                  // bottom so it stays put as the field grows).
-                  Padding(
-                    padding: const EdgeInsets.only(
-                      bottom: _composerKeycapInset,
-                    ),
-                    child: TerminalTabCountButton(
-                      session: session,
-                      palette: palette,
-                      brightness: brightness,
-                      onPressed: onOpenTabs!,
-                    ),
+                  TerminalTabCountButton(
+                    session: session,
+                    palette: palette,
+                    brightness: brightness,
+                    onPressed: onOpenTabs!,
                   ),
                   const SizedBox(width: 6),
                 ],
