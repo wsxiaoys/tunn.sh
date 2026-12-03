@@ -132,6 +132,7 @@ func (w *webSession) serveMuxStream(st net.Conn) {
 		return
 	}
 	ws := &webStream{srv: w.srv, fc: fc, end: func() { _ = st.Close() }}
+	defer ws.close()
 	ws.serve(typ, p)
 }
 
@@ -308,6 +309,26 @@ func (w *webStream) exec(cmdline string) {
 	w.mu.Lock()
 	w.cmd = cmd
 	w.mu.Unlock()
+
+	// A browser that resets this stream (or just goes away) must hang the
+	// command up. exec reads only the command's output, so nothing else
+	// notices the stream ending; without this the process runs on with
+	// nobody attached, and a later reapChildren blocks on it. Watch the
+	// frames like the PTY path's browser→PTY loop does and close — killing
+	// the stream's process group — when the transport ends.
+	go func() {
+		for {
+			typ, _, err := w.fc.ReadFrame()
+			if err != nil {
+				w.close()
+				return
+			}
+			if typ == webproto.FramePing {
+				_ = w.fc.WriteFrame(webproto.FramePong, nil)
+			}
+		}
+	}()
+
 	waited := make(chan error, 1)
 	go func() {
 		err := cmd.Wait()

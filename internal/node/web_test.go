@@ -16,7 +16,9 @@ import (
 	"github.com/pkg/sftp"
 	"os"
 	"path/filepath"
+	"strconv"
 	"sync"
+	"syscall"
 	"tunn.sh/internal/proto"
 	"tunn.sh/internal/webnoise"
 	"tunn.sh/internal/webproto"
@@ -510,7 +512,8 @@ func TestWebMux(t *testing.T) {
 // Noise stream does.
 func TestWebMuxStreamIsolation(t *testing.T) {
 	t.Setenv("SHELL", "/bin/sh")
-	t.Setenv("HOME", t.TempDir())
+	home := t.TempDir()
+	t.Setenv("HOME", home)
 	srv := newInnerServer(hostKey(t), "")
 	_, dev, _ := ed25519.GenerateKey(rand.Reader)
 	srv.setKeys([]string{webnoise.AuthorizedKey(dev.Public().(ed25519.PublicKey))})
@@ -520,13 +523,54 @@ func TestWebMuxStreamIsolation(t *testing.T) {
 	term.WriteFrame(webproto.FrameOpen, webproto.EncodeSize(webproto.Size{Cols: 80, Rows: 24}))
 	waitPrompt(t, term, term.RW.(net.Conn))
 
-	// A long command on its own stream, cancelled by closing that stream.
+	// A long command on its own stream, cancelled by closing that stream. It
+	// records its own pid first, so the test can tell the process was really
+	// hung up rather than merely detached from a dead stream.
 	long := openMux(t, sess)
-	long.WriteFrame(webproto.FrameExec, []byte("sleep 30; echo never"))
+	long.WriteFrame(webproto.FrameExec, []byte("echo $$ > long.pid; sleep 30; echo never"))
+	pid := waitExecPid(t, home, "long.pid")
 	_ = long.RW.(net.Conn).Close()
+
+	// Closing the stream must take its command's process group with it: the
+	// pid is reaped within the deadline, not left running untracked.
+	waitPidGone(t, pid)
 
 	term.WriteFrame(webproto.FrameData, []byte("echo alive\n"))
 	readUntil(t, term, term.RW.(net.Conn), "alive")
+}
+
+// waitExecPid polls for the pid a just-started command recorded in dir/name, so
+// a test never closes a stream before its command has actually launched.
+func waitExecPid(t *testing.T, dir, name string) int {
+	t.Helper()
+	path := filepath.Join(dir, name)
+	deadline := time.Now().Add(5 * time.Second)
+	for {
+		if b, err := os.ReadFile(path); err == nil {
+			if pid, perr := strconv.Atoi(strings.TrimSpace(string(b))); perr == nil && pid > 0 {
+				return pid
+			}
+		}
+		if time.Now().After(deadline) {
+			t.Fatalf("command did not record a pid in %s", path)
+		}
+		time.Sleep(10 * time.Millisecond)
+	}
+}
+
+// waitPidGone fails unless pid is gone (ESRCH) within the deadline.
+func waitPidGone(t *testing.T, pid int) {
+	t.Helper()
+	deadline := time.Now().Add(3 * time.Second)
+	for {
+		if err := syscall.Kill(pid, 0); err == syscall.ESRCH {
+			return
+		}
+		if time.Now().After(deadline) {
+			t.Fatalf("process %d outlived the stream that started it", pid)
+		}
+		time.Sleep(10 * time.Millisecond)
+	}
 }
 
 // TestStreamFrames checks the per-yamux-stream frame codec: a length-prefixed
