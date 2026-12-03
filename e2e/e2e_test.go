@@ -366,10 +366,9 @@ type result struct {
 // infoJSON is the shape `ssh tunn.sh info --json` prints, for the harness to
 // decode.
 type infoJSON struct {
-	Room   string         `json:"room"`
-	Self   string         `json:"self"`
-	Manage bool           `json:"manage"`
-	Nodes  []infoNodeJSON `json:"nodes"`
+	Room  string         `json:"room"`
+	Self  string         `json:"self"`
+	Nodes []infoNodeJSON `json:"nodes"`
 }
 
 type infoNodeJSON struct {
@@ -494,7 +493,7 @@ func TestMesh(t *testing.T) {
 		} else if err := json.Unmarshal([]byte(r.stdout), &out); err != nil {
 			t.Fatalf("info --json is not one JSON object: %v\n%s", err, r.stdout)
 		}
-		if out.Room != "test-room-01" || out.Self != "admin" || !out.Manage {
+		if out.Room != "test-room-01" || out.Self != "admin" {
 			t.Fatalf("info --json header: %+v", out)
 		}
 		byName := map[string]infoNodeJSON{}

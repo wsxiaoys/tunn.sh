@@ -6,7 +6,7 @@ import 'package:conduit/features/room/domain/room_identity.dart';
 import 'package:flutter_test/flutter_test.dart';
 
 const _roomLine =
-    '{"room":"ab12","self":"meng","manage":true,"nodes":['
+    '{"room":"ab12","self":"meng","nodes":['
     '{"name":"laptop","online":true,"host_key":"ssh-ed25519 AAAAC3 test"}]}';
 
 const _identity = RoomIdentity(

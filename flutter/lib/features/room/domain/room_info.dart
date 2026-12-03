@@ -4,7 +4,7 @@ import 'dart:convert';
 ///
 /// The relay prints exactly one JSON object on stdout:
 ///
-///   {"room":"ab12","self":"meng","manage":true,
+///   {"room":"ab12","self":"meng",
 ///    "nodes":[{"name":"laptop","online":true,"platform":"darwin/arm64",
 ///              "note":"","host_key":"ssh-ed25519 AAAA…","reachable":true,
 ///              "uploads":"/home/u/.local/share/tunn.sh/uploads"}]}
@@ -17,13 +17,11 @@ class RoomInfo {
   const RoomInfo({
     required this.room,
     required this.self,
-    required this.manage,
     required this.nodes,
   });
 
   final String room;
   final String self;
-  final bool manage;
   final List<RoomNode> nodes;
 
   /// Parses the single JSON object `info --json` prints, skipping anything the
@@ -58,7 +56,6 @@ class RoomInfo {
     return RoomInfo(
       room: room,
       self: json['self'] as String? ?? '',
-      manage: json['manage'] as bool? ?? false,
       nodes: nodes,
     );
   }
@@ -68,7 +65,6 @@ class RoomInfo {
   Map<String, Object?> toJson() => {
     'room': room,
     'self': self,
-    'manage': manage,
     'nodes': [for (final node in nodes) node.toJson()],
   };
 

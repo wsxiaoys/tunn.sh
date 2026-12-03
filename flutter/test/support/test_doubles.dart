@@ -649,7 +649,7 @@ class FakeRoomClient implements RoomClient {
       throw failure;
     }
     return info ??
-        const RoomInfo(room: 'r', self: 'me', manage: false, nodes: []);
+        const RoomInfo(room: 'r', self: 'me', nodes: []);
   }
 }
 
