@@ -2,6 +2,7 @@ import 'dart:async';
 import 'dart:convert';
 import 'dart:typed_data';
 
+import 'package:conduit/core/app_failure.dart';
 import 'package:conduit/core/presentation/markdown/tunn_markdown.dart';
 import 'package:conduit/core/theme/app_palette.dart';
 import 'package:conduit/features/sftp/domain/sftp_entry.dart';
@@ -25,7 +26,7 @@ SftpEntry _file(String path, String name, {int? size}) =>
 
 Future<void> _pumpPanel(
   WidgetTester tester, {
-  required _FakeFilesSession session,
+  required TerminalSessionController session,
   double width = 400,
   double height = 700,
   TerminalFilesTab tab = TerminalFilesTab.browse,
@@ -742,6 +743,73 @@ void main() {
     expect(find.text('Changes'), findsOneWidget);
     expect(find.text('Docs'), findsOneWidget);
   });
+
+  group('recovery from a failed open', () {
+    testWidgets('a failed open is retryable from Refresh', (tester) async {
+      final sftp = _FakeSftp(
+        home: '/home/u',
+        tree: {
+          '/home/u': [_file('/home/u/README.md', 'README.md')],
+        },
+      );
+      final session = _FakeFilesSession(
+        sftp: sftp,
+        cwdValue: '/home/u',
+        openSftpFailures: 1,
+      );
+      addTearDown(session.dispose);
+
+      await _pumpPanel(tester, session: session);
+
+      // ONE failed open used to latch the panel fatal for the rest of its life.
+      expect(find.textContaining('Not connected to a node.'), findsOneWidget);
+      expect(find.text('README.md'), findsNothing);
+
+      await tester.tap(find.byTooltip('Refresh'));
+      await tester.pumpAndSettle();
+
+      expect(find.textContaining('Not connected to a node.'), findsNothing);
+      expect(find.text('README.md'), findsOneWidget);
+    });
+
+    testWidgets('heals by itself when the session reconnects', (tester) async {
+      final sftp = _FakeSftp(
+        home: '/home/u',
+        tree: {
+          '/home/u': [_file('/home/u/README.md', 'README.md')],
+        },
+      );
+      final session = _FakeFilesSession(
+        sftp: sftp,
+        cwdValue: '/home/u',
+        connected: false,
+        openSftpFailures: 1,
+      );
+      addTearDown(session.dispose);
+
+      await _pumpPanel(tester, session: session);
+      expect(find.textContaining('Not connected to a node.'), findsOneWidget);
+
+      // The session comes back; the panel must recover with no user action.
+      session.setConnected(true);
+      await tester.pumpAndSettle();
+
+      expect(find.textContaining('Not connected to a node.'), findsNothing);
+      expect(find.text('README.md'), findsOneWidget);
+    });
+
+    testWidgets('a connected session without files says so', (tester) async {
+      final session = _NoAuxFilesSession(cwdValue: '/home/u');
+      addTearDown(session.dispose);
+
+      await _pumpPanel(tester, session: session);
+
+      // Connected, but no `SshSessionAux`: the message must not blame a
+      // disconnect the user is not in.
+      expect(find.textContaining('does not expose files'), findsOneWidget);
+      expect(find.textContaining('Not connected to a node.'), findsNothing);
+    });
+  });
 }
 
 class _FakeFilesSession extends TerminalSessionController {
@@ -751,6 +819,8 @@ class _FakeFilesSession extends TerminalSessionController {
     this.execResults = const {},
     this.execThrows = false,
     this.pendingExec = const {},
+    this.connected = true,
+    this.openSftpFailures = 0,
   }) : super(
          host: buildHost('files'),
          repository: NoNetworkTerminalRepository(),
@@ -767,8 +837,22 @@ class _FakeFilesSession extends TerminalSessionController {
   final List<String> execCalls = <String>[];
   int sftpOpens = 0;
 
+  /// Whether the session reports itself connected; flip with [setConnected].
+  bool connected;
+
+  /// How many `openSftp()` calls throw before one succeeds (a transient flap).
+  int openSftpFailures;
+
+  void setConnected(bool value) {
+    if (connected == value) {
+      return;
+    }
+    connected = value;
+    notifyListeners();
+  }
+
   @override
-  bool get isConnected => true;
+  bool get isConnected => connected;
 
   @override
   String? get cwd => cwdValue;
@@ -776,6 +860,10 @@ class _FakeFilesSession extends TerminalSessionController {
   @override
   Future<SftpSession> openSftp() async {
     sftpOpens += 1;
+    if (openSftpFailures > 0) {
+      openSftpFailures -= 1;
+      throw const AppFailure('Not connected to a node.');
+    }
     return sftp;
   }
 
@@ -800,6 +888,25 @@ class _FakeFilesSession extends TerminalSessionController {
   void sendText(String text) {
     sent.add(text);
   }
+}
+
+/// A session that is connected but carries no `SshSessionAux` (an older node, or
+/// a control channel that never opened). The real `openSftp()` runs and must
+/// report the missing capability rather than a disconnect.
+class _NoAuxFilesSession extends TerminalSessionController {
+  _NoAuxFilesSession({this.cwdValue})
+    : super(
+        host: buildHost('files'),
+        repository: NoNetworkTerminalRepository(),
+      );
+
+  final String? cwdValue;
+
+  @override
+  bool get isConnected => true;
+
+  @override
+  String? get cwd => cwdValue;
 }
 
 class _FakeSftp implements SftpSession {
