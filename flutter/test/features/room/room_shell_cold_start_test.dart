@@ -51,7 +51,7 @@ void main() {
         cachedRoom: const RoomInfo(
           room: 'ab12',
           self: 'meng',
-          admin: true,
+          manage: true,
           nodes: [RoomNode(name: 'cached-laptop', online: true)],
         ),
       );
@@ -60,7 +60,7 @@ void main() {
         info: const RoomInfo(
           room: 'ab12',
           self: 'meng',
-          admin: true,
+          manage: true,
           nodes: [RoomNode(name: 'fresh-gpu', online: true)],
         ),
       )..gate = Completer<void>();

@@ -32,7 +32,7 @@ void main() {
       info: const RoomInfo(
         room: 'ab12',
         self: 'meng',
-        admin: true,
+        manage: true,
         nodes: [RoomNode(name: 'laptop', online: true)],
       ),
     );
@@ -54,7 +54,7 @@ void main() {
       info: const RoomInfo(
         room: 'ab12',
         self: 'meng',
-        admin: true,
+        manage: true,
         nodes: [RoomNode(name: 'laptop', online: true)],
       ),
     );
@@ -70,7 +70,7 @@ void main() {
   test('an explicit disconnect keeps onboarding across a relaunch', () async {
     final repository = InMemoryRoomRepository(paired: true);
     final client = FakeRoomClient(
-      info: const RoomInfo(room: 'ab12', self: 'meng', admin: true, nodes: []),
+      info: const RoomInfo(room: 'ab12', self: 'meng', manage: true, nodes: []),
     );
     final controller = build(repository, client);
     await controller.init();
@@ -207,7 +207,7 @@ void main() {
         info: const RoomInfo(
           room: 'ab12',
           self: 'meng',
-          admin: true,
+          manage: true,
           nodes: [RoomNode(name: 'laptop', online: true)],
         ),
       );
@@ -221,7 +221,7 @@ void main() {
       client.info = const RoomInfo(
         room: 'ab12',
         self: 'meng',
-        admin: true,
+        manage: true,
         nodes: [
           RoomNode(name: 'gpu', online: true),
           RoomNode(name: 'laptop', online: false),
@@ -246,7 +246,7 @@ void main() {
         info: const RoomInfo(
           room: 'ab12',
           self: 'meng',
-          admin: true,
+          manage: true,
           nodes: [RoomNode(name: 'laptop', online: true)],
         ),
       );
@@ -415,14 +415,14 @@ void main() {
 const _cachedRoom = RoomInfo(
   room: 'ab12',
   self: 'meng',
-  admin: true,
+  manage: true,
   nodes: [RoomNode(name: 'laptop', online: true)],
 );
 
 const _freshRoom = RoomInfo(
   room: 'ab12',
   self: 'meng',
-  admin: true,
+  manage: true,
   nodes: [
     RoomNode(name: 'gpu', online: true),
     RoomNode(name: 'laptop', online: false),

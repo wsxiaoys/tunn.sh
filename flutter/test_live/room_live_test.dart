@@ -146,7 +146,7 @@ void main() {
     );
     // ignore: avoid_print
     print(
-      'room=${info.room} self=${info.self} admin=${info.admin} '
+      'room=${info.room} self=${info.self} manage=${info.manage} '
       'nodes=${info.nodes.map((n) => '${n.name}:${n.online}').join(', ')}',
     );
   });

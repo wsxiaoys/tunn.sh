@@ -53,7 +53,7 @@ class _Harness {
       info: const RoomInfo(
         room: 'ab12',
         self: 'iphone',
-        admin: false,
+        manage: false,
         nodes: [RoomNode(name: 'laptop', online: true)],
       ),
     );

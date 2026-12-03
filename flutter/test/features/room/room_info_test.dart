@@ -4,7 +4,7 @@ import 'package:conduit/features/room/domain/room_info.dart';
 import 'package:flutter_test/flutter_test.dart';
 
 const _roomLine =
-    '{"room":"ab12","self":"meng","admin":true,"nodes":['
+    '{"room":"ab12","self":"meng","manage":true,"nodes":['
     '{"name":"laptop","online":true,"platform":"darwin/arm64",'
     '"note":"my laptop","host_key":"ssh-ed25519 AAAAC3 test","reachable":true,'
     '"uploads":"/Users/meng/.local/share/tunn.sh/uploads","shell":"herdr"},'
@@ -12,13 +12,13 @@ const _roomLine =
 
 void main() {
   group('RoomInfo.tryParse', () {
-    test('parses the relay JSON line into room, self, admin and nodes', () {
+    test('parses the relay JSON line into room, self, manage and nodes', () {
       final info = RoomInfo.tryParse(_roomLine);
 
       expect(info, isNotNull);
       expect(info!.room, 'ab12');
       expect(info.self, 'meng');
-      expect(info.admin, isTrue);
+      expect(info.manage, isTrue);
       expect(info.nodes, hasLength(2));
 
       final laptop = info.nodes.first;
@@ -49,12 +49,21 @@ void main() {
 
     test('tolerates a node missing optional fields', () {
       final info = RoomInfo.tryParse(
-        '{"room":"r","self":"me","admin":false,"nodes":[{"name":"n"}]}',
+        '{"room":"r","self":"me","manage":false,"nodes":[{"name":"n"}]}',
       );
 
       expect(info!.nodes.single.online, isFalse);
       expect(info.nodes.single.note, '');
       expect(info.nodes.single.reachable, isTrue);
+    });
+
+    test('reports manage true for a member device that may manage', () {
+      final info = RoomInfo.tryParse(
+        '{"room":"ab12","self":"meng","manage":true,"nodes":[]}',
+      );
+
+      expect(info, isNotNull);
+      expect(info!.manage, isTrue);
     });
 
     test('returns null when there is no JSON object', () {
@@ -77,7 +86,7 @@ void main() {
       const original = RoomInfo(
         room: 'ab12',
         self: 'meng',
-        admin: true,
+        manage: true,
         nodes: [
           RoomNode(
             name: 'laptop',
@@ -100,7 +109,7 @@ void main() {
 
       expect(copy.room, 'ab12');
       expect(copy.self, 'meng');
-      expect(copy.admin, isTrue);
+      expect(copy.manage, isTrue);
       expect(copy.nodes, hasLength(2));
       final laptop = copy.nodes.first;
       expect(laptop.name, 'laptop');
@@ -124,7 +133,7 @@ void main() {
       expect(room.toJson(), {
         'room': 'ab12',
         'self': 'meng',
-        'admin': true,
+        'manage': true,
         'nodes': [
           {
             'name': 'laptop',
