@@ -51,6 +51,9 @@ type directMesh struct {
 	nodeCancel context.CancelFunc
 	nodeDone   chan struct{}
 	nodeCache  string
+	// nodeShell is the node's --shell command ("" = login shell). A herdr
+	// switch test sets it to a stand-in herdr so the node runs runHerdr.
+	nodeShell string
 
 	// rt is the caller's isolated XDG_RUNTIME_DIR (see runtimeDir).
 	rt string
@@ -239,6 +242,7 @@ func (m *directMesh) startNode() {
 			CacheDir: m.nodeCache,
 			StateDir: filepath.Join(m.dir, "state-node"),
 			DataDir:  filepath.Join(m.dir, "data-node"),
+			Shell:    m.nodeShell,
 			Log:      os.Stderr,
 		})
 		close(m.nodeDone)

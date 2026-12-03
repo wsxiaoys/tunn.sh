@@ -74,6 +74,10 @@ type session struct {
 	herdrUnit string
 	herdrTty  *os.File
 	att       *herdrAttach
+	// herdrBusy counts the tab actions resolving for this session. The attach
+	// loop waits for the replacement unit a close will set while one is in
+	// flight, so a pane-level close cannot end the session (see herdrAttach).
+	herdrBusy int
 
 	// ts tracks the owning connection's resume transport, so the herdr attach
 	// loop releases the pane's exclusive terminal while the session is detached
