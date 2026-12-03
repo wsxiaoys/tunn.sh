@@ -163,6 +163,14 @@ void main() {
     await tester.pump(const Duration(milliseconds: 250));
   }
 
+  /// Pumps past a `Thinking` reveal: the frame that lays the body out, the
+  /// frame its height is read on, then the 180 ms it takes to open or shut.
+  Future<void> pumpReveal(WidgetTester tester) async {
+    await tester.pump();
+    await tester.pump(const Duration(milliseconds: 200));
+    await tester.pump(const Duration(milliseconds: 200));
+  }
+
   group('header toggle', () {
     testWidgets('hidden without a harness, shown with one, same height', (
       tester,
@@ -324,12 +332,97 @@ void main() {
       expect(find.text('Checked line 42...'), findsNothing);
 
       await tester.tap(find.byKey(conversationThinkingToggleKey('m2')));
-      await tester.pump(const Duration(milliseconds: 300));
+      await pumpReveal(tester);
       expect(find.text('Checked line 42...'), findsOneWidget);
+      expect(
+        tester.getSize(find.byKey(conversationThinkingBodyKey('m2'))).height,
+        greaterThan(10),
+      );
 
       await tester.tap(find.byKey(conversationThinkingToggleKey('m2')));
-      await tester.pump(const Duration(milliseconds: 300));
+      await pumpReveal(tester);
       expect(find.text('Checked line 42...'), findsNothing);
+      expect(find.byKey(conversationThinkingBodyKey('m2')), findsNothing);
+      expect(tester.takeException(), isNull);
+      await finish(tester, workspace);
+    });
+
+    testWidgets('a Thinking disclosure opens downward, holding its label', (
+      tester,
+    ) async {
+      // A conversation several screens tall, read at its bottom: the newest
+      // message's label sits near the bottom edge of the list. The list is
+      // reversed and pinned there, so the height the disclosure adds used to be
+      // borrowed from above — the tapped label was shoved up the screen by the
+      // whole height of the text it revealed.
+      final session = _ChatSession()
+        ..harness = 'claude'
+        ..conversation = [
+          ..._longConversation(24),
+          const ConversationMessage(
+            id: 'last',
+            role: ConversationRole.assistant,
+            text: 'Found it: the cursor never rewinds past the boundary.',
+            thinking: 'The loop re-reads the same offset on every pass.',
+          ),
+        ];
+      final (workspace, _) = await pumpPage(tester, session);
+      await openChat(tester);
+
+      final toggle = find.byKey(conversationThinkingToggleKey('last'));
+      final body = find.byKey(conversationThinkingBodyKey('last'));
+      final prose = find.byKey(conversationMessageKey('last'));
+      // The list is pinned to its newest message (offset 0 is the bottom).
+      ScrollPosition offset() => tester
+          .widget<ListView>(
+            find.descendant(
+              of: find.byKey(terminalConversationViewKey),
+              matching: find.byType(ListView),
+            ),
+          )
+          .controller!
+          .position;
+      final label = tester.getRect(toggle);
+      final reply = tester.getRect(prose);
+      expect(offset().pixels, 0);
+      expect(body, findsNothing);
+
+      await tester.tap(toggle);
+      // Every frame of the reveal, not only the end of it: the label the reader
+      // tapped holds its place while the body unfolds under it.
+      for (var frame = 1; frame <= 14; frame++) {
+        await tester.pump(const Duration(milliseconds: 20));
+        expect(
+          tester.getRect(toggle).top,
+          closeTo(label.top, 0.5),
+          reason: 'the label moved on frame $frame',
+        );
+      }
+      // Open: the text sits under the label, and the reply it pushed down moved
+      // by exactly the height the body added.
+      expect(find.text('The loop re-reads the same offset on every pass.'),
+          findsOneWidget);
+      final revealed = tester.getSize(body).height;
+      expect(revealed, greaterThan(10));
+      expect(tester.getRect(body).top, closeTo(label.bottom, 1));
+      // The body unfolded: the list gave back exactly the height it added,
+      // which pushed the reply down the screen by the same amount.
+      expect(tester.getRect(prose).top, closeTo(reply.top + revealed, 1));
+      expect(offset().pixels, closeTo(revealed, 1));
+
+      await tester.tap(toggle);
+      for (var frame = 1; frame <= 14; frame++) {
+        await tester.pump(const Duration(milliseconds: 20));
+        expect(
+          tester.getRect(toggle).top,
+          closeTo(label.top, 0.5),
+          reason: 'the label moved on frame $frame of the shut',
+        );
+      }
+      // Shut again: the reply is back where it started and the body is gone.
+      expect(body, findsNothing);
+      expect(tester.getRect(prose).top, closeTo(reply.top, 0.5));
+      expect(offset().pixels, 0);
       expect(tester.takeException(), isNull);
       await finish(tester, workspace);
     });

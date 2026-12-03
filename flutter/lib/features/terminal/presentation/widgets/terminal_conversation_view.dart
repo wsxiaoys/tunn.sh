@@ -1,3 +1,5 @@
+import 'dart:math' as math;
+
 import 'package:conduit/core/presentation/markdown/tunn_markdown.dart';
 import 'package:conduit/core/theme/app_palette.dart';
 import 'package:conduit/features/terminal/domain/conversation.dart';
@@ -50,6 +52,15 @@ const double _stickToBottomSlop = 96;
 /// centred beside a one-line message field.
 const double _composerKeycapInset = 3.5;
 
+/// How long a `Thinking` disclosure takes to open or shut. The body's height
+/// and the list's scroll share this one clock, so the label the reader tapped
+/// holds its place while the text unfolds below it.
+const Duration _thinkingReveal = Duration(milliseconds: 180);
+
+/// A quarter turn: what a right-pointing chevron needs to point down at the end
+/// of a reveal.
+const double _thinkingChevronTurn = math.pi / 2;
+
 /// A phone-first reading view of the coding agent in the focused tab: plain
 /// `user` / `assistant` prose, collapsed thinking, the model, a blocked banner
 /// that jumps back to the terminal, and a composer that sends a prompt.
@@ -90,7 +101,20 @@ class TerminalConversationView extends StatefulWidget {
       _TerminalConversationViewState();
 }
 
-class _TerminalConversationViewState extends State<TerminalConversationView> {
+/// One `Thinking` disclosure mid-reveal: the message it belongs to, the body
+/// fractions it moves between, and the fraction drawn last.
+class _Reveal {
+  _Reveal({required this.id, required this.from, required this.to})
+    : shown = from;
+
+  final String id;
+  final double from;
+  final double to;
+  double shown;
+}
+
+class _TerminalConversationViewState extends State<TerminalConversationView>
+    with SingleTickerProviderStateMixin {
   final _scroll = ScrollController();
   late final TextEditingController _draft = TextEditingController(
     text: widget.session.chatDraft,
@@ -100,6 +124,15 @@ class _TerminalConversationViewState extends State<TerminalConversationView> {
   // One key per shown message, so a scrolled-up reader's place can be read
   // before a change and restored after it.
   final Map<String, GlobalKey> _rowKeys = {};
+  // One key per message's reasoning body, so its full height can be read while
+  // the disclosure is still clipped shut.
+  final Map<String, GlobalKey> _bodyKeys = {};
+  // Drives the one disclosure opening or shutting right now, if any.
+  late final AnimationController _revealCtrl = AnimationController(
+    vsync: this,
+    duration: _thinkingReveal,
+  )..addListener(_handleRevealTick);
+  _Reveal? _reveal;
   int _seenMessages = 0;
   String? _sendError;
 
@@ -131,6 +164,7 @@ class _TerminalConversationViewState extends State<TerminalConversationView> {
     _draft.dispose();
     _composerFocus.dispose();
     _scroll.dispose();
+    _revealCtrl.dispose();
     super.dispose();
   }
 
@@ -168,6 +202,7 @@ class _TerminalConversationViewState extends State<TerminalConversationView> {
     _seenMessages = count;
     if (count == 0) {
       _expandedThinking.clear();
+      _settleReveal();
     }
     setState(() {});
     if (follow) {
@@ -215,10 +250,18 @@ class _TerminalConversationViewState extends State<TerminalConversationView> {
     if (drift.abs() < 0.5) {
       return;
     }
-    // Reversed: a larger offset moves the content down.
+    _shiftContent(drift);
+  }
+
+  /// Moves the content down the screen by [delta] logical px. The list is
+  /// reversed, so a larger offset moves the content down.
+  void _shiftContent(double delta) {
+    if (delta == 0 || !_scroll.hasClients) {
+      return;
+    }
     final position = _scroll.position;
     _scroll.jumpTo(
-      (position.pixels + drift).clamp(
+      (position.pixels + delta).clamp(
         position.minScrollExtent,
         position.maxScrollExtent,
       ),
@@ -228,6 +271,9 @@ class _TerminalConversationViewState extends State<TerminalConversationView> {
   GlobalKey _rowKey(String id) =>
       _rowKeys.putIfAbsent(id, () => GlobalKey(debugLabel: id));
 
+  GlobalKey _bodyKey(String id) =>
+      _bodyKeys.putIfAbsent(id, () => GlobalKey(debugLabel: 'thinking:$id'));
+
   /// Drops the row keys of messages no longer in the list.
   void _pruneRowKeys(List<ConversationMessage> messages) {
     if (_rowKeys.length <= messages.length) {
@@ -235,6 +281,7 @@ class _TerminalConversationViewState extends State<TerminalConversationView> {
     }
     final ids = {for (final message in messages) message.id};
     _rowKeys.removeWhere((id, _) => !ids.contains(id));
+    _bodyKeys.removeWhere((id, _) => !ids.contains(id));
   }
 
   /// Whether the reader is at (or near) the newest message. The list is
@@ -284,12 +331,75 @@ class _TerminalConversationViewState extends State<TerminalConversationView> {
     setState(() => _sendError = result.error);
   }
 
+  /// Opens or shuts [id]'s reasoning.
+  ///
+  /// The list is reversed and pinned to the newest message, so height added
+  /// inside a row is borrowed from the rows above it: left alone, the tapped
+  /// label is shoved up the screen by the whole height of the text it reveals,
+  /// which reads as the disclosure opening upwards. So the body's height and
+  /// the list's scroll are driven by one clock: each frame the body grows and
+  /// the list is shifted by exactly that much, and the label the reader tapped
+  /// holds its place while the text unfolds below it.
   void _toggleThinking(String id) {
-    setState(() {
-      if (!_expandedThinking.remove(id)) {
-        _expandedThinking.add(id);
-      }
-    });
+    // A disclosure still moving: land it before starting the next one.
+    _settleReveal();
+    final opening = !_expandedThinking.remove(id);
+    if (opening) {
+      _expandedThinking.add(id);
+    }
+    _reveal = _Reveal(id: id, from: opening ? 0 : 1, to: opening ? 1 : 0);
+    setState(() {});
+    // The first tick lands on the frame that also lays the body out at its
+    // full height behind the clip — the frame that measures it. Every tick
+    // after that is compensated.
+    _revealCtrl.forward(from: 0);
+  }
+
+  /// Ends an in-flight reveal where it stands, keeping the geometry it had
+  /// reached.
+  void _settleReveal() {
+    final reveal = _reveal;
+    _reveal = null;
+    _revealCtrl.stop();
+    if (reveal != null) {
+      _shiftContent((reveal.to - reveal.shown) * _bodyHeight(reveal.id));
+    }
+  }
+
+  /// One frame of a reveal: draw the body at [shown] and pull the list up by
+  /// the height that adds. Runs before the frame lays out, so both land in the
+  /// same frame and the row's label does not move.
+  void _handleRevealTick() {
+    final reveal = _reveal;
+    if (reveal == null) {
+      return;
+    }
+    final shown = reveal.from +
+        (reveal.to - reveal.from) * Curves.easeOut.transform(_revealCtrl.value);
+    _shiftContent((shown - reveal.shown) * _bodyHeight(reveal.id));
+    reveal.shown = shown;
+    if (_revealCtrl.isCompleted) {
+      // Done: a shut disclosure drops its body, an open one keeps it and falls
+      // back to [_expandedThinking].
+      _reveal = null;
+    }
+    setState(() {});
+  }
+
+  /// How much of [id]'s reasoning body to draw: 1 open, 0 shut, in between
+  /// while it moves. Null when the message has no body on screen at all.
+  double? _thinkingFraction(String id) {
+    final reveal = _reveal;
+    if (reveal != null && reveal.id == id) {
+      return reveal.shown;
+    }
+    return _expandedThinking.contains(id) ? 1 : null;
+  }
+
+  /// The laid-out height of [id]'s reasoning body, or 0 when it is not built.
+  double _bodyHeight(String id) {
+    final box = _bodyKeys[id]?.currentContext?.findRenderObject();
+    return box is RenderBox && box.attached && box.hasSize ? box.size.height : 0;
   }
 
   Future<void> _copy(String text) async {
@@ -428,7 +538,8 @@ class _TerminalConversationViewState extends State<TerminalConversationView> {
                       )
                     : _AssistantMessage(
                         message: message,
-                        expanded: _expandedThinking.contains(message.id),
+                        thinkingFraction: _thinkingFraction(message.id),
+                        bodyKey: _bodyKey(message.id),
                         onToggleThinking: () => _toggleThinking(message.id),
                         palette: widget.palette,
                         brightness: widget.brightness,
@@ -573,12 +684,15 @@ class _UserBubble extends StatelessWidget {
   }
 }
 
-/// An assistant reply: full-width prose with an optional collapsed thinking
-/// disclosure above it.
+/// An assistant reply: full-width prose with an optional thinking disclosure
+/// above it. [thinkingFraction] is how much of that disclosure to draw — 1 when
+/// it is open, 0 to 1 while it opens or shuts, null when the message has no
+/// reasoning on screen at all.
 class _AssistantMessage extends StatelessWidget {
   const _AssistantMessage({
     required this.message,
-    required this.expanded,
+    required this.thinkingFraction,
+    required this.bodyKey,
     required this.onToggleThinking,
     required this.palette,
     required this.brightness,
@@ -588,7 +702,8 @@ class _AssistantMessage extends StatelessWidget {
   });
 
   final ConversationMessage message;
-  final bool expanded;
+  final double? thinkingFraction;
+  final GlobalKey bodyKey;
   final VoidCallback onToggleThinking;
   final AppPalette palette;
   final Brightness brightness;
@@ -600,6 +715,7 @@ class _AssistantMessage extends StatelessWidget {
   Widget build(BuildContext context) {
     final muted = palette.mutedForegroundFor(brightness);
     final thinking = message.thinking;
+    final reveal = thinkingFraction;
     final toolSummary = message.toolSummary;
     return Column(
       crossAxisAlignment: CrossAxisAlignment.stretch,
@@ -613,9 +729,8 @@ class _AssistantMessage extends StatelessWidget {
               padding: const EdgeInsets.symmetric(vertical: 4),
               child: Row(
                 children: [
-                  AnimatedRotation(
-                    turns: expanded ? 0.25 : 0,
-                    duration: const Duration(milliseconds: 160),
+                  Transform.rotate(
+                    angle: (reveal ?? 0) * _thinkingChevronTurn,
                     child: Icon(
                       Icons.chevron_right_rounded,
                       size: 18,
@@ -636,35 +751,21 @@ class _AssistantMessage extends StatelessWidget {
               ),
             ),
           ),
-          AnimatedSize(
-            duration: const Duration(milliseconds: 180),
-            curve: Curves.easeOut,
-            alignment: Alignment.topCenter,
-            child: expanded
-                ? Container(
-                    key: conversationThinkingBodyKey(message.id),
-                    margin: const EdgeInsets.only(left: 8, top: 2, bottom: 6),
-                    padding: const EdgeInsets.only(left: 10),
-                    decoration: BoxDecoration(
-                      border: Border(
-                        left: BorderSide(
-                          color: palette.borderFor(brightness),
-                          width: 2,
-                        ),
-                      ),
+          if (reveal != null)
+            // Clipped, not removed, while it opens or shuts: the body is laid
+            // out at its full height behind the clip, so the view can pull the
+            // list up by exactly what the body adds as it grows. Once it is
+            // open the clip goes away and it paints as the plain block it
+            // always was.
+            reveal >= 1
+                ? _thinkingBody()
+                : ClipRect(
+                    child: Align(
+                      alignment: Alignment.topLeft,
+                      heightFactor: reveal,
+                      child: _thinkingBody(),
                     ),
-                    child: Text(
-                      thinking,
-                      style: TextStyle(
-                        color: muted,
-                        fontSize: 13,
-                        height: 1.4,
-                        fontStyle: FontStyle.italic,
-                      ),
-                    ),
-                  )
-                : const SizedBox(width: double.infinity),
-          ),
+                  ),
           const SizedBox(height: 2),
         ],
         if (toolSummary.isNotEmpty)
@@ -702,6 +803,31 @@ class _AssistantMessage extends StatelessWidget {
       ],
     );
   }
+
+  /// The reasoning text: muted italics behind a hairline rule. Keyed so the
+  /// view can read its full height while the disclosure is still clipped shut.
+  Widget _thinkingBody() => KeyedSubtree(
+    key: bodyKey,
+    child: Container(
+      key: conversationThinkingBodyKey(message.id),
+      margin: const EdgeInsets.only(left: 8, top: 2, bottom: 6),
+      padding: const EdgeInsets.only(left: 10),
+      decoration: BoxDecoration(
+        border: Border(
+          left: BorderSide(color: palette.borderFor(brightness), width: 2),
+        ),
+      ),
+      child: Text(
+        message.thinking,
+        style: TextStyle(
+          color: palette.mutedForegroundFor(brightness),
+          fontSize: 13,
+          height: 1.4,
+          fontStyle: FontStyle.italic,
+        ),
+      ),
+    ),
+  );
 }
 
 /// The bottom input: a multi-line field and a send button, disabled while the
