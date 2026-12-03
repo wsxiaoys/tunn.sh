@@ -207,11 +207,12 @@ func TestHerdrSessionRefusesWithoutTerminalAttach(t *testing.T) {
 	}
 }
 
-// TestHerdrAttachRetriesWithTakeover drives one attach cycle: the first child
-// reports herdr's "already has an attached client" diagnostic, so the loop
-// retries once with --takeover (the flag after the id) and exports
-// HERDR_SOCKET_PATH into the child's environment.
-func TestHerdrAttachRetriesWithTakeover(t *testing.T) {
+// TestHerdrAttachHoldsOnRefusal drives one attach cycle: the first child
+// reports herdr's "already has an attached client" diagnostic, so the loop must
+// hold — hang the refused child up, park, and re-attach the same pane without
+// --takeover (two clients that each auto-takeover kick each other in a loop) —
+// and it exports HERDR_SOCKET_PATH into the child's environment.
+func TestHerdrAttachHoldsOnRefusal(t *testing.T) {
 	t.Setenv("HERDR_SOCKET_PATH", "/tmp/herdr-test.sock")
 	herdrRunContext(t, `{"result":{"panes":[{"pane_id":"w1:p1","terminal_id":"term_1","tab_id":"w1:t1","focused":true}]}}`)
 
@@ -245,13 +246,15 @@ func TestHerdrAttachRetriesWithTakeover(t *testing.T) {
 	mu.Lock()
 	defer mu.Unlock()
 	if len(got) != 2 {
-		t.Fatalf("spawns = %+v, want 2 (the takeover retry)", got)
+		t.Fatalf("spawns = %+v, want 2 (the refused attach and the hold re-attach)", got)
 	}
-	if got[0].unit != "term_1" || got[0].takeover {
-		t.Errorf("first spawn = %+v, want term_1 without --takeover", got[0])
-	}
-	if got[1].unit != "term_1" || !got[1].takeover {
-		t.Errorf("retry spawn = %+v, want term_1 with --takeover", got[1])
+	for i, sp := range got {
+		if sp.takeover {
+			t.Errorf("spawn %d used --takeover, want the hold to never preempt: %+v", i, sp)
+		}
+		if sp.unit != "term_1" {
+			t.Errorf("spawn %d unit = %q, want term_1", i, sp.unit)
+		}
 	}
 	if !envHas(got[0].env, "HERDR_SOCKET_PATH=/tmp/herdr-test.sock") {
 		t.Errorf("HERDR_SOCKET_PATH missing from the child env: %v", got[0].env)
@@ -261,14 +264,14 @@ func TestHerdrAttachRetriesWithTakeover(t *testing.T) {
 	}
 }
 
-// TestHerdrAttachRefusalWhileChildRunsRetriesWithTakeover pins the device bug:
-// herdr's refused attach prints its diagnostic and then STAYS ALIVE, so the loop
-// must notice the line while the child is still running and hang it up itself —
-// otherwise Wait never returns and the --takeover retry (which hangs off Wait)
-// is unreachable, and the session sits on the refusal forever. The fake child
-// here sleeps after printing the line, unlike the child in
-// TestHerdrAttachRetriesWithTakeover, whose own exit is what hid the bug.
-func TestHerdrAttachRefusalWhileChildRunsRetriesWithTakeover(t *testing.T) {
+// TestHerdrAttachRefusalWhileChildRunsHoldsPane pins the device bug: herdr's
+// refused attach prints its diagnostic and then STAYS ALIVE, so the loop must
+// notice the line while the child is still running and hang it up itself, or it
+// sits on the refusal forever. The re-attach must hold (no --takeover): the pane
+// stays with whichever client already has it until a human says otherwise. The
+// fake child here sleeps after printing the line, unlike the child in
+// TestHerdrAttachHoldsOnRefusal, whose own exit is what hid the bug.
+func TestHerdrAttachRefusalWhileChildRunsHoldsPane(t *testing.T) {
 	herdrRunContext(t, `{"result":{"panes":[{"pane_id":"w1:p1","terminal_id":"term_1","tab_id":"w1:t1","focused":true}]}}`)
 
 	type spawn struct {
@@ -307,15 +310,15 @@ func TestHerdrAttachRefusalWhileChildRunsRetriesWithTakeover(t *testing.T) {
 		t.Fatal("no attach child was spawned")
 	}
 
-	// The retry must fire while the refused child is still running — well
-	// inside the child's own 30s sleep, not after it.
+	// The refused child must be hung up while it is still running — well inside
+	// its own 30s sleep — and the re-attach must hold, not preempt.
 	select {
 	case sp := <-spawns:
-		if !sp.takeover {
-			t.Fatalf("the second spawn did not use --takeover: %+v", sp)
+		if sp.takeover {
+			t.Fatalf("the hold re-attach used --takeover: %+v", sp)
 		}
-	case <-time.After(time.Second):
-		t.Fatal("the refused attach child was not hung up, so the --takeover retry never fired")
+	case <-time.After(5 * time.Second):
+		t.Fatal("the refused attach child was not hung up, so no re-attach followed")
 	}
 
 	// The refused child was hung up, not left sleeping and holding the pane.
@@ -323,19 +326,13 @@ func TestHerdrAttachRefusalWhileChildRunsRetriesWithTakeover(t *testing.T) {
 		t.Errorf("the refused attach child %d survived (want it hung up)", first.Process.Pid)
 	}
 
-	// End the session by hanging up the current child, as the switch test does.
-	deadline := time.Now().Add(5 * time.Second)
-	for {
-		select {
-		case <-s.done:
-			return
-		default:
-		}
-		if time.Now().After(deadline) {
-			t.Fatal("the session did not end after its child was killed")
-		}
-		s.att.kill()
-		time.Sleep(20 * time.Millisecond)
+	// A held pane no longer ends the session when its child is hung up, so end
+	// it the way a departing caller does.
+	_ = ch.Close()
+	select {
+	case <-s.done:
+	case <-time.After(2 * time.Second):
+		t.Fatal("the session did not end after the caller went away")
 	}
 }
 

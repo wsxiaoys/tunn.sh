@@ -68,19 +68,63 @@ func (d *diagScanner) contains(s string) bool {
 	return strings.Contains(string(d.buf), s)
 }
 
+// dump returns the bytes captured so far (temporary probe diagnostic).
+func (d *diagScanner) dump() string {
+	d.mu.Lock()
+	defer d.mu.Unlock()
+	return string(d.buf)
+}
+
 // herdrAttachPoll is how often the attach loop checks a running child's output
 // for herdr's refusal diagnostic. A refused attach prints the line and then
 // stays alive, so the loop cannot wait for the child to exit; ~50ms bounds how
 // long the refusal sits before the --takeover retry fires.
 const herdrAttachPoll = 50 * time.Millisecond
 
-// killAttach hangs up an attach child and its process group. The child leads
-// its own group (Setsid), so the negative pid reaches it and anything it
-// spawned.
+// herdrDetachGrace is how long an attach child gets to honour a SIGTERM and
+// detach cleanly before it is killed outright. herdr releases a terminal's
+// "already has an attached client" record only on its own detach path, so a
+// SIGKILL leaves the terminal claimed and the next attach refused.
+const herdrDetachGrace = 150 * time.Millisecond
+
+// killAttach hangs up an attach child and its process group, politely first:
+// SIGTERM so herdr can detach and release the terminal, then SIGKILL once
+// herdrDetachGrace has passed and the group is still there. The child leads its
+// own group (Setsid), so the negative pid reaches it and anything it spawned.
 func killAttach(cmd *exec.Cmd) {
-	if cmd != nil && cmd.Process != nil {
-		_ = syscall.Kill(-cmd.Process.Pid, syscall.SIGKILL)
+	if cmd == nil || cmd.Process == nil {
+		return
 	}
+	pid := cmd.Process.Pid
+	_ = syscall.Kill(-pid, syscall.SIGTERM)
+	go func() {
+		t := time.NewTimer(herdrDetachGrace)
+		defer t.Stop()
+		<-t.C
+		// Probe the group first so the SIGKILL does not land on a pid the OS
+		// has already recycled.
+		if err := syscall.Kill(-pid, syscall.Signal(0)); err == nil {
+			_ = syscall.Kill(-pid, syscall.SIGKILL)
+		}
+	}()
+}
+
+// herdrAttachRefusal reports whether the child exited on its own with a
+// non-zero status — how a refused attach reports itself on current herdr. An
+// older herdr printed the refusal and stayed alive, which the diagnostic tap
+// caught; this one prints and exits, so the tap can miss it and the --takeover
+// retry would never arm. A switch's own kill arrives as a signal, not an exit.
+func herdrAttachRefusal(err error) bool {
+	var ee *exec.ExitError
+	return errors.As(err, &ee) && ee.Exited() && ee.ExitCode() != 0
+}
+
+// probeTail bounds what the temporary probe log prints of a child's output.
+func probeTail(s string) string {
+	if len(s) > 300 {
+		return s[len(s)-300:]
+	}
+	return s
 }
 
 // watchAttach hangs cmd up the moment any of three things happens: herdr's
@@ -452,6 +496,9 @@ func (s *session) herdrAttachLoop(ptmx, tty *os.File, env []string, dir, unit st
 	}()
 
 	takeover := false
+	// herdrAttachHeldRetry is how long a session holds before re-attempting a
+	// pane another client has attached.
+	const herdrAttachHeldRetry = 3 * time.Second
 	for {
 		// A switch that arrived while no child was running.
 		if next, ok := s.att.pending(); ok {
@@ -464,7 +511,13 @@ func (s *session) herdrAttachLoop(ptmx, tty *os.File, env []string, dir, unit st
 		// the caller is gone for good, in which case there is nothing left to
 		// attach.
 		if !s.ts.waitUp(clientGone, drained) {
-			fmt.Fprintf(os.Stderr, "[probe] loop: waitUp false -> returning nil\n")
+			why := "clientGone"
+			select {
+			case <-drained:
+				why = "drained"
+			default:
+			}
+			fmt.Fprintf(os.Stderr, "[probe] loop: waitUp false (%s) -> returning nil\n", why)
 			return nil
 		}
 		diag.reset()
@@ -473,6 +526,7 @@ func (s *session) herdrAttachLoop(ptmx, tty *os.File, env []string, dir, unit st
 		// down fires if the transport drops while this child is running, so the
 		// watch below can hang the child up and release the terminal.
 		down := s.ts.down()
+		fmt.Fprintf(os.Stderr, "[probe] attach spawn unit=%q target=%q takeover=%v\n", unit, herdrAttachTargetFor(unit), takeover)
 		cmd, err := herdrAttachSpawn(herdrAttachTargetFor(unit), takeover, tty, env, dir)
 		if err != nil {
 			// A failed attach spawn is a pane-level failure, not the end of
@@ -529,13 +583,36 @@ func (s *session) herdrAttachLoop(ptmx, tty *os.File, env []string, dir, unit st
 		// Wait returns.
 		stopWatch := watchAttach(diag, cmd, clientGone, down, !takeover)
 		werr := cmd.Wait()
-		fmt.Fprintf(os.Stderr, "[probe] attach child exited unit=%q err=%v diagRefusal=%v tsUp=%v takeover=%v\n", unit, werr, diag.contains(herdrTerminalAttachDiagnostic), s.ts.isUp(), takeover)
+		fmt.Fprintf(os.Stderr, "[probe] attach child exited unit=%q err=%v diagRefusal=%v refusalExit=%v tsUp=%v takeover=%v seen=%q\n", unit, werr, diag.contains(herdrTerminalAttachDiagnostic), herdrAttachRefusal(werr), s.ts.isUp(), takeover, probeTail(diag.dump()))
 		stopWatch()
 		untrackChild(cmd)
 		s.att.set(nil)
 		s.mu.Lock()
 		s.cmd = nil
 		s.mu.Unlock()
+
+		// A refused attach reports itself by exiting non-zero on its own (a
+		// switch's own kill arrives as a signal, not an exit), and by then the
+		// transport is usually already down — so handle it before the transport
+		// check, or the loop respawns into the same refusal and the client
+		// redials forever.
+		// herdr refuses an attach while another client holds the pane, and
+		// preempting it here (--takeover) makes two clients kick each other in a
+		// loop: B takes over, A is displaced and redials, A takes over, B is
+		// displaced. Hold instead: leave the session (and the pane) up and come
+		// back for the terminal in a moment. Only a human's explicit takeover
+		// preempts.
+		if diag.contains(herdrTerminalAttachDiagnostic) {
+			fmt.Fprintf(os.Stderr, "[probe] loop: pane held by another client, parking %s\n", unit)
+			select {
+			case <-time.After(herdrAttachHeldRetry):
+			case <-clientGone:
+				return nil
+			case <-drained:
+				return nil
+			}
+			continue
+		}
 
 		// The transport detached while the child ran (or the child exited just
 		// as it did): park at the top, keeping the pty, and re-attach the same
@@ -558,11 +635,7 @@ func (s *session) herdrAttachLoop(ptmx, tty *os.File, env []string, dir, unit st
 			unit, takeover = next, false
 			continue
 		}
-		if !takeover && diag.contains(herdrTerminalAttachDiagnostic) {
-			fmt.Fprintf(os.Stderr, "[probe] loop: arming --takeover retry\n")
-			takeover = true
-			continue
-		}
+		// (the refusal case is handled above, before the transport check)
 		// A detach during the settle window must park too, not end the session:
 		// the pane survives a flaky link.
 		if !s.ts.isUp() {
