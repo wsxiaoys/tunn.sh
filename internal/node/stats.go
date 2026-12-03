@@ -116,8 +116,10 @@ func cpuPercentDarwin() int {
 	return parseIostatCPU(string(out))
 }
 
-// parseIostatCPU reads the CPU idle column (KB/t tps MB/s us sy id 1m 5m 15m)
-// of the last data line.
+// parseIostatCPU reads the CPU idle column of the last data line. The row is
+// one KB/t tps MB/s group per disk, then the CPU group (us sy id) and the three
+// load-average columns — so idle is the fourth field from the end, whatever the
+// number of disks iostat listed.
 func parseIostatCPU(out string) int {
 	var last []string
 	for _, l := range strings.Split(out, "\n") {
@@ -131,7 +133,7 @@ func parseIostatCPU(out string) int {
 	if last == nil {
 		return -1
 	}
-	idle, err := strconv.ParseFloat(last[5], 64)
+	idle, err := strconv.ParseFloat(last[len(last)-4], 64)
 	if err != nil {
 		return -1
 	}
