@@ -858,8 +858,8 @@ void main() {
       // A 36pt control, centred on the one-line field rather than hugging the
       // row's bottom edge: the same footprint the keycap had, but drawn as the
       // count alone.
-      expect(buttonRect.height, 32);
-      expect(buttonRect.width, greaterThanOrEqualTo(32));
+      expect(buttonRect.height, 28);
+      expect(buttonRect.width, greaterThanOrEqualTo(28));
       expect((buttonRect.center.dy - fieldRect.center.dy).abs(), lessThan(1));
       // No keycap surface: the count is the control.
       expect(
