@@ -43,6 +43,12 @@ type session struct {
 	ptmx    *os.File
 	done    chan struct{}
 
+	// hangingUp is set by hangup when the caller goes away. hangup can run
+	// while the command is still being launched — s.cmd not yet recorded — so
+	// it cannot signal the process group itself; the flag tells recordCmd to
+	// do it the moment the command becomes known (see recordCmd).
+	hangingUp bool
+
 	// status taps this session's PTY output for OSC 7501 agent status, for a
 	// plain shell's TermState.Status. It is created with the session and never
 	// replaced, so state queries may read it without mu.
@@ -425,9 +431,7 @@ func (s *session) runPipes(cmd *exec.Cmd) error {
 		return err
 	}
 	trackChild(cmd)
-	s.mu.Lock()
-	s.cmd = cmd
-	s.mu.Unlock()
+	s.recordCmd(cmd, nil)
 	go func() {
 		_, _ = io.Copy(stdin, s.ch)
 		_ = stdin.Close()
@@ -442,9 +446,7 @@ func (s *session) runPty(cmd *exec.Cmd, p *ptyRequest) error {
 	if err != nil {
 		return err
 	}
-	s.mu.Lock()
-	s.cmd, s.ptmx = cmd, ptmx
-	s.mu.Unlock()
+	s.recordCmd(cmd, ptmx)
 	go func() { _, _ = io.Copy(ptmx, s.ch) }()
 	out := make(chan struct{})
 	go func() {
@@ -592,6 +594,22 @@ func (s *session) signal(name string) {
 	}
 }
 
+// recordCmd publishes the session's running command (and its pty, if any) for
+// the state queries and signal(). If the caller already hung up while the
+// command was still being launched — hangup ran before s.cmd was set, so it
+// could not signal the group — the group is signalled here instead. A command
+// must not outlive the caller that started it; the next hangup would never
+// come, because the caller is already gone.
+func (s *session) recordCmd(cmd *exec.Cmd, ptmx *os.File) {
+	s.mu.Lock()
+	s.cmd, s.ptmx = cmd, ptmx
+	pending := s.hangingUp
+	s.mu.Unlock()
+	if pending && cmd.Process != nil {
+		_ = syscall.Kill(-cmd.Process.Pid, syscall.SIGHUP)
+	}
+}
+
 // hangup sends SIGHUP to a still-running process group after the caller
 // went away (like a closing terminal would).
 func (s *session) hangup() {
@@ -601,6 +619,7 @@ func (s *session) hangup() {
 	default:
 	}
 	s.mu.Lock()
+	s.hangingUp = true
 	cmd := s.cmd
 	s.mu.Unlock()
 	if cmd != nil && cmd.Process != nil {
