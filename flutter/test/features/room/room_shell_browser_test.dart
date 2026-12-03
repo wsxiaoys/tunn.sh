@@ -400,7 +400,7 @@ void main() {
     expect(backend.stops, ['127.0.0.1:54321']);
     expect(proxy.isRunning, isFalse);
     expect(controller.status, RoomStatus.needsSetup);
-    expect(find.text('Add this public key to your room'), findsOneWidget);
+    expect(find.text('Pair with your room'), findsOneWidget);
   });
 
   group('a stalled SSH close', () {
@@ -488,7 +488,7 @@ void main() {
       expect(stalled.isCompleted, isFalse);
       expect(workspace.sessions, isEmpty);
       expect(controller.status, RoomStatus.needsSetup);
-      expect(find.text('Add this public key to your room'), findsOneWidget);
+      expect(find.text('Pair with your room'), findsOneWidget);
     });
   });
 }

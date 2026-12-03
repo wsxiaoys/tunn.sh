@@ -41,6 +41,6 @@ void main() {
     await tester.pumpAndSettle();
 
     expect(find.text('Join your room'), findsOneWidget);
-    expect(find.text('Add this public key to your room'), findsOneWidget);
+    expect(find.text('Pair with your room'), findsOneWidget);
   });
 }

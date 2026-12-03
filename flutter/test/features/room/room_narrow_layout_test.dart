@@ -74,7 +74,14 @@ void main() {
     await tester.pumpAndSettle();
 
     expect(tester.takeException(), isNull);
-    expect(find.text('Add this public key to your room'), findsOneWidget);
+    expect(find.text('Pair with your room'), findsOneWidget);
+    expect(find.text('Paste pairing link'), findsOneWidget);
+    expect(find.text('Add key manually'), findsOneWidget);
+
+    // The manual fallback still fits once expanded.
+    await tester.tap(find.text('Add key manually'));
+    await tester.pumpAndSettle();
+    expect(tester.takeException(), isNull);
     expect(find.text('Connect'), findsOneWidget);
     expect(find.text('Host'), findsOneWidget);
     expect(find.text('Port'), findsOneWidget);
