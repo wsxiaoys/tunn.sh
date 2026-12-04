@@ -13,14 +13,27 @@ class SceneDelegate: FlutterSceneDelegate {
 
         if privacyOverlay != nil { return }
 
+        // Match LaunchScreen.storyboard (#161616 canvas, #E4E4E4 34pt boldSystem
+        // centred wordmark) so the launch -> Face ID resign-active handoff and
+        // app-switcher snapshot show one surface with no size or colour jump.
         let overlay = UIView(frame: window.bounds)
         overlay.autoresizingMask = [.flexibleWidth, .flexibleHeight]
-        overlay.backgroundColor = UIColor.black
+        overlay.backgroundColor = UIColor(
+            red: 22.0 / 255.0,
+            green: 22.0 / 255.0,
+            blue: 22.0 / 255.0,
+            alpha: 1.0
+        )
 
         let label = UILabel()
         label.text = "tunn.sh"
-        label.textColor = UIColor.white
-        label.font = UIFont.systemFont(ofSize: 28, weight: .heavy)
+        label.textColor = UIColor(
+            red: 228.0 / 255.0,
+            green: 228.0 / 255.0,
+            blue: 228.0 / 255.0,
+            alpha: 1.0
+        )
+        label.font = UIFont.boldSystemFont(ofSize: 34)
         label.translatesAutoresizingMaskIntoConstraints = false
         overlay.addSubview(label)
         NSLayoutConstraint.activate([
