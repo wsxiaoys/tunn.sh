@@ -11,9 +11,7 @@
   --warn: #e8d48a;
   --sel: #232323;
   --scrim: rgba(10, 10, 10, 0.72);
-  --statusbar: var(--bg);
   --key-bg: #262626;
-  --key-edge: #0c0c0c;
   --key-active: #333333;
   --c-folder: #7fb0ff;
   --c-doc: #7dd3a8;
@@ -58,9 +56,7 @@
   --warn: #8a6d1a;
   --sel: #e7e7e3;
   --scrim: rgba(246, 246, 244, 0.8);
-  --statusbar: #1f1f1f;
   --key-bg: #ffffff;
-  --key-edge: #c9c9c4;
   --key-active: #e7e7e3;
   --c-folder: #2f6fe0;
   --c-doc: #177a52;
@@ -154,20 +150,6 @@ button.primary {
   font-weight: 600;
 }
 
-/* The status bar area. A Home Screen app draws under it (black-translucent:
-   white status text), so keep it dark there; it's 0px tall in a browser tab.
-   This is also the fixed top element iOS 26 samples for its chrome tint, so it
-   carries --statusbar (= the page bg in dark; a dark strip in light, so white
-   status text stays legible). */
-body::before {
-  content: "";
-  position: fixed;
-  z-index: 10;
-  inset: 0 0 auto 0;
-  height: env(safe-area-inset-top);
-  background: var(--statusbar);
-  pointer-events: none;
-}
 /* gate pages: pairing, errors */
 .gate {
   display: grid;

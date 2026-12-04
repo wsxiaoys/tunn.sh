@@ -7,7 +7,7 @@ test("phone UA sees desktop-only notice and never reaches pairing or terminal", 
 
   await expect(page.getByRole("heading", { name: /Desktops only/ })).toBeVisible();
   await expect(
-    page.getByText("This browser client is for desktops; on a phone use the tunn.sh iOS app"),
+    page.getByText("This browser client is for desktops only. On iOS, use the tunn.sh app."),
   ).toBeVisible();
   await expect(page.locator(".termpage")).toHaveCount(0);
   await expect(page.getByRole("heading", { name: /Pair this app/ })).toHaveCount(0);

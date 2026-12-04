@@ -6,7 +6,6 @@ import {
   forgetDevice,
   loadDevice,
   loadOrCreateDevice,
-  setSetting,
 } from "../crypto/device";
 import { openControl, type RelayError } from "../net/relay";
 import type { Msg } from "../proto/webproto";
@@ -82,7 +81,6 @@ export function App() {
         onPending: (fp) => setPhase({ k: "pairing", fingerprint: fp }),
         onWelcome: () => {
           live.current = true;
-          void setSetting("paired", "1");
           retry.current = 0;
           if (location.pathname === "/pair") history.replaceState(null, "", "/");
           setPhase({ k: "ready" });
@@ -192,7 +190,7 @@ function Gate({
     case "phone":
       return (
         <Card title="Desktops only">
-          <p>This browser client is for desktops; on a phone use the tunn.sh iOS app</p>
+          <p>This browser client is for desktops only. On iOS, use the tunn.sh app.</p>
         </Card>
       );
     case "loading":
