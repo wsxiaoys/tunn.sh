@@ -1152,7 +1152,141 @@ func herdrSelectTab(ctx context.Context, _ term, id string) error {
 	if tab == "" {
 		tab = id
 	}
-	return runMuxer(ctx, "herdr", "tab", "focus", tab)
+	if err := runMuxer(ctx, "herdr", "tab", "focus", tab); err != nil {
+		return err
+	}
+	// herdr's CLI focuses a tab but cannot address a pane inside it, while a
+	// client picks a unit — one pane. Walk the focused tab's pane focus to the
+	// picked one, or a pick inside the tab herdr already has focused would
+	// leave the client rendering that tab's old pane.
+	if pane := herdrUnitPaneID(ctx, id); pane != "" {
+		herdrFocusPane(ctx, pane)
+	}
+	return nil
+}
+
+// herdrFocusWalkMax bounds a walk to the picked pane: a split tree is finite
+// and shallow, so a handful of directional steps always suffices.
+const herdrFocusWalkMax = 8
+
+// herdrFocusPane moves the focused tab's pane focus to pane, one directional
+// step at a time — the only move herdr's CLI offers inside a tab. Each step
+// takes the axis with the larger gap between the two rectangles, which is the
+// axis a split moves along. A pane the layout no longer lists, a step that
+// changes nothing, or an unreadable answer ends the walk: the tab itself is
+// focused by then, which is what a pick got before this walk existed.
+func herdrFocusPane(ctx context.Context, pane string) {
+	layout, ok := herdrLayoutOf(ctx, pane)
+	if !ok {
+		return
+	}
+	for i := 0; i < herdrFocusWalkMax; i++ {
+		if layout.FocusedPaneID == "" || layout.FocusedPaneID == pane {
+			return
+		}
+		from, okFrom := layout.rectOf(layout.FocusedPaneID)
+		to, okTo := layout.rectOf(pane)
+		if !okFrom || !okTo {
+			return
+		}
+		dir := herdrFocusDirection(from, to)
+		if dir == "" {
+			return
+		}
+		next, moved, ok := herdrFocusStep(ctx, layout.FocusedPaneID, dir)
+		if !ok || !moved {
+			return
+		}
+		layout = next
+	}
+}
+
+// herdrLayout is `herdr pane layout`'s answer: the focused pane of one tab and
+// every pane's rectangle within that tab's area.
+type herdrLayout struct {
+	FocusedPaneID string `json:"focused_pane_id"`
+	Panes         []struct {
+		PaneID string    `json:"pane_id"`
+		Rect   herdrRect `json:"rect"`
+	} `json:"panes"`
+}
+
+// herdrRect is one pane's rectangle in the layout, in cells.
+type herdrRect struct {
+	X int `json:"x"`
+	Y int `json:"y"`
+	W int `json:"width"`
+	H int `json:"height"`
+}
+
+// rectOf is the rectangle of one pane, false when the layout does not list it.
+func (l herdrLayout) rectOf(paneID string) (herdrRect, bool) {
+	for _, p := range l.Panes {
+		if p.PaneID == paneID {
+			return p.Rect, true
+		}
+	}
+	return herdrRect{}, false
+}
+
+// herdrLayoutOf reads the layout of the tab holding pane.
+func herdrLayoutOf(ctx context.Context, pane string) (herdrLayout, bool) {
+	out, err := runContext(ctx, "herdr", "pane", "layout", "--pane", pane)
+	if err != nil {
+		return herdrLayout{}, false
+	}
+	var got struct {
+		Result struct {
+			Layout herdrLayout `json:"layout"`
+		} `json:"result"`
+	}
+	if json.Unmarshal(out, &got) != nil {
+		return herdrLayout{}, false
+	}
+	return got.Result.Layout, true
+}
+
+// herdrFocusStep focuses the neighbour of pane in direction and returns the
+// layout herdr reports afterwards, so the walk needs no second read.
+func herdrFocusStep(ctx context.Context, pane, direction string) (herdrLayout, bool, bool) {
+	out, err := runContext(ctx, "herdr", "pane", "focus", "--pane", pane, "--direction", direction)
+	if err != nil {
+		return herdrLayout{}, false, false
+	}
+	var got struct {
+		Result struct {
+			Focus struct {
+				Changed bool        `json:"changed"`
+				Layout  herdrLayout `json:"layout"`
+			} `json:"focus"`
+		} `json:"result"`
+	}
+	if json.Unmarshal(out, &got) != nil {
+		return herdrLayout{}, false, false
+	}
+	if !got.Result.Focus.Changed || got.Result.Focus.Layout.FocusedPaneID == "" {
+		return herdrLayout{}, false, true
+	}
+	return got.Result.Focus.Layout, true, true
+}
+
+// herdrFocusDirection names the step that closes the larger gap between two
+// rectangles, or "" when neither axis separates them.
+func herdrFocusDirection(from, to herdrRect) string {
+	right := to.X - (from.X + from.W)
+	left := from.X - (to.X + to.W)
+	down := to.Y - (from.Y + from.H)
+	up := from.Y - (to.Y + to.H)
+	gap, dir := -1, ""
+	for _, c := range []struct {
+		gap int
+		dir string
+	}{{right, "right"}, {left, "left"}, {down, "down"}, {up, "up"}} {
+		if c.gap > gap {
+			gap, dir = c.gap, c.dir
+		}
+	}
+	return dir
 }
 
 // herdrNewTab creates a tab and focuses it, in the given workspace when one is
