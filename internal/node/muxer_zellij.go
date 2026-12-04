@@ -150,11 +150,13 @@ func (p zellijPane) paneStatus() *AgentStatus {
 	return p.rawStatus.status()
 }
 
-// paneHarness returns the canonical harness name reported on this pane,
-// checking program_status[].app first and falling back to pane_command.
+// paneHarness returns the display harness name reported on this pane,
+// checking program_status[].app first (normalizing registered agents and
+// passing unknown OSC 7501 app names through for read-only display) and
+// falling back to pane_command.
 func (p zellijPane) paneHarness() string {
 	for _, ps := range p.ProgramStatus {
-		if h := normalizeHarness(ps.App); h != "" {
+		if h := displayHarness(ps.App); h != "" {
 			return h
 		}
 	}

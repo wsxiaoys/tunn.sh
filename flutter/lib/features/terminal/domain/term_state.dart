@@ -192,15 +192,57 @@ class TerminalTab {
       'active: $active, status: $status, harness: $harness)';
 }
 
+/// One launchable coding agent advertised by the node on [TermState.harnesses]:
+/// its canonical wire [id] (`claude`, `antigravity`, `codex`, `opencode`, `pi`)
+/// and human display [label].
+class TermHarness {
+  const TermHarness({required this.id, required this.label});
+
+  /// The canonical wire id accepted by `tab new`.
+  final String id;
+
+  /// The human display label for the picker.
+  final String label;
+
+  /// Parses one entry of the node's `harnesses` list, or null when it is
+  /// malformed or carries no usable id.
+  static TermHarness? fromJson(Object? json) {
+    if (json is! Map) {
+      return null;
+    }
+    final id = json['id'];
+    if (id is! String || id.isEmpty) {
+      return null;
+    }
+    final label = json['label'];
+    return TermHarness(
+      id: id,
+      label: label is String && label.isNotEmpty ? label : id,
+    );
+  }
+
+  @override
+  bool operator ==(Object other) =>
+      other is TermHarness && other.id == id && other.label == label;
+
+  @override
+  int get hashCode => Object.hash(id, label);
+
+  @override
+  String toString() => 'TermHarness(id: $id, label: $label)';
+}
+
 /// One snapshot of the active terminal as the node reports it over
 /// `tunn.ctrl:0` (`{"op":"state"}`): where the shell is, what the machine is
-/// doing, and which multiplexer tabs exist.
+/// doing, which multiplexer tabs exist, and which coding-agent harnesses are
+/// installed on the node.
 class TermState {
   const TermState({
     this.cwd = '',
     this.stats,
     this.muxer = '',
     this.tabs = const [],
+    this.harnesses = const [],
   });
 
   /// The active working directory; empty when unknown.
@@ -215,17 +257,25 @@ class TermState {
   /// The tabs of the attached session, in the muxer's order.
   final List<TerminalTab> tabs;
 
+  /// The coding-agent harnesses installed on this node, in display order;
+  /// empty on plain shells or older nodes that omit `harnesses`.
+  final List<TermHarness> harnesses;
+
   factory TermState.fromJson(Map<String, dynamic> json) {
     final cwd = json['cwd'];
     final stats = json['stats'];
     final muxer = json['muxer'];
     final tabs = json['tabs'];
+    final harnesses = json['harnesses'];
     return TermState(
       cwd: cwd is String ? cwd : '',
       stats: stats is Map<String, dynamic> ? NodeStats.fromJson(stats) : null,
       muxer: muxer is String ? muxer : '',
       tabs: tabs is List
           ? List.unmodifiable(tabs.map(TerminalTab.fromJson).nonNulls)
+          : const [],
+      harnesses: harnesses is List
+          ? List.unmodifiable(harnesses.map(TermHarness.fromJson).nonNulls)
           : const [],
     );
   }
@@ -236,7 +286,8 @@ class TermState {
         other.cwd != cwd ||
         other.stats != stats ||
         other.muxer != muxer ||
-        other.tabs.length != tabs.length) {
+        other.tabs.length != tabs.length ||
+        other.harnesses.length != harnesses.length) {
       return false;
     }
     for (var i = 0; i < tabs.length; i++) {
@@ -244,16 +295,27 @@ class TermState {
         return false;
       }
     }
+    for (var i = 0; i < harnesses.length; i++) {
+      if (other.harnesses[i] != harnesses[i]) {
+        return false;
+      }
+    }
     return true;
   }
 
   @override
-  int get hashCode =>
-      Object.hash(cwd, stats, muxer, Object.hashAll(tabs));
+  int get hashCode => Object.hash(
+    cwd,
+    stats,
+    muxer,
+    Object.hashAll(tabs),
+    Object.hashAll(harnesses),
+  );
 
   @override
   String toString() =>
-      'TermState(cwd: $cwd, stats: $stats, muxer: $muxer, tabs: $tabs)';
+      'TermState(cwd: $cwd, stats: $stats, muxer: $muxer, tabs: $tabs, '
+      'harnesses: $harnesses)';
 }
 
 /// A tab mutation the node runs on the attached muxer.

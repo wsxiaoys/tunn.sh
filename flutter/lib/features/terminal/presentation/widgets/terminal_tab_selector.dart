@@ -441,29 +441,43 @@ const terminalNewTabHarnesses = <TerminalHarnessChoice>[
   TerminalHarnessChoice('pi', 'Pi'),
 ];
 
+/// The launchable harnesses for [session]: the node's advertised installed list
+/// when present, or the static 5-item fallback for older nodes that omit
+/// `harnesses`.
+List<TerminalHarnessChoice> _harnessChoices(TerminalSessionController session) {
+  final reported = session.availableHarnesses;
+  if (reported.isEmpty) {
+    return terminalNewTabHarnesses;
+  }
+  return [for (final h in reported) TerminalHarnessChoice(h.id, h.label)];
+}
+
 /// The agent a new tab starts by default: the coding agent detected across the
-/// node's tabs — the focused tab first, then the rest in order — or the
-/// alphabetically first agent when none is detected.
+/// node's tabs — the focused tab first, then the rest in order — or the first
+/// available agent when none is detected.
 TerminalHarnessChoice defaultNewTabHarness(TerminalSessionController session) {
+  final choices = _harnessChoices(session);
   final focused = session.activeTab?.harness ?? '';
   if (focused.isNotEmpty) {
-    return _agentChoice(focused);
+    return _agentChoice(focused, choices);
   }
   for (final tab in session.tabs) {
     if (tab.harness.isNotEmpty) {
-      return _agentChoice(tab.harness);
+      return _agentChoice(tab.harness, choices);
     }
   }
-  return terminalNewTabHarnesses.first;
+  return choices.first;
 }
 
 /// The dropdown entry for [harness], or the first agent when the node reports
 /// an agent the client cannot launch.
-TerminalHarnessChoice _agentChoice(String harness) =>
-    terminalNewTabHarnesses.firstWhere(
-      (choice) => choice.harness == harness,
-      orElse: () => terminalNewTabHarnesses.first,
-    );
+TerminalHarnessChoice _agentChoice(
+  String harness,
+  List<TerminalHarnessChoice> choices,
+) => choices.firstWhere(
+  (choice) => choice.harness == harness,
+  orElse: () => choices.first,
+);
 
 /// Asks which harness to start in the new tab, returning its wire value (`''`
 /// for a plain shell, else an agent) or null when the picker is dismissed.
@@ -511,11 +525,12 @@ class _HarnessPickerSheetState extends State<_HarnessPickerSheet> {
   Widget build(BuildContext context) {
     final foreground = widget.palette.foregroundFor(widget.brightness);
     final muted = widget.palette.mutedForegroundFor(widget.brightness);
+    final choices = _harnessChoices(widget.session);
     final defaultAgent = defaultNewTabHarness(widget.session);
-    // The default leads the dropdown; the rest stay alphabetical.
+    // The default leads the dropdown; the rest keep the node's order.
     final agents = <TerminalHarnessChoice>[
       defaultAgent,
-      for (final choice in terminalNewTabHarnesses)
+      for (final choice in choices)
         if (choice.harness != defaultAgent.harness) choice,
     ];
     final rowStyle = TextStyle(

@@ -40,16 +40,6 @@ const convTextLimit = 256 << 10
 // tailed from its last bytes rather than loaded whole.
 const convByteLimit = 4 << 20
 
-// conversation harness names, as they appear on TermState / Tab and on the
-// conversation reply.
-const (
-	harnessClaude      = "claude"
-	harnessCodex       = "codex"
-	harnessOpencode    = "opencode"
-	harnessPi          = "pi"
-	harnessAntigravity = "antigravity"
-)
-
 // ── XML magic blocks ───────────────────────────────────────────────────────
 
 // magicTags are harness-injected wrapper elements whose content is never
@@ -154,10 +144,21 @@ type transcript struct {
 	sessionID string
 }
 
-// parseTranscript reads a harness's transcript bytes into clean messages and
-// the latest model it names. Unknown lines are skipped rather than failing the
-// whole read, so one new field upstream never blanks a conversation.
+// parseTranscript reads a registered JSONL harness's transcript bytes into
+// clean messages and the latest model it names. Unregistered or non-JSONL
+// harnesses return nil, "".
 func parseTranscript(harness string, data []byte) ([]convMessage, string) {
+	if h, ok := harnessByName(harness).(jsonlHarness); ok {
+		return parseJSONL(data, h.parseLine)
+	}
+	return nil, ""
+}
+
+// parseJSONL reads line-delimited JSON records using parseLine, stripping
+// harness magic tags and coalescing consecutive assistant fragments. Unknown
+// lines are skipped rather than failing the whole read, so one new field
+// upstream never blanks a conversation.
+func parseJSONL(data []byte, parseLine func(string) (convMessage, string, bool)) ([]convMessage, string) {
 	var msgs []convMessage
 	var model string
 	for _, line := range strings.Split(string(data), "\n") {
@@ -165,21 +166,7 @@ func parseTranscript(harness string, data []byte) ([]convMessage, string) {
 		if line == "" {
 			continue
 		}
-		var m convMessage
-		var ok bool
-		var lineModel string
-		switch harness {
-		case harnessClaude:
-			m, lineModel, ok = parseClaudeLine(line)
-		case harnessCodex:
-			m, lineModel, ok = parseCodexLine(line)
-		case harnessPi:
-			m, lineModel, ok = parsePiLine(line)
-		case harnessAntigravity:
-			m, lineModel, ok = parseAgyLine(line)
-		default:
-			m, lineModel, ok = parseClaudeLine(line)
-		}
+		m, lineModel, ok := parseLine(line)
 		if lineModel != "" {
 			model = lineModel
 		}
@@ -361,278 +348,6 @@ func assistantTools(role string, calls int, ids []string) (int, []string) {
 		return 0, nil
 	}
 	return calls, ids
-}
-
-// ── per-harness line parsers ───────────────────────────────────────────────
-
-// claudeLine is one Claude Code transcript record. The role and body live
-// under "message", everything else is metadata.
-type claudeLine struct {
-	Type      string `json:"type"`
-	UUID      string `json:"uuid"`
-	Timestamp string `json:"timestamp"`
-	IsMeta    bool   `json:"isMeta"`
-	SessionID string `json:"sessionId"`
-	Message   *struct {
-		Role    string          `json:"role"`
-		Model   string          `json:"model"`
-		Content json.RawMessage `json:"content"`
-	} `json:"message"`
-}
-
-func parseClaudeLine(line string) (convMessage, string, bool) {
-	var l claudeLine
-	if json.Unmarshal([]byte(line), &l) != nil || l.Message == nil {
-		return convMessage{}, "", false
-	}
-	if l.IsMeta {
-		return convMessage{}, "", false
-	}
-	role := l.Message.Role
-	if role == "" {
-		role = l.Type
-	}
-	if role != "user" && role != "assistant" {
-		return convMessage{}, "", false
-	}
-	text, thinking, calls, ids := contentText(l.Message.Content)
-	calls, ids = assistantTools(role, calls, ids)
-	return convMessage{
-		ID:        firstNonEmpty(l.UUID, hashID(line)),
-		Role:      role,
-		Text:      text,
-		Thinking:  thinking,
-		ToolCalls: calls,
-		TS:        parseTS(l.Timestamp),
-		toolIDs:   ids,
-	}, l.Message.Model, true
-}
-
-// codexLine is one Codex CLI rollout record: the interesting material is in
-// the payload, discriminated by its own "type".
-type codexLine struct {
-	Timestamp string `json:"timestamp"`
-	Type      string `json:"type"`
-	Payload   *struct {
-		Type string `json:"type"`
-		Role string `json:"role"`
-		// A message's body, and a reasoning turn's list of summaries.
-		Content json.RawMessage   `json:"content"`
-		Summary json.RawMessage   `json:"summary"`
-		Model   string            `json:"model"`
-		ID      string            `json:"id"`
-		Meta    map[string]string `json:"-"`
-		// A function_call / custom_tool_call / local_shell_call's call id.
-		CallID string `json:"call_id"`
-	} `json:"payload"`
-}
-
-func parseCodexLine(line string) (convMessage, string, bool) {
-	var l codexLine
-	if json.Unmarshal([]byte(line), &l) != nil || l.Payload == nil {
-		return convMessage{}, "", false
-	}
-	p := l.Payload
-	// Some records put their discriminator on the payload, some on the
-	// record itself; read whichever names one.
-	pt := p.Type
-	if pt == "" {
-		pt = l.Type
-	}
-	switch pt {
-	case "message":
-		if p.Role != "user" && p.Role != "assistant" {
-			return convMessage{}, "", false
-		}
-		text, thinking, _, _ := contentText(p.Content)
-		return convMessage{
-			ID:       firstNonEmpty(p.ID, hashID(line)),
-			Role:     p.Role,
-			Text:     text,
-			Thinking: thinking,
-			TS:       parseTS(l.Timestamp),
-		}, "", true
-	case "function_call", "custom_tool_call", "local_shell_call":
-		// Codex writes each tool call as a record of its own: it counts as
-		// one call, and coalesce folds it into the step it led to.
-		calls, ids := addCall(0, nil, firstNonEmpty(p.CallID, p.ID))
-		return convMessage{
-			ID:        firstNonEmpty(p.ID, hashID(line)),
-			Role:      "assistant",
-			ToolCalls: calls,
-			TS:        parseTS(l.Timestamp),
-			toolIDs:   ids,
-		}, "", true
-	case "reasoning":
-		_, thinking, _, _ := contentText(p.Summary)
-		if thinking == "" {
-			return convMessage{}, "", false
-		}
-		return convMessage{
-			ID:       firstNonEmpty(p.ID, hashID(line)),
-			Role:     "assistant",
-			Thinking: thinking,
-			TS:       parseTS(l.Timestamp),
-		}, "", true
-	case "turn_context":
-		return convMessage{}, p.Model, false
-	}
-	return convMessage{}, "", false
-}
-
-// piLine is one Pi session record. Pi writes a role-tagged object whose body
-// is either a bare string or the same block array the other harnesses use.
-type piLine struct {
-	Type      string          `json:"type"`
-	Role      string          `json:"role"`
-	Timestamp string          `json:"timestamp"`
-	Content   json.RawMessage `json:"content"`
-	Message   json.RawMessage `json:"message"`
-	Model     string          `json:"model"`
-}
-
-func parsePiLine(line string) (convMessage, string, bool) {
-	var l piLine
-	if json.Unmarshal([]byte(line), &l) != nil {
-		return convMessage{}, "", false
-	}
-	body := l.Content
-	role := l.Role
-	model := l.Model
-	if len(l.Message) > 0 {
-		var inner struct {
-			Role    string          `json:"role"`
-			Model   string          `json:"model"`
-			Content json.RawMessage `json:"content"`
-		}
-		if json.Unmarshal(l.Message, &inner) == nil {
-			body = inner.Content
-			if inner.Role != "" {
-				role = inner.Role
-			}
-			if inner.Model != "" {
-				model = inner.Model
-			}
-		}
-	}
-	if role != "user" && role != "assistant" {
-		return convMessage{}, "", false
-	}
-	text, thinking, calls, ids := contentText(body)
-	calls, ids = assistantTools(role, calls, ids)
-	return convMessage{
-		ID:        hashID(line),
-		Role:      role,
-		Text:      text,
-		Thinking:  thinking,
-		ToolCalls: calls,
-		TS:        parseTS(l.Timestamp),
-		toolIDs:   ids,
-	}, model, true
-}
-
-// agyLine is one Antigravity CLI transcript record. Each step is one JSON
-// object: the operator's prompt is a USER_INPUT, the model's own turns are
-// PLANNER_RESPONSE records (reasoning, tool calls, and — once it stops calling
-// tools — the answer text), and a step's tool output comes back as GENERIC.
-// Only the prompt and the model's turns are conversation: a GENERIC record is a
-// tool's raw output, which no reader surfaces.
-type agyLine struct {
-	Type      string          `json:"type"`
-	Source    string          `json:"source"`
-	CreatedAt string          `json:"created_at"`
-	Model     string          `json:"model"`
-	Content   json.RawMessage `json:"content"`
-	Thinking  string          `json:"thinking"`
-	ToolCalls []struct {
-		Name string `json:"name"`
-	} `json:"tool_calls"`
-}
-
-func parseAgyLine(line string) (convMessage, string, bool) {
-	var l agyLine
-	if json.Unmarshal([]byte(line), &l) != nil {
-		return convMessage{}, "", false
-	}
-	switch l.Type {
-	case "USER_INPUT":
-		text, _, _, _ := contentText(l.Content)
-		if text = agyUserText(text); text == "" {
-			return convMessage{}, "", false
-		}
-		return convMessage{
-			ID:   hashID(line),
-			Role: "user",
-			Text: text,
-			TS:   parseTS(l.CreatedAt),
-		}, "", true
-	case "PLANNER_RESPONSE":
-		text, thinking, _, _ := contentText(l.Content)
-		if th := strings.TrimSpace(l.Thinking); th != "" {
-			thinking = joinText(thinking, th)
-		}
-		return convMessage{
-			ID:        hashID(line),
-			Role:      "assistant",
-			Text:      text,
-			Thinking:  thinking,
-			ToolCalls: len(l.ToolCalls),
-			TS:        parseTS(l.CreatedAt),
-		}, l.Model, true
-	}
-	return convMessage{}, "", false
-}
-
-// agyUserText recovers the operator's own prompt from a USER_INPUT step: the
-// real text is wrapped in USER_REQUEST, and every envelope outside it
-// (additional metadata, settings changes) is not conversation.
-func agyUserText(s string) string {
-	const open, close = "<USER_REQUEST>", "</USER_REQUEST>"
-	s = strings.TrimSpace(s)
-	if i := strings.Index(s, open); i >= 0 {
-		s = s[i+len(open):]
-		if j := strings.Index(s, close); j >= 0 {
-			s = s[:j]
-		}
-	}
-	return strings.TrimSpace(s)
-}
-
-// opencodeRows reads the JSON array `sqlite3 -json` prints: one object per
-// message row, tolerant of the column spellings the harness's schema uses.
-func opencodeRows(data []byte) ([]convMessage, string) {
-	var rows []map[string]json.RawMessage
-	if json.Unmarshal(data, &rows) != nil {
-		return nil, ""
-	}
-	var msgs []convMessage
-	var model string
-	for _, row := range rows {
-		role := rawString(row, "role")
-		if role != "user" && role != "assistant" {
-			continue
-		}
-		body := firstRaw(row, "content", "text", "body", "parts")
-		text, thinking, calls, ids := contentText(body)
-		calls, ids = assistantTools(role, calls, ids)
-		m := convMessage{
-			ID:        firstNonEmpty(rawString(row, "id"), hashID(string(body))),
-			Role:      role,
-			Text:      text,
-			Thinking:  thinking,
-			ToolCalls: calls,
-			TS:        rawTS(row, "time_created", "ts", "time", "created"),
-			toolIDs:   ids,
-		}
-		if s := rawString(row, "model"); s != "" {
-			model = s
-		}
-		if m.Text == "" && m.Thinking == "" && m.ToolCalls == 0 {
-			continue
-		}
-		msgs = append(msgs, m)
-	}
-	return coalesce(msgs), model
 }
 
 // ── small helpers ──────────────────────────────────────────────────────────

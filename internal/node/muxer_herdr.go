@@ -221,14 +221,16 @@ type rawPaneStatus struct {
 	rawStatus
 }
 
-// herdrPaneHarness returns the canonical harness name herdr reported on this
-// pane (from `agent` or `agent_session.agent`), or "" when none.
+// herdrPaneHarness returns the display harness name herdr reported on this
+// pane (from `agent` or `agent_session.agent`), or "" when none. Registered
+// agents are normalized to their canonical ID; unknown names pass through
+// lowercased for read-only display.
 func (p rawPaneStatus) herdrPaneHarness() string {
-	if h := normalizeHarness(p.Agent); h != "" {
+	if h := displayHarness(p.Agent); h != "" {
 		return h
 	}
 	if p.AgentSession != nil {
-		return normalizeHarness(p.AgentSession.Agent)
+		return displayHarness(p.AgentSession.Agent)
 	}
 	return ""
 }
@@ -483,12 +485,16 @@ func herdrGenericTitle(title string, p rawPaneStatus) bool {
 		return true
 	}
 	said := map[string]bool{}
-	agent := words(p.Agent)
-	for _, w := range agent {
+	for _, w := range words(p.Agent) {
 		said[w] = true
 	}
 	for _, w := range words(p.DisplayAgent) {
 		said[w] = true
+	}
+	if h := harnessByName(normalizeHarness(p.Agent)); h != nil {
+		for _, w := range words(h.Label()) {
+			said[w] = true
+		}
 	}
 	for _, path := range []string{p.Cwd, p.ForegroundCwd} {
 		if path == "" {
@@ -502,25 +508,9 @@ func herdrGenericTitle(title string, p rawPaneStatus) bool {
 		if said[w] {
 			continue
 		}
-		// "Claude Code" against an agent herdr reports as "Claude".
-		if w == "code" && containsAny(named, agent) {
-			continue
-		}
 		return false
 	}
 	return true
-}
-
-// containsAny reports whether any of words is one of named.
-func containsAny(words, named []string) bool {
-	for _, w := range words {
-		for _, n := range named {
-			if w == n {
-				return true
-			}
-		}
-	}
-	return false
 }
 
 // ── herdr pane names ───────────────────────────────────────────────────────
@@ -541,28 +531,15 @@ var (
 )
 
 // stripPaneChrome removes a shell's user@host prefix and, for an agent pane,
-// herdr's glyph and spinner from a terminal title.
+// herdr's glyph and spinner from a terminal title, then applies any harness-
+// specific cleanup.
 func stripPaneChrome(title, agent string) string {
 	s := shellPrefixRE.ReplaceAllString(title, "")
 	if agent == "" {
 		return s
 	}
 	s = agentChromeRE.ReplaceAllString(s, "")
-	if agent == "codex" {
-		return codexThreadTitle(s)
-	}
-	return s
-}
-
-// codexThreadTitle drops the folder Codex appends after its thread title
-// ("Respond to greeting | api"): the row already says where the pane is, in
-// full, so only the thread stays. A title that is only the place is left alone.
-func codexThreadTitle(title string) string {
-	at := strings.LastIndex(title, " | ")
-	if at > 0 && strings.TrimSpace(title[:at]) != "" {
-		return title[:at]
-	}
-	return title
+	return cleanHarnessTitle(s, agent)
 }
 
 // shortPathTitle shows a path title as its last folder ("/work/api" is "api");
