@@ -236,7 +236,7 @@ void main() {
       expect(controller.isChatView, isFalse);
     });
 
-    test('switching from a shell tab to an agent tab opens Chat when default is Chat', () async {
+    test('switching tabs follows manual view choice while recovering from shell fallback', () async {
       final session = _HarnessSession()
         ..muxer = 'herdr'
         ..tabs = const [
@@ -255,17 +255,28 @@ void main() {
       await controller.selectTab('agent1');
       expect(controller.isChatView, isTrue);
 
-      // Switching back to the shell tab falls back to Terminal.
+      // Switching to the shell tab is an involuntary fallback to Terminal.
       await controller.selectTab('shell');
       expect(controller.isChatView, isFalse);
 
-      // Switching to an agent tab again reopens Chat by default.
+      // Returning to an agent tab restores Chat because the user never left it.
       await controller.selectTab('agent1');
       expect(controller.isChatView, isTrue);
 
-      // Manually closing Chat stays on Terminal for the same tab, but
-      // switching to another agent tab opens Chat by default again.
+      // Manually switching to Terminal sticks across subsequent tab switches.
       controller.closeChatView();
+      expect(controller.isChatView, isFalse);
+      await controller.selectTab('agent2');
+      expect(controller.isChatView, isFalse);
+      await controller.selectTab('shell');
+      expect(controller.isChatView, isFalse);
+      await controller.selectTab('agent1');
+      expect(controller.isChatView, isFalse);
+
+      // Manually opening Chat restores sticky Chat across shell fallbacks.
+      controller.openChatView();
+      expect(controller.isChatView, isTrue);
+      await controller.selectTab('shell');
       expect(controller.isChatView, isFalse);
       await controller.selectTab('agent2');
       expect(controller.isChatView, isTrue);
@@ -277,6 +288,7 @@ void main() {
         ..tabs = const [
           TerminalTab(id: 'shell', title: 'zsh', active: true),
           TerminalTab(id: 'agent1', title: 'claude', harness: 'claude'),
+          TerminalTab(id: 'agent2', title: 'codex', harness: 'codex'),
         ];
       final controller = controllerFor(
         session,
@@ -288,6 +300,20 @@ void main() {
       await settle();
       expect(controller.isChatView, isFalse);
 
+      await controller.selectTab('agent1');
+      expect(controller.isChatView, isFalse);
+
+      // Once the user manually opens Chat, shell fallback recovers to Chat.
+      controller.openChatView();
+      expect(controller.isChatView, isTrue);
+      await controller.selectTab('shell');
+      expect(controller.isChatView, isFalse);
+      await controller.selectTab('agent2');
+      expect(controller.isChatView, isTrue);
+
+      // Closing Chat returns to sticky Terminal.
+      controller.closeChatView();
+      expect(controller.isChatView, isFalse);
       await controller.selectTab('agent1');
       expect(controller.isChatView, isFalse);
     });
