@@ -25,16 +25,21 @@ func (m Model) table(W int, heads []string, bases []int, n int,
 		}
 		return b.String()
 	}
-	// The list and the detail block each own a fixed slice of the body, so
-	// adding a row or moving the selection never shifts the detail block or
-	// changes how many rows are listed. A long ssh key is clipped and a
-	// short detail padded, so the body is always exactly bodyHeight() lines.
-	budget := m.listRows()
+	// The list and the detail block each own a slice of the body whose sum is
+	// fixed, so adding a row or moving the selection never changes bodyHeight().
+	// A wrapped note can grow the detail block past detailH, borrowing rows
+	// from the list pane while keeping at least one list row visible; shorter
+	// details are padded to detailH so normal rows never shift the block.
 	det := ""
 	if n > 0 {
 		det = detail(min(m.cursor, n-1))
 	}
-	det = padHeight(clipHeight(det, detailH), detailH)
+	detH := detailH
+	if dh := height(det); dh > detH {
+		detH = min(dh, max(m.bodyHeight()-3, detailH))
+	}
+	budget := max(m.bodyHeight()-2-detH, 1)
+	det = padHeight(clipHeight(det, detH), detH)
 	start, rows := window(m.cursor, budget, n)
 	above, below := start, max(n-(start+rows), 0)
 
@@ -229,7 +234,14 @@ func (m Model) nodeDetail(mem store.Member, W int) string {
 	}
 	lines = append(lines, row("visibility", t.Text.Render(vis)))
 	if mem.Note != "" {
-		lines = append(lines, row("note", t.Text.Render(truncate(mem.Note, max(W-detailLabelW, 10)))))
+		noteW := max(W-detailLabelW, 10)
+		for i, seg := range strings.Split(ansi.Wrap(mem.Note, noteW, ""), "\n") {
+			label := ""
+			if i == 0 {
+				label = "note"
+			}
+			lines = append(lines, row(label, t.Text.Render(seg)))
+		}
 	}
 	if on && n.Shell != "" {
 		lines = append(lines, row("shell", t.Text.Render(truncate(n.Shell, W-10))))

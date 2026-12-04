@@ -1248,3 +1248,47 @@ func TestNodeDetailUptime(t *testing.T) {
 		t.Errorf("a node with no edge info should have no edge row:\n%s", got)
 	}
 }
+
+// TestNodeDetailLongNoteWraps: a node's note up to store.MaxNote is wrapped in
+// full inside the detail block instead of being truncated to one line, while
+// keeping shell/edge/key visible and the overall frame height unchanged.
+func TestNodeDetailLongNoteWraps(t *testing.T) {
+	note := "primary build and training workstation in rack four with dual GPUs, " +
+		"fast NVMe scratch storage, docker daemon enabled, and nightly CI runners " +
+		"for integration tests and release builds across linux and darwin targets"
+	if len([]rune(note)) > store.MaxNote {
+		t.Fatalf("test fixture exceeds MaxNote: %d", len([]rune(note)))
+	}
+	for _, sz := range [][2]int{{100, 40}, {80, 24}} {
+		m, ms := newTestModel(t, sz[0], sz[1])
+		ms.AddMember(m.roomID, newKey(t, ""), "gpu", reachable)
+		if _, err := ms.SetNote(m.roomID, "gpu", note); err != nil {
+			t.Fatal(err)
+		}
+		m.refresh()
+		mem := member(t, ms, m.roomID, "gpu")
+		m.online[mem.Key] = mesh.NodeInfo{
+			Name:     "gpu",
+			Key:      mem.Key,
+			Platform: "linux/amd64",
+			Shell:    "tmux",
+			Region:   "sjc",
+			NAT:      "cone",
+		}
+
+		v := plain(m)
+		if lines := strings.Split(m.render(), "\n"); len(lines) != sz[1] {
+			t.Errorf("%v: frame height = %d, want %d", sz, len(lines), sz[1])
+		}
+		// Collapse whitespace to compare the wrapped note words in order.
+		flat := strings.Join(strings.Fields(v), " ")
+		if !strings.Contains(flat, note) {
+			t.Errorf("%v: full note not shown in detail block:\n%s", sz, v)
+		}
+		for _, want := range []string{"shell", "tmux", "edge", "sjc · cone", "key"} {
+			if !strings.Contains(v, want) {
+				t.Errorf("%v: detail field %q clipped:\n%s", sz, want, v)
+			}
+		}
+	}
+}
