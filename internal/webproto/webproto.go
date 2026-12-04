@@ -182,21 +182,17 @@ const (
 	// nested yamux session: FrameData then carries raw yamux bytes both ways,
 	// so many logical streams share one Noise session. Each yamux stream is an
 	// independent frame stream, opened with FrameOpen / FrameSFTP / FrameExec /
-	// FrameExecMux. It is the only way in: a node that predates it drops the
-	// session, and a client that omits it is dropped.
+	// FrameExecMux / FrameCtrl. It is the only way in: a node that predates it
+	// drops the session, and a client that omits it is dropped.
 	FrameMux = 21 // browser → node: empty
 
-	// FrameState asks a terminal for its whole state (browser → node, empty);
-	// the answer is a UTF-8 TermState JSON object (node → browser):
-	// {"cwd":…,"stats":{…},"muxer":…,"tabs":[…]}. It replaces the retired
-	// cwd / stats poll pair (frame IDs 13 and 15). A node from before it stays
-	// silent.
-	FrameState = 22 // browser → node: empty; node → browser: TermState JSON
+	// 22, 23: retired per-op state / tab-action frames; do not reuse.
 
-	// FrameTabAction drives the terminal's muxer tabs (browser → node, UTF-8
-	// JSON): {"action":"select"|"new"|"close","id":…,"workspace":…}. The node
-	// runs it and answers with one FrameState carrying the updated TermState.
-	FrameTabAction = 23 // browser → node: tab action JSON
+	// FrameCtrl, sent first instead of FrameOpen, makes the yamux stream a
+	// bidirectional JSON-lines ctrl byte stream (the same protocol as SSH's
+	// tunn.ctrl:0): FrameData carries the UTF-8 JSON lines both ways. A node
+	// from before it closes the stream.
+	FrameCtrl = 24 // browser → node: empty
 )
 
 // FrameConn is a frame codec: the Noise session that carries the yamux

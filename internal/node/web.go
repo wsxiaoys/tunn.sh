@@ -1,8 +1,6 @@
 package node
 
 import (
-	"context"
-	"encoding/json"
 	"errors"
 	"io"
 	"net"
@@ -36,6 +34,55 @@ type webSession struct {
 	peer [32]byte
 
 	once sync.Once
+
+	// termMu is held RLock across termState / muxerTabAction / conversation
+	// so run() does not close the PTY fd underneath them; run() takes Lock
+	// when closing the PTY. tmu guards trm and termOwner for quick updates
+	// (including herdrUnit updates while termMu.RLock is held).
+	termMu    sync.RWMutex
+	tmu       sync.Mutex
+	trm       term
+	termOwner *webStream
+}
+
+func (w *webSession) setTerm(ws *webStream, t term) {
+	w.tmu.Lock()
+	w.trm = t
+	w.termOwner = ws
+	w.tmu.Unlock()
+}
+
+// clearTerm forgets ws's terminal only if it is still the registered one, and
+// closes ptmx under termMu.Lock so no in-flight ctrl query touches a closed fd.
+func (w *webSession) clearTerm(ws *webStream, ptmx *os.File) {
+	w.termMu.Lock()
+	w.tmu.Lock()
+	if w.termOwner == ws {
+		w.trm = term{}
+		w.termOwner = nil
+	}
+	w.tmu.Unlock()
+	if ptmx != nil {
+		_ = ptmx.Close()
+	}
+	w.termMu.Unlock()
+}
+
+func (w *webSession) currentTerm() (term, bool) {
+	w.tmu.Lock()
+	defer w.tmu.Unlock()
+	if w.termOwner == nil {
+		return term{}, false
+	}
+	return w.trm, true
+}
+
+func (w *webSession) setHerdrUnit(unit string) {
+	w.tmu.Lock()
+	if w.termOwner != nil {
+		w.trm.unit = unit
+	}
+	w.tmu.Unlock()
 }
 
 // close ends the session: hangs up whatever it is running and closes the
@@ -131,17 +178,18 @@ func (w *webSession) serveMuxStream(st net.Conn) {
 	if err != nil {
 		return
 	}
-	ws := &webStream{srv: w.srv, fc: fc, end: func() { _ = st.Close() }}
+	ws := &webStream{srv: w.srv, sess: w, fc: fc, end: func() { _ = st.Close() }}
 	defer ws.close()
 	ws.serve(typ, p)
 }
 
 // webStream is one logical web stream: a terminal, a file session, an exec,
-// or a shared exec mux. It reads and writes frames on fc and owns whatever
-// process it started, so a stream that ends (a reset yamux stream, a closed
-// session) takes down only its own process group.
+// a shared exec mux, or a ctrl stream. It reads and writes frames on fc and
+// owns whatever process it started, so a stream that ends (a reset yamux
+// stream, a closed session) takes down only its own process group.
 type webStream struct {
 	srv  *innerServer
+	sess *webSession
 	fc   frameConn
 	end  func() // ends just this stream's transport
 	once sync.Once
@@ -164,6 +212,10 @@ func (w *webStream) serve(typ byte, p []byte) {
 		w.exec(string(p))
 	case webproto.FrameExecMux:
 		w.execMux()
+	case webproto.FrameCtrl:
+		if w.sess != nil {
+			serveCtrl(&webproto.ByteStream{FC: w.fc}, &webCtrl{w: w.sess})
+		}
 	}
 }
 
@@ -196,7 +248,6 @@ func (w *webStream) run(size webproto.Size) {
 		_ = w.fc.WriteFrame(webproto.FrameError, []byte("tunn: "+err.Error()))
 		return
 	}
-	defer ptmx.Close()
 	w.mu.Lock()
 	w.cmd = cmd
 	w.mu.Unlock()
@@ -204,11 +255,18 @@ func (w *webStream) run(size webproto.Size) {
 	if cmd.Process != nil {
 		pid = cmd.Process.Pid
 	}
-	// The terminal's identity for a state query, read once: run() owns cmd
-	// from here on. sniff taps the PTY output for a plain shell's OSC 7501
-	// agent status, without altering the bytes sent to the browser.
+	// The terminal's identity for ctrl queries, registered on the web session
+	// so a sibling FrameCtrl stream sees it. sniff taps the PTY output for a
+	// plain shell's OSC 7501 agent status, without altering the bytes sent to
+	// the browser.
 	sniff := newOscSniffer()
 	trm := term{ptmx: ptmx, pid: pid, shell: w.srv.shell, status: sniff}
+	if w.sess != nil {
+		w.sess.setTerm(w, trm)
+		defer w.sess.clearTerm(w, ptmx)
+	} else {
+		defer ptmx.Close()
+	}
 
 	// PTY → browser.
 	out := make(chan struct{})
@@ -248,32 +306,6 @@ func (w *webStream) run(size webproto.Size) {
 				}
 			case webproto.FramePing:
 				_ = w.fc.WriteFrame(webproto.FramePong, nil)
-			case webproto.FrameState:
-				go func() {
-					ctx, cancel := context.WithTimeout(context.Background(), stateTimeout)
-					defer cancel()
-					if b, err := json.Marshal(termState(ctx, trm)); err == nil {
-						_ = w.fc.WriteFrame(webproto.FrameState, b)
-					}
-				}()
-			case webproto.FrameTabAction:
-				// The action's own outcome goes to the node log; the client
-				// always gets a FrameState back, so it redraws from the state
-				// that actually holds after the attempt.
-				go func(p []byte) {
-					var act tabRequest
-					if json.Unmarshal(p, &act) != nil {
-						return
-					}
-					ctx, cancel := context.WithTimeout(context.Background(), stateTimeout)
-					defer cancel()
-					if err := muxerTabAction(ctx, trm, act.Action, act.ID, act.Workspace, act.Harness); err != nil {
-						w.srv.logf("web: tab %s: %v", act.Action, err)
-					}
-					if b, err := json.Marshal(termState(ctx, trm)); err == nil {
-						_ = w.fc.WriteFrame(webproto.FrameState, b)
-					}
-				}(p)
 			}
 		}
 	}()

@@ -162,10 +162,16 @@ func convTargetOfRoots(ctx context.Context, tabID string, status *AgentStatus, r
 // terminal: a fetch that reads the bound transcript from a cursor, or a send
 // that pastes a prompt into the live pty.
 func (s *session) conversation(ctx context.Context, req convReq) any {
+	s.ptmxMu.RLock()
+	defer s.ptmxMu.RUnlock()
 	if req.Action == "send" {
-		return s.sendPrompt(ctx, req)
+		return sendPrompt(ctx, s.term(), req)
 	}
-	return s.fetchConversation(ctx, req)
+	return fetchConversation(ctx, s.term(), req)
+}
+
+func (s *session) fetchConversation(ctx context.Context, req convReq) convFetch {
+	return fetchConversation(ctx, s.term(), req)
 }
 
 // fetchConversation reads the target pane's session transcript. A confirmed
@@ -174,8 +180,8 @@ func (s *session) conversation(ctx context.Context, req convReq) any {
 // everything that cannot be proven — no agent, tmux, a missing tab, two agents
 // under one pane, or a genuinely ambiguous multi-session bind — answers
 // "unavailable" rather than a wrong session.
-func (s *session) fetchConversation(ctx context.Context, req convReq) convFetch {
-	tgt, ok := convTargetOf(ctx, s.term(), req.TabID)
+func fetchConversation(ctx context.Context, t term, req convReq) convFetch {
+	tgt, ok := convTargetOf(ctx, t, req.TabID)
 	if !ok {
 		return convFetch{}
 	}
@@ -248,13 +254,14 @@ func transcriptNotYetWritten(tr transcript) bool {
 // sendPrompt pastes a prompt into the active pane's pty and submits it. It is
 // refused for anything but the active tab of a proven agent that is not
 // waiting on a human: a blocked agent needs the real terminal, and a shell
-// with no agent would only run the text as a command.
-func (s *session) sendPrompt(ctx context.Context, req convReq) convSend {
+// with no agent would only run the text as a command. Callers must hold the
+// lock guarding t.ptmx against concurrent close.
+func sendPrompt(ctx context.Context, t term, req convReq) convSend {
 	text := strings.TrimSpace(req.Text)
 	if text == "" {
 		return convSend{Error: "empty prompt"}
 	}
-	tgt, ok := convTargetOf(ctx, s.term(), "")
+	tgt, ok := convTargetOf(ctx, t, "")
 	if !ok {
 		return convSend{Error: "no agent terminal"}
 	}
@@ -264,12 +271,7 @@ func (s *session) sendPrompt(ctx context.Context, req convReq) convSend {
 	if tgt.status != nil && tgt.status.State == "blocked" {
 		return convSend{Error: "agent is waiting in terminal"}
 	}
-	s.ptmxMu.RLock()
-	s.mu.Lock()
-	ptmx := s.ptmx
-	s.mu.Unlock()
-	defer s.ptmxMu.RUnlock()
-	if ptmx == nil {
+	if t.ptmx == nil {
 		return convSend{Error: "no active terminal"}
 	}
 	// Strip embedded bracketed-paste markers so pasted logs cannot break out of
@@ -280,11 +282,11 @@ func (s *session) sendPrompt(ctx context.Context, req convReq) convSend {
 	if text == "" {
 		return convSend{Error: "empty prompt"}
 	}
-	if _, err := io.WriteString(ptmx, "\x1b[200~"+text+"\x1b[201~"); err != nil {
+	if _, err := io.WriteString(t.ptmx, "\x1b[200~"+text+"\x1b[201~"); err != nil {
 		return convSend{Error: "terminal write failed"}
 	}
 	time.Sleep(convPastePause)
-	if _, err := io.WriteString(ptmx, "\r"); err != nil {
+	if _, err := io.WriteString(t.ptmx, "\r"); err != nil {
 		return convSend{Error: "terminal write failed"}
 	}
 	return convSend{OK: true}

@@ -3,7 +3,6 @@ package node
 import (
 	"crypto/ed25519"
 	"crypto/rand"
-	"encoding/json"
 	"io"
 	"net"
 	"regexp"
@@ -321,68 +320,6 @@ func TestWebExecMux(t *testing.T) {
 			if id, _, _ := webproto.DecodeExecExit(p); id == 7 {
 				break
 			}
-		}
-	}
-}
-
-// TestWebState drives the production FrameState path: the node answers a
-// state poll with the pinned TermState JSON, and answers a tab action with a
-// fresh FrameState even when the terminal has no muxer to act on.
-func TestWebState(t *testing.T) {
-	t.Setenv("SHELL", "/bin/sh")
-	home := t.TempDir()
-	t.Setenv("HOME", home)
-	srv := newInnerServer(hostKey(t), "")
-	_, dev, _ := ed25519.GenerateKey(rand.Reader)
-	srv.setKeys([]string{webnoise.AuthorizedKey(dev.Public().(ed25519.PublicKey))})
-
-	sess := dialMux(t, srv, dev)
-	term := openMux(t, sess)
-	term.WriteFrame(webproto.FrameOpen, webproto.EncodeSize(webproto.Size{Cols: 80, Rows: 24}))
-	waitPrompt(t, term, term.RW.(net.Conn))
-
-	want, err := filepath.EvalSymlinks(home)
-	if err != nil {
-		t.Fatal(err)
-	}
-	for _, req := range [][]byte{nil, []byte(`{"action":"new"}`)} {
-		_ = term.RW.(net.Conn).SetReadDeadline(time.Now().Add(15 * time.Second))
-		if len(req) == 0 {
-			term.WriteFrame(webproto.FrameState, nil)
-		} else {
-			term.WriteFrame(webproto.FrameTabAction, req)
-		}
-		for {
-			typ, p, err := term.ReadFrame()
-			if err != nil {
-				t.Fatalf("read: %v", err)
-			}
-			if typ != webproto.FrameState {
-				continue
-			}
-			var st struct {
-				Cwd   string `json:"cwd"`
-				Stats struct {
-					CPU, Mem, Disk int
-				} `json:"stats"`
-				Muxer string `json:"muxer"`
-				Tabs  []any  `json:"tabs"`
-			}
-			if err := json.Unmarshal(p, &st); err != nil {
-				t.Fatalf("state not JSON: %q (%v)", p, err)
-			}
-			for _, v := range []int{st.Stats.CPU, st.Stats.Mem, st.Stats.Disk} {
-				if v < -1 || v > 100 {
-					t.Errorf("stats out of range: %q", p)
-				}
-			}
-			if st.Cwd != want {
-				t.Errorf("cwd = %q, want %q", st.Cwd, want)
-			}
-			if st.Muxer != "" || len(st.Tabs) != 0 {
-				t.Errorf("a plain shell reported muxer %q / %d tabs", st.Muxer, len(st.Tabs))
-			}
-			break
 		}
 	}
 }

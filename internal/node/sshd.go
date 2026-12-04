@@ -550,7 +550,7 @@ func (s *innerServer) forward(nc ssh.NewChannel, cs *connState) {
 			return
 		}
 		go ssh.DiscardRequests(reqs)
-		cs.serveCtrl(ch)
+		serveCtrl(ch, cs)
 		return
 	}
 	if !isLoopback(d.Host) {
