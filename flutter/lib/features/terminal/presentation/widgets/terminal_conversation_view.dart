@@ -611,68 +611,97 @@ class _BlockedComposerBar extends StatelessWidget {
       child: Container(
         decoration: BoxDecoration(
           border: Border(
-            top: BorderSide(color: coral.withValues(alpha: 0.45)),
+            top: BorderSide(color: palette.hairlineFor(brightness)),
           ),
         ),
-        padding: const EdgeInsets.fromLTRB(8, 10, 8, 8),
-        child: Row(
+        padding: const EdgeInsets.fromLTRB(8, 0, 8, 8),
+        child: Column(
+          mainAxisSize: MainAxisSize.min,
+          crossAxisAlignment: CrossAxisAlignment.stretch,
           children: [
-            if (tabs) ...[
-              TerminalTabCountButton(
-                session: session,
-                palette: palette,
-                brightness: brightness,
-                surface: panelFill,
-                onPressed: onOpenTabs!,
-              ),
-              const SizedBox(width: _composerTabGap),
-            ],
-            Expanded(
-              child: Container(
-                padding: const EdgeInsets.fromLTRB(12, 8, 8, 8),
-                decoration: BoxDecoration(
-                  color: coral.withValues(alpha: 0.14),
-                  borderRadius: BorderRadius.circular(14),
-                  border: Border.all(color: coral.withValues(alpha: 0.45)),
-                ),
-                child: Row(
-                  children: [
-                    Icon(Icons.front_hand_rounded, size: 18, color: coral),
-                    const SizedBox(width: 10),
-                    Expanded(
-                      child: Text(
-                        agentStatusLabel(status),
-                        maxLines: 2,
-                        overflow: TextOverflow.ellipsis,
-                        style: TextStyle(
-                          color: foreground,
-                          fontSize: 13.5,
-                          fontWeight: FontWeight.w600,
-                          height: 1.25,
+            // Keep the same vertical slot as `_Composer`'s note row so the
+            // bar height and transcript above never jump when entering or
+            // leaving the blocked state.
+            const SizedBox(height: _composerNoteHeight),
+            Row(
+              crossAxisAlignment: CrossAxisAlignment.end,
+              children: [
+                if (tabs) ...[
+                  TerminalTabCountButton(
+                    session: session,
+                    palette: palette,
+                    brightness: brightness,
+                    surface: panelFill,
+                    onPressed: onOpenTabs!,
+                  ),
+                  const SizedBox(width: _composerTabGap),
+                ],
+                Expanded(
+                  child: Container(
+                    height: _composerRowHeight,
+                    decoration: BoxDecoration(
+                      color: coral.withValues(alpha: 0.14),
+                      borderRadius: BorderRadius.circular(
+                        _composerRowHeight / 2,
+                      ),
+                    ),
+                    foregroundDecoration: BoxDecoration(
+                      borderRadius: BorderRadius.circular(
+                        _composerRowHeight / 2,
+                      ),
+                      border: Border.all(color: coral.withValues(alpha: 0.45)),
+                    ),
+                    child: Row(
+                      children: [
+                        const SizedBox(width: 14),
+                        Icon(
+                          Icons.front_hand_rounded,
+                          size: 16,
+                          color: coral,
                         ),
-                      ),
-                    ),
-                    const SizedBox(width: 8),
-                    FilledButton(
-                      key: conversationOpenTerminalKey,
-                      onPressed: onOpenTerminal,
-                      style: FilledButton.styleFrom(
-                        backgroundColor: coral,
-                        foregroundColor: palette.canvasFor(brightness),
-                        minimumSize: const Size(0, 34),
-                        padding: const EdgeInsets.symmetric(horizontal: 12),
-                        tapTargetSize: MaterialTapTargetSize.shrinkWrap,
-                        textStyle: Theme.of(context).textTheme.labelLarge
-                            ?.copyWith(
-                              fontSize: 13,
-                              fontWeight: FontWeight.w700,
+                        const SizedBox(width: 8),
+                        Expanded(
+                          child: Text(
+                            agentStatusLabel(status),
+                            maxLines: 1,
+                            overflow: TextOverflow.ellipsis,
+                            style: TextStyle(
+                              color: foreground,
+                              fontSize: 13.5,
+                              fontWeight: FontWeight.w600,
+                              height: 1.2,
                             ),
-                      ),
-                      child: const Text('Open Terminal'),
+                          ),
+                        ),
+                        const SizedBox(width: 8),
+                        Padding(
+                          padding: const EdgeInsets.all(4),
+                          child: FilledButton(
+                            key: conversationOpenTerminalKey,
+                            onPressed: onOpenTerminal,
+                            style: FilledButton.styleFrom(
+                              backgroundColor: coral,
+                              foregroundColor: palette.canvasFor(brightness),
+                              minimumSize: const Size(0, 36),
+                              padding: const EdgeInsets.symmetric(
+                                horizontal: 14,
+                              ),
+                              shape: const StadiumBorder(),
+                              tapTargetSize: MaterialTapTargetSize.shrinkWrap,
+                              textStyle: Theme.of(context).textTheme.labelLarge
+                                  ?.copyWith(
+                                    fontSize: 13,
+                                    fontWeight: FontWeight.w700,
+                                  ),
+                            ),
+                            child: const Text('Reply'),
+                          ),
+                        ),
+                      ],
                     ),
-                  ],
+                  ),
                 ),
-              ),
+              ],
             ),
           ],
         ),
