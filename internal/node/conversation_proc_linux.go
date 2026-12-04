@@ -96,3 +96,42 @@ func procBtime() int64 {
 	}
 	return 0
 }
+
+// procStart reads one process's start time (Unix seconds) from /proc/<pid>/stat.
+func procStart(pid int) int64 {
+	if pid <= 0 {
+		return 0
+	}
+	btime := procBtime()
+	if btime <= 0 {
+		return 0
+	}
+	b, err := os.ReadFile("/proc/" + strconv.Itoa(pid) + "/stat")
+	if err != nil {
+		return 0
+	}
+	_, start, ok := procStatFields(string(b))
+	if !ok {
+		return 0
+	}
+	return btime + start/userHZ
+}
+
+// procOpenFiles lists the target paths of open file descriptors for pid.
+func procOpenFiles(pid int) []string {
+	if pid <= 0 {
+		return nil
+	}
+	dir := "/proc/" + strconv.Itoa(pid) + "/fd"
+	entries, err := os.ReadDir(dir)
+	if err != nil {
+		return nil
+	}
+	out := make([]string, 0, len(entries))
+	for _, e := range entries {
+		if target, err := os.Readlink(dir + "/" + e.Name()); err == nil && strings.HasPrefix(target, "/") {
+			out = append(out, target)
+		}
+	}
+	return out
+}

@@ -46,6 +46,22 @@ func withNow(t *testing.T, at time.Time) {
 	t.Cleanup(func() { convNow = old })
 }
 
+// withOpenFiles replaces the per-PID open-file lookup for one test.
+func withOpenFiles(t *testing.T, fn func(ctx context.Context, pid int) []string) {
+	t.Helper()
+	old := convOpenFiles
+	convOpenFiles = fn
+	t.Cleanup(func() { convOpenFiles = old })
+}
+
+// withProcStart replaces the per-PID start-time lookup for one test.
+func withProcStart(t *testing.T, fn func(ctx context.Context, pid int) int64) {
+	t.Helper()
+	old := convProcStart
+	convProcStart = fn
+	t.Cleanup(func() { convProcStart = old })
+}
+
 func writeFile(t *testing.T, path, body string) string {
 	t.Helper()
 	if err := os.MkdirAll(filepath.Dir(path), 0o755); err != nil {
@@ -1190,5 +1206,202 @@ func TestAgyWorkspaceHas(t *testing.T) {
 		if agyWorkspaceHas(uris, cwd) {
 			t.Errorf("agyWorkspaceHas(%q) = true, want false", cwd)
 		}
+	}
+}
+
+// TestResolveAntigravityCLIFlag: an explicit --conversation / --resume / -r
+// flag binds directly without touching sqlite3 or open file descriptors.
+func TestResolveAntigravityCLIFlag(t *testing.T) {
+	home := t.TempDir()
+	id := "conv-flag-1"
+	tr0 := writeFile(t, filepath.Join(agyRoot(home), "brain", id, ".system_generated", "logs", "transcript.jsonl"), string(agyFixture(t)))
+	withRunConv(t, func(context.Context, string, ...string) ([]byte, error) {
+		t.Fatal("sqlite3 should not run when CLI flag names the conversation")
+		return nil, nil
+	})
+	withOpenFiles(t, func(context.Context, int) []string {
+		t.Fatal("openFiles should not run when CLI flag names the conversation")
+		return nil
+	})
+	for _, argv := range [][]string{
+		{"agy", "--conversation", id},
+		{"agy", "--resume=" + id},
+		{"agy", "-r", id},
+	} {
+		tr, out := resolveAntigravity(context.Background(), home, paneProc{pid: 7, argv: argv, cwd: "/opt/data/tunn.sh"})
+		if out != resolveFound || tr.path != tr0 || tr.sessionID != id {
+			t.Fatalf("argv=%v: got %+v out=%v, want %s", argv, tr, out, id)
+		}
+	}
+}
+
+// TestResolveAntigravityOpenDB: multiple agy panes in the same workspace each
+// open their own conversations/<id>.db (+ -wal/-shm), binding 1-to-1 without
+// querying conversation_summaries.db and even while subagent brain/ dirs are
+// open in the same process.
+func TestResolveAntigravityOpenDB(t *testing.T) {
+	home := t.TempDir()
+	root := agyRoot(home)
+	idA := "conv-pane-a"
+	idB := "conv-pane-b"
+	child := "conv-child-1"
+	trA := writeFile(t, filepath.Join(root, "brain", idA, ".system_generated", "logs", "transcript.jsonl"), string(agyFixture(t)))
+	trB := writeFile(t, filepath.Join(root, "brain", idB, ".system_generated", "logs", "transcript.jsonl"), string(agyFixture(t)))
+	writeFile(t, filepath.Join(root, "brain", child, ".system_generated", "logs", "transcript.jsonl"), string(agyFixture(t)))
+
+	withRunConv(t, func(context.Context, string, ...string) ([]byte, error) {
+		t.Fatal("sqlite3 should not run when a single conversations/<id>.db is open")
+		return nil, nil
+	})
+	withOpenFiles(t, func(_ context.Context, pid int) []string {
+		switch pid {
+		case 101:
+			return []string{
+				filepath.Join(root, "conversation_summaries.db"),
+				filepath.Join(root, "conversations", idA+".db"),
+				filepath.Join(root, "conversations", idA+".db-wal"),
+				filepath.Join(root, "conversations", idA+".db-shm"),
+				filepath.Join(root, "brain", idA),
+				filepath.Join(root, "brain", child, ".system_generated"),
+			}
+		case 102:
+			return []string{
+				filepath.Join(root, "conversations", idB+".db-shm"),
+				filepath.Join(root, "conversations", idB+".db"),
+			}
+		}
+		return nil
+	})
+
+	tr, out := resolveAntigravity(context.Background(), home, paneProc{pid: 101, cwd: "/opt/data/tunn.sh"})
+	if out != resolveFound || tr.path != trA || tr.sessionID != idA {
+		t.Fatalf("pane 101 = %+v out=%v, want %s", tr, out, idA)
+	}
+	tr, out = resolveAntigravity(context.Background(), home, paneProc{pid: 102, cwd: "/opt/data/tunn.sh"})
+	if out != resolveFound || tr.path != trB || tr.sessionID != idB {
+		t.Fatalf("pane 102 = %+v out=%v, want %s", tr, out, idB)
+	}
+}
+
+// TestResolveAntigravityOpenDBMultiple: when one agy PID has multiple
+// conversations/*.db handles open, cascade children are ignored and the newest
+// root among that PID's own handles wins.
+func TestResolveAntigravityOpenDBMultiple(t *testing.T) {
+	home := t.TempDir()
+	root := agyRoot(home)
+	oldRoot := "conv-old-root"
+	newRoot := "conv-new-root"
+	child := "conv-child"
+	trNew := writeFile(t, filepath.Join(root, "brain", newRoot, ".system_generated", "logs", "transcript.jsonl"), string(agyFixture(t)))
+	writeFile(t, filepath.Join(root, "brain", oldRoot, ".system_generated", "logs", "transcript.jsonl"), string(agyFixture(t)))
+	writeFile(t, filepath.Join(root, "brain", child, ".system_generated", "logs", "transcript.jsonl"), string(agyFixture(t)))
+	writeFile(t, filepath.Join(root, "conversation_summaries.db"), "")
+
+	withOpenFiles(t, func(context.Context, int) []string {
+		return []string{
+			filepath.Join(root, "conversations", oldRoot+".db"),
+			filepath.Join(root, "conversations", newRoot+".db"),
+			filepath.Join(root, "conversations", child+".db"),
+		}
+	})
+	rows := `[` +
+		`{"conversation_id":"` + child + `","last_modified_time":"2026-01-02 03:05:00+00:00","parent_conversation_id":"` + newRoot + `"},` +
+		`{"conversation_id":"` + newRoot + `","last_modified_time":"2026-01-02 03:04:20+00:00","parent_conversation_id":""},` +
+		`{"conversation_id":"` + oldRoot + `","last_modified_time":"2026-01-02 03:04:10+00:00","parent_conversation_id":""}` +
+		`]`
+	withRunConv(t, func(context.Context, string, ...string) ([]byte, error) { return []byte(rows), nil })
+
+	tr, out := resolveAntigravity(context.Background(), home, paneProc{pid: 201, cwd: "/opt/data/tunn.sh"})
+	if out != resolveFound || tr.path != trNew || tr.sessionID != newRoot {
+		t.Fatalf("got %+v out=%v, want %s", tr, out, newRoot)
+	}
+}
+
+// TestResolveAntigravityOpenBrainFallback: when no conversations/*.db is open
+// yet, a single open brain/<id> directory (or a single root after filtering
+// cascade children) binds the pane.
+func TestResolveAntigravityOpenBrainFallback(t *testing.T) {
+	home := t.TempDir()
+	root := agyRoot(home)
+	id := "conv-brain-only"
+	child := "conv-brain-child"
+	tr0 := writeFile(t, filepath.Join(root, "brain", id, ".system_generated", "logs", "transcript.jsonl"), string(agyFixture(t)))
+	writeFile(t, filepath.Join(root, "brain", child, ".system_generated", "logs", "transcript.jsonl"), string(agyFixture(t)))
+
+	// Single brain/<id>: binds without touching sqlite3.
+	withOpenFiles(t, func(context.Context, int) []string {
+		return []string{
+			filepath.Join(root, "brain", id),
+			filepath.Join(root, "brain", id, "scratch"),
+		}
+	})
+	withRunConv(t, func(context.Context, string, ...string) ([]byte, error) {
+		t.Fatal("sqlite3 should not run for a single brain/<id>")
+		return nil, nil
+	})
+	tr, out := resolveAntigravity(context.Background(), home, paneProc{pid: 301, cwd: "/opt/data/tunn.sh"})
+	if out != resolveFound || tr.path != tr0 || tr.sessionID != id {
+		t.Fatalf("single brain = %+v out=%v, want %s", tr, out, id)
+	}
+
+	// Root + child brain dirs: filters out the child via conversation_summaries.db.
+	writeFile(t, filepath.Join(root, "conversation_summaries.db"), "")
+	withOpenFiles(t, func(context.Context, int) []string {
+		return []string{
+			filepath.Join(root, "brain", id),
+			filepath.Join(root, "brain", child),
+		}
+	})
+	rows := `[` +
+		`{"conversation_id":"` + child + `","last_modified_time":"2026-01-02 03:05:00+00:00","parent_conversation_id":"` + id + `"},` +
+		`{"conversation_id":"` + id + `","last_modified_time":"2026-01-02 03:04:10+00:00","parent_conversation_id":""}` +
+		`]`
+	withRunConv(t, func(context.Context, string, ...string) ([]byte, error) { return []byte(rows), nil })
+	tr, out = resolveAntigravity(context.Background(), home, paneProc{pid: 301, cwd: "/opt/data/tunn.sh"})
+	if out != resolveFound || tr.path != tr0 || tr.sessionID != id {
+		t.Fatalf("root+child brain = %+v out=%v, want %s", tr, out, id)
+	}
+}
+
+// TestResolveSessionPopulatesStart: when a caller (macOS ps or herdr
+// process-info) supplies start=0, resolveSession lazily looks up the process
+// start time so stale conversations in the same workspace are filtered out.
+func TestResolveSessionPopulatesStart(t *testing.T) {
+	home := t.TempDir()
+	withHome(t, home)
+	withOpenFiles(t, func(context.Context, int) []string { return nil })
+	withProcStart(t, func(context.Context, int) int64 { return 1767323000 }) // 2026-01-02T03:03:20Z
+
+	oldID := "conv-stale"
+	newID := "conv-fresh"
+	writeFile(t, filepath.Join(agyRoot(home), "conversation_summaries.db"), "")
+	writeFile(t, filepath.Join(agyRoot(home), "brain", oldID, ".system_generated", "logs", "transcript.jsonl"), string(agyFixture(t)))
+	trNew := writeFile(t, filepath.Join(agyRoot(home), "brain", newID, ".system_generated", "logs", "transcript.jsonl"), string(agyFixture(t)))
+
+	rows := `[` +
+		`{"conversation_id":"` + newID + `","last_modified_time":"2026-01-02 03:04:10+00:00","workspace_uris":"[\"file:///opt/data/tunn.sh\"]"},` +
+		`{"conversation_id":"` + oldID + `","last_modified_time":"2026-01-02 02:00:00+00:00","workspace_uris":"[\"file:///opt/data/tunn.sh\"]"}` +
+		`]`
+	withRunConv(t, func(context.Context, string, ...string) ([]byte, error) { return []byte(rows), nil })
+
+	tr, out := resolveSession(context.Background(), harnessAntigravity, paneProc{pid: 42, cwd: "/opt/data/tunn.sh"})
+	if out != resolveFound || tr.path != trNew || tr.sessionID != newID {
+		t.Fatalf("resolveSession = %+v out=%v, want %s", tr, out, newID)
+	}
+}
+
+func TestParseLsofNamesAndLstart(t *testing.T) {
+	lsof := "p123\nfcwd\nn/opt/data/tunn.sh\nf14\nn/home/dev/.gemini/antigravity-cli/conversations/abc.db\nf15\nnlocalhost:8080\n"
+	got := parseLsofNames([]byte(lsof))
+	if len(got) != 2 || got[0] != "/opt/data/tunn.sh" || got[1] != "/home/dev/.gemini/antigravity-cli/conversations/abc.db" {
+		t.Fatalf("parseLsofNames = %q", got)
+	}
+	ts := parseLstart("Fri Jan  2 03:04:05 2026\n", time.UTC)
+	want := time.Date(2026, 1, 2, 3, 4, 5, 0, time.UTC).Unix()
+	if ts != want {
+		t.Fatalf("parseLstart = %d, want %d", ts, want)
+	}
+	if parseLstart("not a date", time.UTC) != 0 {
+		t.Fatal("parseLstart accepted garbage")
 	}
 }
