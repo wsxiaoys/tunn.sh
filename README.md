@@ -111,8 +111,9 @@ traffic or impersonate a node.
   - [Create a room and add a node](docs/guide.md#1-create-a-room-and-add-a-node)
   - [Choose how to connect](docs/guide.md#2-choose-how-to-connect)
   - [Use the SSH tools you already know](docs/guide.md#3-use-the-ssh-tools-you-already-know)
-  - [Use tunn.sh with a coding agent](docs/guide.md#5-use-tunnsh-with-a-coding-agent)
-  - [Manage access](docs/guide.md#6-manage-access)
+  - [Open remote web apps in your browser](docs/guide.md#4-open-remote-web-apps-in-your-browser)
+  - [Use tunn.sh with a coding agent](docs/guide.md#6-use-tunnsh-with-a-coding-agent)
+  - [Manage access](docs/guide.md#7-manage-access)
   - [Troubleshoot in this order](docs/guide.md#troubleshoot-in-this-order)
 
 ## License

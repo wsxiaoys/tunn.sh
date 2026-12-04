@@ -19,60 +19,55 @@ explore → prioritize → build → inspect → evaluate → refine
 
 - **Subagent execution:**
   - Each iteration delegates `build → inspect → evaluate` to a subagent (medium thinking).
-  - Whenever priorities are exhausted or stale, delegate `explore → prioritize` to a research subagent (medium thinking).
-- **Evidence-first:** Every factual claim (CLI flags, TUI keys, file paths, transport behavior, security guarantees) must be verified against the actual codebase (`cmd/`, `internal/`).
-- **Real progress per iteration:** Each iteration must leave `README.md` / `docs/guide.md` measurably better in factual accuracy, scannability, completeness, or developer ergonomics — never fragmented micro-edits.
-- **Inspect & evaluate before committing:** Every iteration must verify rendered Markdown structure, links/anchors, command accuracy, tone consistency, and "Nothing unpublished" compliance.
+  - Whenever priorities are exhausted or direction shifts, delegate `explore → prioritize` to a research subagent (medium thinking).
+- **Use-case first, zero wordsmithing:** Prioritize uncovering and documenting **real, high-value shipped features and end-to-end user workflows** (web integration, dev/IDE integration, containers/sandboxes, coding agents, browser/mobile clients, multi-node networking) over polishing existing prose.
+- **Evidence-first:** Every factual claim (CLI flags, TUI keys, file paths, transport behavior, explicit limits) must be verified against the actual codebase (`cmd/`, `internal/`, `web/`, `flutter/`).
+- **Inspect & evaluate before committing:** Verify command accuracy, links/anchors, explicit limitations (e.g., loopback-only forwarding, no `-R`, first-time host-key trust for `tunn web`), and "Nothing unpublished" compliance.
 
 ---
 
-## Current Milestone: M1 — Complete, Accurate, Developer-Grade User Documentation
+## Current Milestone: M1 — Cover Every Real User-Facing Capability & Use Case
 
-**Goal:** Make `README.md` (the 30-second front door) and `docs/guide.md` (the comprehensive task-oriented handbook) 100% factually aligned with the codebase, mutually reinforcing, scannable, and genuinely useful from first connection to daily power use.
+**Goal:** Ensure `docs/guide.md` (and `README.md` as its front door) covers every real, shipped user-facing workflow in `tunn.sh` with concrete, copy-pasteable examples and honest boundaries — leaving zero major features undiscovered.
 
 **Completion criteria:**
-1. Zero factual drift between `README.md` / `docs/guide.md` and the Go codebase (`cmd/tunn/`, `internal/`).
-2. Zero placeholder stubs (`TBD`) or dead/missing cross-links between `README.md` and `docs/guide.md`.
-3. Every major user-facing capability is clearly documented in the right place: peer-to-peer QUIC + 4-rung ladder, relay-first + seamless live upgrade + session resume, `:443` fallback, `tunn web`, standard OpenSSH workflows (`scp`/`rsync`/`sftp`/`-L`/`-A`), multiplexers, container/sandbox usage, coding agent skill, access control, and diagnostics.
-4. Both documents share a crisp, terminal-native voice consistent with `web/site/index.html` and pass a first-time developer readability check.
+1. **Dev & IDE integration** is thoroughly covered: `scp`/`rsync`/`sftp`, `-L` & `-D` port forwarding (with IPv4/IPv6 `localhost`, loopback-only, and no-`-R` rules), `ssh -A` agent forwarding, and Remote-SSH IDEs (VS Code, Cursor, Zed).
+2. **Web integration** is thoroughly covered: both `tunn web on/off` (`http(s)://<node>.tunn:<port>`, WebSockets/HMR, safe PAC + Clash/Mihomo & Surge rules, first-time host-key trust) AND the browser web app (`https://app.tunn.sh` E2EE terminal, Files/Changes/Docs drawer, QR/link pairing, iOS PWA).
+3. **Containers / sandboxes, coding agents, and multi-node workflows** are thoroughly covered: `--foreground`, `--shell`, `TUNN_DATA` (persistent host key), `TUNN_SSH`, `--peer-relay=false`, `ssh tunn.sh skill | sh` + `~/.claude/skills/tunn`, node notes for agent routing, agent blast-radius isolation, `herdr` vs `tmux`/`zellij`, node-to-node SSH, and `TUNN_SSH_443` firewall traversal.
+4. Zero `TBD` stubs or dead cross-links; every claim verified against code.
 
 **Planned Iteration Sequence:**
-- **Iteration 1 (done):** `README.md` Overhaul & IA Bridge — crisp positioning, accurate Quick Start (`ssh tunn.sh info`), concise feature highlights (including session resume & `tunn web`), accurate **How It Works** (relay-first + seamless live upgrade + session resume + 4-rung ladder + `:443` + trust boundary), and prominent links to `docs/guide.md`.
-- **Iteration 2 (next):** `docs/guide.md` Core Workflows (§§1–4) — ToC/nav, complete `connect` flags & container/sandbox patterns, aligned `-J` syntax & session resume/upgrade explanation, concrete `scp`/`rsync`/`sftp`/`-L`/`-A` examples, dedicated `tunn web` section, and clean replacement of the `TBD` phone stub.
-- **Iteration 3:** `docs/guide.md` Coding Agents, Access Control & Troubleshooting — `ssh tunn.sh skill | sh`, `~/.claude/skills/tunn`, agent permission scoping, TUI power keys (`/`, `space`, `?`), and expanded troubleshooting (`:443` / `TUNN_SSH_443`, `tunn web` PAC conflicts, `TUNN_SSH`).
-- **Iteration 4:** Compact Reference & End-to-End Polish — scannable Command, TUI Keybinding & Env Var Reference in `docs/guide.md`, full anchor/link/command audit across both docs, and final tone/conciseness pass.
+- **Iteration 1 (done):** `README.md` Overhaul & IA Bridge — Quick Start (`ssh tunn.sh info`), highlights, accurate relay-first + live-upgrade + resume architecture, and `docs/guide.md` links.
+- **Iteration 2 (done):** **Dev, IDE & `tunn web` Integration (`docs/guide.md`)** — concrete `scp`/`rsync`/`sftp`, `-L` & `-D` SOCKS5 (with loopback/IPv6/`-R` boundaries), `ssh -A` agent forwarding, VS Code Remote-SSH / Cursor / Zed, dedicated `tunn web on/off` browser proxy section (PAC, Clash/Mihomo & Surge rules, first-time host-key trust), and aligned `-J` syntax in §2.
+- **Iteration 3 (next):** **Containers/Sandboxes, Coding Agents & Multi-Node Networking (`docs/guide.md`)** — dedicated container/sandbox recipes (`--foreground`, `--shell`, `TUNN_DATA`, `TUNN_SSH`, `--peer-relay=false`), expanded coding agent & `herdr` section (`ssh tunn.sh skill | sh`, `~/.claude/skills/tunn`, node notes, blast-radius isolation, `herdr` AI Chat/OSC 8), node-to-node workflows, and `:443` firewall traversal (`TUNN_SSH_443`).
+- **Iteration 4:** **Web App (`https://app.tunn.sh`) & Native App (`docs/guide.md` + `README.md`)** — replace `§4 TBD` with real browser web app (`app.tunn.sh` pairing, `/n/<node>`, Files/Changes/Docs drawer, iOS PWA) + native iOS/macOS app capabilities, and update `README.md` highlights & Documentation links to surface all newly documented use cases.
 
 ---
 
 ## Decision Memo
 
-1. **Voice & Tone:** Terminal-native, concise, grounded, zero hype. Show real commands and concrete behavior rather than marketing adjectives. Match the crisp style of `web/site/index.html`.
-2. **Information Architecture Split:**
-   - `README.md` = **Front door** (~100–140 lines, scannable in ~30 seconds): what tunn.sh is, why use it, Quick Start, high-level capabilities, How It Works + trust boundary, link to `docs/guide.md`, License.
-   - `docs/guide.md` = **Handbook & Reference**: step-by-step setup, container/sandbox patterns, daily SSH & browser (`tunn web`) workflows, coding agent integration, room access control, troubleshooting, and compact command/keybinding reference.
-3. **Canonical `-J` Syntax:** Standardize on `ssh -J tunn.sh <node>` in both `README.md` and `docs/guide.md` (matching `internal/mesh/resolve.go`), and document `ssh -J tunn.sh node+<node>` as the escape hatch when local `~/.ssh/config` already defines `Host <node>`.
-4. **Neutral Examples Only:** Use neutral host/node names like `builder` or `workstation-a`. Never include operator-private infrastructure, domains, or personal machine names.
-5. **Prebuilt Client Targets:** Verify against `Makefile` / `Dockerfile` — prebuilt binaries ship for `linux/amd64`, `linux/arm64`, and `darwin/arm64` (no `darwin/amd64`).
+1. **No Wordsmithing ("不要雕花") [2026-12-04 user feedback]:** Every iteration must unlock real, previously undocumented features or end-to-end use cases verified in code. Never burn an iteration on micro-copy tweaks.
+2. **Voice & Tone:** Terminal-native, concise, grounded, zero hype. Show real commands, real workflows, and explicit limits (e.g., loopback-only forwarding, no `-R`, first-time host-key trust for `tunn web`).
+3. **Information Architecture Split:**
+   - `README.md` = **Front door** (~110–140 lines): what tunn.sh is, Quick Start, high-level capabilities, How It Works + trust boundary, links into `docs/guide.md`, License.
+   - `docs/guide.md` = **Task-oriented Handbook**: setup, dev/IDE integration, `tunn web`, browser/phone access (`app.tunn.sh` + native app), containers/sandboxes, coding agents & `herdr`, access control & multi-node networking, troubleshooting.
+4. **Canonical `-J` Syntax:** Standardize on `ssh -J tunn.sh <node>` (with `node+<node>` noted as the local `~/.ssh/config` collision escape hatch).
+5. **Neutral Examples & Prebuilt Targets:** Neutral host names (`builder`, `workstation-a`). Prebuilt binaries target `linux/amd64`, `linux/arm64`, and `darwin/arm64`. Never include internal/hidden plumbing (`_sync`, `_signal`, etc.) or unpublished operator values.
 
 ---
 
 ## Prioritized Backlog
 
-### P0 — Factual Accuracy & First-Impression Gaps
-- [x] **P0-1 (`README.md`)**: Update **How It Works** to reflect relay-first racing, seamless background path upgrades, and session resume (not a static one-shot race), and add prominent links to `docs/guide.md`.
-- [ ] **P0-2 (`docs/guide.md`)**: Replace the literal `TBD — TestFlight link to come.` stub in §4 cleanly.
-- [ ] **P0-3 (`README.md`, `docs/guide.md`)**: Document `tunn web on` / `tunn web off` (`http(s)://<node>.tunn:<port>`). *(README slice done in Iter 1; `docs/guide.md` section pending Iter 2.)*
-- [ ] **P0-4 (`docs/guide.md`)**: Fix §5 coding agent skill docs (`ssh tunn.sh skill | sh`, `~/.claude/skills/tunn` symlink, and scoping agent reach via node-only keys).
+### P0 — Major Uncovered Use Cases
+- [x] **P0-1 (`docs/guide.md`)**: **Dev & IDE integration** — concrete `scp`/`rsync`/`sftp`, `-L` (IPv4/IPv6 `localhost`, loopback-only, no `-R`), `-D` SOCKS5, `ssh -A` agent forwarding, and VS Code Remote-SSH / Cursor / Zed over `tunn.sh+<node>`.
+- [x] **P0-2 (`docs/guide.md`)**: **Local browser proxy (`tunn web on/off`)** — `http(s)://<node>.tunn:<port>` (HTTP/HTTPS/WebSockets), first-time host-key trust (`ssh tunn.sh+<node>`), safe auto-PAC on macOS/GNOME/KDE, and Clash/Mihomo & Surge rules.
+- [ ] **P0-3 (`docs/guide.md`, `README.md`)**: **Browser Web App (`https://app.tunn.sh`) & Native App** — replace `§4 TBD` with real pairing (`[2] devices → a`), `/n/<node>` tabs, Files/Changes/Docs drawer, iOS PWA, and native iOS/macOS app capabilities (`herdr` AI Chat, in-app Browser, Files, App Lock).
+- [ ] **P0-4 (`docs/guide.md`)**: **Containers, Docker & cloud sandboxes** — `--foreground`, `--shell '<cmd>'` / `TUNN_SHELL`, `TUNN_DATA` (persistent `host_ed25519`), `TUNN_SSH`, and `--peer-relay=false` / `TUNN_PEER_RELAY=false`.
 
-### P1 — Developer Workflows & Usability
-- [x] **P1-1 (`README.md`)**: Add grounded "Why tunn.sh" / capability highlights + supported platforms (`linux/amd64`, `linux/arm64`, `darwin/arm64`) + `ssh tunn.sh info` in Quick Start.
-- [ ] **P1-2 (`docs/guide.md`)**: Flesh out §3 with copy-pasteable `scp`, `rsync`, `sftp`, `-L` loopback forwarding (and `-R` disabled note), and `-A` agent forwarding examples.
-- [ ] **P1-3 (`docs/guide.md`)**: Complete `connect` & container/sandbox patterns (`--shell '<cmd>'`, `--foreground`, `--peer-relay=false`, `TUNN_SSH`, detached vs entrypoint).
-- [ ] **P1-4 (`docs/guide.md`)**: Standardize `-J` examples to `ssh -J tunn.sh <node>` (with `node+<node>` noted for local config conflicts) and mention session resume / live upgrade in §2.
-
-### P2 — Reference & Polish
-- [ ] **P2-1 (`docs/guide.md`)**: Add compact Command, TUI Keybinding, and Environment Variable Reference (`status`, `logs`, `disconnect`, `netcheck`, `ping --bw`, `web`, `version`, `TUNN_SSH_443`, etc.).
-- [ ] **P2-2 (`README.md`, `docs/guide.md`)**: Add Table of Contents & bidirectional links, expand troubleshooting (`:443` fallback, `tunn web` PAC conflicts), and run full link/command audit.
+### P1 — Power Workflows & Agent/Mesh Integration
+- [ ] **P1-1 (`docs/guide.md`)**: **Coding agents & `herdr`** — `ssh tunn.sh skill | sh`, `~/.claude/skills/tunn` symlink, TUI node notes for agent routing, bounding agent reach with node-only keys + isolated nodes, and `herdr` vs `tmux`/`zellij` (OSC 8 links, structured tabs, Claude Code / Codex / OpenCode / Pi chat view).
+- [ ] **P1-2 (`docs/guide.md`)**: **Multi-node workflows & restricted networks** — node-to-node `ssh`/`rsync`, `TUNN_SSH_443=auto|always|off` when port `:22` is blocked, `--json` diagnostics, TUI `/` filter, and expanded troubleshooting (`tunn web` 502s, `:443` fallback).
+- [ ] **P1-3 (`README.md`)**: Sync `README.md` **What You Get** and **Documentation** links once `docs/guide.md` covers `app.tunn.sh`, Remote-SSH IDEs, `tunn web`, containers, and coding agents.
 
 ---
 
@@ -80,5 +75,7 @@ explore → prioritize → build → inspect → evaluate → refine
 
 | Iter | Date | Scope | Status | Summary / Evaluation |
 | --- | --- | --- | --- | --- |
-| 0 | 2026-12-04 | Explore & Prioritize | Done | Audited `README.md` & `docs/guide.md` against Go codebase; defined M1, Decision Memo, and P0–P2 backlog. |
-| 1 | 2026-12-04 | `README.md` Overhaul & IA Bridge | Done | Overhauled `README.md` (79 → 125 lines): added `ssh tunn.sh info` to Quick Start, 6-bullet capability highlights (incl. `tunn web`, resume, skill, exact prebuilt targets `linux/amd64`, `linux/arm64`, `darwin/arm64`), accurate relay-first + live-upgrade + resume architecture, and Documentation links to `docs/guide.md`. Verified all 10 links & codebase claims. Next: Iteration 2 (`docs/guide.md` §§1–4). |
+| 0 | 2026-12-04 | Initial Explore & Prioritize | Done | Audited `README.md` & `docs/guide.md` against Go codebase. |
+| 1 | 2026-12-04 | `README.md` Overhaul & IA Bridge | Done | Updated `README.md` (`11aded4`) with highlights, relay-first + resume architecture, and `docs/guide.md` links. User feedback: stop polishing prose ("雕花") and focus on uncovering real, undocumented features & use cases. |
+| 1.5 | 2026-12-04 | Deep Feature & Use-Case Audit | Done | Audited `cmd/`, `internal/`, `web/`, `flutter/`, `docs/dev/`; uncovered `app.tunn.sh`, `tunn web` full workflow, VS Code Remote-SSH/`-A`/`-D`/`-L`, container `TUNN_DATA`/`--shell`/`--foreground`, `herdr` agent chat, `TUNN_SSH_443`. Refocused M1. |
+| 2 | 2026-12-04 | Dev/IDE & `tunn web` Integration | Done | Added concrete `scp`/`rsync`/`sftp`, `-L`/`-D` (with IPv4→IPv6 `localhost`, loopback-only, no-`-R` rules), `ssh -A`, and VS Code Remote-SSH / Cursor / Zed to `docs/guide.md` §3; added dedicated §4 for `tunn web on/off` (`<node>.tunn:<port>`, WebSockets, host-key trust, auto-PAC + Clash/Mihomo/Surge); added `*.tunn` troubleshooting row and synced `README.md` links. Next: Iteration 3 (Containers/Sandboxes, Coding Agents & `herdr`, Multi-Node/`:443`). |
