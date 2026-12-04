@@ -1019,6 +1019,68 @@ func TestResolveAntigravityUnique(t *testing.T) {
 	}
 }
 
+// TestResolveAntigravityIgnoresCascadeChildren: Antigravity records a
+// conversation TREE — the pane's own session is the ROOT row and every
+// subagent it launches is a child row (parent_conversation_id set) that
+// inherits the same workspace_uris. The reported live shape is one root plus
+// several children, all exact-workspace matches and all newer than the pane:
+// the children are that session's OWN subagent runs, never the session, so the
+// resolver binds the root instead of tying on the whole set.
+func TestResolveAntigravityIgnoresCascadeChildren(t *testing.T) {
+	home := t.TempDir()
+	writeFile(t, filepath.Join(agyRoot(home), "conversation_summaries.db"), "")
+	root := "302a389d-2175-4449-b655-ba01f1aa9960"
+	children := []string{
+		"003a9793-1ffb-41c0-9449-718c53c8b8ba",
+		"ccdb4771-26f1-47ba-a65c-a2dee047136a",
+		"d1f06e2c-fb98-4689-ba9a-581fef7436e3",
+		"0ef06fc8-3b36-45e6-b91b-6a1b08f7a0e3",
+	}
+	for _, id := range append([]string{root}, children...) {
+		writeFile(t, filepath.Join(agyRoot(home), "brain", id, ".system_generated", "logs", "transcript.jsonl"), string(agyFixture(t)))
+	}
+	// Every row carries the workspace CHAIN the pane was handed; the cwd is the
+	// exact last element, so all five are exact matches.
+	ws := `[\"file:///Users/meng/Projects\",\"file:///Users/meng/Projects/tunn.sh\"]`
+	var b strings.Builder
+	b.WriteString(`[`)
+	first := true
+	add := func(id, parent, mod string) {
+		if !first {
+			b.WriteString(",")
+		}
+		first = false
+		b.WriteString(`{"conversation_id":"` + id + `","last_modified_time":"` + mod + `",` +
+			`"workspace_uris":"` + ws + `","parent_conversation_id":"` + parent + `"}`)
+	}
+	// Newest first, as the index returns them: four children, then the root.
+	add(children[0], root, "2026-01-02 03:04:20+00:00")
+	add(children[1], root, "2026-01-02 03:04:19+00:00")
+	add(children[2], root, "2026-01-02 03:04:18+00:00")
+	add(children[3], root, "2026-01-02 03:04:17+00:00")
+	add(root, "", "2026-01-02 03:04:10+00:00")
+	b.WriteString(`]`)
+	rows := b.String()
+	withRunConv(t, func(context.Context, string, ...string) ([]byte, error) { return []byte(rows), nil })
+	start := int64(1767323000) // before every row
+	tr, out := resolveAntigravity(context.Background(), home, paneProc{pid: 7, cwd: "/Users/meng/Projects/tunn.sh", start: start})
+	if out != resolveFound || tr.sessionID != root {
+		t.Fatalf("resolveAntigravity(root + 4 children) = %+v, out %v; want the root %s", tr, out, root)
+	}
+	want := filepath.Join(agyRoot(home), "brain", root, ".system_generated", "logs", "transcript.jsonl")
+	if tr.path != want {
+		t.Fatalf("transcript path = %q, want the root's %q", tr.path, want)
+	}
+	if tr.harness != harnessAntigravity {
+		t.Fatalf("harness = %q, want %q", tr.harness, harnessAntigravity)
+	}
+	for _, id := range children {
+		if tr.sessionID == id {
+			t.Fatalf("resolved to child %s; a cascade child is never the session", id)
+		}
+	}
+}
+
 // TestResolveAntigravityAmbiguousAndStale: two rows that match one cwd are
 // ambiguity (pending, never a guess), and a row older than the pane process is
 // not a candidate at all.
