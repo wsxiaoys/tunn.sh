@@ -4,6 +4,7 @@ import (
 	"context"
 	"crypto/ed25519"
 	"crypto/tls"
+	"errors"
 	"io"
 	"net"
 	"strings"
@@ -301,4 +302,126 @@ func TestDialRelayShutdownAbortsInFlight(t *testing.T) {
 	case <-time.After(relayCancelWait):
 		t.Fatal("dialRelay did not abort on shutdown promptly (blocked past relayCancelWait, would leak for relayDialTimeout)")
 	}
+}
+
+// TestDialRelayAbortsFallbackConnOnCancel pins the connection a cancelled relay
+// dial closes on the 0-RTT fallback path. openRelayLeg arms the cancel-abort
+// per-connection: the pre-0-RTT conn before the first open, and the
+// NextConnection fallback conn before the retry. This drives a REAL fallback —
+// a rotated-away session ticket makes R reject the 0-RTT attempt, so
+// OpenStreamSync reports quic.Err0RTTRejected — and asserts that the live abort
+// is armed on the conn the leg runs on and that a cancellation closes exactly
+// that conn. A fix that merely captures the first conn by value (silencing the
+// race detector without re-arming the fallback) cannot satisfy the "live abort"
+// assertion: it would arm the conn the leg has left.
+func TestDialRelayAbortsFallbackConnOnCancel(t *testing.T) {
+	srv := newInnerServer(hostKey(t), "")
+	const d = 60 * time.Millisecond
+	dl := startDirectOn(t, srv, newDelayConn(loopbackPacketConn(t), d))
+	for _, tok := range []string{"fb-a", "fb-b"} {
+		if r := punch(t, srv, proto.PunchReq{Token: tok}); !r.OK {
+			t.Fatalf("punch refused: %+v", r)
+		}
+	}
+
+	pc := newDelayConn(loopbackPacketConn(t), d)
+	tr := &quic.Transport{Conn: pc}
+	t.Cleanup(func() { _ = tr.Close(); _ = pc.Close() })
+	addr := &net.UDPAddr{IP: net.IPv4(127, 0, 0, 1), Port: dl.port}
+	cache := &constSessionCache{}
+
+	// Warm a session ticket under token "fb-a", then rotate the relay's ticket
+	// key: the cached ticket is now stale, so R rejects the 0-RTT attempt.
+	warmTicket(t, tr, addr, srv, "fb-a", cache)
+	dl.rotateTicketKey()
+
+	earlyTLS := clientTLS3(t, srv.hostPriv, "fb-b", 0)
+	earlyTLS.ClientSessionCache = cache
+	ctx, cancel := context.WithTimeout(context.Background(), 15*time.Second)
+	defer cancel()
+	conn, err := tr.DialEarly(ctx, addr, earlyTLS, &quic.Config{})
+	if err != nil {
+		t.Fatalf("0-RTT dial: %v", err)
+	}
+	t.Cleanup(func() { _ = conn.CloseWithError(0, "") })
+
+	// Wait for the rejection to land: quic-go closes the stream map with
+	// quic.Err0RTTRejected and keeps it reset until NextConnection, so
+	// openRelayLeg's first OpenStreamSync reports it — a deterministic entry
+	// into the fallback branch. Polling the same call the production code makes
+	// keeps the trigger faithful; opening in the 0-RTT window instead would
+	// take the non-fallback path.
+	deadline := time.Now().Add(relayTestTimeout)
+	for {
+		sctx, scancel := context.WithTimeout(ctx, 200*time.Millisecond)
+		st, oerr := conn.OpenStreamSync(sctx)
+		scancel()
+		if st != nil {
+			_ = st.Close()
+		}
+		if errors.Is(oerr, quic.Err0RTTRejected) {
+			break
+		}
+		if time.Now().After(deadline) {
+			t.Fatal("the relay never rejected the 0-RTT attempt (ticket not stale?)")
+		}
+		time.Sleep(5 * time.Millisecond)
+	}
+
+	// Observe the abort registrations: every conn openRelayLeg arms, in order,
+	// and whether its stop was invoked.
+	type armRecord struct {
+		conn    *quic.Conn
+		stopped bool
+	}
+	var mu sync.Mutex
+	var records []*armRecord
+	arm := func(c *quic.Conn) func() bool {
+		stop := context.AfterFunc(ctx, func() { _ = c.CloseWithError(0, "") })
+		rec := &armRecord{conn: c}
+		mu.Lock()
+		records = append(records, rec)
+		mu.Unlock()
+		return func() bool {
+			mu.Lock()
+			rec.stopped = true
+			mu.Unlock()
+			return stop()
+		}
+	}
+
+	st, used, stopCancel, err := dl.openRelayLeg(ctx, conn, arm)
+	if err != nil {
+		t.Fatalf("openRelayLeg on the fallback path: %v", err)
+	}
+	if st == nil {
+		t.Fatal("openRelayLeg returned no stream on the fallback path")
+	}
+	defer func() { _ = st.Close() }()
+
+	mu.Lock()
+	got := append([]*armRecord(nil), records...)
+	mu.Unlock()
+	if len(got) != 2 {
+		t.Fatalf("openRelayLeg armed %d conns; want 2 (the pre-0-RTT conn, then the NextConnection fallback conn)", len(got))
+	}
+	if !got[0].stopped {
+		t.Fatal("the pre-0-RTT conn's abort was not stopped on the fallback: a cancellation would still close the conn the leg left")
+	}
+	// The live abort must be armed on the conn the leg runs on. On quic-go
+	// v0.66.0 NextConnection hands back the same *quic.Conn, so got[0].conn and
+	// got[1].conn are the same object here; this assertion is the invariant
+	// that survives a version which returns a distinct fallback handle.
+	if got[1].conn != used {
+		t.Fatal("the live abort is armed on a conn different from the one the leg runs on")
+	}
+
+	// A cancellation must close the conn the leg ended on.
+	cancel()
+	select {
+	case <-used.Context().Done():
+	case <-time.After(relayCancelWait):
+		t.Fatal("cancelling the dial did not close the fallback conn the leg runs on")
+	}
+	stopCancel()
 }
