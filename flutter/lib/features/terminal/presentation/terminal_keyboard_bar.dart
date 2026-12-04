@@ -63,16 +63,19 @@ class _TerminalKeyboardBarState extends State<TerminalKeyboardBar> {
   bool _expanded = false;
 
   /// Set when the user taps "Standard keys" on the blocked quick-reply keypad;
-  /// resets as soon as the agent leaves the blocked state (or the controller
-  /// changes) so the next prompt auto-opens the keypad again.
+  /// resets as soon as the agent leaves the blocked state, the active tab
+  /// changes, or the controller changes so the next prompt auto-opens the
+  /// keypad again.
   bool _dismissedBlockedKeypad = false;
   bool _wasBlocked = false;
+  String? _lastTabId;
   late Listenable _listenable;
 
   @override
   void initState() {
     super.initState();
     _wasBlocked = widget.controller.conversationStatus?.isBlocked ?? false;
+    _lastTabId = widget.controller.activeTab?.id;
     widget.controller.addListener(_handleControllerChanged);
     _listenable = Listenable.merge([
       widget.controller,
@@ -88,6 +91,7 @@ class _TerminalKeyboardBarState extends State<TerminalKeyboardBar> {
       widget.controller.addListener(_handleControllerChanged);
       _dismissedBlockedKeypad = false;
       _wasBlocked = widget.controller.conversationStatus?.isBlocked ?? false;
+      _lastTabId = widget.controller.activeTab?.id;
       _listenable = Listenable.merge([
         widget.controller,
         widget.controller.keyboard,
@@ -103,10 +107,12 @@ class _TerminalKeyboardBarState extends State<TerminalKeyboardBar> {
 
   void _handleControllerChanged() {
     final isBlocked = controller.conversationStatus?.isBlocked ?? false;
-    if (_wasBlocked && !isBlocked) {
+    final tabId = controller.activeTab?.id;
+    if ((_wasBlocked && !isBlocked) || tabId != _lastTabId) {
       _dismissedBlockedKeypad = false;
     }
     _wasBlocked = isBlocked;
+    _lastTabId = tabId;
   }
 
   TerminalSessionController get controller => widget.controller;

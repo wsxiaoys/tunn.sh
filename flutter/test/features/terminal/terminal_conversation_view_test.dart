@@ -1696,6 +1696,67 @@ void main() {
       );
       await finish(tester, workspace);
     });
+
+    testWidgets(
+      'switching to a blocked agent tab directly in Terminal view shows the blocked keypad and restores input line on unblock',
+      (tester) async {
+        final session = _ChatSession()
+          ..tabs = const [
+            TerminalTab(id: 'a', title: 'shell', active: true),
+            TerminalTab(
+              id: 'b',
+              title: 'agy',
+              harness: 'antigravity',
+              status: _blocked,
+            ),
+          ];
+        final (workspace, controller) = await pumpPage(tester, session);
+
+        // Start in Terminal view on an unblocked tab: Input line is active and
+        // the blocked keypad is not shown.
+        expect(controller.isChatView, isFalse);
+        expect(find.byKey(keyboardBarBlockedKeypadKey), findsNothing);
+        expect(find.byType(TextField), findsOneWidget);
+
+        // Switch directly to the blocked tab in Terminal view (not via Chat's
+        // Reply button): Input line yields to the 12345 blocked keypad.
+        session.tabs = const [
+          TerminalTab(id: 'a', title: 'shell'),
+          TerminalTab(
+            id: 'b',
+            title: 'agy',
+            active: true,
+            harness: 'antigravity',
+            status: _blocked,
+          ),
+        ];
+        await controller.selectTab('b');
+        await tester.pump();
+        await tester.pump();
+
+        expect(controller.isChatView, isFalse);
+        expect(find.byKey(keyboardBarBlockedKeypadKey), findsOneWidget);
+        expect(find.byType(TextField), findsNothing);
+
+        // Once the agent unblocks, Input line mode automatically returns.
+        session.tabs = const [
+          TerminalTab(id: 'a', title: 'shell'),
+          TerminalTab(
+            id: 'b',
+            title: 'agy',
+            active: true,
+            harness: 'antigravity',
+            status: AgentStatus(state: AgentState.working),
+          ),
+        ];
+        await tester.pump(const Duration(seconds: 3));
+        await tester.pump();
+
+        expect(find.byKey(keyboardBarBlockedKeypadKey), findsNothing);
+        expect(find.byType(TextField), findsOneWidget);
+        await finish(tester, workspace);
+      },
+    );
   });
 
   group('conversation cache', () {

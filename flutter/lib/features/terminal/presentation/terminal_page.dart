@@ -68,10 +68,12 @@ class _TerminalPageState extends State<TerminalPage> {
   // so opening a terminal never pops the keyboard; the Compose key and the
   // header toggle switch to Direct keyboard mode.
   bool _inputLineMode = true;
-  // Set when jumping from Chat view into a blocked terminal temporarily hides
-  // Input line mode so the 2-row blocked keypad is immediately visible; once
-  // the session returns to Chat view, Input line mode is restored.
-  bool _restoreInputLineOnChatReturn = false;
+  // Set when the user explicitly toggles Input line mode back ON while viewing
+  // a blocked agent; resets as soon as the agent unblocks or the focused
+  // session/tab changes, so any blocked agent automatically yields the bottom
+  // bar to the 2-row quick-reply keypad.
+  bool _allowInputLineWhileBlocked = false;
+  String? _blockedScopeKey;
   // The current UNSENT compose draft, preserved across close so closing the
   // input line cannot lose it.
   String _composeDraft = '';
@@ -108,13 +110,27 @@ class _TerminalPageState extends State<TerminalPage> {
     widget.workspace.setDefaultView(widget.themeController.defaultView);
   }
 
+  String _scopeKeyOf(TerminalSessionController session) =>
+      '${session.host.id}:${session.activeTab?.id ?? ''}';
+
+  bool _effectiveInputLineMode(TerminalSessionController? session) {
+    if (!_inputLineMode) {
+      return false;
+    }
+    final blocked = session?.conversationStatus?.isBlocked ?? false;
+    return !blocked || _allowInputLineWhileBlocked;
+  }
+
   void _handleWorkspaceChanged() {
     final active = widget.workspace.activeSession;
     if (active == null) return;
-    if (active.isChatView && _restoreInputLineOnChatReturn) {
+    final blocked = active.conversationStatus?.isBlocked ?? false;
+    final scopeKey = _scopeKeyOf(active);
+    if (_allowInputLineWhileBlocked &&
+        (!blocked || scopeKey != _blockedScopeKey)) {
       setState(() {
-        _inputLineMode = true;
-        _restoreInputLineOnChatReturn = false;
+        _allowInputLineWhileBlocked = false;
+        _blockedScopeKey = null;
       });
     }
     if (active == _focusedSession) return;
@@ -131,10 +147,13 @@ class _TerminalPageState extends State<TerminalPage> {
     );
   }
 
-  /// Focuses the terminal only in Direct keyboard mode; in Input line mode the
-  /// soft keyboard stays hidden so the terminal is fully visible.
+  /// Focuses the terminal only in Direct keyboard mode; in Input line mode (or
+  /// while a blocked agent owns the quick-reply keypad) the soft keyboard stays
+  /// hidden so the terminal is fully visible.
   void _focusTerminalIfDirect() {
-    if (!_inputLineMode) {
+    final active = widget.workspace.activeSession;
+    if (!_effectiveInputLineMode(active) &&
+        !(active?.conversationStatus?.isBlocked ?? false)) {
       _focusNode.requestFocus();
     }
   }
@@ -203,12 +222,22 @@ class _TerminalPageState extends State<TerminalPage> {
   /// deliberately does not focus the terminal, so the keyboard stays down until
   /// the user taps the terminal.
   void _handleKeyboardComposeToggle() {
-    _restoreInputLineOnChatReturn = false;
-    widget.workspace.activeSession?.cancelReturnToChat();
-    if (_inputLineMode) {
-      setState(() => _inputLineMode = false);
+    final active = widget.workspace.activeSession;
+    active?.cancelReturnToChat();
+    final blocked = active?.conversationStatus?.isBlocked ?? false;
+    if (_effectiveInputLineMode(active)) {
+      setState(() {
+        _inputLineMode = false;
+        _allowInputLineWhileBlocked = false;
+        _blockedScopeKey = null;
+      });
     } else {
-      setState(() => _inputLineMode = true);
+      setState(() {
+        _inputLineMode = true;
+        _allowInputLineWhileBlocked = blocked;
+        _blockedScopeKey =
+            blocked && active != null ? _scopeKeyOf(active) : null;
+      });
       _dismissKeyboard();
     }
   }
@@ -309,17 +338,22 @@ class _TerminalPageState extends State<TerminalPage> {
     _dismissKeyboard();
     if (session.isChatView) {
       session.cancelReturnToChat();
-      _restoreInputLineOnChatReturn = false;
+      if (_allowInputLineWhileBlocked) {
+        setState(() {
+          _allowInputLineWhileBlocked = false;
+          _blockedScopeKey = null;
+        });
+      }
       session.closeChatView();
       _focusTerminalIfDirect();
       WidgetsBinding.instance.addPostFrameCallback(
         (_) => _scrollTerminalToBottom(),
       );
     } else {
-      if (_restoreInputLineOnChatReturn) {
+      if (_allowInputLineWhileBlocked) {
         setState(() {
-          _inputLineMode = true;
-          _restoreInputLineOnChatReturn = false;
+          _allowInputLineWhileBlocked = false;
+          _blockedScopeKey = null;
         });
       }
       session.openChatView();
@@ -329,10 +363,10 @@ class _TerminalPageState extends State<TerminalPage> {
   void _openTerminalFromChat(TerminalSessionController session) {
     _dismissKeyboard();
     final blocked = session.conversationStatus?.isBlocked ?? false;
-    if (blocked && _inputLineMode) {
+    if (_allowInputLineWhileBlocked) {
       setState(() {
-        _inputLineMode = false;
-        _restoreInputLineOnChatReturn = true;
+        _allowInputLineWhileBlocked = false;
+        _blockedScopeKey = null;
       });
     }
     session.closeChatView(returnOnUnblock: blocked);
@@ -364,6 +398,7 @@ class _TerminalPageState extends State<TerminalPage> {
     AppPalette palette,
     Brightness brightness,
     bool keyboardUp,
+    bool inputLineActive,
   ) {
     return [
       Expanded(
@@ -395,8 +430,8 @@ class _TerminalPageState extends State<TerminalPage> {
                     widget.themeController.terminalMouseInput,
                 focusNode: _focusNode,
                 scrollController: _terminalScrollController,
-                readOnly: _inputLineMode,
-                onTapTerminal: _inputLineMode
+                readOnly: inputLineActive,
+                onTapTerminal: inputLineActive
                     ? _dismissKeyboard
                     : null,
                 onTapUrl: widget.onOpenBrowserUrl == null
@@ -452,7 +487,7 @@ class _TerminalPageState extends State<TerminalPage> {
           ],
         ),
       ),
-      if (_inputLineMode)
+      if (inputLineActive)
         _ComposeInputBar(
           palette: palette,
           brightness: brightness,
@@ -490,7 +525,7 @@ class _TerminalPageState extends State<TerminalPage> {
         palette: palette,
         brightness: brightness,
         rows: widget.themeController.terminalKeyboardRows,
-        inputLineActive: _inputLineMode,
+        inputLineActive: inputLineActive,
         keyboardUp: keyboardUp,
         onOpenTabs: () => unawaited(_openTabSelector(activeSession)),
         onDismissKeyboard: _dismissKeyboard,
@@ -526,6 +561,7 @@ class _TerminalPageState extends State<TerminalPage> {
                 );
               }
 
+              final inputLineActive = _effectiveInputLineMode(activeSession);
               return SafeArea(
                 child: Column(
                   children: [
@@ -538,7 +574,7 @@ class _TerminalPageState extends State<TerminalPage> {
                           unawaited(_openFilesPanel(activeSession)),
                       onOpenTabs: () =>
                           unawaited(_openTabSelector(activeSession)),
-                      inputLineActive: _inputLineMode,
+                      inputLineActive: inputLineActive,
                       onToggleKeyboardCompose: chatView
                           ? null
                           : _handleKeyboardComposeToggle,
@@ -561,6 +597,7 @@ class _TerminalPageState extends State<TerminalPage> {
                                   palette,
                                   brightness,
                                   keyboardUp,
+                                  inputLineActive,
                                 ),
                               ),
                             ),
