@@ -85,10 +85,10 @@ func GroupCode(code string) string {
 	return code[:5] + "-" + code[5:]
 }
 
-// Errors returned to a claiming browser or machine.
+// Errors returned to a claiming app or machine.
 var (
 	ErrInvalid  = errors.New("this pairing link is invalid, expired or already used; ask for a new one")
-	ErrDenied   = errors.New("this browser was not approved")
+	ErrDenied   = errors.New("this device was not approved")
 	ErrCanceled = errors.New("the pairing dialog was closed")
 )
 

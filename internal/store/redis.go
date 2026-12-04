@@ -456,7 +456,7 @@ func (s *Redis) AddDevice(roomID, keyLine, label string) (Member, error) {
 	}
 	base := NormalizeName(label)
 	if base == "" {
-		base = "browser"
+		base = "app"
 	}
 	ctx, cancel := redisCtx()
 	defer cancel()
