@@ -56,10 +56,12 @@ const agySummariesSQL = "SELECT conversation_id, last_modified_time, workspace_u
 //
 // Proof order (strongest first):
 //  1. Explicit CLI flag (--conversation / --resume / -r).
-//  2. Open file descriptors of the agy process itself: each running agy opens
-//     its active `conversations/<id>.db` (plus -wal/-shm) and `brain/<id>`
-//     directories, which binds a pane 1-to-1 even when several agy panes share
-//     the same workspace.
+//  2. Open file descriptors of the agy process itself:
+//     a. `presence/<id>.lock`: held exclusively for the pane's active
+//        conversation even when idle (after `conversations/<id>.db` closes) and
+//        updated when the pane switches conversations.
+//     b. `conversations/<id>.db` (plus -wal/-shm): active SQLite handle.
+//     c. `brain/<id>` directories: fallback when neither lock nor db is open.
 //  3. Fallback to conversation_summaries.db: a single root row whose workspace
 //     holds the pane's cwd and whose last write is not older than the pane.
 func resolveAntigravity(ctx context.Context, home string, p paneProc) (transcript, resolveOutcome) {
@@ -78,7 +80,11 @@ func resolveAntigravity(ctx context.Context, home string, p paneProc) (transcrip
 		if !fileExists(db) {
 			return nil
 		}
-		out, err := convRun(ctx, "sqlite3", "-readonly", "-json", "-cmd", ".timeout 1000", db, agySummariesSQL)
+		// conversation_summaries.db uses WAL mode. Opening a WAL database with
+		// sqlite3 -readonly fails with SQLITE_CANTOPEN (14) whenever no -shm
+		// file exists on disk (e.g. after agy checkpoints on idle); use
+		// PRAGMA query_only = ON instead so reads never mutate the database.
+		out, err := convRun(ctx, "sqlite3", "-json", "-cmd", ".timeout 1000", "-cmd", "PRAGMA query_only = ON;", db, agySummariesSQL)
 		if err != nil {
 			return nil
 		}
@@ -86,13 +92,18 @@ func resolveAntigravity(ctx context.Context, home string, p paneProc) (transcrip
 		return summaryOut
 	}
 	if p.pid > 0 {
-		dbIDs, brainIDs := agyOpenConversationIDs(root, convOpenFiles(ctx, p.pid))
-		if id := agyPickOpenID(dbIDs, true, loadSummaries); id != "" {
+		lockIDs, dbIDs, brainIDs := agyOpenConversationIDs(root, convOpenFiles(ctx, p.pid))
+		if id := agyPickOpenID(lockIDs, true, loadSummaries); id != "" {
 			return agyBind(root, id)
 		}
-		if len(dbIDs) == 0 {
-			if id := agyPickOpenID(brainIDs, false, loadSummaries); id != "" {
+		if len(lockIDs) == 0 {
+			if id := agyPickOpenID(dbIDs, true, loadSummaries); id != "" {
 				return agyBind(root, id)
+			}
+			if len(dbIDs) == 0 {
+				if id := agyPickOpenID(brainIDs, false, loadSummaries); id != "" {
+					return agyBind(root, id)
+				}
 			}
 		}
 	}
@@ -117,22 +128,32 @@ func agyBind(root, id string) (transcript, resolveOutcome) {
 }
 
 // agyOpenConversationIDs extracts the conversation ids an agy process holds
-// open: `conversations/<id>.db` (including -wal/-shm) in dbIDs, and
-// `brain/<id>` directories/files in brainIDs.
-func agyOpenConversationIDs(root string, paths []string) (dbIDs, brainIDs []string) {
+// open: `presence/<id>.lock` in lockIDs, `conversations/<id>.db` (including
+// -wal/-shm) in dbIDs, and `brain/<id>` directories/files in brainIDs.
+func agyOpenConversationIDs(root string, paths []string) (lockIDs, dbIDs, brainIDs []string) {
 	if len(paths) == 0 {
-		return nil, nil
+		return nil, nil, nil
 	}
 	roots := []string{filepath.Clean(root)}
 	if resolved, err := filepath.EvalSymlinks(root); err == nil && resolved != roots[0] {
 		roots = append(roots, resolved)
 	}
+	seenLock := map[string]bool{}
 	seenDB := map[string]bool{}
 	seenBrain := map[string]bool{}
 	for _, path := range paths {
 		clean := filepath.Clean(path)
 		for _, r := range roots {
 			if rel, ok := strings.CutPrefix(clean, r+string(filepath.Separator)); ok {
+				if rest, ok := strings.CutPrefix(rel, "presence"+string(filepath.Separator)); ok {
+					if !strings.ContainsRune(rest, filepath.Separator) {
+						if id, ok := strings.CutSuffix(rest, ".lock"); ok && id != "" && !seenLock[id] {
+							seenLock[id] = true
+							lockIDs = append(lockIDs, id)
+						}
+					}
+					break
+				}
 				if rest, ok := strings.CutPrefix(rel, "conversations"+string(filepath.Separator)); ok {
 					if !strings.ContainsRune(rest, filepath.Separator) {
 						if id := agyDBNameID(rest); id != "" && !seenDB[id] {
@@ -156,7 +177,7 @@ func agyOpenConversationIDs(root string, paths []string) (dbIDs, brainIDs []stri
 			}
 		}
 	}
-	return dbIDs, brainIDs
+	return lockIDs, dbIDs, brainIDs
 }
 
 // agyDBNameID strips SQLite's .db / .db-wal / .db-shm suffixes from a file

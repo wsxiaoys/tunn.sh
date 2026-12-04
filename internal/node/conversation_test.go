@@ -1479,3 +1479,87 @@ func TestAgyTranscriptPrefersFull(t *testing.T) {
 		t.Fatalf("both present: agyTranscript = %q, want %q", got, full)
 	}
 }
+
+// TestResolveAntigravityPresenceLock: an idle agy process closes
+// conversations/<id>.db and can keep several older brain/<id> directories open
+// across conversation switches and subagents, while holding a single
+// presence/<id>.lock for its active conversation. That lock binds 1-to-1
+// without querying sqlite3 and takes precedence over stale db handles.
+func TestResolveAntigravityPresenceLock(t *testing.T) {
+	home := t.TempDir()
+	root := agyRoot(home)
+	active := "conv-active"
+	older := "conv-older-root"
+	child := "conv-subagent"
+	trActive := writeFile(t, filepath.Join(root, "brain", active, ".system_generated", "logs", "transcript.jsonl"), string(agyFixture(t)))
+	writeFile(t, filepath.Join(root, "brain", older, ".system_generated", "logs", "transcript.jsonl"), string(agyFixture(t)))
+	writeFile(t, filepath.Join(root, "brain", child, ".system_generated", "logs", "transcript.jsonl"), string(agyFixture(t)))
+
+	withRunConv(t, func(context.Context, string, ...string) ([]byte, error) {
+		t.Fatal("sqlite3 should not run when a single presence/<id>.lock is open")
+		return nil, nil
+	})
+
+	// Idle agy: no conversations/*.db, multiple brain/ dirs, one presence/*.lock.
+	withOpenFiles(t, func(context.Context, int) []string {
+		return []string{
+			filepath.Join(root, "conversation_summaries.db"),
+			filepath.Join(root, "presence", active+".lock"),
+			filepath.Join(root, "brain", older),
+			filepath.Join(root, "brain", active),
+			filepath.Join(root, "brain", child, ".system_generated"),
+		}
+	})
+	tr, out := resolveAntigravity(context.Background(), home, paneProc{pid: 401, cwd: "/opt/data/tunn.sh"})
+	if out != resolveFound || tr.path != trActive || tr.sessionID != active {
+		t.Fatalf("idle presence lock = %+v out=%v, want %s", tr, out, active)
+	}
+
+	// Presence lock takes precedence over a stale conversations/<older>.db.
+	withOpenFiles(t, func(context.Context, int) []string {
+		return []string{
+			filepath.Join(root, "presence", active+".lock"),
+			filepath.Join(root, "conversations", older+".db"),
+			filepath.Join(root, "brain", older),
+			filepath.Join(root, "brain", active),
+		}
+	})
+	tr, out = resolveAntigravity(context.Background(), home, paneProc{pid: 402, cwd: "/opt/data/tunn.sh"})
+	if out != resolveFound || tr.path != trActive || tr.sessionID != active {
+		t.Fatalf("presence lock over stale db = %+v out=%v, want %s", tr, out, active)
+	}
+}
+
+// TestResolveAntigravitySummariesWAL: conversation_summaries.db uses SQLite WAL
+// mode. After agy checkpoints and removes -wal/-shm, sqlite3 -readonly fails
+// with SQLITE_CANTOPEN (14); PRAGMA query_only = ON reads it cleanly.
+func TestResolveAntigravitySummariesWAL(t *testing.T) {
+	if _, err := exec.LookPath("sqlite3"); err != nil {
+		t.Skip("sqlite3 not in PATH")
+	}
+	home := t.TempDir()
+	root := agyRoot(home)
+	id := "conv-wal-1"
+	tr0 := writeFile(t, filepath.Join(root, "brain", id, ".system_generated", "logs", "transcript.jsonl"), string(agyFixture(t)))
+	db := filepath.Join(root, "conversation_summaries.db")
+	sql := `PRAGMA journal_mode=WAL;
+CREATE TABLE conversation_summaries (
+  conversation_id TEXT,
+  last_modified_time TEXT,
+  workspace_uris TEXT,
+  parent_conversation_id TEXT
+);
+INSERT INTO conversation_summaries VALUES ('` + id + `', '2026-01-02 03:04:10+00:00', '["file:///opt/data/tunn.sh"]', '');`
+	if out, err := exec.Command("sqlite3", db, sql).CombinedOutput(); err != nil {
+		t.Fatalf("seed WAL db: %v: %s", err, out)
+	}
+	// Ensure no -wal/-shm sidecars remain, matching an idle checkpointed DB.
+	_ = os.Remove(db + "-wal")
+	_ = os.Remove(db + "-shm")
+
+	withOpenFiles(t, func(context.Context, int) []string { return nil })
+	tr, out := resolveAntigravity(context.Background(), home, paneProc{pid: 501, cwd: "/opt/data/tunn.sh"})
+	if out != resolveFound || tr.path != tr0 || tr.sessionID != id {
+		t.Fatalf("WAL summaries resolve = %+v out=%v, want %s", tr, out, id)
+	}
+}
