@@ -1,7 +1,6 @@
 import { useCallback, useEffect, useLayoutEffect, useRef, useState } from "preact/hooks";
 import { checkPin, type Device, repin } from "../crypto/device";
 import { dbg } from "../debug";
-import { TOUCH, useMedia, useVisualViewport } from "../media";
 import { getMux, type Mux, releaseMux } from "../net/mux";
 import { TermSession, type SysStats } from "../net/relay";
 import { Sftp } from "../net/sftp";
@@ -10,13 +9,11 @@ import { saveUpload, sweepUploads, uploadsRoot } from "../net/uploads";
 import type { Msg, Node } from "../proto/webproto";
 import { navigate, onLinkClick } from "../router";
 import { muxer } from "../shell";
-import { type Key, type Latches, latchedMods, NO_LATCHES, nextLatch, releaseOnce } from "../term/keys";
-import { clampFont, createTerminal, type Terminal as Widget } from "../term/terminal";
+import { createTerminal, type Terminal as Widget } from "../term/terminal";
 import { toggleTheme, useTheme } from "../theme";
 import { Files, debugCaches, lastCwd, prefetchRepo } from "./Files";
 import { gitCmd } from "./changes";
 import { Icon } from "./icons";
-import { KeyBar } from "./KeyBar";
 
 type Status =
   | "starting" // widget loading
@@ -32,11 +29,8 @@ type Status =
   | "pin"; // host key changed: ask
 
 const enc = new TextEncoder();
-const FONT_KEY = "tunn.font";
-const LINE_KEY = "tunn.line";
 /** A path as one shell word: as is when safe, else single-quoted. */
 const shellWord = (p: string) => (/^[\w@%+=:,./-]+$/.test(p) ? p : `'${p.replace(/'/g, `'\\''`)}'`);
-const storedFont = () => Number(localStorage.getItem(FONT_KEY)) || 0;
 const dim = (s: string) => enc.encode(`\r\n\x1b[2m${s}\x1b[0m\r\n`);
 
 /** One node, full screen: a single end-to-end terminal. */
@@ -59,28 +53,12 @@ export function Terminal(p: { name: string; room: Msg; device: Device; relay: st
   const statusRef = useRef(status);
   statusRef.current = status;
 
-  // Touch screens: a header, on-screen keys, an optional input line.
-  const touch = useMedia(TOUCH);
-  const touchRef = useRef(touch);
-  touchRef.current = touch;
   const page = useRef<HTMLDivElement>(null);
-  useVisualViewport(page, touch);
-  const [latches, setLatches] = useState<Latches>(NO_LATCHES);
-  const latchRef = useRef(latches);
-  latchRef.current = latches;
-  const [more, setMore] = useState(false);
-  const [line, setLine] = useState(() => localStorage.getItem(LINE_KEY) === "1");
-  const [draft, setDraft] = useState("");
-  const lineEl = useRef<HTMLTextAreaElement>(null);
-  const [keyboard, setKeyboard] = useState(false); // a text field on this page has the focus
   const [note, setNote] = useState("");
   const [uploading, setUploading] = useState(false);
   const [dropping, setDropping] = useState(false);
-  const picker = useRef<HTMLInputElement>(null);
   const [browsing, setBrowsing] = useState(false);
   const [startCwd, setStartCwd] = useState("");
-  const [menu, setMenu] = useState(false);
-  const [fontPx, setFontPx] = useState(0);
   const [dir, setDir] = useState(""); // the shell's folder, for the status bar
   const [branch, setBranch] = useState(""); // git branch under it
   const [stats, setStats] = useState<SysStats | null>(null); // cpu/mem/disk sample
@@ -194,8 +172,7 @@ export function Terminal(p: { name: string; room: Msg; device: Device; relay: st
       onReady: () => {
         retry.current = 0;
         setStatus("open");
-        // On a phone, focusing would throw the keyboard over the screen unasked.
-        if (!touchRef.current) t.focus();
+        t.focus();
         dbg("ready", `node=${!!node()?.host_key}`, `live=${liveCwd.current}`);
         // A shell that doesn't report OSC 7 still has a folder to warm.
         const at = liveCwd.current;
@@ -259,16 +236,9 @@ export function Terminal(p: { name: string; room: Msg; device: Device; relay: st
         setWhere(path);
         scheduleWarm(path);
       },
-      mods: () => latchedMods(latchRef.current),
-      onModsUsed: () => setLatches(releaseOnce),
-      onPinch: (px) => localStorage.setItem(FONT_KEY, String(px)),
-      fontSize: storedFont() || (touchRef.current ? 13 : 0),
     }).then((t) => {
       if (!alive) return t.dispose();
       widget.current = t;
-      // wterm focuses itself on init. A phone raises no keyboard for that, so
-      // the focus would only mislead: the page would think the keyboard is up.
-      if (touchRef.current) t.blur();
       void start();
     });
     document.title = p.name;
@@ -347,108 +317,15 @@ export function Terminal(p: { name: string; room: Msg; device: Device; relay: st
     };
   }, [execCmd]);
 
-  // The soft keyboard is up when a field here has the focus and the visible
-  // area shrank for it (a focus without a tap raises no keyboard on iOS, and
-  // neither does one with a hardware keyboard attached).
-  useEffect(() => {
-    const vv = window.visualViewport;
-    let t = 0;
-    const check = () => {
-      window.clearTimeout(t);
-      t = window.setTimeout(() => {
-        const a = document.activeElement;
-        const field = !!a && !!page.current?.contains(a) && (a.tagName === "TEXTAREA" || a.tagName === "INPUT");
-        const shrunk = !vv || window.innerHeight - vv.height > 120;
-        setKeyboard(field && shrunk);
-      }, 50);
-    };
-    document.addEventListener("focusin", check);
-    document.addEventListener("focusout", check);
-    vv?.addEventListener("resize", check);
-    return () => {
-      window.clearTimeout(t);
-      document.removeEventListener("focusin", check);
-      document.removeEventListener("focusout", check);
-      vv?.removeEventListener("resize", check);
-    };
-  }, []);
-
   useEffect(() => {
     if (!note || uploading) return;
     const id = window.setTimeout(() => setNote(""), 2500);
     return () => window.clearTimeout(id);
   }, [note, uploading]);
 
-  const live = (): Widget | null => (statusRef.current === "open" ? widget.current : null);
-
-  function sendKey(k: Key) {
-    const t = live();
-    if (!t) return;
-    const held = latchedMods(latchRef.current);
-    const m = k.mods ?? {};
-    t.key(k.key, { ctrl: held.ctrl || !!m.ctrl, alt: held.alt || !!m.alt, shift: held.shift || !!m.shift });
-    setLatches(releaseOnce);
-  }
-
-  function toggleKeyboard() {
-    const a = document.activeElement as HTMLElement | null;
-    if (keyboard) return a?.blur();
-    // Focused without a keyboard (dismissed by the system): focus again, from this tap, to raise it.
-    a?.blur();
-    if (line) lineEl.current?.focus();
-    else widget.current?.focus();
-  }
-
-  function toggleLine() {
-    const on = !line;
-    setLine(on);
-    localStorage.setItem(LINE_KEY, on ? "1" : "0");
-    // Hand the keyboard over to whichever field now takes the typing.
-    if (keyboard) {
-      if (on) requestAnimationFrame(() => lineEl.current?.focus());
-      else widget.current?.focus();
-    }
-  }
-
-  /** Sends the input line: its text, then Enter unless only inserting. */
-  function submit(enter: boolean) {
-    const t = live();
-    if (!t) return setNote("Not connected");
-    if (draft) t.type(draft);
-    if (enter) t.key("Enter", { ctrl: false, alt: false, shift: false });
-    setDraft("");
-  }
-
-  // Paste lands in the input line first: a multi-line clipboard sent straight
-  // to a shell would run every line. One more tap sends it.
-  async function paste() {
-    let text = "";
-    try {
-      text = (await navigator.clipboard?.readText()) ?? "";
-    } catch {
-      return setNote("Clipboard not readable here: long-press the input line to paste");
-    }
-    if (!text) return setNote("Clipboard is empty");
-    if (!line) {
-      setLine(true);
-      localStorage.setItem(LINE_KEY, "1");
-    }
-    setDraft((d) => d + text);
-    requestAnimationFrame(() => {
-      const f = lineEl.current;
-      if (!f) return;
-      f.focus();
-      f.setSelectionRange(f.value.length, f.value.length);
-    });
-  }
-
-  // Files (a screenshot for an agent, say) go to the node end-to-end; its
-  // path then goes where the typing goes: the input line, else the terminal.
-  /** A path (shell-quoted) where the typing goes: the input line, else the terminal. */
+  /** A path (shell-quoted) pasted into the terminal. */
   function insertPath(path: string) {
-    const w = shellWord(path) + " ";
-    if (line && touchRef.current) setDraft((d) => d + (d && !d.endsWith(" ") ? " " : "") + w);
-    else widget.current?.paste(w);
+    widget.current?.paste(shellWord(path) + " ");
   }
 
   async function copyPath(path: string) {
@@ -470,7 +347,7 @@ export function Terminal(p: { name: string; room: Msg; device: Device; relay: st
 
   function closeFiles() {
     setBrowsing(false);
-    if (!touchRef.current) widget.current?.focus();
+    widget.current?.focus();
   }
 
   async function attach(list: File[]) {
@@ -537,24 +414,6 @@ export function Terminal(p: { name: string; room: Msg; device: Device; relay: st
     };
   });
 
-  const currentFont = () =>
-    Number(getComputedStyle(el.current!).getPropertyValue("--term-font-size").replace("px", "")) || 14;
-  function zoom(step: number) {
-    const px = clampFont(currentFont() + step);
-    widget.current?.setFontSize(px);
-    localStorage.setItem(FONT_KEY, String(px));
-    setFontPx(px);
-  }
-
-
-  // The input line grows with its text, up to a few lines.
-  useEffect(() => {
-    const f = lineEl.current;
-    if (!f) return;
-    f.style.height = "auto";
-    f.style.height = `${Math.min(f.scrollHeight, 120)}px`;
-  }, [draft, line]);
-
   // Shown in the disconnect/exit overlay: tunn.sh keeps no terminal state.
   const hint =
     n && !mux && n.online
@@ -591,8 +450,7 @@ export function Terminal(p: { name: string; room: Msg; device: Device; relay: st
   const connTitle = open
     ? `Connected · end-to-end encrypted${mux ? ` · ${mux}` : ""}`
     : conn.text;
-  // Where the shell is (folder, branch) and what the machine is doing: the
-  // same plain text in the desktop header and the phone's second row.
+  // Where the shell is (folder, branch) and what the machine is doing.
   const where = open && (dir || branch) && (
     <span class="where">
       {dir && (
@@ -600,7 +458,6 @@ export function Terminal(p: { name: string; room: Msg; device: Device; relay: st
           type="button"
           class="where-dir"
           title={`${dir} — click to copy`}
-          onPointerDown={(e) => touch && e.preventDefault()}
           onClick={() => void copyPath(dir)}
         >
           <Icon name="folder" />
@@ -624,166 +481,45 @@ export function Terminal(p: { name: string; room: Msg; device: Device; relay: st
   );
 
   return (
-    <div class={"termpage" + (touch ? " touch" : "") + (keyboard ? " kb" : "")} data-status={status} ref={page}>
+    <div class="termpage" data-status={status} ref={page}>
       {open && !linked && (
         <div class="relink" role="status" aria-live="polite" title="Tunn.sh is reconnecting this session; the shell keeps running.">
           <span class="dot warn" aria-hidden="true" />
           <span>reconnecting…</span>
         </div>
       )}
-      {touch && (
-        <header class="termbar">
-          <div class="tb-main">
-            <a href="/" class="back" aria-label="All nodes" onClick={(e) => onLinkClick(e, "/")}>
-              <Icon name="chevron-left" />
-            </a>
-            <span class="title" title={connTitle}>
-              <span class={"dot " + conn.cls} aria-hidden="true" />
-              <span class="name">{p.name}</span>
-              {conn.text && <span class={"conn " + conn.cls}>{conn.text}</span>}
-            </span>
-            <span class="spacer" />
-            <button
-              type="button"
-              class="tb"
-              aria-label="Files"
-              onPointerDown={(e) => e.preventDefault()}
-              onClick={openFiles}
-            >
-              <Icon name="folder" />
-            </button>
-            <button
-              type="button"
-              class="tb"
-              aria-label="Input line"
-              aria-pressed={line}
-              onPointerDown={(e) => e.preventDefault()}
-              onClick={toggleLine}
-            >
-              <Icon name="line" />
-            </button>
-            <button
-              type="button"
-              class="tb"
-              aria-label={theme === "dark" ? "Light theme" : "Dark theme"}
-              title={theme === "dark" ? "Light theme" : "Dark theme"}
-              onPointerDown={(e) => e.preventDefault()}
-              onClick={() => toggleTheme()}
-            >
-              <Icon name={theme === "dark" ? "sun" : "moon"} />
-            </button>
-            <button
-              type="button"
-              class="tb"
-              aria-label="More"
-              aria-expanded={menu}
-              aria-haspopup="menu"
-              onPointerDown={(e) => e.preventDefault()}
-              onClick={() => {
-                setFontPx(currentFont()); // as it is now: a pinch may have changed it
-                setMenu((m) => !m);
-              }}
-            >
-              <Icon name="more" />
-            </button>
-          </div>
-          {open && (
-            <div class="termmeta">
-              {where}
-              <span class="spacer" />
-              {statsRow}
-            </div>
-          )}
-          {menu && (
-            <>
-              <div class="menu-scrim" onPointerDown={() => setMenu(false)} />
-              <div class="menu" role="menu">
-                <button
-                  type="button"
-                  role="menuitem"
-                  disabled={uploading}
-                  onPointerDown={(e) => e.preventDefault()}
-                  onClick={() => {
-                    setMenu(false);
-                    picker.current?.click();
-                  }}
-                >
-                  <Icon name="image" /> Attach image
-                </button>
-                <button
-                  type="button"
-                  role="menuitem"
-                  onPointerDown={(e) => e.preventDefault()}
-                  onClick={() => {
-                    setMenu(false);
-                    void paste();
-                  }}
-                >
-                  <Icon name="paste" /> Paste
-                </button>
-                <div class="menu-row" role="group" aria-label="Text size">
-                  <span class="aa-label">
-                    <span class="aa">A</span> Text size
-                  </span>
-                  <span class="stepper">
-                    <button
-                      type="button"
-                      aria-label="Smaller text"
-                      onPointerDown={(e) => e.preventDefault()}
-                      onClick={() => zoom(-1)}
-                    >
-                      −
-                    </button>
-                    <span class="px">{fontPx}</span>
-                    <button
-                      type="button"
-                      aria-label="Larger text"
-                      onPointerDown={(e) => e.preventDefault()}
-                      onClick={() => zoom(1)}
-                    >
-                      +
-                    </button>
-                  </span>
-                </div>
-              </div>
-            </>
-          )}
-        </header>
-      )}
-      {!touch && (
-        <header class="termhead">
-          <a href="/" class="th-back" aria-label="All nodes" title="All nodes" onClick={(e) => onLinkClick(e, "/")}>
-            <Icon name="chevron-left" />
-          </a>
-          <span class="th-id" title={connTitle}>
-            <span class={"dot " + conn.cls} aria-hidden="true" />
-            <span class="th-name">{p.name}</span>
-          </span>
-          {conn.text && <span class={"conn " + conn.cls}>{conn.text}</span>}
-          {where}
-          <span class="spacer" />
-          {statsRow}
-          <button
-            type="button"
-            class="th-theme"
-            aria-label={theme === "dark" ? "Switch to light theme" : "Switch to dark theme"}
-            title={theme === "dark" ? "Light theme" : "Dark theme"}
-            onClick={() => toggleTheme()}
-          >
-            <Icon name={theme === "dark" ? "sun" : "moon"} />
-          </button>
-          <button
-            type="button"
-            class="th-files"
-            aria-label="Files"
-            title="Files"
-            disabled={status !== "open"}
-            onClick={openFiles}
-          >
-            <Icon name="folder" />
-          </button>
-        </header>
-      )}
+      <header class="termhead">
+        <a href="/" class="th-back" aria-label="All nodes" title="All nodes" onClick={(e) => onLinkClick(e, "/")}>
+          <Icon name="chevron-left" />
+        </a>
+        <span class="th-id" title={connTitle}>
+          <span class={"dot " + conn.cls} aria-hidden="true" />
+          <span class="th-name">{p.name}</span>
+        </span>
+        {conn.text && <span class={"conn " + conn.cls}>{conn.text}</span>}
+        {where}
+        <span class="spacer" />
+        {statsRow}
+        <button
+          type="button"
+          class="th-theme"
+          aria-label={theme === "dark" ? "Switch to light theme" : "Switch to dark theme"}
+          title={theme === "dark" ? "Light theme" : "Dark theme"}
+          onClick={() => toggleTheme()}
+        >
+          <Icon name={theme === "dark" ? "sun" : "moon"} />
+        </button>
+        <button
+          type="button"
+          class="th-files"
+          aria-label="Files"
+          title="Files"
+          disabled={status !== "open"}
+          onClick={openFiles}
+        >
+          <Icon name="folder" />
+        </button>
+      </header>
       <div class="termbox">
         <div class="term" ref={el} />
         {note && <div class="toast" role="status">{note}</div>}
@@ -792,18 +528,6 @@ export function Terminal(p: { name: string; room: Msg; device: Device; relay: st
             <span>Drop to send to {p.name}</span>
           </div>
         )}
-        <input
-          ref={picker}
-          type="file"
-          accept="image/*"
-          multiple
-          hidden
-          onChange={(e) => {
-            const files = Array.from(e.currentTarget.files ?? []);
-            e.currentTarget.value = "";
-            void attach(files);
-          }}
-        />
         {overlay && (
           <div class="overlay">
             <div class="box">
@@ -834,81 +558,12 @@ export function Terminal(p: { name: string; room: Msg; device: Device; relay: st
             const reported = liveCwd.current;
             return reported ? Promise.resolve(reported) : sess.current?.cwd() ?? Promise.resolve("");
           }}
-          touch={touch}
           onClose={closeFiles}
           onInsert={(path) => {
             insertPath(path);
             setNote("Path inserted");
           }}
           onNote={setNote}
-        />
-      )}
-      {touch && line && (
-        <form
-          class="lineinput"
-          onSubmit={(e) => {
-            e.preventDefault();
-            submit(true);
-          }}
-        >
-          <textarea
-            ref={lineEl}
-            rows={1}
-            value={draft}
-            placeholder={`Type for ${p.name}…`}
-            enterkeyhint="send"
-            autocomplete="off"
-            autocapitalize="off"
-            autocorrect="off"
-            spellcheck={false}
-            onInput={(e) => setDraft(e.currentTarget.value)}
-            onBeforeInput={(e) => {
-              // Armed modifiers make the next character a chord for the terminal, not text.
-              const m = latchedMods(latchRef.current);
-              const ev = e as InputEvent;
-              if (!(m.ctrl || m.alt) || ev.inputType !== "insertText" || !ev.data || [...ev.data].length !== 1) return;
-              e.preventDefault();
-              live()?.key(ev.data, m);
-              setLatches(releaseOnce);
-            }}
-            onKeyDown={(e) => {
-              if (e.key === "Enter" && !e.shiftKey && !e.isComposing) {
-                e.preventDefault();
-                submit(true);
-              }
-            }}
-          />
-          <button
-            type="button"
-            class="lb"
-            aria-label="Insert without Enter"
-            title="Insert without Enter"
-            disabled={!draft}
-            onPointerDown={(e) => e.preventDefault()}
-            onClick={() => submit(false)}
-          >
-            <Icon name="insert" />
-          </button>
-          <button
-            type="submit"
-            class="lb send"
-            aria-label="Send"
-            title="Send (Enter)"
-            onPointerDown={(e) => e.preventDefault()}
-          >
-            <Icon name="send" />
-          </button>
-        </form>
-      )}
-      {touch && (
-        <KeyBar
-          onKey={sendKey}
-          latches={latches}
-          onLatch={(m) => setLatches((l) => ({ ...l, [m]: nextLatch(l[m]) }))}
-          expanded={more}
-          onExpand={() => setMore((x) => !x)}
-          keyboard={keyboard}
-          onKeyboard={toggleKeyboard}
         />
       )}
     </div>

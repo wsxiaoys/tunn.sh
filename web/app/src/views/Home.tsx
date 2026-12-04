@@ -1,7 +1,6 @@
 import { useEffect, useLayoutEffect, useRef, useState } from "preact/hooks";
 import type { Msg } from "../proto/webproto";
 import { navigate, nodePath, onLinkClick } from "../router";
-import { isSafari, standalone } from "../platform";
 import { muxer, shellLabel } from "../shell";
 import { toggleTheme, useTheme } from "../theme";
 import { Icon } from "./icons";
@@ -56,12 +55,6 @@ export function Home({ room, live }: { room: Msg; live: boolean }) {
         </button>
       </header>
       <div class="body">
-      {isSafari && !standalone && (
-        <div class="notice">
-          Safari deletes this browser's key after 7 days without a visit. Add this page to the Dock / Home Screen
-          (Share → Add to Home Screen) to keep it, or you'll need to pair again.
-        </div>
-      )}
       {nodes.length > 0 && (
         <>
         <div class="label muted small">{`Nodes · ${nodes.filter((n) => n.online).length}/${nodes.length} online`}</div>

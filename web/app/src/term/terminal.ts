@@ -13,7 +13,7 @@ export interface Terminal {
   write(b: Uint8Array): void;
   focus(): void;
   blur(): void;
-  /** Whether the terminal holds the keyboard focus (on a phone: the soft keyboard is up for it). */
+  /** Whether the terminal holds the keyboard focus. */
   focused(): boolean;
   size(): Size;
   /** A key as if pressed on a physical keyboard, with modifiers. */
@@ -35,12 +35,10 @@ export interface TerminalOptions {
   onTitle?: (t: string) => void;
   /** The folder the shell reported (OSC 7), live; "" when it clears. */
   onCwd?: (path: string) => void;
-  /** Sticky modifiers from the key bar, applied to the next key typed on any keyboard. */
+  /** Sticky modifiers, applied to the next key typed. */
   mods?: () => Mods;
   /** A typed key consumed the sticky modifiers. */
   onModsUsed?: () => void;
-  /** Two-finger pinch on the terminal: the new font size. */
-  onPinch?: (px: number) => void;
   fontSize?: number;
 }
 
@@ -53,7 +51,6 @@ interface WTermInput {
 interface WTermPrivate {
   input: WTermInput | null;
   _deliverInput?: (data: string) => void;
-  _rowHeight?: number;
   _cssThemeKey?: string | null;
   _syncCssThemeColors?: (o: { quiet: boolean }) => void;
   _scheduleRender?: () => void;
@@ -148,91 +145,6 @@ export async function createTerminal(el: HTMLElement, o: TerminalOptions): Promi
   el.addEventListener("keydown", onKeyDown, true);
   el.addEventListener("beforeinput", onBeforeInput, true);
 
-  // Touch: one finger scrolls. When the program tracks the mouse (tmux, herdr,
-  // vim…) the swipe becomes wheel reports, like a trackpad would send. Two
-  // fingers pinch the font size.
-  let lastY = 0;
-  let acc = 0;
-  let pinch: { d: number; px: number } | null = null;
-  const dist = (t: TouchList) => Math.hypot(t[0].clientX - t[1].clientX, t[0].clientY - t[1].clientY);
-  const fontPx = () => parseFloat(getComputedStyle(el).getPropertyValue("--term-font-size")) || 14;
-  const onTouchStart = (e: TouchEvent) => {
-    if (e.touches.length === 2) {
-      pinch = { d: dist(e.touches), px: fontPx() };
-    } else if (e.touches.length === 1) {
-      lastY = e.touches[0].clientY;
-      acc = 0;
-    }
-  };
-  const onTouchMove = (e: TouchEvent) => {
-    if (e.touches.length === 2 && pinch) {
-      e.preventDefault();
-      const px = clampFont(pinch.px * (dist(e.touches) / pinch.d));
-      if (px !== fontPx()) {
-        setFont(px);
-        o.onPinch?.(px);
-      }
-      return;
-    }
-    if (e.touches.length !== 1 || pinch) return;
-    const tracking = term.bridge?.mouseTracking?.() ?? 0;
-    const atBottom = el.scrollHeight - el.clientHeight - el.scrollTop < 4;
-    const t = e.touches[0];
-    const dy = t.clientY - lastY;
-    lastY = t.clientY;
-    if (!tracking || !atBottom) return;
-    e.preventDefault();
-    acc += dy;
-    const step = priv._rowHeight || 17;
-    while (Math.abs(acc) >= step) {
-      const up = acc > 0; // finger down: content scrolls up, like a wheel turned up
-      acc += up ? -step : step;
-      el.dispatchEvent(
-        new WheelEvent("wheel", { deltaY: up ? -step : step, clientX: t.clientX, clientY: t.clientY, bubbles: true, cancelable: true }),
-      );
-    }
-  };
-  const onTouchEnd = (e: TouchEvent) => {
-    if (e.touches.length === 0) pinch = null;
-  };
-  // iOS Safari zooms the page on pinch regardless of touchmove: stop its gesture events too.
-  const noGesture = (e: Event) => e.preventDefault();
-  el.addEventListener("touchstart", onTouchStart, { passive: true });
-  el.addEventListener("touchmove", onTouchMove, { passive: false });
-  el.addEventListener("touchend", onTouchEnd, { passive: true });
-  el.addEventListener("touchcancel", onTouchEnd, { passive: true });
-  el.addEventListener("gesturestart", noGesture);
-
-  // A tap on a program that tracks the mouse (herdr's switch button, tmux,
-  // vim) is a click for it, not a request to type. wterm focuses its input
-  // on every press and click, which on a phone throws the keyboard over the
-  // screen: for such a tap the input asks for no keyboard (inputmode=none)
-  // and gives the focus back once wterm has sent the click. A tap on a plain
-  // shell still raises the keyboard, and one while typing keeps it up.
-  let quietTap = false;
-  const onPointerDown = (e: PointerEvent) => {
-    const ta = textarea();
-    quietTap =
-      e.pointerType === "touch" &&
-      !!ta &&
-      document.activeElement !== ta &&
-      !!(term.bridge?.mouseTracking?.() ?? 0) &&
-      !(e.target as Element | null)?.closest?.(".term-link");
-    if (quietTap) ta!.setAttribute("inputmode", "none");
-  };
-  const onClick = (e: MouseEvent) => {
-    if (!quietTap) return;
-    quietTap = false;
-    e.preventDefault(); // wterm skips its click focus on a handled click
-    const ta = textarea();
-    setTimeout(() => {
-      if (ta && document.activeElement === ta) ta.blur();
-      ta?.removeAttribute("inputmode");
-    });
-  };
-  el.addEventListener("pointerdown", onPointerDown, true);
-  el.addEventListener("click", onClick, true);
-
   function setFont(px: number) {
     el.style.setProperty("--term-font-size", `${clampFont(px)}px`);
     term.fit();
@@ -270,13 +182,6 @@ export async function createTerminal(el: HTMLElement, o: TerminalOptions): Promi
     dispose: () => {
       el.removeEventListener("keydown", onKeyDown, true);
       el.removeEventListener("beforeinput", onBeforeInput, true);
-      el.removeEventListener("touchstart", onTouchStart);
-      el.removeEventListener("touchmove", onTouchMove);
-      el.removeEventListener("touchend", onTouchEnd);
-      el.removeEventListener("touchcancel", onTouchEnd);
-      el.removeEventListener("gesturestart", noGesture);
-      el.removeEventListener("pointerdown", onPointerDown, true);
-      el.removeEventListener("click", onClick, true);
       term.destroy();
     },
   };
