@@ -9,11 +9,14 @@ identity.
 ### Set up
 
 ```sh
-# on your computer: invite a node in the tui
+# on your computer: creates a room on first run; invite a node in the TUI
 ssh tunn.sh
 
 # on the node: single static binary, outbound-only
 ssh tunn.sh connect --code <code> | sh
+
+# back on your computer: list nodes in your room
+ssh tunn.sh info
 ```
 
 ### Reach a node
@@ -27,12 +30,43 @@ ssh tunn.sh ssh-config | sh
 ssh tunn.sh+<node>
 ```
 
+For step-by-step setup, container patterns, access control, and troubleshooting,
+see [the tunn.sh guide](docs/guide.md).
+
+## What You Get
+
+- **Standard OpenSSH workflows** — `ssh`, `scp`, `sftp`, `rsync`, and `-L` local
+  port forwarding all work against `tunn.sh+<node>`.
+- **Seamless session resume & path upgrades** — connections survive laptop
+  sleep/wake and network changes, and upgrade in place to a faster path without
+  dropping SSH.
+- **Browser access to remote loopback** — run `tunn web on` to open a node's
+  local web services at `http://<node>.tunn:<port>` (or `https://`) without a
+  VPN or root.
+- **Multiplexer auto-reattach** — choose `tmux`, `herdr`, or `zellij` during
+  node setup to create or reattach to a persistent session on interactive login.
+- **Built-in coding agent skill** — install with `ssh tunn.sh skill | sh` so
+  coding agents can discover room nodes and run commands or transfer files over
+  SSH.
+- **Zero-privilege static binary** — prebuilt for `linux/amd64`, `linux/arm64`,
+  and `darwin/arm64`, auto-updated in place, with no root, `/dev/net/tun`,
+  inbound firewall rules, or accounts.
+
 ## How It Works
 
-`tunn dial` runs as the `ProxyCommand` behind a managed `ssh` config block. On
-connect it punches the target over the relay for the node's current candidates
-and its inner SSH host key, then races four transports and keeps the first that
-becomes ready:
+`tunn dial` runs as the `ProxyCommand` behind a managed `~/.ssh/config` block.
+On connect, it signals the target over the relay to exchange candidates and
+learn the node's inner SSH host key, then establishes a resumable session:
+
+- Same-LAN candidates get a short head start, so local traffic never touches the
+  relay.
+- Otherwise, `tunn dial` starts fast on a reachable relay (`peer-relay` when an
+  in-room peer relay is offered, else the central `relay`) while concurrently
+  racing UDP hole-punching (`direct-wan`).
+- Once a better path is ready (`relay` → `peer-relay` → `direct-wan` /
+  `direct`) and measures faster, `tunn dial` swaps the live transport in place
+  with zero dropped SSH bytes — and reconnects automatically across network
+  drops or sleep/wake.
 
 ```mermaid
 flowchart LR
@@ -49,8 +83,9 @@ flowchart LR
   Signal -->|"ssh -W"| Node
 ```
 
-1. **Direct LAN (`direct`)** — QUIC over UDP to the node's LAN candidates. They
-   get a short head start, so same-LAN traffic never touches the relay.
+1. **Direct LAN (`direct`)** — QUIC over UDP to the node's LAN candidates.
+   Given a short head start when a candidate shares the caller's subnet, so
+   same-LAN traffic never touches the relay.
 2. **Direct WAN (`direct-wan`)** — STUN-discovered server-reflexive candidates,
    UDP hole-punching, and QUIC. Skipped automatically when either side sits
    behind a symmetric NAT.
@@ -68,6 +103,17 @@ and never parses them. The node's QUIC certificate is pinned to the host key
 learned over authenticated signaling, and the direct link requires a one-time
 punch token, so neither a peer relay nor the central relay can decrypt the
 traffic or impersonate a node.
+
+## Documentation
+
+- [The tunn.sh guide](docs/guide.md) — complete walkthrough from first room to
+  daily use:
+  - [Create a room and add a node](docs/guide.md#1-create-a-room-and-add-a-node)
+  - [Choose how to connect](docs/guide.md#2-choose-how-to-connect)
+  - [Use the SSH tools you already know](docs/guide.md#3-use-the-ssh-tools-you-already-know)
+  - [Use tunn.sh with a coding agent](docs/guide.md#5-use-tunnsh-with-a-coding-agent)
+  - [Manage access](docs/guide.md#6-manage-access)
+  - [Troubleshoot in this order](docs/guide.md#troubleshoot-in-this-order)
 
 ## License
 
