@@ -9,19 +9,18 @@ import 'package:flutter/services.dart';
 /// The `[N]` tab button.
 const terminalTabCountButtonKey = Key('terminalTabCountButton');
 
-/// The Chat composer's `[N]` button: a pill sized like the capsule beside it
-/// (30pt inside a 44pt slot, a 7pt inset all round so it shares the capsule's
-/// centre line), holding a stacked-tabs glyph and the count. One fixed width
-/// for every count, so the field beside it never moves.
+/// The Chat composer's `[N]` chip: a pill sized like the capsule it leads
+/// (30pt inside the 44pt capsule, a 7pt inset all round so its rounded end is
+/// concentric with the capsule's), holding a stacked-tabs glyph and the count.
+/// One fixed width for every count, so the field beside it never moves.
 const double _composerTabChipHeight = 30;
 const double _composerTabChipWidth = 54;
 const double _composerTabChipInset = 7;
 
-/// The button's hit slot: the capsule's full height, the chip plus the same
-/// 7pt inset all round so the chip centres in its own 44pt tap target.
+/// The chip's hit slot: the capsule's full height, chip plus a small gap.
 const double _composerTabSlotHeight = 44;
 const double _composerTabSlotWidth =
-    2 * _composerTabChipInset + _composerTabChipWidth;
+    _composerTabChipInset + _composerTabChipWidth + 4;
 
 /// The tab selector bottom sheet.
 const terminalTabSelectorKey = Key('terminalTabSelector');
@@ -224,9 +223,9 @@ class TerminalTabBadge extends StatelessWidget {
   }
 }
 
-/// The Chat composer's `[N]`: an independent tinted pill beside the input
-/// capsule — a stacked-tabs glyph and the tab count — so it reads as its own
-/// button and says what it opens.
+/// The Chat composer's `[N]`: a tinted pill leading the composer capsule — a
+/// stacked-tabs glyph and the tab count — so it reads as a sibling of the field
+/// it sits in and says what it opens.
 /// Renders nothing for a plain shell or a muxer with no tabs, so it never costs
 /// a pixel when there is nothing to switch to.
 class TerminalTabCountButton extends StatelessWidget {
@@ -244,10 +243,9 @@ class TerminalTabCountButton extends StatelessWidget {
   final Brightness brightness;
   final VoidCallback onPressed;
 
-  /// The surface the button sits on (the composer panel's fill, since the
-  /// button is beside the capsule rather than inside it). The chip's own tint
-  /// is drawn over it, and the alert dot's ring matches it so the dot cuts
-  /// cleanly out of the chip's corner.
+  /// The surface the chip sits on (the composer capsule's fill). The chip's
+  /// own tint is drawn over it, and the alert dot's ring matches it so the dot
+  /// cuts cleanly out of the chip's corner.
   final Color surface;
 
   @override
@@ -320,14 +318,10 @@ class TerminalTabCountButton extends StatelessWidget {
               width: _composerTabSlotWidth,
               height: _composerTabSlotHeight,
               child: Padding(
-                // Centred in its own 44pt slot: the slot is 44pt tall and the
-                // chip 30pt, so a 7pt inset on all sides.
-                padding: const EdgeInsets.symmetric(
-                  horizontal: _composerTabChipInset,
-                ),
+                // Concentric with the capsule's rounded end: the capsule is
+                // 44pt tall and the chip 30pt, so a 7pt inset on all sides.
+                padding: const EdgeInsets.only(left: _composerTabChipInset),
                 child: Align(
-                  // Centred vertically and left-aligned at the 7pt inset, so
-                  // the chip sits concentric in its 44pt tap target.
                   alignment: Alignment.centerLeft,
                   child: Stack(
                     clipBehavior: Clip.none,
