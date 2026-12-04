@@ -15,9 +15,9 @@ import (
 
 	"golang.org/x/crypto/ssh"
 
+	"tunn.sh/internal/edgehttp"
 	"tunn.sh/internal/mesh"
 	"tunn.sh/internal/store"
-	"tunn.sh/internal/web"
 )
 
 // testSigner returns a fresh ed25519 SSH signer.
@@ -128,7 +128,7 @@ func runExec(ch ssh.Channel, cmd string) {
 	}
 }
 
-// startRelay builds a real internal/web.Server wired to a real SSH server, plus
+// startRelay builds a real internal/edgehttp.Server wired to a real SSH server, plus
 // a room whose admin key is the caller's. It returns the ws:// address and the
 // SSH host key the caller must pin.
 func startRelay(t *testing.T, admin ssh.Signer) (string, ssh.PublicKey) {
@@ -142,12 +142,12 @@ func startRelay(t *testing.T, admin ssh.Signer) (string, ssh.PublicKey) {
 	if _, err := st.CreateRoom(store.KeyString(admin.PublicKey())); err != nil {
 		t.Fatal(err)
 	}
-	srv := httptest.NewServer(web.New(web.Config{Mesh: m, SSHAddr: sshAddr}).Handler())
+	srv := httptest.NewServer(edgehttp.New(edgehttp.Config{Mesh: m, SSHAddr: sshAddr}).Handler())
 	t.Cleanup(srv.Close)
 	return strings.TrimPrefix(srv.URL, "http://"), hostKey
 }
 
-// TestDialEndToEnd: a real internal/web.Server fronting a real SSH server,
+// TestDialEndToEnd: a real internal/edgehttp.Server fronting a real SSH server,
 // reached with ssh443.Dial, carries a real ssh.NewClientConn, a session exec
 // and a multi-MiB bidirectional transfer.
 func TestDialEndToEnd(t *testing.T) {

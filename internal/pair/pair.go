@@ -3,7 +3,7 @@
 // machine claims one, waits, and the room then approves or denies it in the
 // TUI.
 //
-// It is shared by internal/tui (creates, approves), internal/web (claims
+// It is shared by internal/tui (creates, approves), internal/edgehttp (claims
 // device links) and internal/server (claims node links), so none imports the
 // others. Links live in this process (New) or, so that a link minted on one
 // edge can be claimed on another, in a shared Redis (NewRedis).

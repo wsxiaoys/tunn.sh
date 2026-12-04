@@ -1,6 +1,6 @@
 // Package site is the tunn.sh landing page: one static HTML file,
 // embedded here because go:embed cannot reach outside its package directory.
-// internal/web serves it at https://tunn.sh.
+// internal/edgehttp serves it at https://tunn.sh.
 package site
 
 import _ "embed"

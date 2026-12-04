@@ -1,7 +1,7 @@
 // Package server is the tunn.sh SSH service: the Wish room TUI, the
 // `connect` / `info` / `download` commands, the node subsystem, and the
 // `ssh -J` (direct-tcpip) blind relay. It also builds the relay.tunn.sh HTTP
-// server (internal/web) sharing the same mesh.
+// server (internal/edgehttp) sharing the same mesh.
 //
 // Device keys may use the client surface of this SSH front door — the TUI,
 // `info`, `resolve`, `punch`, `relay`, `signal`, `diag` and `ssh -J`
@@ -31,6 +31,7 @@ import (
 	wishtea "charm.land/wish/v2/bubbletea"
 	gossh "golang.org/x/crypto/ssh"
 
+	"tunn.sh/internal/edgehttp"
 	"tunn.sh/internal/interedge"
 	"tunn.sh/internal/mesh"
 	"tunn.sh/internal/pair"
@@ -38,7 +39,6 @@ import (
 	"tunn.sh/internal/store"
 	"tunn.sh/internal/stun"
 	"tunn.sh/internal/tui"
-	"tunn.sh/internal/web"
 )
 
 // Config configures the server.
@@ -265,7 +265,7 @@ func New(cfg Config) (*Server, error) {
 		if err != nil {
 			return nil, fmt.Errorf("bad addr %q: %w", cfg.Addr, err)
 		}
-		rel := web.New(web.Config{Mesh: s.Mesh, Pair: s.Pair, Origins: origins,
+		rel := edgehttp.New(edgehttp.Config{Mesh: s.Mesh, Pair: s.Pair, Origins: origins,
 			Jump: s.Public.Jump(), IPHeader: cfg.WebIPHeader, EdgeRegion: cfg.EdgeRegion,
 			SSHAddr: net.JoinHostPort("127.0.0.1", port)})
 		s.Web = &http.Server{Addr: cfg.WebAddr, Handler: rel.Handler(), ReadHeaderTimeout: 10 * time.Second}

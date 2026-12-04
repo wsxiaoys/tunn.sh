@@ -28,10 +28,10 @@ import (
 
 const (
 	// authHeader is the signed upgrade credential the relay verifies before it
-	// starts SSH (internal/web: sshAuthHeader).
+	// starts SSH (internal/edgehttp: sshAuthHeader).
 	authHeader = "X-Tunn-Auth"
 	// authDomain is the fixed first line of the string the caller signs; it is
-	// domain separation, not a URL (internal/web: sshAuthMessage).
+	// domain separation, not a URL (internal/edgehttp: sshAuthMessage).
 	authDomain = "tunn.sh-ssh-443"
 	// wsGUID is the RFC 6455 §4.2.2 accept-key GUID.
 	wsGUID = "258EAFA5-E914-47DA-95CA-C5AB0DC85B11"

@@ -9,10 +9,10 @@ import (
 
 	"golang.org/x/crypto/ssh"
 
+	"tunn.sh/internal/edgehttp"
 	"tunn.sh/internal/mesh"
 	"tunn.sh/internal/proto"
 	"tunn.sh/internal/store"
-	"tunn.sh/internal/web"
 )
 
 // TestRelayClientFallsBackToSSH443: the in-process transport (the embedded
@@ -30,7 +30,7 @@ func TestRelayClientFallsBackToSSH443(t *testing.T) {
 	if _, err := st.CreateRoom(store.KeyString(key.PublicKey())); err != nil {
 		t.Fatal(err)
 	}
-	webSrv := httptest.NewServer(web.New(web.Config{Mesh: m, SSHAddr: fr.addr}).Handler())
+	webSrv := httptest.NewServer(edgehttp.New(edgehttp.Config{Mesh: m, SSHAddr: fr.addr}).Handler())
 	t.Cleanup(webSrv.Close)
 
 	t.Setenv(dialSSH443Env, "always")

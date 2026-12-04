@@ -1,16 +1,10 @@
-// Package web is relay.tunn.sh: the host side of the tunn.sh server. It serves
-// the SSH-over-:443 fallback, GET /healthz, the apex landing page for tunn.sh,
-// and the pairing WebSocket (/v1/pair): an app signs in with its Ed25519 key
-// and pairs through a link; room state is read over `info`.
+// Package edgehttp is relay.tunn.sh: the HTTP surface of the tunn.sh edge
+// server. It serves the SSH-over-:443 fallback, GET /healthz, the apex landing
+// page for tunn.sh, and the pairing WebSocket (/v1/pair): an app signs in with
+// its Ed25519 key and pairs through a link; room state is read over `info`.
 //
-// The browser page the package was named for is gone (web/app and the web
-// terminal path are deleted); what remains is the app's pairing channel and the
-// :443 SSH service. There are no cookies; the Origin header is checked against
-// an allowlist.
-//
-// This package must not import a Noise implementation: the relay can't
-// decrypt terminals even by mistake (deps_test.go).
-package web
+// There are no cookies; the Origin header is checked against an allowlist.
+package edgehttp
 
 import (
 	"context"

@@ -81,3 +81,160 @@ func WriteSignalResp(w io.Writer, resp SignalResp) error { return writeLine(w, r
 
 // ReadSignalResp reads one SignalResp line, bounded by maxPunchLine.
 func ReadSignalResp(r io.Reader, resp *SignalResp) error { return readLine(r, resp) }
+
+// ── resolve ────────────────────────────────────────────────────────────────
+
+// ResolveInfo is the one JSON line `resolve <name>` prints on the
+// relay-authenticated path: a node's direct-link candidates and inner SSH host
+// key (what `tunn dial` needs before it can punch) plus the diagnostic metadata
+// `tunn ping` reports — the node's NAT classification and the served stream
+// kinds, and the region of the edge holding the node's tunnel when one is known.
+// Candidates is never null in the output, so a caller always parses a list; the
+// remaining fields are omitempty so a caller can tell "absent" from "empty".
+// Additive: an old caller ignores the new fields, and a single-edge mesh omits
+// Region.
+type ResolveInfo struct {
+	Name       string      `json:"name"`
+	Candidates []Candidate `json:"candidates"`
+	HostKey    string      `json:"host_key,omitempty"`
+	// NAT is the node's NAT classification (internal/stun taxonomy), so a
+	// caller can tell why WAN punching is unavailable. Omitted when the node
+	// reported none (an old node).
+	NAT string `json:"nat,omitempty"`
+	// Region is the region of the edge holding the node's tunnel ("" on a
+	// local mesh or an edge given none).
+	Region string `json:"region,omitempty"`
+	// Streams are the stream kinds the node serves (e.g. "diag"), so a caller
+	// can tell an old node from a current one without a wire break.
+	Streams []string `json:"streams,omitempty"`
+}
+
+// ── punch signaling ────────────────────────────────────────────────────────
+
+// A punch stream (StreamPunch) is the relay-authenticated signaling channel
+// between a `tunn dial` caller and a node: one JSON line each way. The caller
+// sends a PunchReq (a one-time token plus its own candidates) and the node
+// answers a PunchResp (ok/error, its host key, and its current candidates).
+//
+// Neither line carries key material. The token only proves the punch was
+// authorized over the relay-authenticated path, the caller's final auth stays
+// the inner SSH session, and the node's host key is for pinning the node's
+// QUIC certificate on the direct leg. The relay never parses these lines — it
+// proxies the stream's bytes (internal/server's punch command) — so the
+// signaling stays end to end.
+
+// PunchReq is the caller's line on a punch stream.
+type PunchReq struct {
+	// Token is a one-time, unpredictable punch token (16–32 random bytes,
+	// base64 or hex), exchanged over the relay so the node can require it on
+	// the UDP probes and the QUIC session it accepts.
+	Token string `json:"token"`
+	// Candidates are the caller's own candidates (its srflx mapping and any
+	// host candidates), sanitized, so the node can spray its probes at them.
+	Candidates []Candidate `json:"candidates,omitempty"`
+	// Version is the punch protocol version the caller speaks; 0 = version 1.
+	Version int `json:"version,omitempty"`
+}
+
+// PunchResp is the node's line on a punch stream.
+type PunchResp struct {
+	// OK is true when the node accepted the punch and will listen for it.
+	OK bool `json:"ok"`
+	// Error is the reason when OK is false.
+	Error string `json:"error,omitempty"`
+	// HostKey is the node's inner SSH host key (authorized_keys format), for
+	// the caller to pin the node's QUIC certificate.
+	HostKey string `json:"host_key,omitempty"`
+	// Candidates are the node's current candidates (host + srflx), so the
+	// caller can spray its probes back.
+	Candidates []Candidate `json:"candidates,omitempty"`
+	// Resume is true when the node supports ET-style session resume (its
+	// StreamSSH and direct-QUIC legs accept a resume-magic preface), so a
+	// `tunn dial` caller may open its session through the resume engine and
+	// survive a transport drop. Additive: an old node omits it (false) and an
+	// old caller ignores it.
+	Resume bool `json:"resume,omitempty"`
+}
+
+// WritePunchLine writes v as one JSON line.
+func WritePunchLine(w io.Writer, v any) error { return writeLine(w, v) }
+
+// ReadPunchLine reads one JSON line into v, bounded by maxPunchLine. Like
+// ReadStreamHeader it reads byte by byte, so nothing after the line is
+// consumed from r.
+func ReadPunchLine(r io.Reader, v any) error { return readLine(r, v) }
+
+// WriteRelayLine writes v as one JSON line (relay signaling uses the same
+// bounded line framing as punch).
+func WriteRelayLine(w io.Writer, v any) error { return writeLine(w, v) }
+
+// ReadRelayLine reads one relay signaling line into v, bounded by maxPunchLine.
+func ReadRelayLine(r io.Reader, v any) error { return readLine(r, v) }
+
+// ── in-room peer relay signaling ────────────────────────────────────────────
+
+// Peer relay is a three-party control exchange over the relay-authenticated
+// paths, all blind to the relay's data plane:
+//
+//   - Caller ↔ server (`ssh tunn.sh relay <target>`, a RelayReq and RelayResp
+//     on the command session): the caller names its target and offers its own
+//     candidates; the server answers with the in-room relays it picked, each
+//     with its full candidates, its host key and a one-time token.
+//   - Server → relay node R (a StreamRelay stream, RelayControl Role "relay"):
+//     the two one-time tokens and both peers' candidates, so R can spray punch
+//     probes and later splice the two callers onto each other.
+//   - Server → target node B (a StreamRelay stream, RelayControl Role
+//     "target"): R's host key and candidates and B's token, so B dials R.
+//
+// No line carries key material. The tokens only prove the pairing was
+// authorized over the relay-authenticated path; R stays a blind forwarder and
+// the inner SSH session stays end to end.
+
+// RelayReq is the caller's line on a relay command session.
+type RelayReq struct {
+	// Candidates are the caller's own candidates (host + srflx), sanitized, so
+	// the server can rank relays by proximity and R can spray its probes.
+	Candidates []Candidate `json:"candidates,omitempty"`
+	// Version is the relay protocol version the caller speaks; 0 = version 1.
+	Version int `json:"version,omitempty"`
+}
+
+// RelayOffer is one picked in-room relay R: how the caller reaches it and the
+// one-time token it presents to R.
+type RelayOffer struct {
+	Name       string      `json:"name"`
+	HostKey    string      `json:"host_key,omitempty"`
+	Candidates []Candidate `json:"candidates,omitempty"`
+	Token      string      `json:"token"`
+}
+
+// RelayResp is the server's line on a relay command session.
+type RelayResp struct {
+	OK     bool         `json:"ok"`
+	Error  string       `json:"error,omitempty"`
+	Relays []RelayOffer `json:"relays,omitempty"`
+}
+
+// RelayControl is the server's line on a StreamRelay stream it opens to a
+// node. Role is "relay" for R or "target" for B; the fields used depend on it.
+type RelayControl struct {
+	Role string `json:"role"`
+
+	// Role "relay" (R): the two one-time tokens and both peers' candidates.
+	TokenA     string      `json:"token_a,omitempty"`
+	TokenB     string      `json:"token_b,omitempty"`
+	PeerACands []Candidate `json:"peer_a_candidates,omitempty"`
+	PeerBCands []Candidate `json:"peer_b_candidates,omitempty"`
+
+	// Role "target" (B): R's host key and candidates, and B's token.
+	RelayHostKey string      `json:"relay_host_key,omitempty"`
+	RelayCands   []Candidate `json:"relay_candidates,omitempty"`
+	Token        string      `json:"token,omitempty"` // tok_b
+}
+
+// RelayControlResp is the node's answer to a RelayControl: whether the pairing
+// slot is armed (R) or the target accepted and started dialing R (B).
+type RelayControlResp struct {
+	OK    bool   `json:"ok"`
+	Error string `json:"error,omitempty"`
+}
