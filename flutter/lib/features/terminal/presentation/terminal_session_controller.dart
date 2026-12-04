@@ -185,7 +185,7 @@ class TerminalSessionController extends ChangeNotifier {
   // rendered after [_messages] as user bubbles until a poll confirms them.
   List<_PendingPrompt> _pending = const [];
   int _pendingSerial = 0;
-  // The last conversation seen per tab (or '' when none), so returning
+  // The last conversation seen per tab, so returning
   // to a tab or reopening the Chat view paints at once while the poll catches
   // up. Dropped with the connection.
   final Map<String, _CachedConversation> _conversationCache = {};
@@ -710,8 +710,7 @@ class TerminalSessionController extends ChangeNotifier {
     _fetchingConversation = false;
   }
 
-  /// Whether a conversation is cached for tab [tabId] ('' for the plain
-  /// shell).
+  /// Whether a conversation is cached for tab [tabId].
   @visibleForTesting
   bool hasCachedConversation(String tabId) =>
       _conversationCache.containsKey(tabId);
