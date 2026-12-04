@@ -315,12 +315,12 @@ func (m Model) presence(connected bool) string {
 }
 
 // lastSeen describes when a device was last online: its ssh connection (the
-// app after pairing).
+// app after pairing, or a TUI session).
 
 func (m Model) lastSeen(mem store.Member) string {
-	_, last := m.mesh.SSHSeen(mem.Key)
+	on, last := m.mesh.SSHSeen(mem.Key)
 	switch {
-	case m.deviceOnline(mem.Key):
+	case on:
 		return "now"
 	case last.IsZero():
 		return "never"

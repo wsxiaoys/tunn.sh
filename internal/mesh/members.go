@@ -30,6 +30,9 @@ func (m *Mesh) UpdateMember(roomID, name, newName string, a store.Access) (store
 	if n := m.node(roomID, mem.Key); n != nil && !mem.Node {
 		n.kick(ErrNoLongerNode.Error())
 	}
+	if mem.Kind == "" {
+		m.dropSeen(mem.Key)
+	}
 	m.syncKeys(roomID)
 	m.changed(roomID)
 	return mem, nil
@@ -112,6 +115,7 @@ func (m *Mesh) RemoveMember(roomID, name string) error {
 	if n := m.node(roomID, mem.Key); n != nil {
 		n.kick(ErrMemberRevoke.Error())
 	}
+	m.dropSeen(mem.Key)
 	m.syncKeys(roomID)
 	m.changed(roomID)
 	return nil
@@ -119,8 +123,12 @@ func (m *Mesh) RemoveMember(roomID, name string) error {
 
 // CloseRoom deletes the room and disconnects all of its nodes.
 func (m *Mesh) CloseRoom(roomID string) error {
-	if _, err := m.Store.CloseRoom(roomID); err != nil {
+	room, err := m.Store.CloseRoom(roomID)
+	if err != nil {
 		return err
+	}
+	for _, d := range room.Devices() {
+		m.dropSeen(d.Key)
 	}
 	for _, n := range m.nodes.inRoom(roomID) {
 		n.kick(ErrRoomClosed.Error())

@@ -66,3 +66,11 @@ func (m *Mesh) notifyRoomChanged(roomID string) {
 		(*fn)(roomID)
 	}
 }
+
+// dropSeen forgets key's last-seen record, so a key that is removed and later
+// re-added starts with no last-seen timestamp until it connects again.
+func (m *Mesh) dropSeen(key string) {
+	m.mu.Lock()
+	delete(m.seen, key)
+	m.mu.Unlock()
+}

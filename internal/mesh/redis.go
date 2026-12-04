@@ -295,8 +295,8 @@ func (m *Mesh) peerRoomChanged(st *store.Cache, roomID string, rev uint64, close
 }
 
 // reconcileRoom applies a change to roomID made on another edge to the live
-// sessions on this one: it drops the tunnels of nodes no longer allowed, the
-// sockets of revoked devices, and pushes the new caller-key sets.
+// sessions on this one: it drops the tunnels of nodes no longer allowed and
+// pushes the new caller-key sets.
 //
 // A store it cannot read changes nothing: an outage is no revocation, and
 // the resync after Redis returns reconciles again.
