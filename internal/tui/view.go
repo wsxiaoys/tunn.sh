@@ -275,7 +275,9 @@ func (m Model) footer(W int) string {
 	case modeHelp:
 		hints = []key.Binding{key.NewBinding(key.WithKeys("esc"), key.WithHelp("any key", "back")), k.Quit}
 	case modeForm:
-		hints = []key.Binding{key.NewBinding(key.WithKeys("tab"), key.WithHelp("tab", "next"))}
+		if len(m.fields()) > 1 {
+			hints = append(hints, key.NewBinding(key.WithKeys("tab"), key.WithHelp("tab", "next")))
+		}
 		switch m.focus {
 		case fieldReach:
 			hints = append(hints, key.NewBinding(key.WithKeys("space"), key.WithHelp("space", "toggle")))

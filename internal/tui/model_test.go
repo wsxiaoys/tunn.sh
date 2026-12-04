@@ -455,7 +455,15 @@ func TestEditNodeLongNoteDialog(t *testing.T) {
 func TestRenameSelf(t *testing.T) {
 	m, _ := newTestModel(t, 100, 30)
 	m = send(m, keyPress("2"), keyPress("e"))
+	if v := plain(m); strings.Contains(v, "tab next") || strings.Contains(v, "enter save") {
+		t.Errorf("device edit footer should only show esc done:\n%s", v)
+	}
 	m = typeText(m, "-laptop")
+	// Enter is a no-op on the edit dialog; esc auto-saves and closes.
+	m = send(m, keyPress("enter"))
+	if m.mode != modeForm {
+		t.Fatalf("enter should not close device edit dialog, mode=%v", m.mode)
+	}
 	m = send(m, keyPress("esc"), tickMsg(time.Now()))
 	if m.mode == modeClosed || m.self != "admin-laptop" {
 		t.Fatalf("after self rename: mode=%v self=%q", m.mode, m.self)
