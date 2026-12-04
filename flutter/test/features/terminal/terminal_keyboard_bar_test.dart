@@ -1027,7 +1027,7 @@ void main() {
           expect(focusNode.hasFocus, isFalse, reason: 'focus after $ch');
         }
 
-        // Bottom row: Esc, Tab, Shift+Tab (long press), Up, Down, Enter.
+        // Bottom row: Esc, Tab, Shift+Tab (long press), Space, Up, Down, Enter.
         await tester.tap(find.text('Esc'));
         await tester.pump();
         expect(focusNode.hasFocus, isFalse);
@@ -1037,6 +1037,10 @@ void main() {
         expect(focusNode.hasFocus, isFalse);
 
         await tester.longPress(find.text('Tab'));
+        await tester.pump();
+        expect(focusNode.hasFocus, isFalse);
+
+        await tester.tap(find.text('Space'));
         await tester.pump();
         expect(focusNode.hasFocus, isFalse);
 
@@ -1063,6 +1067,7 @@ void main() {
           '\x1b',
           '\t',
           '\x1b[Z',
+          ' ',
           '\x1b[A',
           '\x1b[B',
           '\r',

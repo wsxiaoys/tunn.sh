@@ -312,6 +312,17 @@ class _TerminalKeyboardBarState extends State<TerminalKeyboardBar> {
                   ),
                 ),
                 Expanded(
+                  flex: 2,
+                  child: _Key(
+                    label: 'Space',
+                    palette: palette,
+                    brightness: brightness,
+                    minWidth: 0,
+                    horizontalPadding: 4,
+                    onPressed: () => controller.sendText(' '),
+                  ),
+                ),
+                Expanded(
                   child: _Key(
                     icon: Icons.keyboard_arrow_up_rounded,
                     repeat: true,
@@ -332,11 +343,9 @@ class _TerminalKeyboardBarState extends State<TerminalKeyboardBar> {
                   ),
                 ),
                 Expanded(
-                  flex: 2,
                   child: _Key(
                     key: keyboardBarBlockedEnterKey,
                     icon: Icons.keyboard_return_rounded,
-                    selected: true,
                     palette: palette,
                     brightness: brightness,
                     minWidth: 0,
@@ -999,7 +1008,7 @@ const keyboardBarBlockedKeypadKey = Key('keyboardBarBlockedKeypad');
 /// Identifies the "Show keyboard" chrome button on the blocked keypad.
 const keyboardBarShowKeyboardKey = Key('keyboardBarShowKeyboard');
 
-/// Identifies the accented Enter confirm key on the blocked keypad.
+/// Identifies the Enter confirm key on the blocked keypad.
 const keyboardBarBlockedEnterKey = Key('keyboardBarBlockedEnter');
 
 /// Identifies the "Standard keys" chrome button that dismisses the blocked keypad.
@@ -1155,7 +1164,6 @@ class _Key extends StatelessWidget {
     this.label,
     this.icon,
     this.repeat = false,
-    this.selected = false,
     this.minWidth,
     this.horizontalPadding,
     super.key,
@@ -1171,9 +1179,6 @@ class _Key extends StatelessWidget {
   final VoidCallback? onLongPress;
   final bool repeat;
 
-  /// Accents the keycap using the selected key surface, border, and foreground.
-  final bool selected;
-
   /// Overrides the keycap's minimum width (the arrow pad's fixed columns).
   final double? minWidth;
 
@@ -1185,14 +1190,9 @@ class _Key extends StatelessWidget {
     final isIconKey = icon != null;
     final enabled = onPressed != null;
     final label = this.label ?? '';
-    final labelStyle = _keycapLabelStyle(
-      palette,
-      brightness,
-      selected: selected,
-      enabled: enabled,
-    );
+    final labelStyle = _keycapLabelStyle(palette, brightness, enabled: enabled);
     return _KeySurface(
-      color: terminalKeycapColor(palette, brightness, selected: selected),
+      color: terminalKeycapColor(palette, brightness),
       onPressed: onPressed,
       onLongPress: onLongPress,
       repeat: repeat,
@@ -1211,11 +1211,7 @@ class _Key extends StatelessWidget {
               horizontalPadding ?? (isIconKey ? 0 : _textKeyHorizontalPadding),
         ),
         alignment: Alignment.center,
-        decoration: terminalKeycapDecoration(
-          palette,
-          brightness,
-          selected: selected,
-        ),
+        decoration: terminalKeycapDecoration(palette, brightness),
         child: icon == null
             ? Text(
                 label,
@@ -1413,11 +1409,7 @@ class _ToggleKey extends StatelessWidget {
           horizontal: _textKeyHorizontalPadding,
         ),
         alignment: Alignment.center,
-        decoration: terminalKeycapDecoration(
-          palette,
-          brightness,
-          selected: selected,
-        ),
+        decoration: terminalKeycapDecoration(palette, brightness),
         child: Text(
           label,
           maxLines: 1,
