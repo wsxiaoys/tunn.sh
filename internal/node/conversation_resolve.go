@@ -34,13 +34,15 @@ type procInfo struct {
 
 // Process and filesystem seams, replaced in tests.
 var (
-	procSnapshot = snapshotProcs
-	convHome     = os.UserHomeDir
-	convReadFile = os.ReadFile
-	convReadDir  = os.ReadDir
-	convStat     = os.Stat
-	convNow      = time.Now
-	convRun      = func(ctx context.Context, name string, args ...string) ([]byte, error) {
+	procSnapshot  = snapshotProcs
+	convHome      = os.UserHomeDir
+	convReadFile  = os.ReadFile
+	convReadDir   = os.ReadDir
+	convStat      = os.Stat
+	convNow       = time.Now
+	convOpenFiles = openFilesOf
+	convProcStart = procStartTime
+	convRun       = func(ctx context.Context, name string, args ...string) ([]byte, error) {
 		return exec.CommandContext(ctx, name, args...).Output()
 	}
 )
@@ -235,6 +237,9 @@ func resolveSession(ctx context.Context, h string, p paneProc) (transcript, reso
 	// it lazily for the single matched agent PID via lsof when still empty.
 	if !isLinux && p.cwd == "" && p.pid > 0 {
 		p.cwd = procCwd(ctx, p.pid)
+	}
+	if p.start == 0 && p.pid > 0 {
+		p.start = convProcStart(ctx, p.pid)
 	}
 	switch h {
 	case harnessClaude:
@@ -633,34 +638,241 @@ func agyRoot(home string) string {
 const agySummariesSQL = "SELECT conversation_id, last_modified_time, workspace_uris, parent_conversation_id" +
 	" FROM conversation_summaries ORDER BY last_modified_time DESC LIMIT 50"
 
-// resolveAntigravity binds an agy pane to its conversation. Antigravity records
-// no pid against a conversation, so the proof is the pair the plan names: the
-// workspace a row ran in and the time it was last written. Exactly one row whose
-// workspace holds the pane's cwd and whose last write is not older than the
-// pane process is the session; zero or several matching rows is pending — never
-// a guess — and an absent database or a failed query stays pending too. A row
-// naming the cwd EXACTLY outranks one that only holds it as an ancestor, since
-// Antigravity records the whole workspace chain and a peer can share the parent.
+// resolveAntigravity binds an agy pane to its conversation.
+//
+// Proof order (strongest first):
+//  1. Explicit CLI flag (--conversation / --resume / -r).
+//  2. Open file descriptors of the agy process itself: each running agy opens
+//     its active `conversations/<id>.db` (plus -wal/-shm) and `brain/<id>`
+//     directories, which binds a pane 1-to-1 even when several agy panes share
+//     the same workspace.
+//  3. Fallback to conversation_summaries.db: a single root row whose workspace
+//     holds the pane's cwd and whose last write is not older than the pane.
 func resolveAntigravity(ctx context.Context, home string, p paneProc) (transcript, resolveOutcome) {
 	root := agyRoot(home)
-	db := filepath.Join(root, "conversation_summaries.db")
-	if !fileExists(db) {
-		return transcript{}, resolvePending
+	if id := argvValue(p.argv, "--conversation", "--resume", "-r"); id != "" {
+		return agyBind(root, id)
 	}
-	out, err := convRun(ctx, "sqlite3", "-readonly", "-json", db, agySummariesSQL)
-	if err != nil {
+	var summaryOut []byte
+	summaryLoaded := false
+	loadSummaries := func() []byte {
+		if summaryLoaded {
+			return summaryOut
+		}
+		summaryLoaded = true
+		db := filepath.Join(root, "conversation_summaries.db")
+		if !fileExists(db) {
+			return nil
+		}
+		out, err := convRun(ctx, "sqlite3", "-readonly", "-json", db, agySummariesSQL)
+		if err != nil {
+			return nil
+		}
+		summaryOut = out
+		return summaryOut
+	}
+	if p.pid > 0 {
+		dbIDs, brainIDs := agyOpenConversationIDs(root, convOpenFiles(ctx, p.pid))
+		if id := agyPickOpenID(dbIDs, true, loadSummaries); id != "" {
+			return agyBind(root, id)
+		}
+		if len(dbIDs) == 0 {
+			if id := agyPickOpenID(brainIDs, false, loadSummaries); id != "" {
+				return agyBind(root, id)
+			}
+		}
+	}
+	out := loadSummaries()
+	if len(out) == 0 {
 		return transcript{}, resolvePending
 	}
 	id := agyConversation(out, p)
 	if id == "" {
 		return transcript{}, resolvePending
 	}
+	return agyBind(root, id)
+}
+
+func agyBind(root, id string) (transcript, resolveOutcome) {
 	if path := agyTranscript(root, id); path != "" {
 		return transcript{harness: harnessAntigravity, path: path, sessionID: id}, resolveFound
 	}
-	// The index names a conversation whose step log is not on disk yet: a
+	// The conversation is proven, its step log is just not on disk yet: a
 	// fresh session before its first turn is written, not a guess.
 	return transcript{}, resolvePending
+}
+
+// agyOpenConversationIDs extracts the conversation ids an agy process holds
+// open: `conversations/<id>.db` (including -wal/-shm) in dbIDs, and
+// `brain/<id>` directories/files in brainIDs.
+func agyOpenConversationIDs(root string, paths []string) (dbIDs, brainIDs []string) {
+	if len(paths) == 0 {
+		return nil, nil
+	}
+	roots := []string{filepath.Clean(root)}
+	if resolved, err := filepath.EvalSymlinks(root); err == nil && resolved != roots[0] {
+		roots = append(roots, resolved)
+	}
+	seenDB := map[string]bool{}
+	seenBrain := map[string]bool{}
+	for _, path := range paths {
+		clean := filepath.Clean(path)
+		for _, r := range roots {
+			if rel, ok := strings.CutPrefix(clean, r+string(filepath.Separator)); ok {
+				if rest, ok := strings.CutPrefix(rel, "conversations"+string(filepath.Separator)); ok {
+					if !strings.ContainsRune(rest, filepath.Separator) {
+						if id := agyDBNameID(rest); id != "" && !seenDB[id] {
+							seenDB[id] = true
+							dbIDs = append(dbIDs, id)
+						}
+					}
+					break
+				}
+				if rest, ok := strings.CutPrefix(rel, "brain"+string(filepath.Separator)); ok {
+					id := rest
+					if i := strings.IndexRune(rest, filepath.Separator); i >= 0 {
+						id = rest[:i]
+					}
+					if id != "" && id != "." && id != ".." && !seenBrain[id] {
+						seenBrain[id] = true
+						brainIDs = append(brainIDs, id)
+					}
+					break
+				}
+			}
+		}
+	}
+	return dbIDs, brainIDs
+}
+
+// agyDBNameID strips SQLite's .db / .db-wal / .db-shm suffixes from a file
+// under conversations/ to recover its conversation id.
+func agyDBNameID(name string) string {
+	for _, suf := range []string{".db-wal", ".db-shm", ".db"} {
+		if id, ok := strings.CutSuffix(name, suf); ok {
+			return id
+		}
+	}
+	return ""
+}
+
+// agyPickOpenID selects the conversation id from the set a single agy PID has
+// open. A single id needs no database query. When multiple ids are open,
+// cascade children (parent_conversation_id set) are filtered out via
+// conversation_summaries.db; if allowNewest is true (conversations/*.db opened
+// directly by this PID), the most recently modified root wins when this PID
+// switched conversations and left an older handle open.
+func agyPickOpenID(ids []string, allowNewest bool, loadSummaries func() []byte) string {
+	if len(ids) == 0 {
+		return ""
+	}
+	if len(ids) == 1 {
+		return ids[0]
+	}
+	out := loadSummaries()
+	if len(out) == 0 {
+		return ""
+	}
+	var rows []struct {
+		ID     string `json:"conversation_id"`
+		Mod    string `json:"last_modified_time"`
+		Parent string `json:"parent_conversation_id"`
+	}
+	if json.Unmarshal(out, &rows) != nil {
+		return ""
+	}
+	want := make(map[string]bool, len(ids))
+	for _, id := range ids {
+		want[id] = true
+	}
+	isChild := map[string]bool{}
+	modByID := map[string]int64{}
+	for _, r := range rows {
+		if !want[r.ID] {
+			continue
+		}
+		if r.Parent != "" {
+			isChild[r.ID] = true
+			continue
+		}
+		modByID[r.ID] = agyTime(r.Mod)
+	}
+	var roots []string
+	for _, id := range ids {
+		if !isChild[id] {
+			roots = append(roots, id)
+		}
+	}
+	if len(roots) == 1 {
+		return roots[0]
+	}
+	if !allowNewest || len(roots) == 0 {
+		return ""
+	}
+	best := ""
+	var bestTime int64
+	for _, id := range roots {
+		if t := modByID[id]; t > bestTime {
+			best, bestTime = id, t
+		}
+	}
+	return best
+}
+
+// openFilesOf returns the absolute paths currently opened by pid.
+func openFilesOf(ctx context.Context, pid int) []string {
+	if pid <= 0 {
+		return nil
+	}
+	if isLinux {
+		return procOpenFiles(pid)
+	}
+	out, err := exec.CommandContext(ctx, "lsof", "-a", "-p", strconv.Itoa(pid), "-Fn").Output()
+	if err != nil {
+		return nil
+	}
+	return parseLsofNames(out)
+}
+
+// parseLsofNames extracts absolute file paths from `lsof -Fn` output.
+func parseLsofNames(out []byte) []string {
+	var paths []string
+	for _, line := range strings.Split(string(out), "\n") {
+		if strings.HasPrefix(line, "n/") {
+			paths = append(paths, line[1:])
+		}
+	}
+	return paths
+}
+
+// procStartTime returns pid's start time as Unix seconds, or 0 when unknown.
+func procStartTime(ctx context.Context, pid int) int64 {
+	if pid <= 0 {
+		return 0
+	}
+	if isLinux {
+		return procStart(pid)
+	}
+	out, err := exec.CommandContext(ctx, "ps", "-o", "lstart=", "-p", strconv.Itoa(pid)).Output()
+	if err != nil {
+		return 0
+	}
+	return parseLstart(string(out), time.Local)
+}
+
+// parseLstart parses `ps -o lstart=` output (e.g. "Fri Dec  4 17:25:42 2026").
+func parseLstart(s string, loc *time.Location) int64 {
+	s = strings.TrimSpace(s)
+	if s == "" {
+		return 0
+	}
+	if loc == nil {
+		loc = time.Local
+	}
+	if t, err := time.ParseInLocation(time.ANSIC, s, loc); err == nil {
+		return t.Unix()
+	}
+	return 0
 }
 
 // agyConversation picks the one conversation a pane owns out of the summary
