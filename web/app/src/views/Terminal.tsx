@@ -3,10 +3,11 @@ import { checkPin, type Device, repin } from "../crypto/device";
 import { dbg } from "../debug";
 import { getMux, type Mux, releaseMux } from "../net/mux";
 import { TermSession, type SysStats } from "../net/relay";
+import type { TabAction } from "../net/ctrl";
 import { Sftp } from "../net/sftp";
 import { runExec, type ExecResult } from "../net/exec";
 import { saveUpload, sweepUploads, uploadsRoot } from "../net/uploads";
-import type { Msg, Node } from "../proto/webproto";
+import type { Msg, Node, TermState } from "../proto/webproto";
 import { navigate, onLinkClick } from "../router";
 import { muxer } from "../shell";
 import { createTerminal, type Terminal as Widget } from "../term/terminal";
@@ -14,6 +15,7 @@ import { toggleTheme, useTheme } from "../theme";
 import { Files, debugCaches, lastCwd, prefetchRepo } from "./Files";
 import { gitCmd } from "./changes";
 import { Icon } from "./icons";
+import { TerminalTabs } from "./TerminalTabs";
 
 type Status =
   | "starting" // widget loading
@@ -62,6 +64,7 @@ export function Terminal(p: { name: string; room: Msg; device: Device; relay: st
   const [dir, setDir] = useState(""); // the shell's folder, for the status bar
   const [branch, setBranch] = useState(""); // git branch under it
   const [stats, setStats] = useState<SysStats | null>(null); // cpu/mem/disk sample
+  const [termState, setTermState] = useState<TermState | null>(null); // muxer tabs + agent state
   const { theme } = useTheme();
   const branchCache = useRef(new Map<string, string>());
 
@@ -148,6 +151,7 @@ export function Terminal(p: { name: string; room: Msg; device: Device; relay: st
     if (!t || disposed.current) return;
     window.clearTimeout(timer.current);
     sess.current?.close();
+    setTermState(null);
     setMsg("");
     if (!cur) return setStatus("missing");
     if (!cur.online || !cur.host_key) return setStatus("waiting");
@@ -279,17 +283,21 @@ export function Terminal(p: { name: string; room: Msg; device: Device; relay: st
     return () => window.clearInterval(id);
   }, [status, scheduleWarm, setWhere]);
 
-  // The status bar's CPU/memory/disk sample, while a session is live.
+  // Poll TermState while a session is live: one request refreshes both the
+  // status bar's CPU/memory/disk sample and the muxer tab strip.
   useEffect(() => {
     if (status !== "open") {
       setStats(null);
+      setTermState(null);
       return;
     }
     let alive = true;
     const tick = () => {
       if (document.visibilityState !== "visible") return;
-      void sess.current?.stats().then((s) => {
-        if (alive && s) setStats(s);
+      void sess.current?.state().then((s) => {
+        if (!alive) return;
+        setTermState(s);
+        if (s?.stats) setStats(s.stats);
       }, () => {});
     };
     tick();
@@ -299,6 +307,24 @@ export function Terminal(p: { name: string; room: Msg; device: Device; relay: st
       window.clearInterval(id);
     };
   }, [status]);
+
+  const onTabAction = useCallback(
+    (action: TabAction, opts?: { id?: string; workspace?: string; harness?: string }) => {
+      const s = sess.current;
+      if (!s || statusRef.current !== "open") return;
+      void s.tabAction(action, opts).then((next) => {
+        if (disposed.current || sess.current !== s) return;
+        setTermState(next);
+        if (next?.stats) setStats(next.stats);
+        if (next?.cwd && next.cwd !== liveCwd.current) {
+          setWhere(next.cwd);
+          scheduleWarm(next.cwd);
+        }
+        widget.current?.focus();
+      }, () => {});
+    },
+    [scheduleWarm, setWhere],
+  );
 
   // A console handle to check the prefetch: `await __tunn.cwd()`, then
   // `await __tunn.prefetch()`, then `__tunn.caches()`.
@@ -520,6 +546,7 @@ export function Terminal(p: { name: string; room: Msg; device: Device; relay: st
           <Icon name="folder" />
         </button>
       </header>
+      {open && !!termState?.tabs?.length && <TerminalTabs state={termState} onAction={onTabAction} />}
       <div class="termbox">
         <div class="term" ref={el} />
         {note && <div class="toast" role="status">{note}</div>}

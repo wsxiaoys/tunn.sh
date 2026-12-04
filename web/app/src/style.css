@@ -534,6 +534,219 @@ body::before {
     display: none;
   }
 }
+/* desktop muxer tab strip: compact single row, scrolls horizontally */
+.tabstrip {
+  flex: none;
+  height: 30px;
+  background: var(--panel);
+  border-bottom: 1px solid var(--line);
+  user-select: none;
+  -webkit-user-select: none;
+}
+.tabstrip-track {
+  display: flex;
+  align-items: stretch;
+  height: 100%;
+  padding: 0 6px;
+  gap: 2px;
+  overflow-x: auto;
+  overflow-y: hidden;
+  white-space: nowrap;
+  scrollbar-width: none;
+}
+.tabstrip-track::-webkit-scrollbar {
+  display: none;
+}
+.tabstrip-group {
+  display: inline-flex;
+  align-items: stretch;
+  gap: 2px;
+  flex: none;
+}
+.tabstrip-group.grouped + .tabstrip-group.grouped {
+  margin-left: 6px;
+  padding-left: 8px;
+  border-left: 1px solid var(--line);
+}
+.tabstrip-ws {
+  display: inline-flex;
+  align-items: center;
+  padding: 0 6px 0 4px;
+  color: var(--muted);
+  font: 11px var(--mono);
+  opacity: 0.85;
+  max-width: 12em;
+  overflow: hidden;
+  text-overflow: ellipsis;
+}
+.tabstrip-item {
+  display: inline-flex;
+  align-items: center;
+  flex: none;
+  max-width: 200px;
+  border-bottom: 2px solid transparent;
+  color: var(--muted);
+}
+.tabstrip-item.active {
+  color: var(--text);
+  background: var(--bg);
+  border-bottom-color: var(--accent);
+}
+.tabstrip-item:hover:not(.active) {
+  color: var(--text);
+  background: var(--sel);
+}
+.tabstrip-tab {
+  display: inline-flex;
+  align-items: center;
+  gap: 6px;
+  height: 100%;
+  min-width: 0;
+  padding: 0 8px;
+  border: 0;
+  border-radius: 0;
+  background: transparent;
+  color: inherit;
+  font: 12px var(--mono);
+  cursor: pointer;
+}
+.tabstrip-item.active .tabstrip-tab {
+  font-weight: 600;
+}
+.tabstrip-title {
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+.tab-dot {
+  flex: none;
+  width: 7px;
+  height: 7px;
+  border-radius: 50%;
+  background: var(--muted);
+}
+.tab-dot.ok {
+  background: var(--accent);
+}
+.tab-dot.warn {
+  background: var(--warn);
+}
+.tab-dot.bad {
+  background: var(--bad);
+}
+.tab-dot.muted {
+  background: var(--muted);
+}
+.tabstrip-close {
+  display: grid;
+  place-items: center;
+  width: 18px;
+  height: 18px;
+  margin-right: 4px;
+  flex: none;
+  padding: 0;
+  border: 0;
+  border-radius: 4px;
+  background: transparent;
+  color: var(--muted);
+  opacity: 0;
+  cursor: pointer;
+}
+.tabstrip-item.active .tabstrip-close,
+.tabstrip-item:hover .tabstrip-close,
+.tabstrip-item:focus-within .tabstrip-close {
+  opacity: 0.75;
+}
+.tabstrip-close:hover,
+.tabstrip-close:focus-visible {
+  opacity: 1;
+  background: var(--sel);
+  color: var(--text);
+}
+.tabstrip-close .icon-svg {
+  width: 11px;
+  height: 11px;
+}
+.tabstrip-add {
+  display: grid;
+  place-items: center;
+  align-self: center;
+  width: 22px;
+  height: 22px;
+  margin-left: 2px;
+  flex: none;
+  padding: 0;
+  border: 0;
+  border-radius: 5px;
+  background: transparent;
+  color: var(--muted);
+  cursor: pointer;
+}
+.tabstrip-add:hover,
+.tabstrip-add:focus-visible {
+  background: var(--sel);
+  color: var(--text);
+}
+.tabstrip-add .icon-svg {
+  width: 13px;
+  height: 13px;
+}
+.tabstrip-scrim {
+  position: fixed;
+  inset: 0;
+  z-index: 39;
+}
+.tabstrip-menu {
+  position: fixed;
+  z-index: 40;
+  display: flex;
+  flex-direction: column;
+  width: 180px;
+  padding: 4px;
+  border: 1px solid var(--line);
+  border-radius: 8px;
+  background: var(--panel);
+  box-shadow: 0 8px 24px rgba(0, 0, 0, 0.28);
+  font-size: 13px;
+}
+.tabstrip-menu > button {
+  display: flex;
+  align-items: center;
+  gap: 8px;
+  height: 28px;
+  padding: 0 8px;
+  border: 0;
+  border-radius: 5px;
+  background: transparent;
+  color: var(--text);
+  font: inherit;
+  text-align: left;
+  cursor: pointer;
+}
+.tabstrip-menu > button:hover,
+.tabstrip-menu > button:focus-visible {
+  background: var(--sel);
+}
+.tabstrip-menu > button.default {
+  font-weight: 600;
+}
+.tabstrip-menu-label {
+  flex: 1;
+}
+.tabstrip-menu .icon-svg {
+  width: 14px;
+  height: 14px;
+  color: var(--muted);
+  flex: none;
+}
+.tabstrip-menu > button.default .icon-svg {
+  color: var(--accent);
+}
+.tabstrip-sep {
+  height: 1px;
+  margin: 4px;
+  background: var(--line);
+}
 .termbox {
   position: relative;
   flex: 1;
