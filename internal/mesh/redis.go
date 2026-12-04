@@ -73,9 +73,10 @@ var (
 // captured when a directory is built.
 var presenceResyncInterval = 60 * time.Second
 
-func redisNodeKey(key string) string     { return redisNodePrefix + key }
-func redisEdgeKey(id string) string      { return redisEdgePrefix + id }
-func redisEdgeNodesKey(id string) string { return redisEdgePrefix + id + ":nodes" }
+func redisNodeKey(key string) string       { return redisNodePrefix + key }
+func redisNodeAgentsKey(key string) string { return redisNodePrefix + key + ":agents" }
+func redisEdgeKey(id string) string        { return redisEdgePrefix + id }
+func redisEdgeNodesKey(id string) string   { return redisEdgePrefix + id + ":nodes" }
 
 // redisCtx bounds one directory or bus operation: the one bound the mesh
 // shares with the store and pair (redisretry.Timeout), rather than the mesh's
@@ -147,16 +148,19 @@ const (
 	eventNodeOnline  = "node.online"          // a node registered on an edge
 	eventNodeOffline = "node.offline"         // a node disconnected from an edge
 	eventNodeKick    = "node.kick"            // a node reconnected: drop its tunnels older than OlderThan
+	eventAgents      = "agents"               // a node's agent snapshot changed (payload-less wake)
 )
 
 // meshEvent is one message on tunn:events. Edge is the sending edge, so an
 // edge ignores its own messages. room.changed, published by the redis store,
 // carries the room's revision and whether the change closed it; node.online
-// carries the lease the edge wrote, for the other edges' presence views.
+// carries the lease the edge wrote, for the other edges' presence views;
+// agents carries only {room, node} as a payload-less wake.
 type meshEvent struct {
 	Type      string `json:"type"`
 	Edge      string `json:"edge"`
 	Room      string `json:"room,omitempty"`
+	Node      string `json:"node,omitempty"`
 	Rev       uint64 `json:"rev,omitempty"`
 	Closed    bool   `json:"closed,omitempty"`
 	Key       string `json:"key,omitempty"`
@@ -208,12 +212,24 @@ type redisDirectory struct {
 	// not only a later expiry someone has to explain. Guarded by mu.
 	refreshFails int
 	refreshSince time.Time
+
+	// agentsWakeTimers coalesces payload-less `agents` wake events per node key
+	// over agentsWakeDebounce before publishing on tunn:events. Guarded by mu.
+	agentsWakeTimers map[string]*time.Timer
+	agentsWakeDelay  time.Duration
 }
+
+// agentsWakeDebounce bounds how often a holding edge publishes a payload-less
+// `agents` wake event on tunn:events per node. A package var so tests can
+// shrink it.
+var agentsWakeDebounce = 350 * time.Millisecond
 
 func newRedisDirectory(c *redis.Client, edgeID, edgeAddr, region string) *redisDirectory {
 	return &redisDirectory{c: c, edgeID: edgeID, edgeAddr: edgeAddr, region: region,
-		resyncInterval: presenceResyncInterval,
-		local:          newLocalDirectory(), held: map[string]heldNode{}, presence: map[string]nodeLease{}}
+		resyncInterval:   presenceResyncInterval,
+		agentsWakeDelay:  agentsWakeDebounce,
+		agentsWakeTimers: map[string]*time.Timer{},
+		local:            newLocalDirectory(), held: map[string]heldNode{}, presence: map[string]nodeLease{}}
 }
 
 func (d *redisDirectory) lease(n *Node, e epoch) nodeLease {

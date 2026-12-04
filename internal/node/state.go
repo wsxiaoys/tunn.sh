@@ -117,7 +117,7 @@ func termState(ctx context.Context, t term) TermState {
 	if m := activeMuxer(ctx, t); m != nil {
 		if m.tabs != nil {
 			st.Muxer = m.name
-			st.Tabs, st.Cwd = m.tabs(ctx, t)
+			st.Tabs, st.Cwd, _ = m.tabs(ctx, t)
 			detectTabHarness(ctx, st.Tabs)
 		} else if m.cwd != nil {
 			st.Cwd = m.cwd(ctx, t)

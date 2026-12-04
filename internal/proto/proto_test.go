@@ -365,3 +365,210 @@ func TestDirectTicketSNIRoundTripAndNonCollision(t *testing.T) {
 		}
 	}
 }
+
+func TestTypeAgentsJSONAndSanitize(t *testing.T) {
+	msg := Msg{
+		Type: TypeAgents,
+		Seq:  7,
+		Agents: []Agent{{
+			Tab:            "pane-1",
+			Title:          "fix bug",
+			Workspace:      "ws-1",
+			WorkspaceLabel: "api",
+			Harness:        "claude",
+			State:          "blocked",
+			Kind:           "permission",
+			Since:          "2026-12-04T12:00:00Z",
+		}},
+	}
+	b, err := json.Marshal(msg)
+	if err != nil {
+		t.Fatal(err)
+	}
+	raw := string(b)
+	for _, want := range []string{
+		`"type":"agents"`,
+		`"seq":7`,
+		`"tab":"pane-1"`,
+		`"title":"fix bug"`,
+		`"workspace":"ws-1"`,
+		`"workspace_label":"api"`,
+		`"harness":"claude"`,
+		`"state":"blocked"`,
+		`"kind":"permission"`,
+		`"since":"2026-12-04T12:00:00Z"`,
+	} {
+		if !strings.Contains(raw, want) {
+			t.Errorf("JSON missing %s: %s", want, raw)
+		}
+	}
+	var got Msg
+	if err := json.Unmarshal(b, &got); err != nil {
+		t.Fatal(err)
+	}
+	if got.Type != TypeAgents || got.Seq != 7 || len(got.Agents) != 1 || got.Agents[0] != msg.Agents[0] {
+		t.Fatalf("round-trip = %+v, want %+v", got, msg)
+	}
+
+	// Cap at MaxAgentsPerNode (32).
+	many := make([]Agent, 40)
+	for i := range many {
+		many[i] = Agent{Tab: "t", State: "working"}
+	}
+	san, ok := SanitizeAgents(many)
+	if !ok || len(san) != MaxAgentsPerNode {
+		t.Fatalf("cap = (%d, %v), want (%d, true)", len(san), ok, MaxAgentsPerNode)
+	}
+
+	// Truncate tab/title/workspace/workspace_label to 120 bytes (UTF-8 safe).
+	longASCII := strings.Repeat("a", 200)
+	// 41 3-byte runes = 123 bytes -> must truncate to 40 runes = 120 bytes.
+	longUTF8 := strings.Repeat("中", 41)
+	san, ok = SanitizeAgents([]Agent{{
+		Tab:            longASCII,
+		Title:          longUTF8,
+		Workspace:      longASCII,
+		WorkspaceLabel: longUTF8,
+		State:          "idle",
+	}})
+	if !ok || len(san) != 1 {
+		t.Fatalf("truncate failed: (%+v, %v)", san, ok)
+	}
+	if len(san[0].Tab) != 120 || len(san[0].Workspace) != 120 {
+		t.Errorf("ASCII field lengths = %d, %d; want 120", len(san[0].Tab), len(san[0].Workspace))
+	}
+	if len(san[0].Title) != 120 || san[0].Title != strings.Repeat("中", 40) {
+		t.Errorf("UTF-8 title = %q (%d B), want 40 runes (120 B)", san[0].Title, len(san[0].Title))
+	}
+	if len(san[0].WorkspaceLabel) != 120 || san[0].WorkspaceLabel != strings.Repeat("中", 40) {
+		t.Errorf("UTF-8 workspace_label = %q (%d B), want 40 runes (120 B)", san[0].WorkspaceLabel, len(san[0].WorkspaceLabel))
+	}
+
+	// Invalid states and kinds drop the whole message.
+	badCases := [][]Agent{
+		{{Tab: "t1", State: "running"}},
+		{{Tab: "t1", State: ""}},
+		{{Tab: "t1", State: "working", Kind: "permission"}},
+		{{Tab: "t1", State: "blocked", Kind: "bogus"}},
+		{{Tab: "t1", State: "idle"}, {Tab: "t2", State: "invalid"}},
+	}
+	for _, tc := range badCases {
+		if _, ok := SanitizeAgents(tc); ok {
+			t.Errorf("SanitizeAgents(%+v) = ok, want drop", tc)
+		}
+	}
+
+	// Empty input returns a non-nil empty slice.
+	empty, ok := SanitizeAgents(nil)
+	if !ok || empty == nil || len(empty) != 0 {
+		t.Fatalf("empty = (%#v, %v), want non-nil empty slice", empty, ok)
+	}
+}
+
+func TestSanitizeAgentsStripsControlBytes(t *testing.T) {
+	in := []Agent{
+		{
+			Tab:            "pane\x00-1\n",
+			Title:          "build\nforged\x1b[31mred\x00\x7f!",
+			Workspace:      "ws\x1b-1\x7f",
+			WorkspaceLabel: "api\n\x00label",
+			Harness:        "clau\x1b[0mde\n\x00\x7f",
+			State:          "working",
+		},
+		{
+			Tab:     "pane-2",
+			Title:   "fix: build error",
+			Harness: "claude",
+			State:   "idle",
+		},
+	}
+
+	got, ok := SanitizeAgents(in)
+	if !ok || len(got) != 2 {
+		t.Fatalf("SanitizeAgents = (%+v, %v), want 2 entries and ok=true", got, ok)
+	}
+
+	a := got[0]
+	if a.Tab != "pane-1" {
+		t.Errorf("Tab = %q, want %q", a.Tab, "pane-1")
+	}
+	if a.Title != "buildforged[31mred!" {
+		t.Errorf("Title = %q, want %q", a.Title, "buildforged[31mred!")
+	}
+	if a.Workspace != "ws-1" {
+		t.Errorf("Workspace = %q, want %q", a.Workspace, "ws-1")
+	}
+	if a.WorkspaceLabel != "apilabel" {
+		t.Errorf("WorkspaceLabel = %q, want %q", a.WorkspaceLabel, "apilabel")
+	}
+	if a.Harness != "clau[0mde" {
+		t.Errorf("Harness = %q, want %q", a.Harness, "clau[0mde")
+	}
+	for _, field := range []string{a.Tab, a.Title, a.Workspace, a.WorkspaceLabel, a.Harness} {
+		if strings.ContainsAny(field, "\n\x1b\x00\x7f") {
+			t.Errorf("field %q still contains control bytes", field)
+		}
+	}
+
+	if got[1].Title != "fix: build error" {
+		t.Errorf("normal Title = %q, want %q", got[1].Title, "fix: build error")
+	}
+}
+
+func TestSanitizeAgentsValidatesPastCapAndSinceRFC3339(t *testing.T) {
+	// An invalid state at index >= MaxAgentsPerNode must drop the entire
+	// message rather than being silently sliced off by the 32-agent cap.
+	badStatePastCap := make([]Agent, MaxAgentsPerNode+1)
+	for i := 0; i < MaxAgentsPerNode; i++ {
+		badStatePastCap[i] = Agent{Tab: "t", State: "working"}
+	}
+	badStatePastCap[MaxAgentsPerNode] = Agent{Tab: "t-bad", State: "bogus"}
+	if _, ok := SanitizeAgents(badStatePastCap); ok {
+		t.Fatal("invalid state at index 32 was sliced off instead of dropping the message")
+	}
+
+	// Same for an invalid kind at index >= MaxAgentsPerNode.
+	badKindPastCap := make([]Agent, MaxAgentsPerNode+1)
+	for i := 0; i < MaxAgentsPerNode; i++ {
+		badKindPastCap[i] = Agent{Tab: "t", State: "idle"}
+	}
+	badKindPastCap[MaxAgentsPerNode] = Agent{Tab: "t-bad", State: "working", Kind: "permission"}
+	if _, ok := SanitizeAgents(badKindPastCap); ok {
+		t.Fatal("invalid kind at index 32 was sliced off instead of dropping the message")
+	}
+
+	// Valid RFC3339 Since values (and empty) pass; malformed Since drops the message.
+	for _, good := range []string{"", "2026-12-04T12:00:00Z", "2026-12-04T12:00:00+02:00", "2026-12-04T12:00:00.123Z"} {
+		got, ok := SanitizeAgents([]Agent{{Tab: "t1", State: "working", Since: good}})
+		if !ok || len(got) != 1 || got[0].Since != good {
+			t.Fatalf("SanitizeAgents(since=%q) = (%+v, %v), want preserved", good, got, ok)
+		}
+	}
+	for _, bad := range []string{
+		"not-a-timestamp",
+		"2026-12-04 12:00:00",
+		"2026-12-04T12:00:00Z\x1b[31m",
+		"2026-12-04T12:00:00Z\n",
+	} {
+		if got, ok := SanitizeAgents([]Agent{{Tab: "t1", State: "working", Since: bad}}); ok {
+			t.Fatalf("SanitizeAgents(bad since=%q) = (%+v, true), want drop", bad, got)
+		}
+	}
+
+	// CR (\r) and C1 CSI (\u009b) are also stripped from all text fields.
+	got, ok := SanitizeAgents([]Agent{{
+		Tab:            "p\r1\u009b",
+		Title:          "a\rb\u009bc",
+		Workspace:      "w\rs",
+		WorkspaceLabel: "l\rbl",
+		Harness:        "cl\raude",
+		State:          "idle",
+	}})
+	if !ok || len(got) != 1 {
+		t.Fatalf("SanitizeAgents(CR/C1) = (%+v, %v)", got, ok)
+	}
+	if got[0].Tab != "p1" || got[0].Title != "abc" || got[0].Workspace != "ws" ||
+		got[0].WorkspaceLabel != "lbl" || got[0].Harness != "claude" {
+		t.Fatalf("CR/C1 not stripped cleanly: %+v", got[0])
+	}
+}

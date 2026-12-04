@@ -65,7 +65,7 @@ func convTargetOf(ctx context.Context, t term, want string) (convTarget, bool) {
 		// one whose muxer has no structured tab query) resolves no agent.
 		return convTarget{}, false
 	}
-	tabs, _ := m.tabs(ctx, t)
+	tabs, _, _ := m.tabs(ctx, t)
 	var chosen *Tab
 	for i := range tabs {
 		if want != "" {

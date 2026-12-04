@@ -151,6 +151,12 @@ func Run(ctx context.Context, cfg Config) error {
 		go direct.serve(ctx)
 	}
 
+	// Start the muxer agent observer for the process lifetime so per-tab since
+	// timestamps survive a relay reconnect.
+	agents := newAgentObserver(cfg.Shell, cfg.Log)
+	srv.agents = agents
+	go agents.serve(ctx)
+
 	// Watch local network changes and host sleep/wake for the whole process, so
 	// a laptop that wakes or switches Wi-Fi recovers at once: the backoff sleeps
 	// below wake on an event, and a live tunnel is probed for liveness instead
@@ -572,6 +578,8 @@ func handshake(sess *yamux.Session, cfg Config, srv *innerServer, direct *direct
 	// on this stream; clear it when the connection ends.
 	direct.setControl(ctrl)
 	defer direct.setControl(nil)
+	srv.agents.setControl(ctrl)
+	defer srv.agents.setControl(nil)
 	srv.setKeys(w.AuthorizedKeys)
 
 	// Record the live connection for `tunn status` (best-effort; the writer

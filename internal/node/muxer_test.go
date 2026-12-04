@@ -170,7 +170,10 @@ func TestHerdrTabs(t *testing.T) {
 		}
 		return nil, errors.New("unexpected " + name)
 	})
-	tabs, cwd := herdrTabs(context.Background(), term{shell: "herdr"})
+	tabs, cwd, err := herdrTabs(context.Background(), term{shell: "herdr"})
+	if err != nil {
+		t.Fatalf("herdrTabs err = %v", err)
+	}
 	if cwd != work {
 		t.Fatalf("cwd = %q, want %q", cwd, work)
 	}
@@ -607,7 +610,10 @@ func TestHerdrPaneListStatus(t *testing.T) {
 		}
 		return nil, errors.New("unexpected " + name)
 	})
-	tabs, cwd := herdrTabs(context.Background(), term{shell: "herdr"})
+	tabs, cwd, err := herdrTabs(context.Background(), term{shell: "herdr"})
+	if err != nil {
+		t.Fatalf("herdrTabs err = %v", err)
+	}
 	if cwd != work {
 		t.Fatalf("cwd = %q, want %q", cwd, work)
 	}

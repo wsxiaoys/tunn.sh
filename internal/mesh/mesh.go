@@ -274,22 +274,33 @@ func (m *Mesh) Serve(conn io.ReadWriteCloser, key, publicIP string) error {
 
 	// The control stream stays open: a node that goes away closes it, and a
 	// node's live "candidates" refresh updates its candidates — and, on
-	// Redis, its lease — without reconnecting.
+	// Redis, its lease — without reconnecting. Join it before unregistering so
+	// no in-flight setAgents/updateLease races with remove(n).
+	ctrlDone := make(chan struct{})
 	go func() {
+		defer close(ctrlDone)
 		for {
 			msg, err := ctrl.Recv()
 			if err != nil {
 				_ = sess.Close()
 				return
 			}
-			if msg.Type == proto.TypeCandidates {
+			switch msg.Type {
+			case proto.TypeCandidates:
 				n.setCandidates(cleanCandidates(msg.Candidates))
 				n.setNAT(cleanNAT(msg.NAT))
 				m.nodes.updateLease(n)
+			case proto.TypeAgents:
+				if agents, ok := proto.SanitizeAgents(msg.Agents); ok {
+					if m.nodes.setAgents(n, msg.Seq, agents) {
+						m.bump()
+					}
+				}
 			}
 		}
 	}()
 	<-sess.CloseChan()
+	<-ctrlDone
 	return nil
 }
 
@@ -500,4 +511,10 @@ func (m *Mesh) Online(roomID string) []NodeInfo {
 	}
 	sort.Slice(out, func(i, j int) bool { return out[i].Name < out[j].Name })
 	return out
+}
+
+// Agents batch-reads the latest agent snapshots for the given node keys: one
+// Redis MGET round trip on a shared mesh, or an in-memory map read locally.
+func (m *Mesh) Agents(keys []string) map[string][]proto.Agent {
+	return m.nodes.agents(keys)
 }

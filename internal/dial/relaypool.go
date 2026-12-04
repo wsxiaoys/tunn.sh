@@ -2,6 +2,7 @@ package dial
 
 import (
 	"bufio"
+	"bytes"
 	"context"
 	"crypto/sha256"
 	"encoding/hex"
@@ -34,8 +35,9 @@ import (
 // transparently falls back to the legacy single-shot sessions.
 
 // relayPoolIdle is how long a pooled connection may sit unused before the reaper
-// closes it. It matches the desktop ControlMaster's ControlPersist=300.
-const relayPoolIdle = 5 * time.Minute
+// closes it. It matches the desktop ControlMaster's ControlPersist=300. It is a
+// var (test seam) so tests can shrink the idle window.
+var relayPoolIdle = 5 * time.Minute
 
 // relayPoolSweep is how often the reaper checks for idle connections.
 const relayPoolSweep = 30 * time.Second
@@ -120,15 +122,35 @@ type relayConn struct {
 	key    string
 	client *ssh.Client
 
-	mu       sync.Mutex
-	mux      *relaySignalMux
-	noSignal bool
-	lastUsed time.Time
+	mu        sync.Mutex
+	mux       *relaySignalMux
+	noSignal  bool
+	lastUsed  time.Time
+	watchRefs int
 }
 
 // touch marks the connection as recently used.
 func (rc *relayConn) touch() {
 	rc.mu.Lock()
+	rc.lastUsed = time.Now()
+	rc.mu.Unlock()
+}
+
+// acquireWatch pins the connection as in use by an open RoomWatch, so the
+// idle reaper never closes it while the watch is live.
+func (rc *relayConn) acquireWatch() {
+	rc.mu.Lock()
+	rc.watchRefs++
+	rc.lastUsed = time.Now()
+	rc.mu.Unlock()
+}
+
+// releaseWatch drops the watch pin from acquireWatch.
+func (rc *relayConn) releaseWatch() {
+	rc.mu.Lock()
+	if rc.watchRefs > 0 {
+		rc.watchRefs--
+	}
 	rc.lastUsed = time.Now()
 	rc.mu.Unlock()
 }
@@ -203,7 +225,7 @@ func (p *RelayPool) sweep() {
 	var dead []*relayConn
 	for key, rc := range p.entries {
 		rc.mu.Lock()
-		idle := rc.lastUsed.Before(cutoff)
+		idle := rc.watchRefs == 0 && rc.lastUsed.Before(cutoff)
 		rc.mu.Unlock()
 		if idle {
 			dead = append(dead, rc)
@@ -315,6 +337,88 @@ func RoomInfo(ctx context.Context, cfg RelayClientConfig) ([]byte, error) {
 		return run()
 	}
 	return out, err
+}
+
+// roomWatchMaxLine bounds a single `info --json --watch` snapshot line.
+const roomWatchMaxLine = 4 * 1024 * 1024
+
+// RoomWatch opens `info --json --watch` on the pooled relay connection for cfg
+// and delivers each newline-delimited JSON snapshot line to onLine until ctx is
+// cancelled or the stream ends. It reuses DefaultRelayPool() when cfg.Pool is
+// nil, and retries once if the pooled connection was already dead before any
+// line arrived.
+func RoomWatch(ctx context.Context, cfg RelayClientConfig, onLine func(line []byte)) error {
+	if cfg.Pool == nil {
+		cfg.Pool = DefaultRelayPool()
+	}
+	if cfg.Signer == nil {
+		return errors.New("relay: no caller key")
+	}
+	key := relayPoolKey(cfg)
+	run := func() (gotLine bool, err error) {
+		rc, err := cfg.Pool.get(ctx, cfg, key)
+		if err != nil {
+			return false, err
+		}
+		rc.acquireWatch()
+		defer rc.releaseWatch()
+		sess, err := rc.client.NewSession()
+		if err != nil {
+			return false, err
+		}
+		defer sess.Close()
+		stop := context.AfterFunc(ctx, func() { _ = sess.Close() })
+		defer stop()
+
+		stdout, err := sess.StdoutPipe()
+		if err != nil {
+			return false, err
+		}
+		errb := &syncBuffer{}
+		sess.Stderr = errb
+		if err := sess.Start("info --json --watch"); err != nil {
+			return false, err
+		}
+
+		sc := bufio.NewScanner(stdout)
+		sc.Buffer(make([]byte, 0, 64*1024), roomWatchMaxLine)
+		for sc.Scan() {
+			line := bytes.TrimSpace(sc.Bytes())
+			if len(line) == 0 {
+				continue
+			}
+			gotLine = true
+			rc.touch()
+			if onLine != nil {
+				cp := make([]byte, len(line))
+				copy(cp, line)
+				onLine(cp)
+			}
+		}
+		scanErr := sc.Err()
+		waitErr := sess.Wait()
+		if ctx.Err() != nil {
+			return gotLine, ctx.Err()
+		}
+		if scanErr != nil {
+			return gotLine, scanErr
+		}
+		if waitErr != nil {
+			if msg := strings.TrimSpace(errb.String()); msg != "" {
+				return gotLine, errors.New(msg)
+			}
+			return gotLine, waitErr
+		}
+		return gotLine, io.ErrUnexpectedEOF
+	}
+	gotLine, err := run()
+	if err != nil && !gotLine && ctx.Err() == nil && relayConnDead(err) {
+		if rc := cfg.Pool.cached(key); rc != nil {
+			cfg.Pool.drop(rc)
+		}
+		_, err = run()
+	}
+	return err
 }
 
 // ── multiplexed signal stream on a pooled connection ────────────────────────

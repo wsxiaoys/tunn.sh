@@ -46,7 +46,7 @@ type muxer struct {
 	attach    string
 	env       []string
 	cwd       func(context.Context, term) string
-	tabs      func(context.Context, term) ([]Tab, string)
+	tabs      func(context.Context, term) ([]Tab, string, error)
 	selectTab func(context.Context, term, string) error
 	newTab    func(context.Context, term, string, string) error
 	closeTab  func(context.Context, term, string) error
@@ -448,28 +448,44 @@ func herdrPickInFocus(panes []rawPaneStatus, pick string) string {
 // list`); `herdr pane list` names the panes, their terminal ids, focus, folder
 // and agent. The folder of the selected (or focused) unit wins over `pane
 // current`, which names herdr's own focus rather than the attached unit.
-func herdrTabs(ctx context.Context, t term) ([]Tab, string) {
+func herdrTabs(ctx context.Context, t term) ([]Tab, string, error) {
 	cwd := herdrCwd(ctx, t)
 	out, err := runContext(ctx, "herdr", "tab", "list")
 	if err != nil {
-		return nil, cwd
+		return nil, cwd, err
 	}
-	tabs := herdrTabsParse(out)
+	tabs, err := herdrTabsParseErr(out)
+	if err != nil {
+		return nil, cwd, err
+	}
 	if len(tabs) == 0 {
-		return nil, cwd
+		return nil, cwd, nil
 	}
 	if wout, werr := runContext(ctx, "herdr", "workspace", "list"); werr == nil {
 		herdrMergeWorkspaceLabels(tabs, herdrWorkspacesParse(wout))
 	}
-	var panes []rawPaneStatus
-	if pout, perr := runContext(ctx, "herdr", "pane", "list"); perr == nil {
-		panes = herdrPanesParse(pout)
-	}
+	panes, perr := herdrPanesList(ctx)
 	units := herdrUnitsBuild(tabs, panes, herdrPickInFocus(panes, t.unit))
 	if c := activeUnitCwd(units); c != "" {
 		cwd = c
 	}
-	return units, cwd
+	// Return the tab-only fallback units together with the pane-list error:
+	// `tunn status` ignores it and keeps its degraded listing, while the agent
+	// observer checks it and skips this poll rather than publishing a snapshot
+	// with every pane's harness/status missing (which would blank the agents
+	// and reset their `since`).
+	return units, cwd, perr
+}
+
+// herdrPanesList runs `herdr pane list` and parses it. A non-nil error means
+// the command failed or the output was malformed, so the caller may only use
+// the result as a degraded fallback.
+func herdrPanesList(ctx context.Context) ([]rawPaneStatus, error) {
+	out, err := runContext(ctx, "herdr", "pane", "list")
+	if err != nil {
+		return nil, err
+	}
+	return herdrPanesParseErr(out)
 }
 
 // herdrUnitsBuild flattens herdr's tabs and panes into units, one per
@@ -875,13 +891,18 @@ func activeUnitCwd(units []Tab) string {
 // opaque id, its workspace, its label, whether it is focused, and its OSC 7501
 // status — its own, folded together with any pane status it carries.
 func herdrTabsParse(out []byte) []Tab {
+	tabs, _ := herdrTabsParseErr(out)
+	return tabs
+}
+
+func herdrTabsParseErr(out []byte) ([]Tab, error) {
 	var got struct {
 		Result struct {
 			Tabs []herdrTab `json:"tabs"`
 		} `json:"result"`
 	}
-	if json.Unmarshal(out, &got) != nil {
-		return nil
+	if err := json.Unmarshal(out, &got); err != nil {
+		return nil, err
 	}
 	var tabs []Tab
 	for _, tb := range got.Result.Tabs {
@@ -894,21 +915,26 @@ func herdrTabsParse(out []byte) []Tab {
 		tab.Status = stat
 		tabs = append(tabs, tab)
 	}
-	return tabs
+	return tabs, nil
 }
 
 // herdrPanesParse reads `herdr pane list`: result.panes, each naming the tab
 // it belongs to and its OSC 7501 status.
 func herdrPanesParse(out []byte) []rawPaneStatus {
+	panes, _ := herdrPanesParseErr(out)
+	return panes
+}
+
+func herdrPanesParseErr(out []byte) ([]rawPaneStatus, error) {
 	var got struct {
 		Result struct {
 			Panes []rawPaneStatus `json:"panes"`
 		} `json:"result"`
 	}
-	if json.Unmarshal(out, &got) != nil {
-		return nil
+	if err := json.Unmarshal(out, &got); err != nil {
+		return nil, err
 	}
-	return got.Result.Panes
+	return got.Result.Panes, nil
 }
 
 // herdrWorkspacesParse reads `herdr workspace list`: result.workspaces, each
@@ -1304,28 +1330,39 @@ func (p zellijPane) procID() int {
 // zellijPanes reads `zellij action list-panes --json`. Recent zellij prints a
 // bare array; older builds wrap it in {"panes":[…]}.
 func zellijPanes(out []byte) []zellijPane {
+	panes, _ := zellijPanesErr(out)
+	return panes
+}
+
+// zellijPanesErr reads `zellij action list-panes --json`, distinguishing a
+// parsed (possibly empty) pane list from malformed output so the agent observer
+// can skip a snapshot instead of blanking every tab. Recent zellij prints a
+// bare array; older builds wrap it in {"panes":[...]}.
+func zellijPanesErr(out []byte) ([]zellijPane, error) {
 	var arr []zellijPane
-	if err := json.Unmarshal(out, &arr); err == nil && len(arr) > 0 {
-		return arr
+	if err := json.Unmarshal(out, &arr); err == nil {
+		return arr, nil
 	}
 	var wrapped struct {
 		Panes []zellijPane `json:"panes"`
 	}
-	if json.Unmarshal(out, &wrapped) == nil {
-		return wrapped.Panes
+	if err := json.Unmarshal(out, &wrapped); err == nil {
+		return wrapped.Panes, nil
 	}
-	return nil
+	return nil, errors.New("zellij: malformed list-panes output")
 }
 
 // zellijTabs lists zellij's tabs — one per tab_id, in first-seen order — and
 // the focused pane's folder. Zellij tabs have no workspace, so that field
 // stays empty.
-func zellijTabs(ctx context.Context, _ term) ([]Tab, string) {
+func zellijTabs(ctx context.Context, _ term) ([]Tab, string, error) {
 	out, err := runContext(ctx, "zellij", "action", "list-panes", "--json")
 	if err != nil {
-		return nil, ""
+		return nil, "", err
 	}
-	return zellijTabsParse(zellijPanes(out))
+	panes, perr := zellijPanesErr(out)
+	tabs, cwd := zellijTabsParse(panes)
+	return tabs, cwd, perr
 }
 
 // zellijTabsParse folds zellij's panes into tabs — one per tab_id, in

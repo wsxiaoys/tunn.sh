@@ -88,6 +88,8 @@ func (b *redisBus) handle(payload string) {
 		if b.onKick != nil {
 			b.onKick(ev.Key, ev.OlderThan)
 		}
+	case eventAgents:
+		b.publish()
 	}
 }
 

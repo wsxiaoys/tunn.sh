@@ -3,6 +3,7 @@
 package main
 
 /*
+#include <stdint.h>
 #include <stdlib.h>
 */
 import "C"
@@ -194,6 +195,29 @@ func tunn_room_info(cRelay, cUser, cKey, cHostKey *C.char) *C.char {
 		C.GoString(cRelay), C.GoString(cUser),
 		C.GoString(cKey), C.GoString(cHostKey),
 	))
+}
+
+// tunn_room_watch_start opens `info --json --watch` over the shared relay
+// connection pool and posts each JSON snapshot line to the Dart SendPort
+// identified by port (via Dart_PostCObject after one-time Dart_InitializeApiDL
+// with dartAPI). Returns {"id":"w..."} on start or {"error":"..."} on failure.
+// The caller owns the returned string and frees it with tunn_dial_free.
+//
+//export tunn_room_watch_start
+func tunn_room_watch_start(cRelay, cUser, cKey, cHostKey *C.char, port C.int64_t, dartAPI unsafe.Pointer) *C.char {
+	return C.CString(roomWatchStartDart(
+		C.GoString(cRelay), C.GoString(cUser),
+		C.GoString(cKey), C.GoString(cHostKey),
+		int64(port), dartAPI,
+	))
+}
+
+// tunn_room_watch_stop cancels the live room watch identified by the id
+// returned from tunn_room_watch_start. It is idempotent.
+//
+//export tunn_room_watch_stop
+func tunn_room_watch_stop(cID *C.char) {
+	roomWatchStop(C.GoString(cID))
 }
 
 // tunn_relay_reset drops every pooled relay connection, so an app returning

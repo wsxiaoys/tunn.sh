@@ -1,17 +1,22 @@
 package server
 
 import (
+	"bufio"
 	"bytes"
+	"context"
 	"encoding/json"
 	"io"
+	"net"
 	"os/exec"
 	"strings"
 	"testing"
 	"time"
 
 	"charm.land/ssh"
+	"github.com/hashicorp/yamux"
 
 	"tunn.sh/internal/mesh"
+	"tunn.sh/internal/proto"
 	"tunn.sh/internal/sshconfig"
 	"tunn.sh/internal/store"
 )
@@ -499,5 +504,222 @@ func TestWriteInfoJSONRegionAndSince(t *testing.T) {
 	}
 	if strings.Contains(raw, `"region":""`) || strings.Contains(raw, `"since":null`) {
 		t.Errorf("offline node must omit region/since:\n%s", raw)
+	}
+}
+
+// Plain-text `info` prints an indented `agents:` line under each online node
+// with ≥1 agent, keeps the exact single-line layout for nodes without agents,
+// and never shows agents on offline nodes. `info --json` carries `agents` on
+// online nodes and omits it on offline ones.
+func TestWriteInfoAndJSONAgents(t *testing.T) {
+	s := &Server{Public: ParsePublic("tunn.sh")}
+	admin := store.Member{Name: "admin", Key: "a", Access: store.Access{Kind: store.KindSSH}}
+	gpu := store.Member{Name: "gpu", Key: "g", Access: store.Access{Node: true, Reachable: true}}
+	box := store.Member{Name: "box", Key: "b", Access: store.Access{Node: true, Reachable: true}}
+	mac := store.Member{Name: "mac", Key: "m", Access: store.Access{Node: true, Reachable: true}}
+	room := store.Room{ID: "hazy-gecko-59", Members: []store.Member{admin, gpu, box, mac}}
+	online := []mesh.NodeInfo{
+		{Name: "box", Key: "b", Platform: "linux/amd64"},
+		{Name: "gpu", Key: "g", Platform: "linux/amd64"},
+	}
+	agents := map[string][]proto.Agent{
+		"g": {
+			{Tab: "p1", Title: "train", Harness: "claude", State: "working", Since: "2026-12-04T12:00:00Z"},
+			{Tab: "p2", Title: "review", Harness: "codex", State: "blocked", Kind: "permission", Since: "2026-12-04T12:01:00Z"},
+		},
+		// Even if an offline key somehow appeared in the map, offline nodes must not show it.
+		"m": {
+			{Tab: "p9", Title: "stale", Harness: "claude", State: "idle", Since: "2026-12-04T11:00:00Z"},
+		},
+	}
+
+	var b bytes.Buffer
+	s.writeInfoWithAgents(&b, room, admin, online, agents)
+	want := `room hazy-gecko-59 · you are admin (2/3 online)
+
+box   linux/amd64      ssh tunn.sh+box
+
+gpu   linux/amd64      ssh tunn.sh+gpu
+  agents: claude (working · train), codex (blocked/permission · review)
+
+mac   offline
+`
+	if b.String() != want {
+		t.Errorf("plain info with agents:\n%s\nwant:\n%s", b.String(), want)
+	}
+
+	rawBytes, err := marshalInfoJSONWithAgents(room, admin, online, agents)
+	if err != nil {
+		t.Fatal(err)
+	}
+	var out infoOutput
+	if err := json.Unmarshal(rawBytes, &out); err != nil {
+		t.Fatal(err)
+	}
+	byName := map[string]infoNode{}
+	for _, n := range out.Nodes {
+		byName[n.Name] = n
+	}
+	if len(byName["gpu"].Agents) != 2 || byName["gpu"].Agents[1].Kind != "permission" {
+		t.Errorf("online gpu agents = %+v, want 2 agents", byName["gpu"].Agents)
+	}
+	if len(byName["box"].Agents) != 0 {
+		t.Errorf("online box without agents = %+v, want empty", byName["box"].Agents)
+	}
+	if len(byName["mac"].Agents) != 0 {
+		t.Errorf("offline mac must omit agents: %+v", byName["mac"].Agents)
+	}
+	// Verify JSON key omission on offline/empty nodes.
+	raw := string(rawBytes)
+	if strings.Contains(raw, `"stale"`) {
+		t.Errorf("offline node leaked stale agent into JSON: %s", raw)
+	}
+}
+
+// watchCtx adapts a standard context.Context to charm.land/ssh.Context.
+type watchCtx struct {
+	ssh.Context
+	ctx context.Context
+}
+
+func (c watchCtx) Deadline() (time.Time, bool) { return c.ctx.Deadline() }
+func (c watchCtx) Done() <-chan struct{}       { return c.ctx.Done() }
+func (c watchCtx) Err() error                  { return c.ctx.Err() }
+func (c watchCtx) Value(key any) any           { return c.ctx.Value(key) }
+
+// watchSession is a minimal ssh.Session with a cancellable Context and an
+// io.Pipe stdout so tests can read lines streamed by `info --watch`.
+type watchSession struct {
+	ssh.Session
+	ctx ssh.Context
+	pk  ssh.PublicKey
+	w   io.Writer
+	err bytes.Buffer
+}
+
+func (f *watchSession) Context() ssh.Context        { return f.ctx }
+func (f *watchSession) Write(p []byte) (int, error) { return f.w.Write(p) }
+func (f *watchSession) Stderr() io.ReadWriter       { return &f.err }
+func (f *watchSession) PublicKey() ssh.PublicKey    { return f.pk }
+
+// `info --json --watch` prints one initial JSON line, does not print a second
+// on an unrelated wake, and prints a second line only after an agent changes.
+func TestCmdInfoWatch(t *testing.T) {
+	origCoalesce := infoWatchCoalesce
+	infoWatchCoalesce = 10 * time.Millisecond
+	t.Cleanup(func() { infoWatchCoalesce = origCoalesce })
+
+	st, err := store.Open("")
+	if err != nil {
+		t.Fatal(err)
+	}
+	adminPK, adminKey := sessionKeyPair(t)
+	room, err := st.CreateRoom(adminKey)
+	if err != nil {
+		t.Fatal(err)
+	}
+	s := &Server{Mesh: mesh.New(st), Public: ParsePublic("tunn.sh")}
+	gpuKey := testKey(t)
+	if _, err := s.Mesh.AddMember(room.ID, gpuKey, "gpu", store.Access{Node: true, Reachable: true}); err != nil {
+		t.Fatal(err)
+	}
+
+	// Connect a fake node keeping its control stream so we can send TypeAgents.
+	a, b := net.Pipe()
+	go s.Mesh.Serve(a, gpuKey, "")
+	ycfg := yamux.DefaultConfig()
+	ycfg.LogOutput = io.Discard
+	ysess, err := yamux.Client(b, ycfg)
+	if err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(func() { ysess.Close() })
+	ctrlStream, err := ysess.OpenStream()
+	if err != nil {
+		t.Fatal(err)
+	}
+	ctrl := proto.NewConn(ctrlStream)
+	if err := ctrl.Send(proto.Msg{Type: proto.TypeHello, Platform: "linux/amd64", HostKey: fakeNodeHostKey, Streams: []string{proto.StreamSSH}}); err != nil {
+		t.Fatal(err)
+	}
+	if w, err := ctrl.Recv(); err != nil || w.Type != proto.TypeWelcome {
+		t.Fatalf("welcome: %+v, %v", w, err)
+	}
+	waitFor(t, "gpu online", func() bool { return len(s.Mesh.Online(room.ID)) == 1 })
+
+	pr, pw := io.Pipe()
+	ctx, cancel := context.WithCancel(t.Context())
+	defer cancel()
+	sess := &watchSession{ctx: watchCtx{ctx: ctx}, pk: adminPK, w: pw}
+
+	done := make(chan int, 1)
+	go func() {
+		code := s.cmdInfo(sess, []string{"--json", "--watch"})
+		_ = pw.Close()
+		done <- code
+	}()
+
+	lines := make(chan string, 8)
+	go func() {
+		sc := bufio.NewScanner(pr)
+		for sc.Scan() {
+			lines <- sc.Text()
+		}
+		close(lines)
+	}()
+
+	// 1) Initial line arrives immediately with no agents.
+	var first infoOutput
+	select {
+	case l := <-lines:
+		if err := json.Unmarshal([]byte(l), &first); err != nil {
+			t.Fatalf("first line not JSON: %v\n%s", err, l)
+		}
+	case <-time.After(2 * time.Second):
+		t.Fatal("timed out waiting for initial watch line")
+	}
+	if len(first.Nodes) != 1 || len(first.Nodes[0].Agents) != 0 {
+		t.Fatalf("first watch line = %+v, want 1 online node with 0 agents", first)
+	}
+
+	// 2) No spurious second line while nothing changes.
+	select {
+	case l := <-lines:
+		t.Fatalf("unexpected second line before change: %s", l)
+	case <-time.After(80 * time.Millisecond):
+	}
+
+	// 3) Node sends TypeAgents -> second line arrives with the agent.
+	if err := ctrl.Send(proto.Msg{
+		Type: proto.TypeAgents,
+		Seq:  1,
+		Agents: []proto.Agent{{
+			Tab: "p1", Title: "fix", Harness: "claude", State: "working", Since: "2026-12-04T12:00:00Z",
+		}},
+	}); err != nil {
+		t.Fatal(err)
+	}
+	var second infoOutput
+	select {
+	case l := <-lines:
+		if err := json.Unmarshal([]byte(l), &second); err != nil {
+			t.Fatalf("second line not JSON: %v\n%s", err, l)
+		}
+	case <-time.After(2 * time.Second):
+		t.Fatal("timed out waiting for second watch line after agent change")
+	}
+	if len(second.Nodes) != 1 || len(second.Nodes[0].Agents) != 1 || second.Nodes[0].Agents[0].State != "working" {
+		t.Fatalf("second watch line = %+v", second)
+	}
+
+	// 4) Cancelling session context ends watch cleanly with exit 0.
+	cancel()
+	select {
+	case code := <-done:
+		if code != 0 {
+			t.Fatalf("watch exit code = %d, want 0", code)
+		}
+	case <-time.After(2 * time.Second):
+		t.Fatal("watch did not exit on context cancel")
 	}
 }

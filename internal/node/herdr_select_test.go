@@ -30,7 +30,7 @@ func activeUnitOf(ctx context.Context, s *session) string {
 	if m == nil || m.tabs == nil {
 		return ""
 	}
-	tabs, _ := m.tabs(ctx, s.term())
+	tabs, _, _ := m.tabs(ctx, s.term())
 	for _, u := range tabs {
 		if u.Active {
 			return u.ID
