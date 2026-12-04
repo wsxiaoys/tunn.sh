@@ -10,16 +10,16 @@ import 'package:flutter/services.dart';
 const terminalTabCountButtonKey = Key('terminalTabCountButton');
 
 /// The Chat composer's `[N]` button: a pill sized like the capsule beside it
-/// (30pt inside a 44pt slot, a 7pt inset all round so it shares the capsule's
+/// (34pt inside a 48pt slot, a 7pt inset all round so it shares the capsule's
 /// centre line), holding a stacked-tabs glyph and the count. One fixed width
 /// for every count, so the field beside it never moves.
-const double _composerTabChipHeight = 30;
-const double _composerTabChipWidth = 54;
+const double _composerTabChipHeight = 34;
+const double _composerTabChipWidth = 56;
 const double _composerTabChipInset = 7;
 
 /// The button's hit slot: the capsule's full height, the chip plus the same
-/// 7pt inset all round so the chip centres in its own 44pt tap target.
-const double _composerTabSlotHeight = 44;
+/// 7pt inset all round so the chip centres in its own 48pt tap target.
+const double _composerTabSlotHeight = 48;
 const double _composerTabSlotWidth =
     2 * _composerTabChipInset + _composerTabChipWidth;
 

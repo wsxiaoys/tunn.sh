@@ -356,7 +356,15 @@ void main() {
       ),
       findsOneWidget,
     );
-    expectFrozen('send-error');
+    // On a refused send, the inline error row appears above the capsule while
+    // the bottom-anchored capsule, field, send button and `[N]` keep their
+    // exact rects.
+    final onError = measure();
+    expect(onError.capsule, idle.capsule, reason: 'send-error: capsule');
+    expect(onError.field, idle.field, reason: 'send-error: field');
+    expect(onError.send, idle.send, reason: 'send-error: send');
+    expect(onError.tabs, idle.tabs, reason: 'send-error: tabs');
+    expect(onError.bar.height, greaterThan(idle.bar.height));
     await finish(tester, workspace);
   });
 
