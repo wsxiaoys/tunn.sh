@@ -39,6 +39,11 @@ type innerServer struct {
 	// UDP/QUIC), set in Run. A StreamPunch header is handed to it.
 	direct *directLink
 
+	// agents periodically samples muxer agent state and publishes TypeAgents
+	// snapshots over the active control stream. Set in Run; nil in bare unit
+	// tests.
+	agents *agentObserver
+
 	// watch is the process-wide netmon change stream Run installs, so runOnce
 	// can probe a live relay tunnel on a local network change (a sleep/wake or
 	// a Wi-Fi switch) and reconnect at once. nil in a bare unit-test server,

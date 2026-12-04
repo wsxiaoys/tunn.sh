@@ -5,6 +5,8 @@ package main
 
 import (
 	"context"
+	"fmt"
+	"sync"
 	"time"
 
 	"golang.org/x/crypto/ssh"
@@ -64,4 +66,70 @@ func roomInfo(relay, user, keyPEM, hostKeyLine string) string {
 func relayReset() string {
 	dial.DefaultRelayPool().Reset()
 	return okJSON()
+}
+
+// roomWatchRunner is the underlying watch stream function; tests can swap it to
+// verify line framing and stop semantics without a live SSH relay.
+var roomWatchRunner = dial.RoomWatch
+
+var (
+	watchMu      sync.Mutex
+	watchSeq     uint64
+	watchCancels = map[string]context.CancelFunc{}
+)
+
+// roomWatchStart starts a background `info --json --watch` stream over the
+// shared relay pool and delivers each JSON line to post. It returns:
+//
+//	{"id":"w1"}       on start
+//	{"error":"..."}   if config parsing fails
+//
+// If post returns false (e.g. the Dart ReceivePort closed), the watch stops.
+// If the stream terminates with a non-cancellation error, an {"error":"..."}
+// line is posted once before exit so the listener can reconnect.
+func roomWatchStart(relay, user, keyPEM, hostKeyLine string, post func(string) bool) string {
+	cfg, err := relayConfig(relay, user, keyPEM, hostKeyLine)
+	if err != nil {
+		return errorJSON(err)
+	}
+	ctx, cancel := context.WithCancel(context.Background())
+	watchMu.Lock()
+	watchSeq++
+	id := fmt.Sprintf("w%d", watchSeq)
+	watchCancels[id] = cancel
+	watchMu.Unlock()
+
+	runner := roomWatchRunner
+	go func() {
+		defer func() {
+			watchMu.Lock()
+			if cur, ok := watchCancels[id]; ok {
+				delete(watchCancels, id)
+				cur()
+			}
+			watchMu.Unlock()
+		}()
+		err := runner(ctx, cfg, func(line []byte) {
+			if post != nil && !post(string(line)) {
+				cancel()
+			}
+		})
+		if err != nil && ctx.Err() == nil && post != nil {
+			post(errorJSON(err))
+		}
+	}()
+	return jsonString(map[string]string{"id": id})
+}
+
+// roomWatchStop cancels the active watch identified by id. It is idempotent.
+func roomWatchStop(id string) {
+	watchMu.Lock()
+	cancel, ok := watchCancels[id]
+	if ok {
+		delete(watchCancels, id)
+	}
+	watchMu.Unlock()
+	if ok {
+		cancel()
+	}
 }

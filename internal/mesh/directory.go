@@ -1,6 +1,11 @@
 package mesh
 
-import "sync"
+import (
+	"slices"
+	"sync"
+
+	"tunn.sh/internal/proto"
+)
 
 // nodeDirectory records which nodes are online, by room and member key. It is
 // the mesh's internal seam for node registration; localDirectory is the
@@ -36,17 +41,34 @@ type nodeDirectory interface {
 	// with the fields a peer-relay pick ranks on. Unlike inRoom/elsewhere it
 	// is room-wide, so PickRelays reads one list however the nodes are held.
 	peers(roomID string) []relayPeer
+	// setAgents stores n's sanitized agent snapshot under (epoch, seq) CAS
+	// semantics, returning true iff the write committed.
+	setAgents(n *Node, seq uint64, agents []proto.Agent) bool
+	// agents batch-reads the agent snapshots for keys in one round trip (MGET
+	// on Redis, in-memory map locally).
+	agents(keys []string) map[string][]proto.Agent
+}
+
+// localAgents is one node's latest agent snapshot in the in-process directory.
+type localAgents struct {
+	n    *Node
+	seq  uint64
+	list []proto.Agent
 }
 
 // localDirectory is the in-process node directory: a node not in its map is
 // offline.
 type localDirectory struct {
-	mu    sync.Mutex
-	nodes map[string]map[string]*Node // room → member key → node
+	mu        sync.Mutex
+	nodes     map[string]map[string]*Node // room → member key → node
+	agentsMap map[string]localAgents      // member key → latest agent snapshot
 }
 
 func newLocalDirectory() *localDirectory {
-	return &localDirectory{nodes: map[string]map[string]*Node{}}
+	return &localDirectory{
+		nodes:     map[string]map[string]*Node{},
+		agentsMap: map[string]localAgents{},
+	}
 }
 
 func (d *localDirectory) put(n *Node) *Node {
@@ -59,6 +81,9 @@ func (d *localDirectory) put(n *Node) *Node {
 	}
 	old := room[n.Key]
 	room[n.Key] = n
+	if old != nil {
+		delete(d.agentsMap, n.Key)
+	}
 	return old
 }
 
@@ -69,6 +94,9 @@ func (d *localDirectory) remove(n *Node) {
 		delete(room, n.Key)
 		if len(room) == 0 {
 			delete(d.nodes, n.Room)
+		}
+		if cur, ok := d.agentsMap[n.Key]; ok && cur.n == n {
+			delete(d.agentsMap, n.Key)
 		}
 	}
 }
@@ -125,6 +153,36 @@ func (d *localDirectory) peers(roomID string) []relayPeer {
 			Key: n.Key, Kinds: n.Kinds, Candidates: n.Candidates(), PublicIP: n.PublicIP,
 			HostKey: n.HostKey, Platform: n.Platform, Since: n.Since,
 		})
+	}
+	return out
+}
+
+func (d *localDirectory) setAgents(n *Node, seq uint64, agents []proto.Agent) bool {
+	d.mu.Lock()
+	defer d.mu.Unlock()
+	if room := d.nodes[n.Room]; room == nil || room[n.Key] != n {
+		return false
+	}
+	if cur, ok := d.agentsMap[n.Key]; ok && cur.n == n && seq <= cur.seq {
+		return false
+	}
+	cp := make([]proto.Agent, len(agents))
+	copy(cp, agents)
+	d.agentsMap[n.Key] = localAgents{n: n, seq: seq, list: cp}
+	return true
+}
+
+func (d *localDirectory) agents(keys []string) map[string][]proto.Agent {
+	if len(keys) == 0 {
+		return nil
+	}
+	d.mu.Lock()
+	defer d.mu.Unlock()
+	out := make(map[string][]proto.Agent, len(keys))
+	for _, k := range keys {
+		if cur, ok := d.agentsMap[k]; ok {
+			out[k] = slices.Clone(cur.list)
+		}
 	}
 	return out
 }

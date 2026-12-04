@@ -2,6 +2,8 @@ package dial
 
 import (
 	"context"
+	"errors"
+	"io"
 	"net"
 	"sync"
 	"sync/atomic"
@@ -309,5 +311,111 @@ func TestRelayPoolConcurrentGetIsSingleDial(t *testing.T) {
 	wg.Wait()
 	if got := proxy.connTotal(); got != 1 {
 		t.Fatalf("concurrent connect dialed %d connections, want 1", got)
+	}
+}
+
+// TestRoomWatchStreamsLines verifies that RoomWatch opens `info --json --watch`
+// over the pooled relay connection, delivers each newline-delimited JSON line,
+// and exits cleanly when ctx is cancelled.
+func TestRoomWatchStreamsLines(t *testing.T) {
+	hostSigner := testSigner(t)
+	ln, err := net.Listen("tcp", "127.0.0.1:0")
+	if err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(func() { ln.Close() })
+
+	srvCfg := &ssh.ServerConfig{NoClientAuth: true}
+	srvCfg.AddHostKey(hostSigner)
+
+	go func() {
+		for {
+			c, err := ln.Accept()
+			if err != nil {
+				return
+			}
+			go func(c net.Conn) {
+				defer c.Close()
+				sc, chans, reqs, err := ssh.NewServerConn(c, srvCfg)
+				if err != nil {
+					return
+				}
+				defer sc.Close()
+				go ssh.DiscardRequests(reqs)
+				for nc := range chans {
+					if nc.ChannelType() != "session" {
+						_ = nc.Reject(ssh.UnknownChannelType, "")
+						continue
+					}
+					ch, creqs, err := nc.Accept()
+					if err != nil {
+						return
+					}
+					go func() {
+						defer ch.Close()
+						for r := range creqs {
+							if r.Type != "exec" {
+								_ = r.Reply(false, nil)
+								continue
+							}
+							var p struct{ Command string }
+							_ = ssh.Unmarshal(r.Payload, &p)
+							if p.Command != "info --json --watch" {
+								_ = r.Reply(false, nil)
+								continue
+							}
+							_ = r.Reply(true, nil)
+							_, _ = ch.Write([]byte("{\"room\":\"r1\",\"self\":\"a\",\"nodes\":[]}\n"))
+							_, _ = ch.Write([]byte("{\"room\":\"r1\",\"self\":\"a\",\"nodes\":[{\"name\":\"gpu\",\"online\":true}]}\n"))
+							// Keep stream open until client cancels.
+							_, _ = io.Copy(io.Discard, ch)
+							return
+						}
+					}()
+				}
+			}(c)
+		}
+	}()
+
+	pool := &RelayPool{}
+	t.Cleanup(pool.Reset)
+	ctx, cancel := context.WithCancel(t.Context())
+	defer cancel()
+
+	got := make(chan string, 4)
+	done := make(chan error, 1)
+	go func() {
+		done <- RoomWatch(ctx, RelayClientConfig{
+			Relay:   ln.Addr().String(),
+			User:    "tunn",
+			Signer:  testSigner(t),
+			HostKey: ssh.FixedHostKey(hostSigner.PublicKey()),
+			Pool:    pool,
+		}, func(line []byte) {
+			got <- string(line)
+		})
+	}()
+
+	var lines []string
+	for i := 0; i < 2; i++ {
+		select {
+		case l := <-got:
+			lines = append(lines, l)
+		case <-time.After(2 * time.Second):
+			t.Fatalf("timed out waiting for line %d (got %v)", i+1, lines)
+		}
+	}
+	if lines[0] != `{"room":"r1","self":"a","nodes":[]}` ||
+		lines[1] != `{"room":"r1","self":"a","nodes":[{"name":"gpu","online":true}]}` {
+		t.Fatalf("unexpected lines: %q", lines)
+	}
+	cancel()
+	select {
+	case err := <-done:
+		if !errors.Is(err, context.Canceled) {
+			t.Fatalf("RoomWatch err = %v, want context.Canceled", err)
+		}
+	case <-time.After(2 * time.Second):
+		t.Fatal("RoomWatch did not stop on cancel")
 	}
 }

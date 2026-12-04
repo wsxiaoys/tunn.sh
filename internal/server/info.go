@@ -11,6 +11,7 @@ import (
 	"charm.land/ssh"
 
 	"tunn.sh/internal/mesh"
+	"tunn.sh/internal/proto"
 	"tunn.sh/internal/store"
 )
 
@@ -23,26 +24,40 @@ const noteColW = 30
 // noteBlockW is the wrap width for a long note printed under its node.
 const noteBlockW = 74
 
+// infoWatchCoalesce and infoWatchTick pace `info --watch` rebuilds: rapid
+// bursts coalesce over 50 ms and a 30 s safety ticker catches any missed wake.
+var (
+	infoWatchCoalesce = 50 * time.Millisecond
+	infoWatchTick     = 30 * time.Second
+)
+
 // cmdInfo prints room info: the nodes the caller can reach (every node for
 // devices), their status and labels. With --json it prints the same data as one
 // JSON object on stdout instead of the aligned plain-text table, for the
-// Flutter client and other programmatic callers.
+// Flutter client and other programmatic callers. With --watch (which implies
+// --json) it prints the initial JSON line and then a new line whenever the
+// room's nodes or their agents change, until the session closes.
 func (s *Server) cmdInfo(sess ssh.Session, args []string) int {
 	jsonOut := false
-	switch len(args) {
-	case 0:
-	case 1:
-		if args[0] != "--json" {
-			fmt.Fprintf(sess.Stderr(), "tunn.sh: unknown flag %q\n", args[0])
-			fmt.Fprintln(sess.Stderr(), "tunn.sh: usage: info [--json]")
+	watch := false
+	for _, a := range args {
+		switch a {
+		case "--json":
+			jsonOut = true
+		case "--watch":
+			watch = true
+			jsonOut = true
+		default:
+			fmt.Fprintf(sess.Stderr(), "tunn.sh: unknown flag %q\n", a)
+			fmt.Fprintln(sess.Stderr(), "tunn.sh: usage: info [--json] [--watch]")
 			return 2
 		}
-		jsonOut = true
-	default:
-		fmt.Fprintln(sess.Stderr(), "tunn.sh: usage: info [--json]")
-		return 2
 	}
-	room, mem, ok, err := s.Mesh.Store.Lookup(sessionKey(sess))
+	key := sessionKey(sess)
+	if watch {
+		return s.watchInfo(sess, key)
+	}
+	room, mem, ok, err := s.Mesh.Store.Lookup(key)
 	if err != nil {
 		fmt.Fprintf(sess.Stderr(), "tunn.sh: %v\n", store.ErrUnavailable)
 		return 1
@@ -57,6 +72,73 @@ func (s *Server) cmdInfo(sess ssh.Session, args []string) int {
 	}
 	s.writeInfo(sess, room, mem, online)
 	return 0
+}
+
+// watchInfo streams newline-delimited infoOutput JSON snapshots on sess: one
+// initial line, then a new line whenever s.Mesh.Watch() wakes (coalesced over
+// infoWatchCoalesce) or infoWatchTick fires and the rendered JSON changed.
+func (s *Server) watchInfo(sess ssh.Session, key string) int {
+	ch := s.Mesh.Watch()
+	room, mem, ok, err := s.Mesh.Store.Lookup(key)
+	if err != nil {
+		fmt.Fprintf(sess.Stderr(), "tunn.sh: %v\n", store.ErrUnavailable)
+		return 1
+	}
+	if !ok {
+		fmt.Fprintln(sess.Stderr(), "tunn.sh: permission denied (this key is not in a room)")
+		return 1
+	}
+	online := s.Mesh.Online(room.ID)
+	line, err := s.marshalInfoJSON(room, mem, online)
+	if err != nil {
+		fmt.Fprintf(sess.Stderr(), "tunn.sh: %v\n", err)
+		return 1
+	}
+	if _, err := fmt.Fprintln(sess, string(line)); err != nil {
+		return 0
+	}
+	last := string(line)
+
+	ctx := sess.Context()
+	ticker := time.NewTicker(infoWatchTick)
+	defer ticker.Stop()
+	for {
+		select {
+		case <-ctx.Done():
+			return 0
+		case <-ch:
+			if infoWatchCoalesce > 0 {
+				t := time.NewTimer(infoWatchCoalesce)
+				select {
+				case <-ctx.Done():
+					t.Stop()
+					return 0
+				case <-t.C:
+				}
+			}
+		case <-ticker.C:
+		}
+		ch = s.Mesh.Watch()
+		room, mem, ok, err := s.Mesh.Store.Lookup(key)
+		if err != nil {
+			continue
+		}
+		if !ok {
+			return 0
+		}
+		online := s.Mesh.Online(room.ID)
+		line, err := s.marshalInfoJSON(room, mem, online)
+		if err != nil {
+			continue
+		}
+		if string(line) == last {
+			continue
+		}
+		if _, err := fmt.Fprintln(sess, string(line)); err != nil {
+			return 0
+		}
+		last = string(line)
+	}
 }
 
 // infoOutput is the one JSON line `info --json` prints: the room, the caller,
@@ -102,12 +184,29 @@ type infoNode struct {
 	// Omitted when the node reported none (an old node or offline), so a
 	// legacy node's info line is unchanged.
 	Since *time.Time `json:"since,omitempty"`
+	// Agents lists the coding agents running in this online node's muxer tabs.
+	// Omitted when the node is offline or has no reported agents.
+	Agents []proto.Agent `json:"agents,omitempty"`
 }
 
-// writeInfoJSON prints the reachable nodes as one JSON object on stdout, the
-// structured twin of writeInfo. The note is the full normalized note, never
-// truncated.
-func (s *Server) writeInfoJSON(w io.Writer, room store.Room, me store.Member, online []mesh.NodeInfo) int {
+// onlineAgents batch-reads the agent snapshots for the online nodes once.
+func (s *Server) onlineAgents(online []mesh.NodeInfo) map[string][]proto.Agent {
+	if s.Mesh == nil || len(online) == 0 {
+		return nil
+	}
+	keys := make([]string, len(online))
+	for i, n := range online {
+		keys[i] = n.Key
+	}
+	return s.Mesh.Agents(keys)
+}
+
+// marshalInfoJSON builds and marshals one infoOutput JSON line.
+func (s *Server) marshalInfoJSON(room store.Room, me store.Member, online []mesh.NodeInfo) ([]byte, error) {
+	return marshalInfoJSONWithAgents(room, me, online, s.onlineAgents(online))
+}
+
+func marshalInfoJSONWithAgents(room store.Room, me store.Member, online []mesh.NodeInfo, agents map[string][]proto.Agent) ([]byte, error) {
 	on := map[string]mesh.NodeInfo{}
 	for _, n := range online {
 		on[n.Key] = n
@@ -128,10 +227,20 @@ func (s *Server) writeInfoJSON(w io.Writer, room store.Room, me store.Member, on
 				since := node.Since
 				n.Since = &since
 			}
+			if a := agents[m.Key]; len(a) > 0 {
+				n.Agents = a
+			}
 		}
 		out.Nodes = append(out.Nodes, n)
 	}
-	b, err := json.Marshal(out)
+	return json.Marshal(out)
+}
+
+// writeInfoJSON prints the reachable nodes as one JSON object on stdout, the
+// structured twin of writeInfo. The note is the full normalized note, never
+// truncated.
+func (s *Server) writeInfoJSON(w io.Writer, room store.Room, me store.Member, online []mesh.NodeInfo) int {
+	b, err := s.marshalInfoJSON(room, me, online)
 	if err != nil {
 		fmt.Fprintf(w, "tunn.sh: %v\n", err)
 		return 1
@@ -143,8 +252,13 @@ func (s *Server) writeInfoJSON(w io.Writer, room store.Room, me store.Member, on
 // writeInfo prints what you need to act: one block per node you
 // can reach — its name, OS/arch and the login command, its note, and then
 // a blank line before the next node. A note that does not fit the inline
-// column wraps in full under its node.
+// column wraps in full under its node. Online nodes with reported agents print
+// an indented `agents:` summary line beneath their row.
 func (s *Server) writeInfo(w io.Writer, room store.Room, me store.Member, online []mesh.NodeInfo) {
+	s.writeInfoWithAgents(w, room, me, online, s.onlineAgents(online))
+}
+
+func (s *Server) writeInfoWithAgents(w io.Writer, room store.Room, me store.Member, online []mesh.NodeInfo, agents map[string][]proto.Agent) {
 	on := map[string]mesh.NodeInfo{}
 	for _, n := range online {
 		on[n.Key] = n
@@ -178,7 +292,10 @@ func (s *Server) writeInfo(w io.Writer, room store.Room, me store.Member, online
 	}
 	nameW, statusW, netW := 0, 0, 0
 	maxNote := 0
-	type row struct{ name, status, net, note, cmd string }
+	type row struct {
+		name, status, net, note, cmd string
+		agents                       []proto.Agent
+	}
 	rows := make([]row, 0, len(nodes))
 	for _, m := range nodes {
 		r := row{name: m.Name, note: store.NormalizeNote(m.Note)}
@@ -186,6 +303,7 @@ func (s *Server) writeInfo(w io.Writer, room store.Room, me store.Member, online
 			r.status = orDash(node.Platform)
 			r.net = netLabel(node)
 			r.cmd = mesh.JumpCmd(relay, m.Name)
+			r.agents = agents[m.Key]
 		} else {
 			r.status = "offline"
 		}
@@ -230,6 +348,9 @@ func (s *Server) writeInfo(w io.Writer, room store.Room, me store.Member, online
 			for _, seg := range segs[1:] {
 				fmt.Fprintln(w, strings.Repeat(" ", indent)+seg)
 			}
+			if al := formatAgentsLine(r.agents); al != "" {
+				fmt.Fprintln(w, al)
+			}
 		}
 		return
 	}
@@ -248,7 +369,35 @@ func (s *Server) writeInfo(w io.Writer, room store.Room, me store.Member, online
 		for _, seg := range wrapWords(r.note, noteBlockW) {
 			fmt.Fprintln(w, "  "+seg)
 		}
+		if al := formatAgentsLine(r.agents); al != "" {
+			fmt.Fprintln(w, al)
+		}
 	}
+}
+
+// formatAgentsLine formats an indented `agents:` summary line for an online
+// node with ≥1 reported agents, or "" when there are none.
+func formatAgentsLine(agents []proto.Agent) string {
+	if len(agents) == 0 {
+		return ""
+	}
+	parts := make([]string, 0, len(agents))
+	for _, a := range agents {
+		name := a.Harness
+		if name == "" {
+			name = "agent"
+		}
+		state := a.State
+		if a.State == "blocked" && a.Kind != "" {
+			state += "/" + a.Kind
+		}
+		if a.Title != "" {
+			parts = append(parts, fmt.Sprintf("%s (%s · %s)", name, state, a.Title))
+		} else {
+			parts = append(parts, fmt.Sprintf("%s (%s)", name, state))
+		}
+	}
+	return "  agents: " + strings.Join(parts, ", ")
 }
 
 // netLabel is the compact `region · nat · up <dur>` cell written for an online

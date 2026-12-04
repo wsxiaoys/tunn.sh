@@ -39,6 +39,7 @@ type redisBus struct {
 	onKick        func(key string, olderThan epoch)
 	onNodeOnline  func(key string, l nodeLease)
 	onNodeOffline func(key string, e epoch)
+	onAgents      func(roomID, nodeKey string)
 	// onResync runs on every (re)subscribe: messages may have been missed,
 	// so the edge re-reads what it depends on (there is no replay).
 	onResync func()
@@ -88,6 +89,11 @@ func (b *redisBus) handle(payload string) {
 		if b.onKick != nil {
 			b.onKick(ev.Key, ev.OlderThan)
 		}
+	case eventAgents:
+		if b.onAgents != nil {
+			b.onAgents(ev.Room, ev.Node)
+		}
+		b.publish()
 	}
 }
 

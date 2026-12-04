@@ -1,6 +1,7 @@
 package main
 
 import (
+	"context"
 	"crypto/ed25519"
 	"crypto/rand"
 	"encoding/json"
@@ -224,5 +225,78 @@ func TestSocksStartRejectsBadInput(t *testing.T) {
 		if decodeReply(t, out)["error"] == nil {
 			t.Fatalf("%s = %s, want an error", name, out)
 		}
+	}
+}
+
+// TestRoomWatchStartStopAndFraming verifies the libtunn room-watch bridge:
+// bad inputs return JSON errors, valid start streams lines verbatim to post,
+// stop cancels idempotently, and a false return from post cancels the watch.
+func TestRoomWatchStartStopAndFraming(t *testing.T) {
+	key, _ := testKeyPEM(t)
+
+	// Bad key / hostkey return JSON error synchronously.
+	if got := decodeReply(t, roomWatchStart("127.0.0.1:22", "tunn", "not a key", "", nil)); got["error"] == nil {
+		t.Fatalf("bad key = %v, want error", got)
+	}
+	if got := decodeReply(t, roomWatchStart("127.0.0.1:22", "tunn", key, "not a host key", nil)); got["error"] == nil {
+		t.Fatalf("bad host key = %v, want error", got)
+	}
+
+	orig := roomWatchRunner
+	t.Cleanup(func() { roomWatchRunner = orig })
+
+	cancelled := make(chan struct{}, 1)
+	roomWatchRunner = func(ctx context.Context, _ dial.RelayClientConfig, onLine func([]byte)) error {
+		onLine([]byte(`{"room":"r1","self":"me","nodes":[]}`))
+		onLine([]byte(`{"room":"r1","self":"me","nodes":[{"name":"gpu","online":true}]}`))
+		<-ctx.Done()
+		cancelled <- struct{}{}
+		return ctx.Err()
+	}
+
+	lines := make(chan string, 4)
+	reply := decodeReply(t, roomWatchStart("127.0.0.1:22", "tunn", key, "", func(line string) bool {
+		lines <- line
+		return true
+	}))
+	id, _ := reply["id"].(string)
+	if id == "" {
+		t.Fatalf("roomWatchStart reply = %v, want non-empty id", reply)
+	}
+
+	for i, want := range []string{
+		`{"room":"r1","self":"me","nodes":[]}`,
+		`{"room":"r1","self":"me","nodes":[{"name":"gpu","online":true}]}`,
+	} {
+		select {
+		case got := <-lines:
+			if got != want {
+				t.Fatalf("line %d = %q, want %q", i, got, want)
+			}
+		case <-time.After(time.Second):
+			t.Fatalf("timed out waiting for line %d", i)
+		}
+	}
+
+	// Stop is idempotent and cancels the underlying runner context.
+	roomWatchStop(id)
+	roomWatchStop(id)
+	select {
+	case <-cancelled:
+	case <-time.After(time.Second):
+		t.Fatal("roomWatchStop did not cancel runner")
+	}
+
+	// Returning false from post (closed Dart port) also cancels the watch.
+	reply2 := decodeReply(t, roomWatchStart("127.0.0.1:22", "tunn", key, "", func(string) bool {
+		return false
+	}))
+	if reply2["id"] == nil {
+		t.Fatalf("roomWatchStart(2) = %v, want id", reply2)
+	}
+	select {
+	case <-cancelled:
+	case <-time.After(time.Second):
+		t.Fatal("post returning false did not cancel runner")
 	}
 }

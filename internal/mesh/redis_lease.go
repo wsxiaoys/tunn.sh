@@ -10,6 +10,7 @@ import (
 
 	"github.com/redis/go-redis/v9"
 
+	"tunn.sh/internal/proto"
 	"tunn.sh/internal/redisretry"
 )
 
@@ -27,8 +28,8 @@ redis.call('SET', KEYS[1], ARGV[1], 'EX', ARGV[3])
 return 1
 `)
 
-// deleteLeaseScript deletes the lease KEYS[1] only if it still has epoch
-// ARGV[1], so a disconnect never deletes a newer registration's lease.
+// deleteLeaseScript deletes KEYS[1] only if it still has epoch ARGV[1], so a
+// disconnect never deletes a newer registration's lease or agents snapshot.
 var deleteLeaseScript = redis.NewScript(`
 local cur = redis.call('GET', KEYS[1])
 if cur and cjson.decode(cur).epoch == ARGV[1] then
@@ -36,6 +37,33 @@ if cur and cjson.decode(cur).epoch == ARGV[1] then
 end
 return 0
 `)
+
+// setAgentsScript writes a node's agent snapshot (KEYS[1] = tunn:node:<key>:agents)
+// with TTL ARGV[4] seconds iff the new (epoch=ARGV[2], seq=ARGV[3]) is strictly
+// newer than the current value: new.epoch > cur.epoch || (new.epoch == cur.epoch && new.seq > cur.seq).
+// Returns 1 if committed, 0 if rejected as stale.
+var setAgentsScript = redis.NewScript(`
+local cur = redis.call('GET', KEYS[1])
+if cur then
+  local d = cjson.decode(cur)
+  if d.epoch > ARGV[2] then
+    return 0
+  end
+  if d.epoch == ARGV[2] and tonumber(d.seq) >= tonumber(ARGV[3]) then
+    return 0
+  end
+end
+redis.call('SET', KEYS[1], ARGV[1], 'EX', ARGV[4])
+return 1
+`)
+
+// nodeAgentsRecord is the JSON value stored at tunn:node:<key>:agents.
+type nodeAgentsRecord struct {
+	Epoch     epoch         `json:"epoch"`
+	Seq       uint64        `json:"seq"`
+	UpdatedAt string        `json:"updated_at"`
+	Agents    []proto.Agent `json:"agents"`
+}
 
 // heldNode is a node this edge holds and the epoch of its registration.
 type heldNode struct {
@@ -92,14 +120,20 @@ func (d *redisDirectory) remove(n *Node) {
 		return // replaced here; the newer node keeps the lease
 	}
 	delete(d.held, n.Key)
+	if t, ok := d.agentsWakeTimers[n.Key]; ok {
+		t.Stop()
+		delete(d.agentsWakeTimers, n.Key)
+	}
 	d.local.remove(n)
 	d.mu.Unlock()
 
-	// One MULTI/EXEC, as in put: the lease and the node-set member go together.
+	// One MULTI/EXEC, as in put: the lease, the agents snapshot, and the
+	// node-set member go together.
 	ctx, cancel := redisCtx()
 	defer cancel()
 	_, err := d.c.TxPipelined(ctx, func(p redis.Pipeliner) error {
 		deleteLeaseScript.Eval(ctx, p, []string{redisNodeKey(n.Key)}, string(h.epoch))
+		deleteLeaseScript.Eval(ctx, p, []string{redisNodeAgentsKey(n.Key)}, string(h.epoch))
 		p.SRem(ctx, redisEdgeNodesKey(d.edgeID), n.Key)
 		publishEvents(ctx, p, meshEvent{Type: eventNodeOffline, Edge: d.edgeID, Key: n.Key, Epoch: h.epoch})
 		return nil
@@ -262,6 +296,7 @@ func (d *redisDirectory) refresh() bool {
 		for i, h := range held {
 			renews[i] = refreshLeaseScript.EvalSha(ctx, p, []string{redisNodeKey(h.n.Key)},
 				d.leaseJSON(h.n, h.epoch), string(h.epoch), ttl)
+			p.Expire(ctx, redisNodeAgentsKey(h.n.Key), leaseTTL)
 			keys[i] = h.n.Key
 		}
 		// Rewrite the set so it holds exactly this edge's nodes.
@@ -347,9 +382,131 @@ func (d *redisDirectory) run(ctx context.Context) {
 		}
 		select {
 		case <-ctx.Done():
+			d.stopAgentsWakes()
 			return
 		case <-time.After(wait):
 		}
 		d.refresh()
 	}
+}
+
+// setAgents writes n's agent snapshot to tunn:node:<key>:agents using a Lua CAS
+// on (epoch, seq) with EX 30. When the write commits it schedules a debounced
+// payload-less `agents` wake event on tunn:events.
+func (d *redisDirectory) setAgents(n *Node, seq uint64, agents []proto.Agent) bool {
+	d.mu.Lock()
+	h, ok := d.held[n.Key]
+	current := ok && h.n == n
+	d.mu.Unlock()
+	if !current {
+		return false
+	}
+	if agents == nil {
+		agents = []proto.Agent{}
+	}
+	rec := nodeAgentsRecord{
+		Epoch:     h.epoch,
+		Seq:       seq,
+		UpdatedAt: time.Now().UTC().Format(time.RFC3339),
+		Agents:    agents,
+	}
+	val, err := json.Marshal(rec)
+	if err != nil {
+		return false
+	}
+	ttl := int(leaseTTL / time.Second)
+	ctx, cancel := redisCtx()
+	defer cancel()
+	res, err := setAgentsScript.Eval(ctx, d.c, []string{redisNodeAgentsKey(n.Key)},
+		val, string(h.epoch), seq, ttl).Int()
+	if err != nil {
+		log.Printf("mesh: redis: set node agents: %v", err)
+		return false
+	}
+	if res == 0 {
+		return false
+	}
+	d.scheduleAgentsWake(n.Room, n.Key)
+	return true
+}
+
+// scheduleAgentsWake debounces publishing a payload-less `agents` wake event
+// ({room, node}) on tunn:events per node key.
+func (d *redisDirectory) scheduleAgentsWake(roomID, nodeKey string) {
+	publish := func() {
+		ctx, cancel := redisCtx()
+		defer cancel()
+		b, _ := json.Marshal(meshEvent{Type: eventAgents, Edge: d.edgeID, Room: roomID, Node: nodeKey})
+		if err := d.c.Publish(ctx, redisEvents, b).Err(); err != nil {
+			log.Printf("mesh: redis: publish agents wake: %v", err)
+		}
+	}
+	d.mu.Lock()
+	defer d.mu.Unlock()
+	if d.agentsWakeDelay <= 0 {
+		go publish()
+		return
+	}
+	if t, ok := d.agentsWakeTimers[nodeKey]; ok {
+		t.Stop()
+	}
+	var timer *time.Timer
+	timer = time.AfterFunc(d.agentsWakeDelay, func() {
+		d.mu.Lock()
+		if d.agentsWakeTimers[nodeKey] == timer {
+			delete(d.agentsWakeTimers, nodeKey)
+		}
+		d.mu.Unlock()
+		publish()
+	})
+	d.agentsWakeTimers[nodeKey] = timer
+}
+
+// stopAgentsWakes cancels any pending debounced wake timers on shutdown.
+func (d *redisDirectory) stopAgentsWakes() {
+	d.mu.Lock()
+	defer d.mu.Unlock()
+	for k, t := range d.agentsWakeTimers {
+		t.Stop()
+		delete(d.agentsWakeTimers, k)
+	}
+}
+
+// agents batch-reads tunn:node:<key>:agents for keys in one MGET round trip.
+func (d *redisDirectory) agents(keys []string) map[string][]proto.Agent {
+	if len(keys) == 0 {
+		return nil
+	}
+	rkeys := make([]string, len(keys))
+	for i, k := range keys {
+		rkeys[i] = redisNodeAgentsKey(k)
+	}
+	ctx, cancel := redisCtx()
+	defer cancel()
+	vals, err := d.c.MGet(ctx, rkeys...).Result()
+	if err != nil {
+		log.Printf("mesh: redis: mget node agents: %v", err)
+		return nil
+	}
+	out := make(map[string][]proto.Agent, len(keys))
+	for i, v := range vals {
+		if v == nil {
+			continue
+		}
+		var raw []byte
+		switch s := v.(type) {
+		case string:
+			raw = []byte(s)
+		case []byte:
+			raw = s
+		default:
+			continue
+		}
+		var rec nodeAgentsRecord
+		if err := json.Unmarshal(raw, &rec); err != nil {
+			continue
+		}
+		out[keys[i]] = rec.Agents
+	}
+	return out
 }

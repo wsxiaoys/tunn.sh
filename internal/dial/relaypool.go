@@ -2,6 +2,7 @@ package dial
 
 import (
 	"bufio"
+	"bytes"
 	"context"
 	"crypto/sha256"
 	"encoding/hex"
@@ -315,6 +316,86 @@ func RoomInfo(ctx context.Context, cfg RelayClientConfig) ([]byte, error) {
 		return run()
 	}
 	return out, err
+}
+
+// roomWatchMaxLine bounds a single `info --json --watch` snapshot line.
+const roomWatchMaxLine = 4 * 1024 * 1024
+
+// RoomWatch opens `info --json --watch` on the pooled relay connection for cfg
+// and delivers each newline-delimited JSON snapshot line to onLine until ctx is
+// cancelled or the stream ends. It reuses DefaultRelayPool() when cfg.Pool is
+// nil, and retries once if the pooled connection was already dead before any
+// line arrived.
+func RoomWatch(ctx context.Context, cfg RelayClientConfig, onLine func(line []byte)) error {
+	if cfg.Pool == nil {
+		cfg.Pool = DefaultRelayPool()
+	}
+	if cfg.Signer == nil {
+		return errors.New("relay: no caller key")
+	}
+	key := relayPoolKey(cfg)
+	run := func() (gotLine bool, err error) {
+		rc, err := cfg.Pool.get(ctx, cfg, key)
+		if err != nil {
+			return false, err
+		}
+		sess, err := rc.client.NewSession()
+		if err != nil {
+			return false, err
+		}
+		defer sess.Close()
+		stop := context.AfterFunc(ctx, func() { _ = sess.Close() })
+		defer stop()
+
+		stdout, err := sess.StdoutPipe()
+		if err != nil {
+			return false, err
+		}
+		errb := &syncBuffer{}
+		sess.Stderr = errb
+		if err := sess.Start("info --json --watch"); err != nil {
+			return false, err
+		}
+
+		sc := bufio.NewScanner(stdout)
+		sc.Buffer(make([]byte, 0, 64*1024), roomWatchMaxLine)
+		for sc.Scan() {
+			line := bytes.TrimSpace(sc.Bytes())
+			if len(line) == 0 {
+				continue
+			}
+			gotLine = true
+			rc.touch()
+			if onLine != nil {
+				cp := make([]byte, len(line))
+				copy(cp, line)
+				onLine(cp)
+			}
+		}
+		scanErr := sc.Err()
+		waitErr := sess.Wait()
+		if ctx.Err() != nil {
+			return gotLine, ctx.Err()
+		}
+		if scanErr != nil {
+			return gotLine, scanErr
+		}
+		if waitErr != nil {
+			if msg := strings.TrimSpace(errb.String()); msg != "" {
+				return gotLine, errors.New(msg)
+			}
+			return gotLine, waitErr
+		}
+		return gotLine, nil
+	}
+	gotLine, err := run()
+	if err != nil && !gotLine && ctx.Err() == nil && relayConnDead(err) {
+		if rc := cfg.Pool.cached(key); rc != nil {
+			cfg.Pool.drop(rc)
+		}
+		_, err = run()
+	}
+	return err
 }
 
 // ── multiplexed signal stream on a pooled connection ────────────────────────

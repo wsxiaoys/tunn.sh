@@ -282,10 +282,18 @@ func (m *Mesh) Serve(conn io.ReadWriteCloser, key, publicIP string) error {
 				_ = sess.Close()
 				return
 			}
-			if msg.Type == proto.TypeCandidates {
+			switch msg.Type {
+			case proto.TypeCandidates:
 				n.setCandidates(cleanCandidates(msg.Candidates))
 				n.setNAT(cleanNAT(msg.NAT))
 				m.nodes.updateLease(n)
+			case proto.TypeAgents:
+				if agents, ok := proto.SanitizeAgents(msg.Agents); ok {
+					if m.nodes.setAgents(n, msg.Seq, agents) {
+						m.notifyRoomChanged(n.Room)
+						m.bump()
+					}
+				}
 			}
 		}
 	}()
@@ -500,4 +508,10 @@ func (m *Mesh) Online(roomID string) []NodeInfo {
 	}
 	sort.Slice(out, func(i, j int) bool { return out[i].Name < out[j].Name })
 	return out
+}
+
+// Agents batch-reads the latest agent snapshots for the given node keys: one
+// Redis MGET round trip on a shared mesh, or an in-memory map read locally.
+func (m *Mesh) Agents(keys []string) map[string][]proto.Agent {
+	return m.nodes.agents(keys)
 }

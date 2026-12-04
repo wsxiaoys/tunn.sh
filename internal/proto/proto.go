@@ -47,7 +47,11 @@ const (
 	// host/srflx set changes, so a resolve and the shared lease stay current
 	// without the node reconnecting. An old server ignores it.
 	TypeCandidates = "candidates"
-	TypeError      = "error" // server → node, fatal; the server hangs up
+	// TypeAgents is a node → server full replacement snapshot of the coding
+	// agents running in the node's muxer tabs (Msg.Seq, Msg.Agents), sent on
+	// connect and whenever the snapshot changes. An old server ignores it.
+	TypeAgents = "agents"
+	TypeError  = "error" // server → node, fatal; the server hangs up
 )
 
 // Candidate is one way to reach a node directly, as the node reports it in
@@ -61,6 +65,96 @@ type Candidate struct {
 	Type string `json:"type"`
 	Host string `json:"host"`
 	Port int    `json:"port"`
+}
+
+// Agent is one coding-agent tab reported by a node over the control stream
+// (TypeAgents), persisted in Redis (tunn:node:<key>:agents), and surfaced under
+// each online node in `info --json`. Msg (AgentStatus.Msg) is explicitly
+// omitted: the relay carries only structured status metadata.
+type Agent struct {
+	Tab            string `json:"tab"`
+	Title          string `json:"title,omitempty"`
+	Workspace      string `json:"workspace,omitempty"`
+	WorkspaceLabel string `json:"workspace_label,omitempty"`
+	Harness        string `json:"harness,omitempty"`
+	State          string `json:"state"`
+	Kind           string `json:"kind,omitempty"`
+	Since          string `json:"since,omitempty"`
+}
+
+// Agent sanitization bounds.
+const (
+	MaxAgentsPerNode   = 32
+	MaxAgentFieldBytes = 120
+)
+
+// ValidAgentState reports whether s is one of the five contract agent states.
+func ValidAgentState(s string) bool {
+	switch s {
+	case "idle", "working", "blocked", "done", "error":
+		return true
+	}
+	return false
+}
+
+// ValidAgentKind reports whether kind is valid for state: empty is always
+// valid; "permission", "question", and "auth" are valid only when state is
+// "blocked".
+func ValidAgentKind(state, kind string) bool {
+	if kind == "" {
+		return true
+	}
+	if state != "blocked" {
+		return false
+	}
+	switch kind {
+	case "permission", "question", "auth":
+		return true
+	}
+	return false
+}
+
+// SanitizeAgents validates and bounds a node's agent snapshot on the server:
+// caps the list to MaxAgentsPerNode (32), truncates tab/title/workspace/
+// workspace_label to MaxAgentFieldBytes (120 bytes, UTF-8 safe), and checks
+// every agent's state and kind against the enums. If any entry has an invalid
+// state or kind, ok is false and the caller must drop the message.
+func SanitizeAgents(in []Agent) ([]Agent, bool) {
+	n := len(in)
+	if n > MaxAgentsPerNode {
+		n = MaxAgentsPerNode
+	}
+	out := make([]Agent, 0, n)
+	for _, a := range in[:n] {
+		if !ValidAgentState(a.State) || !ValidAgentKind(a.State, a.Kind) {
+			return nil, false
+		}
+		out = append(out, Agent{
+			Tab:            truncateUTF8(a.Tab, MaxAgentFieldBytes),
+			Title:          truncateUTF8(a.Title, MaxAgentFieldBytes),
+			Workspace:      truncateUTF8(a.Workspace, MaxAgentFieldBytes),
+			WorkspaceLabel: truncateUTF8(a.WorkspaceLabel, MaxAgentFieldBytes),
+			Harness:        truncateUTF8(a.Harness, MaxAgentFieldBytes),
+			State:          a.State,
+			Kind:           a.Kind,
+			Since:          truncateUTF8(a.Since, 64),
+		})
+	}
+	return out, true
+}
+
+// truncateUTF8 caps s to at most maxBytes bytes without splitting a multi-byte
+// UTF-8 rune.
+func truncateUTF8(s string, maxBytes int) string {
+	if len(s) <= maxBytes {
+		return s
+	}
+	// Walk back from maxBytes while on a UTF-8 continuation byte (10xxxxxx).
+	i := maxBytes
+	for i > 0 && (s[i]&0xc0) == 0x80 {
+		i--
+	}
+	return s[:i]
 }
 
 // Msg is one control message. Fields are used depending on Type.
@@ -108,6 +202,10 @@ type Msg struct {
 	// welcome, keys: public keys (authorized_keys format) allowed to open an
 	// inner SSH session on this node.
 	AuthorizedKeys []string `json:"authorized_keys,omitempty"`
+
+	// agents (node → server live agent snapshot)
+	Seq    uint64  `json:"seq,omitempty"`
+	Agents []Agent `json:"agents,omitempty"`
 
 	// error
 	Error string `json:"error,omitempty"`
