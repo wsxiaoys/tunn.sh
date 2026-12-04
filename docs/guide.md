@@ -42,10 +42,8 @@ or **Zellij** — to create a session on the first login and reattach on later
 logins. Choose your regular shell if you don't need that. Without a terminal,
 the installer defaults to the login shell.
 
-For a disposable container, detached mode survives logout, **not** a container
-restart. Use the startup command printed by the installer in your entrypoint,
-or use `connect --foreground` in the bootstrap command when a supervisor should
-own the process.
+For containers and cloud sandboxes without `systemd --user` or `launchd`, see
+[Run in containers and cloud sandboxes](#6-run-in-containers-and-cloud-sandboxes).
 
 ## 2. Choose how to connect
 
@@ -81,73 +79,27 @@ hostname but can't run the dialer, install the relay-only config instead:
 
 ## 3. Use the SSH tools you already know
 
-`tunn.sh+builder` works like a regular SSH host. Use your existing commands,
-scripts, and SSH-based tools with the same syntax — just swap in the node's
-hostname. tunn.sh handles how the connection gets there.
+`tunn.sh+builder` works with standard OpenSSH tools (`scp`, `rsync`, `sftp`,
+`-L`, `-D`, `-A`) and Remote-SSH editors (VS Code, Cursor, Zed) — just use
+`tunn.sh+builder` as the target host.
 
-### Copy and sync files
+A few `tunn.sh`-specific behaviors to know:
 
-Use `scp`, `rsync`, or `sftp` directly against `tunn.sh+builder`:
-
-```sh
-# copy a build artifact back to your machine
-scp tunn.sh+builder:~/project/dist/app.tar.gz ./
-
-# sync a directory to the node
-rsync -az --delete ./src/ tunn.sh+builder:~/project/src/
-
-# browse and transfer files interactively over SFTP
-sftp tunn.sh+builder
-```
-
-### Forward ports and SOCKS5 (`-L` and `-D`)
-
-Forward a single remote loopback port to your computer with `-L`, or open a
-local SOCKS5 proxy to reach multiple loopback ports on the node with `-D`:
-
-```sh
-# forward remote port 3000 to local port 3000
-ssh -N -L 3000:localhost:3000 tunn.sh+builder
-
-# dynamic SOCKS5 proxy to remote loopback ports
-ssh -N -D 1080 tunn.sh+builder
-```
-
-When the target host is `localhost`, the node probes IPv4 (`127.0.0.1`) and
-then IPv6 (`::1`), so dev servers that bind `::1` (such as Node or Vite) work
-out of the box.
-
-**Forwarding boundaries:**
-
-- Forwarding targets loopback (`127.0.0.1`, `::1`, or `localhost`) on the node
-  only; non-loopback destinations are rejected.
-- Reverse port forwarding (`-R`) is not supported.
-
-### Forward your SSH agent (`-A`)
-
-Pass `-A` to use your local SSH keys on the remote node for `git push`,
-`git pull`, or private registry auth without copying private keys onto it:
-
-```sh
-ssh -A tunn.sh+builder
-```
-
-The node creates a private per-session `SSH_AUTH_SOCK` and cleans it up when
-the session ends.
-
-### Connect your editor (VS Code Remote-SSH, Cursor, Zed)
-
-After running `ssh tunn.sh ssh-config | sh`, point your editor's Remote-SSH
-target at `tunn.sh+builder`. The embedded SSH server handles SFTP, local port
-forwarding, and OpenSSH keepalives (`keepalive@openssh.com`), so Remote-SSH
-works over direct QUIC or relay without extra configuration.
-
-### Pick up where you left off
-
-If you chose a multiplexer during setup, `ssh tunn.sh+builder` opens or
-reattaches to its session automatically. Work inside that session keeps
-running if your SSH connection drops. Explicit commands like
-`ssh tunn.sh+builder 'pwd'` still run outside the multiplexer.
+- **Port forwarding boundaries (`-L` / `-D` / `-R`):** forwarding is restricted
+  to loopback on the node (`127.0.0.1`, `::1`, or `localhost`). When the target
+  is `localhost`, the node probes IPv4 (`127.0.0.1`) and then IPv6 (`::1`), so
+  `::1`-bound dev servers (such as Node or Vite) work automatically.
+  Non-loopback targets are rejected, and reverse port forwarding (`-R`) is not
+  supported.
+- **Remote-SSH editors:** the embedded SSH server handles SFTP, local port
+  forwarding, and OpenSSH keepalives (`keepalive@openssh.com`), so VS Code
+  Remote-SSH, Cursor, and Zed work over direct QUIC or relay without extra
+  configuration.
+- **Pick up where you left off:** if you chose a multiplexer (**tmux**,
+  **herdr**, or **Zellij**) during setup, `ssh tunn.sh+builder` opens or
+  reattaches to its session automatically, so work keeps running if your
+  connection drops. Explicit commands like `ssh tunn.sh+builder 'pwd'` still
+  run outside the multiplexer.
 
 ## 4. Open remote web apps in your browser
 
@@ -187,34 +139,125 @@ routed (multi-label names like `a.b.tunn` are rejected).
 - **Turn it off:** run `tunn web off` to stop and remove the user service and
   restore only the system PAC settings that `tunn web on` applied.
 
-## 5. Continue from your phone
+## 5. Access from a browser or phone
 
-TBD — TestFlight link to come.
+### Browser web app (`https://app.tunn.sh`)
 
-## 6. Use tunn.sh with a coding agent
+Open an end-to-end encrypted terminal and file browser from any desktop or
+mobile browser at [`https://app.tunn.sh`](https://app.tunn.sh) — no client
+install required. On iOS Safari, use **Add to Home Screen** when prompted so
+the app runs in standalone PWA mode and keeps its paired device key across
+sessions.
 
-After you set up the dialer and connect to a node, tunn.sh automatically
-installs the skill at `~/.agents/skills/tunn/SKILL.md`. It shows coding agents
-how to discover nodes in your room, run commands on them, and work with files
-on another machine using standard SSH tools.
+1. In `ssh tunn.sh`, open **[2] devices → a** and choose to pair an app/browser.
+2. Scan the QR code with your phone or open the pairing link in your browser
+   (the pairing secret stays in the URL `#fragment`, so it never reaches a
+   server).
+3. Verify the incoming key fingerprint and approve it in the TUI.
 
-## 7. Manage access
+Once paired, you get:
+
+- **Bookmarkable terminal tabs:** each node has its own `/n/<node>` URL, so
+  you can bookmark nodes or open multiple terminals across browser tabs.
+- **Files drawer:** open **Browse** (SFTP file viewer and uploads), **Changes**
+  (live `git status` and diffs), and **Docs** right beside the terminal.
+- **Instant revocation:** removing the paired device in the TUI terminates its
+  active web sessions immediately.
+
+### Native app (iOS / macOS)
+
+The native app pairs through the same **[2] devices → a** flow and embeds the
+same direct QUIC and session-resume engine as `tunn dial`. In addition to the
+terminal and **Files / Changes / Docs** panel, it adds:
+
+- an in-app browser for remote loopback services (`<node>.tunn:<port>`) with
+  pinned Web Apps,
+- optional Touch ID / Face ID lock, and
+- a structured **AI Chat** view when a node runs **herdr** with Claude Code,
+  Codex, OpenCode, or Pi.
+
+*(TestFlight link to come.)*
+
+## 6. Run in containers and cloud sandboxes
+
+Containers and ephemeral cloud sandboxes typically lack `systemd --user` or
+`launchd` and start without an interactive TTY. Use these flags and environment
+variables to wire `tunn` cleanly into a container image or startup hook:
+
+- **Non-interactive setup:** pass `--foreground` and `--shell` (or set
+  `TUNN_SHELL`) so headless containers skip the interactive shell picker and
+  let your entrypoint or supervisor own the process:
+
+  ```sh
+  ssh tunn.sh connect --foreground --shell bash | sh
+  ```
+
+- **Detached mode caveat:** without `systemd --user` or `launchd`, `connect`
+  starts a detached daemon that survives shell logout, **not** a container
+  restart. Put the startup command printed by the installer (or `connect
+  --foreground`) in your container entrypoint.
+- **Keep a stable SSH host key across rebuilds:** persist `TUNN_DATA` (default
+  `~/.local/share/tunn.sh`, where `host_ed25519` lives) on a mounted volume so
+  recreated containers don't trigger `known_hosts` warnings.
+- **Dedicated node-only key:** set `TUNN_SSH='ssh -i /path/to/key'` so the
+  bootstrap script and daemon authenticate with a dedicated node-only key:
+
+  ```sh
+  ssh -i /path/to/key tunn.sh connect --foreground --shell bash | TUNN_SSH='ssh -i /path/to/key' sh
+  ```
+
+- **Opt out of peer relay:** on ephemeral or bandwidth-capped containers, set
+  `TUNN_PEER_RELAY=false` (or pass `--peer-relay=false` to `tunn connect` /
+  `tunn daemon`) so the container doesn't relay traffic for other nodes in the
+  room.
+
+## 7. Use tunn.sh with coding agents
+
+`connect` and dialer sync install the agent skill automatically, or you can
+install or refresh it anytime with:
+
+```sh
+ssh tunn.sh skill | sh
+```
+
+This writes `~/.agents/skills/tunn/SKILL.md` and automatically symlinks
+`~/.claude/skills/tunn` whenever `~/.claude` exists. The skill teaches coding
+agents to discover room nodes via `ssh tunn.sh info` and work on them over
+`tunn.sh+<node>`.
+
+- **Help agents pick the right machine:** add a short **note** to each node in
+  the TUI (**[1] nodes → e**, e.g., `"Linux x86_64 build box"` or
+  `"GPU box"`). Notes appear in `ssh tunn.sh info`, so agents can match tasks
+  to the right host without guessing.
+- **Bound an agent's reach:** an agent reaches the room using the SSH key of
+  the machine it runs on. Run the agent on a node enrolled with a **node-only
+  key** and mark sensitive nodes **isolated** (peer sharing off) so the agent
+  cannot manage the room or reach isolated machines.
+- **Why `herdr` for agent workflows:** choosing **herdr** instead of `tmux` or
+  `zellij` during node setup enables structured tab/pane switching, clickable
+  OSC 8 links, and the live **AI Chat** view in the tunn.sh app for **Claude
+  Code**, **Codex**, **OpenCode**, and **Pi**.
+
+## 8. Manage access
 
 - **Devices** manage the room and can reach every node. Use **[2] devices → a**
   to add a public key or pair the app. The app is a device only, not a node.
 - **Nodes** that aren't also devices can't manage the room. They can reach
-  only other nodes that are shared with peers.
+  only other nodes that are shared with peers. During `connect`, nodes also
+  receive the managed `~/.ssh/config`, so peer-shared nodes can reach each
+  other directly via `tunn.sh+<node>`.
 
 Invited nodes are shared with peers by default. To let devices reach a node
 but block node-only keys, select it under **[1] nodes**, press **e**, and turn
 off peer sharing. The node is then marked **isolated**. Remote commands run
 as the OS user running the tunn daemon, regardless of the SSH username.
 
-Press **d** on a device or node to revoke its access. If the same key appears
-in both tabs, removing it from one leaves its access in the other. A room
-must keep at least one device. Press **x** only if you intend to close the
-entire room. To take a node offline without revoking access, run
-`tunn disconnect` on the node.
+In a large room, press `/` in the TUI to filter nodes or devices live by name,
+note, or platform. Press **d** on a device or node to revoke its access. If
+the same key appears in both tabs, removing it from one leaves its access in
+the other. A room must keep at least one device. Press **x** only if you
+intend to close the entire room. To take a node offline without revoking
+access, run `tunn disconnect` on the node.
 
 ## Troubleshoot in this order
 
@@ -226,5 +269,6 @@ entire room. To take a node offline without revoking access, run
 | Short SSH target doesn't work | Try `ssh -J tunn.sh node+builder` to separate a dialer or SSH config issue from a room or node issue. Check the effective config with `ssh -G tunn.sh+builder`. |
 | SSH warns that a host key changed | Verify the node's host key with the operator before updating your known-hosts entry. Don't disable host-key checking. |
 | Connection works but isn't direct | On your computer, run `tunn netcheck` and `tunn ping builder` to compare routes. `tunn ping --bw builder` also measures throughput. Symmetric NAT can rule out a direct WAN path; using a relay is expected in that case. |
+| Network blocks outbound TCP `:22` | `tunn` probes `:22` and automatically falls back to SSH over WebSocket on `:443`. Set `TUNN_SSH_443=always` to force `:443` without probing, or `TUNN_SSH_443=off` to disable the fallback. |
 | `*.tunn` returns 502 or doesn't resolve | Connect once with `ssh tunn.sh+<node>` in a terminal to trust the node's host key, and verify the remote server is listening on loopback. If another proxy manager (Clash, Mihomo, Surge) owns system PAC, add the rules printed by `tunn web on`. |
 | `tunn` isn't on `PATH` | Try `~/.cache/tunn.sh/tunn` with the same subcommand. If you installed the dialer and it linked the command into `~/.local/bin`, add that directory to `PATH`. |

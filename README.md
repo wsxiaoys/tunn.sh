@@ -35,14 +35,18 @@ see [the tunn.sh guide](docs/guide.md).
 
 ## What You Get
 
-- **Standard OpenSSH workflows** — `ssh`, `scp`, `sftp`, `rsync`, and `-L` local
-  port forwarding all work against `tunn.sh+<node>`.
+- **Standard OpenSSH workflows & Remote-SSH editors** — `ssh`, `scp`, `sftp`,
+  `rsync`, `-L`/`-D`/`-A`, and Remote-SSH (VS Code, Cursor, Zed) all work
+  against `tunn.sh+<node>`.
 - **Seamless session resume & path upgrades** — connections survive laptop
   sleep/wake and network changes, and upgrade in place to a faster path without
   dropping SSH.
 - **Browser access to remote loopback** — run `tunn web on` to open a node's
   local web services at `http://<node>.tunn:<port>` (or `https://`) without a
   VPN or root.
+- **Web app (`https://app.tunn.sh`) & mobile/desktop app** — end-to-end
+  encrypted browser terminal, SFTP Files / Git Changes / Docs drawer, and QR
+  pairing from the TUI.
 - **Multiplexer auto-reattach** — choose `tmux`, `herdr`, or `zellij` during
   node setup to create or reattach to a persistent session on interactive login.
 - **Built-in coding agent skill** — install with `ssh tunn.sh skill | sh` so
@@ -112,8 +116,10 @@ traffic or impersonate a node.
   - [Choose how to connect](docs/guide.md#2-choose-how-to-connect)
   - [Use the SSH tools you already know](docs/guide.md#3-use-the-ssh-tools-you-already-know)
   - [Open remote web apps in your browser](docs/guide.md#4-open-remote-web-apps-in-your-browser)
-  - [Use tunn.sh with a coding agent](docs/guide.md#6-use-tunnsh-with-a-coding-agent)
-  - [Manage access](docs/guide.md#7-manage-access)
+  - [Access from a browser or phone](docs/guide.md#5-access-from-a-browser-or-phone)
+  - [Run in containers and cloud sandboxes](docs/guide.md#6-run-in-containers-and-cloud-sandboxes)
+  - [Use tunn.sh with coding agents](docs/guide.md#7-use-tunnsh-with-coding-agents)
+  - [Manage access](docs/guide.md#8-manage-access)
   - [Troubleshoot in this order](docs/guide.md#troubleshoot-in-this-order)
 
 ## License
