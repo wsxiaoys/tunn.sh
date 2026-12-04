@@ -156,6 +156,8 @@ func classifyProc(exe string, argv []string) string {
 		return harnessOpencode
 	case harnessPi:
 		return harnessPi
+	case "agy": // Antigravity's launcher binary differs from the name.
+		return harnessAntigravity
 	}
 	for _, a := range argv {
 		switch base(a) {
@@ -167,6 +169,8 @@ func classifyProc(exe string, argv []string) string {
 			return harnessOpencode
 		case harnessPi:
 			return harnessPi
+		case "agy":
+			return harnessAntigravity
 		}
 	}
 	// Node-wrapped installs: the launcher is `node`, the package path in
@@ -241,6 +245,10 @@ func resolveSession(ctx context.Context, h string, p paneProc) (transcript, reso
 		return resolvePi(home, p)
 	case harnessOpencode:
 		return resolveOpencode(ctx, home, p)
+	case harnessAntigravity:
+		// No antigravity resolver yet: a pane with the single, proven
+		// agy agent is pending (a fresh session), never a guess.
+		return transcript{}, resolvePending
 	}
 	return transcript{}, resolveAmbiguous
 }

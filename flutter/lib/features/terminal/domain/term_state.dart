@@ -124,8 +124,8 @@ class TerminalTab {
   final AgentStatus? status;
 
   /// The coding agent running in the tab (`claude`, `codex`, `opencode`,
-  /// `pi`), or empty when none is detected (always on tmux). A non-empty
-  /// harness offers the Chat view.
+  /// `pi`, `antigravity`), or empty when none is detected (always on tmux). A
+  /// non-empty harness offers the Chat view.
   final String harness;
 
   /// Parses one entry of the node's `tabs` list, or null when it carries no
@@ -222,9 +222,9 @@ class TermState {
   /// (statuses then ride on [tabs]) or none is reported.
   final AgentStatus? status;
 
-  /// The plain shell's coding agent (`claude`, `codex`, `opencode`, `pi`), or
-  /// empty when none is detected or a muxer is attached (harnesses then ride
-  /// on [tabs]).
+  /// The plain shell's coding agent (`claude`, `codex`, `opencode`, `pi`,
+  /// `antigravity`), or empty when none is detected or a muxer is attached
+  /// (harnesses then ride on [tabs]).
   final String harness;
 
   factory TermState.fromJson(Map<String, dynamic> json) {

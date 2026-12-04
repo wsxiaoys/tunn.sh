@@ -134,7 +134,8 @@ export interface TermTab {
   status?: AgentStatus;
   /**
    * Coding agent detected in this tab ("claude" | "codex" | "opencode" |
-   * "pi"), absent when none is proven and always absent on tmux.
+   * "pi" | "antigravity"), absent when none is proven and always absent on
+   * tmux.
    */
   harness?: string;
 }
