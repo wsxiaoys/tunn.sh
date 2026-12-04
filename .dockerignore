@@ -4,7 +4,6 @@
 bin
 .dev
 .prod
-.cloudflare
 flutter
 
 # dist/ is the image's input now (the prebuilt release binaries), but only the

@@ -146,8 +146,6 @@ through the **[2] devices → a** flow in `ssh tunn.sh`; the pairing secret stay
 in the URL `#fragment`, so it never reaches a server. Verify the incoming key
 fingerprint and approve it in the TUI.
 
-### Native app (iOS / macOS)
-
 The native app embeds the same direct QUIC and session-resume engine as
 `tunn dial`. In addition to the terminal and **Files / Changes / Docs** panel,
 it adds:

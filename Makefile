@@ -71,11 +71,6 @@ docker:
 test:
 	$(GO) test ./... -count=1
 
-## yamux-interop: the browser's yamux lib against the node's (hashicorp/yamux), both ways
-.PHONY: yamux-interop
-yamux-interop:
-	cd e2e/yamuxconformance && npm ci && node run.mjs
-
 ## dial-lib: build the embedded dial library (libtunn.dylib + libtunn.h) for the Flutter macOS app (run on macOS)
 .PHONY: dial-lib
 dial-lib:

@@ -7,9 +7,6 @@
 # operator-local production config (not part of the public repo)
 /.prod/
 
-# local deploy tooling cache (Cloudflare account, wrangler)
-/.cloudflare/
-
 # release artifacts
 /dist/
 
