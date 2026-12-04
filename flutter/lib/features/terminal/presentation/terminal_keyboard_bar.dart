@@ -62,6 +62,53 @@ class _TerminalKeyboardBarState extends State<TerminalKeyboardBar> {
   /// tall, and the chevron reveals the symbols, navigation keys and arrow pad.
   bool _expanded = false;
 
+  /// Set when the user taps "Standard keys" on the blocked quick-reply keypad;
+  /// resets as soon as the agent leaves the blocked state (or the controller
+  /// changes) so the next prompt auto-opens the keypad again.
+  bool _dismissedBlockedKeypad = false;
+  bool _wasBlocked = false;
+  late Listenable _listenable;
+
+  @override
+  void initState() {
+    super.initState();
+    _wasBlocked = widget.controller.conversationStatus?.isBlocked ?? false;
+    widget.controller.addListener(_handleControllerChanged);
+    _listenable = Listenable.merge([
+      widget.controller,
+      widget.controller.keyboard,
+    ]);
+  }
+
+  @override
+  void didUpdateWidget(covariant TerminalKeyboardBar oldWidget) {
+    super.didUpdateWidget(oldWidget);
+    if (oldWidget.controller != widget.controller) {
+      oldWidget.controller.removeListener(_handleControllerChanged);
+      widget.controller.addListener(_handleControllerChanged);
+      _dismissedBlockedKeypad = false;
+      _wasBlocked = widget.controller.conversationStatus?.isBlocked ?? false;
+      _listenable = Listenable.merge([
+        widget.controller,
+        widget.controller.keyboard,
+      ]);
+    }
+  }
+
+  @override
+  void dispose() {
+    widget.controller.removeListener(_handleControllerChanged);
+    super.dispose();
+  }
+
+  void _handleControllerChanged() {
+    final isBlocked = controller.conversationStatus?.isBlocked ?? false;
+    if (_wasBlocked && !isBlocked) {
+      _dismissedBlockedKeypad = false;
+    }
+    _wasBlocked = isBlocked;
+  }
+
   TerminalSessionController get controller => widget.controller;
   FocusNode get focusNode => widget.focusNode;
   AppPalette get palette => widget.palette;
@@ -121,8 +168,14 @@ class _TerminalKeyboardBarState extends State<TerminalKeyboardBar> {
     ];
 
     return ListenableBuilder(
-      listenable: controller.keyboard,
+      listenable: _listenable,
       builder: (context, _) {
+        final isBlocked = controller.conversationStatus?.isBlocked ?? false;
+        final showBlockedKeypad =
+            isBlocked &&
+            !keyboardUp &&
+            !inputLineActive &&
+            !_dismissedBlockedKeypad;
         return DecoratedBox(
           decoration: BoxDecoration(
             color: palette.canvasFor(brightness),
@@ -145,12 +198,16 @@ class _TerminalKeyboardBarState extends State<TerminalKeyboardBar> {
                   right: safePadding.right + 4,
                 ),
                 child: SizedBox(
-                  height: _expanded ? _keyHeight * 2 + _rowGap : _keyHeight,
+                  height: (showBlockedKeypad || _expanded)
+                      ? _keyHeight * 2 + _rowGap
+                      : _keyHeight,
                   child: Row(
                     crossAxisAlignment: CrossAxisAlignment.stretch,
                     children: [
                       Expanded(
-                        child: _expanded
+                        child: showBlockedKeypad
+                            ? _buildBlockedKeypad(safePadding: safePadding)
+                            : _expanded
                             ? _buildDrawer(
                                 context,
                                 upper: upper,
@@ -185,6 +242,122 @@ class _TerminalKeyboardBarState extends State<TerminalKeyboardBar> {
           ),
         );
       },
+    );
+  }
+
+  /// Compact 2-row quick-reply keypad shown while an agent is blocked waiting
+  /// for user input and the soft keyboard is down. Key taps send directly
+  /// without summoning the soft keyboard.
+  Widget _buildBlockedKeypad({required EdgeInsets safePadding}) {
+    return Padding(
+      key: keyboardBarBlockedKeypadKey,
+      padding: EdgeInsets.only(left: safePadding.left + 6),
+      child: Column(
+        children: [
+          SizedBox(
+            height: _keyHeight,
+            child: Row(
+              children: [
+                for (final ch in const ['1', '2', '3', '4', '5', 'y', 'n'])
+                  Expanded(
+                    child: _Key(
+                      label: ch,
+                      palette: palette,
+                      brightness: brightness,
+                      minWidth: 0,
+                      horizontalPadding: 4,
+                      onPressed: () => controller.sendText(ch),
+                    ),
+                  ),
+                const SizedBox(width: _dockGap),
+                _ChromeButton(
+                  key: keyboardBarShowKeyboardKey,
+                  tooltip: 'Show keyboard',
+                  icon: Icons.keyboard_rounded,
+                  color: palette.mutedForegroundFor(brightness),
+                  onPressed: () {
+                    if (focusNode.canRequestFocus) {
+                      focusNode.requestFocus();
+                    }
+                  },
+                ),
+              ],
+            ),
+          ),
+          const SizedBox(height: _rowGap),
+          SizedBox(
+            height: _keyHeight,
+            child: Row(
+              children: [
+                Expanded(
+                  child: _Key(
+                    label: 'Esc',
+                    palette: palette,
+                    brightness: brightness,
+                    minWidth: 0,
+                    horizontalPadding: 4,
+                    onPressed: () => controller.sendKey(TerminalKey.escape),
+                  ),
+                ),
+                Expanded(
+                  child: _Key(
+                    label: 'Tab',
+                    palette: palette,
+                    brightness: brightness,
+                    minWidth: 0,
+                    horizontalPadding: 4,
+                    onPressed: () => controller.sendKey(TerminalKey.tab),
+                    onLongPress: () =>
+                        controller.sendKey(TerminalKey.tab, shift: true),
+                  ),
+                ),
+                Expanded(
+                  child: _Key(
+                    icon: Icons.keyboard_arrow_up_rounded,
+                    repeat: true,
+                    palette: palette,
+                    brightness: brightness,
+                    minWidth: 0,
+                    onPressed: () => controller.sendKey(TerminalKey.arrowUp),
+                  ),
+                ),
+                Expanded(
+                  child: _Key(
+                    icon: Icons.keyboard_arrow_down_rounded,
+                    repeat: true,
+                    palette: palette,
+                    brightness: brightness,
+                    minWidth: 0,
+                    onPressed: () => controller.sendKey(TerminalKey.arrowDown),
+                  ),
+                ),
+                Expanded(
+                  flex: 2,
+                  child: _Key(
+                    key: keyboardBarBlockedEnterKey,
+                    icon: Icons.keyboard_return_rounded,
+                    selected: true,
+                    palette: palette,
+                    brightness: brightness,
+                    minWidth: 0,
+                    onPressed: () => controller.sendKey(TerminalKey.enter),
+                  ),
+                ),
+                const SizedBox(width: _dockGap),
+                _ChromeButton(
+                  key: keyboardBarExitBlockedKey,
+                  tooltip: 'Standard keys',
+                  icon: Icons.expand_more_rounded,
+                  iconSize: _toggleIconSize,
+                  color: palette.mutedForegroundFor(brightness),
+                  onPressed: () =>
+                      setState(() => _dismissedBlockedKeypad = true),
+                ),
+              ],
+            ),
+          ),
+        ],
+      ),
     );
   }
 
@@ -820,6 +993,18 @@ const keyboardBarEdgeFadeKey = Key('keyboardBarEdgeFade');
 /// The Tab key (tap Tab, long-press Shift+Tab).
 const keyboardBarTabKey = Key('keyboardBarTab');
 
+/// Identifies the 2-row quick-reply keypad shown while an agent is blocked.
+const keyboardBarBlockedKeypadKey = Key('keyboardBarBlockedKeypad');
+
+/// Identifies the "Show keyboard" chrome button on the blocked keypad.
+const keyboardBarShowKeyboardKey = Key('keyboardBarShowKeyboard');
+
+/// Identifies the accented Enter confirm key on the blocked keypad.
+const keyboardBarBlockedEnterKey = Key('keyboardBarBlockedEnter');
+
+/// Identifies the "Standard keys" chrome button that dismisses the blocked keypad.
+const keyboardBarExitBlockedKey = Key('keyboardBarExitBlocked');
+
 /// Navigation and function keys: reachable in the open drawer only, so the
 /// collapsed strip stays one phone-width row.
 const _drawerOnlyActions = {
@@ -935,6 +1120,7 @@ class _ChromeButton extends StatelessWidget {
     required this.color,
     required this.onPressed,
     this.iconSize = 20,
+    super.key,
   });
 
   final String tooltip;
@@ -969,7 +1155,9 @@ class _Key extends StatelessWidget {
     this.label,
     this.icon,
     this.repeat = false,
+    this.selected = false,
     this.minWidth,
+    this.horizontalPadding,
     super.key,
   });
 
@@ -983,17 +1171,28 @@ class _Key extends StatelessWidget {
   final VoidCallback? onLongPress;
   final bool repeat;
 
+  /// Accents the keycap using the selected key surface, border, and foreground.
+  final bool selected;
+
   /// Overrides the keycap's minimum width (the arrow pad's fixed columns).
   final double? minWidth;
+
+  /// Overrides the keycap's horizontal label padding (compact keypad keys).
+  final double? horizontalPadding;
 
   @override
   Widget build(BuildContext context) {
     final isIconKey = icon != null;
     final enabled = onPressed != null;
     final label = this.label ?? '';
-    final labelStyle = _keycapLabelStyle(palette, brightness, enabled: enabled);
+    final labelStyle = _keycapLabelStyle(
+      palette,
+      brightness,
+      selected: selected,
+      enabled: enabled,
+    );
     return _KeySurface(
-      color: terminalKeycapColor(palette, brightness),
+      color: terminalKeycapColor(palette, brightness, selected: selected),
       onPressed: onPressed,
       onLongPress: onLongPress,
       repeat: repeat,
@@ -1008,10 +1207,15 @@ class _Key extends StatelessWidget {
                   : _textKeyMinWidth),
         ),
         padding: EdgeInsets.symmetric(
-          horizontal: isIconKey ? 0 : _textKeyHorizontalPadding,
+          horizontal:
+              horizontalPadding ?? (isIconKey ? 0 : _textKeyHorizontalPadding),
         ),
         alignment: Alignment.center,
-        decoration: terminalKeycapDecoration(palette, brightness),
+        decoration: terminalKeycapDecoration(
+          palette,
+          brightness,
+          selected: selected,
+        ),
         child: icon == null
             ? Text(
                 label,

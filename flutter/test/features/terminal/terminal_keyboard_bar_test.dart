@@ -19,6 +19,7 @@ void main() {
     TerminalSessionController controller,
     FocusNode focusNode, {
     List<TerminalKeyboardRow> rows = defaultTerminalKeyboardRows,
+    bool inputLineActive = false,
     bool keyboardUp = false,
     VoidCallback? onDismissKeyboard,
     VoidCallback? onOpenTabs,
@@ -32,6 +33,7 @@ void main() {
           palette: AppPalette.catppuccin,
           brightness: Brightness.dark,
           rows: rows,
+          inputLineActive: inputLineActive,
           keyboardUp: keyboardUp,
           onDismissKeyboard: onDismissKeyboard,
           onOpenTabs: onOpenTabs,
@@ -936,6 +938,301 @@ void main() {
       expect(opened, 1);
     });
   });
+
+  group('blocked quick-reply keypad', () {
+    const blockedStatus = AgentStatus(
+      state: AgentState.blocked,
+      kind: AgentBlockedKind.permission,
+    );
+    const workingStatus = AgentStatus(state: AgentState.working);
+
+    Widget buildFocusedBar(
+      TerminalSessionController controller,
+      FocusNode focusNode, {
+      bool keyboardUp = false,
+      bool inputLineActive = false,
+    }) {
+      return MaterialApp(
+        home: Scaffold(
+          body: Column(
+            children: [
+              Focus(focusNode: focusNode, child: const SizedBox.shrink()),
+              TerminalKeyboardBar(
+                controller: controller,
+                focusNode: focusNode,
+                palette: AppPalette.catppuccin,
+                brightness: Brightness.dark,
+                rows: defaultTerminalKeyboardRows,
+                keyboardUp: keyboardUp,
+                inputLineActive: inputLineActive,
+              ),
+            ],
+          ),
+        ),
+      );
+    }
+
+    testWidgets(
+      'auto-appears when blocked and auto-dismisses when blocked clears',
+      (tester) async {
+        usePhoneViewport(tester);
+        final session = TrackableTerminalSession();
+        final controller = _BlockedController(session: session);
+        addTearDown(controller.dispose);
+        final focusNode = FocusNode();
+        addTearDown(focusNode.dispose);
+
+        await tester.pumpWidget(buildFocusedBar(controller, focusNode));
+        expect(find.byKey(keyboardBarBlockedKeypadKey), findsNothing);
+        expect(find.byKey(keyboardBarToggleKey), findsOneWidget);
+
+        controller.setConversationStatus(blockedStatus);
+        await tester.pumpAndSettle();
+
+        expect(find.byKey(keyboardBarBlockedKeypadKey), findsOneWidget);
+        expect(find.byKey(keyboardBarToggleKey), findsNothing);
+        expect(find.byType(Scrollable), findsNothing);
+
+        // Clearing blocked returns to the standard bar.
+        controller.setConversationStatus(workingStatus);
+        await tester.pumpAndSettle();
+
+        expect(find.byKey(keyboardBarBlockedKeypadKey), findsNothing);
+        expect(find.byKey(keyboardBarToggleKey), findsOneWidget);
+      },
+    );
+
+    testWidgets(
+      'sends exact bytes for all keys without summoning soft keyboard focus',
+      (tester) async {
+        usePhoneViewport(tester);
+        final session = TrackableTerminalSession();
+        final controller = _BlockedController(
+          session: session,
+          status: blockedStatus,
+        );
+        addTearDown(controller.dispose);
+        final focusNode = FocusNode();
+        addTearDown(focusNode.dispose);
+        await tester.runAsync(controller.connect);
+
+        await tester.pumpWidget(buildFocusedBar(controller, focusNode));
+        expect(find.byKey(keyboardBarBlockedKeypadKey), findsOneWidget);
+        expect(focusNode.hasFocus, isFalse);
+
+        // Top row: 1-5, y, n send raw single characters with no trailing \r.
+        for (final ch in const ['1', '2', '3', '4', '5', 'y', 'n']) {
+          await tester.tap(find.text(ch));
+          await tester.pump();
+          expect(focusNode.hasFocus, isFalse, reason: 'focus after $ch');
+        }
+
+        // Bottom row: Esc, Tab, Shift+Tab (long press), Up, Down, Enter.
+        await tester.tap(find.text('Esc'));
+        await tester.pump();
+        expect(focusNode.hasFocus, isFalse);
+
+        await tester.tap(find.text('Tab'));
+        await tester.pump();
+        expect(focusNode.hasFocus, isFalse);
+
+        await tester.longPress(find.text('Tab'));
+        await tester.pump();
+        expect(focusNode.hasFocus, isFalse);
+
+        await tester.tap(find.byIcon(Icons.keyboard_arrow_up_rounded));
+        await tester.pump();
+        expect(focusNode.hasFocus, isFalse);
+
+        await tester.tap(find.byIcon(Icons.keyboard_arrow_down_rounded));
+        await tester.pump();
+        expect(focusNode.hasFocus, isFalse);
+
+        await tester.tap(find.byKey(keyboardBarBlockedEnterKey));
+        await tester.pump();
+        expect(focusNode.hasFocus, isFalse);
+
+        expect(session.sent.map(String.fromCharCodes), [
+          '1',
+          '2',
+          '3',
+          '4',
+          '5',
+          'y',
+          'n',
+          '\x1b',
+          '\t',
+          '\x1b[Z',
+          '\x1b[A',
+          '\x1b[B',
+          '\r',
+        ]);
+      },
+    );
+
+    testWidgets(
+      'falls back to standard bar when keyboardUp or inputLineActive is true and returns when keyboardUp clears',
+      (tester) async {
+        usePhoneViewport(tester);
+        final session = TrackableTerminalSession();
+        final controller = _BlockedController(
+          session: session,
+          status: blockedStatus,
+        );
+        addTearDown(controller.dispose);
+        final focusNode = FocusNode();
+        addTearDown(focusNode.dispose);
+
+        await tester.pumpWidget(buildFocusedBar(controller, focusNode));
+        expect(find.byKey(keyboardBarBlockedKeypadKey), findsOneWidget);
+
+        // Soft keyboard up: falls back to standard bar.
+        await tester.pumpWidget(
+          buildFocusedBar(controller, focusNode, keyboardUp: true),
+        );
+        await tester.pumpAndSettle();
+        expect(find.byKey(keyboardBarBlockedKeypadKey), findsNothing);
+        expect(find.byKey(keyboardBarToggleKey), findsOneWidget);
+
+        // Soft keyboard down while still blocked: blocked keypad returns.
+        await tester.pumpWidget(
+          buildFocusedBar(controller, focusNode),
+        );
+        await tester.pumpAndSettle();
+        expect(find.byKey(keyboardBarBlockedKeypadKey), findsOneWidget);
+
+        // Input line active: falls back to standard bar.
+        await tester.pumpWidget(
+          buildFocusedBar(controller, focusNode, inputLineActive: true),
+        );
+        await tester.pumpAndSettle();
+        expect(find.byKey(keyboardBarBlockedKeypadKey), findsNothing);
+        expect(find.byKey(keyboardBarToggleKey), findsOneWidget);
+      },
+    );
+
+    testWidgets('Show keyboard button requests focus on focusNode', (
+      tester,
+    ) async {
+      usePhoneViewport(tester);
+      final session = TrackableTerminalSession();
+      final controller = _BlockedController(
+        session: session,
+        status: blockedStatus,
+      );
+      addTearDown(controller.dispose);
+      final focusNode = FocusNode();
+      addTearDown(focusNode.dispose);
+
+      await tester.pumpWidget(buildFocusedBar(controller, focusNode));
+      expect(focusNode.hasFocus, isFalse);
+
+      final showKeyboard = find.byKey(keyboardBarShowKeyboardKey);
+      expect(showKeyboard, findsOneWidget);
+      expect(find.byTooltip('Show keyboard'), findsOneWidget);
+
+      await tester.tap(showKeyboard);
+      await tester.pump();
+      expect(focusNode.hasFocus, isTrue);
+    });
+
+    testWidgets(
+      'Standard keys button dismisses keypad for current block and re-opens on next block cycle',
+      (tester) async {
+        usePhoneViewport(tester);
+        final session = TrackableTerminalSession();
+        final controller = _BlockedController(
+          session: session,
+          status: blockedStatus,
+        );
+        addTearDown(controller.dispose);
+        final focusNode = FocusNode();
+        addTearDown(focusNode.dispose);
+
+        await tester.pumpWidget(buildFocusedBar(controller, focusNode));
+        expect(find.byKey(keyboardBarBlockedKeypadKey), findsOneWidget);
+        expect(find.byTooltip('Standard keys'), findsOneWidget);
+
+        await tester.tap(find.byKey(keyboardBarExitBlockedKey));
+        await tester.pumpAndSettle();
+
+        // Dismissed while still blocked.
+        expect(find.byKey(keyboardBarBlockedKeypadKey), findsNothing);
+        expect(find.byKey(keyboardBarToggleKey), findsOneWidget);
+
+        // Unblock, then block again: keypad auto-opens for the new prompt.
+        controller.setConversationStatus(workingStatus);
+        await tester.pumpAndSettle();
+        expect(find.byKey(keyboardBarBlockedKeypadKey), findsNothing);
+
+        controller.setConversationStatus(blockedStatus);
+        await tester.pumpAndSettle();
+        expect(find.byKey(keyboardBarBlockedKeypadKey), findsOneWidget);
+      },
+    );
+
+    for (final viewport in const [Size(390, 844), Size(320, 568)]) {
+      testWidgets(
+        'renders without layout overflow at ${viewport.width.toInt()}x${viewport.height.toInt()}',
+        (tester) async {
+          tester.view.physicalSize = viewport;
+          tester.view.devicePixelRatio = 1.0;
+          addTearDown(tester.view.reset);
+
+          final session = TrackableTerminalSession();
+          final controller = _BlockedController(
+            session: session,
+            status: blockedStatus,
+          );
+          addTearDown(controller.dispose);
+          final focusNode = FocusNode();
+          addTearDown(focusNode.dispose);
+
+          await tester.pumpWidget(buildFocusedBar(controller, focusNode));
+          await tester.pumpAndSettle();
+
+          expect(tester.takeException(), isNull);
+          final keypad = find.byKey(keyboardBarBlockedKeypadKey);
+          expect(keypad, findsOneWidget);
+          expect(
+            tester.getRect(keypad).right,
+            lessThanOrEqualTo(viewport.width),
+          );
+          expect(
+            tester.getRect(find.byKey(keyboardBarShowKeyboardKey)).right,
+            lessThanOrEqualTo(viewport.width),
+          );
+          expect(
+            tester.getRect(find.byKey(keyboardBarExitBlockedKey)).right,
+            lessThanOrEqualTo(viewport.width),
+          );
+        },
+      );
+    }
+  });
+}
+
+/// A controller whose [conversationStatus] the test controls directly so the
+/// blocked quick-reply keypad can be driven without a live node.
+class _BlockedController extends TerminalSessionController {
+  _BlockedController({
+    required TrackableTerminalSession session,
+    AgentStatus? status,
+  }) : _statusOverride = status,
+       super(
+         host: buildHost('blocked'),
+         repository: ImmediateTerminalRepository(session),
+       );
+
+  AgentStatus? _statusOverride;
+
+  void setConversationStatus(AgentStatus? status) {
+    _statusOverride = status;
+    notifyListeners();
+  }
+
+  @override
+  AgentStatus? get conversationStatus => _statusOverride;
 }
 
 /// A controller whose muxer state the test sets directly, so the bar can be
