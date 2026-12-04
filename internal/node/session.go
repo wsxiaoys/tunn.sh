@@ -374,10 +374,11 @@ func (s *session) run(cmd *exec.Cmd) {
 	agentSock := s.agentSock
 	cmd.Env = buildEnv(s.env, p, agentSock, s.sc)
 	s.mu.Unlock()
-	// A herdr session runs the herdr TUI, and gets a config file of its
-	// own so that TUI passes explicit hyperlinks through to the client.
+	// A herdr session runs the herdr TUI itself: it gets no config file of
+	// its own (the node user's own config governs the TUI, mouse capture
+	// included), only the daemon's socket re-exported.
 	if programName(s.srv.shell) == "herdr" {
-		cmd.Env = append(cmd.Env, herdrTUIEnv()...)
+		cmd.Env = append(cmd.Env, herdrSocketEnv()...)
 	}
 	if home, err := os.UserHomeDir(); err == nil {
 		cmd.Dir = home
