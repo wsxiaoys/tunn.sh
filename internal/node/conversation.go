@@ -59,13 +59,14 @@ type convTarget struct {
 // its agent runs in. It fails when the named tab does not exist, or when no
 // coding agent is provably there.
 func convTargetOf(ctx context.Context, t term, want string) (convTarget, bool) {
-	m := activeMuxer(ctx, t)
-	if m == nil || m.tabs == nil {
-		// The agent layer is muxer-tabs only: a terminal with no muxer (or
-		// one whose muxer has no structured tab query) resolves no agent.
+	q := t.muxQuery(false)
+	m := activeMuxer(ctx, q)
+	if m == nil {
+		// The agent layer is muxer-tabs only: a terminal with no muxer
+		// resolves no agent.
 		return convTarget{}, false
 	}
-	tabs, _, _ := m.tabs(ctx, t)
+	tabs, _, _ := m.Tabs(ctx, q)
 	var chosen *Tab
 	for i := range tabs {
 		if want != "" {
@@ -98,10 +99,10 @@ func convTargetOf(ctx context.Context, t term, want string) (convTarget, bool) {
 		}, true
 	}
 	roots := chosen.panes
-	if len(roots) == 0 && m.name == "herdr" && chosen.paneID != "" {
-		// Herdr's `pane list` carries no PIDs; `pane process-info` reports
-		// the shell PID and foreground processes (including argv0 + cwd).
-		shellPID, fg := herdrPaneProcessInfo(ctx, chosen.paneID)
+	if len(roots) == 0 {
+		// Ask the muxer for the tab's shell PID and foreground processes when
+		// Tabs did not already populate pane PIDs.
+		shellPID, fg := m.TabProcs(ctx, q, *chosen)
 		for _, fp := range fg {
 			if h := classifyProc(fp.Exe, fp.Argv); h != "" {
 				cwd := fp.Cwd

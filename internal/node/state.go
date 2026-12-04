@@ -48,16 +48,12 @@ type Tab struct {
 	// (herdr's agent_session with kind="path"). Unexported; bypasses process
 	// tree / cwd guessing when set.
 	sessionPath string
-	// paneID is the tab's focused pane id (herdr), used as a fallback to query
-	// `herdr pane process-info` when agent_session is absent.
-	paneID string
-	// paneCwd is the tab's focused pane cwd (herdr), used as a fallback when
+	// nativeID is the muxer's internal pane identifier, passed back to
+	// Muxer.TabProcs when Tabs did not populate pane PIDs.
+	nativeID string
+	// paneCwd is the tab's focused pane cwd, used as a fallback when
 	// resolving a session on non-Linux hosts.
 	paneCwd string
-	// tabNumber is herdr's own place for the tab (herdr numbers unnamed tabs,
-	// so a tab's label equal to it is not a name). Unexported: it only feeds
-	// herdr unit titles.
-	tabNumber int
 }
 
 // TermState is one terminal's snapshot, served over the SSH control door
@@ -84,26 +80,6 @@ type tabRequest struct {
 	Harness   string `json:"harness,omitempty"`
 }
 
-// herdrUnitTabHook is swapped in tests to exercise herdr pick bookkeeping
-// without a live herdr binary.
-var herdrUnitTabHook = herdrUnitTab
-
-// herdrPick returns the herdr unit a tab action leaves picked: the picked id on
-// a real select, "" on new/close, and the unchanged unit otherwise.
-func herdrPick(ctx context.Context, shell, action, id, unit string) string {
-	if programName(shell) != "herdr" {
-		return unit
-	}
-	switch {
-	case action == "select" && id != "" && herdrUnitTabHook(ctx, id) != "":
-		return id
-	case action == "new" || action == "close":
-		return ""
-	default:
-		return unit
-	}
-}
-
 // termState samples one terminal for a client's poll. The folder comes from
 // the muxer's tab listing when it can name one and from the terminal's own
 // process (procTermCwd) otherwise — the muxer is not asked a second time for
@@ -114,14 +90,11 @@ func herdrPick(ctx context.Context, shell, action, id, unit string) string {
 // file), so a poll stays cheap and never touches the disk for a conversation.
 func termState(ctx context.Context, t term) TermState {
 	st := TermState{Stats: stats()}
-	if m := activeMuxer(ctx, t); m != nil {
-		if m.tabs != nil {
-			st.Muxer = m.name
-			st.Tabs, st.Cwd, _ = m.tabs(ctx, t)
-			detectTabHarness(ctx, st.Tabs)
-		} else if m.cwd != nil {
-			st.Cwd = m.cwd(ctx, t)
-		}
+	q := t.muxQuery(true)
+	if m := activeMuxer(ctx, q); m != nil {
+		st.Muxer = m.Name()
+		st.Tabs, st.Cwd, _ = m.Tabs(ctx, q)
+		detectTabHarness(ctx, st.Tabs)
 	}
 	if st.Cwd == "" {
 		st.Cwd = procTermCwd(ctx, t)

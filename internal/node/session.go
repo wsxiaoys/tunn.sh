@@ -63,12 +63,12 @@ type session struct {
 	// apart from mu, which must not be held across the stateTimeout call.
 	ptmxMu sync.RWMutex
 
-	// herdrUnit is the unit a client picked (a pane id) for a herdr session.
-	// The state reports it as the active unit instead of herdr's own focused
-	// pane, so the app's tab strip — and the Chat view that follows it — move
-	// with the pick rather than snapping back to whichever pane herdr itself
-	// has focused. Empty means no pick yet. Guarded by mu.
-	herdrUnit string
+	// selectedUnit is the unit a client picked for a muxer whose CLI cannot
+	// natively focus individual units (e.g. a pane id inside a split tab).
+	// The state reports it as the active unit so the app's tab strip — and the
+	// Chat view that follows it — move with the pick. Empty means no pick yet.
+	// Guarded by mu.
+	selectedUnit string
 }
 
 func newSession(s *innerServer, sc *ssh.ServerConn, ch ssh.Channel, cs *connState) *session {
@@ -369,11 +369,8 @@ func (s *session) run(cmd *exec.Cmd) {
 	agentSock := s.agentSock
 	cmd.Env = buildEnv(s.env, p, agentSock, s.sc)
 	s.mu.Unlock()
-	// A herdr session runs the herdr TUI itself: it gets no config file of
-	// its own (the node user's own config governs the TUI, mouse capture
-	// included), only the daemon's socket re-exported.
-	if programName(s.srv.shell) == "herdr" {
-		cmd.Env = append(cmd.Env, herdrSocketEnv()...)
+	if m := activeMuxer(context.Background(), muxQuery{shell: s.srv.shell}); m != nil {
+		cmd.Env = append(cmd.Env, m.ChildEnv()...)
 	}
 	if home, err := os.UserHomeDir(); err == nil {
 		cmd.Dir = home
@@ -477,7 +474,7 @@ func (s *session) term() term {
 	if s.cmd != nil && s.cmd.Process != nil {
 		pid = s.cmd.Process.Pid
 	}
-	return term{ptmx: s.ptmx, pid: pid, shell: s.srv.shell, unit: s.herdrUnit}
+	return term{ptmx: s.ptmx, pid: pid, shell: s.srv.shell, unit: s.selectedUnit}
 }
 
 // state is this session's TermState, for the control channel's "state"
@@ -500,20 +497,14 @@ func (s *session) tabAction(action, id, workspace, harness string) error {
 	defer s.ptmxMu.RUnlock()
 	ctx, cancel := context.WithTimeout(context.Background(), stateTimeout)
 	defer cancel()
-	// A herdr session runs the TUI, which exposes no per-pane focus verb: the
-	// client's pick is remembered here and reported as the active unit, so the
-	// app's tabs (and the Chat view keyed to them) move with the pick instead
-	// of following herdr's own focus. A new or closed pane drops the pick and
-	// lets herdr's focus lead again.
-	s.mu.Lock()
-	cur := s.herdrUnit
-	s.mu.Unlock()
-	if next := herdrPick(ctx, s.srv.shell, action, id, cur); next != cur {
-		s.mu.Lock()
-		s.herdrUnit = next
-		s.mu.Unlock()
+	next, err := muxerTabAction(ctx, s.term(), action, id, workspace, harness)
+	if err != nil {
+		return err
 	}
-	return muxerTabAction(ctx, s.term(), action, id, workspace, harness)
+	s.mu.Lock()
+	s.selectedUnit = next
+	s.mu.Unlock()
+	return nil
 }
 
 // startPty runs cmd on a fresh pseudo-terminal and returns the master. It

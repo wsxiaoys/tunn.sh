@@ -26,11 +26,12 @@ const herdrSelectTabs = `{"result":{"tabs":[{"tab_id":"w1F:t1","workspace_id":"w
 // activeUnitOf is the unit the muxer query marks active — what a client's tab
 // strip highlights, and what its Chat view follows.
 func activeUnitOf(ctx context.Context, s *session) string {
-	m := activeMuxer(ctx, s.term())
-	if m == nil || m.tabs == nil {
+	q := s.term().muxQuery(false)
+	m := activeMuxer(ctx, q)
+	if m == nil {
 		return ""
 	}
-	tabs, _, _ := m.tabs(ctx, s.term())
+	tabs, _, _ := m.Tabs(ctx, q)
 	for _, u := range tabs {
 		if u.Active {
 			return u.ID

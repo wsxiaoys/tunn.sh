@@ -6,10 +6,10 @@ import "testing"
 // (workspace, tab, pane), an id of the pane's pane id (falling back to its
 // terminal id), and the label chain.
 func TestHerdrUnitsBuild(t *testing.T) {
-	tabs := []Tab{
-		{ID: "w1:t1", Title: "agents", Workspace: "w1", Active: true},
-		{ID: "w2:t1", Title: "logs", Workspace: "w2"},
-		{ID: "w2:t2", Title: "docs", Workspace: "w2"},
+	tabs := []herdrParsedTab{
+		{tab: Tab{ID: "w1:t1", Title: "agents", Workspace: "w1", Active: true}},
+		{tab: Tab{ID: "w2:t1", Title: "logs", Workspace: "w2"}},
+		{tab: Tab{ID: "w2:t2", Title: "docs", Workspace: "w2"}},
 	}
 	panes := []rawPaneStatus{
 		{PaneID: "w2:p1", TerminalID: "term_d", TabID: "w2:t1", Focused: true},
@@ -48,7 +48,7 @@ func TestHerdrUnitsBuild(t *testing.T) {
 		}
 	}
 	// A pane herdr reports without a pane id falls back to its terminal id.
-	oneTab := []Tab{{ID: "w1:t1", Title: "agents", Workspace: "w1"}}
+	oneTab := []herdrParsedTab{{tab: Tab{ID: "w1:t1", Title: "agents", Workspace: "w1"}}}
 	fallback := herdrUnitsBuild(oneTab, []rawPaneStatus{{TerminalID: "term_z", TabID: "w1:t1"}}, "")
 	if len(fallback) != 1 || fallback[0].ID != "term_z" {
 		t.Errorf("fallback units = %+v, want one unit with id term_z", fallback)
@@ -59,7 +59,7 @@ func TestHerdrUnitsBuild(t *testing.T) {
 		t.Errorf("tab-only units = %+v, want one unit per tab", tabOnly)
 	}
 	// A unit nothing names still has a title: "Tab <place>".
-	bare := herdrUnitsBuild([]Tab{{ID: "w9:t9", Workspace: "w9"}}, []rawPaneStatus{{PaneID: "w9:p1", TabID: "w9:t9"}}, "")
+	bare := herdrUnitsBuild([]herdrParsedTab{{tab: Tab{ID: "w9:t9", Workspace: "w9"}}}, []rawPaneStatus{{PaneID: "w9:p1", TabID: "w9:t9"}}, "")
 	if len(bare) != 1 || bare[0].Title != "Tab 1" {
 		t.Errorf("bare unit = %+v, want title Tab 1", bare)
 	}
