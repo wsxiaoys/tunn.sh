@@ -1,12 +1,9 @@
 package web
 
 import (
-	"encoding/json"
 	"sync"
 	"time"
 )
-
-func jsonMarshal(v any) ([]byte, error) { return json.Marshal(v) }
 
 // limiter allows n events per key per window (pairing claims per IP).
 type limiter struct {

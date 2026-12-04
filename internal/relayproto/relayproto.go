@@ -1,19 +1,16 @@
-// Package relayproto defines the relay's (relay.tunn.sh) device protocol: the
-// JSON messages on its control WebSocket and the device sign-in message. It is
-// what a paired app speaks to pair with a room and then read live room state.
+// Package relayproto defines the relay's (relay.tunn.sh) pairing protocol: the
+// JSON messages on its pairing WebSocket and the device sign-in message. It is
+// what a paired app speaks to pair with a room; room state is read over `info`
+// elsewhere.
 //
 // It is the source of truth for the same names in the clients (the Flutter app
 // comments reference them); it must stay dependency-free (standard library
 // only): it is linked into the relay and tests.
-//
-// The browser page it was once named for is gone, and with it the web-terminal
-// frames (Noise) and the "web" stream kind; only the control handshake and the
-// room snapshot remain.
 package relayproto
 
-// PathControl is the relay's control WebSocket path: sign-in or pairing, then
-// live room state.
-const PathControl = "/v1/control"
+// PathPair is the relay's pairing WebSocket path: device sign-in, and with a
+// pairing token the device waits for the room's approval.
+const PathPair = "/v1/pair"
 
 // SignInContext is the domain separator of the device sign-in signature.
 const SignInContext = "tunn-relay-v1\x00"
@@ -34,13 +31,12 @@ func SignInMessage(nonce []byte, origin, host string) []byte {
 // NonceSize is the length of the sign-in challenge nonce.
 const NonceSize = 32
 
-// Message types on the relay control WebSocket (JSON text messages).
+// Message types on the relay pairing WebSocket (JSON text messages).
 const (
 	TypeChallenge = "challenge" // relay → device, first message: {nonce}
 	TypeHello     = "hello"     // device → relay: {key, sig, [token, label]}
 	TypePending   = "pending"   // relay → device: pairing waits for the room {fingerprint}
-	TypeWelcome   = "welcome"   // relay → device: signed in {room, name}
-	TypeRoom      = "room"      // relay → device (control): full room snapshot
+	TypeWelcome   = "welcome"   // relay → device: paired {room, name, jump}; the relay then closes
 	TypeError     = "error"     // relay → device: fatal {error, code}; the relay closes
 )
 
@@ -54,7 +50,7 @@ const (
 	CodeUnavailable = "unavailable" // the relay could not read its rooms (an outage): no answer about the key; retry
 )
 
-// Msg is one relay control message. Fields are used depending on Type.
+// Msg is one relay pairing message. Fields are used depending on Type.
 type Msg struct {
 	Type string `json:"type"`
 
@@ -71,33 +67,12 @@ type Msg struct {
 	// pending
 	Fingerprint string `json:"fingerprint,omitempty"` // SHA256:… of Key
 
-	// welcome, room
+	// welcome
 	Room string `json:"room,omitempty"`
 	Name string `json:"name,omitempty"` // welcome: the device's member name
-
-	// room
-	Gen   uint64 `json:"gen,omitempty"`
-	Me    *Me    `json:"me,omitempty"`
-	Jump  string `json:"jump,omitempty"` // `ssh -J` host, e.g. "tunn.sh"
-	Nodes []Node `json:"nodes,omitempty"`
+	Jump string `json:"jump,omitempty"` // welcome: `ssh -J` host, e.g. "tunn.sh"
 
 	// error
 	Error string `json:"error,omitempty"`
 	Code  string `json:"code,omitempty"`
-}
-
-// Me is the signed-in device.
-type Me struct {
-	Name string `json:"name"`
-}
-
-// Node is one node in a room snapshot (metadata only).
-type Node struct {
-	Name     string   `json:"name"`
-	Online   bool     `json:"online"`
-	Platform string   `json:"platform,omitempty"`
-	Shell    string   `json:"shell,omitempty"`    // --shell command ("" = login shell)
-	HostKey  string   `json:"host_key,omitempty"` // inner SSH host key (ssh-ed25519), pinned by the client
-	Streams  []string `json:"streams,omitempty"`  // stream kinds the node serves
-	Uploads  string   `json:"uploads,omitempty"`  // absolute uploads root (<dataDir>/uploads)
 }

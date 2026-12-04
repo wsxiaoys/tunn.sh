@@ -9,7 +9,7 @@ void main() {
       );
       expect(link.secret, '0123456789abcdef0123456789abcdef');
       expect(link.origin, 'https://app.tunn.sh');
-      expect(link.controlUri.toString(), 'wss://relay.tunn.sh/v1/control');
+      expect(link.pairUri.toString(), 'wss://relay.tunn.sh/v1/pair');
       expect(link.relayHost, 'relay.tunn.sh');
     });
 
@@ -19,7 +19,7 @@ void main() {
       );
       expect(link.secret, 's3cret');
       expect(link.origin, 'http://localhost:5173');
-      expect(link.controlUri.toString(), 'ws://127.0.0.1:8080/v1/control');
+      expect(link.pairUri.toString(), 'ws://127.0.0.1:8080/v1/pair');
       expect(link.relayHost, '127.0.0.1:8080');
     });
 
@@ -30,8 +30,8 @@ void main() {
       expect(link.secret, 'abc');
       expect(link.origin, 'https://app.example.com');
       expect(
-        link.controlUri.toString(),
-        'wss://relay.example.com:443/v1/control',
+        link.pairUri.toString(),
+        'wss://relay.example.com:443/v1/pair',
       );
       // The Host header omits the scheme's default port.
       expect(link.relayHost, 'relay.example.com');
@@ -98,13 +98,13 @@ void main() {
   });
 
   test('hostHeader brackets IPv6 and drops default ports', () {
-    expect(hostHeader(Uri.parse('wss://[::1]:9000/v1/control')), '[::1]:9000');
+    expect(hostHeader(Uri.parse('wss://[::1]:9000/v1/pair')), '[::1]:9000');
     expect(
-      hostHeader(Uri.parse('ws://example.com:80/v1/control')),
+      hostHeader(Uri.parse('ws://example.com:80/v1/pair')),
       'example.com',
     );
     expect(
-      hostHeader(Uri.parse('wss://example.com/v1/control')),
+      hostHeader(Uri.parse('wss://example.com/v1/pair')),
       'example.com',
     );
   });

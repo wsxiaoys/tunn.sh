@@ -4,8 +4,6 @@ import (
 	"context"
 	"crypto/ed25519"
 	"crypto/rand"
-	"io"
-	"net"
 	"net/http"
 	"net/http/httptest"
 	"net/url"
@@ -15,12 +13,10 @@ import (
 
 	"github.com/coder/websocket"
 	"github.com/coder/websocket/wsjson"
-	"github.com/hashicorp/yamux"
 	gossh "golang.org/x/crypto/ssh"
 
 	"tunn.sh/internal/mesh"
 	"tunn.sh/internal/pair"
-	"tunn.sh/internal/proto"
 	"tunn.sh/internal/relayproto"
 	"tunn.sh/internal/store"
 )
@@ -114,7 +110,7 @@ type helloOpts struct {
 	msgType    string
 }
 
-// dialAndHello connects to /v1/control, reads the challenge, and sends hello.
+// dialAndHello connects to /v1/pair, reads the challenge, and sends hello.
 func dialAndHello(t *testing.T, ctx context.Context, f *controlFixture, dev testDevice, opts helloOpts) *websocket.Conn {
 	t.Helper()
 	origin := opts.origin
@@ -133,9 +129,9 @@ func dialAndHello(t *testing.T, ctx context.Context, f *controlFixture, dev test
 	if opts.clientIP != "" {
 		hdr.Set("X-Real-IP", opts.clientIP)
 	}
-	c, resp, err := websocket.Dial(ctx, f.url+relayproto.PathControl, &websocket.DialOptions{HTTPHeader: hdr})
+	c, resp, err := websocket.Dial(ctx, f.url+relayproto.PathPair, &websocket.DialOptions{HTTPHeader: hdr})
 	if err != nil {
-		t.Fatalf("dial %s: %v (resp %v)", relayproto.PathControl, err, resp)
+		t.Fatalf("dial %s: %v (resp %v)", relayproto.PathPair, err, resp)
 	}
 	t.Cleanup(func() { c.CloseNow() })
 
@@ -185,47 +181,26 @@ func expectErrorCode(t *testing.T, ctx context.Context, c *websocket.Conn, wantC
 	}
 }
 
-// connectFakeNode connects a minimal yamux node to m and advertises its metadata.
-func connectFakeNode(t *testing.T, m *mesh.Mesh, key string, streams []string) string {
+func expectClosed(t *testing.T, ctx context.Context, c *websocket.Conn) {
 	t.Helper()
-	hkPubRaw, _, err := ed25519.GenerateKey(rand.Reader)
-	if err != nil {
-		t.Fatal(err)
+	var m relayproto.Msg
+	if err := wsjson.Read(ctx, c, &m); err == nil {
+		t.Fatalf("expected socket to close, got %+v", m)
 	}
-	hkPub, err := gossh.NewPublicKey(hkPubRaw)
-	if err != nil {
-		t.Fatal(err)
-	}
-	hkStr := store.KeyString(hkPub)
+}
 
-	a, b := net.Pipe()
-	go m.Serve(a, key, "")
-	cfg := yamux.DefaultConfig()
-	cfg.LogOutput = io.Discard
-	sess, err := yamux.Client(b, cfg)
-	if err != nil {
-		t.Fatal(err)
+// expectClosedNormal asserts the peer completed the close handshake with a
+// normal (1000) close frame, not just that the TCP connection went away.
+func expectClosedNormal(t *testing.T, ctx context.Context, c *websocket.Conn) {
+	t.Helper()
+	var m relayproto.Msg
+	err := wsjson.Read(ctx, c, &m)
+	if err == nil {
+		t.Fatalf("expected socket to close, got %+v", m)
 	}
-	t.Cleanup(func() { _ = sess.Close() })
-
-	st, err := sess.OpenStream()
-	if err != nil {
-		t.Fatal(err)
+	if code := websocket.CloseStatus(err); code != websocket.StatusNormalClosure {
+		t.Fatalf("close status = %v (err %v); want %v", code, err, websocket.StatusNormalClosure)
 	}
-	ctrl := proto.NewConn(st)
-	if err := ctrl.Send(proto.Msg{
-		Type:     proto.TypeHello,
-		Platform: "linux/amd64",
-		HostKey:  hkStr,
-		Streams:  streams,
-	}); err != nil {
-		t.Fatal(err)
-	}
-	w, err := ctrl.Recv()
-	if err != nil || w.Type != proto.TypeWelcome {
-		t.Fatalf("node welcome: %+v %v", w, err)
-	}
-	return hkStr
 }
 
 func TestOriginAllowlist(t *testing.T) {
@@ -244,7 +219,7 @@ func TestOriginAllowlist(t *testing.T) {
 			if tc.origin != "" {
 				hdr.Set("Origin", tc.origin)
 			}
-			_, resp, err := websocket.Dial(ctx, f.url+relayproto.PathControl, &websocket.DialOptions{HTTPHeader: hdr})
+			_, resp, err := websocket.Dial(ctx, f.url+relayproto.PathPair, &websocket.DialOptions{HTTPHeader: hdr})
 			if err == nil {
 				t.Fatalf("origin %q accepted", tc.origin)
 			}
@@ -265,17 +240,13 @@ func TestControlSignInValidation(t *testing.T) {
 	}
 	stranger := newTestDevice(t)
 
-	// Valid pre-paired app sign-in succeeds and receives welcome + room snapshot.
+	// Valid pre-paired app sign-in succeeds, receives welcome with jump, and closes.
 	c := dialAndHello(t, ctx, f, app, helloOpts{})
 	welcome := readMsg(t, ctx, c)
-	if welcome.Type != relayproto.TypeWelcome || welcome.Room != f.room || welcome.Name != "iphone" {
+	if welcome.Type != relayproto.TypeWelcome || welcome.Room != f.room || welcome.Name != "iphone" || welcome.Jump != "tunn.sh" {
 		t.Fatalf("welcome: %+v", welcome)
 	}
-	snap := readMsg(t, ctx, c)
-	if snap.Type != relayproto.TypeRoom || snap.Room != f.room || snap.Me == nil || snap.Me.Name != "iphone" || snap.Jump != "tunn.sh" {
-		t.Fatalf("snapshot: %+v", snap)
-	}
-	_ = c.CloseNow()
+	expectClosedNormal(t, ctx, c)
 
 	cases := []struct {
 		name string
@@ -327,7 +298,7 @@ func TestPairRoomRevoke(t *testing.T) {
 	}
 	expectErrorCode(t, ctx, cDeny, relayproto.CodePairing)
 
-	// Approved pairing: creates a store.KindApp member and enters the room stream.
+	// Approved pairing: creates a store.KindApp member, sends welcome with jump, and closes.
 	link := f.reg.Create(f.room, pair.KindDevice)
 	go func() {
 		for !link.Done() {
@@ -341,19 +312,16 @@ func TestPairRoomRevoke(t *testing.T) {
 			time.Sleep(2 * time.Millisecond)
 		}
 	}()
-	ctl := dialAndHello(t, ctx, f, dev, helloOpts{token: link.Secret, label: "iPhone 16"})
-	pend = readMsg(t, ctx, ctl)
+	cPair := dialAndHello(t, ctx, f, dev, helloOpts{token: link.Secret, label: "iPhone 16"})
+	pend = readMsg(t, ctx, cPair)
 	if pend.Type != relayproto.TypePending || pend.Fingerprint != dev.fp {
 		t.Fatalf("pending: %+v", pend)
 	}
-	welcome := readMsg(t, ctx, ctl)
-	if welcome.Type != relayproto.TypeWelcome || welcome.Room != f.room || welcome.Name != "iphone-16" {
+	welcome := readMsg(t, ctx, cPair)
+	if welcome.Type != relayproto.TypeWelcome || welcome.Room != f.room || welcome.Name != "iphone-16" || welcome.Jump != "tunn.sh" {
 		t.Fatalf("welcome: %+v", welcome)
 	}
-	snap := readMsg(t, ctx, ctl)
-	if snap.Type != relayproto.TypeRoom || snap.Room != f.room || snap.Me == nil || snap.Me.Name != "iphone-16" || snap.Jump != "tunn.sh" || len(snap.Nodes) != 0 {
-		t.Fatalf("first snapshot: %+v", snap)
-	}
+	expectClosed(t, ctx, cPair)
 
 	// Stored member is KindApp.
 	_, storedMem, ok, err := f.m.Store.Lookup(dev.authKey)
@@ -361,63 +329,17 @@ func TestPairRoomRevoke(t *testing.T) {
 		t.Fatalf("stored member: ok=%v mem=%+v err=%v", ok, storedMem, err)
 	}
 
-	// A node is added, then comes online: pushed with its metadata and jump host.
-	nodeDev := newTestDevice(t)
-	if _, err := f.m.AddMember(f.room, nodeDev.authKey, "tinybox", store.Access{Node: true}); err != nil {
-		t.Fatal(err)
-	}
-	for {
-		snap = readMsg(t, ctx, ctl)
-		if snap.Type == relayproto.TypeRoom && len(snap.Nodes) == 1 && !snap.Nodes[0].Online {
-			if snap.Jump != "tunn.sh" || snap.Nodes[0].Name != "tinybox" {
-				t.Fatalf("offline node snapshot: %+v", snap)
-			}
-			break
-		}
-	}
-	hk := connectFakeNode(t, f.m, nodeDev.authKey, []string{"ssh"})
-	for {
-		snap = readMsg(t, ctx, ctl)
-		if snap.Type == relayproto.TypeRoom && len(snap.Nodes) == 1 && snap.Nodes[0].Online {
-			n := snap.Nodes[0]
-			if n.Name != "tinybox" || n.HostKey != hk || n.Platform != "linux/amd64" || snap.Jump != "tunn.sh" {
-				t.Fatalf("online node snapshot: %+v", snap)
-			}
-			break
-		}
-	}
-
-	// Signing in again needs no token.
-	ctl2 := dialAndHello(t, ctx, f, dev, helloOpts{})
-	if w2 := readMsg(t, ctx, ctl2); w2.Type != relayproto.TypeWelcome || w2.Room != f.room || w2.Name != "iphone-16" {
+	// Signing in again needs no token; welcome carries jump and the socket closes.
+	cPair2 := dialAndHello(t, ctx, f, dev, helloOpts{})
+	if w2 := readMsg(t, ctx, cPair2); w2.Type != relayproto.TypeWelcome || w2.Room != f.room || w2.Name != "iphone-16" || w2.Jump != "tunn.sh" {
 		t.Fatalf("reconnect welcome: %+v", w2)
 	}
-	_ = readMsg(t, ctx, ctl2) // initial snapshot
-	if on, _ := f.m.DeviceSeen(dev.authKey); !on {
-		t.Fatal("device not shown as connected")
-	}
+	expectClosed(t, ctx, cPair2)
 
-	// Revocation closes every open control socket of the device.
+	// A revoked device can no longer sign in.
 	if err := f.m.RemoveMember(f.room, "iphone-16"); err != nil {
 		t.Fatal(err)
 	}
-	for _, c := range []*websocket.Conn{ctl, ctl2} {
-		for {
-			var m relayproto.Msg
-			err := wsjson.Read(ctx, c, &m)
-			if err != nil {
-				break
-			}
-			if m.Type == relayproto.TypeError {
-				if m.Code != relayproto.CodeRevoked {
-					t.Fatalf("unexpected error on revoke: %+v", m)
-				}
-				break
-			}
-		}
-	}
-
-	// A revoked device can no longer sign in.
 	expectErrorCode(t, ctx, dialAndHello(t, ctx, f, dev, helloOpts{}), relayproto.CodeDenied)
 }
 

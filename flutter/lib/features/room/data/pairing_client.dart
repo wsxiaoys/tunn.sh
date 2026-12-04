@@ -61,7 +61,7 @@ String defaultPairingLabel([TargetPlatform? platform]) {
 
 /// The relay accepted the device: it is now a member of [room] named [name].
 /// [jump] is the relay's `ssh -J` address (`tunn.sh`, `host:port`) from the
-/// first room snapshot, when the relay sent one before the socket closed.
+/// welcome, when the relay sent one.
 class PairingWelcome {
   const PairingWelcome({required this.room, required this.name, this.jump});
 
@@ -106,24 +106,18 @@ class PairingSession {
   void cancel() => _cancel();
 }
 
-/// Speaks the relay's `/v1/control` pairing handshake — the same one the web
-/// app runs after opening a pairing link — directly from Dart:
+/// Speaks the relay's `/v1/pair` pairing handshake directly from Dart:
 ///
 /// 1. connect with the link's page origin as `Origin`;
 /// 2. read `challenge{nonce}`, answer `hello{key, sig, token, label}` signed
 ///    over [signInMessage];
 /// 3. `pending{fingerprint}` while the admin decides in `ssh tunn.sh`;
-/// 4. `welcome{room, name}` (then a `room` snapshot carrying `jump`), or
-///    `error{code, error}`.
+/// 4. `welcome{room, name, jump}`, or `error{code, error}`.
 class PairingClient {
-  PairingClient({PairingSocketConnector? connect, this.snapshotTimeout})
+  PairingClient({PairingSocketConnector? connect})
     : _connect = connect ?? _ioConnect;
 
   final PairingSocketConnector _connect;
-
-  /// How long to wait after the welcome for the first room snapshot (it names
-  /// the relay's SSH address). Null uses two seconds.
-  final Duration? snapshotTimeout;
 
   PairingSession start({
     required PairingLink link,
@@ -134,12 +128,9 @@ class PairingClient {
     final completer = Completer<PairingWelcome>();
     PairingSocket? socket;
     StreamSubscription<Object?>? subscription;
-    Timer? snapshotTimer;
     var cancelled = false;
-    PairingWelcome? welcome;
 
     void finish({PairingWelcome? value, PairingFailure? error}) {
-      snapshotTimer?.cancel();
       if (completer.isCompleted) return;
       if (error != null) {
         completer.completeError(error);
@@ -196,24 +187,11 @@ class PairingClient {
         case 'welcome':
           final room = decoded['room'];
           final name = decoded['name'];
-          welcome = PairingWelcome(
-            room: room is String ? room : '',
-            name: name is String ? name : '',
-          );
-          // The relay follows the welcome with a room snapshot naming its SSH
-          // address; give it a moment, then finish either way.
-          snapshotTimer = Timer(
-            snapshotTimeout ?? const Duration(seconds: 2),
-            () => finish(value: welcome),
-          );
-        case 'room':
-          final paired = welcome;
-          if (paired == null) return;
           final jump = decoded['jump'];
           finish(
             value: PairingWelcome(
-              room: paired.room,
-              name: paired.name,
+              room: room is String ? room : '',
+              name: name is String ? name : '',
               jump: jump is String && jump.isNotEmpty ? jump : null,
             ),
           );
@@ -232,11 +210,6 @@ class PairingClient {
     }
 
     void onDone() {
-      final paired = welcome;
-      if (paired != null) {
-        finish(value: paired);
-        return;
-      }
       finish(
         error: cancelled
             ? const PairingFailure('Pairing cancelled.', cancelled: true)
@@ -249,7 +222,7 @@ class PairingClient {
     Future<void> run() async {
       final PairingSocket opened;
       try {
-        opened = await _connect(link.controlUri, origin: link.origin);
+        opened = await _connect(link.pairUri, origin: link.origin);
       } on Object catch (error) {
         finish(
           error: cancelled

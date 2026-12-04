@@ -118,7 +118,6 @@ void main() {
           connects.add((uri, origin));
           return socket;
         },
-        snapshotTimeout: const Duration(milliseconds: 50),
       );
     });
 
@@ -133,7 +132,7 @@ void main() {
       await Future<void>.delayed(Duration.zero);
       expect(
         connects.single.$1.toString(),
-        'wss://relay.example.com:8443/v1/control',
+        'wss://relay.example.com:8443/v1/pair',
       );
       expect(connects.single.$2, 'https://app.tunn.sh');
 
@@ -165,13 +164,12 @@ void main() {
       await Future<void>.delayed(Duration.zero);
       expect(pending, ['SHA256:abc']);
 
-      socket
-        ..push({'type': 'welcome', 'room': 'ab12', 'name': 'iphone'})
-        ..push({
-          'type': 'room',
-          'room': 'ab12',
-          'jump': 'relay.example.com:2222',
-        });
+      socket.push({
+        'type': 'welcome',
+        'room': 'ab12',
+        'name': 'iphone',
+        'jump': 'relay.example.com:2222',
+      });
       final welcome = await session.result;
       expect(welcome.room, 'ab12');
       expect(welcome.name, 'iphone');
@@ -179,7 +177,7 @@ void main() {
       expect(socket.closed, isTrue);
     });
 
-    test('a welcome with no snapshot still resolves', () async {
+    test('a welcome with no jump still resolves', () async {
       final session = client.start(link: link, identity: identity);
       await Future<void>.delayed(Duration.zero);
       socket
@@ -297,8 +295,14 @@ void main() {
         seen.complete({...hello, 'origin': origin, 'verified': ok});
         ws
           ..add(jsonEncode({'type': 'pending', 'fingerprint': 'SHA256:x'}))
-          ..add(jsonEncode({'type': 'welcome', 'room': 'r1', 'name': 'iphone'}))
-          ..add(jsonEncode({'type': 'room', 'room': 'r1', 'jump': 'tunn.sh'}));
+          ..add(
+            jsonEncode({
+              'type': 'welcome',
+              'room': 'r1',
+              'name': 'iphone',
+              'jump': 'tunn.sh',
+            }),
+          );
       }, onDone: clientClosed.complete);
     });
 

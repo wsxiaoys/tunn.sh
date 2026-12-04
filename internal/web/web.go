@@ -1,10 +1,10 @@
 // Package web is relay.tunn.sh: the host side of the tunn.sh server. It serves
 // the SSH-over-:443 fallback, GET /healthz, the apex landing page for tunn.sh,
-// and the control WebSocket (/v1/control): a paired app signs in with its
-// Ed25519 key, pairs through a link, and reads the room's state live.
+// and the pairing WebSocket (/v1/pair): an app signs in with its Ed25519 key
+// and pairs through a link; room state is read over `info`.
 //
 // The browser page the package was named for is gone (web/app and the web
-// terminal path are deleted); what remains is the app's control channel and the
+// terminal path are deleted); what remains is the app's pairing channel and the
 // :443 SSH service. There are no cookies; the Origin header is checked against
 // an allowlist.
 //
@@ -45,7 +45,7 @@ type Config struct {
 	Mesh    *mesh.Mesh
 	Pair    *pair.Registry
 	Origins []string // allowed page origins, e.g. "https://app.tunn.sh"; "*" allows any (dev only)
-	Jump    string   // `ssh -J` host shown in the room view
+	Jump    string   // `ssh -J` host sent in the pairing welcome
 	// EdgeRegion is this edge's region (--edge-region); set as the
 	// proto.RegionHeader on GET /healthz so a client can tell which edge
 	// anycast landed it on ("" = no header).
@@ -82,7 +82,7 @@ func (s *Server) Handler() http.Handler {
 		}
 		_, _ = w.Write([]byte("ok\n"))
 	})
-	mux.HandleFunc("GET "+relayproto.PathControl, s.control)
+	mux.HandleFunc("GET "+relayproto.PathPair, s.pair)
 	mux.HandleFunc("GET /{$}", s.root)
 	return mux
 }
@@ -203,7 +203,7 @@ func (s *Server) signIn1(pctx *context.Context, c *websocket.Conn, r *http.Reque
 	if err := wsjson.Read(hctx, c, &hello); err != nil {
 		return store.Room{}, store.Member{}, err
 	}
-	// Nothing more is read on the control socket: keep reading in the
+	// Nothing more is read on the pairing socket: keep reading in the
 	// background for pings and the close (pairing may wait minutes).
 	ctx = c.CloseRead(ctx)
 	*pctx = ctx
@@ -306,9 +306,9 @@ func signInFailure(ctx context.Context, c *websocket.Conn, err error) {
 	_ = c.Close(websocket.StatusPolicyViolation, "sign-in failed")
 }
 
-// ── control socket: room state ──────────────────────────────────────────────
+// ── pairing socket ──────────────────────────────────────────────────────────
 
-func (s *Server) control(w http.ResponseWriter, r *http.Request) {
+func (s *Server) pair(w http.ResponseWriter, r *http.Request) {
 	c, origin, ok := s.accept(w, r)
 	if !ok {
 		return
@@ -321,81 +321,17 @@ func (s *Server) control(w http.ResponseWriter, r *http.Request) {
 		signInFailure(ctx, c, err)
 		return
 	}
-	ctx, cancel := context.WithCancel(ctx)
-	defer cancel()
-	detach := s.cfg.Mesh.AttachDevice(mem.Key, cancel)
-	defer detach()
-
-	if err := wsjson.Write(ctx, c, relayproto.Msg{Type: relayproto.TypeWelcome, Room: room.ID, Name: mem.Name}); err != nil {
+	if err := wsjson.Write(ctx, c, relayproto.Msg{
+		Type: relayproto.TypeWelcome,
+		Room: room.ID,
+		Name: mem.Name,
+		Jump: s.cfg.Jump,
+	}); err != nil {
 		return
 	}
-	var last []byte
-	for {
-		changed := s.cfg.Mesh.Watch()
-		room, cur, ok, err := s.cfg.Mesh.Store.Lookup(mem.Key)
-		if err != nil {
-			// An outage is not a removal: close without claiming one.
-			s.cfg.Log.Printf("web: %v", err)
-			fail(context.Background(), c, relayproto.CodeUnavailable, store.ErrUnavailable)
-			return
-		}
-		if !ok || cur.Kind != store.KindApp {
-			fail(context.Background(), c, relayproto.CodeRevoked, errors.New("this device was removed from the room"))
-			return
-		}
-		snap := RoomView(room, cur, s.cfg.Mesh.Online(room.ID), s.cfg.Jump)
-		snap.Gen = 0
-		b, _ := jsonMarshal(snap)
-		if string(b) != string(last) {
-			last = b
-			snap.Gen = s.cfg.Mesh.Generation()
-			if err := wsjson.Write(ctx, c, snap); err != nil {
-				return
-			}
-		}
-		select {
-		case <-changed:
-			// Coalesce bursts (a node connecting bumps several times).
-			select {
-			case <-time.After(50 * time.Millisecond):
-			case <-ctx.Done():
-				return
-			}
-		case <-ctx.Done():
-			if errors.Is(context.Cause(ctx), context.Canceled) {
-				if _, _, still, err := s.cfg.Mesh.Store.Lookup(mem.Key); err == nil && !still {
-					fail(context.Background(), c, relayproto.CodeRevoked, errors.New("this device was removed from the room"))
-				}
-			}
-			return
-		case <-time.After(30 * time.Second):
-			if err := c.Ping(ctx); err != nil {
-				return
-			}
-		}
-	}
-}
-
-// RoomView is the room snapshot a member sees: the nodes it can
-// reach, filtered like `info`, metadata only.
-func RoomView(room store.Room, me store.Member, online []mesh.NodeInfo, jump string) relayproto.Msg {
-	on := map[string]mesh.NodeInfo{}
-	for _, n := range online {
-		on[n.Key] = n
-	}
-	msg := relayproto.Msg{Type: relayproto.TypeRoom, Room: room.ID, Me: &relayproto.Me{Name: me.Name}, Jump: jump,
-		Nodes: []relayproto.Node{}}
-	for _, m := range mesh.Reachable(room, me) {
-		n := relayproto.Node{Name: m.Name}
-		if info, ok := on[m.Key]; ok {
-			n.Online = true
-			n.Platform, n.Shell, n.HostKey = info.Platform, info.Shell, info.HostKey
-			n.Streams = append([]string(nil), info.Kinds...)
-			n.Uploads = info.Uploads
-		}
-		msg.Nodes = append(msg.Nodes, n)
-	}
-	return msg
+	// Complete the close handshake so the client sees a clean 1000, not an
+	// abnormal 1006 when the deferred CloseNow drops the TCP connection.
+	_ = c.Close(websocket.StatusNormalClosure, "")
 }
 
 // ── SSH on :443 (M-ssh-443) ─────────────────────────────────────────────────

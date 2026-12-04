@@ -31,9 +31,9 @@ PairingQrScanner? defaultPairingQrScanner() {
 /// First-run enrollment. Pairing is the only enrolment path: the user pairs
 /// this app from the room TUI's devices tab in `ssh tunn.sh`, scanning the QR
 /// code it shows or pasting its pairing link. The handshake runs over the
-/// relay's `/v1/control` WebSocket — the same one the web app runs — the admin
-/// approves the request, and the app connects on its own; a self-hosted relay's
-/// SSH address arrives in that handshake.
+/// relay's `/v1/pair` WebSocket, the admin approves the request, and the app
+/// connects on its own; a self-hosted relay's SSH address arrives in that
+/// handshake.
 class OnboardingPage extends StatefulWidget {
   const OnboardingPage({
     required this.controller,
