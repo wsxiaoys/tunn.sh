@@ -74,13 +74,31 @@ func (m Model) moveFocus(step int) (Model, tea.Cmd) {
 func (m Model) formKey(msg tea.KeyPressMsg) (tea.Model, tea.Cmd) {
 	switch msg.String() {
 	case "esc":
+		if m.editing != "" {
+			if m.formErr == "" && !m.saveEdit() {
+				return m, nil
+			}
+			m.editing, m.formErr = "", ""
+		}
 		m.mode = modeNormal
 		return m, nil
 	case "tab", "down":
+		if m.editing != "" && m.focus == fieldName && !m.saveEdit() {
+			return m, nil
+		}
 		return m.moveFocus(1)
 	case "shift+tab", "up":
+		if m.editing != "" && m.focus == fieldName && !m.saveEdit() {
+			return m, nil
+		}
 		return m.moveFocus(-1)
 	case "ctrl+s", "enter":
+		if m.editing != "" {
+			if m.saveEdit() {
+				m.mode, m.editing = modeNormal, ""
+			}
+			return m, nil
+		}
 		// Enter always saves: a form's text fields never use it to
 		// advance, and the note/access rows act on space (below).
 		return m.submit()
@@ -91,6 +109,7 @@ func (m Model) formKey(msg tea.KeyPressMsg) (tea.Model, tea.Cmd) {
 		}
 	}
 	if m.focus == fieldReach {
+		prev := m.reach
 		switch msg.String() {
 		case "left", "right", "h", "l", "space", " ", "x", "r":
 			m.reach = !m.reach
@@ -99,9 +118,63 @@ func (m Model) formKey(msg tea.KeyPressMsg) (tea.Model, tea.Cmd) {
 		case "n":
 			m.reach = false
 		}
+		if m.editing != "" && m.reach != prev {
+			m.saveEdit()
+		}
 		return m, nil
 	}
 	return m.updateInput(msg)
+}
+
+// saveEdit persists the current edit-form state (name and visibility) for
+// m.editing immediately, keeping m.editing, m.room, and cursor in sync.
+// It returns true when there was nothing to save or the save succeeded.
+func (m *Model) saveEdit() bool {
+	if m.editing == "" {
+		return true
+	}
+	cur, ok := m.room.Member(m.editing)
+	if !ok {
+		m.mode, m.editing = modeNormal, ""
+		return true
+	}
+	name := strings.TrimSpace(m.inputs[fieldName].Value())
+	if name == "" {
+		name = cur.Name
+	}
+	nodeTab := m.formTab == tabNodes
+	a := cur.Access
+	if nodeTab {
+		a.Reachable = m.reach
+	}
+	if name == cur.Name && a == cur.Access {
+		m.formErr = ""
+		return true
+	}
+	mem, err := m.mesh.UpdateMember(m.roomID, cur.Name, name, a)
+	if err != nil {
+		m.formErr = err.Error()
+		return false
+	}
+	m.formErr = ""
+	m.editing = mem.Name
+	m.inputs[fieldName].SetValue(mem.Name)
+	m.inputs[fieldName].CursorEnd()
+	m.refresh()
+	for i, r := range m.rows() {
+		if r.Name == mem.Name {
+			m.cursor = i
+		}
+	}
+	what := "ssh key"
+	if nodeTab {
+		what = "node"
+		if mem.Reachable {
+			what = "node, reachable"
+		}
+	}
+	m.setFlash("updated " + mem.Name + " (" + what + ")")
+	return true
 }
 
 // openNoteDialog opens the full-width note editor over the form. The note
