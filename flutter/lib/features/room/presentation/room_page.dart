@@ -600,12 +600,17 @@ class _AgentRow extends StatelessWidget {
     final color =
         agentStatusColor(agent.state, palette, brightness) ??
         theme.colorScheme.primary;
-    final title = agent.title.isNotEmpty
+    final tabLabel = agent.title.isNotEmpty
         ? agent.title
         : (agent.harness.isNotEmpty ? agent.harness : agent.tab);
+    final hasWorkspace = agent.workspaceLabel.isNotEmpty;
+    final title = hasWorkspace ? agent.workspaceLabel : tabLabel;
     final subtitle = [
       node.name,
-      if (agent.workspaceLabel.isNotEmpty) agent.workspaceLabel,
+      if (hasWorkspace &&
+          tabLabel.isNotEmpty &&
+          tabLabel != agent.workspaceLabel)
+        tabLabel,
     ].join(' · ');
     return TunnListRow(
       key: ValueKey('room-agent-row:${node.name}:${agent.tab}'),
