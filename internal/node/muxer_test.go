@@ -423,6 +423,12 @@ func TestTermStateContract(t *testing.T) {
 		}
 		return nil, errors.New("unexpected " + name)
 	})
+	withLookPath(t, func(file string) (string, error) {
+		if file == "claude" || file == "codex" {
+			return "/usr/local/bin/" + file, nil
+		}
+		return "", errors.New("not found")
+	})
 
 	b, err := json.Marshal(termState(context.Background(), term{pid: 42, shell: "zellij attach -c tunn"}))
 	if err != nil {
@@ -432,8 +438,8 @@ func TestTermStateContract(t *testing.T) {
 	if err := json.Unmarshal(b, &got); err != nil {
 		t.Fatal(err)
 	}
-	if len(got) != 4 {
-		t.Fatalf("state keys = %v, want cwd, stats, muxer, tabs", keys(got))
+	if len(got) != 5 {
+		t.Fatalf("state keys = %v, want cwd, stats, muxer, tabs, harnesses", keys(got))
 	}
 	if c := string(got["cwd"]); c != strconv.Quote(work) {
 		t.Errorf("cwd = %s, want %q", c, work)
@@ -456,6 +462,17 @@ func TestTermStateContract(t *testing.T) {
 	}
 	if string(tabs[0]["id"]) != `"0"` || string(tabs[0]["title"]) != `"agents"` || string(tabs[0]["active"]) != "true" {
 		t.Errorf("tab = %s", got["tabs"])
+	}
+	var gotHarnesses []HarnessInfo
+	if err := json.Unmarshal(got["harnesses"], &gotHarnesses); err != nil {
+		t.Fatal(err)
+	}
+	wantHarnesses := []HarnessInfo{
+		{ID: "claude", Label: "Claude Code"},
+		{ID: "codex", Label: "Codex"},
+	}
+	if len(gotHarnesses) != len(wantHarnesses) || gotHarnesses[0] != wantHarnesses[0] || gotHarnesses[1] != wantHarnesses[1] {
+		t.Errorf("harnesses = %+v, want %+v", gotHarnesses, wantHarnesses)
 	}
 }
 

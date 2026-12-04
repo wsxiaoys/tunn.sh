@@ -172,7 +172,7 @@ func (s *session) fetchConversation(ctx context.Context, req convReq) convFetch 
 // "unavailable" rather than a wrong session.
 func fetchConversation(ctx context.Context, t term, req convReq) convFetch {
 	tgt, ok := convTargetOf(ctx, t, req.TabID)
-	if !ok {
+	if !ok || harnessByName(tgt.harness) == nil {
 		return convFetch{}
 	}
 	var tr transcript

@@ -58,13 +58,15 @@ type Tab struct {
 
 // TermState is one terminal's snapshot, served over the SSH control door
 // (`tunn.ctrl:0`): the focused folder, the machine's status sample, the
-// muxer's name and its tabs. Cwd, Muxer and Tabs are omitted when there is
-// nothing to say.
+// muxer's name, its tabs, and the coding-agent harnesses installed on this
+// node. Cwd, Muxer, Tabs and Harnesses are omitted when there is nothing to
+// say.
 type TermState struct {
-	Cwd   string   `json:"cwd,omitempty"`
-	Stats sysStats `json:"stats"`
-	Muxer string   `json:"muxer,omitempty"`
-	Tabs  []Tab    `json:"tabs,omitempty"`
+	Cwd       string        `json:"cwd,omitempty"`
+	Stats     sysStats      `json:"stats"`
+	Muxer     string        `json:"muxer,omitempty"`
+	Tabs      []Tab         `json:"tabs,omitempty"`
+	Harnesses []HarnessInfo `json:"harnesses,omitempty"`
 }
 
 // tabRequest is one tab action as it arrives in the ctrl "tab" request.
@@ -95,6 +97,7 @@ func termState(ctx context.Context, t term) TermState {
 		st.Muxer = m.Name()
 		st.Tabs, st.Cwd, _ = m.Tabs(ctx, q)
 		detectTabHarness(ctx, st.Tabs)
+		st.Harnesses = availableHarnesses()
 	}
 	if st.Cwd == "" {
 		st.Cwd = procTermCwd(ctx, t)

@@ -827,6 +827,92 @@ void main() {
       addTearDown(session.dispose);
       expect(defaultNewTabHarness(session).harness, 'claude');
     });
+
+    test('uses node-advertised availableHarnesses when present', () {
+      final advertised = _TabsController(
+        muxer: 'zellij',
+        tabs: _zellijTabs,
+        availableHarnesses: const [
+          TermHarness(id: 'codex', label: 'Codex'),
+          TermHarness(id: 'pi', label: 'Pi'),
+        ],
+      );
+      addTearDown(advertised.dispose);
+      expect(defaultNewTabHarness(advertised).harness, 'codex');
+      expect(defaultNewTabHarness(advertised).label, 'Codex');
+
+      final matchingTab = _TabsController(
+        muxer: 'zellij',
+        tabs: const [
+          TerminalTab(id: '@1', title: 'pi', active: true, harness: 'pi'),
+        ],
+        availableHarnesses: const [
+          TermHarness(id: 'codex', label: 'Codex'),
+          TermHarness(id: 'pi', label: 'Pi'),
+        ],
+      );
+      addTearDown(matchingTab.dispose);
+      expect(defaultNewTabHarness(matchingTab).harness, 'pi');
+    });
+
+    testWidgets(
+      'new-tab picker renders node availableHarnesses when non-empty',
+      (tester) async {
+        final session = _TabsController(
+          muxer: 'zellij',
+          tabs: _zellijTabs,
+          availableHarnesses: const [
+            TermHarness(id: 'codex', label: 'Codex'),
+            TermHarness(id: 'pi', label: 'Pi'),
+          ],
+        );
+        addTearDown(session.dispose);
+
+        await tester.pumpWidget(page(session));
+        await tester.tap(find.byKey(terminalTabCountButtonKey));
+        await tester.pumpAndSettle();
+        await tester.tap(find.byKey(terminalTabSelectorNewTabKey));
+        await tester.pumpAndSettle();
+        await tester.tap(find.byKey(terminalNewTabAgentMenuKey));
+        await tester.pumpAndSettle();
+
+        expect(find.byKey(terminalNewTabHarnessKey('codex')), findsOneWidget);
+        expect(find.byKey(terminalNewTabHarnessKey('pi')), findsOneWidget);
+        expect(find.byKey(terminalNewTabHarnessKey('claude')), findsNothing);
+        expect(find.byKey(terminalNewTabHarnessKey('opencode')), findsNothing);
+        expect(
+          find.byKey(terminalNewTabHarnessKey('antigravity')),
+          findsNothing,
+        );
+
+        await tester.tap(find.byKey(terminalNewTabHarnessKey('pi')));
+        await tester.pumpAndSettle();
+        expect(session.calls, [(TerminalTabAction.newTab, null, '', 'pi')]);
+      },
+    );
+
+    testWidgets(
+      'new-tab picker falls back to static 5-item list when availableHarnesses is empty',
+      (tester) async {
+        final session = _TabsController(muxer: 'zellij', tabs: _zellijTabs);
+        addTearDown(session.dispose);
+
+        await tester.pumpWidget(page(session));
+        await tester.tap(find.byKey(terminalTabCountButtonKey));
+        await tester.pumpAndSettle();
+        await tester.tap(find.byKey(terminalTabSelectorNewTabKey));
+        await tester.pumpAndSettle();
+        await tester.tap(find.byKey(terminalNewTabAgentMenuKey));
+        await tester.pumpAndSettle();
+
+        for (final choice in terminalNewTabHarnesses) {
+          expect(
+            find.byKey(terminalNewTabHarnessKey(choice.harness)),
+            findsOneWidget,
+          );
+        }
+      },
+    );
   });
 
   group('agent status', () {
@@ -1055,8 +1141,10 @@ class _TabsController extends TerminalSessionController {
   _TabsController({
     required String muxer,
     required List<TerminalTab> tabs,
+    List<TermHarness> availableHarnesses = const [],
   }) : _muxerValue = muxer,
        _tabsValue = tabs,
+       _availableHarnessesValue = availableHarnesses,
        super(
          host: buildHost('tabs'),
          repository: NoNetworkTerminalRepository(),
@@ -1064,6 +1152,7 @@ class _TabsController extends TerminalSessionController {
 
   final String _muxerValue;
   List<TerminalTab> _tabsValue;
+  final List<TermHarness> _availableHarnessesValue;
   final List<(TerminalTabAction, String?, String?, String?)> calls = [];
 
   @override
@@ -1074,6 +1163,9 @@ class _TabsController extends TerminalSessionController {
 
   @override
   List<TerminalTab> get tabs => _tabsValue;
+
+  @override
+  List<TermHarness> get availableHarnesses => _availableHarnessesValue;
 
   @override
   bool get hasTabs => _muxerValue.isNotEmpty && _tabsValue.isNotEmpty;

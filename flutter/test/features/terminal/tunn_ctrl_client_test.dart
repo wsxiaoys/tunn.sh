@@ -71,6 +71,45 @@ void main() {
       expect(await future, const TermState());
     });
 
+    test('fetchState parses harnesses and ignores malformed entries', () async {
+      final future = client.fetchState();
+      await pumpEventQueue();
+      transport.respond(
+        '{"muxer":"herdr","tabs":[],"harnesses":['
+        '{"id":"claude","label":"Claude Code"},'
+        '{"id":"codex","label":""},'
+        '{"id":"","label":"Bad"},'
+        '{"label":"MissingId"},'
+        '"not-an-object",'
+        '{"id":"pi","label":"Pi"}'
+        ']}\n',
+      );
+      final state = await future;
+      expect(
+        state,
+        const TermState(
+          muxer: 'herdr',
+          harnesses: [
+            TermHarness(id: 'claude', label: 'Claude Code'),
+            TermHarness(id: 'codex', label: 'codex'),
+            TermHarness(id: 'pi', label: 'Pi'),
+          ],
+        ),
+      );
+      expect(
+        state!.hashCode,
+        const TermState(
+          muxer: 'herdr',
+          harnesses: [
+            TermHarness(id: 'claude', label: 'Claude Code'),
+            TermHarness(id: 'codex', label: 'codex'),
+            TermHarness(id: 'pi', label: 'Pi'),
+          ],
+        ).hashCode,
+      );
+      expect(state, isNot(const TermState(muxer: 'herdr')));
+    });
+
     test('tab select sends the action and id and returns the new state', () async {
       final future = client.tabAction(TerminalTabAction.select, id: '@3');
       await pumpEventQueue();

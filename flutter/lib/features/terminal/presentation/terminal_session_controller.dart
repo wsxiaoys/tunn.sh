@@ -134,6 +134,7 @@ class TerminalSessionController extends ChangeNotifier {
   NodeStats? _nodeStats;
   String _muxer = '';
   List<TerminalTab> _tabs = const [];
+  List<TermHarness> _harnesses = const [];
   Timer? _stateTimer;
   Timer? _cpuWarmupTimer;
   Timer? _prefetchTimer;
@@ -242,6 +243,10 @@ class TerminalSessionController extends ChangeNotifier {
   /// The tabs of the attached muxer session, in the muxer's order; empty for a
   /// plain shell.
   List<TerminalTab> get tabs => _tabs;
+
+  /// The coding-agent harnesses installed on this node, in display order;
+  /// empty for a plain shell or an older node that omits `harnesses`.
+  List<TermHarness> get availableHarnesses => _harnesses;
 
   /// The focused tab, or null when there are no tabs (or none is active).
   TerminalTab? get activeTab {
@@ -1307,6 +1312,7 @@ class TerminalSessionController extends ChangeNotifier {
     _nodeStats = null;
     _muxer = '';
     _tabs = const [];
+    _harnesses = const [];
     // A dropped session falls back to the terminal, where the disconnect
     // overlay and reconnect live.
     _chatView = false;
@@ -1425,6 +1431,10 @@ class TerminalSessionController extends ChangeNotifier {
     }
     if (applyTabs && !listEquals(state.tabs, _tabs)) {
       _tabs = state.tabs;
+      changed = true;
+    }
+    if (!listEquals(state.harnesses, _harnesses)) {
+      _harnesses = state.harnesses;
       changed = true;
     }
     // The first snapshot after a connect also settles the opening view: the
