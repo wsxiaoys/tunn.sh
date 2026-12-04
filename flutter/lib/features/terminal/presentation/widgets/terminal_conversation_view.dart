@@ -24,6 +24,9 @@ const conversationOpenTerminalKey = Key('conversationOpenTerminal');
 /// The composer's text field.
 const conversationComposerFieldKey = Key('conversationComposerField');
 
+/// The composer's image upload button.
+const conversationUploadKey = Key('conversationUpload');
+
 /// The composer's send button.
 const conversationSendKey = Key('conversationSend');
 
@@ -33,7 +36,7 @@ const conversationComposerNoteKey = Key('conversationComposerNote');
 /// The whole composer bar: the status line and the capsule under it.
 const conversationComposerKey = Key('conversationComposer');
 
-/// The composer's capsule: the message field and send.
+/// The composer's capsule: the message field, optional upload button, and send.
 const conversationComposerCapsuleKey = Key('conversationComposerCapsule');
 
 /// One message's bubble.
@@ -90,6 +93,7 @@ class TerminalConversationView extends StatefulWidget {
     this.onOpenTabs,
     this.codeFontFamily,
     this.onOpenLink,
+    this.onUploadImage,
     super.key,
   });
 
@@ -110,6 +114,11 @@ class TerminalConversationView extends StatefulWidget {
   /// Opens a link tapped in a message (the same sheet a terminal URL tap
   /// shows); null leaves links inert.
   final ValueChanged<String>? onOpenLink;
+
+  /// Starts the image upload flow and invokes `onInsert` with the uploaded
+  /// remote path(s) to insert into the chat draft. When non-null, shows the
+  /// upload image button inside the composer capsule beside Send.
+  final void Function(ValueChanged<String> onInsert)? onUploadImage;
 
   @override
   State<TerminalConversationView> createState() =>
@@ -188,6 +197,37 @@ class _TerminalConversationViewState extends State<TerminalConversationView>
     if (_sendError != null) {
       setState(() => _sendError = null);
     }
+  }
+
+  /// Inserts uploaded remote [paths] into the composer draft at the current
+  /// selection (or at the end when there is no valid selection), padding with
+  /// spaces when adjacent to non-whitespace text.
+  void _insertUploadedPaths(String paths) {
+    if (!mounted || paths.trim().isEmpty) {
+      return;
+    }
+    final current = _draft.text;
+    final selection = _draft.selection;
+    final start = selection.isValid
+        ? selection.start.clamp(0, current.length)
+        : current.length;
+    final end = selection.isValid
+        ? selection.end.clamp(start, current.length)
+        : current.length;
+    final before = current.substring(0, start);
+    final after = current.substring(end);
+    final needsLeadingSpace =
+        before.isNotEmpty && !RegExp(r'\s$').hasMatch(before);
+    final needsTrailingSpace =
+        after.isNotEmpty && !RegExp(r'^\s').hasMatch(after);
+    final inserted =
+        '${needsLeadingSpace ? ' ' : ''}$paths${needsTrailingSpace ? ' ' : ''}';
+    final nextText = '$before$inserted$after';
+    final cursor = before.length + inserted.length;
+    _draft.value = TextEditingValue(
+      text: nextText,
+      selection: TextSelection.collapsed(offset: cursor),
+    );
   }
 
   void _handleSessionChanged() {
@@ -470,6 +510,9 @@ class _TerminalConversationViewState extends State<TerminalConversationView>
               onSend: _send,
               onOpenTerminal: widget.onOpenTerminal,
               onOpenTabs: widget.onOpenTabs,
+              onUploadImage: widget.onUploadImage == null
+                  ? null
+                  : () => widget.onUploadImage!(_insertUploadedPaths),
             ),
         ],
       ),
@@ -897,8 +940,8 @@ class _AssistantMessage extends StatelessWidget {
 }
 
 /// The bottom input: an independent `[N]` tab button beside a capsule that
-/// holds a multi-line field and the send button, under a status line for a
-/// blocked agent or a refused send.
+/// holds a multi-line field, an optional image upload button, and the send
+/// button, under a status line for a blocked agent or a refused send.
 ///
 /// The bar's height is fixed: the status line is always laid out (empty while
 /// there is nothing to say), the working dot rides a slot the field reserves in
@@ -918,6 +961,7 @@ class _Composer extends StatelessWidget {
     required this.onSend,
     required this.onOpenTerminal,
     this.onOpenTabs,
+    this.onUploadImage,
   });
 
   final TextEditingController controller;
@@ -931,6 +975,7 @@ class _Composer extends StatelessWidget {
   final VoidCallback onSend;
   final VoidCallback onOpenTerminal;
   final VoidCallback? onOpenTabs;
+  final VoidCallback? onUploadImage;
 
   @override
   Widget build(BuildContext context) {
@@ -982,8 +1027,9 @@ class _Composer extends StatelessWidget {
                   ),
                   const SizedBox(width: _composerTabGap),
                 ],
-                // The capsule: only the message field and the send button, so
-                // the input surface never wraps the tab control.
+                // The capsule: the message field, optional upload button, and
+                // send button, so the input surface never wraps the tab
+                // control.
                 Expanded(
                   child: ListenableBuilder(
                     listenable: focusNode,
@@ -1015,11 +1061,13 @@ class _Composer extends StatelessWidget {
                       child: child,
                     ),
                     child: Row(
-                      // Bottom-aligned, so the send stays on the last line
-                      // while the reader's own draft grows the capsule.
+                      // Bottom-aligned, so the upload and send controls stay on
+                      // the last line while the reader's own draft grows the
+                      // capsule.
                       crossAxisAlignment: CrossAxisAlignment.end,
                       children: [
                         Expanded(child: _field(working)),
+                        if (onUploadImage != null) _uploadButton(),
                         _sendButton(accent, capsuleFill),
                       ],
                     ),
@@ -1088,6 +1136,28 @@ class _Composer extends StatelessWidget {
         13,
         0,
         11,
+      ),
+    ),
+  );
+
+  /// Image upload: sits inside the capsule immediately to the left of Send.
+  Widget _uploadButton() => SizedBox(
+    width: 40,
+    height: _composerRowHeight,
+    child: Center(
+      child: IconButton(
+        key: conversationUploadKey,
+        tooltip: 'Upload image',
+        onPressed: onUploadImage,
+        iconSize: 20,
+        icon: const Icon(Icons.add_photo_alternate_outlined),
+        style: IconButton.styleFrom(
+          fixedSize: const Size(40, _composerRowHeight),
+          minimumSize: const Size(40, _composerRowHeight),
+          padding: EdgeInsets.zero,
+          tapTargetSize: MaterialTapTargetSize.shrinkWrap,
+          foregroundColor: palette.mutedForegroundFor(brightness),
+        ),
       ),
     ),
   );

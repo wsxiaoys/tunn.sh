@@ -1806,6 +1806,148 @@ void main() {
       await finish(tester, workspace);
     });
   });
+
+  group('image upload button', () {
+    testWidgets(
+      'shown inside the capsule beside Send when onUploadImage is provided and omitted when null',
+      (tester) async {
+        final session = _ChatSession()
+          ..harness = 'claude'
+          ..conversation = [_m1];
+        final workspace = TerminalWorkspaceController(
+          ImmediateTerminalRepository(session),
+        );
+        final controller = workspace.open(buildHost('chat'));
+        await tester.runAsync(controller.connect);
+
+        Future<void> pumpView({
+          void Function(ValueChanged<String> onInsert)? onUploadImage,
+        }) async {
+          await tester.pumpWidget(
+            MaterialApp(
+              home: Scaffold(
+                body: TerminalConversationView(
+                  session: controller,
+                  palette: AppPalette.catppuccin,
+                  brightness: Brightness.light,
+                  onOpenTerminal: () {},
+                  onUploadImage: onUploadImage,
+                ),
+              ),
+            ),
+          );
+          await tester.pump();
+          await tester.pump(const Duration(milliseconds: 50));
+        }
+
+        await pumpView();
+        expect(find.byKey(conversationUploadKey), findsNothing);
+        expect(find.byKey(conversationSendKey), findsOneWidget);
+
+        await pumpView(onUploadImage: (_) {});
+        final upload = find.byKey(conversationUploadKey);
+        final send = find.byKey(conversationSendKey);
+        final field = find.byKey(conversationComposerFieldKey);
+        final capsule = find.byKey(conversationComposerCapsuleKey);
+        expect(upload, findsOneWidget);
+        expect(
+          find.descendant(of: capsule, matching: upload),
+          findsOneWidget,
+        );
+
+        final uploadRect = tester.getRect(upload);
+        final sendRect = tester.getRect(send);
+        final fieldRect = tester.getRect(field);
+        final capsuleRect = tester.getRect(capsule);
+        expect(uploadRect.left, greaterThanOrEqualTo(fieldRect.right - 0.5));
+        expect(uploadRect.right, lessThanOrEqualTo(sendRect.left + 0.5));
+        expect(
+          (uploadRect.center.dy - capsuleRect.center.dy).abs(),
+          lessThan(1),
+        );
+
+        await finish(tester, workspace);
+      },
+    );
+
+    testWidgets(
+      'tapping upload inserts paths with smart spacing and enables Send',
+      (tester) async {
+        final session = _ChatSession()
+          ..harness = 'claude'
+          ..conversation = [_m1];
+        final workspace = TerminalWorkspaceController(
+          ImmediateTerminalRepository(session),
+        );
+        final controller = workspace.open(buildHost('chat'));
+        await tester.runAsync(controller.connect);
+
+        ValueChanged<String>? insertCallback;
+        await tester.pumpWidget(
+          MaterialApp(
+            home: Scaffold(
+              body: TerminalConversationView(
+                session: controller,
+                palette: AppPalette.catppuccin,
+                brightness: Brightness.light,
+                onOpenTerminal: () {},
+                onUploadImage: (onInsert) => insertCallback = onInsert,
+              ),
+            ),
+          ),
+        );
+        await tester.pump();
+        await tester.pump(const Duration(milliseconds: 50));
+
+        // Initially Send is disabled.
+        expect(
+          tester.widget<IconButton>(find.byKey(conversationSendKey)).onPressed,
+          isNull,
+        );
+
+        await tester.tap(find.byKey(conversationUploadKey));
+        await tester.pump();
+        expect(insertCallback, isNotNull);
+
+        // Insert into an empty draft: no extra spaces, and Send enables.
+        insertCallback!("'/home/u/first.png'");
+        await tester.pump();
+        expect(_composerText(tester), "'/home/u/first.png'");
+        expect(controller.chatDraft, "'/home/u/first.png'");
+        expect(
+          tester.widget<IconButton>(find.byKey(conversationSendKey)).onPressed,
+          isNotNull,
+        );
+
+        // Insert after existing non-whitespace text: prepends a space.
+        insertCallback!("'/home/u/second.png'");
+        await tester.pump();
+        expect(
+          _composerText(tester),
+          "'/home/u/first.png' '/home/u/second.png'",
+        );
+        expect(
+          controller.chatDraft,
+          "'/home/u/first.png' '/home/u/second.png'",
+        );
+
+        // Insert in the middle of existing text: pads both sides.
+        final textController = tester
+            .widget<TextField>(find.byKey(conversationComposerFieldKey))
+            .controller!;
+        textController.value = const TextEditingValue(
+          text: 'lookhere',
+          selection: TextSelection.collapsed(offset: 4),
+        );
+        await tester.pump();
+        insertCallback!("'/home/u/mid.png'");
+        await tester.pump();
+        expect(_composerText(tester), "look '/home/u/mid.png' here");
+
+        await finish(tester, workspace);
+      },
+    );
+  });
 }
 
 /// A connected session exposing [SshSessionAux] whose state, conversation and

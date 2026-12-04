@@ -2,7 +2,10 @@ import 'dart:async';
 import 'dart:convert';
 import 'dart:typed_data';
 
+import 'package:conduit/core/theme/app_palette.dart';
+import 'package:conduit/core/theme/terminal_appearance.dart';
 import 'package:conduit/core/theme/theme_controller.dart';
+import 'package:conduit/core/theme/theme_preferences_repository.dart';
 import 'package:conduit/features/room/domain/room_target.dart';
 import 'package:conduit/features/sftp/domain/sftp_entry.dart';
 import 'package:conduit/features/sftp/domain/sftp_repository.dart';
@@ -10,10 +13,16 @@ import 'package:conduit/features/sftp/domain/sftp_session.dart';
 import 'package:conduit/features/sftp/domain/sftp_upload_file.dart'
     show SftpUploadFile;
 import 'package:conduit/features/sftp/domain/upload_manifest.dart';
+import 'package:conduit/features/terminal/domain/conversation.dart';
+import 'package:conduit/features/terminal/domain/node_status.dart';
+import 'package:conduit/features/terminal/domain/ssh_session_aux.dart';
+import 'package:conduit/features/terminal/domain/term_state.dart';
 import 'package:conduit/features/terminal/presentation/terminal_keyboard_bar.dart';
 import 'package:conduit/features/terminal/presentation/terminal_page.dart';
 import 'package:conduit/features/terminal/presentation/terminal_upload_controller.dart';
 import 'package:conduit/features/terminal/presentation/terminal_workspace_controller.dart';
+import 'package:conduit/features/terminal/presentation/widgets/terminal_conversation_view.dart';
+import 'package:conduit/features/terminal/presentation/widgets/terminal_header.dart';
 import 'package:conduit/features/terminal/presentation/widgets/terminal_upload_sheet.dart';
 import 'package:flutter/material.dart';
 import 'package:flutter_test/flutter_test.dart';
@@ -74,6 +83,78 @@ class _StalledSftpSession extends FakeSftpSession {
     closeCount += 1;
     await closeGate;
   }
+}
+
+/// A trackable terminal session with Chat/Aux capabilities so upload tests can
+/// verify Chat view uploads insert into the chat composer rather than the PTY.
+class _ChatUploadSession extends TrackableTerminalSession
+    implements SshSessionAux {
+  final List<(String, String)> sentPrompts = [];
+  List<ConversationMessage> messages = const [
+    ConversationMessage(
+      id: 'm1',
+      role: ConversationRole.assistant,
+      text: 'Ready.',
+    ),
+  ];
+
+  @override
+  Future<TermState?> fetchState() async => const TermState(
+    cwd: '/repo',
+    stats: NodeStats(cpu: 3, mem: 40, disk: 50),
+    harness: 'claude',
+  );
+
+  @override
+  Future<TermState?> tabAction(
+    TerminalTabAction action, {
+    String? id,
+    String? workspace,
+    String? harness,
+  }) async => fetchState();
+
+  @override
+  Future<ConversationSnapshot?> fetchConversation({
+    String? tabId,
+    String? cursor,
+    String? sessionId,
+  }) async => ConversationSnapshot(
+    available: true,
+    tabId: tabId ?? '',
+    harness: 'claude',
+    sessionId: 'sess-1',
+    model: 'claude-opus-4-6',
+    status: const AgentStatus(state: AgentState.idle),
+    cursor: '${messages.length}',
+    reset: true,
+    messages: messages,
+  );
+
+  @override
+  Future<ConversationSendResult> sendConversationPrompt(
+    String text, {
+    String? tabId,
+  }) async {
+    sentPrompts.add((text, tabId ?? ''));
+    messages = [
+      ...messages,
+      ConversationMessage(
+        id: 'u${sentPrompts.length}',
+        role: ConversationRole.user,
+        text: text,
+      ),
+    ];
+    return const ConversationSendResult.ok();
+  }
+
+  @override
+  Future<ExecOutput> exec(
+    String command, {
+    Duration timeout = const Duration(seconds: 8),
+  }) async => const ExecOutput(stdout: '', stderr: '', exitCode: 1);
+
+  @override
+  Future<SftpSession> openSftp() async => throw UnimplementedError();
 }
 
 void main() {
@@ -609,6 +690,96 @@ void main() {
 
       await tester.pump(const Duration(milliseconds: 300));
     });
+
+    testWidgets(
+      'Chat view upload inserts quoted path into composer and sends as chat prompt',
+      (tester) async {
+        final terminalSession = _ChatUploadSession();
+        final workspace = TerminalWorkspaceController(
+          ImmediateTerminalRepository(terminalSession),
+        );
+        final themeController = ThemeController(
+          InMemoryThemePreferences(
+            const ThemePreferences(
+              themeMode: ThemeMode.system,
+              palette: AppPalette.catppuccin,
+              defaultView: DefaultView.terminal,
+            ),
+          ),
+        );
+        await themeController.load();
+        final sftpSession = FakeSftpSession(
+          home: '/home/u',
+          tree: {'/home/u': []},
+        );
+        workspace.open(buildHost('h1'));
+
+        await tester.pumpWidget(
+          MaterialApp(
+            home: TerminalPage(
+              workspace: workspace,
+              themeController: themeController,
+              sftpRepository: FakeSftpRepository(sftpSession),
+              uploadManifestRepository: InMemoryUploadManifest(),
+              uploadFilePicker: () async => [
+                _file('chat shot.png', [4, 2]),
+              ],
+            ),
+          ),
+        );
+        // Connect and land the first state poll so the Chat toggle appears.
+        await tester.pump();
+        await tester.pump(const Duration(milliseconds: 50));
+        await tester.pump(const Duration(milliseconds: 50));
+
+        // Open Chat view.
+        await tester.tap(find.byKey(terminalChatToggleKey));
+        await tester.pump();
+        await tester.pump(const Duration(milliseconds: 50));
+        await tester.pump(const Duration(milliseconds: 250));
+        expect(find.byKey(terminalConversationViewKey), findsOneWidget);
+
+        // Tap the upload button inside the Chat composer.
+        await tester.tap(find.byKey(conversationUploadKey));
+        await tester.pump();
+        await tester.pump(const Duration(milliseconds: 350));
+
+        expect(find.byType(TerminalUploadSheet), findsOneWidget);
+        expect(find.text('chat shot.png'), findsOneWidget);
+
+        await tester.tap(find.text('Upload'));
+        await tester.pump();
+        await tester.pump();
+        await tester.pump(const Duration(milliseconds: 100));
+        expect(find.text('Uploaded'), findsOneWidget);
+
+        await tester.tap(find.text('Insert path'));
+        await tester.pump();
+        await tester.pump(const Duration(milliseconds: 350));
+
+        expect(find.byType(TerminalUploadSheet), findsNothing);
+        // The quoted path is inserted into the chat composer, NOT sent to PTY.
+        expect(terminalSession.sent, isEmpty);
+        final fieldText = tester
+            .widget<TextField>(find.byKey(conversationComposerFieldKey))
+            .controller!
+            .text;
+        expect(fieldText, startsWith("'"));
+        expect(fieldText, endsWith("/chat shot.png'"));
+
+        // Tapping Send delivers it as a chat prompt.
+        await tester.tap(find.byKey(conversationSendKey));
+        await tester.pump();
+        await tester.pump();
+        expect(terminalSession.sentPrompts, [(fieldText, '')]);
+        expect(terminalSession.sent, isEmpty);
+
+        // Unmount before disposing workspace so poll timers stop cleanly.
+        await tester.pumpWidget(const SizedBox());
+        workspace.dispose();
+        await tester.pump();
+      },
+    );
   });
 
   group('TerminalUploadSheet bottom safe area', () {
