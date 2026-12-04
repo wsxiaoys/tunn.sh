@@ -232,7 +232,7 @@ void main() {
           ),
         );
 
-    testWidgets('a 48x48 circular button carrying TerminalTabBadge [N]', (
+    testWidgets('a borderless 44x48 tap target carrying TerminalTabBadge [N]', (
       tester,
     ) async {
       final session = _TabsController(muxer: 'herdr', tabs: _agentTabs);
@@ -242,11 +242,11 @@ void main() {
 
       final button = find.byKey(terminalTabCountButtonKey);
       final size = tester.getSize(button);
-      // Matches the 48pt composer capsule as a 48x48 circle.
-      expect(size, const Size.square(48));
+      // Matches the 48pt composer row height with a 44pt HIG hit target.
+      expect(size, const Size(44, 48));
 
-      // Carries the same [N] badge as the terminal key bar inside a circular
-      // surface matching the composer capsule.
+      // Carries the same [N] badge as the terminal key bar directly on the
+      // composer bar, with no outer shell or keycap.
       expect(
         find.descendant(of: button, matching: find.byType(Ink)),
         findsNothing,
@@ -261,12 +261,12 @@ void main() {
         findsOneWidget,
       );
 
-      // The dot's cutout ring matches the button's elevated fill.
+      // The dot's cutout ring matches the composer bar's panel surface.
       final dot = find.byKey(terminalTabAlertDotKey);
       expect(find.descendant(of: button, matching: dot), findsOneWidget);
       expect(
         tester.widget<AgentStatusDot>(dot).ring,
-        palette.panelElevatedFor(brightness),
+        palette.panelFor(brightness),
       );
       expect(tester.getRect(button).contains(tester.getCenter(dot)), isTrue);
 

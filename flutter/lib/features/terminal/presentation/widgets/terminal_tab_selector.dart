@@ -9,11 +9,11 @@ import 'package:flutter/services.dart';
 /// The `[N]` tab button.
 const terminalTabCountButtonKey = Key('terminalTabCountButton');
 
-/// The Chat composer's `[N]` button: a 48×48 circular button matching the
-/// height, surface, and border of the composer capsule beside it, centred on
-/// a [TerminalTabBadge]. One fixed size for every count, so the field beside
-/// it never moves.
-const double _composerTabButtonSize = 48;
+/// The Chat composer's `[N]` button: a borderless 44×48 tap target sitting
+/// flush on the composer bar, centred on a 24pt [TerminalTabBadge]. One fixed
+/// width for every count, so the field beside it never moves.
+const double _composerTabSlotWidth = 44;
+const double _composerTabSlotHeight = 48;
 
 /// The tab selector bottom sheet.
 const terminalTabSelectorKey = Key('terminalTabSelector');
@@ -216,9 +216,9 @@ class TerminalTabBadge extends StatelessWidget {
   }
 }
 
-/// The Chat composer's `[N]`: an independent circular button beside the input
-/// capsule, matching its height, elevated fill, and border, carrying the same
-/// [TerminalTabBadge] as the terminal key bar.
+/// The Chat composer's `[N]`: a borderless tap target beside the input capsule
+/// carrying the same [TerminalTabBadge] as the terminal key bar, with no outer
+/// ring or shell around the badge.
 /// Renders nothing for a plain shell or a muxer with no tabs, so it never costs
 /// a pixel when there is nothing to switch to.
 class TerminalTabCountButton extends StatelessWidget {
@@ -240,9 +240,12 @@ class TerminalTabCountButton extends StatelessWidget {
     if (!session.hasTabs) {
       return const SizedBox.shrink();
     }
-    final foreground = palette.foregroundFor(brightness);
-    final fill = palette.panelElevatedFor(brightness);
-    final border = palette.borderFor(brightness);
+    final foreground = Color.lerp(
+      palette.mutedForegroundFor(brightness),
+      palette.foregroundFor(brightness),
+      0.5,
+    )!;
+    final barSurface = palette.panelFor(brightness);
     final alert = session.hasBackgroundBlockedTab;
     final count = session.tabs.length;
     final tabsLabel = '$count ${count == 1 ? 'tab' : 'tabs'}';
@@ -254,33 +257,32 @@ class TerminalTabCountButton extends StatelessWidget {
             ? 'Tabs, $count open, a tab needs input'
             : 'Tabs, $count open',
         child: Material(
-          color: fill,
-          shape: CircleBorder(side: BorderSide(color: border)),
-          clipBehavior: Clip.antiAlias,
+          type: MaterialType.transparency,
           child: InkWell(
             key: terminalTabCountButtonKey,
             onTap: onPressed,
             customBorder: const CircleBorder(),
-            child: SizedBox.square(
-              dimension: _composerTabButtonSize,
+            child: SizedBox(
+              width: _composerTabSlotWidth,
+              height: _composerTabSlotHeight,
               child: Center(
                 child: Padding(
-                  padding: const EdgeInsets.symmetric(horizontal: 6),
+                  padding: const EdgeInsets.symmetric(horizontal: 4),
                   child: FittedBox(
                     // `99+` is the widest count; shrink if needed rather than
-                    // overflowing the fixed circular button.
+                    // widening the slot.
                     fit: BoxFit.scaleDown,
                     child: TerminalTabBadge(
                       session: session,
                       palette: palette,
                       brightness: brightness,
                       foreground: foreground,
-                      ring: fill,
-                      height: 22,
-                      minWidth: 22,
-                      radius: 6,
-                      fontSize: 12,
-                      padding: 4,
+                      ring: barSurface,
+                      height: 24,
+                      minWidth: 24,
+                      radius: 6.5,
+                      fontSize: 12.5,
+                      padding: 4.5,
                     ),
                   ),
                 ),
