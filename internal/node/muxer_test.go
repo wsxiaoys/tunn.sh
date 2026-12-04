@@ -677,31 +677,10 @@ func TestZellijTabStatusParse(t *testing.T) {
 }
 
 // TestTermStateStatusContract pins where a status does and does not appear:
-// a plain shell carries it at the top level, and a muxer carries it per tab.
+// a muxer carries it per tab. The agent layer is muxer-only, so there is
+// never a top-level status.
 func TestTermStateStatusContract(t *testing.T) {
 	work := t.TempDir()
-	blocked := esc + "state=blocked:kind=permission:msg=QWxsb3cgZ2l0IHB1c2g/" + st
-
-	// A plain shell: the sniffer's status is the terminal's status.
-	sniff := newOscSniffer()
-	sniff.Write([]byte(blocked))
-	b, err := json.Marshal(termState(context.Background(), term{status: sniff}))
-	if err != nil {
-		t.Fatal(err)
-	}
-	var plain map[string]json.RawMessage
-	if err := json.Unmarshal(b, &plain); err != nil {
-		t.Fatal(err)
-	}
-	if len(plain) != 2 {
-		t.Fatalf("plain-shell keys = %v, want stats and status", keys(plain))
-	}
-	if got := string(plain["status"]); got != `{"state":"blocked","kind":"permission","msg":"Allow git push?"}` {
-		t.Errorf("plain-shell status = %s", got)
-	}
-	if _, ok := plain["muxer"]; ok {
-		t.Errorf("plain shell carried a muxer: %s", b)
-	}
 
 	// herdr: the status lives on the tab, never at the top level.
 	withRun(t, func(_ context.Context, name string, args ...string) ([]byte, error) {
@@ -716,7 +695,7 @@ func TestTermStateStatusContract(t *testing.T) {
 		}
 		return nil, errors.New("unexpected " + name)
 	})
-	b, err = json.Marshal(termState(context.Background(), term{shell: "herdr", status: sniff}))
+	b, err := json.Marshal(termState(context.Background(), term{shell: "herdr"}))
 	if err != nil {
 		t.Fatal(err)
 	}

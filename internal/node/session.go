@@ -49,11 +49,6 @@ type session struct {
 	// do it the moment the command becomes known (see recordCmd).
 	hangingUp bool
 
-	// status taps this session's PTY output for OSC 7501 agent status, for a
-	// plain shell's TermState.Status. It is created with the session and never
-	// replaced, so state queries may read it without mu.
-	status *oscSniffer
-
 	// Agent forwarding (`ssh -A`): a Unix socket the session's commands find
 	// in SSH_AUTH_SOCK, whose connections are spliced back to the caller's
 	// agent over the connection. Only one is allowed per session.
@@ -77,7 +72,7 @@ type session struct {
 }
 
 func newSession(s *innerServer, sc *ssh.ServerConn, ch ssh.Channel, cs *connState) *session {
-	return &session{srv: s, sc: sc, ch: ch, cs: cs, done: make(chan struct{}), status: newOscSniffer()}
+	return &session{srv: s, sc: sc, ch: ch, cs: cs, done: make(chan struct{})}
 }
 
 func (s *session) serve(reqs <-chan *ssh.Request) {
@@ -451,9 +446,7 @@ func (s *session) runPty(cmd *exec.Cmd, p *ptyRequest) error {
 	go func() { _, _ = io.Copy(ptmx, s.ch) }()
 	out := make(chan struct{})
 	go func() {
-		// Tap the output for OSC 7501 status before it goes to the client;
-		// the bytes themselves pass through unchanged.
-		_, _ = io.Copy(s.ch, tapReader{r: ptmx, s: s.status})
+		_, _ = io.Copy(s.ch, ptmx)
 		close(out)
 	}()
 	err = cmd.Wait()
@@ -484,7 +477,7 @@ func (s *session) term() term {
 	if s.cmd != nil && s.cmd.Process != nil {
 		pid = s.cmd.Process.Pid
 	}
-	return term{ptmx: s.ptmx, pid: pid, shell: s.srv.shell, status: s.status, unit: s.herdrUnit}
+	return term{ptmx: s.ptmx, pid: pid, shell: s.srv.shell, unit: s.herdrUnit}
 }
 
 // state is this session's TermState, for the control channel's "state"

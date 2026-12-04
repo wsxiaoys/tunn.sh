@@ -463,9 +463,21 @@ class _DelayedTerminalRepository implements SshTerminalRepository {
 /// controls, and whose state reply can be held back so the loading state is
 /// observable.
 class _HarnessSession implements SshTerminalSession, SshSessionAux {
-  String harness = '';
+  String _harness = '';
   String muxer = '';
   List<TerminalTab> tabs = const [];
+
+  /// The harness the session reports: a single focused muxer tab, the muxer's
+  /// per-tab signal (the agent layer is muxer-only).
+  String get harness => _harness;
+
+  set harness(String h) {
+    _harness = h;
+    muxer = h.isEmpty ? '' : 'herdr';
+    tabs = h.isEmpty
+        ? const []
+        : [TerminalTab(id: 'w1:t1', title: 'agents', active: true, harness: h)];
+  }
 
   /// Parks every `fetchState` until [releaseState], so the opening view stays
   /// undecided however long the test needs.
@@ -522,7 +534,6 @@ class _HarnessSession implements SshTerminalSession, SshSessionAux {
       cwd: '/home/u/project',
       muxer: muxer,
       tabs: tabs,
-      harness: harness,
     );
   }
 
@@ -539,7 +550,6 @@ class _HarnessSession implements SshTerminalSession, SshSessionAux {
         cwd: '/home/u/project',
         muxer: muxer,
         tabs: tabs,
-        harness: this.harness,
       );
     }
     return null;

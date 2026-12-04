@@ -216,13 +216,21 @@ class DemoTerminalSession implements SshTerminalSession, SshSessionAux {
   @override
   Future<TermState?> fetchState() async =>
       // Canned, like every other demo answer, so the demo's status bar is not
-      // an empty row of dashes. Nothing is measured here, and the demo is a
-      // plain shell: no muxer, so no tabs.
-      // The demo shell reports a coding agent so the Chat view can be tried.
+      // an empty row of dashes. Nothing is measured here, and the demo attaches
+      // herdr: its focused tab runs a coding agent, so the Chat view can be
+      // tried (the agent layer is muxer-only, so a plain shell would show none).
       const TermState(
         cwd: '/',
         stats: NodeStats(cpu: 7, mem: 42, disk: 61),
-        harness: demoHarness,
+        muxer: 'herdr',
+        tabs: [
+          TerminalTab(
+            id: 'w1:t1',
+            title: 'agents',
+            active: true,
+            harness: demoHarness,
+          ),
+        ],
       );
 
   @override

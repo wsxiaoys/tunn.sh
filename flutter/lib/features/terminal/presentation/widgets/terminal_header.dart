@@ -1,6 +1,5 @@
 import 'package:conduit/core/theme/app_palette.dart';
 import 'package:conduit/features/terminal/domain/node_status.dart';
-import 'package:conduit/features/terminal/domain/term_state.dart';
 import 'package:conduit/features/terminal/domain/tunn_dial.dart';
 import 'package:conduit/features/terminal/presentation/terminal_session_controller.dart';
 import 'package:conduit/features/terminal/presentation/widgets/terminal_tab_selector.dart';
@@ -178,9 +177,6 @@ String tunnelRouteLabel(TunnelRoute route) {
       : base;
 }
 
-/// The plain shell's agent status item in [TerminalMetaRow].
-const terminalAgentStatusKey = Key('terminalAgentStatus');
-
 /// The slim second row of [TerminalHeader]: the shell's folder and git branch on
 /// the left, the node's cpu/mem/disk sample on the right (web's `termmeta`). Its
 /// 18px slot (13px content + 5px resting space) is reserved in EVERY state, so
@@ -239,16 +235,7 @@ class TerminalMetaRow extends StatelessWidget {
       );
     }
     final cwd = session.cwd;
-    // A plain shell's agent status (OSC 7501) rides in this row, so it never
-    // costs a new one; an idle or absent status draws nothing. With a muxer
-    // the per-tab statuses live on the `[N]` button and tab selector instead.
-    final agent = session.hasTabs ? null : session.agentStatus;
-    final agentColor = agent == null
-        ? null
-        : agentStatusColor(agent.state, palette, brightness);
-    // A phone-width row cannot fit the agent's line, the folder and the branch
-    // legibly, so the branch steps aside while the agent has something to say.
-    final branch = agentColor != null ? null : session.gitBranch;
+    final branch = session.gitBranch;
     // While the resume link is detached the cwd/stats polls time out and are
     // swallowed by design, so the last sample is frozen, not live: dim the row
     // and show the stats as unknown ("—") rather than presenting stale numbers
@@ -276,21 +263,6 @@ class TerminalMetaRow extends StatelessWidget {
               Expanded(
                 child: Row(
                   children: [
-                    if (agent != null && agentColor != null) ...[
-                      // The agent's line is the actionable part of the row,
-                      // so it takes the larger share before the folder.
-                      Flexible(
-                        flex: 2,
-                        child: _AgentStatusItem(
-                          key: terminalAgentStatusKey,
-                          status: agent,
-                          color: agentColor,
-                          textStyle: textStyle,
-                        ),
-                      ),
-                      if (cwd != null || branch != null)
-                        const SizedBox(width: 10),
-                    ],
                     if (cwd != null)
                       _CwdLabel(cwd: cwd, color: muted, textStyle: textStyle),
                     if (cwd != null && branch != null)
@@ -419,50 +391,6 @@ class _StatusItem extends StatelessWidget {
           ),
         ),
       ],
-    );
-  }
-}
-
-/// A dot in the agent's state colour and its short label, e.g. `● Allow git
-/// push?`. The label takes the state colour only while blocked, so a working
-/// or finished agent stays as quiet as the rest of the row.
-class _AgentStatusItem extends StatelessWidget {
-  const _AgentStatusItem({
-    required this.status,
-    required this.color,
-    required this.textStyle,
-    super.key,
-  });
-
-  final AgentStatus status;
-  final Color color;
-  final TextStyle textStyle;
-
-  @override
-  Widget build(BuildContext context) {
-    final label = agentStatusLabel(status);
-    return Tooltip(
-      message: label,
-      child: Row(
-        mainAxisSize: MainAxisSize.min,
-        children: [
-          AgentStatusDot(color: color, size: 7),
-          const SizedBox(width: 5),
-          Flexible(
-            child: Text(
-              label,
-              maxLines: 1,
-              overflow: TextOverflow.ellipsis,
-              style: status.isBlocked
-                  ? textStyle.copyWith(
-                      color: color,
-                      fontWeight: FontWeight.w600,
-                    )
-                  : textStyle,
-            ),
-          ),
-        ],
-      ),
     );
   }
 }

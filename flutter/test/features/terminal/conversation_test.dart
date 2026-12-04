@@ -27,7 +27,7 @@ String _line(String json) => '${jsonEncode(jsonDecode(json))}\n';
 
 void main() {
   group('TermState harness', () {
-    test('parses on tabs and on the plain shell', () {
+    test('parses on the muxer tabs only', () {
       final muxed = TermState.fromJson(
         jsonDecode(
               '{"muxer":"herdr","tabs":[{"id":"w1:t1","title":"agents",'
@@ -38,12 +38,17 @@ void main() {
       );
       expect(muxed.tabs.first.harness, 'claude');
       expect(muxed.tabs.last.harness, isEmpty);
-      expect(muxed.harness, isEmpty);
 
+      // The agent layer is muxer-only: a plain shell reports no status or
+      // harness of its own.
       final plain = TermState.fromJson(
-        jsonDecode('{"cwd":"/r","harness":"codex"}') as Map<String, dynamic>,
+        jsonDecode(
+              '{"cwd":"/r","harness":"codex","status":{"state":"working"}}',
+            )
+            as Map<String, dynamic>,
       );
-      expect(plain.harness, 'codex');
+      expect(plain.muxer, isEmpty);
+      expect(plain.tabs, isEmpty);
     });
 
     test('a missing or mistyped harness is empty', () {
@@ -54,19 +59,13 @@ void main() {
             )
             as Map<String, dynamic>,
       );
-      expect(state.harness, isEmpty);
       expect(state.tabs.single.harness, isEmpty);
     });
 
-    test('takes part in equality and survives copyWith', () {
+    test('a tab harness takes part in equality and survives copyWith', () {
       const a = TerminalTab(id: '1', title: 't', harness: 'pi');
       expect(a, isNot(const TerminalTab(id: '1', title: 't')));
       expect(a.copyWith(active: true).harness, 'pi');
-      expect(const TermState(harness: 'opencode'), isNot(const TermState()));
-      expect(
-        const TermState(harness: 'opencode').hashCode,
-        const TermState(harness: 'opencode').hashCode,
-      );
     });
   });
 

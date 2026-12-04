@@ -134,8 +134,6 @@ class TerminalSessionController extends ChangeNotifier {
   NodeStats? _nodeStats;
   String _muxer = '';
   List<TerminalTab> _tabs = const [];
-  AgentStatus? _agentStatus;
-  String _harness = '';
   Timer? _stateTimer;
   Timer? _cpuWarmupTimer;
   Timer? _prefetchTimer;
@@ -258,23 +256,16 @@ class TerminalSessionController extends ChangeNotifier {
   /// Whether the tab selector has anything to offer: a muxer with tabs.
   bool get hasTabs => _muxer.isNotEmpty && _tabs.isNotEmpty;
 
-  /// The plain shell's agent status (OSC 7501), or null when none is reported
-  /// or a muxer is attached (per-tab statuses ride on [tabs] then).
-  AgentStatus? get agentStatus => _agentStatus;
-
   /// Whether a tab other than the focused one has an agent blocked on the
   /// user — the `[N]` button's alert dot.
   bool get hasBackgroundBlockedTab =>
       hasTabs &&
       tabs.any((tab) => !tab.active && (tab.status?.isBlocked ?? false));
 
-  /// The plain shell's coding agent; empty with a muxer attached.
-  String get harness => _harness;
-
-  /// The coding agent in the focused tab, or the plain shell's: `claude`,
-  /// `codex`, `opencode`, `pi`, or empty when there is none.
+  /// The coding agent in the focused tab: `claude`, `codex`, `opencode`,
+  /// `pi`, or empty when there is none.
   /// A non-empty harness offers the Chat view.
-  String get activeHarness => hasTabs ? (activeTab?.harness ?? '') : _harness;
+  String get activeHarness => activeTab?.harness ?? '';
 
   /// The tab a conversation request addresses: the focused tab's id, or empty
   /// for the plain shell.
@@ -328,10 +319,9 @@ class TerminalSessionController extends ChangeNotifier {
 
   /// The agent's status for the Chat view: the conversation's own while Chat
   /// is visible (conversation polling is paused in Terminal view), else the
-  /// focused tab's (or the plain shell's) from the state poll.
+  /// focused tab's from the state poll.
   AgentStatus? get conversationStatus =>
-      (_chatView ? _conversation?.status : null) ??
-      (hasTabs ? activeTab?.status : _agentStatus);
+      (_chatView ? _conversation?.status : null) ?? activeTab?.status;
 
   bool get _wantsChat => _userPreferChat ?? (defaultView == DefaultView.chat);
 
@@ -1302,8 +1292,6 @@ class TerminalSessionController extends ChangeNotifier {
     _nodeStats = null;
     _muxer = '';
     _tabs = const [];
-    _agentStatus = null;
-    _harness = '';
     // A dropped session falls back to the terminal, where the disconnect
     // overlay and reconnect live.
     _chatView = false;
@@ -1422,14 +1410,6 @@ class TerminalSessionController extends ChangeNotifier {
     }
     if (applyTabs && !listEquals(state.tabs, _tabs)) {
       _tabs = state.tabs;
-      changed = true;
-    }
-    if (state.status != _agentStatus) {
-      _agentStatus = state.status;
-      changed = true;
-    }
-    if (state.harness != _harness) {
-      _harness = state.harness;
       changed = true;
     }
     // The first snapshot after a connect also settles the opening view: the

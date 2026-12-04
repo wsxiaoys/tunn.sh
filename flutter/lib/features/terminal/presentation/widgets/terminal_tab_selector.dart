@@ -442,8 +442,8 @@ const terminalNewTabHarnesses = <TerminalHarnessChoice>[
 ];
 
 /// The agent a new tab starts by default: the coding agent detected across the
-/// node's tabs — the focused tab first, then the rest in order, then the plain
-/// shell — or the alphabetically first agent when none is detected.
+/// node's tabs — the focused tab first, then the rest in order — or the
+/// alphabetically first agent when none is detected.
 TerminalHarnessChoice defaultNewTabHarness(TerminalSessionController session) {
   final focused = session.activeTab?.harness ?? '';
   if (focused.isNotEmpty) {
@@ -453,10 +453,6 @@ TerminalHarnessChoice defaultNewTabHarness(TerminalSessionController session) {
     if (tab.harness.isNotEmpty) {
       return _agentChoice(tab.harness);
     }
-  }
-  final shell = session.harness;
-  if (shell.isNotEmpty) {
-    return _agentChoice(shell);
   }
   return terminalNewTabHarnesses.first;
 }

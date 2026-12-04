@@ -800,9 +800,11 @@ void main() {
       addTearDown(anyTab.dispose);
       expect(defaultNewTabHarness(anyTab).harness, 'opencode');
 
-      final shell = _TabsController(muxer: '', tabs: const [], harness: 'pi');
+      final shell = _TabsController(muxer: '', tabs: const []);
       addTearDown(shell.dispose);
-      expect(defaultNewTabHarness(shell).harness, 'pi');
+      // The agent layer is muxer-only: with no muxer at all there is no
+      // detected agent, so the picker offers the first launchable one.
+      expect(defaultNewTabHarness(shell).harness, 'claude');
 
       final none = _TabsController(muxer: 'zellij', tabs: _zellijTabs);
       addTearDown(none.dispose);
@@ -1052,10 +1054,8 @@ class _TabsController extends TerminalSessionController {
   _TabsController({
     required String muxer,
     required List<TerminalTab> tabs,
-    String harness = '',
   }) : _muxerValue = muxer,
        _tabsValue = tabs,
-       _harnessValue = harness,
        super(
          host: buildHost('tabs'),
          repository: NoNetworkTerminalRepository(),
@@ -1063,7 +1063,6 @@ class _TabsController extends TerminalSessionController {
 
   final String _muxerValue;
   List<TerminalTab> _tabsValue;
-  final String _harnessValue;
   final List<(TerminalTabAction, String?, String?, String?)> calls = [];
 
   @override
@@ -1074,9 +1073,6 @@ class _TabsController extends TerminalSessionController {
 
   @override
   List<TerminalTab> get tabs => _tabsValue;
-
-  @override
-  String get harness => _harnessValue;
 
   @override
   bool get hasTabs => _muxerValue.isNotEmpty && _tabsValue.isNotEmpty;

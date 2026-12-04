@@ -262,7 +262,6 @@ void main() {
         kind: AgentBlockedKind.permission,
         msg: 'Allow git push?',
       );
-      expect(state.status, blocked);
       expect(state.tabs.first.status, blocked);
       expect(state.tabs.last.status, isNull);
       expect(
@@ -271,7 +270,6 @@ void main() {
           cwd: '/repo/webapp',
           stats: NodeStats(cpu: 3, mem: 41, disk: 72),
           muxer: 'herdr',
-          status: blocked,
           tabs: [
             TerminalTab(
               id: 'w1:t1',
@@ -286,9 +284,8 @@ void main() {
       );
     });
 
-    test('an omitted or null status parses as null', () {
-      expect(TermState.fromJson(const {}).status, isNull);
-      expect(TermState.fromJson(const {'status': null}).status, isNull);
+    test('an omitted or null tab status parses as null', () {
+      expect(TerminalTab.fromJson(const {'id': '1'})!.status, isNull);
       expect(
         TerminalTab.fromJson(const {'id': '1', 'status': null})!.status,
         isNull,
@@ -320,12 +317,24 @@ void main() {
     });
 
     test('a status differing only in state breaks equality', () {
-      const working = TermState(status: AgentStatus(state: AgentState.working));
-      const done = TermState(status: AgentStatus(state: AgentState.done));
+      const working = TerminalTab(
+        id: '1',
+        title: 'a',
+        status: AgentStatus(state: AgentState.working),
+      );
+      const done = TerminalTab(
+        id: '1',
+        title: 'a',
+        status: AgentStatus(state: AgentState.done),
+      );
       expect(working == done, isFalse);
       expect(
         working,
-        const TermState(status: AgentStatus(state: AgentState.working)),
+        const TerminalTab(
+          id: '1',
+          title: 'a',
+          status: AgentStatus(state: AgentState.working),
+        ),
       );
       expect(
         const TerminalTab(id: '1', title: 'a').copyWith(active: true),

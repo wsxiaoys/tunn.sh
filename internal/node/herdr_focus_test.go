@@ -68,7 +68,7 @@ func herdrPickSession(t *testing.T, layout string) (*session, *[]string) {
 		}
 		return nil, nil
 	})
-	return &session{srv: &innerServer{shell: "herdr"}, status: newOscSniffer()}, &calls
+	return &session{srv: &innerServer{shell: "herdr"}}, &calls
 }
 
 // TestHerdrSelectWalksToThePickedPane: a pick inside the tab herdr already has

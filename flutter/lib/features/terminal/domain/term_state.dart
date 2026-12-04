@@ -201,8 +201,6 @@ class TermState {
     this.stats,
     this.muxer = '',
     this.tabs = const [],
-    this.status,
-    this.harness = '',
   });
 
   /// The active working directory; empty when unknown.
@@ -217,21 +215,11 @@ class TermState {
   /// The tabs of the attached session, in the muxer's order.
   final List<TerminalTab> tabs;
 
-  /// The plain shell's agent status (OSC 7501); null when a muxer is attached
-  /// (statuses then ride on [tabs]) or none is reported.
-  final AgentStatus? status;
-
-  /// The plain shell's coding agent (`claude`, `codex`, `opencode`, `pi`,
-  /// `antigravity`), or empty when none is detected or a muxer is attached
-  /// (harnesses then ride on [tabs]).
-  final String harness;
-
   factory TermState.fromJson(Map<String, dynamic> json) {
     final cwd = json['cwd'];
     final stats = json['stats'];
     final muxer = json['muxer'];
     final tabs = json['tabs'];
-    final harness = json['harness'];
     return TermState(
       cwd: cwd is String ? cwd : '',
       stats: stats is Map<String, dynamic> ? NodeStats.fromJson(stats) : null,
@@ -239,8 +227,6 @@ class TermState {
       tabs: tabs is List
           ? List.unmodifiable(tabs.map(TerminalTab.fromJson).nonNulls)
           : const [],
-      status: AgentStatus.fromJson(json['status']),
-      harness: harness is String ? harness : '',
     );
   }
 
@@ -250,8 +236,6 @@ class TermState {
         other.cwd != cwd ||
         other.stats != stats ||
         other.muxer != muxer ||
-        other.status != status ||
-        other.harness != harness ||
         other.tabs.length != tabs.length) {
       return false;
     }
@@ -265,12 +249,11 @@ class TermState {
 
   @override
   int get hashCode =>
-      Object.hash(cwd, stats, muxer, status, harness, Object.hashAll(tabs));
+      Object.hash(cwd, stats, muxer, Object.hashAll(tabs));
 
   @override
   String toString() =>
-      'TermState(cwd: $cwd, stats: $stats, muxer: $muxer, status: $status, '
-      'harness: $harness, tabs: $tabs)';
+      'TermState(cwd: $cwd, stats: $stats, muxer: $muxer, tabs: $tabs)';
 }
 
 /// A tab mutation the node runs on the attached muxer.
