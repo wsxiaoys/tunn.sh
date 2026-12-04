@@ -37,8 +37,8 @@ sets up the managed SSH config, and installs a user service where available.
 You can inspect the script before piping it to `sh`.
 
 When run from a terminal, `connect` shows an arrow-key menu for what to launch
-on interactive logins. Choose an installed multiplexer — **tmux**, **herdr**,
-or **Zellij** — to create a session on the first login and reattach on later
+on interactive logins. Choose an installed multiplexer — **herdr** or
+**Zellij** — to create a session on the first login and reattach on later
 logins. Choose your regular shell if you don't need that. Without a terminal,
 the installer defaults to the login shell.
 
@@ -95,8 +95,8 @@ A few `tunn.sh`-specific behaviors to know:
   forwarding, and OpenSSH keepalives (`keepalive@openssh.com`), so VS Code
   Remote-SSH, Cursor, and Zed work over direct QUIC or relay without extra
   configuration.
-- **Pick up where you left off:** if you chose a multiplexer (**tmux**,
-  **herdr**, or **Zellij**) during setup, `ssh tunn.sh+builder` opens or
+- **Pick up where you left off:** if you chose a multiplexer (**herdr** or
+  **Zellij**) during setup, `ssh tunn.sh+builder` opens or
   reattaches to its session automatically, so work keeps running if your
   connection drops. Explicit commands like `ssh tunn.sh+builder 'pwd'` still
   run outside the multiplexer.
@@ -213,8 +213,8 @@ agents to discover room nodes via `ssh tunn.sh info` and work on them over
   the machine it runs on. Run the agent on a node enrolled with a **node-only
   key** and mark sensitive nodes **isolated** (peer sharing off) so the agent
   cannot manage the room or reach isolated machines.
-- **Why `herdr` for agent workflows:** choosing **herdr** instead of `tmux` or
-  `zellij` during node setup enables structured tab/pane switching, clickable
+- **Why `herdr` for agent workflows:** choosing **herdr** instead of `zellij`
+  during node setup enables structured tab/pane switching, clickable
   OSC 8 links, and the live **AI Chat** view in the tunn.sh app for **Claude
   Code**, **Codex**, **OpenCode**, and **Pi**.
 

@@ -25,12 +25,10 @@ type AgentStatus struct {
 
 // Tab is one tab of the muxer a terminal runs. ID is the muxer's own opaque
 // identifier, the one select / close take back; Workspace is set by herdr
-// only (tmux and zellij tabs have none). WorkspaceLabel is that workspace's
-// human label, resolved from `herdr workspace list`; it stays empty for
-// tmux / zellij and for a herdr workspace herdr reports no label for, so a
-// client can fall back to the opaque id. Status is the tab's rolled-up OSC
-// 7501 agent status, and is always nil for tmux (excluded from the agent
-// layer).
+// only (zellij tabs have none). WorkspaceLabel is that workspace's human
+// label, resolved from `herdr workspace list`; it stays empty for zellij and
+// for a herdr workspace herdr reports no label for, so a client can fall back
+// to the opaque id. Status is the tab's rolled-up OSC 7501 agent status.
 type Tab struct {
 	ID             string       `json:"id"`
 	Title          string       `json:"title"`
@@ -40,9 +38,8 @@ type Tab struct {
 	Status         *AgentStatus `json:"status,omitempty"`
 	// Harness names the coding agent detected in this tab ("claude",
 	// "codex", "opencode", "pi", "antigravity"), or is omitted when none
-	// is proven. It is never set for tmux. Detection reads process
-	// metadata only — never a transcript file — so a state poll stays
-	// cheap.
+	// is proven. Detection reads process metadata only — never a
+	// transcript file — so a state poll stays cheap.
 	Harness string `json:"harness,omitempty"`
 
 	// panes holds the tab's pane PIDs as the muxer reported them. It never
@@ -128,13 +125,9 @@ func termState(ctx context.Context, t term) TermState {
 		if m.tabs != nil {
 			st.Muxer = m.name
 			st.Tabs, st.Cwd = m.tabs(ctx, t)
+			detectTabHarness(ctx, st.Tabs)
 		} else if m.cwd != nil {
 			st.Cwd = m.cwd(ctx, t)
-		}
-		// tmux is excluded from the agent layer, so its tabs are never
-		// labelled with a harness.
-		if m.name != "tmux" && m.tabs != nil {
-			detectTabHarness(ctx, st.Tabs)
 		}
 	}
 	if st.Cwd == "" {

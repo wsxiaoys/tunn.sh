@@ -18,8 +18,8 @@ import (
 // ── harness on TermState ───────────────────────────────────────────────────
 
 // TestTermStateHarnessContract pins where a harness does and does not appear:
-// on the muxer's tabs for herdr and zellij, on the state itself for a plain
-// shell, and nowhere for tmux.
+// on the muxer's tabs for herdr and zellij, and on the state itself for a
+// plain shell.
 func TestTermStateHarnessContract(t *testing.T) {
 	work := t.TempDir()
 
@@ -66,24 +66,6 @@ func TestTermStateHarnessContract(t *testing.T) {
 		t.Fatalf("zellij tabs = %+v", st.Tabs)
 	}
 
-	// tmux is excluded from the agent layer: nothing, even with an agent
-	// process in the tree.
-	withRun(t, func(_ context.Context, name string, args ...string) ([]byte, error) {
-		switch {
-		case name == "ps":
-			return []byte("ttys003\n"), nil
-		case name == "tmux" && args[0] == "display-message":
-			return []byte("$0\n"), nil
-		case name == "tmux" && args[0] == "list-windows":
-			return []byte("@0\tagents\t1\t" + work + "\n"), nil
-		}
-		return nil, fmt.Errorf("unexpected %s", name)
-	})
-	st = termState(context.Background(), term{pid: 42, shell: "tmux new -A -s tunn"})
-	if len(st.Tabs) != 1 || st.Tabs[0].Harness != "" {
-		t.Fatalf("tmux tabs = %+v, want no harness", st.Tabs)
-	}
-
 	// A plain shell carries the harness on the state itself.
 	withRun(t, func(context.Context, string, ...string) ([]byte, error) {
 		return nil, fmt.Errorf("ran unexpectedly")
@@ -121,22 +103,8 @@ func TestTermStateHarnessAmbiguous(t *testing.T) {
 	}
 }
 
-// TestConvTargetRefusesTmux and TestConvTargetHerdr pin the fetch's pane
-// resolution: tmux is never agent-capable, and a muxer's tab resolves through
-// the pane process the listing names.
-func TestConvTargetRefusesTmux(t *testing.T) {
-	withRun(t, func(_ context.Context, name string, _ ...string) ([]byte, error) {
-		if name == "ps" {
-			return []byte("ttys003\n"), nil
-		}
-		return nil, fmt.Errorf("unexpected %s", name)
-	})
-	withProcs(t, []procInfo{{PID: 500, PPID: 1, Exe: "/usr/local/bin/claude"}})
-	if _, ok := convTargetOf(context.Background(), term{pid: 42, shell: "tmux"}, ""); ok {
-		t.Fatal("tmux resolved to an agent terminal")
-	}
-}
-
+// TestConvTargetHerdr pins the fetch's pane resolution: a muxer's tab resolves
+// through the pane process the listing names.
 func TestConvTargetHerdr(t *testing.T) {
 	work := t.TempDir()
 	withRun(t, func(_ context.Context, name string, args ...string) ([]byte, error) {

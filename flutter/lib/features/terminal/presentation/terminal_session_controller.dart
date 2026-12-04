@@ -237,8 +237,8 @@ class TerminalSessionController extends ChangeNotifier {
   /// The node's latest cpu/mem/disk sample, or null when unavailable.
   NodeStats? get nodeStats => _nodeStats;
 
-  /// The multiplexer the active shell is attached to (`tmux`, `herdr`,
-  /// `zellij`), or empty for a plain shell / an unreachable node.
+  /// The multiplexer the active shell is attached to (`herdr`, `zellij`), or
+  /// empty for a plain shell / an unreachable node.
   String get muxer => _muxer;
 
   /// The tabs of the attached muxer session, in the muxer's order; empty for a
@@ -272,7 +272,7 @@ class TerminalSessionController extends ChangeNotifier {
   String get harness => _harness;
 
   /// The coding agent in the focused tab, or the plain shell's: `claude`,
-  /// `codex`, `opencode`, `pi`, or empty when there is none (always on tmux).
+  /// `codex`, `opencode`, `pi`, or empty when there is none.
   /// A non-empty harness offers the Chat view.
   String get activeHarness => hasTabs ? (activeTab?.harness ?? '') : _harness;
 
@@ -396,8 +396,8 @@ class TerminalSessionController extends ChangeNotifier {
 
   /// Decides, once, which view this session opens in: the Chat view when the
   /// Appearance preference asks for it and the focused tab (or the plain shell)
-  /// runs a coding agent, and the terminal otherwise — a tmux target, a plain
-  /// shell, or a node that reports no harness always lands on the terminal.
+  /// runs a coding agent, and the terminal otherwise — a plain shell or a node
+  /// that reports no harness always lands on the terminal.
   /// It runs a single time per session, so a switch made by hand afterwards
   /// wins for the rest of the session.
   void _resolveOpeningView() {

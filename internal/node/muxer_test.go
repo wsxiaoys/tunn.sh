@@ -19,10 +19,9 @@ func sameTab(a, b Tab) bool {
 }
 
 func TestNestingEnv(t *testing.T) {
-	drop := []string{"TUNN_SSH", "TUNN_CACHE", "TERM", "TMUX", "TMUX_PANE",
+	drop := []string{"TUNN_SSH", "TUNN_CACHE", "TERM",
 		"HERDR_SOCKET_PATH", "HERDR_ANYTHING",
-		"ZELLIJ", "ZELLIJ_SESSION_NAME", "ZELLIJ_PANE_ID",
-		"REX_BLOCK", "REX_SERVER", "REX_BIN_DIR", "REX_ANYTHING"}
+		"ZELLIJ", "ZELLIJ_SESSION_NAME", "ZELLIJ_PANE_ID"}
 	for _, k := range drop {
 		if !nestingEnv(k) {
 			t.Errorf("nestingEnv(%q) = false, want true", k)
@@ -58,14 +57,12 @@ func TestMuxersDropScreen(t *testing.T) {
 
 func TestProgramName(t *testing.T) {
 	cases := map[string]string{
-		"tmux":                 "tmux",
-		"/usr/bin/tmux":        "tmux",
-		"tmux new -A -s main":  "tmux",
-		"herdr --session work": "herdr",
-		"rex":                  "rex",
-		"rex --session work":   "rex",
-		"  zellij  ":           "zellij",
-		"":                     "",
+		"herdr":                 "herdr",
+		"/usr/bin/herdr":        "herdr",
+		"herdr --session work":  "herdr",
+		"zellij attach -c tunn": "zellij",
+		"  zellij  ":            "zellij",
+		"":                      "",
 	}
 	for in, want := range cases {
 		if got := programName(in); got != want {
@@ -80,28 +77,6 @@ func withRun(t *testing.T, fn func(ctx context.Context, name string, args ...str
 	old := runContext
 	runContext = fn
 	t.Cleanup(func() { runContext = old })
-}
-
-func TestMuxerCwdTmuxTargetsClient(t *testing.T) {
-	work := t.TempDir()
-	var gotName string
-	var gotArgs []string
-	withRun(t, func(_ context.Context, name string, args ...string) ([]byte, error) {
-		gotName, gotArgs = name, args
-		if name == "ps" {
-			return []byte("ttys003\n"), nil
-		}
-		return []byte(work + "\n"), nil
-	})
-	if got := muxerCwd(context.Background(), term{pid: 42, shell: "tmux new -A -s main"}); got != work {
-		t.Fatalf("muxerCwd = %q, want %q", got, work)
-	}
-	if gotName != "tmux" {
-		t.Fatalf("ran %q, want tmux", gotName)
-	}
-	if want := "display-message -p -c /dev/ttys003 #{pane_current_path}"; strings.Join(gotArgs, " ") != want {
-		t.Errorf("args = %q, want %q", strings.Join(gotArgs, " "), want)
-	}
 }
 
 func TestMuxerCwdNoMuxer(t *testing.T) {
@@ -119,7 +94,7 @@ func TestMuxerCwdMuxerFailureFallsThrough(t *testing.T) {
 	withRun(t, func(_ context.Context, name string, _ ...string) ([]byte, error) {
 		return nil, context.DeadlineExceeded
 	})
-	if got := muxerCwd(context.Background(), term{pid: 42, shell: "tmux"}); got != "" {
+	if got := muxerCwd(context.Background(), term{pid: 42, shell: "zellij"}); got != "" {
 		t.Fatalf("muxerCwd = %q, want none after a failed query", got)
 	}
 }
@@ -149,56 +124,6 @@ func TestZellijPaneCwd(t *testing.T) {
 	}
 }
 
-func TestRexPaneCwd(t *testing.T) {
-	work := t.TempDir()
-	// The process reply names the foreground process's folder.
-	process := []byte(`{"foreground":{"name":"vim","cwd":` + strconv.Quote(work) +
-		`,"pid":123},"ancestors":[]}`)
-	if got := rexPaneCwd(process); got != work {
-		t.Fatalf("rexPaneCwd = %q, want %q", got, work)
-	}
-	// The pwd reply is a file:// URL of the folder the terminal reported.
-	pwd := []byte(strconv.Quote("file://host" + work))
-	if got := rexPaneCwd(pwd); got != work {
-		t.Fatalf("rexPaneCwd(pwd) = %q, want %q", got, work)
-	}
-	// A result wrapper and a bare path both read.
-	wrapped := []byte(`{"result":{"cwd":` + strconv.Quote(work) + `}}`)
-	if got := rexPaneCwd(wrapped); got != work {
-		t.Fatalf("rexPaneCwd(result) = %q, want %q", got, work)
-	}
-	if got := rexPaneCwd([]byte(strconv.Quote(work))); got != work {
-		t.Fatalf("rexPaneCwd(string) = %q, want %q", got, work)
-	}
-	if got := rexPaneCwd([]byte("not json")); got != "" {
-		t.Fatalf("rexPaneCwd(bad) = %q, want none", got)
-	}
-	// A folder that is not there is no answer.
-	if got := rexPaneCwd([]byte(`{"cwd":"/nope/nowhere"}`)); got != "" {
-		t.Fatalf("rexPaneCwd(missing) = %q, want none", got)
-	}
-}
-
-func TestRexCwdPwdFallback(t *testing.T) {
-	work := t.TempDir()
-	var ran []string
-	withRun(t, func(_ context.Context, name string, args ...string) ([]byte, error) {
-		call := name + " " + strings.Join(args, " ")
-		ran = append(ran, call)
-		if call == "rex block call pwd" {
-			return []byte(strconv.Quote("file://host" + work)), nil
-		}
-		return []byte(`{"foreground":{"cwd":"/nope/nowhere"}}`), nil
-	})
-	if got := rexCwd(context.Background(), term{}); got != work {
-		t.Fatalf("rexCwd = %q, want %q", got, work)
-	}
-	want := []string{"rex block call process", "rex block call pwd"}
-	if strings.Join(ran, ", ") != strings.Join(want, ", ") {
-		t.Fatalf("ran %q, want %q", ran, want)
-	}
-}
-
 // withRunLog replaces the command runner and records every call as
 // "name arg arg…", for the tab tests below.
 func withRunLog(t *testing.T, fn func(name string, args []string) ([]byte, error)) *[]string {
@@ -209,78 +134,6 @@ func withRunLog(t *testing.T, fn func(name string, args []string) ([]byte, error
 		return fn(name, args)
 	})
 	return &calls
-}
-
-func TestTmuxTabs(t *testing.T) {
-	work := t.TempDir()
-	calls := withRunLog(t, func(name string, args []string) ([]byte, error) {
-		switch {
-		case name == "ps":
-			return []byte("ttys003\n"), nil
-		case name == "tmux" && args[0] == "display-message":
-			return []byte("$3\n"), nil
-		case name == "tmux" && args[0] == "list-windows":
-			return []byte("@0	agents	1	" + work + "\n@1	logs	0	/nope\n"), nil
-		}
-		return nil, errors.New("unexpected " + name)
-	})
-
-	tabs, cwd := tmuxTabs(context.Background(), term{pid: 42, shell: "tmux new -A -s tunn"})
-	if cwd != work {
-		t.Fatalf("cwd = %q, want %q", cwd, work)
-	}
-	if len(tabs) != 2 {
-		t.Fatalf("tabs = %+v, want 2", tabs)
-	}
-	if !sameTab(tabs[0], Tab{ID: "@0", Title: "agents", Active: true}) {
-		t.Errorf("tab 0 = %+v", tabs[0])
-	}
-	if !sameTab(tabs[1], Tab{ID: "@1", Title: "logs", Active: false}) {
-		t.Errorf("tab 1 = %+v", tabs[1])
-	}
-	// The listing names the client's session, read off the client's tty.
-	want := "tmux list-windows -F " + tmuxTabFormat + " -t $3"
-	if got := (*calls)[len(*calls)-1]; got != want {
-		t.Errorf("last call = %q, want %q", got, want)
-	}
-}
-
-func TestTmuxTabActions(t *testing.T) {
-	calls := withRunLog(t, func(string, []string) ([]byte, error) { return nil, nil })
-	ctx := context.Background()
-	tm := term{shell: "tmux new -A -s tunn"}
-	for _, tc := range []struct{ action, id, ws string }{
-		{"select", "@1", ""},
-		{"new", "", ""},
-		{"close", "@2", ""},
-	} {
-		if err := muxerTabAction(ctx, tm, tc.action, tc.id, tc.ws, ""); err != nil {
-			t.Fatalf("%s: %v", tc.action, err)
-		}
-	}
-	want := []string{"tmux select-window -t @1", "tmux new-window", "tmux kill-window -t @2"}
-	if strings.Join(*calls, ", ") != strings.Join(want, ", ") {
-		t.Errorf("ran %q, want %q", *calls, want)
-	}
-
-	// When the client's tty resolves a session id, new-window targets it.
-	scoped := withRunLog(t, func(name string, args []string) ([]byte, error) {
-		switch name {
-		case "ps":
-			return []byte("pts/7\n"), nil
-		case "tmux":
-			if len(args) > 0 && args[0] == "display-message" {
-				return []byte("$3\n"), nil
-			}
-		}
-		return nil, nil
-	})
-	if err := muxerTabAction(ctx, term{pid: 42, shell: "tmux new -A -s tunn"}, "new", "", "", ""); err != nil {
-		t.Fatalf("scoped new: %v", err)
-	}
-	if got := (*scoped)[len(*scoped)-1]; got != "tmux new-window -t $3" {
-		t.Errorf("scoped new ran %q, want %q", got, "tmux new-window -t $3")
-	}
 }
 
 func TestHerdrTabsParse(t *testing.T) {
@@ -407,15 +260,14 @@ func TestHerdrTabActions(t *testing.T) {
 
 // TestNewTabHarness drives {"action":"new","workspace":"w1F","harness":<h>}
 // through every muxer and pins the argv each one issues: herdr creates the
-// tab and runs the command in its root pane, tmux sends it into the new
-// window, zellij passes it to new-tab. An empty harness issues exactly the
-// plain new-tab command each muxer issued before.
+// tab and runs the command in its root pane, and zellij passes it to new-tab.
+// An empty harness issues exactly the plain new-tab command each muxer issued
+// before.
 func TestNewTabHarness(t *testing.T) {
 	// herdr answers tab create with the new tab's root pane id.
 	herdrReply := func(string, []string) ([]byte, error) {
 		return []byte(`{"result":{"root_pane":{"pane_id":"w1F:p9"}}}`), nil
 	}
-	tmuxShell := "tmux new -A -s tunn"
 	zellijShell := "zellij attach -c tunn"
 	cases := []struct {
 		name    string
@@ -424,12 +276,6 @@ func TestNewTabHarness(t *testing.T) {
 		harness string
 		want    []string
 	}{
-		{"tmux plain", tmuxShell, nil, "", []string{"tmux new-window"}},
-		{"tmux claude", tmuxShell, nil, "claude", []string{"tmux new-window", "tmux send-keys claude Enter"}},
-		{"tmux codex", tmuxShell, nil, "codex", []string{"tmux new-window", "tmux send-keys codex Enter"}},
-		{"tmux opencode", tmuxShell, nil, "opencode", []string{"tmux new-window", "tmux send-keys opencode Enter"}},
-		{"tmux pi", tmuxShell, nil, "pi", []string{"tmux new-window", "tmux send-keys pi Enter"}},
-		{"tmux antigravity", tmuxShell, nil, "antigravity", []string{"tmux new-window", "tmux send-keys agy Enter"}},
 		{"herdr plain", "herdr", herdrReply, "", []string{"herdr tab create --focus --workspace w1F"}},
 		{"herdr claude", "herdr", herdrReply, "claude", []string{"herdr tab create --focus --workspace w1F", "herdr pane run w1F:p9 claude"}},
 		{"herdr codex", "herdr", herdrReply, "codex", []string{"herdr tab create --focus --workspace w1F", "herdr pane run w1F:p9 codex"}},
@@ -546,21 +392,18 @@ func TestMuxerTabActionErrors(t *testing.T) {
 		return nil, nil
 	})
 	ctx := context.Background()
-	if err := muxerTabAction(ctx, term{shell: "bash -l"}, "select", "@0", "", ""); err == nil {
+	if err := muxerTabAction(ctx, term{shell: "bash -l"}, "select", "0", "", ""); err == nil {
 		t.Error("a plain shell accepted a tab action")
 	}
-	if err := muxerTabAction(ctx, term{shell: "rex"}, "select", "1", "", ""); err == nil {
-		t.Error("rex accepted a tab action")
-	}
-	if err := muxerTabAction(ctx, term{shell: "tmux"}, "select", "", "", ""); err == nil {
+	if err := muxerTabAction(ctx, term{shell: "zellij"}, "select", "", "", ""); err == nil {
 		t.Error("select without an id was accepted")
 	}
-	if err := muxerTabAction(ctx, term{shell: "tmux"}, "nope", "@0", "", ""); err == nil {
+	if err := muxerTabAction(ctx, term{shell: "zellij"}, "nope", "0", "", ""); err == nil {
 		t.Error("an unknown action was accepted")
 	}
 	// An unknown harness must fail before any tab is created, whatever the
 	// muxer, so a mistyped name never leaves a dead tab behind.
-	for _, shell := range []string{"tmux new -A -s tunn", "herdr", "zellij attach -c tunn"} {
+	for _, shell := range []string{"herdr", "zellij attach -c tunn"} {
 		if err := muxerTabAction(ctx, term{shell: shell}, "new", "", "w1F", "gpt"); err == nil {
 			t.Errorf("%s accepted an unknown harness", shell)
 		}
@@ -572,18 +415,13 @@ func TestMuxerTabActionErrors(t *testing.T) {
 func TestTermStateContract(t *testing.T) {
 	work := t.TempDir()
 	withRun(t, func(_ context.Context, name string, args ...string) ([]byte, error) {
-		switch {
-		case name == "ps":
-			return []byte("ttys003\n"), nil
-		case name == "tmux" && args[0] == "display-message":
-			return []byte("$0\n"), nil
-		case name == "tmux" && args[0] == "list-windows":
-			return []byte("@0	agents	1	" + work + "\n"), nil
+		if name == "zellij" {
+			return []byte(`[{"tab_id":0,"tab_name":"agents","is_focused":true,"pane_cwd":` + strconv.Quote(work) + `}]`), nil
 		}
 		return nil, errors.New("unexpected " + name)
 	})
 
-	b, err := json.Marshal(termState(context.Background(), term{pid: 42, shell: "tmux new -A -s tunn"}))
+	b, err := json.Marshal(termState(context.Background(), term{pid: 42, shell: "zellij attach -c tunn"}))
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -597,8 +435,8 @@ func TestTermStateContract(t *testing.T) {
 	if c := string(got["cwd"]); c != strconv.Quote(work) {
 		t.Errorf("cwd = %s, want %q", c, work)
 	}
-	if m := string(got["muxer"]); m != `"tmux"` {
-		t.Errorf("muxer = %s, want \"tmux\"", m)
+	if m := string(got["muxer"]); m != `"zellij"` {
+		t.Errorf("muxer = %s, want \"zellij\"", m)
 	}
 	var st struct {
 		CPU, Mem, Disk *int
@@ -613,7 +451,7 @@ func TestTermStateContract(t *testing.T) {
 	if len(tabs) != 1 || len(tabs[0]) != 3 {
 		t.Fatalf("tabs = %s, want one tab of id/title/active", got["tabs"])
 	}
-	if string(tabs[0]["id"]) != `"@0"` || string(tabs[0]["title"]) != `"agents"` || string(tabs[0]["active"]) != "true" {
+	if string(tabs[0]["id"]) != `"0"` || string(tabs[0]["title"]) != `"agents"` || string(tabs[0]["active"]) != "true" {
 		t.Errorf("tab = %s", got["tabs"])
 	}
 }
@@ -656,8 +494,8 @@ func TestTabWireFields(t *testing.T) {
 	if string(got["workspace_label"]) != `"backend"` {
 		t.Errorf("workspace_label = %s, want \"backend\"", got["workspace_label"])
 	}
-	// A tab with no label omits the key (tmux / zellij).
-	b, err = json.Marshal(Tab{ID: "@0", Title: "agents"})
+	// A tab with no label omits the key (zellij).
+	b, err = json.Marshal(Tab{ID: "0", Title: "agents"})
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -838,35 +676,8 @@ func TestZellijTabStatusParse(t *testing.T) {
 	}
 }
 
-// TestTmuxTabsNeverStatus: tmux is excluded from the agent layer, so no tmux
-// tab ever carries a status, whatever the listing holds.
-func TestTmuxTabsNeverStatus(t *testing.T) {
-	work := t.TempDir()
-	withRun(t, func(_ context.Context, name string, args ...string) ([]byte, error) {
-		switch {
-		case name == "ps":
-			return []byte("ttys003\n"), nil
-		case name == "tmux" && args[0] == "display-message":
-			return []byte("$3\n"), nil
-		case name == "tmux" && args[0] == "list-windows":
-			return []byte("@0	agents	1	" + work + "\n@1	logs	0	/nope\n"), nil
-		}
-		return nil, errors.New("unexpected " + name)
-	})
-	tabs, _ := tmuxTabs(context.Background(), term{pid: 42, shell: "tmux new -A -s tunn"})
-	if len(tabs) != 2 {
-		t.Fatalf("tabs = %+v, want 2", tabs)
-	}
-	for _, tab := range tabs {
-		if tab.Status != nil {
-			t.Errorf("tmux tab %s status = %+v, want none", tab.ID, tab.Status)
-		}
-	}
-}
-
 // TestTermStateStatusContract pins where a status does and does not appear:
-// a plain shell carries it at the top level, a muxer carries it per tab, and
-// tmux carries it nowhere.
+// a plain shell carries it at the top level, and a muxer carries it per tab.
 func TestTermStateStatusContract(t *testing.T) {
 	work := t.TempDir()
 	blocked := esc + "state=blocked:kind=permission:msg=QWxsb3cgZ2l0IHB1c2g/" + st
@@ -925,39 +736,5 @@ func TestTermStateStatusContract(t *testing.T) {
 	}
 	if got := string(hdTabs[0]["status"]); got != `{"state":"blocked","kind":"permission","msg":"Allow git push?"}` {
 		t.Errorf("herdr tab status = %s", got)
-	}
-
-	// tmux: nowhere, even with the sniffer reporting a status.
-	withRun(t, func(_ context.Context, name string, args ...string) ([]byte, error) {
-		switch {
-		case name == "ps":
-			return []byte("ttys003\n"), nil
-		case name == "tmux" && args[0] == "display-message":
-			return []byte("$0\n"), nil
-		case name == "tmux" && args[0] == "list-windows":
-			return []byte("@0	agents	1	" + work + "\n"), nil
-		}
-		return nil, errors.New("unexpected " + name)
-	})
-	b, err = json.Marshal(termState(context.Background(), term{pid: 42, shell: "tmux new -A -s tunn", status: sniff}))
-	if err != nil {
-		t.Fatal(err)
-	}
-	var tm map[string]json.RawMessage
-	if err := json.Unmarshal(b, &tm); err != nil {
-		t.Fatal(err)
-	}
-	if _, ok := tm["status"]; ok {
-		t.Errorf("tmux state carried a top-level status: %s", b)
-	}
-	var tmTabs []map[string]json.RawMessage
-	if err := json.Unmarshal(tm["tabs"], &tmTabs); err != nil {
-		t.Fatal(err)
-	}
-	if len(tmTabs) != 1 || len(tmTabs[0]) != 3 {
-		t.Fatalf("tmux tabs = %s, want one id/title/active tab", tm["tabs"])
-	}
-	if _, ok := tmTabs[0]["status"]; ok {
-		t.Errorf("tmux tab carried a status: %s", tm["tabs"])
 	}
 }

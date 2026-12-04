@@ -154,7 +154,7 @@ void main() {
 
     test('exposes the muxer and its tabs from the state poll', () async {
       final session = _FakeAuxSession()
-        ..muxer = 'tmux'
+        ..muxer = 'zellij'
         ..tabs = const [
           TerminalTab(id: '@1', title: 'vim', active: true),
           TerminalTab(id: '@2', title: 'zsh'),
@@ -165,7 +165,7 @@ void main() {
       await controller.connect();
       await _settle();
 
-      expect(controller.muxer, 'tmux');
+      expect(controller.muxer, 'zellij');
       expect(controller.hasTabs, isTrue);
       expect(controller.tabs.map((tab) => tab.id), ['@1', '@2']);
       expect(controller.activeTab?.id, '@1');
@@ -302,7 +302,7 @@ void main() {
 
     test('a refused select snaps the optimistic highlight back', () async {
       final session = _FakeAuxSession()
-        ..muxer = 'tmux'
+        ..muxer = 'zellij'
         ..refuseTabs = true
         ..tabs = const [
           TerminalTab(id: '@1', title: 'a', active: true),

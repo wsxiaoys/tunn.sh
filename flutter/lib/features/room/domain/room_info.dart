@@ -112,8 +112,9 @@ class RoomNode {
   final String uploads;
 
   /// The node's advertised `--shell` command line (e.g. `herdr`,
-  /// `tmux new -A -s tunn`). The terminal reads it to decide which multiplexer
-  /// key to offer. Empty when the node advertised none (an old node).
+  /// `zellij attach -c tunn`). The terminal reads it to decide which
+  /// multiplexer key to offer. Empty when the node advertised none (an old
+  /// node).
   final String shell;
 
   factory RoomNode.fromJson(Map<String, Object?> json) {

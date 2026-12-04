@@ -85,7 +85,7 @@ void main() {
             hostKey: 'ssh-ed25519 AAAAC3 test',
             reachable: false,
             uploads: '/Users/meng/.local/share/tunn.sh/uploads',
-            shell: 'tmux new -A -s tunn',
+            shell: 'zellij attach -c tunn',
           ),
           RoomNode(name: 'gpu', online: false),
         ],
@@ -107,7 +107,7 @@ void main() {
       expect(laptop.hostKey, 'ssh-ed25519 AAAAC3 test');
       expect(laptop.reachable, isFalse);
       expect(laptop.uploads, '/Users/meng/.local/share/tunn.sh/uploads');
-      expect(laptop.shell, 'tmux new -A -s tunn');
+      expect(laptop.shell, 'zellij attach -c tunn');
       final gpu = copy.nodes.last;
       expect(gpu.name, 'gpu');
       expect(gpu.online, isFalse);

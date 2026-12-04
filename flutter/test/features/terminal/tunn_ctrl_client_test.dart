@@ -78,11 +78,11 @@ void main() {
         jsonEncode({'op': 'tab', 'action': 'select', 'id': '@3'}),
       ]);
       transport.respond(
-        '{"muxer":"tmux","tabs":[{"id":"@1","title":"vim","active":false},'
+        '{"muxer":"zellij","tabs":[{"id":"@1","title":"vim","active":false},'
         '{"id":"@3","title":"zsh","active":true}]}\n',
       );
       final state = await future;
-      expect(state!.muxer, 'tmux');
+      expect(state!.muxer, 'zellij');
       expect(state.tabs.map((tab) => (tab.id, tab.active)), [
         ('@1', false),
         ('@3', true),

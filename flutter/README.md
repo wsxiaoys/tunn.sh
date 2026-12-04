@@ -11,8 +11,7 @@ tunn.sh monorepo under `./flutter` so its protocol changes (`info --json`,
 
 - SSH terminal sessions with saved machine profiles, tag and search filters,
   sorting, and tabbed workspaces.
-- Per-host tmux integration: attach or create a session on connect, choose the
-  start directory, and expose tmux prefix, action, and scrollback controls.
+- Multiplexer tab switching and agent integration for `herdr` and `zellij`.
 - SFTP browser for navigating, downloading, uploading, renaming, and deleting files.
 - OpenSSH private-key, password, hardware security key, and external
   (server-driven) authentication, including FIDO `ed25519-sk` / `ecdsa-sk`.

@@ -87,10 +87,10 @@ class AgentStatus {
       'AgentStatus(state: ${state.name}, kind: ${kind?.name}, msg: $msg)';
 }
 
-/// One attach unit of the multiplexer the active shell is attached to: a tmux
-/// window, or a zellij tab, or one herdr pane. A herdr unit is a pane (the
-/// node attaches one terminal per unit, so a split tab is two units); tmux and
-/// zellij attach whole sessions, so their unit is the window / tab.
+/// One attach unit of the multiplexer the active shell is attached to: a zellij
+/// tab, or one herdr pane. A herdr unit is a pane (the node attaches one
+/// terminal per unit, so a split tab is two units); zellij attaches a whole
+/// session, so its unit is the tab.
 class TerminalTab {
   const TerminalTab({
     required this.id,
@@ -108,24 +108,24 @@ class TerminalTab {
   /// The tab's display title.
   final String title;
 
-  /// The herdr workspace the tab belongs to; empty for tmux and zellij.
+  /// The herdr workspace the tab belongs to; empty for zellij.
   final String workspace;
 
   /// The workspace's human label (herdr); empty when herdr reports none, or
-  /// for tmux and zellij, which have no workspaces. Display falls back to the
-  /// opaque [workspace] id.
+  /// for zellij, which has no workspaces. Display falls back to the opaque
+  /// [workspace] id.
   final String workspaceLabel;
 
   /// Whether this is the focused tab.
   final bool active;
 
   /// The tab's agent status (herdr / zellij, via OSC 7501); null when the tab
-  /// reports none (always on tmux).
+  /// reports none.
   final AgentStatus? status;
 
   /// The coding agent running in the tab (`claude`, `codex`, `opencode`,
-  /// `pi`, `antigravity`), or empty when none is detected (always on tmux). A
-  /// non-empty harness offers the Chat view.
+  /// `pi`, `antigravity`), or empty when none is detected. A non-empty harness
+  /// offers the Chat view.
   final String harness;
 
   /// Parses one entry of the node's `tabs` list, or null when it carries no
@@ -211,8 +211,7 @@ class TermState {
   /// The node's cpu/mem/disk sample, or null when the node sent none.
   final NodeStats? stats;
 
-  /// The attached multiplexer (`tmux`, `herdr`, `zellij`), or empty for a
-  /// plain shell.
+  /// The attached multiplexer (`herdr`, `zellij`), or empty for a plain shell.
   final String muxer;
 
   /// The tabs of the attached session, in the muxer's order.
