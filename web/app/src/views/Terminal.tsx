@@ -1,6 +1,7 @@
-import { useCallback, useEffect, useLayoutEffect, useRef, useState } from "preact/hooks";
+import { useCallback, useEffect, useLayoutEffect, useMemo, useRef, useState } from "preact/hooks";
 import { checkPin, type Device, repin } from "../crypto/device";
 import { dbg } from "../debug";
+import { type ConversationSource } from "../net/chat";
 import { getMux, type Mux, releaseMux } from "../net/mux";
 import { TermSession, type SysStats } from "../net/relay";
 import { Sftp } from "../net/sftp";
@@ -13,6 +14,7 @@ import { createTerminal, type Terminal as Widget } from "../term/terminal";
 import { toggleTheme, useTheme } from "../theme";
 import { Files, debugCaches, lastCwd, prefetchRepo } from "./Files";
 import { gitCmd } from "./changes";
+import { ChatView } from "./chat";
 import { Icon } from "./icons";
 
 type Status =
@@ -62,8 +64,20 @@ export function Terminal(p: { name: string; room: Msg; device: Device; relay: st
   const [dir, setDir] = useState(""); // the shell's folder, for the status bar
   const [branch, setBranch] = useState(""); // git branch under it
   const [stats, setStats] = useState<SysStats | null>(null); // cpu/mem/disk sample
+  const [chat, setChat] = useState(false);
+  const [chatAvailable, setChatAvailable] = useState(false);
   const { theme } = useTheme();
   const branchCache = useRef(new Map<string, string>());
+
+  // A stable adapter for ChatView: it dereferences sess.current lazily, so a
+  // reconnect is picked up rather than pinned to the session at mount.
+  const chatSource = useMemo<ConversationSource>(
+    () => ({
+      fetchConversation: (o) => sess.current?.fetchConversation(o) ?? Promise.resolve(null),
+      sendPrompt: (t, o) => sess.current?.sendPrompt(t, o) ?? Promise.resolve(null),
+    }),
+    [],
+  );
 
   // A theme flip repaints the terminal and tells the program (light/dark report).
   const firstTheme = useRef(true);
@@ -279,10 +293,13 @@ export function Terminal(p: { name: string; room: Msg; device: Device; relay: st
     return () => window.clearInterval(id);
   }, [status, scheduleWarm, setWhere]);
 
-  // The status bar's CPU/memory/disk sample, while a session is live.
+  // The status bar's CPU/memory/disk sample and the conversation availability,
+  // while a session is live.
   useEffect(() => {
     if (status !== "open") {
       setStats(null);
+      setChatAvailable(false);
+      setChat(false);
       return;
     }
     let alive = true;
@@ -290,6 +307,17 @@ export function Terminal(p: { name: string; room: Msg; device: Device; relay: st
       if (document.visibilityState !== "visible") return;
       void sess.current?.stats().then((s) => {
         if (alive && s) setStats(s);
+      }, () => {});
+      // The node answers whether the active tab binds an agent transcript; only
+      // then is there a Chat view to offer.
+      void sess.current?.fetchConversation({ tabId: "" }).then((reply) => {
+        if (!alive) return;
+        const available =
+          reply !== null &&
+          typeof reply === "object" &&
+          (reply as { available?: unknown }).available === true;
+        setChatAvailable(available);
+        if (!available) setChat(false);
       }, () => {});
     };
     tick();
@@ -509,6 +537,23 @@ export function Terminal(p: { name: string; room: Msg; device: Device; relay: st
         >
           <Icon name={theme === "dark" ? "sun" : "moon"} />
         </button>
+        {chatAvailable && (
+          <button
+            type="button"
+            class="th-chat"
+            aria-label={chat ? "Terminal" : "Chat"}
+            aria-pressed={chat}
+            title={chat ? "Terminal" : "Chat"}
+            disabled={status !== "open"}
+            onClick={() => {
+              const next = !chat;
+              setChat(next);
+              if (!next) requestAnimationFrame(() => widget.current?.focus());
+            }}
+          >
+            <Icon name="chat" />
+          </button>
+        )}
         <button
           type="button"
           class="th-files"
@@ -521,7 +566,17 @@ export function Terminal(p: { name: string; room: Msg; device: Device; relay: st
         </button>
       </header>
       <div class="termbox">
-        <div class="term" ref={el} />
+        <div class={"term" + (chat ? " hidden" : "")} ref={el} />
+        {chat && (
+          <ChatView
+            source={chatSource}
+            tabId=""
+            onFallback={() => {
+              setChat(false);
+              requestAnimationFrame(() => widget.current?.focus());
+            }}
+          />
+        )}
         {note && <div class="toast" role="status">{note}</div>}
         {dropping && (
           <div class="dropzone">

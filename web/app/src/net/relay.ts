@@ -227,6 +227,22 @@ export class TermSession {
     return ctrl ? ctrl.tabAction(action, opts) : null;
   }
 
+  /** Fetches the coding-agent conversation bound to a tab (or active tab / plain shell). */
+  async fetchConversation(opts?: {
+    tabId?: string;
+    cursor?: string;
+    sessionId?: string;
+  }): Promise<unknown> {
+    const ctrl = this.ctrl ?? (this.ctrlReady ? await this.ctrlReady : null);
+    return ctrl ? ctrl.fetchConversation(opts) : null;
+  }
+
+  /** Submits a prompt to the coding agent in the active tab (or plain shell). */
+  async sendPrompt(text: string, opts?: { tabId?: string }): Promise<unknown> {
+    const ctrl = this.ctrl ?? (this.ctrlReady ? await this.ctrlReady : null);
+    return ctrl ? ctrl.sendPrompt(text, opts) : null;
+  }
+
   /** The folder the node says this terminal is in; "" when it cannot say (an old node stays silent). */
   cwd(): Promise<string> {
     return this.state().then((s) => s?.cwd ?? "");
