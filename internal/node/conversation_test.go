@@ -1052,6 +1052,46 @@ func TestResolveAntigravityAmbiguousAndStale(t *testing.T) {
 	}
 }
 
+// TestResolveAntigravityPrefersExactWorkspace: Antigravity records the workspace
+// CHAIN (a run in /opt/data/tunn.sh is recorded as
+// ["file:///opt/data","file:///opt/data/tunn.sh"]), so an unrelated session —
+// another agy pane, or a worker started in the parent — shares that ancestor
+// row. A row naming the cwd EXACTLY is the pane's own session even while an
+// ancestor-only row is live; the ancestor rule is a fallback only, and two
+// ancestors are a tie again.
+func TestResolveAntigravityPrefersExactWorkspace(t *testing.T) {
+	home := t.TempDir()
+	writeFile(t, filepath.Join(agyRoot(home), "conversation_summaries.db"), "")
+	for _, id := range []string{"mine", "theirs"} {
+		writeFile(t, filepath.Join(agyRoot(home), "brain", id, ".system_generated", "logs", "transcript.jsonl"), string(agyFixture(t)))
+	}
+	pane := paneProc{cwd: "/opt/data/tunn.sh", start: 1767323000}
+
+	// Both rows are newer than the pane: "theirs" was started in the parent
+	// directory, so it only ever matches as an ancestor.
+	both := `[{"conversation_id":"theirs","last_modified_time":"2026-01-02 03:04:11+00:00","workspace_uris":"[\"file:///opt/data\"]"},` +
+		`{"conversation_id":"mine","last_modified_time":"2026-01-02 03:04:12+00:00","workspace_uris":"[\"file:///opt/data\",\"file:///opt/data/tunn.sh\"]"}]`
+	withRunConv(t, func(context.Context, string, ...string) ([]byte, error) { return []byte(both), nil })
+	if tr, out := resolveAntigravity(context.Background(), home, pane); out != resolveFound || tr.sessionID != "mine" {
+		t.Fatalf("resolveAntigravity(exact + ancestor) = %+v, out %v; want the exact-workspace row", tr, out)
+	}
+
+	// With nothing naming the cwd, a single ancestor row still binds.
+	only := `[{"conversation_id":"theirs","last_modified_time":"2026-01-02 03:04:11+00:00","workspace_uris":"[\"file:///opt/data\"]"}]`
+	withRunConv(t, func(context.Context, string, ...string) ([]byte, error) { return []byte(only), nil })
+	if tr, out := resolveAntigravity(context.Background(), home, pane); out != resolveFound || tr.sessionID != "theirs" {
+		t.Fatalf("resolveAntigravity(ancestor only) = %+v, out %v; want the ancestor fallback", tr, out)
+	}
+
+	// Two ancestor rows are a tie: pending, never a guess.
+	two := `[{"conversation_id":"theirs","last_modified_time":"2026-01-02 03:04:11+00:00","workspace_uris":"[\"file:///opt/data\"]"},` +
+		`{"conversation_id":"mine","last_modified_time":"2026-01-02 03:04:12+00:00","workspace_uris":"[\"file:///opt/data\"]"}]`
+	withRunConv(t, func(context.Context, string, ...string) ([]byte, error) { return []byte(two), nil })
+	if _, out := resolveAntigravity(context.Background(), home, pane); out != resolvePending {
+		t.Fatalf("resolveAntigravity(two ancestor rows) = %v, want pending", out)
+	}
+}
+
 // TestResolveAntigravityAbsentAndFailed: an absent database is pending without
 // ever asking sqlite3, and a query that fails stays pending too — never a
 // crash, never a wrong session.

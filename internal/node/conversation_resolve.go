@@ -638,7 +638,9 @@ const agySummariesSQL = "SELECT conversation_id, last_modified_time, workspace_u
 // workspace a row ran in and the time it was last written. Exactly one row whose
 // workspace holds the pane's cwd and whose last write is not older than the
 // pane process is the session; zero or several matching rows is pending — never
-// a guess — and an absent database or a failed query stays pending too.
+// a guess — and an absent database or a failed query stays pending too. A row
+// naming the cwd EXACTLY outranks one that only holds it as an ancestor, since
+// Antigravity records the whole workspace chain and a peer can share the parent.
 func resolveAntigravity(ctx context.Context, home string, p paneProc) (transcript, resolveOutcome) {
 	root := agyRoot(home)
 	db := filepath.Join(root, "conversation_summaries.db")
@@ -674,10 +676,10 @@ func agyConversation(out []byte, p paneProc) string {
 	if json.Unmarshal(out, &rows) != nil {
 		return ""
 	}
-	var found string
-	n := 0
+	var exact, ancestor string
+	nExact, nAncestor := 0, 0
 	for _, r := range rows {
-		if r.ID == "" || !agyWorkspaceHas(r.WS, p.cwd) {
+		if r.ID == "" {
 			continue
 		}
 		if p.start > 0 {
@@ -685,38 +687,64 @@ func agyConversation(out []byte, p paneProc) string {
 				continue // the conversation predates this pane
 			}
 		}
-		n++
-		found = r.ID
+		switch agyWorkspaceMatch(r.WS, p.cwd) {
+		case 2:
+			nExact++
+			exact = r.ID
+		case 1:
+			nAncestor++
+			ancestor = r.ID
+		}
 	}
-	if n != 1 {
-		return "" // zero candidates, or more than one: refuse to guess
+	// A row naming the cwd itself is the pane's own session; an ancestor-only
+	// row may be a peer's, so it stands in only when nothing matches exactly.
+	// Either way a tie is not a proof.
+	if nExact == 1 {
+		return exact
 	}
-	return found
+	if nExact == 0 && nAncestor == 1 {
+		return ancestor
+	}
+	return "" // no candidates, or more than one in the deciding class: never guess
 }
 
-// agyWorkspaceHas reports whether a row's workspace list — a JSON array of
-// file:// URIs — names the pane's working directory: the cwd itself, or a
-// directory the cwd sits under.
-func agyWorkspaceHas(uris, cwd string) bool {
+// agyWorkspaceMatch grades how a row's workspace list — a JSON array of
+// file:// URIs — relates to the pane's working directory: 2 when a URI IS the
+// cwd, 1 when a URI is a directory the cwd sits under, 0 when neither.
+//
+// The grade matters because Antigravity records the workspace CHAIN it was
+// handed, not just its cwd (a run in /opt/data/tunn.sh is recorded as
+// ["file:///opt/data","file:///opt/data/tunn.sh"]), and because sibling panes
+// and unrelated sessions routinely share that ancestor. The exact hit is the
+// pane's own conversation; the ancestor hit is a weaker fallback.
+func agyWorkspaceMatch(uris, cwd string) int {
 	if cwd == "" {
-		return false
+		return 0
 	}
 	var list []string
 	if json.Unmarshal([]byte(uris), &list) != nil {
-		return false
+		return 0
 	}
 	cwd = strings.TrimRight(cwd, "/")
+	best := 0
 	for _, u := range list {
 		p := strings.TrimRight(strings.TrimPrefix(u, "file://"), "/")
 		if p == "" {
 			continue
 		}
-		if p == cwd || strings.HasPrefix(cwd, p+"/") {
-			return true
+		switch {
+		case p == cwd:
+			return 2
+		case strings.HasPrefix(cwd, p+"/"):
+			best = 1
 		}
 	}
-	return false
+	return best
 }
+
+// agyWorkspaceHas reports whether a row's workspace list names the pane's cwd,
+// exactly or as an ancestor directory.
+func agyWorkspaceHas(uris, cwd string) bool { return agyWorkspaceMatch(uris, cwd) > 0 }
 
 // agyTranscript is the step log a conversation's brain directory holds.
 func agyTranscript(root, id string) string {
