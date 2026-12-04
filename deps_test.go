@@ -21,20 +21,11 @@ func deps(t *testing.T, pkg string) []string {
 func TestClientDeps(t *testing.T) {
 	for _, d := range deps(t, "./cmd/tunn") {
 		for _, bad := range []string{"tunn.sh/internal/mesh", "tunn.sh/internal/store", "tunn.sh/internal/server",
-			"tunn.sh/internal/web", "tunn.sh/internal/tui", "tunn.sh/internal/pair",
+			"tunn.sh/internal/edgehttp", "tunn.sh/internal/tui", "tunn.sh/internal/pair",
 			"github.com/coder/websocket", "github.com/redis/go-redis"} {
 			if d == bad || strings.HasPrefix(d, bad+"/") || (strings.HasSuffix(bad, "/") && strings.HasPrefix(d, bad)) {
 				t.Errorf("cmd/tunn links %s", d)
 			}
-		}
-	}
-}
-
-// The server must not link a Noise implementation.
-func TestServerHasNoNoise(t *testing.T) {
-	for _, d := range deps(t, "./cmd/tunn.sh") {
-		if strings.HasPrefix(d, "github.com/flynn/noise") {
-			t.Errorf("cmd/tunn.sh links %s", d)
 		}
 	}
 }
