@@ -234,7 +234,7 @@ void main() {
           ),
         );
 
-    testWidgets('a pill chip: tabs glyph and count, 44pt hit target [N]', (
+    testWidgets('a pill chip: tabs glyph and count, 48pt hit target [N]', (
       tester,
     ) async {
       final session = _TabsController(muxer: 'herdr', tabs: _agentTabs);
@@ -244,8 +244,9 @@ void main() {
 
       final button = find.byKey(terminalTabCountButtonKey);
       final size = tester.getSize(button);
-      // The tap target is the capsule's full height and wider than it.
-      expect(size.height, 44);
+      // The tap target matches the 48pt composer capsule (enlarged in 8a4bd5b)
+      // and is wider than it.
+      expect(size.height, 48);
       expect(size.width, greaterThanOrEqualTo(44));
 
       // No keycap and no outlined square: a tinted pill with the switcher's

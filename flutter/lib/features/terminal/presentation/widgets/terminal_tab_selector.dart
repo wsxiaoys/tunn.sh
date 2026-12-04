@@ -320,14 +320,14 @@ class TerminalTabCountButton extends StatelessWidget {
               width: _composerTabSlotWidth,
               height: _composerTabSlotHeight,
               child: Padding(
-                // Centred in its own 44pt slot: the slot is 44pt tall and the
-                // chip 30pt, so a 7pt inset on all sides.
+                // Centred in its own 48pt slot: the slot is 48pt tall and the
+                // chip 34pt, so a 7pt inset on all sides.
                 padding: const EdgeInsets.symmetric(
                   horizontal: _composerTabChipInset,
                 ),
                 child: Align(
                   // Centred vertically and left-aligned at the 7pt inset, so
-                  // the chip sits concentric in its 44pt tap target.
+                  // the chip sits concentric in its 48pt tap target.
                   alignment: Alignment.centerLeft,
                   child: Stack(
                     clipBehavior: Clip.none,
