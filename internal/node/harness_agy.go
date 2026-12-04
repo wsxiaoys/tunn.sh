@@ -78,7 +78,7 @@ func resolveAntigravity(ctx context.Context, home string, p paneProc) (transcrip
 		if !fileExists(db) {
 			return nil
 		}
-		out, err := convRun(ctx, "sqlite3", "-readonly", "-json", db, agySummariesSQL)
+		out, err := convRun(ctx, "sqlite3", "-readonly", "-json", "-cmd", ".timeout 1000", db, agySummariesSQL)
 		if err != nil {
 			return nil
 		}

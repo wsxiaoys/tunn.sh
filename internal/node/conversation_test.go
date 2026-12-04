@@ -962,6 +962,51 @@ func TestFetchConversationFreshAgentSession(t *testing.T) {
 	}
 }
 
+// TestFetchConversationPendingHoldsBoundSession: when a client already holds a
+// bound session (SessionID + Cursor) and a later poll transiently resolves to
+// resolvePending (e.g. sqlite3 busy or an lsof miss while agy is blocked),
+// fetchConversation must NOT reset the client's messages to empty; it holds the
+// session and cursor while still delivering the live blocked status.
+func TestFetchConversationPendingHoldsBoundSession(t *testing.T) {
+	withHome(t, t.TempDir())
+	withRun(t, func(_ context.Context, name string, args ...string) ([]byte, error) {
+		switch {
+		case name == "herdr" && args[0] == "pane" && args[1] == "current":
+			return []byte(`{"result":{"pane":{"foreground_cwd":"/tmp"}}}`), nil
+		case name == "herdr" && args[0] == "tab":
+			return []byte(`{"result":{"tabs":[{"tab_id":"w1:t1","label":"agents","focused":true}]}}`), nil
+		case name == "herdr" && args[0] == "pane" && args[1] == "list":
+			return []byte(`{"result":{"panes":[{"pane_id":"w1:p1","tab_id":"w1:t1","focused":true,"pid":42,"status":{"state":"blocked","kind":"permission","msg":"Allow command?"}}]}}`), nil
+		}
+		return nil, os.ErrNotExist
+	})
+	withOpenFiles(t, func(context.Context, int) []string { return nil })
+	withRunConv(t, func(context.Context, string, ...string) ([]byte, error) {
+		return nil, os.ErrPermission
+	})
+	withProcs(t, []procInfo{
+		{PID: 42, PPID: 1, Exe: "/bin/sh"},
+		{PID: 50, PPID: 42, Exe: "/usr/local/bin/agy", Cwd: t.TempDir()},
+	})
+	got := fetchSession(42).fetchConversation(context.Background(), convReq{
+		TabID:     "w1:p1",
+		SessionID: "sess-1",
+		Cursor:    "1234",
+	})
+	if !got.Available || got.Reset {
+		t.Fatalf("fetch = %+v, want available with reset=false", got)
+	}
+	if got.SessionID != "sess-1" || got.Cursor != "1234" {
+		t.Fatalf("session/cursor = %q/%q, want sess-1/1234", got.SessionID, got.Cursor)
+	}
+	if got.Status == nil || got.Status.State != "blocked" {
+		t.Fatalf("status = %+v, want blocked", got.Status)
+	}
+	if len(got.Messages) != 0 {
+		t.Fatalf("messages = %+v, want empty increment", got.Messages)
+	}
+}
+
 // ── Antigravity (agy) ──────────────────────────────────────────────────────
 
 // agyFixture is the checked-in antigravity session the reader is pinned to: a

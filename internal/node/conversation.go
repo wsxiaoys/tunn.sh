@@ -189,7 +189,14 @@ func fetchConversation(ctx context.Context, t term, req convReq) convFetch {
 		case resolveFound:
 			// bound to exactly one transcript
 		case resolvePending:
-			// one agent, its transcript not written yet: stay in Chat view
+			// one agent, its transcript not written yet: stay in Chat view.
+			// When the client already holds a bound session, keep its messages
+			// and cursor intact across a transient resolution blip (e.g.
+			// SQLITE_BUSY or a momentary fd/summary miss) while still sending
+			// the live status.
+			if req.SessionID != "" {
+				return convHold(tgt, req)
+			}
 			return convEmpty(tgt, "")
 		default: // resolveAmbiguous: refuse to guess
 			return convFetch{}
@@ -198,6 +205,9 @@ func fetchConversation(ctx context.Context, t term, req convReq) convFetch {
 	msgs, model, cursor, reset, ok := readTranscript(ctx, tr, req.Cursor, req.SessionID)
 	if !ok {
 		if transcriptNotYetWritten(tr) {
+			if req.SessionID != "" && req.SessionID == tr.sessionID {
+				return convHold(tgt, req)
+			}
 			return convEmpty(tgt, tr.sessionID)
 		}
 		return convFetch{}
@@ -227,6 +237,21 @@ func convEmpty(tgt convTarget, sessionID string) convFetch {
 		SessionID: sessionID,
 		Status:    tgt.status,
 		Reset:     true,
+	}
+}
+
+// convHold keeps an already-bound conversation intact across a transient
+// resolvePending blip: Reset is false and Messages is empty, so the client
+// preserves its loaded messages and cursor while still receiving live status
+// updates (such as blocked).
+func convHold(tgt convTarget, req convReq) convFetch {
+	return convFetch{
+		Available: true,
+		TabID:     tgt.tabID,
+		Harness:   tgt.harness,
+		SessionID: req.SessionID,
+		Status:    tgt.status,
+		Cursor:    req.Cursor,
 	}
 }
 
