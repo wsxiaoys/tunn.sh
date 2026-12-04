@@ -290,8 +290,12 @@ func (m Model) footer(W int) string {
 		}
 		hints = append(hints, k.Back)
 	case modeNote:
+		enterDesc := "done"
+		if m.editing != "" {
+			enterDesc = "save"
+		}
 		hints = []key.Binding{
-			key.NewBinding(key.WithKeys("enter"), key.WithHelp("enter", "save")),
+			key.NewBinding(key.WithKeys("enter"), key.WithHelp("enter", enterDesc)),
 			key.NewBinding(key.WithKeys("esc"), key.WithHelp("esc", "cancel")),
 		}
 	case modeClosed, modeConfirmClose, modeConfirmRevoke:
