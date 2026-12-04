@@ -1,5 +1,6 @@
 import 'dart:async';
 import 'dart:ffi';
+import 'dart:isolate';
 
 import 'package:conduit/core/storage/local_kv_store.dart';
 import 'package:conduit/core/theme/theme_controller.dart';
@@ -19,6 +20,7 @@ import 'package:conduit/features/terminal/domain/ssh_session_aux.dart';
 import 'package:conduit/features/terminal/domain/ssh_terminal_repository.dart';
 import 'package:conduit/features/terminal/domain/ssh_terminal_session.dart';
 import 'package:conduit/features/terminal/domain/term_state.dart';
+import 'package:conduit/features/terminal/presentation/terminal_page.dart';
 import 'package:conduit/features/terminal/presentation/terminal_workspace_controller.dart';
 import 'package:flutter/material.dart';
 import 'package:flutter_test/flutter_test.dart';
@@ -277,9 +279,8 @@ void main() {
         ),
       );
       final controller = RoomController(repository, client);
-      final workspace = TerminalWorkspaceController(
-        NoNetworkTerminalRepository(),
-      );
+      final repo = CompletingTerminalRepository();
+      final workspace = TerminalWorkspaceController(repo);
       addTearDown(workspace.dispose);
       final watchSource = _FakeRoomWatchSource();
 
@@ -287,7 +288,7 @@ void main() {
         MaterialApp(
           home: RoomShell(
             roomController: controller,
-            terminalRepository: NoNetworkTerminalRepository(),
+            terminalRepository: repo,
             workspaceController: workspace,
             themeController: ThemeController(InMemoryThemePreferences()),
             lockController: AppLockController(AlwaysAuthenticates()),
@@ -313,7 +314,107 @@ void main() {
       tester.binding.handleAppLifecycleStateChanged(AppLifecycleState.resumed);
       await tester.pump();
       expect(watchSource.handles, hasLength(2));
-      expect(watchSource.handles[1].stopCount, 0);
+      final second = watchSource.handles[1];
+      expect(second.stopCount, 0);
+
+      // Pushing a page (TerminalPage) stops the watch.
+      await tester.tap(find.text('laptop'));
+      await settle(tester);
+      expect(find.byType(TerminalPage), findsOneWidget);
+      expect(second.stopCount, 1);
+
+      // Popping back to the Room page restarts the watch.
+      Navigator.of(tester.element(find.byType(TerminalPage))).pop();
+      await tester.pump();
+      await tester.pump(const Duration(milliseconds: 500));
+      expect(find.byType(TerminalPage), findsNothing);
+      expect(watchSource.handles, hasLength(3));
+      expect(watchSource.handles[2].stopCount, 0);
+    },
+  );
+
+  testWidgets(
+    'terminal {"error":...} on NativeRoomWatch tears down handle so refresh restarts watch',
+    (tester) async {
+      final repository = InMemoryRoomRepository(paired: true);
+      final client = FakeRoomClient(
+        info: const RoomInfo(
+          room: 'ab12',
+          self: 'meng',
+          nodes: [RoomNode(name: 'laptop', online: true)],
+        ),
+      );
+      final controller = RoomController(repository, client);
+      final workspace = TerminalWorkspaceController(
+        NoNetworkTerminalRepository(),
+      );
+      addTearDown(workspace.dispose);
+
+      final backend = _WatchOnlyBackend('{"id":"w1"}');
+      final ports = <ReceivePort>[];
+      final nativeWatch = NativeRoomWatch(
+        backend,
+        createReceivePort: () {
+          final port = ReceivePort();
+          ports.add(port);
+          return port;
+        },
+      );
+
+      await tester.pumpWidget(
+        MaterialApp(
+          home: RoomShell(
+            roomController: controller,
+            terminalRepository: NoNetworkTerminalRepository(),
+            workspaceController: workspace,
+            themeController: ThemeController(InMemoryThemePreferences()),
+            lockController: AppLockController(AlwaysAuthenticates()),
+            sftpRepository: NoNetworkSftpRepository(),
+            uploadManifestRepository: InMemoryUploadManifest(),
+            browserStorage: BrowserStorageRepository(MemoryKvStore()),
+            roomWatch: nativeWatch,
+          ),
+        ),
+      );
+      await settle(tester);
+
+      expect(backend.startCalls, 1);
+      expect(ports, hasLength(1));
+
+      // Deliver a valid snapshot, then a terminal {"error":...} line on the
+      // real ReceivePort (matching cmd/libtunn/roomapi.go's stream-end path).
+      // ReceivePort delivers on the real event loop, so flush via runAsync.
+      ports.first.sendPort.send(
+        '{"room":"ab12","self":"meng","nodes":['
+        '{"name":"laptop","online":true,"agents":['
+        '{"tab":"p1","title":"claude-fix","state":"working"}'
+        ']}]}',
+      );
+      await tester.runAsync(
+        () => Future<void>.delayed(const Duration(milliseconds: 20)),
+      );
+      await tester.pump();
+      await tester.pump();
+      expect(find.text('claude-fix'), findsOneWidget);
+
+      ports.first.sendPort.send('{"error":"unexpected EOF"}');
+      await tester.runAsync(
+        () => Future<void>.delayed(const Duration(milliseconds: 20)),
+      );
+      await tester.pump();
+      await tester.pump();
+
+      // Room stays ready and intact.
+      expect(controller.status, RoomStatus.ready);
+      expect(controller.errorMessage, isNull);
+      expect(find.text('claude-fix'), findsOneWidget);
+
+      // Because the terminal error tore down the dead handle, a manual refresh
+      // restarts a fresh watch instead of early-returning on a dead handle.
+      await controller.refresh();
+      await tester.pump();
+      expect(backend.startCalls, 2);
+      expect(ports, hasLength(2));
     },
   );
 
@@ -439,6 +540,32 @@ void main() {
         identity: identity,
       );
       expect(await handle.lines.toList(), isEmpty);
+      handle.stop();
+      expect(backend.stops, isEmpty);
+    });
+
+    test('closes ReceivePort and lines stream on terminal error notice', () async {
+      final backend = _WatchOnlyBackend('{"id":"w9"}');
+      late ReceivePort port;
+      final watch = NativeRoomWatch(
+        backend,
+        createReceivePort: () => port = ReceivePort(),
+      );
+
+      final handle = watch.start(
+        relay: const RelayConfig(),
+        identity: identity,
+      );
+      final collected = handle.lines.toList();
+
+      port.sendPort.send('{"room":"ab12","self":"meng","nodes":[]}');
+      port.sendPort.send('{"error":"EOF"}');
+
+      expect(await collected, [
+        '{"room":"ab12","self":"meng","nodes":[]}',
+        '{"error":"EOF"}',
+      ]);
+      // Subsequent stop() after local teardown is a no-op.
       handle.stop();
       expect(backend.stops, isEmpty);
     });

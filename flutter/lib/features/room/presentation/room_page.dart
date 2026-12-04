@@ -506,10 +506,17 @@ List<_ActiveAgentEntry> _activeAgents(RoomInfo room) {
       for (final agent in node.agents)
         if (agent.state != AgentState.idle) (node: node, agent: agent),
   ];
-  entries.sort(
-    (a, b) => _agentStateOrder(a.agent.state)
-        .compareTo(_agentStateOrder(b.agent.state)),
-  );
+  entries.sort((a, b) {
+    final byState = _agentStateOrder(
+      a.agent.state,
+    ).compareTo(_agentStateOrder(b.agent.state));
+    if (byState != 0) return byState;
+    final byNode = a.node.name.compareTo(b.node.name);
+    if (byNode != 0) return byNode;
+    final byTab = a.agent.tab.compareTo(b.agent.tab);
+    if (byTab != 0) return byTab;
+    return a.agent.since.compareTo(b.agent.since);
+  });
   return entries;
 }
 

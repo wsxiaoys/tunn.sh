@@ -5,6 +5,7 @@ import 'dart:isolate';
 
 import 'package:conduit/features/room/domain/room_identity.dart';
 import 'package:conduit/features/terminal/data/tunn_dial_library.dart';
+import 'package:flutter/foundation.dart';
 
 /// Matches [NativeRoomClient] and [NativeTunnDial] so the watch shares the
 /// embedded engine's pooled relay connection.
@@ -37,13 +38,20 @@ abstract interface class RoomWatchSource {
 /// Each started watch owns a [ReceivePort] whose `nativePort` is handed to the
 /// Go bridge along with `NativeApi.initializeApiDLData` (the bridge performs
 /// one-time `Dart_InitializeApiDL`). Calling [RoomWatchHandle.stop] cancels the
-/// Go goroutine and closes the port.
+/// Go goroutine and closes the port. When Go posts a terminal `{"error":"..."}`
+/// notice and exits its goroutine, the handle closes the [ReceivePort] and
+/// [RoomWatchHandle.lines] so the caller observes `onDone` and can restart.
 class NativeRoomWatch implements RoomWatchSource {
-  NativeRoomWatch(this._backend, {Pointer<Void>? dartApi})
-    : _dartApi = dartApi ?? NativeApi.initializeApiDLData;
+  NativeRoomWatch(
+    this._backend, {
+    Pointer<Void>? dartApi,
+    @visibleForTesting ReceivePort Function()? createReceivePort,
+  }) : _dartApi = dartApi ?? NativeApi.initializeApiDLData,
+       _createReceivePort = createReceivePort ?? ReceivePort.new;
 
   final TunnDialBackend _backend;
   final Pointer<Void> _dartApi;
+  final ReceivePort Function() _createReceivePort;
 
   @override
   RoomWatchHandle start({
@@ -54,7 +62,7 @@ class NativeRoomWatch implements RoomWatchSource {
     if (!relay.isValid) {
       return const _NoopRoomWatchHandle();
     }
-    final receivePort = ReceivePort();
+    final receivePort = _createReceivePort();
     final String reply;
     try {
       reply = _backend.roomWatchStart(
@@ -96,19 +104,17 @@ class NativeRoomWatch implements RoomWatchSource {
 class _NativeRoomWatchHandle implements RoomWatchHandle {
   _NativeRoomWatchHandle(this._backend, this._id, this._receivePort) {
     _controller = StreamController<String>(onCancel: stop);
-    _portSubscription = _receivePort.listen(
-      (message) {
-        if (_stopped || _controller.isClosed) return;
-        if (message is String) {
-          _controller.add(message);
-        }
-      },
-      onDone: () {
-        if (!_controller.isClosed) {
-          unawaited(_controller.close());
-        }
-      },
-    );
+    _portSubscription = _receivePort.listen((message) {
+      if (_stopped || _controller.isClosed) return;
+      if (message is! String) return;
+      _controller.add(message);
+      if (_isTerminalErrorLine(message)) {
+        // Go posts one {"error":"..."} line and exits its goroutine; it cannot
+        // close our ReceivePort, so tear down locally so the port never leaks
+        // and listeners observe onDone.
+        _closeLocal();
+      }
+    });
   }
 
   final TunnDialBackend _backend;
@@ -118,18 +124,36 @@ class _NativeRoomWatchHandle implements RoomWatchHandle {
   StreamSubscription<dynamic>? _portSubscription;
   bool _stopped = false;
 
+  static bool _isTerminalErrorLine(String line) {
+    try {
+      final decoded = jsonDecode(line);
+      if (decoded is Map) {
+        final error = decoded['error'];
+        return error is String && error.isNotEmpty;
+      }
+    } on FormatException {
+      return false;
+    }
+    return false;
+  }
+
   @override
   Stream<String> get lines => _controller.stream;
 
   @override
   void stop() {
     if (_stopped) return;
-    _stopped = true;
+    _closeLocal();
     try {
       _backend.roomWatchStop(_id);
     } catch (_) {
       // Best-effort cancellation.
     }
+  }
+
+  void _closeLocal() {
+    if (_stopped) return;
+    _stopped = true;
     unawaited(_portSubscription?.cancel());
     _portSubscription = null;
     _receivePort.close();

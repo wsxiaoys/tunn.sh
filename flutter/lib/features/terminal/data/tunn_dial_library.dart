@@ -256,7 +256,7 @@ class TunnDialLibrary implements TunnDialBackend {
     return null;
   }
 
-  /// Resolves the eight C symbols from [open]; returns null (rather than
+  /// Resolves the ten C symbols from [open]; returns null (rather than
   /// throwing) when the library cannot be loaded or a symbol is missing, so one
   /// bad candidate does not abort the search.
   static TunnDialLibrary? _openLibrary(DynamicLibrary Function() open) {

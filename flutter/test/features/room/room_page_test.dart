@@ -722,5 +722,59 @@ void main() {
       expect(openedNode?.name, 'laptop');
       expect(openedTabId, 'pane-42');
     });
+
+    testWidgets(
+      'deterministically orders same-state agents by node name then tab id',
+      (tester) async {
+        tester.view.physicalSize = const Size(800, 1400);
+        tester.view.devicePixelRatio = 1.0;
+        addTearDown(tester.view.reset);
+
+        final controller = await readyController(const [
+          RoomNode(
+            name: 'zebra',
+            online: true,
+            agents: [
+              RoomAgent(
+                tab: 'tab-2',
+                title: 'z2',
+                status: AgentStatus(state: AgentState.working),
+              ),
+              RoomAgent(
+                tab: 'tab-1',
+                title: 'z1',
+                status: AgentStatus(state: AgentState.working),
+              ),
+            ],
+          ),
+          RoomNode(
+            name: 'alpha',
+            online: true,
+            agents: [
+              RoomAgent(
+                tab: 'tab-9',
+                title: 'a9',
+                status: AgentStatus(state: AgentState.working),
+              ),
+            ],
+          ),
+        ]);
+
+        await tester.pumpWidget(wrap(controller));
+        await tester.pumpAndSettle();
+
+        final a9Y = tester
+            .getTopLeft(find.byKey(const ValueKey('room-agent-row:alpha:tab-9')))
+            .dy;
+        final z1Y = tester
+            .getTopLeft(find.byKey(const ValueKey('room-agent-row:zebra:tab-1')))
+            .dy;
+        final z2Y = tester
+            .getTopLeft(find.byKey(const ValueKey('room-agent-row:zebra:tab-2')))
+            .dy;
+        expect(a9Y, lessThan(z1Y));
+        expect(z1Y, lessThan(z2Y));
+      },
+    );
   });
 }
