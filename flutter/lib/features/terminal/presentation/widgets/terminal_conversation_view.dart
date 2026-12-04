@@ -33,7 +33,7 @@ const conversationComposerNoteKey = Key('conversationComposerNote');
 /// The whole composer bar: the status line and the capsule under it.
 const conversationComposerKey = Key('conversationComposer');
 
-/// The composer's capsule: the `[N]` slot, the message field and send.
+/// The composer's capsule: the message field and send.
 const conversationComposerCapsuleKey = Key('conversationComposerCapsule');
 
 /// One message's bubble.
