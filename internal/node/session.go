@@ -512,17 +512,13 @@ func (s *session) tabAction(action, id, workspace, harness string) error {
 	// app's tabs (and the Chat view keyed to them) move with the pick instead
 	// of following herdr's own focus. A new or closed pane drops the pick and
 	// lets herdr's focus lead again.
-	if programName(s.srv.shell) == "herdr" {
-		switch {
-		case action == "select" && id != "" && herdrUnitTab(ctx, id) != "":
-			s.mu.Lock()
-			s.herdrUnit = id
-			s.mu.Unlock()
-		case action == "new" || action == "close":
-			s.mu.Lock()
-			s.herdrUnit = ""
-			s.mu.Unlock()
-		}
+	s.mu.Lock()
+	cur := s.herdrUnit
+	s.mu.Unlock()
+	if next := herdrPick(ctx, s.srv.shell, action, id, cur); next != cur {
+		s.mu.Lock()
+		s.herdrUnit = next
+		s.mu.Unlock()
 	}
 	return muxerTabAction(ctx, s.term(), action, id, workspace, harness)
 }

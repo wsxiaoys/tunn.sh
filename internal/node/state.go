@@ -65,10 +65,10 @@ type Tab struct {
 }
 
 // TermState is one terminal's snapshot, shared verbatim by both control
-// channels (the `tunn.ctrl:0` "state" request and webproto's FrameState): the
-// focused folder, the machine's status sample, the muxer's name, its agent
-// status, and its tabs. Cwd, Muxer, Harness, Status and Tabs are omitted when
-// there is nothing to say.
+// doors (SSH's `tunn.ctrl:0` and webproto's FrameCtrl): the focused folder,
+// the machine's status sample, the muxer's name, its agent status, and its
+// tabs. Cwd, Muxer, Harness, Status and Tabs are omitted when there is nothing
+// to say.
 type TermState struct {
 	Cwd    string       `json:"cwd,omitempty"`
 	Stats  sysStats     `json:"stats"`
@@ -80,8 +80,7 @@ type TermState struct {
 	Tabs    []Tab  `json:"tabs,omitempty"`
 }
 
-// tabRequest is one tab action as it arrives: over `tunn.ctrl:0` in the "tab"
-// request, and over webproto in a FrameTabAction payload.
+// tabRequest is one tab action as it arrives in the ctrl "tab" request.
 //
 // Harness names the coding agent a "new" tab should launch ("claude",
 // "codex", "opencode", "pi", "antigravity"); empty means a plain shell,
@@ -92,6 +91,26 @@ type tabRequest struct {
 	ID        string `json:"id"`
 	Workspace string `json:"workspace"`
 	Harness   string `json:"harness,omitempty"`
+}
+
+// herdrUnitTabHook is swapped in tests to exercise herdr pick bookkeeping
+// without a live herdr binary.
+var herdrUnitTabHook = herdrUnitTab
+
+// herdrPick returns the herdr unit a tab action leaves picked: the picked id on
+// a real select, "" on new/close, and the unchanged unit otherwise.
+func herdrPick(ctx context.Context, shell, action, id, unit string) string {
+	if programName(shell) != "herdr" {
+		return unit
+	}
+	switch {
+	case action == "select" && id != "" && herdrUnitTabHook(ctx, id) != "":
+		return id
+	case action == "new" || action == "close":
+		return ""
+	default:
+		return unit
+	}
 }
 
 // termState samples one terminal for a client's poll. The folder comes from

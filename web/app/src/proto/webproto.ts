@@ -100,17 +100,9 @@ export const FrameExecExit = 19;
 export const FrameExecCancel = 20;
 /** Sent first instead of FrameOpen: the stream carries a nested yamux session in FrameData both ways. Spike (proto/yamux-js). */
 export const FrameMux = 21;
-/**
- * Ask a terminal for its whole state; the node answers with a UTF-8 TermState
- * JSON object. Replaces the retired cwd (13) / stats (15) pair. Old nodes stay
- * silent.
- */
-export const FrameState = 22;
-/**
- * Drive the terminal's muxer tabs: UTF-8 JSON {action: "select" | "new" | "close", id?, workspace?}.
- * The node answers with one FrameState carrying the updated TermState.
- */
-export const FrameTabAction = 23;
+// 22, 23: retired per-op state / tab-action frames; do not reuse.
+/** Sent first instead of FrameOpen: the stream carries the JSON-lines ctrl protocol in FrameData both ways. Old nodes close it. */
+export const FrameCtrl = 24;
 
 /** OSC 7501 agent status: what a coding agent in a tab is doing. */
 export interface AgentStatus {
@@ -140,7 +132,7 @@ export interface TermTab {
   harness?: string;
 }
 
-/** A terminal's state, as FrameState carries it. */
+/** A terminal's state, as returned by the ctrl "state" op. */
 export interface TermState {
   /** The focused tab's folder, "" / absent when unknown. */
   cwd?: string;

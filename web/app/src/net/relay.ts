@@ -2,6 +2,7 @@
 // state) and one logical stream to a node (a terminal, files, or exec) over
 // the page's shared nested-yamux session (net/mux).
 import type { Device } from "../crypto/device";
+import { CtrlClient, type TabAction } from "./ctrl";
 import type { Mux, MuxStream } from "./mux";
 import { hello, parse, send } from "./ws";
 import {
@@ -24,7 +25,6 @@ import {
   FrameOpen,
   FrameResize,
   FrameSFTP,
-  FrameState,
   MAX_DATA,
   type Msg,
   PATH_CONTROL,
@@ -119,10 +119,10 @@ const enc = new TextEncoder();
  */
 export class TermSession {
   private stream?: MuxStream;
+  private ctrl?: CtrlClient;
+  private ctrlReady?: Promise<CtrlClient | null>;
   private closed = false;
   private ended = false;
-  /** One in-flight request per frame type: callers share it, so a poll and the panel cannot race. */
-  private req = new Map<number, { p: Promise<Uint8Array | null>; resolve: (v: Uint8Array | null) => void; timer: number }>();
 
   constructor(
     mux: Mux,
@@ -146,8 +146,27 @@ export class TermSession {
     stream.onClose = () => this.end();
     if (typeof this.open === "string") this.frame(this.open === "sftp" ? FrameSFTP : FrameExecMux, EMPTY);
     else if ("exec" in this.open) this.frame(FrameExec, enc.encode(this.open.exec));
-    else this.frame(FrameOpen, encodeSize(this.open));
+    else {
+      this.frame(FrameOpen, encodeSize(this.open));
+      this.ctrlReady = this.openCtrl(mux);
+    }
     this.h.onReady?.();
+  }
+
+  private async openCtrl(mux: Mux): Promise<CtrlClient | null> {
+    let stream: MuxStream;
+    try {
+      stream = await mux.lease();
+    } catch {
+      return null;
+    }
+    if (this.closed) {
+      stream.close();
+      return null;
+    }
+    const ctrl = new CtrlClient(stream);
+    this.ctrl = ctrl;
+    return ctrl;
   }
 
   private onFrame(type: number, p: Uint8Array) {
@@ -168,9 +187,6 @@ export class TermSession {
       case FrameExecExit:
         this.h.onExecExit?.(p);
         break;
-      case FrameState:
-        this.answer(FrameState, p);
-        break;
     }
   }
 
@@ -189,46 +205,26 @@ export class TermSession {
     if (this.ended) return;
     this.ended = true;
     this.closed = true;
-    this.cleanup();
+    this.ctrl?.close();
+    this.ctrl = undefined;
+    this.ctrlReady = undefined;
     this.stream?.close();
     this.h.onClose?.();
   }
 
-  private cleanup() {
-    for (const t of [...this.req.keys()]) this.answer(t, null);
-  }
-
-  /** Asks the node for one frame's reply; null on timeout or an old node. */
-  private ask(type: number, ms: number): Promise<Uint8Array | null> {
-    if (!this.stream) return Promise.resolve(null);
-    const cur = this.req.get(type);
-    if (cur) return cur.p;
-    let resolve!: (v: Uint8Array | null) => void;
-    const p = new Promise<Uint8Array | null>((r) => (resolve = r));
-    const timer = window.setTimeout(() => this.answer(type, null), ms);
-    this.req.set(type, { p, resolve, timer });
-    this.frame(type, EMPTY);
-    return p;
-  }
-
-  private answer(type: number, payload: Uint8Array | null) {
-    const cur = this.req.get(type);
-    if (!cur) return;
-    this.req.delete(type);
-    window.clearTimeout(cur.timer);
-    cur.resolve(payload);
-  }
-
   /** The node's TermState snapshot (cwd + stats + muxer + tabs); null when the node is old or busy. */
-  state(): Promise<TermState | null> {
-    return this.ask(FrameState, 8000).then((p) => {
-      if (!p || p.length === 0) return null;
-      try {
-        return JSON.parse(new TextDecoder().decode(p)) as TermState;
-      } catch {
-        return null;
-      }
-    });
+  async state(): Promise<TermState | null> {
+    const ctrl = this.ctrl ?? (this.ctrlReady ? await this.ctrlReady : null);
+    return ctrl ? ctrl.state() : null;
+  }
+
+  /** Drives a muxer tab action over the ctrl stream and returns the updated TermState, or null. */
+  async tabAction(
+    action: TabAction,
+    opts?: { id?: string; workspace?: string; harness?: string },
+  ): Promise<TermState | null> {
+    const ctrl = this.ctrl ?? (this.ctrlReady ? await this.ctrlReady : null);
+    return ctrl ? ctrl.tabAction(action, opts) : null;
   }
 
   /** The folder the node says this terminal is in; "" when it cannot say (an old node stays silent). */

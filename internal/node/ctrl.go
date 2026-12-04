@@ -6,9 +6,8 @@ import (
 	"context"
 	"encoding/json"
 	"errors"
+	"io"
 	"sync"
-
-	"golang.org/x/crypto/ssh"
 )
 
 // connState is one inner SSH connection's shared state. It names the
@@ -78,16 +77,24 @@ func (c *connState) conversation(ctx context.Context, req convReq) any {
 	return s.conversation(ctx, req)
 }
 
+// ctrlProvider is the terminal backing a JSON-lines control stream: either an
+// SSH connection's connState or a web session's webCtrl.
+type ctrlProvider interface {
+	state() TermState
+	tabAction(action, id, workspace, harness string) error
+	conversation(ctx context.Context, req convReq) any
+}
+
 // ctrlMaxLine bounds one control request line (64 KiB).
 const ctrlMaxLine = 64 * 1024
 
-// serveCtrl runs the JSON-lines control protocol on an accepted channel: one
+// serveCtrl runs the JSON-lines control protocol on an accepted stream: one
 // request object per line, one response object per line, until the caller
-// closes the channel or a write fails. A malformed line or unknown op is
+// closes the stream or a write fails. A malformed line or unknown op is
 // answered with an error and does not end the stream.
-func (c *connState) serveCtrl(ch ssh.Channel) {
-	defer ch.Close()
-	sc := bufio.NewScanner(ch)
+func serveCtrl(rw io.ReadWriteCloser, p ctrlProvider) {
+	defer rw.Close()
+	sc := bufio.NewScanner(rw)
 	sc.Buffer(make([]byte, 0, ctrlMaxLine), ctrlMaxLine)
 	for sc.Scan() {
 		line := bytes.TrimSpace(sc.Bytes())
@@ -106,31 +113,31 @@ func (c *connState) serveCtrl(ch ssh.Channel) {
 			Text      string `json:"text"`
 		}
 		if err := json.Unmarshal(line, &req); err != nil {
-			if !writeCtrl(ch, map[string]string{"error": "bad request"}) {
+			if !writeCtrl(rw, map[string]string{"error": "bad request"}) {
 				return
 			}
 			continue
 		}
 		switch req.Op {
 		case "state":
-			if !writeCtrl(ch, c.state()) {
+			if !writeCtrl(rw, p.state()) {
 				return
 			}
 		case "tab":
 			// A failed action answers with the error; a good one answers with
 			// the state the client can redraw from.
-			if err := c.tabAction(req.Action, req.ID, req.Workspace, req.Harness); err != nil {
-				if !writeCtrl(ch, map[string]string{"error": err.Error()}) {
+			if err := p.tabAction(req.Action, req.ID, req.Workspace, req.Harness); err != nil {
+				if !writeCtrl(rw, map[string]string{"error": err.Error()}) {
 					return
 				}
 				continue
 			}
-			if !writeCtrl(ch, c.state()) {
+			if !writeCtrl(rw, p.state()) {
 				return
 			}
 		case "conversation":
 			ctx, cancel := context.WithTimeout(context.Background(), stateTimeout)
-			resp := c.conversation(ctx, convReq{
+			resp := p.conversation(ctx, convReq{
 				Action:    req.Action,
 				TabID:     req.TabID,
 				Cursor:    req.Cursor,
@@ -138,11 +145,11 @@ func (c *connState) serveCtrl(ch ssh.Channel) {
 				Text:      req.Text,
 			})
 			cancel()
-			if !writeCtrl(ch, resp) {
+			if !writeCtrl(rw, resp) {
 				return
 			}
 		default:
-			if !writeCtrl(ch, map[string]string{"error": "unknown op"}) {
+			if !writeCtrl(rw, map[string]string{"error": "unknown op"}) {
 				return
 			}
 		}
@@ -151,12 +158,12 @@ func (c *connState) serveCtrl(ch ssh.Channel) {
 
 // writeCtrl writes one JSON object plus a newline; false on marshal or write
 // error, so the caller stops serving.
-func writeCtrl(ch ssh.Channel, v any) bool {
+func writeCtrl(w io.Writer, v any) bool {
 	b, err := json.Marshal(v)
 	if err != nil {
 		return false
 	}
 	b = append(b, '\n')
-	_, err = ch.Write(b)
+	_, err = w.Write(b)
 	return err == nil
 }
