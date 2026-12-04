@@ -643,3 +643,82 @@ func TestRoomWatchCleanServerCloseReturnsEOF(t *testing.T) {
 		t.Fatalf("RoomWatch err = %v, want io.ErrUnexpectedEOF", err)
 	}
 }
+
+// TestRoomWatchCancelDuringSessionSetup verifies that cancelling ctx while
+// NewSession is blocked waiting for a channel-open reply (e.g. a half-open
+// pooled connection) interrupts RoomWatch immediately instead of lingering for
+// the transport timeout.
+func TestRoomWatchCancelDuringSessionSetup(t *testing.T) {
+	hostSigner := testSigner(t)
+	ln, err := net.Listen("tcp", "127.0.0.1:0")
+	if err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(func() { ln.Close() })
+
+	srvCfg := &ssh.ServerConfig{NoClientAuth: true}
+	srvCfg.AddHostKey(hostSigner)
+
+	go func() {
+		for {
+			c, err := ln.Accept()
+			if err != nil {
+				return
+			}
+			go func(c net.Conn) {
+				defer c.Close()
+				sc, chans, reqs, err := ssh.NewServerConn(c, srvCfg)
+				if err != nil {
+					return
+				}
+				defer sc.Close()
+				go ssh.DiscardRequests(reqs)
+				// Deliberately never Accept/Reject incoming channels so the
+				// client's NewSession blocks until the connection is closed.
+				for range chans {
+				}
+			}(c)
+		}
+	}()
+
+	pool := &RelayPool{}
+	t.Cleanup(pool.Reset)
+
+	cfg := RelayClientConfig{
+		Relay:   ln.Addr().String(),
+		User:    "tunn",
+		Signer:  testSigner(t),
+		HostKey: ssh.FixedHostKey(hostSigner.PublicKey()),
+		Pool:    pool,
+	}
+
+	ctx, cancel := context.WithCancel(context.Background())
+	defer cancel()
+
+	done := make(chan error, 1)
+	go func() {
+		done <- RoomWatch(ctx, cfg, nil)
+	}()
+
+	// Wait until the pooled SSH connection exists, proving dialRelayClient
+	// finished and RoomWatch has reached NewSession.
+	key := relayPoolKey(cfg)
+	deadline := time.Now().Add(2 * time.Second)
+	for pool.cached(key) == nil {
+		if time.Now().After(deadline) {
+			t.Fatal("timed out waiting for pooled connection")
+		}
+		time.Sleep(5 * time.Millisecond)
+	}
+
+	cancel()
+
+	select {
+	case err := <-done:
+		if !errors.Is(err, context.Canceled) {
+			t.Fatalf("RoomWatch err = %v, want context.Canceled", err)
+		}
+	case <-time.After(2 * time.Second):
+		t.Fatal("RoomWatch did not return promptly after ctx cancel during NewSession")
+	}
+}

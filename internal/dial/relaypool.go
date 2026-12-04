@@ -362,8 +362,21 @@ func RoomWatch(ctx context.Context, cfg RelayClientConfig, onLine func(line []by
 		}
 		rc.acquireWatch()
 		defer rc.releaseWatch()
+
+		// Arm the cancellation BEFORE the blocking session setup: NewSession sends a
+		// channel-open and waits for the relay's reply, which on a half-open pooled
+		// connection blocks until the transport timeout. Closing the pooled client
+		// releases that blocked open, so a stop issued while the connection is
+		// half-open ends the watch at once instead of lingering. Disarm it as soon as
+		// the session exists so a later cancel (while streaming) closes only the
+		// session, not the shared connection.
+		stopOpen := context.AfterFunc(ctx, func() { rc.close() })
 		sess, err := rc.client.NewSession()
+		stopOpen()
 		if err != nil {
+			if ctx.Err() != nil {
+				return false, ctx.Err()
+			}
 			return false, err
 		}
 		defer sess.Close()
