@@ -1,38 +1,58 @@
-// Package web is the relay's HTTP handler: it serves the SSH-over-:443
-// WebSocket fallback (authenticated root upgrades spliced to the local SSH
-// service), GET /healthz (with the edge's region header), and the static apex
-// landing page for tunn.sh.
+// Package web is relay.tunn.sh: the host side of the tunn.sh server. It serves
+// the SSH-over-:443 fallback, GET /healthz, the apex landing page for tunn.sh,
+// and the control WebSocket (/v1/control): a paired app signs in with its
+// Ed25519 key, pairs through a link, and reads the room's state live.
 //
-// This package must not import a Noise implementation (deps_test.go).
+// The browser page the package was named for is gone (web/app and the web
+// terminal path are deleted); what remains is the app's control channel and the
+// :443 SSH service. There are no cookies; the Origin header is checked against
+// an allowlist.
+//
+// This package must not import a Noise implementation: the relay can't
+// decrypt terminals even by mistake (deps_test.go).
 package web
 
 import (
+	"context"
+	"crypto/ed25519"
+	"crypto/rand"
 	"encoding/base64"
+	"errors"
 	"io"
 	"log"
 	"net"
 	"net/http"
+	"slices"
 	"strconv"
 	"strings"
 	"sync"
 	"time"
 
 	"github.com/coder/websocket"
+	"github.com/coder/websocket/wsjson"
 	gossh "golang.org/x/crypto/ssh"
 
 	"tunn.sh/internal/mesh"
+	"tunn.sh/internal/pair"
 	"tunn.sh/internal/proto"
+	"tunn.sh/internal/relayproto"
 	"tunn.sh/internal/store"
 	"tunn.sh/web/site"
 )
 
-// Config configures the relay HTTP server.
+// Config configures the relay.
 type Config struct {
-	Mesh *mesh.Mesh
+	Mesh    *mesh.Mesh
+	Pair    *pair.Registry
+	Origins []string // allowed page origins, e.g. "https://app.tunn.sh"; "*" allows any (dev only)
+	Jump    string   // `ssh -J` host shown in the room view
 	// EdgeRegion is this edge's region (--edge-region); set as the
 	// proto.RegionHeader on GET /healthz so a client can tell which edge
 	// anycast landed it on ("" = no header).
 	EdgeRegion string
+	// IPHeader names a header holding the client IP set by a trusted proxy
+	// (e.g. "X-Real-IP"); empty uses the TCP peer address.
+	IPHeader string
 	// SSHAddr is the local SSH service an authenticated root upgrade dials
 	// (M-ssh-443), e.g. "127.0.0.1:2222"; empty disables the :443 SSH path.
 	SSHAddr string
@@ -41,19 +61,19 @@ type Config struct {
 
 // Server is the relay's HTTP handler.
 type Server struct {
-	cfg Config
+	cfg     Config
+	limiter *limiter
 }
 
-// New returns the relay HTTP server.
+// New returns the relay.
 func New(cfg Config) *Server {
 	if cfg.Log == nil {
 		cfg.Log = log.Default()
 	}
-	return &Server{cfg: cfg}
+	return &Server{cfg: cfg, limiter: newLimiter(10, time.Minute)}
 }
 
-// Handler serves /healthz and the root handler (SSH-over-:443 upgrades and the
-// apex landing page).
+// Handler serves /healthz, the WebSocket endpoints and the root page.
 func (s *Server) Handler() http.Handler {
 	mux := http.NewServeMux()
 	mux.HandleFunc("GET /healthz", func(w http.ResponseWriter, _ *http.Request) {
@@ -62,14 +82,14 @@ func (s *Server) Handler() http.Handler {
 		}
 		_, _ = w.Write([]byte("ok\n"))
 	})
+	mux.HandleFunc("GET "+relayproto.PathControl, s.control)
 	mux.HandleFunc("GET /{$}", s.root)
 	return mux
 }
 
 // root serves the console root. An authenticated WebSocket upgrade is spliced
 // to the room's SSH service (M-ssh-443); anything else is an ordinary GET /
-// — the landing page (or the relay's plain-text response) with 200, never an
-// upgrade.
+// — the landing page (or the relay's pointer) with 200, never an upgrade.
 func (s *Server) root(w http.ResponseWriter, r *http.Request) {
 	if s.cfg.SSHAddr != "" && isWebSocketUpgrade(r) && s.verifyUpgradeAuth(r) {
 		s.serveSSH(w, r)
@@ -83,7 +103,8 @@ func (s *Server) root(w http.ResponseWriter, r *http.Request) {
 	_, _ = w.Write([]byte("relay.tunn.sh — open https://tunn.sh\n"))
 }
 
-// siteHost is the apex: its root is the landing page.
+// siteHost is the apex: its root is the landing page, every other
+// host's root is the relay's pointer to the app.
 const siteHost = "tunn.sh"
 
 // siteCSP allows the page's one inline stylesheet and nothing else: no
@@ -109,6 +130,277 @@ func serveSite(w http.ResponseWriter) {
 	_, _ = w.Write(site.HTML)
 }
 
+func (s *Server) originAllowed(o string) bool {
+	return o != "" && (slices.Contains(s.cfg.Origins, o) || slices.Contains(s.cfg.Origins, "*"))
+}
+
+func (s *Server) clientIP(r *http.Request) string {
+	if s.cfg.IPHeader != "" {
+		if ip := strings.TrimSpace(r.Header.Get(s.cfg.IPHeader)); ip != "" {
+			return ip
+		}
+	}
+	host, _, err := net.SplitHostPort(r.RemoteAddr)
+	if err != nil {
+		return r.RemoteAddr
+	}
+	return host
+}
+
+// accept upgrades after checking Origin (no cookies here, but a page on
+// another site must not drive a device's relay socket either).
+func (s *Server) accept(w http.ResponseWriter, r *http.Request) (*websocket.Conn, string, bool) {
+	origin := r.Header.Get("Origin")
+	if !s.originAllowed(origin) {
+		http.Error(w, "origin not allowed", http.StatusForbidden)
+		return nil, "", false
+	}
+	c, err := websocket.Accept(w, r, &websocket.AcceptOptions{InsecureSkipVerify: true}) // origin checked above
+	if err != nil {
+		return nil, "", false
+	}
+	c.SetReadLimit(64 << 10)
+	return c, origin, true
+}
+
+// fail sends a final error message and closes the socket.
+func fail(ctx context.Context, c *websocket.Conn, code string, err error) {
+	wctx, cancel := context.WithTimeout(ctx, 2*time.Second)
+	defer cancel()
+	_ = wsjson.Write(wctx, c, relayproto.Msg{Type: relayproto.TypeError, Code: code, Error: err.Error()})
+	_ = c.Close(websocket.StatusPolicyViolation, code)
+}
+
+// errSignIn carries the code to send to the device.
+type errSignIn struct {
+	code string
+	err  error
+}
+
+func (e *errSignIn) Error() string { return e.err.Error() }
+
+// signIn runs the challenge: the device signs
+// SignInMessage(nonce, origin) with its key. With a pairing token and
+// pairing (the control socket), an unknown key waits for the room's
+// approval in the TUI; the socket then reads nothing more, and the returned
+// ctx ends when the device goes away.
+func (s *Server) signIn(ctx context.Context, c *websocket.Conn, r *http.Request, origin string, pairing bool) (context.Context, store.Room, store.Member, error) {
+	room, mem, err := s.signIn1(&ctx, c, r, origin, pairing)
+	return ctx, room, mem, err
+}
+
+func (s *Server) signIn1(pctx *context.Context, c *websocket.Conn, r *http.Request, origin string, allowPair bool) (store.Room, store.Member, error) {
+	ctx := *pctx
+	nonce := make([]byte, relayproto.NonceSize)
+	if _, err := rand.Read(nonce); err != nil {
+		return store.Room{}, store.Member{}, err
+	}
+	if err := wsjson.Write(ctx, c, relayproto.Msg{Type: relayproto.TypeChallenge, Nonce: nonce}); err != nil {
+		return store.Room{}, store.Member{}, err
+	}
+	hctx, cancel := context.WithTimeout(ctx, 30*time.Second)
+	defer cancel()
+	var hello relayproto.Msg
+	if err := wsjson.Read(hctx, c, &hello); err != nil {
+		return store.Room{}, store.Member{}, err
+	}
+	if allowPair {
+		// Nothing more is read on the control socket: keep reading in the
+		// background for pings and the close (pairing may wait minutes).
+		ctx = c.CloseRead(ctx)
+		*pctx = ctx
+	}
+	denied := func(msg string) error { return &errSignIn{relayproto.CodeDenied, errors.New(msg)} }
+	if hello.Type != relayproto.TypeHello {
+		return store.Room{}, store.Member{}, &errSignIn{relayproto.CodeBad, errors.New("expected hello")}
+	}
+	key, pub, err := parseDeviceKey(hello.Key)
+	if err != nil {
+		return store.Room{}, store.Member{}, denied(err.Error())
+	}
+	if !ed25519.Verify(pub, relayproto.SignInMessage(nonce, origin, r.Host), hello.Sig) {
+		return store.Room{}, store.Member{}, denied("bad sign-in signature")
+	}
+
+	room, mem, ok, err := s.cfg.Mesh.Store.Lookup(key)
+	if err != nil {
+		return store.Room{}, store.Member{}, s.unavailable(err)
+	}
+	if ok {
+		if mem.Kind != store.KindApp {
+			return store.Room{}, store.Member{}, denied("this key is not an app in this room")
+		}
+		return room, mem, nil
+	}
+	if hello.Token == "" || !allowPair {
+		return store.Room{}, store.Member{}, denied("this app is not paired with a room; open a pairing link from the TUI")
+	}
+
+	// Pairing: wait for the TUI.
+	if !s.limiter.allow(s.clientIP(r)) {
+		return store.Room{}, store.Member{}, &errSignIn{relayproto.CodeLimited, errors.New("too many pairing attempts; try again in a minute")}
+	}
+	fp := fingerprint(key)
+	claim := pair.Claim{Kind: pair.KindDevice, Key: key, Fingerprint: fp, Label: cleanLabel(hello.Label)}
+	roomID, _, err := s.cfg.Pair.Claim(ctx, hello.Token, claim, func(string) {
+		_ = wsjson.Write(ctx, c, relayproto.Msg{Type: relayproto.TypePending, Fingerprint: fp})
+	})
+	if err != nil {
+		return store.Room{}, store.Member{}, &errSignIn{relayproto.CodePairing, err}
+	}
+	room, mem, ok, err = s.cfg.Mesh.Store.Lookup(key)
+	if err != nil {
+		return store.Room{}, store.Member{}, s.unavailable(err)
+	}
+	if !ok || room.ID != roomID || mem.Kind != store.KindApp {
+		return store.Room{}, store.Member{}, &errSignIn{relayproto.CodePairing, errors.New("pairing failed")}
+	}
+	s.cfg.Log.Printf("web: room %s paired app %s (%s)", room.ID, mem.Name, fp)
+	return room, mem, nil
+}
+
+// parseDeviceKey accepts an ssh-ed25519 authorized key.
+func parseDeviceKey(line string) (string, ed25519.PublicKey, error) {
+	pk, _, _, _, err := gossh.ParseAuthorizedKey([]byte(line))
+	if err != nil {
+		return "", nil, errors.New("bad device key")
+	}
+	cpk, ok := pk.(gossh.CryptoPublicKey)
+	if !ok {
+		return "", nil, errors.New("device keys must be ssh-ed25519")
+	}
+	pub, ok := cpk.CryptoPublicKey().(ed25519.PublicKey)
+	if !ok {
+		return "", nil, errors.New("device keys must be ssh-ed25519")
+	}
+	return store.KeyString(pk), pub, nil
+}
+
+func fingerprint(key string) string {
+	pk, _, _, _, err := gossh.ParseAuthorizedKey([]byte(key))
+	if err != nil {
+		return ""
+	}
+	return gossh.FingerprintSHA256(pk)
+}
+
+// cleanLabel keeps a short, printable device label.
+func cleanLabel(s string) string {
+	s = store.NormalizeName(s)
+	if s == "" {
+		return "device"
+	}
+	return s
+}
+
+// unavailable logs a store read failure and is the sign-in error the
+// device is told: retryable, and no answer about its key.
+func (s *Server) unavailable(err error) error {
+	s.cfg.Log.Printf("web: %v", err)
+	return &errSignIn{relayproto.CodeUnavailable, store.ErrUnavailable}
+}
+
+func signInFailure(ctx context.Context, c *websocket.Conn, err error) {
+	var e *errSignIn
+	if errors.As(err, &e) {
+		fail(ctx, c, e.code, e.err)
+		return
+	}
+	_ = c.Close(websocket.StatusPolicyViolation, "sign-in failed")
+}
+
+// ── control socket: room state ──────────────────────────────────────────────
+
+func (s *Server) control(w http.ResponseWriter, r *http.Request) {
+	c, origin, ok := s.accept(w, r)
+	if !ok {
+		return
+	}
+	defer c.CloseNow()
+	ctx := r.Context()
+
+	ctx, room, mem, err := s.signIn(ctx, c, r, origin, true)
+	if err != nil {
+		signInFailure(ctx, c, err)
+		return
+	}
+	ctx, cancel := context.WithCancel(ctx)
+	defer cancel()
+	detach := s.cfg.Mesh.AttachDevice(mem.Key, cancel)
+	defer detach()
+
+	if err := wsjson.Write(ctx, c, relayproto.Msg{Type: relayproto.TypeWelcome, Room: room.ID, Name: mem.Name}); err != nil {
+		return
+	}
+	var last []byte
+	for {
+		changed := s.cfg.Mesh.Watch()
+		room, cur, ok, err := s.cfg.Mesh.Store.Lookup(mem.Key)
+		if err != nil {
+			// An outage is not a removal: close without claiming one.
+			s.cfg.Log.Printf("web: %v", err)
+			fail(context.Background(), c, relayproto.CodeUnavailable, store.ErrUnavailable)
+			return
+		}
+		if !ok || cur.Kind != store.KindApp {
+			fail(context.Background(), c, relayproto.CodeRevoked, errors.New("this device was removed from the room"))
+			return
+		}
+		snap := RoomView(room, cur, s.cfg.Mesh.Online(room.ID), s.cfg.Jump)
+		snap.Gen = 0
+		b, _ := jsonMarshal(snap)
+		if string(b) != string(last) {
+			last = b
+			snap.Gen = s.cfg.Mesh.Generation()
+			if err := wsjson.Write(ctx, c, snap); err != nil {
+				return
+			}
+		}
+		select {
+		case <-changed:
+			// Coalesce bursts (a node connecting bumps several times).
+			select {
+			case <-time.After(50 * time.Millisecond):
+			case <-ctx.Done():
+				return
+			}
+		case <-ctx.Done():
+			if errors.Is(context.Cause(ctx), context.Canceled) {
+				if _, _, still, err := s.cfg.Mesh.Store.Lookup(mem.Key); err == nil && !still {
+					fail(context.Background(), c, relayproto.CodeRevoked, errors.New("this device was removed from the room"))
+				}
+			}
+			return
+		case <-time.After(30 * time.Second):
+			if err := c.Ping(ctx); err != nil {
+				return
+			}
+		}
+	}
+}
+
+// RoomView is the room snapshot a member sees: the nodes it can
+// reach, filtered like `info`, metadata only.
+func RoomView(room store.Room, me store.Member, online []mesh.NodeInfo, jump string) relayproto.Msg {
+	on := map[string]mesh.NodeInfo{}
+	for _, n := range online {
+		on[n.Key] = n
+	}
+	msg := relayproto.Msg{Type: relayproto.TypeRoom, Room: room.ID, Me: &relayproto.Me{Name: me.Name}, Jump: jump,
+		Nodes: []relayproto.Node{}}
+	for _, m := range mesh.Reachable(room, me) {
+		n := relayproto.Node{Name: m.Name}
+		if info, ok := on[m.Key]; ok {
+			n.Online = true
+			n.Platform, n.Shell, n.HostKey = info.Platform, info.Shell, info.HostKey
+			n.Streams = append([]string(nil), info.Kinds...)
+			n.Uploads = info.Uploads
+		}
+		msg.Nodes = append(msg.Nodes, n)
+	}
+	return msg
+}
+
 // ── SSH on :443 (M-ssh-443) ─────────────────────────────────────────────────
 
 // sshAuthHeader carries the upgrade credential:
@@ -125,8 +417,12 @@ func sshAuthMessage(r *http.Request, ts string) string {
 	return "tunn.sh-ssh-443\n" + r.Method + "\n" + r.URL.Path + "\n" + r.Host + "\n" + ts
 }
 
-// upgradeToken is the root upgrade's credential: the X-Tunn-Auth header, or
-// the first Sec-WebSocket-Protocol token.
+// verifyUpgradeAuth checks the signed upgrade header: a fresh signature by a
+// key the relay already knows for a room and that is not a paired app. It runs
+// before websocket.Accept(), so an unauthenticated request never starts SSH.
+// upgradeToken is the root upgrade's credential: the X-Tunn-Auth header, or —
+// since a browser cannot set arbitrary headers on a WebSocket, only offer
+// subprotocols — the first Sec-WebSocket-Protocol token.
 func upgradeToken(r *http.Request) string {
 	if tok := r.Header.Get(sshAuthHeader); tok != "" {
 		return tok
@@ -137,9 +433,6 @@ func upgradeToken(r *http.Request) string {
 	return ""
 }
 
-// verifyUpgradeAuth checks the signed upgrade header: a fresh signature by a
-// key the relay already knows for a room and that is not a paired app. It runs
-// before websocket.Accept(), so an unauthenticated request never starts SSH.
 func (s *Server) verifyUpgradeAuth(r *http.Request) bool {
 	pubB64, rest, ok := strings.Cut(upgradeToken(r), ".")
 	if !ok {
@@ -204,6 +497,8 @@ func (s *Server) serveSSH(w http.ResponseWriter, r *http.Request) {
 	// No Origin check: the caller authenticated with the signed credential
 	// checked above.
 	opts := &websocket.AcceptOptions{InsecureSkipVerify: true}
+	// A browser fails the connection when it offered a subprotocol and the
+	// server selects none, so echo the credential we accepted.
 	if p := r.Header.Get("Sec-WebSocket-Protocol"); p != "" {
 		opts.Subprotocols = []string{strings.TrimSpace(strings.Split(p, ",")[0])}
 	}

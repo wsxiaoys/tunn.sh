@@ -2,17 +2,20 @@ package server
 
 import (
 	"bytes"
+	"encoding/json"
 	"testing"
 
 	"github.com/alicebob/miniredis/v2"
 
 	"tunn.sh/internal/store"
+	"tunn.sh/internal/web"
 )
 
 // Cross-edge presence through two server instances: a node held by edge A is
-// online in `info` on edge B, exactly as it would be on A. The header's online
-// count and the node's uptime cell render identically on both edges.
-func TestCrossEdgePresenceInInfo(t *testing.T) {
+// online in `info` and in the browser's room snapshot on edge B, host key
+// included, exactly as it would be on A. The header's online count and the
+// node's uptime cell render identically on both edges.
+func TestCrossEdgePresenceInInfoAndSnapshot(t *testing.T) {
 	mr := miniredis.RunT(t)
 	a, b := newRedisServer(t, mr, freeEdgeAddr(t)), newRedisServer(t, mr, freeEdgeAddr(t))
 	waitFor(t, "both edges subscribed", func() bool { return mr.PubSubNumSub("tunn:events")["tunn:events"] == 2 })
@@ -37,13 +40,20 @@ func TestCrossEdgePresenceInInfo(t *testing.T) {
 		if out.String() != want {
 			t.Errorf("info on %s:\n%s\nwant:\n%s", name, out.String(), want)
 		}
+		snap := web.RoomView(room, me, s.Mesh.Online(room.ID), "tunn.sh")
+		if len(snap.Nodes) != 1 || !snap.Nodes[0].Online || snap.Nodes[0].HostKey != fakeNodeHostKey ||
+			snap.Nodes[0].Platform != "linux/amd64" || len(snap.Nodes[0].Streams) != 1 {
+			t.Errorf("browser snapshot on %s = %+v", name, snap.Nodes)
+		}
 	}
 }
 
 // `info` surfaces the lease region for a node held on another edge, exactly
 // as it does for one on the caller's own edge; a node whose edge reports no
-// region renders without one.
-func TestCrossEdgeInfoShowsRegion(t *testing.T) {
+// region renders without one. The browser snapshot still carries no relay
+// identity — no region, no edge id — so the web view cannot be used to count
+// nodes per relay.
+func TestCrossEdgeInfoShowsRegionAndSnapshotHidesRelayIdentity(t *testing.T) {
 	mr := miniredis.RunT(t)
 	a := newRedisServerIn(t, mr, freeEdgeAddr(t), "sjc")
 	b := newRedisServerIn(t, mr, freeEdgeAddr(t), "")
@@ -74,6 +84,24 @@ func TestCrossEdgeInfoShowsRegion(t *testing.T) {
 			"mac   linux/amd64   up <1m            ssh tunn.sh+mac\n"
 		if out.String() != want {
 			t.Errorf("info on %s:\n%s\nwant:\n%s", name, out.String(), want)
+		}
+		// The snapshot lists both nodes online but carries no relay identity:
+		// telling edges apart would let a member count how many relay in a
+		// region.
+		snap := web.RoomView(room, me, s.Mesh.Online(room.ID), "tunn.sh")
+		online := map[string]bool{}
+		for _, n := range snap.Nodes {
+			online[n.Name] = n.Online
+		}
+		if len(online) != 2 || !online["gpu"] || !online["mac"] {
+			t.Fatalf("browser snapshot on %s = %+v; want gpu and mac online", name, snap.Nodes)
+		}
+		raw, err := json.Marshal(snap)
+		if err != nil {
+			t.Fatal(err)
+		}
+		if bytes.Contains(raw, []byte(`"region"`)) || bytes.Contains(raw, []byte(`"edge_id"`)) {
+			t.Errorf("browser snapshot on %s carries relay identity: %s", name, raw)
 		}
 	}
 }

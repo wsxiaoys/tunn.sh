@@ -39,12 +39,13 @@ func TestServerHasNoNoise(t *testing.T) {
 	}
 }
 
-// proto, resume, diag, netmon and usersvc are dependency-free (standard
-// library only); netmon additionally uses netiface, itself stdlib-only.
+// proto, relayproto, resume, diag, netmon and usersvc are dependency-free
+// (standard library only); netmon additionally uses netiface, itself
+// stdlib-only.
 func TestProtoStdlibOnly(t *testing.T) {
-	pkgs := []string{"./internal/proto", "./internal/resume", "./internal/diag", "./internal/netmon", "./internal/usersvc"}
+	pkgs := []string{"./internal/proto", "./internal/relayproto", "./internal/resume", "./internal/diag", "./internal/netmon", "./internal/usersvc"}
 	allowed := []string{
-		"tunn.sh/internal/proto", "tunn.sh/internal/resume",
+		"tunn.sh/internal/proto", "tunn.sh/internal/relayproto", "tunn.sh/internal/resume",
 		"tunn.sh/internal/diag", "tunn.sh/internal/netmon", "tunn.sh/internal/netiface",
 		"tunn.sh/internal/usersvc",
 	}

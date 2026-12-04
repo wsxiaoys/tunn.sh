@@ -1,0 +1,12 @@
+{
+  "signin": {
+    "seed": "2106f8d21766258220cc35782b0feddee16a19ac13f000451e155a7ad95df881",
+    "key": "ssh-ed25519 AAAAC3NzaC1lZDI1NTE5AAAAII8oUB5dS5hSv7BkbE2iNfyBct7+ioyFe0wVepPwPunp",
+    "fingerprint": "SHA256:9Qh5P1mS+ksqLch9YpQsihEouZXN6ON/hhDwrSs2F74",
+    "nonce": "1179ea238d3700dd345d0ab936f9e61f202f2440ca88893c51c26130e2a6dc4f",
+    "origin": "https://app.tunn.sh",
+    "host": "relay.tunn.sh",
+    "message": "74756e6e2d72656c61792d7631001179ea238d3700dd345d0ab936f9e61f202f2440ca88893c51c26130e2a6dc4f68747470733a2f2f6170702e74756e6e2e73680072656c61792e74756e6e2e7368",
+    "sig": "75c5715207c1c4e39ffae7656875553d8a65596f9dfa9b6473b9cb6e1ae604c3993e54b6f733c571f6a5358385f081264334b388ea53dc973b4826930827050d"
+  }
+}

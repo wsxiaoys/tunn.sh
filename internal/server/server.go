@@ -19,6 +19,7 @@ import (
 	"log"
 	"net"
 	"net/http"
+	"net/url"
 	"os"
 	"strings"
 	"text/tabwriter"
@@ -55,7 +56,11 @@ type Config struct {
 	SessionRate  int    // bytes per second per session to a node, both directions together (0 = no limit)
 	SessionBurst int    // bytes a session moves before SessionRate applies (0 = mesh.DefaultSessionBurst); no flag
 
-	WebAddr string // relay HTTP listen address ("" = off)
+	WebAddr     string   // relay.tunn.sh HTTP listen address ("" = off)
+	WebOrigins  []string // allowed page origins (default: AppURL's origin)
+	AppURL      string   // the page, e.g. "https://app.tunn.sh" (pairing links)
+	RelayURL    string   // how the page reaches the relay, e.g. "wss://relay.tunn.sh"
+	WebIPHeader string   // client IP header from a trusted proxy, e.g. "X-Real-IP"
 
 	// STUNAddr is the UDP address of the optional STUN server for the direct
 	// (rung 2) path: a node learns the server-reflexive mapping of its
@@ -66,10 +71,17 @@ type Config struct {
 	STUNAddr string
 }
 
+// The hosted page and relay. A pairing link names the relay only when it
+// differs from DefaultRelayURL (the page's default).
+const (
+	DefaultAppURL   = "https://app.tunn.sh"
+	DefaultRelayURL = "wss://relay.tunn.sh"
+)
+
 // Server bundles the SSH server with its shared state.
 type Server struct {
 	SSH  *ssh.Server
-	Web  *http.Server // relay HTTP server; nil when Config.WebAddr is ""
+	Web  *http.Server // relay.tunn.sh; nil when Config.WebAddr is ""
 	Mesh *mesh.Mesh
 	Pair *pair.Registry
 	// InterEdge listens on Config.EdgeAddr and serves splices to the nodes
@@ -80,11 +92,14 @@ type Server struct {
 	EdgeAddr  string // the inter-edge address peers see: Config.EdgeAddr, or what "auto" resolved to ("" = none)
 	Live      string // where the store, mesh and pairing live: "local" or "redis (edge <id>[, region <r>])"
 	Public    Public
+	AppURL    string
 
 	// StunAddr is the bound STUN UDP address ("" = off). It is the real bound
 	// address, so a wildcard or an ingress-preserving address resolves to what
 	// the socket actually listens on.
 	StunAddr string
+
+	relayURL string
 
 	stunPC   net.PacketConn
 	stunStop context.CancelFunc
@@ -202,6 +217,10 @@ func New(cfg Config) (*Server, error) {
 	if err != nil {
 		return nil, err
 	}
+	if cfg.AppURL == "" {
+		cfg.AppURL = DefaultAppURL
+	}
+	cfg.AppURL = strings.TrimRight(cfg.AppURL, "/")
 	s := &Server{
 		Mesh:      lv.mesh,
 		Pair:      lv.pair,
@@ -210,6 +229,8 @@ func New(cfg Config) (*Server, error) {
 		EdgeAddr:  lv.edgeAddr,
 		Live:      lv.desc,
 		Public:    ParsePublic(cfg.Public),
+		AppURL:    cfg.AppURL,
+		relayURL:  cfg.RelayURL,
 		clients:   clients,
 		callers:   newCallerSessions(lv.mesh.Store),
 	}
@@ -230,17 +251,23 @@ func New(cfg Config) (*Server, error) {
 		return sum, sum != ""
 	}
 	if cfg.WebAddr != "" {
+		origins := cfg.WebOrigins
+		if len(origins) == 0 {
+			u, err := url.Parse(cfg.AppURL)
+			if err != nil || u.Scheme == "" || u.Host == "" {
+				return nil, fmt.Errorf("bad app URL %q", cfg.AppURL)
+			}
+			origins = []string{u.Scheme + "://" + u.Host}
+		}
 		// The :443 SSH upgrade dials the SSH service on the same machine;
 		// --addr is a bind address, so derive a dialable loopback address.
 		_, port, err := net.SplitHostPort(cfg.Addr)
 		if err != nil {
 			return nil, fmt.Errorf("bad addr %q: %w", cfg.Addr, err)
 		}
-		rel := web.New(web.Config{
-			Mesh:       s.Mesh,
-			EdgeRegion: cfg.EdgeRegion,
-			SSHAddr:    net.JoinHostPort("127.0.0.1", port),
-		})
+		rel := web.New(web.Config{Mesh: s.Mesh, Pair: s.Pair, Origins: origins,
+			Jump: s.Public.Jump(), IPHeader: cfg.WebIPHeader, EdgeRegion: cfg.EdgeRegion,
+			SSHAddr: net.JoinHostPort("127.0.0.1", port)})
 		s.Web = &http.Server{Addr: cfg.WebAddr, Handler: rel.Handler(), ReadHeaderTimeout: 10 * time.Second}
 	}
 	// The optional STUN server for the direct (rung 2) path. It binds here, at
@@ -263,7 +290,8 @@ func New(cfg Config) (*Server, error) {
 	s.tea = wishtea.Middleware(func(sess ssh.Session) (tea.Model, []tea.ProgramOption) {
 		room, mem, _, _ := s.Mesh.Store.Lookup(sessionKey(sess)) // shell() read it just now
 		m := tui.New(s.Mesh, room.ID, mem.Name, s.Public.Host, s.Public.SSH())
-		m = m.WithPairing(s.Pair) // invites use the pairing registry
+		m = m.WithPairing(s.Pair, s.PairLink) // invites and pairing share the registry
+		m = m.WithBrowser(s.Web != nil)       // browser pairing needs the relay
 		// Bubble Tea's default SIGINT/SIGTERM handlers would trap the
 		// *server's* signals while anyone is connected.
 		return m, []tea.ProgramOption{tea.WithoutSignalHandler()}
@@ -328,6 +356,16 @@ func contextKey(ctx ssh.Context) string {
 }
 
 // ── sessions ───────────────────────────────────────────────────────────────
+
+// PairLink is the pairing URL for secret: the page's /pair with the secret
+// (and a non-default relay) in the #fragment, so neither reaches a server log.
+func (s *Server) PairLink(secret string) string {
+	frag := url.Values{"t": {secret}}
+	if s.relayURL != "" && s.relayURL != DefaultRelayURL {
+		frag.Set("relay", s.relayURL)
+	}
+	return s.AppURL + "/pair#" + frag.Encode()
+}
 
 // refusedAtDoor refuses any session at the SSH front door while the rooms
 // cannot be read (an outage is no answer about the key, so it is not told it

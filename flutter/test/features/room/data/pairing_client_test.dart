@@ -37,9 +37,9 @@ RoomIdentity _identityFromSeed(Uint8List seed) {
 }
 
 Map<String, Object?> _vectors() {
-  // `flutter test` runs from flutter/; the vectors are shared with Go and the
-  // web app at the repository root.
-  final file = File('../testdata/webproto/vectors.json');
+  // `flutter test` runs from flutter/; the vectors are shared with Go at the
+  // repository root.
+  final file = File('../testdata/relayproto/vectors.json');
   return (jsonDecode(file.readAsStringSync()) as Map).cast<String, Object?>();
 }
 
@@ -72,7 +72,7 @@ class _FakeSocket implements PairingSocket {
 
 void main() {
   group('signInMessage', () {
-    test('matches testdata/webproto byte for byte, and so does the sig', () {
+    test('matches testdata/relayproto byte for byte, and so does the sig', () {
       final v = (_vectors()['signin']! as Map).cast<String, Object?>();
       final message = signInMessage(
         _hex(v['nonce']! as String),

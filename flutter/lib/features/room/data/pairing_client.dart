@@ -11,11 +11,11 @@ import 'package:flutter/foundation.dart';
 import 'package:pinenacl/ed25519.dart' as ed25519;
 
 /// The domain separator of the device sign-in signature
-/// (`webproto.SignInContext`).
+/// (`relayproto.SignInContext`).
 const String signInContext = 'tunn-relay-v1\x00';
 
 /// What a device signs to prove its key on one relay WebSocket
-/// (`webproto.SignInMessage`): `SignInContext ‖ nonce ‖ origin ‖ 0x00 ‖ host`.
+/// (`relayproto.SignInMessage`): `SignInContext ‖ nonce ‖ origin ‖ 0x00 ‖ host`.
 /// The origin is the page origin the socket sent; the host is the relay's own
 /// (its `Host` header), so a signature cannot be replayed at another relay.
 Uint8List signInMessage(List<int> nonce, String origin, String host) {

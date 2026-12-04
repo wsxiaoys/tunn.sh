@@ -3,7 +3,7 @@ import 'package:conduit/core/app_failure.dart';
 /// The relay a pairing link uses when it names none (the hosted service).
 const String defaultPairingRelay = 'wss://relay.tunn.sh';
 
-/// The relay's control WebSocket path (`webproto.PathControl`).
+/// The relay's control WebSocket path (`relayproto.PathControl`).
 const String controlPath = '/v1/control';
 
 /// A pairing link the room TUI shows as a QR code and copies to the clipboard:

@@ -7,6 +7,8 @@ import (
 	"charm.land/bubbles/v2/key"
 	tea "charm.land/bubbletea/v2"
 	"charm.land/lipgloss/v2"
+
+	"tunn.sh/internal/pair"
 )
 
 const (
@@ -131,6 +133,8 @@ func (m Model) mainView() string {
 		body = m.noteView(W)
 	case m.mode == modePair:
 		body = m.pairView(W)
+	case m.mode == modeAddDevice:
+		body = m.addDeviceView(W)
 	case m.mode == modeConfirmRevoke || m.mode == modeConfirmClose:
 		body = m.confirmView(W)
 	case m.tab == tabDevices:
@@ -297,7 +301,11 @@ func (m Model) footer(W int) string {
 	case modeClosed, modeConfirmClose, modeConfirmRevoke:
 		hints = nil
 	case modePair:
-		hints = []key.Binding{key.NewBinding(key.WithKeys("c"), key.WithHelp("c", "copy join command")), k.Back}
+		copyLabel := "copy link"
+		if m.link != nil && m.link.Kind == pair.KindNode {
+			copyLabel = "copy join command"
+		}
+		hints = []key.Binding{key.NewBinding(key.WithKeys("c"), key.WithHelp("c", copyLabel)), k.Back}
 		if m.link != nil {
 			if _, pending := m.link.Pending(); pending {
 				hints = []key.Binding{
@@ -305,6 +313,8 @@ func (m Model) footer(W int) string {
 					key.NewBinding(key.WithKeys("n"), key.WithHelp("n", "deny")), k.Back}
 			}
 		}
+	case modeAddDevice:
+		hints = []key.Binding{key.NewBinding(key.WithKeys("enter"), key.WithHelp("enter", "select")), k.Back}
 	case modeFilter:
 		hints = []key.Binding{
 			key.NewBinding(key.WithKeys("up", "down"), key.WithHelp("↑/↓", "select")),

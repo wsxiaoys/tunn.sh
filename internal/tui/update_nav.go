@@ -145,6 +145,8 @@ func (m Model) handleKey(msg tea.KeyPressMsg) (tea.Model, tea.Cmd) {
 		return m.confirmKey(msg)
 	case modePair:
 		return m.pairKey(msg)
+	case modeAddDevice:
+		return m.addDeviceKey(msg)
 	case modeFilter:
 		return m.filterKey(msg)
 	case modeHelp:
@@ -193,6 +195,9 @@ func (m Model) handleKey(msg tea.KeyPressMsg) (tea.Model, tea.Cmd) {
 	case key.Matches(msg, k.Copy):
 		return m.copyCmd()
 	case key.Matches(msg, k.Add):
+		if m.tab == tabDevices && m.browser {
+			return m.openAddDevice()
+		}
 		return m.openAdd()
 	case key.Matches(msg, k.Invite):
 		if m.tab == tabNodes && m.pairReg != nil {
