@@ -554,7 +554,7 @@ export class ResumeClient {
   }
 
   /**
-   * On app wake (a backgrounded tab, an iOS foreground), verify the transport:
+   * On app wake (a background tab), verify the transport:
    * if nothing has arrived within the dead timeout it is already stale, and
    * otherwise a probe PING with no reply within WAKE_PROBE_MS severs it so the
    * reconnect loop rebuilds it.

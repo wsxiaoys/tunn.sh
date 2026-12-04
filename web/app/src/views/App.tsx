@@ -213,7 +213,7 @@ function Gate({
             <li>
               Press <kbd>2</kbd> (devices), then <kbd>a</kbd> and pick <em>app</em>.
             </li>
-            <li>Open the link it shows in this browser, or scan the QR code with a phone.</li>
+            <li>Open the link it shows in this browser.</li>
           </ol>
           <PasteLink />
         </Card>
