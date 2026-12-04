@@ -13,11 +13,11 @@ scope and phases. Shipped plans are in [`archive/`](archive/); there is no activ
 
 The browser relay carries **terminals only** (`StreamWeb` Noise streams to a
 shell/port); it does not terminate HTTP, so a web app on a node (an ordinary
-dev server) is not reachable from `app.tunn.sh`. Why that is hard, recorded so
-it is not re-derived:
+dev server) is not reachable from the browser web app. Why that is hard,
+recorded so it is not re-derived:
 
 - An app needs a **real HTTP origin** — storage, cookies and site isolation all
-  hang off it — and that origin cannot be `app.tunn.sh`'s. Same-origin means
+  hang off it — and that origin cannot be the browser app's. Same-origin means
   the node's app (which may include a terminal) can read and attack the UI's
   storage and cookies, and the two cookie jars merge. So each app needs a
   **distinct** origin, and there are only two sources: a server-side

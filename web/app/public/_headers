@@ -1,9 +1,0 @@
-# Cloudflare Pages headers for app.tunn.sh. The page holds the
-# device key: no third-party code, nothing inline. 'wasm-unsafe-eval' lets
-# the terminal's libghostty WASM compile (it can't run JS strings).
-/*
-  Content-Security-Policy: default-src 'none'; script-src 'self' 'wasm-unsafe-eval'; style-src 'self' 'unsafe-inline'; img-src 'self' data: blob:; font-src 'self'; connect-src 'self' wss://relay.tunn.sh; worker-src 'self'; base-uri 'none'; form-action 'none'; frame-ancestors 'none'
-  Referrer-Policy: no-referrer
-  X-Content-Type-Options: nosniff
-  Cross-Origin-Opener-Policy: same-origin
-  Permissions-Policy: camera=(), microphone=(), geolocation=()

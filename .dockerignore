@@ -6,10 +6,6 @@ bin
 .prod
 .cloudflare
 flutter
-web/app/node_modules
-web/app/dist
-web/app/test-results
-web/app/playwright-report
 
 # dist/ is the image's input now (the prebuilt release binaries), but only the
 # files the image COPYs may reach the builder: `make dist` also emits the

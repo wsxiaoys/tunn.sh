@@ -8,7 +8,7 @@ across the mesh — each node's edge/region and how many live sessions it carrie
 has. There is **no operator concept** and no fleet-wide panel.
 
 ```
-   room admin (ssh tunn.sh info / admin TUI / app.tunn.sh room page)
+   room admin (ssh tunn.sh info / admin TUI)
         │   the room's nodes: online, region/edge, live sessions
         ▼
    any edge ──reads──> Redis: tunn:node:<key> leases (room-tagged, EX 30)
@@ -30,9 +30,9 @@ busy** they are:
   (`nodeLease.Region` → `NodeInfo.Region`, `internal/mesh/redis.go`; shown in
   `internal/server/info.go`, `internal/tui/view.go`). The edge's own id stays in
   the lease and never reaches a client (§6).
-- The **browser room page is a separate deploy** (Cloudflare Pages, built by
-  `make web-build` into `web/app/dist`; not in the relay binary). It carries no
-  relay identity at all: the region it used to append to a node is gone
+- The **browser room page was a separate deploy** (Cloudflare Pages; not in the
+  relay binary — it was retired with the browser client). It carried no relay
+  identity at all: the region it used to append to a node is gone
   (removed 2026-11-28, `webproto.Node`, `Home.tsx`), and the edge id was never
   sent. Because it deploys on its own, it can lag the relay — it has to be
   rebuilt and redeployed after a relay-side change, so the browser room view is
@@ -136,8 +136,8 @@ Each phase ships on its own.
   **browser room page carries no relay identity either** — the region it used to
   append to the node list was dropped the same day (`webproto.Node`,
   `Home.tsx`), so a member cannot count our relays per region from the page. A
-  web-app change still needs the app rebuilt and redeployed (`make web-build` →
-  `app.tunn.sh`), a separate deploy from the relay.
+  web-app change needed the app rebuilt and redeployed (a separate deploy from
+  the relay).
 - Display `NodeInfo.Streams` for the nodes the serving edge holds.
 - No lease, protocol or hot-path change. Useful immediately, with the
   anycast-dependent inconsistency of Cut A.
