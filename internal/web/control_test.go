@@ -189,6 +189,20 @@ func expectClosed(t *testing.T, ctx context.Context, c *websocket.Conn) {
 	}
 }
 
+// expectClosedNormal asserts the peer completed the close handshake with a
+// normal (1000) close frame, not just that the TCP connection went away.
+func expectClosedNormal(t *testing.T, ctx context.Context, c *websocket.Conn) {
+	t.Helper()
+	var m relayproto.Msg
+	err := wsjson.Read(ctx, c, &m)
+	if err == nil {
+		t.Fatalf("expected socket to close, got %+v", m)
+	}
+	if code := websocket.CloseStatus(err); code != websocket.StatusNormalClosure {
+		t.Fatalf("close status = %v (err %v); want %v", code, err, websocket.StatusNormalClosure)
+	}
+}
+
 func TestOriginAllowlist(t *testing.T) {
 	f := newControlFixture(t, "")
 	ctx := testCtx(t)
@@ -232,7 +246,7 @@ func TestControlSignInValidation(t *testing.T) {
 	if welcome.Type != relayproto.TypeWelcome || welcome.Room != f.room || welcome.Name != "iphone" || welcome.Jump != "tunn.sh" {
 		t.Fatalf("welcome: %+v", welcome)
 	}
-	expectClosed(t, ctx, c)
+	expectClosedNormal(t, ctx, c)
 
 	cases := []struct {
 		name string

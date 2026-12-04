@@ -329,6 +329,9 @@ func (s *Server) pair(w http.ResponseWriter, r *http.Request) {
 	}); err != nil {
 		return
 	}
+	// Complete the close handshake so the client sees a clean 1000, not an
+	// abnormal 1006 when the deferred CloseNow drops the TCP connection.
+	_ = c.Close(websocket.StatusNormalClosure, "")
 }
 
 // ── SSH on :443 (M-ssh-443) ─────────────────────────────────────────────────
