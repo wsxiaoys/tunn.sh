@@ -664,7 +664,6 @@ class _BlockedComposerBar extends StatelessWidget {
                 session: session,
                 palette: palette,
                 brightness: brightness,
-                surface: panelFill,
                 onPressed: onOpenTabs!,
               ),
               const SizedBox(width: _composerTabGap),
@@ -981,9 +980,6 @@ class _Composer extends StatelessWidget {
   Widget build(BuildContext context) {
     final accent = palette.accentFor(brightness);
     final capsuleFill = palette.panelElevatedFor(brightness);
-    // The panel the whole composer sits on: the `[N]` button beside the
-    // capsule paints its tint over this, not over the capsule's own fill.
-    final panelFill = palette.panelFor(brightness);
     // The working dot rides the message field's own trailing edge, so the
     // field's box, the composer's height and every rect in the row are the
     // same whether the agent is working or idle.
@@ -1022,7 +1018,6 @@ class _Composer extends StatelessWidget {
                     session: session,
                     palette: palette,
                     brightness: brightness,
-                    surface: panelFill,
                     onPressed: onOpenTabs!,
                   ),
                   const SizedBox(width: _composerTabGap),
