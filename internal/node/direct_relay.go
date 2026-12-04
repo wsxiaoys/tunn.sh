@@ -427,10 +427,16 @@ func (d *directLink) dialRelay(ctrl proto.RelayControl) {
 			}
 			// If another candidate wins and cancels ctx (or the node shuts
 			// down) while this one is blocked opening the stream or reading
-			// R's ack, close conn immediately so a loser is not leaked for
-			// relayDialTimeout.
-			stopCancel := context.AfterFunc(ctx, func() { _ = conn.CloseWithError(0, "") })
-			st, conn, err := d.openRelayLeg(ctx, conn)
+			// R's ack, close the connection the leg is actually running on so
+			// a loser is not leaked for relayDialTimeout. openRelayLeg arms
+			// the abort per-connection: the pre-0-RTT conn before its open,
+			// then the NextConnection fallback conn before the retry. It
+			// returns the live stop function, so the conn closed on cancel is
+			// the one the leg runs on, not a dial variable the fallback
+			// reassigns.
+			st, conn, stopCancel, err := d.openRelayLeg(ctx, conn, func(c *quic.Conn) func() bool {
+				return context.AfterFunc(ctx, func() { _ = c.CloseWithError(0, "") })
+			})
 			if err != nil {
 				stopCancel()
 				_ = conn.CloseWithError(0, "")
@@ -514,25 +520,42 @@ func (d *directLink) dialRelayQUIC(ctx context.Context, addr net.Addr, tlsx *tls
 // to the connection's 1-RTT side via quic.Conn.NextConnection and opens the
 // stream there, so a stale ticket costs one extra RTT and never a failed
 // pairing.
-func (d *directLink) openRelayLeg(ctx context.Context, conn *quic.Conn) (*quic.Stream, *quic.Conn, error) {
+//
+// arm registers the cancel-abort for the connection the leg will actually use:
+// it is called with the pre-0-RTT conn before the first open, and with the
+// NextConnection fallback conn before the retry, and returns the stop function
+// for that connection (a nil arm disables the abort). openRelayLeg returns the
+// live stop function so the caller stops the arm that is in use: because the
+// abort is armed against the conn the leg runs on, a cancellation closes the
+// fallback conn, never the pre-fallback conn the leg has left behind.
+func (d *directLink) openRelayLeg(ctx context.Context, conn *quic.Conn, arm func(*quic.Conn) func() bool) (*quic.Stream, *quic.Conn, func() bool, error) {
+	noop := func() bool { return true }
+	if arm == nil {
+		arm = func(*quic.Conn) func() bool { return noop }
+	}
 	open := func(c *quic.Conn) (*quic.Stream, error) {
 		sctx, cancel := context.WithTimeout(ctx, d.prefaceTimeout)
 		defer cancel()
 		return c.OpenStreamSync(sctx)
 	}
+	stop := arm(conn)
 	st, err := open(conn)
 	if errors.Is(err, quic.Err0RTTRejected) {
+		// The pre-0-RTT conn is superseded by the fallback: unregister its
+		// abort so a cancellation closes the conn the leg moves to.
+		stop()
 		nc, nerr := conn.NextConnection(ctx)
 		if nerr != nil {
-			return nil, conn, nerr
+			return nil, conn, noop, nerr
 		}
 		conn = nc
+		stop = arm(conn)
 		st, err = open(conn)
 	}
 	if err != nil {
-		return nil, conn, err
+		return nil, conn, stop, err
 	}
-	return st, conn, nil
+	return st, conn, stop, nil
 }
 
 // relaySessionCache is a tls.ClientSessionCache bound to one relay R: it keeps
