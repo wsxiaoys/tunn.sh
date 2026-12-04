@@ -262,7 +262,7 @@ func (m *Mesh) Serve(conn io.ReadWriteCloser, key, publicIP string) error {
 	}
 	if err := ctrl.Send(proto.Msg{
 		Type: proto.TypeWelcome, Version: proto.Version,
-		Room: room.ID, Name: mem.Name, Reachable: mem.Reachable,
+		Room: room.ID, Name: mem.Name,
 		Build:          build,
 		Skill:          skill.Markdown(room.ID),
 		AuthorizedKeys: CallerKeys(room, mem),

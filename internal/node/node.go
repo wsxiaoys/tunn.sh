@@ -595,7 +595,6 @@ func handshake(sess *yamux.Session, cfg Config, srv *innerServer, direct *direct
 		srv.status.connected(liveStatus{
 			Room:       w.Room,
 			Node:       w.Name,
-			Reachable:  w.Reachable,
 			Relay:      cfg.Server,
 			Transport:  transportLabel(fallback),
 			NAT:        nat,
@@ -616,15 +615,11 @@ func handshake(sess *yamux.Session, cfg Config, srv *innerServer, direct *direct
 		verb = "reconnected to"
 	}
 	*connected = true
-	reach := "(isolated)"
-	if w.Reachable {
-		reach = "(reachable)"
-	}
 	detail := strings.Join(labels(), ", ")
 	if cfg.Shell != "" {
 		detail += "  shell: " + cfg.Shell
 	}
-	fmt.Fprintf(cfg.Log, "✔ %s %s as %s  %s  %s\n", verb, w.Room, w.Name, reach, detail)
+	fmt.Fprintf(cfg.Log, "✔ %s %s as %s  %s\n", verb, w.Room, w.Name, detail)
 
 	if upgradeAvailable(cfg, w.Build) {
 		srv.upgradeOnWelcome(cfg, w.Build)

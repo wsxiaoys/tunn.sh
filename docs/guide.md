@@ -211,8 +211,8 @@ agents to discover room nodes via `ssh tunn.sh info` and work on them over
   to the right host without guessing.
 - **Bound an agent's reach:** an agent reaches the room using the SSH key of
   the machine it runs on. Run the agent on a node enrolled with a **node-only
-  key** and mark sensitive nodes **isolated** (peer sharing off) so the agent
-  cannot manage the room or reach isolated machines.
+  key** so the agent cannot manage the room (add or revoke keys, pair devices,
+  or close the room).
 - **Why `herdr` for agent workflows:** choosing **herdr** instead of `zellij`
   during node setup enables structured tab/pane switching, clickable
   OSC 8 links, and the live **AI Chat** view in the tunn.sh app for **Claude
@@ -223,14 +223,12 @@ agents to discover room nodes via `ssh tunn.sh info` and work on them over
 - **Devices** manage the room and can reach every node. Use **[2] devices → a**
   to add a public key or pair the app. The app is a device only, not a node.
 - **Nodes** that aren't also devices can't manage the room. They can reach
-  only other nodes that are shared with peers. During `connect`, nodes also
-  receive the managed `~/.ssh/config`, so peer-shared nodes can reach each
-  other directly via `tunn.sh+<node>`.
+  every other node in the room. During `connect`, nodes also receive the
+  managed `~/.ssh/config`, so nodes can reach each other directly via
+  `tunn.sh+<node>`.
 
-Invited nodes are shared with peers by default. To let devices reach a node
-but block node-only keys, select it under **[1] nodes**, press **e**, and turn
-off peer sharing. The node is then marked **isolated**. Remote commands run
-as the OS user running the tunn daemon, regardless of the SSH username.
+Remote commands run as the OS user running the tunn daemon, regardless of the
+SSH username.
 
 In a large room, press `/` in the TUI to filter nodes or devices live by name,
 note, or platform. Press **d** on a device or node to revoke its access. If
@@ -243,7 +241,7 @@ access, run `tunn disconnect` on the node.
 
 | Symptom | What to check |
 | --- | --- |
-| Missing node or permission denied | Run `ssh -v tunn.sh info` to see which key SSH offers. `ssh tunn.sh info --json` lists the nodes that key can reach. If you're connecting with a node-only key, check that the destination is shared with peers. |
+| Missing node or permission denied | Run `ssh -v tunn.sh info` to see which key SSH offers. `ssh tunn.sh info --json` lists the nodes that key can reach. |
 | Invite won't finish | Keep the invite dialog open on the device that created it and approve the claim. Create a fresh code if it expired or was canceled. |
 | Node is listed but offline | On the node, run `tunn status` and `tunn logs -n 100` or `tunn logs -f`. Check whether a container restart stopped a detached daemon. |
 | Short SSH target doesn't work | Try `ssh -J tunn.sh node+builder` to separate a dialer or SSH config issue from a room or node issue. Check the effective config with `ssh -G tunn.sh+builder`. |

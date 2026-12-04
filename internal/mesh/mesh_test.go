@@ -29,7 +29,7 @@ func newKey(t *testing.T) string {
 type fixture struct {
 	m                    *Mesh
 	room                 string
-	admin, mac, gpu, cpu string // mac: node; gpu: reachable node; cpu: node
+	admin, mac, gpu, cpu string // admin: device; mac, gpu, cpu: nodes
 }
 
 func newFixture(t *testing.T) fixture {
@@ -41,7 +41,7 @@ func newFixture(t *testing.T) fixture {
 	}
 	f.room = r.ID
 	f.m.AddMember(f.room, f.mac, "mac", store.Access{Node: true})
-	f.m.AddMember(f.room, f.gpu, "gpu", store.Access{Node: true, Reachable: true})
+	f.m.AddMember(f.room, f.gpu, "gpu", store.Access{Node: true})
 	f.m.AddMember(f.room, f.cpu, "cpu", store.Access{Node: true})
 	return f
 }
@@ -122,17 +122,17 @@ func sameKeys(got []string, want ...string) bool {
 func TestAllowed(t *testing.T) {
 	dev := store.Member{Key: "a", Access: store.Access{Kind: store.KindSSH}}
 	node := store.Member{Key: "n", Access: store.Access{Node: true}}
-	reach := store.Member{Key: "r", Access: store.Access{Node: true, Reachable: true}}
+	peer := store.Member{Key: "p2", Access: store.Access{Node: true}}
 	both := store.Member{Key: "b", Access: store.Access{Kind: store.KindSSH, Node: true}}
 	app := store.Member{Key: "p", Access: store.Access{Kind: store.KindApp}}
 	for _, c := range []struct {
 		caller, target store.Member
 		want           bool
 	}{
-		{dev, node, true}, {dev, reach, true}, {app, node, true}, {app, reach, true},
+		{dev, node, true}, {dev, peer, true}, {app, node, true}, {app, peer, true},
 		{both, node, true}, {both, both, true},
-		{node, reach, true}, {reach, reach, false}, // not itself
-		{node, node, false}, {reach, node, false}, {node, both, false},
+		{node, peer, true}, {peer, node, true}, {node, both, true},
+		{node, node, false}, {peer, peer, false}, // not itself
 	} {
 		if got := Allowed(c.caller, c.target); got != c.want {
 			t.Errorf("Allowed(%s → %s) = %v", c.caller.Key, c.target.Key, got)
@@ -164,14 +164,14 @@ func TestWelcomeCarriesClientBuild(t *testing.T) {
 func TestWelcomeAndCallerKeys(t *testing.T) {
 	f := newFixture(t)
 	gpu := connectNode(t, f.m, f.gpu)
-	if gpu.w.Type != proto.TypeWelcome || gpu.w.Name != "gpu" || !gpu.w.Reachable {
+	if gpu.w.Type != proto.TypeWelcome || gpu.w.Name != "gpu" {
 		t.Fatalf("welcome: %+v", gpu.w)
 	}
 	if !sameKeys(gpu.w.AuthorizedKeys, f.admin, f.mac, f.cpu) { // device + other nodes
-		t.Fatalf("reachable caller keys: %v", gpu.w.AuthorizedKeys)
+		t.Fatalf("gpu caller keys: %v", gpu.w.AuthorizedKeys)
 	}
 	mac := connectNode(t, f.m, f.mac)
-	if mac.w.Reachable || !sameKeys(mac.w.AuthorizedKeys, f.admin) {
+	if !sameKeys(mac.w.AuthorizedKeys, f.admin, f.gpu, f.cpu) {
 		t.Fatalf("mac welcome: %+v", mac.w)
 	}
 	waitOnline(t, f.m, f.room, 2)
@@ -182,19 +182,10 @@ func TestWelcomeAndCallerKeys(t *testing.T) {
 	// A new device key is pushed to online nodes.
 	f.m.AddMember(f.room, newKey(t), "phone", store.Access{Kind: store.KindSSH})
 	msg, err := mac.ctrl.Recv()
-	if err != nil || msg.Type != proto.TypeKeys || len(msg.AuthorizedKeys) != 2 {
+	if err != nil || msg.Type != proto.TypeKeys || len(msg.AuthorizedKeys) != 4 { // 2 devices + gpu + cpu
 		t.Fatalf("keys push: %+v %v", msg, err)
 	}
 	gpu.ctrl.Recv()
-
-	// Toggling reachable pushes immediately, without a reconnect.
-	if _, err := f.m.SetReachable(f.room, "mac", true); err != nil {
-		t.Fatal(err)
-	}
-	msg, err = mac.ctrl.Recv()
-	if err != nil || msg.Type != proto.TypeKeys || len(msg.AuthorizedKeys) != 4 { // 2 devices + gpu + cpu
-		t.Fatalf("reachable push: %+v %v", msg, err)
-	}
 }
 
 func TestRefusals(t *testing.T) {
@@ -251,14 +242,14 @@ func TestResolvePermissions(t *testing.T) {
 	}{
 		{f.admin, "tunn.sh+mac", nil},
 		{f.admin, "tunn.sh+GPU", nil}, // case-insensitive
-		{f.admin, "node+mac", nil},    // the silent -J form
+		{f.admin, "node+mac", nil}, // the silent -J form
 		{f.mac, "node+gpu", nil},
-		{f.gpu, "node+mac", ErrDenied},
-		{f.mac, "tunn.sh+gpu", nil}, // reachable
+		{f.gpu, "node+mac", nil},
+		{f.mac, "tunn.sh+gpu", nil},
 		{f.cpu, "tunn.sh+gpu", nil}, // offline caller doesn't matter
-		{f.gpu, "tunn.sh+mac", ErrDenied},
+		{f.gpu, "tunn.sh+mac", nil},
 		{f.gpu, "tunn.sh+gpu", ErrDenied}, // not itself
-		{f.mac, "tunn.sh+cpu", ErrDenied},
+		{f.mac, "tunn.sh+cpu", ErrOffline},
 		{f.mac, "tunn.sh+nope", ErrDenied}, // nodes can't probe names
 		{stranger, "tunn.sh+gpu", ErrDenied},
 		{f.admin, "tunn.sh+cpu", ErrOffline},
@@ -381,7 +372,7 @@ func TestUpdateMember(t *testing.T) {
 		t.Fatal(err)
 	}
 	msg, err := n.ctrl.Recv()
-	if err != nil || msg.Type != proto.TypeKeys || len(msg.AuthorizedKeys) != 2 { // the two admins (itself included)
+	if err != nil || msg.Type != proto.TypeKeys || len(msg.AuthorizedKeys) != 4 { // admin + itself (now device) + mac + gpu
 		t.Fatalf("expected a keys push, got %+v %v", msg, err)
 	}
 	if on := f.m.Online(f.room); len(on) != 1 || on[0].Name != "cpu-1" {
@@ -418,7 +409,7 @@ func TestEnrollExistingDeviceBecomesNode(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	if !mem.Node || mem.Kind != store.KindSSH || !mem.Reachable {
+	if !mem.Node || mem.Kind != store.KindSSH {
 		t.Fatalf("enrolled admin: %+v", mem)
 	}
 	if mem.Name != before.Name || mem.Key != f.admin {
@@ -452,7 +443,7 @@ func TestEnrollFreshKeyIsNodeOnly(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	if !mem.Node || !mem.Reachable || mem.Kind != "" {
+	if !mem.Node || mem.Kind != "" {
 		t.Fatalf("fresh enroll: %+v", mem)
 	}
 }
@@ -500,7 +491,7 @@ func TestDevices(t *testing.T) {
 		t.Fatal("Watch not woken")
 	}
 	msg, err := n.ctrl.Recv()
-	if err != nil || msg.Type != proto.TypeKeys || !sameKeys(msg.AuthorizedKeys, f.admin, dev) {
+	if err != nil || msg.Type != proto.TypeKeys || !sameKeys(msg.AuthorizedKeys, f.admin, f.gpu, f.cpu, dev) {
 		t.Fatalf("keys push: %+v %v", msg, err)
 	}
 	if _, err := f.m.Resolve(dev, "tunn.sh+mac"); err != nil {

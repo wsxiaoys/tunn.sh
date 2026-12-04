@@ -184,16 +184,15 @@ func boundedCmd(ctx context.Context, name string, args ...string) *exec.Cmd {
 
 // member is a room-file member (the older on-disk format).
 type member struct {
-	Name      string `json:"name"`
-	Key       string `json:"key"`
-	Note      string `json:"note,omitempty"`
-	Node      bool   `json:"node,omitempty"`
-	Reachable bool   `json:"reachable,omitempty"`
-	Kind      string `json:"kind,omitempty"`
+	Name string `json:"name"`
+	Key  string `json:"key"`
+	Note string `json:"note,omitempty"`
+	Node bool   `json:"node,omitempty"`
+	Kind string `json:"kind,omitempty"`
 }
 
-// newMesh starts a server with one room: admin "admin", node "mac"
-// (isolated), node "gpu" (reachable by other nodes).
+// newMesh starts a server with one room: admin "admin", nodes "mac", "gpu",
+// and "node-auto".
 func newMesh(t *testing.T) *mesh {
 	return newMeshWith(t, func(ms []member) []member { return ms })
 }
@@ -272,7 +271,7 @@ Host *
 		"members": edit([]member{
 			{Name: "admin", Key: strip(m.pub["admin"]), Kind: "ssh"},
 			{Name: "mac", Key: strip(m.pub["mac"]), Node: true},
-			{Name: "gpu", Key: strip(m.pub["gpu"]), Node: true, Reachable: true, Note: "gpu: training"},
+			{Name: "gpu", Key: strip(m.pub["gpu"]), Node: true, Note: "gpu: training"},
 			{Name: "node-auto", Key: strip(m.pub["auto"]), Node: true},
 			{Name: "chrome-e2e", Key: strip(m.pub["browser"]), Kind: "app"},
 		}),
@@ -372,12 +371,11 @@ type infoJSON struct {
 }
 
 type infoNodeJSON struct {
-	Name      string `json:"name"`
-	Online    bool   `json:"online"`
-	Platform  string `json:"platform"`
-	Note      string `json:"note"`
-	HostKey   string `json:"host_key"`
-	Reachable bool   `json:"reachable"`
+	Name     string `json:"name"`
+	Online   bool   `json:"online"`
+	Platform string `json:"platform"`
+	Note     string `json:"note"`
+	HostKey  string `json:"host_key"`
 }
 
 // ssh runs a stock OpenSSH tool as identity.
@@ -459,8 +457,8 @@ func TestMesh(t *testing.T) {
 	m := newMesh(t)
 	m.connect("gpu")
 	m.connect("mac")
-	if !strings.Contains(m.logs["gpu"].String(), "as gpu  (reachable)") ||
-		!strings.Contains(m.logs["mac"].String(), "as mac  (isolated)") {
+	if !strings.Contains(m.logs["gpu"].String(), "as gpu") ||
+		!strings.Contains(m.logs["mac"].String(), "as mac") {
 		t.Fatalf("connect lines:\n%s\n%s", m.logs["gpu"], m.logs["mac"])
 	}
 
@@ -471,14 +469,15 @@ func TestMesh(t *testing.T) {
 			!strings.Contains(r.stdout, "gpu: training") {
 			t.Fatalf("admin info: %+v", r)
 		}
-		// A node sees only the nodes it can reach.
+		// A node sees every other node in the room, not itself.
 		r = m.run("mac", "ssh", "", host, "info")
 		if r.code != 0 || !strings.Contains(r.stdout, "ssh tunn.sh+gpu") ||
-			strings.Contains(r.stdout, "ssh tunn.sh+mac") || strings.Contains(r.stdout, "node-auto") {
+			!strings.Contains(r.stdout, "node-auto") || strings.Contains(r.stdout, "ssh tunn.sh+mac") {
 			t.Fatalf("mac info: %+v", r)
 		}
 		r = m.run("gpu", "ssh", "", host, "info")
-		if r.code != 0 || strings.Contains(r.stdout, "ssh tunn.sh+") || !strings.Contains(r.stdout, "none: a device in the room") {
+		if r.code != 0 || !strings.Contains(r.stdout, "ssh tunn.sh+mac") ||
+			!strings.Contains(r.stdout, "node-auto") || strings.Contains(r.stdout, "ssh tunn.sh+gpu") {
 			t.Fatalf("gpu info: %+v", r)
 		}
 		if r := m.run("stranger", "ssh", "", host, "info"); r.code == 0 {
@@ -506,21 +505,21 @@ func TestMesh(t *testing.T) {
 		// gpu is a node this test starts on the host, so its reported
 		// platform is the host's, not one fixed at write time (linux/amd64).
 		if gpu := byName["gpu"]; gpu.Platform != runtime.GOOS+"/"+runtime.GOARCH || gpu.Note != "gpu: training" ||
-			gpu.HostKey == "" || !gpu.Reachable {
+			gpu.HostKey == "" {
 			t.Fatalf("admin gpu: %+v", gpu)
 		}
 		if auto := byName["node-auto"]; auto.Platform != "" || auto.HostKey != "" {
 			t.Fatalf("offline node-auto: %+v", auto)
 		}
 
-		// A plain node sees only the reachable nodes — gpu, not mac or itself.
+		// A plain node sees every other node — gpu and node-auto, not itself.
 		out = infoJSON{}
 		if r := m.run("mac", "ssh", "", host, "info", "--json"); r.code != 0 {
 			t.Fatalf("mac info --json: %+v", r)
 		} else if err := json.Unmarshal([]byte(r.stdout), &out); err != nil {
 			t.Fatal(err)
 		}
-		if len(out.Nodes) != 1 || out.Nodes[0].Name != "gpu" {
+		if len(out.Nodes) != 2 || out.Nodes[0].Name != "gpu" || out.Nodes[1].Name != "node-auto" {
 			t.Fatalf("mac nodes: %+v", out.Nodes)
 		}
 
@@ -668,8 +667,7 @@ func TestMesh(t *testing.T) {
 	t.Run("permissions", func(t *testing.T) {
 		// Denied targets reach Resolve through a prefix and are refused.
 		for _, c := range []struct{ id, target string }{
-			{"gpu", "node+mac"},  // mac is admins-only
-			{"gpu", "node+gpu"},  // not even itself
+			{"gpu", "node+gpu"},  // not itself
 			{"mac", "node+mac"},  // ditto
 			{"gpu", "node+nope"}, // unknown names look the same as denied ones
 			{"stranger", "node+gpu"},
@@ -690,8 +688,8 @@ func TestMesh(t *testing.T) {
 		if r := m.run("admin", "ssh", "", "-J", host, "gpu", "echo pwned"); r.code != 0 || !strings.Contains(r.stdout, "pwned") {
 			t.Errorf("admin → bare gpu should run: %+v", r)
 		}
-		if r := m.run("gpu", "ssh", "", "-J", host, "mac", "echo pwned"); r.code == 0 || strings.Contains(r.stdout, "pwned") {
-			t.Errorf("gpu → bare mac should be denied: %+v", r)
+		if r := m.run("gpu", "ssh", "", "-J", host, "mac", "echo pwned"); r.code != 0 || !strings.Contains(r.stdout, "pwned") {
+			t.Errorf("gpu → bare mac should run: %+v", r)
 		}
 		// Other prefixes are refused too (the old forms are gone).
 		for _, target := range []string{"example.com", "agent", "box+gpu"} {
@@ -858,7 +856,7 @@ func TestDeviceKeyIsNode(t *testing.T) {
 		return ms
 	})
 	m.connect("admin")
-	if !strings.Contains(m.logs["admin"].String(), "as admin  (isolated)") {
+	if !strings.Contains(m.logs["admin"].String(), "as admin") {
 		t.Fatalf("connect log:\n%s", m.logs["admin"])
 	}
 	r := m.run("admin", "ssh", "echo SELF$((20+1))\nexit\n", "-tt", "-J", host, "node+admin")
@@ -897,7 +895,7 @@ func TestLoopbackForward(t *testing.T) {
 	}{
 		{"admin", fmt.Sprintf("127.0.0.1:%d", port), true},
 		{"admin", fmt.Sprintf("localhost:%d", port), true},
-		{"mac", fmt.Sprintf("127.0.0.1:%d", port), true}, // gpu is reachable by nodes
+		{"mac", fmt.Sprintf("127.0.0.1:%d", port), true},
 		{"admin", fmt.Sprintf("10.255.255.1:%d", port), false},
 		{"admin", fmt.Sprintf("example.com:%d", port), false},
 	} {
@@ -906,9 +904,9 @@ func TestLoopbackForward(t *testing.T) {
 			t.Errorf("%s -W %s: ok=%v want %v: %+v", c.id, c.dest, got, c.ok, r)
 		}
 	}
-	// gpu → mac is denied at the outer hop already.
-	if r := m.run("gpu", "ssh", probe, "-J", host, "-W", fmt.Sprintf("127.0.0.1:%d", port), "node+mac"); r.code == 0 {
-		t.Errorf("gpu → mac forward should fail: %+v", r)
+	// gpu → gpu is denied at the outer hop already (a node cannot reach itself).
+	if r := m.run("gpu", "ssh", probe, "-J", host, "-W", fmt.Sprintf("127.0.0.1:%d", port), "node+gpu"); r.code == 0 {
+		t.Errorf("gpu → gpu forward should fail: %+v", r)
 	}
 
 	// The real thing: ssh -N -L, then a plain connection to the local port.

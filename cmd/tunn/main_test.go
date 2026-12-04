@@ -119,7 +119,6 @@ func TestWriteStatusRunningFallback(t *testing.T) {
 // A connected node renders the live identity, relay, direct path, shell, mode
 // (with unit path) and uptime.
 func TestWriteStatusConnected(t *testing.T) {
-	reach := true
 	since := time.Now().Add(-(3*24*time.Hour + 4*time.Hour))
 	var b strings.Builder
 	writeStatus(&b, node.DaemonStatus{
@@ -128,7 +127,6 @@ func TestWriteStatusConnected(t *testing.T) {
 		State:      "connected",
 		Room:       "amber-fox-42",
 		Node:       "macbook",
-		Reachable:  &reach,
 		Relay:      "tunn.sh",
 		Transport:  ":22",
 		NAT:        "cone",
@@ -144,7 +142,7 @@ func TestWriteStatusConnected(t *testing.T) {
 	got := b.String()
 	for _, want := range []string{
 		"tunn node: connected (pid 48210 · up 3d 4h)",
-		"node:    macbook · room amber-fox-42 · shared",
+		"node:    macbook · room amber-fox-42",
 		"relay:   tunn.sh (:22)",
 		"direct:  cone · udp :54321 (3 candidates)",
 		"shell:   herdr",
@@ -156,10 +154,9 @@ func TestWriteStatusConnected(t *testing.T) {
 	}
 }
 
-// An isolated node (Reachable false) reads "isolated", and an empty shell omits
-// the shell line entirely.
-func TestWriteStatusConnectedIsolatedNoShell(t *testing.T) {
-	reach := false
+// An empty shell omits the shell line entirely, and empty NAT/direct port omit
+// the direct line.
+func TestWriteStatusConnectedNoShell(t *testing.T) {
 	var b strings.Builder
 	writeStatus(&b, node.DaemonStatus{
 		Running:   true,
@@ -167,14 +164,13 @@ func TestWriteStatusConnectedIsolatedNoShell(t *testing.T) {
 		State:     "connected",
 		Room:      "quiet-owl-1",
 		Node:      "workstation-a",
-		Reachable: &reach,
 		Relay:     "tunn.sh",
 		Transport: ":443 fallback",
 		Mode:      "detached",
 	})
 	got := b.String()
-	if !strings.Contains(got, "node:    workstation-a · room quiet-owl-1 · isolated") {
-		t.Errorf("isolated node line missing:\n%s", got)
+	if !strings.Contains(got, "node:    workstation-a · room quiet-owl-1") {
+		t.Errorf("node line missing:\n%s", got)
 	}
 	if strings.Contains(got, "shell:") {
 		t.Errorf("empty shell must be omitted:\n%s", got)
@@ -225,7 +221,6 @@ func TestWriteStatusStopped(t *testing.T) {
 
 // --json encodes the live fields when connected, and omits them when stopped.
 func TestStatusJSONLiveFields(t *testing.T) {
-	reach := true
 	since := time.Now()
 	b, err := json.Marshal(node.DaemonStatus{
 		Running:   true,
@@ -233,7 +228,6 @@ func TestStatusJSONLiveFields(t *testing.T) {
 		State:     "connected",
 		Room:      "amber-fox-42",
 		Node:      "macbook",
-		Reachable: &reach,
 		Relay:     "tunn.sh",
 		Transport: ":22",
 		Since:     &since,
@@ -241,19 +235,19 @@ func TestStatusJSONLiveFields(t *testing.T) {
 	if err != nil {
 		t.Fatalf("marshal: %v", err)
 	}
-	for _, want := range []string{`"state":"connected"`, `"room":"amber-fox-42"`, `"reachable":true`, `"since":`} {
+	for _, want := range []string{`"state":"connected"`, `"room":"amber-fox-42"`, `"since":`} {
 		if !strings.Contains(string(b), want) {
 			t.Errorf("live JSON missing %q: %s", want, b)
 		}
 	}
 
 	// A stopped/not-running status omits the live fields entirely, including
-	// the pointer-backed reachable/since.
+	// the pointer-backed since.
 	b, err = json.Marshal(node.DaemonStatus{Running: false, Mode: "none"})
 	if err != nil {
 		t.Fatalf("marshal: %v", err)
 	}
-	for _, absent := range []string{`"state"`, `"reachable"`, `"since"`} {
+	for _, absent := range []string{`"state"`, `"since"`} {
 		if strings.Contains(string(b), absent) {
 			t.Errorf("stopped JSON should omit %q: %s", absent, b)
 		}

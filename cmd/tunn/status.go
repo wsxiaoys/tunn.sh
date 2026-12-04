@@ -141,18 +141,13 @@ func writeStatus(w io.Writer, st node.DaemonStatus) {
 // shell, in that order.
 func writeConnected(w io.Writer, st node.DaemonStatus) {
 	if st.Node != "" || st.Room != "" {
-		parts := make([]string, 0, 3)
+		parts := make([]string, 0, 2)
 		if st.Node != "" {
 			parts = append(parts, st.Node)
 		}
 		if st.Room != "" {
 			parts = append(parts, "room "+st.Room)
 		}
-		visibility := "isolated"
-		if st.Reachable != nil && *st.Reachable {
-			visibility = "shared"
-		}
-		parts = append(parts, visibility)
 		fmt.Fprintf(w, "  node:    %s\n", strings.Join(parts, " · "))
 	}
 	if st.Relay != "" || st.Transport != "" {

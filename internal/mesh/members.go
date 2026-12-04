@@ -20,8 +20,7 @@ func (m *Mesh) AddMember(roomID, key, name string, a store.Access) (store.Member
 }
 
 // UpdateMember renames a key and sets its access, then pushes the new
-// caller-key sets (a reachable change takes effect immediately). A key that
-// is no longer a node has its tunnel closed.
+// caller-key sets. A key that is no longer a node has its tunnel closed.
 func (m *Mesh) UpdateMember(roomID, name, newName string, a store.Access) (store.Member, error) {
 	mem, err := m.Store.UpdateMember(roomID, name, newName, a)
 	if err != nil {
@@ -69,11 +68,10 @@ func (m *Mesh) Enroll(roomID, key string) (store.Member, error) {
 		// node: Access.valid drops Node when Kind is "app", so the caller's
 		// post-check in cmdInvite still fails cleanly.
 		a := mem.Access
-		a.Node, a.Reachable = true, true
+		a.Node = true
 		return m.UpdateMember(roomID, mem.Name, mem.Name, a)
 	}
-	// A joined node is shared with peer nodes by default.
-	return m.AddMember(roomID, key, "", store.Access{Node: true, Reachable: true})
+	return m.AddMember(roomID, key, "", store.Access{Node: true})
 }
 
 // SetNote sets the node's free-text note and bumps the UI. The note
@@ -85,24 +83,6 @@ func (m *Mesh) SetNote(roomID, name, note string) (store.Member, error) {
 	}
 	m.changed(roomID)
 	return mem, nil
-}
-
-// SetReachable toggles whether other nodes may reach the node called name.
-func (m *Mesh) SetReachable(roomID, name string, reachable bool) (store.Member, error) {
-	room, ok, err := m.Store.Room(roomID)
-	if err != nil {
-		return store.Member{}, unreadable(err)
-	}
-	if !ok {
-		return store.Member{}, store.ErrNoRoom
-	}
-	mem, ok := room.Member(name)
-	if !ok {
-		return store.Member{}, store.ErrNoMember
-	}
-	a := mem.Access
-	a.Reachable = reachable
-	return m.UpdateMember(roomID, name, name, a)
 }
 
 // RemoveMember revokes a key, disconnects its node, and pushes the new

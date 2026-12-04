@@ -221,13 +221,6 @@ func (m Model) nodeDetail(mem store.Member, W int) string {
 	} else {
 		lines = append(lines, row("start", cmd.Render(m.connectCmd())+copyHint+t.Muted.Render("  (on "+mem.Name+")")))
 	}
-	// visibility is the terse state: isolated (your keys only) or shared
-	// (peer nodes may reach it too). The add/edit form explains it.
-	vis := "isolated"
-	if mem.Reachable {
-		vis = "shared"
-	}
-	lines = append(lines, row("visibility", t.Text.Render(vis)))
 	if mem.Note != "" {
 		lines = append(lines, row("note", t.Text.Render(truncate(mem.Note, max(W-detailLabelW, 10)))))
 	}

@@ -153,15 +153,12 @@ type infoOutput struct {
 
 // infoNode is one reachable node: its name and note always; its platform and
 // host key while it is online. HostKey is omitted when the node reported none.
-// Reachable reports the access flag (other nodes may ssh -J into it); every
-// node in the list is already reachable by the caller.
 type infoNode struct {
-	Name      string `json:"name"`
-	Online    bool   `json:"online"`
-	Platform  string `json:"platform,omitempty"`
-	Note      string `json:"note"`
-	HostKey   string `json:"host_key,omitempty"`
-	Reachable bool   `json:"reachable"`
+	Name     string `json:"name"`
+	Online   bool   `json:"online"`
+	Platform string `json:"platform,omitempty"`
+	Note     string `json:"note"`
+	HostKey  string `json:"host_key,omitempty"`
 	// NAT is the node's NAT classification (internal/stun taxonomy), so a
 	// caller can tell why WAN punching is unavailable. Omitted when the node
 	// reported none (an old node).
@@ -214,7 +211,7 @@ func marshalInfoJSONWithAgents(room store.Room, me store.Member, online []mesh.N
 	nodes := mesh.Reachable(room, me)
 	out := infoOutput{Room: room.ID, Self: me.Name, Nodes: make([]infoNode, 0, len(nodes))}
 	for _, m := range nodes {
-		n := infoNode{Name: m.Name, Note: store.NormalizeNote(m.Note), Reachable: m.Reachable}
+		n := infoNode{Name: m.Name, Note: store.NormalizeNote(m.Note)}
 		if node, ok := on[m.Key]; ok {
 			n.Online = true
 			n.Platform = node.Platform
@@ -279,7 +276,7 @@ func (s *Server) writeInfoWithAgents(w io.Writer, room store.Room, me store.Memb
 			fmt.Fprintln(w, "then run `ssh "+jump+" connect | sh` on the machine")
 		} else {
 			fmt.Fprintf(w, "room %s · you are %s · nodes you can reach\n\n", room.ID, me.Name)
-			fmt.Fprintln(w, "none: a device in the room can make nodes reachable by other nodes")
+			fmt.Fprintln(w, "none")
 		}
 		return
 	}

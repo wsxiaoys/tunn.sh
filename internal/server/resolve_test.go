@@ -103,8 +103,8 @@ func TestCmdResolve(t *testing.T) {
 	}
 }
 
-// A caller that may not reach the target — a non-reachable node, or a key in
-// no room — is denied, on stderr and a non-zero exit.
+// A caller that may not reach the target — a node resolving itself, or a key
+// in no room — is denied, on stderr and a non-zero exit.
 func TestCmdResolveDenied(t *testing.T) {
 	st, err := store.Open("")
 	if err != nil {
@@ -116,20 +116,16 @@ func TestCmdResolveDenied(t *testing.T) {
 		t.Fatal(err)
 	}
 	s := &Server{Mesh: mesh.New(st), Public: ParsePublic("tunn.sh")}
-	gpuKey := testKey(t)
+	gpuPK, gpuKey := sessionKeyPair(t)
 	if _, err := s.Mesh.AddMember(room.ID, gpuKey, "gpu", store.Access{Node: true}); err != nil {
-		t.Fatal(err)
-	}
-	cpuPK, cpuKey := sessionKeyPair(t)
-	if _, err := s.Mesh.AddMember(room.ID, cpuKey, "cpu", store.Access{Node: true}); err != nil { // node, not reachable
 		t.Fatal(err)
 	}
 	connectNodeHello(t, s, gpuKey, proto.Msg{Platform: "linux/amd64", Streams: []string{proto.StreamSSH}})
 	waitFor(t, "gpu online", func() bool { return len(s.Mesh.Online(room.ID)) == 1 })
 
-	node := &keyedSession{pk: cpuPK}
+	node := &keyedSession{pk: gpuPK}
 	if code := s.cmdResolve(node, []string{"gpu"}); code == 0 {
-		t.Fatal("resolve allowed a node that may not reach the target")
+		t.Fatal("resolve allowed a node to resolve itself")
 	}
 	if !strings.Contains(node.err.String(), mesh.ErrDenied.Error()) {
 		t.Fatalf("denied stderr = %q", node.err.String())

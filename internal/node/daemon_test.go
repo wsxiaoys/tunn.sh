@@ -842,7 +842,6 @@ func TestStatusReadsLiveState(t *testing.T) {
 	newStatusWriter(h.state).connected(liveStatus{
 		Room:       "amber-fox-42",
 		Node:       "macbook",
-		Reachable:  true,
 		Relay:      "tunn.sh",
 		Transport:  ":22",
 		NAT:        "cone",
@@ -861,9 +860,6 @@ func TestStatusReadsLiveState(t *testing.T) {
 	}
 	if st.Node != "macbook" || st.Room != "amber-fox-42" {
 		t.Errorf("identity = %q / %q", st.Node, st.Room)
-	}
-	if st.Reachable == nil || !*st.Reachable {
-		t.Errorf("reachable = %v, want true", st.Reachable)
 	}
 	if st.Relay != "tunn.sh" || st.Transport != ":22" {
 		t.Errorf("relay = %q / %q", st.Relay, st.Transport)
@@ -889,7 +885,6 @@ func TestStatusIgnoresStaleLiveState(t *testing.T) {
 	newStatusWriter(h.state).connected(liveStatus{
 		Room:      "amber-fox-42",
 		Node:      "macbook",
-		Reachable: true,
 		Relay:     "tunn.sh",
 		Transport: ":22",
 	})
@@ -898,7 +893,7 @@ func TestStatusIgnoresStaleLiveState(t *testing.T) {
 	if st.Running {
 		t.Fatal("running = true with a stale daemon.json and no held lock")
 	}
-	if st.State != "" || st.Node != "" || st.Room != "" || st.Reachable != nil {
+	if st.State != "" || st.Node != "" || st.Room != "" {
 		t.Errorf("stale live fields reported: %+v", st)
 	}
 }

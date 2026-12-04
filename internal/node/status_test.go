@@ -61,7 +61,6 @@ func TestStatusWriterConnected(t *testing.T) {
 	w.connected(liveStatus{
 		Room:       "amber-fox-42",
 		Node:       "macbook",
-		Reachable:  true,
 		Relay:      "tunn.sh",
 		Transport:  ":22",
 		NAT:        "cone",
@@ -78,7 +77,7 @@ func TestStatusWriterConnected(t *testing.T) {
 	if ls.State != stateConnected {
 		t.Errorf("state = %q, want %q", ls.State, stateConnected)
 	}
-	if ls.Room != "amber-fox-42" || ls.Node != "macbook" || !ls.Reachable {
+	if ls.Room != "amber-fox-42" || ls.Node != "macbook" {
 		t.Errorf("identity = %+v", ls)
 	}
 	if ls.Relay != "tunn.sh" || ls.Transport != ":22" {
@@ -103,7 +102,7 @@ func TestStatusWriterConnected(t *testing.T) {
 func TestStatusWriterReconnecting(t *testing.T) {
 	dir := t.TempDir()
 	w := newStatusWriter(dir)
-	w.connected(liveStatus{Room: "r", Node: "n", Reachable: true, Relay: "tunn.sh", Transport: ":22", NAT: "cone", DirectPort: 1})
+	w.connected(liveStatus{Room: "r", Node: "n", Relay: "tunn.sh", Transport: ":22", NAT: "cone", DirectPort: 1})
 	w.reconnecting(liveStatus{
 		Relay:     "tunn.sh",
 		Transport: ":443 fallback",
@@ -115,7 +114,7 @@ func TestStatusWriterReconnecting(t *testing.T) {
 	if ls.State != stateReconnecting {
 		t.Errorf("state = %q, want %q", ls.State, stateReconnecting)
 	}
-	if ls.Room != "" || ls.Node != "" || ls.Reachable || ls.NAT != "" || ls.DirectPort != 0 {
+	if ls.Room != "" || ls.Node != "" || ls.NAT != "" || ls.DirectPort != 0 {
 		t.Errorf("stale identity/direct fields survived a reconnect: %+v", ls)
 	}
 	if ls.LastError == "" || ls.RetryIn != "8s" {

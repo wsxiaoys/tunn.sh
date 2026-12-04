@@ -61,14 +61,6 @@ func (m Model) formView(W int) string {
 	lines := []string{t.Bold.Render(title), "", keyRow, label(fieldName, "Name") + m.inputs[fieldName].View()}
 	if nodeTab {
 		lines = append(lines, label(fieldNote, "Note")+m.noteDisplay(inW))
-		box, st := "[ ]", t.Muted
-		if m.reach {
-			box, st = "[x]", t.Text
-		}
-		if m.focus == fieldReach {
-			st = t.Accent
-		}
-		lines = append(lines, label(fieldReach, "Access")+st.Render(box+" shared with peer nodes"))
 	}
 	lines = append(lines, "")
 	switch {
@@ -76,8 +68,6 @@ func (m Model) formView(W int) string {
 		lines = append(lines, t.Bad.Render("✗ "+m.formErr))
 	case nodeTab:
 		lines = append(lines,
-			t.Muted.Render("Your keys always reach it. Sharing also lets peer nodes reach it."),
-			"",
 			t.Muted.Render("Then on that node: ")+t.Accent.UnsetBold().Render(m.connectCmd()))
 	default:
 		lines = append(lines, t.Muted.Render("Authorizes an ssh device: it opens this TUI and can reach every node."))
@@ -164,7 +154,6 @@ func (m Model) helpView(W int) string {
 		row("run a command", cmd("ssh "+j+"+<name> '<cmd>'")),
 		row("copy files", cmd("scp file "+j+"+<name>:~/")),
 		row("connect a node", cmd(m.connectCmd())),
-		row("visibility", t.Key.Render("e")+t.Muted.Render("  edit a node, then toggle Access")),
 		row("room info", cmd(m.sshCmd+" info")),
 		row("pair an app", t.Key.Render("a")+t.Muted.Render("  on the devices tab, choose app")),
 		row("close room", t.Key.Render("x")+t.Muted.Render("  revokes every key")),

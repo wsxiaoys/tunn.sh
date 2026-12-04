@@ -78,7 +78,7 @@ type spliceHarness struct {
 }
 
 // newSpliceHarness starts edges A and B on one miniredis, seeds a room with
-// an admin and node gpu (reachable), and connects gpu to B.
+// an admin and node gpu, and connects gpu to B.
 func newSpliceHarness(t *testing.T) *spliceHarness {
 	t.Helper()
 	h := &spliceHarness{t: t, dir: t.TempDir(), mr: miniredis.RunT(t)}
@@ -181,10 +181,10 @@ Host *
 	return cfg
 }
 
-// seedNode (re)adds node gpu, reachable, to the room.
+// seedNode (re)adds node gpu to the room.
 func (h *spliceHarness) seedNode() {
 	h.t.Helper()
-	if _, err := h.st.AddMember(h.room, h.gpuKey, "gpu", store.Access{Node: true, Reachable: true}); err != nil {
+	if _, err := h.st.AddMember(h.room, h.gpuKey, "gpu", store.Access{Node: true}); err != nil {
 		h.t.Fatal(err)
 	}
 }
@@ -977,13 +977,10 @@ func TestSpliceAuthorization(t *testing.T) {
 	adminPub, _ := os.ReadFile(h.admin + ".pub")
 	admin := strings.Join(strings.Fields(string(adminPub))[:2], " ")
 
-	// In gpu's room: node idle (allowed for the admin, never connected) and
-	// node peer (it may reach only reachable nodes; idle is not one).
-	idle, peer := memberKey(t), memberKey(t)
-	for name, k := range map[string]string{"idle": idle, "peer": peer} {
-		if _, err := h.st.AddMember(h.room, k, name, store.Access{Node: true}); err != nil {
-			t.Fatal(err)
-		}
+	// In gpu's room: node idle (allowed for the admin, never connected).
+	idle := memberKey(t)
+	if _, err := h.st.AddMember(h.room, idle, "idle", store.Access{Node: true}); err != nil {
+		t.Fatal(err)
 	}
 	// Another room, whose admin outsider is no member of gpu's.
 	outsider := memberKey(t)
@@ -1015,7 +1012,6 @@ func TestSpliceAuthorization(t *testing.T) {
 		{"caller's room named, target held by B in another", interedge.Open{Room: other.ID, Target: h.gpuKey, Kind: "ssh", Caller: outsider}, interedge.ResultDenied},
 		{"target's room named, caller in another", interedge.Open{Room: other.ID, Target: h.gpuKey, Kind: "ssh", Caller: admin}, interedge.ResultDenied},
 		{"not allowed: a node on itself", interedge.Open{Room: h.room, Target: h.gpuKey, Kind: "ssh", Caller: h.gpuKey}, interedge.ResultDenied},
-		{"not allowed: a node on an unreachable node", interedge.Open{Room: h.room, Target: idle, Kind: "ssh", Caller: peer}, interedge.ResultDenied},
 		{"unauthorized, target not connected", interedge.Open{Room: h.room, Target: idle, Kind: "ssh", Caller: outsider}, interedge.ResultDenied},
 		{"B does not hold the target", interedge.Open{Room: h.room, Target: idle, Kind: "ssh", Caller: admin}, interedge.ResultOffline},
 		{"kind the node does not serve", interedge.Open{Room: h.room, Target: h.gpuKey, Kind: "bogus", Caller: admin}, interedge.ResultUnsupported},

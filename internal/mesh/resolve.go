@@ -10,13 +10,7 @@ import (
 // Allowed reports whether caller may open an inner session (SSH, or a web
 // terminal for devices) on target.
 func Allowed(caller, target store.Member) bool {
-	switch {
-	case caller.Kind != "":
-		return true // a device manages the room and reaches every node
-	case caller.Node && target.Reachable && caller.Key != target.Key:
-		return true // nodes reach reachable nodes
-	}
-	return false
+	return caller.Kind != "" || (caller.Node && caller.Key != target.Key)
 }
 
 // CallerKeys returns the keys allowed to open an inner SSH session on

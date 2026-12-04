@@ -30,7 +30,6 @@ func newKey(t *testing.T, comment string) string {
 
 var (
 	nodeOnly  = store.Access{Node: true}
-	reachable = store.Access{Node: true, Reachable: true}
 	sshDevice = store.Access{Kind: store.KindSSH}
 )
 
@@ -164,7 +163,7 @@ func TestHelpShowsSSHConfigFirst(t *testing.T) {
 					"log in ssh tunn.sh+<name>", "run a command ssh tunn.sh+<name> '<cmd>'",
 					"copy files scp file tunn.sh+<name>:~/",
 					"connect a node ssh tunn.sh connect | sh",
-					"visibility e edit a node, then toggle Access", "room info ssh tunn.sh info",
+					"room info ssh tunn.sh info",
 					"pair an app a on the devices tab, choose app", "close room x revokes every key",
 					"Node traffic is end-to-end encrypted: tunn.sh relays",
 					"ciphertext and never sees your terminal or files.",
@@ -213,25 +212,24 @@ func TestAuthorizeNodeKey(t *testing.T) {
 	if m.mode != modeForm || m.formTab != tabNodes {
 		t.Fatal("a should open the node form")
 	}
-	// Paste the key: the name is pre-filled from the comment; a new node
-	// is shared with peer nodes by default.
+	// Paste the key: the name is pre-filled from the comment.
 	m = send(m, tea.PasteMsg{Content: newKey(t, "dev@Box-1.local")})
 	if got := m.inputs[fieldName].Value(); got != "box-1" {
 		t.Fatalf("pre-filled name = %q", got)
 	}
-	m = send(m, keyPress("tab"), keyPress("tab"), keyPress("tab"), keyPress("enter"))
+	m = send(m, keyPress("tab"), keyPress("tab"), keyPress("enter"))
 	if m.mode != modeNormal {
 		t.Fatalf("form still open: %q", m.formErr)
 	}
 	mem := member(t, ms, m.roomID, "box-1")
-	if !mem.Node || !mem.Reachable || mem.Kind != "" {
+	if !mem.Node || mem.Kind != "" {
 		t.Fatalf("box-1 = %+v", mem)
 	}
-	if v := plain(m); !strings.Contains(v, "authorized box-1 (node, reachable)") {
+	if v := plain(m); !strings.Contains(v, "authorized box-1 (node)") {
 		t.Errorf("view:\n%s", v)
 	}
 
-	// Typed name; a new node is shared by default; a conflicting comment gets a suffix.
+	// Typed name; a conflicting comment gets a suffix.
 	m = send(m, keyPress("a"), tea.PasteMsg{Content: newKey(t, "x@box-1")})
 	if got := m.inputs[fieldName].Value(); got != "box-1-1" {
 		t.Fatalf("conflict suggestion = %q", got)
@@ -239,11 +237,11 @@ func TestAuthorizeNodeKey(t *testing.T) {
 	m = send(m, keyPress("tab"))
 	m.inputs[fieldName].SetValue("")
 	m = typeText(m, "mac")
-	m = send(m, keyPress("tab"), keyPress("tab"), keyPress("enter"))
-	if mem := member(t, ms, m.roomID, "mac"); !mem.Reachable {
+	m = send(m, keyPress("tab"), keyPress("enter"))
+	if mem := member(t, ms, m.roomID, "mac"); !mem.Node {
 		t.Fatalf("mac = %+v", mem)
 	}
-	if v := plain(m); !strings.Contains(v, "▸ mac") || !strings.Contains(v, "offline") || !strings.Contains(v, "visibility shared") {
+	if v := plain(m); !strings.Contains(v, "▸ mac") || !strings.Contains(v, "offline") {
 		t.Errorf("nodes:\n%s", v)
 	}
 }
@@ -251,7 +249,7 @@ func TestAuthorizeNodeKey(t *testing.T) {
 func TestAuthorizeSSHKey(t *testing.T) {
 	m, ms := newTestModel(t, 100, 30)
 	m = send(m, keyPress("2"), keyPress("a"))
-	if v := plain(m); !strings.Contains(v, "Authorize a key") || strings.Contains(v, "reachable") {
+	if v := plain(m); !strings.Contains(v, "Authorize a key") {
 		t.Fatalf("ssh-key form:\n%s", v)
 	}
 	m = send(m, tea.PasteMsg{Content: newKey(t, "me@phone")}, keyPress("tab"), keyPress("enter"))
@@ -319,12 +317,12 @@ func TestEditNode(t *testing.T) {
 	if m.mode != modeForm || m.editing != "gpu" || m.focus != fieldName {
 		t.Fatalf("edit form: mode=%v editing=%q focus=%d", m.mode, m.editing, m.focus)
 	}
-	if v := plain(m); !strings.Contains(v, "Edit gpu") || !strings.Contains(v, "SHA256:") || !strings.Contains(v, "[ ] shared with peer nodes") {
+	if v := plain(m); !strings.Contains(v, "Edit gpu") || !strings.Contains(v, "SHA256:") {
 		t.Errorf("edit view:\n%s", v)
 	}
 	m = typeText(m, "-1")
-	m = send(m, keyPress("tab"), keyPress("tab"), keyPress(" "), keyPress("esc"))
-	if mem := member(t, ms, m.roomID, "gpu-1"); !mem.Reachable {
+	m = send(m, keyPress("esc"))
+	if mem := member(t, ms, m.roomID, "gpu-1"); !mem.Node {
 		t.Fatalf("edited = %+v", mem)
 	}
 	// Dots are not allowed in names any more (single DNS label).
@@ -368,9 +366,8 @@ func TestEditNodeNote(t *testing.T) {
 }
 
 // Editing an existing node auto-saves without needing enter on the edit screen:
-// renaming saves on tab/esc, toggling visibility saves immediately on space,
-// and the note dialog saves on its single enter (esc in the note dialog still
-// cancels).
+// renaming saves on tab/esc, and the note dialog saves on its single enter
+// (esc in the note dialog still cancels).
 func TestEditNodeAutoSaves(t *testing.T) {
 	m, ms := newTestModel(t, 100, 30)
 	ms.AddMember(m.roomID, newKey(t, ""), "gpu", nodeOnly)
@@ -395,18 +392,12 @@ func TestEditNodeAutoSaves(t *testing.T) {
 		t.Fatalf("note not saved on first enter: %q", mem.Note)
 	}
 
-	// Visibility toggle saves immediately on space, with no enter needed.
-	m = send(m, keyPress("tab"), keyPress(" "))
-	if mem := member(t, ms, m.roomID, "gpu-1"); !mem.Reachable {
-		t.Fatalf("visibility not auto-saved on space: %+v", mem)
-	}
-
 	// Esc closes the edit screen while keeping all auto-saved edits.
 	m = send(m, keyPress("esc"))
 	if m.mode != modeNormal {
 		t.Fatalf("form should close on esc, mode=%v", m.mode)
 	}
-	if mem := member(t, ms, m.roomID, "gpu-1"); mem.Note != "gpu: training box" || !mem.Reachable {
+	if mem := member(t, ms, m.roomID, "gpu-1"); mem.Note != "gpu: training box" {
 		t.Fatalf("edits lost after form esc: %+v", mem)
 	}
 
@@ -536,7 +527,7 @@ func TestCopyCommand(t *testing.T) {
 func TestViewFitsTerminal(t *testing.T) {
 	for _, sz := range [][2]int{{40, 30}, {60, 24}, {80, 24}, {120, 40}} {
 		m, ms := newTestModel(t, sz[0], sz[1])
-		ms.AddMember(m.roomID, newKey(t, ""), "a-very-long-box-name-indeed", reachable)
+		ms.AddMember(m.roomID, newKey(t, ""), "a-very-long-box-name-indeed", nodeOnly)
 		m.refresh()
 		for name, v := range map[string]string{
 			"nodes":   m.render(),
@@ -610,7 +601,7 @@ func TestDetailBlockStaysPut(t *testing.T) {
 	nodes := func(m Model, ms *mesh.Mesh, n int) Model {
 		for i := 0; i < n; i++ {
 			name := fmt.Sprintf("node-%02d", i)
-			if _, err := ms.AddMember(m.roomID, newKey(t, ""), name, reachable); err != nil {
+			if _, err := ms.AddMember(m.roomID, newKey(t, ""), name, nodeOnly); err != nil {
 				t.Fatal(err)
 			}
 		}
@@ -724,7 +715,7 @@ func TestPreview(t *testing.T) {
 	empty = empty.WithPairing(pair.New(), nil)
 	fmt.Println(empty.render())
 	ms.AddMember(m.roomID, newKey(t, ""), "macbook", nodeOnly)
-	ms.AddMember(m.roomID, newKey(t, ""), "gpu-1", reachable)
+	ms.AddMember(m.roomID, newKey(t, ""), "gpu-1", nodeOnly)
 	ms.AddMember(m.roomID, newKey(t, ""), "phone", sshDevice)
 	m.refresh()
 	ms.AddDevice(m.roomID, newKey(t, ""), "chrome-macos")
@@ -889,7 +880,7 @@ func TestInviteNode(t *testing.T) {
 	if name == "" || strings.HasPrefix(name, "this ") {
 		t.Fatalf("machine got %q", name)
 	}
-	if mem := member(t, ms, m.roomID, name); !mem.Node || !mem.Reachable || mem.Kind != "" {
+	if mem := member(t, ms, m.roomID, name); !mem.Node || mem.Kind != "" {
 		t.Fatalf("enrolled = %+v", mem)
 	}
 	if m.tab != tabNodes || m.mode != modeNormal {
@@ -977,7 +968,7 @@ func TestLastSeenSSHKey(t *testing.T) {
 func TestResponsiveListHeight(t *testing.T) {
 	m, ms := newTestModel(t, 100, 40)
 	for i := 0; i < 10; i++ {
-		if _, err := ms.AddMember(m.roomID, newKey(t, ""), fmt.Sprintf("node-%02d", i), reachable); err != nil {
+		if _, err := ms.AddMember(m.roomID, newKey(t, ""), fmt.Sprintf("node-%02d", i), nodeOnly); err != nil {
 			t.Fatal(err)
 		}
 	}
@@ -1014,9 +1005,9 @@ func TestResponsiveListHeight(t *testing.T) {
 // it, a zero-match filter explains itself, and a tab switch drops it.
 func TestFilterNodes(t *testing.T) {
 	m, ms := newTestModel(t, 100, 40)
-	ms.AddMember(m.roomID, newKey(t, ""), "gpu-1", reachable)
-	ms.AddMember(m.roomID, newKey(t, ""), "gpu-2", reachable)
-	ms.AddMember(m.roomID, newKey(t, ""), "macbook", reachable)
+	ms.AddMember(m.roomID, newKey(t, ""), "gpu-1", nodeOnly)
+	ms.AddMember(m.roomID, newKey(t, ""), "gpu-2", nodeOnly)
+	ms.AddMember(m.roomID, newKey(t, ""), "macbook", nodeOnly)
 	m.refresh()
 	all := m.rowCount()
 
@@ -1088,7 +1079,7 @@ func TestFilterNodes(t *testing.T) {
 // The node detail block surfaces the node's edge region and NAT class.
 func TestNodeDetailRegionNAT(t *testing.T) {
 	m, ms := newTestModel(t, 100, 40)
-	ms.AddMember(m.roomID, newKey(t, ""), "gpu", reachable)
+	ms.AddMember(m.roomID, newKey(t, ""), "gpu", nodeOnly)
 	m.refresh()
 	mem := member(t, ms, m.roomID, "gpu")
 
@@ -1150,7 +1141,7 @@ func TestFilterKeepsLayoutStable(t *testing.T) {
 		for _, nodes := range []int{0, 6} {
 			m, ms := newTestModel(t, sz[0], sz[1])
 			for i := 0; i < nodes; i++ {
-				if _, err := ms.AddMember(m.roomID, newKey(t, ""), fmt.Sprintf("node-%02d", i), reachable); err != nil {
+				if _, err := ms.AddMember(m.roomID, newKey(t, ""), fmt.Sprintf("node-%02d", i), nodeOnly); err != nil {
 					t.Fatal(err)
 				}
 			}
@@ -1202,7 +1193,7 @@ func TestFilterKeepsLayoutStable(t *testing.T) {
 // the list pane instead of leaving a blank body.
 func TestFilterZeroMatchHint(t *testing.T) {
 	m, ms := newTestModel(t, 120, 40)
-	ms.AddMember(m.roomID, newKey(t, ""), "gpu", reachable)
+	ms.AddMember(m.roomID, newKey(t, ""), "gpu", nodeOnly)
 	m.refresh()
 	m = typeText(send(m, keyPress("/")), "zzz")
 	if m.rowCount() != 0 {
@@ -1225,7 +1216,7 @@ func TestFilterZeroMatchHint(t *testing.T) {
 func TestFilterArrowNavigation(t *testing.T) {
 	m, ms := newTestModel(t, 120, 40)
 	for _, name := range []string{"gpu-1", "gpu-2", "gpu-3"} {
-		ms.AddMember(m.roomID, newKey(t, ""), name, reachable)
+		ms.AddMember(m.roomID, newKey(t, ""), name, nodeOnly)
 	}
 	m.refresh()
 	m = typeText(send(m, keyPress("/")), "gpu")
@@ -1269,7 +1260,7 @@ func TestFilterArrowNavigation(t *testing.T) {
 // mesh reports no edge.
 func TestNodeDetailUptime(t *testing.T) {
 	m, ms := newTestModel(t, 120, 40)
-	ms.AddMember(m.roomID, newKey(t, ""), "gpu", reachable)
+	ms.AddMember(m.roomID, newKey(t, ""), "gpu", nodeOnly)
 	m.refresh()
 	mem := member(t, ms, m.roomID, "gpu")
 	m.now = time.Now()
