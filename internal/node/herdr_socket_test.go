@@ -12,11 +12,11 @@ import (
 func TestHerdrSocketEnv(t *testing.T) {
 	t.Setenv("HERDR_SOCKET_PATH", "/tmp/h.sock")
 	want := []string{"HERDR_SOCKET_PATH=/tmp/h.sock"}
-	if got := herdrSocketEnv(); !slices.Equal(got, want) {
+	if got := (herdrMuxer{}).ChildEnv(); !slices.Equal(got, want) {
 		t.Error(fmt.Sprintf("env = %q, want %q", got, want))
 	}
 	t.Setenv("HERDR_SOCKET_PATH", "")
-	if got := herdrSocketEnv(); len(got) != 0 {
+	if got := (herdrMuxer{}).ChildEnv(); len(got) != 0 {
 		t.Error(fmt.Sprintf("env = %q, want none with no socket to re-export", got))
 	}
 }

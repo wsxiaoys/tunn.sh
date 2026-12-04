@@ -73,12 +73,12 @@ func newAgentObserver(shell string, log io.Writer) *agentObserver {
 // active muxer, and a non-nil error when the muxer command failed so the caller
 // skips the snapshot instead of dropping live since timestamps.
 func sampleMuxerTabs(ctx context.Context, shell string) ([]Tab, error) {
-	t := term{shell: shell}
-	m := activeMuxer(ctx, t)
-	if m == nil || m.tabs == nil {
+	q := muxQuery{shell: shell, needCwd: false}
+	m := activeMuxer(ctx, q)
+	if m == nil {
 		return nil, nil
 	}
-	tabs, _, err := m.tabs(ctx, t)
+	tabs, _, err := m.Tabs(ctx, q)
 	if err != nil {
 		return nil, err
 	}

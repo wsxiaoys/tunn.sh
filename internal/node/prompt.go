@@ -56,10 +56,10 @@ func shellChoices() []shellChoice {
 	var out []shellChoice
 	for _, m := range muxers {
 		note := "not installed"
-		if _, err := exec.LookPath(m.name); err == nil {
+		if _, err := exec.LookPath(m.Name()); err == nil {
 			note = "installed"
 		}
-		out = append(out, shellChoice{label: m.name, value: m.attach, note: note})
+		out = append(out, shellChoice{label: m.Name(), value: m.AttachCmd(), note: note})
 	}
 	out = append(out, shellChoice{label: LoginShellName(), note: "your login shell"})
 	out = append(out, shellChoice{label: "other…", note: "type a command", custom: true})

@@ -44,7 +44,7 @@ func TestNestingEnv(t *testing.T) {
 func TestMuxersDropScreen(t *testing.T) {
 	const dropped = "scr" + "een"
 	for _, m := range muxers {
-		if m.name == dropped || programName(m.attach) == dropped {
+		if m.Name() == dropped || programName(m.AttachCmd()) == dropped {
 			t.Fatalf("the dropped muxer is still in the registry: %+v", m)
 		}
 	}
@@ -170,7 +170,7 @@ func TestHerdrTabs(t *testing.T) {
 		}
 		return nil, errors.New("unexpected " + name)
 	})
-	tabs, cwd, err := herdrTabs(context.Background(), term{shell: "herdr"})
+	tabs, cwd, err := (herdrMuxer{}).Tabs(context.Background(), muxQuery{shell: "herdr", needCwd: true})
 	if err != nil {
 		t.Fatalf("herdrTabs err = %v", err)
 	}
@@ -207,16 +207,16 @@ func TestHerdrWorkspaceLabels(t *testing.T) {
 		t.Errorf("herdrWorkspacesParse(bad) = %+v, want none", got)
 	}
 
-	tabs := []Tab{
-		{ID: "w1:t1", Workspace: "w1"},
-		{ID: "w3:t1", Workspace: "w3"},
+	tabs := []herdrParsedTab{
+		{tab: Tab{ID: "w1:t1", Workspace: "w1"}},
+		{tab: Tab{ID: "w3:t1", Workspace: "w3"}},
 	}
 	herdrMergeWorkspaceLabels(tabs, labels)
-	if tabs[0].WorkspaceLabel != "backend" {
-		t.Errorf("tab w1 label = %q, want backend", tabs[0].WorkspaceLabel)
+	if tabs[0].tab.WorkspaceLabel != "backend" {
+		t.Errorf("tab w1 label = %q, want backend", tabs[0].tab.WorkspaceLabel)
 	}
-	if tabs[1].WorkspaceLabel != "" {
-		t.Errorf("tab w3 label = %q, want empty", tabs[1].WorkspaceLabel)
+	if tabs[1].tab.WorkspaceLabel != "" {
+		t.Errorf("tab w3 label = %q, want empty", tabs[1].tab.WorkspaceLabel)
 	}
 }
 
@@ -238,7 +238,7 @@ func TestHerdrTabActions(t *testing.T) {
 		{"new", "", ""},
 		{"close", "w1:p1", ""},
 	} {
-		if err := muxerTabAction(ctx, hd, tc.action, tc.id, tc.ws, ""); err != nil {
+		if _, err := muxerTabAction(ctx, hd, tc.action, tc.id, tc.ws, ""); err != nil {
 			t.Fatalf("%s %s: %v", tc.action, tc.id, err)
 		}
 	}
@@ -285,12 +285,12 @@ func TestNewTabHarness(t *testing.T) {
 		{"herdr opencode", "herdr", herdrReply, "opencode", []string{"herdr tab create --focus --workspace w1F", "herdr pane run w1F:p9 opencode"}},
 		{"herdr pi", "herdr", herdrReply, "pi", []string{"herdr tab create --focus --workspace w1F", "herdr pane run w1F:p9 pi"}},
 		{"herdr antigravity", "herdr", herdrReply, "antigravity", []string{"herdr tab create --focus --workspace w1F", "herdr pane run w1F:p9 agy"}},
-		{"zellij plain", zellijShell, nil, "", []string{"zellij action new-tab"}},
-		{"zellij claude", zellijShell, nil, "claude", []string{"zellij action new-tab -- claude"}},
-		{"zellij codex", zellijShell, nil, "codex", []string{"zellij action new-tab -- codex"}},
-		{"zellij opencode", zellijShell, nil, "opencode", []string{"zellij action new-tab -- opencode"}},
-		{"zellij pi", zellijShell, nil, "pi", []string{"zellij action new-tab -- pi"}},
-		{"zellij antigravity", zellijShell, nil, "antigravity", []string{"zellij action new-tab -- agy"}},
+		{"zellij plain", zellijShell, nil, "", []string{"zellij -s tunn action new-tab"}},
+		{"zellij claude", zellijShell, nil, "claude", []string{"zellij -s tunn action new-tab -- claude"}},
+		{"zellij codex", zellijShell, nil, "codex", []string{"zellij -s tunn action new-tab -- codex"}},
+		{"zellij opencode", zellijShell, nil, "opencode", []string{"zellij -s tunn action new-tab -- opencode"}},
+		{"zellij pi", zellijShell, nil, "pi", []string{"zellij -s tunn action new-tab -- pi"}},
+		{"zellij antigravity", zellijShell, nil, "antigravity", []string{"zellij -s tunn action new-tab -- agy"}},
 	}
 	for _, tc := range cases {
 		t.Run(tc.name, func(t *testing.T) {
@@ -299,7 +299,7 @@ func TestNewTabHarness(t *testing.T) {
 				fn = func(string, []string) ([]byte, error) { return nil, nil }
 			}
 			calls := withRunLog(t, fn)
-			if err := muxerTabAction(context.Background(), term{shell: tc.shell}, "new", "", "w1F", tc.harness); err != nil {
+			if _, err := muxerTabAction(context.Background(), term{shell: tc.shell}, "new", "", "w1F", tc.harness); err != nil {
 				t.Fatalf("new: %v", err)
 			}
 			if strings.Join(*calls, ", ") != strings.Join(tc.want, ", ") {
@@ -375,14 +375,14 @@ func TestZellijTabActions(t *testing.T) {
 		{"new", ""},
 		{"close", "2"},
 	} {
-		if err := muxerTabAction(ctx, zl, tc.action, tc.id, "", ""); err != nil {
+		if _, err := muxerTabAction(ctx, zl, tc.action, tc.id, "", ""); err != nil {
 			t.Fatalf("%s: %v", tc.action, err)
 		}
 	}
 	want := []string{
-		"zellij action go-to-tab-by-id 2",
-		"zellij action new-tab",
-		"zellij action close-tab-by-id 2",
+		"zellij -s tunn action go-to-tab-by-id 2",
+		"zellij -s tunn action new-tab",
+		"zellij -s tunn action close-tab-by-id 2",
 	}
 	if strings.Join(*calls, ", ") != strings.Join(want, ", ") {
 		t.Errorf("ran %q, want %q", *calls, want)
@@ -395,19 +395,19 @@ func TestMuxerTabActionErrors(t *testing.T) {
 		return nil, nil
 	})
 	ctx := context.Background()
-	if err := muxerTabAction(ctx, term{shell: "bash -l"}, "select", "0", "", ""); err == nil {
+	if _, err := muxerTabAction(ctx, term{shell: "bash -l"}, "select", "0", "", ""); err == nil {
 		t.Error("a plain shell accepted a tab action")
 	}
-	if err := muxerTabAction(ctx, term{shell: "zellij"}, "select", "", "", ""); err == nil {
+	if _, err := muxerTabAction(ctx, term{shell: "zellij"}, "select", "", "", ""); err == nil {
 		t.Error("select without an id was accepted")
 	}
-	if err := muxerTabAction(ctx, term{shell: "zellij"}, "nope", "0", "", ""); err == nil {
+	if _, err := muxerTabAction(ctx, term{shell: "zellij"}, "nope", "0", "", ""); err == nil {
 		t.Error("an unknown action was accepted")
 	}
 	// An unknown harness must fail before any tab is created, whatever the
 	// muxer, so a mistyped name never leaves a dead tab behind.
 	for _, shell := range []string{"herdr", "zellij attach -c tunn"} {
-		if err := muxerTabAction(ctx, term{shell: shell}, "new", "", "w1F", "gpt"); err == nil {
+		if _, err := muxerTabAction(ctx, term{shell: shell}, "new", "", "w1F", "gpt"); err == nil {
 			t.Errorf("%s accepted an unknown harness", shell)
 		}
 	}
@@ -610,7 +610,7 @@ func TestHerdrPaneListStatus(t *testing.T) {
 		}
 		return nil, errors.New("unexpected " + name)
 	})
-	tabs, cwd, err := herdrTabs(context.Background(), term{shell: "herdr"})
+	tabs, cwd, err := (herdrMuxer{}).Tabs(context.Background(), muxQuery{shell: "herdr", needCwd: true})
 	if err != nil {
 		t.Fatalf("herdrTabs err = %v", err)
 	}
@@ -721,5 +721,199 @@ func TestTermStateStatusContract(t *testing.T) {
 	}
 	if got := string(hdTabs[0]["status"]); got != `{"state":"blocked","kind":"permission","msg":"Allow git push?"}` {
 		t.Errorf("herdr tab status = %s", got)
+	}
+}
+
+// ── Zellij 0.46+ alignment & session targeting ───────────────────────────────
+
+func TestZellijSession(t *testing.T) {
+	cases := map[string]string{
+		"zellij attach -c tunn":                 "tunn",
+		"zellij attach tunn":                    "tunn",
+		"zellij a -c work":                      "work",
+		"zellij a work":                         "work",
+		"zellij attach -b -c -f work":           "work",
+		"zellij attach --create --force work":   "work",
+		"zellij attach --index 0":               "",
+		"zellij attach -i 1 work":               "work",
+		"zellij -s dev":                         "dev",
+		"zellij --session dev":                  "dev",
+		"zellij --session=dev":                  "dev",
+		"/opt/homebrew/bin/zellij attach -c ok": "ok",
+		"zellij --config /etc/z.kdl -s prod":    "prod",
+		"zellij":                                "",
+		"zellij attach -c":                      "",
+		"zellij -s":                             "",
+		"herdr":                                 "",
+		"":                                      "",
+	}
+	for in, want := range cases {
+		if got := zellijSession(in); got != want {
+			t.Errorf("zellijSession(%q) = %q, want %q", in, got, want)
+		}
+	}
+}
+
+func TestZellijSessionPropagation(t *testing.T) {
+	calls := withRunLog(t, func(string, []string) ([]byte, error) { return []byte(`[]`), nil })
+	ctx := context.Background()
+
+	// Named session propagates -s <name> before action on every CLI call.
+	named := term{shell: "zellij attach -c work"}
+	_ = muxerCwd(ctx, named)
+	_, _, _ = (zellijMuxer{}).Tabs(ctx, named.muxQuery(true))
+	_, _ = muxerTabAction(ctx, named, "select", "1", "", "")
+	_, _ = muxerTabAction(ctx, named, "new", "", "", "claude")
+	_, _ = muxerTabAction(ctx, named, "close", "1", "", "")
+
+	// Bare zellij (no session in --shell) omits -s.
+	bare := term{shell: "zellij"}
+	_ = muxerCwd(ctx, bare)
+	_, _ = muxerTabAction(ctx, bare, "select", "2", "", "")
+
+	want := []string{
+		"zellij -s work action list-panes --json",
+		"zellij -s work action list-panes --json",
+		"zellij -s work action go-to-tab-by-id 1",
+		"zellij -s work action new-tab -- claude",
+		"zellij -s work action close-tab-by-id 1",
+		"zellij action list-panes --json",
+		"zellij action go-to-tab-by-id 2",
+	}
+	if strings.Join(*calls, ", ") != strings.Join(want, ", ") {
+		t.Errorf("ran %q, want %q", *calls, want)
+	}
+}
+
+// TestZellij046Fixture pins parsing of real Zellij 0.46.1 `list-panes --json`:
+// plugin panes are skipped (in both Cwd and Tabs), PascalCase program_status[]
+// entries roll up by priority, and harness detection uses program_status[].app
+// first, falling back to pane_command when no PID is reported.
+func TestZellij046Fixture(t *testing.T) {
+	work := t.TempDir()
+	pluginDir := t.TempDir()
+	out := []byte(`[
+		{
+			"id": 0,
+			"tab_id": 0,
+			"tab_name": "Tab #1",
+			"is_plugin": true,
+			"is_focused": true,
+			"pane_cwd": ` + strconv.Quote(pluginDir) + `,
+			"pane_command": "zellij:tab-bar",
+			"program_status": []
+		},
+		{
+			"id": 1,
+			"tab_id": 0,
+			"tab_name": "Tab #1",
+			"is_plugin": false,
+			"is_focused": true,
+			"pane_cwd": ` + strconv.Quote(work) + `,
+			"pane_command": "/bin/zsh",
+			"program_status": [
+				{"id": null, "state": "Working", "kind": "", "app": "claude", "msg": "Running tests"},
+				{"id": null, "state": "Blocked", "kind": "Permission", "app": "claude", "msg": "Allow git push?"}
+			]
+		},
+		{
+			"id": 2,
+			"tab_id": 1,
+			"tab_name": "codex-tab",
+			"is_plugin": false,
+			"is_focused": false,
+			"pane_cwd": "/nope",
+			"pane_command": "/usr/local/bin/codex --full-auto",
+			"program_status": []
+		},
+		{
+			"id": 3,
+			"tab_id": 2,
+			"tab_name": "plugin-only",
+			"is_plugin": true,
+			"is_focused": false,
+			"pane_cwd": "/nope",
+			"pane_command": "zellij:status-bar",
+			"program_status": []
+		},
+		{
+			"id": 4,
+			"tab_id": 3,
+			"tab_name": "node-claude",
+			"is_plugin": false,
+			"is_focused": false,
+			"pane_cwd": "/nope",
+			"pane_command": "node /Users/x/.nvm/lib/node_modules/@anthropic-ai/claude-code/cli.js",
+			"status": {"state": "done"}
+		}
+	]`)
+
+	// zellijPaneCwd ignores the focused plugin pane and picks the non-plugin pane.
+	if got := zellijPaneCwd(out); got != work {
+		t.Fatalf("zellijPaneCwd = %q, want %q", got, work)
+	}
+
+	tabs, cwd := zellijTabsParse(zellijPanes(out))
+	if cwd != work {
+		t.Fatalf("cwd = %q, want %q", cwd, work)
+	}
+	// Plugin-only tab (tab_id=2) is filtered out.
+	if len(tabs) != 3 {
+		t.Fatalf("len(tabs) = %d, want 3: %+v", len(tabs), tabs)
+	}
+
+	// Tab 0: program_status[] rolls up Blocked/Permission over Working, app -> claude.
+	if tabs[0].ID != "0" || !tabs[0].Active || tabs[0].Harness != harnessClaude {
+		t.Errorf("tab 0 = %+v, want id=0 active harness=claude", tabs[0])
+	}
+	if tabs[0].Status == nil || tabs[0].Status.State != "blocked" || tabs[0].Status.Kind != "permission" || tabs[0].Status.Msg != "Allow git push?" {
+		t.Errorf("tab 0 status = %+v, want blocked/permission", tabs[0].Status)
+	}
+
+	// Tab 1: empty program_status -> harness from pane_command, nil status.
+	if tabs[1].ID != "1" || tabs[1].Harness != harnessCodex || tabs[1].Status != nil {
+		t.Errorf("tab 1 = %+v, want id=1 harness=codex status=nil", tabs[1])
+	}
+
+	// Tab 3: node-wrapped pane_command -> claude, rawStatus fallback -> done.
+	if tabs[2].ID != "3" || tabs[2].Harness != harnessClaude {
+		t.Errorf("tab 2 = %+v, want id=3 harness=claude", tabs[2])
+	}
+	if tabs[2].Status == nil || tabs[2].Status.State != "done" {
+		t.Errorf("tab 2 status = %+v, want done fallback", tabs[2].Status)
+	}
+}
+
+// TestSampleMuxerTabsSkipsHerdrPaneCurrent verifies that agentObserver's
+// sampleMuxerTabs passes needCwd=false so herdr does not fork `herdr pane
+// current` on every 3-second agent poll.
+func TestSampleMuxerTabsSkipsHerdrPaneCurrent(t *testing.T) {
+	calls := withRunLog(t, func(name string, args []string) ([]byte, error) {
+		if name == "herdr" && len(args) >= 2 {
+			switch args[0] + " " + args[1] {
+			case "pane current":
+				t.Errorf("sampleMuxerTabs unexpectedly ran `herdr pane current`")
+				return nil, errors.New("should not run")
+			case "tab list":
+				return []byte(`{"result":{"tabs":[{"tab_id":"w1:t1","workspace_id":"w1","label":"agents","focused":true}]}}`), nil
+			case "workspace list":
+				return []byte(`{"result":{"workspaces":[{"workspace_id":"w1","label":"api"}]}}`), nil
+			case "pane list":
+				return []byte(`{"result":{"panes":[{"pane_id":"w1:p1","tab_id":"w1:t1","focused":true,"agent":"claude","status":{"state":"working"}}]}}`), nil
+			}
+		}
+		return nil, errors.New("unexpected " + name)
+	})
+	tabs, err := sampleMuxerTabs(context.Background(), "herdr")
+	if err != nil {
+		t.Fatalf("sampleMuxerTabs err = %v", err)
+	}
+	if len(tabs) != 1 || tabs[0].Harness != harnessClaude || tabs[0].Status == nil || tabs[0].Status.State != "working" {
+		t.Fatalf("tabs = %+v", tabs)
+	}
+	for _, c := range *calls {
+		if c == "herdr pane current" {
+			t.Errorf("calls = %q, must not include `herdr pane current`", *calls)
+		}
 	}
 }

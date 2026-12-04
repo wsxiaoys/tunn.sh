@@ -127,8 +127,8 @@ func TestShellChoicesListsMuxersThenShellThenOther(t *testing.T) {
 	// The value is each muxer's attach-or-create invocation, not its bare
 	// name: picking zellij must land back in the one session.
 	for i, m := range muxers {
-		if choices[i].label != m.name || choices[i].value != m.attach {
-			t.Errorf("choice %d = %+v, want label %q value %q", i, choices[i], m.name, m.attach)
+		if choices[i].label != m.Name() || choices[i].value != m.AttachCmd() {
+			t.Errorf("choice %d = %+v, want label %q value %q", i, choices[i], m.Name(), m.AttachCmd())
 		}
 	}
 	login := choices[len(muxers)]
