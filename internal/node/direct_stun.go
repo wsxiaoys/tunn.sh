@@ -127,7 +127,7 @@ func (d *directLink) spray(token string, cands []proto.Candidate, seen chan stru
 // process-wide netmon.Subscribe, so this listener shares one poll loop with
 // every other consumer in the process.
 func (d *directLink) keepaliveLoop(ctx context.Context) {
-	changes, unsub := subscribeNetmon(ctx)
+	changes, unsub := netmonSubscribe()(ctx)
 	if unsub != nil {
 		defer unsub()
 	}
