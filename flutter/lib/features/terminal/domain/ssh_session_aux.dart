@@ -21,8 +21,8 @@ abstract interface class SshSessionAux {
   /// Runs one tab [action] on the attached muxer and returns the updated
   /// state, or null when the node refused it or is unreachable. [id] addresses
   /// `select` / `close`; [workspace] scopes a herdr `new`; [harness] starts a
-  /// coding agent there (`claude` / `codex` / `opencode` / `pi`), empty for a
-  /// plain shell.
+  /// coding agent there (`claude` / `codex` / `opencode` / `pi` /
+  /// `antigravity`), empty for a plain shell.
   Future<TermState?> tabAction(
     TerminalTabAction action, {
     String? id,

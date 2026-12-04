@@ -429,16 +429,19 @@ func TestNewTabHarness(t *testing.T) {
 		{"tmux codex", tmuxShell, nil, "codex", []string{"tmux new-window", "tmux send-keys codex Enter"}},
 		{"tmux opencode", tmuxShell, nil, "opencode", []string{"tmux new-window", "tmux send-keys opencode Enter"}},
 		{"tmux pi", tmuxShell, nil, "pi", []string{"tmux new-window", "tmux send-keys pi Enter"}},
+		{"tmux antigravity", tmuxShell, nil, "antigravity", []string{"tmux new-window", "tmux send-keys agy Enter"}},
 		{"herdr plain", "herdr", herdrReply, "", []string{"herdr tab create --focus --workspace w1F"}},
 		{"herdr claude", "herdr", herdrReply, "claude", []string{"herdr tab create --focus --workspace w1F", "herdr pane run w1F:p9 claude"}},
 		{"herdr codex", "herdr", herdrReply, "codex", []string{"herdr tab create --focus --workspace w1F", "herdr pane run w1F:p9 codex"}},
 		{"herdr opencode", "herdr", herdrReply, "opencode", []string{"herdr tab create --focus --workspace w1F", "herdr pane run w1F:p9 opencode"}},
 		{"herdr pi", "herdr", herdrReply, "pi", []string{"herdr tab create --focus --workspace w1F", "herdr pane run w1F:p9 pi"}},
+		{"herdr antigravity", "herdr", herdrReply, "antigravity", []string{"herdr tab create --focus --workspace w1F", "herdr pane run w1F:p9 agy"}},
 		{"zellij plain", zellijShell, nil, "", []string{"zellij action new-tab"}},
 		{"zellij claude", zellijShell, nil, "claude", []string{"zellij action new-tab -- claude"}},
 		{"zellij codex", zellijShell, nil, "codex", []string{"zellij action new-tab -- codex"}},
 		{"zellij opencode", zellijShell, nil, "opencode", []string{"zellij action new-tab -- opencode"}},
 		{"zellij pi", zellijShell, nil, "pi", []string{"zellij action new-tab -- pi"}},
+		{"zellij antigravity", zellijShell, nil, "antigravity", []string{"zellij action new-tab -- agy"}},
 	}
 	for _, tc := range cases {
 		t.Run(tc.name, func(t *testing.T) {
@@ -454,6 +457,32 @@ func TestNewTabHarness(t *testing.T) {
 				t.Errorf("ran %q, want %q", *calls, tc.want)
 			}
 		})
+	}
+}
+
+// TestNormalizeHarness pins the muxer-label → canonical-vocabulary mapping,
+// including Antigravity, whose label may be the product name or the launcher.
+func TestNormalizeHarness(t *testing.T) {
+	cases := map[string]string{
+		"claude":          harnessClaude,
+		"claude-code":     harnessClaude,
+		"claudecode":      harnessClaude,
+		"codex":           harnessCodex,
+		"codex-cli":       harnessCodex,
+		"opencode":        harnessOpencode,
+		"open-code":       harnessOpencode,
+		"pi":              harnessPi,
+		"pi-coding-agent": harnessPi,
+		"antigravity":     harnessAntigravity,
+		"agy":             harnessAntigravity,
+		"Antigravity":     harnessAntigravity,
+		"":                "",
+		"bogus":           "",
+	}
+	for in, want := range cases {
+		if got := normalizeHarness(in); got != want {
+			t.Errorf("normalizeHarness(%q) = %q, want %q", in, got, want)
+		}
 	}
 }
 

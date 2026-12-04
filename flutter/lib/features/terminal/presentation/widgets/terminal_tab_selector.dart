@@ -414,7 +414,8 @@ Future<void> showTerminalTabSelector({
 }
 
 /// One choice of the new-tab picker's Agent dropdown: the wire [harness] value
-/// (`claude` / `codex` / `opencode` / `pi`) and its menu [label].
+/// (`claude` / `codex` / `opencode` / `pi` / `antigravity`) and its menu
+/// [label].
 class TerminalHarnessChoice {
   const TerminalHarnessChoice(this.harness, this.label);
 
@@ -422,11 +423,13 @@ class TerminalHarnessChoice {
   final String label;
 }
 
-/// The coding agents a new tab can start, alphabetical by label: the order the
-/// Agent dropdown falls back to when the node reports no agent in any tab. The
-/// wire values are the node's fixed launch list.
+/// The coding agents a new tab can start. Claude leads the list so it is the
+/// default when the node reports no agent in any tab; the rest follow
+/// alphabetical by label, the order the Agent dropdown falls back to. The wire
+/// values are the node's fixed launch list.
 const terminalNewTabHarnesses = <TerminalHarnessChoice>[
   TerminalHarnessChoice('claude', 'Claude Code'),
+  TerminalHarnessChoice('antigravity', 'Antigravity'),
   TerminalHarnessChoice('codex', 'Codex'),
   TerminalHarnessChoice('opencode', 'OpenCode'),
   TerminalHarnessChoice('pi', 'Pi'),

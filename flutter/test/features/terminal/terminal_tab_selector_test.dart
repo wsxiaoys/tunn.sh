@@ -475,6 +475,31 @@ void main() {
       expect(session.calls, [(TerminalTabAction.newTab, null, '', '')]);
     });
 
+    testWidgets('Antigravity starts its agy wire value', (tester) async {
+      final session = _TabsController(muxer: 'tmux', tabs: _tmuxTabs);
+      addTearDown(session.dispose);
+      await tester.pumpWidget(page(session));
+      await tester.tap(find.byKey(terminalTabCountButtonKey));
+      await tester.pumpAndSettle();
+
+      await tester.tap(find.byKey(terminalTabSelectorNewTabKey));
+      await tester.pumpAndSettle();
+      await tester.tap(find.byKey(terminalNewTabAgentMenuKey));
+      await tester.pumpAndSettle();
+
+      // Antigravity sits in the fixed Agent list with its own wire value.
+      expect(
+        find.byKey(terminalNewTabHarnessKey('antigravity')),
+        findsOneWidget,
+      );
+      await tester.tap(find.byKey(terminalNewTabHarnessKey('antigravity')));
+      await tester.pumpAndSettle();
+
+      expect(session.calls, [
+        (TerminalTabAction.newTab, null, '', 'antigravity'),
+      ]);
+    });
+
     testWidgets('Agent starts its default agent on a tap', (tester) async {
       final session = _TabsController(muxer: 'tmux', tabs: _tmuxTabs);
       addTearDown(session.dispose);

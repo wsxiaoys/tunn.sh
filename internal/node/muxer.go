@@ -212,12 +212,16 @@ func muxerTabAction(ctx context.Context, t term, action, id, workspace, harness 
 
 // harnessCommand is the shell command a harness name launches in a new tab.
 // The list is fixed — "claude", "codex", "opencode", "pi" each run the
-// program of that name — and an empty harness launches nothing (a plain
-// shell). Any other name is an error, so a tab is never left silently dead.
+// program of that name, and an empty harness launches nothing (a plain
+// shell). "antigravity" is the one that does not: its launcher binary is
+// "agy", so the name maps to a command rather than repeating itself. Any
+// other name is an error, so a tab is never left silently dead.
 func harnessCommand(harness string) (string, error) {
 	switch harness {
 	case "", harnessClaude, harnessCodex, harnessOpencode, harnessPi:
 		return harness, nil
+	case harnessAntigravity:
+		return "agy", nil
 	}
 	return "", fmt.Errorf("unknown harness %q", harness)
 }
@@ -513,7 +517,8 @@ type rawPaneStatus struct {
 }
 
 // normalizeHarness maps a muxer-reported agent label to our canonical harness
-// vocabulary ("claude", "codex", "opencode", "pi"), or "" when unknown.
+// vocabulary ("claude", "codex", "opencode", "pi", "antigravity"), or "" when
+// unknown.
 func normalizeHarness(name string) string {
 	switch strings.ToLower(strings.TrimSpace(name)) {
 	case "claude", "claude-code", "claudecode":
@@ -524,6 +529,8 @@ func normalizeHarness(name string) string {
 		return harnessOpencode
 	case "pi", "pi-coding-agent":
 		return harnessPi
+	case "antigravity", "agy":
+		return harnessAntigravity
 	default:
 		return ""
 	}

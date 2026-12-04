@@ -128,7 +128,7 @@ class ConversationSnapshot {
 
   final String tabId;
 
-  /// `claude`, `codex`, `opencode` or `pi`.
+  /// `claude`, `codex`, `opencode`, `pi` or `antigravity`.
   final String harness;
 
   /// The transcript's session id; echoed back so the node can detect a

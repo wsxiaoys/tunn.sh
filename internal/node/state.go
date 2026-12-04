@@ -39,9 +39,10 @@ type Tab struct {
 	Active         bool         `json:"active"`
 	Status         *AgentStatus `json:"status,omitempty"`
 	// Harness names the coding agent detected in this tab ("claude",
-	// "codex", "opencode", "pi"), or is omitted when none is proven. It is
-	// never set for tmux. Detection reads process metadata only — never a
-	// transcript file — so a state poll stays cheap.
+	// "codex", "opencode", "pi", "antigravity"), or is omitted when none
+	// is proven. It is never set for tmux. Detection reads process
+	// metadata only — never a transcript file — so a state poll stays
+	// cheap.
 	Harness string `json:"harness,omitempty"`
 
 	// panes holds the tab's pane PIDs as the muxer reported them. It never
@@ -83,9 +84,9 @@ type TermState struct {
 // request, and over webproto in a FrameTabAction payload.
 //
 // Harness names the coding agent a "new" tab should launch ("claude",
-// "codex", "opencode", "pi"); empty means a plain shell, today's behaviour.
-// It is honoured only for "new", and an unknown name is an error rather than
-// a silently dead tab.
+// "codex", "opencode", "pi", "antigravity"); empty means a plain shell,
+// today's behaviour. It is honoured only for "new", and an unknown name is
+// an error rather than a silently dead tab.
 type tabRequest struct {
 	Action    string `json:"action"`
 	ID        string `json:"id"`

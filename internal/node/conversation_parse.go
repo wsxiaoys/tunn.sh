@@ -43,10 +43,11 @@ const convByteLimit = 4 << 20
 // conversation harness names, as they appear on TermState / Tab and on the
 // conversation reply.
 const (
-	harnessClaude   = "claude"
-	harnessCodex    = "codex"
-	harnessOpencode = "opencode"
-	harnessPi       = "pi"
+	harnessClaude      = "claude"
+	harnessCodex       = "codex"
+	harnessOpencode    = "opencode"
+	harnessPi          = "pi"
+	harnessAntigravity = "antigravity"
 )
 
 // ── XML magic blocks ───────────────────────────────────────────────────────
@@ -170,6 +171,11 @@ func parseTranscript(harness string, data []byte) ([]convMessage, string) {
 			m, lineModel, ok = parseCodexLine(line)
 		case harnessPi:
 			m, lineModel, ok = parsePiLine(line)
+		case harnessAntigravity:
+			// Antigravity's own transcript format is not parsed yet
+			// (resume/conversation view is a later card): its lines are
+			// read with the Claude reader until a real parser lands.
+			m, lineModel, ok = parseClaudeLine(line)
 		default:
 			m, lineModel, ok = parseClaudeLine(line)
 		}

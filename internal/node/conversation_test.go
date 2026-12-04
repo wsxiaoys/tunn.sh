@@ -606,6 +606,11 @@ func TestClassifyProc(t *testing.T) {
 		// Node-wrapped installs: the package path names the harness.
 		{"node", []string{"node", "/usr/lib/node_modules/@anthropic-ai/claude-code/cli.js"}, harnessClaude},
 		{"node", []string{"node", "/usr/lib/node_modules/@openai/codex/bin/codex.js"}, harnessCodex},
+		// Antigravity: the launcher binary is agy, and a node-wrapped
+		// install carries the package path in argv.
+		{"agy", nil, harnessAntigravity},
+		{"node", []string{"node", "/usr/local/bin/agy"}, harnessAntigravity},
+		{"node", []string{"node", "/opt/lib/node_modules/antigravity/dist/cli.js"}, harnessAntigravity},
 		{"bash", []string{"bash", "-l"}, ""},
 		{"vim", []string{"vim", "notes.txt"}, ""},
 		{"node", []string{"node", "server.js"}, ""},
@@ -648,6 +653,15 @@ func TestFindAgent(t *testing.T) {
 	}
 	if h, _, ok := findAgent(same, 10); !ok || h != harnessClaude {
 		t.Fatalf("findAgent(same agent twice) = %q ok=%v", h, ok)
+	}
+	// An Antigravity launcher is classified from its binary name (agy), the
+	// same way as any other agent.
+	agy := []procInfo{
+		{PID: 10, PPID: 1, Exe: "/bin/bash"},
+		{PID: 20, PPID: 10, Exe: "/usr/local/bin/agy"},
+	}
+	if h := detectHarness(agy, 10); h != harnessAntigravity {
+		t.Fatalf("detectHarness(agy) = %q, want %q", h, harnessAntigravity)
 	}
 }
 
@@ -898,6 +912,7 @@ func TestFetchConversationFreshAgentSession(t *testing.T) {
 		{harnessCodex, "/usr/local/bin/codex"},
 		{harnessPi, "/usr/local/bin/pi"},
 		{harnessOpencode, "/usr/local/bin/opencode"},
+		{harnessAntigravity, "/usr/local/bin/agy"},
 	} {
 		t.Run(h.name, func(t *testing.T) {
 			withHome(t, t.TempDir())
