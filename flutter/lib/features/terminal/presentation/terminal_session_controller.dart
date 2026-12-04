@@ -176,7 +176,7 @@ class TerminalSessionController extends ChangeNotifier {
   bool? _userPreferChat;
   bool _returnToChatOnUnblock = false;
   String? _returnToChatTabId;
-  // The tab the loaded conversation belongs to ('' for the plain shell).
+  // The tab the loaded conversation belongs to (or '' when none).
   String _conversationTabId = '';
   ConversationSnapshot? _conversation;
   List<ConversationMessage> _messages = const [];
@@ -185,7 +185,7 @@ class TerminalSessionController extends ChangeNotifier {
   // rendered after [_messages] as user bubbles until a poll confirms them.
   List<_PendingPrompt> _pending = const [];
   int _pendingSerial = 0;
-  // The last conversation seen per tab ('' for the plain shell), so returning
+  // The last conversation seen per tab, so returning
   // to a tab or reopening the Chat view paints at once while the poll catches
   // up. Dropped with the connection.
   final Map<String, _CachedConversation> _conversationCache = {};
@@ -268,7 +268,7 @@ class TerminalSessionController extends ChangeNotifier {
   String get activeHarness => activeTab?.harness ?? '';
 
   /// The tab a conversation request addresses: the focused tab's id, or empty
-  /// for the plain shell.
+  /// when there is no tab.
   String get _conversationTarget => hasTabs ? (activeTab?.id ?? '') : '';
 
   /// Whether the Chat view is showing instead of the terminal.
@@ -304,7 +304,7 @@ class TerminalSessionController extends ChangeNotifier {
 
   static const _pendingIdPrefix = 'pending:';
 
-  /// The tab the shown conversation belongs to ('' for the plain shell).
+  /// The tab the shown conversation belongs to (or '' when none).
   String get conversationTabId => _conversationTabId;
 
   /// Whether the last conversation fetch failed with nothing loaded yet (an
@@ -385,9 +385,9 @@ class TerminalSessionController extends ChangeNotifier {
   }
 
   /// Decides, once, which view this session opens in: the Chat view when the
-  /// Appearance preference asks for it and the focused tab (or the plain shell)
-  /// runs a coding agent, and the terminal otherwise — a plain shell or a node
-  /// that reports no harness always lands on the terminal.
+  /// Appearance preference asks for it and the focused tab runs a coding agent,
+  /// and the terminal otherwise — a plain shell or a node that reports no
+  /// harness always lands on the terminal.
   /// It runs a single time per session, so a switch made by hand afterwards
   /// wins for the rest of the session.
   void _resolveOpeningView() {
@@ -710,8 +710,7 @@ class TerminalSessionController extends ChangeNotifier {
     _fetchingConversation = false;
   }
 
-  /// Whether a conversation is cached for tab [tabId] ('' for the plain
-  /// shell).
+  /// Whether a conversation is cached for tab [tabId].
   @visibleForTesting
   bool hasCachedConversation(String tabId) =>
       _conversationCache.containsKey(tabId);

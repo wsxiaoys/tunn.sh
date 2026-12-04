@@ -31,8 +31,8 @@ abstract interface class SshSessionAux {
   });
 
   /// The coding-agent conversation bound to tab [tabId] (empty: the active
-  /// tab or the plain shell) since [cursor]; null when the node is unreachable
-  /// or does not know the op.
+  /// tab) since [cursor]; null when the node is unreachable or does not know
+  /// the op.
   Future<ConversationSnapshot?> fetchConversation({
     String? tabId,
     String? cursor,

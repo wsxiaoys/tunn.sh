@@ -5,21 +5,13 @@ import (
 	"testing"
 )
 
-// esc is the OSC 7501 introducer, st the string terminator, bel the bell
-// terminator. The muxer's own records carry the sequence (see rawStatus in
-// muxer.go); the node no longer parses it off a plain shell's PTY.
+// esc is the OSC 7501 introducer and st is the string terminator. The muxer's
+// own records carry the sequence (see rawStatus in muxer.go); the node no
+// longer parses it off a plain shell's PTY.
 const (
 	esc = "\x1b]7501;"
 	st  = "\x1b\\"
-	bel = "\a"
 )
-
-// TestOsc7501Terminators pins the escape framing.
-func TestOsc7501Terminators(t *testing.T) {
-	if esc != "\x1b]7501;" || st != "\x1b\\" || bel != "\a" {
-		t.Fatalf("esc=%q st=%q bel=%q", esc, st, bel)
-	}
-}
 
 // TestNewAgentStatus pins the validation a muxer record's status goes through:
 // the state must be one of the five the contract names, and kind is honored

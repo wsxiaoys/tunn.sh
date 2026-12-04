@@ -46,8 +46,8 @@ class TerminalHeader extends StatelessWidget {
   final VoidCallback? onToggleKeyboardCompose;
 
   /// Switches between the terminal and the Chat view. The button shows only
-  /// while the focused tab (or the plain shell) runs a coding agent, or while
-  /// the Chat view is open; null hides it.
+  /// while the focused tab runs a coding agent, or while the Chat view is
+  /// open; null hides it.
   final VoidCallback? onToggleChat;
 
   @override
