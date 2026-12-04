@@ -1,0 +1,446 @@
+import 'dart:async';
+import 'dart:ffi';
+
+import 'package:conduit/core/storage/local_kv_store.dart';
+import 'package:conduit/core/theme/theme_controller.dart';
+import 'package:conduit/features/app_lock/presentation/app_lock_controller.dart';
+import 'package:conduit/features/browser/data/browser_storage_repository.dart';
+import 'package:conduit/features/room/data/native_room_watch.dart';
+import 'package:conduit/features/room/domain/room_identity.dart';
+import 'package:conduit/features/room/domain/room_info.dart';
+import 'package:conduit/features/room/domain/room_target.dart';
+import 'package:conduit/features/room/presentation/room_controller.dart';
+import 'package:conduit/features/room/presentation/room_shell.dart';
+import 'package:conduit/features/sftp/domain/sftp_session.dart';
+import 'package:conduit/features/terminal/data/tunn_dial_library.dart';
+import 'package:conduit/features/terminal/domain/conversation.dart';
+import 'package:conduit/features/terminal/domain/node_status.dart';
+import 'package:conduit/features/terminal/domain/ssh_session_aux.dart';
+import 'package:conduit/features/terminal/domain/ssh_terminal_repository.dart';
+import 'package:conduit/features/terminal/domain/ssh_terminal_session.dart';
+import 'package:conduit/features/terminal/domain/term_state.dart';
+import 'package:conduit/features/terminal/presentation/terminal_workspace_controller.dart';
+import 'package:flutter/material.dart';
+import 'package:flutter_test/flutter_test.dart';
+
+import '../../support/test_doubles.dart';
+
+class _FakeWatchHandle implements RoomWatchHandle {
+  final StreamController<String> controller = StreamController<String>();
+  int stopCount = 0;
+
+  @override
+  Stream<String> get lines => controller.stream;
+
+  @override
+  void stop() {
+    stopCount += 1;
+    if (!controller.isClosed) {
+      unawaited(controller.close());
+    }
+  }
+}
+
+class _FakeRoomWatchSource implements RoomWatchSource {
+  final List<_FakeWatchHandle> handles = [];
+
+  _FakeWatchHandle get latest => handles.last;
+
+  @override
+  RoomWatchHandle start({
+    required RelayConfig relay,
+    required RoomIdentity identity,
+    String relayHostKey = '',
+  }) {
+    final handle = _FakeWatchHandle();
+    handles.add(handle);
+    return handle;
+  }
+}
+
+class _AuxTerminalSession extends FakeTerminalSession implements SshSessionAux {
+  _AuxTerminalSession(this.state);
+
+  TermState state;
+  final List<String> selectedTabs = [];
+
+  @override
+  Future<TermState?> fetchState() async => state;
+
+  @override
+  Future<TermState?> tabAction(
+    TerminalTabAction action, {
+    String? id,
+    String? workspace,
+    String? harness,
+  }) async {
+    if (action == TerminalTabAction.select && id != null) {
+      selectedTabs.add(id);
+      state = TermState(
+        muxer: state.muxer,
+        tabs: [
+          for (final tab in state.tabs) tab.copyWith(active: tab.id == id),
+        ],
+      );
+      return state;
+    }
+    return state;
+  }
+
+  @override
+  Future<ConversationSnapshot?> fetchConversation({
+    String? tabId,
+    String? cursor,
+    String? sessionId,
+  }) async => null;
+
+  @override
+  Future<ConversationSendResult> sendConversationPrompt(
+    String text, {
+    String? tabId,
+  }) async => const ConversationSendResult.refused('unused');
+
+  @override
+  Future<ExecOutput> exec(
+    String command, {
+    Duration timeout = const Duration(seconds: 8),
+  }) async => const ExecOutput(exitCode: 0, stdout: '', stderr: '');
+
+  @override
+  Future<SftpSession> openSftp() async => throw UnimplementedError();
+}
+
+class _SingleSessionRepo implements SshTerminalRepository {
+  _SingleSessionRepo(this.session);
+
+  final SshTerminalSession session;
+
+  @override
+  Future<SshTerminalSession> connect(
+    RoomTarget host, {
+    required int columns,
+    required int rows,
+  }) async => session;
+}
+
+class _WatchOnlyBackend implements TunnDialBackend {
+  _WatchOnlyBackend(this.watchStartReply);
+
+  final String watchStartReply;
+  final List<String> stops = [];
+  int startCalls = 0;
+
+  @override
+  String roomWatchStart({
+    required String relay,
+    required String user,
+    required String keyPem,
+    required String relayHostKey,
+    required int port,
+    required Pointer<Void> dartApi,
+  }) {
+    startCalls += 1;
+    return watchStartReply;
+  }
+
+  @override
+  void roomWatchStop(String id) {
+    stops.add(id);
+  }
+
+  @override
+  String start({
+    required String relay,
+    required String target,
+    required String port,
+    required String user,
+    required String keyPem,
+    required String relayHostKey,
+  }) => throw UnimplementedError();
+
+  @override
+  void stop(String addr) => throw UnimplementedError();
+
+  @override
+  String status(String addr) => throw UnimplementedError();
+
+  @override
+  String netcheck(String relay) => throw UnimplementedError();
+
+  @override
+  String roomInfo({
+    required String relay,
+    required String user,
+    required String keyPem,
+    required String relayHostKey,
+  }) => throw UnimplementedError();
+
+  @override
+  String ping({
+    required String relay,
+    required String target,
+    required String user,
+    required String keyPem,
+    required String relayHostKey,
+  }) => throw UnimplementedError();
+
+  @override
+  String resetRelay() => '{"ok":true}';
+}
+
+void main() {
+  Future<void> settle(WidgetTester tester) async {
+    for (var i = 0; i < 10; i++) {
+      await tester.pump(const Duration(milliseconds: 20));
+    }
+  }
+
+  testWidgets(
+    'watcher stream error and end leave the room list intact (never RoomStatus.error)',
+    (tester) async {
+      final repository = InMemoryRoomRepository(paired: true);
+      final client = FakeRoomClient(
+        info: const RoomInfo(
+          room: 'ab12',
+          self: 'meng',
+          nodes: [RoomNode(name: 'laptop', online: true)],
+        ),
+      );
+      final controller = RoomController(repository, client);
+      final workspace = TerminalWorkspaceController(
+        NoNetworkTerminalRepository(),
+      );
+      addTearDown(workspace.dispose);
+      final watchSource = _FakeRoomWatchSource();
+
+      await tester.pumpWidget(
+        MaterialApp(
+          home: RoomShell(
+            roomController: controller,
+            terminalRepository: NoNetworkTerminalRepository(),
+            workspaceController: workspace,
+            themeController: ThemeController(InMemoryThemePreferences()),
+            lockController: AppLockController(AlwaysAuthenticates()),
+            sftpRepository: NoNetworkSftpRepository(),
+            uploadManifestRepository: InMemoryUploadManifest(),
+            browserStorage: BrowserStorageRepository(MemoryKvStore()),
+            roomWatch: watchSource,
+          ),
+        ),
+      );
+      await settle(tester);
+
+      expect(controller.status, RoomStatus.ready);
+      expect(watchSource.handles, hasLength(1));
+
+      // Stream a valid watch update with an agent.
+      watchSource.latest.controller.add(
+        '{"room":"ab12","self":"meng","nodes":['
+        '{"name":"laptop","online":true,"agents":['
+        '{"tab":"p1","title":"claude-build","state":"working"}'
+        ']}]}',
+      );
+      await settle(tester);
+      expect(find.text('claude-build'), findsOneWidget);
+
+      // Stream an {"error":...} line, a stream error, and close the stream.
+      watchSource.latest.controller.add('{"error":"unexpected EOF"}');
+      watchSource.latest.controller.addError(StateError('stream broke'));
+      await watchSource.latest.controller.close();
+      await settle(tester);
+
+      // Room list stays intact and never enters RoomStatus.error.
+      expect(controller.status, RoomStatus.ready);
+      expect(controller.errorMessage, isNull);
+      expect(controller.room!.nodes.single.name, 'laptop');
+      expect(
+        find.byKey(const ValueKey('room-agent-row:laptop:p1')),
+        findsOneWidget,
+      );
+      expect(
+        find.byKey(const ValueKey('node-agent-summary:laptop')),
+        findsOneWidget,
+      );
+      expect(find.text('claude-build'), findsOneWidget);
+    },
+  );
+
+  testWidgets(
+    'watch stops when app backgrounds or a page is pushed, and restarts when visible',
+    (tester) async {
+      final repository = InMemoryRoomRepository(paired: true);
+      final client = FakeRoomClient(
+        info: const RoomInfo(
+          room: 'ab12',
+          self: 'meng',
+          nodes: [RoomNode(name: 'laptop', online: true)],
+        ),
+      );
+      final controller = RoomController(repository, client);
+      final workspace = TerminalWorkspaceController(
+        NoNetworkTerminalRepository(),
+      );
+      addTearDown(workspace.dispose);
+      final watchSource = _FakeRoomWatchSource();
+
+      await tester.pumpWidget(
+        MaterialApp(
+          home: RoomShell(
+            roomController: controller,
+            terminalRepository: NoNetworkTerminalRepository(),
+            workspaceController: workspace,
+            themeController: ThemeController(InMemoryThemePreferences()),
+            lockController: AppLockController(AlwaysAuthenticates()),
+            sftpRepository: NoNetworkSftpRepository(),
+            uploadManifestRepository: InMemoryUploadManifest(),
+            browserStorage: BrowserStorageRepository(MemoryKvStore()),
+            roomWatch: watchSource,
+          ),
+        ),
+      );
+      await settle(tester);
+
+      expect(watchSource.handles, hasLength(1));
+      final first = watchSource.handles.first;
+      expect(first.stopCount, 0);
+
+      // Backgrounding stops the watch.
+      tester.binding.handleAppLifecycleStateChanged(AppLifecycleState.paused);
+      await tester.pump();
+      expect(first.stopCount, 1);
+
+      // Foregrounding restarts the watch.
+      tester.binding.handleAppLifecycleStateChanged(AppLifecycleState.resumed);
+      await tester.pump();
+      expect(watchSource.handles, hasLength(2));
+      expect(watchSource.handles[1].stopCount, 0);
+    },
+  );
+
+  testWidgets(
+    'tapping an agent row in RoomShell opens Terminal view and selects initialTabId',
+    (tester) async {
+      final repository = InMemoryRoomRepository(paired: true);
+      final client = FakeRoomClient(
+        info: const RoomInfo(
+          room: 'ab12',
+          self: 'meng',
+          nodes: [
+            RoomNode(
+              name: 'laptop',
+              online: true,
+              agents: [
+                RoomAgent(
+                  tab: 'pane-2',
+                  title: 'fix-bug',
+                  harness: 'claude',
+                  status: AgentStatus(
+                    state: AgentState.blocked,
+                    kind: AgentBlockedKind.permission,
+                  ),
+                ),
+              ],
+            ),
+          ],
+        ),
+      );
+      final controller = RoomController(repository, client);
+      final fakeSession = _AuxTerminalSession(
+        const TermState(
+          muxer: 'herdr',
+          tabs: [
+            TerminalTab(
+              id: 'pane-1',
+              title: 'main',
+              active: true,
+              harness: 'claude',
+            ),
+            TerminalTab(
+              id: 'pane-2',
+              title: 'fix-bug',
+              harness: 'claude',
+              status: AgentStatus(
+                state: AgentState.blocked,
+                kind: AgentBlockedKind.permission,
+              ),
+            ),
+          ],
+        ),
+      );
+      final repo = _SingleSessionRepo(fakeSession);
+      final workspace = TerminalWorkspaceController(repo);
+      addTearDown(workspace.dispose);
+      final watchSource = _FakeRoomWatchSource();
+
+      await tester.pumpWidget(
+        MaterialApp(
+          home: RoomShell(
+            roomController: controller,
+            terminalRepository: repo,
+            workspaceController: workspace,
+            themeController: ThemeController(InMemoryThemePreferences()),
+            lockController: AppLockController(AlwaysAuthenticates()),
+            sftpRepository: NoNetworkSftpRepository(),
+            uploadManifestRepository: InMemoryUploadManifest(),
+            browserStorage: BrowserStorageRepository(MemoryKvStore()),
+            roomWatch: watchSource,
+          ),
+        ),
+      );
+      await settle(tester);
+
+      expect(watchSource.handles, hasLength(1));
+
+      await tester.tap(
+        find.byKey(const ValueKey('room-agent-row:laptop:pane-2')),
+      );
+      await settle(tester);
+
+      // Watch was stopped while TerminalPage is pushed.
+      expect(watchSource.handles.first.stopCount, 1);
+
+      // Session is forced into Terminal view (NOT Chat view) and selected pane-2.
+      final session = workspace.activeSession!;
+      expect(session.isChatView, isFalse);
+      expect(session.isOpeningViewPending, isFalse);
+      expect(fakeSession.selectedTabs, contains('pane-2'));
+    },
+  );
+
+  group('NativeRoomWatch', () {
+    const identity = RoomIdentity(
+      privateKeyPem: 'pem',
+      publicKeyOpenSsh: 'ssh-ed25519 AAAA',
+      fingerprintSha256: 'SHA256:abc',
+    );
+
+    test('calls roomWatchStart and idempotent roomWatchStop', () {
+      final backend = _WatchOnlyBackend('{"id":"w7"}');
+      final watch = NativeRoomWatch(backend);
+
+      final handle = watch.start(
+        relay: const RelayConfig(),
+        identity: identity,
+      );
+      expect(backend.startCalls, 1);
+
+      handle
+        ..stop()
+        ..stop();
+      expect(backend.stops, ['w7']);
+    });
+
+    test('handles error start reply cleanly without leaking', () async {
+      final backend = _WatchOnlyBackend('{"error":"bad key"}');
+      final watch = NativeRoomWatch(backend);
+
+      final handle = watch.start(
+        relay: const RelayConfig(),
+        identity: identity,
+      );
+      expect(await handle.lines.toList(), isEmpty);
+      handle.stop();
+      expect(backend.stops, isEmpty);
+    });
+  });
+}

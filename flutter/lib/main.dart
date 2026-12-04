@@ -12,6 +12,7 @@ import 'package:conduit/features/browser/data/tunn_socks_library.dart';
 import 'package:conduit/features/browser/data/tunn_socks_proxy.dart';
 import 'package:conduit/features/room/data/dartssh2_ssh_key_service.dart';
 import 'package:conduit/features/room/data/native_room_client.dart';
+import 'package:conduit/features/room/data/native_room_watch.dart';
 import 'package:conduit/features/room/data/secure_room_repository.dart';
 import 'package:conduit/features/room/domain/room_target.dart';
 import 'package:conduit/features/room/presentation/room_controller.dart';
@@ -94,6 +95,9 @@ void main() {
   // can drop its pooled relay connections (tunn_relay_reset) without loading the
   // dylib again on the UI thread. Null when this build has no engine.
   final dialLibrary = TunnDialLibrary.tryLoad();
+  final RoomWatchSource? roomWatch = dialLibrary == null
+      ? null
+      : NativeRoomWatch(dialLibrary);
 
   unawaited(themeController.load());
   // Load the TeX math font and prime the Mermaid registry off the UI thread,
@@ -112,6 +116,7 @@ void main() {
       browserStorage: browserStorage,
       socksProxy: socksProxy,
       dialLibrary: dialLibrary,
+      roomWatch: roomWatch,
     ),
   );
 }
@@ -128,6 +133,7 @@ class TunnApp extends StatefulWidget {
     required this.browserStorage,
     this.socksProxy,
     this.dialLibrary,
+    this.roomWatch,
     super.key,
   });
 
@@ -149,6 +155,10 @@ class TunnApp extends StatefulWidget {
   /// The embedded dial engine, or null when this build has no engine. Used to
   /// drop pooled relay connections on a foreground resume.
   final TunnDialLibrary? dialLibrary;
+
+  /// Live `info --json --watch` source, or null when the embedded engine is
+  /// absent.
+  final RoomWatchSource? roomWatch;
 
   @override
   State<TunnApp> createState() => _TunnAppState();
@@ -249,6 +259,7 @@ class _TunnAppState extends State<TunnApp> with WidgetsBindingObserver {
                 browserStorage: widget.browserStorage,
                 socksProxy: widget.socksProxy,
                 dialLibrary: widget.dialLibrary,
+                roomWatch: widget.roomWatch,
               );
             },
           ),

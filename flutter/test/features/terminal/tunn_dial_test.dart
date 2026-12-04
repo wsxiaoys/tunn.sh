@@ -21,6 +21,7 @@ class FakeTunnDialBackend implements TunnDialBackend {
     this.netcheckReply = '{}',
     this.pingReply = '{}',
     this.roomInfoReply = '{"output":"{\\"room\\":\\"r\\"}"}',
+    this.roomWatchStartReply = '{"id":"w1"}',
   });
 
   final String reply;
@@ -28,6 +29,7 @@ class FakeTunnDialBackend implements TunnDialBackend {
   final String netcheckReply;
   String pingReply;
   String roomInfoReply;
+  String roomWatchStartReply;
   final starts = <Map<String, String>>[];
   final stops = <String>[];
   final statuses = <String>[];
@@ -35,6 +37,8 @@ class FakeTunnDialBackend implements TunnDialBackend {
   final roomInfos = <Map<String, String>>[];
   final pings = <Map<String, String>>[];
   final resets = <int>[];
+  final roomWatchStarts = <Map<String, Object?>>[];
+  final roomWatchStops = <String>[];
 
   @override
   String start({
@@ -109,6 +113,31 @@ class FakeTunnDialBackend implements TunnDialBackend {
   String resetRelay() {
     resets.add(resets.length);
     return '{"ok":true}';
+  }
+
+  @override
+  String roomWatchStart({
+    required String relay,
+    required String user,
+    required String keyPem,
+    required String relayHostKey,
+    required int port,
+    required Pointer<Void> dartApi,
+  }) {
+    roomWatchStarts.add({
+      'relay': relay,
+      'user': user,
+      'keyPem': keyPem,
+      'relayHostKey': relayHostKey,
+      'port': port,
+      'dartApi': dartApi,
+    });
+    return roomWatchStartReply;
+  }
+
+  @override
+  void roomWatchStop(String id) {
+    roomWatchStops.add(id);
   }
 }
 
