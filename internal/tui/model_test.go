@@ -385,6 +385,42 @@ func TestEditNodeNote(t *testing.T) {
 	}
 }
 
+// Pressing enter in the note dialog saves an existing node's note immediately,
+// so pressing esc on the parent form does not lose the edit. Esc inside the
+// note dialog still cancels without saving.
+func TestEditNodeNoteSavesOnEnter(t *testing.T) {
+	m, ms := newTestModel(t, 100, 30)
+	ms.AddMember(m.roomID, newKey(t, ""), "gpu", nodeOnly)
+	m.refresh()
+
+	// Enter in the note dialog persists immediately, even if the form is
+	// dismissed with esc afterward.
+	m = send(m, keyPress("e"), keyPress("tab"), keyPress(" "))
+	m = typeText(m, "gpu: training box")
+	m = send(m, keyPress("enter"))
+	if m.mode != modeForm {
+		t.Fatalf("dialog should close on enter, mode=%v", m.mode)
+	}
+	if mem := member(t, ms, m.roomID, "gpu"); mem.Note != "gpu: training box" {
+		t.Fatalf("note not saved on first enter: %q", mem.Note)
+	}
+	m = send(m, keyPress("esc"))
+	if m.mode != modeNormal {
+		t.Fatalf("form should close on esc, mode=%v", m.mode)
+	}
+	if mem := member(t, ms, m.roomID, "gpu"); mem.Note != "gpu: training box" {
+		t.Fatalf("note lost after form esc: %q", mem.Note)
+	}
+
+	// Esc inside the note dialog still discards the edit.
+	m = send(m, keyPress("e"), keyPress("tab"), keyPress(" "))
+	m = typeText(m, " discarded")
+	m = send(m, keyPress("esc"), keyPress("esc"))
+	if mem := member(t, ms, m.roomID, "gpu"); mem.Note != "gpu: training box" {
+		t.Fatalf("esc in note dialog should not save: %q", mem.Note)
+	}
+}
+
 // A long note wraps in the dialog at the frame width; the form row stays one
 // line and the full note is still saved.
 func TestEditNodeLongNoteDialog(t *testing.T) {

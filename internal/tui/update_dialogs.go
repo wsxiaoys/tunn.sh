@@ -114,8 +114,9 @@ func (m Model) openNoteDialog() (tea.Model, tea.Cmd) {
 	return m, m.noteIn.Focus()
 }
 
-// noteKey handles the note dialog: enter keeps the edit, esc discards it, and
-// every other key goes to the textarea.
+// noteKey handles the note dialog: enter saves the note immediately when
+// editing an existing node (or keeps it for a new node until the form is
+// submitted), esc discards it, and every other key goes to the textarea.
 
 func (m Model) noteKey(msg tea.KeyPressMsg) (tea.Model, tea.Cmd) {
 	switch msg.String() {
@@ -126,6 +127,17 @@ func (m Model) noteKey(msg tea.KeyPressMsg) (tea.Model, tea.Cmd) {
 		m.noteIn.Blur()
 		return m, nil
 	case "enter":
+		if m.editing != "" {
+			if upd, err := m.mesh.SetNote(m.roomID, m.editing, m.noteIn.Value()); err != nil {
+				m.formErr = err.Error()
+			} else {
+				m.noteIn.SetValue(upd.Note)
+				m.noteIn.CursorEnd()
+				m.formErr = ""
+				m.refresh()
+				m.setFlash("updated " + m.editing + " note")
+			}
+		}
 		m.mode = modeForm
 		m.noteIn.Blur()
 		return m, nil
