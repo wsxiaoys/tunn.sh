@@ -101,7 +101,7 @@ func (m Model) addDeviceView(W int) string {
 		t.Bold.Render("Add a device"),
 		"",
 		option(0, "[1]", "ssh key", "opens this TUI and can reach every node"),
-		option(1, "[2]", "app", "the web or mobile app (link or QR)"),
+		option(1, "[2]", "app", "the mobile app (link or QR)"),
 		"",
 		t.Muted.Render("Enter selects, esc cancels."),
 	}, "\n")

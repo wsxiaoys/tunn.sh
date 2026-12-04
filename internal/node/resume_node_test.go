@@ -4,31 +4,25 @@ import (
 	"bufio"
 	"bytes"
 	"context"
-	"crypto/ed25519"
-	"crypto/rand"
 	"errors"
-	"io"
 	"net"
 	"strings"
 	"sync"
 	"testing"
 	"time"
 
-	"github.com/hashicorp/yamux"
 	"github.com/quic-go/quic-go"
 	"golang.org/x/crypto/ssh"
 
 	"tunn.sh/internal/proto"
 	"tunn.sh/internal/resume"
-	"tunn.sh/internal/webnoise"
-	"tunn.sh/internal/webproto"
 )
 
 // resumeEntry is a DialFunc for a resume.Client that feeds each transport into
 // the node exactly as a real caller would, over one of its entry points. A kind
 // of "" skips the relay stream header and enters at the direct-leg tail (as
 // handleQUIC does after its preface, which declared the resume flag); otherwise
-// it writes a StreamSSHResume/StreamWeb header first.
+// it writes a StreamSSHResume header first.
 type resumeEntry struct {
 	t   *testing.T
 	srv *innerServer
@@ -308,59 +302,6 @@ func TestResumeCrossTransportQUICToStreamSSH(t *testing.T) {
 	}
 }
 
-// TestResumeWebOverStreamWeb drops a relayed StreamWeb transport mid-session and
-// proves the Noise session and its PTY survive the reattach.
-func TestResumeWebOverStreamWeb(t *testing.T) {
-	t.Setenv("SHELL", "/bin/sh")
-	t.Setenv("HOME", t.TempDir())
-	srv := newInnerServer(hostKey(t), "")
-	srv.enableResume()
-	defer srv.closeResume()
-	_, dev, _ := ed25519.GenerateKey(rand.Reader)
-	srv.setKeys([]string{webnoise.AuthorizedKey(dev.Public().(ed25519.PublicKey))})
-
-	d := &resumeEntry{t: t, srv: srv, kind: proto.StreamWeb}
-	cl, _ := runResumeClient(t, d)
-
-	kp, _ := webnoise.Keypair(dev)
-	nc, err := webnoise.Dial(cl.Conn(), kp, srv.noise.Public)
-	if err != nil {
-		t.Fatalf("noise over resume: %v", err)
-	}
-	if err := nc.WriteFrame(webproto.FrameMux, nil); err != nil {
-		t.Fatal(err)
-	}
-	cfg := yamux.DefaultConfig()
-	cfg.LogOutput = io.Discard
-	cfg.EnableKeepAlive = false
-	sess, err := yamux.Client(&webproto.ByteStream{FC: nc}, cfg)
-	if err != nil {
-		t.Fatal(err)
-	}
-	t.Cleanup(func() { _ = sess.Close() })
-
-	st, err := sess.OpenStream()
-	if err != nil {
-		t.Fatal(err)
-	}
-	t.Cleanup(func() { _ = st.Close() })
-	term := &webproto.StreamFrames{RW: st}
-	term.WriteFrame(webproto.FrameOpen, webproto.EncodeSize(webproto.Size{Cols: 80, Rows: 24}))
-	waitPrompt(t, term, st)
-
-	term.WriteFrame(webproto.FrameData, []byte("echo before\n"))
-	if out, _, _ := readUntil(t, term, st, "before"); !strings.Contains(out, "before") {
-		t.Fatalf("pre-drop output = %q", out)
-	}
-
-	d.cut()
-
-	term.WriteFrame(webproto.FrameData, []byte("echo after\n"))
-	if out, _, _ := readUntil(t, term, st, "after"); !strings.Contains(out, "after") {
-		t.Fatalf("post-reattach output = %q", out)
-	}
-}
-
 func TestRevokeDetachedResumeSession(t *testing.T) {
 	t.Setenv("SHELL", "/bin/sh")
 	srv := newInnerServer(hostKey(t), "")
@@ -448,28 +389,6 @@ func TestServeStreamBareSSHResumeEnabled(t *testing.T) {
 	}
 }
 
-// TestWebLegacyResumeEnabled proves a legacy browser Noise handshake (no resume
-// preface) still connects and runs a terminal when resume is enabled.
-func TestWebLegacyResumeEnabled(t *testing.T) {
-	t.Setenv("SHELL", "/bin/sh")
-	t.Setenv("HOME", t.TempDir())
-	srv := newInnerServer(hostKey(t), "")
-	srv.enableResume()
-	defer srv.closeResume()
-	_, dev, _ := ed25519.GenerateKey(rand.Reader)
-	srv.setKeys([]string{webnoise.AuthorizedKey(dev.Public().(ed25519.PublicKey))})
-
-	sess := dialMux(t, srv, dev) // dialWeb uses serveStream → the peek path
-	term := openMux(t, sess)
-	term.WriteFrame(webproto.FrameOpen, webproto.EncodeSize(webproto.Size{Cols: 80, Rows: 24}))
-	waitPrompt(t, term, term.RW.(net.Conn))
-	term.WriteFrame(webproto.FrameData, []byte("echo legacy-$((6*7))\n"))
-	out, _, _ := readUntil(t, term, term.RW.(net.Conn), "legacy-42")
-	if !strings.Contains(out, "legacy-42") {
-		t.Fatalf("legacy web output = %q", out)
-	}
-}
-
 // TestPunchAdvertisesResume checks the PunchResp.Resume capability is set only
 // when the node actually serves resumed sessions.
 func TestPunchAdvertisesResume(t *testing.T) {
@@ -506,26 +425,6 @@ func TestServeStreamSilentClientServed(t *testing.T) {
 	}
 	if !strings.HasPrefix(line, "SSH-2.0-") {
 		t.Fatalf("first server bytes = %q, want an SSH banner", line)
-	}
-}
-
-// TestPeekConnReplaysPrefix guards the peek helper: the buffered bytes are
-// returned before the underlying conn is read.
-func TestPeekConnReplaysPrefix(t *testing.T) {
-	cc, sc := net.Pipe()
-	defer cc.Close()
-	defer sc.Close()
-	go func() { _, _ = sc.Write([]byte("tunnres!rest")) }()
-	pc := peekResume(cc, time.Second)
-	if !resume.IsMagic(pc.prefix) {
-		t.Fatalf("peeked prefix %q is not the resume magic", pc.prefix)
-	}
-	got := make([]byte, 12)
-	if _, err := io.ReadFull(pc, got); err != nil {
-		t.Fatal(err)
-	}
-	if string(got) != "tunnres!rest" {
-		t.Fatalf("replayed bytes = %q, want %q", got, "tunnres!rest")
 	}
 }
 

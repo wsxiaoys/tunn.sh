@@ -58,7 +58,7 @@ type fakeNode struct {
 func connectNode(t *testing.T, m *Mesh, key string) *fakeNode {
 	t.Helper()
 	return connectHello(t, m, key, proto.Msg{Type: proto.TypeHello, Platform: "linux/amd64", Shell: "herdr",
-		Streams: []string{proto.StreamSSH, proto.StreamWeb}})
+		Streams: []string{proto.StreamSSH, proto.StreamPunch}})
 }
 
 // connectHello is connectNode with the node's hello.

@@ -5,7 +5,7 @@
 // and landing region of the anycast-reached relay edge.
 //
 // It is stdlib-only plus the tiny internal/stun, internal/netiface and
-// internal/webproto packages, so the static `tunn` client stays small. Every
+// internal/proto packages, so the static `tunn` client stays small. Every
 // step is best-effort and bounded: a blocked UDP path or no network at all
 // still produces a report (with the failures named) and exits cleanly.
 package netcheck
@@ -21,8 +21,8 @@ import (
 	"time"
 
 	"tunn.sh/internal/netiface"
+	"tunn.sh/internal/proto"
 	"tunn.sh/internal/stun"
-	"tunn.sh/internal/webproto"
 )
 
 // DefaultRelay is the relay `tunn netcheck` probes when none is given.
@@ -202,7 +202,7 @@ func probeRelay(ctx context.Context, relay, host string) Relay {
 var healthzBase = func(host string) string { return "https://" + host }
 
 // healthz asks the relay's edge which region it served from, over the same
-// anycast path a caller takes: GET /healthz and read webproto.RegionHeader,
+// anycast path a caller takes: GET /healthz and read proto.RegionHeader,
 // which the edge sets from --edge-region. It also reports whether the edge
 // answered HTTP at all (a valid response, whatever its status) — the evidence
 // the :443 fallback is reachable. region is "" when the relay does not answer
@@ -228,7 +228,7 @@ func healthz(ctx context.Context, host string) (region string, reachable bool) {
 // response: the edge's own header, the only source. Pure, so its parsing is
 // unit-testable without a live edge.
 func regionFromHeader(h http.Header) string {
-	return strings.TrimSpace(h.Get(webproto.RegionHeader))
+	return strings.TrimSpace(h.Get(proto.RegionHeader))
 }
 
 // resolveSTUN resolves one of the STUN server pair for the check: an explicit

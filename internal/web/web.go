@@ -1,11 +1,12 @@
-// Package web is relay.tunn.sh: the browser side of the tunn.sh
-// server. Paired browsers ("devices") sign in with their own Ed25519 key on
-// every WebSocket, get the room's state live, and open web terminals whose
-// Noise ciphertext is relayed to nodes unread.
+// Package web is relay.tunn.sh: the host side of the tunn.sh server. It serves
+// the SSH-over-:443 fallback, GET /healthz, the apex landing page for tunn.sh,
+// and the control WebSocket (/v1/control): a paired app signs in with its
+// Ed25519 key, pairs through a link, and reads the room's state live.
 //
-// The app (app.tunn.sh) is not served here; only the static landing
-// page for the apex, tunn.sh. There are no cookies; the Origin
-// header is checked against an allowlist.
+// The browser page the package was named for is gone (web/app and the web
+// terminal path are deleted); what remains is the app's control channel and the
+// :443 SSH service. There are no cookies; the Origin header is checked against
+// an allowlist.
 //
 // This package must not import a Noise implementation: the relay can't
 // decrypt terminals even by mistake (deps_test.go).
@@ -34,8 +35,8 @@ import (
 	"tunn.sh/internal/mesh"
 	"tunn.sh/internal/pair"
 	"tunn.sh/internal/proto"
+	"tunn.sh/internal/relayproto"
 	"tunn.sh/internal/store"
-	"tunn.sh/internal/webproto"
 	"tunn.sh/web/site"
 )
 
@@ -46,7 +47,7 @@ type Config struct {
 	Origins []string // allowed page origins, e.g. "https://app.tunn.sh"; "*" allows any (dev only)
 	Jump    string   // `ssh -J` host shown in the room view
 	// EdgeRegion is this edge's region (--edge-region); set as the
-	// webproto.RegionHeader on GET /healthz so a client can tell which edge
+	// proto.RegionHeader on GET /healthz so a client can tell which edge
 	// anycast landed it on ("" = no header).
 	EdgeRegion string
 	// IPHeader names a header holding the client IP set by a trusted proxy
@@ -77,12 +78,11 @@ func (s *Server) Handler() http.Handler {
 	mux := http.NewServeMux()
 	mux.HandleFunc("GET /healthz", func(w http.ResponseWriter, _ *http.Request) {
 		if s.cfg.EdgeRegion != "" {
-			w.Header().Set(webproto.RegionHeader, s.cfg.EdgeRegion)
+			w.Header().Set(proto.RegionHeader, s.cfg.EdgeRegion)
 		}
 		_, _ = w.Write([]byte("ok\n"))
 	})
-	mux.HandleFunc("GET "+webproto.PathControl, s.control)
-	mux.HandleFunc("GET "+webproto.PathStream, s.stream)
+	mux.HandleFunc("GET "+relayproto.PathControl, s.control)
 	mux.HandleFunc("GET /{$}", s.root)
 	return mux
 }
@@ -100,7 +100,7 @@ func (s *Server) root(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	w.Header().Set("Content-Type", "text/plain; charset=utf-8")
-	_, _ = w.Write([]byte("relay.tunn.sh — open https://app.tunn.sh\n"))
+	_, _ = w.Write([]byte("relay.tunn.sh — open https://tunn.sh\n"))
 }
 
 // siteHost is the apex: its root is the landing page, every other
@@ -148,7 +148,7 @@ func (s *Server) clientIP(r *http.Request) string {
 }
 
 // accept upgrades after checking Origin (no cookies here, but a page on
-// another site must not drive a browser's relay sockets either).
+// another site must not drive a device's relay socket either).
 func (s *Server) accept(w http.ResponseWriter, r *http.Request) (*websocket.Conn, string, bool) {
 	origin := r.Header.Get("Origin")
 	if !s.originAllowed(origin) {
@@ -167,11 +167,11 @@ func (s *Server) accept(w http.ResponseWriter, r *http.Request) (*websocket.Conn
 func fail(ctx context.Context, c *websocket.Conn, code string, err error) {
 	wctx, cancel := context.WithTimeout(ctx, 2*time.Second)
 	defer cancel()
-	_ = wsjson.Write(wctx, c, webproto.Msg{Type: webproto.TypeError, Code: code, Error: err.Error()})
+	_ = wsjson.Write(wctx, c, relayproto.Msg{Type: relayproto.TypeError, Code: code, Error: err.Error()})
 	_ = c.Close(websocket.StatusPolicyViolation, code)
 }
 
-// errSignIn carries the code to send to the browser.
+// errSignIn carries the code to send to the device.
 type errSignIn struct {
 	code string
 	err  error
@@ -179,46 +179,43 @@ type errSignIn struct {
 
 func (e *errSignIn) Error() string { return e.err.Error() }
 
-// signIn runs the challenge: the browser signs
-// SignInMessage(nonce, origin) with its device key. With a pairing token and
-// pairing (the control socket), an unknown key waits for the room's
-// approval in the TUI; the socket then reads nothing more, and the returned
-// ctx ends when the browser goes away.
-func (s *Server) signIn(ctx context.Context, c *websocket.Conn, r *http.Request, origin string, pairing bool) (context.Context, store.Room, store.Member, error) {
-	room, mem, err := s.signIn1(&ctx, c, r, origin, pairing)
+// signIn runs the challenge: the device signs
+// SignInMessage(nonce, origin, host) with its key. With a pairing token, an
+// unknown key waits for the room's approval in the TUI; the socket then reads
+// nothing more, and the returned ctx ends when the device goes away.
+func (s *Server) signIn(ctx context.Context, c *websocket.Conn, r *http.Request, origin string) (context.Context, store.Room, store.Member, error) {
+	room, mem, err := s.signIn1(&ctx, c, r, origin)
 	return ctx, room, mem, err
 }
 
-func (s *Server) signIn1(pctx *context.Context, c *websocket.Conn, r *http.Request, origin string, allowPair bool) (store.Room, store.Member, error) {
+func (s *Server) signIn1(pctx *context.Context, c *websocket.Conn, r *http.Request, origin string) (store.Room, store.Member, error) {
 	ctx := *pctx
-	nonce := make([]byte, webproto.NonceSize)
+	nonce := make([]byte, relayproto.NonceSize)
 	if _, err := rand.Read(nonce); err != nil {
 		return store.Room{}, store.Member{}, err
 	}
-	if err := wsjson.Write(ctx, c, webproto.Msg{Type: webproto.TypeChallenge, Nonce: nonce}); err != nil {
+	if err := wsjson.Write(ctx, c, relayproto.Msg{Type: relayproto.TypeChallenge, Nonce: nonce}); err != nil {
 		return store.Room{}, store.Member{}, err
 	}
 	hctx, cancel := context.WithTimeout(ctx, 30*time.Second)
 	defer cancel()
-	var hello webproto.Msg
+	var hello relayproto.Msg
 	if err := wsjson.Read(hctx, c, &hello); err != nil {
 		return store.Room{}, store.Member{}, err
 	}
-	if allowPair {
-		// Nothing more is read on the control socket: keep reading in the
-		// background for pings and the close (pairing may wait minutes).
-		ctx = c.CloseRead(ctx)
-		*pctx = ctx
-	}
-	denied := func(msg string) error { return &errSignIn{webproto.CodeDenied, errors.New(msg)} }
-	if hello.Type != webproto.TypeHello {
-		return store.Room{}, store.Member{}, &errSignIn{webproto.CodeBad, errors.New("expected hello")}
+	// Nothing more is read on the control socket: keep reading in the
+	// background for pings and the close (pairing may wait minutes).
+	ctx = c.CloseRead(ctx)
+	*pctx = ctx
+	denied := func(msg string) error { return &errSignIn{relayproto.CodeDenied, errors.New(msg)} }
+	if hello.Type != relayproto.TypeHello {
+		return store.Room{}, store.Member{}, &errSignIn{relayproto.CodeBad, errors.New("expected hello")}
 	}
 	key, pub, err := parseDeviceKey(hello.Key)
 	if err != nil {
 		return store.Room{}, store.Member{}, denied(err.Error())
 	}
-	if !ed25519.Verify(pub, webproto.SignInMessage(nonce, origin, r.Host), hello.Sig) {
+	if !ed25519.Verify(pub, relayproto.SignInMessage(nonce, origin, r.Host), hello.Sig) {
 		return store.Room{}, store.Member{}, denied("bad sign-in signature")
 	}
 
@@ -232,28 +229,28 @@ func (s *Server) signIn1(pctx *context.Context, c *websocket.Conn, r *http.Reque
 		}
 		return room, mem, nil
 	}
-	if hello.Token == "" || !allowPair {
+	if hello.Token == "" {
 		return store.Room{}, store.Member{}, denied("this app is not paired with a room; open a pairing link from the TUI")
 	}
 
 	// Pairing: wait for the TUI.
 	if !s.limiter.allow(s.clientIP(r)) {
-		return store.Room{}, store.Member{}, &errSignIn{webproto.CodeLimited, errors.New("too many pairing attempts; try again in a minute")}
+		return store.Room{}, store.Member{}, &errSignIn{relayproto.CodeLimited, errors.New("too many pairing attempts; try again in a minute")}
 	}
 	fp := fingerprint(key)
 	claim := pair.Claim{Kind: pair.KindDevice, Key: key, Fingerprint: fp, Label: cleanLabel(hello.Label)}
 	roomID, _, err := s.cfg.Pair.Claim(ctx, hello.Token, claim, func(string) {
-		_ = wsjson.Write(ctx, c, webproto.Msg{Type: webproto.TypePending, Fingerprint: fp})
+		_ = wsjson.Write(ctx, c, relayproto.Msg{Type: relayproto.TypePending, Fingerprint: fp})
 	})
 	if err != nil {
-		return store.Room{}, store.Member{}, &errSignIn{webproto.CodePairing, err}
+		return store.Room{}, store.Member{}, &errSignIn{relayproto.CodePairing, err}
 	}
 	room, mem, ok, err = s.cfg.Mesh.Store.Lookup(key)
 	if err != nil {
 		return store.Room{}, store.Member{}, s.unavailable(err)
 	}
 	if !ok || room.ID != roomID || mem.Kind != store.KindApp {
-		return store.Room{}, store.Member{}, &errSignIn{webproto.CodePairing, errors.New("pairing failed")}
+		return store.Room{}, store.Member{}, &errSignIn{relayproto.CodePairing, errors.New("pairing failed")}
 	}
 	s.cfg.Log.Printf("web: room %s paired app %s (%s)", room.ID, mem.Name, fp)
 	return room, mem, nil
@@ -288,16 +285,16 @@ func fingerprint(key string) string {
 func cleanLabel(s string) string {
 	s = store.NormalizeName(s)
 	if s == "" {
-		return "browser"
+		return "device"
 	}
 	return s
 }
 
 // unavailable logs a store read failure and is the sign-in error the
-// browser is told: retryable, and no answer about its key.
+// device is told: retryable, and no answer about its key.
 func (s *Server) unavailable(err error) error {
 	s.cfg.Log.Printf("web: %v", err)
-	return &errSignIn{webproto.CodeUnavailable, store.ErrUnavailable}
+	return &errSignIn{relayproto.CodeUnavailable, store.ErrUnavailable}
 }
 
 func signInFailure(ctx context.Context, c *websocket.Conn, err error) {
@@ -319,7 +316,7 @@ func (s *Server) control(w http.ResponseWriter, r *http.Request) {
 	defer c.CloseNow()
 	ctx := r.Context()
 
-	ctx, room, mem, err := s.signIn(ctx, c, r, origin, true)
+	ctx, room, mem, err := s.signIn(ctx, c, r, origin)
 	if err != nil {
 		signInFailure(ctx, c, err)
 		return
@@ -329,7 +326,7 @@ func (s *Server) control(w http.ResponseWriter, r *http.Request) {
 	detach := s.cfg.Mesh.AttachDevice(mem.Key, cancel)
 	defer detach()
 
-	if err := wsjson.Write(ctx, c, webproto.Msg{Type: webproto.TypeWelcome, Room: room.ID, Name: mem.Name}); err != nil {
+	if err := wsjson.Write(ctx, c, relayproto.Msg{Type: relayproto.TypeWelcome, Room: room.ID, Name: mem.Name}); err != nil {
 		return
 	}
 	var last []byte
@@ -339,11 +336,11 @@ func (s *Server) control(w http.ResponseWriter, r *http.Request) {
 		if err != nil {
 			// An outage is not a removal: close without claiming one.
 			s.cfg.Log.Printf("web: %v", err)
-			fail(context.Background(), c, webproto.CodeUnavailable, store.ErrUnavailable)
+			fail(context.Background(), c, relayproto.CodeUnavailable, store.ErrUnavailable)
 			return
 		}
 		if !ok || cur.Kind != store.KindApp {
-			fail(context.Background(), c, webproto.CodeRevoked, errors.New("this browser was removed from the room"))
+			fail(context.Background(), c, relayproto.CodeRevoked, errors.New("this device was removed from the room"))
 			return
 		}
 		snap := RoomView(room, cur, s.cfg.Mesh.Online(room.ID), s.cfg.Jump)
@@ -367,7 +364,7 @@ func (s *Server) control(w http.ResponseWriter, r *http.Request) {
 		case <-ctx.Done():
 			if errors.Is(context.Cause(ctx), context.Canceled) {
 				if _, _, still, err := s.cfg.Mesh.Store.Lookup(mem.Key); err == nil && !still {
-					fail(context.Background(), c, webproto.CodeRevoked, errors.New("this browser was removed from the room"))
+					fail(context.Background(), c, relayproto.CodeRevoked, errors.New("this device was removed from the room"))
 				}
 			}
 			return
@@ -381,15 +378,15 @@ func (s *Server) control(w http.ResponseWriter, r *http.Request) {
 
 // RoomView is the room snapshot a member sees: the nodes it can
 // reach, filtered like `info`, metadata only.
-func RoomView(room store.Room, me store.Member, online []mesh.NodeInfo, jump string) webproto.Msg {
+func RoomView(room store.Room, me store.Member, online []mesh.NodeInfo, jump string) relayproto.Msg {
 	on := map[string]mesh.NodeInfo{}
 	for _, n := range online {
 		on[n.Key] = n
 	}
-	msg := webproto.Msg{Type: webproto.TypeRoom, Room: room.ID, Me: &webproto.Me{Name: me.Name}, Jump: jump,
-		Nodes: []webproto.Node{}}
+	msg := relayproto.Msg{Type: relayproto.TypeRoom, Room: room.ID, Me: &relayproto.Me{Name: me.Name}, Jump: jump,
+		Nodes: []relayproto.Node{}}
 	for _, m := range mesh.Reachable(room, me) {
-		n := webproto.Node{Name: m.Name}
+		n := relayproto.Node{Name: m.Name}
 		if info, ok := on[m.Key]; ok {
 			n.Online = true
 			n.Platform, n.Shell, n.HostKey = info.Platform, info.Shell, info.HostKey
@@ -520,79 +517,4 @@ func (s *Server) serveSSH(w http.ResponseWriter, r *http.Request) {
 	go func() { _, _ = io.Copy(back, nc); shut() }()
 	_, _ = io.Copy(nc, back)
 	shut()
-}
-
-// ── stream socket: one web terminal ─────────────────────────────────────────
-
-func (s *Server) stream(w http.ResponseWriter, r *http.Request) {
-	c, origin, ok := s.accept(w, r)
-	if !ok {
-		return
-	}
-	defer c.CloseNow()
-	ctx := r.Context()
-
-	_, _, mem, err := s.signIn(ctx, c, r, origin, false)
-	if err != nil {
-		signInFailure(ctx, c, err)
-		return
-	}
-	octx, cancel := context.WithTimeout(ctx, 30*time.Second)
-	var open webproto.Msg
-	err = wsjson.Read(octx, c, &open)
-	cancel()
-	if err != nil || open.Type != webproto.TypeOpen {
-		fail(ctx, c, webproto.CodeBad, errors.New("expected open"))
-		return
-	}
-	// The browser names a node; the relay resolves it through the canonical
-	// short target, the same string `ssh tunn.sh+<name>` uses (M8).
-	target, err := s.cfg.Mesh.Resolve(mem.Key, mesh.ShortPrefix+open.Node)
-	outdated := errors.New(open.Node + " runs an older tunn client without web terminals; reconnect it with `connect | sh`")
-	switch {
-	case errors.Is(err, mesh.ErrOffline):
-		fail(ctx, c, webproto.CodeOffline, err)
-		return
-	case errors.Is(err, store.ErrUnavailable):
-		fail(ctx, c, webproto.CodeUnavailable, err)
-		return
-	case err != nil:
-		fail(ctx, c, webproto.CodeDenied, err)
-		return
-	case !target.Serves(proto.StreamWeb):
-		fail(ctx, c, webproto.CodeOutdated, outdated)
-		return
-	}
-	// Open and confirm the node stream before ready: a
-	// node held by another edge is reached through the splice, and its
-	// failures map to the same codes.
-	stream, err := s.cfg.Mesh.Open(target, proto.StreamWeb)
-	switch {
-	case errors.Is(err, mesh.ErrOffline):
-		fail(ctx, c, webproto.CodeOffline, err)
-		return
-	case errors.Is(err, mesh.ErrUnsupported):
-		fail(ctx, c, webproto.CodeOutdated, outdated)
-		return
-	case errors.Is(err, store.ErrUnavailable):
-		fail(ctx, c, webproto.CodeUnavailable, err)
-		return
-	case err != nil:
-		fail(ctx, c, webproto.CodeDenied, err)
-		return
-	}
-	if err := wsjson.Write(ctx, c, webproto.Msg{Type: webproto.TypeReady, Node: open.Node}); err != nil {
-		stream.Close()
-		return
-	}
-	c.SetReadLimit(webproto.MaxNoiseMsg + 2)
-
-	ctx, cancelAll := context.WithCancel(ctx)
-	defer cancelAll()
-	nc := websocket.NetConn(ctx, c, websocket.MessageBinary)
-	var once sync.Once
-	kill := func() { once.Do(func() { _ = c.CloseNow() }) }
-	detach := s.cfg.Mesh.AttachDevice(mem.Key, kill)
-	defer detach()
-	stream.Relay(nc, nil)
 }

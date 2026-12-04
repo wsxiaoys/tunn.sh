@@ -98,7 +98,7 @@ type Stream struct {
 	splicedOut *atomic.Int64      // the mesh's count of live spliced-out streams, when node is nil
 }
 
-// Open opens a stream of kind (proto.StreamSSH / StreamWeb) to t and
+// Open opens a stream of kind (e.g. proto.StreamSSH) to t and
 // confirms it, so a caller's channel is accepted only once the node is
 // reached. A local target is today's path: a stream on the node's
 // tunnel with its header. A remote one is a splice: the holding edge

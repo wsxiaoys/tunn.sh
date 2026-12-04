@@ -269,7 +269,7 @@ func TestServeRelayRoles(t *testing.T) {
 // and without --peer-relay=false, the resume kind only when resume is enabled, and
 // always advertises the base kinds.
 func TestAdvertisedStreams(t *testing.T) {
-	for _, k := range []string{proto.StreamSSH, proto.StreamWeb, proto.StreamPunch} {
+	for _, k := range []string{proto.StreamSSH, proto.StreamPunch, proto.StreamDiag} {
 		if !slices.Contains(advertisedStreams(nil, false, false), k) {
 			t.Errorf("base kind %q missing from the hello", k)
 		}

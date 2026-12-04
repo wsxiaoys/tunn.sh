@@ -30,23 +30,22 @@ func TestClientDeps(t *testing.T) {
 	}
 }
 
-// The server must not link a Noise implementation: it relays web terminals
-// but can't decrypt them, even by mistake.
+// The server must not link a Noise implementation.
 func TestServerHasNoNoise(t *testing.T) {
 	for _, d := range deps(t, "./cmd/tunn.sh") {
-		if strings.HasPrefix(d, "github.com/flynn/noise") || d == "tunn.sh/internal/webnoise" || d == "tunn.sh/internal/webclient" {
+		if strings.HasPrefix(d, "github.com/flynn/noise") {
 			t.Errorf("cmd/tunn.sh links %s", d)
 		}
 	}
 }
 
-// webproto, proto, resume, diag, netmon and usersvc are dependency-free
+// proto, relayproto, resume, diag, netmon and usersvc are dependency-free
 // (standard library only); netmon additionally uses netiface, itself
 // stdlib-only.
 func TestProtoStdlibOnly(t *testing.T) {
-	pkgs := []string{"./internal/webproto", "./internal/proto", "./internal/resume", "./internal/diag", "./internal/netmon", "./internal/usersvc"}
+	pkgs := []string{"./internal/proto", "./internal/relayproto", "./internal/resume", "./internal/diag", "./internal/netmon", "./internal/usersvc"}
 	allowed := []string{
-		"tunn.sh/internal/webproto", "tunn.sh/internal/proto", "tunn.sh/internal/resume",
+		"tunn.sh/internal/proto", "tunn.sh/internal/relayproto", "tunn.sh/internal/resume",
 		"tunn.sh/internal/diag", "tunn.sh/internal/netmon", "tunn.sh/internal/netiface",
 		"tunn.sh/internal/usersvc",
 	}

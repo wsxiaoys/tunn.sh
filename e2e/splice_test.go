@@ -1,7 +1,7 @@
 // The two-edge gate of the inter-edge splice: two
 // real cmd/tunn.sh edges on one in-process miniredis, the real `tunn` node
 // binary on edge B, and callers on edge A — the stock OpenSSH client over
-// `ssh -J` and the real webclient over the browser's Noise terminal.
+// `ssh -J`.
 //
 // A reads the Redis through a proxy that rewrites B's advertised inter-edge
 // address to a tap's (equal length, so RESP stays valid); the tap forwards
@@ -41,8 +41,6 @@ import (
 
 	"tunn.sh/internal/interedge"
 	"tunn.sh/internal/store"
-	"tunn.sh/internal/webclient"
-	"tunn.sh/internal/webproto"
 )
 
 // spliceTeardownBound is how long a revocation may take to end a live
@@ -68,21 +66,19 @@ type spliceHarness struct {
 	edgeID   [2]string
 	srv      [2]*exec.Cmd
 	logs     [2]*syncBuf
-	web      int // A's relay port
+	web      int // A's relay HTTP port
 	tap      *interTap
 	adminCfg string // admin: tunnsrv = A, tunnsrv-b = B
 	admin    string // admin's private key file
 	gpuKey   string // gpu's member key
 	gpuCfg   string // the node's ssh config: tunn.sh and tunnsrv → its edge
-	device   ed25519.PrivateKey
 	node     *exec.Cmd
 	nodeLog  *syncBuf
 	nodeEdge int // the edge the node's ssh config points at
 }
 
 // newSpliceHarness starts edges A and B on one miniredis, seeds a room with
-// an admin, node gpu (reachable) and a paired browser, and connects gpu to
-// B.
+// an admin and node gpu (reachable), and connects gpu to B.
 func newSpliceHarness(t *testing.T) *spliceHarness {
 	t.Helper()
 	h := &spliceHarness{t: t, dir: t.TempDir(), mr: miniredis.RunT(t)}
@@ -100,7 +96,6 @@ func newSpliceHarness(t *testing.T) *spliceHarness {
 	h.admin, adminMember = h.keyFile("admin")
 	gpuFile, gpuMember := h.keyFile("gpu")
 	h.gpuKey = gpuMember
-	_, h.device, _ = ed25519.GenerateKey(rand.Reader)
 
 	st, err := store.OpenRedis(redisURL)
 	if err != nil {
@@ -113,7 +108,6 @@ func newSpliceHarness(t *testing.T) *spliceHarness {
 	}
 	h.room = room.ID
 	h.seedNode()
-	h.seedDevice()
 
 	clients := filepath.Join(h.dir, "clients")
 	os.MkdirAll(clients, 0o700)
@@ -132,7 +126,7 @@ func newSpliceHarness(t *testing.T) *spliceHarness {
 			"--clients", clients, "--public", "tunn.sh", "--edge-addr", h.edge[i]}
 		if i == edgeA {
 			redis = "redis://" + aRedis
-			args = append(args, "--web-addr", fmt.Sprintf("127.0.0.1:%d", h.web), "--web-origins", webOrigin)
+			args = append(args, "--web-addr", fmt.Sprintf("127.0.0.1:%d", h.web))
 		}
 		h.srv[i] = startServer(t, h.logs[i], h.ssh[i], []string{"TUNN_REDIS_URL=" + redis}, args...)
 		m := regexp.MustCompile(`redis \(edge (\S+)\)`).FindStringSubmatch(h.logs[i].String())
@@ -191,14 +185,6 @@ Host *
 func (h *spliceHarness) seedNode() {
 	h.t.Helper()
 	if _, err := h.st.AddMember(h.room, h.gpuKey, "gpu", store.Access{Node: true, Reachable: true}); err != nil {
-		h.t.Fatal(err)
-	}
-}
-
-// seedDevice (re)pairs the browser with the room.
-func (h *spliceHarness) seedDevice() {
-	h.t.Helper()
-	if _, err := h.st.AddDevice(h.room, h.browser().AuthorizedKey(), "chrome-e2e"); err != nil {
 		h.t.Fatal(err)
 	}
 }
@@ -317,13 +303,9 @@ func (h *spliceHarness) jump(stdin io.Reader, cmd string) result {
 	return h.run(stdin, "-J", "tunnsrv", "node+gpu", cmd)
 }
 
-func (h *spliceHarness) browser() webclient.Device {
-	return webclient.Device{Key: h.device, Relay: fmt.Sprintf("ws://127.0.0.1:%d", h.web), Origin: webOrigin}
-}
-
 // nodeHostKey is gpu's host key, "ssh-ed25519 AAAA…": the key the inner SSH
-// server and the Noise responder present, which callers pin. It lives in the
-// node's data dir ($data, TUNN_DATA in connectNode), not the state/cache tree.
+// server presents, which callers pin. It lives in the node's data dir ($data,
+// TUNN_DATA in connectNode), not the state/cache tree.
 func (h *spliceHarness) nodeHostKey() string {
 	h.t.Helper()
 	b, err := os.ReadFile(filepath.Join(h.dir, "data-gpu", "host_ed25519"))
@@ -347,82 +329,6 @@ func (h *spliceHarness) splices() (tapStreams, logLines int) {
 	n := strings.Count(h.logs[edgeA].String(), "inter-edge: splice to edge") +
 		strings.Count(h.logs[edgeB].String(), "inter-edge: splice from edge")
 	return h.tap.streams(), n
-}
-
-// ── a live terminal through the browser path ───────────────────────────────
-
-// webTerm is an open browser web terminal on gpu through A.
-type webTerm struct {
-	t    *testing.T
-	term *webclient.Terminal
-	out  *syncBuf
-	code int
-	done chan struct{} // closed when the session ends
-}
-
-func (h *spliceHarness) openWeb(ctx context.Context) (*webTerm, error) {
-	term, err := h.browser().Open(ctx, "gpu", h.nodeHostKey(), webproto.Size{Cols: 100, Rows: 30})
-	if err != nil {
-		return nil, err
-	}
-	w := &webTerm{t: h.t, term: term, out: &syncBuf{}, code: -1, done: make(chan struct{})}
-	h.t.Cleanup(term.Close)
-	go func() {
-		defer close(w.done)
-		for f := range term.Frames {
-			switch f.Type {
-			case webproto.FrameData:
-				w.out.Write(f.Payload)
-			case webproto.FrameExit:
-				w.code, _ = webproto.DecodeExit(f.Payload)
-			}
-		}
-	}()
-	return w, nil
-}
-
-// ready waits until the shell is interactive: a typed probe is echoed back
-// evaluated, so input typed after it is never discarded.
-func (w *webTerm) ready() {
-	w.t.Helper()
-	probe := "READY$((6*7))"
-	deadline := time.Now().Add(20 * time.Second)
-	for !strings.Contains(w.out.String(), "READY42") {
-		w.term.WriteFrame(webproto.FrameData, []byte("echo "+probe+"\n"))
-		w.waitOutputUntil("READY42", 2*time.Second)
-		if time.Now().After(deadline) {
-			w.t.Fatalf("shell never answered:\n%s", w.out)
-		}
-	}
-}
-
-func (w *webTerm) waitOutputUntil(sub string, d time.Duration) bool {
-	deadline := time.Now().Add(d)
-	for !strings.Contains(w.out.String(), sub) {
-		if time.Now().After(deadline) {
-			return false
-		}
-		time.Sleep(20 * time.Millisecond)
-	}
-	return true
-}
-
-func (w *webTerm) send(s string) { w.term.WriteFrame(webproto.FrameData, []byte(s)) }
-
-// ended waits up to d for the session to end and reports how long it took.
-func (w *webTerm) ended(d time.Duration) (time.Duration, bool) {
-	start := time.Now()
-	select {
-	case <-w.done:
-		return 0, true
-	default:
-	}
-	select {
-	case <-w.done:
-		return time.Since(start), true
-	case <-time.After(d):
-		return d, false
-	}
 }
 
 // ── a live ssh -J session ──────────────────────────────────────────────────
@@ -763,11 +669,11 @@ func randomMarker(t *testing.T) string {
 
 // ── the gate ───────────────────────────────────────────────────────────────
 
-// A caller on edge A reaches node gpu, held by edge B, on both paths: a
-// command, a -L forward and a browser terminal round-trip; the inner host
-// key the caller pins is the node's; a marker typed into either session
-// never crosses the inter-edge TCP stream in the clear; half-close works
-// both ways; and a caller on B reaches gpu with no inter-edge hop.
+// A caller on edge A reaches node gpu, held by edge B: a command and a -L
+// forward round-trip; the inner host key the caller pins is the node's; a
+// marker sent through the session never crosses the inter-edge TCP stream in
+// the clear; half-close works both ways; and a caller on B reaches gpu with no
+// inter-edge hop.
 func TestSpliceGate(t *testing.T) {
 	h := newSpliceHarness(t)
 	ctx, cancel := context.WithTimeout(context.Background(), 3*time.Minute)
@@ -821,17 +727,6 @@ func TestSpliceGate(t *testing.T) {
 			b, _ := io.ReadAll(c)
 			return string(b) == "hello-loopback"
 		})
-
-		// The browser terminal.
-		w, err := h.openWeb(ctx)
-		if err != nil {
-			t.Fatal(err)
-		}
-		w.ready()
-		w.send("echo WEB$((40+2)); exit 5\n")
-		if _, ok := w.ended(20 * time.Second); !ok || !strings.Contains(w.out.String(), "WEB42") || w.code != 5 {
-			t.Fatalf("browser terminal through the splice: code %d output %q", w.code, w.out)
-		}
 	})
 
 	t.Run("end-to-end encrypted", func(t *testing.T) {
@@ -859,28 +754,19 @@ func TestSpliceGate(t *testing.T) {
 			t.Fatalf("pinned to another key, the session still opened: %+v", r)
 		}
 
-		// A random marker, typed into both sessions, crosses the inter-edge
-		// stream only as ciphertext. The tap does see the splice's open
-		// line in the clear — so it is on the path and would see plaintext.
+		// A random marker crosses the inter-edge stream only as ciphertext.
+		// The tap does see the splice's open line in the clear — so it is on
+		// the path and would see plaintext.
 		before := len(h.tap.bytes())
 		marker := randomMarker(t)
 		if r := h.jump(strings.NewReader(marker+"\n"), "cat"); r.stdout != marker+"\n" {
 			t.Fatalf("ssh -J cat: %+v", r)
 		}
-		w, err := h.openWeb(ctx)
-		if err != nil {
-			t.Fatal(err)
-		}
-		w.ready()
-		w.send("echo " + marker + "-web; exit\n")
-		if _, ok := w.ended(20 * time.Second); !ok || !strings.Contains(w.out.String(), marker+"-web") {
-			t.Fatalf("browser echo: %q", w.out)
-		}
 		wire := h.tap.bytes()
 		if bytes.Contains(wire, []byte(marker)) {
 			t.Fatal("the marker crossed the inter-edge stream in the clear")
 		}
-		for _, clear := range []string{`"kind":"ssh"`, `"kind":"web"`, h.room} {
+		for _, clear := range []string{`"kind":"ssh"`, h.room} {
 			if !bytes.Contains(wire, []byte(clear)) {
 				t.Fatalf("the tap never saw %q: it is not on the inter-edge path", clear)
 			}
@@ -928,33 +814,9 @@ func TestSpliceGate(t *testing.T) {
 
 // A revocation ends a live spliced session within spliceTeardownBound: the
 // target node removed in the TUI on A (B learns it by event) and on B (a
-// local kick), the browser device removed, and the room closed.
+// local kick), and the room closed.
 func TestSpliceRevocation(t *testing.T) {
 	h := newSpliceHarness(t)
-	ctx, cancel := context.WithTimeout(context.Background(), 4*time.Minute)
-	defer cancel()
-	// A web terminal opened right after the browser is (re)paired races the
-	// key propagation: the store edit reaches the node through the edge's
-	// subscription, and only then does the node accept the browser's Noise
-	// handshake. An open inside that window is refused (the node has no such
-	// authorized key yet), so the stream is closed and the browser sees a bare
-	// EOF. Retry until the node completes the handshake — the only observable
-	// that it has learned the key.
-	liveWeb := func() *webTerm {
-		t.Helper()
-		deadline := time.Now().Add(10 * time.Second)
-		for {
-			w, err := h.openWeb(ctx)
-			if err == nil {
-				w.ready()
-				return w
-			}
-			if !errors.Is(err, webclient.ErrNoise) || time.Now().After(deadline) {
-				t.Fatal(err)
-			}
-			time.Sleep(20 * time.Millisecond)
-		}
-	}
 	ends := func(what string, at time.Time, done ...func(time.Duration) (time.Duration, bool)) {
 		t.Helper()
 		for _, d := range done {
@@ -979,32 +841,25 @@ func TestSpliceRevocation(t *testing.T) {
 	}
 
 	for _, on := range []string{"tunnsrv", "tunnsrv-b"} {
-		s, w := h.startLiveSSH(), liveWeb()
+		s := h.startLiveSSH()
 		at := h.openTUI(on).confirm("d", "Revoke gpu?")
-		ends("node revoked on "+on, at, s.ended, w.ended)
+		ends("node revoked on "+on, at, s.ended)
 		nodeExits()
 		h.seedNode()
 		h.connectNode()
 	}
 
-	w := liveWeb()
-	at := h.openTUI("tunnsrv-b").confirm("2jd", "Revoke chrome-e2e?")
-	ends("browser revoked on B", at, w.ended)
-	h.seedDevice()
-
-	s, w := h.startLiveSSH(), liveWeb()
-	at = h.openTUI("tunnsrv").confirm("x", "Close room")
-	ends("room closed on A", at, s.ended, w.ended)
+	s := h.startLiveSSH()
+	at := h.openTUI("tunnsrv").confirm("x", "Close room")
+	ends("room closed on A", at, s.ended)
 }
 
 // Failure: a lease naming B for a node B no longer holds gives the caller
-// offline at once, on both paths; B killed gives offline until the node
-// reconnects to A, then the same command succeeds through the local fast
-// path, with no inter-edge hop.
+// offline at once; B killed gives offline until the node reconnects to A, then
+// the same command succeeds through the local fast path, with no inter-edge
+// hop.
 func TestSpliceFailure(t *testing.T) {
 	h := newSpliceHarness(t)
-	ctx, cancel := context.WithTimeout(context.Background(), 3*time.Minute)
-	defer cancel()
 	const cmd = "echo same-command"
 	if r := h.jump(nil, cmd); r.stdout != "same-command\n" {
 		t.Fatalf("through the splice: %+v", r)
@@ -1016,12 +871,7 @@ func TestSpliceFailure(t *testing.T) {
 		if r.code == 0 || !strings.Contains(r.stderr, "offline") {
 			t.Fatalf("%s: ssh -J = %+v; want offline", what, r)
 		}
-		_, err := h.browser().Open(ctx, "gpu", h.nodeHostKey(), webproto.Size{Cols: 80, Rows: 24})
-		var werr *webclient.Error
-		if !errors.As(err, &werr) || werr.Code != webproto.CodeOffline {
-			t.Fatalf("%s: browser open = %v; want %s", what, err, webproto.CodeOffline)
-		}
-		t.Logf("%s: both callers told offline in %v", what, time.Since(start).Round(time.Millisecond))
+		t.Logf("%s: caller told offline in %v", what, time.Since(start).Round(time.Millisecond))
 	}
 
 	// The node leaves B; a lease naming B is left behind. B answers
@@ -1029,12 +879,12 @@ func TestSpliceFailure(t *testing.T) {
 	h.stopNode()
 	offline("no lease")
 	lease, _ := json.Marshal(map[string]any{"edge_id": h.edgeID[edgeB], "edge_addr": h.edge[edgeB],
-		"epoch": "0", "kinds": []string{"ssh", "web"}})
+		"epoch": "0", "kinds": []string{"ssh"}})
 	h.mr.Set("tunn:node:"+h.gpuKey, string(lease))
 	before := strings.Count(h.logs[edgeB].String(), "gpu: offline")
 	offline("stale lease naming B")
-	if n := strings.Count(h.logs[edgeB].String(), "gpu: offline"); n != before+2 {
-		t.Fatalf("B answered offline %d times; want 2 (one per caller, no retry)", n-before)
+	if n := strings.Count(h.logs[edgeB].String(), "gpu: offline"); n != before+1 {
+		t.Fatalf("B answered offline %d times; want 1 (no retry)", n-before)
 	}
 
 	// B dies with the node on it: offline until the node reconnects to A.
@@ -1053,15 +903,6 @@ func TestSpliceFailure(t *testing.T) {
 	taps, lines := h.splices()
 	if r := h.jump(nil, cmd); r.code != 0 || r.stdout != "same-command\n" {
 		t.Fatalf("after the node moved to A: %+v", r)
-	}
-	w, err := h.openWeb(ctx)
-	if err != nil {
-		t.Fatal(err)
-	}
-	w.ready()
-	w.send("exit\n")
-	if _, ok := w.ended(20 * time.Second); !ok {
-		t.Fatal("browser terminal on A did not end")
 	}
 	if t2, l2 := h.splices(); t2 != taps || l2 != lines {
 		t.Fatalf("local fast path made an inter-edge hop: tap %d→%d, log lines %d→%d", taps, t2, lines, l2)
@@ -1187,7 +1028,7 @@ func TestSpliceAuthorization(t *testing.T) {
 
 	// A lease naming edge A for idle changes nothing B tells: offline.
 	lease, _ := json.Marshal(map[string]any{"edge_id": h.edgeID[edgeA], "edge_addr": h.edge[edgeA],
-		"epoch": "0", "kinds": []string{"ssh", "web"}, "room": h.room})
+		"epoch": "0", "kinds": []string{"ssh"}, "room": h.room})
 	h.mr.Set("tunn:node:"+idle, string(lease))
 	if got, relayed := splice(interedge.Open{Room: h.room, Target: idle, Kind: "ssh", Caller: admin}); got != interedge.ResultOffline || len(relayed) != 0 {
 		t.Errorf("idle leased by A: B answered %q and relayed %q; want offline and nothing", got, relayed)
@@ -1220,8 +1061,6 @@ const redisRecoveryBound = 10 * time.Second
 // and once Redis is back a new splice succeeds without a restart.
 func TestSpliceRedisOutage(t *testing.T) {
 	h := newSpliceHarness(t)
-	ctx, cancel := context.WithTimeout(context.Background(), 3*time.Minute)
-	defer cancel()
 	adminPub, _ := os.ReadFile(h.admin + ".pub")
 	admin := strings.Join(strings.Fields(string(adminPub))[:2], " ")
 	unavailable := store.ErrUnavailable.Error()
@@ -1230,14 +1069,6 @@ func TestSpliceRedisOutage(t *testing.T) {
 	live := h.startLiveSSH()
 	if t2, _ := h.splices(); t2 != taps+1 {
 		t.Fatalf("the live session made %d inter-edge hops; want 1", t2-taps)
-	}
-	ctl, err := h.browser().Connect(ctx, "", "", nil)
-	if err != nil {
-		t.Fatal(err)
-	}
-	defer ctl.Close()
-	if m, err := ctl.Next(ctx); err != nil || len(m.Nodes) != 1 || !m.Nodes[0].Online {
-		t.Fatalf("room snapshot before the outage: %+v %v", m, err)
 	}
 	tui := h.openTUI("tunnsrv")
 	tui.wait("● online", 10*time.Second)
@@ -1257,15 +1088,6 @@ func TestSpliceRedisOutage(t *testing.T) {
 	}
 	t.Logf("live spliced session: %d lines echoed over %v with Redis down", echoed, time.Since(down).Round(time.Millisecond))
 
-	// The open browser room socket: closed as unavailable, not revoked.
-	for err == nil {
-		_, err = ctl.Next(ctx)
-	}
-	var werr *webclient.Error
-	if !errors.As(err, &werr) || werr.Code != webproto.CodeUnavailable || werr.Msg != unavailable {
-		t.Errorf("room socket with Redis down: %v; want %s: %s", err, webproto.CodeUnavailable, unavailable)
-	}
-
 	// A new ssh -J: refused fast, as a connection failure, not a denial.
 	start := time.Now()
 	r := h.jump(nil, "echo new")
@@ -1275,15 +1097,6 @@ func TestSpliceRedisOutage(t *testing.T) {
 		t.Errorf("new ssh -J with Redis down, in %v: %+v; want connect failed: %s within %v", took, r, unavailable, redisOutageRefusalBound)
 	}
 	t.Logf("new ssh -J refused in %v: %q", took.Round(time.Millisecond), strings.TrimSpace(lastLine(r.stderr, "open failed")))
-
-	// A new browser terminal: unavailable, not "not paired".
-	start = time.Now()
-	_, err = h.browser().Open(ctx, "gpu", h.nodeHostKey(), webproto.Size{Cols: 80, Rows: 24})
-	took = time.Since(start)
-	if !errors.As(err, &werr) || werr.Code != webproto.CodeUnavailable || werr.Msg != unavailable || took > redisOutageRefusalBound {
-		t.Errorf("new browser terminal with Redis down, in %v: %v; want %s: %s within %v", took, err, webproto.CodeUnavailable, unavailable, redisOutageRefusalBound)
-	}
-	t.Logf("new browser terminal refused in %v: %v", took.Round(time.Millisecond), err)
 
 	// info: unavailable, not "not in a room".
 	start = time.Now()

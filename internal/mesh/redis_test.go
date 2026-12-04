@@ -149,7 +149,7 @@ func TestRedisDirectoryResolvesHoldingEdge(t *testing.T) {
 
 	l, ok := leaseOf(t, b, key)
 	if !ok || l.EdgeID != "a" || l.EdgeAddr != "a.internal:7443" || l.Epoch == "" ||
-		!sameKeys(l.Kinds, proto.StreamSSH, proto.StreamWeb) {
+		!sameKeys(l.Kinds, proto.StreamSSH, proto.StreamPunch) {
 		t.Fatalf("lease seen from b = %+v, %v", l, ok)
 	}
 	if ttl := f.mr.TTL(redisNodeKey(key)); ttl != leaseTTL {

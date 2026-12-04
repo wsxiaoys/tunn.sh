@@ -11,8 +11,8 @@ import (
 	"testing"
 	"time"
 
+	"tunn.sh/internal/proto"
 	"tunn.sh/internal/stun"
-	"tunn.sh/internal/webproto"
 )
 
 // stunResponder starts a scripted STUN server on loopback that answers every
@@ -174,9 +174,9 @@ func TestRegionFromHeader(t *testing.T) {
 		header http.Header
 		want   string
 	}{
-		{"edge header", http.Header{webproto.RegionHeader: {"sin"}}, "sin"},
-		{"trimmed", http.Header{webproto.RegionHeader: {" nrt "}}, "nrt"},
-		{"empty value", http.Header{webproto.RegionHeader: {""}}, ""},
+		{"edge header", http.Header{proto.RegionHeader: {"sin"}}, "sin"},
+		{"trimmed", http.Header{proto.RegionHeader: {" nrt "}}, "nrt"},
+		{"empty value", http.Header{proto.RegionHeader: {""}}, ""},
 		{"absent", http.Header{}, ""},
 		// A proxy-injected request id is no longer a region source.
 		{"unrelated headers", http.Header{"X-Request-Id": {"01M8KPYPV34A9AF7M43PG2G171-lax"}, "Server": {"proxy"}}, ""},
@@ -259,7 +259,7 @@ func TestRunRelay22Blocked443OK(t *testing.T) {
 			http.NotFound(w, r)
 			return
 		}
-		w.Header().Set(webproto.RegionHeader, "sjc")
+		w.Header().Set(proto.RegionHeader, "sjc")
 	}))
 	t.Cleanup(edge.Close)
 	stubHealthz(t, edge.URL)
@@ -364,7 +364,7 @@ func TestRunParallel(t *testing.T) {
 		case healthzAt <- time.Since(started):
 		default:
 		}
-		w.Header().Set(webproto.RegionHeader, "sjc")
+		w.Header().Set(proto.RegionHeader, "sjc")
 	}))
 	t.Cleanup(edge.Close)
 	stubHealthz(t, edge.URL)
