@@ -204,9 +204,10 @@ func TestCtrlNonZeroPortRejected(t *testing.T) {
 	}
 }
 
-// tunn.ctrl:0 carries a plain shell's OSC 7501 agent status: the contract's
-// worked example, end to end on a real PTY, and clear dropping it again.
-func TestCtrlStateAgentStatus(t *testing.T) {
+// TestCtrlStatePlainShellHasNoAgentStatus pins the muxer-only boundary: on a
+// plain shell (no muxer) the state carries no status and no harness, even
+// after the shell prints the OSC 7501 report the contract used to surface.
+func TestCtrlStatePlainShellHasNoAgentStatus(t *testing.T) {
 	t.Setenv("SHELL", "/bin/sh")
 	cl := newCtrlServer(t)
 
@@ -231,30 +232,13 @@ func TestCtrlStateAgentStatus(t *testing.T) {
 	}
 
 	cc := openCtrl(t, cl)
-	type state struct {
-		Status *AgentStatus `json:"status"`
-		Muxer  string       `json:"muxer"`
-		Tabs   []any        `json:"tabs"`
-	}
-	query := func() state {
-		t.Helper()
-		var got state
-		if err := json.Unmarshal([]byte(cc.send(t, `{"op":"state"}`)), &got); err != nil {
-			t.Fatalf("state reply not JSON: %v", err)
-		}
-		return got
-	}
 
-	// Before any report, there is no status at all.
-	if got := query(); got.Status != nil {
-		t.Fatalf("fresh shell status = %+v, want none", got.Status)
-	}
-
-	// The shell prints the escape the PRD pins. The marker is spelled so its
-	// own echoed command line cannot satisfy the wait: the pty echoes input as
-	// it arrives, so a literal marker would match before the escape's output
-	// was ever produced.
-	if _, err := io.WriteString(pw, "printf '\\033]7501;state=blocked:kind=permission:msg=QWxsb3cgZ2l0IHB1c2g/\\033\\\\'\n"); err != nil {
+	// The shell prints the OSC 7501 report the PRD pins. The marker is spelled
+	// so its own echoed command line cannot satisfy the wait: the pty echoes
+	// input as it arrives, so a literal marker would match before the escape's
+	// output was ever produced.
+	report := esc + "state=blocked:kind=permission:msg=QWxsb3cgZ2l0IHB1c2g/" + st
+	if _, err := io.WriteString(pw, "printf '%s' '"+report+"'\n"); err != nil {
 		t.Fatal(err)
 	}
 	if _, err := io.WriteString(pw, "printf '%s%s\\n' REP ORTED\n"); err != nil {
@@ -263,29 +247,19 @@ func TestCtrlStateAgentStatus(t *testing.T) {
 	if _, err := readCtrlUntil(out, "REPORTED", 10*time.Second); err != nil {
 		t.Fatalf("shell never printed the report: %v", err)
 	}
-	got := query()
-	if got.Muxer != "" || len(got.Tabs) != 0 {
-		t.Fatalf("plain shell state = %+v, want no muxer or tabs", got)
-	}
-	if got.Status == nil {
-		t.Fatal("state had no status after an OSC 7501 report")
-	}
-	if *got.Status != (AgentStatus{State: "blocked", Kind: "permission", Msg: "Allow git push?"}) {
-		t.Fatalf("status = %+v", got.Status)
-	}
 
-	// state=clear takes it back to no status.
-	if _, err := io.WriteString(pw, "printf '\\033]7501;state=clear\\033\\\\'\n"); err != nil {
-		t.Fatal(err)
+	reply := cc.send(t, `{"op":"state"}`)
+	var got map[string]json.RawMessage
+	if err := json.Unmarshal([]byte(reply), &got); err != nil {
+		t.Fatalf("state reply not JSON: %v", err)
 	}
-	if _, err := io.WriteString(pw, "printf '%s%s\\n' CL EARED\n"); err != nil {
-		t.Fatal(err)
+	for _, key := range []string{"status", "harness", "muxer", "tabs"} {
+		if _, ok := got[key]; ok {
+			t.Errorf("a plain shell reported %q: %s", key, reply)
+		}
 	}
-	if _, err := readCtrlUntil(out, "CLEARED", 10*time.Second); err != nil {
-		t.Fatalf("shell never printed the clear: %v", err)
-	}
-	if got := query(); got.Status != nil {
-		t.Fatalf("status after clear = %+v, want none", got.Status)
+	if _, ok := got["stats"]; !ok {
+		t.Errorf("state = %s, want stats", reply)
 	}
 }
 

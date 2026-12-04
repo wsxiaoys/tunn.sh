@@ -62,7 +62,7 @@ func TestHerdrStateFollowsTheClientPick(t *testing.T) {
 		return nil, nil
 	})
 	ctx := context.Background()
-	s := &session{srv: &innerServer{shell: "herdr"}, status: newOscSniffer()}
+	s := &session{srv: &innerServer{shell: "herdr"}}
 
 	if got := activeUnitOf(ctx, s); got != "w1F:pA" {
 		t.Error(fmt.Sprintf("no pick yet: active unit = %q, want herdr's focused pane w1F:pA", got))

@@ -12,14 +12,12 @@ import (
 )
 
 // term is what a cwd reader may look at: the PTY a web terminal runs on, the
-// process the node started there (a shell, or a muxer it runs), the --shell
-// command that started it ("" for the login shell), and the OSC 7501 sniffer
-// tapping the terminal's output (nil when nothing taps it).
+// process the node started there (a shell, or a muxer it runs), and the
+// --shell command that started it ("" for the login shell).
 type term struct {
-	ptmx   *os.File
-	pid    int
-	shell  string
-	status *oscSniffer
+	ptmx  *os.File
+	pid   int
+	shell string
 	// unit is the unit a client picked (a pane id) for a herdr session: the
 	// state marks THAT unit active instead of herdr's own focused pane, so the
 	// app's tab strip — and the Chat view that follows it — move with the pick.

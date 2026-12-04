@@ -102,7 +102,15 @@ class _ChatUploadSession extends TrackableTerminalSession
   Future<TermState?> fetchState() async => const TermState(
     cwd: '/repo',
     stats: NodeStats(cpu: 3, mem: 40, disk: 50),
-    harness: 'claude',
+    muxer: 'herdr',
+    tabs: [
+      TerminalTab(
+        id: 'w1:t1',
+        title: 'agents',
+        active: true,
+        harness: 'claude',
+      ),
+    ],
   );
 
   @override
@@ -771,7 +779,7 @@ void main() {
         await tester.tap(find.byKey(conversationSendKey));
         await tester.pump();
         await tester.pump();
-        expect(terminalSession.sentPrompts, [(fieldText, '')]);
+        expect(terminalSession.sentPrompts, [(fieldText, 'w1:t1')]);
         expect(terminalSession.sent, isEmpty);
 
         // Unmount before disposing workspace so poll timers stop cleanly.

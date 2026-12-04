@@ -18,8 +18,8 @@ import (
 // ── harness on TermState ───────────────────────────────────────────────────
 
 // TestTermStateHarnessContract pins where a harness does and does not appear:
-// on the muxer's tabs for herdr and zellij, and on the state itself for a
-// plain shell.
+// on the muxer's tabs for herdr and zellij. A plain
+// shell carries no top-level harness (the agent layer is muxer-only).
 func TestTermStateHarnessContract(t *testing.T) {
 	work := t.TempDir()
 
@@ -50,9 +50,6 @@ func TestTermStateHarnessContract(t *testing.T) {
 	if st.Tabs[0].Harness != harnessClaude || st.Tabs[1].Harness != harnessCodex {
 		t.Fatalf("tab harness = %q/%q, want claude/codex", st.Tabs[0].Harness, st.Tabs[1].Harness)
 	}
-	if st.Harness != "" {
-		t.Errorf("a muxer's terminal carried a top-level harness: %q", st.Harness)
-	}
 
 	// zellij: same rule, tabs off the pane listing.
 	withRun(t, func(_ context.Context, name string, args ...string) ([]byte, error) {
@@ -66,14 +63,28 @@ func TestTermStateHarnessContract(t *testing.T) {
 		t.Fatalf("zellij tabs = %+v", st.Tabs)
 	}
 
-	// A plain shell carries the harness on the state itself.
+	// A plain shell: the agent layer is muxer-only, so the state carries no
+	// harness, no muxer and no tabs.
 	withRun(t, func(context.Context, string, ...string) ([]byte, error) {
 		return nil, fmt.Errorf("ran unexpectedly")
 	})
 	withProcs(t, []procInfo{{PID: 50, PPID: 42, Exe: "/usr/local/bin/opencode"}})
-	st = termState(context.Background(), term{pid: 42})
-	if st.Harness != harnessOpencode {
-		t.Fatalf("plain-shell harness = %q", st.Harness)
+	hb, herr := json.Marshal(termState(context.Background(), term{pid: 42}))
+	if herr != nil {
+		t.Fatal(herr)
+	}
+	var hs map[string]json.RawMessage
+	if err := json.Unmarshal(hb, &hs); err != nil {
+		t.Fatal(err)
+	}
+	if _, ok := hs["harness"]; ok {
+		t.Fatalf("plain-shell state carried a harness: %s", hb)
+	}
+	if _, ok := hs["muxer"]; ok {
+		t.Fatalf("plain-shell state carried a muxer: %s", hb)
+	}
+	if _, ok := hs["tabs"]; ok {
+		t.Fatalf("plain-shell state carried tabs: %s", hb)
 	}
 }
 
@@ -209,6 +220,80 @@ func jsonQuote(s string) string {
 	return string(b)
 }
 
+// ctrlHerdrShell is ctrlShell with the node's --shell pointing at a fake
+// `herdr` (a script that execs /bin/sh), so activeMuxer resolves herdr and the
+// conversation goes through the muxer-tab path. With no muxer the agent layer
+// resolves no agent at all.
+func ctrlHerdrShell(t *testing.T) (*ssh.Client, *ctrlClient, io.Writer, *streamCapture) {
+	t.Helper()
+	t.Setenv("SHELL", "/bin/sh")
+	dir := t.TempDir()
+	fake := filepath.Join(dir, "herdr")
+	if err := os.WriteFile(fake, []byte("#!/bin/sh\nexec /bin/sh\n"), 0o755); err != nil {
+		t.Fatal(err)
+	}
+	cl := newCtrlServerWithShell(t, fake)
+	sess, err := cl.NewSession()
+	if err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(func() { sess.Close() })
+	pw, err := sess.StdinPipe()
+	if err != nil {
+		t.Fatal(err)
+	}
+	out, err := sess.StdoutPipe()
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := sess.RequestPty("xterm", 24, 80, ssh.TerminalModes{}); err != nil {
+		t.Fatal(err)
+	}
+	if err := sess.Shell(); err != nil {
+		t.Fatal(err)
+	}
+	cap := capture(out)
+	if _, err := io.WriteString(pw, "printf '%s%s\\n' RE ADY\n"); err != nil {
+		t.Fatal(err)
+	}
+	cap.wait(t, "READY", 10*time.Second)
+	return cl, openCtrl(t, cl), pw, cap
+}
+
+// newCtrlServerWithShell is newCtrlServer with the node's --shell set, so a
+// login runs that command (and the terminal reports it as the muxer).
+func newCtrlServerWithShell(t *testing.T, shell string) *ssh.Client {
+	t.Helper()
+	srv := newInnerServer(hostKey(t), shell)
+	k := signer(t)
+	srv.setKeys([]string{string(ssh.MarshalAuthorizedKey(k.PublicKey()))})
+	cl, err := dial(t, srv, k)
+	if err != nil {
+		t.Fatal(err)
+	}
+	return cl
+}
+
+// withHerdrTab fakes `herdr` so the focused tab's pane carries harness claude
+// and, when sessionPath is non-empty, a direct transcript path. status, when
+// non-empty, is a JSON fragment appended to the tab and pane records.
+func withHerdrTab(t *testing.T, sessionPath, status string) {
+	t.Helper()
+	work := t.TempDir()
+	withRun(t, func(_ context.Context, name string, args ...string) ([]byte, error) {
+		switch {
+		case name == "herdr" && args[0] == "pane" && args[1] == "current":
+			return []byte(`{"result":{"pane":{"foreground_cwd":` + jsonQuote(work) + `}}}`), nil
+		case name == "herdr" && args[0] == "tab":
+			return []byte(`{"result":{"tabs":[{"tab_id":"w1:t1","workspace_id":"w1","label":"agents","focused":true` + status + `}]}}`), nil
+		case name == "herdr" && args[0] == "pane" && args[1] == "list":
+			return []byte(`{"result":{"panes":[{"pane_id":"w1:p1","tab_id":"w1:t1","focused":true,"foreground_cwd":` + jsonQuote(work) +
+				`,"agent":"claude","agent_session":{"agent":"claude","kind":"path","value":` + jsonQuote(sessionPath) + `}` + status + `}]}}`), nil
+		}
+		return nil, fmt.Errorf("unexpected %s", name)
+	})
+}
+
 // ctrlShell starts an interactive /bin/sh on the control server's connection
 // and returns the client, its stdin and the captured output. The shell prints
 // READY (spelled so the pty's own echo of the command line cannot match it).
@@ -296,12 +381,11 @@ func sendOp(t *testing.T, cc *ctrlClient, body string) sendRec {
 }
 
 // TestCtrlConversationSend drives the prompt write end to end: a proven agent
-// under the active plain shell accepts a prompt (bracketed-pasted, then
-// submitted), while an empty prompt, a foreign tab and a blocked agent are
-// refused.
+// in the active muxer tab accepts a prompt (bracketed-pasted, then submitted),
+// while an empty prompt, a foreign tab and a blocked agent are refused.
 func TestCtrlConversationSend(t *testing.T) {
-	_, cc, pw, cap := ctrlShell(t)
-	startFakeAgent(t, pw)
+	_, cc, _, cap := ctrlHerdrShell(t)
+	withHerdrTab(t, "/nonexistent/session.jsonl", "")
 	waitCtrlState(t, cc, `"harness":"claude"`)
 
 	if got := cc.send(t, `{"op":"conversation","action":"send","text":"PASTECHECK"}`); got != `{"ok":true}` {
@@ -312,14 +396,12 @@ func TestCtrlConversationSend(t *testing.T) {
 	if rec := sendOp(t, cc, `"text":"   "`); rec.OK || rec.Error != "empty prompt" {
 		t.Errorf("empty prompt = %+v", rec)
 	}
-	if rec := sendOp(t, cc, `"tab_id":"w1:t1","text":"hi"`); rec.OK || rec.Error != "tab is not active" {
+	if rec := sendOp(t, cc, `"tab_id":"w9:t9","text":"hi"`); rec.OK || rec.Error != "tab is not active" {
 		t.Errorf("foreign tab = %+v", rec)
 	}
 
 	// A blocked agent must be answered in the real terminal, not from chat.
-	if _, err := io.WriteString(pw, "printf '\\033]7501;state=blocked:kind=permission\\033\\\\'\n"); err != nil {
-		t.Fatal(err)
-	}
+	withHerdrTab(t, "/nonexistent/session.jsonl", `,"status":{"state":"blocked","kind":"permission"}`)
 	waitCtrlState(t, cc, `"state":"blocked"`)
 	if rec := sendOp(t, cc, `"text":"hi"`); rec.OK || rec.Error != "agent is waiting in terminal" {
 		t.Errorf("blocked send = %+v", rec)
@@ -332,16 +414,31 @@ func TestCtrlConversationSend(t *testing.T) {
 	}
 }
 
-// TestCtrlConversationFetch: a proven agent with no transcript on disk yet
-// still opens an empty conversation (so the client can send the first prompt),
-// and the transcript binds on a later fetch once the agent writes it.
+// TestCtrlConversationPlainShellRefused pins the removal: a plain shell (no
+// muxer) resolves no agent, so its fetch is unavailable and its send refused.
+func TestCtrlConversationPlainShellRefused(t *testing.T) {
+	_, cc, pw, _ := ctrlShell(t)
+	startFakeAgent(t, pw)
+
+	if got := cc.send(t, `{"op":"conversation","action":"fetch"}`); got != `{"available":false}` {
+		t.Fatalf("a plain shell's fetch = %q, want unavailable", got)
+	}
+	if rec := sendOp(t, cc, `"text":"hi"`); rec.OK || rec.Error != "no agent terminal" {
+		t.Fatalf("a plain shell's send = %+v, want refused", rec)
+	}
+}
+
+// TestCtrlConversationFetch: a proven muxer-tab agent with no transcript on
+// disk yet still opens an empty conversation (so the client can send the first
+// prompt), and the transcript binds on a later fetch once the agent writes it.
 func TestCtrlConversationFetch(t *testing.T) {
 	home := t.TempDir()
 	withHome(t, home)
 	sid := "00000000-0000-4000-8000-00000000000a"
-	_, cc, pw, _ := ctrlShell(t)
+	path := filepath.Join(home, ".claude", "projects", "anywhere", sid+".jsonl")
 
-	startFakeAgent(t, pw, "--resume", sid)
+	_, cc, _, _ := ctrlHerdrShell(t)
+	withHerdrTab(t, path, "")
 	waitCtrlState(t, cc, `"harness":"claude"`)
 
 	reply := cc.send(t, `{"op":"conversation","action":"fetch"}`)
@@ -349,7 +446,7 @@ func TestCtrlConversationFetch(t *testing.T) {
 	if err := json.Unmarshal([]byte(reply), &got); err != nil {
 		t.Fatalf("fetch reply not JSON: %v (%s)", err, reply)
 	}
-	if !got.Available || got.Harness != harnessClaude || !got.Reset {
+	if !got.Available || got.Harness != harnessClaude || got.SessionID != sid || !got.Reset {
 		t.Fatalf("empty fetch = %+v, want an available empty snapshot", got)
 	}
 	if len(got.Messages) != 0 || got.Cursor != "" {
@@ -357,7 +454,7 @@ func TestCtrlConversationFetch(t *testing.T) {
 	}
 
 	// The agent writes its transcript: the next fetch binds it and returns it.
-	writeFile(t, filepath.Join(home, ".claude", "projects", "anywhere", sid+".jsonl"), claudeFixture)
+	writeFile(t, path, claudeFixture)
 	reply = cc.send(t, `{"op":"conversation","action":"fetch"}`)
 	var next convFetch
 	if err := json.Unmarshal([]byte(reply), &next); err != nil {
@@ -371,17 +468,17 @@ func TestCtrlConversationFetch(t *testing.T) {
 	}
 }
 
-// TestCtrlConversationFetchClaude drives a real fetch: the agent's command
-// line carries --resume, which names the session whose transcript is then
-// tailed from a cursor.
+// TestCtrlConversationFetchClaude drives a real fetch: the muxer tab's pane
+// names the transcript path, whose session id is then tailed from a cursor.
 func TestCtrlConversationFetchClaude(t *testing.T) {
 	home := t.TempDir()
 	withHome(t, home)
 	sid := "00000000-0000-4000-8000-000000000001"
-	writeFile(t, filepath.Join(home, ".claude", "projects", "anywhere", sid+".jsonl"), claudeFixture)
+	path := filepath.Join(home, ".claude", "projects", "anywhere", sid+".jsonl")
+	writeFile(t, path, claudeFixture)
 
-	_, cc, pw, _ := ctrlShell(t)
-	startFakeAgent(t, pw, "--resume", sid)
+	_, cc, _, _ := ctrlHerdrShell(t)
+	withHerdrTab(t, path, "")
 	waitCtrlState(t, cc, `"harness":"claude"`)
 
 	reply := cc.send(t, `{"op":"conversation","action":"fetch"}`)

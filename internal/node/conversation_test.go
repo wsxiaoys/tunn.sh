@@ -865,14 +865,14 @@ func TestClassifyPiPackageAndModel(t *testing.T) {
 
 // ── empty-session fetch ─────────────────────────────────────────────────────
 
-// fetchSession is a *session wired for a fetch test: cmd carries pid so term()
-// reports it, letting convTargetOf resolve the single agent under a shell-less
-// pane from the process snapshot.
+// fetchSession is a *session wired for a fetch test through a muxer tab: the
+// node's --shell names herdr (its tab listing is faked per test), and cmd
+// carries pid so term() reports it. The agent layer is muxer-only: a terminal
+// with no muxer resolves no agent at all.
 func fetchSession(pid int) *session {
 	return &session{
-		srv:    &innerServer{},
-		status: newOscSniffer(),
-		cmd:    &exec.Cmd{Process: &os.Process{Pid: pid}},
+		srv: &innerServer{shell: "herdr"},
+		cmd: &exec.Cmd{Process: &os.Process{Pid: pid}},
 	}
 }
 
@@ -895,7 +895,7 @@ func TestFetchConversationEmptyAgentSession(t *testing.T) {
 		}
 		return nil, os.ErrNotExist
 	})
-	s := &session{srv: &innerServer{shell: "herdr"}, status: newOscSniffer()}
+	s := &session{srv: &innerServer{shell: "herdr"}}
 
 	got := s.fetchConversation(context.Background(), convReq{})
 	if !got.Available || got.TabID != "w1:p1" || got.Harness != harnessPi || !got.Reset {
@@ -920,8 +920,8 @@ func TestFetchConversationEmptyAgentSession(t *testing.T) {
 }
 
 // TestFetchConversationFreshAgentSession: a freshly started agent of any
-// harness — proven as the pane's single agent, but with no transcript written
-// yet — opens the conversation empty rather than unavailable.
+// harness — proven as the muxer tab's single agent, but with no transcript
+// written yet — opens the conversation empty rather than unavailable.
 func TestFetchConversationFreshAgentSession(t *testing.T) {
 	for _, h := range []struct{ name, exe string }{
 		{harnessClaude, "/usr/local/bin/claude"},
@@ -932,9 +932,18 @@ func TestFetchConversationFreshAgentSession(t *testing.T) {
 	} {
 		t.Run(h.name, func(t *testing.T) {
 			withHome(t, t.TempDir())
-			// The muxer probe (ps) never resolves a muxer here, so the pane
-			// falls through to its own process subtree.
-			withRun(t, func(context.Context, string, ...string) ([]byte, error) {
+			// One herdr tab whose pane names pid 42, under which the agent
+			// runs; the pane names no transcript path, so the tab resolves
+			// through the pane's process subtree.
+			withRun(t, func(_ context.Context, name string, args ...string) ([]byte, error) {
+				switch {
+				case name == "herdr" && args[0] == "pane" && args[1] == "current":
+					return []byte(`{"result":{"pane":{"foreground_cwd":"/tmp"}}}`), nil
+				case name == "herdr" && args[0] == "tab":
+					return []byte(`{"result":{"tabs":[{"tab_id":"w1:t1","label":"agents","focused":true}]}}`), nil
+				case name == "herdr" && args[0] == "pane" && args[1] == "list":
+					return []byte(`{"result":{"panes":[{"pane_id":"w1:p1","tab_id":"w1:t1","focused":true,"pid":42}]}}`), nil
+				}
 				return nil, os.ErrNotExist
 			})
 			// OpenCode's transcript lives in the message table: no rows yet.

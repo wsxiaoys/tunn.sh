@@ -11,7 +11,6 @@ import 'package:conduit/features/terminal/domain/term_state.dart';
 import 'package:conduit/features/terminal/domain/tunn_dial.dart';
 import 'package:conduit/features/terminal/presentation/terminal_session_controller.dart';
 import 'package:conduit/features/terminal/presentation/widgets/terminal_header.dart';
-import 'package:conduit/features/terminal/presentation/widgets/terminal_tab_selector.dart';
 import 'package:flutter/foundation.dart';
 import 'package:flutter/material.dart';
 import 'package:flutter/services.dart';
@@ -181,36 +180,6 @@ void main() {
 
       expect(controller.muxer, isEmpty);
       expect(controller.hasTabs, isFalse);
-    });
-
-    test('exposes a plain shell\'s agent status from the state poll', () async {
-      const blocked = AgentStatus(
-        state: AgentState.blocked,
-        kind: AgentBlockedKind.question,
-      );
-      final session = _FakeAuxSession()
-        ..cwdValue = '/home/u'
-        ..agentStatus = blocked;
-      final controller = _controllerFor(
-        session,
-        statePollInterval: const Duration(milliseconds: 30),
-      );
-      addTearDown(controller.dispose);
-
-      await controller.connect();
-      await _settle();
-      expect(controller.agentStatus, blocked);
-      expect(controller.hasBackgroundBlockedTab, isFalse);
-
-      var notified = 0;
-      controller.addListener(() => notified++);
-      session.agentStatus = const AgentStatus(state: AgentState.done);
-      await Future<void>.delayed(const Duration(milliseconds: 80));
-      expect(controller.agentStatus, const AgentStatus(state: AgentState.done));
-      expect(notified, greaterThan(0));
-
-      await controller.disconnect();
-      expect(controller.agentStatus, isNull);
     });
 
     test('hasBackgroundBlockedTab ignores the active tab', () async {
@@ -508,122 +477,6 @@ void main() {
       expect(find.textContaining('cpu 99%', findRichText: true), findsOneWidget);
     });
 
-    testWidgets('a plain shell shows its agent status inline, no new row', (
-      tester,
-    ) async {
-      final controller = _StubStatusController(
-        cwdValue: '/home/user/project',
-        agentStatusValue: const AgentStatus(
-          state: AgentState.blocked,
-          kind: AgentBlockedKind.permission,
-          msg: 'Allow git push?',
-        ),
-      );
-      addTearDown(controller.dispose);
-
-      await tester.pumpWidget(wrap(controller));
-
-      final item = find.byKey(terminalAgentStatusKey);
-      expect(item, findsOneWidget);
-      expect(
-        find.descendant(of: item, matching: find.text('Allow git push?')),
-        findsOneWidget,
-      );
-      expect(
-        find.descendant(of: item, matching: find.byType(AgentStatusDot)),
-        findsOneWidget,
-      );
-      expect(find.text('project'), findsOneWidget);
-      expect(tester.getSize(find.byType(TerminalMetaRow)).height, 18);
-      expect(tester.getSize(find.byType(TerminalHeader)).height, 59);
-    });
-
-    testWidgets('a blocked plain shell without msg falls back to its kind', (
-      tester,
-    ) async {
-      final controller = _StubStatusController(
-        agentStatusValue: const AgentStatus(
-          state: AgentState.blocked,
-          kind: AgentBlockedKind.auth,
-        ),
-      );
-      addTearDown(controller.dispose);
-      await tester.pumpWidget(wrap(controller));
-      expect(find.text('Needs sign-in'), findsOneWidget);
-    });
-
-    testWidgets('a working plain shell without msg is labelled Working', (
-      tester,
-    ) async {
-      final controller = _StubStatusController(
-        agentStatusValue: const AgentStatus(state: AgentState.working),
-      );
-      addTearDown(controller.dispose);
-      await tester.pumpWidget(wrap(controller));
-      expect(
-        find.descendant(
-          of: find.byKey(terminalAgentStatusKey),
-          matching: find.text('Working'),
-        ),
-        findsOneWidget,
-      );
-    });
-
-    testWidgets('an idle or absent status draws nothing', (tester) async {
-      final idle = _StubStatusController(
-        cwdValue: '/home/user/project',
-        agentStatusValue: const AgentStatus(state: AgentState.idle, msg: 'zzz'),
-      );
-      addTearDown(idle.dispose);
-      await tester.pumpWidget(wrap(idle));
-      expect(find.byKey(terminalAgentStatusKey), findsNothing);
-      expect(find.byType(AgentStatusDot), findsNothing);
-      expect(find.text('zzz'), findsNothing);
-
-      final none = _StubStatusController(cwdValue: '/home/user/project');
-      addTearDown(none.dispose);
-      await tester.pumpWidget(wrap(none));
-      expect(find.byKey(terminalAgentStatusKey), findsNothing);
-    });
-
-    testWidgets('with muxer tabs the meta row leaves status to the tabs', (
-      tester,
-    ) async {
-      final controller = _StubStatusController(
-        agentStatusValue: const AgentStatus(state: AgentState.working),
-        muxerValue: 'herdr',
-        tabsValue: const [TerminalTab(id: '1', title: 'a', active: true)],
-      );
-      addTearDown(controller.dispose);
-      await tester.pumpWidget(wrap(controller));
-      expect(find.byKey(terminalAgentStatusKey), findsNothing);
-    });
-
-    testWidgets('a long status message ellipsizes at a narrow phone width', (
-      tester,
-    ) async {
-      tester.view.physicalSize = const Size(320 * 3, 700 * 3);
-      tester.view.devicePixelRatio = 3.0;
-      addTearDown(tester.view.reset);
-
-      final controller = _StubStatusController(
-        cwdValue: '/Users/someone/very/long/path/to/a/deeply/nested/project',
-        branchValue: 'feature/very-long-branch-name',
-        statsValue: const NodeStats(cpu: 99, mem: 88, disk: 77),
-        agentStatusValue: const AgentStatus(
-          state: AgentState.working,
-          msg: 'Refactoring the entire authentication module across services',
-        ),
-      );
-      addTearDown(controller.dispose);
-      await tester.pumpWidget(wrap(controller));
-      expect(tester.takeException(), isNull);
-      expect(find.byKey(terminalAgentStatusKey), findsOneWidget);
-      // The branch steps aside for the agent's line; the folder stays.
-      expect(find.byIcon(Icons.call_split_rounded), findsNothing);
-      expect(find.byIcon(Icons.folder_outlined), findsOneWidget);
-    });
-
     test('statusBarBaseName returns the folder name', () {
       expect(statusBarBaseName('/home/user/project'), 'project');
       expect(statusBarBaseName('/home/user/project/'), 'project');
@@ -654,7 +507,6 @@ class _FakeAuxSession implements SshTerminalSession, SshSessionAux {
   NodeStats? statsValue;
   String muxer = '';
   List<TerminalTab> tabs = const [];
-  AgentStatus? agentStatus;
 
   /// Whether the node refuses every tab action (`{"error":...}`).
   bool refuseTabs = false;
@@ -668,7 +520,6 @@ class _FakeAuxSession implements SshTerminalSession, SshSessionAux {
     stats: statsValue,
     muxer: muxer,
     tabs: tabs,
-    status: agentStatus,
   );
   final Completer<void> _done = Completer<void>();
 
@@ -776,30 +627,12 @@ class _StubStatusController extends TerminalSessionController {
     this.cwdValue,
     this.branchValue,
     this.statsValue,
-    this.agentStatusValue,
-    this.muxerValue = '',
-    this.tabsValue = const [],
   }) : super(host: buildHost('stub'), repository: NoNetworkTerminalRepository());
 
   final bool connected;
   final String? cwdValue;
   final String? branchValue;
   final NodeStats? statsValue;
-  final AgentStatus? agentStatusValue;
-  final String muxerValue;
-  final List<TerminalTab> tabsValue;
-
-  @override
-  AgentStatus? get agentStatus => agentStatusValue;
-
-  @override
-  String get muxer => muxerValue;
-
-  @override
-  List<TerminalTab> get tabs => tabsValue;
-
-  @override
-  bool get hasTabs => muxerValue.isNotEmpty && tabsValue.isNotEmpty;
 
   @override
   bool get isConnected => connected;

@@ -580,7 +580,7 @@ void main() {
       await openChat(tester);
 
       // The first fetch is a fresh one: no cursor, no session.
-      expect(session.fetches.first, ('', '', ''));
+      expect(session.fetches.first, ('w1:t1', '', ''));
 
       // No top bar: the first bubble starts at the very top of the Chat view.
       final view = tester.getRect(find.byKey(terminalConversationViewKey));
@@ -813,7 +813,7 @@ void main() {
       session.conversation = [_m1, _m2, _m3];
       await tester.pump(const Duration(seconds: 2));
       await tester.pump();
-      expect(session.fetches.last, ('', '2', 'sess-1'));
+      expect(session.fetches.last, ('w1:t1', '2', 'sess-1'));
       expect(controller.conversationMessages.map((m) => m.id), [
         'm1',
         'm2',
@@ -842,7 +842,7 @@ void main() {
 
       session
         ..conversationStatus = _blocked
-        ..stateStatus = _blocked;
+        ..tabStatus = _blocked;
       await tester.pump(const Duration(seconds: 3));
       await tester.pump();
 
@@ -869,7 +869,7 @@ void main() {
       // Unblock and return to Chat: the draft survived the round trip.
       session
         ..conversationStatus = const AgentStatus(state: AgentState.idle)
-        ..stateStatus = const AgentStatus(state: AgentState.idle);
+        ..tabStatus = const AgentStatus(state: AgentState.idle);
       await openChat(tester);
       expect(find.text('keep me'), findsOneWidget);
       await finish(tester, workspace);
@@ -912,7 +912,7 @@ void main() {
       await tester.pump();
       await tester.pump();
 
-      expect(session.sent, [('Run the tests too', '')]);
+      expect(session.sent, [('Run the tests too', 'w1:t1')]);
       expect(
         tester
             .widget<TextField>(find.byKey(conversationComposerFieldKey))
@@ -1240,7 +1240,7 @@ void main() {
       await tester.pump();
 
       // The node has not answered yet...
-      expect(session.sent, [('Run the tests too', '')]);
+      expect(session.sent, [('Run the tests too', 'w1:t1')]);
       expect(controller.sendingPrompt, isTrue);
       // ...but the composer is empty and the prompt is already a bubble at
       // the bottom of the list.
@@ -1500,7 +1500,7 @@ void main() {
           ..harness = 'claude'
           ..conversation = [_m1, _m2]
           ..conversationStatus = _blocked
-          ..stateStatus = _blocked;
+          ..tabStatus = _blocked;
         final (workspace, controller) = await pumpPage(tester, session);
         await openChat(tester);
 
@@ -1517,7 +1517,7 @@ void main() {
         // Agent unblocks to working in TermState poll (even though the cached
         // conversation snapshot still had _blocked).
         session
-          ..stateStatus = const AgentStatus(state: AgentState.working)
+          ..tabStatus = const AgentStatus(state: AgentState.working)
           ..conversationStatus = const AgentStatus(state: AgentState.working);
         await tester.pump(const Duration(seconds: 3));
         await tester.pump();
@@ -1541,7 +1541,7 @@ void main() {
         ..harness = 'claude'
         ..conversation = [_m1]
         ..conversationStatus = _blocked
-        ..stateStatus = _blocked;
+        ..tabStatus = _blocked;
       final (workspace, controller) = await pumpPage(tester, session);
       await openChat(tester);
 
@@ -1555,7 +1555,7 @@ void main() {
       await tester.pump();
       expect(controller.returnToChatOnUnblock, isFalse);
 
-      session.stateStatus = const AgentStatus(state: AgentState.working);
+      session.tabStatus = const AgentStatus(state: AgentState.working);
       await tester.pump(const Duration(seconds: 3));
       await tester.pump();
       expect(controller.isChatView, isFalse);
@@ -1569,7 +1569,7 @@ void main() {
         ..harness = 'claude'
         ..conversation = [_m1]
         ..conversationStatus = _blocked
-        ..stateStatus = _blocked;
+        ..tabStatus = _blocked;
       final (workspace, controller) = await pumpPage(tester, session);
       await openChat(tester);
 
@@ -1581,7 +1581,7 @@ void main() {
       await tester.pump();
       expect(controller.returnToChatOnUnblock, isFalse);
 
-      session.stateStatus = const AgentStatus(state: AgentState.idle);
+      session.tabStatus = const AgentStatus(state: AgentState.idle);
       await tester.pump(const Duration(seconds: 3));
       await tester.pump();
       expect(controller.isChatView, isFalse);
@@ -1651,7 +1651,7 @@ void main() {
         ..harness = 'claude'
         ..conversation = [_m1, _m2]
         ..conversationStatus = _blocked
-        ..stateStatus = _blocked;
+        ..tabStatus = _blocked;
       final (workspace, controller) = await pumpPage(tester, session);
 
       // Write enough lines to create scrollback in the terminal.
@@ -1712,7 +1712,7 @@ void main() {
       await tester.tap(find.byKey(terminalChatToggleKey));
       await tester.pump();
       expect(controller.isChatView, isFalse);
-      expect(controller.hasCachedConversation(''), isTrue);
+      expect(controller.hasCachedConversation('w1:t1'), isTrue);
 
       // The node is slow to answer; the cached messages paint on the first
       // frame anyway, with no loading placeholder.
@@ -1725,7 +1725,7 @@ void main() {
       expect(find.text('Fix the test'), findsOneWidget);
       expect(find.byKey(conversationMessageKey('m2')), findsOneWidget);
       // ...and the revalidating poll is incremental, from the cached cursor.
-      expect(session.fetches.last, ('', '2', 'sess-1'));
+      expect(session.fetches.last, ('w1:t1', '2', 'sess-1'));
 
       session.fetchGate!.complete();
       session.fetchGate = null;
@@ -1793,7 +1793,7 @@ void main() {
       await openChat(tester);
       await tester.tap(find.byKey(terminalChatToggleKey));
       await tester.pump();
-      expect(controller.hasCachedConversation(''), isTrue);
+      expect(controller.hasCachedConversation('w1:t1'), isTrue);
 
       // The teardown clears the conversation state synchronously, before its
       // first await; the transport close it then awaits is not needed here.
@@ -1953,9 +1953,18 @@ void main() {
 /// A connected session exposing [SshSessionAux] whose state, conversation and
 /// send replies the test scripts.
 class _ChatSession implements SshTerminalSession, SshSessionAux {
-  String harness = '';
   String muxer = '';
   List<TerminalTab> tabs = const [];
+
+  /// Sets a single focused muxer tab carrying harness [h] — the muxer's
+  /// per-tab signal. The agent layer is muxer-only, so an empty [h] leaves no
+  /// tab at all (and so no Chat view).
+  set harness(String h) {
+    muxer = h.isEmpty ? '' : 'herdr';
+    tabs = h.isEmpty
+        ? const []
+        : [TerminalTab(id: 'w1:t1', title: 'agents', active: true, harness: h)];
+  }
 
   /// The transcript; null means the node cannot bind one (unavailable).
   List<ConversationMessage>? conversation;
@@ -1967,8 +1976,8 @@ class _ChatSession implements SshTerminalSession, SshSessionAux {
   String sessionId = 'sess-1';
   AgentStatus? conversationStatus = const AgentStatus(state: AgentState.idle);
 
-  /// Plain-shell agent status reported by [fetchState].
-  AgentStatus? stateStatus;
+  /// The focused tab's agent status reported by [fetchState].
+  AgentStatus? tabStatus;
 
   /// When set, every send is refused with this reason.
   String? refuseSend;
@@ -2022,9 +2031,18 @@ class _ChatSession implements SshTerminalSession, SshSessionAux {
     cwd: '/repo',
     stats: const NodeStats(cpu: 3, mem: 40, disk: 50),
     muxer: muxer,
-    tabs: tabs,
-    status: muxer.isEmpty ? stateStatus : null,
-    harness: muxer.isEmpty ? harness : '',
+    tabs: [for (final t in tabs) _withStatus(t)],
+  );
+
+  /// The focused tab carries [tabStatus], as the node's state poll reports it.
+  TerminalTab _withStatus(TerminalTab t) => TerminalTab(
+    id: t.id,
+    title: t.title,
+    workspace: t.workspace,
+    workspaceLabel: t.workspaceLabel,
+    active: t.active,
+    status: t.active ? (tabStatus ?? t.status) : t.status,
+    harness: t.harness,
   );
 
   @override

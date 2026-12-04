@@ -61,16 +61,9 @@ type convTarget struct {
 func convTargetOf(ctx context.Context, t term, want string) (convTarget, bool) {
 	m := activeMuxer(ctx, t)
 	if m == nil || m.tabs == nil {
-		// A plain shell (or a muxer with no structured tab query): the
-		// agent, if any, is a descendant of the terminal's own process.
-		if want != "" || t.pid <= 0 {
-			return convTarget{}, false
-		}
-		var st *AgentStatus
-		if t.status != nil {
-			st = t.status.Status()
-		}
-		return convTargetOfRoots(ctx, "", st, t.pid)
+		// The agent layer is muxer-tabs only: a terminal with no muxer (or
+		// one whose muxer has no structured tab query) resolves no agent.
+		return convTarget{}, false
 	}
 	tabs, _ := m.tabs(ctx, t)
 	var chosen *Tab
