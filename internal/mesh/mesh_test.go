@@ -484,8 +484,7 @@ func TestConnectKeepsName(t *testing.T) {
 	}
 }
 
-// Paired browsers reach every node (their keys are pushed to nodes), and
-// revoking one closes its relay sockets.
+// Paired browsers reach every node (their keys are pushed to nodes).
 func TestDevices(t *testing.T) {
 	f := newFixture(t)
 	n := connectNode(t, f.m, f.mac)
@@ -511,24 +510,6 @@ func TestDevices(t *testing.T) {
 	d, _ := room.MemberByKey(dev)
 	if got := Reachable(room, d); len(got) != 3 {
 		t.Fatalf("device reaches %d nodes", len(got))
-	}
-
-	closed := make(chan struct{})
-	detach := f.m.AttachDevice(dev, func() { close(closed) })
-	if on, _ := f.m.DeviceSeen(dev); !on {
-		t.Fatal("not connected")
-	}
-	if err := f.m.RemoveMember(f.room, "chrome"); err != nil {
-		t.Fatal(err)
-	}
-	select {
-	case <-closed:
-	case <-time.After(time.Second):
-		t.Fatal("revoked device socket not closed")
-	}
-	detach()
-	if on, _ := f.m.DeviceSeen(dev); on {
-		t.Fatal("still connected after detach")
 	}
 }
 

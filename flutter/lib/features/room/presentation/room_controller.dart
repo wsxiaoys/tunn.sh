@@ -329,7 +329,7 @@ class RoomController extends ChangeNotifier {
   }
 }
 
-/// The relay's SSH address from a room snapshot's `jump` (`tunn.sh`,
+/// The relay's SSH address from the pairing welcome's `jump` (`tunn.sh`,
 /// `host:port`, `[v6]:port`), or null when absent or unparsable.
 RelayConfig? parseJumpAddress(String? jump) {
   final value = jump?.trim() ?? '';

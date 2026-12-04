@@ -188,19 +188,15 @@ type Mesh struct {
 	// a local (single-edge) mesh, which has no cross-edge events to apply.
 	reconcile *roomReconciler
 
-	mu      sync.Mutex
-	devices map[string]map[*deviceConn]bool // device key → open relay sockets
-	ssh     map[string]int                  // member key → open SSH connections
-	seen    map[string]time.Time            // member key → last activity (relay or ssh)
+	mu   sync.Mutex
+	ssh  map[string]int       // member key → open SSH connections
+	seen map[string]time.Time // member key → last activity
 }
-
-type deviceConn struct{ close func() }
 
 // New returns a Mesh backed by st.
 func New(st store.Store) *Mesh {
 	return &Mesh{Store: st, nodes: newLocalDirectory(), events: &localBus{},
-		devices: map[string]map[*deviceConn]bool{}, ssh: map[string]int{},
-		seen: map[string]time.Time{}}
+		ssh: map[string]int{}, seen: map[string]time.Time{}}
 }
 
 // yamuxConfig is the edge's node tunnel yamux configuration: the defaults plus

@@ -267,16 +267,21 @@ void main() {
     });
   });
 
-  test('pairs against a real dart:io WebSocket relay', () async {
-    // A loopback relay that checks what the Go relay checks: the Origin header
-    // and the sign-in signature over its own Host header.
+  test('pairs against a real dart:io relay that closes right after welcome', () async {
+    // A loopback relay that checks what the Go relay checks -- the Origin
+    // header and the sign-in signature over its own Host header -- and, like
+    // the real relay, closes the pairing socket right after it sends
+    // `welcome`. This is the only test that drives the production dart:io
+    // transport (`_ioConnect` / `_IoPairingSocket`), so it must keep using the
+    // default connector: it proves the client resolves on `welcome` and
+    // tolerates the relay closing immediately after, which the real relay does.
     final server = await HttpServer.bind(InternetAddress.loopbackIPv4, 0);
     addTearDown(() => server.close(force: true));
     final seed = Uint8List.fromList(List<int>.generate(32, (i) => i * 3));
     final identity = _identityFromSeed(seed);
     final nonce = Uint8List.fromList(List<int>.generate(32, (i) => i + 7));
     final seen = Completer<Map<String, Object?>>();
-    final clientClosed = Completer<void>();
+    final relayClosed = Completer<void>();
     server.listen((request) async {
       final origin = request.headers.value('origin');
       final host = request.headers.value('host')!;
@@ -303,7 +308,10 @@ void main() {
               'jump': 'tunn.sh',
             }),
           );
-      }, onDone: clientClosed.complete);
+        // The relay closes the pairing socket right after `welcome`, with a
+        // normal close -- exactly what the Go relay does.
+        unawaited(ws.close(WebSocketStatus.normalClosure));
+      }, onDone: relayClosed.complete);
     });
 
     final link = PairingLink.parse(
@@ -324,6 +332,9 @@ void main() {
     expect(pending, ['SHA256:x']);
     expect(welcome.room, 'r1');
     expect(welcome.jump, 'tunn.sh');
-    await clientClosed.future.timeout(const Duration(seconds: 5));
+    // The relay closed the pairing socket right after `welcome`; the client
+    // already resolved on `welcome`, so this only confirms the loopback saw
+    // the close (it never blocks the result).
+    await relayClosed.future.timeout(const Duration(seconds: 5));
   });
 }
