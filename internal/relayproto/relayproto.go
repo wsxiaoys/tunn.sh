@@ -43,7 +43,6 @@ const (
 // Error codes (Msg.Code) the client acts on.
 const (
 	CodeDenied      = "denied"      // unknown key / not a device / bad signature
-	CodeRevoked     = "revoked"     // device removed while connected
 	CodePairing     = "pairing"     // bad, expired or used pairing link, or the room said no
 	CodeBad         = "bad"         // malformed request
 	CodeLimited     = "limited"     // rate limited

@@ -70,6 +70,32 @@ class _FakeSocket implements PairingSocket {
   void push(Map<String, Object?> m) => server.add(jsonEncode(m));
 }
 
+/// A dart:io pairing socket whose client-side [close] is dropped, so a test can
+/// prove the RELAY is what ends the socket: the pairing socket is short-lived,
+/// and the relay closes it right after `welcome`. [messages] is fed from a
+/// listener the test owns, so dropping the close does not by itself end it.
+class _RelayClosedSocket implements PairingSocket {
+  _RelayClosedSocket(this._ws) {
+    _ws.listen(
+      _controller.add,
+      onError: _controller.addError,
+      onDone: _controller.close,
+    );
+  }
+
+  final WebSocket _ws;
+  final StreamController<Object?> _controller = StreamController<Object?>();
+
+  @override
+  Stream<Object?> get messages => _controller.stream;
+
+  @override
+  void send(String text) => _ws.add(text);
+
+  @override
+  Future<void> close() async {}
+}
+
 void main() {
   group('signInMessage', () {
     test('matches testdata/relayproto byte for byte, and so does the sig', () {
@@ -267,16 +293,22 @@ void main() {
     });
   });
 
-  test('pairs against a real dart:io WebSocket relay', () async {
-    // A loopback relay that checks what the Go relay checks: the Origin header
-    // and the sign-in signature over its own Host header.
+  test('pairs against a real dart:io relay that closes right after welcome', () async {
+    // A loopback relay that checks what the Go relay checks -- the Origin
+    // header and the sign-in signature over its own Host header -- and, like
+    // the real relay, closes the pairing socket right after it sends
+    // `welcome` (the socket is short-lived; the app's device presence rides its
+    // SSH half). The client's own close is dropped for this test (see
+    // _RelayClosedSocket), so the relay is the only side that can end the
+    // socket: without its close, relayClosed never completes and the test
+    // fails on the timeout.
     final server = await HttpServer.bind(InternetAddress.loopbackIPv4, 0);
     addTearDown(() => server.close(force: true));
     final seed = Uint8List.fromList(List<int>.generate(32, (i) => i * 3));
     final identity = _identityFromSeed(seed);
     final nonce = Uint8List.fromList(List<int>.generate(32, (i) => i + 7));
     final seen = Completer<Map<String, Object?>>();
-    final clientClosed = Completer<void>();
+    final relayClosed = Completer<void>();
     server.listen((request) async {
       final origin = request.headers.value('origin');
       final host = request.headers.value('host')!;
@@ -303,14 +335,21 @@ void main() {
               'jump': 'tunn.sh',
             }),
           );
-      }, onDone: clientClosed.complete);
+        // The relay closes the pairing socket right after `welcome`, with a
+        // normal close -- exactly what the Go relay does.
+        unawaited(ws.close(WebSocketStatus.normalClosure));
+      }, onDone: relayClosed.complete);
     });
 
     final link = PairingLink.parse(
       'http://localhost:5173/pair#t=tok&relay=ws://127.0.0.1:${server.port}',
     );
     final pending = <String>[];
-    final session = PairingClient().start(
+    final session = PairingClient(
+      connect: (uri, {required origin}) async => _RelayClosedSocket(
+        await WebSocket.connect(uri.toString(), headers: {'Origin': origin}),
+      ),
+    ).start(
       link: link,
       identity: identity,
       label: 'iphone',
@@ -324,6 +363,8 @@ void main() {
     expect(pending, ['SHA256:x']);
     expect(welcome.room, 'r1');
     expect(welcome.jump, 'tunn.sh');
-    await clientClosed.future.timeout(const Duration(seconds: 5));
+    // The relay's close is what ends the socket; the client's own close was
+    // dropped, so this never completes if the relay leaves the socket open.
+    await relayClosed.future.timeout(const Duration(seconds: 5));
   });
 }

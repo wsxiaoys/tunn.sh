@@ -5,10 +5,9 @@ import (
 	"testing"
 )
 
-// A device's presence is reported online off an SSH connection too, not only
-// the relay socket: a paired app lives on the libtunn SSH path after pairing
-// (it closes the control socket), and an ssh device is online while its TUI
-// session is open.
+// A device's presence is reported online off its SSH connection: a paired app
+// lives on the libtunn SSH path after pairing (the pairing socket closes right
+// after welcome), and an ssh device is online while its TUI session is open.
 func TestDevicePresenceFromSSH(t *testing.T) {
 	m, ms := newTestModel(t, 100, 30)
 	mem, err := ms.AddDevice(m.roomID, newKey(t, ""), "app")

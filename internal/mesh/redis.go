@@ -318,24 +318,7 @@ func (m *Mesh) reconcileRoom(roomID string) {
 			n.kick(ErrNoLongerNode.Error())
 		}
 	}
-	m.kickRevokedDevices()
 	if ok {
 		m.syncKeys(roomID)
-	}
-}
-
-// kickRevokedDevices closes the relay sockets of attached device keys that
-// are no longer devices.
-func (m *Mesh) kickRevokedDevices() {
-	m.mu.Lock()
-	keys := make([]string, 0, len(m.devices))
-	for key := range m.devices {
-		keys = append(keys, key)
-	}
-	m.mu.Unlock()
-	for _, key := range keys {
-		if _, mem, ok, err := m.Store.Lookup(key); err == nil && (!ok || mem.Kind != store.KindApp) {
-			m.kickDevice(key)
-		}
 	}
 }

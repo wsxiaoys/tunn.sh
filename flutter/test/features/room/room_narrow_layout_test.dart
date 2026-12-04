@@ -19,7 +19,7 @@ const _iphonePortraitPhysical = Size(390 * 3, 844 * 3);
 
 const _link = 'https://app.tunn.sh/pair#t=secret123';
 
-/// A relay control socket the test scripts.
+/// A relay pairing socket the test scripts.
 class _ScriptedSocket implements PairingSocket {
   final StreamController<Object?> server = StreamController<Object?>();
 

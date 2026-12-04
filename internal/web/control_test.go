@@ -23,7 +23,7 @@ import (
 
 const testOrigin = "https://app.example"
 
-type controlFixture struct {
+type pairFixture struct {
 	m        *mesh.Mesh
 	reg      *pair.Registry
 	room     string
@@ -57,7 +57,7 @@ func newTestDevice(t *testing.T) testDevice {
 	}
 }
 
-func newControlFixture(t *testing.T, ipHeader string) *controlFixture {
+func newPairFixture(t *testing.T, ipHeader string) *pairFixture {
 	t.Helper()
 	st, err := store.Open("")
 	if err != nil {
@@ -82,7 +82,7 @@ func newControlFixture(t *testing.T, ipHeader string) *controlFixture {
 	if err != nil {
 		t.Fatal(err)
 	}
-	return &controlFixture{
+	return &pairFixture{
 		m:        m,
 		reg:      reg,
 		room:     r.ID,
@@ -111,7 +111,7 @@ type helloOpts struct {
 }
 
 // dialAndHello connects to /v1/pair, reads the challenge, and sends hello.
-func dialAndHello(t *testing.T, ctx context.Context, f *controlFixture, dev testDevice, opts helloOpts) *websocket.Conn {
+func dialAndHello(t *testing.T, ctx context.Context, f *pairFixture, dev testDevice, opts helloOpts) *websocket.Conn {
 	t.Helper()
 	origin := opts.origin
 	if origin == "" {
@@ -204,7 +204,7 @@ func expectClosedNormal(t *testing.T, ctx context.Context, c *websocket.Conn) {
 }
 
 func TestOriginAllowlist(t *testing.T) {
-	f := newControlFixture(t, "")
+	f := newPairFixture(t, "")
 	ctx := testCtx(t)
 
 	for _, tc := range []struct {
@@ -230,8 +230,8 @@ func TestOriginAllowlist(t *testing.T) {
 	}
 }
 
-func TestControlSignInValidation(t *testing.T) {
-	f := newControlFixture(t, "")
+func TestPairSignInValidation(t *testing.T) {
+	f := newPairFixture(t, "")
 	ctx := testCtx(t)
 
 	app := newTestDevice(t)
@@ -270,7 +270,7 @@ func TestControlSignInValidation(t *testing.T) {
 }
 
 func TestPairRoomRevoke(t *testing.T) {
-	f := newControlFixture(t, "")
+	f := newPairFixture(t, "")
 	ctx := testCtx(t)
 	dev := newTestDevice(t)
 
@@ -344,7 +344,7 @@ func TestPairRoomRevoke(t *testing.T) {
 }
 
 func TestPairingRateLimiter(t *testing.T) {
-	f := newControlFixture(t, "X-Real-IP")
+	f := newPairFixture(t, "X-Real-IP")
 	ctx := testCtx(t)
 	dev := newTestDevice(t)
 

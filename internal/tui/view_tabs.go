@@ -294,8 +294,7 @@ func (m Model) devicesView(W int) string {
 }
 
 // deviceStatus is a device's presence: a device is online while it has an open
-// relay socket (the web client) or an open SSH connection (the app after
-// pairing, or a TUI session).
+// SSH connection (the app after pairing, or a TUI session).
 
 func (m Model) deviceStatus(mem store.Member) string {
 	return m.presence(m.deviceOnline(mem.Key))
@@ -304,9 +303,8 @@ func (m Model) deviceStatus(mem store.Member) string {
 // deviceOnline reports whether key is online as a device.
 
 func (m Model) deviceOnline(key string) bool {
-	dOn, _ := m.mesh.DeviceSeen(key)
-	sOn, _ := m.mesh.SSHSeen(key)
-	return dOn || sOn
+	on, _ := m.mesh.SSHSeen(key)
+	return on
 }
 
 func (m Model) presence(connected bool) string {
@@ -316,16 +314,11 @@ func (m Model) presence(connected bool) string {
 	return "○ offline"
 }
 
-// lastSeen describes when a device was last online: its relay socket (the web
-// client) or an ssh connection (the app after pairing).
+// lastSeen describes when a device was last online: its ssh connection (the
+// app after pairing).
 
 func (m Model) lastSeen(mem store.Member) string {
-	_, dLast := m.mesh.DeviceSeen(mem.Key)
-	_, sLast := m.mesh.SSHSeen(mem.Key)
-	last := dLast
-	if sLast.After(last) {
-		last = sLast
-	}
+	_, last := m.mesh.SSHSeen(mem.Key)
 	switch {
 	case m.deviceOnline(mem.Key):
 		return "now"
