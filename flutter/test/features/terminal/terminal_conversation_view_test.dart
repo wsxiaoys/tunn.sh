@@ -1055,18 +1055,18 @@ void main() {
       final fieldRect = tester.getRect(
         find.byKey(conversationComposerFieldKey),
       );
-      final capsul = tester.getRect(
+      final capsule = tester.getRect(
         find.byKey(conversationComposerCapsuleKey),
       );
-      expect(buttonRect.overlaps(capsul), isFalse);
-      expect(capsul.left - buttonRect.right, greaterThanOrEqualTo(8));
+      expect(buttonRect.overlaps(capsule), isFalse);
+      expect(capsule.left - buttonRect.right, greaterThanOrEqualTo(8));
       // The field sits inside the capsule, behind the button.
-      expect(fieldRect.left, greaterThanOrEqualTo(capsul.left));
+      expect(fieldRect.left, greaterThanOrEqualTo(capsule.left));
       expect(buttonRect.right, lessThanOrEqualTo(fieldRect.left));
       // A 44pt hit target on the capsule's centre line.
       expect(buttonRect.height, greaterThanOrEqualTo(44));
       expect(buttonRect.width, greaterThanOrEqualTo(44));
-      expect(buttonRect.top, capsul.top);
+      expect(buttonRect.top, capsule.top);
       expect((buttonRect.center.dy - fieldRect.center.dy).abs(), lessThan(1));
 
       // The button does not move while the reader's own multi-line draft
