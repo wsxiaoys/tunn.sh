@@ -170,6 +170,12 @@ class TerminalSessionController extends ChangeNotifier {
 
   // ── Chat view ──
   bool _chatView = false;
+  // The user's explicit view choice for tabs that run an agent, overriding
+  // [defaultView] for the rest of the session. Null until the user manually
+  // opens or closes Chat; involuntary fallbacks (switching to a plain shell
+  // tab, an agent exiting) leave this untouched so returning to an agent tab
+  // restores Chat.
+  bool? _userPreferChat;
   bool _returnToChatOnUnblock = false;
   String? _returnToChatTabId;
   // The tab the loaded conversation belongs to ('' for the plain shell).
@@ -327,11 +333,18 @@ class TerminalSessionController extends ChangeNotifier {
       (_chatView ? _conversation?.status : null) ??
       (hasTabs ? activeTab?.status : _agentStatus);
 
+  bool get _wantsChat => _userPreferChat ?? (defaultView == DefaultView.chat);
+
   /// Shows the Chat view for the focused tab's agent. A no-op without one.
   void openChatView() {
     if (_chatView || activeHarness.isEmpty) {
       return;
     }
+    _userPreferChat = true;
+    _enterChatView();
+  }
+
+  void _enterChatView() {
     cancelReturnToChat();
     _chatView = true;
     _switchConversation();
@@ -355,6 +368,11 @@ class TerminalSessionController extends ChangeNotifier {
     } else {
       cancelReturnToChat();
     }
+    _userPreferChat = false;
+    _exitChatView();
+  }
+
+  void _exitChatView() {
     _chatView = false;
     _switchConversation();
     _notifyStatus();
@@ -389,8 +407,8 @@ class TerminalSessionController extends ChangeNotifier {
       return;
     }
     _openingViewPending = false;
-    if (defaultView == DefaultView.chat && activeHarness.isNotEmpty) {
-      openChatView();
+    if (_wantsChat && activeHarness.isNotEmpty) {
+      _enterChatView();
       return;
     }
     _notifyStatus();
@@ -458,12 +476,14 @@ class TerminalSessionController extends ChangeNotifier {
     }
     if (!reply.available) {
       // The tab no longer binds an agent: forget it rather than repaint a
-      // stale transcript next time.
+      // stale transcript next time. This is an involuntary fallback rather
+      // than a user choice to leave Chat, so keep [_userPreferChat] intact.
       _conversation = null;
       _messages = const [];
       _pending = const [];
       _conversationCache.remove(_conversationTabId);
-      closeChatView();
+      cancelReturnToChat();
+      _exitChatView();
       return;
     }
     final messages = reply.mergeInto(_messages);
@@ -706,9 +726,9 @@ class TerminalSessionController extends ChangeNotifier {
   bool hasCachedConversation(String tabId) =>
       _conversationCache.containsKey(tabId);
 
-  /// Follows a tab switch: show the new tab's Chat view when [defaultView] is
-  /// [DefaultView.chat] and the tab runs an agent, keep Chat open if it
-  /// already was, or fall back to the terminal when the tab runs no agent.
+  /// Follows a tab switch: show the new tab's Chat view when [_wantsChat] is
+  /// true and the tab runs an agent, keep Chat open if it already was, or fall
+  /// back to the terminal when the tab runs no agent.
   void _syncConversationTarget() {
     if (_conversationTarget == _conversationTabId) {
       return;
@@ -721,7 +741,7 @@ class TerminalSessionController extends ChangeNotifier {
       return;
     }
     if (!_chatView) {
-      if (defaultView != DefaultView.chat || _openingViewPending) {
+      if (!_wantsChat || _openingViewPending) {
         _conversationTabId = _conversationTarget;
         return;
       }
