@@ -156,7 +156,7 @@ func Run(ctx context.Context, cfg Config) error {
 	// below wake on an event, and a live tunnel is probed for liveness instead
 	// of waiting out OpenSSH's ServerAlive (up to 45s). A nil change stream (a
 	// test that disables the seam) leaves both paths at their plain ctx/timeout.
-	changes, unsubNetmon := subscribeNetmon(ctx)
+	changes, unsubNetmon := netmonSubscribe()(ctx)
 	if unsubNetmon != nil {
 		defer unsubNetmon()
 	}
@@ -282,6 +282,24 @@ var connectOnce = runOnce
 // this seam to drive a controllable source of events — or a nil channel, which
 // keeps the plain ctx/timeout behaviour.
 var subscribeNetmon = netmon.Subscribe
+
+// netmonSeamMu orders every read of the subscribeNetmon seam against a test's
+// swap of it. In production the seam is set once at init and only read; but a
+// test swaps it, and a goroutine that test already spawned (a listener's
+// keepaliveLoop, Run's own watch) can still be reading the seam after the
+// test — and its t.Cleanup — have finished, racing the next test's swap. Every
+// reader goes through netmonSubscribe and every test swap takes netmonSeamMu,
+// so a swap and a read can never interleave.
+var netmonSeamMu sync.RWMutex
+
+// netmonSubscribe returns the current netmon subscribe seam under netmonSeamMu.
+// Reading it through this accessor is what orders a reader that outlives its
+// test against the next test's swap of the seam.
+func netmonSubscribe() func(context.Context) (<-chan netmon.Change, func()) {
+	netmonSeamMu.RLock()
+	defer netmonSeamMu.RUnlock()
+	return subscribeNetmon
+}
 
 // netmonPingTimeout bounds the liveness probe a network change triggers on the
 // live relay tunnel. A package var so tests can shrink it.

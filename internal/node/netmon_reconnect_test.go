@@ -22,10 +22,9 @@ import (
 // uses it.
 func swapNetWatch(t *testing.T) *netmonFake {
 	t.Helper()
-	prev := subscribeNetmon
 	f := &netmonFake{}
-	subscribeNetmon = f.subscribe
-	t.Cleanup(func() { subscribeNetmon = prev })
+	restore := setSubscribeNetmon(f.subscribe)
+	t.Cleanup(restore)
 	return f
 }
 
@@ -63,9 +62,25 @@ func (f *netmonFake) fire(r netmon.Reason) {
 // test, restoring it on cleanup. Not safe under t.Parallel (it swaps a package
 // var), and no test that uses it is parallel.
 func swapSubscribeNetmon(fn func(context.Context) (<-chan netmon.Change, func())) func() {
+	return setSubscribeNetmon(fn)
+}
+
+// setSubscribeNetmon swaps the subscribeNetmon seam under netmonSeamMu — the
+// same lock every reader (netmonSubscribe) takes — and returns a restore func.
+// The lock is what orders the swap against a reader left over by an earlier
+// test: a listener's keepaliveLoop reads the seam through netmonSubscribe, and
+// a goroutine a finished test spawned can still reach that read, so without the
+// lock the swap races it.
+func setSubscribeNetmon(fn func(context.Context) (<-chan netmon.Change, func())) func() {
+	netmonSeamMu.Lock()
 	prev := subscribeNetmon
 	subscribeNetmon = fn
-	return func() { subscribeNetmon = prev }
+	netmonSeamMu.Unlock()
+	return func() {
+		netmonSeamMu.Lock()
+		subscribeNetmon = prev
+		netmonSeamMu.Unlock()
+	}
 }
 
 // withPingTimeout shrinks netmonPingTimeout for one test and returns the
@@ -335,7 +350,7 @@ func TestRunReconnectsImmediatelyAfterTunnelTeardown(t *testing.T) {
 		if err != nil {
 			return err
 		}
-		changes, unsub := subscribeNetmon(ctx)
+		changes, unsub := netmonSubscribe()(ctx)
 		if unsub != nil {
 			defer unsub()
 		}
