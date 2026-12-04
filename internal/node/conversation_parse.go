@@ -72,6 +72,10 @@ var magicTags = []string{
 	"goal_stall_check",
 	"system-interrupt",
 	"ultrawork-mode",
+	// Antigravity (agy) wraps each prompt in USER_REQUEST (kept, below) and
+	// appends these two noise envelopes after it.
+	"ADDITIONAL_METADATA",
+	"USER_SETTINGS_CHANGE",
 }
 
 // stripMagic removes every known harness-injected wrapper from s — opening /
@@ -172,10 +176,7 @@ func parseTranscript(harness string, data []byte) ([]convMessage, string) {
 		case harnessPi:
 			m, lineModel, ok = parsePiLine(line)
 		case harnessAntigravity:
-			// Antigravity's own transcript format is not parsed yet
-			// (resume/conversation view is a later card): its lines are
-			// read with the Claude reader until a real parser lands.
-			m, lineModel, ok = parseClaudeLine(line)
+			m, lineModel, ok = parseAgyLine(line)
 		default:
 			m, lineModel, ok = parseClaudeLine(line)
 		}
@@ -528,6 +529,73 @@ func parsePiLine(line string) (convMessage, string, bool) {
 		TS:        parseTS(l.Timestamp),
 		toolIDs:   ids,
 	}, model, true
+}
+
+// agyLine is one Antigravity CLI transcript record. Each step is one JSON
+// object: the operator's prompt is a USER_INPUT, the model's own turns are
+// PLANNER_RESPONSE records (reasoning, tool calls, and — once it stops calling
+// tools — the answer text), and a step's tool output comes back as GENERIC.
+// Only the prompt and the model's turns are conversation: a GENERIC record is a
+// tool's raw output, which no reader surfaces.
+type agyLine struct {
+	Type      string          `json:"type"`
+	Source    string          `json:"source"`
+	CreatedAt string          `json:"created_at"`
+	Model     string          `json:"model"`
+	Content   json.RawMessage `json:"content"`
+	Thinking  string          `json:"thinking"`
+	ToolCalls []struct {
+		Name string `json:"name"`
+	} `json:"tool_calls"`
+}
+
+func parseAgyLine(line string) (convMessage, string, bool) {
+	var l agyLine
+	if json.Unmarshal([]byte(line), &l) != nil {
+		return convMessage{}, "", false
+	}
+	switch l.Type {
+	case "USER_INPUT":
+		text, _, _, _ := contentText(l.Content)
+		if text = agyUserText(text); text == "" {
+			return convMessage{}, "", false
+		}
+		return convMessage{
+			ID:   hashID(line),
+			Role: "user",
+			Text: text,
+			TS:   parseTS(l.CreatedAt),
+		}, "", true
+	case "PLANNER_RESPONSE":
+		text, thinking, _, _ := contentText(l.Content)
+		if th := strings.TrimSpace(l.Thinking); th != "" {
+			thinking = joinText(thinking, th)
+		}
+		return convMessage{
+			ID:        hashID(line),
+			Role:      "assistant",
+			Text:      text,
+			Thinking:  thinking,
+			ToolCalls: len(l.ToolCalls),
+			TS:        parseTS(l.CreatedAt),
+		}, l.Model, true
+	}
+	return convMessage{}, "", false
+}
+
+// agyUserText recovers the operator's own prompt from a USER_INPUT step: the
+// real text is wrapped in USER_REQUEST, and every envelope outside it
+// (additional metadata, settings changes) is not conversation.
+func agyUserText(s string) string {
+	const open, close = "<USER_REQUEST>", "</USER_REQUEST>"
+	s = strings.TrimSpace(s)
+	if i := strings.Index(s, open); i >= 0 {
+		s = s[i+len(open):]
+		if j := strings.Index(s, close); j >= 0 {
+			s = s[:j]
+		}
+	}
+	return strings.TrimSpace(s)
 }
 
 // opencodeRows reads the JSON array `sqlite3 -json` prints: one object per

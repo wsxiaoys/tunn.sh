@@ -246,9 +246,7 @@ func resolveSession(ctx context.Context, h string, p paneProc) (transcript, reso
 	case harnessOpencode:
 		return resolveOpencode(ctx, home, p)
 	case harnessAntigravity:
-		// No antigravity resolver yet: a pane with the single, proven
-		// agy agent is pending (a fresh session), never a guess.
-		return transcript{}, resolvePending
+		return resolveAntigravity(ctx, home, p)
 	}
 	return transcript{}, resolveAmbiguous
 }
@@ -619,6 +617,159 @@ func opencodeSQL(sid, cursor string) string {
 }
 
 func sqlQuote(s string) string { return strings.ReplaceAll(s, "'", "''") }
+
+// ── Antigravity (agy) ──────────────────────────────────────────────────────
+
+// agyRoot is Antigravity's data directory under the user's home: one SQLite
+// summary row per conversation, and each conversation's step log under
+// brain/<id>/.system_generated/logs/.
+func agyRoot(home string) string {
+	return filepath.Join(home, ".gemini", "antigravity-cli")
+}
+
+// agySummariesSQL reads a window of the conversation index, newest first: the
+// bound keeps a large history from turning a fetch into a full table scan, and
+// the pane's own conversation is by construction among the most recent rows.
+const agySummariesSQL = "SELECT conversation_id, last_modified_time, workspace_uris" +
+	" FROM conversation_summaries ORDER BY last_modified_time DESC LIMIT 50"
+
+// resolveAntigravity binds an agy pane to its conversation. Antigravity records
+// no pid against a conversation, so the proof is the pair the plan names: the
+// workspace a row ran in and the time it was last written. Exactly one row whose
+// workspace holds the pane's cwd and whose last write is not older than the
+// pane process is the session; zero or several matching rows is pending — never
+// a guess — and an absent database or a failed query stays pending too. A row
+// naming the cwd EXACTLY outranks one that only holds it as an ancestor, since
+// Antigravity records the whole workspace chain and a peer can share the parent.
+func resolveAntigravity(ctx context.Context, home string, p paneProc) (transcript, resolveOutcome) {
+	root := agyRoot(home)
+	db := filepath.Join(root, "conversation_summaries.db")
+	if !fileExists(db) {
+		return transcript{}, resolvePending
+	}
+	out, err := convRun(ctx, "sqlite3", "-readonly", "-json", db, agySummariesSQL)
+	if err != nil {
+		return transcript{}, resolvePending
+	}
+	id := agyConversation(out, p)
+	if id == "" {
+		return transcript{}, resolvePending
+	}
+	if path := agyTranscript(root, id); path != "" {
+		return transcript{harness: harnessAntigravity, path: path, sessionID: id}, resolveFound
+	}
+	// The index names a conversation whose step log is not on disk yet: a
+	// fresh session before its first turn is written, not a guess.
+	return transcript{}, resolvePending
+}
+
+// agyConversation picks the one conversation a pane owns out of the summary
+// rows. A row is a candidate when its recorded workspace contains the pane's
+// cwd and it was last written no earlier than the pane started; a single
+// candidate is the proof, and anything else (none, or a tie) is not.
+func agyConversation(out []byte, p paneProc) string {
+	var rows []struct {
+		ID  string `json:"conversation_id"`
+		Mod string `json:"last_modified_time"`
+		WS  string `json:"workspace_uris"`
+	}
+	if json.Unmarshal(out, &rows) != nil {
+		return ""
+	}
+	var exact, ancestor string
+	nExact, nAncestor := 0, 0
+	for _, r := range rows {
+		if r.ID == "" {
+			continue
+		}
+		if p.start > 0 {
+			if t := agyTime(r.Mod); t > 0 && t+1 < p.start {
+				continue // the conversation predates this pane
+			}
+		}
+		switch agyWorkspaceMatch(r.WS, p.cwd) {
+		case 2:
+			nExact++
+			exact = r.ID
+		case 1:
+			nAncestor++
+			ancestor = r.ID
+		}
+	}
+	// A row naming the cwd itself is the pane's own session; an ancestor-only
+	// row may be a peer's, so it stands in only when nothing matches exactly.
+	// Either way a tie is not a proof.
+	if nExact == 1 {
+		return exact
+	}
+	if nExact == 0 && nAncestor == 1 {
+		return ancestor
+	}
+	return "" // no candidates, or more than one in the deciding class: never guess
+}
+
+// agyWorkspaceMatch grades how a row's workspace list — a JSON array of
+// file:// URIs — relates to the pane's working directory: 2 when a URI IS the
+// cwd, 1 when a URI is a directory the cwd sits under, 0 when neither.
+//
+// The grade matters because Antigravity records the workspace CHAIN it was
+// handed, not just its cwd (a run in /opt/data/tunn.sh is recorded as
+// ["file:///opt/data","file:///opt/data/tunn.sh"]), and because sibling panes
+// and unrelated sessions routinely share that ancestor. The exact hit is the
+// pane's own conversation; the ancestor hit is a weaker fallback.
+func agyWorkspaceMatch(uris, cwd string) int {
+	if cwd == "" {
+		return 0
+	}
+	var list []string
+	if json.Unmarshal([]byte(uris), &list) != nil {
+		return 0
+	}
+	cwd = strings.TrimRight(cwd, "/")
+	best := 0
+	for _, u := range list {
+		p := strings.TrimRight(strings.TrimPrefix(u, "file://"), "/")
+		if p == "" {
+			continue
+		}
+		switch {
+		case p == cwd:
+			return 2
+		case strings.HasPrefix(cwd, p+"/"):
+			best = 1
+		}
+	}
+	return best
+}
+
+// agyWorkspaceHas reports whether a row's workspace list names the pane's cwd,
+// exactly or as an ancestor directory.
+func agyWorkspaceHas(uris, cwd string) bool { return agyWorkspaceMatch(uris, cwd) > 0 }
+
+// agyTranscript is the step log a conversation's brain directory holds.
+func agyTranscript(root, id string) string {
+	dir := filepath.Join(root, "brain", id, ".system_generated", "logs")
+	for _, name := range []string{"transcript.jsonl", "transcript_full.jsonl"} {
+		if path := filepath.Join(dir, name); fileExists(path) {
+			return path
+		}
+	}
+	return ""
+}
+
+// agyTime reads a summary row's last_modified_time: the database prints an
+// RFC3339 instant with a space separator and a variable fractional part, so a
+// space/T swap is tried after the plain parse.
+func agyTime(s string) int64 {
+	s = strings.TrimSpace(s)
+	if s == "" {
+		return 0
+	}
+	if t := parseTS(s); t != 0 {
+		return t
+	}
+	return parseTS(strings.Replace(s, " ", "T", 1))
+}
 
 // ── transcript reading ─────────────────────────────────────────────────────
 
