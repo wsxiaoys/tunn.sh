@@ -3,10 +3,9 @@
 // Invariants: one public key belongs to at most one room. Within a room a key
 // is a device (kind "ssh", a key added from the TUI, or "app", a paired app
 // — the pairing link's client), which manages the room and reaches every
-// node; or a node (a machine running `connect`, optionally reachable by other
-// nodes), which reaches only the nodes marked reachable; or both. Member
-// names are unique within a room and are the nodes'
-// addresses (`ssh -J tunn.sh <name>`).
+// node; or a node (a machine running `connect`), which reaches every other
+// node in the room; or both. Member names are unique within a room and are the
+// nodes' addresses (`ssh -J tunn.sh <name>`).
 package store
 
 import (
@@ -54,17 +53,15 @@ const (
 // Access is what a key may do in its room. Kind names the device ("ssh" or
 // "app"); a node-only key has none. A device manages the room and reaches
 // every node — through relay.tunn.sh, or through the SSH front door's client
-// commands and ssh -J. Node and Reachable only mean something for a key that
-// runs `connect`; an app is not a machine, so it is never a node nor
-// reachable.
+// commands and ssh -J. Node means the key runs `connect` and reaches every
+// other node in the room; an app is not a machine, so it is never a node.
 type Access struct {
-	Kind      string `json:"kind,omitempty"`      // "ssh" (a TUI ssh key) or "app" (a paired app); "" for a node-only key
-	Node      bool   `json:"node,omitempty"`      // runs `connect`
-	Reachable bool   `json:"reachable,omitempty"` // other nodes may ssh -J into it
+	Kind string `json:"kind,omitempty"` // "ssh" (a TUI ssh key) or "app" (a paired app); "" for a node-only key
+	Node bool   `json:"node,omitempty"` // runs `connect`
 }
 
 // valid normalizes a and reports whether it grants anything. An app is never a
-// node nor reachable; an unknown kind grants nothing.
+// node; an unknown kind grants nothing.
 func (a Access) valid() (Access, bool) {
 	switch a.Kind {
 	case KindApp:
@@ -72,9 +69,6 @@ func (a Access) valid() (Access, bool) {
 	case KindSSH, "":
 	default:
 		return Access{}, false
-	}
-	if !a.Node {
-		a.Reachable = false
 	}
 	return a, a.Kind != "" || a.Node
 }
@@ -108,7 +102,7 @@ func NormalizeNote(s string) string {
 	return s
 }
 
-// Label describes the member's access, e.g. "node", "node, reachable", or
+// Label describes the member's access, e.g. "node", "ssh", "app", or
 // "ssh, node" for a key that is both a device and a node.
 func (m Member) Label() string {
 	var parts []string
@@ -117,9 +111,6 @@ func (m Member) Label() string {
 	}
 	if m.Node {
 		parts = append(parts, "node")
-		if m.Reachable {
-			parts = append(parts, "reachable")
-		}
 	}
 	return strings.Join(parts, ", ")
 }

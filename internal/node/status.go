@@ -23,7 +23,6 @@ type liveStatus struct {
 	State      string    `json:"state"`
 	Room       string    `json:"room,omitempty"`
 	Node       string    `json:"node,omitempty"`
-	Reachable  bool      `json:"reachable"`
 	Relay      string    `json:"relay,omitempty"`
 	Transport  string    `json:"transport,omitempty"`
 	NAT        string    `json:"nat,omitempty"`

@@ -62,7 +62,7 @@ func TestRedisRoomLifecycle(t *testing.T) {
 	if _, err := s.CreateRoom(admin); !errors.Is(err, ErrRoomCreated) {
 		t.Fatalf("second CreateRoom: %v", err)
 	}
-	if _, err := s.AddMember(room.ID, box+" me@box-1", "box-1", reachable); err != nil {
+	if _, err := s.AddMember(room.ID, box+" me@box-1", "box-1", nodeOnly); err != nil {
 		t.Fatal(err)
 	}
 	for _, c := range []struct {
@@ -74,7 +74,7 @@ func TestRedisRoomLifecycle(t *testing.T) {
 		{room.ID, newKey(t), "box-1", nodeOnly, ErrNameTaken},
 		{room.ID, newKey(t), "Bad Name", nodeOnly, ErrBadName},
 		{room.ID, newKey(t), "trailing-", nodeOnly, ErrBadName},
-		{room.ID, newKey(t), "x", Access{Reachable: true}, ErrNoAccess},
+		{room.ID, newKey(t), "x", Access{}, ErrNoAccess},
 		{"no-such-room", newKey(t), "x", nodeOnly, ErrNoRoom},
 	} {
 		if _, err := s.AddMember(c.room, c.key, c.name, c.a); !errors.Is(err, c.want) {
@@ -101,7 +101,7 @@ func TestRedisRoomLifecycle(t *testing.T) {
 
 	s2 := openRedis(t, mr)
 	r, m, ok, _ := s2.Lookup(box)
-	if !ok || r.ID != room.ID || m.Name != "box-1" || !m.Node || !m.Reachable || m.Kind != "" {
+	if !ok || r.ID != room.ID || m.Name != "box-1" || !m.Node || m.Kind != "" {
 		t.Fatalf("reload lookup: %v %+v %+v", ok, r, m)
 	}
 

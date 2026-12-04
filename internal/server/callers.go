@@ -116,9 +116,9 @@ func (c *callerSessions) sweep(interval time.Duration) (stop func()) {
 
 // recheck re-runs the admitting predicate for every session granted in
 // roomID ("" = every room) and closes those it no longer admits: the caller
-// revoked, downgraded or moved, the node revoked or no longer reachable to
-// it, or the room closed. A store it cannot read closes nothing: an outage
-// is no answer about the caller; it is logged once per re-check.
+// revoked or moved, the node revoked or demoted, or the room closed. A store
+// it cannot read closes nothing: an outage is no answer about the caller; it
+// is logged once per re-check.
 func (c *callerSessions) recheck(roomID string) {
 	c.mu.Lock()
 	byCaller := map[string][]*callerSession{}

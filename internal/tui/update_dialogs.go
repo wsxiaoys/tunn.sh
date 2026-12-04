@@ -17,14 +17,14 @@ func (m Model) fields() []int {
 	}
 	f = append(f, fieldName)
 	if m.formTab == tabNodes {
-		f = append(f, fieldNote, fieldReach)
+		f = append(f, fieldNote)
 	}
 	return f
 }
 
 func (m Model) openAdd() (tea.Model, tea.Cmd) {
 	m.mode, m.formTab, m.editing, m.formErr = modeForm, m.tab, "", ""
-	m.reach, m.suggested = true, ""
+	m.suggested = ""
 	for i := range m.inputs {
 		m.inputs[i].Reset()
 	}
@@ -32,12 +32,11 @@ func (m Model) openAdd() (tea.Model, tea.Cmd) {
 	return m.setFocus(fieldKey)
 }
 
-// openEdit renames a key; in the Nodes tab it also edits the note and
-// toggles reachable.
+// openEdit renames a key; in the Nodes tab it also edits the note.
 
 func (m Model) openEdit(mem store.Member) (tea.Model, tea.Cmd) {
 	m.mode, m.formTab, m.editing, m.formErr = modeForm, m.tab, mem.Name, ""
-	m.reach, m.suggested = mem.Reachable, ""
+	m.suggested = ""
 	for i := range m.inputs {
 		m.inputs[i].Reset()
 	}
@@ -97,34 +96,19 @@ func (m Model) formKey(msg tea.KeyPressMsg) (tea.Model, tea.Cmd) {
 			return m, nil
 		}
 		// Enter always saves when adding: a form's text fields never use it to
-		// advance, and the note/access rows act on space (below).
+		// advance, and the note row acts on space (below).
 		return m.submit()
 	case " ", "space":
-		// Space is the field's own action: edit the note, toggle access.
+		// Space is the field's own action: edit the note.
 		if m.focus == fieldNote {
 			return m.openNoteDialog()
 		}
 	}
-	if m.focus == fieldReach {
-		prev := m.reach
-		switch msg.String() {
-		case "left", "right", "h", "l", "space", " ", "x", "r":
-			m.reach = !m.reach
-		case "y":
-			m.reach = true
-		case "n":
-			m.reach = false
-		}
-		if m.editing != "" && m.reach != prev {
-			m.saveEdit()
-		}
-		return m, nil
-	}
 	return m.updateInput(msg)
 }
 
-// saveEdit persists the current edit-form state (name and visibility) for
-// m.editing immediately, keeping m.editing, m.room, and cursor in sync.
+// saveEdit persists the current edit-form state (name) for m.editing
+// immediately, keeping m.editing, m.room, and cursor in sync.
 // It returns true when there was nothing to save or the save succeeded.
 func (m *Model) saveEdit() bool {
 	if m.editing == "" {
@@ -140,15 +124,11 @@ func (m *Model) saveEdit() bool {
 		name = cur.Name
 	}
 	nodeTab := m.formTab == tabNodes
-	a := cur.Access
-	if nodeTab {
-		a.Reachable = m.reach
-	}
-	if name == cur.Name && a == cur.Access {
+	if name == cur.Name {
 		m.formErr = ""
 		return true
 	}
-	mem, err := m.mesh.UpdateMember(m.roomID, cur.Name, name, a)
+	mem, err := m.mesh.UpdateMember(m.roomID, cur.Name, name, cur.Access)
 	if err != nil {
 		m.formErr = err.Error()
 		return false
@@ -166,9 +146,6 @@ func (m *Model) saveEdit() bool {
 	what := "ssh key"
 	if nodeTab {
 		what = "node"
-		if mem.Reachable {
-			what = "node, reachable"
-		}
 	}
 	m.setFlash("updated " + mem.Name + " (" + what + ")")
 	return true
@@ -307,7 +284,7 @@ func (m Model) submit() (tea.Model, tea.Cmd) {
 		}
 		a := existing.Access
 		if nodeTab {
-			a.Node, a.Reachable = true, m.reach
+			a.Node = true
 		} else {
 			a.Kind = store.KindSSH
 		}
@@ -318,7 +295,7 @@ func (m Model) submit() (tea.Model, tea.Cmd) {
 		}
 		a := store.Access{Kind: store.KindSSH}
 		if nodeTab {
-			a = store.Access{Node: true, Reachable: m.reach}
+			a = store.Access{Node: true}
 		}
 		mem, err = m.mesh.AddMember(m.roomID, keyLine, name, a)
 		verb = "authorized"
@@ -345,11 +322,8 @@ func (m Model) submit() (tea.Model, tea.Cmd) {
 		}
 	}
 	what := "node"
-	switch {
-	case !nodeTab:
+	if !nodeTab {
 		what = "ssh key"
-	case mem.Reachable:
-		what = "node, reachable"
 	}
 	m.setFlash(verb + " " + mem.Name + " (" + what + ")")
 	return m, nil
@@ -366,7 +340,7 @@ func (m Model) revoke(mem store.Member) (string, error) {
 		_, err := m.mesh.UpdateMember(m.roomID, mem.Name, mem.Name, store.Access{Kind: mem.Kind})
 		return "removed node " + mem.Name + " (keeps ssh access)", err
 	case m.tab == tabDevices && mem.Node:
-		_, err := m.mesh.UpdateMember(m.roomID, mem.Name, mem.Name, store.Access{Node: true, Reachable: mem.Reachable})
+		_, err := m.mesh.UpdateMember(m.roomID, mem.Name, mem.Name, store.Access{Node: true})
 		return "removed ssh access from " + mem.Name + " (still a node)", err
 	}
 	return "revoked " + mem.Name, m.mesh.RemoveMember(m.roomID, mem.Name)

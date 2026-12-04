@@ -33,10 +33,10 @@ func TestRedisTwoInstances(t *testing.T) {
 	if r, m, ok, _ := b.Lookup(box); !ok || r.ID != room.ID || m.Name != "gpu" {
 		t.Fatalf("B lookup of A's member: %v %+v", ok, m)
 	}
-	if _, err := b.UpdateMember(room.ID, "gpu", "gpu-1", reachable); err != nil {
+	if _, err := b.UpdateMember(room.ID, "gpu", "gpu-1", Access{Kind: KindSSH, Node: true}); err != nil {
 		t.Fatal(err)
 	}
-	if _, m, _, _ := a.Lookup(box); m.Name != "gpu-1" || !m.Reachable {
+	if _, m, _, _ := a.Lookup(box); m.Name != "gpu-1" || m.Kind != KindSSH || !m.Node {
 		t.Fatalf("A sees B's update: %+v", m)
 	}
 	if _, err := a.RemoveMember(room.ID, "gpu-1"); err != nil {

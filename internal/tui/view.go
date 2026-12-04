@@ -18,8 +18,8 @@ const (
 	headerH   = 3
 	footerH   = 2
 
-	// detailLabelW is the label column in a detail block; "visibility" is the
-	// longest label, so leave a space after it.
+	// detailLabelW is the label column in a detail block; "last seen" is the
+	// longest label, so leave space after it.
 	detailLabelW = 11
 
 	// formLabelW is the label column in the add/edit form. The note wraps
@@ -36,10 +36,10 @@ const (
 	listStatusW = 10
 
 	// detailH is the slice of the body reserved for the selected row's
-	// detail block. Node detail is the tallest (ssh/start, visibility, note,
-	// shell, edge, key), so reserving it keeps the block on the same line
-	// whichever tab or row is selected, and keeps the list's row count
-	// constant as the selection moves.
+	// detail block. Node detail is the tallest (ssh/start, note, shell, edge,
+	// key), so reserving it keeps the block on the same line whichever tab or
+	// row is selected, and keeps the list's row count constant as the selection
+	// moves.
 	detailH = 6
 )
 
@@ -278,10 +278,7 @@ func (m Model) footer(W int) string {
 		if len(m.fields()) > 1 {
 			hints = append(hints, key.NewBinding(key.WithKeys("tab"), key.WithHelp("tab", "next")))
 		}
-		switch m.focus {
-		case fieldReach:
-			hints = append(hints, key.NewBinding(key.WithKeys("space"), key.WithHelp("space", "toggle")))
-		case fieldNote:
+		if m.focus == fieldNote {
 			hints = append(hints, key.NewBinding(key.WithKeys("space"), key.WithHelp("space", "edit")))
 		}
 		if m.editing != "" {

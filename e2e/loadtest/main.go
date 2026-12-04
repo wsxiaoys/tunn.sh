@@ -292,7 +292,7 @@ func newHarness(o harnessOpts) (*harness, error) {
 		if err != nil {
 			return nil, err
 		}
-		if _, err := h.st.AddMember(h.room, member, name, store.Access{Node: true, Reachable: true}); err != nil {
+		if _, err := h.st.AddMember(h.room, member, name, store.Access{Node: true}); err != nil {
 			return nil, fmt.Errorf("add member %s: %w", name, err)
 		}
 		h.nodes = append(h.nodes, &nodeProc{

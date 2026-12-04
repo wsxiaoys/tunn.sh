@@ -6,7 +6,7 @@ import 'dart:convert';
 ///
 ///   {"room":"ab12","self":"meng",
 ///    "nodes":[{"name":"laptop","online":true,"platform":"darwin/arm64",
-///              "note":"","host_key":"ssh-ed25519 AAAA…","reachable":true,
+///              "note":"","host_key":"ssh-ed25519 AAAA…",
 ///              "uploads":"/home/u/.local/share/tunn.sh/uploads"}]}
 ///
 /// This model is the client-side twin of `internal/server/info.go`'s
@@ -82,7 +82,7 @@ class RoomInfo {
 }
 
 /// One node in the room: its name and note always; its platform and host key
-/// while it is online. [reachable] is the access flag the relay reports.
+/// while it is online.
 class RoomNode {
   const RoomNode({
     required this.name,
@@ -90,7 +90,6 @@ class RoomNode {
     this.platform = '',
     this.note = '',
     this.hostKey = '',
-    this.reachable = true,
     this.uploads = '',
     this.shell = '',
   });
@@ -104,7 +103,6 @@ class RoomNode {
   /// (`ssh-ed25519 AAAA…`). Shown to the caller for out-of-band verification;
   /// empty when the node did not report one.
   final String hostKey;
-  final bool reachable;
 
   /// The absolute uploads root the node advertised (its resolved XDG data dir),
   /// with dated subdirectories beneath it. Empty when the node advertised none,
@@ -124,7 +122,6 @@ class RoomNode {
       platform: json['platform'] as String? ?? '',
       note: json['note'] as String? ?? '',
       hostKey: json['host_key'] as String? ?? '',
-      reachable: json['reachable'] as bool? ?? true,
       uploads: json['uploads'] as String? ?? '',
       shell: json['shell'] as String? ?? '',
     );
@@ -137,7 +134,6 @@ class RoomNode {
     'platform': platform,
     'note': note,
     'host_key': hostKey,
-    'reachable': reachable,
     'uploads': uploads,
     'shell': shell,
   };

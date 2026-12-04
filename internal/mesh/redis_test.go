@@ -404,7 +404,7 @@ func TestRedisRoomChangedReachesPeerEdge(t *testing.T) {
 	if _, err := a.AddMember(f.room, mac, "mac", store.Access{Node: true}); err != nil {
 		t.Fatal(err)
 	}
-	if _, err := a.AddMember(f.room, gpu, "gpu", store.Access{Node: true, Reachable: true}); err != nil {
+	if _, err := a.AddMember(f.room, gpu, "gpu", store.Access{Node: true}); err != nil {
 		t.Fatal(err)
 	}
 	macNode, gpuNode := connectLeased(t, b, mac), connectLeased(t, b, gpu)

@@ -27,7 +27,6 @@ func newKey(t *testing.T) string {
 
 var (
 	nodeOnly  = Access{Node: true}
-	reachable = Access{Node: true, Reachable: true}
 	sshDevice = Access{Kind: KindSSH}
 )
 
@@ -50,7 +49,7 @@ func TestRoomLifecycle(t *testing.T) {
 	if _, err := s.CreateRoom(owner); !errors.Is(err, ErrRoomCreated) {
 		t.Fatalf("second CreateRoom: %v", err)
 	}
-	if _, err := s.AddMember(room.ID, box+" me@box-1", "box-1", reachable); err != nil {
+	if _, err := s.AddMember(room.ID, box+" me@box-1", "box-1", nodeOnly); err != nil {
 		t.Fatal(err)
 	}
 	for _, c := range []struct {
@@ -64,7 +63,7 @@ func TestRoomLifecycle(t *testing.T) {
 		{newKey(t), "a.b", nodeOnly, ErrBadName},
 		{newKey(t), "a_b", nodeOnly, ErrBadName},
 		{newKey(t), "trailing-", nodeOnly, ErrBadName},
-		{newKey(t), "x", Access{Reachable: true}, ErrNoAccess},
+		{newKey(t), "x", Access{}, ErrNoAccess},
 	} {
 		if _, err := s.AddMember(room.ID, c.key, c.name, c.a); !errors.Is(err, c.want) {
 			t.Errorf("AddMember(%s): %v, want %v", c.name, err, c.want)
@@ -83,7 +82,7 @@ func TestRoomLifecycle(t *testing.T) {
 		t.Fatal(err)
 	}
 	r, m, ok, _ := s2.Lookup(box)
-	if !ok || r.ID != room.ID || m.Name != "box-1" || !m.Node || !m.Reachable || m.Kind != "" {
+	if !ok || r.ID != room.ID || m.Name != "box-1" || !m.Node || m.Kind != "" {
 		t.Fatalf("reload lookup: %v %+v %+v", ok, r, m)
 	}
 
@@ -206,10 +205,6 @@ func testUpdateMember(t *testing.T, s Store) {
 	if _, err := s.UpdateMember(room.ID, "nope", "x", nodeOnly); !errors.Is(err, ErrNoMember) {
 		t.Fatalf("missing member: %v", err)
 	}
-	// Reachable is meaningless without node.
-	if m, _ := s.UpdateMember(room.ID, "laptop", "laptop", Access{Reachable: true, Kind: KindSSH}); m.Reachable {
-		t.Fatalf("reachable non-node: %+v", m)
-	}
 	if _, _, ok, _ := s.Lookup(owner); !ok {
 		t.Fatal("key index lost after update")
 	}
@@ -299,8 +294,8 @@ func TestInvalidMembersWarn(t *testing.T) {
 	}
 }
 
-// A device (a paired app) is neither node nor reachable, persists, and is
-// named after its label.
+// A device (a paired app) is not a node, persists, and is named after its
+// label.
 func TestDevices(t *testing.T) {
 	dir := t.TempDir()
 	s, _ := Open(dir)

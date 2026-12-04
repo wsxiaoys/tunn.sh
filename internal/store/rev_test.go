@@ -57,7 +57,7 @@ func testRevIncrements(t *testing.T, s Store) {
 	}
 	check("AddDevice of a device already in the room")
 
-	if _, err := s.UpdateMember(room.ID, "box-rack", "gpu", reachable); err != nil {
+	if _, err := s.UpdateMember(room.ID, "box-rack", "gpu", nodeOnly); err != nil {
 		t.Fatal(err)
 	}
 	want++

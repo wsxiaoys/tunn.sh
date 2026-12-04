@@ -205,9 +205,6 @@ func TestInviteApprove(t *testing.T) {
 
 	node := m.roomNode(t, m.pub["stranger"])
 	name := node.Name
-	if !node.Reachable {
-		t.Fatalf("a joined node must be shared with peer nodes by default: %+v", node)
-	}
 	if r := m.run("admin", "ssh", "", "-J", host, "node+"+name, "echo invited"); strings.TrimSpace(r.stdout) != "invited" {
 		t.Fatalf("invited node exec: %+v", r)
 	}
@@ -236,9 +233,6 @@ func TestInviteExistingDeviceBecomesNode(t *testing.T) {
 	if !node.Node || node.Kind == "" {
 		t.Fatalf("the device key must become a node and stay a device: %+v", node)
 	}
-	if !node.Reachable {
-		t.Fatalf("a joined node must be shared with peer nodes by default: %+v", node)
-	}
 }
 
 // Node invites do not need the browser relay: with the server started without
@@ -256,9 +250,6 @@ func TestInviteWithoutWeb(t *testing.T) {
 
 	node := m.roomNode(t, m.pub["stranger"])
 	name := node.Name
-	if !node.Reachable {
-		t.Fatalf("a joined node must be shared with peer nodes by default: %+v", node)
-	}
 	if r := m.run("admin", "ssh", "", "-J", host, "node+"+name, "echo invited"); strings.TrimSpace(r.stdout) != "invited" {
 		t.Fatalf("invited node exec: %+v", r)
 	}

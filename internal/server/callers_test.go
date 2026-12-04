@@ -25,10 +25,10 @@ func testCallerSession(c *callerSessions, room, caller, node string) *atomic.Boo
 }
 
 // A room change re-runs the admitting predicate for the room's caller
-// sessions and closes exactly those it no longer admits: the
-// caller revoked (a paired device included), the caller downgraded, the node
-// no longer reachable to it, the room closed. A paired device reaches every
-// node, so only its own revocation or the room's close ends its session.
+// sessions and closes exactly those it no longer admits: the caller revoked
+// (a paired device included), the node revoked or demoted, or the room closed.
+// A paired device reaches every node, so only its own revocation, the node's
+// removal, or the room's close ends its session.
 func TestCallerSessionsRecheckOnRoomChange(t *testing.T) {
 	st, err := store.Open("")
 	if err != nil {
@@ -48,7 +48,7 @@ func TestCallerSessionsRecheckOnRoomChange(t *testing.T) {
 		name, key string
 		a         store.Access
 	}{
-		{"gpu", gpu, store.Access{Node: true, Reachable: true}},
+		{"gpu", gpu, store.Access{Node: true}},
 		{"peer", peer, store.Access{Node: true}},
 		{"watcher", watcher, store.Access{Node: true}},
 		{"ops", ops, store.Access{Kind: store.KindSSH}},
@@ -96,14 +96,6 @@ func TestCallerSessionsRecheckOnRoomChange(t *testing.T) {
 		t.Fatal(err)
 	}
 	want("device revoked", "peer", "phone")
-	if _, err := m.SetReachable(room.ID, "gpu", false); err != nil {
-		t.Fatal(err)
-	}
-	want("node no longer reachable", "peer", "phone", "watcher")
-	if _, err := m.UpdateMember(room.ID, "ops", "ops", store.Access{Node: true}); err != nil {
-		t.Fatal(err)
-	}
-	want("caller downgraded", "peer", "phone", "watcher", "ops")
 	if err := m.CloseRoom(room.ID); err != nil {
 		t.Fatal(err)
 	}
@@ -162,7 +154,7 @@ func TestCallerSessionsSweepClosesWithoutNotification(t *testing.T) {
 		t.Fatal(err)
 	}
 	for name, key := range map[string]string{"gpu": gpu, "peer": peer} {
-		if _, err := st.AddMember(room.ID, key, name, store.Access{Node: true, Reachable: true}); err != nil {
+		if _, err := st.AddMember(room.ID, key, name, store.Access{Node: true}); err != nil {
 			t.Fatal(err)
 		}
 	}
@@ -207,7 +199,7 @@ func TestCallerSessionsEndOnce(t *testing.T) {
 		t.Fatal(err)
 	}
 	for name, key := range map[string]string{"gpu": gpu, "peer": peer} {
-		if _, err := st.AddMember(room.ID, key, name, store.Access{Node: true, Reachable: true}); err != nil {
+		if _, err := st.AddMember(room.ID, key, name, store.Access{Node: true}); err != nil {
 			t.Fatal(err)
 		}
 	}
@@ -256,7 +248,7 @@ func TestCallerSessionsClosedRecordsMissedRevocation(t *testing.T) {
 		t.Fatal(err)
 	}
 	for name, key := range map[string]string{"gpu": gpu, "peer": peer} {
-		if _, err := st.AddMember(room.ID, key, name, store.Access{Node: true, Reachable: true}); err != nil {
+		if _, err := st.AddMember(room.ID, key, name, store.Access{Node: true}); err != nil {
 			t.Fatal(err)
 		}
 	}
@@ -303,7 +295,7 @@ func TestCallerSessionsClosedIgnoresNonRevocation(t *testing.T) {
 		t.Fatal(err)
 	}
 	for name, key := range map[string]string{"gpu": gpu, "peer": peer} {
-		if _, err := st.AddMember(room.ID, key, name, store.Access{Node: true, Reachable: true}); err != nil {
+		if _, err := st.AddMember(room.ID, key, name, store.Access{Node: true}); err != nil {
 			t.Fatal(err)
 		}
 	}

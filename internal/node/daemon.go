@@ -387,12 +387,11 @@ type DaemonStatus struct {
 	Binary   string `json:"binary"`
 
 	// Live connection state, present only while Running and daemon.json is
-	// readable. Reachable and Since are pointers so a false/zero value is
-	// omitted from the JSON when the daemon is not running.
+	// readable. Since is a pointer so a zero value is omitted from the JSON
+	// when the daemon is not running.
 	State      string     `json:"state,omitempty"`
 	Room       string     `json:"room,omitempty"`
 	Node       string     `json:"node,omitempty"`
-	Reachable  *bool      `json:"reachable,omitempty"`
 	Relay      string     `json:"relay,omitempty"`
 	Transport  string     `json:"transport,omitempty"`
 	NAT        string     `json:"nat,omitempty"`
@@ -438,8 +437,6 @@ func Status(cfg Config) DaemonStatus {
 			st.State = ls.State
 			st.Room = ls.Room
 			st.Node = ls.Node
-			reach := ls.Reachable
-			st.Reachable = &reach
 			st.Relay = ls.Relay
 			st.Transport = ls.Transport
 			st.NAT = ls.NAT

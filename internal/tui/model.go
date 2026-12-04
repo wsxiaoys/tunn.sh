@@ -3,8 +3,8 @@
 // It never carries node traffic. Tabs:
 //
 //   - [1] nodes:  the machines that connect with `connect | sh` — with each
-//     one's reachable switch and end-to-end encrypted `ssh tunn.sh+<name>`
-//     command (copied via OSC 52).
+//     one's end-to-end encrypted `ssh tunn.sh+<name>` command (copied via
+//     OSC 52).
 //   - [2] devices:  what may use this room — ssh keys (which open this TUI
 //     and reach every node) and paired devices (the web or mobile app,
 //     enrolled by a pairing link or QR code), added with `a`.
@@ -64,7 +64,6 @@ const (
 	fieldKey = iota
 	fieldName
 	fieldNote
-	fieldReach
 )
 
 type keyMap struct {
@@ -135,8 +134,7 @@ type Model struct {
 	inputs    [2]textinput.Model // public key, name
 	noteIn    textarea.Model     // note: wraps so a long note stays readable
 	noteBack  string             // note value held while the note dialog is open
-	focus     int                // fieldKey / fieldName / fieldNote / fieldReach
-	reach     bool               // reachable checkbox
+	focus     int                // fieldKey / fieldName / fieldNote
 	suggested string             // derived name pre-filled from the key comment
 	formErr   string
 
