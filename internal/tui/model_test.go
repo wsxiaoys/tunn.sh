@@ -385,38 +385,54 @@ func TestEditNodeNote(t *testing.T) {
 	}
 }
 
-// Pressing enter in the note dialog saves an existing node's note immediately,
-// so pressing esc on the parent form does not lose the edit. Esc inside the
-// note dialog still cancels without saving.
-func TestEditNodeNoteSavesOnEnter(t *testing.T) {
+// Editing an existing node auto-saves without needing enter on the edit screen:
+// renaming saves on tab/esc, toggling visibility saves immediately on space,
+// and the note dialog saves on its single enter (esc in the note dialog still
+// cancels).
+func TestEditNodeAutoSaves(t *testing.T) {
 	m, ms := newTestModel(t, 100, 30)
 	ms.AddMember(m.roomID, newKey(t, ""), "gpu", nodeOnly)
 	m.refresh()
 
-	// Enter in the note dialog persists immediately, even if the form is
-	// dismissed with esc afterward.
-	m = send(m, keyPress("e"), keyPress("tab"), keyPress(" "))
+	// Rename saves when tabbing off Name.
+	m = send(m, keyPress("e"))
+	m = typeText(m, "-1")
+	m = send(m, keyPress("tab"))
+	if mem := member(t, ms, m.roomID, "gpu-1"); !mem.Node {
+		t.Fatalf("rename not auto-saved on tab: %+v", mem)
+	}
+
+	// Note dialog saves on its single enter.
+	m = send(m, keyPress(" "))
 	m = typeText(m, "gpu: training box")
 	m = send(m, keyPress("enter"))
 	if m.mode != modeForm {
 		t.Fatalf("dialog should close on enter, mode=%v", m.mode)
 	}
-	if mem := member(t, ms, m.roomID, "gpu"); mem.Note != "gpu: training box" {
+	if mem := member(t, ms, m.roomID, "gpu-1"); mem.Note != "gpu: training box" {
 		t.Fatalf("note not saved on first enter: %q", mem.Note)
 	}
+
+	// Visibility toggle saves immediately on space, with no enter needed.
+	m = send(m, keyPress("tab"), keyPress(" "))
+	if mem := member(t, ms, m.roomID, "gpu-1"); !mem.Reachable {
+		t.Fatalf("visibility not auto-saved on space: %+v", mem)
+	}
+
+	// Esc closes the edit screen while keeping all auto-saved edits.
 	m = send(m, keyPress("esc"))
 	if m.mode != modeNormal {
 		t.Fatalf("form should close on esc, mode=%v", m.mode)
 	}
-	if mem := member(t, ms, m.roomID, "gpu"); mem.Note != "gpu: training box" {
-		t.Fatalf("note lost after form esc: %q", mem.Note)
+	if mem := member(t, ms, m.roomID, "gpu-1"); mem.Note != "gpu: training box" || !mem.Reachable {
+		t.Fatalf("edits lost after form esc: %+v", mem)
 	}
 
 	// Esc inside the note dialog still discards the edit.
 	m = send(m, keyPress("e"), keyPress("tab"), keyPress(" "))
 	m = typeText(m, " discarded")
 	m = send(m, keyPress("esc"), keyPress("esc"))
-	if mem := member(t, ms, m.roomID, "gpu"); mem.Note != "gpu: training box" {
+	if mem := member(t, ms, m.roomID, "gpu-1"); mem.Note != "gpu: training box" {
 		t.Fatalf("esc in note dialog should not save: %q", mem.Note)
 	}
 }

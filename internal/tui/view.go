@@ -278,17 +278,15 @@ func (m Model) footer(W int) string {
 		hints = []key.Binding{key.NewBinding(key.WithKeys("tab"), key.WithHelp("tab", "next"))}
 		switch m.focus {
 		case fieldReach:
-			hints = append(hints,
-				key.NewBinding(key.WithKeys("space"), key.WithHelp("space", "toggle")),
-				key.NewBinding(key.WithKeys("enter"), key.WithHelp("enter", "save")))
+			hints = append(hints, key.NewBinding(key.WithKeys("space"), key.WithHelp("space", "toggle")))
 		case fieldNote:
-			hints = append(hints,
-				key.NewBinding(key.WithKeys("space"), key.WithHelp("space", "edit")),
-				key.NewBinding(key.WithKeys("enter"), key.WithHelp("enter", "save")))
-		default:
-			hints = append(hints, key.NewBinding(key.WithKeys("enter"), key.WithHelp("enter", "save")))
+			hints = append(hints, key.NewBinding(key.WithKeys("space"), key.WithHelp("space", "edit")))
 		}
-		hints = append(hints, k.Back)
+		if m.editing != "" {
+			hints = append(hints, key.NewBinding(key.WithKeys("esc"), key.WithHelp("esc", "done")))
+		} else {
+			hints = append(hints, key.NewBinding(key.WithKeys("enter"), key.WithHelp("enter", "save")), k.Back)
+		}
 	case modeNote:
 		enterDesc := "done"
 		if m.editing != "" {
