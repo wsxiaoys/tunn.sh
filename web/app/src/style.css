@@ -10,8 +10,6 @@
   --bad: #f07178;
   --warn: #e8d48a;
   --sel: #232323;
-  --notice-bg: #2a2410;
-  --notice-fg: #e8d48a;
   --scrim: rgba(10, 10, 10, 0.72);
   --statusbar: var(--bg);
   --key-bg: #262626;
@@ -59,8 +57,6 @@
   --bad: #c0392b;
   --warn: #8a6d1a;
   --sel: #e7e7e3;
-  --notice-bg: #fbf3d6;
-  --notice-fg: #6b5410;
   --scrim: rgba(246, 246, 244, 0.8);
   --statusbar: #1f1f1f;
   --key-bg: #ffffff;
@@ -200,12 +196,6 @@ body::before {
 }
 .spacer {
   flex: 1;
-}
-.notice {
-  padding: 8px 16px;
-  background: var(--notice-bg);
-  color: var(--notice-fg);
-  font-size: 13px;
 }
 
 /* home: the node list. Top-aligned page: bar, nodes, footer; same rows at every width. */
@@ -593,155 +583,13 @@ body::before {
     justify-content: center;
   }
 }
-@media (pointer: coarse) {
-  .home header {
-    padding-top: max(10px, env(safe-area-inset-top));
-    min-height: 52px;
-    font-size: 16px;
-  }
-  .home footer {
-    padding-bottom: max(12px, env(safe-area-inset-bottom));
-  }
-  .home .nodes a,
-  .home .nodes a.sel {
-    background: var(--panel); /* no hover on touch: no stuck highlight */
-    border: 1px solid var(--line);
-  }
-  .home .nodes li + li {
-    margin-top: 8px;
-  }
-  .home .nodes a:active {
-    background: var(--sel);
-  }
-  .notice {
-    margin: 4px 12px 8px;
-    border-radius: 12px;
-    padding: 10px 14px;
-  }
-  .overlay .keys kbd {
-    display: none; /* no keyboard to press them on */
-  }
-  .overlay .keys button {
-    padding: 9px 16px;
-    border-radius: 10px;
-  }
-  .overlay .keys {
-    display: flex;
-    flex-wrap: wrap;
-    gap: 8px;
-  }
-}
 
-/* ── touch screens: header, input line, key bar ─────────────────────────── */
-html:has(.termpage.touch),
-html:has(.termpage.touch) body {
-  overscroll-behavior: none; /* no rubber-band around a full-screen terminal */
-}
-.termpage.touch {
-  position: fixed;
-  inset: 0 0 auto 0;
-  height: 100%;
-  overflow: hidden;
-  background: var(--bg);
-  -webkit-tap-highlight-color: transparent;
-}
-.termpage.touch .term {
-  touch-action: pan-y; /* pinch is ours: it sizes the text, not the page */
-}
-.termpage.touch .term.wterm {
-  padding: 8px 6px;
-}
 .icon-svg {
   width: 20px;
   height: 20px;
   display: block;
 }
 
-.termbar {
-  display: flex;
-  flex-direction: column;
-  flex: none;
-  padding-top: env(safe-area-inset-top);
-  background: var(--panel);
-  border-bottom: 1px solid var(--line);
-  user-select: none;
-  -webkit-user-select: none;
-  position: relative;
-  z-index: 20; /* its menu opens over the terminal */
-}
-/* the primary row: back, name, the action buttons */
-.termbar .tb-main {
-  display: flex;
-  align-items: center;
-  gap: 4px;
-  height: 48px;
-  padding: 0 max(6px, env(safe-area-inset-right)) 0 max(4px, env(safe-area-inset-left));
-}
-/* a slim second row: where the shell is, and what the machine is doing */
-.termbar .termmeta {
-  display: flex;
-  align-items: center;
-  gap: 12px;
-  height: 24px;
-  padding: 0 max(14px, env(safe-area-inset-right)) 4px max(14px, env(safe-area-inset-left));
-  overflow: hidden;
-}
-.termbar .termmeta .spacer {
-  flex: 1;
-}
-.termbar .termmeta .stats {
-  gap: 10px;
-}
-.termbar .where-dir {
-  max-width: 40vw;
-}
-.termbar .where-branch {
-  max-width: 30vw;
-}
-.termbar .back,
-.termbar .tb {
-  display: grid;
-  place-items: center;
-  width: 40px;
-  height: 40px;
-  padding: 0;
-  border: 0;
-  border-radius: 10px;
-  background: transparent;
-  color: var(--text);
-  touch-action: manipulation;
-}
-.termbar .back:active,
-.termbar .tb:active {
-  background: var(--sel);
-}
-.termbar .tb[aria-pressed="true"] {
-  color: var(--accent);
-  background: var(--sel);
-}
-.termbar .aa {
-  font-weight: 600;
-  font-size: 17px;
-  line-height: 1;
-}
-.termbar .aa.small {
-  font-size: 12px;
-}
-.termbar .title {
-  display: flex;
-  align-items: center;
-  gap: 8px;
-  min-width: 0;
-  padding-left: 2px;
-}
-.termbar .name {
-  font-family: var(--mono);
-  font-weight: 600;
-  font-size: 15px;
-  overflow: hidden;
-  text-overflow: ellipsis;
-  white-space: nowrap;
-}
 .toast {
   position: absolute;
   top: 10px;
@@ -763,212 +611,6 @@ html:has(.termpage.touch) body {
     opacity: 0;
     transform: translate(-50%, -4px);
   }
-}
-
-/* the input line: type with the phone's own editing, dictation and IME, then send */
-.lineinput {
-  display: flex;
-  align-items: flex-end;
-  gap: 6px;
-  flex: none;
-  padding: 8px max(8px, env(safe-area-inset-right)) 0 max(8px, env(safe-area-inset-left));
-  background: var(--panel);
-  border-top: 1px solid var(--line);
-}
-.lineinput textarea {
-  flex: 1;
-  min-width: 0;
-  height: 44px;
-  min-height: 44px;
-  padding: 11px 12px;
-  border: 1px solid var(--line);
-  border-radius: 12px;
-  background: var(--bg);
-  color: var(--text);
-  font: 16px/20px var(--mono); /* 16px: iOS zooms the page into anything smaller */
-  resize: none;
-  outline: none;
-}
-.lineinput textarea:focus {
-  border-color: var(--accent);
-}
-.lineinput .lb {
-  display: grid;
-  place-items: center;
-  flex: none;
-  width: 44px;
-  height: 44px;
-  padding: 0;
-  border-radius: 50%;
-  touch-action: manipulation;
-}
-.lineinput .lb:disabled {
-  opacity: 0.4;
-}
-.lineinput .lb.send {
-  background: var(--accent);
-  border-color: var(--accent);
-  color: var(--accent-contrast);
-}
-
-/* the key bar: keys a phone keyboard lacks */
-.keybar {
-  flex: none;
-  display: flex;
-  flex-direction: column;
-  gap: 6px;
-  padding: 8px max(8px, env(safe-area-inset-right)) max(8px, env(safe-area-inset-bottom))
-    max(8px, env(safe-area-inset-left));
-  background: var(--panel);
-  user-select: none;
-  -webkit-user-select: none;
-  -webkit-touch-callout: none;
-  touch-action: pan-x; /* a vertical drag here neither scrolls nor bounces the page */
-  overscroll-behavior: none;
-}
-.termpage.kb .keybar {
-  padding-bottom: 8px; /* the keyboard covers the home indicator */
-}
-.termbox + .keybar {
-  border-top: 1px solid var(--line);
-}
-.keyrow {
-  display: flex;
-  align-items: center;
-  gap: 6px;
-  min-width: 0;
-}
-.keyrow .scroll,
-.keyrow.scroll {
-  display: flex;
-  align-items: center;
-  gap: 6px;
-  flex: 1;
-  min-width: 0;
-  height: 46px; /* the keys, plus room for their pressed nudge */
-  /* sideways only: overflow-x: auto alone lets iOS drag the row up and down too */
-  overflow-x: auto;
-  overflow-y: hidden;
-  overscroll-behavior: contain;
-  touch-action: pan-x;
-  scrollbar-width: none;
-  /* fade the edges: there is more to swipe to */
-  mask-image: linear-gradient(to right, transparent, #000 6px, #000 calc(100% - 14px), transparent);
-}
-.keyrow .scroll::-webkit-scrollbar,
-.keyrow.scroll::-webkit-scrollbar {
-  display: none;
-}
-.keyrow .gap {
-  flex: none;
-  width: 2px;
-}
-.key {
-  flex: none;
-  display: inline-grid;
-  place-items: center;
-  min-width: 42px;
-  height: 44px;
-  padding: 0 10px;
-  border: 1px solid var(--line);
-  border-bottom-color: var(--key-edge);
-  border-radius: 9px;
-  background: var(--key-bg);
-  color: var(--text);
-  font: 500 14px/1 var(--mono);
-  white-space: nowrap;
-  touch-action: manipulation;
-  transition: background-color 0.08s, transform 0.08s;
-}
-.key:hover {
-  border-color: var(--line);
-  border-bottom-color: var(--key-edge);
-}
-.key:active {
-  background: var(--key-active);
-  transform: translateY(1px);
-}
-.key.sym {
-  font-size: 18px;
-  font-weight: 400;
-}
-.key.icon {
-  width: 44px;
-  padding: 0;
-}
-.key.icon[aria-pressed="true"] {
-  color: var(--accent);
-}
-.key.mod.armed {
-  border-color: var(--accent);
-  color: var(--accent);
-  background: color-mix(in srgb, var(--accent) 12%, var(--key-bg));
-}
-.key.mod.locked {
-  border-color: var(--accent);
-  background: var(--accent);
-  color: var(--accent-contrast);
-}
-
-/* iOS: add to the Home Screen before pairing */
-.card.install {
-  text-align: left;
-}
-.install .appicon {
-  display: block;
-  width: 64px;
-  height: 64px;
-  border-radius: 15px;
-  margin: 4px 0 14px;
-  box-shadow: 0 2px 10px rgba(0, 0, 0, 0.18);
-}
-.install h1 {
-  font-size: 20px;
-  line-height: 1.25;
-}
-.install .steps {
-  list-style: none;
-  margin: 18px 0;
-  padding: 0;
-  display: grid;
-  gap: 14px;
-}
-.install .steps li {
-  display: grid;
-  grid-template-columns: 28px 1fr;
-  gap: 12px;
-  align-items: start;
-}
-.install .num {
-  display: grid;
-  place-items: center;
-  width: 28px;
-  height: 28px;
-  border-radius: 50%;
-  background: color-mix(in srgb, var(--accent) 16%, transparent);
-  color: var(--accent);
-  font-weight: 700;
-  font-size: 14px;
-}
-.install .steps li > span:last-child {
-  padding-top: 3px;
-}
-.install .glyph {
-  display: inline-block;
-  vertical-align: -4px;
-  color: #0a84ff;
-}
-.install .glyph .icon-svg {
-  width: 18px;
-  height: 18px;
-}
-button.link {
-  border: 0;
-  background: none;
-  padding: 8px 0;
-  color: var(--muted);
-  text-decoration: underline;
-  text-underline-offset: 3px;
 }
 
 /* a pairing link pasted by hand */
@@ -1019,11 +661,8 @@ button.link {
   color: var(--accent);
   font-weight: 600;
 }
-.termbar .tb:disabled {
-  opacity: 0.4;
-}
 
-/* ── files: a sheet on phones, a drawer on desktops ─────────────────────── */
+/* ── files drawer ────────────────────────────────────────────────────────── */
 .files-layer {
   position: fixed;
   inset: 0;
@@ -1046,14 +685,6 @@ button.link {
   box-shadow: 0 -8px 40px rgba(0, 0, 0, 0.28);
   transition: transform 0.2s cubic-bezier(0.2, 0.8, 0.2, 1);
 }
-.sheet .files {
-  left: 0;
-  right: 0;
-  bottom: 0;
-  height: calc(100% - max(env(safe-area-inset-top), 12px) - 40px);
-  border-radius: 18px 18px 0 0;
-  animation: sheet-in 0.26s cubic-bezier(0.2, 0.8, 0.2, 1);
-}
 .drawer .files {
   top: 0;
   right: 0;
@@ -1066,10 +697,6 @@ button.link {
   opacity: 0;
   transition: opacity 0.18s;
 }
-.sheet.closing .files {
-  transform: translateY(100%) !important;
-  transition: transform 0.18s ease-in;
-}
 .drawer.closing .files {
   transform: translateX(100%);
   transition: transform 0.18s ease-in;
@@ -1077,11 +704,6 @@ button.link {
 @keyframes fade-in {
   from {
     opacity: 0;
-  }
-}
-@keyframes sheet-in {
-  from {
-    transform: translateY(100%);
   }
 }
 @keyframes drawer-in {
@@ -1104,17 +726,6 @@ button.link {
   align-items: center;
   gap: 8px;
   padding: 14px 10px 8px 20px;
-  touch-action: none;
-}
-.grabber {
-  position: absolute;
-  top: 6px;
-  left: 50%;
-  width: 38px;
-  height: 5px;
-  margin-left: -19px;
-  border-radius: 3px;
-  background: var(--line);
 }
 .files-title {
   flex: 1;
@@ -1615,11 +1226,6 @@ button.link {
   flex-direction: column;
   background: var(--panel);
 }
-.sheet .viewer {
-  inset: 0;
-  padding-top: env(safe-area-inset-top);
-  animation: drawer-in 0.24s cubic-bezier(0.2, 0.8, 0.2, 1);
-}
 .drawer .viewer {
   inset: 24px 24px 24px max(24px, calc(50% - 520px));
   right: max(24px, calc(50% - 520px));
@@ -1876,122 +1482,4 @@ button.link {
 .md-table th {
   background: var(--sel);
   font-weight: 600;
-}
-@media (pointer: coarse) {
-  .prose {
-    padding: 18px 18px 48px;
-    font-size: 15.5px;
-  }
-  .code {
-    font-size: 12px;
-  }
-  .ib:hover,
-  .row:hover,
-  .crumb:hover {
-    background: transparent;
-  }
-  .ib:active,
-  .row:active {
-    background: var(--key-active);
-  }
-}
-
-/* the header's ⋯ menu */
-.menu-scrim {
-  position: fixed;
-  inset: 0;
-  z-index: 0;
-}
-.menu {
-  position: absolute;
-  top: calc(100% - 4px);
-  right: max(8px, env(safe-area-inset-right));
-  z-index: 1;
-  display: flex;
-  flex-direction: column;
-  min-width: 232px;
-  padding: 6px;
-  border: 1px solid var(--line);
-  border-radius: 14px;
-  background: var(--panel);
-  box-shadow: 0 12px 40px rgba(0, 0, 0, 0.3);
-  font: 15px system-ui, -apple-system, "Segoe UI", sans-serif;
-  transform-origin: top right;
-  animation: menu-in 0.14s ease-out;
-}
-@keyframes menu-in {
-  from {
-    opacity: 0;
-    transform: scale(0.96) translateY(-4px);
-  }
-}
-.menu > button,
-.menu-row {
-  display: flex;
-  align-items: center;
-  gap: 12px;
-  min-height: 46px;
-  padding: 0 12px;
-  border: 0;
-  border-radius: 9px;
-  background: transparent;
-  color: var(--text);
-  font: inherit;
-  text-align: left;
-}
-.menu > button:active {
-  background: var(--key-active);
-}
-.menu > button:disabled {
-  opacity: 0.4;
-}
-.menu .icon-svg {
-  width: 20px;
-  height: 20px;
-  color: var(--muted);
-}
-.menu-row {
-  justify-content: space-between;
-  border-top: 1px solid var(--line);
-  border-radius: 0 0 9px 9px;
-  margin-top: 4px;
-  padding-top: 4px;
-}
-.aa-label {
-  display: flex;
-  align-items: center;
-  gap: 12px;
-}
-.aa-label .aa {
-  width: 20px;
-  color: var(--muted);
-  font-weight: 650;
-  font-size: 17px;
-  text-align: center;
-}
-.stepper {
-  display: flex;
-  align-items: center;
-  overflow: hidden;
-  border: 1px solid var(--line);
-  border-radius: 9px;
-  background: var(--bg);
-}
-.stepper button {
-  width: 38px;
-  height: 34px;
-  border: 0;
-  background: transparent;
-  color: var(--text);
-  font-size: 18px;
-  touch-action: manipulation;
-}
-.stepper button:active {
-  background: var(--key-active);
-}
-.stepper .px {
-  min-width: 30px;
-  color: var(--muted);
-  font: 13px var(--mono);
-  text-align: center;
 }

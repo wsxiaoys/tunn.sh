@@ -92,7 +92,6 @@ export function Viewer(p: ViewerProps) {
     }
   }
 
-  // Phones get the share sheet (Save to Files, AirDrop…); desktops a download.
   async function download() {
     let data: Uint8Array;
     if (st.kind === "image" || st.kind === "text") data = st.data;
@@ -108,14 +107,6 @@ export function Viewer(p: ViewerProps) {
       }
     }
     const file = new File([data as BlobPart], name, { type: kind === "image" ? mimeOf(name) : "application/octet-stream" });
-    if (matchMedia("(pointer: coarse)").matches && navigator.canShare?.({ files: [file] })) {
-      try {
-        await navigator.share({ files: [file] });
-        return;
-      } catch (e) {
-        if ((e as Error).name === "AbortError") return;
-      }
-    }
     const a = document.createElement("a");
     a.href = URL.createObjectURL(file);
     a.download = name;

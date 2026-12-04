@@ -18,9 +18,8 @@ export interface FilesProps {
   terminalCwd?: () => Promise<string>;
   /** Runs one command on the node (frame 14); absent for an old node. */
   exec?: (cmd: string) => Promise<ExecResult>;
-  touch: boolean;
   onClose: () => void;
-  /** Puts a path where the typing goes (the input line or the terminal). */
+  /** Puts a path in the terminal. */
   onInsert: (path: string) => void;
   onNote: (s: string) => void;
 }
@@ -50,7 +49,7 @@ function useDelayed(on: boolean, ms = 250): boolean {
   return on && shown;
 }
 
-/** The node's files: browse folders, find documents, view any file. A sheet on phones, a drawer on desktops. */
+/** The node's files: browse folders, find documents, view any file. */
 export function Files(p: FilesProps) {
   const [tab, setTab] = useState<Tab>(() => {
     const t = localStorage.getItem(TAB_KEY);
@@ -110,34 +109,6 @@ export function Files(p: FilesProps) {
     return () => window.removeEventListener("keydown", onKey, true);
   }, [diff, viewing, closing]);
 
-  // Phones: drag the sheet's header down to dismiss it.
-  const sheet = useRef<HTMLElement>(null);
-  const drag = useRef<{ y: number; dy: number } | null>(null);
-  const dragHandlers = p.touch
-    ? {
-        onPointerDown: (e: PointerEvent) => {
-          if ((e.target as Element).closest("button")) return;
-          drag.current = { y: e.clientY, dy: 0 };
-          (e.currentTarget as HTMLElement).setPointerCapture(e.pointerId);
-        },
-        onPointerMove: (e: PointerEvent) => {
-          const d = drag.current;
-          if (!d || !sheet.current) return;
-          d.dy = Math.max(0, e.clientY - d.y);
-          sheet.current.style.transition = "none";
-          sheet.current.style.transform = `translateY(${d.dy}px)`;
-        },
-        onPointerUp: () => {
-          const d = drag.current;
-          drag.current = null;
-          if (!d || !sheet.current) return;
-          sheet.current.style.transition = "";
-          sheet.current.style.transform = "";
-          if (d.dy > 90) close();
-        },
-      }
-    : {};
-
   const pick = (t: Tab) => {
     setTab(t);
     localStorage.setItem(TAB_KEY, t);
@@ -149,11 +120,10 @@ export function Files(p: FilesProps) {
   };
 
   return (
-    <div class={"files-layer" + (p.touch ? " sheet" : " drawer") + (closing ? " closing" : "")}>
+    <div class={"files-layer drawer" + (closing ? " closing" : "")}>
       <div class="files-scrim" onClick={close} />
-      <section class="files" ref={sheet} role="dialog" aria-label={`Files on ${p.node}`}>
-        <header class="files-head" {...dragHandlers}>
-          {p.touch && <span class="grabber" aria-hidden="true" />}
+      <section class="files" role="dialog" aria-label={`Files on ${p.node}`}>
+        <header class="files-head">
           <div class="files-title">
             <h2>Files</h2>
             <span class="files-node">{p.node}</span>
