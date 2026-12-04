@@ -71,32 +71,6 @@ docker:
 test:
 	$(GO) test ./... -count=1
 
-## web: install the web app's dependencies (web/app, app.tunn.sh)
-.PHONY: web
-web:
-	cd web/app && npm ci
-
-## web-dev: run a throwaway relay + node (auto-approved pairing link) and the page on :5173
-.PHONY: web-dev
-web-dev:
-	@echo "open the printed link in a browser"
-	$(GO) run ./e2e/webharness --app-url http://localhost:5173 & cd web/app && npx vite --port 5173
-
-## web-build: build the static app into web/app/dist (deploy to Cloudflare Pages)
-.PHONY: web-build
-web-build:
-	cd web/app && npm run build
-
-## web-test: protocol vectors (vitest) + browser e2e (Playwright, Chromium)
-.PHONY: web-test
-web-test:
-	cd web/app && npx vitest run && npx playwright test
-
-## yamux-interop: the browser's yamux lib against the node's (hashicorp/yamux), both ways
-.PHONY: yamux-interop
-yamux-interop:
-	cd e2e/yamuxconformance && npm ci && node run.mjs
-
 ## dial-lib: build the embedded dial library (libtunn.dylib + libtunn.h) for the Flutter macOS app (run on macOS)
 .PHONY: dial-lib
 dial-lib:

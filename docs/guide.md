@@ -139,36 +139,16 @@ routed (multi-label names like `a.b.tunn` are rejected).
 - **Turn it off:** run `tunn web off` to stop and remove the user service and
   restore only the system PAC settings that `tunn web on` applied.
 
-## 5. Access from a browser or phone
+## 5. Access from a phone or Mac
 
-### Browser web app (`https://app.tunn.sh`)
+The native client (iOS / macOS) is the way in from a phone or a Mac. Pair it
+through the **[2] devices → a** flow in `ssh tunn.sh`; the pairing secret stays
+in the URL `#fragment`, so it never reaches a server. Verify the incoming key
+fingerprint and approve it in the TUI.
 
-Open an end-to-end encrypted terminal and file browser from any desktop or
-mobile browser at [`https://app.tunn.sh`](https://app.tunn.sh) — no client
-install required. On iOS Safari, use **Add to Home Screen** when prompted so
-the app runs in standalone PWA mode and keeps its paired device key across
-sessions.
-
-1. In `ssh tunn.sh`, open **[2] devices → a** and choose to pair an app/browser.
-2. Scan the QR code with your phone or open the pairing link in your browser
-   (the pairing secret stays in the URL `#fragment`, so it never reaches a
-   server).
-3. Verify the incoming key fingerprint and approve it in the TUI.
-
-Once paired, you get:
-
-- **Bookmarkable terminal tabs:** each node has its own `/n/<node>` URL, so
-  you can bookmark nodes or open multiple terminals across browser tabs.
-- **Files drawer:** open **Browse** (SFTP file viewer and uploads), **Changes**
-  (live `git status` and diffs), and **Docs** right beside the terminal.
-- **Instant revocation:** removing the paired device in the TUI terminates its
-  active web sessions immediately.
-
-### Native app (iOS / macOS)
-
-The native app pairs through the same **[2] devices → a** flow and embeds the
-same direct QUIC and session-resume engine as `tunn dial`. In addition to the
-terminal and **Files / Changes / Docs** panel, it adds:
+The native app embeds the same direct QUIC and session-resume engine as
+`tunn dial`. In addition to the terminal and **Files / Changes / Docs** panel,
+it adds:
 
 - an in-app browser for remote loopback services (`<node>.tunn:<port>`) with
   pinned Web Apps,

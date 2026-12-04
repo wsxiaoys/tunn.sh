@@ -7,9 +7,6 @@
 # operator-local production config (not part of the public repo)
 /.prod/
 
-# local deploy tooling cache (Cloudflare account, wrangler)
-/.cloudflare/
-
 # release artifacts
 /dist/
 
@@ -19,8 +16,3 @@
 # macOS
 .DS_Store
 
-# web app
-/web/app/node_modules/
-/web/app/dist/
-/web/app/test-results/
-/web/app/playwright-report/

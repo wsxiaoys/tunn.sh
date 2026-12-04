@@ -44,9 +44,9 @@ see [the tunn.sh guide](docs/guide.md).
 - **Browser access to remote loopback** — run `tunn web on` to open a node's
   local web services at `http://<node>.tunn:<port>` (or `https://`) without a
   VPN or root.
-- **Web app (`https://app.tunn.sh`) & mobile/desktop app** — end-to-end
-  encrypted browser terminal, SFTP Files / Git Changes / Docs drawer, and QR
-  pairing from the TUI.
+- **Native app (iOS / macOS)** — end-to-end encrypted terminal, SFTP Files /
+  Git Changes / Docs drawer, an in-app browser for a node's loopback services,
+  and QR pairing from the TUI.
 - **Multiplexer auto-reattach** — choose `tmux`, `herdr`, or `zellij` during
   node setup to create or reattach to a persistent session on interactive login.
 - **Built-in coding agent skill** — install with `ssh tunn.sh skill | sh` so
@@ -116,7 +116,7 @@ traffic or impersonate a node.
   - [Choose how to connect](docs/guide.md#2-choose-how-to-connect)
   - [Use the SSH tools you already know](docs/guide.md#3-use-the-ssh-tools-you-already-know)
   - [Open remote web apps in your browser](docs/guide.md#4-open-remote-web-apps-in-your-browser)
-  - [Access from a browser or phone](docs/guide.md#5-access-from-a-browser-or-phone)
+  - [Access from a phone or Mac](docs/guide.md#5-access-from-a-phone-or-mac)
   - [Run in containers and cloud sandboxes](docs/guide.md#6-run-in-containers-and-cloud-sandboxes)
   - [Use tunn.sh with coding agents](docs/guide.md#7-use-tunnsh-with-coding-agents)
   - [Manage access](docs/guide.md#8-manage-access)
