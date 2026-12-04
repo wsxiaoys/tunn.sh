@@ -44,9 +44,9 @@ type convSend struct {
 // that submits it, so a TUI that reads the paste has consumed it first.
 const convPastePause = 30 * time.Millisecond
 
-// convTarget is the pane a conversation is read from: the tab it belongs to
-// ("" for a plain shell), the process roots its agent is detected under, the
-// harness found there, and the OSC 7501 status the client sees.
+// convTarget is the pane a conversation is read from: the tab it belongs to,
+// the process roots its agent is detected under, the harness found there, and
+// the OSC 7501 status the client sees.
 type convTarget struct {
 	tabID       string
 	harness     string
@@ -55,9 +55,9 @@ type convTarget struct {
 	status      *AgentStatus
 }
 
-// convTargetOf resolves the requested tab — or the active one, or the plain
-// shell — to the pane its agent runs in. It fails when the named tab does not
-// exist, or when no coding agent is provably there.
+// convTargetOf resolves the requested tab — or the active one — to the pane
+// its agent runs in. It fails when the named tab does not exist, or when no
+// coding agent is provably there.
 func convTargetOf(ctx context.Context, t term, want string) (convTarget, bool) {
 	m := activeMuxer(ctx, t)
 	if m == nil || m.tabs == nil {

@@ -91,7 +91,7 @@ class TunnCtrlClient {
   }
 
   /// Fetches the coding-agent conversation bound to tab [tabId] (empty: the
-  /// active tab or the plain shell) since [cursor], echoing the previous
+  /// active tab) since [cursor], echoing the previous
   /// reply's [sessionId] so the node can detect a session switch. Null on an
   /// `{"error":...}` reply or any other failure; an unbound tab is
   /// [ConversationSnapshot.unavailable].

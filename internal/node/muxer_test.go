@@ -456,7 +456,7 @@ func TestTermStateContract(t *testing.T) {
 	}
 }
 
-// A plain shell has no muxer: the state carries the status sample only, and
+// A plain shell has no muxer: the state carries the stats sample only, and
 // the optional keys stay out of the JSON entirely.
 func TestTermStatePlainShell(t *testing.T) {
 	withRun(t, func(_ context.Context, name string, _ ...string) ([]byte, error) {
