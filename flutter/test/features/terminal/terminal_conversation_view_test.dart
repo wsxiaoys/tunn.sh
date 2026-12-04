@@ -108,8 +108,9 @@ void main() {
   /// Chat view through the header toggle, so the session must not open in it.
   Future<(TerminalWorkspaceController, TerminalSessionController)> pumpPage(
     WidgetTester tester,
-    _ChatSession session,
-  ) async {
+    _ChatSession session, {
+    Brightness brightness = Brightness.light,
+  }) async {
     tester.view.physicalSize = const Size(390 * 3, 844 * 3);
     tester.view.devicePixelRatio = 3.0;
     addTearDown(tester.view.reset);
@@ -129,6 +130,9 @@ void main() {
     final controller = workspace.open(buildHost('chat'));
     await tester.pumpWidget(
       MaterialApp(
+        theme: brightness == Brightness.dark
+            ? ThemeData(brightness: Brightness.dark)
+            : null,
         home: TerminalPage(
           workspace: workspace,
           themeController: themeController,
@@ -322,7 +326,10 @@ void main() {
 
     session.tabs = tabs(12);
     await poll();
-    expect(find.descendant(of: tabsButton, matching: find.text('12')), findsOne);
+    expect(
+      find.descendant(of: tabsButton, matching: find.text('12')),
+      findsOne,
+    );
     expectFrozen('12 tabs');
 
     session.tabs = tabs(1);
@@ -387,18 +394,23 @@ void main() {
       final (workspace, _) = await pumpPage(tester, session);
 
       final toggle = find.byKey(terminalChatToggleKey);
+      final frame = find.byKey(terminalChatToggleFrameKey);
       expect(find.byTooltip('Chat'), findsOneWidget);
       final bubble = find.descendant(
         of: toggle,
         matching: find.byIcon(Icons.chat_bubble_outline_rounded),
       );
       expect(bubble, findsOneWidget);
-      // The bubble glyph is drawn ~2px below the button's centre, so its optical
-      // mass lines up with the box-shaped actions beside it (the terminal glyph
-      // is already centred).
+      // The frame is centred in the 40x40 button; the bubble glyph is drawn
+      // ~1px below the frame's centre, so its optical mass sits in the middle
+      // of the outline (the terminal glyph is already centred).
       expect(
-        tester.getRect(bubble).center.dy - tester.getRect(toggle).center.dy,
-        closeTo(2, 0.01),
+        tester.getRect(frame).center - tester.getRect(toggle).center,
+        Offset.zero,
+      );
+      expect(
+        tester.getRect(bubble).center.dy - tester.getRect(frame).center.dy,
+        closeTo(1, 0.01),
       );
 
       // The header no longer spends one of its actions on a tools menu.
@@ -414,12 +426,86 @@ void main() {
       expect(terminalGlyph, findsOneWidget);
       expect(
         tester.getRect(terminalGlyph).center.dy -
-            tester.getRect(toggle).center.dy,
+            tester.getRect(frame).center.dy,
         closeTo(0, 0.01),
       );
 
       await finish(tester, workspace);
     });
+
+    for (final brightness in Brightness.values) {
+      testWidgets('is an outlined frame, unlike Input line and Files '
+          '(${brightness.name})', (tester) async {
+        final session = _ChatSession()
+          ..harness = 'claude'
+          ..conversation = [_m1, _m2];
+        final (workspace, _) = await pumpPage(
+          tester,
+          session,
+          brightness: brightness,
+        );
+        const palette = AppPalette.catppuccin;
+        final header = find.byType(TerminalHeader);
+        final height = tester.getSize(header).height;
+        expect(tester.widget<TerminalHeader>(header).brightness, brightness);
+
+        BoxDecoration frameDecoration() =>
+            tester
+                    .widget<Container>(find.byKey(terminalChatToggleFrameKey))
+                    .decoration!
+                as BoxDecoration;
+
+        void expectFramed({required Color border}) {
+          final toggle = tester.getRect(find.byKey(terminalChatToggleKey));
+          final frame = tester.getRect(find.byKey(terminalChatToggleFrameKey));
+          expect(toggle.size, const Size(40, 40));
+          expect(frame.size, const Size(32, 30));
+          expect(frame.center, toggle.center);
+          final decoration = frameDecoration();
+          expect(decoration.color, isNotNull);
+          expect(decoration.color!.a, 1.0);
+          expect(decoration.color, isNot(palette.canvasFor(brightness)));
+          expect(decoration.borderRadius, BorderRadius.circular(8));
+          final side = (decoration.border! as Border).top;
+          expect(side.width, greaterThan(0));
+          expect(side.color, border);
+          expect(tester.getSize(header).height, height);
+        }
+
+        // Terminal state: a neutral elevated surface with the palette border.
+        expectFramed(border: palette.borderFor(brightness));
+        expect(frameDecoration().color, palette.panelElevatedFor(brightness));
+
+        // Files (and Input line, when shown) stay bare icon buttons: nothing
+        // decorated inside them.
+        for (final tooltip in ['Files', 'Input line']) {
+          final button = find.ancestor(
+            of: find.byTooltip(tooltip),
+            matching: find.byType(IconButton),
+          );
+          if (button.evaluate().isEmpty) continue;
+          final boxes = find.descendant(
+            of: button.first,
+            matching: find.byWidgetPredicate(
+              (w) => w is Container && w.decoration != null,
+            ),
+          );
+          expect(boxes, findsNothing, reason: '$tooltip must stay unframed');
+        }
+        expect(find.byTooltip('Files'), findsOneWidget);
+
+        // Chat state: the frame stays, tinted with the accent.
+        await openChat(tester);
+        expect(find.byTooltip('Terminal'), findsOneWidget);
+        expectFramed(border: palette.accentFor(brightness));
+        expect(
+          frameDecoration().color,
+          isNot(palette.panelElevatedFor(brightness)),
+        );
+
+        await finish(tester, workspace);
+      });
+    }
 
     testWidgets('follows the focused tab on a muxer', (tester) async {
       final session = _ChatSession()

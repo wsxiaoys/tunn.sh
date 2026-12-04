@@ -59,8 +59,7 @@ class TerminalHeader extends StatelessWidget {
     final onToggleChat = this.onToggleChat;
     final chatView = session.isChatView;
     final showChatToggle =
-        onToggleChat != null &&
-        (chatView || session.activeHarness.isNotEmpty);
+        onToggleChat != null && (chatView || session.activeHarness.isNotEmpty);
     final header = Container(
       // Web parity: no vertical padding — the 48px primary row and the 24px
       // meta row carry their own breathing room, so the header stays 72px tall.
@@ -124,18 +123,11 @@ class TerminalHeader extends StatelessWidget {
                     onPressed: onToggleKeyboardCompose,
                   ),
                 if (showChatToggle)
-                  _HeaderButton(
+                  _HeaderViewToggle(
                     key: terminalChatToggleKey,
-                    tooltip: chatView ? 'Terminal' : 'Chat',
-                    icon: chatView
-                        ? Icons.terminal_rounded
-                        : Icons.chat_bubble_outline_rounded,
-                    // The bubble glyph's ink sits high in its em box, so beside
-                    // the box-shaped actions it reads as floating. Nudge the
-                    // chat-state icon down to line its mass up with them; the
-                    // terminal-state glyph is already centred and stays put.
-                    iconOffsetY: chatView ? 0 : 2,
-                    color: foreground,
+                    chatView: chatView,
+                    palette: palette,
+                    brightness: brightness,
                     onPressed: onToggleChat,
                   ),
                 if (onOpenFiles != null)
@@ -561,8 +553,6 @@ class _HeaderButton extends StatelessWidget {
     required this.icon,
     required this.color,
     required this.onPressed,
-    this.iconOffsetY = 0,
-    super.key,
   });
 
   final String tooltip;
@@ -570,26 +560,92 @@ class _HeaderButton extends StatelessWidget {
   final Color color;
   final VoidCallback? onPressed;
 
-  /// Pushes the glyph down by this many pixels; for an icon whose optical mass
-  /// sits above its box centre (the chat bubble), so it can be nudged onto the
-  /// same line as the box-shaped header actions beside it.
-  final double iconOffsetY;
-
   @override
   Widget build(BuildContext context) {
     return IconButton(
       tooltip: tooltip,
       color: color,
       iconSize: 22,
-      icon: Transform.translate(
-        offset: Offset(0, iconOffsetY),
-        child: Icon(icon),
-      ),
+      icon: Icon(icon),
       onPressed: onPressed,
       style: IconButton.styleFrom(
         minimumSize: const Size(40, 40),
         padding: EdgeInsets.zero,
         tapTargetSize: MaterialTapTargetSize.shrinkWrap,
+      ),
+    );
+  }
+}
+
+/// The frame drawn inside the header's Chat / Terminal toggle.
+const terminalChatToggleFrameKey = Key('terminalChatToggleFrame');
+
+/// The header's Chat / Terminal view toggle: a compact outlined button (Ovis's
+/// narrow-screen `LensToggle` `is-outlined` treatment). It keeps the 40x40 tap
+/// target of the [_HeaderButton]s beside it but draws a filled, bordered frame
+/// around the glyph, so the view-mode switch reads apart from the unframed
+/// tool actions (Input line, Files). One icon, so it costs the title no more
+/// width than a plain action.
+class _HeaderViewToggle extends StatelessWidget {
+  const _HeaderViewToggle({
+    required this.chatView,
+    required this.palette,
+    required this.brightness,
+    required this.onPressed,
+    super.key,
+  });
+
+  /// Whether the Chat view is showing; the button then offers the terminal.
+  final bool chatView;
+  final AppPalette palette;
+  final Brightness brightness;
+  final VoidCallback? onPressed;
+
+  @override
+  Widget build(BuildContext context) {
+    final accent = palette.accentFor(brightness);
+    final surface = palette.panelElevatedFor(brightness);
+    // In the Chat view the frame takes a faint accent tint, so the non-default
+    // view is visible at a glance; the terminal state is a neutral surface.
+    final fill = chatView
+        ? Color.alphaBlend(accent.withValues(alpha: 0.14), surface)
+        : surface;
+    // The accent edge is drawn opaque: a translucent one washes out against the
+    // light canvas.
+    final edge = chatView ? accent : palette.borderFor(brightness);
+    return IconButton(
+      tooltip: chatView ? 'Terminal' : 'Chat',
+      color: chatView ? accent : palette.foregroundFor(brightness),
+      iconSize: 18,
+      icon: Container(
+        key: terminalChatToggleFrameKey,
+        width: 32,
+        height: 30,
+        alignment: Alignment.center,
+        decoration: BoxDecoration(
+          color: fill,
+          borderRadius: BorderRadius.circular(8),
+          border: Border.all(color: edge),
+        ),
+        // The bubble glyph's ink sits high in its em box; nudge the chat-state
+        // icon down so its mass is centred in the frame. The terminal glyph is
+        // already centred and stays put.
+        child: Transform.translate(
+          offset: Offset(0, chatView ? 0 : 1),
+          child: Icon(
+            chatView
+                ? Icons.terminal_rounded
+                : Icons.chat_bubble_outline_rounded,
+          ),
+        ),
+      ),
+      onPressed: onPressed,
+      style: IconButton.styleFrom(
+        fixedSize: const Size(40, 40),
+        minimumSize: const Size(40, 40),
+        padding: EdgeInsets.zero,
+        tapTargetSize: MaterialTapTargetSize.shrinkWrap,
+        shape: RoundedRectangleBorder(borderRadius: BorderRadius.circular(10)),
       ),
     );
   }
