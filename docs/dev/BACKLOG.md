@@ -1,7 +1,7 @@
 # BACKLOG — tunn.sh
 
 Status: **unplanned ideas** — no concrete plan, no committed scope.
-Last updated: 2026-11-29
+Last updated: 2026-12-04
 
 This is a scratchpad for directions worth exploring. Nothing here is a
 milestone; when an idea becomes work it moves to a `PLAN-M*.md` with a real
@@ -547,6 +547,57 @@ address is the former: `TUNN_EDGE_ADDR=auto` resolves the host's single ULA
 per-machine setting anyone proposes.
 
 Related: `internal/interedge` `ResolveAddr`.
+
+---
+
+## Server-API muxers (`herdr-core` / `rex`) and self-hosted muxer boundary
+
+Recorded 2026-12-04. tunn.sh stays TUI-first: it owns reach/resume
+(`tunn.sh+<node>`), the attach loop, and node-side agent metadata (`OSC 7501`
+and local harness/transcript resolution), while process persistence and layout
+stay with the host's session manager. Building a self-hosted muxer (panes,
+split layout, terminal emulation/reflow) is out of scope.
+
+Newer runtimes split the server/API from the UI, which separates listing from
+interactive attach:
+
+- **`herdr-core` (`hc`):** Separate runtime from `herdr` TUI (agents/sessions
+  are not shared). Its model is flat (`machine/terminal`, no
+  workspaces/tabs/panes) and status comes from `OSC 7501`. Unlike `rex`, `hc`
+  already ships an interactive PTY attach command (`hc attach <id>`, with
+  `--history` / `--observe`), so a first-cut integration needs no new protocol
+  client — `hc ls --json` + `hc attach` fits the existing `herdrAttach` loop
+  (at the cost of `ctrl+\` detach, per-switch fork, and `hc ls` polling). A
+  later `protoSource` over `hc connect` OpenRPC (`terminal.attach` framed
+  stream + `events.subscribe`, pinned and probed via `hc schema` while `0.x`
+  preview) would remove those forks.
+- **`rex` (Superlogical):** Keeps a `session → window → block` hierarchy, but
+  CLI `rex attach` is print-only (`attachable: false` in
+  `internal/node/muxer.go`). Listing works via CLI (`--json`), while
+  interactive attach requires a `protoSource` speaking its revision-negotiated
+  server API and `data.connect` WebSocket (`rex.data.terminal.v1`) — or
+  upstream adding an interactive CLI attach.
+- **ADE / ACP-first tools** (Paseo, T3 Code, Orca): spawn and own agent threads
+  rather than attachable terminals. If surfaced at all, treat them as read-only
+  list/attention sources (`paseo agent ls`, `t3 thread list`), not muxer
+  providers.
+
+**Boundaries to hold if/when integrating:**
+
+- **`Tab` stays the sole client-visible unit** (one attachable unit: tmux/zellij
+  tab, herdr pane, hc terminal, rex block). Vendor layout trees and split
+  geometries are not mirrored.
+- **Agent conversation/status stays independent of the muxer provider**
+  (node-side `OSC 7501` / protocol status + local transcript resolution);
+  neither `hc` nor `rex` exposes ACP-level structured turns.
+
+Trigger: add `hc` (`hc ls` + `hc attach`) to `muxer.go` when `herdr-core`
+adoption warrants it; introduce a `protoSource` alongside the PTY attach loop
+only if `rex` (without interactive CLI attach) or `hc connect` streaming is
+needed.
+
+Related: `internal/node/muxer.go`, `internal/node/herdr_attach.go`,
+`internal/node/session.go`, `internal/node/state.go`, `internal/node/osc7501.go`.
 
 ---
 
