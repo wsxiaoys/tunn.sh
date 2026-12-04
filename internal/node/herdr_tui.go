@@ -13,10 +13,13 @@ import (
 // its TUI withholds explicit hyperlinks from the outer terminal — so a link an
 // agent prints inside a pane reaches the app as plain text and cannot be
 // tapped. With capture off the TUI passes them through, which is what the app
-// needs; a per-client config keeps that setting on OUR client without touching
-// the user's own ~/.config/herdr/config.toml (see `herdr pane`/unit state in
-// muxer.go for the rest of the integration).
-const herdrTUIProfile = "[ui]\nmouse_capture = false\n"
+// needs; and `onboarding` settles herdr's first-run setup card, which shows
+// whenever the key is missing — i.e. on every client this node spawns, right on
+// top of the pane the person opened the session for. A per-client config keeps
+// both settings on OUR client without touching the user's own
+// ~/.config/herdr/config.toml, which keeps its own choice (see `herdr pane`/unit
+// state in muxer.go for the rest of the integration).
+const herdrTUIProfile = "onboarding = false\n\n[ui]\nmouse_capture = false\n"
 
 // herdrTUIProfilePath is where that config lives: the durable state dir, not
 // the regenerable cache, so a node upgrade does not rewrite it mid-session.

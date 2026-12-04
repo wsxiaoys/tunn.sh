@@ -30,6 +30,12 @@ func TestHerdrTUIEnvProfile(t *testing.T) {
 	if string(b) != herdrTUIProfile {
 		t.Error(fmt.Sprintf("profile = %q, want %q", b, herdrTUIProfile))
 	}
+	if !strings.Contains(string(b), "onboarding = false") {
+		t.Error("profile leaves herdr's first-run card on")
+	}
+	if !strings.Contains(string(b), "mouse_capture = false") {
+		t.Error("profile leaves herdr's mouse capture on")
+	}
 	if !strings.HasPrefix(cfg, "/") {
 		t.Error(fmt.Sprintf("profile path %s is not absolute", cfg))
 	}
