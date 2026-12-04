@@ -289,12 +289,14 @@ func TestOwnKeyAsNode(t *testing.T) {
 func TestAddKeyFromAnotherRoom(t *testing.T) {
 	m, ms := newTestModel(t, 100, 30)
 	other := newKey(t, "")
-	if _, err := ms.Store.CreateRoom(other); err != nil {
+	otherRoom, err := ms.Store.CreateRoom(other)
+	if err != nil {
 		t.Fatal(err)
 	}
 	m = send(m, keyPress("a"), tea.PasteMsg{Content: other}, keyPress("tab"), keyPress("tab"), keyPress("tab"), keyPress("enter"))
-	if m.mode != modeForm || !strings.Contains(m.formErr, "another room") {
-		t.Fatalf("formErr = %q", m.formErr)
+	want := "this key belongs to room " + otherRoom.ID + "; close that room (x) to release it"
+	if m.mode != modeForm || !strings.Contains(m.formErr, want) {
+		t.Fatalf("formErr = %q; want contains %q", m.formErr, want)
 	}
 }
 
@@ -459,7 +461,7 @@ func TestRevokeIsPerTab(t *testing.T) {
 	}
 	// The last device can't be revoked.
 	m = send(m, keyPress("d"), keyPress("y"))
-	if !strings.Contains(m.flash, "last device") {
+	if !strings.Contains(m.flash, "last device") || !strings.Contains(m.flash, "close the room (x)") {
 		t.Errorf("flash = %q", m.flash)
 	}
 }

@@ -642,16 +642,31 @@ func (s *Server) cmdInvite(sess ssh.Session, key string, opts connectOpts) int {
 		}
 	}
 	if err != nil {
-		fmt.Fprint(sess, inviteErrorScript(s.Public, inviteReason(err)))
+		roomID := s.inviteRoomID(err, key)
+		fmt.Fprint(sess, inviteErrorScript(s.Public, inviteReason(err, roomID)))
 		return 0
 	}
 	fmt.Fprint(sess, bootstrapScript(s.Public, s.clients, opts))
 	return 0
 }
 
+// inviteRoomID returns the room the key already belongs to, for the
+// taken-key invite error, or "" when it is unknown. Only meaningful when
+// the claim failed with store.ErrKeyTaken.
+func (s *Server) inviteRoomID(err error, key string) string {
+	if !errors.Is(err, store.ErrKeyTaken) {
+		return ""
+	}
+	room, _, ok, lerr := s.Mesh.Store.Lookup(key)
+	if lerr != nil || !ok {
+		return ""
+	}
+	return room.ID
+}
+
 // inviteReason turns a claim error into the line an invite-error script
 // prints.
-func inviteReason(err error) string {
+func inviteReason(err error, roomID string) string {
 	switch {
 	case errors.Is(err, pair.ErrInvalid):
 		return "this invite code is invalid, expired or already used"
@@ -660,6 +675,9 @@ func inviteReason(err error) string {
 	case errors.Is(err, pair.ErrCanceled):
 		return "the invite dialog was closed"
 	case errors.Is(err, store.ErrKeyTaken):
+		if roomID != "" {
+			return "this machine's key already belongs to room " + roomID + "; close that room in its TUI (x) to release the key"
+		}
 		return "this machine's key already belongs to another room"
 	case errors.Is(err, context.Canceled):
 		return "the connection ended before the invite was decided"

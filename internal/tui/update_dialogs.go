@@ -1,6 +1,7 @@
 package tui
 
 import (
+	"errors"
 	"slices"
 	"strings"
 
@@ -225,7 +226,7 @@ func (m Model) submit() (tea.Model, tea.Cmd) {
 			// this tab's side to the existing key.
 			switch {
 			case room.ID != m.roomID:
-				m.formErr = "this key already belongs to another room"
+				m.formErr = "this key belongs to room " + room.ID + "; close that room (x) to release it"
 				return m, nil
 			case nodeTab && existing.Node:
 				m.formErr = "this key is already node " + existing.Name + " (e to edit)"
@@ -326,6 +327,10 @@ func (m Model) confirmKey(msg tea.KeyPressMsg) (tea.Model, tea.Cmd) {
 	}
 	note, err := m.revoke(mem)
 	if err != nil {
+		if errors.Is(err, store.ErrLastDevice) {
+			m.setFlash("error: cannot remove the room's last device key; close the room (x) to release every key")
+			return m, nil
+		}
 		m.setFlash("error: " + err.Error())
 		return m, nil
 	}
