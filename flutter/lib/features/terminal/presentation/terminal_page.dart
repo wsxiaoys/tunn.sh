@@ -255,7 +255,11 @@ class _TerminalPageState extends State<TerminalPage> {
     return files;
   }
 
-  Future<void> _openUploadFlow(TerminalSessionController session) async {
+  Future<void> _openUploadFlow(
+    TerminalSessionController session, {
+    ValueChanged<String>? onInsert,
+    bool focusTerminalAfter = true,
+  }) async {
     final List<SftpUploadFile>? files;
     try {
       files = await _pickUploadFiles();
@@ -280,10 +284,12 @@ class _TerminalPageState extends State<TerminalPage> {
       context: context,
       controller: controller,
       // Insert without submitting so the user can add text around the paths.
-      onInsert: session.sendText,
+      onInsert: onInsert ?? session.sendText,
     );
     controller.dispose();
-    _focusTerminalIfDirect();
+    if (focusTerminalAfter) {
+      _focusTerminalIfDirect();
+    }
   }
 
   Future<void> _openTabSelector(TerminalSessionController session) async {
@@ -577,6 +583,13 @@ class _TerminalPageState extends State<TerminalPage> {
                                 onOpenLink: widget.onOpenBrowserUrl == null
                                     ? null
                                     : _handleTerminalUrlTap,
+                                onUploadImage: (insert) => unawaited(
+                                  _openUploadFlow(
+                                    activeSession,
+                                    onInsert: insert,
+                                    focusTerminalAfter: false,
+                                  ),
+                                ),
                               ),
                             ),
                         ],

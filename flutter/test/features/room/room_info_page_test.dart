@@ -515,7 +515,7 @@ void main() {
   });
 
   testWidgets(
-    'Run again re-runs the netcheck and resets cards without pinging',
+    'AppBar has no refresh action while per-card netcheck and node ping work',
     (tester) async {
       final controller = await readyController(const [
         RoomNode(name: 'laptop', online: true),
@@ -526,32 +526,41 @@ void main() {
 
       await tester.pumpWidget(page(controller, netcheck: netcheck, ping: ping));
       await tester.pump();
-      await tapPing(tester, 'laptop');
       netcheck.calls.single.complete(_netcheck);
+      await tester.pumpAndSettle();
+
+      // No global refresh button in the AppBar.
+      expect(find.byTooltip('Run again'), findsNothing);
+      expect(
+        find.descendant(
+          of: find.byType(AppBar),
+          matching: find.byIcon(Icons.refresh_rounded),
+        ),
+        findsNothing,
+      );
+
+      // Per-card netcheck reload re-runs only the netcheck.
+      await tester.tap(find.byKey(const ValueKey('room-info-netcheck-reload')));
+      await tester.pump();
+      expect(netcheck.relays, hasLength(2));
+      expect(ping.calls, isEmpty);
+      netcheck.calls[1].complete(_netcheck);
+      await tester.pumpAndSettle();
+
+      // Per-node ping still pings only that node.
+      await tapPing(tester, 'laptop');
+      expect(ping.targets, ['laptop']);
       ping.call('laptop').completer.complete(_result('laptop'));
       await tester.pumpAndSettle();
       expect(
         inCard('laptop', find.text('direct-lan · 0.6ms avg')),
         findsOneWidget,
       );
-
-      await tester.tap(find.byTooltip('Run again'));
-      await tester.pump();
-
-      expect(netcheck.relays, hasLength(2));
-      // No ping was started by the refresh; both cards are idle again.
-      expect(ping.targets, ['laptop']);
-      for (final n in ['laptop', 'nas']) {
-        expect(inCard(n, find.text('Not pinged yet')), findsOneWidget);
-      }
-
-      netcheck.calls[1].complete(_netcheck);
-      await tester.pumpAndSettle();
-      expect(ping.targets, ['laptop']);
+      expect(inCard('nas', find.text('Not pinged yet')), findsOneWidget);
     },
   );
 
-  testWidgets('a superseded attempt never overwrites the newer one', (
+  testWidgets('a superseded netcheck attempt never overwrites the newer one', (
     tester,
   ) async {
     final controller = await readyController(const [
@@ -562,39 +571,19 @@ void main() {
 
     await tester.pumpWidget(page(controller, netcheck: netcheck, ping: ping));
     await tester.pump();
-    await tapPing(tester, 'laptop');
 
-    // Refresh while the first ping is still in flight, then ping again.
-    await tester.tap(find.byTooltip('Run again'));
+    // Reload while the first netcheck is still in flight.
+    await tester.tap(find.byKey(const ValueKey('room-info-netcheck-reload')));
     await tester.pump();
     expect(netcheck.relays, hasLength(2));
-    expect(ping.targets, ['laptop']);
-    expect(inCard('laptop', find.text('Not pinged yet')), findsOneWidget);
 
-    await tapPing(tester, 'laptop');
-    expect(ping.targets, ['laptop', 'laptop']);
-
-    final first = ping.calls[0];
-    final second = ping.calls[1];
-
-    second.completer.complete(_result('laptop', lanMs: 5));
     netcheck.calls[1].complete(_netcheck);
     await tester.pump();
-    expect(
-      inCard('laptop', find.text('direct-lan · 5.2ms avg')),
-      findsOneWidget,
-    );
+    expect(find.text('cone'), findsOneWidget);
 
-    // The stale first run settles late — with a result and a netcheck error —
-    // and both are dropped.
-    first.completer.complete(_result('laptop', lanMs: 99));
+    // The stale first run settles late with an error and is dropped.
     netcheck.calls[0].completeError(StateError('stale'));
     await tester.pumpAndSettle();
-    expect(
-      inCard('laptop', find.text('direct-lan · 5.2ms avg')),
-      findsOneWidget,
-    );
-    expect(find.textContaining('99'), findsNothing);
     expect(find.textContaining('Network check failed'), findsNothing);
     expect(find.text('cone'), findsOneWidget);
   });
@@ -667,7 +656,7 @@ void main() {
 
     // Re-running holds the height, and so does a settled reading whose notes
     // stay behind the warning until it is tapped.
-    await tester.tap(find.byTooltip('Run again'));
+    await tester.tap(find.byKey(const ValueKey('room-info-netcheck-reload')));
     await tester.pump();
     expect(tester.getSize(card), loading);
     netcheck.calls.last.complete(
@@ -849,8 +838,8 @@ void main() {
     );
     expect(find.textContaining('No online nodes'), findsOneWidget);
 
-    // A refresh with still no online nodes stays calm.
-    await tester.tap(find.byTooltip('Run again'));
+    // A reload with still no online nodes stays calm.
+    await tester.tap(find.byKey(const ValueKey('room-info-netcheck-reload')));
     await tester.pump();
     netcheck.calls[1].complete(_netcheck);
     await tester.pumpAndSettle();

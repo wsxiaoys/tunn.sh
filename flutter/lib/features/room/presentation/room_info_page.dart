@@ -28,8 +28,8 @@ const defaultMaxConcurrentPings = 3;
 /// Only the netcheck runs when the page opens. Each online node gets a card
 /// that waits for an explicit Ping: a ping holds a relay session and sprays
 /// UDP for up to ~25s, so opening the page must not fan one out to every node.
-/// The app-bar refresh re-runs the netcheck and resets the node cards without
-/// starting any ping.
+/// Both the local network card and each node card provide their own reload/ping
+/// controls.
 class RoomInfoPage extends StatefulWidget {
   const RoomInfoPage({
     required this.roomController,
@@ -67,8 +67,8 @@ class RoomInfoPage extends StatefulWidget {
 enum _PingPhase { idle, queued, running, done, failed }
 
 /// One node's ping state. [token] identifies the attempt that owns the card:
-/// a probe that settles with a stale token (an earlier run, or an attempt a
-/// per-node retry superseded) is dropped instead of overwriting newer state.
+/// a probe that settles with a stale token (an attempt superseded by a
+/// per-node retry) is dropped instead of overwriting newer state.
 class _NodePing {
   _NodePing(this.node, this.token);
 
@@ -98,7 +98,8 @@ class _RoomInfoPageState extends State<RoomInfoPage> {
   @override
   void initState() {
     super.initState();
-    _refresh();
+    unawaited(_runNetcheck());
+    _initNodes();
   }
 
   @override
@@ -111,13 +112,6 @@ class _RoomInfoPageState extends State<RoomInfoPage> {
   }
 
   RoomController get _controller => widget.roomController;
-
-  /// Runs the netcheck and resets every online node's card to idle. No node
-  /// ping starts here — each one waits for its own Ping tap.
-  void _refresh() {
-    unawaited(_runNetcheck());
-    _resetNodes();
-  }
 
   Future<void> _runNetcheck() async {
     final generation = ++_netcheckGeneration;
@@ -141,16 +135,11 @@ class _RoomInfoPageState extends State<RoomInfoPage> {
     }
   }
 
-  void _resetNodes() {
+  void _initNodes() {
     final online = (_controller.room?.nodes ?? const <RoomNode>[])
         .where((node) => node.online)
         .toList(growable: false);
-    // A reset supersedes everything queued from before; in-flight probes
-    // still count against the cap (they hold real network load) but their
-    // results are dropped because their card is no longer current.
-    _queue.clear();
-    final pings = [for (final node in online) _NodePing(node, ++_tokens)];
-    _setState(() => _pings = pings);
+    _pings = [for (final node in online) _NodePing(node, ++_tokens)];
   }
 
   /// Pings one node (first run or a retry) without touching any other card.
@@ -211,8 +200,7 @@ class _RoomInfoPageState extends State<RoomInfoPage> {
     }
   }
 
-  /// Whether [ping] still belongs to the latest run (a refresh replaces the
-  /// card objects, so an old card is no longer in the list).
+  /// Whether [ping] still belongs to the active node cards.
   bool _isCurrent(_NodePing ping) => _pings.contains(ping);
 
   /// `setState` that is a no-op once the page is gone, so a probe that settles
@@ -225,16 +213,7 @@ class _RoomInfoPageState extends State<RoomInfoPage> {
   @override
   Widget build(BuildContext context) {
     return Scaffold(
-      appBar: AppBar(
-        title: const Text('Room info'),
-        actions: [
-          IconButton(
-            tooltip: 'Run again',
-            onPressed: _refresh,
-            icon: const Icon(Icons.refresh_rounded),
-          ),
-        ],
-      ),
+      appBar: AppBar(title: const Text('Room info')),
       body: TunnBackdrop(
         palette: widget.palette,
         child: SafeArea(
