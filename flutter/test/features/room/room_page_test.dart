@@ -812,5 +812,88 @@ void main() {
         expect(find.byType(TunnStatusPill), findsNWidgets(4));
       },
     );
+
+    testWidgets(
+      'leads agent rows with workspace label and moves tab label into subtitle',
+      (tester) async {
+        tester.view.physicalSize = const Size(800, 1400);
+        tester.view.devicePixelRatio = 1.0;
+        addTearDown(tester.view.reset);
+
+        final controller = await readyController(const [
+          RoomNode(
+            name: 'laptop',
+            online: true,
+            agents: [
+              RoomAgent(
+                tab: 'w1:p0',
+                title: '1',
+                workspaceLabel: 'backend',
+                harness: 'claude',
+                status: AgentStatus(state: AgentState.working),
+              ),
+              RoomAgent(
+                tab: 'w2:p0',
+                title: 'webapp',
+                workspaceLabel: 'webapp',
+                harness: 'codex',
+                status: AgentStatus(state: AgentState.working),
+              ),
+            ],
+          ),
+          RoomNode(
+            name: 'gpu',
+            online: true,
+            agents: [
+              RoomAgent(
+                tab: 't-plain',
+                title: 'fix-tests',
+                harness: 'claude',
+                status: AgentStatus(state: AgentState.working),
+              ),
+            ],
+          ),
+        ]);
+
+        await tester.pumpWidget(wrap(controller));
+        await tester.pumpAndSettle();
+
+        final numberedRow = find.byKey(
+          const ValueKey('room-agent-row:laptop:w1:p0'),
+        );
+        expect(
+          find.descendant(of: numberedRow, matching: find.text('backend')),
+          findsOneWidget,
+        );
+        expect(
+          find.descendant(of: numberedRow, matching: find.text('laptop · 1')),
+          findsOneWidget,
+        );
+
+        final sameLabelRow = find.byKey(
+          const ValueKey('room-agent-row:laptop:w2:p0'),
+        );
+        expect(
+          find.descendant(of: sameLabelRow, matching: find.text('webapp')),
+          findsOneWidget,
+        );
+        expect(
+          find.descendant(of: sameLabelRow, matching: find.text('laptop')),
+          findsOneWidget,
+        );
+
+        final noWorkspaceRow = find.byKey(
+          const ValueKey('room-agent-row:gpu:t-plain'),
+        );
+        expect(
+          find.descendant(of: noWorkspaceRow, matching: find.text('fix-tests')),
+          findsOneWidget,
+        );
+        expect(
+          find.descendant(of: noWorkspaceRow, matching: find.text('gpu')),
+          findsOneWidget,
+        );
+      },
+    );
   });
 }
