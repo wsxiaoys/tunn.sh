@@ -490,16 +490,7 @@ func (s *innerServer) serveConn(c net.Conn) {
 		return
 	}
 	defer s.untrackConn(sc)
-	cs := &connState{}
-	// Track the resume transport so a herdr session releases its pane's
-	// exclusive terminal while the client is detached (a detached session has
-	// no viewer, so it must not keep the terminal claimed) and re-attaches when
-	// the client returns; see transportState / herdrAttachLoop.
-	ts := newTransportState()
-	if vc, ok := c.(*resume.VirtualConn); ok {
-		vc.OnTransport(ts.set)
-	}
-	// Bind the resumed session (if this conn is one) to the caller's key
+	cs := &connState{} // Bind the resumed session (if this conn is one) to the caller's key
 	// fingerprint, so setKeys can revoke it — active or detached — when the
 	// key is removed. A bare (non-resume) conn has no VirtualConn to bind.
 	s.bindSSHResumeOwner(c, sc)
@@ -511,7 +502,7 @@ func (s *innerServer) serveConn(c net.Conn) {
 			if err != nil {
 				continue
 			}
-			go newSession(s, sc, ch, cs, ts).serve(creqs)
+			go newSession(s, sc, ch, cs).serve(creqs)
 		case "direct-tcpip":
 			go s.forward(nc, cs)
 		default:

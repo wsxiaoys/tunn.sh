@@ -20,10 +20,10 @@ type term struct {
 	pid    int
 	shell  string
 	status *oscSniffer
-	// unit is the herdr attach unit (a pane's terminal_id) this terminal is
-	// bound to, "" for any other muxer. herdr's tab query reports it as the
-	// active unit, so ctrl / conversation target what the client selected
-	// rather than herdr's own focused pane.
+	// unit is the unit a client picked (a pane id) for a herdr session: the
+	// state marks THAT unit active instead of herdr's own focused pane, so the
+	// app's tab strip — and the Chat view that follows it — move with the pick.
+	// "" means no pick yet, and herdr's own focused pane leads.
 	unit string
 }
 

@@ -68,25 +68,16 @@ type session struct {
 	// apart from mu, which must not be held across the stateTimeout call.
 	ptmxMu sync.RWMutex
 
-	// A herdr session does not run the herdr TUI: its attach loop runs `herdr
-	// terminal attach` for one unit (a pane), kept in herdrUnit and restarted
-	// on a fresh pty whenever the client picks another (see herdrAttach).
+	// herdrUnit is the unit a client picked (a pane id) for a herdr session.
+	// The state reports it as the active unit instead of herdr's own focused
+	// pane, so the app's tab strip — and the Chat view that follows it — move
+	// with the pick rather than snapping back to whichever pane herdr itself
+	// has focused. Empty means no pick yet. Guarded by mu.
 	herdrUnit string
-	att       *herdrAttach
-	// herdrBusy counts the tab actions resolving for this session. The attach
-	// loop waits for the replacement unit a close will set while one is in
-	// flight, so a pane-level close cannot end the session (see herdrAttach).
-	herdrBusy int
-
-	// ts tracks the owning connection's resume transport, so the herdr attach
-	// loop releases the pane's exclusive terminal while the session is detached
-	// (no viewer) and re-attaches once it is back. Nil for a non-resume
-	// connection, which never detaches.
-	ts *transportState
 }
 
-func newSession(s *innerServer, sc *ssh.ServerConn, ch ssh.Channel, cs *connState, ts *transportState) *session {
-	return &session{srv: s, sc: sc, ch: ch, cs: cs, ts: ts, done: make(chan struct{}), status: newOscSniffer(), att: newHerdrAttach()}
+func newSession(s *innerServer, sc *ssh.ServerConn, ch ssh.Channel, cs *connState) *session {
+	return &session{srv: s, sc: sc, ch: ch, cs: cs, done: make(chan struct{}), status: newOscSniffer()}
 }
 
 func (s *session) serve(reqs <-chan *ssh.Request) {
@@ -320,11 +311,6 @@ func (s *session) launch() {
 			s.cs.setShell(s) // this login answers the connection's cwd queries
 		}
 		switch {
-		case hasPty && programName(s.srv.shell) == "herdr":
-			// A herdr session attaches one pane directly instead of the TUI,
-			// so the pane's own bytes (OSC 8 hyperlinks included) reach the
-			// client; see runHerdr.
-			go s.runHerdr()
 		case hasPty && s.srv.shell != "":
 			go s.run(customShell(s.srv.shell))
 		default:
@@ -388,6 +374,11 @@ func (s *session) run(cmd *exec.Cmd) {
 	agentSock := s.agentSock
 	cmd.Env = buildEnv(s.env, p, agentSock, s.sc)
 	s.mu.Unlock()
+	// A herdr session runs the herdr TUI, and gets a config file of its
+	// own so that TUI passes explicit hyperlinks through to the client.
+	if programName(s.srv.shell) == "herdr" {
+		cmd.Env = append(cmd.Env, herdrTUIEnv()...)
+	}
 	if home, err := os.UserHomeDir(); err == nil {
 		cmd.Dir = home
 	}
@@ -509,15 +500,28 @@ func (s *session) state() TermState {
 }
 
 // tabAction drives the tab action on this session's muxer, or fails when
-// there is none. Like state, it holds ptmxMu across the muxer query. A herdr
-// session drives units instead: select and new re-attach the pty child.
+// there is none. Like state, it holds ptmxMu across the muxer query.
 func (s *session) tabAction(action, id, workspace, harness string) error {
 	s.ptmxMu.RLock()
 	defer s.ptmxMu.RUnlock()
 	ctx, cancel := context.WithTimeout(context.Background(), stateTimeout)
 	defer cancel()
-	if s.herdrSession() {
-		return s.herdrTabAction(ctx, action, id, workspace, harness)
+	// A herdr session runs the TUI, which exposes no per-pane focus verb: the
+	// client's pick is remembered here and reported as the active unit, so the
+	// app's tabs (and the Chat view keyed to them) move with the pick instead
+	// of following herdr's own focus. A new or closed pane drops the pick and
+	// lets herdr's focus lead again.
+	if programName(s.srv.shell) == "herdr" {
+		switch {
+		case action == "select" && id != "" && herdrUnitTab(ctx, id) != "":
+			s.mu.Lock()
+			s.herdrUnit = id
+			s.mu.Unlock()
+		case action == "new" || action == "close":
+			s.mu.Lock()
+			s.herdrUnit = ""
+			s.mu.Unlock()
+		}
 	}
 	return muxerTabAction(ctx, s.term(), action, id, workspace, harness)
 }

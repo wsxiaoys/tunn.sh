@@ -558,6 +558,36 @@ func (p rawPaneStatus) procID() int {
 	return p.PanePID
 }
 
+// herdrPickInFocus keeps a client's remembered pick honest. The client can only
+// move herdr's tab focus, so a pick is trusted while it names a pane of the tab
+// herdr itself has focused — the pick then disambiguates which pane of that tab
+// leads. Once herdr's own focus moves to another tab (the person driving the TUI
+// with its own keys), the remembered pick is stale and herdr's focus leads.
+func herdrPickInFocus(panes []rawPaneStatus, pick string) string {
+	if pick == "" {
+		return ""
+	}
+	focusedTab := ""
+	for _, p := range panes {
+		if p.Focused {
+			focusedTab = p.TabID
+			break
+		}
+	}
+	if focusedTab == "" {
+		return ""
+	}
+	for _, p := range panes {
+		if firstNonEmpty(p.PaneID, p.TerminalID) == pick {
+			if p.TabID == focusedTab {
+				return pick
+			}
+			return ""
+		}
+	}
+	return ""
+}
+
 // herdrTabs lists herdr's attach units — one per pane — and the folder the
 // selected unit is in. A herdr unit is a pane, not a tab: `herdr terminal
 // attach` binds one terminal, so a split tab is two units. herdr's tabs
@@ -582,17 +612,16 @@ func herdrTabs(ctx context.Context, t term) ([]Tab, string) {
 	if pout, perr := runContext(ctx, "herdr", "pane", "list"); perr == nil {
 		panes = herdrPanesParse(pout)
 	}
-	units := herdrUnitsBuild(tabs, panes, t.unit)
+	units := herdrUnitsBuild(tabs, panes, herdrPickInFocus(panes, t.unit))
 	if c := activeUnitCwd(units); c != "" {
 		cwd = c
 	}
 	return units, cwd
 }
 
-// herdrUnitsBuild flattens herdr's tabs and panes into attach units, one per
+// herdrUnitsBuild flattens herdr's tabs and panes into units, one per
 // pane, ordered by (workspace, tab, pane). A unit's id is the pane's pane_id —
-// the handle a client echoes back; the node resolves it to the terminal_id
-// `herdr terminal attach` takes (herdrAttachTarget). A tab the pane listing
+// the handle a client echoes back. A tab the pane listing
 // omits contributes one unit derived from the tab itself, so a partial listing
 // still yields a unit.
 func herdrUnitsBuild(tabs []Tab, panes []rawPaneStatus, selected string) []Tab {
@@ -1123,7 +1152,141 @@ func herdrSelectTab(ctx context.Context, _ term, id string) error {
 	if tab == "" {
 		tab = id
 	}
-	return runMuxer(ctx, "herdr", "tab", "focus", tab)
+	if err := runMuxer(ctx, "herdr", "tab", "focus", tab); err != nil {
+		return err
+	}
+	// herdr's CLI focuses a tab but cannot address a pane inside it, while a
+	// client picks a unit — one pane. Walk the focused tab's pane focus to the
+	// picked one, or a pick inside the tab herdr already has focused would
+	// leave the client rendering that tab's old pane.
+	if pane := herdrUnitPaneID(ctx, id); pane != "" {
+		herdrFocusPane(ctx, pane)
+	}
+	return nil
+}
+
+// herdrFocusWalkMax bounds a walk to the picked pane: a split tree is finite
+// and shallow, so a handful of directional steps always suffices.
+const herdrFocusWalkMax = 8
+
+// herdrFocusPane moves the focused tab's pane focus to pane, one directional
+// step at a time — the only move herdr's CLI offers inside a tab. Each step
+// takes the axis with the larger gap between the two rectangles, which is the
+// axis a split moves along. A pane the layout no longer lists, a step that
+// changes nothing, or an unreadable answer ends the walk: the tab itself is
+// focused by then, which is what a pick got before this walk existed.
+func herdrFocusPane(ctx context.Context, pane string) {
+	layout, ok := herdrLayoutOf(ctx, pane)
+	if !ok {
+		return
+	}
+	for i := 0; i < herdrFocusWalkMax; i++ {
+		if layout.FocusedPaneID == "" || layout.FocusedPaneID == pane {
+			return
+		}
+		from, okFrom := layout.rectOf(layout.FocusedPaneID)
+		to, okTo := layout.rectOf(pane)
+		if !okFrom || !okTo {
+			return
+		}
+		dir := herdrFocusDirection(from, to)
+		if dir == "" {
+			return
+		}
+		next, moved, ok := herdrFocusStep(ctx, layout.FocusedPaneID, dir)
+		if !ok || !moved {
+			return
+		}
+		layout = next
+	}
+}
+
+// herdrLayout is `herdr pane layout`'s answer: the focused pane of one tab and
+// every pane's rectangle within that tab's area.
+type herdrLayout struct {
+	FocusedPaneID string `json:"focused_pane_id"`
+	Panes         []struct {
+		PaneID string    `json:"pane_id"`
+		Rect   herdrRect `json:"rect"`
+	} `json:"panes"`
+}
+
+// herdrRect is one pane's rectangle in the layout, in cells.
+type herdrRect struct {
+	X int `json:"x"`
+	Y int `json:"y"`
+	W int `json:"width"`
+	H int `json:"height"`
+}
+
+// rectOf is the rectangle of one pane, false when the layout does not list it.
+func (l herdrLayout) rectOf(paneID string) (herdrRect, bool) {
+	for _, p := range l.Panes {
+		if p.PaneID == paneID {
+			return p.Rect, true
+		}
+	}
+	return herdrRect{}, false
+}
+
+// herdrLayoutOf reads the layout of the tab holding pane.
+func herdrLayoutOf(ctx context.Context, pane string) (herdrLayout, bool) {
+	out, err := runContext(ctx, "herdr", "pane", "layout", "--pane", pane)
+	if err != nil {
+		return herdrLayout{}, false
+	}
+	var got struct {
+		Result struct {
+			Layout herdrLayout `json:"layout"`
+		} `json:"result"`
+	}
+	if json.Unmarshal(out, &got) != nil {
+		return herdrLayout{}, false
+	}
+	return got.Result.Layout, true
+}
+
+// herdrFocusStep focuses the neighbour of pane in direction and returns the
+// layout herdr reports afterwards, so the walk needs no second read.
+func herdrFocusStep(ctx context.Context, pane, direction string) (herdrLayout, bool, bool) {
+	out, err := runContext(ctx, "herdr", "pane", "focus", "--pane", pane, "--direction", direction)
+	if err != nil {
+		return herdrLayout{}, false, false
+	}
+	var got struct {
+		Result struct {
+			Focus struct {
+				Changed bool        `json:"changed"`
+				Layout  herdrLayout `json:"layout"`
+			} `json:"focus"`
+		} `json:"result"`
+	}
+	if json.Unmarshal(out, &got) != nil {
+		return herdrLayout{}, false, false
+	}
+	if !got.Result.Focus.Changed || got.Result.Focus.Layout.FocusedPaneID == "" {
+		return herdrLayout{}, false, true
+	}
+	return got.Result.Focus.Layout, true, true
+}
+
+// herdrFocusDirection names the step that closes the larger gap between two
+// rectangles, or "" when neither axis separates them.
+func herdrFocusDirection(from, to herdrRect) string {
+	right := to.X - (from.X + from.W)
+	left := from.X - (to.X + to.W)
+	down := to.Y - (from.Y + from.H)
+	up := from.Y - (to.Y + to.H)
+	gap, dir := -1, ""
+	for _, c := range []struct {
+		gap int
+		dir string
+	}{{right, "right"}, {left, "left"}, {down, "down"}, {up, "up"}} {
+		if c.gap > gap {
+			gap, dir = c.gap, c.dir
+		}
+	}
+	return dir
 }
 
 // herdrNewTab creates a tab and focuses it, in the given workspace when one is
@@ -1193,31 +1356,6 @@ func herdrCloseTab(ctx context.Context, _ term, id string) error {
 
 // ── herdr units: attach handles ─────────────────────────────────────────────
 
-// herdrTerminalAttachDiagnostic is the sentence herdr prints (to the attached
-// terminal, with a non-zero exit) when a terminal is already claimed.
-const herdrTerminalAttachDiagnostic = "already has an attached client"
-
-// herdrAttachArgv is `herdr terminal attach`'s argv: the terminal id, then
-// --takeover when the attach is forced (the flag goes after the id).
-func herdrAttachArgv(unit string, takeover bool) []string {
-	args := []string{"terminal", "attach", unit}
-	if takeover {
-		args = append(args, "--takeover")
-	}
-	return args
-}
-
-// herdrHasTerminalAttach reports whether the installed herdr has the
-// `terminal attach` verb. An older herdr has no `terminal` command at all, so
-// the probe fails and the session refuses rather than falling back to the TUI.
-func herdrHasTerminalAttach(ctx context.Context) bool {
-	out, err := runContext(ctx, "herdr", "terminal", "attach", "--help")
-	if err != nil {
-		return false
-	}
-	return strings.Contains(strings.ToLower(string(out)), "attach")
-}
-
 // herdrPanes lists herdr's panes once, for the unit lookups below.
 func herdrPanes(ctx context.Context) []rawPaneStatus {
 	out, err := runContext(ctx, "herdr", "pane", "list")
@@ -1232,49 +1370,6 @@ func herdrPanes(ctx context.Context) []rawPaneStatus {
 // terminal id `herdr terminal attach` takes (herdrUnitAttachTarget).
 func herdrUnitID(p rawPaneStatus) string {
 	return firstNonEmpty(p.PaneID, p.TerminalID)
-}
-
-// herdrUnitAttachTarget is the terminal id `herdr terminal attach` takes for
-// one pane record: its terminal id, else its pane id.
-func herdrUnitAttachTarget(p rawPaneStatus) string {
-	return firstNonEmpty(p.TerminalID, p.PaneID)
-}
-
-// herdrAttachTarget is the terminal id to attach for a client-visible unit id
-// (a pane id), "" when the unit is unknown.
-func herdrAttachTarget(ctx context.Context, unit string) string {
-	for _, p := range herdrPanes(ctx) {
-		if herdrUnitID(p) == unit {
-			return herdrUnitAttachTarget(p)
-		}
-	}
-	return ""
-}
-
-// herdrAttachTargetFor resolves the terminal id to attach for a client-visible
-// unit id, bounded so a wedged herdr cannot hang the attach loop. An id herdr
-// no longer lists is passed through as-is, so a stale selection still fails
-// visibly rather than attaching elsewhere.
-func herdrAttachTargetFor(unit string) string {
-	ctx, cancel := context.WithTimeout(context.Background(), stateTimeout)
-	defer cancel()
-	if target := herdrAttachTarget(ctx, unit); target != "" {
-		return target
-	}
-	return unit
-}
-
-// herdrFocusedUnit is the client-visible id (a pane id) of herdr's focused
-// pane, "" when none.
-func herdrFocusedUnit(ctx context.Context) string {
-	for _, p := range herdrPanes(ctx) {
-		if p.Focused {
-			if id := herdrUnitID(p); id != "" {
-				return id
-			}
-		}
-	}
-	return ""
 }
 
 // herdrUnitTab is the tab a unit belongs to, "" when the unit is unknown.
