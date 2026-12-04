@@ -1,29 +1,38 @@
+import 'dart:async';
+
 import 'package:conduit/core/presentation/tunn_brand.dart';
 import 'package:conduit/core/theme/app_palette.dart';
 import 'package:conduit/core/theme/app_theme.dart';
 import 'package:conduit/core/theme/terminal_appearance.dart';
 import 'package:conduit/core/theme/theme_controller.dart';
+import 'package:conduit/features/alerts/domain/alert_prefs.dart';
+import 'package:conduit/features/alerts/presentation/push_controller.dart';
 import 'package:flutter/material.dart';
 import 'package:flutter/services.dart';
 
 Future<void> showThemeSheet({
   required BuildContext context,
   required ThemeController controller,
+  PushController? pushController,
 }) {
   return showModalBottomSheet<void>(
     context: context,
     isScrollControlled: true,
     builder: (context) => AnnotatedRegion<SystemUiOverlayStyle>(
       value: AppTheme.systemUiOverlayStyle(Theme.of(context).brightness),
-      child: _ThemeSheet(controller: controller),
+      child: _ThemeSheet(
+        controller: controller,
+        pushController: pushController,
+      ),
     ),
   );
 }
 
 class _ThemeSheet extends StatelessWidget {
-  const _ThemeSheet({required this.controller});
+  const _ThemeSheet({required this.controller, this.pushController});
 
   final ThemeController controller;
+  final PushController? pushController;
 
   @override
   Widget build(BuildContext context) {
@@ -68,6 +77,12 @@ class _ThemeSheet extends StatelessWidget {
                   const TunnSectionLabel('Terminal'),
                   const SizedBox(height: 10),
                   _TerminalAppearanceControls(controller: controller),
+                  if (pushController != null) ...[
+                    const SizedBox(height: 22),
+                    const TunnSectionLabel('Offline push alerts'),
+                    const SizedBox(height: 10),
+                    _PushAlertsControls(controller: pushController!),
+                  ],
                   const SizedBox(height: 22),
                   const TunnSectionLabel('Palette'),
                   const SizedBox(height: 10),
@@ -1167,6 +1182,98 @@ class _Swatch extends StatelessWidget {
         color: color,
         borderRadius: BorderRadius.circular(4),
       ),
+    );
+  }
+}
+
+class _PushAlertsControls extends StatelessWidget {
+  const _PushAlertsControls({required this.controller});
+
+  final PushController controller;
+
+  @override
+  Widget build(BuildContext context) {
+    final theme = Theme.of(context);
+    final colorScheme = theme.colorScheme;
+    return ListenableBuilder(
+      listenable: controller,
+      builder: (context, _) {
+        final prefs = controller.prefs;
+        return Container(
+          decoration: BoxDecoration(
+            color: colorScheme.surfaceContainerHigh,
+            borderRadius: BorderRadius.circular(14),
+            border: Border.all(
+              color: colorScheme.outlineVariant.withValues(alpha: 0.7),
+            ),
+          ),
+          child: Column(
+            crossAxisAlignment: CrossAxisAlignment.stretch,
+            children: [
+              SwitchListTile(
+                title: const Text('Push alerts when backgrounded'),
+                subtitle: Text(
+                  'Encrypted end-to-end with this device key',
+                  style: theme.textTheme.bodySmall?.copyWith(
+                    color: colorScheme.onSurfaceVariant,
+                  ),
+                ),
+                value: controller.enabled,
+                onChanged: (value) => unawaited(controller.setEnabled(value)),
+              ),
+              if (controller.enabled) ...[
+                const Divider(height: 1),
+                SwitchListTile(
+                  title: const Text('Permission prompts'),
+                  value: prefs.permission,
+                  onChanged: (value) => unawaited(
+                    controller.updatePrefs(prefs.copyWith(permission: value)),
+                  ),
+                ),
+                SwitchListTile(
+                  title: const Text('Agent waiting for input'),
+                  value: prefs.input,
+                  onChanged: (value) => unawaited(
+                    controller.updatePrefs(prefs.copyWith(input: value)),
+                  ),
+                ),
+                SwitchListTile(
+                  title: const Text('Errors'),
+                  value: prefs.error,
+                  onChanged: (value) => unawaited(
+                    controller.updatePrefs(prefs.copyWith(error: value)),
+                  ),
+                ),
+                Padding(
+                  padding: const EdgeInsets.fromLTRB(16, 4, 16, 14),
+                  child: Column(
+                    crossAxisAlignment: CrossAxisAlignment.stretch,
+                    children: [
+                      Text('When a turn finishes', style: theme.textTheme.bodyMedium),
+                      const SizedBox(height: 8),
+                      SegmentedButton<DoneAlertMode>(
+                        segments: [
+                          for (final mode in DoneAlertMode.values)
+                            ButtonSegment(
+                              value: mode,
+                              label: Text(mode.label),
+                            ),
+                        ],
+                        selected: {prefs.done},
+                        onSelectionChanged: (selection) => unawaited(
+                          controller.updatePrefs(
+                            prefs.copyWith(done: selection.single),
+                          ),
+                        ),
+                      ),
+                    ],
+                  ),
+                ),
+              ],
+            ],
+          ),
+        );
+      },
     );
   }
 }

@@ -17,6 +17,7 @@ import (
 	"strings"
 	"syscall"
 
+	"tunn.sh/internal/apns"
 	"tunn.sh/internal/mesh"
 	"tunn.sh/internal/server"
 )
@@ -125,6 +126,7 @@ func main() {
 		EdgeRegion:  *edgeRegion,
 		SessionRate: *sessionRate,
 		STUNAddr:    *stunAddr,
+		APNS:        apns.ConfigFromEnv(),
 	})
 	if err != nil {
 		log.Fatalf("startup: %v", err)
@@ -158,6 +160,7 @@ func main() {
 	if srv.StunAddr != "" {
 		log.Printf("  stun: %s", srv.StunAddr)
 	}
+	log.Printf("  apns: %s", srv.APNSDesc)
 	if srv.Web != nil {
 		log.Printf("  relay: %s (page %s, relay %s)", *webAddr, *appURL, *relayURL)
 		go func() {

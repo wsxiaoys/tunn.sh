@@ -9,6 +9,8 @@ import (
 	"sync"
 
 	"golang.org/x/crypto/ssh"
+
+	"tunn.sh/internal/webproto"
 )
 
 // connState is one inner SSH connection's shared state. It names the
@@ -16,6 +18,10 @@ import (
 // same connection can report that shell's state and drive its muxer's tabs.
 // At most one login is tracked: a second shell replaces the first.
 type connState struct {
+	srv          *innerServer
+	callerFP     string
+	callerX25519 [32]byte
+
 	mu    sync.Mutex
 	shell *session
 }
@@ -95,15 +101,20 @@ func (c *connState) serveCtrl(ch ssh.Channel) {
 			continue
 		}
 		var req struct {
-			Op        string `json:"op"`
-			Action    string `json:"action"`
-			ID        string `json:"id"`
-			Workspace string `json:"workspace"`
-			Harness   string `json:"harness"`
-			TabID     string `json:"tab_id"`
-			Cursor    string `json:"cursor"`
-			SessionID string `json:"session_id"`
-			Text      string `json:"text"`
+			Op        string              `json:"op"`
+			Action    string              `json:"action"`
+			ID        string              `json:"id"`
+			Workspace string              `json:"workspace"`
+			Harness   string              `json:"harness"`
+			TabID     string              `json:"tab_id"`
+			Cursor    string              `json:"cursor"`
+			SessionID string              `json:"session_id"`
+			Text      string              `json:"text"`
+			Device    string              `json:"device"`
+			Token     string              `json:"token"`
+			Prefs     webproto.AlertPrefs `json:"prefs"`
+			Watching  *string             `json:"watching"`
+			Visible   bool                `json:"visible"`
 		}
 		if err := json.Unmarshal(line, &req); err != nil {
 			if !writeCtrl(ch, map[string]string{"error": "bad request"}) {
@@ -139,6 +150,35 @@ func (c *connState) serveCtrl(ch ssh.Channel) {
 			})
 			cancel()
 			if !writeCtrl(ch, resp) {
+				return
+			}
+		case "push":
+			if c.srv == nil || c.srv.push == nil {
+				if !writeCtrl(ch, map[string]string{"error": "push unavailable"}) {
+					return
+				}
+				continue
+			}
+			if err := c.srv.push.register(c.callerFP, req.Device, c.callerX25519, webproto.PushRegister{
+				Token: req.Token,
+				Prefs: req.Prefs,
+			}); err != nil {
+				if !writeCtrl(ch, map[string]string{"error": err.Error()}) {
+					return
+				}
+				continue
+			}
+			if !writeCtrl(ch, map[string]bool{"ok": true}) {
+				return
+			}
+		case "heartbeat":
+			if c.srv != nil && c.srv.push != nil {
+				c.srv.push.heartbeat(c.callerFP, webproto.WatchingHeartbeat{
+					Watching: req.Watching,
+					Visible:  req.Visible,
+				})
+			}
+			if !writeCtrl(ch, map[string]bool{"ok": true}) {
 				return
 			}
 		default:

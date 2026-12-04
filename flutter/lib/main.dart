@@ -2,8 +2,12 @@ import 'dart:async';
 
 import 'package:conduit/core/storage/local_kv_store.dart';
 import 'package:conduit/core/theme/app_theme.dart';
+import 'package:conduit/core/theme/terminal_appearance.dart';
 import 'package:conduit/core/theme/theme_controller.dart';
 import 'package:conduit/core/theme/theme_preferences_repository.dart';
+import 'package:conduit/features/alerts/data/alert_prefs_repository.dart';
+import 'package:conduit/features/alerts/data/method_channel_push_token_source.dart';
+import 'package:conduit/features/alerts/presentation/push_controller.dart';
 import 'package:conduit/features/app_lock/data/local_app_authenticator.dart';
 import 'package:conduit/features/app_lock/presentation/app_lock_controller.dart';
 import 'package:conduit/features/app_lock/presentation/lock_page.dart';
@@ -68,9 +72,16 @@ void main() {
   final terminalRepository = DartSshTerminalRepository(
     resolveBastionHost: resolveBastionHost,
   );
+  final pushController = PushController(
+    tokenSource: MethodChannelPushTokenSource(),
+    repository: AlertPrefsRepository(kvStore),
+    identityProvider: () => roomController.identity,
+  );
   final workspaceController = TerminalWorkspaceController(
     terminalRepository,
     ConnectivityPlusNetwork(),
+    DefaultView.chat,
+    pushController,
   );
   final sftpRepository = DartSshSftpRepository(
     resolveBastionHost: resolveBastionHost,
@@ -96,6 +107,7 @@ void main() {
   final dialLibrary = TunnDialLibrary.tryLoad();
 
   unawaited(themeController.load());
+  unawaited(pushController.init());
   // Load the TeX math font and prime the Mermaid registry off the UI thread,
   // so the first reply with math or a diagram does not render cold.
   unawaited(MarkdownBuiltInRenderers.warmUp());
@@ -110,6 +122,7 @@ void main() {
       sftpRepository: sftpRepository,
       uploadManifestRepository: uploadManifestRepository,
       browserStorage: browserStorage,
+      pushController: pushController,
       socksProxy: socksProxy,
       dialLibrary: dialLibrary,
     ),
@@ -126,6 +139,7 @@ class TunnApp extends StatefulWidget {
     required this.sftpRepository,
     required this.uploadManifestRepository,
     required this.browserStorage,
+    this.pushController,
     this.socksProxy,
     this.dialLibrary,
     super.key,
@@ -141,6 +155,10 @@ class TunnApp extends StatefulWidget {
 
   /// The Browser's bookmark / recent-URL persistence.
   final BrowserStorageRepository browserStorage;
+
+  /// Offline push controller (APNs token registration, alert prefs, and
+  /// deep-links). Null in tests that do not exercise push.
+  final PushController? pushController;
 
   /// The room's SOCKS5 proxy for the standalone Browser, or null when the
   /// embedded engine is absent.
@@ -247,6 +265,7 @@ class _TunnAppState extends State<TunnApp> with WidgetsBindingObserver {
                 sftpRepository: widget.sftpRepository,
                 uploadManifestRepository: widget.uploadManifestRepository,
                 browserStorage: widget.browserStorage,
+                pushController: widget.pushController,
                 socksProxy: widget.socksProxy,
                 dialLibrary: widget.dialLibrary,
               );

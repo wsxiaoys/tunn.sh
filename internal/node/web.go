@@ -131,7 +131,7 @@ func (w *webSession) serveMuxStream(st net.Conn) {
 	if err != nil {
 		return
 	}
-	ws := &webStream{srv: w.srv, fc: fc, end: func() { _ = st.Close() }}
+	ws := &webStream{srv: w.srv, peer: w.peer, fc: fc, end: func() { _ = st.Close() }}
 	defer ws.close()
 	ws.serve(typ, p)
 }
@@ -142,6 +142,7 @@ func (w *webSession) serveMuxStream(st net.Conn) {
 // session) takes down only its own process group.
 type webStream struct {
 	srv  *innerServer
+	peer [32]byte
 	fc   frameConn
 	end  func() // ends just this stream's transport
 	once sync.Once
@@ -208,6 +209,11 @@ func (w *webStream) run(size webproto.Size) {
 	// from here on. sniff taps the PTY output for a plain shell's OSC 7501
 	// agent status, without altering the bytes sent to the browser.
 	sniff := newOscSniffer()
+	if w.srv != nil && w.srv.push != nil && muxerByShell(w.srv.shell) == nil {
+		sniff.onChange = func(st *AgentStatus) {
+			w.srv.push.observeStatus("", "", st)
+		}
+	}
 	trm := term{ptmx: ptmx, pid: pid, shell: w.srv.shell, status: sniff}
 
 	// PTY → browser.
@@ -274,6 +280,20 @@ func (w *webStream) run(size webproto.Size) {
 						_ = w.fc.WriteFrame(webproto.FrameState, b)
 					}
 				}(p)
+			case webproto.FramePush:
+				if w.srv != nil && w.srv.push != nil {
+					var reg webproto.PushRegister
+					if json.Unmarshal(p, &reg) == nil {
+						_ = w.srv.push.registerByX25519(w.peer, reg)
+					}
+				}
+			case webproto.FrameHeartbeat:
+				if w.srv != nil && w.srv.push != nil {
+					var hb webproto.WatchingHeartbeat
+					if json.Unmarshal(p, &hb) == nil {
+						w.srv.push.heartbeatByX25519(w.peer, hb)
+					}
+				}
 			}
 		}
 	}()

@@ -1,6 +1,7 @@
 import 'dart:async';
 import 'dart:convert';
 
+import 'package:conduit/features/alerts/domain/alert_prefs.dart';
 import 'package:conduit/features/terminal/domain/conversation.dart';
 import 'package:conduit/features/terminal/domain/term_state.dart';
 import 'package:dartssh2/dartssh2.dart';
@@ -128,6 +129,31 @@ class TunnCtrlClient {
     );
   }
 
+  /// Registers the device's APNs [token] and [prefs] for offline push alerts
+  /// (`{"op":"push","token":…,"prefs":…}`).
+  Future<bool> registerPush(String token, AlertPrefs prefs) async {
+    final response = await _request({
+      'op': 'push',
+      'token': token,
+      'prefs': prefs.toJson(),
+    });
+    return response != null && response['ok'] == true;
+  }
+
+  /// Sends the liveness/visibility heartbeat
+  /// (`{"op":"heartbeat","watching":…,"visible":…}`).
+  Future<bool> sendHeartbeat({
+    required String? watching,
+    required bool visible,
+  }) async {
+    final response = await _request({
+      'op': 'heartbeat',
+      'watching': watching,
+      'visible': visible,
+    });
+    return response != null && response['ok'] == true;
+  }
+
   TermState? _stateOf(Map<String, dynamic>? response) {
     if (response == null || response.containsKey('error')) {
       return null;
@@ -135,7 +161,7 @@ class TunnCtrlClient {
     return TermState.fromJson(response);
   }
 
-  Future<Map<String, dynamic>?> _request(Map<String, String> body) {
+  Future<Map<String, dynamic>?> _request(Map<String, Object?> body) {
     if (_closed) {
       return Future<Map<String, dynamic>?>.value();
     }
@@ -272,7 +298,7 @@ class TunnCtrlClient {
 class _PendingRequest {
   _PendingRequest(this.body);
 
-  final Map<String, String> body;
+  final Map<String, Object?> body;
   final Completer<Map<String, dynamic>?> completer =
       Completer<Map<String, dynamic>?>();
   Timer? timer;

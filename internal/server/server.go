@@ -31,6 +31,7 @@ import (
 	wishtea "charm.land/wish/v2/bubbletea"
 	gossh "golang.org/x/crypto/ssh"
 
+	"tunn.sh/internal/apns"
 	"tunn.sh/internal/interedge"
 	"tunn.sh/internal/mesh"
 	"tunn.sh/internal/pair"
@@ -69,6 +70,13 @@ type Config struct {
 	// ingress preserves the client source IP and port, bind that address so
 	// the mapping survives.
 	STUNAddr string
+
+	// APNS configures edge-side offline push delivery via APNs. Empty leaves
+	// push cleanly inert (no panic, no fake tokens).
+	APNS apns.Config
+	// Push, when set, overrides the APNS client constructed from APNS (for
+	// tests).
+	Push PushSender
 }
 
 // The hosted page and relay. A pairing link names the relay only when it
@@ -98,12 +106,15 @@ type Server struct {
 	// address, so a wildcard or an ingress-preserving address resolves to what
 	// the socket actually listens on.
 	StunAddr string
+	// APNSDesc describes the edge's APNs configuration for startup logs.
+	APNSDesc string
 
 	relayURL string
 
 	stunPC   net.PacketConn
 	stunStop context.CancelFunc
 
+	push    PushSender
 	clients *clientSet
 	callers *callerSessions // the live ssh -J sessions this edge granted
 	tea     ssh.Handler
@@ -217,6 +228,20 @@ func New(cfg Config) (*Server, error) {
 	if err != nil {
 		return nil, err
 	}
+	pushSender := cfg.Push
+	apnsDesc := "off (not configured)"
+	if pushSender == nil {
+		apnsClient, err := apns.New(cfg.APNS)
+		if err != nil {
+			return nil, err
+		}
+		if apnsClient != nil {
+			pushSender = apnsClient
+		}
+		apnsDesc = apnsClient.Desc()
+	} else {
+		apnsDesc = "custom"
+	}
 	if cfg.AppURL == "" {
 		cfg.AppURL = DefaultAppURL
 	}
@@ -230,10 +255,13 @@ func New(cfg Config) (*Server, error) {
 		Live:      lv.desc,
 		Public:    ParsePublic(cfg.Public),
 		AppURL:    cfg.AppURL,
+		APNSDesc:  apnsDesc,
 		relayURL:  cfg.RelayURL,
+		push:      pushSender,
 		clients:   clients,
 		callers:   newCallerSessions(lv.mesh.Store),
 	}
+	s.Mesh.Notify = s.handleNotify
 	s.Mesh.OnRoomChanged(s.callers.recheck)
 	_ = s.callers.sweep(callerSweepInterval) // runs as long as the process, like the mesh
 	// A node is told which client build the server serves for its platform;

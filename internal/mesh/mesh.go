@@ -11,6 +11,7 @@ import (
 	"fmt"
 	"io"
 	"log"
+	"net"
 	"net/netip"
 	"slices"
 	"sort"
@@ -158,6 +159,12 @@ type Mesh struct {
 	// tests and non-server uses) simply omits Build from the welcome.
 	ClientSum func(platform string) (string, bool)
 
+	// Notify, when set, handles a node-opened StreamNotify stream for the
+	// authenticated node (roomID, nodeKey). Mesh stays transport-only and
+	// never imports APNs or HTTP; internal/server sets this seam. The handler
+	// owns closing st. Nil simply closes the stream.
+	Notify func(roomID, nodeKey string, st net.Conn)
+
 	// SessionRate caps each session's node stream, both directions sharing
 	// one token bucket, in bytes per second once SessionBurst bytes are
 	// spent; 0 = no limit.
@@ -270,11 +277,24 @@ func (m *Mesh) Serve(conn io.ReadWriteCloser, key, publicIP string) error {
 		Build:          build,
 		Skill:          skill.Markdown(room.ID),
 		AuthorizedKeys: CallerKeys(room, mem),
+		Devices:        roomDevices(room),
 	}); err != nil {
 		return err
 	}
 	m.register(n)
 	defer m.unregister(n)
+
+	// Accept further node-opened streams on this tunnel and dispatch them on
+	// their stream header's Kind (e.g. StreamNotify for offline push).
+	go func() {
+		for {
+			nst, err := sess.AcceptStream()
+			if err != nil {
+				return
+			}
+			go m.serveNodeStream(n, nst)
+		}
+	}()
 
 	// The control stream stays open: a node that goes away closes it, and a
 	// node's live "candidates" refresh updates its candidates — and, on
@@ -297,6 +317,40 @@ func (m *Mesh) Serve(conn io.ReadWriteCloser, key, publicIP string) error {
 	return nil
 }
 
+// serveNodeStream reads the stream header of a node-opened stream and routes
+// it to the registered handler seam. Unknown kinds or unset seams are closed.
+func (m *Mesh) serveNodeStream(n *Node, st net.Conn) {
+	_ = st.SetReadDeadline(time.Now().Add(10 * time.Second))
+	h, err := proto.ReadStreamHeader(st)
+	_ = st.SetReadDeadline(time.Time{})
+	if err != nil {
+		_ = st.Close()
+		return
+	}
+	switch h.Kind {
+	case proto.StreamNotify:
+		if m.Notify != nil {
+			m.Notify(n.Room, n.Key, st)
+			return
+		}
+	}
+	_ = st.Close()
+}
+
+// roomDevices builds the room's device list (name + public key) for welcome
+// and keys messages so a node can address offline push notifications.
+func roomDevices(r store.Room) []proto.Device {
+	devs := r.Devices()
+	if len(devs) == 0 {
+		return nil
+	}
+	out := make([]proto.Device, 0, len(devs))
+	for _, d := range devs {
+		out = append(out, proto.Device{Name: d.Name, Key: d.Key})
+	}
+	return out
+}
+
 func cleanPlatform(p string) string { return printable(p, 32) }
 
 // cleanUploads sanitizes the node's advertised uploads root: an absolute,
@@ -313,7 +367,7 @@ func cleanUploads(p string) string {
 func cleanStreams(in []string) []string {
 	var out []string
 	for _, k := range in {
-		if (k == proto.StreamSSH || k == proto.StreamSSHResume || k == proto.StreamWeb || k == proto.StreamPunch || k == proto.StreamRelay || k == proto.StreamDiag) && !slices.Contains(out, k) {
+		if (k == proto.StreamSSH || k == proto.StreamSSHResume || k == proto.StreamWeb || k == proto.StreamPunch || k == proto.StreamRelay || k == proto.StreamDiag || k == proto.StreamNotify) && !slices.Contains(out, k) {
 			out = append(out, k)
 		}
 	}

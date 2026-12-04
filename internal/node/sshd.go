@@ -3,6 +3,7 @@ package node
 import (
 	"crypto/ed25519"
 	"crypto/rand"
+	"encoding/hex"
 	"encoding/pem"
 	"errors"
 	"fmt"
@@ -21,6 +22,7 @@ import (
 	"tunn.sh/internal/diag"
 	"tunn.sh/internal/netmon"
 	"tunn.sh/internal/proto"
+	"tunn.sh/internal/pushbox"
 	"tunn.sh/internal/resume"
 	"tunn.sh/internal/webnoise"
 )
@@ -87,6 +89,11 @@ type innerServer struct {
 	resume    *resume.Manager
 	webResume *resume.Manager
 
+	// push tracks offline push registrations, liveness heartbeats, and agent
+	// transitions across the node's lifetime (surviving client disconnects so
+	// backgrounded iOS devices still get alerted).
+	push *pushManager
+
 	// log narrates node-side events worth a line but with no other channel —
 	// today, a refused web-terminal handshake (an unauthorized browser key, or
 	// one the node has not yet learned after it was just authorized). nil is
@@ -116,6 +123,7 @@ func newInnerServer(hostKey ed25519.PrivateKey, shell string) *innerServer {
 	s := &innerServer{hostKey: signer, hostPriv: hostKey, noise: nk, shell: shell,
 		keys: map[string]bool{}, fps: map[string]bool{}, xkeys: map[[32]byte]bool{},
 		webs: map[*webSession]bool{}, sshConns: map[*ssh.ServerConn]string{}}
+	s.push = newPushManager(s.logf)
 	s.cfg = &ssh.ServerConfig{
 		ServerVersion: "SSH-2.0-tunn.sh-node",
 		PublicKeyCallback: func(_ ssh.ConnMetadata, key ssh.PublicKey) (*ssh.Permissions, error) {
@@ -125,9 +133,13 @@ func newInnerServer(hostKey ed25519.PrivateKey, shell string) *innerServer {
 			if !ok {
 				return nil, errors.New("key not authorized for this node")
 			}
-			return &ssh.Permissions{Extensions: map[string]string{
+			ext := map[string]string{
 				"fp": ssh.FingerprintSHA256(key),
-			}}, nil
+			}
+			if xpub, err := pushbox.X25519PublicFromSSHKey(key); err == nil {
+				ext["x25519"] = hex.EncodeToString(xpub[:])
+			}
+			return &ssh.Permissions{Extensions: ext}, nil
 		},
 	}
 	s.cfg.AddHostKey(signer)
@@ -182,6 +194,9 @@ func (s *innerServer) setKeys(lines []string) {
 	// A revoked key's resumed sessions (SSH and web) must die whether they are
 	// active or detached, so they cannot reattach during the grace TTL.
 	s.revokeResume(prevFps, fps, prevXkeys, xkeys)
+	if s.push != nil {
+		s.push.revokeMissing(fps)
+	}
 	for _, w := range gone {
 		w.close()
 	}
@@ -490,7 +505,14 @@ func (s *innerServer) serveConn(c net.Conn) {
 		return
 	}
 	defer s.untrackConn(sc)
-	cs := &connState{} // Bind the resumed session (if this conn is one) to the caller's key
+	cs := &connState{srv: s}
+	if sc.Permissions != nil {
+		cs.callerFP = sc.Permissions.Extensions["fp"]
+		if raw, err := hex.DecodeString(sc.Permissions.Extensions["x25519"]); err == nil && len(raw) == 32 {
+			copy(cs.callerX25519[:], raw)
+		}
+	}
+	// Bind the resumed session (if this conn is one) to the caller's key
 	// fingerprint, so setKeys can revoke it — active or detached — when the
 	// key is removed. A bare (non-resume) conn has no VirtualConn to bind.
 	s.bindSSHResumeOwner(c, sc)

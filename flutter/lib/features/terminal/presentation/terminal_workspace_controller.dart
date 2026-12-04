@@ -1,6 +1,7 @@
 import 'dart:async';
 
 import 'package:conduit/core/theme/terminal_appearance.dart';
+import 'package:conduit/features/alerts/presentation/push_controller.dart';
 import 'package:conduit/features/room/domain/room_target.dart';
 import 'package:conduit/features/terminal/domain/network_connectivity.dart';
 import 'package:conduit/features/terminal/domain/ssh_terminal_repository.dart';
@@ -12,10 +13,12 @@ class TerminalWorkspaceController extends ChangeNotifier {
     this._repository, [
     this._connectivity,
     DefaultView defaultView = DefaultView.chat,
+    this.pushController,
   ]) : _defaultView = defaultView;
 
   final SshTerminalRepository _repository;
   final NetworkConnectivity? _connectivity;
+  final PushController? pushController;
 
   final List<TerminalSessionController> _sessions = [];
   int _activeIndex = 0;
@@ -88,6 +91,7 @@ class TerminalWorkspaceController extends ChangeNotifier {
       host: host,
       repository: _repository,
       connectivity: _connectivity,
+      pushController: pushController,
       defaultView: _defaultView,
       enterSequence: _enterSequence,
     );

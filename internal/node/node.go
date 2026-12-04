@@ -13,6 +13,7 @@ import (
 	"fmt"
 	"io"
 	"math/rand/v2"
+	"net"
 	"os"
 	"os/exec"
 	"path/filepath"
@@ -573,6 +574,14 @@ func handshake(sess *yamux.Session, cfg Config, srv *innerServer, direct *direct
 	direct.setControl(ctrl)
 	defer direct.setControl(nil)
 	srv.setKeys(w.AuthorizedKeys)
+	if srv.push != nil {
+		srv.push.setDevices(w.Devices)
+		srv.push.setSession(w.Room, w.Name, func() (net.Conn, error) { return sess.OpenStream() })
+		defer srv.push.clearSession()
+		watchCtx, stopWatch := context.WithCancel(context.Background())
+		defer stopWatch()
+		go srv.watchMuxerPush(watchCtx)
+	}
 
 	// Record the live connection for `tunn status` (best-effort; the writer
 	// drops any error). The direct fields are re-refreshed later by the STUN
@@ -634,6 +643,9 @@ func handshake(sess *yamux.Session, cfg Config, srv *innerServer, direct *direct
 			switch m.Type {
 			case proto.TypeKeys:
 				srv.setKeys(m.AuthorizedKeys)
+				if srv.push != nil {
+					srv.push.setDevices(m.Devices)
+				}
 			case proto.TypeError:
 				fatal <- &FatalError{m.Error}
 				sess.Close()
@@ -986,16 +998,19 @@ func fileSHA256(path string) (string, error) {
 
 // advertisedStreams is the stream-kind set a node puts in its hello: the base
 // kinds it always serves (StreamSSHResume only when resume is enabled; the
-// diagnostic stream always), plus the in-room peer-relay capability when its
-// direct listener is up and it has not opted out (--peer-relay=false). A node
-// without the capability is never picked as R. Resume is advertised exactly when
-// enableResume ran, so the punch's PunchResp.Resume and this set agree.
+// diagnostic and notify streams always), plus the in-room peer-relay
+// capability when its direct listener is up and it has not opted out
+// (--peer-relay=false). StreamNotify is node-opened rather than edge-opened,
+// and advertising it lets room snapshots / clients observe that the node
+// supports offline push notifications. A node without StreamRelay is never
+// picked as R. Resume is advertised exactly when enableResume ran, so the
+// punch's PunchResp.Resume and this set agree.
 func advertisedStreams(direct *directLink, noRelay, resume bool) []string {
 	streams := []string{proto.StreamSSH}
 	if resume {
 		streams = append(streams, proto.StreamSSHResume)
 	}
-	streams = append(streams, proto.StreamWeb, proto.StreamPunch, proto.StreamDiag)
+	streams = append(streams, proto.StreamWeb, proto.StreamPunch, proto.StreamDiag, proto.StreamNotify)
 	if direct != nil && !noRelay {
 		streams = append(streams, proto.StreamRelay)
 	}

@@ -56,6 +56,14 @@ type Candidate struct {
 	Port int    `json:"port"`
 }
 
+// Device is one authorized device of the node's room, carried in welcome and
+// keys so the node knows each device's room name alongside its public key when
+// addressing offline push alerts.
+type Device struct {
+	Name string `json:"name"`
+	Key  string `json:"key"`
+}
+
 // Msg is one control message. Fields are used depending on Type.
 type Msg struct {
 	Type string `json:"type"`
@@ -99,8 +107,10 @@ type Msg struct {
 	Skill string `json:"skill,omitempty"`
 
 	// welcome, keys: public keys (authorized_keys format) allowed to open an
-	// inner SSH session on this node.
+	// inner SSH session on this node, and the room's devices (name + key) so
+	// the node can address offline push notifications by device name.
 	AuthorizedKeys []string `json:"authorized_keys,omitempty"`
+	Devices        []Device `json:"devices,omitempty"`
 
 	// error
 	Error string `json:"error,omitempty"`
@@ -132,6 +142,12 @@ const (
 	// (this stream), a direct QUIC leg (DirectFlagDiag) and a peer-relay leg,
 	// so one node handler gives uniform diagnostics on every route.
 	StreamDiag = "diag"
+	// StreamNotify is a node-opened stream carrying one offline push alert
+	// line (NotifyMsg): the node encrypts the event into a sealed box for the
+	// target device's public key and hands the device name, APNs token and
+	// opaque base64 ciphertext to the edge, which forwards token + payload to
+	// APNs without ever parsing the box.
+	StreamNotify = "notify"
 )
 
 // ResumeTargetPrefix marks a relayed `ssh -W` target whose node stream must be
@@ -275,6 +291,97 @@ func WriteRelayLine(w io.Writer, v any) error { return writeLine(w, v) }
 
 // ReadRelayLine reads one relay signaling line into v, bounded by maxPunchLine.
 func ReadRelayLine(r io.Reader, v any) error { return readLine(r, v) }
+
+// ── offline push notifications (StreamNotify) ───────────────────────────────
+
+// NotifyOp is the op field on a node → edge StreamNotify JSON line.
+const NotifyOp = "notify"
+
+// Valid notify event kinds inside NotifyPayload.
+const (
+	NotifyKindInput      = "input"
+	NotifyKindPermission = "permission"
+	NotifyKindDone       = "done"
+	NotifyKindEnded      = "ended"
+	NotifyKindError      = "error"
+)
+
+// NotifyMsg is the one JSON line a node sends to the edge on a StreamNotify
+// stream:
+//
+//	{"op":"notify","device":"<device name>","token":"<APNs token>","payload":"<base64 sealed box>"}
+//
+// The edge validates Device in the node's room and forwards Token + Payload to
+// APNs without parsing Payload.
+type NotifyMsg struct {
+	Op      string `json:"op"`
+	Device  string `json:"device"`
+	Token   string `json:"token"`
+	Payload string `json:"payload"`
+}
+
+// NotifyPayload is the plaintext JSON sealed inside NotifyMsg.Payload for the
+// target device's public key:
+//
+//	{"room":…,"node":…,"tab":…,"kind":"input|permission|done|ended|error","title":…,"body":…,"ts":…}
+type NotifyPayload struct {
+	Room  string `json:"room"`
+	Node  string `json:"node"`
+	Tab   string `json:"tab"`
+	Kind  string `json:"kind"`
+	Title string `json:"title"`
+	Body  string `json:"body"`
+	TS    int64  `json:"ts"`
+}
+
+// ValidNotifyKind reports whether kind is one of the pinned NotifyPayload kinds.
+func ValidNotifyKind(kind string) bool {
+	switch kind {
+	case NotifyKindInput, NotifyKindPermission, NotifyKindDone, NotifyKindEnded, NotifyKindError:
+		return true
+	}
+	return false
+}
+
+// WriteNotifyLine validates and writes one NotifyMsg JSON line.
+func WriteNotifyLine(w io.Writer, m NotifyMsg) error {
+	if m.Op == "" {
+		m.Op = NotifyOp
+	}
+	if err := validateNotifyMsg(m); err != nil {
+		return err
+	}
+	return writeLine(w, m)
+}
+
+// ReadNotifyLine reads and validates one NotifyMsg JSON line, bounded by
+// maxPunchLine.
+func ReadNotifyLine(r io.Reader) (NotifyMsg, error) {
+	var m NotifyMsg
+	if err := readLine(r, &m); err != nil {
+		return NotifyMsg{}, err
+	}
+	if err := validateNotifyMsg(m); err != nil {
+		return NotifyMsg{}, err
+	}
+	return m, nil
+}
+
+func validateNotifyMsg(m NotifyMsg) error {
+	if m.Op != NotifyOp {
+		return fmt.Errorf("notify: bad op %q", m.Op)
+	}
+	if m.Device == "" {
+		return errors.New("notify: missing device")
+	}
+	if m.Token == "" {
+		return errors.New("notify: missing token")
+	}
+	if m.Payload == "" {
+		return errors.New("notify: missing payload")
+	}
+	return nil
+}
 
 // writeLine writes v as one JSON line, bounded by maxPunchLine.
 func writeLine(w io.Writer, v any) error {

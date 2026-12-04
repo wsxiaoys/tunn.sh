@@ -3,6 +3,7 @@ import 'dart:convert';
 import 'dart:typed_data';
 
 import 'package:conduit/core/app_failure.dart';
+import 'package:conduit/features/alerts/domain/alert_prefs.dart';
 import 'package:conduit/features/room/domain/room_target.dart';
 import 'package:conduit/features/sftp/data/dart_ssh_sftp_repository.dart';
 import 'package:conduit/features/sftp/domain/sftp_session.dart';
@@ -13,6 +14,7 @@ import 'package:conduit/features/terminal/data/tunn_ctrl_client.dart';
 import 'package:conduit/features/terminal/domain/conversation.dart';
 import 'package:conduit/features/terminal/domain/node_status.dart';
 import 'package:conduit/features/terminal/domain/ssh_session_aux.dart';
+import 'package:conduit/features/terminal/domain/ssh_session_push.dart';
 import 'package:conduit/features/terminal/domain/ssh_terminal_repository.dart';
 import 'package:conduit/features/terminal/domain/ssh_terminal_session.dart';
 import 'package:conduit/features/terminal/domain/term_state.dart';
@@ -60,7 +62,8 @@ class DartSshTerminalRepository implements SshTerminalRepository {
   }
 }
 
-class DartSshTerminalSession implements SshTerminalSession, SshSessionAux {
+class DartSshTerminalSession
+    implements SshTerminalSession, SshSessionAux, SshSessionPush {
   DartSshTerminalSession({
     required this.client,
     required this.shell,
@@ -155,6 +158,27 @@ class DartSshTerminalSession implements SshTerminalSession, SshSessionAux {
       );
     }
     return ctrl.sendConversationPrompt(text, tabId: tabId);
+  }
+
+  @override
+  Future<bool> registerPush(String token, AlertPrefs prefs) async {
+    final ctrl = await _ctrl();
+    if (ctrl == null) {
+      return false;
+    }
+    return ctrl.registerPush(token, prefs);
+  }
+
+  @override
+  Future<bool> sendHeartbeat({
+    required String? watching,
+    required bool visible,
+  }) async {
+    final ctrl = await _ctrl();
+    if (ctrl == null) {
+      return false;
+    }
+    return ctrl.sendHeartbeat(watching: watching, visible: visible);
   }
 
   @override

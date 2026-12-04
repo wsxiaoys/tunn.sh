@@ -147,7 +147,11 @@ func (m *Mesh) syncKeys(roomID string) {
 		if !ok || !mem.Node {
 			continue // being kicked
 		}
-		_ = n.ctrl.Send(proto.Msg{Type: proto.TypeKeys, AuthorizedKeys: CallerKeys(room, mem)})
+		_ = n.ctrl.Send(proto.Msg{
+			Type:           proto.TypeKeys,
+			AuthorizedKeys: CallerKeys(room, mem),
+			Devices:        roomDevices(room),
+		})
 	}
 }
 

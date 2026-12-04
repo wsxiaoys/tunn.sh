@@ -16,6 +16,8 @@ import (
 	"golang.org/x/crypto/curve25519"
 	"golang.org/x/crypto/ssh"
 
+	"tunn.sh/internal/proto"
+	"tunn.sh/internal/pushbox"
 	"tunn.sh/internal/webproto"
 )
 
@@ -63,6 +65,14 @@ type Vectors struct {
 		ExecData string `json:"exec_data"`
 		ExecExit string `json:"exec_exit"`
 	} `json:"frames"`
+	Push struct {
+		Register          string `json:"register"`
+		HeartbeatWatching string `json:"heartbeat_watching"`
+		HeartbeatHidden   string `json:"heartbeat_hidden"`
+		BoxSeed           string `json:"box_seed"`
+		BoxPlaintext      string `json:"box_plaintext"`
+		BoxCiphertextB64  string `json:"box_ciphertext_b64"`
+	} `json:"push"`
 }
 
 func seed(label string) []byte {
@@ -192,6 +202,52 @@ func run(t *testing.T) Vectors {
 	v.Frames.ExecRun = hex.EncodeToString(webproto.EncodeExecRun(7, "git status"))
 	v.Frames.ExecData = hex.EncodeToString(webproto.EncodeExecData(7, []byte("hi")))
 	v.Frames.ExecExit = hex.EncodeToString(webproto.EncodeExecExit(7, 3))
+
+	// Offline push registration, heartbeat, and cross-language sealed box.
+	regBytes, err := json.Marshal(webproto.PushRegister{
+		Token: "0123456789abcdef",
+		Prefs: webproto.AlertPrefs{
+			Input:      true,
+			Done:       webproto.DoneLong,
+			Permission: true,
+			Error:      true,
+			Muted:      []string{"w1:t2"},
+		},
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	v.Push.Register = string(regBytes)
+	tabID := "w1:t1"
+	hbWatch, _ := json.Marshal(webproto.WatchingHeartbeat{Watching: &tabID, Visible: true})
+	hbHide, _ := json.Marshal(webproto.WatchingHeartbeat{Watching: nil, Visible: false})
+	v.Push.HeartbeatWatching = string(hbWatch)
+	v.Push.HeartbeatHidden = string(hbHide)
+
+	devXPub, err := pushbox.X25519PublicFromEd25519(dev.Public().(ed25519.PublicKey))
+	if err != nil {
+		t.Fatal(err)
+	}
+	payload := proto.NotifyPayload{
+		Room:  "calm-otter-01",
+		Node:  "workstation-a",
+		Tab:   "w1:t1",
+		Kind:  proto.NotifyKindPermission,
+		Title: "workstation-a · agents",
+		Body:  "Allow git push?",
+		TS:    1700000000,
+	}
+	ptBytes, _ := json.Marshal(payload)
+	sealed, err := pushbox.SealWithRand(devXPub, ptBytes, bytes.NewReader(seed("push-ephemeral")))
+	if err != nil {
+		t.Fatal(err)
+	}
+	if opened, err := pushbox.OpenPayload(dev, sealed); err != nil || opened != payload {
+		t.Fatalf("pushbox round trip failed: %+v, err=%v", opened, err)
+	}
+	v.Push.BoxSeed = v.SignIn.Seed
+	v.Push.BoxPlaintext = string(ptBytes)
+	v.Push.BoxCiphertextB64 = sealed
 	return v
 }
 

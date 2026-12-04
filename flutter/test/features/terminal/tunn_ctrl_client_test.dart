@@ -1,6 +1,7 @@
 import 'dart:async';
 import 'dart:convert';
 
+import 'package:conduit/features/alerts/domain/alert_prefs.dart';
 import 'package:conduit/features/terminal/data/tunn_ctrl_client.dart';
 import 'package:conduit/features/terminal/domain/node_status.dart';
 import 'package:conduit/features/terminal/domain/term_state.dart';
@@ -213,6 +214,52 @@ void main() {
       await client.close();
       expect(await client.fetchState(), isNull);
       expect(transport.closeCount, 1);
+    });
+
+    test('registerPush sends the exact {token, prefs} contract over tunn.ctrl', () async {
+      const prefs = AlertPrefs(
+        error: false,
+        muted: ['w1:t2'],
+      );
+      final future = client.registerPush('deadbeef01', prefs);
+      await pumpEventQueue();
+      expect(transport.sentLines, [
+        jsonEncode({
+          'op': 'push',
+          'token': 'deadbeef01',
+          'prefs': {
+            'input': true,
+            'done': 'long',
+            'permission': true,
+            'error': false,
+            'muted': ['w1:t2'],
+          },
+        }),
+      ]);
+      transport.respond('{"ok":true}\n');
+      expect(await future, isTrue);
+    });
+
+    test('sendHeartbeat sends {watching, visible} with string or null', () async {
+      final first = client.sendHeartbeat(watching: 'w1:t1', visible: true);
+      await pumpEventQueue();
+      expect(transport.sentLines.last, jsonEncode({
+        'op': 'heartbeat',
+        'watching': 'w1:t1',
+        'visible': true,
+      }));
+      transport.respond('{"ok":true}\n');
+      expect(await first, isTrue);
+
+      final second = client.sendHeartbeat(watching: null, visible: false);
+      await pumpEventQueue();
+      expect(transport.sentLines.last, jsonEncode({
+        'op': 'heartbeat',
+        'watching': null,
+        'visible': false,
+      }));
+      transport.respond('{"ok":true}\n');
+      expect(await second, isTrue);
     });
   });
 

@@ -29,6 +29,10 @@ type oscSniffer struct {
 	mu   sync.Mutex
 	recs map[string]AgentStatus
 
+	// onChange, when set, is called after an OSC 7501 sequence updates recs
+	// with the new highest-priority Status() (called outside mu).
+	onChange func(*AgentStatus)
+
 	// Parser state. Only Write advances it, but mu guards it too so the
 	// struct stays simple to reason about.
 	state int
@@ -66,10 +70,18 @@ func newOscSniffer() *oscSniffer { return &oscSniffer{} }
 // Write taps one chunk of terminal output. Callers pass the bytes they are
 // about to forward to the client; the sniffer never mutates or reorders them.
 func (s *oscSniffer) Write(p []byte) {
+	var events []*AgentStatus
+	var cb func(*AgentStatus)
 	s.mu.Lock()
-	defer s.mu.Unlock()
+	cb = s.onChange
 	for _, b := range p {
-		s.feed(b)
+		if changed := s.feed(b); changed && cb != nil {
+			events = append(events, s.statusLocked())
+		}
+	}
+	s.mu.Unlock()
+	for _, st := range events {
+		cb(st)
 	}
 }
 
@@ -78,6 +90,10 @@ func (s *oscSniffer) Write(p []byte) {
 func (s *oscSniffer) Status() *AgentStatus {
 	s.mu.Lock()
 	defer s.mu.Unlock()
+	return s.statusLocked()
+}
+
+func (s *oscSniffer) statusLocked() *AgentStatus {
 	var best *AgentStatus
 	bestID := ""
 	for id, rec := range s.recs {
@@ -97,8 +113,9 @@ func (s *oscSniffer) Clear() {
 	s.mu.Unlock()
 }
 
-// feed advances the byte-level state machine by one byte.
-func (s *oscSniffer) feed(b byte) {
+// feed advances the byte-level state machine by one byte and reports whether
+// a complete OSC 7501 sequence updated recs.
+func (s *oscSniffer) feed(b byte) bool {
 	switch s.state {
 	case oscGround:
 		if b == 0x1b {
@@ -134,8 +151,9 @@ func (s *oscSniffer) feed(b byte) {
 	case oscPayload:
 		switch {
 		case b == 0x07: // BEL
-			s.finish(s.buf)
+			changed := s.finish(s.buf)
 			s.state = oscGround
+			return changed
 		case b == 0x1b:
 			s.state = oscPayloadEsc
 		case len(s.buf) >= oscMaxPayload:
@@ -146,8 +164,9 @@ func (s *oscSniffer) feed(b byte) {
 	case oscPayloadEsc:
 		switch b {
 		case '\\': // ST
-			s.finish(s.buf)
+			changed := s.finish(s.buf)
 			s.state = oscGround
+			return changed
 		case 0x1b: // stay; awaiting the final byte
 		default:
 			// Not a terminator: the escape was payload after all. Keep it and
@@ -175,10 +194,12 @@ func (s *oscSniffer) feed(b byte) {
 			s.state = oscSkip
 		}
 	}
+	return false
 }
 
-// finish applies one complete OSC 7501 payload.
-func (s *oscSniffer) finish(payload []byte) {
+// finish applies one complete OSC 7501 payload and reports whether recs was
+// updated.
+func (s *oscSniffer) finish(payload []byte) bool {
 	var state, id, kind, msg string
 	haveState := false
 	for _, pair := range strings.Split(string(payload), ":") {
@@ -198,23 +219,24 @@ func (s *oscSniffer) finish(payload []byte) {
 		}
 	}
 	if !haveState {
-		return
+		return false
 	}
 	if state == "clear" {
 		s.clearLocked(id)
-		return
+		return true
 	}
 	st, ok := newAgentStatus(state, kind, msg)
 	if !ok {
-		return
+		return false
 	}
 	if s.recs == nil {
 		s.recs = make(map[string]AgentStatus)
 	}
 	if _, known := s.recs[id]; !known && len(s.recs) >= oscMaxRecords {
-		return
+		return false
 	}
 	s.recs[id] = st
+	return true
 }
 
 // clearLocked drops the addressed id and its descendants (id/*), or every

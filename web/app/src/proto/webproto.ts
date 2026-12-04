@@ -33,7 +33,32 @@ export type MsgType =
   | "room"
   | "open"
   | "ready"
+  | "push"
+  | "heartbeat"
   | "error";
+
+export type DoneAlertMode = "off" | "long" | "always";
+
+/** Alert preferences shared verbatim between connected-state alerts and offline push. */
+export interface AlertPrefs {
+  input: boolean;
+  done: DoneAlertMode;
+  permission: boolean;
+  error: boolean;
+  muted: string[];
+}
+
+/** Client → room push registration payload. */
+export interface PushRegister {
+  token: string;
+  prefs: AlertPrefs;
+}
+
+/** Client → room liveness/visibility heartbeat (sent at most every 30 s). */
+export interface WatchingHeartbeat {
+  watching: string | null;
+  visible: boolean;
+}
 
 export type ErrorCode =
   | "denied"
@@ -72,6 +97,9 @@ export interface Msg {
   jump?: string;
   nodes?: Node[];
   node?: string;
+  prefs?: AlertPrefs;
+  watching?: string | null;
+  visible?: boolean;
   error?: string;
   code?: ErrorCode;
 }
@@ -111,6 +139,10 @@ export const FrameState = 22;
  * The node answers with one FrameState carrying the updated TermState.
  */
 export const FrameTabAction = 23;
+/** Register push token and alert prefs: UTF-8 PushRegister JSON. */
+export const FramePush = 24;
+/** Liveness/visibility heartbeat: UTF-8 WatchingHeartbeat JSON (at most every 30 s). */
+export const FrameHeartbeat = 25;
 
 /** OSC 7501 agent status: what a coding agent in a tab is doing. */
 export interface AgentStatus {

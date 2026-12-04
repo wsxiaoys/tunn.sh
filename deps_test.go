@@ -21,7 +21,7 @@ func deps(t *testing.T, pkg string) []string {
 func TestClientDeps(t *testing.T) {
 	for _, d := range deps(t, "./cmd/tunn") {
 		for _, bad := range []string{"tunn.sh/internal/mesh", "tunn.sh/internal/store", "tunn.sh/internal/server",
-			"tunn.sh/internal/web", "tunn.sh/internal/tui", "tunn.sh/internal/pair",
+			"tunn.sh/internal/web", "tunn.sh/internal/tui", "tunn.sh/internal/pair", "tunn.sh/internal/apns",
 			"github.com/coder/websocket", "github.com/redis/go-redis"} {
 			if d == bad || strings.HasPrefix(d, bad+"/") || (strings.HasSuffix(bad, "/") && strings.HasPrefix(d, bad)) {
 				t.Errorf("cmd/tunn links %s", d)
@@ -30,11 +30,16 @@ func TestClientDeps(t *testing.T) {
 	}
 }
 
-// The server must not link a Noise implementation: it relays web terminals
-// but can't decrypt them, even by mistake.
+// The server must not link a Noise implementation or the push sealed-box
+// codec: it relays web terminals and offline pushes but can't decrypt either,
+// even by mistake.
 func TestServerHasNoNoise(t *testing.T) {
 	for _, d := range deps(t, "./cmd/tunn.sh") {
-		if strings.HasPrefix(d, "github.com/flynn/noise") || d == "tunn.sh/internal/webnoise" || d == "tunn.sh/internal/webclient" {
+		if strings.HasPrefix(d, "github.com/flynn/noise") ||
+			d == "tunn.sh/internal/webnoise" ||
+			d == "tunn.sh/internal/webclient" ||
+			d == "tunn.sh/internal/pushbox" ||
+			d == "golang.org/x/crypto/nacl/box" {
 			t.Errorf("cmd/tunn.sh links %s", d)
 		}
 	}

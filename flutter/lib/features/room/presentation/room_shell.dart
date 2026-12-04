@@ -4,6 +4,8 @@ import 'package:conduit/core/app_failure.dart';
 import 'package:conduit/core/demo_mode.dart';
 import 'package:conduit/core/presentation/theme_sheet.dart';
 import 'package:conduit/core/theme/theme_controller.dart';
+import 'package:conduit/features/alerts/domain/alert_prefs.dart';
+import 'package:conduit/features/alerts/presentation/push_controller.dart';
 import 'package:conduit/features/app_lock/presentation/app_lock_controller.dart';
 import 'package:conduit/features/browser/data/browser_storage_repository.dart';
 import 'package:conduit/features/browser/data/tunn_socks_proxy.dart';
@@ -39,6 +41,7 @@ class RoomShell extends StatefulWidget {
     required this.sftpRepository,
     required this.uploadManifestRepository,
     required this.browserStorage,
+    this.pushController,
     this.socksProxy,
     this.dialLibrary,
     this.netcheckProbe = const IsolateNetcheckProbe(),
@@ -58,6 +61,11 @@ class RoomShell extends StatefulWidget {
   /// Where the Browser's bookmarks and recent URLs are persisted, so they
   /// survive an app restart.
   final BrowserStorageRepository browserStorage;
+
+  /// Coordinates APNs token registration, alert preferences, liveness
+  /// heartbeats, and push tap deep-linking. Null in tests that do not exercise
+  /// offline push.
+  final PushController? pushController;
 
   /// The room's in-process SOCKS5 proxy, or null when the embedded native
   /// engine is missing from this build (browsing then reports it unavailable).
@@ -99,6 +107,9 @@ class _RoomShellState extends State<RoomShell> with WidgetsBindingObserver {
   /// does not re-send it.
   List<SocksNode>? _socksNodesSynced;
 
+  /// A tapped push notification received before the room's node list loaded.
+  PushAlertPayload? _pendingDeepLink;
+
   @override
   void initState() {
     super.initState();
@@ -111,13 +122,24 @@ class _RoomShellState extends State<RoomShell> with WidgetsBindingObserver {
     WidgetsBinding.instance.addPostFrameCallback((_) {
       unawaited(widget.roomController.init());
     });
-    widget.roomController.addListener(_syncSocksProxy);
+    widget.roomController.addListener(_handleRoomChanged);
+    widget.workspaceController.addListener(_syncPushWatching);
+    final push = widget.pushController;
+    if (push != null) {
+      push.identityProvider = () => widget.roomController.identity;
+      push.onDeepLink = _handlePushDeepLink;
+    }
   }
 
   @override
   void dispose() {
     WidgetsBinding.instance.removeObserver(this);
-    widget.roomController.removeListener(_syncSocksProxy);
+    widget.roomController.removeListener(_handleRoomChanged);
+    widget.workspaceController.removeListener(_syncPushWatching);
+    final push = widget.pushController;
+    if (push != null && push.onDeepLink == _handlePushDeepLink) {
+      push.onDeepLink = null;
+    }
     widget.socksProxy?.stop();
     _browserWorkspace.dispose();
     super.dispose();
@@ -125,10 +147,16 @@ class _RoomShellState extends State<RoomShell> with WidgetsBindingObserver {
 
   @override
   void didChangeAppLifecycleState(AppLifecycleState state) {
+    if (state == AppLifecycleState.paused ||
+        state == AppLifecycleState.hidden) {
+      unawaited(widget.pushController?.setVisible(false));
+      return;
+    }
     // On iOS the resume sequence is paused -> inactive -> resumed; on the
     // resumed edge the sockets the proxy pooled while backgrounded are stale,
     // so drop them (keeping the loopback listener the web view is bound to).
     if (state == AppLifecycleState.resumed) {
+      unawaited(widget.pushController?.setVisible(true));
       _resetSocksPool();
       // The relay connections the dial engine pooled while backgrounded are
       // stale too: drop them so the next terminal open / room refresh dials on
@@ -136,6 +164,51 @@ class _RoomShellState extends State<RoomShell> with WidgetsBindingObserver {
       // predates tunn_relay_reset is a no-op.
       widget.dialLibrary?.resetRelay();
     }
+  }
+
+  void _handleRoomChanged() {
+    _syncSocksProxy();
+    final pending = _pendingDeepLink;
+    if (pending != null) {
+      _handlePushDeepLink(pending);
+    }
+  }
+
+  void _syncPushWatching() {
+    final push = widget.pushController;
+    if (push == null) {
+      return;
+    }
+    if (!_terminalPageOpen) {
+      unawaited(push.setWatching(null, null));
+      return;
+    }
+    final active = widget.workspaceController.activeSession;
+    if (active == null) {
+      unawaited(push.setWatching(null, null));
+      return;
+    }
+    unawaited(push.setWatching(active.host.name, active.currentWatchingTabId));
+  }
+
+  void _handlePushDeepLink(PushAlertPayload payload) {
+    final nodes = widget.roomController.room?.nodes;
+    if (nodes == null || nodes.isEmpty) {
+      _pendingDeepLink = payload;
+      return;
+    }
+    RoomNode? target;
+    for (final node in nodes) {
+      if (node.name == payload.node) {
+        target = node;
+        break;
+      }
+    }
+    if (target == null) {
+      return;
+    }
+    _pendingDeepLink = null;
+    unawaited(_openTerminal(target, selectTabId: payload.tab));
   }
 
   /// Re-establishes the proxy on a foreground resume: drops its pooled node
@@ -296,10 +369,19 @@ class _RoomShellState extends State<RoomShell> with WidgetsBindingObserver {
     );
   }
 
-  Future<void> _openTerminal(RoomNode node) async {
-    if (_terminalPageOpen) return;
+  Future<void> _openTerminal(RoomNode node, {String? selectTabId}) async {
+    final session = widget.workspaceController.open(
+      widget.roomController.hostFor(node),
+    );
+    if (selectTabId != null && selectTabId.isNotEmpty) {
+      unawaited(session.selectTabWhenReady(selectTabId));
+    }
+    if (_terminalPageOpen) {
+      _syncPushWatching();
+      return;
+    }
     _terminalPageOpen = true;
-    widget.workspaceController.open(widget.roomController.hostFor(node));
+    _syncPushWatching();
     await Navigator.of(context).push(
       MaterialPageRoute<void>(
         builder: (_) => TerminalPage(
@@ -312,6 +394,7 @@ class _RoomShellState extends State<RoomShell> with WidgetsBindingObserver {
       ),
     );
     _terminalPageOpen = false;
+    _syncPushWatching();
   }
 
   /// Opens [url] in the room Browser from a tap on a terminal-printed link:
@@ -363,6 +446,7 @@ class _RoomShellState extends State<RoomShell> with WidgetsBindingObserver {
     await showThemeSheet(
       context: context,
       controller: widget.themeController,
+      pushController: widget.pushController,
     );
   }
 

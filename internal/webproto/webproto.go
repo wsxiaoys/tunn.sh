@@ -58,8 +58,71 @@ const (
 	TypeRoom      = "room"      // relay → browser (control): full room snapshot
 	TypeOpen      = "open"      // browser → relay (stream): {node}
 	TypeReady     = "ready"     // relay → browser (stream): binary Noise bytes follow
+	TypePush      = "push"      // client → room: {token, prefs}
+	TypeHeartbeat = "heartbeat" // client → room: {watching, visible}
 	TypeError     = "error"     // relay → browser: fatal {error, code}; the relay closes
 )
+
+// Done alert modes in AlertPrefs.Done.
+const (
+	DoneOff    = "off"
+	DoneLong   = "long"
+	DoneAlways = "always"
+)
+
+// AlertPrefs configures which agent transitions trigger an alert. Shared
+// verbatim between connected-state alerts and offline push:
+//
+//	{"input":bool,"done":"off"|"long"|"always","permission":bool,"error":bool,"muted":["<tab id>"]}
+type AlertPrefs struct {
+	Input      bool     `json:"input"`
+	Done       string   `json:"done"`
+	Permission bool     `json:"permission"`
+	Error      bool     `json:"error"`
+	Muted      []string `json:"muted"`
+}
+
+// DefaultAlertPrefs returns the default alert preferences.
+func DefaultAlertPrefs() AlertPrefs {
+	return AlertPrefs{
+		Input:      true,
+		Done:       DoneLong,
+		Permission: true,
+		Error:      true,
+		Muted:      []string{},
+	}
+}
+
+// Normalize returns p with a valid Done mode (defaulting to DoneLong) and a
+// non-nil Muted slice so JSON marshals [] rather than null.
+func (p AlertPrefs) Normalize() AlertPrefs {
+	switch p.Done {
+	case DoneOff, DoneLong, DoneAlways:
+	default:
+		p.Done = DoneLong
+	}
+	if p.Muted == nil {
+		p.Muted = []string{}
+	}
+	return p
+}
+
+// PushRegister is the client → room push registration payload:
+//
+//	{"token":"<APNs device token>","prefs":{"input":bool,"done":"off"|"long"|"always","permission":bool,"error":bool,"muted":["<tab id>"]}}
+type PushRegister struct {
+	Token string     `json:"token"`
+	Prefs AlertPrefs `json:"prefs"`
+}
+
+// WatchingHeartbeat is the client → room liveness/visibility heartbeat, sent at
+// most every 30 s:
+//
+//	{"watching":"<tab id>|null","visible":bool}
+type WatchingHeartbeat struct {
+	Watching *string `json:"watching"`
+	Visible  bool    `json:"visible"`
+}
 
 // Error codes (Msg.Code) the page acts on.
 const (
@@ -102,6 +165,13 @@ type Msg struct {
 
 	// open
 	Node string `json:"node,omitempty"`
+
+	// push (Token is shared with hello)
+	Prefs *AlertPrefs `json:"prefs,omitempty"`
+
+	// heartbeat
+	Watching *string `json:"watching,omitempty"`
+	Visible  *bool   `json:"visible,omitempty"`
 
 	// error
 	Error string `json:"error,omitempty"`
@@ -197,6 +267,15 @@ const (
 	// JSON): {"action":"select"|"new"|"close","id":…,"workspace":…}. The node
 	// runs it and answers with one FrameState carrying the updated TermState.
 	FrameTabAction = 23 // browser → node: tab action JSON
+
+	// FramePush registers the client's offline push token and alert prefs
+	// (client → node, UTF-8 PushRegister JSON).
+	FramePush = 24 // client → node: PushRegister JSON
+
+	// FrameHeartbeat reports which tab the client is watching and whether the
+	// app is visible (client → node, UTF-8 WatchingHeartbeat JSON), sent at
+	// most every 30 s.
+	FrameHeartbeat = 25 // client → node: WatchingHeartbeat JSON
 )
 
 // FrameConn is a frame codec: the Noise session that carries the yamux

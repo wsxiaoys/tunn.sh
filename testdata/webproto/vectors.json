@@ -61,5 +61,13 @@
     "exec_run": "0000000767697420737461747573",
     "exec_data": "000000076869",
     "exec_exit": "0000000700000003"
+  },
+  "push": {
+    "register": "{\"token\":\"0123456789abcdef\",\"prefs\":{\"input\":true,\"done\":\"long\",\"permission\":true,\"error\":true,\"muted\":[\"w1:t2\"]}}",
+    "heartbeat_watching": "{\"watching\":\"w1:t1\",\"visible\":true}",
+    "heartbeat_hidden": "{\"watching\":null,\"visible\":false}",
+    "box_seed": "2106f8d21766258220cc35782b0feddee16a19ac13f000451e155a7ad95df881",
+    "box_plaintext": "{\"room\":\"calm-otter-01\",\"node\":\"workstation-a\",\"tab\":\"w1:t1\",\"kind\":\"permission\",\"title\":\"workstation-a · agents\",\"body\":\"Allow git push?\",\"ts\":1700000000}",
+    "box_ciphertext_b64": "g9l/iwq6Yf0XzQ+gJ11dkg9QK0xkcTv/UdyavmPxCntSng4nXWiMzfbrjL0kus3OMGe+Pw8lvdL2uwRNuMiq2JOl6rNqyW1yZr4C5RpNx13jTdueIfr6mHeyLoNUs8hn9vw9p2bmuowGFAkH5l9QMt3eVqQfFPWjLOoYjJIZ4gPy3faBwdDX+up9k95mihl6/e0JNkQiDPxB21iwc9N8c7jqprkwh9Smgzoelw1+7xg237gL40hV1bKBnwaaJ6bvCLvaUyaW+Fu6lnzE"
   }
 }

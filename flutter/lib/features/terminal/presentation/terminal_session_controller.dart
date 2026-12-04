@@ -3,6 +3,7 @@ import 'dart:convert';
 
 import 'package:conduit/core/app_failure.dart';
 import 'package:conduit/core/theme/terminal_appearance.dart';
+import 'package:conduit/features/alerts/presentation/push_controller.dart';
 import 'package:conduit/features/room/domain/room_target.dart';
 import 'package:conduit/features/sftp/domain/sftp_session.dart';
 import 'package:conduit/features/terminal/domain/conversation.dart';
@@ -10,6 +11,7 @@ import 'package:conduit/features/terminal/domain/network_connectivity.dart';
 import 'package:conduit/features/terminal/domain/node_status.dart';
 import 'package:conduit/features/terminal/domain/roaming_terminal_session.dart';
 import 'package:conduit/features/terminal/domain/ssh_session_aux.dart';
+import 'package:conduit/features/terminal/domain/ssh_session_push.dart';
 import 'package:conduit/features/terminal/domain/ssh_terminal_repository.dart';
 import 'package:conduit/features/terminal/domain/ssh_terminal_session.dart';
 import 'package:conduit/features/terminal/domain/term_state.dart';
@@ -33,6 +35,7 @@ class TerminalSessionController extends ChangeNotifier {
     required this.host,
     required this.repository,
     this.connectivity,
+    this.pushController,
     this.statePollInterval = const Duration(seconds: 3),
     this.conversationPollInterval = const Duration(seconds: 2),
     this.cpuWarmupDelay = const Duration(milliseconds: 1200),
@@ -52,6 +55,7 @@ class TerminalSessionController extends ChangeNotifier {
   final RoomTarget host;
   final SshTerminalRepository repository;
   final NetworkConnectivity? connectivity;
+  final PushController? pushController;
 
   /// How often the terminal's state (cwd, node stats, muxer tabs) is refreshed
   /// over `tunn.ctrl:0` while connected — one request carries all three.
@@ -160,6 +164,8 @@ class TerminalSessionController extends ChangeNotifier {
   // reply replaces them.
   int _pendingTabSeq = 0;
   static const _pendingTabIdPrefix = 'tunn-pending-tab:';
+  // Target tab requested by an offline push tap before the tab list loaded.
+  String? _pendingDeepLinkTabId;
 
   // ── Opening view ──
   /// Whether the opening view is still undecided. The terminal renders the
@@ -715,6 +721,31 @@ class TerminalSessionController extends ChangeNotifier {
     return session is SshSessionAux ? session as SshSessionAux : null;
   }
 
+  /// The offline-push capability of the active session, when it exposes any.
+  SshSessionPush? get _pushSession {
+    final session = _session;
+    return session is SshSessionPush ? session as SshSessionPush : null;
+  }
+
+  /// The tab id this session is currently displaying: the active muxer tab's
+  /// id, or `""` for a plain shell.
+  String get currentWatchingTabId => hasTabs ? (activeTab?.id ?? '') : '';
+
+  /// Focuses [tabId] now if the tab list already contains it, or remembers it
+  /// and selects it as soon as the session connects and loads its tabs (used
+  /// by push notification deep-links).
+  Future<void> selectTabWhenReady(String tabId) async {
+    if (tabId.isEmpty) {
+      return;
+    }
+    if (isConnected && _tabs.any((tab) => tab.id == tabId)) {
+      _pendingDeepLinkTabId = null;
+      await selectTab(tabId);
+      return;
+    }
+    _pendingDeepLinkTabId = tabId;
+  }
+
   /// Opens a files session sharing the active terminal's SSH connection.
   Future<SftpSession> openSftp() {
     final aux = _aux;
@@ -850,6 +881,7 @@ class TerminalSessionController extends ChangeNotifier {
       _status = TerminalConnectionStatus.connected;
       _cancelAutoReconnect();
       notifyListeners();
+      _attachPushSession();
       _startStatusPolling();
       if (_aux == null || defaultView == DefaultView.terminal) {
         // Nothing to wait for: without [SshSessionAux] no harness will ever
@@ -945,6 +977,7 @@ class TerminalSessionController extends ChangeNotifier {
     _tunnelRoute = null;
 
     final session = _session;
+    _detachPushSession(session);
     _session = null;
     try {
       await session?.close();
@@ -1390,10 +1423,36 @@ class TerminalSessionController extends ChangeNotifier {
     // The first snapshot after a connect also settles the opening view: the
     // harness it carries is what the Chat-first decision reads.
     _resolveOpeningView();
+    final pendingDeepLink = _pendingDeepLinkTabId;
+    if (pendingDeepLink != null &&
+        _tabs.any((tab) => tab.id == pendingDeepLink)) {
+      _pendingDeepLinkTabId = null;
+      unawaited(selectTab(pendingDeepLink));
+    }
     if (changed) {
       _syncConversationTarget();
       _notifyStatus();
     }
+  }
+
+  void _attachPushSession() {
+    final push = pushController;
+    final pushSession = _pushSession;
+    if (push == null || pushSession == null) {
+      return;
+    }
+    unawaited(push.attachSession(host.name, pushSession));
+  }
+
+  void _detachPushSession(SshTerminalSession? session) {
+    final push = pushController;
+    if (push == null) {
+      return;
+    }
+    push.detachSession(
+      host.name,
+      session is SshSessionPush ? session as SshSessionPush : null,
+    );
   }
 
   /// Whether [id] is the local placeholder of a new tab the node has not
@@ -1657,6 +1716,7 @@ class TerminalSessionController extends ChangeNotifier {
     unawaited(_doneSubscription?.cancel());
     unawaited(_connectivitySubscription?.cancel());
     final session = _session;
+    _detachPushSession(session);
     _session = null;
     if (session != null) {
       unawaited(session.close());

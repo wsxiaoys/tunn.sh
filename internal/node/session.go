@@ -77,7 +77,13 @@ type session struct {
 }
 
 func newSession(s *innerServer, sc *ssh.ServerConn, ch ssh.Channel, cs *connState) *session {
-	return &session{srv: s, sc: sc, ch: ch, cs: cs, done: make(chan struct{}), status: newOscSniffer()}
+	sniff := newOscSniffer()
+	if s != nil && s.push != nil && muxerByShell(s.shell) == nil {
+		sniff.onChange = func(st *AgentStatus) {
+			s.push.observeStatus("", "", st)
+		}
+	}
+	return &session{srv: s, sc: sc, ch: ch, cs: cs, done: make(chan struct{}), status: sniff}
 }
 
 func (s *session) serve(reqs <-chan *ssh.Request) {
