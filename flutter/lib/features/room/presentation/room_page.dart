@@ -604,14 +604,12 @@ class _AgentRow extends StatelessWidget {
         ? agent.title
         : (agent.harness.isNotEmpty ? agent.harness : agent.tab);
     final hasWorkspace = agent.workspaceLabel.isNotEmpty;
-    final title = hasWorkspace ? agent.workspaceLabel : tabLabel;
-    final subtitle = [
-      node.name,
-      if (hasWorkspace &&
-          tabLabel.isNotEmpty &&
-          tabLabel != agent.workspaceLabel)
-        tabLabel,
-    ].join(' · ');
+    final title = hasWorkspace
+        ? (tabLabel.isNotEmpty && tabLabel != agent.workspaceLabel
+              ? '${agent.workspaceLabel}/$tabLabel'
+              : agent.workspaceLabel)
+        : tabLabel;
+    final subtitle = node.name;
     return TunnListRow(
       key: ValueKey('room-agent-row:${node.name}:${agent.tab}'),
       onTap: onTap,
