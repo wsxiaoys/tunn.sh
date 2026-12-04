@@ -323,34 +323,16 @@ func TestEditNode(t *testing.T) {
 		t.Errorf("edit view:\n%s", v)
 	}
 	m = typeText(m, "-1")
-	m = send(m, keyPress("tab"), keyPress("tab"), keyPress(" "), keyPress("enter"))
+	m = send(m, keyPress("tab"), keyPress("tab"), keyPress(" "), keyPress("esc"))
 	if mem := member(t, ms, m.roomID, "gpu-1"); !mem.Reachable {
 		t.Fatalf("edited = %+v", mem)
 	}
 	// Dots are not allowed in names any more (single DNS label).
 	m = send(m, keyPress("e"))
 	m = typeText(m, ".lan")
-	m = send(m, keyPress("tab"), keyPress("tab"), keyPress("enter"))
+	m = send(m, keyPress("esc"))
 	if m.mode != modeForm || !strings.Contains(m.formErr, "a-z 0-9") {
 		t.Fatalf("formErr = %q", m.formErr)
-	}
-}
-
-// Enter saves from the Name field without tabbing to the end of the form: the
-// footer promises it, and the Nodes form has fields (note, access) after Name.
-func TestEditNodeEnterSavesFromName(t *testing.T) {
-	m, ms := newTestModel(t, 100, 30)
-	ms.AddMember(m.roomID, newKey(t, ""), "gpu", nodeOnly)
-	m.refresh()
-	m = send(m, keyPress("e")) // focus starts on Name
-	m.inputs[fieldName].SetValue("")
-	m = typeText(m, "hermes-agent")
-	m = send(m, keyPress("enter"))
-	if m.mode != modeNormal {
-		t.Fatalf("enter on Name should save, form still open: %q", m.formErr)
-	}
-	if mem := member(t, ms, m.roomID, "hermes-agent"); !mem.Node {
-		t.Fatalf("rename via enter did not save: %+v", mem)
 	}
 }
 
@@ -373,7 +355,7 @@ func TestEditNodeNote(t *testing.T) {
 	if m.mode != modeForm {
 		t.Fatalf("dialog should close on enter, mode=%v", m.mode)
 	}
-	m = send(m, keyPress("tab"), keyPress("enter"))
+	m = send(m, keyPress("esc"))
 	if m.mode != modeNormal {
 		t.Fatalf("form still open: %q", m.formErr)
 	}
@@ -461,7 +443,7 @@ func TestEditNodeLongNoteDialog(t *testing.T) {
 	if a, b := lineOf("remote"), lineOf("used"); a < 0 || b < 0 || a == b {
 		t.Errorf("long note did not wrap in the dialog:\n%s", plain(m))
 	}
-	m = send(m, keyPress("enter"), keyPress("tab"), keyPress("enter"))
+	m = send(m, keyPress("enter"), keyPress("esc"))
 	if m.mode != modeNormal {
 		t.Fatalf("form still open: %q", m.formErr)
 	}
@@ -474,7 +456,7 @@ func TestRenameSelf(t *testing.T) {
 	m, _ := newTestModel(t, 100, 30)
 	m = send(m, keyPress("2"), keyPress("e"))
 	m = typeText(m, "-laptop")
-	m = send(m, keyPress("enter"), tickMsg(time.Now()))
+	m = send(m, keyPress("esc"), tickMsg(time.Now()))
 	if m.mode == modeClosed || m.self != "admin-laptop" {
 		t.Fatalf("after self rename: mode=%v self=%q", m.mode, m.self)
 	}

@@ -94,12 +94,9 @@ func (m Model) formKey(msg tea.KeyPressMsg) (tea.Model, tea.Cmd) {
 		return m.moveFocus(-1)
 	case "ctrl+s", "enter":
 		if m.editing != "" {
-			if m.saveEdit() {
-				m.mode, m.editing = modeNormal, ""
-			}
 			return m, nil
 		}
-		// Enter always saves: a form's text fields never use it to
+		// Enter always saves when adding: a form's text fields never use it to
 		// advance, and the note/access rows act on space (below).
 		return m.submit()
 	case " ", "space":
@@ -276,71 +273,55 @@ func (m Model) submit() (tea.Model, tea.Cmd) {
 		err  error
 		verb = "updated"
 	)
-	if m.editing != "" {
-		cur, ok := m.room.Member(m.editing)
-		if !ok {
-			m.mode = modeNormal
+	keyLine := strings.TrimSpace(m.inputs[fieldKey].Value())
+	if keyLine == "" {
+		m.formErr = "paste the node's public key (e.g. ~/.ssh/id_ed25519.pub)"
+		return m.setFocus(fieldKey)
+	}
+	norm, kerr := store.NormalizeKey(keyLine)
+	if kerr != nil {
+		m.formErr = kerr.Error()
+		return m, nil
+	}
+	room, existing, ok, lerr := m.mesh.Store.Lookup(norm)
+	if lerr != nil {
+		m.formErr = store.ErrUnavailable.Error()
+		return m, nil
+	}
+	if ok {
+		// The same key may be both a node and an ssh device: grant
+		// this tab's side to the existing key.
+		switch {
+		case room.ID != m.roomID:
+			m.formErr = "this key belongs to room " + room.ID + "; close that room (x) to release it"
+			return m, nil
+		case nodeTab && existing.Node:
+			m.formErr = "this key is already node " + existing.Name + " (e to edit)"
+			return m, nil
+		case !nodeTab && existing.Kind != "":
+			m.formErr = "this key already has ssh access: " + existing.Name
 			return m, nil
 		}
 		if name == "" {
-			name = cur.Name
+			name = existing.Name
 		}
-		a := cur.Access
+		a := existing.Access
 		if nodeTab {
-			a.Reachable = m.reach
-		}
-		mem, err = m.mesh.UpdateMember(m.roomID, cur.Name, name, a)
-	} else {
-		keyLine := strings.TrimSpace(m.inputs[fieldKey].Value())
-		if keyLine == "" {
-			m.formErr = "paste the node's public key (e.g. ~/.ssh/id_ed25519.pub)"
-			return m.setFocus(fieldKey)
-		}
-		norm, kerr := store.NormalizeKey(keyLine)
-		if kerr != nil {
-			m.formErr = kerr.Error()
-			return m, nil
-		}
-		room, existing, ok, lerr := m.mesh.Store.Lookup(norm)
-		if lerr != nil {
-			m.formErr = store.ErrUnavailable.Error()
-			return m, nil
-		}
-		if ok {
-			// The same key may be both a node and an ssh device: grant
-			// this tab's side to the existing key.
-			switch {
-			case room.ID != m.roomID:
-				m.formErr = "this key belongs to room " + room.ID + "; close that room (x) to release it"
-				return m, nil
-			case nodeTab && existing.Node:
-				m.formErr = "this key is already node " + existing.Name + " (e to edit)"
-				return m, nil
-			case !nodeTab && existing.Kind != "":
-				m.formErr = "this key already has ssh access: " + existing.Name
-				return m, nil
-			}
-			if name == "" {
-				name = existing.Name
-			}
-			a := existing.Access
-			if nodeTab {
-				a.Node, a.Reachable = true, m.reach
-			} else {
-				a.Kind = store.KindSSH
-			}
-			mem, err = m.mesh.UpdateMember(m.roomID, existing.Name, name, a)
+			a.Node, a.Reachable = true, m.reach
 		} else {
-			if name == m.suggested {
-				name = "" // keep it automatic: the first connect may refine it
-			}
-			a := store.Access{Kind: store.KindSSH}
-			if nodeTab {
-				a = store.Access{Node: true, Reachable: m.reach}
-			}
-			mem, err = m.mesh.AddMember(m.roomID, keyLine, name, a)
-			verb = "authorized"
+			a.Kind = store.KindSSH
 		}
+		mem, err = m.mesh.UpdateMember(m.roomID, existing.Name, name, a)
+	} else {
+		if name == m.suggested {
+			name = "" // keep it automatic: the first connect may refine it
+		}
+		a := store.Access{Kind: store.KindSSH}
+		if nodeTab {
+			a = store.Access{Node: true, Reachable: m.reach}
+		}
+		mem, err = m.mesh.AddMember(m.roomID, keyLine, name, a)
+		verb = "authorized"
 	}
 	if err == nil && nodeTab {
 		// The note is room metadata; set it on the member that
