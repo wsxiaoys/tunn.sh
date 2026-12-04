@@ -630,7 +630,7 @@ func agyRoot(home string) string {
 // agySummariesSQL reads a window of the conversation index, newest first: the
 // bound keeps a large history from turning a fetch into a full table scan, and
 // the pane's own conversation is by construction among the most recent rows.
-const agySummariesSQL = "SELECT conversation_id, last_modified_time, workspace_uris" +
+const agySummariesSQL = "SELECT conversation_id, last_modified_time, workspace_uris, parent_conversation_id" +
 	" FROM conversation_summaries ORDER BY last_modified_time DESC LIMIT 50"
 
 // resolveAntigravity binds an agy pane to its conversation. Antigravity records
@@ -667,11 +667,20 @@ func resolveAntigravity(ctx context.Context, home string, p paneProc) (transcrip
 // rows. A row is a candidate when its recorded workspace contains the pane's
 // cwd and it was last written no earlier than the pane started; a single
 // candidate is the proof, and anything else (none, or a tie) is not.
+//
+// Antigravity records a conversation TREE: the user's session is the root row
+// and every subagent it launches is a child row (parent_conversation_id set)
+// that inherits the same workspace_uris. A pane therefore almost never has
+// exactly one matching row in a workspace it has worked in — it has one per
+// subagent it spawned — so any row naming a parent is skipped: a child is the
+// pane's OWN session's subagent run, never the session itself. Two ROOT rows
+// in one workspace remain a tie, still pending.
 func agyConversation(out []byte, p paneProc) string {
 	var rows []struct {
-		ID  string `json:"conversation_id"`
-		Mod string `json:"last_modified_time"`
-		WS  string `json:"workspace_uris"`
+		ID     string `json:"conversation_id"`
+		Mod    string `json:"last_modified_time"`
+		WS     string `json:"workspace_uris"`
+		Parent string `json:"parent_conversation_id"`
 	}
 	if json.Unmarshal(out, &rows) != nil {
 		return ""
@@ -681,6 +690,9 @@ func agyConversation(out []byte, p paneProc) string {
 	for _, r := range rows {
 		if r.ID == "" {
 			continue
+		}
+		if r.Parent != "" {
+			continue // a cascade child of this pane's session, not the session
 		}
 		if p.start > 0 {
 			if t := agyTime(r.Mod); t > 0 && t+1 < p.start {
