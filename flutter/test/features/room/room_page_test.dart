@@ -814,7 +814,7 @@ void main() {
     );
 
     testWidgets(
-      'leads agent rows with workspace label and moves tab label into subtitle',
+      'combines workspace label and tab label in agent row title',
       (tester) async {
         tester.view.physicalSize = const Size(800, 1400);
         tester.view.devicePixelRatio = 1.0;
@@ -862,11 +862,11 @@ void main() {
           const ValueKey('room-agent-row:laptop:w1:p0'),
         );
         expect(
-          find.descendant(of: numberedRow, matching: find.text('backend')),
+          find.descendant(of: numberedRow, matching: find.text('backend/1')),
           findsOneWidget,
         );
         expect(
-          find.descendant(of: numberedRow, matching: find.text('laptop · 1')),
+          find.descendant(of: numberedRow, matching: find.text('laptop')),
           findsOneWidget,
         );
 
