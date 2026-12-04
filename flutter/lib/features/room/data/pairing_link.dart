@@ -3,8 +3,8 @@ import 'package:conduit/core/app_failure.dart';
 /// The relay a pairing link uses when it names none (the hosted service).
 const String defaultPairingRelay = 'wss://relay.tunn.sh';
 
-/// The relay's control WebSocket path (`relayproto.PathControl`).
-const String controlPath = '/v1/control';
+/// The relay's pairing WebSocket path (`relayproto.PathPair`).
+const String pairPath = '/v1/pair';
 
 /// A pairing link the room TUI shows as a QR code and copies to the clipboard:
 /// `https://<app-host>/pair#t=<secret>[&relay=<ws-url>]`.
@@ -16,7 +16,7 @@ class PairingLink {
   const PairingLink({
     required this.secret,
     required this.origin,
-    required this.controlUri,
+    required this.pairUri,
   });
 
   /// Parses a pasted or scanned pairing link, throwing [PairingLinkException]
@@ -62,7 +62,7 @@ class PairingLink {
     return PairingLink(
       secret: secret,
       origin: _origin(uri),
-      controlUri: _controlUri(relay.isEmpty ? defaultPairingRelay : relay),
+      pairUri: _pairUri(relay.isEmpty ? defaultPairingRelay : relay),
     );
   }
 
@@ -73,14 +73,14 @@ class PairingLink {
   /// `Origin` header and signed into the sign-in message.
   final String origin;
 
-  /// The relay's control socket: the link's relay (default
-  /// [defaultPairingRelay]) plus [controlPath].
-  final Uri controlUri;
+  /// The relay's pairing socket: the link's relay (default
+  /// [defaultPairingRelay]) plus [pairPath].
+  final Uri pairUri;
 
   /// The relay's own host as its HTTP `Host` header reads it — the port only
   /// when it is not the scheme's default — which is what the relay signs
   /// against (`r.Host`).
-  String get relayHost => hostHeader(controlUri);
+  String get relayHost => hostHeader(pairUri);
 
   static String _origin(Uri uri) {
     final defaultPort = uri.scheme == 'https' ? 443 : 80;
@@ -91,7 +91,7 @@ class PairingLink {
     return '${uri.scheme}://$host';
   }
 
-  static Uri _controlUri(String relay) {
+  static Uri _pairUri(String relay) {
     final uri = Uri.tryParse(relay);
     if (uri == null ||
         (uri.scheme != 'wss' && uri.scheme != 'ws') ||
@@ -105,7 +105,7 @@ class PairingLink {
     while (base.endsWith('/')) {
       base = base.substring(0, base.length - 1);
     }
-    return Uri.parse('$base$controlPath');
+    return Uri.parse('$base$pairPath');
   }
 
   @override
@@ -113,10 +113,10 @@ class PairingLink {
       other is PairingLink &&
       other.secret == secret &&
       other.origin == origin &&
-      other.controlUri == controlUri;
+      other.pairUri == pairUri;
 
   @override
-  int get hashCode => Object.hash(secret, origin, controlUri);
+  int get hashCode => Object.hash(secret, origin, pairUri);
 }
 
 /// The HTTP `Host` header for [uri]: host (bracketed when IPv6) plus the port

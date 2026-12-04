@@ -16,7 +16,7 @@ import '../../support/test_doubles.dart';
 
 const _link = 'https://app.tunn.sh/pair#t=secret123';
 
-/// A relay control socket the test scripts: it answers the hello with what the
+/// A relay pairing socket the test scripts: it answers the hello with what the
 /// test pushes next.
 class _ScriptedSocket implements PairingSocket {
   final StreamController<Object?> server = StreamController<Object?>();
@@ -66,7 +66,6 @@ class _Harness {
           sockets.add(s);
           return s;
         },
-        snapshotTimeout: const Duration(milliseconds: 10),
       ),
     );
     await controller.init();
@@ -131,9 +130,12 @@ void main() {
       expect(c.pairingPhase, PairingPhase.pending);
       expect(c.pairingFingerprint, 'SHA256:fp');
 
-      socket
-        ..push({'type': 'welcome', 'room': 'ab12', 'name': 'iphone'})
-        ..push({'type': 'room', 'room': 'ab12', 'jump': 'tunn.sh'});
+      socket.push({
+        'type': 'welcome',
+        'room': 'ab12',
+        'name': 'iphone',
+        'jump': 'tunn.sh',
+      });
       await done;
       expect(socket.closed, isTrue);
       expect(c.pairingPhase, PairingPhase.idle);
@@ -153,10 +155,10 @@ void main() {
       await pumpEventQueue();
       h.sockets.single
         ..challenge()
-        ..push({'type': 'welcome', 'room': 'ab12', 'name': 'iphone'})
         ..push({
-          'type': 'room',
+          'type': 'welcome',
           'room': 'ab12',
+          'name': 'iphone',
           'jump': 'ssh.example.com:2222',
         });
       await done;
@@ -266,10 +268,13 @@ void main() {
       expect(find.widgetWithText(OutlinedButton, 'Cancel'), findsOneWidget);
       expect(find.text('Paste pairing link'), findsNothing);
 
-      socket.push({'type': 'welcome', 'room': 'ab12', 'name': 'iphone'});
-      // No room snapshot follows: the client finishes after its short wait.
+      socket.push({
+        'type': 'welcome',
+        'room': 'ab12',
+        'name': 'iphone',
+        'jump': 'tunn.sh',
+      });
       await tester.pump();
-      await tester.pump(const Duration(milliseconds: 20));
       await tester.pumpAndSettle();
       expect(socket.closed, isTrue);
       expect(h.client.fetchCount, 1);

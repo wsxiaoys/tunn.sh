@@ -178,7 +178,7 @@ class RoomController extends ChangeNotifier {
   Future<void> connect() => _refresh();
 
   /// Pairs this app's key with a room from a pairing link (scanned from the
-  /// TUI's QR code or pasted), over the relay's `/v1/control` WebSocket, then
+  /// TUI's QR code or pasted), over the relay's `/v1/pair` WebSocket, then
   /// connects to the room. Returns once pairing settles; a failure is left in
   /// [pairingError], a cancel leaves no error.
   Future<void> pairWithLink(String raw) async {
@@ -223,7 +223,7 @@ class RoomController extends ChangeNotifier {
     }
     if (!identical(_pairing, session)) return;
     _endPairing(null);
-    // A self-hosted relay names its SSH address in the welcome snapshot; the
+    // A self-hosted relay names its SSH address in the welcome; the
     // room is then fetched there.
     final jump = parseJumpAddress(welcome.jump);
     if (jump != null && jump != _relay) {
