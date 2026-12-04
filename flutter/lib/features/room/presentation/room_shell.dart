@@ -10,6 +10,7 @@ import 'package:conduit/features/browser/data/tunn_socks_proxy.dart';
 import 'package:conduit/features/browser/presentation/browser_page.dart';
 import 'package:conduit/features/browser/presentation/browser_workspace_controller.dart';
 import 'package:conduit/features/demo/presentation/demo_terminal_page.dart';
+import 'package:conduit/features/room/data/native_room_watch.dart';
 import 'package:conduit/features/room/data/netcheck_probe.dart';
 import 'package:conduit/features/room/data/ping_probe.dart';
 import 'package:conduit/features/room/domain/room_identity.dart';
@@ -23,6 +24,7 @@ import 'package:conduit/features/sftp/domain/upload_manifest.dart';
 import 'package:conduit/features/terminal/data/tunn_dial_library.dart';
 import 'package:conduit/features/terminal/domain/ssh_terminal_repository.dart';
 import 'package:conduit/features/terminal/presentation/terminal_page.dart';
+import 'package:conduit/features/terminal/presentation/terminal_session_controller.dart';
 import 'package:conduit/features/terminal/presentation/terminal_workspace_controller.dart';
 import 'package:flutter/material.dart';
 
@@ -41,6 +43,7 @@ class RoomShell extends StatefulWidget {
     required this.browserStorage,
     this.socksProxy,
     this.dialLibrary,
+    this.roomWatch,
     this.netcheckProbe = const IsolateNetcheckProbe(),
     this.pingProbe = const IsolatePingProbe(),
     this.relayHostKey = '',
@@ -68,6 +71,10 @@ class RoomShell extends StatefulWidget {
   /// left by a suspend is not reused.
   final TunnDialLibrary? dialLibrary;
 
+  /// Live `info --json --watch` source, or null to disable watching (tests and
+  /// builds without the embedded engine).
+  final RoomWatchSource? roomWatch;
+
   /// The local NAT/edge probe the Room info page runs. Injectable for tests.
   final NetcheckProbe netcheckProbe;
 
@@ -85,10 +92,24 @@ class RoomShell extends StatefulWidget {
 }
 
 class _RoomShellState extends State<RoomShell> with WidgetsBindingObserver {
+  static const _tabJumpTimeout = Duration(seconds: 15);
+
   bool _terminalPageOpen = false;
   bool _browserPageOpen = false;
   bool _demoPageOpen = false;
   bool _roomInfoPageOpen = false;
+  bool _appForeground = true;
+
+  RoomWatchHandle? _watchHandle;
+  StreamSubscription<String>? _watchSubscription;
+  RoomWatchSource? _watchedSource;
+  RelayConfig? _watchedRelay;
+  String? _watchedIdentityKey;
+  String? _watchedRelayHostKey;
+
+  TerminalSessionController? _pendingJumpSession;
+  VoidCallback? _pendingJumpListener;
+  Timer? _pendingJumpTimer;
 
   /// The room-wide Browser tabs, owned here so they outlive any single Browser
   /// page: navigating back to Room or Terminal keeps every tab alive, and they
@@ -108,19 +129,48 @@ class _RoomShellState extends State<RoomShell> with WidgetsBindingObserver {
     );
     unawaited(_browserWorkspace.loadPersisted());
     WidgetsBinding.instance.addObserver(this);
+    final lifecycle = WidgetsBinding.instance.lifecycleState;
+    _appForeground = lifecycle == null || lifecycle == AppLifecycleState.resumed;
     WidgetsBinding.instance.addPostFrameCallback((_) {
       unawaited(widget.roomController.init());
     });
-    widget.roomController.addListener(_syncSocksProxy);
+    widget.roomController.addListener(_onRoomControllerChanged);
+    _syncRoomWatch();
+  }
+
+  @override
+  void didUpdateWidget(covariant RoomShell oldWidget) {
+    super.didUpdateWidget(oldWidget);
+    var resyncWatch = false;
+    if (oldWidget.roomController != widget.roomController) {
+      oldWidget.roomController.removeListener(_onRoomControllerChanged);
+      widget.roomController.addListener(_onRoomControllerChanged);
+      _syncSocksProxy();
+      resyncWatch = true;
+    }
+    if (oldWidget.roomWatch != widget.roomWatch ||
+        oldWidget.relayHostKey != widget.relayHostKey) {
+      resyncWatch = true;
+    }
+    if (resyncWatch) {
+      _syncRoomWatch();
+    }
   }
 
   @override
   void dispose() {
+    _cancelPendingTabJump();
+    _stopRoomWatch();
     WidgetsBinding.instance.removeObserver(this);
-    widget.roomController.removeListener(_syncSocksProxy);
+    widget.roomController.removeListener(_onRoomControllerChanged);
     widget.socksProxy?.stop();
     _browserWorkspace.dispose();
     super.dispose();
+  }
+
+  void _onRoomControllerChanged() {
+    _syncSocksProxy();
+    _syncRoomWatch();
   }
 
   @override
@@ -129,13 +179,104 @@ class _RoomShellState extends State<RoomShell> with WidgetsBindingObserver {
     // resumed edge the sockets the proxy pooled while backgrounded are stale,
     // so drop them (keeping the loopback listener the web view is bound to).
     if (state == AppLifecycleState.resumed) {
+      _appForeground = true;
       _resetSocksPool();
       // The relay connections the dial engine pooled while backgrounded are
       // stale too: drop them so the next terminal open / room refresh dials on
       // a fresh socket instead of stalling on a half-open one. A library that
       // predates tunn_relay_reset is a no-op.
       widget.dialLibrary?.resetRelay();
+      // Restart the watch over the fresh relay connection if visible.
+      _stopRoomWatch();
+      _syncRoomWatch();
+    } else {
+      _appForeground = false;
+      _syncRoomWatch();
     }
+  }
+
+  bool get _isRoomPageVisible =>
+      !_terminalPageOpen &&
+      !_browserPageOpen &&
+      !_demoPageOpen &&
+      !_roomInfoPageOpen;
+
+  bool get _shouldWatchRoom {
+    if (widget.roomWatch == null || !_isRoomPageVisible || !_appForeground) {
+      return false;
+    }
+    final controller = widget.roomController;
+    return controller.room != null &&
+        controller.identity != null &&
+        controller.status != RoomStatus.needsSetup &&
+        controller.status != RoomStatus.loading;
+  }
+
+  /// Keeps the `info --json --watch` stream subscribed iff the Room page is
+  /// visible, the app is foregrounded, and the room is loaded.
+  void _syncRoomWatch() {
+    if (!_shouldWatchRoom) {
+      _stopRoomWatch();
+      return;
+    }
+    final source = widget.roomWatch!;
+    final controller = widget.roomController;
+    final relay = controller.relay;
+    final identity = controller.identity!;
+    final idKey = identity.publicKeyOpenSsh;
+    if (_watchHandle != null &&
+        identical(_watchedSource, source) &&
+        _watchedRelay == relay &&
+        _watchedIdentityKey == idKey &&
+        _watchedRelayHostKey == widget.relayHostKey) {
+      return;
+    }
+    _stopRoomWatch();
+    final handle = source.start(
+      relay: relay,
+      identity: identity,
+      relayHostKey: widget.relayHostKey,
+    );
+    _watchHandle = handle;
+    _watchedSource = source;
+    _watchedRelay = relay;
+    _watchedIdentityKey = idKey;
+    _watchedRelayHostKey = widget.relayHostKey;
+    _watchSubscription = handle.lines.listen(
+      (line) {
+        if (!identical(_watchHandle, handle)) return;
+        widget.roomController.applyWatchedLine(line);
+      },
+      onError: (Object _) {
+        // Ignore watch stream errors: never enter RoomStatus.error or wipe the
+        // room. Mount/resume refreshSilently() is the recovery backstop.
+      },
+      onDone: () {
+        if (identical(_watchHandle, handle)) {
+          _watchSubscription = null;
+          _watchHandle = null;
+          _watchedSource = null;
+          _watchedRelay = null;
+          _watchedIdentityKey = null;
+          _watchedRelayHostKey = null;
+        }
+      },
+    );
+  }
+
+  void _stopRoomWatch() {
+    final handle = _watchHandle;
+    final sub = _watchSubscription;
+    _watchHandle = null;
+    _watchSubscription = null;
+    _watchedSource = null;
+    _watchedRelay = null;
+    _watchedIdentityKey = null;
+    _watchedRelayHostKey = null;
+    if (sub != null) {
+      unawaited(sub.cancel());
+    }
+    handle?.stop();
   }
 
   /// Re-establishes the proxy on a foreground resume: drops its pooled node
@@ -296,10 +437,17 @@ class _RoomShellState extends State<RoomShell> with WidgetsBindingObserver {
     );
   }
 
-  Future<void> _openTerminal(RoomNode node) async {
+  Future<void> _openTerminal(RoomNode node, {String? initialTabId}) async {
     if (_terminalPageOpen) return;
     _terminalPageOpen = true;
-    widget.workspaceController.open(widget.roomController.hostFor(node));
+    _syncRoomWatch();
+    final session = widget.workspaceController.open(
+      widget.roomController.hostFor(node),
+    );
+    if (initialTabId != null && initialTabId.isNotEmpty) {
+      session.showTerminalView();
+      _scheduleTabJump(session, initialTabId);
+    }
     await Navigator.of(context).push(
       MaterialPageRoute<void>(
         builder: (_) => TerminalPage(
@@ -311,7 +459,44 @@ class _RoomShellState extends State<RoomShell> with WidgetsBindingObserver {
         ),
       ),
     );
+    _cancelPendingTabJump();
     _terminalPageOpen = false;
+    if (mounted) {
+      _syncRoomWatch();
+    }
+  }
+
+  void _scheduleTabJump(TerminalSessionController session, String tabId) {
+    _cancelPendingTabJump();
+    if (session.tabs.any((tab) => tab.id == tabId)) {
+      unawaited(session.selectTab(tabId));
+      return;
+    }
+    void onSessionChanged() {
+      if (session.tabs.any((tab) => tab.id == tabId)) {
+        _cancelPendingTabJump();
+        unawaited(session.selectTab(tabId));
+      }
+    }
+
+    _pendingJumpSession = session;
+    _pendingJumpListener = onSessionChanged;
+    session.addListener(onSessionChanged);
+    _pendingJumpTimer = Timer(_tabJumpTimeout, _cancelPendingTabJump);
+  }
+
+  void _cancelPendingTabJump() {
+    _pendingJumpTimer?.cancel();
+    _pendingJumpTimer = null;
+    final session = _pendingJumpSession;
+    final listener = _pendingJumpListener;
+    _pendingJumpSession = null;
+    _pendingJumpListener = null;
+    if (session != null &&
+        listener != null &&
+        widget.workspaceController.sessions.contains(session)) {
+      session.removeListener(listener);
+    }
   }
 
   /// Opens [url] in the room Browser from a tap on a terminal-printed link:
@@ -329,6 +514,7 @@ class _RoomShellState extends State<RoomShell> with WidgetsBindingObserver {
   Future<void> _openDemo() async {
     if (_demoPageOpen) return;
     _demoPageOpen = true;
+    _syncRoomWatch();
     await Navigator.of(context).push(
       MaterialPageRoute<void>(
         builder: (_) => DemoTerminalPage(
@@ -338,6 +524,9 @@ class _RoomShellState extends State<RoomShell> with WidgetsBindingObserver {
       ),
     );
     _demoPageOpen = false;
+    if (mounted) {
+      _syncRoomWatch();
+    }
   }
 
   /// Opens the room-wide Browser on its active tab (Home only when no tab is
@@ -346,6 +535,7 @@ class _RoomShellState extends State<RoomShell> with WidgetsBindingObserver {
   Future<void> _openBrowser() async {
     if (_browserPageOpen) return;
     _browserPageOpen = true;
+    _syncRoomWatch();
     unawaited(_browserWorkspace.ensureProxy());
     await Navigator.of(context).push(
       MaterialPageRoute<void>(
@@ -357,6 +547,9 @@ class _RoomShellState extends State<RoomShell> with WidgetsBindingObserver {
       ),
     );
     _browserPageOpen = false;
+    if (mounted) {
+      _syncRoomWatch();
+    }
   }
 
   Future<void> _openAppearance() async {
@@ -371,6 +564,7 @@ class _RoomShellState extends State<RoomShell> with WidgetsBindingObserver {
   Future<void> _openRoomInfo() async {
     if (_roomInfoPageOpen) return;
     _roomInfoPageOpen = true;
+    _syncRoomWatch();
     await Navigator.of(context).push(
       MaterialPageRoute<void>(
         builder: (_) => RoomInfoPage(
@@ -383,6 +577,9 @@ class _RoomShellState extends State<RoomShell> with WidgetsBindingObserver {
       ),
     );
     _roomInfoPageOpen = false;
+    if (mounted) {
+      _syncRoomWatch();
+    }
   }
 
   /// Locks the app at once; the terminal sessions are torn down in the

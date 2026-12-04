@@ -265,6 +265,26 @@ class RoomController extends ChangeNotifier {
 
   Future<void> refresh() => _refresh();
 
+  /// Applies one raw line from `info --json --watch`. Unparsable lines and
+  /// `{"error":...}` notices are ignored so a stream end never puts the room
+  /// into [RoomStatus.error] or clears the node list.
+  void applyWatchedLine(String line) {
+    final parsed = RoomInfo.tryParse(line);
+    if (parsed == null) return;
+    applyWatchedRoom(parsed);
+  }
+
+  /// Applies a live `info --json --watch` snapshot (room + nodes + agents)
+  /// without writing the local cache. Clears any stale error line and moves
+  /// the room to [RoomStatus.ready].
+  void applyWatchedRoom(RoomInfo room) {
+    if (_status == RoomStatus.needsSetup) return;
+    _room = room;
+    _errorMessage = null;
+    _status = RoomStatus.ready;
+    notifyListeners();
+  }
+
   /// Re-fetches the node list for a foreground resume WITHOUT flashing the
   /// loading/connecting UI. A transient failure keeps the last-good room.
   Future<void> refreshSilently() async {

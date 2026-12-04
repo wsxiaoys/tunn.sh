@@ -374,6 +374,22 @@ class TerminalSessionController extends ChangeNotifier {
     _returnToChatTabId = null;
   }
 
+  /// Forces this session into the Terminal view, overriding any default or
+  /// prior Chat preference and settling a pending opening view immediately.
+  void showTerminalView() {
+    cancelReturnToChat();
+    _userPreferChat = false;
+    _openingViewTimer?.cancel();
+    _openingViewTimer = null;
+    final wasPending = _openingViewPending;
+    _openingViewPending = false;
+    if (_chatView) {
+      _exitChatView();
+    } else if (wasPending) {
+      _notifyStatus();
+    }
+  }
+
   /// Arms the opening-view timeout, so a node that never answers a state poll
   /// still lands on the terminal rather than holding the loading state.
   void _startOpeningViewTimeout() {

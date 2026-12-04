@@ -6,9 +6,16 @@ import 'package:conduit/features/browser/presentation/browser_controller.dart';
 import 'package:conduit/features/browser/presentation/browser_workspace_controller.dart';
 import 'package:conduit/features/room/domain/room_info.dart';
 import 'package:conduit/features/room/presentation/room_controller.dart';
+import 'package:conduit/features/terminal/domain/term_state.dart';
 import 'package:conduit/features/terminal/presentation/terminal_session_controller.dart';
 import 'package:conduit/features/terminal/presentation/terminal_workspace_controller.dart';
+import 'package:conduit/features/terminal/presentation/widgets/terminal_tab_selector.dart';
 import 'package:flutter/material.dart';
+
+/// Callback to open a node's terminal, optionally jumping straight to a
+/// specific muxer tab (e.g. from a cross-node agent row).
+typedef OpenTerminalCallback =
+    void Function(RoomNode node, {String? initialTabId});
 
 /// The room home: the room's name, your identity in it, and the live list of
 /// nodes you can reach — the same shape `app.tunn.sh` renders. Tapping an
@@ -36,7 +43,7 @@ class RoomPage extends StatelessWidget {
   final TerminalWorkspaceController workspace;
 
   final AppPalette palette;
-  final ValueChanged<RoomNode> onOpenTerminal;
+  final OpenTerminalCallback onOpenTerminal;
   final VoidCallback onOpenAppearance;
 
   /// Opens the Room info page (netcheck + per-node ping). The room header
@@ -118,6 +125,7 @@ class RoomPage extends StatelessWidget {
     final session = _sessionFor(controller, node);
     return _NodeCard(
       node: node,
+      palette: palette,
       sessionLive: session != null,
       onOpenTerminal: () => onOpenTerminal(node),
       onEndSession: session == null
@@ -187,6 +195,7 @@ class RoomPage extends StatelessWidget {
 
     final theme = Theme.of(context);
     final colorScheme = theme.colorScheme;
+    final activeAgents = _activeAgents(room);
     return RefreshIndicator(
       color: colorScheme.primary,
       onRefresh: controller.refresh,
@@ -203,6 +212,25 @@ class RoomPage extends StatelessWidget {
           if (browser != null && onOpenBrowser != null) ...[
             _BrowserEntry(browser: browser!, onTap: onOpenBrowser!),
             const SizedBox(height: TunnSpace.xl),
+          ],
+          if (activeAgents.isNotEmpty) ...[
+            const TunnSectionLabel('Agents'),
+            const SizedBox(height: TunnSpace.md),
+            for (final entry in activeAgents) ...[
+              _AgentRow(
+                node: entry.node,
+                agent: entry.agent,
+                palette: palette,
+                onTap: entry.node.online
+                    ? () => onOpenTerminal(
+                        entry.node,
+                        initialTabId: entry.agent.tab,
+                      )
+                    : null,
+              ),
+              const SizedBox(height: 8),
+            ],
+            const SizedBox(height: TunnSpace.md),
           ],
           Row(
             children: [
@@ -367,12 +395,14 @@ class _BrowserEntry extends StatelessWidget {
 class _NodeCard extends StatelessWidget {
   const _NodeCard({
     required this.node,
+    required this.palette,
     required this.sessionLive,
     required this.onOpenTerminal,
     this.onEndSession,
   });
 
   final RoomNode node;
+  final AppPalette palette;
 
   /// Whether the workspace holds an open session for this node: the card shows
   /// a session badge and long-press offers to end it.
@@ -411,6 +441,11 @@ class _NodeCard extends StatelessWidget {
   @override
   Widget build(BuildContext context) {
     final online = node.online;
+    final brightness = Theme.of(context).brightness;
+    final agentSummary = _nodeAgentSummary(node);
+    final badgeColor = agentSummary == null
+        ? null
+        : agentStatusColor(agentSummary.state, palette, brightness);
     return Opacity(
       opacity: online ? 1.0 : 0.55,
       child: TunnListRow(
@@ -433,6 +468,16 @@ class _NodeCard extends StatelessWidget {
           if (sessionLive) 'session live — long-press to end',
         ].join(' · '),
         subtitleMaxLines: 2,
+        accessory: agentSummary != null && badgeColor != null
+            ? _fittedAccessory(
+                context,
+                TunnStatusPill(
+                  key: ValueKey('node-agent-summary:${node.name}'),
+                  label: agentSummary.label,
+                  color: badgeColor,
+                ),
+              )
+            : null,
         // A tappable node reads as a disclosure row, matching the Browser
         // entry above; an offline node opens nothing, so it gets no chevron.
         trailing: [
@@ -443,6 +488,148 @@ class _NodeCard extends StatelessWidget {
             ),
         ],
       ),
+    );
+  }
+}
+
+/// Bounds a status pill inside [TunnListRow]'s non-flexible accessory slot so
+/// narrow viewports (e.g. 320pt) scale the pill down instead of overflowing or
+/// squeezing the title/subtitle to zero width.
+Widget _fittedAccessory(BuildContext context, Widget child) {
+  final maxWidth = (MediaQuery.sizeOf(context).width * 0.42).clamp(96.0, 220.0);
+  return ConstrainedBox(
+    constraints: BoxConstraints(maxWidth: maxWidth),
+    child: FittedBox(
+      fit: BoxFit.scaleDown,
+      alignment: Alignment.centerRight,
+      child: child,
+    ),
+  );
+}
+
+typedef _ActiveAgentEntry = ({RoomNode node, RoomAgent agent});
+
+int _agentStateOrder(AgentState state) => switch (state) {
+  AgentState.blocked => 0,
+  AgentState.error => 1,
+  AgentState.done => 2,
+  AgentState.working => 3,
+  AgentState.idle => 4,
+};
+
+/// Active agents across all nodes, ordered by urgency (`blocked` -> `error` ->
+/// `done` -> `working`). `AgentState.idle` agents are omitted.
+List<_ActiveAgentEntry> _activeAgents(RoomInfo room) {
+  final entries = <_ActiveAgentEntry>[
+    for (final node in room.nodes)
+      for (final agent in node.agents)
+        if (agent.state != AgentState.idle) (node: node, agent: agent),
+  ];
+  entries.sort((a, b) {
+    final byState = _agentStateOrder(
+      a.agent.state,
+    ).compareTo(_agentStateOrder(b.agent.state));
+    if (byState != 0) return byState;
+    final byNode = a.node.name.compareTo(b.node.name);
+    if (byNode != 0) return byNode;
+    final byTab = a.agent.tab.compareTo(b.agent.tab);
+    if (byTab != 0) return byTab;
+    return a.agent.since.compareTo(b.agent.since);
+  });
+  return entries;
+}
+
+/// Compact per-node agent summary capped to the two most urgent non-idle states
+/// with a `+N` remainder for any additional active agents. `AgentState.idle`
+/// agents are omitted. Returns both the label and the most urgent shown state
+/// so the pill's colour matches what is displayed.
+({String label, AgentState state})? _nodeAgentSummary(RoomNode node) {
+  var blocked = 0;
+  var error = 0;
+  var done = 0;
+  var working = 0;
+  for (final agent in node.agents) {
+    switch (agent.state) {
+      case AgentState.blocked:
+        blocked += 1;
+      case AgentState.error:
+        error += 1;
+      case AgentState.done:
+        done += 1;
+      case AgentState.working:
+        working += 1;
+      case AgentState.idle:
+        break;
+    }
+  }
+  final entries = <(AgentState, String, int)>[
+    if (blocked > 0) (AgentState.blocked, '$blocked blocked', blocked),
+    if (error > 0) (AgentState.error, '$error error', error),
+    if (done > 0) (AgentState.done, '$done done', done),
+    if (working > 0) (AgentState.working, '$working working', working),
+  ];
+  if (entries.isEmpty) return null;
+  final shown = entries.take(2).toList();
+  final remainder = entries
+      .skip(2)
+      .fold<int>(0, (sum, entry) => sum + entry.$3);
+  final label = shown.map((entry) => entry.$2).join(' · ');
+  return (
+    label: remainder > 0 ? '$label +$remainder' : label,
+    state: shown.first.$1,
+  );
+}
+
+class _AgentRow extends StatelessWidget {
+  const _AgentRow({
+    required this.node,
+    required this.agent,
+    required this.palette,
+    required this.onTap,
+  });
+
+  final RoomNode node;
+  final RoomAgent agent;
+  final AppPalette palette;
+  final VoidCallback? onTap;
+
+  @override
+  Widget build(BuildContext context) {
+    final theme = Theme.of(context);
+    final brightness = theme.brightness;
+    final color =
+        agentStatusColor(agent.state, palette, brightness) ??
+        theme.colorScheme.primary;
+    final title = agent.title.isNotEmpty
+        ? agent.title
+        : (agent.harness.isNotEmpty ? agent.harness : agent.tab);
+    final subtitle = [
+      node.name,
+      if (agent.workspaceLabel.isNotEmpty) agent.workspaceLabel,
+    ].join(' · ');
+    return TunnListRow(
+      key: ValueKey('room-agent-row:${node.name}:${agent.tab}'),
+      onTap: onTap,
+      leading: TunnIconWell(
+        tint: color,
+        child: AgentStatusDot(color: color, size: 10),
+      ),
+      title: title,
+      subtitle: subtitle,
+      accessory: _fittedAccessory(
+        context,
+        TunnStatusPill(
+          label: agentStatusLabel(agent.status),
+          color: color,
+        ),
+      ),
+      trailing: [
+        if (onTap != null)
+          Icon(
+            Icons.chevron_right_rounded,
+            color: theme.colorScheme.onSurfaceVariant,
+          ),
+      ],
     );
   }
 }

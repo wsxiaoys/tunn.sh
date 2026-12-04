@@ -74,7 +74,7 @@ void main() {
         controller: controller,
         workspace: workspace,
         palette: AppPalette.catppuccin,
-        onOpenTerminal: (_) {},
+        onOpenTerminal: (_, {String? initialTabId}) {},
         onOpenAppearance: () {},
         onOpenRoomInfo: () {},
         onLock: () {},

@@ -1,6 +1,7 @@
 import 'dart:convert';
 
 import 'package:conduit/features/room/domain/room_info.dart';
+import 'package:conduit/features/terminal/domain/term_state.dart';
 import 'package:flutter_test/flutter_test.dart';
 
 const _roomLine =
@@ -57,6 +58,47 @@ void main() {
     test('returns null when there is no JSON object', () {
       expect(RoomInfo.tryParse('ssh: command failed'), isNull);
       expect(RoomInfo.tryParse(''), isNull);
+    });
+
+    test('returns null for a watch error line', () {
+      expect(RoomInfo.tryParse('{"error":"unexpected EOF"}'), isNull);
+    });
+
+    test('parses nodes[].agents[] and drops invalid entries', () {
+      const line =
+          '{"room":"ab12","self":"meng","nodes":['
+          '{"name":"laptop","online":true,"agents":['
+          '{"tab":"pane-1","title":"claude fix","workspace":"ws1",'
+          '"workspace_label":"backend","harness":"claude","state":"blocked",'
+          '"kind":"permission","since":"2026-12-04T12:00:00Z"},'
+          '{"tab":"pane-2","title":"codex","state":"working","kind":"permission"},'
+          '{"tab":"","title":"no-tab","state":"working"},'
+          '{"tab":"pane-3","title":"bad-state","state":"exploding"},'
+          '{"tab":"pane-4","state":"idle"}'
+          ']}]}';
+
+      final info = RoomInfo.tryParse(line);
+
+      expect(info, isNotNull);
+      final agents = info!.nodes.single.agents;
+      expect(agents, hasLength(3));
+
+      expect(agents[0].tab, 'pane-1');
+      expect(agents[0].title, 'claude fix');
+      expect(agents[0].workspace, 'ws1');
+      expect(agents[0].workspaceLabel, 'backend');
+      expect(agents[0].harness, 'claude');
+      expect(agents[0].state, AgentState.blocked);
+      expect(agents[0].kind, AgentBlockedKind.permission);
+      expect(agents[0].since, '2026-12-04T12:00:00Z');
+
+      // kind is only kept when state == blocked.
+      expect(agents[1].tab, 'pane-2');
+      expect(agents[1].state, AgentState.working);
+      expect(agents[1].kind, isNull);
+
+      expect(agents[2].tab, 'pane-4');
+      expect(agents[2].state, AgentState.idle);
     });
   });
 
@@ -137,6 +179,41 @@ void main() {
           },
         ],
       });
+    });
+
+    test('RoomInfo.toJson and RoomNode.toJson exclude agents', () {
+      const nodeWithAgents = RoomNode(
+        name: 'laptop',
+        online: true,
+        agents: [
+          RoomAgent(
+            tab: 'pane-1',
+            title: 'claude',
+            status: AgentStatus(
+              state: AgentState.blocked,
+              kind: AgentBlockedKind.permission,
+            ),
+          ),
+        ],
+      );
+      const room = RoomInfo(
+        room: 'ab12',
+        self: 'meng',
+        nodes: [nodeWithAgents],
+      );
+
+      final nodeJson = nodeWithAgents.toJson();
+      expect(nodeJson.containsKey('agents'), isFalse);
+
+      final roomJson = room.toJson();
+      final nodesJson = roomJson['nodes']! as List<Object?>;
+      expect(
+        (nodesJson.single! as Map<String, Object?>).containsKey('agents'),
+        isFalse,
+      );
+      // Re-parsing cached JSON never carries a stale agent badge.
+      final roundTripped = RoomInfo.fromJson(roomJson);
+      expect(roundTripped.nodes.single.agents, isEmpty);
     });
   });
 }

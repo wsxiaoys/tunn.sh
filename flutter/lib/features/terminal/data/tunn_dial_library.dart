@@ -70,6 +70,24 @@ abstract interface class TunnDialBackend {
   /// background or switching networks does not stall on a half-open socket. The
   /// next dial / room-info call dials fresh. Returns `{"ok":true}`.
   String resetRelay();
+
+  /// Starts a background `info --json --watch` stream over the embedded
+  /// engine's shared relay connection pool, posting each JSON snapshot line to
+  /// the Dart `SendPort` identified by [port] (after one-time
+  /// `Dart_InitializeApiDL` with [dartApi]). Returns `{"id":"w..."}` on start
+  /// or `{"error":"..."}` on failure.
+  String roomWatchStart({
+    required String relay,
+    required String user,
+    required String keyPem,
+    required String relayHostKey,
+    required int port,
+    required Pointer<Void> dartApi,
+  });
+
+  /// Cancels the live room watch identified by [id] (from [roomWatchStart]).
+  /// Idempotent.
+  void roomWatchStop(String id);
 }
 
 typedef _StartNative =
@@ -112,6 +130,26 @@ typedef _RoomInfoDart =
     );
 typedef _ResetRelayNative = Pointer<Utf8> Function();
 typedef _ResetRelayDart = Pointer<Utf8> Function();
+typedef _RoomWatchStartNative =
+    Pointer<Utf8> Function(
+      Pointer<Utf8>,
+      Pointer<Utf8>,
+      Pointer<Utf8>,
+      Pointer<Utf8>,
+      Int64,
+      Pointer<Void>,
+    );
+typedef _RoomWatchStartDart =
+    Pointer<Utf8> Function(
+      Pointer<Utf8>,
+      Pointer<Utf8>,
+      Pointer<Utf8>,
+      Pointer<Utf8>,
+      int,
+      Pointer<Void>,
+    );
+typedef _RoomWatchStopNative = Void Function(Pointer<Utf8>);
+typedef _RoomWatchStopDart = void Function(Pointer<Utf8>);
 typedef _PingNative =
     Pointer<Utf8> Function(
       Pointer<Utf8>,
@@ -154,6 +192,8 @@ class TunnDialLibrary implements TunnDialBackend {
     this._free,
     this._roomInfo,
     this._resetRelay,
+    this._roomWatchStart,
+    this._roomWatchStop,
   );
 
   final _StartDart _start;
@@ -163,12 +203,14 @@ class TunnDialLibrary implements TunnDialBackend {
   final _PingDart _ping;
   final _FreeDart _free;
 
-  /// The room-info / relay-reset symbols. Release builds gate every exported
-  /// symbol together, so a library without them is not one this client loads;
-  /// [tryLoad] returns null and the caller reports the engine as unavailable
-  /// rather than falling back to a second relay client.
+  /// The room-info / relay-reset / room-watch symbols. Release builds gate
+  /// every exported symbol together, so a library without them is not one this
+  /// client loads; [tryLoad] returns null and the caller reports the engine as
+  /// unavailable rather than falling back to a second relay client.
   final _RoomInfoDart _roomInfo;
   final _ResetRelayDart _resetRelay;
+  final _RoomWatchStartDart _roomWatchStart;
+  final _RoomWatchStopDart _roomWatchStop;
 
   /// Loads the bridge. An explicit [overridePath] (and `$TUNN_DIAL_LIB`) wins on
   /// every platform, so tests and dev runs can point at a specific library.
@@ -214,7 +256,7 @@ class TunnDialLibrary implements TunnDialBackend {
     return null;
   }
 
-  /// Resolves the eight C symbols from [open]; returns null (rather than
+  /// Resolves the ten C symbols from [open]; returns null (rather than
   /// throwing) when the library cannot be loaded or a symbol is missing, so one
   /// bad candidate does not abort the search.
   static TunnDialLibrary? _openLibrary(DynamicLibrary Function() open) {
@@ -229,6 +271,12 @@ class TunnDialLibrary implements TunnDialBackend {
         lib.lookupFunction<_FreeNative, _FreeDart>('tunn_dial_free'),
         lib.lookupFunction<_RoomInfoNative, _RoomInfoDart>('tunn_room_info'),
         lib.lookupFunction<_ResetRelayNative, _ResetRelayDart>('tunn_relay_reset'),
+        lib.lookupFunction<_RoomWatchStartNative, _RoomWatchStartDart>(
+          'tunn_room_watch_start',
+        ),
+        lib.lookupFunction<_RoomWatchStopNative, _RoomWatchStopDart>(
+          'tunn_room_watch_stop',
+        ),
       );
     } catch (_) {
       return null;
@@ -380,6 +428,55 @@ class TunnDialLibrary implements TunnDialBackend {
       return result.toDartString();
     } finally {
       _free(result);
+    }
+  }
+
+  @override
+  String roomWatchStart({
+    required String relay,
+    required String user,
+    required String keyPem,
+    required String relayHostKey,
+    required int port,
+    required Pointer<Void> dartApi,
+  }) {
+    final relayC = relay.toNativeUtf8();
+    final userC = user.toNativeUtf8();
+    final keyC = keyPem.toNativeUtf8();
+    final hostKeyC = relayHostKey.toNativeUtf8();
+    try {
+      final result = _roomWatchStart(
+        relayC,
+        userC,
+        keyC,
+        hostKeyC,
+        port,
+        dartApi,
+      );
+      if (result == nullptr) {
+        return '{"error":"the tunn dial bridge returned nothing"}';
+      }
+      try {
+        return result.toDartString();
+      } finally {
+        _free(result);
+      }
+    } finally {
+      malloc
+        ..free(relayC)
+        ..free(userC)
+        ..free(keyC)
+        ..free(hostKeyC);
+    }
+  }
+
+  @override
+  void roomWatchStop(String id) {
+    final idC = id.toNativeUtf8();
+    try {
+      _roomWatchStop(idC);
+    } finally {
+      malloc.free(idC);
     }
   }
 

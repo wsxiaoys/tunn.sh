@@ -4,6 +4,7 @@ import 'package:conduit/core/app_failure.dart';
 import 'package:conduit/features/room/domain/room_identity.dart';
 import 'package:conduit/features/room/domain/room_info.dart';
 import 'package:conduit/features/room/presentation/room_controller.dart';
+import 'package:conduit/features/terminal/domain/term_state.dart';
 import 'package:flutter_test/flutter_test.dart';
 
 import '../../support/test_doubles.dart';
@@ -404,6 +405,60 @@ void main() {
       expect(controller.room, isNull);
       expect(repository.cachedRoom, isNull);
     });
+  });
+
+  group('applyWatchedLine / applyWatchedRoom', () {
+    test(
+      'applies a valid watch snapshot without writing the local cache',
+      () async {
+        final repository = InMemoryRoomRepository(paired: true);
+        final controller = build(
+          repository,
+          FakeRoomClient(info: _cachedRoom),
+        );
+        await controller.init();
+        expect(repository.cachedRoom!.nodes.single.name, 'laptop');
+
+        const watchLine =
+            '{"room":"ab12","self":"meng","nodes":['
+            '{"name":"gpu","online":true,"agents":['
+            '{"tab":"p1","title":"claude","state":"blocked","kind":"permission"}'
+            ']}]}';
+        controller.applyWatchedLine(watchLine);
+
+        expect(controller.status, RoomStatus.ready);
+        expect(controller.errorMessage, isNull);
+        expect(controller.room!.nodes.single.name, 'gpu');
+        expect(controller.room!.nodes.single.agents.single.tab, 'p1');
+        expect(
+          controller.room!.nodes.single.agents.single.state,
+          AgentState.blocked,
+        );
+        // Cache must remain unchanged on watch ticks.
+        expect(repository.cachedRoom!.nodes.single.name, 'laptop');
+      },
+    );
+
+    test(
+      'ignores unparsable lines and watch error lines without entering error',
+      () async {
+        final repository = InMemoryRoomRepository(paired: true);
+        final controller = build(
+          repository,
+          FakeRoomClient(info: _cachedRoom),
+        );
+        await controller.init();
+        expect(controller.status, RoomStatus.ready);
+
+        controller
+          ..applyWatchedLine('{"error":"EOF"}')
+          ..applyWatchedLine('not json at all');
+
+        expect(controller.status, RoomStatus.ready);
+        expect(controller.errorMessage, isNull);
+        expect(controller.room!.nodes.single.name, 'laptop');
+      },
+    );
   });
 }
 

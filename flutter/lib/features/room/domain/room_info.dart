@@ -1,5 +1,7 @@
 import 'dart:convert';
 
+import 'package:conduit/features/terminal/domain/term_state.dart';
+
 /// The tunn.sh room as `ssh tunn.sh info --json` reports it.
 ///
 /// The relay prints exactly one JSON object on stdout:
@@ -36,7 +38,11 @@ class RoomInfo {
       }
       final decoded = _tryDecodeObject(trimmed);
       if (decoded != null) {
-        return RoomInfo.fromJson(decoded);
+        try {
+          return RoomInfo.fromJson(decoded);
+        } on FormatException {
+          continue;
+        }
       }
     }
     return null;
@@ -81,6 +87,99 @@ class RoomInfo {
   }
 }
 
+/// One coding-agent tab reported by a node in `info --json` under
+/// `nodes[].agents[]` (the client-side twin of `internal/proto/proto.go`'s
+/// `Agent`). The relay carries only structured status metadata (no `msg`).
+class RoomAgent {
+  const RoomAgent({
+    required this.tab,
+    required this.status,
+    this.title = '',
+    this.workspace = '',
+    this.workspaceLabel = '',
+    this.harness = '',
+    this.since = '',
+  });
+
+  /// The muxer-native, opaque tab id that `selectTab` addresses.
+  final String tab;
+
+  /// The agent's state (and blocked kind when [AgentState.blocked]).
+  final AgentStatus status;
+
+  /// The tab's display title.
+  final String title;
+
+  /// The herdr workspace id; empty for zellij.
+  final String workspace;
+
+  /// The workspace's human label; empty when unspecified.
+  final String workspaceLabel;
+
+  /// The coding agent harness (`claude`, `codex`, `opencode`, `pi`, …).
+  final String harness;
+
+  /// RFC3339 timestamp of the last state transition, or empty.
+  final String since;
+
+  AgentState get state => status.state;
+  AgentBlockedKind? get kind => status.kind;
+
+  /// Parses one entry of `nodes[].agents[]`, or null when it lacks a usable
+  /// `tab` or carries an unknown `state`.
+  static RoomAgent? fromJson(Object? json) {
+    if (json is! Map) {
+      return null;
+    }
+    final tab = json['tab'];
+    if (tab is! String || tab.isEmpty) {
+      return null;
+    }
+    final state = AgentState.fromWire(json['state']);
+    if (state == null) {
+      return null;
+    }
+    final kind = state == AgentState.blocked
+        ? AgentBlockedKind.fromWire(json['kind'])
+        : null;
+    final title = json['title'];
+    final workspace = json['workspace'];
+    final workspaceLabel = json['workspace_label'];
+    final harness = json['harness'];
+    final since = json['since'];
+    return RoomAgent(
+      tab: tab,
+      status: AgentStatus(state: state, kind: kind),
+      title: title is String ? title : '',
+      workspace: workspace is String ? workspace : '',
+      workspaceLabel: workspaceLabel is String ? workspaceLabel : '',
+      harness: harness is String ? harness : '',
+      since: since is String ? since : '',
+    );
+  }
+
+  @override
+  bool operator ==(Object other) =>
+      other is RoomAgent &&
+      other.tab == tab &&
+      other.status == status &&
+      other.title == title &&
+      other.workspace == workspace &&
+      other.workspaceLabel == workspaceLabel &&
+      other.harness == harness &&
+      other.since == since;
+
+  @override
+  int get hashCode =>
+      Object.hash(tab, status, title, workspace, workspaceLabel, harness, since);
+
+  @override
+  String toString() =>
+      'RoomAgent(tab: $tab, status: $status, title: $title, '
+      'workspace: $workspace, workspaceLabel: $workspaceLabel, '
+      'harness: $harness, since: $since)';
+}
+
 /// One node in the room: its name and note always; its platform and host key
 /// while it is online.
 class RoomNode {
@@ -92,6 +191,7 @@ class RoomNode {
     this.hostKey = '',
     this.uploads = '',
     this.shell = '',
+    this.agents = const [],
   });
 
   final String name;
@@ -115,7 +215,18 @@ class RoomNode {
   /// node).
   final String shell;
 
+  /// Coding agents currently reported by this node. Live-only: intentionally
+  /// omitted from [toJson] so the local cold-start cache never carries a stale
+  /// `blocked` badge.
+  final List<RoomAgent> agents;
+
   factory RoomNode.fromJson(Map<String, Object?> json) {
+    final rawAgents = json['agents'];
+    final agents = rawAgents is List
+        ? List<RoomAgent>.unmodifiable(
+            rawAgents.map(RoomAgent.fromJson).nonNulls,
+          )
+        : const <RoomAgent>[];
     return RoomNode(
       name: json['name'] as String? ?? '',
       online: json['online'] as bool? ?? false,
@@ -124,10 +235,14 @@ class RoomNode {
       hostKey: json['host_key'] as String? ?? '',
       uploads: json['uploads'] as String? ?? '',
       shell: json['shell'] as String? ?? '',
+      agents: agents,
     );
   }
 
   /// The inverse of [RoomNode.fromJson], using the relay's own keys.
+  ///
+  /// Intentionally excludes [agents] so the local cold-start cache never
+  /// persists a stale agent state.
   Map<String, Object?> toJson() => {
     'name': name,
     'online': online,
