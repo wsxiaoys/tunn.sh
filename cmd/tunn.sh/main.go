@@ -14,7 +14,6 @@ import (
 	"os"
 	"os/signal"
 	"path/filepath"
-	"strings"
 	"syscall"
 
 	"tunn.sh/internal/mesh"
@@ -30,18 +29,14 @@ func main() {
 		clients = flag.String("clients", "", "directory of tunn client binaries named tunn-<os>-<arch> (overrides --client)")
 		public  = flag.String("public", "", `how clients reach this server: "tunn.sh" or "host:port" (default: 127.0.0.1:<addr port>)`)
 
-		webAddr    = flag.String("web-addr", "", `relay.tunn.sh HTTP/WebSocket listen address, e.g. ":8080" ("" = no browser support)`)
-		appURL     = flag.String("app-url", server.DefaultAppURL, "the web app pairing links point to")
-		relayURL   = flag.String("relay-url", server.DefaultRelayURL, "how the web app reaches --web-addr (put in pairing links when not the default)")
-		webOrigins = flag.String("web-origins", "", "comma-separated page origins allowed on the relay (default: --app-url's origin)")
-		webIP      = flag.String("web-ip-header", "", `trusted proxy header with the client IP, e.g. "X-Real-IP"`)
+		webAddr = flag.String("web-addr", "", `relay HTTP listen address, e.g. ":8080" ("" = off)`)
 
 		edgeAddr   = flag.String("edge-addr", "", `this edge's private inter-edge HOST:PORT, bound and advertised verbatim, or "auto" for this host's single ULA IPv6 address (fc00::/7) on :7443; never a wildcard, needs TUNN_REDIS_URL ("" = no listener)`)
 		edgeRegion = flag.String("edge-region", "", `this edge's region, shown on the nodes whose tunnel it holds, e.g. "sin"; used with TUNN_REDIS_URL only ("" = none shown)`)
 
 		stunAddr = flag.String("stun-addr", "", `UDP address of the optional STUN server for the direct path, e.g. "203.0.113.7:3478" ("" = off)`)
 
-		sessionRate = flag.Int("session-rate", mesh.DefaultSessionRate, fmt.Sprintf("bytes per second each session to a node (ssh -J, browser terminal) may move, both directions together, after its first %d bytes (0 = no limit)", mesh.DefaultSessionBurst))
+		sessionRate = flag.Int("session-rate", mesh.DefaultSessionRate, fmt.Sprintf("bytes per second each session to a node may move, both directions together, after its first %d bytes (0 = no limit)", mesh.DefaultSessionBurst))
 	)
 	flag.Usage = func() {
 		fmt.Fprintln(os.Stderr, "usage: tunn.sh (--rooms DIR | TUNN_REDIS_URL) (--key FILE | TUNN_HOST_KEY) [--addr :2222] [--public HOST[:PORT]] [--client PATH] [--clients DIR] [--web-addr :8080 …]")
@@ -117,10 +112,6 @@ func main() {
 		ClientsDir:  *clients,
 		Public:      *public,
 		WebAddr:     *webAddr,
-		AppURL:      *appURL,
-		RelayURL:    *relayURL,
-		WebOrigins:  splitList(*webOrigins),
-		WebIPHeader: *webIP,
 		EdgeAddr:    *edgeAddr,
 		EdgeRegion:  *edgeRegion,
 		SessionRate: *sessionRate,
@@ -159,7 +150,7 @@ func main() {
 		log.Printf("  stun: %s", srv.StunAddr)
 	}
 	if srv.Web != nil {
-		log.Printf("  relay: %s (page %s, relay %s)", *webAddr, *appURL, *relayURL)
+		log.Printf("  relay: %s", *webAddr)
 		go func() {
 			if err := srv.Web.ListenAndServe(); err != nil && !errors.Is(err, http.ErrServerClosed) {
 				log.Fatalf("relay: %v", err)
@@ -178,16 +169,6 @@ func main() {
 	}
 	stop() // a second signal is not caught: it ends the process at once
 	srv.Drain()
-}
-
-func splitList(s string) []string {
-	var out []string
-	for _, p := range strings.Split(s, ",") {
-		if p = strings.TrimSpace(p); p != "" {
-			out = append(out, p)
-		}
-	}
-	return out
 }
 
 // defaultClient is `tunn` next to this executable (make build puts both in bin/).

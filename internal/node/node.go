@@ -118,7 +118,7 @@ func Run(ctx context.Context, cfg Config) error {
 	status := newStatusWriter(cfg.StateDir)
 	defer status.remove()
 	// The host key is the node's long-lived identity — callers pin it in
-	// known_hosts and browsers — so it lives in the durable data dir, not the
+	// known_hosts — so it lives in the durable data dir, not the
 	// state dir: wiping $state (logs, pid, live status) must never destroy
 	// identity. There is no fallback to the state dir: a node with no
 	// resolvable data dir cannot keep an identity, so it refuses to start.
@@ -761,7 +761,7 @@ func isUpgradeLeft(cfg Config, build string) bool {
 
 // upgradeOnWelcome acts on a welcome advertising a newer client build. When the
 // node is idle it installs the build at once, as before; when it is busy — a
-// live inner SSH session, a web terminal, or a resumable one — it remembers the
+// live inner SSH session or a resumable one — it remembers the
 // build and installs it the moment the last session ends (upgradeIfIdle). The
 // remembered build is what makes an upgrade skipped at welcome happen at the end
 // of that session instead of waiting for the next relay disconnect, which may be
@@ -995,7 +995,7 @@ func advertisedStreams(direct *directLink, noRelay, resume bool) []string {
 	if resume {
 		streams = append(streams, proto.StreamSSHResume)
 	}
-	streams = append(streams, proto.StreamWeb, proto.StreamPunch, proto.StreamDiag)
+	streams = append(streams, proto.StreamPunch, proto.StreamDiag)
 	if direct != nil && !noRelay {
 		streams = append(streams, proto.StreamRelay)
 	}

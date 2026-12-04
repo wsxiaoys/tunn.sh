@@ -5,7 +5,6 @@ import (
 	"context"
 	"errors"
 	"fmt"
-	"net"
 	"os"
 	"os/exec"
 	"path/filepath"
@@ -416,31 +415,6 @@ func TestDeferredUpgradeAbortsWhenSessionOpensDuringDownload(t *testing.T) {
 	// That session ends → the upgrade is retried and completes.
 	srv.untrackConn(sc2)
 	waitFor(t, func() bool { return p.execCount() == 1 }, "the retried upgrade did not re-exec")
-}
-
-// The web counterpart: a build armed while a web terminal is live is installed
-// once that terminal closes.
-func TestDeferredUpgradeFiresWhenLastWebSessionCloses(t *testing.T) {
-	p := newUpgradeProbe(t)
-	var log bytes.Buffer
-	srv := p.server(t, &log)
-	c1, c2 := net.Pipe()
-	t.Cleanup(func() { _ = c2.Close() })
-	w := &webSession{srv: srv, c: c1}
-	srv.mu.Lock()
-	srv.webs[w] = true
-	srv.mu.Unlock()
-
-	srv.upgradeOnWelcome(Config{CacheDir: t.TempDir(), Server: "tunn.sh"}, "bbbb")
-	if n := p.execCount(); n != 0 {
-		t.Errorf("exec ran %d times with a web terminal live; want 0", n)
-	}
-
-	srv.endWeb(w) // what serveWeb's deferred teardown runs
-	waitFor(t, func() bool { return p.execCount() == 1 }, "closing the last web terminal did not trigger the upgrade")
-	if got := p.downloaded(); !slices.Equal(got, []string{"bbbb"}) {
-		t.Errorf("downloaded %v, want [bbbb]", got)
-	}
 }
 
 // The pre-existing behaviour must survive: an idle node still upgrades at once,

@@ -398,7 +398,7 @@ func TestSpliceTeardown(t *testing.T) {
 		if err != nil {
 			t.Fatal(err)
 		}
-		st, err := a.m.Open(tg, proto.StreamWeb)
+		st, err := a.m.Open(tg, proto.StreamSSH)
 		if err != nil {
 			t.Fatal(err)
 		}

@@ -112,7 +112,7 @@ func member(t *testing.T, ms *mesh.Mesh, room, name string) store.Member {
 func TestEmptyNodesShowsInviteFirst(t *testing.T) {
 	m, _ := newTestModel(t, frameMinW+4, 30)
 	// Node invites don't need browser pairing.
-	m = m.WithPairing(pair.New(), nil)
+	m = m.WithPairing(pair.New())
 	v := plain(m)
 	text := strings.Join(strings.Fields(v), " ")
 	invite, byKey := strings.Index(text, "Press i to invite a node"), strings.Index(text, "or a to add a public key directly")
@@ -721,7 +721,7 @@ func TestPreview(t *testing.T) {
 	// The first screen an admin sees: no nodes yet, with invites enabled.
 	empty, _ := newTestModel(t, 100, 28)
 	empty.setTheme(previewDark())
-	empty = empty.WithPairing(pair.New(), nil)
+	empty = empty.WithPairing(pair.New())
 	fmt.Println(empty.render())
 	ms.AddMember(m.roomID, newKey(t, ""), "macbook", nodeOnly)
 	ms.AddMember(m.roomID, newKey(t, ""), "gpu-1", reachable)
@@ -733,103 +733,6 @@ func TestPreview(t *testing.T) {
 		send(m, keyPress("2"), keyPress("a")), send(m, keyPress("?"))} {
 		fmt.Println(v.render())
 	}
-	big := send(m, tea.WindowSizeMsg{Width: 100, Height: 40})
-	big = big.WithPairing(pair.New(), func(s string) string { return "https://app.tunn.sh/pair#t=" + s }).WithBrowser(true)
-	fmt.Println(send(big, keyPress("2"), keyPress("a")).render())
-	fmt.Println(send(big, keyPress("2"), keyPress("a"), keyPress("down"), keyPress("enter")).render())
-}
-
-// a on the devices tab chooses between an ssh key and a browser; the browser
-// choice shows a pairing link, and a claimed browser is approved with y and
-// listed in the devices tab.
-func TestPairBrowser(t *testing.T) {
-	m, ms := newTestModel(t, 100, 40)
-	reg := pair.New()
-	m = m.WithPairing(reg, func(s string) string { return "https://app.example/pair#t=" + s }).WithBrowser(true)
-	if m = send(m, keyPress("a")); m.mode != modeForm || m.link != nil {
-		t.Fatal("a on the nodes tab should open the node form, not pairing")
-	}
-	m = send(m, keyPress("esc"))
-	m = send(m, keyPress("2"), keyPress("a"))
-	if m.mode != modeAddDevice {
-		t.Fatal("a on the devices tab should ask ssh key or browser")
-	}
-	if v := plain(m); !strings.Contains(v, "Add a device") || !strings.Contains(v, "ssh key") || !strings.Contains(v, "[2] app") {
-		t.Fatalf("add dialog:\n%s", v)
-	}
-	m = send(m, keyPress("2"))
-	if m.mode != modePair || m.link == nil {
-		t.Fatal("pair dialog not open")
-	}
-	v := plain(m)
-	if !strings.Contains(v, "https://app.example/pair#t="+m.link.Secret) ||
-		!strings.Contains(v, "Pair an app") || !strings.Contains(v, "Waiting for an app") ||
-		!strings.Contains(v, "c copy link") {
-		t.Fatalf("pair view:\n%s", v)
-	}
-
-	devKey := newKey(t, "")
-	result := make(chan string, 1)
-	go func() {
-		_, name, err := reg.Claim(context.Background(), m.link.Secret,
-			pair.Claim{Kind: pair.KindDevice, Key: devKey, Fingerprint: "SHA256:abc", Label: "chrome-macos"}, nil)
-		if err != nil {
-			name = err.Error()
-		}
-		result <- name
-	}()
-	for {
-		if _, ok := m.link.Pending(); ok {
-			break
-		}
-		time.Sleep(time.Millisecond)
-	}
-	if v := plain(m); !strings.Contains(v, "An app wants to join:") || !strings.Contains(v, "SHA256:abc") || !strings.Contains(v, "chrome-macos") {
-		t.Fatalf("claim view:\n%s", v)
-	}
-	m = send(m, keyPress("y"))
-	if got := <-result; got != "chrome-macos" {
-		t.Fatalf("browser got %q", got)
-	}
-	if mem := member(t, ms, m.roomID, "chrome-macos"); mem.Kind != store.KindApp {
-		t.Fatalf("device = %+v", mem)
-	}
-	mv := m
-	mv.flash = "" // the approve flash also names the app; assert the TYPE cell on its own
-	if v := plain(mv); mv.mode != modeNormal || !strings.Contains(v, "chrome-macos") || !strings.Contains(v, "app") {
-		t.Fatalf("devices tab:\n%s", v)
-	}
-
-	// esc cancels a link; a waiting browser is told.
-	m = send(m, keyPress("a"), keyPress("2"))
-	l := m.link
-	m = send(m, keyPress("esc"))
-	if !l.Done() || m.mode != modeNormal {
-		t.Fatal("esc should cancel the link")
-	}
-}
-
-// The pairing QR code is shown whole or not at all: a clipped code doesn't scan.
-func TestPairQRWhole(t *testing.T) {
-	link := func(s string) string { return "https://app.tunn.sh/pair#t=" + s }
-	rows := lipgloss.Height(qrBlock(link("L5UHzfIr7sIRU3CcG7dkYQ")))
-	for _, h := range []int{26, 40} {
-		m, _ := newTestModel(t, 100, h)
-		m = m.WithPairing(pair.New(), link).WithBrowser(true)
-		out := send(m, keyPress("2"), keyPress("a"), keyPress("down"), keyPress("enter")).render()
-		if got := strings.Count(out, "▀"+"\x1b[0m"); got != rows {
-			t.Fatalf("height %d: %d of %d QR rows shown\n%s", h, got, rows, out)
-		}
-		if lipgloss.Height(out) > h {
-			t.Fatalf("height %d: frame is %d lines", h, lipgloss.Height(out))
-		}
-	}
-	m, _ := newTestModel(t, 100, 24)
-	m = m.WithPairing(pair.New(), link).WithBrowser(true)
-	out := send(m, keyPress("2"), keyPress("a"), keyPress("down"), keyPress("enter")).render()
-	if strings.Contains(out, "▀") || !strings.Contains(out, "enlarge the terminal") {
-		t.Fatalf("a short terminal should get the link without a code\n%s", out)
-	}
 }
 
 // i on the nodes tab mints an invite code: the dialog shows the code and the
@@ -838,7 +741,7 @@ func TestPairQRWhole(t *testing.T) {
 func TestInviteNode(t *testing.T) {
 	m, ms := newTestModel(t, 100, 40)
 	reg := pair.New()
-	m = m.WithPairing(reg, func(s string) string { return "https://app.example/pair#t=" + s })
+	m = m.WithPairing(reg)
 	m = send(m, keyPress("i"))
 	if m.mode != modePair || m.link == nil || m.link.Kind != pair.KindNode {
 		t.Fatalf("i should open the invite dialog: mode=%v link=%+v", m.mode, m.link)
@@ -914,27 +817,26 @@ func TestInviteOff(t *testing.T) {
 	}
 }
 
-// Node invites do not depend on the browser relay: with a registry but no
-// WithBrowser, i still mints an invite while a on the devices tab skips the
-// browser choice and opens the ssh-key form directly.
-func TestInviteWithoutWeb(t *testing.T) {
+// With a pairing registry, i mints a node invite and a on the devices tab
+// opens the ssh-key form directly.
+func TestInviteAndAddDevice(t *testing.T) {
 	m, _ := newTestModel(t, 100, 40)
 	reg := pair.New()
-	m = m.WithPairing(reg, func(s string) string { return "https://app.example/pair#t=" + s })
+	m = m.WithPairing(reg)
 
 	if v := plain(m); !strings.Contains(v, "i invite") {
-		t.Fatalf("nodes footer should still offer the invite hint:\n%s", v)
+		t.Fatalf("nodes footer should offer the invite hint:\n%s", v)
 	}
 
 	m = send(m, keyPress("i"))
 	if m.mode != modePair || m.link == nil || m.link.Kind != pair.KindNode {
-		t.Fatalf("i should open the invite dialog without a browser: mode=%v link=%+v", m.mode, m.link)
+		t.Fatalf("i should open the invite dialog: mode=%v link=%+v", m.mode, m.link)
 	}
 	m = send(m, keyPress("esc"))
 
 	m = send(m, keyPress("2"), keyPress("a"))
 	if m.mode != modeForm {
-		t.Fatalf("a on the devices tab without a browser should open the ssh-key form: mode=%v", m.mode)
+		t.Fatalf("a on the devices tab should open the ssh-key form: mode=%v", m.mode)
 	}
 }
 

@@ -53,9 +53,8 @@ const (
 	modeConfirmRevoke
 	modeConfirmClose
 	modeClosed
-	modePair      // dialog: pair a device or invite a machine (approve)
-	modeAddDevice // dialog: choose ssh key or paired device to add
-	modeFilter    // "/" live filter: type to narrow the list, enter keeps it
+	modePair   // dialog: invite a machine (approve)
+	modeFilter // "/" live filter: type to narrow the list, enter keeps it
 )
 
 // Form fields.
@@ -117,11 +116,10 @@ type Model struct {
 	w, h  int
 	now   time.Time
 
-	tab       tab
-	cursor    int // selected row of the current tab
-	mode      mode
-	addChoice int    // devices add dialog: 0 ssh key, 1 paired device
-	closed    string // reason shown in modeClosed
+	tab    tab
+	cursor int // selected row of the current tab
+	mode   mode
+	closed string // reason shown in modeClosed
 
 	// "/" live filter: query is the applied substring; filterIn is the input
 	// while modeFilter is typing into it (its value is mirrored into query
@@ -143,13 +141,9 @@ type Model struct {
 	flash   string
 	flashAt time.Time
 
-	// The pairing/invite registry (WithPairing) and whether device pairing
-	// is available (WithBrowser: the web relay, --web-addr). Node invites
-	// never need the relay.
-	pairReg  *pair.Registry
-	pairLink func(secret string) string
-	browser  bool
-	link     *pair.Link // the open dialog's link
+	// The invite registry (WithPairing).
+	pairReg *pair.Registry
+	link    *pair.Link // the open dialog's invite link
 
 	room   store.Room
 	online map[string]mesh.NodeInfo

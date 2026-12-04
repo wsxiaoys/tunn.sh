@@ -85,28 +85,6 @@ func (m Model) formView(W int) string {
 	return strings.Join(lines, "\n")
 }
 
-// addDeviceView asks which kind of device to authorize. Reaching device
-// pairing through `a` keeps the devices footer the same as the nodes footer.
-
-func (m Model) addDeviceView(W int) string {
-	t := m.theme
-	option := func(i int, key, name, desc string) string {
-		mark, st := "  ", t.Text
-		if i == m.addChoice {
-			mark, st = t.Accent.Render("▸ "), t.Bold
-		}
-		return mark + st.Render(key+" "+padRight(name, 9)) + t.Muted.Render(desc)
-	}
-	return strings.Join([]string{
-		t.Bold.Render("Add a device"),
-		"",
-		option(0, "[1]", "ssh key", "opens this TUI and can reach every node"),
-		option(1, "[2]", "app", "the web or mobile app (link or QR)"),
-		"",
-		t.Muted.Render("Enter selects, esc cancels."),
-	}, "\n")
-}
-
 // ── confirm / closed / help ────────────────────────────────────────────────
 
 func (m Model) confirmView(W int) string {

@@ -18,7 +18,7 @@ const presenceHostKey = "ssh-ed25519 AAAAC3NzaC1lZDI1NTE5AAAAIPresenceHostKeyFor
 func connectGPU(t *testing.T, m *Mesh, key string) *fakeNode {
 	t.Helper()
 	n := connectHello(t, m, key, proto.Msg{Type: proto.TypeHello, Platform: "linux/arm64", Shell: "zsh",
-		HostKey: presenceHostKey, Streams: []string{proto.StreamSSH, proto.StreamWeb}})
+		HostKey: presenceHostKey, Streams: []string{proto.StreamSSH, proto.StreamPunch}})
 	edgeID := m.nodes.(*redisDirectory).edgeID
 	waitFor(t, "lease registered", func() bool { l, ok := leaseOf(t, m, key); return ok && l.EdgeID == edgeID })
 	return n
@@ -66,7 +66,7 @@ func TestPresenceRemoteNodeOnline(t *testing.T) {
 	}
 	got := a.Online(f.room)[0]
 	if got.Key != gpu || got.HostKey != presenceHostKey || got.Platform != "linux/arm64" || got.Shell != "zsh" ||
-		!sameKeys(got.Kinds, proto.StreamSSH, proto.StreamWeb) || got.Since.IsZero() {
+		!sameKeys(got.Kinds, proto.StreamSSH, proto.StreamPunch) || got.Since.IsZero() {
 		t.Fatalf("a's view of b's node = %+v", got)
 	}
 	if on := a.Online(f.room)[1]; on.Name != "mac" || on.Shell != "herdr" {

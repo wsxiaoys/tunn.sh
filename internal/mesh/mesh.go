@@ -313,7 +313,7 @@ func cleanUploads(p string) string {
 func cleanStreams(in []string) []string {
 	var out []string
 	for _, k := range in {
-		if (k == proto.StreamSSH || k == proto.StreamSSHResume || k == proto.StreamWeb || k == proto.StreamPunch || k == proto.StreamRelay || k == proto.StreamDiag) && !slices.Contains(out, k) {
+		if (k == proto.StreamSSH || k == proto.StreamSSHResume || k == proto.StreamPunch || k == proto.StreamRelay || k == proto.StreamDiag) && !slices.Contains(out, k) {
 			out = append(out, k)
 		}
 	}

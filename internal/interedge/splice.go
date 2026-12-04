@@ -15,7 +15,7 @@ import (
 // channel; after the two lines neither edge parses a byte.
 
 // Open is the first line A writes on a splice stream: which node, for which
-// caller, in which room, and the stream kind (proto.StreamSSH/StreamWeb).
+// caller, in which room, and the stream kind (e.g. proto.StreamSSH).
 type Open struct {
 	Room   string `json:"room"`
 	Target string `json:"target"` // the node's member key

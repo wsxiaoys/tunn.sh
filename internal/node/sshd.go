@@ -15,14 +15,12 @@ import (
 	"sync"
 	"time"
 
-	"github.com/flynn/noise"
 	"golang.org/x/crypto/ssh"
 
 	"tunn.sh/internal/diag"
 	"tunn.sh/internal/netmon"
 	"tunn.sh/internal/proto"
 	"tunn.sh/internal/resume"
-	"tunn.sh/internal/webnoise"
 )
 
 // innerServer is the embedded SSH server terminating callers' end-to-end
@@ -52,13 +50,9 @@ type innerServer struct {
 	// handshake simply records nothing).
 	status *statusWriter
 
-	noise noise.DHKey // host key in X25519 form: Noise responder static (web terminals)
-
-	mu    sync.RWMutex
-	keys  map[string]bool   // ssh wire-format public keys
-	fps   map[string]bool   // SHA256 fingerprints of authorized keys (for conn tracking)
-	xkeys map[[32]byte]bool // the ed25519 ones in X25519 form (web terminals)
-	webs  map[*webSession]bool
+	mu   sync.RWMutex
+	keys map[string]bool // ssh wire-format public keys
+	fps  map[string]bool // SHA256 fingerprints of authorized keys (for conn tracking)
 
 	// sshConns are the active inner SSH connections, keyed by the caller's key
 	// fingerprint. The relay terminates *relayed* sessions on revocation, but a
@@ -68,7 +62,7 @@ type innerServer struct {
 
 	// pendingBuild and pendingCfg are the deferred self-upgrade: the build the
 	// server advertised as newer in a welcome that arrived while the node was
-	// busy (a live SSH or web session, or a resumable one). upgradeIfIdle
+	// busy (a live SSH session, or a resumable one). upgradeIfIdle
 	// installs it once the last session ends, so a skipped upgrade is retried at
 	// the end of that session instead of waiting for the next relay reconnect.
 	// pendingCfg is valid only while pendingBuild != "".
@@ -78,19 +72,15 @@ type innerServer struct {
 	// two session teardowns cannot start the same download twice.
 	upgrading bool
 
-	// resume and webResume are the ET-style session-resume managers: resume
-	// carries inner SSH sessions (shared by the relayed StreamSSH leg and the
-	// direct QUIC leg), webResume carries web terminals. Both are nil until
-	// enableResume (Run calls it; a bare unit-test server may leave them nil,
-	// which simply disables resume). They live for the process, not one relay
-	// connection, so a session survives a relay reconnect.
-	resume    *resume.Manager
-	webResume *resume.Manager
+	// resume is the ET-style session-resume manager for inner SSH sessions
+	// (shared by the relayed StreamSSHResume leg and the direct QUIC leg). It is
+	// nil until enableResume (Run calls it; a bare unit-test server may leave it
+	// nil, which simply disables resume). It lives for the process, not one
+	// relay connection, so a session survives a relay reconnect.
+	resume *resume.Manager
 
-	// log narrates node-side events worth a line but with no other channel —
-	// today, a refused web-terminal handshake (an unauthorized browser key, or
-	// one the node has not yet learned after it was just authorized). nil is
-	// silent, which is what the unit tests use.
+	// log narrates node-side events worth a line but with no other channel. nil
+	// is silent, which is what the unit tests use.
 	log io.Writer
 
 	cfg *ssh.ServerConfig
@@ -109,13 +99,9 @@ func newInnerServer(hostKey ed25519.PrivateKey, shell string) *innerServer {
 	if err != nil {
 		panic(err) // a valid ed25519 key always makes a signer
 	}
-	nk, err := webnoise.Keypair(hostKey)
-	if err != nil {
-		panic(err)
-	}
-	s := &innerServer{hostKey: signer, hostPriv: hostKey, noise: nk, shell: shell,
-		keys: map[string]bool{}, fps: map[string]bool{}, xkeys: map[[32]byte]bool{},
-		webs: map[*webSession]bool{}, sshConns: map[*ssh.ServerConn]string{}}
+	s := &innerServer{hostKey: signer, hostPriv: hostKey, shell: shell,
+		keys: map[string]bool{}, fps: map[string]bool{},
+		sshConns: map[*ssh.ServerConn]string{}}
 	s.cfg = &ssh.ServerConfig{
 		ServerVersion: "SSH-2.0-tunn.sh-node",
 		PublicKeyCallback: func(_ ssh.ConnMetadata, key ssh.PublicKey) (*ssh.Permissions, error) {
@@ -134,13 +120,11 @@ func newInnerServer(hostKey ed25519.PrivateKey, shell string) *innerServer {
 	return s
 }
 
-// setKeys replaces the authorized caller keys. Web terminals and inner SSH
-// connections of keys no longer authorized are closed at once: a revoked
-// browser loses its shells, and a revoked direct (non-relay) SSH session is
-// terminated by the node, since no relay sits in its data path.
+// setKeys replaces the authorized caller keys. Inner SSH connections of keys
+// no longer authorized are closed at once: a revoked direct (non-relay) SSH
+// session is terminated by the node, since no relay sits in its data path.
 func (s *innerServer) setKeys(lines []string) {
 	keys := map[string]bool{}
-	xkeys := map[[32]byte]bool{}
 	fps := map[string]bool{}
 	for _, l := range lines {
 		pk, _, _, _, err := ssh.ParseAuthorizedKey([]byte(l))
@@ -149,19 +133,10 @@ func (s *innerServer) setKeys(lines []string) {
 		}
 		keys[string(pk.Marshal())] = true
 		fps[ssh.FingerprintSHA256(pk)] = true
-		if x, err := webnoise.X25519FromSSH(pk); err == nil {
-			xkeys[[32]byte(x)] = true
-		}
 	}
 	s.mu.Lock()
-	prevFps, prevXkeys := s.fps, s.xkeys
-	s.keys, s.fps, s.xkeys = keys, fps, xkeys
-	var gone []*webSession
-	for w := range s.webs {
-		if !xkeys[w.peer] {
-			gone = append(gone, w)
-		}
-	}
+	prevFps := s.fps
+	s.keys, s.fps = keys, fps
 	var revoked []*ssh.ServerConn
 	for sc, fp := range s.sshConns {
 		if !fps[fp] {
@@ -179,12 +154,9 @@ func (s *innerServer) setKeys(lines []string) {
 			d.rotateTicketKey()
 		}
 	}
-	// A revoked key's resumed sessions (SSH and web) must die whether they are
-	// active or detached, so they cannot reattach during the grace TTL.
-	s.revokeResume(prevFps, fps, prevXkeys, xkeys)
-	for _, w := range gone {
-		w.close()
-	}
+	// A revoked key's resumed sessions must die whether they are active or
+	// detached, so they cannot reattach during the grace TTL.
+	s.revokeResume(prevFps, fps)
 	for _, sc := range revoked {
 		_ = sc.Close()
 	}
@@ -229,12 +201,12 @@ func (s *innerServer) untrackConn(sc *ssh.ServerConn) {
 }
 
 // idle reports whether the node is serving no sessions: no live inner SSH
-// connection, no web terminal, and no resumable session (active or detached).
+// connection and no resumable session (active or detached).
 // Self-upgrade re-execs only when idle, so a live or resumable session is never
 // dropped mid-flight by replacing the process image under it.
 func (s *innerServer) idle() bool {
 	s.mu.RLock()
-	busy := len(s.sshConns) > 0 || len(s.webs) > 0
+	busy := len(s.sshConns) > 0
 	s.mu.RUnlock()
 	if busy {
 		return false
@@ -242,15 +214,12 @@ func (s *innerServer) idle() bool {
 	if s.resume != nil && s.resume.SessionCount() > 0 {
 		return false
 	}
-	if s.webResume != nil && s.webResume.SessionCount() > 0 {
-		return false
-	}
 	return true
 }
 
 // upgradeIfIdle installs a deferred upgrade once the node has gone idle. It is
-// called after every session teardown (untrackConn, endWeb, a revoked key's
-// close), so a build the server advertised while the node was busy is installed
+// called after every session teardown (untrackConn, a revoked key's close), so
+// a build the server advertised while the node was busy is installed
 // the moment the last session ends, instead of waiting for the next relay
 // reconnect (which may be weeks away).
 //
@@ -339,12 +308,6 @@ func (s *innerServer) serveStream(c net.Conn) {
 		// stream goes straight to the resume manager (no sniff, works at any
 		// RTT).
 		s.serveResume(c, s.resume)
-	case proto.StreamWeb:
-		// A resumed web terminal writes the resume magic first; an existing
-		// browser without the preface (Noise message 1) also speaks first.
-		// Both are routed by one bounded peek with the full handshake
-		// deadline, so neither is misrouted on a high-latency link.
-		s.serveMaybeResumeWeb(c)
 	case proto.StreamPunch:
 		s.servePunch(c)
 	case proto.StreamRelay:
@@ -624,8 +587,8 @@ func dialLoopback(host string, port int) (net.Conn, error) {
 
 // loadOrCreateHostKey keeps a persistent ed25519 host key in the node's data
 // dir ($data, e.g. ~/.local/share/tunn.sh/host_ed25519) so callers'
-// known_hosts (and browsers' pinned keys) stay valid across reconnects — and
-// survive clearing the state dir, which holds only runtime state.
+// known_hosts stay valid across reconnects — and survive clearing the state
+// dir, which holds only runtime state.
 func loadOrCreateHostKey(dir string) (ed25519.PrivateKey, error) {
 	path := filepath.Join(dir, "host_ed25519")
 	if b, err := os.ReadFile(path); err == nil {

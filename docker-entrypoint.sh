@@ -26,16 +26,12 @@
 #                 (rung 2) path, e.g. "203.0.113.7:3478"; on a host whose
 #                 ingress preserves the client source IP and port, bind that
 #                 address so the mapping survives; unset = off
-#   TUNN_SESSION_RATE bytes per second each session to a node (ssh -J,
-#                 browser terminal) may move, both directions together,
-#                 after its first chunk (default 125000; 0 = no limit)
+#   TUNN_SESSION_RATE bytes per second each session to a node may move,
+#                 both directions together, after its first chunk
+#                 (default 125000; 0 = no limit)
 #
-# relay.tunn.sh (browsers):
+# relay HTTP listener (:443 SSH fallback, /healthz, landing page):
 #   TUNN_WEB_ADDR       relay HTTP listen address (default :8080; empty = off)
-#   TUNN_APP_URL        the web app pairing links point to (default https://app.tunn.sh)
-#   TUNN_RELAY_URL      how the web app reaches the relay (default wss://relay.tunn.sh)
-#   TUNN_WEB_ORIGINS    comma-separated allowed page origins (default: TUNN_APP_URL's)
-#   TUNN_WEB_IP_HEADER  client IP header set by the proxy (e.g. X-Real-IP)
 #
 # `--public` is the one flag that cannot be guessed: it is printed in every
 # `ssh -J` command and baked into the bootstrapper that nodes pipe to `sh`.
@@ -75,10 +71,6 @@ if ! $store_local; then
 fi
 
 set -- --web-addr "${TUNN_WEB_ADDR-:8080}" "$@"
-[ -n "${TUNN_APP_URL:-}" ] && set -- --app-url "$TUNN_APP_URL" "$@"
-[ -n "${TUNN_RELAY_URL:-}" ] && set -- --relay-url "$TUNN_RELAY_URL" "$@"
-[ -n "${TUNN_WEB_ORIGINS:-}" ] && set -- --web-origins "$TUNN_WEB_ORIGINS" "$@"
-[ -n "${TUNN_WEB_IP_HEADER:-}" ] && set -- --web-ip-header "$TUNN_WEB_IP_HEADER" "$@"
 [ -n "${TUNN_EDGE_ADDR:-}" ] && set -- --edge-addr "$TUNN_EDGE_ADDR" "$@"
 edge_region="${TUNN_EDGE_REGION:-}"
 case "$edge_region" in

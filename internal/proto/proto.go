@@ -5,8 +5,8 @@
 // stream (the control stream) and exchanges newline-delimited JSON messages
 // on it. Every later stream is opened by tunn.sh, starts with a one-line JSON
 // stream header naming its kind, and then carries one opaque, end-to-end
-// encrypted session: an inner SSH connection (a `ssh -J` caller) or a Noise
-// session from a paired browser (a web terminal).
+// encrypted session (an inner SSH connection, punch/relay signaling, or a
+// diagnostic session).
 //
 // This package must stay dependency-free: it is linked into the tiny static
 // `tunn` client.
@@ -29,6 +29,13 @@ const Subsystem = "tunn.sh"
 
 // Version is the control protocol version.
 const Version = 1
+
+// RegionHeader is the response header the edge sets on GET /healthz to name
+// the region it served from (--edge-region); it is absent when the edge has no
+// region. It is the one thing `tunn netcheck` reads off the relay over the
+// anycast path, so the header name lives here where the server and the tiny
+// `tunn` client can share it.
+const RegionHeader = "X-Edge-Region"
 
 // Message types.
 const (
@@ -107,9 +114,13 @@ type Msg struct {
 }
 
 // Stream kinds (the header of every server-opened stream).
+//
+// Retired stream kind: "web" (formerly StreamWeb, Noise IK browser sessions,
+// which carried the retired browser frame numbers 1–24 including 22/23
+// FrameState/FrameTabAction and 24 FrameCtrl). Do not reuse "web" or those
+// frame numbers.
 const (
 	StreamSSH   = "ssh"   // inner SSH connection (ssh -J)
-	StreamWeb   = "web"   // Noise IK session from a paired browser
 	StreamPunch = "punch" // punch signaling: one JSON line each way (PunchReq / PunchResp)
 	// StreamSSHResume is an inner SSH connection spoken through the ET session-
 	// resume engine. It carries the same bytes as StreamSSH, but the node routes

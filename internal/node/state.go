@@ -64,8 +64,8 @@ type Tab struct {
 	tabNumber int
 }
 
-// TermState is one terminal's snapshot, shared verbatim by both control
-// doors (SSH's `tunn.ctrl:0` and webproto's FrameCtrl): the focused folder,
+// TermState is one terminal's snapshot, served over the SSH control door
+// (`tunn.ctrl:0`): the focused folder,
 // the machine's status sample, the muxer's name, its agent status, and its
 // tabs. Cwd, Muxer, Harness, Status and Tabs are omitted when there is nothing
 // to say.
