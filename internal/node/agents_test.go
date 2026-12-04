@@ -229,3 +229,114 @@ func TestAgentObserverSkipsTransientPollFailure(t *testing.T) {
 		t.Fatal("timed out waiting for recovered TypeAgents")
 	}
 }
+
+// TestAgentObserverSkipsSnapshotWhenPaneListFails pins the herdr path where
+// `herdr tab list` succeeds but `herdr pane list` fails: the observer must skip
+// the poll rather than publish a tab-only snapshot (empty harness/status),
+// which would blank the agents and reset every tab's `since`.
+func TestAgentObserverSkipsSnapshotWhenPaneListFails(t *testing.T) {
+	ctx, cancel := context.WithCancel(t.Context())
+	defer cancel()
+
+	var (
+		mu        sync.Mutex
+		now       = time.Date(2026, 12, 4, 12, 0, 0, 0, time.UTC)
+		failPanes atomic.Bool
+		title     = "build"
+	)
+
+	withRun(t, func(_ context.Context, name string, args ...string) ([]byte, error) {
+		if name != "herdr" || len(args) < 2 {
+			return nil, errors.New("unexpected command")
+		}
+		switch args[0] + " " + args[1] {
+		case "tab list":
+			return []byte(`{"result":{"tabs":[{"tab_id":"w1:t1","workspace_id":"w1","label":"dev","focused":true}]}}`), nil
+		case "pane list":
+			if failPanes.Load() {
+				return nil, errors.New("herdr pane list: socket busy")
+			}
+			mu.Lock()
+			lbl := title
+			mu.Unlock()
+			return []byte(`{"result":{"panes":[{"pane_id":"w1:p1","terminal_id":"term_1","tab_id":"w1:t1","focused":true,"agent":"claude","label":"` + lbl + `","status":{"state":"working"}}]}}`), nil
+		}
+		return nil, errors.New("unexpected herdr subcommand")
+	})
+
+	obs := newAgentObserver("herdr", io.Discard)
+	obs.interval = 20 * time.Millisecond
+	obs.debounce = 30 * time.Millisecond
+	obs.now = func() time.Time {
+		mu.Lock()
+		defer mu.Unlock()
+		return now
+	}
+	go obs.serve(ctx)
+
+	c1, c2 := net.Pipe()
+	defer c1.Close()
+	defer c2.Close()
+	clientCtrl := proto.NewConn(c1)
+	serverCtrl := proto.NewConn(c2)
+
+	received := make(chan proto.Msg, 8)
+	go func() {
+		for {
+			m, err := serverCtrl.Recv()
+			if err != nil {
+				return
+			}
+			received <- m
+		}
+	}()
+
+	// Initial connect publishes the pane as w1:p1 with Since = 12:00:00Z.
+	obs.setControl(clientCtrl)
+	select {
+	case m := <-received:
+		if m.Type != proto.TypeAgents || m.Seq != 1 || len(m.Agents) != 1 ||
+			m.Agents[0].Tab != "w1:p1" || m.Agents[0].Since != "2026-12-04T12:00:00Z" {
+			t.Fatalf("initial msg = %+v", m)
+		}
+	case <-time.After(time.Second):
+		t.Fatal("timed out waiting for initial TypeAgents")
+	}
+
+	// `herdr tab list` keeps succeeding while `herdr pane list` fails: the
+	// tab-only fallback must not be published as an empty agent snapshot.
+	mu.Lock()
+	now = now.Add(10 * time.Second)
+	mu.Unlock()
+	failPanes.Store(true)
+
+	select {
+	case m := <-received:
+		t.Fatalf("unexpected snapshot while pane list failed: %+v", m)
+	case <-time.After(120 * time.Millisecond):
+	}
+
+	// Recovery with a title edit must publish seq=2 and keep the ORIGINAL
+	// Since: an empty publish during the failure would have bumped seq to 2
+	// and reset Since to the recovery instant.
+	mu.Lock()
+	now = now.Add(10 * time.Second)
+	title = "build-v2"
+	mu.Unlock()
+	failPanes.Store(false)
+
+	select {
+	case m := <-received:
+		if m.Seq != 2 {
+			t.Fatalf("recovered msg Seq = %d, want 2 (a pane-list failure leaked a snapshot)", m.Seq)
+		}
+		if len(m.Agents) != 1 || m.Agents[0].Title != "build-v2" {
+			t.Fatalf("recovered msg Agents = %+v", m.Agents)
+		}
+		if m.Agents[0].Since != "2026-12-04T12:00:00Z" {
+			t.Fatalf("Since was reset across a pane-list failure: got %q, want 2026-12-04T12:00:00Z", m.Agents[0].Since)
+		}
+	case <-time.After(time.Second):
+		t.Fatal("timed out waiting for recovered TypeAgents")
+	}
+}
