@@ -57,12 +57,13 @@ ssh tunn.sh ssh-config | sh
 ssh tunn.sh+builder
 ```
 
-The dialer tries direct QUIC on your LAN or over the internet using UDP hole
-punching, so machines behind NAT can often connect without sending traffic
-through the central relay. If a direct path isn't available, it can use another
-reachable node in the room as a relay or fall back to the central relay. The
-inner SSH session is encrypted end to end on every route. See
-[How It Works](../README.md#how-it-works) for the transport details.
+The dialer starts fast and connects directly over QUIC on your LAN or over the
+internet using UDP hole punching, so machines behind NAT can often talk without
+sending traffic through the central relay. If a direct path isn't available yet,
+it starts on an in-room peer relay or the central relay and upgrades in place to
+a faster path without dropping SSH. Sessions also survive laptop sleep/wake and
+network switches. The inner SSH session is encrypted end to end on every route.
+See [How It Works](../README.md#how-it-works) for the transport details.
 
 The installer writes a managed block to `~/.ssh/config`; it does not enroll
 this computer as a node.
@@ -70,19 +71,76 @@ this computer as a node.
 **No installation needed: use OpenSSH with `-J`.**
 
 ```sh
-ssh -J tunn.sh node+builder
+ssh -J tunn.sh builder
 ```
 
-This always uses the central relay. `ssh -J tunn.sh builder` also works;
-`node+builder` is useful if your local SSH config already defines `Host builder`.
-If you want the short hostname but can't run the dialer, install the
-relay-only config instead: `ssh tunn.sh ssh-config --dial=false | sh`.
+This always uses the central relay. Use `ssh -J tunn.sh node+builder` if your
+local `~/.ssh/config` already defines `Host builder`. If you want the short
+hostname but can't run the dialer, install the relay-only config instead:
+`ssh tunn.sh ssh-config --dial=false | sh`.
 
 ## 3. Use the SSH tools you already know
 
 `tunn.sh+builder` works like a regular SSH host. Use your existing commands,
 scripts, and SSH-based tools with the same syntax — just swap in the node's
 hostname. tunn.sh handles how the connection gets there.
+
+### Copy and sync files
+
+Use `scp`, `rsync`, or `sftp` directly against `tunn.sh+builder`:
+
+```sh
+# copy a build artifact back to your machine
+scp tunn.sh+builder:~/project/dist/app.tar.gz ./
+
+# sync a directory to the node
+rsync -az --delete ./src/ tunn.sh+builder:~/project/src/
+
+# browse and transfer files interactively over SFTP
+sftp tunn.sh+builder
+```
+
+### Forward ports and SOCKS5 (`-L` and `-D`)
+
+Forward a single remote loopback port to your computer with `-L`, or open a
+local SOCKS5 proxy to reach multiple loopback ports on the node with `-D`:
+
+```sh
+# forward remote port 3000 to local port 3000
+ssh -N -L 3000:localhost:3000 tunn.sh+builder
+
+# dynamic SOCKS5 proxy to remote loopback ports
+ssh -N -D 1080 tunn.sh+builder
+```
+
+When the target host is `localhost`, the node probes IPv4 (`127.0.0.1`) and
+then IPv6 (`::1`), so dev servers that bind `::1` (such as Node or Vite) work
+out of the box.
+
+**Forwarding boundaries:**
+
+- Forwarding targets loopback (`127.0.0.1`, `::1`, or `localhost`) on the node
+  only; non-loopback destinations are rejected.
+- Reverse port forwarding (`-R`) is not supported.
+
+### Forward your SSH agent (`-A`)
+
+Pass `-A` to use your local SSH keys on the remote node for `git push`,
+`git pull`, or private registry auth without copying private keys onto it:
+
+```sh
+ssh -A tunn.sh+builder
+```
+
+The node creates a private per-session `SSH_AUTH_SOCK` and cleans it up when
+the session ends.
+
+### Connect your editor (VS Code Remote-SSH, Cursor, Zed)
+
+After running `ssh tunn.sh ssh-config | sh`, point your editor's Remote-SSH
+target at `tunn.sh+builder`. The embedded SSH server handles SFTP, local port
+forwarding, and OpenSSH keepalives (`keepalive@openssh.com`), so Remote-SSH
+works over direct QUIC or relay without extra configuration.
 
 ### Pick up where you left off
 
@@ -91,18 +149,56 @@ reattaches to its session automatically. Work inside that session keeps
 running if your SSH connection drops. Explicit commands like
 `ssh tunn.sh+builder 'pwd'` still run outside the multiplexer.
 
-## 4. Continue from your phone
+## 4. Open remote web apps in your browser
+
+To open remote dev servers and web UIs directly in your desktop browser without
+setting up `-L` forwards for every port, turn on the local browser proxy:
+
+```sh
+tunn web on
+```
+
+`tunn web on` installs a persistent user service on `127.0.0.1:22879`
+(`launchd` on macOS, `systemd --user` on Linux) and automatically configures
+the system PAC on macOS and Linux (GNOME/KDE).
+
+Once enabled, open any loopback service on a node at
+`http://<node>.tunn:<port>` (or `https://<node>.tunn:<port>`):
+
+```text
+http://builder.tunn:3000
+https://builder.tunn:8443
+```
+
+HTTP, HTTPS, and WebSockets are supported — including Vite/Next.js HMR,
+Jupyter, Grafana, and Storybook. Only single-label `<node>.tunn` hostnames are
+routed (multi-label names like `a.b.tunn` are rejected).
+
+- **First-time host-key trust:** connect to the node once in a terminal
+  (`ssh tunn.sh+builder`) to trust its host key before opening it in the
+  browser. Otherwise, `tunn web` returns a `502` diagnostic page explaining how
+  to trust it.
+- **Using Clash, Mihomo, Surge, or another proxy manager:** `tunn web on` never
+  overwrites an existing system PAC or proxy configuration. When another tool
+  owns the system proxy, `tunn web on` leaves it untouched and prints
+  ready-to-paste rules routing `DOMAIN-SUFFIX,tunn,tunn-local` to
+  `127.0.0.1:22879` (or you can point your browser at
+  `http://127.0.0.1:22879/proxy.pac`).
+- **Turn it off:** run `tunn web off` to stop and remove the user service and
+  restore only the system PAC settings that `tunn web on` applied.
+
+## 5. Continue from your phone
 
 TBD — TestFlight link to come.
 
-## 5. Use tunn.sh with a coding agent
+## 6. Use tunn.sh with a coding agent
 
 After you set up the dialer and connect to a node, tunn.sh automatically
 installs the skill at `~/.agents/skills/tunn/SKILL.md`. It shows coding agents
 how to discover nodes in your room, run commands on them, and work with files
 on another machine using standard SSH tools.
 
-## 6. Manage access
+## 7. Manage access
 
 - **Devices** manage the room and can reach every node. Use **[2] devices → a**
   to add a public key or pair the app. The app is a device only, not a node.
@@ -130,4 +226,5 @@ entire room. To take a node offline without revoking access, run
 | Short SSH target doesn't work | Try `ssh -J tunn.sh node+builder` to separate a dialer or SSH config issue from a room or node issue. Check the effective config with `ssh -G tunn.sh+builder`. |
 | SSH warns that a host key changed | Verify the node's host key with the operator before updating your known-hosts entry. Don't disable host-key checking. |
 | Connection works but isn't direct | On your computer, run `tunn netcheck` and `tunn ping builder` to compare routes. `tunn ping --bw builder` also measures throughput. Symmetric NAT can rule out a direct WAN path; using a relay is expected in that case. |
+| `*.tunn` returns 502 or doesn't resolve | Connect once with `ssh tunn.sh+<node>` in a terminal to trust the node's host key, and verify the remote server is listening on loopback. If another proxy manager (Clash, Mihomo, Surge) owns system PAC, add the rules printed by `tunn web on`. |
 | `tunn` isn't on `PATH` | Try `~/.cache/tunn.sh/tunn` with the same subcommand. If you installed the dialer and it linked the command into `~/.local/bin`, add that directory to `PATH`. |
