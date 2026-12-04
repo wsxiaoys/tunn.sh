@@ -971,9 +971,12 @@ func agyWorkspaceMatch(uris, cwd string) int {
 func agyWorkspaceHas(uris, cwd string) bool { return agyWorkspaceMatch(uris, cwd) > 0 }
 
 // agyTranscript is the step log a conversation's brain directory holds.
+// Prefer transcript_full.jsonl over transcript.jsonl: the compact log
+// truncates long PLANNER_RESPONSE bodies (marking them in truncated_fields),
+// whereas transcript_full.jsonl carries the complete prose.
 func agyTranscript(root, id string) string {
 	dir := filepath.Join(root, "brain", id, ".system_generated", "logs")
-	for _, name := range []string{"transcript.jsonl", "transcript_full.jsonl"} {
+	for _, name := range []string{"transcript_full.jsonl", "transcript.jsonl"} {
 		if path := filepath.Join(dir, name); fileExists(path) {
 			return path
 		}

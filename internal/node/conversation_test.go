@@ -1414,3 +1414,23 @@ func TestParseLsofNamesAndLstart(t *testing.T) {
 		t.Fatal("parseLstart accepted garbage")
 	}
 }
+
+// TestAgyTranscriptPrefersFull: when both transcript.jsonl (compact, truncates
+// long PLANNER_RESPONSE bodies) and transcript_full.jsonl exist, agyTranscript
+// prefers transcript_full.jsonl and falls back to transcript.jsonl when absent.
+func TestAgyTranscriptPrefersFull(t *testing.T) {
+	home := t.TempDir()
+	root := agyRoot(home)
+	id := "conv-full-pref"
+	dir := filepath.Join(root, "brain", id, ".system_generated", "logs")
+
+	compact := writeFile(t, filepath.Join(dir, "transcript.jsonl"), string(agyFixture(t)))
+	if got := agyTranscript(root, id); got != compact {
+		t.Fatalf("compact only: agyTranscript = %q, want %q", got, compact)
+	}
+
+	full := writeFile(t, filepath.Join(dir, "transcript_full.jsonl"), string(agyFixture(t)))
+	if got := agyTranscript(root, id); got != full {
+		t.Fatalf("both present: agyTranscript = %q, want %q", got, full)
+	}
+}
