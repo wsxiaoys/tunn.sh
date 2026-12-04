@@ -261,10 +261,6 @@ void main() {
         find.byKey(const ValueKey('room-agent-row:laptop:p1')),
         findsOneWidget,
       );
-      expect(
-        find.byKey(const ValueKey('node-agent-summary:laptop')),
-        findsOneWidget,
-      );
       expect(find.text('claude-build'), findsOneWidget);
     },
   );
@@ -583,7 +579,7 @@ void main() {
 
       // Open the node normally first so the session lands in Chat view.
       await tester.tap(
-        find.byKey(const ValueKey('node-agent-summary:laptop')),
+        find.byKey(const ValueKey('node-status-dot')),
       );
       await settle(tester);
       expect(find.byType(TerminalPage), findsOneWidget);
