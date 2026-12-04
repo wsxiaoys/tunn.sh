@@ -187,8 +187,6 @@ func classifyProc(exe string, argv []string) string {
 			return harnessOpencode
 		case strings.Contains(l, "pi-coding-agent"):
 			return harnessPi
-		case strings.Contains(l, "antigravity"):
-			return harnessAntigravity
 		}
 	}
 	return ""

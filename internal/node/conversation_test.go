@@ -606,11 +606,11 @@ func TestClassifyProc(t *testing.T) {
 		// Node-wrapped installs: the package path names the harness.
 		{"node", []string{"node", "/usr/lib/node_modules/@anthropic-ai/claude-code/cli.js"}, harnessClaude},
 		{"node", []string{"node", "/usr/lib/node_modules/@openai/codex/bin/codex.js"}, harnessCodex},
-		// Antigravity: the launcher binary is agy, and a node-wrapped
-		// install carries the package path in argv.
+		// Antigravity ships as one compiled binary (agy), not an npm
+		// package, so the launcher itself is the only marker: the argv scan
+		// catches it invoked by path, the exe switch catches it directly.
 		{"agy", nil, harnessAntigravity},
 		{"node", []string{"node", "/usr/local/bin/agy"}, harnessAntigravity},
-		{"node", []string{"node", "/opt/lib/node_modules/antigravity/dist/cli.js"}, harnessAntigravity},
 		{"bash", []string{"bash", "-l"}, ""},
 		{"vim", []string{"vim", "notes.txt"}, ""},
 		{"node", []string{"node", "server.js"}, ""},
