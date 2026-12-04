@@ -45,6 +45,7 @@ class _FakeWatchHandle implements RoomWatchHandle {
 
 class _FakeRoomWatchSource implements RoomWatchSource {
   final List<_FakeWatchHandle> handles = [];
+  final List<String> startedRelayHostKeys = [];
 
   _FakeWatchHandle get latest => handles.last;
 
@@ -56,6 +57,7 @@ class _FakeRoomWatchSource implements RoomWatchSource {
   }) {
     final handle = _FakeWatchHandle();
     handles.add(handle);
+    startedRelayHostKeys.add(relayHostKey);
     return handle;
   }
 }
@@ -505,6 +507,376 @@ void main() {
       expect(session.isChatView, isFalse);
       expect(session.isOpeningViewPending, isFalse);
       expect(fakeSession.selectedTabs, contains('pane-2'));
+    },
+  );
+
+  testWidgets(
+    'tapping an agent on an existing session in Chat view switches to Terminal view and selects the tab',
+    (tester) async {
+      final repository = InMemoryRoomRepository(paired: true);
+      final client = FakeRoomClient(
+        info: const RoomInfo(
+          room: 'ab12',
+          self: 'meng',
+          nodes: [
+            RoomNode(
+              name: 'laptop',
+              online: true,
+              agents: [
+                RoomAgent(
+                  tab: 'pane-2',
+                  title: 'fix-bug',
+                  harness: 'claude',
+                  status: AgentStatus(
+                    state: AgentState.blocked,
+                    kind: AgentBlockedKind.permission,
+                  ),
+                ),
+              ],
+            ),
+          ],
+        ),
+      );
+      final controller = RoomController(repository, client);
+      final fakeSession = _AuxTerminalSession(
+        const TermState(
+          muxer: 'herdr',
+          tabs: [
+            TerminalTab(
+              id: 'pane-1',
+              title: 'main',
+              active: true,
+              harness: 'claude',
+            ),
+            TerminalTab(
+              id: 'pane-2',
+              title: 'fix-bug',
+              harness: 'claude',
+              status: AgentStatus(
+                state: AgentState.blocked,
+                kind: AgentBlockedKind.permission,
+              ),
+            ),
+          ],
+        ),
+      );
+      final repo = _SingleSessionRepo(fakeSession);
+      final workspace = TerminalWorkspaceController(repo);
+      addTearDown(workspace.dispose);
+
+      await tester.pumpWidget(
+        MaterialApp(
+          home: RoomShell(
+            roomController: controller,
+            terminalRepository: repo,
+            workspaceController: workspace,
+            themeController: ThemeController(InMemoryThemePreferences()),
+            lockController: AppLockController(AlwaysAuthenticates()),
+            sftpRepository: NoNetworkSftpRepository(),
+            uploadManifestRepository: InMemoryUploadManifest(),
+            browserStorage: BrowserStorageRepository(MemoryKvStore()),
+            roomWatch: _FakeRoomWatchSource(),
+          ),
+        ),
+      );
+      await settle(tester);
+
+      // Open the node normally first so the session lands in Chat view.
+      await tester.tap(
+        find.byKey(const ValueKey('node-agent-summary:laptop')),
+      );
+      await settle(tester);
+      expect(find.byType(TerminalPage), findsOneWidget);
+      final existingSession = workspace.activeSession!;
+      expect(existingSession.isChatView, isTrue);
+
+      // Return to the Room page while keeping the session alive in Chat view.
+      Navigator.of(tester.element(find.byType(TerminalPage))).pop();
+      await tester.pump();
+      await tester.pump(const Duration(milliseconds: 500));
+      expect(find.byType(TerminalPage), findsNothing);
+      expect(existingSession.isChatView, isTrue);
+
+      // Tap the agent row: reuses the existing session, exits Chat view, and
+      // selects pane-2.
+      await tester.tap(
+        find.byKey(const ValueKey('room-agent-row:laptop:pane-2')),
+      );
+      await settle(tester);
+
+      expect(find.byType(TerminalPage), findsOneWidget);
+      expect(identical(workspace.activeSession, existingSession), isTrue);
+      expect(existingSession.isChatView, isFalse);
+      expect(fakeSession.selectedTabs, ['pane-2']);
+    },
+  );
+
+  testWidgets(
+    'popping TerminalPage before target tab appears cancels pending tab-jump listener and timer',
+    (tester) async {
+      final repository = InMemoryRoomRepository(paired: true);
+      final client = FakeRoomClient(
+        info: const RoomInfo(
+          room: 'ab12',
+          self: 'meng',
+          nodes: [
+            RoomNode(
+              name: 'laptop',
+              online: true,
+              agents: [
+                RoomAgent(
+                  tab: 'pane-2',
+                  title: 'fix-bug',
+                  harness: 'claude',
+                  status: AgentStatus(state: AgentState.working),
+                ),
+              ],
+            ),
+          ],
+        ),
+      );
+      final controller = RoomController(repository, client);
+      final fakeSession = _AuxTerminalSession(
+        const TermState(
+          muxer: 'herdr',
+          tabs: [
+            TerminalTab(
+              id: 'pane-1',
+              title: 'main',
+              active: true,
+              harness: 'claude',
+            ),
+          ],
+        ),
+      );
+      final repo = _SingleSessionRepo(fakeSession);
+      final workspace = TerminalWorkspaceController(repo);
+      addTearDown(workspace.dispose);
+
+      await tester.pumpWidget(
+        MaterialApp(
+          home: RoomShell(
+            roomController: controller,
+            terminalRepository: repo,
+            workspaceController: workspace,
+            themeController: ThemeController(InMemoryThemePreferences()),
+            lockController: AppLockController(AlwaysAuthenticates()),
+            sftpRepository: NoNetworkSftpRepository(),
+            uploadManifestRepository: InMemoryUploadManifest(),
+            browserStorage: BrowserStorageRepository(MemoryKvStore()),
+            roomWatch: _FakeRoomWatchSource(),
+          ),
+        ),
+      );
+      await settle(tester);
+
+      // Tap agent row while pane-2 is not yet reported by the session.
+      await tester.tap(
+        find.byKey(const ValueKey('room-agent-row:laptop:pane-2')),
+      );
+      await settle(tester);
+      expect(find.byType(TerminalPage), findsOneWidget);
+      final session = workspace.activeSession!;
+      expect(session.tabs.any((tab) => tab.id == 'pane-2'), isFalse);
+      expect(fakeSession.selectedTabs, isEmpty);
+
+      // Pop TerminalPage before pane-2 arrives.
+      Navigator.of(tester.element(find.byType(TerminalPage))).pop();
+      await tester.pump();
+      await tester.pump(const Duration(milliseconds: 500));
+      expect(find.byType(TerminalPage), findsNothing);
+
+      // Deliver pane-2 on a subsequent state poll: the detached listener must
+      // not select it.
+      fakeSession.state = const TermState(
+        muxer: 'herdr',
+        tabs: [
+          TerminalTab(
+            id: 'pane-1',
+            title: 'main',
+            active: true,
+            harness: 'claude',
+          ),
+          TerminalTab(id: 'pane-2', title: 'fix-bug', harness: 'claude'),
+        ],
+      );
+      await tester.pump(const Duration(seconds: 4));
+      expect(session.tabs.any((tab) => tab.id == 'pane-2'), isTrue);
+      expect(fakeSession.selectedTabs, isEmpty);
+
+      // Unmount RoomShell and verify no pending jump timer leaks.
+      await tester.pumpWidget(const SizedBox.shrink());
+    },
+  );
+
+  testWidgets(
+    'pending tab-jump listener expires after 15s when tab never appears',
+    (tester) async {
+      final repository = InMemoryRoomRepository(paired: true);
+      final client = FakeRoomClient(
+        info: const RoomInfo(
+          room: 'ab12',
+          self: 'meng',
+          nodes: [
+            RoomNode(
+              name: 'laptop',
+              online: true,
+              agents: [
+                RoomAgent(
+                  tab: 'pane-2',
+                  title: 'fix-bug',
+                  harness: 'claude',
+                  status: AgentStatus(state: AgentState.working),
+                ),
+              ],
+            ),
+          ],
+        ),
+      );
+      final controller = RoomController(repository, client);
+      final fakeSession = _AuxTerminalSession(
+        const TermState(
+          muxer: 'herdr',
+          tabs: [
+            TerminalTab(
+              id: 'pane-1',
+              title: 'main',
+              active: true,
+              harness: 'claude',
+            ),
+          ],
+        ),
+      );
+      final repo = _SingleSessionRepo(fakeSession);
+      final workspace = TerminalWorkspaceController(repo);
+      addTearDown(workspace.dispose);
+
+      await tester.pumpWidget(
+        MaterialApp(
+          home: RoomShell(
+            roomController: controller,
+            terminalRepository: repo,
+            workspaceController: workspace,
+            themeController: ThemeController(InMemoryThemePreferences()),
+            lockController: AppLockController(AlwaysAuthenticates()),
+            sftpRepository: NoNetworkSftpRepository(),
+            uploadManifestRepository: InMemoryUploadManifest(),
+            browserStorage: BrowserStorageRepository(MemoryKvStore()),
+            roomWatch: _FakeRoomWatchSource(),
+          ),
+        ),
+      );
+      await settle(tester);
+
+      await tester.tap(
+        find.byKey(const ValueKey('room-agent-row:laptop:pane-2')),
+      );
+      await settle(tester);
+      expect(find.byType(TerminalPage), findsOneWidget);
+      final session = workspace.activeSession!;
+      expect(fakeSession.selectedTabs, isEmpty);
+
+      // Let the 15s bounded jump window expire without pane-2 appearing.
+      await tester.pump(const Duration(seconds: 16));
+      expect(fakeSession.selectedTabs, isEmpty);
+
+      // Even if pane-2 arrives later, the expired listener is gone and must
+      // not fire a late select.
+      fakeSession.state = const TermState(
+        muxer: 'herdr',
+        tabs: [
+          TerminalTab(
+            id: 'pane-1',
+            title: 'main',
+            active: true,
+            harness: 'claude',
+          ),
+          TerminalTab(id: 'pane-2', title: 'fix-bug', harness: 'claude'),
+        ],
+      );
+      await tester.pump(const Duration(seconds: 4));
+      expect(session.tabs.any((tab) => tab.id == 'pane-2'), isTrue);
+      expect(fakeSession.selectedTabs, isEmpty);
+    },
+  );
+
+  testWidgets(
+    'didUpdateWidget re-syncs room watch when roomWatch or relayHostKey changes',
+    (tester) async {
+      final repository = InMemoryRoomRepository(paired: true);
+      final client = FakeRoomClient(
+        info: const RoomInfo(
+          room: 'ab12',
+          self: 'meng',
+          nodes: [RoomNode(name: 'laptop', online: true)],
+        ),
+      );
+      final controller = RoomController(repository, client);
+      final workspace = TerminalWorkspaceController(
+        NoNetworkTerminalRepository(),
+      );
+      addTearDown(workspace.dispose);
+      final themeController = ThemeController(InMemoryThemePreferences());
+      final lockController = AppLockController(AlwaysAuthenticates());
+      final browserStorage = BrowserStorageRepository(MemoryKvStore());
+      final watchA = _FakeRoomWatchSource();
+      final watchB = _FakeRoomWatchSource();
+
+      Widget buildShell({
+        required RoomWatchSource? roomWatch,
+        required String relayHostKey,
+      }) => MaterialApp(
+        home: RoomShell(
+          roomController: controller,
+          terminalRepository: NoNetworkTerminalRepository(),
+          workspaceController: workspace,
+          themeController: themeController,
+          lockController: lockController,
+          sftpRepository: NoNetworkSftpRepository(),
+          uploadManifestRepository: InMemoryUploadManifest(),
+          browserStorage: browserStorage,
+          roomWatch: roomWatch,
+          relayHostKey: relayHostKey,
+        ),
+      );
+
+      await tester.pumpWidget(
+        buildShell(roomWatch: watchA, relayHostKey: 'key-1'),
+      );
+      await settle(tester);
+
+      expect(watchA.handles, hasLength(1));
+      expect(watchA.startedRelayHostKeys, ['key-1']);
+      expect(watchA.handles[0].stopCount, 0);
+
+      // Updating relayHostKey restarts the watch with the new key.
+      await tester.pumpWidget(
+        buildShell(roomWatch: watchA, relayHostKey: 'key-2'),
+      );
+      await tester.pump();
+
+      expect(watchA.handles[0].stopCount, 1);
+      expect(watchA.handles, hasLength(2));
+      expect(watchA.startedRelayHostKeys, ['key-1', 'key-2']);
+      expect(watchA.handles[1].stopCount, 0);
+
+      // Swapping roomWatch stops the old source and starts the new one.
+      await tester.pumpWidget(
+        buildShell(roomWatch: watchB, relayHostKey: 'key-2'),
+      );
+      await tester.pump();
+
+      expect(watchA.handles[1].stopCount, 1);
+      expect(watchB.handles, hasLength(1));
+      expect(watchB.startedRelayHostKeys, ['key-2']);
+
+      // Clearing roomWatch stops the active watch.
+      await tester.pumpWidget(
+        buildShell(roomWatch: null, relayHostKey: 'key-2'),
+      );
+      await tester.pump();
+
+      expect(watchB.handles[0].stopCount, 1);
     },
   );
 

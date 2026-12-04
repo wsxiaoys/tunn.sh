@@ -443,10 +443,9 @@ class _NodeCard extends StatelessWidget {
     final online = node.online;
     final brightness = Theme.of(context).brightness;
     final agentSummary = _nodeAgentSummary(node);
-    final badgeState = _highestAgentState(node.agents);
-    final badgeColor = badgeState == null
+    final badgeColor = agentSummary == null
         ? null
-        : agentStatusColor(badgeState, palette, brightness);
+        : agentStatusColor(agentSummary.state, palette, brightness);
     return Opacity(
       opacity: online ? 1.0 : 0.55,
       child: TunnListRow(
@@ -470,10 +469,13 @@ class _NodeCard extends StatelessWidget {
         ].join(' · '),
         subtitleMaxLines: 2,
         accessory: agentSummary != null && badgeColor != null
-            ? TunnStatusPill(
-                key: ValueKey('node-agent-summary:${node.name}'),
-                label: agentSummary,
-                color: badgeColor,
+            ? _fittedAccessory(
+                context,
+                TunnStatusPill(
+                  key: ValueKey('node-agent-summary:${node.name}'),
+                  label: agentSummary.label,
+                  color: badgeColor,
+                ),
               )
             : null,
         // A tappable node reads as a disclosure row, matching the Browser
@@ -490,6 +492,21 @@ class _NodeCard extends StatelessWidget {
   }
 }
 
+/// Bounds a status pill inside [TunnListRow]'s non-flexible accessory slot so
+/// narrow viewports (e.g. 320pt) scale the pill down instead of overflowing or
+/// squeezing the title/subtitle to zero width.
+Widget _fittedAccessory(BuildContext context, Widget child) {
+  final maxWidth = (MediaQuery.sizeOf(context).width * 0.42).clamp(96.0, 220.0);
+  return ConstrainedBox(
+    constraints: BoxConstraints(maxWidth: maxWidth),
+    child: FittedBox(
+      fit: BoxFit.scaleDown,
+      alignment: Alignment.centerRight,
+      child: child,
+    ),
+  );
+}
+
 typedef _ActiveAgentEntry = ({RoomNode node, RoomAgent agent});
 
 int _agentStateOrder(AgentState state) => switch (state) {
@@ -500,6 +517,8 @@ int _agentStateOrder(AgentState state) => switch (state) {
   AgentState.idle => 4,
 };
 
+/// Active agents across all nodes, ordered by urgency (`blocked` -> `error` ->
+/// `done` -> `working`). `AgentState.idle` agents are omitted.
 List<_ActiveAgentEntry> _activeAgents(RoomInfo room) {
   final entries = <_ActiveAgentEntry>[
     for (final node in room.nodes)
@@ -520,18 +539,11 @@ List<_ActiveAgentEntry> _activeAgents(RoomInfo room) {
   return entries;
 }
 
-AgentState? _highestAgentState(List<RoomAgent> agents) {
-  AgentState? best;
-  for (final agent in agents) {
-    if (agent.state == AgentState.idle) continue;
-    if (best == null || _agentStateOrder(agent.state) < _agentStateOrder(best)) {
-      best = agent.state;
-    }
-  }
-  return best;
-}
-
-String? _nodeAgentSummary(RoomNode node) {
+/// Compact per-node agent summary capped to the two most urgent non-idle states
+/// with a `+N` remainder for any additional active agents. `AgentState.idle`
+/// agents are omitted. Returns both the label and the most urgent shown state
+/// so the pill's colour matches what is displayed.
+({String label, AgentState state})? _nodeAgentSummary(RoomNode node) {
   var blocked = 0;
   var error = 0;
   var done = 0;
@@ -550,13 +562,22 @@ String? _nodeAgentSummary(RoomNode node) {
         break;
     }
   }
-  final parts = <String>[
-    if (blocked > 0) '$blocked blocked',
-    if (error > 0) '$error error',
-    if (done > 0) '$done done',
-    if (working > 0) '$working working',
+  final entries = <(AgentState, String, int)>[
+    if (blocked > 0) (AgentState.blocked, '$blocked blocked', blocked),
+    if (error > 0) (AgentState.error, '$error error', error),
+    if (done > 0) (AgentState.done, '$done done', done),
+    if (working > 0) (AgentState.working, '$working working', working),
   ];
-  return parts.isEmpty ? null : parts.join(' · ');
+  if (entries.isEmpty) return null;
+  final shown = entries.take(2).toList();
+  final remainder = entries
+      .skip(2)
+      .fold<int>(0, (sum, entry) => sum + entry.$3);
+  final label = shown.map((entry) => entry.$2).join(' · ');
+  return (
+    label: remainder > 0 ? '$label +$remainder' : label,
+    state: shown.first.$1,
+  );
 }
 
 class _AgentRow extends StatelessWidget {
@@ -595,9 +616,12 @@ class _AgentRow extends StatelessWidget {
       ),
       title: title,
       subtitle: subtitle,
-      accessory: TunnStatusPill(
-        label: agentStatusLabel(agent.status),
-        color: color,
+      accessory: _fittedAccessory(
+        context,
+        TunnStatusPill(
+          label: agentStatusLabel(agent.status),
+          color: color,
+        ),
       ),
       trailing: [
         if (onTap != null)

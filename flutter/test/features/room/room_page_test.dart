@@ -776,5 +776,65 @@ void main() {
         expect(z1Y, lessThan(z2Y));
       },
     );
+
+    testWidgets(
+      'caps four-state node summary pill to top two states plus remainder '
+      'without overflow at 320pt',
+      (tester) async {
+        tester.view.physicalSize = const Size(320, 800);
+        tester.view.devicePixelRatio = 1.0;
+        addTearDown(tester.view.reset);
+
+        final controller = await readyController(const [
+          RoomNode(
+            name: 'laptop',
+            online: true,
+            platform: 'linux/amd64',
+            agents: [
+              RoomAgent(
+                tab: 't-blk',
+                title: 'deploy-pr',
+                status: AgentStatus(
+                  state: AgentState.blocked,
+                  kind: AgentBlockedKind.permission,
+                ),
+              ),
+              RoomAgent(
+                tab: 't-err',
+                title: 'lint-fix',
+                status: AgentStatus(state: AgentState.error),
+              ),
+              RoomAgent(
+                tab: 't-done',
+                title: 'eval-run',
+                status: AgentStatus(state: AgentState.done),
+              ),
+              RoomAgent(
+                tab: 't-work',
+                title: 'train-model',
+                status: AgentStatus(state: AgentState.working),
+              ),
+              RoomAgent(
+                tab: 't-idle',
+                title: 'idle-shell',
+                status: AgentStatus(state: AgentState.idle),
+              ),
+            ],
+          ),
+        ]);
+
+        await tester.pumpWidget(wrap(controller));
+        await tester.pumpAndSettle();
+
+        expect(tester.takeException(), isNull);
+        expect(
+          find.descendant(
+            of: find.byKey(const ValueKey('node-agent-summary:laptop')),
+            matching: find.text('1 blocked · 1 error +2'),
+          ),
+          findsOneWidget,
+        );
+      },
+    );
   });
 }

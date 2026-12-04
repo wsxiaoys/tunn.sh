@@ -102,8 +102,10 @@ class _RoomShellState extends State<RoomShell> with WidgetsBindingObserver {
 
   RoomWatchHandle? _watchHandle;
   StreamSubscription<String>? _watchSubscription;
+  RoomWatchSource? _watchedSource;
   RelayConfig? _watchedRelay;
   String? _watchedIdentityKey;
+  String? _watchedRelayHostKey;
 
   TerminalSessionController? _pendingJumpSession;
   VoidCallback? _pendingJumpListener;
@@ -134,6 +136,25 @@ class _RoomShellState extends State<RoomShell> with WidgetsBindingObserver {
     });
     widget.roomController.addListener(_onRoomControllerChanged);
     _syncRoomWatch();
+  }
+
+  @override
+  void didUpdateWidget(covariant RoomShell oldWidget) {
+    super.didUpdateWidget(oldWidget);
+    var resyncWatch = false;
+    if (oldWidget.roomController != widget.roomController) {
+      oldWidget.roomController.removeListener(_onRoomControllerChanged);
+      widget.roomController.addListener(_onRoomControllerChanged);
+      _syncSocksProxy();
+      resyncWatch = true;
+    }
+    if (oldWidget.roomWatch != widget.roomWatch ||
+        oldWidget.relayHostKey != widget.relayHostKey) {
+      resyncWatch = true;
+    }
+    if (resyncWatch) {
+      _syncRoomWatch();
+    }
   }
 
   @override
@@ -204,8 +225,10 @@ class _RoomShellState extends State<RoomShell> with WidgetsBindingObserver {
     final identity = controller.identity!;
     final idKey = identity.publicKeyOpenSsh;
     if (_watchHandle != null &&
+        identical(_watchedSource, source) &&
         _watchedRelay == relay &&
-        _watchedIdentityKey == idKey) {
+        _watchedIdentityKey == idKey &&
+        _watchedRelayHostKey == widget.relayHostKey) {
       return;
     }
     _stopRoomWatch();
@@ -215,8 +238,10 @@ class _RoomShellState extends State<RoomShell> with WidgetsBindingObserver {
       relayHostKey: widget.relayHostKey,
     );
     _watchHandle = handle;
+    _watchedSource = source;
     _watchedRelay = relay;
     _watchedIdentityKey = idKey;
+    _watchedRelayHostKey = widget.relayHostKey;
     _watchSubscription = handle.lines.listen(
       (line) {
         if (!identical(_watchHandle, handle)) return;
@@ -230,8 +255,10 @@ class _RoomShellState extends State<RoomShell> with WidgetsBindingObserver {
         if (identical(_watchHandle, handle)) {
           _watchSubscription = null;
           _watchHandle = null;
+          _watchedSource = null;
           _watchedRelay = null;
           _watchedIdentityKey = null;
+          _watchedRelayHostKey = null;
         }
       },
     );
@@ -242,8 +269,10 @@ class _RoomShellState extends State<RoomShell> with WidgetsBindingObserver {
     final sub = _watchSubscription;
     _watchHandle = null;
     _watchSubscription = null;
+    _watchedSource = null;
     _watchedRelay = null;
     _watchedIdentityKey = null;
+    _watchedRelayHostKey = null;
     if (sub != null) {
       unawaited(sub.cancel());
     }
