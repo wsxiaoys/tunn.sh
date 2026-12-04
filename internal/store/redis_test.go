@@ -181,7 +181,7 @@ func TestRedisDevices(t *testing.T) {
 	if m2, _ := s.AddDevice(room.ID, newKey(t), "chrome-macos"); m2.Name != "chrome-macos-1" {
 		t.Fatalf("second device: %+v", m2)
 	}
-	if m, _ := s.AddDevice(room.ID, newKey(t), "!!"); m.Name != "browser" {
+	if m, _ := s.AddDevice(room.ID, newKey(t), "!!"); m.Name != "app" {
 		t.Fatalf("unnamed device: %+v", m)
 	}
 	// A key of another room, or a non-device of this one, is taken.

@@ -44,8 +44,8 @@ var (
 )
 
 // Device kinds: Kind names the device a key is. KindSSH is a key added from
-// the TUI; KindApp is a paired app (the pairing link's client, e.g. the web
-// client). A node-only key has none.
+// the TUI; KindApp is a paired app (the pairing link's client: the mobile
+// app). A node-only key has none.
 const (
 	KindSSH = "ssh"
 	KindApp = "app"
@@ -429,7 +429,7 @@ func (s *Local) AddDevice(roomID, keyLine, label string) (Member, error) {
 	}
 	base := NormalizeName(label)
 	if base == "" {
-		base = "browser"
+		base = "app"
 	}
 
 	s.mu.Lock()
