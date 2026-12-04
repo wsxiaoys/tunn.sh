@@ -941,10 +941,12 @@ var renameFile = os.Rename
 
 // replaceClientFile atomically renames src over dst. On macOS, renaming over
 // the running client binary can fail with EPERM (and on some systems
-// EBUSY/ETXTBSY); in that case it falls back to unlinking dst first and
-// retrying the rename. src is already fully written, checksum-verified,
+// EBUSY/ETXTBSY); in that case it moves dst aside, renames src into place and
+// drops the moved-aside file. src is already fully written, checksum-verified,
 // chmod'd and pre-flight checked, so a half-written dst is never observable.
-// Any other error is returned unchanged without touching dst.
+// dst always ends up holding a complete binary: if the retry rename fails the
+// old file is restored, so the node never loses its only client. Any other
+// error is returned unchanged without touching dst.
 func replaceClientFile(src, dst string) error {
 	err := renameFile(src, dst)
 	if err == nil {
@@ -953,10 +955,21 @@ func replaceClientFile(src, dst string) error {
 	if !errors.Is(err, syscall.EPERM) && !errors.Is(err, syscall.EBUSY) && !errors.Is(err, syscall.ETXTBSY) {
 		return err
 	}
-	if rerr := os.Remove(dst); rerr != nil && !errors.Is(rerr, os.ErrNotExist) {
+	// Move the existing binary aside, install the new one, then drop the old.
+	// If the move-aside fails (e.g. dst does not exist) there is nothing to
+	// restore, so surface the original rename error.
+	bak := dst + ".old"
+	if rerr := renameFile(dst, bak); rerr != nil {
 		return err
 	}
-	return renameFile(src, dst)
+	if rerr := renameFile(src, dst); rerr != nil {
+		if restoreErr := renameFile(bak, dst); restoreErr != nil {
+			return fmt.Errorf("%w (restoring old client failed: %v)", err, restoreErr)
+		}
+		return err
+	}
+	os.Remove(bak)
+	return nil
 }
 
 // downloadSelf fetches `ssh <server> download <platform>` into a unique temp

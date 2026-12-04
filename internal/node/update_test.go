@@ -533,11 +533,12 @@ func TestAbortedUpgradeDoesNotRecordLeft(t *testing.T) {
 
 // On macOS, renaming a freshly downloaded binary over the running $cache/tunn
 // can fail with EPERM (and on some setups EBUSY/ETXTBSY). replaceClientFile
-// must fall back to removing dst and retrying the rename, leaving dst with the
-// new content and src gone. Non-EPERM errors must propagate unchanged without
-// touching dst.
-func TestReplaceClientFileUnlinkFallback(t *testing.T) {
-	t.Run("EPERM falls back to unlink then rename", func(t *testing.T) {
+// must fall back to moving dst aside, installing src and dropping the old
+// file, leaving dst with the new content and src gone. If the retry rename
+// fails it must restore the old binary so dst is never left absent. Non-EPERM
+// errors must propagate unchanged without touching dst.
+func TestReplaceClientFileFallback(t *testing.T) {
+	t.Run("EPERM moves dst aside then installs src", func(t *testing.T) {
 		saved := renameFile
 		t.Cleanup(func() { renameFile = saved })
 
@@ -554,9 +555,9 @@ func TestReplaceClientFileUnlinkFallback(t *testing.T) {
 		var calls int
 		renameFile = func(oldpath, newpath string) error {
 			calls++
-			if calls == 1 {
-				// Simulate macOS EPERM when dst still exists.
-				if _, err := os.Stat(newpath); err == nil {
+			// Simulate macOS EPERM when renaming over the existing running image.
+			if newpath == dst {
+				if _, err := os.Stat(dst); err == nil {
 					return &os.LinkError{Op: "rename", Old: oldpath, New: newpath, Err: syscall.EPERM}
 				}
 			}
@@ -566,8 +567,8 @@ func TestReplaceClientFileUnlinkFallback(t *testing.T) {
 		if err := replaceClientFile(src, dst); err != nil {
 			t.Fatalf("replaceClientFile: %v", err)
 		}
-		if calls != 2 {
-			t.Errorf("renameFile calls = %d, want 2", calls)
+		if calls != 3 {
+			t.Errorf("renameFile calls = %d, want 3", calls)
 		}
 		got, err := os.ReadFile(dst)
 		if err != nil {
@@ -579,9 +580,55 @@ func TestReplaceClientFileUnlinkFallback(t *testing.T) {
 		if _, err := os.Stat(src); !errors.Is(err, os.ErrNotExist) {
 			t.Errorf("src still exists after replace: stat err = %v", err)
 		}
+		if _, err := os.Stat(dst + ".old"); !errors.Is(err, os.ErrNotExist) {
+			t.Errorf("dst.old left behind: stat err = %v", err)
+		}
 	})
 
-	t.Run("other errors propagate without removing dst", func(t *testing.T) {
+	t.Run("double EPERM restores the old binary", func(t *testing.T) {
+		saved := renameFile
+		t.Cleanup(func() { renameFile = saved })
+
+		dir := t.TempDir()
+		src := filepath.Join(dir, "tunn.dl.4321")
+		dst := filepath.Join(dir, "tunn")
+		if err := os.WriteFile(src, []byte("new-binary"), 0o755); err != nil {
+			t.Fatal(err)
+		}
+		if err := os.WriteFile(dst, []byte("old-binary"), 0o755); err != nil {
+			t.Fatal(err)
+		}
+
+		// The install rename (src->dst) fails EPERM on both the first attempt
+		// and the retry, while moving dst aside and restoring it succeed.
+		var installs int
+		renameFile = func(oldpath, newpath string) error {
+			if oldpath == src {
+				installs++
+				if installs <= 2 {
+					return &os.LinkError{Op: "rename", Old: oldpath, New: newpath, Err: syscall.EPERM}
+				}
+			}
+			return os.Rename(oldpath, newpath)
+		}
+
+		err := replaceClientFile(src, dst)
+		if !errors.Is(err, syscall.EPERM) {
+			t.Fatalf("replaceClientFile err = %v, want EPERM", err)
+		}
+		got, rerr := os.ReadFile(dst)
+		if rerr != nil {
+			t.Fatalf("dst was lost after failed retry: %v", rerr)
+		}
+		if string(got) != "old-binary" {
+			t.Errorf("dst content = %q, want %q (old binary must survive)", got, "old-binary")
+		}
+		if _, err := os.Stat(dst + ".old"); !errors.Is(err, os.ErrNotExist) {
+			t.Errorf("dst.old left behind after restore: stat err = %v", err)
+		}
+	})
+
+	t.Run("other errors propagate without touching dst", func(t *testing.T) {
 		saved := renameFile
 		t.Cleanup(func() { renameFile = saved })
 
