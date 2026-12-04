@@ -12,6 +12,8 @@ import (
 	"strconv"
 	"strings"
 	"sync"
+	"sync/atomic"
+	"syscall"
 	"testing"
 	"time"
 
@@ -526,5 +528,141 @@ func TestAbortedUpgradeDoesNotRecordLeft(t *testing.T) {
 	}
 	if got := upgradeLeft(state); got != "" {
 		t.Errorf("aborted upgrade recorded %q as left, want nothing", got)
+	}
+}
+
+// On macOS, renaming a freshly downloaded binary over the running $cache/tunn
+// can fail with EPERM (and on some setups EBUSY/ETXTBSY). replaceClientFile
+// must fall back to removing dst and retrying the rename, leaving dst with the
+// new content and src gone. Non-EPERM errors must propagate unchanged without
+// touching dst.
+func TestReplaceClientFileUnlinkFallback(t *testing.T) {
+	t.Run("EPERM falls back to unlink then rename", func(t *testing.T) {
+		saved := renameFile
+		t.Cleanup(func() { renameFile = saved })
+
+		dir := t.TempDir()
+		src := filepath.Join(dir, "tunn.dl.1234")
+		dst := filepath.Join(dir, "tunn")
+		if err := os.WriteFile(src, []byte("new-binary"), 0o755); err != nil {
+			t.Fatal(err)
+		}
+		if err := os.WriteFile(dst, []byte("old-binary"), 0o755); err != nil {
+			t.Fatal(err)
+		}
+
+		var calls int
+		renameFile = func(oldpath, newpath string) error {
+			calls++
+			if calls == 1 {
+				// Simulate macOS EPERM when dst still exists.
+				if _, err := os.Stat(newpath); err == nil {
+					return &os.LinkError{Op: "rename", Old: oldpath, New: newpath, Err: syscall.EPERM}
+				}
+			}
+			return os.Rename(oldpath, newpath)
+		}
+
+		if err := replaceClientFile(src, dst); err != nil {
+			t.Fatalf("replaceClientFile: %v", err)
+		}
+		if calls != 2 {
+			t.Errorf("renameFile calls = %d, want 2", calls)
+		}
+		got, err := os.ReadFile(dst)
+		if err != nil {
+			t.Fatalf("read dst: %v", err)
+		}
+		if string(got) != "new-binary" {
+			t.Errorf("dst content = %q, want %q", got, "new-binary")
+		}
+		if _, err := os.Stat(src); !errors.Is(err, os.ErrNotExist) {
+			t.Errorf("src still exists after replace: stat err = %v", err)
+		}
+	})
+
+	t.Run("other errors propagate without removing dst", func(t *testing.T) {
+		saved := renameFile
+		t.Cleanup(func() { renameFile = saved })
+
+		dir := t.TempDir()
+		src := filepath.Join(dir, "tunn.dl.5678")
+		dst := filepath.Join(dir, "tunn")
+		if err := os.WriteFile(src, []byte("new-binary"), 0o755); err != nil {
+			t.Fatal(err)
+		}
+		if err := os.WriteFile(dst, []byte("old-binary"), 0o755); err != nil {
+			t.Fatal(err)
+		}
+
+		wantErr := &os.LinkError{Op: "rename", Old: src, New: dst, Err: syscall.EXDEV}
+		renameFile = func(string, string) error { return wantErr }
+
+		if err := replaceClientFile(src, dst); !errors.Is(err, syscall.EXDEV) {
+			t.Fatalf("replaceClientFile err = %v, want EXDEV", err)
+		}
+		got, err := os.ReadFile(dst)
+		if err != nil {
+			t.Fatalf("dst was removed on non-EPERM error: %v", err)
+		}
+		if string(got) != "old-binary" {
+			t.Errorf("dst content = %q, want %q", got, "old-binary")
+		}
+	})
+}
+
+// upgradeOnWelcome and upgradeIfIdle must not run two downloads concurrently:
+// while an immediate welcome upgrade is in flight, a session teardown must not
+// launch a second overlapping upgrade.
+func TestUpgradeOnWelcomeSerializesWithDeferred(t *testing.T) {
+	p := newUpgradeProbe(t)
+	var log bytes.Buffer
+	srv := p.server(t, &log)
+
+	started, release := make(chan struct{}), make(chan struct{})
+	var startOnce sync.Once
+	var concurrent atomic.Int32
+	var maxConcurrent atomic.Int32
+	p.download = func(string) error {
+		n := concurrent.Add(1)
+		for {
+			cur := maxConcurrent.Load()
+			if n <= cur || maxConcurrent.CompareAndSwap(cur, n) {
+				break
+			}
+		}
+		defer concurrent.Add(-1)
+		startOnce.Do(func() { close(started) })
+		<-release
+		return errors.New("simulated failure")
+	}
+
+	done := make(chan struct{})
+	go func() {
+		defer close(done)
+		srv.upgradeOnWelcome(Config{CacheDir: t.TempDir(), Server: "tunn.sh"}, "bbbb")
+	}()
+
+	select {
+	case <-started:
+	case <-time.After(5 * time.Second):
+		t.Fatal("upgradeOnWelcome never started download")
+	}
+
+	// Trigger the deferred lane while upgradeOnWelcome is still in flight.
+	srv.upgradeIfIdle()
+	time.Sleep(30 * time.Millisecond)
+	close(release)
+
+	select {
+	case <-done:
+	case <-time.After(5 * time.Second):
+		t.Fatal("upgradeOnWelcome never finished")
+	}
+	if got := maxConcurrent.Load(); got != 1 {
+		t.Errorf("max concurrent downloads = %d, want 1", got)
+	}
+	if got := len(p.downloaded()); got != 1 {
+		t.Errorf("downloads = %d, want 1", got)
 	}
 }

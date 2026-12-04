@@ -777,14 +777,29 @@ func isUpgradeLeft(cfg Config, build string) bool {
 func (s *innerServer) upgradeOnWelcome(cfg Config, build string) {
 	s.mu.Lock()
 	s.pendingBuild, s.pendingCfg = build, cfg
+	if s.upgrading {
+		s.mu.Unlock()
+		return
+	}
+	s.upgrading = true
 	s.mu.Unlock()
 
 	if !s.idle() {
+		s.mu.Lock()
+		s.upgrading = false
+		s.mu.Unlock()
 		s.logf("newer client (%s…) available; will upgrade once active sessions end", sumPrefix(build))
+		// If the last session ended while s.upgrading was temporarily held,
+		// untrackConn's upgradeIfIdle skipped; re-check now.
+		s.upgradeIfIdle()
 		return
 	}
 	s.logf("the server serves a newer client (%s…); upgrading", sumPrefix(build))
-	if err := upgrade(cfg, build, func() bool { return !s.idle() }); err != nil {
+	err := upgrade(cfg, build, func() bool { return !s.idle() })
+	s.mu.Lock()
+	s.upgrading = false
+	s.mu.Unlock()
+	if err != nil {
 		s.logf("upgrade: %v; will retry on the next connect", err)
 	}
 	// Reaching here means the exec did not replace this process: the build is
@@ -921,11 +936,34 @@ var preflightCheck = func(ctx context.Context, path string) error {
 	return nil
 }
 
+// renameFile is os.Rename, a seam so tests can inject rename errors.
+var renameFile = os.Rename
+
+// replaceClientFile atomically renames src over dst. On macOS, renaming over
+// the running client binary can fail with EPERM (and on some systems
+// EBUSY/ETXTBSY); in that case it falls back to unlinking dst first and
+// retrying the rename. src is already fully written, checksum-verified,
+// chmod'd and pre-flight checked, so a half-written dst is never observable.
+// Any other error is returned unchanged without touching dst.
+func replaceClientFile(src, dst string) error {
+	err := renameFile(src, dst)
+	if err == nil {
+		return nil
+	}
+	if !errors.Is(err, syscall.EPERM) && !errors.Is(err, syscall.EBUSY) && !errors.Is(err, syscall.ETXTBSY) {
+		return err
+	}
+	if rerr := os.Remove(dst); rerr != nil && !errors.Is(rerr, os.ErrNotExist) {
+		return err
+	}
+	return renameFile(src, dst)
+}
+
 // downloadSelf fetches `ssh <server> download <platform>` into a unique temp
 // file in cfg.CacheDir, verifies its sha256 equals want, chmods it 0755, runs
-// the `tmp version` pre-flight check, and only then renames it over
-// <cache>/tunn. On any failure it removes the temp file and leaves the existing
-// binary untouched.
+// the `tmp version` pre-flight check, and only then replaces <cache>/tunn. On
+// any failure it removes the temp file and leaves the existing binary
+// untouched.
 func downloadSelf(ctx context.Context, cfg Config, want string) error {
 	host, port := splitServer(cfg.Server)
 	args := append([]string(nil), cfg.SSH[1:]...)
@@ -970,7 +1008,11 @@ func downloadSelf(ctx context.Context, cfg Config, want string) error {
 		os.Remove(tmp)
 		return err
 	}
-	return os.Rename(tmp, filepath.Join(cfg.CacheDir, "tunn"))
+	if err := replaceClientFile(tmp, filepath.Join(cfg.CacheDir, "tunn")); err != nil {
+		os.Remove(tmp)
+		return err
+	}
+	return nil
 }
 
 // fileSHA256 is the hex sha256 of the file at path.
