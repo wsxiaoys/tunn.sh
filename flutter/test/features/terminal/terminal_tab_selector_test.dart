@@ -218,6 +218,7 @@ void main() {
   });
 
   group('TerminalTabCountButton (Chat composer)', () {
+    const surface = Color(0xFF232323);
     Widget standalone(_TabsController session, VoidCallback onPressed) =>
         MaterialApp(
           home: Scaffold(
@@ -226,13 +227,14 @@ void main() {
                 session: session,
                 palette: palette,
                 brightness: brightness,
+                surface: surface,
                 onPressed: onPressed,
               ),
             ),
           ),
         );
 
-    testWidgets('renders the count alone, with no keycap surface [N]', (
+    testWidgets('a pill chip: tabs glyph and count, 44pt hit target [N]', (
       tester,
     ) async {
       final session = _TabsController(muxer: 'herdr', tabs: _agentTabs);
@@ -242,14 +244,22 @@ void main() {
 
       final button = find.byKey(terminalTabCountButtonKey);
       final size = tester.getSize(button);
-      expect(size.height, 24);
-      expect(size.width, greaterThanOrEqualTo(24));
+      // The tap target is the capsule's full height and wider than it.
+      expect(size.height, 44);
+      expect(size.width, greaterThanOrEqualTo(44));
 
-      // No keycap surface at all: the composer's [N] is the count's own
-      // badge, at the control's full height.
+      // No keycap and no outlined square: a tinted pill with the switcher's
+      // glyph beside the count.
       expect(
         find.descendant(of: button, matching: find.byType(Ink)),
         findsNothing,
+      );
+      expect(
+        find.descendant(
+          of: button,
+          matching: find.byIcon(Icons.filter_none_rounded),
+        ),
+        findsOneWidget,
       );
       final count = session.tabs.length;
       expect(
@@ -257,17 +267,34 @@ void main() {
         findsOneWidget,
       );
 
-      // The dot's cutout ring is the keycap fill.
+      // The dot's cutout ring is the surface the chip sits on.
       final dot = find.byKey(terminalTabAlertDotKey);
       expect(find.descendant(of: button, matching: dot), findsOneWidget);
-      expect(
-        tester.widget<AgentStatusDot>(dot).ring,
-        palette.panelFor(brightness),
-      );
+      expect(tester.widget<AgentStatusDot>(dot).ring, surface);
       expect(tester.getRect(button).contains(tester.getCenter(dot)), isTrue);
 
       await tester.tap(button);
       expect(taps, 1);
+    });
+
+    testWidgets('one width for every count: 1, 9, 12, 99+', (tester) async {
+      Size? first;
+      for (final n in [1, 9, 12, 140]) {
+        final session = _TabsController(
+          muxer: 'herdr',
+          tabs: [
+            for (var i = 0; i < n; i++)
+              TerminalTab(id: 't$i', title: 'tab $i', active: i == 0),
+          ],
+        );
+        addTearDown(session.dispose);
+        await tester.pumpWidget(standalone(session, () {}));
+        final size = tester.getSize(find.byKey(terminalTabCountButtonKey));
+        first ??= size;
+        expect(size, first, reason: '$n tabs');
+        expect(find.text(n > 99 ? '99+' : '$n'), findsOneWidget);
+        expect(tester.takeException(), isNull);
+      }
     });
 
     testWidgets('collapses on a plain shell', (tester) async {

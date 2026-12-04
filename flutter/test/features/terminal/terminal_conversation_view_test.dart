@@ -235,6 +235,122 @@ void main() {
     await finish(tester, workspace);
   });
 
+  testWidgets('the composer bar is frozen across every asynchronous state', (
+    tester,
+  ) async {
+    List<TerminalTab> tabs(int count, {AgentStatus? background}) => [
+      const TerminalTab(
+        id: 'a',
+        title: 'claude',
+        active: true,
+        harness: 'claude',
+      ),
+      for (var i = 1; i < count; i++)
+        TerminalTab(
+          id: 't$i',
+          title: 'tab $i',
+          status: i == 1 ? background : null,
+        ),
+    ];
+    final session = _ChatSession()
+      ..muxer = 'herdr'
+      ..tabs = tabs(2)
+      ..conversation = [_m1, _m2]
+      ..conversationStatus = const AgentStatus(state: AgentState.idle);
+    final (workspace, _) = await pumpPage(tester, session);
+    await tester.pump(const Duration(seconds: 3));
+    await openChat(tester);
+
+    final bar = find.byKey(conversationComposerKey);
+    final capsule = find.byKey(conversationComposerCapsuleKey);
+    final fieldKey = find.byKey(conversationComposerFieldKey);
+    final send = find.byKey(conversationSendKey);
+    final tabsButton = find.descendant(
+      of: find.byKey(terminalConversationViewKey),
+      matching: find.byKey(terminalTabCountButtonKey),
+    );
+    ({Rect bar, Rect capsule, Rect field, Rect send, Rect tabs}) measure() => (
+      bar: tester.getRect(bar),
+      capsule: tester.getRect(capsule),
+      field: tester.getRect(fieldKey),
+      send: tester.getRect(send),
+      tabs: tester.getRect(tabsButton),
+    );
+    Future<void> poll() async {
+      await tester.pump(const Duration(seconds: 3));
+      await tester.pump();
+    }
+
+    final idle = measure();
+    // The `[N]` keeps a 44pt hit target.
+    expect(idle.tabs.height, greaterThanOrEqualTo(44));
+    expect(idle.tabs.width, greaterThanOrEqualTo(44));
+    expect(idle.send.height, greaterThanOrEqualTo(44));
+
+    void expectFrozen(String state) {
+      final now = measure();
+      expect(now.bar, idle.bar, reason: '$state: bar');
+      expect(now.capsule, idle.capsule, reason: '$state: capsule');
+      expect(now.field, idle.field, reason: '$state: field');
+      expect(now.send, idle.send, reason: '$state: send');
+      expect(now.tabs, idle.tabs, reason: '$state: [N]');
+    }
+
+    session.conversationStatus = const AgentStatus(state: AgentState.working);
+    await poll();
+    expect(find.byKey(conversationWorkingKey), findsOneWidget);
+    expectFrozen('working');
+
+    session.conversationStatus = _blocked;
+    await poll();
+    expect(find.byKey(conversationComposerNoteKey), findsOneWidget);
+    expectFrozen('blocked');
+
+    session.conversationStatus = const AgentStatus(
+      state: AgentState.error,
+      msg: 'Build failed',
+    );
+    await poll();
+    expectFrozen('error');
+
+    session
+      ..conversationStatus = const AgentStatus(state: AgentState.idle)
+      ..tabs = tabs(2, background: _blocked);
+    await poll();
+    expect(find.byKey(terminalTabAlertDotKey), findsWidgets);
+    expectFrozen('blocked-tab');
+
+    session.tabs = tabs(12);
+    await poll();
+    expect(find.descendant(of: tabsButton, matching: find.text('12')), findsOne);
+    expectFrozen('12 tabs');
+
+    session.tabs = tabs(1);
+    await poll();
+    expect(find.descendant(of: tabsButton, matching: find.text('1')), findsOne);
+    expectFrozen('1 tab');
+
+    // A refused send: a one-line draft, so the only thing under test is the
+    // refusal (the reader's own multi-line draft is the one thing allowed to
+    // grow the capsule — the test font is wide, so keep it short).
+    session.refuseSend = 'agent is busy';
+    await tester.enterText(fieldKey, 'Go on');
+    await tester.pump();
+    expectFrozen('draft');
+    await tester.tap(send);
+    await tester.pump();
+    await tester.pump();
+    expect(
+      find.descendant(
+        of: find.byKey(conversationComposerNoteKey),
+        matching: find.text('agent is busy'),
+      ),
+      findsOneWidget,
+    );
+    expectFrozen('send-error');
+    await finish(tester, workspace);
+  });
+
   group('header toggle', () {
     testWidgets('hidden without a harness, shown with one, same height', (
       tester,
@@ -848,23 +964,33 @@ void main() {
         matching: find.byKey(terminalTabCountButtonKey),
       );
       expect(composerButton, findsOneWidget);
-      // To the left of the message field, with a comfortable gap.
+      // It leads the composer capsule, ahead of the message field.
       final buttonRect = tester.getRect(composerButton);
       final fieldRect = tester.getRect(
         find.byKey(conversationComposerFieldKey),
       );
+      final capsule = tester.getRect(
+        find.byKey(conversationComposerCapsuleKey),
+      );
       expect(buttonRect.right, lessThanOrEqualTo(fieldRect.left));
-      expect(fieldRect.left - buttonRect.right, greaterThanOrEqualTo(6));
-      // A 36pt control, centred on the one-line field rather than hugging the
-      // row's bottom edge: the same footprint the keycap had, but drawn as the
-      // count alone.
-      expect(buttonRect.height, 24);
-      expect(buttonRect.width, greaterThanOrEqualTo(24));
+      expect(buttonRect.left, capsule.left);
+      // A 44pt hit target spanning the capsule's height, centred on the
+      // one-line field.
+      expect(buttonRect.height, greaterThanOrEqualTo(44));
+      expect(buttonRect.width, greaterThanOrEqualTo(44));
+      expect(buttonRect.top, capsule.top);
       expect((buttonRect.center.dy - fieldRect.center.dy).abs(), lessThan(1));
-      // No keycap surface: the count is the control.
+      // No keycap surface: a pill chip with the tabs glyph and the count.
       expect(
         find.descendant(of: composerButton, matching: find.byType(Ink)),
         findsNothing,
+      );
+      expect(
+        find.descendant(
+          of: composerButton,
+          matching: find.byIcon(Icons.filter_none_rounded),
+        ),
+        findsOneWidget,
       );
       expect(
         find.descendant(of: composerButton, matching: find.text('2')),

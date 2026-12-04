@@ -30,6 +30,12 @@ const conversationSendKey = Key('conversationSend');
 /// The composer's inline note (blocked) or error (a refused send).
 const conversationComposerNoteKey = Key('conversationComposerNote');
 
+/// The whole composer bar: the status line and the capsule under it.
+const conversationComposerKey = Key('conversationComposer');
+
+/// The composer's capsule: the `[N]` slot, the message field and send.
+const conversationComposerCapsuleKey = Key('conversationComposerCapsule');
+
 /// One message's bubble.
 Key conversationMessageKey(String id) => Key('conversationMessage:$id');
 
@@ -48,9 +54,15 @@ Key conversationThinkingBodyKey(String id) =>
 /// scroll it down; further up, the reader keeps their place.
 const double _stickToBottomSlop = 96;
 
-/// Lifts the composer's 36pt `[N]` control off the row's bottom edge so it sits
-/// centred beside a one-line message field.
-const double _composerTabControlInset = 9.5;
+/// The composer capsule's height for a one-line draft. The `[N]` slot, the
+/// field and the send button share it, so the bar reads as one pill; only the
+/// reader's own multi-line draft grows it.
+const double _composerRowHeight = 44;
+
+/// The status line over the capsule. It is always laid out — empty while
+/// there is nothing to say — so a blocked agent or a refused send fills a slot
+/// the bar already has instead of adding a row that moves everything above.
+const double _composerNoteHeight = 26;
 
 /// How long a `Thinking` disclosure takes to open or shut. The body's height
 /// and the list's scroll share this one clock, so the label the reader tapped
@@ -833,9 +845,15 @@ class _AssistantMessage extends StatelessWidget {
   );
 }
 
-/// The bottom input: a multi-line field and a send button, disabled while the
-/// agent is blocked on the terminal. A refused send keeps the draft and shows
-/// the reason with a shortcut to the terminal.
+/// The bottom input: one capsule holding the `[N]` tab chip, a multi-line
+/// field and the send button, under a status line for a blocked agent or a
+/// refused send.
+///
+/// The bar's height is fixed: the status line is always laid out (empty while
+/// there is nothing to say), the working dot rides a slot the field reserves in
+/// both states, and the `[N]` chip keeps one width for any count, so nothing
+/// the agent or the muxer does moves the bar or the transcript above it. Only
+/// the reader's own multi-line draft grows the capsule.
 class _Composer extends StatelessWidget {
   const _Composer({
     required this.controller,
@@ -867,17 +885,15 @@ class _Composer extends StatelessWidget {
 
   @override
   Widget build(BuildContext context) {
-    final muted = palette.mutedForegroundFor(brightness);
     final accent = palette.accentFor(brightness);
-    final error = this.error;
-    final String? note =
-        error ?? (blocked ? 'Waiting in terminal — tap Open Terminal' : null);
-    final noteColor = error != null ? palette.dangerFor(brightness) : muted;
+    final capsuleFill = palette.panelElevatedFor(brightness);
     // The working dot rides the message field's own trailing edge, so the
     // field's box, the composer's height and every rect in the row are the
     // same whether the agent is working or idle.
     final working = status?.state == AgentState.working;
+    final tabs = onOpenTabs != null && session.hasTabs;
     return Material(
+      key: conversationComposerKey,
       color: palette.panelFor(brightness),
       child: Container(
         decoration: BoxDecoration(
@@ -885,153 +901,221 @@ class _Composer extends StatelessWidget {
             top: BorderSide(color: palette.hairlineFor(brightness)),
           ),
         ),
-        padding: const EdgeInsets.fromLTRB(8, 6, 4, 6),
+        padding: const EdgeInsets.fromLTRB(8, 0, 8, 8),
         child: Column(
           mainAxisSize: MainAxisSize.min,
           crossAxisAlignment: CrossAxisAlignment.stretch,
           children: [
-            if (note != null)
-              Padding(
-                key: conversationComposerNoteKey,
-                padding: const EdgeInsets.fromLTRB(4, 0, 4, 4),
-                child: Row(
-                  children: [
-                    Icon(
-                      error != null
-                          ? Icons.error_outline_rounded
-                          : Icons.info_outline_rounded,
-                      size: 14,
-                      color: noteColor,
-                    ),
-                    const SizedBox(width: 6),
-                    Expanded(
-                      child: Text(
-                        note,
-                        maxLines: 2,
-                        overflow: TextOverflow.ellipsis,
-                        style: TextStyle(color: noteColor, fontSize: 12),
-                      ),
-                    ),
-                    if (error != null)
-                      TextButton(
-                        onPressed: onOpenTerminal,
-                        style: TextButton.styleFrom(
-                          minimumSize: const Size(0, 28),
-                          padding: const EdgeInsets.symmetric(horizontal: 8),
-                          tapTargetSize: MaterialTapTargetSize.shrinkWrap,
-                          textStyle: Theme.of(context).textTheme.labelLarge
-                              ?.copyWith(
-                                fontSize: 12,
-                                fontWeight: FontWeight.w700,
-                              ),
-                        ),
-                        child: const Text('Open Terminal'),
-                      ),
-                  ],
+            // Above the capsule rather than under it, so a caret handle
+            // hanging below the draft never covers `Open Terminal`.
+            _note(context),
+            ListenableBuilder(
+              listenable: focusNode,
+              builder: (context, child) => AnimatedContainer(
+                key: conversationComposerCapsuleKey,
+                duration: const Duration(milliseconds: 120),
+                constraints: const BoxConstraints(
+                  minHeight: _composerRowHeight,
                 ),
+                decoration: BoxDecoration(
+                  color: capsuleFill,
+                  borderRadius: BorderRadius.circular(_composerRowHeight / 2),
+                ),
+                // The outline is painted over the capsule rather than laid out
+                // inside it, so the chip, field and send share the capsule's
+                // full 44pt and sit on its exact centre line.
+                foregroundDecoration: BoxDecoration(
+                  borderRadius: BorderRadius.circular(_composerRowHeight / 2),
+                  border: Border.all(
+                    color: focusNode.hasFocus
+                        ? accent.withValues(alpha: 0.55)
+                        : palette.borderFor(brightness),
+                  ),
+                ),
+                child: child,
               ),
-            Row(
-              crossAxisAlignment: CrossAxisAlignment.end,
-              children: [
-                if (onOpenTabs != null && session.hasTabs) ...[
-                  // The `[N]` tab selector sits beside the field so switching
-                  // tabs is a one-handed reach in Chat view too.
-                  // A keycap like the key bar's `[N]`; the bottom padding
-                  // centres it on a one-line field (the row aligns to the
-                  // bottom so it stays put as the field grows).
-                  Padding(
-                    padding: const EdgeInsets.only(
-                      bottom: _composerTabControlInset,
-                    ),
-                    child: TerminalTabCountButton(
+              child: Row(
+                // Bottom-aligned, so the chip and send stay on the last line
+                // while the reader's own draft grows the capsule upwards.
+                crossAxisAlignment: CrossAxisAlignment.end,
+                children: [
+                  if (tabs)
+                    // The `[N]` tab chip leads the capsule, so switching tabs
+                    // is a one-handed reach in Chat view too.
+                    TerminalTabCountButton(
                       session: session,
                       palette: palette,
                       brightness: brightness,
+                      surface: capsuleFill,
                       onPressed: onOpenTabs!,
                     ),
-                  ),
-                  const SizedBox(width: 6),
+                  Expanded(child: _field(working)),
+                  _sendButton(accent, capsuleFill),
                 ],
-                Expanded(
-                  child: TextField(
-                    key: conversationComposerFieldKey,
-                    controller: controller,
-                    focusNode: focusNode,
-                    keyboardType: TextInputType.multiline,
-                    textCapitalization: TextCapitalization.sentences,
-                    minLines: 1,
-                    maxLines: 5,
-                    style: TextStyle(
-                      color: palette.foregroundFor(brightness),
-                      fontSize: 15,
-                    ),
-                    decoration: InputDecoration(
-                      isDense: true,
-                      hintText: 'Message…',
-                      // The dot sits inside the field at its trailing
-                      // edge; its slot is reserved in both states, so the
-                      // field never resizes and a long draft never
-                      // reflows when the agent starts or stops working.
-                      suffixIcon: SizedBox(
-                        width: 22,
-                        height: 20,
-                        child: Align(
-                          alignment: Alignment.centerLeft,
-                          child: working
-                              ? Tooltip(
-                                  message: agentStatusLabel(status!),
-                                  child: AgentStatusDot(
-                                    key: conversationWorkingKey,
-                                    color: agentStatusColor(
-                                      AgentState.working,
-                                      palette,
-                                      brightness,
-                                    )!,
-                                    size: 7,
-                                  ),
-                                )
-                              : null,
-                        ),
-                      ),
-                      suffixIconConstraints: const BoxConstraints(
-                        minWidth: 0,
-                        minHeight: 0,
-                      ),
-                      border: OutlineInputBorder(
-                        borderRadius: BorderRadius.circular(18),
-                      ),
-                      contentPadding: const EdgeInsets.symmetric(
-                        horizontal: 14,
-                        vertical: 10,
-                      ),
-                    ),
-                  ),
-                ),
-                const SizedBox(width: 2),
-                ValueListenableBuilder<TextEditingValue>(
-                  valueListenable: controller,
-                  builder: (context, value, _) {
-                    final enabled =
-                        !blocked && !sending && value.text.trim().isNotEmpty;
-                    return IconButton(
-                      key: conversationSendKey,
-                      tooltip: 'Send',
-                      onPressed: enabled ? onSend : null,
-                      color: accent,
-                      icon: const Icon(Icons.arrow_upward_rounded),
-                      style: IconButton.styleFrom(
-                        backgroundColor: enabled
-                            ? accent.withValues(alpha: 0.18)
-                            : null,
-                      ),
-                    );
-                  },
-                ),
-              ],
+              ),
             ),
           ],
         ),
       ),
+    );
+  }
+
+  Widget _field(bool working) => TextField(
+    key: conversationComposerFieldKey,
+    controller: controller,
+    focusNode: focusNode,
+    keyboardType: TextInputType.multiline,
+    textCapitalization: TextCapitalization.sentences,
+    textAlignVertical: TextAlignVertical.center,
+    minLines: 1,
+    maxLines: 5,
+    style: TextStyle(color: palette.foregroundFor(brightness), fontSize: 15),
+    decoration: InputDecoration(
+      isDense: true,
+      hintText: 'Message…',
+      // The capsule draws the shape; the field is bare text inside it.
+      filled: false,
+      border: InputBorder.none,
+      enabledBorder: InputBorder.none,
+      focusedBorder: InputBorder.none,
+      disabledBorder: InputBorder.none,
+      constraints: const BoxConstraints(minHeight: _composerRowHeight),
+      // The dot sits inside the field at its trailing edge; its slot is
+      // reserved in both states, so the field never resizes and a long draft
+      // never reflows when the agent starts or stops working.
+      suffixIcon: SizedBox(
+        width: 22,
+        height: 20,
+        child: Align(
+          alignment: Alignment.centerLeft,
+          child: working
+              ? Tooltip(
+                  message: agentStatusLabel(status!),
+                  child: AgentStatusDot(
+                    key: conversationWorkingKey,
+                    color: agentStatusColor(
+                      AgentState.working,
+                      palette,
+                      brightness,
+                    )!,
+                    size: 7,
+                  ),
+                )
+              : null,
+        ),
+      ),
+      suffixIconConstraints: const BoxConstraints(minWidth: 0, minHeight: 0),
+      contentPadding: EdgeInsets.fromLTRB(
+        onOpenTabs != null && session.hasTabs ? 6 : 16,
+        // A point more above than below: Roboto's ascent outweighs its
+        // descent, so equal padding draws the line visibly high against the
+        // chip's count and the send arrow.
+        11,
+        0,
+        9,
+      ),
+    ),
+  );
+
+  /// Send: a disc inset in the capsule's end, concentric with it like the
+  /// `[N]` chip at the other end — filled accent once there is something to
+  /// send, the chip's quiet tint otherwise. The whole 44pt end of the capsule
+  /// is its hit target.
+  Widget _sendButton(Color accent, Color surface) => SizedBox.square(
+    dimension: _composerRowHeight,
+    child: Center(
+      child: ValueListenableBuilder<TextEditingValue>(
+        valueListenable: controller,
+        builder: (context, value, _) {
+          final enabled = !blocked && !sending && value.text.trim().isNotEmpty;
+          final foreground = palette.foregroundFor(brightness);
+          return IconButton(
+            key: conversationSendKey,
+            tooltip: 'Send',
+            onPressed: enabled ? onSend : null,
+            iconSize: 18,
+            icon: const Icon(Icons.arrow_upward_rounded),
+            style: IconButton.styleFrom(
+              fixedSize: const Size.square(_composerRowHeight - 14),
+              minimumSize: const Size.square(_composerRowHeight - 14),
+              shape: const CircleBorder(),
+              padding: EdgeInsets.zero,
+              // Padded: the button lays out at the 44pt slot and takes taps
+              // anywhere in it while drawing the 30pt disc.
+              tapTargetSize: MaterialTapTargetSize.padded,
+              backgroundColor: accent,
+              foregroundColor: palette.onAccentFor(brightness),
+              disabledBackgroundColor: Color.alphaBlend(
+                foreground.withValues(alpha: 0.06),
+                surface,
+              ),
+              disabledForegroundColor: palette.subtleForegroundFor(brightness),
+            ),
+          );
+        },
+      ),
+    ),
+  );
+
+  /// The status line over the capsule. Its height is reserved whether or not
+  /// there is a note, so a blocked agent or a refused send never adds a row.
+  Widget _note(BuildContext context) {
+    final error = this.error;
+    final String? note =
+        error ?? (blocked ? 'Waiting in terminal — tap Open Terminal' : null);
+    final noteColor = error != null
+        ? palette.dangerFor(brightness)
+        : palette.mutedForegroundFor(brightness);
+    return SizedBox(
+      height: _composerNoteHeight,
+      child: note == null
+          ? null
+          : Padding(
+              key: conversationComposerNoteKey,
+              // Lined up with the capsule's inner ends: the icon under the
+              // chip's edge, `Open Terminal` ending under the send disc.
+              padding: const EdgeInsets.only(left: 6),
+              child: Row(
+                children: [
+                  Icon(
+                    error != null
+                        ? Icons.error_outline_rounded
+                        : Icons.info_outline_rounded,
+                    size: 13,
+                    color: noteColor,
+                  ),
+                  const SizedBox(width: 6),
+                  Expanded(
+                    child: Text(
+                      note,
+                      maxLines: 1,
+                      overflow: TextOverflow.ellipsis,
+                      style: TextStyle(
+                        color: noteColor,
+                        fontSize: 12,
+                        height: 1.2,
+                      ),
+                    ),
+                  ),
+                  if (error != null)
+                    TextButton(
+                      onPressed: onOpenTerminal,
+                      style: TextButton.styleFrom(
+                        minimumSize: const Size(0, _composerNoteHeight),
+                        padding: const EdgeInsets.symmetric(horizontal: 8),
+                        tapTargetSize: MaterialTapTargetSize.shrinkWrap,
+                        visualDensity: VisualDensity.compact,
+                        textStyle: Theme.of(context).textTheme.labelLarge
+                            ?.copyWith(
+                              fontSize: 12,
+                              fontWeight: FontWeight.w700,
+                            ),
+                      ),
+                      child: const Text('Open Terminal'),
+                    ),
+                ],
+              ),
+            ),
     );
   }
 }
