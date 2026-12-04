@@ -449,28 +449,30 @@ class _TerminalConversationViewState extends State<TerminalConversationView>
       color: palette.canvasFor(brightness),
       child: Column(
         children: [
+          Expanded(child: _buildMessages(snapshot)),
           if (blocked && status != null)
-            _BlockedBanner(
+            _BlockedComposerBar(
+              session: session,
               status: status,
               palette: palette,
               brightness: brightness,
               onOpenTerminal: widget.onOpenTerminal,
+              onOpenTabs: widget.onOpenTabs,
+            )
+          else
+            _Composer(
+              controller: _draft,
+              focusNode: _composerFocus,
+              session: session,
+              status: status,
+              sending: session.sendingPrompt,
+              error: _sendError,
+              palette: palette,
+              brightness: brightness,
+              onSend: _send,
+              onOpenTerminal: widget.onOpenTerminal,
+              onOpenTabs: widget.onOpenTabs,
             ),
-          Expanded(child: _buildMessages(snapshot)),
-          _Composer(
-            controller: _draft,
-            focusNode: _composerFocus,
-            session: session,
-            status: status,
-            blocked: blocked,
-            sending: session.sendingPrompt,
-            error: _sendError,
-            palette: palette,
-            brightness: brightness,
-            onSend: _send,
-            onOpenTerminal: widget.onOpenTerminal,
-            onOpenTabs: widget.onOpenTabs,
-          ),
         ],
       ),
     );
@@ -576,67 +578,104 @@ class _TerminalConversationViewState extends State<TerminalConversationView>
   }
 }
 
-/// The sticky warm banner shown while the agent waits on the terminal, with a
-/// one-tap jump back to it.
-class _BlockedBanner extends StatelessWidget {
-  const _BlockedBanner({
+/// The bottom bar shown in place of the composer while the agent waits on the
+/// terminal, keeping the `[N]` tab button reachable alongside a one-tap jump
+/// back to the terminal.
+class _BlockedComposerBar extends StatelessWidget {
+  const _BlockedComposerBar({
+    required this.session,
     required this.status,
     required this.palette,
     required this.brightness,
     required this.onOpenTerminal,
+    this.onOpenTabs,
   });
 
+  final TerminalSessionController session;
   final AgentStatus status;
   final AppPalette palette;
   final Brightness brightness;
   final VoidCallback onOpenTerminal;
+  final VoidCallback? onOpenTabs;
 
   @override
   Widget build(BuildContext context) {
     final coral = agentStatusColor(AgentState.blocked, palette, brightness)!;
     final foreground = palette.foregroundFor(brightness);
-    return Container(
+    final panelFill = palette.panelFor(brightness);
+    final tabs = onOpenTabs != null && session.hasTabs;
+
+    return Material(
       key: conversationBlockedBannerKey,
-      padding: const EdgeInsets.fromLTRB(12, 8, 8, 8),
-      decoration: BoxDecoration(
-        color: coral.withValues(alpha: 0.16),
-        border: Border(bottom: BorderSide(color: coral.withValues(alpha: 0.5))),
-      ),
-      child: Row(
-        children: [
-          Icon(Icons.front_hand_rounded, size: 18, color: coral),
-          const SizedBox(width: 10),
-          Expanded(
-            child: Text(
-              agentStatusLabel(status),
-              maxLines: 2,
-              overflow: TextOverflow.ellipsis,
-              style: TextStyle(
-                color: foreground,
-                fontSize: 13.5,
-                fontWeight: FontWeight.w600,
-                height: 1.25,
+      color: panelFill,
+      child: Container(
+        decoration: BoxDecoration(
+          border: Border(
+            top: BorderSide(color: coral.withValues(alpha: 0.45)),
+          ),
+        ),
+        padding: const EdgeInsets.fromLTRB(8, 10, 8, 8),
+        child: Row(
+          children: [
+            if (tabs) ...[
+              TerminalTabCountButton(
+                session: session,
+                palette: palette,
+                brightness: brightness,
+                surface: panelFill,
+                onPressed: onOpenTabs!,
+              ),
+              const SizedBox(width: _composerTabGap),
+            ],
+            Expanded(
+              child: Container(
+                padding: const EdgeInsets.fromLTRB(12, 8, 8, 8),
+                decoration: BoxDecoration(
+                  color: coral.withValues(alpha: 0.14),
+                  borderRadius: BorderRadius.circular(14),
+                  border: Border.all(color: coral.withValues(alpha: 0.45)),
+                ),
+                child: Row(
+                  children: [
+                    Icon(Icons.front_hand_rounded, size: 18, color: coral),
+                    const SizedBox(width: 10),
+                    Expanded(
+                      child: Text(
+                        agentStatusLabel(status),
+                        maxLines: 2,
+                        overflow: TextOverflow.ellipsis,
+                        style: TextStyle(
+                          color: foreground,
+                          fontSize: 13.5,
+                          fontWeight: FontWeight.w600,
+                          height: 1.25,
+                        ),
+                      ),
+                    ),
+                    const SizedBox(width: 8),
+                    FilledButton(
+                      key: conversationOpenTerminalKey,
+                      onPressed: onOpenTerminal,
+                      style: FilledButton.styleFrom(
+                        backgroundColor: coral,
+                        foregroundColor: palette.canvasFor(brightness),
+                        minimumSize: const Size(0, 34),
+                        padding: const EdgeInsets.symmetric(horizontal: 12),
+                        tapTargetSize: MaterialTapTargetSize.shrinkWrap,
+                        textStyle: Theme.of(context).textTheme.labelLarge
+                            ?.copyWith(
+                              fontSize: 13,
+                              fontWeight: FontWeight.w700,
+                            ),
+                      ),
+                      child: const Text('Open Terminal'),
+                    ),
+                  ],
+                ),
               ),
             ),
-          ),
-          const SizedBox(width: 8),
-          FilledButton(
-            key: conversationOpenTerminalKey,
-            onPressed: onOpenTerminal,
-            style: FilledButton.styleFrom(
-              backgroundColor: coral,
-              foregroundColor: palette.canvasFor(brightness),
-              minimumSize: const Size(0, 34),
-              padding: const EdgeInsets.symmetric(horizontal: 12),
-              tapTargetSize: MaterialTapTargetSize.shrinkWrap,
-              textStyle: Theme.of(context).textTheme.labelLarge?.copyWith(
-                fontSize: 13,
-                fontWeight: FontWeight.w700,
-              ),
-            ),
-            child: const Text('Open Terminal'),
-          ),
-        ],
+          ],
+        ),
       ),
     );
   }
@@ -865,7 +904,6 @@ class _Composer extends StatelessWidget {
     required this.focusNode,
     required this.session,
     required this.status,
-    required this.blocked,
     required this.sending,
     required this.error,
     required this.palette,
@@ -879,7 +917,6 @@ class _Composer extends StatelessWidget {
   final FocusNode focusNode;
   final TerminalSessionController session;
   final AgentStatus? status;
-  final bool blocked;
   final bool sending;
   final String? error;
   final AppPalette palette;
@@ -1056,7 +1093,7 @@ class _Composer extends StatelessWidget {
       child: ValueListenableBuilder<TextEditingValue>(
         valueListenable: controller,
         builder: (context, value, _) {
-          final enabled = !blocked && !sending && value.text.trim().isNotEmpty;
+          final enabled = !sending && value.text.trim().isNotEmpty;
           final foreground = palette.foregroundFor(brightness);
           return IconButton(
             key: conversationSendKey,
@@ -1087,17 +1124,13 @@ class _Composer extends StatelessWidget {
   );
 
   /// The status line over the capsule. Its height is reserved whether or not
-  /// there is a note, so a blocked agent or a refused send never adds a row.
+  /// there is an error, so a refused send never adds a row.
   Widget _note(BuildContext context) {
     final error = this.error;
-    final String? note =
-        error ?? (blocked ? 'Waiting in terminal — tap Open Terminal' : null);
-    final noteColor = error != null
-        ? palette.dangerFor(brightness)
-        : palette.mutedForegroundFor(brightness);
+    final noteColor = palette.dangerFor(brightness);
     return SizedBox(
       height: _composerNoteHeight,
-      child: note == null
+      child: error == null
           ? null
           : Padding(
               key: conversationComposerNoteKey,
@@ -1107,16 +1140,14 @@ class _Composer extends StatelessWidget {
               child: Row(
                 children: [
                   Icon(
-                    error != null
-                        ? Icons.error_outline_rounded
-                        : Icons.info_outline_rounded,
+                    Icons.error_outline_rounded,
                     size: 13,
                     color: noteColor,
                   ),
                   const SizedBox(width: 6),
                   Expanded(
                     child: Text(
-                      note,
+                      error,
                       maxLines: 1,
                       overflow: TextOverflow.ellipsis,
                       style: TextStyle(
@@ -1126,22 +1157,21 @@ class _Composer extends StatelessWidget {
                       ),
                     ),
                   ),
-                  if (error != null)
-                    TextButton(
-                      onPressed: onOpenTerminal,
-                      style: TextButton.styleFrom(
-                        minimumSize: const Size(0, _composerNoteHeight),
-                        padding: const EdgeInsets.symmetric(horizontal: 8),
-                        tapTargetSize: MaterialTapTargetSize.shrinkWrap,
-                        visualDensity: VisualDensity.compact,
-                        textStyle: Theme.of(context).textTheme.labelLarge
-                            ?.copyWith(
-                              fontSize: 12,
-                              fontWeight: FontWeight.w700,
-                            ),
-                      ),
-                      child: const Text('Open Terminal'),
+                  TextButton(
+                    onPressed: onOpenTerminal,
+                    style: TextButton.styleFrom(
+                      minimumSize: const Size(0, _composerNoteHeight),
+                      padding: const EdgeInsets.symmetric(horizontal: 8),
+                      tapTargetSize: MaterialTapTargetSize.shrinkWrap,
+                      visualDensity: VisualDensity.compact,
+                      textStyle: Theme.of(context).textTheme.labelLarge
+                          ?.copyWith(
+                            fontSize: 12,
+                            fontWeight: FontWeight.w700,
+                          ),
                     ),
+                    child: const Text('Open Terminal'),
+                  ),
                 ],
               ),
             ),

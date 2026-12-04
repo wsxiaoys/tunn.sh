@@ -276,6 +276,7 @@ class _TerminalKeyboardBarState extends State<TerminalKeyboardBar> {
                   icon: Icons.keyboard_rounded,
                   color: palette.mutedForegroundFor(brightness),
                   onPressed: () {
+                    controller.cancelReturnToChat();
                     if (focusNode.canRequestFocus) {
                       focusNode.requestFocus();
                     }
@@ -359,8 +360,10 @@ class _TerminalKeyboardBarState extends State<TerminalKeyboardBar> {
                   icon: Icons.expand_more_rounded,
                   iconSize: _toggleIconSize,
                   color: palette.mutedForegroundFor(brightness),
-                  onPressed: () =>
-                      setState(() => _dismissedBlockedKeypad = true),
+                  onPressed: () {
+                    controller.cancelReturnToChat();
+                    setState(() => _dismissedBlockedKeypad = true);
+                  },
                 ),
               ],
             ),
