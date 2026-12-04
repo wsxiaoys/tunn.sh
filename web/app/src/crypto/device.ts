@@ -123,16 +123,12 @@ export function deviceLabel(ua = navigator.userAgent): string {
         : /Safari\//.test(ua)
           ? "safari"
           : "browser";
-  const os = /iPhone|iPad/.test(ua)
-    ? "ios"
-    : /Android/.test(ua)
-      ? "android"
-      : /Mac OS X|Macintosh/.test(ua)
-        ? "macos"
-        : /Windows/.test(ua)
-          ? "windows"
-          : /Linux/.test(ua)
-            ? "linux"
-            : "";
+  const os = /Mac OS X|Macintosh/.test(ua)
+    ? "macos"
+    : /Windows/.test(ua)
+      ? "windows"
+      : /Linux/.test(ua)
+        ? "linux"
+        : "";
   return os ? `${browser}-${os}` : browser;
 }

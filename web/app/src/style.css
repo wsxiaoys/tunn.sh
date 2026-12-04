@@ -89,10 +89,6 @@ body,
   height: 100%;
   margin: 0;
 }
-/* iOS 26 Safari stops honouring the static theme-color and instead tints its
-   chrome (status bar / tab bar) from the background of a fixed/sticky element
-   at the top, falling back to html/body. An unset html falls back to white, so
-   paint it like the page too. */
 html {
   background: var(--bg);
 }
@@ -155,7 +151,7 @@ button.primary {
   display: grid;
   place-items: center;
   height: 100%;
-  padding: max(16px, env(safe-area-inset-top)) 16px max(16px, env(safe-area-inset-bottom));
+  padding: 16px;
 }
 .card {
   max-width: 520px;
@@ -375,9 +371,8 @@ button.primary {
   font-size: 13px;
   font-weight: 600;
 }
-/* Shared by the desktop header and the phone's second row: plain text, no
-   chips or meters. The dot by the name is the connection; words appear only
-   when it isn't simply connected. */
+/* Plain text, no chips or meters. The dot by the name is the connection;
+   words appear only when it isn't simply connected. */
 .termpage .dot {
   flex: none;
   width: 7px;
@@ -614,7 +609,7 @@ button.primary {
   border-radius: 8px;
   background: var(--bg);
   color: var(--text);
-  font: 16px var(--mono); /* 16px: no iOS zoom on focus */
+  font: 16px var(--mono);
 }
 .pastelink input:focus {
   outline: none;
@@ -742,7 +737,6 @@ button.primary {
   border-radius: 10px;
   background: transparent;
   color: var(--text);
-  touch-action: manipulation;
   cursor: pointer;
 }
 .ib .icon-svg {
@@ -888,7 +882,7 @@ button.primary {
   outline: 0;
   background: transparent;
   color: var(--text);
-  font: 16px system-ui, -apple-system, "Segoe UI", sans-serif; /* 16px: iOS doesn't zoom in */
+  font: 16px system-ui, -apple-system, "Segoe UI", sans-serif;
 }
 
 /* a thin bar: something is loading */
@@ -942,7 +936,7 @@ button.primary {
   min-height: 0;
   overflow-y: auto;
   overscroll-behavior: contain;
-  padding: 6px 8px calc(12px + env(safe-area-inset-bottom));
+  padding: 6px 8px 12px;
 }
 .row {
   display: grid;
@@ -959,7 +953,6 @@ button.primary {
   font: inherit;
   text-align: left;
   cursor: pointer;
-  touch-action: manipulation;
 }
 .row:hover {
   background: var(--sel);
@@ -1183,7 +1176,7 @@ button.primary {
 .diff-body {
   width: max-content;
   min-width: 100%;
-  padding: 10px 14px calc(12px + env(safe-area-inset-bottom));
+  padding: 10px 14px 12px;
   font: 12px/1.5 var(--mono);
   white-space: pre;
 }
@@ -1256,7 +1249,6 @@ button.primary {
   min-height: 0;
   overflow: auto;
   overscroll-behavior: contain;
-  padding-bottom: env(safe-area-inset-bottom);
 }
 .viewer-image {
   display: grid;
