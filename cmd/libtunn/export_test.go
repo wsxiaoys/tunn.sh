@@ -299,4 +299,36 @@ func TestRoomWatchStartStopAndFraming(t *testing.T) {
 	case <-time.After(time.Second):
 		t.Fatal("post returning false did not cancel runner")
 	}
+
+	// Clean server-side stream end (runner emits a line and returns nil without
+	// stopping) must still post an error/EOF message so the client reconnects.
+	roomWatchRunner = func(_ context.Context, _ dial.RelayClientConfig, onLine func([]byte)) error {
+		onLine([]byte(`{"room":"r1","self":"me","nodes":[]}`))
+		return nil
+	}
+	eofLines := make(chan string, 4)
+	reply3 := decodeReply(t, roomWatchStart("127.0.0.1:22", "tunn", key, "", func(line string) bool {
+		eofLines <- line
+		return true
+	}))
+	if reply3["id"] == nil {
+		t.Fatalf("roomWatchStart(3) = %v, want id", reply3)
+	}
+	select {
+	case got := <-eofLines:
+		if got != `{"room":"r1","self":"me","nodes":[]}` {
+			t.Fatalf("first line = %q, want snapshot", got)
+		}
+	case <-time.After(time.Second):
+		t.Fatal("timed out waiting for snapshot before clean EOF")
+	}
+	select {
+	case got := <-eofLines:
+		msg := decodeReply(t, got)
+		if msg["error"] == nil {
+			t.Fatalf("post-EOF message = %v, want {\"error\":...}", msg)
+		}
+	case <-time.After(time.Second):
+		t.Fatal("clean server-side stream end did not post an error/EOF message")
+	}
 }

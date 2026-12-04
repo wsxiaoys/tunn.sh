@@ -274,8 +274,11 @@ func (m *Mesh) Serve(conn io.ReadWriteCloser, key, publicIP string) error {
 
 	// The control stream stays open: a node that goes away closes it, and a
 	// node's live "candidates" refresh updates its candidates — and, on
-	// Redis, its lease — without reconnecting.
+	// Redis, its lease — without reconnecting. Join it before unregistering so
+	// no in-flight setAgents/updateLease races with remove(n).
+	ctrlDone := make(chan struct{})
 	go func() {
+		defer close(ctrlDone)
 		for {
 			msg, err := ctrl.Recv()
 			if err != nil {
@@ -290,7 +293,6 @@ func (m *Mesh) Serve(conn io.ReadWriteCloser, key, publicIP string) error {
 			case proto.TypeAgents:
 				if agents, ok := proto.SanitizeAgents(msg.Agents); ok {
 					if m.nodes.setAgents(n, msg.Seq, agents) {
-						m.notifyRoomChanged(n.Room)
 						m.bump()
 					}
 				}
@@ -298,6 +300,7 @@ func (m *Mesh) Serve(conn io.ReadWriteCloser, key, publicIP string) error {
 		}
 	}()
 	<-sess.CloseChan()
+	<-ctrlDone
 	return nil
 }
 

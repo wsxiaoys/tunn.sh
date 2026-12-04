@@ -205,18 +205,10 @@ func tunn_room_info(cRelay, cUser, cKey, cHostKey *C.char) *C.char {
 //
 //export tunn_room_watch_start
 func tunn_room_watch_start(cRelay, cUser, cKey, cHostKey *C.char, port C.int64_t, dartAPI unsafe.Pointer) *C.char {
-	if dartAPI != nil {
-		if err := initDartAPI(dartAPI); err != nil {
-			return C.CString(errorJSON(err))
-		}
-	}
-	p := int64(port)
-	return C.CString(roomWatchStart(
+	return C.CString(roomWatchStartDart(
 		C.GoString(cRelay), C.GoString(cUser),
 		C.GoString(cKey), C.GoString(cHostKey),
-		func(line string) bool {
-			return postDartString(p, line)
-		},
+		int64(port), dartAPI,
 	))
 }
 

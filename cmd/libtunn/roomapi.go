@@ -6,6 +6,7 @@ package main
 import (
 	"context"
 	"fmt"
+	"io"
 	"sync"
 	"time"
 
@@ -114,7 +115,10 @@ func roomWatchStart(relay, user, keyPEM, hostKeyLine string, post func(string) b
 				cancel()
 			}
 		})
-		if err != nil && ctx.Err() == nil && post != nil {
+		if ctx.Err() == nil && post != nil {
+			if err == nil {
+				err = io.ErrUnexpectedEOF
+			}
 			post(errorJSON(err))
 		}
 	}()

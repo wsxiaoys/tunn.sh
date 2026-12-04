@@ -35,8 +35,9 @@ import (
 // transparently falls back to the legacy single-shot sessions.
 
 // relayPoolIdle is how long a pooled connection may sit unused before the reaper
-// closes it. It matches the desktop ControlMaster's ControlPersist=300.
-const relayPoolIdle = 5 * time.Minute
+// closes it. It matches the desktop ControlMaster's ControlPersist=300. It is a
+// var (test seam) so tests can shrink the idle window.
+var relayPoolIdle = 5 * time.Minute
 
 // relayPoolSweep is how often the reaper checks for idle connections.
 const relayPoolSweep = 30 * time.Second
@@ -121,15 +122,35 @@ type relayConn struct {
 	key    string
 	client *ssh.Client
 
-	mu       sync.Mutex
-	mux      *relaySignalMux
-	noSignal bool
-	lastUsed time.Time
+	mu        sync.Mutex
+	mux       *relaySignalMux
+	noSignal  bool
+	lastUsed  time.Time
+	watchRefs int
 }
 
 // touch marks the connection as recently used.
 func (rc *relayConn) touch() {
 	rc.mu.Lock()
+	rc.lastUsed = time.Now()
+	rc.mu.Unlock()
+}
+
+// acquireWatch pins the connection as in use by an open RoomWatch, so the
+// idle reaper never closes it while the watch is live.
+func (rc *relayConn) acquireWatch() {
+	rc.mu.Lock()
+	rc.watchRefs++
+	rc.lastUsed = time.Now()
+	rc.mu.Unlock()
+}
+
+// releaseWatch drops the watch pin from acquireWatch.
+func (rc *relayConn) releaseWatch() {
+	rc.mu.Lock()
+	if rc.watchRefs > 0 {
+		rc.watchRefs--
+	}
 	rc.lastUsed = time.Now()
 	rc.mu.Unlock()
 }
@@ -204,7 +225,7 @@ func (p *RelayPool) sweep() {
 	var dead []*relayConn
 	for key, rc := range p.entries {
 		rc.mu.Lock()
-		idle := rc.lastUsed.Before(cutoff)
+		idle := rc.watchRefs == 0 && rc.lastUsed.Before(cutoff)
 		rc.mu.Unlock()
 		if idle {
 			dead = append(dead, rc)
@@ -339,6 +360,8 @@ func RoomWatch(ctx context.Context, cfg RelayClientConfig, onLine func(line []by
 		if err != nil {
 			return false, err
 		}
+		rc.acquireWatch()
+		defer rc.releaseWatch()
 		sess, err := rc.client.NewSession()
 		if err != nil {
 			return false, err
@@ -386,7 +409,7 @@ func RoomWatch(ctx context.Context, cfg RelayClientConfig, onLine func(line []by
 			}
 			return gotLine, waitErr
 		}
-		return gotLine, nil
+		return gotLine, io.ErrUnexpectedEOF
 	}
 	gotLine, err := run()
 	if err != nil && !gotLine && ctx.Err() == nil && relayConnDead(err) {

@@ -38,7 +38,7 @@ typedef struct {
 		int64_t as_int64;
 		double as_double;
 		const char* as_string;
-		uint64_t _pad[4];
+		uint64_t _pad[6];
 	} value;
 } tunn_dart_cobject_t;
 
@@ -65,6 +65,10 @@ static int tunn_dart_init_api_dl(void* data) {
 	return -3;
 }
 
+static size_t tunn_dart_cobject_value_size(void) {
+	return sizeof(((tunn_dart_cobject_t*)0)->value);
+}
+
 static bool tunn_dart_post_string(int64_t port_id, const char* msg) {
 	if (tunn_dart_post_cobject == NULL || port_id == 0) {
 		return false;
@@ -79,6 +83,7 @@ static bool tunn_dart_post_string(int64_t port_id, const char* msg) {
 import "C"
 
 import (
+	"errors"
 	"fmt"
 	"sync"
 	"unsafe"
@@ -101,6 +106,35 @@ func initDartAPI(data unsafe.Pointer) error {
 	}
 	dartAPIInit = true
 	return nil
+}
+
+// dartCObjectValueSize returns sizeof(tunn_dart_cobject_t.value) for tests.
+func dartCObjectValueSize() int {
+	return int(C.tunn_dart_cobject_value_size())
+}
+
+// dartAPIReady reports whether initDartAPI has succeeded.
+func dartAPIReady() bool {
+	dartAPIMu.Lock()
+	defer dartAPIMu.Unlock()
+	return dartAPIInit
+}
+
+// roomWatchStartDart is the testable Go implementation behind tunn_room_watch_start.
+func roomWatchStartDart(relay, user, keyPEM, hostKeyLine string, port int64, dartAPI unsafe.Pointer) string {
+	if port == 0 {
+		return errorJSON(errors.New("room watch: invalid port"))
+	}
+	if dartAPI != nil {
+		if err := initDartAPI(dartAPI); err != nil {
+			return errorJSON(err)
+		}
+	} else if !dartAPIReady() {
+		return errorJSON(errors.New("room watch: dart api not initialized"))
+	}
+	return roomWatchStart(relay, user, keyPEM, hostKeyLine, func(line string) bool {
+		return postDartString(port, line)
+	})
 }
 
 // postDartString posts msg as a Dart_CObject string to the given Dart SendPort.

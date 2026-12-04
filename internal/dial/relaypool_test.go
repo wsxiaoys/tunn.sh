@@ -419,3 +419,227 @@ func TestRoomWatchStreamsLines(t *testing.T) {
 		t.Fatal("RoomWatch did not stop on cancel")
 	}
 }
+
+// TestRoomWatchSurvivesIdleReap verifies that an open RoomWatch pins its pooled
+// relay connection against RelayPool.sweep even when the room is quiet for
+// longer than relayPoolIdle, and that subsequent lines still arrive.
+func TestRoomWatchSurvivesIdleReap(t *testing.T) {
+	orig := relayPoolIdle
+	relayPoolIdle = 40 * time.Millisecond
+	t.Cleanup(func() { relayPoolIdle = orig })
+
+	hostSigner := testSigner(t)
+	ln, err := net.Listen("tcp", "127.0.0.1:0")
+	if err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(func() { ln.Close() })
+
+	srvCfg := &ssh.ServerConfig{NoClientAuth: true}
+	srvCfg.AddHostKey(hostSigner)
+
+	ctx, cancel := context.WithCancel(t.Context())
+	defer cancel()
+
+	sendSecond := make(chan struct{})
+	go func() {
+		for {
+			c, err := ln.Accept()
+			if err != nil {
+				return
+			}
+			go func(c net.Conn) {
+				defer c.Close()
+				sc, chans, reqs, err := ssh.NewServerConn(c, srvCfg)
+				if err != nil {
+					return
+				}
+				defer sc.Close()
+				go ssh.DiscardRequests(reqs)
+				for nc := range chans {
+					if nc.ChannelType() != "session" {
+						_ = nc.Reject(ssh.UnknownChannelType, "")
+						continue
+					}
+					ch, creqs, err := nc.Accept()
+					if err != nil {
+						return
+					}
+					go func() {
+						defer ch.Close()
+						for r := range creqs {
+							if r.Type != "exec" {
+								_ = r.Reply(false, nil)
+								continue
+							}
+							var p struct{ Command string }
+							_ = ssh.Unmarshal(r.Payload, &p)
+							if p.Command != "info --json --watch" {
+								_ = r.Reply(false, nil)
+								continue
+							}
+							_ = r.Reply(true, nil)
+							_, _ = ch.Write([]byte("{\"room\":\"r1\",\"self\":\"a\",\"nodes\":[]}\n"))
+							select {
+							case <-sendSecond:
+							case <-ctx.Done():
+								return
+							}
+							_, _ = ch.Write([]byte("{\"room\":\"r1\",\"self\":\"a\",\"nodes\":[{\"name\":\"gpu\",\"online\":true}]}\n"))
+							// Keep stream open until client cancels.
+							<-ctx.Done()
+							return
+						}
+					}()
+				}
+			}(c)
+		}
+	}()
+
+	pool := &RelayPool{}
+	t.Cleanup(pool.Reset)
+
+	cfg := RelayClientConfig{
+		Relay:   ln.Addr().String(),
+		User:    "tunn",
+		Signer:  testSigner(t),
+		HostKey: ssh.FixedHostKey(hostSigner.PublicKey()),
+		Pool:    pool,
+	}
+	poolKey := relayPoolKey(cfg)
+
+	got := make(chan string, 4)
+	done := make(chan error, 1)
+	go func() {
+		done <- RoomWatch(ctx, cfg, func(line []byte) {
+			got <- string(line)
+		})
+	}()
+
+	select {
+	case l := <-got:
+		if l != `{"room":"r1","self":"a","nodes":[]}` {
+			t.Fatalf("first line = %q, want initial snapshot", l)
+		}
+	case <-time.After(2 * time.Second):
+		t.Fatal("timed out waiting for first line")
+	}
+
+	// Stay quiet well past relayPoolIdle, then trigger the idle reaper.
+	time.Sleep(160 * time.Millisecond)
+	pool.sweep()
+
+	if rc := pool.cached(poolKey); rc == nil {
+		t.Fatal("pooled connection was reaped while RoomWatch was open")
+	}
+
+	// Have the fake server send a second line and confirm the watch receives it.
+	close(sendSecond)
+	select {
+	case l := <-got:
+		if l != `{"room":"r1","self":"a","nodes":[{"name":"gpu","online":true}]}` {
+			t.Fatalf("second line = %q, want updated snapshot", l)
+		}
+	case <-time.After(2 * time.Second):
+		t.Fatal("timed out waiting for second line after idle sweep")
+	}
+
+	cancel()
+	select {
+	case err := <-done:
+		if !errors.Is(err, context.Canceled) {
+			t.Fatalf("RoomWatch err = %v, want context.Canceled", err)
+		}
+	case <-time.After(2 * time.Second):
+		t.Fatal("RoomWatch did not stop on cancel")
+	}
+
+	// Once the watch ends, an idle sweep reaps the connection normally.
+	time.Sleep(60 * time.Millisecond)
+	pool.sweep()
+	if rc := pool.cached(poolKey); rc != nil {
+		t.Fatal("pooled connection was not reaped after RoomWatch ended")
+	}
+}
+
+// TestRoomWatchCleanServerCloseReturnsEOF verifies that a graceful server-side
+// stream end (exit status 0) while ctx is still live returns io.ErrUnexpectedEOF
+// so callers know to reconnect rather than treating it as a silent success.
+func TestRoomWatchCleanServerCloseReturnsEOF(t *testing.T) {
+	hostSigner := testSigner(t)
+	ln, err := net.Listen("tcp", "127.0.0.1:0")
+	if err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(func() { ln.Close() })
+
+	srvCfg := &ssh.ServerConfig{NoClientAuth: true}
+	srvCfg.AddHostKey(hostSigner)
+
+	go func() {
+		for {
+			c, err := ln.Accept()
+			if err != nil {
+				return
+			}
+			go func(c net.Conn) {
+				defer c.Close()
+				sc, chans, reqs, err := ssh.NewServerConn(c, srvCfg)
+				if err != nil {
+					return
+				}
+				defer sc.Close()
+				go ssh.DiscardRequests(reqs)
+				for nc := range chans {
+					if nc.ChannelType() != "session" {
+						_ = nc.Reject(ssh.UnknownChannelType, "")
+						continue
+					}
+					ch, creqs, err := nc.Accept()
+					if err != nil {
+						return
+					}
+					go func() {
+						defer ch.Close()
+						for r := range creqs {
+							if r.Type != "exec" {
+								_ = r.Reply(false, nil)
+								continue
+							}
+							var p struct{ Command string }
+							_ = ssh.Unmarshal(r.Payload, &p)
+							if p.Command != "info --json --watch" {
+								_ = r.Reply(false, nil)
+								continue
+							}
+							_ = r.Reply(true, nil)
+							_, _ = ch.Write([]byte("{\"room\":\"r1\",\"self\":\"a\",\"nodes\":[]}\n"))
+							_, _ = ch.SendRequest("exit-status", false, ssh.Marshal(struct{ Status uint32 }{0}))
+							return
+						}
+					}()
+				}
+			}(c)
+		}
+	}()
+
+	pool := &RelayPool{}
+	t.Cleanup(pool.Reset)
+
+	var lines []string
+	err = RoomWatch(t.Context(), RelayClientConfig{
+		Relay:   ln.Addr().String(),
+		User:    "tunn",
+		Signer:  testSigner(t),
+		HostKey: ssh.FixedHostKey(hostSigner.PublicKey()),
+		Pool:    pool,
+	}, func(line []byte) {
+		lines = append(lines, string(line))
+	})
+	if len(lines) != 1 {
+		t.Fatalf("lines = %v, want 1 line", lines)
+	}
+	if !errors.Is(err, io.ErrUnexpectedEOF) {
+		t.Fatalf("RoomWatch err = %v, want io.ErrUnexpectedEOF", err)
+	}
+}

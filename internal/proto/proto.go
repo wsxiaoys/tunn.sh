@@ -22,6 +22,7 @@ import (
 	"strconv"
 	"strings"
 	"sync"
+	"time"
 )
 
 // Subsystem is the SSH subsystem name the `tunn` client requests.
@@ -114,33 +115,64 @@ func ValidAgentKind(state, kind string) bool {
 	return false
 }
 
+// ValidAgentSince reports whether since is either empty or a valid RFC3339
+// timestamp (within 64 bytes).
+func ValidAgentSince(s string) bool {
+	if s == "" {
+		return true
+	}
+	if len(s) > 64 {
+		return false
+	}
+	_, err := time.Parse(time.RFC3339, s)
+	return err == nil
+}
+
 // SanitizeAgents validates and bounds a node's agent snapshot on the server:
-// caps the list to MaxAgentsPerNode (32), truncates tab/title/workspace/
-// workspace_label to MaxAgentFieldBytes (120 bytes, UTF-8 safe), and checks
-// every agent's state and kind against the enums. If any entry has an invalid
-// state or kind, ok is false and the caller must drop the message.
+// checks every agent's state, kind, and RFC3339 since BEFORE capping the list
+// to MaxAgentsPerNode (32), then strips control bytes from and truncates
+// tab/title/workspace/workspace_label/harness to MaxAgentFieldBytes (120 bytes,
+// UTF-8 safe). If any entry has an invalid state, kind, or since, ok is false
+// and the caller must drop the message.
 func SanitizeAgents(in []Agent) ([]Agent, bool) {
+	for _, a := range in {
+		if !ValidAgentState(a.State) || !ValidAgentKind(a.State, a.Kind) || !ValidAgentSince(a.Since) {
+			return nil, false
+		}
+	}
 	n := len(in)
 	if n > MaxAgentsPerNode {
 		n = MaxAgentsPerNode
 	}
 	out := make([]Agent, 0, n)
 	for _, a := range in[:n] {
-		if !ValidAgentState(a.State) || !ValidAgentKind(a.State, a.Kind) {
-			return nil, false
-		}
 		out = append(out, Agent{
-			Tab:            truncateUTF8(a.Tab, MaxAgentFieldBytes),
-			Title:          truncateUTF8(a.Title, MaxAgentFieldBytes),
-			Workspace:      truncateUTF8(a.Workspace, MaxAgentFieldBytes),
-			WorkspaceLabel: truncateUTF8(a.WorkspaceLabel, MaxAgentFieldBytes),
-			Harness:        truncateUTF8(a.Harness, MaxAgentFieldBytes),
+			Tab:            cleanAgentField(a.Tab, MaxAgentFieldBytes),
+			Title:          cleanAgentField(a.Title, MaxAgentFieldBytes),
+			Workspace:      cleanAgentField(a.Workspace, MaxAgentFieldBytes),
+			WorkspaceLabel: cleanAgentField(a.WorkspaceLabel, MaxAgentFieldBytes),
+			Harness:        cleanAgentField(a.Harness, MaxAgentFieldBytes),
 			State:          a.State,
 			Kind:           a.Kind,
-			Since:          truncateUTF8(a.Since, 64),
+			Since:          a.Since,
 		})
 	}
 	return out, true
+}
+
+// cleanAgentField strips control characters (C0, DEL, C1) from a node-reported
+// agent field so a title or harness cannot forge lines or inject terminal
+// escapes into the plain-text `info` output, then caps it to maxBytes without
+// splitting a multi-byte UTF-8 rune. Printable text (including spaces and
+// non-ASCII) is preserved.
+func cleanAgentField(s string, maxBytes int) string {
+	s = strings.Map(func(r rune) rune {
+		if r < 0x20 || r == 0x7f || (r >= 0x80 && r <= 0x9f) {
+			return -1
+		}
+		return r
+	}, s)
+	return truncateUTF8(s, maxBytes)
 }
 
 // truncateUTF8 caps s to at most maxBytes bytes without splitting a multi-byte

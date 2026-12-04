@@ -271,7 +271,6 @@ func NewRedis(ctx context.Context, st *store.Cache, c *redis.Client, edgeID, edg
 	bus.onKick = dir.kickOlder
 	bus.onNodeOnline = func(key string, l nodeLease) { dir.nodeOnline(key, l) }
 	bus.onNodeOffline = func(key string, e epoch) { dir.forget(key, e) }
-	bus.onAgents = func(roomID, _ string) { m.notifyRoomChanged(roomID) }
 	bus.onUnsubscribed = func() {
 		st.Unsubscribed()
 		dir.clearPresence()

@@ -37,7 +37,7 @@ type agentObserver struct {
 	log      io.Writer
 	interval time.Duration
 	debounce time.Duration
-	sample   func(ctx context.Context) []Tab
+	sample   func(ctx context.Context) ([]Tab, error)
 	now      func() time.Time
 
 	ctrlMu sync.Mutex
@@ -62,24 +62,28 @@ func newAgentObserver(shell string, log io.Writer) *agentObserver {
 		connectCh: make(chan struct{}, 1),
 		since:     map[string]agentSince{},
 	}
-	o.sample = func(ctx context.Context) []Tab {
+	o.sample = func(ctx context.Context) ([]Tab, error) {
 		return sampleMuxerTabs(ctx, o.shell)
 	}
 	return o
 }
 
 // sampleMuxerTabs queries the configured muxer's tabs and detects harnesses
-// using the existing muxer sampling path. Returns nil when the node has no
-// active muxer.
-func sampleMuxerTabs(ctx context.Context, shell string) []Tab {
+// using the existing muxer sampling path. Returns nil, nil when the node has no
+// active muxer, and a non-nil error when the muxer command failed so the caller
+// skips the snapshot instead of dropping live since timestamps.
+func sampleMuxerTabs(ctx context.Context, shell string) ([]Tab, error) {
 	t := term{shell: shell}
 	m := activeMuxer(ctx, t)
 	if m == nil || m.tabs == nil {
-		return nil
+		return nil, nil
 	}
-	tabs, _ := m.tabs(ctx, t)
+	tabs, _, err := m.tabs(ctx, t)
+	if err != nil {
+		return nil, err
+	}
 	detectTabHarness(ctx, tabs)
-	return tabs
+	return tabs, nil
 }
 
 // setControl attaches the active control stream (or clears it on disconnect).
@@ -183,10 +187,14 @@ func (o *agentObserver) serve(ctx context.Context) {
 	}
 	defer stopDebounce()
 
-	poll := func() []proto.Agent {
+	poll := func() ([]proto.Agent, bool) {
 		sctx, cancel := context.WithTimeout(ctx, stateTimeout)
 		defer cancel()
-		return o.buildSnapshot(o.sample(sctx))
+		tabs, err := o.sample(sctx)
+		if err != nil {
+			return nil, false
+		}
+		return o.buildSnapshot(tabs), true
 	}
 
 	send := func(snap []proto.Agent) {
@@ -219,16 +227,22 @@ func (o *agentObserver) serve(ctx context.Context) {
 
 		case <-o.connectCh:
 			// New control stream attached: send the initial full snapshot
-			// immediately without waiting for debounce.
+			// immediately without waiting for debounce. If this poll fails
+			// transiently, clear haveSent so the next successful tick sends.
 			stopDebounce()
-			snap := poll()
-			send(snap)
+			o.haveSent = false
+			if snap, ok := poll(); ok {
+				send(snap)
+			}
 
 		case <-ticker.C:
 			if o.control() == nil {
 				continue
 			}
-			snap := poll()
+			snap, ok := poll()
+			if !ok {
+				continue
+			}
 			if o.haveSent && slices.Equal(snap, o.lastSent) {
 				// Snapshot reverted to what was last sent: cancel any pending
 				// debounced publish.

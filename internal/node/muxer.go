@@ -46,7 +46,7 @@ type muxer struct {
 	attach    string
 	env       []string
 	cwd       func(context.Context, term) string
-	tabs      func(context.Context, term) ([]Tab, string)
+	tabs      func(context.Context, term) ([]Tab, string, error)
 	selectTab func(context.Context, term, string) error
 	newTab    func(context.Context, term, string, string) error
 	closeTab  func(context.Context, term, string) error
@@ -448,15 +448,18 @@ func herdrPickInFocus(panes []rawPaneStatus, pick string) string {
 // list`); `herdr pane list` names the panes, their terminal ids, focus, folder
 // and agent. The folder of the selected (or focused) unit wins over `pane
 // current`, which names herdr's own focus rather than the attached unit.
-func herdrTabs(ctx context.Context, t term) ([]Tab, string) {
+func herdrTabs(ctx context.Context, t term) ([]Tab, string, error) {
 	cwd := herdrCwd(ctx, t)
 	out, err := runContext(ctx, "herdr", "tab", "list")
 	if err != nil {
-		return nil, cwd
+		return nil, cwd, err
 	}
-	tabs := herdrTabsParse(out)
+	tabs, err := herdrTabsParseErr(out)
+	if err != nil {
+		return nil, cwd, err
+	}
 	if len(tabs) == 0 {
-		return nil, cwd
+		return nil, cwd, nil
 	}
 	if wout, werr := runContext(ctx, "herdr", "workspace", "list"); werr == nil {
 		herdrMergeWorkspaceLabels(tabs, herdrWorkspacesParse(wout))
@@ -469,7 +472,7 @@ func herdrTabs(ctx context.Context, t term) ([]Tab, string) {
 	if c := activeUnitCwd(units); c != "" {
 		cwd = c
 	}
-	return units, cwd
+	return units, cwd, nil
 }
 
 // herdrUnitsBuild flattens herdr's tabs and panes into units, one per
@@ -875,13 +878,18 @@ func activeUnitCwd(units []Tab) string {
 // opaque id, its workspace, its label, whether it is focused, and its OSC 7501
 // status — its own, folded together with any pane status it carries.
 func herdrTabsParse(out []byte) []Tab {
+	tabs, _ := herdrTabsParseErr(out)
+	return tabs
+}
+
+func herdrTabsParseErr(out []byte) ([]Tab, error) {
 	var got struct {
 		Result struct {
 			Tabs []herdrTab `json:"tabs"`
 		} `json:"result"`
 	}
-	if json.Unmarshal(out, &got) != nil {
-		return nil
+	if err := json.Unmarshal(out, &got); err != nil {
+		return nil, err
 	}
 	var tabs []Tab
 	for _, tb := range got.Result.Tabs {
@@ -894,7 +902,7 @@ func herdrTabsParse(out []byte) []Tab {
 		tab.Status = stat
 		tabs = append(tabs, tab)
 	}
-	return tabs
+	return tabs, nil
 }
 
 // herdrPanesParse reads `herdr pane list`: result.panes, each naming the tab
@@ -1320,12 +1328,13 @@ func zellijPanes(out []byte) []zellijPane {
 // zellijTabs lists zellij's tabs — one per tab_id, in first-seen order — and
 // the focused pane's folder. Zellij tabs have no workspace, so that field
 // stays empty.
-func zellijTabs(ctx context.Context, _ term) ([]Tab, string) {
+func zellijTabs(ctx context.Context, _ term) ([]Tab, string, error) {
 	out, err := runContext(ctx, "zellij", "action", "list-panes", "--json")
 	if err != nil {
-		return nil, ""
+		return nil, "", err
 	}
-	return zellijTabsParse(zellijPanes(out))
+	tabs, cwd := zellijTabsParse(zellijPanes(out))
+	return tabs, cwd, nil
 }
 
 // zellijTabsParse folds zellij's panes into tabs — one per tab_id, in
