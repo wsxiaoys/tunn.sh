@@ -643,3 +643,552 @@ func TestRoomWatchCleanServerCloseReturnsEOF(t *testing.T) {
 		t.Fatalf("RoomWatch err = %v, want io.ErrUnexpectedEOF", err)
 	}
 }
+
+// TestRoomWatchCancelDuringSessionSetup verifies that cancelling ctx while
+// NewSession is blocked waiting for a channel-open reply (e.g. a half-open
+// pooled connection) interrupts RoomWatch immediately instead of lingering for
+// the transport timeout, without closing or poisoning the cached connection.
+func TestRoomWatchCancelDuringSessionSetup(t *testing.T) {
+	hostSigner := testSigner(t)
+	ln, err := net.Listen("tcp", "127.0.0.1:0")
+	if err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(func() { ln.Close() })
+
+	srvCfg := &ssh.ServerConfig{NoClientAuth: true}
+	srvCfg.AddHostKey(hostSigner)
+
+	chanOpened := make(chan struct{})
+	var openedOnce sync.Once
+	go func() {
+		for {
+			c, err := ln.Accept()
+			if err != nil {
+				return
+			}
+			go func(c net.Conn) {
+				defer c.Close()
+				sc, chans, reqs, err := ssh.NewServerConn(c, srvCfg)
+				if err != nil {
+					return
+				}
+				defer sc.Close()
+				go ssh.DiscardRequests(reqs)
+				// Deliberately never Accept/Reject incoming channels so the
+				// client's NewSession blocks waiting for a reply.
+				for range chans {
+					openedOnce.Do(func() { close(chanOpened) })
+				}
+			}(c)
+		}
+	}()
+
+	pool := &RelayPool{}
+	t.Cleanup(pool.Reset)
+
+	cfg := RelayClientConfig{
+		Relay:   ln.Addr().String(),
+		User:    "tunn",
+		Signer:  testSigner(t),
+		HostKey: ssh.FixedHostKey(hostSigner.PublicKey()),
+		Pool:    pool,
+	}
+
+	ctx, cancel := context.WithCancel(t.Context())
+	defer cancel()
+
+	done := make(chan error, 1)
+	go func() {
+		done <- RoomWatch(ctx, cfg, nil)
+	}()
+
+	// Deterministically wait until the fake server receives SSH_MSG_CHANNEL_OPEN,
+	// proving RoomWatch is inside NewSession waiting for the reply.
+	select {
+	case <-chanOpened:
+	case <-time.After(2 * time.Second):
+		t.Fatal("timed out waiting for server to receive channel-open")
+	}
+
+	cancel()
+
+	select {
+	case err := <-done:
+		if !errors.Is(err, context.Canceled) {
+			t.Fatalf("RoomWatch err = %v, want context.Canceled", err)
+		}
+	case <-time.After(2 * time.Second):
+		t.Fatal("RoomWatch did not return promptly after ctx cancel during NewSession")
+	}
+
+	// The pooled entry must not be a closed/poisoned connection: after a caller
+	// cancel it must remain live (or be absent).
+	if rc := pool.cached(relayPoolKey(cfg)); rc != nil {
+		if _, _, err := rc.client.SendRequest("keepalive@test", true, nil); err != nil {
+			t.Fatalf("pooled connection left closed/poisoned after cancel: %v", err)
+		}
+	}
+}
+
+// TestRoomWatchCancelDuringSetupKeepsSharedConnection verifies that cancelling
+// a second RoomWatch while its NewSession is blocked does not close or drop the
+// shared pooled *ssh.Client: a live DialRelay data stream and a first streaming
+// RoomWatch on the same pool stay alive and keep transferring data, the
+// late-arriving abandoned session is closed cleanly, and the pooled entry stays
+// live.
+func TestRoomWatchCancelDuringSetupKeepsSharedConnection(t *testing.T) {
+	hostSigner := testSigner(t)
+	ln, err := net.Listen("tcp", "127.0.0.1:0")
+	if err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(func() { ln.Close() })
+
+	srvCfg := &ssh.ServerConfig{NoClientAuth: true}
+	srvCfg.AddHostKey(hostSigner)
+
+	sendSecondLine := make(chan struct{})
+	secondChanOpened := make(chan struct{})
+	releaseSecond := make(chan struct{})
+	secondSessionClosed := make(chan struct{})
+	testDone := make(chan struct{})
+	t.Cleanup(func() { close(testDone) })
+
+	var sessionCount atomic.Int32
+	go func() {
+		for {
+			c, err := ln.Accept()
+			if err != nil {
+				return
+			}
+			go func(c net.Conn) {
+				defer c.Close()
+				sc, chans, reqs, err := ssh.NewServerConn(c, srvCfg)
+				if err != nil {
+					return
+				}
+				defer sc.Close()
+				go ssh.DiscardRequests(reqs)
+				for nc := range chans {
+					switch nc.ChannelType() {
+					case "direct-tcpip":
+						ch, dreqs, err := nc.Accept()
+						if err != nil {
+							return
+						}
+						go ssh.DiscardRequests(dreqs)
+						go func() {
+							defer ch.Close()
+							_, _ = io.Copy(ch, ch)
+						}()
+					case "session":
+						n := sessionCount.Add(1)
+						if n == 2 {
+							// Hold the second RoomWatch's channel-open until the
+							// test cancels its context and releases it.
+							close(secondChanOpened)
+							go func(nc ssh.NewChannel) {
+								select {
+								case <-releaseSecond:
+								case <-testDone:
+									return
+								}
+								ch, creqs, err := nc.Accept()
+								if err != nil {
+									return
+								}
+								go ssh.DiscardRequests(creqs)
+								_, _ = io.Copy(io.Discard, ch)
+								_ = ch.Close()
+								close(secondSessionClosed)
+							}(nc)
+							continue
+						}
+						ch, creqs, err := nc.Accept()
+						if err != nil {
+							return
+						}
+						go func() {
+							defer ch.Close()
+							for r := range creqs {
+								if r.Type != "exec" {
+									_ = r.Reply(false, nil)
+									continue
+								}
+								var p struct{ Command string }
+								_ = ssh.Unmarshal(r.Payload, &p)
+								if p.Command != "info --json --watch" {
+									_ = r.Reply(false, nil)
+									continue
+								}
+								_ = r.Reply(true, nil)
+								_, _ = ch.Write([]byte("{\"room\":\"r1\",\"self\":\"a\",\"nodes\":[]}\n"))
+								select {
+								case <-sendSecondLine:
+								case <-testDone:
+									return
+								}
+								_, _ = ch.Write([]byte("{\"room\":\"r1\",\"self\":\"a\",\"nodes\":[{\"name\":\"gpu\",\"online\":true}]}\n"))
+								_, _ = io.Copy(io.Discard, ch)
+								return
+							}
+						}()
+					default:
+						_ = nc.Reject(ssh.UnknownChannelType, "")
+					}
+				}
+			}(c)
+		}
+	}()
+
+	pool := &RelayPool{}
+	t.Cleanup(pool.Reset)
+	signer := testSigner(t)
+	cfg := RelayClientConfig{
+		Relay:   ln.Addr().String(),
+		User:    "tunn",
+		Target:  "tunn.sh+gpu",
+		Port:    "22",
+		Signer:  signer,
+		HostKey: ssh.FixedHostKey(hostSigner.PublicKey()),
+		Pool:    pool,
+	}
+	key := relayPoolKey(cfg)
+
+	// Open a live DialRelay stream on the shared pool.
+	client := NewRelayClient(cfg)
+	stream, err := client.DialRelay(t.Context())
+	if err != nil {
+		t.Fatalf("DialRelay: %v", err)
+	}
+	defer stream.Close()
+
+	checkStream := func(msg string) {
+		t.Helper()
+		if _, err := stream.Write([]byte(msg)); err != nil {
+			t.Fatalf("stream.Write(%q): %v", msg, err)
+		}
+		buf := make([]byte, len(msg))
+		gotCh := make(chan error, 1)
+		go func() {
+			_, err := io.ReadFull(stream, buf)
+			gotCh <- err
+		}()
+		select {
+		case err := <-gotCh:
+			if err != nil {
+				t.Fatalf("stream.Read(%q): %v", msg, err)
+			}
+			if string(buf) != msg {
+				t.Fatalf("stream echoed %q, want %q", string(buf), msg)
+			}
+		case <-time.After(2 * time.Second):
+			t.Fatalf("timed out reading echo for %q", msg)
+		}
+	}
+	checkStream("before\n")
+
+	// Open a first streaming RoomWatch on the same pooled connection.
+	ctx1, cancel1 := context.WithCancel(t.Context())
+	defer cancel1()
+	got1 := make(chan string, 4)
+	done1 := make(chan error, 1)
+	go func() {
+		done1 <- RoomWatch(ctx1, cfg, func(line []byte) {
+			got1 <- string(line)
+		})
+	}()
+	select {
+	case l := <-got1:
+		if l != `{"room":"r1","self":"a","nodes":[]}` {
+			t.Fatalf("watch1 first line = %q, want initial snapshot", l)
+		}
+	case <-time.After(2 * time.Second):
+		t.Fatal("timed out waiting for watch1 first line")
+	}
+
+	initialRC := pool.cached(key)
+	if initialRC == nil {
+		t.Fatal("expected pooled connection to be cached")
+	}
+
+	// Start a second RoomWatch whose channel-open is held by the server, then
+	// cancel it once the server has received SSH_MSG_CHANNEL_OPEN.
+	ctx2, cancel2 := context.WithCancel(t.Context())
+	defer cancel2()
+	done2 := make(chan error, 1)
+	go func() {
+		done2 <- RoomWatch(ctx2, cfg, nil)
+	}()
+	select {
+	case <-secondChanOpened:
+	case <-time.After(2 * time.Second):
+		t.Fatal("timed out waiting for second RoomWatch channel-open")
+	}
+
+	cancel2()
+
+	select {
+	case err := <-done2:
+		if !errors.Is(err, context.Canceled) {
+			t.Fatalf("watch2 err = %v, want context.Canceled", err)
+		}
+	case <-time.After(2 * time.Second):
+		t.Fatal("watch2 did not return promptly after ctx cancel")
+	}
+
+	// Release the held channel-open and confirm openWatchSession closes the
+	// late-arriving abandoned session cleanly.
+	close(releaseSecond)
+	select {
+	case <-secondSessionClosed:
+	case <-time.After(2 * time.Second):
+		t.Fatal("late-arriving abandoned watch2 session was not closed")
+	}
+
+	// The cached pool entry must still be the same live connection (never closed
+	// or poisoned).
+	afterRC := pool.cached(key)
+	if afterRC != initialRC {
+		t.Fatalf("pool.cached(key) = %p, want original live connection %p", afterRC, initialRC)
+	}
+	if _, _, err := afterRC.client.SendRequest("keepalive@test", true, nil); err != nil {
+		t.Fatalf("shared pooled connection is not live after watch2 cancel: %v", err)
+	}
+
+	// The live DialRelay stream must still transfer data.
+	checkStream("after\n")
+
+	// The first RoomWatch must still be alive and receive subsequent lines.
+	close(sendSecondLine)
+	select {
+	case l := <-got1:
+		if l != `{"room":"r1","self":"a","nodes":[{"name":"gpu","online":true}]}` {
+			t.Fatalf("watch1 second line = %q, want updated snapshot", l)
+		}
+	case <-time.After(2 * time.Second):
+		t.Fatal("watch1 did not receive second line after watch2 cancel")
+	}
+
+	cancel1()
+	select {
+	case err := <-done1:
+		if !errors.Is(err, context.Canceled) {
+			t.Fatalf("watch1 err = %v, want context.Canceled", err)
+		}
+	case <-time.After(2 * time.Second):
+		t.Fatal("watch1 did not stop on cancel")
+	}
+}
+
+// TestRoomWatchSetupTimeoutDropsStalledConn verifies that when NewSession
+// stalls past roomWatchSetupTimeout with a live ctx, RoomWatch drops the
+// stalled connection via pool.drop (never leaving a closed entry poisoned in
+// pool.entries) and retries once on a fresh connection.
+func TestRoomWatchSetupTimeoutDropsStalledConn(t *testing.T) {
+	orig := roomWatchSetupTimeout
+	roomWatchSetupTimeout = 80 * time.Millisecond
+	t.Cleanup(func() { roomWatchSetupTimeout = orig })
+
+	hostSigner := testSigner(t)
+	ln, err := net.Listen("tcp", "127.0.0.1:0")
+	if err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(func() { ln.Close() })
+
+	srvCfg := &ssh.ServerConfig{NoClientAuth: true}
+	srvCfg.AddHostKey(hostSigner)
+
+	var connNum atomic.Int32
+	go func() {
+		for {
+			c, err := ln.Accept()
+			if err != nil {
+				return
+			}
+			n := connNum.Add(1)
+			go func(c net.Conn, n int32) {
+				defer c.Close()
+				sc, chans, reqs, err := ssh.NewServerConn(c, srvCfg)
+				if err != nil {
+					return
+				}
+				defer sc.Close()
+				go ssh.DiscardRequests(reqs)
+				for nc := range chans {
+					if n != 2 {
+						// Connections 1, 3, 4 stall NewSession forever.
+						continue
+					}
+					ch, creqs, err := nc.Accept()
+					if err != nil {
+						return
+					}
+					go func() {
+						defer ch.Close()
+						for r := range creqs {
+							if r.Type != "exec" {
+								_ = r.Reply(false, nil)
+								continue
+							}
+							_ = r.Reply(true, nil)
+							_, _ = ch.Write([]byte("{\"room\":\"r1\",\"self\":\"a\",\"nodes\":[]}\n"))
+							_, _ = io.Copy(io.Discard, ch)
+							return
+						}
+					}()
+				}
+			}(c, n)
+		}
+	}()
+
+	pool := &RelayPool{}
+	t.Cleanup(pool.Reset)
+	cfg := RelayClientConfig{
+		Relay:   ln.Addr().String(),
+		User:    "tunn",
+		Signer:  testSigner(t),
+		HostKey: ssh.FixedHostKey(hostSigner.PublicKey()),
+		Pool:    pool,
+	}
+	key := relayPoolKey(cfg)
+
+	// Sub-case 1: connection 1 stalls, drops via pool.drop, retry dials
+	// connection 2 and succeeds.
+	ctx, cancel := context.WithCancel(t.Context())
+	defer cancel()
+	got := make(chan string, 1)
+	done := make(chan error, 1)
+	go func() {
+		done <- RoomWatch(ctx, cfg, func(line []byte) {
+			got <- string(line)
+		})
+	}()
+	select {
+	case l := <-got:
+		if l != `{"room":"r1","self":"a","nodes":[]}` {
+			t.Fatalf("line = %q, want snapshot", l)
+		}
+	case <-time.After(2 * time.Second):
+		t.Fatal("timed out waiting for retry to succeed after stalled setup")
+	}
+	cancel()
+	if err := <-done; !errors.Is(err, context.Canceled) {
+		t.Fatalf("RoomWatch err = %v, want context.Canceled", err)
+	}
+	if connNum.Load() != 2 {
+		t.Fatalf("connections = %d, want 2 (stalled conn dropped and retried)", connNum.Load())
+	}
+
+	// Sub-case 2: drop the good connection and stall both attempts (conns 3 & 4):
+	// pool.cached(key) must be nil afterwards (no closed connection poisoned in
+	// the pool).
+	pool.Reset()
+	err = RoomWatch(t.Context(), cfg, nil)
+	if !errors.Is(err, context.DeadlineExceeded) {
+		t.Fatalf("RoomWatch err = %v, want context.DeadlineExceeded", err)
+	}
+	if rc := pool.cached(key); rc != nil {
+		t.Fatalf("pool.cached(key) = %p after setup timeouts, want nil", rc)
+	}
+}
+
+// TestRoomWatchCancelDuringStart verifies that cancelling ctx while
+// sess.Start("info --json --watch") is in flight returns context.Canceled (not
+// a raw SSH/EOF error) and keeps the shared pooled connection alive.
+func TestRoomWatchCancelDuringStart(t *testing.T) {
+	hostSigner := testSigner(t)
+	ln, err := net.Listen("tcp", "127.0.0.1:0")
+	if err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(func() { ln.Close() })
+
+	srvCfg := &ssh.ServerConfig{NoClientAuth: true}
+	srvCfg.AddHostKey(hostSigner)
+
+	execReceived := make(chan struct{})
+	var execOnce sync.Once
+	testDone := make(chan struct{})
+	t.Cleanup(func() { close(testDone) })
+
+	go func() {
+		for {
+			c, err := ln.Accept()
+			if err != nil {
+				return
+			}
+			go func(c net.Conn) {
+				defer c.Close()
+				sc, chans, reqs, err := ssh.NewServerConn(c, srvCfg)
+				if err != nil {
+					return
+				}
+				defer sc.Close()
+				go ssh.DiscardRequests(reqs)
+				for nc := range chans {
+					ch, creqs, err := nc.Accept()
+					if err != nil {
+						return
+					}
+					go func() {
+						defer ch.Close()
+						for r := range creqs {
+							if r.Type == "exec" {
+								execOnce.Do(func() { close(execReceived) })
+								// Deliberately hold the exec reply until test ends.
+								<-testDone
+								return
+							}
+							_ = r.Reply(false, nil)
+						}
+					}()
+				}
+			}(c)
+		}
+	}()
+
+	pool := &RelayPool{}
+	t.Cleanup(pool.Reset)
+	cfg := RelayClientConfig{
+		Relay:   ln.Addr().String(),
+		User:    "tunn",
+		Signer:  testSigner(t),
+		HostKey: ssh.FixedHostKey(hostSigner.PublicKey()),
+		Pool:    pool,
+	}
+
+	ctx, cancel := context.WithCancel(t.Context())
+	defer cancel()
+	done := make(chan error, 1)
+	go func() {
+		done <- RoomWatch(ctx, cfg, nil)
+	}()
+
+	select {
+	case <-execReceived:
+	case <-time.After(2 * time.Second):
+		t.Fatal("timed out waiting for server to receive exec request")
+	}
+
+	cancel()
+
+	select {
+	case err := <-done:
+		if !errors.Is(err, context.Canceled) {
+			t.Fatalf("RoomWatch err = %v, want context.Canceled", err)
+		}
+	case <-time.After(2 * time.Second):
+		t.Fatal("RoomWatch did not return promptly after ctx cancel during Start")
+	}
+
+	rc := pool.cached(relayPoolKey(cfg))
+	if rc == nil {
+		t.Fatal("pooled connection was dropped on caller cancel during Start")
+	}
+	if _, _, err := rc.client.SendRequest("keepalive@test", true, nil); err != nil {
+		t.Fatalf("pooled connection is not live after cancel during Start: %v", err)
+	}
+}
