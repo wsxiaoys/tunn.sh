@@ -936,3 +936,157 @@ func TestFetchConversationFreshAgentSession(t *testing.T) {
 		})
 	}
 }
+
+// ── Antigravity (agy) ──────────────────────────────────────────────────────
+
+// agyFixture is the checked-in antigravity session the reader is pinned to: a
+// user prompt, two model steps that reason and call tools, and the answer.
+func agyFixture(t *testing.T) []byte {
+	t.Helper()
+	data, err := os.ReadFile(filepath.Join("testdata", "antigravity", "transcript.jsonl"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	return data
+}
+
+// TestParseAntigravity: the step log parses into the same message model as the
+// other harnesses — the prompt as a user turn, the model's reason/tool steps
+// folded onto its answer, and tool output never surfaced.
+func TestParseAntigravity(t *testing.T) {
+	msgs, model := parseTranscript(harnessAntigravity, agyFixture(t))
+	if model != "gemini-example-medium" {
+		t.Errorf("model = %q", model)
+	}
+	if len(msgs) != 2 {
+		t.Fatalf("messages = %+v, want the prompt and the answer", msgs)
+	}
+	if msgs[0].Role != "user" || msgs[0].Text != "Add a bounded retry to the uploader and tell me what you changed." || msgs[0].Thinking != "" || msgs[0].ToolCalls != 0 {
+		t.Fatalf("user turn = %+v", msgs[0])
+	}
+	got := msgs[1]
+	if got.Role != "assistant" {
+		t.Fatalf("answer role = %q", got.Role)
+	}
+	if got.Text != "Done: the uploader now retries three times with backoff before it fails." {
+		t.Errorf("answer text = %q", got.Text)
+	}
+	want := "The uploader needs a bounded retry loop; read the current send path first.\n\nWrap the send in a three-attempt loop with backoff."
+	if got.Thinking != want {
+		t.Errorf("answer thinking = %q, want %q", got.Thinking, want)
+	}
+	if got.ToolCalls != 2 {
+		t.Errorf("answer tool calls = %d, want 2", got.ToolCalls)
+	}
+}
+
+// TestParseAntigravitySkipsUnknown: a system note, a bare tool-output step and
+// a malformed line are all skipped without failing the read.
+func TestParseAntigravitySkipsUnknown(t *testing.T) {
+	data := strings.Join([]string{
+		`{"step_index":0,"source":"SYSTEM","type":"SYSTEM_MESSAGE","status":"DONE","created_at":"2026-01-02T03:04:05Z","content":"note"}`,
+		`{"step_index":1,"source":"MODEL","type":"GENERIC","status":"DONE","created_at":"2026-01-02T03:04:06Z","content":"Command exited with code 0."}`,
+		`not json`,
+	}, "\n")
+	if msgs, _ := parseTranscript(harnessAntigravity, []byte(data)); len(msgs) != 0 {
+		t.Fatalf("messages = %+v, want none", msgs)
+	}
+}
+
+// TestResolveAntigravityUnique: the one summary row whose workspace holds the
+// pane's cwd and that was written no earlier than the pane process binds the
+// session, and its step log reads back as messages.
+func TestResolveAntigravityUnique(t *testing.T) {
+	home := t.TempDir()
+	id := "11111111-2222-4333-8444-555555555555"
+	writeFile(t, filepath.Join(agyRoot(home), "conversation_summaries.db"), "")
+	tr0 := writeFile(t, filepath.Join(agyRoot(home), "brain", id, ".system_generated", "logs", "transcript.jsonl"), string(agyFixture(t)))
+	withRunConv(t, func(_ context.Context, name string, args ...string) ([]byte, error) {
+		if name != "sqlite3" {
+			t.Fatalf("ran %q", name)
+		}
+		return []byte(`[{"conversation_id":"` + id + `","last_modified_time":"2026-01-02 03:04:10.46348691+00:00",` +
+			`"workspace_uris":"[\"file:///opt/data\",\"file:///opt/data/tunn.sh\"]"}]`), nil
+	})
+	start := int64(1767323000) // 2026-01-02T03:03:20Z, before the row
+	tr, out := resolveAntigravity(context.Background(), home, paneProc{pid: 7, cwd: "/opt/data/tunn.sh", start: start})
+	if out != resolveFound || tr.path != tr0 || tr.sessionID != id || tr.harness != harnessAntigravity {
+		t.Fatalf("resolveAntigravity = %+v, out %v", tr, out)
+	}
+	msgs, _, _, reset, ok := readTranscript(context.Background(), tr, "", "")
+	if !ok || !reset || len(msgs) != 2 || msgs[1].Text == "" {
+		t.Fatalf("readTranscript = %+v reset=%v ok=%v", msgs, reset, ok)
+	}
+}
+
+// TestResolveAntigravityAmbiguousAndStale: two rows that match one cwd are
+// ambiguity (pending, never a guess), and a row older than the pane process is
+// not a candidate at all.
+func TestResolveAntigravityAmbiguousAndStale(t *testing.T) {
+	home := t.TempDir()
+	writeFile(t, filepath.Join(agyRoot(home), "conversation_summaries.db"), "")
+	// Both candidates have a step log on disk, so the only thing that keeps
+	// this pending is the tie itself — not a missing transcript.
+	for _, id := range []string{"a", "b"} {
+		writeFile(t, filepath.Join(agyRoot(home), "brain", id, ".system_generated", "logs", "transcript.jsonl"), string(agyFixture(t)))
+	}
+	rows := `[{"conversation_id":"a","last_modified_time":"2026-01-02 03:04:10+00:00","workspace_uris":"[\"file:///opt/data\"]"},` +
+		`{"conversation_id":"b","last_modified_time":"2026-01-02 03:04:11+00:00","workspace_uris":"[\"file:///opt/data\"]"}]`
+	withRunConv(t, func(context.Context, string, ...string) ([]byte, error) { return []byte(rows), nil })
+	if _, out := resolveAntigravity(context.Background(), home, paneProc{cwd: "/opt/data", start: 1767323000}); out != resolvePending {
+		t.Fatalf("resolveAntigravity(two rows) = %v, want pending", out)
+	}
+
+	// One row matches the cwd but predates the pane: no candidate -> pending.
+	stale := `[{"conversation_id":"a","last_modified_time":"2026-01-02 03:00:00+00:00","workspace_uris":"[\"file:///opt/data\"]"}]`
+	withRunConv(t, func(context.Context, string, ...string) ([]byte, error) { return []byte(stale), nil })
+	if _, out := resolveAntigravity(context.Background(), home, paneProc{cwd: "/opt/data", start: 1767323000}); out != resolvePending {
+		t.Fatalf("resolveAntigravity(stale row) = %v, want pending", out)
+	}
+
+	// A row whose workspace does not hold the cwd is not this pane's.
+	other := `[{"conversation_id":"a","last_modified_time":"2026-01-02 03:04:10+00:00","workspace_uris":"[\"file:///home/dev/src\"]"}]`
+	withRunConv(t, func(context.Context, string, ...string) ([]byte, error) { return []byte(other), nil })
+	if _, out := resolveAntigravity(context.Background(), home, paneProc{cwd: "/opt/data", start: 1767323000}); out != resolvePending {
+		t.Fatalf("resolveAntigravity(other cwd) = %v, want pending", out)
+	}
+}
+
+// TestResolveAntigravityAbsentAndFailed: an absent database is pending without
+// ever asking sqlite3, and a query that fails stays pending too — never a
+// crash, never a wrong session.
+func TestResolveAntigravityAbsentAndFailed(t *testing.T) {
+	home := t.TempDir()
+	ran := false
+	withRunConv(t, func(context.Context, string, ...string) ([]byte, error) {
+		ran = true
+		return nil, os.ErrNotExist
+	})
+	if _, out := resolveAntigravity(context.Background(), home, paneProc{cwd: "/opt/data"}); out != resolvePending {
+		t.Fatalf("resolveAntigravity(no db) = %v, want pending", out)
+	}
+	if ran {
+		t.Error("sqlite3 was invoked with no database on disk")
+	}
+
+	writeFile(t, filepath.Join(agyRoot(home), "conversation_summaries.db"), "")
+	if _, out := resolveAntigravity(context.Background(), home, paneProc{cwd: "/opt/data"}); out != resolvePending {
+		t.Fatalf("resolveAntigravity(sqlite failed) = %v, want pending", out)
+	}
+}
+
+// TestAgyWorkspaceHas: the workspace list is matched against the pane's cwd
+// both exactly and as an ancestor directory.
+func TestAgyWorkspaceHas(t *testing.T) {
+	uris := `["file:///opt/data","file:///opt/data/tunn.sh"]`
+	for _, cwd := range []string{"/opt/data", "/opt/data/tunn.sh", "/opt/data/tunn.sh/internal"} {
+		if !agyWorkspaceHas(uris, cwd) {
+			t.Errorf("agyWorkspaceHas(%q) = false, want true", cwd)
+		}
+	}
+	for _, cwd := range []string{"/opt/other", "/opt", ""} {
+		if agyWorkspaceHas(uris, cwd) {
+			t.Errorf("agyWorkspaceHas(%q) = true, want false", cwd)
+		}
+	}
+}

@@ -246,9 +246,7 @@ func resolveSession(ctx context.Context, h string, p paneProc) (transcript, reso
 	case harnessOpencode:
 		return resolveOpencode(ctx, home, p)
 	case harnessAntigravity:
-		// No antigravity resolver yet: a pane with the single, proven
-		// agy agent is pending (a fresh session), never a guess.
-		return transcript{}, resolvePending
+		return resolveAntigravity(ctx, home, p)
 	}
 	return transcript{}, resolveAmbiguous
 }
@@ -619,6 +617,131 @@ func opencodeSQL(sid, cursor string) string {
 }
 
 func sqlQuote(s string) string { return strings.ReplaceAll(s, "'", "''") }
+
+// ── Antigravity (agy) ──────────────────────────────────────────────────────
+
+// agyRoot is Antigravity's data directory under the user's home: one SQLite
+// summary row per conversation, and each conversation's step log under
+// brain/<id>/.system_generated/logs/.
+func agyRoot(home string) string {
+	return filepath.Join(home, ".gemini", "antigravity-cli")
+}
+
+// agySummariesSQL reads a window of the conversation index, newest first: the
+// bound keeps a large history from turning a fetch into a full table scan, and
+// the pane's own conversation is by construction among the most recent rows.
+const agySummariesSQL = "SELECT conversation_id, last_modified_time, workspace_uris" +
+	" FROM conversation_summaries ORDER BY last_modified_time DESC LIMIT 50"
+
+// resolveAntigravity binds an agy pane to its conversation. Antigravity records
+// no pid against a conversation, so the proof is the pair the plan names: the
+// workspace a row ran in and the time it was last written. Exactly one row whose
+// workspace holds the pane's cwd and whose last write is not older than the
+// pane process is the session; zero or several matching rows is pending — never
+// a guess — and an absent database or a failed query stays pending too.
+func resolveAntigravity(ctx context.Context, home string, p paneProc) (transcript, resolveOutcome) {
+	root := agyRoot(home)
+	db := filepath.Join(root, "conversation_summaries.db")
+	if !fileExists(db) {
+		return transcript{}, resolvePending
+	}
+	out, err := convRun(ctx, "sqlite3", "-readonly", "-json", db, agySummariesSQL)
+	if err != nil {
+		return transcript{}, resolvePending
+	}
+	id := agyConversation(out, p)
+	if id == "" {
+		return transcript{}, resolvePending
+	}
+	if path := agyTranscript(root, id); path != "" {
+		return transcript{harness: harnessAntigravity, path: path, sessionID: id}, resolveFound
+	}
+	// The index names a conversation whose step log is not on disk yet: a
+	// fresh session before its first turn is written, not a guess.
+	return transcript{}, resolvePending
+}
+
+// agyConversation picks the one conversation a pane owns out of the summary
+// rows. A row is a candidate when its recorded workspace contains the pane's
+// cwd and it was last written no earlier than the pane started; a single
+// candidate is the proof, and anything else (none, or a tie) is not.
+func agyConversation(out []byte, p paneProc) string {
+	var rows []struct {
+		ID  string `json:"conversation_id"`
+		Mod string `json:"last_modified_time"`
+		WS  string `json:"workspace_uris"`
+	}
+	if json.Unmarshal(out, &rows) != nil {
+		return ""
+	}
+	var found string
+	n := 0
+	for _, r := range rows {
+		if r.ID == "" || !agyWorkspaceHas(r.WS, p.cwd) {
+			continue
+		}
+		if p.start > 0 {
+			if t := agyTime(r.Mod); t > 0 && t+1 < p.start {
+				continue // the conversation predates this pane
+			}
+		}
+		n++
+		found = r.ID
+	}
+	if n != 1 {
+		return "" // zero candidates, or more than one: refuse to guess
+	}
+	return found
+}
+
+// agyWorkspaceHas reports whether a row's workspace list — a JSON array of
+// file:// URIs — names the pane's working directory: the cwd itself, or a
+// directory the cwd sits under.
+func agyWorkspaceHas(uris, cwd string) bool {
+	if cwd == "" {
+		return false
+	}
+	var list []string
+	if json.Unmarshal([]byte(uris), &list) != nil {
+		return false
+	}
+	cwd = strings.TrimRight(cwd, "/")
+	for _, u := range list {
+		p := strings.TrimRight(strings.TrimPrefix(u, "file://"), "/")
+		if p == "" {
+			continue
+		}
+		if p == cwd || strings.HasPrefix(cwd, p+"/") {
+			return true
+		}
+	}
+	return false
+}
+
+// agyTranscript is the step log a conversation's brain directory holds.
+func agyTranscript(root, id string) string {
+	dir := filepath.Join(root, "brain", id, ".system_generated", "logs")
+	for _, name := range []string{"transcript.jsonl", "transcript_full.jsonl"} {
+		if path := filepath.Join(dir, name); fileExists(path) {
+			return path
+		}
+	}
+	return ""
+}
+
+// agyTime reads a summary row's last_modified_time: the database prints an
+// RFC3339 instant with a space separator and a variable fractional part, so a
+// space/T swap is tried after the plain parse.
+func agyTime(s string) int64 {
+	s = strings.TrimSpace(s)
+	if s == "" {
+		return 0
+	}
+	if t := parseTS(s); t != 0 {
+		return t
+	}
+	return parseTS(strings.Replace(s, " ", "T", 1))
+}
 
 // ── transcript reading ─────────────────────────────────────────────────────
 
