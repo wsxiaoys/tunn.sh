@@ -39,7 +39,7 @@ func press(t *testing.T, m chooseModel, keys ...string) (chooseModel, tea.Cmd) {
 
 func testChoices() []shellChoice {
 	return []shellChoice{
-		{label: "tmux", value: "tmux", note: "installed"},
+		{label: "zellij", value: "zellij attach -c tunn", note: "installed"},
 		{label: "herdr", value: "herdr", note: "not installed"},
 		{label: "zsh", note: "your login shell"},
 		{label: "other…", note: "type a command", custom: true},
@@ -117,55 +117,26 @@ func TestChooseModelOtherIgnoresEmpty(t *testing.T) {
 	}
 }
 
-func TestShellChoicesListsAttachableMuxersThenShellThenOther(t *testing.T) {
+func TestShellChoicesListsMuxersThenShellThenOther(t *testing.T) {
 	t.Setenv("SHELL", "/bin/zsh")
 
-	var want []muxer
-	for _, m := range muxers {
-		if m.attachable {
-			want = append(want, m)
-		}
-	}
-
 	choices := shellChoices()
-	if len(choices) != len(want)+2 {
-		t.Fatalf("%d choices, want %d attachable muxers + login + other", len(choices), len(want))
+	if len(choices) != len(muxers)+2 {
+		t.Fatalf("%d choices, want %d muxers + login + other", len(choices), len(muxers))
 	}
 	// The value is each muxer's attach-or-create invocation, not its bare
-	// name: picking tmux must land back in the one session.
-	for i, m := range want {
+	// name: picking zellij must land back in the one session.
+	for i, m := range muxers {
 		if choices[i].label != m.name || choices[i].value != m.attach {
 			t.Errorf("choice %d = %+v, want label %q value %q", i, choices[i], m.name, m.attach)
 		}
 	}
-	login := choices[len(want)]
+	login := choices[len(muxers)]
 	if login.label != "zsh" || login.value != "" {
 		t.Errorf("login choice = %+v, want label zsh value \"\"", login)
 	}
 	if last := choices[len(choices)-1]; !last.custom {
 		t.Errorf("last choice = %+v, want a custom option", last)
-	}
-}
-
-// rex has no interactive attach, so it must never be a picker option — but it
-// stays in muxers for detection.
-func TestShellChoicesExcludesRex(t *testing.T) {
-	found := false
-	for _, m := range muxers {
-		if m.name == "rex" {
-			found = true
-			if m.attachable {
-				t.Error("rex is marked attachable; it has no interactive attach")
-			}
-		}
-	}
-	if !found {
-		t.Fatal("rex missing from muxers; detection would lose it")
-	}
-	for _, c := range shellChoices() {
-		if c.label == "rex" || c.value == "rex" {
-			t.Errorf("rex appears in the picker: %+v", c)
-		}
 	}
 }
 

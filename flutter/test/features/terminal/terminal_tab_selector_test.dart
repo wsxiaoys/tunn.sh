@@ -87,7 +87,7 @@ void main() {
     testWidgets('leads the scrolling strip, immediately left of Esc', (
       tester,
     ) async {
-      final session = _TabsController(muxer: 'tmux', tabs: _tmuxTabs);
+      final session = _TabsController(muxer: 'zellij', tabs: _zellijTabs);
       addTearDown(session.dispose);
 
       await tester.pumpWidget(page(session));
@@ -115,7 +115,7 @@ void main() {
     testWidgets('is hidden on a plain shell and on a muxer with no tabs', (
       tester,
     ) async {
-      final plain = _TabsController(muxer: '', tabs: _tmuxTabs);
+      final plain = _TabsController(muxer: '', tabs: _zellijTabs);
       addTearDown(plain.dispose);
       await tester.pumpWidget(page(plain));
       expect(find.byKey(terminalTabCountButtonKey), findsNothing);
@@ -126,7 +126,7 @@ void main() {
       expect(find.byKey(terminalTabCountButtonKey), findsNothing);
 
       // No `onOpenTabs` at all: the bar renders nothing even with tabs.
-      final unbounded = _TabsController(muxer: 'tmux', tabs: _tmuxTabs);
+      final unbounded = _TabsController(muxer: 'zellij', tabs: _zellijTabs);
       addTearDown(unbounded.dispose);
       await tester.pumpWidget(page(unbounded, tabsInBar: false));
       expect(find.byKey(terminalTabCountButtonKey), findsNothing);
@@ -135,7 +135,7 @@ void main() {
     testWidgets('updates live as the muxer reports new tab counts', (
       tester,
     ) async {
-      final session = _TabsController(muxer: 'tmux', tabs: _tmuxTabs);
+      final session = _TabsController(muxer: 'zellij', tabs: _zellijTabs);
       addTearDown(session.dispose);
 
       await tester.pumpWidget(page(session));
@@ -298,7 +298,7 @@ void main() {
     });
 
     testWidgets('collapses on a plain shell', (tester) async {
-      final session = _TabsController(muxer: '', tabs: _tmuxTabs);
+      final session = _TabsController(muxer: '', tabs: _zellijTabs);
       addTearDown(session.dispose);
       await tester.pumpWidget(standalone(session, () {}));
       expect(find.byKey(terminalTabCountButtonKey), findsNothing);
@@ -310,7 +310,7 @@ void main() {
     testWidgets('no longer carries [N] or a keyboard-hide glyph', (
       tester,
     ) async {
-      final session = _TabsController(muxer: 'tmux', tabs: _tmuxTabs);
+      final session = _TabsController(muxer: 'zellij', tabs: _zellijTabs);
       addTearDown(session.dispose);
       await tester.pumpWidget(header(session, onOpenTabs: () {}));
 
@@ -325,7 +325,7 @@ void main() {
     testWidgets('a flat list highlights the active tab; tap selects + closes', (
       tester,
     ) async {
-      final session = _TabsController(muxer: 'tmux', tabs: _tmuxTabs);
+      final session = _TabsController(muxer: 'zellij', tabs: _zellijTabs);
       addTearDown(session.dispose);
       await tester.pumpWidget(page(session));
 
@@ -334,7 +334,7 @@ void main() {
 
       final sheet = find.byKey(terminalTabSelectorKey);
       expect(sheet, findsOneWidget);
-      expect(find.text('3 tabs · tmux'), findsOneWidget);
+      expect(find.text('3 tabs · zellij'), findsOneWidget);
       for (final title in const ['vim', 'zsh', 'logs']) {
         expect(
           find.descendant(of: sheet, matching: find.text(title)),
@@ -437,7 +437,7 @@ void main() {
     testWidgets('the footer New tab stays on a flat list, with its pick', (
       tester,
     ) async {
-      final session = _TabsController(muxer: 'tmux', tabs: _tmuxTabs);
+      final session = _TabsController(muxer: 'zellij', tabs: _zellijTabs);
       addTearDown(session.dispose);
       await tester.pumpWidget(page(session));
       await tester.tap(find.byKey(terminalTabCountButtonKey));
@@ -460,7 +460,7 @@ void main() {
     });
 
     testWidgets('Plain shell is the plain-wire new tab', (tester) async {
-      final session = _TabsController(muxer: 'tmux', tabs: _tmuxTabs);
+      final session = _TabsController(muxer: 'zellij', tabs: _zellijTabs);
       addTearDown(session.dispose);
       await tester.pumpWidget(page(session));
       await tester.tap(find.byKey(terminalTabCountButtonKey));
@@ -476,7 +476,7 @@ void main() {
     });
 
     testWidgets('Antigravity starts its agy wire value', (tester) async {
-      final session = _TabsController(muxer: 'tmux', tabs: _tmuxTabs);
+      final session = _TabsController(muxer: 'zellij', tabs: _zellijTabs);
       addTearDown(session.dispose);
       await tester.pumpWidget(page(session));
       await tester.tap(find.byKey(terminalTabCountButtonKey));
@@ -501,7 +501,7 @@ void main() {
     });
 
     testWidgets('Agent starts its default agent on a tap', (tester) async {
-      final session = _TabsController(muxer: 'tmux', tabs: _tmuxTabs);
+      final session = _TabsController(muxer: 'zellij', tabs: _zellijTabs);
       addTearDown(session.dispose);
       await tester.pumpWidget(page(session));
       await tester.tap(find.byKey(terminalTabCountButtonKey));
@@ -521,7 +521,7 @@ void main() {
       tester,
     ) async {
       final session = _TabsController(
-        muxer: 'tmux',
+        muxer: 'zellij',
         tabs: const [
           TerminalTab(id: '@1', title: 'pi', harness: 'pi'),
           TerminalTab(id: '@2', title: 'codex', active: true, harness: 'codex'),
@@ -547,7 +547,7 @@ void main() {
       'the Agent dropdown leads with the default, then alphabetical',
       (tester) async {
         final session = _TabsController(
-          muxer: 'tmux',
+          muxer: 'zellij',
           tabs: const [
             TerminalTab(id: '@1', title: 'pi', active: true, harness: 'pi'),
           ],
@@ -588,7 +588,7 @@ void main() {
     );
 
     testWidgets('the Agent dropdown toggles closed again', (tester) async {
-      final session = _TabsController(muxer: 'tmux', tabs: _tmuxTabs);
+      final session = _TabsController(muxer: 'zellij', tabs: _zellijTabs);
       addTearDown(session.dispose);
       await tester.pumpWidget(page(session));
       await tester.tap(find.byKey(terminalTabCountButtonKey));
@@ -609,7 +609,7 @@ void main() {
     testWidgets('dismissing the picker creates nothing and keeps the sheet', (
       tester,
     ) async {
-      final session = _TabsController(muxer: 'tmux', tabs: _tmuxTabs);
+      final session = _TabsController(muxer: 'zellij', tabs: _zellijTabs);
       addTearDown(session.dispose);
       await tester.pumpWidget(page(session));
       await tester.tap(find.byKey(terminalTabCountButtonKey));
@@ -628,7 +628,7 @@ void main() {
     testWidgets('the close button closes a tab and the sheet stays open', (
       tester,
     ) async {
-      final session = _TabsController(muxer: 'tmux', tabs: _tmuxTabs);
+      final session = _TabsController(muxer: 'zellij', tabs: _zellijTabs);
       addTearDown(session.dispose);
       await tester.pumpWidget(page(session));
       await tester.tap(find.byKey(terminalTabCountButtonKey));
@@ -640,11 +640,11 @@ void main() {
       expect(session.calls, [(TerminalTabAction.close, '@1', null, null)]);
       expect(find.byKey(terminalTabSelectorKey), findsOneWidget);
       expect(find.byKey(terminalTabRowKey('@1')), findsNothing);
-      expect(find.text('2 tabs · tmux'), findsOneWidget);
+      expect(find.text('2 tabs · zellij'), findsOneWidget);
     });
 
     testWidgets('swiping a tab away closes it', (tester) async {
-      final session = _TabsController(muxer: 'tmux', tabs: _tmuxTabs);
+      final session = _TabsController(muxer: 'zellij', tabs: _zellijTabs);
       addTearDown(session.dispose);
       await tester.pumpWidget(page(session));
       await tester.tap(find.byKey(terminalTabCountButtonKey));
@@ -695,11 +695,11 @@ void main() {
       expect(viewportBottom(tester) - close.bottom, greaterThanOrEqualTo(34));
     });
 
-    testWidgets('the flat tmux footer clears the inset exactly once', (
+    testWidgets('the flat zellij footer clears the inset exactly once', (
       tester,
     ) async {
       iosBottomInset(tester);
-      final session = _TabsController(muxer: 'tmux', tabs: _tmuxTabs);
+      final session = _TabsController(muxer: 'zellij', tabs: _zellijTabs);
       addTearDown(session.dispose);
       await tester.pumpWidget(page(session));
 
@@ -738,7 +738,7 @@ void main() {
     testWidgets('swipes left / right to the next / previous tab', (
       tester,
     ) async {
-      final session = _TabsController(muxer: 'tmux', tabs: _tmuxTabs);
+      final session = _TabsController(muxer: 'zellij', tabs: _zellijTabs);
       addTearDown(session.dispose);
       await tester.pumpWidget(header(session, onOpenTabs: () {}));
 
@@ -761,7 +761,7 @@ void main() {
 
     testWidgets('does nothing with a single tab', (tester) async {
       final session = _TabsController(
-        muxer: 'tmux',
+        muxer: 'zellij',
         tabs: const [TerminalTab(id: '@1', title: 'only', active: true)],
       );
       addTearDown(session.dispose);
@@ -781,7 +781,7 @@ void main() {
   group('defaultNewTabHarness', () {
     test('prefers the focused tab, then any tab, then the plain shell', () {
       final focused = _TabsController(
-        muxer: 'tmux',
+        muxer: 'zellij',
         tabs: const [
           TerminalTab(id: '@1', title: 'pi', harness: 'pi'),
           TerminalTab(id: '@2', title: 'codex', active: true, harness: 'codex'),
@@ -791,7 +791,7 @@ void main() {
       expect(defaultNewTabHarness(focused).harness, 'codex');
 
       final anyTab = _TabsController(
-        muxer: 'tmux',
+        muxer: 'zellij',
         tabs: const [
           TerminalTab(id: '@1', title: 'shell'),
           TerminalTab(id: '@2', title: 'opencode', harness: 'opencode'),
@@ -804,14 +804,14 @@ void main() {
       addTearDown(shell.dispose);
       expect(defaultNewTabHarness(shell).harness, 'pi');
 
-      final none = _TabsController(muxer: 'tmux', tabs: _tmuxTabs);
+      final none = _TabsController(muxer: 'zellij', tabs: _zellijTabs);
       addTearDown(none.dispose);
       expect(defaultNewTabHarness(none).harness, 'claude');
     });
 
     test('ignores an agent the client cannot launch', () {
       final session = _TabsController(
-        muxer: 'tmux',
+        muxer: 'zellij',
         tabs: const [
           TerminalTab(
             id: '@1',
@@ -881,10 +881,10 @@ void main() {
       expect(tester.takeException(), isNull);
     });
 
-    testWidgets('tmux tabs without status render exactly as before', (
+    testWidgets('zellij tabs without status render exactly as before', (
       tester,
     ) async {
-      final session = _TabsController(muxer: 'tmux', tabs: _tmuxTabs);
+      final session = _TabsController(muxer: 'zellij', tabs: _zellijTabs);
       addTearDown(session.dispose);
       await tester.pumpWidget(page(session));
       expect(find.byKey(terminalTabAlertDotKey), findsNothing);
@@ -965,7 +965,7 @@ void main() {
   });
 }
 
-const _tmuxTabs = [
+const _zellijTabs = [
   TerminalTab(id: '@1', title: 'vim'),
   TerminalTab(id: '@2', title: 'zsh', active: true),
   TerminalTab(id: '@3', title: 'logs'),

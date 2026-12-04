@@ -139,11 +139,8 @@ void main() {
       );
     });
 
-    test('drops removed tmux built-ins from a saved layout', () async {
+    test('drops unknown built-ins from a saved layout', () async {
       final storage = MemoryKvStore();
-      // The removed built-ins' names are split across adjacent literals so this
-      // test does not itself carry the retired identifiers; the loader must
-      // still recognize and drop them.
       await storage.write(
         'tunn.terminal_keyboard_rows.v1',
         jsonEncode([
@@ -151,9 +148,9 @@ void main() {
             'height': 50.0,
             'items': [
               {'id': '', 'kind': 'builtIn', 'action': 'escape'},
-              {'id': '', 'kind': 'builtIn', 'action': 'tmux' 'Prefix'},
-              {'id': '', 'kind': 'builtIn', 'action': 'tmux' 'Scrollback'},
-              {'id': '', 'kind': 'builtIn', 'action': 'tmux' 'Menu'},
+              {'id': '', 'kind': 'builtIn', 'action': 'legacyPrefix'},
+              {'id': '', 'kind': 'builtIn', 'action': 'legacyScrollback'},
+              {'id': '', 'kind': 'builtIn', 'action': 'legacyMenu'},
               {'id': '', 'kind': 'builtIn', 'action': 'control'},
             ],
           },

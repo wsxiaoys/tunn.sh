@@ -19,7 +19,7 @@ import '../../support/test_doubles.dart';
 void main() {
   group('optimistic closeTab', () {
     test('removes the tab before the tab action is answered', () async {
-      final session = _GatedAuxSession(muxer: 'tmux', tabs: _threeTabs());
+      final session = _GatedAuxSession(muxer: 'zellij', tabs: _threeTabs());
       final controller = await _connected(session);
       session.holdTabs = true;
 
@@ -35,7 +35,7 @@ void main() {
 
     test('closing the focused tab focuses its neighbour', () async {
       final session = _GatedAuxSession(
-        muxer: 'tmux',
+        muxer: 'zellij',
         tabs: _threeTabs(active: '@2'),
       );
       final controller = await _connected(session);
@@ -54,7 +54,7 @@ void main() {
     });
 
     test('a refused close rolls back via a state poll', () async {
-      final session = _GatedAuxSession(muxer: 'tmux', tabs: _threeTabs());
+      final session = _GatedAuxSession(muxer: 'zellij', tabs: _threeTabs());
       final controller = await _connected(session);
       session.holdTabs = true;
       final calls = session.stateCalls;
@@ -70,7 +70,7 @@ void main() {
     });
 
     test('rapid closes do not flicker the second tab back', () async {
-      final session = _GatedAuxSession(muxer: 'tmux', tabs: _threeTabs());
+      final session = _GatedAuxSession(muxer: 'zellij', tabs: _threeTabs());
       final controller = await _connected(session);
       session.holdTabs = true;
       unawaited(controller.closeTab('@2'));
@@ -149,7 +149,7 @@ void main() {
     });
 
     test('a plain-shell new tab gets a placeholder title', () async {
-      final session = _GatedAuxSession(muxer: 'tmux', tabs: _threeTabs());
+      final session = _GatedAuxSession(muxer: 'zellij', tabs: _threeTabs());
       final controller = await _connected(session);
       session.holdTabs = true;
 
@@ -162,7 +162,7 @@ void main() {
     });
 
     test('a refused new tab rolls the placeholder back', () async {
-      final session = _GatedAuxSession(muxer: 'tmux', tabs: _threeTabs());
+      final session = _GatedAuxSession(muxer: 'zellij', tabs: _threeTabs());
       final controller = await _connected(session);
       session.holdTabs = true;
 
@@ -177,7 +177,7 @@ void main() {
     });
 
     test('a placeholder cannot be closed or selected', () async {
-      final session = _GatedAuxSession(muxer: 'tmux', tabs: _threeTabs());
+      final session = _GatedAuxSession(muxer: 'zellij', tabs: _threeTabs());
       final controller = await _connected(session);
       session.holdTabs = true;
 
@@ -227,7 +227,7 @@ void main() {
     // resolve while the tab action is still unanswered, and checks the
     // optimistic tab list survives it.
     Future<(TerminalSessionController, _GatedAuxSession)> withStalePoll() async {
-      final session = _GatedAuxSession(muxer: 'tmux', tabs: _threeTabs());
+      final session = _GatedAuxSession(muxer: 'zellij', tabs: _threeTabs());
       final controller = await _connected(
         session,
         cpuWarmupDelay: const Duration(milliseconds: 40),
@@ -279,9 +279,9 @@ void main() {
     test('still applies the non-tab fields', () async {
       final (controller, session) = await withStalePoll();
       unawaited(controller.selectTab('@3'));
-      session.muxer = 'tmux';
+      session.muxer = 'zellij';
       session.pendingStates.single.$2.complete(
-        TermState(cwd: '/srv', muxer: 'tmux', tabs: _threeTabs()),
+        TermState(cwd: '/srv', muxer: 'zellij', tabs: _threeTabs()),
       );
       session.pendingStates.clear();
       await _settle();
@@ -305,7 +305,7 @@ void main() {
     });
 
     test('disconnect clears outstanding tab actions', () async {
-      final session = _GatedAuxSession(muxer: 'tmux', tabs: _threeTabs());
+      final session = _GatedAuxSession(muxer: 'zellij', tabs: _threeTabs());
       final controller = await _connected(session);
       session.holdTabs = true;
       unawaited(controller.closeTab('@2'));
@@ -324,7 +324,7 @@ void main() {
     testWidgets('swiping a row away while the close is pending is clean', (
       tester,
     ) async {
-      final session = _GatedAuxSession(muxer: 'tmux', tabs: _threeTabs());
+      final session = _GatedAuxSession(muxer: 'zellij', tabs: _threeTabs());
       final controller = TerminalSessionController(
         host: buildHost('tabs'),
         repository: ImmediateTerminalRepository(session),
@@ -356,7 +356,7 @@ void main() {
       expect(tester.takeException(), isNull);
       expect(session.pendingTabs, hasLength(1));
       expect(find.byKey(terminalTabRowKey('@2')), findsNothing);
-      expect(find.text('2 tabs · tmux'), findsOneWidget);
+      expect(find.text('2 tabs · zellij'), findsOneWidget);
 
       session.releaseAllTabs();
       await tester.pumpAndSettle();
@@ -368,7 +368,7 @@ void main() {
     });
 
     testWidgets('a pending new tab row offers no close', (tester) async {
-      final session = _GatedAuxSession(muxer: 'tmux', tabs: _threeTabs());
+      final session = _GatedAuxSession(muxer: 'zellij', tabs: _threeTabs());
       final controller = TerminalSessionController(
         host: buildHost('tabs'),
         repository: ImmediateTerminalRepository(session),
@@ -392,7 +392,7 @@ void main() {
           ),
         ),
       );
-      expect(find.text('4 tabs · tmux'), findsOneWidget);
+      expect(find.text('4 tabs · zellij'), findsOneWidget);
       final close = tester.widget<IconButton>(
         find.byKey(terminalTabCloseKey(pending)),
       );

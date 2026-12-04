@@ -49,7 +49,7 @@ void main() {
     test('a missing or mistyped harness is empty', () {
       final state = TermState.fromJson(
         jsonDecode(
-              '{"harness":7,"muxer":"tmux","tabs":[{"id":"@1","title":"x",'
+              '{"harness":7,"muxer":"zellij","tabs":[{"id":"1","title":"x",'
               '"harness":null}]}',
             )
             as Map<String, dynamic>,

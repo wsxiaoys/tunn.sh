@@ -131,19 +131,21 @@ void main() {
       expect(controller.isChatView, isFalse);
     });
 
-    test('a tmux session opens in the terminal whatever the preference', () async {
-      // tmux never carries a harness, so there is never a Chat view to open.
-      final session = _HarnessSession()
-        ..muxer = 'tmux'
-        ..tabs = const [TerminalTab(id: '@1', title: 'zsh', active: true)];
-      final controller = controllerFor(session);
-      addTearDown(controller.dispose);
+    test(
+      'a muxer session without a harness opens in the terminal whatever the preference',
+      () async {
+        final session = _HarnessSession()
+          ..muxer = 'zellij'
+          ..tabs = const [TerminalTab(id: '1', title: 'zsh', active: true)];
+        final controller = controllerFor(session);
+        addTearDown(controller.dispose);
 
-      await controller.connect();
-      await settle();
+        await controller.connect();
+        await settle();
 
-      expect(controller.isChatView, isFalse);
-    });
+        expect(controller.isChatView, isFalse);
+      },
+    );
 
     test('the Terminal preference opens in the terminal with an agent', () async {
       final session = _HarnessSession()..harness = 'claude';

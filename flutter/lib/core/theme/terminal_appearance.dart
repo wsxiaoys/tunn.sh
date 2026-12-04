@@ -5,7 +5,7 @@ enum TerminalEnterSequence { cr, lf, crlf }
 /// Which view a terminal opens in when the Appearance sheet's "Default view"
 /// says so. The Chat view is only ever offered by a shell running a coding
 /// agent, so [chat] falls back to the terminal for everything else (a plain
-/// shell, a tmux target, a node with no harness).
+/// shell, a node with no harness).
 enum DefaultView { chat, terminal }
 
 const terminalFontSizeDefault = 13.5;

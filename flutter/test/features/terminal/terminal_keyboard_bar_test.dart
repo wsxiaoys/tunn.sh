@@ -1244,7 +1244,7 @@ class _BlockedController extends TerminalSessionController {
 /// exercised with tabs without a live node.
 class _TabbedController extends TerminalSessionController {
   _TabbedController({
-    this.muxerValue = 'tmux',
+    this.muxerValue = 'zellij',
     List<TerminalTab> tabs = const [],
   }) : _tabsValue = tabs,
        super(

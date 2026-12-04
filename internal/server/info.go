@@ -90,7 +90,7 @@ type infoNode struct {
 	// none (an old node), where the caller falls back to its own default.
 	Uploads string `json:"uploads,omitempty"`
 	// Shell is the node's advertised --shell command line (e.g. "herdr",
-	// "tmux new -A -s tunn"). The flutter client reads it to offer the matching
+	// "zellij attach -c tunn"). The flutter client reads it to offer the matching
 	// multiplexer key. Omitted when the node reported none (an old node) or is
 	// offline, so a plain-shell node carries no extra field.
 	Shell string `json:"shell,omitempty"`

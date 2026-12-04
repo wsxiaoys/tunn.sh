@@ -56,9 +56,8 @@ type convTarget struct {
 }
 
 // convTargetOf resolves the requested tab — or the active one, or the plain
-// shell — to the pane its agent runs in. It fails when the terminal runs tmux
-// (excluded from the agent layer), when the named tab does not exist, or when
-// no coding agent is provably there.
+// shell — to the pane its agent runs in. It fails when the named tab does not
+// exist, or when no coding agent is provably there.
 func convTargetOf(ctx context.Context, t term, want string) (convTarget, bool) {
 	m := activeMuxer(ctx, t)
 	if m == nil || m.tabs == nil {
@@ -72,9 +71,6 @@ func convTargetOf(ctx context.Context, t term, want string) (convTarget, bool) {
 			st = t.status.Status()
 		}
 		return convTargetOfRoots(ctx, "", st, t.pid)
-	}
-	if m.name == "tmux" {
-		return convTarget{}, false // tmux has no agent layer
 	}
 	tabs, _ := m.tabs(ctx, t)
 	var chosen *Tab
@@ -177,7 +173,7 @@ func (s *session) fetchConversation(ctx context.Context, req convReq) convFetch 
 // fetchConversation reads the target pane's session transcript. A confirmed
 // single agent whose transcript is simply not on disk yet answers an available
 // empty snapshot (so the client can open Chat view and send the first prompt);
-// everything that cannot be proven — no agent, tmux, a missing tab, two agents
+// everything that cannot be proven — no agent, a missing tab, two agents
 // under one pane, or a genuinely ambiguous multi-session bind — answers
 // "unavailable" rather than a wrong session.
 func fetchConversation(ctx context.Context, t term, req convReq) convFetch {

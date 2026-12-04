@@ -47,7 +47,7 @@ see [the tunn.sh guide](docs/guide.md).
 - **Native app (iOS / macOS)** — end-to-end encrypted terminal, SFTP Files /
   Git Changes / Docs drawer, an in-app browser for a node's loopback services,
   and QR pairing from the TUI.
-- **Multiplexer auto-reattach** — choose `tmux`, `herdr`, or `zellij` during
+- **Multiplexer auto-reattach** — choose `herdr` or `zellij` during
   node setup to create or reattach to a persistent session on interactive login.
 - **Built-in coding agent skill** — install with `ssh tunn.sh skill | sh` so
   coding agents can discover room nodes and run commands or transfer files over
