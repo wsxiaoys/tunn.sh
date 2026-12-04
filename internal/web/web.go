@@ -180,16 +180,15 @@ type errSignIn struct {
 func (e *errSignIn) Error() string { return e.err.Error() }
 
 // signIn runs the challenge: the device signs
-// SignInMessage(nonce, origin) with its key. With a pairing token and
-// pairing (the control socket), an unknown key waits for the room's
-// approval in the TUI; the socket then reads nothing more, and the returned
-// ctx ends when the device goes away.
-func (s *Server) signIn(ctx context.Context, c *websocket.Conn, r *http.Request, origin string, pairing bool) (context.Context, store.Room, store.Member, error) {
-	room, mem, err := s.signIn1(&ctx, c, r, origin, pairing)
+// SignInMessage(nonce, origin, host) with its key. With a pairing token, an
+// unknown key waits for the room's approval in the TUI; the socket then reads
+// nothing more, and the returned ctx ends when the device goes away.
+func (s *Server) signIn(ctx context.Context, c *websocket.Conn, r *http.Request, origin string) (context.Context, store.Room, store.Member, error) {
+	room, mem, err := s.signIn1(&ctx, c, r, origin)
 	return ctx, room, mem, err
 }
 
-func (s *Server) signIn1(pctx *context.Context, c *websocket.Conn, r *http.Request, origin string, allowPair bool) (store.Room, store.Member, error) {
+func (s *Server) signIn1(pctx *context.Context, c *websocket.Conn, r *http.Request, origin string) (store.Room, store.Member, error) {
 	ctx := *pctx
 	nonce := make([]byte, relayproto.NonceSize)
 	if _, err := rand.Read(nonce); err != nil {
@@ -204,12 +203,10 @@ func (s *Server) signIn1(pctx *context.Context, c *websocket.Conn, r *http.Reque
 	if err := wsjson.Read(hctx, c, &hello); err != nil {
 		return store.Room{}, store.Member{}, err
 	}
-	if allowPair {
-		// Nothing more is read on the control socket: keep reading in the
-		// background for pings and the close (pairing may wait minutes).
-		ctx = c.CloseRead(ctx)
-		*pctx = ctx
-	}
+	// Nothing more is read on the control socket: keep reading in the
+	// background for pings and the close (pairing may wait minutes).
+	ctx = c.CloseRead(ctx)
+	*pctx = ctx
 	denied := func(msg string) error { return &errSignIn{relayproto.CodeDenied, errors.New(msg)} }
 	if hello.Type != relayproto.TypeHello {
 		return store.Room{}, store.Member{}, &errSignIn{relayproto.CodeBad, errors.New("expected hello")}
@@ -232,7 +229,7 @@ func (s *Server) signIn1(pctx *context.Context, c *websocket.Conn, r *http.Reque
 		}
 		return room, mem, nil
 	}
-	if hello.Token == "" || !allowPair {
+	if hello.Token == "" {
 		return store.Room{}, store.Member{}, denied("this app is not paired with a room; open a pairing link from the TUI")
 	}
 
@@ -319,7 +316,7 @@ func (s *Server) control(w http.ResponseWriter, r *http.Request) {
 	defer c.CloseNow()
 	ctx := r.Context()
 
-	ctx, room, mem, err := s.signIn(ctx, c, r, origin, true)
+	ctx, room, mem, err := s.signIn(ctx, c, r, origin)
 	if err != nil {
 		signInFailure(ctx, c, err)
 		return

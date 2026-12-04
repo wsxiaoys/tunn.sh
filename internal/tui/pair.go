@@ -213,8 +213,8 @@ func (m Model) pairView(W int) string {
 		status = []string{t.Bad.Render("This link expired."), "", t.Key.Render("r") + t.Muted.Render(" new link   ") + t.Key.Render("esc") + t.Muted.Render(" close")}
 	default:
 		status = []string{
-			t.Muted.Render("Open this link in a browser,"),
-			t.Muted.Render("or scan the code with the app."),
+			t.Muted.Render("Scan the QR code with the app,"),
+			t.Muted.Render("or paste this link into the app."),
 			"",
 			t.Muted.Render(fmt.Sprintf("Single use · expires in %d:%02d", int(left.Minutes()), int(left.Seconds())%60)),
 			"",
