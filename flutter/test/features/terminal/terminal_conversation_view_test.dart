@@ -1100,7 +1100,7 @@ void main() {
         tester.getRect(find.byKey(conversationComposerFieldKey)).top,
         lessThan(fieldRect.top),
       );
-      // No keycap surface: a pill chip with the tabs glyph and the count.
+      // Circular button carrying the [N] badge, matching the capsule's height.
       expect(
         find.descendant(of: composerButton, matching: find.byType(Ink)),
         findsNothing,
@@ -1108,7 +1108,7 @@ void main() {
       expect(
         find.descendant(
           of: composerButton,
-          matching: find.byIcon(Icons.filter_none_rounded),
+          matching: find.byType(TerminalTabBadge),
         ),
         findsOneWidget,
       );

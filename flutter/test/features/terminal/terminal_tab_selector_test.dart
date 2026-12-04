@@ -218,7 +218,6 @@ void main() {
   });
 
   group('TerminalTabCountButton (Chat composer)', () {
-    const surface = Color(0xFF232323);
     Widget standalone(_TabsController session, VoidCallback onPressed) =>
         MaterialApp(
           home: Scaffold(
@@ -227,14 +226,13 @@ void main() {
                 session: session,
                 palette: palette,
                 brightness: brightness,
-                surface: surface,
                 onPressed: onPressed,
               ),
             ),
           ),
         );
 
-    testWidgets('a pill chip: tabs glyph and count, 48pt hit target [N]', (
+    testWidgets('a 48x48 circular button carrying TerminalTabBadge [N]', (
       tester,
     ) async {
       final session = _TabsController(muxer: 'herdr', tabs: _agentTabs);
@@ -244,22 +242,17 @@ void main() {
 
       final button = find.byKey(terminalTabCountButtonKey);
       final size = tester.getSize(button);
-      // The tap target matches the 48pt composer capsule (enlarged in 8a4bd5b)
-      // and is wider than it.
-      expect(size.height, 48);
-      expect(size.width, greaterThanOrEqualTo(44));
+      // Matches the 48pt composer capsule as a 48x48 circle.
+      expect(size, const Size.square(48));
 
-      // No keycap and no outlined square: a tinted pill with the switcher's
-      // glyph beside the count.
+      // Carries the same [N] badge as the terminal key bar inside a circular
+      // surface matching the composer capsule.
       expect(
         find.descendant(of: button, matching: find.byType(Ink)),
         findsNothing,
       );
       expect(
-        find.descendant(
-          of: button,
-          matching: find.byIcon(Icons.filter_none_rounded),
-        ),
+        find.descendant(of: button, matching: find.byType(TerminalTabBadge)),
         findsOneWidget,
       );
       final count = session.tabs.length;
@@ -268,10 +261,13 @@ void main() {
         findsOneWidget,
       );
 
-      // The dot's cutout ring is the surface the chip sits on.
+      // The dot's cutout ring matches the button's elevated fill.
       final dot = find.byKey(terminalTabAlertDotKey);
       expect(find.descendant(of: button, matching: dot), findsOneWidget);
-      expect(tester.widget<AgentStatusDot>(dot).ring, surface);
+      expect(
+        tester.widget<AgentStatusDot>(dot).ring,
+        palette.panelElevatedFor(brightness),
+      );
       expect(tester.getRect(button).contains(tester.getCenter(dot)), isTrue);
 
       await tester.tap(button);
