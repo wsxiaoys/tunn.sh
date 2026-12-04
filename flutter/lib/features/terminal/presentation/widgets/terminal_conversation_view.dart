@@ -58,15 +58,13 @@ const double _stickToBottomSlop = 96;
 /// button share it, so the input reads as one pill; only the reader's own
 /// multi-line draft grows it. The `[N]` button beside the capsule is its own
 /// control and holds this height too, on the same centre line.
-const double _composerRowHeight = 44;
+const double _composerRowHeight = 48;
 
 /// The gap between the independent `[N]` button and the input capsule, so the
 /// tab control reads as a button of its own rather than part of the field.
 const double _composerTabGap = 8;
 
-/// The status line over the capsule. It is always laid out — empty while
-/// there is nothing to say — so a blocked agent or a refused send fills a slot
-/// the bar already has instead of adding a row that moves everything above.
+/// Height of the inline error line shown above the capsule on a refused send.
 const double _composerNoteHeight = 26;
 
 /// How long a `Thinking` disclosure takes to open or shut. The body's height
@@ -614,94 +612,74 @@ class _BlockedComposerBar extends StatelessWidget {
             top: BorderSide(color: palette.hairlineFor(brightness)),
           ),
         ),
-        padding: const EdgeInsets.fromLTRB(8, 0, 8, 8),
-        child: Column(
-          mainAxisSize: MainAxisSize.min,
-          crossAxisAlignment: CrossAxisAlignment.stretch,
+        padding: const EdgeInsets.fromLTRB(8, 10, 8, 10),
+        child: Row(
+          crossAxisAlignment: CrossAxisAlignment.end,
           children: [
-            // Keep the same vertical slot as `_Composer`'s note row so the
-            // bar height and transcript above never jump when entering or
-            // leaving the blocked state.
-            const SizedBox(height: _composerNoteHeight),
-            Row(
-              crossAxisAlignment: CrossAxisAlignment.end,
-              children: [
-                if (tabs) ...[
-                  TerminalTabCountButton(
-                    session: session,
-                    palette: palette,
-                    brightness: brightness,
-                    surface: panelFill,
-                    onPressed: onOpenTabs!,
-                  ),
-                  const SizedBox(width: _composerTabGap),
-                ],
-                Expanded(
-                  child: Container(
-                    height: _composerRowHeight,
-                    decoration: BoxDecoration(
-                      color: coral.withValues(alpha: 0.14),
-                      borderRadius: BorderRadius.circular(
-                        _composerRowHeight / 2,
-                      ),
-                    ),
-                    foregroundDecoration: BoxDecoration(
-                      borderRadius: BorderRadius.circular(
-                        _composerRowHeight / 2,
-                      ),
-                      border: Border.all(color: coral.withValues(alpha: 0.45)),
-                    ),
-                    child: Row(
-                      children: [
-                        const SizedBox(width: 14),
-                        Icon(
-                          Icons.front_hand_rounded,
-                          size: 16,
-                          color: coral,
-                        ),
-                        const SizedBox(width: 8),
-                        Expanded(
-                          child: Text(
-                            agentStatusLabel(status),
-                            maxLines: 1,
-                            overflow: TextOverflow.ellipsis,
-                            style: TextStyle(
-                              color: foreground,
-                              fontSize: 13.5,
-                              fontWeight: FontWeight.w600,
-                              height: 1.2,
-                            ),
-                          ),
-                        ),
-                        const SizedBox(width: 8),
-                        Padding(
-                          padding: const EdgeInsets.all(4),
-                          child: FilledButton(
-                            key: conversationOpenTerminalKey,
-                            onPressed: onOpenTerminal,
-                            style: FilledButton.styleFrom(
-                              backgroundColor: coral,
-                              foregroundColor: palette.canvasFor(brightness),
-                              minimumSize: const Size(0, 36),
-                              padding: const EdgeInsets.symmetric(
-                                horizontal: 14,
-                              ),
-                              shape: const StadiumBorder(),
-                              tapTargetSize: MaterialTapTargetSize.shrinkWrap,
-                              textStyle: Theme.of(context).textTheme.labelLarge
-                                  ?.copyWith(
-                                    fontSize: 13,
-                                    fontWeight: FontWeight.w700,
-                                  ),
-                            ),
-                            child: const Text('Reply'),
-                          ),
-                        ),
-                      ],
-                    ),
-                  ),
+            if (tabs) ...[
+              TerminalTabCountButton(
+                session: session,
+                palette: palette,
+                brightness: brightness,
+                surface: panelFill,
+                onPressed: onOpenTabs!,
+              ),
+              const SizedBox(width: _composerTabGap),
+            ],
+            Expanded(
+              child: Container(
+                height: _composerRowHeight,
+                decoration: BoxDecoration(
+                  color: coral.withValues(alpha: 0.14),
+                  borderRadius: BorderRadius.circular(_composerRowHeight / 2),
                 ),
-              ],
+                foregroundDecoration: BoxDecoration(
+                  borderRadius: BorderRadius.circular(_composerRowHeight / 2),
+                  border: Border.all(color: coral.withValues(alpha: 0.45)),
+                ),
+                child: Row(
+                  children: [
+                    const SizedBox(width: 14),
+                    Icon(Icons.front_hand_rounded, size: 18, color: coral),
+                    const SizedBox(width: 8),
+                    Expanded(
+                      child: Text(
+                        agentStatusLabel(status),
+                        maxLines: 1,
+                        overflow: TextOverflow.ellipsis,
+                        style: TextStyle(
+                          color: foreground,
+                          fontSize: 14.5,
+                          fontWeight: FontWeight.w600,
+                          height: 1.2,
+                        ),
+                      ),
+                    ),
+                    const SizedBox(width: 8),
+                    Padding(
+                      padding: const EdgeInsets.all(4),
+                      child: FilledButton(
+                        key: conversationOpenTerminalKey,
+                        onPressed: onOpenTerminal,
+                        style: FilledButton.styleFrom(
+                          backgroundColor: coral,
+                          foregroundColor: palette.canvasFor(brightness),
+                          minimumSize: const Size(0, 40),
+                          padding: const EdgeInsets.symmetric(horizontal: 16),
+                          shape: const StadiumBorder(),
+                          tapTargetSize: MaterialTapTargetSize.shrinkWrap,
+                          textStyle: Theme.of(context).textTheme.labelLarge
+                              ?.copyWith(
+                                fontSize: 14,
+                                fontWeight: FontWeight.w700,
+                              ),
+                        ),
+                        child: const Text('Reply'),
+                      ),
+                    ),
+                  ],
+                ),
+              ),
             ),
           ],
         ),
@@ -975,14 +953,15 @@ class _Composer extends StatelessWidget {
             top: BorderSide(color: palette.hairlineFor(brightness)),
           ),
         ),
-        padding: const EdgeInsets.fromLTRB(8, 0, 8, 8),
+        padding: EdgeInsets.fromLTRB(8, error != null ? 4 : 10, 8, 10),
         child: Column(
           mainAxisSize: MainAxisSize.min,
           crossAxisAlignment: CrossAxisAlignment.stretch,
           children: [
-            // Above the capsule rather than under it, so a caret handle
-            // hanging below the draft never covers `Open Terminal`.
-            _note(context),
+            if (error != null) ...[
+              _note(context),
+              const SizedBox(height: 4),
+            ],
             // The `[N]` control is its own button to the LEFT of the input
             // capsule, not a child of it: the input box stays just the field
             // and Send, and the tab control's tap target never overlaps the
@@ -1106,9 +1085,9 @@ class _Composer extends StatelessWidget {
         // A point more above than below: Roboto's ascent outweighs its
         // descent, so equal padding draws the line visibly high against the
         // send arrow.
-        11,
+        13,
         0,
-        9,
+        11,
       ),
     ),
   );
