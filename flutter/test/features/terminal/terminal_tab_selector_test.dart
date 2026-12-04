@@ -779,7 +779,7 @@ void main() {
   });
 
   group('defaultNewTabHarness', () {
-    test('prefers the focused tab, then any tab, then the plain shell', () {
+    test('prefers the focused tab, then any tab, then falls back to claude', () {
       final focused = _TabsController(
         muxer: 'zellij',
         tabs: const [

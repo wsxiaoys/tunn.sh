@@ -64,7 +64,7 @@ func TestTermStateHarnessContract(t *testing.T) {
 	}
 
 	// A plain shell: the agent layer is muxer-only, so the state carries no
-	// harness at any level.
+	// harness, no muxer and no tabs.
 	withRun(t, func(context.Context, string, ...string) ([]byte, error) {
 		return nil, fmt.Errorf("ran unexpectedly")
 	})
@@ -79,6 +79,12 @@ func TestTermStateHarnessContract(t *testing.T) {
 	}
 	if _, ok := hs["harness"]; ok {
 		t.Fatalf("plain-shell state carried a harness: %s", hb)
+	}
+	if _, ok := hs["muxer"]; ok {
+		t.Fatalf("plain-shell state carried a muxer: %s", hb)
+	}
+	if _, ok := hs["tabs"]; ok {
+		t.Fatalf("plain-shell state carried tabs: %s", hb)
 	}
 }
 
