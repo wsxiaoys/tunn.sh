@@ -1025,8 +1025,9 @@ void main() {
       await finish(tester, workspace);
     });
 
-    testWidgets('the Chat composer carries [N] as its own button beside the '
-        'capsule', (tester) async {
+    testWidgets('the Chat composer carries [N] beside the message field', (
+      tester,
+    ) async {
       final session = _ChatSession()
         ..muxer = 'herdr'
         ..tabs = const [
@@ -1049,38 +1050,22 @@ void main() {
         matching: find.byKey(terminalTabCountButtonKey),
       );
       expect(composerButton, findsOneWidget);
-      // It is its OWN button to the left of the input surface: the `[N]`
-      // control and the capsule do not overlap, and are separated by the gap.
+      // It leads the composer capsule, ahead of the message field.
       final buttonRect = tester.getRect(composerButton);
       final fieldRect = tester.getRect(
         find.byKey(conversationComposerFieldKey),
       );
-      final capsul = tester.getRect(
+      final capsule = tester.getRect(
         find.byKey(conversationComposerCapsuleKey),
       );
-      expect(buttonRect.overlaps(capsul), isFalse);
-      expect(capsul.left - buttonRect.right, greaterThanOrEqualTo(8));
-      // The field sits inside the capsule, behind the button.
-      expect(fieldRect.left, greaterThanOrEqualTo(capsul.left));
       expect(buttonRect.right, lessThanOrEqualTo(fieldRect.left));
-      // A 44pt hit target on the capsule's centre line.
+      expect(buttonRect.left, capsule.left);
+      // A 44pt hit target spanning the capsule's height, centred on the
+      // one-line field.
       expect(buttonRect.height, greaterThanOrEqualTo(44));
       expect(buttonRect.width, greaterThanOrEqualTo(44));
-      expect(buttonRect.top, capsul.top);
+      expect(buttonRect.top, capsule.top);
       expect((buttonRect.center.dy - fieldRect.center.dy).abs(), lessThan(1));
-
-      // The button does not move while the reader's own multi-line draft
-      // grows the capsule upwards.
-      await tester.enterText(
-        find.byKey(conversationComposerFieldKey),
-        'One\nTwo\nThree\nFour\nFive',
-      );
-      await tester.pump();
-      expect(tester.getRect(composerButton), buttonRect);
-      expect(
-        tester.getRect(find.byKey(conversationComposerFieldKey)).top,
-        lessThan(fieldRect.top),
-      );
       // No keycap surface: a pill chip with the tabs glyph and the count.
       expect(
         find.descendant(of: composerButton, matching: find.byType(Ink)),

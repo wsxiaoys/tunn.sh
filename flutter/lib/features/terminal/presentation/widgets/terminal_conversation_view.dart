@@ -54,15 +54,10 @@ Key conversationThinkingBodyKey(String id) =>
 /// scroll it down; further up, the reader keeps their place.
 const double _stickToBottomSlop = 96;
 
-/// The composer capsule's height for a one-line draft. The field and the send
-/// button share it, so the input reads as one pill; only the reader's own
-/// multi-line draft grows it. The `[N]` button beside the capsule is its own
-/// control and holds this height too, on the same centre line.
+/// The composer capsule's height for a one-line draft. The `[N]` slot, the
+/// field and the send button share it, so the bar reads as one pill; only the
+/// reader's own multi-line draft grows it.
 const double _composerRowHeight = 44;
-
-/// The gap between the independent `[N]` button and the input capsule, so the
-/// tab control reads as a button of its own rather than part of the field.
-const double _composerTabGap = 8;
 
 /// The status line over the capsule. It is always laid out — empty while
 /// there is nothing to say — so a blocked agent or a refused send fills a slot
@@ -850,13 +845,13 @@ class _AssistantMessage extends StatelessWidget {
   );
 }
 
-/// The bottom input: an independent `[N]` tab button beside a capsule that
-/// holds a multi-line field and the send button, under a status line for a
-/// blocked agent or a refused send.
+/// The bottom input: one capsule holding the `[N]` tab chip, a multi-line
+/// field and the send button, under a status line for a blocked agent or a
+/// refused send.
 ///
 /// The bar's height is fixed: the status line is always laid out (empty while
 /// there is nothing to say), the working dot rides a slot the field reserves in
-/// both states, and the `[N]` button keeps one width for any count, so nothing
+/// both states, and the `[N]` chip keeps one width for any count, so nothing
 /// the agent or the muxer does moves the bar or the transcript above it. Only
 /// the reader's own multi-line draft grows the capsule.
 class _Composer extends StatelessWidget {
@@ -892,9 +887,6 @@ class _Composer extends StatelessWidget {
   Widget build(BuildContext context) {
     final accent = palette.accentFor(brightness);
     final capsuleFill = palette.panelElevatedFor(brightness);
-    // The panel the whole composer sits on: the `[N]` button beside the
-    // capsule paints its tint over this, not over the capsule's own fill.
-    final panelFill = palette.panelFor(brightness);
     // The working dot rides the message field's own trailing edge, so the
     // field's box, the composer's height and every rect in the row are the
     // same whether the agent is working or idle.
@@ -917,70 +909,50 @@ class _Composer extends StatelessWidget {
             // Above the capsule rather than under it, so a caret handle
             // hanging below the draft never covers `Open Terminal`.
             _note(context),
-            // The `[N]` control is its own button to the LEFT of the input
-            // capsule, not a child of it: the input box stays just the field
-            // and Send, and the tab control's tap target never overlaps the
-            // field. Bottom-aligned, so neither the button nor the send disc
-            // moves while the reader's own draft grows the capsule upwards.
-            Row(
-              crossAxisAlignment: CrossAxisAlignment.end,
-              children: [
-                if (tabs) ...[
-                  // The `[N]` tab button leads the composer row, so switching
-                  // tabs is a one-handed reach in Chat view too.
-                  TerminalTabCountButton(
-                    session: session,
-                    palette: palette,
-                    brightness: brightness,
-                    surface: panelFill,
-                    onPressed: onOpenTabs!,
-                  ),
-                  const SizedBox(width: _composerTabGap),
-                ],
-                // The capsule: only the message field and the send button, so
-                // the input surface never wraps the tab control.
-                Expanded(
-                  child: ListenableBuilder(
-                    listenable: focusNode,
-                    builder: (context, child) => AnimatedContainer(
-                      key: conversationComposerCapsuleKey,
-                      duration: const Duration(milliseconds: 120),
-                      constraints: const BoxConstraints(
-                        minHeight: _composerRowHeight,
-                      ),
-                      decoration: BoxDecoration(
-                        color: capsuleFill,
-                        borderRadius: BorderRadius.circular(
-                          _composerRowHeight / 2,
-                        ),
-                      ),
-                      // The outline is painted over the capsule rather than
-                      // laid out inside it, so the field and send share the
-                      // capsule's full 44pt and sit on its exact centre line.
-                      foregroundDecoration: BoxDecoration(
-                        borderRadius: BorderRadius.circular(
-                          _composerRowHeight / 2,
-                        ),
-                        border: Border.all(
-                          color: focusNode.hasFocus
-                              ? accent.withValues(alpha: 0.55)
-                              : palette.borderFor(brightness),
-                        ),
-                      ),
-                      child: child,
-                    ),
-                    child: Row(
-                      // Bottom-aligned, so the send stays on the last line
-                      // while the reader's own draft grows the capsule.
-                      crossAxisAlignment: CrossAxisAlignment.end,
-                      children: [
-                        Expanded(child: _field(working)),
-                        _sendButton(accent, capsuleFill),
-                      ],
-                    ),
+            ListenableBuilder(
+              listenable: focusNode,
+              builder: (context, child) => AnimatedContainer(
+                key: conversationComposerCapsuleKey,
+                duration: const Duration(milliseconds: 120),
+                constraints: const BoxConstraints(
+                  minHeight: _composerRowHeight,
+                ),
+                decoration: BoxDecoration(
+                  color: capsuleFill,
+                  borderRadius: BorderRadius.circular(_composerRowHeight / 2),
+                ),
+                // The outline is painted over the capsule rather than laid out
+                // inside it, so the chip, field and send share the capsule's
+                // full 44pt and sit on its exact centre line.
+                foregroundDecoration: BoxDecoration(
+                  borderRadius: BorderRadius.circular(_composerRowHeight / 2),
+                  border: Border.all(
+                    color: focusNode.hasFocus
+                        ? accent.withValues(alpha: 0.55)
+                        : palette.borderFor(brightness),
                   ),
                 ),
-              ],
+                child: child,
+              ),
+              child: Row(
+                // Bottom-aligned, so the chip and send stay on the last line
+                // while the reader's own draft grows the capsule upwards.
+                crossAxisAlignment: CrossAxisAlignment.end,
+                children: [
+                  if (tabs)
+                    // The `[N]` tab chip leads the capsule, so switching tabs
+                    // is a one-handed reach in Chat view too.
+                    TerminalTabCountButton(
+                      session: session,
+                      palette: palette,
+                      brightness: brightness,
+                      surface: capsuleFill,
+                      onPressed: onOpenTabs!,
+                    ),
+                  Expanded(child: _field(working)),
+                  _sendButton(accent, capsuleFill),
+                ],
+              ),
             ),
           ],
         ),
@@ -1033,13 +1005,11 @@ class _Composer extends StatelessWidget {
         ),
       ),
       suffixIconConstraints: const BoxConstraints(minWidth: 0, minHeight: 0),
-      contentPadding: const EdgeInsets.fromLTRB(
-        // The field is the capsule's leading edge now that the `[N]` button
-        // sits outside it, so it gets the full inner padding.
-        16,
+      contentPadding: EdgeInsets.fromLTRB(
+        onOpenTabs != null && session.hasTabs ? 6 : 16,
         // A point more above than below: Roboto's ascent outweighs its
         // descent, so equal padding draws the line visibly high against the
-        // send arrow.
+        // chip's count and the send arrow.
         11,
         0,
         9,
@@ -1047,9 +1017,10 @@ class _Composer extends StatelessWidget {
     ),
   );
 
-  /// Send: a disc inset in the capsule's trailing end, concentric with it —
-  /// filled accent once there is something to send, the field's quiet tint
-  /// otherwise. The whole 44pt end of the capsule is its hit target.
+  /// Send: a disc inset in the capsule's end, concentric with it like the
+  /// `[N]` chip at the other end — filled accent once there is something to
+  /// send, the chip's quiet tint otherwise. The whole 44pt end of the capsule
+  /// is its hit target.
   Widget _sendButton(Color accent, Color surface) => SizedBox.square(
     dimension: _composerRowHeight,
     child: Center(
