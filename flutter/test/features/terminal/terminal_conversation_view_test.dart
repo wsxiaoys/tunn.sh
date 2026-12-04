@@ -307,14 +307,16 @@ void main() {
 
     session.conversationStatus = _blocked;
     await poll();
-    expect(find.byKey(conversationComposerNoteKey), findsOneWidget);
-    expectFrozen('blocked');
+    expect(find.byKey(conversationBlockedBannerKey), findsOneWidget);
+    expect(find.byKey(conversationComposerKey), findsNothing);
+    expect(tabsButton, findsOneWidget);
 
     session.conversationStatus = const AgentStatus(
       state: AgentState.error,
       msg: 'Build failed',
     );
     await poll();
+    expect(find.byKey(conversationBlockedBannerKey), findsNothing);
     expectFrozen('error');
 
     session
@@ -813,36 +815,42 @@ void main() {
       await finish(tester, workspace);
     });
 
-    testWidgets('blocked: banner, send disabled, Open Terminal jumps back', (
+    testWidgets('blocked: bottom bar replaces composer, Open Terminal jumps back', (
       tester,
     ) async {
       final session = _ChatSession()
         ..harness = 'claude'
-        ..conversation = [_m1, _m2]
-        ..conversationStatus = _blocked;
+        ..conversation = [_m1, _m2];
       final (workspace, controller) = await pumpPage(tester, session);
       await openChat(tester);
 
-      expect(find.byKey(conversationBlockedBannerKey), findsOneWidget);
-      expect(
-        find.descendant(
-          of: find.byKey(conversationBlockedBannerKey),
-          matching: find.text('Allow git push?'),
-        ),
-        findsOneWidget,
-      );
-      expect(
-        find.text('Waiting in terminal — tap Open Terminal'),
-        findsOneWidget,
-      );
-
+      // Type a draft before the agent blocks; it should survive the blocked
+      // state and the terminal round trip.
       await tester.enterText(
         find.byKey(conversationComposerFieldKey),
         'keep me',
       );
       await tester.pump();
-      final send = tester.widget<IconButton>(find.byKey(conversationSendKey));
-      expect(send.onPressed, isNull);
+
+      session
+        ..conversationStatus = _blocked
+        ..stateStatus = _blocked;
+      await tester.pump(const Duration(seconds: 3));
+      await tester.pump();
+
+      final banner = find.byKey(conversationBlockedBannerKey);
+      expect(banner, findsOneWidget);
+      expect(find.byKey(conversationComposerKey), findsNothing);
+      expect(
+        find.descendant(of: banner, matching: find.text('Allow git push?')),
+        findsOneWidget,
+      );
+      // The blocked bar sits at the bottom, below the message list.
+      final lastMessage = tester.getRect(
+        find.byKey(conversationMessageKey('m2')),
+      );
+      final bannerRect = tester.getRect(banner);
+      expect(bannerRect.top, greaterThanOrEqualTo(lastMessage.bottom));
 
       await tester.tap(find.byKey(conversationOpenTerminalKey));
       await tester.pump();
@@ -850,7 +858,10 @@ void main() {
       expect(find.byKey(terminalConversationViewKey), findsNothing);
       expect(session.sent, isEmpty);
 
-      // The draft survives the round trip.
+      // Unblock and return to Chat: the draft survived the round trip.
+      session
+        ..conversationStatus = const AgentStatus(state: AgentState.idle)
+        ..stateStatus = const AgentStatus(state: AgentState.idle);
       await openChat(tester);
       expect(find.text('keep me'), findsOneWidget);
       await finish(tester, workspace);
@@ -1425,6 +1436,260 @@ void main() {
     });
   });
 
+  group('blocked approval flow', () {
+    testWidgets(
+      'bottom blocked bar keeps [N] reachable and opens terminal with blocked keypad without focus',
+      (tester) async {
+        final session = _ChatSession()
+          ..muxer = 'herdr'
+          ..tabs = const [
+            TerminalTab(
+              id: 'a',
+              title: 'claude',
+              active: true,
+              harness: 'claude',
+              status: _blocked,
+            ),
+            TerminalTab(id: 'b', title: 'shell'),
+          ]
+          ..conversation = [_m1, _m2]
+          ..conversationStatus = _blocked;
+        final (workspace, controller) = await pumpPage(tester, session);
+        await openChat(tester);
+
+        final banner = find.byKey(conversationBlockedBannerKey);
+        expect(banner, findsOneWidget);
+        expect(find.byKey(conversationComposerKey), findsNothing);
+        final tabsButton = find.descendant(
+          of: banner,
+          matching: find.byKey(terminalTabCountButtonKey),
+        );
+        expect(tabsButton, findsOneWidget);
+
+        await tester.tap(find.byKey(conversationOpenTerminalKey));
+        await tester.pump();
+        await tester.pump();
+
+        expect(controller.isChatView, isFalse);
+        expect(controller.returnToChatOnUnblock, isTrue);
+        // Input line was temporarily hidden so the 2-row blocked keypad is
+        // immediately visible, and the terminal was NOT focused.
+        expect(find.byKey(keyboardBarBlockedKeypadKey), findsOneWidget);
+        final surface = tester.widget<TerminalSurface>(
+          find.byType(TerminalSurface),
+        );
+        expect(surface.focusNode?.hasFocus, isFalse);
+        expect(surface.readOnly, isFalse);
+
+        await finish(tester, workspace);
+      },
+    );
+
+    testWidgets(
+      'auto-returns to Chat when agent unblocks in TermState and restores Input line',
+      (tester) async {
+        final session = _ChatSession()
+          ..harness = 'claude'
+          ..conversation = [_m1, _m2]
+          ..conversationStatus = _blocked
+          ..stateStatus = _blocked;
+        final (workspace, controller) = await pumpPage(tester, session);
+        await openChat(tester);
+
+        await tester.tap(find.byKey(conversationOpenTerminalKey));
+        await tester.pump();
+        expect(controller.isChatView, isFalse);
+        expect(controller.returnToChatOnUnblock, isTrue);
+        expect(find.byKey(keyboardBarBlockedKeypadKey), findsOneWidget);
+        expect(
+          tester.widget<TerminalSurface>(find.byType(TerminalSurface)).readOnly,
+          isFalse,
+        );
+
+        // Agent unblocks to working in TermState poll (even though the cached
+        // conversation snapshot still had _blocked).
+        session
+          ..stateStatus = const AgentStatus(state: AgentState.working)
+          ..conversationStatus = const AgentStatus(state: AgentState.working);
+        await tester.pump(const Duration(seconds: 3));
+        await tester.pump();
+
+        expect(controller.isChatView, isTrue);
+        expect(controller.returnToChatOnUnblock, isFalse);
+        expect(find.byKey(terminalConversationViewKey), findsOneWidget);
+        // Input line mode was restored when returning to Chat.
+        expect(
+          tester.widget<TerminalSurface>(find.byType(TerminalSurface)).readOnly,
+          isTrue,
+        );
+        await finish(tester, workspace);
+      },
+    );
+
+    testWidgets('tapping Show keyboard cancels auto-return to Chat', (
+      tester,
+    ) async {
+      final session = _ChatSession()
+        ..harness = 'claude'
+        ..conversation = [_m1]
+        ..conversationStatus = _blocked
+        ..stateStatus = _blocked;
+      final (workspace, controller) = await pumpPage(tester, session);
+      await openChat(tester);
+
+      await tester.tap(find.byKey(conversationOpenTerminalKey));
+      await tester.pump();
+      await tester.pump(const Duration(milliseconds: 200));
+      expect(controller.returnToChatOnUnblock, isTrue);
+      expect(find.byKey(keyboardBarShowKeyboardKey), findsOneWidget);
+
+      await tester.tap(find.byKey(keyboardBarShowKeyboardKey));
+      await tester.pump();
+      expect(controller.returnToChatOnUnblock, isFalse);
+
+      session.stateStatus = const AgentStatus(state: AgentState.working);
+      await tester.pump(const Duration(seconds: 3));
+      await tester.pump();
+      expect(controller.isChatView, isFalse);
+      await finish(tester, workspace);
+    });
+
+    testWidgets('tapping Standard keys cancels auto-return to Chat', (
+      tester,
+    ) async {
+      final session = _ChatSession()
+        ..harness = 'claude'
+        ..conversation = [_m1]
+        ..conversationStatus = _blocked
+        ..stateStatus = _blocked;
+      final (workspace, controller) = await pumpPage(tester, session);
+      await openChat(tester);
+
+      await tester.tap(find.byKey(conversationOpenTerminalKey));
+      await tester.pump();
+      expect(controller.returnToChatOnUnblock, isTrue);
+
+      await tester.tap(find.byKey(keyboardBarExitBlockedKey));
+      await tester.pump();
+      expect(controller.returnToChatOnUnblock, isFalse);
+
+      session.stateStatus = const AgentStatus(state: AgentState.idle);
+      await tester.pump(const Duration(seconds: 3));
+      await tester.pump();
+      expect(controller.isChatView, isFalse);
+      await finish(tester, workspace);
+    });
+
+    testWidgets(
+      'switching tabs or toggling header view cancels auto-return to Chat',
+      (tester) async {
+        final session = _ChatSession()
+          ..muxer = 'herdr'
+          ..tabs = const [
+            TerminalTab(
+              id: 'a',
+              title: 'claude',
+              active: true,
+              harness: 'claude',
+              status: _blocked,
+            ),
+            TerminalTab(id: 'b', title: 'shell'),
+          ]
+          ..conversation = [_m1]
+          ..conversationStatus = _blocked;
+        final (workspace, controller) = await pumpPage(tester, session);
+        await openChat(tester);
+
+        // Manual header toggle from Chat -> Terminal does not arm auto-return.
+        await tester.tap(find.byKey(terminalChatToggleKey));
+        await tester.pump();
+        expect(controller.isChatView, isFalse);
+        expect(controller.returnToChatOnUnblock, isFalse);
+
+        // Return to Chat and use Open Terminal to arm auto-return.
+        await openChat(tester);
+        await tester.tap(find.byKey(conversationOpenTerminalKey));
+        await tester.pump();
+        expect(controller.returnToChatOnUnblock, isTrue);
+
+        // Switching tabs cancels auto-return.
+        await controller.selectTab('b');
+        await tester.pump();
+        expect(controller.returnToChatOnUnblock, isFalse);
+
+        // Switch back to tab 'a', unblock, and verify no auto-return fires.
+        await controller.selectTab('a');
+        session.tabs = const [
+          TerminalTab(
+            id: 'a',
+            title: 'claude',
+            active: true,
+            harness: 'claude',
+            status: AgentStatus(state: AgentState.working),
+          ),
+          TerminalTab(id: 'b', title: 'shell'),
+        ];
+        await tester.pump(const Duration(seconds: 3));
+        await tester.pump();
+        expect(controller.isChatView, isFalse);
+        await finish(tester, workspace);
+      },
+    );
+
+    testWidgets('switching from Chat to Terminal scrolls terminal to bottom', (
+      tester,
+    ) async {
+      final session = _ChatSession()
+        ..harness = 'claude'
+        ..conversation = [_m1, _m2]
+        ..conversationStatus = _blocked
+        ..stateStatus = _blocked;
+      final (workspace, controller) = await pumpPage(tester, session);
+
+      // Write enough lines to create scrollback in the terminal.
+      for (var i = 0; i < 120; i++) {
+        controller.terminal.write('line $i\r\n');
+      }
+      await tester.pump();
+
+      final scrollController = tester
+          .widget<TerminalSurface>(find.byType(TerminalSurface))
+          .scrollController!;
+      expect(scrollController.hasClients, isTrue);
+      expect(scrollController.position.maxScrollExtent, greaterThan(0));
+
+      // Scroll up to the top of scrollback.
+      scrollController.jumpTo(0);
+      await tester.pump();
+      expect(scrollController.offset, 0);
+
+      // Open Chat, then jump back via Open Terminal: terminal jumps to bottom.
+      await openChat(tester);
+      await tester.tap(find.byKey(conversationOpenTerminalKey));
+      await tester.pump();
+      await tester.pump();
+      expect(
+        scrollController.offset,
+        scrollController.position.maxScrollExtent,
+      );
+
+      // Scroll up again, open Chat, then switch via header toggle: also jumps
+      // to bottom.
+      scrollController.jumpTo(0);
+      await tester.pump();
+      expect(scrollController.offset, 0);
+      await openChat(tester);
+      await tester.tap(find.byKey(terminalChatToggleKey));
+      await tester.pump();
+      await tester.pump();
+      expect(
+        scrollController.offset,
+        scrollController.position.maxScrollExtent,
+      );
+      await finish(tester, workspace);
+    });
+  });
+
   group('conversation cache', () {
     testWidgets('Chat → Terminal → Chat paints the cached messages at once', (
       tester,
@@ -1552,6 +1817,9 @@ class _ChatSession implements SshTerminalSession, SshSessionAux {
   String sessionId = 'sess-1';
   AgentStatus? conversationStatus = const AgentStatus(state: AgentState.idle);
 
+  /// Plain-shell agent status reported by [fetchState].
+  AgentStatus? stateStatus;
+
   /// When set, every send is refused with this reason.
   String? refuseSend;
 
@@ -1605,6 +1873,7 @@ class _ChatSession implements SshTerminalSession, SshSessionAux {
     stats: const NodeStats(cpu: 3, mem: 40, disk: 50),
     muxer: muxer,
     tabs: tabs,
+    status: muxer.isEmpty ? stateStatus : null,
     harness: muxer.isEmpty ? harness : '',
   );
 

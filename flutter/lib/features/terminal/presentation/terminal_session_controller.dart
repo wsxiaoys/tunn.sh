@@ -170,6 +170,8 @@ class TerminalSessionController extends ChangeNotifier {
 
   // ── Chat view ──
   bool _chatView = false;
+  bool _returnToChatOnUnblock = false;
+  String? _returnToChatTabId;
   // The tab the loaded conversation belongs to ('' for the plain shell).
   String _conversationTabId = '';
   ConversationSnapshot? _conversation;
@@ -275,6 +277,10 @@ class TerminalSessionController extends ChangeNotifier {
   /// Whether the Chat view is showing instead of the terminal.
   bool get isChatView => _chatView;
 
+  /// Whether the controller will automatically return to Chat view once the
+  /// blocked agent on the current tab unblocks.
+  bool get returnToChatOnUnblock => _returnToChatOnUnblock;
+
   /// Whether this session's opening view is still undecided, so the terminal
   /// shows the loading state (a spinner and the host) rather than a blank pane.
   bool get isOpeningViewPending => _openingViewPending;
@@ -314,10 +320,11 @@ class TerminalSessionController extends ChangeNotifier {
   /// The Chat composer's unsent text, kept across view switches.
   String chatDraft = '';
 
-  /// The agent's status for the Chat view: the conversation's own, else the
+  /// The agent's status for the Chat view: the conversation's own while Chat
+  /// is visible (conversation polling is paused in Terminal view), else the
   /// focused tab's (or the plain shell's) from the state poll.
   AgentStatus? get conversationStatus =>
-      _conversation?.status ??
+      (_chatView ? _conversation?.status : null) ??
       (hasTabs ? activeTab?.status : _agentStatus);
 
   /// Shows the Chat view for the focused tab's agent. A no-op without one.
@@ -325,6 +332,7 @@ class TerminalSessionController extends ChangeNotifier {
     if (_chatView || activeHarness.isEmpty) {
       return;
     }
+    cancelReturnToChat();
     _chatView = true;
     _switchConversation();
     _notifyStatus();
@@ -333,13 +341,29 @@ class TerminalSessionController extends ChangeNotifier {
   /// Returns to the terminal. The loaded conversation stays in the per-tab
   /// cache, so the next [openChatView] paints it at once and polls on from
   /// its cursor.
-  void closeChatView() {
+  ///
+  /// When [returnOnUnblock] is true and the agent is currently blocked, the
+  /// controller arms an automatic return to Chat view as soon as the state
+  /// poll sees the agent leave the blocked state on this tab.
+  void closeChatView({bool returnOnUnblock = false}) {
     if (!_chatView) {
       return;
+    }
+    if (returnOnUnblock && (conversationStatus?.isBlocked ?? false)) {
+      _returnToChatOnUnblock = true;
+      _returnToChatTabId = hasTabs ? (activeTab?.id ?? '') : '';
+    } else {
+      cancelReturnToChat();
     }
     _chatView = false;
     _switchConversation();
     _notifyStatus();
+  }
+
+  /// Cancels any pending automatic return to Chat view on unblock.
+  void cancelReturnToChat() {
+    _returnToChatOnUnblock = false;
+    _returnToChatTabId = null;
   }
 
   /// Arms the opening-view timeout, so a node that never answers a state poll
@@ -1263,6 +1287,7 @@ class TerminalSessionController extends ChangeNotifier {
     // A dropped session falls back to the terminal, where the disconnect
     // overlay and reconnect live.
     _chatView = false;
+    cancelReturnToChat();
     _clearConversations();
   }
 
@@ -1390,6 +1415,18 @@ class TerminalSessionController extends ChangeNotifier {
     // The first snapshot after a connect also settles the opening view: the
     // harness it carries is what the Chat-first decision reads.
     _resolveOpeningView();
+    if (!_chatView && _returnToChatOnUnblock) {
+      final currentTabId = hasTabs ? (activeTab?.id ?? '') : '';
+      if (currentTabId != _returnToChatTabId) {
+        cancelReturnToChat();
+      } else if (!(conversationStatus?.isBlocked ?? false)) {
+        cancelReturnToChat();
+        if (activeHarness.isNotEmpty) {
+          openChatView();
+          return;
+        }
+      }
+    }
     if (changed) {
       _syncConversationTarget();
       _notifyStatus();
@@ -1418,6 +1455,7 @@ class TerminalSessionController extends ChangeNotifier {
     if (!_canRunTabAction || isPendingTabId(id)) {
       return false;
     }
+    cancelReturnToChat();
     // Optimistically move the highlight so a swipe or tap feels instant; the
     // node's reply (or the next poll) is the source of truth.
     if (_tabs.any((tab) => tab.id == id)) {

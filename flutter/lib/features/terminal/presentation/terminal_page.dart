@@ -61,12 +61,17 @@ class TerminalPage extends StatefulWidget {
 
 class _TerminalPageState extends State<TerminalPage> {
   final _focusNode = FocusNode();
+  final ScrollController _terminalScrollController = ScrollController();
   TerminalSessionController? _focusedSession;
   // Input line mode (Web mobile's "Input line"): the soft keyboard stays hidden
   // while reading/scrolling, and a dedicated field composes lines. ON by default
   // so opening a terminal never pops the keyboard; the Compose key and the
   // header toggle switch to Direct keyboard mode.
   bool _inputLineMode = true;
+  // Set when jumping from Chat view into a blocked terminal temporarily hides
+  // Input line mode so the 2-row blocked keypad is immediately visible; once
+  // the session returns to Chat view, Input line mode is restored.
+  bool _restoreInputLineOnChatReturn = false;
   // The current UNSENT compose draft, preserved across close so closing the
   // input line cannot lose it.
   String _composeDraft = '';
@@ -91,6 +96,7 @@ class _TerminalPageState extends State<TerminalPage> {
     unawaited(WakelockPlus.disable());
     widget.themeController.removeListener(_syncDefaultView);
     widget.workspace.removeListener(_handleWorkspaceChanged);
+    _terminalScrollController.dispose();
     _focusNode.dispose();
     super.dispose();
   }
@@ -104,11 +110,25 @@ class _TerminalPageState extends State<TerminalPage> {
 
   void _handleWorkspaceChanged() {
     final active = widget.workspace.activeSession;
-    if (active == null || active == _focusedSession) return;
+    if (active == null) return;
+    if (active.isChatView && _restoreInputLineOnChatReturn) {
+      setState(() {
+        _inputLineMode = true;
+        _restoreInputLineOnChatReturn = false;
+      });
+    }
+    if (active == _focusedSession) return;
     _focusedSession = active;
     WidgetsBinding.instance.addPostFrameCallback((_) {
       if (mounted) _focusTerminalIfDirect();
     });
+  }
+
+  void _scrollTerminalToBottom() {
+    if (!mounted || !_terminalScrollController.hasClients) return;
+    _terminalScrollController.jumpTo(
+      _terminalScrollController.position.maxScrollExtent,
+    );
   }
 
   /// Focuses the terminal only in Direct keyboard mode; in Input line mode the
@@ -183,6 +203,8 @@ class _TerminalPageState extends State<TerminalPage> {
   /// deliberately does not focus the terminal, so the keyboard stays down until
   /// the user taps the terminal.
   void _handleKeyboardComposeToggle() {
+    _restoreInputLineOnChatReturn = false;
+    widget.workspace.activeSession?.cancelReturnToChat();
     if (_inputLineMode) {
       setState(() => _inputLineMode = false);
     } else {
@@ -279,16 +301,41 @@ class _TerminalPageState extends State<TerminalPage> {
   /// untouched by the switch.
   void _toggleChatView(TerminalSessionController session) {
     _dismissKeyboard();
-    session.toggleChatView();
-    if (!session.isChatView) {
+    if (session.isChatView) {
+      session.cancelReturnToChat();
+      _restoreInputLineOnChatReturn = false;
+      session.closeChatView();
       _focusTerminalIfDirect();
+      WidgetsBinding.instance.addPostFrameCallback(
+        (_) => _scrollTerminalToBottom(),
+      );
+    } else {
+      if (_restoreInputLineOnChatReturn) {
+        setState(() {
+          _inputLineMode = true;
+          _restoreInputLineOnChatReturn = false;
+        });
+      }
+      session.openChatView();
     }
   }
 
   void _openTerminalFromChat(TerminalSessionController session) {
     _dismissKeyboard();
-    session.closeChatView();
-    _focusTerminalIfDirect();
+    final blocked = session.conversationStatus?.isBlocked ?? false;
+    if (blocked && _inputLineMode) {
+      setState(() {
+        _inputLineMode = false;
+        _restoreInputLineOnChatReturn = true;
+      });
+    }
+    session.closeChatView(returnOnUnblock: blocked);
+    if (!blocked) {
+      _focusTerminalIfDirect();
+    }
+    WidgetsBinding.instance.addPostFrameCallback(
+      (_) => _scrollTerminalToBottom(),
+    );
   }
 
   Future<void> _openFilesPanel(TerminalSessionController session) async {
@@ -341,6 +388,7 @@ class _TerminalPageState extends State<TerminalPage> {
                 terminalMouseInput:
                     widget.themeController.terminalMouseInput,
                 focusNode: _focusNode,
+                scrollController: _terminalScrollController,
                 readOnly: _inputLineMode,
                 onTapTerminal: _inputLineMode
                     ? _dismissKeyboard

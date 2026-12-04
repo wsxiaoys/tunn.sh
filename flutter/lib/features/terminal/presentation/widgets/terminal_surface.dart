@@ -14,6 +14,7 @@ class TerminalSurface extends StatefulWidget {
     required this.onFontSizeChanged,
     required this.terminalMouseInput,
     required this.focusNode,
+    this.scrollController,
     this.readOnly = false,
     this.onTapTerminal,
     this.onTapUrl,
@@ -28,6 +29,7 @@ class TerminalSurface extends StatefulWidget {
   final ValueChanged<double> onFontSizeChanged;
   final bool terminalMouseInput;
   final FocusNode? focusNode;
+  final ScrollController? scrollController;
 
   /// Input line mode: the terminal takes no soft-keyboard input, so a tap or
   /// scroll never pops the keyboard up.
@@ -167,8 +169,12 @@ class _TerminalSurfaceState extends State<TerminalSurface> {
         child: TerminalView(
               widget.session.terminal,
               controller: _terminalController,
+              scrollController: widget.scrollController,
               focusNode: widget.focusNode,
-              autofocus: !widget.readOnly && widget.focusNode != null,
+              autofocus:
+                  !widget.readOnly &&
+                  widget.focusNode != null &&
+                  !(widget.session.conversationStatus?.isBlocked ?? false),
               readOnly: widget.readOnly,
               onTapUp:
                   (widget.onTapTerminal == null && widget.onTapUrl == null)
