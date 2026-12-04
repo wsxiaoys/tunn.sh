@@ -571,15 +571,11 @@ void main() {
       );
       expect(find.text('AGENTS'), findsNothing);
       expect(find.text('idle-shell'), findsNothing);
-      expect(
-        find.byKey(const ValueKey('node-agent-summary:laptop')),
-        findsNothing,
-      );
     });
 
     testWidgets(
-      'orders active agents blocked -> error -> done -> working and shows '
-      'per-node summary badges',
+      'orders active agents blocked -> error -> done -> working without '
+      'duplicating agent pills on node cards',
       (tester) async {
         tester.view.physicalSize = const Size(800, 1400);
         tester.view.devicePixelRatio = 1.0;
@@ -663,21 +659,8 @@ void main() {
         // Blocked row identifies kind ('Needs permission').
         expect(find.text('Needs permission'), findsOneWidget);
 
-        // Per-node summary badges skip zero counts.
-        expect(
-          find.descendant(
-            of: find.byKey(const ValueKey('node-agent-summary:laptop')),
-            matching: find.text('1 blocked · 1 error'),
-          ),
-          findsOneWidget,
-        );
-        expect(
-          find.descendant(
-            of: find.byKey(const ValueKey('node-agent-summary:gpu')),
-            matching: find.text('1 done · 1 working'),
-          ),
-          findsOneWidget,
-        );
+        // Agent status pills live only on the Agents rows, not on node cards.
+        expect(find.byType(TunnStatusPill), findsNWidgets(4));
       },
     );
 
@@ -778,8 +761,7 @@ void main() {
     );
 
     testWidgets(
-      'caps four-state node summary pill to top two states plus remainder '
-      'without overflow at 320pt',
+      'renders active agent rows and node cards without overflow at 320pt',
       (tester) async {
         tester.view.physicalSize = const Size(320, 800);
         tester.view.devicePixelRatio = 1.0;
@@ -827,13 +809,7 @@ void main() {
         await tester.pumpAndSettle();
 
         expect(tester.takeException(), isNull);
-        expect(
-          find.descendant(
-            of: find.byKey(const ValueKey('node-agent-summary:laptop')),
-            matching: find.text('1 blocked · 1 error +2'),
-          ),
-          findsOneWidget,
-        );
+        expect(find.byType(TunnStatusPill), findsNWidgets(4));
       },
     );
   });

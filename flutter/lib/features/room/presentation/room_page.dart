@@ -125,7 +125,6 @@ class RoomPage extends StatelessWidget {
     final session = _sessionFor(controller, node);
     return _NodeCard(
       node: node,
-      palette: palette,
       sessionLive: session != null,
       onOpenTerminal: () => onOpenTerminal(node),
       onEndSession: session == null
@@ -395,14 +394,12 @@ class _BrowserEntry extends StatelessWidget {
 class _NodeCard extends StatelessWidget {
   const _NodeCard({
     required this.node,
-    required this.palette,
     required this.sessionLive,
     required this.onOpenTerminal,
     this.onEndSession,
   });
 
   final RoomNode node;
-  final AppPalette palette;
 
   /// Whether the workspace holds an open session for this node: the card shows
   /// a session badge and long-press offers to end it.
@@ -441,11 +438,6 @@ class _NodeCard extends StatelessWidget {
   @override
   Widget build(BuildContext context) {
     final online = node.online;
-    final brightness = Theme.of(context).brightness;
-    final agentSummary = _nodeAgentSummary(node);
-    final badgeColor = agentSummary == null
-        ? null
-        : agentStatusColor(agentSummary.state, palette, brightness);
     return Opacity(
       opacity: online ? 1.0 : 0.55,
       child: TunnListRow(
@@ -468,16 +460,6 @@ class _NodeCard extends StatelessWidget {
           if (sessionLive) 'session live — long-press to end',
         ].join(' · '),
         subtitleMaxLines: 2,
-        accessory: agentSummary != null && badgeColor != null
-            ? _fittedAccessory(
-                context,
-                TunnStatusPill(
-                  key: ValueKey('node-agent-summary:${node.name}'),
-                  label: agentSummary.label,
-                  color: badgeColor,
-                ),
-              )
-            : null,
         // A tappable node reads as a disclosure row, matching the Browser
         // entry above; an offline node opens nothing, so it gets no chevron.
         trailing: [
@@ -537,47 +519,6 @@ List<_ActiveAgentEntry> _activeAgents(RoomInfo room) {
     return a.agent.since.compareTo(b.agent.since);
   });
   return entries;
-}
-
-/// Compact per-node agent summary capped to the two most urgent non-idle states
-/// with a `+N` remainder for any additional active agents. `AgentState.idle`
-/// agents are omitted. Returns both the label and the most urgent shown state
-/// so the pill's colour matches what is displayed.
-({String label, AgentState state})? _nodeAgentSummary(RoomNode node) {
-  var blocked = 0;
-  var error = 0;
-  var done = 0;
-  var working = 0;
-  for (final agent in node.agents) {
-    switch (agent.state) {
-      case AgentState.blocked:
-        blocked += 1;
-      case AgentState.error:
-        error += 1;
-      case AgentState.done:
-        done += 1;
-      case AgentState.working:
-        working += 1;
-      case AgentState.idle:
-        break;
-    }
-  }
-  final entries = <(AgentState, String, int)>[
-    if (blocked > 0) (AgentState.blocked, '$blocked blocked', blocked),
-    if (error > 0) (AgentState.error, '$error error', error),
-    if (done > 0) (AgentState.done, '$done done', done),
-    if (working > 0) (AgentState.working, '$working working', working),
-  ];
-  if (entries.isEmpty) return null;
-  final shown = entries.take(2).toList();
-  final remainder = entries
-      .skip(2)
-      .fold<int>(0, (sum, entry) => sum + entry.$3);
-  final label = shown.map((entry) => entry.$2).join(' · ');
-  return (
-    label: remainder > 0 ? '$label +$remainder' : label,
-    state: shown.first.$1,
-  );
 }
 
 class _AgentRow extends StatelessWidget {
