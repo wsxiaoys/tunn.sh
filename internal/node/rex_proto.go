@@ -14,6 +14,7 @@ import (
 	"net/url"
 	"os"
 	"path/filepath"
+	"runtime"
 	"strconv"
 	"strings"
 	"sync"
@@ -42,9 +43,8 @@ const (
 	rexRPCTimeout     = 10 * time.Second
 	rexDataTimeout    = 8 * time.Second
 	rexDetachTimeout  = 2 * time.Second
-	rexClientName     = "tunn.sh"
-	rexClientVersion  = "0.1"
-	rexClientPlatform = "linux"
+	rexClientName    = "tunn.sh"
+	rexClientVersion = "0.1"
 
 	// rexAttachNotice is emitted once at the start of an interactive rex attach
 	// (via rexStream.AttachNotice / protoNoticer) because GHOSTSNP snapshots are
@@ -81,7 +81,6 @@ func rexSocketPath() (string, error) {
 	} else if home := envLookup("HOME"); home != "" {
 		candidates = append(candidates, filepath.Join(home, ".local", "state", "rex", "server.sock"))
 	}
-	candidates = append(candidates, "/tmp/hermes-runtime/rex/server.sock")
 
 	for _, p := range candidates {
 		if info, err := os.Stat(p); err == nil && info.Mode()&os.ModeSocket != 0 {
@@ -156,14 +155,15 @@ func envLookup(key string) string {
 // rexDialWS opens a WebSocket over the local rex Unix socket and verifies the
 // negotiated subprotocol.
 func rexDialWS(ctx context.Context, sockPath, route, subprotocol string) (*websocket.Conn, error) {
-	httpClient := &http.Client{
-		Transport: &http.Transport{
-			DialContext: func(dialCtx context.Context, _, _ string) (net.Conn, error) {
-				var d net.Dialer
-				return d.DialContext(dialCtx, "unix", sockPath)
-			},
+	transport := &http.Transport{
+		DisableKeepAlives: true,
+		DialContext: func(dialCtx context.Context, _, _ string) (net.Conn, error) {
+			var d net.Dialer
+			return d.DialContext(dialCtx, "unix", sockPath)
 		},
 	}
+	defer transport.CloseIdleConnections()
+	httpClient := &http.Client{Transport: transport}
 	conn, _, err := websocket.Dial(ctx, "ws://localhost"+route, &websocket.DialOptions{
 		HTTPClient:   httpClient,
 		Subprotocols: []string{subprotocol},
@@ -210,7 +210,7 @@ func rexEncodeControlHello(version string) ([]byte, error) {
 			Kind:     "cli",
 			Name:     rexClientName,
 			Version:  version,
-			Platform: rexClientPlatform,
+			Platform: runtime.GOOS,
 		},
 	})
 }

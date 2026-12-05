@@ -84,7 +84,7 @@ func (herdrMuxer) SelectTab(ctx context.Context, q muxQuery, id string) (string,
 	// The client sends a unit id (a pane's pane_id or terminal_id). herdr's
 	// CLI focuses a tab, so the unit's owning tab is resolved first; a bare
 	// tab id is used as is. Remember the pick when id names a real pane unit.
-	unitTab := herdrUnitTab(ctx, id)
+	unitTab, paneID := herdrLookupUnit(herdrPanes(ctx), id)
 	tab := unitTab
 	if tab == "" {
 		tab = id
@@ -96,8 +96,8 @@ func (herdrMuxer) SelectTab(ctx context.Context, q muxQuery, id string) (string,
 	// client picks a unit — one pane. Walk the focused tab's pane focus to the
 	// picked one, or a pick inside the tab herdr already has focused would
 	// leave the client rendering that tab's old pane.
-	if pane := herdrUnitPaneID(ctx, id); pane != "" {
-		herdrFocusPane(ctx, pane)
+	if paneID != "" {
+		herdrFocusPane(ctx, paneID)
 	}
 	if unitTab != "" {
 		return id, nil
@@ -122,7 +122,7 @@ func (herdrMuxer) CloseTab(ctx context.Context, q muxQuery, id string) (string, 
 	var err error
 	// A unit id names a pane: herdr closes the tab itself when its last pane
 	// goes. A bare tab id falls back to the tab-close verb.
-	if pane := herdrUnitPaneID(ctx, id); pane != "" {
+	if _, pane := herdrLookupUnit(herdrPanes(ctx), id); pane != "" {
 		err = runMuxer(ctx, "herdr", "pane", "close", pane)
 	} else {
 		err = runMuxer(ctx, "herdr", "tab", "close", id)
@@ -867,22 +867,13 @@ func herdrUnitID(p rawPaneStatus) string {
 	return firstNonEmpty(p.PaneID, p.TerminalID)
 }
 
-// herdrUnitTab is the tab a unit belongs to, "" when the unit is unknown.
-func herdrUnitTab(ctx context.Context, unit string) string {
-	for _, p := range herdrPanes(ctx) {
+// herdrLookupUnit resolves unit against an already-fetched pane list, returning
+// its owning tab id and pane id (both "" when unknown).
+func herdrLookupUnit(panes []rawPaneStatus, unit string) (tabID, paneID string) {
+	for _, p := range panes {
 		if herdrUnitID(p) == unit {
-			return p.TabID
+			return p.TabID, p.PaneID
 		}
 	}
-	return ""
-}
-
-// herdrUnitPaneID is the herdr pane id a unit names, "" when unknown.
-func herdrUnitPaneID(ctx context.Context, unit string) string {
-	for _, p := range herdrPanes(ctx) {
-		if herdrUnitID(p) == unit {
-			return p.PaneID
-		}
-	}
-	return ""
+	return "", ""
 }

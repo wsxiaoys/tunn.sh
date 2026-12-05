@@ -7,8 +7,6 @@ package node
 
 import (
 	"context"
-	"crypto/sha256"
-	"encoding/hex"
 	"errors"
 	"fmt"
 	"io"
@@ -25,10 +23,10 @@ import (
 
 	"github.com/hashicorp/yamux"
 
-	"tunn.sh/internal/env"
 	"tunn.sh/internal/netmon"
 	"tunn.sh/internal/netwin"
 	"tunn.sh/internal/proto"
+	"tunn.sh/internal/selfupdate"
 	"tunn.sh/internal/stun"
 )
 
@@ -130,6 +128,7 @@ func Run(ctx context.Context, cfg Config) error {
 		return fmt.Errorf("host key: %w", err)
 	}
 	srv := newInnerServer(hostKey, cfg.Shell)
+	srv.ctx = ctx
 	srv.log = cfg.Log
 	srv.status = status
 
@@ -656,7 +655,7 @@ var selfBuild = sync.OnceValue(func() string {
 	if err != nil {
 		return ""
 	}
-	sum, err := fileSHA256(exe)
+	sum, err := selfupdate.FileSHA256(exe)
 	if err != nil {
 		return ""
 	}
@@ -676,23 +675,7 @@ var execSelf = syscall.Exec
 // disables self-upgrade entirely. Mirrors internal/dial.sync's eligibility
 // check so both ends agree on who may replace the cached client.
 func eligible(cache string) bool {
-	if !env.Bool("TUNN_SYNC", true) {
-		return false
-	}
-	exe, err := execPath()
-	if err != nil {
-		return false
-	}
-	exe, err = filepath.EvalSymlinks(exe)
-	if err != nil {
-		return false
-	}
-	bin := filepath.Join(cache, "tunn")
-	fi, err := os.Lstat(bin)
-	if err != nil || fi.Mode()&os.ModeSymlink != 0 {
-		return false
-	}
-	return exe == bin
+	return selfupdate.Eligible(cache, execPath)
 }
 
 // upgradeAvailable reports whether this process should replace itself with the
@@ -784,7 +767,7 @@ func (s *innerServer) upgradeOnWelcome(cfg Config, build string) {
 		return
 	}
 	s.logf("the server serves a newer client (%s…); upgrading", sumPrefix(build))
-	err := upgrade(cfg, build, func() bool { return !s.idle() })
+	err := upgrade(s.upgradeCtx(), cfg, build, func() bool { return !s.idle() })
 	s.mu.Lock()
 	s.upgrading = false
 	s.mu.Unlock()
@@ -881,7 +864,7 @@ var errUpgradeAborted = errors.New("upgrade aborted: node became busy")
 // returns; any return is a failure to replace, and the node keeps running on the
 // old build until its next connect.
 func selfUpgrade(cfg Config, build string) error {
-	return upgrade(cfg, build, nil)
+	return upgrade(context.Background(), cfg, build, nil)
 }
 
 // upgrade downloads the client the server serves, verifies and atomically
@@ -891,8 +874,11 @@ func selfUpgrade(cfg Config, build string) error {
 // errUpgradeAborted instead of replacing the process image, so a session that
 // opened during the download is not dropped. The download is not repeated — only
 // the re-exec is skipped.
-func upgrade(cfg Config, build string, abort func() bool) error {
-	if err := downloadClient(context.Background(), cfg, build); err != nil {
+func upgrade(ctx context.Context, cfg Config, build string, abort func() bool) error {
+	if ctx == nil {
+		ctx = context.Background()
+	}
+	if err := downloadClient(ctx, cfg, build); err != nil {
 		return err
 	}
 	if abort != nil && abort() {
@@ -908,57 +894,18 @@ func upgrade(cfg Config, build string, abort func() bool) error {
 	return execSelf(filepath.Join(cfg.CacheDir, "tunn"), os.Args, os.Environ())
 }
 
-// preflightTimeout bounds the `tmp version` smoke check.
-const preflightTimeout = 5 * time.Second
-
 // preflightCheck runs the freshly downloaded binary with `version` and requires
-// a zero exit within preflightTimeout, so a corrupt or foreign binary never
-// replaces a working $cache/tunn. A seam for tests.
-var preflightCheck = func(ctx context.Context, path string) error {
-	cctx, cancel := context.WithTimeout(ctx, preflightTimeout)
-	defer cancel()
-	cmd := exec.CommandContext(cctx, path, "version")
-	cmd.Stdout, cmd.Stderr = io.Discard, io.Discard
-	if err := cmd.Run(); err != nil {
-		return fmt.Errorf("pre-flight check failed: %w", err)
-	}
-	return nil
-}
+// a zero exit within selfupdate.PreflightTimeout, so a corrupt or foreign
+// binary never replaces a working $cache/tunn. A seam for tests.
+var preflightCheck = selfupdate.Preflight
 
 // renameFile is os.Rename, a seam so tests can inject rename errors.
 var renameFile = os.Rename
 
-// replaceClientFile atomically renames src over dst. On macOS, renaming over
-// the running client binary can fail with EPERM (and on some systems
-// EBUSY/ETXTBSY); in that case it moves dst aside, renames src into place and
-// drops the moved-aside file. src is already fully written, checksum-verified,
-// chmod'd and pre-flight checked, so a half-written dst is never observable.
-// dst always ends up holding a complete binary: if the retry rename fails the
-// old file is restored, so the node never loses its only client. Any other
-// error is returned unchanged without touching dst.
+// replaceClientFile atomically renames src over dst, delegating to
+// selfupdate.ReplaceFileWith so tests can inject renameFile errors.
 func replaceClientFile(src, dst string) error {
-	err := renameFile(src, dst)
-	if err == nil {
-		return nil
-	}
-	if !errors.Is(err, syscall.EPERM) && !errors.Is(err, syscall.EBUSY) && !errors.Is(err, syscall.ETXTBSY) {
-		return err
-	}
-	// Move the existing binary aside, install the new one, then drop the old.
-	// If the move-aside fails (e.g. dst does not exist) there is nothing to
-	// restore, so surface the original rename error.
-	bak := dst + ".old"
-	if rerr := renameFile(dst, bak); rerr != nil {
-		return err
-	}
-	if rerr := renameFile(src, dst); rerr != nil {
-		if restoreErr := renameFile(bak, dst); restoreErr != nil {
-			return fmt.Errorf("%w (restoring old client failed: %v)", err, restoreErr)
-		}
-		return err
-	}
-	os.Remove(bak)
-	return nil
+	return selfupdate.ReplaceFileWith(src, dst, renameFile)
 }
 
 // downloadSelf fetches `ssh <server> download <platform>` into a unique temp
@@ -968,67 +915,19 @@ func replaceClientFile(src, dst string) error {
 // untouched.
 func downloadSelf(ctx context.Context, cfg Config, want string) error {
 	host, port := splitServer(cfg.Server)
-	args := append([]string(nil), cfg.SSH[1:]...)
-	args = append(args, "-T", "-o", "ConnectTimeout=10", "-o", "BatchMode=yes")
+	cmd := append([]string(nil), cfg.SSH...)
+	cmd = append(cmd, "-T", "-o", "ConnectTimeout=10", "-o", "BatchMode=yes")
 	if port != "" {
-		args = append(args, "-p", port)
+		cmd = append(cmd, "-p", port)
 	}
-	args = append(args, host, "download", runtime.GOOS+"/"+runtime.GOARCH)
-	cmd := exec.CommandContext(ctx, cfg.SSH[0], args...)
-	f, err := os.CreateTemp(cfg.CacheDir, "tunn.dl.*")
-	if err != nil {
-		return err
-	}
-	tmp := f.Name()
-	var stderr strings.Builder
-	cmd.Stdout, cmd.Stderr = f, &stderr
-	runErr := cmd.Run()
-	if cerr := f.Close(); runErr == nil {
-		runErr = cerr
-	}
-	if runErr != nil {
-		os.Remove(tmp)
-		if msg := strings.TrimSpace(stderr.String()); msg != "" {
-			return fmt.Errorf("%v: %s", runErr, msg)
-		}
-		return runErr
-	}
-	got, err := fileSHA256(tmp)
-	if err != nil {
-		os.Remove(tmp)
-		return err
-	}
-	if got != want {
-		os.Remove(tmp)
-		return errors.New("checksum mismatch for tunn client")
-	}
-	if err := os.Chmod(tmp, 0o755); err != nil {
-		os.Remove(tmp)
-		return err
-	}
-	if err := preflightCheck(ctx, tmp); err != nil {
-		os.Remove(tmp)
-		return err
-	}
-	if err := replaceClientFile(tmp, filepath.Join(cfg.CacheDir, "tunn")); err != nil {
-		os.Remove(tmp)
-		return err
-	}
-	return nil
-}
-
-// fileSHA256 is the hex sha256 of the file at path.
-func fileSHA256(path string) (string, error) {
-	f, err := os.Open(path)
-	if err != nil {
-		return "", err
-	}
-	defer f.Close()
-	h := sha256.New()
-	if _, err := io.Copy(h, f); err != nil {
-		return "", err
-	}
-	return hex.EncodeToString(h.Sum(nil)), nil
+	cmd = append(cmd, host, "download", runtime.GOOS+"/"+runtime.GOARCH)
+	return selfupdate.Download(ctx, selfupdate.DownloadConfig{
+		Command:   cmd,
+		CacheDir:  cfg.CacheDir,
+		WantSHA:   want,
+		Preflight: preflightCheck,
+		Replace:   replaceClientFile,
+	})
 }
 
 // advertisedStreams is the stream-kind set a node puts in its hello: the base

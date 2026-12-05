@@ -98,3 +98,29 @@ func TestHerdrPickDropsWhenHerdrMovesTabs(t *testing.T) {
 		t.Error(fmt.Sprintf("a pane nobody listed: got %q, want empty", got))
 	}
 }
+
+// TestHerdrSelectTabListsPanesOnce verifies SelectTab resolves both tab and pane
+// from a single `herdr pane list` invocation rather than spawning it twice.
+func TestHerdrSelectTabListsPanesOnce(t *testing.T) {
+	var paneListCalls int
+	withRun(t, func(_ context.Context, name string, args ...string) ([]byte, error) {
+		if name != "herdr" {
+			return nil, errors.New("unexpected " + name)
+		}
+		if len(args) >= 2 && args[0] == "pane" && args[1] == "list" {
+			paneListCalls++
+			return []byte(herdrSelectPanes), nil
+		}
+		return []byte(`{"result":{}}`), nil
+	})
+	picked, err := (herdrMuxer{}).SelectTab(context.Background(), muxQuery{}, "w1F:pB")
+	if err != nil {
+		t.Fatalf("SelectTab: %v", err)
+	}
+	if picked != "w1F:pB" {
+		t.Errorf("picked = %q, want w1F:pB", picked)
+	}
+	if paneListCalls != 1 {
+		t.Errorf("herdr pane list calls = %d, want 1", paneListCalls)
+	}
+}

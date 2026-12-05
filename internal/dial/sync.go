@@ -10,10 +10,7 @@ package dial
 import (
 	"bytes"
 	"context"
-	"crypto/sha256"
-	"encoding/hex"
 	"encoding/json"
-	"errors"
 	"fmt"
 	"io"
 	"os"
@@ -26,6 +23,7 @@ import (
 	"time"
 
 	"tunn.sh/internal/env"
+	"tunn.sh/internal/selfupdate"
 	"tunn.sh/internal/skill"
 )
 
@@ -122,7 +120,7 @@ func RunSync(ctx context.Context, cfg SyncConfig) error {
 	bin := filepath.Join(dir, "tunn")
 	replaced := false
 	if resp.Build != "" && eligible(dir) {
-		if cur, _ := fileSHA256(bin); cur != resp.Build {
+		if cur, _ := selfupdate.FileSHA256(bin); cur != resp.Build {
 			if err := downloadBinary(ctx, sshCmd, cfg.Relay, platform, dir, resp.Build); err != nil {
 				return fail(fmt.Errorf("sync: binary: %w", err))
 			}
@@ -234,23 +232,7 @@ func tryLock(path string) (func(), bool) {
 // at <cache>/tunn: the resolved executable path equals it and the entry is not
 // a symlink. TUNN_SYNC=false disables sync entirely.
 func eligible(cache string) bool {
-	if !env.Bool("TUNN_SYNC", true) {
-		return false
-	}
-	exe, err := execPath()
-	if err != nil {
-		return false
-	}
-	exe, err = filepath.EvalSymlinks(exe)
-	if err != nil {
-		return false
-	}
-	bin := filepath.Join(cache, "tunn")
-	fi, err := os.Lstat(bin)
-	if err != nil || fi.Mode()&os.ModeSymlink != 0 {
-		return false
-	}
-	return exe == bin
+	return selfupdate.Eligible(cache, execPath)
 }
 
 // syncBaseArgs matches the dial agent's ControlMaster options so the sync ssh
@@ -286,68 +268,27 @@ func runSSH(ctx context.Context, sshCmd, args []string) ([]byte, error) {
 	return stdout.Bytes(), nil
 }
 
-// preflightTimeout bounds the `tmp version` smoke check.
-const preflightTimeout = 5 * time.Second
-
 // preflightCheck runs the freshly downloaded binary with `version` and requires
-// a zero exit within preflightTimeout, so a corrupt or foreign binary never
-// replaces a working $cache/tunn. A seam for tests.
-var preflightCheck = func(ctx context.Context, path string) error {
-	cctx, cancel := context.WithTimeout(ctx, preflightTimeout)
-	defer cancel()
-	cmd := exec.CommandContext(cctx, path, "version")
-	cmd.Stdout, cmd.Stderr = io.Discard, io.Discard
-	if err := cmd.Run(); err != nil {
-		return fmt.Errorf("pre-flight check failed: %w", err)
-	}
-	return nil
-}
+// a zero exit within selfupdate.PreflightTimeout, so a corrupt or foreign
+// binary never replaces a working $cache/tunn. A seam for tests.
+var preflightCheck = selfupdate.Preflight
 
 // downloadBinary fetches `ssh [baseArgs] <host> download <platform>` into a
 // unique temp file in dir, verifies its sha256 equals want, chmods it 0755, runs
-// the `tmp version` pre-flight check, and only then renames it over <dir>/tunn.
+// the `tmp version` pre-flight check, and only then replaces <dir>/tunn.
 // On any failure it removes the temp file and leaves the existing binary
 // untouched.
 func downloadBinary(ctx context.Context, sshCmd []string, relay, platform, dir, want string) error {
 	host, _ := splitRelay(relay)
-	args := append(syncBaseArgs(relay), host, "download", platform)
-	cmd := exec.CommandContext(ctx, sshCmd[0], append(append([]string(nil), sshCmd[1:]...), args...)...)
-	f, err := os.CreateTemp(dir, "tunn.dl.*")
-	if err != nil {
-		return err
-	}
-	tmp := f.Name()
-	var stderr bytes.Buffer
-	cmd.Stdout, cmd.Stderr = f, &stderr
-	runErr := cmd.Run()
-	if cerr := f.Close(); runErr == nil {
-		runErr = cerr
-	}
-	if runErr != nil {
-		os.Remove(tmp)
-		if msg := strings.TrimSpace(stderr.String()); msg != "" {
-			return fmt.Errorf("%v: %s", runErr, msg)
-		}
-		return runErr
-	}
-	got, err := fileSHA256(tmp)
-	if err != nil {
-		os.Remove(tmp)
-		return err
-	}
-	if got != want {
-		os.Remove(tmp)
-		return errors.New("checksum mismatch for tunn client")
-	}
-	if err := os.Chmod(tmp, 0o755); err != nil {
-		os.Remove(tmp)
-		return err
-	}
-	if err := preflightCheck(ctx, tmp); err != nil {
-		os.Remove(tmp)
-		return err
-	}
-	return os.Rename(tmp, filepath.Join(dir, "tunn"))
+	cmd := append([]string(nil), sshCmd...)
+	cmd = append(cmd, syncBaseArgs(relay)...)
+	cmd = append(cmd, host, "download", platform)
+	return selfupdate.Download(ctx, selfupdate.DownloadConfig{
+		Command:   cmd,
+		CacheDir:  dir,
+		WantSHA:   want,
+		Preflight: preflightCheck,
+	})
 }
 
 // runRefresh execs bin's `_refresh-ssh-config --relay <relay>` to rewrite the
@@ -357,18 +298,4 @@ func runRefresh(ctx context.Context, bin, relay string) error {
 	cmd.Stdout = io.Discard
 	cmd.Stderr = io.Discard
 	return cmd.Run()
-}
-
-// fileSHA256 is the hex sha256 of the file at path, or "" when unreadable.
-func fileSHA256(path string) (string, error) {
-	f, err := os.Open(path)
-	if err != nil {
-		return "", err
-	}
-	defer f.Close()
-	h := sha256.New()
-	if _, err := io.Copy(h, f); err != nil {
-		return "", err
-	}
-	return hex.EncodeToString(h.Sum(nil)), nil
 }
