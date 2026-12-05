@@ -1,4 +1,5 @@
 import 'dart:async';
+import 'dart:convert';
 import 'dart:ffi';
 import 'dart:isolate';
 
@@ -7,6 +8,7 @@ import 'package:conduit/core/theme/theme_controller.dart';
 import 'package:conduit/features/app_lock/presentation/app_lock_controller.dart';
 import 'package:conduit/features/browser/data/browser_storage_repository.dart';
 import 'package:conduit/features/room/data/native_room_watch.dart';
+import 'package:conduit/features/room/domain/room_agents_codec.dart';
 import 'package:conduit/features/room/domain/room_identity.dart';
 import 'package:conduit/features/room/domain/room_info.dart';
 import 'package:conduit/features/room/domain/room_target.dart';
@@ -23,8 +25,64 @@ import 'package:conduit/features/terminal/presentation/terminal_page.dart';
 import 'package:conduit/features/terminal/presentation/terminal_workspace_controller.dart';
 import 'package:flutter/material.dart';
 import 'package:flutter_test/flutter_test.dart';
+import 'package:pinenacl/ed25519.dart' as ed;
+import 'package:pinenacl/x25519.dart';
 
 import '../../support/test_doubles.dart';
+
+String _sealedWatchLine({
+  required String roomId,
+  required String self,
+  required String nodeName,
+  required RoomIdentity recipient,
+  required List<Map<String, Object?>> agents,
+}) {
+  final hostSigning = ed.SigningKey.fromSeed(
+    Uint8List.fromList(List<int>.generate(32, (i) => i)),
+  );
+  final hostPub = Uint8List.fromList(hostSigning.verifyKey.asTypedList);
+  final keyTypeBytes = ascii.encode('ssh-ed25519');
+  final wire = Uint8List(4 + keyTypeBytes.length + 4 + hostPub.length);
+  final view = ByteData.sublistView(wire);
+  view.setUint32(0, keyTypeBytes.length);
+  wire.setRange(4, 4 + keyTypeBytes.length, keyTypeBytes);
+  view.setUint32(4 + keyTypeBytes.length, hostPub.length);
+  wire.setRange(4 + keyTypeBytes.length + 4, wire.length, hostPub);
+  final hostKeyLine = 'ssh-ed25519 ${base64Encode(wire)}';
+
+  final recipientSeed = identitySeed32(recipient)!;
+  final recipientX = PrivateKey.fromSeed(recipientSeed);
+  final dek = Uint8List.fromList(List<int>.generate(32, (i) => i + 1));
+  final sealedDek = SealedBox(recipientX.publicKey).encrypt(dek);
+  final plaintext = jsonEncode({'agents': agents});
+  final ct = base64Encode(
+    SecretBox(
+      dek,
+    ).encrypt(Uint8List.fromList(utf8.encode(plaintext))).asTypedList,
+  );
+  final sig = base64Encode(
+    hostSigning
+        .sign(Uint8List.fromList(utf8.encode('$roomId:$ct')))
+        .signature
+        .asTypedList,
+  );
+  return jsonEncode({
+    'room': roomId,
+    'self': self,
+    'nodes': [
+      {
+        'name': nodeName,
+        'online': true,
+        'host_key': hostKeyLine,
+        'blob': {
+          'ct': ct,
+          'sig': sig,
+          'keys': {recipient.fingerprintSha256: base64Encode(sealedDek)},
+        },
+      },
+    ],
+  });
+}
 
 class _FakeWatchHandle implements RoomWatchHandle {
   final StreamController<String> controller = StreamController<String>();
@@ -222,12 +280,17 @@ void main() {
       expect(controller.status, RoomStatus.ready);
       expect(watchSource.handles, hasLength(1));
 
-      // Stream a valid watch update with an agent.
+      // Stream a valid watch update with a sealed agent blob.
       watchSource.latest.controller.add(
-        '{"room":"ab12","self":"meng","nodes":['
-        '{"name":"laptop","online":true,"agents":['
-        '{"tab":"p1","title":"claude-build","state":"working"}'
-        ']}]}',
+        _sealedWatchLine(
+          roomId: 'ab12',
+          self: 'meng',
+          nodeName: 'laptop',
+          recipient: controller.identity!,
+          agents: const [
+            {'tab': 'p1', 'title': 'claude-build', 'state': 'working'},
+          ],
+        ),
       );
       await settle(tester);
       expect(find.text('claude-build'), findsOneWidget);
@@ -366,10 +429,15 @@ void main() {
       // real ReceivePort (matching cmd/libtunn/roomapi.go's stream-end path).
       // ReceivePort delivers on the real event loop, so flush via runAsync.
       ports.first.sendPort.send(
-        '{"room":"ab12","self":"meng","nodes":['
-        '{"name":"laptop","online":true,"agents":['
-        '{"tab":"p1","title":"claude-fix","state":"working"}'
-        ']}]}',
+        _sealedWatchLine(
+          roomId: 'ab12',
+          self: 'meng',
+          nodeName: 'laptop',
+          recipient: controller.identity!,
+          agents: const [
+            {'tab': 'p1', 'title': 'claude-fix', 'state': 'working'},
+          ],
+        ),
       );
       await tester.runAsync(
         () => Future<void>.delayed(const Duration(milliseconds: 20)),
@@ -430,11 +498,7 @@ void main() {
         const TermState(
           muxer: 'herdr',
           tabs: [
-            TerminalTab(
-              id: 'pane-1',
-              title: 'main',
-              active: true,
-            ),
+            TerminalTab(id: 'pane-1', title: 'main', active: true),
             TerminalTab(
               id: 'pane-2',
               title: 'fix-bug',
@@ -514,11 +578,7 @@ void main() {
         const TermState(
           muxer: 'herdr',
           tabs: [
-            TerminalTab(
-              id: 'pane-1',
-              title: 'main',
-              active: true,
-            ),
+            TerminalTab(id: 'pane-1', title: 'main', active: true),
             TerminalTab(
               id: 'pane-2',
               title: 'fix-bug',
@@ -551,9 +611,7 @@ void main() {
       await settle(tester);
 
       // Open the node normally first.
-      await tester.tap(
-        find.byKey(const ValueKey('node-status-dot')),
-      );
+      await tester.tap(find.byKey(const ValueKey('node-status-dot')));
       await settle(tester);
       expect(find.byType(TerminalPage), findsOneWidget);
       final existingSession = workspace.activeSession!;
@@ -603,13 +661,7 @@ void main() {
       final fakeSession = _AuxTerminalSession(
         const TermState(
           muxer: 'herdr',
-          tabs: [
-            TerminalTab(
-              id: 'pane-1',
-              title: 'main',
-              active: true,
-            ),
-          ],
+          tabs: [TerminalTab(id: 'pane-1', title: 'main', active: true)],
         ),
       );
       final repo = _SingleSessionRepo(fakeSession);
@@ -653,11 +705,7 @@ void main() {
       fakeSession.state = const TermState(
         muxer: 'herdr',
         tabs: [
-          TerminalTab(
-            id: 'pane-1',
-            title: 'main',
-            active: true,
-          ),
+          TerminalTab(id: 'pane-1', title: 'main', active: true),
           TerminalTab(id: 'pane-2', title: 'fix-bug'),
         ],
       );
@@ -697,13 +745,7 @@ void main() {
       final fakeSession = _AuxTerminalSession(
         const TermState(
           muxer: 'herdr',
-          tabs: [
-            TerminalTab(
-              id: 'pane-1',
-              title: 'main',
-              active: true,
-            ),
-          ],
+          tabs: [TerminalTab(id: 'pane-1', title: 'main', active: true)],
         ),
       );
       final repo = _SingleSessionRepo(fakeSession);
@@ -743,11 +785,7 @@ void main() {
       fakeSession.state = const TermState(
         muxer: 'herdr',
         tabs: [
-          TerminalTab(
-            id: 'pane-1',
-            title: 'main',
-            active: true,
-          ),
+          TerminalTab(id: 'pane-1', title: 'main', active: true),
           TerminalTab(id: 'pane-2', title: 'fix-bug'),
         ],
       );
@@ -872,30 +910,33 @@ void main() {
       expect(backend.stops, isEmpty);
     });
 
-    test('closes ReceivePort and lines stream on terminal error notice', () async {
-      final backend = _WatchOnlyBackend('{"id":"w9"}');
-      late ReceivePort port;
-      final watch = NativeRoomWatch(
-        backend,
-        createReceivePort: () => port = ReceivePort(),
-      );
+    test(
+      'closes ReceivePort and lines stream on terminal error notice',
+      () async {
+        final backend = _WatchOnlyBackend('{"id":"w9"}');
+        late ReceivePort port;
+        final watch = NativeRoomWatch(
+          backend,
+          createReceivePort: () => port = ReceivePort(),
+        );
 
-      final handle = watch.start(
-        relay: const RelayConfig(),
-        identity: identity,
-      );
-      final collected = handle.lines.toList();
+        final handle = watch.start(
+          relay: const RelayConfig(),
+          identity: identity,
+        );
+        final collected = handle.lines.toList();
 
-      port.sendPort.send('{"room":"ab12","self":"meng","nodes":[]}');
-      port.sendPort.send('{"error":"EOF"}');
+        port.sendPort.send('{"room":"ab12","self":"meng","nodes":[]}');
+        port.sendPort.send('{"error":"EOF"}');
 
-      expect(await collected, [
-        '{"room":"ab12","self":"meng","nodes":[]}',
-        '{"error":"EOF"}',
-      ]);
-      // Subsequent stop() after local teardown is a no-op.
-      handle.stop();
-      expect(backend.stops, isEmpty);
-    });
+        expect(await collected, [
+          '{"room":"ab12","self":"meng","nodes":[]}',
+          '{"error":"EOF"}',
+        ]);
+        // Subsequent stop() after local teardown is a no-op.
+        handle.stop();
+        expect(backend.stops, isEmpty);
+      },
+    );
   });
 }

@@ -62,40 +62,28 @@ void main() {
       expect(RoomInfo.tryParse('{"error":"unexpected EOF"}'), isNull);
     });
 
-    test('parses nodes[].agents[] and drops invalid entries', () {
+    test('parses nodes[].blob and ignores legacy nodes[].agents', () {
       const line =
           '{"room":"ab12","self":"meng","nodes":['
-          '{"name":"laptop","online":true,"agents":['
-          '{"tab":"pane-1","title":"claude fix","workspace":"ws1",'
-          '"workspace_label":"backend","state":"blocked",'
-          '"kind":"permission","since":"2026-12-04T12:00:00Z"},'
-          '{"tab":"pane-2","title":"codex","state":"working","kind":"permission"},'
-          '{"tab":"","title":"no-tab","state":"working"},'
-          '{"tab":"pane-3","title":"bad-state","state":"exploding"},'
-          '{"tab":"pane-4","state":"idle"}'
-          ']}]}';
+          '{"name":"laptop","online":true,'
+          '"agents":[{"tab":"pane-1","title":"spoof","state":"working"}],'
+          '"blob":{"ct":"Y3Q=","sig":"c2ln","keys":{"SHA256:abc":"a2V5"}}},'
+          '{"name":"bad-blob","online":true,"blob":{"ct":123,"sig":"x","keys":{}}}'
+          ']}';
 
       final info = RoomInfo.tryParse(line);
 
       expect(info, isNotNull);
-      final agents = info!.nodes.single.agents;
-      expect(agents, hasLength(3));
+      final laptop = info!.nodes.first;
+      expect(laptop.agents, isEmpty);
+      expect(laptop.agentsBlob, isNotNull);
+      expect(laptop.agentsBlob!.ct, 'Y3Q=');
+      expect(laptop.agentsBlob!.sig, 'c2ln');
+      expect(laptop.agentsBlob!.keys, {'SHA256:abc': 'a2V5'});
 
-      expect(agents[0].tab, 'pane-1');
-      expect(agents[0].title, 'claude fix');
-      expect(agents[0].workspace, 'ws1');
-      expect(agents[0].workspaceLabel, 'backend');
-      expect(agents[0].state, AgentState.blocked);
-      expect(agents[0].kind, AgentBlockedKind.permission);
-      expect(agents[0].since, '2026-12-04T12:00:00Z');
-
-      // kind is only kept when state == blocked.
-      expect(agents[1].tab, 'pane-2');
-      expect(agents[1].state, AgentState.working);
-      expect(agents[1].kind, isNull);
-
-      expect(agents[2].tab, 'pane-4');
-      expect(agents[2].state, AgentState.idle);
+      final badBlob = info.nodes.last;
+      expect(badBlob.agents, isEmpty);
+      expect(badBlob.agentsBlob, isNull);
     });
   });
 
@@ -174,7 +162,7 @@ void main() {
       });
     });
 
-    test('RoomInfo.toJson and RoomNode.toJson exclude agents', () {
+    test('RoomInfo.toJson and RoomNode.toJson exclude agents and blob', () {
       const nodeWithAgents = RoomNode(
         name: 'laptop',
         online: true,
@@ -188,6 +176,11 @@ void main() {
             ),
           ),
         ],
+        agentsBlob: RoomAgentsBlob(
+          ct: 'Y3Q=',
+          sig: 'c2ln',
+          keys: {'SHA256:abc': 'a2V5'},
+        ),
       );
       const room = RoomInfo(
         room: 'ab12',
@@ -197,16 +190,17 @@ void main() {
 
       final nodeJson = nodeWithAgents.toJson();
       expect(nodeJson.containsKey('agents'), isFalse);
+      expect(nodeJson.containsKey('blob'), isFalse);
 
       final roomJson = room.toJson();
       final nodesJson = roomJson['nodes']! as List<Object?>;
-      expect(
-        (nodesJson.single! as Map<String, Object?>).containsKey('agents'),
-        isFalse,
-      );
-      // Re-parsing cached JSON never carries a stale agent badge.
+      final cachedNode = nodesJson.single! as Map<String, Object?>;
+      expect(cachedNode.containsKey('agents'), isFalse);
+      expect(cachedNode.containsKey('blob'), isFalse);
+      // Re-parsing cached JSON never carries a stale agent badge or blob.
       final roundTripped = RoomInfo.fromJson(roomJson);
       expect(roundTripped.nodes.single.agents, isEmpty);
+      expect(roundTripped.nodes.single.agentsBlob, isNull);
     });
   });
 }

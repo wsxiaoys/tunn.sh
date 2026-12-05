@@ -1,16 +1,77 @@
 import 'dart:async';
+import 'dart:convert';
 
 import 'package:conduit/core/app_failure.dart';
+import 'package:conduit/features/room/domain/room_agents_codec.dart';
 import 'package:conduit/features/room/domain/room_identity.dart';
 import 'package:conduit/features/room/domain/room_info.dart';
 import 'package:conduit/features/room/presentation/room_controller.dart';
 import 'package:conduit/features/terminal/domain/term_state.dart';
 import 'package:flutter_test/flutter_test.dart';
+import 'package:pinenacl/ed25519.dart' as ed;
+import 'package:pinenacl/x25519.dart';
 
 import '../../support/test_doubles.dart';
 
+String _sealedWatchLine({
+  required String roomId,
+  required String self,
+  required String nodeName,
+  required RoomIdentity recipient,
+  required List<Map<String, Object?>> agents,
+}) {
+  final hostSigning = ed.SigningKey.fromSeed(
+    Uint8List.fromList(List<int>.generate(32, (i) => i)),
+  );
+  final hostPub = Uint8List.fromList(hostSigning.verifyKey.asTypedList);
+  final keyTypeBytes = ascii.encode('ssh-ed25519');
+  final wire = Uint8List(4 + keyTypeBytes.length + 4 + hostPub.length);
+  final view = ByteData.sublistView(wire);
+  view.setUint32(0, keyTypeBytes.length);
+  wire.setRange(4, 4 + keyTypeBytes.length, keyTypeBytes);
+  view.setUint32(4 + keyTypeBytes.length, hostPub.length);
+  wire.setRange(4 + keyTypeBytes.length + 4, wire.length, hostPub);
+  final hostKeyLine = 'ssh-ed25519 ${base64Encode(wire)}';
+
+  final recipientSeed = identitySeed32(recipient)!;
+  final recipientX = PrivateKey.fromSeed(recipientSeed);
+  final dek = Uint8List.fromList(List<int>.generate(32, (i) => i + 1));
+  final sealedDek = SealedBox(recipientX.publicKey).encrypt(dek);
+  final plaintext = jsonEncode({'agents': agents});
+  final ct = base64Encode(
+    SecretBox(
+      dek,
+    ).encrypt(Uint8List.fromList(utf8.encode(plaintext))).asTypedList,
+  );
+  final sig = base64Encode(
+    hostSigning
+        .sign(Uint8List.fromList(utf8.encode('$roomId:$ct')))
+        .signature
+        .asTypedList,
+  );
+  return jsonEncode({
+    'room': roomId,
+    'self': self,
+    'nodes': [
+      {
+        'name': nodeName,
+        'online': true,
+        'host_key': hostKeyLine,
+        'blob': {
+          'ct': ct,
+          'sig': sig,
+          'keys': {recipient.fingerprintSha256: base64Encode(sealedDek)},
+        },
+      },
+    ],
+  });
+}
+
 void main() {
-  RoomController build(InMemoryRoomRepository repository, FakeRoomClient client) {
+  RoomController build(
+    InMemoryRoomRepository repository,
+    FakeRoomClient client,
+  ) {
     return RoomController(repository, client);
   }
 
@@ -46,25 +107,28 @@ void main() {
     expect(client.fetchCount, 1);
   });
 
-  test('a reinstall with an existing Keychain identity auto-connects', () async {
-    // Storage wiped (unset paired flag) but the Keychain identity survived.
-    final repository = InMemoryRoomRepository();
-    await repository.createIdentity();
-    final client = FakeRoomClient(
-      info: const RoomInfo(
-        room: 'ab12',
-        self: 'meng',
-        nodes: [RoomNode(name: 'laptop', online: true)],
-      ),
-    );
-    final controller = build(repository, client);
+  test(
+    'a reinstall with an existing Keychain identity auto-connects',
+    () async {
+      // Storage wiped (unset paired flag) but the Keychain identity survived.
+      final repository = InMemoryRoomRepository();
+      await repository.createIdentity();
+      final client = FakeRoomClient(
+        info: const RoomInfo(
+          room: 'ab12',
+          self: 'meng',
+          nodes: [RoomNode(name: 'laptop', online: true)],
+        ),
+      );
+      final controller = build(repository, client);
 
-    await controller.init();
+      await controller.init();
 
-    expect(controller.status, RoomStatus.ready);
-    expect(await repository.loadPaired(), isTrue);
-    expect(client.fetchCount, 1);
-  });
+      expect(controller.status, RoomStatus.ready);
+      expect(await repository.loadPaired(), isTrue);
+      expect(client.fetchCount, 1);
+    },
+  );
 
   test('an explicit disconnect keeps onboarding across a relaunch', () async {
     final repository = InMemoryRoomRepository(paired: true);
@@ -92,18 +156,21 @@ void main() {
     expect(client.fetchCount, 1);
   });
 
-  test('disconnect keeps the identity so the same key can be re-enrolled', () async {
-    final repository = InMemoryRoomRepository(paired: true);
-    final controller = build(repository, FakeRoomClient());
-    await controller.init();
-    final publicKey = controller.identity!.publicKeyOpenSsh;
-    expect(repository.createCount, 1);
+  test(
+    'disconnect keeps the identity so the same key can be re-enrolled',
+    () async {
+      final repository = InMemoryRoomRepository(paired: true);
+      final controller = build(repository, FakeRoomClient());
+      await controller.init();
+      final publicKey = controller.identity!.publicKeyOpenSsh;
+      expect(repository.createCount, 1);
 
-    await controller.disconnect();
+      await controller.disconnect();
 
-    expect(controller.identity!.publicKeyOpenSsh, publicKey);
-    expect(repository.createCount, 1);
-  });
+      expect(controller.identity!.publicKeyOpenSsh, publicKey);
+      expect(repository.createCount, 1);
+    },
+  );
 
   test('connecting after onboarding stores the paired flag', () async {
     final repository = InMemoryRoomRepository();
@@ -221,10 +288,10 @@ void main() {
       await controller.refreshSilently();
 
       expect(controller.status, RoomStatus.ready);
-      expect(
-        controller.room!.nodes.map((node) => node.name),
-        ['gpu', 'laptop'],
-      );
+      expect(controller.room!.nodes.map((node) => node.name), [
+        'gpu',
+        'laptop',
+      ]);
       expect(client.fetchCount, 2);
       expect(observedStatuses, isNot(contains(RoomStatus.connecting)));
       expect(observedStatuses, isNot(contains(RoomStatus.loading)));
@@ -405,18 +472,24 @@ void main() {
       'applies a valid watch snapshot without writing the local cache',
       () async {
         final repository = InMemoryRoomRepository(paired: true);
-        final controller = build(
-          repository,
-          FakeRoomClient(info: _cachedRoom),
-        );
+        final controller = build(repository, FakeRoomClient(info: _cachedRoom));
         await controller.init();
         expect(repository.cachedRoom!.nodes.single.name, 'laptop');
 
-        const watchLine =
-            '{"room":"ab12","self":"meng","nodes":['
-            '{"name":"gpu","online":true,"agents":['
-            '{"tab":"p1","title":"claude","state":"blocked","kind":"permission"}'
-            ']}]}';
+        final watchLine = _sealedWatchLine(
+          roomId: 'ab12',
+          self: 'meng',
+          nodeName: 'gpu',
+          recipient: controller.identity!,
+          agents: const [
+            {
+              'tab': 'p1',
+              'title': 'claude',
+              'state': 'blocked',
+              'kind': 'permission',
+            },
+          ],
+        );
         controller.applyWatchedLine(watchLine);
 
         expect(controller.status, RoomStatus.ready);
@@ -436,10 +509,7 @@ void main() {
       'ignores unparsable lines and watch error lines without entering error',
       () async {
         final repository = InMemoryRoomRepository(paired: true);
-        final controller = build(
-          repository,
-          FakeRoomClient(info: _cachedRoom),
-        );
+        final controller = build(repository, FakeRoomClient(info: _cachedRoom));
         await controller.init();
         expect(controller.status, RoomStatus.ready);
 

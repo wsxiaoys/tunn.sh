@@ -278,10 +278,16 @@ class RoomController extends ChangeNotifier {
   /// the room to [RoomStatus.ready].
   void applyWatchedRoom(RoomInfo room) {
     if (_status == RoomStatus.needsSetup) return;
-    _room = room;
+    _room = _decodeAgents(room);
     _errorMessage = null;
     _status = RoomStatus.ready;
     notifyListeners();
+  }
+
+  RoomInfo _decodeAgents(RoomInfo room) {
+    final identity = _identity;
+    if (identity == null) return room;
+    return room.withDecodedAgents(identity);
   }
 
   /// Re-fetches the node list for a foreground resume WITHOUT flashing the
@@ -291,7 +297,7 @@ class RoomController extends ChangeNotifier {
     if (identity == null || _status == RoomStatus.needsSetup) return;
     try {
       final room = await _client.fetchRoom(relay: _relay, identity: identity);
-      _room = room;
+      _room = _decodeAgents(room);
       _errorMessage = null;
       _status = RoomStatus.ready;
       await _repository.savePaired(true);
@@ -315,7 +321,7 @@ class RoomController extends ChangeNotifier {
     notifyListeners();
     try {
       final room = await _client.fetchRoom(relay: _relay, identity: identity);
-      _room = room;
+      _room = _decodeAgents(room);
       _status = RoomStatus.ready;
       await _repository.savePaired(true);
       await _repository.saveCachedRoom(room);
