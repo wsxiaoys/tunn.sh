@@ -1,7 +1,7 @@
 # BACKLOG — tunn.sh
 
 Status: **unplanned ideas** — no concrete plan, no committed scope.
-Last updated: 2026-12-04
+Last updated: 2026-12-06
 
 This is a scratchpad for directions worth exploring. Nothing here is a
 milestone; when an idea becomes work it moves to a `PLAN-M*.md` with a real
@@ -602,6 +602,21 @@ streaming) needs it.
 
 Related: `internal/node/muxer.go`, `internal/node/herdr_attach.go`,
 `internal/node/session.go`, `internal/node/state.go`, `internal/node/osc7501.go`.
+
+---
+
+## Technical debt backlog (2026-12-06 triage)
+
+Deferred items from the December 2026 codebase-wide technical debt review — worth doing, not urgent:
+
+- **Split monolithic high-churn packages and Flutter god widgets**: `internal/node` (10.5k+ LOC; `session.go`, `node.go`) and `internal/dial` (9.3k LOC; `race.go` vs `relayfirst.go`, dual CLI/embedded relay & signal stacks); Flutter `browser_page.dart` (3.3k LOC), `terminal_keyboard_bar.dart` (1.5k), `terminal_session_controller.dart` (1.2k), `theme_sheet.dart` (1.1k), `terminal_files_panel.dart` (1.1k), `room_shell.dart` (800).
+- **Consolidate Go ↔ Dart FFI symbol exports and loader**: Derive `tunn-exports.txt`, `build_tunn_dial_ios.sh`, `release-ios.sh`, and Xcode `-Wl,-u` flags from a single source of truth; merge duplicated dylib-loading boilerplate in `TunnDialLibrary` and `TunnSocksLibrary`; evaluate `ffigen` / Dart DL ABI verification for `cmd/libtunn/dart_dl.go`.
+- **Unify Go/Dart protocol codecs & agent crypto**: Move `RoomAgentsBlob` unsealing/validation into `cmd/libtunn` (dropping `room_agents_codec.dart` and the `pinenacl` dependency) or add shared cross-language golden JSON contract tests for `RoomInfo`, `TermState`, `NetcheckResult`, and `PingResult`.
+- **Replace timing-coupled Go tests and package-global seams**: Reduce the ~150 `time.Sleep` calls across Go tests in favor of condition-polling / channel signals, inject dependencies via struct options instead of mutating package globals in `internal/node/node.go` and `internal/dial/signalproxy.go`, and enable `t.Parallel()`.
+- **Fix macOS-local Go unit test portability**: Resolve the 5 macOS-only test failures (`internal/dial/sync_test.go` `/var` vs `/private/var` symlink, `internal/node` `TestStartDetachedRunsInItsOwnSession` and `TestPtySSHTTY`).
+- **Structured server logging & basic metrics**: Migrate `cmd/tunn.sh`, `internal/server`, `internal/mesh`, and `internal/edgehttp` from `log.Printf` to stdlib `log/slog`, and expose basic runtime/splice/cache metrics via `expvar` or `/metrics`.
+- **Flutter package metadata & third-party fork hygiene**: Rename `pubspec.yaml` package from `conduit` and update its description, document/upstream `dartssh2_conduit` and `conduit_vt` fork deltas, remove the private `markdown_engine_flutter/src/built_in_mermaid.dart` import when exported upstream, and parameterize `GOARCH` in `flutter/tool/build_tunn_dial.sh`.
+- **Theme palette file & Flutter `material_ui` migration**: Split `flutter/lib/core/theme/app_palette.dart` (1.5k LOC) if palette churn grows, and migrate `package:flutter/material.dart` imports to `package:material_ui/material_ui.dart` once the ecosystem stabilizes.
 
 ---
 
