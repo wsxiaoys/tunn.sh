@@ -182,7 +182,9 @@ class Buffer {
   /// Erases the line from the cursor to the end of the line, including the
   /// cursor position.
   void eraseLineFromCursor() {
-    currentLine.isWrapped = false;
+    if (_cursorX == 0) {
+      currentLine.isWrapped = false;
+    }
     currentLine.eraseRange(_cursorX, viewWidth, terminal.cursor);
   }
 
