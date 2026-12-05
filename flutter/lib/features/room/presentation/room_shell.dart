@@ -20,7 +20,6 @@ import 'package:conduit/features/room/presentation/room_controller.dart';
 import 'package:conduit/features/room/presentation/room_info_page.dart';
 import 'package:conduit/features/room/presentation/room_page.dart';
 import 'package:conduit/features/sftp/domain/sftp_repository.dart';
-import 'package:conduit/features/sftp/domain/upload_manifest.dart';
 import 'package:conduit/features/terminal/data/tunn_dial_library.dart';
 import 'package:conduit/features/terminal/domain/ssh_terminal_repository.dart';
 import 'package:conduit/features/terminal/presentation/terminal_page.dart';
@@ -39,7 +38,6 @@ class RoomShell extends StatefulWidget {
     required this.themeController,
     required this.lockController,
     required this.sftpRepository,
-    required this.uploadManifestRepository,
     required this.browserStorage,
     this.socksProxy,
     this.dialLibrary,
@@ -56,7 +54,6 @@ class RoomShell extends StatefulWidget {
   final ThemeController themeController;
   final AppLockController lockController;
   final SftpRepository sftpRepository;
-  final UploadManifestRepository uploadManifestRepository;
 
   /// Where the Browser's bookmarks and recent URLs are persisted, so they
   /// survive an app restart.
@@ -453,7 +450,6 @@ class _RoomShellState extends State<RoomShell> with WidgetsBindingObserver {
           workspace: widget.workspaceController,
           themeController: widget.themeController,
           sftpRepository: widget.sftpRepository,
-          uploadManifestRepository: widget.uploadManifestRepository,
           onOpenBrowserUrl: _openTerminalUrl,
         ),
       ),

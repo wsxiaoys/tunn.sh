@@ -5,49 +5,17 @@ void main() {
   group('resolveUploadDirectory', () {
     final now = DateTime(2026, 7, 4);
 
-    test('defaults to a dated folder under ~/.local/share/tunn.sh/uploads', () {
+    test('defaults to a dated folder under ~/.cache/tunn.sh/uploads', () {
       expect(
         resolveUploadDirectory(home: '/home/user', now: now),
-        '/home/user/.local/share/tunn.sh/uploads/2026-07-04',
-      );
-    });
-
-    test('uses the node-advertised uploads root when provided', () {
-      expect(
-        resolveUploadDirectory(
-          home: '/home/user',
-          now: now,
-          nodeUploads: '/srv/data/tunn.sh/uploads',
-        ),
-        '/srv/data/tunn.sh/uploads/2026-07-04',
-      );
-      // A trailing slash on the advertised root is normalised away.
-      expect(
-        resolveUploadDirectory(
-          home: '/home/user',
-          now: now,
-          nodeUploads: '/srv/data/tunn.sh/uploads/',
-        ),
-        '/srv/data/tunn.sh/uploads/2026-07-04',
-      );
-    });
-
-    test('prefers an explicit override over the node-advertised root', () {
-      expect(
-        resolveUploadDirectory(
-          home: '/h',
-          now: now,
-          custom: '/tmp/drop',
-          nodeUploads: '/srv/data/tunn.sh/uploads',
-        ),
-        '/tmp/drop',
+        '/home/user/.cache/tunn.sh/uploads/2026-07-04',
       );
     });
 
     test('trims a trailing slash from home', () {
       expect(
         resolveUploadDirectory(home: '/home/user/', now: now),
-        '/home/user/.local/share/tunn.sh/uploads/2026-07-04',
+        '/home/user/.cache/tunn.sh/uploads/2026-07-04',
       );
     });
 
@@ -70,7 +38,7 @@ void main() {
     test('treats blank overrides as the default', () {
       expect(
         resolveUploadDirectory(home: '/h', now: now, custom: '   '),
-        '/h/.local/share/tunn.sh/uploads/2026-07-04',
+        '/h/.cache/tunn.sh/uploads/2026-07-04',
       );
     });
   });

@@ -232,7 +232,7 @@ func parseVMStat(out string, total uint64) int {
 // ── disk ───────────────────────────────────────────────────────────────────
 
 // diskPercent is used space on the filesystem holding the home directory
-// (the one a web shell starts in, and where uploads land).
+// (the one a web shell starts in).
 func diskPercent() int {
 	dir, err := os.UserHomeDir()
 	if err != nil || dir == "" {

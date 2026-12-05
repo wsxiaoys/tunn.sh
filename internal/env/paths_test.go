@@ -81,7 +81,7 @@ func TestCacheDirIOS(t *testing.T) {
 }
 
 // TestDataDirNoHome pins DataDir's empty-home contract: it returns "" rather
-// than a relative uploads root when the home directory cannot be resolved.
+// than a relative path when the home directory cannot be resolved.
 func TestDataDirNoHome(t *testing.T) {
 	clearPathEnv(t)
 	t.Setenv("HOME", "")

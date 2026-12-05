@@ -8,7 +8,6 @@ import 'package:conduit/core/theme/theme_controller.dart';
 import 'package:conduit/features/sftp/domain/sftp_repository.dart';
 import 'package:conduit/features/sftp/domain/sftp_upload_file.dart'
     show SftpUploadFile;
-import 'package:conduit/features/sftp/domain/upload_manifest.dart';
 import 'package:conduit/features/terminal/domain/terminal_url_extractor.dart';
 import 'package:conduit/features/terminal/presentation/terminal_keyboard_bar.dart';
 import 'package:conduit/features/terminal/presentation/terminal_session_controller.dart';
@@ -37,7 +36,6 @@ class TerminalPage extends StatefulWidget {
     required this.workspace,
     required this.themeController,
     required this.sftpRepository,
-    required this.uploadManifestRepository,
     this.uploadFilePicker,
     this.onOpenBrowserUrl,
     super.key,
@@ -46,7 +44,6 @@ class TerminalPage extends StatefulWidget {
   final TerminalWorkspaceController workspace;
   final ThemeController themeController;
   final SftpRepository sftpRepository;
-  final UploadManifestRepository uploadManifestRepository;
   final TerminalUploadFilePicker? uploadFilePicker;
 
   /// Opens [url] in the room Browser. Null disables the tap-to-open flow, so a
@@ -284,7 +281,6 @@ class _TerminalPageState extends State<TerminalPage> {
     final controller = TerminalUploadController(
       host: session.host,
       repository: widget.sftpRepository,
-      manifest: widget.uploadManifestRepository,
     );
     controller.prepare(files);
     await showTerminalUploadSheet(

@@ -16,9 +16,7 @@ class RoomTarget {
     this.connectionTimeoutSeconds = 15,
     this.bastionHostId = '',
     this.uploadDirectory = '',
-    this.nodeUploadDirectory = '',
     this.shell = '',
-    this.uploadCleanupDays,
   });
 
   final String id;
@@ -34,24 +32,14 @@ class RoomTarget {
   /// is unavailable. Empty means a direct connection.
   final String bastionHostId;
 
-  /// Remote directory for phone-file uploads. Empty means the default (the
-  /// node-advertised uploads root, else `~/.local/share/tunn.sh/uploads/<date>`);
-  /// may be absolute or `~/`-relative.
+  /// Remote directory for phone-file uploads. Empty means the default
+  /// (`~/.cache/tunn.sh/uploads/<date>`); may be absolute or `~/`-relative.
   final String uploadDirectory;
-
-  /// The absolute uploads root the node advertised in its handshake (its
-  /// resolved XDG data dir), used when [uploadDirectory] is empty. Empty when
-  /// the node advertised none or this target has no advertised root.
-  final String nodeUploadDirectory;
 
   /// The node's advertised `--shell` command line, used to detect which
   /// multiplexer the terminal attaches to. Empty for the relay or a plain-shell
   /// node.
   final String shell;
-
-  /// Age in days after which tunn.sh-uploaded files are deleted on the next
-  /// upload. Null disables automatic cleanup (the default).
-  final int? uploadCleanupDays;
 
   bool get hasBastion => bastionHostId.trim().isNotEmpty;
 
@@ -75,10 +63,7 @@ class RoomTarget {
     int? connectionTimeoutSeconds,
     String? bastionHostId,
     String? uploadDirectory,
-    String? nodeUploadDirectory,
     String? shell,
-    int? uploadCleanupDays,
-    bool clearUploadCleanupDays = false,
   }) {
     return RoomTarget(
       id: id ?? this.id,
@@ -92,11 +77,7 @@ class RoomTarget {
           connectionTimeoutSeconds ?? this.connectionTimeoutSeconds,
       bastionHostId: bastionHostId ?? this.bastionHostId,
       uploadDirectory: uploadDirectory ?? this.uploadDirectory,
-      nodeUploadDirectory: nodeUploadDirectory ?? this.nodeUploadDirectory,
       shell: shell ?? this.shell,
-      uploadCleanupDays: clearUploadCleanupDays
-          ? null
-          : uploadCleanupDays ?? this.uploadCleanupDays,
     );
   }
 }

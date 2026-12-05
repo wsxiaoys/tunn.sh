@@ -38,7 +38,7 @@ type Config struct {
 	SSH      []string // ssh command prefix, e.g. ["ssh", "-i", "key"]
 	CacheDir string   // ~/.cache/tunn.sh — regenerable (the self-updated binary)
 	StateDir string   // ~/.local/state/tunn.sh — runtime state (daemon pid/log/status); deletable
-	DataDir  string   // ~/.local/share/tunn.sh — durable user data (host key, uploads); "" = unset
+	DataDir  string   // ~/.local/share/tunn.sh — durable user data (host key); "" = unset
 	Shell    string   // command for plain interactive logins ("" = login shell)
 	Log      io.Writer
 
@@ -530,19 +530,6 @@ func runOnce(ctx context.Context, cfg Config, srv *innerServer, direct *directLi
 	}
 }
 
-// uploadsRoot is the absolute uploads root a node advertises in its hello:
-// <dataDir>/uploads, with dated subdirs written beneath it by clients. It is ""
-// when no data dir resolved (the home directory is unresolvable), so the field
-// is omitted rather than advertised as a relative path. The client cannot
-// compute this itself — it is an SFTP client with no channel to the node's
-// environment — so the node resolves it and the client consumes it.
-func uploadsRoot(cfg Config) string {
-	if cfg.DataDir == "" {
-		return ""
-	}
-	return filepath.Join(cfg.DataDir, "uploads")
-}
-
 // handshake runs the control stream and the accept loop.
 func handshake(sess *yamux.Session, cfg Config, srv *innerServer, direct *directLink, connected *bool, fallback bool) error {
 	st, err := sess.OpenStream()
@@ -559,7 +546,6 @@ func handshake(sess *yamux.Session, cfg Config, srv *innerServer, direct *direct
 		Streams:    advertisedStreams(direct, cfg.NoRelay, srv.resume != nil),
 		Candidates: direct.candidates(),
 		NAT:        direct.natClass(),
-		Uploads:    uploadsRoot(cfg),
 	}); err != nil {
 		return err
 	}

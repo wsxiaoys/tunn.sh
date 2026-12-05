@@ -163,11 +163,6 @@ type infoNode struct {
 	// caller can tell why WAN punching is unavailable. Omitted when the node
 	// reported none (an old node).
 	NAT string `json:"nat,omitempty"`
-	// Uploads is the node's absolute uploads root (<dataDir>/uploads), so a
-	// caller (e.g. the flutter client) saves pasted files where this node
-	// expects them and follows an XDG override. Omitted when the node reported
-	// none (an old node), where the caller falls back to its own default.
-	Uploads string `json:"uploads,omitempty"`
 	// Shell is the node's advertised --shell command line (e.g. "herdr",
 	// "zellij attach -c tunn"). The flutter client reads it to offer the matching
 	// multiplexer key. Omitted when the node reported none (an old node) or is
@@ -217,7 +212,6 @@ func marshalInfoJSONWithAgents(room store.Room, me store.Member, online []mesh.N
 			n.Platform = node.Platform
 			n.HostKey = node.HostKey
 			n.NAT = node.NAT
-			n.Uploads = node.Uploads
 			n.Shell = node.Shell
 			n.Region = node.Region
 			if !node.Since.IsZero() {

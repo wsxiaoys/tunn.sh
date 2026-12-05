@@ -160,7 +160,7 @@ void main() {
       expect(host.privateKey, controller.identity!.privateKeyPem);
     });
 
-    test('hostFor carries the uploads root the node advertised', () async {
+    test('hostFor carries the shell the node advertised', () async {
       final repository = InMemoryRoomRepository(paired: true);
       final controller = build(repository, FakeRoomClient());
       await controller.init();
@@ -169,18 +169,11 @@ void main() {
         const RoomNode(
           name: 'gpu',
           online: true,
-          uploads: '/srv/data/tunn.sh/uploads',
           shell: 'zellij attach -c tunn',
         ),
       );
 
-      expect(host.nodeUploadDirectory, '/srv/data/tunn.sh/uploads');
       expect(host.shell, 'zellij attach -c tunn');
-      expect(
-        controller.hostFor(const RoomNode(name: 'gpu', online: true))
-            .nodeUploadDirectory,
-        '',
-      );
       expect(
         controller.hostFor(const RoomNode(name: 'gpu', online: true)).shell,
         '',

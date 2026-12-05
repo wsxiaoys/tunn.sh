@@ -12,7 +12,6 @@ import 'package:conduit/features/room/domain/room_target.dart';
 import 'package:conduit/features/sftp/domain/sftp_entry.dart';
 import 'package:conduit/features/sftp/domain/sftp_repository.dart';
 import 'package:conduit/features/sftp/domain/sftp_session.dart';
-import 'package:conduit/features/sftp/domain/upload_manifest.dart';
 import 'package:conduit/features/terminal/domain/network_connectivity.dart';
 import 'package:conduit/features/terminal/domain/roaming_terminal_session.dart';
 import 'package:conduit/features/terminal/domain/ssh_terminal_repository.dart';
@@ -317,26 +316,6 @@ class FakeNetworkConnectivity implements NetworkConnectivity {
 
   @override
   Stream<void> get onNetworkChanged => _controller.stream;
-}
-
-class InMemoryUploadManifest implements UploadManifestRepository {
-  final Map<String, List<UploadManifestEntry>> entries = {};
-
-  @override
-  Future<List<UploadManifestEntry>> entriesFor(String hostId) async =>
-      List.of(entries[hostId] ?? const []);
-
-  @override
-  Future<void> setEntries(
-    String hostId,
-    List<UploadManifestEntry> newEntries,
-  ) async {
-    if (newEntries.isEmpty) {
-      entries.remove(hostId);
-    } else {
-      entries[hostId] = List.of(newEntries);
-    }
-  }
 }
 
 class NoNetworkSftpRepository implements SftpRepository {

@@ -9,7 +9,6 @@ import 'package:conduit/features/sftp/domain/sftp_repository.dart';
 import 'package:conduit/features/sftp/domain/sftp_session.dart';
 import 'package:conduit/features/sftp/domain/sftp_upload_file.dart'
     show SftpUploadFile;
-import 'package:conduit/features/sftp/domain/upload_manifest.dart';
 import 'package:conduit/features/terminal/presentation/terminal_keyboard_bar.dart';
 import 'package:conduit/features/terminal/presentation/terminal_page.dart';
 import 'package:conduit/features/terminal/presentation/terminal_upload_controller.dart';
@@ -84,7 +83,6 @@ void main() {
 
   group('TerminalUploadController', () {
     late FakeSftpSession session;
-    late InMemoryUploadManifest manifest;
 
     TerminalUploadController buildController({
       RoomTarget? host,
@@ -95,11 +93,9 @@ void main() {
         tree: {'/home/u': []},
         writeError: writeError,
       );
-      manifest = InMemoryUploadManifest();
       return TerminalUploadController(
         host: host ?? buildHost('h1'),
         repository: FakeSftpRepository(session),
-        manifest: manifest,
         now: () => fixedNow,
       );
     }
@@ -120,27 +116,25 @@ void main() {
         expect(session.madeDirectories, [
           '/home',
           '/home/u',
-          '/home/u/.local',
-          '/home/u/.local/share',
-          '/home/u/.local/share/tunn.sh',
-          '/home/u/.local/share/tunn.sh/uploads',
-          '/home/u/.local/share/tunn.sh/uploads/2026-07-04',
+          '/home/u/.cache',
+          '/home/u/.cache/tunn.sh',
+          '/home/u/.cache/tunn.sh/uploads',
+          '/home/u/.cache/tunn.sh/uploads/2026-07-04',
         ]);
-        const path = '/home/u/.local/share/tunn.sh/uploads/2026-07-04/photo one.jpg';
+        const path = '/home/u/.cache/tunn.sh/uploads/2026-07-04/photo one.jpg';
         expect(session.writtenFiles[path], [1, 2, 3, 4]);
         expect(controller.uploadedPaths, [path]);
         expect(
           controller.quotedPathsForInsertion,
-          "'/home/u/.local/share/tunn.sh/uploads/2026-07-04/photo one.jpg'",
+          "'/home/u/.cache/tunn.sh/uploads/2026-07-04/photo one.jpg'",
         );
-        expect(manifest.entries['h1'], hasLength(1));
         expect(session.closeCount, 1);
       },
     );
 
     test('sanitizes hostile names and resolves collisions', () async {
       final controller = buildController();
-      session.tree['/home/u/.local/share/tunn.sh/uploads/2026-07-04'] = [
+      session.tree['/home/u/.cache/tunn.sh/uploads/2026-07-04'] = [
         _entryNamed('photo.jpg'),
       ];
       // Pre-seeding the tree means makeDirectory must not clobber it.
@@ -153,37 +147,9 @@ void main() {
 
       expect(controller.phase, TerminalUploadPhase.success);
       expect(controller.uploadedPaths, [
-        '/home/u/.local/share/tunn.sh/uploads/2026-07-04/photo-143502.jpg',
-        '/home/u/.local/share/tunn.sh/uploads/2026-07-04/photo-143502-2.jpg',
+        '/home/u/.cache/tunn.sh/uploads/2026-07-04/photo-143502.jpg',
+        '/home/u/.cache/tunn.sh/uploads/2026-07-04/photo-143502-2.jpg',
       ]);
-    });
-
-    test('uses the node-advertised uploads root when the host carries one',
-        () async {
-      final controller = buildController(
-        host: buildHost(
-          'h2',
-        ).copyWith(nodeUploadDirectory: '/srv/data/tunn.sh/uploads'),
-      );
-      controller.prepare([
-        _file('a.png', [1]),
-      ]);
-
-      await controller.uploadAll();
-
-      expect(controller.phase, TerminalUploadPhase.success);
-      expect(controller.destination, '/srv/data/tunn.sh/uploads/2026-07-04');
-      expect(session.madeDirectories, [
-        '/srv',
-        '/srv/data',
-        '/srv/data/tunn.sh',
-        '/srv/data/tunn.sh/uploads',
-        '/srv/data/tunn.sh/uploads/2026-07-04',
-      ]);
-      expect(
-        controller.uploadedPaths.single,
-        startsWith('/srv/data/tunn.sh/uploads/2026-07-04/'),
-      );
     });
 
     test('uploads to a custom per-host directory', () async {
@@ -213,80 +179,14 @@ void main() {
         expect(controller.phase, TerminalUploadPhase.failed);
         expect(controller.error, contains('disk full'));
         expect(controller.uploadedPaths, isEmpty);
-        expect(manifest.entries, isEmpty);
         expect(session.closeCount, 1);
       },
     );
-
-    test('records already-uploaded files in the manifest when a later file '
-        'fails', () async {
-      session = FakeSftpSession(
-        home: '/home/u',
-        tree: {'/home/u': []},
-        failWriteAtIndex: 1,
-      );
-      manifest = InMemoryUploadManifest();
-      final controller = TerminalUploadController(
-        host: buildHost('h1'),
-        repository: FakeSftpRepository(session),
-        manifest: manifest,
-        now: () => fixedNow,
-      );
-      controller.prepare([
-        _file('first.txt', [1]),
-        _file('second.txt', [2]),
-      ]);
-
-      await controller.uploadAll();
-
-      expect(controller.phase, TerminalUploadPhase.failed);
-      // The first file reached the server, so cleanup must know about it.
-      expect(manifest.entries['h1']!.map((e) => e.path), [
-        '/home/u/.local/share/tunn.sh/uploads/2026-07-04/first.txt',
-      ]);
-      // A failed batch never deletes anything.
-      expect(session.deletedPaths, isEmpty);
-    });
-
-    test('a cancelled batch records uploads but never deletes', () async {
-      final controller = buildController(
-        host: buildHost('h1').copyWith(uploadCleanupDays: 7),
-      );
-      manifest.entries['h1'] = [
-        UploadManifestEntry(
-          path: '/old/expired.png',
-          uploadedAt: DateTime.utc(2020),
-        ),
-      ];
-      controller.prepare([
-        _file('a.txt', [1]),
-        _file('b.txt', [2]),
-      ]);
-      controller.addListener(() {
-        if (controller.items.first.done &&
-            controller.phase == TerminalUploadPhase.uploading) {
-          controller.cancel();
-        }
-      });
-
-      await controller.uploadAll();
-
-      expect(controller.phase, TerminalUploadPhase.cancelled);
-      expect(session.deletedPaths, isEmpty);
-      expect(
-        manifest.entries['h1']!.map((e) => e.path),
-        containsAll([
-          '/old/expired.png',
-          '/home/u/.local/share/tunn.sh/uploads/2026-07-04/a.txt',
-        ]),
-      );
-    });
 
     test('fails cleanly when the connection cannot be opened', () async {
       final controller = TerminalUploadController(
         host: buildHost('h1'),
         repository: ThrowingSftpRepository(),
-        manifest: InMemoryUploadManifest(),
         now: () => fixedNow,
       );
       controller.prepare([
@@ -330,7 +230,6 @@ void main() {
         final controller = TerminalUploadController(
           host: buildHost('h1'),
           repository: _GatedSftpRepository(connect.future),
-          manifest: InMemoryUploadManifest(),
           now: () => fixedNow,
         );
         controller.prepare([
@@ -370,7 +269,6 @@ void main() {
         final controller = TerminalUploadController(
           host: buildHost('h1'),
           repository: _GatedSftpRepository(Future.value(session)),
-          manifest: InMemoryUploadManifest(),
           now: () => fixedNow,
         );
         controller.prepare([
@@ -414,70 +312,8 @@ void main() {
       expect(controller.phase, TerminalUploadPhase.success);
       expect(
         session
-            .writtenFiles['/home/u/.local/share/tunn.sh/uploads/2026-07-04/empty.txt'],
+            .writtenFiles['/home/u/.cache/tunn.sh/uploads/2026-07-04/empty.txt'],
         isEmpty,
-      );
-    });
-
-    test(
-      'cleanup deletes only manifest-listed files past the cutoff',
-      () async {
-        final controller = buildController(
-          host: buildHost('h1').copyWith(uploadCleanupDays: 7),
-        );
-        manifest.entries['h1'] = [
-          UploadManifestEntry(
-            path: '/home/u/.local/share/tunn.sh/uploads/2026-06-01/old.png',
-            uploadedAt: DateTime.utc(2026, 6),
-          ),
-          UploadManifestEntry(
-            path: '/home/u/.local/share/tunn.sh/uploads/2026-07-03/fresh.png',
-            uploadedAt: DateTime.utc(2026, 7, 3),
-          ),
-        ];
-        controller.prepare([
-          _file('new.txt', [1]),
-        ]);
-
-        await controller.uploadAll();
-
-        expect(session.deletedPaths, [
-          '/home/u/.local/share/tunn.sh/uploads/2026-06-01/old.png',
-        ]);
-        final kept = manifest.entries['h1']!.map((e) => e.path).toList();
-        expect(
-          kept,
-          isNot(contains('/home/u/.local/share/tunn.sh/uploads/2026-06-01/old.png')),
-        );
-        expect(
-          kept,
-          contains('/home/u/.local/share/tunn.sh/uploads/2026-07-03/fresh.png'),
-        );
-        expect(
-          kept,
-          contains('/home/u/.local/share/tunn.sh/uploads/2026-07-04/new.txt'),
-        );
-      },
-    );
-
-    test('never deletes when cleanup is disabled', () async {
-      final controller = buildController();
-      manifest.entries['h1'] = [
-        UploadManifestEntry(
-          path: '/somewhere/ancient.png',
-          uploadedAt: DateTime.utc(2020),
-        ),
-      ];
-      controller.prepare([
-        _file('new.txt', [1]),
-      ]);
-
-      await controller.uploadAll();
-
-      expect(session.deletedPaths, isEmpty);
-      expect(
-        manifest.entries['h1']!.map((e) => e.path),
-        contains('/somewhere/ancient.png'),
       );
     });
   });
@@ -505,7 +341,6 @@ void main() {
             workspace: workspace,
             themeController: themeController,
             sftpRepository: FakeSftpRepository(sftpSession),
-            uploadManifestRepository: InMemoryUploadManifest(),
             uploadFilePicker: () async => [
               _file('my shot.png', [9, 9]),
             ],
@@ -574,7 +409,6 @@ void main() {
             workspace: workspace,
             themeController: themeController,
             sftpRepository: ThrowingSftpRepository(),
-            uploadManifestRepository: InMemoryUploadManifest(),
             uploadFilePicker: () async => [
               _file('a.txt', [1]),
             ],
@@ -625,7 +459,6 @@ void main() {
         repository: FakeSftpRepository(
           FakeSftpSession(home: '/home/u', tree: {'/home/u': []}),
         ),
-        manifest: InMemoryUploadManifest(),
         now: () => fixedNow,
       );
       addTearDown(controller.dispose);

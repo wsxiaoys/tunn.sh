@@ -8,8 +8,7 @@ import 'package:conduit/features/terminal/domain/term_state.dart';
 ///
 ///   {"room":"ab12","self":"meng",
 ///    "nodes":[{"name":"laptop","online":true,"platform":"darwin/arm64",
-///              "note":"","host_key":"ssh-ed25519 AAAA…",
-///              "uploads":"/home/u/.local/share/tunn.sh/uploads"}]}
+///              "note":"","host_key":"ssh-ed25519 AAAA…"}]}
 ///
 /// This model is the client-side twin of `internal/server/info.go`'s
 /// `infoOutput`. Parsing is tolerant: an SSH banner or a stray line before the
@@ -182,7 +181,6 @@ class RoomNode {
     this.platform = '',
     this.note = '',
     this.hostKey = '',
-    this.uploads = '',
     this.shell = '',
     this.agents = const [],
   });
@@ -196,11 +194,6 @@ class RoomNode {
   /// (`ssh-ed25519 AAAA…`). Shown to the caller for out-of-band verification;
   /// empty when the node did not report one.
   final String hostKey;
-
-  /// The absolute uploads root the node advertised (its resolved XDG data dir),
-  /// with dated subdirectories beneath it. Empty when the node advertised none,
-  /// so the client falls back to the XDG data default.
-  final String uploads;
 
   /// The node's advertised `--shell` command line (e.g. `herdr`,
   /// `zellij attach -c tunn`). The terminal reads it to decide which
@@ -226,7 +219,6 @@ class RoomNode {
       platform: json['platform'] as String? ?? '',
       note: json['note'] as String? ?? '',
       hostKey: json['host_key'] as String? ?? '',
-      uploads: json['uploads'] as String? ?? '',
       shell: json['shell'] as String? ?? '',
       agents: agents,
     );
@@ -242,7 +234,6 @@ class RoomNode {
     'platform': platform,
     'note': note,
     'host_key': hostKey,
-    'uploads': uploads,
     'shell': shell,
   };
 }
