@@ -44,8 +44,9 @@ const (
 	// without the node reconnecting. An old server ignores it.
 	TypeCandidates = "candidates"
 	// TypeAgents is a node → server full replacement snapshot of the coding
-	// agents running in the node's muxer tabs (Msg.Seq, Msg.Agents), sent on
-	// connect and whenever the snapshot changes. An old server ignores it.
+	// agents running in the node's muxer tabs (Msg.Seq, Msg.Blob), sealed end
+	// to end for authorized recipients and sent on connect, recipient change,
+	// and whenever the snapshot changes. An old server ignores it.
 	TypeAgents = "agents"
 	TypeError  = "error" // server → node, fatal; the server hangs up
 )
@@ -61,6 +62,15 @@ type Candidate struct {
 	Type string `json:"type"`
 	Host string `json:"host"`
 	Port int    `json:"port"`
+}
+
+// AgentsBlob is an end-to-end encrypted and host-signed agent snapshot carried
+// in TypeAgents and `info --json`. The edge relays and stores it without
+// reading or validating its contents.
+type AgentsBlob struct {
+	CT   string            `json:"ct"`
+	Sig  string            `json:"sig"`
+	Keys map[string]string `json:"keys"`
 }
 
 // Msg is one control message. Fields are used depending on Type.
@@ -102,9 +112,9 @@ type Msg struct {
 	// inner SSH session on this node.
 	AuthorizedKeys []string `json:"authorized_keys,omitempty"`
 
-	// agents (node → server live agent snapshot)
-	Seq    uint64  `json:"seq,omitempty"`
-	Agents []Agent `json:"agents,omitempty"`
+	// agents (node → server live sealed agent snapshot)
+	Seq  uint64      `json:"seq,omitempty"`
+	Blob *AgentsBlob `json:"blob,omitempty"`
 
 	// error
 	Error string `json:"error,omitempty"`

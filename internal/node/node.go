@@ -153,7 +153,7 @@ func Run(ctx context.Context, cfg Config) error {
 
 	// Start the muxer agent observer for the process lifetime so per-tab since
 	// timestamps survive a relay reconnect.
-	agents := newAgentObserver(cfg.Shell, cfg.Log)
+	agents := newAgentObserver(cfg.Shell, hostKey, cfg.Log)
 	srv.agents = agents
 	go agents.serve(ctx)
 
@@ -564,9 +564,12 @@ func handshake(sess *yamux.Session, cfg Config, srv *innerServer, direct *direct
 	// on this stream; clear it when the connection ends.
 	direct.setControl(ctrl)
 	defer direct.setControl(nil)
+	// Inject room ID and authorized recipients BEFORE attaching the control
+	// stream so the initial sealed agent snapshot has both populated.
+	srv.agents.setRoom(w.Room)
+	srv.setKeys(w.AuthorizedKeys)
 	srv.agents.setControl(ctrl)
 	defer srv.agents.setControl(nil)
-	srv.setKeys(w.AuthorizedKeys)
 
 	// Record the live connection for `tunn status` (best-effort; the writer
 	// drops any error). The direct fields are re-refreshed later by the STUN

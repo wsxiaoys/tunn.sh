@@ -490,48 +490,70 @@ func TestWriteInfoJSONRegionAndSince(t *testing.T) {
 	}
 }
 
-// Plain-text `info` prints an indented `agents:` line under each online node
-// with ≥1 agent, keeps the exact single-line layout for nodes without agents,
-// and never shows agents on offline nodes. `info --json` carries `agents` on
-// online nodes and omits it on offline ones.
+// Plain-text `info` does not print any `agents:` line (the edge cannot read
+// the sealed envelope). `info --json` carries `nodes[].blob` trimmed to the
+// caller's single key entry, omits `blob` entirely when the caller has no entry
+// or the node is offline, and never includes `nodes[].agents`.
 func TestWriteInfoAndJSONAgents(t *testing.T) {
 	s := &Server{Public: ParsePublic("tunn.sh")}
-	admin := store.Member{Name: "admin", Key: "a", Access: store.Access{Kind: store.KindSSH}}
+	adminKey := testKey(t)
+	otherKey := testKey(t)
+	admin := store.Member{Name: "admin", Key: adminKey, Access: store.Access{Kind: store.KindSSH}}
+	other := store.Member{Name: "other", Key: otherKey, Access: store.Access{Kind: store.KindSSH}}
+	adminFP := admin.Fingerprint()
+	otherFP := other.Fingerprint()
+
 	gpu := store.Member{Name: "gpu", Key: "g", Access: store.Access{Node: true}}
 	box := store.Member{Name: "box", Key: "b", Access: store.Access{Node: true}}
 	mac := store.Member{Name: "mac", Key: "m", Access: store.Access{Node: true}}
-	room := store.Room{ID: "hazy-gecko-59", Members: []store.Member{admin, gpu, box, mac}}
+	room := store.Room{ID: "hazy-gecko-59", Members: []store.Member{admin, other, gpu, box, mac}}
 	online := []mesh.NodeInfo{
 		{Name: "box", Key: "b", Platform: "linux/amd64"},
 		{Name: "gpu", Key: "g", Platform: "linux/amd64"},
 	}
-	agents := map[string][]proto.Agent{
+	blobs := map[string]*proto.AgentsBlob{
 		"g": {
-			{Tab: "p1", Title: "train", State: "working", Since: "2026-12-04T12:00:00Z"},
-			{Tab: "p2", Title: "review", State: "blocked", Kind: "permission", Since: "2026-12-04T12:01:00Z"},
+			CT:  "ct-gpu",
+			Sig: "sig-gpu",
+			Keys: map[string]string{
+				adminFP: "dek-for-admin",
+				otherFP: "dek-for-other",
+			},
 		},
-		// Even if an offline key somehow appeared in the map, offline nodes must not show it.
+		// box has a blob, but ONLY for other (not admin) -> admin must see blob omitted.
+		"b": {
+			CT:  "ct-box",
+			Sig: "sig-box",
+			Keys: map[string]string{
+				otherFP: "dek-box-other",
+			},
+		},
+		// Even if an offline key somehow appeared in the map, offline nodes must omit blob.
 		"m": {
-			{Tab: "p9", Title: "stale", State: "idle", Since: "2026-12-04T11:00:00Z"},
+			CT:   "ct-stale",
+			Sig:  "sig-stale",
+			Keys: map[string]string{adminFP: "dek-stale"},
 		},
 	}
 
 	var b bytes.Buffer
-	s.writeInfoWithAgents(&b, room, admin, online, agents)
+	s.writeInfo(&b, room, admin, online)
 	want := `room hazy-gecko-59 · you are admin (2/3 online)
 
 box   linux/amd64      ssh tunn.sh+box
 
 gpu   linux/amd64      ssh tunn.sh+gpu
-  agents: train (working), review (blocked/permission)
 
 mac   offline
 `
 	if b.String() != want {
-		t.Errorf("plain info with agents:\n%s\nwant:\n%s", b.String(), want)
+		t.Errorf("plain info:\n%s\nwant:\n%s", b.String(), want)
+	}
+	if strings.Contains(b.String(), "agents:") {
+		t.Errorf("plain info must not contain agents: line:\n%s", b.String())
 	}
 
-	rawBytes, err := marshalInfoJSONWithAgents(room, admin, online, agents)
+	rawBytes, err := marshalInfoJSONWithAgents(room, admin, online, blobs)
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -543,19 +565,27 @@ mac   offline
 	for _, n := range out.Nodes {
 		byName[n.Name] = n
 	}
-	if len(byName["gpu"].Agents) != 2 || byName["gpu"].Agents[1].Kind != "permission" {
-		t.Errorf("online gpu agents = %+v, want 2 agents", byName["gpu"].Agents)
+	if byName["gpu"].Blob == nil {
+		t.Fatalf("online gpu blob = nil, want trimmed blob for admin")
 	}
-	if len(byName["box"].Agents) != 0 {
-		t.Errorf("online box without agents = %+v, want empty", byName["box"].Agents)
+	if byName["gpu"].Blob.CT != "ct-gpu" || byName["gpu"].Blob.Sig != "sig-gpu" {
+		t.Errorf("gpu blob ct/sig = %+v", byName["gpu"].Blob)
 	}
-	if len(byName["mac"].Agents) != 0 {
-		t.Errorf("offline mac must omit agents: %+v", byName["mac"].Agents)
+	if len(byName["gpu"].Blob.Keys) != 1 || byName["gpu"].Blob.Keys[adminFP] != "dek-for-admin" {
+		t.Errorf("gpu blob.Keys = %+v, want only admin entry %q", byName["gpu"].Blob.Keys, adminFP)
 	}
-	// Verify JSON key omission on offline/empty nodes.
+	if byName["box"].Blob != nil {
+		t.Errorf("online box without caller key entry must omit blob: %+v", byName["box"].Blob)
+	}
+	if byName["mac"].Blob != nil {
+		t.Errorf("offline mac must omit blob: %+v", byName["mac"].Blob)
+	}
+	// Verify JSON key omission and no other-caller key or stale blob leakage.
 	raw := string(rawBytes)
-	if strings.Contains(raw, `"stale"`) {
-		t.Errorf("offline node leaked stale agent into JSON: %s", raw)
+	for _, forbidden := range []string{`"agents"`, `"dek-for-other"`, `"ct-box"`, `"ct-stale"`} {
+		if strings.Contains(raw, forbidden) {
+			t.Errorf("JSON leaked %s: %s", forbidden, raw)
+		}
 	}
 }
 
@@ -651,7 +681,7 @@ func TestCmdInfoWatch(t *testing.T) {
 		close(lines)
 	}()
 
-	// 1) Initial line arrives immediately with no agents.
+	// 1) Initial line arrives immediately with no blob.
 	var first infoOutput
 	select {
 	case l := <-lines:
@@ -661,8 +691,8 @@ func TestCmdInfoWatch(t *testing.T) {
 	case <-time.After(2 * time.Second):
 		t.Fatal("timed out waiting for initial watch line")
 	}
-	if len(first.Nodes) != 1 || len(first.Nodes[0].Agents) != 0 {
-		t.Fatalf("first watch line = %+v, want 1 online node with 0 agents", first)
+	if len(first.Nodes) != 1 || first.Nodes[0].Blob != nil {
+		t.Fatalf("first watch line = %+v, want 1 online node with nil blob", first)
 	}
 
 	// 2) No spurious second line while nothing changes.
@@ -672,13 +702,19 @@ func TestCmdInfoWatch(t *testing.T) {
 	case <-time.After(80 * time.Millisecond):
 	}
 
-	// 3) Node sends TypeAgents -> second line arrives with the agent.
+	// 3) Node sends TypeAgents -> second line arrives with blob trimmed to admin.
+	adminFP := store.Member{Key: adminKey}.Fingerprint()
 	if err := ctrl.Send(proto.Msg{
 		Type: proto.TypeAgents,
 		Seq:  1,
-		Agents: []proto.Agent{{
-			Tab: "p1", Title: "fix", State: "working", Since: "2026-12-04T12:00:00Z",
-		}},
+		Blob: &proto.AgentsBlob{
+			CT:  "ct-watch-1",
+			Sig: "sig-watch-1",
+			Keys: map[string]string{
+				adminFP:        "dek-admin",
+				"SHA256:other": "dek-other",
+			},
+		},
 	}); err != nil {
 		t.Fatal(err)
 	}
@@ -691,7 +727,9 @@ func TestCmdInfoWatch(t *testing.T) {
 	case <-time.After(2 * time.Second):
 		t.Fatal("timed out waiting for second watch line after agent change")
 	}
-	if len(second.Nodes) != 1 || len(second.Nodes[0].Agents) != 1 || second.Nodes[0].Agents[0].State != "working" {
+	if len(second.Nodes) != 1 || second.Nodes[0].Blob == nil ||
+		second.Nodes[0].Blob.CT != "ct-watch-1" ||
+		len(second.Nodes[0].Blob.Keys) != 1 || second.Nodes[0].Blob.Keys[adminFP] != "dek-admin" {
 		t.Fatalf("second watch line = %+v", second)
 	}
 

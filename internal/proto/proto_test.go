@@ -2,10 +2,21 @@ package proto
 
 import (
 	"bytes"
+	"crypto/ed25519"
+	"crypto/sha512"
+	"encoding/base64"
+	"encoding/hex"
 	"encoding/json"
 	"errors"
+	"os"
+	"path/filepath"
 	"strings"
 	"testing"
+
+	"golang.org/x/crypto/curve25519"
+	"golang.org/x/crypto/nacl/box"
+	"golang.org/x/crypto/nacl/secretbox"
+	"golang.org/x/crypto/ssh"
 
 	"tunn.sh/internal/stun"
 )
@@ -370,15 +381,13 @@ func TestTypeAgentsJSONAndSanitize(t *testing.T) {
 	msg := Msg{
 		Type: TypeAgents,
 		Seq:  7,
-		Agents: []Agent{{
-			Tab:            "pane-1",
-			Title:          "fix bug",
-			Workspace:      "ws-1",
-			WorkspaceLabel: "api",
-			State:          "blocked",
-			Kind:           "permission",
-			Since:          "2026-12-04T12:00:00Z",
-		}},
+		Blob: &AgentsBlob{
+			CT:  "Y2lwaGVydGV4dA==",
+			Sig: "c2lnbmF0dXJl",
+			Keys: map[string]string{
+				"SHA256:testfp": "c2VhbGVkZGVr",
+			},
+		},
 	}
 	b, err := json.Marshal(msg)
 	if err != nil {
@@ -388,13 +397,10 @@ func TestTypeAgentsJSONAndSanitize(t *testing.T) {
 	for _, want := range []string{
 		`"type":"agents"`,
 		`"seq":7`,
-		`"tab":"pane-1"`,
-		`"title":"fix bug"`,
-		`"workspace":"ws-1"`,
-		`"workspace_label":"api"`,
-		`"state":"blocked"`,
-		`"kind":"permission"`,
-		`"since":"2026-12-04T12:00:00Z"`,
+		`"blob":{`,
+		`"ct":"Y2lwaGVydGV4dA=="`,
+		`"sig":"c2lnbmF0dXJl"`,
+		`"keys":{"SHA256:testfp":"c2VhbGVkZGVr"}`,
 	} {
 		if !strings.Contains(raw, want) {
 			t.Errorf("JSON missing %s: %s", want, raw)
@@ -404,7 +410,9 @@ func TestTypeAgentsJSONAndSanitize(t *testing.T) {
 	if err := json.Unmarshal(b, &got); err != nil {
 		t.Fatal(err)
 	}
-	if got.Type != TypeAgents || got.Seq != 7 || len(got.Agents) != 1 || got.Agents[0] != msg.Agents[0] {
+	if got.Type != TypeAgents || got.Seq != 7 || got.Blob == nil ||
+		got.Blob.CT != msg.Blob.CT || got.Blob.Sig != msg.Blob.Sig ||
+		len(got.Blob.Keys) != 1 || got.Blob.Keys["SHA256:testfp"] != "c2VhbGVkZGVr" {
 		t.Fatalf("round-trip = %+v, want %+v", got, msg)
 	}
 
@@ -562,5 +570,153 @@ func TestSanitizeAgentsValidatesPastCapAndSinceRFC3339(t *testing.T) {
 	if got[0].Tab != "p1" || got[0].Title != "abc" || got[0].Workspace != "ws" ||
 		got[0].WorkspaceLabel != "lbl" {
 		t.Fatalf("CR/C1 not stripped cleanly: %+v", got[0])
+	}
+}
+
+func TestAgentsEnvelopeGoldenVector(t *testing.T) {
+	raw, err := os.ReadFile(filepath.Join("testdata", "agents_envelope.json"))
+	if err != nil {
+		t.Fatalf("read golden fixture: %v", err)
+	}
+	var vec struct {
+		HostSeed      string            `json:"host_seed"`
+		RecipientSeed string            `json:"recipient_seed"`
+		RoomID        string            `json:"room_id"`
+		Plaintext     string            `json:"plaintext"`
+		DEK           string            `json:"dek"`
+		Nonce         string            `json:"nonce"`
+		CT            string            `json:"ct"`
+		Sig           string            `json:"sig"`
+		Keys          map[string]string `json:"keys"`
+	}
+	if err := json.Unmarshal(raw, &vec); err != nil {
+		t.Fatalf("unmarshal golden fixture: %v", err)
+	}
+
+	hostSeed, err := hex.DecodeString(vec.HostSeed)
+	if err != nil || len(hostSeed) != ed25519.SeedSize {
+		t.Fatalf("bad host_seed: %v (len %d)", err, len(hostSeed))
+	}
+	recipSeed, err := hex.DecodeString(vec.RecipientSeed)
+	if err != nil || len(recipSeed) != ed25519.SeedSize {
+		t.Fatalf("bad recipient_seed: %v (len %d)", err, len(recipSeed))
+	}
+	dekSlice, err := hex.DecodeString(vec.DEK)
+	if err != nil || len(dekSlice) != 32 {
+		t.Fatalf("bad dek: %v (len %d)", err, len(dekSlice))
+	}
+	nonceSlice, err := hex.DecodeString(vec.Nonce)
+	if err != nil || len(nonceSlice) != 24 {
+		t.Fatalf("bad nonce: %v (len %d)", err, len(nonceSlice))
+	}
+	var dek [32]byte
+	copy(dek[:], dekSlice)
+	var nonce [24]byte
+	copy(nonce[:], nonceSlice)
+
+	// 1) Plaintext must parse as a valid {"agents":[...]} payload.
+	var payload struct {
+		Items []Agent `json:"agents"`
+	}
+	if err := json.Unmarshal([]byte(vec.Plaintext), &payload); err != nil {
+		t.Fatalf("plaintext is not valid agents payload: %v", err)
+	}
+	if len(payload.Items) != 1 || payload.Items[0].Tab != "pane-1" {
+		t.Fatalf("unexpected golden plaintext payload: %+v", payload)
+	}
+
+	// 2) Reproduce ct byte-for-byte from nonce || secretbox.Seal(plaintext, nonce, dek).
+	ctRaw := make([]byte, len(nonce), len(nonce)+len(vec.Plaintext)+secretbox.Overhead)
+	copy(ctRaw, nonce[:])
+	ctRaw = secretbox.Seal(ctRaw, []byte(vec.Plaintext), &nonce, &dek)
+	wantCT := base64.StdEncoding.EncodeToString(ctRaw)
+	if vec.CT != wantCT {
+		t.Fatalf("pinned ct mismatch:\ngot:  %s\nwant: %s", vec.CT, wantCT)
+	}
+
+	// 3) Reproduce sig byte-for-byte over room_id + ":" + ct.
+	hostPriv := ed25519.NewKeyFromSeed(hostSeed)
+	hostPub := hostPriv.Public().(ed25519.PublicKey)
+	sigRaw := ed25519.Sign(hostPriv, []byte(vec.RoomID+":"+vec.CT))
+	wantSig := base64.StdEncoding.EncodeToString(sigRaw)
+	if vec.Sig != wantSig {
+		t.Fatalf("pinned sig mismatch:\ngot:  %s\nwant: %s", vec.Sig, wantSig)
+	}
+	if !ed25519.Verify(hostPub, []byte(vec.RoomID+":"+vec.CT), sigRaw) {
+		t.Fatal("ed25519.Verify failed on golden sig")
+	}
+
+	// 4) Derive recipient fingerprint and X25519 keypair, open keys[fp] -> dek.
+	recipPriv := ed25519.NewKeyFromSeed(recipSeed)
+	recipPub := recipPriv.Public().(ed25519.PublicKey)
+	sshPub, err := ssh.NewPublicKey(recipPub)
+	if err != nil {
+		t.Fatalf("ssh.NewPublicKey: %v", err)
+	}
+	fp := ssh.FingerprintSHA256(sshPub)
+	sealedB64, ok := vec.Keys[fp]
+	if !ok {
+		t.Fatalf("golden keys missing recipient fp %q (have %v)", fp, vec.Keys)
+	}
+	sealed, err := base64.StdEncoding.DecodeString(sealedB64)
+	if err != nil {
+		t.Fatalf("base64 decode keys[%s]: %v", fp, err)
+	}
+	if len(sealed) != 80 {
+		t.Fatalf("sealed box length = %d, want 80", len(sealed))
+	}
+	h := sha512.Sum512(recipSeed)
+	var xPriv [32]byte
+	copy(xPriv[:], h[:32])
+	xPriv[0] &= 248
+	xPriv[31] &= 127
+	xPriv[31] |= 64
+	xPubSlice, err := curve25519.X25519(xPriv[:], curve25519.Basepoint)
+	if err != nil {
+		t.Fatalf("curve25519.X25519: %v", err)
+	}
+	var xPub [32]byte
+	copy(xPub[:], xPubSlice)
+
+	gotDEK, ok := box.OpenAnonymous(nil, sealed, &xPub, &xPriv)
+	if !ok {
+		t.Fatal("box.OpenAnonymous failed on golden keys entry")
+	}
+	if !bytes.Equal(gotDEK, dek[:]) {
+		t.Fatalf("opened DEK = %x, want %x", gotDEK, dek)
+	}
+
+	// 5) Open ct using the recovered DEK and verify plaintext byte-for-byte.
+	ctBytes, err := base64.StdEncoding.DecodeString(vec.CT)
+	if err != nil || len(ctBytes) < 24+secretbox.Overhead {
+		t.Fatalf("decode ct: %v (len %d)", err, len(ctBytes))
+	}
+	var gotNonce [24]byte
+	copy(gotNonce[:], ctBytes[:24])
+	var recoveredDEK [32]byte
+	copy(recoveredDEK[:], gotDEK)
+	plain, ok := secretbox.Open(nil, ctBytes[24:], &gotNonce, &recoveredDEK)
+	if !ok {
+		t.Fatal("secretbox.Open failed on golden ct")
+	}
+	if string(plain) != vec.Plaintext {
+		t.Fatalf("opened plaintext = %q, want %q", string(plain), vec.Plaintext)
+	}
+
+	// 6) Tampering with any pinned output must fail verification.
+	badSig := append([]byte(nil), sigRaw...)
+	badSig[0] ^= 0xff
+	if ed25519.Verify(hostPub, []byte(vec.RoomID+":"+vec.CT), badSig) {
+		t.Fatal("tampered sig unexpectedly verified")
+	}
+	badSealed := append([]byte(nil), sealed...)
+	badSealed[len(badSealed)-1] ^= 0xff
+	if _, ok := box.OpenAnonymous(nil, badSealed, &xPub, &xPriv); ok {
+		t.Fatal("tampered sealed box unexpectedly opened")
+	}
+	badCT := append([]byte(nil), ctBytes...)
+	badCT[len(badCT)-1] ^= 0xff
+	if _, ok := secretbox.Open(nil, badCT[24:], &gotNonce, &recoveredDEK); ok {
+		t.Fatal("tampered ct unexpectedly opened")
 	}
 }

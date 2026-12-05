@@ -176,13 +176,14 @@ type infoNode struct {
 	// Omitted when the node reported none (an old node or offline), so a
 	// legacy node's info line is unchanged.
 	Since *time.Time `json:"since,omitempty"`
-	// Agents lists the coding agents running in this online node's muxer tabs.
-	// Omitted when the node is offline or has no reported agents.
-	Agents []proto.Agent `json:"agents,omitempty"`
+	// Blob is the online node's sealed agent snapshot, trimmed to the caller's
+	// single key entry. Omitted when the node is offline, has no blob, or has
+	// no entry for this caller.
+	Blob *proto.AgentsBlob `json:"blob,omitempty"`
 }
 
-// onlineAgents batch-reads the agent snapshots for the online nodes once.
-func (s *Server) onlineAgents(online []mesh.NodeInfo) map[string][]proto.Agent {
+// onlineAgents batch-reads the sealed agent blobs for the online nodes once.
+func (s *Server) onlineAgents(online []mesh.NodeInfo) map[string]*proto.AgentsBlob {
 	if s.Mesh == nil || len(online) == 0 {
 		return nil
 	}
@@ -198,11 +199,29 @@ func (s *Server) marshalInfoJSON(room store.Room, me store.Member, online []mesh
 	return marshalInfoJSONWithAgents(room, me, online, s.onlineAgents(online))
 }
 
-func marshalInfoJSONWithAgents(room store.Room, me store.Member, online []mesh.NodeInfo, agents map[string][]proto.Agent) ([]byte, error) {
+// trimBlobForCaller returns a copy of b containing only the caller's single
+// key entry, or nil when b is nil or has no entry for fp.
+func trimBlobForCaller(b *proto.AgentsBlob, fp string) *proto.AgentsBlob {
+	if b == nil || fp == "" {
+		return nil
+	}
+	entry, ok := b.Keys[fp]
+	if !ok {
+		return nil
+	}
+	return &proto.AgentsBlob{
+		CT:   b.CT,
+		Sig:  b.Sig,
+		Keys: map[string]string{fp: entry},
+	}
+}
+
+func marshalInfoJSONWithAgents(room store.Room, me store.Member, online []mesh.NodeInfo, blobs map[string]*proto.AgentsBlob) ([]byte, error) {
 	on := map[string]mesh.NodeInfo{}
 	for _, n := range online {
 		on[n.Key] = n
 	}
+	callerFP := me.Fingerprint()
 	nodes := mesh.Reachable(room, me)
 	out := infoOutput{Room: room.ID, Self: me.Name, Nodes: make([]infoNode, 0, len(nodes))}
 	for _, m := range nodes {
@@ -218,8 +237,8 @@ func marshalInfoJSONWithAgents(room store.Room, me store.Member, online []mesh.N
 				since := node.Since
 				n.Since = &since
 			}
-			if a := agents[m.Key]; len(a) > 0 {
-				n.Agents = a
+			if b := trimBlobForCaller(blobs[m.Key], callerFP); b != nil {
+				n.Blob = b
 			}
 		}
 		out.Nodes = append(out.Nodes, n)
@@ -243,13 +262,8 @@ func (s *Server) writeInfoJSON(w io.Writer, room store.Room, me store.Member, on
 // writeInfo prints what you need to act: one block per node you
 // can reach — its name, OS/arch and the login command, its note, and then
 // a blank line before the next node. A note that does not fit the inline
-// column wraps in full under its node. Online nodes with reported agents print
-// an indented `agents:` summary line beneath their row.
+// column wraps in full under its node.
 func (s *Server) writeInfo(w io.Writer, room store.Room, me store.Member, online []mesh.NodeInfo) {
-	s.writeInfoWithAgents(w, room, me, online, s.onlineAgents(online))
-}
-
-func (s *Server) writeInfoWithAgents(w io.Writer, room store.Room, me store.Member, online []mesh.NodeInfo, agents map[string][]proto.Agent) {
 	on := map[string]mesh.NodeInfo{}
 	for _, n := range online {
 		on[n.Key] = n
@@ -285,7 +299,6 @@ func (s *Server) writeInfoWithAgents(w io.Writer, room store.Room, me store.Memb
 	maxNote := 0
 	type row struct {
 		name, status, net, note, cmd string
-		agents                       []proto.Agent
 	}
 	rows := make([]row, 0, len(nodes))
 	for _, m := range nodes {
@@ -294,7 +307,6 @@ func (s *Server) writeInfoWithAgents(w io.Writer, room store.Room, me store.Memb
 			r.status = orDash(node.Platform)
 			r.net = netLabel(node)
 			r.cmd = mesh.JumpCmd(relay, m.Name)
-			r.agents = agents[m.Key]
 		} else {
 			r.status = "offline"
 		}
@@ -339,9 +351,6 @@ func (s *Server) writeInfoWithAgents(w io.Writer, room store.Room, me store.Memb
 			for _, seg := range segs[1:] {
 				fmt.Fprintln(w, strings.Repeat(" ", indent)+seg)
 			}
-			if al := formatAgentsLine(r.agents); al != "" {
-				fmt.Fprintln(w, al)
-			}
 		}
 		return
 	}
@@ -360,31 +369,7 @@ func (s *Server) writeInfoWithAgents(w io.Writer, room store.Room, me store.Memb
 		for _, seg := range wrapWords(r.note, noteBlockW) {
 			fmt.Fprintln(w, "  "+seg)
 		}
-		if al := formatAgentsLine(r.agents); al != "" {
-			fmt.Fprintln(w, al)
-		}
 	}
-}
-
-// formatAgentsLine formats an indented `agents:` summary line for an online
-// node with ≥1 reported agents, or "" when there are none.
-func formatAgentsLine(agents []proto.Agent) string {
-	if len(agents) == 0 {
-		return ""
-	}
-	parts := make([]string, 0, len(agents))
-	for _, a := range agents {
-		name := a.Title
-		if name == "" {
-			name = "agent"
-		}
-		state := a.State
-		if a.State == "blocked" && a.Kind != "" {
-			state += "/" + a.Kind
-		}
-		parts = append(parts, fmt.Sprintf("%s (%s)", name, state))
-	}
-	return "  agents: " + strings.Join(parts, ", ")
 }
 
 // netLabel is the compact `region · nat · up <dur>` cell written for an online

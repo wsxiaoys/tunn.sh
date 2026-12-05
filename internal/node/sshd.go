@@ -55,9 +55,10 @@ type innerServer struct {
 	// handshake simply records nothing).
 	status *statusWriter
 
-	mu   sync.RWMutex
-	keys map[string]bool // ssh wire-format public keys
-	fps  map[string]bool // SHA256 fingerprints of authorized keys (for conn tracking)
+	mu          sync.RWMutex
+	keys        map[string]bool              // ssh wire-format public keys
+	fps         map[string]bool              // SHA256 fingerprints of authorized keys (for conn tracking)
+	ed25519Keys map[string]ed25519.PublicKey // SHA256 fingerprint → raw Ed25519 public key (for E2EE agents)
 
 	// sshConns are the active inner SSH connections, keyed by the caller's key
 	// fingerprint. The relay terminates *relayed* sessions on revocation, but a
@@ -106,7 +107,8 @@ func newInnerServer(hostKey ed25519.PrivateKey, shell string) *innerServer {
 	}
 	s := &innerServer{hostKey: signer, hostPriv: hostKey, shell: shell,
 		keys: map[string]bool{}, fps: map[string]bool{},
-		sshConns: map[*ssh.ServerConn]string{}}
+		ed25519Keys: map[string]ed25519.PublicKey{},
+		sshConns:    map[*ssh.ServerConn]string{}}
 	s.cfg = &ssh.ServerConfig{
 		ServerVersion: "SSH-2.0-tunn.sh-node",
 		PublicKeyCallback: func(_ ssh.ConnMetadata, key ssh.PublicKey) (*ssh.Permissions, error) {
@@ -131,17 +133,26 @@ func newInnerServer(hostKey ed25519.PrivateKey, shell string) *innerServer {
 func (s *innerServer) setKeys(lines []string) {
 	keys := map[string]bool{}
 	fps := map[string]bool{}
+	edKeys := map[string]ed25519.PublicKey{}
 	for _, l := range lines {
 		pk, _, _, _, err := ssh.ParseAuthorizedKey([]byte(l))
 		if err != nil {
 			continue
 		}
+		fp := ssh.FingerprintSHA256(pk)
 		keys[string(pk.Marshal())] = true
-		fps[ssh.FingerprintSHA256(pk)] = true
+		fps[fp] = true
+		if pk.Type() == ssh.KeyAlgoED25519 {
+			if cpk, ok := pk.(ssh.CryptoPublicKey); ok {
+				if edPub, ok := cpk.CryptoPublicKey().(ed25519.PublicKey); ok && len(edPub) == ed25519.PublicKeySize {
+					edKeys[fp] = edPub
+				}
+			}
+		}
 	}
 	s.mu.Lock()
 	prevFps := s.fps
-	s.keys, s.fps = keys, fps
+	s.keys, s.fps, s.ed25519Keys = keys, fps, edKeys
 	var revoked []*ssh.ServerConn
 	for sc, fp := range s.sshConns {
 		if !fps[fp] {
@@ -149,6 +160,7 @@ func (s *innerServer) setKeys(lines []string) {
 		}
 	}
 	s.mu.Unlock()
+	s.agents.setRecipients(edKeys)
 	// Removing a previously authorized caller key invalidates every direct
 	// (rung-3) TLS session ticket minted while it was authorized: rotating the
 	// node's ticket key makes the next ticket-only dial fail to resume and be

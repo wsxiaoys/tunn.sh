@@ -5,10 +5,9 @@ import (
 	"time"
 )
 
-// Agent is one coding-agent tab reported by a node over the control stream
-// (TypeAgents), persisted in Redis (tunn:node:<key>:agents), and surfaced under
-// each online node in `info --json`. Msg (AgentStatus.Msg) is explicitly
-// omitted: the relay carries only structured status metadata.
+// Agent is one coding-agent tab reported by a node inside the sealed
+// TypeAgents payload ({"agents":[...]}). Msg (AgentStatus.Msg) is explicitly
+// omitted: the snapshot carries only structured status metadata.
 type Agent struct {
 	Tab            string `json:"tab"`
 	Title          string `json:"title,omitempty"`
@@ -19,10 +18,11 @@ type Agent struct {
 	Since          string `json:"since,omitempty"`
 }
 
-// Agent sanitization bounds.
+// Agent sanitization and envelope bounds.
 const (
 	MaxAgentsPerNode   = 32
 	MaxAgentFieldBytes = 120
+	MaxAgentsBlobBytes = 8 * 1024
 )
 
 // ValidAgentState reports whether s is one of the five contract agent states.

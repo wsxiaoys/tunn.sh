@@ -2,20 +2,111 @@ package node
 
 import (
 	"context"
+	"crypto/ed25519"
+	"crypto/rand"
+	"crypto/rsa"
+	"crypto/sha512"
+	"encoding/base64"
+	"encoding/json"
 	"errors"
 	"io"
 	"net"
+	"strings"
 	"sync"
 	"sync/atomic"
 	"testing"
 	"time"
 
+	"golang.org/x/crypto/curve25519"
+	"golang.org/x/crypto/nacl/box"
+	"golang.org/x/crypto/nacl/secretbox"
+	"golang.org/x/crypto/ssh"
+
 	"tunn.sh/internal/proto"
 )
 
+func testEd25519Pair(t *testing.T) (ed25519.PublicKey, ed25519.PrivateKey, string, string) {
+	t.Helper()
+	pub, priv, err := ed25519.GenerateKey(rand.Reader)
+	if err != nil {
+		t.Fatal(err)
+	}
+	sshPub, err := ssh.NewPublicKey(pub)
+	if err != nil {
+		t.Fatal(err)
+	}
+	fp := ssh.FingerprintSHA256(sshPub)
+	authLine := strings.TrimSpace(string(ssh.MarshalAuthorizedKey(sshPub)))
+	return pub, priv, fp, authLine
+}
+
+func openTestBlob(t *testing.T, blob *proto.AgentsBlob, hostPub ed25519.PublicKey, roomID string, recipPriv ed25519.PrivateKey, recipFP string) []proto.Agent {
+	t.Helper()
+	if blob == nil {
+		t.Fatal("blob is nil")
+	}
+	sigBytes, err := base64.StdEncoding.DecodeString(blob.Sig)
+	if err != nil {
+		t.Fatalf("decode sig: %v", err)
+	}
+	if !ed25519.Verify(hostPub, []byte(roomID+":"+blob.CT), sigBytes) {
+		t.Fatal("signature verification failed over roomID:ct")
+	}
+	sealedB64, ok := blob.Keys[recipFP]
+	if !ok {
+		t.Fatalf("blob.Keys missing recipient %q (have %v)", recipFP, blob.Keys)
+	}
+	sealed, err := base64.StdEncoding.DecodeString(sealedB64)
+	if err != nil {
+		t.Fatalf("decode sealed key: %v", err)
+	}
+	if len(sealed) != 80 {
+		t.Fatalf("sealed box length = %d, want 80", len(sealed))
+	}
+
+	h := sha512.Sum512(recipPriv.Seed())
+	var xPriv [32]byte
+	copy(xPriv[:], h[:32])
+	xPriv[0] &= 248
+	xPriv[31] &= 127
+	xPriv[31] |= 64
+	xPubSlice, err := curve25519.X25519(xPriv[:], curve25519.Basepoint)
+	if err != nil {
+		t.Fatalf("curve25519.X25519: %v", err)
+	}
+	var xPub [32]byte
+	copy(xPub[:], xPubSlice)
+
+	dekSlice, ok := box.OpenAnonymous(nil, sealed, &xPub, &xPriv)
+	if !ok || len(dekSlice) != 32 {
+		t.Fatalf("box.OpenAnonymous failed (ok=%v, len=%d)", ok, len(dekSlice))
+	}
+	var dek [32]byte
+	copy(dek[:], dekSlice)
+
+	ctBytes, err := base64.StdEncoding.DecodeString(blob.CT)
+	if err != nil || len(ctBytes) < 24+secretbox.Overhead {
+		t.Fatalf("decode ct: %v (len %d)", err, len(ctBytes))
+	}
+	var nonce [24]byte
+	copy(nonce[:], ctBytes[:24])
+	plain, ok := secretbox.Open(nil, ctBytes[24:], &nonce, &dek)
+	if !ok {
+		t.Fatal("secretbox.Open failed")
+	}
+	var payload struct {
+		Agents []proto.Agent `json:"agents"`
+	}
+	if err := json.Unmarshal(plain, &payload); err != nil {
+		t.Fatalf("unmarshal payload %q: %v", string(plain), err)
+	}
+	return payload.Agents
+}
+
 func TestAgentObserverSnapshotAndSince(t *testing.T) {
 	now := time.Date(2026, 12, 4, 12, 0, 0, 0, time.UTC)
-	obs := newAgentObserver("herdr", io.Discard)
+	_, hostPriv, _, _ := testEd25519Pair(t)
+	obs := newAgentObserver("herdr", hostPriv, io.Discard)
 	obs.now = func() time.Time { return now }
 
 	tabs := []Tab{
@@ -57,7 +148,13 @@ func TestAgentObserverPublishInitialAndDebouncedChange(t *testing.T) {
 
 	var mu sync.Mutex
 	current := []Tab{}
-	obs := newAgentObserver("herdr", io.Discard)
+	hostPub, hostPriv, _, _ := testEd25519Pair(t)
+	recipPub, recipPriv, recipFP, _ := testEd25519Pair(t)
+	const roomID = "test-room-1"
+
+	obs := newAgentObserver("herdr", hostPriv, io.Discard)
+	obs.setRoom(roomID)
+	obs.setRecipients(map[string]ed25519.PublicKey{recipFP: recipPub})
 	obs.interval = 20 * time.Millisecond
 	obs.debounce = 40 * time.Millisecond
 	obs.sample = func(context.Context) ([]Tab, error) {
@@ -90,8 +187,12 @@ func TestAgentObserverPublishInitialAndDebouncedChange(t *testing.T) {
 	obs.setControl(clientCtrl)
 	select {
 	case m := <-received:
-		if m.Type != proto.TypeAgents || m.Seq != 1 || len(m.Agents) != 0 {
-			t.Fatalf("initial msg = %+v, want TypeAgents seq=1 empty", m)
+		if m.Type != proto.TypeAgents || m.Seq != 1 {
+			t.Fatalf("initial msg = %+v, want TypeAgents seq=1", m)
+		}
+		agents := openTestBlob(t, m.Blob, hostPub, roomID, recipPriv, recipFP)
+		if len(agents) != 0 {
+			t.Fatalf("initial agents = %+v, want empty", agents)
 		}
 	case <-time.After(time.Second):
 		t.Fatal("timed out waiting for initial TypeAgents")
@@ -111,8 +212,12 @@ func TestAgentObserverPublishInitialAndDebouncedChange(t *testing.T) {
 
 	select {
 	case m := <-received:
-		if m.Type != proto.TypeAgents || m.Seq != 2 || len(m.Agents) != 1 || m.Agents[0].Tab != "p1" || m.Agents[0].State != "working" {
+		if m.Type != proto.TypeAgents || m.Seq != 2 {
 			t.Fatalf("change msg = %+v", m)
+		}
+		agents := openTestBlob(t, m.Blob, hostPub, roomID, recipPriv, recipFP)
+		if len(agents) != 1 || agents[0].Tab != "p1" || agents[0].State != "working" {
+			t.Fatalf("change agents = %+v", agents)
 		}
 	case <-time.After(time.Second):
 		t.Fatal("timed out waiting for changed TypeAgents")
@@ -149,7 +254,13 @@ func TestAgentObserverSkipsTransientPollFailure(t *testing.T) {
 		return nil, errors.New("unexpected herdr subcommand")
 	})
 
-	obs := newAgentObserver("herdr", io.Discard)
+	hostPub, hostPriv, _, _ := testEd25519Pair(t)
+	recipPub, recipPriv, recipFP, _ := testEd25519Pair(t)
+	const roomID = "test-room-2"
+
+	obs := newAgentObserver("herdr", hostPriv, io.Discard)
+	obs.setRoom(roomID)
+	obs.setRecipients(map[string]ed25519.PublicKey{recipFP: recipPub})
 	obs.interval = 20 * time.Millisecond
 	obs.debounce = 30 * time.Millisecond
 	obs.now = func() time.Time {
@@ -180,9 +291,12 @@ func TestAgentObserverSkipsTransientPollFailure(t *testing.T) {
 	obs.setControl(clientCtrl)
 	select {
 	case m := <-received:
-		if m.Type != proto.TypeAgents || m.Seq != 1 || len(m.Agents) != 1 ||
-			m.Agents[0].Tab != "w1:p1" || m.Agents[0].Since != "2026-12-04T12:00:00Z" {
+		if m.Type != proto.TypeAgents || m.Seq != 1 {
 			t.Fatalf("initial msg = %+v", m)
+		}
+		agents := openTestBlob(t, m.Blob, hostPub, roomID, recipPriv, recipFP)
+		if len(agents) != 1 || agents[0].Tab != "w1:p1" || agents[0].Since != "2026-12-04T12:00:00Z" {
+			t.Fatalf("initial agents = %+v", agents)
 		}
 	case <-time.After(time.Second):
 		t.Fatal("timed out waiting for initial TypeAgents")
@@ -214,11 +328,12 @@ func TestAgentObserverSkipsTransientPollFailure(t *testing.T) {
 		if m.Seq != 2 {
 			t.Fatalf("recovered msg Seq = %d, want 2", m.Seq)
 		}
-		if len(m.Agents) != 1 || m.Agents[0].Title != "build-v2" {
-			t.Fatalf("recovered msg Agents = %+v", m.Agents)
+		agents := openTestBlob(t, m.Blob, hostPub, roomID, recipPriv, recipFP)
+		if len(agents) != 1 || agents[0].Title != "build-v2" {
+			t.Fatalf("recovered msg Agents = %+v", agents)
 		}
-		if m.Agents[0].Since != "2026-12-04T12:00:00Z" {
-			t.Fatalf("Since was reset across transient poll failure: got %q, want 2026-12-04T12:00:00Z", m.Agents[0].Since)
+		if agents[0].Since != "2026-12-04T12:00:00Z" {
+			t.Fatalf("Since was reset across transient poll failure: got %q, want 2026-12-04T12:00:00Z", agents[0].Since)
 		}
 	case <-time.After(time.Second):
 		t.Fatal("timed out waiting for recovered TypeAgents")
@@ -259,7 +374,13 @@ func TestAgentObserverSkipsSnapshotWhenPaneListFails(t *testing.T) {
 		return nil, errors.New("unexpected herdr subcommand")
 	})
 
-	obs := newAgentObserver("herdr", io.Discard)
+	hostPub, hostPriv, _, _ := testEd25519Pair(t)
+	recipPub, recipPriv, recipFP, _ := testEd25519Pair(t)
+	const roomID = "test-room-3"
+
+	obs := newAgentObserver("herdr", hostPriv, io.Discard)
+	obs.setRoom(roomID)
+	obs.setRecipients(map[string]ed25519.PublicKey{recipFP: recipPub})
 	obs.interval = 20 * time.Millisecond
 	obs.debounce = 30 * time.Millisecond
 	obs.now = func() time.Time {
@@ -290,9 +411,12 @@ func TestAgentObserverSkipsSnapshotWhenPaneListFails(t *testing.T) {
 	obs.setControl(clientCtrl)
 	select {
 	case m := <-received:
-		if m.Type != proto.TypeAgents || m.Seq != 1 || len(m.Agents) != 1 ||
-			m.Agents[0].Tab != "w1:p1" || m.Agents[0].Since != "2026-12-04T12:00:00Z" {
+		if m.Type != proto.TypeAgents || m.Seq != 1 {
 			t.Fatalf("initial msg = %+v", m)
+		}
+		agents := openTestBlob(t, m.Blob, hostPub, roomID, recipPriv, recipFP)
+		if len(agents) != 1 || agents[0].Tab != "w1:p1" || agents[0].Since != "2026-12-04T12:00:00Z" {
+			t.Fatalf("initial agents = %+v", agents)
 		}
 	case <-time.After(time.Second):
 		t.Fatal("timed out waiting for initial TypeAgents")
@@ -325,13 +449,157 @@ func TestAgentObserverSkipsSnapshotWhenPaneListFails(t *testing.T) {
 		if m.Seq != 2 {
 			t.Fatalf("recovered msg Seq = %d, want 2 (a pane-list failure leaked a snapshot)", m.Seq)
 		}
-		if len(m.Agents) != 1 || m.Agents[0].Title != "build-v2" {
-			t.Fatalf("recovered msg Agents = %+v", m.Agents)
+		agents := openTestBlob(t, m.Blob, hostPub, roomID, recipPriv, recipFP)
+		if len(agents) != 1 || agents[0].Title != "build-v2" {
+			t.Fatalf("recovered msg Agents = %+v", agents)
 		}
-		if m.Agents[0].Since != "2026-12-04T12:00:00Z" {
-			t.Fatalf("Since was reset across a pane-list failure: got %q, want 2026-12-04T12:00:00Z", m.Agents[0].Since)
+		if agents[0].Since != "2026-12-04T12:00:00Z" {
+			t.Fatalf("Since was reset across a pane-list failure: got %q, want 2026-12-04T12:00:00Z", agents[0].Since)
 		}
 	case <-time.After(time.Second):
 		t.Fatal("timed out waiting for recovered TypeAgents")
+	}
+}
+
+func TestSealAgentsBlobRoundTripAndDegenerateKey(t *testing.T) {
+	hostPub, hostPriv, _, _ := testEd25519Pair(t)
+	recipPub, recipPriv, recipFP, _ := testEd25519Pair(t)
+	const roomID = "calm-otter-42"
+
+	// Low-order / degenerate Ed25519 keys with y == 1 (sign bit 0 and 1):
+	// 1 - y == 0 mod p -> ModInverse returns nil; must be skipped without panicking.
+	lowOrder0 := make(ed25519.PublicKey, ed25519.PublicKeySize)
+	lowOrder0[0] = 1
+	lowOrder1 := make(ed25519.PublicKey, ed25519.PublicKeySize)
+	lowOrder1[0] = 1
+	lowOrder1[31] = 0x80
+
+	if _, ok := ed25519PubToX25519(lowOrder0); ok {
+		t.Fatal("ed25519PubToX25519 accepted low-order key (y=1, sign=0)")
+	}
+	if _, ok := ed25519PubToX25519(lowOrder1); ok {
+		t.Fatal("ed25519PubToX25519 accepted low-order key (y=1, sign=1)")
+	}
+
+	snap := []proto.Agent{{
+		Tab:            "p1",
+		Title:          "build\n\x1b[31m",
+		Workspace:      "ws-1",
+		WorkspaceLabel: "api",
+		State:          "blocked",
+		Kind:           "permission",
+		Since:          "2026-12-04T12:00:00Z",
+	}}
+	recipients := map[string]ed25519.PublicKey{
+		recipFP:        recipPub,
+		"SHA256:bad-0": lowOrder0,
+		"SHA256:bad-1": lowOrder1,
+	}
+
+	blob, ok, err := sealAgentsBlob(snap, hostPriv, roomID, recipients)
+	if err != nil || !ok {
+		t.Fatalf("sealAgentsBlob = (%+v, %v, %v)", blob, ok, err)
+	}
+	if len(blob.Keys) != 1 {
+		t.Fatalf("blob.Keys = %v, want only 1 valid recipient (degenerate keys skipped)", blob.Keys)
+	}
+	got := openTestBlob(t, blob, hostPub, roomID, recipPriv, recipFP)
+	if len(got) != 1 || got[0].Title != "build[31m" || got[0].State != "blocked" || got[0].Kind != "permission" {
+		t.Fatalf("opened agents = %+v", got)
+	}
+
+	// Invalid agent state must drop the frame on the produce side.
+	if b, ok, err := sealAgentsBlob([]proto.Agent{{Tab: "p1", State: "bogus"}}, hostPriv, roomID, recipients); err != nil || ok || b != nil {
+		t.Fatalf("invalid snapshot was not dropped: (%+v, %v, %v)", b, ok, err)
+	}
+}
+
+func TestSetKeysSkipsNonEd25519AndRepublishesOnChange(t *testing.T) {
+	ctx, cancel := context.WithCancel(t.Context())
+	defer cancel()
+
+	hostPub, hostPriv, _, _ := testEd25519Pair(t)
+	_, recip1Priv, recip1FP, recip1Line := testEd25519Pair(t)
+	_, recip2Priv, recip2FP, recip2Line := testEd25519Pair(t)
+
+	// Generate an RSA key to confirm non-Ed25519 keys are silently skipped.
+	rsaKey, err := rsa.GenerateKey(rand.Reader, 2048)
+	if err != nil {
+		t.Fatal(err)
+	}
+	rsaPub, err := ssh.NewPublicKey(&rsaKey.PublicKey)
+	if err != nil {
+		t.Fatal(err)
+	}
+	rsaLine := strings.TrimSpace(string(ssh.MarshalAuthorizedKey(rsaPub)))
+	rsaFP := ssh.FingerprintSHA256(rsaPub)
+
+	const roomID = "swift-fox-7"
+	srv := newInnerServer(hostPriv, "herdr")
+	obs := newAgentObserver("herdr", hostPriv, io.Discard)
+	obs.interval = time.Hour // only trigger on connect / recipient change
+	obs.debounce = 10 * time.Millisecond
+	obs.sample = func(context.Context) ([]Tab, error) {
+		return []Tab{{ID: "p1", Title: "work", Status: &AgentStatus{State: "working"}}}, nil
+	}
+	srv.agents = obs
+	go obs.serve(ctx)
+
+	c1, c2 := net.Pipe()
+	defer c1.Close()
+	defer c2.Close()
+	clientCtrl := proto.NewConn(c1)
+	serverCtrl := proto.NewConn(c2)
+
+	received := make(chan proto.Msg, 8)
+	go func() {
+		for {
+			m, err := serverCtrl.Recv()
+			if err != nil {
+				return
+			}
+			received <- m
+		}
+	}()
+
+	// Handshake order: setRoom + setKeys BEFORE setControl.
+	obs.setRoom(roomID)
+	srv.setKeys([]string{recip1Line, rsaLine})
+	obs.setControl(clientCtrl)
+
+	var first proto.Msg
+	select {
+	case first = <-received:
+	case <-time.After(time.Second):
+		t.Fatal("timed out waiting for initial TypeAgents")
+	}
+	if first.Seq != 1 {
+		t.Fatalf("first seq = %d, want 1", first.Seq)
+	}
+	if _, hasRSA := first.Blob.Keys[rsaFP]; hasRSA {
+		t.Fatalf("RSA key %s was unexpectedly included in blob.Keys", rsaFP)
+	}
+	agents1 := openTestBlob(t, first.Blob, hostPub, roomID, recip1Priv, recip1FP)
+	if len(agents1) != 1 || agents1[0].Tab != "p1" {
+		t.Fatalf("first agents = %+v", agents1)
+	}
+
+	// Live TypeKeys adds recip2: must republish immediately with seq=2 and both recipients.
+	srv.setKeys([]string{recip1Line, recip2Line, rsaLine})
+	var second proto.Msg
+	select {
+	case second = <-received:
+	case <-time.After(time.Second):
+		t.Fatal("timed out waiting for republished TypeAgents after setKeys")
+	}
+	if second.Seq != 2 {
+		t.Fatalf("second seq = %d, want 2 (must advance for edge CAS)", second.Seq)
+	}
+	agents2 := openTestBlob(t, second.Blob, hostPub, roomID, recip2Priv, recip2FP)
+	if len(agents2) != 1 || agents2[0].Tab != "p1" {
+		t.Fatalf("second agents for recip2 = %+v", agents2)
+	}
+	if _, hasRecip1 := second.Blob.Keys[recip1FP]; !hasRecip1 {
+		t.Fatalf("second blob missing recip1 %s", recip1FP)
 	}
 }

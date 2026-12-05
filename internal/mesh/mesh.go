@@ -7,6 +7,7 @@
 package mesh
 
 import (
+	"encoding/json"
 	"errors"
 	"fmt"
 	"io"
@@ -284,8 +285,8 @@ func (m *Mesh) Serve(conn io.ReadWriteCloser, key, publicIP string) error {
 				n.setNAT(cleanNAT(msg.NAT))
 				m.nodes.updateLease(n)
 			case proto.TypeAgents:
-				if agents, ok := proto.SanitizeAgents(msg.Agents); ok {
-					if m.nodes.setAgents(n, msg.Seq, agents) {
+				if agentsBlobWithinCap(msg.Blob) {
+					if m.nodes.setAgents(n, msg.Seq, msg.Blob) {
 						m.bump()
 					}
 				}
@@ -496,8 +497,18 @@ func (m *Mesh) Online(roomID string) []NodeInfo {
 	return out
 }
 
-// Agents batch-reads the latest agent snapshots for the given node keys: one
-// Redis MGET round trip on a shared mesh, or an in-memory map read locally.
-func (m *Mesh) Agents(keys []string) map[string][]proto.Agent {
+// agentsBlobWithinCap is the edge's only check on an incoming TypeAgents
+// envelope: non-nil and marshaled JSON size <= proto.MaxAgentsBlobBytes.
+func agentsBlobWithinCap(b *proto.AgentsBlob) bool {
+	if b == nil {
+		return false
+	}
+	raw, err := json.Marshal(b)
+	return err == nil && len(raw) <= proto.MaxAgentsBlobBytes
+}
+
+// Agents batch-reads the latest sealed agent blobs for the given node keys:
+// one Redis MGET round trip on a shared mesh, or an in-memory map read locally.
+func (m *Mesh) Agents(keys []string) map[string]*proto.AgentsBlob {
 	return m.nodes.agents(keys)
 }
