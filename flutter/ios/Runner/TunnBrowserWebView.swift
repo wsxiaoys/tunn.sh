@@ -127,6 +127,16 @@ final class TunnBrowserPlatformView: NSObject, FlutterPlatformView {
     }
   }
 
+  deinit {
+    channel.setMethodCallHandler(nil)
+    observations.forEach { $0.invalidate() }
+    observations.removeAll()
+    scrollObservation?.invalidate()
+    scrollObservation = nil
+    webView.navigationDelegate = nil
+    webView.uiDelegate = nil
+  }
+
   private let webView: WKWebView
   private let channel: FlutterMethodChannel
 

@@ -10,8 +10,6 @@ class MainFlutterWindow: NSWindow {
 
     RegisterGeneratedPlugins(registry: flutterViewController)
 
-    TunnBrowserWebView.register(with: flutterViewController)
-
     // `sh.tunn/external_url` (`lib/core/platform/external_url_opener.dart`):
     // hands a tapped terminal link to the default browser. Only http/https.
     let externalUrlChannel = FlutterMethodChannel(
