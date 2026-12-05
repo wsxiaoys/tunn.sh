@@ -31,6 +31,30 @@ func TestClientDeps(t *testing.T) {
 	}
 }
 
+// The embedded mobile/desktop library stays lean: no server-side state, no
+// node daemon/muxers, no TUI/Charm stack, and no Redis or WebSocket clients.
+func TestLibtunnDeps(t *testing.T) {
+	bad := []string{
+		"tunn.sh/internal/mesh",
+		"tunn.sh/internal/store",
+		"tunn.sh/internal/server",
+		"tunn.sh/internal/edgehttp",
+		"tunn.sh/internal/tui",
+		"tunn.sh/internal/pair",
+		"tunn.sh/internal/node",
+		"github.com/redis/go-redis",
+		"github.com/charmbracelet/",
+		"github.com/coder/websocket",
+	}
+	for _, d := range deps(t, "./cmd/libtunn") {
+		for _, b := range bad {
+			if d == b || strings.HasPrefix(d, b+"/") || (strings.HasSuffix(b, "/") && strings.HasPrefix(d, b)) {
+				t.Errorf("cmd/libtunn links %s", d)
+			}
+		}
+	}
+}
+
 // proto, relayproto, resume, diag, netmon and usersvc are dependency-free
 // (standard library only); netmon additionally uses netiface, itself
 // stdlib-only.

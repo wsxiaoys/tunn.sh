@@ -16,9 +16,11 @@ class NativeTunnDial implements TunnDial {
     this._backend, {
     this.user = 'tunn.sh',
     this.routePollInterval = const Duration(seconds: 1),
-  });
+    @visibleForTesting ValueNotifier<TunnelRoute?> Function()? createRoute,
+  }) : _createRoute = createRoute;
 
   final TunnDialBackend _backend;
+  final ValueNotifier<TunnelRoute?> Function()? _createRoute;
 
   /// The ssh username the relay expects; tunn.sh authorizes by public key and
   /// ignores it, but the client wants a non-empty one.
@@ -48,27 +50,33 @@ class NativeTunnDial implements TunnDial {
     );
     final endpoint = parseTunnDialStart(reply);
     final uri = Uri.parse('tcp://$endpoint');
-    final route = ValueNotifier<TunnelRoute?>(null);
+    final route = _createRoute?.call() ?? ValueNotifier<TunnelRoute?>(null);
     Timer? poll;
+    var disposed = false;
     try {
       final inner = await TcpSshSocket.connect(
         uri.host,
         uri.port,
         timeout: timeout,
       );
-      _pollRoute(endpoint, route);
+      _pollRoute(endpoint, route, isDisposed: () => disposed);
       poll = Timer.periodic(
         routePollInterval,
-        (_) => _pollRoute(endpoint, route),
+        (_) => _pollRoute(endpoint, route, isDisposed: () => disposed),
       );
       return TunnDialSocket(
         inner: inner,
         stop: () => _backend.stop(endpoint),
         route: route,
-        onClose: () => poll?.cancel(),
+        onClose: () {
+          disposed = true;
+          poll?.cancel();
+        },
       );
     } catch (error) {
+      disposed = true;
       poll?.cancel();
+      route.dispose();
       _backend.stop(endpoint);
       throw AppFailure(
         'Could not open the tunn.sh direct link to ${target.target}.',
@@ -80,8 +88,18 @@ class NativeTunnDial implements TunnDial {
   /// Samples the bridge's route for one proxy and publishes it when it changes.
   /// A pending/error reply (no route yet, or the proxy is gone) leaves the last
   /// value in place rather than clearing the badge.
-  void _pollRoute(String endpoint, ValueNotifier<TunnelRoute?> route) {
+  void _pollRoute(
+    String endpoint,
+    ValueNotifier<TunnelRoute?> route, {
+    required bool Function() isDisposed,
+  }) {
+    if (isDisposed()) {
+      return;
+    }
     final parsed = parseTunnDialStatus(_backend.status(endpoint));
+    if (isDisposed()) {
+      return;
+    }
     if (parsed != null && parsed != route.value) {
       route.value = parsed;
     }
@@ -94,22 +112,32 @@ class TunnDialSocket implements SSHSocket {
   TunnDialSocket({
     required this.inner,
     required this.stop,
-    required this.route,
+    required ValueNotifier<TunnelRoute?> route,
     this.onClose,
-  });
+  }) : _route = route;
 
   final SSHSocket inner;
   final void Function() stop;
+  final ValueNotifier<TunnelRoute?> _route;
 
   /// The live route the Go engine settled on, sampled while the socket is open;
   /// it changes in place when a background upgrade swaps the session onto a
   /// faster path. Null until the race picks its first winner.
-  final ValueListenable<TunnelRoute?> route;
+  ValueListenable<TunnelRoute?> get route => _route;
 
   /// Called once when the socket is torn down, so the route poll stops.
   final void Function()? onClose;
 
   bool _closed = false;
+  bool _disposed = false;
+
+  void _disposeRoute() {
+    if (_disposed) {
+      return;
+    }
+    _disposed = true;
+    _route.dispose();
+  }
 
   @override
   Stream<Uint8List> get stream => inner.stream;
@@ -131,6 +159,7 @@ class TunnDialSocket implements SSHSocket {
     } finally {
       stop();
       onClose?.call();
+      _disposeRoute();
     }
   }
 
@@ -140,8 +169,12 @@ class TunnDialSocket implements SSHSocket {
       return;
     }
     _closed = true;
-    inner.destroy();
-    stop();
-    onClose?.call();
+    try {
+      inner.destroy();
+    } finally {
+      stop();
+      onClose?.call();
+      _disposeRoute();
+    }
   }
 }
