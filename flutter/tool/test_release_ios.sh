@@ -358,7 +358,7 @@ fi
 
 gate=$work/gate
 gatebin=$work/gatebin
-mkdir -p "$gate/scripts" "$gate/flutter/ios" "$gatebin"
+mkdir -p "$gate/scripts" "$gate/flutter/ios/Frameworks/TunnDial.xcframework" "$gatebin"
 cp "$script" "$gate/scripts/release-ios.sh"
 cp "$repo/flutter/ios/ExportOptions.plist" "$gate/flutter/ios/ExportOptions.plist"
 printf 'version: 1.4.14+424\n' > "$gate/flutter/pubspec.yaml"
@@ -466,6 +466,39 @@ if grep -q "uploaded" "$work/gate-bad.out"; then
 	bad "the release uploaded anyway without the engine"
 else
 	ok "the release does not upload without the engine"
+fi
+
+# --- 7. dial engine preflight check -----------------------------------------
+
+# When TUNN_IOS_SKIP_DIAL=1 on a real release, a missing xcframework must fail
+# preflight; when TUNN_IOS_SKIP_DIAL is unset, a clean tree without an existing
+# xcframework must proceed and invoke `make dial-lib-ios`.
+rm -rf "$gate/flutter/ios/Frameworks/TunnDial.xcframework"
+if run_gate "$exports_all" > "$work/gate-skip-missing.out" 2>&1; then
+	bad "TUNN_IOS_SKIP_DIAL=1 without xcframework exited 0"
+else
+	ok "TUNN_IOS_SKIP_DIAL=1 without xcframework exits non-zero"
+fi
+if grep -q "TunnDial.xcframework: missing" "$work/gate-skip-missing.out"; then
+	ok "TUNN_IOS_SKIP_DIAL=1 failure reports missing xcframework"
+else
+	bad "TUNN_IOS_SKIP_DIAL=1 failure did not report missing xcframework"
+fi
+
+: > "$work/clean-dial.log"
+if TUNN_TEST_LOG="$work/clean-dial.log" TUNN_TEST_EXPORTS="$exports_all" HOME=$home \
+	TUNN_ASC_KEY_FILE=$keyfile TUNN_ASC_KEY_ID=$keyid TUNN_ASC_KEY_ISSUER=$issuer \
+	XCRUN="$gatebin/xcrun" FLUTTER="$gatebin/flutter" MAKE="$gatebin/make" \
+	GIT="$gatebin/git" UNAME="$gatebin/uname" \
+	sh "$gate/scripts/release-ios.sh" > "$work/gate-clean-dial.out" 2>&1; then
+	ok "clean release without prebuilt xcframework exits 0"
+else
+	bad "clean release without prebuilt xcframework exited non-zero"
+fi
+if grep -q "dial-lib-ios" "$work/clean-dial.log"; then
+	ok "clean release invokes make dial-lib-ios"
+else
+	bad "clean release did not invoke make dial-lib-ios"
 fi
 
 # --- result -----------------------------------------------------------------
