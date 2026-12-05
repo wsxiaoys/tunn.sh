@@ -17,12 +17,13 @@ func deps(t *testing.T, pkg string) []string {
 }
 
 // The node client stays small and static: no server-side state. It does link
-// the Charm stack for the install picker (`tunn connect`).
+// the Charm stack for the install picker (`tunn connect`), and coder/websocket
+// for the rex provider's local control/data streams to the rex server.
 func TestClientDeps(t *testing.T) {
 	for _, d := range deps(t, "./cmd/tunn") {
 		for _, bad := range []string{"tunn.sh/internal/mesh", "tunn.sh/internal/store", "tunn.sh/internal/server",
 			"tunn.sh/internal/edgehttp", "tunn.sh/internal/tui", "tunn.sh/internal/pair",
-			"github.com/coder/websocket", "github.com/redis/go-redis"} {
+			"github.com/redis/go-redis"} {
 			if d == bad || strings.HasPrefix(d, bad+"/") || (strings.HasSuffix(bad, "/") && strings.HasPrefix(d, bad)) {
 				t.Errorf("cmd/tunn links %s", d)
 			}
