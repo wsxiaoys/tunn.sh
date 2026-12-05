@@ -474,7 +474,7 @@ void main() {
   });
 
   group('NativeBrowserView', () {
-    testWidgets('renders a placeholder off iOS/macOS', (tester) async {
+    testWidgets('renders a placeholder off iOS', (tester) async {
       final controller = NativeBrowserController();
       addTearDown(controller.dispose);
 
@@ -487,12 +487,13 @@ void main() {
             proxyUser: 'u',
             proxyPass: 'p',
             isIOS: false,
-            isMacOS: false,
           ),
         ),
       );
 
-      expect(find.textContaining('available on iOS and macOS'), findsOneWidget);
+      expect(find.text('Browsing is available on iOS.'), findsOneWidget);
+      expect(find.byType(AppKitView), findsNothing);
+      expect(find.byType(UiKitView), findsNothing);
       expect(controller.viewId, isNull);
     });
   });

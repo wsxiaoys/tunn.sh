@@ -5,8 +5,8 @@ import 'package:flutter/foundation.dart';
 import 'package:flutter/material.dart';
 import 'package:flutter/services.dart';
 
-/// The view type the iOS and macOS `WKWebView` PlatformView factories register
-/// (`AppDelegate.swift` / `MainFlutterWindow.swift`).
+/// The view type the iOS `WKWebView` PlatformView factory registers
+/// (`AppDelegate.swift`).
 const String nativeBrowserViewType = 'sh.tunn/browser_webview';
 
 /// The per-view method channel a platform view's Dart side talks to: the
@@ -490,9 +490,9 @@ class NativeBrowserController implements BrowserWebViewDriver {
 /// Embeds the native `WKWebView` platform view, configured to route through the
 /// room's SOCKS5 proxy ([proxyHost]:[proxyPort] with [proxyUser]/[proxyPass]).
 ///
-/// It renders a `UiKitView` on iOS and an `AppKitView` on macOS; on any other
-/// platform it renders a placeholder, so a widget test (or a desktop build
-/// without the view registered) degrades instead of failing.
+/// It renders a `UiKitView` on iOS; on any other platform it renders a
+/// placeholder, so a widget test (or a desktop build without the view
+/// registered) degrades instead of failing.
 class NativeBrowserView extends StatelessWidget {
   const NativeBrowserView({
     super.key,
@@ -503,7 +503,6 @@ class NativeBrowserView extends StatelessWidget {
     required this.proxyPass,
     this.initialUrl,
     this.isIOS,
-    this.isMacOS,
   });
 
   /// The controller bound to the created view; it receives navigation events.
@@ -525,31 +524,21 @@ class NativeBrowserView extends StatelessWidget {
   /// null to leave the view blank.
   final String? initialUrl;
 
-  /// Test-only overrides of the host platform checks; null means "ask [Platform]".
+  /// Test-only override of the host platform check; null means "ask [Platform]".
   final bool? isIOS;
-  final bool? isMacOS;
 
   @override
   Widget build(BuildContext context) {
     final ios = isIOS ?? Platform.isIOS;
-    final macos = isMacOS ?? Platform.isMacOS;
-    final params = <String, Object?>{
-      'proxyHost': proxyHost,
-      'proxyPort': proxyPort,
-      'proxyUser': proxyUser,
-      'proxyPass': proxyPass,
-      if (initialUrl != null) 'initialUrl': initialUrl,
-    };
     if (ios) {
+      final params = <String, Object?>{
+        'proxyHost': proxyHost,
+        'proxyPort': proxyPort,
+        'proxyUser': proxyUser,
+        'proxyPass': proxyPass,
+        if (initialUrl != null) 'initialUrl': initialUrl,
+      };
       return UiKitView(
-        viewType: nativeBrowserViewType,
-        onPlatformViewCreated: controller.attach,
-        creationParams: params,
-        creationParamsCodec: const StandardMessageCodec(),
-      );
-    }
-    if (macos) {
-      return AppKitView(
         viewType: nativeBrowserViewType,
         onPlatformViewCreated: controller.attach,
         creationParams: params,
@@ -570,7 +559,7 @@ class _UnsupportedBrowserPlaceholder extends StatelessWidget {
       color: Color(0xFF11111B),
       child: Center(
         child: Text(
-          'Browsing is available on iOS and macOS.',
+          'Browsing is available on iOS.',
           textAlign: TextAlign.center,
         ),
       ),
