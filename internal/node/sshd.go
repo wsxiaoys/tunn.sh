@@ -1,6 +1,7 @@
 package node
 
 import (
+	"context"
 	"crypto/ed25519"
 	"crypto/rand"
 	"encoding/pem"
@@ -83,6 +84,9 @@ type innerServer struct {
 	// nil, which simply disables resume). It lives for the process, not one
 	// relay connection, so a session survives a relay reconnect.
 	resume *resume.Manager
+
+	// ctx is the daemon lifecycle context, set in Run (nil in bare unit tests).
+	ctx context.Context
 
 	// log narrates node-side events worth a line but with no other channel. nil
 	// is silent, which is what the unit tests use.
@@ -264,13 +268,22 @@ func (s *innerServer) upgradeIfIdle() {
 	go s.runUpgrade(cfg, build)
 }
 
+// upgradeCtx returns the daemon lifecycle context, or context.Background() in
+// bare unit tests where s.ctx is nil.
+func (s *innerServer) upgradeCtx() context.Context {
+	if s.ctx != nil {
+		return s.ctx
+	}
+	return context.Background()
+}
+
 // runUpgrade downloads and installs build, then re-execs — unless a session
 // opened while the download was in flight, in which case the re-exec is skipped
 // and the build stays armed for the next teardown. A download that fails clears
 // the pending build and logs why: it is retried on the next connect or the next
 // advertised build, never in a spin loop.
 func (s *innerServer) runUpgrade(cfg Config, build string) {
-	err := upgrade(cfg, build, func() bool { return !s.idle() })
+	err := upgrade(s.upgradeCtx(), cfg, build, func() bool { return !s.idle() })
 
 	s.mu.Lock()
 	defer s.mu.Unlock()

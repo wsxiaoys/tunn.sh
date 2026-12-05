@@ -325,14 +325,13 @@ func TestHerdrTabActions(t *testing.T) {
 			t.Fatalf("%s %s: %v", tc.action, tc.id, err)
 		}
 	}
-	// A unit id is resolved to its tab (focus) or pane (close) first, and a
-	// select then walks the tab's pane focus toward the picked pane: the walk
-	// resolves the unit again and reads the tab's layout, and stops there
-	// because this stand-in answers nothing about that layout.
+	// A unit id is resolved to its tab (focus) and pane from a single
+	// `herdr pane list`, and a select then walks the tab's pane focus toward
+	// the picked pane: the walk reads the tab's layout and stops there because
+	// this stand-in answers nothing about that layout.
 	want := []string{
 		"herdr pane list",
 		"herdr tab focus w1:t2",
-		"herdr pane list",
 		"herdr pane layout --pane w1:p2",
 		"herdr tab create --focus --workspace w1",
 		"herdr tab create --focus",

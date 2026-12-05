@@ -38,8 +38,8 @@ func TestRexControlRevisionNegotiation(t *testing.T) {
 		t.Errorf("hello revisions = (%v, %v), want (11, 10)", hello["api_min_revision"], hello["api_revision"])
 	}
 	client, _ := hello["client"].(map[string]any)
-	if client["name"] != "tunn.sh" || client["kind"] != "cli" || client["version"] != "1.2.3" {
-		t.Errorf("hello.client = %+v, want cli/tunn.sh/1.2.3", client)
+	if client["name"] != "tunn.sh" || client["kind"] != "cli" || client["version"] != "1.2.3" || client["platform"] != runtime.GOOS {
+		t.Errorf("hello.client = %+v, want cli/tunn.sh/1.2.3/%s", client, runtime.GOOS)
 	}
 
 	// Accepted revision band: 10..=11.

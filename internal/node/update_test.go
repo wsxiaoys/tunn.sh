@@ -503,7 +503,7 @@ func TestUpgradeRecordsTheBuildItLeaves(t *testing.T) {
 
 	state := t.TempDir()
 	cfg := Config{CacheDir: t.TempDir(), StateDir: state, Server: "tunn.sh"}
-	if err := upgrade(cfg, "bbbb", nil); err != nil {
+	if err := upgrade(context.Background(), cfg, "bbbb", nil); err != nil {
 		t.Fatalf("upgrade: %v", err)
 	}
 	if got := upgradeLeft(state); got != "aaaa" {
@@ -521,7 +521,7 @@ func TestAbortedUpgradeDoesNotRecordLeft(t *testing.T) {
 	downloadClient = func(context.Context, Config, string) error { return nil }
 
 	state := t.TempDir()
-	err := upgrade(Config{CacheDir: t.TempDir(), StateDir: state, Server: "tunn.sh"}, "bbbb",
+	err := upgrade(context.Background(), Config{CacheDir: t.TempDir(), StateDir: state, Server: "tunn.sh"}, "bbbb",
 		func() bool { return true })
 	if !errors.Is(err, errUpgradeAborted) {
 		t.Fatalf("upgrade err = %v, want errUpgradeAborted", err)
