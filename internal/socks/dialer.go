@@ -17,11 +17,12 @@ import (
 // VPN), and the caller's own SSH session to the node layered on the pipe that
 // engine exposes.
 type dialer struct {
-	relay    string
-	user     string
-	signer   ssh.Signer
-	relayKey ssh.HostKeyCallback
-	log      io.Writer
+	relay       string
+	user        string
+	signer      ssh.Signer
+	relayKey    ssh.HostKeyCallback
+	relayKeyPin string
+	log         io.Writer
 }
 
 // newTransport builds the relay transport handed to dial.Run. It is a seam: it
@@ -53,7 +54,7 @@ func (d *dialer) Dial(ctx context.Context, node string, hostKey ssh.PublicKey) (
 		Stdin: local, Stdout: local,
 		RelayTransport: newTransport(dial.RelayClientConfig{
 			Relay: d.relay, User: d.user, Target: target, Port: "22",
-			Signer: d.signer, HostKey: d.relayKey,
+			Signer: d.signer, HostKey: d.relayKey, HostKeyPin: d.relayKeyPin,
 		}),
 	}
 	go func() {

@@ -39,23 +39,26 @@ func socksStart(relay, user, keyPEM, hostKeyLine, nodesJSON string) string {
 		return errorJSON(err)
 	}
 	var hostKey ssh.HostKeyCallback
+	var hostKeyPin string
 	if hostKeyLine != "" {
 		pub, _, _, _, err := ssh.ParseAuthorizedKey([]byte(hostKeyLine))
 		if err != nil {
 			return errorJSON(err)
 		}
 		hostKey = ssh.FixedHostKey(pub)
+		hostKeyPin = ssh.FingerprintSHA256(pub)
 	}
 	nodes, err := parseNodes(nodesJSON)
 	if err != nil {
 		return errorJSON(err)
 	}
 	srv, err := socks.Start(socks.Config{
-		Relay:        relay,
-		User:         user,
-		Signer:       signer,
-		RelayHostKey: hostKey,
-		Nodes:        nodes,
+		Relay:           relay,
+		User:            user,
+		Signer:          signer,
+		RelayHostKey:    hostKey,
+		RelayHostKeyPin: hostKeyPin,
+		Nodes:           nodes,
 	})
 	if err != nil {
 		return errorJSON(err)

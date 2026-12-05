@@ -36,12 +36,13 @@ const relaySetupTimeout = 5 * time.Second
 // Ed25519 identity from the Keychain), so the caller authenticates to the relay
 // with no exec and no agent.
 type RelayClientConfig struct {
-	Relay   string              // relay ssh host (or host:port): "tunn.sh"
-	User    string              // ssh user; the relay keys off the public key, not the name
-	Target  string              // the node as named: "tunn.sh+gpu"
-	Port    string              // inner ssh port (default "22")
-	Signer  ssh.Signer          // the caller's key
-	HostKey ssh.HostKeyCallback // relay host-key check; nil means "accept any" (the caller must pin)
+	Relay      string              // relay ssh host (or host:port): "tunn.sh"
+	User       string              // ssh user; the relay keys off the public key, not the name
+	Target     string              // the node as named: "tunn.sh+gpu"
+	Port       string              // inner ssh port (default "22")
+	Signer     ssh.Signer          // the caller's key
+	HostKey    ssh.HostKeyCallback // relay host-key check; nil means "accept any" (the caller must pin)
+	HostKeyPin string              // canonical identity of the pinned relay host key (e.g. ssh.FingerprintSHA256); discriminates pool entries
 
 	// Pool supplies the shared relay connections. Nil selects
 	// DefaultRelayPool(), so every RelayClient in the process with the same
@@ -704,15 +705,17 @@ func (c *RelayClient) DialRelay(ctx context.Context) (duplex, error) {
 			DestPort:   c.innerPort(),
 			OriginAddr: "127.0.0.1",
 		})
+		rc.acquire()
 		oc, err := setup(c, ctx, rc, func() (openedChannel, error) {
 			ch, reqs, err := rc.client.OpenChannel("direct-tcpip", payload)
 			return openedChannel{ch: ch, reqs: reqs}, err
 		})
 		if err != nil {
+			rc.release()
 			return nil, err
 		}
 		go ssh.DiscardRequests(oc.reqs)
-		return &channelPipe{ch: oc.ch}, nil
+		return &channelPipe{ch: oc.ch, onClose: rc.release}, nil
 	})
 }
 
@@ -735,12 +738,24 @@ func (o openedChannel) Close() error {
 }
 
 // channelPipe adapts an ssh.Channel (which has a half-close) to duplex.
-type channelPipe struct{ ch ssh.Channel }
+type channelPipe struct {
+	ch        ssh.Channel
+	closeOnce sync.Once
+	onClose   func()
+}
 
 func (p *channelPipe) Read(b []byte) (int, error)  { return p.ch.Read(b) }
 func (p *channelPipe) Write(b []byte) (int, error) { return p.ch.Write(b) }
 func (p *channelPipe) CloseWrite() error           { return p.ch.CloseWrite() }
-func (p *channelPipe) Close() error                { return p.ch.Close() }
+func (p *channelPipe) Close() error {
+	err := p.ch.Close()
+	p.closeOnce.Do(func() {
+		if p.onClose != nil {
+			p.onClose()
+		}
+	})
+	return err
+}
 
 // Resolve asks the relay for the target's metadata — over the multiplexed
 // `signal` stream when the relay serves it, else a single-shot `resolve
@@ -817,6 +832,13 @@ func (c *RelayClient) resolveSession(ctx context.Context, rc *relayConn) (proto.
 // relay connection and returns its stdin/stdout as a duplex.
 func (c *RelayClient) DialDiag(ctx context.Context) (DiagStream, error) {
 	return withRelay(c, ctx, func(rc *relayConn) (DiagStream, error) {
+		rc.acquire()
+		ok := false
+		defer func() {
+			if !ok {
+				rc.release()
+			}
+		}()
 		sess, err := setup(c, ctx, rc, rc.client.NewSession)
 		if err != nil {
 			return nil, err
@@ -837,20 +859,31 @@ func (c *RelayClient) DialDiag(ctx context.Context) (DiagStream, error) {
 			_ = sess.Close()
 			return nil, err
 		}
-		return &sessionDiag{sess: sess, stdin: stdin, stdout: stdout, errb: errb}, nil
+		ok = true
+		return &sessionDiag{sess: sess, stdin: stdin, stdout: stdout, errb: errb, onClose: rc.release}, nil
 	})
 }
 
 // sessionDiag is one live diagnostic session on the in-process relay client.
 type sessionDiag struct {
-	sess   *ssh.Session
-	stdin  io.WriteCloser
-	stdout io.Reader
-	errb   *syncBuffer
+	sess      *ssh.Session
+	stdin     io.WriteCloser
+	stdout    io.Reader
+	errb      *syncBuffer
+	closeOnce sync.Once
+	onClose   func()
 }
 
 func (d *sessionDiag) Read(b []byte) (int, error)  { return d.stdout.Read(b) }
 func (d *sessionDiag) Write(b []byte) (int, error) { return d.stdin.Write(b) }
 func (d *sessionDiag) CloseWrite() error           { return d.stdin.Close() }
-func (d *sessionDiag) Close() error                { return d.sess.Close() }
-func (d *sessionDiag) Reason() string              { return strings.TrimSpace(d.errb.String()) }
+func (d *sessionDiag) Close() error {
+	err := d.sess.Close()
+	d.closeOnce.Do(func() {
+		if d.onClose != nil {
+			d.onClose()
+		}
+	})
+	return err
+}
+func (d *sessionDiag) Reason() string { return strings.TrimSpace(d.errb.String()) }

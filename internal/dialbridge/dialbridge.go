@@ -31,8 +31,9 @@ type Config struct {
 	Target  string              // node as named: "tunn.sh+gpu"
 	Port    string              // inner ssh port ("" => 22)
 	Signer  ssh.Signer          // the app's key
-	HostKey ssh.HostKeyCallback // relay host-key pin; nil accepts any (the app must pin)
-	Log     io.Writer           // diagnostics; nil discards
+	HostKey    ssh.HostKeyCallback // relay host-key pin; nil accepts any (the app must pin)
+	HostKeyPin string              // canonical relay host-key pin identity for RelayPool keying
+	Log        io.Writer           // diagnostics; nil discards
 
 	// OnRoute, when set, is called with the live session's route each time it is
 	// set or changes (initial race, resume reattach, background upgrade). It must
@@ -56,7 +57,7 @@ type Config struct {
 var newTransport = func(cfg Config) dial.RelayTransport {
 	return dial.NewRelayClient(dial.RelayClientConfig{
 		Relay: cfg.Relay, User: cfg.User, Target: cfg.Target, Port: cfg.Port,
-		Signer: cfg.Signer, HostKey: cfg.HostKey,
+		Signer: cfg.Signer, HostKey: cfg.HostKey, HostKeyPin: cfg.HostKeyPin,
 	})
 }
 

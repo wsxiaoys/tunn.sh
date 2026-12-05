@@ -32,6 +32,7 @@ func relayConfig(relay, user, keyPEM, hostKeyLine string) (dial.RelayClientConfi
 			return dial.RelayClientConfig{}, err
 		}
 		cfg.HostKey = ssh.FixedHostKey(pub)
+		cfg.HostKeyPin = ssh.FingerprintSHA256(pub)
 	}
 	return cfg, nil
 }
