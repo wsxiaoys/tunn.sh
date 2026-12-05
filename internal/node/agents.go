@@ -216,10 +216,12 @@ func ed25519PubToX25519(pub ed25519.PublicKey) ([32]byte, bool) {
 // NaCl sealed boxes, and signs roomID + ":" + ct with hostPriv.
 //
 // The returned blob is guaranteed to marshal within proto.MaxAgentsBlobBytes:
-// if the full sanitized list exceeds the cap, agents are trimmed from the end
-// (preserving the leading prefix) until the marshaled AgentsBlob fits. If even
-// an empty agent list cannot fit (e.g. too many recipients), a non-nil error is
-// returned so the caller logs and retries later instead of marking sent.
+// proto.SanitizeAgents sorts agents by attention urgency before capping to
+// MaxAgentsPerNode, so if the full sanitized list still exceeds the byte cap,
+// trimming from the end drops the least urgent agents first while preserving
+// blocked/error/done entries at the front. If even an empty agent list cannot
+// fit (e.g. too many recipients), a non-nil error is returned so the caller
+// logs and retries later instead of marking sent.
 // Returns ok=false, err=nil if SanitizeAgents rejects snap (caller drops the frame).
 func sealAgentsBlob(snap []proto.Agent, hostPriv ed25519.PrivateKey, roomID string, recipients map[string]ed25519.PublicKey) (*proto.AgentsBlob, bool, error) {
 	sanitized, ok := proto.SanitizeAgents(snap)
