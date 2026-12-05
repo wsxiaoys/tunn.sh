@@ -223,6 +223,8 @@ void main() {
 
       expect(host.host, 'tunn.sh+gpu');
       expect(host.port, 22);
+      expect(host.username, isEmpty);
+      expect(host.endpoint, 'tunn.sh+gpu:22');
       expect(host.bastionHostId, roomRelayHostId);
       expect(host.privateKey, controller.identity!.privateKeyPem);
     });
@@ -273,6 +275,8 @@ void main() {
 
       expect(controller.relayHost.id, roomRelayHostId);
       expect(controller.relayHost.host, 'tunn.sh');
+      expect(controller.relayHost.username, isEmpty);
+      expect(controller.relayHost.endpoint, 'tunn.sh:22');
       expect(controller.isRelayHost(roomRelayHostId), isTrue);
       expect(controller.isRelayHost('something-else'), isFalse);
     });
