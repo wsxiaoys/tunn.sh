@@ -82,6 +82,16 @@ func newAgentObserver(shell string, hostPriv ed25519.PrivateKey, log io.Writer) 
 	return o
 }
 
+// sampleBudget resolves the active muxer's per-poll sampling budget, falling
+// back to stateTimeout when no muxer is active or it does not declare one.
+func (o *agentObserver) sampleBudget(ctx context.Context) time.Duration {
+	m := activeMuxer(ctx, muxQuery{shell: o.shell})
+	if m == nil {
+		return stateTimeout
+	}
+	return muxerSampleBudget(m)
+}
+
 // sampleMuxerTabs queries the configured muxer's tabs using the existing
 // muxer sampling path. Returns nil, nil when the node has no active muxer, and
 // a non-nil error when the muxer command failed so the caller skips the
@@ -357,8 +367,9 @@ func (o *agentObserver) serve(ctx context.Context) {
 	}
 	defer stopDebounce()
 
+	budget := o.sampleBudget(ctx)
 	poll := func() ([]proto.Agent, bool) {
-		sctx, cancel := context.WithTimeout(ctx, stateTimeout)
+		sctx, cancel := context.WithTimeout(ctx, budget)
 		defer cancel()
 		tabs, err := o.sample(sctx)
 		if err != nil {

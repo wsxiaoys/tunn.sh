@@ -1,0 +1,50 @@
+{
+  "sessions": [
+    {
+      "blocks": [
+        {
+          "block_id": "block:01a246b0-2e4e-7c01-b9c6-2380b27b44dd",
+          "label": "shell",
+          "records": {}
+        },
+        {
+          "block_id": "block:01a246b0-2e8c-7998-9fd4-d75018a0bf58",
+          "label": "working",
+          "records": [
+            {
+              "msg": "Syncing files",
+              "owner": {
+                "name": "dash",
+                "pid": 135916
+              },
+              "state": "working",
+              "updated_at": "2026-12-05T14:51:21.11111432Z"
+            }
+          ]
+        },
+        {
+          "block_id": "block:01a246b0-2eca-705d-aac4-8b508feae7b8",
+          "label": "blocked",
+          "records": [
+            {
+              "kind": "permission",
+              "msg": "approve Write: /tmp/rex-fixture.txt",
+              "owner": {
+                "name": "dash",
+                "pid": 135987
+              },
+              "state": "blocked",
+              "updated_at": "2026-12-05T14:51:21.174273883Z"
+            }
+          ]
+        },
+        {
+          "block_id": "block:01a246b0-2f0d-7f1e-8452-29cc9f5e1fe9",
+          "label": "worker",
+          "records": {}
+        }
+      ],
+      "session_id": "session:01a246b0-2e4e-7a97-9015-ec537bb6837b"
+    }
+  ]
+}

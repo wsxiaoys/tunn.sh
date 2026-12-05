@@ -6,15 +6,18 @@ import (
 	"errors"
 	"os"
 	"path/filepath"
+	"reflect"
+	"slices"
 	"strings"
 	"testing"
+	"time"
 )
 
 // readRexFixture reads a verbatim CLI capture from testdata/rex/.
 // Fixtures were captured against real rex 1.0.1:
-//   - rex_ls.json:                     `rex ls --json`
-//   - rex_block_ls.json:               `rex block ls -s <session> --json`
-//   - rex_program_status_<label>.json: `rex block call -s <session> -b <block> program_status`
+//   - rex_do_snapshot.json: `rex do -e "<script>" --json`
+//   - rex_ls.json:          `rex ls --json`
+//   - rex_block_ls.json:    `rex block ls -s <session> --json`
 func readRexFixture(t *testing.T, name string) []byte {
 	t.Helper()
 	b, err := os.ReadFile(filepath.Join("testdata", "rex", name))
@@ -72,66 +75,29 @@ func TestRexProviderRegistry(t *testing.T) {
 	}
 }
 
-// TestRexTabsFixtures drives rexMuxer.Tabs with the verbatim rex 1.0.1 captures:
-//   - `rex ls --json`                                       -> rex_ls.json
-//   - `rex block ls -s <sid> --json`                        -> rex_block_ls.json
-//   - `rex block call -s <sid> -b <bid> program_status`     -> rex_program_status_<label>.json
-//
-// It verifies flat block listing (empty Workspace), title from label, Active
-// following q.unit, and OSC 7501 status decoding (state, kind, msg).
+// TestRexTabsFixtures drives rexMuxer.Tabs with the verbatim rex 1.0.1
+// `rex do -e "<script>" --json` capture (rex_do_snapshot.json). It proves the
+// runner is invoked exactly once and verifies flat block listing (empty
+// Workspace), title from label, Active following q.unit, and OSC 7501 status
+// decoding (state, kind, msg).
 func TestRexTabsFixtures(t *testing.T) {
-	lsBytes := readRexFixture(t, "rex_ls.json")
-	blockLsBytes := readRexFixture(t, "rex_block_ls.json")
+	snapBytes := readRexFixture(t, "rex_do_snapshot.json")
 
-	var sessions struct {
-		Sessions []rexSessionRow `json:"sessions"`
-	}
-	if err := json.Unmarshal(lsBytes, &sessions); err != nil || len(sessions.Sessions) != 1 {
-		t.Fatalf("decode rex_ls.json: err=%v sessions=%+v", err, sessions.Sessions)
-	}
-	sid := sessions.Sessions[0].SessionID
-
-	var blocks struct {
-		Blocks []rexBlockRow `json:"blocks"`
-	}
-	if err := json.Unmarshal(blockLsBytes, &blocks); err != nil || len(blocks.Blocks) != 4 {
-		t.Fatalf("decode rex_block_ls.json: err=%v blocks=%+v", err, blocks.Blocks)
-	}
-
-	statusByBlock := make(map[string][]byte, len(blocks.Blocks))
-	var workerID string
-	for _, b := range blocks.Blocks {
-		statusByBlock[b.BlockID] = readRexFixture(t, "rex_program_status_"+b.Label+".json")
-		if b.Label == "worker" {
-			workerID = b.BlockID
+	calls := withRunLog(t, func(name string, args []string) ([]byte, error) {
+		if name == "rex" && len(args) >= 4 && args[0] == "do" && args[1] == "-e" && args[len(args)-1] == "--json" {
+			return snapBytes, nil
 		}
-	}
-	if workerID == "" {
-		t.Fatal("worker block not found in rex_block_ls.json")
-	}
-
-	withRun(t, func(_ context.Context, name string, args ...string) ([]byte, error) {
-		call := strings.TrimSpace(name + " " + strings.Join(args, " "))
-		switch {
-		case call == "rex ls --json":
-			return lsBytes, nil
-		case call == "rex block ls -s "+sid+" --json":
-			return blockLsBytes, nil
-		case name == "rex" && len(args) == 7 &&
-			args[0] == "block" && args[1] == "call" &&
-			args[2] == "-s" && args[3] == sid &&
-			args[4] == "-b" && args[6] == "program_status":
-			if body, ok := statusByBlock[args[5]]; ok {
-				return body, nil
-			}
-		}
-		t.Errorf("unexpected command: %s", call)
-		return nil, errors.New("unexpected " + call)
+		t.Errorf("unexpected command: %s %v", name, args)
+		return nil, errors.New("unexpected command")
 	})
 
+	const workerID = "block:01a246b0-2f0d-7f1e-8452-29cc9f5e1fe9"
 	tabs, cwd, err := (rexMuxer{}).Tabs(context.Background(), muxQuery{unit: workerID})
 	if err != nil {
 		t.Fatalf("Tabs err = %v", err)
+	}
+	if len(*calls) != 1 {
+		t.Fatalf("runner called %d times, want 1", len(*calls))
 	}
 	if cwd != "" {
 		t.Errorf("cwd = %q, want empty", cwd)
@@ -140,87 +106,108 @@ func TestRexTabsFixtures(t *testing.T) {
 		t.Fatalf("len(tabs) = %d, want 4: %+v", len(tabs), tabs)
 	}
 
-	for i, row := range blocks.Blocks {
+	wantOrder := []struct {
+		id     string
+		label  string
+		active bool
+		status *AgentStatus
+	}{
+		{
+			id:     "block:01a246b0-2e4e-7c01-b9c6-2380b27b44dd",
+			label:  "shell",
+			active: false,
+			status: nil,
+		},
+		{
+			id:     "block:01a246b0-2e8c-7998-9fd4-d75018a0bf58",
+			label:  "working",
+			active: false,
+			status: &AgentStatus{State: "working", Kind: "", Msg: "Syncing files"},
+		},
+		{
+			id:     "block:01a246b0-2eca-705d-aac4-8b508feae7b8",
+			label:  "blocked",
+			active: false,
+			status: &AgentStatus{State: "blocked", Kind: "permission", Msg: "approve Write: /tmp/rex-fixture.txt"},
+		},
+		{
+			id:     workerID,
+			label:  "worker",
+			active: true,
+			status: nil,
+		},
+	}
+
+	for i, w := range wantOrder {
 		tab := tabs[i]
-		if tab.ID != row.BlockID {
-			t.Errorf("tab[%d].ID = %q, want %q", i, tab.ID, row.BlockID)
+		if tab.ID != w.id {
+			t.Errorf("tab[%d].ID = %q, want %q", i, tab.ID, w.id)
 		}
-		if tab.Title != row.Label {
-			t.Errorf("tab[%d].Title = %q, want %q", i, tab.Title, row.Label)
+		if tab.Title != w.label {
+			t.Errorf("tab[%d].Title = %q, want %q", i, tab.Title, w.label)
 		}
 		if tab.Workspace != "" {
 			t.Errorf("tab[%d].Workspace = %q, want empty", i, tab.Workspace)
 		}
-		wantActive := row.BlockID == workerID
-		if tab.Active != wantActive {
-			t.Errorf("tab[%d] (%s) Active = %v, want %v", i, row.Label, tab.Active, wantActive)
+		if tab.Active != w.active {
+			t.Errorf("tab[%d] (%s) Active = %v, want %v", i, w.label, tab.Active, w.active)
 		}
-	}
-
-	// shell and worker never reported status -> Status is nil.
-	if tabs[0].Status != nil {
-		t.Errorf("shell Status = %+v, want nil", tabs[0].Status)
-	}
-	if tabs[1].Status != nil {
-		t.Errorf("worker Status = %+v, want nil", tabs[1].Status)
-	}
-	// blocked -> blocked/permission with msg.
-	wantBlocked := AgentStatus{State: "blocked", Kind: "permission", Msg: "approve Write: /tmp/rex-fixture.txt"}
-	if tabs[2].Status == nil || *tabs[2].Status != wantBlocked {
-		t.Errorf("blocked Status = %+v, want %+v", tabs[2].Status, wantBlocked)
-	}
-	// working -> working with msg and empty kind.
-	wantWorking := AgentStatus{State: "working", Kind: "", Msg: "Syncing files"}
-	if tabs[3].Status == nil || *tabs[3].Status != wantWorking {
-		t.Errorf("working Status = %+v, want %+v", tabs[3].Status, wantWorking)
+		if w.status == nil {
+			if tab.Status != nil {
+				t.Errorf("tab[%d] (%s) Status = %+v, want nil", i, w.label, tab.Status)
+			}
+		} else if tab.Status == nil || *tab.Status != *w.status {
+			t.Errorf("tab[%d] (%s) Status = %+v, want %+v", i, w.label, tab.Status, *w.status)
+		}
 	}
 }
 
-// TestRexTabsFallbacks verifies non-fatal status lookup failure, empty listings,
-// and `rex ls` error propagation.
+// TestRexTabsFallbacks verifies `rex do` error propagation, empty Lua table
+// (`{}`) and `null` session/block lists, and empty/absent record lists.
 func TestRexTabsFallbacks(t *testing.T) {
-	t.Run("status call failure is non-fatal", func(t *testing.T) {
-		lsBytes := readRexFixture(t, "rex_ls.json")
-		blockLsBytes := readRexFixture(t, "rex_block_ls.json")
-		withRun(t, func(_ context.Context, name string, args ...string) ([]byte, error) {
-			if name == "rex" && len(args) > 0 && args[0] == "ls" {
-				return lsBytes, nil
-			}
-			if name == "rex" && len(args) >= 2 && args[0] == "block" && args[1] == "ls" {
-				return blockLsBytes, nil
-			}
-			return nil, errors.New("block vanished")
-		})
-		tabs, cwd, err := (rexMuxer{}).Tabs(context.Background(), muxQuery{})
-		if err != nil {
-			t.Fatalf("Tabs err = %v", err)
-		}
-		if cwd != "" || len(tabs) != 4 {
-			t.Fatalf("Tabs = (%d tabs, %q), want (4 tabs, \"\")", len(tabs), cwd)
-		}
-		for i, tab := range tabs {
-			if tab.Status != nil {
-				t.Errorf("tab[%d].Status = %+v, want nil on call failure", i, tab.Status)
-			}
-		}
-	})
-
-	t.Run("empty sessions returns nil", func(t *testing.T) {
-		withRun(t, func(context.Context, string, ...string) ([]byte, error) {
-			return []byte(`{"sessions":[]}`), nil
-		})
-		tabs, cwd, err := (rexMuxer{}).Tabs(context.Background(), muxQuery{})
-		if err != nil || tabs != nil || cwd != "" {
-			t.Errorf("Tabs(empty) = (%+v, %q, %v), want (nil, \"\", nil)", tabs, cwd, err)
-		}
-	})
-
-	t.Run("ls failure returns error", func(t *testing.T) {
+	t.Run("rex do failure returns error", func(t *testing.T) {
 		withRun(t, func(context.Context, string, ...string) ([]byte, error) {
 			return nil, errors.New("rex server down")
 		})
 		if _, _, err := (rexMuxer{}).Tabs(context.Background(), muxQuery{}); err == nil {
-			t.Fatal("Tabs succeeded on rex ls failure, want error")
+			t.Fatal("Tabs succeeded on rex do failure, want error")
+		}
+	})
+
+	for _, tc := range []struct {
+		name string
+		body string
+	}{
+		{"empty sessions object", `{"sessions":{}}`},
+		{"null sessions", `{"sessions":null}`},
+		{"zero blocks object", `{"sessions":[{"session_id":"s","blocks":{}}]}`},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			withRun(t, func(context.Context, string, ...string) ([]byte, error) {
+				return []byte(tc.body), nil
+			})
+			tabs, cwd, err := (rexMuxer{}).Tabs(context.Background(), muxQuery{})
+			if err != nil || tabs != nil || cwd != "" {
+				t.Errorf("Tabs(%s) = (%+v, %q, %v), want (nil, \"\", nil)", tc.name, tabs, cwd, err)
+			}
+		})
+	}
+
+	t.Run("empty and absent records yield nil status", func(t *testing.T) {
+		withRun(t, func(context.Context, string, ...string) ([]byte, error) {
+			return []byte(`{"sessions":[{"session_id":"s","blocks":[` +
+				`{"block_id":"b1","label":"empty","records":{}},` +
+				`{"block_id":"b2","label":"absent"}` +
+				`]}]}`), nil
+		})
+		tabs, cwd, err := (rexMuxer{}).Tabs(context.Background(), muxQuery{})
+		if err != nil || cwd != "" || len(tabs) != 2 {
+			t.Fatalf("Tabs = (%+v, %q, %v), want 2 tabs with no error", tabs, cwd, err)
+		}
+		for i, tab := range tabs {
+			if tab.Status != nil {
+				t.Errorf("tab[%d].Status = %+v, want nil", i, tab.Status)
+			}
 		}
 	})
 }
@@ -258,20 +245,91 @@ func TestRexHostEnvRecognition(t *testing.T) {
 	}
 }
 
-// TestRexBlockStatusFoldsAllRecords verifies review finding 1: rexBlockStatus
-// folds across ALL returned records using higherStatus so a later blocked
-// record is never hidden behind an earlier lower-priority record.
-func TestRexBlockStatusFoldsAllRecords(t *testing.T) {
-	withRun(t, func(_ context.Context, name string, args ...string) ([]byte, error) {
-		return []byte(`{"records":[
+// TestRexSnapshotFoldsAllRecords verifies that Tabs folds across ALL records on
+// a block using higherStatus so a later blocked record is never hidden behind
+// an earlier lower-priority record.
+func TestRexSnapshotFoldsAllRecords(t *testing.T) {
+	withRun(t, func(context.Context, string, ...string) ([]byte, error) {
+		return []byte(`{"sessions":[{"session_id":"session:1","blocks":[{"block_id":"block:1","label":"agent","records":[
 			{"state":"working","msg":"Compiling"},
 			{"state":"blocked","kind":"permission","msg":"Allow rm -rf?"}
-		]}`), nil
+		]}]}]}`), nil
 	})
-	got := rexBlockStatus(context.Background(), "session:1", "block:1")
+	tabs, _, err := (rexMuxer{}).Tabs(context.Background(), muxQuery{})
+	if err != nil || len(tabs) != 1 {
+		t.Fatalf("Tabs = (%+v, %v), want 1 tab", tabs, err)
+	}
 	want := AgentStatus{State: "blocked", Kind: "permission", Msg: "Allow rm -rf?"}
-	if got == nil || *got != want {
-		t.Fatalf("rexBlockStatus = %+v, want %+v", got, want)
+	if tabs[0].Status == nil || *tabs[0].Status != want {
+		t.Fatalf("Status = %+v, want %+v", tabs[0].Status, want)
+	}
+}
+
+// TestRexTabsDeterministic verifies that consecutive Tabs calls on the same
+// snapshot produce identical tabs and identical observer agent snapshots, so
+// unchanged polls publish nothing new.
+func TestRexTabsDeterministic(t *testing.T) {
+	snapBytes := readRexFixture(t, "rex_do_snapshot.json")
+	withRun(t, func(context.Context, string, ...string) ([]byte, error) {
+		return snapBytes, nil
+	})
+
+	tabs1, _, err := (rexMuxer{}).Tabs(context.Background(), muxQuery{})
+	if err != nil {
+		t.Fatalf("first Tabs err = %v", err)
+	}
+	tabs2, _, err := (rexMuxer{}).Tabs(context.Background(), muxQuery{})
+	if err != nil {
+		t.Fatalf("second Tabs err = %v", err)
+	}
+	if !reflect.DeepEqual(tabs1, tabs2) {
+		t.Fatalf("consecutive Tabs differ:\n  1: %+v\n  2: %+v", tabs1, tabs2)
+	}
+
+	obs := newAgentObserver("rex attach", nil, nil)
+	now := time.Date(2026, 12, 5, 14, 51, 21, 0, time.UTC)
+	obs.now = func() time.Time { return now }
+	snap1 := obs.buildSnapshot(tabs1)
+	now = now.Add(3 * time.Second)
+	snap2 := obs.buildSnapshot(tabs2)
+	if !slices.Equal(snap1, snap2) {
+		t.Fatalf("consecutive snapshots differ:\n  1: %+v\n  2: %+v", snap1, snap2)
+	}
+}
+
+// TestRexSampleBudget verifies that only rex declares a custom sampleBudgeter
+// capability (> stateTimeout and <= rex's 10s CLI timeout) and that
+// agentObserver.sampleBudget resolves it per active muxer.
+func TestRexSampleBudget(t *testing.T) {
+	withEnviron(t, nil)
+
+	for _, p := range muxers {
+		_, ok := p.Muxer.(sampleBudgeter)
+		if p.Name() == "rex" {
+			if !ok {
+				t.Error("rexMuxer does not implement sampleBudgeter")
+			}
+		} else if ok {
+			t.Errorf("provider %q unexpectedly implements sampleBudgeter", p.Name())
+		}
+	}
+
+	if got := muxerSampleBudget(rexMuxer{}); got != rexSampleBudget {
+		t.Errorf("muxerSampleBudget(rexMuxer) = %v, want %v", got, rexSampleBudget)
+	}
+	if rexSampleBudget <= stateTimeout || rexSampleBudget > 10*time.Second {
+		t.Errorf("rexSampleBudget = %v, want within (%v, 10s]", rexSampleBudget, stateTimeout)
+	}
+	if got := muxerSampleBudget(herdrMuxer{}); got != stateTimeout {
+		t.Errorf("muxerSampleBudget(herdrMuxer) = %v, want %v", got, stateTimeout)
+	}
+
+	ctx := context.Background()
+	if got := newAgentObserver("rex attach", nil, nil).sampleBudget(ctx); got != rexSampleBudget {
+		t.Errorf("rex observer sampleBudget = %v, want %v", got, rexSampleBudget)
+	}
+	if got := newAgentObserver("herdr", nil, nil).sampleBudget(ctx); got != stateTimeout {
+		t.Errorf("herdr observer sampleBudget = %v, want %v", got, stateTimeout)
 	}
 }
 
