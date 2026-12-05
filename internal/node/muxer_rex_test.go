@@ -358,8 +358,8 @@ func TestRexIncludedInShellPicker(t *testing.T) {
 }
 
 // TestRexTabActions verifies SelectTab (identity, no subprocess), session-scoped
-// NewTab (`rex run -s <sess> --json --focus=false [-- cmd]`, workspace ignored),
-// and session-scoped CloseTab (`rex block close -s <sess> <id>`).
+// NewTab (`rex window new -s <sess> --json --focus=false [-- cmd]`, workspace
+// ignored), and session-scoped CloseTab (`rex block close -s <sess> <id>`).
 func TestRexTabActions(t *testing.T) {
 	withEnviron(t, []string{"REX_SERVER=unix:///tmp/rex.sock"})
 	calls := withRunLog(t, func(string, []string) ([]byte, error) { return nil, nil })
@@ -378,7 +378,7 @@ func TestRexTabActions(t *testing.T) {
 		t.Errorf("select forked %v, want no subprocess", *calls)
 	}
 
-	// NewTab with empty harness opens a plain block; workspace is ignored.
+	// NewTab with empty harness opens a plain shell window; workspace is ignored.
 	next, err = muxerTabAction(ctx, rex, "new", "", "w1", "")
 	if err != nil {
 		t.Fatalf("new plain: %v", err)
@@ -387,10 +387,10 @@ func TestRexTabActions(t *testing.T) {
 		t.Errorf("new plain nextUnit = %q, want empty", next)
 	}
 
-	// NewTab with a harness passes `-- <cmd>` to `rex run -s <sess> --json --focus=false`.
+	// NewTab with a harness passes `-- <cmd>` to `rex window new -s <sess> --json --focus=false`.
 	for _, tc := range []struct{ harness, want string }{
-		{"claude", "rex run -s session:demo --json --focus=false -- claude"},
-		{"antigravity", "rex run -s session:demo --json --focus=false -- agy"},
+		{"claude", "rex window new -s session:demo --json --focus=false -- claude"},
+		{"antigravity", "rex window new -s session:demo --json --focus=false -- agy"},
 	} {
 		next, err = muxerTabAction(ctx, rex, "new", "", "ignored", tc.harness)
 		if err != nil {
@@ -416,9 +416,9 @@ func TestRexTabActions(t *testing.T) {
 	}
 
 	want := []string{
-		"rex run -s session:demo --json --focus=false",
-		"rex run -s session:demo --json --focus=false -- claude",
-		"rex run -s session:demo --json --focus=false -- agy",
+		"rex window new -s session:demo --json --focus=false",
+		"rex window new -s session:demo --json --focus=false -- claude",
+		"rex window new -s session:demo --json --focus=false -- agy",
 		"rex block close -s session:demo block:2",
 	}
 	if strings.Join(*calls, ", ") != strings.Join(want, ", ") {
@@ -470,19 +470,51 @@ func TestRexTabActionsResolveSessionFromBlocks(t *testing.T) {
 	if _, err := muxerTabAction(ctx, rex, "new", "", "", ""); err != nil {
 		t.Fatalf("new: %v", err)
 	}
-	wantNew := "rex run -s " + sid + " --json --focus=false"
+	wantNew := "rex window new -s " + sid + " --json --focus=false"
 	if ran[len(ran)-1] != wantNew {
 		t.Errorf("new ran %q, want %q", ran[len(ran)-1], wantNew)
 	}
 }
 
+// TestRexNewTabZeroSessions verifies NewTab falls back to `rex new --json [-- cmd]`
+// when rex has no sessions yet.
+func TestRexNewTabZeroSessions(t *testing.T) {
+	withEnviron(t, []string{"REX_SERVER=unix:///tmp/rex.sock"})
+	calls := withRunLog(t, func(name string, args []string) ([]byte, error) {
+		if name == "rex" && len(args) > 0 && args[0] == "ls" {
+			return []byte(`{"sessions":[]}`), nil
+		}
+		return nil, nil
+	})
+	ctx := context.Background()
+	rex := term{shell: "rex attach"}
+
+	if next, err := muxerTabAction(ctx, rex, "new", "", "", ""); err != nil || next != "" {
+		t.Fatalf("new plain = (%q, %v), want (\"\", nil)", next, err)
+	}
+	if next, err := muxerTabAction(ctx, rex, "new", "", "", "claude"); err != nil || next != "" {
+		t.Fatalf("new claude = (%q, %v), want (\"\", nil)", next, err)
+	}
+
+	want := []string{
+		"rex ls --json",
+		"rex new --json",
+		"rex ls --json",
+		"rex new --json -- claude",
+	}
+	if strings.Join(*calls, ", ") != strings.Join(want, ", ") {
+		t.Errorf("ran %q, want %q", *calls, want)
+	}
+}
+
 // TestRexEnsureAttachUnit verifies rexMuxer.ensureAttachUnit: scopes to the
-// target session (explicit -s or Sessions[0]), creates one unfocused block
-// (`rex run [-s <session>] --focus=false`) when that session has zero blocks
-// (even if another session has blocks), avoids double `rex ls`, and creates
-// nothing when the target session already has a block or listing fails.
+// target session (explicit -s or Sessions[0]), creates one unfocused window
+// (`rex window new -s <session> --focus=false`) when that session has zero
+// blocks (even if another session has blocks), creates a session (`rex new`)
+// when there are zero sessions, avoids double `rex ls`, and creates nothing
+// when the target session already has a block or listing fails.
 func TestRexEnsureAttachUnit(t *testing.T) {
-	t.Run("explicit empty session creates block even when another session has blocks", func(t *testing.T) {
+	t.Run("explicit empty session creates window even when another session has blocks", func(t *testing.T) {
 		calls := withRunLog(t, func(name string, args []string) ([]byte, error) {
 			if name == "rex" && len(args) >= 4 && args[0] == "block" && args[1] == "ls" && args[2] == "-s" {
 				if args[3] == "session:empty" {
@@ -490,7 +522,7 @@ func TestRexEnsureAttachUnit(t *testing.T) {
 				}
 				return []byte(`{"blocks":[{"block_id":"block:other","label":"other"}]}`), nil
 			}
-			if name == "rex" && len(args) > 0 && args[0] == "run" {
+			if name == "rex" && len(args) >= 2 && args[0] == "window" && args[1] == "new" {
 				return nil, nil
 			}
 			t.Errorf("unexpected command: %s %v", name, args)
@@ -503,7 +535,7 @@ func TestRexEnsureAttachUnit(t *testing.T) {
 		}
 		want := []string{
 			"rex block ls -s session:empty --json",
-			"rex run -s session:empty --focus=false",
+			"rex window new -s session:empty --focus=false",
 		}
 		if strings.Join(*calls, ", ") != strings.Join(want, ", ") {
 			t.Errorf("calls = %q, want %q", *calls, want)
@@ -532,14 +564,14 @@ func TestRexEnsureAttachUnit(t *testing.T) {
 		want := []string{
 			"rex ls --json",
 			"rex block ls -s session:auto --json",
-			"rex run -s session:auto --focus=false",
+			"rex window new -s session:auto --focus=false",
 		}
 		if strings.Join(*calls, ", ") != strings.Join(want, ", ") {
 			t.Errorf("calls = %q, want %q", *calls, want)
 		}
 	})
 
-	t.Run("zero sessions creates a block without -s and with single rex ls", func(t *testing.T) {
+	t.Run("zero sessions creates a session via rex new with single rex ls", func(t *testing.T) {
 		t.Setenv("REX_BLOCK", "")
 		calls := withRunLog(t, func(name string, args []string) ([]byte, error) {
 			if name == "rex" && len(args) > 0 && args[0] == "ls" {
@@ -554,7 +586,7 @@ func TestRexEnsureAttachUnit(t *testing.T) {
 		}
 		want := []string{
 			"rex ls --json",
-			"rex run --focus=false",
+			"rex new",
 		}
 		if strings.Join(*calls, ", ") != strings.Join(want, ", ") {
 			t.Errorf("calls = %q, want %q", *calls, want)

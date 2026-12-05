@@ -31,11 +31,12 @@ func (rexMuxer) AttachCmd() string { return "rex attach" }
 
 // ensureAttachUnit implements attachUnitEnsurer: scopes to the target session
 // (`rexSessionFlag(q.shell)`, or `Sessions[0]` from `rex ls --json` when
-// unset — matching rexResolveTarget). When that session has zero blocks (or
-// there are no sessions at all), it creates one (`rex run [-s <session>]
-// --focus=false`) so an interactive proto attach has a block to open. When the
-// target session already has a block — or on any error — it does nothing.
-// Always returns "" because rex attaches in-process.
+// unset — matching rexResolveTarget). When there are no sessions at all, it
+// creates one (`rex new`, which opens a window with a shell terminal); when
+// the target session exists with zero blocks, it opens an unfocused window
+// (`rex window new -s <session> --focus=false`) so an interactive proto attach
+// has a block to open. When the target session already has a block — or on any
+// error — it does nothing. Always returns "" because rex attaches in-process.
 func (rexMuxer) ensureAttachUnit(ctx context.Context, q muxQuery) (string, error) {
 	sess := rexSessionFlag(q.shell)
 	if sess == "" {
@@ -53,27 +54,24 @@ func (rexMuxer) ensureAttachUnit(ctx context.Context, q muxQuery) (string, error
 			sess = sessions.Sessions[0].SessionID
 		}
 	}
-	if sess != "" {
-		bout, err := runContext(ctx, "rex", "block", "ls", "-s", sess, "--json")
-		if err != nil {
-			return "", nil
-		}
-		var blocks struct {
-			Blocks []rexBlockRow `json:"blocks"`
-		}
-		if err := json.Unmarshal(bout, &blocks); err != nil {
-			return "", nil
-		}
-		if len(blocks.Blocks) > 0 {
-			return "", nil
-		}
+	if sess == "" {
+		_ = runMuxer(ctx, "rex", "new")
+		return "", nil
 	}
-	args := []string{"run"}
-	if sess != "" {
-		args = append(args, "-s", sess)
+	bout, err := runContext(ctx, "rex", "block", "ls", "-s", sess, "--json")
+	if err != nil {
+		return "", nil
 	}
-	args = append(args, "--focus=false")
-	_ = runMuxer(ctx, "rex", args...)
+	var blocks struct {
+		Blocks []rexBlockRow `json:"blocks"`
+	}
+	if err := json.Unmarshal(bout, &blocks); err != nil {
+		return "", nil
+	}
+	if len(blocks.Blocks) > 0 {
+		return "", nil
+	}
+	_ = runMuxer(ctx, "rex", "window", "new", "-s", sess, "--focus=false")
 	return "", nil
 }
 
@@ -326,24 +324,28 @@ func (rexMuxer) SelectTab(_ context.Context, _ muxQuery, id string) (string, err
 	return id, nil
 }
 
-// NewTab starts a new unfocused block in rex (`rex run [-s <session>] --json
-// --focus=false [-- COMMAND]`), scoped to the session from --shell or the
-// active/hosted block when resolvable. Workspace is ignored because rex blocks
-// are surfaced flat. Clears the remembered pick so no stale selection lingers.
+// NewTab starts a new unfocused terminal window in rex: `rex window new -s
+// <session> --json --focus=false [-- COMMAND]` when a session exists (scoped
+// to --shell or the active/hosted block), or `rex new --json [-- COMMAND]`
+// when no session exists yet. `rex run` requires `-- COMMAND`, whereas `rex
+// new` and `rex window new` default to the user's shell when no command is
+// given. Workspace is ignored because rex blocks are surfaced flat. Clears the
+// remembered pick so no stale selection lingers.
 func (rexMuxer) NewTab(ctx context.Context, q muxQuery, _, harness string) (string, error) {
 	cmd, err := harnessCommand(harness)
 	if err != nil {
 		return q.unit, err
 	}
-	args := []string{"run"}
 	sess := rexSessionFlag(q.shell)
 	if sess == "" {
 		sess = rexFindBlockSession(ctx, firstNonEmpty(q.unit, envLookup("REX_BLOCK")))
 	}
+	var args []string
 	if sess != "" {
-		args = append(args, "-s", sess)
+		args = []string{"window", "new", "-s", sess, "--json", "--focus=false"}
+	} else {
+		args = []string{"new", "--json"}
 	}
-	args = append(args, "--json", "--focus=false")
 	if cmd != "" {
 		args = append(args, "--", cmd)
 	}
